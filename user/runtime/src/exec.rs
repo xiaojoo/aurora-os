@@ -293,8 +293,8 @@ pub fn wait_exit(proc: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> 
 
 /// 一步到位：装 + 起 + 等。返回退出码（`None` = 超时仍未收工）。
 ///
-/// 超时**不杀**目标：调用方拿到 `None` 之后要有自己的判断（shell 的做法是提示
-/// "还在跑"，而不是替使用者开枪——18 号杀进程是个独立决定）。
+/// 超时返回 `None`，但会先终止并回收目标：与主流子进程超时 API 一致，
+/// shell 仍可提示 "还在跑" 的历史结果，同时不留下进程/AS/Job 额度泄漏。
 pub fn run(path: &[u8], console: Handle, job: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> {
     let l = load(path)?;
     let proc = match launch(&l, console, job, path) {
@@ -307,10 +307,17 @@ pub fn run(path: &[u8], console: Handle, job: Handle, timeout_ms: u64) -> Result
     // 16 号之后段 VMO 已由内核 `adopt_asmaps` 接管映射，父侧句柄不再需要。
     close_segs(&l.segs, l.img.nseg);
     let r = wait_exit(proc, timeout_ms);
-    // 只在**确实收工**（Some）时回收：reap 只收僵尸；超时仍在跑的进程不能收（也不替使用者杀它）。
-    if let Ok(Some(_)) = r {
-        // 成功后内核已关掉 `proc` 句柄，不再 handle_close；失败（比如已被别处收过）无害，忽略。
-        let _ = proc_reap(proc);
+    match r {
+        Ok(Some(_)) => {
+            // 成功后内核已关掉 `proc` 句柄，不再 handle_close；失败（比如已被别处收过）无害，忽略。
+            let _ = proc_reap(proc);
+        }
+        Ok(None) | Err(_) => {
+            // 超时或等待失败都不能留下在跑目标：先杀，再有界等结局，最后 reap。
+            let _ = process_kill(proc);
+            let _ = wait_exit(proc, 1_000);
+            let _ = proc_reap(proc);
+        }
     }
     r
 }
