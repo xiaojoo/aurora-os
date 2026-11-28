@@ -24,14 +24,14 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 `build` / `image` / `run` / `test` / `bench` / `check` / `ktests` / `release`。
 不要凭印象编命令或参数；不确定就跑 `--help`。
 
-- `check`：**21 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
+- `check`：**22 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
   fat32-ports、net-pattern、sha-primitives、sig-anchor、pkg-manifest、sbom、matrix-wiring、verdict、**syscall-abi-arms**、
-  **capacity-baseline**、**ktest-anchors**、nofloat）。
+  **capacity-baseline**、**ktest-anchors**、**doc-numbers**、nofloat）。
   `check-syscall-abi-arms` 是 2026-11-21 加的，**三条判据**：①用户态 `syscall_abi(SYS_X)` 的每个名字，内核分派表里必须有同名臂；
   ②53/54 不许挂原始以太网帧的 handler（两族语义不合并）；③（ADR-176）内核**声明**的每个 `pub const SYS_X` 也必须有臂，
   豁免仅 `SYS_RESERVED_FIRST/LAST`（哨兵）与 `SYS_NOT_A_NUMBER`（99，专供「未知号回 -1」的负样本）。
   判据 3 只对账「有没有臂」，不证臂里干的对不对 —— `=> E_NOSYS` 的空壳照样绿，那是设计意图。
-- `test`：**判定表 91 行**，每行各拿自己那一跑的串口日志与退出码。
+- `test`：**判定表 106 行**，每行各拿自己那一跑的串口日志与退出码。
   判定值契约：PASS=33、FAIL=35、BOOT-INVALID=37、EXCEPTION=39、HANG=-1，
   另有量具级的 CONTENT-MISMATCH / SEQ-BROKEN。
 - `bench`：四把尺子（P1 切换 / P2 MMIO 与 DMA / P3 故障恢复 / P4 串口量对照），
@@ -86,7 +86,9 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
   `tools/patch_fat32_file.py`（P7 用它把 hello.elf 换进两卷，写后复验）；整卷 mformat 仍卡着（78h-6 / 80f-1）。
 - 提交按 **explicit 文件名** stage，不要 `git add -A`；未跟踪的架构规范 V1.0 不是本轮产物，别顺手带上。
 
-## 当前进度快照（2026-11-27，HEAD 见 `git log -1`）
+## 当前进度快照（2026-11-28，HEAD 见 `git log -1`）
+
+S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒 fuzz、`check 22/22`；完整矩阵同 ELF 清除后 106/106。以下为各里程碑的已验证快照。
 
 **这一节只写实测过的。** 2026-11-21 的旧快照保留在 BACKLOG；不要再把旧容量或旧缺口当现状。
 

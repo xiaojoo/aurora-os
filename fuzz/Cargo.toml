@@ -1,0 +1,47 @@
+[package]
+name = "aurora-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+host-initramfs = { path = "../crates/host-initramfs" }
+host-tcp = { path = "../crates/host-tcp" }
+host-fw = { path = "../crates/host-fw" }
+host-svc = { path = "../crates/host-svc" }
+
+[profile.release]
+debug = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[[bin]]
+name = "cpio_newc"
+path = "fuzz_targets/cpio_newc.rs"
+
+[[bin]]
+name = "tcp_reasm"
+path = "fuzz_targets/tcp_reasm.rs"
+
+[[bin]]
+name = "tcp_sack"
+path = "fuzz_targets/tcp_sack.rs"
+
+[[bin]]
+name = "fw_parse"
+path = "fuzz_targets/fw_parse.rs"
+
+[[bin]]
+name = "fw_verify"
+path = "fuzz_targets/fw_verify.rs"
+
+[[bin]]
+name = "svc_unit"
+path = "fuzz_targets/svc_unit.rs"

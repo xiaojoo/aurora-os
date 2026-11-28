@@ -8647,6 +8647,17 @@ def check_timer_window(log: str, src: Path) -> tuple[list[str], str]:
                  f"全跑投出={d_all} recurring={mrec.group(1) if mrec else '?'}")
 
 
+def check_doc_numbers() -> list[str]:
+    script = ROOT / "tools" / "gen_baseline_snapshot.py"
+    if not script.is_file():
+        return ["缺 tools/gen_baseline_snapshot.py（工程化数字基线生成器）"]
+    proc = subprocess.run([sys.executable, str(script), "--check"], cwd=str(ROOT),
+                          text=True, encoding="utf-8", errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        return [(proc.stdout + proc.stderr).strip() or "baseline 门禁非零退出"]
+    return []
+
 def do_check(elf: Path | None) -> int:
     gates = {
         "check-lints-wired": lambda: check_lints_wired(),
@@ -8669,6 +8680,7 @@ def do_check(elf: Path | None) -> int:
         "check-syscall-abi-arms": lambda: check_syscall_abi_arms(),
         "check-capacity-baseline": lambda: check_capacity_baseline(),
         "check-ktest-anchors": lambda: check_ktest_anchors(),
+        "check-doc-numbers": lambda: check_doc_numbers(),
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
     }
     rc = 0

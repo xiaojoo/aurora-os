@@ -1,0 +1,53 @@
+{
+  "checks": {
+    "count": 22,
+    "names_sha256": "ca1b0b43660c152af6e8349d6bbb1a692a01c169add13f33600b9f1f6fa870a0"
+  },
+  "doc_scope": [
+    "docs/BASELINE.md"
+  ],
+  "fuzz": {
+    "max_len": 4096,
+    "minimum": 6,
+    "seconds_per_target": 600,
+    "targets": [
+      "cpio_newc",
+      "fw_parse",
+      "fw_verify",
+      "svc_unit",
+      "tcp_reasm",
+      "tcp_sack"
+    ]
+  },
+  "generated_at": "2026-11-28T06:10:53.429906+00:00",
+  "host_tests": {
+    "by_crate": {
+      "host-fw": 70,
+      "host-initramfs": 70,
+      "host-svc": 60,
+      "host-tcp": 132
+    },
+    "count": 332,
+    "ignored": 0,
+    "minimum": 300,
+    "names_sha256": "93aedb5720de2ccc551289904c6b66575430a6ed3d4c003674a80fe5698268b5"
+  },
+  "miri": {
+    "nightly": "nightly",
+    "packages": [
+      "host-initramfs",
+      "host-tcp",
+      "host-fw",
+      "host-svc"
+    ]
+  },
+  "schema_version": 1,
+  "source_commit": "3ed862849bac68da46387d6272ea9fd7fcc3bbac",
+  "toolchain": {
+    "cargo": "1.99.1"
+  },
+  "workspace": {
+    "external_packages": 16,
+    "workspace_members": 13
+  }
+}

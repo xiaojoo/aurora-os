@@ -1,0 +1,15 @@
+# Aurora OS 工程化数字基线
+
+本文件只登记当前快照数字；历史读数留在 `BACKLOG.md`，不参与机器门禁。
+
+- 宿主测试：<!-- aurora:metric host_tests -->332<!-- /aurora:metric -->
+- fuzz 目标：<!-- aurora:metric fuzz_targets -->6<!-- /aurora:metric -->
+- 静态门禁：<!-- aurora:metric checks -->22<!-- /aurora:metric -->
+
+## 口径
+
+- 宿主测试来自 `cargo test -p host-initramfs -p host-tcp -p host-fw -p host-svc -- --list`，不计 doctest 与 ignored。
+- fuzz 每个目标在 CI 中至少运行 600 秒；十分钟冒烟不等于长期无缺陷。
+- 静态门禁数量来自 `tools/aurora.py` 的 `do_check` 注册表。
+- `docs/baseline-snapshot.json` 是机器可读唯一基线；修改测试或门禁后运行 `python tools/gen_baseline_snapshot.py --write` 显式重生。
+- 快照证明“数字与源码一致”，不证明 QEMU、真机或安全目标已经通过。

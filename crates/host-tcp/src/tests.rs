@@ -180,6 +180,7 @@ fn reasm_wraparound() {
     assert_eq!(r.insert(rcv, rcv, 0x20), Insert::Advanced(rcv.wrapping_add(0x28)));
 }
 
+#[cfg(all(test, not(miri)))]
 mod props {
     use super::*;
     use proptest::prelude::*;

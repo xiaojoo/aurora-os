@@ -31,3 +31,5 @@ pub mod isn;     // S4-4 ISN/临时端口（已接线 kernel/network/isn_source.
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod s1_boundary;

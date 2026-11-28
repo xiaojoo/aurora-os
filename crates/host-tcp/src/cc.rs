@@ -226,9 +226,11 @@ mod tests {
         // 无 proptest 依赖的确定性伪随机；任何序列下 cwnd>=1、ssthresh>=2*MSS（超时/进入恢复后）、snd_una 单调。
         let mut s = 0x1234_5678u32;
         let mut next = || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
-        for _ in 0..2000 {
+        let outer = if cfg!(miri) { 20 } else { 2000 };
+        let inner = if cfg!(miri) { 20 } else { 200 };
+        for _ in 0..outer {
             let mut c = NewReno::new(M, 0); let mut nxt = 10 * M; let mut una_seen = 0u32;
-            for _ in 0..200 {
+            for _ in 0..inner {
                 match next() % 4 {
                     0 => { nxt = nxt.wrapping_add((next() % 5) * M); }
                     1 => { let a = c.snd_una().wrapping_add((next() % 4) * M); c.on_ack(a, nxt); }

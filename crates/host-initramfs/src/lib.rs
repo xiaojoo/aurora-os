@@ -242,3 +242,5 @@ impl File<'_> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod s1_boundary;

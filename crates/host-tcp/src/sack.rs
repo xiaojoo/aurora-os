@@ -279,7 +279,8 @@ mod tests {
     fn sender_never_marks_unreceived_as_sacked_and_never_misses_a_hole() {
         // 确定性伪随机：乱序 + 丢段 + ACK 丢失；不变量：scoreboard 中每个字节收端都收到过；hi 以下的真洞必在 next_hole 链上。
         let mut s = 0x2468_ace1u32; let mut nx = || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
-        for _ in 0..3000 {
+        let rounds = if cfg!(miri) { 100 } else { 3000 };
+        for _ in 0..rounds {
             let una = 5000u32.wrapping_add(nx() % 8) ; let m = 500u32; let total = 8 + nx() % 32;
             let snd_nxt = una.wrapping_add(total * m);
             let mut rx = SackRx::new(una); let mut sb = Scoreboard::new(una);
@@ -335,7 +336,8 @@ mod tests {
     fn next_hole_never_covers_sacked_bytes_and_chain_has_no_gap() {
         // 判据（沙箱：基线 0，变异"整段 [una,hi)"27536）：hole 不得含任何已 SACK 字节（否则重传已收数据）。
         let mut s = 0x1357_9bdfu32; let mut nx = || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
-        for _ in 0..2000 {
+        let rounds = if cfg!(miri) { 100 } else { 2000 };
+        for _ in 0..rounds {
             let una = 5000u32; let m = 500u32; let total = 8 + nx() % 32; let snd_nxt = una + total * m;
             let mut rx = SackRx::new(una); let mut sb = Scoreboard::new(una);
             for i in 0..total {

@@ -114,7 +114,8 @@ fn verified_programs_never_fault() {
         Packet::udp6([1; 16], [2; 16], 0, 65535, Dir::Out),
     ];
     let mut accepted = 0u32;
-    for _ in 0..20_000 {
+    let rounds = if cfg!(miri) { 200 } else { 20_000 };
+    for _ in 0..rounds {
         let n = 1 + rng.below(40) as usize;
         let mut v = std::vec::Vec::new();
         for k in 0..4u8 {
@@ -146,7 +147,8 @@ fn verified_programs_never_fault() {
             }
         }
     }
-    assert!(accepted > 1000, "接受数 {accepted} 太少 ⇒ 这格没有检验功率");
+    let min_accepted = if cfg!(miri) { 20 } else { 1000 };
+    assert!(accepted > min_accepted, "接受数 {accepted} 太少 ⇒ 这格没有检验功率");
 }
 
 // ---------------------------------------------------------------- T4（缩小版）：编译 ≡ 参考语义
@@ -154,7 +156,9 @@ fn verified_programs_never_fault() {
 fn compile_matches_reference() {
     let mut rng = Rng(0x2672);
     let mut evals = 0u32;
-    for _ in 0..1500 {
+    let outer = if cfg!(miri) { 50 } else { 1500 };
+    let inner = if cfg!(miri) { 10 } else { 30 };
+    for _ in 0..outer {
         let nr = rng.below(8) as usize;
         let mut rules = std::vec::Vec::new();
         for _ in 0..nr {
@@ -189,7 +193,7 @@ fn compile_matches_reference() {
             Ok(p) => p,
             Err(e) => panic!("编译产物未过验证 {e:?}"),
         };
-        for _ in 0..30 {
+        for _ in 0..inner {
             let r0 = rules.first().copied();
             let mut src = [0u8; 16];
             let fam = if rng.below(2) == 0 { 4 } else { 6 };
@@ -223,11 +227,12 @@ fn compile_matches_reference() {
             evals += 1;
         }
     }
-    assert!(evals > 10_000, "差分次数 {evals} 太少");
+    let min_evals = if cfg!(miri) { 100 } else { 10_000 };
+    assert!(evals > min_evals, "差分次数 {evals} 太少");
 }
 
 // ---------------------------------------------------------------- T6（缩小版）：解析器对任意字节不 panic；已知帧取值正确
-fn udp4_frame(dport: u16, ihl: u8) -> std::vec::Vec<u8> {
+pub(super) fn udp4_frame(dport: u16, ihl: u8) -> std::vec::Vec<u8> {
     let opts = usize::from(ihl - 5) * 4;
     let tot = (usize::from(ihl) * 4 + 8 + 3) as u16;
     let mut f = std::vec![2u8; 6];
@@ -258,7 +263,8 @@ fn parse_known_and_fuzz() {
     }
     let mut rng = Rng(0x2673);
     let mut buf = [0u8; 128];
-    for _ in 0..50_000 {
+    let rounds = if cfg!(miri) { 500 } else { 50_000 };
+    for _ in 0..rounds {
         let n = rng.below(128) as usize;
         for b in buf.iter_mut().take(n) {
             *b = rng.below(256) as u8;

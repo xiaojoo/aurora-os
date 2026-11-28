@@ -352,3 +352,5 @@ pub fn on_exit(u: &Unit, br: &mut Breaker, tries: u32, exit: Exit, now_ms: u64) 
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod s1_boundary;

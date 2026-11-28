@@ -98,7 +98,8 @@ fn parse_boundaries_name_exec_backoff_ring() {
 fn parse_never_panics_on_garbage() {
     let mut r = Rng(0x1234_5678_9abc_def1);
     let alpha = b"name=exec/\n#, 0123456789.ELFabcdefgrstuvw\r\t\0\xff";
-    for _ in 0..30_000 {
+    let rounds = if cfg!(miri) { 300 } else { 30_000 };
+    for _ in 0..rounds {
         let len = r.below(80) as usize;
         let v: std::vec::Vec<u8> = (0..len).map(|_| alpha[r.below(alpha.len() as u64) as usize]).collect();
         let _ = parse_unit(&v);

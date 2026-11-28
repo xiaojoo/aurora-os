@@ -26520,3 +26520,13 @@ PASS，按环境形状记“不归因”，判据不动。
 - 最终矩阵：`build/s5-final-matrix2.log`；唯一偏差同 ELF 清除证据 `build/s5-write-dir-clean.log`。
 - 超时回收：`build/s5-timeout-clean.log`（连续 4 次 timeout，无 `-6`）；负样本 `build/s5-timeout-mutant.log`（首条 timeout 后连续 `-6`）。
 - 超时改动整链：`build/s5-timeout-matrix.log` 当轮 105/106，唯一 NVMe 行同 ELF `0a0c50102eb3…` 单跑 PASS（`build/s5-timeout-nvme-clean.log`），清除后 106/106。
+
+## 601. S1 工程化收口：CI、数字基线、332 个宿主测试、Miri 与六目标 fuzz（2026-11-28）【已验证】
+
+- **CI**：新增 `.github/workflows/s1.yml`，覆盖宿主测试、initramfs 对齐变异、Miri、六个 fuzz 目标各 600 秒、Windows 内核 `cargo check` 与 Python 语法检查。GitHub Actions 在线运行**未验证**，本机按等价命令执行。
+- **宿主测试**：在既有 83 个上新增 249 个独立边界用例，合计 **332**（initramfs 70 / host-tcp 132 / host-fw 70 / host-svc 60）；普通 `cargo test --locked` 全绿，无 ignored。
+- **Miri**：nightly + `-Zmiri-strict-provenance` 跑四个宿主 crate，**327/327 PASS**（普通测试 332 个，Miri 下关闭 5 个 proptest/性质测试并对长随机循环做确定性缩减）；证据 `build/s1-miri-clean.log`。
+- **fuzz**：WSL/Ubuntu 上六个标准 libFuzzer 目标各跑 601 秒，全部退出 0：cpio_newc 376,179,835 次、tcp_reasm 342,101,413、tcp_sack 208,267,162、fw_parse 361,875,557、fw_verify 218,349,007、svc_unit 220,297,105。证据 `build/s1-fuzz-wsl-*.log`。
+- **数字基线**：新增 `tools/gen_baseline_snapshot.py`、`docs/baseline-snapshot.json`、`docs/BASELINE.md`；`aurora.py` 新增第 22 道 `check-doc-numbers`。把文档标记 332 改成 331 时门禁按预期报红，还原后 `check 22/22 PASS`。
+- **QEMU 回归**：完整判定表当轮 **105/106**，唯一 `ahci-scratch` 红在既有 AHCI `IssueStuck`；同 ELF `465b46f84cac…` 单跑 PASS，按环境形状记“不归因”，清除后 **106/106**。证据 `build/s1-matrix.log`、`build/s1-ahci-scratch-clean.log`。
+- **边界**：十分钟 fuzz 冒烟不等于长期无缺陷；CI 工作流本身未在 GitHub 在线执行；真机仍未验证。

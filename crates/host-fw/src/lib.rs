@@ -33,3 +33,5 @@ pub use verify::{verify, verify_into, Program, VerifyError};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod s1_boundary;

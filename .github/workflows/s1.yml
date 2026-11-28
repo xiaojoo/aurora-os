@@ -1,0 +1,81 @@
+name: s1-engineering-gates
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: cargo test --locked -p host-initramfs -p host-tcp -p host-fw -p host-svc
+      - run: python tools/gen_baseline_snapshot.py --check
+
+  mutation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: initramfs alignment mutation must fail for the named reason
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked -p host-initramfs --features fault-initramfs-no-align > mutation.log 2>&1
+          rc=$?
+          set -e
+          test "$rc" -ne 0
+          grep -q "data_is_four_byte_aligned_after_name" mutation.log
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: cargo +nightly miri setup
+      - run: MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test -p host-initramfs -p host-tcp -p host-fw -p host-svc
+
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [cpio_newc, tcp_reasm, tcp_sack, fw_parse, fw_verify, svc_unit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> target"
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600 -timeout=10 -rss_limit_mb=2048 -max_len=4096
+
+  kernel-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: x86_64-unknown-none
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo check --locked -p aurora-kernel --target x86_64-unknown-none
+      - run: python -m py_compile tools/aurora.py tools/gen_baseline_snapshot.py

@@ -4,7 +4,7 @@
 use super::*;
 
 /// 追加一条 newc 记录（头 110 字节 + 名 + 对齐 + 数据 + 对齐）。mode 用 POSIX st_mode。
-fn push(img: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) {
+pub(super) fn push(img: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) {
     let namesz = name.len() + 1;
     let mut h = String::from("070701");
     let fields = [0u32 /*ino*/, mode, 0, 0, 1 /*nlink*/, 0 /*mtime*/, data.len() as u32,
@@ -17,13 +17,13 @@ fn push(img: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) {
     img.extend_from_slice(data);
     while img.len() % 4 != 0 { img.push(0); }
 }
-fn build(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+pub(super) fn build(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
     let mut img = Vec::new();
     for (n, m, d) in entries { push(&mut img, n, *m, d); }
     push(&mut img, "TRAILER!!!", 0, &[]);
     img
 }
-const F: u32 = 0o100644; const D: u32 = 0o040755; const L: u32 = 0o120777;
+pub(super) const F: u32 = 0o100644; pub(super) const D: u32 = 0o040755; pub(super) const L: u32 = 0o120777;
 
 #[test]
 fn mount_counts_entries_and_looks_up() {
@@ -118,6 +118,7 @@ fn position_never_exceeds_size() {
     assert_eq!(f.position(), 100);
 }
 
+#[cfg(all(test, not(miri)))]
 mod props {
     use super::*;
     use proptest::prelude::*;
