@@ -642,6 +642,19 @@ fn sys_mprotect(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 }
 // ---------------------------------------------------------------- 70/71（ADR-177 文件族）
 
+/// 可写卷根目录文件名：`/NAME` 保留旧行为，`/w/NAME` 与 22 号挂载表对称。
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "fs-rw"))]
+fn writable_root_name(path: &str) -> Result<&str, u64> {
+    if path == "/w" {
+        return Err(E_NOT_SUPPORTED);
+    }
+    let name = path.strip_prefix("/w/").or_else(|| path.strip_prefix('/')).ok_or(E_INVALID)?;
+    if name.is_empty() || name.contains('/') {
+        return Err(E_NOT_SUPPORTED);
+    }
+    Ok(name)
+}
+
 /// 70：`fs_create` —— 在可写卷上建一个**空文件**（size 0）。
 ///
 /// `rdi`=路径、`rsi`=路径长 → 成功返回 0。
@@ -681,13 +694,10 @@ fn sys_fs_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Ok(path) = core::str::from_utf8(&buf[..len]) else {
         return E_INVALID;
     };
-    // 路径必须是绝对且不含子目录分隔：本切片只在根目录里建（ADR-118：只支持 8.3）
-    let Some(name) = path.strip_prefix('/') else {
-        return E_INVALID;
+    let name = match writable_root_name(path) {
+        Ok(name) => name,
+        Err(e) => return e,
     };
-    if name.is_empty() || name.contains('/') {
-        return E_NOT_SUPPORTED;
-    }
     let Some(_fsw) = crate::filesystem::fsw_lock::lock() else { return E_EXHAUSTED };
     let fs = match crate::filesystem::fs_rw::mount() {
         Ok(f) => f,
@@ -735,12 +745,10 @@ fn sys_fs_unlink(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Ok(path) = core::str::from_utf8(&buf[..len]) else {
         return E_INVALID;
     };
-    let Some(name) = path.strip_prefix('/') else {
-        return E_INVALID;
+    let name = match writable_root_name(path) {
+        Ok(name) => name,
+        Err(e) => return e,
     };
-    if name.is_empty() || name.contains('/') {
-        return E_NOT_SUPPORTED;
-    }
     let Some(_fsw) = crate::filesystem::fsw_lock::lock() else { return E_EXHAUSTED };
     let fs = match crate::filesystem::fs_rw::mount() {
         Ok(f) => f,
@@ -790,12 +798,10 @@ fn sys_file_append(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Ok(path) = core::str::from_utf8(&pbuf[..plen]) else {
         return E_INVALID;
     };
-    let Some(name) = path.strip_prefix('/') else {
-        return E_INVALID;
+    let name = match writable_root_name(path) {
+        Ok(name) => name,
+        Err(e) => return e,
     };
-    if name.is_empty() || name.contains('/') {
-        return E_NOT_SUPPORTED;
-    }
     let mut dbuf = [0u8; crate::filesystem::vfs::SECTOR_BYTES];
     match copy_from_user(frame.rdx, &mut dbuf[..dlen]) {
         Ok(n) if n == dlen => {}
@@ -1240,10 +1246,6 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 ///
 /// 预置失败（内存不足）只记日志，**不阻止进程启动**——
 /// 一个没有 stdio 但能跑的程序，比一个起不来的程序有用。
-#[cfg(feature = "handles")]
-/// stdio 是否已经预置过（每进程一个标记，避免重复建句柄）。
-static STDIO_DONE: [core::sync::atomic::AtomicBool; 64] = [const { core::sync::atomic::AtomicBool::new(false) }; 64];
-
 /// 惰性预置 stdio（ADR-187 决策 3）。
 ///
 /// ## 为什么惰性
@@ -1254,14 +1256,34 @@ static STDIO_DONE: [core::sync::atomic::AtomicBool; 64] = [const { core::sync::a
 /// 所以只在「真的要用 fd 0/1/2」时才建。
 #[cfg(feature = "handles")]
 fn ensure_stdio(gidx: usize, tid: u32, pid: u16, pgen: u32) {
-    if pid as usize >= STDIO_DONE.len() {
-        return;
+    // 状态住在 `ProcEntry` 里（见 `proc::proc_stdio_claim`）：按 `(槽, 世代)` 认领，
+    // 没有 pid 上限，槽被 reap 复用时状态随 `PROC_EMPTY` 复位。
+    //
+    // 三态：同一进程的多个线程同时第一次碰 stdio 时，只有一个 `Mine` 去预置；
+    // 其余看到 `Busy` 就让出 CPU 等它做完——否则它们会带着空 fd 表继续走、回 `E_BAD_FD`。
+    // 循环有界：认领者的预置是一次句柄分配 + 几次写，不会长时间占用；
+    // 即使认领者被杀（进程 reap ⇒ 状态变 `Gone`），循环也会因 `Gone` 而退出。
+    use crate::proc::StdioClaim;
+    let mut spins = 0u32;
+    loop {
+        match crate::proc::proc_stdio_claim(pid, pgen) {
+            StdioClaim::Mine => {
+                preset_std_for(gidx, tid, pid, pgen);
+                let _ = crate::proc::proc_stdio_finish(pid, pgen);
+                return;
+            }
+            StdioClaim::Done | StdioClaim::Gone => return,
+            StdioClaim::Busy => {
+                spins += 1;
+                if spins > 100_000 {
+                    // 认领者没在合理时间内收尾：不无限等，按"没有 stdio 但能跑"退出（ADR-187 决策 3）。
+                    crate::log_warn!("stdio: 进程 {} 等预置超时，放弃等待", pid);
+                    return;
+                }
+                crate::sched::yield_now();
+            }
+        }
     }
-    if STDIO_DONE[pid as usize].load(core::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    preset_std_for(gidx, tid, pid, pgen);
-    STDIO_DONE[pid as usize].store(true, core::sync::atomic::Ordering::Release);
 }
 
 #[cfg(feature = "handles")]
@@ -2235,7 +2257,18 @@ fn sys_process_kill_core(h: crate::handle::Handle, owner: (usize, u32)) -> u64 {
     if crate::sched::proc_id_of(me) == pid {
         return E_DENIED;
     }
-    crate::sched::kill_process_threads(pid) as u64
+    if let Some((aslot, _)) = crate::proc::proc_aspace(pid, pgen) {
+        // 启动失败时段映射可能还在调用者的 owned 袋里（16 号还没走到 adopt）。
+        // 先摘走并在锁外 Drop，否则重复启动只会把父袋填满。
+        crate::sched::discard_asmaps(me, aslot);
+    }
+    let killed = crate::sched::kill_process_threads(pid);
+    if killed == 0 {
+        // 启动失败可能只造出 Proc/AS，线程还没建。18 号仍要把这条半成品置成僵尸，
+        // 否则父侧 proc_reap 会被 Denied 挡住，进程槽与 Job 额度永久泄漏。
+        let _ = crate::proc::proc_terminate_empty(pid, pgen, 1);
+    }
+    killed as u64
 }
 
 /// ADR-135（30 号）：把串口日志环的"最近整行"拷进用户缓冲区。

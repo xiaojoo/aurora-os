@@ -833,7 +833,7 @@ pub fn dir_list<F: FnMut(&DirEnt)>(path: &[u8], mut f: F) -> Result<u32, RTError
 
 /// 顺序读一个文件，把每块交给回调（`cat` 用）。返回总字节数。
 pub fn cat_each<F: FnMut(&[u8])>(path: &[u8], mut f: F) -> Result<u64, RTError> {
-    let h = file_open(path, 0)?;
+    let h = open_read_fallback(path)?;
     let buf = crate::exec::chunk();
     let mut total = 0u64;
     loop {
@@ -854,6 +854,25 @@ pub fn cat_each<F: FnMut(&[u8])>(path: &[u8], mut f: F) -> Result<u64, RTError> 
     }
     let _ = handle_close(h);
     Ok(total)
+}
+
+/// `cat` 的读路径回退：先按原路径，找不到且是 `/NAME` 时再试 `/w/NAME`。
+/// 这让 `echo hi > a.txt; cat a.txt` 在 `fs-rw` 档成立，同时不改变绝对 `/w/...` 调用方。
+fn open_read_fallback(path: &[u8]) -> Result<Handle, RTError> {
+    match file_open(path, 0) {
+        Err(RTError::NOTFOUND) if path.starts_with(b"/") && !path.starts_with(b"/w/") => {
+            if path.len() + 2 > PATH_MAX { return Err(RTError::TOOLONG); }
+            let mut buf = [0u8; PATH_MAX + 2];
+            buf[0] = b'/'; buf[1] = b'w';
+            let mut i = 0usize;
+            while i < path.len() {
+                buf[i + 2] = path[i];
+                i += 1;
+            }
+            file_open(&buf[..path.len() + 2], 0)
+        }
+        other => other,
+    }
 }
 
 // ---------------------------------------------------------------------------

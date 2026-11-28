@@ -31,10 +31,9 @@ fn frame0() -> TrapFrame {
 
 /// 被杀的工人：登记到进程名下，然后**阻塞在等待队列上**等死。
 ///
-/// **为什么必须起真的线程**：18 号杀的是**线程**（`kill_process_threads` 扫 72 格
-/// 按 proc_id 认）。没有线程的进程被杀时，`proc_thread_exited` 没人调用 ⇒ 进程**不会**
-/// 变成僵尸（实测：本片第一版判据 `已终止=false`）——那种结局只能走 `proc_discard`
-/// 回滚，不是"杀"的形状。起一条线程，杀完才验得到"真收掉 1 条 + 进程已终止"。
+/// **为什么必须起真的线程**：18 号对空进程只会把它置成终止态（返回 0），
+/// 不会经历 `terminate_task → proc_thread_exited` 的线程收尾路径。起一条线程，
+/// 才能单独验证"真收掉 1 条 + 进程已终止"；空进程的终止/回收由第⑤格验证。
 ///
 /// **为什么阻塞而不是自旋**（第一版自旋 ⇒ 整档 HANG，实测）：自旋的工人 IF=0 占着
 /// CPU 不让出，被杀之前 BSP 等它就再也回不来（BACKLOG 记过的 wedge 形状：截断的
@@ -178,17 +177,21 @@ fn t_proc_kill() -> bool {
     //     造第二个 Job/Proc，按 pid 打 29 号（调用者名下有带 WRITE 的句柄）⇒ 能杀。
     let mut by_pid_ok = false;
     let mut no_cap_ok = false;
+    let mut empty_terminated = false;
+    let mut empty_reaped = false;
     if let Some((hj2, hp2, pid2, js2)) = make_job_proc(owner) {
-        // ⑤a 正样本：29 号按 pid 杀（那个进程没线程，杀掉 0 条也算成功返回 0）。
+        // ⑤a 正样本：29 号按 pid 杀。空进程没有线程可收，返回 0，但必须进入终止态，
+        // 否则启动失败留下的 Proc/AS 无法 reap（S5 重复 run 实测撞到的漏账）。
         let mut f5 = frame0();
         f5.rax = user::SYS_PROC_KILL_BY_PID;
         f5.rdi = u64::from(pid2);
         syscall_dispatch(&mut f5);
-        by_pid_ok = f5.rax == 0; // 没线程 ⇒ kill_process_threads 返回 0
+        by_pid_ok = f5.rax == 0;
+        empty_terminated = proc::proc_is_terminated(pid2);
+        empty_reaped = proc::proc_reap(pid2).is_ok();
 
         // ⑤b 负样本：**把唯一带 WRITE 的句柄关掉**之后，29 号按同一个 pid
         //     必须 -5（而不是照样能杀）——这证明 29 号不是"按 pid 直接操作"的旁路。
-        //     进程还在（没线程 ⇒ 杀不掉也还在），所以这里只测句柄反查这一格。
         let closed = handle::close(hp2, owner).is_ok();
         let mut f6 = frame0();
         f6.rax = user::SYS_PROC_KILL_BY_PID;
@@ -196,8 +199,7 @@ fn t_proc_kill() -> bool {
         syscall_dispatch(&mut f6);
         no_cap_ok = closed && f6.rax == crate::user::E_BAD_HANDLE;
 
-        // 清理第二组（进程没线程 ⇒ 走 discard；Job 销毁；句柄关掉）。
-        let _ = proc::proc_discard(pid2);
+        // 清理第二组：空进程已在 ⑤a reap；Job 销毁；句柄关掉。
         let _ = proc::job_destroy(js2);
         let _ = handle::close(hj2, owner);
     }
@@ -211,11 +213,11 @@ fn t_proc_kill() -> bool {
     }
 
     let ok = writable_ok && narrow_denied && type_ok && threads_ok && killed_ok && terminated_ok
-        && stale_ok && by_pid_ok && no_cap_ok && cleaned;
+        && stale_ok && by_pid_ok && empty_terminated && empty_reaped && no_cap_ok && cleaned;
     crate::log_info!(
-        "prockill: 判据={} 句柄带WRITE={} 收窄拒={} 类型拒={} 有线程={} 杀掉={} 已终止={} 句柄失效={} 按pid杀={} 无句柄拒={} 清理={}",
+        "prockill: 判据={} 句柄带WRITE={} 收窄拒={} 类型拒={} 有线程={} 杀掉={} 已终止={} 句柄失效={} 按pid杀={} 空进程终止={} 空进程回收={} 无句柄拒={} 清理={}",
         ok, writable_ok, narrow_denied, type_ok, threads_ok, killed_ok, terminated_ok, stale_ok,
-        by_pid_ok, no_cap_ok, cleaned
+        by_pid_ok, empty_terminated, empty_reaped, no_cap_ok, cleaned
     );
     ok
 }
@@ -349,5 +351,50 @@ fn t_proc_kill_batch() -> bool {
 }
 #[cfg(feature = "handles")]
 ktest!(KT_PROC_KILL_BATCH, t_proc_kill_batch);
+
+#[cfg(feature = "handles")]
+fn t_discard_asmaps() -> bool {
+    if sched::current_identity().is_none() {
+        sched::init_boot_task();
+    }
+    let Some(owner) = sched::current_identity() else { return false };
+    let Some((hj, hp, pid, job)) = make_job_proc(owner) else { return false };
+    let pgen = proc::proc_gen(pid).unwrap_or(0);
+    let Some((aslot, _)) = proc::proc_aspace(pid, pgen) else { return false };
+    let id = match crate::vmo::vmo_create(1) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let va = crate::mm::VirtAddr(0x2_4000_0000);
+    let mapping = match crate::vmo::vmo_map_slot(id, aslot, va, crate::mm::PageFlags::USER_RW) {
+        Ok(m) => m,
+        Err(_) => {
+            let _ = crate::vmo::vmo_unref(id);
+            return false;
+        }
+    };
+    let me = sched::current_id();
+    let before = sched::owned_of(me);
+    let pushed = sched::own_current(sched::OwnedItem::AsMap(mapping)).is_ok();
+    let during = sched::owned_of(me);
+    let removed = sched::discard_asmaps(me, aslot);
+    let after = sched::owned_of(me);
+    let leaf_gone = crate::mm::aspace_leaf_slot(aslot, va).is_none();
+    let _ = crate::vmo::vmo_unref(id);
+    let proc_clean = proc::proc_discard(pid).is_ok();
+    let job_clean = proc::job_destroy(job).is_ok();
+    let hj_clean = handle::close(hj, owner).is_ok();
+    let hp_clean = handle::close(hp, owner).is_ok();
+    let ok = pushed && during == before + 1 && removed == 1 && after == before
+        && leaf_gone && proc_clean && job_clean && hj_clean && hp_clean;
+    crate::log_info!(
+        "discard-asmaps: 判据={} 入袋={} 条数{}->{}->{} 摘={} 叶清={} 清理={}/{}/{}/{}",
+        ok, pushed, before, during, after, removed, leaf_gone, proc_clean, job_clean, hj_clean, hp_clean
+    );
+    ok
+}
+
+#[cfg(feature = "handles")]
+ktest!(KT_DISCARD_ASMAPS, t_discard_asmaps);
 
 ktest!(KT_PROC_KILL, t_proc_kill);

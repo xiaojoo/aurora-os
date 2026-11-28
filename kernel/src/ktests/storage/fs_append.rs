@@ -9,7 +9,7 @@ use crate::arch::x86_64::trap::TrapFrame;
 use crate::filesystem::{fs_rw, fsw_lock};
 use crate::filesystem::vfs_ro;
 use crate::ktest;
-use crate::user::{self, syscall_dispatch, SYS_FILE_APPEND, SYS_FS_CREATE, SYS_FS_UNLINK};
+use crate::user::{self, syscall_dispatch, SYS_FILE_APPEND, SYS_FILE_OPEN, SYS_FILE_READ, SYS_FS_CREATE, SYS_FS_UNLINK, SYS_HANDLE_CLOSE};
 use crate::{mm, sched};
 use core::sync::atomic::Ordering;
 
@@ -357,3 +357,57 @@ fn t_fs_append_concurrent() -> bool {
     ok
 }
 ktest!(KT_FS_APPEND_CONCURRENT, t_fs_append_concurrent);
+
+// R50：同一个 `/w/NAME` 路径必须能 70 建、80 写、22 读回；旧 `/NAME` 写行为继续保留。
+fn t_fs_r50_prefix_roundtrip() -> bool {
+    sched::init_boot_task();
+    sched::init_idle();
+    crate::arch::x86_64::cpu::mark_sched(0);
+    sched::start_workers();
+    crate::arch::x86_64::apic::timer_start().ok();
+    let Ok(pf) = mm::phys_alloc(0, mm::MOD_TEST) else { return false };
+    let path_va = mm::USER_MMAP_BASE + 0xB000;
+    let data_va = path_va + 0x400;
+    let Ok(_map) = mm::map(mm::VirtAddr(path_va), pf, mm::PageFlags::USER_RW) else { return false };
+    let name = b"/w/R50.TXT";
+    let legacy = b"/R50OLD.TXT";
+    put(path_va, name);
+    let mut f = blank_frame();
+    f.rax = SYS_FS_UNLINK; f.rdi = path_va; f.rsi = name.len() as u64; syscall_dispatch(&mut f);
+    f.rax = SYS_FS_CREATE; f.rdi = path_va; f.rsi = name.len() as u64; syscall_dispatch(&mut f);
+    let create = f.rax == 0;
+    put(data_va, b"R50");
+    f.rax = SYS_FILE_APPEND; f.rdi = path_va; f.rsi = name.len() as u64; f.rdx = data_va; f.r10 = 3; syscall_dispatch(&mut f);
+    let append = f.rax == 3;
+    put(data_va, &[0u8; 8]);
+    f.rax = SYS_FILE_OPEN; f.rdi = path_va; f.rsi = name.len() as u64; f.rdx = 0; syscall_dispatch(&mut f);
+    let opened = f.rax != user::E_BAD_HANDLE && (f.rax as i64) >= 0;
+    let read = if opened {
+        let h = f.rax;
+        f.rax = SYS_FILE_READ; f.rdi = h; f.rsi = data_va; f.rdx = 3; syscall_dispatch(&mut f);
+        let n = f.rax == 3;
+        f.rax = SYS_HANDLE_CLOSE; f.rdi = h; syscall_dispatch(&mut f);
+        n
+    } else { false };
+    let got = user::read_at(data_va).unwrap_or(0).to_le_bytes();
+    let content = read && got[..3] == *b"R50";
+    put(path_va, legacy);
+    f.rax = SYS_FS_UNLINK; f.rdi = path_va; f.rsi = legacy.len() as u64; syscall_dispatch(&mut f);
+    f.rax = SYS_FS_CREATE; f.rdi = path_va; f.rsi = legacy.len() as u64; syscall_dispatch(&mut f);
+    let legacy_create = f.rax == 0;
+    put(data_va, b"L");
+    f.rax = SYS_FILE_APPEND; f.rdi = path_va; f.rsi = legacy.len() as u64; f.rdx = data_va; f.r10 = 1; syscall_dispatch(&mut f);
+    let legacy_append = f.rax == 1;
+    put(path_va, name);
+    f.rax = SYS_FS_UNLINK; f.rdi = path_va; f.rsi = name.len() as u64; syscall_dispatch(&mut f);
+    let cleaned = f.rax == 0;
+    put(path_va, legacy);
+    f.rax = SYS_FS_UNLINK; f.rdi = path_va; f.rsi = legacy.len() as u64; syscall_dispatch(&mut f);
+    let cleaned = cleaned && f.rax == 0;
+    let ok = create && append && opened && content && legacy_create && legacy_append && cleaned;
+    crate::log_info!(
+        "r50-prefix: /w建={} /w写={} /w开={} /w读回={} 旧/NAME建={} 旧/NAME写={} 清理={} ⇒ {}",
+        create, append, opened, content, legacy_create, legacy_append, cleaned, ok);
+    ok
+}
+ktest!(KT_FS_R50_PREFIX, t_fs_r50_prefix_roundtrip);

@@ -26501,3 +26501,20 @@ PASS，按环境形状记“不归因”，判据不动。
 - 明确遗漏：NewReno/SACK/cookie 仍是纯函数未接内核；TCP listen/connect 产品路径仍未接通；
   `proc_reap` 未接 `runtime::exec` 产品路径；shell `<` 目前只有 grep 等命令消费，`run` 子进程直写
   console 不被 sink 捕获；fd 表扩容旧表仍无 retirement 登记会漏页；真机/VMware 未验证。
+
+## 599. exec 句柄泄漏与回收 + stdio 预置状态上移到进程表（ADR-271/274）（2026-11-28）【已验证】
+
+- **修 4/5（`user/runtime/src/{exec,elf}.rs`）**：`load` 的所有失败出口关文件/段 VMO；`create_seg_vmos` 建到第 k 个失败时回收前 k−1 个；`launch` 关父侧栈 VMO、SI VMO、控制台副本与 Thread 句柄；`run` 在 `wait_exit` 得 `Some` 后 `proc_reap`（超时仍不杀不收，待裁决）。
+- **修 6（`kernel/src/sched/{proc,user}.rs`）**：删 `STDIO_DONE[64]`；`ProcEntry` 新增 `stdio_state`（NONE/BUSY/DONE），`proc_stdio_claim/finish`，`ensure_stdio` 三态等待（`yield_now`，100_000 轮上限，**该数仍无依据**）。新 ktest `KT_STDIO_STATE` 五格全绿。
+- **补 7（ADR-274）**：启动失败时 runtime `kill → wait → reap`；18 号对零线程进程置终止态，并在 kill 前摘掉调用者 `owned` 袋里目标 AS 的段映射（`discard_asmaps`，锁内摘取、锁外 Drop）。新增 `KT_DISCARD_ASMAPS`；空转变异时 `摘=0 叶清=false` 证红，还原后 `handles 143/143 PASS`。
+- **重复外部程序实测**：自退出 `/EXIT.ELF` 连续 6 次全部 `exit=0`，`185/185` ktests、`verdict: PASS`；签名不符 `/HELLO.ELF` 连续 6 次全部 `error=-1`，修复前是首条 `-1`、后五条 `-6`。证据 `build/s5-exit-clean.log`、`build/s5-deny-clean.log`。
+- **R50（ADR-273）**：内核 70/71/80 接受 `/w/NAME`；shell **输出**重定向归一化到 `/w/`，输入 `<` 仍走只读根；`cat_each` 在 `/NAME` 不存在时回退 `/w/NAME`。首版前缀插入右移错一位（`/w5/...`）已由端到端探针证红并修正；`fs-rw 184/184 PASS`，串口 `R50 → R50\nX`、`qemu-exit=33`。
+- **布局回归**：首轮 `ahci-scratch` 不符合，HEAD 对照+二分定位到 `proc.rs` 新增通用清理代码改变非 handles 布局；特性门控与强制内联后恢复 PASS。
+- **门禁**：`check 21/21 PASS`；最终矩阵当轮 105/106，唯一 `fault-ahci-write-dir` 同 ELF `e4e5073ce649…` 单跑 PASS，清除后 106/106（环境形状，不归因）。真机未验证；第 5 条超时语义仍待裁决。
+
+## 600. 本轮取证口径（2026-11-28）
+
+- R50 红/绿：`build/s5-r50-mutant.out` / `build/s5-r50-clean.log`（绿证据同时确认 `< /PROJECT/DOCS/NESTED.TXT` 仍走只读根）。
+- S5 正常退出/拒启：`build/s5-exit-clean.log` / `build/s5-deny-clean.log`；拒启探针改写了 A3 启动脚本，故其 `verdict: FAIL` 是预期，不作为产品回归。
+- `discard_asmaps` 变异：`build/run-19343.log` 红、`build/s5-handles-clean.log` 绿。
+- 最终矩阵：`build/s5-final-matrix2.log`；唯一偏差同 ELF 清除证据 `build/s5-write-dir-clean.log`。

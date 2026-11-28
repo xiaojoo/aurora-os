@@ -436,7 +436,7 @@ fn run_one_redirected_with_stdin(console: u64, si_va: u64, seg: &[u8], st: &mut 
             keep_going = if parsed.cmd.is_empty() { true } else { registry::dispatch(console, si_va, &parsed, st) };
         }
         Some((kind, t)) => {
-            let Some(ol) = registry::resolve_redir_path(st, t, &mut obuf) else { redir_err(console, RM_WRITE); registry::set_stdin(&[]); return true; };
+            let Some(ol) = registry::resolve_write_path(st, t, &mut obuf) else { redir_err(console, RM_WRITE); registry::set_stdin(&[]); return true; };
             let op = obuf.get(..ol).unwrap_or(&[]);
             sink_begin();
             keep_going = if parsed.cmd.is_empty() { true } else { registry::dispatch(console, si_va, &parsed, st) };

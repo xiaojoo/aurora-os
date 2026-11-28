@@ -153,9 +153,23 @@ pub fn parse(b: &[u8], file_len: u64) -> Result<Image, RTError> {
 pub fn create_seg_vmos(img: &Image) -> Result<([Handle; MAX_SEGS], usize), RTError> {
     let mut sv = [0u64; MAX_SEGS];
     for i in 0..img.nseg {
-        let s = *img.segs.get(i).ok_or(RTError::INVALID)?;
-        let pages = s.memsz.checked_add(PAGE - 1).ok_or(RTError::TOOLONG)?.checked_div(PAGE).ok_or(RTError::INVALID)? as usize;
-        *sv.get_mut(i).ok_or(RTError::INVALID)? = vmo_create(pages)?;
+        // 失败回滚：建第 i 个出错时，前 i 个已经占了全局 VMO 配额，必须关掉（否则每次失败漏 i 个）。
+        let step: Result<(), RTError> = (|| {
+            let s = *img.segs.get(i).ok_or(RTError::INVALID)?;
+            let pages = s.memsz.checked_add(PAGE - 1).ok_or(RTError::TOOLONG)?.checked_div(PAGE).ok_or(RTError::INVALID)? as usize;
+            *sv.get_mut(i).ok_or(RTError::INVALID)? = vmo_create(pages)?;
+            Ok(())
+        })();
+        if let Err(e) = step {
+            let mut k = 0usize;
+            while k < i {
+                if let Some(h) = sv.get(k) {
+                    let _ = crate::handle_close(*h);
+                }
+                k += 1;
+            }
+            return Err(e);
+        }
     }
     Ok((sv, img.nseg))
 }

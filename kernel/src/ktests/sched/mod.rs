@@ -11,3 +11,6 @@ mod prockill;
 // ADR-270：83 号 proc_reap 的九格判据。
 #[cfg(feature = "handles")]
 mod proc_reap;
+// ADR-271：stdio 预置状态（挂在 ProcEntry 上）的五格判据。
+#[cfg(feature = "handles")]
+mod stdio_state;

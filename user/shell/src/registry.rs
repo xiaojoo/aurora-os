@@ -1117,6 +1117,25 @@ pub fn resolve_redir_path(st: &ShellState, target: &[u8], out: &mut [u8; 160]) -
     resolve_path(st, Some(target), out)
 }
 
+/// 输出重定向统一走 `/w` 挂载点；输入重定向仍用只读根解析。
+pub fn resolve_write_path(st: &ShellState, target: &[u8], out: &mut [u8; 160]) -> Option<usize> {
+    let n = resolve_path(st, Some(target), out)?;
+    if out.get(0) == Some(&b'/') && out.get(1) == Some(&b'w')
+        && (n == 2 || out.get(2) == Some(&b'/'))
+    {
+        return Some(n);
+    }
+    if n + 2 > out.len() { return None; }
+    let mut i = n;
+    while i > 0 {
+        *out.get_mut(i + 1)? = *out.get(i - 1)?;
+        i -= 1;
+    }
+    *out.get_mut(0)? = b'/';
+    *out.get_mut(1)? = b'w';
+    Some(n + 2)
+}
+
 #[inline(never)]
 fn resolve_path(st: &ShellState, arg: Option<&[u8]>, out: &mut [u8; 160]) -> Option<usize> {
     let arg: &[u8] = match arg {

@@ -413,6 +413,7 @@ public_api = [
   "sched::wait_for_task",
   "sched::wait_for_proc",
   "sched::adopt_asmaps",
+  "sched::discard_asmaps",
   # S5c-2：产品路径要核"映射真搬进子线程了"（owned_of）与"首帧落在哪"（task_frame）。
   # 两者本来只服务用例，现在 main.rs 的 init 也引用 ⇒ 按门禁口径登记。
   "sched::owned_of",
@@ -425,12 +426,17 @@ public_api = [
   "proc::proc_live",
   "proc::proc_create",
   "proc::proc_discard",
+  "proc::proc_terminate_empty",
   "proc::proc_attach_thread",
   "proc::proc_detach_thread",
   "proc::proc_aspace",
   # ADR-180：fd 表的主人挂在进程上。
   "proc::proc_fd_table",
   "proc::proc_set_fd_table",
+  # ADR-187（STDIO_DONE 修复）：stdio 预置标记住在进程表里，按 (槽,世代) 原子认领。
+  "proc::proc_stdio_claim",
+  "proc::proc_stdio_finish",
+  "proc::StdioClaim",
   "proc::proc_set_aspace",
   "proc::job_charge_pages",
   "proc::job_refund_pages",

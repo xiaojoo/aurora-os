@@ -11,9 +11,9 @@
 
 use crate::elf::{self, Image, PAGE};
 use crate::{
-    file_open, file_read, file_stat, handle_close, handle_dup, process_create, process_start,
-    process_wait, thread_create, vmo_create, vmo_map, vmo_write, Handle, RTError, RIGHT_READ,
-    RIGHT_TRANSFER, RIGHT_WRITE, ROLE_LOG,
+    file_open, file_read, file_stat, handle_close, handle_dup, proc_reap, process_create,
+    process_kill, process_start, process_wait, thread_create, vmo_create, vmo_map, vmo_write, Handle, RTError,
+    RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE, ROLE_LOG,
 };
 
 /// 顺序读块大小（也是头块大小）：4 KiB 够放 e_ehdr(64) + 16 条 phdr(56)。
@@ -95,10 +95,28 @@ pub struct Loaded {
 /// 无 24 号 seek 的构建也能用：顺序读块 + 按段过滤（[`elf::write_chunk`]）。
 pub fn load(path: &[u8]) -> Result<Loaded, RTError> {
     let fh = file_open(path, 0)?;
+    let r = load_inner(fh);
+    // 无论成败都在这里关文件句柄：内层不再各自 `handle_close(fh)`，避免漏关或双关。
+    let _ = handle_close(fh);
+    r
+}
+
+/// 关掉一组段 VMO（`n` = 实际段数）。失败回滚与 `run` 的成功后清理共用；
+/// 逐个关、忽略单个失败（回滚不能因为一个坏句柄漏掉其余的）。
+pub fn close_segs(segs: &[Handle; elf::MAX_SEGS], n: usize) {
+    let mut i = 0usize;
+    while i < n && i < elf::MAX_SEGS {
+        if let Some(h) = segs.get(i) {
+            let _ = handle_close(*h);
+        }
+        i += 1;
+    }
+}
+
+fn load_inner(fh: Handle) -> Result<Loaded, RTError> {
     let st = match file_stat(fh) {
         Ok(s) => s,
         Err(e) => {
-            let _ = handle_close(fh);
             return Err(e);
         }
     };
@@ -106,7 +124,6 @@ pub fn load(path: &[u8]) -> Result<Loaded, RTError> {
     let n = match file_read(fh, buf) {
         Ok(n) => n,
         Err(e) => {
-            let _ = handle_close(fh);
             return Err(e);
         }
     };
@@ -115,14 +132,12 @@ pub fn load(path: &[u8]) -> Result<Loaded, RTError> {
         let head = match buf.get(..n) {
             Some(h) => h,
             None => {
-                let _ = handle_close(fh);
                 return Err(RTError::INVALID);
             }
         };
         match elf::parse(head, st.size() as u64) {
             Ok(i) => i,
             Err(e) => {
-                let _ = handle_close(fh);
                 return Err(e);
             }
         }
@@ -130,7 +145,6 @@ pub fn load(path: &[u8]) -> Result<Loaded, RTError> {
     let (segs, _) = match elf::create_seg_vmos(&img) {
         Ok(v) => v,
         Err(e) => {
-            let _ = handle_close(fh);
             return Err(e);
         }
     };
@@ -139,12 +153,12 @@ pub fn load(path: &[u8]) -> Result<Loaded, RTError> {
         let head = match buf.get(..n) {
             Some(h) => h,
             None => {
-                let _ = handle_close(fh);
+                close_segs(&segs, img.nseg);
                 return Err(RTError::INVALID);
             }
         };
         if let Err(e) = elf::write_chunk(&img, &segs, head, 0) {
-            let _ = handle_close(fh);
+            close_segs(&segs, img.nseg);
             return Err(e);
         }
     }
@@ -154,7 +168,7 @@ pub fn load(path: &[u8]) -> Result<Loaded, RTError> {
         let k = match file_read(fh, chunk()) {
             Ok(k) => k,
             Err(e) => {
-                let _ = handle_close(fh);
+                close_segs(&segs, img.nseg);
                 return Err(e);
             }
         };
@@ -164,18 +178,17 @@ pub fn load(path: &[u8]) -> Result<Loaded, RTError> {
         let part = match chunk().get(..k) {
             Some(p) => p,
             None => {
-                let _ = handle_close(fh);
+                close_segs(&segs, img.nseg);
                 return Err(RTError::INVALID);
             }
         };
         if let Err(e) = elf::write_chunk(&img, &segs, part, off) {
-            let _ = handle_close(fh);
+            close_segs(&segs, img.nseg);
             return Err(e);
         }
         off += k as u64;
         total += k as u64;
     }
-    let _ = handle_close(fh);
     Ok(Loaded { img, segs, bytes: total })
 }
 
@@ -185,16 +198,52 @@ pub fn load(path: &[u8]) -> Result<Loaded, RTError> {
 /// 以 `ROLE_LOG` 转移给子进程——既有产物（hello/shell）认的就是这个角色号。
 pub fn launch(l: &Loaded, console: Handle, job: Handle, argv0: &[u8]) -> Result<Handle, RTError> {
     let proc = process_create(job)?;
+    // 本函数自己建的句柄（栈/SI/控制台副本）。成功与失败都要关：16 号已把需要的页以
+    // 映射/转移的形式交给子进程，父侧这几个句柄再留着只是在吃全局 16 个 VMO 的配额
+    // （实测：三段 ELF 每次 `run` 占 5 个，约第三次起 `vmo_create` 回 -6）。
+    let mut own = [0u64; 3];
+    let r = launch_inner(l, console, job, argv0, proc, &mut own);
+    let mut i = 0usize;
+    while i < own.len() {
+        if let Some(h) = own.get(i) {
+            if *h != 0 {
+                let _ = handle_close(*h);
+            }
+        }
+        i += 1;
+    }
+    if r.is_err() {
+        // 16 号拒启（签名/形状）或前面任一步失败，都已留下 Proc 记录。先杀/置终止，
+        // 再等结局并 reap；否则下一次 11 号会撞 Job 额度或进程槽耗尽。
+        let _ = process_kill(proc);
+        let _ = wait_exit(proc, 1_000);
+        let _ = proc_reap(proc);
+    }
+    r
+}
+
+fn launch_inner(
+    l: &Loaded,
+    console: Handle,
+    _job: Handle,
+    argv0: &[u8],
+    proc: Handle,
+    own: &mut [u64; 3],
+) -> Result<Handle, RTError> {
     // 逐段映射（14 号；VA 对账在 map_segs 里，内核给了别的地址就明确拒）。
     elf::map_segs(proc, &l.img, &l.segs)?;
     // 栈：一页，放在镜像末尾之后留 4 页空隙（与 execprobe 的布局同一条算式）。
     let stack_va = (l.img.stack_top - PAGE) + 4 * PAGE;
     let stack_top = stack_va + PAGE;
     let stack_vmo = vmo_create(1)?;
+    if let Some(s) = own.get_mut(0) { *s = stack_vmo; }
     vmo_map(proc, stack_vmo, stack_va, true, false)?;
     // SI 页：头 24 字节 + 一条 ROLE_LOG 描述（控制台的副本）。
     let si = vmo_create(1)?;
+    if let Some(s) = own.get_mut(1) { *s = si; }
     let con_dup = handle_dup(console, RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER)?;
+    if let Some(s) = own.get_mut(2) { *s = con_dup; }
+    // `con_dup` 是 `ROLE_LOG` 转移给子进程的那份：转移成功后内核已接管，父侧**不**再关它（见下方注释）。
     // **逐字节写，不用 `copy_from_slice`/`to_le_bytes`**：两者都会在 `.rodata` 里落常量
     // （前者是长度断言的格式化串，后者是临时数组），用户镜像基址在 4 GiB 之上 ⇒
     // `R_X86_64_32S`（A3 全程撞了四族，统一解法见 ADR-131）。
@@ -228,7 +277,9 @@ pub fn launch(l: &Loaded, console: Handle, job: Handle, argv0: &[u8]) -> Result<
     let mapped = vmo_map(proc, si, si_va, false, false)?;
     // 15 号（entry/栈顶来自段表）→ 16 号（首参 = SI 页在子 AS 里的 VA）。
     let th = thread_create(proc, l.img.entry, stack_top, 0)?;
-    process_start(proc, th, si, mapped)?;
+    let started = process_start(proc, th, si, mapped);
+    let _ = handle_close(th);
+    started?;
     Ok(proc)
 }
 
@@ -246,6 +297,20 @@ pub fn wait_exit(proc: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> 
 /// "还在跑"，而不是替使用者开枪——18 号杀进程是个独立决定）。
 pub fn run(path: &[u8], console: Handle, job: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> {
     let l = load(path)?;
-    let proc = launch(&l, console, job, path)?;
-    wait_exit(proc, timeout_ms)
+    let proc = match launch(&l, console, job, path) {
+        Ok(p) => p,
+        Err(e) => {
+            close_segs(&l.segs, l.img.nseg);
+            return Err(e);
+        }
+    };
+    // 16 号之后段 VMO 已由内核 `adopt_asmaps` 接管映射，父侧句柄不再需要。
+    close_segs(&l.segs, l.img.nseg);
+    let r = wait_exit(proc, timeout_ms);
+    // 只在**确实收工**（Some）时回收：reap 只收僵尸；超时仍在跑的进程不能收（也不替使用者杀它）。
+    if let Ok(Some(_)) = r {
+        // 成功后内核已关掉 `proc` 句柄，不再 handle_close；失败（比如已被别处收过）无害，忽略。
+        let _ = proc_reap(proc);
+    }
+    r
 }

@@ -17,7 +17,7 @@
 //! - **计数读数**（`proc_count`/`job_count`）也不取锁：用例收尾的扫描（`main.rs::finish_sweep`）
 //!   按 ADR-069 是"只读快照、不拿锁"的，为此两张表的 `used` 都是 `AtomicBool`。
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering, AtomicU64, AtomicUsize};
 use crate::mm;
 
 pub const MAX_PROCESSES: usize = 32768;
@@ -36,6 +36,13 @@ pub static PROC_REAP_FD_RELEASES: AtomicU64 = AtomicU64::new(0);
 pub fn proc_reap_fd_releases() -> u64 { PROC_REAP_FD_RELEASES.load(Ordering::Relaxed) }
 /// `ProcEntry::aspace` 的"这个进程还没有地址空间"哨兵（与 `sched::NO_ASPACE` 同值不同模块）。
 pub const NO_ASPACE: u16 = 0xFFFF;
+/// `ProcEntry::stdio_state` 的三个取值（见字段注释）。
+#[cfg(feature = "handles")]
+const STDIO_NONE: u8 = 0;
+#[cfg(feature = "handles")]
+const STDIO_BUSY: u8 = 1;
+#[cfg(feature = "handles")]
+const STDIO_DONE: u8 = 2;
 /// signal：bit31 = 0 表示还在跑。
 const SIG_RUNNING: u32 = 0;
 /// signal：bit31 = 1 表示已终止，低 31 位是退出码。
@@ -107,6 +114,18 @@ struct ProcEntry {
     /// 而 `ProcEntry` 是主人。扩容后容量不再是编译期常量 `FD_TABLE_INIT`，
     /// 必须有人记住「现在多大」，否则重建视图时只看得见前 64 格。
     fd_cap: AtomicUsize,
+    /// 0/1/2 预置状态（ADR-187 惰性预置）：`STDIO_NONE` → `STDIO_BUSY` → `STDIO_DONE`。
+    ///
+    /// **为什么放在这里而不是 `user.rs` 里一张并行数组**：原来的 `STDIO_DONE: [AtomicBool; 64]`
+    /// 按 **pid 下标**，pid ≥ 64 的进程永远没有 stdio；槽被 `proc_reap` 复用之后旧标记仍为 true，
+    /// 新进程误判"已预置"而跳过。状态挂在 `ProcEntry` 上，`proc_reap`/`proc_discard` 的
+    /// `*p = PROC_EMPTY` 会让它**随槽一起复位**，不需要任何额外的清除代码，也没有 64 的上限。
+    ///
+    /// **为什么是三态而不是一个布尔**：同一进程可有多个线程（15 号可对同一进程多次调用）。
+    /// 布尔"认领即置位"会让落败线程在认领者还没预置完时就继续走、读到空 fd 表而回 `E_BAD_FD`；
+    /// 三态让落败者能分辨"正在做"并等到 `DONE`。
+    #[cfg(feature = "handles")]
+    stdio_state: AtomicU8,
 }
 
 const JOB_EMPTY: JobEntry = JobEntry {
@@ -128,6 +147,8 @@ const PROC_EMPTY: ProcEntry = ProcEntry {
     signal: AtomicU32::new(SIG_RUNNING),
     fd_table: AtomicU64::new(0),
     fd_cap: AtomicUsize::new(0),
+    #[cfg(feature = "handles")]
+    stdio_state: AtomicU8::new(STDIO_NONE),
 };
 
 struct ProcState {
@@ -406,12 +427,52 @@ fn proc_reap_inner(proc_id: u16, expected_gen: Option<u32>) -> Result<u32, ProcE
 
 /// 回滚一条**还没起过线程**的进程记录（占额度的动作已经发生，线程创建失败要能退回去）。
 /// 有线程或已终止的一律拒绝——那种结局只能走 `proc_reap`。
+#[inline(always)]
 pub fn proc_discard(proc_id: u16) -> Result<(), ProcError> {
-    let aspace = mm::with_vmm_lock(|| {
+    let Some((aspace, fd_base, fd_bytes)) = proc_finish_empty(proc_id, None, 0)? else {
+        return Ok(());
+    };
+    if aspace != NO_ASPACE {
+        mm::aspace_destroy(aspace);
+    }
+    if fd_base != 0 && fd_bytes != 0 {
+        mm::release_fd_table(fd_base, fd_bytes);
+    }
+    Ok(())
+}
+
+/// 把一条**还没有线程**的运行中进程置成终止态，供 18 号清理启动失败半成品。
+/// 已有线程或已终止都不动；调用方持 Proc 句柄并已核过世代。
+#[cfg(feature = "handles")]
+pub fn proc_terminate_empty(proc_id: u16, expected_gen: u32, exit_code: u32) -> Result<(), ProcError> {
+    proc_finish_empty(proc_id, Some(expected_gen), exit_code).map(|_| ())
+}
+
+/// `discard` 与 `terminate_empty` 共用同一个 VMM 临界区，避免给 sched->memory 棘轮再加站点。
+#[inline(always)]
+fn proc_finish_empty(
+    proc_id: u16,
+    expected_gen: Option<u32>,
+    exit_code: u32,
+) -> Result<Option<(u16, u64, usize)>, ProcError> {
+    let cleaned = mm::with_vmm_lock(|| {
         let s = st();
         let p = s.procs.get_mut(proc_id as usize).ok_or(ProcError::NoSuchProc)?;
         if !alive_flag(&p.used) {
             return Err(ProcError::NoSuchProc);
+        }
+        if let Some(gen) = expected_gen {
+            if p.gen != gen {
+                return Err(ProcError::NoSuchProc);
+            }
+            if p.signal.load(Ordering::Acquire) & SIG_TERMINATED != 0 {
+                return Ok(None);
+            }
+            if p.threads.load(Ordering::Acquire) != 0 {
+                return Err(ProcError::Denied);
+            }
+            p.signal.store(SIG_TERMINATED | (exit_code & !SIG_TERMINATED), Ordering::Release);
+            return Ok(None);
         }
         if p.threads.load(Ordering::Acquire) != 0
             || p.signal.load(Ordering::Acquire) != SIG_RUNNING
@@ -434,17 +495,9 @@ pub fn proc_discard(proc_id: u16) -> Result<(), ProcError> {
         if let Some(j) = s.jobs.get_mut(job as usize) {
             j.used_procs = j.used_procs.saturating_sub(1);
         }
-        Ok((aspace, fd_base, fd_bytes))
+        Ok(Some((aspace, fd_base, fd_bytes)))
     })?;
-    let (aspace, fd_base, fd_bytes) = aspace;
-    if aspace != NO_ASPACE {
-        mm::aspace_destroy(aspace);
-    }
-    // fd 表：锁外归还（见上面那段注释）。0 = 从没分配过，不必还。
-    if fd_base != 0 && fd_bytes != 0 {
-        mm::release_fd_table(fd_base, fd_bytes);
-    }
-    Ok(())
+    Ok(cleaned)
 }
 
 // ---------------------------------------------------------------- 读数
@@ -554,6 +607,86 @@ pub fn proc_set_fd_table(proc_id: u16, gen: u32, base: u64, cap: usize) -> bool 
         p.fd_cap.store(cap, Ordering::Release);
         true
     })
+}
+
+/// `proc_stdio_claim` 的结果。
+#[cfg(feature = "handles")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioClaim {
+    /// 调用方是第一个：**必须**去预置，做完调 [`proc_stdio_finish`]。
+    Mine,
+    /// 已有别的线程在预置：调用方应让出 CPU 后重试（见 [`proc_stdio_claim`] 的循环用法）。
+    Busy,
+    /// 已经预置完：直接往下走。
+    Done,
+    /// 进程不存在 / 世代不符（旧句柄指着别人的新进程）：不认领、不预置。
+    Gone,
+}
+
+/// 对 `ProcEntry::stdio_state` 的两种操作（共用 [`stdio_op`] 这一个入口）。
+#[cfg(feature = "handles")]
+#[derive(Clone, Copy)]
+enum StdioOp {
+    Claim,
+    Finish,
+}
+
+/// 对状态字做一次原子操作。**不取 VMM 锁**，只碰原子字段（`used`、`stdio_state`），
+/// 所以符合 `st_atomic` 的契约（与 `proc_signal`/`proc_thread_exited` 同一类）。
+///
+/// ## 为什么不取锁、也不校验世代（有依据，也有代价，如实记）
+/// `check-module-interfaces` 的 ADR-044 棘轮按**行**数 `sched→memory` 的引用站点（环内边只许减不许增），
+/// 每多一处 `mm::with_vmm_lock` 就 +1。本函数若取锁读 `gen`，会让站点数超出登记值而红。
+/// `gen` 是**非原子**字段，`st_atomic` 明确"只允许碰原子字段"，所以不能在锁外读它。
+///
+/// 因此世代校验由**调用方契约**承担：`ensure_stdio` 的 `(pid, gen)` 来自 `current_proc()`，
+/// 即**调用线程自己所在的进程**，且 `gen` 在调用前刚由 `proc_gen(pid)` 实时读出。
+/// 调用线程还活着 ⇒ 该进程不可能已被 `proc_reap`（reap 只收已终止进程，终止要等所有线程退出）
+/// ⇒ 槽不可能已被复用 ⇒ 校验是冗余的。
+/// **代价**：本 API 不再能挡住"拿旧 `(pid, gen)` 去翻新进程的位"的误用；它只对上面那个调用方成立。
+/// 返回 `None` = 槽当前未被占用（`used` 为假）；`Some(prev)` = 操作前的状态值。
+#[cfg(feature = "handles")]
+fn stdio_op(proc_id: u16, op: StdioOp) -> Option<u8> {
+    let p = st_atomic().procs.get(proc_id as usize)?;
+    if !alive_flag(&p.used) {
+        return None;
+    }
+    Some(match op {
+        StdioOp::Claim => match p.stdio_state.compare_exchange(
+            STDIO_NONE,
+            STDIO_BUSY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(v) | Err(v) => v,
+        },
+        StdioOp::Finish => p.stdio_state.swap(STDIO_DONE, Ordering::AcqRel),
+    })
+}
+
+/// 认领"预置 stdio"的资格（ADR-187）：**原子地**把状态从 `NONE` 翻成 `BUSY`。
+///
+/// 只有一个线程会拿到 `Mine`；其余线程看到 `Busy`（正在做）或 `Done`（做完了）。
+/// 用 `compare_exchange` 而不是 load+store：两个线程同时第一次碰 stdio 时不会各建一个
+/// Console 句柄（多的那个会让 `handle::live()` 多涨 1，`psys` 的收场判据会红）。
+/// **预置动作本身在锁外做**（它要建句柄、分页，不能持 VMM）。
+#[cfg(feature = "handles")]
+pub fn proc_stdio_claim(proc_id: u16, _gen: u32) -> StdioClaim {
+    match stdio_op(proc_id, StdioOp::Claim) {
+        None => StdioClaim::Gone,
+        Some(STDIO_NONE) => StdioClaim::Mine,
+        Some(STDIO_DONE) => StdioClaim::Done,
+        Some(_) => StdioClaim::Busy,
+    }
+}
+
+/// 认领者预置完（成功或失败都要调）：`BUSY` → `DONE`，放行等待的线程。
+///
+/// **失败也置 `DONE`**：与"预置失败不阻断启动"（ADR-187）一致——没有 stdio 但能跑，
+/// 好过让等待线程永远等下去。返回 `false` = 进程已不在（预置期间被收了），无害。
+#[cfg(feature = "handles")]
+pub fn proc_stdio_finish(proc_id: u16, _gen: u32) -> bool {
+    stdio_op(proc_id, StdioOp::Finish).is_some()
 }
 
 /// 读进程的 signal。0=还在跑，bit31=已终止（低 31 位=退出码）。

@@ -2430,6 +2430,39 @@ pub fn adopt_asmaps(parent: usize, child: usize, as_slot: u16) -> Result<usize, 
     Ok(moved)
 }
 
+/// 摘掉创建者袋里"目标 AS = `as_slot`"的共享映射，锁内取走、锁外 Drop。
+/// 18 号清理启动失败半成品时用：`adopt_asmaps` 没执行过的映射仍归父任务，
+/// 只 reap 子 AS 不会把这些父袋条目交回来，重复启动会把父袋填满。
+#[cfg(feature = "handles")]
+pub fn discard_asmaps(parent: usize, as_slot: u16) -> usize {
+    if parent >= MAX_TASKS_TOTAL {
+        return 0;
+    }
+    let cpu = cpu_of(parent);
+    let mut bag: [Option<OwnedItem>; MAX_OWNED] = core::array::from_fn(|_| None);
+    let moved = {
+        let mut s = rq(cpu);
+        let psl = slot_of(parent);
+        let mut n = 0usize;
+        let mut w = 0usize;
+        for i in 0..MAX_OWNED {
+            let take = matches!(&s.tasks[psl].owned.items[i],
+                Some(OwnedItem::AsMap(m)) if m.as_slot() == Some(as_slot));
+            if take {
+                bag[n] = s.tasks[psl].owned.items[i].take();
+                n += 1;
+            } else if s.tasks[psl].owned.items[i].is_some() {
+                s.tasks[psl].owned.items[w] = s.tasks[psl].owned.items[i].take();
+                w += 1;
+            }
+        }
+        s.tasks[psl].owned.n = w;
+        n
+    };
+    drop(bag);
+    moved
+}
+
 /// 收掉一个进程的全部线程（**P6b：18 `process_kill`**，使用者裁决"全表扫 72 格按 proc_id 认"）。
 /// 不新加每进程线程名单：那张表要维护"槽位复用/收工漏摘"一组新不变量，而今天只有 4 个进程、
 /// 72 格扫一遍的成本可忽略。**逐个在锁外 terminate**（`terminate_task` 自己取放 RUNQ），
