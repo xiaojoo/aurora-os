@@ -8813,6 +8813,15 @@ def check_perf_compare() -> list[str]:
     return []
 
 
+def check_sbom_formats() -> list[str]:
+    proc = subprocess.run([sys.executable, str(ROOT / "tools" / "test_sbom_convert.py")],
+                          cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if proc.returncode != 0:
+        return [proc.stdout.strip() or "SBOM 标准格式转换自测非零退出"]
+    return []
+
+
 def do_check(elf: Path | None) -> int:
     gates = {
         "check-lints-wired": lambda: check_lints_wired(),
@@ -8838,6 +8847,7 @@ def do_check(elf: Path | None) -> int:
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-aurorafs-format": lambda: check_aurorafs_format(),
         "check-perf-compare": lambda: check_perf_compare(),
+        "check-sbom-formats": lambda: check_sbom_formats(),
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
     }
     rc = 0

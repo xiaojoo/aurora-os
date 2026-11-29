@@ -24,9 +24,9 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 `build` / `image` / `run` / `test` / `bench` / `check` / `ktests` / `release`。
 不要凭印象编命令或参数；不确定就跑 `--help`。
 
-- `check`：**24 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
+- `check`：**25 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
   fat32-ports、net-pattern、sha-primitives、sig-anchor、pkg-manifest、sbom、matrix-wiring、verdict、**syscall-abi-arms**、
-  **capacity-baseline**、**ktest-anchors**、**doc-numbers**、**aurorafs-format**、**perf-compare**、nofloat）。
+  **capacity-baseline**、**ktest-anchors**、**doc-numbers**、**aurorafs-format**、**perf-compare**、**sbom-formats**、nofloat）。
   `check-syscall-abi-arms` 是 2026-11-21 加的，**三条判据**：①用户态 `syscall_abi(SYS_X)` 的每个名字，内核分派表里必须有同名臂；
   ②53/54 不许挂原始以太网帧的 handler（两族语义不合并）；③（ADR-176）内核**声明**的每个 `pub const SYS_X` 也必须有臂，
   豁免仅 `SYS_RESERVED_FIRST/LAST`（哨兵）与 `SYS_NOT_A_NUMBER`（99，专供「未知号回 -1」的负样本）。
@@ -97,6 +97,8 @@ S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒
 **2026-11-29 S7 首片**：ADR-283 与 `host-pvclock` 纯函数层已落地，稳定双版本读取、32 位原子读模型、u128 换算、正/负 shift、TSC 回绕与溢出拒绝 **8/8**；宿主六包 **368/368**、`check 23/23`。版本/shift 两个变异均证红。尚未接 CPUID/MSR/时钟源、virtio 扩展、Firecracker、ACPI S5/RTC；KVM 实机与三云未验证。
 
 **2026-11-29 S8 首片**：ADR-284 的 5% 性能回归比较器已落地，Decimal 阈值、高低方向、恰好 5% 通过、缺失/非有限/零基线失败关闭，8 个 Python 测试通过；新增 `check-perf-compare`，`check 24/24`。尚未接真实指标生产者、历史基线、三云 72 小时或 200 次整链证据。
+
+**2026-11-29 S9 首片**：ADR-285 的 SBOM→SPDX 2.3/CycloneDX 1.6 确定性转换器与 5 个测试通过，新增 `check-sbom-formats`，`check 25/25`；`SECURITY.md`、发布清单与 LTS 政策已作为明确标注的草案落库。私密报告渠道、审计供应商/预算、生产钥匙、三云 72 小时、200 次整链与 v1.0 发布仍未配置/未验证。
 
 **这一节只写实测过的。** 2026-11-21 的旧快照保留在 BACKLOG；不要再把旧容量或旧缺口当现状。
 
