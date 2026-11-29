@@ -48,6 +48,7 @@ pub enum RecordError {
     Reserved,
     Checksum,
     Used,
+    Padding,
 }
 
 fn record_slot(slot: Slot) -> u8 {
@@ -141,6 +142,26 @@ pub fn decode_record(bytes: &[u8; RECORD_BYTES]) -> Result<AllocatorRecord, Reco
         ]);
     }
     Ok(AllocatorRecord { slot, generation: record_read_u64(bytes, 16), used, bitmap })
+}
+
+pub fn encode_record_sector(
+    record: &AllocatorRecord,
+    out: &mut [u8; crate::SLOT_BYTES],
+) -> Result<(), RecordError> {
+    let mut encoded = [0u8; RECORD_BYTES];
+    encode_record(record, &mut encoded)?;
+    out.fill(0);
+    out[..RECORD_BYTES].copy_from_slice(&encoded);
+    Ok(())
+}
+
+pub fn decode_record_sector(bytes: &[u8; crate::SLOT_BYTES]) -> Result<AllocatorRecord, RecordError> {
+    if bytes[RECORD_BYTES..].iter().any(|&byte| byte != 0) {
+        return Err(RecordError::Padding);
+    }
+    let mut encoded = [0u8; RECORD_BYTES];
+    encoded.copy_from_slice(&bytes[..RECORD_BYTES]);
+    decode_record(&encoded)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -479,5 +500,37 @@ mod tests {
         assert_eq!(restored.used(), 4);
         must(restored.free(&[Allocation { slot: record.slot, generation: record.generation, ..allocation }]));
         assert_eq!(restored.used(), 0);
+    }
+
+    #[test]
+    fn allocator_record_sector_roundtrip() {
+        let allocator = CowAllocator::<128>::new();
+        let record = allocator.record();
+        let mut bytes = [0u8; crate::SLOT_BYTES];
+        must(encode_record_sector(&record, &mut bytes));
+        assert_eq!(decode_record_sector(&bytes), Ok(record));
+    }
+
+    #[test]
+    fn every_single_bit_flip_in_allocator_sector_is_rejected() {
+        let allocator = CowAllocator::<128>::new();
+        let mut bytes = [0u8; crate::SLOT_BYTES];
+        must(encode_record_sector(&allocator.record(), &mut bytes));
+        for index in 0..crate::SLOT_BYTES {
+            for bit in 0..8 {
+                let mut changed = bytes;
+                changed[index] ^= 1 << bit;
+                assert!(decode_record_sector(&changed).is_err(), "accepted sector flip at {index}:{bit}");
+            }
+        }
+    }
+
+    #[test]
+    fn allocator_sector_rejects_nonzero_padding() {
+        let allocator = CowAllocator::<128>::new();
+        let mut bytes = [0u8; crate::SLOT_BYTES];
+        must(encode_record_sector(&allocator.record(), &mut bytes));
+        bytes[RECORD_BYTES] = 1;
+        assert_eq!(decode_record_sector(&bytes), Err(RecordError::Padding));
     }
 }

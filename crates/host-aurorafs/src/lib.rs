@@ -3,6 +3,8 @@
 pub mod alloc;
 pub mod update;
 
+use alloc::{AllocatorRecord, RecordError};
+
 pub const MAGIC: &[u8; 8] = b"AURORAFS";
 pub const VERSION: u16 = 1;
 pub const SLOT_BYTES: usize = 512;
@@ -37,6 +39,10 @@ pub enum FormatError {
     NoValidSlot,
     GenerationConflict,
     GenerationNotNewer,
+    AllocatorRecord(RecordError),
+    AllocatorMismatch,
+    AllocatorGeneration,
+    AllocatorSlot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +176,11 @@ pub trait Store {
     fn flush(&self) -> Result<(), Self::Error>;
 }
 
+pub trait RecordStore: Store {
+    fn read_record_slot(&self, slot: Slot) -> Result<[u8; SLOT_BYTES], Self::Error>;
+    fn write_record_slot(&self, slot: Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error>;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError<E> {
     Format(FormatError),
@@ -202,6 +213,118 @@ pub fn publish_root<S: Store>(
     Ok(Selection { slot: target, superblock: *next, reason: SelectionReason::Latest })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransactionSelection {
+    pub root: Selection,
+    pub allocator_slot: Slot,
+    pub allocator: AllocatorRecord,
+}
+
+fn record_consistent(record: &AllocatorRecord) -> bool {
+    record.bitmap.iter().map(|word| word.count_ones()).sum::<u32>() == record.used
+}
+
+pub fn read_transaction<S: RecordStore>(
+    store: &S,
+) -> Result<TransactionSelection, StoreError<S::Error>> {
+    let root_a = decode_slot(&store.read_slot(Slot::A).map_err(StoreError::Io)?);
+    let root_b = decode_slot(&store.read_slot(Slot::B).map_err(StoreError::Io)?);
+    let record_a = alloc::decode_record_sector(
+        &store.read_record_slot(Slot::A).map_err(StoreError::Io)?,
+    ).map_err(FormatError::AllocatorRecord);
+    let record_b = alloc::decode_record_sector(
+        &store.read_record_slot(Slot::B).map_err(StoreError::Io)?,
+    ).map_err(FormatError::AllocatorRecord);
+    let pair_a = match (&root_a, &record_a) {
+        (Ok(root), Ok(record)) if record_consistent(record) && record.slot == Slot::A
+            && root.root_generation == record.generation =>
+        {
+            Some((*root, *record))
+        }
+        _ => None,
+    };
+    let pair_b = match (&root_b, &record_b) {
+        (Ok(root), Ok(record)) if record_consistent(record) && record.slot == Slot::B
+            && root.root_generation == record.generation =>
+        {
+            Some((*root, *record))
+        }
+        _ => None,
+    };
+    let selected = match (pair_a, pair_b) {
+        (Some((left_root, left_record)), Some((right_root, right_record))) => {
+            if left_root.generation == right_root.generation {
+                if left_root != right_root || left_record != right_record {
+                    return Err(StoreError::Format(FormatError::GenerationConflict));
+                }
+                Some((Slot::A, left_root, left_record, SelectionReason::Latest))
+            } else if left_root.generation > right_root.generation {
+                Some((Slot::A, left_root, left_record, SelectionReason::Latest))
+            } else {
+                Some((Slot::B, right_root, right_record, SelectionReason::Latest))
+            }
+        }
+        (Some(pair), None) => Some((Slot::A, pair.0, pair.1, SelectionReason::Fallback)),
+        (None, Some(pair)) => Some((Slot::B, pair.0, pair.1, SelectionReason::Fallback)),
+        (None, None) => {
+            if root_a.is_ok() || root_b.is_ok() || record_a.is_ok() || record_b.is_ok() {
+                return Err(StoreError::Format(FormatError::AllocatorMismatch));
+            }
+            return Err(StoreError::Format(FormatError::NoValidSlot));
+        }
+    };
+    let (slot, superblock, allocator, reason) = match selected {
+        Some(value) => value,
+        None => return Err(StoreError::Format(FormatError::NoValidSlot)),
+    };
+    Ok(TransactionSelection {
+        root: Selection { slot, superblock, reason },
+        allocator_slot: slot,
+        allocator,
+    })
+}
+
+/// 数据已由调用方写入并 flush；本函数只提交分配器 metadata 与 root。
+pub fn publish_transaction<S: RecordStore>(
+    store: &S,
+    current: &TransactionSelection,
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<TransactionSelection, StoreError<S::Error>> {
+    if current.root.slot != current.allocator_slot
+        || current.allocator.slot != current.allocator_slot
+        || current.root.superblock.root_generation != current.allocator.generation
+    {
+        return Err(StoreError::Format(FormatError::AllocatorMismatch));
+    }
+    if next.generation <= current.root.superblock.generation {
+        return Err(StoreError::Format(FormatError::GenerationNotNewer));
+    }
+    if record.generation <= current.allocator.generation {
+        return Err(StoreError::Format(FormatError::AllocatorGeneration));
+    }
+    let target = match current.root.slot {
+        Slot::A => Slot::B,
+        Slot::B => Slot::A,
+    };
+    if record.slot != target {
+        return Err(StoreError::Format(FormatError::AllocatorSlot));
+    }
+    if !record_consistent(record) {
+        return Err(StoreError::Format(FormatError::AllocatorMismatch));
+    }
+    if next.root_generation != record.generation {
+        return Err(StoreError::Format(FormatError::AllocatorMismatch));
+    }
+    let mut bytes = [0u8; SLOT_BYTES];
+    alloc::encode_record_sector(record, &mut bytes)
+        .map_err(|error| StoreError::Format(FormatError::AllocatorRecord(error)))?;
+    store.write_record_slot(target, &bytes).map_err(StoreError::Io)?;
+    store.flush().map_err(StoreError::Io)?;
+    let root = publish_root(store, &current.root, next)?;
+    Ok(TransactionSelection { root, allocator_slot: target, allocator: *record })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +345,34 @@ mod tests {
         let mut out = [0u8; SLOT_BYTES];
         assert_eq!(encode_slot(value, &mut out), Ok(()));
         out
+    }
+
+    fn allocator_record(slot: Slot, generation: u64, used: u32) -> AllocatorRecord {
+        let mut bitmap = [0u64; 4];
+        for block in 0..used {
+            bitmap[block as usize / 64] |= 1u64 << (block % 64);
+        }
+        AllocatorRecord { slot, generation, used, bitmap }
+    }
+
+    fn seed_pair(store: &MemStore) -> TransactionSelection {
+        let root = Superblock { root_generation: 7, ..sample() };
+        let record = allocator_record(Slot::A, 7, 3);
+        must(store.write_slot(Slot::A, &encoded(&root)));
+        let mut sector = [0u8; SLOT_BYTES];
+        must(alloc::encode_record_sector(&record, &mut sector));
+        must(store.write_record_slot(Slot::A, &sector));
+        store.event_count.set(0);
+        store.flushes.set(0);
+        store.writes.set(0);
+        must(read_transaction(store))
+    }
+
+    fn next_pair() -> (Superblock, AllocatorRecord) {
+        (
+            Superblock { generation: 8, root_lba: 0x9999, root_generation: 8, ..sample() },
+            allocator_record(Slot::B, 8, 5),
+        )
     }
 
     #[test]
@@ -287,23 +438,29 @@ mod tests {
     }
 
     struct MemStore {
-        slots: RefCell<[u8; SLOT_BYTES * 2]>,
+        slots: RefCell<[u8; SLOT_BYTES * 4]>,
+        events: RefCell<[u8; 16]>,
+        event_count: Cell<usize>,
         flushes: Cell<usize>,
         writes: Cell<usize>,
         flush_write_count: Cell<usize>,
         fail_write: Cell<bool>,
-        fail_flush: Cell<bool>,
+        fail_root_write: Cell<bool>,
+        fail_flush_at: Cell<Option<usize>>,
     }
 
     impl MemStore {
         fn new() -> Self {
             Self {
-                slots: RefCell::new([0u8; SLOT_BYTES * 2]),
+                slots: RefCell::new([0u8; SLOT_BYTES * 4]),
+                events: RefCell::new([0u8; 16]),
+                event_count: Cell::new(0),
                 flushes: Cell::new(0),
                 writes: Cell::new(0),
                 flush_write_count: Cell::new(0),
                 fail_write: Cell::new(false),
-                fail_flush: Cell::new(false),
+                fail_root_write: Cell::new(false),
+                fail_flush_at: Cell::new(None),
             }
         }
 
@@ -312,6 +469,24 @@ mod tests {
                 Slot::A => 0..SLOT_BYTES,
                 Slot::B => SLOT_BYTES..SLOT_BYTES * 2,
             }
+        }
+
+        fn record_range(&self, slot: Slot) -> core::ops::Range<usize> {
+            match slot {
+                Slot::A => SLOT_BYTES * 2..SLOT_BYTES * 3,
+                Slot::B => SLOT_BYTES * 3..SLOT_BYTES * 4,
+            }
+        }
+
+        fn event(&self, kind: u8) {
+            let index = self.event_count.get();
+            assert!(index < self.events.borrow().len(), "event log overflow");
+            self.events.borrow_mut()[index] = kind;
+            self.event_count.set(index + 1);
+        }
+
+        fn events(&self) -> [u8; 16] {
+            *self.events.borrow()
         }
     }
 
@@ -326,7 +501,8 @@ mod tests {
         }
 
         fn write_slot(&self, slot: Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error> {
-            if self.fail_write.get() {
+            self.event(1);
+            if self.fail_write.get() || self.fail_root_write.get() {
                 return Err("write failed");
             }
             let range = self.range(slot);
@@ -338,7 +514,32 @@ mod tests {
         fn flush(&self) -> Result<(), Self::Error> {
             self.flushes.set(self.flushes.get() + 1);
             self.flush_write_count.set(self.writes.get());
-            if self.fail_flush.get() { Err("flush failed") } else { Ok(()) }
+            self.event(3);
+            if self.fail_flush_at.get() == Some(self.flushes.get()) {
+                Err("flush failed")
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RecordStore for MemStore {
+        fn read_record_slot(&self, slot: Slot) -> Result<[u8; SLOT_BYTES], Self::Error> {
+            let range = self.record_range(slot);
+            let mut out = [0u8; SLOT_BYTES];
+            out.copy_from_slice(&self.slots.borrow()[range]);
+            Ok(out)
+        }
+
+        fn write_record_slot(&self, slot: Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error> {
+            self.event(2);
+            if self.fail_write.get() {
+                return Err("write failed");
+            }
+            let range = self.record_range(slot);
+            self.slots.borrow_mut()[range].copy_from_slice(bytes);
+            self.writes.set(self.writes.get() + 1);
+            Ok(())
         }
     }
 
@@ -385,9 +586,163 @@ mod tests {
         let older = encoded(&sample());
         must(store.write_slot(Slot::A, &older));
         let current = must(read_latest(&store));
-        store.fail_flush.set(true);
+        store.fail_flush_at.set(Some(1));
         let next = Superblock { generation: 8, ..sample() };
         assert_eq!(publish_root(&store, &current, &next), Err(StoreError::Io("flush failed")));
         assert_eq!(store.flushes.get(), 1);
+    }
+
+    #[test]
+    fn transaction_publish_orders_record_flush_root_flush() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let published = must(publish_transaction(&store, &current, &next, &record));
+        assert_eq!(published.root.slot, Slot::B);
+        assert_eq!(published.allocator, record);
+        assert_eq!(&store.events()[..4], &[2, 3, 1, 3]);
+        assert_eq!(store.event_count.get(), 4);
+        assert_eq!(store.flushes.get(), 2);
+        assert_eq!(must(read_transaction(&store)), published);
+    }
+
+    #[test]
+    fn transaction_rejects_unpaired_or_mismatched_metadata() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let mismatched = Superblock { root_generation: 8, ..sample() };
+        must(store.write_slot(Slot::A, &encoded(&mismatched)));
+        assert_eq!(read_transaction(&store), Err(StoreError::Format(FormatError::AllocatorMismatch)));
+        assert_eq!(current.root.superblock.root_generation, current.allocator.generation);
+    }
+
+    #[test]
+    fn transaction_rejects_inconsistent_record_shape() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let mut sector = [0u8; SLOT_BYTES];
+        must(alloc::encode_record_sector(
+            &AllocatorRecord { used: 4, ..current.allocator },
+            &mut sector,
+        ));
+        must(store.write_record_slot(Slot::A, &sector));
+        assert_eq!(read_transaction(&store), Err(StoreError::Format(FormatError::AllocatorMismatch)));
+    }
+
+    #[test]
+    fn torn_root_or_record_falls_back_to_paired_old_transaction() {
+        for tear_root in [false, true] {
+            let store = MemStore::new();
+            let current = seed_pair(&store);
+            let (next, record) = next_pair();
+            must(publish_transaction(&store, &current, &next, &record));
+            if tear_root {
+                let mut bytes = must(store.read_slot(Slot::B));
+                bytes[300] ^= 0x80;
+                must(store.write_slot(Slot::B, &bytes));
+            } else {
+                let mut bytes = must(store.read_record_slot(Slot::B));
+                bytes[200] = 1;
+                must(store.write_record_slot(Slot::B, &bytes));
+            }
+            let recovered = must(read_transaction(&store));
+            assert_eq!(recovered.root.slot, Slot::A);
+            assert_eq!(recovered.root.reason, SelectionReason::Fallback);
+            assert_eq!(recovered.allocator.generation, 7);
+        }
+    }
+
+    #[test]
+    fn equal_generation_transaction_conflict_is_rejected() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        must(store.write_slot(Slot::B, &encoded(&current.root.superblock)));
+        let mut sector = [0u8; SLOT_BYTES];
+        must(alloc::encode_record_sector(&allocator_record(Slot::B, 7, 4), &mut sector));
+        must(store.write_record_slot(Slot::B, &sector));
+        assert_eq!(read_transaction(&store), Err(StoreError::Format(FormatError::GenerationConflict)));
+    }
+
+    #[test]
+    fn transaction_record_write_failure_prevents_flush_and_root_write() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        store.fail_write.set(true);
+        assert_eq!(publish_transaction(&store, &current, &next, &record), Err(StoreError::Io("write failed")));
+        assert_eq!(&store.events()[..1], &[2]);
+        assert_eq!(store.event_count.get(), 1);
+        assert_eq!(store.flushes.get(), 0);
+        assert_eq!(must(read_transaction(&store)), current);
+    }
+
+    #[test]
+    fn transaction_first_flush_failure_prevents_root_write() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        store.fail_flush_at.set(Some(1));
+        assert_eq!(publish_transaction(&store, &current, &next, &record), Err(StoreError::Io("flush failed")));
+        assert_eq!(&store.events()[..2], &[2, 3]);
+        assert_eq!(store.event_count.get(), 2);
+        assert_eq!(must(read_transaction(&store)), current);
+    }
+
+    #[test]
+    fn transaction_root_write_failure_keeps_old_pair() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        store.fail_root_write.set(true);
+        assert_eq!(publish_transaction(&store, &current, &next, &record), Err(StoreError::Io("write failed")));
+        assert_eq!(&store.events()[..3], &[2, 3, 1]);
+        assert_eq!(must(read_transaction(&store)), current);
+    }
+
+    #[test]
+    fn transaction_second_flush_failure_is_not_commit() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        store.fail_flush_at.set(Some(2));
+        assert_eq!(publish_transaction(&store, &current, &next, &record), Err(StoreError::Io("flush failed")));
+        assert_eq!(&store.events()[..4], &[2, 3, 1, 3]);
+        assert_eq!(store.flushes.get(), 2);
+    }
+
+    #[test]
+    fn transaction_rejects_nonincreasing_or_mismatched_next_state_before_io() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let forged = TransactionSelection {
+            allocator: AllocatorRecord { slot: Slot::B, ..current.allocator },
+            ..current
+        };
+        assert_eq!(
+            publish_transaction(&store, &forged, &next, &record),
+            Err(StoreError::Format(FormatError::AllocatorMismatch))
+        );
+        assert_eq!(
+            publish_transaction(&store, &current, &next, &AllocatorRecord { generation: 7, ..record }),
+            Err(StoreError::Format(FormatError::AllocatorGeneration))
+        );
+        assert_eq!(
+            publish_transaction(&store, &current, &next, &AllocatorRecord { slot: Slot::A, ..record }),
+            Err(StoreError::Format(FormatError::AllocatorSlot))
+        );
+        assert_eq!(
+            publish_transaction(&store, &current, &next, &AllocatorRecord { used: 4, ..record }),
+            Err(StoreError::Format(FormatError::AllocatorMismatch))
+        );
+        assert_eq!(
+            publish_transaction(&store, &current, &Superblock { root_generation: 9, ..next }, &record),
+            Err(StoreError::Format(FormatError::AllocatorMismatch))
+        );
+        assert_eq!(
+            publish_transaction(&store, &current, &Superblock { generation: 7, ..next }, &record),
+            Err(StoreError::Format(FormatError::GenerationNotNewer))
+        );
+        assert_eq!(store.event_count.get(), 0);
     }
 }

@@ -3,17 +3,40 @@ use core::cell::{Cell, RefCell};
 use crate::filesystem::aurorafs::{self, BlockStore};
 use crate::filesystem::vfs::{Block, BlockError, DiskKey, SECTOR_BYTES};
 use crate::ktest;
+use host_aurorafs::alloc::{self, AllocatorRecord, CowAllocator};
 use host_aurorafs::{encode_slot, SelectionReason, Slot, StoreError, Superblock};
 
 struct TestDisk {
-    bytes: RefCell<[u8; SECTOR_BYTES * 2]>,
+    bytes: RefCell<[u8; SECTOR_BYTES * 4]>,
+    events: RefCell<[u8; 16]>,
+    event_count: Cell<u32>,
     flushes: Cell<u32>,
     fail_flush: Cell<bool>,
 }
 
 impl TestDisk {
     fn new() -> Self {
-        Self { bytes: RefCell::new([0u8; SECTOR_BYTES * 2]), flushes: Cell::new(0), fail_flush: Cell::new(false) }
+        Self {
+            bytes: RefCell::new([0u8; SECTOR_BYTES * 4]),
+            events: RefCell::new([0u8; 16]),
+            event_count: Cell::new(0),
+            flushes: Cell::new(0),
+            fail_flush: Cell::new(false),
+        }
+    }
+
+    fn event(&self, kind: u8) {
+        let index = self.event_count.get() as usize;
+        if index < self.events.borrow().len() {
+            self.events.borrow_mut()[index] = kind;
+            self.event_count.set(index as u32 + 1);
+        }
+    }
+
+    fn reset_events(&self) {
+        self.events.borrow_mut().fill(0);
+        self.event_count.set(0);
+        self.flushes.set(0);
     }
 }
 
@@ -28,6 +51,7 @@ impl Block for TestDisk {
     }
 
     fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), BlockError> {
+        self.event(if lba < 2 { 1 } else { 2 });
         let start = lba as usize * SECTOR_BYTES;
         let end = start + src.len();
         let mut bytes = self.bytes.borrow_mut();
@@ -37,6 +61,7 @@ impl Block for TestDisk {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
+        self.event(3);
         self.flushes.set(self.flushes.get() + 1);
         if self.fail_flush.get() { Err(BlockError::NotSettled) } else { Ok(()) }
     }
@@ -44,6 +69,97 @@ impl Block for TestDisk {
     fn disk_key(&self) -> DiskKey {
         DiskKey::Mem
     }
+}
+
+fn seed_transaction(disk: &TestDisk) -> bool {
+    let root = Superblock {
+        feature_flags: 0x5a5a,
+        generation: 7,
+        root_lba: 0x1234,
+        root_generation: 7,
+        snapshot_id: 0x8877,
+        snapshot_parent: 0,
+    };
+    let record = AllocatorRecord { slot: Slot::A, generation: 7, used: 1, bitmap: [1, 0, 0, 0] };
+    let mut root_bytes = [0u8; SECTOR_BYTES];
+    let mut record_bytes = [0u8; SECTOR_BYTES];
+    encode_slot(&root, &mut root_bytes).is_ok()
+        && alloc::encode_record_sector(&record, &mut record_bytes).is_ok()
+        && disk.write_sectors(0, &root_bytes).is_ok()
+        && disk.write_sectors(2, &record_bytes).is_ok()
+}
+
+fn t_aurorafs_transaction() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-transaction: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-transaction: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let layout_ok = matches!(BlockStore::new(&disk, 0, 0, 2, 3), Err(BlockError::Refused))
+        && matches!(BlockStore::new(&disk, 0, 1, 1, 3), Err(BlockError::Refused));
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-transaction: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-transaction: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 0x9999, root_generation: 8, ..current.root.superblock };
+    let published = match aurorafs::publish_transaction(&store, &current, &next, &record) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-transaction: 发布失败 {:?}", error);
+            return false;
+        }
+    };
+    let order_ok = disk.event_count.get() == 4
+        && disk.events.borrow()[..4] == [2, 3, 1, 3]
+        && disk.flushes.get() == 2;
+    let selected = aurorafs::read_transaction(&store);
+    let selected_ok = matches!(selected, Ok(value) if value.root.slot == Slot::B && value.allocator == record);
+
+    disk.fail_flush.set(true);
+    let mut restored = CowAllocator::<128>::new();
+    let next_record = if restored.restore_record(record).is_ok() {
+        restored.allocate(1).map(|_| restored.record())
+    } else {
+        Err(alloc::AllocError::InvalidRecord)
+    };
+    let failed_ok = match next_record {
+        Ok(next_record) => {
+            let next_root = Superblock { generation: 9, root_generation: 9, ..next };
+            matches!(
+                aurorafs::publish_transaction(&store, &published, &next_root, &next_record),
+                Err(StoreError::Io(BlockError::NotSettled))
+            )
+        }
+        Err(_) => false,
+    };
+    let recovered = aurorafs::read_transaction(&store);
+    let fallback_ok = matches!(recovered, Ok(value) if value.root.slot == Slot::B && value.allocator == record);
+    let ok = layout_ok && order_ok && selected_ok && failed_ok && fallback_ok;
+    crate::log_info!(
+        "aurorafs-transaction: 布局={} 顺序={} 选择={} 首flush失败={} 回退={} ⇒ {}",
+        layout_ok, order_ok, selected_ok, failed_ok, fallback_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-transaction: 判据不成立");
+    }
+    ok
 }
 
 fn t_aurorafs_store() -> bool {
@@ -61,7 +177,13 @@ fn t_aurorafs_store() -> bool {
         crate::log_fatal!("aurorafs-store: 种子槽写入失败");
         return false;
     }
-    let store = BlockStore::new(&disk, 0, 1);
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-store: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
     let current = match aurorafs::read_latest(&store) {
         Ok(value) => value,
         Err(error) => {
@@ -82,10 +204,11 @@ fn t_aurorafs_store() -> bool {
     disk.fail_flush.set(true);
     let failed = aurorafs::publish_root(&store, &current_after_publish, &Superblock { generation: 9, ..next });
     let failure_ok = matches!(failed, Err(StoreError::Io(BlockError::NotSettled)));
-    let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok;
+    let transaction_ok = t_aurorafs_transaction();
+    let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok && transaction_ok;
     crate::log_info!(
-        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} ⇒ {}",
-        published_ok, flush_after_publish, selected_ok, failure_ok, ok
+        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} ⇒ {}",
+        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, ok
     );
     if !ok {
         crate::log_fatal!("aurorafs-store: 判据不成立");

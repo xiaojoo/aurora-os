@@ -12,6 +12,9 @@ MAGIC = b"AURORAFS"
 VERSION = 1
 SLOT_BYTES = 512
 CHECKSUM_OFFSET = 508
+RECORD_MAGIC = b"AURORAAL"
+RECORD_BYTES = 128
+RECORD_CHECKSUM_OFFSET = 124
 
 
 class FormatError(ValueError):
@@ -86,6 +89,97 @@ def select_latest(a: bytes, b: bytes) -> dict[str, object]:
     raise FormatError("no_valid_slot")
 
 
+def encode_record(values: dict[str, object]) -> bytes:
+    data = bytearray(SLOT_BYTES)
+    data[0:8] = RECORD_MAGIC
+    struct.pack_into("<HH", data, 8, VERSION, RECORD_BYTES)
+    slot = values.get("slot", "A")
+    if slot not in ("A", "B"):
+        raise FormatError("slot")
+    used = int(values.get("used", 0))
+    if not 0 <= used <= 256:
+        raise FormatError("used")
+    bitmap = values.get("bitmap")
+    if bitmap is None:
+        bitmap = [0, 0, 0, 0]
+        for block in range(used):
+            bitmap[block // 64] |= 1 << (block % 64)
+    words = list(bitmap)
+    if len(words) != 4 or any(not isinstance(word, int) or not 0 <= word <= 0xFFFFFFFFFFFFFFFF for word in words):
+        raise FormatError("bitmap")
+    struct.pack_into("<B", data, 12, 0 if slot == "A" else 1)
+    struct.pack_into("<Q", data, 16, int(values.get("generation", 0)))
+    struct.pack_into("<I", data, 24, used)
+    struct.pack_into("<QQQQ", data, 32, *words)
+    struct.pack_into("<I", data, RECORD_CHECKSUM_OFFSET, crc32c(data[:RECORD_CHECKSUM_OFFSET]))
+    return bytes(data)
+
+
+def decode_record(data: bytes) -> dict[str, object]:
+    if len(data) != SLOT_BYTES:
+        raise FormatError("length")
+    if any(data[RECORD_BYTES:]):
+        raise FormatError("padding")
+    if data[:8] != RECORD_MAGIC:
+        raise FormatError("magic")
+    version, record_bytes = struct.unpack_from("<HH", data, 8)
+    if version != VERSION:
+        raise FormatError("version")
+    if record_bytes != RECORD_BYTES:
+        raise FormatError("length")
+    if any(data[13:16]) or any(data[28:32]) or any(data[64:RECORD_CHECKSUM_OFFSET]):
+        raise FormatError("reserved")
+    expected = struct.unpack_from("<I", data, RECORD_CHECKSUM_OFFSET)[0]
+    if crc32c(data[:RECORD_CHECKSUM_OFFSET]) != expected:
+        raise FormatError("checksum")
+    slot = data[12]
+    if slot not in (0, 1):
+        raise FormatError("slot")
+    generation, used = struct.unpack_from("<QI", data, 16)
+    if used > 256:
+        raise FormatError("used")
+    return {"slot": "A" if slot == 0 else "B", "generation": generation, "used": used,
+            "bitmap": list(struct.unpack_from("<QQQQ", data, 32))}
+
+
+def select_transaction(root_a: bytes, root_b: bytes, record_a: bytes, record_b: bytes) -> dict[str, object]:
+    roots = []
+    for data in (root_a, root_b):
+        try:
+            roots.append(decode_slot(data))
+        except FormatError as error:
+            roots.append(str(error))
+    records = []
+    for data in (record_a, record_b):
+        try:
+            records.append(decode_record(data))
+        except FormatError as error:
+            records.append(str(error))
+    pairs: list[tuple[int, dict[str, int], dict[str, object]]] = []
+    for index, slot in enumerate(("A", "B")):
+        root, record = roots[index], records[index]
+        if isinstance(root, dict) and isinstance(record, dict) \
+                and record["used"] == sum(word.bit_count() for word in record["bitmap"]) \
+                and record["slot"] == slot and root["root_generation"] == record["generation"]:
+            pairs.append((index, root, record))
+    if not pairs:
+        raise FormatError("allocator_mismatch")
+    if len(pairs) == 2:
+        left, right = pairs
+        if left[1]["generation"] == right[1]["generation"]:
+            if left[1] != right[1] or left[2] != right[2]:
+                raise FormatError("generation_conflict")
+            chosen = left
+        else:
+            chosen = left if left[1]["generation"] > right[1]["generation"] else right
+        reason = "latest"
+    else:
+        chosen = pairs[0]
+        reason = "fallback"
+    index, root, record = chosen
+    return {"slot": "A" if index == 0 else "B", "reason": reason, "superblock": root, "allocator": record}
+
+
 def self_test() -> None:
     assert crc32c(b"123456789") == 0xE3069283
     values = {
@@ -119,6 +213,38 @@ def self_test() -> None:
         assert str(error) == "generation_conflict"
     else:
         raise AssertionError("equal-generation conflict accepted")
+    record_values = {"slot": "A", "generation": 7, "used": 3, "bitmap": [7, 0, 0, 0]}
+    record = encode_record(record_values)
+    assert decode_record(record) == record_values
+    assert decode_record(encode_record({"slot": "A", "generation": 1, "used": 128}))["bitmap"] == [0xFFFFFFFFFFFFFFFF] * 2 + [0, 0]
+    for index in range(SLOT_BYTES):
+        for bit in range(8):
+            changed = bytearray(record)
+            changed[index] ^= 1 << bit
+            try:
+                decode_record(changed)
+            except FormatError:
+                continue
+            raise AssertionError(f"accepted record flip at {index}:{bit}")
+    root_b = encode_slot({**values, "generation": 8, "root_generation": 8})
+    record_b = encode_record({"slot": "B", "generation": 8, "used": 5, "bitmap": [31, 0, 0, 0]})
+    assert select_transaction(older, root_b, record, record_b)["slot"] == "B"
+    torn_record = bytearray(record_b)
+    torn_record[200] = 1
+    assert select_transaction(older, root_b, record, torn_record)["reason"] == "fallback"
+    try:
+        select_transaction(encode_slot({**values, "root_generation": 8}), bytes(SLOT_BYTES), record, bytes(SLOT_BYTES))
+    except FormatError as error:
+        assert str(error) == "allocator_mismatch"
+    else:
+        raise AssertionError("unpaired metadata accepted")
+    bad_record = encode_record({"slot": "A", "generation": 7, "used": 4, "bitmap": [7, 0, 0, 0]})
+    try:
+        select_transaction(older, bytes(SLOT_BYTES), bad_record, bytes(SLOT_BYTES))
+    except FormatError as error:
+        assert str(error) == "allocator_mismatch"
+    else:
+        raise AssertionError("inconsistent allocator record accepted")
     print("aurorafs-format self-test: PASS")
 
 
@@ -127,14 +253,19 @@ def main() -> int:
     parser.add_argument("slots", nargs="*", type=Path)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--transaction", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
-    if len(args.slots) != 2:
-        parser.error("provide exactly two 512-byte slot files")
+    expected = 4 if args.transaction else 2
+    if len(args.slots) != expected:
+        parser.error(f"provide exactly {expected} 512-byte slot files")
     try:
-        result = select_latest(args.slots[0].read_bytes(), args.slots[1].read_bytes())
+        if args.transaction:
+            result = select_transaction(*(path.read_bytes() for path in args.slots))
+        else:
+            result = select_latest(args.slots[0].read_bytes(), args.slots[1].read_bytes())
     except (OSError, FormatError) as error:
         print(f"aurorafs-format: {error}", file=sys.stderr)
         return 2

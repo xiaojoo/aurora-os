@@ -1,7 +1,34 @@
-use host_aurorafs::{encode_slot, Superblock, SLOT_BYTES};
+use host_aurorafs::alloc::{self, AllocatorRecord};
+use host_aurorafs::{encode_slot, Superblock, Slot, SLOT_BYTES};
 use std::io::{self, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--transaction")) {
+        let older = Superblock {
+            feature_flags: 0x5a5a,
+            generation: 7,
+            root_lba: 0x1234_5678,
+            root_generation: 7,
+            snapshot_id: 0x8877_6655,
+            snapshot_parent: 0x1122_3344,
+        };
+        let newer = Superblock { generation: 8, root_lba: 0x9999, root_generation: 8, ..older };
+        let record_a = AllocatorRecord { slot: Slot::A, generation: 7, used: 3, bitmap: [7, 0, 0, 0] };
+        let record_b = AllocatorRecord { slot: Slot::B, generation: 8, used: 5, bitmap: [31, 0, 0, 0] };
+        let mut sectors = [[0u8; SLOT_BYTES]; 4];
+        encode_slot(&older, &mut sectors[0])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        encode_slot(&newer, &mut sectors[1])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        alloc::encode_record_sector(&record_a, &mut sectors[2])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        alloc::encode_record_sector(&record_b, &mut sectors[3])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        for sector in sectors {
+            io::stdout().write_all(&sector)?;
+        }
+        return Ok(());
+    }
     let older = Superblock {
         feature_flags: 0x5a5a,
         generation: 7,
