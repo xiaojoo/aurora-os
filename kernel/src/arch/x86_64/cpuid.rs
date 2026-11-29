@@ -13,9 +13,19 @@ pub struct CpuFeatures {
     pub xsave: bool,
     pub rdrand: bool,
     pub tsc_inv: bool,
+    pub hypervisor: bool,
+    pub hypervisor_signature: [u8; 12],
+    pub kvm: bool,
+    pub kvm_clock: bool,
     /// SYSCALL/SYSRET（0x8000_0001 EDX bit11）。快路径是**可选特性**：缺失就不装 LSTAR，
     /// 由 `sys_abi_info()` 报 false，程序退回 `int 0x80`（不进 §5.1 的必需项清单）。
     pub syscall: bool,
+}
+
+const KVM_SIGNATURE: [u8; 12] = *b"KVMKVMKVM\0\0\0";
+
+pub fn is_kvm_signature(signature: &[u8; 12]) -> bool {
+    signature == &KVM_SIGNATURE
 }
 
 pub fn detect() -> CpuFeatures {
@@ -25,8 +35,25 @@ pub fn detect() -> CpuFeatures {
     let ext = core::arch::x86_64::__cpuid(0x8000_0001);
     // 0x8000_0007 的 EDX bit8 = invariant TSC
     let ext7 = core::arch::x86_64::__cpuid(0x8000_0007);
-
     let bit = |v: u32, i: u32| -> bool { v & (1 << i) != 0 };
+    let hypervisor = bit(l1.ecx, 31);
+    let (hv_ebx, hv_ecx, hv_edx) = if hypervisor {
+        let hv = core::arch::x86_64::__cpuid(0x4000_0000);
+        (hv.ebx, hv.ecx, hv.edx)
+    } else {
+        (0, 0, 0)
+    };
+    let mut hypervisor_signature = [0u8; 12];
+    hypervisor_signature[0..4].copy_from_slice(&hv_ebx.to_le_bytes());
+    hypervisor_signature[4..8].copy_from_slice(&hv_ecx.to_le_bytes());
+    hypervisor_signature[8..12].copy_from_slice(&hv_edx.to_le_bytes());
+    #[cfg(feature = "fault-cpuid-corrupt-signature")]
+    {
+        hypervisor_signature[0] ^= 1;
+    }
+    let kvm = is_kvm_signature(&hypervisor_signature);
+    let kvm_features_eax = if kvm { core::arch::x86_64::__cpuid(0x4000_0001).eax } else { 0 };
+
     CpuFeatures {
         nx: bit(ext.edx, 20),
         smep: bit(l7.ebx, 7),
@@ -36,6 +63,10 @@ pub fn detect() -> CpuFeatures {
         xsave: bit(l1.ecx, 26),
         rdrand: bit(l1.ecx, 30),
         tsc_inv: bit(ext7.edx, 8),
+        hypervisor,
+        hypervisor_signature,
+        kvm,
+        kvm_clock: kvm && kvm_features_eax & 0b11 != 0,
         syscall: bit(ext.edx, 11),
     }
 }

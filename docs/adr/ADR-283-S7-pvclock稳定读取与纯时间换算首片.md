@@ -25,3 +25,9 @@ flags 保留 `TSC_STABLE` 与 `GUEST_STOPPED` 位；本片不据此改变时钟�
 - `host-pvclock` **8/8**：已知换算、正/负 shift、奇版本重试、版本变化拒绝、TSC 回绕、128 位溢出、零乘数、单调性；宿主六包 **368/368**。
 - 变异：去掉二次版本相等校验使 `changed_version_is_rejected` 红；翻转 shift 方向使 `positive_and_negative_shift` 红；还原后均绿。
 - 尚未接内核 CPUID/MSR/时钟源，KVM 实机与三云环境未验证。
+
+## 5. CPUID/KVM 检测报告
+
+- `CpuFeatures` 增 hypervisor、12 字节 signature、KVM 与 kvm_clock 报告；只在 hypervisor 位有效时读 0x40000000 叶，KVM 时钟能力取 0x40000001 EAX 低两位。
+- `KT_HYPERVISOR_DETECT` 在 `handles` 档验证原始 CPUID signature、分类一致性与已知 KVM 字符串，`run-393` PASS；`fault-cpuid-corrupt-signature` 在 `run-394` 精确红在 `raw=false`。
+- 当前 QEMU 报告 hypervisor=true、signature=`TCGTCGTCGTCG`、kvm=false；这不构成 KVM 支持证明。MSR 共享页与时钟源切换仍未实现。

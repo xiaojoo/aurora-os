@@ -276,6 +276,7 @@ pub extern "C" fn kmain() -> ! {
         exit::finish(exit::Code::BootInvalid);
     }
     crate::log_info!("cpu: nx={} smep={} smap={} pcid={} x2apic={} xsave={} rdrand={} tsc_inv={}", feats.nx, feats.smep, feats.smap, feats.pcid, feats.x2apic, feats.xsave, feats.rdrand, feats.tsc_inv);
+    crate::log_info!("cpu: hypervisor={} kvm={} kvm_clock={} signature={:?}", feats.hypervisor, feats.kvm, feats.kvm_clock, feats.hypervisor_signature);
     crate::log_info!("tsc: rdtscp_available={}", tsc::rdtscp_available());
     tsc::stage("bootinfo+cpu");
 

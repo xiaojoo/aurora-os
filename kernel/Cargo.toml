@@ -93,6 +93,8 @@ fault-ahci-cross-port-clear = []
 fault-ahci-flush-timeout = []
 # S6：root 发布跳过 flush 的负样本。
 fault-aurorafs-store-skip-flush = []
+# S7：CPUID hypervisor signature 损坏负样本。
+fault-cpuid-corrupt-signature = []
 fault-ahci-submit-ctx = []
 fault-ahci-submit-lose-owner = ["fault-ahci-submit-ctx"]
 # ADR-259 第4片（NVMe 单槽真异步）的五颗变异探针。
