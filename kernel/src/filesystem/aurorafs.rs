@@ -1,7 +1,7 @@
 //! ADR-280：AuroraFS 双 superblock 的块设备适配器。
 
 use host_aurorafs::alloc::AllocatorRecord;
-use host_aurorafs::{self, DataStore, RecordStore, Selection, Slot, Store, StoreError, Superblock, TransactionSelection};
+use host_aurorafs::{self, BlockData, DataStore, RecordStore, Selection, Slot, Store, StoreError, Superblock, TransactionSelection};
 use super::vfs::{Block, BlockError, SECTOR_BYTES};
 
 pub struct BlockStore<'a> {
@@ -45,8 +45,6 @@ impl<'a> BlockStore<'a> {
 }
 
 impl Store for BlockStore<'_> {
-    type Error = BlockError;
-
     fn read_slot(&self, slot: Slot) -> Result<[u8; host_aurorafs::SLOT_BYTES], Self::Error> {
         let mut bytes = [0u8; host_aurorafs::SLOT_BYTES];
         self.disk.read_sectors(self.lba(slot), &mut bytes)?;
@@ -82,7 +80,9 @@ impl RecordStore for BlockStore<'_> {
     }
 }
 
-impl DataStore for BlockStore<'_> {
+impl BlockData for BlockStore<'_> {
+    type Error = BlockError;
+
     fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
         self.check_data_range(lba, bytes.len())?;
         self.disk.read_sectors(lba, bytes)
@@ -93,6 +93,8 @@ impl DataStore for BlockStore<'_> {
         self.disk.write_sectors(lba, bytes)
     }
 }
+
+impl DataStore for BlockStore<'_> {}
 
 impl BlockStore<'_> {
     fn check_data_range(&self, lba: u64, len: usize) -> Result<(), BlockError> {

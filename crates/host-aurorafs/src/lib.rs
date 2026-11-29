@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod alloc;
+pub mod btree;
 pub mod data;
 pub mod snapshot;
 pub mod update;
@@ -176,8 +177,13 @@ pub fn select_latest(a: &[u8], b: &[u8]) -> Result<Selection, FormatError> {
     }
 }
 
-pub trait Store {
+pub trait BlockData {
     type Error;
+    fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error>;
+    fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+}
+
+pub trait Store: BlockData {
     fn read_slot(&self, slot: Slot) -> Result<[u8; SLOT_BYTES], Self::Error>;
     fn write_slot(&self, slot: Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error>;
     fn flush(&self) -> Result<(), Self::Error>;
@@ -188,10 +194,7 @@ pub trait RecordStore: Store {
     fn write_record_slot(&self, slot: Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error>;
 }
 
-pub trait DataStore: RecordStore {
-    fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error>;
-    fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error>;
-}
+pub trait DataStore: RecordStore {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError<E> {
@@ -803,8 +806,6 @@ mod tests {
     }
 
     impl Store for MemStore {
-        type Error = &'static str;
-
         fn read_slot(&self, slot: Slot) -> Result<[u8; SLOT_BYTES], Self::Error> {
             let range = self.range(slot);
             let mut out = [0u8; SLOT_BYTES];
@@ -855,7 +856,9 @@ mod tests {
         }
     }
 
-    impl DataStore for MemStore {
+    impl BlockData for MemStore {
+        type Error = &'static str;
+
         fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
             let start = usize::try_from(lba).ok().and_then(|lba| lba.checked_mul(SLOT_BYTES))
                 .ok_or("data lba")?;
@@ -885,6 +888,8 @@ mod tests {
             Ok(())
         }
     }
+
+    impl DataStore for MemStore {}
 
     #[test]
     fn publish_root_uses_inactive_slot_and_flushes() {

@@ -5,10 +5,10 @@ use crate::filesystem::vfs::{Block, BlockError, DiskKey, SECTOR_BYTES};
 use crate::ktest;
 use host_aurorafs::alloc::{self, AllocatorRecord, CowAllocator};
 use host_aurorafs::data::DataError;
-use host_aurorafs::{encode_slot, DataStore, SelectionReason, Slot, StoreError, Superblock};
+use host_aurorafs::{encode_slot, BlockData, SelectionReason, Slot, StoreError, Superblock};
 
 struct TestDisk {
-    bytes: RefCell<[u8; SECTOR_BYTES * 10]>,
+    bytes: RefCell<[u8; SECTOR_BYTES * 28]>,
     events: RefCell<[u8; 16]>,
     event_count: Cell<u32>,
     flushes: Cell<u32>,
@@ -18,7 +18,7 @@ struct TestDisk {
 impl TestDisk {
     fn new() -> Self {
         Self {
-            bytes: RefCell::new([0u8; SECTOR_BYTES * 10]),
+            bytes: RefCell::new([0u8; SECTOR_BYTES * 28]),
             events: RefCell::new([0u8; 16]),
             event_count: Cell::new(0),
             flushes: Cell::new(0),
@@ -688,6 +688,55 @@ fn t_aurorafs_snapshot() -> bool {
     ok
 }
 
+fn t_aurorafs_btree() -> bool {
+    let disk = TestDisk::new();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-btree: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let mut nodes = host_aurorafs::btree::SequentialNodeAllocator::new(4);
+    let mut tree = match host_aurorafs::btree::BTree::new(&store, &mut nodes) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-btree: 建树失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut insert_ok = true;
+    for key in 0..16u64 {
+        if tree.insert(key, key + 100).is_err() {
+            insert_ok = false;
+            break;
+        }
+    }
+    let height_ok = insert_ok && tree.height().is_ok_and(|height| height == 1);
+    let mut lookup_ok = height_ok;
+    if lookup_ok {
+        for key in 0..16u64 {
+            if !matches!(tree.lookup(key), Ok(Some(value)) if value == key + 100) {
+                lookup_ok = false;
+                break;
+            }
+        }
+    }
+    let old_root = tree.root();
+    let update_ok = lookup_ok && tree.insert(8, 999).is_ok()
+        && matches!(tree.lookup(8), Ok(Some(999)))
+        && matches!(tree.lookup_from(old_root, 8), Ok(Some(108)));
+    let ok = insert_ok && height_ok && lookup_ok && update_ok;
+    crate::log_info!(
+        "aurorafs-btree: 插入={} 根分裂={} 查找={} COW旧root={} ⇒ {}",
+        insert_ok, height_ok, lookup_ok, update_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-btree: 判据不成立");
+    }
+    ok
+}
+
 fn t_aurorafs_store() -> bool {
     let disk = TestDisk::new();
     let older = Superblock {
@@ -737,11 +786,12 @@ fn t_aurorafs_store() -> bool {
     let replica_ok = t_aurorafs_replica();
     let scrub_ok = t_aurorafs_scrub();
     let snapshot_ok = t_aurorafs_snapshot();
+    let btree_ok = t_aurorafs_btree();
     let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok
-        && transaction_ok && data_ok && object_ok && writeback_ok && replica_ok && scrub_ok && snapshot_ok;
+        && transaction_ok && data_ok && object_ok && writeback_ok && replica_ok && scrub_ok && snapshot_ok && btree_ok;
     crate::log_info!(
-        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} scrub={} 快照={} ⇒ {}",
-        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, scrub_ok, snapshot_ok, ok
+        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} scrub={} 快照={} B树={} ⇒ {}",
+        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, scrub_ok, snapshot_ok, btree_ok, ok
     );
     if !ok {
         crate::log_fatal!("aurorafs-store: 判据不成立");

@@ -3,6 +3,17 @@ use host_aurorafs::{encode_slot, Superblock, Slot, SLOT_BYTES};
 use std::io::{self, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--btree-node")) {
+        let mut node = host_aurorafs::btree::BTreeNode::leaf();
+        node.count = 3;
+        node.keys[..3].copy_from_slice(&[10, 20, 30]);
+        node.slots[..3].copy_from_slice(&[100, 200, 300]);
+        let mut bytes = [0u8; host_aurorafs::SLOT_BYTES];
+        node.encode(&mut bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        io::stdout().write_all(&bytes)?;
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--replicated-object")) {
         let mut payload = [0u8; 1024];
         payload[..600].fill(0x5a);

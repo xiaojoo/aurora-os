@@ -16,6 +16,11 @@ RECORD_MAGIC = b"AURORAAL"
 RECORD_BYTES = 128
 RECORD_CHECKSUM_OFFSET = 124
 DATA_MAGIC = b"AURORAD\0"
+BTREE_MAGIC = b"AURORAB\0"
+BTREE_ORDER = 15
+BTREE_KEYS_OFFSET = 16
+BTREE_SLOTS_OFFSET = 136
+BTREE_RESERVED_OFFSET = 264
 
 
 class FormatError(ValueError):
@@ -242,6 +247,51 @@ def verify_data_payload(header: dict[str, int], payload: bytes) -> None:
         raise FormatError("payload_checksum")
 
 
+def encode_btree_node(kind: str, height: int, keys: list[int], slots: list[int]) -> bytes:
+    if kind not in ("leaf", "internal") or not 0 <= len(keys) <= BTREE_ORDER:
+        raise FormatError("btree_shape")
+    if (kind == "leaf" and height != 0) or (kind == "internal" and height == 0):
+        raise FormatError("btree_height")
+    expected_slots = len(keys) if kind == "leaf" else len(keys) + 1
+    if len(slots) != expected_slots:
+        raise FormatError("btree_shape")
+    data = bytearray(SLOT_BYTES)
+    data[0:8] = BTREE_MAGIC
+    struct.pack_into("<HBBH", data, 8, 1, 0 if kind == "leaf" else 1, height, len(keys))
+    for index, value in enumerate(keys):
+        struct.pack_into("<Q", data, BTREE_KEYS_OFFSET + index * 8, value)
+    for index, value in enumerate(slots):
+        struct.pack_into("<Q", data, BTREE_SLOTS_OFFSET + index * 8, value)
+    struct.pack_into("<I", data, CHECKSUM_OFFSET, crc32c(data[:CHECKSUM_OFFSET]))
+    return bytes(data)
+
+
+def decode_btree_node(data: bytes) -> dict[str, object]:
+    if len(data) != SLOT_BYTES:
+        raise FormatError("length")
+    if data[:8] != BTREE_MAGIC:
+        raise FormatError("magic")
+    version, kind_byte, height, count = struct.unpack_from("<HBBH", data, 8)
+    if version != 1 or kind_byte not in (0, 1) or count > BTREE_ORDER:
+        raise FormatError("btree_shape")
+    if (kind_byte == 0 and height != 0) or (kind_byte == 1 and height == 0):
+        raise FormatError("btree_height")
+    if any(data[14:16]) or any(data[BTREE_RESERVED_OFFSET:CHECKSUM_OFFSET]):
+        raise FormatError("reserved")
+    expected = struct.unpack_from("<I", data, CHECKSUM_OFFSET)[0]
+    if crc32c(data[:CHECKSUM_OFFSET]) != expected:
+        raise FormatError("checksum")
+    if any(data[BTREE_KEYS_OFFSET + count * 8:BTREE_SLOTS_OFFSET]):
+        raise FormatError("unused")
+    used_slots = count if kind_byte == 0 else count + 1
+    if any(data[BTREE_SLOTS_OFFSET + used_slots * 8:BTREE_RESERVED_OFFSET]):
+        raise FormatError("unused")
+    keys = list(struct.unpack_from(f"<{count}Q", data, BTREE_KEYS_OFFSET)) if count else []
+    slots = list(struct.unpack_from(f"<{used_slots}Q", data, BTREE_SLOTS_OFFSET)) if used_slots else []
+    return {"kind": "leaf" if kind_byte == 0 else "internal", "height": height,
+            "count": count, "keys": keys, "slots": slots}
+
+
 def self_test() -> None:
     assert crc32c(b"123456789") == 0xE3069283
     values = {
@@ -349,6 +399,18 @@ def self_test() -> None:
             except FormatError:
                 continue
             raise AssertionError(f"accepted replicated header flip at {index}:{bit}")
+    btree_node = encode_btree_node("leaf", 0, [10, 20, 30], [100, 200, 300])
+    assert decode_btree_node(btree_node) == {"kind": "leaf", "height": 0, "count": 3,
+                                              "keys": [10, 20, 30], "slots": [100, 200, 300]}
+    for index in range(SLOT_BYTES):
+        for bit in range(8):
+            changed = bytearray(btree_node)
+            changed[index] ^= 1 << bit
+            try:
+                decode_btree_node(changed)
+            except FormatError:
+                continue
+            raise AssertionError(f"accepted btree flip at {index}:{bit}")
     print("aurorafs-format self-test: PASS")
 
 
@@ -360,15 +422,18 @@ def main() -> int:
     parser.add_argument("--transaction", action="store_true")
     parser.add_argument("--data-object", action="store_true")
     parser.add_argument("--replicated-object", action="store_true")
+    parser.add_argument("--btree-node", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
-    expected = 4 if args.transaction else 6 if args.replicated_object else 3 if args.data_object else 2
+    expected = 4 if args.transaction else 6 if args.replicated_object else 1 if args.btree_node else 3 if args.data_object else 2
     if len(args.slots) != expected:
         parser.error(f"provide exactly {expected} 512-byte slot files")
     try:
-        if args.replicated_object:
+        if args.btree_node:
+            result = decode_btree_node(args.slots[0].read_bytes())
+        elif args.replicated_object:
             primary = decode_data_header(args.slots[0].read_bytes())
             primary_payload = args.slots[1].read_bytes() + args.slots[2].read_bytes()
             replica = decode_data_header(args.slots[3].read_bytes())
