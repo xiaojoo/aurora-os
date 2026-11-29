@@ -1,0 +1,22 @@
+[package]
+name = "aurora-user-init"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "init"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aurora-user-runtime = { path = "../runtime" }
+host-svc = { path = "../../crates/host-svc" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

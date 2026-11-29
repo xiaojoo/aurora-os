@@ -2313,12 +2313,13 @@ fn aspace_release(slot: u16) {
 #[must_use]
 pub fn aspace_mapped_pages(slot: u16) -> Option<u32> {
     let _g = vmm();
+    aspace_mapped_pages_locked(slot)
+}
+
+/// 调用方已持 VMM 锁时的映射页读数（proc_reap 在同一临界区内取走）。
+pub fn aspace_mapped_pages_locked(slot: u16) -> Option<u32> {
     let e = aspaces().items.get(usize::from(slot))?;
-    if e.used {
-        Some(e.mapped)
-    } else {
-        None
-    }
+    if e.used { Some(e.mapped) } else { None }
 }
 
 /// 按槽号读它的 PML4 物理地址（槽不存在返回 None）。**给登记路径用一次**：

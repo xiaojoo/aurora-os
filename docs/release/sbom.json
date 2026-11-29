@@ -1,8 +1,8 @@
 {
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
-  "note": "workspace 与外部 crate 数均由 cargo metadata 实测；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 13,
+  "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
+  "workspace_packages": 16,
   "external_packages": 16,
   "packages": [
     {
@@ -41,6 +41,20 @@
       "description": ""
     },
     {
+      "name": "aurora-user-init",
+      "version": "0.0.0",
+      "license": "",
+      "source": "workspace",
+      "description": ""
+    },
+    {
+      "name": "aurora-user-pipeprobe",
+      "version": "0.0.0",
+      "license": "",
+      "source": "workspace",
+      "description": ""
+    },
+    {
       "name": "aurora-user-probe",
       "version": "0.0.0",
       "license": "",
@@ -63,6 +77,13 @@
     },
     {
       "name": "aurora-user-shell",
+      "version": "0.0.0",
+      "license": "",
+      "source": "workspace",
+      "description": ""
+    },
+    {
+      "name": "aurora-user-svcprobe",
       "version": "0.0.0",
       "license": "",
       "source": "workspace",
@@ -207,6 +228,32 @@
       "license": "MIT OR Apache-2.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "description": "Utilities for working with uninitialized arrays"
+    }
+  ],
+  "source_packages": [
+    {
+      "name": "musl",
+      "version": "1.2.5",
+      "license": "MIT",
+      "source": "https://musl.libc.org/releases/musl-1.2.5.tar.gz",
+      "sha256": "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4",
+      "license_file": "licenses/musl-1.2.5-COPYRIGHT"
+    },
+    {
+      "name": "BusyBox",
+      "version": "1.36.1",
+      "license": "GPL-2.0-only",
+      "source": "https://busybox.net/downloads/busybox-1.36.1.tar.bz2",
+      "sha256": "b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314",
+      "license_file": "licenses/busybox-1.36.1-LICENSE"
+    },
+    {
+      "name": "Argon2",
+      "version": "20171227/670229c849b9fe882583688b74eb7dfdc846f9f6",
+      "license": "CC0-1.0",
+      "source": "https://github.com/P-H-C/phc-winner-argon2/archive/670229c849b9fe882583688b74eb7dfdc846f9f6.tar.gz",
+      "sha256": "12eef862b730526c5b224607a2c72d4d20c331ab415440556662107cc0fa6ad4",
+      "license_file": "licenses/Argon2-20171227-LICENSE"
     }
   ]
 }

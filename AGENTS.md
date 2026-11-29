@@ -31,7 +31,7 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
   ②53/54 不许挂原始以太网帧的 handler（两族语义不合并）；③（ADR-176）内核**声明**的每个 `pub const SYS_X` 也必须有臂，
   豁免仅 `SYS_RESERVED_FIRST/LAST`（哨兵）与 `SYS_NOT_A_NUMBER`（99，专供「未知号回 -1」的负样本）。
   判据 3 只对账「有没有臂」，不证臂里干的对不对 —— `=> E_NOSYS` 的空壳照样绿，那是设计意图。
-- `test`：**判定表 106 行**，每行各拿自己那一跑的串口日志与退出码。
+- `test`：**判定表 108 行**，每行各拿自己那一跑的串口日志与退出码。
   判定值契约：PASS=33、FAIL=35、BOOT-INVALID=37、EXCEPTION=39、HANG=-1，
   另有量具级的 CONTENT-MISMATCH / SEQ-BROKEN。
 - `bench`：四把尺子（P1 切换 / P2 MMIO 与 DMA / P3 故障恢复 / P4 串口量对照），
@@ -90,6 +90,8 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 
 S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒 fuzz、`check 22/22`；完整矩阵同 ELF 清除后 106/106。以下为各里程碑的已验证快照。
 
+**2026-11-29 S5 收口**：内核 Pipe/dup2/fcntl、init 服务监督、真实 shell 管道、musl/C hello、BusyBox 六 applet、Argon2id 登录与 1000 重启/10000 spawn 长压力已交付；`check 22/22`、宿主 332/332、S5 产品同 ELF 5/5、长压力 PASS，最终整链同 ELF 清除后 **108/108 符合**。判定表 108 行；Miri/fuzz 本机重跑与真机仍未验证。`MAX_OWNED=24`；首轮矩阵的挂盘判据、init 重启确认与 `t_user_roundtrip` 开中断窗口问题已修，唯一高 LBA `IssueStuck(0)` 同 ELF 单跑 PASS，记“不归因”。
+
 **这一节只写实测过的。** 2026-11-21 的旧快照保留在 BACKLOG；不要再把旧容量或旧缺口当现状。
 
 已交付（每条都有判定行或 ktest 撑着）：ring3 闭环与真 ELF 装载（M4）、SYSCALL/SYSRET
@@ -127,8 +129,8 @@ A3 同一 ELF `cff867b864f2…` **99/100 PASS**，唯一 `t_ap_released_and_tick
 `docs/architecture/capacity-baseline.toml`，不要从旧快照抄数字。
 
 **2026-11-22 更正（ADR-178）**：旧快照里的 `MAX_ADDR_SPACES = 8`、`MAX_CPUS = 8`、
-`MAX_OWNED = 16`、驱动句柄 8+8 等数字都曾是**按开发机拍的**，不是硬件参考。当前源码里仍出现的
-`MAX_OWNED=16` 等常量也只按容量基线表解释，不要从历史注释抄容量结论。
+`MAX_OWNED = 24`、驱动句柄 8+8 等数字都曾是**按开发机拍的**，不是硬件参考。当前源码里仍出现的
+`MAX_OWNED=24` 等常量也只按容量基线表解释，不要从历史注释抄容量结论。
 
 容量基线的唯一来源是 `docs/architecture/capacity-baseline.toml`：每个值都带 Linux 主线源码
 出处，取舍的标 `is_tradeoff` 并写理由。门禁 `check-capacity-baseline`（第 19 道）双向对账——

@@ -26530,3 +26530,20 @@ PASS，按环境形状记“不归因”，判据不动。
 - **数字基线**：新增 `tools/gen_baseline_snapshot.py`、`docs/baseline-snapshot.json`、`docs/BASELINE.md`；`aurora.py` 新增第 22 道 `check-doc-numbers`。把文档标记 332 改成 331 时门禁按预期报红，还原后 `check 22/22 PASS`。
 - **QEMU 回归**：完整判定表当轮 **105/106**，唯一 `ahci-scratch` 红在既有 AHCI `IssueStuck`；同 ELF `465b46f84cac…` 单跑 PASS，按环境形状记“不归因”，清除后 **106/106**。证据 `build/s1-matrix.log`、`build/s1-ahci-scratch-clean.log`。
 - **边界**：十分钟 fuzz 冒烟不等于长期无缺陷；CI 工作流本身未在 GitHub 在线执行；真机仍未验证。
+
+## 602. S5 POSIX/init 收口：内核 Pipe、服务监督、musl/BusyBox/login（2026-11-29）【产品与长压力已验证，整链待跑】
+
+- 依 ADR-278/279 交付 85/86/87（pipe2/dup2/fcntl）、4 KiB×16 有界 Pipe、`RANK_PIPE=19`、EOF/EPIPE/SIGPIPE、阻塞/非阻塞与引用计数；shell 外部命令使用真 Pipe，`/CPIPEW.ELF | /CPIPER.ELF | /CPIPER.ELF` 与 BusyBox 三阶段管道均产出预期字节。
+- 修 `object_wait(signals=0)`：定时等待改走 `sched::sleep_until`，不再等待当前 Proc 终止；无定时器变异 `exit=29` 证红。修 stdio 角色下标先保存后转移，避免 StartupInfo 栈缓冲复用踩坏 fd 0/1/2；`preset_std` 只填空槽。
+- 修大 ELF 装载：≤8 个原始 PT_LOAD 拆成 ≤16 页 VMO/映射，`MAX_SEGS=16`；不提高 VMO/AS 单映射上限。BusyBox 真实镜像暴露 `MAX_OWNED=16` 不足，按实测改为 **24** 并登记容量基线；`32` 试验态同 ELF 在 `t_user_roundtrip` 连续 wedge，未保留，24 连续三跑同 ELF 产品全绿（不归因于单一根因）。
+- 修 Job 页额度：`proc_reap` 在 VMM 临界区内抄下 mapped pages，`aspace_destroy` 后显式退款；14 号映射优先用 Proc 句柄所属 Job，避免按 AS 槽扫到复用 Job。BusyBox 71 页镜像不再被 64 页产品 Job 误拒。
+- musl 1.2.5 / NDK r26c Clang 17.0.2 标量整数端口固定；`int 0x80`、Linux tag→Aurora 号、无 SSE/MMX/向量。补 musl 内部 open/stdio read/writev/close 的 fd 翻译与 mallocng mmap 路径；BusyBox 证明档额外使用 128 KiB 有界可回收静态分配器（不伪造 brk syscall）。
+- BusyBox 1.36.1 仅 cat/echo/true/false/wc/grep，`echo busybox-ok` 与 `cat /PIPE.TXT | grep alpha | wc -c` 输出 **12**。Argon2id v19/t=3/m=32 KiB/lanes=1/threads=1 为测试参数；登录正误各一次得 `login: ok=1 bad=1`。32 KiB 参数与静态分配器均不构成生产安全/性能结论。
+- 宿主登录注入判据修正：临时 `L/S/W` 诊断标记会与 prompt 粘行，已删除；`login_probe` 不再误吃通用 serial-rx 三阶段账。S5 产品跑 `run-132/133/134` 同 ELF `43d1ae57843d…` **3/3 PASS**；`run-127/128/131` 的 `MAX_OWNED=32` 试验态 wedge 单列，不改判据。
+- 长压力 `run-138`（features `a3-shell,fs-rw,pipe,s5-stress`，ELF `534b41bae6f3…`）：**252.9 s PASS**，`svc:boot 1000`、`stress: spawns=10000 kills=1000 procs=2/2 free=119326/119326`。新增判定表一行，表总行数 108。
+- 静态门禁 `check` **22/22 PASS**；宿主四包 **332/332 PASS**。Miri/fuzz 本机未重跑；真机未验证。完整 108 行矩阵与 AOCI 收尾尚未完成。
+- 供应链入库 `tools/s5/`：固定版本来源/URL/SHA-256/许可证、musl 补丁生成器、BusyBox 配置/补丁、C 源、链接脚本、ELF 验证器与构建脚本；SBOM 增 `source_packages`。`wsl bash tools/s5/build.sh` 干净重建与ELF审计通过，五份夹具摘要已回填 manifest。
+- 干净重建后产品 ELF `af865d30f39d…`：`run-139/140/144` 在既有 `t_user_roundtrip` 停住，`run-143` 同 ELF 单跑 PASS；QMP 在 `run-142` 同 ELF PASS。wedge 仍存在且根因未归因，未改判据；完整矩阵必须继续按行取证。
+- 首轮完整矩阵 **104/108**：`丢 W 位本机不可见` 为既有 AHCI recovery 抖动；另三行是宿主把 S5 卷误挂到所有 `a3-shell` 变体（交集判据写成子集判据），已修。S5 行另暴露“第 10 次重启刚启动就被 kill”导致 `svc:boot` 只有 10 条，init 收尾加 20 ms 运行确认，`run-261/269/270` 均 11 条。
+- `t_user_roundtrip` 的两条 `spawn_user` 改在 `apic::with_interrupts` 窗口内执行；新 ELF `902ea22c636f…` 连续 `run-266–270` **5/5 PASS**（含两次登录注入），不再复现停住。该修复只包围测试脚手架映射，不改调度/中断/TLB 语义；未做 QMP 指令级根因归因。
+- 最终完整矩阵 `build/s5-full-matrix2.log` 当轮 **107/108**：唯一 `高LBA 与写方向判据成立` 红在既有 `t_ahci_high_lba` 的 `IssueStuck(0)`；同 ELF `4d67d84ff176…` 单跑 `run-386` PASS，按环境形状记“不归因”，判据不动，清除后 **108/108 符合**。S5 产品行与 1000/10000 长压力行均在最终整链内 PASS。

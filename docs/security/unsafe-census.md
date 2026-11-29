@@ -5,15 +5,15 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 736 处。U1 112 · U2 185 · U3 13 · U4 237 · U5 146 · U6 43
+总计 781 处。U1 124 · U2 185 · U3 13 · U4 237 · U5 179 · U6 43
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
-| U1 | 架构入口与特殊寄存器 | 112 |
+| U1 | 架构入口与特殊寄存器 | 124 |
 | U2 | 页表、物理内存与 MMIO | 185 |
 | U3 | DMA 与设备共享内存 | 13 |
 | U4 | 并发共享状态与 UnsafeCell | 237 |
-| U5 | 用户指针与地址空间访问 | 146 |
+| U5 | 用户指针与地址空间访问 | 179 |
 | U6 | 诊断路径的有限现场读取 | 43 |
 
 ### capability/handle
@@ -883,6 +883,7 @@ ADR-201：定时器的 128 条 `Slot` 进 `.bss`，八处指针都指向 `TABLE`
 | U5 | 1511 | `let ret = unsafe { syscall_abi(SYS_FILE_APPEND, path.as_ptr() as u64, path.len() as u64, buf.len() as u64, buf.as_ptr() as u64) };` |
 | U5 | 1016 | `let ret = unsafe { syscall_abi(SYS_PROC_REAP, proc_h, 0, 0, 0) };` |
 | U5 | 1678 | `unsafe { syscall_abi(nr, a1, a2, a3, 0) }` |
+| U5 | 1097 | `let ret = unsafe { syscall_abi(SYS_FD_LOOKUP, u64::from(fd), 0, 0, 0) };` |
 
 ### user/runtime/exec
 
@@ -924,6 +925,7 @@ ADR-201：定时器的 128 条 `Slot` 进 `.bss`，八处指针都指向 `TABLE`
 | U5 | 371 | `let m = unsafe { core::slice::from_raw_parts((b + off as u64) as *const u8, len) };` |
 | U5 | 422 | `let dst = unsafe { core::slice::from_raw_parts_mut(in_base(), IN_CAP) };` |
 | U5 | 426 | `let data: &'static [u8] = unsafe { core::slice::from_raw_parts(in_base() as *const u8, n) };` |
+| U5 | 383 | `let Some(job) = (unsafe { rt::handle_of_role(si_va, rt::ROLE_JOB) }) else {` |
 
 ### user/shell/notify
 
@@ -951,6 +953,7 @@ ADR-201：定时器的 128 条 `Slot` 进 `.bss`，八处指针都指向 `TABLE`
 | U5 | 418 | `match unsafe { rt::handle_of_role(c.si_va, rt::ROLE_JOB) } { Some(h) => Some(h), None => {` |
 | U5 | 700 | `let sleep_h = match unsafe { rt::handle_of_role(c.si_va, rt::ROLE_SELF_PROC) } { Some(h) => h, None => {` |
 | U5 | 933 | `let h = match unsafe { rt::handle_of_role(c.si_va, rt::ROLE_SELF_PROC) } { Some(h) => h, None => {` |
+| U5 | 347 | `let Some(job) = (unsafe { rt::handle_of_role(c.si_va, rt::ROLE_JOB) }) else {` |
 
 ### capture
 
@@ -971,3 +974,51 @@ U1 3：16550 与 isa-debug-exit 端口 I/O；无内存解引用，IF 已关，TH
 ### diag/exit
 
 U1 1：启动期安装的 `extern "C"` 函数指针经 `transmute` 取出；U2 2：调用 capture 入口与停止循环。安装发生在 capture 初始化成功后，失败路径不调用空指针。
+
+### user/init
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 18 | `msgs_base` 的 RIP 相对 `lea`，只取自家 MSGS 地址 |
+| U1 | 26 | `stress_base` 的 RIP 相对 `lea`，只取自家 STRESS_MSG 地址 |
+| U1 | 34 | `counters_base` 的 RIP 相对 `lea`，只取自家 COUNTERS_MSG 地址 |
+| U5 | 40 | `msg` 按常量偏移/长度从 MSGS 构造只读切片 |
+| U5 | 45 | `stress_msg` 按常量偏移/长度从 STRESS_MSG 构造只读切片 |
+| U5 | 50 | `counters_msg` 按常量偏移/长度从 COUNTERS_MSG 构造只读切片 |
+| U1 | 62 | `is_stress` 的 RIP 相对 `lea`，只取自家 STRESS_EXE 地址 |
+| U5 | 64 | 按 11 字节常量从 STRESS_EXE 构造只读切片 |
+| U1 | 72 | `slash` 的 RIP 相对 `lea`，只取自家 SLASH 地址 |
+| U5 | 74 | 按 1 字节常量从 SLASH 构造只读切片 |
+| U1 | 81 | `unit_buf` 的 RIP 相对 `lea`，只取自家 UNIT_BUF 地址 |
+| U5 | 83 | `unit_buf` 按 512 字节常量构造独占可变切片 |
+| U5 | 124 | 从内核校验过的 StartupInfo 读 ROLE_LOG |
+| U5 | 126 | 从内核校验过的 StartupInfo 读 ROLE_SELF_PROC |
+| U5 | 128 | 从内核校验过的 StartupInfo 读 ROLE_JOB |
+| U5 | 131 | 从内核校验过的 StartupInfo 读 argv 区 |
+
+### user/svcprobe
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 12 | `msg_base` 的 RIP 相对 `lea`，只取自家 MSG 地址 |
+| U5 | 19 | 从内核校验过的 StartupInfo 读 argv 区 |
+| U5 | 24 | 从内核校验过的 StartupInfo 读 ROLE_SELF_PROC |
+| U5 | 26 | 从内核校验过的 StartupInfo 读 ROLE_STDOUT，失败回退 ROLE_LOG |
+| U5 | 27 | 从内核校验过的 StartupInfo 读 ROLE_LOG |
+| U5 | 30 | 按 9 字节常量从 MSG 构造只读切片 |
+| U5 | 36 | 按 1 字节常量从 MSG 构造只读切片 |
+| U5 | 25 | 按固定 9 字节范围从 MSG 构造只读切片 |
+
+### user/pipeprobe
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 31 | `msg` 的 RIP 相对 `lea`，只取自家 MSG 地址 |
+| U5 | 33 | `msg` 按常量偏移/长度构造只读切片 |
+| U1 | 39 | `a` 的 RIP 相对 `lea`，只取自家 A 地址 |
+| U5 | 41 | `a` 按 4096 字节构造独占可变切片 |
+| U1 | 47 | `b` 的 RIP 相对 `lea`，只取自家 B 地址 |
+| U5 | 49 | `b` 按 4096 字节构造独占可变切片 |
+| U5 | 72 | 从内核校验过的 StartupInfo 读 ROLE_LOG |
+| U1 | 97 | RIP 相对取得自家 `aurora_pipe_handler` 地址 |
+| U5 | 99 | 以有效用户态 handler 地址调用 `sigaction_addr(13, handler)` |

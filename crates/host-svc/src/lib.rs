@@ -68,7 +68,7 @@ pub struct Unit {
     pub restart: Restart,
     backoff: [u32; BACKOFF_MAX],
     backoff_len: usize,
-    /// 每分钟最多重启次数（缺省 5）。
+    /// 每分钟最多重启次数；0 表示禁用熔断（与 systemd 的关闭启动限流口径一致）。
     pub max_per_minute: u32,
 }
 
@@ -324,14 +324,17 @@ impl Default for Breaker {
 
 /// 一次退出之后该做什么（手册案例 16 `on_exit` 的无堆版本）。
 ///
-/// * 先记入熔断环，窗口内次数 **> `max_per_minute`** ⇒ [`Action::MarkFailed`]（`>` 不是 `>=`：恰好等于上限仍允许重启）。
+/// * `max_per_minute == 0` 禁用熔断；否则窗口内次数 **> `max_per_minute`** ⇒ [`Action::MarkFailed`]
+///   （`>` 不是 `>=`：恰好等于上限仍允许重启）。
 /// * 否则按策略与结局决定；`tries` 是**本窗口内已重启次数**（调用方在 `MarkFailed`/成功稳定运行后清零）。
 pub fn on_exit(u: &Unit, br: &mut Breaker, tries: u32, exit: Exit, now_ms: u64) -> Action {
     let in_window = br.record(now_ms);
     let tripped = if cfg!(feature = "fault-svc-breaker-never-trips") {
         false
-    } else {
+    } else if cfg!(feature = "fault-svc-zero-max-trips") {
         in_window as u32 > u.max_per_minute
+    } else {
+        u.max_per_minute != 0 && in_window as u32 > u.max_per_minute
     };
     if tripped {
         return Action::MarkFailed;

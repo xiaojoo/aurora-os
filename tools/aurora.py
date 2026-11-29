@@ -302,6 +302,19 @@ SDKDEMO_PKG = "aurora-user-sdkdemo"
 SDKDEMO_ELF = ROOT / "target" / TARGET / "debug" / "sdkdemo"
 SDKDEMO_FIXTURE = ROOT / "kernel" / "fixtures" / "sdkdemo.elf"
 SDKDEMO_RUSTFLAGS = "-C link-arg=-Tuser/sdkdemo/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+# S5（ADR-278）：init 与服务探针只进独立产品卷，不嵌内核。
+S5_INIT_PKG = "aurora-user-init"
+S5_INIT_ELF = ROOT / "target" / TARGET / "debug" / "init"
+S5_INIT_FIXTURE = ROOT / "kernel" / "fixtures" / "init.elf"
+S5_INIT_RUSTFLAGS = "-C link-arg=-Tuser/init/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
+S5_SVC_PKG = "aurora-user-svcprobe"
+S5_SVC_ELF = ROOT / "target" / TARGET / "debug" / "svcprobe"
+S5_SVC_FIXTURE = ROOT / "kernel" / "fixtures" / "svcprobe.elf"
+S5_SVC_RUSTFLAGS = "-C link-arg=-Tuser/svcprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
+S5_PIPE_PKG = "aurora-user-pipeprobe"
+S5_PIPE_ELF = ROOT / "target" / TARGET / "debug" / "pipeprobe"
+S5_PIPE_FIXTURE = ROOT / "kernel" / "fixtures" / "pipeprobe.elf"
+S5_PIPE_RUSTFLAGS = "-C link-arg=-Tuser/pipeprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
 
 
 def do_build_fileprobe() -> Path:
@@ -342,6 +355,31 @@ def do_build_sdkdemo() -> Path:
     print(f"SDK 样板: {SDKDEMO_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
           f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
     return SDKDEMO_FIXTURE
+
+
+def do_build_s5() -> None:
+    """构建 S5 init/服务探针；失败必须阻断，不允许静默使用旧夹具。"""
+    import hashlib
+    artifacts = [
+        (S5_INIT_PKG, "init", S5_INIT_ELF, S5_INIT_FIXTURE, S5_INIT_RUSTFLAGS, "init"),
+        (S5_SVC_PKG, "svcprobe", S5_SVC_ELF, S5_SVC_FIXTURE, S5_SVC_RUSTFLAGS, "服务探针"),
+        (S5_PIPE_PKG, "pipeprobe", S5_PIPE_ELF, S5_PIPE_FIXTURE, S5_PIPE_RUSTFLAGS, "Pipe 探针"),
+    ]
+    for pkg, binary, elf, fixture, flags, label in artifacts:
+        r = subprocess.run(
+            [str(CARGO), "build", "--target", TARGET, "-p", pkg, "--bin", binary],
+            capture_output=True, text=True, cwd=str(ROOT),
+            env={**env(), "RUSTFLAGS": flags},
+        )
+        if r.returncode != 0:
+            sys.exit(f"S5 {label} 构建失败：" + (r.stdout + r.stderr)[-3000:])
+        data = elf.read_bytes()
+        fixture.parent.mkdir(exist_ok=True)
+        changed = not fixture.exists() or fixture.read_bytes() != data
+        if changed:
+            fixture.write_bytes(data)
+        print(f"S5 {label}: {fixture.relative_to(ROOT)} {len(data)} 字节 "
+              f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
 
 
 def do_build_execprobe() -> Path:
@@ -435,6 +473,7 @@ def do_build(features: list[str]) -> Path:
     do_build_fileprobe()
     do_build_execprobe()
     do_build_sdkdemo()
+    do_build_s5()
     elf = kernel_binary(features)
     print(f"内核: {elf}  ({elf.stat().st_size} 字节)")
     return elf
@@ -670,6 +709,12 @@ FS_OPEN_PORTS = {5: "fat32-deep"}
 FS_RW_FEATURES = {"fs-rw"}
 FS_RW_NAME = "fat32-rw"
 FS_RW_PORTS = {4: FS_RW_NAME}
+# S5：现有特性图不变；同时带 a3-shell+fs-rw 时挂独立 init/服务卷到口 1。
+S5_FEATURES = {"a3-shell", "fs-rw"}
+S5_STRESS_FEATURES = {"s5-stress"}
+S5_NAME = "fat32-s5"
+S5_PORTS = {1: S5_NAME}
+S5_SCRIPT = ROOT / "tools" / "make_fat32_s5.py"
 # 内核声明"要读哪几个文件"。这张表有两个用处，缺一不可：
 # 1 宿主机这台仪器只走这几个名字的链——卷B 上那个 34,603,008 字节的 FILLER.BIN 没有任何
 #   一条判据读它，跟着算哈希会让对账先挂死（本轮实测：一次 3,400 万次的逐字节循环）。
@@ -686,7 +731,7 @@ FAT_MAX_WALKED = 65_535
 FAT_LFN_SUM_AT = 13        # 长名条目里的校验和字节（FAT 规范 1.03 的 32 字节布局）
 FAT_DEEP_NAME = "fat32-deep"
 FAT_ZZ = {name: ROOT / "tools" / "fixtures" / f"{name}.img.zz" for name in FAT_PORTS.values()}
-FAT_IMG = {name: BUILD / f"{name}.img" for name in (set(FAT_PORTS.values()) | set(FS_OPEN_PORTS.values()) | set(FS_RW_PORTS.values()))}
+FAT_IMG = {name: BUILD / f"{name}.img" for name in (set(FAT_PORTS.values()) | set(FS_OPEN_PORTS.values()) | set(FS_RW_PORTS.values()) | set(S5_PORTS.values()))}
 # 夹具自己的指纹（字节数 + 解压后的 sha256）。内核那一批写死的期望数全是照着这一对卷量的，
 # 所以哪天卷换了而期望数没跟着换，红会落在解析器身上——可错的是夹具。指纹先于解析判，
 # 就是把"量具换了"和"被测物坏了"分在两道闸上。
@@ -987,6 +1032,18 @@ def ensure_fat_rw() -> list[str]:
         return [f"可写卷指纹不符：{len(data)} 字节 sha256={got[:12]}，期望 {size} 字节 {sha[:12]}"
                 "（配方改了，FAT_RW_EXPECT 与 23 号那几格的期望数必须跟着重算）"]
     return []
+
+def ensure_fat_s5() -> list[str]:
+    """现算 S5 产品卷；脚本对目录项、簇链与文件字节做落盘读回。"""
+    if not S5_SCRIPT.exists():
+        return [f"S5 卷配方缺失：{S5_SCRIPT.relative_to(ROOT)}"]
+    out = FAT_IMG[S5_NAME]
+    if sh([sys.executable, str(S5_SCRIPT), str(out)]) != 0:
+        return ["make_fat32_s5.py 退出非零（先看它的落盘读回判据）"]
+    if not out.exists():
+        return [f"S5 卷未写出：{out.relative_to(ROOT)}"]
+    return []
+
 
 def ensure_fat32_mem() -> list[str]:
     """把 L3-C② 的配方脚本跑一遍并核指纹——`include_bytes!` 是**编译时**要的。
@@ -4386,11 +4443,12 @@ def serial_rx_ready(line: str, seen: set[int]) -> int:
 
 
 def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
-                  console_probe: bool) -> tuple[subprocess.CompletedProcess, list[str]]:
+                  console_probe: bool, login_probe: bool = False) -> tuple[subprocess.CompletedProcess, list[str]]:
     """单 reader 留存原始串口；S5a/S5b 各自只在完整有效 ready 后发送并记账。"""
     bad: list[str] = []
     sent: set[int] = set()
     console_sent = False
+    login_phase = 0
     with SERIAL_LOG.open("wb") as serial, tempfile.TemporaryFile() as stderr, socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -4400,7 +4458,7 @@ def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
         with subprocess.Popen(cmd, cwd=str(ROOT), stdin=subprocess.DEVNULL,
                               stdout=stderr, stderr=stderr, env=env()) as proc:
             def read_serial() -> None:
-                nonlocal console_sent
+                nonlocal console_sent, login_phase
                 pending = b""
                 try:
                     connection, _ = listener.accept()
@@ -4433,6 +4491,14 @@ def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
                                         raise ValueError("console ready 重复")
                                     connection.sendall(CONSOLE_PAYLOAD)
                                     console_sent = True
+                                if login_probe:
+                                    match = re.fullmatch(rb"login: ready phase=([01])", line)
+                                    if match:
+                                        phase = int(match.group(1))
+                                        if phase != login_phase or phase > 1:
+                                            raise ValueError(f"login ready 阶段乱序/重复：{line!r}")
+                                        connection.sendall(b"correct horse battery staple\n" if phase == 0 else b"wrong password\n")
+                                        login_phase += 1
                         if rx_probe and b"serial-rx: ready" in pending:
                             raise ValueError("serial-rx ready 行未以换行结束，未发送")
                         if console_probe and b"console: ready" in pending:
@@ -4455,9 +4521,12 @@ def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
                 reader.join()
         stderr.seek(0)
         result = subprocess.CompletedProcess(cmd, rc, stderr=stderr.read().decode("utf-8", errors="replace"))
-    for phase in range(len(SERIAL_RX_SIZES)):
-        if phase not in sent:
-            bad.append(f"phase={phase} 缺少完整有效 ready 或未成功发送")
+    if rx_probe:
+        for phase in range(len(SERIAL_RX_SIZES)):
+            if phase not in sent:
+                bad.append(f"phase={phase} 缺少完整有效 ready 或未成功发送")
+    if login_probe and login_phase != 2:
+        bad.append(f"login ready 阶段不完整：{login_phase}/2")
     return result, bad
 
 
@@ -4610,11 +4679,11 @@ def validate_capture(path: Path, log: str = "") -> tuple[list[str], dict[str, in
     return errors, facts
 
 
-def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "") -> tuple[str, int, str]:
+def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False) -> tuple[str, int, str]:
     # 声明放在函数头：挂死取证要**这一跑的跑号**（读 RUN_SEQ），
     # 而 Python 要求 `global` 早于同一作用域里对这个名字的任何使用。
     global RUN_SEQ
-    serial_rx = "serial-rx-probe" in features
+    serial_rx = "serial-rx-probe" in features or login_probe
     if serial_rx:
         rx_extra = (extra + " " + os.environ.get("AURORA_QEMU_EXTRA", "")).split()
         if int(os.environ.get("AURORA_QEMU_QMP") or 0) or any(
@@ -4700,6 +4769,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         elif host_fault and host_fault not in FAT_HOST_FAULTS:
             sys.exit(f"{host_fault} 改的是 FAT 卷，与 `fs-open` 挂的多级真卷无关"
                      "（要注入 FAT 卷得同时带 fat32-probe，别挂一块没人读的盘）")
+    if S5_FEATURES <= set(features) or S5_STRESS_FEATURES <= set(features):
+        bad = ensure_fat_s5()
+        if bad:
+            sys.exit("S5 产品卷夹具不成立：" + " / ".join(bad))
     if GPT_FEATURES & set(features):
         # 与 scratch/virtio/FAT 同一条规矩：夹具跟着"要挂这块盘"走，每跑重造并核指纹。
         bad = make_gpt_fixture()
@@ -4768,6 +4841,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             if old is not None and old != name:
                 sys.exit(f"口 {port} 同时被 {old} 与可写卷 {name} 占用；接线不可歧义")
             wanted_volumes[port] = name
+    if S5_FEATURES <= set(features) or S5_STRESS_FEATURES <= set(features):
+        if (SCRATCH_FEATURES | KDUMP_FEATURES) & set(features):
+            sys.exit("S5 产品卷固定使用 AHCI 口 1，不能与 scratch/kdump 同跑")
+        wanted_volumes.update(S5_PORTS)
     for port, name in sorted(wanted_volumes.items()):
         cmd += ["-drive", f"if=ide,index={port},format=raw,file={FAT_IMG[name]}"]
     if KDUMP_FEATURES & set(features):
@@ -4849,7 +4926,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     print("   + QEMU 接线:", " ".join(x for x in cmd if x.startswith("-drive") or "qcow2" in x or x == "-M" or "q35" in x))
     rx_bad: list[str] = []
     if serial_rx:
-        r, rx_bad = run_serial_rx(cmd, timeout, rx_probe=False, console_probe=False)
+        r, rx_bad = run_serial_rx(cmd, timeout, rx_probe=False, console_probe=False, login_probe=login_probe)
         rc = r.returncode
     elif qmp_port:
         with subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE,
@@ -5003,7 +5080,8 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             print("    capture 负样本: 绿 " + ",".join(kdump_negative) + " rc=39 盘全零")
     # 在 do_run 按特性核对，不能靠日志里有没有标记，也不能只在 main/run 对账。
     if serial_rx:
-        rx_bad += check_serial_rx(log)
+        if not login_probe:
+            rx_bad += check_serial_rx(log)
         for b in rx_bad:
             print("    UART RX 对账:", b)
         if rx_bad and verdict == "PASS":
@@ -7569,14 +7647,61 @@ def sbom_current() -> dict:
             "source": "workspace" if pkg["name"] in members else (pkg.get("source") or "unknown"),
             "description": (pkg.get("description") or "").strip(),
         })
+    s5_manifest = ROOT / "tools" / "s5" / "source-manifest.json"
+    source_packages = []
+    if s5_manifest.is_file():
+        manifest = json.loads(s5_manifest.read_text(encoding="utf-8"))
+        for source in manifest.get("sources", []):
+            source_packages.append({
+                "name": source["name"],
+                "version": source["version"],
+                "license": source["license_id"],
+                "source": source["url"],
+                "sha256": source["archive_sha256"],
+                "license_file": source["license"],
+            })
     return {
         "format": "aurora-sbom-v1",
         "generator": "tools/aurora.py release",
-        "note": "workspace 与外部 crate 数均由 cargo metadata 实测；许可证策略见 docs/architecture/crates.toml",
+        "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
         "workspace_packages": len(members),
         "external_packages": len(comps) - len(members),
         "packages": comps,
+        "source_packages": source_packages,
     }
+
+
+def check_s5_supply_chain() -> list[str]:
+    import json
+
+    root = ROOT / "tools" / "s5"
+    path = root / "source-manifest.json"
+    if not path.is_file():
+        return ["缺 tools/s5/source-manifest.json（S5 固定版本供应链清单）"]
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return [f"S5 source-manifest.json 读不开：{error}"]
+    bad: list[str] = []
+    if manifest.get("schema") != "aurora-s5-source-manifest-v1":
+        bad.append("S5 source-manifest schema 不对")
+    for source in manifest.get("sources", []):
+        for key in ("name", "version", "url", "archive_sha256", "license_id", "license"):
+            if not source.get(key):
+                bad.append(f"S5 外部源码 {source.get('name', '?')} 缺 {key}")
+        license_path = root / source.get("license", "")
+        if not license_path.is_file():
+            bad.append(f"S5 外部源码 {source.get('name', '?')} 缺许可证 {source.get('license')}")
+    recorded = manifest.get("files", {})
+    actual = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in root.rglob("*") if p.is_file() and p.name != "source-manifest.json"}
+    if recorded != actual:
+        bad.append("S5 tools/s5 文件集合或 SHA-256 与 source-manifest.json 不同")
+    for name, digest in manifest.get("fixtures", {}).items():
+        fixture = ROOT / "kernel" / "fixtures" / name
+        if not fixture.is_file() or hashlib.sha256(fixture.read_bytes()).hexdigest() != digest:
+            bad.append(f"S5 夹具 {name} 与 source-manifest.json 摘要不同")
+    return bad
 
 
 def check_sbom() -> list[str]:
@@ -7589,6 +7714,7 @@ def check_sbom() -> list[str]:
     import json
 
     bad: list[str] = []
+    bad.extend(check_s5_supply_chain())
     if not SBOM_PATH.exists():
         return [f"缺 {SBOM_PATH.relative_to(ROOT)}（先跑 python tools/aurora.py release）"]
     allow, pending = license_policy()
@@ -7616,6 +7742,17 @@ def check_sbom() -> list[str]:
             bad.append(f"{w['name']} 的许可证 {lic!r} 不在白名单里（白名单见 crates.toml，ADR-009b 未定）")
     if want["external_packages"] and not allow:
         bad.append("有外部依赖但白名单是空的 ⇒ 谁都进得来")
+    got_sources = {s["name"]: s for s in got.get("source_packages", [])}
+    for source in want.get("source_packages", []):
+        current = got_sources.get(source["name"])
+        if not current:
+            bad.append(f"SBOM 缺 S5 外部源码 {source['name']}")
+            continue
+        if current != source:
+            bad.append(f"SBOM 的 S5 外部源码 {source['name']} 与 source-manifest.json 不同")
+        lic = source["license"]
+        if allow and lic not in allow and not any(lic.startswith(a) for a in allow):
+            bad.append(f"S5 外部源码 {source['name']} 的许可证 {lic!r} 不在白名单里")
     return bad
 
 
@@ -11238,6 +11375,46 @@ def do_test(timeout: int) -> int:
     ed_verdict = edv if edv != "PASS" else ("PASS" if not ed_bad else "CONTENT-MISMATCH")
     IMAGE.unlink(missing_ok=True)
 
+    # =====================================================================
+    # S5（ADR-278/279）：init 服务监督与内核 Pipe 的产品闭环。
+    print("=== S5 init服务监督/Pipe/dup2（--features a3-shell,fs-rw,pipe）===")
+    IMAGE.unlink(missing_ok=True)
+    s5v, s5rc, s5log = do_run(["a3-shell", "fs-rw", "pipe"], timeout, login_probe=True)
+    s5m = re.search(r"init: done restarts=(\d+) state=(\d+) free_before=(\d+) free_after=\s*(\d+)", s5log)
+    s5host = fat32_host_volume(FAT_IMG[S5_NAME].read_bytes(), ("INIT.ELF", "SVC.ELF", "INIT.SVC", "PIPE.ELF", "STRESS.ELF", "STRESS.SVC", "NOOP.ELF", "CHELLO.ELF", "CPIPEW.ELF", "CPIPER.ELF", "BBOX.ELF", "LOGIN.ELF", "LOGIN.DAT"))
+    s5host_ok = all(n in s5host["files"] for n in ("INIT.ELF", "SVC.ELF", "INIT.SVC", "PIPE.ELF", "STRESS.ELF", "STRESS.SVC", "NOOP.ELF", "CHELLO.ELF", "CPIPEW.ELF", "CPIPER.ELF", "BBOX.ELF", "LOGIN.ELF", "LOGIN.DAT"))
+    s5_ok = s5v == "PASS" and s5m is not None and s5host_ok
+    if s5m is not None:
+        s5_ok &= int(s5m.group(1)) >= 10 and int(s5m.group(2)) == 0
+        s5_ok &= int(s5m.group(3)) == int(s5m.group(4))
+    s5_ok &= s5log.count("svc:boot") == 11
+    s5_ok &= "pipeprobe: ok" in s5log
+    s5_ok &= "pipe-wake: 写=true 条件唤醒=true 读回=true ⇒ true" in s5log
+    s5_ok &= "pipe: 写=true 满=true 读=true 样=true 回写=true 回读=true 尾=true 零=true EOF=true EPIPE=true 引用=true 世代=true 旧世代拒=true stdio保留=true 末live=0 ⇒ true" in s5log
+    s5_ok &= "hello from real musl 1.2.5 via Aurora int 0x80" in s5log
+    s5_ok &= len(re.findall(r"(?m)^PIPE\r?$", s5log)) >= 2
+    s5_ok &= "busybox-ok" in s5log and re.search(r"(?m)^12\r?$", s5log) is not None
+    s5_ok &= "login: ready phase=0" in s5log and "login: ready phase=1" in s5log
+    s5_ok &= "login: ok=1 bad=1" in s5log
+    s5_ok &= s5log.count(" exit=0") >= 2
+    s5_verdict = "CONTENT-MISMATCH" if (s5v == "PASS" and not s5_ok) else s5v
+    for x in ([] if s5_ok else ["S5 证人：10次重启/页框回基线/11个服务/Pipe核心与ring3/两个退出0/宿主卷文件 有一格不成立"]):
+        print("    对账:", x)
+    IMAGE.unlink(missing_ok=True)
+
+    print("=== S5 长压力：1000次服务重启 + 10000次spawn ===")
+    IMAGE.unlink(missing_ok=True)
+    s5sv, s5src, s5slog = do_run(["a3-shell", "fs-rw", "pipe", "s5-stress"], max(timeout, 900))
+    s5sm = re.search(r"stress: spawns=(\d+) kills=(\d+) procs=(\d+)/(\d+) free=(\d+)/(\d+)", s5slog)
+    s5s_ok = s5sv == "PASS" and s5sm is not None
+    if s5sm is not None:
+        s5s_ok &= int(s5sm.group(1)) == 10000 and int(s5sm.group(2)) == 1000
+        s5s_ok &= s5sm.group(3) == s5sm.group(4) and s5sm.group(5) == s5sm.group(6)
+    s5s_verdict = "CONTENT-MISMATCH" if (s5sv == "PASS" and not s5s_ok) else s5sv
+    if not s5s_ok:
+        print("    对账: S5 长压力证人：10000 spawn / 1000 kill / 进程与页框回基线 有一格不成立")
+    IMAGE.unlink(missing_ok=True)
+
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
         ("负样本", nv, nrc, "FAIL", 35),
@@ -11449,6 +11626,8 @@ def do_test(timeout: int) -> int:
         ("A3包读不到⇒16号拒启", r6_verdict, r6rc, "PASS", 33),
         # 2026-11-18：ls 显示长名（LFN）。
         ("A3长名与cd/pwd", ls_verdict, lsrc, "PASS", 33),
+        ("S5 init服务监督与Pipe产品闭环", s5_verdict, s5rc, "PASS", 33),
+        ("S5 1000重启/10000spawn长压力", s5s_verdict, s5src, "PASS", 33),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -11550,6 +11729,8 @@ def do_test(timeout: int) -> int:
         "A3启动后写段VMO必须拒": r5log,
         "A3包读不到⇒16号拒启": r6log,
         "A3长名与cd/pwd": lslog,
+        "S5 init服务监督与Pipe产品闭环": s5log,
+        "S5 1000重启/10000spawn长压力": s5slog,
 
     }
     all_ok = True

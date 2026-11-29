@@ -315,12 +315,12 @@ cost = "无独立开销（单 VMO 页数上界）"
 
 [[const]]
 kernel_const = "MAX_OWNED"
-value = 16
+value = 24
 section = "sched"
 linux_source = "Linux 用引用计数（mm/users）动态管理，无 OwnedSet"
-reason = "任务持有的资源集合表长；16 覆盖 1 栈 + 1 AS + 若干段，产品级需重估"
+reason = "任务持有的资源集合表长；S5 真实 BusyBox 需同时容纳 shell 既有映射、StartupInfo、栈与拆分后的镜像映射"
 is_tradeoff = true
-cost = "OwnedEntry x 16 / 任务"
+cost = "OwnedEntry x 24 / 任务"
 
 [[const]]
 kernel_const = "MAX_STARTUP_HANDLES"
@@ -435,6 +435,15 @@ linux_source = "Linux revoke 走 files_struct 遍历，无栈数组"
 reason = "revoke_task/reset_for_test 在栈上收集 VMO 槽号的上界。**不能写 MAX_HANDLES**：那会让栈数组随容量增长（实测 131072 => 128 KiB 栈数组 => Double Fault）。取 64，超出的分批判。"
 is_tradeoff = true
 cost = "64 字节栈数组"
+
+[[const]]
+kernel_const = "MAX_PIPES"
+value = 16
+section = "capability"
+linux_source = "Linux pipe 数量受 RLIMIT_NOFILE 与内存约束，无固定全局常量"
+reason = "ADR-279：每个 Pipe 含 4 KiB 缓冲；16 个同时活跃 Pipe 是产品接缝容量，扩容须与 MAX_HANDLES/MAX_VMOS 一起重估"
+is_tradeoff = true
+cost = "16 × 4 KiB 缓冲 + 端计数/原子状态"
 
 [[const]]
 kernel_const = "MAX_SOCKETS"

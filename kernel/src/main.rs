@@ -1192,7 +1192,8 @@ fn run_ktests_and_finish() -> ! {
         }
         // 挂根换卷A（口 3，根目录有 HELLO.ELF）；此刻还没有任何 VFS 句柄。
         // a3-ls-deep：换多级真卷（口 5）——长名（LFN）只在那一块上有。
-        let port = if cfg!(feature = "a3-ls-deep") { 5 } else { 3 };
+        let s5_volume = cfg!(feature = "s5-stress") || ahci::enumerate().is_ok_and(|e| e.ports[..e.n].iter().any(|p| p.num == 1 && p.is_sata_disk()));
+        let port = if s5_volume { 1 } else if cfg!(feature = "a3-ls-deep") { 5 } else { 3 };
         crate::filesystem::fs_open::set_port(port);
     }
     // A2 切片（ADR-130）：判定档不起交互会话（句柄表 16 格留给判定路径）。
@@ -1438,7 +1439,10 @@ fn park_until_init_exits(init: Option<usize>) {
         // + shell 侧 5 s 的 17 号等待。8 s 实测不够（0x1e6→0x1ec 就没窗口了），给到 ~30 s。
         if let Some(g) = init {
             let _ = apic::with_interrupts(|| {
-                sched::wait_for_task(g, crate::clock::window_cycles(1500))
+                let samples = if crate::filesystem::fs_open::port() == 1 {
+                    if cfg!(feature = "s5-stress") { 60_000 } else { 15_000 }
+                } else { 1_500 };
+                sched::wait_for_task(g, crate::clock::window_cycles(samples))
             });
             crate::log_info!("a3-shell: 会话收工（或窗口到）");
         }
@@ -1556,7 +1560,7 @@ fn stage_a2_exec() {
     }
     let console = consoles[1];
     // Job 句柄（CREATE）：process_create 的门票（与 init-user 同款）。
-    let job = match proc::job_create(None, 2, 64) {
+    let job = match proc::job_create(None, if cfg!(feature = "pipe") { 1024 } else { 2 }, if cfg!(feature = "pipe") { 4096 } else { 64 }) {
         Ok(v) => v,
         Err(e) => { crate::log_warn!("a2-exec: job_create 失败 {:?}", e); return; }
     };
@@ -1740,7 +1744,11 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         error_code: 0, rip: 0, cs: 0, rflags: 0, rsp: 0, ss: 0,
     };
     // 根 Job 由内核持有，只在这里出示。两个句柄：一个**没有 CREATE**（判据用），一个有。
-    let job = match proc::job_create(None, 2, 64) { Ok(v) => v, Err(e) => {
+    #[cfg(feature = "fs-open")]
+    let s5_volume = cfg!(feature = "pipe") || crate::filesystem::fs_open::port() == 1;
+    #[cfg(not(feature = "fs-open"))]
+    let s5_volume = cfg!(feature = "pipe");
+    let job = match proc::job_create(None, if s5_volume { 1024 } else { 2 }, if s5_volume { 4096 } else { 64 }) { Ok(v) => v, Err(e) => {
         crate::log_warn!("init-user: job_create 失败 {:?}", e); bail!(1196, led, led_n, owner);
     } };
     let jgen = proc::job_gen(job).unwrap_or(0);
@@ -1829,7 +1837,12 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     {
         const A3_CMD: &[u8] = b"run /HELLO.ELF; ls; cat /NOTES; ps; free; top 2; kill 9999; lspci; uptime; sleep 1100; uptime; top 2; uptime; ping 10.0.2.2; ip link; ip addr; ip neigh; ip route; lsdev; devctl status; whoami; id; clear; ls | wc; ls | grep NOTES; stat /NOTES; file /NOTES; uname; arch; meminfo; nslookup localhost; write /LOG.TXT abc; dmesg ";
         const A3_CMD_DEEP: &[u8] = b"pwd; cd /PROJECT; pwd; ls DOCS; cat DOCS/NESTED.TXT; cd ..; ls; ps; free ";
-        let cmd: &[u8] = if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };
+        #[cfg(feature = "s5-stress")]
+        const A3_CMD_S5: &[u8] = b"run /STRESS.ELF\0";
+        #[cfg(not(feature = "s5-stress"))]
+        const A3_CMD_S5: &[u8] = b"run /INIT.ELF; run /PIPE.ELF; /CHELLO.ELF; /CPIPEW.ELF; /NOOP.ELF; /NOOP.ELF | /NOOP.ELF | /NOOP.ELF; /CPIPEW.ELF | /CPIPER.ELF | /CPIPER.ELF; /BBOX.ELF echo busybox-ok; /BBOX.ELF cat /PIPE.TXT | /BBOX.ELF grep alpha | /BBOX.ELF wc -c; /LOGIN.ELF\0";
+        let s5_volume = crate::filesystem::fs_open::port() == 1;
+        let cmd: &[u8] = if s5_volume { A3_CMD_S5 } else if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };
         hdr[12..16].copy_from_slice(&280u32.to_le_bytes());
         hdr[16..20].copy_from_slice(&(cmd.len() as u32).to_le_bytes());
         if vmo::vmo_write(si, 280, cmd) != Ok(cmd.len()) {

@@ -32,12 +32,30 @@ name = "aurora-user-hello"
 version = "0.0.0"
 
 [[package]]
+name = "aurora-user-init"
+version = "0.0.0"
+dependencies = [
+ "aurora-user-runtime",
+ "host-svc",
+]
+
+[[package]]
+name = "aurora-user-pipeprobe"
+version = "0.0.0"
+dependencies = [
+ "aurora-user-runtime",
+]
+
+[[package]]
 name = "aurora-user-probe"
 version = "0.0.0"
 
 [[package]]
 name = "aurora-user-runtime"
 version = "0.0.0"
+dependencies = [
+ "host-svc",
+]
 
 [[package]]
 name = "aurora-user-sdkdemo"
@@ -48,6 +66,13 @@ dependencies = [
 
 [[package]]
 name = "aurora-user-shell"
+version = "0.0.0"
+dependencies = [
+ "aurora-user-runtime",
+]
+
+[[package]]
+name = "aurora-user-svcprobe"
 version = "0.0.0"
 dependencies = [
  "aurora-user-runtime",

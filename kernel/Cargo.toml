@@ -332,6 +332,10 @@ fs-ro = []
 fs-open = ["handles", "fs-ro"]
 # ADR-111：写方向。挂的是**可写**卷（口 6），两块只读真卷与多级卷永不挂它。
 fs-rw = ["handles", "fs-open"]
+# ADR-279：内核 Pipe/dup2/fcntl，默认关。
+pipe = ["handles"]
+# S5 长压力取证档：只把 shell 启动命令换成 STRESS.ELF，不改变正常 S5 产品命令。
+s5-stress = ["a3-shell", "pipe"]
 # ADR-265：句柄带目录项位置（按位置追加，省"按名扫目录"）。默认关。
 fs-dirloc = ["fs-rw"]
 

@@ -15,7 +15,7 @@
 //! `exit` 回 `false`。签名带整个 [`Parsed`] 而不是只有 `args`：echo 需要
 //! `rest`（原始剩余）才能保住逐字节回归线，见 `cmd_echo`。
 
-use crate::parser::Parsed;
+use crate::parser::{self, Parsed};
 use aurora_user_runtime as rt;
 
 use crate::{con_write, msg, put_u64, ShellState};
@@ -322,6 +322,100 @@ fn cmd_exit(c: &Ctx) -> bool {
     false
 }
 
+#[inline(never)]
+fn is_stress_path(path: &[u8]) -> bool {
+    path.len() == 11
+        && path.get(0) == Some(&b'/')
+        && path.get(1) == Some(&b'S')
+        && path.get(2) == Some(&b'T')
+        && path.get(3) == Some(&b'R')
+        && path.get(4) == Some(&b'E')
+        && path.get(5) == Some(&b'S')
+        && path.get(6) == Some(&b'S')
+        && path.get(7) == Some(&b'.')
+        && path.get(8) == Some(&b'E')
+        && path.get(9) == Some(&b'L')
+        && path.get(10) == Some(&b'F')
+}
+
+fn cmd_external(c: &Ctx) -> bool {
+    if c.p.err.is_some() {
+        con_write(c.h, msg(M_RUN_USAGE));
+        return true;
+    }
+    // SAFETY: si_va 是内核校验并映射的 StartupInfo 页。
+    let Some(job) = (unsafe { rt::handle_of_role(c.si_va, rt::ROLE_JOB) }) else {
+        con_write(c.h, msg(M_RUN_ERR));
+        put_i64(c.h, -4);
+        con_write(c.h, msg(M_NL));
+        return true;
+    };
+    let mut argv = [&[] as &[u8]; parser::ARG_MAX + 1];
+    let busybox = c.p.cmd == b"/BBOX.ELF";
+    if busybox {
+        let Some(applet) = c.p.args.get(0) else {
+            con_write(c.h, msg(M_RUN_USAGE));
+            return true;
+        };
+        if let Some(slot) = argv.get_mut(0) { *slot = applet; }
+        let mut a = 1usize;
+        while a < c.p.args.count() {
+            if let (Some(slot), Some(arg)) = (argv.get_mut(a), c.p.args.get(a)) { *slot = arg; }
+            a += 1;
+        }
+    } else {
+        if let Some(slot) = argv.get_mut(0) { *slot = c.p.cmd; }
+        let mut i = 0usize;
+        while i < c.p.args.count() {
+            if let (Some(slot), Some(arg)) = (argv.get_mut(i + 1), c.p.args.get(i)) { *slot = arg; }
+            i += 1;
+        }
+    }
+    let argc = if busybox { c.p.args.count() } else { c.p.args.count() + 1 };
+    let rights = rt::RIGHT_READ | rt::RIGHT_WRITE | rt::RIGHT_DUP | rt::RIGHT_TRANSFER;
+    let handles = [
+        rt::exec::SpawnHandle { role: rt::ROLE_STDIN, handle: c.h, rights },
+        rt::exec::SpawnHandle { role: rt::ROLE_STDOUT, handle: c.h, rights },
+        rt::exec::SpawnHandle { role: rt::ROLE_STDERR, handle: c.h, rights },
+    ];
+    let attr = rt::exec::SpawnAttr {
+        argv: match argv.get(..argc) { Some(v) => v, None => &[] },
+        handles: &handles,
+        stack_pages: 4,
+    };
+    let loaded = match rt::exec::load(c.p.cmd) {
+        Ok(v) => v,
+        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; }
+    };
+    let proc = match rt::exec::spawn(loaded, job, &attr) {
+        Ok(v) => v,
+        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; }
+    };
+    match rt::exec::wait_and_reap(proc, 5_000) {
+        Ok(Some(code)) => {
+            if code != 0 {
+                con_write(c.h, msg(M_RUN_EXIT));
+                put_u64(c.h, code as u64);
+            }
+            true
+        }
+        Ok(None) => {
+            let _ = rt::process_kill(proc);
+            let _ = rt::exec::wait_and_reap(proc, 1_000);
+            con_write(c.h, msg(M_RUN_TIMEOUT));
+            true
+        }
+        Err(e) => {
+            let _ = rt::process_kill(proc);
+            let _ = rt::exec::wait_and_reap(proc, 1_000);
+            con_write(c.h, msg(M_RUN_ERR));
+            put_i64(c.h, e.0);
+            con_write(c.h, msg(M_NL));
+            true
+        }
+    }
+}
+
 /// A3：跑一个外部 ELF——`run <path>`。
 ///
 /// 装载/启动/等待全在 `rt::exec`（22/25 → 12/13/14 → 11/15/16/17 的编排）；
@@ -397,7 +491,12 @@ fn cmd_run(c: &Ctx) -> bool {
     };
     con_write(c.h, msg(M_RUN_PREFIX));
     con_write(c.h, path);
-    match rt::exec::run(path, c.h, job, 5_000) {
+    let result = if path == b"/INIT.ELF" || is_stress_path(path) {
+        rt::exec::run_init(path, c.h, job, if is_stress_path(path) { 900_000 } else { 60_000 })
+    } else {
+        rt::exec::run(path, c.h, job, 5_000)
+    };
+    match result {
         Ok(Some(code)) => {
             con_write(c.h, msg(M_RUN_EXIT));
             put_u64(c.h, code as u64);
@@ -513,7 +612,7 @@ fn cmd_free(c: &Ctx) -> bool {
 }
 
 /// 有符号十进制（负数先打 `-`，再打绝对值）。`put_u64` 只处理非负。
-fn put_i64(h: ConsoleHandle, v: i64) {
+pub(crate) fn put_i64(h: ConsoleHandle, v: i64) {
     if v < 0 {
         con_write(h, msg(M_MINUS));
         put_u64(h, v.unsigned_abs());
@@ -2277,6 +2376,9 @@ pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -
     if p.cmd.is_empty() {
         // 空行：旧实现静默回到提示符，不产出任何输出。
         return true;
+    }
+    if matches!(p.cmd.first(), Some(b'/')) {
+        return cmd_external(&c);
     }
     if streq(p.cmd, &CMD_HELP) {
         return cmd_help(&c);

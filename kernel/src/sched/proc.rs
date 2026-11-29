@@ -390,6 +390,7 @@ fn proc_reap_inner(proc_id: u16, expected_gen: Option<u32>) -> Result<u32, ProcE
         let code = sig & !SIG_TERMINATED;
         let job = p.job;
         let aspace = p.aspace;
+        let mapped_pages = if aspace == NO_ASPACE { 0 } else { mm::aspace_mapped_pages_locked(aspace).unwrap_or(0) as u64 };
         // **gen 必须活过销毁**（P5c-3a 修的那条 ABA）：整项写回 EMPTY 会把 gen 复位成 0，
         // 下一次 create 又变 1 ⇒ 旧句柄的 `(slot, gen)` 重新匹配上。
         let gen = p.gen;
@@ -410,12 +411,13 @@ fn proc_reap_inner(proc_id: u16, expected_gen: Option<u32>) -> Result<u32, ProcE
         if let Some(j) = s.jobs.get_mut(job as usize) {
             j.used_procs = j.used_procs.saturating_sub(1);
         }
-        Ok((code, aspace, fd_base, fd_bytes))
+        Ok((code, job, aspace, mapped_pages, fd_base, fd_bytes))
     })?;
-    let (code, aspace, fd_base, fd_bytes) = reaped;
+    let (code, job, aspace, mapped_pages, fd_base, fd_bytes) = reaped;
     // 锁外销毁：`aspace_destroy` 自己取 VMM，留在上面那个闭包里就是重入
     if aspace != NO_ASPACE {
         mm::aspace_destroy(aspace);
+        job_refund_pages(job, mapped_pages);
     }
     // fd 表：锁外归还。0 = 从没分配过，不必还。
     if fd_base != 0 && fd_bytes != 0 {

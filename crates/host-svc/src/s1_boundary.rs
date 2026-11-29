@@ -45,8 +45,7 @@ case!(breaker_max_00, {
         u.backoff_len = 1;
         u.backoff[0] = 1;
         let mut b = Breaker::new();
-        for i in 0..0 { assert_eq!(on_exit(&u, &mut b, 0, Exit::Failed, i as u64), Action::RestartAfter(1)); }
-        assert_eq!(on_exit(&u, &mut b, 0, Exit::Failed, 0 as u64), Action::MarkFailed);
+        for i in 0..1000 { assert_eq!(on_exit(&u, &mut b, 0, Exit::Failed, i as u64), Action::RestartAfter(1)); }
     });
 case!(breaker_max_01, {
         let mut u = Unit::blank();

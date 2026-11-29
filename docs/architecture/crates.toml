@@ -53,6 +53,11 @@ crate.aurora-user-execprobe = "aurora-user-execprobe"
 # 它是 `run /SDKDEMO.ELF` 的被测物，也是"怎么写一个 Aurora 应用"的活文档。
 crate.aurora-user-sdkdemo = "aurora-user-sdkdemo"
 
+# S5（ADR-278）：用户态 init/服务监督者与被监督的真实服务进程。
+crate.aurora-user-init = "aurora-user-init"
+crate.aurora-user-svcprobe = "aurora-user-svcprobe"
+crate.aurora-user-pipeprobe = "aurora-user-pipeprobe"
+
 # ---------------------------------------------------------------- 许可证策略（§11.2 R10 / ADR-009b）
 #
 # 白名单与"登记过的留空"的唯一来源就在这里，`check-sbom` 直接读这两段。
@@ -67,6 +72,9 @@ license.allow[] = "BSD-2-Clause"
 license.allow[] = "ISC"
 license.allow[] = "Zlib"
 license.allow[] = "MPL-2.0"
+# S5 用户裁决（2026-11-29）：批准 musl/C 与 BusyBox 证明档；对应上游许可证随源码入库。
+license.allow[] = "GPL-2.0-only"
+license.allow[] = "CC0-1.0"
 
 license.pending.aurora-kernel = "ADR-009b 未定（发布许可证由安全委员会在 M9 前确定，手册 §11.2/§15.4）"
 license.pending.aurora-capture = "同上：kdump 第二内核，许可证随内核一起定"
@@ -81,3 +89,6 @@ license.pending.aurora-user-fileprobe = "同上：第四个用户产物（FS-03 
 license.pending.aurora-user-runtime = "同上：A2 用户态库骨架（总设计 §9 A2），许可证随内核一起定"
 license.pending.aurora-user-execprobe = "同上：A2 外部命令探针（ADR-130），许可证随内核一起定"
 license.pending.aurora-user-sdkdemo = "同上：D4 应用 SDK 样板（ADR-154，部分采纳），许可证随内核一起定"
+license.pending.aurora-user-init = "ADR-009b 未定；S5 init/服务监督者，许可证随项目发布政策一起定"
+license.pending.aurora-user-svcprobe = "ADR-009b 未定；S5 服务验收探针，许可证随项目发布政策一起定"
+license.pending.aurora-user-pipeprobe = "ADR-009b 未定；S5 Pipe ABI 验收探针，许可证随项目发布政策一起定"

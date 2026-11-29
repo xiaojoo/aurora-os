@@ -208,7 +208,7 @@ impl Task {
 /// 所以这里只需要"两份镜像 + 余量"，不需要按子进程数线性增长。
 /// 每条约 `size_of(OwnedItem)`（`AspaceMapping` 的 `frames[16]` 为主），16 条约 3 KiB/任务，
 /// 在 per-CPU 静态任务数组上可接受。
-pub const MAX_OWNED: usize = 16;
+pub const MAX_OWNED: usize = 24;
 
 /// 一组"任务名下的拥有项"（ADR-067 决策 2）。计数的仍是**条**——ADR-027 的计数规则、
 /// `owned_of` 与"回基线"判据全部不变，只是元素从单一 `Mapping` 变成两臂枚举。
@@ -2348,32 +2348,41 @@ fn task_wait_take(slot: usize) -> Option<u32> {
 /// 调用者必须是已登记的任务且不持任何锁；时限有界，超时返回 None **不升 L4**
 /// （"目标永远不收工"是业务事实而不是契约违例，ADR-071 决策 1）。
 pub fn wait_for_proc(proc_id: u16, deadline_cycles: u64) -> Option<u32> {
-    let deadline = crate::tsc::now().wrapping_add(deadline_cycles);
+    let start = crate::tsc::now();
+    let deadline = start.wrapping_add(deadline_cycles);
     let me = current_id();
-    let Some((slot, token)) = task_wait_register(TW_PROC, u32::from(proc_id), me, deadline) else {
-        return None;
-    };
-    if crate::proc::proc_is_terminated(proc_id) {
-        let _ = task_wait_take(slot);
-        return Some(crate::proc::proc_exit_code(proc_id));
-    }
-    if !block_current(token) {
-        let _ = task_wait_take(slot);
-        return None;
-    }
-    // §195：同 wait_for_task 那一支（两个等待入口必须同律，否则修了一半）
-    if wait_slot_already_drained(slot, me, token) {
-        return match task_wait_take(slot) {
-            Some(0) | None => None,
-            Some(_) => Some(crate::proc::proc_exit_code(proc_id)),
+    loop {
+        if crate::proc::proc_is_terminated(proc_id) {
+            return Some(crate::proc::proc_exit_code(proc_id));
+        }
+        if crate::tsc::now().wrapping_sub(start) >= deadline_cycles {
+            return None;
+        }
+        let Some((slot, token)) = task_wait_register(TW_PROC, u32::from(proc_id), me, deadline) else {
+            return None;
         };
-    }
-    // 这里没持任何锁（block_current 的守卫已析构），所以可以直接切走（ADR-053 决策 2）
-    yield_now();
-    // 醒来了：observed=0 是超时那条路写的，非 0 才是真收工
-    match task_wait_take(slot) {
-        Some(0) | None => None,
-        Some(_) => Some(crate::proc::proc_exit_code(proc_id)),
+        if crate::tsc::now().wrapping_sub(start) >= deadline_cycles {
+            let _ = task_wait_take(slot);
+            return None;
+        }
+        if crate::proc::proc_is_terminated(proc_id) {
+            let _ = task_wait_take(slot);
+            return Some(crate::proc::proc_exit_code(proc_id));
+        }
+        if !block_current(token) {
+            let _ = task_wait_take(slot);
+            return None;
+        }
+        if !wait_slot_already_drained(slot, me, token) {
+            yield_now();
+        }
+        let _ = task_wait_take(slot);
+        if crate::proc::proc_is_terminated(proc_id) {
+            return Some(crate::proc::proc_exit_code(proc_id));
+        }
+        if crate::tsc::now().wrapping_sub(start) >= deadline_cycles {
+            return None;
+        }
     }
 }
 
@@ -2605,18 +2614,20 @@ pub fn finish_current() {
 /// 内核栈，合并会让 `KT_PREEMPT` 那几条"事后读这格发生过什么"的判据在观测之前就被清掉。
 /// 内核任务的槽位回收本身是欠账（要连同"谁来读走这份记录"一起改）：见 BACKLOG ⑫ 与 M4 那节。
 pub fn kill_current() {
+    kill_current_code(1);
+}
+
+/// 带退出码终止当前任务；SIGPIPE 默认动作使用 128+13。
+pub fn kill_current_code(exit_code: u32) {
     let me = current_id();
     let cpu = cpu_of(me);
-    // W3 P3：被杀也置结局（退出码 1 = 非正常）。本函数在故障路径上也会被调，
-    // 所以这条边一个锁都不取（proc_thread_exited 只动原子量）。
     let pid = my_rq().tasks[slot_of(me)].proc_id;
     if pid != crate::proc::NO_PROC {
         my_rq().tasks[slot_of(me)].proc_id = crate::proc::NO_PROC;
-        crate::proc::proc_thread_exited(pid, 1);
+        crate::proc::proc_thread_exited(pid, exit_code);
     }
     my_rq().tasks[slot_of(me)].state = TaskState::Done;
     REAP_SIGNAL[cpu].mark();
-    // P6a：被杀也算收工，等待者不该只能等超时（同 finish_current 的顺序）
     task_wait_signal(TW_TASK, me as u32, 1);
     if pid != crate::proc::NO_PROC {
         task_wait_signal(TW_PROC, u32::from(pid), 1);

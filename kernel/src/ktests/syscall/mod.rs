@@ -5,4 +5,6 @@
 
 mod syscall;
 mod user;
+#[cfg(feature = "pipe")]
+pub(crate) mod pipe;
 pub(crate) mod elf;
