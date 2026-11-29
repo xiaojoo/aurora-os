@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod alloc;
 pub mod update;
 
 pub const MAGIC: &[u8; 8] = b"AURORAFS";
