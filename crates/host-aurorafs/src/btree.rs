@@ -306,62 +306,64 @@ impl<'a, S: BlockData> BTreeReader<'a, S> {
     where
         F: FnMut(u64, u64) -> bool,
     {
+        #[derive(Clone, Copy)]
+        struct Frame {
+            lba: u64,
+            height: u8,
+            next: u8,
+        }
         let height = self.height()?;
-        let mut budget = budget;
-        let mut last_key = None;
-        self.scan_node(self.root, height, &mut budget, &mut last_key, &mut callback)
-            .map(|_| ())
-    }
-
-    fn scan_node<F>(
-        &self,
-        lba: u64,
-        expected_height: u8,
-        budget: &mut usize,
-        last_key: &mut Option<u64>,
-        callback: &mut F,
-    ) -> Result<bool, BTreeReadError<S::Error>>
-    where
-        F: FnMut(u64, u64) -> bool,
-    {
-        if *budget == 0 {
+        if height as usize >= TRAVERSAL_DEPTH_LIMIT || budget == 0 {
             return Err(BTreeReadError::Format(FormatError::ScanLimit));
         }
-        *budget -= 1;
-        let node = self.read_node(lba)?;
-        if node.height != expected_height {
-            return Err(BTreeReadError::Format(FormatError::HeightMismatch));
-        }
-        match node.kind {
-            NodeKind::Leaf => {
-                for index in 0..node.count {
-                    let key = node.keys[index];
-                    if last_key.is_some_and(|previous| previous >= key) {
-                        return Err(BTreeReadError::Format(FormatError::Order));
-                    }
-                    *last_key = Some(key);
-                    if !callback(key, node.slots[index]) {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+        let mut frames = [Frame { lba: 0, height: 0, next: 0 }; TRAVERSAL_DEPTH_LIMIT];
+        frames[0] = Frame { lba: self.root, height, next: 0 };
+        let mut top = 1usize;
+        let mut budget = budget - 1;
+        let mut last_key = None;
+        while top != 0 {
+            let frame = frames[top - 1];
+            let node = self.read_node(frame.lba)?;
+            if node.height != frame.height {
+                return Err(BTreeReadError::Format(FormatError::HeightMismatch));
             }
-            NodeKind::Internal => {
-                if node.height == 0 {
-                    return Err(BTreeReadError::Format(FormatError::HeightMismatch));
+            match node.kind {
+                NodeKind::Leaf => {
+                    for index in 0..node.count {
+                        let key = node.keys[index];
+                        if last_key.is_some_and(|previous| previous >= key) {
+                            return Err(BTreeReadError::Format(FormatError::Order));
+                        }
+                        last_key = Some(key);
+                        if !callback(key, node.slots[index]) {
+                            return Ok(());
+                        }
+                    }
+                    top -= 1;
                 }
-                for index in 0..=node.count {
-                    let child = node.slots[index];
+                NodeKind::Internal => {
+                    if node.height == 0 {
+                        return Err(BTreeReadError::Format(FormatError::HeightMismatch));
+                    }
+                    if frame.next as usize > node.count as usize {
+                        top -= 1;
+                        continue;
+                    }
+                    let child = node.slots[frame.next as usize];
                     if child == 0 {
                         return Err(BTreeReadError::Format(FormatError::ZeroChild));
                     }
-                    if !self.scan_node(child, node.height - 1, budget, last_key, callback)? {
-                        return Ok(false);
+                    frames[top - 1].next += 1;
+                    if budget == 0 || top == frames.len() {
+                        return Err(BTreeReadError::Format(FormatError::ScanLimit));
                     }
+                    budget -= 1;
+                    frames[top] = Frame { lba: child, height: node.height - 1, next: 0 };
+                    top += 1;
                 }
-                Ok(true)
             }
         }
+        Ok(())
     }
 }
 
@@ -686,23 +688,49 @@ mod tests {
     }
 
     #[test]
+    fn scan_rejects_excessive_height_before_descending() {
+        let store = MemStore::new();
+        let mut bytes = [0u8; SLOT_BYTES];
+        for height in 0..=255u8 {
+            let node = if height == 0 {
+                let mut leaf = BTreeNode::leaf();
+                leaf.count = 1;
+                leaf.keys[0] = 1;
+                leaf.slots[0] = 7;
+                leaf
+            } else {
+                let mut internal = BTreeNode::internal(height);
+                internal.slots[0] = 1000 + (255 - height) as u64 + 1;
+                internal
+            };
+            node.encode(&mut bytes).unwrap();
+            store.write_data(1000 + (255 - height) as u64, &bytes).unwrap();
+        }
+        let reader = BTreeReader::open(&store, 1000);
+        let mut called = false;
+        assert_eq!(reader.scan(|_, _| { called = true; true }), Err(BTreeReadError::Format(FormatError::ScanLimit)));
+        assert!(!called);
+    }
+
+    #[test]
     fn three_hundred_keys_split_leaves_internals_and_root() {
         let store = MemStore::new();
         let mut allocator = SequentialNodeAllocator::new(4);
         let mut tree = BTree::new(&store, &mut allocator).unwrap();
         let old_root = tree.root();
-        for key in 0..300u64 {
+        for key in 0..if cfg!(miri) { 20 } else { 300u64 } {
             tree.insert(key, key * 10).unwrap();
         }
-        assert!(tree.height().unwrap() >= 2);
-        for key in 0..300u64 {
+        assert!(tree.height().unwrap() >= if cfg!(miri) { 1 } else { 2 });
+        for key in 0..if cfg!(miri) { 20 } else { 300u64 } {
             assert_eq!(tree.lookup(key).unwrap(), Some(key * 10));
         }
         assert_eq!(tree.lookup_from(old_root, 0).unwrap(), None);
         let before_update = tree.root();
-        tree.insert(42, 999).unwrap();
-        assert_eq!(tree.lookup(42).unwrap(), Some(999));
-        assert_eq!(tree.lookup_from(before_update, 42).unwrap(), Some(420));
-        assert_eq!(tree.lookup(43).unwrap(), Some(430));
+        let update_key = if cfg!(miri) { 10 } else { 42 };
+        tree.insert(update_key, 999).unwrap();
+        assert_eq!(tree.lookup(update_key).unwrap(), Some(999));
+        assert_eq!(tree.lookup_from(before_update, update_key).unwrap(), Some(update_key * 10));
+        assert_eq!(tree.lookup(update_key + 1).unwrap(), Some((update_key + 1) * 10));
     }
 }

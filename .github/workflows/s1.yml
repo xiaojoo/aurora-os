@@ -18,7 +18,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-      - run: cargo test --locked -p host-initramfs -p host-tcp -p host-fw -p host-svc
+      - run: cargo test --locked -p host-initramfs -p host-tcp -p host-fw -p host-svc -p host-aurorafs -p host-pvclock
       - run: python tools/gen_baseline_snapshot.py --check
 
   mutation:
@@ -50,7 +50,7 @@ jobs:
         with:
           workspaces: ". -> target"
       - run: cargo +nightly miri setup
-      - run: MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test -p host-initramfs -p host-tcp -p host-fw -p host-svc
+      - run: MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test -p host-initramfs -p host-tcp -p host-fw -p host-svc -p host-aurorafs -p host-pvclock
 
   fuzz:
     runs-on: ubuntu-latest

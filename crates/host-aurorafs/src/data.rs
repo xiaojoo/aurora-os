@@ -186,6 +186,71 @@ pub fn verify_payload(header: DataHeader, payload: &[u8]) -> Result<(), DataErro
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayloadVerifier {
+    header: DataHeader,
+    crc: u32,
+    used: usize,
+    total: usize,
+}
+
+impl PayloadVerifier {
+    pub const fn new(header: DataHeader) -> Self {
+        Self { header, crc: u32::MAX, used: 0, total: 0 }
+    }
+
+    pub const fn header(&self) -> DataHeader {
+        self.header
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) -> Result<(), DataError> {
+        let expected = usize::try_from(self.header.payload_sectors)
+            .ok()
+            .and_then(|sectors| sectors.checked_mul(SLOT_BYTES))
+            .ok_or(DataError::Length)?;
+        let total = self.total.checked_add(bytes.len()).ok_or(DataError::Length)?;
+        if total > expected {
+            return Err(DataError::Length);
+        }
+        let used_bytes = usize::try_from(self.header.payload_bytes).map_err(|_| DataError::Length)?;
+        let remaining = used_bytes.saturating_sub(self.used);
+        let data_len = remaining.min(bytes.len());
+        let mut crc = self.crc;
+        for &byte in &bytes[..data_len] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0x82f6_3b78
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        if bytes[data_len..].iter().any(|&byte| byte != 0) {
+            return Err(DataError::Padding);
+        }
+        self.crc = crc;
+        self.used += data_len;
+        self.total = total;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), DataError> {
+        let expected = usize::try_from(self.header.payload_sectors)
+            .ok()
+            .and_then(|sectors| sectors.checked_mul(SLOT_BYTES))
+            .ok_or(DataError::Length)?;
+        let used = usize::try_from(self.header.payload_bytes).map_err(|_| DataError::Length)?;
+        if self.total != expected || self.used != used {
+            return Err(DataError::Length);
+        }
+        if !self.crc != self.header.payload_crc32c {
+            return Err(DataError::PayloadChecksum);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +314,34 @@ mod tests {
                 assert!(decode_header(&changed).is_err(), "accepted v2 flip at {index}:{bit}");
             }
         }
+    }
+
+    #[test]
+    fn streaming_verifier_accepts_chunks_and_rejects_damage() {
+        let payload = payload600();
+        let header = decode_header(&encode_header(9, 600, &payload).unwrap()).unwrap();
+        let mut verifier = PayloadVerifier::new(header);
+        for chunk in payload.chunks(137) {
+            verifier.update(chunk).unwrap();
+        }
+        verifier.finish().unwrap();
+
+        let mut truncated = PayloadVerifier::new(header);
+        truncated.update(&payload[..512]).unwrap();
+        assert_eq!(truncated.finish(), Err(DataError::Length));
+
+        let mut corrupted = payload;
+        corrupted[300] ^= 1;
+        let mut verifier = PayloadVerifier::new(header);
+        verifier.update(&corrupted).unwrap();
+        assert_eq!(verifier.finish(), Err(DataError::PayloadChecksum));
+
+        let mut padded = payload;
+        padded[700] = 1;
+        let mut verifier = PayloadVerifier::new(header);
+        assert_eq!(verifier.update(&padded), Err(DataError::Padding));
+        verifier.update(&payload).unwrap();
+        verifier.finish().unwrap();
     }
 
     #[test]

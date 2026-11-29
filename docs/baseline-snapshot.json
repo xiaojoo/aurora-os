@@ -19,20 +19,20 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-11-29T17:02:27.724349+00:00",
+  "generated_at": "2026-11-29T21:16:47.679881+00:00",
   "host_tests": {
     "by_crate": {
-      "host-aurorafs": 87,
+      "host-aurorafs": 90,
       "host-fw": 70,
       "host-initramfs": 70,
       "host-pvclock": 8,
       "host-svc": 60,
       "host-tcp": 132
     },
-    "count": 427,
+    "count": 430,
     "ignored": 0,
     "minimum": 300,
-    "names_sha256": "cf532ddbffcdbec454aaec3b83d23c8fe842378a0c337d103ac12fd1e954dc8b"
+    "names_sha256": "5f16fdc93c6bfecfbe41df21c8d0f4cfe10c539499ed28d9a26896ff7c66a671"
   },
   "miri": {
     "nightly": "nightly",
@@ -46,7 +46,7 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "a0cc2cd2af13937a416f92b4112afcaeb027abee",
+  "source_commit": "10dd961f206fc2a4b23e38b81ed377fe2a13570c",
   "toolchain": {
     "cargo": "1.99.1"
   },

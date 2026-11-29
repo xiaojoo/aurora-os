@@ -296,37 +296,55 @@ impl<'a, S: BlockData> Namespace<'a, S> {
         decode_inode(&bytes).map_err(NamespaceError::Inode)
     }
 
-    fn checked_inode(&self, key: u64, lba: u64) -> Result<InodeRecord, NamespaceError<S::Error>> {
+    fn checked_inode(
+        &self,
+        key: u64,
+        lba: u64,
+        expected_path: Option<&[u8]>,
+    ) -> Result<InodeRecord, NamespaceError<S::Error>> {
         let inode = self.read_inode(lba)?;
         let path = inode.path().map_err(NamespaceError::Path)?;
-        if path_hash(path.as_bytes()).map_err(NamespaceError::Path)? != key {
+        if path_hash(path.as_bytes()).map_err(NamespaceError::Path)? != key
+            || expected_path.is_some_and(|expected| path.as_bytes() != expected)
+        {
             return Err(NamespaceError::HashMismatch);
         }
         Ok(inode)
     }
 
     pub fn lookup(&self, path: &[u8]) -> Result<Option<InodeRecord>, NamespaceError<S::Error>> {
+        self.lookup_at(path).map(|value| value.map(|(_, inode)| inode))
+    }
+
+    pub fn lookup_at(&self, path: &[u8]) -> Result<Option<(u64, InodeRecord)>, NamespaceError<S::Error>> {
         let key = path_hash(path).map_err(NamespaceError::Path)?;
         let Some(lba) = self.tree.lookup(key).map_err(NamespaceError::Tree)? else {
             return Ok(None);
         };
-        self.checked_inode(key, lba).map(Some)
+        self.checked_inode(key, lba, Some(path)).map(|inode| Some((lba, inode)))
     }
 
     pub fn scan<F>(&self, mut callback: F) -> Result<(), NamespaceError<S::Error>>
     where
         F: FnMut(&InodeRecord) -> bool,
     {
+        self.scan_with_lba(|_, inode| callback(inode))
+    }
+
+    pub fn scan_with_lba<F>(&self, mut callback: F) -> Result<(), NamespaceError<S::Error>>
+    where
+        F: FnMut(u64, &InodeRecord) -> bool,
+    {
         let mut count = 0u64;
         let mut stopped = false;
         let mut error = None;
         self.tree.scan(|key, lba| {
-            match self.checked_inode(key, lba) {
+            match self.checked_inode(key, lba, None) {
                 Ok(inode) => {
                     count = count.saturating_add(1);
                     if count > self.manifest.entry_count {
                         false
-                    } else if callback(&inode) {
+                    } else if callback(lba, &inode) {
                         true
                     } else {
                         stopped = true;
@@ -483,6 +501,17 @@ mod tests {
         store.write(5, &payload);
         let namespace = Namespace::mount(&store, root_lba, 7).unwrap();
         assert_eq!(namespace.scan(|_| true), Err(NamespaceError::EntryCount));
+    }
+
+    #[test]
+    fn lookup_rejects_inode_path_that_differs_from_request() {
+        let (store, _, root_lba) = fixture();
+        let namespace = Namespace::mount(&store, root_lba, 7).unwrap();
+        let key = path_hash(b"/A.TXT").unwrap();
+        assert_eq!(
+            namespace.checked_inode(key, 11, Some(b"/OTHER.TXT")),
+            Err(NamespaceError::HashMismatch)
+        );
     }
 
     #[test]

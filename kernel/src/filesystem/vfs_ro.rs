@@ -92,6 +92,8 @@ pub enum VfsError {
     DirFull,
     /// 目标文件正被打开（inode 引用 > 0），本次写方向操作被拒（ADR-265）。
     Busy,
+    /// AuroraFS 只读后端的格式、代际或校验拒绝；具体成因由适配层写串口。
+    Aurora,
 }
 
 impl VfsError {
@@ -111,6 +113,7 @@ impl VfsError {
             VfsError::AlreadyExists => "目标已存在",
             VfsError::DirFull => "目录已满",
             VfsError::Busy => "文件正被打开",
+            VfsError::Aurora => "AuroraFS 校验拒绝",
         }
     }
 }

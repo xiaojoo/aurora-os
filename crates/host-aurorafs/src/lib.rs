@@ -1002,7 +1002,7 @@ mod tests {
     fn hundred_thousand_modeled_power_cuts_leave_a_paired_root() {
         let store = PowerCutStore::new();
         let (next, record) = next_pair();
-        for iteration in 0..100_000usize {
+        for iteration in 0..if cfg!(miri) { 100 } else { 100_000 } {
             let current = seed_power_cut(&store);
             store.cut_after.set(Some(iteration % 4 + 1));
             assert!(publish_transaction(&store, &current, &next, &record).is_err());

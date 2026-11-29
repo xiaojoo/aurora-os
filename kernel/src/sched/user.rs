@@ -1358,6 +1358,10 @@ fn kind_of(o: &crate::handle::ObjRef) -> u32 {
         crate::handle::ObjRef::VfsFile { .. } => KIND_FILE,
         #[cfg(feature = "fs-open")]
         crate::handle::ObjRef::VfsDir { .. } => KIND_DIR,
+        #[cfg(feature = "aurorafs-ro")]
+        crate::handle::ObjRef::AuroraFile { .. } => KIND_FILE,
+        #[cfg(feature = "aurorafs-ro")]
+        crate::handle::ObjRef::AuroraDir { .. } => KIND_DIR,
         crate::handle::ObjRef::Vmo { .. } => KIND_VMO,
         crate::handle::ObjRef::Job { .. } => KIND_JOB,
         crate::handle::ObjRef::Proc { .. } => KIND_PROC,
@@ -1809,6 +1813,9 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
     let (port, mut cursor, size) = match fs_open::open(name, fs_open::OPEN_READ_ONLY) {
         Ok(Opened::File { port, cursor, stat }) => (port, cursor, stat.size as usize),
         Ok(Opened::Dir { .. }) => return Some(exec_deny(name, "不是文件")),
+        #[cfg(feature = "aurorafs-ro")]
+        Ok(Opened::AuroraFile { .. }) | Ok(Opened::AuroraDir { .. }) =>
+            return Some(exec_deny(name, "Aurora执行未支持")),
         Err(e) => {
             crate::log_warn!("exec-verify: 打开失败 tag={}", e.tag());
             return Some(exec_deny(name, "打不开"));
@@ -3032,6 +3039,19 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
             } else {
                 file_read_h(h, frame.rsi, want)
             }
+        }
+        #[cfg(feature = "aurorafs-ro")]
+        ObjRef::AuroraFile { .. } => {
+            let want = frame.rdx as usize;
+            if want == 0 { return E_INVALID; }
+            if want > COPY_MAX { return E_TOO_LONG; }
+            if write {
+                #[cfg(feature = "fs-rw")]
+                { return file_write_h(h, frame.rsi, want); }
+                #[cfg(not(feature = "fs-rw"))]
+                { return E_OPNOTSUPP; }
+            }
+            file_read_h(h, frame.rsi, want)
         }
         #[cfg(feature = "pipe")]
         ObjRef::Pipe { id, end } => {
@@ -4374,6 +4394,7 @@ fn vfs_err_ret(e: crate::filesystem::vfs_ro::VfsError) -> u64 {
         V::BadName | V::AlreadyExists => E_INVALID,
         V::DirFull => E_EXHAUSTED,
         V::Busy => E_DENIED,
+        V::Aurora => E_IO,
     }
 }
 
@@ -4556,19 +4577,31 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     };
     let (node, granted) = match opened {
         OpenedNode::File { port, cursor, stat, node } => (
-            node,
+            Some(node),
             crate::handle::grant_vfs_file_node(owner, port, None, cursor, stat, rights, node),
         ),
         OpenedNode::Dir { port, state, stat, node } => (
-            node,
+            Some(node),
             crate::handle::grant_vfs_dir_node(owner, port, None, stat, state, rights, node),
+        ),
+        #[cfg(feature = "aurorafs-ro")]
+        OpenedNode::AuroraFile { port, cursor, stat } => (
+            None,
+            crate::handle::grant_aurora_file(owner, port, cursor, stat, rights),
+        ),
+        #[cfg(feature = "aurorafs-ro")]
+        OpenedNode::AuroraDir { port, state, stat } => (
+            None,
+            crate::handle::grant_aurora_dir(owner, port, stat, state, rights),
         ),
     };
     match granted {
         Ok(h) => h.0,
         Err(e) => {
-            if !crate::filesystem::vfs_ro::close_node(&node) {
-                crate::log_fatal!("file_open: grant 失败后 close_node 失败 vol={:#x} cluster={}", node.vol, node.cluster);
+            if let Some(node) = node {
+                if !crate::filesystem::vfs_ro::close_node(&node) {
+                    crate::log_fatal!("file_open: grant 失败后 close_node 失败 vol={:#x} cluster={}", node.vol, node.cluster);
+                }
             }
             handle_err(e)
         }
@@ -4590,7 +4623,7 @@ fn sys_file_seek(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         Ok(s) => s,
         Err(e) => return handle_err(e),
     };
-    if crate::filesystem::fs_open::stat_record(&stat)[7] != crate::filesystem::fs_open::STAT_KIND_FILE {
+    if !stat.is_file() {
         return E_NOT_SUPPORTED;
     }
     let mut ticket = match crate::handle::begin_read(h, owner) {
@@ -4638,7 +4671,7 @@ fn sys_file_stat(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         Ok(s) => s,
         Err(e) => return handle_err(e),
     };
-    let record = crate::filesystem::fs_open::stat_record(&stat);
+    let record = stat.record();
     match copy_to_user(&record, frame.rsi) {
         Ok(n) if n == record.len() => 0,
         _ => {
@@ -4677,7 +4710,7 @@ fn sys_dir_read(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             Ok(None) => break,
             Err(e) => return handle_err(e),
         };
-        let record = crate::filesystem::fs_open::dirent_record(&entry);
+        let record = entry.record();
         let va = frame.rsi + (count * record.len()) as u64;
         match copy_to_user(&record, va) {
             Ok(n) if n == record.len() => count += 1,

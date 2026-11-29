@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn thousand_modeled_interruptions_preserve_commit_guards() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for iteration in 0..1000u64 {
+        for iteration in 0..if cfg!(miri) { 100 } else { 1000u64 } {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let floor = 1 + iteration;
             let active = if iteration & 1 == 0 { Slot::A } else { Slot::B };

@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 aurora-capture = { path = "../capture", optional = true, default-features = false }
 host-initramfs = { path = "../crates/host-initramfs" }
-host-aurorafs = { path = "../crates/host-aurorafs", default-features = false }
+host-aurorafs = { path = "../crates/host-aurorafs", default-features = false, optional = true }
 # ADR-266：TCP 纯函数层（isn/cc/sack/cookie）。no_std、无分配、无 unsafe；与宿主机 `cargo test -p host-tcp` 共用同一份源码。
 host-tcp = { path = "../crates/host-tcp", default-features = false }
 # ADR-267：最小防火墙纯函数层。optional：不开 `fw` 时连 host-fw 都不编译进内核。
@@ -89,6 +89,9 @@ fault-ahci-no-quarantine = []
 fault-ahci-reap-drop = []
 fault-ahci-no-late-reap = []
 fault-ahci-cross-port-clear = []
+# S6：AuroraFS 格式/产品后端独立门控，避免无关档链接布局被宿主格式层改变。
+aurorafs = ["dep:host-aurorafs"]
+aurorafs-ro = ["fs-open", "aurorafs"]
 # S6：flush 负样本，命令未完成却必须被判定为不可发布。
 fault-ahci-flush-timeout = []
 # S6：root 发布跳过 flush 的负样本。

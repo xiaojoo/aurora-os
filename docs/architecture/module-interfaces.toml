@@ -830,7 +830,7 @@ module_id = "storage"
 owner = "storage"
 layer = "service"
 source_modules = [
-  "filesystem", "filesystem/block_io", "filesystem/block_notify", "filesystem/fat32", "filesystem/fs_open",
+  "filesystem", "filesystem/aurorafs", "filesystem/block_io", "filesystem/block_notify", "filesystem/fat32", "filesystem/fs_open",
   "filesystem/fs_rw", "filesystem/fsw_lock", "filesystem/gpt", "filesystem/initramfs", "filesystem/vfs", "filesystem/vfs_ro",
   "filesystem/part"
 ]
@@ -849,6 +849,9 @@ public_api = [
   "fs_open::port", "fs_open::set_port", "fs_open::OPEN_READ_ONLY", "fs_open::OPEN_WRITE",
   "fs_rw::PORT", "filesystem::fs_rw", "fs_open::STAT_KIND_FILE", "fs_open::STAT_RECORD_LEN",
   "fs_open::dirent_record", "fs_open::open", "fs_open::stat_record", "vfs_ro::DirState",
+  "fs_open::aurora_stat_record", "fs_open::aurora_dirent_record",
+  "aurorafs::PORT", "aurorafs::open", "aurorafs::AuroraOpened", "aurorafs::AuroraCursor",
+  "aurorafs::AuroraDirState", "aurorafs::AuroraEntry",
   "vfs_ro::Entry", "vfs_ro::PATH_MAX", "vfs_ro::ReadCursor", "vfs_ro::ReadOnlyFs",
   "vfs_ro::VfsError", "vfs_ro::read_disk", "vfs_ro::read_disk_cached", "vfs_ro::seek_disk", "vfs_ro::write_at", "vfs_ro::create_in_dir", "vfs_ro::unlink_in_dir", "fs_rw::disk", "fs_rw::mount", "fs_open::OpenedNode", "fs_open::open_node_product", "vfs_ro::PATH_MAX",
   "fat32::EOC_MARKER", "fat32::FAT16_EOC_MARKER",
@@ -1148,6 +1151,8 @@ public_api = [
   "handle::transfer_rollback",
   "handle::disk_for", "handle::grant_vfs_file", "handle::grant_vfs_file_node", "handle::grant_vfs_dir_node",
   "handle::grant_vfs_dir",
+  "handle::grant_aurora_file",
+  "handle::grant_aurora_dir",
   "handle::seek",
   "handle::stat",
   "handle::begin_dir_read",
@@ -1320,17 +1325,17 @@ known_scc = [
 "time->diagnostics" = 3
   "capability->memory" = 27
   "capability->network" = 6
-  "capability->storage" = 25
+  "capability->storage" = 38
   "capability->sync" = 4
   "sched->arch" = 480
   "sched->boot" = 1
-  "sched->capability" = 179
+  "sched->capability" = 183
   "sched->diagnostics" = 11
   "sched->driver" = 38
   "sched->memory" = 222
   "sched->network" = 151
   "sched->pci" = 3
-  "sched->storage" = 125
+  "sched->storage" = 119
   "sched->sync" = 30
   "sched->time" = 28
   "storage->arch" = 36

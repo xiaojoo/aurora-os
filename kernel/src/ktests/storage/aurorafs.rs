@@ -6,6 +6,12 @@ use crate::ktest;
 use host_aurorafs::alloc::{self, AllocatorRecord, CowAllocator};
 use host_aurorafs::data::DataError;
 use host_aurorafs::{encode_slot, BlockData, SelectionReason, Slot, StoreError, Superblock};
+#[cfg(feature = "aurorafs-ro")]
+use crate::{handle, sched};
+#[cfg(feature = "aurorafs-ro")]
+use host_aurorafs::btree::{BTree, SequentialNodeAllocator};
+#[cfg(feature = "aurorafs-ro")]
+use host_aurorafs::namespace::{self, EntryKind, InodeRecord, RootManifest};
 
 struct TestDisk {
     bytes: RefCell<[u8; SECTOR_BYTES * 28]>,
@@ -737,6 +743,418 @@ fn t_aurorafs_btree() -> bool {
     ok
 }
 
+#[cfg(feature = "aurorafs-ro")]
+fn aurora_inode(kind: EntryKind, path: &[u8], data_lba: u64, size_bytes: u64) -> InodeRecord {
+    let mut record = InodeRecord {
+        kind,
+        path: [0u8; namespace::PATH_FIELD_BYTES],
+        path_len: path.len() as u16,
+        data_lba,
+        size_bytes,
+    };
+    record.path[..path.len()].copy_from_slice(path);
+    record
+}
+
+#[cfg(feature = "aurorafs-ro")]
+fn t_aurorafs_mount() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-mount: 种子写入失败");
+        return false;
+    }
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let mut nodes = SequentialNodeAllocator::new(16);
+    let mut tree = match BTree::new(&store, &mut nodes) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let mut root_inode = InodeRecord {
+        kind: EntryKind::Dir,
+        path: [0u8; namespace::PATH_FIELD_BYTES],
+        path_len: 1,
+        data_lba: 0,
+        size_bytes: 0,
+    };
+    root_inode.path[0] = b'/';
+    let mut file_inode = InodeRecord {
+        kind: EntryKind::File,
+        path: [0u8; namespace::PATH_FIELD_BYTES],
+        path_len: 11,
+        data_lba: 24,
+        size_bytes: 600,
+    };
+    file_inode.path[..11].copy_from_slice(b"/AURORA.TXT");
+    let root_bytes = match namespace::encode_inode(&root_inode) { Ok(value) => value, Err(_) => return false };
+    let file_bytes = match namespace::encode_inode(&file_inode) { Ok(value) => value, Err(_) => return false };
+    if disk.write_sectors(10, &root_bytes).is_err() || disk.write_sectors(11, &file_bytes).is_err()
+        || tree.insert(namespace::path_hash(b"/").unwrap(), 10).is_err()
+        || tree.insert(namespace::path_hash(b"/AURORA.TXT").unwrap(), 11).is_err()
+    {
+        return false;
+    }
+    let nested = [
+        aurora_inode(EntryKind::Dir, b"/D", 0, 0),
+        aurora_inode(EntryKind::File, b"/D/A.TXT", 24, 600),
+        aurora_inode(EntryKind::Dir, b"/D/SUB", 0, 0),
+        aurora_inode(EntryKind::File, b"/D/SUB/B.TXT", 24, 600),
+    ];
+    for (index, inode) in nested.iter().enumerate() {
+        let bytes = match namespace::encode_inode(inode) { Ok(value) => value, Err(_) => return false };
+        let lba = 12 + index as u64;
+        if disk.write_sectors(lba, &bytes).is_err()
+            || tree.insert(namespace::path_hash(inode.path().unwrap().as_bytes()).unwrap(), lba).is_err()
+        {
+            return false;
+        }
+    }
+    let manifest = RootManifest { btree_root_lba: tree.root(), entry_count: 6 };
+    let manifest_bytes = match namespace::encode_manifest(&manifest) { Ok(value) => value, Err(_) => return false };
+    let manifest_header = match host_aurorafs::data::encode_header(8, 512, &manifest_bytes) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let mut payload = [0u8; SECTOR_BYTES * 2];
+    for (index, byte) in payload[..600].iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
+    let data_header = match host_aurorafs::data::encode_header(8, 600, &payload) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    if disk.write_sectors(4, &manifest_header).is_err()
+        || disk.write_sectors(5, &manifest_bytes).is_err()
+        || disk.write_sectors(24, &data_header).is_err()
+        || disk.write_sectors(25, &payload[..SECTOR_BYTES]).is_err()
+        || disk.write_sectors(26, &payload[SECTOR_BYTES..]).is_err()
+    {
+        return false;
+    }
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let record = AllocatorRecord { slot: Slot::B, generation: 8, used: 5, bitmap: [0x1f, 0, 0, 0] };
+    if aurorafs::publish_transaction(&store, &current, &next, &record).is_err() {
+        return false;
+    }
+
+    let opened = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let aurorafs::AuroraOpened::File { mut cursor, stat } = opened else { return false };
+    let mut readback = [0u8; 600];
+    let mut direct_ok = true;
+    let mut read_pos = 0usize;
+    while read_pos < readback.len() {
+        match cursor.read_chunk(&disk, &mut readback[read_pos..]) {
+            Ok(0) => { direct_ok = false; break; }
+            Ok(n) => read_pos += n,
+            Err(_) => { direct_ok = false; break; }
+        }
+    }
+    direct_ok = direct_ok && readback == payload[..600];
+    direct_ok = direct_ok && cursor.seek(&disk, 100).is_ok();
+    read_pos = 0;
+    while read_pos < 500 {
+        match cursor.read_chunk(&disk, &mut readback[read_pos..500]) {
+            Ok(0) => { direct_ok = false; break; }
+            Ok(n) => read_pos += n,
+            Err(_) => { direct_ok = false; break; }
+        }
+    }
+    direct_ok = direct_ok && readback[..500] == payload[100..600];
+    let stat_ok = stat.size == 600 && !stat.is_dir;
+
+    if sched::current_identity().is_none() {
+        sched::init_boot_task();
+    }
+    let Some(owner) = sched::current_identity() else { return false };
+    let h1 = match handle::grant_aurora_file(owner, aurorafs::PORT, {
+        let reopened = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+            Ok(aurorafs::AuroraOpened::File { cursor, .. }) => cursor,
+            _ => return false,
+        };
+        reopened
+    }, stat, handle::RIGHT_READ | handle::RIGHT_DUP) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let h2 = match handle::dup(h1, owner, handle::RIGHT_READ) { Ok(value) => value, Err(_) => return false };
+    let mut shared = [0u8; 40];
+    let ticket_ok = match handle::begin_read(h1, owner) {
+        Ok(mut ticket) => ticket.read_chunk(&disk, &mut shared[..10]).is_ok() && handle::finish(ticket, 10).is_ok(),
+        Err(_) => false,
+    } && match handle::begin_read(h1, owner) {
+        Ok(mut ticket) => ticket.read_chunk(&disk, &mut shared[10..20]).is_ok() && handle::finish(ticket, 10).is_ok(),
+        Err(_) => false,
+    } && match handle::begin_read(h2, owner) {
+        Ok(mut ticket) => ticket.read_chunk(&disk, &mut shared[20..30]).is_ok() && handle::finish(ticket, 10).is_ok(),
+        Err(_) => false,
+    } && shared[..30] == payload[..30];
+    let mut conflict_a = [0u8; 10];
+    let mut conflict_b = [0u8; 10];
+    let mut after_conflict = [0u8; 10];
+    let conflict_ok = match (handle::begin_read(h1, owner), handle::begin_read(h2, owner)) {
+        (Ok(mut first), Ok(mut second)) => {
+            first.read_chunk(&disk, &mut conflict_a).is_ok()
+                && second.read_chunk(&disk, &mut conflict_b).is_ok()
+                && handle::finish(second, 10).is_ok()
+                && matches!(handle::finish(first, 10), Err(handle::HErr::Stale))
+                && match handle::begin_read(h2, owner) {
+                    Ok(mut ticket) => ticket.read_chunk(&disk, &mut after_conflict).is_ok()
+                        && handle::finish(ticket, 10).is_ok(),
+                    Err(_) => false,
+                }
+                && after_conflict == payload[40..50]
+        }
+        _ => false,
+    };
+    let close_ok = handle::close(h1, owner).is_ok() && handle::close(h2, owner).is_ok();
+
+    let dir_opened = match aurorafs::open(&disk, aurorafs::PORT, "/") {
+        Ok(aurorafs::AuroraOpened::Dir { mut state, stat }) => {
+            let first = state.advance(&disk).is_ok();
+            let second = state.advance(&disk).is_ok();
+            let end = state.advance(&disk).is_ok_and(|entry| entry.is_none());
+            stat.is_dir && first && second && end
+        }
+        _ => false,
+    };
+
+    let nested_scope_ok = match aurorafs::open(&disk, aurorafs::PORT, "/D") {
+        Ok(aurorafs::AuroraOpened::Dir { mut state, stat }) => {
+            let mut paths = [[0u8; 16]; 2];
+            let mut lengths = [0usize; 2];
+            let mut count = 0usize;
+            for _ in 0..3 {
+                match state.advance(&disk) {
+                    Ok(Some(entry)) => {
+                        if count < paths.len() {
+                            lengths[count] = entry.path_len as usize;
+                            paths[count][..lengths[count]].copy_from_slice(&entry.path[..lengths[count]]);
+                        }
+                        count += 1;
+                    }
+                    Ok(None) => break,
+                    Err(_) => { count = usize::MAX; break; }
+                }
+            }
+            let has = |expected: &[u8]| (0..count.min(paths.len())).any(|index| {
+                lengths[index] == expected.len() && &paths[index][..lengths[index]] == expected
+            });
+            stat.is_dir && count == 2 && has(b"/D/A.TXT") && has(b"/D/SUB")
+        }
+        _ => false,
+    };
+
+    let corrupt_opened = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+        Ok(aurorafs::AuroraOpened::File { mut cursor, .. }) => {
+            let start = 25 * SECTOR_BYTES;
+            disk.bytes.borrow_mut()[start] ^= 1;
+            let rejected = loop {
+                match cursor.read_chunk(&disk, &mut readback) {
+                    Ok(0) => break false,
+                    Ok(_) => {}
+                    Err(_) => break true,
+                }
+            };
+            disk.bytes.borrow_mut()[start] = payload[0];
+            rejected && cursor.position == 512
+        }
+        _ => false,
+    };
+    let seek_atomic_ok = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+        Ok(aurorafs::AuroraOpened::File { mut cursor, .. }) => {
+            let offset = 26 * SECTOR_BYTES + 700 - SECTOR_BYTES;
+            disk.bytes.borrow_mut()[offset] = 1;
+            let rejected = cursor.seek(&disk, 600).is_err() && cursor.position == 0;
+            disk.bytes.borrow_mut()[offset] = 0;
+            rejected && cursor.seek(&disk, 600).is_ok() && cursor.position == 600
+        }
+        _ => false,
+    };
+    let mut long_entry = aurorafs::AuroraEntry {
+        path: [0u8; namespace::PATH_FIELD_BYTES],
+        path_len: 25,
+        size: 0,
+        is_dir: false,
+        inode_lba: 0,
+    };
+    long_entry.path[..25].copy_from_slice(b"/DIR/ABCDEFGHIJKLMNOP.TXT");
+    let dirent = crate::filesystem::fs_open::aurora_dirent_record(&long_entry);
+    let dirent_ok = dirent[8] == 12 && dirent[10] == 20
+        && dirent[48..60] == *b"ABCDEFGHIJKL" && dirent[60..64] == [0u8; 4]
+        && dirent[64..84] == *b"ABCDEFGHIJKLMNOP.TXT";
+    let drift_opened = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+        Ok(aurorafs::AuroraOpened::File { mut cursor, .. }) => {
+            disk.bytes.borrow_mut()[25 * SECTOR_BYTES] = payload[0];
+            disk.bytes.borrow_mut()[SECTOR_BYTES] = 0;
+            loop {
+                match cursor.read_chunk(&disk, &mut readback) {
+                    Ok(0) => break false,
+                    Ok(_) => {}
+                    Err(_) => break true,
+                }
+            }
+        }
+        _ => false,
+    };
+    let ok = direct_ok && stat_ok && ticket_ok && conflict_ok && close_ok
+        && dir_opened && nested_scope_ok && corrupt_opened && seek_atomic_ok && dirent_ok && drift_opened;
+    crate::log_info!(
+        "aurorafs-mount: 直读seek={} stat={} 共享游标={} 并发拒绝={} close={} readdir={} 子目录范围={} 损坏原子={} seek原子={} 长名={} root漂移拒绝={} ⇒ {}",
+        direct_ok, stat_ok, ticket_ok, conflict_ok, close_ok, dir_opened, nested_scope_ok,
+        corrupt_opened, seek_atomic_ok, dirent_ok, drift_opened, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-mount: 判据不成立");
+    }
+    ok
+}
+
+#[cfg(feature = "aurorafs-ro")]
+fn t_aurorafs_product() -> bool {
+    if sched::current_identity().is_none() {
+        sched::init_boot_task();
+    }
+    let Some(owner) = sched::current_identity() else { return false };
+    let opened = match crate::filesystem::fs_open::open_node_product("/aurora/AURORA.TXT", 0) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let crate::filesystem::fs_open::OpenedNode::AuroraFile { port, cursor, stat } = opened else {
+        return false;
+    };
+    let disk = crate::filesystem::vfs::AhciDisk { port };
+    let file = match handle::grant_aurora_file(owner, port, cursor, stat, handle::RIGHT_READ | handle::RIGHT_DUP) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let mut bytes = [0u8; 600];
+    let mut read_ok = true;
+    let mut position = 0usize;
+    while position < bytes.len() {
+        match handle::read(file, owner, &mut bytes[position..]) {
+            Ok(0) => { read_ok = false; break; }
+            Ok(n) => position += n,
+            Err(_) => { read_ok = false; break; }
+        }
+    }
+    let mut expected = [0u8; 600];
+    for (index, byte) in expected.iter_mut().enumerate() {
+        *byte = b'A' + (index % 26) as u8;
+    }
+    read_ok = read_ok && bytes[..600] == expected;
+    let stat_record = handle::stat(file, owner).map(|value| value.record());
+    let stat_ok = stat_record.as_ref().is_ok_and(|record| record[12] & 0x80 != 0 && record[7] == 1);
+    let seek_ok = handle::seek(file, owner, 100).is_ok();
+    let mut tail = [0u8; 500];
+    let mut expected_tail = [0u8; 500];
+    for (index, byte) in expected_tail.iter_mut().enumerate() {
+        *byte = b'A' + ((100 + index) % 26) as u8;
+    }
+    let mut tail_position = 0usize;
+    let mut tail_read_ok = true;
+    while tail_position < tail.len() {
+        match handle::read(file, owner, &mut tail[tail_position..]) {
+            Ok(0) => { tail_read_ok = false; break; }
+            Ok(n) => tail_position += n,
+            Err(_) => { tail_read_ok = false; break; }
+        }
+    }
+    let tail_ok = tail_read_ok && tail[..500] == expected_tail;
+    let duplicate = handle::dup(file, owner, handle::RIGHT_READ);
+    let dup_ok = duplicate.is_ok();
+    let Ok(dup_handle) = duplicate else { return false };
+    let mut first = [0u8; 10];
+    let mut second = [0u8; 10];
+    let mut after = [0u8; 10];
+    let cursor_conflict_ok = handle::seek(file, owner, 100).is_ok()
+        && match (handle::begin_read(file, owner), handle::begin_read(dup_handle, owner)) {
+            (Ok(mut a), Ok(mut b)) => a.read_chunk(&disk, &mut first).is_ok()
+                && b.read_chunk(&disk, &mut second).is_ok()
+                && handle::finish(b, 10).is_ok()
+                && matches!(handle::finish(a, 10), Err(handle::HErr::Stale))
+                && match handle::begin_read(dup_handle, owner) {
+                    Ok(mut next) => next.read_chunk(&disk, &mut after).is_ok()
+                        && handle::finish(next, 10).is_ok(),
+                    Err(_) => false,
+                }
+                && after == *b"GHIJKLMNOP",
+            _ => false,
+        };
+    let seek_conflict_ok = match handle::begin_read(file, owner) {
+        Ok(mut ticket) => ticket.read_chunk(&disk, &mut first).is_ok()
+            && handle::seek(dup_handle, owner, 200).is_ok()
+            && matches!(handle::finish(ticket, 10), Err(handle::HErr::Stale))
+            && match handle::begin_read(file, owner) {
+                Ok(mut next) => next.read_chunk(&disk, &mut after).is_ok()
+                    && handle::finish(next, 10).is_ok(),
+                Err(_) => false,
+            }
+            && after == *b"STUVWXYZAB",
+        _ => false,
+    };
+    let close_ok = handle::close(file, owner).is_ok()
+        && handle::close(dup_handle, owner).is_ok();
+
+    let dir_opened = match crate::filesystem::fs_open::open_node_product("/aurora", 0) {
+        Ok(crate::filesystem::fs_open::OpenedNode::AuroraDir { port, state, stat }) => {
+            match handle::grant_aurora_dir(owner, port, stat, state, handle::RIGHT_READ) {
+                Ok(dir) => {
+                    match (handle::begin_dir_read(dir, owner), handle::begin_dir_read(dir, owner)) {
+                        (Ok(mut first), Ok(mut second)) => {
+                            let first_entry = handle::next_dir_entry(&mut first);
+                            let second_entry = handle::next_dir_entry(&mut second);
+                            let entry_ok = match (&first_entry, &second_entry) {
+                                (Ok(Some(a)), Ok(Some(b))) => {
+                                    let record = a.record();
+                                    record == b.record()
+                                        && record[13] & 0x80 != 0
+                                        && record[48..58] == *b"AURORA.TXT"
+                                }
+                                _ => false,
+                            };
+                            let committed = handle::commit_dir_read(first).is_ok();
+                            let stale = matches!(handle::commit_dir_read(second), Err(handle::HErr::Stale));
+                            let ended = match handle::begin_dir_read(dir, owner) {
+                                Ok(mut ticket) => handle::next_dir_entry(&mut ticket).is_ok_and(|entry| entry.is_none())
+                                    && handle::commit_dir_read(ticket).is_ok(),
+                                Err(_) => false,
+                            };
+                            entry_ok && committed && stale && ended && handle::close(dir, owner).is_ok()
+                        }
+                        _ => false,
+                    }
+                }
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    };
+    let write_denied = matches!(
+        crate::filesystem::fs_open::open_node_product("/aurora/AURORA.TXT", crate::filesystem::fs_open::OPEN_WRITE),
+        Err(crate::filesystem::vfs_ro::NodeError::Vfs(crate::filesystem::vfs_ro::VfsError::BadFlags))
+    );
+    let ok = read_ok && stat_ok && seek_ok && tail_ok && dup_ok && cursor_conflict_ok
+        && seek_conflict_ok && close_ok && dir_opened && write_denied;
+    crate::log_info!(
+        "aurorafs-product: 读={} stat={} seek={} 尾={} dup={} 并发={} seek冲突={} close={} readdir={} 写拒绝={} ⇒ {}",
+        read_ok, stat_ok, seek_ok, tail_ok, dup_ok, cursor_conflict_ok, seek_conflict_ok,
+        close_ok, dir_opened, write_denied, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-product: 判据不成立");
+    }
+    ok
+}
+
 fn t_aurorafs_store() -> bool {
     let disk = TestDisk::new();
     let older = Superblock {
@@ -787,8 +1205,16 @@ fn t_aurorafs_store() -> bool {
     let scrub_ok = t_aurorafs_scrub();
     let snapshot_ok = t_aurorafs_snapshot();
     let btree_ok = t_aurorafs_btree();
+    #[cfg(feature = "aurorafs-ro")]
+    let mount_ok = t_aurorafs_mount();
+    #[cfg(feature = "aurorafs-ro")]
+    let product_ok = t_aurorafs_product();
     let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok
         && transaction_ok && data_ok && object_ok && writeback_ok && replica_ok && scrub_ok && snapshot_ok && btree_ok;
+    #[cfg(feature = "aurorafs-ro")]
+    let ok = ok && mount_ok;
+    #[cfg(feature = "aurorafs-ro")]
+    let ok = ok && product_ok;
     crate::log_info!(
         "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} scrub={} 快照={} B树={} ⇒ {}",
         published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, scrub_ok, snapshot_ok, btree_ok, ok

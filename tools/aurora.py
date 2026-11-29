@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from pathlib import Path
 
 # Windows 控制台默认 GBK：中文能编码，但 ✓/✗/→ 这类字符会抛 UnicodeEncodeError 直接崩掉
@@ -709,6 +710,25 @@ FS_OPEN_PORTS = {5: "fat32-deep"}
 FS_RW_FEATURES = {"fs-rw"}
 FS_RW_NAME = "fat32-rw"
 FS_RW_PORTS = {4: FS_RW_NAME}
+# ADR-297：AuroraFS /aurora 只读产品卷，固定 AHCI 口 2；不得与 scratch 同跑。
+AURORA_FEATURES = {"aurorafs-ro"}
+AURORA_PORT = 2
+AURORA_IMG = BUILD / "aurorafs.img"
+AURORA_VERIFY = ROOT / "tools" / "aurorafs_image_verify.py"
+
+
+def feature_closure(features: list[str]) -> set[str]:
+    manifest = tomllib.loads((ROOT / "kernel" / "Cargo.toml").read_text(encoding="utf-8"))
+    graph = manifest["features"]
+    enabled = set(features)
+    pending = list(enabled)
+    while pending:
+        for dependency in graph.get(pending.pop(), []):
+            if dependency in graph and dependency not in enabled:
+                enabled.add(dependency)
+                pending.append(dependency)
+    return enabled
+
 # S5：现有特性图不变；同时带 a3-shell+fs-rw 时挂独立 init/服务卷到口 1。
 S5_FEATURES = {"a3-shell", "fs-rw"}
 S5_STRESS_FEATURES = {"s5-stress"}
@@ -1042,6 +1062,17 @@ def ensure_fat_s5() -> list[str]:
         return ["make_fat32_s5.py 退出非零（先看它的落盘读回判据）"]
     if not out.exists():
         return [f"S5 卷未写出：{out.relative_to(ROOT)}"]
+    return []
+
+
+def ensure_aurorafs_image() -> list[str]:
+    """用 Rust mkfs 生成产品卷，再由 Python 独立解码/校验同一份字节。"""
+    if sh([str(CARGO), "run", "-q", "-p", "host-aurorafs", "--example", "mkfs", "--", str(AURORA_IMG)]) != 0:
+        return ["AuroraFS mkfs 退出非零"]
+    if not AURORA_IMG.exists():
+        return [f"AuroraFS 卷未写出：{AURORA_IMG.relative_to(ROOT)}"]
+    if sh([sys.executable, str(AURORA_VERIFY), str(AURORA_IMG)]) != 0:
+        return ["AuroraFS 独立镜像校验失败"]
     return []
 
 
@@ -4683,6 +4714,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 声明放在函数头：挂死取证要**这一跑的跑号**（读 RUN_SEQ），
     # 而 Python 要求 `global` 早于同一作用域里对这个名字的任何使用。
     global RUN_SEQ
+    enabled = feature_closure(features)
     serial_rx = "serial-rx-probe" in features or login_probe
     if serial_rx:
         rx_extra = (extra + " " + os.environ.get("AURORA_QEMU_EXTRA", "")).split()
@@ -4697,11 +4729,11 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                                    | set(GPT_HOST_FAULTS) | set(PKG_HOST_FAULTS)):
         sys.exit(f"不认识的宿主机侧注入：{host_fault}"
                  f"（有的那些：{sorted([*FAT_HOST_FAULTS, *DEEP_HOST_FAULTS, *GPT_HOST_FAULTS, *PKG_HOST_FAULTS])}）")
-    if host_fault in DEEP_HOST_FAULTS and not (FS_OPEN_FEATURES & set(features)):
+    if host_fault in DEEP_HOST_FAULTS and not (FS_OPEN_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是多级真卷，这一跑却没带 fs-open ⇒ 改了也没人读")
-    if host_fault in FAT_HOST_FAULTS and not (FAT_DISK_FEATURES & set(features)):
+    if host_fault in FAT_HOST_FAULTS and not (FAT_DISK_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是 FAT32 卷，这一跑却没带任何挂盘的特性 ⇒ 改了也没人读")
-    if host_fault in GPT_HOST_FAULTS and not (GPT_FEATURES & set(features)):
+    if host_fault in GPT_HOST_FAULTS and not (GPT_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是 GPT 夹具盘，这一跑却没带 gpt-probe ⇒ 改了也没人读")
     # 改包注入必须从**pristine**镜像出发：先立脏旗让 ensure_image 重造，再改。
     # 否则上一跑留下的翻转会变成这一跑的"old"，两条注入互相顶掉（实测撞过）。
@@ -4747,12 +4779,12 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             bad = apply_fat_host_fault(host_fault)
             if bad:
                 sys.exit("FAT32 宿主机侧注入不成立：" + " / ".join(bad))
-    if FS_RW_FEATURES & set(features):
+    if FS_RW_FEATURES & enabled:
         # 写方向：可写卷每次现算（它会被写坏），先核指纹再挂盘。
         bad = ensure_fat_deep() + ensure_fat_rw()
         if bad:
             sys.exit("FS 可写卷夹具不成立：" + " / ".join(bad))
-    if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & set(features):
+    if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & enabled:
         # ADR-109：`fs-open` 的挂载根换成了多级真卷（口 5）。A3 的两档（a3-exec/a3-shell）
         # 都依赖 fs-open（22 号的模块门），所以它们的卷也必须每跑重算——否则会拿到上一次
         # 注入/改动留下的盘，ring3 探针读到的就不是用例期望的那份内容。
@@ -4769,10 +4801,14 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         elif host_fault and host_fault not in FAT_HOST_FAULTS:
             sys.exit(f"{host_fault} 改的是 FAT 卷，与 `fs-open` 挂的多级真卷无关"
                      "（要注入 FAT 卷得同时带 fat32-probe，别挂一块没人读的盘）")
-    if S5_FEATURES <= set(features) or S5_STRESS_FEATURES <= set(features):
+    if S5_FEATURES <= enabled or S5_STRESS_FEATURES <= enabled:
         bad = ensure_fat_s5()
         if bad:
             sys.exit("S5 产品卷夹具不成立：" + " / ".join(bad))
+    if AURORA_FEATURES & enabled:
+        bad = ensure_aurorafs_image()
+        if bad:
+            sys.exit("AuroraFS 产品卷夹具不成立：" + " / ".join(bad))
     if GPT_FEATURES & set(features):
         # 与 scratch/virtio/FAT 同一条规矩：夹具跟着"要挂这块盘"走，每跑重造并核指纹。
         bad = make_gpt_fixture()
@@ -4825,7 +4861,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # 证人换成两头的对账：`check-fat32-ports` 比口号，`check_fat32` 比内容（两块卷簇数
         # 不同，接反了内容对账当场红）。
         wanted_volumes.update(FAT_PORTS)
-    if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & set(features):
+    if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & enabled:
         # FS-03 的 deep 卷。`a3-exec` 也要它：a3-exec 依赖 fs-open（22 号的模块门），
         # 同一份构建里 fs-open 的用例也在跑，它们的挂根是口 5（见 fs_open::PORT 的注释）。
         # A3 自己的目标卷是卷A（口 3），由 `fat32-probe` 装配，两口互不冲突。
@@ -4834,19 +4870,23 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             if old is not None and old != name:
                 sys.exit(f"口 {port} 同时被 FAT 卷 {old} 与 FS-03 卷 {name} 占用；接线不可歧义")
             wanted_volumes[port] = name
-    if FS_RW_FEATURES & set(features):
+    if FS_RW_FEATURES & enabled:
         # 写方向那块卷单独挂口 4；它与 FS-03 的多级卷不共用口号（5 是只读判据的根）。
         for port, name in list(FS_OPEN_PORTS.items()) + list(FS_RW_PORTS.items()):
             old = wanted_volumes.get(port)
             if old is not None and old != name:
                 sys.exit(f"口 {port} 同时被 {old} 与可写卷 {name} 占用；接线不可歧义")
             wanted_volumes[port] = name
-    if S5_FEATURES <= set(features) or S5_STRESS_FEATURES <= set(features):
+    if S5_FEATURES <= enabled or S5_STRESS_FEATURES <= enabled:
         if (SCRATCH_FEATURES | KDUMP_FEATURES) & set(features):
             sys.exit("S5 产品卷固定使用 AHCI 口 1，不能与 scratch/kdump 同跑")
         wanted_volumes.update(S5_PORTS)
     for port, name in sorted(wanted_volumes.items()):
         cmd += ["-drive", f"if=ide,index={port},format=raw,file={FAT_IMG[name]}"]
+    if AURORA_FEATURES & enabled:
+        if AURORA_PORT in wanted_volumes or (SCRATCH_FEATURES & set(features)):
+            sys.exit(f"AuroraFS 固定使用 AHCI 口 {AURORA_PORT}，不能与 scratch/其它卷同跑")
+        cmd += ["-drive", f"if=ide,index={AURORA_PORT},format=raw,file={AURORA_IMG}"]
     if KDUMP_FEATURES & set(features):
         if 1 in wanted_volumes:
             sys.exit("kdump 捕获盘固定使用 AHCI 口 1，不能被 FAT 卷占用")
@@ -11462,6 +11502,16 @@ def do_test(timeout: int) -> int:
         print("    对账: S5 长压力证人：10000 spawn / 1000 kill / 进程与页框回基线 有一格不成立")
     IMAGE.unlink(missing_ok=True)
 
+    print("=== AuroraFS /aurora 只读产品闭环 ===")
+    IMAGE.unlink(missing_ok=True)
+    aurv, aurrc, aurlog = do_run(["fs-open", "aurorafs-ro"], max(timeout, 180))
+    aurm = re.search(r"aurorafs-product: 读=(true|false) stat=(true|false) seek=(true|false) 尾=(true|false) dup=(true|false) 并发=(true|false) seek冲突=(true|false) close=(true|false) readdir=(true|false) 写拒绝=(true|false) ⇒ (true|false)", aurlog)
+    aur_ok = aurv == "PASS" and aurm is not None and aurm.group(11) == "true"
+    aur_verdict = "CONTENT-MISMATCH" if (aurv == "PASS" and not aur_ok) else aurv
+    if not aur_ok:
+        print("    对账: AuroraFS 产品证人：读/stat/seek/尾/dup/并发/seek冲突/close/readdir/写拒绝 有一格不成立")
+    IMAGE.unlink(missing_ok=True)
+
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
         ("负样本", nv, nrc, "FAIL", 35),
@@ -11675,6 +11725,7 @@ def do_test(timeout: int) -> int:
         ("A3长名与cd/pwd", ls_verdict, lsrc, "PASS", 33),
         ("S5 init服务监督与Pipe产品闭环", s5_verdict, s5rc, "PASS", 33),
         ("S5 1000重启/10000spawn长压力", s5s_verdict, s5src, "PASS", 33),
+        ("AuroraFS /aurora只读产品闭环", aur_verdict, aurrc, "PASS", 33),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -11777,6 +11828,7 @@ def do_test(timeout: int) -> int:
         "A3包读不到⇒16号拒启": r6log,
         "A3长名与cd/pwd": lslog,
         "S5 init服务监督与Pipe产品闭环": s5log,
+        "AuroraFS /aurora只读产品闭环": aurlog,
         "S5 1000重启/10000spawn长压力": s5slog,
 
     }
