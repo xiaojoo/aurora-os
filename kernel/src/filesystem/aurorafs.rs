@@ -83,11 +83,30 @@ impl RecordStore for BlockStore<'_> {
 }
 
 impl DataStore for BlockStore<'_> {
-    fn write_data(&self, lba: u64, bytes: &[u8; host_aurorafs::SLOT_BYTES]) -> Result<(), Self::Error> {
-        if lba == self.slot_a || lba == self.slot_b || lba == self.record_a || lba == self.record_b {
+    fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        self.check_data_range(lba, bytes.len())?;
+        self.disk.read_sectors(lba, bytes)
+    }
+
+    fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.check_data_range(lba, bytes.len())?;
+        self.disk.write_sectors(lba, bytes)
+    }
+}
+
+impl BlockStore<'_> {
+    fn check_data_range(&self, lba: u64, len: usize) -> Result<(), BlockError> {
+        if len == 0 || len % SECTOR_BYTES != 0 {
             return Err(BlockError::Refused);
         }
-        self.disk.write_sectors(lba, bytes)
+        let sectors = (len / SECTOR_BYTES) as u64;
+        let end = lba.checked_add(sectors).ok_or(BlockError::Refused)?;
+        for metadata in [self.slot_a, self.slot_b, self.record_a, self.record_b] {
+            if lba <= metadata && metadata < end {
+                return Err(BlockError::Refused);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -125,6 +144,29 @@ pub fn publish_data_transaction(
     record: &AllocatorRecord,
 ) -> Result<TransactionSelection, StoreError<BlockError>> {
     host_aurorafs::publish_data_transaction(store, current, data_lba, data, next, record)
+}
+
+pub fn publish_data_object_transaction(
+    store: &BlockStore<'_>,
+    current: &TransactionSelection,
+    data_lba: u64,
+    payload_bytes: u32,
+    payload: &[u8],
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<TransactionSelection, StoreError<BlockError>> {
+    host_aurorafs::publish_data_object_transaction(
+        store, current, data_lba, payload_bytes, payload, next, record,
+    )
+}
+
+pub fn read_data_object(
+    store: &BlockStore<'_>,
+    root_lba: u64,
+    generation: u64,
+    payload: &mut [u8],
+) -> Result<host_aurorafs::data::DataHeader, StoreError<BlockError>> {
+    host_aurorafs::read_data_object(store, root_lba, generation, payload)
 }
 
 const _: () = assert!(host_aurorafs::SLOT_BYTES == SECTOR_BYTES);

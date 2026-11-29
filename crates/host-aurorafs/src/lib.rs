@@ -1,9 +1,11 @@
 #![no_std]
 
 pub mod alloc;
+pub mod data;
 pub mod update;
 
 use alloc::{AllocatorRecord, RecordError};
+use data::DataError;
 
 pub const MAGIC: &[u8; 8] = b"AURORAFS";
 pub const VERSION: u16 = 1;
@@ -44,6 +46,7 @@ pub enum FormatError {
     AllocatorGeneration,
     AllocatorSlot,
     DataRootMismatch,
+    DataObject(DataError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +95,7 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     ])
 }
 
-fn crc32c(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for &byte in bytes {
         crc ^= u32::from(byte);
@@ -183,7 +186,8 @@ pub trait RecordStore: Store {
 }
 
 pub trait DataStore: RecordStore {
-    fn write_data(&self, lba: u64, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error>;
+    fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error>;
+    fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +360,57 @@ pub fn publish_data_transaction<S: DataStore>(
     publish_transaction(store, current, next, record)
 }
 
+pub fn publish_data_object_transaction<S: DataStore>(
+    store: &S,
+    current: &TransactionSelection,
+    data_lba: u64,
+    payload_bytes: u32,
+    payload: &[u8],
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<TransactionSelection, StoreError<S::Error>> {
+    transaction_target(current, next, record).map_err(StoreError::Format)?;
+    if next.root_lba != data_lba || next.root_generation != record.generation {
+        return Err(StoreError::Format(FormatError::DataRootMismatch));
+    }
+    let header = data::encode_header(record.generation, payload_bytes, payload)
+        .map_err(|error| StoreError::Format(FormatError::DataObject(error)))?;
+    let payload_lba = data_lba.checked_add(1)
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
+    store.write_data(data_lba, &header).map_err(StoreError::Io)?;
+    store.write_data(payload_lba, payload).map_err(StoreError::Io)?;
+    store.flush().map_err(StoreError::Io)?;
+    publish_transaction(store, current, next, record)
+}
+
+pub fn read_data_object<S: DataStore>(
+    store: &S,
+    root_lba: u64,
+    generation: u64,
+    payload: &mut [u8],
+) -> Result<data::DataHeader, StoreError<S::Error>> {
+    let mut header_bytes = [0u8; SLOT_BYTES];
+    store.read_data(root_lba, &mut header_bytes).map_err(StoreError::Io)?;
+    let header = data::decode_header(&header_bytes)
+        .map_err(|error| StoreError::Format(FormatError::DataObject(error)))?;
+    if header.generation != generation {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::Generation)));
+    }
+    let expected_len = usize::try_from(header.payload_sectors)
+        .ok()
+        .and_then(|sectors| sectors.checked_mul(SLOT_BYTES))
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::Length)))?;
+    if payload.len() != expected_len {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::Length)));
+    }
+    let payload_lba = root_lba.checked_add(1)
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
+    store.read_data(payload_lba, payload).map_err(StoreError::Io)?;
+    data::verify_payload(header, payload)
+        .map_err(|error| StoreError::Format(FormatError::DataObject(error)))?;
+    Ok(header)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +459,12 @@ mod tests {
             Superblock { generation: 8, root_lba: 0x9999, root_generation: 8, ..sample() },
             allocator_record(Slot::B, 8, 5),
         )
+    }
+
+    fn payload600() -> [u8; 1024] {
+        let mut payload = [0u8; 1024];
+        payload[..600].fill(0x5a);
+        payload
     }
 
     #[test]
@@ -469,7 +530,7 @@ mod tests {
     }
 
     struct MemStore {
-        slots: RefCell<[u8; SLOT_BYTES * 5]>,
+        slots: RefCell<[u8; SLOT_BYTES * 8]>,
         events: RefCell<[u8; 16]>,
         event_count: Cell<usize>,
         flushes: Cell<usize>,
@@ -484,7 +545,7 @@ mod tests {
     impl MemStore {
         fn new() -> Self {
             Self {
-                slots: RefCell::new([0u8; SLOT_BYTES * 5]),
+                slots: RefCell::new([0u8; SLOT_BYTES * 8]),
                 events: RefCell::new([0u8; 16]),
                 event_count: Cell::new(0),
                 flushes: Cell::new(0),
@@ -577,15 +638,31 @@ mod tests {
     }
 
     impl DataStore for MemStore {
-        fn write_data(&self, lba: u64, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error> {
+        fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            let start = usize::try_from(lba).ok().and_then(|lba| lba.checked_mul(SLOT_BYTES))
+                .ok_or("data lba")?;
+            let end = start.checked_add(bytes.len()).ok_or("data lba")?;
+            let slots = self.slots.borrow();
+            let source = slots.get(start..end).ok_or("data lba")?;
+            bytes.copy_from_slice(source);
+            Ok(())
+        }
+
+        fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error> {
             self.event(4);
-            if lba != 4 {
+            if bytes.is_empty() || bytes.len() % SLOT_BYTES != 0 || lba < 4 {
+                return Err("data shape");
+            }
+            let start = usize::try_from(lba).ok().and_then(|lba| lba.checked_mul(SLOT_BYTES))
+                .ok_or("data lba")?;
+            let end = start.checked_add(bytes.len()).ok_or("data lba")?;
+            if end > SLOT_BYTES * 8 {
                 return Err("data lba");
             }
             if self.fail_data_write.get() {
                 return Err("data write failed");
             }
-            self.slots.borrow_mut()[SLOT_BYTES * 4..SLOT_BYTES * 5].copy_from_slice(bytes);
+            self.slots.borrow_mut()[start..end].copy_from_slice(bytes);
             self.writes.set(self.writes.get() + 1);
             Ok(())
         }
@@ -851,5 +928,51 @@ mod tests {
             Err(StoreError::Format(FormatError::DataRootMismatch))
         );
         assert_eq!(store.event_count.get(), 0);
+    }
+
+    #[test]
+    fn data_object_publish_and_read_verify_multisector_payload() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let payload = payload600();
+        let published = must(publish_data_object_transaction(
+            &store, &current, 4, 600, &payload, &next, &record,
+        ));
+        assert_eq!(&store.events()[..7], &[4, 4, 3, 2, 3, 1, 3]);
+        assert_eq!(store.flushes.get(), 3);
+        let mut readback = [0u8; 1024];
+        let header = must(read_data_object(&store, 4, 8, &mut readback));
+        assert_eq!(header.payload_bytes, 600);
+        assert_eq!(header.payload_sectors, 2);
+        assert_eq!(readback, payload);
+        assert_eq!(must(read_transaction(&store)), published);
+    }
+
+    #[test]
+    fn data_object_read_rejects_payload_corruption_and_wrong_generation() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let payload = payload600();
+        must(publish_data_object_transaction(&store, &current, 4, 600, &payload, &next, &record));
+        let mut corrupted = payload;
+        corrupted[700] = 1;
+        must(store.write_data(5, &corrupted));
+        let mut readback = [0u8; 1024];
+        assert_eq!(
+            read_data_object(&store, 4, 8, &mut readback),
+            Err(StoreError::Format(FormatError::DataObject(DataError::Padding)))
+        );
+        assert_eq!(
+            read_data_object(&store, 4, 9, &mut readback),
+            Err(StoreError::Format(FormatError::DataObject(DataError::Generation)))
+        );
+        assert_eq!(
+            read_data_object(&store, 4, 8, &mut readback[..512]),
+            Err(StoreError::Format(FormatError::DataObject(DataError::Length)))
+        );
     }
 }

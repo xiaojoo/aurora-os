@@ -15,6 +15,7 @@ CHECKSUM_OFFSET = 508
 RECORD_MAGIC = b"AURORAAL"
 RECORD_BYTES = 128
 RECORD_CHECKSUM_OFFSET = 124
+DATA_MAGIC = b"AURORAD\0"
 
 
 class FormatError(ValueError):
@@ -180,6 +181,54 @@ def select_transaction(root_a: bytes, root_b: bytes, record_a: bytes, record_b: 
     return {"slot": "A" if index == 0 else "B", "reason": reason, "superblock": root, "allocator": record}
 
 
+def encode_data_header(generation: int, payload_bytes: int, payload: bytes) -> bytes:
+    if payload_bytes == 0:
+        raise FormatError("empty")
+    if not payload or len(payload) % SLOT_BYTES:
+        raise FormatError("length")
+    if payload_bytes > len(payload) or any(payload[payload_bytes:]):
+        raise FormatError("padding")
+    data = bytearray(SLOT_BYTES)
+    data[0:8] = DATA_MAGIC
+    struct.pack_into("<HH", data, 8, VERSION, SLOT_BYTES)
+    struct.pack_into("<Q", data, 16, generation)
+    struct.pack_into("<III", data, 24, payload_bytes, len(payload) // SLOT_BYTES, crc32c(payload[:payload_bytes]))
+    struct.pack_into("<I", data, CHECKSUM_OFFSET, crc32c(data[:CHECKSUM_OFFSET]))
+    return bytes(data)
+
+
+def decode_data_header(data: bytes) -> dict[str, int]:
+    if len(data) != SLOT_BYTES:
+        raise FormatError("length")
+    if data[:8] != DATA_MAGIC:
+        raise FormatError("magic")
+    version, header_bytes = struct.unpack_from("<HH", data, 8)
+    if version != VERSION:
+        raise FormatError("version")
+    if header_bytes != SLOT_BYTES:
+        raise FormatError("header_bytes")
+    if any(data[12:16]) or any(data[36:CHECKSUM_OFFSET]):
+        raise FormatError("reserved")
+    expected = struct.unpack_from("<I", data, CHECKSUM_OFFSET)[0]
+    if crc32c(data[:CHECKSUM_OFFSET]) != expected:
+        raise FormatError("checksum")
+    generation, payload_bytes, payload_sectors, payload_crc = struct.unpack_from("<QIII", data, 16)
+    if payload_bytes == 0 or payload_sectors != (payload_bytes + SLOT_BYTES - 1) // SLOT_BYTES:
+        raise FormatError("shape")
+    return {"generation": generation, "payload_bytes": payload_bytes,
+            "payload_sectors": payload_sectors, "payload_crc32c": payload_crc}
+
+
+def verify_data_payload(header: dict[str, int], payload: bytes) -> None:
+    if len(payload) != header["payload_sectors"] * SLOT_BYTES:
+        raise FormatError("length")
+    used = header["payload_bytes"]
+    if any(payload[used:]):
+        raise FormatError("padding")
+    if crc32c(payload[:used]) != header["payload_crc32c"]:
+        raise FormatError("payload_checksum")
+
+
 def self_test() -> None:
     assert crc32c(b"123456789") == 0xE3069283
     values = {
@@ -245,6 +294,36 @@ def self_test() -> None:
         assert str(error) == "allocator_mismatch"
     else:
         raise AssertionError("inconsistent allocator record accepted")
+    object_payload = bytearray(1024)
+    object_payload[:600] = bytes([0x5A]) * 600
+    object_header = encode_data_header(8, 600, object_payload)
+    assert decode_data_header(object_header)["payload_bytes"] == 600
+    verify_data_payload(decode_data_header(object_header), object_payload)
+    for index in range(SLOT_BYTES):
+        for bit in range(8):
+            changed = bytearray(object_header)
+            changed[index] ^= 1 << bit
+            try:
+                decode_data_header(changed)
+            except FormatError:
+                continue
+            raise AssertionError(f"accepted data header flip at {index}:{bit}")
+    corrupted = bytearray(object_payload)
+    corrupted[700] = 1
+    try:
+        verify_data_payload(decode_data_header(object_header), corrupted)
+    except FormatError as error:
+        assert str(error) == "padding"
+    else:
+        raise AssertionError("nonzero payload padding accepted")
+    corrupted = bytearray(object_payload)
+    corrupted[300] ^= 1
+    try:
+        verify_data_payload(decode_data_header(object_header), corrupted)
+    except FormatError as error:
+        assert str(error) == "payload_checksum"
+    else:
+        raise AssertionError("payload bit corruption accepted")
     print("aurorafs-format self-test: PASS")
 
 
@@ -254,15 +333,21 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--transaction", action="store_true")
+    parser.add_argument("--data-object", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
-    expected = 4 if args.transaction else 2
+    expected = 4 if args.transaction else 3 if args.data_object else 2
     if len(args.slots) != expected:
         parser.error(f"provide exactly {expected} 512-byte slot files")
     try:
-        if args.transaction:
+        if args.data_object:
+            header = decode_data_header(args.slots[0].read_bytes())
+            payload = args.slots[1].read_bytes() + args.slots[2].read_bytes()
+            verify_data_payload(header, payload)
+            result = {"verified": True, "header": header}
+        elif args.transaction:
             result = select_transaction(*(path.read_bytes() for path in args.slots))
         else:
             result = select_latest(args.slots[0].read_bytes(), args.slots[1].read_bytes())

@@ -3,6 +3,15 @@ use host_aurorafs::{encode_slot, Superblock, Slot, SLOT_BYTES};
 use std::io::{self, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--data-object")) {
+        let mut payload = [0u8; 1024];
+        payload[..600].fill(0x5a);
+        let header = host_aurorafs::data::encode_header(8, 600, &payload)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        io::stdout().write_all(&header)?;
+        io::stdout().write_all(&payload)?;
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--transaction")) {
         let older = Superblock {
             feature_flags: 0x5a5a,
