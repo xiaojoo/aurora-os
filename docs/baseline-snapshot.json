@@ -1,7 +1,7 @@
 {
   "checks": {
-    "count": 23,
-    "names_sha256": "3a9a89da9b2fd32fcb4dce3d309956e803a819ad5d228785af7bb00590a24f73"
+    "count": 24,
+    "names_sha256": "7fdd6a00da9ed0652cf9c1f0534a0d01559194a118e2d9dd6305bc7f22fdd9a2"
   },
   "doc_scope": [
     "docs/BASELINE.md"
@@ -19,7 +19,7 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-11-29T12:32:24.775339+00:00",
+  "generated_at": "2026-11-29T12:40:46.043447+00:00",
   "host_tests": {
     "by_crate": {
       "host-aurorafs": 28,
@@ -46,7 +46,7 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "997ed6e12f525e76938149e4047097e5c45c59da",
+  "source_commit": "787b81fa3563926fffe1afecccd6c6ae401dff6c",
   "toolchain": {
     "cargo": "1.99.1"
   },

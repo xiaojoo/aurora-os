@@ -24,9 +24,9 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 `build` / `image` / `run` / `test` / `bench` / `check` / `ktests` / `release`。
 不要凭印象编命令或参数；不确定就跑 `--help`。
 
-- `check`：**23 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
+- `check`：**24 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
   fat32-ports、net-pattern、sha-primitives、sig-anchor、pkg-manifest、sbom、matrix-wiring、verdict、**syscall-abi-arms**、
-  **capacity-baseline**、**ktest-anchors**、**doc-numbers**、**aurorafs-format**、nofloat）。
+  **capacity-baseline**、**ktest-anchors**、**doc-numbers**、**aurorafs-format**、**perf-compare**、nofloat）。
   `check-syscall-abi-arms` 是 2026-11-21 加的，**三条判据**：①用户态 `syscall_abi(SYS_X)` 的每个名字，内核分派表里必须有同名臂；
   ②53/54 不许挂原始以太网帧的 handler（两族语义不合并）；③（ADR-176）内核**声明**的每个 `pub const SYS_X` 也必须有臂，
   豁免仅 `SYS_RESERVED_FIRST/LAST`（哨兵）与 `SYS_NOT_A_NUMBER`（99，专供「未知号回 -1」的负样本）。
@@ -95,6 +95,8 @@ S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒
 **2026-11-29 S6 首片**：ADR-280 与 `host-aurorafs` 格式层已落地，CRC32C 双 superblock/root snapshot 选择、4096 位翻转/撕裂/冲突负样本、Python 第二仪器均通过；`Store/read_latest/publish_root` 协调器固定“写非活动槽后 flush”，`Block::flush`、AHCI `FLUSH CACHE EXT` 与内核 `BlockStore` 已接通，正向 `run-387/390` PASS，超时/跳过 flush 变异 `run-388/391` 红。ADR-281 A/B 更新状态机、防回滚下限与 256 字节 CRC32C 持久化记录已落地；ADR-282 双缓冲 COW 分配器与 O(1) 快照指针新增 7 测试，`host-aurorafs` **28/28**、宿主 **360/360**、`check 23/23`；尚未接真实 AuroraFS 磁盘编码/写回/副本、真实验签/健康探针、产品挂载或生产拒启，真实掉电未验证。
 
 **2026-11-29 S7 首片**：ADR-283 与 `host-pvclock` 纯函数层已落地，稳定双版本读取、32 位原子读模型、u128 换算、正/负 shift、TSC 回绕与溢出拒绝 **8/8**；宿主六包 **368/368**、`check 23/23`。版本/shift 两个变异均证红。尚未接 CPUID/MSR/时钟源、virtio 扩展、Firecracker、ACPI S5/RTC；KVM 实机与三云未验证。
+
+**2026-11-29 S8 首片**：ADR-284 的 5% 性能回归比较器已落地，Decimal 阈值、高低方向、恰好 5% 通过、缺失/非有限/零基线失败关闭，8 个 Python 测试通过；新增 `check-perf-compare`，`check 24/24`。尚未接真实指标生产者、历史基线、三云 72 小时或 200 次整链证据。
 
 **这一节只写实测过的。** 2026-11-21 的旧快照保留在 BACKLOG；不要再把旧容量或旧缺口当现状。
 

@@ -8804,6 +8804,15 @@ def check_aurorafs_format() -> list[str]:
     return []
 
 
+def check_perf_compare() -> list[str]:
+    proc = subprocess.run([sys.executable, str(ROOT / "tools" / "test_perf_compare.py")],
+                          cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if proc.returncode != 0:
+        return [proc.stdout.strip() or "5% 性能比较器自测非零退出"]
+    return []
+
+
 def do_check(elf: Path | None) -> int:
     gates = {
         "check-lints-wired": lambda: check_lints_wired(),
@@ -8828,6 +8837,7 @@ def do_check(elf: Path | None) -> int:
         "check-ktest-anchors": lambda: check_ktest_anchors(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-aurorafs-format": lambda: check_aurorafs_format(),
+        "check-perf-compare": lambda: check_perf_compare(),
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
     }
     rc = 0
