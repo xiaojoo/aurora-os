@@ -3,6 +3,27 @@ use host_aurorafs::{encode_slot, Superblock, Slot, SLOT_BYTES};
 use std::io::{self, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--manifest")) {
+        let manifest = host_aurorafs::namespace::RootManifest { btree_root_lba: 99, entry_count: 2 };
+        let bytes = host_aurorafs::namespace::encode_manifest(&manifest)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        io::stdout().write_all(&bytes)?;
+        return Ok(());
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--inode")) {
+        let mut record = host_aurorafs::namespace::InodeRecord {
+            kind: host_aurorafs::namespace::EntryKind::File,
+            path: [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES],
+            path_len: 6,
+            data_lba: 20,
+            size_bytes: 600,
+        };
+        record.path[..6].copy_from_slice(b"/A.TXT");
+        let bytes = host_aurorafs::namespace::encode_inode(&record)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        io::stdout().write_all(&bytes)?;
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--btree-node")) {
         let mut node = host_aurorafs::btree::BTreeNode::leaf();
         node.count = 3;

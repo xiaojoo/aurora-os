@@ -7,6 +7,8 @@ pub const KEYS_OFFSET: usize = 16;
 pub const SLOTS_OFFSET: usize = 136;
 pub const RESERVED_OFFSET: usize = 264;
 pub const CHECKSUM_OFFSET: usize = 508;
+pub const TRAVERSAL_DEPTH_LIMIT: usize = 64;
+pub const SCAN_NODE_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
@@ -24,6 +26,10 @@ pub enum FormatError {
     Reserved,
     Checksum,
     Unused,
+    ZeroChild,
+    HeightMismatch,
+    Order,
+    ScanLimit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +55,18 @@ impl BTreeNode {
             || (self.kind == NodeKind::Internal && self.height == 0)
         {
             return Err(FormatError::Count);
+        }
+        for index in 1..self.count {
+            if self.keys[index - 1] >= self.keys[index] {
+                return Err(FormatError::Order);
+            }
+        }
+        if self.kind == NodeKind::Internal {
+            for index in 0..=self.count {
+                if self.slots[index] == 0 {
+                    return Err(FormatError::ZeroChild);
+                }
+            }
         }
         out.fill(0);
         out[..8].copy_from_slice(MAGIC);
@@ -123,6 +141,18 @@ impl BTreeNode {
                 bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7],
             ]);
         }
+        for index in 1..count {
+            if keys[index - 1] >= keys[index] {
+                return Err(FormatError::Order);
+            }
+        }
+        if kind == NodeKind::Internal {
+            for index in 0..=count {
+                if slots[index] == 0 {
+                    return Err(FormatError::ZeroChild);
+                }
+            }
+        }
         Ok(Self { kind, height, count, keys, slots })
     }
 }
@@ -168,59 +198,63 @@ pub enum BTreeError<E, A> {
     Allocate(A),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BTreeReadError<E> {
+    Format(FormatError),
+    Store(E),
+}
+
+impl<E, A> From<BTreeReadError<E>> for BTreeError<E, A> {
+    fn from(error: BTreeReadError<E>) -> Self {
+        match error {
+            BTreeReadError::Format(error) => BTreeError::Format(error),
+            BTreeReadError::Store(error) => BTreeError::Store(error),
+        }
+    }
+}
+
 struct Insertion {
     root: u64,
     split: Option<(u64, u64, u64)>,
 }
 
-pub struct BTree<'a, S: BlockData, A: NodeAllocator> {
+pub struct BTreeReader<'a, S: BlockData> {
     store: &'a S,
-    allocator: &'a mut A,
     root: u64,
 }
 
-impl<'a, S: BlockData, A: NodeAllocator> BTree<'a, S, A> {
-    pub fn new(store: &'a S, allocator: &'a mut A) -> Result<Self, BTreeError<S::Error, A::Error>> {
-        let mut tree = Self { store, allocator, root: 0 };
-        let root = tree.write_new(&BTreeNode::leaf())?;
-        tree.root = root;
-        Ok(tree)
+impl<'a, S: BlockData> BTreeReader<'a, S> {
+    pub const fn open(store: &'a S, root: u64) -> Self {
+        Self { store, root }
     }
 
     pub const fn root(&self) -> u64 {
         self.root
     }
 
-    fn read_node(&self, lba: u64) -> Result<BTreeNode, BTreeError<S::Error, A::Error>> {
+    pub fn read_node(&self, lba: u64) -> Result<BTreeNode, BTreeReadError<S::Error>> {
         let mut bytes = [0u8; SLOT_BYTES];
-        self.store.read_data(lba, &mut bytes).map_err(BTreeError::Store)?;
-        BTreeNode::decode(&bytes).map_err(BTreeError::Format)
+        self.store.read_data(lba, &mut bytes).map_err(BTreeReadError::Store)?;
+        BTreeNode::decode(&bytes).map_err(BTreeReadError::Format)
     }
 
-    fn write_node(&self, lba: u64, node: &BTreeNode) -> Result<(), BTreeError<S::Error, A::Error>> {
-        let mut bytes = [0u8; SLOT_BYTES];
-        node.encode(&mut bytes).map_err(BTreeError::Format)?;
-        self.store.write_data(lba, &bytes).map_err(BTreeError::Store)
-    }
-
-    fn write_new(&mut self, node: &BTreeNode) -> Result<u64, BTreeError<S::Error, A::Error>> {
-        let lba = self.allocator.allocate().map_err(BTreeError::Allocate)?;
-        self.write_node(lba, node)?;
-        Ok(lba)
-    }
-
-    pub fn height(&self) -> Result<u8, BTreeError<S::Error, A::Error>> {
+    pub fn height(&self) -> Result<u8, BTreeReadError<S::Error>> {
         Ok(self.read_node(self.root)?.height)
     }
 
-    pub fn lookup_from(
-        &self,
-        root: u64,
-        key: u64,
-    ) -> Result<Option<u64>, BTreeError<S::Error, A::Error>> {
+    pub fn lookup_from(&self, root: u64, key: u64) -> Result<Option<u64>, BTreeReadError<S::Error>> {
         let mut lba = root;
+        let mut expected_height = None;
+        let mut depth = 0;
         loop {
+            if depth >= TRAVERSAL_DEPTH_LIMIT {
+                return Err(BTreeReadError::Format(FormatError::ScanLimit));
+            }
+            depth += 1;
             let node = self.read_node(lba)?;
+            if expected_height.is_some_and(|height| node.height != height) {
+                return Err(BTreeReadError::Format(FormatError::HeightMismatch));
+            }
             match node.kind {
                 NodeKind::Leaf => {
                     let mut low = 0;
@@ -242,14 +276,142 @@ impl<'a, S: BlockData, A: NodeAllocator> BTree<'a, S, A> {
                         let mid = (low + high) / 2;
                         if key < node.keys[mid] { high = mid; } else { low = mid + 1; }
                     }
-                    lba = node.slots[low];
+                    let child = node.slots[low];
+                    if child == 0 || node.height == 0 {
+                        return Err(BTreeReadError::Format(FormatError::ZeroChild));
+                    }
+                    expected_height = Some(node.height - 1);
+                    lba = child;
                 }
             }
         }
     }
 
-    pub fn lookup(&self, key: u64) -> Result<Option<u64>, BTreeError<S::Error, A::Error>> {
+    pub fn lookup(&self, key: u64) -> Result<Option<u64>, BTreeReadError<S::Error>> {
         self.lookup_from(self.root, key)
+    }
+
+    pub fn scan<F>(&self, callback: F) -> Result<(), BTreeReadError<S::Error>>
+    where
+        F: FnMut(u64, u64) -> bool,
+    {
+        self.scan_with_budget(SCAN_NODE_LIMIT, callback)
+    }
+
+    fn scan_with_budget<F>(
+        &self,
+        budget: usize,
+        mut callback: F,
+    ) -> Result<(), BTreeReadError<S::Error>>
+    where
+        F: FnMut(u64, u64) -> bool,
+    {
+        let height = self.height()?;
+        let mut budget = budget;
+        let mut last_key = None;
+        self.scan_node(self.root, height, &mut budget, &mut last_key, &mut callback)
+            .map(|_| ())
+    }
+
+    fn scan_node<F>(
+        &self,
+        lba: u64,
+        expected_height: u8,
+        budget: &mut usize,
+        last_key: &mut Option<u64>,
+        callback: &mut F,
+    ) -> Result<bool, BTreeReadError<S::Error>>
+    where
+        F: FnMut(u64, u64) -> bool,
+    {
+        if *budget == 0 {
+            return Err(BTreeReadError::Format(FormatError::ScanLimit));
+        }
+        *budget -= 1;
+        let node = self.read_node(lba)?;
+        if node.height != expected_height {
+            return Err(BTreeReadError::Format(FormatError::HeightMismatch));
+        }
+        match node.kind {
+            NodeKind::Leaf => {
+                for index in 0..node.count {
+                    let key = node.keys[index];
+                    if last_key.is_some_and(|previous| previous >= key) {
+                        return Err(BTreeReadError::Format(FormatError::Order));
+                    }
+                    *last_key = Some(key);
+                    if !callback(key, node.slots[index]) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            NodeKind::Internal => {
+                if node.height == 0 {
+                    return Err(BTreeReadError::Format(FormatError::HeightMismatch));
+                }
+                for index in 0..=node.count {
+                    let child = node.slots[index];
+                    if child == 0 {
+                        return Err(BTreeReadError::Format(FormatError::ZeroChild));
+                    }
+                    if !self.scan_node(child, node.height - 1, budget, last_key, callback)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+pub struct BTree<'a, S: BlockData, A: NodeAllocator> {
+    reader: BTreeReader<'a, S>,
+    allocator: &'a mut A,
+}
+
+impl<'a, S: BlockData, A: NodeAllocator> BTree<'a, S, A> {
+    pub fn new(store: &'a S, allocator: &'a mut A) -> Result<Self, BTreeError<S::Error, A::Error>> {
+        let mut tree = Self { reader: BTreeReader::open(store, 0), allocator };
+        let root = tree.write_new(&BTreeNode::leaf())?;
+        tree.reader.root = root;
+        Ok(tree)
+    }
+
+    pub const fn root(&self) -> u64 {
+        self.reader.root
+    }
+
+    fn read_node(&self, lba: u64) -> Result<BTreeNode, BTreeError<S::Error, A::Error>> {
+        self.reader.read_node(lba).map_err(Into::into)
+    }
+
+    fn write_node(&self, lba: u64, node: &BTreeNode) -> Result<(), BTreeError<S::Error, A::Error>> {
+        let mut bytes = [0u8; SLOT_BYTES];
+        node.encode(&mut bytes).map_err(BTreeError::Format)?;
+        self.reader.store.write_data(lba, &bytes).map_err(BTreeError::Store)
+    }
+
+    fn write_new(&mut self, node: &BTreeNode) -> Result<u64, BTreeError<S::Error, A::Error>> {
+        let lba = self.allocator.allocate().map_err(BTreeError::Allocate)?;
+        self.write_node(lba, node)?;
+        Ok(lba)
+    }
+
+    pub fn height(&self) -> Result<u8, BTreeError<S::Error, A::Error>> {
+        self.reader.height().map_err(Into::into)
+    }
+
+    pub fn lookup_from(
+        &self,
+        root: u64,
+        key: u64,
+    ) -> Result<Option<u64>, BTreeError<S::Error, A::Error>> {
+        self.reader.lookup_from(root, key).map_err(Into::into)
+    }
+
+    pub fn lookup(&self, key: u64) -> Result<Option<u64>, BTreeError<S::Error, A::Error>> {
+        self.reader.lookup(key).map_err(Into::into)
     }
 
     pub fn insert(
@@ -257,15 +419,15 @@ impl<'a, S: BlockData, A: NodeAllocator> BTree<'a, S, A> {
         key: u64,
         value: u64,
     ) -> Result<(), BTreeError<S::Error, A::Error>> {
-        let inserted = self.insert_at(self.root, key, value)?;
-        self.root = inserted.root;
+        let inserted = self.insert_at(self.reader.root, key, value)?;
+        self.reader.root = inserted.root;
         if let Some((separator, left, right)) = inserted.split {
             let mut root = BTreeNode::internal(self.read_node(left)?.height + 1);
             root.count = 1;
             root.keys[0] = separator;
             root.slots[0] = left;
             root.slots[1] = right;
-            self.root = self.write_new(&root)?;
+            self.reader.root = self.write_new(&root)?;
         }
         Ok(())
     }
@@ -470,6 +632,57 @@ mod tests {
         let checksum = crate::crc32c(&bytes[..CHECKSUM_OFFSET]);
         bytes[CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
         assert_eq!(BTreeNode::decode(&bytes), Err(FormatError::Unused));
+    }
+
+    #[test]
+    fn reader_rejects_zero_child_bad_order_and_height_mismatch() {
+        let mut bytes = [0u8; SLOT_BYTES];
+        let mut internal = BTreeNode::internal(1);
+        internal.slots[..2].copy_from_slice(&[7, 9]);
+        internal.encode(&mut bytes).unwrap();
+        bytes[SLOTS_OFFSET..SLOTS_OFFSET + 16].fill(0);
+        let checksum = crate::crc32c(&bytes[..CHECKSUM_OFFSET]);
+        bytes[CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(BTreeNode::decode(&bytes), Err(FormatError::ZeroChild));
+
+        let mut leaf = BTreeNode::leaf();
+        leaf.count = 2;
+        leaf.keys[..2].copy_from_slice(&[20, 10]);
+        assert_eq!(leaf.encode(&mut bytes), Err(FormatError::Order));
+
+        let store = MemStore::new();
+        let mut child = BTreeNode::internal(2);
+        child.count = 1;
+        child.keys[0] = 50;
+        child.slots[..2].copy_from_slice(&[30, 31]);
+        child.encode(&mut bytes).unwrap();
+        store.write_data(10, &bytes).unwrap();
+        let mut root = BTreeNode::internal(1);
+        root.count = 1;
+        root.keys[0] = 50;
+        root.slots[..2].copy_from_slice(&[10, 11]);
+        root.encode(&mut bytes).unwrap();
+        store.write_data(12, &bytes).unwrap();
+        let reader = BTreeReader::open(&store, 12);
+        assert_eq!(reader.lookup(1), Err(BTreeReadError::Format(FormatError::HeightMismatch)));
+    }
+
+    #[test]
+    fn scan_node_budget_is_enforced() {
+        let store = MemStore::new();
+        let mut allocator = SequentialNodeAllocator::new(4);
+        let mut tree = BTree::new(&store, &mut allocator).unwrap();
+        for key in 0..20u64 {
+            tree.insert(key, key).unwrap();
+        }
+        let reader = BTreeReader::open(&store, tree.root());
+        assert_eq!(reader.scan_with_budget(1, |_, _| true), Err(BTreeReadError::Format(FormatError::ScanLimit)));
+        let mut count = 0;
+        reader.scan(|_, _| {
+            count += 1;
+            true
+        }).unwrap();
+        assert_eq!(count, 20);
     }
 
     #[test]

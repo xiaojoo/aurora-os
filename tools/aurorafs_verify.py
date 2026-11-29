@@ -21,6 +21,13 @@ BTREE_ORDER = 15
 BTREE_KEYS_OFFSET = 16
 BTREE_SLOTS_OFFSET = 136
 BTREE_RESERVED_OFFSET = 264
+MANIFEST_MAGIC = b"AURORAN\0"
+INODE_MAGIC = b"AURORAI\0"
+MANIFEST_TREE_OFFSET = 16
+MANIFEST_COUNT_OFFSET = 24
+INODE_PATH_OFFSET = 32
+INODE_PATH_BYTES = 256
+INODE_RESERVED_OFFSET = INODE_PATH_OFFSET + INODE_PATH_BYTES
 
 
 class FormatError(ValueError):
@@ -292,6 +299,96 @@ def decode_btree_node(data: bytes) -> dict[str, object]:
             "count": count, "keys": keys, "slots": slots}
 
 
+def validate_aurora_path(path: bytes) -> None:
+    if not path or len(path) > 255 or path[0] != 0x2F or any(not 0x21 <= byte <= 0x7E for byte in path):
+        raise FormatError("path")
+    if len(path) == 1:
+        return
+    if path.endswith(b"/"):
+        raise FormatError("path")
+    for component in path[1:].split(b"/"):
+        if not component or component in (b".", b".."):
+            raise FormatError("path")
+
+
+def aurora_path_hash(path: bytes) -> int:
+    validate_aurora_path(path)
+    value = 0xCBF29CE484222325
+    for byte in path:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def encode_manifest(btree_root_lba: int, entry_count: int) -> bytes:
+    if btree_root_lba == 0:
+        raise FormatError("zero_root")
+    data = bytearray(SLOT_BYTES)
+    data[0:8] = MANIFEST_MAGIC
+    struct.pack_into("<HH", data, 8, VERSION, SLOT_BYTES)
+    struct.pack_into("<QQ", data, MANIFEST_TREE_OFFSET, btree_root_lba, entry_count)
+    struct.pack_into("<I", data, CHECKSUM_OFFSET, crc32c(data[:CHECKSUM_OFFSET]))
+    return bytes(data)
+
+
+def decode_manifest(data: bytes) -> dict[str, int]:
+    if len(data) != SLOT_BYTES:
+        raise FormatError("length")
+    if data[:8] != MANIFEST_MAGIC:
+        raise FormatError("magic")
+    version, header_bytes = struct.unpack_from("<HH", data, 8)
+    if version != VERSION or header_bytes != SLOT_BYTES:
+        raise FormatError("manifest_shape")
+    if any(data[12:MANIFEST_TREE_OFFSET]) or any(data[MANIFEST_COUNT_OFFSET + 8:CHECKSUM_OFFSET]):
+        raise FormatError("reserved")
+    expected = struct.unpack_from("<I", data, CHECKSUM_OFFSET)[0]
+    if crc32c(data[:CHECKSUM_OFFSET]) != expected:
+        raise FormatError("checksum")
+    root, count = struct.unpack_from("<QQ", data, MANIFEST_TREE_OFFSET)
+    if root == 0:
+        raise FormatError("zero_root")
+    return {"btree_root_lba": root, "entry_count": count}
+
+
+def encode_inode(kind: str, path: bytes, data_lba: int, size_bytes: int) -> bytes:
+    validate_aurora_path(path)
+    if kind not in ("file", "dir") or (kind == "dir" and (data_lba != 0 or size_bytes != 0)):
+        raise FormatError("inode_shape")
+    data = bytearray(SLOT_BYTES)
+    data[0:8] = INODE_MAGIC
+    struct.pack_into("<H", data, 8, VERSION)
+    data[10] = 0 if kind == "file" else 1
+    struct.pack_into("<H", data, 12, len(path))
+    struct.pack_into("<QQ", data, 16, data_lba, size_bytes)
+    data[INODE_PATH_OFFSET:INODE_PATH_OFFSET + len(path)] = path
+    struct.pack_into("<I", data, CHECKSUM_OFFSET, crc32c(data[:CHECKSUM_OFFSET]))
+    return bytes(data)
+
+
+def decode_inode(data: bytes) -> dict[str, object]:
+    if len(data) != SLOT_BYTES:
+        raise FormatError("length")
+    if data[:8] != INODE_MAGIC:
+        raise FormatError("magic")
+    version = struct.unpack_from("<H", data, 8)[0]
+    kind_byte = data[10]
+    path_len = struct.unpack_from("<H", data, 12)[0]
+    if version != VERSION or kind_byte not in (0, 1) or path_len > 255:
+        raise FormatError("inode_shape")
+    if data[11] or any(data[14:16]) or any(data[INODE_PATH_OFFSET + path_len:INODE_RESERVED_OFFSET]) \
+            or any(data[INODE_RESERVED_OFFSET:CHECKSUM_OFFSET]):
+        raise FormatError("reserved")
+    expected = struct.unpack_from("<I", data, CHECKSUM_OFFSET)[0]
+    if crc32c(data[:CHECKSUM_OFFSET]) != expected:
+        raise FormatError("checksum")
+    path = data[INODE_PATH_OFFSET:INODE_PATH_OFFSET + path_len]
+    validate_aurora_path(path)
+    data_lba, size_bytes = struct.unpack_from("<QQ", data, 16)
+    kind = "file" if kind_byte == 0 else "dir"
+    if kind == "dir" and (data_lba != 0 or size_bytes != 0):
+        raise FormatError("inode_shape")
+    return {"kind": kind, "path": path, "data_lba": data_lba, "size_bytes": size_bytes}
+
+
 def self_test() -> None:
     assert crc32c(b"123456789") == 0xE3069283
     values = {
@@ -411,6 +508,21 @@ def self_test() -> None:
             except FormatError:
                 continue
             raise AssertionError(f"accepted btree flip at {index}:{bit}")
+    manifest = encode_manifest(99, 2)
+    assert decode_manifest(manifest) == {"btree_root_lba": 99, "entry_count": 2}
+    inode = encode_inode("file", b"/A.TXT", 20, 600)
+    assert decode_inode(inode) == {"kind": "file", "path": b"/A.TXT", "data_lba": 20, "size_bytes": 600}
+    assert aurora_path_hash(b"/A.TXT") == 0xA143C4DC2D80824B
+    for name, encoded in (("manifest", manifest), ("inode", inode)):
+        for index in range(SLOT_BYTES):
+            for bit in range(8):
+                changed = bytearray(encoded)
+                changed[index] ^= 1 << bit
+                try:
+                    decode_manifest(changed) if name == "manifest" else decode_inode(changed)
+                except FormatError:
+                    continue
+                raise AssertionError(f"accepted {name} flip at {index}:{bit}")
     print("aurorafs-format self-test: PASS")
 
 
@@ -423,15 +535,21 @@ def main() -> int:
     parser.add_argument("--data-object", action="store_true")
     parser.add_argument("--replicated-object", action="store_true")
     parser.add_argument("--btree-node", action="store_true")
+    parser.add_argument("--manifest", action="store_true")
+    parser.add_argument("--inode", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
-    expected = 4 if args.transaction else 6 if args.replicated_object else 1 if args.btree_node else 3 if args.data_object else 2
+    expected = 1 if (args.btree_node or args.manifest or args.inode) else 4 if args.transaction else 6 if args.replicated_object else 3 if args.data_object else 2
     if len(args.slots) != expected:
         parser.error(f"provide exactly {expected} 512-byte slot files")
     try:
-        if args.btree_node:
+        if args.manifest:
+            result = decode_manifest(args.slots[0].read_bytes())
+        elif args.inode:
+            result = decode_inode(args.slots[0].read_bytes())
+        elif args.btree_node:
             result = decode_btree_node(args.slots[0].read_bytes())
         elif args.replicated_object:
             primary = decode_data_header(args.slots[0].read_bytes())
