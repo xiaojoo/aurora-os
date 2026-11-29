@@ -3,6 +3,19 @@ use host_aurorafs::{encode_slot, Superblock, Slot, SLOT_BYTES};
 use std::io::{self, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--replicated-object")) {
+        let mut payload = [0u8; 1024];
+        payload[..600].fill(0x5a);
+        let primary = host_aurorafs::data::encode_replicated_header(8, 600, &payload, 7)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        let replica = host_aurorafs::data::encode_replicated_header(8, 600, &payload, 4)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+        io::stdout().write_all(&primary)?;
+        io::stdout().write_all(&payload)?;
+        io::stdout().write_all(&replica)?;
+        io::stdout().write_all(&payload)?;
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--data-object")) {
         let mut payload = [0u8; 1024];
         payload[..600].fill(0x5a);

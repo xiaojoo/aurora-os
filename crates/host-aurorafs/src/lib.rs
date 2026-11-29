@@ -433,6 +433,105 @@ pub fn read_data_object<S: DataStore>(
     Ok(header)
 }
 
+fn data_object_end(lba: u64, payload_len: usize) -> Result<u64, DataError> {
+    let sectors = u64::try_from(payload_len / SLOT_BYTES + 1)
+        .map_err(|_| DataError::TooLarge)?;
+    lba.checked_add(sectors).ok_or(DataError::TooLarge)
+}
+
+pub fn publish_replicated_data_object_transaction<S: DataStore>(
+    store: &S,
+    current: &TransactionSelection,
+    primary_lba: u64,
+    replica_lba: u64,
+    payload_bytes: u32,
+    payload: &[u8],
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<TransactionSelection, StoreError<S::Error>> {
+    transaction_target(current, next, record).map_err(StoreError::Format)?;
+    if next.root_lba != primary_lba || next.root_generation != record.generation {
+        return Err(StoreError::Format(FormatError::DataRootMismatch));
+    }
+    let primary_header = data::encode_replicated_header(
+        record.generation, payload_bytes, payload, replica_lba,
+    ).map_err(|error| StoreError::Format(FormatError::DataObject(error)))?;
+    let replica_header = data::encode_replicated_header(
+        record.generation, payload_bytes, payload, primary_lba,
+    ).map_err(|error| StoreError::Format(FormatError::DataObject(error)))?;
+    let primary_end = data_object_end(primary_lba, payload.len())
+        .map_err(|error| StoreError::Format(FormatError::DataObject(error)))?;
+    let replica_end = data_object_end(replica_lba, payload.len())
+        .map_err(|error| StoreError::Format(FormatError::DataObject(error)))?;
+    if primary_lba == replica_lba
+        || (primary_lba < replica_end && replica_lba < primary_end)
+    {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::ReplicaMismatch)));
+    }
+    let primary_payload_lba = primary_lba.checked_add(1)
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
+    let replica_payload_lba = replica_lba.checked_add(1)
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
+    store.write_data(primary_lba, &primary_header).map_err(StoreError::Io)?;
+    store.write_data(primary_payload_lba, payload).map_err(StoreError::Io)?;
+    store.write_data(replica_lba, &replica_header).map_err(StoreError::Io)?;
+    store.write_data(replica_payload_lba, payload).map_err(StoreError::Io)?;
+    store.flush().map_err(StoreError::Io)?;
+    publish_transaction(store, current, next, record)
+}
+
+pub fn read_replicated_data_object<S: DataStore>(
+    store: &S,
+    root_lba: u64,
+    generation: u64,
+    primary_payload: &mut [u8],
+    replica_payload: &mut [u8],
+) -> Result<(data::DataHeader, data::DataHeader), StoreError<S::Error>> {
+    let mut primary_bytes = [0u8; SLOT_BYTES];
+    store.read_data(root_lba, &mut primary_bytes).map_err(StoreError::Io)?;
+    let primary = data::decode_header(&primary_bytes)
+        .map_err(|_| StoreError::Format(FormatError::DataObject(DataError::PrimaryHeader)))?;
+    if primary.version != data::VERSION_REPLICATED
+        || primary.replica_lba == 0 || primary.replica_lba == root_lba
+    {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::ReplicaMismatch)));
+    }
+    let mut replica_bytes = [0u8; SLOT_BYTES];
+    store.read_data(primary.replica_lba, &mut replica_bytes).map_err(StoreError::Io)?;
+    let replica = data::decode_header(&replica_bytes)
+        .map_err(|_| StoreError::Format(FormatError::DataObject(DataError::ReplicaHeader)))?;
+    if replica.version != data::VERSION_REPLICATED
+        || replica.replica_lba != root_lba
+        || primary.generation != replica.generation
+        || primary.payload_bytes != replica.payload_bytes
+        || primary.payload_sectors != replica.payload_sectors
+        || primary.payload_crc32c != replica.payload_crc32c
+    {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::ReplicaMismatch)));
+    }
+    if primary.generation != generation {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::Generation)));
+    }
+    let expected_len = usize::try_from(primary.payload_sectors)
+        .ok()
+        .and_then(|sectors| sectors.checked_mul(SLOT_BYTES))
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::Length)))?;
+    if primary_payload.len() != expected_len || replica_payload.len() != expected_len {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::Length)));
+    }
+    let primary_payload_lba = root_lba.checked_add(1)
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
+    let replica_payload_lba = primary.replica_lba.checked_add(1)
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
+    store.read_data(primary_payload_lba, primary_payload).map_err(StoreError::Io)?;
+    store.read_data(replica_payload_lba, replica_payload).map_err(StoreError::Io)?;
+    data::verify_payload(primary, primary_payload)
+        .map_err(|_| StoreError::Format(FormatError::DataObject(DataError::PrimaryPayload)))?;
+    data::verify_payload(replica, replica_payload)
+        .map_err(|_| StoreError::Format(FormatError::DataObject(DataError::ReplicaPayload)))?;
+    Ok((primary, replica))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1099,5 +1198,117 @@ mod tests {
         assert_eq!(current.root.slot, Slot::A);
         assert_eq!(current.root.superblock.root_lba, 7);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn replicated_data_object_publish_and_read_verify_both_copies() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let payload = payload600();
+        let published = must(publish_replicated_data_object_transaction(
+            &store, &current, 4, 7, 600, &payload, &next, &record,
+        ));
+        assert_eq!(&store.events()[..9], &[4, 4, 4, 4, 3, 2, 3, 1, 3]);
+        assert_eq!(store.flushes.get(), 3);
+        let mut primary = [0u8; 1024];
+        let mut replica = [0u8; 1024];
+        let (primary_header, replica_header) = must(read_replicated_data_object(
+            &store, 4, 8, &mut primary, &mut replica,
+        ));
+        assert_eq!(primary_header.replica_lba, 7);
+        assert_eq!(replica_header.replica_lba, 4);
+        assert_eq!(primary, payload);
+        assert_eq!(replica, payload);
+        assert_eq!(
+            read_replicated_data_object(&store, 4, 9, &mut primary, &mut replica),
+            Err(StoreError::Format(FormatError::DataObject(DataError::Generation)))
+        );
+        assert_eq!(must(read_transaction(&store)), published);
+    }
+
+    #[test]
+    fn replicated_read_classifies_primary_and_replica_payload_corruption() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let payload = payload600();
+        must(publish_replicated_data_object_transaction(&store, &current, 4, 7, 600, &payload, &next, &record));
+        let mut primary = [0u8; 1024];
+        let mut replica = [0u8; 1024];
+        let mut corrupted = payload;
+        corrupted[300] ^= 1;
+        must(store.write_data(5, &corrupted));
+        assert_eq!(
+            read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Format(FormatError::DataObject(DataError::PrimaryPayload)))
+        );
+        must(store.write_data(5, &payload));
+        corrupted = payload;
+        corrupted[800] ^= 1;
+        must(store.write_data(8, &corrupted));
+        assert_eq!(
+            read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Format(FormatError::DataObject(DataError::ReplicaPayload)))
+        );
+    }
+
+    #[test]
+    fn replicated_read_classifies_header_corruption_and_mismatch() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let payload = payload600();
+        must(publish_replicated_data_object_transaction(&store, &current, 4, 7, 600, &payload, &next, &record));
+        let mut primary = [0u8; 1024];
+        let mut replica = [0u8; 1024];
+        let mut header = [0u8; SLOT_BYTES];
+        must(store.read_data(4, &mut header));
+        header[300] ^= 1;
+        must(store.write_data(4, &header));
+        assert_eq!(
+            read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Format(FormatError::DataObject(DataError::PrimaryHeader)))
+        );
+        let good_primary = data::encode_replicated_header(8, 600, &payload, 7).unwrap();
+        must(store.write_data(4, &good_primary));
+        let mut header = [0u8; SLOT_BYTES];
+        must(store.read_data(7, &mut header));
+        header[300] ^= 1;
+        must(store.write_data(7, &header));
+        assert_eq!(
+            read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Format(FormatError::DataObject(DataError::ReplicaHeader)))
+        );
+        let wrong_generation = data::encode_replicated_header(9, 600, &payload, 4).unwrap();
+        must(store.write_data(7, &wrong_generation));
+        assert_eq!(
+            read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Format(FormatError::DataObject(DataError::ReplicaMismatch)))
+        );
+    }
+
+    #[test]
+    fn replicated_publish_rejects_overlap_and_data_flush_failure() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let payload = payload600();
+        assert_eq!(
+            publish_replicated_data_object_transaction(&store, &current, 4, 5, 600, &payload, &next, &record),
+            Err(StoreError::Format(FormatError::DataObject(DataError::ReplicaMismatch)))
+        );
+        assert_eq!(store.event_count.get(), 0);
+        store.fail_flush_at.set(Some(1));
+        assert_eq!(
+            publish_replicated_data_object_transaction(&store, &current, 4, 7, 600, &payload, &next, &record),
+            Err(StoreError::Io("flush failed"))
+        );
+        assert_eq!(&store.events()[..5], &[4, 4, 4, 4, 3]);
+        assert_eq!(must(read_transaction(&store)), current);
     }
 }

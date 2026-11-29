@@ -181,5 +181,32 @@ pub fn read_data_object(
     host_aurorafs::read_data_object(store, root_lba, generation, payload)
 }
 
+pub fn publish_replicated_data_object_transaction(
+    store: &BlockStore<'_>,
+    current: &TransactionSelection,
+    primary_lba: u64,
+    replica_lba: u64,
+    payload_bytes: u32,
+    payload: &[u8],
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<TransactionSelection, StoreError<BlockError>> {
+    host_aurorafs::publish_replicated_data_object_transaction(
+        store, current, primary_lba, replica_lba, payload_bytes, payload, next, record,
+    )
+}
+
+pub fn read_replicated_data_object(
+    store: &BlockStore<'_>,
+    root_lba: u64,
+    generation: u64,
+    primary_payload: &mut [u8],
+    replica_payload: &mut [u8],
+) -> Result<(host_aurorafs::data::DataHeader, host_aurorafs::data::DataHeader), StoreError<BlockError>> {
+    host_aurorafs::read_replicated_data_object(
+        store, root_lba, generation, primary_payload, replica_payload,
+    )
+}
+
 const _: () = assert!(host_aurorafs::SLOT_BYTES == SECTOR_BYTES);
 const _: () = assert!(host_aurorafs::alloc::RECORD_BYTES <= SECTOR_BYTES);

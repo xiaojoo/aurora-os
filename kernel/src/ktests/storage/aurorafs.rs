@@ -436,6 +436,91 @@ fn t_aurorafs_writeback() -> bool {
     ok
 }
 
+fn t_aurorafs_replica() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-replica: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-replica: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-replica: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-replica: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let mut payload = [0u8; SECTOR_BYTES * 2];
+    payload[..600].fill(0x5a);
+    if aurorafs::publish_replicated_data_object_transaction(
+        &store, &current, 4, 7, 600, &payload, &next, &record,
+    ).is_err() {
+        crate::log_fatal!("aurorafs-replica: 发布失败");
+        return false;
+    }
+    let order_ok = disk.event_count.get() == 9
+        && disk.events.borrow()[..9] == [4, 4, 4, 4, 3, 2, 3, 1, 3]
+        && disk.flushes.get() == 3;
+    let mut primary = [0u8; SECTOR_BYTES * 2];
+    let mut replica = [0u8; SECTOR_BYTES * 2];
+    let read_ok = aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok();
+    let readback_ok = read_ok && primary == payload && replica == payload;
+
+    let mut sector = [0u8; SECTOR_BYTES];
+    let primary_corrupt_ok = if disk.read_sectors(5, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(5, &sector).is_ok()
+            && matches!(
+                aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::PrimaryPayload)))
+            )
+    } else {
+        false
+    };
+    let primary_restore_ok = disk.write_sectors(5, &payload[..SECTOR_BYTES]).is_ok();
+    let replica_corrupt_ok = if disk.read_sectors(8, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(8, &sector).is_ok()
+            && matches!(
+                aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::ReplicaPayload)))
+            )
+    } else {
+        false
+    };
+    let events_before_overlap = disk.event_count.get();
+    let overlap_ok = matches!(
+        aurorafs::publish_replicated_data_object_transaction(
+            &store, &current, 4, 5, 600, &payload, &next, &record,
+        ),
+        Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::ReplicaMismatch)))
+    ) && disk.event_count.get() == events_before_overlap;
+    let ok = order_ok && readback_ok && primary_corrupt_ok && primary_restore_ok
+        && replica_corrupt_ok && overlap_ok;
+    crate::log_info!(
+        "aurorafs-replica: 顺序={} 回读={} 主payload拒绝={} 副本payload拒绝={} 重叠拒绝={} ⇒ {}",
+        order_ok, readback_ok, primary_corrupt_ok, replica_corrupt_ok, overlap_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-replica: 判据不成立");
+    }
+    ok
+}
+
 fn t_aurorafs_store() -> bool {
     let disk = TestDisk::new();
     let older = Superblock {
@@ -482,11 +567,12 @@ fn t_aurorafs_store() -> bool {
     let data_ok = t_aurorafs_data_transaction();
     let object_ok = t_aurorafs_data_object();
     let writeback_ok = t_aurorafs_writeback();
+    let replica_ok = t_aurorafs_replica();
     let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok
-        && transaction_ok && data_ok && object_ok && writeback_ok;
+        && transaction_ok && data_ok && object_ok && writeback_ok && replica_ok;
     crate::log_info!(
-        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} ⇒ {}",
-        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, ok
+        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} ⇒ {}",
+        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, ok
     );
     if !ok {
         crate::log_fatal!("aurorafs-store: 判据不成立");

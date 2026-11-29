@@ -197,17 +197,28 @@ def encode_data_header(generation: int, payload_bytes: int, payload: bytes) -> b
     return bytes(data)
 
 
+def encode_replicated_data_header(generation: int, payload_bytes: int, payload: bytes, replica_lba: int) -> bytes:
+    if replica_lba == 0:
+        raise FormatError("replica_mismatch")
+    data = bytearray(encode_data_header(generation, payload_bytes, payload))
+    struct.pack_into("<H", data, 8, 2)
+    struct.pack_into("<Q", data, 36, replica_lba)
+    struct.pack_into("<I", data, CHECKSUM_OFFSET, crc32c(data[:CHECKSUM_OFFSET]))
+    return bytes(data)
+
+
 def decode_data_header(data: bytes) -> dict[str, int]:
     if len(data) != SLOT_BYTES:
         raise FormatError("length")
     if data[:8] != DATA_MAGIC:
         raise FormatError("magic")
     version, header_bytes = struct.unpack_from("<HH", data, 8)
-    if version != VERSION:
+    if version not in (1, 2):
         raise FormatError("version")
     if header_bytes != SLOT_BYTES:
         raise FormatError("header_bytes")
-    if any(data[12:16]) or any(data[36:CHECKSUM_OFFSET]):
+    reserved_start = 44 if version == 2 else 36
+    if any(data[12:16]) or any(data[reserved_start:CHECKSUM_OFFSET]):
         raise FormatError("reserved")
     expected = struct.unpack_from("<I", data, CHECKSUM_OFFSET)[0]
     if crc32c(data[:CHECKSUM_OFFSET]) != expected:
@@ -215,8 +226,10 @@ def decode_data_header(data: bytes) -> dict[str, int]:
     generation, payload_bytes, payload_sectors, payload_crc = struct.unpack_from("<QIII", data, 16)
     if payload_bytes == 0 or payload_sectors != (payload_bytes + SLOT_BYTES - 1) // SLOT_BYTES:
         raise FormatError("shape")
-    return {"generation": generation, "payload_bytes": payload_bytes,
-            "payload_sectors": payload_sectors, "payload_crc32c": payload_crc}
+    replica_lba = struct.unpack_from("<Q", data, 36)[0] if version == 2 else 0
+    return {"version": version, "generation": generation, "payload_bytes": payload_bytes,
+            "payload_sectors": payload_sectors, "payload_crc32c": payload_crc,
+            "replica_lba": replica_lba}
 
 
 def verify_data_payload(header: dict[str, int], payload: bytes) -> None:
@@ -324,6 +337,18 @@ def self_test() -> None:
         assert str(error) == "payload_checksum"
     else:
         raise AssertionError("payload bit corruption accepted")
+    replicated_header = encode_replicated_data_header(8, 600, object_payload, 7)
+    decoded_replicated = decode_data_header(replicated_header)
+    assert decoded_replicated["version"] == 2 and decoded_replicated["replica_lba"] == 7
+    for index in range(SLOT_BYTES):
+        for bit in range(8):
+            changed = bytearray(replicated_header)
+            changed[index] ^= 1 << bit
+            try:
+                decode_data_header(changed)
+            except FormatError:
+                continue
+            raise AssertionError(f"accepted replicated header flip at {index}:{bit}")
     print("aurorafs-format self-test: PASS")
 
 
@@ -334,15 +359,30 @@ def main() -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--transaction", action="store_true")
     parser.add_argument("--data-object", action="store_true")
+    parser.add_argument("--replicated-object", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
-    expected = 4 if args.transaction else 3 if args.data_object else 2
+    expected = 4 if args.transaction else 6 if args.replicated_object else 3 if args.data_object else 2
     if len(args.slots) != expected:
         parser.error(f"provide exactly {expected} 512-byte slot files")
     try:
-        if args.data_object:
+        if args.replicated_object:
+            primary = decode_data_header(args.slots[0].read_bytes())
+            primary_payload = args.slots[1].read_bytes() + args.slots[2].read_bytes()
+            replica = decode_data_header(args.slots[3].read_bytes())
+            replica_payload = args.slots[4].read_bytes() + args.slots[5].read_bytes()
+            if primary["version"] != 2 or replica["version"] != 2 \
+                    or primary["replica_lba"] == 0 or replica["replica_lba"] == 0 \
+                    or primary["replica_lba"] == replica["replica_lba"] \
+                    or any(primary[key] != replica[key] for key in
+                           ("generation", "payload_bytes", "payload_sectors", "payload_crc32c")):
+                raise FormatError("replica_mismatch")
+            verify_data_payload(primary, primary_payload)
+            verify_data_payload(replica, replica_payload)
+            result = {"verified": True, "primary": primary, "replica": replica}
+        elif args.data_object:
             header = decode_data_header(args.slots[0].read_bytes())
             payload = args.slots[1].read_bytes() + args.slots[2].read_bytes()
             verify_data_payload(header, payload)

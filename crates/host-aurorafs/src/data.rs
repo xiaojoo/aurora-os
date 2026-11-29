@@ -2,16 +2,20 @@ use super::{SLOT_BYTES, CHECKSUM_OFFSET};
 
 pub const MAGIC: &[u8; 8] = b"AURORAD\0";
 pub const VERSION: u16 = 1;
+pub const VERSION_REPLICATED: u16 = 2;
+pub const REPLICA_LBA_OFFSET: usize = 36;
 pub const PAYLOAD_BYTES_OFFSET: usize = 24;
 pub const PAYLOAD_SECTORS_OFFSET: usize = 28;
 pub const PAYLOAD_CRC_OFFSET: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataHeader {
+    pub version: u16,
     pub generation: u64,
     pub payload_bytes: u32,
     pub payload_sectors: u32,
     pub payload_crc32c: u32,
+    pub replica_lba: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +32,11 @@ pub enum DataError {
     PayloadChecksum,
     Padding,
     Generation,
+    ReplicaMismatch,
+    PrimaryHeader,
+    ReplicaHeader,
+    PrimaryPayload,
+    ReplicaPayload,
 }
 
 fn put_u16(bytes: &mut [u8; SLOT_BYTES], offset: usize, value: u16) {
@@ -62,6 +71,28 @@ pub fn encode_header(
     payload_bytes: u32,
     payload: &[u8],
 ) -> Result<[u8; SLOT_BYTES], DataError> {
+    encode_header_version(VERSION, generation, payload_bytes, payload, 0)
+}
+
+pub fn encode_replicated_header(
+    generation: u64,
+    payload_bytes: u32,
+    payload: &[u8],
+    replica_lba: u64,
+) -> Result<[u8; SLOT_BYTES], DataError> {
+    if replica_lba == 0 {
+        return Err(DataError::ReplicaMismatch);
+    }
+    encode_header_version(VERSION_REPLICATED, generation, payload_bytes, payload, replica_lba)
+}
+
+fn encode_header_version(
+    version: u16,
+    generation: u64,
+    payload_bytes: u32,
+    payload: &[u8],
+    replica_lba: u64,
+) -> Result<[u8; SLOT_BYTES], DataError> {
     if payload_bytes == 0 {
         return Err(DataError::Empty);
     }
@@ -76,12 +107,15 @@ pub fn encode_header(
         .map_err(|_| DataError::TooLarge)?;
     let mut out = [0u8; SLOT_BYTES];
     out[..8].copy_from_slice(MAGIC);
-    put_u16(&mut out, 8, VERSION);
+    put_u16(&mut out, 8, version);
     put_u16(&mut out, 10, SLOT_BYTES as u16);
     put_u64(&mut out, 16, generation);
     put_u32(&mut out, PAYLOAD_BYTES_OFFSET, payload_bytes);
     put_u32(&mut out, PAYLOAD_SECTORS_OFFSET, payload_sectors);
     put_u32(&mut out, PAYLOAD_CRC_OFFSET, crate::crc32c(&payload[..used]));
+    if version == VERSION_REPLICATED {
+        put_u64(&mut out, REPLICA_LBA_OFFSET, replica_lba);
+    }
     let checksum = crate::crc32c(&out[..CHECKSUM_OFFSET]);
     out[CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
     Ok(out)
@@ -91,14 +125,20 @@ pub fn decode_header(bytes: &[u8; SLOT_BYTES]) -> Result<DataHeader, DataError> 
     if &bytes[..8] != MAGIC {
         return Err(DataError::Magic);
     }
-    if read_u16(bytes, 8) != VERSION {
+    let version = read_u16(bytes, 8);
+    if version != VERSION && version != VERSION_REPLICATED {
         return Err(DataError::Version);
     }
     if read_u16(bytes, 10) != SLOT_BYTES as u16 {
         return Err(DataError::HeaderBytes);
     }
+    let reserved_start = if version == VERSION_REPLICATED {
+        REPLICA_LBA_OFFSET + 8
+    } else {
+        REPLICA_LBA_OFFSET
+    };
     if bytes[12..16].iter().any(|&byte| byte != 0)
-        || bytes[36..CHECKSUM_OFFSET].iter().any(|&byte| byte != 0)
+        || bytes[reserved_start..CHECKSUM_OFFSET].iter().any(|&byte| byte != 0)
     {
         return Err(DataError::Reserved);
     }
@@ -114,10 +154,16 @@ pub fn decode_header(bytes: &[u8; SLOT_BYTES]) -> Result<DataHeader, DataError> 
         return Err(DataError::Shape);
     }
     Ok(DataHeader {
+        version,
         generation: read_u64(bytes, 16),
         payload_bytes,
         payload_sectors,
         payload_crc32c: read_u32(bytes, PAYLOAD_CRC_OFFSET),
+        replica_lba: if version == VERSION_REPLICATED {
+            read_u64(bytes, REPLICA_LBA_OFFSET)
+        } else {
+            0
+        },
     })
 }
 
@@ -186,6 +232,22 @@ mod tests {
         padded[700] = 1;
         assert_eq!(verify_payload(header, &padded), Err(DataError::Padding));
         assert_eq!(verify_payload(header, &payload[..512]), Err(DataError::Length));
+    }
+
+    #[test]
+    fn replicated_header_roundtrip_and_bit_flips() {
+        let bytes = encode_replicated_header(9, 600, &payload600(), 77).unwrap();
+        let header = decode_header(&bytes).unwrap();
+        assert_eq!(header.version, VERSION_REPLICATED);
+        assert_eq!(header.replica_lba, 77);
+        assert_eq!(decode_header(&encode_header(9, 600, &payload600()).unwrap()).unwrap().replica_lba, 0);
+        for index in 0..SLOT_BYTES {
+            for bit in 0..8 {
+                let mut changed = bytes;
+                changed[index] ^= 1 << bit;
+                assert!(decode_header(&changed).is_err(), "accepted v2 flip at {index}:{bit}");
+            }
+        }
     }
 
     #[test]
