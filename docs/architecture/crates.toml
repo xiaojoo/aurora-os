@@ -20,6 +20,9 @@ crate.host-svc = "host-svc"
 # S6（ADR-280）：AuroraFS 磁盘格式层，内核与宿主机共用 CRC32C/双 superblock 选择实现。
 crate.host-aurorafs = "host-aurorafs"
 
+# S7（ADR-283）：KVM pvclock 共享页稳定读取与纯时间换算。
+crate.host-pvclock = "host-pvclock"
+
 # M4-2：第一个用户程序的**产物**包。它不是库、没有 api/impl 之分，
 # 登记它是为了让 §2.5 R10 的双向比对覆盖到"仓库里存在的包都必须有说明"这条。
 crate.aurora-user-hello = "aurora-user-hello"
@@ -86,6 +89,7 @@ license.pending.host-tcp = "ADR-009b 未定；随内核一起确定发布许可�
 license.pending.host-fw = "ADR-009b 未定；随内核一起确定发布许可证"
 license.pending.host-svc = "ADR-009b 未定；随内核一起确定发布许可证"
 license.pending.host-aurorafs = "ADR-009b 未定；S6 AuroraFS 格式层，随内核一起确定发布许可证"
+license.pending.host-pvclock = "ADR-009b 未定；S7 pvclock 纯函数层，随内核一起确定发布许可证"
 license.pending.aurora-user-hello = "同上：它是内核的产物夹具，许可证随内核一起定"
 license.pending.aurora-user-probe = "同上：第二个用户产物夹具（W3 P5a），许可证随内核一起定"
 license.pending.aurora-user-shell = "同上：第三个用户产物（S5c 串口 shell），许可证随内核一起定"

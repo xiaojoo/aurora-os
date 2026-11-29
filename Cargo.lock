@@ -151,6 +151,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "host-pvclock"
+version = "0.1.0"
+
+[[package]]
 name = "host-svc"
 version = "0.1.0"
 

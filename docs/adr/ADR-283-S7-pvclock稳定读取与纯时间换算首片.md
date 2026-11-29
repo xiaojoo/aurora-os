@@ -1,0 +1,27 @@
+# ADR-283：S7 pvclock 稳定读取与纯时间换算首片
+
+状态：**已采纳（2026-11-29，S7 首片）**。关联：ADR-278 S7。本 ADR 只固定 KVM pvclock 共享页的读取/换算契约，不切换 Aurora 当前时钟源，不宣称 KVM 实机或云启动已验证。
+
+## 1. 共享页与稳定读取
+
+采用 KVM `pvclock_vcpu_time_info` 32 字节布局：version/pad、tsc_timestamp、system_time、tsc_to_system_mul、tsc_shift/flags。所有整数按小端、32 位原子读模型读取。
+
+读取算法：读 version → 必须为偶数 → 读字段 → 再读 version；两代版本相同且均为偶数才接受。奇版本、版本变化或重试耗尽返回显式错误，不返回猜测时间。
+
+## 2. 换算
+
+`delta = now_tsc - tsc_timestamp`（模 2^64）；shift 非负左移，负 shift 右移；再用 `u128` 计算 `system_time + delta * mul`，超出 `u64` 返回溢出。乘数为零视为无效页。
+
+flags 保留 `TSC_STABLE` 与 `GUEST_STOPPED` 位；本片不据此改变时钟选择。
+
+## 3. 验证与边界
+
+- 宿主测试：已知换算、正/负 shift、奇版本重试、版本变化、回绕 TSC、128 位中间结果、溢出、零乘数、monotonicity。
+- 变异：去掉二次版本校验、翻转 shift 方向、退回 64 位乘法，测试必须红。
+- 尚未实现 CPUID/KVM 检测接线、MSR 共享页映射、每 vCPU 时钟源切换、PV EOI/IPI、virtio 新设备、Firecracker、ACPI S5/RTC 或三云实测。
+
+## 4. 实现读数（2026-11-29）
+
+- `host-pvclock` **8/8**：已知换算、正/负 shift、奇版本重试、版本变化拒绝、TSC 回绕、128 位溢出、零乘数、单调性；宿主六包 **368/368**。
+- 变异：去掉二次版本相等校验使 `changed_version_is_rejected` 红；翻转 shift 方向使 `positive_and_negative_shift` 红；还原后均绿。
+- 尚未接内核 CPUID/MSR/时钟源，KVM 实机与三云环境未验证。
