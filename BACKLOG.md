@@ -26567,3 +26567,4 @@ PASS，按环境形状记“不归因”，判据不动。
 - S8 ADR-284 增 5% 性能回归比较器：Decimal 阈值、高低方向、恰好 5% 通过、缺失/非有限/零基线失败关闭，8 个 Python 测试通过；新增 `check-perf-compare`，`check 24/24`。尚未接真实指标生产者、历史基线或 200 次整链证据。
 - S9 ADR-285 增 SBOM→SPDX 2.3/CycloneDX 1.6 确定性转换器与 5 个测试，新增 `check-sbom-formats`，`check 25/25`；`SECURITY.md`、发布清单、LTS 政策以草案落库，明确私密渠道、审计、钥匙、三云长稳与 v1.0 未验证。
 - S9 标准 SBOM 产物 `sbom.spdx.json` / `sbom.cdx.json` 已生成；门禁新增逐字节新鲜度对账，追加空格变异精确红、还原绿。转换器与产物仍不代表签名或发布完成。
+- S6 ADR-286 增 128 字节 `AURORAAL` 分配器状态记录：slot/generation/used/256 位位图、零保留区与 CRC32C；恢复拒绝容量外置位和 popcount/used 不符，新增 6 测试，`host-aurorafs` **34/34**、六包宿主 **374/374**。删 CRC、删计数对账、删容量位校验三种变异均使对应测试红，还原后绿；证据 `build/s6-alloc-record-host.log` / `build/s6-alloc-record-mutations.log`；default/fs-rw 构建通过。尚未接 `BlockStore`、双槽落盘顺序、flush、写回水位、副本/scrub，不宣称断电恢复。

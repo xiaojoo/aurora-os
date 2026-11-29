@@ -9,6 +9,7 @@ pub enum AllocError {
     Overlap,
     StaleAllocation,
     StaleSnapshot,
+    InvalidRecord,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,123 @@ pub struct Allocation {
 pub struct Snapshot {
     pub slot: Slot,
     pub generation: u64,
+}
+
+pub const RECORD_MAGIC: &[u8; 8] = b"AURORAAL";
+pub const RECORD_VERSION: u16 = 1;
+pub const RECORD_BYTES: usize = 128;
+pub const RECORD_CHECKSUM_OFFSET: usize = 124;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocatorRecord {
+    pub slot: Slot,
+    pub generation: u64,
+    pub used: u32,
+    pub bitmap: [u64; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    Magic,
+    Version,
+    Length,
+    Slot,
+    Reserved,
+    Checksum,
+    Used,
+}
+
+fn record_slot(slot: Slot) -> u8 {
+    match slot {
+        Slot::A => 0,
+        Slot::B => 1,
+    }
+}
+
+fn record_read_slot(value: u8) -> Result<Slot, RecordError> {
+    match value {
+        0 => Ok(Slot::A),
+        1 => Ok(Slot::B),
+        _ => Err(RecordError::Slot),
+    }
+}
+
+fn record_put_u16(bytes: &mut [u8; RECORD_BYTES], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn record_put_u64(bytes: &mut [u8; RECORD_BYTES], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn record_read_u16(bytes: &[u8; RECORD_BYTES], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn record_read_u64(bytes: &[u8; RECORD_BYTES], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3],
+        bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7],
+    ])
+}
+
+pub fn encode_record(record: &AllocatorRecord, out: &mut [u8; RECORD_BYTES]) -> Result<(), RecordError> {
+    if record.used > 256 {
+        return Err(RecordError::Used);
+    }
+    out.fill(0);
+    out[..8].copy_from_slice(RECORD_MAGIC);
+    record_put_u16(out, 8, RECORD_VERSION);
+    record_put_u16(out, 10, RECORD_BYTES as u16);
+    out[12] = record_slot(record.slot);
+    record_put_u64(out, 16, record.generation);
+    out[24..28].copy_from_slice(&record.used.to_le_bytes());
+    for (index, word) in record.bitmap.iter().enumerate() {
+        let start = 32 + index * 8;
+        out[start..start + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let checksum = super::crc32c(&out[..RECORD_CHECKSUM_OFFSET]);
+    out[RECORD_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+    Ok(())
+}
+
+pub fn decode_record(bytes: &[u8; RECORD_BYTES]) -> Result<AllocatorRecord, RecordError> {
+    if &bytes[..8] != RECORD_MAGIC {
+        return Err(RecordError::Magic);
+    }
+    if record_read_u16(bytes, 8) != RECORD_VERSION {
+        return Err(RecordError::Version);
+    }
+    if record_read_u16(bytes, 10) != RECORD_BYTES as u16 {
+        return Err(RecordError::Length);
+    }
+    if bytes[13..16].iter().any(|&byte| byte != 0)
+        || bytes[28..32].iter().any(|&byte| byte != 0)
+        || bytes[64..RECORD_CHECKSUM_OFFSET].iter().any(|&byte| byte != 0)
+    {
+        return Err(RecordError::Reserved);
+    }
+    let expected = u32::from_le_bytes([
+        bytes[RECORD_CHECKSUM_OFFSET], bytes[RECORD_CHECKSUM_OFFSET + 1],
+        bytes[RECORD_CHECKSUM_OFFSET + 2], bytes[RECORD_CHECKSUM_OFFSET + 3],
+    ]);
+    if super::crc32c(&bytes[..RECORD_CHECKSUM_OFFSET]) != expected {
+        return Err(RecordError::Checksum);
+    }
+    let slot = record_read_slot(bytes[12])?;
+    let used = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    if used > 256 {
+        return Err(RecordError::Used);
+    }
+    let mut bitmap = [0u64; 4];
+    for (index, word) in bitmap.iter_mut().enumerate() {
+        let start = 32 + index * 8;
+        *word = u64::from_le_bytes([
+            bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3],
+            bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7],
+        ]);
+    }
+    Ok(AllocatorRecord { slot, generation: record_read_u64(bytes, 16), used, bitmap })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +216,35 @@ impl<const BLOCKS: usize> CowAllocator<BLOCKS> {
 
     pub const fn snapshot(&self) -> Snapshot {
         Snapshot { slot: self.active, generation: self.generation() }
+    }
+
+    pub const fn record(&self) -> AllocatorRecord {
+        let state = self.state(self.active);
+        AllocatorRecord { slot: self.active, generation: state.generation, used: state.used, bitmap: state.bitmap }
+    }
+
+    pub fn restore_record(&mut self, record: AllocatorRecord) -> Result<(), AllocError> {
+        if record.used > BLOCKS as u32 {
+            return Err(AllocError::InvalidRecord);
+        }
+        let mut counted = 0u32;
+        for (index, &word) in record.bitmap.iter().enumerate() {
+            let valid_bits = if index * 64 >= BLOCKS {
+                0
+            } else {
+                (BLOCKS as u64 - index as u64 * 64).min(64)
+            };
+            if valid_bits < 64 && word >> valid_bits != 0 {
+                return Err(AllocError::InvalidRecord);
+            }
+            counted += word.count_ones();
+        }
+        if counted != record.used {
+            return Err(AllocError::InvalidRecord);
+        }
+        *self.state_mut(record.slot) = State { bitmap: record.bitmap, used: record.used, generation: record.generation };
+        self.active = record.slot;
+        Ok(())
     }
 
     pub fn allocate(&mut self, count: u32) -> Result<Allocation, AllocError> {
@@ -267,5 +414,70 @@ mod tests {
         must(allocator.free(&[first]));
         assert_eq!(allocator.active(), Slot::A);
         assert_eq!(allocator.generation(), first.generation + 1);
+    }
+
+    #[test]
+    fn allocator_record_roundtrip() {
+        let mut allocator = CowAllocator::<128>::new();
+        must(allocator.allocate(17));
+        let record = allocator.record();
+        let mut bytes = [0u8; RECORD_BYTES];
+        must(encode_record(&record, &mut bytes));
+        assert_eq!(decode_record(&bytes), Ok(record));
+    }
+
+    #[test]
+    fn every_single_bit_flip_in_allocator_record_is_rejected() {
+        let allocator = CowAllocator::<128>::new();
+        let mut bytes = [0u8; RECORD_BYTES];
+        must(encode_record(&allocator.record(), &mut bytes));
+        for index in 0..RECORD_BYTES {
+            for bit in 0..8 {
+                let mut changed = bytes;
+                changed[index] ^= 1 << bit;
+                assert!(decode_record(&changed).is_err(), "accepted allocator flip at {index}:{bit}");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_rejects_used_count_mismatch() {
+        let allocator = CowAllocator::<128>::new();
+        let record = AllocatorRecord { used: 1, ..allocator.record() };
+        let mut restored = CowAllocator::<128>::new();
+        assert_eq!(restored.restore_record(record), Err(AllocError::InvalidRecord));
+    }
+
+    #[test]
+    fn restore_rejects_bits_beyond_capacity() {
+        let allocator = CowAllocator::<128>::new();
+        let mut bitmap = [0u64; 4];
+        bitmap[3] = 1;
+        let record = AllocatorRecord { used: 1, bitmap, ..allocator.record() };
+        let mut restored = CowAllocator::<128>::new();
+        assert_eq!(restored.restore_record(record), Err(AllocError::InvalidRecord));
+    }
+
+    #[test]
+    fn invalid_record_slot_is_rejected() {
+        let allocator = CowAllocator::<8>::new();
+        let mut bytes = [0u8; RECORD_BYTES];
+        must(encode_record(&allocator.record(), &mut bytes));
+        bytes[12] = 2;
+        let checksum = crate::crc32c(&bytes[..RECORD_CHECKSUM_OFFSET]);
+        bytes[RECORD_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(decode_record(&bytes), Err(RecordError::Slot));
+    }
+
+    #[test]
+    fn restored_record_supports_further_transactions() {
+        let mut allocator = CowAllocator::<16>::new();
+        let allocation = must(allocator.allocate(4));
+        let record = allocator.record();
+        let mut restored = CowAllocator::<16>::new();
+        must(restored.restore_record(record));
+        assert_eq!(restored.used(), 4);
+        must(restored.free(&[Allocation { slot: record.slot, generation: record.generation, ..allocation }]));
+        assert_eq!(restored.used(), 0);
     }
 }
