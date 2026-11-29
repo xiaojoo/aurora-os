@@ -413,4 +413,67 @@ mod tests {
         record[RECORD_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
         assert_eq!(Machine::decode(&record), Err(RecordError::Reserved));
     }
+
+    #[test]
+    fn thousand_modeled_interruptions_preserve_commit_guards() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for iteration in 0..1000u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let floor = 1 + iteration;
+            let active = if iteration & 1 == 0 { Slot::A } else { Slot::B };
+            let target = match active { Slot::A => Slot::B, Slot::B => Slot::A };
+            let mut machine = Machine::new(active, floor);
+            let candidate = Candidate {
+                version: floor + 1,
+                image_hash: [((seed >> 24) as u8) | 1; 32],
+                slot: target,
+            };
+            must(machine.apply(Event::Downloaded(candidate)));
+            let path = (seed >> 32) % 6;
+            if path == 0 {
+                must(machine.apply(Event::Abort));
+                assert_eq!(machine.stage(), Stage::Aborted);
+                assert_eq!(machine.active_slot(), active);
+                assert_eq!(machine.rollback_floor(), floor);
+                assert_eq!(machine.candidate(), None);
+                continue;
+            }
+            if path == 5 {
+                assert_eq!(machine.apply(Event::Staged), Err(UpdateError::InvalidStage));
+            }
+            must(machine.apply(Event::Verified));
+            if path == 1 {
+                must(machine.apply(Event::Abort));
+                assert_eq!(machine.stage(), Stage::Aborted);
+                assert_eq!(machine.active_slot(), active);
+                assert_eq!(machine.rollback_floor(), floor);
+                assert_eq!(machine.candidate(), None);
+                continue;
+            }
+            must(machine.apply(Event::Staged));
+            if path == 2 {
+                must(machine.apply(Event::Abort));
+                assert_eq!(machine.stage(), Stage::Aborted);
+                assert_eq!(machine.active_slot(), active);
+                assert_eq!(machine.rollback_floor(), floor);
+                assert_eq!(machine.candidate(), None);
+                continue;
+            }
+            must(machine.apply(Event::Reboot));
+            assert_eq!(machine.apply(Event::Reboot), Err(UpdateError::InvalidStage));
+            if path == 3 {
+                must(machine.apply(Event::Unhealthy));
+                assert_eq!(machine.stage(), Stage::RolledBack);
+                assert_eq!(machine.active_slot(), active);
+                assert_eq!(machine.rollback_floor(), floor);
+                assert_eq!(machine.candidate(), None);
+            } else {
+                must(machine.apply(Event::Healthy));
+                assert_eq!(machine.stage(), Stage::Committed);
+                assert_eq!(machine.active_slot(), target);
+                assert_eq!(machine.rollback_floor(), floor + 1);
+                assert_eq!(machine.candidate(), Some(candidate));
+            }
+        }
+    }
 }

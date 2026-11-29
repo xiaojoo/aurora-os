@@ -891,6 +891,143 @@ mod tests {
 
     impl DataStore for MemStore {}
 
+    struct PowerCutStore {
+        visible: RefCell<[u8; SLOT_BYTES * 6]>,
+        persisted: RefCell<[u8; SLOT_BYTES * 6]>,
+        operations: Cell<usize>,
+        cut_after: Cell<Option<usize>>,
+    }
+
+    impl PowerCutStore {
+        fn new() -> Self {
+            Self {
+                visible: RefCell::new([0u8; SLOT_BYTES * 6]),
+                persisted: RefCell::new([0u8; SLOT_BYTES * 6]),
+                operations: Cell::new(0),
+                cut_after: Cell::new(None),
+            }
+        }
+
+        fn operation(&self) -> Result<(), &'static str> {
+            let operation = self.operations.get() + 1;
+            self.operations.set(operation);
+            if self.cut_after.get() == Some(operation) { Err("power cut") } else { Ok(()) }
+        }
+
+        fn write_visible(&self, lba: u64, bytes: &[u8]) -> Result<(), &'static str> {
+            let start = usize::try_from(lba).ok().and_then(|lba| lba.checked_mul(SLOT_BYTES))
+                .ok_or("lba")?;
+            let end = start.checked_add(bytes.len()).ok_or("lba")?;
+            self.visible.borrow_mut().get_mut(start..end).ok_or("lba")?.copy_from_slice(bytes);
+            self.operation()
+        }
+
+        fn read_persisted(&self, lba: u64, bytes: &mut [u8]) -> Result<(), &'static str> {
+            let start = usize::try_from(lba).ok().and_then(|lba| lba.checked_mul(SLOT_BYTES))
+                .ok_or("lba")?;
+            let end = start.checked_add(bytes.len()).ok_or("lba")?;
+            let persisted = self.persisted.borrow();
+            let source = persisted.get(start..end).ok_or("lba")?;
+            bytes.copy_from_slice(source);
+            Ok(())
+        }
+    }
+
+    impl BlockData for PowerCutStore {
+        type Error = &'static str;
+
+        fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            if lba < 4 { return Err("data lba"); }
+            self.read_persisted(lba, bytes)
+        }
+
+        fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+            if lba < 4 { return Err("data lba"); }
+            self.write_visible(lba, bytes)
+        }
+    }
+
+    impl Store for PowerCutStore {
+        fn read_slot(&self, slot: Slot) -> Result<[u8; SLOT_BYTES], Self::Error> {
+            let mut bytes = [0u8; SLOT_BYTES];
+            self.read_persisted(match slot { Slot::A => 0, Slot::B => 1 }, &mut bytes)?;
+            Ok(bytes)
+        }
+
+        fn write_slot(&self, slot: Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error> {
+            self.write_visible(match slot { Slot::A => 0, Slot::B => 1 }, bytes)
+        }
+
+        fn flush(&self) -> Result<(), Self::Error> {
+            self.persisted.borrow_mut().copy_from_slice(&*self.visible.borrow());
+            self.operation()
+        }
+    }
+
+    impl RecordStore for PowerCutStore {
+        fn read_record_slot(&self, slot: Slot) -> Result<[u8; SLOT_BYTES], Self::Error> {
+            let mut bytes = [0u8; SLOT_BYTES];
+            self.read_persisted(match slot { Slot::A => 2, Slot::B => 3 }, &mut bytes)?;
+            Ok(bytes)
+        }
+
+        fn write_record_slot(&self, slot: Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error> {
+            self.write_visible(match slot { Slot::A => 2, Slot::B => 3 }, bytes)
+        }
+    }
+
+    impl DataStore for PowerCutStore {}
+
+    fn seed_power_cut(store: &PowerCutStore) -> TransactionSelection {
+        let root = Superblock { root_generation: 7, ..sample() };
+        let record = allocator_record(Slot::A, 7, 3);
+        let root_bytes = encoded(&root);
+        let mut record_bytes = [0u8; SLOT_BYTES];
+        alloc::encode_record_sector(&record, &mut record_bytes).unwrap();
+        for (lba, bytes) in [(0, &root_bytes[..]), (2, &record_bytes[..])] {
+            let start = lba * SLOT_BYTES;
+            store.visible.borrow_mut()[start..start + SLOT_BYTES].copy_from_slice(bytes);
+            store.persisted.borrow_mut()[start..start + SLOT_BYTES].copy_from_slice(bytes);
+        }
+        store.operations.set(0);
+        TransactionSelection {
+            root: Selection { slot: Slot::A, superblock: root, reason: SelectionReason::Latest },
+            allocator_slot: Slot::A,
+            allocator: record,
+        }
+    }
+
+    #[test]
+    fn hundred_thousand_modeled_power_cuts_leave_a_paired_root() {
+        let store = PowerCutStore::new();
+        let (next, record) = next_pair();
+        for iteration in 0..100_000usize {
+            let current = seed_power_cut(&store);
+            store.cut_after.set(Some(iteration % 4 + 1));
+            assert!(publish_transaction(&store, &current, &next, &record).is_err());
+            let recovered = must(read_transaction(&store));
+            assert!(matches!(recovered.root.slot, Slot::A | Slot::B));
+            if recovered.root.slot == Slot::A {
+                assert_eq!(recovered.root.superblock.generation, 7);
+                assert_eq!(recovered.allocator.generation, 7);
+            } else {
+                assert_eq!(recovered.root.superblock.generation, 8);
+                assert_eq!(recovered.allocator.generation, 8);
+            }
+        }
+    }
+
+    #[test]
+    fn power_cut_control_rejects_unpaired_metadata() {
+        let store = PowerCutStore::new();
+        seed_power_cut(&store);
+        store.persisted.borrow_mut()[0] = 0;
+        store.persisted.borrow_mut()[SLOT_BYTES * 2] = 0;
+        let root = encoded(&Superblock { generation: 8, root_generation: 8, ..sample() });
+        store.persisted.borrow_mut()[SLOT_BYTES..SLOT_BYTES * 2].copy_from_slice(&root);
+        assert_eq!(read_transaction(&store), Err(StoreError::Format(FormatError::AllocatorMismatch)));
+    }
+
     #[test]
     fn publish_root_uses_inactive_slot_and_flushes() {
         let store = MemStore::new();
