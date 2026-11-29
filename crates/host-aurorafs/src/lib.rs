@@ -532,6 +532,92 @@ pub fn read_replicated_data_object<S: DataStore>(
     Ok((primary, replica))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrubResult {
+    Clean,
+    PrimaryRepaired,
+    ReplicaRepaired,
+}
+
+pub fn scrub_replicated_data_object<S: DataStore>(
+    store: &S,
+    root_lba: u64,
+    generation: u64,
+    primary_payload: &mut [u8],
+    replica_payload: &mut [u8],
+) -> Result<ScrubResult, StoreError<S::Error>> {
+    let mut primary_bytes = [0u8; SLOT_BYTES];
+    store.read_data(root_lba, &mut primary_bytes).map_err(StoreError::Io)?;
+    let primary = data::decode_header(&primary_bytes)
+        .map_err(|_| StoreError::Format(FormatError::DataObject(DataError::PrimaryHeader)))?;
+    if primary.version != data::VERSION_REPLICATED
+        || primary.replica_lba == 0 || primary.replica_lba == root_lba
+    {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::ReplicaMismatch)));
+    }
+    if primary.generation != generation {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::Generation)));
+    }
+    let expected_len = usize::try_from(primary.payload_sectors)
+        .ok()
+        .and_then(|sectors| sectors.checked_mul(SLOT_BYTES))
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::Length)))?;
+    if primary_payload.len() != expected_len || replica_payload.len() != expected_len {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::Length)));
+    }
+    let primary_payload_lba = root_lba.checked_add(1)
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
+    let replica_payload_lba = primary.replica_lba.checked_add(1)
+        .ok_or(StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
+    store.read_data(primary_payload_lba, primary_payload).map_err(StoreError::Io)?;
+    let primary_ok = data::verify_payload(primary, primary_payload).is_ok();
+    let mut replica_bytes = [0u8; SLOT_BYTES];
+    store.read_data(primary.replica_lba, &mut replica_bytes).map_err(StoreError::Io)?;
+    let replica = match data::decode_header(&replica_bytes) {
+        Ok(replica) => replica,
+        Err(_) => {
+            if !primary_ok {
+                return Err(StoreError::Format(FormatError::DataObject(DataError::PrimaryPayload)));
+            }
+            let repaired = data::encode_replicated_header(
+                primary.generation, primary.payload_bytes, primary_payload, root_lba,
+            ).map_err(|error| StoreError::Format(FormatError::DataObject(error)))?;
+            store.write_data(primary.replica_lba, &repaired).map_err(StoreError::Io)?;
+            store.write_data(replica_payload_lba, primary_payload).map_err(StoreError::Io)?;
+            store.flush().map_err(StoreError::Io)?;
+            replica_payload.copy_from_slice(primary_payload);
+            return Ok(ScrubResult::ReplicaRepaired);
+        }
+    };
+    if replica.version != data::VERSION_REPLICATED
+        || replica.replica_lba != root_lba
+        || primary.generation != replica.generation
+        || primary.payload_bytes != replica.payload_bytes
+        || primary.payload_sectors != replica.payload_sectors
+        || primary.payload_crc32c != replica.payload_crc32c
+    {
+        return Err(StoreError::Format(FormatError::DataObject(DataError::ReplicaMismatch)));
+    }
+    store.read_data(replica_payload_lba, replica_payload).map_err(StoreError::Io)?;
+    let replica_ok = data::verify_payload(replica, replica_payload).is_ok();
+    match (primary_ok, replica_ok) {
+        (true, true) => Ok(ScrubResult::Clean),
+        (true, false) => {
+            store.write_data(replica_payload_lba, primary_payload).map_err(StoreError::Io)?;
+            store.flush().map_err(StoreError::Io)?;
+            replica_payload.copy_from_slice(primary_payload);
+            Ok(ScrubResult::ReplicaRepaired)
+        }
+        (false, true) => {
+            store.write_data(primary_payload_lba, replica_payload).map_err(StoreError::Io)?;
+            store.flush().map_err(StoreError::Io)?;
+            primary_payload.copy_from_slice(replica_payload);
+            Ok(ScrubResult::PrimaryRepaired)
+        }
+        (false, false) => Err(StoreError::Format(FormatError::DataObject(DataError::BothPayload))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,6 +673,15 @@ mod tests {
         let mut payload = [0u8; 1024];
         payload[..600].fill(0x5a);
         payload
+    }
+
+    fn replica_fixture(store: &MemStore) -> (Superblock, AllocatorRecord, [u8; 1024]) {
+        let current = seed_pair(store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let payload = payload600();
+        must(publish_replicated_data_object_transaction(store, &current, 4, 7, 600, &payload, &next, &record));
+        (next, record, payload)
     }
 
     #[test]
@@ -1310,5 +1405,96 @@ mod tests {
         );
         assert_eq!(&store.events()[..5], &[4, 4, 4, 4, 3]);
         assert_eq!(must(read_transaction(&store)), current);
+    }
+
+    #[test]
+    fn scrub_reports_clean_without_writes() {
+        let store = MemStore::new();
+        replica_fixture(&store);
+        store.event_count.set(0);
+        let mut primary = [0u8; 1024];
+        let mut replica = [0u8; 1024];
+        assert_eq!(scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica), Ok(ScrubResult::Clean));
+        assert_eq!(store.event_count.get(), 0);
+    }
+
+    #[test]
+    fn scrub_repairs_primary_and_replica_payload_from_good_copy() {
+        for repair_primary in [true, false] {
+            let store = MemStore::new();
+            let (_, _, payload) = replica_fixture(&store);
+            let mut corrupted = payload;
+            corrupted[300] ^= 1;
+            must(store.write_data(if repair_primary { 5 } else { 8 }, &corrupted));
+            let mut primary = [0u8; 1024];
+            let mut replica = [0u8; 1024];
+            let expected = if repair_primary { ScrubResult::PrimaryRepaired } else { ScrubResult::ReplicaRepaired };
+            assert_eq!(scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica), Ok(expected));
+            assert_eq!(primary, payload);
+            assert_eq!(replica, payload);
+            assert!(read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok());
+        }
+    }
+
+    #[test]
+    fn scrub_rebuilds_replica_header_from_good_primary() {
+        let store = MemStore::new();
+        let (_, _, payload) = replica_fixture(&store);
+        let mut header = [0u8; SLOT_BYTES];
+        must(store.read_data(7, &mut header));
+        header[300] ^= 1;
+        must(store.write_data(7, &header));
+        let mut primary = [0u8; 1024];
+        let mut replica = [0u8; 1024];
+        assert_eq!(
+            scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Ok(ScrubResult::ReplicaRepaired)
+        );
+        assert_eq!(primary, payload);
+        assert_eq!(replica, payload);
+        assert!(read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok());
+    }
+
+    #[test]
+    fn scrub_refuses_primary_header_loss_and_double_payload_loss() {
+        let store = MemStore::new();
+        let (_, _, payload) = replica_fixture(&store);
+        let mut primary = [0u8; 1024];
+        let mut replica = [0u8; 1024];
+        let mut header = [0u8; SLOT_BYTES];
+        must(store.read_data(4, &mut header));
+        header[300] ^= 1;
+        must(store.write_data(4, &header));
+        assert_eq!(
+            scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Format(FormatError::DataObject(DataError::PrimaryHeader)))
+        );
+        let good_header = data::encode_replicated_header(8, 600, &payload, 7).unwrap();
+        must(store.write_data(4, &good_header));
+        let mut corrupted = payload;
+        corrupted[300] ^= 1;
+        must(store.write_data(5, &corrupted));
+        must(store.write_data(8, &corrupted));
+        assert_eq!(
+            scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Format(FormatError::DataObject(DataError::BothPayload)))
+        );
+    }
+
+    #[test]
+    fn scrub_repair_flush_failure_is_not_reported_as_repaired() {
+        let store = MemStore::new();
+        let (_, _, payload) = replica_fixture(&store);
+        let mut corrupted = payload;
+        corrupted[300] ^= 1;
+        must(store.write_data(8, &corrupted));
+        store.fail_flush_at.set(Some(store.flushes.get() + 1));
+        let mut primary = [0u8; 1024];
+        let mut replica = [0u8; 1024];
+        assert_eq!(
+            scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Io("flush failed"))
+        );
+        assert_eq!(store.flushes.get(), 4);
     }
 }

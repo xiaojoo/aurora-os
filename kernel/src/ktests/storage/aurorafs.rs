@@ -521,6 +521,120 @@ fn t_aurorafs_replica() -> bool {
     ok
 }
 
+fn t_aurorafs_scrub() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-scrub: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-scrub: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-scrub: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-scrub: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let mut payload = [0u8; SECTOR_BYTES * 2];
+    payload[..600].fill(0x5a);
+    if aurorafs::publish_replicated_data_object_transaction(
+        &store, &current, 4, 7, 600, &payload, &next, &record,
+    ).is_err() {
+        crate::log_fatal!("aurorafs-scrub: 发布失败");
+        return false;
+    }
+    let mut primary = [0u8; SECTOR_BYTES * 2];
+    let mut replica = [0u8; SECTOR_BYTES * 2];
+    let clean_flushes = disk.flushes.get();
+    let clean_ok = matches!(
+        aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+        Ok(host_aurorafs::ScrubResult::Clean)
+    ) && disk.flushes.get() == clean_flushes;
+
+    let mut sector = [0u8; SECTOR_BYTES];
+    let before = disk.flushes.get();
+    let primary_ok = if disk.read_sectors(5, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(5, &sector).is_ok()
+            && matches!(
+                aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Ok(host_aurorafs::ScrubResult::PrimaryRepaired)
+            )
+            && disk.flushes.get() == before + 1
+            && aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok()
+    } else {
+        false
+    };
+    let before = disk.flushes.get();
+    let replica_ok = if disk.read_sectors(8, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(8, &sector).is_ok()
+            && matches!(
+                aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Ok(host_aurorafs::ScrubResult::ReplicaRepaired)
+            )
+            && disk.flushes.get() == before + 1
+            && aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok()
+    } else {
+        false
+    };
+    let before = disk.flushes.get();
+    let header_ok = if disk.read_sectors(7, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(7, &sector).is_ok()
+            && matches!(
+                aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Ok(host_aurorafs::ScrubResult::ReplicaRepaired)
+            )
+            && disk.flushes.get() == before + 1
+            && aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok()
+    } else {
+        false
+    };
+
+    let mut corrupted = payload;
+    corrupted[300] ^= 1;
+    let double_ok = disk.write_sectors(5, &corrupted[..SECTOR_BYTES]).is_ok()
+        && disk.write_sectors(8, &corrupted[..SECTOR_BYTES]).is_ok()
+        && matches!(
+            aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::BothPayload)))
+        );
+    let primary_header_ok = if disk.read_sectors(4, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(4, &sector).is_ok()
+            && matches!(
+                aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::PrimaryHeader)))
+            )
+    } else {
+        false
+    };
+    let ok = clean_ok && primary_ok && replica_ok && header_ok && double_ok && primary_header_ok;
+    crate::log_info!(
+        "aurorafs-scrub: clean={} 主修复={} 副本修复={} 副本头修复={} 双坏拒绝={} 主头拒绝={} ⇒ {}",
+        clean_ok, primary_ok, replica_ok, header_ok, double_ok, primary_header_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-scrub: 判据不成立");
+    }
+    ok
+}
+
 fn t_aurorafs_store() -> bool {
     let disk = TestDisk::new();
     let older = Superblock {
@@ -568,11 +682,12 @@ fn t_aurorafs_store() -> bool {
     let object_ok = t_aurorafs_data_object();
     let writeback_ok = t_aurorafs_writeback();
     let replica_ok = t_aurorafs_replica();
+    let scrub_ok = t_aurorafs_scrub();
     let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok
-        && transaction_ok && data_ok && object_ok && writeback_ok && replica_ok;
+        && transaction_ok && data_ok && object_ok && writeback_ok && replica_ok && scrub_ok;
     crate::log_info!(
-        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} ⇒ {}",
-        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, ok
+        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} scrub={} ⇒ {}",
+        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, scrub_ok, ok
     );
     if !ok {
         crate::log_fatal!("aurorafs-store: 判据不成立");

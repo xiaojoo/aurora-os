@@ -37,6 +37,7 @@ pub enum DataError {
     ReplicaHeader,
     PrimaryPayload,
     ReplicaPayload,
+    BothPayload,
 }
 
 fn put_u16(bytes: &mut [u8; SLOT_BYTES], offset: usize, value: u16) {

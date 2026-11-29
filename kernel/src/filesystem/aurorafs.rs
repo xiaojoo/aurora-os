@@ -208,5 +208,17 @@ pub fn read_replicated_data_object(
     )
 }
 
+pub fn scrub_replicated_data_object(
+    store: &BlockStore<'_>,
+    root_lba: u64,
+    generation: u64,
+    primary_payload: &mut [u8],
+    replica_payload: &mut [u8],
+) -> Result<host_aurorafs::ScrubResult, StoreError<BlockError>> {
+    host_aurorafs::scrub_replicated_data_object(
+        store, root_lba, generation, primary_payload, replica_payload,
+    )
+}
+
 const _: () = assert!(host_aurorafs::SLOT_BYTES == SECTOR_BYTES);
 const _: () = assert!(host_aurorafs::alloc::RECORD_BYTES <= SECTOR_BYTES);
