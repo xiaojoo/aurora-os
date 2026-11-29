@@ -26566,3 +26566,4 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 增 hypervisor/KVM signature/kvm_clock 报告，`KT_HYPERVISOR_DETECT` 在 `handles` 档 `run-393` PASS；损坏 signature 的 `fault-cpuid-corrupt-signature` 在 `run-394` 精确红。当前 QEMU 为 TCG signature、kvm=false，不作为 KVM 支持证据；MSR/时钟源切换仍未实现。
 - S8 ADR-284 增 5% 性能回归比较器：Decimal 阈值、高低方向、恰好 5% 通过、缺失/非有限/零基线失败关闭，8 个 Python 测试通过；新增 `check-perf-compare`，`check 24/24`。尚未接真实指标生产者、历史基线或 200 次整链证据。
 - S9 ADR-285 增 SBOM→SPDX 2.3/CycloneDX 1.6 确定性转换器与 5 个测试，新增 `check-sbom-formats`，`check 25/25`；`SECURITY.md`、发布清单、LTS 政策以草案落库，明确私密渠道、审计、钥匙、三云长稳与 v1.0 未验证。
+- S9 标准 SBOM 产物 `sbom.spdx.json` / `sbom.cdx.json` 已生成；门禁新增逐字节新鲜度对账，追加空格变异精确红、还原绿。转换器与产物仍不代表签名或发布完成。

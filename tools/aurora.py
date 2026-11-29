@@ -8814,12 +8814,29 @@ def check_perf_compare() -> list[str]:
 
 
 def check_sbom_formats() -> list[str]:
+    import tempfile
+
     proc = subprocess.run([sys.executable, str(ROOT / "tools" / "test_sbom_convert.py")],
                           cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if proc.returncode != 0:
         return [proc.stdout.strip() or "SBOM 标准格式转换自测非零退出"]
-    return []
+    bad: list[str] = []
+    with tempfile.TemporaryDirectory() as directory:
+        for output_format, name in (("spdx", "sbom.spdx.json"), ("cyclonedx", "sbom.cdx.json")):
+            generated = Path(directory) / name
+            run = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "sbom_convert.py"), str(SBOM_PATH),
+                 "--format", output_format, "--output", str(generated)],
+                cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            target = SBOM_PATH.parent / name
+            if run.returncode != 0:
+                bad.append(f"{name} 生成失败：{run.stdout.strip()}")
+            elif not target.is_file() or generated.read_bytes() != target.read_bytes():
+                bad.append(f"{name} 与当前 sbom.json 不一致（重新生成并提交）")
+    return bad
 
 
 def do_check(elf: Path | None) -> int:

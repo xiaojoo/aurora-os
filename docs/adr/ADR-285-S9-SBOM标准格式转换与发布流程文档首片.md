@@ -26,3 +26,4 @@
 - `tools/sbom_convert.py` 的 5 个测试通过：SPDX/CycloneDX 形状、确定性、空许可证、缺字段、未知格式与 CLI。
 - `check-sbom-formats` 已接入，`check` **25/25**；宿主六包 **368/368**。
 - `SECURITY.md`、发布清单与 LTS 政策均为明确标注的草案；私密渠道、审计、签名钥匙、三云长稳与 v1.0 发布仍未验证。
+- 已生成并提交 `docs/release/sbom.spdx.json` 与 `sbom.cdx.json`；`check-sbom-formats` 现同时验证转换器测试与两份产物逐字节新鲜度。追加空格的变异被门禁精确检出，还原后绿。
