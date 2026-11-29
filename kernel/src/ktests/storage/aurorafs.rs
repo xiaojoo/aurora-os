@@ -4,10 +4,10 @@ use crate::filesystem::aurorafs::{self, BlockStore};
 use crate::filesystem::vfs::{Block, BlockError, DiskKey, SECTOR_BYTES};
 use crate::ktest;
 use host_aurorafs::alloc::{self, AllocatorRecord, CowAllocator};
-use host_aurorafs::{encode_slot, SelectionReason, Slot, StoreError, Superblock};
+use host_aurorafs::{encode_slot, DataStore, SelectionReason, Slot, StoreError, Superblock};
 
 struct TestDisk {
-    bytes: RefCell<[u8; SECTOR_BYTES * 4]>,
+    bytes: RefCell<[u8; SECTOR_BYTES * 6]>,
     events: RefCell<[u8; 16]>,
     event_count: Cell<u32>,
     flushes: Cell<u32>,
@@ -17,7 +17,7 @@ struct TestDisk {
 impl TestDisk {
     fn new() -> Self {
         Self {
-            bytes: RefCell::new([0u8; SECTOR_BYTES * 4]),
+            bytes: RefCell::new([0u8; SECTOR_BYTES * 6]),
             events: RefCell::new([0u8; 16]),
             event_count: Cell::new(0),
             flushes: Cell::new(0),
@@ -51,7 +51,11 @@ impl Block for TestDisk {
     }
 
     fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), BlockError> {
-        self.event(if lba < 2 { 1 } else { 2 });
+        self.event(match lba {
+            0 | 1 => 1,
+            2 | 3 => 2,
+            _ => 4,
+        });
         let start = lba as usize * SECTOR_BYTES;
         let end = start + src.len();
         let mut bytes = self.bytes.borrow_mut();
@@ -162,6 +166,83 @@ fn t_aurorafs_transaction() -> bool {
     ok
 }
 
+fn t_aurorafs_data_transaction() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-data: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-data: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-data: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-data: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let data = [0xa5; SECTOR_BYTES];
+    let published = match aurorafs::publish_data_transaction(&store, &current, 4, &data, &next, &record) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-data: 发布失败 {:?}", error);
+            return false;
+        }
+    };
+    let order_ok = disk.event_count.get() == 6
+        && disk.events.borrow()[..6] == [4, 3, 2, 3, 1, 3]
+        && disk.flushes.get() == 3;
+    let mut readback = [0u8; SECTOR_BYTES];
+    let readback_ok = disk.read_sectors(4, &mut readback).is_ok() && readback == data;
+    let selected = aurorafs::read_transaction(&store);
+    let selected_ok = matches!(selected, Ok(value) if value.root.slot == Slot::B && value.root.superblock.root_lba == 4);
+    let events_before_overlap = disk.event_count.get();
+    let overlap_ok = matches!(store.write_data(0, &data), Err(BlockError::Refused))
+        && disk.event_count.get() == events_before_overlap;
+
+    disk.fail_flush.set(true);
+    let mut restored = CowAllocator::<128>::new();
+    let next_record = if restored.restore_record(record).is_ok() {
+        restored.allocate(1).map(|_| restored.record())
+    } else {
+        Err(alloc::AllocError::InvalidRecord)
+    };
+    let failed_ok = match next_record {
+        Ok(next_record) => {
+            let next_root = Superblock { generation: 9, root_lba: 5, root_generation: 9, ..next };
+            matches!(
+                aurorafs::publish_data_transaction(&store, &published, 5, &[0x5a; SECTOR_BYTES], &next_root, &next_record),
+                Err(StoreError::Io(BlockError::NotSettled))
+            )
+        }
+        Err(_) => false,
+    };
+    let recovered = aurorafs::read_transaction(&store);
+    let fallback_ok = matches!(recovered, Ok(value) if value.root.slot == Slot::B && value.root.superblock.root_lba == 4);
+    let ok = order_ok && readback_ok && selected_ok && overlap_ok && failed_ok && fallback_ok;
+    crate::log_info!(
+        "aurorafs-data: 顺序={} 回读={} 选择={} 重叠拒绝={} 数据flush失败={} 回退={} ⇒ {}",
+        order_ok, readback_ok, selected_ok, overlap_ok, failed_ok, fallback_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-data: 判据不成立");
+    }
+    ok
+}
+
 fn t_aurorafs_store() -> bool {
     let disk = TestDisk::new();
     let older = Superblock {
@@ -205,10 +286,11 @@ fn t_aurorafs_store() -> bool {
     let failed = aurorafs::publish_root(&store, &current_after_publish, &Superblock { generation: 9, ..next });
     let failure_ok = matches!(failed, Err(StoreError::Io(BlockError::NotSettled)));
     let transaction_ok = t_aurorafs_transaction();
-    let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok && transaction_ok;
+    let data_ok = t_aurorafs_data_transaction();
+    let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok && transaction_ok && data_ok;
     crate::log_info!(
-        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} ⇒ {}",
-        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, ok
+        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} ⇒ {}",
+        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, ok
     );
     if !ok {
         crate::log_fatal!("aurorafs-store: 判据不成立");

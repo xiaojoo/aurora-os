@@ -43,6 +43,7 @@ pub enum FormatError {
     AllocatorMismatch,
     AllocatorGeneration,
     AllocatorSlot,
+    DataRootMismatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +182,10 @@ pub trait RecordStore: Store {
     fn write_record_slot(&self, slot: Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error>;
 }
 
+pub trait DataStore: RecordStore {
+    fn write_data(&self, lba: u64, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error>;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError<E> {
     Format(FormatError),
@@ -284,6 +289,39 @@ pub fn read_transaction<S: RecordStore>(
     })
 }
 
+fn transaction_target(
+    current: &TransactionSelection,
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<Slot, FormatError> {
+    if current.root.slot != current.allocator_slot
+        || current.allocator.slot != current.allocator_slot
+        || current.root.superblock.root_generation != current.allocator.generation
+    {
+        return Err(FormatError::AllocatorMismatch);
+    }
+    if next.generation <= current.root.superblock.generation {
+        return Err(FormatError::GenerationNotNewer);
+    }
+    if record.generation <= current.allocator.generation {
+        return Err(FormatError::AllocatorGeneration);
+    }
+    let target = match current.root.slot {
+        Slot::A => Slot::B,
+        Slot::B => Slot::A,
+    };
+    if record.slot != target {
+        return Err(FormatError::AllocatorSlot);
+    }
+    if !record_consistent(record) {
+        return Err(FormatError::AllocatorMismatch);
+    }
+    if next.root_generation != record.generation {
+        return Err(FormatError::AllocatorMismatch);
+    }
+    Ok(target)
+}
+
 /// 数据已由调用方写入并 flush；本函数只提交分配器 metadata 与 root。
 pub fn publish_transaction<S: RecordStore>(
     store: &S,
@@ -291,31 +329,7 @@ pub fn publish_transaction<S: RecordStore>(
     next: &Superblock,
     record: &AllocatorRecord,
 ) -> Result<TransactionSelection, StoreError<S::Error>> {
-    if current.root.slot != current.allocator_slot
-        || current.allocator.slot != current.allocator_slot
-        || current.root.superblock.root_generation != current.allocator.generation
-    {
-        return Err(StoreError::Format(FormatError::AllocatorMismatch));
-    }
-    if next.generation <= current.root.superblock.generation {
-        return Err(StoreError::Format(FormatError::GenerationNotNewer));
-    }
-    if record.generation <= current.allocator.generation {
-        return Err(StoreError::Format(FormatError::AllocatorGeneration));
-    }
-    let target = match current.root.slot {
-        Slot::A => Slot::B,
-        Slot::B => Slot::A,
-    };
-    if record.slot != target {
-        return Err(StoreError::Format(FormatError::AllocatorSlot));
-    }
-    if !record_consistent(record) {
-        return Err(StoreError::Format(FormatError::AllocatorMismatch));
-    }
-    if next.root_generation != record.generation {
-        return Err(StoreError::Format(FormatError::AllocatorMismatch));
-    }
+    let target = transaction_target(current, next, record).map_err(StoreError::Format)?;
     let mut bytes = [0u8; SLOT_BYTES];
     alloc::encode_record_sector(record, &mut bytes)
         .map_err(|error| StoreError::Format(FormatError::AllocatorRecord(error)))?;
@@ -323,6 +337,23 @@ pub fn publish_transaction<S: RecordStore>(
     store.flush().map_err(StoreError::Io)?;
     let root = publish_root(store, &current.root, next)?;
     Ok(TransactionSelection { root, allocator_slot: target, allocator: *record })
+}
+
+pub fn publish_data_transaction<S: DataStore>(
+    store: &S,
+    current: &TransactionSelection,
+    data_lba: u64,
+    data: &[u8; SLOT_BYTES],
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<TransactionSelection, StoreError<S::Error>> {
+    transaction_target(current, next, record).map_err(StoreError::Format)?;
+    if next.root_lba != data_lba {
+        return Err(StoreError::Format(FormatError::DataRootMismatch));
+    }
+    store.write_data(data_lba, data).map_err(StoreError::Io)?;
+    store.flush().map_err(StoreError::Io)?;
+    publish_transaction(store, current, next, record)
 }
 
 #[cfg(test)]
@@ -438,7 +469,7 @@ mod tests {
     }
 
     struct MemStore {
-        slots: RefCell<[u8; SLOT_BYTES * 4]>,
+        slots: RefCell<[u8; SLOT_BYTES * 5]>,
         events: RefCell<[u8; 16]>,
         event_count: Cell<usize>,
         flushes: Cell<usize>,
@@ -446,13 +477,14 @@ mod tests {
         flush_write_count: Cell<usize>,
         fail_write: Cell<bool>,
         fail_root_write: Cell<bool>,
+        fail_data_write: Cell<bool>,
         fail_flush_at: Cell<Option<usize>>,
     }
 
     impl MemStore {
         fn new() -> Self {
             Self {
-                slots: RefCell::new([0u8; SLOT_BYTES * 4]),
+                slots: RefCell::new([0u8; SLOT_BYTES * 5]),
                 events: RefCell::new([0u8; 16]),
                 event_count: Cell::new(0),
                 flushes: Cell::new(0),
@@ -460,6 +492,7 @@ mod tests {
                 flush_write_count: Cell::new(0),
                 fail_write: Cell::new(false),
                 fail_root_write: Cell::new(false),
+                fail_data_write: Cell::new(false),
                 fail_flush_at: Cell::new(None),
             }
         }
@@ -538,6 +571,21 @@ mod tests {
             }
             let range = self.record_range(slot);
             self.slots.borrow_mut()[range].copy_from_slice(bytes);
+            self.writes.set(self.writes.get() + 1);
+            Ok(())
+        }
+    }
+
+    impl DataStore for MemStore {
+        fn write_data(&self, lba: u64, bytes: &[u8; SLOT_BYTES]) -> Result<(), Self::Error> {
+            self.event(4);
+            if lba != 4 {
+                return Err("data lba");
+            }
+            if self.fail_data_write.get() {
+                return Err("data write failed");
+            }
+            self.slots.borrow_mut()[SLOT_BYTES * 4..SLOT_BYTES * 5].copy_from_slice(bytes);
             self.writes.set(self.writes.get() + 1);
             Ok(())
         }
@@ -742,6 +790,65 @@ mod tests {
         assert_eq!(
             publish_transaction(&store, &current, &Superblock { generation: 7, ..next }, &record),
             Err(StoreError::Format(FormatError::GenerationNotNewer))
+        );
+        assert_eq!(store.event_count.get(), 0);
+    }
+
+    #[test]
+    fn data_transaction_orders_data_flush_record_flush_root_flush() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let data = [0x5a; SLOT_BYTES];
+        let published = must(publish_data_transaction(&store, &current, 4, &data, &next, &record));
+        assert_eq!(&store.events()[..6], &[4, 3, 2, 3, 1, 3]);
+        assert_eq!(store.event_count.get(), 6);
+        assert_eq!(store.flushes.get(), 3);
+        assert_eq!(&store.slots.borrow()[SLOT_BYTES * 4..SLOT_BYTES * 5], &data);
+        assert_eq!(must(read_transaction(&store)), published);
+    }
+
+    #[test]
+    fn data_write_failure_prevents_all_flushes_and_metadata() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        store.fail_data_write.set(true);
+        assert_eq!(
+            publish_data_transaction(&store, &current, 4, &[0x5a; SLOT_BYTES], &next, &record),
+            Err(StoreError::Io("data write failed"))
+        );
+        assert_eq!(&store.events()[..1], &[4]);
+        assert_eq!(store.flushes.get(), 0);
+        assert_eq!(must(read_transaction(&store)), current);
+    }
+
+    #[test]
+    fn data_flush_failure_prevents_record_and_root_writes() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        store.fail_flush_at.set(Some(1));
+        assert_eq!(
+            publish_data_transaction(&store, &current, 4, &[0x5a; SLOT_BYTES], &next, &record),
+            Err(StoreError::Io("flush failed"))
+        );
+        assert_eq!(&store.events()[..2], &[4, 3]);
+        assert_eq!(store.flushes.get(), 1);
+        assert_eq!(must(read_transaction(&store)), current);
+    }
+
+    #[test]
+    fn data_transaction_rejects_root_not_bound_to_data_before_io() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        assert_eq!(
+            publish_data_transaction(&store, &current, 4, &[0x5a; SLOT_BYTES], &next, &record),
+            Err(StoreError::Format(FormatError::DataRootMismatch))
         );
         assert_eq!(store.event_count.get(), 0);
     }

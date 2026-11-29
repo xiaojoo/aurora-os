@@ -1,7 +1,7 @@
 //! ADR-280：AuroraFS 双 superblock 的块设备适配器。
 
 use host_aurorafs::alloc::AllocatorRecord;
-use host_aurorafs::{self, RecordStore, Selection, Slot, Store, StoreError, Superblock, TransactionSelection};
+use host_aurorafs::{self, DataStore, RecordStore, Selection, Slot, Store, StoreError, Superblock, TransactionSelection};
 use super::vfs::{Block, BlockError, SECTOR_BYTES};
 
 pub struct BlockStore<'a> {
@@ -82,6 +82,15 @@ impl RecordStore for BlockStore<'_> {
     }
 }
 
+impl DataStore for BlockStore<'_> {
+    fn write_data(&self, lba: u64, bytes: &[u8; host_aurorafs::SLOT_BYTES]) -> Result<(), Self::Error> {
+        if lba == self.slot_a || lba == self.slot_b || lba == self.record_a || lba == self.record_b {
+            return Err(BlockError::Refused);
+        }
+        self.disk.write_sectors(lba, bytes)
+    }
+}
+
 pub fn read_latest(store: &BlockStore<'_>) -> Result<Selection, StoreError<BlockError>> {
     host_aurorafs::read_latest(store)
 }
@@ -105,6 +114,17 @@ pub fn publish_transaction(
     record: &AllocatorRecord,
 ) -> Result<TransactionSelection, StoreError<BlockError>> {
     host_aurorafs::publish_transaction(store, current, next, record)
+}
+
+pub fn publish_data_transaction(
+    store: &BlockStore<'_>,
+    current: &TransactionSelection,
+    data_lba: u64,
+    data: &[u8; host_aurorafs::SLOT_BYTES],
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<TransactionSelection, StoreError<BlockError>> {
+    host_aurorafs::publish_data_transaction(store, current, data_lba, data, next, record)
 }
 
 const _: () = assert!(host_aurorafs::SLOT_BYTES == SECTOR_BYTES);
