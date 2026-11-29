@@ -635,6 +635,59 @@ fn t_aurorafs_scrub() -> bool {
     ok
 }
 
+fn t_aurorafs_snapshot() -> bool {
+    let mut allocator = CowAllocator::<128>::new();
+    let mut table = host_aurorafs::snapshot::SnapshotTable::<4>::new();
+    let mut capture_ok = true;
+    for id in 1..=4 {
+        if allocator.allocate(1).is_err() || table.capture(id, &allocator).is_err() {
+            capture_ok = false;
+            break;
+        }
+    }
+    let mut restore_ok = capture_ok;
+    if restore_ok {
+        for id in 1..=4 {
+            let mut restored = CowAllocator::<128>::new();
+            if table.restore(id, &mut restored).is_err()
+                || restored.generation() != id
+                || restored.used() != id as u32
+                || restored.record() != table.get(id).unwrap().record
+            {
+                restore_ok = false;
+                break;
+            }
+        }
+    }
+    let mut refs_ok = table.pin(2).is_ok()
+        && matches!(table.release(2), Err(host_aurorafs::snapshot::SnapshotError::Pinned))
+        && table.unpin(2).is_ok()
+        && table.restore(2, &mut allocator).is_ok()
+        && table.unpin(2).is_ok()
+        && matches!(table.restore(2, &mut allocator), Err(host_aurorafs::snapshot::SnapshotError::Unpinned))
+        && table.release(2).is_ok();
+    let mut duplicate_ok = matches!(table.capture(1, &allocator), Err(host_aurorafs::snapshot::SnapshotError::Duplicate));
+    let mut full_ok = true;
+    for id in 5..=5 {
+        if table.capture(id, &allocator).is_err() {
+            full_ok = false;
+            break;
+        }
+    }
+    duplicate_ok = duplicate_ok && full_ok
+        && matches!(table.capture(9, &allocator), Err(host_aurorafs::snapshot::SnapshotError::Full));
+    refs_ok = refs_ok && duplicate_ok;
+    let ok = capture_ok && restore_ok && refs_ok;
+    crate::log_info!(
+        "aurorafs-snapshot: 捕获={} 四代恢复={} 引用与容量={} ⇒ {}",
+        capture_ok, restore_ok, refs_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-snapshot: 判据不成立");
+    }
+    ok
+}
+
 fn t_aurorafs_store() -> bool {
     let disk = TestDisk::new();
     let older = Superblock {
@@ -683,11 +736,12 @@ fn t_aurorafs_store() -> bool {
     let writeback_ok = t_aurorafs_writeback();
     let replica_ok = t_aurorafs_replica();
     let scrub_ok = t_aurorafs_scrub();
+    let snapshot_ok = t_aurorafs_snapshot();
     let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok
-        && transaction_ok && data_ok && object_ok && writeback_ok && replica_ok && scrub_ok;
+        && transaction_ok && data_ok && object_ok && writeback_ok && replica_ok && scrub_ok && snapshot_ok;
     crate::log_info!(
-        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} scrub={} ⇒ {}",
-        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, scrub_ok, ok
+        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} scrub={} 快照={} ⇒ {}",
+        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, scrub_ok, snapshot_ok, ok
     );
     if !ok {
         crate::log_fatal!("aurorafs-store: 判据不成立");

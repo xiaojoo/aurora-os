@@ -2,6 +2,7 @@
 
 pub mod alloc;
 pub mod data;
+pub mod snapshot;
 pub mod update;
 pub mod writeback;
 
