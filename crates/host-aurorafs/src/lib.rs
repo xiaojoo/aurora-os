@@ -3,6 +3,7 @@
 pub mod alloc;
 pub mod data;
 pub mod update;
+pub mod writeback;
 
 use alloc::{AllocatorRecord, RecordError};
 use data::DataError;
@@ -47,6 +48,7 @@ pub enum FormatError {
     AllocatorSlot,
     DataRootMismatch,
     DataObject(DataError),
+    WritebackInvariant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,7 +362,7 @@ pub fn publish_data_transaction<S: DataStore>(
     publish_transaction(store, current, next, record)
 }
 
-pub fn publish_data_object_transaction<S: DataStore>(
+pub fn stage_data_object<S: DataStore>(
     store: &S,
     current: &TransactionSelection,
     data_lba: u64,
@@ -368,7 +370,7 @@ pub fn publish_data_object_transaction<S: DataStore>(
     payload: &[u8],
     next: &Superblock,
     record: &AllocatorRecord,
-) -> Result<TransactionSelection, StoreError<S::Error>> {
+) -> Result<writeback::StagedObject, StoreError<S::Error>> {
     transaction_target(current, next, record).map_err(StoreError::Format)?;
     if next.root_lba != data_lba || next.root_generation != record.generation {
         return Err(StoreError::Format(FormatError::DataRootMismatch));
@@ -379,8 +381,28 @@ pub fn publish_data_object_transaction<S: DataStore>(
         .ok_or(StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
     store.write_data(data_lba, &header).map_err(StoreError::Io)?;
     store.write_data(payload_lba, payload).map_err(StoreError::Io)?;
-    store.flush().map_err(StoreError::Io)?;
-    publish_transaction(store, current, next, record)
+    let staged_bytes = u64::try_from(payload.len())
+        .map_err(|_| StoreError::Format(FormatError::DataObject(DataError::TooLarge)))?;
+    Ok(writeback::StagedObject {
+        data_lba,
+        payload_bytes,
+        staged_bytes,
+        next: *next,
+        record: *record,
+    })
+}
+
+pub fn publish_data_object_transaction<S: DataStore>(
+    store: &S,
+    current: &TransactionSelection,
+    data_lba: u64,
+    payload_bytes: u32,
+    payload: &[u8],
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<TransactionSelection, StoreError<S::Error>> {
+    let staged = stage_data_object(store, current, data_lba, payload_bytes, payload, next, record)?;
+    writeback::commit_staged_object(store, current, &staged)
 }
 
 pub fn read_data_object<S: DataStore>(
@@ -414,6 +436,7 @@ pub fn read_data_object<S: DataStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::writeback::WritebackQueue;
     use core::cell::{Cell, RefCell};
 
     fn sample() -> Superblock {
@@ -530,7 +553,7 @@ mod tests {
     }
 
     struct MemStore {
-        slots: RefCell<[u8; SLOT_BYTES * 8]>,
+        slots: RefCell<[u8; SLOT_BYTES * 10]>,
         events: RefCell<[u8; 16]>,
         event_count: Cell<usize>,
         flushes: Cell<usize>,
@@ -545,7 +568,7 @@ mod tests {
     impl MemStore {
         fn new() -> Self {
             Self {
-                slots: RefCell::new([0u8; SLOT_BYTES * 8]),
+                slots: RefCell::new([0u8; SLOT_BYTES * 10]),
                 events: RefCell::new([0u8; 16]),
                 event_count: Cell::new(0),
                 flushes: Cell::new(0),
@@ -656,7 +679,7 @@ mod tests {
             let start = usize::try_from(lba).ok().and_then(|lba| lba.checked_mul(SLOT_BYTES))
                 .ok_or("data lba")?;
             let end = start.checked_add(bytes.len()).ok_or("data lba")?;
-            if end > SLOT_BYTES * 8 {
+            if end > SLOT_BYTES * 10 {
                 return Err("data lba");
             }
             if self.fail_data_write.get() {
@@ -974,5 +997,107 @@ mod tests {
             read_data_object(&store, 4, 8, &mut readback[..512]),
             Err(StoreError::Format(FormatError::DataObject(DataError::Length)))
         );
+    }
+
+    #[test]
+    fn staging_writes_object_without_flush_or_commit() {
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        store.event_count.set(0);
+        store.flushes.set(0);
+        let staged = must(stage_data_object(&store, &current, 4, 600, &payload600(), &next, &record));
+        assert_eq!(staged.staged_bytes, 1024);
+        assert_eq!(&store.events()[..2], &[4, 4]);
+        assert_eq!(store.flushes.get(), 0);
+        assert_eq!(must(read_transaction(&store)), current);
+    }
+
+    #[test]
+    fn writeback_queue_enforces_watermarks_and_capacity() {
+        assert_eq!(WritebackQueue::<2>::new(0, 1).err(), Some(writeback::QueueError::InvalidWatermarks));
+        assert_eq!(WritebackQueue::<2>::new(2, 1).err(), Some(writeback::QueueError::InvalidWatermarks));
+        let store = MemStore::new();
+        let current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let staged = must(stage_data_object(&store, &current, 4, 600, &payload600(), &next, &record));
+        let mut queue = WritebackQueue::<3>::new(1024, 1536).unwrap();
+        assert!(!queue.writeback_needed());
+        must(queue.enqueue(staged));
+        assert!(queue.writeback_needed());
+        assert!(!queue.backpressured());
+        assert_eq!(queue.enqueue(staged), Err(writeback::QueueError::Backpressure));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.dirty_bytes(), 1024);
+        let mut full = WritebackQueue::<1>::new(1, 1024).unwrap();
+        must(full.enqueue(staged));
+        assert!(full.backpressured());
+        assert_eq!(full.enqueue(staged), Err(writeback::QueueError::Full));
+    }
+
+    #[test]
+    fn writeback_pump_commits_fifo_and_reduces_dirty_bytes() {
+        let store = MemStore::new();
+        let mut current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let staged = must(stage_data_object(&store, &current, 4, 600, &payload600(), &next, &record));
+        let mut queue = WritebackQueue::<2>::new(1024, 2048).unwrap();
+        must(queue.enqueue(staged));
+        let committed = must(queue.pump(&store, &mut current)).unwrap();
+        assert_eq!(committed.root.slot, Slot::B);
+        assert_eq!(current, committed);
+        assert!(queue.is_empty());
+        assert_eq!(queue.dirty_bytes(), 0);
+        assert_eq!(must(queue.pump(&store, &mut current)), None);
+    }
+
+    #[test]
+    fn writeback_pump_failure_retains_front_for_retry() {
+        let store = MemStore::new();
+        let mut current = seed_pair(&store);
+        let (next, record) = next_pair();
+        let next = Superblock { root_lba: 4, ..next };
+        let staged = must(stage_data_object(&store, &current, 4, 600, &payload600(), &next, &record));
+        let mut queue = WritebackQueue::<2>::new(1024, 2048).unwrap();
+        must(queue.enqueue(staged));
+        store.fail_flush_at.set(Some(1));
+        assert_eq!(queue.pump(&store, &mut current), Err(StoreError::Io("flush failed")));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.dirty_bytes(), 1024);
+        assert_eq!(must(read_transaction(&store)), current);
+        store.fail_flush_at.set(None);
+        assert!(queue.pump(&store, &mut current).is_ok());
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn writeback_queue_commits_a_two_object_chain_in_order() {
+        let store = MemStore::new();
+        let mut current = seed_pair(&store);
+        let (next_b, record_b) = next_pair();
+        let next_b = Superblock { root_lba: 4, ..next_b };
+        let first = must(stage_data_object(&store, &current, 4, 600, &payload600(), &next_b, &record_b));
+        let middle = TransactionSelection {
+            root: Selection { slot: Slot::B, superblock: next_b, reason: SelectionReason::Latest },
+            allocator_slot: Slot::B,
+            allocator: record_b,
+        };
+        let next_a = Superblock { generation: 9, root_lba: 7, root_generation: 9, ..sample() };
+        let record_a = allocator_record(Slot::A, 9, 6);
+        let second = must(stage_data_object(&store, &middle, 7, 600, &payload600(), &next_a, &record_a));
+        let mut queue = WritebackQueue::<2>::new(1024, 2048).unwrap();
+        must(queue.enqueue(first));
+        must(queue.enqueue(second));
+        assert_eq!(queue.dirty_bytes(), 2048);
+        assert!(queue.pump(&store, &mut current).is_ok());
+        assert_eq!(current.root.slot, Slot::B);
+        assert_eq!(queue.dirty_bytes(), 1024);
+        assert!(queue.pump(&store, &mut current).is_ok());
+        assert_eq!(current.root.slot, Slot::A);
+        assert_eq!(current.root.superblock.root_lba, 7);
+        assert!(queue.is_empty());
     }
 }

@@ -146,6 +146,18 @@ pub fn publish_data_transaction(
     host_aurorafs::publish_data_transaction(store, current, data_lba, data, next, record)
 }
 
+pub fn stage_data_object(
+    store: &BlockStore<'_>,
+    current: &TransactionSelection,
+    data_lba: u64,
+    payload_bytes: u32,
+    payload: &[u8],
+    next: &Superblock,
+    record: &AllocatorRecord,
+) -> Result<host_aurorafs::writeback::StagedObject, StoreError<BlockError>> {
+    host_aurorafs::stage_data_object(store, current, data_lba, payload_bytes, payload, next, record)
+}
+
 pub fn publish_data_object_transaction(
     store: &BlockStore<'_>,
     current: &TransactionSelection,

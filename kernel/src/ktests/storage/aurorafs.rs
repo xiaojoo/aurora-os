@@ -341,6 +341,101 @@ fn t_aurorafs_data_object() -> bool {
     ok
 }
 
+fn t_aurorafs_writeback() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-writeback: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-writeback: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let mut current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-writeback: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-writeback: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let mut payload = [0u8; SECTOR_BYTES * 2];
+    payload[..600].fill(0x5a);
+    let staged = match aurorafs::stage_data_object(&store, &current, 4, 600, &payload, &next, &record) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-writeback: 暂存失败 {:?}", error);
+            return false;
+        }
+    };
+    let stage_ok = disk.flushes.get() == 0
+        && disk.event_count.get() == 2
+        && disk.events.borrow()[..2] == [4, 4]
+        && matches!(aurorafs::read_transaction(&store), Ok(value) if value == current);
+    let mut queue = match host_aurorafs::writeback::WritebackQueue::<2>::new(1024, 2048) {
+        Ok(value) => value,
+        Err(_) => {
+            crate::log_fatal!("aurorafs-writeback: 水位无效");
+            return false;
+        }
+    };
+    let enqueue_ok = queue.enqueue(staged).is_ok() && queue.writeback_needed() && !queue.backpressured();
+    let pump_result = queue.pump(&store, &mut current);
+    let pump_ok = matches!(pump_result, Ok(Some(value)) if value.root.slot == Slot::B)
+        && disk.flushes.get() == 3
+        && queue.is_empty()
+        && queue.dirty_bytes() == 0;
+
+    let mut restored = CowAllocator::<128>::new();
+    let next_record = if restored.restore_record(record).is_ok() {
+        restored.allocate(1).map(|_| restored.record())
+    } else {
+        Err(alloc::AllocError::InvalidRecord)
+    };
+    let retry_ok = match next_record {
+        Ok(next_record) => {
+            let next_root = Superblock { generation: 9, root_lba: 7, root_generation: 9, ..next };
+            match aurorafs::stage_data_object(&store, &current, 7, 600, &payload, &next_root, &next_record) {
+                Ok(staged) => {
+                    if queue.enqueue(staged).is_err() {
+                        false
+                    } else {
+                        disk.fail_flush.set(true);
+                        let failed = queue.pump(&store, &mut current);
+                        let retained = matches!(failed, Err(StoreError::Io(BlockError::NotSettled)))
+                            && queue.len() == 1
+                            && queue.dirty_bytes() == 1024
+                            && matches!(aurorafs::read_transaction(&store), Ok(value) if value == current);
+                        disk.fail_flush.set(false);
+                        retained && queue.pump(&store, &mut current).is_ok() && queue.is_empty()
+                    }
+                }
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    };
+    let ok = stage_ok && enqueue_ok && pump_ok && retry_ok;
+    crate::log_info!(
+        "aurorafs-writeback: 暂存={} 入队={} pump={} 失败重试={} ⇒ {}",
+        stage_ok, enqueue_ok, pump_ok, retry_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-writeback: 判据不成立");
+    }
+    ok
+}
+
 fn t_aurorafs_store() -> bool {
     let disk = TestDisk::new();
     let older = Superblock {
@@ -386,11 +481,12 @@ fn t_aurorafs_store() -> bool {
     let transaction_ok = t_aurorafs_transaction();
     let data_ok = t_aurorafs_data_transaction();
     let object_ok = t_aurorafs_data_object();
+    let writeback_ok = t_aurorafs_writeback();
     let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok
-        && transaction_ok && data_ok && object_ok;
+        && transaction_ok && data_ok && object_ok && writeback_ok;
     crate::log_info!(
-        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} ⇒ {}",
-        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, ok
+        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} ⇒ {}",
+        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, ok
     );
     if !ok {
         crate::log_fatal!("aurorafs-store: 判据不成立");
