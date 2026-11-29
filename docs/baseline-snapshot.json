@@ -1,7 +1,7 @@
 {
   "checks": {
-    "count": 22,
-    "names_sha256": "ca1b0b43660c152af6e8349d6bbb1a692a01c169add13f33600b9f1f6fa870a0"
+    "count": 23,
+    "names_sha256": "3a9a89da9b2fd32fcb4dce3d309956e803a819ad5d228785af7bb00590a24f73"
   },
   "doc_scope": [
     "docs/BASELINE.md"
@@ -19,18 +19,19 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-11-29T07:21:29.758489+00:00",
+  "generated_at": "2026-11-29T11:12:55.436228+00:00",
   "host_tests": {
     "by_crate": {
+      "host-aurorafs": 10,
       "host-fw": 70,
       "host-initramfs": 70,
       "host-svc": 60,
       "host-tcp": 132
     },
-    "count": 332,
+    "count": 342,
     "ignored": 0,
     "minimum": 300,
-    "names_sha256": "f04cdd89e2480467e4055e5af2c2e8c075b20a6a6a456470417eb4b49aee9130"
+    "names_sha256": "caea3ec3c78fa6e58385f2567bcf8e85606dfa1ce01b3754ef437ec02a473538"
   },
   "miri": {
     "nightly": "nightly",
@@ -38,16 +39,17 @@
       "host-initramfs",
       "host-tcp",
       "host-fw",
-      "host-svc"
+      "host-svc",
+      "host-aurorafs"
     ]
   },
   "schema_version": 1,
-  "source_commit": "8cd51792592b7e1cfaa7a3237052c9172a1caba7",
+  "source_commit": "ec028dda899547bd45c389b071f4229db069f227",
   "toolchain": {
     "cargo": "1.99.1"
   },
   "workspace": {
     "external_packages": 16,
-    "workspace_members": 16
+    "workspace_members": 17
   }
 }

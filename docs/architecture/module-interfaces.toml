@@ -715,7 +715,7 @@ public_api = [
   "driver::DriverCtx", "driver::DmaHandle", "driver::DriverError", "driver::IrqHandle",
   "driver::MmioHandle", "ahci::REG_CAP", "ahci::REG_GHC", "ahci::SECTOR", "ahci::boot_port",
   "ahci::fnv1a64", "ahci::init", "ahci::enumerate", "ahci::prepare_capture", "ahci::CaptureIo",
-  "ahci::is_capture_port", "ahci::read_bytes", "ahci::write_bytes", "ahci::read_modify_write", "ahci::AhciError",
+  "ahci::is_capture_port", "ahci::read_bytes", "ahci::write_bytes", "ahci::flush", "ahci::flush_stats", "ahci::read_modify_write", "ahci::AhciError",
   "ahci::AhciCancel", "ahci::AhciIoCompletion", "ahci::AhciAsyncStats",
   "ahci::async_alloc_lease", "ahci::async_copy_in", "ahci::async_copy_out", "ahci::async_submit",
   "ahci::async_reap", "ahci::async_cancel", "ahci::async_release", "ahci::async_stats",
@@ -1334,7 +1334,7 @@ known_scc = [
   "sched->sync" = 30
   "sched->time" = 28
   "storage->arch" = 36
-  "storage->driver" = 61
+  "storage->driver" = 62
   "storage->sched" = 4
   "storage->sync" = 13
   "network->security" = 2

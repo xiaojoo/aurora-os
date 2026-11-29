@@ -11,6 +11,7 @@ name = "aurora-kernel"
 version = "0.0.0"
 dependencies = [
  "aurora-capture",
+ "host-aurorafs",
  "host-fw",
  "host-initramfs",
  "host-tcp",
@@ -133,6 +134,10 @@ dependencies = [
  "r-efi",
  "rand_core",
 ]
+
+[[package]]
+name = "host-aurorafs"
+version = "0.1.0"
 
 [[package]]
 name = "host-fw"

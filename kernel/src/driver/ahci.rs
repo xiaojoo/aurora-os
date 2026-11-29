@@ -89,6 +89,7 @@ pub const SIG_SATA_DISK: u32 = 0x0000_0101;
 
 const ATA_READ_DMA_EXT: u8 = 0x25;
 const ATA_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 const ATA_STATUS_ERR: u8 = 1 << 0;
 const ATA_STATUS_DRQ: u8 = 1 << 3;
 // ATA 状态位里只有 ERR/BUSY 参与判定；本机 QEMU 空闲时报 0x50 = DRDY|DSC（0x04/0x40），
@@ -615,6 +616,8 @@ static PORT_RESETS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 static PORT_ISSUE_RESETS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 static QUARANTINES: AtomicU32 = AtomicU32::new(0);
 static CLEAN_ERRORS: AtomicU32 = AtomicU32::new(0);
+static FLUSH_CALLS: AtomicU32 = AtomicU32::new(0);
+static FLUSH_OK: AtomicU32 = AtomicU32::new(0);
 /// 0 = 没有；否则存的是"端口号 + 1"
 static DEAD_PORT: AtomicU32 = AtomicU32::new(0);
 /// 0 = 没查过；否则存的是"引导盘所在端口 + 1"（见 `boot_port`）
@@ -641,6 +644,10 @@ pub fn stats() -> Stats {
         quarantines: QUARANTINES.load(Ordering::Relaxed),
         clean_errors: CLEAN_ERRORS.load(Ordering::Relaxed),
     }
+}
+
+pub fn flush_stats() -> (u32, u32) {
+    (FLUSH_CALLS.load(Ordering::Relaxed), FLUSH_OK.load(Ordering::Relaxed))
 }
 
 /// 错误分类：只有"卡住类"才值得重置端口。
@@ -1852,7 +1859,22 @@ fn transfer_locked(
     write: bool,
     st: &mut AsyncIoState,
 ) -> Result<Xfer, AhciError> {
-    let mut r = transfer_inner(num, lba, count, write);
+    run_locked(num, lba, count, write, true, st)
+}
+
+fn flush_locked(num: u8, st: &mut AsyncIoState) -> Result<Xfer, AhciError> {
+    run_locked(num, 0, 0, false, false, st)
+}
+
+fn run_locked(
+    num: u8,
+    lba: u64,
+    count: u16,
+    write: bool,
+    data: bool,
+    st: &mut AsyncIoState,
+) -> Result<Xfer, AhciError> {
+    let mut r = command_inner(num, lba, count, write, data);
     // 发射被吞（写 `PxCI`=1 读回 0）时，这条命令**设备根本没收到**——不是"可能已经落盘的写
     // 失败了"，所以恢复之后重发一次是安全的。实测本机偶发就打在"刚起完口的第一条命令"上
     // （`IssueStuck(0)`），而它的下游是启动判定链："读不到" ⇒ 按最坏情况进安全模式。
@@ -1860,7 +1882,7 @@ fn transfer_locked(
     if matches!(r, Err(AhciError::IssueStuck(_))) {
         crate::log_warn!("ahci: 发射被吞 口{}（读回 0）⇒ 恢复后重发一次", num);
         recover_for_issue(num);
-        r = transfer_inner(num, lba, count, write);
+        r = command_inner(num, lba, count, write, data);
     }
     // 错误分三类处置：卡住 ⇒ 先隔离全局 DMA 所有权，再走 §8.2 的 `Resetting`；
     // 干净错误（设备正常完成但带 ERR/ABRT）⇒ 只计数；其余（参数、隔离、未认领）⇒ 什么都没发生。
@@ -1892,8 +1914,32 @@ struct Issued {
 
 /// 同步路径仍是一个入口：同一份构造/发射之后立刻调用同一份完成取证。
 fn transfer_inner(num: u8, lba: u64, count: u16, write: bool) -> Result<Xfer, AhciError> {
-    let issued = issue_transfer(num, lba, count, write)?;
+    command_inner(num, lba, count, write, true)
+}
+
+fn command_inner(num: u8, lba: u64, count: u16, write: bool, data: bool) -> Result<Xfer, AhciError> {
+    let issued = issue_command(num, lba, count, write, data)?;
     collect_transfer(num, &issued)
+}
+
+pub fn flush(num: u8) -> Result<(), AhciError> {
+    FLUSH_CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "fault-ahci-flush-timeout")]
+    {
+        let _ = num;
+        return Err(AhciError::CmdTimeout);
+    }
+    #[cfg(not(feature = "fault-ahci-flush-timeout"))]
+    {
+    let result = with_transfer_state(num, |st| {
+        sync_slot_ready(num, st)?;
+        flush_locked(num, st)
+    });
+    if result.is_ok() {
+        FLUSH_OK.fetch_add(1, Ordering::Relaxed);
+    }
+    result.map(|_| ())
+    }
 }
 
 #[cfg(feature = "fault-ahci-submit-ctx")]
@@ -1926,12 +1972,21 @@ impl From<IssueFailure> for AhciError {
 
 /// 同步路径只取原错误；异步路径还需要知道 PxCI 之后是否仍拥有 DMA。
 fn issue_transfer(num: u8, lba: u64, count: u16, write: bool) -> Result<Issued, AhciError> {
-    issue_transfer_phased(num, lba, count, write).map_err(AhciError::from)
+    issue_command(num, lba, count, write, true)
+}
+
+fn issue_command(num: u8, lba: u64, count: u16, write: bool, data: bool) -> Result<Issued, AhciError> {
+    issue_command_phased(num, lba, count, write, data).map_err(AhciError::from)
+}
+
+/// 异步提交只走数据命令；同步 flush 复用同一套构造与完成取证。
+fn issue_transfer_phased(num: u8, lba: u64, count: u16, write: bool) -> Result<Issued, IssueFailure> {
+    issue_command_phased(num, lba, count, write, true)
 }
 
 /// 只构造并发射；不等待、不读完成证据。异步 `submit` 与同步路径共用这一份。
-fn issue_transfer_phased(num: u8, lba: u64, count: u16, write: bool) -> Result<Issued, IssueFailure> {
-    if count == 0 || count > MAX_SECTORS {
+fn issue_command_phased(num: u8, lba: u64, count: u16, write: bool, data: bool) -> Result<Issued, IssueFailure> {
+    if (!data && count != 0) || (data && (count == 0 || count > MAX_SECTORS)) {
         return Err(IssueFailure::BeforeIssue(AhciError::TooBig(count)));
     }
     // 隔离之后一个寄存器都不再碰：这条判据靠"`resets` 计数不再增长"来验，
@@ -1941,11 +1996,11 @@ fn issue_transfer_phased(num: u8, lba: u64, count: u16, write: bool) -> Result<I
     }
     // 注入的是"计数被少编程"：命令里写 1 个扇区，而缓冲与回读都按 `count` 个准备。
     // PRD 长度跟着命令走，所以这注入的是**驱动自己的不一致**，不是设备行为。
-    let programmed = if INJECT_SHORT_WRITE && write { 1 } else { count };
+    let programmed = if !data { 0 } else if INJECT_SHORT_WRITE && write { 1 } else { count };
     let bytes = u32::from(count) * u32::try_from(SECTOR).expect("512 落在 u32 里");
     let prd_bytes = u32::from(programmed) * SECTOR as u32;
     let pa = ring_bus()?;
-    if !write {
+    if data && !write {
         // 读方向先填哨兵（"没搬"与"搬回一堆 0"要分得开）；写方向的缓冲已经是待写内容
         fill(OFF_DATA, 0xEE, bytes as usize)?;
     }
@@ -1956,7 +2011,7 @@ fn issue_transfer_phased(num: u8, lba: u64, count: u16, write: bool) -> Result<I
     wb(f, FIS_TYPE_H2D)?;
     wb(f + 1, 0x80)?; // C=1、端口 0、保留位 0
     let op = OP_OVERRIDE.load(Ordering::Relaxed);
-    wb(f + 2, if op != 0 { op as u8 } else if write { ATA_WRITE_DMA_EXT } else { ATA_READ_DMA_EXT })?;
+    wb(f + 2, if !data { ATA_FLUSH_CACHE_EXT } else if op != 0 { op as u8 } else if write { ATA_WRITE_DMA_EXT } else { ATA_READ_DMA_EXT })?;
     wb(f + 4, (lba & 0xFF) as u8)?;
     wb(f + 5, ((lba >> 8) & 0xFF) as u8)?;
     wb(f + 6, ((lba >> 16) & 0xFF) as u8)?;
@@ -1984,15 +2039,22 @@ fn issue_transfer_phased(num: u8, lba: u64, count: u16, write: bool) -> Result<I
     //    所以 512 字节写 511；写 512 会多搬一字节，而哈希对账当场能翻出来。
     //    bit 31 的"I"（完成即发中断）不置：本驱动不认领中断，Linux 也不置它。
     let p = OFF_CTBL + CTBL_PRDT;
-    wl(p, (pa + OFF_DATA) as u32)?;
-    wl(p + 4, 0)?;
-    wl(p + 8, 0)?; // 保留 dword：规范说必须写 0
-    wl(p + 12, prd_bytes - 1)?;
+    if data {
+        wl(p, (pa + OFF_DATA) as u32)?;
+        wl(p + 4, 0)?;
+        wl(p + 8, 0)?; // 保留 dword：规范说必须写 0
+        wl(p + 12, prd_bytes - 1)?;
+    } else {
+        wl(p, 0)?;
+        wl(p + 4, 0)?;
+        wl(p + 8, 0)?;
+        wl(p + 12, 0)?;
+    }
 
-    // 3. 命令表头第 0 槽：CFL = 5、1 条 PRDT、方向是读（W=0）、不是 ATAPI
-    // DW0：1 条 PRDT、CFL = 5、方向位 W = bit6（写必须置起来）
+    // 3. 命令表头第 0 槽：CFL = 5、数据命令 1 条 PRDT、非数据命令 0 条 PRDT。
     let w_bit = if INJECT_DROP_W { 0 } else if write { HDW_W } else { 0 };
-    wl(OFF_CLIST + HDW0, (1 << 16) | CFL_H2D | w_bit)?;
+    let prdtl = if data { 1u32 << 16 } else { 0 };
+    wl(OFF_CLIST + HDW0, prdtl | CFL_H2D | w_bit)?;
     wl(OFF_CLIST + HDW1, 0)?;
     wl(OFF_CLIST + HDW2, (pa + OFF_CTBL) as u32)?;
     wl(OFF_CLIST + HDW3, 0)?;

@@ -87,6 +87,10 @@ impl Block for PartitionView<'_> {
         self.inner.ensure_readable()
     }
 
+    fn flush(&self) -> Result<(), BlockError> {
+        self.inner.flush()
+    }
+
     /// 分区不是一台盘：身份原样取内层（ADR-113）。同一个口上的两个分区落同一桶。
     fn disk_key(&self) -> DiskKey {
         self.inner.disk_key()
@@ -167,6 +171,12 @@ pub trait Block {
     fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), BlockError> {
         let _ = (lba, src);
         Err(BlockError::Refused)
+    }
+
+    /// 把此前写命令的完成状态推进到设备可报告持久化的点。
+    /// 默认没有持久化保证，返回 `NotSettled`；只有真实实现 flush 的设备才能用于 AuroraFS root 发布。
+    fn flush(&self) -> Result<(), BlockError> {
+        Err(BlockError::NotSettled)
     }
 
     /// 原子完成一个扇区内的读-改-写；默认拒绝，避免驱动静默退回有竞态的两次调用。
@@ -296,6 +306,10 @@ impl Block for AhciDisk {
             ahci::write_bytes(self.port, lba + i as u64, chunk).map_err(block_err)?;
         }
         Ok(())
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
+        ahci::flush(self.port).map_err(block_err)
     }
 
     #[cfg(feature = "fs-rw")]
@@ -706,6 +720,10 @@ impl Block for MemDisk<'_> {
         }
         MEMDISK_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         dst.copy_from_slice(&self.img[start..end]);
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
         Ok(())
     }
 

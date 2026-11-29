@@ -26547,3 +26547,15 @@ PASS，按环境形状记“不归因”，判据不动。
 - 首轮完整矩阵 **104/108**：`丢 W 位本机不可见` 为既有 AHCI recovery 抖动；另三行是宿主把 S5 卷误挂到所有 `a3-shell` 变体（交集判据写成子集判据），已修。S5 行另暴露“第 10 次重启刚启动就被 kill”导致 `svc:boot` 只有 10 条，init 收尾加 20 ms 运行确认，`run-261/269/270` 均 11 条。
 - `t_user_roundtrip` 的两条 `spawn_user` 改在 `apic::with_interrupts` 窗口内执行；新 ELF `902ea22c636f…` 连续 `run-266–270` **5/5 PASS**（含两次登录注入），不再复现停住。该修复只包围测试脚手架映射，不改调度/中断/TLB 语义；未做 QMP 指令级根因归因。
 - 最终完整矩阵 `build/s5-full-matrix2.log` 当轮 **107/108**：唯一 `高LBA 与写方向判据成立` 红在既有 `t_ahci_high_lba` 的 `IssueStuck(0)`；同 ELF `4d67d84ff176…` 单跑 `run-386` PASS，按环境形状记“不归因”，判据不动，清除后 **108/108 符合**。S5 产品行与 1000/10000 长压力行均在最终整链内 PASS。
+
+## 603. S6 首片：AuroraFS 双 superblock/CRC32C 格式层（2026-11-29）【宿主已验证，未接块 I/O】
+
+- ADR-280 固定 512 字节槽、`AURORAFS` magic、version/header、feature flags、generation/root/snapshot/parent、452 字节零保留区与 CRC32C(Castagnoli)。接口只有 `encode_slot` / `decode_slot` / `select_latest`。
+- 新增 `crates/host-aurorafs`：KAT `123456789 -> e3069283`、往返、4096 个单比特翻转全拒、新槽撕裂回退、同代不同内容冲突、双槽全坏拒绝、保留区校验，共 **6/6 PASS**。
+- 独立 `tools/aurorafs_verify.py` 自测 PASS；Rust `emit` 示例生成 1024 字节双槽，Python 解码选 generation=8 的 B 槽，字段逐项一致。变异：Rust 删保留区校验 ⇒ `reserved_bytes_are_covered_by_validation` 红；Python 对调 root 字段偏移 ⇒ 自测红；还原后均绿。
+- 接入 workspace/crates/SBOM/数字基线；宿主五包 **338/338**，`check` **23/23**（新增 `check-aurorafs-format`）。
+- 本片没有内核依赖、syscall、锁、unsafe、块 I/O 或持久化写路径；不宣称 COW、快照分配、scrub、A/B 更新、掉电恢复或生产拒启已完成。下一步先补 `Block::flush` 与数据→metadata→root 的持久化顺序，再接内核适配器。
+- 持久化前置已补：`Block::flush` 默认 `NotSettled`，Partition 转发、MemDisk 成功、AHCI 走非数据 `FLUSH CACHE EXT`；`t_ahci_flush` 在 `run-387` PASS（命令计数与回读图案一致），`fault-ahci-flush-timeout` 在 `run-388` 精确红。仍不构成真实掉电证明。
+- flush 改动后 default/fs-rw/ahci-scratch 三种构建通过，default QEMU `run-389` PASS；`check 23/23`。读/写命令继续复用原构造与完成取证，非数据命令只在 flush 分支使用 `PRDTL=0`。
+- `host-aurorafs` 增 `Store/read_latest/publish_root` 协调器：严格 generation 递增、写非活动槽后 flush、写失败不 flush、flush 失败不报提交；新增 4 个测试，合计 **10/10**。交换 write/flush 顺序的变异使 `publish_root_uses_inactive_slot_and_flushes` 与 `write_failure_does_not_flush_or_change_selection` 精确红，还原后绿；宿主五包 **342/342**。内核块设备适配器尚未接入。
+- 内核 `filesystem::aurorafs::BlockStore` 已把 `Block` 读写/flush 适配到格式层，`KT_AURORAFS_STORE` 在 `run-390` PASS；`fault-aurorafs-store-skip-flush` 在 `run-391` 精确红（`flush=0`、失败不伪提交=false）。真实分配器、COW 与产品挂载仍未接入。

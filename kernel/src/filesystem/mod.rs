@@ -5,6 +5,7 @@
 //! 驱动不知道什么是目录项。
 
 pub mod block_io;
+pub mod aurorafs;
 #[cfg(feature = "block-notify")]
 pub mod block_notify;
 pub mod fat32;

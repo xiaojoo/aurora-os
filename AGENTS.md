@@ -24,9 +24,9 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 `build` / `image` / `run` / `test` / `bench` / `check` / `ktests` / `release`。
 不要凭印象编命令或参数；不确定就跑 `--help`。
 
-- `check`：**22 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
+- `check`：**23 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
   fat32-ports、net-pattern、sha-primitives、sig-anchor、pkg-manifest、sbom、matrix-wiring、verdict、**syscall-abi-arms**、
-  **capacity-baseline**、**ktest-anchors**、**doc-numbers**、nofloat）。
+  **capacity-baseline**、**ktest-anchors**、**doc-numbers**、**aurorafs-format**、nofloat）。
   `check-syscall-abi-arms` 是 2026-11-21 加的，**三条判据**：①用户态 `syscall_abi(SYS_X)` 的每个名字，内核分派表里必须有同名臂；
   ②53/54 不许挂原始以太网帧的 handler（两族语义不合并）；③（ADR-176）内核**声明**的每个 `pub const SYS_X` 也必须有臂，
   豁免仅 `SYS_RESERVED_FIRST/LAST`（哨兵）与 `SYS_NOT_A_NUMBER`（99，专供「未知号回 -1」的负样本）。
@@ -91,6 +91,8 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒 fuzz、`check 22/22`；完整矩阵同 ELF 清除后 106/106。以下为各里程碑的已验证快照。
 
 **2026-11-29 S5 收口**：内核 Pipe/dup2/fcntl、init 服务监督、真实 shell 管道、musl/C hello、BusyBox 六 applet、Argon2id 登录与 1000 重启/10000 spawn 长压力已交付；`check 22/22`、宿主 332/332、S5 产品同 ELF 5/5、长压力 PASS，最终整链同 ELF 清除后 **108/108 符合**。判定表 108 行；Miri/fuzz 本机重跑与真机仍未验证。`MAX_OWNED=24`；首轮矩阵的挂盘判据、init 重启确认与 `t_user_roundtrip` 开中断窗口问题已修，唯一高 LBA `IssueStuck(0)` 同 ELF 单跑 PASS，记“不归因”。
+
+**2026-11-29 S6 首片**：ADR-280 与 `host-aurorafs` 格式层已落地，CRC32C 双 superblock/root snapshot 选择、4096 位翻转/撕裂/冲突负样本、Python 第二仪器均通过；`Store/read_latest/publish_root` 协调器固定“写非活动槽后 flush”，宿主 **342/342**、`check 23/23`。`Block::flush`、AHCI `FLUSH CACHE EXT` 与内核 `BlockStore` 适配器已接通，正向 `run-387/390` PASS，超时/跳过 flush 变异 `run-388/391` 红；尚未接真实 AuroraFS 分配器、COW、A/B 更新或生产拒启，真实掉电未验证。
 
 **这一节只写实测过的。** 2026-11-21 的旧快照保留在 BACKLOG；不要再把旧容量或旧缺口当现状。
 

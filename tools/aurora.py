@@ -8795,6 +8795,15 @@ def check_doc_numbers() -> list[str]:
         return [(proc.stdout + proc.stderr).strip() or "baseline 门禁非零退出"]
     return []
 
+def check_aurorafs_format() -> list[str]:
+    proc = subprocess.run([sys.executable, str(ROOT / "tools" / "aurorafs_verify.py"), "--self-test"],
+                          cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        return [(proc.stdout + proc.stderr).strip() or "AuroraFS 格式自测非零退出"]
+    return []
+
+
 def do_check(elf: Path | None) -> int:
     gates = {
         "check-lints-wired": lambda: check_lints_wired(),
@@ -8818,6 +8827,7 @@ def do_check(elf: Path | None) -> int:
         "check-capacity-baseline": lambda: check_capacity_baseline(),
         "check-ktest-anchors": lambda: check_ktest_anchors(),
         "check-doc-numbers": lambda: check_doc_numbers(),
+        "check-aurorafs-format": lambda: check_aurorafs_format(),
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
     }
     rc = 0
