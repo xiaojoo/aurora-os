@@ -26559,3 +26559,5 @@ PASS，按环境形状记“不归因”，判据不动。
 - flush 改动后 default/fs-rw/ahci-scratch 三种构建通过，default QEMU `run-389` PASS；`check 23/23`。读/写命令继续复用原构造与完成取证，非数据命令只在 flush 分支使用 `PRDTL=0`。
 - `host-aurorafs` 增 `Store/read_latest/publish_root` 协调器：严格 generation 递增、写非活动槽后 flush、写失败不 flush、flush 失败不报提交；新增 4 个测试，合计 **10/10**。交换 write/flush 顺序的变异使 `publish_root_uses_inactive_slot_and_flushes` 与 `write_failure_does_not_flush_or_change_selection` 精确红，还原后绿；宿主五包 **342/342**。内核块设备适配器尚未接入。
 - 内核 `filesystem::aurorafs::BlockStore` 已把 `Block` 读写/flush 适配到格式层，`KT_AURORAFS_STORE` 在 `run-390` PASS；`fault-aurorafs-store-skip-flush` 在 `run-391` 精确红（`flush=0`、失败不伪提交=false）。真实分配器、COW 与产品挂载仍未接入。
+- ADR-281 增 A/B 更新纯状态机：下载→验签→暂存→重启→健康确认→提交/回滚，目标必须为非活动槽、版本严格大于防回滚下限、摘要非零；新增 7 个测试，`host-aurorafs` 合计 **17/17**，宿主五包 **349/349**。允许未验签暂存与放宽旧版本下限的两个变异分别使 1/2 个测试红，还原后绿。持久化记录、真实验签、健康探针与启动路径仍未接入。
+- 更新持久化记录固定为 256 字节 `AURORAUP`：stage、活动槽、防回滚下限、候选版本/槽/摘要与 CRC32C；新增往返、2048 位翻转、候选完整性、保留区 4 测试，`host-aurorafs` **21/21**、宿主五包 **353/353**。删保留区校验的变异使对应测试红，还原后绿；真实验签、健康探针与启动路径仍未接入。

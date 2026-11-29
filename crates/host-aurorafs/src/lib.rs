@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod update;
+
 pub const MAGIC: &[u8; 8] = b"AURORAFS";
 pub const VERSION: u16 = 1;
 pub const SLOT_BYTES: usize = 512;
