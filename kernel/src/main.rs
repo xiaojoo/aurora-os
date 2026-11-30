@@ -327,6 +327,8 @@ extern "C" fn after_switch(_: usize) -> ! {
     stage_cpu_protections();
     stage_probe_addr();
     stage_acpi_and_pci();
+    #[cfg(feature = "kvm-pvclock-probe")]
+    stage_kvm_pvclock();
     // S6c：键盘在 ACPI/MADT 之后开（要查 IRQ1 的 GSI），在 ktests 之前（用例可能要用它）
     #[cfg(feature = "ps2-kbd")]
     stage_keyboard();
@@ -585,6 +587,26 @@ fn stage_memory() {
         }
     }
     tsc::stage("heap");
+    #[cfg(feature = "kvm-pvclock-probe")]
+    {
+        for slot in 0..cpu::MAX_CPUS {
+            let result = mm::image_phys_of(crate::arch::x86_64::pvclock::page_addr(slot))
+                .ok_or(crate::arch::x86_64::pvclock::KvmError::InvalidPhys)
+                .and_then(|phys| crate::arch::x86_64::pvclock::set_phys(slot, phys));
+            if let Err(error) = result {
+                crate::log_warn!("kvm-pvclock: cpu={} 静态页地址失败 error={:?}", slot, error);
+                crate::arch::x86_64::pvclock::note_error(slot, error);
+            }
+        }
+        match crate::arch::x86_64::pvclock::register_cpu(crate::arch::x86_64::cpu::BSP_SLOT) {
+            Ok(()) => crate::log_info!("kvm-pvclock: BSP 注册完成"),
+            Err(error) => {
+                let code = error.code();
+                crate::log_warn!("kvm-pvclock: BSP 注册失败 error={:?} code={}", error, code);
+                crate::arch::x86_64::pvclock::note_error(crate::arch::x86_64::cpu::BSP_SLOT, error);
+            }
+        }
+    }
 }
 
 fn stage_rand() {
@@ -726,6 +748,34 @@ fn stage_acpi_and_pci() {
                 crate::log_info!("pci:   类别={:#04x}/{:#04x} 匹配={}", c, sc, crate::driver::matching_rules(c, sc));
             }
         }
+    }
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+fn stage_kvm_pvclock() {
+    let bounds = crate::arch::x86_64::pvclock::validate_phys(0x1000)
+        && !crate::arch::x86_64::pvclock::validate_phys(0)
+        && !crate::arch::x86_64::pvclock::validate_phys(0x1001)
+        && !crate::arch::x86_64::pvclock::validate_phys(0x1_0000_0000);
+    if let Err(error) = crate::arch::x86_64::smp::bringup() {
+        crate::log_fatal!("kvm-pvclock: SMP bringup 失败 {:?}", error);
+        exit::finish(exit::Code::Failed);
+    }
+    let (registered, read) = crate::arch::x86_64::pvclock::probe_all(crate::tsc::now());
+    let expected = cpu::registered();
+    let mut errors = 0usize;
+    for slot in 0..cpu::MAX_CPUS {
+        if cpu::is_registered(slot) && crate::arch::x86_64::pvclock::error_code(slot) != 0 {
+            errors += 1;
+        }
+    }
+    let ok = bounds && errors == 0 && registered == expected && read == expected;
+    crate::log_info!(
+        "kvm-pvclock: 判定 边界={} cpus={} 注册={} 读回={} 错误={} ⇒ {}",
+        bounds, expected, registered, read, errors, ok
+    );
+    if !ok {
+        exit::finish(exit::Code::Failed);
     }
 }
 

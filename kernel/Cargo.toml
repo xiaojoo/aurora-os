@@ -101,6 +101,7 @@ fault-aurorafs-store-skip-flush = []
 fault-cpuid-corrupt-signature = []
 # S7：合成 pvclock 原子页 reader；不写 MSR、不切换时钟源。
 pvclock-probe = ["dep:host-pvclock"]
+kvm-pvclock-probe = ["pvclock-probe"]
 fault-ahci-submit-ctx = []
 fault-ahci-submit-lose-owner = ["fault-ahci-submit-ctx"]
 # ADR-259 第4片（NVMe 单槽真异步）的五颗变异探针。

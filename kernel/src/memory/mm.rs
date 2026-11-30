@@ -470,6 +470,17 @@ pub fn image_phys_end() -> Option<u64> {
     Some(st.img_phys_lo + (end_va - st.img_va_lo))
 }
 
+pub(crate) fn image_phys_of(va: u64) -> Option<u64> {
+    let st = s();
+    if st.img_phys_lo == 0 || st.img_va_lo == 0 {
+        return None;
+    }
+    let base = &raw const __text_start as u64;
+    let offset = va.checked_sub(base)?;
+    let phys = st.img_phys_lo.checked_add(offset)?;
+    (phys < image_phys_end()?).then_some(phys)
+}
+
 #[cfg(feature = "kdump")]
 pub fn image_phys_base() -> Option<u64> {
     let st = s();

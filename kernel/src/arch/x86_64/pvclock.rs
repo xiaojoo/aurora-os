@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use host_pvclock::{PvclockError, Reading};
 
@@ -23,4 +23,144 @@ impl PvclockPage {
 
 pub fn read_stable(page: &PvclockPage, now_tsc: u64, max_retries: u32) -> Result<Reading, PvclockError> {
     host_pvclock::read_stable_with(|offset| page.read_word(offset), now_tsc, max_retries)
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+const PAGE_BYTES: u64 = 4096;
+#[cfg(feature = "kvm-pvclock-probe")]
+const MSR_KVM_SYSTEM_TIME: u32 = 0x12;
+#[cfg(feature = "kvm-pvclock-probe")]
+const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+#[cfg(feature = "kvm-pvclock-probe")]
+static PAGES: [PvclockPage; crate::arch::x86_64::cpu::MAX_CPUS] =
+    [const { PvclockPage::new() }; crate::arch::x86_64::cpu::MAX_CPUS];
+#[cfg(feature = "kvm-pvclock-probe")]
+static PHYS: [AtomicU64; crate::arch::x86_64::cpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
+#[cfg(feature = "kvm-pvclock-probe")]
+static REGISTERED: [core::sync::atomic::AtomicBool; crate::arch::x86_64::cpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; crate::arch::x86_64::cpu::MAX_CPUS];
+#[cfg(feature = "kvm-pvclock-probe")]
+static ERRORS: [AtomicU32; crate::arch::x86_64::cpu::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
+
+#[cfg(feature = "kvm-pvclock-probe")]
+#[derive(Debug)]
+pub enum KvmError {
+    Unsupported,
+    WrongCpu,
+    InvalidPhys,
+    MsrMismatch { msr: u32, phys: u64, seen: u64 },
+    NotRegistered,
+    Host(PvclockError),
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+impl KvmError {
+    pub(crate) fn code(&self) -> u32 {
+        match self {
+            Self::Unsupported => 1,
+            Self::WrongCpu => 2,
+            Self::InvalidPhys => 3,
+            Self::MsrMismatch { .. } => 4,
+            Self::NotRegistered => 5,
+            Self::Host(_) => 6,
+        }
+    }
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn validate_phys(phys: u64) -> bool {
+    phys != 0 && phys & (PAGE_BYTES - 1) == 0 && phys <= u32::MAX as u64
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn page_addr(slot: usize) -> u64 {
+    PAGES.get(slot).map_or(0, |page| page as *const PvclockPage as u64)
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn set_phys(slot: usize, phys: u64) -> Result<(), KvmError> {
+    if slot >= PHYS.len() || !validate_phys(phys) {
+        return Err(KvmError::InvalidPhys);
+    }
+    PHYS[slot].store(phys, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn register_cpu(slot: usize) -> Result<(), KvmError> {
+    if slot >= PAGES.len() || crate::arch::x86_64::cpu::self_slot() != slot {
+        return Err(KvmError::WrongCpu);
+    }
+    if REGISTERED[slot].load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let features = crate::arch::x86_64::cpuid::detect();
+    if !features.kvm || (!features.kvm_clock_legacy && !features.kvm_clock2) {
+        return Err(KvmError::Unsupported);
+    }
+    let phys = PHYS[slot].load(Ordering::Acquire);
+    if !validate_phys(phys) {
+        return Err(KvmError::InvalidPhys);
+    }
+    let msr = if features.kvm_clock2 { MSR_KVM_SYSTEM_TIME_NEW } else { MSR_KVM_SYSTEM_TIME };
+    let seen = crate::arch::x86_64::cpu::wrmsr(msr, phys | 1);
+    if seen & 1 == 0 || (seen & !1) & u32::MAX as u64 != phys {
+        let _ = crate::arch::x86_64::cpu::wrmsr(msr, 0);
+        return Err(KvmError::MsrMismatch { msr, phys, seen });
+    }
+    REGISTERED[slot].store(true, Ordering::Release);
+    ERRORS[slot].store(0, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+fn read_cpu(slot: usize, now_tsc: u64) -> Result<Reading, KvmError> {
+    if !REGISTERED.get(slot).is_some_and(|value| value.load(Ordering::Acquire)) {
+        return Err(KvmError::NotRegistered);
+    }
+    read_stable(&PAGES[slot], now_tsc, 64).map_err(KvmError::Host)
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn probe_all(now_tsc: u64) -> (usize, usize) {
+    let mut registered = 0usize;
+    let mut read = 0usize;
+    for slot in 0..crate::arch::x86_64::cpu::MAX_CPUS {
+        if !crate::arch::x86_64::cpu::is_registered(slot) {
+            continue;
+        }
+        if REGISTERED[slot].load(Ordering::Acquire) {
+            registered += 1;
+        }
+        match read_cpu(slot, now_tsc) {
+            Ok(value) => {
+                read += 1;
+                crate::log_info!(
+                    "kvm-pvclock: cpu={} version={} system_ns={} multiplier={} shift={} flags={}",
+                    slot, value.version, value.system_ns, value.multiplier, value.shift, value.flags
+                );
+            }
+            Err(error) => {
+                let code = error.code();
+                crate::log_warn!("kvm-pvclock: cpu={} error={:?} code={}", slot, error, code);
+                note_error(slot, error);
+            }
+        }
+    }
+    (registered, read)
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn error_code(slot: usize) -> u32 {
+    ERRORS.get(slot).map_or(u32::MAX, |value| value.load(Ordering::Acquire))
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn note_error(slot: usize, error: KvmError) {
+    let code = error.code();
+    if let Some(cell) = ERRORS.get(slot) {
+        cell.store(code, Ordering::Release);
+    }
 }

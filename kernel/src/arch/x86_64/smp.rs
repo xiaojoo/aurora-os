@@ -387,6 +387,10 @@ pub extern "C" fn aurora_ap_main(slot: u64, expect_lapic: u64) -> ! {
     if id as u64 != expect_lapic {
         AP_ID_MISMATCH.fetch_add(1, Ordering::Relaxed);
     }
+    #[cfg(feature = "kvm-pvclock-probe")]
+    if let Err(error) = crate::arch::x86_64::pvclock::register_cpu(slot) {
+        crate::arch::x86_64::pvclock::note_error(slot, error);
+    }
     // CR4 是每 CPU 的寄存器：BSP 开了 SMEP/SMAP 不等于这条核也开了。
     // 不设的后果不是立刻出错，而是"ring3 跑到这条核上时内核页可执行"——只在调度
     // 把它分过去的那天出问题，所以必须在进门第一步就设并核对。
