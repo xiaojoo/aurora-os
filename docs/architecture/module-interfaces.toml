@@ -781,6 +781,7 @@ public_api = [
   "acpi::init",
   "acpi::ioapic_for",
   "acpi::summary",
+  "acpi::reset_self_test",
   "hw::HwError",
   "hw::inl",
   "hw::outl",

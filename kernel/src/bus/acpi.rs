@@ -38,6 +38,9 @@ pub enum AcpiError {
     Unmapped,
     /// 表数量超过 MAX_TABLES
     TooManyTables,
+    /// Reset register 存在，但本片只支持 8-bit SystemIO 字节访问。
+    #[cfg(feature = "acpi-reset-probe")]
+    UnsupportedReset,
 }
 
 /// 一张被登记的表。`va` 是**经 HHDM 可达的虚拟地址**。
@@ -143,6 +146,13 @@ pub struct Madt {
     pub truncated: bool,
 }
 
+#[cfg(feature = "acpi-reset-probe")]
+#[derive(Debug, Clone, Copy)]
+pub struct ResetRegister {
+    pub address: u16,
+    pub value: u8,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Fadt {
     pub revision: u8,
@@ -151,6 +161,12 @@ pub struct Fadt {
     pub boot_arch: Option<u32>,
     /// rev>=3 偏移 108 的 flags：bit19 = HW-reduced platform
     pub hw_reduced: Option<bool>,
+    /// 偏移 116 的 12 字节 Reset Register GAS + 偏移 128 的 reset value。
+    #[cfg(feature = "acpi-reset-probe")]
+    pub reset: Option<ResetRegister>,
+    /// reset 形状存在但本片不支持；默认 ACPI 初始化不因此失败。
+    #[cfg(feature = "acpi-reset-probe")]
+    pub reset_error: Option<AcpiError>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -590,11 +606,88 @@ pub fn madt_from_bytes(b: &[u8]) -> Madt {
 }
 
 
-/// FADT：只取固定布局里我们真要用的两个 flag 字段，长度不足就报 None 而不是猜。
+#[cfg(feature = "acpi-reset-probe")]
+pub(crate) fn decode_reset(bytes: &[u8]) -> Result<Option<ResetRegister>, AcpiError> {
+    if bytes.len() < 129 {
+        return Err(AcpiError::Truncated);
+    }
+    let address = u64::from_le_bytes([
+        bytes[120], bytes[121], bytes[122], bytes[123],
+        bytes[124], bytes[125], bytes[126], bytes[127],
+    ]);
+    if address == 0 {
+        return Ok(None);
+    }
+    let space = bytes[116];
+    let width = bytes[117];
+    let offset = bytes[118];
+    let access = bytes[119];
+    if space != 1 || width != 8 || offset != 0 || access > 1 || address > u16::MAX as u64 {
+        return Err(AcpiError::UnsupportedReset);
+    }
+    Ok(Some(ResetRegister { address: address as u16, value: bytes[128] }))
+}
+
+#[cfg(feature = "acpi-reset-probe")]
+pub(crate) fn reset_self_test() -> bool {
+    let mut bytes = [0u8; 129];
+    bytes[116] = 1;
+    bytes[117] = 8;
+    bytes[118] = 0;
+    bytes[119] = 1;
+    bytes[120..128].copy_from_slice(&0xcf9u64.to_le_bytes());
+    bytes[128] = 6;
+    let valid = matches!(decode_reset(&bytes), Ok(Some(reg)) if reg.address == 0xcf9 && reg.value == 6);
+    bytes[120..128].fill(0);
+    let absent = matches!(decode_reset(&bytes), Ok(None));
+    bytes[120..128].copy_from_slice(&0xcf9u64.to_le_bytes());
+    bytes[117] = 16;
+    let bad_width = matches!(decode_reset(&bytes), Err(AcpiError::UnsupportedReset));
+    bytes[117] = 8;
+    bytes[116] = 0;
+    let bad_space = matches!(decode_reset(&bytes), Err(AcpiError::UnsupportedReset));
+    bytes[116] = 1;
+    bytes[118] = 1;
+    let bad_offset = matches!(decode_reset(&bytes), Err(AcpiError::UnsupportedReset));
+    let truncated = matches!(decode_reset(&bytes[..128]), Err(AcpiError::Truncated));
+    let ok = valid && absent && bad_width && bad_space && bad_offset && truncated;
+    crate::log_info!(
+        "acpi-reset-synthetic: valid={} absent={} bad_width={} bad_space={} bad_offset={} truncated={} ⇒ {}",
+        valid, absent, bad_width, bad_space, bad_offset, truncated, ok
+    );
+    ok
+}
+
+/// FADT：取固定布局字段；可选 reset 的缺失/不支持单独记录，不使整表解析失败。
 fn parse_fadt(t: &TableRef) -> Result<Fadt, AcpiError> {
     let boot_arch = if t.length >= 100 { Some(read_u32(t.va + 96)?) } else { None };
     let hw_reduced = if t.length >= 112 { Some(read_u32(t.va + 108)? & (1 << 19) != 0) } else { None };
-    Ok(Fadt { revision: t.revision, length: t.length, boot_arch, hw_reduced })
+    let mut fadt = Fadt {
+        revision: t.revision,
+        length: t.length,
+        boot_arch,
+        hw_reduced,
+        #[cfg(feature = "acpi-reset-probe")]
+        reset: None,
+        #[cfg(feature = "acpi-reset-probe")]
+        reset_error: None,
+    };
+    #[cfg(feature = "acpi-reset-probe")]
+    {
+        let (reset, reset_error) = if t.length >= 129 {
+            let mut bytes = [0u8; 129];
+            read_bytes(t.va, &mut bytes)?;
+            match decode_reset(&bytes) {
+                Ok(reset) => (reset, None),
+                Err(error) => (None, Some(error)),
+            }
+        } else {
+            (None, Some(AcpiError::Truncated))
+        };
+        fadt.reset = reset;
+        fadt.reset_error = reset_error;
+    }
+    Ok(fadt)
 }
 
 /// MCFG：表头 36 + 保留 8，之后每条 16 字节：base(u64) / bus(u16) / dev(u16) / func(u16) / rsvd(u32)

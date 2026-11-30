@@ -4710,7 +4710,7 @@ def validate_capture(path: Path, log: str = "") -> tuple[list[str], dict[str, in
     return errors, facts
 
 
-def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False) -> tuple[str, int, str]:
+def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False, trace_events: str | None = None) -> tuple[str, int, str]:
     # 声明放在函数头：挂死取证要**这一跑的跑号**（读 RUN_SEQ），
     # 而 Python 要求 `global` 早于同一作用域里对这个名字的任何使用。
     global RUN_SEQ
@@ -4953,6 +4953,11 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     if extra_all:
         cmd += extra_all.split()
         print("   + QEMU 附加参数:", extra_all)
+    if trace_events:
+        trace_log = BUILD / f"run-{RUN_SEQ + 1:03d}-trace.log"
+        trace_log.unlink(missing_ok=True)
+        cmd += ["-trace", f"enable={trace_events},file={trace_log}"]
+        print("   + QEMU trace:", trace_log.name)
     # P2.5：只有设了开关才挂 QMP，且挂上之后超时**先取证再杀**
     qmp_port = int(os.environ.get("AURORA_QEMU_QMP") or 0)
     if qmp_port:
@@ -10266,6 +10271,19 @@ def _top_pages_nondecreasing(log: str) -> bool:
     return ok_any
 
 
+def check_acpi_reset(rc: int, log: str, trace: str) -> bool:
+    marker = re.search(r"acpi-reset: port=(0x[0-9a-f]+) value=(0x[0-9a-f]+) width=8 ⇒ true", log)
+    synthetic = re.search(r"acpi-reset-synthetic: .* ⇒ true", log) is not None
+    if rc != 0 or marker is None or not synthetic:
+        return False
+    port = int(marker.group(1), 16)
+    value = int(marker.group(2), 16)
+    return re.search(
+        rf"memory_region_ops_write .* addr 0x{port:x} value 0x{value:x} size 1 name 'lpc-reset-control'",
+        trace,
+    ) is not None
+
+
 def do_test(timeout: int) -> int:
     """正向必须 33、负样本必须 35。只跑正向的话，永远分不清“代码没问题”
     和“判定链根本没生效”。"""
@@ -11520,6 +11538,15 @@ def do_test(timeout: int) -> int:
     if not pv_ok:
         print("    对账: pvclock 合成原子页证人有一格不成立")
 
+    print("=== ACPI reset register ===")
+    arv, arrc, arlog = do_run(["acpi-reset-probe"], max(timeout, 60), trace_events="memory_region_ops_write")
+    trace_log = BUILD / f"run-{RUN_SEQ:03d}-trace.log"
+    trace_text = trace_log.read_text(encoding="utf-8", errors="replace") if trace_log.exists() else ""
+    ar_ok = check_acpi_reset(arrc, arlog, trace_text)
+    ar_verdict = "PASS" if ar_ok else "FAIL"
+    if not ar_ok:
+        print("    对账: ACPI reset 未同时得到串口锚点、QEMU 端口写 trace 与 no-reboot 退出 0")
+
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
         ("负样本", nv, nrc, "FAIL", 35),
@@ -11735,6 +11762,7 @@ def do_test(timeout: int) -> int:
         ("S5 1000重启/10000spawn长压力", s5s_verdict, s5src, "PASS", 33),
         ("AuroraFS /aurora只读产品闭环", aur_verdict, aurrc, "PASS", 33),
         ("S7 pvclock合成原子页", pv_verdict, pvrc, "PASS", 33),
+        ("ACPI reset register", ar_verdict, arrc, "PASS", 0),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -11839,6 +11867,7 @@ def do_test(timeout: int) -> int:
         "S5 init服务监督与Pipe产品闭环": s5log,
         "AuroraFS /aurora只读产品闭环": aurlog,
         "S7 pvclock合成原子页": pvlog,
+        "ACPI reset register": arlog,
         "S5 1000重启/10000spawn长压力": s5slog,
 
     }

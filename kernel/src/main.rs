@@ -327,6 +327,8 @@ extern "C" fn after_switch(_: usize) -> ! {
     stage_cpu_protections();
     stage_probe_addr();
     stage_acpi_and_pci();
+    #[cfg(feature = "acpi-reset-probe")]
+    stage_acpi_reset();
     #[cfg(feature = "kvm-pvclock-probe")]
     stage_kvm_pvclock();
     // S6c：键盘在 ACPI/MADT 之后开（要查 IRQ1 的 GSI），在 ktests 之前（用例可能要用它）
@@ -749,6 +751,26 @@ fn stage_acpi_and_pci() {
             }
         }
     }
+}
+
+#[cfg(feature = "acpi-reset-probe")]
+fn stage_acpi_reset() {
+    if !acpi::reset_self_test() {
+        crate::log_fatal!("acpi-reset: 合成解析自测失败");
+        exit::finish(exit::Code::Failed);
+    }
+    let fadt = acpi::summary().and_then(|summary| summary.fadt);
+    let Some(register) = fadt.and_then(|fadt| fadt.reset) else {
+        let error = fadt.and_then(|fadt| fadt.reset_error);
+        crate::log_fatal!("acpi-reset: FADT reset register 缺席或不受支持 error={:?}", error);
+        exit::finish(exit::Code::Failed);
+    };
+    crate::log_info!(
+        "acpi-reset: port={:#x} value={:#x} width=8 ⇒ true",
+        register.address, register.value
+    );
+    crate::serial::out8(register.address, register.value);
+    trap::halt_forever();
 }
 
 #[cfg(feature = "kvm-pvclock-probe")]

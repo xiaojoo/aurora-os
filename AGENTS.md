@@ -6,7 +6,7 @@ Limine 引导，主要在 QEMU（q35 / ich9-ahci / OVMF）中验证。
 
 ## 权威资料与优先级
 
-`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **300**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
+`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **301**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
 `BACKLOG.md`（逐轮实测与欠账的唯一来源）；`docs/architecture/crates.toml`、`module-interfaces.toml`、`module-dependencies.md` 与 `lock-order.md`；
 `docs/security/unsafe-whitelist.toml`。
 
@@ -31,7 +31,7 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
   ②53/54 不许挂原始以太网帧的 handler（两族语义不合并）；③（ADR-176）内核**声明**的每个 `pub const SYS_X` 也必须有臂，
   豁免仅 `SYS_RESERVED_FIRST/LAST`（哨兵）与 `SYS_NOT_A_NUMBER`（99，专供「未知号回 -1」的负样本）。
   判据 3 只对账「有没有臂」，不证臂里干的对不对 —— `=> E_NOSYS` 的空壳照样绿，那是设计意图。
-- `test`：**判定表 110 行**，每行各拿自己那一跑的串口日志与退出码。
+- `test`：**判定表 111 行**，每行各拿自己那一跑的串口日志与退出码。
   判定值契约：PASS=33、FAIL=35、BOOT-INVALID=37、EXCEPTION=39、HANG=-1，
   另有量具级的 CONTENT-MISMATCH / SEQ-BROKEN。
 - `bench`：四把尺子（P1 切换 / P2 MMIO 与 DMA / P3 故障恢复 / P4 串口量对照），
@@ -94,7 +94,9 @@ S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒
 
 **2026-11-29 S6 首片**：ADR-280 与 `host-aurorafs` 格式层已落地，CRC32C 双 superblock/root snapshot 选择、4096 位翻转/撕裂/冲突负样本、Python 第二仪器均通过；`Store/read_latest/publish_root` 协调器固定“写非活动槽后 flush”，`Block::flush`、AHCI `FLUSH CACHE EXT` 与内核 `BlockStore` 已接通，正向 `run-387/390` PASS，超时/跳过 flush 变异 `run-388/391` 红。ADR-281 A/B 更新状态机、防回滚下限与 256 字节 CRC32C 持久化记录已落地；ADR-282 双缓冲 COW 分配器与 O(1) 快照指针已落地；ADR-286 固定 128 字节 `AURORAAL` 记录；ADR-287 再把记录封成 512 字节扇区并接入 `BlockStore`，按 root/record 同槽同代配对恢复，强制 record→flush→root→flush，`run-401` 96/96 PASS、`run-402` 负样本精确红。ADR-288 增单扇区数据事务，固定数据→flush→record→flush→root→flush，并拒绝数据区覆盖元数据，`run-406` 96/96 PASS、`run-407` 负样本精确红。ADR-289 增 `AURORAD\0` 多扇区数据头、payload 长度/CRC32C/零填充校验与读取原语；`host-aurorafs` **90/90**、六包宿主 **432/432**、`check 25/25`；QEMU `run-421` 96/96 PASS、`run-422` 负样本精确红。ADR-292 增同步 scrub，可从好副本修复坏 payload 或坏副本头，主头坏/双 payload 坏时拒绝猜测；ADR-293 增固定容量快照保留表与引用计数，跨四代事务恢复最早快照；ADR-294 增 512 字节 `AURORAB\0` B+ 树节点、15 键阶数、COW 叶/内部/根分裂与 lookup/update，300 key 宿主用例与 16 key 内核用例均通过；ADR-295 增 1000 次更新中断模型、100k 断电边界模型与不配对控制负样本；ADR-296 增 `AURORAN\0` 根清单、`AURORAI\0` inode、路径归一化/FNV hash、`BTreeReader` 只读打开与有界 lookup/scan。ADR-297 已接 `/aurora` 只读产品挂载、Aurora 句柄/共享游标、流式 payload CRC、Stat/Dirent 后端标志与写拒绝；Rust mkfs 生成双代可回退镜像，Python 独立校验同字节，产品探针 `run-634` PASS，root 漂移/payload 损坏/开放写/长名布局/游标失败原子性/精确路径/分配器位图/矩阵正则组号等变异均证红。ADR-298 将 AuroraFS 改为 optional 特性，修复 `abd5731` 起无关 `block-notify` 档的 trampoline 布局回归；隔离后 `run-633` PASS。判定表 109 行，最终源码矩阵 **109/109 全部符合、零偏差**（Aurora `run-890` 177/177），Miri 425/425 与六目标各 600 秒 fuzz 已通过。尚未实现 Aurora 可写、页缓存、并发挂载、自动 scrub、快照持久化/快照树、坏块重映射、后台线程、真实验签/健康探针或生产拒启，真实掉电与真实更新中断未验证。
 
-**2026-11-30 S7 修正与合成 reader**：ADR-283 勘误已落地，pvclock 换算补 `>>32`、shift 限定 `-63..=63`、乘法/加法溢出显式拒绝，真实量级 KAT 与越界/宽溢出共 **10/10**；删 `>>32` 变异精确红。CPUID 按 bit0/bit3/bit24 分列 legacy/new/stable-bit，bit1 不报时钟，`run-895` 176/176、bit1 误分类 `run-894` 红。ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader，不写 MSR、不切时钟源；`run-896/898` 96/96、word0 偏移变异 `run-897` 红。判定表 110 行，最终矩阵 **110/110 全部符合、零偏差**（pvclock `run-1347` PASS）；ADR-300 的 `kvm-pvclock-probe` 已在本机 WSL 真实 KVM 四核实现 **注册=4 读回=4 错误=0**，双轮快照 **样本=8 每核单调=true stable=true 跨核=true**；对齐与跨核比较变异、TCG 拒绝均已证红。时钟源选择/切换、迁移/挂起、virtio 扩展、Firecracker、ACPI S5/RTC 与三云仍未实现/未验证。
+**2026-11-30 S7 pvclock**：ADR-283 勘误已落地，固定点换算补 `>>32`、shift 限定 `-63..=63`、宽溢出显式拒绝，`host-pvclock` 普通/Miri 均 **10/10**；CPUID 按 bit0/bit3/bit24 分类，bit1 不报时钟。ADR-299 合成原子页 `run-898` 96/96；ADR-300 的 `kvm-pvclock-probe` 在本机 WSL 真实 KVM 四核实现 **注册=4 读回=4 错误=0**，双轮快照 **样本=8 每核单调=true stable=true 跨核=true**；对齐、跨核比较与 TCG 拒绝均证红。时钟源切换、迁移/挂起与三云仍未验证。
+
+**2026-11-30 S7 ACPI reset 首片**：ADR-301 增 FADT reset register 固定字段纯解析与 `acpi-reset-probe`，只接受 8-bit SystemIO 字节访问；reset 类型/字段/解析/自测全部特性隔离。最初默认档链接导致 A3 同 ELF 连续两次 HANG，隔离后 `run-1505` 186/186、默认 `run-1506` 95/95。探测 `run-1507/1509` 自测六格全真，QEMU 读到 `port=0xcf9 value=0x0f`、trace 记录 `lpc-reset-control` 写并退出 0；宽度变异 `run-1508` 精确红。判定表 111 行，最终矩阵同 ELF 清除后 **111/111 符合**（reset `run-1626` 三仪器通过，唯一高 LBA 偏差 `run-1627` 104/104）；`_S5`/AML、RTC、Firecracker 与三云仍未实现/未验证。
 
 **2026-11-29 S8 首片**：ADR-284 的 5% 性能回归比较器已落地，Decimal 阈值、高低方向、恰好 5% 通过、缺失/非有限/零基线失败关闭，8 个 Python 测试通过；新增 `check-perf-compare`，`check 24/24`。尚未接真实指标生产者、历史基线、三云 72 小时或 200 次整链证据。
 
