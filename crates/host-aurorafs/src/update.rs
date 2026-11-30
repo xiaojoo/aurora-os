@@ -74,6 +74,23 @@ impl Machine {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootGateError {
+    Stage,
+    HashMismatch,
+}
+
+pub fn verify_boot_candidate(machine: &Machine, pay_digest: &[u8; 32]) -> Result<Candidate, BootGateError> {
+    if machine.stage() != Stage::Staged {
+        return Err(BootGateError::Stage);
+    }
+    let candidate = machine.candidate().ok_or(BootGateError::Stage)?;
+    if candidate.image_hash != *pay_digest {
+        return Err(BootGateError::HashMismatch);
+    }
+    Ok(candidate)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordError {
     Length,
     Magic,
@@ -283,6 +300,41 @@ mod tests {
 
     fn candidate(version: u64, slot: Slot) -> Candidate {
         Candidate { version, image_hash: [0x5a; 32], slot }
+    }
+
+    #[test]
+    fn boot_gate_accepts_only_staged_candidate_with_matching_digest() {
+        let mut machine = Machine::new(Slot::A, 1);
+        must(machine.apply(Event::Downloaded(candidate(2, Slot::B))));
+        assert_eq!(verify_boot_candidate(&machine, &[0x5a; 32]), Err(BootGateError::Stage));
+        must(machine.apply(Event::Verified));
+        assert_eq!(verify_boot_candidate(&machine, &[0x5a; 32]), Err(BootGateError::Stage));
+        must(machine.apply(Event::Staged));
+        assert_eq!(verify_boot_candidate(&machine, &[0x5a; 32]), Ok(candidate(2, Slot::B)));
+        assert_eq!(verify_boot_candidate(&machine, &[0x5b; 32]), Err(BootGateError::HashMismatch));
+    }
+
+    #[test]
+    fn staged_record_layout_matches_independent_vector() {
+        let mut machine = Machine::new(Slot::A, 1);
+        must(machine.apply(Event::Downloaded(candidate(2, Slot::B))));
+        must(machine.apply(Event::Verified));
+        must(machine.apply(Event::Staged));
+        let mut record = [0u8; RECORD_BYTES];
+        must(machine.encode(&mut record));
+        assert_eq!(&record[..8], b"AURORAUP");
+        assert_eq!(read_u16(&record, 8), 1);
+        assert_eq!(read_u16(&record, 10), 256);
+        assert_eq!(record[12], 3);
+        assert_eq!(record[13], 0);
+        assert_eq!(record[14], 1);
+        assert_eq!(read_u64(&record, 16), 1);
+        assert_eq!(read_u64(&record, 24), 2);
+        assert_eq!(record[32], 1);
+        assert_eq!(&record[64..96], &[0x5a; 32]);
+        assert_eq!(u32::from_le_bytes([
+            record[252], record[253], record[254], record[255],
+        ]), 0xd3b7_a1df);
     }
 
     #[test]

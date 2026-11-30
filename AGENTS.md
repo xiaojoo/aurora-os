@@ -6,7 +6,7 @@ Limine 引导，主要在 QEMU（q35 / ich9-ahci / OVMF）中验证。
 
 ## 权威资料与优先级
 
-`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **302**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
+`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **303**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
 `BACKLOG.md`（逐轮实测与欠账的唯一来源）；`docs/architecture/crates.toml`、`module-interfaces.toml`、`module-dependencies.md` 与 `lock-order.md`；
 `docs/security/unsafe-whitelist.toml`。
 
@@ -31,7 +31,7 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
   ②53/54 不许挂原始以太网帧的 handler（两族语义不合并）；③（ADR-176）内核**声明**的每个 `pub const SYS_X` 也必须有臂，
   豁免仅 `SYS_RESERVED_FIRST/LAST`（哨兵）与 `SYS_NOT_A_NUMBER`（99，专供「未知号回 -1」的负样本）。
   判据 3 只对账「有没有臂」，不证臂里干的对不对 —— `=> E_NOSYS` 的空壳照样绿，那是设计意图。
-- `test`：**判定表 111 行**，每行各拿自己那一跑的串口日志与退出码。
+- `test`：**判定表 117 行**，每行各拿自己那一跑的串口日志与退出码。
   判定值契约：PASS=33、FAIL=35、BOOT-INVALID=37、EXCEPTION=39、HANG=-1，
   另有量具级的 CONTENT-MISMATCH / SEQ-BROKEN。
 - `bench`：四把尺子（P1 切换 / P2 MMIO 与 DMA / P3 故障恢复 / P4 串口量对照），
@@ -103,6 +103,8 @@ S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒
 **2026-11-29 S9 首片**：ADR-285 的 SBOM→SPDX 2.3/CycloneDX 1.6 确定性转换器与 5 个测试通过，新增 `check-sbom-formats`，`check 25/25`；标准 SBOM 产物已生成并纳入逐字节新鲜度门禁（空格变异证红）。`SECURITY.md`、发布清单与 LTS 政策已作为明确标注的草案落库。私密报告渠道、审计供应商/预算、生产钥匙、三云 72 小时、200 次整链与 v1.0 发布仍未配置/未验证。
 
 **2026-11-30 S7 RTC 首片**：ADR-302 增 `acpi-reset-probe` 内的 RTC/CMOS 只读探测，覆盖 UIP 有界等待、Status B 的 BCD/二进制与 12/24 小时、双读跨秒与日期校验；不新增 syscall/date，RTC WallTime 不与 TSC Monotonic 互换。独立阶段 `run-1674` 读出 `26-11-30 08:45:19` 并走时；并入 reset 特性后同一行验证 RTC 读与 reset 写。首版任意 0x71 trace 会被 OVMF 提前命中，已强化为 bit7 NMI 屏蔽索引、四次完整时间序列与两个秒值；CMOS 访问期间屏蔽 NMI，探针随后复位，`time` 不反向依赖 integration。组合探针 `run-1898` PASS，两档构建、`check 25/25`、两档 ktests 通过。首轮矩阵 110/111，唯一 virtio 偏差同 ELF `run-2017` 清除，记“不归因”；该行漏看 QEMU rc 的量具错误已修正并证红。第二轮 108/111 的 notify HANG、连带性能红格与 S5 标定失败分别由同 ELF `run-2135/2136` 清除，均记“不归因”；按单次 HANG 纪律重跑第三轮 110/111，唯一既有 FS-03 `t_sdkdemo` 偏差由同 ELF `run-2254` 清除，最终 **111/111 符合**，RTC/reset 行 `run-2253` 双仪器通过并退出 0；世纪/时区/epoch、RTC 写回、Firecracker 与三云仍未实现/未验证。
+
+**2026-11-30 S6 签名更新启动片**：ADR-011/303 在已有默认关闭的 `aurorafs` 隔离边界内增开发签名更新闸门：在 264_200 扇区读 `AURORAUP`，只接受 Staged 候选且摘要绑定同跑已验签 payload；包读取/验签/记录/策略失败均 BOOT-INVALID，默认 detect-only 不变。初版新增独立 Cargo 特性使 `ahci-scratch` 同 ELF `839d06ec…` 连续两次 `t_ahci_recovery` 失败；复用 `aurorafs` 边界后 `run-2391` PASS，有效 `run-2394/2403` PASS，五类拒启 `run-2395…2399` 全红，三类内核变异 `run-2400…2402` 证伪后还原复绿。判定表 117 行；WSL nightly Miri 92/92，最终矩阵 **117/117 全部符合、零偏差**。生产钥匙、认证槽位、真实 A/B 切换与真实断电/更新中断仍未验证。
 
 **这一节只写实测过的。** 2026-11-21 的旧快照保留在 BACKLOG；不要再把旧容量或旧缺口当现状。
 

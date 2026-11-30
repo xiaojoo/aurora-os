@@ -28,6 +28,11 @@ MANIFEST_COUNT_OFFSET = 24
 INODE_PATH_OFFSET = 32
 INODE_PATH_BYTES = 256
 INODE_RESERVED_OFFSET = INODE_PATH_OFFSET + INODE_PATH_BYTES
+UPDATE_MAGIC = b"AURORAUP"
+UPDATE_VERSION = 1
+UPDATE_BYTES = 256
+UPDATE_SECTOR_BYTES = 512
+UPDATE_CHECKSUM_OFFSET = 252
 
 
 class FormatError(ValueError):
@@ -153,6 +158,89 @@ def decode_record(data: bytes) -> dict[str, object]:
         raise FormatError("used")
     return {"slot": "A" if slot == 0 else "B", "generation": generation, "used": used,
             "bitmap": list(struct.unpack_from("<QQQQ", data, 32))}
+
+
+def encode_update_record(values: dict[str, object]) -> bytes:
+    data = bytearray(UPDATE_SECTOR_BYTES)
+    data[0:8] = UPDATE_MAGIC
+    struct.pack_into("<HH", data, 8, UPDATE_VERSION, UPDATE_BYTES)
+    stages = {"Idle": 0, "Downloaded": 1, "Verified": 2, "Staged": 3,
+              "HealthCheck": 4, "Committed": 5, "RolledBack": 6, "Aborted": 7}
+    stage = values.get("stage")
+    active = values.get("active_slot")
+    if stage not in stages or active not in ("A", "B"):
+        raise FormatError("update_shape")
+    data[12] = stages[stage]
+    data[13] = 0 if active == "A" else 1
+    struct.pack_into("<Q", data, 16, int(values.get("rollback_floor", 0)))
+    candidate = values.get("candidate")
+    if candidate is not None:
+        if not isinstance(candidate, dict) or candidate.get("slot") not in ("A", "B"):
+            raise FormatError("update_candidate")
+        digest = candidate.get("image_hash")
+        if not isinstance(digest, bytes) or len(digest) != 32:
+            raise FormatError("update_hash")
+        data[14] = 1
+        struct.pack_into("<Q", data, 24, int(candidate.get("version", 0)))
+        data[32] = 0 if candidate["slot"] == "A" else 1
+        data[64:96] = digest
+    struct.pack_into("<I", data, UPDATE_CHECKSUM_OFFSET, crc32c(data[:UPDATE_CHECKSUM_OFFSET]))
+    result = bytes(data)
+    normalized = {"stage": stage, "active_slot": active,
+                  "rollback_floor": int(values.get("rollback_floor", 0)), "candidate": candidate}
+    if decode_update_record(result) != normalized:
+        raise FormatError("update_roundtrip")
+    return result
+
+
+def decode_update_record(data: bytes) -> dict[str, object]:
+    if len(data) != UPDATE_SECTOR_BYTES:
+        raise FormatError("update_length")
+    if any(data[UPDATE_BYTES:]):
+        raise FormatError("update_padding")
+    if data[:8] != UPDATE_MAGIC:
+        raise FormatError("update_magic")
+    version, record_bytes = struct.unpack_from("<HH", data, 8)
+    if version != UPDATE_VERSION or record_bytes != UPDATE_BYTES:
+        raise FormatError("update_version")
+    stages = ("Idle", "Downloaded", "Verified", "Staged", "HealthCheck", "Committed", "RolledBack", "Aborted")
+    if data[12] >= len(stages) or data[13] not in (0, 1) or data[14] not in (0, 1) or data[15]:
+        raise FormatError("update_shape")
+    if any(data[33:64]) or any(data[96:UPDATE_CHECKSUM_OFFSET]):
+        raise FormatError("update_reserved")
+    expected = struct.unpack_from("<I", data, UPDATE_CHECKSUM_OFFSET)[0]
+    if crc32c(data[:UPDATE_CHECKSUM_OFFSET]) != expected:
+        raise FormatError("update_checksum")
+    stage = stages[data[12]]
+    active = "A" if data[13] == 0 else "B"
+    floor = struct.unpack_from("<Q", data, 16)[0]
+    candidate = None
+    if data[14]:
+        version = struct.unpack_from("<Q", data, 24)[0]
+        if data[32] not in (0, 1):
+            raise FormatError("update_slot")
+        slot = "A" if data[32] == 0 else "B"
+        digest = data[64:96]
+        valid = (slot == active and version == floor) if stage == "Committed" else (slot != active and version > floor)
+        if not valid or digest == bytes(32):
+            raise FormatError("update_candidate")
+        candidate = {"version": version, "slot": slot, "image_hash": digest}
+    elif struct.unpack_from("<Q", data, 24)[0] or data[32] or any(data[64:96]):
+        raise FormatError("update_candidate")
+    needs_candidate = stage in ("Downloaded", "Verified", "Staged", "HealthCheck", "Committed")
+    if needs_candidate != (candidate is not None):
+        raise FormatError("update_candidate")
+    return {"stage": stage, "active_slot": active, "rollback_floor": floor, "candidate": candidate}
+
+
+def verify_update_boot(record: bytes, pay_digest: bytes) -> dict[str, object]:
+    values = decode_update_record(record)
+    if values["stage"] != "Staged":
+        raise FormatError("update_stage")
+    candidate = values["candidate"]
+    if not isinstance(candidate, dict) or candidate["image_hash"] != pay_digest:
+        raise FormatError("update_hash")
+    return values
 
 
 def select_transaction(root_a: bytes, root_b: bytes, record_a: bytes, record_b: bytes) -> dict[str, object]:
@@ -435,6 +523,36 @@ def self_test() -> None:
             except FormatError:
                 continue
             raise AssertionError(f"accepted record flip at {index}:{bit}")
+    update_values = {"stage": "Staged", "active_slot": "A", "rollback_floor": 1,
+                     "candidate": {"version": 2, "slot": "B", "image_hash": bytes([0x5A]) * 32}}
+    update_record = encode_update_record(update_values)
+    assert decode_update_record(update_record) == update_values
+    assert struct.unpack_from("<I", update_record, UPDATE_CHECKSUM_OFFSET)[0] == 0xD3B7A1DF
+    assert verify_update_boot(update_record, bytes([0x5A]) * 32) == update_values
+    for index in range(UPDATE_SECTOR_BYTES):
+        for bit in range(8):
+            changed = bytearray(update_record)
+            changed[index] ^= 1 << bit
+            try:
+                decode_update_record(bytes(changed))
+            except FormatError:
+                continue
+            raise AssertionError(f"accepted update flip at {index}:{bit}")
+    wrong_stage = encode_update_record({**update_values, "stage": "Downloaded"})
+    try:
+        verify_update_boot(wrong_stage, bytes([0x5A]) * 32)
+    except FormatError as error:
+        assert str(error) == "update_stage"
+    else:
+        raise AssertionError("unstaged update accepted")
+    wrong_hash_values = {**update_values, "candidate": {**update_values["candidate"], "image_hash": bytes([0x5B]) * 32}}
+    wrong_hash = encode_update_record(wrong_hash_values)
+    try:
+        verify_update_boot(wrong_hash, bytes([0x5A]) * 32)
+    except FormatError as error:
+        assert str(error) == "update_hash"
+    else:
+        raise AssertionError("mismatched update hash accepted")
     root_b = encode_slot({**values, "generation": 8, "root_generation": 8})
     record_b = encode_record({"slot": "B", "generation": 8, "used": 5, "bitmap": [31, 0, 0, 0]})
     assert select_transaction(older, root_b, record, record_b)["slot"] == "B"

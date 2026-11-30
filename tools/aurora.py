@@ -526,6 +526,11 @@ echo --> DIAG DONE
         **extra_children,
     })
     img, back = esp_image.build_disk(root, esp_sectors, disk_sectors)
+    update_record = b""
+    if "aurorafs" in feature_closure(features):
+        img = bytearray(img)
+        update_record = esp_image.build_update_record()
+        esp_image.seed_update_record(img, update_record)
 
     # 读回自检：每个文件的**内容摘要**必须和源文件一致，不是“算完就当写对了”
     import hashlib
@@ -551,6 +556,12 @@ echo --> DIAG DONE
         sys.exit(1)
     IMAGE.parent.mkdir(exist_ok=True)
     IMAGE.write_bytes(img)
+    if update_record:
+        raw = IMAGE.read_bytes()
+        off = esp_image.UPDATE_START_LBA * esp_image.SECTOR
+        got = raw[off:off + len(update_record)]
+        if got != update_record:
+            sys.exit("更新记录写后读回不一致")
     # 产物指纹：判定必须和“我到底启动了哪个镜像”绑在一起。
     # 否则一次失败会被读成代码的问题，实际启动的是上一次遗留的镜像。
     import hashlib as _hl
@@ -561,6 +572,8 @@ echo --> DIAG DONE
         f"image_bytes={len(img)}",
         f"esp_entries={sorted(k for k in back if not k.endswith('/'))}",
     ]
+    if update_record:
+        info.append(f"update_record_sha256={_hl.sha256(update_record).hexdigest()}")
     (BUILD / "image-info.txt").write_text("\n".join(info) + "\n", encoding="utf-8")
     for line in info[:3]:
         print("   ", line)
@@ -3298,7 +3311,7 @@ def ensure_image(features: list[str]) -> None:
     任一条不成立就重造镜像。
     """
     import hashlib as _hl
-    global PKG_DIRTY
+    global PKG_DIRTY, UPDATE_DIRTY
     # 这里必须走 do_build 而不是 kernel_binary（BACKLOG §238 三那条缺陷的修复）。
     # kernel_binary 只 cargo 构建内核，而"重造用户产物并刷新夹具"只挂在
     # do_image → do_build 这条**被判过期才会走**的分支上 ⇒ 只改 user/* 时内核 ELF 不变、
@@ -3306,6 +3319,11 @@ def ensure_image(features: list[str]) -> None:
     # （实测产出过一个"源码已还原、行为却没还原"的无效读数 run-958）。
     # 一切 fresh 时 do_build 只是几次 cargo no-op（各约 0.02 s），代价远小于判据串了来路。
     elf = do_build(features)
+    update_hash = ""
+    if "aurorafs" in feature_closure(features):
+        sys.path.insert(0, str(ROOT / "tools"))
+        import esp_image  # noqa: E402
+        update_hash = _hl.sha256(esp_image.build_update_record()).hexdigest()
     info = BUILD / "image-info.txt"
     want_variant = ",".join(features) if features else "normal"
     fresh = IMAGE.exists() and info.exists()
@@ -3316,14 +3334,16 @@ def ensure_image(features: list[str]) -> None:
             if "=" in line
         )
         fresh = rec.get("variant") == want_variant and rec.get("elf_sha256") == _hl.sha256(elf.read_bytes()).hexdigest()
+        fresh = fresh and rec.get("update_record_sha256", "") == update_hash
     # 改包注入的寿命必须是一跑：包在引导镜像里，而镜像**不像 GPT 夹具那样每跑重造**。
     # 不强制重造的话下一跑会复用改过的盘 ⇒ 第二条注入读到的是第一条留下的坏魔数，
     # 两条都报 BadHeader，而第二条明明改的是载荷（**实测撞过这个形状**）。
-    if PKG_DIRTY:
+    if PKG_DIRTY or UPDATE_DIRTY:
         fresh = False
     if not fresh:
         do_image(features)
         PKG_DIRTY = False
+        UPDATE_DIRTY = False
 
 
 def force_boot_state(failed: int, seq: int = 200) -> None:
@@ -4726,20 +4746,25 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 宿主机侧注入不是特性（见 FAT_HOST_FAULTS 那一段）：它改盘，不改构建。
     # 两道前置闸都在这里，因为"改了盘却没人读它"与"注入名写错了"都表现为一跑看不出成因的红。
     if host_fault and host_fault not in (set(FAT_HOST_FAULTS) | set(DEEP_HOST_FAULTS)
-                                   | set(GPT_HOST_FAULTS) | set(PKG_HOST_FAULTS)):
+                                   | set(GPT_HOST_FAULTS) | set(PKG_HOST_FAULTS) | set(UPDATE_HOST_FAULTS)):
         sys.exit(f"不认识的宿主机侧注入：{host_fault}"
-                 f"（有的那些：{sorted([*FAT_HOST_FAULTS, *DEEP_HOST_FAULTS, *GPT_HOST_FAULTS, *PKG_HOST_FAULTS])}）")
+                 f"（有的那些：{sorted([*FAT_HOST_FAULTS, *DEEP_HOST_FAULTS, *GPT_HOST_FAULTS, *PKG_HOST_FAULTS, *UPDATE_HOST_FAULTS])}）")
     if host_fault in DEEP_HOST_FAULTS and not (FS_OPEN_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是多级真卷，这一跑却没带 fs-open ⇒ 改了也没人读")
     if host_fault in FAT_HOST_FAULTS and not (FAT_DISK_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是 FAT32 卷，这一跑却没带任何挂盘的特性 ⇒ 改了也没人读")
     if host_fault in GPT_HOST_FAULTS and not (GPT_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是 GPT 夹具盘，这一跑却没带 gpt-probe ⇒ 改了也没人读")
+    if host_fault in UPDATE_HOST_FAULTS and "aurorafs" not in enabled:
+        sys.exit(f"{host_fault} 改的是更新记录，这一跑却没带 aurorafs ⇒ 改了也没人读")
     # 改包注入必须从**pristine**镜像出发：先立脏旗让 ensure_image 重造，再改。
     # 否则上一跑留下的翻转会变成这一跑的"old"，两条注入互相顶掉（实测撞过）。
     if host_fault in PKG_HOST_FAULTS:
         global PKG_DIRTY
         PKG_DIRTY = True
+    if host_fault in UPDATE_HOST_FAULTS:
+        global UPDATE_DIRTY
+        UPDATE_DIRTY = True
     ensure_image(features)
     if SCRATCH_FEATURES & set(features):
         # 第二块盘每次重造：写方向那条判据（写完前后的哈希必须不同）要求目标区
@@ -4825,6 +4850,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         bad = apply_pkg_host_fault(host_fault)
         if bad:
             sys.exit("改包宿主机侧注入不成立：" + " / ".join(bad))
+    if host_fault in UPDATE_HOST_FAULTS:
+        bad = apply_update_host_fault(host_fault)
+        if bad:
+            sys.exit("更新记录宿主机侧注入不成立：" + " / ".join(bad))
     if KDUMP_FEATURES & set(features):
         ensure_capture_disk()
     SERIAL_LOG.unlink(missing_ok=True)
@@ -7069,6 +7098,23 @@ def check_state_window() -> list[str]:
         bad.append(f"起始 LBA 不一致：内核 {rlba}，生成器 {glba}")
     if rsec != gsec:
         bad.append(f"区大小不一致：内核 {rsec} 个扇区，生成器 {gsec} 个")
+    update_gate = kernel_src("update_gate").read_text(encoding="utf-8")
+    r_ulba = re.search(r"const UPDATE_START_LBA: u64 = ([0-9_]+);", update_gate)
+    g_ulba = re.search(r"^UPDATE_START_LBA = STATE_START_LBA \+ STATE_SECTORS$", gen, re.M)
+    g_usec = re.search(r"^UPDATE_SECTORS = (\d+)$", gen, re.M)
+    g_pkg = re.search(r"^PKG_START_LBA = STATE_START_LBA \+ STATE_SECTORS \+ (\d+)$", gen, re.M)
+    if not all((r_ulba, g_ulba, g_usec, g_pkg)):
+        bad.append("更新记录区常量没在两边都找到")
+    else:
+        ulba = int(r_ulba.group(1).replace("_", ""))
+        if ulba != glba + gsec:
+            bad.append(f"更新记录起点不一致：内核 {ulba}，生成器推导 {glba + gsec}")
+        if int(g_usec.group(1)) != 1 or ulba + 1 > glba + gsec + int(g_pkg.group(1)):
+            bad.append("更新记录区必须恰好一个扇区且位于状态区与签名包之间")
+    features = (ROOT / "kernel" / "Cargo.toml").read_text(encoding="utf-8")
+    for fault in sorted(UPDATE_HOST_FAULTS):
+        if re.search(rf"^{fault} = ", features, re.M):
+            bad.append(f"Cargo.toml 里有 {fault}：宿主机侧注入不该是构建变量")
     # V2 崩溃记录的形状也是**两边各写一份**：偏移/帧数上限错一位，宿主机就会把同一条记录
     # 解成另一种样子（或对不上），而内核自己那侧照样"读得通"——正是这一族门禁要挡的形状。
     pairs = (
@@ -9189,14 +9235,8 @@ def _gpt_seal(b: bytearray, off: int) -> None:
     struct.pack_into("<I", b, off + 16, binascii.crc32(bytes(b[off:off + 92])) & 0xFFFFFFFF)
 
 
-def check_sign_boot(log: str, want_ok: bool, want_reason: str = "") -> list[str]:
-    """启动路径验签那一行的判据（W4 S3，ADR-080）。
-
-    三件事都要在：①那一行存在且前缀对；②通过/被拒与期望一致，被拒时**理由与附带都要点名**；
-    ③`拒启=false` 显式在行里。**第③条是"只检测不拒启"这个决定的证人**：
-    若实现偷偷拒启，判定值会从 PASS 变成 BOOT-INVALID，那一行矩阵自己就红了；
-    而"日志里没写拒启"不算证据（日志缺失会被读成"没拒启"），所以要求它显式打出来。
-    """
+def check_sign_boot(log: str, want_ok: bool, want_reason: str = "", want_reject: bool = False) -> list[str]:
+    """启动验签判据；默认要求 ADR-080 的 `拒启=false`，开发拒启档要求 `拒启=true`。"""
     bad: list[str] = []
     if want_ok:
         m = re.search(r"sign-boot: 验签通过 载荷字节=(\d+) 读盘次数=(\d+) 包字节=(\d+) "
@@ -9214,8 +9254,9 @@ def check_sign_boot(log: str, want_ok: bool, want_reason: str = "") -> list[str]
         return ["改盘之后启动日志里没有 `sign-boot: 验签被拒 理由=… 附带=…` 那一行 ⇒ 注入没咬到或没点名"]
     if m.group(1) != want_reason:
         bad.append(f"sign-boot 理由={m.group(1)}，期望 {want_reason}")
-    if m.group(6) != "false":
-        bad.append(f"sign-boot 拒启={m.group(6)}（ADR-080：被拒也必须继续启动）")
+    expected_reject = "true" if want_reject else "false"
+    if m.group(6) != expected_reject:
+        bad.append(f"sign-boot 拒启={m.group(6)}，期望 {expected_reject}")
     # 附带数**按拒因分**：BadHeader 本来就没有附带数（`reason_arg` 回 0xFFFFFFFF），
     # 而 BitMismatch/BadLen/PayloadTooLong 必须带一个。一律要求"有数"会把 BadHeader 判红，
     # 一律不要求又会让 BitMismatch 丢掉它唯一能定位到第几位的证据（第一版就写错成前者）。
@@ -9234,6 +9275,9 @@ PKG_HOST_FAULTS = {"fault-pkg-header": "BadHeader", "fault-pkg-payload": "BitMis
 PKG_PRISTINE: dict[str, tuple[int, int]] = {}
 # 上一跑改过包 ⇒ 下一跑 ensure_image 必须重造镜像（否则注入会跨跑污染，见那里的注释）。
 PKG_DIRTY = False
+UPDATE_HOST_FAULTS = {"fault-update-hash", "fault-update-torn"}
+UPDATE_PRISTINE: dict[str, bytes] = {}
+UPDATE_DIRTY = False
 
 
 def pkg_host_fault_plan(kind: str) -> tuple[int, str]:
@@ -9280,11 +9324,11 @@ def apply_pkg_host_fault(kind: str) -> list[str]:
     global PKG_DIRTY
     PKG_DIRTY = True
     print(f"    宿主机侧注入 {kind}: 引导镜像 偏移{off} {old:02x}→{new:02x}"
-          f"（期望拒因={PKG_HOST_FAULTS[kind]}，启动应当**仍然成功**）")
+          f"（期望拒因={PKG_HOST_FAULTS[kind]}，是否拒启由调用档决定）")
     return []
 
 
-def pkg_host_witness(kind: str, log: str) -> list[str]:
+def pkg_host_witness(kind: str, log: str, want_reject: bool = False) -> list[str]:
     """证人三件：①盘上那个字节真的改了（不信串口）②日志点名了预注册的拒因
     ③**引导盘那一半仍绿**（读包不许把别的读者弄坏）。还原放在这里，寿命一跑。"""
     bad: list[str] = []
@@ -9295,7 +9339,7 @@ def pkg_host_witness(kind: str, log: str) -> list[str]:
     if cur[off] == old:
         bad.append(f"{kind}: 盘上偏移 {off} 又回到原值 {old:02x} ⇒ 注入被谁还原了（固件？重造？）")
     want = PKG_HOST_FAULTS[kind]
-    bad += check_sign_boot(log, want_ok=False, want_reason=want)
+    bad += check_sign_boot(log, want_ok=False, want_reason=want, want_reject=want_reject)
     head = cur[512:520]
     if head != b"EFI PART":
         bad.append(f"{kind}: 引导盘的 GPT 头签名坏了（{head!r}）⇒ 改包波及了别的结构")
@@ -9303,6 +9347,115 @@ def pkg_host_witness(kind: str, log: str) -> list[str]:
     b = bytearray(cur)
     b[off] = old
     IMAGE.write_bytes(bytes(b))
+    return bad
+
+
+def update_record_plan(kind: str) -> int:
+    if kind not in UPDATE_HOST_FAULTS:
+        raise ValueError(f"不认识的更新记录注入：{kind}")
+    sys.path.insert(0, str(ROOT / "tools"))
+    import esp_image  # noqa: E402
+    return esp_image.UPDATE_START_LBA * esp_image.SECTOR
+
+
+def apply_update_host_fault(kind: str) -> list[str]:
+    import hashlib
+    sys.path.insert(0, str(ROOT / "tools"))
+    import aurorafs_verify  # noqa: E402
+    import esp_image  # noqa: E402
+    try:
+        off = update_record_plan(kind)
+    except ValueError as error:
+        return [str(error)]
+    if not IMAGE.exists():
+        return [f"{kind}: 引导镜像不在 {IMAGE}"]
+    image = bytearray(IMAGE.read_bytes())
+    end = off + aurorafs_verify.UPDATE_SECTOR_BYTES
+    if end > len(image):
+        return [f"{kind}: 更新记录偏移 {off} 超出镜像"]
+    original = bytes(image[off:end])
+    try:
+        aurorafs_verify.verify_update_boot(original, hashlib.sha256(esp_image.package_payload()).digest())
+    except aurorafs_verify.FormatError as error:
+        return [f"{kind}: 注入前记录不是 pristine Staged（{error}）"]
+    if kind == "fault-update-hash":
+        values = aurorafs_verify.decode_update_record(original)
+        candidate = values["candidate"]
+        assert isinstance(candidate, dict)
+        digest = bytearray(candidate["image_hash"])
+        digest[0] ^= 0xFF
+        values["candidate"] = {**candidate, "image_hash": bytes(digest)}
+        changed = aurorafs_verify.encode_update_record(values)
+    else:
+        torn = bytearray(original)
+        torn[64] ^= 0xFF
+        changed = bytes(torn)
+    if changed == original:
+        return [f"{kind}: 改了等于没改"]
+    image[off:end] = changed
+    IMAGE.write_bytes(image)
+    UPDATE_PRISTINE[kind] = original
+    global UPDATE_DIRTY
+    UPDATE_DIRTY = True
+    print(f"    宿主机侧注入 {kind}: 更新记录扇区 {off // 512}")
+    return []
+
+
+def update_boot_witness(log: str) -> list[str]:
+    import hashlib
+    sys.path.insert(0, str(ROOT / "tools"))
+    import aurorafs_verify  # noqa: E402
+    import esp_image  # noqa: E402
+    off = esp_image.UPDATE_START_LBA * esp_image.SECTOR
+    record = IMAGE.read_bytes()[off:off + aurorafs_verify.UPDATE_SECTOR_BYTES]
+    try:
+        aurorafs_verify.verify_update_boot(record, hashlib.sha256(esp_image.package_payload()).digest())
+    except aurorafs_verify.FormatError as error:
+        return [f"开发准出记录被宿主独立验证器拒绝：{error}"]
+    if re.search(r"update-gate: .* hash=true ⇒ true", log) is None:
+        return ["日志缺少 update-gate 准出行"]
+    return []
+
+
+def update_host_witness(kind: str, log: str) -> list[str]:
+    sys.path.insert(0, str(ROOT / "tools"))
+    import aurorafs_verify  # noqa: E402
+    if kind not in UPDATE_PRISTINE:
+        return [f"{kind}: 没有注入前记录 ⇒ 这一跑根本没注入"]
+    original = UPDATE_PRISTINE.pop(kind)
+    off = update_record_plan(kind)
+    current = IMAGE.read_bytes()[off:off + len(original)]
+    bad: list[str] = []
+    if current == original:
+        bad.append(f"{kind}: 盘上记录又回到原值 ⇒ 注入被还原或没写盘")
+    if kind == "fault-update-hash":
+        try:
+            values = aurorafs_verify.decode_update_record(current)
+        except aurorafs_verify.FormatError as error:
+            bad.append(f"哈希不符样本应保留合法 CRC，却解不开：{error}")
+        else:
+            import hashlib
+            import esp_image  # noqa: E402
+            candidate = values["candidate"]
+            expected = hashlib.sha256(esp_image.package_payload()).digest()
+            if not isinstance(candidate, dict) or candidate["image_hash"] == expected:
+                bad.append("哈希不符样本的候选摘要仍等于 pristine 载荷")
+        if "error=Policy(HashMismatch)" not in log:
+            bad.append("日志未点名 HashMismatch")
+    else:
+        try:
+            aurorafs_verify.decode_update_record(current)
+        except aurorafs_verify.FormatError:
+            pass
+        else:
+            bad.append("撕裂记录仍被宿主解码器接受")
+        if "error=Decode(" not in log:
+            bad.append("日志未点名记录解码失败")
+    if "boot-invalid: signed-update" not in log:
+        bad.append("日志缺少 boot-invalid: signed-update")
+    image = bytearray(IMAGE.read_bytes())
+    image[off:off + len(original)] = original
+    IMAGE.write_bytes(image)
     return bad
 
 
@@ -11070,6 +11223,50 @@ def do_test(timeout: int) -> int:
     for x in pp_bad:
         print("    对账:", x)
 
+    print("=== S6 开发签名更新闸门：准出与五类拒启 ===")
+    IMAGE.unlink(missing_ok=True)
+    duv, durc, dulog = do_run(["aurorafs"], timeout)
+    du_bad = update_boot_witness(dulog)
+    du_verdict = duv if duv != "PASS" else ("PASS" if not du_bad else "CONTENT-MISMATCH")
+    for x in du_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    dphv, dphrc, dphlog = do_run(["aurorafs"], timeout, host_fault="fault-pkg-header")
+    dph_bad = pkg_host_witness("fault-pkg-header", dphlog, want_reject=True)
+    dph_verdict = dphv if dphv != "BOOT-INVALID" else ("BOOT-INVALID" if not dph_bad else "CONTENT-MISMATCH")
+    for x in dph_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    dppv, dpprc, dpplog = do_run(["aurorafs"], timeout, host_fault="fault-pkg-payload")
+    dpp_bad = pkg_host_witness("fault-pkg-payload", dpplog, want_reject=True)
+    dpp_verdict = dppv if dppv != "BOOT-INVALID" else ("BOOT-INVALID" if not dpp_bad else "CONTENT-MISMATCH")
+    for x in dpp_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    duhv, duhrc, duhlog = do_run(["aurorafs"], timeout, host_fault="fault-update-hash")
+    duh_bad = update_host_witness("fault-update-hash", duhlog)
+    duh_verdict = duhv if duhv != "BOOT-INVALID" else ("BOOT-INVALID" if not duh_bad else "CONTENT-MISMATCH")
+    for x in duh_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    dutv, dutrc, dutlog = do_run(["aurorafs"], timeout, host_fault="fault-update-torn")
+    dut_bad = update_host_witness("fault-update-torn", dutlog)
+    dut_verdict = dutv if dutv != "BOOT-INVALID" else ("BOOT-INVALID" if not dut_bad else "CONTENT-MISMATCH")
+    for x in dut_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    dprv, dprrc, dprlog = do_run(["aurorafs", "fault-pkg-read"], timeout)
+    dpr_bad = [] if ("update-gate: 拒绝 reason=package-read" in dprlog
+                     and "boot-invalid: signed-update" in dprlog) else ["读包失败未点名 update-gate/boot-invalid"]
+    dpr_verdict = dprv if dprv != "BOOT-INVALID" else ("BOOT-INVALID" if not dpr_bad else "CONTENT-MISMATCH")
+    for x in dpr_bad:
+        print("    对账:", x)
+
     print("=== FAT32 只读解析：两块卷挂 AHCI 口 3/4，内核读回的每个数由宿主机再解析一遍 ===")
     # 内核那十三条判据比的是"自己和写死的期望数"，这一行把它们换成"和另一台实现"：
     # 几何 14 格、每个文件 12 格、以及引导盘该崩在哪一道闸。两块卷的角色不重叠——
@@ -11752,6 +11949,12 @@ def do_test(timeout: int) -> int:
         ("启动验签通过不拒启", sb_verdict, sbrc, "PASS", 33),
         ("改包头被拒仍启动", ph_verdict, phrc, "PASS", 33),
         ("改载荷被拒仍启动", pp_verdict, pprc, "PASS", 33),
+        ("S6开发签名更新准出", du_verdict, durc, "PASS", 33),
+        ("S6开发包头篡改拒启", dph_verdict, dphrc, "BOOT-INVALID", 37),
+        ("S6开发载荷篡改拒启", dpp_verdict, dpprc, "BOOT-INVALID", 37),
+        ("S6候选哈希不符拒启", duh_verdict, duhrc, "BOOT-INVALID", 37),
+        ("S6更新记录撕裂拒启", dut_verdict, dutrc, "BOOT-INVALID", 37),
+        ("S6读包失败拒启", dpr_verdict, dprrc, "BOOT-INVALID", 37),
         # P7 第 40 行的证红：owner 改错一格 ⇒ 容器读不到 ⇒ 必须红在 ring3 那格
         ("P7 句柄授错主人必须红", ih_verdict, ihrc, "FAIL", 35),
         # ADR-066 / W2 P4：OOM 被传播（Err）且原页原样 ⇒ 期望 PASS(33)；
@@ -11881,6 +12084,12 @@ def do_test(timeout: int) -> int:
         "启动验签通过不拒启": sblog,
         "改包头被拒仍启动": phlog,
         "改载荷被拒仍启动": pplog,
+        "S6开发签名更新准出": dulog,
+        "S6开发包头篡改拒启": dphlog,
+        "S6开发载荷篡改拒启": dpplog,
+        "S6候选哈希不符拒启": duhlog,
+        "S6更新记录撕裂拒启": dutlog,
+        "S6读包失败拒启": dprlog,
         "P7 句柄授错主人必须红": ihlog,
         "split OOM原页原样": soomlog,
         "demand-zero四路有真输家": dzlog,
@@ -12062,7 +12271,7 @@ def main() -> int:
             # 别的子命令收下这个参数却不读它，就是"看着开了其实没开"那种绿。
             p.add_argument("--host-fault", default="",
                            choices=["", *sorted(FAT_HOST_FAULTS), *sorted(DEEP_HOST_FAULTS),
-                                    *sorted(GPT_HOST_FAULTS), *sorted(PKG_HOST_FAULTS)])
+                                    *sorted(GPT_HOST_FAULTS), *sorted(PKG_HOST_FAULTS), *sorted(UPDATE_HOST_FAULTS)])
         # §480：加速器。只给 `run`/`bench` —— 判定链要固定用默认（TCG），
         # 否则「整链读数」这条历史曲线会被换加速器的那一次打断。
         # 收下却不读它就是「看着开了其实没开」那种绿，所以这里**真的接进 do_run**。

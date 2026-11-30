@@ -49,6 +49,8 @@ mod security;
 mod sync;
 mod testing;
 mod time;
+#[cfg(feature = "aurorafs")]
+mod update_gate;
 
 // ---------------------------------------------------------------- 旧路径重导出
 //
@@ -923,13 +925,8 @@ fn path_field_of(pkg: &[u8]) -> [u8; sign::PATH_BYTES] {
     f
 }
 
-/// Stage3c（W4 S3，ADR-080）：验签**进启动决策**，但口径是**只检测、不拒启**。
-///
-/// 为什么现在只检测：拒启（"验不过 ⇒ BOOT-INVALID(37)"）要等装载侧身份 + A/B 槽位 +
-/// ADR-011 正式方案 + 生产钥匙的保管/轮换/吊销（手册 M9 行自己写着这条依赖）。
-/// 在那些都没有之前启用拒启，等于每次启动都拒。所以这一阶段**无论验签成败都继续启动**，
-/// 把结果与拒因写进日志与读数；`拒启=false` 是显式打出来的，不是靠"没看到拒启"推断。
-/// 读失败也只记录：那是设备/存储的问题，不是"这份包不可信"的证据，两者不许混成一个结论。
+/// Stage3c（ADR-080/303）：默认档只检测不拒启；`aurorafs` 开发档失败关闭。
+/// 默认档保留既有日志与退出契约，开发档的测试锚点拒启只证明机制，不是生产安全启动。
 fn stage_signature_check() {
     const CHUNK: usize = 4096;
     fn publish_unknown() {
@@ -944,14 +941,26 @@ fn stage_signature_check() {
     #[cfg(feature = "fault-pkg-read")]
     {
         publish_unknown();
+        #[cfg(not(feature = "aurorafs"))]
         crate::log_warn!("sign-boot: 按注入跳过读包 ⇒ 覆盖未知 拒启=false（fault-pkg-read）");
+        #[cfg(feature = "aurorafs")]
+        {
+            crate::log_warn!("sign-boot: 按注入跳过读包 ⇒ 覆盖未知 拒启=true（fault-pkg-read）");
+            update_gate::reject("package-read");
+        }
         return;
     }
     let port = match ahci::boot_port() {
         Ok(p) => p,
         Err(e) => {
             publish_unknown();
+            #[cfg(not(feature = "aurorafs"))]
             crate::log_warn!("sign-boot: 找不到引导口 {:?} ⇒ 覆盖未知（读不到包按拒启）", e);
+            #[cfg(feature = "aurorafs")]
+            {
+                crate::log_warn!("sign-boot: 找不到引导口 {:?} ⇒ 覆盖未知 拒启=true（读不到包按拒启）", e);
+                update_gate::reject("package-read");
+            }
             return;
         }
     };
@@ -964,10 +973,19 @@ fn stage_signature_check() {
         let lba = sign::PKG_START_LBA + (off / sign::SECTOR_BYTES) as u64;
         if let Err(e) = ahci::read_bytes(port, lba, &mut buf[off..off + n]) {
             publish_unknown();
+            #[cfg(not(feature = "aurorafs"))]
             crate::log_warn!(
                 "sign-boot: 读包失败 lba={} 长={} 第{}次 {:?} ⇒ 覆盖未知（读不到包按拒启）",
                 lba, n, reads, e
             );
+            #[cfg(feature = "aurorafs")]
+            {
+                crate::log_warn!(
+                    "sign-boot: 读包失败 lba={} 长={} 第{}次 {:?} ⇒ 覆盖未知 拒启=true（读不到包按拒启）",
+                    lba, n, reads, e
+                );
+                update_gate::reject("package-read");
+            }
             return;
         }
         off += n;
@@ -978,6 +996,11 @@ fn stage_signature_check() {
             // S2（ADR-115）：把"已验证记录"发布给 16 号。16 不再重读这一包：
             // 签名在这里对**同一块盘上的字节**验过，之后只读记录比文件（ADR-115 补记三）。
             let pay_digest = sign::digest(&buf[sign::PAY_OFF..sign::PAY_OFF + n]);
+            #[cfg(feature = "aurorafs")]
+            if let Err(error) = update_gate::verify_boot(&pay_digest) {
+                crate::log_fatal!("update-gate: error={:?}", error);
+                update_gate::reject("candidate");
+            }
             sign::publish_cover(sign::COVER_VERIFIED, &path_field_of(buf), n, &pay_digest);
             crate::log_info!(
                 "sign-boot: 验签通过 载荷字节={} 读盘次数={} 包字节={} 起始LBA={} 拒启=false",
@@ -989,10 +1012,19 @@ fn stage_signature_check() {
             if sign::covered_path(buf).is_some() {
                 sign::publish_cover(sign::COVER_INVALID, &path_field_of(buf), 0, &[0u8; sign::DIGEST_BYTES]);
             }
+            #[cfg(not(feature = "aurorafs"))]
             crate::log_warn!(
                 "sign-boot: 验签被拒 理由={} 附带={} 读盘次数={} 包字节={} 起始LBA={} 拒启=false（ADR-080：只检测不拒启）",
                 sign::reason(e), sign::reason_arg(e), reads, sign::PKG_BYTES, sign::PKG_START_LBA
-            )
+            );
+            #[cfg(feature = "aurorafs")]
+            {
+                crate::log_warn!(
+                    "sign-boot: 验签被拒 理由={} 附带={} 读盘次数={} 包字节={} 起始LBA={} 拒启=true（ADR-303：开发拒启）",
+                    sign::reason(e), sign::reason_arg(e), reads, sign::PKG_BYTES, sign::PKG_START_LBA
+                );
+                update_gate::reject("package-signature");
+            }
         }
     }
 }

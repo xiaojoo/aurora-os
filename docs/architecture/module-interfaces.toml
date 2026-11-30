@@ -1264,7 +1264,7 @@ status = "已落地"
 module_id = "integration"
 owner = "integration"
 layer = "integration"
-source_modules = ["main", "capture", "notify_broker"]
+source_modules = ["main", "capture", "notify_broker", "update_gate"]
 public_api = [
   "notify_broker::BROKER_RING_VA", "notify_broker::BrokerError", "notify_broker::init_ring",
   "notify_broker::mirror_record", "notify_broker::pump", "notify_broker::RunningBroker", "notify_broker::spawn",
@@ -1275,6 +1275,8 @@ public_api = [
   "main::exit_fatal_from_exception",
   "main::kmain",
   "main::mp_snapshot",
+  "update_gate::reject",
+  "update_gate::verify_boot",
 ]
 allowed_callers = []
 dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "irq", "memory", "pci", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]
@@ -1282,7 +1284,7 @@ forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL"]
 error_classes = ["A", "D"]
-resource_ownership = "内核入口、启动编排、阶段日志、最终判定与退出码；capture 预留区、停机交接与第二内核入口编排。"
+resource_ownership = "内核入口、启动编排、阶段日志、最终判定与退出码；capture 预留区、停机交接、第二内核入口与开发签名更新闸门。"
 error_policy = "必需项失败 → BootInvalid(37)；异常 → L4(39)；用例失败 → FAIL(35)；kdump capture 资源未就绪 → BootInvalid(37)。"
 unsafe_scope = ["main:U2,U4", "capture:U1,U2,U4"]
 test_targets = []
