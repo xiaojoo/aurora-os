@@ -38,3 +38,9 @@ flags 保留 `TSC_STABLE` 与 `GUEST_STOPPED` 位；本片不据此改变时钟�
 - 原测试使用 multiplier=1，未覆盖该偏差；后续 KAT 必须使用 KVM 实际量级乘数，并变异删除 `>>32` 使测试红。
 - `kvm_clock` 不能取 CPUID leaf `0x40000001` EAX 低两位：bit0 是 legacy clock，bit1 是 `NOP_IO_DELAY`，bit3 是 `CLOCKSOURCE2`，bit24 表示 stable-bit 解释支持。分类函数需分别报告 legacy/new/stable，bit1 单独不得报时钟。
 - 本勘误只修正纯函数与检测契约；不启用 MSR、不切换时钟源、不宣称 KVM 实机或安全启动。
+
+## 7. 勘误落地（2026-11-30）
+
+- 换算实现为 `system_time + (((delta << shift) * multiplier) >> 32)`；shift 限定 `-63..=63`，乘法与加法溢出显式拒绝。
+- 测试改用真实量级乘数 `1_000_000_000`，已知答案 5116；新增越界 shift 与宽乘法溢出，`host-pvclock` **10/10**。删除 `>>32` 的变异精确红，证据 `build/s7-pvclock-shift-mutant.log` / `build/s7-pvclock-fixed.log`。
+- CPUID 已按 bit0/bit3/bit24 分列 legacy/new/stable-bit，bit1 单独不报时钟；内核合成证人 `run-895` 176/176，bit1 误分类变异 `run-894` 精确红。

@@ -7,5 +7,7 @@
 pub mod apic;
 pub mod cpu;
 pub mod cpuid;
+#[cfg(feature = "pvclock-probe")]
+pub mod pvclock;
 pub mod smp;
 pub mod trap;

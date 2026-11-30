@@ -16,6 +16,7 @@ host-aurorafs = { path = "../crates/host-aurorafs", default-features = false, op
 host-tcp = { path = "../crates/host-tcp", default-features = false }
 # ADR-267：最小防火墙纯函数层。optional：不开 `fw` 时连 host-fw 都不编译进内核。
 host-fw = { path = "../crates/host-fw", optional = true }
+host-pvclock = { path = "../crates/host-pvclock", default-features = false, optional = true }
 
 # 手册 §1.3 第 7 条（R19）：[workspace.lints] 不会自动作用到成员 crate，
 # 必须在这里显式接入。**删掉这三行不会让构建失败，只会让 lint 门禁静默空转**，
@@ -98,6 +99,8 @@ fault-ahci-flush-timeout = []
 fault-aurorafs-store-skip-flush = []
 # S7：CPUID hypervisor signature 损坏负样本。
 fault-cpuid-corrupt-signature = []
+# S7：合成 pvclock 原子页 reader；不写 MSR、不切换时钟源。
+pvclock-probe = ["dep:host-pvclock"]
 fault-ahci-submit-ctx = []
 fault-ahci-submit-lose-owner = ["fault-ahci-submit-ctx"]
 # ADR-259 第4片（NVMe 单槽真异步）的五颗变异探针。

@@ -159,16 +159,30 @@ fn t_hypervisor_detect() -> bool {
     } else {
         features.hypervisor_signature == [0u8; 12]
     };
+    let raw_clock = if features.kvm { core::arch::x86_64::__cpuid(0x4000_0001).eax } else { 0 };
+    let decoded = crate::arch::x86_64::cpuid::classify_kvm_clock(raw_clock);
     let class_ok = features.kvm == crate::arch::x86_64::cpuid::is_kvm_signature(&features.hypervisor_signature)
-        && (!features.kvm_clock || features.kvm);
+        && features.kvm_clock_legacy == decoded.legacy
+        && features.kvm_clock2 == decoded.clocksource2
+        && features.kvm_stable_bit == decoded.stable_bit
+        && features.kvm_clock == (features.kvm && (decoded.legacy || decoded.clocksource2));
+    use crate::arch::x86_64::cpuid::KvmClockFeatures;
+    let synthetic_ok = [
+        (0, KvmClockFeatures::default()),
+        (1 << 1, KvmClockFeatures::default()),
+        (1 << 0, KvmClockFeatures { legacy: true, ..Default::default() }),
+        (1 << 3, KvmClockFeatures { clocksource2: true, ..Default::default() }),
+        (1 << 24, KvmClockFeatures { stable_bit: true, ..Default::default() }),
+    ].into_iter().all(|(raw, expected)| crate::arch::x86_64::cpuid::classify_kvm_clock(raw) == expected);
     let mut known = *b"KVMKVMKVM\0\0\0";
     let known_ok = crate::arch::x86_64::cpuid::is_kvm_signature(&known);
     known[0] ^= 1;
     let known_ok = known_ok && !crate::arch::x86_64::cpuid::is_kvm_signature(&known);
-    let ok = raw_ok && class_ok && known_ok;
+    let ok = raw_ok && class_ok && synthetic_ok && known_ok;
     crate::log_info!(
-        "hypervisor: present={} kvm={} clock={} raw={} class={} known={} ⇒ {}",
-        features.hypervisor, features.kvm, features.kvm_clock, raw_ok, class_ok, known_ok, ok
+        "hypervisor: present={} kvm={} clock={} legacy={} new={} stable={} raw={} class={} synthetic={} known={} ⇒ {}",
+        features.hypervisor, features.kvm, features.kvm_clock, features.kvm_clock_legacy,
+        features.kvm_clock2, features.kvm_stable_bit, raw_ok, class_ok, synthetic_ok, known_ok, ok
     );
     ok
 }

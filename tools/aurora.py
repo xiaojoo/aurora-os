@@ -11512,6 +11512,14 @@ def do_test(timeout: int) -> int:
         print("    对账: AuroraFS 产品证人：读/stat/seek/尾/dup/并发/seek冲突/close/readdir/写拒绝 有一格不成立")
     IMAGE.unlink(missing_ok=True)
 
+    print("=== S7 pvclock 合成原子页 ===")
+    pvv, pvrc, pvlog = do_run(["pvclock-probe"], max(timeout, 60))
+    pvm = re.search(r"pvclock-synthetic: 对齐=(true|false) 稳定读=(true|false) 奇版本拒=(true|false) 坏shift拒=(true|false) ⇒ (true|false)", pvlog)
+    pv_ok = pvv == "PASS" and pvm is not None and pvm.group(5) == "true"
+    pv_verdict = "CONTENT-MISMATCH" if (pvv == "PASS" and not pv_ok) else pvv
+    if not pv_ok:
+        print("    对账: pvclock 合成原子页证人有一格不成立")
+
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
         ("负样本", nv, nrc, "FAIL", 35),
@@ -11726,6 +11734,7 @@ def do_test(timeout: int) -> int:
         ("S5 init服务监督与Pipe产品闭环", s5_verdict, s5rc, "PASS", 33),
         ("S5 1000重启/10000spawn长压力", s5s_verdict, s5src, "PASS", 33),
         ("AuroraFS /aurora只读产品闭环", aur_verdict, aurrc, "PASS", 33),
+        ("S7 pvclock合成原子页", pv_verdict, pvrc, "PASS", 33),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -11829,6 +11838,7 @@ def do_test(timeout: int) -> int:
         "A3长名与cd/pwd": lslog,
         "S5 init服务监督与Pipe产品闭环": s5log,
         "AuroraFS /aurora只读产品闭环": aurlog,
+        "S7 pvclock合成原子页": pvlog,
         "S5 1000重启/10000spawn长压力": s5slog,
 
     }

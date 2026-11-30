@@ -10,5 +10,7 @@ mod capture;
 mod logread;
 #[cfg(feature = "handles")]
 mod uptime;
+#[cfg(feature = "pvclock-probe")]
+mod pvclock;
 mod time;
 mod state;

@@ -17,12 +17,30 @@ pub struct CpuFeatures {
     pub hypervisor_signature: [u8; 12],
     pub kvm: bool,
     pub kvm_clock: bool,
+    pub kvm_clock_legacy: bool,
+    pub kvm_clock2: bool,
+    pub kvm_stable_bit: bool,
     /// SYSCALL/SYSRET（0x8000_0001 EDX bit11）。快路径是**可选特性**：缺失就不装 LSTAR，
     /// 由 `sys_abi_info()` 报 false，程序退回 `int 0x80`（不进 §5.1 的必需项清单）。
     pub syscall: bool,
 }
 
 const KVM_SIGNATURE: [u8; 12] = *b"KVMKVMKVM\0\0\0";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KvmClockFeatures {
+    pub legacy: bool,
+    pub clocksource2: bool,
+    pub stable_bit: bool,
+}
+
+pub fn classify_kvm_clock(features_eax: u32) -> KvmClockFeatures {
+    KvmClockFeatures {
+        legacy: features_eax & (1 << 0) != 0,
+        clocksource2: features_eax & (1 << 3) != 0,
+        stable_bit: features_eax & (1 << 24) != 0,
+    }
+}
 
 pub fn is_kvm_signature(signature: &[u8; 12]) -> bool {
     signature == &KVM_SIGNATURE
@@ -53,6 +71,7 @@ pub fn detect() -> CpuFeatures {
     }
     let kvm = is_kvm_signature(&hypervisor_signature);
     let kvm_features_eax = if kvm { core::arch::x86_64::__cpuid(0x4000_0001).eax } else { 0 };
+    let clock = classify_kvm_clock(kvm_features_eax);
 
     CpuFeatures {
         nx: bit(ext.edx, 20),
@@ -66,7 +85,10 @@ pub fn detect() -> CpuFeatures {
         hypervisor,
         hypervisor_signature,
         kvm,
-        kvm_clock: kvm && kvm_features_eax & 0b11 != 0,
+        kvm_clock: kvm && (clock.legacy || clock.clocksource2),
+        kvm_clock_legacy: clock.legacy,
+        kvm_clock2: clock.clocksource2,
+        kvm_stable_bit: clock.stable_bit,
         syscall: bit(ext.edx, 11),
     }
 }

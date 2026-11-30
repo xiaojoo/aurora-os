@@ -18,6 +18,7 @@ pub struct Reading {
 pub enum PvclockError {
     RetryExhausted,
     InvalidMultiplier,
+    InvalidShift,
     Overflow,
 }
 
@@ -29,13 +30,17 @@ fn convert(tsc_timestamp: u64, system_time: u64, multiplier: u32, shift: i8, now
     if multiplier == 0 {
         return Err(PvclockError::InvalidMultiplier);
     }
+    if !(-63..=63).contains(&shift) {
+        return Err(PvclockError::InvalidShift);
+    }
     let delta = now_tsc.wrapping_sub(tsc_timestamp);
     let shifted = if shift >= 0 {
         u128::from(delta) << shift
     } else {
         u128::from(delta) >> (-i16::from(shift))
     };
-    let value = u128::from(system_time) + shifted * u128::from(multiplier);
+    let scaled = shifted.checked_mul(u128::from(multiplier)).ok_or(PvclockError::Overflow)?;
+    let value = u128::from(system_time) + (scaled >> 32);
     u64::try_from(value).map_err(|_| PvclockError::Overflow)
 }
 
@@ -94,16 +99,16 @@ mod tests {
         bytes[0..4].copy_from_slice(&2u32.to_le_bytes());
         bytes[8..16].copy_from_slice(&1_000u64.to_le_bytes());
         bytes[16..24].copy_from_slice(&5_000u64.to_le_bytes());
-        bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&1_000_000_000u32.to_le_bytes());
         bytes[28] = 0;
         bytes[29] = TSC_STABLE;
         bytes
     }
 
     #[test]
-    fn known_conversion_and_flags() {
+    fn realistic_multiplier_uses_fixed_point_scaling_and_flags() {
         let reading = must(read_stable(&page(), 1_500, 0));
-        assert_eq!(reading.system_ns, 5_500);
+        assert_eq!(reading.system_ns, 5_116);
         assert_eq!(reading.flags, TSC_STABLE);
     }
 
@@ -111,9 +116,9 @@ mod tests {
     fn positive_and_negative_shift() {
         let mut bytes = page();
         bytes[28] = 2;
-        assert_eq!(must(read_stable(&bytes, 1_004, 0)).system_ns, 5_016);
+        assert_eq!(must(read_stable(&bytes, 1_004, 0)).system_ns, 5_003);
         bytes[28] = (-2i8) as u8;
-        assert_eq!(must(read_stable(&bytes, 1_004, 0)).system_ns, 5_001);
+        assert_eq!(must(read_stable(&bytes, 1_004, 0)).system_ns, 5_000);
     }
 
     #[test]
@@ -158,7 +163,7 @@ mod tests {
     fn wrapping_tsc_delta_is_defined() {
         let mut bytes = page();
         bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert_eq!(must(read_stable(&bytes, 4, 0)).system_ns, 5_005);
+        assert_eq!(must(read_stable(&bytes, 4, 0)).system_ns, 5_001);
     }
 
     #[test]
@@ -167,7 +172,7 @@ mod tests {
         bytes[8..16].copy_from_slice(&0u64.to_le_bytes());
         bytes[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
         bytes[24..28].copy_from_slice(&2u32.to_le_bytes());
-        assert_eq!(read_stable(&bytes, 1, 0), Err(PvclockError::Overflow));
+        assert_eq!(read_stable(&bytes, 1u64 << 63, 0), Err(PvclockError::Overflow));
     }
 
     #[test]
@@ -175,6 +180,24 @@ mod tests {
         let mut bytes = page();
         bytes[24..28].fill(0);
         assert_eq!(read_stable(&bytes, 1_500, 0), Err(PvclockError::InvalidMultiplier));
+    }
+
+    #[test]
+    fn out_of_range_shift_is_invalid() {
+        let mut bytes = page();
+        bytes[28] = 64;
+        assert_eq!(read_stable(&bytes, 1_500, 0), Err(PvclockError::InvalidShift));
+        bytes[28] = (-64i8) as u8;
+        assert_eq!(read_stable(&bytes, 1_500, 0), Err(PvclockError::InvalidShift));
+    }
+
+    #[test]
+    fn wide_shift_multiplication_overflow_is_reported() {
+        let mut bytes = page();
+        bytes[8..16].copy_from_slice(&0u64.to_le_bytes());
+        bytes[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[28] = 63;
+        assert_eq!(read_stable(&bytes, u64::MAX, 0), Err(PvclockError::Overflow));
     }
 
     #[test]
