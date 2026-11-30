@@ -1086,7 +1086,7 @@ status = "部分落地"
 module_id = "time"
 owner = "time"
 layer = "core"
-source_modules = ["time/clock", "time/tsc", "time/timer"]
+source_modules = ["time/clock", "time/tsc", "time/timer", "time/rtc"]
 public_api = [
   "clock::Calibration",
   "clock::MIN_SAMPLES",
@@ -1098,6 +1098,7 @@ public_api = [
   "clock::micros",
   "clock::record_boot",
   "clock::uptime_micros",
+  "rtc::probe_with",
   "tsc::elapsed",
   "tsc::now",
   "tsc::rdtscp_available",
@@ -1115,7 +1116,7 @@ forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP"]
 error_classes = ["A"]
-resource_ownership = "PIT/LAPIC 定时器、TSC 标定与阶段计时；无墙钟。"
+resource_ownership = "PIT/LAPIC 定时器、TSC 标定与阶段计时；acpi-reset-probe 内只读 CMOS 墙钟，访问期间屏蔽 NMI，不与单调时钟互换。"
 error_policy = "未标定 → None，不回退成假设频率。"
 unsafe_scope = ["time/tsc:U1"]
 test_targets = ["t_timer_ticks_recur", "t_no_alloc_in_isr", "t_clock_calibrated_by_pit"]

@@ -6,7 +6,7 @@ Limine 引导，主要在 QEMU（q35 / ich9-ahci / OVMF）中验证。
 
 ## 权威资料与优先级
 
-`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **301**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
+`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **302**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
 `BACKLOG.md`（逐轮实测与欠账的唯一来源）；`docs/architecture/crates.toml`、`module-interfaces.toml`、`module-dependencies.md` 与 `lock-order.md`；
 `docs/security/unsafe-whitelist.toml`。
 
@@ -101,6 +101,8 @@ S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒
 **2026-11-29 S8 首片**：ADR-284 的 5% 性能回归比较器已落地，Decimal 阈值、高低方向、恰好 5% 通过、缺失/非有限/零基线失败关闭，8 个 Python 测试通过；新增 `check-perf-compare`，`check 24/24`。尚未接真实指标生产者、历史基线、三云 72 小时或 200 次整链证据。
 
 **2026-11-29 S9 首片**：ADR-285 的 SBOM→SPDX 2.3/CycloneDX 1.6 确定性转换器与 5 个测试通过，新增 `check-sbom-formats`，`check 25/25`；标准 SBOM 产物已生成并纳入逐字节新鲜度门禁（空格变异证红）。`SECURITY.md`、发布清单与 LTS 政策已作为明确标注的草案落库。私密报告渠道、审计供应商/预算、生产钥匙、三云 72 小时、200 次整链与 v1.0 发布仍未配置/未验证。
+
+**2026-11-30 S7 RTC 首片**：ADR-302 增 `acpi-reset-probe` 内的 RTC/CMOS 只读探测，覆盖 UIP 有界等待、Status B 的 BCD/二进制与 12/24 小时、双读跨秒与日期校验；不新增 syscall/date，RTC WallTime 不与 TSC Monotonic 互换。独立阶段 `run-1674` 读出 `26-11-30 08:45:19` 并走时；并入 reset 特性后同一行验证 RTC 读与 reset 写。首版任意 0x71 trace 会被 OVMF 提前命中，已强化为 bit7 NMI 屏蔽索引、四次完整时间序列与两个秒值；CMOS 访问期间屏蔽 NMI，探针随后复位，`time` 不反向依赖 integration。组合探针 `run-1898` PASS，两档构建、`check 25/25`、两档 ktests 通过。首轮矩阵 110/111，唯一 virtio 偏差同 ELF `run-2017` 清除，记“不归因”；该行漏看 QEMU rc 的量具错误已修正并证红。第二轮 108/111 的 notify HANG、连带性能红格与 S5 标定失败分别由同 ELF `run-2135/2136` 清除，均记“不归因”；按单次 HANG 纪律重跑第三轮 110/111，唯一既有 FS-03 `t_sdkdemo` 偏差由同 ELF `run-2254` 清除，最终 **111/111 符合**，RTC/reset 行 `run-2253` 双仪器通过并退出 0；世纪/时区/epoch、RTC 写回、Firecracker 与三云仍未实现/未验证。
 
 **这一节只写实测过的。** 2026-11-21 的旧快照保留在 BACKLOG；不要再把旧容量或旧缺口当现状。
 

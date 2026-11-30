@@ -21,7 +21,7 @@
 - 隔离后的 reset 探测 `run-1507/1509` 合成自测六格全真，并读到 `port=0xcf9 value=0x0f width=8`；QEMU trace 同时记录 `memory_region_ops_write ... addr 0xcf9 value 0xf size 1 name 'lpc-reset-control'`，进程以 0 退出。
 - 把宽度从 8 改成 16，`run-1508` 的 `bad_width=false` 精确红并在写端口前退出 35；还原后 `run-1509` 复绿。
 - 三仪器判据自测：真实日志+trace 通过，空 trace 与错误退出码拒绝；把判据改成忽略 trace 后空 trace 断言精确红，还原复绿，证据 `build/s7-acpi-trace-mutant.log`。
-- 最终 111 行矩阵当轮 110/111，唯一既有 `ahci-scratch` 高 LBA 行失败；同 ELF `625b5fc8…` 单跑 `run-1627` **104/104 PASS**，记“不归因”，清除后 **111/111 符合**。reset 行 `run-1626` 三仪器通过并退出 0，证据 `build/s7-acpi-isolated-matrix.log` / `build/run-1626-trace.log`。
+- 最终 111 行矩阵当轮 110/111，唯一既有 `ahci-scratch` 高 LBA 行失败；同 ELF `625b5fc8…` 单跑 `run-1627` **104/104 PASS**，记“不归因”，清除后 **111/111 符合**。reset 行 `run-1626` 三仪器通过并退出 0，证据 `build/s7-acpi-isolated-matrix.log` / `build/run-1626-trace.log`。ADR-302 后将 RTC 读 trace 并入同一 `ACPI reset / RTC 双探测` 行，行数保持 111；最终第三轮矩阵同 ELF 清除后 **111/111 符合**，合并行 `run-2253` 通过。
 
 ## 4. 未验证边界
 

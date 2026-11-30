@@ -4956,7 +4956,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     if trace_events:
         trace_log = BUILD / f"run-{RUN_SEQ + 1:03d}-trace.log"
         trace_log.unlink(missing_ok=True)
-        cmd += ["-trace", f"enable={trace_events},file={trace_log}"]
+        for event in trace_events.split(","):
+            if event.strip():
+                cmd += ["-trace", f"enable={event.strip()}"]
+        cmd += ["-trace", f"file={trace_log}"]
         print("   + QEMU trace:", trace_log.name)
     # P2.5：只有设了开关才挂 QMP，且挂上之后超时**先取证再杀**
     qmp_port = int(os.environ.get("AURORA_QEMU_QMP") or 0)
@@ -10271,17 +10274,55 @@ def _top_pages_nondecreasing(log: str) -> bool:
     return ok_any
 
 
+def rtc_trace_advanced(trace: str, binary: bool) -> bool:
+    pending = None
+    reads: list[tuple[int, int]] = []
+    for line in trace.splitlines():
+        index = re.search(r"memory_region_ops_write .* addr 0x70 value 0x([0-9a-f]+) size 1 name 'rtc-index'", line)
+        if index:
+            value = int(index.group(1), 16)
+            pending = value & 0x7f if value & 0x80 else None
+            continue
+        detailed = re.search(r"mc146818_rtc_ioport_read \[0x([0-9a-f]+)\] -> 0x([0-9a-f]+)", line)
+        if detailed and pending is not None and int(detailed.group(1), 16) == pending:
+            reads.append((pending, int(detailed.group(2), 16)))
+            pending = None
+            continue
+        port = re.search(r"memory_region_ops_(?:read|write) .* addr 0x71 value 0x([0-9a-f]+) size 1 name 'rtc'", line)
+        if port and pending is not None:
+            reads.append((pending, int(port.group(1), 16)))
+            pending = None
+    target = (0x00, 0x02, 0x04, 0x07, 0x08, 0x09)
+    seconds: list[int] = []
+    position = 0
+    for register, value in reads:
+        if register != target[position]:
+            continue
+        if position == 0:
+            second = value if binary else (value >> 4) * 10 + (value & 0x0f)
+            if second <= 59:
+                seconds.append(second)
+        position += 1
+        if position == len(target):
+            position = 0
+    return len(seconds) >= 4 and len(set(seconds)) >= 2
+
+
 def check_acpi_reset(rc: int, log: str, trace: str) -> bool:
     marker = re.search(r"acpi-reset: port=(0x[0-9a-f]+) value=(0x[0-9a-f]+) width=8 ⇒ true", log)
     synthetic = re.search(r"acpi-reset-synthetic: .* ⇒ true", log) is not None
-    if rc != 0 or marker is None or not synthetic:
+    rtc = re.search(r"rtc-probe: .* binary=(true|false) hour24=(true|false) 走时=(true|false) ⇒ (true|false)", log)
+    if rc != 0 or marker is None or not synthetic or rtc is None or rtc.group(3) != "true" or rtc.group(4) != "true":
         return False
     port = int(marker.group(1), 16)
     value = int(marker.group(2), 16)
-    return re.search(
-        rf"memory_region_ops_write .* addr 0x{port:x} value 0x{value:x} size 1 name 'lpc-reset-control'",
-        trace,
-    ) is not None
+    return (
+        rtc_trace_advanced(trace, rtc.group(1) == "true")
+        and re.search(
+            rf"memory_region_ops_write .* addr 0x{port:x} value 0x{value:x} size 1 name 'lpc-reset-control'",
+            trace,
+        ) is not None
+    )
 
 
 def do_test(timeout: int) -> int:
@@ -10429,7 +10470,7 @@ def do_test(timeout: int) -> int:
     # "确实落到那块 qcow2 上"交给第二台仪器（qemu-io）。同一变体再跑一次也是幂等性检查。
     vvi, vvic, vvilog = do_run(["virtio-blk"], timeout)
     vblk_bad = check_vblk_write(vvilog)
-    vblk_verdict = "PASS" if not vblk_bad else "CONTENT-MISMATCH"
+    vblk_verdict = vvi if vvi != "PASS" else ("PASS" if not vblk_bad else "CONTENT-MISMATCH")
     for x in vblk_bad:
         print("    对账:", x)
     IMAGE.unlink(missing_ok=True)
@@ -11538,14 +11579,14 @@ def do_test(timeout: int) -> int:
     if not pv_ok:
         print("    对账: pvclock 合成原子页证人有一格不成立")
 
-    print("=== ACPI reset register ===")
-    arv, arrc, arlog = do_run(["acpi-reset-probe"], max(timeout, 60), trace_events="memory_region_ops_write")
+    print("=== ACPI reset / RTC 双探测 ===")
+    arv, arrc, arlog = do_run(["acpi-reset-probe"], max(timeout, 60), trace_events="memory_region_ops_read,memory_region_ops_write,mc146818_rtc_ioport_read")
     trace_log = BUILD / f"run-{RUN_SEQ:03d}-trace.log"
     trace_text = trace_log.read_text(encoding="utf-8", errors="replace") if trace_log.exists() else ""
     ar_ok = check_acpi_reset(arrc, arlog, trace_text)
     ar_verdict = "PASS" if ar_ok else "FAIL"
     if not ar_ok:
-        print("    对账: ACPI reset 未同时得到串口锚点、QEMU 端口写 trace 与 no-reboot 退出 0")
+        print("    对账: ACPI/RTC 未同时得到 RTC 读、reset 写、双合成自测与 no-reboot 退出 0")
 
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
@@ -11762,7 +11803,7 @@ def do_test(timeout: int) -> int:
         ("S5 1000重启/10000spawn长压力", s5s_verdict, s5src, "PASS", 33),
         ("AuroraFS /aurora只读产品闭环", aur_verdict, aurrc, "PASS", 33),
         ("S7 pvclock合成原子页", pv_verdict, pvrc, "PASS", 33),
-        ("ACPI reset register", ar_verdict, arrc, "PASS", 0),
+        ("ACPI reset / RTC 双探测", ar_verdict, arrc, "PASS", 0),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -11867,7 +11908,7 @@ def do_test(timeout: int) -> int:
         "S5 init服务监督与Pipe产品闭环": s5log,
         "AuroraFS /aurora只读产品闭环": aurlog,
         "S7 pvclock合成原子页": pvlog,
-        "ACPI reset register": arlog,
+        "ACPI reset / RTC 双探测": arlog,
         "S5 1000重启/10000spawn长压力": s5slog,
 
     }

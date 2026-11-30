@@ -755,6 +755,30 @@ fn stage_acpi_and_pci() {
 
 #[cfg(feature = "acpi-reset-probe")]
 fn stage_acpi_reset() {
+    crate::calibrate_clock_once();
+    let probe = match crate::time::rtc::probe_with(crate::clock::hz(), |register| {
+        // bit7 masks NMI while the CMOS index is selected; the probe ends in reset.
+        crate::serial::out8(0x70, 0x80 | (register & 0x7f));
+        crate::serial::in8(0x71)
+    }) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("rtc-probe: 读取失败 error={:?}", error);
+            exit::finish(exit::Code::Failed);
+        }
+    };
+    let first = probe.snapshot;
+    let time = first.wall_time;
+    crate::log_info!(
+        "rtc-probe: {}={:02}-{:02}-{:02} {:02}:{:02}:{:02} binary={} hour24={} 走时={} ⇒ {}",
+        if first.binary { "binary" } else { "bcd" },
+        time.year, time.month, time.day, time.hour, time.minute, time.second,
+        first.binary, first.hour24, probe.advanced, probe.advanced
+    );
+    if !probe.advanced {
+        crate::log_fatal!("rtc-probe: 真实走时失败");
+        exit::finish(exit::Code::Failed);
+    }
     if !acpi::reset_self_test() {
         crate::log_fatal!("acpi-reset: 合成解析自测失败");
         exit::finish(exit::Code::Failed);
