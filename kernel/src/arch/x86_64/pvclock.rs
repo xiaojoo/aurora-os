@@ -153,6 +153,57 @@ pub(crate) fn probe_all(now_tsc: u64) -> (usize, usize) {
 }
 
 #[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) struct Consistency {
+    pub samples: usize,
+    pub monotonic: bool,
+    pub stable: bool,
+    pub cross_cpu: bool,
+    pub ok: bool,
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn probe_consistency(first_now: u64, second_now: u64) -> Consistency {
+    let mut first = [None; crate::arch::x86_64::cpu::MAX_CPUS];
+    let mut second = [None; crate::arch::x86_64::cpu::MAX_CPUS];
+    let mut samples = 0usize;
+    for slot in 0..crate::arch::x86_64::cpu::MAX_CPUS {
+        if !crate::arch::x86_64::cpu::is_registered(slot) {
+            continue;
+        }
+        match (read_cpu(slot, first_now), read_cpu(slot, second_now)) {
+            (Ok(a), Ok(b)) => {
+                first[slot] = Some(a);
+                second[slot] = Some(b);
+                samples += 2;
+            }
+            (a, b) => {
+                for error in [a.err(), b.err()].into_iter().flatten() {
+                    let code = error.code();
+                    crate::log_warn!("kvm-pvclock: cpu={} 一致性读失败 error={:?} code={}", slot, error, code);
+                    note_error(slot, error);
+                }
+            }
+        }
+    }
+    let expected = crate::arch::x86_64::cpu::registered();
+    let mut monotonic = samples == expected * 2;
+    let mut stable = monotonic;
+    let mut first_max = 0u64;
+    let mut second_min = u64::MAX;
+    for slot in 0..crate::arch::x86_64::cpu::MAX_CPUS {
+        if let (Some(a), Some(b)) = (first[slot], second[slot]) {
+            monotonic &= b.system_ns >= a.system_ns;
+            stable &= a.flags & host_pvclock::TSC_STABLE != 0 && b.flags & host_pvclock::TSC_STABLE != 0;
+            first_max = first_max.max(a.system_ns);
+            second_min = second_min.min(b.system_ns);
+        }
+    }
+    let cross_cpu = stable && first_max <= second_min;
+    let ok = monotonic && stable && cross_cpu;
+    Consistency { samples, monotonic, stable, cross_cpu, ok }
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
 pub(crate) fn error_code(slot: usize) -> u32 {
     ERRORS.get(slot).map_or(u32::MAX, |value| value.load(Ordering::Acquire))
 }

@@ -28,7 +28,8 @@
 - 删除 4096 对齐检查使边界格 false、QEMU 退出 35；还原后四核复绿，证据 `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-restored.log`。
 - TCG 档 `run-1115` 以 Unsupported 拒绝并退出 35，不把非 KVM 跳过当通过。
 - 静态页方案不新增 unsafe；默认档不链接该探测路径。真实 KVM 后续仍可能受宿主/嵌套虚拟化形状影响，本轮只代表本机这一配置。
-- 最终 110 行矩阵 **110/110 全部符合、零偏差**；合成 pvclock 行 `run-1231` PASS，ELF `ed229c8e6fb9…`，证据 `build/s7-kvm-static-matrix.log`。
+- 最终 110 行矩阵 **110/110 全部符合、零偏差**；合成 pvclock 行 `run-1347` PASS，ELF `87036e979bf3…`，证据 `build/s7-consistency-matrix.log`。
+- 双轮同 TSC 快照在真实 KVM 四核得到 `样本=8 每核单调=true stable=true 跨核=true`；把跨核比较方向反转后 `run` 精确红在 `跨核=false`，还原复绿，证据 `build/s7-consistency-restored.log` / `build/s7-consistency-mutant.log`。该证据只支持本机四核配置，不构成迁移/挂起或三云结论。
 
 ## 5. 未验证边界
 

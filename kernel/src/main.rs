@@ -762,6 +762,17 @@ fn stage_kvm_pvclock() {
         exit::finish(exit::Code::Failed);
     }
     let (registered, read) = crate::arch::x86_64::pvclock::probe_all(crate::tsc::now());
+    let first_now = crate::tsc::now();
+    let mut spins = 0u32;
+    while crate::tsc::now() == first_now && spins < 1_000_000 {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    let consistency = crate::arch::x86_64::pvclock::probe_consistency(first_now, crate::tsc::now());
+    crate::log_info!(
+        "kvm-pvclock: 一致性 样本={} 每核单调={} stable={} 跨核={} ⇒ {}",
+        consistency.samples, consistency.monotonic, consistency.stable, consistency.cross_cpu, consistency.ok
+    );
     let expected = cpu::registered();
     let mut errors = 0usize;
     for slot in 0..cpu::MAX_CPUS {
@@ -769,10 +780,10 @@ fn stage_kvm_pvclock() {
             errors += 1;
         }
     }
-    let ok = bounds && errors == 0 && registered == expected && read == expected;
+    let ok = bounds && errors == 0 && registered == expected && read == expected && consistency.ok;
     crate::log_info!(
-        "kvm-pvclock: 判定 边界={} cpus={} 注册={} 读回={} 错误={} ⇒ {}",
-        bounds, expected, registered, read, errors, ok
+        "kvm-pvclock: 判定 边界={} cpus={} 注册={} 读回={} 错误={} 一致性={} ⇒ {}",
+        bounds, expected, registered, read, errors, consistency.ok, ok
     );
     if !ok {
         exit::finish(exit::Code::Failed);
