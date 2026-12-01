@@ -121,6 +121,7 @@ IPv6/TCP、xHCI 真设备探针与命令环切片、帧缓冲文本与窗口系�
 AsyncBlock 真异步核心与 AHCI/virtio-blk/NVMe 单槽适配、独立 ring3 完成通知 broker（ADR-259）。
 验签已接启动路径，但当前仍是**只检测不拒启**。
 S7d 另加两个终态探测档（默认关闭、互斥）：`acpi-reset-probe` 走 FADT 偏移 116 的 8-bit reset register（ADR-301），`acpi-s5-probe` 走偏移 172 的 16-bit `X_PM1a_CNT_BLK` GAS 写 `0x2000` 软关机（ADR-306），再加 RTC 世纪归属与 epoch 的 `rtc-epoch-probe`（ADR-307，隐含 `acpi-reset-probe` 的终态复位）；判定表因此是 **119 行**，两行各以自己的串口锚点 + QEMU trace 区域名 + 退出码 0 为判据（`acpi-cnt` 与 `lpc-reset-control` 互不冒充）。
+**2026-12-01 S7f（ADR-308）**：FADT 的 `IAPC_BOOT_ARCH`/`Flags` 偏移已按 ACPICA `struct acpi_table_fadt` 纠正 —— boot flags 是**偏移 109 的 u16**（旧代码读 96 的 u32，那是 C2/C3 延迟，本机 `0x0FFF0FFF`），`HW_REDUCED` 是**偏移 112 `Flags` 的 bit20**（旧代码读 108 的 bit19，那是 `APIC_PHYSICAL`；108 本身是 `Century`）。日志字段因此从 `boot_arch` 改名为 `boot_flags`；新内核用例 `t_acpi_fadt_offsets`（合成七格 + 真表按字面常量再读一遍）在 `run-19800` 与 96/96 ktests 一起通过，五条变异（112→108、109→96、bit20→19、u16→u8、真表按 96 读）全部证红。真机取值仍未验证。
 
 仍然开着的四个里程碑缺口（2026-11-26 复核）：
 1. **capability 的产品语义**——产品路径已接通，`dup` 共享游标，块设备失败统一 `-7=EIO`。

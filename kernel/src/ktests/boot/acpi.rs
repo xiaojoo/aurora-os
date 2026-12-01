@@ -107,7 +107,9 @@ ktest!(KT_ACPI_MADT, t_acpi_madt_shape);
 /// 不能等到 M5 才发现"没有 ECAM 地址"。
 fn t_acpi_fadt_and_mcfg() -> bool {
     let Some(s) = acpi::summary() else { return false };
-    let fadt_ok = s.fadt.map_or(false, |f| f.revision >= 2 && f.length >= 36 && f.boot_arch.is_some());
+    // ADR-308：字段名/偏移按 ACPICA `struct acpi_table_fadt` —— `boot_flags` 是 109 的 u16，
+    // 不是 96 的 u32（那是 C2/C3 延迟）。这里只判“这张表有没有那两格”。
+    let fadt_ok = s.fadt.map_or(false, |f| f.revision >= 2 && f.length >= 36 && f.boot_flags.is_some());
     let mcfg_ok = s.mcfg_base.map_or(false, |b| b & (1024 * 1024 - 1) == 0 && b != 0)
         && s.mcfg_bus_start.map_or(false, |b| s.mcfg_bus_end.map_or(false, |e| b <= e));
     let iommu_ok = s.dmar_host_address_width.map_or(true, |w| (39..=57).contains(&w));
@@ -115,6 +117,61 @@ fn t_acpi_fadt_and_mcfg() -> bool {
     fadt_ok && mcfg_ok && iommu_ok
 }
 ktest!(KT_ACPI_SHAPES, t_acpi_fadt_and_mcfg);
+
+/// ADR-308：FADT 的 `IAPC_BOOT_ARCH` / `Flags` 偏移判据。
+///
+/// 两条腿：①`acpi::fadt_self_test()` 的合成七格（纯函数，可脱离固件证伪）；
+/// ②对**这张真表**用字面常量 109/112 再读一遍，与解析器给出的值逐位比对 ——
+/// 偏移写错时合成表会跟着一起错（两边同源），只有真表能把它拆开。
+fn t_acpi_fadt_offsets() -> bool {
+    let synthetic = acpi::fadt_self_test();
+    let Some(f) = acpi::summary().and_then(|s| s.fadt) else {
+        crate::log_fatal!("acpi-fadt: 没有 FADT 快照，偏移判据无从对账");
+        return false;
+    };
+    let tables = acpi::summary().map_or(0, |s| s.tables);
+    let Some(t) = (0..tables).find_map(|i| acpi::table(i).filter(|t| t.matches(b"FACP"))) else {
+        crate::log_fatal!("acpi-fadt: 登记表里没有 FACP");
+        return false;
+    };
+    if t.length < 116 {
+        crate::log_fatal!("acpi-fadt: 表长 {} < 116，偏移 112 的 Flags 读不到", t.length);
+        return false;
+    }
+    // SAFETY: 表头 Length 已声明 ≥116 且整表校验和已过，下面每个字节都落在表内；
+    // 读法是逐字节 volatile，与 acpi.rs 的 read_bytes 同一前提（单核、IF=0 的启动阶段）。
+    let live = unsafe {
+        let base = t.va as usize;
+        let b0 = core::ptr::read_volatile((base + 109) as *const u8);
+        let b1 = core::ptr::read_volatile((base + 110) as *const u8);
+        let l0 = core::ptr::read_volatile((base + 96) as *const u8);
+        let l1 = core::ptr::read_volatile((base + 97) as *const u8);
+        let mut flags = [0u8; 4];
+        for (i, slot) in flags.iter_mut().enumerate() {
+            *slot = core::ptr::read_volatile((base + 112 + i) as *const u8);
+        }
+        (
+            u16::from_le_bytes([b0, b1]),
+            u32::from_le_bytes(flags),
+            u16::from_le_bytes([l0, l1]),
+        )
+    };
+    let (live_boot, live_flags, latency96) = live;
+    let parsed_boot = f.boot_flags == Some(live_boot);
+    let parsed_red = f.hw_reduced == Some(live_flags & (1 << 20) != 0);
+    // `IAPC_BOOT_ARCH` 在 ACPI 2.0..6.x 只定义 bit0..=5；高位出现说明读错了格子。
+    let shape = live_boot & !0x003f == 0;
+    // 偏移 96 是 C2/C3 延迟：它若与 boot flags 恰好相等，这条判据就分辨不出偏移错误。
+    let latency_distinct = latency96 != live_boot;
+    let ok = synthetic && parsed_boot && parsed_red && shape && latency_distinct;
+    crate::log_info!(
+        "acpi-fadt: synthetic={} boot_flags={:#06x} flags={:#010x} hw_reduced={} 解析一致={}/{} 高6位零={} 96≠109={} ⇒ {}",
+        synthetic, live_boot, live_flags, live_flags & (1 << 20) != 0,
+        parsed_boot, parsed_red, shape, latency_distinct, ok
+    );
+    ok
+}
+ktest!(KT_ACPI_FADT_OFFSETS, t_acpi_fadt_offsets);
 
 /// ADR-014 的第一条待核实项**用实测关闭**：limine 的 MP 响应与 MADT 是两台独立仪器，
 /// 它们对"这台机器有几个 CPU、LAPIC id 是多少"必须给出相容的答案。

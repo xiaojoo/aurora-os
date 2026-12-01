@@ -14,10 +14,10 @@
 | U3 | DMA 与设备共享内存 | 13 |
 | U4 | 并发共享状态与 UnsafeCell | 237 |
 | U5 | 用户指针与地址空间访问 | 154 |
-总计 782 处。U1 125 · U2 185 · U3 13 · U4 237 · U5 179 · U6 43
+总计 783 处。U1 125 · U2 185 · U3 13 · U4 237 · U5 179 · U6 44
 | U1 | 架构入口与特殊寄存器 | 124 |
 | U5 | 用户指针与地址空间访问 | 179 |
-| U6 | 诊断路径的有限现场读取 | 43 |
+| U6 | 诊断路径的有限现场读取 | 44 |
 
 ### capability/handle
 
@@ -368,6 +368,7 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 | 类别 | 行 | 形状 |
 |---|---|---|
 | U6 | 33 | `let got = unsafe { core::ptr::read_volatile((raw as *const u8).add(i)) }; if got != SIG[i] { crate::log_fatal!` |
+| U6 | 143 | `let live = unsafe {` （ADR-308：按字面常量 109/110/112..116 对真 FACP 再读一遍，长度已声明 ≥116、整表校验和已过） |
 
 ### ktests/diag/crash
 

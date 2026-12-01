@@ -169,9 +169,13 @@ pub struct Pm1ControlRegister {
 pub struct Fadt {
     pub revision: u8,
     pub length: usize,
-    /// Boot Architecture Flags（rev>=2.0 偏移 96，u32）；不足长度的表读不到就是 None
-    pub boot_arch: Option<u32>,
-    /// rev>=3 偏移 108 的 flags：bit19 = HW-reduced platform
+    /// `IAPC_BOOT_ARCH`（ACPICA `struct acpi_table_fadt` 偏移 **109**，**u16**；ACPI 2.0 起）。
+    /// 不是偏移 96：96 是 `P_LVL2_LAT`/`P_LVL3_LAT` 那一对 u16，本机读出来是 0x0FFF0FFF
+    /// （QEMU 用它表示“C2/C3 不支持”）。表短于 111 字节 ⇒ `None`。
+    pub boot_flags: Option<u16>,
+    /// `Flags`（ACPICA 偏移 **112**，u32）里的 **bit20 `HW_REDUCED`**（ACPI 5.0 起）。
+    /// 不是偏移 108 的 bit19：108 是 `Century`（CMOS 索引，本机 0x32），
+    /// 而 bit19 是 `APIC_PHYSICAL`（xAPIC 目的模式）。表短于 116 字节 ⇒ `None`。
     pub hw_reduced: Option<bool>,
     /// 偏移 116 的 12 字节 Reset Register GAS + 偏移 128 的 reset value。
     #[cfg(feature = "acpi-reset-probe")]
@@ -734,14 +738,89 @@ pub(crate) fn pm1a_cnt_self_test() -> bool {
     ok
 }
 
+/// `IAPC_BOOT_ARCH` 在 ACPICA `struct acpi_table_fadt` 里的**字节**偏移（u16，ACPI 2.0 起）。
+pub const FADT_BOOT_FLAGS_OFF: usize = 109;
+/// `Flags` 的字节偏移（u32，ACPI 1.0 起）。
+pub const FADT_FLAGS_OFF: usize = 112;
+/// `Flags` 里 `HW_REDUCED` 的位号（ACPI 5.0 起）。
+pub const FADT_HW_REDUCED_BIT: u32 = 20;
+
+/// 纯解码：`IAPC_BOOT_ARCH`（u16）。`rev1` 的表这一格是保留位，`None` 不表示“读不到”。
+pub fn decode_boot_flags(bytes: &[u8], revision: u8) -> Result<Option<u16>, AcpiError> {
+    if revision < 2 {
+        return Ok(None);
+    }
+    if bytes.len() < FADT_BOOT_FLAGS_OFF + 2 {
+        return Err(AcpiError::Truncated);
+    }
+    Ok(Some(u16::from_le_bytes([
+        bytes[FADT_BOOT_FLAGS_OFF],
+        bytes[FADT_BOOT_FLAGS_OFF + 1],
+    ])))
+}
+
+/// 纯解码：`Flags`（u32）里的 `HW_REDUCED` 位。
+pub fn decode_hw_reduced(bytes: &[u8], revision: u8) -> Result<Option<bool>, AcpiError> {
+    if revision < 2 {
+        return Ok(None);
+    }
+    if bytes.len() < FADT_FLAGS_OFF + 4 {
+        return Err(AcpiError::Truncated);
+    }
+    let flags = u32::from_le_bytes([
+        bytes[FADT_FLAGS_OFF],
+        bytes[FADT_FLAGS_OFF + 1],
+        bytes[FADT_FLAGS_OFF + 2],
+        bytes[FADT_FLAGS_OFF + 3],
+    ]);
+    Ok(Some(flags & (1 << FADT_HW_REDUCED_BIT) != 0))
+}
+
+/// ADR-308 的合成自测：七格必须**各自**能分辨，少一格就等于判据在空转。
+/// 1. 正确布局读得出 `boot_flags`/`hw_reduced`；
+/// 2. 偏移 96 的 C2/C3 延迟（0x0FFF0FFF）**不许**被当成 boot_flags；
+/// 3. 108 的 `Century`（0x32）与 112 的 flags 只隔 3 字节，改 108 必须改变结论；
+/// 4. `HW_REDUCED` 是 bit20 不是 bit19：只置 bit19 时结论必须是 `false`；
+/// 5. `boot_flags` 是 u16 不是 u8：高字节（bit8=NO_CMOS_RTC）必须读得出来；
+/// 6. 短表必须 `Truncated`，不许静默给出 `false`。
+pub fn fadt_self_test() -> bool {
+    let mut bytes = [0u8; 116];
+    bytes[FADT_BOOT_FLAGS_OFF] = 0x02;
+    bytes[FADT_BOOT_FLAGS_OFF + 1] = 0x01;
+    bytes[FADT_FLAGS_OFF + 2] = 0x10; // bit20
+    let ok_boot = matches!(decode_boot_flags(&bytes, 3), Ok(Some(0x0102)));
+    let ok_red = matches!(decode_hw_reduced(&bytes, 3), Ok(Some(true)));
+    let mut latency = bytes;
+    latency[96..100].copy_from_slice(&0x0FFF_0FFFu32.to_le_bytes());
+    let latency_ignored = matches!(decode_boot_flags(&latency, 3), Ok(Some(0x0102)));
+    let mut moved = bytes;
+    moved[108] = 0x32;
+    let century_not_flags = matches!(decode_hw_reduced(&moved, 3), Ok(Some(true)));
+    let mut bit19 = bytes;
+    bit19[FADT_FLAGS_OFF + 2] = 0x08; // bit19 only
+    let bit_number = matches!(decode_hw_reduced(&bit19, 3), Ok(Some(false)));
+    let wide = matches!(decode_boot_flags(&bytes, 3), Ok(Some(v)) if v & 0x0100 != 0);
+    let short = matches!(decode_boot_flags(&bytes[..110], 3), Err(AcpiError::Truncated))
+        && matches!(decode_hw_reduced(&bytes[..115], 3), Err(AcpiError::Truncated));
+    let ok = ok_boot && ok_red && latency_ignored && century_not_flags && bit_number && wide && short;
+    crate::log_info!(
+        "acpi-fadt-synthetic: boot={} hw_reduced={} latency_ignored={} century_not_flags={} bit20={} u16={} truncated={} ⇒ {}",
+        ok_boot, ok_red, latency_ignored, century_not_flags, bit_number, wide, short, ok
+    );
+    ok
+}
+
 /// FADT：取固定布局字段；可选 reset 的缺失/不支持单独记录，不使整表解析失败。
 fn parse_fadt(t: &TableRef) -> Result<Fadt, AcpiError> {
-    let boot_arch = if t.length >= 100 { Some(read_u32(t.va + 96)?) } else { None };
-    let hw_reduced = if t.length >= 112 { Some(read_u32(t.va + 108)? & (1 << 19) != 0) } else { None };
+    let mut head = [0u8; FADT_FLAGS_OFF + 4];
+    let head_len = core::cmp::min(t.length, head.len());
+    read_bytes(t.va, &mut head[..head_len])?;
+    let boot_flags = decode_boot_flags(&head[..head_len], t.revision).ok().flatten();
+    let hw_reduced = decode_hw_reduced(&head[..head_len], t.revision).ok().flatten();
     let mut fadt = Fadt {
         revision: t.revision,
         length: t.length,
-        boot_arch,
+        boot_flags,
         hw_reduced,
         #[cfg(feature = "acpi-reset-probe")]
         reset: None,
@@ -756,7 +835,10 @@ fn parse_fadt(t: &TableRef) -> Result<Fadt, AcpiError> {
     };
     #[cfg(feature = "rtc-epoch-probe")]
     {
-        fadt.century = if t.length >= 109 { read_u8(t.va + 108)? } else { 0 };
+        // `Century` 紧贴 `IAPC_BOOT_ARCH` 之前，且 ACPICA 在这两者之间留了 3 字节
+        // `reserved[3]`（ACPICA `struct acpi_table_fadt` 的布局）。所以 108 只放得下 1 字节，
+        // 109 起的 u16 才是 boot flags —— 见 ADR-308。
+        fadt.century = if t.length >= FADT_BOOT_FLAGS_OFF { read_u8(t.va + 108)? } else { 0 };
     }
     #[cfg(feature = "acpi-reset-probe")]
     {

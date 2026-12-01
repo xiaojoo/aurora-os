@@ -702,7 +702,10 @@ fn stage_acpi_and_pci() {
             );
         }
         if let Some(f) = s.fadt {
-            crate::log_info!("acpi: fadt rev={} len={} boot_arch={:?} hw_reduced={:?}", f.revision, f.length, f.boot_arch, f.hw_reduced);
+            crate::log_info!(
+                "acpi: fadt rev={} len={} boot_flags={:?} hw_reduced={:?}",
+                f.revision, f.length, f.boot_flags, f.hw_reduced
+            );
         }
         crate::log_info!(
             "acpi: mcfg={:?} bus={}..{} dmar_haw={:?} dmar_flags={:?} ivrs={}",
