@@ -1,6 +1,9 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use host_pvclock::{PvclockError, Reading};
+use host_pvclock::{
+    clocksource_baseline_ns, select_clocksource, uptime_us_since_baseline, ClockSource,
+    ClocksourceEvidence, PvclockError, Reading, TSC_STABLE,
+};
 
 #[repr(C, align(4096))]
 pub struct PvclockPage {
@@ -43,6 +46,10 @@ static REGISTERED: [core::sync::atomic::AtomicBool; crate::arch::x86_64::cpu::MA
 #[cfg(feature = "kvm-pvclock-probe")]
 static ERRORS: [AtomicU32; crate::arch::x86_64::cpu::MAX_CPUS] =
     [const { AtomicU32::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
+#[cfg(feature = "kvm-pvclock-probe")]
+static CLOCK_SELECTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "kvm-pvclock-probe")]
+static CLOCK_BASE_NS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "kvm-pvclock-probe")]
 #[derive(Debug)]
@@ -52,6 +59,9 @@ pub enum KvmError {
     InvalidPhys,
     MsrMismatch { msr: u32, phys: u64, seen: u64 },
     NotRegistered,
+    NotStable,
+    Uncalibrated,
+    Backwards,
     Host(PvclockError),
 }
 
@@ -64,6 +74,9 @@ impl KvmError {
             Self::InvalidPhys => 3,
             Self::MsrMismatch { .. } => 4,
             Self::NotRegistered => 5,
+            Self::NotStable => 7,
+            Self::Uncalibrated => 8,
+            Self::Backwards => 9,
             Self::Host(_) => 6,
         }
     }
@@ -214,4 +227,98 @@ pub(crate) fn note_error(slot: usize, error: KvmError) {
     if let Some(cell) = ERRORS.get(slot) {
         cell.store(code, Ordering::Release);
     }
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn selected() -> bool {
+    CLOCK_SELECTED.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+fn uptime_with(now_tsc: u64) -> Option<u64> {
+    let slot = crate::arch::x86_64::cpu::self_slot();
+    let reading = read_cpu(slot, now_tsc).ok()?;
+    if reading.flags & TSC_STABLE == 0 {
+        return None;
+    }
+    uptime_us_since_baseline(reading.system_ns, CLOCK_BASE_NS.load(Ordering::Acquire))
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn uptime_or_fallback(now_tsc: u64) -> Option<Option<u64>> {
+    if !selected() {
+        return None;
+    }
+    Some(uptime_with(now_tsc))
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn try_switch_clocksource(
+    now_tsc: u64,
+    before_us: u64,
+    online: usize,
+    registered: usize,
+    read: usize,
+    errors: usize,
+    cross_cpu_consistent: bool,
+) -> Result<(), KvmError> {
+    let slot = crate::arch::x86_64::cpu::self_slot();
+    let first = read_cpu(slot, now_tsc)?;
+    let features = crate::arch::x86_64::cpuid::detect();
+    crate::log_info!(
+        "clocksource: cpuid kvm={} new={} stable={}",
+        features.kvm, features.kvm_clock2, features.kvm_stable_bit
+    );
+    let Some(baseline_ns) = clocksource_baseline_ns(first.system_ns, before_us) else {
+        return Err(KvmError::Backwards);
+    };
+    let evidence = ClocksourceEvidence {
+        kvm: features.kvm,
+        clocksource2: features.kvm_clock2,
+        stable_capability: features.kvm_stable_bit,
+        all_cpus_registered: online != 0 && registered == online,
+        all_cpus_read: online != 0 && read == online,
+        no_errors: errors == 0,
+        cross_cpu_consistent,
+        calibrated: true,
+        current_cpu_stable: first.flags & TSC_STABLE != 0,
+        baseline_nonnegative: true,
+    };
+    if select_clocksource(evidence) != ClockSource::KvmPvclock {
+        return Err(if evidence.current_cpu_stable {
+            KvmError::Unsupported
+        } else {
+            KvmError::NotStable
+        });
+    }
+    CLOCK_BASE_NS.store(baseline_ns, Ordering::Release);
+    CLOCK_SELECTED.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn verify_after_switch(before_us: u64, after_us: Option<u64>) -> Result<(), KvmError> {
+    match after_us {
+        Some(after_us) if after_us >= before_us => {
+            crate::log_info!(
+                "clocksource: 源=kvm-pvclock 基线ns={} 前={}us 后={}us 连续=true ⇒ true",
+                CLOCK_BASE_NS.load(Ordering::Acquire), before_us, after_us
+            );
+            Ok(())
+        }
+        Some(_) => {
+            disable();
+            Err(KvmError::Backwards)
+        }
+        None => {
+            disable();
+            Err(KvmError::NotStable)
+        }
+    }
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub(crate) fn disable() {
+    CLOCK_SELECTED.store(false, Ordering::Release);
+    CLOCK_BASE_NS.store(0, Ordering::Release);
 }

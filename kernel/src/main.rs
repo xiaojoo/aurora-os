@@ -833,6 +833,32 @@ fn stage_kvm_pvclock() {
         "kvm-pvclock: 判定 边界={} cpus={} 注册={} 读回={} 错误={} 一致性={} ⇒ {}",
         bounds, expected, registered, read, errors, consistency.ok, ok
     );
+    let before_us = clock::uptime_micros();
+    let switch = match before_us {
+        Some(before_us) if ok => crate::arch::x86_64::pvclock::try_switch_clocksource(
+            crate::tsc::now(), before_us, expected, registered, read, errors, consistency.ok,
+        ),
+        Some(_) => Err(crate::arch::x86_64::pvclock::KvmError::Unsupported),
+        None => Err(crate::arch::x86_64::pvclock::KvmError::Uncalibrated),
+    };
+    let switch_ok = match switch {
+        Ok(()) => crate::arch::x86_64::pvclock::verify_after_switch(
+            before_us.unwrap_or(0), clock::uptime_micros(),
+        ).is_ok(),
+        Err(error) => {
+            crate::log_warn!("clocksource: 切换被拒 error={:?}", error);
+            false
+        }
+    };
+    let ok = ok && switch_ok;
+    let source = if crate::arch::x86_64::pvclock::selected() {
+        "kvm-pvclock"
+    } else {
+        "pit-tsc"
+    };
+    crate::log_info!(
+        "clocksource: 判定 源={} 切换={} ⇒ {}", source, switch_ok, ok,
+    );
     if !ok {
         exit::finish(exit::Code::Failed);
     }

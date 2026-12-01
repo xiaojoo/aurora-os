@@ -22,6 +22,57 @@ pub enum PvclockError {
     Overflow,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockSource {
+    PitTsc,
+    KvmPvclock,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClocksourceEvidence {
+    pub kvm: bool,
+    pub clocksource2: bool,
+    pub stable_capability: bool,
+    pub all_cpus_registered: bool,
+    pub all_cpus_read: bool,
+    pub no_errors: bool,
+    pub cross_cpu_consistent: bool,
+    pub calibrated: bool,
+    pub current_cpu_stable: bool,
+    pub baseline_nonnegative: bool,
+}
+
+impl ClocksourceEvidence {
+    pub fn qualifies(&self) -> bool {
+        self.kvm
+            && self.clocksource2
+            && self.stable_capability
+            && self.all_cpus_registered
+            && self.all_cpus_read
+            && self.no_errors
+            && self.cross_cpu_consistent
+            && self.calibrated
+            && self.current_cpu_stable
+            && self.baseline_nonnegative
+    }
+}
+
+pub fn select_clocksource(evidence: ClocksourceEvidence) -> ClockSource {
+    if evidence.qualifies() {
+        ClockSource::KvmPvclock
+    } else {
+        ClockSource::PitTsc
+    }
+}
+
+pub fn clocksource_baseline_ns(system_ns: u64, uptime_us: u64) -> Option<u64> {
+    system_ns.checked_sub(uptime_us.checked_mul(1_000)?)
+}
+
+pub fn uptime_us_since_baseline(system_ns: u64, baseline_ns: u64) -> Option<u64> {
+    system_ns.checked_sub(baseline_ns).map(|ns| ns / 1_000)
+}
+
 fn read_u64_with(mut read: impl FnMut(usize) -> u32, offset: usize) -> u64 {
     u64::from(read(offset)) | (u64::from(read(offset + 4)) << 32)
 }
@@ -206,5 +257,63 @@ mod tests {
         let first = must(read_stable(&bytes, 1_500, 0));
         let second = must(read_stable(&bytes, 1_600, 0));
         assert!(second.system_ns >= first.system_ns);
+    }
+
+    #[test]
+    fn clocksource_selection_requires_complete_evidence() {
+        let evidence = ClocksourceEvidence {
+            kvm: true,
+            clocksource2: true,
+            stable_capability: true,
+            all_cpus_registered: true,
+            all_cpus_read: true,
+            no_errors: true,
+            cross_cpu_consistent: true,
+            calibrated: true,
+            current_cpu_stable: true,
+            baseline_nonnegative: true,
+        };
+        assert_eq!(select_clocksource(evidence), ClockSource::KvmPvclock);
+    }
+
+    #[test]
+    fn missing_any_clocksource_evidence_falls_back_to_pit_tsc() {
+        let base = ClocksourceEvidence {
+            kvm: true,
+            clocksource2: true,
+            stable_capability: true,
+            all_cpus_registered: true,
+            all_cpus_read: true,
+            no_errors: true,
+            cross_cpu_consistent: true,
+            calibrated: true,
+            current_cpu_stable: true,
+            baseline_nonnegative: true,
+        };
+        for index in 0..10 {
+            let mut evidence = base;
+            match index {
+                0 => evidence.kvm = false,
+                1 => evidence.clocksource2 = false,
+                2 => evidence.stable_capability = false,
+                3 => evidence.all_cpus_registered = false,
+                4 => evidence.all_cpus_read = false,
+                5 => evidence.no_errors = false,
+                6 => evidence.cross_cpu_consistent = false,
+                7 => evidence.calibrated = false,
+                8 => evidence.current_cpu_stable = false,
+                _ => evidence.baseline_nonnegative = false,
+            }
+            assert_eq!(select_clocksource(evidence), ClockSource::PitTsc, "missing evidence {index}");
+        }
+    }
+
+    #[test]
+    fn clocksource_baseline_preserves_continuity_and_rejects_backwards_time() {
+        assert_eq!(clocksource_baseline_ns(5_000_000, 2_000), Some(3_000_000));
+        assert_eq!(uptime_us_since_baseline(3_004_000, 3_000_000), Some(4));
+        assert_eq!(clocksource_baseline_ns(1_000, 2), None);
+        assert_eq!(uptime_us_since_baseline(2_999_999, 3_000_000), None);
+        assert_eq!(clocksource_baseline_ns(1, u64::MAX / 999), None);
     }
 }

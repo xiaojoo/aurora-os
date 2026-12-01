@@ -6,7 +6,7 @@ Limine 引导，主要在 QEMU（q35 / ich9-ahci / OVMF）中验证。
 
 ## 权威资料与优先级
 
-`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **303**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
+`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **305**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
 `BACKLOG.md`（逐轮实测与欠账的唯一来源）；`docs/architecture/crates.toml`、`module-interfaces.toml`、`module-dependencies.md` 与 `lock-order.md`；
 `docs/security/unsafe-whitelist.toml`。
 
@@ -105,6 +105,8 @@ S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒
 **2026-11-30 S7 RTC 首片**：ADR-302 增 `acpi-reset-probe` 内的 RTC/CMOS 只读探测，覆盖 UIP 有界等待、Status B 的 BCD/二进制与 12/24 小时、双读跨秒与日期校验；不新增 syscall/date，RTC WallTime 不与 TSC Monotonic 互换。独立阶段 `run-1674` 读出 `26-11-30 08:45:19` 并走时；并入 reset 特性后同一行验证 RTC 读与 reset 写。首版任意 0x71 trace 会被 OVMF 提前命中，已强化为 bit7 NMI 屏蔽索引、四次完整时间序列与两个秒值；CMOS 访问期间屏蔽 NMI，探针随后复位，`time` 不反向依赖 integration。组合探针 `run-1898` PASS，两档构建、`check 25/25`、两档 ktests 通过。首轮矩阵 110/111，唯一 virtio 偏差同 ELF `run-2017` 清除，记“不归因”；该行漏看 QEMU rc 的量具错误已修正并证红。第二轮 108/111 的 notify HANG、连带性能红格与 S5 标定失败分别由同 ELF `run-2135/2136` 清除，均记“不归因”；按单次 HANG 纪律重跑第三轮 110/111，唯一既有 FS-03 `t_sdkdemo` 偏差由同 ELF `run-2254` 清除，最终 **111/111 符合**，RTC/reset 行 `run-2253` 双仪器通过并退出 0；世纪/时区/epoch、RTC 写回、Firecracker 与三云仍未实现/未验证。
 
 **2026-11-30 S6 签名更新启动片**：ADR-011/303 在已有默认关闭的 `aurorafs` 隔离边界内增开发签名更新闸门：在 264_200 扇区读 `AURORAUP`，只接受 Staged 候选且摘要绑定同跑已验签 payload；包读取/验签/记录/策略失败均 BOOT-INVALID，默认 detect-only 不变。初版新增独立 Cargo 特性使 `ahci-scratch` 同 ELF `839d06ec…` 连续两次 `t_ahci_recovery` 失败；复用 `aurorafs` 边界后 `run-2391` PASS，有效 `run-2394/2403` PASS，五类拒启 `run-2395…2399` 全红，三类内核变异 `run-2400…2402` 证伪后还原复绿。判定表 117 行；WSL nightly Miri 92/92，最终矩阵 **117/117 全部符合、零偏差**。生产钥匙、认证槽位、真实 A/B 切换与真实断电/更新中断仍未验证。
+
+**2026-12-01 S7 时钟源切换与 AHCI 二义读回收口**：ADR-304 在既有 `kvm-pvclock-probe` 边界内完成十项证据选择、连续基线切换和失败关闭回退；`host-pvclock` **13/13**、六包 **437/437**、Miri **13/13**。真实 WSL KVM `run-3459/3460` 四核注册、稳定读回、跨核一致与 clocksource 判定全真；忽略 clocksource2、跨核一致性和 CPU 读回三种变异 `run-3461/3462/3463` 均拒绝切换。ADR-305 修复 `PxCI=0` 同时表示未发射/已完成的二义性，用 D2H+PRDBC 哨兵区分，`ahci-scratch` 同 ELF `7aea9510…` `run-2848/2849` 连续 PASS。默认/探测两档构建与 `check 25/25`；最终 117 行链 `build/s7-clocksource-matrix.log` 为 116 直接符合，边沿与资源泄漏两行分别由同 ELF `run-3835` PASS、`run-3587` 预期 FAIL 清除，记“不归因”，清除后 **117/117 符合**。迁移/挂起、Firecracker、三云和真机仍未验证。
 
 **这一节只写实测过的。** 2026-11-21 的旧快照保留在 BACKLOG；不要再把旧容量或旧缺口当现状。
 

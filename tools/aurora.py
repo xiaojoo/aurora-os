@@ -44,7 +44,8 @@ if hasattr(sys.stderr, "reconfigure"):
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".tools"
-CARGO = TOOLS / "cargo" / "bin" / "cargo.exe"
+# Windows 默认沿用仓库内置 cargo；跨环境验证通过 AURORA_CARGO 指向本机 cargo。
+CARGO = Path(os.environ.get("AURORA_CARGO", TOOLS / "cargo" / "bin" / "cargo.exe"))
 TARGET = "x86_64-unknown-none"
 # `AURORA_BUILD` 让并发实测各用一套产物目录（BACKLOG §466）。
 #
@@ -79,7 +80,8 @@ KDUMP_NEGATIVE_LINES = {
     "kdump-busy-port": ("error.a=0x1", "error.b=0x0"),
 }
 
-QEMU = TOOLS / "qemu" / "qemu-system-x86_64.exe"
+# Windows 默认沿用仓库内置 QEMU；WSL/KVM 验证通过 AURORA_QEMU 指向本机 qemu-system-x86_64。
+QEMU = Path(os.environ.get("AURORA_QEMU", TOOLS / "qemu" / "qemu-system-x86_64.exe"))
 
 def kernel_src(name: str, in_tests: bool = False) -> Path:
     """按**模块名**取 `kernel/src` 下的一个源文件，不写死目录层。
@@ -127,7 +129,7 @@ QEMU_SMP = "4"
 # 为什么要有它：§472 记的「TCG 慢 20 倍」从来只有**推断**没有直接测量，
 # 而它污染整链读数（§479：39 条不符合里 35 条是慢）。要分离「代码慢」与
 # 「模拟器慢」，唯一干净的对照是**同一份镜像换加速器跑**。
-# 取值：""（默认，TCG）/ "tcg" / "whpx"。
+# 取值：""（默认，TCG）/ "tcg" / "whpx" / "kvm"（仅显式跨环境验证）。
 QEMU_ACCEL = ""
 QEMU_MEM = "512M"
 # 第 30 行的窗口按"每秒几万条 raise"的量级定，不是按一次观测值定（BACKLOG 71）
@@ -3275,8 +3277,13 @@ def ovmf_files() -> tuple[Path, Path]:
     必须用两块 pflash：unit0 = code(只读) + unit1 = vars(可写副本)。
     share 目录布局随版本变过，所以先查已知位置再递归搜，找不到就点名搜过哪里。
     """
+    env_code = os.environ.get("AURORA_OVMF_CODE")
+    env_vars = os.environ.get("AURORA_OVMF_VARS")
+    if env_code and env_vars:
+        return Path(env_code), Path(env_vars)
     root = TOOLS / "qemu"
-    shares = [d for d in (root / "share" / "qemu", root / "share") if d.exists()]
+    shares = [d for d in (root / "share" / "qemu", root / "share",
+                           Path("/usr/share/qemu"), Path("/usr/share/OVMF")) if d.exists()]
     if not shares:
         sys.exit(f"找不到 {root} 下的 share 目录，QEMU 未就位？")
 
@@ -9459,6 +9466,33 @@ def update_host_witness(kind: str, log: str) -> list[str]:
     return bad
 
 
+def clocksource_kvm_witness(log: str, cpus: int = 4) -> list[str]:
+    bad: list[str] = []
+    cpuid = re.search(r"clocksource: cpuid kvm=(true|false) new=(true|false) stable=(true|false)", log)
+    probe = re.search(
+        r"kvm-pvclock: 判定 边界=true cpus=(\d+) 注册=(\d+) 读回=(\d+) 错误=(\d+) 一致性=(true|false) ⇒ true",
+        log,
+    )
+    switch = re.search(
+        r"clocksource: 源=kvm-pvclock 基线ns=(\d+) 前=(\d+)us 后=(\d+)us 连续=true ⇒ true",
+        log,
+    )
+    verdict = re.search(r"clocksource: 判定 源=kvm-pvclock 切换=true ⇒ true", log)
+    if cpuid is None or cpuid.groups() != ("true", "true", "true"):
+        bad.append("真实 KVM 未同时报告 kvm/new/stable 三项能力")
+    if probe is None or int(probe.group(1)) != cpus or int(probe.group(2)) != cpus or int(probe.group(3)) != cpus:
+        bad.append(f"真实 KVM 未达到四核注册与读回（期望 {cpus}）")
+    elif probe.group(4) != "0" or probe.group(5) != "true":
+        bad.append("真实 KVM 注册错误或跨核一致性未关闭")
+    if switch is None:
+        bad.append("缺少 kvm-pvclock 切换、基线或前后连续读数")
+    elif int(switch.group(2)) > int(switch.group(3)):
+        bad.append("切换后的 uptime 早于切换前")
+    if verdict is None:
+        bad.append("缺少 clocksource 最终判定")
+    return bad
+
+
 def gpt_fault_image(kind: str) -> bytes:
     """按计划造出"改过之后应当长什么样"的整块盘字节（证人与注入共用这一份计算）。"""
     import binascii
@@ -11770,8 +11804,8 @@ def do_test(timeout: int) -> int:
 
     print("=== S7 pvclock 合成原子页 ===")
     pvv, pvrc, pvlog = do_run(["pvclock-probe"], max(timeout, 60))
-    pvm = re.search(r"pvclock-synthetic: 对齐=(true|false) 稳定读=(true|false) 奇版本拒=(true|false) 坏shift拒=(true|false) ⇒ (true|false)", pvlog)
-    pv_ok = pvv == "PASS" and pvm is not None and pvm.group(5) == "true"
+    pvm = re.search(r"pvclock-synthetic: 对齐=(true|false) 稳定读=(true|false) 奇版本拒=(true|false) 坏shift拒=(true|false) 源选择=(true|false) 缺证据拒=(true|false) 连续=(true|false) ⇒ (true|false)", pvlog)
+    pv_ok = pvv == "PASS" and pvm is not None and all(pvm.group(i) == "true" for i in range(1, 9))
     pv_verdict = "CONTENT-MISMATCH" if (pvv == "PASS" and not pv_ok) else pvv
     if not pv_ok:
         print("    对账: pvclock 合成原子页证人有一格不成立")
@@ -12275,7 +12309,7 @@ def main() -> int:
         # §480：加速器。只给 `run`/`bench` —— 判定链要固定用默认（TCG），
         # 否则「整链读数」这条历史曲线会被换加速器的那一次打断。
         # 收下却不读它就是「看着开了其实没开」那种绿，所以这里**真的接进 do_run**。
-        p.add_argument("--accel", default="", choices=["", "tcg", "whpx"])
+        p.add_argument("--accel", default="", choices=["", "tcg", "whpx", "kvm"])
     a = ap.parse_args()
     # §480：把 `--accel` 落进模块级变量。**只有 `run`/`bench` 有这个参数**，
     # 其余子命令 `getattr` 拿不到 ⇒ 保持空 ⇒ 不加 `-accel`（与改动前逐字相同）。

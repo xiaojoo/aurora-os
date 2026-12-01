@@ -2075,9 +2075,9 @@ fn issue_command_phased(num: u8, lba: u64, count: u16, write: bool, data: bool) 
     };
     w32(ci, 1).map_err(|error| IssueFailure::AfterIssue { error, issued })?;
     let bits = r32(ci).map_err(|error| IssueFailure::AfterIssue { error, issued })?;
-    if bits & 1 == 0 {
-        return Err(IssueFailure::BeforeIssue(AhciError::IssueStuck(bits)));
-    }
+    let _ = bits;
+    // `PxCI` 读回 0 有两种相反事实：命令没接走，或命令在两次寄存器访问之间已完成。
+    // 不能只看这一格判成前者；接收区类型与 PRDBC 已由发射前清哨，二者会把它分开。
     #[cfg(feature = "fault-ahci-submit-ctx")]
     if SUBMIT_CTX.swap(false, core::sync::atomic::Ordering::AcqRel) {
         return Err(IssueFailure::AfterIssue {
@@ -2172,6 +2172,11 @@ fn collect_transfer(num: u8, issued: &Issued) -> Result<Xfer, AhciError> {
         u16::from(echo_lo) | (u16::from(echo_hi) << 8),
         (prd_dw3 & 0x001F_FFFF) + 1
     );
+    // 发射前把 D2H 类型和 PRDBC 都清哨。三者同时仍是哨兵，才是"命令根本没接走"；
+    // 只读 `PxCI=0` 会把"命令已完成"误判成被吞。
+    if d2h_type != FIS_TYPE_D2H && dw1 == 0 && r32(ci).map_or(false, |v| v == 0) {
+        return Err(AhciError::IssueStuck(0));
+    }
     // 两台仪器不一致 = 有一台根本没在动
     if status != d2h_status || d2h_type != FIS_TYPE_D2H {
         return Err(AhciError::BadCompletion { status: d2h_status, error, dw1, want: bytes });
