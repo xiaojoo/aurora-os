@@ -7795,7 +7795,10 @@ def check_s5_supply_chain() -> list[str]:
         if not license_path.is_file():
             bad.append(f"S5 外部源码 {source.get('name', '?')} 缺许可证 {source.get('license')}")
     recorded = manifest.get("files", {})
-    actual = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+    # 摘要按**内容**算：Windows 检出会把 `* text=auto` 的文件写成 CRLF，
+    # 直接哈希工作树字节会让同一份源码在两种平台给出两种答案（清单记的是 LF）。
+    actual = {p.relative_to(root).as_posix():
+              hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
               for p in root.rglob("*") if p.is_file() and p.name != "source-manifest.json"
               and "__pycache__" not in p.parts}
     if recorded != actual:
