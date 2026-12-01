@@ -185,6 +185,9 @@ pub struct Fadt {
     /// PM1a_CNT 形状存在但本片不支持；默认 ACPI 初始化不因此失败。
     #[cfg(feature = "acpi-s5-probe")]
     pub pm1a_cnt_error: Option<AcpiError>,
+    /// ACPICA `struct acpi_table_fadt` 的 `Century`（偏移 108 的一个 CMOS 索引；0 = 平台不提供）。
+    #[cfg(feature = "rtc-epoch-probe")]
+    pub century: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -748,7 +751,13 @@ fn parse_fadt(t: &TableRef) -> Result<Fadt, AcpiError> {
         pm1a_cnt: None,
         #[cfg(feature = "acpi-s5-probe")]
         pm1a_cnt_error: None,
+        #[cfg(feature = "rtc-epoch-probe")]
+        century: 0,
     };
+    #[cfg(feature = "rtc-epoch-probe")]
+    {
+        fadt.century = if t.length >= 109 { read_u8(t.va + 108)? } else { 0 };
+    }
     #[cfg(feature = "acpi-reset-probe")]
     {
         let (reset, reset_error) = if t.length >= 129 {

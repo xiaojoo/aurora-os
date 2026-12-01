@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import fnmatch
 import os
 import pathlib
@@ -10461,7 +10462,7 @@ def _top_pages_nondecreasing(log: str) -> bool:
     return ok_any
 
 
-def rtc_trace_advanced(trace: str, binary: bool) -> bool:
+def rtc_paired_reads(trace: str) -> list[tuple[int, int]]:
     pending = None
     reads: list[tuple[int, int]] = []
     for line in trace.splitlines():
@@ -10479,10 +10480,14 @@ def rtc_trace_advanced(trace: str, binary: bool) -> bool:
         if port and pending is not None:
             reads.append((pending, int(port.group(1), 16)))
             pending = None
+    return reads
+
+
+def rtc_trace_advanced(trace: str, binary: bool) -> bool:
     target = (0x00, 0x02, 0x04, 0x07, 0x08, 0x09)
     seconds: list[int] = []
     position = 0
-    for register, value in reads:
+    for register, value in rtc_paired_reads(trace):
         if register != target[position]:
             continue
         if position == 0:
@@ -10525,6 +10530,52 @@ def check_acpi_s5(rc: int, log: str, trace: str) -> bool:
         ) is not None
         and "name 'lpc-reset-control'" not in trace
     )
+
+
+def check_rtc_epoch(rc: int, log: str, trace: str) -> bool:
+    """ADR-307：四件独立的仪器必须互相吻合，缺一个都不算通过。
+
+    内核锚点（世纪归属 + epoch）↔ Python `calendar.timegm`（第二份换算实现）
+    ↔ 宿主 UTC 秒（真实时间）↔ QEMU trace 里被 NMI 屏蔽位选中又读回的世纪寄存器（重解码）。
+    最后一条是关键：偏移取错时窗口规则常给出同一个四位年份，只有 trace 能分辨。
+    """
+    marker = re.search(
+        r"rtc-epoch: fadt_century=0x(?P<index>[0-9a-f]+) century=(?:None|Some\((?P<center>\d*)\)) "
+        r"full_year=(?P<year>\d{4}) civil=(?P<civil>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}) "
+        r"epoch=(?P<epoch>\d+) 有效=true utc=assumed 合成=true 走时=true ⇒ true",
+        log,
+    )
+    rtc = re.search(
+        r"rtc-probe: (?:bcd|binary)=(?P<y>\d{2})-(?P<mo>\d{2})-(?P<d>\d{2}) "
+        r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2}) binary=(?P<binary>true|false) "
+        r"hour24=(?P<hour24>true|false) 走时=true ⇒ true",
+        log,
+    )
+    synthetic = re.search(
+        r"rtc-epoch-synthetic: window=true century=true leap=true anchors=true "
+        r"continuity=true rejects=true ⇒ true",
+        log,
+    ) is not None
+    if rc != 0 or marker is None or rtc is None or not synthetic:
+        return False
+    index = int(marker.group("index"), 16)
+    year = int(marker.group("year"))
+    civil = [int(part) for part in re.split(r"[-T:]", marker.group("civil"))]
+    epoch = int(marker.group("epoch"))
+    if index < 50 or civil[0] != year or len(civil) != 6:
+        return False
+    if calendar.timegm((civil[0], civil[1], civil[2], civil[3], civil[4], civil[5], 0, 0, 0)) != epoch:
+        return False
+    if abs(epoch - int(time.time())) > 120:
+        return False
+    binary = rtc.group("binary") == "true"
+    value = next((v for (reg, v) in reversed(rtc_paired_reads(trace)) if reg == index), None)
+    if value is None:
+        return False
+    center = value if binary else (value >> 4) * 10 + (value & 0x0F)
+    if year != center * 100 + int(rtc.group("y")):
+        return False
+    return marker.group("center") is None or int(marker.group("center")) == center
 
 
 def do_test(timeout: int) -> int:
@@ -11843,6 +11894,15 @@ def do_test(timeout: int) -> int:
     if not a5_ok:
         print("    对账: ACPI S5 未同时得到合成自测、16-bit acpi-cnt 0x2000 写、无 reset 写与 no-reboot 退出 0")
 
+    print("=== RTC 世纪归属与 epoch ===")
+    rev, rerc, relog = do_run(["rtc-epoch-probe"], max(timeout, 60), trace_events="memory_region_ops_write,mc146818_rtc_ioport_read")
+    re_trace_log = BUILD / f"run-{RUN_SEQ:03d}-trace.log"
+    re_trace_text = re_trace_log.read_text(encoding="utf-8", errors="replace") if re_trace_log.exists() else ""
+    re_ok = check_rtc_epoch(rerc, relog, re_trace_text)
+    re_verdict = "PASS" if re_ok else "FAIL"
+    if not re_ok:
+        print("    对账: RTC epoch 的合成六格 / Python timegm 等值 / 宿主 UTC ±120s / 世纪寄存器 trace 重解码 有一格不成立")
+
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
         ("负样本", nv, nrc, "FAIL", 35),
@@ -12066,6 +12126,7 @@ def do_test(timeout: int) -> int:
         ("S7 pvclock合成原子页", pv_verdict, pvrc, "PASS", 33),
         ("ACPI reset / RTC 双探测", ar_verdict, arrc, "PASS", 0),
         ("ACPI S5 软关机", a5_verdict, a5rc, "PASS", 0),
+        ("RTC 世纪归属与epoch", re_verdict, rerc, "PASS", 0),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -12178,6 +12239,7 @@ def do_test(timeout: int) -> int:
         "S7 pvclock合成原子页": pvlog,
         "ACPI reset / RTC 双探测": arlog,
         "ACPI S5 软关机": a5log,
+        "RTC 世纪归属与epoch": relog,
         "S5 1000重启/10000spawn长压力": s5slog,
 
     }

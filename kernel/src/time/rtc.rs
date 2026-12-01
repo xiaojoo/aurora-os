@@ -219,3 +219,102 @@ pub fn probe_with(hz: Option<u64>, mut read_register: impl FnMut(u8) -> u8) -> R
         advanced,
     })
 }
+
+/// FADT 的 Century 寄存器是一个 CMOS 索引：ACPI 写的是「0 或 50..FF」，其中的 50 是**十进制**，
+/// 即索引 0x32（传统世纪字节）；0 表示平台没有该寄存器。按 `0x50` 比会把 QEMU 的 0x32 判成缺席。
+pub fn century_index(value: u8) -> Option<u8> {
+    (value >= 50).then_some(value)
+}
+
+/// Century 寄存器本身按 Status B 的 DM 位解 BCD/二进制；非法 BCD 记 None ⇒ 回落到窗口规则。
+pub fn decode_century(raw: u8, binary: bool) -> Option<u8> {
+    decode_field(raw, binary).ok()
+}
+
+/// 两位年份的世纪归属是**约定**而不是硬件事实：Century 寄存器给出且在 19..=21 内就用它，
+/// 否则用 70 年窗口（`year < 70 ⇒ 20xx`，其余 `⇒ 19xx`）——与 Linux `rtc-cmos` 的
+/// `tm_year < 70 ⇒ +100`（1900 基）等价。窗口边界两侧都必须有判据，不能只测当年。
+pub fn full_year(year: u8, century: Option<u8>) -> u16 {
+    match century {
+        Some(century) if (19..=21).contains(&century) => century as u16 * 100 + year as u16,
+        _ => if year < 70 { 2000 + year as u16 } else { 1900 + year as u16 },
+    }
+}
+
+pub fn is_leap(year: u16) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_civil_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// 民用历 → Unix epoch 秒（Howard Hinnant 的 days_from_civil，无需月份查找表）。
+pub fn epoch_seconds(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Option<u64> {
+    if month == 0 || month > 12 || day == 0 || day > days_in_civil_month(year, month)
+        || hour > 23 || minute > 59 || second > 59
+    {
+        return None;
+    }
+    let year = i64::from(year) - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month = i64::from(month);
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second))
+}
+
+/// 世纪归属与 epoch 换算的合成自测。每一格单独变异都必须让它红（ADR-307）。
+pub fn epoch_synthetic_ok() -> bool {
+    let window = full_year(26, None) == 2026
+        && full_year(69, None) == 2069
+        && full_year(70, None) == 1970
+        && full_year(99, None) == 1999;
+    let century = century_index(0x32) == Some(0x32)
+        && century_index(0) == None
+        && century_index(49) == None
+        && century_index(0xff) == Some(0xff)
+        && full_year(26, Some(20)) == 2026
+        && full_year(26, Some(18)) == 2026
+        && full_year(26, Some(22)) == 2026
+        && full_year(26, Some(0)) == 2026;
+    let leap = is_leap(2000) && is_leap(2024) && !is_leap(1900) && !is_leap(2100) && !is_leap(2023)
+        && days_in_civil_month(2024, 2) == 29
+        && days_in_civil_month(2023, 2) == 28
+        && days_in_civil_month(2100, 2) == 28;
+    let anchors = epoch_seconds(1970, 1, 1, 0, 0, 0) == Some(0)
+        && epoch_seconds(2000, 1, 1, 0, 0, 0) == Some(946_684_800)
+        && epoch_seconds(2024, 2, 29, 12, 0, 0) == Some(1_709_208_000)
+        && epoch_seconds(2026, 1, 1, 0, 0, 0) == Some(1_767_225_600);
+    let continuity = epoch_seconds(2099, 12, 31, 23, 59, 59).and_then(|before| {
+        epoch_seconds(2100, 1, 1, 0, 0, 0).map(|after| before + 1 == after)
+    }) == Some(true)
+        && epoch_seconds(2024, 2, 28, 23, 59, 59).and_then(|before| {
+            epoch_seconds(2024, 2, 29, 0, 0, 0).map(|after| before + 1 == after)
+        }) == Some(true);
+    let rejects = epoch_seconds(2026, 13, 1, 0, 0, 0).is_none()
+        && epoch_seconds(2026, 2, 29, 0, 0, 0).is_none()
+        && epoch_seconds(2100, 2, 29, 0, 0, 0).is_none()
+        && epoch_seconds(2026, 1, 1, 24, 0, 0).is_none()
+        && epoch_seconds(2026, 1, 1, 0, 60, 0).is_none()
+        && epoch_seconds(2026, 1, 1, 0, 0, 60).is_none()
+        && epoch_seconds(1969, 12, 31, 23, 59, 59).is_none();
+    let ok = window && century && leap && anchors && continuity && rejects;
+    crate::log_info!(
+        "rtc-epoch-synthetic: window={} century={} leap={} anchors={} continuity={} rejects={} ⇒ {}",
+        window, century, leap, anchors, continuity, rejects, ok
+    );
+    ok
+}

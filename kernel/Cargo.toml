@@ -29,6 +29,7 @@ nvme = []
 initramfs-probe = []
 acpi-reset-probe = []
 acpi-s5-probe = []
+rtc-epoch-probe = ["acpi-reset-probe"]
 fault-initramfs-no-align = ["host-initramfs/fault-initramfs-no-align"]
 xhci = []
 

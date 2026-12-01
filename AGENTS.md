@@ -6,7 +6,7 @@ Limine 引导，主要在 QEMU（q35 / ich9-ahci / OVMF）中验证。
 
 ## 权威资料与优先级
 
-`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **306**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
+`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **307**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
 `BACKLOG.md`（逐轮实测与欠账的唯一来源）；`docs/architecture/crates.toml`、`module-interfaces.toml`、`module-dependencies.md` 与 `lock-order.md`；
 `docs/security/unsafe-whitelist.toml`。
 
@@ -31,7 +31,7 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
   ②53/54 不许挂原始以太网帧的 handler（两族语义不合并）；③（ADR-176）内核**声明**的每个 `pub const SYS_X` 也必须有臂，
   豁免仅 `SYS_RESERVED_FIRST/LAST`（哨兵）与 `SYS_NOT_A_NUMBER`（99，专供「未知号回 -1」的负样本）。
   判据 3 只对账「有没有臂」，不证臂里干的对不对 —— `=> E_NOSYS` 的空壳照样绿，那是设计意图。
-- `test`：**判定表 118 行**，每行各拿自己那一跑的串口日志与退出码。
+- `test`：**判定表 119 行**，每行各拿自己那一跑的串口日志与退出码。
   判定值契约：PASS=33、FAIL=35、BOOT-INVALID=37、EXCEPTION=39、HANG=-1，
   另有量具级的 CONTENT-MISMATCH / SEQ-BROKEN。
 - `bench`：四把尺子（P1 切换 / P2 MMIO 与 DMA / P3 故障恢复 / P4 串口量对照），
@@ -120,7 +120,7 @@ IPv6/TCP、xHCI 真设备探针与命令环切片、帧缓冲文本与窗口系�
 块请求队列/超时/取消/按盘延迟完成/上下文回调、产品页缓存、VFS i_op/f_op（ADR-258）、
 AsyncBlock 真异步核心与 AHCI/virtio-blk/NVMe 单槽适配、独立 ring3 完成通知 broker（ADR-259）。
 验签已接启动路径，但当前仍是**只检测不拒启**。
-S7d 另加两个终态探测档（默认关闭、互斥）：`acpi-reset-probe` 走 FADT 偏移 116 的 8-bit reset register（ADR-301），`acpi-s5-probe` 走偏移 172 的 16-bit `X_PM1a_CNT_BLK` GAS 写 `0x2000` 软关机（ADR-306）；判定表因此是 **118 行**，两行各以自己的串口锚点 + QEMU trace 区域名 + 退出码 0 为判据（`acpi-cnt` 与 `lpc-reset-control` 互不冒充）。
+S7d 另加两个终态探测档（默认关闭、互斥）：`acpi-reset-probe` 走 FADT 偏移 116 的 8-bit reset register（ADR-301），`acpi-s5-probe` 走偏移 172 的 16-bit `X_PM1a_CNT_BLK` GAS 写 `0x2000` 软关机（ADR-306），再加 RTC 世纪归属与 epoch 的 `rtc-epoch-probe`（ADR-307，隐含 `acpi-reset-probe` 的终态复位）；判定表因此是 **119 行**，两行各以自己的串口锚点 + QEMU trace 区域名 + 退出码 0 为判据（`acpi-cnt` 与 `lpc-reset-control` 互不冒充）。
 
 仍然开着的四个里程碑缺口（2026-11-26 复核）：
 1. **capability 的产品语义**——产品路径已接通，`dup` 共享游标，块设备失败统一 `-7=EIO`。

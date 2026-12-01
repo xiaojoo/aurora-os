@@ -783,6 +783,38 @@ fn stage_acpi_reset() {
         crate::log_fatal!("rtc-probe: 真实走时失败");
         exit::finish(exit::Code::Failed);
     }
+    // ADR-307：两位年份的世纪归属与 Unix epoch 换算。RTC 按 UTC 解释只是**约定**，
+    // 由宿主侧的 epoch 对账检验，不在这里冒充已验证的事实。
+    #[cfg(feature = "rtc-epoch-probe")]
+    {
+        if !crate::time::rtc::epoch_synthetic_ok() {
+            crate::log_fatal!("rtc-epoch: 合成自测失败");
+            exit::finish(exit::Code::Failed);
+        }
+        let century_register = acpi::summary()
+            .and_then(|summary| summary.fadt)
+            .and_then(|fadt| crate::time::rtc::century_index(fadt.century));
+        let century = century_register.and_then(|register| {
+            crate::serial::out8(0x70, 0x80 | (register & 0x7f));
+            crate::time::rtc::decode_century(crate::serial::in8(0x71), first.binary)
+        });
+        let year = crate::time::rtc::full_year(time.year, century);
+        let epoch = crate::time::rtc::epoch_seconds(
+            year, time.month, time.day, time.hour, time.minute, time.second,
+        );
+        let fadt_century = acpi::summary()
+            .and_then(|summary| summary.fadt)
+            .map_or(0, |fadt| fadt.century);
+        crate::log_info!(
+            "rtc-epoch: fadt_century={:#04x} century={:?} full_year={} civil={:04}-{:02}-{:02}T{:02}:{:02}:{:02} epoch={} 有效={} utc=assumed 合成=true 走时=true ⇒ {}",
+            fadt_century, century, year, year, time.month, time.day, time.hour, time.minute,
+            time.second, epoch.unwrap_or(0), epoch.is_some(), epoch.is_some()
+        );
+        if epoch.is_none() {
+            crate::log_fatal!("rtc-epoch: 真实历法换算失败 year={} month={} day={}", year, time.month, time.day);
+            exit::finish(exit::Code::Failed);
+        }
+    }
     if !acpi::reset_self_test() {
         crate::log_fatal!("acpi-reset: 合成解析自测失败");
         exit::finish(exit::Code::Failed);
