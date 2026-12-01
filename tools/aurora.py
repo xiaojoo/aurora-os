@@ -10548,8 +10548,9 @@ def check_dsdt_s5(rc: int, log: str, s5log: str) -> bool:
         log,
     )
     synthetic = re.search(
-        r"dsdt-s5-synthetic: hit=true absent=true ambiguous=true truncated=true "
-        r"arity=true range=true bad_op=true len=true ⇒ true",
+        r"dsdt-s5-synthetic: "
+        r"hit=true checksum=true absent=true ambiguous=true bad_len=true "
+        r"arity=true range=true bad_op=true sig=true ⇒ true",
         log,
     ) is not None
     # 第二台仪器是另一跑的 `acpi-s5-probe`：它写进去的那个值里就含着 SLP_TYPa。

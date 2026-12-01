@@ -71,11 +71,34 @@ ADR-306 的 `acpi-s5-probe` 里有一句注释：「QEMU/OVMF 本机 DSDT 的 `\
   `dsdt_s5` 走既有的 `read_bytes`/`checksum`，没有新增 `unsafe`）。
 - 新增矩阵行由 `check-matrix-wiring` 与 `check-verdict` 双向对账通过。
 
+## 5b. 补记：把「校验和那一格」补成可证伪（2026-12-01，同轮）
+
+5 节末尾原本写着「跳过 DSDT 校验和这条变异在本机变不绿也变不红，所以那一格**未验证**」。
+这句话是对的，但结论下错了：**不可证伪的判据应该被改造成可证伪的**，而不是被记成一条欠账。
+
+改法：把「验表 + 找 `_S5`」提成纯函数 `find_s5_in(bytes)`，并加 `seal_checksum(&mut [u8])`。
+合成夹具因此可以是**带 36 字节真表头的整表**，自己造合法/非法校验和；`dsdt_s5()` 仍走读内存那一路，
+但它与自测共用 `find_s5` 的判定逻辑。
+
+- 自测从八格扩到**九格**：`hit checksum absent ambiguous bad_len arity range bad_op sig`。
+  新增的 `checksum` 格：封好的表必须通过；把 OEM Table ID 改一个字节（`0x53 ^ 0x01`）必须报 `DsdtChecksum`。
+- 顺带修掉三格**本来就空转**的旧夹具：`absent` 用的 `table_with(&[], 36)` 仍会写模式（恒为假）、
+  第二处 `_S5` 落在声明长度之外（扫不到）、`bad_len` 的截断点没切进包体。
+  这三格在旧版里全都恒为真 —— 与 ADR-309 §4 记的两次自捕是同一类错，只是这次是被新夹具逼出来的。
+- **M8 实测变红**：把 `find_s5_in` 的 `sum != 0` 判断去掉，`run-20127` FAIL(35)，
+  合成行 `checksum=false`，其余八格仍真 —— 精确指向被删的那一格。
+- 正向 `run-20125`：`dsdt-s5-synthetic: hit=true checksum=true absent=true ambiguous=true bad_len=true arity=true range=true bad_op=true sig=true ⇒ true`，
+  `dsdt-s5: slp_typa=0 slp_typb=0 name_off=0x1fdf len=8700 校验和=0 唯一命中=true ⇒ true`，QEMU-EXIT-0。
+
+**整链**：`build/s7g2-matrix.log` **120/120 全部符合、零偏差**；默认档 `run-20130` PASS(33)、`check 25/25`。
+
+**仍未验证**：真机 DSDT 的校验和是否为 0（本机是）、真机上真的出现坏表时会不会走到 `DsdtChecksum` 这条分支；`SLP_TYPa≠0` 的机器。
+
 ## 6. 诚实的边界
 
-- **「跳过 DSDT 校验和」这条变异在本机变不绿也变不红**：QEMU 的 DSDT 校验和本来就是 0，
-  去掉校验不改变结论。要让它咬需要一张坏表（宿主机侧改盘注入那一路），**本片没做**。
-  所以「校验和这一格有效」**未验证**，只验证了「代码里有这一格」。
+- **「跳过 DSDT 校验和」那条**已由 5b 补成可证伪（M8 `run-20127` 精确红）；
+  这条原本记的「未验证」因此**关闭**，但只关闭到「合成表上可证伪」这一层 ——
+  真机上出现坏表时会不会走到这条分支，仍未验证。
 - `_S5` 的**作用域**本片不解释：多于一处就拒绝（`S5Ambiguous`），不判断哪个在 `\_SB` 下。
 - `_S5` 可能是 `Method` 而不是 `Name`：本片只认 `Name(_S5, Package)` 这一种编码，
   真机上若出现方法形式会报 `S5Absent` —— 那时需要 AML 解释器（ADR-012b）。

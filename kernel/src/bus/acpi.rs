@@ -866,46 +866,111 @@ fn decode_integer(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
 }
 
 /// ADR-309 的合成自测：七格，每一格对应 `find_s5` 的一条拒绝路径。
+/// 给一段合成表算并写入校验和字节（偏移 9）：整表按字节相加后低 8 位必须为 0。
+/// 这条只在自测里用——真表的校验和由固件负责，我们只**验**不**改**。
+pub fn seal_checksum(table: &mut [u8]) {
+    if table.len() < 10 {
+        return;
+    }
+    table[9] = 0;
+    let mut sum = 0u8;
+    for b in table.iter() {
+        sum = sum.wrapping_add(*b);
+    }
+    table[9] = 0u8.wrapping_sub(sum);
+}
+
+/// 纯函数版的「验表 + 找 `_S5`」：`dsdt_s5` 与自测共用它，所以自测证的就是真跑那条路。
+///
+/// 顺序是有意的：**先验整表校验和，再找 `_S5`**。反过来会在坏表上给出一个「看起来对」的
+/// `SLP_TYPa`，而坏表里的任何字段都不值得信。
+pub fn find_s5_in(bytes: &[u8]) -> Result<S5Info, AcpiError> {
+    if bytes.len() < 36 || &bytes[0..4] != b"DSDT" {
+        return Err(AcpiError::BadDsdt);
+    }
+    let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if len < 36 || len > bytes.len() {
+        return Err(AcpiError::BadDsdt);
+    }
+    let mut sum = 0u8;
+    for b in &bytes[..len] {
+        sum = sum.wrapping_add(*b);
+    }
+    if sum != 0 {
+        return Err(AcpiError::DsdtChecksum(sum));
+    }
+    find_s5(&bytes[..len])
+}
+
+/// ADR-309 的合成自测：九格，每一格对应 `find_s5_in` 的一条拒绝路径。
+///
+/// 夹具是**带 36 字节真表头的整表**：`_S5` 落在偏移 36 之后，不和校验和字节（9）撞车。
+/// 这一版之前 `_S5` 直接放在偏移 6，于是「校验和」那一格根本造不出来 —— 判据在空转。
 pub fn dsdt_self_test() -> bool {
-    fn wrap(pkg_body: &[u8]) -> [u8; 64] {
-        let mut b = [0u8; 64];
-        b[0..6].copy_from_slice(&S5_PATTERN);
-        // PkgLength 覆盖 NumElements + 包体
-        b[6] = (1 + pkg_body.len()) as u8;
-        b[7] = 4;
-        b[8..8 + pkg_body.len()].copy_from_slice(pkg_body);
+    fn table_with(pkg_body: &[u8], at: usize) -> [u8; 128] {
+        let mut b = [0u8; 128];
+        b[0..4].copy_from_slice(b"DSDT");
+        let len = at + 8 + pkg_body.len();
+        b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        b[8] = 1; // Revision
+        b[10..16].copy_from_slice(b"AURORA");
+        b[16..24].copy_from_slice(b"SYNTHS5 ");
+        b[24..28].copy_from_slice(&1u32.to_le_bytes());
+        b[28..32].copy_from_slice(b"AUR0");
+        b[32..36].copy_from_slice(&1u32.to_le_bytes());
+        b[at..at + 6].copy_from_slice(&S5_PATTERN);
+        b[at + 6] = (1 + pkg_body.len()) as u8;
+        b[at + 7] = 4;
+        b[at + 8..at + 8 + pkg_body.len()].copy_from_slice(pkg_body);
+        seal_checksum(&mut b[..len]);
         b
     }
     // 4 个整数：Byte 0 / Byte 0 / Zero / Zero
-    let good = wrap(&[0x0A, 0x00, 0x0A, 0x00, 0x00, 0x00]);
-    let hit = matches!(find_s5(&good), Ok(info) if info.slp_typa == 0 && info.slp_typb == 0 && info.offset == 0);
-    let absent = matches!(find_s5(&[0u8; 16]), Err(AcpiError::S5Absent));
-    let mut twice = [0u8; 64];
-    twice[0..6].copy_from_slice(&S5_PATTERN);
-    twice[20..26].copy_from_slice(&S5_PATTERN);
-    let ambiguous = matches!(find_s5(&twice), Err(AcpiError::S5Ambiguous(_)));
-    let truncated = matches!(find_s5(&good[..9]), Err(AcpiError::BadS5Package));
-    // 第八格：分块版必须与单块版给出同一个结论（否则两路会分家）
-    let stream_same = matches!(find_s5(&good), Ok(info) if info.len == good.len());
+    let good = table_with(&[0x0A, 0x00, 0x0A, 0x00, 0x00, 0x00], 36);
+    let hit = matches!(find_s5_in(&good), Ok(info) if info.slp_typa == 0 && info.slp_typb == 0 && info.offset == 36);
+    // 第九格：**校验和必须被验**。封好 → 通过；把 OEM 表 ID 改一个字节 → 必须报 DsdtChecksum。
+    let mut tampered = good;
+    tampered[16] ^= 0x01;
+    let checksum = matches!(find_s5_in(&tampered), Err(AcpiError::DsdtChecksum(_)));
+    // 没有 `_S5`：把好表里那 6 字节模式抹掉再封好——建造器总是写模式，所以这一格必须手动抹。
+    let mut blank = good;
+    blank[36..42].fill(0);
+    seal_checksum(&mut blank[..50]);
+    let absent = matches!(find_s5_in(&blank), Err(AcpiError::S5Absent));
+    // 第二处模式必须落在声明长度之**内**，否则扫不到它，这一格就是空转。
+    let mut twice = good;
+    twice[44..50].copy_from_slice(&S5_PATTERN);
+    seal_checksum(&mut twice[..50]);
+    let ambiguous = matches!(find_s5_in(&twice), Err(AcpiError::S5Ambiguous(_)));
+    // 截断点必须切进**包体**：声明长度 43 恰好到 NumElements 之前。
+    let mut truncated = good;
+    truncated[4..8].copy_from_slice(&43u32.to_le_bytes());
+    seal_checksum(&mut truncated[..43]);
+    let bad_len = matches!(find_s5_in(&truncated), Err(AcpiError::BadS5Package));
     let mut arity = good;
-    arity[7] = 3;
-    let bad_arity = matches!(find_s5(&arity), Err(AcpiError::BadS5Package));
+    arity[36 + 7] = 3;
+    seal_checksum(&mut arity[..96]);
+    let bad_arity = matches!(find_s5_in(&arity), Err(AcpiError::BadS5Package));
     let mut range = good;
-    range[8] = 0x0A;
-    range[9] = 0x08;
-    let bad_range = matches!(find_s5(&range), Err(AcpiError::SlpTypeRange(8)));
-    // 第 7 格：整数解码必须拒绝不认识的算子（不能把任意字节当数字）
+    range[36 + 8] = 0x0A;
+    range[36 + 9] = 0x08;
+    seal_checksum(&mut range[..96]);
+    let bad_range = matches!(find_s5_in(&range), Err(AcpiError::SlpTypeRange(8)));
     let mut junk = good;
-    junk[8] = 0x5B;
-    let bad_op = matches!(find_s5(&junk), Err(AcpiError::BadS5Package));
-    let ok = hit && absent && ambiguous && truncated && bad_arity && bad_range && bad_op && stream_same;
+    junk[36 + 8] = 0x5B;
+    seal_checksum(&mut junk[..96]);
+    let bad_op = matches!(find_s5_in(&junk), Err(AcpiError::BadS5Package));
+    // 表头签名不对：连扫都不该扫
+    let mut wrong_sig = good;
+    wrong_sig[0] = b'X';
+    let bad_sig = matches!(find_s5_in(&wrong_sig), Err(AcpiError::BadDsdt));
+    let ok = hit && checksum && absent && ambiguous && bad_len && bad_arity && bad_range && bad_op && bad_sig;
     crate::log_info!(
-        "dsdt-s5-synthetic: hit={} absent={} ambiguous={} truncated={} arity={} range={} bad_op={} len={} ⇒ {}",
-        hit, absent, ambiguous, truncated, bad_arity, bad_range, bad_op, stream_same, ok
+        "dsdt-s5-synthetic: hit={} checksum={} absent={} ambiguous={} bad_len={} arity={} range={} bad_op={} sig={} ⇒ {}",
+        hit, checksum, absent, ambiguous, bad_len, bad_arity, bad_range, bad_op, bad_sig, ok
     );
     ok
 }
-
 /// 读 DSDT：先取 FADT 的 `X_DSDT`（非 0 优先），再退回 32 位 `DSDT`；**整表校验和必须为 0**。
 /// 长度取表头自己声明的 `Length`，上限 `DSDT_MAX_BYTES`（固件长度字段不可信）。
 #[cfg(feature = "dsdt-s5-probe")]
@@ -931,11 +996,23 @@ pub fn dsdt_s5() -> Result<S5Info, AcpiError> {
     if len < 36 || len > DSDT_MAX_BYTES {
         return Err(AcpiError::BadDsdt);
     }
-    let sum = checksum(va, len)?;
+    // 整表校验和与 `_S5` 都在 `find_s5_in` 里：读出来以后走**同一条**纯函数路径，
+    // 自测证的就是真跑这一条（否则自测只证了一份平行实现）。
+    let mut sum = 0u8;
+    let mut off = 0usize;
+    while off < len {
+        let n = core::cmp::min(64, len - off);
+        let mut buf = [0u8; 64];
+        read_bytes(va + off as u64, &mut buf[..n])?;
+        for b in &buf[..n] {
+            sum = sum.wrapping_add(*b);
+        }
+        off += n;
+    }
     if sum != 0 {
         return Err(AcpiError::DsdtChecksum(sum));
     }
-    // DSDT 通常几 KiB：按 64 字节分块扫，不一次性开整表缓冲（ADR-018/026 的堆纪律）。
+    // DSDT 通常几 KiB：按 256 字节分块扫，不一次性开整表缓冲（ADR-018/026 的堆纪律）。
     find_s5_stream(va, len)
 }
 
