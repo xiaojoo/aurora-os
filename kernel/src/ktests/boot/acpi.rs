@@ -173,6 +173,50 @@ fn t_acpi_fadt_offsets() -> bool {
 }
 ktest!(KT_ACPI_FADT_OFFSETS, t_acpi_fadt_offsets);
 
+/// ADR-310：MCFG 的**总线区间**。
+///
+/// 旧 `parse_mcfg` 把 `start_bus` 当成 `end_bus` 返回（`Ok((base, bus, bus))`），
+/// 于是「窗口到哪条总线为止」这个问题从来没被问过：本机 QEMU 声明 `0..=255`，
+/// 内核只映射了 1 条总线的窗口（1 MiB）。**单总线机上这个错误与正确值完全相同**，
+/// 所以它一直绿着。这条用例要两件事：合成五格 + 真表按字面常量再读一遍。
+fn t_acpi_mcfg_segments() -> bool {
+    let synthetic = acpi::mcfg_self_test();
+    let Some(s) = acpi::summary() else { return false };
+    let Some((start, end)) = s.mcfg_bus_start.zip(s.mcfg_bus_end) else {
+        crate::log_fatal!("acpi-mcfg: 没有 MCFG 总线区间");
+        return false;
+    };
+    // 真表第二次读：字面常量 54/55 是两个**字节**（不是 u16）。
+    let Some(t) = (0..s.tables).find_map(|i| acpi::table(i).filter(|t| t.matches(b"MCFG"))) else {
+        crate::log_fatal!("acpi-mcfg: 登记表里没有 MCFG");
+        return false;
+    };
+    if t.length < 60 {
+        crate::log_fatal!("acpi-mcfg: 表长 {} < 60", t.length);
+        return false;
+    }
+    // SAFETY: 表头 Length 已声明 >= 60 且整表校验和已过；54/55 都落在表内。
+    let (live_start, live_end) = unsafe {
+        let base = t.va as usize;
+        (
+            core::ptr::read_volatile((base + 54) as *const u8) as u16,
+            core::ptr::read_volatile((base + 55) as *const u8) as u16,
+        )
+    };
+    let parsed = start == live_start && end == live_end;
+    // 区间必须非空；本机 QEMU 是 0..=255，但真机可能更窄，所以只判 start <= end。
+    let sane = live_start <= live_end;
+    // 旧错误（end := start）会让这两条同时成立；只要真表的 end != start，这一格就会红。
+    let distinguishes = live_start != live_end;
+    let ok = synthetic && parsed && sane && distinguishes;
+    crate::log_info!(
+        "acpi-mcfg: synthetic={} 解析={}..{} 真表={}..{} 一致={} 有序={} 可分辨={} ⇒ {}",
+        synthetic, start, end, live_start, live_end, parsed, sane, distinguishes, ok
+    );
+    ok
+}
+ktest!(KT_ACPI_MCFG_SEGMENTS, t_acpi_mcfg_segments);
+
 /// ADR-014 的第一条待核实项**用实测关闭**：limine 的 MP 响应与 MADT 是两台独立仪器，
 /// 它们对"这台机器有几个 CPU、LAPIC id 是多少"必须给出相容的答案。
 /// 顺带验协议那句"首次交给 BSP 时 goto_address 保证为 NULL"——释放 AP 是一次原子发布，

@@ -26621,6 +26621,20 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- S7h ADR-310 修 MCFG 总线区间（**已实测**）：`parse_mcfg` 从落地起返回 `(base, bus, bus)` —— `end_bus` 从来没被读过，
+  本机 QEMU 声明 `StartBus=0`/`EndBus=255`，内核只映射了 **1 条总线**的 ECAM 窗口（1 MiB）；
+  日志 `bus=0..0` 看起来完全正常，因为**单总线机上这个错误与正确值完全相同**。
+  字段宽度也错：ACPICA `acpi_mcfg_allocation` 是 `base(u64)/segment(u16)/start_bus(u8)/end_bus(u8)/reserved(u32)`。
+  改法：五个偏移常量 + 纯函数 `decode_mcfg`（长度须正好覆盖整数条记录、`Reserved` 须为 0、`end>=start`、`end<=255`），
+  `parse_mcfg` 整表读进栈上 128 字节再交给纯函数，自测与真跑走同一条判定路径。
+  读数：`acpi: mcfg bus=0..0`→**`0..255`**、`pci: ECAM span=1 MiB`→**`256 MiB`**、ktests 96/96→**97/97**、PASS(33)。
+  两次自捕：①首版按 u16 读 `end@56` 得到 `0x0000` ⇒ `McfgBusRange` ⇒ panic（`run-20257` EXCEPTION 39），
+  靠一行临时十六进制 dump（`b52..56 = 00 00 00 ff`）定位后删除；②改成 u8 后变异 M2（`end` 改回 u16）**仍绿** ——
+  这是**正确结论**：`Reserved` 必须为 0，故 `u16::from_le_bytes([end, 0]) ≡ end`，`end` 的宽度错误在合法表上不可证伪；
+  而 `start` 按 u16 会把 `end` 并进高字节（变异 M5：ktests **49/99**）。这条不对称如实记录，不为让变异变红而调整检查顺序。
+  其余变异：M1 `end` 退回 `start`（原 bug）FAIL、M3 不查 `Reserved` FAIL、M4 不查 `end<start` FAIL。
+  未验证：多段 MCFG（本片只认第一条，多段表会被 `BadMcfgLength` 拒绝 ⇒ 多 host bridge 机器起不来）、
+  `segment != 0`、`MAX_ECAM_BUSES` 容量依据、真机 ECAM。整链 `build/s7h-matrix.log` **119 直接符合 + 1 行偏差**：`A2越界argv被校验拒`（ELF `fa3d828caae5`）报 FAIL(35) 而期望 PASS(33)，同 ELF 单跑 `run-20395` PASS(33) ⇒ 记“不归因”；`check 25/25`。
 - S7g ADR-309 从 DSDT 的 `_S5` 包读出 SLP_TYPa（**已实测**）：新增默认关闭的 `dsdt-s5-probe = ["acpi-reset-probe"]`，
   从 FADT 取 `X_DSDT`(140)、为 0 时退回 `DSDT`(40)，表头必须 `DSDT`、长度 36..256KiB、**整表校验和为 0**；
   `find_s5` 是纯函数，扫 6 字节 `08 5F 53 35 5F 12`，零命中/多命中/包形状不对各自拒绝；

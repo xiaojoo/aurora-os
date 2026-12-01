@@ -193,13 +193,15 @@ U2 = 10
 # 2026-12-01 ADR-308：+ktests/boot/acpi U6 1（t_acpi_fadt_offsets 按字面常量 109/112
 # 对真表再读一遍：一次有界的 volatile 现场读取，读回的值只进判据、不解引用）。
 # 对账：782+1=783、U6 43+1=44。
-total = 783
+total = 784
+# 2026-12-01 ADR-310：+ktests/boot/acpi U6 1（t_acpi_mcfg_segments 对真 MCFG 按字面常量 54/55 再读一遍）。
+# 对账：783+1=784、U6 44+1=45。
 U1 = 125
 U2 = 185
 U3 = 13
 U4 = 237
 U5 = 179
-U6 = 44
+U6 = 45
 
 [modules."arch/hooks"]
 U4 = 3
@@ -276,7 +278,7 @@ U6 = 5
 U4 = 9
 
 [modules."ktests/boot/acpi"]
-U6 = 2
+U6 = 3
 
 [modules."ktests/diag/crash"]
 U6 = 1

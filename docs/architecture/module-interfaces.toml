@@ -794,6 +794,8 @@ public_api = [
   "acpi::find_s5",
   "acpi::dsdt_self_test",
   "acpi::dsdt_s5",
+  "acpi::decode_mcfg",
+  "acpi::mcfg_self_test",
   "hw::HwError",
   "hw::inl",
   "hw::outl",
@@ -817,7 +819,7 @@ error_classes = ["A", "B"]
 resource_ownership = "PCI 枚举快照、BDF、BAR 描述、能力结构解析结果、总线访问后端；ACPI 固定表快照。"
 error_policy = "非法 BDF/越界 → None/Err；枚举只描述设备，不猜设备类型。"
 unsafe_scope = ["bus/pci:U2,U4", "bus/acpi:U2,U4", "bus/hw:U1,U2"]
-test_targets = ["t_pci_config", "t_irq_probe", "t_acpi_tables_and_checksums", "t_acpi_madt_shape", "t_acpi_fadt_and_mcfg", "t_acpi_fadt_offsets", "t_mp_agrees_with_madt", "t_madt_offsets_synthetic", "t_apic_handoff_state", "t_rsdp_signature_at_virtual_addr"]
+test_targets = ["t_pci_config", "t_irq_probe", "t_acpi_tables_and_checksums", "t_acpi_madt_shape", "t_acpi_fadt_and_mcfg", "t_acpi_fadt_offsets", "t_acpi_mcfg_segments", "t_mp_agrees_with_madt", "t_madt_offsets_synthetic", "t_apic_handoff_state", "t_rsdp_signature_at_virtual_addr"]
 status = "部分落地"
 
 [modules."irq"]

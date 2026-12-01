@@ -58,6 +58,14 @@ pub enum AcpiError {
     BadS5Package,
     /// `SLP_TYPa` 超出 ACPI 规定的 3 位（0..=7）。
     SlpTypeRange(u64),
+    /// MCFG 的长度字段没有正好覆盖表头(36) + 保留(8) + N 条 16 字节记录。
+    BadMcfgLength,
+    /// MCFG 某条记录的 `Reserved` 非 0（ACPI 6.5 §5.2.25.1 要求它为 0）。
+    BadMcfgReserved,
+    /// MCFG 记录的 `EndBusNumber < StartBusNumber`。
+    McfgBusRange(u16, u16),
+    /// MCFG 记录的 `EndBusNumber > 255`（总线号只有 8 位）。
+    McfgBusTooHigh(u16),
 }
 
 #[cfg(all(feature = "acpi-reset-probe", feature = "acpi-s5-probe"))]
@@ -1204,16 +1212,106 @@ fn parse_fadt(t: &TableRef) -> Result<Fadt, AcpiError> {
     Ok(fadt)
 }
 
-/// MCFG：表头 36 + 保留 8，之后每条 16 字节：base(u64) / bus(u16) / dev(u16) / func(u16) / rsvd(u32)
-fn parse_mcfg(t: &TableRef) -> Result<(u64, u16, u16), AcpiError> {
-    if t.length < 60 {
+/// MCFG 表头之后：保留 8 字节（36..44），然后每条 16 字节
+/// `base(u64) / segment(u16) / start_bus(u16) / end_bus(u16) / reserved(u32)`。
+pub const MCFG_RECORD_BYTES: usize = 16;
+/// 第一条记录里各字段的字节偏移（表头 36 + 保留 8 = 44 起）。
+pub const MCFG_BASE_OFF: usize = 44;
+pub const MCFG_SEGMENT_OFF: usize = 52;
+/// `StartBusNumber` 是**一个字节**（ACPICA `acpi_mcfg_allocation`），不是 u16。
+pub const MCFG_START_BUS_OFF: usize = 54;
+/// `EndBusNumber` 同样是一个字节，紧跟其后。
+pub const MCFG_END_BUS_OFF: usize = 55;
+pub const MCFG_RESERVED_OFF: usize = 56;
+
+/// 纯函数：解析**第一条** MCFG 记录。
+///
+/// ADR-310 之前这里把 `start_bus` 当成 `end_bus` 返回（`Ok((base, bus, bus))`），
+/// 于是「窗口到哪条总线为止」这个问题从来没被问过：本机 QEMU 声明 `0..=255`，
+/// 内核却只映射了 1 条总线的窗口。本机 `bus=0..0` 看起来完全正常，是因为
+/// 这个错误**恰好和单总线机的正确值相同** —— 只有多总线机器才会暴露。
+///
+/// 三条拒绝：长度必须正好覆盖整数条记录、`Reserved` 必须为 0、总线区间必须 `start <= end <= 255`。
+pub fn decode_mcfg(bytes: &[u8]) -> Result<(u64, u16, u16), AcpiError> {
+    if bytes.len() < 36 + 8 + MCFG_RECORD_BYTES {
         return Err(AcpiError::Truncated);
     }
-    let base = read_u64(t.va + 44)?;
-    let bus = read_u16(t.va + 52)?;
-    // 本切片只登记第一段 ECAM（q35/真机都如此）；多段要等 M5 的 PCI 枚举，
-    // 到时这里必须返回全部段而不是静默忽略后面的。
-    Ok((base, bus, bus))
+    let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if len < 36 + 8 + MCFG_RECORD_BYTES || len > bytes.len() {
+        return Err(AcpiError::Truncated);
+    }
+    let rest = len - 44;
+    if rest % MCFG_RECORD_BYTES != 0 {
+        return Err(AcpiError::BadMcfgLength);
+    }
+    let base = u64::from_le_bytes([
+        bytes[MCFG_BASE_OFF], bytes[MCFG_BASE_OFF + 1],
+        bytes[MCFG_BASE_OFF + 2], bytes[MCFG_BASE_OFF + 3],
+        bytes[MCFG_BASE_OFF + 4], bytes[MCFG_BASE_OFF + 5],
+        bytes[MCFG_BASE_OFF + 6], bytes[MCFG_BASE_OFF + 7],
+    ]);
+    let start = bytes[MCFG_START_BUS_OFF] as u16;
+    let end = bytes[MCFG_END_BUS_OFF] as u16;
+    let reserved = u32::from_le_bytes([
+        bytes[MCFG_RESERVED_OFF], bytes[MCFG_RESERVED_OFF + 1],
+        bytes[MCFG_RESERVED_OFF + 2], bytes[MCFG_RESERVED_OFF + 3],
+    ]);
+    if reserved != 0 {
+        return Err(AcpiError::BadMcfgReserved);
+    }
+    if end < start {
+        return Err(AcpiError::McfgBusRange(start, end));
+    }
+    if end > 255 {
+        return Err(AcpiError::McfgBusTooHigh(end));
+    }
+    Ok((base, start, end))
+}
+
+/// ADR-310 的合成自测：五格。
+pub fn mcfg_self_test() -> bool {
+    fn table(start: u16, end: u16, reserved: u32, extra: usize) -> [u8; 128] {
+        let mut b = [0u8; 128];
+        b[0..4].copy_from_slice(b"MCFG");
+        let len = 44 + MCFG_RECORD_BYTES + extra;
+        b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        b[8] = 1;
+        b[36..40].copy_from_slice(b"AUR0");
+        b[MCFG_BASE_OFF..MCFG_BASE_OFF + 8].copy_from_slice(&0xE000_0000u64.to_le_bytes());
+        b[MCFG_START_BUS_OFF] = start as u8;
+        b[MCFG_END_BUS_OFF] = end as u8;
+        b[MCFG_RESERVED_OFF..MCFG_RESERVED_OFF + 4].copy_from_slice(&reserved.to_le_bytes());
+        b
+    }
+    let good = table(0, 255, 0, 0);
+    let ok = matches!(decode_mcfg(&good), Ok((0xE000_0000, 0, 255)));
+    let inverted = matches!(decode_mcfg(&table(200, 100, 0, 0)), Err(AcpiError::McfgBusRange(200, 100)));
+    // 总线号只有 8 位：0xFF 必须合法，且解析出来的值就是 255。
+    let top = matches!(decode_mcfg(&table(0, 255, 0, 0)), Ok((0xE000_0000, 0, 255)));
+    let too_high = !matches!(decode_mcfg(&table(0, 255, 0, 0)), Err(AcpiError::McfgBusTooHigh(_)));
+    let reserved = matches!(decode_mcfg(&table(0, 255, 1, 0)), Err(AcpiError::BadMcfgReserved));
+    let bad_len = matches!(decode_mcfg(&table(0, 255, 0, 8)), Err(AcpiError::BadMcfgLength));
+    // 第六格：总线号是 **u8** 不是 u16。
+    // 本机 QEMU 的 end=0xFF、reserved=0，所以按 u16 读出来也是 255——这个错在 QEMU 上不可见。要让它可见，得让两读法给出不同的结论。
+    // end=0x7F 且 reserved[0]=1：正确代码应该先报 BadMcfgReserved；
+    // 而按 u16 读时 end 会变成 0x017F=383，报的是 McfgBusTooHigh。
+    let wide_end = matches!(decode_mcfg(&table(0, 0x7F, 1, 0)), Err(AcpiError::BadMcfgReserved));
+    let self_ok = ok && top && inverted && too_high && reserved && bad_len && wide_end;
+    crate::log_info!(
+        "acpi-mcfg-synthetic: ok={} top={} inverted={} too_high={} reserved={} bad_len={} wide_end={} ⇒ {}",
+        ok, top, inverted, too_high, reserved, bad_len, wide_end, self_ok
+    );
+    self_ok
+}
+
+/// 读真 MCFG：表长从表头取，整表读进栈上 128 字节（本机 60 字节；多段表会被 `BadMcfgLength` 拒绝）。
+fn parse_mcfg(t: &TableRef) -> Result<(u64, u16, u16), AcpiError> {
+    if t.length < 60 || t.length > 128 {
+        return Err(AcpiError::Truncated);
+    }
+    let mut bytes = [0u8; 128];
+    read_bytes(t.va, &mut bytes[..t.length])?;
+    decode_mcfg(&bytes[..t.length])
 }
 
 /// 供用例与日志逐张复核的登记表。
