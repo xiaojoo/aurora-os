@@ -818,6 +818,24 @@ fn stage_acpi_reset() {
             exit::finish(exit::Code::Failed);
         }
     }
+    // ADR-309：从 DSDT 的 `_S5` 包里读出 SLP_TYPa，只读、只打印：它是 `acpi-s5-probe` 那个常量能不能被读出来的证据。
+    #[cfg(feature = "dsdt-s5-probe")]
+    {
+        if !acpi::dsdt_self_test() {
+            crate::log_fatal!("dsdt-s5: 合成解析自测失败");
+            exit::finish(exit::Code::Failed);
+        }
+        match acpi::dsdt_s5() {
+            Ok(info) => crate::log_info!(
+                "dsdt-s5: slp_typa={} slp_typb={} name_off={:#x} len={} 校验和=0 唯一命中=true ⇒ true",
+                info.slp_typa, info.slp_typb, info.offset, info.len
+            ),
+            Err(error) => {
+                crate::log_fatal!("dsdt-s5: 读不出 _S5 error={:?}", error);
+                exit::finish(exit::Code::Failed);
+            }
+        }
+    }
     if !acpi::reset_self_test() {
         crate::log_fatal!("acpi-reset: 合成解析自测失败");
         exit::finish(exit::Code::Failed);

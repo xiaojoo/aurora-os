@@ -10536,6 +10536,34 @@ def check_acpi_s5(rc: int, log: str, trace: str) -> bool:
     )
 
 
+def check_dsdt_s5(rc: int, log: str, s5log: str) -> bool:
+    """ADR-309：从 DSDT 的 `_S5` 包里读出的 SLP_TYPa，必须等于 `acpi-s5-probe` 写进去的那个值里含的位。
+
+    后者是另一跑 `acpi-s5-probe` 写进去的 0x2000；前者是从固件的 DSDT 读出来的。
+    两边相等才说明“那个常量不是抄的”；不相等就是两台仪器对不上。
+    """
+    marker = re.search(
+        r"dsdt-s5: slp_typa=(?P<a>\d+) slp_typb=(?P<b>\d+) name_off=0x(?P<off>[0-9a-f]+) len=(?P<len>\d+) "
+        r"校验和=0 唯一命中=true ⇒ true",
+        log,
+    )
+    synthetic = re.search(
+        r"dsdt-s5-synthetic: hit=true absent=true ambiguous=true truncated=true "
+        r"arity=true range=true bad_op=true len=true ⇒ true",
+        log,
+    ) is not None
+    # 第二台仪器是另一跑的 `acpi-s5-probe`：它写进去的那个值里就含着 SLP_TYPa。
+    s5 = re.search(r"acpi-s5: port=(0x[0-9a-f]+) value=0x(?P<v>[0-9a-f]+) width=16 ⇒ true", s5log)
+    if rc != 0 or marker is None or not synthetic or s5 is None:
+        return False
+    # PM1_CNT 的 bit10..=12 是 SLP_TYPa，bit13 是 SLP_EN：从写进去的值里反推出期望值。
+    written = int(s5.group("v"), 16)
+    expected = (written >> 10) & 0x7
+    # DSDT 必须是一张有实际内容的表（表头自己说的长度至少 36）。
+    return (int(marker.group("a")) == expected and int(marker.group("b")) == expected
+            and int(marker.group("len")) >= 36)
+
+
 def check_rtc_epoch(rc: int, log: str, trace: str) -> bool:
     """ADR-307：四件独立的仪器必须互相吻合，缺一个都不算通过。
 
@@ -11898,6 +11926,14 @@ def do_test(timeout: int) -> int:
     if not a5_ok:
         print("    对账: ACPI S5 未同时得到合成自测、16-bit acpi-cnt 0x2000 写、无 reset 写与 no-reboot 退出 0")
 
+    print("=== DSDT _S5 包与 acpi-s5 常量对账 ===")
+    IMAGE.unlink(missing_ok=True)
+    dsv, dsrc, dslog = do_run(["dsdt-s5-probe"], max(timeout, 60))
+    ds_ok = check_dsdt_s5(dsrc, dslog, a5log)
+    ds_verdict = "PASS" if ds_ok else "FAIL"
+    if not ds_ok:
+        print("    对账: DSDT 的 _S5 读不出或与 acpi-s5 写进去的值不一致")
+
     print("=== RTC 世纪归属与 epoch ===")
     rev, rerc, relog = do_run(["rtc-epoch-probe"], max(timeout, 60), trace_events="memory_region_ops_write,mc146818_rtc_ioport_read")
     re_trace_log = BUILD / f"run-{RUN_SEQ:03d}-trace.log"
@@ -12131,6 +12167,7 @@ def do_test(timeout: int) -> int:
         ("ACPI reset / RTC 双探测", ar_verdict, arrc, "PASS", 0),
         ("ACPI S5 软关机", a5_verdict, a5rc, "PASS", 0),
         ("RTC 世纪归属与epoch", re_verdict, rerc, "PASS", 0),
+        ("DSDT _S5 包与 acpi-s5 常量对账", ds_verdict, dsrc, "PASS", 0),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -12244,6 +12281,7 @@ def do_test(timeout: int) -> int:
         "ACPI reset / RTC 双探测": arlog,
         "ACPI S5 软关机": a5log,
         "RTC 世纪归属与epoch": relog,
+        "DSDT _S5 包与 acpi-s5 常量对账": dslog,
         "S5 1000重启/10000spawn长压力": s5slog,
 
     }

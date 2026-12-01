@@ -30,6 +30,8 @@ initramfs-probe = []
 acpi-reset-probe = []
 acpi-s5-probe = []
 rtc-epoch-probe = ["acpi-reset-probe"]
+# ADR-309：从 DSDT 的 _S5 包里读 SLP_TYPa（只读、只打印；终态仍是 acpi-reset-probe 的复位）。
+dsdt-s5-probe = ["acpi-reset-probe"]
 fault-initramfs-no-align = ["host-initramfs/fault-initramfs-no-align"]
 xhci = []
 

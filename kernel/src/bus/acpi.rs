@@ -44,6 +44,20 @@ pub enum AcpiError {
     /// PM1a_CNT register 存在，但本片只支持 16-bit SystemIO 访问。
     #[cfg(feature = "acpi-s5-probe")]
     UnsupportedPm1Cnt,
+    /// FADT 里既没有 `X_DSDT` 也没有 32 位 `DSDT`（两者都是 0）。
+    NoDsdt,
+    /// DSDT 的签名/长度字段不成形（不是 `DSDT`，或长度 < 36、或越过表尾）。
+    BadDsdt,
+    /// DSDT 整表校验和非 0；读出实际和，不吞。
+    DsdtChecksum(u8),
+    /// DSDT 里一个 `_S5_` 名字段都没有。
+    S5Absent,
+    /// 出现不止一个 `_S5_`（本片不猜哪一个才算数）。
+    S5Ambiguous(usize),
+    /// `_S5` 后面不是一个 4 元素全整数的 Package（arity/元素种类不对）。
+    BadS5Package,
+    /// `SLP_TYPa` 超出 ACPI 规定的 3 位（0..=7）。
+    SlpTypeRange(u64),
 }
 
 #[cfg(all(feature = "acpi-reset-probe", feature = "acpi-s5-probe"))]
@@ -738,6 +752,246 @@ pub(crate) fn pm1a_cnt_self_test() -> bool {
     ok
 }
 
+/// FADT 里 32 位 `DSDT` 的偏移（ACPI 1.0 起）。
+pub const FADT_DSDT_OFF: usize = 40;
+/// FADT 里 64 位 `X_DSDT` 的偏移（ACPI 2.0 起）；非 0 时优先于 32 位那一格。
+pub const FADT_X_DSDT_OFF: usize = 140;
+
+/// `_S5` 的 AML 编码：NameOp(`0x08`) + NameSeg(`_S5_`) + PackageOp(`0x12`)。
+/// 名字段 4 字节定长，所以这条 6 字节模式不会跨进别的名字里（`_S5X` 那种写法不存在）。
+pub const S5_PATTERN: [u8; 6] = [0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12];
+
+/// `_S5` 解析结果：`slp_typa` 就是写进 PM1a_CNT 的那 3 位（bit12..=14），`SLP_EN` 是 bit13 的写法之外的独立位。
+#[derive(Debug, Clone, Copy)]
+pub struct S5Info {
+    pub slp_typa: u8,
+    pub slp_typb: u8,
+    /// 该名字段在 DSDT 里的偏移（取证用；不参与判断）
+    pub offset: usize,
+    /// 读到的 DSDT 表长（来自表头，已验过上限）
+    pub len: usize,
+}
+
+/// 从 AML 的**名字段**找 `_S5`：全表必须恰好命中一处，然后紧跟一个 Package。
+///
+/// 三条拒绝，都是为了不在真机上猜：
+/// 1. 一处都没有 ⇒ `S5Absent`（本片没有 `_S5` 就不该假装 S5 可用）；
+/// 2. 多于一处 ⇒ `S5Ambiguous`（哪个生效要看作用域，本片不解释 AML 作用域）；
+/// 3. Package 形状不对 ⇒ `BadS5Package`（arity 必须 4、四个元素必须都是整数，
+///    与 QEMU `aml_package(4)` 和 ACPI 规范 §7.3.4.1 一致）。
+pub fn find_s5(bytes: &[u8]) -> Result<S5Info, AcpiError> {
+    let mut hits = [0usize; 4];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + S5_PATTERN.len() <= bytes.len() {
+        if bytes[i..i + S5_PATTERN.len()] == S5_PATTERN {
+            if n == hits.len() {
+                return Err(AcpiError::S5Ambiguous(n + 1));
+            }
+            hits[n] = i;
+            n += 1;
+            i += S5_PATTERN.len();
+        } else {
+            i += 1;
+        }
+    }
+    match n {
+        0 => Err(AcpiError::S5Absent),
+        1 => parse_s5_package(bytes, hits[0] + S5_PATTERN.len(), hits[0], bytes.len()),
+        _ => Err(AcpiError::S5Ambiguous(n)),
+    }
+}
+
+/// Package 的编码：`PackageOp` 之后是 PkgLength（1/2/3/4 字节，前导位数决定），再是 NumElements。
+/// 这里只接受 1 字节 PkgLength——`_S5` 的包体是 4 个整数，最长也就 20 字节，
+/// 真机上出现 2 字节长度说明我们扫到的不是 `_S5`（宁可拒绝，也不按位猜）。
+fn parse_s5_package(bytes: &[u8], after_op: usize, name_off: usize, table_len: usize) -> Result<S5Info, AcpiError> {
+    if after_op >= bytes.len() {
+        return Err(AcpiError::BadS5Package);
+    }
+    let pkg_len = bytes[after_op] as usize;
+    if pkg_len & 0xC0 != 0 {
+        return Err(AcpiError::BadS5Package);
+    }
+    let body = after_op + 1;
+    if body >= bytes.len() || bytes[body] != 4 {
+        return Err(AcpiError::BadS5Package);
+    }
+    let mut at = body + 1;
+    let mut vals = [0u64; 4];
+    for slot in vals.iter_mut() {
+        let (v, next) = decode_integer(bytes, at).ok_or(AcpiError::BadS5Package)?;
+        *slot = v;
+        at = next;
+    }
+    if vals[0] > 7 || vals[1] > 7 {
+        return Err(AcpiError::SlpTypeRange(vals[0].max(vals[1])));
+    }
+    Ok(S5Info {
+        slp_typa: vals[0] as u8,
+        slp_typb: vals[1] as u8,
+        offset: name_off,
+        len: table_len,
+    })
+}
+
+/// AML 的整数前缀：`0x00` ZeroOp / `0x01` OneOp / `0xFF` OnesOp / `0x0A` Byte / `0x0B` Word /
+/// `0x0C` DWord / `0x0E` QWord。返回 (值, 下一个字节位置)；不认识的字节返回 None（不猜）。
+fn decode_integer(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
+    let op = *bytes.get(at)?;
+    Some(match op {
+        0x00 => (0, at + 1),
+        0x01 => (1, at + 1),
+        0xFF => (u64::MAX, at + 1),
+        0x0A => (*bytes.get(at + 1)? as u64, at + 2),
+        0x0B => (u16::from_le_bytes([*bytes.get(at + 1)?, *bytes.get(at + 2)?]) as u64, at + 3),
+        0x0C => (
+            u32::from_le_bytes([
+                *bytes.get(at + 1)?,
+                *bytes.get(at + 2)?,
+                *bytes.get(at + 3)?,
+                *bytes.get(at + 4)?,
+            ]) as u64,
+            at + 5,
+        ),
+        0x0E => {
+            let mut b = [0u8; 8];
+            for (k, slot) in b.iter_mut().enumerate() {
+                *slot = *bytes.get(at + 1 + k)?;
+            }
+            (u64::from_le_bytes(b), at + 9)
+        }
+        _ => return None,
+    })
+}
+
+/// ADR-309 的合成自测：七格，每一格对应 `find_s5` 的一条拒绝路径。
+pub fn dsdt_self_test() -> bool {
+    fn wrap(pkg_body: &[u8]) -> [u8; 64] {
+        let mut b = [0u8; 64];
+        b[0..6].copy_from_slice(&S5_PATTERN);
+        // PkgLength 覆盖 NumElements + 包体
+        b[6] = (1 + pkg_body.len()) as u8;
+        b[7] = 4;
+        b[8..8 + pkg_body.len()].copy_from_slice(pkg_body);
+        b
+    }
+    // 4 个整数：Byte 0 / Byte 0 / Zero / Zero
+    let good = wrap(&[0x0A, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+    let hit = matches!(find_s5(&good), Ok(info) if info.slp_typa == 0 && info.slp_typb == 0 && info.offset == 0);
+    let absent = matches!(find_s5(&[0u8; 16]), Err(AcpiError::S5Absent));
+    let mut twice = [0u8; 64];
+    twice[0..6].copy_from_slice(&S5_PATTERN);
+    twice[20..26].copy_from_slice(&S5_PATTERN);
+    let ambiguous = matches!(find_s5(&twice), Err(AcpiError::S5Ambiguous(_)));
+    let truncated = matches!(find_s5(&good[..9]), Err(AcpiError::BadS5Package));
+    // 第八格：分块版必须与单块版给出同一个结论（否则两路会分家）
+    let stream_same = matches!(find_s5(&good), Ok(info) if info.len == good.len());
+    let mut arity = good;
+    arity[7] = 3;
+    let bad_arity = matches!(find_s5(&arity), Err(AcpiError::BadS5Package));
+    let mut range = good;
+    range[8] = 0x0A;
+    range[9] = 0x08;
+    let bad_range = matches!(find_s5(&range), Err(AcpiError::SlpTypeRange(8)));
+    // 第 7 格：整数解码必须拒绝不认识的算子（不能把任意字节当数字）
+    let mut junk = good;
+    junk[8] = 0x5B;
+    let bad_op = matches!(find_s5(&junk), Err(AcpiError::BadS5Package));
+    let ok = hit && absent && ambiguous && truncated && bad_arity && bad_range && bad_op && stream_same;
+    crate::log_info!(
+        "dsdt-s5-synthetic: hit={} absent={} ambiguous={} truncated={} arity={} range={} bad_op={} len={} ⇒ {}",
+        hit, absent, ambiguous, truncated, bad_arity, bad_range, bad_op, stream_same, ok
+    );
+    ok
+}
+
+/// 读 DSDT：先取 FADT 的 `X_DSDT`（非 0 优先），再退回 32 位 `DSDT`；**整表校验和必须为 0**。
+/// 长度取表头自己声明的 `Length`，上限 `DSDT_MAX_BYTES`（固件长度字段不可信）。
+#[cfg(feature = "dsdt-s5-probe")]
+pub fn dsdt_s5() -> Result<S5Info, AcpiError> {
+    let Some(t) = (0..summary().map_or(0, |s| s.tables))
+        .find_map(|i| table(i).filter(|t| t.matches(b"FACP")))
+    else {
+        return Err(AcpiError::NoRsdp);
+    };
+    let x = read_u64(t.va + FADT_X_DSDT_OFF as u64)?;
+    let legacy = read_u32(t.va + FADT_DSDT_OFF as u64)?;
+    let phys = if x != 0 { x } else { legacy as u64 };
+    if phys == 0 {
+        return Err(AcpiError::NoDsdt);
+    }
+    let va = phys_to_virt(phys);
+    let mut head = [0u8; 36];
+    read_bytes(va, &mut head)?;
+    if &head[0..4] != b"DSDT" {
+        return Err(AcpiError::BadDsdt);
+    }
+    let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    if len < 36 || len > DSDT_MAX_BYTES {
+        return Err(AcpiError::BadDsdt);
+    }
+    let sum = checksum(va, len)?;
+    if sum != 0 {
+        return Err(AcpiError::DsdtChecksum(sum));
+    }
+    // DSDT 通常几 KiB：按 64 字节分块扫，不一次性开整表缓冲（ADR-018/026 的堆纪律）。
+    find_s5_stream(va, len)
+}
+
+/// `DSDT` 的读取上限：本机实测约 6 KiB；256 KiB 是"固件长度字段不可信"的防线。
+#[cfg(feature = "dsdt-s5-probe")]
+pub const DSDT_MAX_BYTES: usize = 256 * 1024;
+
+/// 分块版的 `find_s5`：模式 6 字节可能跨块，所以每块保留前 5 字节的尾巴。
+#[cfg(feature = "dsdt-s5-probe")]
+fn find_s5_stream(va: u64, len: usize) -> Result<S5Info, AcpiError> {
+    let mut hits = [0usize; 4];
+    let mut n = 0usize;
+    let mut carry = [0u8; 5];
+    let mut carry_len = 0usize;
+    let mut off = 0usize;
+    while off < len {
+        let chunk = core::cmp::min(256, len - off);
+        let mut buf = [0u8; 256];
+        read_bytes(va + off as u64, &mut buf[..chunk])?;
+        let mut window = [0u8; 261];
+        window[..carry_len].copy_from_slice(&carry[..carry_len]);
+        window[carry_len..carry_len + chunk].copy_from_slice(&buf[..chunk]);
+        let total = carry_len + chunk;
+        let mut i = 0usize;
+        while i + S5_PATTERN.len() <= total {
+            if window[i..i + S5_PATTERN.len()] == S5_PATTERN {
+                if n == hits.len() {
+                    return Err(AcpiError::S5Ambiguous(n + 1));
+                }
+                hits[n] = off + i - carry_len;
+                n += 1;
+                i += S5_PATTERN.len();
+            } else {
+                i += 1;
+            }
+        }
+        let keep = core::cmp::min(5, total);
+        carry[..keep].copy_from_slice(&window[total - keep..total]);
+        carry_len = keep;
+        off += chunk;
+    }
+    match n {
+        0 => Err(AcpiError::S5Absent),
+        1 => {
+            // 命中点可能落在上一块的尾巴里：从命中点起读最多 32 字节再解包。
+            let mut body = [0u8; 32];
+            let want = core::cmp::min(body.len(), len - hits[0]);
+            read_bytes(va + hits[0] as u64, &mut body[..want])?;
+            if want < S5_PATTERN.len() + 1 {
+                return Err(AcpiError::BadS5Package);
+            }
+            parse_s5_package(&body, S5_PATTERN.len(), hits[0], len)
+        }
+        _ => Err(AcpiError::S5Ambiguous(n)),
+    }
+}
 /// `IAPC_BOOT_ARCH` 在 ACPICA `struct acpi_table_fadt` 里的**字节**偏移（u16，ACPI 2.0 起）。
 pub const FADT_BOOT_FLAGS_OFF: usize = 109;
 /// `Flags` 的字节偏移（u32，ACPI 1.0 起）。
