@@ -27,3 +27,5 @@ mod vfs_ro;
 mod block_notify;
 #[cfg(feature = "initramfs-probe")]
 mod initramfs;
+#[cfg(feature = "aurorafs")]
+mod aurorafs;

@@ -145,10 +145,12 @@ fn breaker_window_edges() {
 }
 
 #[test]
-fn breaker_zero_max_means_no_restart_at_all() {
+fn breaker_zero_max_disables_rate_limit() {
     let u = unit(0, Restart::Always, &[10]);
     let mut b = Breaker::new();
-    assert_eq!(on_exit(&u, &mut b, 0, Exit::Failed, 5), Action::MarkFailed, "max=0 ⇒ 第一次退出即熔断");
+    for now in 0..1000u64 {
+        assert_eq!(on_exit(&u, &mut b, 0, Exit::Failed, now), Action::RestartAfter(10), "max=0 ⇒ 禁用熔断");
+    }
 }
 
 #[test]

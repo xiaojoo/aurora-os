@@ -23,6 +23,8 @@
 use crate::filesystem::fat32::{FileCursor, FsError};
 #[cfg(feature = "fs-open")]
 use crate::filesystem::vfs_ro::{self, DirState, Entry as VfsEntry, ReadCursor, VfsError, VfsNode};
+#[cfg(feature = "aurorafs-ro")]
+use crate::filesystem::aurorafs::{AuroraCursor, AuroraDirState, AuroraEntry};
 use crate::filesystem::vfs::{AhciDisk, Block, Partition, PartitionView};
 use crate::sync::{IrqSpinLock, RANK_HANDLE};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -225,11 +227,23 @@ pub enum ObjRef {
         share: Option<u8>,
         node: Option<VfsNode>,
     },
+    /// AuroraFS `/aurora` 只读文件；不使用 FAT VfsNode/dentry/inode 表。
+    #[cfg(feature = "aurorafs-ro")]
+    AuroraFile {
+        port: u8,
+        cursor: AuroraCursor,
+        stat: AuroraEntry,
+        share: Option<u8>,
+    },
+    /// AuroraFS `/aurora` 只读目录。
+    #[cfg(feature = "aurorafs-ro")]
+    AuroraDir {
+        port: u8,
+        stat: AuroraEntry,
+        state: AuroraDirState,
+        share: Option<u8>,
+    },
     Vmo { slot: u8 },
-    #[cfg(feature = "s2-initrd")]
-    InitrdFile { data: &'static [u8], position: u32, share: Option<u8> },
-    #[cfg(feature = "s2-initrd")]
-    InitrdDir { offset: u32, index: u32, share: Option<u8> },
     // ---- P5c-1（ADR-075 决策 4）：四种新 kind。本体各自住在 proc.rs / mm 的 AS 表 / sched 的任务表，
     // 表里只存**带世代号的引用**：`gen`（Thread 用 `id`）对不上就当"这个对象不是当初那个"。
     // 为什么必须有世代号：槽号是**复用的**，只比槽号会让新 Job/Proc/AS 继承旧句柄
@@ -245,6 +259,9 @@ pub enum ObjRef {
     /// 这里只存带世代号的引用——与 `Proc`/`Job`/`ASpace` 同律：
     /// close 撤的是**名字**，销毁本体走 `socket::destroy`。
     Socket { slot: u16, gen: u32 },
+    /// 内核 Pipe 端（ADR-279）；本体住在 capability::pipe。
+    #[cfg(feature = "pipe")]
+    Pipe { id: crate::capability::pipe::PipeId, end: crate::capability::pipe::End },
 }
 
 #[derive(Clone, Copy)]
@@ -304,10 +321,15 @@ enum CellCur {
     Fat(FileCursor),
     #[cfg(feature = "fs-open")]
     Vfs(ReadCursor),
-    #[cfg(feature = "s2-initrd")]
-    InitrdFile { data: &'static [u8], position: u32 },
-    #[cfg(feature = "s2-initrd")]
-    InitrdDir { offset: u32, index: u32 },
+    #[cfg(feature = "aurorafs-ro")]
+    Aurora(AuroraCursor),
+}
+
+#[cfg(feature = "fs-open")]
+enum SeekCursor {
+    Vfs(ReadCursor),
+    #[cfg(feature = "aurorafs-ro")]
+    Aurora(AuroraCursor),
 }
 
 #[cfg(feature = "fs-open")]
@@ -619,11 +641,13 @@ fn release_obj_ref(t: &mut Table, obj: ObjRef) -> Option<VfsNode> {
                 node
             }
         }
-        #[cfg(feature = "s2-initrd")]
-        ObjRef::InitrdFile { share, .. } | ObjRef::InitrdDir { share, .. } => {
+        #[cfg(feature = "aurorafs-ro")]
+        ObjRef::AuroraFile { share, .. } => {
             if let Some(i) = share { let _ = cell_release(t, i); }
             None
         }
+        #[cfg(feature = "aurorafs-ro")]
+        ObjRef::AuroraDir { .. } => None,
         _ => None,
     }
 }
@@ -812,6 +836,21 @@ impl FdTable {
         Err(HErr::Exhausted)
     }
 
+    /// `dup2`：把句柄装进指定 fd；必要时扩容，旧值返回给调用方处理。
+    pub fn install_at(&mut self, h: Handle, fd: u32) -> Result<Option<Handle>, HErr> {
+        self.ensure()?;
+        while self.cap.load(Ordering::Acquire) <= fd as usize {
+            if self.cap.load(Ordering::Acquire) >= FD_TABLE_MAX { return Err(HErr::Exhausted); }
+            self.grow()?;
+        }
+        let slice = self.as_mut_slice();
+        let slot = slice.get_mut(fd as usize).ok_or(HErr::Exhausted)?;
+        let old = if *slot == 0 { None } else { Some(Handle(*slot)) };
+        *slot = h.0;
+        if old.is_none() { self.used.fetch_add(1, Ordering::Relaxed); }
+        Ok(old)
+    }
+
     /// 把表翻倍（64 → 128 → … → `FD_TABLE_MAX`）。**调用方持 HANDLE 锁**。
     ///
     /// 返回新容量。旧表**不归还**（见 `install` 的第 4 步）。
@@ -903,10 +942,19 @@ impl FdTable {
     pub fn preset_std(&mut self, stdin: Handle, stdout: Handle, stderr: Handle) -> Result<(), HErr> {
         self.ensure()?;
         let slice = self.as_mut_slice();
-        slice[0] = stdin.0;
-        slice[1] = stdout.0;
-        slice[2] = stderr.0;
-        self.used.store(3, Ordering::Relaxed);
+        let hs = [stdin, stdout, stderr];
+        let mut added = 0usize;
+        let mut i = 0usize;
+        while i < 3 {
+            if let Some(slot) = slice.get_mut(i) {
+                if *slot == 0 {
+                    *slot = hs[i].0;
+                    added += 1;
+                }
+            }
+            i += 1;
+        }
+        self.used.fetch_add(added, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1284,16 +1332,28 @@ pub fn grant_vfs_dir_node(
     insert(g.get(), owner, rights, ObjRef::VfsDir { port, part, stat, state, share: None, node: Some(node) })
 }
 
-#[cfg(feature = "s2-initrd")]
-pub fn grant_initrd_file(owner: (usize, u32), data: &'static [u8], rights: u32) -> Result<Handle, HErr> {
+#[cfg(feature = "aurorafs-ro")]
+pub fn grant_aurora_file(
+    owner: (usize, u32),
+    port: u8,
+    cursor: AuroraCursor,
+    stat: AuroraEntry,
+    rights: u32,
+) -> Result<Handle, HErr> {
     let mut g = TABLE.lock();
-    insert(g.get(), owner, rights, ObjRef::InitrdFile { data, position: 0, share: None })
+    insert(g.get(), owner, rights, ObjRef::AuroraFile { port, cursor, stat, share: None })
 }
 
-#[cfg(feature = "s2-initrd")]
-pub fn grant_initrd_dir(owner: (usize, u32), offset: u32, rights: u32) -> Result<Handle, HErr> {
+#[cfg(feature = "aurorafs-ro")]
+pub fn grant_aurora_dir(
+    owner: (usize, u32),
+    port: u8,
+    stat: AuroraEntry,
+    state: AuroraDirState,
+    rights: u32,
+) -> Result<Handle, HErr> {
     let mut g = TABLE.lock();
-    insert(g.get(), owner, rights, ObjRef::InitrdDir { offset, index: 0, share: None })
+    insert(g.get(), owner, rights, ObjRef::AuroraDir { port, stat, state, share: None })
 }
 
 #[cfg(feature = "fs-open")]
@@ -1328,36 +1388,6 @@ fn read_on_disk<T>(
 /// 中途盘失败或世代变了都不提交游标（ADR-108 §7）。
 #[cfg(feature = "fs-open")]
 pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
-    #[cfg(feature = "s2-initrd")]
-    {
-        let mut g = TABLE.lock();
-        let t = g.get();
-        let slot = check(t, h, owner, RIGHT_READ)?;
-        let e_gen = t.slots[slot].gen;
-        let bad = match t.slots[slot].obj {
-            Some(ObjRef::InitrdFile { data, position, share }) => {
-                if newpos > data.len() as u32 {
-                    t.c.denied += 1;
-                    return Err(HErr::Vfs(crate::filesystem::vfs_ro::VfsError::BadOffset));
-                }
-                if let Some(i) = share {
-                    match t.cells[i as usize].cur.as_mut() {
-                        Some(CellCur::InitrdFile { position, .. }) => *position = newpos,
-                        _ => { t.c.no_such += 1; return Err(HErr::NoSuch); }
-                    }
-                } else if let Some(ObjRef::InitrdFile { position, .. }) = t.slots[slot].obj.as_mut() {
-                    *position = newpos;
-                }
-                false
-            }
-            Some(_) => true,
-            None => { t.c.no_such += 1; return Err(HErr::NoSuch); }
-        };
-        if !bad {
-            let _ = e_gen;
-            return Ok(newpos);
-        }
-    }
     let (slot, gen, port, part, mut cursor, cell) = {
         let mut g = TABLE.lock();
         let t = g.get();
@@ -1380,7 +1410,22 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
                         }
                     },
                 };
-                (slot, e_gen, port, part, cur, cell)
+                (slot, e_gen, port, part, SeekCursor::Vfs(cur), cell)
+            }
+            #[cfg(feature = "aurorafs-ro")]
+            Some(ObjRef::AuroraFile { port, cursor, share, .. }) => {
+                let (cur, cell) = match share {
+                    None => (cursor, None),
+                    Some(i) => match t.cells[i as usize] {
+                        Cell { used: true, gen, cur: Some(CellCur::Aurora(c)), .. } =>
+                            (c, Some((i, gen))),
+                        _ => {
+                            t.c.no_such += 1;
+                            return Err(HErr::NoSuch);
+                        }
+                    },
+                };
+                (slot, e_gen, port, None, SeekCursor::Aurora(cur), cell)
             }
             Some(_) => {
                 t.c.denied += 1;
@@ -1394,13 +1439,23 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
     };
     let disk = AhciDisk { port };
     let n = read_on_disk(&disk, part, |b| {
-        #[cfg(not(feature = "fault-vfs-ops-bypass"))]
-        {
-            cursor.seek(b, newpos).map_err(vfs_to_herr)
-        }
-        #[cfg(feature = "fault-vfs-ops-bypass")]
-        {
-            vfs_ro::seek_disk(b, &mut cursor, newpos).map_err(vfs_to_herr)
+        match cursor {
+            #[cfg(feature = "aurorafs-ro")]
+            SeekCursor::Aurora(ref mut cursor) => cursor.seek(b, newpos).map_err(vfs_to_herr),
+            #[cfg(not(feature = "aurorafs-ro"))]
+            SeekCursor::Vfs(ref mut cursor) => {
+                #[cfg(not(feature = "fault-vfs-ops-bypass"))]
+                { cursor.seek(b, newpos).map_err(vfs_to_herr) }
+                #[cfg(feature = "fault-vfs-ops-bypass")]
+                { vfs_ro::seek_disk(b, cursor, newpos).map_err(vfs_to_herr) }
+            }
+            #[cfg(feature = "aurorafs-ro")]
+            SeekCursor::Vfs(ref mut cursor) => {
+                #[cfg(not(feature = "fault-vfs-ops-bypass"))]
+                { cursor.seek(b, newpos).map_err(vfs_to_herr) }
+                #[cfg(feature = "fault-vfs-ops-bypass")]
+                { vfs_ro::seek_disk(b, cursor, newpos).map_err(vfs_to_herr) }
+            }
         }
     })?;
     let mut g = TABLE.lock();
@@ -1411,9 +1466,16 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
             t.c.stale += 1;
             return Err(HErr::Stale);
         }
-        let ok = match c.cur.as_mut() {
-            Some(CellCur::Vfs(x)) => {
-                *x = cursor;
+        let ok = match (c.cur.as_mut(), cursor) {
+            (Some(CellCur::Vfs(x)), SeekCursor::Vfs(k)) => { *x = k; true }
+            #[cfg(feature = "aurorafs-ro")]
+            (Some(CellCur::Aurora(x)), SeekCursor::Aurora(k)) => {
+                if x.revision != k.revision {
+                    t.c.stale += 1;
+                    return Err(HErr::Stale);
+                }
+                *x = k;
+                x.revision = k.revision.wrapping_add(1);
                 true
             }
             _ => false,
@@ -1430,9 +1492,16 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
         t.c.stale += 1;
         return Err(HErr::Stale);
     }
-    match e.obj.as_mut() {
-        Some(ObjRef::VfsFile { cursor: old, .. }) => {
-            *old = cursor;
+    match (e.obj.as_mut(), cursor) {
+        (Some(ObjRef::VfsFile { cursor: old, .. }), SeekCursor::Vfs(k)) => { *old = k; Ok(n) }
+        #[cfg(feature = "aurorafs-ro")]
+        (Some(ObjRef::AuroraFile { cursor: old, .. }), SeekCursor::Aurora(k)) => {
+            if old.revision != k.revision {
+                t.c.stale += 1;
+                return Err(HErr::Stale);
+            }
+            *old = k;
+            old.revision = k.revision.wrapping_add(1);
             Ok(n)
         }
         _ => {
@@ -1443,16 +1512,40 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
 }
 
 #[cfg(feature = "fs-open")]
-pub fn stat(h: Handle, owner: (usize, u32)) -> Result<VfsEntry, HErr> {
+pub enum HandleStat {
+    Fat(VfsEntry),
+    #[cfg(feature = "aurorafs-ro")]
+    Aurora(AuroraEntry),
+}
+
+#[cfg(feature = "fs-open")]
+impl HandleStat {
+    pub fn is_file(&self) -> bool {
+        match self {
+            HandleStat::Fat(entry) => !entry.is_dir(),
+            #[cfg(feature = "aurorafs-ro")]
+            HandleStat::Aurora(entry) => !entry.is_dir,
+        }
+    }
+
+    pub fn record(&self) -> [u8; 48] {
+        match self {
+            HandleStat::Fat(entry) => crate::filesystem::fs_open::stat_record(entry),
+            #[cfg(feature = "aurorafs-ro")]
+            HandleStat::Aurora(entry) => crate::filesystem::fs_open::aurora_stat_record(entry),
+        }
+    }
+}
+
+#[cfg(feature = "fs-open")]
+pub fn stat(h: Handle, owner: (usize, u32)) -> Result<HandleStat, HErr> {
     let mut g = TABLE.lock();
     let t = g.get();
     let slot = check(t, h, owner, 0)?;
     match t.slots[slot].obj {
-        Some(ObjRef::VfsFile { stat, .. }) | Some(ObjRef::VfsDir { stat, .. }) => Ok(stat),
-        #[cfg(feature = "s2-initrd")]
-        Some(ObjRef::InitrdFile { data, .. }) => Ok(VfsEntry::initrd_file(data.len() as u32)),
-        #[cfg(feature = "s2-initrd")]
-        Some(ObjRef::InitrdDir { .. }) => Ok(VfsEntry::initrd_dir()),
+        Some(ObjRef::VfsFile { stat, .. }) | Some(ObjRef::VfsDir { stat, .. }) => Ok(HandleStat::Fat(stat)),
+        #[cfg(feature = "aurorafs-ro")]
+        Some(ObjRef::AuroraFile { stat, .. }) | Some(ObjRef::AuroraDir { stat, .. }) => Ok(HandleStat::Aurora(stat)),
         Some(_) => {
             t.c.denied += 1;
             Err(HErr::Denied)
@@ -1465,14 +1558,37 @@ pub fn stat(h: Handle, owner: (usize, u32)) -> Result<VfsEntry, HErr> {
 }
 
 #[cfg(feature = "fs-open")]
+enum HandleDirState {
+    Fat(DirState),
+    #[cfg(feature = "aurorafs-ro")]
+    Aurora(AuroraDirState),
+}
+
+#[cfg(feature = "fs-open")]
+pub enum HandleDirent {
+    Fat(VfsEntry),
+    #[cfg(feature = "aurorafs-ro")]
+    Aurora(AuroraEntry),
+}
+
+#[cfg(feature = "fs-open")]
+impl HandleDirent {
+    pub fn record(&self) -> [u8; 512] {
+        match self {
+            HandleDirent::Fat(entry) => crate::filesystem::fs_open::dirent_record(entry),
+            #[cfg(feature = "aurorafs-ro")]
+            HandleDirent::Aurora(entry) => crate::filesystem::fs_open::aurora_dirent_record(entry),
+        }
+    }
+}
+
+#[cfg(feature = "fs-open")]
 pub struct DirTicket {
     slot: u16,
     gen: u64,
     port: u8,
     part: Option<Partition>,
-    state: Option<DirState>,
-    #[cfg(feature = "s2-initrd")]
-    initrd: Option<(u32, u32)>,
+    state: HandleDirState,
 }
 
 #[cfg(feature = "fs-open")]
@@ -1494,25 +1610,17 @@ pub fn begin_dir_read(h: Handle, owner: (usize, u32)) -> Result<DirTicket, HErr>
     let e = &t.slots[slot];
     match e.obj {
         Some(ObjRef::VfsDir { port, part, state, .. }) => {
-            Ok(DirTicket {
-                slot: slot as u16, gen: e.gen, port, part, state: Some(state),
-                #[cfg(feature = "s2-initrd")]
-                initrd: None,
-            })
+            Ok(DirTicket { slot: slot as u16, gen: e.gen, port, part, state: HandleDirState::Fat(state) })
         }
-        #[cfg(feature = "s2-initrd")]
-        Some(ObjRef::InitrdDir { offset, index, .. }) => {
-            Ok(DirTicket {
-                slot: slot as u16, gen: e.gen, port: 0, part: None,
-                state: None,
-                initrd: Some((offset, index)),
-            })
+        #[cfg(feature = "aurorafs-ro")]
+        Some(ObjRef::AuroraDir { port, state, .. }) => {
+            Ok(DirTicket { slot: slot as u16, gen: e.gen, port, part: None, state: HandleDirState::Aurora(state) })
         }
         // 目录读专门把文件对象与别的对象类型分开：readdir 落在文件上不是"越权"，
         // 是类型形状错（用户会拿它重试），必须回 ENOTDIR。
         Some(ObjRef::File { .. }) | Some(ObjRef::VfsFile { .. }) => Err(HErr::Vfs(VfsError::NotDir)),
-        #[cfg(feature = "s2-initrd")]
-        Some(ObjRef::InitrdFile { .. }) => Err(HErr::Vfs(VfsError::NotDir)),
+        #[cfg(feature = "aurorafs-ro")]
+        Some(ObjRef::AuroraFile { .. }) => Err(HErr::Vfs(VfsError::NotDir)),
         Some(_) => {
             t.c.denied += 1;
             Err(HErr::Denied)
@@ -1525,21 +1633,12 @@ pub fn begin_dir_read(h: Handle, owner: (usize, u32)) -> Result<DirTicket, HErr>
 }
 
 #[cfg(feature = "fs-open")]
-pub fn next_dir_entry(ticket: &mut DirTicket) -> Result<Option<VfsEntry>, HErr> {
-    #[cfg(feature = "s2-initrd")]
-    if let Some((offset, index)) = ticket.initrd {
-        let Some(fs) = crate::filesystem::initramfs::root() else { return Err(HErr::NoSuch); };
-        let Some((name, entry)) = fs.child_at(offset, index as usize) else { return Ok(None); };
-        ticket.initrd = Some((offset, index + 1));
-        return Ok(Some(VfsEntry::initrd_child(
-            name,
-            entry.kind == crate::filesystem::initramfs::EntryKind::Dir,
-            entry.size,
-        )));
-    }
+pub fn next_dir_entry(ticket: &mut DirTicket) -> Result<Option<HandleDirent>, HErr> {
     let disk = AhciDisk { port: ticket.port };
-    read_on_disk(&disk, ticket.part, |b| {
-        ticket.state.as_mut().ok_or(HErr::NoSuch)?.advance(b).map_err(vfs_to_herr)
+    read_on_disk(&disk, ticket.part, |b| match &mut ticket.state {
+        HandleDirState::Fat(state) => state.advance(b).map(|entry| entry.map(HandleDirent::Fat)).map_err(vfs_to_herr),
+        #[cfg(feature = "aurorafs-ro")]
+        HandleDirState::Aurora(state) => state.advance(b).map(|entry| entry.map(HandleDirent::Aurora)).map_err(vfs_to_herr),
     })
 }
 
@@ -1552,14 +1651,19 @@ pub fn commit_dir_read(ticket: DirTicket) -> Result<(), HErr> {
         t.c.stale += 1;
         return Err(HErr::Stale);
     }
-    match e.obj.as_mut() {
-        Some(ObjRef::VfsDir { state, .. }) => {
-            *state = ticket.state.ok_or(HErr::NoSuch)?;
+    match (e.obj.as_mut(), ticket.state) {
+        (Some(ObjRef::VfsDir { state, .. }), HandleDirState::Fat(next)) => {
+            *state = next;
             Ok(())
         }
-        #[cfg(feature = "s2-initrd")]
-        Some(ObjRef::InitrdDir { index, .. }) => {
-            *index = ticket.initrd.map(|(_, i)| i).unwrap_or(*index);
+        #[cfg(feature = "aurorafs-ro")]
+        (Some(ObjRef::AuroraDir { state, .. }), HandleDirState::Aurora(next)) => {
+            if state.revision != next.revision {
+                t.c.stale += 1;
+                return Err(HErr::Stale);
+            }
+            *state = next;
+            state.revision = next.revision.wrapping_add(1);
             Ok(())
         }
         _ => {
@@ -1680,6 +1784,14 @@ pub fn grant_socket(owner: (usize, u32), slot: u16, gen: u32, rights: u32) -> Re
     insert(g.get(), owner, rights, ObjRef::Socket { slot, gen })
 }
 
+/// 给 Pipe 的一端发名字（ADR-279）。对象的初始端计数由 `pipe::create` 预留。
+#[cfg(feature = "pipe")]
+pub fn grant_pipe(owner: (usize, u32), id: crate::capability::pipe::PipeId, end: crate::capability::pipe::End, rights: u32) -> Result<Handle, HErr> {
+    if !crate::capability::pipe::live(id, end) { return Err(note(HErr::NoSuch)); }
+    let mut g = TABLE.lock();
+    insert(g.get(), owner, rights, ObjRef::Pipe { id, end })
+}
+
 pub fn grant_thread(owner: (usize, u32), gidx: usize, id: u32, rights: u32) -> Result<Handle, HErr> {
     if id == 0 {
         return Err(note(HErr::NoSuch));
@@ -1723,6 +1835,40 @@ pub fn resolve(h: Handle, owner: (usize, u32), need: u32) -> Result<(ObjRef, u32
         return Err(note(HErr::NoSuch));
     }
     Ok((obj, rights))
+}
+
+/// 为一次可能阻塞的 Pipe IO 暂持对象；不要求调用方持有 DUP 权限。
+#[cfg(feature = "pipe")]
+pub fn pin_pipe(h: Handle, owner: (usize, u32), need: u32) -> Result<Handle, HErr> {
+    let obj = {
+        let mut g = TABLE.lock();
+        let t = g.get();
+        let slot = check(t, h, owner, need)?;
+        match t.slots[slot].obj {
+            Some(o @ ObjRef::Pipe { .. }) => o,
+            Some(_) => return Err(note(HErr::Denied)),
+            None => return Err(note(HErr::NoSuch)),
+        }
+    };
+    if let ObjRef::Pipe { id, end } = obj {
+        if !crate::capability::pipe::retain(id, end) { return Err(note(HErr::NoSuch)); }
+    }
+    let rights = if matches!(obj, ObjRef::Pipe { .. }) { need } else { 0 };
+    let r = {
+        let mut g = TABLE.lock();
+        insert(g.get(), owner, rights, obj)
+    };
+    if r.is_err() {
+        if let ObjRef::Pipe { id, end } = obj {
+            if crate::capability::pipe::release(id, end) {
+                match end {
+                    crate::capability::pipe::End::Read => crate::capability::pipe::wake_writers(),
+                    crate::capability::pipe::End::Write => crate::capability::pipe::wake_readers(),
+                }
+            }
+        }
+    }
+    r
 }
 
 /// 这个句柄是否**带着** `need` 里的全部权限位（`RIGHT_CREATE` 的判据接缝，c-3 用）。
@@ -1845,6 +1991,13 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
                 if let Some(i) = share { let _ = cell_release(t, i); }
                 None
             }
+            #[cfg(feature = "aurorafs-ro")]
+            ObjRef::AuroraFile { share, .. } => {
+                if let Some(i) = share { let _ = cell_release(t, i); }
+                None
+            }
+            #[cfg(feature = "aurorafs-ro")]
+            ObjRef::AuroraDir { .. } => None,
             _ => None,
         });
         #[cfg(not(feature = "fs-open"))]
@@ -1858,6 +2011,15 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
     };
     if let Some(ObjRef::Vmo { slot }) = obj {
         crate::vmo::vmo_unref(crate::vmo::VmoId::from_slot(slot));
+    }
+    #[cfg(feature = "pipe")]
+    if let Some(ObjRef::Pipe { id, end }) = obj {
+        if crate::capability::pipe::release(id, end) {
+            match end {
+                crate::capability::pipe::End::Read => crate::capability::pipe::wake_writers(),
+                crate::capability::pipe::End::Write => crate::capability::pipe::wake_readers(),
+            }
+        }
     }
     #[cfg(feature = "fs-open")]
     if let Some(node) = node {
@@ -1944,6 +2106,21 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
                     None
                 }
             }
+            #[cfg(feature = "aurorafs-ro")]
+            Some(ObjRef::AuroraFile { port, cursor, stat, share }) => {
+                let i = match share {
+                    Some(i) => { cell_retain(t, i); i }
+                    None => {
+                        let i = cell_alloc_with(t, Some(CellCur::Aurora(cursor))).ok_or(HErr::Exhausted)?;
+                        cell_retain(t, i);
+                        i
+                    }
+                };
+                Some(ObjRef::AuroraFile { port, cursor, stat, share: Some(i) })
+            }
+            #[cfg(feature = "aurorafs-ro")]
+            Some(ObjRef::AuroraDir { port, stat, state, .. }) =>
+                Some(ObjRef::AuroraDir { port, stat, state, share: None }),
             Some(_) => None,
             None => {
                 t.c.no_such += 1;
@@ -1987,6 +2164,10 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
             return Err(HErr::NoSuch);
         }
     }
+    #[cfg(feature = "pipe")]
+    if let ObjRef::Pipe { id, end } = obj {
+        if !crate::capability::pipe::retain(id, end) { return Err(HErr::NoSuch); }
+    }
     let r = {
         let mut g = TABLE.lock();
         insert(g.get(), owner, new_rights, obj)
@@ -1997,6 +2178,15 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
         }
         if let ObjRef::Socket { slot, gen } = obj {
             let _ = crate::network::socket::sock_unref(slot, gen);
+        }
+        #[cfg(feature = "pipe")]
+        if let ObjRef::Pipe { id, end } = obj {
+            if crate::capability::pipe::release(id, end) {
+                match end {
+                    crate::capability::pipe::End::Read => crate::capability::pipe::wake_writers(),
+                    crate::capability::pipe::End::Write => crate::capability::pipe::wake_readers(),
+                }
+            }
         }
     }
     r
@@ -2025,8 +2215,8 @@ enum ReadTicketKind {
     Fat(FileCursor),
     #[cfg(feature = "fs-open")]
     Vfs(ReadCursor, u64),
-    #[cfg(feature = "s2-initrd")]
-    InitrdFile(&'static [u8], u32),
+    #[cfg(feature = "aurorafs-ro")]
+    Aurora(AuroraCursor, u64),
 }
 
 pub struct ReadTicket {
@@ -2054,8 +2244,8 @@ impl ReadTicket {
             ReadTicketKind::Fat(c) => c.position(),
             #[cfg(feature = "fs-open")]
             ReadTicketKind::Vfs(c, _) => c.position(),
-            #[cfg(feature = "s2-initrd")]
-            ReadTicketKind::InitrdFile(_, p) => p,
+            #[cfg(feature = "aurorafs-ro")]
+            ReadTicketKind::Aurora(c, _) => c.position,
         }
     }
 
@@ -2064,8 +2254,8 @@ impl ReadTicket {
             ReadTicketKind::Fat(c) => c.stat().size,
             #[cfg(feature = "fs-open")]
             ReadTicketKind::Vfs(c, _) => c.size(),
-            #[cfg(feature = "s2-initrd")]
-            ReadTicketKind::InitrdFile(data, _) => data.len() as u32,
+            #[cfg(feature = "aurorafs-ro")]
+            ReadTicketKind::Aurora(c, _) => c.size,
         }
     }
 
@@ -2081,14 +2271,8 @@ impl ReadTicket {
                 let n = vfs_ro::read_disk_cached(disk, vol, c, dst).map_err(vfs_to_herr)?;
                 Ok(n)
             }
-            #[cfg(feature = "s2-initrd")]
-            ReadTicketKind::InitrdFile(data, ref mut pos) => {
-                let n = dst.len().min(data.len().saturating_sub(*pos as usize));
-                let start = *pos as usize;
-                dst[..n].copy_from_slice(&data[start..start + n]);
-                *pos += n as u32;
-                Ok(n)
-            }
+            #[cfg(feature = "aurorafs-ro")]
+            ReadTicketKind::Aurora(ref mut c, _) => c.read_chunk(disk, dst).map_err(vfs_to_herr),
         }
     }
 }
@@ -2144,29 +2328,31 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
                 kind: ReadTicketKind::Vfs(cur, vol),
             })
         }
-        #[cfg(feature = "s2-initrd")]
-        Some(ObjRef::InitrdFile { data, position, share }) => {
+        #[cfg(feature = "aurorafs-ro")]
+        Some(ObjRef::AuroraFile { port, cursor, share, .. }) => {
             let (cur, cell) = match share {
-                None => ((data, position), None),
+                None => (cursor, None),
                 Some(i) => match t.cells[i as usize] {
-                    Cell { used: true, gen, cur: Some(CellCur::InitrdFile { data, position }), .. } =>
-                        ((data, position), Some((i, gen))),
+                    Cell { used: true, gen, cur: Some(CellCur::Aurora(c)), .. } =>
+                        (c, Some((i, gen))),
                     _ => Err(HErr::NoSuch)?,
                 },
             };
             Ok(ReadTicket {
                 slot: slot as u16,
                 gen: e_gen,
-                port: 0,
+                port,
                 part: None,
                 cell,
-                kind: ReadTicketKind::InitrdFile(cur.0, cur.1),
+                kind: ReadTicketKind::Aurora(cur, cur.revision),
             })
         }
         // 目录句柄有对象、有 READ 权，但"读一个目录的字节"这件事在 VFS 层就不成立：
         // ADR-108 决策 3 要的是 `-11 EISDIR`，不是类型不符的 `-4`。（ring3 探针实测抓到过 -4。）
         #[cfg(feature = "fs-open")]
         Some(ObjRef::VfsDir { .. }) => Err(HErr::Vfs(crate::filesystem::vfs_ro::VfsError::IsDir)),
+        #[cfg(feature = "aurorafs-ro")]
+        Some(ObjRef::AuroraDir { .. }) => Err(HErr::Vfs(crate::filesystem::vfs_ro::VfsError::IsDir)),
         // 不是文件对象就没有"文件读"这回事（VMO 与 P5c-1 的四种 kind 同理）：
         // 这是类型/权限不符，不是"槽不存在"，两个计数器分开
         Some(_) => {
@@ -2203,9 +2389,14 @@ pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
                 *x = k;
                 true
             }
-            #[cfg(feature = "s2-initrd")]
-            (Some(CellCur::InitrdFile { position, .. }), ReadTicketKind::InitrdFile(_, p)) => {
-                *position = p;
+            #[cfg(feature = "aurorafs-ro")]
+            (Some(CellCur::Aurora(x)), ReadTicketKind::Aurora(k, rev)) => {
+                if x.revision != rev {
+                    t.c.stale += 1;
+                    return Err(HErr::Stale);
+                }
+                *x = k;
+                x.revision = rev.wrapping_add(1);
                 true
             }
             _ => false,
@@ -2226,9 +2417,14 @@ pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
                 *old = c;
                 true
             }
-            #[cfg(feature = "s2-initrd")]
-            (Some(ObjRef::InitrdFile { position, .. }), ReadTicketKind::InitrdFile(_, p)) => {
-                *position = p;
+            #[cfg(feature = "aurorafs-ro")]
+            (Some(ObjRef::AuroraFile { cursor: old, .. }), ReadTicketKind::Aurora(c, rev)) => {
+                if old.revision != rev {
+                    t.c.stale += 1;
+                    return Err(HErr::Stale);
+                }
+                *old = c;
+                old.revision = rev.wrapping_add(1);
                 true
             }
             _ => false,
@@ -2356,13 +2552,51 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
     let mut nodes = [EMPTY_NODE_REF; crate::filesystem::vfs_ro::INODE_MAX];
     #[cfg(feature = "fs-open")]
     let mut nn = 0usize;
+    #[cfg(feature = "pipe")]
+    let mut pipe_count = 0u32;
+    #[cfg(feature = "pipe")]
+    loop {
+        let mut batch = [None; 64];
+        let mut bn = 0usize;
+        {
+            let mut g = TABLE.lock();
+            let t = g.get();
+            for i in 0..MAX_HANDLES {
+                if t.slots[i].used && t.slots[i].owner_gidx as usize == gidx
+                    && (cfg!(feature = "fault-handle-revoke-owner") || t.slots[i].owner_id == id)
+                    && matches!(t.slots[i].obj, Some(ObjRef::Pipe { .. }))
+                {
+                    let obj = t.slots[i].obj.take();
+                    if let Some(ObjRef::Pipe { id, end }) = obj {
+                        if let Some(slot) = batch.get_mut(bn) { *slot = Some((id, end)); bn += 1; }
+                    }
+                    t.slots[i].used = false;
+                    t.slots[i].obj = None;
+                    t.slots[i].rights = 0;
+                    pipe_count += 1;
+                    if bn == batch.len() { break; }
+                }
+            }
+        }
+        if bn == 0 { break; }
+        for item in batch.iter().take(bn).flatten() {
+            let (id, end) = *item;
+            if crate::capability::pipe::release(id, end) {
+                match end {
+                    crate::capability::pipe::End::Read => crate::capability::pipe::wake_writers(),
+                    crate::capability::pipe::End::Write => crate::capability::pipe::wake_readers(),
+                }
+            }
+        }
+    }
     let n = {
         let mut g = TABLE.lock();
         let t = g.get();
         let mut n = 0u32;
         for i in 0..MAX_HANDLES {
             if t.slots[i].used && t.slots[i].owner_gidx as usize == gidx
-                && (cfg!(feature = "fault-handle-revoke-owner") || t.slots[i].owner_id == id) {
+                && (cfg!(feature = "fault-handle-revoke-owner") || t.slots[i].owner_id == id)
+            {
                 let obj = t.slots[i].obj.take();
                 if let Some(ObjRef::Vmo { slot }) = obj {
                     if nv < vmos.len() { vmos[nv] = slot; nv += 1; }
@@ -2378,6 +2612,8 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
             }
         }
         t.c.revoked += n;
+        #[cfg(feature = "pipe")]
+        { t.c.revoked += pipe_count; }
         n
     };
     #[cfg(feature = "fs-open")]
@@ -2385,7 +2621,10 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
     for slot in vmos.iter().take(nv) {
         crate::vmo::vmo_unref(crate::vmo::VmoId::from_slot(*slot));
     }
-    n as usize
+    #[cfg(feature = "pipe")]
+    { (n + pipe_count) as usize }
+    #[cfg(not(feature = "pipe"))]
+    { n as usize }
 }
 
 pub fn is_live(h: Handle) -> bool {
@@ -2425,6 +2664,10 @@ pub fn preset_gen(slot: usize, gen: u64) {
     };
     if let Some(ObjRef::Vmo { slot }) = obj {
         crate::vmo::vmo_unref(crate::vmo::VmoId::from_slot(slot));
+    }
+    #[cfg(feature = "pipe")]
+    if let Some(ObjRef::Pipe { id, end }) = obj {
+        let _ = crate::capability::pipe::release(id, end);
     }
     #[cfg(feature = "fs-open")]
     if let Some(obj) = obj {
@@ -2476,6 +2719,8 @@ pub fn reset_for_test() {
     for slot in vmos.iter().take(nv) {
         crate::vmo::vmo_unref(crate::vmo::VmoId::from_slot(*slot));
     }
+    #[cfg(feature = "pipe")]
+    crate::capability::pipe::reset_all();
 }
 
 #[cfg(any(feature = "fat32-probe", feature = "fs-open"))]

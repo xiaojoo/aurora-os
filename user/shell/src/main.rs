@@ -275,6 +275,9 @@ fn run_segments(console: u64, si_va: u64, raw: &[u8], st: &mut ShellState) -> bo
     if nseg <= 1 {
         return run_one_redirected(console, si_va, raw, st);
     }
+    if external_segments(&segs, nseg) {
+        return run_external_pipeline(console, si_va, &segs, nseg, st);
+    }
     let mut carry: &[u8] = &[];
     let mut trunc = false;
     let mut i = 0usize;
@@ -317,6 +320,182 @@ fn run_segments(console: u64, si_va: u64, raw: &[u8], st: &mut ShellState) -> bo
         con_write(console, msg(M_PIPE_TRUNC));
     }
     !quit
+}
+
+#[inline(never)]
+fn external_segments(segs: &[&[u8]; parser::PIPE_MAX], nseg: usize) -> bool {
+    let mut i = 0usize;
+    while i < nseg {
+        let Some(seg) = segs.get(i) else { return false };
+        let parsed = parser::parse(seg);
+        if parsed.err.is_some() || !matches!(parsed.cmd.first(), Some(b'/')) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn close_pipeline_pipes(pipes: &[[u32; 2]; parser::PIPE_MAX - 1], n: usize) {
+    let mut i = 0usize;
+    while i < n {
+        if let Some(p) = pipes.get(i) {
+            let _ = rt::fd_close(p[0]);
+            let _ = rt::fd_close(p[1]);
+        }
+        i += 1;
+    }
+}
+
+fn abort_external_pipeline(
+    console: u64,
+    procs: &[u64; parser::PIPE_MAX],
+    started: usize,
+    pipes: &[[u32; 2]; parser::PIPE_MAX - 1],
+    npipes: usize,
+    error: rt::RTError,
+) -> bool {
+    close_pipeline_pipes(pipes, npipes);
+    let mut i = 0usize;
+    while i < started {
+        if let Some(&p) = procs.get(i) {
+            if p != 0 {
+                let _ = rt::process_kill(p);
+                let _ = rt::exec::wait_and_reap(p, 1_000);
+            }
+        }
+        i += 1;
+    }
+    con_write(console, msg(M_RUN_ERR));
+    registry::put_i64(console, error.0);
+    con_write(console, msg(M_NL));
+    true
+}
+
+#[inline(never)]
+/// 外部命令的真实内核管道；父进程只创建/转移 fd，不搬运管道字节。
+fn run_external_pipeline(
+    console: u64,
+    si_va: u64,
+    segs: &[&[u8]; parser::PIPE_MAX],
+    nseg: usize,
+    _st: &mut ShellState,
+) -> bool {
+    // SAFETY: si_va 是内核校验并映射的 StartupInfo 页。
+    let Some(job) = (unsafe { rt::handle_of_role(si_va, rt::ROLE_JOB) }) else {
+        con_write(console, msg(M_RUN_ERR));
+        registry::put_i64(console, rt::RTError::DENIED.0);
+        con_write(console, msg(M_NL));
+        return true;
+    };
+    let mut pipes = [[0u32; 2]; parser::PIPE_MAX - 1];
+    let mut raw = [[0u64; 2]; parser::PIPE_MAX - 1];
+    let mut procs = [0u64; parser::PIPE_MAX];
+    let mut npipes = 0usize;
+    while npipes + 1 < nseg {
+        let fds = match rt::pipe2(0) {
+            Ok(v) => v,
+            Err(e) => return abort_external_pipeline(console, &procs, 0, &pipes, npipes, e),
+        };
+        if let Some(slot) = pipes.get_mut(npipes) { *slot = fds; }
+        npipes += 1;
+        let mut end = 0usize;
+        while end < 2 {
+            let fd = if end == 0 { fds[0] } else { fds[1] };
+            match rt::fd_lookup(fd) {
+                Ok(h) => { if let Some(slot) = raw.get_mut(npipes - 1).and_then(|p| p.get_mut(end)) { *slot = h; } }
+                Err(e) => return abort_external_pipeline(console, &procs, 0, &pipes, npipes, e),
+            }
+            end += 1;
+        }
+    }
+    let full = rt::RIGHT_READ | rt::RIGHT_WRITE | rt::RIGHT_DUP | rt::RIGHT_TRANSFER;
+    let mut started = 0usize;
+    let mut i = 0usize;
+    while i < nseg {
+        let Some(seg) = segs.get(i) else {
+            return abort_external_pipeline(console, &procs, started, &pipes, npipes, rt::RTError::INVALID);
+        };
+        let mut cbuf = [0u8; LINE_MAX];
+        let sp = redir::strip(seg, &mut cbuf);
+        if sp.err.is_some() || sp.n != 0 {
+            return abort_external_pipeline(console, &procs, started, &pipes, npipes, rt::RTError::INVALID);
+        }
+        let cmd = match cbuf.get(..sp.cmd_len) { Some(v) => v, None => {
+            return abort_external_pipeline(console, &procs, started, &pipes, npipes, rt::RTError::INVALID);
+        } };
+        let parsed = parser::parse(cmd);
+        if parsed.err.is_some() || parsed.cmd.is_empty() {
+            return abort_external_pipeline(console, &procs, started, &pipes, npipes, rt::RTError::INVALID);
+        }
+        let mut argv = [&[] as &[u8]; parser::ARG_MAX + 1];
+        let busybox = parsed.cmd == b"/BBOX.ELF";
+        let argc;
+        if busybox {
+            let Some(applet) = parsed.args.get(0) else {
+                return abort_external_pipeline(console, &procs, started, &pipes, npipes, rt::RTError::INVALID);
+            };
+            if let Some(slot) = argv.get_mut(0) { *slot = applet; }
+            let mut a = 1usize;
+            while a < parsed.args.count() {
+                if let (Some(slot), Some(arg)) = (argv.get_mut(a), parsed.args.get(a)) { *slot = arg; }
+                a += 1;
+            }
+            argc = parsed.args.count();
+        } else {
+            if let Some(slot) = argv.get_mut(0) { *slot = parsed.cmd; }
+            let mut a = 0usize;
+            while a < parsed.args.count() {
+                if let (Some(slot), Some(arg)) = (argv.get_mut(a + 1), parsed.args.get(a)) { *slot = arg; }
+                a += 1;
+            }
+            argc = parsed.args.count() + 1;
+        }
+        let stdin = if i == 0 { console } else { raw.get(i - 1).and_then(|p| p.get(0)).copied().unwrap_or(0) };
+        let stdout = if i + 1 == nseg { console } else { raw.get(i).and_then(|p| p.get(1)).copied().unwrap_or(0) };
+        let stdin_rights = if i == 0 { full } else { rt::RIGHT_READ | rt::RIGHT_DUP | rt::RIGHT_TRANSFER };
+        let stdout_rights = if i + 1 == nseg { full } else { rt::RIGHT_WRITE | rt::RIGHT_DUP | rt::RIGHT_TRANSFER };
+        let handles = [
+            rt::exec::SpawnHandle { role: rt::ROLE_STDIN, handle: stdin, rights: stdin_rights },
+            rt::exec::SpawnHandle { role: rt::ROLE_STDOUT, handle: stdout, rights: stdout_rights },
+            rt::exec::SpawnHandle { role: rt::ROLE_STDERR, handle: console, rights: full },
+        ];
+        let attr = rt::exec::SpawnAttr {
+            argv: match argv.get(..argc) { Some(v) => v, None => &[] },
+            handles: &handles,
+            stack_pages: 4,
+        };
+        let loaded = match rt::exec::load(parsed.cmd) {
+            Ok(v) => v,
+            Err(e) => return abort_external_pipeline(console, &procs, started, &pipes, npipes, e),
+        };
+        match rt::exec::spawn(loaded, job, &attr) {
+            Ok(p) => {
+                if let Some(slot) = procs.get_mut(i) { *slot = p; }
+                started += 1;
+            }
+            Err(e) => return abort_external_pipeline(console, &procs, started, &pipes, npipes, e),
+        }
+        i += 1;
+    }
+    close_pipeline_pipes(&pipes, npipes);
+    let mut last_code = 0u32;
+    i = 0;
+    while i < started {
+        let Some(&p) = procs.get(i) else { break };
+        match rt::exec::wait_and_reap(p, 5_000) {
+            Ok(Some(code)) => last_code = code,
+            _ => {
+                last_code = 124;
+                let _ = rt::process_kill(p);
+                let _ = rt::exec::wait_and_reap(p, 1_000);
+            }
+        }
+        i += 1;
+    }
+    if last_code != 0 {
+        con_write(console, msg(M_RUN_EXIT));
+        put_u64(console, u64::from(last_code));
+    }
+    true
 }
 
 // ---------------------------------------------------------------- S3 补完：`>` `>>` `<` 执行

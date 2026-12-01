@@ -23,6 +23,13 @@ pub fn out8(port: u16, v: u8) {
     unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) }
 }
 
+/// ACPI PM1_CNT 等寄存器要求一次 16-bit I/O，拆成两个字节会被设备建模成两次事件。
+#[inline]
+pub fn out16(port: u16, v: u16) {
+    // SAFETY: `out` 只写指定 I/O 端口，不访问内存；调用方负责端口属于已发现的固定寄存器。
+    unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags)) }
+}
+
 #[inline]
 pub fn in8(port: u16) -> u8 {
     let v: u8;

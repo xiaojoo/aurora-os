@@ -1,0 +1,69 @@
+{
+  "files": {
+    "argon2_stubs.c": "bd805e97dba947ec313121648c121b35bbc818f44921a9c7e405abe55e459b80",
+    "ar_chunked.py": "66bf4e6a155efb78c80bbdef0b1ce57e1e1ca69f40a20478dd4803215c433000",
+    "aurora-musl-clang": "8e6b1def884cde7b37cc76d1dcf54c35633c4888c5c2379e7f6d03441c160033",
+    "aurora.ld": "9478d568c80653e35834371f842306a0439f0412ae393500be60c4e4b8c72004",
+    "build.sh": "784d5f8419aa56acf9c83284b6c18c18506eb7f458467e7221080513b751d7d8",
+    "busybox-s5.config": "7b48fbade9633b4394c074c770d45a29f11d8a7a33350feffb24cb203a4266e7",
+    "busybox_alloc.c": "7a3610d808bfa5f740a3edd68b96ddfc7135c7ea102ef9f6d28197ba8e6027a8",
+    "busybox_stubs.c": "7c2bea8db968c67fe15165bb3eb8301237d129c6c48f101015ec8ecc9523b636",
+    "configure_busybox.py": "fd5d710889d911d22c4e5f48a050baf674ecaa06577ad726fad97c13d3d10fbb",
+    "gen_login.c": "32067ac8e0e5101c9e29d545721635a02b4d0544997ef7a69ff415dd3822cdcd",
+    "hello_musl_aurora.c": "d7948d534bb0a8d8cf3fdc9848f91c2f9ae827c472b67f59341f86b088759045",
+    "login.c": "c6c01e6a583d39ae2b247bb998f92702f6d8f9a8c92589a12c02d2c02cbded65",
+    "pipe_io.c": "aa45129a2e72f8a040fb48db45aec2ba48b4961ce18b2d8bdb9e530e62cc2906",
+    "port_musl.py": "b79df69e0caf9f42b8024f8a8f1efa360f2657a025a305d4301f1351436af9ba",
+    "prepare_busybox.py": "d3254c4913c7dd3018abb35c629c4022c67d592b358f9c32b887d463fd10ff3c",
+    "verify_elf.py": "95ad40039f9a8bd3569151c074d38e43e2f9cb627760e6b7b2800593be8e02ec",
+    "licenses/Argon2-20171227-LICENSE": "bc966792a7c90df9a3102f47917792cb481e80f0e6a3e45edf9ad144f2ed2215",
+    "licenses/busybox-1.36.1-LICENSE": "bbfc9843646d483c334664f651c208b9839626891d8f17604db2146962f43548",
+    "licenses/llvm-17.0.2-NDK-NOTICE": "f96f763beb66a7ba7a667647fc64c0226ace875e590c831fdd9579ec1c1d91e1",
+    "licenses/musl-1.2.5-COPYRIGHT": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+  },
+  "fixtures": {
+    "busybox.elf": "474d686d5ed555ae823d749d3128ecb8dc7aef315233124bce7c69236b43f44e",
+    "chello.elf": "71c4722f24d7ceec50e55ae28af21842766825ddbf90a6985889d4b444670b30",
+    "cpipe.elf": "7e82cca32a030b7bd90d8637b3031b18059a1f6aea53bb958b29e49f0fecc09e",
+    "login.dat": "a2fab6cafcbbff1eb9b4d659ad9553f31a313aba3b2d714af70e81d75bc6d337",
+    "login.elf": "2d2b4c1a46df0e9bfee9586e941d949e199a4898fa2eed199d4684e00594c050"
+  },
+  "schema": "aurora-s5-source-manifest-v1",
+  "sources": [
+    {
+      "archive": "musl-1.2.5.tar.gz",
+      "archive_sha256": "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4",
+      "license": "licenses/musl-1.2.5-COPYRIGHT",
+      "license_id": "MIT",
+      "name": "musl",
+      "url": "https://musl.libc.org/releases/musl-1.2.5.tar.gz",
+      "version": "1.2.5"
+    },
+    {
+      "archive": "busybox-1.36.1.tar.bz2",
+      "archive_sha256": "b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314",
+      "license": "licenses/busybox-1.36.1-LICENSE",
+      "license_id": "GPL-2.0-only",
+      "name": "BusyBox",
+      "url": "https://busybox.net/downloads/busybox-1.36.1.tar.bz2",
+      "version": "1.36.1"
+    },
+    {
+      "archive": "argon2-20171227-670229c.tar.gz",
+      "archive_sha256": "12eef862b730526c5b224607a2c72d4d20c331ab415440556662107cc0fa6ad4",
+      "license": "licenses/Argon2-20171227-LICENSE",
+      "license_id": "CC0-1.0",
+      "name": "Argon2",
+      "url": "https://github.com/P-H-C/phc-winner-argon2/archive/670229c849b9fe882583688b74eb7dfdc846f9f6.tar.gz",
+      "version": "20171227/670229c849b9fe882583688b74eb7dfdc846f9f6"
+    }
+  ],
+  "toolchain": {
+    "clang": "17.0.2",
+    "license": "licenses/llvm-17.0.2-NDK-NOTICE",
+    "lld": "17.0.2",
+    "name": "Android NDK",
+    "url": "https://developer.android.com/ndk/downloads/older_releases",
+    "version": "r26c"
+  }
+}

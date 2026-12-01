@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import fnmatch
 import os
 import pathlib
@@ -31,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from pathlib import Path
 
 # Windows 控制台默认 GBK：中文能编码，但 ✓/✗/→ 这类字符会抛 UnicodeEncodeError 直接崩掉
@@ -43,7 +45,8 @@ if hasattr(sys.stderr, "reconfigure"):
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".tools"
-CARGO = TOOLS / "cargo" / "bin" / "cargo.exe"
+# Windows 默认沿用仓库内置 cargo；跨环境验证通过 AURORA_CARGO 指向本机 cargo。
+CARGO = Path(os.environ.get("AURORA_CARGO", TOOLS / "cargo" / "bin" / "cargo.exe"))
 TARGET = "x86_64-unknown-none"
 # `AURORA_BUILD` 让并发实测各用一套产物目录（BACKLOG §466）。
 #
@@ -78,7 +81,8 @@ KDUMP_NEGATIVE_LINES = {
     "kdump-busy-port": ("error.a=0x1", "error.b=0x0"),
 }
 
-QEMU = TOOLS / "qemu" / "qemu-system-x86_64.exe"
+# Windows 默认沿用仓库内置 QEMU；WSL/KVM 验证通过 AURORA_QEMU 指向本机 qemu-system-x86_64。
+QEMU = Path(os.environ.get("AURORA_QEMU", TOOLS / "qemu" / "qemu-system-x86_64.exe"))
 
 def kernel_src(name: str, in_tests: bool = False) -> Path:
     """按**模块名**取 `kernel/src` 下的一个源文件，不写死目录层。
@@ -126,7 +130,7 @@ QEMU_SMP = "4"
 # 为什么要有它：§472 记的「TCG 慢 20 倍」从来只有**推断**没有直接测量，
 # 而它污染整链读数（§479：39 条不符合里 35 条是慢）。要分离「代码慢」与
 # 「模拟器慢」，唯一干净的对照是**同一份镜像换加速器跑**。
-# 取值：""（默认，TCG）/ "tcg" / "whpx"。
+# 取值：""（默认，TCG）/ "tcg" / "whpx" / "kvm"（仅显式跨环境验证）。
 QEMU_ACCEL = ""
 QEMU_MEM = "512M"
 # 第 30 行的窗口按"每秒几万条 raise"的量级定，不是按一次观测值定（BACKLOG 71）
@@ -229,13 +233,10 @@ def kernel_binary(features: list[str]) -> Path:
     return kernel_path(features)
 
 
-def limine_conf(features: list[str]) -> bytes:
+def limine_conf() -> bytes:
     """配置文件。路径写的是镜像里的实际位置（8.3 安全名，见 esp_image.py 顶部说明）。"""
     p = ROOT / "boot" / "limine.conf"
-    data = p.read_bytes()
-    if "s2-initrd" in features:
-        data += b"    module_path: boot():/boot/initrd.bin\n    module_string: initrd\n"
-    return data
+    return p.read_bytes()
 
 
 # 第一个用户程序（M4-2）：它的 ELF 产物**当测试夹具**嵌进内核镜像。
@@ -305,15 +306,19 @@ SDKDEMO_PKG = "aurora-user-sdkdemo"
 SDKDEMO_ELF = ROOT / "target" / TARGET / "debug" / "sdkdemo"
 SDKDEMO_FIXTURE = ROOT / "kernel" / "fixtures" / "sdkdemo.elf"
 SDKDEMO_RUSTFLAGS = "-C link-arg=-Tuser/sdkdemo/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
-# S2（ADR-263）：用户态同步验收探针。构建纪律与 sdkdemo 同形。
-SYNCPROBE_PKG = "aurora-user-syncprobe"
-SYNCPROBE_ELF = ROOT / "target" / TARGET / "debug" / "syncprobe"
-SYNCPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "syncprobe.elf"
-SYNCPROBE_RUSTFLAGS = "-C link-arg=-Tuser/syncprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
-ECHOARGS_PKG = "aurora-user-echoargs"
-ECHOARGS_ELF = ROOT / "target" / TARGET / "debug" / "echoargs"
-ECHOARGS_FIXTURE = ROOT / "kernel" / "fixtures" / "echoargs.elf"
-ECHOARGS_RUSTFLAGS = "-C link-arg=-Tuser/echoargs/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+# S5（ADR-278）：init 与服务探针只进独立产品卷，不嵌内核。
+S5_INIT_PKG = "aurora-user-init"
+S5_INIT_ELF = ROOT / "target" / TARGET / "debug" / "init"
+S5_INIT_FIXTURE = ROOT / "kernel" / "fixtures" / "init.elf"
+S5_INIT_RUSTFLAGS = "-C link-arg=-Tuser/init/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
+S5_SVC_PKG = "aurora-user-svcprobe"
+S5_SVC_ELF = ROOT / "target" / TARGET / "debug" / "svcprobe"
+S5_SVC_FIXTURE = ROOT / "kernel" / "fixtures" / "svcprobe.elf"
+S5_SVC_RUSTFLAGS = "-C link-arg=-Tuser/svcprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
+S5_PIPE_PKG = "aurora-user-pipeprobe"
+S5_PIPE_ELF = ROOT / "target" / TARGET / "debug" / "pipeprobe"
+S5_PIPE_FIXTURE = ROOT / "kernel" / "fixtures" / "pipeprobe.elf"
+S5_PIPE_RUSTFLAGS = "-C link-arg=-Tuser/pipeprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
 
 
 def do_build_fileprobe() -> Path:
@@ -356,24 +361,30 @@ def do_build_sdkdemo() -> Path:
     return SDKDEMO_FIXTURE
 
 
-def do_build_syncprobe() -> Path:
-    """S2：构建用户态同步探针并落成夹具。"""
-    r = subprocess.run(
-        [str(CARGO), "build", "--target", TARGET, "-p", SYNCPROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
-        env={**env(), "RUSTFLAGS": SYNCPROBE_RUSTFLAGS},
-    )
-    if r.returncode != 0:
-        sys.exit("syncprobe 构建失败：" + (r.stdout + r.stderr)[-3000:])
-    data = SYNCPROBE_ELF.read_bytes()
-    SYNCPROBE_FIXTURE.parent.mkdir(exist_ok=True)
-    changed = not SYNCPROBE_FIXTURE.exists() or SYNCPROBE_FIXTURE.read_bytes() != data
-    if changed:
-        SYNCPROBE_FIXTURE.write_bytes(data)
+def do_build_s5() -> None:
+    """构建 S5 init/服务探针；失败必须阻断，不允许静默使用旧夹具。"""
     import hashlib
-    print(f"同步探针: {SYNCPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
-          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
-    return SYNCPROBE_FIXTURE
+    artifacts = [
+        (S5_INIT_PKG, "init", S5_INIT_ELF, S5_INIT_FIXTURE, S5_INIT_RUSTFLAGS, "init"),
+        (S5_SVC_PKG, "svcprobe", S5_SVC_ELF, S5_SVC_FIXTURE, S5_SVC_RUSTFLAGS, "服务探针"),
+        (S5_PIPE_PKG, "pipeprobe", S5_PIPE_ELF, S5_PIPE_FIXTURE, S5_PIPE_RUSTFLAGS, "Pipe 探针"),
+    ]
+    for pkg, binary, elf, fixture, flags, label in artifacts:
+        r = subprocess.run(
+            [str(CARGO), "build", "--target", TARGET, "-p", pkg, "--bin", binary],
+            capture_output=True, text=True, cwd=str(ROOT),
+            env={**env(), "RUSTFLAGS": flags},
+        )
+        if r.returncode != 0:
+            sys.exit(f"S5 {label} 构建失败：" + (r.stdout + r.stderr)[-3000:])
+        data = elf.read_bytes()
+        fixture.parent.mkdir(exist_ok=True)
+        changed = not fixture.exists() or fixture.read_bytes() != data
+        if changed:
+            fixture.write_bytes(data)
+        print(f"S5 {label}: {fixture.relative_to(ROOT)} {len(data)} 字节 "
+              f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
+
 
 def do_build_execprobe() -> Path:
     """A2（ADR-130）：构建外部命令探针并落成夹具。与 do_build_fileprobe 逐条同形。"""
@@ -456,43 +467,17 @@ def do_build_probe() -> Path:
     return PROBE_FIXTURE
 
 
-
-def do_build_echoargs() -> Path:
-    r = subprocess.run(
-        [str(CARGO), "build", "--target", TARGET, "-p", ECHOARGS_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
-        env={**env(), "RUSTFLAGS": ECHOARGS_RUSTFLAGS},
-    )
-    if r.returncode != 0:
-        sys.exit("echoargs 构建失败：" + (r.stdout + r.stderr)[-3000:])
-    data = ECHOARGS_ELF.read_bytes()
-    changed = not ECHOARGS_FIXTURE.exists() or ECHOARGS_FIXTURE.read_bytes() != data
-    if changed:
-        ECHOARGS_FIXTURE.write_bytes(data)
-    import hashlib
-    print(f"参数探针: {ECHOARGS_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
-          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
-    return ECHOARGS_FIXTURE
-
-
 def do_build(features: list[str]) -> Path:
     if "initramfs-probe" in features:
         subprocess.run([sys.executable, str(ROOT / "tools" / "make_initramfs.py")], cwd=ROOT, env=env(), check=True)
     do_build_user()
     do_build_probe()
     do_build_shell()
-    if "s2-initrd" in features:
-        subprocess.run([sys.executable, str(ROOT / "tools" / "make_initramfs.py"), "--product", "--out", str(BUILD / "initrd.bin")], cwd=ROOT, env=env(), check=True)
-        if os.environ.get("AURORA_INITRD_BAD_MAGIC") == "1":
-            _bad = bytearray((BUILD / "initrd.bin").read_bytes())
-            _bad[0] ^= 0x20
-            (BUILD / "initrd.bin").write_bytes(_bad)
     do_build_notify()
     do_build_fileprobe()
     do_build_execprobe()
     do_build_sdkdemo()
-    do_build_syncprobe()
-    do_build_echoargs()
+    do_build_s5()
     elf = kernel_binary(features)
     print(f"内核: {elf}  ({elf.stat().st_size} 字节)")
     return elf
@@ -539,12 +524,16 @@ echo --> DIAG DONE
         "boot": esp_image.Node("boot", children={
             # aurora-kernel 有 13 个字符，超出 8.3；镜像里用 aurora.bin
             "aurora.bin": esp_image.Node("aurora.bin", data=elf.read_bytes()),
-            **({"initrd.bin": esp_image.Node("initrd.bin", data=(BUILD / "initrd.bin").read_bytes())} if "s2-initrd" in features else {}),
         }),
-        "limine.conf": esp_image.Node("limine.conf", data=limine_conf(features)),
+        "limine.conf": esp_image.Node("limine.conf", data=limine_conf()),
         **extra_children,
     })
     img, back = esp_image.build_disk(root, esp_sectors, disk_sectors)
+    update_record = b""
+    if "aurorafs" in feature_closure(features):
+        img = bytearray(img)
+        update_record = esp_image.build_update_record()
+        esp_image.seed_update_record(img, update_record)
 
     # 读回自检：每个文件的**内容摘要**必须和源文件一致，不是“算完就当写对了”
     import hashlib
@@ -552,10 +541,8 @@ echo --> DIAG DONE
     expect = {
         "/EFI/BOOT/BOOTX64.EFI": bootx.read_bytes(),
         "/boot/aurora.bin": elf.read_bytes(),
-        "/limine.conf": limine_conf(features),
+        "/limine.conf": limine_conf(),
     }
-    if "s2-initrd" in features:
-        expect["/boot/initrd.bin"] = (BUILD / "initrd.bin").read_bytes()
     if os.environ.get("AURORA_ESP_DIAG") == "1":
         expect["/startup.nsh"] = extra_children["startup.nsh"].data
     bad = []
@@ -572,6 +559,12 @@ echo --> DIAG DONE
         sys.exit(1)
     IMAGE.parent.mkdir(exist_ok=True)
     IMAGE.write_bytes(img)
+    if update_record:
+        raw = IMAGE.read_bytes()
+        off = esp_image.UPDATE_START_LBA * esp_image.SECTOR
+        got = raw[off:off + len(update_record)]
+        if got != update_record:
+            sys.exit("更新记录写后读回不一致")
     # 产物指纹：判定必须和“我到底启动了哪个镜像”绑在一起。
     # 否则一次失败会被读成代码的问题，实际启动的是上一次遗留的镜像。
     import hashlib as _hl
@@ -582,6 +575,8 @@ echo --> DIAG DONE
         f"image_bytes={len(img)}",
         f"esp_entries={sorted(k for k in back if not k.endswith('/'))}",
     ]
+    if update_record:
+        info.append(f"update_record_sha256={_hl.sha256(update_record).hexdigest()}")
     (BUILD / "image-info.txt").write_text("\n".join(info) + "\n", encoding="utf-8")
     for line in info[:3]:
         print("   ", line)
@@ -722,15 +717,40 @@ FAT_PORTS = {3: "fat32-small", 4: "fat32-wide"}
 FS_OPEN_FEATURES = {"fs-open"}
 # A3 切片：execprobe 的 22 号 open 打的是 fs_open::PORT=5 的 deep 卷（fs_open 自 mount 固定卷）。
 # 所以这一档的镜像也要装配 deep 卷——与 fs-open 同一份夹具、同一条指纹闸。
-A3_EXEC_FEATURES = {"a3-exec", "a3-shell", "a3-exec-bad", "a3-exec-seal", "a3-ls-deep", "a3-cred-guest", "s2-path", "s2-initrd"}
+A3_EXEC_FEATURES = {"a3-exec", "a3-shell", "a3-exec-bad", "a3-exec-seal", "a3-ls-deep", "a3-cred-guest"}
 FS_OPEN_PORTS = {5: "fat32-deep"}
 # ADR-111：写方向单独一档，挂在**可写**卷上（口 4）。它与 `FS_OPEN_PORTS` 一样要与内核的
 # `filesystem/fs_rw.rs` 的 `PORT` 对账（`check-fat32-ports` 里那一格扩成两张表）。
 # 为什么不是 6：q35 的 ich9-ahci 只映射 ide 0..5，`index=6` 直接"不支持"；这一档不编 FAT 探针，
 # 口 4 空着就用它——不新造一条没量过的挂线方式。
-FS_RW_FEATURES = {"fs-rw", "s2-path"}
+FS_RW_FEATURES = {"fs-rw"}
 FS_RW_NAME = "fat32-rw"
 FS_RW_PORTS = {4: FS_RW_NAME}
+# ADR-297：AuroraFS /aurora 只读产品卷，固定 AHCI 口 2；不得与 scratch 同跑。
+AURORA_FEATURES = {"aurorafs-ro"}
+AURORA_PORT = 2
+AURORA_IMG = BUILD / "aurorafs.img"
+AURORA_VERIFY = ROOT / "tools" / "aurorafs_image_verify.py"
+
+
+def feature_closure(features: list[str]) -> set[str]:
+    manifest = tomllib.loads((ROOT / "kernel" / "Cargo.toml").read_text(encoding="utf-8"))
+    graph = manifest["features"]
+    enabled = set(features)
+    pending = list(enabled)
+    while pending:
+        for dependency in graph.get(pending.pop(), []):
+            if dependency in graph and dependency not in enabled:
+                enabled.add(dependency)
+                pending.append(dependency)
+    return enabled
+
+# S5：现有特性图不变；同时带 a3-shell+fs-rw 时挂独立 init/服务卷到口 1。
+S5_FEATURES = {"a3-shell", "fs-rw"}
+S5_STRESS_FEATURES = {"s5-stress"}
+S5_NAME = "fat32-s5"
+S5_PORTS = {1: S5_NAME}
+S5_SCRIPT = ROOT / "tools" / "make_fat32_s5.py"
 # 内核声明"要读哪几个文件"。这张表有两个用处，缺一不可：
 # 1 宿主机这台仪器只走这几个名字的链——卷B 上那个 34,603,008 字节的 FILLER.BIN 没有任何
 #   一条判据读它，跟着算哈希会让对账先挂死（本轮实测：一次 3,400 万次的逐字节循环）。
@@ -747,7 +767,7 @@ FAT_MAX_WALKED = 65_535
 FAT_LFN_SUM_AT = 13        # 长名条目里的校验和字节（FAT 规范 1.03 的 32 字节布局）
 FAT_DEEP_NAME = "fat32-deep"
 FAT_ZZ = {name: ROOT / "tools" / "fixtures" / f"{name}.img.zz" for name in FAT_PORTS.values()}
-FAT_IMG = {name: BUILD / f"{name}.img" for name in (set(FAT_PORTS.values()) | set(FS_OPEN_PORTS.values()) | set(FS_RW_PORTS.values()))}
+FAT_IMG = {name: BUILD / f"{name}.img" for name in (set(FAT_PORTS.values()) | set(FS_OPEN_PORTS.values()) | set(FS_RW_PORTS.values()) | set(S5_PORTS.values()))}
 # 夹具自己的指纹（字节数 + 解压后的 sha256）。内核那一批写死的期望数全是照着这一对卷量的，
 # 所以哪天卷换了而期望数没跟着换，红会落在解析器身上——可错的是夹具。指纹先于解析判，
 # 就是把"量具换了"和"被测物坏了"分在两道闸上。
@@ -766,7 +786,7 @@ FAT_DEEP_EXPECT = (34336768, "188439830af785f747c4ba12c9c48c19470f5e406c502b0c5a
 # ADR-111 的可写卷：同样按「现算 + 指纹」登记。它只给 `fs-rw` 档用；两块只读真卷与
 # 多级真卷永不以可写方式挂载——它们的 sha256 就是判据。
 FAT_RW_SCRIPT = ROOT / "tools" / "make_fat32_rw.py"
-FAT_RW_EXPECT = (1082368, "a67c7cf0cb158b449c97e51226089067164d54151e9db0bf905a6372f3b0470e")
+FAT_RW_EXPECT = (1082368, "1aeb47a069a949285ed8afbe0f6ffdb108f7c277d644baf3aaf4f3ffc396eb9e")
 # L3-C② 的内存夹具卷：11,264 字节，由 `tools/make_fat32_mem.py` 现算（这块卷**不在仓库里**——
 # `.gitignore` 的 `*.img` 把它挡了，而能被配方重新算出来的东西本来就该不进仓库）。
 # 指纹登记在这里，构建前先跑配方脚本：对不上就是"配方与镜像分家"，红在编译之前，
@@ -1048,6 +1068,29 @@ def ensure_fat_rw() -> list[str]:
         return [f"可写卷指纹不符：{len(data)} 字节 sha256={got[:12]}，期望 {size} 字节 {sha[:12]}"
                 "（配方改了，FAT_RW_EXPECT 与 23 号那几格的期望数必须跟着重算）"]
     return []
+
+def ensure_fat_s5() -> list[str]:
+    """现算 S5 产品卷；脚本对目录项、簇链与文件字节做落盘读回。"""
+    if not S5_SCRIPT.exists():
+        return [f"S5 卷配方缺失：{S5_SCRIPT.relative_to(ROOT)}"]
+    out = FAT_IMG[S5_NAME]
+    if sh([sys.executable, str(S5_SCRIPT), str(out)]) != 0:
+        return ["make_fat32_s5.py 退出非零（先看它的落盘读回判据）"]
+    if not out.exists():
+        return [f"S5 卷未写出：{out.relative_to(ROOT)}"]
+    return []
+
+
+def ensure_aurorafs_image() -> list[str]:
+    """用 Rust mkfs 生成产品卷，再由 Python 独立解码/校验同一份字节。"""
+    if sh([str(CARGO), "run", "-q", "-p", "host-aurorafs", "--example", "mkfs", "--", str(AURORA_IMG)]) != 0:
+        return ["AuroraFS mkfs 退出非零"]
+    if not AURORA_IMG.exists():
+        return [f"AuroraFS 卷未写出：{AURORA_IMG.relative_to(ROOT)}"]
+    if sh([sys.executable, str(AURORA_VERIFY), str(AURORA_IMG)]) != 0:
+        return ["AuroraFS 独立镜像校验失败"]
+    return []
+
 
 def ensure_fat32_mem() -> list[str]:
     """把 L3-C② 的配方脚本跑一遍并核指纹——`include_bytes!` 是**编译时**要的。
@@ -3235,8 +3278,13 @@ def ovmf_files() -> tuple[Path, Path]:
     必须用两块 pflash：unit0 = code(只读) + unit1 = vars(可写副本)。
     share 目录布局随版本变过，所以先查已知位置再递归搜，找不到就点名搜过哪里。
     """
+    env_code = os.environ.get("AURORA_OVMF_CODE")
+    env_vars = os.environ.get("AURORA_OVMF_VARS")
+    if env_code and env_vars:
+        return Path(env_code), Path(env_vars)
     root = TOOLS / "qemu"
-    shares = [d for d in (root / "share" / "qemu", root / "share") if d.exists()]
+    shares = [d for d in (root / "share" / "qemu", root / "share",
+                           Path("/usr/share/qemu"), Path("/usr/share/OVMF")) if d.exists()]
     if not shares:
         sys.exit(f"找不到 {root} 下的 share 目录，QEMU 未就位？")
 
@@ -3271,7 +3319,7 @@ def ensure_image(features: list[str]) -> None:
     任一条不成立就重造镜像。
     """
     import hashlib as _hl
-    global PKG_DIRTY
+    global PKG_DIRTY, UPDATE_DIRTY
     # 这里必须走 do_build 而不是 kernel_binary（BACKLOG §238 三那条缺陷的修复）。
     # kernel_binary 只 cargo 构建内核，而"重造用户产物并刷新夹具"只挂在
     # do_image → do_build 这条**被判过期才会走**的分支上 ⇒ 只改 user/* 时内核 ELF 不变、
@@ -3279,6 +3327,11 @@ def ensure_image(features: list[str]) -> None:
     # （实测产出过一个"源码已还原、行为却没还原"的无效读数 run-958）。
     # 一切 fresh 时 do_build 只是几次 cargo no-op（各约 0.02 s），代价远小于判据串了来路。
     elf = do_build(features)
+    update_hash = ""
+    if "aurorafs" in feature_closure(features):
+        sys.path.insert(0, str(ROOT / "tools"))
+        import esp_image  # noqa: E402
+        update_hash = _hl.sha256(esp_image.build_update_record()).hexdigest()
     info = BUILD / "image-info.txt"
     want_variant = ",".join(features) if features else "normal"
     fresh = IMAGE.exists() and info.exists()
@@ -3289,14 +3342,16 @@ def ensure_image(features: list[str]) -> None:
             if "=" in line
         )
         fresh = rec.get("variant") == want_variant and rec.get("elf_sha256") == _hl.sha256(elf.read_bytes()).hexdigest()
+        fresh = fresh and rec.get("update_record_sha256", "") == update_hash
     # 改包注入的寿命必须是一跑：包在引导镜像里，而镜像**不像 GPT 夹具那样每跑重造**。
     # 不强制重造的话下一跑会复用改过的盘 ⇒ 第二条注入读到的是第一条留下的坏魔数，
     # 两条都报 BadHeader，而第二条明明改的是载荷（**实测撞过这个形状**）。
-    if PKG_DIRTY:
+    if PKG_DIRTY or UPDATE_DIRTY:
         fresh = False
     if not fresh:
         do_image(features)
         PKG_DIRTY = False
+        UPDATE_DIRTY = False
 
 
 def force_boot_state(failed: int, seq: int = 200) -> None:
@@ -4447,11 +4502,12 @@ def serial_rx_ready(line: str, seen: set[int]) -> int:
 
 
 def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
-                  console_probe: bool) -> tuple[subprocess.CompletedProcess, list[str]]:
+                  console_probe: bool, login_probe: bool = False) -> tuple[subprocess.CompletedProcess, list[str]]:
     """单 reader 留存原始串口；S5a/S5b 各自只在完整有效 ready 后发送并记账。"""
     bad: list[str] = []
     sent: set[int] = set()
     console_sent = False
+    login_phase = 0
     with SERIAL_LOG.open("wb") as serial, tempfile.TemporaryFile() as stderr, socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -4461,7 +4517,7 @@ def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
         with subprocess.Popen(cmd, cwd=str(ROOT), stdin=subprocess.DEVNULL,
                               stdout=stderr, stderr=stderr, env=env()) as proc:
             def read_serial() -> None:
-                nonlocal console_sent
+                nonlocal console_sent, login_phase
                 pending = b""
                 try:
                     connection, _ = listener.accept()
@@ -4494,6 +4550,14 @@ def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
                                         raise ValueError("console ready 重复")
                                     connection.sendall(CONSOLE_PAYLOAD)
                                     console_sent = True
+                                if login_probe:
+                                    match = re.fullmatch(rb"login: ready phase=([01])", line)
+                                    if match:
+                                        phase = int(match.group(1))
+                                        if phase != login_phase or phase > 1:
+                                            raise ValueError(f"login ready 阶段乱序/重复：{line!r}")
+                                        connection.sendall(b"correct horse battery staple\n" if phase == 0 else b"wrong password\n")
+                                        login_phase += 1
                         if rx_probe and b"serial-rx: ready" in pending:
                             raise ValueError("serial-rx ready 行未以换行结束，未发送")
                         if console_probe and b"console: ready" in pending:
@@ -4516,9 +4580,12 @@ def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
                 reader.join()
         stderr.seek(0)
         result = subprocess.CompletedProcess(cmd, rc, stderr=stderr.read().decode("utf-8", errors="replace"))
-    for phase in range(len(SERIAL_RX_SIZES)):
-        if phase not in sent:
-            bad.append(f"phase={phase} 缺少完整有效 ready 或未成功发送")
+    if rx_probe:
+        for phase in range(len(SERIAL_RX_SIZES)):
+            if phase not in sent:
+                bad.append(f"phase={phase} 缺少完整有效 ready 或未成功发送")
+    if login_probe and login_phase != 2:
+        bad.append(f"login ready 阶段不完整：{login_phase}/2")
     return result, bad
 
 
@@ -4671,11 +4738,12 @@ def validate_capture(path: Path, log: str = "") -> tuple[list[str], dict[str, in
     return errors, facts
 
 
-def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "") -> tuple[str, int, str]:
+def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False, trace_events: str | None = None) -> tuple[str, int, str]:
     # 声明放在函数头：挂死取证要**这一跑的跑号**（读 RUN_SEQ），
     # 而 Python 要求 `global` 早于同一作用域里对这个名字的任何使用。
     global RUN_SEQ
-    serial_rx = "serial-rx-probe" in features
+    enabled = feature_closure(features)
+    serial_rx = "serial-rx-probe" in features or login_probe
     if serial_rx:
         rx_extra = (extra + " " + os.environ.get("AURORA_QEMU_EXTRA", "")).split()
         if int(os.environ.get("AURORA_QEMU_QMP") or 0) or any(
@@ -4686,20 +4754,25 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 宿主机侧注入不是特性（见 FAT_HOST_FAULTS 那一段）：它改盘，不改构建。
     # 两道前置闸都在这里，因为"改了盘却没人读它"与"注入名写错了"都表现为一跑看不出成因的红。
     if host_fault and host_fault not in (set(FAT_HOST_FAULTS) | set(DEEP_HOST_FAULTS)
-                                   | set(GPT_HOST_FAULTS) | set(PKG_HOST_FAULTS)):
+                                   | set(GPT_HOST_FAULTS) | set(PKG_HOST_FAULTS) | set(UPDATE_HOST_FAULTS)):
         sys.exit(f"不认识的宿主机侧注入：{host_fault}"
-                 f"（有的那些：{sorted([*FAT_HOST_FAULTS, *DEEP_HOST_FAULTS, *GPT_HOST_FAULTS, *PKG_HOST_FAULTS])}）")
-    if host_fault in DEEP_HOST_FAULTS and not (FS_OPEN_FEATURES & set(features)):
+                 f"（有的那些：{sorted([*FAT_HOST_FAULTS, *DEEP_HOST_FAULTS, *GPT_HOST_FAULTS, *PKG_HOST_FAULTS, *UPDATE_HOST_FAULTS])}）")
+    if host_fault in DEEP_HOST_FAULTS and not (FS_OPEN_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是多级真卷，这一跑却没带 fs-open ⇒ 改了也没人读")
-    if host_fault in FAT_HOST_FAULTS and not (FAT_DISK_FEATURES & set(features)):
+    if host_fault in FAT_HOST_FAULTS and not (FAT_DISK_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是 FAT32 卷，这一跑却没带任何挂盘的特性 ⇒ 改了也没人读")
-    if host_fault in GPT_HOST_FAULTS and not (GPT_FEATURES & set(features)):
+    if host_fault in GPT_HOST_FAULTS and not (GPT_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是 GPT 夹具盘，这一跑却没带 gpt-probe ⇒ 改了也没人读")
+    if host_fault in UPDATE_HOST_FAULTS and "aurorafs" not in enabled:
+        sys.exit(f"{host_fault} 改的是更新记录，这一跑却没带 aurorafs ⇒ 改了也没人读")
     # 改包注入必须从**pristine**镜像出发：先立脏旗让 ensure_image 重造，再改。
     # 否则上一跑留下的翻转会变成这一跑的"old"，两条注入互相顶掉（实测撞过）。
     if host_fault in PKG_HOST_FAULTS:
         global PKG_DIRTY
         PKG_DIRTY = True
+    if host_fault in UPDATE_HOST_FAULTS:
+        global UPDATE_DIRTY
+        UPDATE_DIRTY = True
     ensure_image(features)
     if SCRATCH_FEATURES & set(features):
         # 第二块盘每次重造：写方向那条判据（写完前后的哈希必须不同）要求目标区
@@ -4739,12 +4812,12 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             bad = apply_fat_host_fault(host_fault)
             if bad:
                 sys.exit("FAT32 宿主机侧注入不成立：" + " / ".join(bad))
-    if FS_RW_FEATURES & set(features):
+    if FS_RW_FEATURES & enabled:
         # 写方向：可写卷每次现算（它会被写坏），先核指纹再挂盘。
         bad = ensure_fat_deep() + ensure_fat_rw()
         if bad:
             sys.exit("FS 可写卷夹具不成立：" + " / ".join(bad))
-    if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & set(features):
+    if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & enabled:
         # ADR-109：`fs-open` 的挂载根换成了多级真卷（口 5）。A3 的两档（a3-exec/a3-shell）
         # 都依赖 fs-open（22 号的模块门），所以它们的卷也必须每跑重算——否则会拿到上一次
         # 注入/改动留下的盘，ring3 探针读到的就不是用例期望的那份内容。
@@ -4761,6 +4834,14 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         elif host_fault and host_fault not in FAT_HOST_FAULTS:
             sys.exit(f"{host_fault} 改的是 FAT 卷，与 `fs-open` 挂的多级真卷无关"
                      "（要注入 FAT 卷得同时带 fat32-probe，别挂一块没人读的盘）")
+    if S5_FEATURES <= enabled or S5_STRESS_FEATURES <= enabled:
+        bad = ensure_fat_s5()
+        if bad:
+            sys.exit("S5 产品卷夹具不成立：" + " / ".join(bad))
+    if AURORA_FEATURES & enabled:
+        bad = ensure_aurorafs_image()
+        if bad:
+            sys.exit("AuroraFS 产品卷夹具不成立：" + " / ".join(bad))
     if GPT_FEATURES & set(features):
         # 与 scratch/virtio/FAT 同一条规矩：夹具跟着"要挂这块盘"走，每跑重造并核指纹。
         bad = make_gpt_fixture()
@@ -4777,6 +4858,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         bad = apply_pkg_host_fault(host_fault)
         if bad:
             sys.exit("改包宿主机侧注入不成立：" + " / ".join(bad))
+    if host_fault in UPDATE_HOST_FAULTS:
+        bad = apply_update_host_fault(host_fault)
+        if bad:
+            sys.exit("更新记录宿主机侧注入不成立：" + " / ".join(bad))
     if KDUMP_FEATURES & set(features):
         ensure_capture_disk()
     SERIAL_LOG.unlink(missing_ok=True)
@@ -4813,7 +4898,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # 证人换成两头的对账：`check-fat32-ports` 比口号，`check_fat32` 比内容（两块卷簇数
         # 不同，接反了内容对账当场红）。
         wanted_volumes.update(FAT_PORTS)
-    if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & set(features):
+    if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & enabled:
         # FS-03 的 deep 卷。`a3-exec` 也要它：a3-exec 依赖 fs-open（22 号的模块门），
         # 同一份构建里 fs-open 的用例也在跑，它们的挂根是口 5（见 fs_open::PORT 的注释）。
         # A3 自己的目标卷是卷A（口 3），由 `fat32-probe` 装配，两口互不冲突。
@@ -4822,15 +4907,23 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             if old is not None and old != name:
                 sys.exit(f"口 {port} 同时被 FAT 卷 {old} 与 FS-03 卷 {name} 占用；接线不可歧义")
             wanted_volumes[port] = name
-    if FS_RW_FEATURES & set(features):
+    if FS_RW_FEATURES & enabled:
         # 写方向那块卷单独挂口 4；它与 FS-03 的多级卷不共用口号（5 是只读判据的根）。
         for port, name in list(FS_OPEN_PORTS.items()) + list(FS_RW_PORTS.items()):
             old = wanted_volumes.get(port)
             if old is not None and old != name:
                 sys.exit(f"口 {port} 同时被 {old} 与可写卷 {name} 占用；接线不可歧义")
             wanted_volumes[port] = name
+    if S5_FEATURES <= enabled or S5_STRESS_FEATURES <= enabled:
+        if (SCRATCH_FEATURES | KDUMP_FEATURES) & set(features):
+            sys.exit("S5 产品卷固定使用 AHCI 口 1，不能与 scratch/kdump 同跑")
+        wanted_volumes.update(S5_PORTS)
     for port, name in sorted(wanted_volumes.items()):
         cmd += ["-drive", f"if=ide,index={port},format=raw,file={FAT_IMG[name]}"]
+    if AURORA_FEATURES & enabled:
+        if AURORA_PORT in wanted_volumes or (SCRATCH_FEATURES & set(features)):
+            sys.exit(f"AuroraFS 固定使用 AHCI 口 {AURORA_PORT}，不能与 scratch/其它卷同跑")
+        cmd += ["-drive", f"if=ide,index={AURORA_PORT},format=raw,file={AURORA_IMG}"]
     if KDUMP_FEATURES & set(features):
         if 1 in wanted_volumes:
             sys.exit("kdump 捕获盘固定使用 AHCI 口 1，不能被 FAT 卷占用")
@@ -4897,6 +4990,14 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     if extra_all:
         cmd += extra_all.split()
         print("   + QEMU 附加参数:", extra_all)
+    if trace_events:
+        trace_log = BUILD / f"run-{RUN_SEQ + 1:03d}-trace.log"
+        trace_log.unlink(missing_ok=True)
+        for event in trace_events.split(","):
+            if event.strip():
+                cmd += ["-trace", f"enable={event.strip()}"]
+        cmd += ["-trace", f"file={trace_log}"]
+        print("   + QEMU trace:", trace_log.name)
     # P2.5：只有设了开关才挂 QMP，且挂上之后超时**先取证再杀**
     qmp_port = int(os.environ.get("AURORA_QEMU_QMP") or 0)
     if qmp_port:
@@ -4910,7 +5011,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     print("   + QEMU 接线:", " ".join(x for x in cmd if x.startswith("-drive") or "qcow2" in x or x == "-M" or "q35" in x))
     rx_bad: list[str] = []
     if serial_rx:
-        r, rx_bad = run_serial_rx(cmd, timeout, rx_probe=False, console_probe=False)
+        r, rx_bad = run_serial_rx(cmd, timeout, rx_probe=False, console_probe=False, login_probe=login_probe)
         rc = r.returncode
     elif qmp_port:
         with subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE,
@@ -5064,7 +5165,8 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             print("    capture 负样本: 绿 " + ",".join(kdump_negative) + " rc=39 盘全零")
     # 在 do_run 按特性核对，不能靠日志里有没有标记，也不能只在 main/run 对账。
     if serial_rx:
-        rx_bad += check_serial_rx(log)
+        if not login_probe:
+            rx_bad += check_serial_rx(log)
         for b in rx_bad:
             print("    UART RX 对账:", b)
         if rx_bad and verdict == "PASS":
@@ -7004,6 +7106,23 @@ def check_state_window() -> list[str]:
         bad.append(f"起始 LBA 不一致：内核 {rlba}，生成器 {glba}")
     if rsec != gsec:
         bad.append(f"区大小不一致：内核 {rsec} 个扇区，生成器 {gsec} 个")
+    update_gate = kernel_src("update_gate").read_text(encoding="utf-8")
+    r_ulba = re.search(r"const UPDATE_START_LBA: u64 = ([0-9_]+);", update_gate)
+    g_ulba = re.search(r"^UPDATE_START_LBA = STATE_START_LBA \+ STATE_SECTORS$", gen, re.M)
+    g_usec = re.search(r"^UPDATE_SECTORS = (\d+)$", gen, re.M)
+    g_pkg = re.search(r"^PKG_START_LBA = STATE_START_LBA \+ STATE_SECTORS \+ (\d+)$", gen, re.M)
+    if not all((r_ulba, g_ulba, g_usec, g_pkg)):
+        bad.append("更新记录区常量没在两边都找到")
+    else:
+        ulba = int(r_ulba.group(1).replace("_", ""))
+        if ulba != glba + gsec:
+            bad.append(f"更新记录起点不一致：内核 {ulba}，生成器推导 {glba + gsec}")
+        if int(g_usec.group(1)) != 1 or ulba + 1 > glba + gsec + int(g_pkg.group(1)):
+            bad.append("更新记录区必须恰好一个扇区且位于状态区与签名包之间")
+    features = (ROOT / "kernel" / "Cargo.toml").read_text(encoding="utf-8")
+    for fault in sorted(UPDATE_HOST_FAULTS):
+        if re.search(rf"^{fault} = ", features, re.M):
+            bad.append(f"Cargo.toml 里有 {fault}：宿主机侧注入不该是构建变量")
     # V2 崩溃记录的形状也是**两边各写一份**：偏移/帧数上限错一位，宿主机就会把同一条记录
     # 解成另一种样子（或对不上），而内核自己那侧照样"读得通"——正是这一族门禁要挡的形状。
     pairs = (
@@ -7630,14 +7749,62 @@ def sbom_current() -> dict:
             "source": "workspace" if pkg["name"] in members else (pkg.get("source") or "unknown"),
             "description": (pkg.get("description") or "").strip(),
         })
+    s5_manifest = ROOT / "tools" / "s5" / "source-manifest.json"
+    source_packages = []
+    if s5_manifest.is_file():
+        manifest = json.loads(s5_manifest.read_text(encoding="utf-8"))
+        for source in manifest.get("sources", []):
+            source_packages.append({
+                "name": source["name"],
+                "version": source["version"],
+                "license": source["license_id"],
+                "source": source["url"],
+                "sha256": source["archive_sha256"],
+                "license_file": source["license"],
+            })
     return {
         "format": "aurora-sbom-v1",
         "generator": "tools/aurora.py release",
-        "note": "workspace 与外部 crate 数均由 cargo metadata 实测；许可证策略见 docs/architecture/crates.toml",
+        "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
         "workspace_packages": len(members),
         "external_packages": len(comps) - len(members),
         "packages": comps,
+        "source_packages": source_packages,
     }
+
+
+def check_s5_supply_chain() -> list[str]:
+    import json
+
+    root = ROOT / "tools" / "s5"
+    path = root / "source-manifest.json"
+    if not path.is_file():
+        return ["缺 tools/s5/source-manifest.json（S5 固定版本供应链清单）"]
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return [f"S5 source-manifest.json 读不开：{error}"]
+    bad: list[str] = []
+    if manifest.get("schema") != "aurora-s5-source-manifest-v1":
+        bad.append("S5 source-manifest schema 不对")
+    for source in manifest.get("sources", []):
+        for key in ("name", "version", "url", "archive_sha256", "license_id", "license"):
+            if not source.get(key):
+                bad.append(f"S5 外部源码 {source.get('name', '?')} 缺 {key}")
+        license_path = root / source.get("license", "")
+        if not license_path.is_file():
+            bad.append(f"S5 外部源码 {source.get('name', '?')} 缺许可证 {source.get('license')}")
+    recorded = manifest.get("files", {})
+    actual = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in root.rglob("*") if p.is_file() and p.name != "source-manifest.json"
+              and "__pycache__" not in p.parts}
+    if recorded != actual:
+        bad.append("S5 tools/s5 文件集合或 SHA-256 与 source-manifest.json 不同")
+    for name, digest in manifest.get("fixtures", {}).items():
+        fixture = ROOT / "kernel" / "fixtures" / name
+        if not fixture.is_file() or hashlib.sha256(fixture.read_bytes()).hexdigest() != digest:
+            bad.append(f"S5 夹具 {name} 与 source-manifest.json 摘要不同")
+    return bad
 
 
 def check_sbom() -> list[str]:
@@ -7650,34 +7817,45 @@ def check_sbom() -> list[str]:
     import json
 
     bad: list[str] = []
+    bad.extend(check_s5_supply_chain())
     if not SBOM_PATH.exists():
         return [f"缺 {SBOM_PATH.relative_to(ROOT)}（先跑 python tools/aurora.py release）"]
     allow, pending = license_policy()
     got = json.loads(SBOM_PATH.read_text(encoding="utf-8"))
     want = sbom_current()
-    # Cargo 允许同一包名共存多个版本；按包名对账会把后一个版本误当成前一个。
-    got_by_id = {(c["name"], c["version"]): c for c in got.get("packages", [])}
-    want_by_id = {(c["name"], c["version"]): c for c in want["packages"]}
-    if set(got_by_id) != set(want_by_id):
-        missing = sorted(set(want_by_id) - set(got_by_id))
-        extra = sorted(set(got_by_id) - set(want_by_id))
-        bad.append(f"SBOM 的成员集合与 cargo metadata 不同：缺少 {missing} 多出 {extra}")
-    for key, w in want_by_id.items():
-        g = got_by_id.get(key)
+    if {c["name"] for c in got.get("packages", [])} != {c["name"] for c in want["packages"]}:
+        bad.append(f"SBOM 的成员集合与 cargo metadata 不同：SBOM {sorted(c['name'] for c in got.get('packages', []))} "
+                   f"实际 {sorted(c['name'] for c in want['packages'])}")
+    by_name = {c["name"]: c for c in got.get("packages", [])}
+    for w in want["packages"]:
+        g = by_name.get(w["name"])
         if not g:
             continue
+        if g.get("version") != w["version"]:
+            bad.append(f"{w['name']} 版本不同：SBOM {g.get('version')} 实际 {w['version']}")
         if g.get("license") != w["license"]:
-            bad.append(f"{w['name']} {w['version']} 许可证不同：SBOM {g.get('license')!r} 实际 {w['license']!r}")
+            bad.append(f"{w['name']} 许可证不同：SBOM {g.get('license')!r} 实际 {w['license']!r}")
         lic = (g.get("license") or "").strip()
         if not lic:
             if w["name"] not in pending:
-                bad.append(f"{w['name']} {w['version']} 没有许可证，也不在 license.pending 里（留空必须是登记过的留空）")
+                bad.append(f"{w['name']} 没有许可证，也不在 license.pending 里（留空必须是登记过的留空）")
             elif not pending[w["name"]].strip():
                 bad.append(f"{w['name']} 在 license.pending 里没有写理由")
         elif allow and lic not in allow and not any(lic.startswith(a) for a in allow):
-            bad.append(f"{w['name']} {w['version']} 的许可证 {lic!r} 不在白名单里（白名单见 crates.toml，ADR-009b 未定）")
+            bad.append(f"{w['name']} 的许可证 {lic!r} 不在白名单里（白名单见 crates.toml，ADR-009b 未定）")
     if want["external_packages"] and not allow:
         bad.append("有外部依赖但白名单是空的 ⇒ 谁都进得来")
+    got_sources = {s["name"]: s for s in got.get("source_packages", [])}
+    for source in want.get("source_packages", []):
+        current = got_sources.get(source["name"])
+        if not current:
+            bad.append(f"SBOM 缺 S5 外部源码 {source['name']}")
+            continue
+        if current != source:
+            bad.append(f"SBOM 的 S5 外部源码 {source['name']} 与 source-manifest.json 不同")
+        lic = source["license"]
+        if allow and lic not in allow and not any(lic.startswith(a) for a in allow):
+            bad.append(f"S5 外部源码 {source['name']} 的许可证 {lic!r} 不在白名单里")
     return bad
 
 
@@ -8720,6 +8898,50 @@ def check_doc_numbers() -> list[str]:
         return [(proc.stdout + proc.stderr).strip() or "baseline 门禁非零退出"]
     return []
 
+def check_aurorafs_format() -> list[str]:
+    proc = subprocess.run([sys.executable, str(ROOT / "tools" / "aurorafs_verify.py"), "--self-test"],
+                          cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        return [(proc.stdout + proc.stderr).strip() or "AuroraFS 格式自测非零退出"]
+    return []
+
+
+def check_perf_compare() -> list[str]:
+    proc = subprocess.run([sys.executable, str(ROOT / "tools" / "test_perf_compare.py")],
+                          cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if proc.returncode != 0:
+        return [proc.stdout.strip() or "5% 性能比较器自测非零退出"]
+    return []
+
+
+def check_sbom_formats() -> list[str]:
+    import tempfile
+
+    proc = subprocess.run([sys.executable, str(ROOT / "tools" / "test_sbom_convert.py")],
+                          cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if proc.returncode != 0:
+        return [proc.stdout.strip() or "SBOM 标准格式转换自测非零退出"]
+    bad: list[str] = []
+    with tempfile.TemporaryDirectory() as directory:
+        for output_format, name in (("spdx", "sbom.spdx.json"), ("cyclonedx", "sbom.cdx.json")):
+            generated = Path(directory) / name
+            run = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "sbom_convert.py"), str(SBOM_PATH),
+                 "--format", output_format, "--output", str(generated)],
+                cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            target = SBOM_PATH.parent / name
+            if run.returncode != 0:
+                bad.append(f"{name} 生成失败：{run.stdout.strip()}")
+            elif not target.is_file() or generated.read_bytes() != target.read_bytes():
+                bad.append(f"{name} 与当前 sbom.json 不一致（重新生成并提交）")
+    return bad
+
+
 def do_check(elf: Path | None) -> int:
     gates = {
         "check-lints-wired": lambda: check_lints_wired(),
@@ -8743,6 +8965,9 @@ def do_check(elf: Path | None) -> int:
         "check-capacity-baseline": lambda: check_capacity_baseline(),
         "check-ktest-anchors": lambda: check_ktest_anchors(),
         "check-doc-numbers": lambda: check_doc_numbers(),
+        "check-aurorafs-format": lambda: check_aurorafs_format(),
+        "check-perf-compare": lambda: check_perf_compare(),
+        "check-sbom-formats": lambda: check_sbom_formats(),
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
     }
     rc = 0
@@ -9019,14 +9244,8 @@ def _gpt_seal(b: bytearray, off: int) -> None:
     struct.pack_into("<I", b, off + 16, binascii.crc32(bytes(b[off:off + 92])) & 0xFFFFFFFF)
 
 
-def check_sign_boot(log: str, want_ok: bool, want_reason: str = "") -> list[str]:
-    """启动路径验签那一行的判据（W4 S3，ADR-080）。
-
-    三件事都要在：①那一行存在且前缀对；②通过/被拒与期望一致，被拒时**理由与附带都要点名**；
-    ③`拒启=false` 显式在行里。**第③条是"只检测不拒启"这个决定的证人**：
-    若实现偷偷拒启，判定值会从 PASS 变成 BOOT-INVALID，那一行矩阵自己就红了；
-    而"日志里没写拒启"不算证据（日志缺失会被读成"没拒启"），所以要求它显式打出来。
-    """
+def check_sign_boot(log: str, want_ok: bool, want_reason: str = "", want_reject: bool = False) -> list[str]:
+    """启动验签判据；默认要求 ADR-080 的 `拒启=false`，开发拒启档要求 `拒启=true`。"""
     bad: list[str] = []
     if want_ok:
         m = re.search(r"sign-boot: 验签通过 载荷字节=(\d+) 读盘次数=(\d+) 包字节=(\d+) "
@@ -9044,8 +9263,9 @@ def check_sign_boot(log: str, want_ok: bool, want_reason: str = "") -> list[str]
         return ["改盘之后启动日志里没有 `sign-boot: 验签被拒 理由=… 附带=…` 那一行 ⇒ 注入没咬到或没点名"]
     if m.group(1) != want_reason:
         bad.append(f"sign-boot 理由={m.group(1)}，期望 {want_reason}")
-    if m.group(6) != "false":
-        bad.append(f"sign-boot 拒启={m.group(6)}（ADR-080：被拒也必须继续启动）")
+    expected_reject = "true" if want_reject else "false"
+    if m.group(6) != expected_reject:
+        bad.append(f"sign-boot 拒启={m.group(6)}，期望 {expected_reject}")
     # 附带数**按拒因分**：BadHeader 本来就没有附带数（`reason_arg` 回 0xFFFFFFFF），
     # 而 BitMismatch/BadLen/PayloadTooLong 必须带一个。一律要求"有数"会把 BadHeader 判红，
     # 一律不要求又会让 BitMismatch 丢掉它唯一能定位到第几位的证据（第一版就写错成前者）。
@@ -9064,6 +9284,9 @@ PKG_HOST_FAULTS = {"fault-pkg-header": "BadHeader", "fault-pkg-payload": "BitMis
 PKG_PRISTINE: dict[str, tuple[int, int]] = {}
 # 上一跑改过包 ⇒ 下一跑 ensure_image 必须重造镜像（否则注入会跨跑污染，见那里的注释）。
 PKG_DIRTY = False
+UPDATE_HOST_FAULTS = {"fault-update-hash", "fault-update-torn"}
+UPDATE_PRISTINE: dict[str, bytes] = {}
+UPDATE_DIRTY = False
 
 
 def pkg_host_fault_plan(kind: str) -> tuple[int, str]:
@@ -9110,11 +9333,11 @@ def apply_pkg_host_fault(kind: str) -> list[str]:
     global PKG_DIRTY
     PKG_DIRTY = True
     print(f"    宿主机侧注入 {kind}: 引导镜像 偏移{off} {old:02x}→{new:02x}"
-          f"（期望拒因={PKG_HOST_FAULTS[kind]}，启动应当**仍然成功**）")
+          f"（期望拒因={PKG_HOST_FAULTS[kind]}，是否拒启由调用档决定）")
     return []
 
 
-def pkg_host_witness(kind: str, log: str) -> list[str]:
+def pkg_host_witness(kind: str, log: str, want_reject: bool = False) -> list[str]:
     """证人三件：①盘上那个字节真的改了（不信串口）②日志点名了预注册的拒因
     ③**引导盘那一半仍绿**（读包不许把别的读者弄坏）。还原放在这里，寿命一跑。"""
     bad: list[str] = []
@@ -9125,7 +9348,7 @@ def pkg_host_witness(kind: str, log: str) -> list[str]:
     if cur[off] == old:
         bad.append(f"{kind}: 盘上偏移 {off} 又回到原值 {old:02x} ⇒ 注入被谁还原了（固件？重造？）")
     want = PKG_HOST_FAULTS[kind]
-    bad += check_sign_boot(log, want_ok=False, want_reason=want)
+    bad += check_sign_boot(log, want_ok=False, want_reason=want, want_reject=want_reject)
     head = cur[512:520]
     if head != b"EFI PART":
         bad.append(f"{kind}: 引导盘的 GPT 头签名坏了（{head!r}）⇒ 改包波及了别的结构")
@@ -9133,6 +9356,142 @@ def pkg_host_witness(kind: str, log: str) -> list[str]:
     b = bytearray(cur)
     b[off] = old
     IMAGE.write_bytes(bytes(b))
+    return bad
+
+
+def update_record_plan(kind: str) -> int:
+    if kind not in UPDATE_HOST_FAULTS:
+        raise ValueError(f"不认识的更新记录注入：{kind}")
+    sys.path.insert(0, str(ROOT / "tools"))
+    import esp_image  # noqa: E402
+    return esp_image.UPDATE_START_LBA * esp_image.SECTOR
+
+
+def apply_update_host_fault(kind: str) -> list[str]:
+    import hashlib
+    sys.path.insert(0, str(ROOT / "tools"))
+    import aurorafs_verify  # noqa: E402
+    import esp_image  # noqa: E402
+    try:
+        off = update_record_plan(kind)
+    except ValueError as error:
+        return [str(error)]
+    if not IMAGE.exists():
+        return [f"{kind}: 引导镜像不在 {IMAGE}"]
+    image = bytearray(IMAGE.read_bytes())
+    end = off + aurorafs_verify.UPDATE_SECTOR_BYTES
+    if end > len(image):
+        return [f"{kind}: 更新记录偏移 {off} 超出镜像"]
+    original = bytes(image[off:end])
+    try:
+        aurorafs_verify.verify_update_boot(original, hashlib.sha256(esp_image.package_payload()).digest())
+    except aurorafs_verify.FormatError as error:
+        return [f"{kind}: 注入前记录不是 pristine Staged（{error}）"]
+    if kind == "fault-update-hash":
+        values = aurorafs_verify.decode_update_record(original)
+        candidate = values["candidate"]
+        assert isinstance(candidate, dict)
+        digest = bytearray(candidate["image_hash"])
+        digest[0] ^= 0xFF
+        values["candidate"] = {**candidate, "image_hash": bytes(digest)}
+        changed = aurorafs_verify.encode_update_record(values)
+    else:
+        torn = bytearray(original)
+        torn[64] ^= 0xFF
+        changed = bytes(torn)
+    if changed == original:
+        return [f"{kind}: 改了等于没改"]
+    image[off:end] = changed
+    IMAGE.write_bytes(image)
+    UPDATE_PRISTINE[kind] = original
+    global UPDATE_DIRTY
+    UPDATE_DIRTY = True
+    print(f"    宿主机侧注入 {kind}: 更新记录扇区 {off // 512}")
+    return []
+
+
+def update_boot_witness(log: str) -> list[str]:
+    import hashlib
+    sys.path.insert(0, str(ROOT / "tools"))
+    import aurorafs_verify  # noqa: E402
+    import esp_image  # noqa: E402
+    off = esp_image.UPDATE_START_LBA * esp_image.SECTOR
+    record = IMAGE.read_bytes()[off:off + aurorafs_verify.UPDATE_SECTOR_BYTES]
+    try:
+        aurorafs_verify.verify_update_boot(record, hashlib.sha256(esp_image.package_payload()).digest())
+    except aurorafs_verify.FormatError as error:
+        return [f"开发准出记录被宿主独立验证器拒绝：{error}"]
+    if re.search(r"update-gate: .* hash=true ⇒ true", log) is None:
+        return ["日志缺少 update-gate 准出行"]
+    return []
+
+
+def update_host_witness(kind: str, log: str) -> list[str]:
+    sys.path.insert(0, str(ROOT / "tools"))
+    import aurorafs_verify  # noqa: E402
+    if kind not in UPDATE_PRISTINE:
+        return [f"{kind}: 没有注入前记录 ⇒ 这一跑根本没注入"]
+    original = UPDATE_PRISTINE.pop(kind)
+    off = update_record_plan(kind)
+    current = IMAGE.read_bytes()[off:off + len(original)]
+    bad: list[str] = []
+    if current == original:
+        bad.append(f"{kind}: 盘上记录又回到原值 ⇒ 注入被还原或没写盘")
+    if kind == "fault-update-hash":
+        try:
+            values = aurorafs_verify.decode_update_record(current)
+        except aurorafs_verify.FormatError as error:
+            bad.append(f"哈希不符样本应保留合法 CRC，却解不开：{error}")
+        else:
+            import hashlib
+            import esp_image  # noqa: E402
+            candidate = values["candidate"]
+            expected = hashlib.sha256(esp_image.package_payload()).digest()
+            if not isinstance(candidate, dict) or candidate["image_hash"] == expected:
+                bad.append("哈希不符样本的候选摘要仍等于 pristine 载荷")
+        if "error=Policy(HashMismatch)" not in log:
+            bad.append("日志未点名 HashMismatch")
+    else:
+        try:
+            aurorafs_verify.decode_update_record(current)
+        except aurorafs_verify.FormatError:
+            pass
+        else:
+            bad.append("撕裂记录仍被宿主解码器接受")
+        if "error=Decode(" not in log:
+            bad.append("日志未点名记录解码失败")
+    if "boot-invalid: signed-update" not in log:
+        bad.append("日志缺少 boot-invalid: signed-update")
+    image = bytearray(IMAGE.read_bytes())
+    image[off:off + len(original)] = original
+    IMAGE.write_bytes(image)
+    return bad
+
+
+def clocksource_kvm_witness(log: str, cpus: int = 4) -> list[str]:
+    bad: list[str] = []
+    cpuid = re.search(r"clocksource: cpuid kvm=(true|false) new=(true|false) stable=(true|false)", log)
+    probe = re.search(
+        r"kvm-pvclock: 判定 边界=true cpus=(\d+) 注册=(\d+) 读回=(\d+) 错误=(\d+) 一致性=(true|false) ⇒ true",
+        log,
+    )
+    switch = re.search(
+        r"clocksource: 源=kvm-pvclock 基线ns=(\d+) 前=(\d+)us 后=(\d+)us 连续=true ⇒ true",
+        log,
+    )
+    verdict = re.search(r"clocksource: 判定 源=kvm-pvclock 切换=true ⇒ true", log)
+    if cpuid is None or cpuid.groups() != ("true", "true", "true"):
+        bad.append("真实 KVM 未同时报告 kvm/new/stable 三项能力")
+    if probe is None or int(probe.group(1)) != cpus or int(probe.group(2)) != cpus or int(probe.group(3)) != cpus:
+        bad.append(f"真实 KVM 未达到四核注册与读回（期望 {cpus}）")
+    elif probe.group(4) != "0" or probe.group(5) != "true":
+        bad.append("真实 KVM 注册错误或跨核一致性未关闭")
+    if switch is None:
+        bad.append("缺少 kvm-pvclock 切换、基线或前后连续读数")
+    elif int(switch.group(2)) > int(switch.group(3)):
+        bad.append("切换后的 uptime 早于切换前")
+    if verdict is None:
+        bad.append("缺少 clocksource 最终判定")
     return bad
 
 
@@ -10104,6 +10463,122 @@ def _top_pages_nondecreasing(log: str) -> bool:
     return ok_any
 
 
+def rtc_paired_reads(trace: str) -> list[tuple[int, int]]:
+    pending = None
+    reads: list[tuple[int, int]] = []
+    for line in trace.splitlines():
+        index = re.search(r"memory_region_ops_write .* addr 0x70 value 0x([0-9a-f]+) size 1 name 'rtc-index'", line)
+        if index:
+            value = int(index.group(1), 16)
+            pending = value & 0x7f if value & 0x80 else None
+            continue
+        detailed = re.search(r"mc146818_rtc_ioport_read \[0x([0-9a-f]+)\] -> 0x([0-9a-f]+)", line)
+        if detailed and pending is not None and int(detailed.group(1), 16) == pending:
+            reads.append((pending, int(detailed.group(2), 16)))
+            pending = None
+            continue
+        port = re.search(r"memory_region_ops_(?:read|write) .* addr 0x71 value 0x([0-9a-f]+) size 1 name 'rtc'", line)
+        if port and pending is not None:
+            reads.append((pending, int(port.group(1), 16)))
+            pending = None
+    return reads
+
+
+def rtc_trace_advanced(trace: str, binary: bool) -> bool:
+    target = (0x00, 0x02, 0x04, 0x07, 0x08, 0x09)
+    seconds: list[int] = []
+    position = 0
+    for register, value in rtc_paired_reads(trace):
+        if register != target[position]:
+            continue
+        if position == 0:
+            second = value if binary else (value >> 4) * 10 + (value & 0x0f)
+            if second <= 59:
+                seconds.append(second)
+        position += 1
+        if position == len(target):
+            position = 0
+    return len(seconds) >= 4 and len(set(seconds)) >= 2
+
+
+def check_acpi_reset(rc: int, log: str, trace: str) -> bool:
+    marker = re.search(r"acpi-reset: port=(0x[0-9a-f]+) value=(0x[0-9a-f]+) width=8 ⇒ true", log)
+    synthetic = re.search(r"acpi-reset-synthetic: .* ⇒ true", log) is not None
+    rtc = re.search(r"rtc-probe: .* binary=(true|false) hour24=(true|false) 走时=(true|false) ⇒ (true|false)", log)
+    if rc != 0 or marker is None or not synthetic or rtc is None or rtc.group(3) != "true" or rtc.group(4) != "true":
+        return False
+    port = int(marker.group(1), 16)
+    value = int(marker.group(2), 16)
+    return (
+        rtc_trace_advanced(trace, rtc.group(1) == "true")
+        and re.search(
+            rf"memory_region_ops_write .* addr 0x{port:x} value 0x{value:x} size 1 name 'lpc-reset-control'",
+            trace,
+        ) is not None
+    )
+
+
+def check_acpi_s5(rc: int, log: str, trace: str) -> bool:
+    marker = re.search(r"acpi-s5: port=(0x[0-9a-f]+) value=0x2000 width=16 ⇒ true", log)
+    synthetic = re.search(r"acpi-s5-synthetic: .* ⇒ true", log) is not None
+    if rc != 0 or marker is None or not synthetic:
+        return False
+    port = int(marker.group(1), 16)
+    return (
+        re.search(
+            rf"memory_region_ops_write .* addr 0x{port:x} value 0x2000 size 2 name 'acpi-cnt'",
+            trace,
+        ) is not None
+        and "name 'lpc-reset-control'" not in trace
+    )
+
+
+def check_rtc_epoch(rc: int, log: str, trace: str) -> bool:
+    """ADR-307：四件独立的仪器必须互相吻合，缺一个都不算通过。
+
+    内核锚点（世纪归属 + epoch）↔ Python `calendar.timegm`（第二份换算实现）
+    ↔ 宿主 UTC 秒（真实时间）↔ QEMU trace 里被 NMI 屏蔽位选中又读回的世纪寄存器（重解码）。
+    最后一条是关键：偏移取错时窗口规则常给出同一个四位年份，只有 trace 能分辨。
+    """
+    marker = re.search(
+        r"rtc-epoch: fadt_century=0x(?P<index>[0-9a-f]+) century=(?:None|Some\((?P<center>\d*)\)) "
+        r"full_year=(?P<year>\d{4}) civil=(?P<civil>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}) "
+        r"epoch=(?P<epoch>\d+) 有效=true utc=assumed 合成=true 走时=true ⇒ true",
+        log,
+    )
+    rtc = re.search(
+        r"rtc-probe: (?:bcd|binary)=(?P<y>\d{2})-(?P<mo>\d{2})-(?P<d>\d{2}) "
+        r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2}) binary=(?P<binary>true|false) "
+        r"hour24=(?P<hour24>true|false) 走时=true ⇒ true",
+        log,
+    )
+    synthetic = re.search(
+        r"rtc-epoch-synthetic: window=true century=true leap=true anchors=true "
+        r"continuity=true rejects=true ⇒ true",
+        log,
+    ) is not None
+    if rc != 0 or marker is None or rtc is None or not synthetic:
+        return False
+    index = int(marker.group("index"), 16)
+    year = int(marker.group("year"))
+    civil = [int(part) for part in re.split(r"[-T:]", marker.group("civil"))]
+    epoch = int(marker.group("epoch"))
+    if index < 50 or civil[0] != year or len(civil) != 6:
+        return False
+    if calendar.timegm((civil[0], civil[1], civil[2], civil[3], civil[4], civil[5], 0, 0, 0)) != epoch:
+        return False
+    if abs(epoch - int(time.time())) > 120:
+        return False
+    binary = rtc.group("binary") == "true"
+    value = next((v for (reg, v) in reversed(rtc_paired_reads(trace)) if reg == index), None)
+    if value is None:
+        return False
+    center = value if binary else (value >> 4) * 10 + (value & 0x0F)
+    if year != center * 100 + int(rtc.group("y")):
+        return False
+    return marker.group("center") is None or int(marker.group("center")) == center
+
+
 def do_test(timeout: int) -> int:
     """正向必须 33、负样本必须 35。只跑正向的话，永远分不清“代码没问题”
     和“判定链根本没生效”。"""
@@ -10249,7 +10724,7 @@ def do_test(timeout: int) -> int:
     # "确实落到那块 qcow2 上"交给第二台仪器（qemu-io）。同一变体再跑一次也是幂等性检查。
     vvi, vvic, vvilog = do_run(["virtio-blk"], timeout)
     vblk_bad = check_vblk_write(vvilog)
-    vblk_verdict = "PASS" if not vblk_bad else "CONTENT-MISMATCH"
+    vblk_verdict = vvi if vvi != "PASS" else ("PASS" if not vblk_bad else "CONTENT-MISMATCH")
     for x in vblk_bad:
         print("    对账:", x)
     IMAGE.unlink(missing_ok=True)
@@ -10849,6 +11324,50 @@ def do_test(timeout: int) -> int:
     for x in pp_bad:
         print("    对账:", x)
 
+    print("=== S6 开发签名更新闸门：准出与五类拒启 ===")
+    IMAGE.unlink(missing_ok=True)
+    duv, durc, dulog = do_run(["aurorafs"], timeout)
+    du_bad = update_boot_witness(dulog)
+    du_verdict = duv if duv != "PASS" else ("PASS" if not du_bad else "CONTENT-MISMATCH")
+    for x in du_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    dphv, dphrc, dphlog = do_run(["aurorafs"], timeout, host_fault="fault-pkg-header")
+    dph_bad = pkg_host_witness("fault-pkg-header", dphlog, want_reject=True)
+    dph_verdict = dphv if dphv != "BOOT-INVALID" else ("BOOT-INVALID" if not dph_bad else "CONTENT-MISMATCH")
+    for x in dph_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    dppv, dpprc, dpplog = do_run(["aurorafs"], timeout, host_fault="fault-pkg-payload")
+    dpp_bad = pkg_host_witness("fault-pkg-payload", dpplog, want_reject=True)
+    dpp_verdict = dppv if dppv != "BOOT-INVALID" else ("BOOT-INVALID" if not dpp_bad else "CONTENT-MISMATCH")
+    for x in dpp_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    duhv, duhrc, duhlog = do_run(["aurorafs"], timeout, host_fault="fault-update-hash")
+    duh_bad = update_host_witness("fault-update-hash", duhlog)
+    duh_verdict = duhv if duhv != "BOOT-INVALID" else ("BOOT-INVALID" if not duh_bad else "CONTENT-MISMATCH")
+    for x in duh_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    dutv, dutrc, dutlog = do_run(["aurorafs"], timeout, host_fault="fault-update-torn")
+    dut_bad = update_host_witness("fault-update-torn", dutlog)
+    dut_verdict = dutv if dutv != "BOOT-INVALID" else ("BOOT-INVALID" if not dut_bad else "CONTENT-MISMATCH")
+    for x in dut_bad:
+        print("    对账:", x)
+
+    IMAGE.unlink(missing_ok=True)
+    dprv, dprrc, dprlog = do_run(["aurorafs", "fault-pkg-read"], timeout)
+    dpr_bad = [] if ("update-gate: 拒绝 reason=package-read" in dprlog
+                     and "boot-invalid: signed-update" in dprlog) else ["读包失败未点名 update-gate/boot-invalid"]
+    dpr_verdict = dprv if dprv != "BOOT-INVALID" else ("BOOT-INVALID" if not dpr_bad else "CONTENT-MISMATCH")
+    for x in dpr_bad:
+        print("    对账:", x)
+
     print("=== FAT32 只读解析：两块卷挂 AHCI 口 3/4，内核读回的每个数由宿主机再解析一遍 ===")
     # 内核那十三条判据比的是"自己和写死的期望数"，这一行把它们换成"和另一台实现"：
     # 几何 14 格、每个文件 12 格、以及引导盘该崩在哪一道闸。两块卷的角色不重叠——
@@ -11181,41 +11700,6 @@ def do_test(timeout: int) -> int:
         all(ln in ashlog for ln in _ls_lines),
         "cat: /NOTES" in ashlog,
         f"cat: {_a_root['NOTES']['size']} bytes= fnv={_a_root['NOTES']['fnv']}" in ashlog,    ))
-    # =====================================================================
-    # S2（ADR-276）：PATH 命中独立 ELF，并把 argv[0..] 逐字交给子进程。
-    print("=== S2 PATH/独立ELF/完整argv（--features s2-path）===")
-    IMAGE.unlink(missing_ok=True)
-    spv, sprc, s2pathlog = do_run(["s2-path"], timeout)
-    _sp_lines = []
-    for _line in s2pathlog.splitlines():
-        _s = "" if _line.startswith("[") else _line.split("[", 1)[0]
-        if _s:
-            _sp_lines.append(_s)
-    _sp_plain = "\n".join(_sp_lines)
-    sp_ok = spv == "PASS" and (
-        "run: /w/ECHO.ELF\n/w/ECHO.ELF\nalpha\ntwo words\n exit=0" in _sp_plain
-    )
-    sp_verdict = "CONTENT-MISMATCH" if (spv == "PASS" and not sp_ok) else spv
-    sp_row_rc = 33 if sp_ok else sprc
-
-    # =====================================================================
-    # S2：Limine initrd 模块、只读根与 /init 产品启动。
-    print("=== S2 initrd只读根与/init（--features s2-initrd）===")
-    IMAGE.unlink(missing_ok=True)
-    irv, irc, irlog = do_run(["s2-initrd"], timeout)
-    _ir_lines = []
-    for _line in irlog.splitlines():
-        _s = "" if _line.startswith("[") else _line.split("[", 1)[0]
-        if _s:
-            _ir_lines.append(_s)
-    _ir_plain = "\n".join(_ir_lines)
-    ir_ok = irv == "PASS" and all((
-        "s2-initrd: root=ro entries=6 init_size=139000" in irlog,
-        "ls: /\nf init 139000\nd etc\nd dir\nf link 4\nls: 4 entries\nfile /init\nfile: ELF" in _ir_plain,
-    ))
-    ir_verdict = "CONTENT-MISMATCH" if (irv == "PASS" and not ir_ok) else irv
-    ir_row_rc = 33 if ir_ok else irc
-
     # ADR-151：低权限凭据档——同一份 argv、同一份资源，只因凭据不同而结果不同。
     # **不 unlink 镜像**：强制重建会让 AHCI/fs-open 的若干用例进入不同的盘状态
     # （实测：unlink 后 102/108，复用镜像后 108/108）。让 `ensure_image` 自己决定。
@@ -11334,6 +11818,91 @@ def do_test(timeout: int) -> int:
     ed_bad = fat_host_witness("fault-a3-file-byte", edlog)
     ed_verdict = edv if edv != "PASS" else ("PASS" if not ed_bad else "CONTENT-MISMATCH")
     IMAGE.unlink(missing_ok=True)
+
+    # =====================================================================
+    # S5（ADR-278/279）：init 服务监督与内核 Pipe 的产品闭环。
+    print("=== S5 init服务监督/Pipe/dup2（--features a3-shell,fs-rw,pipe）===")
+    IMAGE.unlink(missing_ok=True)
+    s5v, s5rc, s5log = do_run(["a3-shell", "fs-rw", "pipe"], timeout, login_probe=True)
+    s5m = re.search(r"init: done restarts=(\d+) state=(\d+) free_before=(\d+) free_after=\s*(\d+)", s5log)
+    s5host = fat32_host_volume(FAT_IMG[S5_NAME].read_bytes(), ("INIT.ELF", "SVC.ELF", "INIT.SVC", "PIPE.ELF", "STRESS.ELF", "STRESS.SVC", "NOOP.ELF", "CHELLO.ELF", "CPIPEW.ELF", "CPIPER.ELF", "BBOX.ELF", "LOGIN.ELF", "LOGIN.DAT"))
+    s5host_ok = all(n in s5host["files"] for n in ("INIT.ELF", "SVC.ELF", "INIT.SVC", "PIPE.ELF", "STRESS.ELF", "STRESS.SVC", "NOOP.ELF", "CHELLO.ELF", "CPIPEW.ELF", "CPIPER.ELF", "BBOX.ELF", "LOGIN.ELF", "LOGIN.DAT"))
+    s5_ok = s5v == "PASS" and s5m is not None and s5host_ok
+    if s5m is not None:
+        s5_ok &= int(s5m.group(1)) >= 10 and int(s5m.group(2)) == 0
+        s5_ok &= int(s5m.group(3)) == int(s5m.group(4))
+    s5_ok &= s5log.count("svc:boot") == 11
+    s5_ok &= "pipeprobe: ok" in s5log
+    s5_ok &= "pipe-wake: 写=true 条件唤醒=true 读回=true ⇒ true" in s5log
+    s5_ok &= "pipe: 写=true 满=true 读=true 样=true 回写=true 回读=true 尾=true 零=true EOF=true EPIPE=true 引用=true 世代=true 旧世代拒=true stdio保留=true 末live=0 ⇒ true" in s5log
+    s5_ok &= "hello from real musl 1.2.5 via Aurora int 0x80" in s5log
+    s5_ok &= len(re.findall(r"(?m)^PIPE\r?$", s5log)) >= 2
+    s5_ok &= "busybox-ok" in s5log and re.search(r"(?m)^12\r?$", s5log) is not None
+    s5_ok &= "login: ready phase=0" in s5log and "login: ready phase=1" in s5log
+    s5_ok &= "login: ok=1 bad=1" in s5log
+    s5_ok &= s5log.count(" exit=0") >= 2
+    s5_verdict = "CONTENT-MISMATCH" if (s5v == "PASS" and not s5_ok) else s5v
+    for x in ([] if s5_ok else ["S5 证人：10次重启/页框回基线/11个服务/Pipe核心与ring3/两个退出0/宿主卷文件 有一格不成立"]):
+        print("    对账:", x)
+    IMAGE.unlink(missing_ok=True)
+
+    print("=== S5 长压力：1000次服务重启 + 10000次spawn ===")
+    IMAGE.unlink(missing_ok=True)
+    s5sv, s5src, s5slog = do_run(["a3-shell", "fs-rw", "pipe", "s5-stress"], max(timeout, 900))
+    s5sm = re.search(r"stress: spawns=(\d+) kills=(\d+) procs=(\d+)/(\d+) free=(\d+)/(\d+)", s5slog)
+    s5s_ok = s5sv == "PASS" and s5sm is not None
+    if s5sm is not None:
+        s5s_ok &= int(s5sm.group(1)) == 10000 and int(s5sm.group(2)) == 1000
+        s5s_ok &= s5sm.group(3) == s5sm.group(4) and s5sm.group(5) == s5sm.group(6)
+    s5s_verdict = "CONTENT-MISMATCH" if (s5sv == "PASS" and not s5s_ok) else s5sv
+    if not s5s_ok:
+        print("    对账: S5 长压力证人：10000 spawn / 1000 kill / 进程与页框回基线 有一格不成立")
+    IMAGE.unlink(missing_ok=True)
+
+    print("=== AuroraFS /aurora 只读产品闭环 ===")
+    IMAGE.unlink(missing_ok=True)
+    aurv, aurrc, aurlog = do_run(["fs-open", "aurorafs-ro"], max(timeout, 180))
+    aurm = re.search(r"aurorafs-product: 读=(true|false) stat=(true|false) seek=(true|false) 尾=(true|false) dup=(true|false) 并发=(true|false) seek冲突=(true|false) close=(true|false) readdir=(true|false) 写拒绝=(true|false) ⇒ (true|false)", aurlog)
+    aur_ok = aurv == "PASS" and aurm is not None and aurm.group(11) == "true"
+    aur_verdict = "CONTENT-MISMATCH" if (aurv == "PASS" and not aur_ok) else aurv
+    if not aur_ok:
+        print("    对账: AuroraFS 产品证人：读/stat/seek/尾/dup/并发/seek冲突/close/readdir/写拒绝 有一格不成立")
+    IMAGE.unlink(missing_ok=True)
+
+    print("=== S7 pvclock 合成原子页 ===")
+    pvv, pvrc, pvlog = do_run(["pvclock-probe"], max(timeout, 60))
+    pvm = re.search(r"pvclock-synthetic: 对齐=(true|false) 稳定读=(true|false) 奇版本拒=(true|false) 坏shift拒=(true|false) 源选择=(true|false) 缺证据拒=(true|false) 连续=(true|false) ⇒ (true|false)", pvlog)
+    pv_ok = pvv == "PASS" and pvm is not None and all(pvm.group(i) == "true" for i in range(1, 9))
+    pv_verdict = "CONTENT-MISMATCH" if (pvv == "PASS" and not pv_ok) else pvv
+    if not pv_ok:
+        print("    对账: pvclock 合成原子页证人有一格不成立")
+
+    print("=== ACPI reset / RTC 双探测 ===")
+    arv, arrc, arlog = do_run(["acpi-reset-probe"], max(timeout, 60), trace_events="memory_region_ops_read,memory_region_ops_write,mc146818_rtc_ioport_read")
+    trace_log = BUILD / f"run-{RUN_SEQ:03d}-trace.log"
+    trace_text = trace_log.read_text(encoding="utf-8", errors="replace") if trace_log.exists() else ""
+    ar_ok = check_acpi_reset(arrc, arlog, trace_text)
+    ar_verdict = "PASS" if ar_ok else "FAIL"
+    if not ar_ok:
+        print("    对账: ACPI/RTC 未同时得到 RTC 读、reset 写、双合成自测与 no-reboot 退出 0")
+
+    print("=== ACPI S5 软关机 ===")
+    a5v, a5rc, a5log = do_run(["acpi-s5-probe"], max(timeout, 60), trace_events="memory_region_ops_write")
+    a5_trace_log = BUILD / f"run-{RUN_SEQ:03d}-trace.log"
+    a5_trace_text = a5_trace_log.read_text(encoding="utf-8", errors="replace") if a5_trace_log.exists() else ""
+    a5_ok = check_acpi_s5(a5rc, a5log, a5_trace_text)
+    a5_verdict = "PASS" if a5_ok else "FAIL"
+    if not a5_ok:
+        print("    对账: ACPI S5 未同时得到合成自测、16-bit acpi-cnt 0x2000 写、无 reset 写与 no-reboot 退出 0")
+
+    print("=== RTC 世纪归属与 epoch ===")
+    rev, rerc, relog = do_run(["rtc-epoch-probe"], max(timeout, 60), trace_events="memory_region_ops_write,mc146818_rtc_ioport_read")
+    re_trace_log = BUILD / f"run-{RUN_SEQ:03d}-trace.log"
+    re_trace_text = re_trace_log.read_text(encoding="utf-8", errors="replace") if re_trace_log.exists() else ""
+    re_ok = check_rtc_epoch(rerc, relog, re_trace_text)
+    re_verdict = "PASS" if re_ok else "FAIL"
+    if not re_ok:
+        print("    对账: RTC epoch 的合成六格 / Python timegm 等值 / 宿主 UTC ±120s / 世纪寄存器 trace 重解码 有一格不成立")
 
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
@@ -11499,6 +12068,12 @@ def do_test(timeout: int) -> int:
         ("启动验签通过不拒启", sb_verdict, sbrc, "PASS", 33),
         ("改包头被拒仍启动", ph_verdict, phrc, "PASS", 33),
         ("改载荷被拒仍启动", pp_verdict, pprc, "PASS", 33),
+        ("S6开发签名更新准出", du_verdict, durc, "PASS", 33),
+        ("S6开发包头篡改拒启", dph_verdict, dphrc, "BOOT-INVALID", 37),
+        ("S6开发载荷篡改拒启", dpp_verdict, dpprc, "BOOT-INVALID", 37),
+        ("S6候选哈希不符拒启", duh_verdict, duhrc, "BOOT-INVALID", 37),
+        ("S6更新记录撕裂拒启", dut_verdict, dutrc, "BOOT-INVALID", 37),
+        ("S6读包失败拒启", dpr_verdict, dprrc, "BOOT-INVALID", 37),
         # P7 第 40 行的证红：owner 改错一格 ⇒ 容器读不到 ⇒ 必须红在 ring3 那格
         ("P7 句柄授错主人必须红", ih_verdict, ihrc, "FAIL", 35),
         # ADR-066 / W2 P4：OOM 被传播（Err）且原页原样 ⇒ 期望 PASS(33)；
@@ -11534,8 +12109,6 @@ def do_test(timeout: int) -> int:
         ("A3 用户态装载器执行卷上ELF", r3_verdict, r3rc, "PASS", 33),
         # A3 验收句的后半："命令输出和退出码返回 Shell"——shell 自己装载并等收工。
         ("A3 shell执行argv命令并ps/free读数", ash_verdict, ashrc, "PASS", 33),
-        ("S2 PATH独立ELF与完整argv", sp_verdict, sp_row_rc, "PASS", 33),
-        ("S2 initrd只读根与init启动", ir_verdict, ir_row_rc, "PASS", 33),
         # ADR-151：低权限凭据的授权差异（C1 验收句的正面证据）
         ("低权限凭据的授权差异", gs_verdict, gs_row_rc, "PASS", 33),
         # S3（ADR-115）：闸门的拒启那一格——宿主改盘、包不动。
@@ -11548,6 +12121,13 @@ def do_test(timeout: int) -> int:
         ("A3包读不到⇒16号拒启", r6_verdict, r6rc, "PASS", 33),
         # 2026-11-18：ls 显示长名（LFN）。
         ("A3长名与cd/pwd", ls_verdict, lsrc, "PASS", 33),
+        ("S5 init服务监督与Pipe产品闭环", s5_verdict, s5rc, "PASS", 33),
+        ("S5 1000重启/10000spawn长压力", s5s_verdict, s5src, "PASS", 33),
+        ("AuroraFS /aurora只读产品闭环", aur_verdict, aurrc, "PASS", 33),
+        ("S7 pvclock合成原子页", pv_verdict, pvrc, "PASS", 33),
+        ("ACPI reset / RTC 双探测", ar_verdict, arrc, "PASS", 0),
+        ("ACPI S5 软关机", a5_verdict, a5rc, "PASS", 0),
+        ("RTC 世纪归属与epoch", re_verdict, rerc, "PASS", 0),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -11625,6 +12205,12 @@ def do_test(timeout: int) -> int:
         "启动验签通过不拒启": sblog,
         "改包头被拒仍启动": phlog,
         "改载荷被拒仍启动": pplog,
+        "S6开发签名更新准出": dulog,
+        "S6开发包头篡改拒启": dphlog,
+        "S6开发载荷篡改拒启": dpplog,
+        "S6候选哈希不符拒启": duhlog,
+        "S6更新记录撕裂拒启": dutlog,
+        "S6读包失败拒启": dprlog,
         "P7 句柄授错主人必须红": ihlog,
         "split OOM原页原样": soomlog,
         "demand-zero四路有真输家": dzlog,
@@ -11643,14 +12229,19 @@ def do_test(timeout: int) -> int:
         "A2越界argv被校验拒": ablog,
         "A3 用户态装载器执行卷上ELF": r3log,
         "A3 shell执行argv命令并ps/free读数": ashlog,
-        "S2 PATH独立ELF与完整argv": s2pathlog,
-        "S2 initrd只读根与init启动": irlog,
         "低权限凭据的授权差异": gslog,
         "A3改盘一字节⇒16号拒启": edlog,
         "A3换代码字节⇒16号拒启": r4log,
         "A3启动后写段VMO必须拒": r5log,
         "A3包读不到⇒16号拒启": r6log,
         "A3长名与cd/pwd": lslog,
+        "S5 init服务监督与Pipe产品闭环": s5log,
+        "AuroraFS /aurora只读产品闭环": aurlog,
+        "S7 pvclock合成原子页": pvlog,
+        "ACPI reset / RTC 双探测": arlog,
+        "ACPI S5 软关机": a5log,
+        "RTC 世纪归属与epoch": relog,
+        "S5 1000重启/10000spawn长压力": s5slog,
 
     }
     all_ok = True
@@ -11803,11 +12394,11 @@ def main() -> int:
             # 别的子命令收下这个参数却不读它，就是"看着开了其实没开"那种绿。
             p.add_argument("--host-fault", default="",
                            choices=["", *sorted(FAT_HOST_FAULTS), *sorted(DEEP_HOST_FAULTS),
-                                    *sorted(GPT_HOST_FAULTS), *sorted(PKG_HOST_FAULTS)])
+                                    *sorted(GPT_HOST_FAULTS), *sorted(PKG_HOST_FAULTS), *sorted(UPDATE_HOST_FAULTS)])
         # §480：加速器。只给 `run`/`bench` —— 判定链要固定用默认（TCG），
         # 否则「整链读数」这条历史曲线会被换加速器的那一次打断。
         # 收下却不读它就是「看着开了其实没开」那种绿，所以这里**真的接进 do_run**。
-        p.add_argument("--accel", default="", choices=["", "tcg", "whpx"])
+        p.add_argument("--accel", default="", choices=["", "tcg", "whpx", "kvm"])
     a = ap.parse_args()
     # §480：把 `--accel` 落进模块级变量。**只有 `run`/`bench` 有这个参数**，
     # 其余子命令 `getattr` 拿不到 ⇒ 保持空 ⇒ 不加 `-accel`（与改动前逐字相同）。

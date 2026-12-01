@@ -54,6 +54,7 @@ pub const DIRENT_VERSION: u8 = 1;
 pub const DIRENT_KIND_FILE: u8 = 1;
 pub const DIRENT_KIND_DIR: u8 = 2;
 pub const DIRENT_FLAG_LONG_TRUNCATED: u8 = 1;
+pub const AURORA_BACKEND_FLAG: u8 = 0x80;
 
 static DISK: AhciDisk = AhciDisk { port: PORT };
 
@@ -63,6 +64,10 @@ static DISK: AhciDisk = AhciDisk { port: PORT };
 pub enum Opened {
     File { port: u8, cursor: vfs_ro::ReadCursor, stat: Entry },
     Dir { port: u8, state: DirState, stat: Entry },
+    #[cfg(feature = "aurorafs-ro")]
+    AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
+    #[cfg(feature = "aurorafs-ro")]
+    AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry },
 }
 
 /// 产品句柄路径的三层打开结果；旧 `Opened` 保留给 exec 与既有测试。
@@ -70,6 +75,17 @@ pub enum Opened {
 pub enum OpenedNode {
     File { port: u8, cursor: vfs_ro::ReadCursor, stat: Entry, node: VfsNode },
     Dir { port: u8, state: DirState, stat: Entry, node: VfsNode },
+    #[cfg(feature = "aurorafs-ro")]
+    AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
+    #[cfg(feature = "aurorafs-ro")]
+    AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountBackend {
+    Fat,
+    #[cfg(feature = "aurorafs-ro")]
+    Aurora,
 }
 
 /// 一个挂载点：`prefix` 是命名空间里的前缀，`writable` 决定写意图能不能在这儿过。
@@ -78,17 +94,30 @@ pub struct MountEntry {
     pub prefix: &'static str,
     pub port: u8,
     pub writable: bool,
+    pub backend: MountBackend,
 }
 
 /// 静态挂载表（ADR-114）：最长前缀先匹配。`/` 是只读根（口 5）；
 /// `/w` 是可写卷（口 4），只在 `fs-rw` 档存在。
-#[cfg(feature = "fs-rw")]
+#[cfg(all(feature = "fs-rw", feature = "aurorafs-ro"))]
 pub const MOUNTS: &[MountEntry] = &[
-    MountEntry { prefix: "/w", port: crate::filesystem::fs_rw::PORT, writable: true },
-    MountEntry { prefix: "/", port: PORT, writable: false },
+    MountEntry { prefix: "/w", port: crate::filesystem::fs_rw::PORT, writable: true, backend: MountBackend::Fat },
+    #[cfg(feature = "aurorafs-ro")]
+    MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: false, backend: MountBackend::Aurora },
+    MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
-#[cfg(not(feature = "fs-rw"))]
-pub const MOUNTS: &[MountEntry] = &[MountEntry { prefix: "/", port: PORT, writable: false }];
+#[cfg(all(feature = "aurorafs-ro", not(feature = "fs-rw")))]
+pub const MOUNTS: &[MountEntry] = &[
+    MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: false, backend: MountBackend::Aurora },
+    MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
+];
+#[cfg(all(feature = "fs-rw", not(feature = "aurorafs-ro")))]
+pub const MOUNTS: &[MountEntry] = &[
+    MountEntry { prefix: "/w", port: crate::filesystem::fs_rw::PORT, writable: true, backend: MountBackend::Fat },
+    MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
+];
+#[cfg(not(any(feature = "aurorafs-ro", feature = "fs-rw")))]
+pub const MOUNTS: &[MountEntry] = &[MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat }];
 
 /// 把绝对路径解析成（挂载点，去掉前缀后的路径）。不跨根拼接：一个路径只落一个根。
 fn resolve(path: &str) -> Result<(&'static MountEntry, &str), VfsError> {
@@ -154,6 +183,17 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
     }
     // `/` 是运行期根（`set_port` 换的就是它）；其余表项用自己登记的口号。
     let port = if m.prefix == "/" { self::port() } else { m.port };
+    #[cfg(feature = "aurorafs-ro")]
+    if m.backend == MountBackend::Aurora {
+        let disk = AhciDisk { port: m.port };
+        return match crate::filesystem::aurorafs::open(&disk, m.port, sub) {
+            Ok(crate::filesystem::aurorafs::AuroraOpened::File { cursor, stat }) =>
+                Ok(Opened::AuroraFile { port: m.port, cursor, stat }),
+            Ok(crate::filesystem::aurorafs::AuroraOpened::Dir { state, stat }) =>
+                Ok(Opened::AuroraDir { port: m.port, state, stat }),
+            Err(error) => Err(error),
+        };
+    }
     open_on(port, sub, flags)
 }
 
@@ -173,6 +213,17 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
         return Err(NodeError::Vfs(VfsError::BadFlags));
     }
     let port = if m.prefix == "/" { self::port() } else { m.port };
+    #[cfg(feature = "aurorafs-ro")]
+    if m.backend == MountBackend::Aurora {
+        let disk = AhciDisk { port: m.port };
+        return match crate::filesystem::aurorafs::open(&disk, m.port, sub) {
+            Ok(crate::filesystem::aurorafs::AuroraOpened::File { cursor, stat }) =>
+                Ok(OpenedNode::AuroraFile { port: m.port, cursor, stat }),
+            Ok(crate::filesystem::aurorafs::AuroraOpened::Dir { state, stat }) =>
+                Ok(OpenedNode::AuroraDir { port: m.port, state, stat }),
+            Err(error) => Err(NodeError::Vfs(error)),
+        };
+    }
     let disk = AhciDisk { port };
     let fs = ReadOnlyFs::mount_cached(&disk).map_err(NodeError::Vfs)?;
     let (node, stat) = vfs_ro::open_node_entry(&disk, &fs.bpb(), sub, !m.writable)?;
@@ -251,6 +302,48 @@ pub fn dirent_record(e: &Entry) -> [u8; 512] {
     let l = e.long_len();
     b[64..64 + l].copy_from_slice(&e.long_name().unwrap_or(b"")[..l]);
     b
+}
+
+#[cfg(feature = "aurorafs-ro")]
+pub fn aurora_stat_record(entry: &crate::filesystem::aurorafs::AuroraEntry) -> [u8; 48] {
+    let mut record = [0u8; 48];
+    put_u32(&mut record, 0, STAT_MAGIC);
+    put_u16(&mut record, 4, STAT_RECORD_LEN);
+    record[6] = STAT_VERSION;
+    record[7] = if entry.path() == Ok("/") {
+        STAT_KIND_ROOT
+    } else if entry.is_dir {
+        STAT_KIND_DIR
+    } else {
+        STAT_KIND_FILE
+    };
+    put_u32(&mut record, 8, entry.size);
+    record[12] = AURORA_BACKEND_FLAG | if entry.is_dir { 0x10 } else { 0 };
+    record[13] = entry.path_len as u8;
+    record[43] = AURORA_BACKEND_FLAG;
+    record
+}
+
+#[cfg(feature = "aurorafs-ro")]
+pub fn aurora_dirent_record(entry: &crate::filesystem::aurorafs::AuroraEntry) -> [u8; 512] {
+    let mut record = [0u8; 512];
+    put_u32(&mut record, 0, DIRENT_MAGIC);
+    put_u16(&mut record, 4, DIRENT_RECORD_LEN);
+    record[6] = DIRENT_VERSION;
+    record[7] = if entry.is_dir { DIRENT_KIND_DIR } else { DIRENT_KIND_FILE };
+    let name = entry.basename();
+    let short_len = name.len().min(12);
+    let long_len = if name.len() > short_len { name.len() } else { 0 };
+    record[8] = short_len as u8;
+    put_u16(&mut record, 10, long_len as u16);
+    record[12] = AURORA_BACKEND_FLAG | if entry.is_dir { 0x10 } else { 0 };
+    record[13] = AURORA_BACKEND_FLAG;
+    put_u32(&mut record, 16, entry.size);
+    record[48..48 + short_len].copy_from_slice(&name[..short_len]);
+    if long_len != 0 {
+        record[64..64 + long_len].copy_from_slice(&name[..long_len]);
+    }
+    record
 }
 
 fn put_u16(b: &mut [u8], off: usize, v: u16) {

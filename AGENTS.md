@@ -6,7 +6,7 @@ Limine 引导，主要在 QEMU（q35 / ich9-ahci / OVMF）中验证。
 
 ## 权威资料与优先级
 
-`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **258**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
+`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **307**，含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
 `BACKLOG.md`（逐轮实测与欠账的唯一来源）；`docs/architecture/crates.toml`、`module-interfaces.toml`、`module-dependencies.md` 与 `lock-order.md`；
 `docs/security/unsafe-whitelist.toml`。
 
@@ -24,14 +24,14 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 `build` / `image` / `run` / `test` / `bench` / `check` / `ktests` / `release`。
 不要凭印象编命令或参数；不确定就跑 `--help`。
 
-- `check`：**22 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
+- `check`：**25 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
   fat32-ports、net-pattern、sha-primitives、sig-anchor、pkg-manifest、sbom、matrix-wiring、verdict、**syscall-abi-arms**、
-  **capacity-baseline**、**ktest-anchors**、**doc-numbers**、nofloat）。
+  **capacity-baseline**、**ktest-anchors**、**doc-numbers**、**aurorafs-format**、**perf-compare**、**sbom-formats**、nofloat）。
   `check-syscall-abi-arms` 是 2026-11-21 加的，**三条判据**：①用户态 `syscall_abi(SYS_X)` 的每个名字，内核分派表里必须有同名臂；
   ②53/54 不许挂原始以太网帧的 handler（两族语义不合并）；③（ADR-176）内核**声明**的每个 `pub const SYS_X` 也必须有臂，
   豁免仅 `SYS_RESERVED_FIRST/LAST`（哨兵）与 `SYS_NOT_A_NUMBER`（99，专供「未知号回 -1」的负样本）。
   判据 3 只对账「有没有臂」，不证臂里干的对不对 —— `=> E_NOSYS` 的空壳照样绿，那是设计意图。
-- `test`：**判定表 106 行**，每行各拿自己那一跑的串口日志与退出码。
+- `test`：**判定表 119 行**，每行各拿自己那一跑的串口日志与退出码。
   判定值契约：PASS=33、FAIL=35、BOOT-INVALID=37、EXCEPTION=39、HANG=-1，
   另有量具级的 CONTENT-MISMATCH / SEQ-BROKEN。
 - `bench`：四把尺子（P1 切换 / P2 MMIO 与 DMA / P3 故障恢复 / P4 串口量对照），
@@ -90,6 +90,24 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 
 S1 工程化门禁已收口：宿主测试 332、Miri 327、六目标各 600 秒 fuzz、`check 22/22`；完整矩阵同 ELF 清除后 106/106。以下为各里程碑的已验证快照。
 
+**2026-11-29 S5 收口**：内核 Pipe/dup2/fcntl、init 服务监督、真实 shell 管道、musl/C hello、BusyBox 六 applet、Argon2id 登录与 1000 重启/10000 spawn 长压力已交付；`check 22/22`、宿主 332/332、S5 产品同 ELF 5/5、长压力 PASS，最终整链同 ELF 清除后 **108/108 符合**。判定表 108 行；Miri/fuzz 本机重跑与真机仍未验证。`MAX_OWNED=24`；首轮矩阵的挂盘判据、init 重启确认与 `t_user_roundtrip` 开中断窗口问题已修，唯一高 LBA `IssueStuck(0)` 同 ELF 单跑 PASS，记“不归因”。
+
+**2026-11-29 S6 首片**：ADR-280 与 `host-aurorafs` 格式层已落地，CRC32C 双 superblock/root snapshot 选择、4096 位翻转/撕裂/冲突负样本、Python 第二仪器均通过；`Store/read_latest/publish_root` 协调器固定“写非活动槽后 flush”，`Block::flush`、AHCI `FLUSH CACHE EXT` 与内核 `BlockStore` 已接通，正向 `run-387/390` PASS，超时/跳过 flush 变异 `run-388/391` 红。ADR-281 A/B 更新状态机、防回滚下限与 256 字节 CRC32C 持久化记录已落地；ADR-282 双缓冲 COW 分配器与 O(1) 快照指针已落地；ADR-286 固定 128 字节 `AURORAAL` 记录；ADR-287 再把记录封成 512 字节扇区并接入 `BlockStore`，按 root/record 同槽同代配对恢复，强制 record→flush→root→flush，`run-401` 96/96 PASS、`run-402` 负样本精确红。ADR-288 增单扇区数据事务，固定数据→flush→record→flush→root→flush，并拒绝数据区覆盖元数据，`run-406` 96/96 PASS、`run-407` 负样本精确红。ADR-289 增 `AURORAD\0` 多扇区数据头、payload 长度/CRC32C/零填充校验与读取原语；`host-aurorafs` **90/90**、六包宿主 **432/432**、`check 25/25`；QEMU `run-421` 96/96 PASS、`run-422` 负样本精确红。ADR-292 增同步 scrub，可从好副本修复坏 payload 或坏副本头，主头坏/双 payload 坏时拒绝猜测；ADR-293 增固定容量快照保留表与引用计数，跨四代事务恢复最早快照；ADR-294 增 512 字节 `AURORAB\0` B+ 树节点、15 键阶数、COW 叶/内部/根分裂与 lookup/update，300 key 宿主用例与 16 key 内核用例均通过；ADR-295 增 1000 次更新中断模型、100k 断电边界模型与不配对控制负样本；ADR-296 增 `AURORAN\0` 根清单、`AURORAI\0` inode、路径归一化/FNV hash、`BTreeReader` 只读打开与有界 lookup/scan。ADR-297 已接 `/aurora` 只读产品挂载、Aurora 句柄/共享游标、流式 payload CRC、Stat/Dirent 后端标志与写拒绝；Rust mkfs 生成双代可回退镜像，Python 独立校验同字节，产品探针 `run-634` PASS，root 漂移/payload 损坏/开放写/长名布局/游标失败原子性/精确路径/分配器位图/矩阵正则组号等变异均证红。ADR-298 将 AuroraFS 改为 optional 特性，修复 `abd5731` 起无关 `block-notify` 档的 trampoline 布局回归；隔离后 `run-633` PASS。判定表 109 行，最终源码矩阵 **109/109 全部符合、零偏差**（Aurora `run-890` 177/177），Miri 425/425 与六目标各 600 秒 fuzz 已通过。尚未实现 Aurora 可写、页缓存、并发挂载、自动 scrub、快照持久化/快照树、坏块重映射、后台线程、真实验签/健康探针或生产拒启，真实掉电与真实更新中断未验证。
+
+**2026-11-30 S7 pvclock**：ADR-283 勘误已落地，固定点换算补 `>>32`、shift 限定 `-63..=63`、宽溢出显式拒绝，`host-pvclock` 普通/Miri 均 **10/10**；CPUID 按 bit0/bit3/bit24 分类，bit1 不报时钟。ADR-299 合成原子页 `run-898` 96/96；ADR-300 的 `kvm-pvclock-probe` 在本机 WSL 真实 KVM 四核实现 **注册=4 读回=4 错误=0**，双轮快照 **样本=8 每核单调=true stable=true 跨核=true**；对齐、跨核比较与 TCG 拒绝均证红。时钟源切换、迁移/挂起与三云仍未验证。
+
+**2026-11-30 S7 ACPI reset 首片**：ADR-301 增 FADT reset register 固定字段纯解析与 `acpi-reset-probe`，只接受 8-bit SystemIO 字节访问；reset 类型/字段/解析/自测全部特性隔离。最初默认档链接导致 A3 同 ELF 连续两次 HANG，隔离后 `run-1505` 186/186、默认 `run-1506` 95/95。探测 `run-1507/1509` 自测六格全真，QEMU 读到 `port=0xcf9 value=0x0f`、trace 记录 `lpc-reset-control` 写并退出 0；宽度变异 `run-1508` 精确红。判定表 111 行，最终矩阵同 ELF 清除后 **111/111 符合**（reset `run-1626` 三仪器通过，唯一高 LBA 偏差 `run-1627` 104/104）；`_S5`/AML、RTC、Firecracker 与三云仍未实现/未验证。
+
+**2026-11-29 S8 首片**：ADR-284 的 5% 性能回归比较器已落地，Decimal 阈值、高低方向、恰好 5% 通过、缺失/非有限/零基线失败关闭，8 个 Python 测试通过；新增 `check-perf-compare`，`check 24/24`。尚未接真实指标生产者、历史基线、三云 72 小时或 200 次整链证据。
+
+**2026-11-29 S9 首片**：ADR-285 的 SBOM→SPDX 2.3/CycloneDX 1.6 确定性转换器与 5 个测试通过，新增 `check-sbom-formats`，`check 25/25`；标准 SBOM 产物已生成并纳入逐字节新鲜度门禁（空格变异证红）。`SECURITY.md`、发布清单与 LTS 政策已作为明确标注的草案落库。私密报告渠道、审计供应商/预算、生产钥匙、三云 72 小时、200 次整链与 v1.0 发布仍未配置/未验证。
+
+**2026-11-30 S7 RTC 首片**：ADR-302 增 `acpi-reset-probe` 内的 RTC/CMOS 只读探测，覆盖 UIP 有界等待、Status B 的 BCD/二进制与 12/24 小时、双读跨秒与日期校验；不新增 syscall/date，RTC WallTime 不与 TSC Monotonic 互换。独立阶段 `run-1674` 读出 `26-11-30 08:45:19` 并走时；并入 reset 特性后同一行验证 RTC 读与 reset 写。首版任意 0x71 trace 会被 OVMF 提前命中，已强化为 bit7 NMI 屏蔽索引、四次完整时间序列与两个秒值；CMOS 访问期间屏蔽 NMI，探针随后复位，`time` 不反向依赖 integration。组合探针 `run-1898` PASS，两档构建、`check 25/25`、两档 ktests 通过。首轮矩阵 110/111，唯一 virtio 偏差同 ELF `run-2017` 清除，记“不归因”；该行漏看 QEMU rc 的量具错误已修正并证红。第二轮 108/111 的 notify HANG、连带性能红格与 S5 标定失败分别由同 ELF `run-2135/2136` 清除，均记“不归因”；按单次 HANG 纪律重跑第三轮 110/111，唯一既有 FS-03 `t_sdkdemo` 偏差由同 ELF `run-2254` 清除，最终 **111/111 符合**，RTC/reset 行 `run-2253` 双仪器通过并退出 0；世纪/时区/epoch、RTC 写回、Firecracker 与三云仍未实现/未验证。
+
+**2026-11-30 S6 签名更新启动片**：ADR-011/303 在已有默认关闭的 `aurorafs` 隔离边界内增开发签名更新闸门：在 264_200 扇区读 `AURORAUP`，只接受 Staged 候选且摘要绑定同跑已验签 payload；包读取/验签/记录/策略失败均 BOOT-INVALID，默认 detect-only 不变。初版新增独立 Cargo 特性使 `ahci-scratch` 同 ELF `839d06ec…` 连续两次 `t_ahci_recovery` 失败；复用 `aurorafs` 边界后 `run-2391` PASS，有效 `run-2394/2403` PASS，五类拒启 `run-2395…2399` 全红，三类内核变异 `run-2400…2402` 证伪后还原复绿。判定表 117 行；WSL nightly Miri 92/92，最终矩阵 **117/117 全部符合、零偏差**。生产钥匙、认证槽位、真实 A/B 切换与真实断电/更新中断仍未验证。
+
+**2026-12-01 S7 时钟源切换与 AHCI 二义读回收口**：ADR-304 在既有 `kvm-pvclock-probe` 边界内完成十项证据选择、连续基线切换和失败关闭回退；`host-pvclock` **13/13**、六包 **437/437**、Miri **13/13**。真实 WSL KVM `run-3459/3460` 四核注册、稳定读回、跨核一致与 clocksource 判定全真；忽略 clocksource2、跨核一致性和 CPU 读回三种变异 `run-3461/3462/3463` 均拒绝切换。ADR-305 修复 `PxCI=0` 同时表示未发射/已完成的二义性，用 D2H+PRDBC 哨兵区分，`ahci-scratch` 同 ELF `7aea9510…` `run-2848/2849` 连续 PASS。默认/探测两档构建与 `check 25/25`；最终 117 行链 `build/s7-clocksource-matrix.log` 为 116 直接符合，边沿与资源泄漏两行分别由同 ELF `run-3835` PASS、`run-3587` 预期 FAIL 清除，记“不归因”，清除后 **117/117 符合**。迁移/挂起、Firecracker、三云和真机仍未验证。
+
 **这一节只写实测过的。** 2026-11-21 的旧快照保留在 BACKLOG；不要再把旧容量或旧缺口当现状。
 
 已交付（每条都有判定行或 ktest 撑着）：ring3 闭环与真 ELF 装载（M4）、SYSCALL/SYSRET
@@ -102,6 +120,7 @@ IPv6/TCP、xHCI 真设备探针与命令环切片、帧缓冲文本与窗口系�
 块请求队列/超时/取消/按盘延迟完成/上下文回调、产品页缓存、VFS i_op/f_op（ADR-258）、
 AsyncBlock 真异步核心与 AHCI/virtio-blk/NVMe 单槽适配、独立 ring3 完成通知 broker（ADR-259）。
 验签已接启动路径，但当前仍是**只检测不拒启**。
+S7d 另加两个终态探测档（默认关闭、互斥）：`acpi-reset-probe` 走 FADT 偏移 116 的 8-bit reset register（ADR-301），`acpi-s5-probe` 走偏移 172 的 16-bit `X_PM1a_CNT_BLK` GAS 写 `0x2000` 软关机（ADR-306），再加 RTC 世纪归属与 epoch 的 `rtc-epoch-probe`（ADR-307，隐含 `acpi-reset-probe` 的终态复位）；判定表因此是 **119 行**，两行各以自己的串口锚点 + QEMU trace 区域名 + 退出码 0 为判据（`acpi-cnt` 与 `lpc-reset-control` 互不冒充）。
 
 仍然开着的四个里程碑缺口（2026-11-26 复核）：
 1. **capability 的产品语义**——产品路径已接通，`dup` 共享游标，块设备失败统一 `-7=EIO`。
@@ -127,8 +146,8 @@ A3 同一 ELF `cff867b864f2…` **99/100 PASS**，唯一 `t_ap_released_and_tick
 `docs/architecture/capacity-baseline.toml`，不要从旧快照抄数字。
 
 **2026-11-22 更正（ADR-178）**：旧快照里的 `MAX_ADDR_SPACES = 8`、`MAX_CPUS = 8`、
-`MAX_OWNED = 16`、驱动句柄 8+8 等数字都曾是**按开发机拍的**，不是硬件参考。当前源码里仍出现的
-`MAX_OWNED=16` 等常量也只按容量基线表解释，不要从历史注释抄容量结论。
+`MAX_OWNED = 24`、驱动句柄 8+8 等数字都曾是**按开发机拍的**，不是硬件参考。当前源码里仍出现的
+`MAX_OWNED=24` 等常量也只按容量基线表解释，不要从历史注释抄容量结论。
 
 容量基线的唯一来源是 `docs/architecture/capacity-baseline.toml`：每个值都带 Linux 主线源码
 出处，取舍的标 `is_tradeoff` 并写理由。门禁 `check-capacity-baseline`（第 19 道）双向对账——

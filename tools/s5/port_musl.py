@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+"""Create the build-local musl 1.2.5 Aurora int 0x80 port and patch ledger.
+
+The pristine source tree is never edited. Every changed file is emitted as a
+unified patch and recorded with before/after SHA-256 hashes.
+"""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tarfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+ARCHIVE = ROOT / "musl-1.2.5.tar.gz"
+ARCHIVE_SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
+PRISTINE = ROOT / "src" / "musl-1.2.5"
+PORT = ROOT / "src" / "musl-1.2.5-aurora"
+PATCHES = ROOT / "patches"
+LEDGER = ROOT / "reports" / "musl-patch-ledger.json"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def replace_once(text: str, old: str, new: str, label: str) -> str:
+    count = text.count(old)
+    if count != 1:
+        raise RuntimeError(f"{label}: expected one match, found {count}")
+    return text.replace(old, new, 1)
+
+
+def port_syscall_arch(text: str) -> str:
+    tags = {
+        "READ": 0x2001,
+        "WRITE": 0x2002,
+        "CLOSE": 0x2003,
+        "OPEN": 0x2004,
+        "LSEEK": 0x2005,
+        "FSTAT": 0x2006,
+        "MMAP": 0x2007,
+        "MUNMAP": 0x2008,
+        "MPROTECT": 0x2009,
+        "EXIT": 0x200A,
+        "EXIT_GROUP": 0x200B,
+        "CLOCK_GETTIME": 0x200C,
+        "FD_LOOKUP": 0x200D,
+        "FD_INSTALL": 0x200E,
+        "HANDLE_CLOSE": 0x200F,
+    }
+    lines = [
+        "/* Aurora build-local port: Linux-facing musl syscall tags are translated",
+        " * to Aurora's int 0x80 ABI. Unknown tags return -ENOSYS without entering",
+        " * the kernel. Aurora preserves rdi/rsi/rdx/r10/r8/r9 across int 0x80. */",
+        "#define __SYSCALL_LL_E(x) (x)",
+        "#define __SYSCALL_LL_O(x) (x)",
+        "",
+    ]
+    for name, value in tags.items():
+        lines.append(f"#define AURORA_TAG_{name} 0x{value:x}")
+    lines += [
+        "",
+        "static __inline long __aurora_syscall_number(long n)",
+        "{",
+        "\tswitch (n) {",
+        "\tcase AURORA_TAG_READ: return 76;",
+        "\tcase AURORA_TAG_WRITE: return 77;",
+        "\tcase AURORA_TAG_CLOSE: return 74;",
+        "\tcase AURORA_TAG_OPEN: return 22;",
+        "\tcase AURORA_TAG_LSEEK: return 24;",
+        "\tcase AURORA_TAG_FSTAT: return 25;",
+        "\tcase AURORA_TAG_MMAP: return 64;",
+        "\tcase AURORA_TAG_MUNMAP: return 65;",
+        "\tcase AURORA_TAG_MPROTECT: return 66;",
+        "\tcase AURORA_TAG_EXIT:",
+        "\tcase AURORA_TAG_EXIT_GROUP: return 3;",
+        "\tcase AURORA_TAG_CLOCK_GETTIME: return 32;",
+        "\tcase AURORA_TAG_FD_LOOKUP: return 73;",
+        "\tcase AURORA_TAG_FD_INSTALL: return 72;",
+        "\tcase AURORA_TAG_HANDLE_CLOSE: return 8;",
+        "\tdefault: return -38;",
+        "\t}",
+        "}",
+        "",
+    ]
+    for arity in range(7):
+        lines.append(f"static __inline long __syscall{arity}(long n{''.join(f', long a{i}' for i in range(1, arity + 1))})")
+        lines.append("{")
+        lines.append("\tlong nr = __aurora_syscall_number(n);")
+        lines.append("\tunsigned long ret;")
+        lines.append("\tif (nr < 0) return nr;")
+        inputs = ['"a"(nr)']
+        for i in range(1, arity + 1):
+            reg = {1: "D", 2: "S", 3: "d", 4: "r10", 5: "r8", 6: "r9"}[i]
+            if i <= 3:
+                inputs.append(f'"{reg}"(a{i})')
+            else:
+                lines.append(f'\tregister long r{reg} __asm__("{reg}") = a{i};')
+                inputs.append(f'"r"(r{reg})')
+        lines.append(f'\t__asm__ __volatile__("int $0x80" : "=a"(ret) : {", ".join(inputs)} : "memory");')
+        lines.append("\treturn ret;")
+        lines.append("}")
+        lines.append("")
+    lines += [
+        "/* No Linux VDSO is present in the Aurora static image. */",
+        "#define IPC_64 0",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def port_syscall_header(text: str) -> str:
+    mapping = {
+        "read": "AURORA_TAG_READ",
+        "write": "AURORA_TAG_WRITE",
+        "close": "AURORA_TAG_CLOSE",
+        "open": "AURORA_TAG_OPEN",
+        "lseek": "AURORA_TAG_LSEEK",
+        "fstat": "AURORA_TAG_FSTAT",
+        "mmap": "AURORA_TAG_MMAP",
+        "munmap": "AURORA_TAG_MUNMAP",
+        "mprotect": "AURORA_TAG_MPROTECT",
+        "exit": "AURORA_TAG_EXIT",
+        "exit_group": "AURORA_TAG_EXIT_GROUP",
+        "clock_gettime": "AURORA_TAG_CLOCK_GETTIME",
+    }
+    for name, tag in mapping.items():
+        pattern = rf"(?m)^#define __NR_{name}\s+\d+\s*$"
+        text, count = re.subn(pattern, f"#define __NR_{name}\t\t\t{tag}", text)
+        if count != 1:
+            raise RuntimeError(f"syscall header: {name} count={count}")
+    text += (
+        "\n/* Aurora-only fd/handle operations use private tags to avoid colliding\n"
+        " * with unsupported Linux syscall numbers. */\n"
+        "#define __NR_fd_lookup AURORA_TAG_FD_LOOKUP\n"
+        "#define __NR_fd_install AURORA_TAG_FD_INSTALL\n"
+        "#define __NR_handle_close AURORA_TAG_HANDLE_CLOSE\n"
+    )
+    return text
+
+
+def port_crt_arch(text: str) -> str:
+    return '''__asm__(
+".text \\n"
+".global " START " \\n"
+START ": \\n"
+"\txor %rbp,%rbp \\n"
+"\tandq $-16,%rsp \\n"
+"\tcall __aurora_start \\n"
+"\tud2 \\n"
+);
+'''
+
+
+def port_crt1(text: str) -> str:
+    text = text.replace('#include <features.h>\n', '#include <features.h>\n#include <stdint.h>\n#include <sys/auxv.h>\n', 1)
+    marker = 'int main();\n'
+    addition = '''/* Aurora passes StartupInfo in RDI. Reconstruct the Linux initial stack from
+ * its validated argv area; no environment, ASLR or entropy is invented. */
+static const char __aurora_argv0[] __attribute__((used)) = "aurora";
+void _start_c(long *) __attribute__((noinline, used));
+
+void __aurora_start(uintptr_t si)
+{
+    const unsigned char *base = (const unsigned char *)si;
+    uint32_t off = *(const uint32_t *)(base + 12);
+    uint32_t len = *(const uint32_t *)(base + 16);
+    const char *args = (const char *)(base + off);
+    size_t n = 0;
+    int have_args = 0;
+    if (off && len && base[off + len - 1] == 0) {
+        size_t i = 0;
+        while (i < len) {
+            if (args[i++] == 0) n++;
+        }
+        have_args = n != 0;
+    }
+    if (!n) n = 1;
+    uintptr_t *p = __builtin_alloca((n + 6) * sizeof(*p));
+    p[0] = n;
+    if (!have_args) {
+        p[1] = (uintptr_t)__aurora_argv0;
+    } else {
+        size_t at = 0;
+        for (size_t i = 0; i < n; i++) {
+            p[1 + i] = (uintptr_t)(args + at);
+            while (at < len && args[at]) at++;
+            at++;
+        }
+    }
+    p[n + 1] = 0;
+    p[n + 2] = AT_PAGESZ;
+    p[n + 3] = 4096;
+    p[n + 4] = AT_NULL;
+    p[n + 5] = 0;
+    _start_c((long *)p);
+}
+
+'''
+    text = replace_once(text, marker, addition + marker, "crt StartupInfo argv reconstruction")
+    old = '''void _start_c(long *p)
+{
+\tint argc = p[0];
+\tchar **argv = (void *)(p+1);
+\t__libc_start_main(main, argc, argv, _init, _fini, 0);
+}
+'''
+    new = '''void __attribute__((noinline, used)) _start_c(long *p)
+{
+\tint argc = p[0];
+\tchar **argv = (void *)(p+1);
+\t__libc_start_main(main, argc, argv, _init, _fini, 0);
+\t__builtin_unreachable();
+}
+'''
+    return replace_once(text, old, new, "crt start tail")
+
+
+def port_pthread_arch(text: str) -> str:
+    return '''/* Aurora has no arch_prctl(SET_FS). This port is deliberately single-process:
+ * musl's internal pthread pointer lives in ordinary static storage. */
+extern uintptr_t __aurora_main_tp;
+
+static inline uintptr_t __get_tp()
+{
+    return __aurora_main_tp;
+}
+
+#define MC_PC gregs[REG_RIP]
+'''
+
+
+def port_init_tls(text: str) -> str:
+    text = replace_once(text, 'volatile int __thread_list_lock;\n', 'volatile int __thread_list_lock;\nuintptr_t __aurora_main_tp;\n', "main TLS pointer")
+    pattern = r"int __init_tp\(void \*p\)\n\{.*?\n\}\n\nstatic struct builtin_tls"
+    new = '''int __init_tp(void *p)
+{
+    pthread_t td = p;
+    td->self = td;
+    /* No SET_FS and no thread-ID syscall exist in Aurora. Keep musl's internal
+     * self pointer in static storage and explicitly disable thread support. */
+    __aurora_main_tp = (uintptr_t)p;
+    libc.can_do_threads = 0;
+    td->detach_state = DT_JOINABLE;
+    td->tid = 0;
+    td->locale = &libc.global_locale;
+    td->robust_list.head = &td->robust_list.head;
+    td->sysinfo = __sysinfo;
+    td->next = td->prev = td;
+    return 0;
+}
+
+static struct builtin_tls'''
+    text, count = re.subn(pattern, new, text, count=1, flags=re.S)
+    if count != 1:
+        raise RuntimeError(f"single-process TLS init: count={count}")
+    return text
+
+
+def port_internal_syscall(text: str) -> str:
+    text = replace_once(text, '#include <errno.h>\n', '#include <errno.h>\n#include <sys/types.h>\n', "mode_t declaration include")
+    text, count = re.subn(
+        r"#ifdef SYS_open\n#define __sys_open2.*?#endif\n",
+        "#define __sys_open2(x,pn,fl) __aurora_open(pn,fl,0)\n"
+        "#define __sys_open3(x,pn,fl,mo) __aurora_open(pn,fl,mo)\n"
+        "#define __sys_open_cp2(x,pn,fl) __aurora_open(pn,fl,0)\n"
+        "#define __sys_open_cp3(x,pn,fl,mo) __aurora_open(pn,fl,mo)\n",
+        text, count=1, flags=re.S,
+    )
+    if count != 1:
+        raise RuntimeError("internal syscall open macro block not found")
+    marker = 'hidden void *__vdsosym(const char *, const char *);\n'
+    addition = '''hidden int __aurora_open(const char *, int, mode_t);
+'''
+    return replace_once(text, marker, addition + marker, "Aurora open helper declaration")
+
+
+def port_open(text: str) -> str:
+    return '''#include <fcntl.h>
+#include <stdarg.h>
+#include <string.h>
+#include "syscall.h"
+
+hidden int __aurora_open(const char *filename, int flags, mode_t mode)
+{
+    (void)mode;
+    int access = flags & O_ACCMODE;
+    if (access != O_RDONLY && access != O_WRONLY)
+        return __syscall_ret(-ENOSYS);
+    if (flags & ~(O_ACCMODE | O_LARGEFILE))
+        return __syscall_ret(-ENOSYS);
+
+    size_t len = strlen(filename);
+    if (!len || len > 4096)
+        return __syscall_ret(len ? -ENAMETOOLONG : -EINVAL);
+
+    /* Aurora open(path,len,flags) returns a capability handle, not an fd. */
+    long handle = __syscall3(SYS_open, filename, len, access == O_WRONLY ? 1 : 0);
+    if (handle < 0) return __syscall_ret(handle);
+    long fd = __syscall1(AURORA_TAG_FD_INSTALL, handle);
+    if (fd < 0) {
+        __syscall1(AURORA_TAG_HANDLE_CLOSE, handle);
+        return __syscall_ret(fd);
+    }
+    return (int)fd;
+}
+
+int open(const char *filename, int flags, ...)
+{
+    mode_t mode = 0;
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    return __aurora_open(filename, flags, mode);
+}
+'''
+
+
+def port_openat(text: str) -> str:
+    return '''#include <fcntl.h>
+#include <stdarg.h>
+#include <errno.h>
+#include "syscall.h"
+
+int openat(int fd, const char *filename, int flags, ...)
+{
+    mode_t mode = 0;
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (fd != AT_FDCWD) return __syscall_ret(-ENOSYS);
+    return __aurora_open(filename, flags, mode);
+}
+'''
+
+
+def port_lseek(text: str) -> str:
+    return '''#include <unistd.h>
+#include <errno.h>
+#include "syscall.h"
+
+off_t __lseek(int fd, off_t offset, int whence)
+{
+    if (fd < 0) return __syscall_ret(-EBADF);
+    long handle = __syscall1(AURORA_TAG_FD_LOOKUP, fd);
+    if (handle < 0) return __syscall_ret(handle);
+    return syscall(SYS_lseek, handle, offset, whence);
+}
+
+weak_alias(__lseek, lseek);
+'''
+
+
+def port_fstat(text: str) -> str:
+    return '''#define _BSD_SOURCE
+#include <sys/stat.h>
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+#include "syscall.h"
+
+struct aurora_stat_record {
+    uint8_t bytes[48];
+};
+
+static uint16_t rd16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | (uint16_t)p[1] << 8;
+}
+
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+        (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+int __fstat(int fd, struct stat *st)
+{
+    if (fd < 0 || !st) return __syscall_ret(fd < 0 ? -EBADF : -EINVAL);
+    long handle = __syscall1(AURORA_TAG_FD_LOOKUP, fd);
+    if (handle < 0) return __syscall_ret(handle);
+
+    struct aurora_stat_record record;
+    long r = __syscall3(SYS_fstat, handle, &record, sizeof record.bytes);
+    if (r < 0) return __syscall_ret(r);
+    if (rd32(record.bytes) != 0x53465541 || rd16(record.bytes + 4) != 48 ||
+        record.bytes[6] != 1)
+        return __syscall_ret(-EIO);
+
+    uint8_t kind = record.bytes[7];
+    if (kind != 1 && kind != 2 && kind != 3)
+        return __syscall_ret(-EIO);
+
+    memset(st, 0, sizeof *st);
+    uint32_t size = rd32(record.bytes + 8);
+    st->st_mode = kind == 1 ? S_IFREG | 0444 : S_IFDIR | 0555;
+    st->st_size = kind == 1 ? size : 0;
+    st->st_nlink = 1;
+    st->st_blksize = 512;
+    st->st_blocks = ((uint64_t)size + 511) / 512;
+    /* StatV1 has no Unix inode/device/ownership or Unix timestamps. Those
+     * fields remain zero rather than being presented as measured metadata. */
+    return 0;
+}
+
+weak_alias(__fstat, fstat);
+'''
+
+
+def port_mmap(text: str) -> str:
+    return '''#include <unistd.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <stdint.h>
+#include <limits.h>
+#include "syscall.h"
+
+static void dummy(void) { }
+weak_alias(dummy, __vm_wait);
+
+void *__mmap(void *start, size_t len, int prot, int flags, int fd, off_t off)
+{
+    if (!len) return (void *)__syscall_ret(-EINVAL);
+    if (len >= PTRDIFF_MAX || len > 1024 * 1024)
+        return (void *)__syscall_ret(-ENOMEM);
+    if (start || fd != -1 || off || flags != (MAP_ANONYMOUS | MAP_PRIVATE) ||
+        (prot & PROT_EXEC) || (prot & ~(PROT_READ | PROT_WRITE)))
+        return (void *)__syscall_ret(-ENOSYS);
+
+    /* Aurora mmap(len, prot, 0) chooses the VA and only consumes bit0 of prot. */
+    long ret = __syscall3(SYS_mmap, len, prot, 0);
+    return (void *)__syscall_ret(ret);
+}
+
+weak_alias(__mmap, mmap);
+'''
+
+
+def port_munmap(text: str) -> str:
+    return '''#include <sys/mman.h>
+#include <errno.h>
+#include "syscall.h"
+
+static void dummy(void) { }
+weak_alias(dummy, __vm_wait);
+
+int __munmap(void *start, size_t len)
+{
+    if (!start || !len) return __syscall_ret(-EINVAL);
+    __vm_wait();
+    /* Aurora tracks whole lazy regions and accepts only their base VA. */
+    return syscall(SYS_munmap, start);
+}
+
+weak_alias(__munmap, munmap);
+'''
+
+
+def port_mprotect(text: str) -> str:
+    return '''#include <sys/mman.h>
+#include <errno.h>
+#include <stdint.h>
+#include "libc.h"
+#include "syscall.h"
+
+int __mprotect(void *addr, size_t len, int prot)
+{
+    if (!addr || !len) return __syscall_ret(-EINVAL);
+    if ((prot & PROT_EXEC) || !(prot & PROT_READ) ||
+        (prot & ~(PROT_READ | PROT_WRITE)))
+        return __syscall_ret(-ENOSYS);
+    uintptr_t start = (uintptr_t)addr & -PAGE_SIZE;
+    uintptr_t end = (uintptr_t)((char *)addr + len + PAGE_SIZE - 1) & -PAGE_SIZE;
+    if (end < start) return __syscall_ret(-EINVAL);
+    /* Aurora mprotect(base,len,flags) uses bit0 as writable, not POSIX prot. */
+    return syscall(SYS_mprotect, start, end - start, !!(prot & PROT_WRITE));
+}
+
+weak_alias(__mprotect, mprotect);
+'''
+
+
+def port_clock_gettime(text: str) -> str:
+    return '''#include <time.h>
+#include <errno.h>
+#include <stdint.h>
+#include "syscall.h"
+
+int __clock_gettime(clockid_t clk, struct timespec *ts)
+{
+    if (clk != CLOCK_MONOTONIC && clk != CLOCK_MONOTONIC_RAW)
+        return __syscall_ret(-EINVAL);
+    if (!ts) return __syscall_ret(-EINVAL);
+    long micros = __syscall0(SYS_clock_gettime);
+    if (micros < 0) return __syscall_ret(micros);
+    ts->tv_sec = micros / 1000000;
+    ts->tv_nsec = (micros % 1000000) * 1000;
+    return 0;
+}
+
+weak_alias(__clock_gettime, clock_gettime);
+'''
+
+
+def port_syscall_ret(text: str) -> str:
+    return '''#include <errno.h>
+#include "syscall.h"
+
+long __syscall_ret(unsigned long r)
+{
+    if (r > -4096UL) {
+        int error = (int)-r;
+        switch (error) {
+        case 1: error = EINVAL; break;
+        case 2: error = EFAULT; break;
+        case 3: error = E2BIG; break;
+        case 4: error = EACCES; break;
+        case 5:
+        case 9: error = EBADF; break;
+        case 6: error = ENOMEM; break;
+        case 7: error = EIO; break;
+        case 8: error = ENOENT; break;
+        case 10: error = ENOTDIR; break;
+        case 11: error = EISDIR; break;
+        case 15:
+        case 95: error = EOPNOTSUPP; break;
+        case 18: error = ENOSYS; break;
+        default: error = EIO; break;
+        }
+        errno = error;
+        return -1;
+    }
+    return r;
+}
+'''
+
+
+def port_readv(text: str) -> str:
+    return '''#include <sys/uio.h>
+#include <unistd.h>
+#include <errno.h>
+#include <limits.h>
+
+ssize_t readv(int fd, const struct iovec *iov, int count)
+{
+    if (fd < 0 || count < 0 || count > IOV_MAX) {
+        errno = fd < 0 ? EBADF : EINVAL;
+        return -1;
+    }
+    ssize_t total = 0;
+    for (int i = 0; i < count; i++) {
+        ssize_t n = read(fd, iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) return total ? total : -1;
+        total += n;
+        if ((size_t)n != iov[i].iov_len) break;
+    }
+    return total;
+}
+'''
+
+
+def port_writev(text: str) -> str:
+    return '''#include <sys/uio.h>
+#include <unistd.h>
+#include <errno.h>
+#include <limits.h>
+
+ssize_t writev(int fd, const struct iovec *iov, int count)
+{
+    if (fd < 0 || count < 0 || count > IOV_MAX) {
+        errno = fd < 0 ? EBADF : EINVAL;
+        return -1;
+    }
+    ssize_t total = 0;
+    for (int i = 0; i < count; i++) {
+        ssize_t n = write(fd, iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) return total ? total : -1;
+        total += n;
+        if ((size_t)n != iov[i].iov_len) break;
+    }
+    return total;
+}
+'''
+
+
+def port_floatscan(text: str) -> str:
+    return '''#include <stdio.h>
+#include "libc.h"
+
+/* Aurora's S5 C profile has no FPU/SSE support. Core applets do not parse
+ * floating-point input; keep the link surface honest without SSE code. */
+long double __floatscan(FILE *f, int prec, int pok)
+{
+    (void)f;
+    (void)prec;
+    (void)pok;
+    return 0;
+}
+'''
+
+
+def port_vfork(text: str) -> str:
+    return '''.global vfork
+.type vfork,@function
+vfork:
+\tmov $-38,%rax
+\tret
+'''
+
+
+def port_restore(text: str) -> str:
+    text = replace_once(text, 'mov $15, %rax', 'mov $68, %rax', 'sigreturn number')
+    return text.replace('syscall', 'int $0x80')
+
+
+def port_clone(text: str) -> str:
+    return '''.text
+.global __clone
+.hidden __clone
+.type __clone,@function
+__clone:
+\tmov $-38,%rax
+\tret
+'''
+
+
+def port_syscall_cp_asm(text: str) -> str:
+    return replace_once(text, '\tsyscall', '\tint $0x80', 'cp assembly entry')
+
+
+def port_makefile(text: str) -> str:
+    text = replace_once(text,
+        'LIBC_OBJS = $(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS))',
+        'LIBC_OBJS = $(filter-out obj/src/math/% obj/src/complex/% obj/src/prng/% obj/src/time/difftime.o obj/src/locale/strtod_l.o obj/src/stdlib/strtod.o obj/src/stdlib/strtof.o obj/src/stdlib/strtold.o obj/src/stdlib/wcstod.o,$(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS)))',
+        "scalar S5 profile excludes FPU math objects")
+    old = '''lib/libc.a: $(AOBJS)
+\trm -f $@
+\t$(AR) rc $@ $(AOBJS)
+\t$(RANLIB) $@
+'''
+    new = '''lib/libc.a: $(AOBJS)
+\trm -f $@
+\tpython3 $(CURDIR)/../ar_chunked.py rc $@
+\t$(RANLIB) $@
+'''
+    return replace_once(text, old, new, "Windows archive recipe")
+
+
+def port_stdio_read(text: str) -> str:
+    text = replace_once(text, '#include "stdio_impl.h"\n', '#include "stdio_impl.h"\n#include <unistd.h>\n', "stdio read include")
+    text = replace_once(text, "syscall(SYS_readv, f->fd, iov, 2)", "readv(f->fd, iov, 2)", "stdio readv")
+    return replace_once(text, "syscall(SYS_read, f->fd, iov[1].iov_base, iov[1].iov_len)",
+                        "read(f->fd, iov[1].iov_base, iov[1].iov_len)", "stdio read")
+
+
+def port_stdio_write(text: str) -> str:
+    return replace_once(text, "syscall(SYS_writev, f->fd, iov, iovcnt)",
+                        "writev(f->fd, iov, iovcnt)", "stdio writev")
+
+
+def port_stdio_close(text: str) -> str:
+    text = replace_once(text, '#include "stdio_impl.h"\n', '#include "stdio_impl.h"\n#include <unistd.h>\n', "stdio close include")
+    return replace_once(text, "syscall(SYS_close, __aio_close(f->fd))",
+                        "close(__aio_close(f->fd))", "stdio close")
+
+
+def port_stdio_fopen(text: str) -> str:
+    text = replace_once(text, '#include "stdio_impl.h"\n', '#include "stdio_impl.h"\n#include <unistd.h>\n', "fopen close include")
+    return replace_once(text, "__syscall(SYS_close, fd)", "close(fd)", "fopen failure close")
+
+
+def port_mallocng_brk(text: str) -> str:
+    return replace_once(text, "#define brk(p) ((uintptr_t)__syscall(SYS_brk, p))",
+                        "#define brk(p) ((uintptr_t)0)", "mallocng uses Aurora mmap")
+
+
+def main() -> int:
+    actual = sha256_file(ARCHIVE)
+    if actual != ARCHIVE_SHA256:
+        raise RuntimeError(f"musl archive hash mismatch: {actual}")
+    PATCHES.mkdir(parents=True, exist_ok=True)
+    for old_patch in PATCHES.glob("musl-*.patch"):
+        old_patch.unlink()
+    with tarfile.open(ARCHIVE, "r:gz") as archive:
+        archive.extractall(ROOT / "src", filter="data")
+    if PORT.exists():
+        shutil.rmtree(PORT)
+    shutil.copytree(PRISTINE, PORT)
+
+    transformers = {
+        "arch/x86_64/syscall_arch.h": port_syscall_arch,
+        "arch/x86_64/bits/syscall.h.in": port_syscall_header,
+        "arch/x86_64/crt_arch.h": port_crt_arch,
+        "crt/crt1.c": port_crt1,
+        "arch/x86_64/pthread_arch.h": port_pthread_arch,
+        "src/env/__init_tls.c": port_init_tls,
+        "src/internal/syscall.h": port_internal_syscall,
+        "src/fcntl/open.c": port_open,
+        "src/fcntl/openat.c": port_openat,
+        "src/unistd/lseek.c": port_lseek,
+        "src/stat/fstat.c": port_fstat,
+        "src/mman/mmap.c": port_mmap,
+        "src/malloc/mallocng/glue.h": port_mallocng_brk,
+        "src/mman/munmap.c": port_munmap,
+        "src/mman/mprotect.c": port_mprotect,
+        "src/time/clock_gettime.c": port_clock_gettime,
+        "src/internal/syscall_ret.c": port_syscall_ret,
+        "src/unistd/readv.c": port_readv,
+        "src/unistd/writev.c": port_writev,
+        "src/stdio/__stdio_read.c": port_stdio_read,
+        "src/stdio/__stdio_write.c": port_stdio_write,
+        "src/stdio/__stdio_close.c": port_stdio_close,
+        "src/stdio/fopen.c": port_stdio_fopen,
+        "src/internal/floatscan.c": port_floatscan,
+        "src/process/x86_64/vfork.s": port_vfork,
+        "src/signal/x86_64/restore.s": port_restore,
+        "src/thread/x86_64/clone.s": port_clone,
+        "src/thread/x86_64/syscall_cp.s": port_syscall_cp_asm,
+        "Makefile": port_makefile,
+    }
+
+    entries = []
+    for index, (relative, transform) in enumerate(transformers.items(), 1):
+        before_path = PRISTINE / relative
+        after_path = PORT / relative
+        before = before_path.read_text(encoding="utf-8")
+        after = transform(before)
+        after_path.write_text(after, encoding="utf-8", newline="\n")
+        diff = "".join(difflib.unified_diff(
+            before.splitlines(keepends=True), after.splitlines(keepends=True),
+            fromfile=f"a/{relative}", tofile=f"b/{relative}",
+        ))
+        patch_path = PATCHES / f"musl-{index:04d}-{relative.replace('/', '-')}.patch"
+        patch_path.write_text(diff, encoding="utf-8", newline="\n")
+        entries.append({
+            "index": index,
+            "path": relative,
+            "before_sha256": sha256_bytes(before.encode()),
+            "after_sha256": sha256_bytes(after.encode()),
+            "patch": str(patch_path.relative_to(ROOT)),
+            "patch_sha256": sha256_file(patch_path),
+            "changed": before != after,
+        })
+
+    config = f'''ARCH = x86_64
+CC = {os.environ.get("AURORA_NDK", "D:/Program/AndroidSdk/ndk/26.2.11394342")}/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe --target=x86_64-linux-musl
+AR = {sys.executable} {ROOT / "ar_chunked.py"}
+RANLIB = {os.environ.get("AURORA_NDK", "D:/Program/AndroidSdk/ndk/26.2.11394342")}/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ranlib.exe
+CFLAGS = -mcmodel=large -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -msoft-float -fno-vectorize -fno-slp-vectorize -fno-pic -fno-pie -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections
+LDFLAGS = -mcmodel=large -fno-pic -fno-pie -static -nostdlib -Wl,--build-id=none -Wl,-z,max-page-size=0x1000
+'''
+    (PORT / "config.mak").write_text(config, encoding="utf-8", newline="\n")
+
+    ledger = {
+        "archive": str(ARCHIVE.relative_to(ROOT)),
+        "archive_sha256": actual,
+        "pristine_tree": str(PRISTINE.relative_to(ROOT)),
+        "port_tree": str(PORT.relative_to(ROOT)),
+        "patch_count": len(entries),
+        "build_config": "config.mak",
+        "build_config_sha256": sha256_bytes(config.encode()),
+        "all_changed": all(entry["changed"] for entry in entries),
+        "entries": entries,
+    }
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    LEDGER.write_text(json.dumps(ledger, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps({"archive_sha256": actual, "patch_count": len(entries), "ledger": str(LEDGER)}, indent=2))
+    return 0 if ledger["all_changed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -7,3 +7,5 @@
 
 #[cfg(feature = "handles")]
 pub(crate) mod handle;
+#[cfg(feature = "handles")]
+pub(crate) mod pipe;

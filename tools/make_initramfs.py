@@ -1,5 +1,4 @@
 from pathlib import Path
-import argparse
 import hashlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,29 +30,13 @@ def record(ino: int, name: str, mode: int, data: bytes) -> bytes:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--product", action="store_true")
-    parser.add_argument("--out", type=Path)
-    args = parser.parse_args()
-    out = args.out or OUT
-    records = RECORDS
-    if args.product:
-        init = (ROOT / "kernel" / "fixtures" / "shell.elf").read_bytes()
-        records = [
-            ("init", 0o100755, init),
-            ("etc", 0o040755, b""),
-            ("etc/config", 0o100644, b"mode=product\n"),
-            ("dir", 0o040755, b""),
-            ("dir/file", 0o100644, bytes(range(64))),
-            ("link", 0o120777, b"init"),
-        ]
-    image = b"".join(record(i + 1, *item) for i, item in enumerate(records))
-    image += record(len(records) + 1, "TRAILER!!!", 0, b"")
+    image = b"".join(record(i + 1, *item) for i, item in enumerate(RECORDS))
+    image += record(len(RECORDS) + 1, "TRAILER!!!", 0, b"")
     image += b"\0" * ((-len(image)) % 512)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    changed = not out.exists() or out.read_bytes() != image
-    out.write_bytes(image)
-    print(f"initramfs: {out} {len(image)} bytes sha256={hashlib.sha256(image).hexdigest()} {'updated' if changed else 'unchanged'}")
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    changed = not OUT.exists() or OUT.read_bytes() != image
+    OUT.write_bytes(image)
+    print(f"initramfs: {OUT.relative_to(ROOT)} {len(image)} bytes sha256={hashlib.sha256(image).hexdigest()} {'updated' if changed else 'unchanged'}")
 
 
 if __name__ == "__main__":

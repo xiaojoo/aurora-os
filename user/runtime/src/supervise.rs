@@ -1,0 +1,285 @@
+//! S5c 有界服务监督：轮询退出、退避重启、熔断与稳定后清零。
+
+use crate::exec::{dup_stdio, load, spawn, wait_and_reap, SpawnAttr, SpawnHandle};
+use crate::{
+    handle_close, handle_dup, process_kill, sleep_ms, Handle, RIGHT_DUP, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE,
+    ROLE_LOG, ROLE_STDERR, ROLE_STDIN, ROLE_STDOUT, RTError,
+};
+use host_svc::{Action, Breaker, Exit, Unit};
+
+/// 最多同时监督的服务数。
+pub const MAX_SVCS: usize = 4;
+/// 轮询/睡眠间隔（毫秒）。
+pub const POLL_MS: u64 = 10;
+/// 连续运行多久后清零重启退避（毫秒）。
+pub const STABLE_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Stopped,
+    Running,
+    Waiting,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+pub struct Svc {
+    unit: Unit,
+    state: State,
+    proc: Handle,
+    tries: u32,
+    restarts: u32,
+    started_once: bool,
+    started_at: u64,
+    restart_at: u64,
+    breaker: Breaker,
+}
+
+impl Svc {
+    const fn empty() -> Self {
+        Self {
+            unit: Unit::blank(),
+            state: State::Stopped,
+            proc: 0,
+            tries: 0,
+            restarts: 0,
+            started_once: false,
+            started_at: 0,
+            restart_at: 0,
+            breaker: Breaker::new(),
+        }
+    }
+
+    fn new(unit: Unit) -> Self {
+        Self { unit, ..Self::empty() }
+    }
+
+    /// 服务名。
+    pub fn name(&self) -> &[u8] { self.unit.name() }
+    /// 当前状态。
+    pub const fn state(&self) -> State { self.state }
+    /// 当前 Proc 句柄；未运行时为 0。
+    pub const fn proc(&self) -> Handle { self.proc }
+    /// 已成功发生的重启次数。
+    pub const fn restarts(&self) -> u32 { self.restarts }
+    /// 当前实例已运行的毫秒数；未运行返回 0。
+    pub fn running_for(&self, now_ms: u64) -> u64 {
+        if self.state == State::Running { now_ms.wrapping_sub(self.started_at) } else { 0 }
+    }
+    /// 能力/预算声明是否未强制。
+    pub const fn unenforced(&self) -> bool { true }
+
+    fn observe_exit(&mut self, code: u32, now_ms: u64) {
+        self.proc = 0;
+        match host_svc::on_exit(&self.unit, &mut self.breaker, self.tries, Exit::from_code(code), now_ms) {
+            Action::None => self.state = State::Stopped,
+            Action::MarkFailed => self.state = State::Failed,
+            Action::RestartAfter(delay) => {
+                self.state = State::Waiting;
+                self.restart_at = now_ms.wrapping_add(u64::from(delay));
+                self.tries = self.tries.saturating_add(1);
+            }
+        }
+    }
+
+    fn note_stable(&mut self, now_ms: u64) {
+        if now_ms.wrapping_sub(self.started_at) >= STABLE_MS {
+            self.tries = 0;
+        }
+    }
+}
+
+pub struct Supervisor {
+    console: Handle,
+    job: Handle,
+    svcs: [Svc; MAX_SVCS],
+    len: usize,
+    last_error: Option<RTError>,
+}
+
+impl Supervisor {
+    /// 建监督者；`console` 与 `job` 由 init 的 StartupInfo 显式提供。
+    pub const fn new(console: Handle, job: Handle) -> Self {
+        Self { console, job, svcs: [Svc::empty(); MAX_SVCS], len: 0, last_error: None }
+    }
+
+    /// 添加单元；表满返回 `EXHAUSTED`。
+    pub fn add(&mut self, unit: Unit) -> Result<(), RTError> {
+        if self.len >= MAX_SVCS { return Err(RTError::EXHAUSTED); }
+        if let Some(slot) = self.svcs.get_mut(self.len) { *slot = Svc::new(unit); }
+        self.len += 1;
+        Ok(())
+    }
+
+    /// 服务数。
+    pub const fn len(&self) -> usize { self.len }
+    /// 最后一次轮询/启动错误。
+    pub const fn last_error(&self) -> Option<RTError> { self.last_error }
+    /// 按索引取服务。
+    pub fn svc(&self, i: usize) -> Option<&Svc> { self.svcs.get(i).filter(|_| i < self.len) }
+
+    fn close4(h: &[Handle; 4]) {
+        for x in h { if *x != 0 { let _ = handle_close(*x); } }
+    }
+
+    fn start(&mut self, i: usize, now_ms: u64) {
+        let Some(mut svc) = self.svcs.get(i).copied() else { return };
+        let stdio = match dup_stdio(self.console) {
+            Ok(v) => v,
+            Err(e) => {
+                self.last_error = Some(e);
+                svc.observe_exit(1, now_ms);
+                if let Some(slot) = self.svcs.get_mut(i) { *slot = svc; }
+                return;
+            }
+        };
+        let rights = RIGHT_READ | RIGHT_WRITE | RIGHT_DUP | RIGHT_TRANSFER;
+        let log = match handle_dup(self.console, rights) {
+            Ok(h) => h,
+            Err(e) => {
+                for h in stdio { let _ = handle_close(h); }
+                self.last_error = Some(e);
+                svc.observe_exit(1, now_ms);
+                if let Some(slot) = self.svcs.get_mut(i) { *slot = svc; }
+                return;
+            }
+        };
+        let own = [stdio[0], stdio[1], stdio[2], log];
+        let loaded = match load(svc.unit.exec()) {
+            Ok(l) => l,
+            Err(e) => {
+                Self::close4(&own);
+                self.last_error = Some(e);
+                svc.observe_exit(1, now_ms);
+                if let Some(slot) = self.svcs.get_mut(i) { *slot = svc; }
+                return;
+            }
+        };
+        let mut seqbuf = [0u8; 20];
+        let mut seq = if svc.started_once { svc.restarts.saturating_add(1) } else { 0 };
+        let mut end = seqbuf.len();
+        loop {
+            end -= 1;
+            if let Some(slot) = seqbuf.get_mut(end) { *slot = b'0' + (seq % 10) as u8; }
+            seq /= 10;
+            if seq == 0 { break; }
+        }
+        let seq_arg = match seqbuf.get(end..) { Some(v) => v, None => &[][..] };
+        let argv = [svc.unit.exec(), seq_arg];
+        let handles = [
+            SpawnHandle { role: ROLE_STDIN, handle: stdio[0], rights },
+            SpawnHandle { role: ROLE_STDOUT, handle: stdio[1], rights },
+            SpawnHandle { role: ROLE_STDERR, handle: stdio[2], rights },
+            SpawnHandle { role: ROLE_LOG, handle: log, rights },
+        ];
+        let attr = SpawnAttr { argv: &argv, handles: &handles, stack_pages: 4 };
+        match spawn(loaded, self.job, &attr) {
+            Ok(p) => {
+                Self::close4(&own);
+                self.last_error = None;
+                svc.proc = p;
+                svc.state = State::Running;
+                svc.started_at = now_ms;
+                if svc.started_once { svc.restarts = svc.restarts.saturating_add(1); }
+                svc.started_once = true;
+            }
+            Err(e) => {
+                Self::close4(&own);
+                self.last_error = Some(e);
+                svc.observe_exit(1, now_ms);
+            }
+        }
+        if let Some(slot) = self.svcs.get_mut(i) { *slot = svc; }
+    }
+
+    /// 启动所有尚未运行且未熔断的服务。
+    pub fn start_all(&mut self, now_ms: u64) {
+        let mut i = 0usize;
+        while i < self.len {
+            if self.svcs.get(i).is_some_and(|s| s.state == State::Stopped) { self.start(i, now_ms); }
+            i += 1;
+        }
+    }
+
+    /// 轮询一次。退出检测使用 `timeout=0`，不会在监督者里同步等某个服务。
+    pub fn tick(&mut self, now_ms: u64) {
+        let mut i = 0usize;
+        while i < self.len {
+            let mut svc = match self.svcs.get(i) { Some(s) => *s, None => break };
+            if svc.state == State::Waiting {
+                if now_ms >= svc.restart_at { self.start(i, now_ms); }
+            } else if svc.state == State::Running {
+                match wait_and_reap(svc.proc, 0) {
+                    Ok(Some(code)) => svc.observe_exit(code, now_ms),
+                    Ok(None) => svc.note_stable(now_ms),
+                    Err(e) => { self.last_error = Some(e); svc.state = State::Failed; svc.proc = 0; }
+                }
+                if let Some(slot) = self.svcs.get_mut(i) { *slot = svc; }
+            }
+            i += 1;
+        }
+    }
+
+    /// 杀并回收一个服务；`false` 表示有界等待后仍未收工。
+    pub fn kill(&mut self, i: usize) -> Result<bool, RTError> {
+        let Some(slot) = self.svcs.get_mut(i) else { return Err(RTError::INVALID) };
+        if slot.state != State::Running { return Ok(true); }
+        process_kill(slot.proc)?;
+        match wait_and_reap(slot.proc, 1_000)? {
+            Some(_) => { slot.proc = 0; slot.state = State::Stopped; Ok(true) }
+            None => Ok(false),
+        }
+    }
+
+    /// 有界睡眠；句柄必须是 init 自己的 Proc。
+    pub fn nap(self_proc: Handle, ms: u64) -> Result<(), RTError> { sleep_ms(self_proc, ms) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(restart: &[u8]) -> Unit {
+        let prefix = b"name=svc\nexec=/SVC.ELF\nbackoff_ms=20,100\nmax_per_minute=2\nrestart=";
+        let mut b = [0u8; 128];
+        let mut n = 0usize;
+        for &x in prefix { b[n] = x; n += 1; }
+        for &x in restart { b[n] = x; n += 1; }
+        b[n] = b'\n';
+        host_svc::parse_unit(&b[..=n]).unwrap()
+    }
+
+    #[test]
+    fn failure_schedules_backoff_and_counts() {
+        let mut s = Svc::new(unit(b"on-failure"));
+        s.observe_exit(1, 10);
+        assert_eq!(s.state, State::Waiting);
+        assert_eq!(s.restart_at, 30);
+        assert_eq!(s.tries, 1);
+    }
+
+    #[test]
+    fn clean_exit_does_not_restart_on_failure() {
+        let mut s = Svc::new(unit(b"on-failure"));
+        s.observe_exit(0, 10);
+        assert_eq!(s.state, State::Stopped);
+    }
+
+    #[test]
+    fn breaker_marks_failed_after_limit() {
+        let mut s = Svc::new(unit(b"always"));
+        s.observe_exit(1, 0);
+        s.observe_exit(1, 1);
+        s.observe_exit(1, 2);
+        assert_eq!(s.state, State::Failed);
+    }
+
+    #[test]
+    fn stable_service_clears_tries() {
+        let mut s = Svc::new(unit(b"always"));
+        s.tries = 3;
+        s.started_at = 5;
+        s.note_stable(5 + STABLE_MS);
+        assert_eq!(s.tries, 0);
+    }
+}

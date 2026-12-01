@@ -49,6 +49,8 @@ mod security;
 mod sync;
 mod testing;
 mod time;
+#[cfg(feature = "aurorafs")]
+mod update_gate;
 
 // ---------------------------------------------------------------- 旧路径重导出
 //
@@ -155,11 +157,6 @@ pub fn mp_snapshot() -> Option<limine::Mp> {
 /// 切换页表前落下来的 RSDP 虚地址（0 表示 bootloader 没给）。
 /// 不能等切换后再读启动信息：它位于可回收内存，帧被分配走之后就是别人的数据。
 pub(crate) static RSDP_VA: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "s2-initrd")]
-static INITRD_PHYS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "s2-initrd")]
-static INITRD_SIZE: AtomicU64 = AtomicU64::new(0);
 
 #[panic_handler]
 fn on_panic(info: &PanicInfo) -> ! {
@@ -281,6 +278,7 @@ pub extern "C" fn kmain() -> ! {
         exit::finish(exit::Code::BootInvalid);
     }
     crate::log_info!("cpu: nx={} smep={} smap={} pcid={} x2apic={} xsave={} rdrand={} tsc_inv={}", feats.nx, feats.smep, feats.smap, feats.pcid, feats.x2apic, feats.xsave, feats.rdrand, feats.tsc_inv);
+    crate::log_info!("cpu: hypervisor={} kvm={} kvm_clock={} signature={:?}", feats.hypervisor, feats.kvm, feats.kvm_clock, feats.hypervisor_signature);
     crate::log_info!("tsc: rdtscp_available={}", tsc::rdtscp_available());
     tsc::stage("bootinfo+cpu");
 
@@ -303,11 +301,6 @@ pub extern "C" fn kmain() -> ! {
         mp_store(m);
     } else {
         crate::log_warn!("limine: MP request not supported (no response) -- M3b cannot start APs from this boot");
-    }
-    #[cfg(feature = "s2-initrd")]
-    if let Some(m) = info.initrd {
-        INITRD_PHYS.store(m.phys, Ordering::Release);
-        INITRD_SIZE.store(m.size as u64, Ordering::Release);
     }
     if let Err(e) = mm::take_over(&info, after_switch, 0) {
         // boot_invalid 是 -> !，原因必须先打出来
@@ -332,12 +325,16 @@ extern "C" fn after_switch(_: usize) -> ! {
     crate::network::socket::install_mac_of(crate::sched::user::mac_for_retx);
     // Task C（V1.0 §14）：启动编排按阶段函数组织；顺序与日志契约不变。
     stage_memory();
-    #[cfg(feature = "s2-initrd")]
-    stage_initrd();
     stage_rand();
     stage_cpu_protections();
     stage_probe_addr();
     stage_acpi_and_pci();
+    #[cfg(feature = "acpi-reset-probe")]
+    stage_acpi_reset();
+    #[cfg(feature = "acpi-s5-probe")]
+    stage_acpi_s5();
+    #[cfg(feature = "kvm-pvclock-probe")]
+    stage_kvm_pvclock();
     // S6c：键盘在 ACPI/MADT 之后开（要查 IRQ1 的 GSI），在 ktests 之前（用例可能要用它）
     #[cfg(feature = "ps2-kbd")]
     stage_keyboard();
@@ -596,26 +593,26 @@ fn stage_memory() {
         }
     }
     tsc::stage("heap");
-}
-
-#[cfg(feature = "s2-initrd")]
-fn stage_initrd() {
-    let phys = INITRD_PHYS.load(Ordering::Acquire);
-    let size = INITRD_SIZE.load(Ordering::Acquire) as usize;
-    if phys == 0 || size == 0 {
-        crate::log_fatal!("s2-initrd: Limine 未交付 initrd 模块");
-        exit::boot_invalid("missing initrd module");
+    #[cfg(feature = "kvm-pvclock-probe")]
+    {
+        for slot in 0..cpu::MAX_CPUS {
+            let result = mm::image_phys_of(crate::arch::x86_64::pvclock::page_addr(slot))
+                .ok_or(crate::arch::x86_64::pvclock::KvmError::InvalidPhys)
+                .and_then(|phys| crate::arch::x86_64::pvclock::set_phys(slot, phys));
+            if let Err(error) = result {
+                crate::log_warn!("kvm-pvclock: cpu={} 静态页地址失败 error={:?}", slot, error);
+                crate::arch::x86_64::pvclock::note_error(slot, error);
+            }
+        }
+        match crate::arch::x86_64::pvclock::register_cpu(crate::arch::x86_64::cpu::BSP_SLOT) {
+            Ok(()) => crate::log_info!("kvm-pvclock: BSP 注册完成"),
+            Err(error) => {
+                let code = error.code();
+                crate::log_warn!("kvm-pvclock: BSP 注册失败 error={:?} code={}", error, code);
+                crate::arch::x86_64::pvclock::note_error(crate::arch::x86_64::cpu::BSP_SLOT, error);
+            }
+        }
     }
-    let va = phys + mm::hhdm();
-    // SAFETY: 地址来自 Limine 模块响应，已核验落在 ExecutableAndModules 区间；HHDM 在接管后有效。
-    let image = unsafe { core::slice::from_raw_parts(va as *const u8, size) };
-    if let Err(e) = crate::filesystem::initramfs::mount_module(image) {
-        crate::log_fatal!("s2-initrd: mount rejected {:?}", e);
-        exit::boot_invalid("bad initrd module");
-    }
-    let fs = crate::filesystem::initramfs::root().unwrap();
-    let init_size = fs.lookup("/init").ok().map(|e| e.size).unwrap_or(0);
-    crate::log_info!("s2-initrd: root=ro entries={} init_size={}", fs.entry_count(), init_size);
 }
 
 fn stage_rand() {
@@ -760,6 +757,167 @@ fn stage_acpi_and_pci() {
     }
 }
 
+#[cfg(feature = "acpi-reset-probe")]
+fn stage_acpi_reset() {
+    crate::calibrate_clock_once();
+    let probe = match crate::time::rtc::probe_with(crate::clock::hz(), |register| {
+        // bit7 masks NMI while the CMOS index is selected; the probe ends in reset.
+        crate::serial::out8(0x70, 0x80 | (register & 0x7f));
+        crate::serial::in8(0x71)
+    }) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("rtc-probe: 读取失败 error={:?}", error);
+            exit::finish(exit::Code::Failed);
+        }
+    };
+    let first = probe.snapshot;
+    let time = first.wall_time;
+    crate::log_info!(
+        "rtc-probe: {}={:02}-{:02}-{:02} {:02}:{:02}:{:02} binary={} hour24={} 走时={} ⇒ {}",
+        if first.binary { "binary" } else { "bcd" },
+        time.year, time.month, time.day, time.hour, time.minute, time.second,
+        first.binary, first.hour24, probe.advanced, probe.advanced
+    );
+    if !probe.advanced {
+        crate::log_fatal!("rtc-probe: 真实走时失败");
+        exit::finish(exit::Code::Failed);
+    }
+    // ADR-307：两位年份的世纪归属与 Unix epoch 换算。RTC 按 UTC 解释只是**约定**，
+    // 由宿主侧的 epoch 对账检验，不在这里冒充已验证的事实。
+    #[cfg(feature = "rtc-epoch-probe")]
+    {
+        if !crate::time::rtc::epoch_synthetic_ok() {
+            crate::log_fatal!("rtc-epoch: 合成自测失败");
+            exit::finish(exit::Code::Failed);
+        }
+        let century_register = acpi::summary()
+            .and_then(|summary| summary.fadt)
+            .and_then(|fadt| crate::time::rtc::century_index(fadt.century));
+        let century = century_register.and_then(|register| {
+            crate::serial::out8(0x70, 0x80 | (register & 0x7f));
+            crate::time::rtc::decode_century(crate::serial::in8(0x71), first.binary)
+        });
+        let year = crate::time::rtc::full_year(time.year, century);
+        let epoch = crate::time::rtc::epoch_seconds(
+            year, time.month, time.day, time.hour, time.minute, time.second,
+        );
+        let fadt_century = acpi::summary()
+            .and_then(|summary| summary.fadt)
+            .map_or(0, |fadt| fadt.century);
+        crate::log_info!(
+            "rtc-epoch: fadt_century={:#04x} century={:?} full_year={} civil={:04}-{:02}-{:02}T{:02}:{:02}:{:02} epoch={} 有效={} utc=assumed 合成=true 走时=true ⇒ {}",
+            fadt_century, century, year, year, time.month, time.day, time.hour, time.minute,
+            time.second, epoch.unwrap_or(0), epoch.is_some(), epoch.is_some()
+        );
+        if epoch.is_none() {
+            crate::log_fatal!("rtc-epoch: 真实历法换算失败 year={} month={} day={}", year, time.month, time.day);
+            exit::finish(exit::Code::Failed);
+        }
+    }
+    if !acpi::reset_self_test() {
+        crate::log_fatal!("acpi-reset: 合成解析自测失败");
+        exit::finish(exit::Code::Failed);
+    }
+    let fadt = acpi::summary().and_then(|summary| summary.fadt);
+    let Some(register) = fadt.and_then(|fadt| fadt.reset) else {
+        let error = fadt.and_then(|fadt| fadt.reset_error);
+        crate::log_fatal!("acpi-reset: FADT reset register 缺席或不受支持 error={:?}", error);
+        exit::finish(exit::Code::Failed);
+    };
+    crate::log_info!(
+        "acpi-reset: port={:#x} value={:#x} width=8 ⇒ true",
+        register.address, register.value
+    );
+    crate::serial::out8(register.address, register.value);
+    trap::halt_forever();
+}
+
+#[cfg(feature = "acpi-s5-probe")]
+fn stage_acpi_s5() {
+    if !acpi::pm1a_cnt_self_test() {
+        crate::log_fatal!("acpi-s5: 合成解析自测失败");
+        exit::finish(exit::Code::Failed);
+    }
+    let fadt = acpi::summary().and_then(|summary| summary.fadt);
+    let Some(register) = fadt.and_then(|fadt| fadt.pm1a_cnt) else {
+        let error = fadt.and_then(|fadt| fadt.pm1a_cnt_error);
+        crate::log_fatal!("acpi-s5: FADT PM1a_CNT register 缺席或不受支持 error={:?}", error);
+        exit::finish(exit::Code::Failed);
+    };
+    // QEMU/OVMF 本机 DSDT 的 `\_S5` 固定为类型 0；bit13 是 SLP_EN。
+    crate::log_info!(
+        "acpi-s5: port={:#x} value=0x2000 width=16 ⇒ true", register.address
+    );
+    crate::serial::out16(register.address, 0x2000);
+    trap::halt_forever();
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+fn stage_kvm_pvclock() {
+    let bounds = crate::arch::x86_64::pvclock::validate_phys(0x1000)
+        && !crate::arch::x86_64::pvclock::validate_phys(0)
+        && !crate::arch::x86_64::pvclock::validate_phys(0x1001)
+        && !crate::arch::x86_64::pvclock::validate_phys(0x1_0000_0000);
+    if let Err(error) = crate::arch::x86_64::smp::bringup() {
+        crate::log_fatal!("kvm-pvclock: SMP bringup 失败 {:?}", error);
+        exit::finish(exit::Code::Failed);
+    }
+    let (registered, read) = crate::arch::x86_64::pvclock::probe_all(crate::tsc::now());
+    let first_now = crate::tsc::now();
+    let mut spins = 0u32;
+    while crate::tsc::now() == first_now && spins < 1_000_000 {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    let consistency = crate::arch::x86_64::pvclock::probe_consistency(first_now, crate::tsc::now());
+    crate::log_info!(
+        "kvm-pvclock: 一致性 样本={} 每核单调={} stable={} 跨核={} ⇒ {}",
+        consistency.samples, consistency.monotonic, consistency.stable, consistency.cross_cpu, consistency.ok
+    );
+    let expected = cpu::registered();
+    let mut errors = 0usize;
+    for slot in 0..cpu::MAX_CPUS {
+        if cpu::is_registered(slot) && crate::arch::x86_64::pvclock::error_code(slot) != 0 {
+            errors += 1;
+        }
+    }
+    let ok = bounds && errors == 0 && registered == expected && read == expected && consistency.ok;
+    crate::log_info!(
+        "kvm-pvclock: 判定 边界={} cpus={} 注册={} 读回={} 错误={} 一致性={} ⇒ {}",
+        bounds, expected, registered, read, errors, consistency.ok, ok
+    );
+    let before_us = clock::uptime_micros();
+    let switch = match before_us {
+        Some(before_us) if ok => crate::arch::x86_64::pvclock::try_switch_clocksource(
+            crate::tsc::now(), before_us, expected, registered, read, errors, consistency.ok,
+        ),
+        Some(_) => Err(crate::arch::x86_64::pvclock::KvmError::Unsupported),
+        None => Err(crate::arch::x86_64::pvclock::KvmError::Uncalibrated),
+    };
+    let switch_ok = match switch {
+        Ok(()) => crate::arch::x86_64::pvclock::verify_after_switch(
+            before_us.unwrap_or(0), clock::uptime_micros(),
+        ).is_ok(),
+        Err(error) => {
+            crate::log_warn!("clocksource: 切换被拒 error={:?}", error);
+            false
+        }
+    };
+    let ok = ok && switch_ok;
+    let source = if crate::arch::x86_64::pvclock::selected() {
+        "kvm-pvclock"
+    } else {
+        "pit-tsc"
+    };
+    crate::log_info!(
+        "clocksource: 判定 源={} 切换={} ⇒ {}", source, switch_ok, ok,
+    );
+    if !ok {
+        exit::finish(exit::Code::Failed);
+    }
+}
+
 /// 构建级故障注入（heap OOM / 资源泄漏）；正常构建为空。
 fn stage_fault_injections() {
     // ---- 故障注入（ADR-018）：向全局分配器要一个超过大小类上限的分配。
@@ -847,13 +1005,8 @@ fn path_field_of(pkg: &[u8]) -> [u8; sign::PATH_BYTES] {
     f
 }
 
-/// Stage3c（W4 S3，ADR-080）：验签**进启动决策**，但口径是**只检测、不拒启**。
-///
-/// 为什么现在只检测：拒启（"验不过 ⇒ BOOT-INVALID(37)"）要等装载侧身份 + A/B 槽位 +
-/// ADR-011 正式方案 + 生产钥匙的保管/轮换/吊销（手册 M9 行自己写着这条依赖）。
-/// 在那些都没有之前启用拒启，等于每次启动都拒。所以这一阶段**无论验签成败都继续启动**，
-/// 把结果与拒因写进日志与读数；`拒启=false` 是显式打出来的，不是靠"没看到拒启"推断。
-/// 读失败也只记录：那是设备/存储的问题，不是"这份包不可信"的证据，两者不许混成一个结论。
+/// Stage3c（ADR-080/303）：默认档只检测不拒启；`aurorafs` 开发档失败关闭。
+/// 默认档保留既有日志与退出契约，开发档的测试锚点拒启只证明机制，不是生产安全启动。
 fn stage_signature_check() {
     const CHUNK: usize = 4096;
     fn publish_unknown() {
@@ -868,14 +1021,26 @@ fn stage_signature_check() {
     #[cfg(feature = "fault-pkg-read")]
     {
         publish_unknown();
+        #[cfg(not(feature = "aurorafs"))]
         crate::log_warn!("sign-boot: 按注入跳过读包 ⇒ 覆盖未知 拒启=false（fault-pkg-read）");
+        #[cfg(feature = "aurorafs")]
+        {
+            crate::log_warn!("sign-boot: 按注入跳过读包 ⇒ 覆盖未知 拒启=true（fault-pkg-read）");
+            update_gate::reject("package-read");
+        }
         return;
     }
     let port = match ahci::boot_port() {
         Ok(p) => p,
         Err(e) => {
             publish_unknown();
+            #[cfg(not(feature = "aurorafs"))]
             crate::log_warn!("sign-boot: 找不到引导口 {:?} ⇒ 覆盖未知（读不到包按拒启）", e);
+            #[cfg(feature = "aurorafs")]
+            {
+                crate::log_warn!("sign-boot: 找不到引导口 {:?} ⇒ 覆盖未知 拒启=true（读不到包按拒启）", e);
+                update_gate::reject("package-read");
+            }
             return;
         }
     };
@@ -888,10 +1053,19 @@ fn stage_signature_check() {
         let lba = sign::PKG_START_LBA + (off / sign::SECTOR_BYTES) as u64;
         if let Err(e) = ahci::read_bytes(port, lba, &mut buf[off..off + n]) {
             publish_unknown();
+            #[cfg(not(feature = "aurorafs"))]
             crate::log_warn!(
                 "sign-boot: 读包失败 lba={} 长={} 第{}次 {:?} ⇒ 覆盖未知（读不到包按拒启）",
                 lba, n, reads, e
             );
+            #[cfg(feature = "aurorafs")]
+            {
+                crate::log_warn!(
+                    "sign-boot: 读包失败 lba={} 长={} 第{}次 {:?} ⇒ 覆盖未知 拒启=true（读不到包按拒启）",
+                    lba, n, reads, e
+                );
+                update_gate::reject("package-read");
+            }
             return;
         }
         off += n;
@@ -902,6 +1076,11 @@ fn stage_signature_check() {
             // S2（ADR-115）：把"已验证记录"发布给 16 号。16 不再重读这一包：
             // 签名在这里对**同一块盘上的字节**验过，之后只读记录比文件（ADR-115 补记三）。
             let pay_digest = sign::digest(&buf[sign::PAY_OFF..sign::PAY_OFF + n]);
+            #[cfg(feature = "aurorafs")]
+            if let Err(error) = update_gate::verify_boot(&pay_digest) {
+                crate::log_fatal!("update-gate: error={:?}", error);
+                update_gate::reject("candidate");
+            }
             sign::publish_cover(sign::COVER_VERIFIED, &path_field_of(buf), n, &pay_digest);
             crate::log_info!(
                 "sign-boot: 验签通过 载荷字节={} 读盘次数={} 包字节={} 起始LBA={} 拒启=false",
@@ -913,10 +1092,19 @@ fn stage_signature_check() {
             if sign::covered_path(buf).is_some() {
                 sign::publish_cover(sign::COVER_INVALID, &path_field_of(buf), 0, &[0u8; sign::DIGEST_BYTES]);
             }
+            #[cfg(not(feature = "aurorafs"))]
             crate::log_warn!(
                 "sign-boot: 验签被拒 理由={} 附带={} 读盘次数={} 包字节={} 起始LBA={} 拒启=false（ADR-080：只检测不拒启）",
                 sign::reason(e), sign::reason_arg(e), reads, sign::PKG_BYTES, sign::PKG_START_LBA
-            )
+            );
+            #[cfg(feature = "aurorafs")]
+            {
+                crate::log_warn!(
+                    "sign-boot: 验签被拒 理由={} 附带={} 读盘次数={} 包字节={} 起始LBA={} 拒启=true（ADR-303：开发拒启）",
+                    sign::reason(e), sign::reason_arg(e), reads, sign::PKG_BYTES, sign::PKG_START_LBA
+                );
+                update_gate::reject("package-signature");
+            }
         }
     }
 }
@@ -1224,7 +1412,8 @@ fn run_ktests_and_finish() -> ! {
         }
         // 挂根换卷A（口 3，根目录有 HELLO.ELF）；此刻还没有任何 VFS 句柄。
         // a3-ls-deep：换多级真卷（口 5）——长名（LFN）只在那一块上有。
-        let port = if cfg!(feature = "a3-ls-deep") { 5 } else { 3 };
+        let s5_volume = cfg!(feature = "s5-stress") || ahci::enumerate().is_ok_and(|e| e.ports[..e.n].iter().any(|p| p.num == 1 && p.is_sata_disk()));
+        let port = if s5_volume { 1 } else if cfg!(feature = "a3-ls-deep") { 5 } else { 3 };
         crate::filesystem::fs_open::set_port(port);
     }
     // A2 切片（ADR-130）：判定档不起交互会话（句柄表 16 格留给判定路径）。
@@ -1470,7 +1659,10 @@ fn park_until_init_exits(init: Option<usize>) {
         // + shell 侧 5 s 的 17 号等待。8 s 实测不够（0x1e6→0x1ec 就没窗口了），给到 ~30 s。
         if let Some(g) = init {
             let _ = apic::with_interrupts(|| {
-                sched::wait_for_task(g, crate::clock::window_cycles(1500))
+                let samples = if crate::filesystem::fs_open::port() == 1 {
+                    if cfg!(feature = "s5-stress") { 60_000 } else { 15_000 }
+                } else { 1_500 };
+                sched::wait_for_task(g, crate::clock::window_cycles(samples))
             });
             crate::log_info!("a3-shell: 会话收工（或窗口到）");
         }
@@ -1588,7 +1780,7 @@ fn stage_a2_exec() {
     }
     let console = consoles[1];
     // Job 句柄（CREATE）：process_create 的门票（与 init-user 同款）。
-    let job = match proc::job_create(None, 2, 64) {
+    let job = match proc::job_create(None, if cfg!(feature = "pipe") { 1024 } else { 2 }, if cfg!(feature = "pipe") { 4096 } else { 64 }) {
         Ok(v) => v,
         Err(e) => { crate::log_warn!("a2-exec: job_create 失败 {:?}", e); return; }
     };
@@ -1739,28 +1931,13 @@ fn stage_a2_exec() {
 
 /// 起一个 shell 会话：`sid` 决定它拿到的控制台句柄属于哪个会话（0 号兼作 init）。
 #[cfg(feature = "handles")]
-fn stage_init_image() -> &'static [u8] {
-    #[cfg(feature = "s2-initrd")]
-    {
-        crate::filesystem::initramfs::root()
-            .and_then(|fs| fs.open("/init").ok())
-            .map(|f| f.as_slice())
-            .unwrap_or(&[])
-    }
-    #[cfg(not(feature = "s2-initrd"))]
-    {
-        crate::ktests::common::SHELL_ELF
-    }
-}
-
-#[cfg(feature = "handles")]
 fn stage_init_user(sid: u8) -> Option<usize> {
     use crate::arch::x86_64::trap::TrapFrame;
     use crate::handle::{self, Handle, RIGHT_CREATE, RIGHT_DUP, RIGHT_MAP, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE};
     use crate::user::{
         SYS_ASPACE_MAP, SYS_PROCESS_CREATE, SYS_PROCESS_START, SYS_THREAD_CREATE, syscall_dispatch,
         ABI_MAJOR, ABI_MINOR, SI_MAGIC, SI_OFF_HANDLES, SI_DESC_BYTES, SI_DESC_ROLE, SI_DESC_HANDLE,
-        ROLE_JOB, ROLE_LOG, ROLE_SI, ROLE_CONSOLE_ECHO, ROLE_NS_ROOT, E_DENIED,
+        ROLE_JOB, ROLE_LOG, ROLE_SI, ROLE_CONSOLE_ECHO, E_DENIED,
     };
     use crate::{proc, vmo};
     // ADR-098 诊断：**失败不许静默**。每个 `return None` 换成一个带站点的宏；
@@ -1781,15 +1958,17 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     };
     let mut led = [0u64; 8];
     let mut led_n = 0usize;
-    #[cfg(feature = "s2-initrd")]
-    crate::filesystem::initramfs::activate();
     let mut f = TrapFrame {
         cr2: 0, r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
         rbp: 0, rdi: 0, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0, vector: 0,
         error_code: 0, rip: 0, cs: 0, rflags: 0, rsp: 0, ss: 0,
     };
     // 根 Job 由内核持有，只在这里出示。两个句柄：一个**没有 CREATE**（判据用），一个有。
-    let job = match proc::job_create(None, 2, 64) { Ok(v) => v, Err(e) => {
+    #[cfg(feature = "fs-open")]
+    let s5_volume = cfg!(feature = "pipe") || crate::filesystem::fs_open::port() == 1;
+    #[cfg(not(feature = "fs-open"))]
+    let s5_volume = cfg!(feature = "pipe");
+    let job = match proc::job_create(None, if s5_volume { 1024 } else { 2 }, if s5_volume { 4096 } else { 64 }) { Ok(v) => v, Err(e) => {
         crate::log_warn!("init-user: job_create 失败 {:?}", e); bail!(1196, led, led_n, owner);
     } };
     let jgen = proc::job_gen(job).unwrap_or(0);
@@ -1827,7 +2006,7 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     // end 放在 match **之前**执行 ⇒ 任何一条 `return None` 都不会把作用域留在打开状态。
     let loaded = {
         crate::user::begin_session_load(sid);
-        let r = crate::user::load_into(aslot, stage_init_image());
+        let r = crate::user::load_into(aslot, crate::ktests::common::SHELL_ELF);
         crate::user::end_session_load();
         match r {
             Ok(l) => l,
@@ -1860,21 +2039,13 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         }
     } else { 0 };
     if foreign != 0 { led[led_n] = foreign; led_n += 1; }
-    #[cfg(feature = "s2-initrd")]
-    let ns_root = match handle::grant_initrd_dir(owner, u32::MAX, RIGHT_READ | RIGHT_TRANSFER) {
-        Ok(h) => { led[led_n] = h.0; led_n += 1; h.0 }
-        Err(_) => { crate::log_warn!("init-user: grant NS_ROOT 失败"); bail!(1261, led, led_n, owner); }
-    };
-    #[cfg(not(feature = "s2-initrd"))]
-    let ns_root = 0u64;
     let si = match vmo::vmo_create(1) { Ok(v) => v, Err(_) => { crate::log_warn!("init-user: si vmo 失败"); bail!(1262, led, led_n, owner); } };
     let mut hdr = [0u8; SI_OFF_HANDLES];
     hdr[0..4].copy_from_slice(&SI_MAGIC.to_le_bytes());
     hdr[4..6].copy_from_slice(&(ABI_MAJOR as u16).to_le_bytes());
     hdr[6..8].copy_from_slice(&(ABI_MINOR as u16).to_le_bytes());
     // ADR-098 补记三：描述表 2 条（Job/控制台）+ si 自己 + 探针反例（只 sid 0）。
-    let has_ns_root = cfg!(feature = "s2-initrd");
-    let n_desc: u32 = 2 + 1 + u32::from(has_ns_root) + if foreign != 0 { 1 } else { 0 };
+    let n_desc: u32 = 2 + 1 + if foreign != 0 { 1 } else { 0 };
     hdr[8..12].copy_from_slice(&n_desc.to_le_bytes());
     if cfg!(feature = "console-probe") {
         hdr[12..16].copy_from_slice(&512u32.to_le_bytes());
@@ -1886,11 +2057,12 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     {
         const A3_CMD: &[u8] = b"run /HELLO.ELF; ls; cat /NOTES; ps; free; top 2; kill 9999; lspci; uptime; sleep 1100; uptime; top 2; uptime; ping 10.0.2.2; ip link; ip addr; ip neigh; ip route; lsdev; devctl status; whoami; id; clear; ls | wc; ls | grep NOTES; stat /NOTES; file /NOTES; uname; arch; meminfo; nslookup localhost; write /LOG.TXT abc; dmesg ";
         const A3_CMD_DEEP: &[u8] = b"pwd; cd /PROJECT; pwd; ls DOCS; cat DOCS/NESTED.TXT; cd ..; ls; ps; free ";
-        const A3_CMD_INITRD: &[u8] = b"ls; file /init";
-        const A3_CMD_PATH: &[u8] = b"run ECHO.ELF alpha \"two words\"";
-        let cmd: &[u8] = if cfg!(feature = "s2-initrd") { A3_CMD_INITRD }
-        else if cfg!(feature = "s2-path") { A3_CMD_PATH }
-        else if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };
+        #[cfg(feature = "s5-stress")]
+        const A3_CMD_S5: &[u8] = b"run /STRESS.ELF\0";
+        #[cfg(not(feature = "s5-stress"))]
+        const A3_CMD_S5: &[u8] = b"run /INIT.ELF; run /PIPE.ELF; /CHELLO.ELF; /CPIPEW.ELF; /NOOP.ELF; /NOOP.ELF | /NOOP.ELF | /NOOP.ELF; /CPIPEW.ELF | /CPIPER.ELF | /CPIPER.ELF; /BBOX.ELF echo busybox-ok; /BBOX.ELF cat /PIPE.TXT | /BBOX.ELF grep alpha | /BBOX.ELF wc -c; /LOGIN.ELF\0";
+        let s5_volume = crate::filesystem::fs_open::port() == 1;
+        let cmd: &[u8] = if s5_volume { A3_CMD_S5 } else if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };
         hdr[12..16].copy_from_slice(&280u32.to_le_bytes());
         hdr[16..20].copy_from_slice(&(cmd.len() as u32).to_le_bytes());
         if vmo::vmo_write(si, 280, cmd) != Ok(cmd.len()) {
@@ -1920,23 +2092,15 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     // 于是 `revoke_task(child)` 会连带 `vmo_unref`，创建者身上不再每轮留两格。
     {
         let mut d = [0u8; SI_DESC_BYTES];
-        if has_ns_root {
-            d[SI_DESC_ROLE..SI_DESC_ROLE + 4].copy_from_slice(&ROLE_NS_ROOT.to_le_bytes());
-            d[SI_DESC_HANDLE..SI_DESC_HANDLE + 8].copy_from_slice(&ns_root.to_le_bytes());
-            if vmo::vmo_write(si, SI_OFF_HANDLES + 2 * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
-                crate::log_warn!("init-user: si 描述写失败（ROLE_NS_ROOT）"); bail!(1297, led, led_n, owner);
-            }
-        }
-        let si_desc = if has_ns_root { 3 } else { 2 };
         d[SI_DESC_ROLE..SI_DESC_ROLE + 4].copy_from_slice(&ROLE_SI.to_le_bytes());
         d[SI_DESC_HANDLE..SI_DESC_HANDLE + 8].copy_from_slice(&hi.0.to_le_bytes());
-        if vmo::vmo_write(si, SI_OFF_HANDLES + si_desc * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
+        if vmo::vmo_write(si, SI_OFF_HANDLES + 2 * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
             crate::log_warn!("init-user: si 描述写失败（ROLE_SI）"); bail!(1298, led, led_n, owner);
         }
         if foreign != 0 {
             d[SI_DESC_ROLE..SI_DESC_ROLE + 4].copy_from_slice(&ROLE_CONSOLE_ECHO.to_le_bytes());
             d[SI_DESC_HANDLE..SI_DESC_HANDLE + 8].copy_from_slice(&foreign.to_le_bytes());
-            if vmo::vmo_write(si, SI_OFF_HANDLES + (si_desc + 1) * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
+            if vmo::vmo_write(si, SI_OFF_HANDLES + 3 * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
                 crate::log_warn!("init-user: si 描述写失败（ROLE_CONSOLE_ECHO）"); bail!(1304, led, led_n, owner);
             }
         }

@@ -24,6 +24,8 @@ pub mod elf;
 pub mod exec;
 /// ADR-263 选 C：纯用户态同步原语（无新增 syscall）。
 pub mod sync;
+/// S5c：有界服务监督循环，复用 host-svc 的纯函数状态机。
+pub mod supervise;
 
 // ---------------------------------------------------------------------------
 // 句柄
@@ -62,8 +64,20 @@ pub const SYS_PROCESS_WAIT: u64 = 17;
 pub const SYS_PROCESS_KILL: u64 = 18;
 /// 83（ADR-270）：收走已终止的进程（僵尸），还槽/额度/子 AS/fd 表；返回退出码。
 pub const SYS_PROC_REAP: u64 = 83;
-/// 84（ADR-275）：放行一条由 thread_create 建出的停住线程。
-pub const SYS_THREAD_START: u64 = 84;
+/// 85（ADR-279）：`pipe2(flags, int[2]*)`。
+pub const SYS_PIPE2: u64 = 85;
+/// 86（ADR-279）：`dup2(oldfd, newfd)`。
+pub const SYS_DUP2: u64 = 86;
+/// 87（ADR-279）：Pipe `fcntl`。
+pub const SYS_FCNTL: u64 = 87;
+/// 76/77：按 fd 读/写。
+/// 73：按 fd 查原始句柄；不存在返回 BADHANDLE。
+pub const SYS_FD_LOOKUP: u64 = 73;
+pub const SYS_FD_READ: u64 = 76;
+pub const SYS_FD_WRITE: u64 = 77;
+pub const SYS_FD_CLOSE: u64 = 74;
+pub const SYS_SIGACTION: u64 = 67;
+pub const SYS_SIGRETURN: u64 = 68;
 /// ADR-134 (29): rdi=pid -> threads killed. pid is only an address; the kernel
 /// still requires a RIGHT_WRITE Proc handle in the caller own name table.
 pub const SYS_PROC_KILL_BY_PID: u64 = 29;
@@ -155,8 +169,10 @@ pub const F_WAIT: u64 = 128;
 pub const F_CONSOLE: u64 = 256;
 /// 22/24/25/26 与 VFS 句柄可用（user.rs:871）。
 pub const F_FS_OPEN: u64 = 512;
-/// 84 号 thread_start 可用。
-pub const F_THREAD_START: u64 = 16_384;
+/// ADR-279：Pipe/dup2/fcntl 可用。
+pub const F_PIPE: u64 = 16_384;
+/// Pipe `O_NONBLOCK`。
+pub const O_NONBLOCK: u32 = 0x800;
 
 /// 从 ABI 字取主版本。形状：`(major << 32) | (minor << 16) | features`（user.rs:168）。
 #[must_use]
@@ -259,6 +275,10 @@ impl RTError {
     pub const ISDIR: RTError = RTError(-11);
     /// -15：该对象不支持此操作（user.rs:212）。
     pub const NOTSUPPORTED: RTError = RTError(-15);
+    /// -17：Pipe 非阻塞暂时不可读/不可写。
+    pub const AGAIN: RTError = RTError(-17);
+    /// -32：Pipe 已无读端。
+    pub const PIPE: RTError = RTError(-32);
 }
 
 /// 负数 → 错误；非负 → 成功计数（10/20/21/26 号的返回形状）。
@@ -949,12 +969,7 @@ pub fn thread_create(proc_h: Handle, entry: u64, stack_top: u64, arg: u64) -> Re
     }
 }
 
-/// 放行一条由 [`thread_create`] 建出的停住线程，并设置它的首参。
-pub fn thread_start(thread: Handle, arg: u64) -> Result<(), RTError> {
-    // SAFETY: 84 号 `rdi` = Thread 句柄（要 WRITE）、`rsi` = 首参。
-    let ret = unsafe { syscall_abi(SYS_THREAD_START, thread, arg, 0, 0) };
-    ret_zero(ret)
-}
+
 
 /// 打 16 号（`SYS_PROCESS_START`，user.rs:99）：校验 → 转移 → 回填 → 放线程跑，
 /// 成功返回 0（user.rs:865）。
@@ -1049,6 +1064,87 @@ pub fn proc_reap(proc_h: Handle) -> Result<u32, RTError> {
     } else {
         Ok(ret as u32)
     }
+}
+
+/// 67：注册信号 handler，返回旧 handler（0=默认）。
+pub fn sigaction(signo: u32, handler: Option<extern "C" fn(u64)>) -> Result<u64, RTError> {
+    if signo == 0 || signo > 32 { return Err(RTError::INVALID); }
+    let h = handler.map_or(0, |f| f as u64);
+    // SAFETY: 67 号接收信号号、用户态 handler 地址与 flags=0；函数指针由调用方给出。
+    let ret = unsafe { syscall_abi(SYS_SIGACTION, u64::from(signo), h, 0, 0) };
+    if ret < 0 { Err(RTError(ret)) } else { Ok(ret as u64) }
+}
+
+/// 67：注册信号 handler 地址，返回旧 handler（0=默认）。
+///
+/// # Safety
+/// `handler` 必须是当前用户程序可执行的函数地址，或为 0。
+pub unsafe fn sigaction_addr(signo: u32, handler: u64) -> Result<u64, RTError> {
+    if signo == 0 || signo > 32 { return Err(RTError::INVALID); }
+    // SAFETY: 67 号接收信号号、用户态 handler 地址与 flags=0；调用方保证地址契约。
+    let ret = unsafe { syscall_abi(SYS_SIGACTION, u64::from(signo), handler, 0, 0) };
+    if ret < 0 { Err(RTError(ret)) } else { Ok(ret as u64) }
+}
+
+/// 68：从信号 handler 恢复原上下文。
+pub fn sigreturn() -> Result<(), RTError> {
+    // SAFETY: 68 号无参数，只许从内核投递的信号帧调用。
+    let ret = unsafe { syscall_abi(SYS_SIGRETURN, 0, 0, 0, 0) };
+    ret_zero(ret)
+}
+
+/// 73：查 fd 背后的原始句柄。
+pub fn fd_lookup(fd: u32) -> Result<Handle, RTError> {
+    // SAFETY: 73 号只接收 fd 整数。
+    let ret = unsafe { syscall_abi(SYS_FD_LOOKUP, u64::from(fd), 0, 0, 0) };
+    if ret < 0 { Err(RTError(ret)) } else { Ok(ret as u64) }
+}
+
+/// 74：关闭 fd；Pipe 会消费对应端名字。
+pub fn fd_close(fd: u32) -> Result<(), RTError> {
+    // SAFETY: 74 号只接收 fd 整数。
+    let ret = unsafe { syscall_abi(SYS_FD_CLOSE, u64::from(fd), 0, 0, 0) };
+    ret_zero(ret)
+}
+
+/// 76：按 fd 读。
+pub fn fd_read(fd: u32, buf: &mut [u8]) -> Result<usize, RTError> {
+    if buf.len() > COPY_MAX { return Err(RTError::TOOLONG); }
+    // SAFETY: 76 号 rdi=fd、rsi=用户可写缓冲、rdx=长度；safe 层已限长。
+    let ret = unsafe { syscall_abi(SYS_FD_READ, u64::from(fd), buf.as_mut_ptr() as u64, buf.len() as u64, 0) };
+    ret_len(ret)
+}
+
+/// 77：按 fd 写。
+pub fn fd_write(fd: u32, buf: &[u8]) -> Result<usize, RTError> {
+    if buf.len() > COPY_MAX { return Err(RTError::TOOLONG); }
+    // SAFETY: 77 号 rdi=fd、rsi=用户只读缓冲、rdx=长度；safe 层已限长。
+    let ret = unsafe { syscall_abi(SYS_FD_WRITE, u64::from(fd), buf.as_ptr() as u64, buf.len() as u64, 0) };
+    ret_len(ret)
+}
+
+/// 85：创建 Pipe，返回 `[读fd, 写fd]`。
+pub fn pipe2(flags: u32) -> Result<[u32; 2], RTError> {
+    if flags & !O_NONBLOCK != 0 { return Err(RTError::INVALID); }
+    let mut fds = [0u32; 2];
+    // SAFETY: 85 号 rdi=flags、rsi=用户可写 int[2]；safe 层已拒绝未知标志。
+    let ret = unsafe { syscall_abi(SYS_PIPE2, u64::from(flags), fds.as_mut_ptr() as u64, 0, 0) };
+    ret_zero(ret)?;
+    Ok(fds)
+}
+
+/// 86：原子复制 oldfd 到 newfd。
+pub fn dup2(oldfd: u32, newfd: u32) -> Result<u32, RTError> {
+    // SAFETY: 86 号只接收两个 fd 整数，没有用户指针。
+    let ret = unsafe { syscall_abi(SYS_DUP2, u64::from(oldfd), u64::from(newfd), 0, 0) };
+    if ret < 0 { Err(RTError(ret)) } else { Ok(ret as u32) }
+}
+
+/// 87：Pipe `fcntl`，当前支持 F_GETFL=3/F_SETFL=4。
+pub fn fcntl(fd: u32, cmd: u32, arg: u32) -> Result<u32, RTError> {
+    // SAFETY: 87 号只接收 fd/命令/参数整数，没有用户指针。
+    let ret = unsafe { syscall_abi(SYS_FCNTL, u64::from(fd), u64::from(cmd), u64::from(arg), 0) };
+    if ret < 0 { Err(RTError(ret)) } else { Ok(ret as u32) }
 }
 
 /// 30 号：把**串口日志环**的最近整行读进 `buf`。返回 `(行数, 字节数)`。

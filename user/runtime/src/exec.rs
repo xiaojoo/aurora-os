@@ -13,7 +13,8 @@ use crate::elf::{self, Image, PAGE};
 use crate::{
     file_open, file_read, file_stat, handle_close, handle_dup, proc_reap, process_create,
     process_kill, process_start, process_wait, thread_create, vmo_create, vmo_map, vmo_write, Handle, RTError,
-    RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE, ROLE_LOG,
+    RIGHT_READ, RIGHT_CREATE, RIGHT_DUP, RIGHT_TRANSFER, RIGHT_WRITE, ROLE_JOB, ROLE_LOG, MAX_STARTUP_HANDLES,
+    WAIT_MAX_MS,
 };
 
 /// 顺序读块大小（也是头块大小）：4 KiB 够放 e_ehdr(64) + 16 条 phdr(56)。
@@ -116,16 +117,12 @@ pub fn close_segs(segs: &[Handle; elf::MAX_SEGS], n: usize) {
 fn load_inner(fh: Handle) -> Result<Loaded, RTError> {
     let st = match file_stat(fh) {
         Ok(s) => s,
-        Err(e) => {
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
     let buf = chunk();
     let n = match file_read(fh, buf) {
         Ok(n) => n,
-        Err(e) => {
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
     // 解析（段界校验按**整文件**长度，头块只是文件的一段）。
     let img = {
@@ -137,16 +134,12 @@ fn load_inner(fh: Handle) -> Result<Loaded, RTError> {
         };
         match elf::parse(head, st.size() as u64) {
             Ok(i) => i,
-            Err(e) => {
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         }
     };
     let (segs, _) = match elf::create_seg_vmos(&img) {
         Ok(v) => v,
-        Err(e) => {
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
     // 头块里属于段的内容先写一遍，再顺序读剩余块。
     {
@@ -192,34 +185,46 @@ fn load_inner(fh: Handle) -> Result<Loaded, RTError> {
     Ok(Loaded { img, segs, bytes: total })
 }
 
-/// 把装好的镜像启动成一个新进程。返回 `(proc, thread)` 句柄（等待用 proc）。
-///
-/// `console` 是调用方自己的控制台句柄：内部分配一个**副本**（带 `RIGHT_TRANSFER`）
-/// 以 `ROLE_LOG` 转移给子进程——既有产物（hello/shell）认的就是这个角色号。
+/// 启动时显式传递的一条句柄描述。
+#[derive(Clone, Copy)]
+pub struct SpawnHandle {
+    pub role: u32,
+    pub handle: Handle,
+    pub rights: u32,
+}
+
+/// `posix_spawn` 的最小 Aurora 形态：完整 argv 与显式句柄，不继承 ambient 权限。
+pub struct SpawnAttr<'a> {
+    pub argv: &'a [&'a [u8]],
+    pub handles: &'a [SpawnHandle],
+    pub stack_pages: usize,
+}
+
+fn close_owned(own: &[Handle]) {
+    for h in own {
+        if *h != 0 {
+            let _ = handle_close(*h);
+        }
+    }
+}
+
+/// 把装好的镜像启动成一个新进程，返回 Proc 句柄。
 pub fn launch(l: &Loaded, console: Handle, job: Handle, argv0: &[u8]) -> Result<Handle, RTError> {
     launch_args(l, console, job, &[argv0])
 }
 
-/// 同 [`launch`]，但把完整 argv（含 argv[0]）逐字写入 StartupInfo。
+/// 同 [`launch`]，但传递完整 argv（含 argv[0]）。
 pub fn launch_args(l: &Loaded, console: Handle, job: Handle, argv: &[&[u8]]) -> Result<Handle, RTError> {
+    let handles = [SpawnHandle {
+        role: ROLE_LOG,
+        handle: console,
+        rights: RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER,
+    }];
     let proc = process_create(job)?;
-    // 本函数自己建的句柄（栈/SI/控制台副本）。成功与失败都要关：16 号已把需要的页以
-    // 映射/转移的形式交给子进程，父侧这几个句柄再留着只是在吃全局 16 个 VMO 的配额
-    // （实测：三段 ELF 每次 `run` 占 5 个，约第三次起 `vmo_create` 回 -6）。
-    let mut own = [0u64; 3];
-    let r = launch_inner(l, console, job, argv, proc, &mut own);
-    let mut i = 0usize;
-    while i < own.len() {
-        if let Some(h) = own.get(i) {
-            if *h != 0 {
-                let _ = handle_close(*h);
-            }
-        }
-        i += 1;
-    }
+    let mut own = [0u64; 4];
+    let r = start_inner(l, argv, &handles, proc, 1, &mut own);
+    close_owned(&own);
     if r.is_err() {
-        // 16 号拒启（签名/形状）或前面任一步失败，都已留下 Proc 记录。先杀/置终止，
-        // 再等结局并 reap；否则下一次 11 号会撞 Job 额度或进程槽耗尽。
         let _ = process_kill(proc);
         let _ = wait_exit(proc, 1_000);
         let _ = proc_reap(proc);
@@ -227,39 +232,59 @@ pub fn launch_args(l: &Loaded, console: Handle, job: Handle, argv: &[&[u8]]) -> 
     r
 }
 
-fn launch_inner(
+/// 消费已装载镜像并显式传递 argv/句柄；成功后父侧段 VMO 全部关闭。
+pub fn spawn(l: Loaded, job: Handle, attr: &SpawnAttr<'_>) -> Result<Handle, RTError> {
+    let r = spawn_ref(&l, job, attr);
+    close_segs(&l.segs, l.img.nseg);
+    r
+}
+
+/// 借用已装载镜像启动子进程；段 VMO 仍由调用方持有，可在压力测试中复用。
+pub fn spawn_ref(l: &Loaded, job: Handle, attr: &SpawnAttr<'_>) -> Result<Handle, RTError> {
+    if attr.handles.len() > MAX_STARTUP_HANDLES {
+        return Err(RTError::TOOLONG);
+    }
+    let proc = match process_create(job) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let mut own = [0u64; MAX_STARTUP_HANDLES + 3];
+    let r = start_inner(l, attr.argv, attr.handles, proc, attr.stack_pages, &mut own);
+    close_owned(&own);
+    if r.is_err() {
+        let _ = process_kill(proc);
+        let _ = wait_exit(proc, 1_000);
+        let _ = proc_reap(proc);
+    }
+    r
+}
+
+fn start_inner(
     l: &Loaded,
-    console: Handle,
-    _job: Handle,
     argv: &[&[u8]],
+    handles: &[SpawnHandle],
     proc: Handle,
-    own: &mut [u64; 3],
+    stack_pages: usize,
+    own: &mut [Handle],
 ) -> Result<Handle, RTError> {
-    // 逐段映射（14 号；VA 对账在 map_segs 里，内核给了别的地址就明确拒）。
+    if handles.len() > MAX_STARTUP_HANDLES || own.len() < handles.len() + 3 || stack_pages == 0 || stack_pages > 16 {
+        return Err(RTError::TOOLONG);
+    }
     elf::map_segs(proc, &l.img, &l.segs)?;
-    // 栈：一页，放在镜像末尾之后留 4 页空隙（与 execprobe 的布局同一条算式）。
     let stack_va = (l.img.stack_top - PAGE) + 4 * PAGE;
-    let stack_top = stack_va + PAGE;
-    let stack_vmo = vmo_create(1)?;
+    let stack_top = stack_va + PAGE * stack_pages as u64;
+    let stack_vmo = vmo_create(stack_pages)?;
     if let Some(s) = own.get_mut(0) { *s = stack_vmo; }
     vmo_map(proc, stack_vmo, stack_va, true, false)?;
-    // SI 页：头 24 字节 + 一条 ROLE_LOG 描述（控制台的副本）。
     let si = vmo_create(1)?;
     if let Some(s) = own.get_mut(1) { *s = si; }
-    let con_dup = handle_dup(console, RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER)?;
-    if let Some(s) = own.get_mut(2) { *s = con_dup; }
-    // `con_dup` 是 `ROLE_LOG` 转移给子进程的那份：转移成功后内核已接管，父侧**不**再关它（见下方注释）。
-    // **逐字节写，不用 `copy_from_slice`/`to_le_bytes`**：两者都会在 `.rodata` 里落常量
-    // （前者是长度断言的格式化串，后者是临时数组），用户镜像基址在 4 GiB 之上 ⇒
-    // `R_X86_64_32S`（A3 全程撞了四族，统一解法见 ADR-131）。
     let mut hdr = [0u8; SI_HDR];
     put_u32(&mut hdr, 0, u32::from_le_bytes(SI_MAGIC));
-    hdr[4] = 0; // ABI major
+    hdr[4] = 0;
     hdr[5] = 0;
     hdr[6] = ((crate::abi_info() >> 16) & 0xFF) as u8;
     hdr[7] = 0;
-    put_u32(&mut hdr, 8, 1); // nhandles
-    // S2（ADR-115/276）：完整 argv 从页内 280 起，NUL 分隔；内核 16 号校验整段。
+    put_u32(&mut hdr, 8, handles.len() as u32);
     const ARGS_OFF: u64 = 280;
     const ARGS_CAP: usize = 512 - ARGS_OFF as usize;
     if argv.is_empty() || argv.iter().any(|a| a.is_empty()) {
@@ -283,17 +308,22 @@ fn launch_inner(
         vmo_write(si, off, &nul)?;
         off += 1;
     }
-    let mut desc = [0u8; SI_DESC_BYTES];
-    put_u32(&mut desc, 0, ROLE_LOG);
-    put_u64(&mut desc, 8, con_dup);
-    vmo_write(si, SI_OFF_HANDLES as u64, &desc)?;
+    let mut i = 0usize;
+    while i < handles.len() {
+        let h = *handles.get(i).ok_or(RTError::INVALID)?;
+        let dup = handle_dup(h.handle, h.rights)?;
+        if let Some(slot) = own.get_mut(2 + i) { *slot = dup; }
+        let mut desc = [0u8; SI_DESC_BYTES];
+        put_u32(&mut desc, 0, h.role);
+        put_u64(&mut desc, 8, dup);
+        vmo_write(si, (SI_OFF_HANDLES + i * SI_DESC_BYTES) as u64, &desc)?;
+        i += 1;
+    }
     let si_va = stack_top + PAGE;
     let mapped = vmo_map(proc, si, si_va, false, false)?;
-    // 15 号（entry/栈顶来自段表）→ 16 号（首参 = SI 页在子 AS 里的 VA）。
     let th = thread_create(proc, l.img.entry, stack_top, 0)?;
-    let started = process_start(proc, th, si, mapped);
-    let _ = handle_close(th);
-    started?;
+    if let Some(slot) = own.get_mut(2 + handles.len()) { *slot = th; }
+    process_start(proc, th, si, mapped)?;
     Ok(proc)
 }
 
@@ -305,10 +335,94 @@ pub fn wait_exit(proc: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> 
     }
 }
 
+/// 等结局并回收；`None` 表示超时且目标仍在运行。
+pub fn wait_and_reap(proc: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> {
+    match wait_exit(proc, timeout_ms)? {
+        Some(code) => {
+            proc_reap(proc)?;
+            Ok(Some(code))
+        }
+        None => Ok(None),
+    }
+}
+
+/// 为子进程复制 stdin/stdout/stderr；任一失败都关闭已建副本。
+pub fn dup_stdio(console: Handle) -> Result<[Handle; 3], RTError> {
+    let rights = RIGHT_READ | RIGHT_WRITE | RIGHT_DUP | RIGHT_TRANSFER;
+    let a = match handle_dup(console, rights) {
+        Ok(h) => h,
+        Err(e) => return Err(e),
+    };
+    let b = match handle_dup(console, rights) {
+        Ok(h) => h,
+        Err(e) => { let _ = handle_close(a); return Err(e); }
+    };
+    let c = match handle_dup(console, rights) {
+        Ok(h) => h,
+        Err(e) => { let _ = handle_close(a); let _ = handle_close(b); return Err(e); }
+    };
+    Ok([a, b, c])
+}
+
+/// 读取小文件；超缓冲拒绝而不截断。
+pub fn read_small(path: &[u8], buf: &mut [u8]) -> Result<usize, RTError> {
+    let fh = file_open(path, 0)?;
+    let st = match file_stat(fh) {
+        Ok(s) => s,
+        Err(e) => { let _ = handle_close(fh); return Err(e); }
+    };
+    if u64::from(st.size()) > buf.len() as u64 {
+        let _ = handle_close(fh);
+        return Err(RTError::TOOLONG);
+    }
+    let mut n = 0usize;
+    let r = loop {
+        if n == buf.len() { break Ok(n); }
+        let rest = match buf.get_mut(n..) { Some(r) => r, None => break Err(RTError::INVALID) };
+        match file_read(fh, rest) {
+            Ok(0) => break Ok(n),
+            Ok(k) => n += k,
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = handle_close(fh);
+    r
+}
+
+/// 启动 init 并把父 Job 显式转移给它；普通外部命令不走这条授权路径。
+pub fn run_init(path: &[u8], console: Handle, job: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> {
+    let l = load(path)?;
+    let rights = RIGHT_READ | RIGHT_WRITE | RIGHT_DUP | RIGHT_TRANSFER;
+    let handles = [
+        SpawnHandle { role: ROLE_LOG, handle: console, rights },
+        SpawnHandle { role: ROLE_JOB, handle: job, rights: RIGHT_READ | RIGHT_CREATE | RIGHT_DUP | RIGHT_TRANSFER },
+    ];
+    let attr = SpawnAttr { argv: &[path], handles: &handles, stack_pages: 4 };
+    let proc = spawn(l, job, &attr)?;
+    let mut remaining = timeout_ms;
+    let r = loop {
+        let slice = core::cmp::min(remaining, WAIT_MAX_MS);
+        match wait_exit(proc, slice) {
+            Ok(Some(code)) => break Ok(Some(code)),
+            Ok(None) if remaining > slice => remaining -= slice,
+            Ok(None) => break Ok(None),
+            Err(e) => break Err(e),
+        }
+    };
+    match r {
+        Ok(Some(_)) => { let _ = proc_reap(proc); }
+        Ok(None) | Err(_) => {
+            let _ = process_kill(proc);
+            let _ = wait_exit(proc, 1_000);
+            let _ = proc_reap(proc);
+        }
+    }
+    r
+}
+
 /// 一步到位：装 + 起 + 等。返回退出码（`None` = 超时仍未收工）。
 ///
-/// 超时返回 `None`，但会先终止并回收目标：与主流子进程超时 API 一致，
-/// shell 仍可提示 "还在跑" 的历史结果，同时不留下进程/AS/Job 额度泄漏。
+/// 超时返回 `None`，但会先终止并回收目标：与主流子进程超时 API 一致。
 pub fn run(path: &[u8], console: Handle, job: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> {
     run_args(path, console, job, timeout_ms, &[path])
 }
@@ -323,16 +437,11 @@ pub fn run_args(path: &[u8], console: Handle, job: Handle, timeout_ms: u64, argv
             return Err(e);
         }
     };
-    // 16 号之后段 VMO 已由内核 `adopt_asmaps` 接管映射，父侧句柄不再需要。
     close_segs(&l.segs, l.img.nseg);
     let r = wait_exit(proc, timeout_ms);
     match r {
-        Ok(Some(_)) => {
-            // 成功后内核已关掉 `proc` 句柄，不再 handle_close；失败（比如已被别处收过）无害，忽略。
-            let _ = proc_reap(proc);
-        }
+        Ok(Some(_)) => { let _ = proc_reap(proc); }
         Ok(None) | Err(_) => {
-            // 超时或等待失败都不能留下在跑目标：先杀，再有界等结局，最后 reap。
             let _ = process_kill(proc);
             let _ = wait_exit(proc, 1_000);
             let _ = proc_reap(proc);

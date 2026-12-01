@@ -1,0 +1,47 @@
+#!/bin/sh
+# WSL-side Aurora musl driver using the pinned NDK Clang/LLD.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(wslpath -w "$ROOT" | tr '\\' '/')
+PREFIX="$ROOT/toolchain-aurora"
+SRC="$ROOT/src/musl-1.2.5-aurora"
+OBJ="$ROOT/obj-aurora"
+CC="${AURORA_CC:-/mnt/d/Program/AndroidSdk/ndk/26.2.11394342/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe}"
+compile_only=0
+relocatable=0
+for arg in "$@"; do
+    case "$arg" in
+        -c|-E|-S|-fsyntax-only) compile_only=1 ;;
+        -r|-Wl,-r|-Wl,-r,*) relocatable=1 ;;
+    esac
+done
+COMMON="--target=x86_64-linux-musl -nostdinc -isystem $PREFIX/include -isystem $SRC/arch/x86_64 -isystem $SRC/arch/generic -isystem $SRC/src/include -isystem $SRC/src/internal -fno-pie -fno-pic -mcmodel=large -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -msoft-float -fno-vectorize -fno-slp-vectorize -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables"
+if test "$relocatable" = 1; then
+    exec "$CC" $COMMON "$@"
+fi
+if test "$compile_only" = 1; then
+    set +e
+    "$CC" $COMMON "$@"
+    status=$?
+    set -e
+    if test "$status" = 0; then
+        for arg in "$@"; do
+            case "$arg" in
+                -Wp,-MD,*) sed -i -e 's#\([A-Za-z]\):/#/mnt/\L\1/#g' -e 's/\r$//' "${arg#-Wp,-MD,}" ;;
+                -MD,*) sed -i -e 's#\([A-Za-z]\):/#/mnt/\L\1/#g' -e 's/\r$//' "${arg#-MD,}" ;;
+            esac
+        done
+    fi
+    exit "$status"
+fi
+if test -n "${AURORA_LINK_MAP:-}"; then
+    set -- "$@" -Wl,-Map,"$AURORA_LINK_MAP"
+fi
+exec "$CC" $COMMON -static -nostdlib \
+    "$PREFIX/lib/crt1.o" "$PREFIX/lib/crti.o" "$@" \
+    -L"$PREFIX/lib" -L"$ROOT/toolchain/lib" \
+    -Wl,--start-group -lc -lclang_rt.builtins -Wl,--end-group \
+    "$ROOT/busybox_stubs.o" \
+    "$PREFIX/lib/crtn.o" \
+    -Wl,-T,"$ROOT/aurora.ld" -Wl,--gc-sections -Wl,--build-id=none \
+    -Wl,-z,noexecstack -Wl,-z,max-page-size=0x1000

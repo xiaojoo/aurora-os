@@ -164,48 +164,6 @@ impl<'a> Initramfs<'a> {
         self.entries
     }
 
-    pub fn dir_offset_of(&self, path: &str) -> Option<u32> {
-        let path = valid_path(path).ok()?;
-        if path == b"/" { return Some(u32::MAX); }
-        let wanted = &path[1..];
-        let mut offset = 0usize;
-        loop {
-            let (record, next) = record_at(self.image, offset).ok()?;
-            offset = next;
-            let name = &self.image[record.name..record.name + record.name_len];
-            if name == b"TRAILER!!!" { return None; }
-            if name.strip_prefix(b"/").unwrap_or(name) == wanted {
-                return if record.kind == EntryKind::Dir { Some(record.name as u32) } else { None };
-            }
-        }
-    }
-
-    pub fn dir_path(&self, dir_offset: u32) -> Option<&[u8]> {
-        if dir_offset == u32::MAX { return Some(b"/"); }
-        let (record, _) = record_at(self.image, dir_offset as usize).ok()?;
-        Some(&self.image[record.name..record.name + record.name_len])
-    }
-
-    pub fn child_at(&self, dir_offset: u32, index: usize) -> Option<(&[u8], Entry)> {
-        let dir = self.dir_path(dir_offset)?;
-        let prefix = if dir == b"/" { &dir[..1] } else { dir };
-        let mut seen = 0usize;
-        let mut offset = 0usize;
-        loop {
-            let (record, next) = record_at(self.image, offset).ok()?;
-            offset = next;
-            let name = &self.image[record.name..record.name + record.name_len];
-            if name == b"TRAILER!!!" { return None; }
-            let name = name.strip_prefix(b"/").unwrap_or(name);
-            let rest = if dir == b"/" { name } else { name.strip_prefix(prefix).and_then(|r| r.strip_prefix(b"/"))? };
-            if rest.is_empty() || rest.contains(&b'/') { continue; }
-            if seen == index {
-                return Some((rest, Entry { kind: record.kind, mode: record.mode, size: record.size as u32 }));
-            }
-            seen += 1;
-        }
-    }
-
     pub fn lookup(&self, path: &str) -> Result<Entry, InitramfsError> {
         let path = valid_path(path)?;
         if path == b"/" {
@@ -254,11 +212,7 @@ impl<'a> Initramfs<'a> {
     }
 }
 
-impl<'a> File<'a> {
-    pub fn as_slice(&self) -> &'a [u8] {
-        self.data
-    }
-
+impl File<'_> {
     pub fn size(&self) -> u32 {
         self.data.len() as u32
     }

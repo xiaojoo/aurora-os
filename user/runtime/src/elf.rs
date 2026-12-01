@@ -14,10 +14,12 @@ use crate::{vmo_create, vmo_map, vmo_write, Handle, RTError};
 
 /// 页大小（与内核 mm::PAGE 同值，两侧独立声明）。
 pub const PAGE: u64 = 4096;
-/// 允许的段数上限（hello/probe/fileprobe/shell/execprobe 都 ≤ 4）。
-pub const MAX_SEGS: usize = 8;
+/// 用户态装载器可分段的槽数；单个 PT_LOAD 会按内核 16 页映射上限拆开。
+pub const MAX_SEGS: usize = 16;
 /// 单段页数上限（8 MiB——用户窗口 1 MiB 的总量远小于此，仅作防呆）。
 pub const MAX_SEG_PAGES: usize = 2048;
+/// 与内核 MAX_AS_MAP_PAGES/MAX_VMO_PAGES 同值的分批上限。
+pub const MAP_PAGES: usize = 16;
 
 pub const EHDR_BYTES: usize = 64;
 pub const PHDR_BYTES: usize = 56;
@@ -126,18 +128,28 @@ pub fn parse(b: &[u8], file_len: u64) -> Result<Image, RTError> {
         if pages == 0 || pages > MAX_SEG_PAGES {
             return Err(RTError::TOOLONG);
         }
-        if img.nseg >= MAX_SEGS {
-            return Err(RTError::TOOLONG);
+        let mut done = 0usize;
+        while done < pages {
+            let take = (pages - done).min(MAP_PAGES);
+            let file_done = done as u64 * PAGE;
+            let chunk_filesz = if file_done >= filesz { 0 } else { (filesz - file_done).min(take as u64 * PAGE) };
+            let chunk_memsz = (memsz - file_done).min(take as u64 * PAGE);
+            let chunk_off = off.checked_add(file_done).ok_or(RTError::INVALID)?;
+            let chunk_va = va.checked_add(file_done).ok_or(RTError::INVALID)?;
+            if img.nseg >= MAX_SEGS {
+                return Err(RTError::TOOLONG);
+            }
+            img.segs[img.nseg] = Seg {
+                off: chunk_off,
+                va: chunk_va,
+                filesz: chunk_filesz,
+                memsz: chunk_memsz,
+                w: (flags & 2 != 0) as u64,
+                x: (flags & 1 != 0) as u64,
+            };
+            img.nseg += 1;
+            done += take;
         }
-        img.segs[img.nseg] = Seg {
-            off,
-            va,
-            filesz,
-            memsz,
-            w: (flags & 2 != 0) as u64,
-            x: (flags & 1 != 0) as u64,
-        };
-        img.nseg += 1;
         max_end = max_end.max(va + memsz);
     }
     if img.nseg == 0 || !img.segs.iter().take(img.nseg).any(|s| s.x != 0) {

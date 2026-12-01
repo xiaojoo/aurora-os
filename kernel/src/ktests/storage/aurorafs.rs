@@ -1,0 +1,1228 @@
+use core::cell::{Cell, RefCell};
+
+use crate::filesystem::aurorafs::{self, BlockStore};
+use crate::filesystem::vfs::{Block, BlockError, DiskKey, SECTOR_BYTES};
+use crate::ktest;
+use host_aurorafs::alloc::{self, AllocatorRecord, CowAllocator};
+use host_aurorafs::data::DataError;
+use host_aurorafs::{encode_slot, BlockData, SelectionReason, Slot, StoreError, Superblock};
+#[cfg(feature = "aurorafs-ro")]
+use crate::{handle, sched};
+#[cfg(feature = "aurorafs-ro")]
+use host_aurorafs::btree::{BTree, SequentialNodeAllocator};
+#[cfg(feature = "aurorafs-ro")]
+use host_aurorafs::namespace::{self, EntryKind, InodeRecord, RootManifest};
+
+struct TestDisk {
+    bytes: RefCell<[u8; SECTOR_BYTES * 28]>,
+    events: RefCell<[u8; 16]>,
+    event_count: Cell<u32>,
+    flushes: Cell<u32>,
+    fail_flush: Cell<bool>,
+}
+
+impl TestDisk {
+    fn new() -> Self {
+        Self {
+            bytes: RefCell::new([0u8; SECTOR_BYTES * 28]),
+            events: RefCell::new([0u8; 16]),
+            event_count: Cell::new(0),
+            flushes: Cell::new(0),
+            fail_flush: Cell::new(false),
+        }
+    }
+
+    fn event(&self, kind: u8) {
+        let index = self.event_count.get() as usize;
+        if index < self.events.borrow().len() {
+            self.events.borrow_mut()[index] = kind;
+            self.event_count.set(index as u32 + 1);
+        }
+    }
+
+    fn reset_events(&self) {
+        self.events.borrow_mut().fill(0);
+        self.event_count.set(0);
+        self.flushes.set(0);
+    }
+}
+
+impl Block for TestDisk {
+    fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), BlockError> {
+        let start = lba as usize * SECTOR_BYTES;
+        let end = start + dst.len();
+        let bytes = self.bytes.borrow();
+        let source = bytes.get(start..end).ok_or(BlockError::Refused)?;
+        dst.copy_from_slice(source);
+        Ok(())
+    }
+
+    fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), BlockError> {
+        self.event(match lba {
+            0 | 1 => 1,
+            2 | 3 => 2,
+            _ => 4,
+        });
+        let start = lba as usize * SECTOR_BYTES;
+        let end = start + src.len();
+        let mut bytes = self.bytes.borrow_mut();
+        let target = bytes.get_mut(start..end).ok_or(BlockError::Refused)?;
+        target.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
+        self.event(3);
+        self.flushes.set(self.flushes.get() + 1);
+        if self.fail_flush.get() { Err(BlockError::NotSettled) } else { Ok(()) }
+    }
+
+    fn disk_key(&self) -> DiskKey {
+        DiskKey::Mem
+    }
+}
+
+fn seed_transaction(disk: &TestDisk) -> bool {
+    let root = Superblock {
+        feature_flags: 0x5a5a,
+        generation: 7,
+        root_lba: 0x1234,
+        root_generation: 7,
+        snapshot_id: 0x8877,
+        snapshot_parent: 0,
+    };
+    let record = AllocatorRecord { slot: Slot::A, generation: 7, used: 1, bitmap: [1, 0, 0, 0] };
+    let mut root_bytes = [0u8; SECTOR_BYTES];
+    let mut record_bytes = [0u8; SECTOR_BYTES];
+    encode_slot(&root, &mut root_bytes).is_ok()
+        && alloc::encode_record_sector(&record, &mut record_bytes).is_ok()
+        && disk.write_sectors(0, &root_bytes).is_ok()
+        && disk.write_sectors(2, &record_bytes).is_ok()
+}
+
+fn t_aurorafs_transaction() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-transaction: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-transaction: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let layout_ok = matches!(BlockStore::new(&disk, 0, 0, 2, 3), Err(BlockError::Refused))
+        && matches!(BlockStore::new(&disk, 0, 1, 1, 3), Err(BlockError::Refused));
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-transaction: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-transaction: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 0x9999, root_generation: 8, ..current.root.superblock };
+    let published = match aurorafs::publish_transaction(&store, &current, &next, &record) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-transaction: 发布失败 {:?}", error);
+            return false;
+        }
+    };
+    let order_ok = disk.event_count.get() == 4
+        && disk.events.borrow()[..4] == [2, 3, 1, 3]
+        && disk.flushes.get() == 2;
+    let selected = aurorafs::read_transaction(&store);
+    let selected_ok = matches!(selected, Ok(value) if value.root.slot == Slot::B && value.allocator == record);
+
+    disk.fail_flush.set(true);
+    let mut restored = CowAllocator::<128>::new();
+    let next_record = if restored.restore_record(record).is_ok() {
+        restored.allocate(1).map(|_| restored.record())
+    } else {
+        Err(alloc::AllocError::InvalidRecord)
+    };
+    let failed_ok = match next_record {
+        Ok(next_record) => {
+            let next_root = Superblock { generation: 9, root_generation: 9, ..next };
+            matches!(
+                aurorafs::publish_transaction(&store, &published, &next_root, &next_record),
+                Err(StoreError::Io(BlockError::NotSettled))
+            )
+        }
+        Err(_) => false,
+    };
+    let recovered = aurorafs::read_transaction(&store);
+    let fallback_ok = matches!(recovered, Ok(value) if value.root.slot == Slot::B && value.allocator == record);
+    let ok = layout_ok && order_ok && selected_ok && failed_ok && fallback_ok;
+    crate::log_info!(
+        "aurorafs-transaction: 布局={} 顺序={} 选择={} 首flush失败={} 回退={} ⇒ {}",
+        layout_ok, order_ok, selected_ok, failed_ok, fallback_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-transaction: 判据不成立");
+    }
+    ok
+}
+
+fn t_aurorafs_data_transaction() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-data: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-data: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-data: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-data: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let data = [0xa5; SECTOR_BYTES];
+    let published = match aurorafs::publish_data_transaction(&store, &current, 4, &data, &next, &record) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-data: 发布失败 {:?}", error);
+            return false;
+        }
+    };
+    let order_ok = disk.event_count.get() == 6
+        && disk.events.borrow()[..6] == [4, 3, 2, 3, 1, 3]
+        && disk.flushes.get() == 3;
+    let mut readback = [0u8; SECTOR_BYTES];
+    let readback_ok = disk.read_sectors(4, &mut readback).is_ok() && readback == data;
+    let selected = aurorafs::read_transaction(&store);
+    let selected_ok = matches!(selected, Ok(value) if value.root.slot == Slot::B && value.root.superblock.root_lba == 4);
+    let events_before_overlap = disk.event_count.get();
+    let overlap_ok = matches!(store.write_data(0, &data), Err(BlockError::Refused))
+        && disk.event_count.get() == events_before_overlap;
+
+    disk.fail_flush.set(true);
+    let mut restored = CowAllocator::<128>::new();
+    let next_record = if restored.restore_record(record).is_ok() {
+        restored.allocate(1).map(|_| restored.record())
+    } else {
+        Err(alloc::AllocError::InvalidRecord)
+    };
+    let failed_ok = match next_record {
+        Ok(next_record) => {
+            let next_root = Superblock { generation: 9, root_lba: 5, root_generation: 9, ..next };
+            matches!(
+                aurorafs::publish_data_transaction(&store, &published, 5, &[0x5a; SECTOR_BYTES], &next_root, &next_record),
+                Err(StoreError::Io(BlockError::NotSettled))
+            )
+        }
+        Err(_) => false,
+    };
+    let recovered = aurorafs::read_transaction(&store);
+    let fallback_ok = matches!(recovered, Ok(value) if value.root.slot == Slot::B && value.root.superblock.root_lba == 4);
+    let ok = order_ok && readback_ok && selected_ok && overlap_ok && failed_ok && fallback_ok;
+    crate::log_info!(
+        "aurorafs-data: 顺序={} 回读={} 选择={} 重叠拒绝={} 数据flush失败={} 回退={} ⇒ {}",
+        order_ok, readback_ok, selected_ok, overlap_ok, failed_ok, fallback_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-data: 判据不成立");
+    }
+    ok
+}
+
+fn t_aurorafs_data_object() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-object: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-object: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-object: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-object: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let mut payload = [0u8; SECTOR_BYTES * 2];
+    payload[..600].fill(0x5a);
+    let published = match aurorafs::publish_data_object_transaction(
+        &store, &current, 4, 600, &payload, &next, &record,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-object: 发布失败 {:?}", error);
+            return false;
+        }
+    };
+    let order_ok = disk.event_count.get() == 7
+        && disk.events.borrow()[..7] == [4, 4, 3, 2, 3, 1, 3]
+        && disk.flushes.get() == 3;
+    let mut readback = [0u8; SECTOR_BYTES * 2];
+    let read_ok = aurorafs::read_data_object(&store, 4, 8, &mut readback).is_ok();
+    let readback_ok = read_ok && readback == payload;
+
+    let mut sector = [0u8; SECTOR_BYTES];
+    let corrupt_result = if disk.read_sectors(6, &mut sector).is_ok() {
+        sector[700 - SECTOR_BYTES] = 1;
+        if disk.write_sectors(6, &sector).is_ok() {
+            aurorafs::read_data_object(&store, 4, 8, &mut readback)
+        } else {
+            Err(StoreError::Io(BlockError::Refused))
+        }
+    } else {
+        Err(StoreError::Io(BlockError::Refused))
+    };
+    let corrupt_ok = matches!(
+        corrupt_result,
+        Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::Padding)))
+    );
+    if !corrupt_ok {
+        crate::log_info!("aurorafs-object: 填充篡改读数={:?}", corrupt_result);
+    }
+
+    disk.fail_flush.set(true);
+    let mut restored = CowAllocator::<128>::new();
+    let next_record = if restored.restore_record(record).is_ok() {
+        restored.allocate(1).map(|_| restored.record())
+    } else {
+        Err(alloc::AllocError::InvalidRecord)
+    };
+    let failed_ok = match next_record {
+        Ok(next_record) => {
+            let next_root = Superblock { generation: 9, root_lba: 7, root_generation: 9, ..next };
+            matches!(
+                aurorafs::publish_data_object_transaction(
+                    &store, &published, 7, 1024, &[0x66; SECTOR_BYTES * 2], &next_root, &next_record,
+                ),
+                Err(StoreError::Io(BlockError::NotSettled))
+            )
+        }
+        Err(_) => false,
+    };
+    let recovered = aurorafs::read_transaction(&store);
+    let fallback_ok = matches!(recovered, Ok(value) if value.root.slot == Slot::B && value.root.superblock.root_lba == 4);
+    let ok = order_ok && readback_ok && corrupt_ok && failed_ok && fallback_ok;
+    crate::log_info!(
+        "aurorafs-object: 顺序={} 回读={} 填充篡改拒绝={} 数据flush失败={} 回退={} ⇒ {}",
+        order_ok, readback_ok, corrupt_ok, failed_ok, fallback_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-object: 判据不成立");
+    }
+    ok
+}
+
+fn t_aurorafs_writeback() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-writeback: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-writeback: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let mut current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-writeback: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-writeback: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let mut payload = [0u8; SECTOR_BYTES * 2];
+    payload[..600].fill(0x5a);
+    let staged = match aurorafs::stage_data_object(&store, &current, 4, 600, &payload, &next, &record) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-writeback: 暂存失败 {:?}", error);
+            return false;
+        }
+    };
+    let stage_ok = disk.flushes.get() == 0
+        && disk.event_count.get() == 2
+        && disk.events.borrow()[..2] == [4, 4]
+        && matches!(aurorafs::read_transaction(&store), Ok(value) if value == current);
+    let mut queue = match host_aurorafs::writeback::WritebackQueue::<2>::new(1024, 2048) {
+        Ok(value) => value,
+        Err(_) => {
+            crate::log_fatal!("aurorafs-writeback: 水位无效");
+            return false;
+        }
+    };
+    let enqueue_ok = queue.enqueue(staged).is_ok() && queue.writeback_needed() && !queue.backpressured();
+    let pump_result = queue.pump(&store, &mut current);
+    let pump_ok = matches!(pump_result, Ok(Some(value)) if value.root.slot == Slot::B)
+        && disk.flushes.get() == 3
+        && queue.is_empty()
+        && queue.dirty_bytes() == 0;
+
+    let mut restored = CowAllocator::<128>::new();
+    let next_record = if restored.restore_record(record).is_ok() {
+        restored.allocate(1).map(|_| restored.record())
+    } else {
+        Err(alloc::AllocError::InvalidRecord)
+    };
+    let retry_ok = match next_record {
+        Ok(next_record) => {
+            let next_root = Superblock { generation: 9, root_lba: 7, root_generation: 9, ..next };
+            match aurorafs::stage_data_object(&store, &current, 7, 600, &payload, &next_root, &next_record) {
+                Ok(staged) => {
+                    if queue.enqueue(staged).is_err() {
+                        false
+                    } else {
+                        disk.fail_flush.set(true);
+                        let failed = queue.pump(&store, &mut current);
+                        let retained = matches!(failed, Err(StoreError::Io(BlockError::NotSettled)))
+                            && queue.len() == 1
+                            && queue.dirty_bytes() == 1024
+                            && matches!(aurorafs::read_transaction(&store), Ok(value) if value == current);
+                        disk.fail_flush.set(false);
+                        retained && queue.pump(&store, &mut current).is_ok() && queue.is_empty()
+                    }
+                }
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    };
+    let ok = stage_ok && enqueue_ok && pump_ok && retry_ok;
+    crate::log_info!(
+        "aurorafs-writeback: 暂存={} 入队={} pump={} 失败重试={} ⇒ {}",
+        stage_ok, enqueue_ok, pump_ok, retry_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-writeback: 判据不成立");
+    }
+    ok
+}
+
+fn t_aurorafs_replica() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-replica: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-replica: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-replica: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-replica: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let mut payload = [0u8; SECTOR_BYTES * 2];
+    payload[..600].fill(0x5a);
+    if aurorafs::publish_replicated_data_object_transaction(
+        &store, &current, 4, 7, 600, &payload, &next, &record,
+    ).is_err() {
+        crate::log_fatal!("aurorafs-replica: 发布失败");
+        return false;
+    }
+    let order_ok = disk.event_count.get() == 9
+        && disk.events.borrow()[..9] == [4, 4, 4, 4, 3, 2, 3, 1, 3]
+        && disk.flushes.get() == 3;
+    let mut primary = [0u8; SECTOR_BYTES * 2];
+    let mut replica = [0u8; SECTOR_BYTES * 2];
+    let read_ok = aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok();
+    let readback_ok = read_ok && primary == payload && replica == payload;
+
+    let mut sector = [0u8; SECTOR_BYTES];
+    let primary_corrupt_ok = if disk.read_sectors(5, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(5, &sector).is_ok()
+            && matches!(
+                aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::PrimaryPayload)))
+            )
+    } else {
+        false
+    };
+    let primary_restore_ok = disk.write_sectors(5, &payload[..SECTOR_BYTES]).is_ok();
+    let replica_corrupt_ok = if disk.read_sectors(8, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(8, &sector).is_ok()
+            && matches!(
+                aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::ReplicaPayload)))
+            )
+    } else {
+        false
+    };
+    let events_before_overlap = disk.event_count.get();
+    let overlap_ok = matches!(
+        aurorafs::publish_replicated_data_object_transaction(
+            &store, &current, 4, 5, 600, &payload, &next, &record,
+        ),
+        Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::ReplicaMismatch)))
+    ) && disk.event_count.get() == events_before_overlap;
+    let ok = order_ok && readback_ok && primary_corrupt_ok && primary_restore_ok
+        && replica_corrupt_ok && overlap_ok;
+    crate::log_info!(
+        "aurorafs-replica: 顺序={} 回读={} 主payload拒绝={} 副本payload拒绝={} 重叠拒绝={} ⇒ {}",
+        order_ok, readback_ok, primary_corrupt_ok, replica_corrupt_ok, overlap_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-replica: 判据不成立");
+    }
+    ok
+}
+
+fn t_aurorafs_scrub() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-scrub: 种子写入失败");
+        return false;
+    }
+    disk.reset_events();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-scrub: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-scrub: 配对初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut allocator = CowAllocator::<128>::new();
+    if allocator.restore_record(current.allocator).is_err() || allocator.allocate(4).is_err() {
+        crate::log_fatal!("aurorafs-scrub: 分配器事务失败");
+        return false;
+    }
+    let record = allocator.record();
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let mut payload = [0u8; SECTOR_BYTES * 2];
+    payload[..600].fill(0x5a);
+    if aurorafs::publish_replicated_data_object_transaction(
+        &store, &current, 4, 7, 600, &payload, &next, &record,
+    ).is_err() {
+        crate::log_fatal!("aurorafs-scrub: 发布失败");
+        return false;
+    }
+    let mut primary = [0u8; SECTOR_BYTES * 2];
+    let mut replica = [0u8; SECTOR_BYTES * 2];
+    let clean_flushes = disk.flushes.get();
+    let clean_ok = matches!(
+        aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+        Ok(host_aurorafs::ScrubResult::Clean)
+    ) && disk.flushes.get() == clean_flushes;
+
+    let mut sector = [0u8; SECTOR_BYTES];
+    let before = disk.flushes.get();
+    let primary_ok = if disk.read_sectors(5, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(5, &sector).is_ok()
+            && matches!(
+                aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Ok(host_aurorafs::ScrubResult::PrimaryRepaired)
+            )
+            && disk.flushes.get() == before + 1
+            && aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok()
+    } else {
+        false
+    };
+    let before = disk.flushes.get();
+    let replica_ok = if disk.read_sectors(8, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(8, &sector).is_ok()
+            && matches!(
+                aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Ok(host_aurorafs::ScrubResult::ReplicaRepaired)
+            )
+            && disk.flushes.get() == before + 1
+            && aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok()
+    } else {
+        false
+    };
+    let before = disk.flushes.get();
+    let header_ok = if disk.read_sectors(7, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(7, &sector).is_ok()
+            && matches!(
+                aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Ok(host_aurorafs::ScrubResult::ReplicaRepaired)
+            )
+            && disk.flushes.get() == before + 1
+            && aurorafs::read_replicated_data_object(&store, 4, 8, &mut primary, &mut replica).is_ok()
+    } else {
+        false
+    };
+
+    let mut corrupted = payload;
+    corrupted[300] ^= 1;
+    let double_ok = disk.write_sectors(5, &corrupted[..SECTOR_BYTES]).is_ok()
+        && disk.write_sectors(8, &corrupted[..SECTOR_BYTES]).is_ok()
+        && matches!(
+            aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+            Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::BothPayload)))
+        );
+    let primary_header_ok = if disk.read_sectors(4, &mut sector).is_ok() {
+        sector[300] ^= 1;
+        disk.write_sectors(4, &sector).is_ok()
+            && matches!(
+                aurorafs::scrub_replicated_data_object(&store, 4, 8, &mut primary, &mut replica),
+                Err(StoreError::Format(host_aurorafs::FormatError::DataObject(DataError::PrimaryHeader)))
+            )
+    } else {
+        false
+    };
+    let ok = clean_ok && primary_ok && replica_ok && header_ok && double_ok && primary_header_ok;
+    crate::log_info!(
+        "aurorafs-scrub: clean={} 主修复={} 副本修复={} 副本头修复={} 双坏拒绝={} 主头拒绝={} ⇒ {}",
+        clean_ok, primary_ok, replica_ok, header_ok, double_ok, primary_header_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-scrub: 判据不成立");
+    }
+    ok
+}
+
+fn t_aurorafs_snapshot() -> bool {
+    let mut allocator = CowAllocator::<128>::new();
+    let mut table = host_aurorafs::snapshot::SnapshotTable::<4>::new();
+    let mut capture_ok = true;
+    for id in 1..=4 {
+        if allocator.allocate(1).is_err() || table.capture(id, &allocator).is_err() {
+            capture_ok = false;
+            break;
+        }
+    }
+    let mut restore_ok = capture_ok;
+    if restore_ok {
+        for id in 1..=4 {
+            let mut restored = CowAllocator::<128>::new();
+            if table.restore(id, &mut restored).is_err()
+                || restored.generation() != id
+                || restored.used() != id as u32
+                || restored.record() != table.get(id).unwrap().record
+            {
+                restore_ok = false;
+                break;
+            }
+        }
+    }
+    let mut refs_ok = table.pin(2).is_ok()
+        && matches!(table.release(2), Err(host_aurorafs::snapshot::SnapshotError::Pinned))
+        && table.unpin(2).is_ok()
+        && table.restore(2, &mut allocator).is_ok()
+        && table.unpin(2).is_ok()
+        && matches!(table.restore(2, &mut allocator), Err(host_aurorafs::snapshot::SnapshotError::Unpinned))
+        && table.release(2).is_ok();
+    let mut duplicate_ok = matches!(table.capture(1, &allocator), Err(host_aurorafs::snapshot::SnapshotError::Duplicate));
+    let mut full_ok = true;
+    for id in 5..=5 {
+        if table.capture(id, &allocator).is_err() {
+            full_ok = false;
+            break;
+        }
+    }
+    duplicate_ok = duplicate_ok && full_ok
+        && matches!(table.capture(9, &allocator), Err(host_aurorafs::snapshot::SnapshotError::Full));
+    refs_ok = refs_ok && duplicate_ok;
+    let ok = capture_ok && restore_ok && refs_ok;
+    crate::log_info!(
+        "aurorafs-snapshot: 捕获={} 四代恢复={} 引用与容量={} ⇒ {}",
+        capture_ok, restore_ok, refs_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-snapshot: 判据不成立");
+    }
+    ok
+}
+
+fn t_aurorafs_btree() -> bool {
+    let disk = TestDisk::new();
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-btree: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let mut nodes = host_aurorafs::btree::SequentialNodeAllocator::new(4);
+    let mut tree = match host_aurorafs::btree::BTree::new(&store, &mut nodes) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-btree: 建树失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut insert_ok = true;
+    for key in 0..16u64 {
+        if tree.insert(key, key + 100).is_err() {
+            insert_ok = false;
+            break;
+        }
+    }
+    let height_ok = insert_ok && tree.height().is_ok_and(|height| height == 1);
+    let mut lookup_ok = height_ok;
+    if lookup_ok {
+        for key in 0..16u64 {
+            if !matches!(tree.lookup(key), Ok(Some(value)) if value == key + 100) {
+                lookup_ok = false;
+                break;
+            }
+        }
+    }
+    let old_root = tree.root();
+    let update_ok = lookup_ok && tree.insert(8, 999).is_ok()
+        && matches!(tree.lookup(8), Ok(Some(999)))
+        && matches!(tree.lookup_from(old_root, 8), Ok(Some(108)));
+    let ok = insert_ok && height_ok && lookup_ok && update_ok;
+    crate::log_info!(
+        "aurorafs-btree: 插入={} 根分裂={} 查找={} COW旧root={} ⇒ {}",
+        insert_ok, height_ok, lookup_ok, update_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-btree: 判据不成立");
+    }
+    ok
+}
+
+#[cfg(feature = "aurorafs-ro")]
+fn aurora_inode(kind: EntryKind, path: &[u8], data_lba: u64, size_bytes: u64) -> InodeRecord {
+    let mut record = InodeRecord {
+        kind,
+        path: [0u8; namespace::PATH_FIELD_BYTES],
+        path_len: path.len() as u16,
+        data_lba,
+        size_bytes,
+    };
+    record.path[..path.len()].copy_from_slice(path);
+    record
+}
+
+#[cfg(feature = "aurorafs-ro")]
+fn t_aurorafs_mount() -> bool {
+    let disk = TestDisk::new();
+    if !seed_transaction(&disk) {
+        crate::log_fatal!("aurorafs-mount: 种子写入失败");
+        return false;
+    }
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let current = match aurorafs::read_transaction(&store) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let mut nodes = SequentialNodeAllocator::new(16);
+    let mut tree = match BTree::new(&store, &mut nodes) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let mut root_inode = InodeRecord {
+        kind: EntryKind::Dir,
+        path: [0u8; namespace::PATH_FIELD_BYTES],
+        path_len: 1,
+        data_lba: 0,
+        size_bytes: 0,
+    };
+    root_inode.path[0] = b'/';
+    let mut file_inode = InodeRecord {
+        kind: EntryKind::File,
+        path: [0u8; namespace::PATH_FIELD_BYTES],
+        path_len: 11,
+        data_lba: 24,
+        size_bytes: 600,
+    };
+    file_inode.path[..11].copy_from_slice(b"/AURORA.TXT");
+    let root_bytes = match namespace::encode_inode(&root_inode) { Ok(value) => value, Err(_) => return false };
+    let file_bytes = match namespace::encode_inode(&file_inode) { Ok(value) => value, Err(_) => return false };
+    if disk.write_sectors(10, &root_bytes).is_err() || disk.write_sectors(11, &file_bytes).is_err()
+        || tree.insert(namespace::path_hash(b"/").unwrap(), 10).is_err()
+        || tree.insert(namespace::path_hash(b"/AURORA.TXT").unwrap(), 11).is_err()
+    {
+        return false;
+    }
+    let nested = [
+        aurora_inode(EntryKind::Dir, b"/D", 0, 0),
+        aurora_inode(EntryKind::File, b"/D/A.TXT", 24, 600),
+        aurora_inode(EntryKind::Dir, b"/D/SUB", 0, 0),
+        aurora_inode(EntryKind::File, b"/D/SUB/B.TXT", 24, 600),
+    ];
+    for (index, inode) in nested.iter().enumerate() {
+        let bytes = match namespace::encode_inode(inode) { Ok(value) => value, Err(_) => return false };
+        let lba = 12 + index as u64;
+        if disk.write_sectors(lba, &bytes).is_err()
+            || tree.insert(namespace::path_hash(inode.path().unwrap().as_bytes()).unwrap(), lba).is_err()
+        {
+            return false;
+        }
+    }
+    let manifest = RootManifest { btree_root_lba: tree.root(), entry_count: 6 };
+    let manifest_bytes = match namespace::encode_manifest(&manifest) { Ok(value) => value, Err(_) => return false };
+    let manifest_header = match host_aurorafs::data::encode_header(8, 512, &manifest_bytes) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let mut payload = [0u8; SECTOR_BYTES * 2];
+    for (index, byte) in payload[..600].iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
+    let data_header = match host_aurorafs::data::encode_header(8, 600, &payload) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    if disk.write_sectors(4, &manifest_header).is_err()
+        || disk.write_sectors(5, &manifest_bytes).is_err()
+        || disk.write_sectors(24, &data_header).is_err()
+        || disk.write_sectors(25, &payload[..SECTOR_BYTES]).is_err()
+        || disk.write_sectors(26, &payload[SECTOR_BYTES..]).is_err()
+    {
+        return false;
+    }
+    let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
+    let record = AllocatorRecord { slot: Slot::B, generation: 8, used: 5, bitmap: [0x1f, 0, 0, 0] };
+    if aurorafs::publish_transaction(&store, &current, &next, &record).is_err() {
+        return false;
+    }
+
+    let opened = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let aurorafs::AuroraOpened::File { mut cursor, stat } = opened else { return false };
+    let mut readback = [0u8; 600];
+    let mut direct_ok = true;
+    let mut read_pos = 0usize;
+    while read_pos < readback.len() {
+        match cursor.read_chunk(&disk, &mut readback[read_pos..]) {
+            Ok(0) => { direct_ok = false; break; }
+            Ok(n) => read_pos += n,
+            Err(_) => { direct_ok = false; break; }
+        }
+    }
+    direct_ok = direct_ok && readback == payload[..600];
+    direct_ok = direct_ok && cursor.seek(&disk, 100).is_ok();
+    read_pos = 0;
+    while read_pos < 500 {
+        match cursor.read_chunk(&disk, &mut readback[read_pos..500]) {
+            Ok(0) => { direct_ok = false; break; }
+            Ok(n) => read_pos += n,
+            Err(_) => { direct_ok = false; break; }
+        }
+    }
+    direct_ok = direct_ok && readback[..500] == payload[100..600];
+    let stat_ok = stat.size == 600 && !stat.is_dir;
+
+    if sched::current_identity().is_none() {
+        sched::init_boot_task();
+    }
+    let Some(owner) = sched::current_identity() else { return false };
+    let h1 = match handle::grant_aurora_file(owner, aurorafs::PORT, {
+        let reopened = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+            Ok(aurorafs::AuroraOpened::File { cursor, .. }) => cursor,
+            _ => return false,
+        };
+        reopened
+    }, stat, handle::RIGHT_READ | handle::RIGHT_DUP) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let h2 = match handle::dup(h1, owner, handle::RIGHT_READ) { Ok(value) => value, Err(_) => return false };
+    let mut shared = [0u8; 40];
+    let ticket_ok = match handle::begin_read(h1, owner) {
+        Ok(mut ticket) => ticket.read_chunk(&disk, &mut shared[..10]).is_ok() && handle::finish(ticket, 10).is_ok(),
+        Err(_) => false,
+    } && match handle::begin_read(h1, owner) {
+        Ok(mut ticket) => ticket.read_chunk(&disk, &mut shared[10..20]).is_ok() && handle::finish(ticket, 10).is_ok(),
+        Err(_) => false,
+    } && match handle::begin_read(h2, owner) {
+        Ok(mut ticket) => ticket.read_chunk(&disk, &mut shared[20..30]).is_ok() && handle::finish(ticket, 10).is_ok(),
+        Err(_) => false,
+    } && shared[..30] == payload[..30];
+    let mut conflict_a = [0u8; 10];
+    let mut conflict_b = [0u8; 10];
+    let mut after_conflict = [0u8; 10];
+    let conflict_ok = match (handle::begin_read(h1, owner), handle::begin_read(h2, owner)) {
+        (Ok(mut first), Ok(mut second)) => {
+            first.read_chunk(&disk, &mut conflict_a).is_ok()
+                && second.read_chunk(&disk, &mut conflict_b).is_ok()
+                && handle::finish(second, 10).is_ok()
+                && matches!(handle::finish(first, 10), Err(handle::HErr::Stale))
+                && match handle::begin_read(h2, owner) {
+                    Ok(mut ticket) => ticket.read_chunk(&disk, &mut after_conflict).is_ok()
+                        && handle::finish(ticket, 10).is_ok(),
+                    Err(_) => false,
+                }
+                && after_conflict == payload[40..50]
+        }
+        _ => false,
+    };
+    let close_ok = handle::close(h1, owner).is_ok() && handle::close(h2, owner).is_ok();
+
+    let dir_opened = match aurorafs::open(&disk, aurorafs::PORT, "/") {
+        Ok(aurorafs::AuroraOpened::Dir { mut state, stat }) => {
+            let first = state.advance(&disk).is_ok();
+            let second = state.advance(&disk).is_ok();
+            let end = state.advance(&disk).is_ok_and(|entry| entry.is_none());
+            stat.is_dir && first && second && end
+        }
+        _ => false,
+    };
+
+    let nested_scope_ok = match aurorafs::open(&disk, aurorafs::PORT, "/D") {
+        Ok(aurorafs::AuroraOpened::Dir { mut state, stat }) => {
+            let mut paths = [[0u8; 16]; 2];
+            let mut lengths = [0usize; 2];
+            let mut count = 0usize;
+            for _ in 0..3 {
+                match state.advance(&disk) {
+                    Ok(Some(entry)) => {
+                        if count < paths.len() {
+                            lengths[count] = entry.path_len as usize;
+                            paths[count][..lengths[count]].copy_from_slice(&entry.path[..lengths[count]]);
+                        }
+                        count += 1;
+                    }
+                    Ok(None) => break,
+                    Err(_) => { count = usize::MAX; break; }
+                }
+            }
+            let has = |expected: &[u8]| (0..count.min(paths.len())).any(|index| {
+                lengths[index] == expected.len() && &paths[index][..lengths[index]] == expected
+            });
+            stat.is_dir && count == 2 && has(b"/D/A.TXT") && has(b"/D/SUB")
+        }
+        _ => false,
+    };
+
+    let corrupt_opened = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+        Ok(aurorafs::AuroraOpened::File { mut cursor, .. }) => {
+            let start = 25 * SECTOR_BYTES;
+            disk.bytes.borrow_mut()[start] ^= 1;
+            let rejected = loop {
+                match cursor.read_chunk(&disk, &mut readback) {
+                    Ok(0) => break false,
+                    Ok(_) => {}
+                    Err(_) => break true,
+                }
+            };
+            disk.bytes.borrow_mut()[start] = payload[0];
+            rejected && cursor.position == 512
+        }
+        _ => false,
+    };
+    let seek_atomic_ok = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+        Ok(aurorafs::AuroraOpened::File { mut cursor, .. }) => {
+            let offset = 26 * SECTOR_BYTES + 700 - SECTOR_BYTES;
+            disk.bytes.borrow_mut()[offset] = 1;
+            let rejected = cursor.seek(&disk, 600).is_err() && cursor.position == 0;
+            disk.bytes.borrow_mut()[offset] = 0;
+            rejected && cursor.seek(&disk, 600).is_ok() && cursor.position == 600
+        }
+        _ => false,
+    };
+    let mut long_entry = aurorafs::AuroraEntry {
+        path: [0u8; namespace::PATH_FIELD_BYTES],
+        path_len: 25,
+        size: 0,
+        is_dir: false,
+        inode_lba: 0,
+    };
+    long_entry.path[..25].copy_from_slice(b"/DIR/ABCDEFGHIJKLMNOP.TXT");
+    let dirent = crate::filesystem::fs_open::aurora_dirent_record(&long_entry);
+    let dirent_ok = dirent[8] == 12 && dirent[10] == 20
+        && dirent[48..60] == *b"ABCDEFGHIJKL" && dirent[60..64] == [0u8; 4]
+        && dirent[64..84] == *b"ABCDEFGHIJKLMNOP.TXT";
+    let drift_opened = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
+        Ok(aurorafs::AuroraOpened::File { mut cursor, .. }) => {
+            disk.bytes.borrow_mut()[25 * SECTOR_BYTES] = payload[0];
+            disk.bytes.borrow_mut()[SECTOR_BYTES] = 0;
+            loop {
+                match cursor.read_chunk(&disk, &mut readback) {
+                    Ok(0) => break false,
+                    Ok(_) => {}
+                    Err(_) => break true,
+                }
+            }
+        }
+        _ => false,
+    };
+    let ok = direct_ok && stat_ok && ticket_ok && conflict_ok && close_ok
+        && dir_opened && nested_scope_ok && corrupt_opened && seek_atomic_ok && dirent_ok && drift_opened;
+    crate::log_info!(
+        "aurorafs-mount: 直读seek={} stat={} 共享游标={} 并发拒绝={} close={} readdir={} 子目录范围={} 损坏原子={} seek原子={} 长名={} root漂移拒绝={} ⇒ {}",
+        direct_ok, stat_ok, ticket_ok, conflict_ok, close_ok, dir_opened, nested_scope_ok,
+        corrupt_opened, seek_atomic_ok, dirent_ok, drift_opened, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-mount: 判据不成立");
+    }
+    ok
+}
+
+#[cfg(feature = "aurorafs-ro")]
+fn t_aurorafs_product() -> bool {
+    if sched::current_identity().is_none() {
+        sched::init_boot_task();
+    }
+    let Some(owner) = sched::current_identity() else { return false };
+    let opened = match crate::filesystem::fs_open::open_node_product("/aurora/AURORA.TXT", 0) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let crate::filesystem::fs_open::OpenedNode::AuroraFile { port, cursor, stat } = opened else {
+        return false;
+    };
+    let disk = crate::filesystem::vfs::AhciDisk { port };
+    let file = match handle::grant_aurora_file(owner, port, cursor, stat, handle::RIGHT_READ | handle::RIGHT_DUP) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let mut bytes = [0u8; 600];
+    let mut read_ok = true;
+    let mut position = 0usize;
+    while position < bytes.len() {
+        match handle::read(file, owner, &mut bytes[position..]) {
+            Ok(0) => { read_ok = false; break; }
+            Ok(n) => position += n,
+            Err(_) => { read_ok = false; break; }
+        }
+    }
+    let mut expected = [0u8; 600];
+    for (index, byte) in expected.iter_mut().enumerate() {
+        *byte = b'A' + (index % 26) as u8;
+    }
+    read_ok = read_ok && bytes[..600] == expected;
+    let stat_record = handle::stat(file, owner).map(|value| value.record());
+    let stat_ok = stat_record.as_ref().is_ok_and(|record| record[12] & 0x80 != 0 && record[7] == 1);
+    let seek_ok = handle::seek(file, owner, 100).is_ok();
+    let mut tail = [0u8; 500];
+    let mut expected_tail = [0u8; 500];
+    for (index, byte) in expected_tail.iter_mut().enumerate() {
+        *byte = b'A' + ((100 + index) % 26) as u8;
+    }
+    let mut tail_position = 0usize;
+    let mut tail_read_ok = true;
+    while tail_position < tail.len() {
+        match handle::read(file, owner, &mut tail[tail_position..]) {
+            Ok(0) => { tail_read_ok = false; break; }
+            Ok(n) => tail_position += n,
+            Err(_) => { tail_read_ok = false; break; }
+        }
+    }
+    let tail_ok = tail_read_ok && tail[..500] == expected_tail;
+    let duplicate = handle::dup(file, owner, handle::RIGHT_READ);
+    let dup_ok = duplicate.is_ok();
+    let Ok(dup_handle) = duplicate else { return false };
+    let mut first = [0u8; 10];
+    let mut second = [0u8; 10];
+    let mut after = [0u8; 10];
+    let cursor_conflict_ok = handle::seek(file, owner, 100).is_ok()
+        && match (handle::begin_read(file, owner), handle::begin_read(dup_handle, owner)) {
+            (Ok(mut a), Ok(mut b)) => a.read_chunk(&disk, &mut first).is_ok()
+                && b.read_chunk(&disk, &mut second).is_ok()
+                && handle::finish(b, 10).is_ok()
+                && matches!(handle::finish(a, 10), Err(handle::HErr::Stale))
+                && match handle::begin_read(dup_handle, owner) {
+                    Ok(mut next) => next.read_chunk(&disk, &mut after).is_ok()
+                        && handle::finish(next, 10).is_ok(),
+                    Err(_) => false,
+                }
+                && after == *b"GHIJKLMNOP",
+            _ => false,
+        };
+    let seek_conflict_ok = match handle::begin_read(file, owner) {
+        Ok(mut ticket) => ticket.read_chunk(&disk, &mut first).is_ok()
+            && handle::seek(dup_handle, owner, 200).is_ok()
+            && matches!(handle::finish(ticket, 10), Err(handle::HErr::Stale))
+            && match handle::begin_read(file, owner) {
+                Ok(mut next) => next.read_chunk(&disk, &mut after).is_ok()
+                    && handle::finish(next, 10).is_ok(),
+                Err(_) => false,
+            }
+            && after == *b"STUVWXYZAB",
+        _ => false,
+    };
+    let close_ok = handle::close(file, owner).is_ok()
+        && handle::close(dup_handle, owner).is_ok();
+
+    let dir_opened = match crate::filesystem::fs_open::open_node_product("/aurora", 0) {
+        Ok(crate::filesystem::fs_open::OpenedNode::AuroraDir { port, state, stat }) => {
+            match handle::grant_aurora_dir(owner, port, stat, state, handle::RIGHT_READ) {
+                Ok(dir) => {
+                    match (handle::begin_dir_read(dir, owner), handle::begin_dir_read(dir, owner)) {
+                        (Ok(mut first), Ok(mut second)) => {
+                            let first_entry = handle::next_dir_entry(&mut first);
+                            let second_entry = handle::next_dir_entry(&mut second);
+                            let entry_ok = match (&first_entry, &second_entry) {
+                                (Ok(Some(a)), Ok(Some(b))) => {
+                                    let record = a.record();
+                                    record == b.record()
+                                        && record[13] & 0x80 != 0
+                                        && record[48..58] == *b"AURORA.TXT"
+                                }
+                                _ => false,
+                            };
+                            let committed = handle::commit_dir_read(first).is_ok();
+                            let stale = matches!(handle::commit_dir_read(second), Err(handle::HErr::Stale));
+                            let ended = match handle::begin_dir_read(dir, owner) {
+                                Ok(mut ticket) => handle::next_dir_entry(&mut ticket).is_ok_and(|entry| entry.is_none())
+                                    && handle::commit_dir_read(ticket).is_ok(),
+                                Err(_) => false,
+                            };
+                            entry_ok && committed && stale && ended && handle::close(dir, owner).is_ok()
+                        }
+                        _ => false,
+                    }
+                }
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    };
+    let write_denied = matches!(
+        crate::filesystem::fs_open::open_node_product("/aurora/AURORA.TXT", crate::filesystem::fs_open::OPEN_WRITE),
+        Err(crate::filesystem::vfs_ro::NodeError::Vfs(crate::filesystem::vfs_ro::VfsError::BadFlags))
+    );
+    let ok = read_ok && stat_ok && seek_ok && tail_ok && dup_ok && cursor_conflict_ok
+        && seek_conflict_ok && close_ok && dir_opened && write_denied;
+    crate::log_info!(
+        "aurorafs-product: 读={} stat={} seek={} 尾={} dup={} 并发={} seek冲突={} close={} readdir={} 写拒绝={} ⇒ {}",
+        read_ok, stat_ok, seek_ok, tail_ok, dup_ok, cursor_conflict_ok, seek_conflict_ok,
+        close_ok, dir_opened, write_denied, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-product: 判据不成立");
+    }
+    ok
+}
+
+fn t_aurorafs_store() -> bool {
+    let disk = TestDisk::new();
+    let older = Superblock {
+        feature_flags: 0x5a5a,
+        generation: 7,
+        root_lba: 0x1234,
+        root_generation: 7,
+        snapshot_id: 0x8877,
+        snapshot_parent: 0,
+    };
+    let mut seed = [0u8; SECTOR_BYTES];
+    if encode_slot(&older, &mut seed).is_err() || disk.write_sectors(0, &seed).is_err() {
+        crate::log_fatal!("aurorafs-store: 种子槽写入失败");
+        return false;
+    }
+    let store = match BlockStore::new(&disk, 0, 1, 2, 3) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-store: 布局被拒 {:?}", error);
+            return false;
+        }
+    };
+    let current = match aurorafs::read_latest(&store) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("aurorafs-store: 初读失败 {:?}", error);
+            return false;
+        }
+    };
+    let next = Superblock { generation: 8, root_lba: 0x9999, ..older };
+    let published = aurorafs::publish_root(&store, &current, &next);
+    let published_ok = matches!(published, Ok(value) if value.slot == Slot::B && value.reason == SelectionReason::Latest);
+    let flush_after_publish = disk.flushes.get();
+    let selected = aurorafs::read_latest(&store);
+    let selected_ok = matches!(selected, Ok(value) if value.slot == Slot::B && value.superblock.generation == 8);
+    let current_after_publish = match &published {
+        Ok(value) => *value,
+        Err(_) => current,
+    };
+    disk.fail_flush.set(true);
+    let failed = aurorafs::publish_root(&store, &current_after_publish, &Superblock { generation: 9, ..next });
+    let failure_ok = matches!(failed, Err(StoreError::Io(BlockError::NotSettled)));
+    let transaction_ok = t_aurorafs_transaction();
+    let data_ok = t_aurorafs_data_transaction();
+    let object_ok = t_aurorafs_data_object();
+    let writeback_ok = t_aurorafs_writeback();
+    let replica_ok = t_aurorafs_replica();
+    let scrub_ok = t_aurorafs_scrub();
+    let snapshot_ok = t_aurorafs_snapshot();
+    let btree_ok = t_aurorafs_btree();
+    #[cfg(feature = "aurorafs-ro")]
+    let mount_ok = t_aurorafs_mount();
+    #[cfg(feature = "aurorafs-ro")]
+    let product_ok = t_aurorafs_product();
+    let ok = published_ok && flush_after_publish == 1 && selected_ok && failure_ok
+        && transaction_ok && data_ok && object_ok && writeback_ok && replica_ok && scrub_ok && snapshot_ok && btree_ok;
+    #[cfg(feature = "aurorafs-ro")]
+    let ok = ok && mount_ok;
+    #[cfg(feature = "aurorafs-ro")]
+    let ok = ok && product_ok;
+    crate::log_info!(
+        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} scrub={} 快照={} B树={} ⇒ {}",
+        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, scrub_ok, snapshot_ok, btree_ok, ok
+    );
+    if !ok {
+        crate::log_fatal!("aurorafs-store: 判据不成立");
+    }
+    ok
+}
+
+ktest!(KT_AURORAFS_STORE, t_aurorafs_store);

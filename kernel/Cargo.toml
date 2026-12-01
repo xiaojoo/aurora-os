@@ -11,10 +11,12 @@ path = "src/main.rs"
 [dependencies]
 aurora-capture = { path = "../capture", optional = true, default-features = false }
 host-initramfs = { path = "../crates/host-initramfs" }
+host-aurorafs = { path = "../crates/host-aurorafs", default-features = false, optional = true }
 # ADR-266：TCP 纯函数层（isn/cc/sack/cookie）。no_std、无分配、无 unsafe；与宿主机 `cargo test -p host-tcp` 共用同一份源码。
 host-tcp = { path = "../crates/host-tcp", default-features = false }
 # ADR-267：最小防火墙纯函数层。optional：不开 `fw` 时连 host-fw 都不编译进内核。
 host-fw = { path = "../crates/host-fw", optional = true }
+host-pvclock = { path = "../crates/host-pvclock", default-features = false, optional = true }
 
 # 手册 §1.3 第 7 条（R19）：[workspace.lints] 不会自动作用到成员 crate，
 # 必须在这里显式接入。**删掉这三行不会让构建失败，只会让 lint 门禁静默空转**，
@@ -25,6 +27,9 @@ workspace = true
 [features]
 nvme = []
 initramfs-probe = []
+acpi-reset-probe = []
+acpi-s5-probe = []
+rtc-epoch-probe = ["acpi-reset-probe"]
 fault-initramfs-no-align = ["host-initramfs/fault-initramfs-no-align"]
 xhci = []
 
@@ -88,6 +93,18 @@ fault-ahci-no-quarantine = []
 fault-ahci-reap-drop = []
 fault-ahci-no-late-reap = []
 fault-ahci-cross-port-clear = []
+# S6：AuroraFS 格式/产品后端独立门控，避免无关档链接布局被宿主格式层改变。
+aurorafs = ["dep:host-aurorafs"]
+aurorafs-ro = ["fs-open", "aurorafs"]
+# S6：flush 负样本，命令未完成却必须被判定为不可发布。
+fault-ahci-flush-timeout = []
+# S6：root 发布跳过 flush 的负样本。
+fault-aurorafs-store-skip-flush = []
+# S7：CPUID hypervisor signature 损坏负样本。
+fault-cpuid-corrupt-signature = []
+# S7：合成 pvclock 原子页 reader；不写 MSR、不切换时钟源。
+pvclock-probe = ["dep:host-pvclock"]
+kvm-pvclock-probe = ["pvclock-probe"]
 fault-ahci-submit-ctx = []
 fault-ahci-submit-lose-owner = ["fault-ahci-submit-ctx"]
 # ADR-259 第4片（NVMe 单槽真异步）的五颗变异探针。
@@ -144,8 +161,6 @@ a3-ls-deep = ["a3-shell"]
 # 之后的 init 会话装不进去（实测：`#PF rip=0x100000060` + "第 1 页仍已映射"）。
 # 本档自己认领盘、自己切口 3，只起一个会话。
 a3-shell = ["fs-open"]
-# S2（ADR-276）：PATH 搜索 + 独立 ELF + 完整 argv 的产品端到端验收。
-s2-path = ["a3-shell", "fs-rw"]
 a3-cred-guest = ["a3-shell"]
 # M5-g① 取证：把每台设备的 MSI/MSI-X 块与 INTx pin/line 读成一张证人表。
 # 只读不改，也不进四把尺子的构建：量具的开销不能算进产品基线（与 sig-check 同一形状）。
@@ -332,10 +347,12 @@ fs-ro = []
 # FS-03（ADR-108）：FAT32 卷A 单根 + open/seek/stat/readdir。只在 `fs-open` 编译新句柄 kind、
 # 新 syscall 分派与 ring3 探针；默认、handles、wm 都不引入这些对象。
 fs-open = ["handles", "fs-ro"]
-# S2：Limine initrd 模块、只读根与 /init 产品启动。
-s2-initrd = ["handles", "fs-open", "a3-shell"]
 # ADR-111：写方向。挂的是**可写**卷（口 6），两块只读真卷与多级卷永不挂它。
 fs-rw = ["handles", "fs-open"]
+# ADR-279：内核 Pipe/dup2/fcntl，默认关。
+pipe = ["handles"]
+# S5 长压力取证档：只把 shell 启动命令换成 STRESS.ELF，不改变正常 S5 产品命令。
+s5-stress = ["a3-shell", "pipe"]
 # ADR-265：句柄带目录项位置（按位置追加，省"按名扫目录"）。默认关。
 fs-dirloc = ["fs-rw"]
 

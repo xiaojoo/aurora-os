@@ -67,15 +67,20 @@ expires = "A2 收尾后若 unsafe 面扩大，回这条账重登记"
 # 它必须自己取 MSGS 基址（RIP 相对 lea）与写信箱（volatile），
 # 与 user/hello、user/execprobe 同一条纪律。
 
-[crate.aurora-user-syncprobe]
-reason = "S2（ADR-263/275）ring3 同步探针：unsafe 仅用于取本模块 STATE/worker/SLOTS 的 RIP 相对地址、调用 runtime 的 syscall/StartupInfo/角色读取入口，以及写自家 .slots 结果；不碰内核对象"
-scope = "src/main.rs：state/worker_addr 两处 lea · find_role 四处调用 · SLOTS 的九格 volatile 写 · panic 不额外引入指针访问"
-expires = "S2 收口后若 unsafe 面扩大，回这条账重登记"
+[crate.aurora-user-init]
+reason = "S5 init：需要 RIP 相对读取自家静态 blob/单元缓冲，以及从内核校验过的 StartupInfo 按角色取句柄"
+scope_actual = "src/main.rs：msgs_base/unit_buf 的 lea 与定长切片；msg/UNIT_BUF 的 from_raw_parts{,_mut}；ROLE_LOG/ROLE_SELF_PROC/ROLE_JOB 三次角色读取"
+expires = "若改为多线程、分配器或读取 StartupInfo 之外的内存，必须重新裁决并登记"
 
-[crate.aurora-user-echoargs]
-reason = "S2（ADR-276）独立参数探针：unsafe 仅用于读取内核校验过的 StartupInfo 控制台角色与 argv 区；不碰内核对象"
-scope = "src/main.rs：find_console 与 args_at 两次调用"
-expires = "S2 收口后若 unsafe 面扩大，回这条账重登记"
+[crate.aurora-user-svcprobe]
+reason = "S5 服务探针：需要 RIP 相对读取自家消息，以及从内核校验过的 StartupInfo 取自身 Proc 与输出句柄"
+scope_actual = "src/main.rs：msg_base 的 lea；固定 9 字节 MSG 切片；ROLE_SELF_PROC/ROLE_STDOUT/ROLE_LOG 角色读取"
+expires = "若增加共享内存、线程或新的用户页访问，必须重新裁决并登记"
+
+[crate.aurora-user-pipeprobe]
+reason = "S5 Pipe ABI 探针：需要 RIP 相对读取自家缓冲/消息、注册用户态 SIGPIPE handler，以及直接从 StartupInfo 取控制台"
+scope_actual = "src/main.rs：MSG/A/B 的 lea 与定长切片；handle_of_role；sigaction_addr；global_asm 的 SIGPIPE handler 只写自家 PIPE_SEEN 并执行 68 号 int 0x80"
+expires = "若增加线程、共享页或新的用户页访问，必须重新裁决并登记"
 
 [crate.aurora-user-hello]
 reason = "它是产物而不是库：唯一的 unsafe 需求是 `int 0x80` 与一个自跳转，没有任何指针算术、没有内存操作、不碰任何内核对象"
@@ -185,12 +190,12 @@ U2 = 10
 # 2026-11-27 ADR-270：+user/runtime U5 1（proc_reap）⇒ 735+1=736、U5 145+1=146。
 # 2026-11-28 ADR-276：+user/echoargs U5 2（StartupInfo 控制台与 argv 读取）。
 # 对账：744+2=746、U5 152+2=154。
-total = 746
-U1 = 114
+total = 782
+U1 = 125
 U2 = 185
 U3 = 13
 U4 = 237
-U5 = 154
+U5 = 179
 U6 = 43
 
 [modules."arch/hooks"]
@@ -232,7 +237,7 @@ U4 = 7
 U6 = 2
 
 [modules."diag/serial"]
-U1 = 2
+U1 = 3
 
 [modules."display/frame"]
 U2 = 5
@@ -398,9 +403,6 @@ U1 = 1
 
 [modules."time/timer"]
 U4 = 14
-[modules."user/echoargs"]
-U5 = 2
-
 [modules."user/execprobe"]
 U1 = 3
 U5 = 6
@@ -418,26 +420,35 @@ U1 = 6
 U5 = 6
 
 [modules."user/runtime"]
-U1 = 6
-U5 = 64
-# ADR-275：thread_start（84 号）的 syscall 调用块 +1。
+# ADR-270：proc_reap（83 号）的 syscall 调用块 +1。
+U1 = 7
+U5 = 73
+# ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。
 # ADR-270：proc_reap（83 号）的 syscall 调用块 +1。
 # ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。
 
 [modules."user/runtime/exec"]
 U1 = 1
 
+[modules."user/init"]
+U1 = 6
+U5 = 10
+
 [modules."user/sdkdemo"]
 U1 = 1
 U5 = 11
 
-[modules."user/syncprobe"]
-U1 = 2
+[modules."user/svcprobe"]
+U1 = 1
+U5 = 6
+
+[modules."user/pipeprobe"]
+U1 = 4
 U5 = 5
 
 [modules."user/shell"]
 U1 = 5
-U5 = 9
+U5 = 10
 # S3 补完（重定向执行）：+U1 2（in_base/redir_err 的 RIP 相对 lea）、+U5 3（redir_err 取 RMSGS 切片；
 # `<` 的 IN_BUF 可变/只读切片各一）。指针来源均为本程序 .rodata/.bss 的 'static 数组，长度取自常量。
 
@@ -448,4 +459,4 @@ U1 = 2
 U5 = 9
 
 [modules."user/shell/registry"]
-U5 = 6
+U5 = 7

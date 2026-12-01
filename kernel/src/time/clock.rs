@@ -207,7 +207,20 @@ pub fn reanchors() -> usize {
 }
 
 /// 启动以来的微秒数。锚点没记 / 频率没标定 ⇒ `None`，绝不回退成默认值。
+#[cfg(not(feature = "kvm-pvclock-probe"))]
 pub fn uptime_micros() -> Option<u64> {
+    let boot = BOOT_TSC.load(Ordering::Acquire);
+    if boot == 0 {
+        return None;
+    }
+    micros(crate::tsc::now().wrapping_sub(boot))
+}
+
+#[cfg(feature = "kvm-pvclock-probe")]
+pub fn uptime_micros() -> Option<u64> {
+    if let Some(us) = crate::arch::x86_64::pvclock::uptime_or_fallback(crate::tsc::now()) {
+        return us;
+    }
     let boot = BOOT_TSC.load(Ordering::Acquire);
     if boot == 0 {
         return None;

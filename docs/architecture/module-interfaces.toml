@@ -51,7 +51,7 @@ owner = "arch"
 layer = "arch"
 source_modules = [
   "arch", "arch/x86_64", "arch/x86_64/apic", "arch/x86_64/cpu", "arch/hooks",
-  "arch/x86_64/cpuid", "arch/x86_64/smp", "arch/x86_64/trap"
+  "arch/x86_64/cpuid", "arch/x86_64/pvclock", "arch/x86_64/smp", "arch/x86_64/trap"
 ]
 public_api = [
   "apic::ApicError",
@@ -119,6 +119,7 @@ public_api = [
   "hooks::SchedHooks",
   "hooks::install",
   "hooks::sched",
+  "smp::bringup",
   "smp::released_count",
   "smp::stop_aps",
   "smp::ap_worker_hlt",
@@ -159,6 +160,22 @@ public_api = [
   "x86_64::apic",
   "x86_64::cpu",
   "x86_64::cpuid",
+  "x86_64::pvclock",
+  "pvclock::Consistency",
+  "pvclock::KvmError",
+  "pvclock::disable",
+  "pvclock::error_code",
+  "pvclock::note_error",
+  "pvclock::page_addr",
+  "pvclock::probe_all",
+  "pvclock::probe_consistency",
+  "pvclock::register_cpu",
+  "pvclock::selected",
+  "pvclock::set_phys",
+  "pvclock::try_switch_clocksource",
+  "pvclock::uptime_or_fallback",
+  "pvclock::validate_phys",
+  "pvclock::verify_after_switch",
   "x86_64::trap",
   "x86_64::smp",
 ]
@@ -170,10 +187,10 @@ forbidden_dependencies = ["sched"]
 known_violations = []
 context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP", "USER_ENTRY", "PANIC"]
 error_classes = ["A", "C", "D"]
-resource_ownership = "CPU 特性快照、GDT/IDT/TSS、LAPIC/IOAPIC、每 CPU 槽位与上线状态、TrapFrame 与上下文布局。"
+resource_ownership = "CPU 特性快照、GDT/IDT/TSS、LAPIC/IOAPIC、每 CPU 槽位与上线状态、KVM pvclock 共享页及选择后的 Monotonic 时钟源基线、TrapFrame 与上下文布局。"
 error_policy = "非法向量/未映射 → 明确错误；必需 CPU 特性缺失 → BootInvalid(37)；致命异常 → L4(39)。"
 unsafe_scope = ["arch/x86_64/apic:U1,U2,U4", "arch/x86_64/cpu:U1", "arch/hooks:U4", "arch/x86_64/smp:U1,U4", "arch/x86_64/trap:U1,U4"]
-test_targets = ["t_cpu_ids_agree", "t_ap_released_and_ticking", "t_ap_boot_abi", "t_exception_stack_guard", "t_tlb_shootdown", "t_percpu_queues", "t_if_belongs_to_cpu", "t_if_patch_both_branches", "t_cross_cpu_lock_contention", "t_pic_still_masked"]
+test_targets = ["t_cpu_ids_agree", "t_ap_released_and_ticking", "t_ap_boot_abi", "t_exception_stack_guard", "t_tlb_shootdown", "t_percpu_queues", "t_if_belongs_to_cpu", "t_if_patch_both_branches", "t_cross_cpu_lock_contention", "t_pic_still_masked", "t_pvclock_synthetic"]
 status = "部分落地"
 
 [modules."memory"]
@@ -231,6 +248,7 @@ public_api = [
   "mm::aspace_root_locked",
   "mm::aspace_effective_flags_locked",
   "mm::aspace_mapped_pages",
+  "mm::aspace_mapped_pages_locked",
   "mm::frame_seal",
   "mm::frame_sealed",
   "mm::aspace_leaf_slot",
@@ -297,6 +315,7 @@ public_api = [
   "mm::install_as_of_task",
   "mm::as_slot_of_cr3",
   "mm::image_phys_end",
+  "mm::image_phys_of",
   "mm::phys_alloc_contig",
   "mm::alloc_fd_table_pages",
   "mm::release_fd_table",
@@ -385,6 +404,7 @@ public_api = [
   "sched::current_identity",
   "sched::install_arch_hooks",
   "sched::kill_current",
+  "sched::kill_current_code",
   "sched::mark_need",
   "sched::p1_stats",
   "sched::p1_with_samples",
@@ -406,7 +426,6 @@ public_api = [
   "sched::set_thread_arg",
   "sched::runs_of",
   "sched::spawn_user",
-  "sched::spawn_user_parked",
   "sched::terminate_task",
   "sched::task_proc_id",
   "sched::thread_live",
@@ -467,8 +486,6 @@ public_api = [
   "user::SYS_PROCESS_CREATE",
   "user::SYS_THREAD_CREATE",
   "user::SYS_PROCESS_START",
-  "user::SYS_THREAD_START",
-  "user::F_THREAD_START",
   "user::F_PROC",
   "user::F_WAIT",
   "user::SYS_PROCESS_WAIT",
@@ -494,7 +511,7 @@ error_classes = ["A", "B", "D"]
 resource_ownership = "任务槽位、每 CPU 运行队列、当前任务与 CPU 归属、任务状态、任务拥有的映射集合、退出与待回收状态；进程与 Job 记录（定长表、僵尸期保留到被收走）。"
 error_policy = "创建失败 → MmError；非法槽位 → false/None；退出与延迟回收不返回业务错误，账目不平 → FAIL/L4。"
 unsafe_scope = ["sched/mod:U1,U2,U4", "sched/proc:U4", "sched/user:U1,U2,U4,U5"]
-test_targets = ["t_preempt_round_robin", "t_task_stack_guard", "t_task_exit", "t_user_roundtrip", "t_elf_container", "t_elf_load_run", "t_user_pointer_checks", "t_copy_user", "t_syscall_fastpath", "t_proc_job_wait", "t_q2_workload_slots", "t_syncprobe"]
+test_targets = ["t_preempt_round_robin", "t_task_stack_guard", "t_task_exit", "t_user_roundtrip", "t_elf_container", "t_elf_load_run", "t_user_pointer_checks", "t_copy_user", "t_syscall_fastpath", "t_proc_job_wait", "t_q2_workload_slots"]
 status = "部分落地"
 
 [modules."sync"]
@@ -715,8 +732,8 @@ source_modules = ["driver", "driver/ahci", "driver/virtio", "driver/nvme", "driv
 public_api = [
   "driver::DriverCtx", "driver::DmaHandle", "driver::DriverError", "driver::IrqHandle",
   "driver::MmioHandle", "ahci::REG_CAP", "ahci::REG_GHC", "ahci::SECTOR", "ahci::boot_port",
-  "ahci::fnv1a64", "ahci::init", "ahci::prepare_capture", "ahci::CaptureIo",
-  "ahci::is_capture_port", "ahci::read_bytes", "ahci::write_bytes", "ahci::read_modify_write", "ahci::AhciError",
+  "ahci::fnv1a64", "ahci::init", "ahci::enumerate", "ahci::prepare_capture", "ahci::CaptureIo",
+  "ahci::is_capture_port", "ahci::read_bytes", "ahci::write_bytes", "ahci::flush", "ahci::flush_stats", "ahci::read_modify_write", "ahci::AhciError",
   "ahci::AhciCancel", "ahci::AhciIoCompletion", "ahci::AhciAsyncStats",
   "ahci::async_alloc_lease", "ahci::async_copy_in", "ahci::async_copy_out", "ahci::async_submit",
   "ahci::async_reap", "ahci::async_cancel", "ahci::async_release", "ahci::async_stats",
@@ -769,6 +786,8 @@ public_api = [
   "acpi::init",
   "acpi::ioapic_for",
   "acpi::summary",
+  "acpi::reset_self_test",
+  "acpi::pm1a_cnt_self_test",
   "hw::HwError",
   "hw::inl",
   "hw::outl",
@@ -831,7 +850,7 @@ module_id = "storage"
 owner = "storage"
 layer = "service"
 source_modules = [
-  "filesystem", "filesystem/block_io", "filesystem/block_notify", "filesystem/fat32", "filesystem/fs_open",
+  "filesystem", "filesystem/aurorafs", "filesystem/block_io", "filesystem/block_notify", "filesystem/fat32", "filesystem/fs_open",
   "filesystem/fs_rw", "filesystem/fsw_lock", "filesystem/gpt", "filesystem/initramfs", "filesystem/vfs", "filesystem/vfs_ro",
   "filesystem/part"
 ]
@@ -850,6 +869,9 @@ public_api = [
   "fs_open::port", "fs_open::set_port", "fs_open::OPEN_READ_ONLY", "fs_open::OPEN_WRITE",
   "fs_rw::PORT", "filesystem::fs_rw", "fs_open::STAT_KIND_FILE", "fs_open::STAT_RECORD_LEN",
   "fs_open::dirent_record", "fs_open::open", "fs_open::stat_record", "vfs_ro::DirState",
+  "fs_open::aurora_stat_record", "fs_open::aurora_dirent_record",
+  "aurorafs::PORT", "aurorafs::open", "aurorafs::AuroraOpened", "aurorafs::AuroraCursor",
+  "aurorafs::AuroraDirState", "aurorafs::AuroraEntry",
   "vfs_ro::Entry", "vfs_ro::PATH_MAX", "vfs_ro::ReadCursor", "vfs_ro::ReadOnlyFs",
   "vfs_ro::VfsError", "vfs_ro::read_disk", "vfs_ro::read_disk_cached", "vfs_ro::seek_disk", "vfs_ro::write_at", "vfs_ro::create_in_dir", "vfs_ro::unlink_in_dir", "fs_rw::disk", "fs_rw::mount", "fs_open::OpenedNode", "fs_open::open_node_product", "vfs_ro::PATH_MAX",
   "fat32::EOC_MARKER", "fat32::FAT16_EOC_MARKER",
@@ -928,6 +950,7 @@ public_api = [
   "serial::mirror_total_sid",
   "serial::mirror_newlines_sid",
   "serial::out8",
+  "serial::out16",
   "serial::recent_tail",
   "serial::ring_total",
   "serial::unlock_for_halt",
@@ -1070,7 +1093,7 @@ status = "部分落地"
 module_id = "time"
 owner = "time"
 layer = "core"
-source_modules = ["time/clock", "time/tsc", "time/timer"]
+source_modules = ["time/clock", "time/tsc", "time/timer", "time/rtc"]
 public_api = [
   "clock::Calibration",
   "clock::MIN_SAMPLES",
@@ -1082,6 +1105,12 @@ public_api = [
   "clock::micros",
   "clock::record_boot",
   "clock::uptime_micros",
+  "rtc::probe_with",
+  "rtc::century_index",
+  "rtc::decode_century",
+  "rtc::epoch_synthetic_ok",
+  "rtc::epoch_seconds",
+  "rtc::full_year",
   "tsc::elapsed",
   "tsc::now",
   "tsc::rdtscp_available",
@@ -1099,7 +1128,7 @@ forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP"]
 error_classes = ["A"]
-resource_ownership = "PIT/LAPIC 定时器、TSC 标定与阶段计时；无墙钟。"
+resource_ownership = "PIT/LAPIC 定时器、TSC 标定与阶段计时、经能力证据选择后的 PIT-TSC 或 KVM pvclock Monotonic 时钟源；acpi-reset-probe 内只读 CMOS 墙钟，访问期间屏蔽 NMI，不与单调时钟互换。"
 error_policy = "未标定 → None，不回退成假设频率。"
 unsafe_scope = ["time/tsc:U1"]
 test_targets = ["t_timer_ticks_recur", "t_no_alloc_in_isr", "t_clock_calibrated_by_pit"]
@@ -1109,7 +1138,7 @@ status = "部分落地"
 module_id = "capability"
 owner = "capability"
 layer = "core"
-source_modules = ["capability/handle"]
+source_modules = ["capability/handle", "capability/pipe"]
 public_api = [
   "handle::HErr",
   "handle::begin_write",
@@ -1149,6 +1178,8 @@ public_api = [
   "handle::transfer_rollback",
   "handle::disk_for", "handle::grant_vfs_file", "handle::grant_vfs_file_node", "handle::grant_vfs_dir_node",
   "handle::grant_vfs_dir",
+  "handle::grant_aurora_file",
+  "handle::grant_aurora_dir",
   "handle::seek",
   "handle::stat",
   "handle::begin_dir_read",
@@ -1160,6 +1191,29 @@ public_api = [
   "handle::FdTable",
   # ADR-181：socket 句柄与族常量。
   "handle::grant_socket",
+  "handle::grant_pipe",
+  "handle::pin_pipe",
+  "pipe::End",
+  "pipe::PipeError",
+  "pipe::PipeId",
+  "pipe::ReadOutcome",
+  "pipe::WriteOutcome",
+  "pipe::create",
+  "pipe::abort",
+  "pipe::live",
+  "pipe::retain",
+  "pipe::release",
+  "pipe::read_ready",
+  "pipe::write_ready",
+  "pipe::is_nonblock",
+  "pipe::set_nonblock",
+  "pipe::read",
+  "pipe::write",
+  "pipe::wake_readers",
+  "pipe::wake_writers",
+  "pipe::reset_all",
+  "pipe::O_NONBLOCK",
+  "pipe::stats",
   "handle::FD_TABLE_INIT",
   "handle::FD_TABLE_MAX",
   "handle::install_proc_of",
@@ -1173,7 +1227,7 @@ error_classes = ["A", "C"]
 resource_ownership = "16 格句柄表、Rights、owner 两格、slot:u16+gen:u48；两种对象引用：File 是值（port+游标），Vmo 只存槽号（本体在 memory 的 vmo 表里）。表锁内不归还任何页框：VMO 的引用增减一律在放掉 HANDLE(35) 之后做（ADR-074 决策 1）。"
 error_policy = "NoSuchHandle/StaleHandle/NotOwner/Denied/BadRights；越权拒绝并记安全事件。"
 unsafe_scope = ["capability/handle:U2"]  # ADR-179: 句柄槽数组运行时分配
-test_targets = ["t_handle_table", "t_handle_is_live", "t_handle_quota", "t_handle_dup_quota", "t_handle_transfer_quota", "t_handle_revoke_only_owner", "t_handle_syscalls", "t_handle_reap", "t_handle_vmo_release", "t_vmo_syscalls", "t_vmo_numbers_absent", "t_handle_kinds", "t_handle_transfer", "t_process_startup", "t_object_wait", "t_two_containers"]
+test_targets = ["t_handle_table", "t_handle_is_live", "t_handle_quota", "t_handle_dup_quota", "t_handle_transfer_quota", "t_handle_revoke_only_owner", "t_handle_syscalls", "t_handle_reap", "t_handle_vmo_release", "t_vmo_syscalls", "t_vmo_numbers_absent", "t_handle_kinds", "t_handle_transfer", "t_process_startup", "t_object_wait", "t_two_containers", "t_pipe", "t_pipe_pin", "t_pipe_wake"]
 status = "部分落地"
 
 [modules."resource"]
@@ -1222,7 +1276,7 @@ status = "已落地"
 module_id = "integration"
 owner = "integration"
 layer = "integration"
-source_modules = ["main", "capture", "notify_broker"]
+source_modules = ["main", "capture", "notify_broker", "update_gate"]
 public_api = [
   "notify_broker::BROKER_RING_VA", "notify_broker::BrokerError", "notify_broker::init_ring",
   "notify_broker::mirror_record", "notify_broker::pump", "notify_broker::RunningBroker", "notify_broker::spawn",
@@ -1233,6 +1287,8 @@ public_api = [
   "main::exit_fatal_from_exception",
   "main::kmain",
   "main::mp_snapshot",
+  "update_gate::reject",
+  "update_gate::verify_boot",
 ]
 allowed_callers = []
 dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "irq", "memory", "pci", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]
@@ -1240,7 +1296,7 @@ forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL"]
 error_classes = ["A", "D"]
-resource_ownership = "内核入口、启动编排、阶段日志、最终判定与退出码；capture 预留区、停机交接与第二内核入口编排。"
+resource_ownership = "内核入口、启动编排、阶段日志、最终判定与退出码；capture 预留区、停机交接、第二内核入口与开发签名更新闸门。"
 error_policy = "必需项失败 → BootInvalid(37)；异常 → L4(39)；用例失败 → FAIL(35)；kdump capture 资源未就绪 → BootInvalid(37)。"
 unsafe_scope = ["main:U2,U4", "capture:U1,U2,U4"]
 test_targets = []
@@ -1294,25 +1350,25 @@ known_scc = [
 "sync->arch" = 33
 "sync->diagnostics" = 4
 "sync->time" = 3
-"time->arch" = 1
+"time->arch" = 4
 "time->diagnostics" = 3
   "capability->memory" = 27
   "capability->network" = 6
-  "capability->storage" = 25
-  "capability->sync" = 1
-  "sched->arch" = 474
+  "capability->storage" = 38
+  "capability->sync" = 4
+  "sched->arch" = 480
   "sched->boot" = 1
-  "sched->capability" = 135
+  "sched->capability" = 183
   "sched->diagnostics" = 11
   "sched->driver" = 38
-  "sched->memory" = 223
-  "sched->network" = 143
   "sched->pci" = 3
-  "sched->storage" = 125
-  "sched->sync" = 29
-  "sched->time" = 27
+  "sched->memory" = 222
+  "sched->network" = 151
+  "sched->storage" = 119
+  "sched->sync" = 30
+  "sched->time" = 28
   "storage->arch" = 36
-  "storage->driver" = 61
+  "storage->driver" = 62
   "storage->sched" = 4
   "storage->sync" = 13
   "network->security" = 2

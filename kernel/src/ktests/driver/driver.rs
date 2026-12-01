@@ -1021,6 +1021,62 @@ fn t_ahci_write() -> bool {
 ktest!(KT_AHCI_WRITE, t_ahci_write);
 
 #[cfg(feature = "ahci-scratch")]
+fn t_ahci_flush() -> bool {
+    let e = match ahci::enumerate() {
+        Ok(value) => value,
+        Err(error) => {
+            crate::log_fatal!("flush: 枚举失败 {:?}", error);
+            return false;
+        }
+    };
+    let mut scratch = None;
+    for i in 0..e.n_disks {
+        let port = e.disks[i];
+        if ahci::read_lba(port, 1, 1).is_err() {
+            continue;
+        }
+        let gpt = ahci::data_head(8).map(|head| &head[..8] == b"EFI PART").unwrap_or(false);
+        if !gpt {
+            scratch = Some(port);
+            break;
+        }
+    }
+    let Some(port) = scratch else {
+        crate::log_fatal!("flush: 没找到 scratch 盘");
+        return false;
+    };
+    const LBA: u64 = 7168;
+    if ahci::write_lba(port, LBA, 1).is_err() {
+        crate::log_fatal!("flush: 写失败");
+        return false;
+    }
+    let calls0 = ahci::flush_stats().0;
+    let ok0 = ahci::flush_stats().1;
+    let disk = crate::filesystem::vfs::AhciDisk { port };
+    let flushed = crate::filesystem::vfs::Block::flush(&disk).is_ok();
+    let (calls1, ok1) = ahci::flush_stats();
+    let read_back = ahci::read_lba(port, LBA, 1).is_ok();
+    let mut exact = read_back;
+    if read_back {
+        for i in 0..ahci::SECTOR as usize {
+            if ahci::data_at(i) != Ok(ahci::pattern_byte(LBA, i as u64)) {
+                exact = false;
+                break;
+            }
+        }
+    }
+    let counted = calls1 == calls0 + 1 && ok1 == ok0 + 1;
+    crate::log_info!("ahci-flush: 口={} 完成={} 计数={} 回读={} 逐字节={}", port, flushed, counted, read_back, exact);
+    let result = flushed && counted && exact;
+    if !result {
+        crate::log_fatal!("flush: 判据不成立 完成={} 计数={} 回读={} 逐字节={}", flushed, counted, read_back, exact);
+    }
+    result
+}
+#[cfg(feature = "ahci-scratch")]
+ktest!(KT_AHCI_FLUSH, t_ahci_flush);
+
+#[cfg(feature = "ahci-scratch")]
 /// M5-d：§8.2 的"驱动故障可重置或隔离"，按手册那张状态机走。
 ///
 /// 四格各挡一种错法（顺序就是函数体的顺序）：

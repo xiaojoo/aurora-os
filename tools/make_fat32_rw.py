@@ -7,7 +7,6 @@
 
     /DATA.BIN   1024 字节，2 簇（簇 3-4）——跨簇写、整扇区写都用它
     /LOG.TXT      64 字节，1 簇（簇 5）  ——只覆盖前 64 字节，用来证"没写到的字节一个没动"
-    /ECHO.ELF   独立参数探针（簇 6 起）——PATH 命中与 argv 逐字传递的产品被测物
     卷簇数 2,048（1 MiB）——与卷A 同形：按簇数阈值会算成 Fat16，按结构特征是 Fat32。
     核内 `parse_boot_sector` 走的是**结构**判型（卷A 就是那个反例），所以这形状能挂上。
 
@@ -18,7 +17,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import struct
 import sys
 from pathlib import Path
@@ -39,18 +37,6 @@ EOC = 0x0FFF_FFFF
 
 DATA_CL = 3
 LOG_CL = 5
-ECHO_CL = 6
-ECHO_PATH = Path(__file__).resolve().parents[1] / "kernel" / "fixtures" / "echoargs.elf"
-ECHO_DATA = ECHO_PATH.read_bytes() if ECHO_PATH.exists() else b""
-ECHO_N = (len(ECHO_DATA) + SEC - 1) // SEC
-if not ECHO_DATA:
-    raise SystemExit("缺少 kernel/fixtures/echoargs.elf；先运行 tools/aurora.py build")
-MANIFEST = Path(__file__).resolve().parents[1] / "docs" / "pkg" / "commands.json"
-cmd = json.loads(MANIFEST.read_text(encoding="utf-8"))["commands"][0]
-if (cmd["path"], cmd["bytes"], cmd["elf_sha256"]) != (
-    "/w/ECHO.ELF", len(ECHO_DATA), hashlib.sha256(ECHO_DATA).hexdigest()
-):
-    raise SystemExit("ECHO.ELF 与 docs/pkg/commands.json 不一致")
 
 OUT = Path("build/fat32-rw.img")
 if len(sys.argv) > 1:
@@ -121,12 +107,12 @@ if len(bs) != SEC or bs[510:512] != bytes([0x55, 0xAA]):
 img[0:SEC] = bs
 
 # ---------------------------------------------------------------- FSInfo 与副本
-used = 1 + 1 + 2 + 1 + ECHO_N   # 根 + DATA(2) + LOG(1) + ECHO
+used = 1 + 1 + 2 + 1          # 根 + DATA(2) + LOG(1)
 fi = bytearray(SEC)
 fi[0:4] = u32(0x4161_5252)
 fi[484:488] = u32(0x6141_7272)
 fi[488:492] = u32(CLUSTERS - used)
-fi[492:496] = u32(6 + ECHO_N)          # 下一个空闲簇（提示值）
+fi[492:496] = u32(6)          # 下一个空闲簇（提示值）
 fi[508:512] = u32(0xAA55_0000)
 if len(fi) != SEC:
     raise SystemExit("FSInfo 长度不是 512")
@@ -149,7 +135,6 @@ def set_chain(first, n=1):
 set_chain(ROOT_CLUSTER, 1)
 set_chain(DATA_CL, 2)
 set_chain(LOG_CL, 1)
-set_chain(ECHO_CL, ECHO_N)
 for k in range(FATS):
     img[(RESERVED + k * SPF) * SEC:(RESERVED + (k + 1) * SPF) * SEC] = fat
 
@@ -157,16 +142,13 @@ for k in range(FATS):
 root = bytearray(SEC)
 root[0:32] = dentry("DATA", "BIN", 0x20, DATA_CL, 1024)
 root[32:64] = dentry("LOG", "TXT", 0x20, LOG_CL, 64)
-root[64:96] = dentry("ECHO", "ELF", 0x20, ECHO_CL, len(ECHO_DATA))
-root[96:100] = bytes(4)                        # 结束标记：解析器在这里停
+root[64:68] = bytes(4)                        # 结束标记：解析器在这里停
 img[sector_of(ROOT_CLUSTER) * SEC:(sector_of(ROOT_CLUSTER) + 1) * SEC] = root
 
 # ---------------------------------------------------------------- 文件内容
 img[sector_of(DATA_CL) * SEC:sector_of(DATA_CL) * SEC + SEC] = body(1, SEC)
 img[sector_of(DATA_CL + 1) * SEC:sector_of(DATA_CL + 1) * SEC + SEC] = body(2, SEC)
 img[sector_of(LOG_CL) * SEC:sector_of(LOG_CL) * SEC + 64] = body(3, 64)
-echo_off = sector_of(ECHO_CL) * SEC
-img[echo_off:echo_off + len(ECHO_DATA)] = ECHO_DATA
 
 OUT.parent.mkdir(exist_ok=True)
 OUT.write_bytes(bytes(img))
@@ -220,20 +202,16 @@ if fat_at(DATA_CL) != DATA_CL + 1 or fat_at(DATA_CL + 1) != EOC:
     raise SystemExit(f"DATA.BIN 的簇链不对：{fat_at(DATA_CL):#x}, {fat_at(DATA_CL + 1):#x}")
 if fat_at(LOG_CL) != EOC:
     raise SystemExit("LOG.TXT 的簇链没有终止于 EOC")
-if ECHO_N > 1 and fat_at(ECHO_CL) != ECHO_CL + 1:
-    raise SystemExit("ECHO.ELF 的簇链没有正确串联")
-if fat_at(ECHO_CL + ECHO_N - 1) != EOC:
-    raise SystemExit("ECHO.ELF 的簇链没有终止于 EOC")
-# 读到终止项（首字节 0）就停：目录项之后是结束标记，不是第四个条目。
+# 读到终止项（首字节 0）就停：目录项之后是结束标记，不是第三个条目。
 ro = []
-for i in range(0, 128, 32):
+for i in range(0, 96, 32):
     e = data[sector(g32(44)) + i:sector(g32(44)) + i + 32]
     if e[0] == 0:
         break
     ro.append(e)
 names = [(e[0:8].rstrip(b" ").decode(), e[8:11].rstrip(b" ").decode(),
           struct.unpack_from("<I", e, 28)[0]) for e in ro]
-if names != [("DATA", "BIN", 1024), ("LOG", "TXT", 64), ("ECHO", "ELF", len(ECHO_DATA))]:
+if names != [("DATA", "BIN", 1024), ("LOG", "TXT", 64)]:
     raise SystemExit(f"根目录读回来不对：{names}")
 
 data_bytes = data[sector(DATA_CL):sector(DATA_CL) + SEC] + data[sector(DATA_CL + 1):sector(DATA_CL + 1) + SEC]
@@ -242,10 +220,6 @@ if data_bytes != body(1, SEC) + body(2, SEC):
     raise SystemExit("DATA.BIN 的内容与配方不同")
 if log_bytes != body(3, 64):
     raise SystemExit("LOG.TXT 的内容与配方不同")
-echo_bytes = b"".join(data[sector(ECHO_CL + i):sector(ECHO_CL + i) + SEC] for i in range(ECHO_N))[:len(ECHO_DATA)]
-if echo_bytes != ECHO_DATA:
-    raise SystemExit("ECHO.ELF 落盘字节与独立产物不同")
-print(f"ECHO.ELF sha256={hashlib.sha256(ECHO_DATA).hexdigest()} clusters={ECHO_N}")
 
 print(f"total_sectors={TOTAL} bytes={TOTAL * SEC} clusters={CLUSTERS} sectors_per_fat={SPF} "
       f"data_start={DATA_START} root_cluster={ROOT_CLUSTER} files=/DATA.BIN(1024,/LOG.TXT(64)")

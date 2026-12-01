@@ -15,7 +15,7 @@
 //! `exit` 回 `false`。签名带整个 [`Parsed`] 而不是只有 `args`：echo 需要
 //! `rest`（原始剩余）才能保住逐字节回归线，见 `cmd_echo`。
 
-use crate::parser::Parsed;
+use crate::parser::{self, Parsed};
 use aurora_user_runtime as rt;
 
 use crate::{con_write, msg, put_u64, ShellState};
@@ -322,6 +322,100 @@ fn cmd_exit(c: &Ctx) -> bool {
     false
 }
 
+#[inline(never)]
+fn is_stress_path(path: &[u8]) -> bool {
+    path.len() == 11
+        && path.get(0) == Some(&b'/')
+        && path.get(1) == Some(&b'S')
+        && path.get(2) == Some(&b'T')
+        && path.get(3) == Some(&b'R')
+        && path.get(4) == Some(&b'E')
+        && path.get(5) == Some(&b'S')
+        && path.get(6) == Some(&b'S')
+        && path.get(7) == Some(&b'.')
+        && path.get(8) == Some(&b'E')
+        && path.get(9) == Some(&b'L')
+        && path.get(10) == Some(&b'F')
+}
+
+fn cmd_external(c: &Ctx) -> bool {
+    if c.p.err.is_some() {
+        con_write(c.h, msg(M_RUN_USAGE));
+        return true;
+    }
+    // SAFETY: si_va 是内核校验并映射的 StartupInfo 页。
+    let Some(job) = (unsafe { rt::handle_of_role(c.si_va, rt::ROLE_JOB) }) else {
+        con_write(c.h, msg(M_RUN_ERR));
+        put_i64(c.h, -4);
+        con_write(c.h, msg(M_NL));
+        return true;
+    };
+    let mut argv = [&[] as &[u8]; parser::ARG_MAX + 1];
+    let busybox = c.p.cmd == b"/BBOX.ELF";
+    if busybox {
+        let Some(applet) = c.p.args.get(0) else {
+            con_write(c.h, msg(M_RUN_USAGE));
+            return true;
+        };
+        if let Some(slot) = argv.get_mut(0) { *slot = applet; }
+        let mut a = 1usize;
+        while a < c.p.args.count() {
+            if let (Some(slot), Some(arg)) = (argv.get_mut(a), c.p.args.get(a)) { *slot = arg; }
+            a += 1;
+        }
+    } else {
+        if let Some(slot) = argv.get_mut(0) { *slot = c.p.cmd; }
+        let mut i = 0usize;
+        while i < c.p.args.count() {
+            if let (Some(slot), Some(arg)) = (argv.get_mut(i + 1), c.p.args.get(i)) { *slot = arg; }
+            i += 1;
+        }
+    }
+    let argc = if busybox { c.p.args.count() } else { c.p.args.count() + 1 };
+    let rights = rt::RIGHT_READ | rt::RIGHT_WRITE | rt::RIGHT_DUP | rt::RIGHT_TRANSFER;
+    let handles = [
+        rt::exec::SpawnHandle { role: rt::ROLE_STDIN, handle: c.h, rights },
+        rt::exec::SpawnHandle { role: rt::ROLE_STDOUT, handle: c.h, rights },
+        rt::exec::SpawnHandle { role: rt::ROLE_STDERR, handle: c.h, rights },
+    ];
+    let attr = rt::exec::SpawnAttr {
+        argv: match argv.get(..argc) { Some(v) => v, None => &[] },
+        handles: &handles,
+        stack_pages: 4,
+    };
+    let loaded = match rt::exec::load(c.p.cmd) {
+        Ok(v) => v,
+        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; }
+    };
+    let proc = match rt::exec::spawn(loaded, job, &attr) {
+        Ok(v) => v,
+        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; }
+    };
+    match rt::exec::wait_and_reap(proc, 5_000) {
+        Ok(Some(code)) => {
+            if code != 0 {
+                con_write(c.h, msg(M_RUN_EXIT));
+                put_u64(c.h, code as u64);
+            }
+            true
+        }
+        Ok(None) => {
+            let _ = rt::process_kill(proc);
+            let _ = rt::exec::wait_and_reap(proc, 1_000);
+            con_write(c.h, msg(M_RUN_TIMEOUT));
+            true
+        }
+        Err(e) => {
+            let _ = rt::process_kill(proc);
+            let _ = rt::exec::wait_and_reap(proc, 1_000);
+            con_write(c.h, msg(M_RUN_ERR));
+            put_i64(c.h, e.0);
+            con_write(c.h, msg(M_NL));
+            true
+        }
+    }
+}
+
 /// A3：跑一个外部 ELF——`run <path>`。
 ///
 /// 装载/启动/等待全在 `rt::exec`（22/25 → 12/13/14 → 11/15/16/17 的编排）；
@@ -341,68 +435,40 @@ fn cmd_run(c: &Ctx) -> bool {
             return true;
         }
     };
+    // 拼绝对路径（静态缓冲，超长就拒而不是截断）。
     let mut buf = [0u8; 80];
-    let mut end = 0usize;
-    let explicit = matches!(arg.first(), Some(b'/'));
-    if explicit {
-        if arg.len() > buf.len() {
+    let mut n = 0usize;
+    // 用模式匹配而不是 `!= Some(&b'/')`：后者会把 `b'/'` 取址成一个匿名 `.rodata` 常量，
+    // 4 GiB+ 链接基址下就是 `R_X86_64_32S`（2026-11-17 实测：cmd_run 里那一处炸链接）。
+    // **不用 `buf[0] = ...`**：索引赋值带越界检查，编译器会为它生成一条 panic location
+    // （文件名+行号的匿名 `.rodata`），4 GiB+ 基址下就是 `R_X86_64_32S`——这是本仓库
+    // 第三/四族 32S 的统一解法：所有索引改 `get`/`get_mut`。`buf` 长度是常量，
+    // 这里的 `None` 分支不可能走到，仍然写成不 panic 的形状。
+    if !matches!(arg.first(), Some(b'/')) {
+        if let Some(slot) = buf.get_mut(0) {
+            *slot = b'/';
+            n = 1;
+        }
+    }
+    let end = match n.checked_add(arg.len()) {
+        Some(e) if e <= buf.len() => e,
+        _ => {
             con_write(c.h, msg(M_RUN_USAGE));
             return true;
         }
-        let mut i = 0usize;
-        while i < arg.len() {
-            match (buf.get_mut(i), arg.get(i)) {
-                (Some(dst), Some(src)) => *dst = *src,
-                _ => {
-                    con_write(c.h, msg(M_RUN_USAGE));
-                    return true;
-                }
+    };
+    // **不用 `copy_from_slice`**：它的长度不等断言会带一条 panic 消息（格式化串落在
+    // 匿名 `.rodata`），4 GiB+ 基址下同样是 `R_X86_64_32S`。逐字节 `get_mut` + 有界循环。
+    let mut i = 0usize;
+    while i < arg.len() {
+        match (buf.get_mut(n + i), arg.get(i)) {
+            (Some(dst), Some(src)) => *dst = *src,
+            _ => {
+                con_write(c.h, msg(M_RUN_USAGE));
+                return true;
             }
-            i += 1;
         }
-        end = arg.len();
-    } else {
-        let dirs = [[b'/', b'w', b'/', 0, 0], [b'/', b'b', b'i', b'n', b'/'], [b'/', 0, 0, 0, 0]];
-        let lens = [3usize, 5, 1];
-        let mut d = 0usize;
-        while d < dirs.len() {
-            let dl = match lens.get(d) { Some(v) => *v, None => 0 };
-            let total = match dl.checked_add(arg.len()) {
-                Some(v) if v <= buf.len() => v,
-                _ => { d += 1; continue; }
-            };
-            let mut ok = true;
-            let mut i = 0usize;
-            while i < total {
-                let src = if i < dl {
-                    match dirs.get(d).and_then(|row| row.get(i)) { Some(v) => *v, None => { ok = false; 0 } }
-                } else {
-                    match arg.get(i - dl) { Some(v) => *v, None => { ok = false; 0 } }
-                };
-                match buf.get_mut(i) {
-                    Some(dst) => *dst = src,
-                    None => ok = false,
-                }
-                i += 1;
-            }
-            if ok {
-                match buf.get(..total).and_then(|p| rt::file_open(p, 0).ok()) {
-                    Some(h) => {
-                        let _ = rt::handle_close(h);
-                        end = total;
-                        break;
-                    }
-                    None => {}
-                }
-            }
-            d += 1;
-        }
-        if end == 0 {
-            con_write(c.h, msg(M_RUN_ERR));
-            put_i64(c.h, rt::RTError::NOTFOUND.0);
-            con_write(c.h, msg(M_NL));
-            return true;
-        }
+        i += 1;
     }
     let path = match buf.get(..end) {
         Some(p) => p,
@@ -425,41 +491,12 @@ fn cmd_run(c: &Ctx) -> bool {
     };
     con_write(c.h, msg(M_RUN_PREFIX));
     con_write(c.h, path);
-    let mut argv_bufs = [[0u8; 80]; 9];
-    let mut argv_lens = [0usize; 9];
-    let mut argc = 1usize;
-    let mut k = 0usize;
-    while k < path.len() {
-        match (argv_bufs.first_mut().and_then(|row| row.get_mut(k)), path.get(k)) {
-            (Some(dst), Some(src)) => *dst = *src,
-            _ => break,
-        }
-        k += 1;
-    }
-    if let Some(slot) = argv_lens.get_mut(0) { *slot = k; }
-    let mut i = 1usize;
-    while i < c.p.args.count() && argc < argv_bufs.len() {
-        match c.p.args.get(i) {
-            Some(a) => {
-                let mut n = 0usize;
-                while n < a.len() {
-                    match (argv_bufs.get_mut(argc).and_then(|row| row.get_mut(n)), a.get(n)) {
-                        (Some(dst), Some(src)) => *dst = *src,
-                        _ => break,
-                    }
-                    n += 1;
-                }
-                if let Some(slot) = argv_lens.get_mut(argc) { *slot = n; }
-                argc += 1;
-            }
-            None => break,
-        }
-        i += 1;
-    }
-    let argv: [&[u8]; 9] = core::array::from_fn(|i| {
-        argv_bufs.get(i).and_then(|row| row.get(..argv_lens.get(i).copied().unwrap_or(0))).unwrap_or(&[])
-    });
-    match rt::exec::run_args(path, c.h, job, 5_000, argv.get(..argc).unwrap_or(&[])) {
+    let result = if path == b"/INIT.ELF" || is_stress_path(path) {
+        rt::exec::run_init(path, c.h, job, if is_stress_path(path) { 900_000 } else { 60_000 })
+    } else {
+        rt::exec::run(path, c.h, job, 5_000)
+    };
+    match result {
         Ok(Some(code)) => {
             con_write(c.h, msg(M_RUN_EXIT));
             put_u64(c.h, code as u64);
@@ -575,7 +612,7 @@ fn cmd_free(c: &Ctx) -> bool {
 }
 
 /// 有符号十进制（负数先打 `-`，再打绝对值）。`put_u64` 只处理非负。
-fn put_i64(h: ConsoleHandle, v: i64) {
+pub(crate) fn put_i64(h: ConsoleHandle, v: i64) {
     if v < 0 {
         con_write(h, msg(M_MINUS));
         put_u64(h, v.unsigned_abs());
@@ -2339,6 +2376,9 @@ pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -
     if p.cmd.is_empty() {
         // 空行：旧实现静默回到提示符，不产出任何输出。
         return true;
+    }
+    if matches!(p.cmd.first(), Some(b'/')) {
+        return cmd_external(&c);
     }
     if streq(p.cmd, &CMD_HELP) {
         return cmd_help(&c);

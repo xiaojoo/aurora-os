@@ -37,6 +37,8 @@ STATE_START_LBA = 264_192          # ESP 卷（2048+262144）之后，留一点�
 # ADR-178 连带：ESP 32->128 MiB，状态区跟着挪。两者**必须一起改**——
 # 只改一个会让内核写进状态区（build_disk 的断言 ② 就是抓这个的）。
 STATE_SECTORS = 8                  # 8 个 512 字节的槽 = 4 KiB
+UPDATE_START_LBA = STATE_START_LBA + STATE_SECTORS
+UPDATE_SECTORS = 1
 GPT_HEADER_LBA = 1
 GPT_ENTRY_COUNT = 128
 GPT_ENTRY_SIZE = 128
@@ -206,6 +208,27 @@ def seed_state_region(img: bytearray) -> None:
     assert state_decode(rec).get("seq") == 1, "自写自解都要过，否则两边镜像实现早就分叉了"
     off = STATE_START_LBA * SECTOR
     img[off:off + SECTOR] = rec
+
+
+def build_update_record() -> bytes:
+    import hashlib
+    import aurorafs_verify
+    values = {"stage": "Staged", "active_slot": "A", "rollback_floor": 1,
+              "candidate": {"version": 2, "slot": "B",
+                            "image_hash": hashlib.sha256(package_payload()).digest()}}
+    return aurorafs_verify.encode_update_record(values)
+
+
+def seed_update_record(img: bytearray, record: bytes) -> None:
+    import aurorafs_verify
+    assert len(record) == aurorafs_verify.UPDATE_SECTOR_BYTES, "更新记录不是一个扇区"
+    assert aurorafs_verify.decode_update_record(record)["stage"] == "Staged", "开发夹具必须是 Staged"
+    off = UPDATE_START_LBA * SECTOR
+    end = off + UPDATE_SECTORS * SECTOR
+    assert end <= PKG_START_LBA * SECTOR, "更新记录压到签名包上"
+    assert img[off:end] == bytes(end - off), "更新记录区域在生成的镜像里不是全 0"
+    img[off:end] = record
+    assert img[off:end] == record, "更新记录写后读回不一致"
 
 
 # --------------------------------------------------------------- M9-a②：签名包

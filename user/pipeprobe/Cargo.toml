@@ -1,0 +1,21 @@
+[package]
+name = "aurora-user-pipeprobe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "pipeprobe"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aurora-user-runtime = { path = "../runtime" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

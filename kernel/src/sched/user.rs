@@ -71,7 +71,10 @@ pub const F_CONSOLE: u64 = 256;
 /// minor=15：9 号 `dup` 改为**共享读取位置**（ADR-108 补记二，2026-11-17 使用者裁决）。
 /// 号只追加不复用（Q1）。
 pub const ABI_MAJOR: u64 = 0;
+#[cfg(feature = "pipe")]
 pub const ABI_MINOR: u64 = 18;
+#[cfg(not(feature = "pipe"))]
+pub const ABI_MINOR: u64 = 17;
 pub const F_FASTPATH: u64 = 1;
 pub const F_SMAP: u64 = 2;
 pub const F_SMEP: u64 = 4;
@@ -253,8 +256,12 @@ pub const SYS_PROC_REAP: u64 = 83;
 /// 84（ADR-275）：放行一条由 15 号创建、当前仍以 start token 停住的线程。
 /// `rdi` = Thread 句柄（要 `WRITE`）、`rsi` = 首参 → 成功 0；陈旧/已放行/已终止回 `E_BAD_HANDLE`。
 /// 与 16 号不同：不转移句柄、不回填 StartupInfo、不搬迁 AS 映射，只设置首参并 wake。
-pub const SYS_THREAD_START: u64 = 84;
-pub const F_THREAD_START: u64 = 16_384;
+/// 85（ADR-279）：`pipe2(flags, int[2]*)`。
+pub const SYS_PIPE2: u64 = 85;
+/// 86（ADR-279）：`dup2(oldfd, newfd)`。
+pub const SYS_DUP2: u64 = 86;
+/// 87（ADR-279）：Pipe `fcntl(F_GETFL/F_SETFL)`。
+pub const SYS_FCNTL: u64 = 87;
 // ---- ADR-186：fd 号段（72–75）
 /// 把一个句柄装进当前进程的 fd 表，返回 fd。
 pub const SYS_FD_INSTALL: u64 = 72;
@@ -345,6 +352,8 @@ pub const KIND_CONSOLE: u32 = 7;
 pub const KIND_DIR: u32 = 8;
 /// ADR-181：socket 句柄的种类号。
 pub const KIND_SOCKET: u32 = 9;
+/// ADR-279：内核 Pipe 端。
+pub const KIND_PIPE: u32 = 10;
 
 /// `(major << 32) | (minor << 16) | features`。位一律**读回真实状态**，不读"我打算开"。
 pub fn abi_word() -> u64 {
@@ -364,7 +373,7 @@ pub fn abi_word() -> u64 {
     }
     #[cfg(feature = "handles")]
     {
-        f |= F_HANDLES | F_VMO | F_PROC | F_WAIT | F_CONSOLE | F_PROCINFO | F_THREAD_START;
+        f |= F_HANDLES | F_VMO | F_PROC | F_WAIT | F_CONSOLE | F_PROCINFO;
     }
     #[cfg(feature = "fs-open")]
     {
@@ -373,6 +382,10 @@ pub fn abi_word() -> u64 {
     #[cfg(feature = "fs-rw")]
     {
         f |= F_FS_WRITE_OPEN | F_FS_WRITE_ROOT;
+    }
+    #[cfg(feature = "pipe")]
+    {
+        f |= F_PIPE;
     }
     (ABI_MAJOR << 32) | (ABI_MINOR << 16) | f
 }
@@ -479,6 +492,10 @@ pub const E_NOT_FOUND: u64 = err_ret(AbiError::NotFound);
 pub const E_NOT_DIR: u64 = err_ret(AbiError::NotDir);
 pub const E_IS_DIR: u64 = err_ret(AbiError::IsDir);
 pub const E_NOT_SUPPORTED: u64 = err_ret(AbiError::NotSupported);
+/// ADR-279：非阻塞 Pipe 暂时不可读/不可写。
+pub const E_AGAIN: u64 = u64::MAX - 16;
+/// ADR-279：Pipe 已无读端。
+pub const E_PIPE: u64 = u64::MAX - 31;
 /// ADR-176：号登记了但没实现。**不是** `E_INVALID`——见 `AbiError::NoSys` 的注释。
 pub const E_NOSYS: u64 = err_ret(AbiError::NoSys);
 
@@ -1122,21 +1139,21 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     // `rdx` 兼收两种 kind（ADR-075 决策 8）：ASpace 句柄直接用；**Proc 句柄**换成它名下那张 AS。
     // 解析放在这里（`user.rs` 属 `sched` 模块组）而不是 `handle.rs`：后者引用 `proc` 会与既有的
     // `sched → capability` 合成新的强连通分量，把 `sched` 拖进冻结的核心环（P5c-1 实测）。
-    let as_slot = if frame.rdx == 0 {
-        None
+    let (as_slot, map_job) = if frame.rdx == 0 {
+        (None, None)
     } else {
         let (obj, _) = match crate::handle::resolve(crate::handle::Handle(frame.rdx), owner, crate::handle::RIGHT_MAP) {
             Ok(v) => v,
             Err(e) => return handle_err(e),
         };
         match obj {
-            crate::handle::ObjRef::ASpace { slot, .. } => Some(slot),
+            crate::handle::ObjRef::ASpace { slot, .. } => (Some(slot), None),
             crate::handle::ObjRef::Proc { slot, gen } => {
                 if !crate::proc::proc_live(slot, gen) {
                     return E_BAD_HANDLE;
                 }
                 match crate::proc::proc_aspace(slot, gen) {
-                    Some((s, _)) => Some(s),
+                    Some((s, _)) => (Some(s), crate::proc::job_of(slot)),
                     None => return E_BAD_HANDLE,
                 }
             }
@@ -1213,7 +1230,8 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         let _ = note_va_current(va.0);
     }
     if let Some(s) = as_slot {
-        if let Some(job) = crate::proc::job_of_aspace(s) {
+        let job = map_job.or_else(|| crate::proc::job_of_aspace(s));
+        if let Some(job) = job {
             if crate::proc::job_charge_pages(job, m.pages() as u64).is_err() {
                 drop(m);
                 if va_reserved {
@@ -1226,7 +1244,9 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     match crate::sched::own_current(crate::sched::OwnedItem::AsMap(m)) {
         Ok(()) => va.0,
         // 袋子满了：own_current 会**先放 RUNQ 再 drop**，映射与 VA 都由那个 Drop 还掉
-        Err(_) => E_EXHAUSTED,
+        Err(_) => {
+            E_EXHAUSTED
+        }
     }
 }
 
@@ -1341,16 +1361,18 @@ fn kind_of(o: &crate::handle::ObjRef) -> u32 {
         crate::handle::ObjRef::VfsFile { .. } => KIND_FILE,
         #[cfg(feature = "fs-open")]
         crate::handle::ObjRef::VfsDir { .. } => KIND_DIR,
-        #[cfg(feature = "s2-initrd")]
-        crate::handle::ObjRef::InitrdFile { .. } => KIND_FILE,
-        #[cfg(feature = "s2-initrd")]
-        crate::handle::ObjRef::InitrdDir { .. } => KIND_DIR,
+        #[cfg(feature = "aurorafs-ro")]
+        crate::handle::ObjRef::AuroraFile { .. } => KIND_FILE,
+        #[cfg(feature = "aurorafs-ro")]
+        crate::handle::ObjRef::AuroraDir { .. } => KIND_DIR,
         crate::handle::ObjRef::Vmo { .. } => KIND_VMO,
         crate::handle::ObjRef::Job { .. } => KIND_JOB,
         crate::handle::ObjRef::Proc { .. } => KIND_PROC,
         crate::handle::ObjRef::ASpace { .. } => KIND_ASPACE,
         crate::handle::ObjRef::Thread { .. } => KIND_THREAD,
         crate::handle::ObjRef::Socket { .. } => KIND_SOCKET,
+        #[cfg(feature = "pipe")]
+        crate::handle::ObjRef::Pipe { .. } => KIND_PIPE,
     }
 }
 
@@ -1470,7 +1492,7 @@ fn sys_thread_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if crate::proc::proc_attach_thread(pid).is_err() {
         return E_EXHAUSTED;
     }
-    let g = match crate::sched::spawn_user_parked(entry, sp, frame.r10, crate::sched::OwnedSet::new()) {
+    let g = match crate::sched::spawn_user(entry, sp, frame.r10, crate::sched::OwnedSet::new()) {
         Ok(v) => v,
         Err(_) => {
             let _ = crate::proc::proc_detach_thread(pid);
@@ -1497,7 +1519,11 @@ fn sys_thread_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     // 所以 stdio 走**惰性**：进程第一次真的要用 fd 0/1/2 时，由 `fd_lookup` 触发。
     // 见 `ensure_stdio`。
     let _ = (pid, pgen);
-    // 要带 WRITE：16/84 号“放它跑”是对这条线程的写操作，只有 READ/TRANSFER 的名字不该能启动它
+    if !crate::sched::block_task(g, start_token(g, id)) {
+        let _ = crate::sched::terminate_task(g);
+        return E_EXHAUSTED;
+    }
+    // 要带 WRITE：16 号"放它跑"是对这条线程的写操作，只有 READ/TRANSFER 的名字不该能启动它
     let rights = crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE
         | crate::handle::RIGHT_DUP | crate::handle::RIGHT_TRANSFER;
     #[cfg(feature = "fault-thread-grant-fail")]
@@ -1518,28 +1544,7 @@ fn sys_thread_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
 }
 
-#[cfg(feature = "handles")]
-#[inline(never)]
-fn sys_thread_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
-    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let (obj, _) = match crate::handle::resolve(crate::handle::Handle(frame.rdi), owner, crate::handle::RIGHT_WRITE) {
-        Ok(v) => v,
-        Err(e) => return handle_err(e),
-    };
-    let (gidx, tid) = match obj {
-        crate::handle::ObjRef::Thread { gidx, id } => (gidx, id),
-        _ => return E_DENIED,
-    };
-    if !crate::sched::thread_live(gidx, tid) {
-        return E_BAD_HANDLE;
-    }
-    if !crate::sched::set_thread_arg(gidx, frame.rsi)
-        || !crate::sched::wake_task(gidx, start_token(gidx, tid))
-    {
-        return E_BAD_HANDLE;
-    }
-    0
-}
+
 
 #[cfg(feature = "handles")]
 fn si_put32(vid: crate::vmo::VmoId, off: usize, v: u32) -> bool {
@@ -1813,6 +1818,9 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
     let (port, mut cursor, size) = match fs_open::open(name, fs_open::OPEN_READ_ONLY) {
         Ok(Opened::File { port, cursor, stat }) => (port, cursor, stat.size as usize),
         Ok(Opened::Dir { .. }) => return Some(exec_deny(name, "不是文件")),
+        #[cfg(feature = "aurorafs-ro")]
+        Ok(Opened::AuroraFile { .. }) | Ok(Opened::AuroraDir { .. }) =>
+            return Some(exec_deny(name, "Aurora执行未支持")),
         Err(e) => {
             crate::log_warn!("exec-verify: 打开失败 tag={}", e.tag());
             return Some(exec_deny(name, "打不开"));
@@ -1998,6 +2006,8 @@ fn sys_process_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         return E_FAULT;
     }
     let mut olds = [0u64; MAX_STARTUP_TRANSFERS];
+    let mut std_roles = 0u8;
+    let mut std_indices = [0usize; 3];
     for i in 0..MAX_STARTUP_HANDLES {
         let b = i * SI_DESC_BYTES;
         let role = u32::from_le_bytes([area[b], area[b + 1], area[b + 2], area[b + 3]]);
@@ -2016,6 +2026,12 @@ fn sys_process_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         // 三个 SELF_* 由内核自己 grant，调用方不许替它填（否则就能把别人的名字塞进子进程的角色表）
         if role == ROLE_SELF_PROC || role == ROLE_SELF_ASPACE || role == ROLE_SELF_THREAD || hv == 0 {
             return E_INVALID;
+        }
+        if (ROLE_STDIN..=ROLE_STDERR).contains(&role) {
+            let bit = 1u8 << (role - ROLE_STDIN);
+            if std_roles & bit != 0 { return E_INVALID; }
+            if let Some(slot) = std_indices.get_mut((role - ROLE_STDIN) as usize) { *slot = i; }
+            std_roles |= bit;
         }
         olds[i] = hv;
     }
@@ -2093,6 +2109,35 @@ fn sys_process_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         return E_FAULT;
     }
 
+    if std_roles != 0 {
+        let mut std_fds = [crate::handle::Handle(0); 3];
+        for fd in 0..3 {
+            if std_roles & (1u8 << fd) != 0 {
+                if let Some(&i) = std_indices.get(fd) {
+                    if let Some(&h) = newvals.get(i) { std_fds[fd] = crate::handle::Handle(h); }
+                }
+            }
+        }
+        let Some(mut fd_table) = crate::proc::proc_fd_table(pid, pgen) else {
+            undo_start(&newvals, done, &granted, ng, child, parent);
+            return E_EXHAUSTED;
+        };
+        for (fd, h) in std_fds.into_iter().enumerate() {
+            if h.0 != 0 {
+                if let Err(e) = fd_table.install_at(h, fd as u32) {
+                    undo_start(&newvals, done, &granted, ng, child, parent);
+                    return handle_err(e);
+                }
+            }
+        }
+        if !crate::proc::proc_set_fd_table(pid, pgen, fd_table.base(), fd_table.cap())
+            || !crate::proc::proc_stdio_finish(pid, pgen)
+        {
+            undo_start(&newvals, done, &granted, ng, child, parent);
+            return E_EXHAUSTED;
+        }
+    }
+
     // ③b **归属搬迁（P6b）**：把创建者袋里"目标 AS = 子 AS"的共享映射搬进子线程的袋。
     // 搬完之后父先退不再带走子进程的代码/栈。两个任务同 CPU（15 号就在调用者 CPU 上建的），
     // 所以一次 RUNQ 够；失败在放行之前，仍然可以整套回滚。
@@ -2162,6 +2207,8 @@ pub const SYS_PROC_STAT: u64 = 28;
 /// **取值 8192 是合并时改的**：wb 树里用的是 1024，而 ABI 0.13 起 1024 已经是
 /// `F_FS_WRITE_OPEN`（按位读，不许一数两位）。
 pub const F_PROCINFO: u64 = 8192;
+/// ADR-279：85/86/87 Pipe/dup2/fcntl 可用。
+pub const F_PIPE: u64 = 16_384;
 /// 19：`rdi` = 对象句柄，`rsi` = 要等的信号位图（今天只有 bit0 = 已终止），
 /// `rdx` = 时限毫秒 → 与 17 同一个返回形状。它是通用原语，17 是它的薄壳（Q3 裁决）。
 /// **今天只支持 Proc 对象**：Thread 的等待留给后面（设计 §10.6 第 3 条"由用例逼出来再定"），
@@ -2210,6 +2257,11 @@ fn wait_on_proc(h: crate::handle::Handle, owner: (usize, u32), signals: u64, ms:
         };
     }
     let Some(cycles) = wait_cycles(ms) else { return E_INVALID };
+    if signals == 0 {
+        let now = crate::tsc::now();
+        let _ = crate::sched::sleep_until(now.wrapping_add(cycles));
+        return 0;
+    }
     match crate::sched::wait_for_proc(pid, cycles) {
         Some(code) => (WAIT_TERMINATED << 32) | u64::from(code),
         None => 0,
@@ -2993,6 +3045,74 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
                 file_read_h(h, frame.rsi, want)
             }
         }
+        #[cfg(feature = "aurorafs-ro")]
+        ObjRef::AuroraFile { .. } => {
+            let want = frame.rdx as usize;
+            if want == 0 { return E_INVALID; }
+            if want > COPY_MAX { return E_TOO_LONG; }
+            if write {
+                #[cfg(feature = "fs-rw")]
+                { return file_write_h(h, frame.rsi, want); }
+                #[cfg(not(feature = "fs-rw"))]
+                { return E_OPNOTSUPP; }
+            }
+            file_read_h(h, frame.rsi, want)
+        }
+        #[cfg(feature = "pipe")]
+        ObjRef::Pipe { id, end } => {
+            let pinned = match crate::handle::pin_pipe(h, owner, need) {
+                Ok(v) => v,
+                Err(e) => return handle_err(e),
+            };
+            let result = (|| {
+            use crate::capability::pipe as pipe;
+            let want = frame.rdx as usize;
+            if want == 0 { return 0; }
+            if want > COPY_MAX { return E_TOO_LONG; }
+            let nonblock = match pipe::is_nonblock(id) { Ok(v) => v, Err(e) => return pipe_err(e) };
+            if write {
+                let mut buf = [0u8; COPY_MAX];
+                if copy_from_user(frame.rsi, &mut buf[..want]).ok() != Some(want) { return E_FAULT; }
+                loop {
+                    match pipe::write(id, end, &buf[..want]) {
+                        Ok(pipe::WriteOutcome::Written(n)) => return n as u64,
+                        Ok(pipe::WriteOutcome::Broken) => {
+                            let task = crate::sched::current_id();
+                            if crate::sched::signal::handler_of(task, 13) != 0 {
+                                crate::sched::signal::raise(task, 13);
+                            } else {
+                                crate::sched::kill_current_code(141);
+                            }
+                            return E_PIPE;
+                        }
+                        Ok(pipe::WriteOutcome::Full) => {
+                            if nonblock { return E_AGAIN; }
+                            let Some(q) = crate::sync::wait_queue(9) else { return E_EXHAUSTED };
+                            if q.wait_while(9, || pipe::write_ready(id)).is_err() { return E_EXHAUSTED; }
+                        }
+                        Err(e) => return pipe_err(e),
+                    }
+                }
+            }
+            let mut buf = [0u8; COPY_MAX];
+            loop {
+                match pipe::read(id, end, &mut buf[..want]) {
+                    Ok(pipe::ReadOutcome::Data(n)) => {
+                        return if copy_to_user(&buf[..n], frame.rsi).ok() == Some(n) { n as u64 } else { E_FAULT };
+                    }
+                    Ok(pipe::ReadOutcome::Eof) => return 0,
+                    Ok(pipe::ReadOutcome::Empty) => {
+                        if nonblock { return E_AGAIN; }
+                        let Some(q) = crate::sync::wait_queue(8) else { return E_EXHAUSTED };
+                        if q.wait_while(8, || pipe::read_ready(id)).is_err() { return E_EXHAUSTED; }
+                    }
+                    Err(e) => return pipe_err(e),
+                }
+            }
+            })();
+            let _ = crate::handle::close(pinned, owner);
+            result
+        }
         ObjRef::Socket { .. } => {
             crate::log_warn!(
                 "fd_io: fd {} 是 Socket，本轮未接（ADR-188 未决 2），回 -95", fd
@@ -3004,6 +3124,125 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
             E_OPNOTSUPP
         }
     }
+}
+
+#[cfg(feature = "pipe")]
+fn pipe_err(e: crate::capability::pipe::PipeError) -> u64 {
+    use crate::capability::pipe::PipeError;
+    match e {
+        PipeError::NoSuch => E_BAD_HANDLE,
+        PipeError::Exhausted => E_EXHAUSTED,
+        PipeError::Invalid => E_INVALID,
+        PipeError::WrongEnd => E_DENIED,
+    }
+}
+
+/// 85：创建 Pipe，并把读/写 fd 写回用户缓冲。
+#[cfg(feature = "pipe")]
+#[inline(never)]
+fn sys_pipe2(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    use crate::capability::pipe as pipe;
+    let flags = frame.rdi as u32;
+    if flags & !pipe::O_NONBLOCK != 0 { return E_INVALID; }
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let Some((pid, gen)) = current_proc() else { return E_BAD_HANDLE };
+    let id = match pipe::create(flags & pipe::O_NONBLOCK != 0) { Ok(v) => v, Err(e) => return pipe_err(e) };
+    let rights = crate::handle::RIGHT_DUP | crate::handle::RIGHT_TRANSFER;
+    let hr = match crate::handle::grant_pipe(owner, id, pipe::End::Read, rights | crate::handle::RIGHT_READ) {
+        Ok(h) => h,
+        Err(e) => { pipe::abort(id); return handle_err(e); }
+    };
+    let hw = match crate::handle::grant_pipe(owner, id, pipe::End::Write, rights | crate::handle::RIGHT_WRITE) {
+        Ok(h) => h,
+        Err(e) => { let _ = crate::handle::close(hr, owner); pipe::abort(id); return handle_err(e); }
+    };
+    let Some(mut t) = crate::proc::proc_fd_table(pid, gen) else {
+        let _ = crate::handle::close(hr, owner); let _ = crate::handle::close(hw, owner); return E_BAD_HANDLE;
+    };
+    let fr = match t.install(hr) {
+        Ok(v) => v,
+        Err(e) => { let _ = crate::handle::close(hr, owner); let _ = crate::handle::close(hw, owner); return handle_err(e); }
+    };
+    let fw = match t.install(hw) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = t.release(fr);
+            let _ = crate::handle::close(hr, owner); let _ = crate::handle::close(hw, owner);
+            return handle_err(e);
+        }
+    };
+    let _ = crate::proc::proc_set_fd_table(pid, gen, t.base(), t.cap());
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&fr.to_le_bytes());
+    out[4..].copy_from_slice(&fw.to_le_bytes());
+    if copy_to_user(&out, frame.rsi).is_err() {
+        let _ = t.release(fr); let _ = t.release(fw);
+        let _ = crate::handle::close(hr, owner); let _ = crate::handle::close(hw, owner);
+        let _ = crate::proc::proc_set_fd_table(pid, gen, t.base(), t.cap());
+        return E_FAULT;
+    }
+    0
+}
+
+/// 86：原子替换目标 fd；Pipe 目标按 close 语义消费旧名字。
+#[cfg(feature = "pipe")]
+#[inline(never)]
+fn sys_dup2(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let Some((pid, gen)) = current_proc() else { return E_BAD_HANDLE };
+    let oldfd = frame.rdi as u32;
+    let newfd = frame.rsi as u32;
+    let Some(mut t) = crate::proc::proc_fd_table(pid, gen) else { return crate::network::socket::E_BAD_FD };
+    let Some(old) = t.lookup(oldfd) else { return crate::network::socket::E_BAD_FD };
+    let (_obj, rights) = match crate::handle::resolve(old, owner, crate::handle::RIGHT_DUP) {
+        Ok(v) => v,
+        Err(e) => return handle_err(e),
+    };
+    if oldfd == newfd { return newfd as u64; }
+    let dup = match crate::handle::dup(old, owner, rights) { Ok(h) => h, Err(e) => return handle_err(e) };
+    let replaced = match t.install_at(dup, newfd) {
+        Ok(v) => v,
+        Err(e) => { let _ = crate::handle::close(dup, owner); return handle_err(e); }
+    };
+    let _ = crate::proc::proc_set_fd_table(pid, gen, t.base(), t.cap());
+    if let Some(oldh) = replaced {
+        let _ = crate::handle::close(oldh, owner);
+    }
+    newfd as u64
+}
+
+/// 87：Pipe 的 F_GETFL/F_SETFL，只接受 O_NONBLOCK。
+#[cfg(feature = "pipe")]
+#[inline(never)]
+fn sys_fcntl(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    use crate::capability::pipe as pipe;
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let Some((pid, gen)) = current_proc() else { return E_BAD_HANDLE };
+    let Some(t) = crate::proc::proc_fd_table(pid, gen) else { return crate::network::socket::E_BAD_FD };
+    let Some(h) = t.lookup(frame.rdi as u32) else { return crate::network::socket::E_BAD_FD };
+    let id = match crate::handle::resolve(h, owner, 0) {
+        Ok((crate::handle::ObjRef::Pipe { id, .. }, _)) => id,
+        Ok(_) => return E_NOT_SUPPORTED,
+        Err(e) => return handle_err(e),
+    };
+    let pinned = match crate::handle::pin_pipe(h, owner, 0) {
+        Ok(v) => v,
+        Err(e) => return handle_err(e),
+    };
+    let result = (|| match frame.rsi {
+        3 => match pipe::is_nonblock(id) {
+            Ok(v) if v => u64::from(pipe::O_NONBLOCK),
+            Ok(_) => 0,
+            Err(e) => pipe_err(e),
+        },
+        4 => {
+            if frame.rdx as u32 & !pipe::O_NONBLOCK != 0 { return E_INVALID; }
+            match pipe::set_nonblock(id, frame.rdx as u32 & pipe::O_NONBLOCK != 0) { Ok(()) => 0, Err(e) => pipe_err(e) }
+        }
+        _ => E_INVALID,
+    })();
+    let _ = crate::handle::close(pinned, owner);
+    result
 }
 
 /// 72：`fd_install(h)` → fd。
@@ -3066,12 +3305,20 @@ fn sys_fd_lookup(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 #[cfg(feature = "handles")]
 #[inline(never)]
 fn sys_fd_close(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    #[cfg(feature = "pipe")]
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let Some((pid, gen)) = current_proc() else { return E_BAD_HANDLE };
     let Some(mut t) = crate::proc::proc_fd_table(pid, gen) else {
         return crate::network::socket::E_BAD_FD;
     };
     match t.release(frame.rdi as u32) {
-        Some(_) => 0,
+        Some(h) => {
+            #[cfg(feature = "pipe")]
+            if let Ok((crate::handle::ObjRef::Pipe { .. }, _)) = crate::handle::resolve(h, owner, 0) {
+                let _ = crate::handle::close(h, owner);
+            }
+            0
+        }
         None => crate::network::socket::E_BAD_FD,
     }
 }
@@ -3590,7 +3837,8 @@ fn sys_sock_send(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 /// 数据帧走组播仍然能到（目标主机一定在自己的组播组里）。
 ///
 /// 这样第一帧多绕一圈，第二帧起就是单播。
-#[cfg(feature = "handles")]/// **MAC 解析的对外包装**（ADR-204）：给 `network/socket.rs` 的注入点用。
+#[cfg(feature = "handles")]
+/// **MAC 解析的对外包装**（ADR-204）：给 `network/socket.rs` 的注入点用。
 ///
 /// `None` = 查不到（ARP 表里没有且 NDP 也无解）—— **不猜一个默认 MAC**，
 /// 那会把重传段发给错误的机器。
@@ -4152,6 +4400,7 @@ fn vfs_err_ret(e: crate::filesystem::vfs_ro::VfsError) -> u64 {
         V::BadName | V::AlreadyExists => E_INVALID,
         V::DirFull => E_EXHAUSTED,
         V::Busy => E_DENIED,
+        V::Aurora => E_IO,
     }
 }
 
@@ -4313,23 +4562,6 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         return E_INVALID;
     };
     let flags = frame.rdx;
-    #[cfg(feature = "s2-initrd")]
-    if crate::filesystem::initramfs::active() && !path.starts_with("/w") {
-        if flags != 0 { return E_NOT_SUPPORTED; }
-        if let Some(data) = crate::filesystem::initramfs::open_file(path) {
-            return match crate::handle::grant_initrd_file(owner, data, crate::handle::RIGHT_READ) {
-                Ok(h) => h.0,
-                Err(e) => handle_err(e),
-            };
-        }
-        if let Some(offset) = crate::filesystem::initramfs::dir_offset(path) {
-            return match crate::handle::grant_initrd_dir(owner, offset, crate::handle::RIGHT_READ) {
-                Ok(h) => h.0,
-                Err(e) => handle_err(e),
-            };
-        }
-        return E_NOT_FOUND;
-    }
     // 落哪个根由**路径**决定（挂载表，ADR-114）；flags 只表达写意图并对挂载可写性做闸。
     let opened = {
         #[cfg(all(feature = "handles", feature = "fs-open", feature = "fs-rw"))]
@@ -4351,19 +4583,31 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     };
     let (node, granted) = match opened {
         OpenedNode::File { port, cursor, stat, node } => (
-            node,
+            Some(node),
             crate::handle::grant_vfs_file_node(owner, port, None, cursor, stat, rights, node),
         ),
         OpenedNode::Dir { port, state, stat, node } => (
-            node,
+            Some(node),
             crate::handle::grant_vfs_dir_node(owner, port, None, stat, state, rights, node),
+        ),
+        #[cfg(feature = "aurorafs-ro")]
+        OpenedNode::AuroraFile { port, cursor, stat } => (
+            None,
+            crate::handle::grant_aurora_file(owner, port, cursor, stat, rights),
+        ),
+        #[cfg(feature = "aurorafs-ro")]
+        OpenedNode::AuroraDir { port, state, stat } => (
+            None,
+            crate::handle::grant_aurora_dir(owner, port, stat, state, rights),
         ),
     };
     match granted {
         Ok(h) => h.0,
         Err(e) => {
-            if !crate::filesystem::vfs_ro::close_node(&node) {
-                crate::log_fatal!("file_open: grant 失败后 close_node 失败 vol={:#x} cluster={}", node.vol, node.cluster);
+            if let Some(node) = node {
+                if !crate::filesystem::vfs_ro::close_node(&node) {
+                    crate::log_fatal!("file_open: grant 失败后 close_node 失败 vol={:#x} cluster={}", node.vol, node.cluster);
+                }
             }
             handle_err(e)
         }
@@ -4385,7 +4629,7 @@ fn sys_file_seek(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         Ok(s) => s,
         Err(e) => return handle_err(e),
     };
-    if crate::filesystem::fs_open::stat_record(&stat)[7] != crate::filesystem::fs_open::STAT_KIND_FILE {
+    if !stat.is_file() {
         return E_NOT_SUPPORTED;
     }
     let mut ticket = match crate::handle::begin_read(h, owner) {
@@ -4433,7 +4677,7 @@ fn sys_file_stat(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         Ok(s) => s,
         Err(e) => return handle_err(e),
     };
-    let record = crate::filesystem::fs_open::stat_record(&stat);
+    let record = stat.record();
     match copy_to_user(&record, frame.rsi) {
         Ok(n) if n == record.len() => 0,
         _ => {
@@ -4472,7 +4716,7 @@ fn sys_dir_read(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             Ok(None) => break,
             Err(e) => return handle_err(e),
         };
-        let record = crate::filesystem::fs_open::dirent_record(&entry);
+        let record = entry.record();
         let va = frame.rsi + (count * record.len()) as u64;
         match copy_to_user(&record, va) {
             Ok(n) if n == record.len() => count += 1,
@@ -5079,7 +5323,8 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
     // 后者是拿值的巧合当控制流：将来任何一个回 0 的调用（`sys_nop`、成功的
     // `sys_close(0)`……）都会顺手把调用它的任务杀掉，那种 bug 不会报错，只会少进程。
     let mut exit = false;
-    frame.rax = match frame.rax {
+    let nr = frame.rax;
+    let ret = match nr {
         SYS_PING => n,
         2 => frame.rdi.wrapping_add(frame.rsi), // 参数确实穿过来了：0x2a + 0x12
         SYS_EXIT => {
@@ -5343,10 +5588,20 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         // ---- 83：proc_reap（ADR-270）。handles 档才有进程表；其它档回 E_NOSYS（ADR-176：号在、功能不在）。
         #[cfg(feature = "handles")]
         SYS_PROC_REAP => sys_proc_reap(frame),
-        #[cfg(feature = "handles")]
-        SYS_THREAD_START => sys_thread_start(frame),
         #[cfg(not(feature = "handles"))]
         SYS_PROC_REAP => nosys(),
+        #[cfg(feature = "pipe")]
+        SYS_PIPE2 => sys_pipe2(frame),
+        #[cfg(feature = "pipe")]
+        SYS_DUP2 => sys_dup2(frame),
+        #[cfg(feature = "pipe")]
+        SYS_FCNTL => sys_fcntl(frame),
+        #[cfg(not(feature = "pipe"))]
+        SYS_PIPE2 => nosys(),
+        #[cfg(not(feature = "pipe"))]
+        SYS_DUP2 => nosys(),
+        #[cfg(not(feature = "pipe"))]
+        SYS_FCNTL => nosys(),
         // ---- 67/68/69：信号族（ADR-177 决策 1）。
         // **注意 sigreturn 收 `&mut`**：它要整份覆盖当前 frame，`iretq` 才能回到被中断处。
         #[cfg(feature = "handles")]
@@ -5373,6 +5628,7 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
             E_INVALID
         }
     };
+    if nr != SYS_SIGRETURN || ret != 0 { frame.rax = ret; }
     exit
 }
 
@@ -6047,7 +6303,7 @@ pub fn load_into(aslot: u16, bytes: &[u8]) -> Result<Loaded, LoadError> {
     // aspace_map_slot 逐页映射；guard 页永远不映射，判据形状不变。
     let stack_va = mm::USER_MMAP_BASE + 7 * mm::PAGE as u64;
     // **栈一次块分配 + 一次 AsMap**（adopt_asmaps 的预检是
-    // child.owned.count() + n > MAX_OWNED(16)；栈拆单页条目撞上限 ⇒ 16 号回 -6）。
+    // child.owned.count() + n > MAX_OWNED；栈拆单页条目撞上限 ⇒ 16 号回 -6）。
     let stack_frames = mm::phys_alloc(3, MOD_USER).map_err(LoadError::Mm)?;
     // SAFETY: HHDM 别名，恰好 8 页、没有别的主人（phys_alloc 刚发）。
     // 清零整块（栈上不能留别的任务的残字）;这是原单页循环里 write_volatile 清零的替代。

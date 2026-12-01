@@ -5,6 +5,8 @@
 //! 合并会让"用 TSC 当时间"这件事在类型上变得合法，而它是这个仓库反复记过的坑。
 
 pub(crate) mod clock;
+#[cfg(feature = "acpi-reset-probe")]
+pub(crate) mod rtc;
 pub(crate) mod tsc;
 
 /// 定时器子系统（ADR-201）：纯数据结构 + 独立推进。
