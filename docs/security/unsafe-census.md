@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 781 处。U1 124 · U2 185 · U3 13 · U4 237 · U5 179 · U6 43
+总计 782 处。U1 125 · U2 185 · U3 13 · U4 237 · U5 179 · U6 43
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
@@ -253,7 +253,8 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 | 类别 | 行 | 形状 |
 |---|---|---|
 | U1 | 23 | `unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) }` |
-| U1 | 30 | `unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) }` |
+| U1 | 30 | `unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags)) }` |
+| U1 | 37 | `unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) };` |
 
 ### display/frame
 

@@ -331,6 +331,8 @@ extern "C" fn after_switch(_: usize) -> ! {
     stage_acpi_and_pci();
     #[cfg(feature = "acpi-reset-probe")]
     stage_acpi_reset();
+    #[cfg(feature = "acpi-s5-probe")]
+    stage_acpi_s5();
     #[cfg(feature = "kvm-pvclock-probe")]
     stage_kvm_pvclock();
     // S6c：键盘在 ACPI/MADT 之后开（要查 IRQ1 的 GSI），在 ktests 之前（用例可能要用它）
@@ -796,6 +798,26 @@ fn stage_acpi_reset() {
         register.address, register.value
     );
     crate::serial::out8(register.address, register.value);
+    trap::halt_forever();
+}
+
+#[cfg(feature = "acpi-s5-probe")]
+fn stage_acpi_s5() {
+    if !acpi::pm1a_cnt_self_test() {
+        crate::log_fatal!("acpi-s5: 合成解析自测失败");
+        exit::finish(exit::Code::Failed);
+    }
+    let fadt = acpi::summary().and_then(|summary| summary.fadt);
+    let Some(register) = fadt.and_then(|fadt| fadt.pm1a_cnt) else {
+        let error = fadt.and_then(|fadt| fadt.pm1a_cnt_error);
+        crate::log_fatal!("acpi-s5: FADT PM1a_CNT register 缺席或不受支持 error={:?}", error);
+        exit::finish(exit::Code::Failed);
+    };
+    // QEMU/OVMF 本机 DSDT 的 `\_S5` 固定为类型 0；bit13 是 SLP_EN。
+    crate::log_info!(
+        "acpi-s5: port={:#x} value=0x2000 width=16 ⇒ true", register.address
+    );
+    crate::serial::out16(register.address, 0x2000);
     trap::halt_forever();
 }
 

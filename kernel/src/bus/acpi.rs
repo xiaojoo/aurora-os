@@ -41,7 +41,13 @@ pub enum AcpiError {
     /// Reset register 存在，但本片只支持 8-bit SystemIO 字节访问。
     #[cfg(feature = "acpi-reset-probe")]
     UnsupportedReset,
+    /// PM1a_CNT register 存在，但本片只支持 16-bit SystemIO 访问。
+    #[cfg(feature = "acpi-s5-probe")]
+    UnsupportedPm1Cnt,
 }
+
+#[cfg(all(feature = "acpi-reset-probe", feature = "acpi-s5-probe"))]
+compile_error!("acpi-reset-probe 与 acpi-s5-probe 的终态动作相反，不能同档启用");
 
 /// 一张被登记的表。`va` 是**经 HHDM 可达的虚拟地址**。
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +159,12 @@ pub struct ResetRegister {
     pub value: u8,
 }
 
+#[cfg(feature = "acpi-s5-probe")]
+#[derive(Debug, Clone, Copy)]
+pub struct Pm1ControlRegister {
+    pub address: u16,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Fadt {
     pub revision: u8,
@@ -167,6 +179,12 @@ pub struct Fadt {
     /// reset 形状存在但本片不支持；默认 ACPI 初始化不因此失败。
     #[cfg(feature = "acpi-reset-probe")]
     pub reset_error: Option<AcpiError>,
+    /// 偏移 172 的 12 字节 `X_PM1a_CNT_BLK` GAS（ACPI 6.x FADT）。
+    #[cfg(feature = "acpi-s5-probe")]
+    pub pm1a_cnt: Option<Pm1ControlRegister>,
+    /// PM1a_CNT 形状存在但本片不支持；默认 ACPI 初始化不因此失败。
+    #[cfg(feature = "acpi-s5-probe")]
+    pub pm1a_cnt_error: Option<AcpiError>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -658,6 +676,61 @@ pub(crate) fn reset_self_test() -> bool {
     ok
 }
 
+/// FADT 的 `PM1a_CNT_BLK` 有两条字段：偏移 64 的 32 位 legacy 端口与偏移 172 的
+/// 12 字节 `X_PM1a_CNT_BLK` GAS（space/width/bit offset/access = 172..175，地址 176..184）。
+/// 本片只认 GAS——legacy 字段没有访问宽度，按它写会把 16 位寄存器拆成两次字节写。
+#[cfg(feature = "acpi-s5-probe")]
+pub(crate) fn decode_pm1a_cnt(bytes: &[u8]) -> Result<Option<Pm1ControlRegister>, AcpiError> {
+    if bytes.len() < 184 {
+        return Err(AcpiError::Truncated);
+    }
+    let address = u64::from_le_bytes([
+        bytes[176], bytes[177], bytes[178], bytes[179],
+        bytes[180], bytes[181], bytes[182], bytes[183],
+    ]);
+    if address == 0 {
+        return Ok(None);
+    }
+    let space = bytes[172];
+    let width = bytes[173];
+    let offset = bytes[174];
+    let access = bytes[175];
+    if space != 1 || width != 16 || offset != 0 || access > 3 || address > u16::MAX as u64 {
+        return Err(AcpiError::UnsupportedPm1Cnt);
+    }
+    Ok(Some(Pm1ControlRegister { address: address as u16 }))
+}
+
+#[cfg(feature = "acpi-s5-probe")]
+pub(crate) fn pm1a_cnt_self_test() -> bool {
+    let mut bytes = [0u8; 184];
+    bytes[172] = 1;
+    bytes[173] = 16;
+    bytes[174] = 0;
+    bytes[175] = 3;
+    bytes[176..184].copy_from_slice(&0x604u64.to_le_bytes());
+    let valid = matches!(decode_pm1a_cnt(&bytes), Ok(Some(reg)) if reg.address == 0x604);
+    bytes[176..184].fill(0);
+    let absent = matches!(decode_pm1a_cnt(&bytes), Ok(None));
+    bytes[176..184].copy_from_slice(&0x604u64.to_le_bytes());
+    bytes[173] = 8;
+    let bad_width = matches!(decode_pm1a_cnt(&bytes), Err(AcpiError::UnsupportedPm1Cnt));
+    bytes[173] = 16;
+    bytes[172] = 0;
+    let bad_space = matches!(decode_pm1a_cnt(&bytes), Err(AcpiError::UnsupportedPm1Cnt));
+    bytes[172] = 1;
+    bytes[174] = 1;
+    let bad_offset = matches!(decode_pm1a_cnt(&bytes), Err(AcpiError::UnsupportedPm1Cnt));
+    bytes[174] = 0;
+    let truncated = matches!(decode_pm1a_cnt(&bytes[..183]), Err(AcpiError::Truncated));
+    let ok = valid && absent && bad_width && bad_space && bad_offset && truncated;
+    crate::log_info!(
+        "acpi-s5-synthetic: valid={} absent={} bad_width={} bad_space={} bad_offset={} truncated={} ⇒ {}",
+        valid, absent, bad_width, bad_space, bad_offset, truncated, ok
+    );
+    ok
+}
+
 /// FADT：取固定布局字段；可选 reset 的缺失/不支持单独记录，不使整表解析失败。
 fn parse_fadt(t: &TableRef) -> Result<Fadt, AcpiError> {
     let boot_arch = if t.length >= 100 { Some(read_u32(t.va + 96)?) } else { None };
@@ -671,6 +744,10 @@ fn parse_fadt(t: &TableRef) -> Result<Fadt, AcpiError> {
         reset: None,
         #[cfg(feature = "acpi-reset-probe")]
         reset_error: None,
+        #[cfg(feature = "acpi-s5-probe")]
+        pm1a_cnt: None,
+        #[cfg(feature = "acpi-s5-probe")]
+        pm1a_cnt_error: None,
     };
     #[cfg(feature = "acpi-reset-probe")]
     {
@@ -686,6 +763,21 @@ fn parse_fadt(t: &TableRef) -> Result<Fadt, AcpiError> {
         };
         fadt.reset = reset;
         fadt.reset_error = reset_error;
+    }
+    #[cfg(feature = "acpi-s5-probe")]
+    {
+        let (pm1a_cnt, pm1a_cnt_error) = if t.length >= 184 {
+            let mut bytes = [0u8; 184];
+            read_bytes(t.va, &mut bytes)?;
+            match decode_pm1a_cnt(&bytes) {
+                Ok(register) => (register, None),
+                Err(error) => (None, Some(error)),
+            }
+        } else {
+            (None, Some(AcpiError::Truncated))
+        };
+        fadt.pm1a_cnt = pm1a_cnt;
+        fadt.pm1a_cnt_error = pm1a_cnt_error;
     }
     Ok(fadt)
 }

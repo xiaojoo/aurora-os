@@ -192,8 +192,12 @@ U2 = 10
 # 2026-11-29 ADR-279：+user/runtime U1 1/U5 9、+user/pipeprobe U1 4/U5 5 ⇒ 748+19=767、U1 115+5=120、U5 155+14=169。
 # 2026-11-29 S5 收口：+user/init U1 4/U5 5、+user/svcprobe U5 2、+user/runtime U5 1、
 # +user/shell U5 1、+user/shell/registry U5 1 ⇒ 767+14=781、U1 120+4=124、U5 169+10=179。
-total = 781
-U1 = 124
+# 2026-12-01 ADR-306：+diag/serial U1 1（`out16` 的 `out dx, ax`：端口号来自 FADT
+# X_PM1a_CNT_BLK GAS 且 decode 已限定 ≤ 0xFFFF，`nomem/nostack` 不触内存；
+# 只在 acpi-s5-probe 档的终态阶段调用一次，调用后 halt_forever，无并发写同端口）。
+# 对账：781+1=782、U1 124+1=125。
+total = 782
+U1 = 125
 U2 = 185
 U3 = 13
 U4 = 237
@@ -239,7 +243,7 @@ U4 = 7
 U6 = 2
 
 [modules."diag/serial"]
-U1 = 2
+U1 = 3
 
 [modules."display/frame"]
 U2 = 5

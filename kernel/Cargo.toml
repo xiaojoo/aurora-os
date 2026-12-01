@@ -28,6 +28,7 @@ workspace = true
 nvme = []
 initramfs-probe = []
 acpi-reset-probe = []
+acpi-s5-probe = []
 fault-initramfs-no-align = ["host-initramfs/fault-initramfs-no-align"]
 xhci = []
 

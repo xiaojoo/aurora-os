@@ -10512,6 +10512,21 @@ def check_acpi_reset(rc: int, log: str, trace: str) -> bool:
     )
 
 
+def check_acpi_s5(rc: int, log: str, trace: str) -> bool:
+    marker = re.search(r"acpi-s5: port=(0x[0-9a-f]+) value=0x2000 width=16 ⇒ true", log)
+    synthetic = re.search(r"acpi-s5-synthetic: .* ⇒ true", log) is not None
+    if rc != 0 or marker is None or not synthetic:
+        return False
+    port = int(marker.group(1), 16)
+    return (
+        re.search(
+            rf"memory_region_ops_write .* addr 0x{port:x} value 0x2000 size 2 name 'acpi-cnt'",
+            trace,
+        ) is not None
+        and "name 'lpc-reset-control'" not in trace
+    )
+
+
 def do_test(timeout: int) -> int:
     """正向必须 33、负样本必须 35。只跑正向的话，永远分不清“代码没问题”
     和“判定链根本没生效”。"""
@@ -11819,6 +11834,15 @@ def do_test(timeout: int) -> int:
     if not ar_ok:
         print("    对账: ACPI/RTC 未同时得到 RTC 读、reset 写、双合成自测与 no-reboot 退出 0")
 
+    print("=== ACPI S5 软关机 ===")
+    a5v, a5rc, a5log = do_run(["acpi-s5-probe"], max(timeout, 60), trace_events="memory_region_ops_write")
+    a5_trace_log = BUILD / f"run-{RUN_SEQ:03d}-trace.log"
+    a5_trace_text = a5_trace_log.read_text(encoding="utf-8", errors="replace") if a5_trace_log.exists() else ""
+    a5_ok = check_acpi_s5(a5rc, a5log, a5_trace_text)
+    a5_verdict = "PASS" if a5_ok else "FAIL"
+    if not a5_ok:
+        print("    对账: ACPI S5 未同时得到合成自测、16-bit acpi-cnt 0x2000 写、无 reset 写与 no-reboot 退出 0")
+
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
         ("负样本", nv, nrc, "FAIL", 35),
@@ -12041,6 +12065,7 @@ def do_test(timeout: int) -> int:
         ("AuroraFS /aurora只读产品闭环", aur_verdict, aurrc, "PASS", 33),
         ("S7 pvclock合成原子页", pv_verdict, pvrc, "PASS", 33),
         ("ACPI reset / RTC 双探测", ar_verdict, arrc, "PASS", 0),
+        ("ACPI S5 软关机", a5_verdict, a5rc, "PASS", 0),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -12152,6 +12177,7 @@ def do_test(timeout: int) -> int:
         "AuroraFS /aurora只读产品闭环": aurlog,
         "S7 pvclock合成原子页": pvlog,
         "ACPI reset / RTC 双探测": arlog,
+        "ACPI S5 软关机": a5log,
         "S5 1000重启/10000spawn长压力": s5slog,
 
     }
