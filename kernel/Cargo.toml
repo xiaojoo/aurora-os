@@ -144,6 +144,8 @@ a3-ls-deep = ["a3-shell"]
 # 之后的 init 会话装不进去（实测：`#PF rip=0x100000060` + "第 1 页仍已映射"）。
 # 本档自己认领盘、自己切口 3，只起一个会话。
 a3-shell = ["fs-open"]
+# S2（ADR-276）：PATH 搜索 + 独立 ELF + 完整 argv 的产品端到端验收。
+s2-path = ["a3-shell", "fs-rw"]
 a3-cred-guest = ["a3-shell"]
 # M5-g① 取证：把每台设备的 MSI/MSI-X 块与 INTx pin/line 读成一张证人表。
 # 只读不改，也不进四把尺子的构建：量具的开销不能算进产品基线（与 sig-check 同一形状）。
@@ -330,6 +332,8 @@ fs-ro = []
 # FS-03（ADR-108）：FAT32 卷A 单根 + open/seek/stat/readdir。只在 `fs-open` 编译新句柄 kind、
 # 新 syscall 分派与 ring3 探针；默认、handles、wm 都不引入这些对象。
 fs-open = ["handles", "fs-ro"]
+# S2：Limine initrd 模块、只读根与 /init 产品启动。
+s2-initrd = ["handles", "fs-open", "a3-shell"]
 # ADR-111：写方向。挂的是**可写**卷（口 6），两块只读真卷与多级卷永不挂它。
 fs-rw = ["handles", "fs-open"]
 # ADR-265：句柄带目录项位置（按位置追加，省"按名扫目录"）。默认关。

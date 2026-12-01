@@ -1,0 +1,222 @@
+import { WindowFrame } from "../components/window-frame.slint";
+import { Label } from "../components/label.slint";
+import { Theme } from "../theme/theme.slint";
+import { ScrollArea } from "../components/scroll-area.slint";
+import { SettingsTile } from "../components/settings-tile.slint";
+import { SettingsNav } from "settings/settings-nav.slint";
+import { PageOverview } from "settings/page-overview.slint";
+import { PageDisplay } from "settings/page-display.slint";
+import { PageSystem } from "settings/page-system.slint";
+import { PageSound } from "settings/page-sound.slint";
+import { PageInput } from "settings/page-input.slint";
+import { PageNetwork } from "settings/page-network.slint";
+import { PagePower } from "settings/page-power.slint";
+import { PageStorage } from "settings/page-storage.slint";
+import { PageAccount } from "settings/page-account.slint";
+import { PageApps } from "settings/page-apps.slint";
+import { PageTime } from "settings/page-time.slint";
+import { PageAccess } from "settings/page-access.slint";
+import { PageWifi } from "settings/page-wifi.slint";
+import { PageFirewall } from "settings/page-firewall.slint";
+import { PageVpn } from "settings/page-vpn.slint";
+import { PageUsers } from "settings/page-users.slint";
+import { PagePool } from "settings/page-pool.slint";
+import { PageApplist } from "settings/page-applist.slint";
+import { PageUpdates } from "settings/page-updates.slint";
+import { PageTrouble } from "settings/page-trouble.slint";
+import { PageEnv } from "settings/page-env.slint";
+
+struct SettingHit {
+    title: string,
+    detail: string,
+    page: string,
+    icon: image,
+}
+
+export component SettingsApp inherits WindowFrame {
+    in-out property <string> page: "overview";
+    in-out property <string> search;
+    in-out property <int> wallpaper: 0;
+    in-out property <bool> dark: true;
+    in-out property <int> accent: 0;
+    in-out property <int> taskbar-style: 0;
+    in-out property <int> window-button-style: 0;
+    in-out property <float> bar-opacity: 0.92;
+    in-out property <float> glass-strength: 0.7;
+    in-out property <bool> reduce-transparency: false;
+    in-out property <bool> dock-magnify: true;
+    pure callback matches(string, string) -> bool;
+    callback open-store();
+    callback start-oobe();
+    callback start-recovery();
+
+    // 这三页的状态放在这里:页面是条件块,切页会销毁重建,放页内会回到默认值。
+    in-out property <int> app-default-browser: 0;
+    in-out property <int> app-default-editor: 0;
+    in-out property <int> app-default-image: 0;
+    in-out property <int> app-default-music: 0;
+    in-out property <bool> app-restore-windows: true;
+    in-out property <bool> app-auto-update: true;
+    in-out property <bool> app-store-only: false;
+    in-out property <bool> time-auto: true;
+    in-out property <bool> time-auto-zone: true;
+    in-out property <int> time-zone: 0;
+    in-out property <bool> time-24h: true;
+    in-out property <bool> time-seconds: false;
+    in-out property <int> time-date-format: 0;
+    in-out property <int> time-first-weekday: 1;
+    in-out property <int> time-language: 0;
+    in-out property <int> time-region: 0;
+    in-out property <bool> access-reduce-motion: false;
+    in-out property <bool> access-high-contrast: false;
+    in-out property <int> access-text-size: 1;
+    in-out property <float> access-cursor-size: 0.3;
+    in-out property <bool> access-screen-reader: false;
+    in-out property <bool> access-mono-audio: false;
+    in-out property <bool> access-visual-alerts: false;
+    in-out property <bool> access-captions: false;
+    in-out property <bool> access-sticky-keys: false;
+    in-out property <bool> access-slow-keys: false;
+    in-out property <bool> access-keyboard-nav: true;
+    in-out property <int> access-key-repeat: 1;
+
+    title: "设置";
+    win-width: 820px;
+    win-height: 520px;
+
+    property <[SettingHit]> search-index: [
+        { title: "显示与外观", detail: "主题、字体、颜色、任务栏", page: "display", icon: @image-url("../assets/monitor.svg") },
+        { title: "桌面壁纸", detail: "壁纸、填充、模糊、压暗", page: "display", icon: @image-url("../assets/wallpaper.svg") },
+        { title: "声音", detail: "输出、输入、系统提示音", page: "sound", icon: @image-url("../assets/volume.svg") },
+        { title: "输入与设备", detail: "键盘、鼠标、打印机、设备管理", page: "input", icon: @image-url("../assets/settings.svg") },
+        { title: "网络与防火墙", detail: "Wi-Fi、VPN、防火墙、远程桌面", page: "network", icon: @image-url("../assets/wifi.svg") },
+        { title: "电源", detail: "电源模式、睡眠、电池", page: "power", icon: @image-url("../assets/battery.svg") },
+        { title: "存储与备份", detail: "磁盘、备份、文件历史、恢复", page: "storage", icon: @image-url("../assets/drive.svg") },
+        { title: "应用与默认项", detail: "已安装应用、默认应用", page: "apps", icon: @image-url("../assets/store.svg") },
+        { title: "账户与安全", detail: "用户、凭据、磁盘加密", page: "account", icon: @image-url("../assets/shield.svg") },
+        { title: "时间与区域", detail: "日期、时区、语言、同步", page: "time", icon: @image-url("../assets/clock.svg") },
+        { title: "辅助功能", detail: "显示、听觉、交互", page: "access", icon: @image-url("../assets/user.svg") },
+        { title: "系统与诊断", detail: "关于本机、更新、诊断", page: "system", icon: @image-url("../assets/settings.svg") },
+        { title: "任务栏模式", detail: "悬浮 Dock 或 Windows 任务栏", page: "display", icon: @image-url("../assets/grid.svg") },
+        { title: "窗口按钮风格", detail: "左上圆点或右上三键", page: "display", icon: @image-url("../assets/maximize.svg") },
+        { title: "系统字体", detail: "Noto Sans SC、系统默认、JetBrains Mono", page: "display", icon: @image-url("../assets/document.svg") },
+        { title: "电池", detail: "电量、预计剩余时间、健康度", page: "power", icon: @image-url("../assets/battery.svg") },
+        { title: "防火墙规则", detail: "入站、出站、应用联网权限", page: "network", icon: @image-url("../assets/shield.svg") },
+        { title: "磁盘加密", detail: "AuroraFS、恢复密钥、U 盘加密", page: "account", icon: @image-url("../assets/lock.svg") },
+        { title: "系统快照", detail: "保留 7 个快照并支持回滚", page: "pool", icon: @image-url("../assets/refresh-cw.svg") },
+        { title: "关于本机", detail: "设备名称、系统版本、处理器、内存", page: "system", icon: @image-url("../assets/monitor.svg") },
+        { title: "Wi-Fi", detail: "连接网络、随机 MAC、已保存网络", page: "wifi", icon: @image-url("../assets/wifi.svg") },
+        { title: "VPN", detail: "连接配置、全流量 VPN", page: "vpn", icon: @image-url("../assets/lock.svg") },
+        { title: "用户与权限", detail: "本地用户、角色、能力矩阵", page: "users", icon: @image-url("../assets/user.svg") },
+        { title: "已安装应用权限", detail: "按应用授权文件、位置与设备", page: "applist", icon: @image-url("../assets/store.svg") },
+        { title: "存储池", detail: "磁盘、镜像、快照与回滚", page: "pool", icon: @image-url("../assets/drive.svg") },
+        { title: "系统更新", detail: "检查更新、更新历史与通道", page: "updates", icon: @image-url("../assets/refresh-cw.svg") },
+        { title: "故障诊断", detail: "硬件、网络、存储与崩溃报告", page: "trouble", icon: @image-url("../assets/settings.svg") },
+        { title: "环境变量", detail: "用户与系统变量、可见范围", page: "env", icon: @image-url("../assets/document.svg") },
+    ];
+
+    HorizontalLayout {
+        SettingsNav { page <=> root.page; query <=> root.search; }
+
+        ScrollArea {
+            horizontal-stretch: 1;
+            content-padding: 18px;
+            content-padding-left: 22px;
+            content-padding-right: 22px;
+
+            if root.search != "": VerticalLayout {
+                spacing: 10px;
+                alignment: start;
+                Label { text: "搜索结果"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+                for hit in root.search-index: SettingsTile {
+                    visible: root.matches(hit.title, root.search) || root.matches(hit.detail, root.search);
+                    icon-source: hit.icon;
+                    title: hit.title;
+                    detail: hit.detail;
+                    clicked => { root.page = hit.page; root.search = ""; }
+                }
+            }
+
+            if root.search == "": VerticalLayout {
+                if root.page == "overview": PageOverview { goto(p) => { root.page = p; } }
+                if root.page == "display": PageDisplay {
+                    wallpaper <=> root.wallpaper;
+                    dark <=> root.dark;
+                    accent <=> root.accent;
+                    taskbar-style <=> root.taskbar-style;
+                    window-button-style <=> root.window-button-style;
+                    bar-opacity <=> root.bar-opacity;
+                    glass-strength <=> root.glass-strength;
+                    reduce-transparency <=> root.reduce-transparency;
+                    dock-magnify <=> root.dock-magnify;
+                }
+                if root.page == "system": PageSystem {
+                    goto-updates => { root.page = "updates"; }
+                    goto-trouble => { root.page = "trouble"; }
+                    start-oobe => { root.start-oobe(); }
+                    start-recovery => { root.start-recovery(); }
+                }
+                if root.page == "sound": PageSound { }
+                if root.page == "input": PageInput { }
+                if root.page == "network": PageNetwork {
+                    goto-wifi => { root.page = "wifi"; }
+                    goto-vpn => { root.page = "vpn"; }
+                    goto-firewall => { root.page = "firewall"; }
+                }
+                if root.page == "power": PagePower { }
+                if root.page == "storage": PageStorage { goto-pool => { root.page = "pool"; } }
+                if root.page == "account": PageAccount {
+                    goto-users => { root.page = "users"; }
+                    goto-applist => { root.page = "applist"; }
+                    goto-env => { root.page = "env"; }
+                }
+                if root.page == "apps": PageApps {
+                    default-browser <=> root.app-default-browser;
+                    default-editor <=> root.app-default-editor;
+                    default-image <=> root.app-default-image;
+                    default-music <=> root.app-default-music;
+                    restore-windows <=> root.app-restore-windows;
+                    auto-update-apps <=> root.app-auto-update;
+                    app-store-only <=> root.app-store-only;
+                    goto-applist => { root.page = "applist"; }
+                    open-store => { root.open-store(); }
+                }
+                if root.page == "time": PageTime {
+                    auto-time <=> root.time-auto;
+                    auto-zone <=> root.time-auto-zone;
+                    timezone <=> root.time-zone;
+                    clock-24h <=> root.time-24h;
+                    show-seconds <=> root.time-seconds;
+                    date-format <=> root.time-date-format;
+                    first-weekday <=> root.time-first-weekday;
+                    language <=> root.time-language;
+                    region <=> root.time-region;
+                }
+                if root.page == "access": PageAccess {
+                    reduce-transparency <=> root.reduce-transparency;
+                    reduce-motion <=> root.access-reduce-motion;
+                    high-contrast <=> root.access-high-contrast;
+                    text-size <=> root.access-text-size;
+                    cursor-size <=> root.access-cursor-size;
+                    screen-reader <=> root.access-screen-reader;
+                    mono-audio <=> root.access-mono-audio;
+                    visual-alerts <=> root.access-visual-alerts;
+                    captions <=> root.access-captions;
+                    sticky-keys <=> root.access-sticky-keys;
+                    slow-keys <=> root.access-slow-keys;
+                    keyboard-nav <=> root.access-keyboard-nav;
+                    key-repeat <=> root.access-key-repeat;
+                }
+                if root.page == "wifi": PageWifi { back => { root.page = "network"; } }
+                if root.page == "firewall": PageFirewall { back => { root.page = "network"; } }
+                if root.page == "vpn": PageVpn { back => { root.page = "network"; } }
+                if root.page == "users": PageUsers { back => { root.page = "account"; } }
+                if root.page == "pool": PagePool { back => { root.page = "storage"; } }
+                if root.page == "applist": PageApplist { back => { root.page = "apps"; } }
+                if root.page == "updates": PageUpdates { back => { root.page = "system"; } }
+                if root.page == "trouble": PageTrouble { back => { root.page = "system"; } }
+                if root.page == "env": PageEnv { back => { root.page = "account"; } }
+            }
+        }
+    }
+}

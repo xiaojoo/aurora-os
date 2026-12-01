@@ -1,0 +1,207 @@
+import { Label, MonoLabel } from "../../components/label.slint";
+import { BootGlass } from "../../components/boot-glass.slint";
+import { Avatar } from "../../components/avatar.slint";
+import { Theme } from "../../theme/theme.slint";
+
+struct LoginUser {
+    name: string,
+    role: string,
+    initial: string,
+    password: string,
+    pin: string,
+}
+
+component PinKey inherits TouchArea {
+    in property <string> text;
+    width: 58px;
+    height: 42px;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: 21px;
+        background: root.has-hover ? #FFFFFF33 : #FFFFFF1F;
+        border-width: 1px;
+        border-color: #FFFFFF33;
+        Label { text: root.text; color: #FFFFFF; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+export component LoginScreen inherits Rectangle {
+    callback success();
+    callback power();
+
+    property <[LoginUser]> users: [
+        { name: "xiao", role: "管理员", initial: "X", password: "aurora", pin: "1234" },
+        { name: "guest", role: "受限账户", initial: "G", password: "guest", pin: "0000" },
+        { name: "backup", role: "标准账户", initial: "B", password: "backup", pin: "1111" },
+    ];
+    in-out property <int> selected: 0;
+    in-out property <int> mode: 0; // 0 密码 / 1 PIN / 2 指纹
+    in-out property <string> password: "";
+    in-out property <string> pin1: "";
+    in-out property <string> pin2: "";
+    in-out property <string> pin3: "";
+    in-out property <string> pin4: "";
+    in-out property <int> pin-count: 0;
+    property <string> message: "";
+    property <bool> failed: false;
+
+    background: #060B16;
+    Image { source: @image-url("../../assets/wallpaper.png"); width: 100%; height: 100%; image-fit: cover; opacity: 0.35; }
+
+    Timer {
+        interval: 1400ms;
+        running: root.mode == 2;
+        triggered => { root.mode = 0; root.success(); }
+    }
+
+    function current-user() -> LoginUser { return root.users[root.selected]; }
+    function hint() {
+        let u = root.current-user();
+        root.message = "演示密码 " + u.password + " · PIN " + u.pin;
+        root.failed = false;
+    }
+    function fail(text: string) {
+        root.message = text;
+        root.failed = true;
+        root.password = "";
+        root.pin1 = ""; root.pin2 = ""; root.pin3 = ""; root.pin4 = ""; root.pin-count = 0;
+    }
+    function submit-password() {
+        if root.password == "" { root.fail("请输入密码"); return; }
+        if root.password == root.current-user().password { root.success(); } else { root.fail("密码不正确,请重试"); }
+    }
+    function submit-pin() {
+        if root.pin1 + root.pin2 + root.pin3 + root.pin4 == root.current-user().pin { root.success(); } else { root.fail("PIN 不正确"); }
+    }
+    function pin-key(key: string) {
+        if key == "back" {
+            if root.pin-count == 4 { root.pin4 = ""; }
+            else if root.pin-count == 3 { root.pin3 = ""; }
+            else if root.pin-count == 2 { root.pin2 = ""; }
+            else if root.pin-count == 1 { root.pin1 = ""; }
+            root.pin-count = Math.max(0, root.pin-count - 1);
+        } else if root.pin-count < 4 {
+            if root.pin-count == 0 { root.pin1 = key; }
+            else if root.pin-count == 1 { root.pin2 = key; }
+            else if root.pin-count == 2 { root.pin3 = key; }
+            else if root.pin-count == 3 { root.pin4 = key; }
+            root.pin-count += 1;
+        }
+        if root.pin-count == 4 { root.submit-pin(); }
+    }
+
+    init => { root.hint(); }
+
+    BootGlass {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 - 20px;
+        width: 340px;
+        height: 370px;
+
+        VerticalLayout {
+            padding: 26px;
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-bottom: 22px;
+            alignment: center;
+            spacing: 6px;
+            Avatar { letter: root.current-user().initial; diameter: 76px; font-size: 30px; }
+            Label { text: root.current-user().name; color: #FFFFFF; font-size: 21px; font-weight: 600; horizontal-alignment: center; }
+            Label { text: root.current-user().role; color: #FFFFFFC7; font-size: 12px; horizontal-alignment: center; }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 4px;
+                TouchArea { width: 96px; height: 28px; clicked => { root.mode = 0; root.hint(); } Rectangle { width: 100%; height: 100%; border-radius: 8px; background: #FFFFFF14; Label { text: "密码"; color: root.mode == 0 ? #FFFFFF : #FFFFFF99; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } } }
+                TouchArea { width: 96px; height: 28px; clicked => { root.mode = 1; root.hint(); } Rectangle { width: 100%; height: 100%; border-radius: 8px; background: #FFFFFF14; Label { text: "PIN"; color: root.mode == 1 ? #FFFFFF : #FFFFFF99; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } } }
+                TouchArea { width: 96px; height: 28px; clicked => { root.mode = 2; root.message = "请将手指放在指纹传感器上…"; root.failed = false; } Rectangle { width: 100%; height: 100%; border-radius: 8px; background: #FFFFFF14; Label { text: "指纹"; color: root.mode == 2 ? #FFFFFF : #FFFFFF99; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } } }
+            }
+
+            if root.mode == 0: HorizontalLayout {
+                spacing: 8px;
+                TextInput {
+                    horizontal-stretch: 1;
+                    height: 40px;
+                    text <=> root.password;
+                    input-type: InputType.password;
+                    color: #FFFFFF;
+                    font-size: 13px;
+                    accepted => { root.submit-password(); }
+                }
+                TouchArea {
+                    width: 40px; height: 40px;
+                    clicked => { root.submit-password(); }
+                    Rectangle { border-radius: 10px; background: Theme.hi; Image { source: @image-url("../../assets/arrow-right.svg"); colorize: Theme.on-hi; width: 18px; height: 18px; x: 11px; y: 11px; } }
+                }
+            }
+
+            if root.mode == 1: VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    for i in 4: Rectangle { width: 9px; height: 9px; border-radius: 4.5px; border-width: 1.5px; border-color: #FFFFFF; background: i < root.pin-count ? #FFFFFF : transparent; }
+                }
+                GridLayout {
+                    spacing: 8px;
+                    PinKey { row: 0; col: 0; text: "1"; clicked => { root.pin-key("1"); } }
+                    PinKey { row: 0; col: 1; text: "2"; clicked => { root.pin-key("2"); } }
+                    PinKey { row: 0; col: 2; text: "3"; clicked => { root.pin-key("3"); } }
+                    PinKey { row: 1; col: 0; text: "4"; clicked => { root.pin-key("4"); } }
+                    PinKey { row: 1; col: 1; text: "5"; clicked => { root.pin-key("5"); } }
+                    PinKey { row: 1; col: 2; text: "6"; clicked => { root.pin-key("6"); } }
+                    PinKey { row: 2; col: 0; text: "7"; clicked => { root.pin-key("7"); } }
+                    PinKey { row: 2; col: 1; text: "8"; clicked => { root.pin-key("8"); } }
+                    PinKey { row: 2; col: 2; text: "9"; clicked => { root.pin-key("9"); } }
+                    PinKey { row: 3; col: 1; text: "0"; clicked => { root.pin-key("0"); } }
+                    PinKey { row: 3; col: 2; text: "⌫"; clicked => { root.pin-key("back"); } }
+                }
+            }
+
+            if root.mode == 2: VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+                Image { source: @image-url("../../assets/shield.svg"); colorize: Theme.hi; width: 64px; height: 64px; }
+                Label { text: "请将手指放在指纹传感器上…"; color: #FFFFFFC7; font-size: 12px; horizontal-alignment: center; }
+            }
+
+            Label { text: root.message; color: root.failed ? #FFB4B4 : #FFFFFFA8; font-size: 11.5px; horizontal-alignment: center; }
+        }
+    }
+
+    // 左下角用户切换。
+    VerticalLayout {
+        x: 28px;
+        y: root.height - 150px;
+        spacing: 6px;
+        for u[i] in root.users: TouchArea {
+            width: 150px; height: 34px;
+            clicked => { root.selected = i; root.mode = 0; root.password = ""; root.pin1 = ""; root.pin2 = ""; root.pin3 = ""; root.pin4 = ""; root.pin-count = 0; root.hint(); }
+            Rectangle {
+                width: 100%; height: 100%;
+                border-radius: 17px;
+                background: root.selected == i ? #FFFFFF26 : #FFFFFF14;
+                border-width: 1px;
+                border-color: root.selected == i ? Theme.hi : #FFFFFF26;
+                HorizontalLayout {
+                    padding: 5px;
+                    padding-left: 6px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    Avatar { letter: u.initial; diameter: 24px; font-size: 10px; }
+                    Label { text: u.name; color: #FFFFFF; font-size: 12px; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+
+    TouchArea {
+        x: root.width - 60px;
+        y: root.height - 60px;
+        width: 32px; height: 32px;
+        clicked => { root.power(); }
+        Rectangle { border-radius: 8px; background: parent.has-hover ? #FFFFFF2E : #FFFFFF1F; Image { source: @image-url("../../assets/power.svg"); colorize: #FFFFFF; width: 16px; height: 16px; x: 8px; y: 8px; } }
+    }
+}

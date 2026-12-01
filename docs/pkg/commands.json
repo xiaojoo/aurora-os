@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "name": "ECHO.ELF",
+      "path": "/w/ECHO.ELF",
+      "bytes": 7648,
+      "elf_sha256": "24810fb038f369526679139d41127e06c65626dd9ecf6bc11a4575ef62c842c0",
+      "argv": "NUL-separated; argv[0] is the resolved absolute path"
+    }
+  ]
+}

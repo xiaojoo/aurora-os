@@ -197,12 +197,17 @@ fn load_inner(fh: Handle) -> Result<Loaded, RTError> {
 /// `console` 是调用方自己的控制台句柄：内部分配一个**副本**（带 `RIGHT_TRANSFER`）
 /// 以 `ROLE_LOG` 转移给子进程——既有产物（hello/shell）认的就是这个角色号。
 pub fn launch(l: &Loaded, console: Handle, job: Handle, argv0: &[u8]) -> Result<Handle, RTError> {
+    launch_args(l, console, job, &[argv0])
+}
+
+/// 同 [`launch`]，但把完整 argv（含 argv[0]）逐字写入 StartupInfo。
+pub fn launch_args(l: &Loaded, console: Handle, job: Handle, argv: &[&[u8]]) -> Result<Handle, RTError> {
     let proc = process_create(job)?;
     // 本函数自己建的句柄（栈/SI/控制台副本）。成功与失败都要关：16 号已把需要的页以
     // 映射/转移的形式交给子进程，父侧这几个句柄再留着只是在吃全局 16 个 VMO 的配额
     // （实测：三段 ELF 每次 `run` 占 5 个，约第三次起 `vmo_create` 回 -6）。
     let mut own = [0u64; 3];
-    let r = launch_inner(l, console, job, argv0, proc, &mut own);
+    let r = launch_inner(l, console, job, argv, proc, &mut own);
     let mut i = 0usize;
     while i < own.len() {
         if let Some(h) = own.get(i) {
@@ -226,7 +231,7 @@ fn launch_inner(
     l: &Loaded,
     console: Handle,
     _job: Handle,
-    argv0: &[u8],
+    argv: &[&[u8]],
     proc: Handle,
     own: &mut [u64; 3],
 ) -> Result<Handle, RTError> {
@@ -254,21 +259,30 @@ fn launch_inner(
     hdr[6] = ((crate::abi_info() >> 16) & 0xFF) as u8;
     hdr[7] = 0;
     put_u32(&mut hdr, 8, 1); // nhandles
-    // S2（ADR-115）：子进程的 argv[0] = 这条路径。内核 16 号拿它和签名包的覆盖名比；
-    // 不写的话子进程拿到 `(0,0)`，闸门永远走"无覆盖"（BACKLOG 390 的前置勘误）。
+    // S2（ADR-115/276）：完整 argv 从页内 280 起，NUL 分隔；内核 16 号校验整段。
     const ARGS_OFF: u64 = 280;
-    if argv0.is_empty() {
+    const ARGS_CAP: usize = 512 - ARGS_OFF as usize;
+    if argv.is_empty() || argv.iter().any(|a| a.is_empty()) {
         return Err(RTError::INVALID);
     }
-    if argv0.len() + 1 > 512 {
-        return Err(RTError::TOOLONG);
+    let mut args_len = 0usize;
+    for a in argv {
+        match args_len.checked_add(a.len() + 1) {
+            Some(n) if n <= ARGS_CAP => args_len = n,
+            _ => return Err(RTError::TOOLONG),
+        }
     }
     put_u32(&mut hdr, 12, ARGS_OFF as u32);
-    put_u32(&mut hdr, 16, (argv0.len() + 1) as u32);
+    put_u32(&mut hdr, 16, args_len as u32);
     vmo_write(si, 0, &hdr)?;
-    vmo_write(si, ARGS_OFF, argv0)?;
-    let nul = [0u8; 1];
-    vmo_write(si, ARGS_OFF + argv0.len() as u64, &nul)?;
+    let mut off = ARGS_OFF;
+    for a in argv {
+        vmo_write(si, off, a)?;
+        off += a.len() as u64;
+        let nul = [0u8; 1];
+        vmo_write(si, off, &nul)?;
+        off += 1;
+    }
     let mut desc = [0u8; SI_DESC_BYTES];
     put_u32(&mut desc, 0, ROLE_LOG);
     put_u64(&mut desc, 8, con_dup);
@@ -296,8 +310,13 @@ pub fn wait_exit(proc: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> 
 /// 超时返回 `None`，但会先终止并回收目标：与主流子进程超时 API 一致，
 /// shell 仍可提示 "还在跑" 的历史结果，同时不留下进程/AS/Job 额度泄漏。
 pub fn run(path: &[u8], console: Handle, job: Handle, timeout_ms: u64) -> Result<Option<u32>, RTError> {
+    run_args(path, console, job, timeout_ms, &[path])
+}
+
+/// 同 [`run`]，但传递完整 argv（含 argv[0]）。
+pub fn run_args(path: &[u8], console: Handle, job: Handle, timeout_ms: u64, argv: &[&[u8]]) -> Result<Option<u32>, RTError> {
     let l = load(path)?;
-    let proc = match launch(&l, console, job, path) {
+    let proc = match launch_args(&l, console, job, argv) {
         Ok(p) => p,
         Err(e) => {
             close_segs(&l.segs, l.img.nseg);

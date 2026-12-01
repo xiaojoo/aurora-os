@@ -1,0 +1,206 @@
+import { Label, MonoLabel } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { SidebarRow } from "../components/sidebar-row.slint";
+import { ProgressBar } from "../components/progress-bar.slint";
+import { Theme } from "../theme/theme.slint";
+
+struct Part {
+    name: string,
+    fs: string,
+    size: string,
+    status: string,
+    pct: int,        // 占设备的百分比(用于分区条)
+    kind: int,       // 0 系统 / 1 数据 / 2 恢复 / 3 可用
+}
+
+component PartRow inherits TouchArea {
+    in property <Part> part;
+    in property <bool> selected: false;
+    height: 34px;
+    accessible-role: button;
+    accessible-label: root.part.name;
+    Rectangle {
+        background: root.selected ? Theme.hi-soft : (root.has-hover ? Theme.bg3 : transparent);
+        border-radius: 6px;
+        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        HorizontalLayout {
+            padding-left: 8px; padding-right: 8px;
+            Label { text: root.part.name; color: Theme.tx; font-size: 12.5px; horizontal-stretch: 1; vertical-alignment: center; }
+            Label { text: root.part.fs; color: Theme.tx3; font-size: 12px; min-width: 70px; vertical-alignment: center; }
+            MonoLabel { text: root.part.size; color: Theme.tx2; font-size: 12px; min-width: 80px; horizontal-alignment: right; vertical-alignment: center; }
+            Label { text: root.part.status; color: root.part.status == "正常" ? Theme.hi : Theme.warn; font-size: 11.5px; min-width: 60px; horizontal-alignment: right; vertical-alignment: center; }
+        }
+    }
+}
+
+component OpBtn inherits TouchArea {
+    in property <string> text;
+    in property <bool> busy: false;
+    width: 86px;
+    height: 30px;
+    enabled: !root.busy;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: root.has-hover && !root.busy ? Theme.hi : Theme.line;
+        background: root.busy ? Theme.bg3 : Theme.bg2;
+        Label { text: root.text; color: root.busy ? Theme.tx3 : Theme.tx; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+// 磁盘工具:两台设备(AuroraFS / U 盘),各自的分区表;点分区选中;
+// 校验与整理用 Timer 推进进度,期间互斥;校验完成给出结果。
+export component DiskApp inherits WindowFrame {
+    in-out property <int> device: 0;
+    in-out property <int> selected-part: -1;
+    // 操作状态:0 空闲 / 1 校验中 / 2 整理中
+    in-out property <int> op: 0;
+    in-out property <float> progress: 0.0;
+    in-out property <string> result: "";
+    in-out property <int> fixed-blocks: 0;
+
+    property <[Part]> internal: [
+        { name: "系统分区", fs: "AuroraFS", size: "112 GB", status: "正常", pct: 22, kind: 0 },
+        { name: "数据分区", fs: "AuroraFS", size: "296 GB", status: "正常", pct: 58, kind: 1 },
+        { name: "恢复分区", fs: "AuroraFS", size: "4 GB", status: "正常", pct: 1, kind: 2 },
+        { name: "未分配", fs: "—", size: "100 GB", status: "可用", pct: 19, kind: 3 },
+    ];
+    property <[Part]> usb: [
+        { name: "U 盘数据", fs: "FAT32", size: "26.4 GB", status: "正常", pct: 83, kind: 1 },
+        { name: "未分配", fs: "—", size: "5.4 GB", status: "可用", pct: 17, kind: 3 },
+    ];
+    property <[Part]> parts: root.device == 0 ? root.internal : root.usb;
+
+    title: "磁盘工具";
+    win-width: 700px;
+    win-height: 440px;
+
+    function device-title() -> string {
+        return root.device == 0 ? "AuroraFS · 512 GB" : "U 盘 · 32 GB";
+    }
+    function kind-color(kind: int) -> color {
+        if kind == 0 { return #60A5FA; }
+        if kind == 1 { return Theme.hi; }
+        if kind == 2 { return #A78BFA; }
+        return Theme.bg3;
+    }
+    function select-device(d: int) {
+        if root.op != 0 { return; }
+        root.device = d;
+        root.selected-part = -1;
+        root.result = "";
+    }
+    function start(kind: int) {
+        if root.op != 0 { return; }
+        root.progress = 0.0;
+        root.result = "";
+        root.op = kind;
+    }
+    function cancel() {
+        root.op = 0;
+        root.progress = 0.0;
+        root.result = "已取消";
+    }
+
+    // 校验约 3 秒,整理约 4.5 秒;完成后给出结果文案
+    Timer {
+        interval: 60ms;
+        running: root.op != 0;
+        triggered => {
+            root.progress = Math.min(1.0, root.progress + (root.op == 1 ? 0.02 : 0.0133));
+            if root.progress >= 1.0 {
+                if root.op == 1 {
+                    // AuroraFS 校验发现并修复 2 个块(演示数据);U 盘无问题
+                    root.fixed-blocks = root.device == 0 ? 2 : 0;
+                    root.result = root.device == 0 ? "校验完成:发现并修复 2 个元数据块" : "校验完成:未发现问题";
+                } else {
+                    root.result = "整理完成:已合并碎片并回收空闲块";
+                }
+                root.op = 0;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        Rectangle {
+            width: 180px;
+            background: Theme.bg1;
+            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+            VerticalLayout {
+                padding: 10px; padding-left: 8px; padding-right: 8px;
+                spacing: 2px;
+                SidebarRow { icon-source: @image-url("../assets/drive.svg"); label: "AuroraFS"; selected: root.device == 0; clicked => { root.select-device(0); } }
+                SidebarRow { icon-source: @image-url("../assets/usb.svg"); label: "U 盘"; selected: root.device == 1; clicked => { root.select-device(1); } }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding: 18px;
+            spacing: 14px;
+
+            Label { text: root.device-title(); color: Theme.tx; font-size: 16px; font-weight: 600; }
+
+            // 分区条:按 pct 比例,点击选中对应分区
+            Rectangle {
+                height: 40px;
+                border-radius: 8px;
+                clip: true;
+                HorizontalLayout {
+                    for p[i] in root.parts: Rectangle {
+                        horizontal-stretch: p.pct;
+                        background: root.kind-color(p.kind);
+                        border-width: i == root.selected-part ? 2px : 0px;
+                        border-color: #FFFFFF;
+                        Label {
+                            text: p.name + " " + p.pct + "%";
+                            x: 8px;
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            color: p.kind == 3 ? Theme.tx2 : #04201C;
+                            font-size: 10.5px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        TouchArea { clicked => { root.selected-part = i; } }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 0px;
+                for p[i] in root.parts: PartRow {
+                    part: p;
+                    selected: i == root.selected-part;
+                    clicked => { root.selected-part = i; }
+                }
+            }
+
+            if root.selected-part >= 0: Label {
+                text: "已选择:" + root.parts[root.selected-part].name + " · " + root.parts[root.selected-part].fs + " · " + root.parts[root.selected-part].size;
+                color: Theme.tx2; font-size: 11.5px;
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            // 进度与结果
+            if root.op != 0: VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    Label { text: root.op == 1 ? "正在校验…" : "正在整理…"; color: Theme.tx2; font-size: 12px; horizontal-stretch: 1; }
+                    Label { text: Math.round(root.progress * 100) + "%"; color: Theme.tx3; font-size: 11.5px; }
+                }
+                ProgressBar { value: root.progress; height: 6px; fill: root.op == 1 ? Theme.hi : #A78BFA; }
+            }
+            if root.op == 0 && root.result != "": Label { text: root.result; color: Theme.hi; font-size: 12px; }
+
+            HorizontalLayout {
+                spacing: 8px;
+                OpBtn { text: "校验"; busy: root.op != 0; clicked => { root.start(1); } }
+                OpBtn { text: "整理"; busy: root.op != 0; clicked => { root.start(2); } }
+                if root.op != 0: OpBtn { text: "取消"; clicked => { root.cancel(); } }
+            }
+        }
+    }
+}

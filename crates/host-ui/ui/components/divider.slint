@@ -1,0 +1,34 @@
+import { Theme } from "../theme/theme.slint";
+
+// 贴在父级顶部或底部边缘的 1px 横线。放在 Rectangle 内使用,自身撑满父级。
+export component HDivider inherits Rectangle {
+    in property <bool> at-bottom: false;
+    in property <color> line-color: Theme.line;
+
+    // 根元素占满父级(未指定尺寸时 Slint 对 Rectangle 默认如此),只在内部画线
+    background: transparent;
+
+    Rectangle {
+        x: 0px;
+        y: root.at-bottom ? parent.height - self.height : 0px;
+        width: parent.width;
+        height: 1px;
+        background: root.line-color;
+    }
+}
+
+// 贴在父级左侧或右侧边缘的 1px 竖线。
+export component VDivider inherits Rectangle {
+    in property <bool> at-right: false;
+    in property <color> line-color: Theme.line;
+
+    background: transparent;
+
+    Rectangle {
+        x: root.at-right ? parent.width - self.width : 0px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: root.line-color;
+    }
+}

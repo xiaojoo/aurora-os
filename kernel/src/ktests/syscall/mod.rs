@@ -6,3 +6,5 @@
 mod syscall;
 mod user;
 pub(crate) mod elf;
+#[cfg(feature = "handles")]
+mod sync;

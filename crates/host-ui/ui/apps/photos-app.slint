@@ -1,0 +1,202 @@
+import { Label } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { Theme } from "../theme/theme.slint";
+
+struct Photo {
+    name: string,
+    meta: string,
+    c1: color,
+    c2: color,
+}
+
+component Thumb inherits TouchArea {
+    in property <color> c1;
+    in property <color> c2;
+    in property <string> name;
+    in property <bool> active: false;
+    height: 64px;
+    accessible-role: button;
+    accessible-label: root.name;
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.active ? 2px : 0px;
+        border-color: Theme.hi;
+        Rectangle {
+            x: root.active ? 2px : 0px; y: root.active ? 2px : 0px;
+            width: parent.width - (root.active ? 4px : 0px);
+            height: parent.height - (root.active ? 4px : 0px);
+            border-radius: 6px;
+            background: @linear-gradient(140deg, root.c1, root.c2);
+            Label { text: root.name; x: 6px; y: parent.height - 18px; color: #FFFFFF; font-size: 10.5px; }
+        }
+    }
+}
+
+component ToolBtn inherits TouchArea {
+    in property <string> text;
+    in property <bool> on: false;
+    width: 30px;
+    height: 26px;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        border-radius: 6px;
+        background: root.on ? Theme.hi-soft : (root.has-hover ? Theme.bg3 : transparent);
+        Label { text: root.text; color: root.on ? Theme.hi : Theme.tx2; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+export component PhotosApp inherits WindowFrame {
+    in property <image> preview-image;
+    in property <int> index: 0;
+    in property <float> zoom: 1.0;
+    in property <int> rotation: 0;
+    in property <bool> show-info: false;
+    in property <bool> show-strip: true;
+    callback previous();
+    callback next();
+    callback zoom-in();
+    callback zoom-out();
+    callback rotate();
+    callback reset-view();
+    callback select-photo(int);
+    callback toggle-info();
+    callback toggle-strip();
+
+    property <[Photo]> photos: [
+        { name: "桌面截图", meta: "1920×1080 · PNG · 2.1 MB", c1: #0e6f7a, c2: #1fb5a4 },
+        { name: "设计稿", meta: "2560×1440 · PNG · 3.4 MB", c1: #6a4fd0, c2: #a55fd6 },
+        { name: "拓扑图", meta: "1600×900 · SVG · 86 KB", c1: #d08a2f, c2: #e0b35a },
+        { name: "原型", meta: "1440×900 · PNG · 1.2 MB", c1: #2f6fd0, c2: #5fa5e0 },
+        { name: "晨光", meta: "3840×2160 · JPG · 4.8 MB", c1: #f2b36b, c2: #d9777a },
+        { name: "深海", meta: "3000×2000 · JPG · 3.9 MB", c1: #bfe3f5, c2: #4f9bd1 },
+        { name: "森林", meta: "2400×1600 · JPG · 3.1 MB", c1: #2f6b4a, c2: #3f8f62 },
+        { name: "夜空", meta: "2880×1800 · JPG · 2.7 MB", c1: #0b1030, c2: #3b2a77 },
+    ];
+
+    property <Photo> current: root.photos[root.index];
+    property <bool> sideways: root.rotation == 90 || root.rotation == 270;
+
+    title: "图片";
+    win-width: 640px;
+    win-height: 440px;
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow { root.previous(); return accept; }
+            if event.text == Key.RightArrow { root.next(); return accept; }
+            if event.text == "+" || event.text == "=" { root.zoom-in(); return accept; }
+            if event.text == "-" { root.zoom-out(); return accept; }
+            if event.text == "0" { root.reset-view(); return accept; }
+            if event.text == "r" || event.text == "R" { root.rotate(); return accept; }
+            if event.text == "i" || event.text == "I" { root.toggle-info(); return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            Rectangle {
+                height: 34px;
+                background: Theme.bg1;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px;
+                    spacing: 2px;
+                    alignment: start;
+                    Rectangle { width: 0px; }
+                    ToolBtn { text: "▤"; on: root.show-strip; clicked => { root.toggle-strip(); } }
+                    ToolBtn { text: "‹"; clicked => { root.previous(); } }
+                    ToolBtn { text: "›"; clicked => { root.next(); } }
+                    Rectangle { width: 10px; }
+                    ToolBtn { text: "−"; clicked => { root.zoom-out(); } }
+                    Label { text: Math.round(root.zoom * 100) + "%"; color: Theme.tx2; font-size: 11.5px; width: 44px; horizontal-alignment: center; vertical-alignment: center; }
+                    ToolBtn { text: "+"; clicked => { root.zoom-in(); } }
+                    ToolBtn { text: "↻"; clicked => { root.rotate(); } }
+                    ToolBtn { text: "1:1"; clicked => { root.reset-view(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Label { text: (root.index + 1) + " / " + root.photos.length; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+                    Rectangle { width: 8px; }
+                    ToolBtn { text: "ⓘ"; on: root.show-info; clicked => { root.toggle-info(); } }
+                }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+
+                if root.show-strip: Rectangle {
+                    width: 122px;
+                    background: Theme.bg1;
+                    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+                    Flickable {
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            alignment: start;
+                            for p[i] in root.photos: Thumb {
+                                c1: p.c1; c2: p.c2; name: p.name;
+                                active: i == root.index;
+                                clicked => { root.select-photo(i); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Theme.bg0;
+                    clip: true;
+                    Rectangle {
+                        width: (root.sideways
+                            ? Math.min(parent.height * 0.78, parent.width * 0.4875)
+                            : Math.min(parent.width * 0.78, parent.height * 1.248)) * root.zoom;
+                        height: self.width / (root.sideways ? 0.625 : 1.6);
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 10px;
+                        background: #00000055;
+                        drop-shadow-blur: 28px;
+                        drop-shadow-offset-y: 14px;
+                        drop-shadow-color: #00000066;
+                        clip: true;
+                        Image {
+                            width: 100%; height: 100%;
+                            source: root.preview-image;
+                            image-fit: contain;
+                        }
+                        animate width, height { duration: 180ms; easing: ease-out; }
+                    }
+
+                    prev-hit := TouchArea {
+                        x: 0px; width: 48px; height: parent.height;
+                        clicked => { root.previous(); }
+                        Label { text: "‹"; color: prev-hit.has-hover ? Theme.tx : Theme.tx3; font-size: 28px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    next-hit := TouchArea {
+                        x: parent.width - 48px; width: 48px; height: parent.height;
+                        clicked => { root.next(); }
+                        Label { text: "›"; color: next-hit.has-hover ? Theme.tx : Theme.tx3; font-size: 28px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+
+                    Label { text: root.current.name + " · " + root.current.meta; x: 12px; y: parent.height - 24px; color: Theme.tx2; font-size: 11px; }
+                }
+
+                if root.show-info: Rectangle {
+                    width: 168px;
+                    background: Theme.bg1;
+                    Rectangle { width: 1px; background: Theme.line; }
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        alignment: start;
+                        Label { text: "信息"; color: Theme.tx; font-size: 13px; font-weight: 600; }
+                        Label { text: root.current.name; color: Theme.tx; font-size: 12.5px; }
+                        Label { text: root.current.meta; color: Theme.tx3; font-size: 11.5px; wrap: word-wrap; }
+                        Label { text: "旋转 " + root.rotation + "°"; color: Theme.tx3; font-size: 11.5px; }
+                        Label { text: "缩放 " + Math.round(root.zoom * 100) + "%"; color: Theme.tx3; font-size: 11.5px; }
+                    }
+                }
+            }
+        }
+    }
+
+    init => { fs.focus(); }
+}

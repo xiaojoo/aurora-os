@@ -156,6 +156,11 @@ pub fn mp_snapshot() -> Option<limine::Mp> {
 /// 不能等切换后再读启动信息：它位于可回收内存，帧被分配走之后就是别人的数据。
 pub(crate) static RSDP_VA: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "s2-initrd")]
+static INITRD_PHYS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "s2-initrd")]
+static INITRD_SIZE: AtomicU64 = AtomicU64::new(0);
+
 #[panic_handler]
 fn on_panic(info: &PanicInfo) -> ! {
     // panic=abort（ADR-005）：这里是终点，不是可恢复错误。
@@ -299,6 +304,11 @@ pub extern "C" fn kmain() -> ! {
     } else {
         crate::log_warn!("limine: MP request not supported (no response) -- M3b cannot start APs from this boot");
     }
+    #[cfg(feature = "s2-initrd")]
+    if let Some(m) = info.initrd {
+        INITRD_PHYS.store(m.phys, Ordering::Release);
+        INITRD_SIZE.store(m.size as u64, Ordering::Release);
+    }
     if let Err(e) = mm::take_over(&info, after_switch, 0) {
         // boot_invalid 是 -> !，原因必须先打出来
         crate::log_fatal!("mm::take_over failed: {:?}", e);
@@ -322,6 +332,8 @@ extern "C" fn after_switch(_: usize) -> ! {
     crate::network::socket::install_mac_of(crate::sched::user::mac_for_retx);
     // Task C（V1.0 §14）：启动编排按阶段函数组织；顺序与日志契约不变。
     stage_memory();
+    #[cfg(feature = "s2-initrd")]
+    stage_initrd();
     stage_rand();
     stage_cpu_protections();
     stage_probe_addr();
@@ -584,6 +596,26 @@ fn stage_memory() {
         }
     }
     tsc::stage("heap");
+}
+
+#[cfg(feature = "s2-initrd")]
+fn stage_initrd() {
+    let phys = INITRD_PHYS.load(Ordering::Acquire);
+    let size = INITRD_SIZE.load(Ordering::Acquire) as usize;
+    if phys == 0 || size == 0 {
+        crate::log_fatal!("s2-initrd: Limine 未交付 initrd 模块");
+        exit::boot_invalid("missing initrd module");
+    }
+    let va = phys + mm::hhdm();
+    // SAFETY: 地址来自 Limine 模块响应，已核验落在 ExecutableAndModules 区间；HHDM 在接管后有效。
+    let image = unsafe { core::slice::from_raw_parts(va as *const u8, size) };
+    if let Err(e) = crate::filesystem::initramfs::mount_module(image) {
+        crate::log_fatal!("s2-initrd: mount rejected {:?}", e);
+        exit::boot_invalid("bad initrd module");
+    }
+    let fs = crate::filesystem::initramfs::root().unwrap();
+    let init_size = fs.lookup("/init").ok().map(|e| e.size).unwrap_or(0);
+    crate::log_info!("s2-initrd: root=ro entries={} init_size={}", fs.entry_count(), init_size);
 }
 
 fn stage_rand() {
@@ -1707,13 +1739,28 @@ fn stage_a2_exec() {
 
 /// 起一个 shell 会话：`sid` 决定它拿到的控制台句柄属于哪个会话（0 号兼作 init）。
 #[cfg(feature = "handles")]
+fn stage_init_image() -> &'static [u8] {
+    #[cfg(feature = "s2-initrd")]
+    {
+        crate::filesystem::initramfs::root()
+            .and_then(|fs| fs.open("/init").ok())
+            .map(|f| f.as_slice())
+            .unwrap_or(&[])
+    }
+    #[cfg(not(feature = "s2-initrd"))]
+    {
+        crate::ktests::common::SHELL_ELF
+    }
+}
+
+#[cfg(feature = "handles")]
 fn stage_init_user(sid: u8) -> Option<usize> {
     use crate::arch::x86_64::trap::TrapFrame;
     use crate::handle::{self, Handle, RIGHT_CREATE, RIGHT_DUP, RIGHT_MAP, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE};
     use crate::user::{
         SYS_ASPACE_MAP, SYS_PROCESS_CREATE, SYS_PROCESS_START, SYS_THREAD_CREATE, syscall_dispatch,
         ABI_MAJOR, ABI_MINOR, SI_MAGIC, SI_OFF_HANDLES, SI_DESC_BYTES, SI_DESC_ROLE, SI_DESC_HANDLE,
-        ROLE_JOB, ROLE_LOG, ROLE_SI, ROLE_CONSOLE_ECHO, E_DENIED,
+        ROLE_JOB, ROLE_LOG, ROLE_SI, ROLE_CONSOLE_ECHO, ROLE_NS_ROOT, E_DENIED,
     };
     use crate::{proc, vmo};
     // ADR-098 诊断：**失败不许静默**。每个 `return None` 换成一个带站点的宏；
@@ -1734,6 +1781,8 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     };
     let mut led = [0u64; 8];
     let mut led_n = 0usize;
+    #[cfg(feature = "s2-initrd")]
+    crate::filesystem::initramfs::activate();
     let mut f = TrapFrame {
         cr2: 0, r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
         rbp: 0, rdi: 0, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0, vector: 0,
@@ -1778,7 +1827,7 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     // end 放在 match **之前**执行 ⇒ 任何一条 `return None` 都不会把作用域留在打开状态。
     let loaded = {
         crate::user::begin_session_load(sid);
-        let r = crate::user::load_into(aslot, crate::ktests::common::SHELL_ELF);
+        let r = crate::user::load_into(aslot, stage_init_image());
         crate::user::end_session_load();
         match r {
             Ok(l) => l,
@@ -1811,13 +1860,21 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         }
     } else { 0 };
     if foreign != 0 { led[led_n] = foreign; led_n += 1; }
+    #[cfg(feature = "s2-initrd")]
+    let ns_root = match handle::grant_initrd_dir(owner, u32::MAX, RIGHT_READ | RIGHT_TRANSFER) {
+        Ok(h) => { led[led_n] = h.0; led_n += 1; h.0 }
+        Err(_) => { crate::log_warn!("init-user: grant NS_ROOT 失败"); bail!(1261, led, led_n, owner); }
+    };
+    #[cfg(not(feature = "s2-initrd"))]
+    let ns_root = 0u64;
     let si = match vmo::vmo_create(1) { Ok(v) => v, Err(_) => { crate::log_warn!("init-user: si vmo 失败"); bail!(1262, led, led_n, owner); } };
     let mut hdr = [0u8; SI_OFF_HANDLES];
     hdr[0..4].copy_from_slice(&SI_MAGIC.to_le_bytes());
     hdr[4..6].copy_from_slice(&(ABI_MAJOR as u16).to_le_bytes());
     hdr[6..8].copy_from_slice(&(ABI_MINOR as u16).to_le_bytes());
     // ADR-098 补记三：描述表 2 条（Job/控制台）+ si 自己 + 探针反例（只 sid 0）。
-    let n_desc: u32 = 2 + 1 + if foreign != 0 { 1 } else { 0 };
+    let has_ns_root = cfg!(feature = "s2-initrd");
+    let n_desc: u32 = 2 + 1 + u32::from(has_ns_root) + if foreign != 0 { 1 } else { 0 };
     hdr[8..12].copy_from_slice(&n_desc.to_le_bytes());
     if cfg!(feature = "console-probe") {
         hdr[12..16].copy_from_slice(&512u32.to_le_bytes());
@@ -1829,7 +1886,11 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     {
         const A3_CMD: &[u8] = b"run /HELLO.ELF; ls; cat /NOTES; ps; free; top 2; kill 9999; lspci; uptime; sleep 1100; uptime; top 2; uptime; ping 10.0.2.2; ip link; ip addr; ip neigh; ip route; lsdev; devctl status; whoami; id; clear; ls | wc; ls | grep NOTES; stat /NOTES; file /NOTES; uname; arch; meminfo; nslookup localhost; write /LOG.TXT abc; dmesg ";
         const A3_CMD_DEEP: &[u8] = b"pwd; cd /PROJECT; pwd; ls DOCS; cat DOCS/NESTED.TXT; cd ..; ls; ps; free ";
-        let cmd: &[u8] = if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };
+        const A3_CMD_INITRD: &[u8] = b"ls; file /init";
+        const A3_CMD_PATH: &[u8] = b"run ECHO.ELF alpha \"two words\"";
+        let cmd: &[u8] = if cfg!(feature = "s2-initrd") { A3_CMD_INITRD }
+        else if cfg!(feature = "s2-path") { A3_CMD_PATH }
+        else if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };
         hdr[12..16].copy_from_slice(&280u32.to_le_bytes());
         hdr[16..20].copy_from_slice(&(cmd.len() as u32).to_le_bytes());
         if vmo::vmo_write(si, 280, cmd) != Ok(cmd.len()) {
@@ -1859,15 +1920,23 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     // 于是 `revoke_task(child)` 会连带 `vmo_unref`，创建者身上不再每轮留两格。
     {
         let mut d = [0u8; SI_DESC_BYTES];
+        if has_ns_root {
+            d[SI_DESC_ROLE..SI_DESC_ROLE + 4].copy_from_slice(&ROLE_NS_ROOT.to_le_bytes());
+            d[SI_DESC_HANDLE..SI_DESC_HANDLE + 8].copy_from_slice(&ns_root.to_le_bytes());
+            if vmo::vmo_write(si, SI_OFF_HANDLES + 2 * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
+                crate::log_warn!("init-user: si 描述写失败（ROLE_NS_ROOT）"); bail!(1297, led, led_n, owner);
+            }
+        }
+        let si_desc = if has_ns_root { 3 } else { 2 };
         d[SI_DESC_ROLE..SI_DESC_ROLE + 4].copy_from_slice(&ROLE_SI.to_le_bytes());
         d[SI_DESC_HANDLE..SI_DESC_HANDLE + 8].copy_from_slice(&hi.0.to_le_bytes());
-        if vmo::vmo_write(si, SI_OFF_HANDLES + 2 * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
+        if vmo::vmo_write(si, SI_OFF_HANDLES + si_desc * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
             crate::log_warn!("init-user: si 描述写失败（ROLE_SI）"); bail!(1298, led, led_n, owner);
         }
         if foreign != 0 {
             d[SI_DESC_ROLE..SI_DESC_ROLE + 4].copy_from_slice(&ROLE_CONSOLE_ECHO.to_le_bytes());
             d[SI_DESC_HANDLE..SI_DESC_HANDLE + 8].copy_from_slice(&foreign.to_le_bytes());
-            if vmo::vmo_write(si, SI_OFF_HANDLES + 3 * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
+            if vmo::vmo_write(si, SI_OFF_HANDLES + (si_desc + 1) * SI_DESC_BYTES, &d) != Ok(SI_DESC_BYTES) {
                 crate::log_warn!("init-user: si 描述写失败（ROLE_CONSOLE_ECHO）"); bail!(1304, led, led_n, owner);
             }
         }

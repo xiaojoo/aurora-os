@@ -1,0 +1,63 @@
+import { MonoLabel } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { Theme } from "../theme/theme.slint";
+import { HDivider } from "../components/divider.slint";
+
+// kind: 0 普通输出  1 提示符/命令  2 告警  3 弱化文字
+export struct TerminalLine {
+    text: string,
+    kind: int,
+}
+
+export component TerminalApp inherits WindowFrame {
+    in property <[TerminalLine]> lines;
+    in-out property <string> command-text;
+    callback run-command(string);
+
+    title: "终端 — aurora@desktop";
+    win-width: 520px;
+    win-height: 290px;
+
+    VerticalLayout {
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.term-bg;
+            clip: true;
+            Flickable {
+                VerticalLayout {
+                    padding: 10px; padding-left: 12px; padding-right: 12px;
+                    alignment: start;
+                    spacing: 0px;
+                    for line in root.lines: MonoLabel {
+                        text: line.text == "" ? " " : line.text;
+                        color: line.kind == 1 ? Theme.hi
+                             : line.kind == 2 ? Theme.warn
+                             : line.kind == 3 ? #7E8DA8
+                             : #DCE6F5;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 32px;
+            background: Theme.term-bg;
+            HDivider { line-color: #FFFFFF14; }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px;
+                spacing: 6px;
+                MonoLabel { text: "aurora@desktop:~$"; color: Theme.hi; font-size: 12.5px; vertical-alignment: center; }
+                TextInput {
+                    text <=> root.command-text;
+                    color: #DCE6F5;
+                    font-family: Theme.mono;
+                    font-size: 12.5px;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    accepted => { root.run-command(self.text); }
+                }
+            }
+        }
+    }
+}

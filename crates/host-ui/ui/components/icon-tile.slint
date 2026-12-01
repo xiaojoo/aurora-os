@@ -1,0 +1,48 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 桌面图标 / 启动台图标:42px 圆角方块 + 文字。
+export component IconTile inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> label;
+    in property <bool> selected: false;
+
+    width: 78px;
+    height: 92px;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    Rectangle {
+        border-radius: 7px;
+        background: root.selected ? Theme.hi-soft : (root.has-hover ? #FFFFFF10 : transparent);
+        border-width: 1px;
+        border-color: root.selected ? Theme.hi : transparent;
+
+        Rectangle {
+            x: 18px; y: 10px;
+            width: 42px; height: 42px;
+            border-radius: 9px;
+            background: Theme.bg3;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            Image {
+                source: root.icon-source;
+                colorize: Theme.hi;
+                width: 24px; height: 24px;
+                x: 9px; y: 9px;
+            }
+        }
+
+        Label {
+            text: root.label;
+            y: 61px;
+            width: 100%; height: 18px;
+            color: Theme.tx;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

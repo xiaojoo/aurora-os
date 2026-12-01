@@ -1,0 +1,44 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+export component SearchBox inherits Rectangle {
+    in property <string> placeholder: "搜索";
+    in property <color> field-bg: Theme.bg2;
+    in property <color> field-border: Theme.line;
+    in property <color> text-color: Theme.tx;
+    in-out property <string> text;
+
+    height: 30px;
+    border-radius: 7px;
+    background: root.field-bg;
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.hi : root.field-border;
+
+    Image {
+        source: @image-url("../assets/search.svg");
+        colorize: Theme.tx3;
+        width: 12px; height: 12px;
+        x: 10px;
+        y: floor((parent.height - self.height) / 2px) * 1px;
+    }
+    field := TextInput {
+        x: 30px;
+        width: parent.width - 40px;
+        height: parent.height;
+        text <=> root.text;
+        color: root.text-color;
+        font-family: Theme.font;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    if root.text == "": Label {
+        text: root.placeholder;
+        x: 30px;
+        width: parent.width - 40px;
+        height: parent.height;
+        color: Theme.tx3;
+        font-size: 12px;
+        vertical-alignment: center;
+        // 占位文字不拦截输入
+    }
+}

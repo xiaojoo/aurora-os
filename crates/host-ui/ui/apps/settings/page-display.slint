@@ -1,0 +1,202 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { Segmented } from "../../components/segmented.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { AccentSlider } from "../../components/accent-slider.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { WallpaperSwatch } from "../../components/wallpaper-swatch.slint";
+import { WallpaperPreview } from "../../components/wallpaper-preview.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component Swatch inherits TouchArea {
+    in property <color> swatch;
+    in property <bool> on: false;
+    width: 26px; height: 26px;
+    // 选中环:外圈描边 + 内部留透明间隙
+    Rectangle {
+        border-radius: 13px;
+        border-width: root.on ? 2px : 0px;
+        border-color: #F4F8FF;
+    }
+    Rectangle {
+        x: root.on ? 4px : 1px;
+        y: root.on ? 4px : 1px;
+        width: root.on ? 18px : 24px;
+        height: root.on ? 18px : 24px;
+        border-radius: self.width / 2;
+        background: root.swatch;
+    }
+}
+
+// 统一固定宽度:滑块 120px + 间距 8px + 百分比文字固定 34px,
+// 这样所有 PercentRow 右侧内容的总宽度完全一致,右边缘才能对齐在同一条竖线上。
+component PercentRow inherits OptionRow {
+    in-out property <float> value: 0.5;
+    Rectangle {
+        width: 162px;
+        HorizontalLayout {
+            spacing: 8px;
+            AccentSlider { value <=> root.value; width: 120px; }
+            Label {
+                text: Math.round(root.value * 100) + "%";
+                color: Theme.tx2;
+                font-size: 11.5px;
+                width: 34px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component PageDisplay inherits VerticalLayout {
+    in-out property <bool> dark: true;
+    in-out property <int> accent: 0;
+    in-out property <int> window-button-style: 0;
+    in-out property <int> taskbar-style: 0;
+    in-out property <int> wallpaper: 0;
+    in-out property <int> wallpaper-fit: 0;
+    in-out property <float> wallpaper-blur: 0.0;
+    in-out property <float> wallpaper-dim: 0.0;
+    in-out property <bool> wallpaper-for-lock: true;
+    in-out property <float> bar-opacity: 0.92;
+    in-out property <float> glass-strength: 0.7;
+    in-out property <bool> reduce-transparency: false;
+    in-out property <int> resolution: 0;
+    in-out property <int> ui-scale: 1;
+    in-out property <int> refresh-rate: 0;
+    in-out property <bool> night-shift: true;
+    in-out property <int> color-profile: 0;
+    in-out property <int> system-font: 0;
+    in-out property <float> font-size: 0.5;
+    in-out property <int> scrollbar-style: 0;
+    in-out property <int> dock-position: 0;
+    in-out property <bool> dock-autohide: false;
+    in-out property <bool> dock-magnify: true;
+    spacing: 8px;
+    alignment: start;
+
+    Label { text: "显示与外观"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+
+    // ---- 桌面壁纸 ----
+    Section {
+        title: "桌面壁纸";
+        content-spacing: 10px;
+        content-padding-top: 8px;
+        content-padding-bottom: 8px;
+        // 预览条:对应设计稿 .wp-prev,显示当前选中壁纸的渐变
+        if root.wallpaper == 0: WallpaperPreview { c1: #0e6f7a; c2: #6a4fd0; }
+        if root.wallpaper == 1: WallpaperPreview { c1: #f2b36b; c2: #41507e; }
+        if root.wallpaper == 2: WallpaperPreview { c1: #bfe3f5; c2: #1b4f86; }
+        if root.wallpaper == 3: WallpaperPreview { c1: #2f6b4a; c2: #173a2c; }
+        if root.wallpaper == 4: WallpaperPreview { c1: #0b1030; c2: #c76a9a; }
+        if root.wallpaper == 5: WallpaperPreview { c1: #f3d9a8; c2: #d49a5c; }
+
+        // 壁纸网格:对应设计稿 .wp-grid 的 4 列等分(repeat(4,1fr)),7 项自动分两行,不需要横向滚动。
+        // 用绝对坐标摆放,四列宽度按 (总宽 - 3份间隙) / 4 精确计算,不依赖 horizontal-stretch 的
+        // 拉伸算法——不同内容的最小宽度差异会让拉伸算法得到不一致的结果,绝对坐标能完全避免这个问题。
+        grid := Rectangle {
+            height: 120px;
+            property <length> gap: 8px;
+            property <length> col-w: (self.width - 3 * self.gap) / 4;
+
+            WallpaperSwatch { x: 0px; y: 0px; width: grid.col-w; height: 56px; c1: #0e6f7a; c2: #6a4fd0; name: "极光"; on: root.wallpaper == 0; clicked => { root.wallpaper = 0; } }
+            WallpaperSwatch { x: grid.col-w + grid.gap; y: 0px; width: grid.col-w; height: 56px; c1: #f2b36b; c2: #41507e; name: "黄昏"; on: root.wallpaper == 1; clicked => { root.wallpaper = 1; } }
+            WallpaperSwatch { x: (grid.col-w + grid.gap) * 2; y: 0px; width: grid.col-w; height: 56px; c1: #bfe3f5; c2: #1b4f86; name: "深海"; on: root.wallpaper == 2; clicked => { root.wallpaper = 2; } }
+            WallpaperSwatch { x: (grid.col-w + grid.gap) * 3; y: 0px; width: grid.col-w; height: 56px; c1: #2f6b4a; c2: #173a2c; name: "森林"; on: root.wallpaper == 3; clicked => { root.wallpaper = 3; } }
+
+            WallpaperSwatch { x: 0px; y: 56px + grid.gap; width: grid.col-w; height: 56px; c1: #0b1030; c2: #c76a9a; name: "夜空"; on: root.wallpaper == 4; clicked => { root.wallpaper = 4; } }
+            WallpaperSwatch { x: grid.col-w + grid.gap; y: 56px + grid.gap; width: grid.col-w; height: 56px; c1: #f3d9a8; c2: #d49a5c; name: "沙丘"; on: root.wallpaper == 5; clicked => { root.wallpaper = 5; } }
+            add-wp := TouchArea {
+                x: (grid.col-w + grid.gap) * 2; y: 56px + grid.gap;
+                width: grid.col-w; height: 56px;
+                Rectangle {
+                    width: 100%; height: 100%;
+                    border-radius: 9px;
+                    background: Theme.bg3;
+                    border-width: 1px;
+                    border-color: add-wp.has-hover ? Theme.hi : Theme.line;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+                        Rectangle {
+                            height: 15px;
+                            Image { source: @image-url("../../assets/image.svg"); colorize: Theme.tx2; width: 15px; height: 15px; x: (parent.width - 15px) / 2; }
+                        }
+                        Label { text: "添加图片"; color: Theme.tx3; font-size: 10px; horizontal-alignment: center; }
+                    }
+                }
+            }
+        }
+        Label { text: "支持 PNG、JPG、WebP、GIF 等;图片只在本页面内使用,不会上传。"; color: Theme.tx3; font-size: 10.5px; }
+        OptionRow { title: "填充方式"; detail: "图片与屏幕比例不同时如何显示"; MiniSelect { options: ["填充", "适应", "拉伸", "平铺", "居中"]; current <=> root.wallpaper-fit; box-width: 90px; } }
+        PercentRow { title: "模糊"; detail: "让图标和窗口更清晰"; value <=> root.wallpaper-blur; }
+        PercentRow { title: "压暗"; detail: "按图片明暗自动保证文字可读"; value <=> root.wallpaper-dim; }
+        OptionRow { title: "同时用于锁屏和登录页"; Toggle { checked <=> root.wallpaper-for-lock; } }
+        OptionRow {
+            title: "恢复默认壁纸"; last: true;
+            TouchArea {
+                width: 72px; height: 28px;
+                clicked => { root.wallpaper = 0; root.wallpaper-fit = 0; root.wallpaper-blur = 0; root.wallpaper-dim = 0; }
+                Rectangle {
+                    border-radius: 7px;
+                    background: parent.has-hover ? Theme.bg3 : Theme.bg2;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    Label { text: "恢复"; color: Theme.tx; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+
+
+    // ---- 外观 ----
+    Section {
+        title: "外观";
+        OptionRow {
+            title: "主题"; detail: "跟随系统或手动选择";
+            Segmented { left-text: "深色"; right-text: "浅色"; left-selected <=> root.dark; }
+        }
+        OptionRow {
+            title: "强调色"; detail: "用于选中、焦点与进度";
+            HorizontalLayout {
+                spacing: 10px;
+                Swatch { swatch: #2DD4BF; on: root.accent == 0; clicked => { root.accent = 0; } }
+                Swatch { swatch: #60A5FA; on: root.accent == 1; clicked => { root.accent = 1; } }
+                Swatch { swatch: #F59E0B; on: root.accent == 2; clicked => { root.accent = 2; } }
+                Swatch { swatch: #A78BFA; on: root.accent == 3; clicked => { root.accent = 3; } }
+            }
+        }
+        PercentRow { title: "状态栏透明度"; detail: "底部状态栏的不透明度,100% 为完全不透明"; value <=> root.bar-opacity; }
+        PercentRow { title: "玻璃效果强度"; detail: "影响 Dock 与弹层的模糊和折射"; value <=> root.glass-strength; }
+        OptionRow { title: "减少透明度"; detail: "改用实色背景,更省电"; last: true; Toggle { checked <=> root.reduce-transparency; } }
+    }
+
+
+    // ---- 显示器 ----
+    Section {
+        title: "显示器";
+        OptionRow { title: "分辨率"; detail: "当前 2560 × 1440"; MiniSelect { options: ["2560 × 1440", "1920 × 1080", "1280 × 720"]; current <=> root.resolution; box-width: 120px; } }
+        OptionRow { title: "界面缩放"; detail: "适配高分屏"; MiniSelect { options: ["100%", "125%", "150%"]; current <=> root.ui-scale; box-width: 90px; } }
+        OptionRow { title: "刷新率"; MiniSelect { options: ["144 Hz", "120 Hz", "60 Hz"]; current <=> root.refresh-rate; box-width: 90px; } }
+        OptionRow { title: "夜间护眼"; detail: "日落后自动降低蓝光"; Toggle { checked <=> root.night-shift; } }
+        OptionRow { title: "颜色配置文件"; detail: "颜色管理"; last: true; MiniSelect { options: ["sRGB", "Display P3", "自定义…"]; current <=> root.color-profile; box-width: 110px; } }
+    }
+
+
+    // ---- 字体与任务栏 ----
+    Section {
+        title: "字体与任务栏";
+        OptionRow { title: "系统字体"; MiniSelect { options: ["Noto Sans SC", "系统默认", "等宽 JetBrains Mono"]; current <=> root.system-font; box-width: 150px; } }
+        PercentRow { title: "字体大小"; value <=> root.font-size; }
+        OptionRow { title: "窗口按钮风格"; detail: "红黄绿圆点在左上,或最小化/最大化/关闭在右上"; MiniSelect { options: ["左上圆点", "右上三键"]; current <=> root.window-button-style; box-width: 100px; } }
+        OptionRow { title: "滚动条风格"; detail: "苹果式浮动滚动条(滚动时显示),或系统自带的滚动条"; MiniSelect { options: ["苹果式", "系统默认"]; current <=> root.scrollbar-style; box-width: 100px; } }
+        OptionRow { title: "任务栏模式"; detail: "悬浮 Dock + 底栏,或像 Windows 一样的单条任务栏"; MiniSelect { options: ["悬浮 Dock", "Windows 任务栏"]; current <=> root.taskbar-style; box-width: 130px; } }
+        if root.taskbar-style == 0: OptionRow { title: "Dock 位置"; MiniSelect { options: ["底部", "左侧", "右侧"]; current <=> root.dock-position; box-width: 80px; } }
+        if root.taskbar-style == 0: OptionRow { title: "自动隐藏 Dock"; Toggle { checked <=> root.dock-autohide; } }
+        if root.taskbar-style == 0: OptionRow { title: "Dock 图标放大"; detail: "悬停时放大图标"; last: true; Toggle { checked <=> root.dock-magnify; } }
+        if root.taskbar-style != 0: Rectangle { height: 1px; }
+    }
+
+}

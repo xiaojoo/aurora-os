@@ -1,0 +1,22 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+export component Avatar inherits Rectangle {
+    in property <string> letter: "X";
+    in property <length> diameter: 28px;
+    in property <length> font-size: 12px;
+
+    width: root.diameter;
+    height: root.diameter;
+    border-radius: root.diameter / 2;
+    background: Theme.hi;
+
+    Label {
+        text: root.letter;
+        color: Theme.on-hi;
+        font-size: root.font-size;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

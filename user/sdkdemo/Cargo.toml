@@ -22,8 +22,3 @@ workspace = true
 [dependencies]
 aurora-user-runtime = { path = "../runtime" }
 
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"

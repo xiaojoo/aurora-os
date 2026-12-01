@@ -1,0 +1,143 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { AccentSlider } from "../../components/accent-slider.slint";
+import { Segmented } from "../../components/segmented.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component DeviceRow inherits Rectangle {
+    in property <image> icon-source;
+    in property <string> name;
+    in-out property <string> state;
+    in property <string> action: "";
+    in-out property <string> action-done: "";
+    in property <bool> last: false;
+    height: 44px;
+
+    if !root.last: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 10px;
+        Rectangle {
+            width: 22px;
+            Image { source: root.icon-source; colorize: Theme.tx3; width: 17px; height: 17px; x: 0px; y: (parent.height - 17px) / 2; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Label { text: root.name; color: Theme.tx; font-size: 13px; }
+            Label { text: root.state; color: Theme.tx3; font-size: 11.5px; }
+        }
+        // LinkButton 固定 28px 高;直接放进 HorizontalLayout 会被拉伸到整行高度,
+        // 与垂直居中的文字错位。包一层 VerticalLayout 让它自己居中。
+        if root.action != "": VerticalLayout {
+            alignment: center;
+            LinkButton {
+                text: root.action;
+                clicked => { if root.action-done != "" { root.state = root.action-done; } }
+            }
+        }
+    }
+}
+
+component TreeNode inherits Rectangle {
+    in property <string> name;
+    in property <string> count;
+    in property <bool> expanded: true;
+    in property <bool> leaf: false;
+    height: 28px;
+    HorizontalLayout {
+        spacing: 6px;
+        Rectangle {
+            width: 10px;
+            // 展开:向下箭头
+            if root.expanded: Path {
+                width: 10px; height: 10px;
+                viewbox-width: 10; viewbox-height: 10;
+                stroke: Theme.tx3;
+                stroke-width: 1.4px;
+                stroke-line-cap: round;
+                y: (parent.height - 10px) / 2;
+                MoveTo { x: 2; y: 3; }
+                LineTo { x: 5; y: 7; }
+                LineTo { x: 8; y: 3; }
+            }
+            // 折叠:向右箭头
+            if !root.expanded: Path {
+                width: 10px; height: 10px;
+                viewbox-width: 10; viewbox-height: 10;
+                stroke: Theme.tx3;
+                stroke-width: 1.4px;
+                stroke-line-cap: round;
+                y: (parent.height - 10px) / 2;
+                MoveTo { x: 3; y: 1; }
+                LineTo { x: 7; y: 5; }
+                LineTo { x: 3; y: 9; }
+            }
+        }
+        Label { text: root.name; color: Theme.tx; font-size: 12.5px; vertical-alignment: center; }
+        Label { text: root.count; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
+    }
+}
+
+export component PageInput inherits VerticalLayout {
+    in-out property <int> keyboard-layout: 0;
+    in-out property <float> key-repeat-delay: 0.4;
+    in-out property <float> key-repeat-speed: 0.6;
+    in-out property <float> pointer-speed: 0.55;
+    in-out property <bool> primary-button-left: true;
+    in-out property <bool> natural-scroll: false;
+    in-out property <bool> tap-to-click: true;
+    in-out property <int> autoplay-action: 0;
+    spacing: 8px;
+    alignment: start;
+
+    Label { text: "输入与设备"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+
+    Section {
+        title: "键盘";
+        OptionRow { title: "布局"; MiniSelect { options: ["美式 QWERTY", "中文拼音", "日语"]; current <=> root.keyboard-layout; box-width: 120px; } }
+        OptionRow { title: "按键重复延迟"; HorizontalLayout { spacing: 8px; AccentSlider { value <=> root.key-repeat-delay; width: 120px; } } }
+        OptionRow { title: "按键重复速度"; last: true; HorizontalLayout { spacing: 8px; AccentSlider { value <=> root.key-repeat-speed; width: 120px; } } }
+    }
+
+
+    Section {
+        title: "鼠标与触摸板";
+        OptionRow { title: "指针速度"; HorizontalLayout { spacing: 8px; AccentSlider { value <=> root.pointer-speed; width: 120px; } } }
+        OptionRow { title: "主按键"; Segmented { left-text: "左键"; right-text: "右键"; left-selected <=> root.primary-button-left; } }
+        OptionRow { title: "自然滚动"; Toggle { checked <=> root.natural-scroll; } }
+        OptionRow { title: "轻点点按"; last: true; Toggle { checked <=> root.tap-to-click; } }
+    }
+
+
+    Section {
+        title: "已连接的设备";
+        DeviceRow { icon-source: @image-url("../../assets/settings.svg"); name: "HP LaserJet"; state: "打印机 · 就绪 · 已设为默认"; action: "设为默认"; action-done: "打印机 · 就绪 · 已设为默认"; }
+        DeviceRow { icon-source: @image-url("../../assets/usb.svg"); name: "USB 存储 32GB"; state: "已挂载 · /mnt/usb"; action: "弹出"; action-done: "已安全弹出,可拔出设备"; }
+        DeviceRow { icon-source: @image-url("../../assets/bluetooth.svg"); name: "蓝牙耳机"; state: "已连接 · 电量 78%"; action: "断开"; action-done: "已断开连接"; last: true; }
+    }
+
+
+    Section {
+        title: "自动播放";
+        OptionRow { title: "插入设备时"; last: true; MiniSelect { options: ["询问", "打开文件", "不执行任何操作"]; current <=> root.autoplay-action; box-width: 140px; } }
+    }
+
+
+    Section {
+        title: "设备管理器";
+        TreeNode { name: "处理器"; count: "8 核"; }
+        Label { text: "Aurora vCPU × 8"; color: Theme.tx3; font-size: 11.5px; x: 18px; width: self.preferred-width; }
+        Rectangle { height: 4px; }
+        TreeNode { name: "存储控制器"; count: "3"; }
+        Label { text: "AHCI · NVMe · virtio-blk"; color: Theme.tx3; font-size: 11.5px; x: 18px; width: self.preferred-width; }
+        Rectangle { height: 4px; }
+        TreeNode { name: "网络适配器"; count: "1"; expanded: false; }
+        TreeNode { name: "显示适配器"; count: "1"; expanded: false; }
+    }
+
+}

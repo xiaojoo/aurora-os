@@ -1,0 +1,100 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Theme } from "../../theme/theme.slint";
+
+// 分段堆叠条:应用 42% / 文档 22% / 系统 11% / 其他 5% / 剩余可用
+// 不再用 horizontal-stretch(那是 HorizontalLayout 专用的拉伸权重,放在 VerticalLayout 里
+// 不会报错但也不会按预期工作,可能导致这一行占用的高度和声明的 10px 不一致)。
+// 改成显式写 width: 100%,配合外层固定高度,行为更可预期。
+component StorageBar inherits Rectangle {
+    width: 100%;
+    height: 10px;
+    border-radius: 5px;
+    clip: true;
+    background: Theme.bg3;
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        Rectangle { horizontal-stretch: 42; background: Theme.hi; }
+        Rectangle { horizontal-stretch: 22; background: #7FA6E6; }
+        Rectangle { horizontal-stretch: 11; background: #E3A857; }
+        Rectangle { horizontal-stretch: 5; background: #B592E8; }
+        Rectangle { horizontal-stretch: 20; background: transparent; }
+    }
+}
+
+component Legend inherits Rectangle {
+    in property <color> dot;
+    in property <string> text;
+    height: 18px;
+    HorizontalLayout {
+        spacing: 6px;
+        Rectangle { width: 9px; height: 9px; border-radius: 3px; background: root.dot; y: (parent.height - 9px) / 2; }
+        Label { text: root.text; color: Theme.tx2; font-size: 11.5px; vertical-alignment: center; }
+    }
+}
+
+export component PageStorage inherits VerticalLayout {
+    callback goto-pool();
+    in-out property <bool> storage-sense: true;
+    in-out property <bool> file-history: true;
+    property <string> last-backup: "外接硬盘 · 上次 今天 09:12";
+    property <bool> reset-confirming: false;
+    spacing: 8px;
+    alignment: start;
+
+    Label { text: "存储与备份"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+
+    Section {
+        title: "磁盘使用";
+        content-spacing: 10px;
+        content-padding-top: 8px;
+        content-padding-bottom: 8px;
+        StorageBar { }
+        HorizontalLayout {
+            spacing: 14px;
+            Legend { dot: Theme.hi; text: "应用 215 GB"; }
+            Legend { dot: #7FA6E6; text: "文档 113 GB"; }
+            Legend { dot: #E3A857; text: "系统 56 GB"; }
+            Legend { dot: #B592E8; text: "其他 28 GB"; }
+        }
+        Label { text: "AuroraFS · 已用 412 GB / 512 GB"; color: Theme.tx3; font-size: 11.5px; }
+    }
+
+    Section {
+        title: "存储池";
+        OptionRow { title: "存储池 1"; detail: "2 块磁盘 · 镜像"; LinkButton { text: "管理"; clicked => { root.goto-pool(); } } }
+        OptionRow { title: "存储感知"; detail: "自动清理临时文件"; last: true; Toggle { checked <=> root.storage-sense; } }
+    }
+
+
+    Section {
+        title: "备份与历史";
+        OptionRow { title: "文件历史记录"; detail: "每小时备份文档"; Toggle { checked <=> root.file-history; } }
+        OptionRow {
+            title: "备份位置"; detail: root.last-backup;
+            LinkButton { text: "立即备份"; btn-width: 86px; clicked => { root.last-backup = "外接硬盘 · 上次 刚刚"; } }
+        }
+        OptionRow { title: "系统快照"; detail: "保留 7 个,可回滚"; LinkButton { text: "管理快照"; btn-width: 86px; clicked => { root.goto-pool(); } } }
+        OptionRow {
+            title: "恢复"; last: true;
+            LinkButton {
+                text: root.reset-confirming ? "确认重置?" : "重置系统…";
+                btn-width: root.reset-confirming ? 96px : 92px;
+                clicked => { root.reset-confirming = !root.reset-confirming; }
+            }
+        }
+    }
+
+
+    Section {
+        title: "同步与索引";
+        OptionRow { title: "工作文件夹"; detail: "公司文件同步"; LinkButton { text: "设置"; stub: true; } }
+        OptionRow { title: "搜索索引"; detail: "已索引 48,210 个项目"; LinkButton { text: "重建"; stub: true; } }
+        OptionRow { title: "同步中心"; detail: "3 个同步伙伴"; last: true; LinkButton { text: "查看"; stub: true; } }
+    }
+
+}

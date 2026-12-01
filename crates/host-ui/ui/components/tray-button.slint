@@ -1,0 +1,35 @@
+import { Theme } from "../theme/theme.slint";
+
+export component TrayButton inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> label;
+    in property <bool> badge: false;
+    in property <bool> active: false;
+
+    width: 32px;
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    Rectangle {
+        border-radius: 7px;
+        background: root.has-hover || root.active ? Theme.bg3 : transparent;
+
+        // 32 - 18 = 14,整数偏移 7px,避免落在半像素上导致发虚
+        Image {
+            source: root.icon-source;
+            colorize: root.active ? Theme.tx : Theme.tx2;
+            width: 18px; height: 18px;
+            x: 7px;
+            y: 7px;
+            image-rendering: smooth;
+        }
+    }
+
+    if root.badge: Rectangle {
+        x: 20px; y: 6px;
+        width: 7px; height: 7px;
+        border-radius: 4px;
+        background: Theme.warn;
+    }
+}

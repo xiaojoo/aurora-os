@@ -1,0 +1,273 @@
+import { Label, MonoLabel } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { Theme } from "../theme/theme.slint";
+
+struct CalEvent {
+    month: int,
+    day: int,
+    title: string,
+    time: string,
+    kind: int,      // 0 会议 / 1 提醒 / 2 截止
+}
+
+component DayCell inherits TouchArea {
+    in property <int> day;                 // 0 = 空格(不属于本月)
+    in property <bool> today: false;
+    in property <bool> selected: false;
+    in property <bool> has-event: false;
+    in property <bool> weekend: false;
+    height: 44px;
+    accessible-role: button;
+    accessible-label: root.day > 0 ? "" + root.day : "";
+    Rectangle {
+        x: 2px; y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: 8px;
+        background: root.today ? Theme.hi : (root.selected ? Theme.hi-soft : (root.has-hover && root.day > 0 ? Theme.bg3 : transparent));
+        border-width: root.selected && !root.today ? 1px : 0px;
+        border-color: Theme.hi;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Label {
+                text: root.day > 0 ? "" + root.day : "";
+                color: root.today ? Theme.on-hi : (root.weekend ? Theme.tx2 : Theme.tx);
+                font-size: 13px;
+                font-weight: root.today ? 700 : 400;
+                horizontal-alignment: center;
+            }
+            Rectangle {
+                height: 5px;
+                Rectangle {
+                    x: (parent.width - 5px) / 2;
+                    width: 5px; height: 5px;
+                    border-radius: 2.5px;
+                    background: root.today ? Theme.on-hi : Theme.warn;
+                    visible: root.has-event;
+                }
+            }
+        }
+    }
+}
+
+component EventRow inherits Rectangle {
+    in property <string> title;
+    in property <string> time;
+    in property <int> kind: 0;
+    height: 48px;
+    HorizontalLayout {
+        spacing: 10px;
+        Rectangle {
+            width: 3px;
+            border-radius: 2px;
+            background: root.kind == 0 ? Theme.hi : (root.kind == 1 ? #7FA6E6 : Theme.warn);
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.title; color: Theme.tx; font-size: 12.5px; font-weight: 600; overflow: elide; }
+            Label { text: root.time; color: Theme.tx3; font-size: 11px; }
+        }
+    }
+}
+
+component NavBtn inherits TouchArea {
+    in property <string> text;
+    width: 28px;
+    height: 28px;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        border-radius: 7px;
+        background: root.has-hover ? Theme.bg3 : transparent;
+        Label { text: root.text; color: Theme.tx2; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+// 日历:真实日期推算(任意年月)、月份导航、选中某天、日程联动(右栏随选中日变化,格子上有事件圆点)。
+// 周一为每周第一天(设计稿)。星期推算用 Sakamoto 算法,与任务栏日历弹层一致。
+export component CalendarApp inherits WindowFrame {
+    // 今天(由父级传入;默认设计稿日期 2026-11-29)
+    in property <int> today-year: 2026;
+    in property <int> today-month: 11;
+    in property <int> today-day: 29;
+
+    in-out property <int> year: root.today-year;
+    in-out property <int> month: root.today-month;
+    in-out property <int> selected-day: root.today-day;
+
+    property <[CalEvent]> events: [
+        { month: 11, day: 29, title: "设计评审", time: "10:00 · 会议室 3", kind: 0 },
+        { month: 11, day: 29, title: "内核周会", time: "15:30 · 线上", kind: 1 },
+        { month: 11, day: 30, title: "提交 P0 构建结果", time: "全天 · 截止", kind: 2 },
+        { month: 12, day: 1, title: "Aurora 0.9.4 发布评审", time: "14:00 · 会议室 1", kind: 0 },
+        { month: 12, day: 3, title: "代码冻结", time: "全天", kind: 2 },
+        { month: 12, day: 5, title: "团队聚餐", time: "19:00", kind: 1 },
+        { month: 11, day: 20, title: "季度复盘", time: "10:00 · 会议室 2", kind: 0 },
+        { month: 11, day: 12, title: "安全巡检", time: "09:30", kind: 1 },
+        { month: 11, day: 5, title: "调度器设计讨论", time: "16:00 · 线上", kind: 0 },
+    ];
+
+    title: "日历 — " + root.year + "年" + root.month + "月";
+    win-width: 720px;
+    win-height: 430px;
+
+    function imod(a: int, b: int) -> int { return Math.round(Math.mod(a, b)); }
+    function idiv(a: int, b: int) -> int { return Math.round(Math.floor(a / b)); }
+    function days-in(y: int, m: int) -> int {
+        if m == 2 {
+            return (root.imod(y, 4) == 0 && root.imod(y, 100) != 0) || root.imod(y, 400) == 0 ? 29 : 28;
+        }
+        if m == 4 || m == 6 || m == 9 || m == 11 { return 30; }
+        return 31;
+    }
+    // 1 号是星期几:0=周日 … 6=周六
+    function first-weekday(y: int, m: int) -> int {
+        let yy = m < 3 ? y - 1 : y;
+        let t = m == 1 ? 0 : (m == 2 ? 3 : (m == 3 ? 2 : (m == 4 ? 5 : (m == 5 ? 0 : (m == 6 ? 3
+            : (m == 7 ? 5 : (m == 8 ? 1 : (m == 9 ? 4 : (m == 10 ? 6 : (m == 11 ? 2 : 4))))))))));
+        return root.imod(yy + root.idiv(yy, 4) - root.idiv(yy, 100) + root.idiv(yy, 400) + t + 1, 7);
+    }
+    // 周一为首列:1 号前面需要的空格数
+    function lead-blanks() -> int {
+        return root.imod(root.first-weekday(root.year, root.month) + 6, 7);
+    }
+    function day-at(cell: int) -> int {
+        let d = cell - root.lead-blanks() + 1;
+        return d >= 1 && d <= root.days-in(root.year, root.month) ? d : 0;
+    }
+    function is-today(d: int) -> bool {
+        return d > 0 && root.year == root.today-year && root.month == root.today-month && d == root.today-day;
+    }
+    // 某月某日的日程数。Slint 函数里没有循环,所以用显式查表(与上面 events 列表保持一致)。
+    function event-count(d: int) -> int {
+        if root.month == 11 {
+            if d == 29 { return 2; }
+            if d == 30 || d == 20 || d == 12 || d == 5 { return 1; }
+            return 0;
+        }
+        if root.month == 12 {
+            if d == 1 || d == 3 || d == 5 { return 1; }
+            return 0;
+        }
+        return 0;
+    }
+    // 星期名:0=周日
+    function weekday-name(d: int) -> string {
+        let w = root.imod(root.first-weekday(root.year, root.month) + d - 1, 7);
+        if w == 0 { return "周日"; }
+        if w == 1 { return "周一"; }
+        if w == 2 { return "周二"; }
+        if w == 3 { return "周三"; }
+        if w == 4 { return "周四"; }
+        if w == 5 { return "周五"; }
+        return "周六";
+    }
+    function prev-month() {
+        root.selected-day = 0;
+        if root.month == 1 { root.month = 12; root.year -= 1; } else { root.month -= 1; }
+    }
+    function next-month() {
+        root.selected-day = 0;
+        if root.month == 12 { root.month = 1; root.year += 1; } else { root.month += 1; }
+    }
+    function go-today() {
+        root.year = root.today-year;
+        root.month = root.today-month;
+        root.selected-day = root.today-day;
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow { root.prev-month(); return accept; }
+            if event.text == Key.RightArrow { root.next-month(); return accept; }
+            if event.text == "t" || event.text == "T" { root.go-today(); return accept; }
+            return reject;
+        }
+
+        HorizontalLayout {
+            VerticalLayout {
+                horizontal-stretch: 1;
+                // 标题栏:年月 + 上/下月 + 今天
+                Rectangle {
+                    height: 44px;
+                    HorizontalLayout {
+                        padding-left: 14px; padding-right: 10px;
+                        spacing: 4px;
+                        Label { text: root.year + "年" + root.month + "月"; color: Theme.tx; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                        NavBtn { text: "‹"; clicked => { root.prev-month(); } }
+                        TouchArea {
+                            width: 44px; height: 28px;
+                            clicked => { root.go-today(); }
+                            Rectangle {
+                                border-radius: 7px;
+                                background: parent.has-hover ? Theme.bg3 : transparent;
+                                Label { text: "今天"; color: Theme.hi; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        NavBtn { text: "›"; clicked => { root.next-month(); } }
+                    }
+                }
+                // 星期头(周一起)
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px;
+                    height: 24px;
+                    for d in ["一", "二", "三", "四", "五", "六", "日"]: Label {
+                        text: d;
+                        color: Theme.tx3;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+                // 6 行 × 7 列
+                VerticalLayout {
+                    padding-left: 12px; padding-right: 12px;
+                    for row in 6: HorizontalLayout {
+                        for col in 7: DayCell {
+                            horizontal-stretch: 1;
+                            day: root.day-at(row * 7 + col);
+                            today: root.is-today(self.day);
+                            selected: self.day > 0 && self.day == root.selected-day;
+                            has-event: self.day > 0 && root.event-count(self.day) > 0;
+                            weekend: col >= 5;
+                            clicked => { if self.day > 0 { root.selected-day = self.day; } }
+                        }
+                    }
+                }
+            }
+
+            // 右栏:选中日的日程
+            Rectangle {
+                width: 220px;
+                background: Theme.bg1;
+                Rectangle { x: 0px; width: 1px; background: Theme.line; }
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 6px;
+                    alignment: start;
+                    Label {
+                        text: root.selected-day > 0 ? root.month + "月" + root.selected-day + "日 · " + root.weekday-name(root.selected-day) : "未选择日期";
+                        color: Theme.tx3; font-size: 11.5px;
+                    }
+                    if root.selected-day > 0 && root.is-today(root.selected-day): Label { text: "今天"; color: Theme.hi; font-size: 11px; }
+                    for e in root.events: EventRow {
+                        visible: root.selected-day > 0 && e.month == root.month && e.day == root.selected-day;
+                        height: self.visible ? 48px : 0px;
+                        title: e.title; time: e.time; kind: e.kind;
+                    }
+                    if root.selected-day > 0 && root.event-count(root.selected-day) == 0: Label {
+                        text: "这一天没有日程";
+                        color: Theme.tx3; font-size: 12px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    init => { fs.focus(); }
+}

@@ -1,0 +1,264 @@
+import { Label, MonoLabel } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { Theme } from "../theme/theme.slint";
+
+export struct PlaceItem {
+    index: int,
+    name: string,
+    detail: string,
+    km: float,
+    minutes: int,
+    wx: float,
+    wy: float,
+    visible: bool,
+    active: bool,
+}
+
+component PlaceRow inherits TouchArea {
+    in property <PlaceItem> place;
+    height: root.place.visible ? 50px : 0px;
+    visible: root.place.visible;
+    accessible-role: button;
+    accessible-label: root.place.name;
+    Rectangle {
+        background: root.place.active ? Theme.hi-soft : (root.has-hover ? Theme.bg3 : transparent);
+        border-radius: 8px;
+        HorizontalLayout {
+            padding-left: 10px; padding-right: 10px;
+            spacing: 10px;
+            Image { source: @image-url("../assets/nav.svg"); colorize: root.place.active ? Theme.hi : Theme.tx3; width: 15px; height: 15px; y: (parent.height - 15px) / 2; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Label { text: root.place.name; color: Theme.tx; font-size: 12.5px; font-weight: 600; overflow: elide; }
+                Label { text: root.place.detail + " · " + root.place.km + " km"; color: Theme.tx3; font-size: 11px; overflow: elide; }
+            }
+        }
+    }
+}
+
+component MapBtn inherits TouchArea {
+    in property <string> text;
+    width: 32px;
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        border-radius: 8px;
+        background: root.has-hover ? Theme.bg3 : Theme.bg2;
+        border-width: 1px;
+        border-color: Theme.line;
+        Label { text: root.text; color: Theme.tx; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+// 地图外壳:地点过滤/选中/缩放/平移状态都在 Rust 的 Maps(src/maps.rs),
+// 这里只把世界坐标映射到画布像素(1 世界单位 = 0.7px × zoom,画布中心 = center)。
+export component MapsApp inherits WindowFrame {
+    in property <[PlaceItem]> places: [];
+    in property <int> match-count: 0;
+    in property <bool> has-selection: false;
+    in property <string> selected-name: "";
+    in property <int> selected-minutes: 0;
+    in property <float> selected-km: 0;
+    in property <float> selected-wx: 0;
+    in property <float> selected-wy: 0;
+    in property <float> zoom: 1.0;
+    in property <float> center-x: 500;
+    in property <float> center-y: 300;
+    in property <float> me-x: 200;
+    in property <float> me-y: 300;
+    in-out property <string> query: "";
+
+    callback query-changed(string);
+    callback pick(int);
+    callback zoom-in();
+    callback zoom-out();
+    callback locate();
+
+    title: "地图";
+    win-width: 760px;
+    win-height: 470px;
+
+    function sx(wx: float, canvas-w: length) -> length {
+        return canvas-w / 2 + (wx - root.center-x) * 0.7px * root.zoom;
+    }
+    function sy(wy: float, canvas-h: length) -> length {
+        return canvas-h / 2 + (wy - root.center-y) * 0.7px * root.zoom;
+    }
+
+    HorizontalLayout {
+        Rectangle {
+            width: 220px;
+            background: Theme.bg1;
+            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                Rectangle {
+                    height: 30px;
+                    border-radius: 7px;
+                    background: Theme.bg2;
+                    border-width: 1px;
+                    border-color: search.has-focus ? Theme.hi : Theme.line;
+                    search := TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        text <=> root.query;
+                        color: Theme.tx;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        single-line: true;
+                        edited => { root.query-changed(self.text); }
+                    }
+                    if root.query == "": Label { text: "搜索地点"; x: 10px; color: Theme.tx3; font-size: 12px; vertical-alignment: center; }
+                }
+                for p in root.places: PlaceRow {
+                    place: p;
+                    clicked => { root.pick(p.index); }
+                }
+                if root.match-count == 0: Label {
+                    text: "没有匹配的地点";
+                    color: Theme.tx3; font-size: 12px;
+                    horizontal-alignment: center;
+                    height: 50px; vertical-alignment: center;
+                }
+                Rectangle { vertical-stretch: 1; }
+                if root.has-selection: Rectangle {
+                    height: 80px;
+                    border-radius: 10px;
+                    background: Theme.bg2;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        Label { text: "到 " + root.selected-name; color: Theme.tx; font-size: 12.5px; font-weight: 600; overflow: elide; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            MonoLabel { text: root.selected-minutes; color: Theme.hi; font-size: 17px; }
+                            Label { text: "分钟"; color: Theme.tx3; font-size: 10.5px; vertical-alignment: center; }
+                            MonoLabel { text: root.selected-km; color: Theme.hi; font-size: 17px; }
+                            Label { text: "公里"; color: Theme.tx3; font-size: 10.5px; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+
+        canvas := Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.dark ? #1D2B3A : #E8EEF5;
+            clip: true;
+
+            // 水面与公园:设计稿的曲线地图底图。
+            Path {
+                width: 100%; height: 100%;
+                fill: Theme.dark ? #24455F : #CFE5F2;
+                stroke-width: 0;
+                MoveTo { x: 390; y: 436; }
+                CubicTo { control-1-x: 430; control-1-y: 330; control-2-x: 390; control-2-y: 300; x: 450; y: 250; }
+                CubicTo { control-1-x: 500; control-1-y: 210; control-2-x: 500; control-2-y: 160; x: 540; y: 150; }
+                LineTo { x: 540; y: 436; }
+                Close { }
+            }
+            Rectangle {
+                x: 42px; y: 38px;
+                width: 150px; height: 104px;
+                border-radius: 28px;
+                background: Theme.dark ? #244A3E : #D7EBDD;
+                border-width: 1px;
+                border-color: Theme.dark ? #315E50 : #BCDCC8;
+            }
+
+            // 主路与次路:固定曲线代替矩形网格。
+            Path {
+                width: 100%; height: 100%;
+                stroke: Theme.dark ? #3D5878 : #C4D2E2;
+                stroke-width: 9px; stroke-line-cap: round;
+                MoveTo { x: -40; y: 120; }
+                CubicTo { control-1-x: 90; control-1-y: 52; control-2-x: 210; control-2-y: 210; x: 350; y: 132; }
+                CubicTo { control-1-x: 460; control-1-y: 72; control-2-x: 500; control-2-y: 176; x: 590; y: 104; }
+            }
+            Path {
+                width: 100%; height: 100%;
+                stroke: Theme.dark ? #4B6787 : #D5DFEA;
+                stroke-width: 5px; stroke-line-cap: round;
+                MoveTo { x: 170; y: -40; }
+                CubicTo { control-1-x: 240; control-1-y: 90; control-2-x: 110; control-2-y: 210; x: 210; y: 320; }
+                CubicTo { control-1-x: 290; control-1-y: 410; control-2-x: 220; control-2-y: 500; x: 310; y: 490; }
+            }
+            Path {
+                width: 100%; height: 100%;
+                stroke: Theme.dark ? #33475F : #D5DFEA;
+                stroke-width: 4px; stroke-line-cap: round;
+                MoveTo { x: -20; y: 350; }
+                CubicTo { control-1-x: 130; control-1-y: 280; control-2-x: 250; control-2-y: 420; x: 390; y: 330; }
+                CubicTo { control-1-x: 470; control-1-y: 280; control-2-x: 480; control-2-y: 370; x: 570; y: 350; }
+            }
+            Path {
+                width: 100%; height: 100%;
+                stroke: Theme.dark ? #33475F : #D5DFEA;
+                stroke-width: 4px; stroke-line-cap: round;
+                MoveTo { x: 420; y: -20; }
+                CubicTo { control-1-x: 380; control-1-y: 100; control-2-x: 500; control-2-y: 180; x: 430; y: 290; }
+                CubicTo { control-1-x: 390; control-1-y: 370; control-2-x: 440; control-2-y: 410; x: 420; y: 470; }
+            }
+
+            if root.has-selection: Path {
+                width: 100%; height: 100%;
+                stroke: #3B82F6;
+                stroke-width: 4px; stroke-line-cap: round;
+                stroke-dash-array: [7px, 6px];
+                MoveTo { x: root.sx(root.me-x, canvas.width) / 1px; y: root.sy(root.me-y, canvas.height) / 1px; }
+                CubicTo {
+                    control-1-x: root.sx(root.me-x, canvas.width) / 1px + 70; control-1-y: root.sy(root.me-y, canvas.height) / 1px - 30;
+                    control-2-x: root.sx(root.selected-wx, canvas.width) / 1px - 70; control-2-y: root.sy(root.selected-wy, canvas.height) / 1px + 30;
+                    x: root.sx(root.selected-wx, canvas.width) / 1px; y: root.sy(root.selected-wy, canvas.height) / 1px;
+                }
+            }
+
+            for p in root.places: TouchArea {
+                x: root.sx(p.wx, canvas.width) - 13px;
+                y: root.sy(p.wy, canvas.height) - 26px;
+                width: 26px; height: 26px;
+                visible: p.visible;
+                animate x, y { duration: 250ms; easing: ease-out; }
+                clicked => { root.pick(p.index); }
+                Image {
+                    source: @image-url("../assets/nav.svg");
+                    colorize: p.active ? #EF4444 : Theme.hi;
+                    width: p.active ? 26px : 20px;
+                    height: p.active ? 26px : 20px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height;
+                }
+            }
+
+            Rectangle {
+                x: root.sx(root.me-x, canvas.width) - 8px;
+                y: root.sy(root.me-y, canvas.height) - 8px;
+                width: 16px; height: 16px;
+                border-radius: 8px;
+                background: #3B82F6;
+                border-width: 3px;
+                border-color: #FFFFFF;
+            }
+
+            Rectangle {
+                x: canvas.width - 44px;
+                y: 12px;
+                width: 32px;
+                height: 108px;
+                VerticalLayout {
+                    spacing: 6px;
+                    MapBtn { text: "+"; clicked => { root.zoom-in(); } }
+                    MapBtn { text: "−"; clicked => { root.zoom-out(); } }
+                    MapBtn { text: "◎"; clicked => { root.locate(); } }
+                }
+            }
+            Label { text: "缩放 " + Math.round(root.zoom * 100) + "%"; x: 12px; y: canvas.height - 24px; color: Theme.tx3; font-size: 11px; }
+        }
+    }
+}

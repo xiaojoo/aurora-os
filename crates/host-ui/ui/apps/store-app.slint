@@ -1,0 +1,215 @@
+import { Label } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { SidebarRow } from "../components/sidebar-row.slint";
+import { ProgressBar } from "../components/progress-bar.slint";
+import { Theme } from "../theme/theme.slint";
+
+export struct AppItem {
+    index: int,
+    name: string,
+    detail: string,
+    icon: string,         // 资源名,见 AppCard.icon-for
+    state: int,           // 0 未安装 / 1 安装中 / 2 已安装 / 3 有更新 / 4 更新中
+    progress: float,
+    system: bool,
+}
+
+component AppCard inherits Rectangle {
+    in property <AppItem> app;
+    callback action();
+    height: 70px;
+    horizontal-stretch: 1;
+    border-radius: 10px;
+    background: Theme.bg1;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    // @image-url 只接受字面量路径,所以按名字选图
+    function icon-for(name: string) -> image {
+        if name == "terminal" { return @image-url("../assets/terminal.svg"); }
+        if name == "globe" { return @image-url("../assets/globe.svg"); }
+        if name == "edit" { return @image-url("../assets/edit.svg"); }
+        if name == "album" { return @image-url("../assets/album.svg"); }
+        if name == "camera" { return @image-url("../assets/camera.svg"); }
+        if name == "shield" { return @image-url("../assets/shield.svg"); }
+        if name == "image" { return @image-url("../assets/image.svg"); }
+        if name == "hdd" { return @image-url("../assets/hdd.svg"); }
+        return @image-url("../assets/activity.svg");
+    }
+
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 12px;
+        Rectangle {
+            width: 44px; height: 44px;
+            border-radius: 11px;
+            background: Theme.bg3;
+            Image { source: root.icon-for(root.app.icon); colorize: Theme.hi; width: 21px; height: 21px; x: 11.5px; y: 11.5px; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Label { text: root.app.name; color: Theme.tx; font-size: 13px; font-weight: 600; }
+            if root.app.state == 1 || root.app.state == 4: ProgressBar { value: root.app.progress; height: 4px; }
+            if root.app.state != 1 && root.app.state != 4: Label { text: root.app.detail; color: Theme.tx3; font-size: 11px; overflow: elide; }
+        }
+        VerticalLayout {
+            alignment: center;
+            btn := TouchArea {
+                width: 78px; height: 28px;
+                enabled: root.app.state != 1 && root.app.state != 4 && !(root.app.state == 2 && root.app.system);
+                clicked => { root.action(); }
+                Rectangle {
+                    border-radius: 7px;
+                    background: root.app.state == 0 || root.app.state == 3 ? (btn.has-hover ? Theme.hi-d : Theme.hi) : Theme.bg3;
+                    Label {
+                        text: root.app.state == 0 ? "安装"
+                            : (root.app.state == 1 ? "安装中"
+                            : (root.app.state == 3 ? "更新"
+                            : (root.app.state == 4 ? "更新中"
+                            : (root.app.system ? "系统内置" : "卸载"))));
+                        color: root.app.state == 0 || root.app.state == 3 ? Theme.on-hi : Theme.tx2;
+                        font-size: 11.5px;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 软件中心外壳:分区/分类/搜索/安装进度全部由 Rust 的 Store(src/store.rs)计算并每 80ms 推进。
+export component StoreApp inherits WindowFrame {
+    in property <[AppItem]> apps: [];
+    in property <int> section: 0;
+    in property <string> section-title: "推荐";
+    in property <int> category: 0;
+    in property <int> update-count: 0;
+    in property <bool> show-banner: true;
+    in-out property <string> query: "";
+
+    callback set-section(int);
+    callback set-category(int);
+    callback query-changed(string);
+    callback act(int);
+    callback update-all();
+
+    title: "软件中心";
+    win-width: 780px;
+    win-height: 480px;
+
+    HorizontalLayout {
+        Rectangle {
+            width: 176px;
+            background: Theme.bg1;
+            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+            VerticalLayout {
+                padding: 10px; padding-left: 8px; padding-right: 8px;
+                spacing: 2px;
+                alignment: start;
+                SidebarRow { icon-source: @image-url("../assets/store.svg"); label: "推荐"; selected: root.section == 0; clicked => { root.set-section(0); } }
+                SidebarRow { icon-source: @image-url("../assets/grid.svg"); label: "全部应用"; selected: root.section == 1; clicked => { root.set-section(1); } }
+                SidebarRow { icon-source: @image-url("../assets/drive.svg"); label: "已安装"; selected: root.section == 2; clicked => { root.set-section(2); } }
+                SidebarRow { icon-source: @image-url("../assets/refresh-cw.svg"); label: root.update-count > 0 ? "更新 (" + root.update-count + ")" : "更新"; selected: root.section == 3; clicked => { root.set-section(3); } }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                height: 30px;
+                Label { text: root.section-title; color: Theme.tx; font-size: 16px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                Rectangle {
+                    width: 200px;
+                    border-radius: 7px;
+                    background: Theme.bg2;
+                    border-width: 1px;
+                    border-color: search.has-focus ? Theme.hi : Theme.line;
+                    search := TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        text <=> root.query;
+                        color: Theme.tx;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        single-line: true;
+                        edited => { root.query-changed(self.text); }
+                    }
+                    if root.query == "": Label { text: "搜索应用"; x: 10px; color: Theme.tx3; font-size: 12px; vertical-alignment: center; }
+                }
+            }
+
+            // 分类筛选
+            HorizontalLayout {
+                spacing: 6px;
+                height: 26px;
+                alignment: start;
+                for c[i] in ["全部", "系统", "工具", "媒体", "开发"]: chip := TouchArea {
+                    width: 52px;
+                    clicked => { root.set-category(i); }
+                    Rectangle {
+                        border-radius: 13px;
+                        background: root.category == i ? Theme.hi-soft : (chip.has-hover ? Theme.bg3 : transparent);
+                        border-width: 1px;
+                        border-color: root.category == i ? Theme.hi : Theme.line;
+                        Label { text: c; color: root.category == i ? Theme.hi : Theme.tx2; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.section == 3 && root.update-count > 0: upd := TouchArea {
+                    width: 78px;
+                    clicked => { root.update-all(); }
+                    Rectangle {
+                        border-radius: 7px;
+                        background: upd.has-hover ? Theme.hi-d : Theme.hi;
+                        Label { text: "全部更新"; color: Theme.on-hi; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+
+            Flickable {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    if root.show-banner: Rectangle {
+                        height: 90px;
+                        border-radius: 12px;
+                        background: @linear-gradient(110deg, #0e6f7a, #1fb5a4 55%, #3f7de0);
+                        VerticalLayout {
+                            padding: 16px;
+                            alignment: center;
+                            spacing: 4px;
+                            Label { text: "Aurora 0.9.3 现已发布"; color: #FFFFFF; font-size: 15px; font-weight: 600; }
+                            Label { text: "修复多项问题,优化桌面流畅度"; color: #FFFFFFCC; font-size: 11.5px; }
+                        }
+                    }
+
+                    GridLayout {
+                        spacing: 10px;
+                        for a[i] in root.apps: AppCard {
+                            row: Math.floor(i / 2);
+                            col: Math.mod(i, 2);
+                            app: a;
+                            action => { root.act(a.index); }
+                        }
+                    }
+
+                    if root.apps.length == 0: Label {
+                        text: root.query != "" ? "没有找到与“" + root.query + "”相关的应用" : "这里还没有内容";
+                        color: Theme.tx3; font-size: 12.5px;
+                        horizontal-alignment: center;
+                        height: 90px; vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

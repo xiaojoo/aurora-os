@@ -1,0 +1,38 @@
+import { Theme } from "../theme/theme.slint";
+
+export component WallpaperPreview inherits Rectangle {
+    in property <color> c1;
+    in property <color> c2;
+    in property <string> gradient-angle: "170deg";
+
+    height: 130px;
+    border-radius: 10px;
+    clip: true;
+    background: Theme.bg0;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    Rectangle {
+        width: 100%; height: 100%;
+        background: @linear-gradient(170deg, root.c1, root.c2);
+    }
+
+    // 模拟桌面上的三个图标和一条滑动条,示意壁纸铺满后的效果
+    VerticalLayout {
+        x: 10px; y: 8px;
+        spacing: 14px;
+        alignment: start;
+        Rectangle { width: 14px; height: 14px; border-radius: 4px; background: #FFFFFF55; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px; drop-shadow-color: #00000066; }
+        Rectangle { width: 14px; height: 14px; border-radius: 4px; background: #FFFFFF55; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px; drop-shadow-color: #00000066; }
+        Rectangle { width: 14px; height: 14px; border-radius: 4px; background: #FFFFFF55; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px; drop-shadow-color: #00000066; }
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 18px;
+        width: 96px; height: 12px;
+        border-radius: 6px;
+        background: #FFFFFF66;
+        border-width: 1px;
+        border-color: #FFFFFF80;
+    }
+}

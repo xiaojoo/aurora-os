@@ -38,6 +38,10 @@ pub(crate) static EXECPROBE_ELF: &[u8] = include_bytes!("../../fixtures/execprob
 #[cfg(feature = "handles")]
 pub(crate) static SDKDEMO_ELF: &[u8] = include_bytes!("../../fixtures/sdkdemo.elf");
 
+/// S2（ADR-263）：用户态同步探针，由 11/15/16 号产品路径启动。
+#[cfg(feature = "handles")]
+pub(crate) static SYNCPROBE_ELF: &[u8] = include_bytes!("../../fixtures/syncprobe.elf");
+
 /// M4-2 第二段：把**真 ELF** 装进用户窗口并跑起来。
 ///
 /// 与 `t_user_roundtrip` 的分工是刻意的：那条继续用内核自己编的 66 字节镜像，

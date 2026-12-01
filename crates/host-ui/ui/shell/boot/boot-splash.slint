@@ -1,0 +1,41 @@
+import { Label, MonoLabel } from "../../components/label.slint";
+import { Theme } from "../../theme/theme.slint";
+
+export component BootSplash inherits Rectangle {
+    in property <float> progress: 0.0;   // 0..1
+    background: #05080F;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 16px;
+
+        Label {
+            text: "aurora";
+            color: #E6F7F3;
+            font-family: Theme.mono;
+            font-size: 30px;
+            horizontal-alignment: center;
+        }
+
+        Rectangle {
+            width: 200px; height: 4px;
+            border-radius: 2px;
+            background: #FFFFFF24;
+            x: (parent.width - 200px) / 2;
+            Rectangle {
+                width: Math.clamp(root.progress, 0, 1) * parent.width;
+                height: 4px;
+                border-radius: 2px;
+                background: @linear-gradient(90deg, #6BF2DA, #3f7de0);
+                animate width { duration: 180ms; easing: ease-out; }
+            }
+        }
+
+        Label {
+            text: "正在启动 Aurora OS 0.9.3 …";
+            color: #7d8fb0;
+            font-size: 11.5px;
+            horizontal-alignment: center;
+        }
+    }
+}

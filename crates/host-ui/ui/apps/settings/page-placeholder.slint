@@ -1,0 +1,16 @@
+import { Label } from "../../components/label.slint";
+import { Card } from "../../components/card.slint";
+import { Theme } from "../../theme/theme.slint";
+
+// 尚未实现的设置分页统一占位,避免点击后空白。
+export component PagePlaceholder inherits VerticalLayout {
+    in property <string> heading;
+    spacing: 12px;
+    alignment: start;
+
+    Label { text: root.heading; color: Theme.tx; font-size: 17px; font-weight: 600; }
+    Card {
+        height: 120px;
+        Label { text: "该页面正在建设中"; color: Theme.tx3; font-size: 12.5px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}

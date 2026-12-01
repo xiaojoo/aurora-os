@@ -1,0 +1,83 @@
+import { Label, MonoLabel } from "../components/label.slint";
+import { GlassPanel } from "../components/glass-panel.slint";
+import { ProgressBar } from "../components/progress-bar.slint";
+import { Theme } from "../theme/theme.slint";
+
+component WidgetTitle inherits Label {
+    color: #F2F7FF9E;
+    font-size: 11px;
+}
+
+component StatRow inherits Rectangle {
+    in property <string> name;
+    in property <string> value;
+    in property <float> ratio;
+    in property <color> fill: Theme.hi;
+
+    height: 34px;
+
+    VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            Label { text: root.name; color: #F2F7FFC7; font-size: 12px; horizontal-stretch: 1; }
+            MonoLabel { text: root.value; color: Theme.glass-ink; font-size: 12px; horizontal-alignment: right; }
+        }
+        ProgressBar { value: root.ratio; fill: root.fill; track: #FFFFFF2E; }
+    }
+}
+
+export component Widgets inherits VerticalLayout {
+    in property <string> time;
+    in property <string> date;
+
+    width: 262px;
+    spacing: 10px;
+    alignment: start;
+
+    // 日期与天气
+    GlassPanel {
+        glass-color: #0F1D3299;
+        height: 128px;
+        VerticalLayout {
+            padding: 12px; padding-left: 14px; padding-right: 14px;
+            spacing: 2px;
+            WidgetTitle { text: "日期与天气"; }
+            MonoLabel { text: root.time; color: Theme.glass-ink; font-size: 30px; font-weight: 500; }
+            Label { text: root.date; color: #F2F7FFC7; font-size: 12px; }
+            Label { text: "上海 · 多云 · 14°C"; color: #F2F7FFC7; font-size: 12px; }
+        }
+    }
+
+    // 系统
+    GlassPanel {
+        glass-color: #0F1D3299;
+        height: 168px;
+        VerticalLayout {
+            padding: 12px; padding-left: 14px; padding-right: 14px;
+            spacing: 6px;
+            WidgetTitle { text: "系统"; }
+            StatRow { name: "CPU"; value: "23%"; ratio: 0.23; }
+            StatRow { name: "内存"; value: "6.1 / 16 GB"; ratio: 0.38; fill: #34D399; }
+            StatRow { name: "磁盘 AuroraFS"; value: "412 / 512 GB"; ratio: 0.80; fill: Theme.warn; }
+        }
+    }
+
+    // 今日日程
+    GlassPanel {
+        glass-color: #0F1D3299;
+        height: 98px;
+        VerticalLayout {
+            padding: 12px; padding-left: 14px; padding-right: 14px;
+            spacing: 8px;
+            WidgetTitle { text: "今日日程"; }
+            HorizontalLayout {
+                Label { text: "10:00 设计评审"; color: Theme.glass-ink; font-size: 12px; horizontal-stretch: 1; }
+                Label { text: "会议室 3"; color: #5EEAD4; font-size: 11px; }
+            }
+            HorizontalLayout {
+                Label { text: "15:30 内核周会"; color: Theme.glass-ink; font-size: 12px; horizontal-stretch: 1; }
+                Label { text: "线上"; color: #93B4F0; font-size: 11px; }
+            }
+        }
+    }
+}

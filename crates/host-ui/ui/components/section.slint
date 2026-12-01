@@ -1,0 +1,28 @@
+import { Label } from "label.slint";
+import { Card } from "card.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 设置里的分组:标题与内容同属一张卡片。
+export component Section inherits VerticalLayout {
+    in property <string> title;
+    in property <length> content-spacing: 0px;
+    in property <length> content-padding-top: 8px;
+    in property <length> content-padding-bottom: 8px;
+
+    spacing: 0px;
+    alignment: start;
+
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 0px;
+            Label { text: root.title; color: Theme.tx3; font-size: 11.5px; font-weight: 500; height: 20px; vertical-alignment: center; }
+            VerticalLayout {
+                padding-top: root.content-padding-top;
+                padding-bottom: root.content-padding-bottom;
+                spacing: root.content-spacing;
+                @children
+            }
+        }
+    }
+}

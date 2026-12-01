@@ -1,0 +1,224 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { ProgressBar } from "../../components/progress-bar.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> secure: false;
+    height: 30px;
+    border-radius: 7px;
+    background: Theme.bg2;
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.hi : Theme.line;
+    field := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        input-type: root.secure ? InputType.password : InputType.text;
+        color: Theme.tx;
+        font-family: Theme.font;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    if root.text == "": Label {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.tx3;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+}
+
+struct VpnProfile {
+    name: string,
+    kind: string,
+    server: string,
+    connected: bool,
+}
+
+component PageHeader inherits VerticalLayout {
+    callback back();
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 8px;
+        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
+        Label { text: "网络与防火墙  /  VPN"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    }
+    Label { text: "VPN"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
+}
+
+component VpnRow inherits Rectangle {
+    in property <VpnProfile> profile;
+    in property <int> index;
+    in property <bool> connecting;
+    callback connect(int);
+    callback disconnect(int);
+    height: 64px;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 32px; height: 32px;
+            y: (parent.height - 32px) / 2;
+            border-radius: 8px;
+            background: root.profile.connected ? Theme.hi-soft : Theme.bg3;
+            Label { text: "V"; color: root.profile.connected ? Theme.hi : Theme.tx2; font-size: 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Label { text: root.profile.name; color: Theme.tx; font-size: 13px; }
+            Label {
+                text: root.profile.kind + " · " + root.profile.server + (root.profile.connected ? " · 已连接" : (root.connecting ? " · 正在握手…" : " · 未连接"));
+                color: root.profile.connected ? Theme.hi : Theme.tx3; font-size: 11px;
+            }
+        }
+        if root.profile.connected: LinkButton { text: "断开"; btn-width: 58px; clicked => { root.disconnect(root.index); } }
+        if !root.profile.connected && !root.connecting: LinkButton { text: "连接"; btn-width: 58px; clicked => { root.connect(root.index); } }
+        if root.connecting: Label { text: "连接中…"; color: Theme.hi; font-size: 11px; width: 58px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+export component PageVpn inherits VerticalLayout {
+    callback back();
+    in-out property <[VpnProfile]> profiles: [
+        { name: "公司内网", kind: "WireGuard", server: "vpn.example.com", connected: false },
+        { name: "家庭服务器", kind: "OpenVPN", server: "home.example.net", connected: false },
+        { name: "", kind: "", server: "", connected: false },
+        { name: "", kind: "", server: "", connected: false },
+        { name: "", kind: "", server: "", connected: false }
+    ];
+    property <int> profile-count: 2;
+    in-out property <bool> all-traffic: false;
+    in-out property <string> vpn-name: "新的 VPN";
+    in-out property <int> vpn-type: 0;
+    in-out property <string> server;
+    in-out property <string> secret;
+    property <int> connecting-index: -1;
+    property <float> connect-progress;
+    property <string> form-error;
+    property <string> status;
+    spacing: 8px;
+    alignment: start;
+
+    PageHeader { back => { root.back(); } }
+
+    Section {
+        title: "已添加的 VPN";
+        content-padding-top: 2px;
+        for profile[i] in root.profiles: VpnRow {
+            profile: profile;
+            index: i;
+            visible: i < root.profile-count;
+            connecting: root.connecting-index == i;
+            connect(index) => {
+                root.connecting-index = index;
+                root.connect-progress = 0;
+                root.status = "正在验证证书…";
+                connect-timer.running = true;
+            }
+            disconnect(index) => {
+                root.profiles[index].connected = false;
+                root.connecting-index = -1;
+                connect-timer.running = false;
+                root.status = root.profiles[index].name + " 已断开";
+            }
+        }
+        if root.connecting-index >= 0: VerticalLayout {
+            padding-top: 8px;
+            spacing: 4px;
+            ProgressBar { value: root.connect-progress; }
+            Label { text: root.status; color: Theme.tx3; font-size: 11.5px; }
+        }
+        if root.connecting-index < 0 && root.status != "": Label { text: root.status; color: Theme.hi; font-size: 11.5px; height: 22px; vertical-alignment: center; }
+    }
+
+    Section {
+        title: "添加 VPN 连接";
+        content-spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            TextField {
+                text <=> root.vpn-name;
+                placeholder: "名称";
+                horizontal-stretch: 1;
+            }
+            MiniSelect { options: ["WireGuard", "OpenVPN", "IKEv2"]; current <=> root.vpn-type; box-width: 116px; }
+        }
+        TextField {
+            text <=> root.server;
+            placeholder: "服务器地址，例如 vpn.example.com";
+        }
+        TextField {
+            text <=> root.secret;
+            placeholder: "密钥或证书";
+            secure: true;
+        }
+        if root.form-error != "": Label { text: root.form-error; color: Theme.warn; font-size: 11.5px; }
+        HorizontalLayout {
+            spacing: 8px;
+            LinkButton {
+                text: "取消"; btn-width: 70px;
+                clicked => { root.vpn-name = "新的 VPN"; root.server = ""; root.secret = ""; root.form-error = ""; root.status = "已取消添加"; }
+            }
+            LinkButton {
+                text: "保存"; btn-width: 70px;
+                clicked => {
+                    if root.vpn-name == "" || root.server == "" || root.secret == "" {
+                        root.form-error = "名称、服务器和密钥均不能为空";
+                    } else if root.profile-count >= root.profiles.length {
+                        root.form-error = "VPN 配置数量已达本页上限";
+                    } else {
+                        root.profiles[root.profile-count] = {
+                            name: root.vpn-name,
+                            kind: root.vpn-type == 0 ? "WireGuard" : (root.vpn-type == 1 ? "OpenVPN" : "IKEv2"),
+                            server: root.server,
+                            connected: false
+                        };
+                        root.profile-count = root.profile-count + 1;
+                        root.vpn-name = "新的 VPN";
+                        root.server = "";
+                        root.secret = "";
+                        root.form-error = "";
+                        root.status = "VPN 配置已保存";
+                    }
+                }
+            }
+        }
+    }
+
+    Section {
+        title: "流量策略";
+        OptionRow {
+            title: "所有流量走 VPN"; detail: "断线时自动阻止联网"; last: true;
+            Toggle { checked <=> root.all-traffic; }
+        }
+    }
+
+    connect-timer := Timer {
+        interval: 220ms;
+        running: false;
+        triggered => {
+            root.connect-progress = Math.min(root.connect-progress + 0.2, 1);
+            root.status = root.connect-progress < 0.6 ? "正在协商加密通道…" : "正在分配隧道地址…";
+            if root.connect-progress >= 1 {
+                self.running = false;
+                if root.connecting-index >= 0 && root.connecting-index < root.profile-count {
+                    root.profiles[root.connecting-index].connected = true;
+                }
+                root.connecting-index = -1;
+                root.status = "VPN 已连接";
+            }
+        }
+    }
+}

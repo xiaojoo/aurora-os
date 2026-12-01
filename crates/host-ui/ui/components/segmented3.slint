@@ -1,0 +1,33 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 三段式分段控件(节能/平衡/性能 这类三选一),与 Segmented 的两段版配套。
+export component Segmented3 inherits Rectangle {
+    in property <string> t0;
+    in property <string> t1;
+    in property <string> t2;
+    in-out property <int> current: 1;
+
+    width: 180px;
+    height: 30px;
+    border-radius: 8px;
+    background: Theme.bg2;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    Rectangle {
+        // 用三元表达式枚举三种位置,避免 int 与 length 混合运算
+        x: root.current == 0 ? 2px : (root.current == 1 ? parent.width / 3 + 2px : parent.width / 3 * 2 + 2px);
+        y: 2px;
+        width: parent.width / 3 - 4px;
+        height: parent.height - 4px;
+        border-radius: 6px;
+        background: Theme.hi;
+        animate x { duration: 140ms; easing: ease-out; }
+    }
+    HorizontalLayout {
+        TouchArea { clicked => { root.current = 0; } Label { text: root.t0; color: root.current == 0 ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+        TouchArea { clicked => { root.current = 1; } Label { text: root.t1; color: root.current == 1 ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+        TouchArea { clicked => { root.current = 2; } Label { text: root.t2; color: root.current == 2 ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+    }
+}

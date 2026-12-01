@@ -1,0 +1,83 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+export component DockButton inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> primary: false;
+    in property <float> scale-factor: 1.0;
+    in property <length> offset-x: 0px;
+    callback hover(length);
+    callback leave();
+
+    width: 52px;
+    height: 52px;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.move {
+            root.hover(self.absolute-position.x + self.mouse-x);
+        }
+    }
+    changed has-hover => { if !root.has-hover { root.leave(); } }
+
+    Rectangle {
+        x: 3px + root.offset-x;
+        width: 46px * root.scale-factor;
+        height: 46px * root.scale-factor;
+        border-radius: 10px;
+        background: root.primary
+            ? @linear-gradient(160deg, #6BF2DA, #12A894)
+            : @linear-gradient(160deg, #FFFFFF5C, #FFFFFF1F);
+        border-width: 1px;
+        border-color: root.primary ? #B9FFF44D : #FFFFFF4D;
+        y: 3px - (root.scale-factor - 1.0) * 10.4px;
+
+        Rectangle {
+            x: 1px; y: 1px;
+            width: parent.width - 2px;
+            height: 17px;
+            border-radius: 8px;
+            background: @linear-gradient(180deg, #FFFFFF59, #FFFFFF00);
+        }
+
+        Image {
+            source: root.icon-source;
+            colorize: Theme.glass-ink;
+            width: 24px * root.scale-factor; height: 24px * root.scale-factor;
+            x: (parent.width - 24px) / 2;
+            y: (parent.height - 24px) / 2;
+        }
+    }
+
+    // 运行指示点:贴在方块下方 2px 处,悬停时随方块一起上移 2px
+    if root.active: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: root.has-hover ? 46px : 48px;
+        width: 6px; height: 3px;
+        border-radius: 1.5px;
+        background: Theme.hi;
+        animate y { easing: spring(0.2); }
+    }
+
+    if root.has-hover: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: -34px - (root.scale-factor - 1.0) * 20px;
+        width: max(60px, tip.preferred-width + 20px);
+        height: 24px;
+        border-radius: 6px;
+        background: Theme.bg2;
+        border-width: 1px;
+        border-color: Theme.line-focus;
+
+        tip := Label {
+            text: root.label;
+            color: Theme.tx;
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}

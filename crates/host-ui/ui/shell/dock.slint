@@ -1,0 +1,68 @@
+import { GlassPanel } from "../components/glass-panel.slint";
+import { DockButton } from "../components/dock-button.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 把内容在 Dock 内部垂直居中。
+component Cell inherits VerticalLayout {
+    alignment: center;
+}
+
+component DockSep inherits Cell {
+    Rectangle {
+        width: 7px;
+        height: 30px;
+        Rectangle {
+            x: 3px;
+            width: 1px;
+            height: 30px;
+            background: @linear-gradient(180deg, #FFFFFF00, #FFFFFF59, #FFFFFF00);
+        }
+    }
+}
+
+export component Dock inherits GlassPanel {
+    in property <bool> files-active;
+    in property <bool> term-active;
+    in property <bool> settings-active;
+    in property <bool> browser-active;
+    in property <bool> editor-active;
+    in property <bool> photos-active;
+    in property <bool> monitor-active;
+    in property <[float]> scales;
+    in property <[float]> offsets;
+    callback hover(length);
+    callback leave();
+
+    callback toggle-launcher();
+    callback open-files();
+    callback open-terminal();
+    callback open-settings();
+    callback open-browser();
+    callback open-editor();
+    callback open-photos();
+    callback open-monitor();
+    callback open-other();
+
+    corner: 10px;
+    glass-color: #0A142699;
+    width: row.preferred-width;
+    height: 70px;
+
+    row := HorizontalLayout {
+        padding-left: 18px; padding-right: 18px;
+        spacing: 6px;
+        alignment: center;
+
+        Cell { DockButton { scale-factor: root.scales[0]; offset-x: root.offsets[0] * 1px; hover(x) => { root.hover(x); } leave => { root.leave(); } primary: true; icon-source: @image-url("../assets/grid.svg"); label: "启动台"; clicked => { root.toggle-launcher(); } } }
+        DockSep { }
+        Cell { DockButton { scale-factor: root.scales[1]; offset-x: root.offsets[1] * 1px; hover(x) => { root.hover(x); } leave => { root.leave(); } icon-source: @image-url("../assets/folder.svg"); label: "文件"; active: root.files-active; clicked => { root.open-files(); } } }
+        Cell { DockButton { scale-factor: root.scales[2]; offset-x: root.offsets[2] * 1px; hover(x) => { root.hover(x); } leave => { root.leave(); } icon-source: @image-url("../assets/terminal.svg"); label: "终端"; active: root.term-active; clicked => { root.open-terminal(); } } }
+        Cell { DockButton { scale-factor: root.scales[3]; offset-x: root.offsets[3] * 1px; hover(x) => { root.hover(x); } leave => { root.leave(); } icon-source: @image-url("../assets/activity.svg"); label: "任务监视器"; active: root.monitor-active; clicked => { root.open-monitor(); } } }
+        Cell { DockButton { scale-factor: root.scales[4]; offset-x: root.offsets[4] * 1px; hover(x) => { root.hover(x); } leave => { root.leave(); } icon-source: @image-url("../assets/globe.svg"); label: "浏览器"; active: root.browser-active; clicked => { root.open-browser(); } } }
+        Cell { DockButton { scale-factor: root.scales[5]; offset-x: root.offsets[5] * 1px; hover(x) => { root.hover(x); } leave => { root.leave(); } icon-source: @image-url("../assets/document.svg"); label: "文本编辑"; active: root.editor-active; clicked => { root.open-editor(); } } }
+        Cell { DockButton { scale-factor: root.scales[6]; offset-x: root.offsets[6] * 1px; hover(x) => { root.hover(x); } leave => { root.leave(); } icon-source: @image-url("../assets/image.svg"); label: "图片"; active: root.photos-active; clicked => { root.open-photos(); } } }
+        DockSep { }
+        Cell { DockButton { scale-factor: root.scales[7]; offset-x: root.offsets[7] * 1px; hover(x) => { root.hover(x); } leave => { root.leave(); } icon-source: @image-url("../assets/settings.svg"); label: "设置"; active: root.settings-active; clicked => { root.open-settings(); } } }
+        Cell { DockButton { scale-factor: root.scales[8]; offset-x: root.offsets[8] * 1px; hover(x) => { root.hover(x); } leave => { root.leave(); } icon-source: @image-url("../assets/trash.svg"); label: "回收站"; clicked => { root.open-other(); } } }
+    }
+}

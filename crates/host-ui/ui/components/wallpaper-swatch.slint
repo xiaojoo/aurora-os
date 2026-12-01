@@ -1,0 +1,22 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 对应设计稿 .wp-t:选中时 2px 青色描边。
+// 尺寸完全由调用处决定(width/height),组件自己不再写死,避免和外部传入的尺寸冲突。
+export component WallpaperSwatch inherits TouchArea {
+    in property <color> c1;
+    in property <color> c2;
+    in property <string> name;
+    in property <bool> on: false;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 9px;
+        background: @linear-gradient(170deg, root.c1, root.c2);
+        border-width: root.on ? 2px : 0px;
+        border-color: Theme.hi;
+
+        Label { text: root.name; x: 8px; y: parent.height - 20px; color: #FFFFFF; font-size: 11px; font-weight: 600; }
+    }
+}

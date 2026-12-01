@@ -1,0 +1,40 @@
+import { Label } from "../components/label.slint";
+import { GlassPanel } from "../components/glass-panel.slint";
+import { NotificationCard } from "notification-card.slint";
+import { Theme } from "../theme/theme.slint";
+
+export component NotificationCenter inherits GlassPanel {
+    in-out property <bool> cleared: false;
+
+    glass-color: #0A1426C7;
+    width: 320px;
+    height: 312px;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        alignment: start;
+
+        HorizontalLayout {
+            Label { text: "通知"; color: Theme.glass-ink; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            TouchArea {
+                width: 64px;
+                height: 24px;
+                clicked => { root.cleared = true; }
+                Label { text: "清除全部"; color: Theme.hi; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
+            }
+        }
+
+        if !root.cleared: NotificationCard { warning: true; title: "磁盘空间不足"; body: "AuroraFS 已使用 80%,建议清理。"; meta: "刚刚 · 系统"; }
+        if !root.cleared: NotificationCard { title: "系统更新可用"; body: "Aurora 0.9.3 已下载,重启后安装。"; meta: "10 分钟前 · 更新"; }
+        if !root.cleared: NotificationCard { title: "设计评审 10:00"; body: "会议室 3,提前 10 分钟提醒。"; meta: "今天 · 日历"; }
+
+        if root.cleared: VerticalLayout {
+            padding: 28px;
+            spacing: 8px;
+            Image { source: @image-url("../assets/bell.svg"); colorize: #F2F7FF80; width: 28px; height: 28px; horizontal-alignment: center; }
+            Label { text: "没有新通知"; color: #F2F7FFC7; font-size: 12px; horizontal-alignment: center; }
+        }
+    }
+}

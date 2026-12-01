@@ -1,0 +1,46 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 设计稿里的 <button class="btn">:用于"管理 / 查看 / 修改 / 打开"等操作入口。
+// stub: true 表示这个按钮背后的功能还没真正实现——点击后短暂提示"暂未开放",
+// 而不是完全没反应。有 clicked 回调绑定真实逻辑的按钮不要设 stub。
+export component LinkButton inherits TouchArea {
+    in property <string> text;
+    in property <length> btn-width: 76px;
+    in property <bool> stub: false;
+
+    property <bool> show-stub-hint: false;
+
+    width: root.btn-width;
+    height: 28px;
+
+    clicked => {
+        if root.stub {
+            root.show-stub-hint = true;
+            stub-timer.running = true;
+        }
+    }
+
+    stub-timer := Timer {
+        interval: 900ms;
+        running: false;
+        triggered => {
+            root.show-stub-hint = false;
+            self.running = false;
+        }
+    }
+
+    Rectangle {
+        border-radius: 7px;
+        background: parent.has-hover ? Theme.bg3 : Theme.bg2;
+        border-width: 1px;
+        border-color: parent.has-hover ? Theme.hi : Theme.line;
+        Label {
+            text: root.show-stub-hint ? "暂未开放" : root.text;
+            color: root.show-stub-hint ? Theme.tx3 : Theme.tx;
+            font-size: 11.5px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}

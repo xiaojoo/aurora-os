@@ -1,0 +1,12 @@
+import { Theme } from "../theme/theme.slint";
+
+// 项目统一文本:默认字体 + 次级文字色。
+export component Label inherits Text {
+    font-family: Theme.font;
+    color: Theme.tx;
+}
+
+export component MonoLabel inherits Text {
+    font-family: Theme.mono;
+    color: Theme.tx;
+}

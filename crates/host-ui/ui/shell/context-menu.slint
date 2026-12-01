@@ -1,0 +1,94 @@
+import { Label } from "../components/label.slint";
+import { GlassPanel } from "../components/glass-panel.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 可复用:桌面菜单与文件窗口菜单共用同一套外观。
+export component MenuItem inherits TouchArea {
+    in property <string> text;
+    in property <bool> danger: false;
+    in property <bool> disabled: false;
+    height: 28px;
+    enabled: !root.disabled;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        height: parent.height;
+        border-radius: 6px;
+        background: root.has-hover && !root.disabled ? Theme.hi-soft : transparent;
+        Label {
+            x: 10px;
+            width: parent.width - 20px;
+            text: root.text;
+            color: root.disabled ? Theme.tx3 : (root.danger ? Theme.warn : Theme.glass-ink);
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component MenuSep inherits Rectangle {
+    height: 9px;
+    Rectangle {
+        x: 10px;
+        y: 4px;
+        width: parent.width - 20px;
+        height: 1px;
+        background: Theme.glass-sep;
+    }
+}
+
+// 桌面右键菜单:位置由父级设置(x / y),点击任一项后由父级关闭。
+export component DesktopContextMenu inherits GlassPanel {
+    callback new-folder();
+    callback new-text();
+    callback open-terminal();
+    callback open-display();
+    callback open-personalize();
+    callback refresh();
+    callback arrange();
+
+    width: 188px;
+    height: 236px;
+
+    VerticalLayout {
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 0px;
+        alignment: start;
+        MenuItem { text: "新建文件夹"; clicked => { root.new-folder(); } }
+        MenuItem { text: "新建文本文档"; clicked => { root.new-text(); } }
+        MenuSep { }
+        MenuItem { text: "在此处打开终端"; clicked => { root.open-terminal(); } }
+        MenuItem { text: "整理图标"; clicked => { root.arrange(); } }
+        MenuSep { }
+        MenuItem { text: "显示设置"; clicked => { root.open-display(); } }
+        MenuItem { text: "个性化"; clicked => { root.open-personalize(); } }
+        MenuSep { }
+        MenuItem { text: "刷新"; clicked => { root.refresh(); } }
+    }
+}
+
+// 桌面图标右键菜单。
+export component IconContextMenu inherits GlassPanel {
+    callback open();
+    callback rename();
+    callback copy();
+    callback delete();
+
+    width: 150px;
+    height: 134px;
+
+    VerticalLayout {
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 0px;
+        alignment: start;
+        MenuItem { text: "打开"; clicked => { root.open(); } }
+        MenuItem { text: "重命名"; clicked => { root.rename(); } }
+        MenuItem { text: "复制"; clicked => { root.copy(); } }
+        MenuSep { }
+        MenuItem { text: "删除"; danger: true; clicked => { root.delete(); } }
+    }
+}

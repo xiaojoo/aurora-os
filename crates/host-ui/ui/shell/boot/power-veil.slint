@@ -1,0 +1,26 @@
+import { Label } from "../../components/label.slint";
+import { Theme } from "../../theme/theme.slint";
+
+// 关机 / 睡眠的全屏反馈遮罩。
+export component PowerVeil inherits Rectangle {
+    in property <string> mode: "off";   // off | sleep
+
+    background: #02050B;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 8px;
+        Label {
+            text: root.mode == "sleep" ? "正在睡眠" : "正在关机";
+            color: #C8D6EE;
+            font-size: 15px;
+            horizontal-alignment: center;
+        }
+        Label {
+            text: root.mode == "sleep" ? "轻触任意键唤醒" : "Aurora OS 已安全关闭";
+            color: #6B7DA3;
+            font-size: 11.5px;
+            horizontal-alignment: center;
+        }
+    }
+}

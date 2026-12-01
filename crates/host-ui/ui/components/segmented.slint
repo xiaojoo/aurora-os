@@ -1,0 +1,35 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 分段控件:两项(例如 深色 / 浅色)。
+export component Segmented inherits Rectangle {
+    in property <string> left-text;
+    in property <string> right-text;
+    in-out property <bool> left-selected: true;
+
+    width: 156px;
+    height: 30px;
+    border-radius: 6px;
+    clip: true;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    HorizontalLayout {
+        TouchArea {
+            clicked => { root.left-selected = true; }
+            Rectangle {
+                width: 100%; height: 100%;
+                background: root.left-selected ? Theme.hi : Theme.bg2;
+                Label { text: root.left-text; color: root.left-selected ? Theme.on-hi : Theme.tx2; font-size: 12.5px; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        TouchArea {
+            clicked => { root.left-selected = false; }
+            Rectangle {
+                width: 100%; height: 100%;
+                background: root.left-selected ? Theme.bg2 : Theme.hi;
+                Label { text: root.right-text; color: root.left-selected ? Theme.tx2 : Theme.on-hi; font-size: 12.5px; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+    }
+}

@@ -1,0 +1,71 @@
+import { Theme } from "../theme/theme.slint";
+
+// 带可见细滚动条的滚动容器。直接包一层 Flickable,把内容放进 @children。
+// 用 Flickable 自带的 content-height / content-y 算滑块,不手动反推内容尺寸,避免绑定环。
+//
+// interactive: false 关闭了"按住鼠标左键拖动内容来滚动"的手势——这个手势会和点击卡片/按钮抢
+// 鼠标事件,点一下卡片容易被误判成一次很小的拖动,导致点击不生效。关闭后滚动只能用鼠标滚轮,
+// 滚动条是纯视觉提示(平时很淡,悬停滚动区域时变明显),不支持用鼠标拖动滚动条本身。
+export component ScrollArea inherits Rectangle {
+    in property <length> content-padding: 0px;
+    in property <length> content-padding-left: root.content-padding;
+    in property <length> content-padding-right: root.content-padding;
+    in property <length> content-padding-top: root.content-padding;
+    in property <length> content-padding-bottom: root.content-padding;
+
+    clip: true;
+
+    property <bool> scrollable: flick.content-height > flick.height;
+    property <length> track-h: root.height - 8px;
+    property <length> thumb-h: root.scrollable
+        ? max(24px, root.track-h * (flick.height / max(flick.content-height, 1px)))
+        : root.track-h;
+    property <length> max-scroll: max(flick.content-height - flick.height, 0px);
+    property <float> scroll-ratio: root.max-scroll > 0px ? (-flick.content-y) / root.max-scroll : 0.0;
+
+    // 鼠标滚轮滚动整个内容区域:放在最底层(所有内容之前声明),
+    // 不会拦截上层卡片/按钮的点击命中测试(同一位置后声明的元素优先命中),
+    // 滚轮事件会先尝试上层元素,上层都不处理时才落到这里。
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        scroll-event(event) => {
+            if !root.scrollable {
+                return reject;
+            }
+            flick.content-y = Math.clamp(flick.content-y + event.delta-y, -root.max-scroll, 0px);
+            return accept;
+        }
+    }
+
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        interactive: false;
+
+        VerticalLayout {
+            padding-left: root.content-padding-left;
+            padding-right: root.content-padding-right;
+            padding-top: root.content-padding-top;
+            padding-bottom: root.content-padding-bottom;
+            alignment: start;
+            @children
+        }
+    }
+
+    if root.scrollable: Rectangle {
+        x: root.width - 7px;
+        y: 4px + root.scroll-ratio * (root.track-h - root.thumb-h);
+        width: 4px;
+        height: root.thumb-h;
+        border-radius: 2px;
+        background: hover-area.has-hover ? #FFFFFF59 : #FFFFFF26;
+        animate background { duration: 120ms; }
+    }
+
+    hover-area := TouchArea {
+        x: root.width - 14px;
+        width: 14px;
+        height: root.height;
+    }
+}

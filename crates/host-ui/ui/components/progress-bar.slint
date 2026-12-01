@@ -1,0 +1,20 @@
+import { Theme } from "../theme/theme.slint";
+
+// 小组件里的细进度条。
+export component ProgressBar inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <color> fill: Theme.hi;
+    in property <color> track: Theme.bg3;
+
+    height: 5px;
+    border-radius: 3px;
+    background: root.track;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        width: Math.clamp(root.value, 0, 1) * parent.width;
+        height: 100%;
+        background: root.fill;
+    }
+}

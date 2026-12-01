@@ -1,0 +1,203 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    height: 30px;
+    border-radius: 7px;
+    background: Theme.bg2;
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.hi : Theme.line;
+    field := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        color: Theme.tx;
+        font-family: Theme.font;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    if root.text == "": Label {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.tx3;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+}
+
+struct InstalledApp {
+    name: string,
+    version: string,
+    size: int,
+    installed: string,
+    capability: string,
+    active: bool,
+    grant_docs: bool,
+    grant_net: bool,
+    grant_env: bool,
+}
+
+component PageHeader inherits VerticalLayout {
+    callback back();
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 8px;
+        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
+        Label { text: "应用与默认项  /  已安装应用"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    }
+    Label { text: "已安装应用"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
+}
+
+component AppListRow inherits Rectangle {
+    in property <InstalledApp> app;
+    in property <int> index;
+    in property <bool> confirming;
+    callback permissions(int);
+    callback uninstall(int);
+    height: 78px;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 38px; height: 38px;
+            y: (parent.height - 38px) / 2;
+            border-radius: 10px;
+            background: Theme.hi-soft;
+            border-width: 1px;
+            border-color: Theme.hi-d;
+            Label { text: "A"; color: Theme.hi; font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Label { text: root.app.name; color: Theme.tx; font-size: 13px; font-weight: 600; }
+            Label { text: root.app.version + " · " + root.app.size + " MB"; color: Theme.tx2; font-size: 11px; }
+            Label { text: "能力: " + root.app.capability; color: Theme.tx3; font-size: 10.5px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 5px;
+            LinkButton { text: "权限"; btn-width: 58px; clicked => { root.permissions(root.index); } }
+            LinkButton {
+                text: root.confirming ? "确认卸载?" : "卸载";
+                btn-width: root.confirming ? 76px : 58px;
+                clicked => { root.uninstall(root.index); }
+            }
+        }
+    }
+}
+
+export component PageApplist inherits VerticalLayout {
+    callback back();
+    in-out property <[InstalledApp]> apps: [
+        { name: "文件", version: "1.2.0", size: 54, installed: "2026-11-02", capability: "读写 文档、下载", active: true, grant_docs: true, grant_net: false, grant_env: false },
+        { name: "终端", version: "0.9.3", size: 31, installed: "2026-11-02", capability: "运行进程、读写 主目录", active: true, grant_docs: true, grant_net: false, grant_env: true },
+        { name: "浏览器", version: "3.4.1", size: 186, installed: "2026-11-19", capability: "网络、读取 下载", active: true, grant_docs: false, grant_net: true, grant_env: false },
+        { name: "文本编辑", version: "0.8.0", size: 22, installed: "2026-11-10", capability: "读写 文档", active: true, grant_docs: true, grant_net: false, grant_env: false }
+    ];
+    in-out property <[int]> order: [0, 1, 2, 3];
+    in-out property <string> query;
+    in-out property <int> sort-mode: 0;
+    in-out property <int> selected-app: -1;
+    in-out property <[bool]> grants: [true, true, false];
+    property <int> removed-count;
+    property <int> removed-size;
+    property <int> pending-uninstall: -1;
+    property <string> status;
+    spacing: 8px;
+    alignment: start;
+
+    PageHeader { back => { root.back(); } }
+
+    HorizontalLayout {
+        spacing: 8px;
+        TextField {
+            text <=> root.query;
+            placeholder: "搜索应用…";
+            horizontal-stretch: 1;
+        }
+        MiniSelect {
+            options: ["按名称", "按大小", "按日期"];
+            current <=> root.sort-mode;
+            box-width: 100px;
+            changed(mode) => {
+                if mode == 0 { root.order = [0, 1, 2, 3]; }
+                if mode == 1 { root.order = [2, 0, 1, 3]; }
+                if mode == 2 { root.order = [2, 3, 1, 0]; }
+                root.status = "已切换排序方式";
+            }
+        }
+    }
+
+    Section {
+        title: (root.apps.length - root.removed-count) + " 个应用 · 共 " + (293 - root.removed-size) + " MB";
+        content-padding-top: 2px;
+        for index in root.order: AppListRow {
+            app: root.apps[index];
+            index: index;
+            visible: root.apps[index].active && (root.query == "" || root.apps[index].name == root.query || root.apps[index].capability == root.query);
+            confirming: root.pending-uninstall == index;
+            permissions(index) => {
+                root.selected-app = index;
+                root.pending-uninstall = -1;
+                root.grants[0] = root.apps[index].grant_docs;
+                root.grants[1] = root.apps[index].grant_net;
+                root.grants[2] = root.apps[index].grant_env;
+                root.status = "正在管理「" + root.apps[index].name + "」权限";
+            }
+            uninstall(index) => {
+                if root.pending-uninstall != index {
+                    root.pending-uninstall = index;
+                    root.status = "再次点击确认卸载「" + root.apps[index].name + "」";
+                } else {
+                    root.apps[index].active = false;
+                    root.removed-count = root.removed-count + 1;
+                    root.removed-size = root.removed-size + root.apps[index].size;
+                    root.pending-uninstall = -1;
+                    if root.selected-app == index { root.selected-app = -1; }
+                    root.status = "「" + root.apps[index].name + "」已卸载";
+                }
+            }
+        }
+        if root.status != "": Label { text: root.status; color: Theme.hi; font-size: 11.5px; height: 24px; vertical-alignment: center; }
+    }
+
+    if root.selected-app >= 0 && root.selected-app < root.apps.length: Section {
+        title: root.apps[root.selected-app].name + " · 应用权限";
+        OptionRow {
+            title: "读写文档"; detail: "访问授予的文档目录";
+            Toggle { checked: root.grants[0]; clicked => { root.grants[0] = !root.grants[0]; root.save-grants(); root.status = "文档权限已更新"; } }
+        }
+        OptionRow {
+            title: "访问网络"; detail: "仅通过防火墙允许的端口";
+            Toggle { checked: root.grants[1]; clicked => { root.grants[1] = !root.grants[1]; root.save-grants(); root.status = "网络权限已更新"; } }
+        }
+        OptionRow {
+            title: "读取环境变量"; detail: "只返回明确授权的变量";
+            Toggle { checked: root.grants[2]; clicked => { root.grants[2] = !root.grants[2]; root.save-grants(); root.status = "环境读取权限已更新"; } }
+        }
+        OptionRow {
+            title: "权限配置"; detail: "更改立即作用于新启动的应用进程"; last: true;
+            LinkButton { text: "完成"; btn-width: 58px; clicked => { root.selected-app = -1; root.status = "权限配置已保存"; } }
+        }
+    }
+
+    function save-grants() {
+        if root.selected-app >= 0 && root.selected-app < root.apps.length {
+            root.apps[root.selected-app].grant_docs = root.grants[0];
+            root.apps[root.selected-app].grant_net = root.grants[1];
+            root.apps[root.selected-app].grant_env = root.grants[2];
+        }
+    }
+}

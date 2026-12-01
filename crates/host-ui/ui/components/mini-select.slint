@@ -1,0 +1,122 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 小型下拉:点击展开候选列表,选中后收起并更新当前值。
+// 候选面板用 PopupWindow 渲染——它悬浮在整个窗口最上层,不受父级布局裁剪,
+// 也不会被同级的其他控件(如下一行的 Toggle)盖住或透叠。点击面板外部会自动关闭。
+// 不传 options 时退化为纯展示(当前文本居中显示,不可点开),兼容旧用法。
+export component MiniSelect inherits Rectangle {
+    in property <[string]> options: [];
+    in-out property <int> current: 0;
+    in property <length> box-width: 150px;
+    // 兼容旧用法:直接传固定文本,此时忽略 options/current
+    in property <string> text: "";
+
+    callback changed(int);
+
+    width: root.box-width;
+    height: 30px;
+
+    property <bool> has-options: root.options.length > 0;
+    property <string> display-text: root.has-options
+        ? (root.current >= 0 && root.current < root.options.length ? root.options[root.current] : "")
+        : root.text;
+
+    // 平时是普通灰色描边,悬停时才变成青色高亮——不要一直常驻高亮。
+    border-radius: 8px;
+    background: Theme.bg2;
+    border-width: 1px;
+    border-color: btn.has-hover ? Theme.hi : Theme.line;
+
+    btn := TouchArea {
+        width: 100%; height: 100%;
+        enabled: root.has-options;
+        clicked => { popup.show(); }
+    }
+
+    Label { text: root.display-text; x: 12px; width: parent.width - 32px; color: Theme.tx; font-size: 12.5px; vertical-alignment: center; }
+
+    if root.has-options: Path {
+        x: parent.width - 22px;
+        y: (parent.height - 6px) / 2;
+        width: 10px; height: 6px;
+        viewbox-width: 10; viewbox-height: 6;
+        stroke: Theme.tx3;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        MoveTo { x: 1; y: 1; }
+        LineTo { x: 5; y: 5; }
+        LineTo { x: 9; y: 1; }
+    }
+
+    popup := PopupWindow {
+        // 弹层和输入框之间留 6px 间距,宽度与输入框完全一致,不再超宽
+        x: 0px;
+        y: root.height + 6px;
+        width: root.box-width;
+
+        Rectangle {
+            width: 100%;
+            // list 自身的 padding-top/padding-bottom 已经包含在 preferred-height 里,
+            // 这里不再额外加高度,否则多出来的空间会被挤到某一侧,导致顶部/底部留白不对称。
+            height: list.preferred-height;
+            border-radius: 8px;
+            background: Theme.bg2;
+            border-width: 1px;
+            border-color: Theme.line;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000066;
+            clip: true;
+
+            list := VerticalLayout {
+                padding-top: 5px;
+                padding-bottom: 5px;
+                padding-left: 4px;
+                padding-right: 4px;
+                // 选项之间不用 spacing:布局会把它算进 preferred-height,
+                // 实际底部留白比顶部多出一个 spacing。改为每项自带 2px 上下余量,上下严格对称。
+                spacing: 0px;
+                alignment: start;
+                for opt[i] in root.options: TouchArea {
+                    height: 32px;
+                    clicked => {
+                        root.current = i;
+                        root.changed(i);
+                    }
+                    Rectangle {
+                        y: 1px;
+                        height: parent.height - 2px;
+                        border-radius: 6px;
+                        // 候选项之间靠间隙区分,不再用分隔线;悬停/选中时有淡淡的底色
+                        background: (i == root.current) ? Theme.hi-soft : (parent.has-hover ? Theme.bg3 : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 10px; padding-right: 10px;
+                            Label {
+                                text: opt;
+                                color: (i == root.current) ? Theme.hi : Theme.tx;
+                                font-size: 12.5px;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            // 选中项右侧显示勾选标记
+                            if i == root.current: Path {
+                                width: 13px; height: 10px;
+                                viewbox-width: 13; viewbox-height: 10;
+                                stroke: Theme.hi;
+                                stroke-width: 1.8px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                                y: (parent.height - 10px) / 2;
+                                MoveTo { x: 1; y: 5; }
+                                LineTo { x: 5; y: 9; }
+                                LineTo { x: 12; y: 1; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,84 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Theme } from "../../theme/theme.slint";
+
+// 已安装应用一行:名称 + 版本 + 默认打开类型。
+component AppRow inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <bool> last: false;
+    height: 50px;
+    if !root.last: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 30px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 30px; height: 30px;
+                border-radius: 8px;
+                background: Theme.hi-soft;
+                Label { text: "A"; color: Theme.hi; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.name; color: Theme.tx; font-size: 13px; }
+            Label { text: root.detail; color: Theme.tx3; font-size: 11.5px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            @children
+        }
+    }
+}
+
+// 应用与默认项:已安装应用 + 默认应用选择 + 启动行为。状态由 SettingsApp 持有。
+export component PageApps inherits VerticalLayout {
+    in-out property <int> default-browser: 0;
+    in-out property <int> default-editor: 0;
+    in-out property <int> default-image: 0;
+    in-out property <int> default-music: 0;
+    in-out property <bool> restore-windows: true;
+    in-out property <bool> auto-update-apps: true;
+    in-out property <bool> app-store-only: false;
+    callback open-store();
+    callback goto-applist();
+
+    spacing: 8px;
+    alignment: start;
+
+    Label { text: "应用与默认项"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+
+    Section {
+        title: "默认应用";
+        OptionRow { title: "网页浏览器"; MiniSelect { options: ["Aurora 浏览器", "文本编辑"]; current <=> root.default-browser; box-width: 150px; } }
+        OptionRow { title: "文本文件"; MiniSelect { options: ["文本编辑", "终端"]; current <=> root.default-editor; box-width: 150px; } }
+        OptionRow { title: "图片"; MiniSelect { options: ["图片", "浏览器"]; current <=> root.default-image; box-width: 150px; } }
+        OptionRow { title: "音乐"; last: true; MiniSelect { options: ["音乐", "浏览器"]; current <=> root.default-music; box-width: 150px; } }
+    }
+
+    Section {
+        title: "已安装应用";
+        AppRow { name: "文件"; detail: "0.9.3 · 系统应用"; LinkButton { text: "默认项"; clicked => { root.goto-applist(); } } }
+        AppRow { name: "终端"; detail: "0.9.3 · 系统应用"; LinkButton { text: "默认项"; clicked => { root.goto-applist(); } } }
+        AppRow { name: "浏览器"; detail: "0.9.3 · 系统应用"; LinkButton { text: "默认项"; clicked => { root.goto-applist(); } } }
+        AppRow { name: "文本编辑"; detail: "0.9.3 · 系统应用"; LinkButton { text: "默认项"; clicked => { root.goto-applist(); } } }
+        AppRow { name: "音乐"; detail: "0.9.3 · 系统应用"; last: true; LinkButton { text: "默认项"; clicked => { root.goto-applist(); } } }
+    }
+
+    Section {
+        title: "启动与更新";
+        OptionRow { title: "登录后恢复上次打开的窗口"; Toggle { checked <=> root.restore-windows; } }
+        OptionRow { title: "自动更新应用"; detail: "在后台安装应用更新"; Toggle { checked <=> root.auto-update-apps; } }
+        OptionRow { title: "仅允许来自软件中心的应用"; last: true; Toggle { checked <=> root.app-store-only; } }
+    }
+
+    LinkButton { text: "打开软件中心"; btn-width: 110px; clicked => { root.open-store(); } }
+}

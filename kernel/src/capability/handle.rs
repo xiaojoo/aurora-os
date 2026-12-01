@@ -226,6 +226,10 @@ pub enum ObjRef {
         node: Option<VfsNode>,
     },
     Vmo { slot: u8 },
+    #[cfg(feature = "s2-initrd")]
+    InitrdFile { data: &'static [u8], position: u32, share: Option<u8> },
+    #[cfg(feature = "s2-initrd")]
+    InitrdDir { offset: u32, index: u32, share: Option<u8> },
     // ---- P5c-1（ADR-075 决策 4）：四种新 kind。本体各自住在 proc.rs / mm 的 AS 表 / sched 的任务表，
     // 表里只存**带世代号的引用**：`gen`（Thread 用 `id`）对不上就当"这个对象不是当初那个"。
     // 为什么必须有世代号：槽号是**复用的**，只比槽号会让新 Job/Proc/AS 继承旧句柄
@@ -300,6 +304,10 @@ enum CellCur {
     Fat(FileCursor),
     #[cfg(feature = "fs-open")]
     Vfs(ReadCursor),
+    #[cfg(feature = "s2-initrd")]
+    InitrdFile { data: &'static [u8], position: u32 },
+    #[cfg(feature = "s2-initrd")]
+    InitrdDir { offset: u32, index: u32 },
 }
 
 #[cfg(feature = "fs-open")]
@@ -610,6 +618,11 @@ fn release_obj_ref(t: &mut Table, obj: ObjRef) -> Option<VfsNode> {
             } else {
                 node
             }
+        }
+        #[cfg(feature = "s2-initrd")]
+        ObjRef::InitrdFile { share, .. } | ObjRef::InitrdDir { share, .. } => {
+            if let Some(i) = share { let _ = cell_release(t, i); }
+            None
         }
         _ => None,
     }
@@ -1271,6 +1284,18 @@ pub fn grant_vfs_dir_node(
     insert(g.get(), owner, rights, ObjRef::VfsDir { port, part, stat, state, share: None, node: Some(node) })
 }
 
+#[cfg(feature = "s2-initrd")]
+pub fn grant_initrd_file(owner: (usize, u32), data: &'static [u8], rights: u32) -> Result<Handle, HErr> {
+    let mut g = TABLE.lock();
+    insert(g.get(), owner, rights, ObjRef::InitrdFile { data, position: 0, share: None })
+}
+
+#[cfg(feature = "s2-initrd")]
+pub fn grant_initrd_dir(owner: (usize, u32), offset: u32, rights: u32) -> Result<Handle, HErr> {
+    let mut g = TABLE.lock();
+    insert(g.get(), owner, rights, ObjRef::InitrdDir { offset, index: 0, share: None })
+}
+
 #[cfg(feature = "fs-open")]
 pub(crate) fn vfs_node_of(h: Handle, owner: (usize, u32)) -> Option<VfsNode> {
     let mut g = TABLE.lock();
@@ -1303,6 +1328,36 @@ fn read_on_disk<T>(
 /// 中途盘失败或世代变了都不提交游标（ADR-108 §7）。
 #[cfg(feature = "fs-open")]
 pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
+    #[cfg(feature = "s2-initrd")]
+    {
+        let mut g = TABLE.lock();
+        let t = g.get();
+        let slot = check(t, h, owner, RIGHT_READ)?;
+        let e_gen = t.slots[slot].gen;
+        let bad = match t.slots[slot].obj {
+            Some(ObjRef::InitrdFile { data, position, share }) => {
+                if newpos > data.len() as u32 {
+                    t.c.denied += 1;
+                    return Err(HErr::Vfs(crate::filesystem::vfs_ro::VfsError::BadOffset));
+                }
+                if let Some(i) = share {
+                    match t.cells[i as usize].cur.as_mut() {
+                        Some(CellCur::InitrdFile { position, .. }) => *position = newpos,
+                        _ => { t.c.no_such += 1; return Err(HErr::NoSuch); }
+                    }
+                } else if let Some(ObjRef::InitrdFile { position, .. }) = t.slots[slot].obj.as_mut() {
+                    *position = newpos;
+                }
+                false
+            }
+            Some(_) => true,
+            None => { t.c.no_such += 1; return Err(HErr::NoSuch); }
+        };
+        if !bad {
+            let _ = e_gen;
+            return Ok(newpos);
+        }
+    }
     let (slot, gen, port, part, mut cursor, cell) = {
         let mut g = TABLE.lock();
         let t = g.get();
@@ -1394,6 +1449,10 @@ pub fn stat(h: Handle, owner: (usize, u32)) -> Result<VfsEntry, HErr> {
     let slot = check(t, h, owner, 0)?;
     match t.slots[slot].obj {
         Some(ObjRef::VfsFile { stat, .. }) | Some(ObjRef::VfsDir { stat, .. }) => Ok(stat),
+        #[cfg(feature = "s2-initrd")]
+        Some(ObjRef::InitrdFile { data, .. }) => Ok(VfsEntry::initrd_file(data.len() as u32)),
+        #[cfg(feature = "s2-initrd")]
+        Some(ObjRef::InitrdDir { .. }) => Ok(VfsEntry::initrd_dir()),
         Some(_) => {
             t.c.denied += 1;
             Err(HErr::Denied)
@@ -1411,7 +1470,9 @@ pub struct DirTicket {
     gen: u64,
     port: u8,
     part: Option<Partition>,
-    state: DirState,
+    state: Option<DirState>,
+    #[cfg(feature = "s2-initrd")]
+    initrd: Option<(u32, u32)>,
 }
 
 #[cfg(feature = "fs-open")]
@@ -1433,11 +1494,25 @@ pub fn begin_dir_read(h: Handle, owner: (usize, u32)) -> Result<DirTicket, HErr>
     let e = &t.slots[slot];
     match e.obj {
         Some(ObjRef::VfsDir { port, part, state, .. }) => {
-            Ok(DirTicket { slot: slot as u16, gen: e.gen, port, part, state })
+            Ok(DirTicket {
+                slot: slot as u16, gen: e.gen, port, part, state: Some(state),
+                #[cfg(feature = "s2-initrd")]
+                initrd: None,
+            })
+        }
+        #[cfg(feature = "s2-initrd")]
+        Some(ObjRef::InitrdDir { offset, index, .. }) => {
+            Ok(DirTicket {
+                slot: slot as u16, gen: e.gen, port: 0, part: None,
+                state: None,
+                initrd: Some((offset, index)),
+            })
         }
         // 目录读专门把文件对象与别的对象类型分开：readdir 落在文件上不是"越权"，
         // 是类型形状错（用户会拿它重试），必须回 ENOTDIR。
         Some(ObjRef::File { .. }) | Some(ObjRef::VfsFile { .. }) => Err(HErr::Vfs(VfsError::NotDir)),
+        #[cfg(feature = "s2-initrd")]
+        Some(ObjRef::InitrdFile { .. }) => Err(HErr::Vfs(VfsError::NotDir)),
         Some(_) => {
             t.c.denied += 1;
             Err(HErr::Denied)
@@ -1451,8 +1526,21 @@ pub fn begin_dir_read(h: Handle, owner: (usize, u32)) -> Result<DirTicket, HErr>
 
 #[cfg(feature = "fs-open")]
 pub fn next_dir_entry(ticket: &mut DirTicket) -> Result<Option<VfsEntry>, HErr> {
+    #[cfg(feature = "s2-initrd")]
+    if let Some((offset, index)) = ticket.initrd {
+        let Some(fs) = crate::filesystem::initramfs::root() else { return Err(HErr::NoSuch); };
+        let Some((name, entry)) = fs.child_at(offset, index as usize) else { return Ok(None); };
+        ticket.initrd = Some((offset, index + 1));
+        return Ok(Some(VfsEntry::initrd_child(
+            name,
+            entry.kind == crate::filesystem::initramfs::EntryKind::Dir,
+            entry.size,
+        )));
+    }
     let disk = AhciDisk { port: ticket.port };
-    read_on_disk(&disk, ticket.part, |b| ticket.state.advance(b).map_err(vfs_to_herr))
+    read_on_disk(&disk, ticket.part, |b| {
+        ticket.state.as_mut().ok_or(HErr::NoSuch)?.advance(b).map_err(vfs_to_herr)
+    })
 }
 
 #[cfg(feature = "fs-open")]
@@ -1466,7 +1554,12 @@ pub fn commit_dir_read(ticket: DirTicket) -> Result<(), HErr> {
     }
     match e.obj.as_mut() {
         Some(ObjRef::VfsDir { state, .. }) => {
-            *state = ticket.state;
+            *state = ticket.state.ok_or(HErr::NoSuch)?;
+            Ok(())
+        }
+        #[cfg(feature = "s2-initrd")]
+        Some(ObjRef::InitrdDir { index, .. }) => {
+            *index = ticket.initrd.map(|(_, i)| i).unwrap_or(*index);
             Ok(())
         }
         _ => {
@@ -1932,6 +2025,8 @@ enum ReadTicketKind {
     Fat(FileCursor),
     #[cfg(feature = "fs-open")]
     Vfs(ReadCursor, u64),
+    #[cfg(feature = "s2-initrd")]
+    InitrdFile(&'static [u8], u32),
 }
 
 pub struct ReadTicket {
@@ -1959,6 +2054,8 @@ impl ReadTicket {
             ReadTicketKind::Fat(c) => c.position(),
             #[cfg(feature = "fs-open")]
             ReadTicketKind::Vfs(c, _) => c.position(),
+            #[cfg(feature = "s2-initrd")]
+            ReadTicketKind::InitrdFile(_, p) => p,
         }
     }
 
@@ -1967,6 +2064,8 @@ impl ReadTicket {
             ReadTicketKind::Fat(c) => c.stat().size,
             #[cfg(feature = "fs-open")]
             ReadTicketKind::Vfs(c, _) => c.size(),
+            #[cfg(feature = "s2-initrd")]
+            ReadTicketKind::InitrdFile(data, _) => data.len() as u32,
         }
     }
 
@@ -1980,6 +2079,14 @@ impl ReadTicket {
                 let n = c.read_cached(disk, vol, dst).map_err(vfs_to_herr)?;
                 #[cfg(feature = "fault-vfs-ops-bypass")]
                 let n = vfs_ro::read_disk_cached(disk, vol, c, dst).map_err(vfs_to_herr)?;
+                Ok(n)
+            }
+            #[cfg(feature = "s2-initrd")]
+            ReadTicketKind::InitrdFile(data, ref mut pos) => {
+                let n = dst.len().min(data.len().saturating_sub(*pos as usize));
+                let start = *pos as usize;
+                dst[..n].copy_from_slice(&data[start..start + n]);
+                *pos += n as u32;
                 Ok(n)
             }
         }
@@ -2037,6 +2144,25 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
                 kind: ReadTicketKind::Vfs(cur, vol),
             })
         }
+        #[cfg(feature = "s2-initrd")]
+        Some(ObjRef::InitrdFile { data, position, share }) => {
+            let (cur, cell) = match share {
+                None => ((data, position), None),
+                Some(i) => match t.cells[i as usize] {
+                    Cell { used: true, gen, cur: Some(CellCur::InitrdFile { data, position }), .. } =>
+                        ((data, position), Some((i, gen))),
+                    _ => Err(HErr::NoSuch)?,
+                },
+            };
+            Ok(ReadTicket {
+                slot: slot as u16,
+                gen: e_gen,
+                port: 0,
+                part: None,
+                cell,
+                kind: ReadTicketKind::InitrdFile(cur.0, cur.1),
+            })
+        }
         // 目录句柄有对象、有 READ 权，但"读一个目录的字节"这件事在 VFS 层就不成立：
         // ADR-108 决策 3 要的是 `-11 EISDIR`，不是类型不符的 `-4`。（ring3 探针实测抓到过 -4。）
         #[cfg(feature = "fs-open")]
@@ -2077,6 +2203,11 @@ pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
                 *x = k;
                 true
             }
+            #[cfg(feature = "s2-initrd")]
+            (Some(CellCur::InitrdFile { position, .. }), ReadTicketKind::InitrdFile(_, p)) => {
+                *position = p;
+                true
+            }
             _ => false,
         }
     } else {
@@ -2093,6 +2224,11 @@ pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
             #[cfg(feature = "fs-open")]
             (Some(ObjRef::VfsFile { cursor: old, .. }), ReadTicketKind::Vfs(c, _)) => {
                 *old = c;
+                true
+            }
+            #[cfg(feature = "s2-initrd")]
+            (Some(ObjRef::InitrdFile { position, .. }), ReadTicketKind::InitrdFile(_, p)) => {
+                *position = p;
                 true
             }
             _ => false,

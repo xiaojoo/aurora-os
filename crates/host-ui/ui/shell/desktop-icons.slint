@@ -1,0 +1,296 @@
+import { DesktopIcon } from "../components/desktop-icon.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 桌面图标层:覆盖整个工作区。
+//  - 单击/Ctrl/Shift 多选、方向键、Enter 打开
+//  - 拖动(选中多个时整体移动),松开后吸附到 78×92 网格
+//  - 空白处拖动 = 框选;空白处/图标右键 = 上报菜单请求,由父级弹出
+//  - "整理图标" = 回到列优先自动排布
+export component DesktopIcons inherits Rectangle {
+    callback open-files-at(string);
+    callback open-terminal();
+    callback open-editor();
+    callback open-trash();
+    callback escape-pressed();
+    callback toggle-launcher-key();
+    // 拖放结束:把被拖图标的落点交给 Rust 去吸附、避让重叠。
+    // 参数:选中掩码(bit i = 第 i 个图标被选中)、12 个坐标 [x0,y0,x1,y1,...]
+    callback drop-icons(int, [length]);
+    callback arrange-requested();
+    // Rust 回写的整理/吸附结果:12 项 [x0,y0,x1,y1,...]。长度为 12 时才生效。
+    in property <[length]> layout: [];
+    callback area-changed(length, length);
+    // 右键请求:kind 0 = 空白处,1 = 图标(index);坐标为桌面层坐标
+    callback context-menu(int, int, length, length);
+
+    in-out property <int> selected: -1;
+    in property <length> area-height: 650px;
+    property <bool> sel0: false;
+    property <bool> sel1: false;
+    property <bool> sel2: false;
+    property <bool> sel3: false;
+    property <bool> sel4: false;
+    property <bool> sel5: false;
+
+    // 网格单元(设计稿 78×92)与边距
+    property <length> cell-w: 78px;
+    property <length> cell-h: 92px;
+    property <length> pad-x: 18px;
+    property <length> pad-y: 16px;
+
+    // 框选状态
+    property <bool> boxing: false;
+    property <length> box-x0: 0px;
+    property <length> box-y0: 0px;
+    property <length> box-x1: 0px;
+    property <length> box-y1: 0px;
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+
+    property <length> x0: 18px;
+    property <length> y0: 16px;
+    property <length> x1: 18px;
+    property <length> y1: 114px;
+    property <length> x2: 18px;
+    property <length> y2: 212px;
+    property <length> x3: 18px;
+    property <length> y3: 310px;
+    property <length> x4: 18px;
+    property <length> y4: 408px;
+    property <length> x5: 18px;
+    property <length> y5: 506px;
+
+    function clear-selection() {
+        root.sel0 = false;
+        root.sel1 = false;
+        root.sel2 = false;
+        root.sel3 = false;
+        root.sel4 = false;
+        root.sel5 = false;
+    }
+
+    function set-one(index: int, value: bool) {
+        if index == 0 { root.sel0 = value; }
+        if index == 1 { root.sel1 = value; }
+        if index == 2 { root.sel2 = value; }
+        if index == 3 { root.sel3 = value; }
+        if index == 4 { root.sel4 = value; }
+        if index == 5 { root.sel5 = value; }
+    }
+
+    function is-selected(index: int) -> bool {
+        if index == 0 { return root.sel0; }
+        if index == 1 { return root.sel1; }
+        if index == 2 { return root.sel2; }
+        if index == 3 { return root.sel3; }
+        if index == 4 { return root.sel4; }
+        return root.sel5;
+    }
+
+    function select(index: int, ctrl: bool, shift: bool) {
+        if shift && root.selected >= 0 {
+            if !ctrl { root.clear-selection(); }
+            if Math.min(root.selected, index) <= 0 && Math.max(root.selected, index) >= 0 { root.sel0 = true; }
+            if Math.min(root.selected, index) <= 1 && Math.max(root.selected, index) >= 1 { root.sel1 = true; }
+            if Math.min(root.selected, index) <= 2 && Math.max(root.selected, index) >= 2 { root.sel2 = true; }
+            if Math.min(root.selected, index) <= 3 && Math.max(root.selected, index) >= 3 { root.sel3 = true; }
+            if Math.min(root.selected, index) <= 4 && Math.max(root.selected, index) >= 4 { root.sel4 = true; }
+            if Math.min(root.selected, index) <= 5 && Math.max(root.selected, index) >= 5 { root.sel5 = true; }
+        } else if ctrl {
+            root.set-one(index, !root.is-selected(index));
+        } else {
+            root.clear-selection();
+            root.set-one(index, true);
+        }
+        root.selected = index;
+    }
+
+    // 拖动前若该图标未被选中,先单选它(与 Windows 一致)
+    function begin-drag(index: int) {
+        if !root.is-selected(index) {
+            root.clear-selection();
+            root.set-one(index, true);
+            root.selected = index;
+        }
+    }
+
+    public function activate-index(index: int) {
+        if index == 0 { root.open-files-at("/"); }
+        if index == 1 { root.open-files-at("/home/aurora/Documents"); }
+        if index == 2 { root.open-terminal(); }
+        if index == 3 { root.open-trash(); }
+        if index == 4 { root.open-files-at("/home/aurora/Desktop/项目资料"); }
+        if index == 5 { root.open-editor(); }
+    }
+
+    function nudge(index: int, dx: length, dy: length) {
+        if index == 0 {
+            root.x0 = Math.clamp(root.x0 + dx, 0px, root.width - 78px);
+            root.y0 = Math.clamp(root.y0 + dy, 0px, root.area-height - 92px);
+        }
+        if index == 1 {
+            root.x1 = Math.clamp(root.x1 + dx, 0px, root.width - 78px);
+            root.y1 = Math.clamp(root.y1 + dy, 0px, root.area-height - 92px);
+        }
+        if index == 2 {
+            root.x2 = Math.clamp(root.x2 + dx, 0px, root.width - 78px);
+            root.y2 = Math.clamp(root.y2 + dy, 0px, root.area-height - 92px);
+        }
+        if index == 3 {
+            root.x3 = Math.clamp(root.x3 + dx, 0px, root.width - 78px);
+            root.y3 = Math.clamp(root.y3 + dy, 0px, root.area-height - 92px);
+        }
+        if index == 4 {
+            root.x4 = Math.clamp(root.x4 + dx, 0px, root.width - 78px);
+            root.y4 = Math.clamp(root.y4 + dy, 0px, root.area-height - 92px);
+        }
+        if index == 5 {
+            root.x5 = Math.clamp(root.x5 + dx, 0px, root.width - 78px);
+            root.y5 = Math.clamp(root.y5 + dy, 0px, root.area-height - 92px);
+        }
+    }
+
+    // 选中的图标一起移动
+    function move-icon(index: int, dx: length, dy: length) {
+        root.begin-drag(index);
+        if root.sel0 { root.nudge(0, dx, dy); }
+        if root.sel1 { root.nudge(1, dx, dy); }
+        if root.sel2 { root.nudge(2, dx, dy); }
+        if root.sel3 { root.nudge(3, dx, dy); }
+        if root.sel4 { root.nudge(4, dx, dy); }
+        if root.sel5 { root.nudge(5, dx, dy); }
+    }
+
+    function snap-all() {
+        // 吸附与避让重叠都交给 Rust(src/desktop.rs):那边能写循环、能单元测试。
+        // 掩码:bit i 表示第 i 个图标被选中、正在被放下。
+        let mask = (root.sel0 ? 1 : 0) + (root.sel1 ? 2 : 0) + (root.sel2 ? 4 : 0)
+            + (root.sel3 ? 8 : 0) + (root.sel4 ? 16 : 0) + (root.sel5 ? 32 : 0);
+        root.drop-icons(mask, [
+            root.x0, root.y0, root.x1, root.y1, root.x2, root.y2,
+            root.x3, root.y3, root.x4, root.y4, root.x5, root.y5,
+        ]);
+    }
+
+    // 列优先自动排布:一列放满(受 area-height 限制)再换下一列。
+    // rows = 每列可容纳的图标数(整数),i 号图标 -> 列 i/rows、行 i%rows。
+    public function arrange() {
+        root.arrange-requested();
+        root.selected = -1;
+    }
+
+    // 框选命中:矩形与图标 76×80 相交即选中
+    function box-select(ctrl: bool) {
+        let l = Math.min(root.box-x0, root.box-x1);
+        let r = Math.max(root.box-x0, root.box-x1);
+        let t = Math.min(root.box-y0, root.box-y1);
+        let b = Math.max(root.box-y0, root.box-y1);
+        if !ctrl { root.clear-selection(); }
+        if root.x0 < r && root.x0 + 78px > l && root.y0 < b && root.y0 + 92px > t { root.sel0 = true; root.selected = 0; }
+        if root.x1 < r && root.x1 + 78px > l && root.y1 < b && root.y1 + 92px > t { root.sel1 = true; root.selected = 1; }
+        if root.x2 < r && root.x2 + 78px > l && root.y2 < b && root.y2 + 92px > t { root.sel2 = true; root.selected = 2; }
+        if root.x3 < r && root.x3 + 78px > l && root.y3 < b && root.y3 + 92px > t { root.sel3 = true; root.selected = 3; }
+        if root.x4 < r && root.x4 + 78px > l && root.y4 < b && root.y4 + 92px > t { root.sel4 = true; root.selected = 4; }
+        if root.x5 < r && root.x5 + 78px > l && root.y5 < b && root.y5 + 92px > t { root.sel5 = true; root.selected = 5; }
+    }
+
+    changed selected => { if root.selected == -1 { root.clear-selection(); } }
+
+    // Rust 算好的布局(吸附、避让、整理)回写到各图标的位置
+    changed layout => {
+        if root.layout.length == 12 {
+            root.x0 = root.layout[0]; root.y0 = root.layout[1];
+            root.x1 = root.layout[2]; root.y1 = root.layout[3];
+            root.x2 = root.layout[4]; root.y2 = root.layout[5];
+            root.x3 = root.layout[6]; root.y3 = root.layout[7];
+            root.x4 = root.layout[8]; root.y4 = root.layout[9];
+            root.x5 = root.layout[10]; root.y5 = root.layout[11];
+        }
+    }
+    // 工作区尺寸变化时通知 Rust 重新计算每列行数
+    changed width => { root.area-changed(root.width, root.area-height); }
+    changed area-height => { root.area-changed(root.width, root.area-height); }
+
+    // 底层:空白处的框选与右键。声明在图标之前,图标会盖在它上面优先响应。
+    bg := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(e) => {
+            if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                root.context-menu(0, -1, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                root.boxing = true;
+                root.box-x0 = self.mouse-x;
+                root.box-y0 = self.mouse-y;
+                root.box-x1 = self.mouse-x;
+                root.box-y1 = self.mouse-y;
+            } else if e.kind == PointerEventKind.move && root.boxing {
+                root.box-x1 = self.mouse-x;
+                root.box-y1 = self.mouse-y;
+                root.box-select(e.modifiers.control);
+            } else if e.kind == PointerEventKind.up && root.boxing {
+                root.boxing = false;
+                // 没有拖出区域 = 普通点击空白,取消选择
+                if Math.abs(root.box-x1 - root.box-x0) < 4px && Math.abs(root.box-y1 - root.box-y0) < 4px {
+                    root.selected = -1;
+                    root.escape-pressed();
+                }
+            }
+        }
+    }
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: true;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escape-pressed();
+                return accept;
+            }
+            if event.text == " " && event.modifiers.alt {
+                root.toggle-launcher-key();
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                root.select(root.selected < 0 ? 0 : Math.max(0, root.selected - 1), event.modifiers.control, event.modifiers.shift);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.select(root.selected < 0 ? 0 : Math.min(5, root.selected + 1), event.modifiers.control, event.modifiers.shift);
+                return accept;
+            }
+            if event.text == Key.Return && root.selected >= 0 {
+                root.activate-index(root.selected);
+                return accept;
+            }
+            if event.text == " " {
+                root.select(root.selected < 0 ? 0 : root.selected, event.modifiers.control, event.modifiers.shift);
+                return accept;
+            }
+            return reject;
+        }
+
+        DesktopIcon { x: root.x0; y: root.y0; icon-source: @image-url("../assets/monitor.svg"); label: "此电脑"; selected: root.sel0; selected-now(ctrl, shift) => { root.select(0, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(0, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(0); root.context-menu(1, 0, root.x0 + mx, root.y0 + my); } activated => { root.activate-index(0); } }
+        DesktopIcon { x: root.x1; y: root.y1; icon-source: @image-url("../assets/folder.svg"); label: "文档"; selected: root.sel1; selected-now(ctrl, shift) => { root.select(1, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(1, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(1); root.context-menu(1, 1, root.x1 + mx, root.y1 + my); } activated => { root.activate-index(1); } }
+        DesktopIcon { x: root.x2; y: root.y2; icon-source: @image-url("../assets/terminal.svg"); label: "终端"; selected: root.sel2; selected-now(ctrl, shift) => { root.select(2, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(2, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(2); root.context-menu(1, 2, root.x2 + mx, root.y2 + my); } activated => { root.activate-index(2); } }
+        DesktopIcon { x: root.x3; y: root.y3; icon-source: @image-url("../assets/trash.svg"); label: "回收站"; selected: root.sel3; selected-now(ctrl, shift) => { root.select(3, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(3, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(3); root.context-menu(1, 3, root.x3 + mx, root.y3 + my); } activated => { root.activate-index(3); } }
+        DesktopIcon { x: root.x4; y: root.y4; icon-source: @image-url("../assets/document.svg"); label: "项目资料"; selected: root.sel4; selected-now(ctrl, shift) => { root.select(4, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(4, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(4); root.context-menu(1, 4, root.x4 + mx, root.y4 + my); } activated => { root.activate-index(4); } }
+        DesktopIcon { x: root.x5; y: root.y5; icon-source: @image-url("../assets/edit.svg"); label: "待办.txt"; selected: root.sel5; selected-now(ctrl, shift) => { root.select(5, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(5, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(5); root.context-menu(1, 5, root.x5 + mx, root.y5 + my); } activated => { root.activate-index(5); } }
+    }
+
+    // 框选矩形(最上层,不拦截事件)
+    if root.boxing: Rectangle {
+        x: Math.min(root.box-x0, root.box-x1);
+        y: Math.min(root.box-y0, root.box-y1);
+        width: Math.abs(root.box-x1 - root.box-x0);
+        height: Math.abs(root.box-y1 - root.box-y0);
+        background: Theme.hi-soft;
+        border-width: 1px;
+        border-color: Theme.hi;
+        border-radius: 2px;
+    }
+}

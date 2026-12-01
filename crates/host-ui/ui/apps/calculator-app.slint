@@ -1,0 +1,121 @@
+import { Label } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 注意:组件不能叫 Key,会遮蔽 Slint 内置的 Key.Return / Key.Escape 枚举。
+component CalcKey inherits TouchArea {
+    in property <string> text;
+    in property <bool> op: false;
+    in property <bool> eq: false;
+    in property <bool> active: false;   // 待执行的运算符高亮
+    accessible-role: button;
+    accessible-label: root.text;
+
+    Rectangle {
+        border-radius: 12px;
+        background: root.eq ? (root.has-hover ? Theme.hi-d : Theme.hi)
+            : (root.active ? Theme.hi : (root.op ? Theme.hi-soft : (root.has-hover ? Theme.bg2 : Theme.bg3)));
+        Label {
+            text: root.text;
+            color: root.eq ? Theme.on-hi : (root.active ? Theme.on-hi : (root.op ? Theme.hi : Theme.tx));
+            font-size: 17px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// 计算器外壳:全部状态由 Rust 的 Calculator 持有,这里只负责显示与转发按键。
+export component CalculatorApp inherits WindowFrame {
+    in property <string> display: "0";
+    in property <string> history: "";
+    in property <bool> error: false;
+    in property <int> active-op: 0;          // 1 加 2 减 3 乘 4 除
+    in property <bool> all-clear: true;      // true 显示 AC,否则 C
+    // 0-9 数字 / 10 小数点 / 11 加 12 减 13 乘 14 除 / 15 等于 / 16 退格 / 17 正负 / 18 百分号 / 19 清除
+    callback key-press(int);
+
+    title: "计算器";
+    win-width: 300px;
+    win-height: 430px;
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == "0" { root.key-press(0); return accept; }
+            if event.text == "1" { root.key-press(1); return accept; }
+            if event.text == "2" { root.key-press(2); return accept; }
+            if event.text == "3" { root.key-press(3); return accept; }
+            if event.text == "4" { root.key-press(4); return accept; }
+            if event.text == "5" { root.key-press(5); return accept; }
+            if event.text == "6" { root.key-press(6); return accept; }
+            if event.text == "7" { root.key-press(7); return accept; }
+            if event.text == "8" { root.key-press(8); return accept; }
+            if event.text == "9" { root.key-press(9); return accept; }
+            if event.text == "." { root.key-press(10); return accept; }
+            if event.text == "+" { root.key-press(11); return accept; }
+            if event.text == "-" { root.key-press(12); return accept; }
+            if event.text == "*" { root.key-press(13); return accept; }
+            if event.text == "/" { root.key-press(14); return accept; }
+            if event.text == "=" || event.text == Key.Return { root.key-press(15); return accept; }
+            if event.text == Key.Backspace { root.key-press(16); return accept; }
+            if event.text == "%" { root.key-press(18); return accept; }
+            if event.text == Key.Escape { root.key-press(19); return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            VerticalLayout {
+                height: 86px;
+                alignment: end;
+                spacing: 2px;
+                Label { text: root.history; color: Theme.tx3; font-size: 12px; font-family: Theme.mono; horizontal-alignment: right; height: 16px; }
+                Label {
+                    text: root.display;
+                    color: root.error ? Theme.warn : Theme.tx;
+                    font-size: 34px;
+                    font-family: Theme.mono;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+            }
+
+            GridLayout {
+                spacing: 8px;
+                Row {
+                    CalcKey { text: root.all-clear ? "AC" : "C"; clicked => { root.key-press(19); } }
+                    CalcKey { text: "±"; clicked => { root.key-press(17); } }
+                    CalcKey { text: "%"; clicked => { root.key-press(18); } }
+                    CalcKey { text: "÷"; op: true; active: root.active-op == 4; clicked => { root.key-press(14); } }
+                }
+                Row {
+                    CalcKey { text: "7"; clicked => { root.key-press(7); } }
+                    CalcKey { text: "8"; clicked => { root.key-press(8); } }
+                    CalcKey { text: "9"; clicked => { root.key-press(9); } }
+                    CalcKey { text: "×"; op: true; active: root.active-op == 3; clicked => { root.key-press(13); } }
+                }
+                Row {
+                    CalcKey { text: "4"; clicked => { root.key-press(4); } }
+                    CalcKey { text: "5"; clicked => { root.key-press(5); } }
+                    CalcKey { text: "6"; clicked => { root.key-press(6); } }
+                    CalcKey { text: "−"; op: true; active: root.active-op == 2; clicked => { root.key-press(12); } }
+                }
+                Row {
+                    CalcKey { text: "1"; clicked => { root.key-press(1); } }
+                    CalcKey { text: "2"; clicked => { root.key-press(2); } }
+                    CalcKey { text: "3"; clicked => { root.key-press(3); } }
+                    CalcKey { text: "+"; op: true; active: root.active-op == 1; clicked => { root.key-press(11); } }
+                }
+                Row {
+                    CalcKey { text: "0"; colspan: 2; horizontal-stretch: 1; clicked => { root.key-press(0); } }
+                    CalcKey { text: "."; clicked => { root.key-press(10); } }
+                    CalcKey { text: "="; eq: true; clicked => { root.key-press(15); } }
+                }
+            }
+        }
+    }
+
+    init => { fs.focus(); }
+}

@@ -1,0 +1,177 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { ProgressBar } from "../../components/progress-bar.slint";
+import { Theme } from "../../theme/theme.slint";
+
+struct WifiNetwork {
+    name: string,
+    security: string,
+    signal: int,
+    saved: bool,
+}
+
+component PageHeader inherits VerticalLayout {
+    callback back();
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 8px;
+        LinkButton {
+            text: "‹  返回"; btn-width: 72px;
+            clicked => { root.back(); }
+        }
+        Label { text: "网络与防火墙  /  Wi-Fi"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    }
+    Label { text: "Wi-Fi"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
+}
+
+component SignalBars inherits Rectangle {
+    in property <int> strength: 4;
+    width: 26px;
+    height: 18px;
+    HorizontalLayout {
+        spacing: 2px;
+        alignment: end;
+        Rectangle { width: 4px; height: 4px; border-radius: 1px; background: root.strength >= 1 ? Theme.hi : Theme.bg3; }
+        Rectangle { width: 4px; height: 7px; border-radius: 1px; background: root.strength >= 2 ? Theme.hi : Theme.bg3; }
+        Rectangle { width: 4px; height: 10px; border-radius: 1px; background: root.strength >= 3 ? Theme.hi : Theme.bg3; }
+        Rectangle { width: 4px; height: 13px; border-radius: 1px; background: root.strength >= 4 ? Theme.hi : Theme.bg3; }
+    }
+}
+
+component WifiRow inherits Rectangle {
+    in property <WifiNetwork> network;
+    in property <bool> connected;
+    in property <bool> connecting;
+    callback connect(string);
+    callback disconnect();
+    height: 58px;
+    if !network.saved || connected: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Label {
+                text: root.network.name;
+                color: Theme.tx; font-size: 13px; font-weight: root.connected ? 600 : 400;
+            }
+            Label {
+                text: (root.connected ? "已连接 · " : "") + root.network.security + (root.connecting ? " · 正在连接…" : "");
+                color: root.connected ? Theme.hi : Theme.tx3;
+                font-size: 11.5px;
+            }
+        }
+        SignalBars { strength: root.network.signal; }
+        if root.connected: LinkButton {
+            text: "断开"; btn-width: 62px;
+            clicked => { root.disconnect(); }
+        }
+        if !root.connected && root.connecting: Label {
+            text: "连接中…"; color: Theme.hi; font-size: 11.5px; width: 62px; horizontal-alignment: center; vertical-alignment: center;
+        }
+        if !root.connected && !root.connecting: LinkButton {
+            text: "连接"; btn-width: 62px;
+            clicked => { root.connect(root.network.name); }
+        }
+    }
+}
+
+export component PageWifi inherits VerticalLayout {
+    callback back();
+    in-out property <bool> wifi-on: true;
+    in-out property <bool> auto-join: true;
+    in-out property <bool> random-mac: true;
+    in-out property <int> known-mode: 0;
+    in-out property <string> connected-name: "Aurora-5G";
+    property <string> connecting-name;
+    property <float> connect-progress;
+    property <string> status;
+    property <[WifiNetwork]> networks: [
+        { name: "Aurora-5G", security: "WPA3", signal: 4, saved: true },
+        { name: "Office-Guest", security: "WPA2", signal: 3, saved: false },
+        { name: "CMCC-Home", security: "WPA2", signal: 3, saved: false },
+        { name: "TP-LINK_8F2A", security: "WPA2", signal: 2, saved: false },
+        { name: "Starbucks_WiFi", security: "开放网络 · 无加密", signal: 2, saved: false },
+        { name: "iPhone-Hotspot", security: "WPA3", signal: 1, saved: false }
+    ];
+    spacing: 8px;
+    alignment: start;
+
+    PageHeader { back => { root.back(); } }
+
+    Section {
+        title: "无线网卡";
+        OptionRow {
+            title: "Wi-Fi";
+            detail: root.wifi-on ? "已开启 · 找到 " + networks.length + " 个网络" : "已关闭";
+            last: true;
+            Toggle { checked <=> root.wifi-on; }
+        }
+    }
+
+    if root.wifi-on: Section {
+        title: "可用网络";
+        content-padding-top: 2px;
+        for network[i] in root.networks: WifiRow {
+            network: network;
+            connected: root.connected-name == network.name;
+            connecting: root.connecting-name == network.name;
+            connect(name) => {
+                root.connecting-name = name;
+                root.connect-progress = 0;
+                root.status = name == "Starbucks_WiFi" ? "开放网络 · 正在获取 IP 地址…" : "正在验证凭据…";
+                connect-timer.running = true;
+            }
+            disconnect => {
+                root.connected-name = "";
+                root.connecting-name = "";
+                root.status = "已断开 " + network.name;
+            }
+        }
+        if root.connecting-name != "": VerticalLayout {
+            padding-top: 8px;
+            spacing: 4px;
+            ProgressBar { value: root.connect-progress; }
+            Label { text: root.status; color: Theme.tx3; font-size: 11.5px; }
+        }
+        if root.connecting-name == "" && root.status != "": Label {
+            text: root.status; color: Theme.hi; font-size: 11.5px;
+            height: 20px;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.wifi-on: Section {
+        title: "连接偏好";
+        OptionRow { title: "自动连接已知网络"; Toggle { checked <=> root.auto-join; } }
+        OptionRow { title: "随机硬件地址"; detail: "连接时使用随机 MAC，保护隐私"; Toggle { checked <=> root.random-mac; } }
+        OptionRow {
+            title: "已保存的网络"; detail: root.known-mode == 0 ? "12 个 · 按最近使用排序" : "12 个 · 按名称排序";
+            last: true;
+            MiniSelect {
+                options: ["最近使用", "按名称"]; current <=> root.known-mode; box-width: 92px;
+                changed(_) => { root.status = root.known-mode == 0 ? "已按最近使用排序" : "已按名称排序"; }
+            }
+        }
+    }
+
+    connect-timer := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => {
+            root.connect-progress = Math.min(root.connect-progress + 0.18, 1);
+            root.status = root.connect-progress < 0.7 ? "正在协商加密…" : "正在获取 IP 地址…";
+            if root.connect-progress >= 1 {
+                self.running = false;
+                root.connected-name = root.connecting-name;
+                root.connecting-name = "";
+                root.status = "连接成功 · 已保存凭据";
+            }
+        }
+    }
+}

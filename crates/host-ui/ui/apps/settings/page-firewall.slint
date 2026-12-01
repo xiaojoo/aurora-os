@@ -1,0 +1,240 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { Segmented3 } from "../../components/segmented3.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> secure: false;
+    height: 30px;
+    border-radius: 7px;
+    background: Theme.bg2;
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.hi : Theme.line;
+    field := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        input-type: root.secure ? InputType.password : InputType.text;
+        color: Theme.tx;
+        font-family: Theme.font;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    if root.text == "": Label {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.tx3;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+}
+
+struct FirewallRule {
+    name: string,
+    direction: string,
+    protocol: string,
+    ports: string,
+    scope: string,
+    action: string,
+    enabled: bool,
+}
+
+component PageHeader inherits VerticalLayout {
+    callback back();
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 8px;
+        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
+        Label { text: "网络与防火墙  /  防火墙规则"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    }
+    Label { text: "防火墙规则"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
+}
+
+component RuleRow inherits Rectangle {
+    in property <FirewallRule> rule;
+    in property <int> index;
+    callback toggled(int);
+    height: 58px;
+    if !root.rule.enabled: Rectangle { height: parent.height; width: parent.width; background: #00000020; }
+    if root.index >= 0: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 10px;
+        Rectangle {
+            width: 46px; height: 22px;
+            y: (parent.height - 22px) / 2;
+            border-radius: 6px;
+            background: root.rule.action == "允许" ? Theme.hi-soft : #F59E0B20;
+            border-width: 1px;
+            border-color: root.rule.action == "允许" ? Theme.hi-d : Theme.warn;
+            Label {
+                text: root.rule.action;
+                color: root.rule.action == "允许" ? Theme.hi : Theme.warn;
+                font-size: 11px; horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Label { text: root.rule.name; color: root.rule.enabled ? Theme.tx : Theme.tx3; font-size: 13px; }
+            Label {
+                text: root.rule.direction + " · " + root.rule.protocol + " " + root.rule.ports + root.rule.scope;
+                color: Theme.tx3; font-size: 11px;
+            }
+        }
+        Toggle { checked: root.rule.enabled; clicked => { root.toggled(root.index); } }
+    }
+}
+
+export component PageFirewall inherits VerticalLayout {
+    callback back();
+    in-out property <bool> firewall-on: true;
+    in-out property <int> filter: 0;
+    in-out property <int> inbound-policy: 0;
+    in-out property <int> outbound-policy: 1;
+    in-out property <string> query;
+    in-out property <[FirewallRule]> rules: [
+        { name: "允许 Aurora 浏览器", direction: "出站", protocol: "TCP", ports: "80,443", scope: "", action: "允许", enabled: true },
+        { name: "允许 SSH", direction: "入站", protocol: "TCP", ports: "22", scope: " · 仅局域网", action: "允许", enabled: true },
+        { name: "允许 DNS", direction: "出站", protocol: "UDP", ports: "53", scope: "", action: "允许", enabled: true },
+        { name: "阻止 Telnet", direction: "入站", protocol: "TCP", ports: "23", scope: "", action: "阻止", enabled: true },
+        { name: "允许文件共享", direction: "入站", protocol: "TCP", ports: "445", scope: " · 仅家庭网络", action: "允许", enabled: false },
+        { name: "阻止未知应用联网", direction: "出站", protocol: "所有", ports: "", scope: " · 未授权应用", action: "阻止", enabled: true },
+        { name: "", direction: "出站", protocol: "TCP", ports: "", scope: "", action: "允许", enabled: false },
+        { name: "", direction: "出站", protocol: "TCP", ports: "", scope: "", action: "允许", enabled: false },
+        { name: "", direction: "出站", protocol: "TCP", ports: "", scope: "", action: "允许", enabled: false }
+    ];
+    property <int> rule-count: 6;
+    property <bool> form-open: false;
+    property <string> rule-name: "新的允许规则";
+    property <string> rule-port: "443";
+    property <int> rule-direction: 1;
+    property <int> rule-action: 0;
+    property <string> form-error;
+    property <string> status;
+    spacing: 8px;
+    alignment: start;
+
+    PageHeader { back => { root.back(); } }
+
+    Section {
+        title: "防火墙";
+        OptionRow {
+            title: "启用防火墙";
+            detail: root.firewall-on ? "规则正在生效 · 入站默认" + (root.inbound-policy == 0 ? "阻止" : "允许") : "所有规则已暂停";
+            last: true;
+            Toggle { checked <=> root.firewall-on; }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        TextField {
+            text <=> root.query;
+            placeholder: "搜索规则…";
+            horizontal-stretch: 1;
+        }
+        Segmented3 { t0: "全部"; t1: "入站"; t2: "出站"; current <=> root.filter; }
+        LinkButton {
+            text: root.form-open ? "收起" : "+ 新建规则";
+            btn-width: 94px;
+            clicked => { root.form-open = !root.form-open; root.form-error = ""; }
+        }
+    }
+
+    if root.form-open: Section {
+        title: "新建规则";
+        content-spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            TextField {
+                text <=> root.rule-name;
+                placeholder: "规则名称";
+                horizontal-stretch: 1;
+            }
+            MiniSelect { options: ["出站", "入站"]; current <=> root.rule-direction; box-width: 84px; }
+            MiniSelect { options: ["允许", "阻止"]; current <=> root.rule-action; box-width: 84px; }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Label { text: "TCP 端口"; color: Theme.tx2; font-size: 12px; vertical-alignment: center; }
+            TextField {
+                text <=> root.rule-port;
+                placeholder: "例如 80,443";
+                horizontal-stretch: 1;
+            }
+            LinkButton {
+                text: "添加规则"; btn-width: 86px;
+                clicked => {
+                    if root.rule-name == "" || root.rule-port == "" {
+                        root.form-error = "请填写规则名称和端口";
+                    } else if root.rule-count >= root.rules.length {
+                        root.form-error = "规则数量已达本页上限";
+                    } else {
+                        root.rules[root.rule-count] = {
+                            name: root.rule-name,
+                            direction: root.rule-direction == 0 ? "出站" : "入站",
+                            protocol: "TCP",
+                            ports: root.rule-port,
+                            scope: " · 自定义",
+                            action: root.rule-action == 0 ? "允许" : "阻止",
+                            enabled: true
+                        };
+                        root.rule-count = root.rule-count + 1;
+                        root.form-open = false;
+                        root.status = "规则已添加并生效";
+                        root.query = "";
+                        root.filter = 0;
+                    }
+                }
+            }
+        }
+        if root.form-error != "": Label { text: root.form-error; color: Theme.warn; font-size: 11.5px; }
+    }
+
+    Section {
+        title: "规则列表 · " + root.rule-count + " 条";
+        content-padding-top: 2px;
+        for rule[i] in root.rules: RuleRow {
+            rule: rule;
+            index: i;
+            visible: i < root.rule-count && root.firewall-on
+                && (root.filter == 0 || (root.filter == 1 && rule.direction == "入站") || (root.filter == 2 && rule.direction == "出站"))
+                && (root.query == "" || rule.name == root.query || rule.ports == root.query);
+            toggled(index) => {
+                root.rules[index].enabled = !root.rules[index].enabled;
+                root.status = root.rules[index].name + (root.rules[index].enabled ? " 已启用" : " 已停用");
+            }
+        }
+        if root.status != "": Label { text: root.status; color: Theme.hi; font-size: 11.5px; height: 24px; vertical-alignment: center; }
+    }
+
+    Section {
+        title: "默认策略";
+        OptionRow {
+            title: "入站连接"; detail: "未匹配规则时";
+            HorizontalLayout {
+                spacing: 6px;
+                LinkButton { text: root.inbound-policy == 0 ? "阻止 ✓" : "阻止"; btn-width: 70px; clicked => { root.inbound-policy = 0; root.status = "入站默认策略：阻止"; } }
+                LinkButton { text: root.inbound-policy == 1 ? "允许 ✓" : "允许"; btn-width: 70px; clicked => { root.inbound-policy = 1; root.status = "入站默认策略：允许"; } }
+            }
+        }
+        OptionRow {
+            title: "出站连接"; detail: "未匹配规则时"; last: true;
+            HorizontalLayout {
+                spacing: 6px;
+                LinkButton { text: root.outbound-policy == 0 ? "阻止 ✓" : "阻止"; btn-width: 70px; clicked => { root.outbound-policy = 0; root.status = "出站默认策略：阻止"; } }
+                LinkButton { text: root.outbound-policy == 1 ? "允许 ✓" : "允许"; btn-width: 70px; clicked => { root.outbound-policy = 1; root.status = "出站默认策略：允许"; } }
+            }
+        }
+    }
+}

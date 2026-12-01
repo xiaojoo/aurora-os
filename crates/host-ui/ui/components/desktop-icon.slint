@@ -1,0 +1,102 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// Windows 桌面图标:选中/悬停框紧贴图标与文字(上 4px / 下 4px / 左右 4px),
+// 1px 描边 + 半透明蓝填充,圆角 3px;单击选中,双击打开。
+export component DesktopIcon inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> label;
+    in property <bool> selected: false;
+
+    callback activated();      // 双击
+    callback selected-now(bool, bool);   // 单击,Ctrl/Shift
+    callback drag-delta(length, length);
+    callback drag-end();
+    callback context(length, length);    // 右键:相对本图标的坐标
+
+    property <bool> dragging: false;
+    property <bool> drag-moved: false;
+    property <length> start-x: 0px;
+    property <length> start-y: 0px;
+    property <length> last-x: 0px;
+    property <length> last-y: 0px;
+
+    width: 78px;
+    height: 92px;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    pointer-event(event) => {
+        if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
+            root.context(self.mouse-x, self.mouse-y);
+        } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+            root.dragging = true;
+            root.drag-moved = false;
+            // 用窗口内的绝对坐标:图标自己在移动,相对图标的 mouse-x 会随之变化,
+            // 用它算增量会把上一次的位移回灌进下一次,表现为抖动/闪烁。
+            root.start-x = self.absolute-position.x + self.mouse-x;
+            root.start-y = self.absolute-position.y + self.mouse-y;
+            root.last-x = root.start-x;
+            root.last-y = root.start-y;
+        } else if event.kind == PointerEventKind.move && root.dragging {
+            if Math.abs(self.absolute-position.x + self.mouse-x - root.start-x) + Math.abs(self.absolute-position.y + self.mouse-y - root.start-y) > 4px {
+                root.drag-moved = true;
+            }
+            if root.drag-moved {
+                root.drag-delta(self.absolute-position.x + self.mouse-x - root.last-x, self.absolute-position.y + self.mouse-y - root.last-y);
+            }
+            root.last-x = self.absolute-position.x + self.mouse-x;
+            root.last-y = self.absolute-position.y + self.mouse-y;
+        } else if event.kind == PointerEventKind.up && root.dragging {
+            root.dragging = false;
+            if root.drag-moved {
+                root.drag-end();
+            } else {
+                root.selected-now(event.modifiers.control, event.modifiers.shift);
+            }
+        }
+    }
+    double-clicked => { root.activated(); }
+
+    // 选中 / 悬停框
+    Rectangle {
+        x: 0px; y: 0px;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 3px;
+        background: root.selected ? Theme.hi-soft
+                  : root.has-hover ? #FFFFFF1F : transparent;
+        border-width: 0px;
+    }
+
+    // 图标:32px 居中,上边距 6px(深色底块去掉,直接绘制线条图标)
+    Rectangle {
+        x: 18px; y: 8px;
+        width: 42px; height: 42px;
+        border-radius: 9px;
+        background: Theme.bg3;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        Image {
+            source: root.icon-source;
+            colorize: Theme.hi;
+            width: 24px; height: 24px;
+            x: 9px; y: 9px;
+        }
+    }
+
+    // 文字:白色带深色描边感,居中,单行省略
+    Label {
+        text: root.label;
+        x: 2px;
+        y: 56px;
+        width: parent.width - 4px;
+        height: 30px;
+        color: Theme.dark ? #FFFFFF : #0F1B2D;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: top;
+        wrap: word-wrap;
+    }
+}

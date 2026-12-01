@@ -1,0 +1,45 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+export component ControlTile inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> label;
+    in property <string> detail;
+    in property <bool> active: false;
+
+    height: 58px;
+    horizontal-stretch: 1;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    Rectangle {
+        border-radius: 10px;
+        background: root.active ? Theme.hi-soft : (root.has-hover ? #FFFFFF2E : #FFFFFF1F);
+        border-width: 1px;
+        border-color: root.active ? Theme.hi : #FFFFFF47;
+
+        Image {
+            source: root.icon-source;
+            colorize: root.active ? #7FF3E1 : #DCE6F5;
+            width: 18px; height: 18px;
+            x: 12px;
+            y: floor((parent.height - self.height) / 2px) * 1px;
+        }
+        Label {
+            text: root.label;
+            x: 40px; y: 11px;
+            width: parent.width - 48px; height: 18px;
+            color: Theme.glass-ink;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Label {
+            text: root.detail;
+            x: 40px; y: 30px;
+            width: parent.width - 48px; height: 16px;
+            color: #F2F7FFB0;
+            font-size: 10px;
+            vertical-alignment: center;
+        }
+    }
+}

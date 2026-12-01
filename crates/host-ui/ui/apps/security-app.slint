@@ -1,0 +1,188 @@
+import { Label } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { ProgressBar } from "../components/progress-bar.slint";
+import { Theme } from "../theme/theme.slint";
+
+component CheckItem inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> ok: true;
+    in property <bool> last: false;
+    height: 54px;
+    if !root.last: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 10px;
+        Rectangle {
+            width: 28px;
+            Rectangle {
+                width: 22px; height: 22px;
+                border-radius: 11px;
+                background: root.ok ? Theme.hi-soft : #F59E0B29;
+                y: (parent.height - 22px) / 2;
+                if root.ok: Image { source: @image-url("../assets/shield.svg"); colorize: Theme.hi; width: 13px; height: 13px; x: 4.5px; y: 4.5px; }
+                if !root.ok: Image { source: @image-url("../assets/bell.svg"); colorize: Theme.warn; width: 13px; height: 13px; x: 4.5px; y: 4.5px; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.title; color: Theme.tx; font-size: 13px; font-weight: 600; }
+            Label { text: root.detail; color: root.ok ? Theme.tx3 : Theme.warn; font-size: 11px; }
+        }
+    }
+}
+
+component ScanButton inherits TouchArea {
+    in property <string> text;
+    in property <bool> primary: true;
+    width: 96px;
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        border-radius: 8px;
+        background: root.primary ? (root.has-hover ? Theme.hi-d : Theme.hi) : (root.has-hover ? Theme.bg3 : Theme.bg2);
+        border-width: root.primary ? 0px : 1px;
+        border-color: Theme.line;
+        Label { text: root.text; color: root.primary ? Theme.on-hi : Theme.tx; font-size: 12.5px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+// 安全中心:快速扫描。状态机 0 空闲 / 1 扫描中 / 2 完成;扫描用 Timer 推进。
+// 扫描分 4 个阶段(进度 0-25-50-75-100%),每阶段显示正在检查的项目。
+// 发现 1 个"可选加固项"(演示数据),点"修复"后重新通过。
+export component SecurityApp inherits WindowFrame {
+    in-out property <int> state: 0;
+    in-out property <float> progress: 0.0;
+    in-out property <bool> fixed: false;          // 加固项是否已修复
+    in-out property <string> last-scan: "今天 03:00";
+    in-out property <int> scanned-files: 0;
+
+    title: "安全中心";
+    win-width: 640px;
+    win-height: 470px;
+
+    property <string> phase-text: root.progress < 0.25 ? "正在检查系统文件…"
+        : (root.progress < 0.5 ? "正在检查已安装应用…"
+        : (root.progress < 0.75 ? "正在检查网络与防火墙…" : "正在检查账户与权限…"));
+    property <bool> has-issue: root.state == 2 && !root.fixed;
+
+    function start-scan() {
+        root.progress = 0.0;
+        root.scanned-files = 0;
+        root.state = 1;
+    }
+    function cancel-scan() {
+        root.state = 0;
+        root.progress = 0.0;
+    }
+
+    // 扫描计时器:每 80ms 推进 2%,约 4 秒完成
+    Timer {
+        interval: 80ms;
+        running: root.state == 1;
+        triggered => {
+            root.progress = Math.min(1.0, root.progress + 0.02);
+            root.scanned-files = root.scanned-files + 137;
+            if root.progress >= 1.0 {
+                root.state = 2;
+                root.last-scan = "刚刚";
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        Rectangle {
+            height: 86px;
+            border-radius: 12px;
+            background: root.has-issue ? @linear-gradient(110deg, #F59E0B29, transparent) : @linear-gradient(110deg, Theme.hi-soft, transparent);
+            border-width: 1px;
+            border-color: root.has-issue ? #F59E0B66 : Theme.hi;
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 14px;
+                Rectangle {
+                    width: 50px; height: 50px;
+                    border-radius: 14px;
+                    background: root.has-issue ? Theme.warn : Theme.hi;
+                    Image { source: @image-url("../assets/shield.svg"); colorize: Theme.on-hi; width: 26px; height: 26px; x: 12px; y: 12px; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Label {
+                        text: root.state == 1 ? "正在扫描…" : (root.has-issue ? "发现 1 项可选加固" : "系统受到保护");
+                        color: Theme.tx; font-size: 16px; font-weight: 600;
+                    }
+                    Label {
+                        text: root.state == 1 ? root.phase-text
+                            : (root.has-issue ? "建议启用登录失败锁定,降低暴力破解风险" : "防火墙已启用 · 磁盘已加密 · 无待处理威胁");
+                        color: Theme.tx2; font-size: 12px;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    if root.state == 0: ScanButton { text: "快速扫描"; clicked => { root.start-scan(); } }
+                    if root.state == 1: ScanButton { text: "取消"; primary: false; clicked => { root.cancel-scan(); } }
+                    if root.state == 2: ScanButton { text: "再次扫描"; clicked => { root.start-scan(); } }
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 0px;
+            CheckItem { title: "防火墙"; detail: "正在拦截未授权的入站连接"; }
+            CheckItem { title: "磁盘加密"; detail: "AuroraFS 已使用密钥加密"; }
+            CheckItem { title: "系统更新"; detail: "Aurora 0.9.3 已是最新版本"; }
+            CheckItem {
+                title: "登录安全";
+                detail: root.has-issue ? "未启用登录失败锁定(可选加固)" : "已启用自动锁定与失败锁定,5 分钟后锁屏";
+                ok: !root.has-issue;
+                last: true;
+            }
+        }
+
+        if root.has-issue: Rectangle {
+            height: 40px;
+            border-radius: 10px;
+            background: #F59E0B1A;
+            border-width: 1px;
+            border-color: #F59E0B66;
+            HorizontalLayout {
+                padding-left: 14px; padding-right: 8px;
+                spacing: 10px;
+                Label { text: "启用登录失败锁定(连续 5 次错误后锁定 10 分钟)"; color: Theme.tx; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    ScanButton { text: "立即修复"; width: 84px; height: 26px; clicked => { root.fixed = true; } }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 56px;
+            border-radius: 10px;
+            background: Theme.bg1;
+            border-width: 1px;
+            border-color: Theme.line;
+            VerticalLayout {
+                padding: 10px; padding-left: 14px; padding-right: 14px;
+                spacing: 5px;
+                HorizontalLayout {
+                    Label {
+                        text: root.state == 1 ? "已扫描 " + root.scanned-files + " 个项目"
+                            : "上次全盘扫描:" + root.last-scan;
+                        color: Theme.tx2; font-size: 11.5px; horizontal-stretch: 1;
+                    }
+                    Label { text: Math.round(root.progress * 100) + "%"; color: Theme.tx3; font-size: 11.5px; visible: root.state == 1; }
+                }
+                ProgressBar { value: root.state == 0 ? 1.0 : root.progress; height: 5px; }
+            }
+        }
+    }
+}

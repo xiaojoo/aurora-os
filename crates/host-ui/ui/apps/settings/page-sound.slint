@@ -1,0 +1,56 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { AccentSlider } from "../../components/accent-slider.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { Theme } from "../../theme/theme.slint";
+
+export component PageSound inherits VerticalLayout {
+    in-out property <int> output-device: 0;
+    in-out property <float> main-volume: 0.45;
+    in-out property <float> balance: 0.5;
+    in-out property <int> input-device: 0;
+    in-out property <float> input-volume: 0.7;
+    in-out property <bool> noise-reduction: true;
+    in-out property <int> alert-sound: 0;
+    in-out property <bool> notification-sound: true;
+    in-out property <bool> startup-sound: false;
+    spacing: 8px;
+    alignment: start;
+
+    Label { text: "声音"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+
+    Section {
+        title: "输出";
+        OptionRow { title: "输出设备"; MiniSelect { options: ["扬声器 (内置)", "耳机 (3.5mm)", "HDMI 显示器", "蓝牙耳机"]; current <=> root.output-device; box-width: 140px; } }
+        OptionRow {
+            title: "主音量";
+            HorizontalLayout { spacing: 8px; AccentSlider { value <=> root.main-volume; width: 120px; } }
+        }
+        OptionRow {
+            title: "平衡"; detail: "左右声道"; last: true;
+            HorizontalLayout { spacing: 8px; AccentSlider { value <=> root.balance; width: 120px; } }
+        }
+    }
+
+
+    Section {
+        title: "输入";
+        OptionRow { title: "输入设备"; MiniSelect { options: ["麦克风 (内置)", "USB 麦克风"]; current <=> root.input-device; box-width: 140px; } }
+        OptionRow {
+            title: "输入音量";
+            HorizontalLayout { spacing: 8px; AccentSlider { value <=> root.input-volume; width: 120px; } }
+        }
+        OptionRow { title: "降噪"; last: true; Toggle { checked <=> root.noise-reduction; } }
+    }
+
+
+    Section {
+        title: "系统提示音";
+        OptionRow { title: "提示音"; MiniSelect { options: ["默认", "安静", "无"]; current <=> root.alert-sound; box-width: 90px; } }
+        OptionRow { title: "通知声音"; Toggle { checked <=> root.notification-sound; } }
+        OptionRow { title: "开机声音"; last: true; Toggle { checked <=> root.startup-sound; } }
+    }
+
+}

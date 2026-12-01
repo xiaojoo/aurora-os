@@ -5,15 +5,15 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 736 处。U1 112 · U2 185 · U3 13 · U4 237 · U5 146 · U6 43
+总计 746 处。U1 114 · U2 185 · U3 13 · U4 237 · U5 154 · U6 43
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
-| U1 | 架构入口与特殊寄存器 | 112 |
+| U1 | 架构入口与特殊寄存器 | 114 |
 | U2 | 页表、物理内存与 MMIO | 185 |
 | U3 | DMA 与设备共享内存 | 13 |
 | U4 | 并发共享状态与 UnsafeCell | 237 |
-| U5 | 用户指针与地址空间访问 | 146 |
+| U5 | 用户指针与地址空间访问 | 154 |
 | U6 | 诊断路径的有限现场读取 | 43 |
 
 ### capability/handle
@@ -723,6 +723,13 @@ ADR-201：定时器的 128 条 `Slot` 进 `.bss`，八处指针都指向 `TABLE`
 |---|---|---|
 | U1 | 31 | `unsafe { core::arch::asm!( "rdtsc",` |
 
+### user/echoargs
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U5 | 10 | `let console = match unsafe { rt::find_console(si_va) } {` |
+| U5 | 15 | `let args = match unsafe { rt::args_at(si_va) } {` |
+
 ### user/execprobe
 
 | 类别 | 行 | 形状 |
@@ -882,6 +889,7 @@ ADR-201：定时器的 128 条 `Slot` 进 `.bss`，八处指针都指向 `TABLE`
 | U5 | 1499 | `let ret = unsafe { syscall_abi(SYS_FS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0, 0) };` |
 | U5 | 1511 | `let ret = unsafe { syscall_abi(SYS_FILE_APPEND, path.as_ptr() as u64, path.len() as u64, buf.len() as u64, buf.as_ptr() as u64) };` |
 | U5 | 1016 | `let ret = unsafe { syscall_abi(SYS_PROC_REAP, proc_h, 0, 0, 0) };` |
+| U5 | 955 | `let ret = unsafe { syscall_abi(SYS_THREAD_START, thread, arg, 0, 0) };` |
 | U5 | 1678 | `unsafe { syscall_abi(nr, a1, a2, a3, 0) }` |
 
 ### user/runtime/exec
@@ -906,6 +914,18 @@ ADR-201：定时器的 128 条 `Slot` 进 `.bss`，八处指针都指向 `TABLE`
 | U5 | 205 | `let _ = rt::console_write(handle, unsafe { core::slice::from_raw_parts(num.as_ptr(), n) });` |
 | U5 | 210 | `let _ = rt::console_write(handle, unsafe { core::slice::from_raw_parts(num.as_ptr(), n) });` |
 | U5 | 215 | `let _ = rt::console_write(handle, unsafe { core::slice::from_raw_parts(num.as_ptr(), n) });` |
+
+### user/syncprobe
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 36 | `unsafe { core::arch::asm!("lea {}, [rip + {sym}]", out(reg) p, sym = sym STATE,` |
+| U1 | 47 | `unsafe { core::arch::asm!("lea {}, [rip + {sym}]", out(reg) p, sym = sym worker,` |
+| U5 | 104 | `let work_proc = match unsafe { rt::find_role(si_va, WORK_PROC_ROLE) } {` |
+| U5 | 108 | `let self_proc = match unsafe { rt::find_role(si_va, rt::ROLE_SELF_PROC) } {` |
+| U5 | 112 | `let self_aspace = match unsafe { rt::find_role(si_va, rt::ROLE_SELF_ASPACE) } {` |
+| U5 | 116 | `let self_thread = match unsafe { rt::find_role(si_va, rt::ROLE_SELF_THREAD) } {` |
+| U5 | 176 | `unsafe { let p = core::ptr::addr_of!(SLOTS) as *mut u64;` |
 
 ### user/shell
 

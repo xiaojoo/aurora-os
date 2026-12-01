@@ -1,0 +1,68 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Theme } from "../../theme/theme.slint";
+
+export component PageNetwork inherits VerticalLayout {
+    callback goto-wifi();
+    callback goto-vpn();
+    callback goto-firewall();
+    in-out property <bool> wifi-on: true;
+    in-out property <bool> ethernet-on: false;
+    in-out property <bool> network-sharing-on: false;
+    in-out property <bool> firewall-on: true;
+    in-out property <bool> remote-desktop-on: false;
+    in-out property <int> proxy-mode: 0;
+    in-out property <int> dns-mode: 0;
+    property <string> blocked-detail: "过去 24 小时 37 次";
+    spacing: 8px;
+    alignment: start;
+
+    Label { text: "网络与防火墙"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+
+    Section {
+        title: "连接";
+        OptionRow {
+            title: "Wi-Fi"; detail: "Aurora-5G · 信号良好";
+            HorizontalLayout {
+                spacing: 10px;
+                wifi-btn := LinkButton { text: "可用网络"; clicked => { root.goto-wifi(); } }
+                Toggle { checked <=> root.wifi-on; }
+            }
+        }
+        OptionRow { title: "以太网"; detail: "未连接"; Toggle { checked <=> root.ethernet-on; } }
+        OptionRow { title: "VPN"; detail: "安全连接与配置"; LinkButton { text: "管理 VPN"; clicked => { root.goto-vpn(); } } }
+        OptionRow { title: "网络共享"; detail: "允许其他设备通过本机上网"; last: true; Toggle { checked <=> root.network-sharing-on; } }
+    }
+
+
+    Section {
+        title: "防火墙";
+        OptionRow { title: "防火墙"; detail: "默认拒绝入站连接"; Toggle { checked <=> root.firewall-on; } }
+        OptionRow { title: "入站规则"; detail: "12 条已启用"; LinkButton { text: "管理规则"; clicked => { root.goto-firewall(); } } }
+        OptionRow { title: "应用联网权限"; detail: "按应用授权网络能力"; LinkButton { text: "查看"; stub: true; } }
+        OptionRow {
+            title: "阻止的连接"; detail: root.blocked-detail; last: true;
+            LinkButton { text: "查看日志"; btn-width: 86px; clicked => { root.blocked-detail = "过去 24 小时 37 次 · 已查看"; } }
+        }
+    }
+
+
+    Section {
+        title: "远程桌面";
+        OptionRow { title: "允许远程连接"; detail: "仅限局域网"; Toggle { checked <=> root.remote-desktop-on; } }
+        OptionRow { title: "远程应用"; LinkButton { text: "管理"; stub: true; } }
+        OptionRow { title: "端口"; last: true; Label { text: "3389"; color: Theme.tx2; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; } }
+    }
+
+
+    Section {
+        title: "代理与 DNS";
+        OptionRow { title: "代理"; MiniSelect { options: ["自动检测", "手动", "关闭"]; current <=> root.proxy-mode; box-width: 100px; } }
+        OptionRow { title: "DNS"; last: true; MiniSelect { options: ["自动 (DHCP)", "1.1.1.1", "8.8.8.8"]; current <=> root.dns-mode; box-width: 110px; } }
+    }
+
+}

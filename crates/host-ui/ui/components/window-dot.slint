@@ -1,0 +1,125 @@
+// macOS 风格窗口控制点。kind: 0=关闭  1=最小化  2=全屏/最大化
+// - 渐变填充 + 内描边,颜色取 macOS 浅/深两档
+// - 悬停整组时三个符号同时淡入;按下时变暗
+// - 窗口失焦且未悬停时,三个点变为中性灰
+export component WindowDot inherits TouchArea {
+    in property <int> kind: 0;
+    in property <string> a11y-label;
+    in property <bool> show-glyph: false;   // 整组悬停
+    in property <bool> window-focused: true;
+    in property <bool> fullscreen: false;   // 当前窗口已全屏:绿点显示向内收缩的箭头
+    in property <bool> alt-held: false;     // 按住 Option/Alt:绿点显示 +(缩放)
+
+    width: 12px;
+    height: 12px;
+    accessible-role: button;
+    accessible-label: root.a11y-label;
+
+    // 0..1 动画值
+    property <float> t: (root.show-glyph || root.has-hover) ? 1.0 : 0.0;
+    animate t { duration: 110ms; easing: ease-out; }
+
+    property <bool> colored: root.window-focused || root.show-glyph || root.has-hover;
+
+    // 填充色(上 → 下)
+    property <color> top-c: !root.colored ? #5B6475
+        : root.kind == 0 ? #FF6B63 : root.kind == 1 ? #FFC53D : #3DDB5A;
+    property <color> bot-c: !root.colored ? #444C5C
+        : root.kind == 0 ? #FF4B42 : root.kind == 1 ? #F5A800 : #1FB83B;
+    // 描边色
+    property <color> edge-c: !root.colored ? #00000040
+        : root.kind == 0 ? #D6322A : root.kind == 1 ? #CB8E00 : #159A2E;
+    // 符号色
+    property <color> glyph-c: root.kind == 0 ? #4D0000 : root.kind == 1 ? #995700 : #006500;
+
+    // 圆点
+    Rectangle {
+        width: 12px; height: 12px;
+        border-radius: 6px;
+        background: @linear-gradient(180deg, root.top-c, root.bot-c);
+        border-width: 0.5px;
+        border-color: root.edge-c;
+
+        // 按下压暗
+        Rectangle {
+            border-radius: 6px;
+            background: #00000033;
+            opacity: root.pressed ? 1.0 : 0.0;
+        }
+    }
+
+    // 所有符号都画在 12×12 的同一块画布上,坐标以圆点中心 (6,6) 为基准。
+    // 画布与圆点完全重合,不再依赖符号自身的尺寸来居中。
+
+    // ── 关闭 ×:中心 (6,6),半径 2.3 ──
+    if root.kind == 0: Path {
+        x: 0px; y: 0px; width: 12px; height: 12px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 12; viewbox-height: 12;
+        stroke: root.glyph-c;
+        stroke-width: 1.2px;
+        stroke-line-cap: round;
+        opacity: root.t;
+        MoveTo { x: 3.7; y: 3.7; }
+        LineTo { x: 8.3; y: 8.3; }
+        MoveTo { x: 8.3; y: 3.7; }
+        LineTo { x: 3.7; y: 8.3; }
+    }
+
+    // ── 最小化 −:中心 (6,6) ──
+    if root.kind == 1: Path {
+        x: 0px; y: 0px; width: 12px; height: 12px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 12; viewbox-height: 12;
+        stroke: root.glyph-c;
+        stroke-width: 1.2px;
+        stroke-line-cap: round;
+        opacity: root.t;
+        MoveTo { x: 3.1; y: 6; }
+        LineTo { x: 8.9; y: 6; }
+    }
+
+    // ── 绿点:进入全屏(两个朝外的三角形),中心 (6,6) ──
+    if root.kind == 2 && !root.alt-held && !root.fullscreen: Path {
+        x: 0px; y: 0px; width: 12px; height: 12px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 12; viewbox-height: 12;
+        fill: root.glyph-c;
+        opacity: root.t;
+        MoveTo { x: 3.0; y: 3.0; }
+        LineTo { x: 6.5; y: 3.0; }
+        LineTo { x: 3.0; y: 6.5; }
+        Close { }
+        MoveTo { x: 9.0; y: 9.0; }
+        LineTo { x: 5.5; y: 9.0; }
+        LineTo { x: 9.0; y: 5.5; }
+        Close { }
+    }
+
+    // ── 绿点:已全屏(两个朝内的三角形) ──
+    if root.kind == 2 && !root.alt-held && root.fullscreen: Path {
+        x: 0px; y: 0px; width: 12px; height: 12px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 12; viewbox-height: 12;
+        fill: root.glyph-c;
+        opacity: root.t;
+        MoveTo { x: 6.5; y: 6.5; }
+        LineTo { x: 3.0; y: 6.5; }
+        LineTo { x: 6.5; y: 3.0; }
+        Close { }
+        MoveTo { x: 5.5; y: 5.5; }
+        LineTo { x: 9.0; y: 5.5; }
+        LineTo { x: 5.5; y: 9.0; }
+        Close { }
+    }
+
+    // ── 绿点:按住 Alt,缩放 + ──
+    if root.kind == 2 && root.alt-held: Path {
+        x: 0px; y: 0px; width: 12px; height: 12px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 12; viewbox-height: 12;
+        stroke: root.glyph-c;
+        stroke-width: 1.2px;
+        stroke-line-cap: round;
+        opacity: root.t;
+        MoveTo { x: 3.2; y: 6; }
+        LineTo { x: 8.8; y: 6; }
+        MoveTo { x: 6; y: 3.2; }
+        LineTo { x: 6; y: 8.8; }
+    }
+}

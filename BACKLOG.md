@@ -26530,3 +26530,41 @@ PASS，按环境形状记“不归因”，判据不动。
 - **数字基线**：新增 `tools/gen_baseline_snapshot.py`、`docs/baseline-snapshot.json`、`docs/BASELINE.md`；`aurora.py` 新增第 22 道 `check-doc-numbers`。把文档标记 332 改成 331 时门禁按预期报红，还原后 `check 22/22 PASS`。
 - **QEMU 回归**：完整判定表当轮 **105/106**，唯一 `ahci-scratch` 红在既有 AHCI `IssueStuck`；同 ELF `465b46f84cac…` 单跑 PASS，按环境形状记“不归因”，清除后 **106/106**。证据 `build/s1-matrix.log`、`build/s1-ahci-scratch-clean.log`。
 - **边界**：十分钟 fuzz 冒烟不等于长期无缺陷；CI 工作流本身未在 GitHub 在线执行；真机仍未验证。
+
+## 602. S2 同步产品接线：thread_start、停住发布与多线程等待（ADR-275，2026-11-28）【已验证】
+
+- 新增 `aurora-user-syncprobe` 与 84 号 `SYS_THREAD_START`（ABI minor 17→18、`F_THREAD_START=16384`）：只设置首参并按 start token 放行，不复用会搬迁整进程 AS 映射的 16 号。
+- 修 `spawn_user` 的 SMP 抢跑窗口：新增 `spawn_user_parked`，任务发布即 `Blocked(start_token)`；`thread_create` 在停住态补完 AS/Proc，`set_aspace_root/set_proc_id` 接受该态。
+- 修 `wait_for_proc`：任一线程退出只唤醒等待者复核，不再冒充进程终止；`observed` 不再单独决定返回，超时以调用者 TSC 截止时间为准。恢复“block 后 yield、醒来直接复核”的标准形状。
+- ring3 验收：4 线程 × 1000 次非原子计数受 Mutex 保护，`计数=4000`、`睡眠=1`、`降级=0`、`错误=0`、`事件超时=1`、无效/重复 thread_start 拒绝=2、等待返回时终止复核=1、退出码 0；句柄/VMO/页框/AS 全回基线，handles `qemu-exit=33`。
+- 三份变异均精确证红后还原：unlock 空转 ⇒ syncprobe 失败且泄漏；等待不复核终止位 ⇒ `终止复核=0`；parked 改 Runnable ⇒ `启动失败=1`。证据 `build/s2-mutex-unlock-mutant.log`、`build/s2-wait-mutant.log`、`build/s2-parked-mutant.log`；干净轮 `build/s2-sync-run.log`（run-19770）。
+- 登记：workspace/SBOM/crates、module-interfaces、unsafe 白名单与 census（744 处，U1 114/U5 152）、baseline snapshot；`check 22/22 PASS`。完整判定表本轮尚未重跑，S2 其余 PATH/initrd/TCP 产品接线仍未完成；真机未验证。
+
+## 603. S2 PATH、独立 ELF、完整 argv 与命令清单（ADR-276，2026-11-28）【已验证】
+
+- shell `run` 裸命令按默认 `PATH=/w:/bin:/` 搜索，显式含 `/` 路径仍直接解析；未命中回 `NOTFOUND`。runtime 新增 `launch_args/run_args`，完整 argv 从 SI 页 280 起 NUL 分隔写入，超限拒绝。
+- 新增独立产物 `aurora-user-echoargs`（7648 B，sha256 `24810fb038f3…`），写入可写卷 `/w/ECHO.ELF`；`docs/pkg/commands.json` 登记路径/字节/摘要，`make_fat32_rw.py` 对清单与落盘字节双向对账。
+- 产品档 `s2-path`：串口依次出现 `run: /w/ECHO.ELF`、`/w/ECHO.ELF`、`alpha`、`two words`、` exit=0`，`qemu-exit=33`；证据 `build/s2-path-e2e.log`（run-19781）。判定表新增一行，宿主先剔除内核日志再匹配完整输出。
+- 变异证红：`run_args` 改为只传 argv[0] ⇒ `alpha`/`two words` 消失（run-19780，`build/s2-argv-mutant.log`）；还原后恢复。
+- 可写卷扩到 15 个 ECHO 簇后 `fs-rw qemu-exit=33`；ABI 次版本两处断言更新为 18。unsafe 普查 746（U1 114/U5 154）。S2 仍缺 `/init` initrd 产品启动与 TCP 窗口/重传/packetdrill；真机未验证。
+
+## 604. 宿主 Slint 桌面 UI 第一片（ADR-277，2026-11-28）【部分验证】
+
+- 用户附件 `Aurora Desktop v115(独立文件).html` 已按 1280×800 同尺寸还原到 `crates/host-ui`：极光 SVG 壁纸与完整水印、中文桌面图标、500px 玻璃 Dock、系统栏、天气/系统/日程小组件、文件窗口、终端、启动台、控制中心、通知中心与设置总览。产物 `aurora-desktop`，不依赖内核或用户 runtime。
+- 细节补齐：Dock 图标内缩 3px 并使用渐变瓷砖；文件/设置/启动台保留 30px 阴影，小组件/Dock/图标取消运行时模糊阴影；实时时钟每 60 秒更新；控制中心使用青绿自定义滑条与开关状态；通知可清空；设置页改为双列瓷砖并保留 `AboutSlint`。壁纸运行时加载预渲染 PNG，SVG 仅保留为源文件。
+- 交互接线：文件/终端/设置开关、最小化/最大化/关闭、标题栏拖拽、Dock 切换、启动台、控制中心、通知、电源菜单退出、终端 `uname/lsdev/help/clear`。边缘贴靠、完整设置子页和 QEMU/QMP 控制未做。
+- 构建与静态检查：`cargo test -p host-ui` **7/7**；`cargo build -p host-ui`、`cargo fmt -p host-ui -- --check`、`cargo clippy -p host-ui --all-targets -- -D warnings` 全通过。Clippy 的放行只针对 Slint 生成模块。
+- 原生验收：设计稿与 Slint 均以 1280×800 复拍；`PrintWindow` 直读 UI。`SendInput` 实际验证启动台/控制中心/通知切换、文件窗口最小化/最大化/关闭与 Dock 恢复；标题栏从 `(150,70)` 拖到 `(270,150)`。
+- 性能收口：debug 基线首屏约 390–442ms、空闲 CPU 12.81%；优化后 debug 热启动 265–281ms、空闲 CPU 4.06%，release 热启动 92–127ms。负样本：恢复 1 秒时钟 CPU 回到 12.81%；恢复 60px 多层阴影首屏回到约 390ms。重新构建后的首次冷启动仍可能约 740ms，包含 Windows 文件扫描/缓存，不归因于 UI 渲染。
+- 工程登记：根 workspace、`crates.toml`、许可证白名单、`Cargo.lock`、SBOM 与 baseline 已更新。Slint 使用 royalty-free 桌面应用许可；UI 包自身许可证仍待 ADR-009b。
+- SBOM 量具修正：旧 `check-sbom` 只按包名对账，Slint 带入的同名多版本产生 40 余条假红；改为按 `(name, version)` 对账后，多版本误报消失。修复前红、修复后绿的证据来自本轮真实依赖图。
+- 仓库 `check` **20/22**：剩余 `check-unsafe` 与 `check-module-interfaces` 指向并行内核改动的 census/接口登记；未改这些在制文件。完整 QEMU 判定表与真机未验证。
+
+## 605. 宿主 Slint 桌面 UI 高保真续迁（2026-11-30）【部分验证】
+
+- 设置二级页接通 Wi-Fi、防火墙、VPN、用户、存储池、应用列表、更新、故障诊断、环境变量九页；网络/账户/存储/应用/系统主页与搜索索引均可进入对应页面，`back()` 返回上级。
+- 登录改为三用户本地状态机，支持密码、PIN 与指纹模拟；OOBE 扩展为欢迎、语言、网络、账户、隐私、外观六步；锁屏支持 Enter/Space，系统页可进入 OOBE 与恢复环境。
+- 应用细节补齐：计算器 0 键双列宽、任务监视器双统计卡与末列 PID、回收站五条初始数据、相机全景进度与录制红灯闪烁、图片查看器真实像素旋转和缩放过渡。图片旋转在 Rust 中生成 RGB 缓冲，因 Slint 软件渲染器不支持 `transform-rotation`。
+- 构建与静态检查：`cargo test -p host-ui --locked` **92/92**；`cargo build -p host-ui --locked` 与严格 Clippy 均通过。新增图片模块 3 个测试覆盖导航复位、缩放钳制与旋转尺寸，回收站测试覆盖五条初始数据。
+- 原生运行态已确认图片窗口可打开并显示新渲染画面；设置页与登录/OOBE 的完整点击验收受共享桌面焦点影响，**未验证**，不按已通过计入。
+- `cargo fmt -p host-ui -- --check` 当前仍红，差异来自 `host-ui` 既有模块的未格式化代码；本轮新增 `photos.rs` 已单独按 rustfmt 整理，未批量改写无关文件。AOCI 本轮无受管理对象变化，维护结果 aligned。

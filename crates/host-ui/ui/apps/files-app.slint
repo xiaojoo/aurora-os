@@ -1,0 +1,340 @@
+import { Label } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { SidebarRow } from "../components/sidebar-row.slint";
+import { SectionTitle } from "../components/section-title.slint";
+import { FileRow } from "../components/file-row.slint";
+import { Theme } from "../theme/theme.slint";
+import { HDivider } from "../components/divider.slint";
+import { MenuItem, MenuSep } from "../shell/context-menu.slint";
+
+export struct FileEntry {
+    name: string,
+    kind: int,
+    size: string,
+    date: string,
+}
+
+component ToolIcon inherits TouchArea {
+    in property <image> icon-source;
+    in property <bool> disabled: false;
+
+    width: 28px; height: 28px;
+    Rectangle {
+        border-radius: 6px;
+        background: root.has-hover && !root.disabled ? Theme.bg3 : transparent;
+        Image {
+            source: root.icon-source;
+            colorize: root.disabled ? Theme.tx3 : Theme.tx2;
+            width: 18px; height: 18px;
+            x: 5px; y: 5px;
+        }
+    }
+}
+
+export component FilesApp inherits WindowFrame {
+    in property <[FileEntry]> entries;
+    in property <[bool]> selection;
+    in-out property <string> path: "/home/aurora/Documents";
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in property <bool> can-up;
+    in property <int> sort-key;
+    in property <bool> sort-ascending;
+    in property <int> count;
+    in property <int> selected-count;
+    in property <string> selected-name;
+    in property <bool> can-paste;
+    in property <bool> cut-state;
+    in-out property <string> error;
+
+    callback navigate(string);
+    callback back();
+    callback forward();
+    callback up();
+    callback select(int, bool, bool);
+    callback activate(int);
+    callback sort(int);
+    callback new-folder();
+    callback new-text();
+    callback delete();
+    callback rename(string);
+    callback copy();
+    callback cut();
+    callback paste();
+    callback open-app(int);
+
+    property <string> path-draft: root.path;
+    property <bool> compact: false;
+    property <bool> renaming: false;
+    property <string> rename-text: "";
+    // 自绘右键菜单:open 时在 (menu-x, menu-y) 显示,坐标为文件窗口内局部坐标
+    property <bool> menu-open: false;
+    property <length> menu-x: 0px;
+    property <length> menu-y: 0px;
+
+    changed path => { root.path-draft = root.path; root.error = ""; }
+
+    title: "文件 — " + root.path;
+    win-width: 560px;
+    win-height: 340px;
+
+    function icon-for(kind: int) -> image {
+        if kind == 0 { return @image-url("../assets/folder.svg"); }
+        if kind == 1 { return @image-url("../assets/document.svg"); }
+        if kind == 2 { return @image-url("../assets/image.svg"); }
+        if kind == 3 { return @image-url("../assets/edit.svg"); }
+        if kind == 4 { return @image-url("../assets/document.svg"); }
+        return @image-url("../assets/drive.svg");
+    }
+
+    function color-for(kind: int) -> color {
+        if kind == 0 { return Theme.hi; }
+        if kind == 1 { return #7FA6E6; }
+        if kind == 2 { return #B592E8; }
+        if kind == 3 { return #E3A857; }
+        if kind == 4 { return Theme.tx2; }
+        return Theme.tx3;
+    }
+
+    HorizontalLayout {
+        Rectangle {
+            width: 150px;
+            background: Theme.bg1;
+            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+            VerticalLayout {
+                padding: 10px; padding-left: 8px; padding-right: 9px;
+                spacing: 2px;
+                SectionTitle { text: "位置"; }
+                SidebarRow { icon-source: @image-url("../assets/monitor.svg"); label: "桌面"; selected: root.path == "/home/aurora/Desktop"; clicked => { root.navigate("/home/aurora/Desktop"); } }
+                SidebarRow { icon-source: @image-url("../assets/folder.svg"); label: "文档"; selected: root.path == "/home/aurora/Documents"; clicked => { root.navigate("/home/aurora/Documents"); } }
+                SidebarRow { icon-source: @image-url("../assets/download.svg"); label: "下载"; selected: root.path == "/home/aurora/Downloads"; clicked => { root.navigate("/home/aurora/Downloads"); } }
+                SidebarRow { icon-source: @image-url("../assets/image.svg"); label: "图片"; selected: root.path == "/home/aurora/Pictures"; clicked => { root.navigate("/home/aurora/Pictures"); } }
+                SidebarRow { icon-source: @image-url("../assets/music.svg"); label: "音乐"; selected: root.path == "/home/aurora/Music"; clicked => { root.navigate("/home/aurora/Music"); } }
+                SectionTitle { text: "设备"; }
+                SidebarRow { icon-source: @image-url("../assets/drive.svg"); label: "系统盘"; selected: root.path == "/"; clicked => { root.navigate("/"); } }
+                SidebarRow { icon-source: @image-url("../assets/usb.svg"); label: "U 盘"; selected: root.path == "/media/USB-DISK"; clicked => { root.navigate("/media/USB-DISK"); } }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            Rectangle {
+                height: 44px;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    padding: 8px; padding-left: 12px; padding-right: 12px;
+                    spacing: 4px;
+                    ToolIcon { icon-source: @image-url("../assets/arrow-left.svg"); disabled: !root.can-back; clicked => { if root.can-back { root.back(); } } }
+                    ToolIcon { icon-source: @image-url("../assets/arrow-right.svg"); disabled: !root.can-forward; clicked => { if root.can-forward { root.forward(); } } }
+                    ToolIcon { icon-source: @image-url("../assets/arrow-up.svg"); disabled: !root.can-up; clicked => { if root.can-up { root.up(); } } }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 6px;
+                        background: Theme.bg1;
+                        border-width: 1px;
+                        border-color: root.error != "" ? #EF4444 : Theme.line;
+                        TextInput {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text <=> root.path-draft;
+                            color: Theme.tx2;
+                            font-family: Theme.mono;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            accepted => { root.navigate(self.text); }
+                        }
+                        if root.error != "": Label {
+                            text: root.error;
+                            color: #FF8A8A;
+                            font-size: 10.5px;
+                            x: 8px;
+                            y: parent.height + 3px;
+                        }
+                    }
+                    ToolIcon { icon-source: @image-url("../assets/list.svg"); clicked => { root.compact = !root.compact; } }
+                }
+            }
+
+            list-area := Rectangle {
+                vertical-stretch: 1;
+                FocusScope {
+                vertical-stretch: 1;
+                key-pressed(event) => {
+                    if event.text == Key.Delete && root.selected-count > 0 {
+                        root.delete();
+                        return accept;
+                    }
+                    if event.text == Key.F2 && root.selected-name != "" {
+                        root.renaming = true;
+                        root.rename-text = root.selected-name;
+                        return accept;
+                    }
+                    if event.modifiers.control && event.modifiers.shift && (event.text == "n" || event.text == "N") {
+                        root.new-folder();
+                        return accept;
+                    }
+                    if event.modifiers.control && event.modifiers.shift && (event.text == "t" || event.text == "T") {
+                        root.new-text();
+                        return accept;
+                    }
+                    if event.modifiers.control && (event.text == "c" || event.text == "C") && root.selected-count > 0 {
+                        root.copy();
+                        return accept;
+                    }
+                    if event.modifiers.control && (event.text == "x" || event.text == "X") && root.selected-count > 0 {
+                        root.cut();
+                        return accept;
+                    }
+                    if event.modifiers.control && (event.text == "v" || event.text == "V") && root.can-paste {
+                        root.paste();
+                        return accept;
+                    }
+                    return reject;
+                }
+                VerticalLayout {
+                    spacing: 0px;
+                    if root.renaming: Rectangle {
+                        height: 34px;
+                        background: Theme.bg1;
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                        TextInput {
+                            x: 10px;
+                            y: 4px;
+                            width: parent.width - 20px;
+                            height: 26px;
+                            text <=> root.rename-text;
+                            color: Theme.tx;
+                            font-size: 12px;
+                            accepted => { root.rename(self.text); root.renaming = false; }
+                            key-pressed(event) => {
+                                if event.text == Key.Escape { root.renaming = false; return accept; }
+                                return reject;
+                            }
+                        }
+                        TouchArea {
+                            x: parent.width - 70px;
+                            width: 60px;
+                            height: 34px;
+                            clicked => { root.renaming = false; }
+                            Label { text: "取消"; color: Theme.tx3; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                    }
+                    Flickable {
+                        vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    padding: 6px; padding-left: 8px; padding-right: 8px;
+                    spacing: 0px;
+                    HorizontalLayout {
+                        padding: 4px; padding-left: 16px; padding-right: 16px;
+                        spacing: 10px;
+                        TouchArea {
+                            horizontal-stretch: 1;
+                            clicked => { root.sort(0); }
+                            Label { text: "名称 " + (root.sort-key == 0 ? (root.sort-ascending ? "▲" : "▼") : "↕"); color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
+                        }
+                        TouchArea {
+                            clicked => { root.sort(1); }
+                            Label { text: "大小"; color: Theme.tx3; font-size: 11px; min-width: 70px; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+                        TouchArea {
+                            clicked => { root.sort(2); }
+                            Label { text: "修改"; color: Theme.tx3; font-size: 11px; min-width: 56px; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+                    }
+                    for entry[i] in root.entries: FileRow {
+                        icon-source: root.icon-for(entry.kind);
+                        icon-color: root.color-for(entry.kind);
+                        name: entry.name;
+                        size: entry.size;
+                        date: entry.date;
+                        selected: root.selection[i];
+                        compact: root.compact;
+                        cut: root.cut-state && root.selection[i];
+                        selected-now(ctrl, shift) => { root.select(i, ctrl, shift); }
+                        activated => { root.activate(i); }
+                        context(ax, ay) => { root.menu-x = ax - root.absolute-position.x; root.menu-y = ay - root.absolute-position.y; root.menu-open = true; }
+                    }
+                    if root.count == 0: Label {
+                        text: "这个文件夹是空的";
+                        color: Theme.tx3;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        height: 80px;
+                    }
+                }
+                    }
+                }
+
+                // 空白处右键(列表之外的区域):放在 FocusScope 之后,只在 FileRow 没有响应时命中。
+                // FileRow 是 TouchArea,自己处理右键;这里的层只覆盖列表下方的空白,不拦截行。
+                blank-ctx := TouchArea {
+                    x: 0px;
+                    y: root.count * (root.compact ? 22px : 28px) + 40px;
+                    width: parent.width;
+                    height: Math.max(0px, parent.height - self.y);
+                    pointer-event(e) => {
+                        if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                            root.menu-x = self.absolute-position.x + self.mouse-x - root.absolute-position.x;
+                            root.menu-y = self.absolute-position.y + self.mouse-y - root.absolute-position.y;
+                            root.menu-open = true;
+                        } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                            root.menu-open = false;
+                        }
+                    }
+                }
+                }
+            }
+
+            Rectangle {
+                height: 28px;
+                HDivider { }
+                Label { text: root.count + " 项"; color: Theme.tx3; font-size: 11.5px; x: 12px; y: 1px; height: parent.height - 1px; vertical-alignment: center; }
+            }
+        }
+    }
+
+    // ---- 自绘右键菜单(与桌面右键菜单同一套玻璃外观)----
+    // 点击菜单以外任何位置先关闭菜单:底层遮罩声明在菜单之前,菜单自身在其上方,不会被遮罩吃掉点击。
+    if root.menu-open: TouchArea {
+        x: 0px; y: 0px;
+        width: root.width; height: root.height;
+        z: 80;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { root.menu-open = false; }
+        }
+    }
+    if root.menu-open: Rectangle {
+        z: 81;
+        // 靠右/靠下放不下就翻转到鼠标另一侧
+        x: root.menu-x + 188px + 6px > root.width ? Math.max(6px, root.menu-x - 188px) : root.menu-x;
+        y: root.menu-y + 226px + 6px > root.height ? Math.max(6px, root.menu-y - 226px) : root.menu-y;
+        width: 188px;
+        height: 226px;
+        border-radius: 10px;
+        background: Theme.pop;
+        border-width: 1px;
+        border-color: Theme.line-focus;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-color: Theme.shadow;
+        VerticalLayout {
+            padding-top: 6px;
+            padding-bottom: 6px;
+            alignment: start;
+            MenuItem { text: "新建文件夹"; clicked => { root.menu-open = false; root.new-folder(); } }
+            MenuItem { text: "新建文本文档"; clicked => { root.menu-open = false; root.new-text(); } }
+            MenuSep { }
+            MenuItem { text: "重命名"; disabled: root.selected-name == ""; clicked => { root.menu-open = false; root.renaming = true; root.rename-text = root.selected-name; } }
+            MenuItem { text: "复制"; disabled: root.selected-count == 0; clicked => { root.menu-open = false; root.copy(); } }
+            MenuItem { text: "剪切"; disabled: root.selected-count == 0; clicked => { root.menu-open = false; root.cut(); } }
+            MenuItem { text: "粘贴"; disabled: !root.can-paste; clicked => { root.menu-open = false; root.paste(); } }
+            MenuSep { }
+            MenuItem { text: "删除"; danger: true; disabled: root.selected-count == 0; clicked => { root.menu-open = false; root.delete(); } }
+        }
+    }
+}

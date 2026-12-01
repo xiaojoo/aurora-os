@@ -1,0 +1,32 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 设置项一行:左侧标题 + 说明,右侧放控件(@children),底部分隔线。
+export component OptionRow inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> last: false;
+
+    height: root.detail == "" ? 46px : 56px;
+
+    if !root.last: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.title; color: Theme.tx; font-size: 13px; }
+            if root.detail != "": Label { text: root.detail; color: Theme.tx3; font-size: 11.5px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            @children
+        }
+    }
+}

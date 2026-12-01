@@ -1,0 +1,270 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { Segmented3 } from "../../components/segmented3.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> mono: false;
+    height: 30px;
+    border-radius: 7px;
+    background: Theme.bg2;
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.hi : Theme.line;
+    field := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        color: Theme.tx;
+        font-family: root.mono ? Theme.mono : Theme.font;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    if root.text == "": Label {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.tx3;
+        font-size: 12px;
+        font-family: root.mono ? Theme.mono : Theme.font;
+        vertical-alignment: center;
+    }
+}
+
+struct EnvVariable {
+    name: string,
+    value: string,
+    scope: string,
+    visibility: string,
+    sensitive: bool,
+    active: bool,
+}
+
+component PageHeader inherits VerticalLayout {
+    callback back();
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 8px;
+        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
+        Label { text: "系统与诊断  /  环境变量"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    }
+    Label { text: "环境变量"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
+}
+
+component EnvRow inherits Rectangle {
+    in property <EnvVariable> variable;
+    in property <int> index;
+    callback edit(int);
+    callback remove(int);
+    height: 44px;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 10px;
+        Label { text: root.variable.name; color: Theme.hi; font-family: Theme.mono; font-size: 11px; width: 132px; vertical-alignment: center; }
+        Label {
+            text: root.variable.sensitive ? "••••••••" : root.variable.value;
+            color: Theme.tx2; font-size: 11px; horizontal-stretch: 1; vertical-alignment: center;
+            overflow: elide;
+        }
+        Label { text: root.variable.visibility; color: Theme.tx3; font-size: 10.5px; width: 96px; vertical-alignment: center; }
+        LinkButton { text: "编辑"; btn-width: 48px; clicked => { root.edit(root.index); } }
+        LinkButton { text: "删除"; btn-width: 48px; clicked => { root.remove(root.index); } }
+    }
+}
+
+export component PageEnv inherits VerticalLayout {
+    callback back();
+    in-out property <[EnvVariable]> variables: [
+        { name: "EDITOR", value: "nano", scope: "用户", visibility: "所有应用", sensitive: false, active: true },
+        { name: "JAVA_HOME", value: "/opt/jdk-21", scope: "用户", visibility: "已授权应用", sensitive: false, active: true },
+        { name: "AURORA_TOKEN", value: "aoc_live_7d2f9c", scope: "用户", visibility: "已授权应用", sensitive: true, active: true },
+        { name: "PATH", value: "/usr/local/bin:/usr/bin:/bin", scope: "系统", visibility: "所有应用", sensitive: false, active: true },
+        { name: "LANG", value: "zh_CN.UTF-8", scope: "系统", visibility: "所有应用", sensitive: false, active: true },
+        { name: "", value: "", scope: "用户", visibility: "所有应用", sensitive: false, active: false },
+        { name: "", value: "", scope: "用户", visibility: "所有应用", sensitive: false, active: false },
+        { name: "", value: "", scope: "用户", visibility: "所有应用", sensitive: false, active: false },
+        { name: "", value: "", scope: "用户", visibility: "所有应用", sensitive: false, active: false },
+        { name: "", value: "", scope: "用户", visibility: "所有应用", sensitive: false, active: false },
+        { name: "", value: "", scope: "用户", visibility: "所有应用", sensitive: false, active: false }
+    ];
+    property <int> variable-count: 5;
+    in-out property <int> scope: 0;
+    in-out property <string> query;
+    in-out property <bool> form-open: false;
+    in-out property <int> editing-index: -1;
+    in-out property <string> edit-scope: "用户";
+    in-out property <int> edit-scope-mode: 0;
+    in-out property <string> edit-name;
+    in-out property <string> edit-value;
+    in-out property <int> edit-visibility: 0;
+    in-out property <bool> edit-sensitive: false;
+    property <string> error;
+    property <string> status;
+    property <bool> copied;
+    spacing: 8px;
+    alignment: start;
+
+    PageHeader { back => { root.back(); } }
+
+    OptionRow {
+        title: "能力隔离";
+        detail: "只有具备 env.read 能力的应用才能看到变量；未授权应用得到空环境。";
+        last: true;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Segmented3 { t0: "用户变量"; t1: "系统变量"; t2: "全部"; current <=> root.scope; }
+        TextField {
+            text <=> root.query;
+            placeholder: "搜索名称或值…";
+            horizontal-stretch: 1;
+        }
+        LinkButton {
+            text: "+ 新建"; btn-width: 68px;
+            clicked => {
+                root.editing-index = -1;
+                root.edit-scope = root.scope == 1 ? "系统" : "用户";
+                root.edit-scope-mode = root.scope == 1 ? 1 : 0;
+                root.edit-name = "";
+                root.edit-value = "";
+                root.edit-visibility = 0;
+                root.edit-sensitive = false;
+                root.error = "";
+                root.form-open = true;
+            }
+        }
+    }
+
+    Section {
+        title: "变量列表";
+        content-padding-top: 2px;
+        for variable[i] in root.variables: EnvRow {
+            variable: variable;
+            index: i;
+            visible: i < root.variable-count && variable.active
+                && (root.scope == 2 || (root.scope == 0 && variable.scope == "用户") || (root.scope == 1 && variable.scope == "系统"))
+                && (root.query == "" || variable.name == root.query || (!variable.sensitive && variable.value == root.query));
+            edit(index) => {
+                root.editing-index = index;
+                root.edit-scope = root.variables[index].scope;
+                root.edit-scope-mode = root.edit-scope == "系统" ? 1 : (root.edit-scope == "会话" ? 2 : 0);
+                root.edit-name = root.variables[index].name;
+                root.edit-value = root.variables[index].value;
+                root.edit-visibility = root.variables[index].visibility == "所有应用" ? 0 : 1;
+                root.edit-sensitive = root.variables[index].sensitive;
+                root.error = "";
+                root.form-open = true;
+            }
+            remove(index) => {
+                root.variables[index].active = false;
+                if root.editing-index == index { root.form-open = false; }
+                root.status = root.variables[index].name + " 已删除";
+                root.copied = false;
+            }
+        }
+        if root.status != "": Label { text: root.status; color: Theme.hi; font-size: 11px; height: 22px; vertical-alignment: center; }
+    }
+
+    if root.form-open: Section {
+        title: root.editing-index < 0 ? "新建变量" : "编辑 " + root.edit-name;
+        content-spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                Label { text: "名称"; color: Theme.tx3; font-size: 11px; }
+                TextField {
+                    text <=> root.edit-name;
+                    placeholder: "例如 JAVA_HOME";
+                    mono: true;
+                    horizontal-stretch: 1;
+                }
+            }
+            VerticalLayout {
+                spacing: 4px;
+                Label { text: "作用域"; color: Theme.tx3; font-size: 11px; }
+                Segmented3 { t0: "用户"; t1: "系统"; t2: "会话"; width: 180px; current <=> root.edit-scope-mode; }
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            Label { text: "值"; color: Theme.tx3; font-size: 11px; }
+            TextField {
+                text <=> root.edit-value;
+                placeholder: "变量值";
+                mono: true;
+                height: 34px;
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Label { text: "可见范围"; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
+            Segmented3 { t0: "所有应用"; t1: "已授权"; t2: "仅自身"; current <=> root.edit-visibility; }
+        }
+        OptionRow {
+            title: "敏感值"; detail: "在列表中遮罩显示";
+            Toggle { checked <=> root.edit-sensitive; }
+        }
+        if root.error != "": Label { text: root.error; color: Theme.warn; font-size: 11.5px; }
+        HorizontalLayout {
+            spacing: 8px;
+            LinkButton {
+                text: "取消"; btn-width: 68px;
+                clicked => { root.form-open = false; root.error = ""; root.status = "已取消编辑"; }
+            }
+            LinkButton {
+                text: "保存"; btn-width: 68px;
+                clicked => {
+                    root.edit-scope = root.edit-scope-mode == 0 ? "用户" : (root.edit-scope-mode == 1 ? "系统" : "会话");
+                    if root.edit-name == "" || root.edit-value == "" {
+                        root.error = "名称和值均不能为空";
+                    } else if root.edit-name == " " || root.edit-name == "=" {
+                        root.error = "名称不能包含空格或等号";
+                    } else if root.editing-index < 0 && root.variable-count >= root.variables.length {
+                        root.error = "变量数量已达本页上限";
+                    } else {
+                        if root.editing-index < 0 {
+                                root.variables[root.variable-count] = {
+                                    name: root.edit-name,
+                                    value: root.edit-value,
+                                    scope: root.edit-scope,
+                                    visibility: root.edit-visibility == 0 ? "所有应用" : (root.edit-visibility == 1 ? "已授权应用" : "仅自身"),
+                                    sensitive: root.edit-sensitive,
+                                    active: true
+                                };
+                                root.variable-count = root.variable-count + 1;
+                            } else {
+                                root.variables[root.editing-index].name = root.edit-name;
+                                root.variables[root.editing-index].value = root.edit-value;
+                                root.variables[root.editing-index].scope = root.edit-scope;
+                                root.variables[root.editing-index].visibility = root.edit-visibility == 0 ? "所有应用" : (root.edit-visibility == 1 ? "已授权应用" : "仅自身");
+                                root.variables[root.editing-index].sensitive = root.edit-sensitive;
+                            }
+                            root.status = root.edit-name + " 已保存";
+                            root.form-open = false;
+                            root.copied = false;
+                        }
+                    }
+                }
+            }
+        }
+
+    Section {
+        title: "导入与导出";
+        OptionRow {
+            title: "导出"; detail: "把当前作用域的变量保存为 .env 文本";
+            LinkButton {
+                text: root.copied ? "已复制" : "复制到剪贴板"; btn-width: 106px;
+                clicked => { root.copied = true; root.status = "当前作用域的变量已复制到剪贴板"; }
+            }
+        }
+    }
+}

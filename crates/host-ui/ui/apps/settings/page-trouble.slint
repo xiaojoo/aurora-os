@@ -1,0 +1,200 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { ProgressBar } from "../../components/progress-bar.slint";
+import { Theme } from "../../theme/theme.slint";
+
+struct Diagnostic {
+    name: string,
+    detail: string,
+    result: string,
+}
+
+struct CrashReport {
+    kind: string,
+    title: string,
+    detail: string,
+    resolved: bool,
+}
+
+component PageHeader inherits VerticalLayout {
+    callback back();
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 8px;
+        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
+        Label { text: "系统与诊断  /  疑难解答"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    }
+    Label { text: "疑难解答"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
+}
+
+component DiagnosticRow inherits Rectangle {
+    in property <Diagnostic> diagnostic;
+    in property <bool> running;
+    height: 54px;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 30px; height: 30px;
+            y: (parent.height - 30px) / 2;
+            border-radius: 8px;
+            background: root.diagnostic.result == "通过" ? Theme.hi-soft : (root.diagnostic.result == "警告" ? #F59E0B20 : Theme.bg3);
+            Label {
+                text: root.diagnostic.result == "通过" ? "✓" : (root.diagnostic.result == "警告" ? "!" : "·");
+                color: root.diagnostic.result == "通过" ? Theme.hi : (root.diagnostic.result == "警告" ? Theme.warn : Theme.tx3);
+                font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.diagnostic.name; color: Theme.tx; font-size: 12.5px; }
+            Label { text: root.running ? "正在检测…" : root.diagnostic.detail; color: Theme.tx3; font-size: 11px; }
+        }
+        Label {
+            text: root.diagnostic.result;
+            color: root.diagnostic.result == "通过" ? Theme.hi : (root.diagnostic.result == "警告" ? Theme.warn : Theme.tx3);
+            font-size: 11.5px; vertical-alignment: center;
+        }
+    }
+}
+
+component ReportRow inherits Rectangle {
+    in property <CrashReport> report;
+    in property <int> index;
+    in property <int> expanded;
+    callback expand(int);
+    height: 68px;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 54px; height: 24px;
+            y: (parent.height - 24px) / 2;
+            border-radius: 6px;
+            background: root.report.resolved ? Theme.hi-soft : #F59E0B20;
+            Label { text: root.report.kind; color: root.report.resolved ? Theme.hi : Theme.warn; font-size: 10.5px; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Label { text: root.report.title; color: Theme.tx; font-size: 12.5px; }
+            Label { text: root.report.detail; color: Theme.tx3; font-size: 10.5px; }
+        }
+        LinkButton { text: root.expanded == root.index ? "收起" : "查看"; btn-width: 58px; clicked => { root.expand(root.index); } }
+    }
+}
+
+export component PageTrouble inherits VerticalLayout {
+    callback back();
+    in-out property <[Diagnostic]> diagnostics: [
+        { name: "网络连接", detail: "待检测", result: "待检测" },
+        { name: "声音输出", detail: "待检测", result: "待检测" },
+        { name: "磁盘健康", detail: "待检测", result: "待检测" },
+        { name: "防火墙与安全启动", detail: "待检测", result: "待检测" },
+        { name: "系统更新", detail: "待检测", result: "待检测" }
+    ];
+    in-out property <[CrashReport]> reports: [
+        { kind: "内核", title: "kdump #5 · 11-25 03:12", detail: "rank20 锁等待超时 · 已自动重启", resolved: false },
+        { kind: "已解决", title: "kdump #4 · 11-22 21:40", detail: "AHCI 完成中断丢失", resolved: true }
+    ];
+    property <bool> running;
+    property <bool> finished;
+    property <int> current-check;
+    property <float> progress;
+    property <int> expanded-report: -1;
+    property <string> summary;
+    spacing: 8px;
+    alignment: start;
+
+    PageHeader { back => { root.back(); } }
+
+    Section {
+        title: "检测项目";
+        content-padding-top: 2px;
+        for diagnostic[i] in root.diagnostics: DiagnosticRow {
+            diagnostic: diagnostic;
+            running: root.running && root.current-check == i;
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            LinkButton {
+                text: root.running ? "检测中…" : (root.finished ? "重新检测" : "开始检测");
+                btn-width: 92px;
+                clicked => {
+                    root.running = true;
+                    root.finished = false;
+                    root.current-check = 0;
+                    root.progress = 0;
+                    root.summary = "";
+                    root.diagnostics[0].result = "待检测";
+                    root.diagnostics[0].detail = "等待检测";
+                    root.diagnostics[1].result = "待检测";
+                    root.diagnostics[1].detail = "等待检测";
+                    root.diagnostics[2].result = "待检测";
+                    root.diagnostics[2].detail = "等待检测";
+                    root.diagnostics[3].result = "待检测";
+                    root.diagnostics[3].detail = "等待检测";
+                    root.diagnostics[4].result = "待检测";
+                    root.diagnostics[4].detail = "等待检测";
+                    check-timer.running = true;
+                }
+            }
+            Label { text: root.summary == "" ? "5 项检查 · 约需 3 秒" : root.summary; color: root.summary == "" ? Theme.tx3 : Theme.hi; font-size: 11px; vertical-alignment: center; }
+        }
+        if root.running: ProgressBar { value: root.progress; }
+    }
+
+    Section {
+        title: "最近的崩溃报告";
+        content-padding-top: 2px;
+        for report[i] in root.reports: ReportRow {
+            report: report;
+            index: i;
+            expanded: root.expanded-report;
+            expand(index) => { root.expanded-report = root.expanded-report == index ? -1 : index; }
+        }
+        if root.expanded-report >= 0 && root.expanded-report < root.reports.length: Rectangle {
+            background: Theme.bg0;
+            border-radius: 7px;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 4px;
+                Label { text: "报告摘要"; color: Theme.tx3; font-size: 10.5px; }
+                Label {
+                    text: root.expanded-report == 0 ? "CPU0 在 rank20 自旋锁等待超过 5 秒；已保存 kdump 与 vmcore。建议查看 BACKLOG 的锁序审计记录。" : "AHCI 完成中断丢失后请求队列超时；后续修复已完成，当前磁盘健康检测通过。";
+                    color: Theme.tx2; font-size: 11px; wrap: word-wrap;
+                }
+                Label { text: "本地路径：/var/crash/" + (root.expanded-report == 0 ? "kdump-5" : "kdump-4"); color: Theme.hi; font-family: Theme.mono; font-size: 10.5px; }
+            }
+        }
+    }
+
+    check-timer := Timer {
+        interval: 550ms;
+        running: false;
+        triggered => {
+            if root.current-check < root.diagnostics.length {
+                if root.current-check == 1 {
+                    root.diagnostics[root.current-check].result = "警告";
+                    root.diagnostics[root.current-check].detail = "未检测到音频输出设备";
+                } else {
+                    root.diagnostics[root.current-check].result = "通过";
+                    root.diagnostics[root.current-check].detail = root.current-check == 0 ? "默认路由与 DNS 解析正常" : (root.current-check == 2 ? "NVMe 0/1 健康，无坏块" : (root.current-check == 3 ? "防火墙运行中，验签已执行" : "Aurora 0.9.3 已是最新"));
+                }
+                root.current-check = root.current-check + 1;
+                root.progress = root.current-check / root.diagnostics.length;
+            }
+            if root.current-check >= root.diagnostics.length {
+                self.running = false;
+                root.running = false;
+                root.finished = true;
+                root.summary = "检测完成 · 4 项通过，1 项警告";
+            }
+        }
+    }
+}

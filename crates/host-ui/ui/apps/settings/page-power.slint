@@ -1,0 +1,50 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { ProgressBar } from "../../components/progress-bar.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { Segmented3 } from "../../components/segmented3.slint";
+import { Theme } from "../../theme/theme.slint";
+
+export component PagePower inherits VerticalLayout {
+    in-out property <int> power-mode: 1;
+    in-out property <bool> show-battery-percent: true;
+    in-out property <int> display-off-ac: 0;
+    in-out property <int> sleep-battery: 0;
+    in-out property <int> lid-action: 0;
+    in-out property <int> power-button-action: 0;
+    spacing: 8px;
+    alignment: start;
+
+    Label { text: "电源"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+
+    Section {
+        title: "电源模式";
+        OptionRow { title: "模式"; Segmented3 { t0: "节能"; t1: "平衡"; t2: "性能"; current <=> root.power-mode; } }
+        OptionRow { title: "电池百分比"; detail: "在状态栏显示"; last: true; Toggle { checked <=> root.show-battery-percent; } }
+    }
+
+
+    Section {
+        title: "睡眠与关闭";
+        OptionRow { title: "接通电源时关闭显示器"; MiniSelect { options: ["5 分钟", "10 分钟", "从不"]; current <=> root.display-off-ac; box-width: 130px; } }
+        OptionRow { title: "使用电池时进入睡眠"; MiniSelect { options: ["15 分钟", "30 分钟", "从不"]; current <=> root.sleep-battery; box-width: 130px; } }
+        OptionRow { title: "合上盖子时"; MiniSelect { options: ["睡眠", "休眠", "不执行任何操作"]; current <=> root.lid-action; box-width: 130px; } }
+        OptionRow { title: "按下电源键时"; last: true; MiniSelect { options: ["关机", "睡眠", "询问"]; current <=> root.power-button-action; box-width: 130px; } }
+    }
+
+
+    Section {
+        title: "电池";
+        content-spacing: 8px;
+        content-padding-top: 8px;
+        content-padding-bottom: 8px;
+        ProgressBar { value: 0.82; height: 8px; }
+        HorizontalLayout {
+            spacing: 10px;
+            Label { text: "82%"; color: Theme.tx; font-size: 20px; font-family: Theme.mono; font-weight: 500; vertical-alignment: center; }
+            Label { text: "预计剩余 6 小时 12 分 · 健康度 94%"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+        }
+    }
+}

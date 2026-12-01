@@ -1,0 +1,48 @@
+// 设计令牌:与设计稿 CSS 变量 (--page-*) 一一对应。
+export global Theme {
+    // 背景层级
+    in-out property <color> bg0: #070C16;
+    in-out property <color> bg1: #0B1220;
+    in-out property <color> bg2: #111A2D;
+    in-out property <color> bg3: #18243B;
+    in-out property <color> line: #25324D;
+    in-out property <color> line-focus: #35507A;
+    // 文本
+    in-out property <color> tx: #E6EDF7;
+    in-out property <color> tx2: #9AA8C2;
+    in-out property <color> tx3: #62718F;
+    // 强调 / 状态
+    in-out property <color> hi: #2DD4BF;
+    in-out property <color> hi-d: #14A090;
+    in-out property <color> hi-soft: #2DD4BF24;
+    in-out property <color> warn: #F59E0B;
+    in-out property <color> on-hi: #04201C;
+    in-out property <color> term-bg: #050912;
+    // 面板 / 玻璃
+    in-out property <color> panel: #111A2DDB;
+    in-out property <color> bar: #0D182AE6;
+    in-out property <color> pop: #0B1220F7;
+    in-out property <color> glass: #3C50782E;
+    in-out property <color> glass-edge: #FFFFFF33;
+    in-out property <color> glass-tile: #FFFFFF1A;
+    in-out property <color> glass-sep: #FFFFFF2E;
+    in-out property <color> glass-ink: #F2F7FF;
+    in-out property <color> shadow: #0000008C;
+    // 窗口按钮
+    in-out property <color> dot-close: #FF5F57;
+    in-out property <color> dot-min: #FEBC2E;
+    in-out property <color> dot-max: #28C840;
+    // 字体
+    in-out property <string> font: "Noto Sans SC";
+    in-out property <string> mono: "JetBrains Mono";
+    in-out property <bool> dark: true;
+    in-out property <bool> reduce-transparency: false;
+    in-out property <float> glass-strength: 0.7;
+    in-out property <int> window-button-style: 0;
+    in-out property <bool> reduce-motion: false;
+    // 度量
+    in-out property <length> bar-h: 36px;
+    in-out property <length> appbar-h: 88px;
+    out property <length> titlebar-h: 34px;
+    out property <length> radius-window: 10px;
+}

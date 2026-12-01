@@ -151,6 +151,32 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn initrd_file(size: u32) -> Self {
+        Self {
+            name: [0; NAME_MAX], name_len: 0, long_name: [0; LONG_NAME_MAX], long_len: 0,
+            first_cluster: 0, size, attr: 0, is_root: false, entries_seen: 0, lfn_entries: 0,
+            lfn_bad: 0, long_truncated: false, create_tenths: 0, create_time: 0,
+            create_date: 0, access_date: 0, write_time: 0, write_date: 0,
+        }
+    }
+
+    pub fn initrd_dir() -> Self {
+        Self { is_root: true, attr: ATTR_DIR, ..Self::initrd_file(0) }
+    }
+
+    pub fn initrd_child(name: &[u8], is_dir: bool, size: u32) -> Self {
+        let mut e = Self::initrd_file(size);
+        e.attr = if is_dir { ATTR_DIR } else { 0 };
+        let n = name.len().min(LONG_NAME_MAX);
+        e.long_name[..n].copy_from_slice(&name[..n]);
+        e.long_len = n as u16;
+        e.long_truncated = n != name.len();
+        let short = name.len().min(NAME_MAX);
+        e.name[..short].copy_from_slice(&name[..short]);
+        e.name_len = short as u8;
+        e
+    }
+
     /// 8.3 短名（恒有）。
     pub fn name(&self) -> &[u8] {
         &self.name[..self.name_len as usize]

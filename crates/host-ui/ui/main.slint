@@ -1,0 +1,1265 @@
+// Aurora Desktop 入口:仅负责组合各模块,不含具体视觉实现。
+//   theme/       设计令牌
+//   components/  通用原子控件
+//   shell/       桌面壳(图标、小组件、Dock、任务栏、弹层)
+//   apps/        应用窗口(终端、文件、设置)
+import { Label } from "components/label.slint";
+import { Theme } from "theme/theme.slint";
+import { DesktopIcons } from "shell/desktop-icons.slint";
+import { Widgets } from "shell/widgets.slint";
+import { Dock } from "shell/dock.slint";
+import { TaskBar } from "shell/task-bar.slint";
+import { ControlCenter } from "shell/control-center.slint";
+import { NotificationCenter } from "shell/notification-center.slint";
+import { Launcher } from "shell/launcher.slint";
+import { PowerMenu } from "shell/power-menu.slint";
+import { DesktopContextMenu, IconContextMenu } from "shell/context-menu.slint";
+import { NetworkPopup } from "shell/network-popup.slint";
+import { CalendarPopup } from "shell/calendar-popup.slint";
+import { TerminalApp } from "apps/terminal-app.slint";
+import { FilesApp } from "apps/files-app.slint";
+import { FileEntry } from "apps/files-app.slint";
+import { TrashApp } from "apps/trash-app.slint";
+import { TrashEntry } from "apps/trash-app.slint";
+import { MusicApp } from "apps/music-app.slint";
+import { SettingsApp } from "apps/settings-app.slint";
+import { BrowserApp } from "apps/browser-app.slint";
+import { BrowserTab } from "apps/browser-app.slint";
+import { EditorApp } from "apps/editor-app.slint";
+import { EditorTab } from "apps/editor-app.slint";
+import { PhotosApp } from "apps/photos-app.slint";
+import { MonitorApp } from "apps/monitor-app.slint";
+import { ProcRowData } from "apps/monitor-app.slint";
+import { CalendarApp } from "apps/calendar-app.slint";
+import { CalculatorApp } from "apps/calculator-app.slint";
+import { MailApp, MailItem } from "apps/mail-app.slint";
+import { MapsApp, PlaceItem } from "apps/maps-app.slint";
+import { DiskApp } from "apps/disk-app.slint";
+import { StoreApp, AppItem } from "apps/store-app.slint";
+import { SecurityApp } from "apps/security-app.slint";
+import { CameraApp } from "apps/camera-app.slint";
+import { BootSplash } from "shell/boot/boot-splash.slint";
+import { LockScreen } from "shell/boot/lock-screen.slint";
+import { LoginScreen } from "shell/boot/login-screen.slint";
+import { OobeScreen } from "shell/boot/oobe-screen.slint";
+import { PowerVeil } from "shell/boot/power-veil.slint";
+import { RecoveryScreen } from "shell/boot/recovery-screen.slint";
+import { TerminalLine } from "apps/terminal-app.slint";
+export { TerminalLine }
+export { BrowserTab }
+export { EditorTab }
+export { ProcRowData }
+export { MailItem }
+export { PlaceItem }
+export { AppItem }
+
+export component MainWindow inherits Window {
+    width: 1280px;
+    height: 800px;
+    title: "Aurora Desktop";
+    background: Theme.bg1;
+    no-frame: true;
+
+    // ---- 与 Rust 的接口(保持不变) ----
+    in property <string> terminal-output: "";
+    in property <[TerminalLine]> terminal-lines: [];
+    in property <string> current-time: "20:21";
+    in property <string> current-date: "2026/11/28";
+    in property <string> widget-date: "2026年11月28日 周六";
+    in property <int> today-year: 2026;
+    in property <int> today-month: 11;
+    in property <int> today-day: 29;
+    in-out property <string> terminal-input: "";
+    in property <[FileEntry]> file-entries: [];
+    in property <[bool]> file-selection: [];
+    in-out property <string> file-path: "/home/aurora/Documents";
+    in property <bool> file-can-back: false;
+    in property <bool> file-can-forward: false;
+    in property <bool> file-can-up: true;
+    in property <int> file-sort-key: 0;
+    in property <bool> file-sort-ascending: true;
+    in property <int> file-count: 0;
+    in property <int> file-selected-count: 0;
+    in property <string> file-selected-name: "";
+    in property <bool> file-can-paste: false;
+    in property <bool> file-cut-state: false;
+    in property <[TrashEntry]> trash-entries: [];
+    in property <int> trash-count: 0;
+    in-out property <string> file-error: "";
+    in property <string> calc-display: "0";
+    in property <string> calc-history: "";
+    in property <bool> calc-error: false;
+    in property <int> calc-active-op: 0;
+    in property <bool> calc-all-clear: true;
+    callback calc-key(int);
+    in property <[BrowserTab]> browser-tabs: [];
+    in property <string> browser-url: "aurora://start";
+    in property <int> browser-page-kind: 0;
+    in property <string> browser-page-title: "起始页";
+    in property <string> browser-page-body: "";
+    in property <bool> browser-can-back: false;
+    in property <bool> browser-can-forward: false;
+    in property <int> browser-blocked: 0;
+    callback browser-navigate(string);
+    callback browser-back();
+    callback browser-forward();
+    callback browser-reload();
+    callback browser-home();
+    callback browser-new-tab();
+    callback browser-select-tab(int);
+    callback browser-close-tab(int);
+    in property <[EditorTab]> editor-tabs: [];
+    in property <string> editor-content: "";
+    in property <int> editor-line-count: 1;
+    in property <string> editor-line-numbers: "1";
+    in property <int> editor-char-count: 0;
+    in property <string> editor-language: "纯文本";
+    in property <string> editor-save-status: "已保存";
+    in property <bool> editor-dirty: false;
+    in property <int> editor-match-count: 0;
+    in property <int> editor-current-match: 0;
+    in property <bool> editor-can-undo: false;
+    in property <bool> editor-can-redo: false;
+    in property <int> editor-cursor-line: 1;
+    in property <int> editor-cursor-column: 1;
+    in property <styled-text> editor-highlighted;
+    callback editor-text-edited(string);
+    callback editor-select-tab(int);
+    callback editor-close-tab(int);
+    callback editor-new-doc();
+    callback editor-save();
+    callback editor-undo();
+    callback editor-redo();
+    callback editor-cursor(int);
+    callback editor-find-changed(string);
+    callback editor-find-next();
+    callback editor-find-prev();
+    in property <[float]> monitor-cpu-history: [];
+    in property <[float]> monitor-mem-history: [];
+    in property <string> monitor-cpu-text: "0%";
+    in property <string> monitor-mem-text: "0 / 16 GB";
+    in property <float> monitor-cpu-ratio: 0;
+    in property <float> monitor-mem-ratio: 0;
+    in property <[ProcRowData]> monitor-rows: [];
+    in property <int> monitor-sort-key: 2;
+    in property <bool> monitor-sort-asc: false;
+    in property <bool> monitor-can-end: false;
+    in property <string> monitor-summary: "";
+    callback monitor-sort(int);
+    callback monitor-select(int);
+    callback monitor-end();
+    in property <image> photo-preview-image;
+    in property <int> photo-index: 0;
+    in property <float> photo-zoom: 1.0;
+    in property <int> photo-rotation: 0;
+    in property <bool> photo-show-info: false;
+    in property <bool> photo-show-strip: true;
+    callback photo-previous();
+    callback photo-next();
+    callback photo-zoom-in();
+    callback photo-zoom-out();
+    callback photo-rotate();
+    callback photo-reset-view();
+    callback photo-select(int);
+    callback photo-toggle-info();
+    callback photo-toggle-strip();
+    in property <[MailItem]> mail-list: [];
+    in property <int> mail-folder: 0;
+    in property <string> mail-folder-name: "收件箱";
+    in property <int> mail-folder-count: 0;
+    in property <int> mail-unread-count: 0;
+    in property <bool> mail-has-selection: false;
+    in property <MailItem> mail-selected: { id: 0, who: "", initial: "", subject: "", body: "", time: "", unread: false, active: false };
+    in property <string> mail-notice: "";
+    callback mail-open-folder(int);
+    callback mail-select(int);
+    callback mail-archive();
+    callback mail-delete();
+    callback mail-restore();
+    callback mail-toggle-unread();
+    callback mail-send(string, string, string);
+    in property <[PlaceItem]> maps-list: [];
+    in property <int> maps-match-count: 0;
+    in property <bool> maps-has-selection: false;
+    in property <string> maps-selected-name: "";
+    in property <int> maps-selected-minutes: 0;
+    in property <float> maps-selected-km: 0;
+    in property <float> maps-selected-wx: 0;
+    in property <float> maps-selected-wy: 0;
+    in property <float> maps-zoom: 1.0;
+    in property <float> maps-center-x: 500;
+    in property <float> maps-center-y: 300;
+    callback maps-query(string);
+    callback maps-pick(int);
+    callback maps-zoom-in();
+    callback maps-zoom-out();
+    callback maps-locate();
+    in property <[AppItem]> store-list: [];
+    in property <int> store-section: 0;
+    in property <string> store-section-title: "推荐";
+    in property <int> store-category: 0;
+    in property <int> store-update-count: 0;
+    in property <bool> store-show-banner: true;
+    callback store-set-section(int);
+    callback store-set-category(int);
+    callback store-query(string);
+    callback store-act(int);
+    callback store-update-all();
+    // 桌面图标布局:Rust(src/desktop.rs)负责吸附与避让重叠,12 项 [x0,y0,x1,y1,...]
+    in property <[length]> desktop-layout: [];
+    in property <[float]> dock-scales: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    in property <[float]> dock-offsets: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    in-out property <bool> dock-animating: false;
+    property <bool> reduce-motion: false;
+    callback dock-hover(float);
+    callback dock-leave();
+    callback dock-tick() -> bool;
+    callback dock-set-reduced(bool);
+    callback desktop-drop(int, [length]);
+    callback desktop-arrange();
+    callback desktop-area(length, length);
+    callback run-command(string);
+    pure callback search-match(string, string) -> bool;
+    callback file-navigate(string);
+    callback file-back();
+    callback file-forward();
+    callback file-up();
+    callback file-select(int, bool, bool);
+    callback file-activate(int);
+    callback file-sort(int);
+    callback file-new-folder();
+    callback file-new-text();
+    callback file-delete();
+    callback file-rename(string);
+    callback file-copy();
+    callback file-cut();
+    callback file-paste();
+    callback trash-restore(int);
+    callback trash-purge(int);
+    callback trash-empty();
+    callback open-file-app(int);
+    callback quit();
+
+    // ---- 壳层状态 ----
+    property <bool> launcher-open: false;
+    property <bool> control-center-open: false;
+    property <bool> notifications-open: false;
+    property <bool> power-open: false;
+    property <bool> notifications-cleared: false;
+    property <bool> network-open: false;
+    property <bool> calendar-popup-open: false;
+    property <bool> net-wifi-on: true;
+    property <int> net-connected: 0;
+    // 右键菜单:0 = 无,1 = 桌面空白处,2 = 图标
+    property <int> ctx-kind: 0;
+    property <length> ctx-x: 0px;
+    property <length> ctx-y: 0px;
+    property <int> ctx-icon: -1;
+    // 0 = files, 1 = terminal, 2 = settings;最后一次聚焦的窗口位于最上层
+    property <int> focused: 0;
+
+    // ---- 窗口状态 ----
+    property <bool> files-open: true;
+    property <bool> files-minimized: false;
+    property <bool> files-maximized: false;
+    property <bool> files-fullscreen: false;
+    property <length> files-x: 150px;
+    property <length> files-y: 70px;
+
+    property <bool> term-open: true;
+    property <bool> term-minimized: false;
+    property <bool> term-maximized: false;
+    property <bool> term-fullscreen: false;
+    property <length> term-x: 400px;
+    property <length> term-y: 210px;
+
+    property <bool> settings-open: false;
+    property <string> settings-page: "overview";
+    property <bool> settings-minimized: false;
+    property <bool> settings-maximized: false;
+    property <bool> settings-fullscreen: false;
+    property <length> settings-x: 140px;
+    property <length> settings-y: 44px;
+
+    property <bool> browser-open: false;
+    property <bool> browser-minimized: false;
+    property <bool> browser-maximized: false;
+    property <bool> browser-fullscreen: false;
+    property <length> browser-x: 170px;
+    property <length> browser-y: 48px;
+
+    property <bool> editor-open: false;
+    property <bool> editor-minimized: false;
+    property <bool> editor-maximized: false;
+    property <bool> editor-fullscreen: false;
+    property <length> editor-x: 200px;
+    property <length> editor-y: 70px;
+
+    property <bool> photos-open: false;
+    property <bool> photos-minimized: false;
+    property <bool> photos-maximized: false;
+    property <bool> photos-fullscreen: false;
+    property <length> photos-x: 230px;
+    property <length> photos-y: 56px;
+
+    property <bool> monitor-open: false;
+    property <bool> monitor-minimized: false;
+    property <bool> monitor-maximized: false;
+    property <bool> monitor-fullscreen: false;
+    property <length> monitor-x: 260px;
+    property <length> monitor-y: 60px;
+
+    property <bool> calendar-open: false;
+    property <bool> calendar-minimized: false;
+    property <bool> calendar-maximized: false;
+    property <bool> calendar-fullscreen: false;
+    property <length> calendar-x: 190px;
+    property <length> calendar-y: 50px;
+
+    property <bool> calculator-open: false;
+    property <bool> calculator-minimized: false;
+    property <bool> calculator-maximized: false;
+    property <bool> calculator-fullscreen: false;
+    property <length> calculator-x: 420px;
+    property <length> calculator-y: 70px;
+
+    property <bool> mail-open: false;
+    property <bool> mail-minimized: false;
+    property <bool> mail-maximized: false;
+    property <bool> mail-fullscreen: false;
+    property <length> mail-x: 170px;
+    property <length> mail-y: 48px;
+
+    property <bool> maps-open: false;
+    property <bool> maps-minimized: false;
+    property <bool> maps-maximized: false;
+    property <bool> maps-fullscreen: false;
+    property <length> maps-x: 200px;
+    property <length> maps-y: 50px;
+
+    property <bool> disk-open: false;
+    property <bool> disk-minimized: false;
+    property <bool> disk-maximized: false;
+    property <bool> disk-fullscreen: false;
+    property <length> disk-x: 210px;
+    property <length> disk-y: 52px;
+
+    property <bool> store-open: false;
+    property <bool> store-minimized: false;
+    property <bool> store-maximized: false;
+    property <bool> store-fullscreen: false;
+    property <length> store-x: 160px;
+    property <length> store-y: 44px;
+
+    property <bool> security-open: false;
+    property <bool> security-minimized: false;
+    property <bool> security-maximized: false;
+    property <bool> security-fullscreen: false;
+    property <length> security-x: 220px;
+    property <length> security-y: 54px;
+
+    property <bool> camera-open: false;
+    property <bool> camera-minimized: false;
+    property <bool> camera-maximized: false;
+    property <bool> camera-fullscreen: false;
+    property <length> camera-x: 250px;
+    property <length> camera-y: 54px;
+
+    property <bool> trash-open: false;
+    property <bool> trash-minimized: false;
+    property <bool> trash-maximized: false;
+    property <bool> trash-fullscreen: false;
+    property <length> trash-x: 260px;
+    property <length> trash-y: 76px;
+
+    property <bool> music-open: false;
+    property <bool> music-minimized: false;
+    property <bool> music-maximized: false;
+    property <bool> music-fullscreen: false;
+    property <length> music-x: 250px;
+    property <length> music-y: 60px;
+
+    // 最大化时可用区域 = 整屏 - Dock 区 - 任务栏
+    // 任一窗口全屏:隐藏 Dock / 任务栏 / 桌面层
+    property <bool> any-fullscreen: (root.files-open && !root.files-minimized && root.files-fullscreen)
+        || (root.term-open && !root.term-minimized && root.term-fullscreen)
+        || (root.settings-open && !root.settings-minimized && root.settings-fullscreen)
+        || (root.browser-open && !root.browser-minimized && root.browser-fullscreen)
+        || (root.editor-open && !root.editor-minimized && root.editor-fullscreen)
+        || (root.photos-open && !root.photos-minimized && root.photos-fullscreen)
+        || (root.monitor-open && !root.monitor-minimized && root.monitor-fullscreen)
+        || (root.calendar-open && !root.calendar-minimized && root.calendar-fullscreen)
+        || (root.calculator-open && !root.calculator-minimized && root.calculator-fullscreen)
+        || (root.mail-open && !root.mail-minimized && root.mail-fullscreen)
+        || (root.maps-open && !root.maps-minimized && root.maps-fullscreen)
+        || (root.disk-open && !root.disk-minimized && root.disk-fullscreen)
+        || (root.store-open && !root.store-minimized && root.store-fullscreen)
+        || (root.security-open && !root.security-minimized && root.security-fullscreen)
+        || (root.camera-open && !root.camera-minimized && root.camera-fullscreen)
+        || (root.trash-open && !root.trash-minimized && root.trash-fullscreen)
+        || (root.music-open && !root.music-minimized && root.music-fullscreen);
+    property <bool> alt-down: false;
+    // 0..5 对应"显示与外观"页里的壁纸选择(极光/黄昏/深海/森林/夜空/沙丘)
+    property <int> wallpaper: 0;
+
+    // ---- 全局外观状态:显示设置直接绑定到这里 ----
+    property <bool> dark: true;
+    property <int> accent: 0;
+    property <int> taskbar-style: 0;
+    property <int> window-button-style: 0;
+    property <float> bar-opacity: 0.92;
+    property <float> glass-strength: 0.7;
+    property <bool> reduce-transparency: false;
+    property <bool> dock-magnify: true;
+
+    function apply-appearance() {
+        Theme.dark = root.dark;
+        Theme.reduce-transparency = root.reduce-transparency;
+        Theme.glass-strength = root.glass-strength;
+        Theme.window-button-style = root.window-button-style;
+        Theme.bar-h = root.taskbar-style == 1 ? 48px : 36px;
+        Theme.appbar-h = root.taskbar-style == 1 ? 0px : 88px;
+        if root.dark {
+            Theme.bg0 = #070C16;
+            Theme.bg1 = #0B1220;
+            Theme.bg2 = #111A2D;
+            Theme.bg3 = #18243B;
+            Theme.line = #25324D;
+            Theme.line-focus = #35507A;
+            Theme.tx = #E6EDF7;
+            Theme.tx2 = #9AA8C2;
+            Theme.tx3 = #62718F;
+            Theme.warn = #F59E0B;
+            Theme.panel = root.reduce-transparency ? #111A2D : #111A2DDB;
+            Theme.pop = root.reduce-transparency ? #0B1220 : #0B1220F7;
+            Theme.bar = root.reduce-transparency ? #0D182A : #0D182AE6;
+            Theme.glass = root.reduce-transparency ? #111A2D
+                : (root.glass-strength < 0.34 ? #3C50781A : (root.glass-strength < 0.67 ? #3C50782E : #3C50784D));
+            Theme.glass-edge = #FFFFFF33;
+            Theme.glass-tile = #FFFFFF1A;
+            Theme.glass-sep = #FFFFFF2E;
+            Theme.glass-ink = #F2F7FF;
+            Theme.shadow = #0000008C;
+        } else {
+            Theme.bg0 = #E4EAF3;
+            Theme.bg1 = #F3F6FB;
+            Theme.bg2 = #FFFFFF;
+            Theme.bg3 = #E8EEF6;
+            Theme.line = #CBD5E3;
+            Theme.line-focus = #8FB3D9;
+            Theme.tx = #0F1B2D;
+            Theme.tx2 = #3A4B67;
+            Theme.tx3 = #5F6F8B;
+            Theme.warn = #9A5B00;
+            Theme.panel = root.reduce-transparency ? #FFFFFF : #FFFFFFE0;
+            Theme.pop = root.reduce-transparency ? #FFFFFF : #FFFFFFFA;
+            Theme.bar = root.reduce-transparency ? #E6EFFA : #E6EFFAF0;
+            Theme.glass = root.reduce-transparency ? #FFFFFF
+                : (root.glass-strength < 0.34 ? #FFFFFF2E : (root.glass-strength < 0.67 ? #FFFFFF57 : #FFFFFF8C));
+            Theme.glass-edge = #FFFFFFBF;
+            Theme.glass-tile = #FFFFFF6B;
+            Theme.glass-sep = #2846782E;
+            Theme.glass-ink = #1B2A44;
+            Theme.shadow = #1E325A38;
+        }
+        if root.accent == 1 {
+            Theme.hi = root.dark ? #60A5FA : #2563EB;
+            Theme.hi-d = root.dark ? #3B82F6 : #1D4ED8;
+            Theme.hi-soft = #60A5FA29;
+            Theme.on-hi = #0B1220;
+        } else if root.accent == 2 {
+            Theme.hi = root.dark ? #F59E0B : #B45309;
+            Theme.hi-d = root.dark ? #D97706 : #92400E;
+            Theme.hi-soft = #F59E0B29;
+            Theme.on-hi = #1B1305;
+        } else if root.accent == 3 {
+            Theme.hi = root.dark ? #A78BFA : #7C3AED;
+            Theme.hi-d = root.dark ? #8B5CF6 : #6D28D9;
+            Theme.hi-soft = #A78BFA29;
+            Theme.on-hi = #160B2E;
+        } else {
+            Theme.hi = root.dark ? #2DD4BF : #0B7F72;
+            Theme.hi-d = root.dark ? #14A090 : #0B7F72;
+            Theme.hi-soft = #2DD4BF24;
+            Theme.on-hi = root.dark ? #04201C : #FFFFFF;
+        }
+    }
+
+    init => { root.apply-appearance(); }
+    changed dark => { root.apply-appearance(); }
+    changed accent => { root.apply-appearance(); }
+    changed taskbar-style => { root.apply-appearance(); }
+    changed reduce-transparency => { root.apply-appearance(); }
+    changed glass-strength => { root.apply-appearance(); }
+    changed window-button-style => { root.apply-appearance(); }
+    changed reduce-motion => { Theme.reduce-motion = root.reduce-motion; root.dock-set-reduced(root.reduce-motion); }
+
+    // 开机层状态机:""=桌面 "boot"=开机动画 "oobe"=首次向导 "login"=登录
+    //   "lock"=锁屏 "sleep"=睡眠遮罩 "off"=关机遮罩 "recovery"=恢复环境
+    property <string> boot-stage: "";
+    property <float> boot-progress: 0.0;
+
+    property <length> work-height: root.height - Theme.appbar-h - Theme.bar-h;
+
+    function close-popups() {
+        root.launcher-open = false;
+        root.control-center-open = false;
+        root.notifications-open = false;
+        root.power-open = false;
+        root.network-open = false;
+        root.calendar-popup-open = false;
+        root.ctx-kind = 0;
+    }
+    function show-files() { root.files-open = true; root.files-minimized = false; root.focused = 0; root.close-popups(); }
+    // 任务栏左侧显示当前聚焦窗口的名称
+    function focus-name() -> string {
+        if root.focused == 0 && root.files-open && !root.files-minimized { return "文件"; }
+        if root.focused == 1 && root.term-open && !root.term-minimized { return "终端"; }
+        if root.focused == 2 && root.settings-open && !root.settings-minimized { return "设置"; }
+        if root.focused == 3 && root.browser-open && !root.browser-minimized { return "浏览器"; }
+        if root.focused == 4 && root.editor-open && !root.editor-minimized { return "文本编辑"; }
+        if root.focused == 5 && root.photos-open && !root.photos-minimized { return "图片"; }
+        if root.focused == 6 && root.monitor-open && !root.monitor-minimized { return "任务监视器"; }
+        if root.focused == 7 && root.calendar-open && !root.calendar-minimized { return "日历"; }
+        if root.focused == 8 && root.calculator-open && !root.calculator-minimized { return "计算器"; }
+        if root.focused == 9 && root.mail-open && !root.mail-minimized { return "邮件"; }
+        if root.focused == 10 && root.maps-open && !root.maps-minimized { return "地图"; }
+        if root.focused == 11 && root.disk-open && !root.disk-minimized { return "磁盘工具"; }
+        if root.focused == 12 && root.store-open && !root.store-minimized { return "软件中心"; }
+        if root.focused == 13 && root.security-open && !root.security-minimized { return "安全中心"; }
+        if root.focused == 14 && root.camera-open && !root.camera-minimized { return "相机"; }
+        if root.focused == 15 && root.trash-open && !root.trash-minimized { return "回收站"; }
+        if root.focused == 16 && root.music-open && !root.music-minimized { return "音乐"; }
+        return "桌面";
+    }
+    function show-files-at(path: string) { root.file-navigate(path); root.show-files(); }
+    function show-terminal() { root.term-open = true; root.term-minimized = false; root.focused = 1; root.close-popups(); }
+    function show-settings() { root.settings-open = true; root.settings-minimized = false; root.focused = 2; root.close-popups(); }
+    function show-browser() { root.browser-open = true; root.browser-minimized = false; root.focused = 3; root.close-popups(); }
+    function show-editor() { root.editor-open = true; root.editor-minimized = false; root.focused = 4; root.close-popups(); }
+    function show-photos() { root.photos-open = true; root.photos-minimized = false; root.focused = 5; root.close-popups(); }
+    function show-monitor() { root.monitor-open = true; root.monitor-minimized = false; root.focused = 6; root.close-popups(); }
+    function show-calendar() { root.calendar-open = true; root.calendar-minimized = false; root.focused = 7; root.close-popups(); }
+    function show-calculator() { root.calculator-open = true; root.calculator-minimized = false; root.focused = 8; root.close-popups(); }
+    function show-mail() { root.mail-open = true; root.mail-minimized = false; root.focused = 9; root.close-popups(); }
+    function show-maps() { root.maps-open = true; root.maps-minimized = false; root.focused = 10; root.close-popups(); }
+    function show-disk() { root.disk-open = true; root.disk-minimized = false; root.focused = 11; root.close-popups(); }
+    function show-store() { root.store-open = true; root.store-minimized = false; root.focused = 12; root.close-popups(); }
+    function show-security() { root.security-open = true; root.security-minimized = false; root.focused = 13; root.close-popups(); }
+    function show-camera() { root.camera-open = true; root.camera-minimized = false; root.focused = 14; root.close-popups(); }
+    function show-trash() { root.trash-open = true; root.trash-minimized = false; root.focused = 15; root.close-popups(); }
+    function show-music() { root.music-open = true; root.music-minimized = false; root.focused = 16; root.close-popups(); }
+    function activate-launcher(action: int) {
+        if action == 0 { root.show-files(); }
+        else if action == 1 { root.show-terminal(); }
+        else if action == 2 { root.show-monitor(); }
+        else if action == 3 { root.settings-page = "overview"; root.show-settings(); }
+        else if action == 4 { root.show-browser(); }
+        else if action == 5 { root.show-editor(); }
+        else if action == 6 { root.show-photos(); }
+        else if action == 7 { root.show-calculator(); }
+        else if action == 8 { root.show-calendar(); }
+        else if action == 9 { root.show-music(); }
+        else if action == 10 { root.show-camera(); }
+        else if action == 11 { root.show-mail(); }
+        else if action == 12 { root.show-maps(); }
+        else if action == 13 { root.show-store(); }
+        else if action == 14 { root.show-security(); }
+        else if action == 15 { root.show-disk(); }
+        else if action == 16 { root.settings-page = "access"; root.show-settings(); }
+        else if action == 17 { root.settings-page = "system"; root.show-settings(); }
+    }
+
+    function handle-file-app(app: int) {
+        if app == 0 { root.show-editor(); }
+        else if app == 1 { root.show-photos(); }
+        else if app == 2 { root.show-browser(); }
+        else if app == 3 { root.show-music(); }
+    }
+
+    // ---- 背景:默认壁纸用原图,其余 5 种用设计稿的渐变色近似 ----
+    if root.wallpaper == 0: Image {
+        source: @image-url("assets/wallpaper.png");
+        width: 100%;
+        height: 100%;
+        image-fit: cover;
+    }
+    if root.wallpaper == 1: Rectangle { width: 100%; height: 100%; background: @linear-gradient(180deg, #f2b36b, #d9777a 50%, #41507e); }
+    if root.wallpaper == 2: Rectangle { width: 100%; height: 100%; background: @linear-gradient(180deg, #bfe3f5, #4f9bd1 55%, #1b4f86); }
+    if root.wallpaper == 3: Rectangle { width: 100%; height: 100%; background: @linear-gradient(160deg, #2f6b4a, #173a2c); }
+    if root.wallpaper == 4: Rectangle { width: 100%; height: 100%; background: @linear-gradient(180deg, #0b1030, #3b2a77 70%, #c76a9a); }
+    if root.wallpaper == 5: Rectangle { width: 100%; height: 100%; background: @linear-gradient(170deg, #f3d9a8, #d49a5c); }
+    Label {
+        text: "aurora";
+        x: root.width - self.width - 40px;
+        y: root.height - Theme.bar-h - 210px;
+        width: 460px;
+        color: #2DD4BF14;
+        font-family: Theme.mono;
+        font-size: 120px;
+        horizontal-alignment: right;
+    }
+
+    // ---- 桌面层 ----
+    desk-bg := TouchArea {
+        width: 100%; height: 100%;
+        clicked => { icons.selected = -1; root.close-popups(); }
+    }
+    icons := DesktopIcons {
+        visible: !root.any-fullscreen;
+        width: root.width;
+        height: root.work-height;
+        area-height: root.work-height;
+        open-files-at(path) => { root.show-files-at(path); }
+        open-terminal => { root.show-terminal(); }
+        open-editor => { root.show-editor(); }
+        open-trash => { root.show-trash(); }
+        escape-pressed => { root.close-popups(); }
+        layout: root.desktop-layout;
+        drop-icons(mask, pos) => { root.desktop-drop(mask, pos); }
+        arrange-requested => { root.desktop-arrange(); }
+        area-changed(w, h) => { root.desktop-area(w, h); }
+        toggle-launcher-key => {
+            let o = !root.launcher-open;
+            root.close-popups();
+            root.launcher-open = o;
+        }
+        context-menu(kind, index, mx, my) => {
+            root.close-popups();
+            root.ctx-kind = kind == 0 ? 1 : 2;
+            root.ctx-icon = index;
+            // 放得下就贴鼠标右下;右边放不下就向左翻,下边放不下就向上翻
+            root.ctx-x = mx + (kind == 0 ? 188px : 150px) + 6px > root.width ? mx - (kind == 0 ? 188px : 150px) : mx;
+            root.ctx-y = my + (kind == 0 ? 236px : 134px) + 6px > root.work-height ? Math.max(6px, my - (kind == 0 ? 236px : 134px)) : my;
+        }
+    }
+    Widgets {
+        visible: !root.any-fullscreen;
+        x: root.width - self.width - 18px;
+        y: 16px;
+        time: root.current-time;
+        date: root.widget-date;
+    }
+
+    // ---- 应用窗口:每个应用只声明一次(保留自身状态),用 z 控制层级 ----
+    if root.files-open: FilesApp {
+        visible: !root.files-minimized;
+        z: root.files-fullscreen ? 200 : (root.focused == 0 ? 100 : 1);
+        focused: root.focused == 0;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.files-x; win-y <=> root.files-y;
+        maximized <=> root.files-maximized;
+        fullscreen <=> root.files-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        entries: root.file-entries;
+        selection: root.file-selection;
+        path <=> root.file-path;
+        can-back: root.file-can-back;
+        can-forward: root.file-can-forward;
+        can-up: root.file-can-up;
+        sort-key: root.file-sort-key;
+        sort-ascending: root.file-sort-ascending;
+        count: root.file-count;
+        selected-count: root.file-selected-count;
+        selected-name: root.file-selected-name;
+        can-paste: root.file-can-paste;
+        cut-state: root.file-cut-state;
+        error <=> root.file-error;
+        navigate(p) => { root.file-navigate(p); }
+        back => { root.file-back(); }
+        forward => { root.file-forward(); }
+        up => { root.file-up(); }
+        select(i, ctrl, shift) => { root.file-select(i, ctrl, shift); }
+        activate(i) => { root.file-activate(i); }
+        sort(k) => { root.file-sort(k); }
+        new-folder => { root.file-new-folder(); }
+        new-text => { root.file-new-text(); }
+        delete => { root.file-delete(); }
+        rename(name) => { root.file-rename(name); }
+        copy => { root.file-copy(); }
+        cut => { root.file-cut(); }
+        paste => { root.file-paste(); }
+        open-app(a) => { root.handle-file-app(a); }
+        close => { root.files-open = false; }
+        minimize => { root.files-minimized = true; }
+        focus-requested => { root.focused = 0; }
+    }
+    if root.term-open: TerminalApp {
+        visible: !root.term-minimized;
+        z: root.term-fullscreen ? 200 : (root.focused == 1 ? 100 : 2);
+        focused: root.focused == 1;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.term-x; win-y <=> root.term-y;
+        maximized <=> root.term-maximized;
+        fullscreen <=> root.term-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        lines: root.terminal-lines;
+        command-text <=> root.terminal-input;
+        run-command(c) => { root.run-command(c); }
+        close => { root.term-open = false; }
+        minimize => { root.term-minimized = true; }
+        focus-requested => { root.focused = 1; }
+    }
+    if root.settings-open: SettingsApp {
+        visible: !root.settings-minimized;
+        z: root.settings-fullscreen ? 200 : (root.focused == 2 ? 100 : 3);
+        focused: root.focused == 2;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.settings-x; win-y <=> root.settings-y;
+        maximized <=> root.settings-maximized;
+        fullscreen <=> root.settings-fullscreen;
+        wallpaper <=> root.wallpaper;
+        page <=> root.settings-page;
+        dark <=> root.dark;
+        accent <=> root.accent;
+        taskbar-style <=> root.taskbar-style;
+        window-button-style <=> root.window-button-style;
+        bar-opacity <=> root.bar-opacity;
+        glass-strength <=> root.glass-strength;
+        reduce-transparency <=> root.reduce-transparency;
+        dock-magnify <=> root.dock-magnify;
+        access-reduce-motion <=> root.reduce-motion;
+        matches(t, q) => { return root.search-match(t, q); }
+        open-store => { root.show-store(); }
+        start-oobe => { root.boot-stage = "oobe"; }
+        start-recovery => { root.boot-stage = "recovery"; }
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        close => { root.settings-open = false; }
+        minimize => { root.settings-minimized = true; }
+        focus-requested => { root.focused = 2; }
+    }
+    if root.browser-open: BrowserApp {
+        visible: !root.browser-minimized;
+        z: root.browser-fullscreen ? 200 : (root.focused == 3 ? 100 : 4);
+        focused: root.focused == 3;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.browser-x; win-y <=> root.browser-y;
+        maximized <=> root.browser-maximized;
+        fullscreen <=> root.browser-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        tabs: root.browser-tabs;
+        current-url: root.browser-url;
+        page-kind: root.browser-page-kind;
+        page-title: root.browser-page-title;
+        page-body: root.browser-page-body;
+        can-back: root.browser-can-back;
+        can-forward: root.browser-can-forward;
+        blocked: root.browser-blocked;
+        navigate(u) => { root.browser-navigate(u); }
+        go-back => { root.browser-back(); }
+        go-forward => { root.browser-forward(); }
+        reload => { root.browser-reload(); }
+        go-home => { root.browser-home(); }
+        new-tab => { root.browser-new-tab(); }
+        select-tab(i) => { root.browser-select-tab(i); }
+        close-tab(i) => { root.browser-close-tab(i); }
+        close => { root.browser-open = false; }
+        minimize => { root.browser-minimized = true; }
+        focus-requested => { root.focused = 3; }
+    }
+    if root.editor-open: EditorApp {
+        visible: !root.editor-minimized;
+        z: root.editor-fullscreen ? 200 : (root.focused == 4 ? 100 : 5);
+        focused: root.focused == 4;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.editor-x; win-y <=> root.editor-y;
+        maximized <=> root.editor-maximized;
+        fullscreen <=> root.editor-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        tabs: root.editor-tabs;
+        content: root.editor-content;
+        line-count: root.editor-line-count;
+        line-numbers: root.editor-line-numbers;
+        char-count: root.editor-char-count;
+        language: root.editor-language;
+        save-status: root.editor-save-status;
+        dirty: root.editor-dirty;
+        match-count: root.editor-match-count;
+        current-match: root.editor-current-match;
+        can-undo: root.editor-can-undo;
+        can-redo: root.editor-can-redo;
+        cursor-line: root.editor-cursor-line;
+        cursor-column: root.editor-cursor-column;
+        highlighted: root.editor-highlighted;
+        text-edited(t) => { root.editor-text-edited(t); }
+        select-tab(i) => { root.editor-select-tab(i); }
+        close-tab(i) => { root.editor-close-tab(i); }
+        new-doc => { root.editor-new-doc(); }
+        save => { root.editor-save(); }
+        undo => { root.editor-undo(); }
+        redo => { root.editor-redo(); }
+        cursor(offset) => { root.editor-cursor(offset); }
+        find-changed(q) => { root.editor-find-changed(q); }
+        find-next => { root.editor-find-next(); }
+        find-prev => { root.editor-find-prev(); }
+        close => { root.editor-open = false; }
+        minimize => { root.editor-minimized = true; }
+        focus-requested => { root.focused = 4; }
+    }
+    if root.photos-open: PhotosApp {
+        visible: !root.photos-minimized;
+        z: root.photos-fullscreen ? 200 : (root.focused == 5 ? 100 : 6);
+        focused: root.focused == 5;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.photos-x; win-y <=> root.photos-y;
+        maximized <=> root.photos-maximized;
+        fullscreen <=> root.photos-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        preview-image: root.photo-preview-image;
+        index: root.photo-index;
+        zoom: root.photo-zoom;
+        rotation: root.photo-rotation;
+        show-info: root.photo-show-info;
+        show-strip: root.photo-show-strip;
+        previous => { root.photo-previous(); }
+        next => { root.photo-next(); }
+        zoom-in => { root.photo-zoom-in(); }
+        zoom-out => { root.photo-zoom-out(); }
+        rotate => { root.photo-rotate(); }
+        reset-view => { root.photo-reset-view(); }
+        select-photo(index) => { root.photo-select(index); }
+        toggle-info => { root.photo-toggle-info(); }
+        toggle-strip => { root.photo-toggle-strip(); }
+        close => { root.photos-open = false; }
+        minimize => { root.photos-minimized = true; }
+        focus-requested => { root.focused = 5; }
+    }
+    if root.monitor-open: MonitorApp {
+        visible: !root.monitor-minimized;
+        z: root.monitor-fullscreen ? 200 : (root.focused == 6 ? 100 : 7);
+        focused: root.focused == 6;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.monitor-x; win-y <=> root.monitor-y;
+        maximized <=> root.monitor-maximized;
+        fullscreen <=> root.monitor-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        cpu-history: root.monitor-cpu-history;
+        mem-history: root.monitor-mem-history;
+        cpu-text: root.monitor-cpu-text;
+        mem-text: root.monitor-mem-text;
+        cpu-ratio: root.monitor-cpu-ratio;
+        mem-ratio: root.monitor-mem-ratio;
+        rows: root.monitor-rows;
+        sort-key: root.monitor-sort-key;
+        sort-asc: root.monitor-sort-asc;
+        can-end: root.monitor-can-end;
+        summary: root.monitor-summary;
+        sort(k) => { root.monitor-sort(k); }
+        select(p) => { root.monitor-select(p); }
+        end-process => { root.monitor-end(); }
+        close => { root.monitor-open = false; }
+        minimize => { root.monitor-minimized = true; }
+        focus-requested => { root.focused = 6; }
+    }
+    if root.calendar-open: CalendarApp {
+        visible: !root.calendar-minimized;
+        z: root.calendar-fullscreen ? 200 : (root.focused == 7 ? 100 : 8);
+        focused: root.focused == 7;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.calendar-x; win-y <=> root.calendar-y;
+        maximized <=> root.calendar-maximized;
+        fullscreen <=> root.calendar-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        today-year: root.today-year;
+        today-month: root.today-month;
+        today-day: root.today-day;
+        close => { root.calendar-open = false; }
+        minimize => { root.calendar-minimized = true; }
+        focus-requested => { root.focused = 7; }
+    }
+    if root.calculator-open: CalculatorApp {
+        visible: !root.calculator-minimized;
+        z: root.calculator-fullscreen ? 200 : (root.focused == 8 ? 100 : 9);
+        focused: root.focused == 8;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.calculator-x; win-y <=> root.calculator-y;
+        maximized <=> root.calculator-maximized;
+        fullscreen <=> root.calculator-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        display: root.calc-display;
+        history: root.calc-history;
+        error: root.calc-error;
+        active-op: root.calc-active-op;
+        all-clear: root.calc-all-clear;
+        key-press(k) => { root.calc-key(k); }
+        close => { root.calculator-open = false; }
+        minimize => { root.calculator-minimized = true; }
+        focus-requested => { root.focused = 8; }
+    }
+    if root.mail-open: MailApp {
+        visible: !root.mail-minimized;
+        z: root.mail-fullscreen ? 200 : (root.focused == 9 ? 100 : 10);
+        focused: root.focused == 9;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.mail-x; win-y <=> root.mail-y;
+        maximized <=> root.mail-maximized;
+        fullscreen <=> root.mail-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        mails: root.mail-list;
+        folder: root.mail-folder;
+        folder-name: root.mail-folder-name;
+        folder-count: root.mail-folder-count;
+        unread-count: root.mail-unread-count;
+        has-selection: root.mail-has-selection;
+        selected: root.mail-selected;
+        notice: root.mail-notice;
+        open-folder(f) => { root.mail-open-folder(f); }
+        select-mail(id) => { root.mail-select(id); }
+        archive => { root.mail-archive(); }
+        delete-mail => { root.mail-delete(); }
+        restore => { root.mail-restore(); }
+        toggle-unread => { root.mail-toggle-unread(); }
+        send(to, subject, body) => { root.mail-send(to, subject, body); }
+        close => { root.mail-open = false; }
+        minimize => { root.mail-minimized = true; }
+        focus-requested => { root.focused = 9; }
+    }
+    if root.maps-open: MapsApp {
+        visible: !root.maps-minimized;
+        z: root.maps-fullscreen ? 200 : (root.focused == 10 ? 100 : 11);
+        focused: root.focused == 10;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.maps-x; win-y <=> root.maps-y;
+        maximized <=> root.maps-maximized;
+        fullscreen <=> root.maps-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        places: root.maps-list;
+        match-count: root.maps-match-count;
+        has-selection: root.maps-has-selection;
+        selected-name: root.maps-selected-name;
+        selected-minutes: root.maps-selected-minutes;
+        selected-km: root.maps-selected-km;
+        selected-wx: root.maps-selected-wx;
+        selected-wy: root.maps-selected-wy;
+        zoom: root.maps-zoom;
+        center-x: root.maps-center-x;
+        center-y: root.maps-center-y;
+        query-changed(q) => { root.maps-query(q); }
+        pick(i) => { root.maps-pick(i); }
+        zoom-in => { root.maps-zoom-in(); }
+        zoom-out => { root.maps-zoom-out(); }
+        locate => { root.maps-locate(); }
+        close => { root.maps-open = false; }
+        minimize => { root.maps-minimized = true; }
+        focus-requested => { root.focused = 10; }
+    }
+    if root.disk-open: DiskApp {
+        visible: !root.disk-minimized;
+        z: root.disk-fullscreen ? 200 : (root.focused == 11 ? 100 : 12);
+        focused: root.focused == 11;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.disk-x; win-y <=> root.disk-y;
+        maximized <=> root.disk-maximized;
+        fullscreen <=> root.disk-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        close => { root.disk-open = false; }
+        minimize => { root.disk-minimized = true; }
+        focus-requested => { root.focused = 11; }
+    }
+    if root.store-open: StoreApp {
+        visible: !root.store-minimized;
+        z: root.store-fullscreen ? 200 : (root.focused == 12 ? 100 : 13);
+        focused: root.focused == 12;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.store-x; win-y <=> root.store-y;
+        maximized <=> root.store-maximized;
+        fullscreen <=> root.store-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        apps: root.store-list;
+        section: root.store-section;
+        section-title: root.store-section-title;
+        category: root.store-category;
+        update-count: root.store-update-count;
+        show-banner: root.store-show-banner;
+        set-section(s) => { root.store-set-section(s); }
+        set-category(c) => { root.store-set-category(c); }
+        query-changed(q) => { root.store-query(q); }
+        act(i) => { root.store-act(i); }
+        update-all => { root.store-update-all(); }
+        close => { root.store-open = false; }
+        minimize => { root.store-minimized = true; }
+        focus-requested => { root.focused = 12; }
+    }
+    if root.security-open: SecurityApp {
+        visible: !root.security-minimized;
+        z: root.security-fullscreen ? 200 : (root.focused == 13 ? 100 : 14);
+        focused: root.focused == 13;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.security-x; win-y <=> root.security-y;
+        maximized <=> root.security-maximized;
+        fullscreen <=> root.security-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        close => { root.security-open = false; }
+        minimize => { root.security-minimized = true; }
+        focus-requested => { root.focused = 13; }
+    }
+    if root.camera-open: CameraApp {
+        visible: !root.camera-minimized;
+        z: root.camera-fullscreen ? 200 : (root.focused == 14 ? 100 : 15);
+        focused: root.focused == 14;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.camera-x; win-y <=> root.camera-y;
+        maximized <=> root.camera-maximized;
+        fullscreen <=> root.camera-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        close => { root.camera-open = false; }
+        minimize => { root.camera-minimized = true; }
+        focus-requested => { root.focused = 14; }
+    }
+
+    if root.trash-open: TrashApp {
+
+        visible: !root.trash-minimized;
+        z: root.trash-fullscreen ? 200 : (root.focused == 15 ? 100 : 16);
+        focused: root.focused == 15;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.trash-x; win-y <=> root.trash-y;
+        maximized <=> root.trash-maximized;
+        fullscreen <=> root.trash-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        entries: root.trash-entries;
+        count: root.trash-count;
+        restore(id) => { root.trash-restore(id); }
+        purge(id) => { root.trash-purge(id); }
+        empty => { root.trash-empty(); }
+        close => { root.trash-open = false; }
+        minimize => { root.trash-minimized = true; }
+        focus-requested => { root.focused = 15; }
+    }
+
+    if root.music-open: MusicApp {
+
+        visible: !root.music-minimized;
+        z: root.music-fullscreen ? 200 : (root.focused == 16 ? 100 : 17);
+        focused: root.focused == 16;
+        area-width: root.width; area-height: root.work-height;
+        win-x <=> root.music-x; win-y <=> root.music-y;
+        maximized <=> root.music-maximized;
+        fullscreen <=> root.music-fullscreen;
+        alt-held: root.alt-down;
+        screen-width: root.width; screen-height: root.height;
+        close => { root.music-open = false; }
+        minimize => { root.music-minimized = true; }
+        focus-requested => { root.focused = 16; }
+    }
+
+    // ---- 底部:Dock + 任务栏 ----
+    if root.taskbar-style == 0: Dock {
+        visible: !root.any-fullscreen;
+        z: 50;
+        x: (root.width - self.width) / 2;
+        y: root.height - Theme.bar-h - self.height - 10px;
+        files-active: root.files-open;
+        term-active: root.term-open;
+        settings-active: root.settings-open;
+        browser-active: root.browser-open;
+        editor-active: root.editor-open;
+        photos-active: root.photos-open;
+        monitor-active: root.monitor-open;
+        scales: root.dock-scales;
+        offsets: root.dock-offsets;
+        hover(x) => { if root.dock-magnify { root.dock-hover((x - self.absolute-position.x) / 1px); } else { root.dock-leave(); } }
+        leave => { root.dock-leave(); }
+        toggle-launcher => { root.power-open = false; root.launcher-open = !root.launcher-open; }
+        open-files => { root.show-files(); }
+        open-terminal => { root.show-terminal(); }
+        open-settings => { root.show-settings(); }
+        open-browser => { root.show-browser(); }
+        open-editor => { root.show-editor(); }
+        open-photos => { root.show-photos(); }
+        open-monitor => { root.show-monitor(); }
+        open-other => { root.show-trash(); }
+    }
+
+    TaskBar {
+        visible: !root.any-fullscreen;
+        z: 60;
+        y: root.height - self.height;
+        width: root.width;
+        windows-mode: root.taskbar-style == 1;
+        bar-opacity: root.bar-opacity;
+        files-active: root.files-open;
+        term-active: root.term-open;
+        settings-active: root.settings-open;
+        browser-active: root.browser-open;
+        editor-active: root.editor-open;
+        photos-active: root.photos-open;
+        monitor-active: root.monitor-open;
+        time: root.current-time;
+        date: root.current-date;
+        control-center-open: root.control-center-open;
+        notifications-open: root.notifications-open;
+        network-open: root.network-open;
+        calendar-open: root.calendar-popup-open;
+        focus-name: root.focus-name();
+        has-unread: !root.notifications-cleared;
+        desktop => { root.close-popups(); }
+        toggle-user-menu => { root.power-open = !root.power-open; root.launcher-open = false; }
+        toggle-control-center => { let o = !root.control-center-open; root.close-popups(); root.control-center-open = o; }
+        toggle-notifications => { let o = !root.notifications-open; root.close-popups(); root.notifications-open = o; }
+        toggle-network => { let o = !root.network-open; root.close-popups(); root.network-open = o; }
+        toggle-calendar => { let o = !root.calendar-popup-open; root.close-popups(); root.calendar-popup-open = o; }
+        toggle-launcher => { root.power-open = false; root.launcher-open = !root.launcher-open; }
+        open-files => { root.show-files(); }
+        open-terminal => { root.show-terminal(); }
+        open-settings => { root.show-settings(); }
+        open-browser => { root.show-browser(); }
+        open-editor => { root.show-editor(); }
+        open-photos => { root.show-photos(); }
+        open-monitor => { root.show-monitor(); }
+    }
+
+    // ---- 弹层 ----
+    if root.network-open: NetworkPopup {
+        z: 70;
+        wifi-on <=> root.net-wifi-on;
+        connected <=> root.net-connected;
+        open-settings => { root.settings-page = "network"; root.show-settings(); }
+        x: root.width - self.width - 90px;
+        y: root.height - Theme.bar-h - self.height - 6px;
+    }
+    if root.calendar-popup-open: CalendarPopup {
+        z: 70;
+        today-year: root.today-year;
+        today-month: root.today-month;
+        today-day: root.today-day;
+        open-calendar => { root.show-calendar(); }
+        x: root.width - self.width - 10px;
+        y: root.height - Theme.bar-h - self.height - 6px;
+    }
+    if root.ctx-kind == 1: DesktopContextMenu {
+        z: 75;
+        x: root.ctx-x;
+        y: root.ctx-y;
+        new-folder => { root.file-new-folder(); root.ctx-kind = 0; }
+        new-text => { root.file-new-text(); root.ctx-kind = 0; }
+        open-terminal => { root.show-terminal(); }
+        arrange => { icons.arrange(); root.ctx-kind = 0; }
+        open-display => { root.settings-page = "display"; root.show-settings(); }
+        open-personalize => { root.settings-page = "display"; root.show-settings(); }
+        refresh => { root.ctx-kind = 0; }
+    }
+    if root.ctx-kind == 2: IconContextMenu {
+        z: 75;
+        x: root.ctx-x;
+        y: root.ctx-y;
+        open => { icons.activate-index(root.ctx-icon); root.ctx-kind = 0; }
+        rename => { root.show-files(); root.ctx-kind = 0; }
+        copy => { root.file-copy(); root.ctx-kind = 0; }
+        delete => { root.file-delete(); root.ctx-kind = 0; }
+    }
+    if root.control-center-open: ControlCenter {
+        z: 70;
+        x: root.width - self.width - 10px;
+        y: root.height - Theme.bar-h - self.height - 6px;
+    }
+    if root.notifications-open: NotificationCenter {
+        z: 70;
+        cleared <=> root.notifications-cleared;
+        x: root.width - self.width - 10px;
+        y: root.height - Theme.bar-h - self.height - 6px;
+    }
+    if root.launcher-open: Launcher {
+        z: 70;
+        x: (root.width - self.width) / 2;
+        y: root.height - Theme.bar-h - (root.taskbar-style == 0 ? 76px : 8px) - self.height;
+        activate(a) => { root.activate-launcher(a); }
+        matches(t, q) => { return root.search-match(t, q); }
+        toggle-power => { root.power-open = !root.power-open; }
+    }
+    if root.power-open: PowerMenu {
+        z: 70;
+        // 从启动台的电源按钮打开时,菜单贴着按钮上方、右边缘对齐;
+        // 从任务栏用户区打开时,仍在右下角。
+        // 启动台尺寸 600×460、水平居中、底边在 bar-h + (Dock 模式 76 / Windows 模式 8) 之上;
+        // 电源按钮在启动台内:右内边距 16px、下内边距 16px、32×32。
+        x: root.launcher-open ? (root.width + 600px) / 2 - 16px - self.width : root.width - self.width - 10px;
+        // 启动台底边 y = height - bar-h - (76|8);电源按钮顶边 = 底边 - 16 - 32;菜单再上移 6px 留缝
+        y: root.launcher-open
+            ? root.height - Theme.bar-h - (root.taskbar-style == 0 ? 76px : 8px) - 16px - 32px - 6px - self.height
+            : root.height - Theme.bar-h - self.height - 6px;
+        lock => { root.power-open = false; root.boot-stage = "lock"; }
+        sleep => { root.power-open = false; root.boot-stage = "sleep"; }
+        restart => { root.power-open = false; root.boot-stage = "boot"; root.boot-progress = 0; }
+        shutdown => { root.power-open = false; root.boot-stage = "off"; }
+    }
+
+    // ---- 开机层:覆盖全屏,z 最高;boot-stage 为空时不显示,保持桌面可见 ----
+    if root.boot-stage == "boot": BootSplash {
+        z: 200;
+        width: root.width; height: root.height;
+        progress: root.boot-progress;
+    }
+    // Dock 动画由 Rust 固定子步积分,Slint 只按 8ms 心跳推进。
+    Timer {
+        interval: 8ms;
+        running: root.dock-animating;
+        triggered => { root.dock-animating = root.dock-tick(); }
+    }
+
+    // 开机动画的进度计时器:boot-stage 进入 "boot" 时启动,跑完后转到登录页。
+    // 之后可由 Rust 侧的真实启动阶段替换这个定时递增逻辑。
+    Timer {
+        interval: 60ms;
+        running: root.boot-stage == "boot";
+        triggered => {
+            root.boot-progress += 0.035;
+            if root.boot-progress >= 1.0 {
+                root.boot-progress = 1.0;
+                root.boot-stage = "login";
+            }
+        }
+    }
+    if root.boot-stage == "oobe": OobeScreen {
+        z: 200;
+        width: root.width; height: root.height;
+        finish => { root.boot-stage = "login"; }
+    }
+    if root.boot-stage == "login": LoginScreen {
+        z: 200;
+        width: root.width; height: root.height;
+        success => { root.boot-stage = ""; }
+        power => { root.boot-stage = "off"; }
+    }
+    if root.boot-stage == "lock": LockScreen {
+        z: 200;
+        width: root.width; height: root.height;
+        time: root.current-time;
+        date: root.widget-date;
+        unlock => { root.boot-stage = "login"; }
+    }
+    if root.boot-stage == "sleep" || root.boot-stage == "off": TouchArea {
+        z: 200;
+        width: root.width; height: root.height;
+        clicked => {
+            if root.boot-stage == "sleep" { root.boot-stage = "lock"; }
+            else if root.boot-stage == "off" { root.boot-stage = "boot"; root.boot-progress = 0; }
+        }
+        PowerVeil {
+            width: 100%; height: 100%;
+            mode: root.boot-stage;
+        }
+    }
+    if root.boot-stage == "recovery": RecoveryScreen {
+        z: 200;
+        width: root.width; height: root.height;
+        restart => { root.boot-stage = "boot"; root.boot-progress = 0; }
+        exit => { root.boot-stage = ""; }
+    }
+}

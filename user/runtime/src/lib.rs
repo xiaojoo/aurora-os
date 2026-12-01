@@ -62,6 +62,8 @@ pub const SYS_PROCESS_WAIT: u64 = 17;
 pub const SYS_PROCESS_KILL: u64 = 18;
 /// 83（ADR-270）：收走已终止的进程（僵尸），还槽/额度/子 AS/fd 表；返回退出码。
 pub const SYS_PROC_REAP: u64 = 83;
+/// 84（ADR-275）：放行一条由 thread_create 建出的停住线程。
+pub const SYS_THREAD_START: u64 = 84;
 /// ADR-134 (29): rdi=pid -> threads killed. pid is only an address; the kernel
 /// still requires a RIGHT_WRITE Proc handle in the caller own name table.
 pub const SYS_PROC_KILL_BY_PID: u64 = 29;
@@ -132,7 +134,7 @@ pub const WAIT_MAX_MS: u64 = 60_000;
 /// ABI 主版本（user.rs:67）。用户侧独立声明。
 pub const ABI_MAJOR: u64 = 0;
 /// ABI 次版本（user.rs:68）。用户侧独立声明。
-pub const ABI_MINOR: u64 = 12;
+pub const ABI_MINOR: u64 = 18;
 /// `syscall` 快路径可用（user.rs:69）。
 pub const F_FASTPATH: u64 = 1;
 /// SMAP 生效（user.rs:70）。
@@ -153,6 +155,8 @@ pub const F_WAIT: u64 = 128;
 pub const F_CONSOLE: u64 = 256;
 /// 22/24/25/26 与 VFS 句柄可用（user.rs:871）。
 pub const F_FS_OPEN: u64 = 512;
+/// 84 号 thread_start 可用。
+pub const F_THREAD_START: u64 = 16_384;
 
 /// 从 ABI 字取主版本。形状：`(major << 32) | (minor << 16) | features`（user.rs:168）。
 #[must_use]
@@ -943,6 +947,13 @@ pub fn thread_create(proc_h: Handle, entry: u64, stack_top: u64, arg: u64) -> Re
     } else {
         Ok(ret as u64)
     }
+}
+
+/// 放行一条由 [`thread_create`] 建出的停住线程，并设置它的首参。
+pub fn thread_start(thread: Handle, arg: u64) -> Result<(), RTError> {
+    // SAFETY: 84 号 `rdi` = Thread 句柄（要 WRITE）、`rsi` = 首参。
+    let ret = unsafe { syscall_abi(SYS_THREAD_START, thread, arg, 0, 0) };
+    ret_zero(ret)
 }
 
 /// 打 16 号（`SYS_PROCESS_START`，user.rs:99）：校验 → 转移 → 回填 → 放线程跑，

@@ -3275,11 +3275,25 @@ fn t_tcp_retx() -> bool {
         ok = false;
     }
 
+    let zero_win = tcp::Segment { src_port: 7777, dst_port: 46020,
+        seq: 101, ack: sent_seq.wrapping_add(8),
+        flags: tcp::ACK, window: 0, data_off: 5, payload: &[] };
+    let _ = socket::tcp_on_segment(slot, gen, &zero_win,
+        socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 7777 });
+    let zero_blocked = matches!(socket::tcp_send_payload(slot, gen, 1), Err(e) if e == socket::E_AGAIN);
+    let open_win = tcp::Segment { src_port: 7777, dst_port: 46020,
+        seq: 101, ack: sent_seq.wrapping_add(8),
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[] };
+    let _ = socket::tcp_on_segment(slot, gen, &open_win,
+        socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 7777 });
+    let window_reopen = socket::tcp_send_payload(slot, gen, 1).is_ok();
+    ok &= zero_blocked && window_reopen;
+
     let _ = socket::destroy(slot, gen);
     timer::clear();
     crate::log_info!(
-        "retx: arm={} ACK取消={} 部分ACK不取消={} 不推进={} 退避={} 放弃={} 分派={} 不误伤={} 端到端={} ⇒ {}",
-        arm_ok, ack_ok, noack_ok, no_advance_ok, backoff_ok, giveup_ok, dispatch_ok, unknown_ok, e2e_ok, ok
+        "retx: arm={} ACK取消={} 部分ACK不取消={} 不推进={} 退避={} 放弃={} 分派={} 不误伤={} 端到端={} 零窗拒={} 开窗恢复={} ⇒ {}",
+        arm_ok, ack_ok, noack_ok, no_advance_ok, backoff_ok, giveup_ok, dispatch_ok, unknown_ok, e2e_ok, zero_blocked, window_reopen, ok
     );
     ok
 }

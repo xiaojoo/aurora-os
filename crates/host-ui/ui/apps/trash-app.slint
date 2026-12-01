@@ -1,0 +1,114 @@
+import { Label } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { Theme } from "../theme/theme.slint";
+
+export struct TrashEntry {
+    id: int,
+    name: string,
+    kind: int,
+    size: string,
+    date: string,
+    origin: string,
+}
+
+component ActionButton inherits TouchArea {
+    in property <string> text;
+    in property <bool> danger: false;
+    in property <bool> disabled: false;
+    in property <length> button-width: 62px;
+    width: root.button-width;
+    height: 26px;
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: 6px;
+        background: root.has-hover && !root.disabled ? Theme.bg3 : Theme.bg2;
+        border-width: 1px;
+        border-color: root.danger ? #FF6B6B66 : Theme.line;
+        Label {
+            text: root.text;
+            color: root.disabled ? Theme.tx3 : (root.danger ? #FF8A8A : Theme.tx2);
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component TrashRow inherits Rectangle {
+    in property <TrashEntry> entry;
+    callback restore(int);
+    callback purge(int);
+    height: 58px;
+    border-radius: 8px;
+    background: Theme.bg1;
+    border-width: 1px;
+    border-color: Theme.line;
+    HorizontalLayout {
+        padding: 8px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        Image {
+            source: root.entry.kind == 0 ? @image-url("../assets/folder.svg") : @image-url("../assets/document.svg");
+            colorize: root.entry.kind == 0 ? Theme.hi : Theme.tx2;
+            width: 22px; height: 22px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.entry.name; color: Theme.tx; font-size: 12.5px; overflow: elide; }
+            Label { text: root.entry.origin; color: Theme.tx3; font-size: 10.5px; overflow: elide; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.entry.size; color: Theme.tx2; font-family: Theme.mono; font-size: 10.5px; horizontal-alignment: right; }
+            Label { text: root.entry.date; color: Theme.tx3; font-size: 10.5px; horizontal-alignment: right; }
+        }
+        ActionButton { text: "还原"; clicked => { root.restore(root.entry.id); } }
+        ActionButton { text: "删除"; danger: true; clicked => { root.purge(root.entry.id); } }
+    }
+}
+
+export component TrashApp inherits WindowFrame {
+    in property <[TrashEntry]> entries;
+    in property <int> count;
+    callback restore(int);
+    callback purge(int);
+    callback empty();
+
+    title: "回收站";
+    win-width: 560px;
+    win-height: 360px;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Label { text: "已删除的项目"; color: Theme.tx2; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+            ActionButton { text: "清空回收站"; button-width: 92px; danger: true; disabled: root.count == 0; clicked => { root.empty(); } }
+        }
+        Flickable {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 8px;
+                alignment: start;
+                for entry in root.entries: TrashRow {
+                    entry: entry;
+                    restore(id) => { root.restore(id); }
+                    purge(id) => { root.purge(id); }
+                }
+                if root.count == 0: VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Rectangle { height: 24px; }
+                    Image { source: @image-url("../assets/trash.svg"); colorize: Theme.tx3; width: 42px; height: 42px; horizontal-alignment: center; }
+                    Label { text: "回收站是空的"; color: Theme.tx3; font-size: 12.5px; horizontal-alignment: center; }
+                }
+            }
+        }
+    }
+}

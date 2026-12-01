@@ -1,0 +1,164 @@
+import { Label, MonoLabel } from "../components/label.slint";
+import { TrayButton } from "../components/tray-button.slint";
+import { Avatar } from "../components/avatar.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 任务栏单元:把任意内容在栏高内垂直居中。
+component Cell inherits VerticalLayout {
+    alignment: center;
+}
+
+component WinTaskButton inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> label;
+    in property <bool> active: false;
+    width: 40px;
+    height: 40px;
+    accessible-role: button;
+    accessible-label: root.label;
+    Rectangle {
+        width: 40px; height: 40px;
+        border-radius: 8px;
+        background: root.has-hover ? #FFFFFF1F : transparent;
+        Image {
+            source: root.icon-source;
+            colorize: Theme.glass-ink;
+            width: 22px; height: 22px;
+            x: 9px; y: 7px;
+        }
+        if root.active: Rectangle {
+            x: 17px; y: 35px;
+            width: 6px; height: 3px;
+            border-radius: 1.5px;
+            background: Theme.hi;
+        }
+    }
+}
+
+export component TaskBar inherits Rectangle {
+    in property <string> time;
+    in property <string> date;
+    in property <bool> windows-mode: false;
+    in property <float> bar-opacity: 0.92;
+    in property <bool> control-center-open;
+    in property <bool> notifications-open;
+    in property <bool> network-open: false;
+    in property <bool> calendar-open: false;
+    in property <image> focus-icon: @image-url("../assets/grid.svg");
+    in property <string> focus-name: "桌面";
+    in property <bool> has-unread;
+    in property <bool> files-active;
+    in property <bool> term-active;
+    in property <bool> settings-active;
+    in property <bool> browser-active;
+    in property <bool> editor-active;
+    in property <bool> photos-active;
+    in property <bool> monitor-active;
+
+    callback desktop();
+    callback toggle-user-menu();
+    callback toggle-control-center();
+    callback toggle-network();
+    callback toggle-calendar();
+    callback toggle-notifications();
+    callback toggle-launcher();
+    callback open-files();
+    callback open-terminal();
+    callback open-settings();
+    callback open-browser();
+    callback open-editor();
+    callback open-photos();
+    callback open-monitor();
+
+    function bar-color() -> color {
+        if root.bar-opacity < 0.25 { return Theme.dark ? #0D182A40 : #E6EFFA40; }
+        if root.bar-opacity < 0.50 { return Theme.dark ? #0D182A80 : #E6EFFA80; }
+        if root.bar-opacity < 0.75 { return Theme.dark ? #0D182ABF : #E6EFFABF; }
+        if root.bar-opacity < 0.90 { return Theme.dark ? #0D182ADD : #E6EFFADD; }
+        return Theme.dark ? #0D182AF0 : #E6EFFAF0;
+    }
+
+    height: root.windows-mode ? 48px : Theme.bar-h;
+    background: Theme.reduce-transparency ? Theme.bg1 : root.bar-color();
+
+    Rectangle { y: 0px; height: 1px; background: #FFFFFF14; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 4px;
+
+        Cell { TrayButton { icon-source: root.focus-icon; label: root.focus-name; clicked => { root.desktop(); } } }
+
+        Cell {
+            TouchArea {
+                width: 136px;
+                height: 30px;
+                clicked => { root.toggle-user-menu(); }
+                Rectangle {
+                    border-radius: 7px;
+                    background: parent.has-hover ? Theme.bg3 : transparent;
+                    HorizontalLayout {
+                        spacing: 7px;
+                        padding-left: 9px; padding-right: 9px;
+                        alignment: start;
+                        Cell { Avatar { letter: "X"; diameter: 18px; font-size: 10px; } }
+                        Cell { Label { text: "xiao"; color: Theme.tx2; font-size: 12px; } }
+                        Cell {
+                            Rectangle {
+                                width: 42px; height: 17px;
+                                border-radius: 8.5px;
+                                background: Theme.bg3;
+                                Label { text: "管理员"; color: Theme.tx3; font-size: 10.5px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        if root.windows-mode: HorizontalLayout {
+            spacing: 4px;
+            WinTaskButton { icon-source: @image-url("../assets/grid.svg"); label: "启动台"; clicked => { root.toggle-launcher(); } }
+            WinTaskButton { icon-source: @image-url("../assets/folder.svg"); label: "文件"; active: root.files-active; clicked => { root.open-files(); } }
+            WinTaskButton { icon-source: @image-url("../assets/terminal.svg"); label: "终端"; active: root.term-active; clicked => { root.open-terminal(); } }
+            WinTaskButton { icon-source: @image-url("../assets/activity.svg"); label: "任务监视器"; active: root.monitor-active; clicked => { root.open-monitor(); } }
+            WinTaskButton { icon-source: @image-url("../assets/globe.svg"); label: "浏览器"; active: root.browser-active; clicked => { root.open-browser(); } }
+            WinTaskButton { icon-source: @image-url("../assets/edit.svg"); label: "文本编辑"; active: root.editor-active; clicked => { root.open-editor(); } }
+            WinTaskButton { icon-source: @image-url("../assets/image.svg"); label: "图片"; active: root.photos-active; clicked => { root.open-photos(); } }
+            WinTaskButton { icon-source: @image-url("../assets/settings.svg"); label: "设置"; active: root.settings-active; clicked => { root.open-settings(); } }
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        Cell {
+            TouchArea {
+                width: 28px; height: 28px;
+                Label { text: "中"; color: Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        Cell { TrayButton { icon-source: @image-url("../assets/wifi.svg"); label: "网络"; active: root.network-open; clicked => { root.toggle-network(); } } }
+        Cell { TrayButton { icon-source: @image-url("../assets/volume.svg"); label: "音量"; clicked => { root.toggle-control-center(); } } }
+        Cell { TrayButton { icon-source: @image-url("../assets/battery.svg"); label: "电池"; clicked => { root.toggle-control-center(); } } }
+        Cell { Label { text: "82%"; color: Theme.tx2; font-size: 11.5px; } }
+        Cell { Rectangle { width: 1px; height: 18px; background: Theme.line; } }
+        Cell { TrayButton { icon-source: @image-url("../assets/sliders.svg"); label: "控制中心"; active: root.control-center-open; clicked => { root.toggle-control-center(); } } }
+        Cell { TrayButton { icon-source: @image-url("../assets/bell.svg"); label: "通知"; badge: root.has-unread; active: root.notifications-open; clicked => { root.toggle-notifications(); } } }
+
+        Cell {
+            TouchArea {
+                width: 84px;
+                height: 32px;
+                clicked => { root.toggle-calendar(); }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 0px;
+                    MonoLabel { text: root.time; color: Theme.tx; font-size: 12.5px; font-weight: 600; horizontal-alignment: right; }
+                    MonoLabel { text: root.date; color: Theme.tx2; font-size: 10.5px; horizontal-alignment: right; }
+                }
+            }
+        }
+    }
+}

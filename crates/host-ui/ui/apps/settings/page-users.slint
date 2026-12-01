@@ -1,0 +1,282 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { Segmented3 } from "../../components/segmented3.slint";
+import { Avatar } from "../../components/avatar.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    height: 30px;
+    border-radius: 7px;
+    background: Theme.bg2;
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.hi : Theme.line;
+    field := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text <=> root.text;
+        color: Theme.tx;
+        font-family: Theme.font;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    if root.text == "": Label {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.tx3;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+}
+
+struct LocalUser {
+    name: string,
+    role: string,
+    letter: string,
+    admin: bool,
+    cap_manage: bool,
+    cap_system: bool,
+    cap_env: bool,
+    cap_device: bool,
+    cap_install: bool,
+    cap_audit: bool,
+}
+
+struct Capability {
+    name: string,
+    detail: string,
+    granted: bool,
+}
+
+component PageHeader inherits VerticalLayout {
+    callback back();
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 8px;
+        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
+        Label { text: "账户与安全  /  用户与凭据"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    }
+    Label { text: "用户与凭据"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
+}
+
+component CapabilityRow inherits Rectangle {
+    in property <Capability> capability;
+    in property <int> index;
+    callback toggled(int);
+    height: 48px;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.capability.name; color: Theme.tx; font-size: 12.5px; }
+            Label { text: root.capability.detail; color: Theme.tx3; font-size: 11px; }
+        }
+        Toggle { checked: root.capability.granted; clicked => { root.toggled(root.index); } }
+    }
+}
+
+export component PageUsers inherits VerticalLayout {
+    callback back();
+    in-out property <int> selected-user: 0;
+    in-out property <int> role-preset: 0;
+    in-out property <[LocalUser]> users: [
+        { name: "xiao", role: "管理员", letter: "X", admin: true, cap_manage: true, cap_system: true, cap_env: true, cap_device: true, cap_install: true, cap_audit: false },
+        { name: "guest", role: "标准账户", letter: "G", admin: false, cap_manage: false, cap_system: true, cap_env: true, cap_device: false, cap_install: true, cap_audit: false },
+        { name: "", role: "", letter: "", admin: false, cap_manage: false, cap_system: false, cap_env: false, cap_device: false, cap_install: false, cap_audit: false },
+        { name: "", role: "", letter: "", admin: false, cap_manage: false, cap_system: false, cap_env: false, cap_device: false, cap_install: false, cap_audit: false },
+        { name: "", role: "", letter: "", admin: false, cap_manage: false, cap_system: false, cap_env: false, cap_device: false, cap_install: false, cap_audit: false },
+        { name: "", role: "", letter: "", admin: false, cap_manage: false, cap_system: false, cap_env: false, cap_device: false, cap_install: false, cap_audit: false }
+    ];
+    property <int> user-count: 2;
+    in-out property <[Capability]> capabilities: [
+        { name: "管理用户", detail: "user.manage · 创建、修改与移除账户", granted: true },
+        { name: "写入系统区", detail: "sys.write · 更新、快照与恢复", granted: true },
+        { name: "读取环境", detail: "env.read · 查看授权的环境变量", granted: true },
+        { name: "管理设备", detail: "device.manage · 配置磁盘、网络与显示", granted: true },
+        { name: "安装应用", detail: "app.install · 从软件中心安装", granted: true },
+        { name: "审计日志", detail: "audit.read · 读取安全与系统事件", granted: false }
+    ];
+    in-out property <string> new-name;
+    in-out property <int> new-role: 1;
+    property <bool> custom-caps: false;
+    property <string> form-error;
+    property <string> status;
+    property <string> revealed-credential;
+    property <bool> vpn-renewed: false;
+    spacing: 8px;
+    alignment: start;
+
+    PageHeader { back => { root.back(); } }
+
+    Section {
+        title: "用户";
+        content-padding-top: 2px;
+        for user[i] in root.users: Rectangle {
+            height: 58px;
+            visible: i < root.user-count;
+            TouchArea { clicked => { root.selected-user = i; root.custom-caps = false; root.load-capabilities(i); root.status = "正在编辑 " + user.name + " 的能力"; } }
+            if root.selected-user == i: Rectangle {
+                border-radius: 8px;
+                background: Theme.hi-soft;
+                border-width: 1px;
+                border-color: Theme.hi-d;
+            }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 12px;
+                Avatar { letter: user.letter; diameter: 34px; font-size: 14px; }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Label { text: user.name; color: Theme.tx; font-size: 13px; font-weight: 600; }
+                    Label { text: user.role + (user.admin ? " · 能力可逐项收回" : " · 本地账户"); color: Theme.tx3; font-size: 11px; }
+                }
+                if root.selected-user == i: Label { text: "编辑中"; color: Theme.hi; font-size: 11px; vertical-alignment: center; }
+            }
+        }
+        OptionRow {
+            title: "添加用户"; detail: "创建新的本地账户";
+            TextField {
+                text <=> root.new-name;
+                placeholder: "用户名";
+                width: 120px;
+            }
+            MiniSelect { options: ["管理员", "标准账户"]; current <=> root.new-role; box-width: 88px; }
+            LinkButton {
+                text: "添加"; btn-width: 56px;
+                clicked => {
+                    if root.new-name == "" {
+                        root.form-error = "请输入用户名";
+                    } else if root.user-count >= root.users.length {
+                        root.form-error = "用户数量已达本页上限";
+                    } else {
+                        root.users[root.user-count] = {
+                            name: root.new-name,
+                            role: root.new-role == 0 ? "管理员" : "标准账户",
+                            letter: "N",
+                            admin: root.new-role == 0,
+                            cap_manage: root.new-role == 0,
+                            cap_system: true,
+                            cap_env: true,
+                            cap_device: root.new-role == 0,
+                            cap_install: true,
+                            cap_audit: root.new-role == 0
+                        };
+                        root.selected-user = root.user-count;
+                        root.user-count = root.user-count + 1;
+                        root.load-capabilities(root.selected-user);
+                        root.status = "用户 " + root.new-name + " 已创建";
+                        root.new-name = "";
+                        root.form-error = "";
+                    }
+                }
+            }
+        }
+        if root.form-error != "": Label { text: root.form-error; color: Theme.warn; font-size: 11.5px; }
+    }
+
+    Section {
+        title: "权限模型";
+        OptionRow {
+            title: "当前账户";
+            detail: root.selected-user < root.user-count ? root.users[root.selected-user].name + " · " + root.users[root.selected-user].role : "未选择账户";
+            last: true;
+            LinkButton { text: "完成"; btn-width: 58px; clicked => { root.status = "账户能力已保存"; } }
+        }
+        OptionRow {
+            title: "角色预设"; detail: root.custom-caps ? "已自定义 · 与预设不同" : "";
+            HorizontalLayout {
+                spacing: 8px;
+                Segmented3 { t0: "管理员"; t1: "标准"; t2: "受限"; current <=> root.role-preset; }
+                LinkButton {
+                    text: "恢复预设"; btn-width: 82px;
+                    clicked => { root.apply-preset(root.role-preset); }
+                }
+            }
+        }
+        VerticalLayout {
+            padding-top: 4px;
+            for capability[i] in root.capabilities: CapabilityRow {
+                capability: capability;
+                index: i;
+                toggled(index) => {
+                    root.capabilities[index].granted = !root.capabilities[index].granted;
+                    root.custom-caps = true;
+                    root.save-capabilities();
+                    root.status = root.capabilities[index].name + (root.capabilities[index].granted ? " 已授予" : " 已收回");
+                }
+            }
+        }
+        Label { text: root.status == "" ? "Aurora 按能力授权；管理员的能力也可以逐项收回。" : root.status; color: root.status == "" ? Theme.tx3 : Theme.hi; font-size: 11px; wrap: word-wrap; }
+    }
+
+    Section {
+        title: "已保存的凭据";
+        OptionRow {
+            title: "mail.example.com";
+            detail: root.revealed-credential == "mail" ? "密码：Au••••••92" : "xiao · 密码 · 最近使用 今天";
+            LinkButton {
+                text: root.revealed-credential == "mail" ? "隐藏" : "查看"; btn-width: 58px;
+                clicked => { root.revealed-credential = root.revealed-credential == "mail" ? "" : "mail"; }
+            }
+        }
+        OptionRow {
+            title: "git@github.com"; detail: "ed25519 · 创建于 2026-03";
+            LinkButton {
+                text: root.revealed-credential == "ssh" ? "隐藏" : "查看"; btn-width: 58px;
+                clicked => { root.revealed-credential = root.revealed-credential == "ssh" ? "" : "ssh"; }
+            }
+        }
+        OptionRow {
+            title: "VPN 证书";
+            detail: root.vpn-renewed ? "新证书 · 有效期至 2027-10-01" : "2026-10-01 到期 · 已过期";
+            last: true;
+            LinkButton { text: root.vpn-renewed ? "已更新" : "更新"; btn-width: 64px; clicked => { root.vpn-renewed = true; root.status = "VPN 证书已续期"; } }
+        }
+    }
+
+    function apply-preset(preset: int) {
+        root.custom-caps = false;
+        root.capabilities[0].granted = preset == 0;
+        root.capabilities[1].granted = preset <= 1;
+        root.capabilities[2].granted = preset <= 1;
+        root.capabilities[3].granted = preset == 0;
+        root.capabilities[4].granted = preset == 0;
+        root.capabilities[5].granted = preset == 0;
+        root.save-capabilities();
+        root.status = "已恢复角色预设";
+    }
+
+    function save-capabilities() {
+        if root.selected-user >= 0 && root.selected-user < root.user-count {
+            root.users[root.selected-user].cap_manage = root.capabilities[0].granted;
+            root.users[root.selected-user].cap_system = root.capabilities[1].granted;
+            root.users[root.selected-user].cap_env = root.capabilities[2].granted;
+            root.users[root.selected-user].cap_device = root.capabilities[3].granted;
+            root.users[root.selected-user].cap_install = root.capabilities[4].granted;
+            root.users[root.selected-user].cap_audit = root.capabilities[5].granted;
+        }
+    }
+
+    function load-capabilities(index: int) {
+        root.capabilities[0].granted = root.users[index].cap_manage;
+        root.capabilities[1].granted = root.users[index].cap_system;
+        root.capabilities[2].granted = root.users[index].cap_env;
+        root.capabilities[3].granted = root.users[index].cap_device;
+        root.capabilities[4].granted = root.users[index].cap_install;
+        root.capabilities[5].granted = root.users[index].cap_audit;
+    }
+}

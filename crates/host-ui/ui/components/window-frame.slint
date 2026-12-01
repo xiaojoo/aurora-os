@@ -1,0 +1,260 @@
+import { Label } from "label.slint";
+import { WindowDot } from "window-dot.slint";
+import { DragArea } from "drag-area.slint";
+import { Theme } from "../theme/theme.slint";
+
+component WinButton inherits TouchArea {
+    // kind: 0 最小化 / 1 最大化 / 2 还原 / 3 关闭
+    in property <int> kind: 0;
+    in property <color> hover-color: #FFFFFF14;
+    in property <string> a11y-label: "";
+    width: 42px;
+    height: Theme.titlebar-h;
+    accessible-role: button;
+    accessible-label: root.a11y-label;
+
+    // 三个符号共用一套规格:10×10 视框、1.2px 线宽、圆角端点,颜色随悬停变亮,
+    // 避免之前用字体字符("—" "□" "×")造成的粗细与大小不一致。
+    property <color> ink: root.kind == 3 && root.has-hover ? #FFFFFF : (root.has-hover ? Theme.tx : Theme.tx2);
+
+    Rectangle {
+        width: 100%; height: 100%;
+        background: root.has-hover ? root.hover-color : transparent;
+
+        // 最小化:一条横线
+        if root.kind == 0: Path {
+            x: (parent.width - 10px) / 2;
+            y: (parent.height - 10px) / 2;
+            width: 10px; height: 10px;
+            viewbox-width: 10; viewbox-height: 10;
+            stroke: root.ink;
+            stroke-width: 1.2px;
+            stroke-line-cap: round;
+            MoveTo { x: 1; y: 5; }
+            LineTo { x: 9; y: 5; }
+        }
+
+        // 最大化:单个方框
+        if root.kind == 1: Path {
+            x: (parent.width - 10px) / 2;
+            y: (parent.height - 10px) / 2;
+            width: 10px; height: 10px;
+            viewbox-width: 10; viewbox-height: 10;
+            stroke: root.ink;
+            stroke-width: 1.2px;
+            stroke-line-join: round;
+            MoveTo { x: 1.5; y: 1.5; }
+            LineTo { x: 8.5; y: 1.5; }
+            LineTo { x: 8.5; y: 8.5; }
+            LineTo { x: 1.5; y: 8.5; }
+            Close { }
+        }
+
+        // 还原:前后两个错开的方框
+        if root.kind == 2: Path {
+            x: (parent.width - 10px) / 2;
+            y: (parent.height - 10px) / 2;
+            width: 10px; height: 10px;
+            viewbox-width: 10; viewbox-height: 10;
+            stroke: root.ink;
+            stroke-width: 1.2px;
+            stroke-line-join: round;
+            MoveTo { x: 1.5; y: 3.5; }
+            LineTo { x: 6.5; y: 3.5; }
+            LineTo { x: 6.5; y: 8.5; }
+            LineTo { x: 1.5; y: 8.5; }
+            Close { }
+            MoveTo { x: 3.5; y: 3.5; }
+            LineTo { x: 3.5; y: 1.5; }
+            LineTo { x: 8.5; y: 1.5; }
+            LineTo { x: 8.5; y: 6.5; }
+            LineTo { x: 6.5; y: 6.5; }
+        }
+
+        // 关闭:两条交叉线
+        if root.kind == 3: Path {
+            x: (parent.width - 10px) / 2;
+            y: (parent.height - 10px) / 2;
+            width: 10px; height: 10px;
+            viewbox-width: 10; viewbox-height: 10;
+            stroke: root.ink;
+            stroke-width: 1.2px;
+            stroke-line-cap: round;
+            MoveTo { x: 1.5; y: 1.5; }
+            LineTo { x: 8.5; y: 8.5; }
+            MoveTo { x: 8.5; y: 1.5; }
+            LineTo { x: 1.5; y: 8.5; }
+        }
+    }
+}
+
+// 通用应用窗口外框:标题栏(红黄绿)+ 拖拽 + 焦点描边。
+// 位置/最大化状态由父级持有,通过 in-out 属性绑定。
+export component WindowFrame inherits Rectangle {
+    in property <string> title;
+    in property <length> win-width: 560px;
+    in property <length> win-height: 340px;
+    in property <length> area-width;
+    in property <length> area-height;
+    in property <bool> focused: true;
+    in-out property <length> win-x;
+    in-out property <length> win-y;
+    in-out property <bool> maximized: false;
+    in-out property <bool> fullscreen: false;
+    in property <bool> alt-held: false;
+    in property <length> screen-width: 1280px;
+    in property <length> screen-height: 800px;
+
+    property <string> snap-zone: "";
+
+    // 三点区域是否被悬停:标题栏上鼠标位于左侧 72px,或任一点自己被悬停
+    property <bool> dots-hover: drag.has-hover && drag.mouse-x < 72px;
+
+    callback close();
+    callback minimize();
+    callback focus-requested();
+
+    property <bool> filled: root.maximized || root.fullscreen || root.snap-zone != "";
+
+    x: root.fullscreen ? 0px
+        : (root.maximized ? 0px
+        : (root.snap-zone == "left" ? 6px
+        : (root.snap-zone == "right" ? root.area-width / 2 + 3px : root.win-x)));
+    y: root.fullscreen ? 0px
+        : (root.maximized ? 0px
+        : (root.snap-zone == "left" || root.snap-zone == "right" ? 6px : root.win-y));
+    width: root.fullscreen ? root.screen-width
+        : (root.maximized ? root.area-width
+        : (root.snap-zone == "left" || root.snap-zone == "right" ? root.area-width / 2 - 9px : root.win-width));
+    height: root.fullscreen ? root.screen-height
+        : (root.maximized ? root.area-height
+        : (root.snap-zone == "left" || root.snap-zone == "right" ? root.area-height - 12px : root.win-height));
+    border-radius: root.filled ? 0px : Theme.radius-window;
+    background: Theme.bg2;
+    border-width: 1px;
+    border-color: root.focused ? Theme.line-focus : Theme.line;
+    drop-shadow-blur: root.focused ? 60px : 40px;
+    drop-shadow-offset-y: 22px;
+    drop-shadow-color: root.focused ? #000000A6 : #00000066;
+    clip: true;
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.focus-requested(); }
+
+        VerticalLayout {
+            spacing: 0px;
+
+        Rectangle {
+            height: Theme.titlebar-h;
+            background: Theme.bg1;
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            drag := DragArea {
+                started => {
+                    if root.snap-zone != "" {
+                        root.win-x = root.x;
+                        root.win-y = root.y;
+                        root.snap-zone = "";
+                    }
+                    root.focus-requested();
+                }
+                enabled: !root.maximized && !root.fullscreen;
+                drag-delta(dx, dy) => {
+                    root.win-x = Math.clamp(root.win-x + dx, 80px - root.win-width, root.area-width - 80px);
+                    root.win-y = Math.clamp(root.win-y + dy, 0px, root.area-height - Theme.titlebar-h);
+                    if root.win-x < 12px {
+                        root.snap-zone = "left";
+                    } else if root.win-x + root.win-width > root.area-width - 12px {
+                        root.snap-zone = "right";
+                    } else if root.win-y < 10px {
+                        root.snap-zone = "top";
+                    } else {
+                        root.snap-zone = "";
+                    }
+                }
+                finished => {
+                    if root.snap-zone == "top" {
+                        root.maximized = true;
+                        root.snap-zone = "";
+                    }
+                }
+                double-clicked => {
+                    root.snap-zone = "";
+                    root.maximized = !root.maximized;
+                }
+            }
+
+            Label {
+                text: root.title;
+                color: Theme.tx;
+                font-size: 12.5px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            if Theme.window-button-style == 0: Rectangle {
+                // 红黄绿三点:绝对定位,垂直居中于标题栏
+                d-close := WindowDot {
+                    x: 12px;
+                    y: floor((Theme.titlebar-h - self.height) / 2px) * 1px;
+                    show-glyph: root.dots-hover;
+                    kind: 0; a11y-label: "关闭"; window-focused: root.focused;
+                    clicked => { root.close(); }
+                }
+                d-min := WindowDot {
+                    x: 32px;
+                    y: floor((Theme.titlebar-h - self.height) / 2px) * 1px;
+                    show-glyph: root.dots-hover;
+                    kind: 1; a11y-label: "最小化"; window-focused: root.focused;
+                    clicked => { root.minimize(); }
+                }
+                d-max := WindowDot {
+                    x: 52px;
+                    y: floor((Theme.titlebar-h - self.height) / 2px) * 1px;
+                    show-glyph: root.dots-hover;
+                    kind: 2; a11y-label: "最大化"; window-focused: root.focused; fullscreen: root.fullscreen; alt-held: d-max.has-hover && root.alt-held;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                            root.snap-zone = "";
+                            if e.modifiers.alt {
+                                root.fullscreen = !root.fullscreen;
+                            } else {
+                                root.maximized = !root.maximized;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if Theme.window-button-style == 1: Rectangle {
+                x: root.width - 126px;
+                y: 0px;
+                width: 126px;
+                height: Theme.titlebar-h;
+                HorizontalLayout {
+                    alignment: end;
+                    WinButton { kind: 0; a11y-label: "最小化"; clicked => { root.minimize(); } }
+                    WinButton {
+                        kind: (root.maximized || root.fullscreen) ? 2 : 1;
+                        a11y-label: (root.maximized || root.fullscreen) ? "还原" : "最大化";
+                        clicked => { root.snap-zone = ""; root.maximized = !root.maximized; }
+                    }
+                    WinButton { kind: 3; a11y-label: "关闭"; hover-color: #E5484D; clicked => { root.close(); } }
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            @children
+        }
+        }
+    }
+}

@@ -1,0 +1,107 @@
+import { Label } from "../components/label.slint";
+import { GlassPanel } from "../components/glass-panel.slint";
+import { Toggle } from "../components/toggle.slint";
+import { Theme } from "../theme/theme.slint";
+
+component NetRow inherits TouchArea {
+    in property <string> ssid;
+    in property <string> meta;
+    in property <int> bars: 3;
+    in property <bool> connected: false;
+    height: 44px;
+    accessible-role: button;
+    accessible-label: root.ssid;
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        height: parent.height;
+        border-radius: 8px;
+        background: root.connected ? Theme.hi-soft : (root.has-hover ? Theme.glass-tile : transparent);
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 10px;
+            // 信号强度:4 根竖条
+            Rectangle {
+                width: 22px;
+                for n[i] in 4: Rectangle {
+                    x: i * 5px;
+                    y: parent.height / 2 + 9px - (i + 1) * 4px;
+                    width: 3px;
+                    height: (i + 1) * 4px;
+                    border-radius: 1px;
+                    background: i < root.bars ? Theme.glass-ink : Theme.glass-sep;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+                Label { text: root.ssid; color: Theme.glass-ink; font-size: 12.5px; font-weight: root.connected ? 600 : 400; }
+                Label { text: root.meta; color: Theme.glass-ink; opacity: 0.6; font-size: 10.5px; }
+            }
+            Label {
+                text: root.connected ? "已连接" : "";
+                color: Theme.hi;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// 网络弹层:Wi-Fi 开关 + 扫描列表 + 点击连接/断开 + 进入网络设置。
+export component NetworkPopup inherits GlassPanel {
+    callback open-settings();
+    callback connected-changed(int);
+
+    in-out property <bool> wifi-on: true;
+    in-out property <int> connected: 0;
+
+    width: 340px;
+    height: root.wifi-on ? 292px : 96px;
+
+    function toggle(i: int) {
+        if root.connected == i { root.connected = -1; } else { root.connected = i; }
+        root.connected-changed(root.connected);
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        alignment: start;
+
+        HorizontalLayout {
+            height: 30px;
+            Label { text: "Wi-Fi"; color: Theme.glass-ink; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            Toggle {
+                checked <=> root.wifi-on;
+            }
+        }
+
+        if root.wifi-on: VerticalLayout {
+            spacing: 2px;
+            NetRow { ssid: "Aurora-5G"; meta: root.connected == 0 ? "WPA3 · 866 Mbps" : "WPA3 · 已保存"; bars: 4; connected: root.connected == 0; clicked => { root.toggle(0); } }
+            NetRow { ssid: "Aurora-Guest"; meta: root.connected == 1 ? "WPA2 · 144 Mbps" : "WPA2"; bars: 3; connected: root.connected == 1; clicked => { root.toggle(1); } }
+            NetRow { ssid: "Studio-2.4G"; meta: root.connected == 2 ? "WPA2 · 72 Mbps" : "WPA2"; bars: 2; connected: root.connected == 2; clicked => { root.toggle(2); } }
+            NetRow { ssid: "CoffeeShop"; meta: root.connected == 3 ? "开放 · 24 Mbps" : "开放 · 不安全"; bars: 1; connected: root.connected == 3; clicked => { root.toggle(3); } }
+        }
+
+        if !root.wifi-on: Label {
+            text: "Wi-Fi 已关闭";
+            color: Theme.glass-ink;
+            opacity: 0.6;
+            font-size: 12px;
+            horizontal-alignment: center;
+            height: 30px;
+            vertical-alignment: center;
+        }
+
+        Rectangle { height: 1px; background: Theme.glass-sep; }
+        TouchArea {
+            height: 28px;
+            clicked => { root.open-settings(); }
+            Label { text: "网络设置…"; color: Theme.hi; font-size: 12px; vertical-alignment: center; x: 8px; }
+        }
+    }
+}

@@ -1,0 +1,75 @@
+import { Label } from "../../components/label.slint";
+import { Card } from "../../components/card.slint";
+import { Avatar } from "../../components/avatar.slint";
+import { SettingsTile } from "../../components/settings-tile.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component StatusChip inherits Rectangle {
+    in property <string> text;
+    in property <image> icon-source;
+    height: 26px;
+    min-width: 110px;
+    border-radius: 13px;
+    background: Theme.bg3;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 10px; spacing: 6px;
+        Image { source: root.icon-source; colorize: Theme.hi; width: 12px; height: 12px; vertical-alignment: center; }
+        Label { text: root.text; color: Theme.tx2; font-size: 11.5px; vertical-alignment: center; }
+    }
+}
+
+export component PageOverview inherits VerticalLayout {
+    callback goto(string);
+    spacing: 12px;
+    alignment: start;
+
+    Card {
+        height: 82px;
+        border-radius: 12px;
+        HorizontalLayout {
+            padding: 16px; padding-left: 18px; padding-right: 18px;
+            spacing: 14px;
+            Avatar { letter: "X"; diameter: 46px; font-size: 19px; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Label { text: "xiao"; color: Theme.tx; font-size: 15px; font-weight: 600; }
+                Label { text: "aurora@desktop · 管理员"; color: Theme.tx3; font-size: 12px; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                StatusChip { icon-source: @image-url("../../assets/shield.svg"); text: "防火墙已开启"; }
+                StatusChip { icon-source: @image-url("../../assets/activity.svg"); text: "系统已是最新"; }
+                StatusChip { icon-source: @image-url("../../assets/drive.svg"); text: "磁盘 80% 已用"; }
+            }
+        }
+    }
+
+    Label { text: "快捷设置"; color: Theme.tx; font-size: 13px; font-weight: 600; }
+
+    HorizontalLayout { spacing: 10px;
+        SettingsTile { icon-source: @image-url("../../assets/monitor.svg"); title: "显示与外观"; detail: "主题、字体、颜色、任务栏"; clicked => { root.goto("display"); } }
+        SettingsTile { icon-source: @image-url("../../assets/volume.svg"); title: "声音"; detail: "输出、输入、系统提示音"; clicked => { root.goto("sound"); } }
+    }
+    HorizontalLayout { spacing: 10px;
+        SettingsTile { icon-source: @image-url("../../assets/settings.svg"); title: "输入与设备"; detail: "键盘、鼠标、打印机、设备管理"; clicked => { root.goto("input"); } }
+        SettingsTile { icon-source: @image-url("../../assets/wifi.svg"); title: "网络与防火墙"; detail: "Wi-Fi、VPN、防火墙、远程桌面"; clicked => { root.goto("network"); } }
+    }
+    HorizontalLayout { spacing: 10px;
+        SettingsTile { icon-source: @image-url("../../assets/battery.svg"); title: "电源"; detail: "电源模式、睡眠、电池"; clicked => { root.goto("power"); } }
+        SettingsTile { icon-source: @image-url("../../assets/drive.svg"); title: "存储与备份"; detail: "磁盘、备份、文件历史、恢复"; clicked => { root.goto("storage"); } }
+    }
+    HorizontalLayout { spacing: 10px;
+        SettingsTile { icon-source: @image-url("../../assets/document.svg"); title: "应用与默认项"; detail: "已安装应用、默认应用"; clicked => { root.goto("apps"); } }
+        SettingsTile { icon-source: @image-url("../../assets/shield.svg"); title: "账户与安全"; detail: "用户、凭据、磁盘加密"; clicked => { root.goto("account"); } }
+    }
+    HorizontalLayout { spacing: 10px;
+        SettingsTile { icon-source: @image-url("../../assets/clock.svg"); title: "时间与区域"; detail: "日期、时区、语言、同步"; clicked => { root.goto("time"); } }
+        SettingsTile { icon-source: @image-url("../../assets/user.svg"); title: "辅助功能"; detail: "显示、听觉、交互"; clicked => { root.goto("access"); } }
+    }
+    HorizontalLayout { spacing: 10px;
+        SettingsTile { icon-source: @image-url("../../assets/settings.svg"); title: "系统与诊断"; detail: "关于本机、更新、诊断"; clicked => { root.goto("system"); } }
+    }
+}

@@ -1,0 +1,23 @@
+export component DragArea inherits TouchArea {
+    callback drag-delta(length, length);
+    callback started();
+    callback finished();
+
+    property <length> last-x: 0px;
+    property <length> last-y: 0px;
+    property <bool> dragging: false;
+
+    pointer-event(event) => {
+        if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+            root.dragging = true;
+            root.last-x = self.mouse-x;
+            root.last-y = self.mouse-y;
+            root.started();
+        } else if event.kind == PointerEventKind.move && root.dragging {
+            root.drag-delta(self.mouse-x - root.last-x, self.mouse-y - root.last-y);
+        } else if event.kind == PointerEventKind.up {
+            root.dragging = false;
+            root.finished();
+        }
+    }
+}

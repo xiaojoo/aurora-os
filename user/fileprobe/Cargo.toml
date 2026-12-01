@@ -16,8 +16,3 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"

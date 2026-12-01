@@ -1,0 +1,133 @@
+import { Label } from "../components/label.slint";
+import { GlassPanel } from "../components/glass-panel.slint";
+import { SearchBox } from "../components/search-box.slint";
+import { Avatar } from "../components/avatar.slint";
+import { Theme } from "../theme/theme.slint";
+
+struct LauncherApp {
+    name: string,
+    icon: image,
+    action: int,
+}
+
+component LauncherTile inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> label;
+    width: 78px;
+    height: 68px;
+    accessible-role: button;
+    accessible-label: root.label;
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: 8px;
+        background: root.has-hover ? #FFFFFF14 : transparent;
+        Rectangle {
+            x: 18px; y: 6px;
+            width: 42px; height: 42px;
+            border-radius: 10px;
+            background: @linear-gradient(160deg, #FFFFFF40, #FFFFFF12);
+            border-width: 1px;
+            border-color: #FFFFFF47;
+            Image {
+                source: root.icon-source;
+                colorize: Theme.glass-ink;
+                width: 22px; height: 22px;
+                x: 10px; y: 10px;
+            }
+        }
+        Label {
+            text: root.label;
+            y: 51px;
+            width: 100%; height: 16px;
+            color: Theme.glass-ink;
+            font-size: 11.5px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component Launcher inherits GlassPanel {
+    in-out property <string> query;
+    callback activate(int);
+    callback toggle-power();
+    pure callback matches(string, string) -> bool;
+
+    glass-color: #0A1426C7;
+    corner: 10px;
+    width: 600px;
+    height: 460px;
+
+    property <[LauncherApp]> apps: [
+        { name: "文件", icon: @image-url("../assets/folder.svg"), action: 0 },
+        { name: "终端", icon: @image-url("../assets/terminal.svg"), action: 1 },
+        { name: "任务监视器", icon: @image-url("../assets/activity.svg"), action: 2 },
+        { name: "设置", icon: @image-url("../assets/settings.svg"), action: 3 },
+        { name: "浏览器", icon: @image-url("../assets/globe.svg"), action: 4 },
+        { name: "文本编辑", icon: @image-url("../assets/edit.svg"), action: 5 },
+        { name: "图片", icon: @image-url("../assets/image.svg"), action: 6 },
+        { name: "计算器", icon: @image-url("../assets/calculator.svg"), action: 7 },
+        { name: "日历", icon: @image-url("../assets/calendar.svg"), action: 8 },
+        { name: "音乐", icon: @image-url("../assets/music.svg"), action: 9 },
+        { name: "相机", icon: @image-url("../assets/camera.svg"), action: 10 },
+        { name: "邮件", icon: @image-url("../assets/mail.svg"), action: 11 },
+        { name: "地图", icon: @image-url("../assets/map.svg"), action: 12 },
+        { name: "软件中心", icon: @image-url("../assets/store.svg"), action: 13 },
+        { name: "安全中心", icon: @image-url("../assets/shield.svg"), action: 14 },
+        { name: "磁盘工具", icon: @image-url("../assets/hdd.svg"), action: 15 },
+        { name: "辅助功能", icon: @image-url("../assets/user.svg"), action: 16 },
+        { name: "关于本机", icon: @image-url("../assets/monitor.svg"), action: 17 },
+    ];
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        SearchBox {
+            placeholder: "搜索应用、文件和设置…";
+            field-bg: #FFFFFF1F;
+            field-border: #FFFFFF47;
+            text-color: Theme.glass-ink;
+            text <=> root.query;
+        }
+
+        Flickable {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 10px;
+                alignment: start;
+                Label { text: "所有应用"; color: #F2F7FFC7; font-size: 11px; }
+                GridLayout {
+                    spacing: 8px;
+                    for app[i] in root.apps: LauncherTile {
+                        row: Math.floor(i / 6);
+                        col: Math.mod(i, 6);
+                        visible: root.query == "" || root.matches(app.name, root.query);
+                        icon-source: app.icon;
+                        label: app.name;
+                        clicked => { root.activate(app.action); }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.glass-sep; }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Avatar { letter: "X"; diameter: 28px; }
+            Label { text: "xiao"; color: Theme.glass-ink; font-size: 12px; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            TouchArea {
+                width: 32px; height: 32px;
+                clicked => { root.toggle-power(); }
+                Rectangle {
+                    border-radius: 8px;
+                    background: parent.has-hover ? #FFFFFF2E : #FFFFFF1F;
+                    Image { source: @image-url("../assets/power.svg"); colorize: Theme.glass-ink; width: 18px; height: 18px; x: 7px; y: 7px; }
+                }
+            }
+        }
+    }
+}

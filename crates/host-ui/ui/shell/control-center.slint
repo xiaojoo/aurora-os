@@ -1,0 +1,66 @@
+import { Label } from "../components/label.slint";
+import { GlassPanel } from "../components/glass-panel.slint";
+import { ControlTile } from "../components/control-tile.slint";
+import { AccentSlider } from "../components/accent-slider.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 一行:左侧固定 22px 的图标格 + 右侧铺满的滑块。
+component SliderRow inherits HorizontalLayout {
+    in property <image> icon-source;
+    in-out property <float> value: 0.5;
+    spacing: 10px;
+    height: 22px;
+
+    Rectangle {
+        width: 22px;
+        Image {
+            source: root.icon-source;
+            colorize: Theme.glass-ink;
+            width: 18px;
+            height: 18px;
+            x: 0px;
+            y: floor((parent.height - self.height) / 2px) * 1px;
+        }
+    }
+    AccentSlider { value <=> root.value; horizontal-stretch: 1; }
+}
+
+export component ControlCenter inherits GlassPanel {
+    in-out property <bool> wifi-on: true;
+    in-out property <bool> bluetooth-on: true;
+    in-out property <bool> airplane-on: false;
+    in-out property <bool> dnd-on: false;
+    in-out property <float> brightness: 0.7;
+    in-out property <float> volume: 0.45;
+
+    glass-color: #0A1426C7;
+    width: 300px;
+    height: 240px;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 8px;
+            ControlTile { active: root.wifi-on; icon-source: @image-url("../assets/wifi.svg"); label: "Wi-Fi"; detail: root.wifi-on ? "Aurora-5G" : "已关闭"; clicked => { root.wifi-on = !root.wifi-on; } }
+            ControlTile { active: root.bluetooth-on; icon-source: @image-url("../assets/bluetooth.svg"); label: "蓝牙"; detail: root.bluetooth-on ? "已开启" : "已关闭"; clicked => { root.bluetooth-on = !root.bluetooth-on; } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ControlTile { active: root.airplane-on; icon-source: @image-url("../assets/plane.svg"); label: "飞行模式"; detail: root.airplane-on ? "已开启" : "关闭"; clicked => { root.airplane-on = !root.airplane-on; } }
+            ControlTile { active: root.dnd-on; icon-source: @image-url("../assets/bell-off.svg"); label: "勿扰"; detail: root.dnd-on ? "已开启" : "关闭"; clicked => { root.dnd-on = !root.dnd-on; } }
+        }
+        SliderRow { icon-source: @image-url("../assets/sun.svg"); value <=> root.brightness; }
+        SliderRow { icon-source: @image-url("../assets/volume.svg"); value <=> root.volume; }
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 22px;
+                Image { source: @image-url("../assets/battery.svg"); colorize: Theme.glass-ink; width: 18px; height: 18px; x: 0px; y: floor((parent.height - self.height) / 2px) * 1px; }
+            }
+            Label { text: "已接通电源 · 预计 3 小时 12 分充满"; color: #F2F7FFC7; font-size: 10.5px; vertical-alignment: center; horizontal-stretch: 1; }
+        }
+    }
+}

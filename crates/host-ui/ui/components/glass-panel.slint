@@ -1,0 +1,33 @@
+import { Theme } from "../theme/theme.slint";
+
+// 玻璃面板:深色底 + 顶部白渐变 + 1px 高光描边 + 投影(对应设计稿 .lg)。
+export component GlassPanel inherits Rectangle {
+    in property <color> glass-color: #0A142666;
+    in property <length> corner: 10px;
+
+    border-radius: root.corner;
+    background: Theme.reduce-transparency ? Theme.bg2 : root.glass-color;
+    border-width: 1px;
+    border-color: #FFFFFF38;
+    drop-shadow-blur: 40px;
+    drop-shadow-offset-y: 18px;
+    drop-shadow-color: #00000061;
+
+    // 白色渐变高光(--lg-w1 .26 → --lg-w2 .08)
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: root.corner;
+        background: Theme.reduce-transparency || Theme.glass-strength < 0.34 ? transparent : @linear-gradient(180deg, #FFFFFF33, #FFFFFF1A);
+    }
+    // 顶部内高光边
+    Rectangle {
+        x: root.corner;
+        y: 1px;
+        width: parent.width - root.corner * 2;
+        height: 1px;
+        background: @linear-gradient(90deg, #FFFFFF00, #FFFFFFCC, #FFFFFF00);
+    }
+
+    @children
+}

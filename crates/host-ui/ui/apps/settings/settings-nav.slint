@@ -1,0 +1,33 @@
+import { SidebarRow } from "../../components/sidebar-row.slint";
+import { SearchBox } from "../../components/search-box.slint";
+import { Theme } from "../../theme/theme.slint";
+
+export component SettingsNav inherits Rectangle {
+    in-out property <string> page: "overview";
+    in-out property <string> query;
+
+    width: 196px;
+    // 和右侧内容区用同一个背景色(Theme.bg2),不再靠颜色深浅区分左右,只用右边缘的分割线分区。
+    background: Theme.bg2;
+
+    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+
+    VerticalLayout {
+        padding: 10px; padding-left: 8px; padding-right: 9px;
+        spacing: 2px;
+        SearchBox { placeholder: "搜索设置"; field-bg: Theme.bg3; text <=> root.query; }
+        SidebarRow { icon-source: @image-url("../../assets/grid.svg"); label: "总览"; selected: root.page == "overview"; clicked => { root.page = "overview"; } }
+        SidebarRow { icon-source: @image-url("../../assets/monitor.svg"); label: "显示与外观"; selected: root.page == "display"; clicked => { root.page = "display"; } }
+        SidebarRow { icon-source: @image-url("../../assets/volume.svg"); label: "声音"; selected: root.page == "sound"; clicked => { root.page = "sound"; } }
+        SidebarRow { icon-source: @image-url("../../assets/settings.svg"); label: "输入与设备"; selected: root.page == "input"; clicked => { root.page = "input"; } }
+        SidebarRow { icon-source: @image-url("../../assets/wifi.svg"); label: "网络与防火墙"; selected: root.page == "network"; clicked => { root.page = "network"; } }
+        SidebarRow { icon-source: @image-url("../../assets/battery.svg"); label: "电源"; selected: root.page == "power"; clicked => { root.page = "power"; } }
+        SidebarRow { icon-source: @image-url("../../assets/drive.svg"); label: "存储与备份"; selected: root.page == "storage"; clicked => { root.page = "storage"; } }
+        SidebarRow { icon-source: @image-url("../../assets/store.svg"); label: "应用与默认项"; selected: root.page == "apps"; clicked => { root.page = "apps"; } }
+        SidebarRow { icon-source: @image-url("../../assets/shield.svg"); label: "账户与安全"; selected: root.page == "account"; clicked => { root.page = "account"; } }
+        SidebarRow { icon-source: @image-url("../../assets/clock.svg"); label: "时间与区域"; selected: root.page == "time"; clicked => { root.page = "time"; } }
+        SidebarRow { icon-source: @image-url("../../assets/user.svg"); label: "辅助功能"; selected: root.page == "access"; clicked => { root.page = "access"; } }
+        SidebarRow { icon-source: @image-url("../../assets/settings.svg"); label: "系统与诊断"; selected: root.page == "system"; clicked => { root.page = "system"; } }
+        Rectangle { vertical-stretch: 1; }
+    }
+}

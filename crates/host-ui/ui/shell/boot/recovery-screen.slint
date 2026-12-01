@@ -1,0 +1,65 @@
+import { Label } from "../../components/label.slint";
+import { BootGlass } from "../../components/boot-glass.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component RecoveryItem inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> last: false;
+    height: 56px;
+    if !root.last: Rectangle { y: parent.height - 1px; height: 1px; background: #FFFFFF26; }
+    Rectangle {
+        background: root.has-hover ? #FFFFFF18 : transparent;
+        border-radius: 8px;
+        HorizontalLayout {
+            padding-left: 10px; padding-right: 10px;
+            spacing: 12px;
+            Image { source: root.icon-source; colorize: Theme.hi; width: 18px; height: 18px; y: (parent.height - 18px) / 2; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Label { text: root.title; color: #FFFFFF; font-size: 13px; font-weight: 600; }
+                Label { text: root.detail; color: #FFFFFFB8; font-size: 11px; }
+            }
+        }
+    }
+}
+
+export component RecoveryScreen inherits Rectangle {
+    callback restart();
+    callback exit();
+
+    background: #05080F;
+
+    BootGlass {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 480px; height: 320px;
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 6px;
+            Label { text: "恢复环境"; color: #FFFFFF; font-size: 18px; font-weight: 600; }
+            Label { text: "选择一项操作继续"; color: #FFFFFFB8; font-size: 12px; }
+            Rectangle { height: 8px; }
+            RecoveryItem { icon-source: @image-url("../../assets/refresh-cw.svg"); title: "重置为出厂设置"; detail: "保留个人文件,重新安装系统"; }
+            RecoveryItem { icon-source: @image-url("../../assets/drive.svg"); title: "从备份恢复"; detail: "使用最近一次 AuroraFS 备份"; }
+            RecoveryItem { icon-source: @image-url("../../assets/terminal.svg"); title: "打开恢复终端"; detail: "面向高级用户的命令行工具"; last: true; }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 8px;
+                TouchArea {
+                    width: 90px; height: 32px;
+                    clicked => { root.exit(); }
+                    Rectangle { border-radius: 8px; border-width: 1px; border-color: #FFFFFF47; Label { text: "退出"; color: #FFFFFF; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+                }
+                TouchArea {
+                    width: 90px; height: 32px;
+                    clicked => { root.restart(); }
+                    Rectangle { border-radius: 8px; background: Theme.hi; Label { text: "重启"; color: Theme.on-hi; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
+                }
+            }
+        }
+    }
+}

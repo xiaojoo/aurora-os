@@ -1,0 +1,54 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+export component FileRow inherits TouchArea {
+    in property <image> icon-source;
+    in property <color> icon-color: Theme.tx2;
+    in property <string> name;
+    in property <string> size;
+    in property <string> date;
+    in property <bool> selected: false;
+    in property <bool> compact: false;
+    in property <bool> cut: false;
+
+    callback selected-now(bool, bool);
+    callback activated();
+    // 右键:上报鼠标在窗口里的绝对坐标,由文件窗口弹出自绘菜单
+    callback context(length, length);
+
+    height: root.compact ? 22px : 28px;
+    opacity: root.cut ? 0.45 : 1.0;
+    accessible-role: button;
+    accessible-label: root.name;
+
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+            root.selected-now(event.modifiers.control, event.modifiers.shift);
+        } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+            if !root.selected { root.selected-now(false, false); }
+            root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+        }
+    }
+    double-clicked => { root.activated(); }
+
+    Rectangle {
+        border-radius: 6px;
+        background: root.selected ? Theme.hi-soft : (root.has-hover ? Theme.bg3 : transparent);
+
+        HorizontalLayout {
+            spacing: root.compact ? 6px : 10px;
+            padding-left: root.compact ? 8px : 8px;
+            padding-right: 8px;
+            Image {
+                source: root.icon-source;
+                colorize: root.selected ? Theme.hi : root.icon-color;
+                width: root.compact ? 14px : 18px;
+                height: root.compact ? 14px : 18px;
+                vertical-alignment: center;
+            }
+            Label { text: root.name; color: Theme.tx; font-size: root.compact ? 11.5px : 12px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+            Label { text: root.size; color: Theme.tx3; font-family: Theme.mono; font-size: 11px; min-width: 70px; horizontal-alignment: right; vertical-alignment: center; }
+            Label { text: root.date; color: Theme.tx3; font-family: Theme.mono; font-size: 11px; min-width: 56px; horizontal-alignment: right; vertical-alignment: center; }
+        }
+    }
+}

@@ -1,0 +1,83 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { Avatar } from "../../components/avatar.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Segmented3 } from "../../components/segmented3.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component OkText inherits Label {
+    color: Theme.hi;
+    font-size: 12px;
+    vertical-alignment: center;
+}
+
+export component PageAccount inherits VerticalLayout {
+    callback goto-users();
+    callback goto-applist();
+    callback goto-env();
+    in-out property <int> login-option: 0;
+    in-out property <bool> use-keychain: true;
+    in-out property <bool> disk-encryption-on: true;
+    property <string> password-detail: "上次修改 30 天前";
+    property <bool> key-backed-up: false;
+    property <bool> usb-encrypting: false;
+    spacing: 8px;
+    alignment: start;
+
+    Label { text: "账户与安全"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+
+    Section {
+        title: "我的账户";
+        Rectangle {
+            height: 60px;
+            HorizontalLayout {
+                spacing: 14px;
+                Avatar { letter: "X"; diameter: 44px; font-size: 18px; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Label { text: "xiao"; color: Theme.tx; font-size: 15px; font-weight: 600; }
+                    Label { text: "管理员 · 本地账户"; color: Theme.tx3; font-size: 12px; }
+                }
+            }
+        }
+        OptionRow { title: "用户"; detail: "本地账户与角色"; LinkButton { text: "管理用户"; btn-width: 82px; clicked => { root.goto-users(); } } }
+        OptionRow { title: "登录选项"; Segmented3 { t0: "密码"; t1: "PIN"; t2: "指纹"; current <=> root.login-option; } }
+        OptionRow {
+            title: "修改密码"; detail: root.password-detail; last: true;
+            LinkButton { text: "修改"; clicked => { root.password-detail = "刚刚修改"; } }
+        }
+    }
+
+
+    Section {
+        title: "凭据管理器";
+        OptionRow { title: "已保存的凭据"; detail: "14 项"; LinkButton { text: "管理"; clicked => { root.goto-applist(); } } }
+        OptionRow { title: "使用系统密钥链"; detail: "由硬件安全模块保护"; last: true; Toggle { checked <=> root.use-keychain; } }
+    }
+
+
+    Section {
+        title: "磁盘加密";
+        OptionRow { title: "系统盘加密"; detail: "AuroraFS · 已加密 (AES-256)"; Toggle { checked <=> root.disk-encryption-on; } }
+        OptionRow {
+            title: "恢复密钥"; detail: root.key-backed-up ? "已备份到本机" : "";
+            LinkButton { text: root.key-backed-up ? "已备份" : "备份密钥"; btn-width: 82px; clicked => { root.key-backed-up = true; } }
+        }
+        OptionRow {
+            title: "U 盘加密"; last: true;
+            LinkButton { text: root.usb-encrypting ? "加密中…" : "加密…"; clicked => { root.usb-encrypting = true; } }
+        }
+    }
+
+
+    Section {
+        title: "安全与维护";
+        OptionRow { title: "安全启动"; detail: "固件验签 · 已启用"; OkText { text: "已启用"; } }
+        OptionRow { title: "权限审计"; detail: "最近 24 小时 0 次拒绝"; LinkButton { text: "环境变量"; btn-width: 82px; clicked => { root.goto-env(); } } }
+        OptionRow { title: "应用权限"; detail: "按应用授权文件与设备"; last: true; LinkButton { text: "管理"; clicked => { root.goto-applist(); } } }
+    }
+
+}

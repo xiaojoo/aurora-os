@@ -229,10 +229,13 @@ def kernel_binary(features: list[str]) -> Path:
     return kernel_path(features)
 
 
-def limine_conf() -> bytes:
+def limine_conf(features: list[str]) -> bytes:
     """配置文件。路径写的是镜像里的实际位置（8.3 安全名，见 esp_image.py 顶部说明）。"""
     p = ROOT / "boot" / "limine.conf"
-    return p.read_bytes()
+    data = p.read_bytes()
+    if "s2-initrd" in features:
+        data += b"    module_path: boot():/boot/initrd.bin\n    module_string: initrd\n"
+    return data
 
 
 # 第一个用户程序（M4-2）：它的 ELF 产物**当测试夹具**嵌进内核镜像。
@@ -302,6 +305,15 @@ SDKDEMO_PKG = "aurora-user-sdkdemo"
 SDKDEMO_ELF = ROOT / "target" / TARGET / "debug" / "sdkdemo"
 SDKDEMO_FIXTURE = ROOT / "kernel" / "fixtures" / "sdkdemo.elf"
 SDKDEMO_RUSTFLAGS = "-C link-arg=-Tuser/sdkdemo/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+# S2（ADR-263）：用户态同步验收探针。构建纪律与 sdkdemo 同形。
+SYNCPROBE_PKG = "aurora-user-syncprobe"
+SYNCPROBE_ELF = ROOT / "target" / TARGET / "debug" / "syncprobe"
+SYNCPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "syncprobe.elf"
+SYNCPROBE_RUSTFLAGS = "-C link-arg=-Tuser/syncprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+ECHOARGS_PKG = "aurora-user-echoargs"
+ECHOARGS_ELF = ROOT / "target" / TARGET / "debug" / "echoargs"
+ECHOARGS_FIXTURE = ROOT / "kernel" / "fixtures" / "echoargs.elf"
+ECHOARGS_RUSTFLAGS = "-C link-arg=-Tuser/echoargs/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
 
 
 def do_build_fileprobe() -> Path:
@@ -343,6 +355,25 @@ def do_build_sdkdemo() -> Path:
           f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
     return SDKDEMO_FIXTURE
 
+
+def do_build_syncprobe() -> Path:
+    """S2：构建用户态同步探针并落成夹具。"""
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", SYNCPROBE_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": SYNCPROBE_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("syncprobe 构建失败：" + (r.stdout + r.stderr)[-3000:])
+    data = SYNCPROBE_ELF.read_bytes()
+    SYNCPROBE_FIXTURE.parent.mkdir(exist_ok=True)
+    changed = not SYNCPROBE_FIXTURE.exists() or SYNCPROBE_FIXTURE.read_bytes() != data
+    if changed:
+        SYNCPROBE_FIXTURE.write_bytes(data)
+    import hashlib
+    print(f"同步探针: {SYNCPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
+    return SYNCPROBE_FIXTURE
 
 def do_build_execprobe() -> Path:
     """A2（ADR-130）：构建外部命令探针并落成夹具。与 do_build_fileprobe 逐条同形。"""
@@ -425,16 +456,43 @@ def do_build_probe() -> Path:
     return PROBE_FIXTURE
 
 
+
+def do_build_echoargs() -> Path:
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", ECHOARGS_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": ECHOARGS_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("echoargs 构建失败：" + (r.stdout + r.stderr)[-3000:])
+    data = ECHOARGS_ELF.read_bytes()
+    changed = not ECHOARGS_FIXTURE.exists() or ECHOARGS_FIXTURE.read_bytes() != data
+    if changed:
+        ECHOARGS_FIXTURE.write_bytes(data)
+    import hashlib
+    print(f"参数探针: {ECHOARGS_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
+    return ECHOARGS_FIXTURE
+
+
 def do_build(features: list[str]) -> Path:
     if "initramfs-probe" in features:
         subprocess.run([sys.executable, str(ROOT / "tools" / "make_initramfs.py")], cwd=ROOT, env=env(), check=True)
     do_build_user()
     do_build_probe()
     do_build_shell()
+    if "s2-initrd" in features:
+        subprocess.run([sys.executable, str(ROOT / "tools" / "make_initramfs.py"), "--product", "--out", str(BUILD / "initrd.bin")], cwd=ROOT, env=env(), check=True)
+        if os.environ.get("AURORA_INITRD_BAD_MAGIC") == "1":
+            _bad = bytearray((BUILD / "initrd.bin").read_bytes())
+            _bad[0] ^= 0x20
+            (BUILD / "initrd.bin").write_bytes(_bad)
     do_build_notify()
     do_build_fileprobe()
     do_build_execprobe()
     do_build_sdkdemo()
+    do_build_syncprobe()
+    do_build_echoargs()
     elf = kernel_binary(features)
     print(f"内核: {elf}  ({elf.stat().st_size} 字节)")
     return elf
@@ -481,8 +539,9 @@ echo --> DIAG DONE
         "boot": esp_image.Node("boot", children={
             # aurora-kernel 有 13 个字符，超出 8.3；镜像里用 aurora.bin
             "aurora.bin": esp_image.Node("aurora.bin", data=elf.read_bytes()),
+            **({"initrd.bin": esp_image.Node("initrd.bin", data=(BUILD / "initrd.bin").read_bytes())} if "s2-initrd" in features else {}),
         }),
-        "limine.conf": esp_image.Node("limine.conf", data=limine_conf()),
+        "limine.conf": esp_image.Node("limine.conf", data=limine_conf(features)),
         **extra_children,
     })
     img, back = esp_image.build_disk(root, esp_sectors, disk_sectors)
@@ -493,8 +552,10 @@ echo --> DIAG DONE
     expect = {
         "/EFI/BOOT/BOOTX64.EFI": bootx.read_bytes(),
         "/boot/aurora.bin": elf.read_bytes(),
-        "/limine.conf": limine_conf(),
+        "/limine.conf": limine_conf(features),
     }
+    if "s2-initrd" in features:
+        expect["/boot/initrd.bin"] = (BUILD / "initrd.bin").read_bytes()
     if os.environ.get("AURORA_ESP_DIAG") == "1":
         expect["/startup.nsh"] = extra_children["startup.nsh"].data
     bad = []
@@ -661,13 +722,13 @@ FAT_PORTS = {3: "fat32-small", 4: "fat32-wide"}
 FS_OPEN_FEATURES = {"fs-open"}
 # A3 切片：execprobe 的 22 号 open 打的是 fs_open::PORT=5 的 deep 卷（fs_open 自 mount 固定卷）。
 # 所以这一档的镜像也要装配 deep 卷——与 fs-open 同一份夹具、同一条指纹闸。
-A3_EXEC_FEATURES = {"a3-exec", "a3-shell", "a3-exec-bad", "a3-exec-seal", "a3-ls-deep", "a3-cred-guest"}
+A3_EXEC_FEATURES = {"a3-exec", "a3-shell", "a3-exec-bad", "a3-exec-seal", "a3-ls-deep", "a3-cred-guest", "s2-path", "s2-initrd"}
 FS_OPEN_PORTS = {5: "fat32-deep"}
 # ADR-111：写方向单独一档，挂在**可写**卷上（口 4）。它与 `FS_OPEN_PORTS` 一样要与内核的
 # `filesystem/fs_rw.rs` 的 `PORT` 对账（`check-fat32-ports` 里那一格扩成两张表）。
 # 为什么不是 6：q35 的 ich9-ahci 只映射 ide 0..5，`index=6` 直接"不支持"；这一档不编 FAT 探针，
 # 口 4 空着就用它——不新造一条没量过的挂线方式。
-FS_RW_FEATURES = {"fs-rw"}
+FS_RW_FEATURES = {"fs-rw", "s2-path"}
 FS_RW_NAME = "fat32-rw"
 FS_RW_PORTS = {4: FS_RW_NAME}
 # 内核声明"要读哪几个文件"。这张表有两个用处，缺一不可：
@@ -705,7 +766,7 @@ FAT_DEEP_EXPECT = (34336768, "188439830af785f747c4ba12c9c48c19470f5e406c502b0c5a
 # ADR-111 的可写卷：同样按「现算 + 指纹」登记。它只给 `fs-rw` 档用；两块只读真卷与
 # 多级真卷永不以可写方式挂载——它们的 sha256 就是判据。
 FAT_RW_SCRIPT = ROOT / "tools" / "make_fat32_rw.py"
-FAT_RW_EXPECT = (1082368, "1aeb47a069a949285ed8afbe0f6ffdb108f7c277d644baf3aaf4f3ffc396eb9e")
+FAT_RW_EXPECT = (1082368, "a67c7cf0cb158b449c97e51226089067164d54151e9db0bf905a6372f3b0470e")
 # L3-C② 的内存夹具卷：11,264 字节，由 `tools/make_fat32_mem.py` 现算（这块卷**不在仓库里**——
 # `.gitignore` 的 `*.img` 把它挡了，而能被配方重新算出来的东西本来就该不进仓库）。
 # 指纹登记在这里，构建前先跑配方脚本：对不上就是"配方与镜像分家"，红在编译之前，
@@ -7594,26 +7655,27 @@ def check_sbom() -> list[str]:
     allow, pending = license_policy()
     got = json.loads(SBOM_PATH.read_text(encoding="utf-8"))
     want = sbom_current()
-    if {c["name"] for c in got.get("packages", [])} != {c["name"] for c in want["packages"]}:
-        bad.append(f"SBOM 的成员集合与 cargo metadata 不同：SBOM {sorted(c['name'] for c in got.get('packages', []))} "
-                   f"实际 {sorted(c['name'] for c in want['packages'])}")
-    by_name = {c["name"]: c for c in got.get("packages", [])}
-    for w in want["packages"]:
-        g = by_name.get(w["name"])
+    # Cargo 允许同一包名共存多个版本；按包名对账会把后一个版本误当成前一个。
+    got_by_id = {(c["name"], c["version"]): c for c in got.get("packages", [])}
+    want_by_id = {(c["name"], c["version"]): c for c in want["packages"]}
+    if set(got_by_id) != set(want_by_id):
+        missing = sorted(set(want_by_id) - set(got_by_id))
+        extra = sorted(set(got_by_id) - set(want_by_id))
+        bad.append(f"SBOM 的成员集合与 cargo metadata 不同：缺少 {missing} 多出 {extra}")
+    for key, w in want_by_id.items():
+        g = got_by_id.get(key)
         if not g:
             continue
-        if g.get("version") != w["version"]:
-            bad.append(f"{w['name']} 版本不同：SBOM {g.get('version')} 实际 {w['version']}")
         if g.get("license") != w["license"]:
-            bad.append(f"{w['name']} 许可证不同：SBOM {g.get('license')!r} 实际 {w['license']!r}")
+            bad.append(f"{w['name']} {w['version']} 许可证不同：SBOM {g.get('license')!r} 实际 {w['license']!r}")
         lic = (g.get("license") or "").strip()
         if not lic:
             if w["name"] not in pending:
-                bad.append(f"{w['name']} 没有许可证，也不在 license.pending 里（留空必须是登记过的留空）")
+                bad.append(f"{w['name']} {w['version']} 没有许可证，也不在 license.pending 里（留空必须是登记过的留空）")
             elif not pending[w["name"]].strip():
                 bad.append(f"{w['name']} 在 license.pending 里没有写理由")
         elif allow and lic not in allow and not any(lic.startswith(a) for a in allow):
-            bad.append(f"{w['name']} 的许可证 {lic!r} 不在白名单里（白名单见 crates.toml，ADR-009b 未定）")
+            bad.append(f"{w['name']} {w['version']} 的许可证 {lic!r} 不在白名单里（白名单见 crates.toml，ADR-009b 未定）")
     if want["external_packages"] and not allow:
         bad.append("有外部依赖但白名单是空的 ⇒ 谁都进得来")
     return bad
@@ -11119,6 +11181,41 @@ def do_test(timeout: int) -> int:
         all(ln in ashlog for ln in _ls_lines),
         "cat: /NOTES" in ashlog,
         f"cat: {_a_root['NOTES']['size']} bytes= fnv={_a_root['NOTES']['fnv']}" in ashlog,    ))
+    # =====================================================================
+    # S2（ADR-276）：PATH 命中独立 ELF，并把 argv[0..] 逐字交给子进程。
+    print("=== S2 PATH/独立ELF/完整argv（--features s2-path）===")
+    IMAGE.unlink(missing_ok=True)
+    spv, sprc, s2pathlog = do_run(["s2-path"], timeout)
+    _sp_lines = []
+    for _line in s2pathlog.splitlines():
+        _s = "" if _line.startswith("[") else _line.split("[", 1)[0]
+        if _s:
+            _sp_lines.append(_s)
+    _sp_plain = "\n".join(_sp_lines)
+    sp_ok = spv == "PASS" and (
+        "run: /w/ECHO.ELF\n/w/ECHO.ELF\nalpha\ntwo words\n exit=0" in _sp_plain
+    )
+    sp_verdict = "CONTENT-MISMATCH" if (spv == "PASS" and not sp_ok) else spv
+    sp_row_rc = 33 if sp_ok else sprc
+
+    # =====================================================================
+    # S2：Limine initrd 模块、只读根与 /init 产品启动。
+    print("=== S2 initrd只读根与/init（--features s2-initrd）===")
+    IMAGE.unlink(missing_ok=True)
+    irv, irc, irlog = do_run(["s2-initrd"], timeout)
+    _ir_lines = []
+    for _line in irlog.splitlines():
+        _s = "" if _line.startswith("[") else _line.split("[", 1)[0]
+        if _s:
+            _ir_lines.append(_s)
+    _ir_plain = "\n".join(_ir_lines)
+    ir_ok = irv == "PASS" and all((
+        "s2-initrd: root=ro entries=6 init_size=139000" in irlog,
+        "ls: /\nf init 139000\nd etc\nd dir\nf link 4\nls: 4 entries\nfile /init\nfile: ELF" in _ir_plain,
+    ))
+    ir_verdict = "CONTENT-MISMATCH" if (irv == "PASS" and not ir_ok) else irv
+    ir_row_rc = 33 if ir_ok else irc
+
     # ADR-151：低权限凭据档——同一份 argv、同一份资源，只因凭据不同而结果不同。
     # **不 unlink 镜像**：强制重建会让 AHCI/fs-open 的若干用例进入不同的盘状态
     # （实测：unlink 后 102/108，复用镜像后 108/108）。让 `ensure_image` 自己决定。
@@ -11437,6 +11534,8 @@ def do_test(timeout: int) -> int:
         ("A3 用户态装载器执行卷上ELF", r3_verdict, r3rc, "PASS", 33),
         # A3 验收句的后半："命令输出和退出码返回 Shell"——shell 自己装载并等收工。
         ("A3 shell执行argv命令并ps/free读数", ash_verdict, ashrc, "PASS", 33),
+        ("S2 PATH独立ELF与完整argv", sp_verdict, sp_row_rc, "PASS", 33),
+        ("S2 initrd只读根与init启动", ir_verdict, ir_row_rc, "PASS", 33),
         # ADR-151：低权限凭据的授权差异（C1 验收句的正面证据）
         ("低权限凭据的授权差异", gs_verdict, gs_row_rc, "PASS", 33),
         # S3（ADR-115）：闸门的拒启那一格——宿主改盘、包不动。
@@ -11544,6 +11643,8 @@ def do_test(timeout: int) -> int:
         "A2越界argv被校验拒": ablog,
         "A3 用户态装载器执行卷上ELF": r3log,
         "A3 shell执行argv命令并ps/free读数": ashlog,
+        "S2 PATH独立ELF与完整argv": s2pathlog,
+        "S2 initrd只读根与init启动": irlog,
         "低权限凭据的授权差异": gslog,
         "A3改盘一字节⇒16号拒启": edlog,
         "A3换代码字节⇒16号拒启": r4log,

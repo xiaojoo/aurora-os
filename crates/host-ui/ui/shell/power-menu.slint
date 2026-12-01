@@ -1,0 +1,22 @@
+import { GlassPanel } from "../components/glass-panel.slint";
+import { SidebarRow } from "../components/sidebar-row.slint";
+
+export component PowerMenu inherits GlassPanel {
+    callback lock();
+    callback sleep();
+    callback restart();
+    callback shutdown();
+
+    glass-color: #0A1426D9;
+    width: 156px;
+    height: 148px;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 2px;
+        SidebarRow { icon-source: @image-url("../assets/lock.svg"); label: "锁定"; clicked => { root.lock(); } }
+        SidebarRow { icon-source: @image-url("../assets/moon.svg"); label: "睡眠"; clicked => { root.sleep(); } }
+        SidebarRow { icon-source: @image-url("../assets/rotate.svg"); label: "重启"; clicked => { root.restart(); } }
+        SidebarRow { icon-source: @image-url("../assets/power.svg"); label: "关机"; clicked => { root.shutdown(); } }
+    }
+}

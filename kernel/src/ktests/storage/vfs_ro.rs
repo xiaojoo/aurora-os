@@ -997,7 +997,10 @@ fn t_vfs_ro_esp() -> bool {
         Ok(n) => n,
         Err(e) => return fail("ESP 读 LIMINE.CON", e),
     };
-    let bytes_ok = n == LIMINE_CONF.len() && &buf[..n] == LIMINE_CONF;
+    let conf_len = LIMINE_CONF.len() + if cfg!(feature = "s2-initrd") { 67 } else { 0 };
+    let bytes_ok = n == conf_len && &buf[..LIMINE_CONF.len()] == LIMINE_CONF
+        && (!cfg!(feature = "s2-initrd") || &buf[LIMINE_CONF.len()..n]
+            == b"    module_path: boot():/boot/initrd.bin\n    module_string: initrd\n");
 
     let root = fs.root();
     let mut cur = match fs.dir_cursor(&root) {
@@ -1016,7 +1019,7 @@ fn t_vfs_ro_esp() -> bool {
         && cur.lfn_entries() >= 1
         && cur.lfn_bad() == 0
         && !short.is_dir()
-        && short.size as usize == LIMINE_CONF.len();
+        && short.size as usize == conf_len;
 
     // 负样本：base=0 时读到的是保护性 MBR，不能挂成 FAT。
     let bad_view = PartitionView { inner: &disk, part: Partition { base: 0, last: part.last } };

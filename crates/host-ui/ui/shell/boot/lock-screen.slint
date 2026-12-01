@@ -1,0 +1,54 @@
+import { Label, MonoLabel } from "../../components/label.slint";
+import { BootGlass } from "../../components/boot-glass.slint";
+import { Theme } from "../../theme/theme.slint";
+
+export component LockScreen inherits Rectangle {
+    in property <string> time;
+    in property <string> date;
+    callback unlock();
+
+    background: #060B16;
+    Image { source: @image-url("../../assets/wallpaper.png"); width: 100%; height: 100%; image-fit: cover; opacity: 0.55; }
+
+    FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.unlock(); return accept; }
+            return reject;
+        }
+        TouchArea {
+            width: 100%; height: 100%;
+            clicked => { root.unlock(); }
+        }
+        VerticalLayout {
+            y: root.height * 0.13;
+            alignment: start;
+            spacing: 6px;
+            MonoLabel { text: root.time; color: #FFFFFF; font-size: 76px; font-weight: 300; horizontal-alignment: center; }
+            Label { text: root.date; color: #FFFFFFEB; font-size: 15px; horizontal-alignment: center; }
+        }
+        BootGlass {
+            x: (root.width - self.width) / 2;
+            y: root.height * 0.42;
+            width: 280px; height: 56px;
+            HorizontalLayout {
+                padding-left: 14px; padding-right: 14px;
+                spacing: 10px;
+                Image { source: @image-url("../../assets/shield.svg"); colorize: Theme.hi; width: 16px; height: 16px; y: (parent.height - 16px) / 2; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 1px;
+                    Label { text: "设计评审 10:00"; color: #FFFFFF; font-size: 12.5px; font-weight: 600; }
+                    Label { text: "会议室 3 · 提前 10 分钟提醒"; color: #FFFFFFB8; font-size: 10.5px; }
+                }
+            }
+        }
+        VerticalLayout {
+            y: root.height - 92px;
+            alignment: center;
+            spacing: 4px;
+            Image { source: @image-url("../../assets/arrow-up.svg"); colorize: #FFFFFFD9; width: 20px; height: 20px; x: (parent.width - 20px) / 2; }
+            Label { text: "点击或按任意键解锁"; color: #FFFFFFD9; font-size: 12.5px; horizontal-alignment: center; }
+        }
+    }
+}

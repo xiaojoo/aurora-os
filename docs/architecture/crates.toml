@@ -17,6 +17,10 @@ crate.host-tcp = "host-tcp"
 crate.host-fw = "host-fw"
 crate.host-svc = "host-svc"
 
+# ADR-277：独立宿主桌面 UI。使用 Slint royalty-free 桌面应用许可，
+# 不进入内核/用户 ELF 依赖图；关于页保留 AboutSlint 归属。
+crate.host-ui = "host-ui"
+
 # M4-2：第一个用户程序的**产物**包。它不是库、没有 api/impl 之分，
 # 登记它是为了让 §2.5 R10 的双向比对覆盖到"仓库里存在的包都必须有说明"这条。
 crate.aurora-user-hello = "aurora-user-hello"
@@ -53,6 +57,12 @@ crate.aurora-user-execprobe = "aurora-user-execprobe"
 # 它是 `run /SDKDEMO.ELF` 的被测物，也是"怎么写一个 Aurora 应用"的活文档。
 crate.aurora-user-sdkdemo = "aurora-user-sdkdemo"
 
+# S2（ADR-263）：用户态同步验收探针，首个 Mutex/Event 产品调用者。
+crate.aurora-user-syncprobe = "aurora-user-syncprobe"
+
+# S2（ADR-276）：PATH 独立 ELF 与完整 argv 的产品被测物。
+crate.aurora-user-echoargs = "aurora-user-echoargs"
+
 # ---------------------------------------------------------------- 许可证策略（§11.2 R10 / ADR-009b）
 #
 # 白名单与"登记过的留空"的唯一来源就在这里，`check-sbom` 直接读这两段。
@@ -67,6 +77,13 @@ license.allow[] = "BSD-2-Clause"
 license.allow[] = "ISC"
 license.allow[] = "Zlib"
 license.allow[] = "MPL-2.0"
+license.allow[] = "0BSD"
+license.allow[] = "BSL-1.0"
+license.allow[] = "CC0-1.0"
+license.allow[] = "Unicode-3.0"
+license.allow[] = "Unlicense"
+license.allow[] = "(MIT OR Apache-2.0) AND Unicode-3.0"
+license.allow[] = "GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0"
 
 license.pending.aurora-kernel = "ADR-009b 未定（发布许可证由安全委员会在 M9 前确定，手册 §11.2/§15.4）"
 license.pending.aurora-capture = "同上：kdump 第二内核，许可证随内核一起定"
@@ -74,6 +91,7 @@ license.pending.host-initramfs = "ADR-009b 未定；随内核一起确定发布�
 license.pending.host-tcp = "ADR-009b 未定；随内核一起确定发布许可证"
 license.pending.host-fw = "ADR-009b 未定；随内核一起确定发布许可证"
 license.pending.host-svc = "ADR-009b 未定；随内核一起确定发布许可证"
+license.pending.host-ui = "ADR-009b 未定；宿主 UI 自身许可证随项目发布政策确定，Slint 依赖按 royalty-free 桌面应用许可使用"
 license.pending.aurora-user-hello = "同上：它是内核的产物夹具，许可证随内核一起定"
 license.pending.aurora-user-probe = "同上：第二个用户产物夹具（W3 P5a），许可证随内核一起定"
 license.pending.aurora-user-shell = "同上：第三个用户产物（S5c 串口 shell），许可证随内核一起定"
@@ -81,3 +99,5 @@ license.pending.aurora-user-fileprobe = "同上：第四个用户产物（FS-03 
 license.pending.aurora-user-runtime = "同上：A2 用户态库骨架（总设计 §9 A2），许可证随内核一起定"
 license.pending.aurora-user-execprobe = "同上：A2 外部命令探针（ADR-130），许可证随内核一起定"
 license.pending.aurora-user-sdkdemo = "同上：D4 应用 SDK 样板（ADR-154，部分采纳），许可证随内核一起定"
+license.pending.aurora-user-syncprobe = "同上：S2 用户态同步验收探针（ADR-263），许可证随内核一起定"
+license.pending.aurora-user-echoargs = "同上：S2 PATH 独立 ELF 参数探针（ADR-276），许可证随内核一起定"

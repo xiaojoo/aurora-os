@@ -1,0 +1,43 @@
+
+import { Theme } from "../theme/theme.slint";
+
+export component AccentSlider inherits TouchArea {
+    in-out property <float> value: 0.7;
+
+    height: 20px;
+    min-width: 80px;
+    horizontal-stretch: 1;
+
+    // 轨道
+    Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width;
+        height: 4px;
+        border-radius: 2px;
+        background: #FFFFFF26;
+        clip: true;
+
+        Rectangle {
+            x: 0px;
+            width: root.value * parent.width;
+            height: parent.height;
+            background: Theme.hi;
+        }
+    }
+
+    // 圆点
+    Rectangle {
+        x: root.value * (parent.width - self.width);
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: #F4F8FF;
+        border-width: 2px;
+        border-color: Theme.hi;
+    }
+
+    clicked => { root.value = Math.clamp(self.mouse-x / root.width, 0, 1); }
+    moved => { if self.pressed { root.value = Math.clamp(self.mouse-x / root.width, 0, 1); } }
+}

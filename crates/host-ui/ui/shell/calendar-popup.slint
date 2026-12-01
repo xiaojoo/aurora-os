@@ -1,0 +1,162 @@
+import { Label } from "../components/label.slint";
+import { GlassPanel } from "../components/glass-panel.slint";
+import { Theme } from "../theme/theme.slint";
+
+component NavBtn inherits TouchArea {
+    in property <string> text;
+    width: 26px;
+    height: 26px;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        border-radius: 6px;
+        background: root.has-hover ? Theme.glass-tile : transparent;
+        Label { text: root.text; color: Theme.glass-ink; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+component DayCell inherits TouchArea {
+    in property <int> day;          // 0 = 空格
+    in property <bool> today: false;
+    in property <bool> selected: false;
+    width: 44px;
+    height: 44px;
+    Rectangle {
+        x: 3px; y: 1px;
+        width: 38px; height: 42px;
+        border-radius: 9px;
+        background: root.today ? Theme.hi : (root.selected ? Theme.hi-soft : (root.has-hover && root.day > 0 ? Theme.glass-tile : transparent));
+        Label {
+            text: root.day > 0 ? root.day : "";
+            color: root.today ? Theme.on-hi : Theme.glass-ink;
+            font-size: 12px;
+            font-weight: root.today ? 700 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// 日历弹层:月份导航 + 今天 + 选中 + 日程提示。
+// 星期推算使用 Zeller 一致算法(纯 Slint,无需 Rust 回调)。
+export component CalendarPopup inherits GlassPanel {
+    // 今天(由父级传入,默认设计稿日期 2026-11-29)
+    in property <int> today-year: 2026;
+    in property <int> today-month: 11;
+    in property <int> today-day: 29;
+    callback open-calendar();
+
+    in-out property <int> year: root.today-year;
+    in-out property <int> month: root.today-month;
+    in-out property <int> selected-day: root.today-day;
+
+    width: 340px;
+    height: 420px;
+
+    // 当月天数
+    function days-in(y: int, m: int) -> int {
+        if m == 2 {
+            return (root.imod(y, 4) == 0 && root.imod(y, 100) != 0) || root.imod(y, 400) == 0 ? 29 : 28;
+        }
+        if m == 4 || m == 6 || m == 9 || m == 11 { return 30; }
+        return 31;
+    }
+    // 整数取模/整除:Math.mod/floor 返回 float,统一收口成 int。
+    function imod(a: int, b: int) -> int { return Math.round(Math.mod(a, b)); }
+    function idiv(a: int, b: int) -> int { return Math.round(Math.floor(a / b)); }
+    // 当月 1 号是星期几(0=周日)。Sakamoto 算法。
+    function first-weekday(y: int, m: int) -> int {
+        let yy = m < 3 ? y - 1 : y;
+        let t = m == 1 ? 0 : (m == 2 ? 3 : (m == 3 ? 2 : (m == 4 ? 5 : (m == 5 ? 0 : (m == 6 ? 3
+            : (m == 7 ? 5 : (m == 8 ? 1 : (m == 9 ? 4 : (m == 10 ? 6 : (m == 11 ? 2 : 4))))))))));
+        return root.imod(yy + root.idiv(yy, 4) - root.idiv(yy, 100) + root.idiv(yy, 400) + t + 1, 7);
+    }
+    function prev-month() {
+        root.selected-day = 0;
+        if root.month == 1 { root.month = 12; root.year -= 1; } else { root.month -= 1; }
+    }
+    function next-month() {
+        root.selected-day = 0;
+        if root.month == 12 { root.month = 1; root.year += 1; } else { root.month += 1; }
+    }
+    function go-today() {
+        root.year = root.today-year;
+        root.month = root.today-month;
+        root.selected-day = root.today-day;
+    }
+    // 第 cell 个格子(0..41)对应的日号,不在本月返回 0
+    function day-at(cell: int) -> int {
+        let d = cell - root.first-weekday(root.year, root.month) + 1;
+        return d >= 1 && d <= root.days-in(root.year, root.month) ? d : 0;
+    }
+    function is-today(d: int) -> bool {
+        return d > 0 && root.year == root.today-year && root.month == root.today-month && d == root.today-day;
+    }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 6px;
+        alignment: start;
+
+        HorizontalLayout {
+            height: 28px;
+            spacing: 4px;
+            Label { text: root.year + " 年 " + root.month + " 月"; color: Theme.glass-ink; font-size: 14px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+            NavBtn { text: "‹"; clicked => { root.prev-month(); } }
+            TouchArea {
+                width: 38px; height: 26px;
+                clicked => { root.go-today(); }
+                Rectangle {
+                    border-radius: 6px;
+                    background: parent.has-hover ? Theme.glass-tile : transparent;
+                    Label { text: "今天"; color: Theme.hi; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+            NavBtn { text: "›"; clicked => { root.next-month(); } }
+        }
+
+        // 星期头
+        HorizontalLayout {
+            height: 22px;
+            for w in ["日", "一", "二", "三", "四", "五", "六"]: Label {
+                text: w;
+                width: 44px;
+                color: Theme.glass-ink;
+                opacity: 0.55;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // 6 行 × 7 列
+        for row in 6: HorizontalLayout {
+            height: 44px;
+            for col in 7: DayCell {
+                day: root.day-at(row * 7 + col);
+                today: root.is-today(self.day);
+                selected: self.day > 0 && self.day == root.selected-day;
+                clicked => { if self.day > 0 { root.selected-day = self.day; } }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.glass-sep; }
+
+        TouchArea {
+            height: 36px;
+            clicked => { root.open-calendar(); }
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+                Label {
+                    text: root.selected-day > 0 ? (root.month + " 月 " + root.selected-day + " 日") : "未选择日期";
+                    color: Theme.glass-ink; font-size: 12px; font-weight: 600;
+                }
+                Label {
+                    text: root.is-today(root.selected-day) ? "今天 · 设计评审 10:00 · 打开日历" : "无日程 · 打开日历";
+                    color: Theme.glass-ink; opacity: 0.6; font-size: 10.5px;
+                }
+            }
+        }
+    }
+}

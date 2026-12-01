@@ -1,0 +1,46 @@
+import { Label } from "../../components/label.slint";
+import { Card } from "../../components/card.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { Theme } from "../../theme/theme.slint";
+
+component KvRow inherits Rectangle {
+    in property <string> key;
+    in property <string> value;
+    in property <bool> last: false;
+    height: 34px;
+    if !root.last: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        Label { text: root.key; color: Theme.tx3; font-size: 12.5px; width: 120px; vertical-alignment: center; }
+        Label { text: root.value; color: Theme.tx; font-size: 12.5px; vertical-alignment: center; }
+    }
+}
+
+export component PageSystem inherits VerticalLayout {
+    callback start-oobe();
+    callback start-recovery();
+    callback goto-updates();
+    callback goto-trouble();
+    spacing: 12px;
+    alignment: start;
+
+    Label { text: "系统与诊断"; color: Theme.tx; font-size: 17px; font-weight: 600; }
+
+    Card {
+        VerticalLayout {
+            padding: 6px; padding-left: 18px; padding-right: 18px;
+            KvRow { key: "设备名称"; value: "aurora-desktop"; }
+            KvRow { key: "系统版本"; value: "Aurora 0.9.3"; }
+            KvRow { key: "内核"; value: "aurora-kernel · x86_64"; }
+            KvRow { key: "处理器"; value: "8 核 vCPU"; }
+            KvRow { key: "内存"; value: "16 GB"; }
+            KvRow { key: "系统盘"; value: "AuroraFS 512 GB"; last: true; }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        LinkButton { text: "首次启动向导"; btn-width: 110px; clicked => { root.start-oobe(); } }
+        LinkButton { text: "恢复环境"; btn-width: 90px; clicked => { root.start-recovery(); } }
+        LinkButton { text: "系统更新"; btn-width: 90px; clicked => { root.goto-updates(); } }
+        LinkButton { text: "故障诊断"; btn-width: 90px; clicked => { root.goto-trouble(); } }
+    }
+}

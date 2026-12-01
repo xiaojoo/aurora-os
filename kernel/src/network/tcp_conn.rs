@@ -124,6 +124,8 @@ pub struct ConnState {
     pub iss: u32,
     /// 本端通告的窗口（**今天恒为固定值**，不做窗口缩放）。
     pub rcv_wnd: u16,
+    /// 对端最近通告的发送窗口；0 表示暂停发送。
+    pub snd_wnd: u16,
     /// **重传状态**（ADR-203）。
     ///
     /// 今天只有一条：记「最近发出、尚未被确认的那一段」。真实 TCP 有队列，
@@ -159,12 +161,12 @@ pub struct Reply {
 impl ConnState {
     /// 新建一个**监听**连接。
     pub fn listen(iss: u32) -> Self {
-        Self { state: State::Listen, snd_nxt: iss, rcv_nxt: 0, iss, rcv_wnd: 8192, retx: RetxState::EMPTY }
+        Self { state: State::Listen, snd_nxt: iss, rcv_nxt: 0, iss, rcv_wnd: 8192, snd_wnd: 8192, retx: RetxState::EMPTY }
     }
 
     /// 新建一个**主动连接**（SYN_SENT）。
     pub fn connect(iss: u32) -> Self {
-        Self { state: State::SynSent, snd_nxt: iss, rcv_nxt: 0, iss, rcv_wnd: 8192, retx: RetxState::EMPTY }
+        Self { state: State::SynSent, snd_nxt: iss, rcv_nxt: 0, iss, rcv_wnd: 8192, snd_wnd: 8192, retx: RetxState::EMPTY }
     }
 
     /// 本端要发 SYN 时的段（主动连接用）。
@@ -229,6 +231,7 @@ pub fn on_segment(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
             }
             st.rcv_nxt = seg.seq.wrapping_add(1);
             st.snd_nxt = st.iss.wrapping_add(1);
+            st.snd_wnd = seg.window;
             st.state = State::Established;
             // 回 ACK（三次握手的第三步）
             Reaction::Reply(Reply {
@@ -341,6 +344,9 @@ pub fn on_segment(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
 
 /// `ESTABLISHED` 与 `CLOSE_WAIT` 共用的「数据或 FIN」处理。
 fn handle_data_or_fin(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
+    if seg.is_ack() {
+        st.snd_wnd = seg.window;
+    }
     if seg.is_rst() {
         st.state = State::Listen;
         return Reaction::Silent;

@@ -1,0 +1,32 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+export component SidebarRow inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> label;
+    in property <bool> selected: false;
+
+    height: 30px;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    Rectangle {
+        border-radius: 6px;
+        background: root.selected ? Theme.hi-soft : (root.has-hover ? Theme.bg3 : transparent);
+
+        Image {
+            source: root.icon-source;
+            colorize: root.selected ? Theme.hi : (root.has-hover ? Theme.tx2 : Theme.tx3);
+            width: 18px; height: 18px;
+            x: 9px; y: 6px;
+        }
+        Label {
+            text: root.label;
+            x: 36px;
+            width: parent.width - 44px; height: 30px;
+            color: root.selected ? Theme.hi : Theme.tx2;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+}

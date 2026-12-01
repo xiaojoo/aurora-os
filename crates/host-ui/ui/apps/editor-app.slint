@@ -1,0 +1,343 @@
+import { Label } from "../components/label.slint";
+import { WindowFrame } from "../components/window-frame.slint";
+import { Theme } from "../theme/theme.slint";
+
+export struct EditorTab {
+    name: string,
+    dirty: bool,
+    active: bool,
+}
+
+component DocTab inherits Rectangle {
+    in property <string> name;
+    in property <bool> dirty: false;
+    in property <bool> active: false;
+    callback select();
+    callback close();
+    height: 28px;
+    border-radius: 7px;
+    background: root.active ? Theme.bg2 : (sel.has-hover ? Theme.bg3 : transparent);
+    sel := TouchArea { clicked => { root.select(); } }
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 4px;
+        spacing: 6px;
+        Label { text: root.name + (root.dirty ? " •" : ""); color: root.active ? Theme.tx : Theme.tx3; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+        closer := TouchArea {
+            width: 18px;
+            clicked => { root.close(); }
+            Label { text: "×"; color: closer.has-hover ? Theme.tx : Theme.tx3; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+}
+
+// 工具栏按钮:线条图标(与项目其它线条图标同风格),不再用彩色 emoji。
+// kind: 0 保存(软盘轮廓)/ 1 查找(放大镜)/ 2 上一个(向上 V)/ 3 下一个(向下 V)/ 4 关闭(叉)
+component ToolBtn inherits TouchArea {
+    in property <int> kind: 0;
+    in property <bool> on: false;
+    in property <string> a11y-label: "";
+    width: 30px;
+    height: 26px;
+    accessible-role: button;
+    accessible-label: root.a11y-label;
+
+    property <color> ink: root.on ? Theme.hi : (root.has-hover ? Theme.tx : Theme.tx2);
+
+    Rectangle {
+        border-radius: 6px;
+        background: root.on ? Theme.hi-soft : (root.has-hover ? Theme.bg3 : transparent);
+
+        // 保存:软盘外框 + 顶部一条横线 + 下方一个小方块
+        if root.kind == 0: Path {
+            x: (parent.width - 14px) / 2; y: (parent.height - 14px) / 2;
+            width: 14px; height: 14px;
+            viewbox-width: 14; viewbox-height: 14;
+            stroke: root.ink; stroke-width: 1.2px; stroke-line-join: round; stroke-line-cap: round;
+            MoveTo { x: 2; y: 2; }
+            LineTo { x: 10.5; y: 2; }
+            LineTo { x: 12; y: 3.5; }
+            LineTo { x: 12; y: 12; }
+            LineTo { x: 2; y: 12; }
+            Close { }
+            MoveTo { x: 4.5; y: 2; }
+            LineTo { x: 4.5; y: 5; }
+            LineTo { x: 9; y: 5; }
+            LineTo { x: 9; y: 2; }
+            MoveTo { x: 4.5; y: 12; }
+            LineTo { x: 4.5; y: 8.5; }
+            LineTo { x: 9.5; y: 8.5; }
+            LineTo { x: 9.5; y: 12; }
+        }
+
+        // 查找:圆 + 手柄(圆用折线近似为八边形,保证只依赖 MoveTo/LineTo)
+        if root.kind == 1: Path {
+            x: (parent.width - 14px) / 2; y: (parent.height - 14px) / 2;
+            width: 14px; height: 14px;
+            viewbox-width: 14; viewbox-height: 14;
+            stroke: root.ink; stroke-width: 1.3px; stroke-line-join: round; stroke-line-cap: round;
+            MoveTo { x: 4.2; y: 1.8; }
+            LineTo { x: 7.8; y: 1.8; }
+            LineTo { x: 10.2; y: 4.2; }
+            LineTo { x: 10.2; y: 7.8; }
+            LineTo { x: 7.8; y: 10.2; }
+            LineTo { x: 4.2; y: 10.2; }
+            LineTo { x: 1.8; y: 7.8; }
+            LineTo { x: 1.8; y: 4.2; }
+            Close { }
+            MoveTo { x: 9.6; y: 9.6; }
+            LineTo { x: 12.4; y: 12.4; }
+        }
+
+        // 上一个:向上的 V
+        if root.kind == 2: Path {
+            x: (parent.width - 10px) / 2; y: (parent.height - 10px) / 2;
+            width: 10px; height: 10px;
+            viewbox-width: 10; viewbox-height: 10;
+            stroke: root.ink; stroke-width: 1.4px; stroke-line-join: round; stroke-line-cap: round;
+            MoveTo { x: 1.5; y: 6.5; }
+            LineTo { x: 5; y: 3; }
+            LineTo { x: 8.5; y: 6.5; }
+        }
+
+        // 下一个:向下的 V
+        if root.kind == 3: Path {
+            x: (parent.width - 10px) / 2; y: (parent.height - 10px) / 2;
+            width: 10px; height: 10px;
+            viewbox-width: 10; viewbox-height: 10;
+            stroke: root.ink; stroke-width: 1.4px; stroke-line-join: round; stroke-line-cap: round;
+            MoveTo { x: 1.5; y: 3.5; }
+            LineTo { x: 5; y: 7; }
+            LineTo { x: 8.5; y: 3.5; }
+        }
+
+        // 关闭:叉
+        if root.kind == 4: Path {
+            x: (parent.width - 10px) / 2; y: (parent.height - 10px) / 2;
+            width: 10px; height: 10px;
+            viewbox-width: 10; viewbox-height: 10;
+            stroke: root.ink; stroke-width: 1.3px; stroke-line-cap: round;
+            MoveTo { x: 1.5; y: 1.5; }
+            LineTo { x: 8.5; y: 8.5; }
+            MoveTo { x: 8.5; y: 1.5; }
+            LineTo { x: 1.5; y: 8.5; }
+        }
+        if root.kind == 5: Image {
+            source: @image-url("../assets/rotate-ccw.svg");
+            colorize: root.ink;
+            width: 15px; height: 15px;
+            x: 7.5px; y: 5.5px;
+        }
+        if root.kind == 6: Image {
+            source: @image-url("../assets/rotate.svg");
+            colorize: root.ink;
+            width: 15px; height: 15px;
+            x: 7.5px; y: 5.5px;
+        }
+    }
+}
+
+// 文本编辑外壳:文档/标签/查找状态在 Rust 的 Editor(src/editor.rs),这里显示并转发。
+// 文本正文通过 text-edited 回传,Rust 再推回 content(内容相同时不会重复写入,避免光标被重置)。
+export component EditorApp inherits WindowFrame {
+    in property <[EditorTab]> tabs: [];
+    in property <string> content: "";
+    in property <int> line-count: 1;
+    in property <string> line-numbers: "1";
+    in property <int> char-count: 0;
+    in property <string> language: "纯文本";
+    in property <string> save-status: "已保存";
+    in property <bool> dirty: false;
+    in property <int> match-count: 0;
+    in property <int> current-match: 0;
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <int> cursor-line: 1;
+    in property <int> cursor-column: 1;
+    in property <styled-text> highlighted;
+    in-out property <bool> find-open: false;
+    in-out property <string> find-text: "";
+
+    callback text-edited(string);
+    callback select-tab(int);
+    callback close-tab(int);
+    callback new-doc();
+    callback save();
+    callback undo();
+    callback redo();
+    callback cursor(int);
+    callback find-changed(string);
+    callback find-next();
+    callback find-prev();
+
+    title: "文本编辑";
+    win-width: 640px;
+    win-height: 420px;
+
+    // content 来自 Rust(切标签/新建/关闭)。用户键入会让 TextInput.text 脱离绑定,
+    // 所以改成显式写回;内容相同就不写,打字时光标不会被重置。
+    init => { body.text = root.content; }
+    changed content => {
+        if body.text != root.content { body.text = root.content; }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.modifiers.control && (event.text == "s" || event.text == "S") { root.save(); return accept; }
+            if event.modifiers.control && (event.text == "z" || event.text == "Z") { root.undo(); return accept; }
+            if event.modifiers.control && (event.text == "y" || event.text == "Y") { root.redo(); return accept; }
+            if event.modifiers.control && (event.text == "f" || event.text == "F") { root.find-open = true; return accept; }
+            if event.modifiers.control && (event.text == "n" || event.text == "N") { root.new-doc(); return accept; }
+            if event.text == Key.Escape && root.find-open { root.find-open = false; return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            // 工具栏:保存 / 撤销 / 重做 + 查找 + 语言。
+            Rectangle {
+                height: 36px;
+                background: Theme.bg1;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 10px;
+                    spacing: 2px;
+                    alignment: start;
+                    VerticalLayout { alignment: center; ToolBtn { kind: 0; a11y-label: "保存"; on: root.dirty; clicked => { root.save(); } } }
+                    VerticalLayout { alignment: center; ToolBtn { kind: 5; a11y-label: "撤销"; clicked => { root.undo(); } } }
+                    VerticalLayout { alignment: center; ToolBtn { kind: 6; a11y-label: "重做"; clicked => { root.redo(); } } }
+                    Rectangle { width: 6px; }
+                    if root.find-open: Rectangle {
+                        width: 190px;
+                        height: 26px;
+                        border-radius: 6px;
+                        background: Theme.bg2;
+                        border-width: 1px;
+                        border-color: find-field.has-focus ? Theme.hi : Theme.line;
+                        HorizontalLayout {
+                            padding-left: 7px; padding-right: 3px;
+                            spacing: 4px;
+                            Image { source: @image-url("../assets/search.svg"); colorize: Theme.tx3; width: 12px; height: 12px; vertical-alignment: center; }
+                            find-field := TextInput {
+                                horizontal-stretch: 1;
+                                height: parent.height;
+                                text <=> root.find-text;
+                                color: Theme.tx;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                                single-line: true;
+                                edited => { root.find-changed(self.text); }
+                                accepted => { root.find-next(); }
+                            }
+                        }
+                    }
+                    if root.find-open: Label {
+                        text: root.match-count == 0 ? (root.find-text == "" ? "" : "无结果") : root.current-match + " / " + root.match-count;
+                        color: Theme.tx3; font-size: 10.5px; vertical-alignment: center; min-width: 44px; horizontal-alignment: right;
+                    }
+                    if root.find-open: VerticalLayout { alignment: center; ToolBtn { kind: 2; a11y-label: "上一个"; clicked => { root.find-prev(); } } }
+                    if root.find-open: VerticalLayout { alignment: center; ToolBtn { kind: 3; a11y-label: "下一个"; clicked => { root.find-next(); } } }
+                    if root.find-open: VerticalLayout { alignment: center; ToolBtn { kind: 4; a11y-label: "关闭查找"; clicked => { root.find-open = false; } } }
+                    Rectangle { horizontal-stretch: 1; }
+                    if !root.find-open: VerticalLayout { alignment: center; ToolBtn { kind: 1; a11y-label: "查找"; on: root.find-open; clicked => { root.find-open = !root.find-open; } } }
+                    Label { text: root.language; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
+                }
+            }
+
+            // 标签行(工具栏之下):底部一条分隔线与正文区隔开
+            Rectangle {
+                height: 36px;
+                background: Theme.bg1;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px;
+                    spacing: 2px;
+                    for t[i] in root.tabs: DocTab {
+                        name: t.name; dirty: t.dirty; active: t.active;
+                        min-width: 90px; max-width: 160px;
+                        select => { root.select-tab(i); }
+                        close => { root.close-tab(i); }
+                    }
+                    newdoc := TouchArea {
+                        width: 26px;
+                        accessible-role: button;
+                        accessible-label: "新建";
+                        clicked => { root.new-doc(); }
+                        Label { text: "+"; color: newdoc.has-hover ? Theme.tx : Theme.tx3; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+
+            // 正文区:行号与正文放在同一个 Flickable,滚动同步。
+            // 行号是"一整段文本",与正文使用同一字体/字号,行距由同一套排版决定,
+            // 不再逐行手工定位(之前 22px 手工行距与正文实际行高不一致,行数越多错位越大)。
+            Rectangle {
+                vertical-stretch: 1;
+                background: #0A1020;
+                clip: true;
+
+                Flickable {
+                    // 内容高度取"行号文本"与"正文文本"中较高者,再留出上下 12px
+                    content-height: Math.max(self.height, nums.preferred-height + 24px);
+
+                    // 行号列背景 + 右侧竖线,高度跟随内容,不会超出正文区
+                    Rectangle {
+                        x: 0px; y: 0px;
+                        width: 44px;
+                        height: Math.max(parent.height, nums.preferred-height + 24px);
+                        background: #0A1020;
+                        Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+                    }
+                    nums := Text {
+                        x: 0px;
+                        y: 12px;
+                        width: 36px;
+                        text: root.line-numbers;
+                        color: Theme.tx3;
+                        font-family: Theme.mono;
+                        font-size: 12.5px;
+                        horizontal-alignment: right;
+                    }
+                    StyledText {
+                        x: 56px;
+                        y: 12px;
+                        width: 10000px;
+                        text: root.highlighted;
+                        default-color: #DCE6F5;
+                        default-font-family: Theme.mono;
+                        default-font-size: 12.5px;
+                    }
+                    body := TextInput {
+                        x: 56px;
+                        y: 12px;
+                        width: parent.width - 68px;
+                        color: transparent;
+                        font-family: Theme.mono;
+                        font-size: 12.5px;
+                        single-line: false;
+                        wrap: no-wrap;
+                        selection-background-color: #2DD4BF55;
+                        edited => { root.text-edited(self.text); }
+                        cursor-position-changed(_) => { root.cursor(body.cursor-position-byte-offset); }
+                    }
+                }
+            }
+
+            // 状态栏:语言 / 编码 / 换行 / 光标位置 / 保存状态。
+            Rectangle {
+                height: 26px;
+                background: Theme.bg1;
+                Rectangle { height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; padding-top: 1px;
+                    spacing: 14px;
+                    Label { text: root.language; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
+                    Label { text: "UTF-8"; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
+                    Label { text: "LF"; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
+                    Label { text: "行 " + root.cursor-line + ",列 " + root.cursor-column; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Label { text: root.save-status; color: root.dirty ? Theme.warn : Theme.tx3; font-size: 11px; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+}

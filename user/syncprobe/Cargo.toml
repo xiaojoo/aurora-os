@@ -1,0 +1,16 @@
+[package]
+name = "aurora-user-syncprobe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "syncprobe"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aurora-user-runtime = { path = "../runtime" }
+

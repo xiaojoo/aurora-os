@@ -868,6 +868,9 @@ pub fn tcp_send_payload(
             if !st.state.can_send() {
                 return Err(E_OPNOTSUPP);
             }
+            if payload_len > usize::from(st.snd_wnd) {
+                return Err(E_AGAIN);
+            }
             let r = crate::network::tcp_conn::Reply {
                 seq: st.snd_nxt,
                 ack: st.rcv_nxt,

@@ -1,0 +1,55 @@
+import { Label } from "../../components/label.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { MiniSelect } from "../../components/mini-select.slint";
+import { Segmented3 } from "../../components/segmented3.slint";
+import { AccentSlider } from "../../components/accent-slider.slint";
+import { Theme } from "../../theme/theme.slint";
+
+// 辅助功能:视觉 / 听觉 / 交互。减少透明度与减少动画在 SettingsApp 里与全局外观绑定。
+export component PageAccess inherits VerticalLayout {
+    in-out property <bool> reduce-transparency: false;
+    in-out property <bool> reduce-motion: false;
+    in-out property <bool> high-contrast: false;
+    in-out property <int> text-size: 1;
+    in-out property <float> cursor-size: 0.3;
+    in-out property <bool> screen-reader: false;
+    in-out property <bool> mono-audio: false;
+    in-out property <bool> visual-alerts: false;
+    in-out property <bool> captions: false;
+    in-out property <bool> sticky-keys: false;
+    in-out property <bool> slow-keys: false;
+    in-out property <bool> keyboard-nav: true;
+    in-out property <int> key-repeat: 1;
+
+    spacing: 8px;
+    alignment: start;
+
+    Label { text: "辅助功能"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+
+    Section {
+        title: "视觉";
+        OptionRow { title: "减少透明度"; detail: "使用不透明的窗口与面板背景"; Toggle { checked <=> root.reduce-transparency; } }
+        OptionRow { title: "减少动画"; detail: "关闭窗口与弹层的过渡动画"; Toggle { checked <=> root.reduce-motion; } }
+        OptionRow { title: "高对比度"; Toggle { checked <=> root.high-contrast; } }
+        OptionRow { title: "文字大小"; Segmented3 { t0: "小"; t1: "默认"; t2: "大"; current <=> root.text-size; } }
+        OptionRow { title: "指针大小"; last: true; AccentSlider { value <=> root.cursor-size; width: 150px; } }
+    }
+
+    Section {
+        title: "听觉";
+        OptionRow { title: "单声道音频"; Toggle { checked <=> root.mono-audio; } }
+        OptionRow { title: "提示音视觉提醒"; detail: "系统提示音响起时闪烁屏幕"; Toggle { checked <=> root.visual-alerts; } }
+        OptionRow { title: "显示字幕"; last: true; Toggle { checked <=> root.captions; } }
+    }
+
+    Section {
+        title: "交互";
+        OptionRow { title: "屏幕朗读"; detail: "朗读焦点所在的控件"; Toggle { checked <=> root.screen-reader; } }
+        OptionRow { title: "粘滞键"; Toggle { checked <=> root.sticky-keys; } }
+        OptionRow { title: "慢速键"; Toggle { checked <=> root.slow-keys; } }
+        OptionRow { title: "键盘导航"; detail: "用 Tab 与方向键在控件间移动"; Toggle { checked <=> root.keyboard-nav; } }
+        OptionRow { title: "按键重复延迟"; last: true; MiniSelect { options: ["短", "中", "长"]; current <=> root.key-repeat; box-width: 110px; } }
+    }
+}
