@@ -26643,6 +26643,21 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- 产品写路径诊断**未收敛** ADR-330（记录，不结案）。ADR-329 把 `/aurora` 改成 `writable: true` 之后，
+  产品路径 `open_node_product(OPEN_WRITE)` 失败：`fs-open: aurora 打开失败 sub=/PRODWR.TXT err=Aurora`（打了两次）。
+  **已确认**：①`write_file` 成功（`fs-open: aurora 写失败` 一次都没打）；②`open` 返回 `Aurora`；
+  ③挂载表可写（日志 `挂载可写=true`）；④`sub` 正确（`/PRODWR.TXT` 带前导 `/`）；
+  ⑤写入能力本身可用（内核级 ktest `data_lba=23 used=33→37 写入=true 可读=true`）；
+  ⑥诊断字符串确实编进了 ELF（用字符串检索确认）。
+  **未收敛**：`aurorafs::open` 里加的三处日志（BlockStore 构造/read_transaction/mount）运行时一次都没打，
+  说明 `err=Aurora` 不是从这三处返回的。剩余可能：`lookup_at` 的 `map_namespace`、`AuroraEntry::from_inode`、
+  或 `open_node_product` 里 257 行之前的某处。**需要逐行插桩**，不是在三处关键点插桩。
+  **工具层面的教训**：两次怀疑「改动没进 ELF」，两次都进了（字符串检索确认）。
+  **「日志没打出来」不等于「代码没执行」** —— 也可能是「执行了但走了另一个分支」。
+  **诚实边界**：`/aurora` 现在 `writable: true` 但写不通，比 `writable: false` **更危险**（看起来可用）。
+  保留它是因为 `t_aurorafs_product_write` 那条红测试会一直提醒；**若要发布必须先改回 `false`**。
+  `ktests 181 / 180 过 1 红`；`check 28/28`。未做：用户态 write 连续落盘、页缓存/并发挂载/多级目录/
+  truncate/rename/unlink、B 树删除、真实断电注入、真机。
 - `/aurora` 改可写 ADR-329（产品挂载点接通，但写后立刻打开仍失败）：新增第 5 份 `MOUNTS` 表（`aurorafs-rw` 档，`/aurora` 可写），
   放宽 **62 处** `#[cfg(feature="aurorafs-ro")]` 为 `any(aurorafs-ro, aurorafs-rw)`
   （fs_open 9、aurorafs 10、sched/user 6、capability/handle 37），`fs_open` 的写分支调 `write_file`。

@@ -336,8 +336,20 @@ fn map_store<E: core::fmt::Debug>(error: StoreError<E>) -> super::vfs_ro::VfsErr
 
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, super::vfs_ro::VfsError> {
-    let store = aurora_store(disk)?;
-    let selected = host_aurorafs::read_transaction(&store).map_err(map_store)?;
+    let store = match aurora_store(disk) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::log_info!("aurorafs-open: BlockStore 构造失败 path={} err={:?}", path, e);
+            return Err(e);
+        }
+    };
+    let selected = match host_aurorafs::read_transaction(&store) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::log_info!("aurorafs-open: read_transaction 失败 path={} err={:?}", path, e);
+            return Err(map_store(e));
+        }
+    };
     let root_lba = selected.root.superblock.root_lba;
     let generation = selected.root.superblock.root_generation;
     let namespace = match host_aurorafs::namespace::Namespace::mount(&store, root_lba, generation) {
@@ -855,11 +867,6 @@ pub fn t_aurorafs_write_product() -> bool {
     );
     ok
 }
-/// ADR-329：**产品路径**的写 —— 走 `open_node_product(..., OPEN_WRITE)`。
-///
-/// 与 `t_aurorafs_write_product` 的区别：那条直接调 `write_file`，
-/// 这条走**用户态真正会走的那条路**（`fs_open` 的挂载表解析 + 写分支）。
-/// 前者证明「写能力在」，后者证明「产品路径接上了」。
 /// ADR-329：**产品路径**的写 —— 走 `open_node_product(..., OPEN_WRITE)`。
 ///
 /// 与 `t_aurorafs_write_product` 的区别：那条直接调 `write_file`，
