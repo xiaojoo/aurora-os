@@ -26643,6 +26643,21 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- AuroraFS 写缓冲表 ADR-335（连续写第一片，**只建表不接线**）：`kernel/src/filesystem/aurorafs_writebuf.rs`（`aurorafs-rw` 门控）。
+  `MAX_WRITEBUF=16`、`BUF_BYTES=4096`、`PATH_BYTES=128`、`RANK_WRITEBUF=18`，
+  四个操作 `open`/`append`/`peek`/`release`。**`peek` 不清空槽** —— 提交成功后由调用方 `release`，
+  这样提交失败时数据还在，可以重试而不是被静默丢掉。
+  **为什么单独一张表**：`AuroraCursor` 与 `ObjRef` 都是 `#[derive(Copy)]` 的，塞 4 KiB 缓冲会让每次复制都搬 4 KiB。
+  这与两个既有先例同模式：`ObjRef::Vmo { slot }`（本体在 `vmo.rs` 表里）、`Pipe`（`RANK_PIPE(19)` + 4 KiB 环形缓冲）。
+  照抄 `RANK_PIPE` 的形状，并有**编译期锁序断言** `_LOCK_ORDER_GUARD`（`RANK_WRITEBUF(18) < RANK_HANDLE(35)`）。
+  **四个接线点一个没动**：`fs_open` 写分支、`write_chunk`、`begin_write`、`close` 的提交。
+  所以 `/aurora` 的产品写行为**一行没变** —— 仍是「打开即写固定探针串」。
+  **`close` 是干净的插入点**：它已经取出 `obj`、已经放锁，后面就是提交窗口（绝不能在 HANDLE 锁内写盘）。
+  **必须写进用户文档的语义偏离**：提交在 `close`，不在每次 `write`；POSIX 保证 `write` 返回后数据在内核里、
+  进程崩溃不丢，**Aurora 若走 `close` 提交这个保证不成立**。
+  **为什么分两片**：接线要动 `close`（最热路径之一）与 `write_chunk`，并新增 5 条判据 + 1 条 ktest；
+  混在建表里做出问题无法区分是表错还是接线错。表先落地、单独编译通过，接线才有稳定地基。
+  未做：四个接线点、5 条判据、ktest、页缓存/并发挂载/多级目录/truncate/rename/unlink、B 树删除、真实断电注入、真机。
 - 用户态连续写的缺口与设计 ADR-334（**不实现，只界定**）：`/aurora` 能写（ADR-333）但只有「打开即写」，
   数据是内核固定探针串、不是调用方给的，也不能追加。
   **缺口已逐处核实，共五处**：`AuroraCursor` 只有读侧 `position`+`PayloadVerifier`；

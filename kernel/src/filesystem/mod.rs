@@ -7,6 +7,8 @@
 pub mod block_io;
 #[cfg(feature = "aurorafs")]
 pub mod aurorafs;
+#[cfg(feature = "aurorafs-rw")]
+pub mod aurorafs_writebuf;
 #[cfg(feature = "block-notify")]
 pub mod block_notify;
 pub mod fat32;

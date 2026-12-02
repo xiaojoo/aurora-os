@@ -81,20 +81,17 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 用户态连续写未实现（只有「打开即写」）
+### 4.1 用户态连续写：表已建，接线未做
 
-- **缺什么**：`/aurora` 能写（ADR-333），但只支持「打开即写」—— 数据是**内核固定的探针串**，
-  不是调用方给的，也不能追加。用户态 `write`（23 号）对 `AuroraFile` 没有写路径。
-- **为什么不补**：ADR-334 摸清了缺口（**五处**：`AuroraCursor` 缺写侧状态、
-  `ReadTicketKind::Aurora` 已存在可复用、`begin_write` 只匹配 `VfsFile`、`write_chunk` 只处理 `Vfs`、
-  `sys_file_write` 门控 `fs-rw`），但设计时撞到一个**硬约束**：
-  `AuroraCursor` 是 `#[derive(Copy)]` 的，往里塞 4 KiB 缓冲会让每次按值复制都搬 4 KiB，
-  而它在 `ObjRef` 里、`ObjRef` 在全局句柄表里。
-  所以缓冲必须**另开一张表**（句柄存索引），那是独立一片。
+- **缺什么**：ADR-335 建了 `aurorafs_writebuf`（写缓冲表，`RANK_WRITEBUF(18)`，
+  有编译期锁序断言 `_LOCK_ORDER_GUARD`），但**四个接线点一个没动**：
+  `fs_open` 的写分支、`write_chunk`、`begin_write`、`close` 的提交。
+  所以 `/aurora` 的产品写行为**一行没变** —— 仍是「打开即写固定探针串」。
+- **为什么不补**：接线要动 `close`（最热路径之一）与 `write_chunk`，并新增 5 条判据 + 1 条 ktest。
+  混在「建表」里做，出问题时无法区分是表错还是接线错。**表先落地、单独编译通过**，接线时才有稳定地基。
 - **什么条件下重开**：ADR-334 §4 的五条判据全部建立并通过。
-- **另一个语义偏离（必须在文档里写清）**：建议方案是「`close` 时提交」，
-  而 POSIX 保证 `write` 返回后数据已在内核里、进程崩溃不丢。
-  **Aurora 若走 `close` 提交，这个保证不成立** —— 用户必须知道。
+- **必须写进用户文档的语义偏离**：提交在 `close`，不在每次 `write`。
+  POSIX 保证 `write` 返回后数据已在内核里、进程崩溃不丢 —— **Aurora 若走 `close` 提交，这个保证不成立**。
 - **仍未做**：页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除、
   真实断电注入、真机。
 
