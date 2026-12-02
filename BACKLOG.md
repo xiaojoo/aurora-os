@@ -26554,6 +26554,18 @@ PASS，按环境形状记“不归因”，判据不动。
 - 细节补齐：Dock 图标内缩 3px 并使用渐变瓷砖；文件/设置/启动台保留 30px 阴影，小组件/Dock/图标取消运行时模糊阴影；实时时钟每 60 秒更新；控制中心使用青绿自定义滑条与开关状态；通知可清空；设置页改为双列瓷砖并保留 `AboutSlint`。壁纸运行时加载预渲染 PNG，SVG 仅保留为源文件。
 - 交互接线：文件/终端/设置开关、最小化/最大化/关闭、标题栏拖拽、Dock 切换、启动台、控制中心、通知、电源菜单退出、终端 `uname/lsdev/help/clear`。边缘贴靠、完整设置子页和 QEMU/QMP 控制未做。
 - 构建与静态检查：`cargo test -p host-ui` **7/7**；`cargo build -p host-ui`、`cargo fmt -p host-ui -- --check`、`cargo clippy -p host-ui --all-targets -- -D warnings` 全通过。Clippy 的放行只针对 Slint 生成模块。
+
+## 606. 宿主 Slint 桌面 UI 设置页按截图重制（2026-12-02）【已构建、截图核对；点击验收未验证】
+
+- 用户给出设置总览页截图，要求把 `crates/host-ui` 的界面调成一致。改动集中在 `ui/theme/theme.slint`、`ui/components/` 与 `ui/apps/settings*/`，未改 Rust 模型、未改交互语义、未新增 syscall。
+- 设计令牌：底色由蓝调 `#0B1220/#111A2D` 改为中性深色 `#0E121A/#121722`，强调色由青绿 `#2DD4BF` 改为靛蓝 `#3D5AFE`（`on-hi` 改恒白），新增 `card/tile/divider/btn/btn-hover` 五个表面令牌；`main.slint` 的 `apply-appearance()` 深/浅两套调色板同步更新，避免运行期覆盖回旧色。
+- 组件：新增 `components/row-icon.slint`（行内 36×36 图标块）与 `components/page-header.slint`（64×64 强调色图标块 + 标题 + 副标题）；`card/section/option-row/sidebar-row/search-box/toggle/link-button/mini-select/segmented/scroll-area/wallpaper-*` 全部按截图重排（卡片内边距 18px、行高 48/56px、侧栏行 38/44px、开关 40×24、按钮改浅色胶囊）。
+- 设置侧栏：256→268px，改为「常用 / 网络与电源 / 存储与应用 / 账户与系统」四个分组 + 每条一行副标题，12 条在 788px 高窗口内**不再滚动**（`ScrollArea` 新增 `show-scrollbar`，侧栏关掉滑块）。
+- 设置窗口：820×520 → **1018×790**，内容区左 52px / 上 26px 内边距；`PageOverview` 按截图重写为「页面头 + 存储管理（文件历史/备份位置/系统恢复/恢复）+ 同步与索引（工作文件夹/搜索索引）」；`PageSystem` 改用同一套页面头；18 个设置页的 `Section` 补了标题图标。
+- 构建与取证：`crates/host-ui` 不在根 workspace（`crates.toml` 有明确说明），因此**没有** `cargo build -p host-ui`；改为把整包复制到 `H:\tmp\aurora-ui-check`、`H:\tmp\aurora-ui-preview`，用同一个 `slint 1.19.0` 离线构建：完整桌面 `aurora-desktop` **编译通过**，设置页单独预览器 `aurora-preview` **编译通过**。
+- 截图核对（`PrintWindow` 直读窗口，1016×788 与 1280×800 两种尺寸）：总览、存储与备份、显示与外观、声音、网络与防火墙、系统与诊断、账户与安全、应用与默认项、Wi-Fi 等页均已复拍并逐页比对；浅色主题另用一份临时副本改默认值复拍一次，确认浅色下卡片/文字/描边可读。
+- 回归：`python tools/aurora.py check` **27/27 全绿**（含 `check-nofloat`、`check-hardware-bringup`）。
+- **未验证**：设置页逐控件真实点击（本轮只做静态渲染截图，未做 `SendInput` 点击回放）；`cargo test -p host-ui` 未跑（包不在 workspace，测试要单独建临时包）；`cargo fmt/clippy -p host-ui` 未跑。以上不按已通过计入。
 - 原生验收：设计稿与 Slint 均以 1280×800 复拍；`PrintWindow` 直读 UI。`SendInput` 实际验证启动台/控制中心/通知切换、文件窗口最小化/最大化/关闭与 Dock 恢复；标题栏从 `(150,70)` 拖到 `(270,150)`。
 - 性能收口：debug 基线首屏约 390–442ms、空闲 CPU 12.81%；优化后 debug 热启动 265–281ms、空闲 CPU 4.06%，release 热启动 92–127ms。负样本：恢复 1 秒时钟 CPU 回到 12.81%；恢复 60px 多层阴影首屏回到约 390ms。重新构建后的首次冷启动仍可能约 740ms，包含 Windows 文件扫描/缓存，不归因于 UI 渲染。
 - 工程登记：根 workspace、`crates.toml`、许可证白名单、`Cargo.lock`、SBOM 与 baseline 已更新。Slint 使用 royalty-free 桌面应用许可；UI 包自身许可证仍待 ADR-009b。
@@ -26621,6 +26633,21 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- REQ-203 可行性与边界 ADR-313：把「KASLR、栈保护、W^X、SMEP/SMAP 默认开启」拆成四条分别裁决 ——
+  把四条捆在一条里，会让「两条已达成」被另外两条拖成「全未做」。
+  **已达成有证据**：W^X（linker.ld 的 PHDRS 三段权限分离 + `t_wx_construction_rejected`）、
+  SMEP/SMAP（`stage_cpu_protections()` 开完读回 CR4 复核，`fault-no-smap` 负样本让「没开成不启动」变红）。
+  **KASLR 在当前引导模型下不可行**，三条证据：`.cargo/config.toml` 写死 `relocation-model=static`（注释原文「Limine 的
+  不可重定位内核直接用 higher-half 虚拟地址」）、`linker.ld` 的 `. = 0xffffffff80000000` 是常量、
+  `boot/limine.conf` 与 `limine.rs` 的请求清单（BootloaderInfo/Hhdm/Memmap/Rsdp/Framebuffer）里没有任何重定位或基址请求。
+  要做 KASLR 必须先让内核可重定位，那是**改引导模型**，会影响镜像布局、Limine 协议假设与所有依赖固定 VA 的代码
+  （页表、符号化回溯、crash 记录），不是一个补 REQ-203 的切片能装下的。手册附录自己写了「仅靠镜像基址很难到 20 bit」。
+  **栈保护卡在工具链**：实测 `rustc --target x86_64-unknown-none -Z stack-protector=strong` 报
+  「the option `Z` is only accepted on the nightly compiler」，而本仓库固定用 1.99.1 稳定版构建内核。
+  三条可选路径（内核改 nightly / 手写 canary / 接受无栈保护写进 KNOWN-LIMITATIONS）都要裁决，ADR 不替使用者选。
+  REQ-203 **仍保持 `[ ]` + `blocked-external`**，但原因改写清楚：原文只写「KASLR 尚未实现」读起来像「没做」，
+  实际是「当前架构下做不成」。本片**不新增判据、不新增变异**，做的是把「已达成」与「不可行」分开，让那一行的原因可核对。
+  同时修正手册两处过期句（S1「六项均未实现」、S2「无重定向」），备份在 `.docx.bak-20261202`。
 - 真机待测清单纪律门禁 ADR-312（第 27 道 `check-hardware-bringup`）：`docs/hardware/bringup.md` 第 7 行自己写着
   「状态列只允许待测/已测；读数列未跑就写未验证，不许抄 QEMU 的数充数」，但那只是**文档里的一句话**，
   51 条里任何一条被改成「已测」并抄上 QEMU 读数，文件看起来完全正常、没有任何东西会红。
