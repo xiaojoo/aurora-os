@@ -1297,6 +1297,7 @@ public_api = [
   "main::mp_snapshot",
   "update_gate::reject",
   "update_gate::verify_boot",
+  "update_gate::verify_tuf_chain",
 ]
 allowed_callers = []
 dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "irq", "memory", "pci", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]

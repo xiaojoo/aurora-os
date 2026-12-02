@@ -310,6 +310,230 @@ pub fn version_digest(role: Role, version: u64) -> [u8; DIGEST_BYTES] {
     out
 }
 
+
+// ============================================================================
+// 盘上格式：一层签名占一个 512 字节扇区（ADR-317）
+// ============================================================================
+//
+// 六个扇区紧接在 `update_gate` 的 256 字节记录之后：
+//
+//   LBA+0  root        LBA+1  targets     LBA+2  snapshot
+//   LBA+3  timestamp   LBA+4  授权表       LBA+5  吊销表
+//
+// 为什么一层一扇区而不是打包成一个块：**任何一层的更新都不该重写其他层**。
+// root 一年换一次、timestamp 可能一天换一次 —— 把它们放进同一个扇区，
+// 每次刷 timestamp 都要重写 root，等于把离线保管的 root key 拉回在线。
+
+pub const SECTOR_BYTES: usize = 512;
+pub const LAYER_MAGIC: &[u8; 8] = b"AURORATF";
+pub const LAYER_VERSION: u16 = 1;
+/// 扇区内布局：magic(8) ver(2) len(2) role(1) pad(3) version(8) signer(16)
+/// + payload(32) + signature(32) = 104，其余填零，末 4 字节 crc32c。
+pub const LAYER_CHECKSUM_OFFSET: usize = SECTOR_BYTES - 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectorError {
+    Length,
+    Magic,
+    Version,
+    Role,
+    Reserved,
+    Checksum,
+    Count,
+}
+
+fn role_byte(role: Role) -> u8 {
+    match role {
+        Role::Root => 1,
+        Role::Targets => 2,
+        Role::Snapshot => 3,
+        Role::Timestamp => 4,
+    }
+}
+
+fn role_from_byte(value: u8) -> Result<Role, SectorError> {
+    match value {
+        1 => Ok(Role::Root),
+        2 => Ok(Role::Targets),
+        3 => Ok(Role::Snapshot),
+        4 => Ok(Role::Timestamp),
+        _ => Err(SectorError::Role),
+    }
+}
+
+/// 把一层签名写进一个 512 字节扇区。
+pub fn encode_layer(layer: &SignedRole, out: &mut [u8; SECTOR_BYTES]) -> Result<(), SectorError> {
+    out.fill(0);
+    out[..8].copy_from_slice(LAYER_MAGIC);
+    out[8..10].copy_from_slice(&LAYER_VERSION.to_le_bytes());
+    out[10..12].copy_from_slice(&(SECTOR_BYTES as u16).to_le_bytes());
+    out[12] = role_byte(layer.role);
+    out[16..24].copy_from_slice(&layer.version.to_le_bytes());
+    out[24..40].copy_from_slice(&layer.signer);
+    out[40..72].copy_from_slice(&layer.payload_digest);
+    out[72..104].copy_from_slice(&layer.signature);
+    let checksum = crc32c(&out[..LAYER_CHECKSUM_OFFSET]);
+    out[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+    Ok(())
+}
+
+/// 从 512 字节扇区读回一层签名。保留区必须为零，校验和必须对。
+pub fn decode_layer(bytes: &[u8]) -> Result<SignedRole, SectorError> {
+    if bytes.len() != SECTOR_BYTES {
+        return Err(SectorError::Length);
+    }
+    if &bytes[..8] != LAYER_MAGIC {
+        return Err(SectorError::Magic);
+    }
+    if u16::from_le_bytes([bytes[8], bytes[9]]) != LAYER_VERSION {
+        return Err(SectorError::Version);
+    }
+    if u16::from_le_bytes([bytes[10], bytes[11]]) != SECTOR_BYTES as u16 {
+        return Err(SectorError::Length);
+    }
+    if bytes[13..16].iter().any(|b| *b != 0) || bytes[104..LAYER_CHECKSUM_OFFSET].iter().any(|b| *b != 0) {
+        return Err(SectorError::Reserved);
+    }
+    let expected = u32::from_le_bytes([
+        bytes[LAYER_CHECKSUM_OFFSET], bytes[LAYER_CHECKSUM_OFFSET + 1],
+        bytes[LAYER_CHECKSUM_OFFSET + 2], bytes[LAYER_CHECKSUM_OFFSET + 3],
+    ]);
+    if crc32c(&bytes[..LAYER_CHECKSUM_OFFSET]) != expected {
+        return Err(SectorError::Checksum);
+    }
+    let role = role_from_byte(bytes[12])?;
+    let mut version = [0u8; 8];
+    version.copy_from_slice(&bytes[16..24]);
+    let mut signer = [0u8; KEY_ID_BYTES];
+    signer.copy_from_slice(&bytes[24..40]);
+    let mut payload_digest = [0u8; DIGEST_BYTES];
+    payload_digest.copy_from_slice(&bytes[40..72]);
+    let mut signature = [0u8; DIGEST_BYTES];
+    signature.copy_from_slice(&bytes[72..104]);
+    Ok(SignedRole { role, version: u64::from_le_bytes(version), signer, payload_digest, signature })
+}
+
+pub const AUTH_MAGIC: &[u8; 8] = b"AURORATA";
+
+/// 授权表扇区：magic(8) ver(2) len(2) version(8) count(1) pad(7) keys(4×16) = 96，末 4 字节 crc。
+pub fn encode_auth(auth: &TargetsAuthorization, out: &mut [u8; SECTOR_BYTES]) -> Result<(), SectorError> {
+    if auth.key_count > MAX_TARGETS_KEYS {
+        return Err(SectorError::Count);
+    }
+    out.fill(0);
+    out[..8].copy_from_slice(AUTH_MAGIC);
+    out[8..10].copy_from_slice(&LAYER_VERSION.to_le_bytes());
+    out[10..12].copy_from_slice(&(SECTOR_BYTES as u16).to_le_bytes());
+    out[16..24].copy_from_slice(&auth.version.to_le_bytes());
+    out[24] = auth.key_count as u8;
+    for (i, key) in auth.keys[..auth.key_count].iter().enumerate() {
+        let at = 32 + i * KEY_ID_BYTES;
+        out[at..at + KEY_ID_BYTES].copy_from_slice(key);
+    }
+    let checksum = crc32c(&out[..LAYER_CHECKSUM_OFFSET]);
+    out[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+    Ok(())
+}
+
+pub fn decode_auth(bytes: &[u8]) -> Result<TargetsAuthorization, SectorError> {
+    if bytes.len() != SECTOR_BYTES {
+        return Err(SectorError::Length);
+    }
+    if &bytes[..8] != AUTH_MAGIC {
+        return Err(SectorError::Magic);
+    }
+    if u16::from_le_bytes([bytes[8], bytes[9]]) != LAYER_VERSION {
+        return Err(SectorError::Version);
+    }
+    if u16::from_le_bytes([bytes[10], bytes[11]]) != SECTOR_BYTES as u16 {
+        return Err(SectorError::Length);
+    }
+    let count = bytes[24] as usize;
+    if count > MAX_TARGETS_KEYS {
+        return Err(SectorError::Count);
+    }
+    if bytes[12..16].iter().any(|b| *b != 0)
+        || bytes[25..32].iter().any(|b| *b != 0)
+        || bytes[32 + count * KEY_ID_BYTES..LAYER_CHECKSUM_OFFSET].iter().any(|b| *b != 0)
+    {
+        return Err(SectorError::Reserved);
+    }
+    let expected = u32::from_le_bytes([
+        bytes[LAYER_CHECKSUM_OFFSET], bytes[LAYER_CHECKSUM_OFFSET + 1],
+        bytes[LAYER_CHECKSUM_OFFSET + 2], bytes[LAYER_CHECKSUM_OFFSET + 3],
+    ]);
+    if crc32c(&bytes[..LAYER_CHECKSUM_OFFSET]) != expected {
+        return Err(SectorError::Checksum);
+    }
+    let mut version = [0u8; 8];
+    version.copy_from_slice(&bytes[16..24]);
+    let mut out = TargetsAuthorization::EMPTY;
+    out.version = u64::from_le_bytes(version);
+    out.key_count = count;
+    for i in 0..count {
+        let at = 32 + i * KEY_ID_BYTES;
+        out.keys[i].copy_from_slice(&bytes[at..at + KEY_ID_BYTES]);
+    }
+    Ok(out)
+}
+
+pub const REVOKE_MAGIC: &[u8; 8] = b"AURORATR";
+
+pub fn encode_revocation(list: &RevocationList, out: &mut [u8; SECTOR_BYTES]) -> Result<(), SectorError> {
+    if list.count > MAX_REVOKED {
+        return Err(SectorError::Count);
+    }
+    out.fill(0);
+    out[..8].copy_from_slice(REVOKE_MAGIC);
+    out[8..10].copy_from_slice(&LAYER_VERSION.to_le_bytes());
+    out[10..12].copy_from_slice(&(SECTOR_BYTES as u16).to_le_bytes());
+    out[12] = list.count as u8;
+    for (i, key) in list.keys[..list.count].iter().enumerate() {
+        let at = 16 + i * KEY_ID_BYTES;
+        out[at..at + KEY_ID_BYTES].copy_from_slice(key);
+    }
+    let checksum = crc32c(&out[..LAYER_CHECKSUM_OFFSET]);
+    out[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+    Ok(())
+}
+
+pub fn decode_revocation(bytes: &[u8]) -> Result<RevocationList, SectorError> {
+    if bytes.len() != SECTOR_BYTES {
+        return Err(SectorError::Length);
+    }
+    if &bytes[..8] != REVOKE_MAGIC {
+        return Err(SectorError::Magic);
+    }
+    if u16::from_le_bytes([bytes[8], bytes[9]]) != LAYER_VERSION {
+        return Err(SectorError::Version);
+    }
+    if u16::from_le_bytes([bytes[10], bytes[11]]) != SECTOR_BYTES as u16 {
+        return Err(SectorError::Length);
+    }
+    let count = bytes[12] as usize;
+    if count > MAX_REVOKED {
+        return Err(SectorError::Count);
+    }
+    if bytes[13..16].iter().any(|b| *b != 0)
+        || bytes[16 + count * KEY_ID_BYTES..LAYER_CHECKSUM_OFFSET].iter().any(|b| *b != 0)
+    {
+        return Err(SectorError::Reserved);
+    }
+    let expected = u32::from_le_bytes([
+        bytes[LAYER_CHECKSUM_OFFSET], bytes[LAYER_CHECKSUM_OFFSET + 1],
+        bytes[LAYER_CHECKSUM_OFFSET + 2], bytes[LAYER_CHECKSUM_OFFSET + 3],
+    ]);
+    if crc32c(&bytes[..LAYER_CHECKSUM_OFFSET]) != expected {
+        return Err(SectorError::Checksum);
+    }
+    let mut out = RevocationList::EMPTY;
+    out.count = count;
+    for i in 0..count {
+        let at = 16 + i * KEY_ID_BYTES;
+        out.keys[i].copy_from_slice(&bytes[at..at + KEY_ID_BYTES]);
+    }
+    Ok(out)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +663,147 @@ mod tests {
             r.revoke([i as u8; KEY_ID_BYTES]).expect("还有空间");
         }
         assert_eq!(r.revoke([0xEE; KEY_ID_BYTES]), Err(ChainError::Shape));
+    }
+
+    // ---- 盘上扇区格式（ADR-317）----
+
+    #[test]
+    fn layer_sector_roundtrip() {
+        let (chain, _auth, _revoked) = good_chain();
+        let mut sector = [0u8; SECTOR_BYTES];
+        encode_layer(&chain.targets, &mut sector).expect("编码成功");
+        let back = decode_layer(&sector).expect("解码成功");
+        assert_eq!(back, chain.targets);
+    }
+
+    #[test]
+    fn every_single_byte_flip_in_layer_sector_is_rejected() {
+        // 量具自证：扇区里任何一字节翻转都必须被拒（要么校验和、要么保留区、要么形状）
+        let (chain, _auth, _revoked) = good_chain();
+        let mut base = [0u8; SECTOR_BYTES];
+        encode_layer(&chain.targets, &mut base).expect("编码成功");
+        for byte in 0..SECTOR_BYTES {
+            let mut s = base;
+            s[byte] ^= 0x01;
+            assert!(
+                decode_layer(&s).is_err(),
+                "翻转 layer 扇区第 {byte} 字节之后仍然解码成功"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_and_revocation_sectors_roundtrip() {
+        let auth = auth(9, &[KEY_A, KEY_B]);
+        let mut s = [0u8; SECTOR_BYTES];
+        encode_auth(&auth, &mut s).expect("编码成功");
+        assert_eq!(decode_auth(&s).expect("解码成功"), auth);
+
+        let mut revoked = RevocationList::EMPTY;
+        revoked.revoke(KEY_C).expect("有空间");
+        let mut r = [0u8; SECTOR_BYTES];
+        encode_revocation(&revoked, &mut r).expect("编码成功");
+        assert_eq!(decode_revocation(&r).expect("解码成功"), revoked);
+    }
+
+    #[test]
+    fn every_single_byte_flip_in_auth_sector_is_rejected() {
+        let auth = auth(9, &[KEY_A, KEY_B]);
+        let mut base = [0u8; SECTOR_BYTES];
+        encode_auth(&auth, &mut base).expect("编码成功");
+        for byte in 0..SECTOR_BYTES {
+            let mut s = base;
+            s[byte] ^= 0x01;
+            assert!(decode_auth(&s).is_err(), "翻转 auth 扇区第 {byte} 字节之后仍然解码成功");
+        }
+    }
+
+    #[test]
+    fn sector_with_wrong_magic_or_length_is_rejected() {
+        let (chain, _a, _r) = good_chain();
+        let mut s = [0u8; SECTOR_BYTES];
+        encode_layer(&chain.root, &mut s).expect("编码成功");
+        assert_eq!(decode_layer(&s[..511]), Err(SectorError::Length));
+        let mut bad = s;
+        bad[0] = b'X';
+        assert_eq!(decode_layer(&bad), Err(SectorError::Magic));
+    }
+
+    #[test]
+    fn sector_role_byte_is_validated() {
+        let (chain, _a, _r) = good_chain();
+        let mut s = [0u8; SECTOR_BYTES];
+        encode_layer(&chain.root, &mut s).expect("编码成功");
+        s[12] = 9; // 不存在的角色
+        // 改了内容但没重算校验和 ⇒ 先撞校验和；重算后才撞角色
+        assert_eq!(decode_layer(&s), Err(SectorError::Checksum));
+        let ck = crate::crc32c(&s[..LAYER_CHECKSUM_OFFSET]);
+        s[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&ck.to_le_bytes());
+        assert_eq!(decode_layer(&s), Err(SectorError::Role));
+    }
+
+    #[test]
+    fn python_generated_sectors_decode_identically() {
+        // 第二台仪器：Python 独立生成这六个扇区，Rust 侧解码后必须与链的语义一致。
+        // 夹具已提交在 crates/host-aurorafs/fixtures/（由 Python 独立生成）。
+        // 编译期内嵌：crate 是 no_std，测试里也没有 std::fs。
+        // 夹具缺失时整个测试不编译 —— 那比「静默跳过」好：跳过的测试会假装通过。
+        let bytes: &[u8] = include_bytes!("../fixtures/tuf-sectors.bin");
+        assert_eq!(bytes.len(), SECTOR_BYTES * 6, "夹具必须是六个扇区");
+        let root = decode_layer(&bytes[0..SECTOR_BYTES]).expect("root 解码");
+        let targets = decode_layer(&bytes[SECTOR_BYTES..2 * SECTOR_BYTES]).expect("targets 解码");
+        let snapshot = decode_layer(&bytes[2 * SECTOR_BYTES..3 * SECTOR_BYTES]).expect("snapshot 解码");
+        let timestamp = decode_layer(&bytes[3 * SECTOR_BYTES..4 * SECTOR_BYTES]).expect("timestamp 解码");
+        let auth = decode_auth(&bytes[4 * SECTOR_BYTES..5 * SECTOR_BYTES]).expect("auth 解码");
+        let revoked = decode_revocation(&bytes[5 * SECTOR_BYTES..6 * SECTOR_BYTES]).expect("revocation 解码");
+        let chain = Chain { root, targets, snapshot, timestamp };
+        let v = verify_chain(&chain, &auth, &revoked, [0; 4]).expect("Python 生成的链必须通过");
+        assert_eq!(v.image_digest, [0xAB; DIGEST_BYTES]);
+        assert_eq!(v.root_version, 3);
+        assert_eq!(v.targets_version, 7);
+    }
+
+    #[test]
+    fn reserved_region_is_checked_independently_of_checksum() {
+        // 关键：**先重算校验和再解码**。否则改保留区会先撞校验和，
+        // 这条判据就永远测不到 —— 第一版变异 M2 就是这么变绿的。
+        let (chain, _a, _r) = good_chain();
+        let mut s = [0u8; SECTOR_BYTES];
+        encode_layer(&chain.targets, &mut s).expect("编码成功");
+        s[13] = 0x7F; // 保留区非零
+        let ck = crate::crc32c(&s[..LAYER_CHECKSUM_OFFSET]);
+        s[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&ck.to_le_bytes());
+        assert_eq!(decode_layer(&s), Err(SectorError::Reserved));
+
+        // 尾部保留区同样要查（104..508）
+        let mut s2 = [0u8; SECTOR_BYTES];
+        encode_layer(&chain.targets, &mut s2).expect("编码成功");
+        s2[200] = 0x01;
+        let ck2 = crate::crc32c(&s2[..LAYER_CHECKSUM_OFFSET]);
+        s2[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&ck2.to_le_bytes());
+        assert_eq!(decode_layer(&s2), Err(SectorError::Reserved));
+    }
+
+    #[test]
+    fn auth_count_above_limit_is_rejected_not_panicking() {
+        // 关键：count 超过 MAX 时必须返回 Count，**不是切片越界 panic**。
+        // 第一版变异 M3 之所以变绿，是因为没有测试构造过这种扇区。
+        let auth = auth(9, &[KEY_A]);
+        let mut s = [0u8; SECTOR_BYTES];
+        encode_auth(&auth, &mut s).expect("编码成功");
+        s[24] = (MAX_TARGETS_KEYS + 1) as u8;
+        let ck = crate::crc32c(&s[..LAYER_CHECKSUM_OFFSET]);
+        s[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&ck.to_le_bytes());
+        assert_eq!(decode_auth(&s), Err(SectorError::Count));
+
+        // 吊销表同理
+        let mut revoked = RevocationList::EMPTY;
+        revoked.revoke(KEY_A).expect("有空间");
+        let mut r = [0u8; SECTOR_BYTES];
+        encode_revocation(&revoked, &mut r).expect("编码成功");
+        r[12] = (MAX_REVOKED + 1) as u8;
+        let ck2 = crate::crc32c(&r[..LAYER_CHECKSUM_OFFSET]);
+        r[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&ck2.to_le_bytes());
+        assert_eq!(decode_revocation(&r), Err(SectorError::Count));
     }
 }

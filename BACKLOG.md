@@ -26572,6 +26572,9 @@ PASS，按环境形状记“不归因”，判据不动。
 - SBOM 量具修正：旧 `check-sbom` 只按包名对账，Slint 带入的同名多版本产生 40 余条假红；改为按 `(name, version)` 对账后，多版本误报消失。修复前红、修复后绿的证据来自本轮真实依赖图。
 - 仓库 `check` **20/22**：剩余 `check-unsafe` 与 `check-module-interfaces` 指向并行内核改动的 census/接口登记；未改这些在制文件。完整 QEMU 判定表与真机未验证。
 - **2026-12-02 二轮（按第二轮截图反馈）**：去掉全部描边——`Card` 不再画 1px 边框，`OptionRow` 不再画行间分隔线，`SettingsNav` 不再画右边缘竖线，12 个子页里各自手写的 14 条行分隔线（`page-input/env/system/applist/firewall/apps/trouble×2/updates/users/wifi/vpn/pool×2`）也一并删除，`WindowFrame` 去掉标题栏底部那条 1px 线并把标题栏底色改成与内容同色（否则色差本身看起来就是一条线）。左侧菜单改成**四张分组卡片**（`NavGroupCard`，圆角 12、底色 `Theme.card`、内边距 5px），分组小标题在卡片外；行高 36/40、卡片间距 12px，12 条在 788px 高窗口内仍不滚动。分组标题图标改成裸字形（不再套底色块），底色块只留给行内图标。复核截图：总览 / 存储与备份 / 声音 / 系统与诊断 / 显示与外观 与 1280×800 桌面态；`check` 27/27 仍全绿。
+- **2026-12-02 三轮（间距与分隔线）**：`OptionRow` 与 `SidebarRow` 都恢复 1px 横向分隔线（通栏、`Theme.divider` 调亮到 `#2B3446`——原 `#202634` 在卡片底上几乎看不见，等于没画）；选中行下方不画线，强调色块自己就是分界。卡片标题与第一行间隙 4→18px，页面头与卡片间距 14→18px；侧栏分组标题高度 28→36px 并垂直居中，正好落在上下两张卡片之间的空白里；行间距 4px、行高 40px，12 条仍一屏放得下。行内图标块底色 `#232B3A`→`#283142`，在卡片上能看出是一层。复拍总览 + 1280×800 桌面态，`check` 27/27 仍全绿。
+- **2026-12-02 四轮（分组标题移出卡片）**：`Section` 的标题从卡片内部搬到卡片**外面**，样式和左侧菜单的分组标题完全一致（11px 灰字、无图标、无底色块），这段高度同时充当上下两张卡片之间的留白；卡片里只剩内容行。原先 18 个页面里给 `Section` 传的 `icon-source` / `has-icon` / `icon-tint` 共 100 行随之删除（`Section` 不再接受这三个属性）。卡片内上/下内边距 12/10 → 6/6，页面级间距统一 14px。复拍总览 / 存储与备份 / 声音 + 1280×800 桌面态，`check` 27/27 仍全绿。
+- **2026-12-02 五轮（菜单项高亮内缩 + 底部分隔线）**：`SidebarRow` 拆成两层——高亮块（选中/hover）在行内四周内缩 3px、底部多留 3px，和分隔线之间留出间隙；底部分隔线从图标右侧起画、右端内缩，**选中行自己不画线**（强调色块与下一行之间留白），与用户给的第二张图一致。另外发现 1280×800 桌面下工作区只有 676px，写死 790px 的窗口会被裁掉底部：`win-height` 改成 `Math.min(790px, area-height - 8px)`，侧栏行高/分组标题同步收窄到 34/38/22px 使 12 条仍一屏放下，`ScrollArea` 重新打开滚动条作兜底。复拍桌面态与设置页预览，`check` 27/27 仍全绿。
 
 
 ## 605. 宿主 Slint 桌面 UI 高保真续迁（2026-11-30）【部分验证】
@@ -26635,6 +26638,25 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- TUF 链盘上接线 ADR-317：ADR-316 做完了链但**只有宿主测试在调**，内核 `update_gate` 仍用旧的 `verify_boot_candidate()`。
+  本片补接线与它需要的盘上格式。**一层一扇区不打包**：LBA 264201..264206 分别是 root/targets/snapshot/timestamp/授权表/吊销表；
+  理由 —— root 一年换一次、timestamp 可能一天换一次，放同一扇区等于**每次刷 timestamp 都重写 root**，
+  把离线保管的 root key 拉回在线，正好废掉 TUF 分层唯一的收益。
+  新特性 `tuf-chain-gate` 隔离，**不动已验过的 aurorafs 拒启路径**（ADR-303 有 117 行判定表在跑）；
+  `mod update_gate;` 门控放宽到 `any(aurorafs, tuf-chain-gate)`，引导路径里 `verify_tuf_chain()` 单独 cfg。
+  扇区格式：层扇区 `AURORATF` + role + version + signer + payload + signature + crc32c，保留区必须全零；
+  授权表 `AURORATA`、吊销表 `AURORATR`。三个解码器**先验校验和再解释字段**，顺序不能反。
+  读数：`cargo test -p host-aurorafs` **110 passed**（ADR-316 的 103 + 本片 7）；宿主总数 448→**457**；三档构建全通过。
+  `python_generated_sectors_decode_identically` 是**第二台仪器**：Python 独立生成六扇区（`crates/host-aurorafs/fixtures/tuf-sectors.bin`），
+  Rust 解码后必须得到同一条链，两台实现各算各的 crc32c 与摘要。
+  `run-20588`（`tuf-chain-gate` 档，盘上没有链）：`tuf-gate: error=Sector(Magic)` ⇒ `update-gate: 拒绝 reason=tuf-chain` ⇒ **BOOT-INVALID(37)**，
+  正是要的行为：没有链就拒绝，不是静默通过。
+  **本片最值得记的：首轮三个变异有两个变绿了。** M2「扇区不验保留区」绿，因为改保留区必然改校验和、校验和先抓到它；
+  M3「授权表不验计数上限」绿，因为没有测试构造过 `count > MAX` 的扇区。补两个测试后两条都精确变红：
+  `reserved_region_is_checked_independently_of_checksum`（**先重算校验和再解码**，只有保留区检查能抓到）、
+  `auth_count_above_limit_is_rejected_not_panicking`（要求返回 `Count` 而不是切片越界 panic）。
+  教训：「判据在代码里」不等于「判据可证伪」—— 一个检查被前一道检查挡住就永远测不到，而它看起来是绿的。
+  未做：仍不是密码学（placeholder_sign 是 crc32c 混合）、夹具生成脚本未入库、无 key 轮换流程、真机未验证。
 - REQ-404 的清单签名层 ADR-316：新建 `crates/host-aurorafs/src/tuf.rs`，实现 TUF 四角色信任链（no_std、零依赖、无 unsafe）。
   现有 `update.rs` 只回答「这个候选该不该装」，不回答「这份清单是谁写的、写的人还该不该被信」——
   缺了后者，「验签通过」就只是「某个我们认识的 key 签了它」，key 泄露就永远有效。

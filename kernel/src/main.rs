@@ -49,7 +49,7 @@ mod security;
 mod sync;
 mod testing;
 mod time;
-#[cfg(feature = "aurorafs")]
+#[cfg(any(feature = "aurorafs", feature = "tuf-chain-gate"))]
 mod update_gate;
 
 // ---------------------------------------------------------------- 旧路径重导出
@@ -1097,6 +1097,12 @@ fn stage_signature_check() {
             // S2（ADR-115）：把"已验证记录"发布给 16 号。16 不再重读这一包：
             // 签名在这里对**同一块盘上的字节**验过，之后只读记录比文件（ADR-115 补记三）。
             let pay_digest = sign::digest(&buf[sign::PAY_OFF..sign::PAY_OFF + n]);
+                        // ADR-317：TUF 四角色链。新特性隔离，不改已验过的 aurorafs 拒启路径。TUF \u56db\u89d2\u8272\u94fe\u3002\u65b0\u7279\u6027\u9694\u79bb\uff0c\u4e0d\u6539\u5df2\u9a8c\u8fc7\u7684 aurorafs \u62d2\u542f\u8def\u5f84\u3002
+            #[cfg(feature = "tuf-chain-gate")]
+            if let Err(error) = update_gate::verify_tuf_chain([0; 4]) {
+                crate::log_fatal!("tuf-gate: error={:?}", error);
+                update_gate::reject("tuf-chain");
+            }
             #[cfg(feature = "aurorafs")]
             if let Err(error) = update_gate::verify_boot(&pay_digest) {
                 crate::log_fatal!("update-gate: error={:?}", error);

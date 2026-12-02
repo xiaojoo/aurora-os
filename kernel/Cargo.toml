@@ -97,6 +97,8 @@ fault-ahci-no-late-reap = []
 fault-ahci-cross-port-clear = []
 # S6：AuroraFS 格式/产品后端独立门控，避免无关档链接布局被宿主格式层改变。
 aurorafs = ["dep:host-aurorafs"]
+# ADR-317：TUF 四角色链的盘上接线（新特性隔离，不动已验过的 aurorafs 拒启路径）。
+tuf-chain-gate = ["dep:host-aurorafs"]
 aurorafs-ro = ["fs-open", "aurorafs"]
 # S6：flush 负样本，命令未完成却必须被判定为不可发布。
 fault-ahci-flush-timeout = []
