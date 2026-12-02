@@ -26643,6 +26643,20 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- 用户态连续写的缺口与设计 ADR-334（**不实现，只界定**）：`/aurora` 能写（ADR-333）但只有「打开即写」，
+  数据是内核固定探针串、不是调用方给的，也不能追加。
+  **缺口已逐处核实，共五处**：`AuroraCursor` 只有读侧 `position`+`PayloadVerifier`；
+  `ReadTicketKind::Aurora` 已存在（可复用）；`begin_write` 只匹配 `ObjRef::VfsFile`；
+  `write_chunk` 只处理 `ReadTicketKind::Vfs`；`sys_file_write` 门控 `fs-rw`。
+  **设计时撞到一个硬约束**：`AuroraCursor` 是 `#[derive(Copy)]` 的，往里塞 4 KiB 缓冲会让每次按值复制都搬 4 KiB，
+  而它在 `ObjRef` 里、`ObjRef` 在全局句柄表里。所以缓冲必须**另开一张表**（句柄存索引），那是独立一片。
+  **另一个语义偏离必须写清**：建议方案是「`close` 时提交」，而 POSIX 保证 `write` 返回后数据已在内核里、
+  进程崩溃不丢。Aurora 若走 `close` 提交，这个保证**不成立**。
+  五条待建判据：写→close→重开读回一致、两段写顺序正确、超 4096 返回 `E_TOO_LONG` 且盘上无半成品、
+  坏指针返回 `E_FAULT` 且无半成品、只读句柄写返回 `E_BAD_HANDLE`。
+  本片没有实现任何代码、没有改 `begin_write`/`write_chunk`、没有新增判据。
+  **为什么不在这片直接做**：要改 `handle.rs`（37 处门控刚放宽过）与 `user.rs` 分派表并新增 5 条判据，
+  是完整切片；**半成品比没有更坏** —— 一个「能 write 但 close 时静默丢弃」的路径会让用户以为写成功了。
 - **`/aurora` 真正可写（ADR-333 收口）**：`aurorafs-prodwrite: 挂载可写=true 产品写=true 写后可读=true`，
   `判定=PASS qemu_rc=33`，**`ktests 181 / 181` 全过**。产品路径的写跑通了。
   根因是**数据头与根世代的来源不同**：`WriteData` 时只分配了 1 块（gen=9），而 `PublishRoot` 时已分配 4 块（gen=12），
