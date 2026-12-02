@@ -26571,7 +26571,7 @@ PASS，按环境形状记“不归因”，判据不动。
 - 工程登记：根 workspace、`crates.toml`、许可证白名单、`Cargo.lock`、SBOM 与 baseline 已更新。Slint 使用 royalty-free 桌面应用许可；UI 包自身许可证仍待 ADR-009b。
 - SBOM 量具修正：旧 `check-sbom` 只按包名对账，Slint 带入的同名多版本产生 40 余条假红；改为按 `(name, version)` 对账后，多版本误报消失。修复前红、修复后绿的证据来自本轮真实依赖图。
 - 仓库 `check` **20/22**：剩余 `check-unsafe` 与 `check-module-interfaces` 指向并行内核改动的 census/接口登记；未改这些在制文件。完整 QEMU 判定表与真机未验证。
-- **2026-12-02 二轮（按第二轮截图反馈）**：去掉全部描边——`Card` 不再画 1px 边框，`OptionRow` 不再画行间分隔线，`SettingsNav` 不再画右边缘竖线，`WindowFrame` 去掉标题栏底部那条 1px 线并把标题栏底色改成与内容同色（否则色差本身看起来就是一条线）。左侧菜单改成**四张分组卡片**（`NavGroupCard`，圆角 12、底色 `Theme.card`、内边距 5px），分组小标题在卡片外；行高 36/40、卡片间距 12px，12 条在 788px 高窗口内仍不滚动。分组标题图标改成裸字形（不再套底色块），底色块只留给行内图标。复核截图：总览 / 存储与备份 / 声音 / 系统与诊断 / 显示与外观 与 1280×800 桌面态；`check` 27/27 仍全绿。
+- **2026-12-02 二轮（按第二轮截图反馈）**：去掉全部描边——`Card` 不再画 1px 边框，`OptionRow` 不再画行间分隔线，`SettingsNav` 不再画右边缘竖线，12 个子页里各自手写的 14 条行分隔线（`page-input/env/system/applist/firewall/apps/trouble×2/updates/users/wifi/vpn/pool×2`）也一并删除，`WindowFrame` 去掉标题栏底部那条 1px 线并把标题栏底色改成与内容同色（否则色差本身看起来就是一条线）。左侧菜单改成**四张分组卡片**（`NavGroupCard`，圆角 12、底色 `Theme.card`、内边距 5px），分组小标题在卡片外；行高 36/40、卡片间距 12px，12 条在 788px 高窗口内仍不滚动。分组标题图标改成裸字形（不再套底色块），底色块只留给行内图标。复核截图：总览 / 存储与备份 / 声音 / 系统与诊断 / 显示与外观 与 1280×800 桌面态；`check` 27/27 仍全绿。
 
 
 ## 605. 宿主 Slint 桌面 UI 高保真续迁（2026-11-30）【部分验证】
@@ -26635,6 +26635,20 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- **使用者裁决（2026-12-02）：KASLR 与栈保护均暂不实施。** 已写入 ADR-314 §7 / ADR-315 §5，
+  `KNOWN-LIMITATIONS.md` §1.1/§1.2 各加一行裁定，`REQ-203` **仍保持 `[ ]` + `blocked-external`**。
+  **「决定不做」与「做到了」是两件不同的事** —— REQ-203 不得因本裁决被勾选，也不得被读成「已通过」。
+  两 ADR 状态从「提议」/「已采纳（等稳定化）」改为「**已采纳（决定不做）**」，
+  但 §3.1/§3.2 的否决理由与 §4 的重开条件**保留**：将来复审时还要用。
+  复审条件：威胁模型变化要求内核地址不可预测 / Rust 稳定化 `-C stack-protector` /
+  出现必须改引导模型的其他理由（届时 KASLR 可搭车）/ 每次发布候选前例行复审。
+  另补 ADR-314 §8「C/C++ 路径的实测」：使用者问过能否用 C++ 写栈保护，实测结论是救不了内核 ——
+  NDK clang 17.0.2 在 `--target=x86_64-unknown-none -ffreestanding -fstack-protector-strong` 下确实生成
+  `__stack_chk_guard` / `__stack_chk_fail` 插桩；但 `rustc -C llvm-args=-enable-stack-protector=strong` 与
+  `--stack-protector-guard=global` 都报 `Unknown command line argument` —— 该开关由 rustc codegen 层决定，
+  不是 LLVM CLI 选项。而内核 99% 是 Rust，C 侧 canary 覆盖不到 Rust 的 `unsafe` 块、裸指针与栈缓冲，
+  等于「给没有风险的地方上锁、有风险的地方没锁」；把 Rust 改写成 C 违背硬约束 #2。
+  另记仓库现实：`tools/s5/aurora-musl-clang` 本来就写着 `-fno-stack-protector`（用户态主动关掉）。
 - REQ-203 三件套落地（ADR-313 补记 / ADR-314 / ADR-315）：①熵指标修订 + 新建 `docs/KNOWN-LIMITATIONS.md`；
   ②栈保护裁定为「等 Rust 稳定化，不转 nightly」；③KASLR 的可重定位前提界定（不实现，只估工作面）。
   **①指标修订**：原指标「KASLR 熵 ≥20 bit」是拍出来的。Linux `arch/x86/Kconfig` 的 `RANDOMIZE_BASE` 帮助文本原文：
