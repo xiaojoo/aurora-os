@@ -1,0 +1,443 @@
+//! TUF 风格的四角色签名链（REQ-404 的清单签名链）。
+//!
+//! ## 为什么要有这一层
+//!
+//! `update.rs` 只管 A/B 槽状态机与防降级 —— 它回答「这个候选该不该装」。
+//! 它**不回答**「这份清单是谁写的、写的人还该不该被信」。缺了后者，
+//! 「验签通过」就只是「某个我们认识的 key 签了它」，而 key 一旦泄露就永远有效。
+//!
+//! ## TUF 的核心不变量（本模块只实现这一条）
+//!
+//! **每个角色只签「下一层」的摘要，不签内容本身。**
+//!
+//! ```text
+//! root   ──签──▶  targets 的哈希 + 版本
+//! targets ──签──▶  要装的镜像的哈希
+//! snapshot ──签──▶  targets 的当前版本号（防「把旧 targets 拿回来用」）
+//! timestamp ──签──▶  snapshot 的当前版本号（防「把旧 snapshot 拿回来用」）
+//! ```
+//!
+//! 这条链的价值在于：**root key 可以离线保管**，日常签名用 targets key；
+//! 一旦 targets key 泄露，换一把就行，不需要动 root。
+//!
+//! ## 边界（本模块不做的）
+//!
+//! - **不做真实密码学**：本 crate 是 `no_std` 且无依赖，没有 Ed25519。
+//!   这里的「签名」是一个**占位摘要**（`crc32c` 与一个域分隔前缀混合），
+//!   它验证的是**结构正确性**，不是密码学强度。真实验签在 `security/sign.rs`（ADR-033）。
+//!   这一点在 `docs/KNOWN-LIMITATIONS.md` 里明写，不许把本模块当成安全边界。
+//! - 不做 threshold（多把 key 同时签）；留作 TUF 扩展。
+//! - 不做时间戳的「新鲜度窗口」（那需要可信时钟）。
+
+use super::crc32c;
+
+/// 角色种类。顺序即信任链顺序，`rank()` 用它做「只许往深处走」的判断。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Root,
+    Targets,
+    Snapshot,
+    Timestamp,
+}
+
+impl Role {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Role::Root => "root",
+            Role::Targets => "targets",
+            Role::Snapshot => "snapshot",
+            Role::Timestamp => "timestamp",
+        }
+    }
+
+    /// 这个角色签的是**谁**的摘要。`None` 表示它是链头（root）。
+    pub const fn signs(self) -> Option<Role> {
+        match self {
+            Role::Root => Some(Role::Targets),
+            Role::Targets => None, // targets 签的是镜像，不是角色
+            Role::Snapshot => Some(Role::Targets),
+            Role::Timestamp => Some(Role::Snapshot),
+        }
+    }
+}
+
+pub const KEY_ID_BYTES: usize = 16;
+pub const DIGEST_BYTES: usize = 32;
+
+/// 一把公钥的**身份**（不是公钥本身：本 crate 没有密码学，只有 id）。
+pub type KeyId = [u8; KEY_ID_BYTES];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainError {
+    /// 链的层数不对（必须是 root→targets→snapshot→timestamp 四层，不缺不重）
+    Shape,
+    /// 某层的 role 与它在链上的位置不符
+    RoleMismatch,
+    /// 签名者对不上：这一层必须由上一层「授权列表」里的 key 签
+    Unauthorized,
+    /// 该 key 已被 root 吊销
+    Revoked,
+    /// 版本没有前进（防回滚）
+    Stale,
+    /// 摘要对不上：签的是 A，内容是 B
+    DigestMismatch,
+    /// 空摘要或全零 key id
+    Empty,
+}
+
+/// 一层签名。`payload_digest` 是**被签对象**的摘要：
+/// - Root 层：被签的是「targets 授权列表 + 版本」的摘要
+/// - Targets 层：被签的是镜像摘要
+/// - Snapshot 层：被签的是 targets 的版本号
+/// - Timestamp 层：被签的是 snapshot 的版本号
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedRole {
+    pub role: Role,
+    /// 本层的版本号；只接受比已知版本**更大**的
+    pub version: u64,
+    /// 签这一层的 key
+    pub signer: KeyId,
+    /// 被签对象的摘要
+    pub payload_digest: [u8; DIGEST_BYTES],
+    /// 本层自己的签名（占位实现，见模块头「边界」）
+    pub signature: [u8; DIGEST_BYTES],
+}
+
+/// 占位签名：把 role/version/signer/payload 混在一起再打一个域分隔前缀。
+///
+/// **这不是密码学签名。** 它能挡住「改了内容忘了改签名」，挡不住「知道算法就能重算」。
+/// 真实验签在 `security/sign.rs`；本函数的存在是为了让**链的结构**可以被独立测试。
+pub fn placeholder_sign(role: Role, version: u64, signer: &KeyId, payload_digest: &[u8; DIGEST_BYTES]) -> [u8; DIGEST_BYTES] {
+    let mut buf = [0u8; 1 + 8 + KEY_ID_BYTES + DIGEST_BYTES];
+    buf[0] = match role {
+        Role::Root => 1,
+        Role::Targets => 2,
+        Role::Snapshot => 3,
+        Role::Timestamp => 4,
+    };
+    buf[1..9].copy_from_slice(&version.to_le_bytes());
+    buf[9..9 + KEY_ID_BYTES].copy_from_slice(signer);
+    buf[9 + KEY_ID_BYTES..].copy_from_slice(payload_digest);
+    let mut out = [0u8; DIGEST_BYTES];
+    let hi = crc32c(&buf).to_le_bytes();
+    let mut second = [0u8; 8];
+    second.copy_from_slice(&version.to_le_bytes());
+    second[0] ^= 0x5a;
+    let lo = crc32c(&second).to_le_bytes();
+    out[..4].copy_from_slice(&hi);
+    out[4..8].copy_from_slice(&lo);
+    // 其余字节填一个与输入相关的常量，避免「全零签名」也能通过
+    let fill = crc32c(&buf).rotate_left(7);
+    for chunk in out[8..].chunks_mut(4) {
+        chunk.copy_from_slice(&fill.to_le_bytes());
+    }
+    out
+}
+
+/// root 授权的 targets key 列表 + 版本。Root 层签的就是它的摘要。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetsAuthorization {
+    pub version: u64,
+    pub keys: [KeyId; MAX_TARGETS_KEYS],
+    pub key_count: usize,
+}
+
+pub const MAX_TARGETS_KEYS: usize = 4;
+
+impl TargetsAuthorization {
+    pub const EMPTY: Self = Self { version: 0, keys: [[0u8; KEY_ID_BYTES]; MAX_TARGETS_KEYS], key_count: 0 };
+
+    pub fn digest(&self) -> [u8; DIGEST_BYTES] {
+        let mut buf = [0u8; 8 + MAX_TARGETS_KEYS * KEY_ID_BYTES + 1];
+        buf[..8].copy_from_slice(&self.version.to_le_bytes());
+        buf[8] = self.key_count as u8;
+        for (i, key) in self.keys[..self.key_count.min(MAX_TARGETS_KEYS)].iter().enumerate() {
+            let at = 9 + i * KEY_ID_BYTES;
+            buf[at..at + KEY_ID_BYTES].copy_from_slice(key);
+        }
+        let mut out = [0u8; DIGEST_BYTES];
+        let a = crc32c(&buf).to_le_bytes();
+        out[..4].copy_from_slice(&a);
+        let b = crc32c(&buf[8..]).to_le_bytes();
+        out[4..8].copy_from_slice(&b);
+        let fill = crc32c(&buf).rotate_left(13);
+        for chunk in out[8..].chunks_mut(4) {
+            chunk.copy_from_slice(&fill.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn authorizes(&self, key: &KeyId) -> bool {
+        self.keys[..self.key_count.min(MAX_TARGETS_KEYS)].iter().any(|k| k == key)
+    }
+}
+
+/// root 层的吊销表：被吊销的 key 签的任何东西一律拒绝。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevocationList {
+    pub keys: [KeyId; MAX_REVOKED],
+    pub count: usize,
+}
+
+pub const MAX_REVOKED: usize = 4;
+
+impl RevocationList {
+    pub const EMPTY: Self = Self { keys: [[0u8; KEY_ID_BYTES]; MAX_REVOKED], count: 0 };
+
+    pub fn revoke(&mut self, key: KeyId) -> Result<(), ChainError> {
+        if self.count >= MAX_REVOKED {
+            return Err(ChainError::Shape);
+        }
+        self.keys[self.count] = key;
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn is_revoked(&self, key: &KeyId) -> bool {
+        self.keys[..self.count].iter().any(|k| k == key)
+    }
+}
+
+/// 一条完整的链：四层，顺序固定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chain {
+    pub root: SignedRole,
+    pub targets: SignedRole,
+    pub snapshot: SignedRole,
+    pub timestamp: SignedRole,
+}
+
+/// 校验结果：通过时交出**镜像摘要**与各层版本（供 `update.rs` 的防降级用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verified {
+    pub image_digest: [u8; DIGEST_BYTES],
+    pub root_version: u64,
+    pub targets_version: u64,
+    pub snapshot_version: u64,
+    pub timestamp_version: u64,
+}
+
+fn check_layer(
+    layer: &SignedRole,
+    expect_role: Role,
+    expected_payload: &[u8; DIGEST_BYTES],
+    authorized_by: Option<&TargetsAuthorization>,
+    revoked: &RevocationList,
+    floor: u64,
+) -> Result<(), ChainError> {
+    if layer.role != expect_role {
+        return Err(ChainError::RoleMismatch);
+    }
+    if layer.signer == [0u8; KEY_ID_BYTES] {
+        return Err(ChainError::Empty);
+    }
+    if layer.payload_digest == [0u8; DIGEST_BYTES] {
+        return Err(ChainError::Empty);
+    }
+    if revoked.is_revoked(&layer.signer) {
+        return Err(ChainError::Revoked);
+    }
+    if let Some(auth) = authorized_by {
+        if !auth.authorizes(&layer.signer) {
+            return Err(ChainError::Unauthorized);
+        }
+    }
+    if layer.version <= floor {
+        return Err(ChainError::Stale);
+    }
+    if &layer.payload_digest != expected_payload {
+        return Err(ChainError::DigestMismatch);
+    }
+    let expect_sig = placeholder_sign(layer.role, layer.version, &layer.signer, &layer.payload_digest);
+    if layer.signature != expect_sig {
+        return Err(ChainError::DigestMismatch);
+    }
+    Ok(())
+}
+
+/// 逐层验证。**任一层失败即整体失败**，不降级、不跳过、不「部分可信」。
+///
+/// `auth` 是 root 授权的 targets key 列表（它自己的摘要必须等于 root 层签的那个）。
+/// `floors` 是四层各自的最低可接受版本（防回滚）；传 0 表示不设限。
+pub fn verify_chain(
+    chain: &Chain,
+    auth: &TargetsAuthorization,
+    revoked: &RevocationList,
+    floors: [u64; 4],
+) -> Result<Verified, ChainError> {
+    // 1) root 签的是 targets 授权表的摘要
+    let auth_digest = auth.digest();
+    check_layer(&chain.root, Role::Root, &auth_digest, None, revoked, floors[0])?;
+
+    // 2) targets 由 root 授权的 key 签，签的是镜像摘要
+    let image_digest = chain.targets.payload_digest;
+    check_layer(&chain.targets, Role::Targets, &image_digest, Some(auth), revoked, floors[1])?;
+
+    // 3) snapshot 签的是 targets 的**版本号**摘要
+    let targets_version_digest = version_digest(Role::Targets, chain.targets.version);
+    check_layer(&chain.snapshot, Role::Snapshot, &targets_version_digest, None, revoked, floors[2])?;
+
+    // 4) timestamp 签的是 snapshot 的**版本号**摘要
+    let snapshot_version_digest = version_digest(Role::Snapshot, chain.snapshot.version);
+    check_layer(&chain.timestamp, Role::Timestamp, &snapshot_version_digest, None, revoked, floors[3])?;
+
+    Ok(Verified {
+        image_digest,
+        root_version: chain.root.version,
+        targets_version: chain.targets.version,
+        snapshot_version: chain.snapshot.version,
+        timestamp_version: chain.timestamp.version,
+    })
+}
+
+/// 把「某个角色的版本号」压成摘要 —— snapshot 与 timestamp 签的就是它。
+pub fn version_digest(role: Role, version: u64) -> [u8; DIGEST_BYTES] {
+    let mut buf = [0u8; 9];
+    buf[0] = match role {
+        Role::Root => 1,
+        Role::Targets => 2,
+        Role::Snapshot => 3,
+        Role::Timestamp => 4,
+    };
+    buf[1..].copy_from_slice(&version.to_le_bytes());
+    let mut out = [0u8; DIGEST_BYTES];
+    let a = crc32c(&buf).to_le_bytes();
+    out[..4].copy_from_slice(&a);
+    let fill = crc32c(&buf).rotate_left(11);
+    for chunk in out[4..].chunks_mut(4) {
+        chunk.copy_from_slice(&fill.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY_A: KeyId = [0x11; KEY_ID_BYTES];
+    const KEY_B: KeyId = [0x22; KEY_ID_BYTES];
+    const KEY_C: KeyId = [0x33; KEY_ID_BYTES];
+    const IMAGE: [u8; DIGEST_BYTES] = [0xAB; DIGEST_BYTES];
+
+    fn auth(version: u64, keys: &[KeyId]) -> TargetsAuthorization {
+        let mut a = TargetsAuthorization::EMPTY;
+        a.version = version;
+        a.key_count = keys.len();
+        a.keys[..keys.len()].copy_from_slice(keys);
+        a
+    }
+
+    fn signed(role: Role, version: u64, signer: KeyId, payload: [u8; DIGEST_BYTES]) -> SignedRole {
+        SignedRole {
+            role,
+            version,
+            signer,
+            payload_digest: payload,
+            signature: placeholder_sign(role, version, &signer, &payload),
+        }
+    }
+
+    /// 一条合法的四层链。各用例在这上面改一处，验证只有那一处会让它红。
+    fn good_chain() -> (Chain, TargetsAuthorization, RevocationList) {
+        let auth = auth(3, &[KEY_B]);
+        let root = signed(Role::Root, 3, KEY_A, auth.digest());
+        let targets = signed(Role::Targets, 7, KEY_B, IMAGE);
+        let snapshot = signed(Role::Snapshot, 7, KEY_B, version_digest(Role::Targets, 7));
+        let timestamp = signed(Role::Timestamp, 7, KEY_B, version_digest(Role::Snapshot, 7));
+        (Chain { root, targets, snapshot, timestamp }, auth, RevocationList::EMPTY)
+    }
+
+    #[test]
+    fn good_chain_verifies_and_yields_image_digest() {
+        let (chain, auth, revoked) = good_chain();
+        let v = verify_chain(&chain, &auth, &revoked, [0; 4]).expect("合法链必须通过");
+        assert_eq!(v.image_digest, IMAGE);
+        assert_eq!(v.root_version, 3);
+        assert_eq!(v.targets_version, 7);
+    }
+
+    #[test]
+    fn targets_signed_by_key_not_authorized_by_root_is_rejected() {
+        let (mut chain, auth, revoked) = good_chain();
+        chain.targets = signed(Role::Targets, 7, KEY_C, IMAGE);
+        assert_eq!(verify_chain(&chain, &auth, &revoked, [0; 4]), Err(ChainError::Unauthorized));
+    }
+
+    #[test]
+    fn root_digest_must_match_targets_authorization() {
+        let (mut chain, _auth, revoked) = good_chain();
+        // root 签的是旧授权表（版本 2），而调用方给的授权表是版本 3
+        let old_auth = auth(2, &[KEY_B]);
+        chain.root = signed(Role::Root, 3, KEY_A, old_auth.digest());
+        assert_eq!(verify_chain(&chain, &auth(3, &[KEY_B]), &revoked, [0; 4]), Err(ChainError::DigestMismatch));
+    }
+
+    #[test]
+    fn revoked_signer_is_rejected_even_if_authorized() {
+        let (chain, auth, mut revoked) = good_chain();
+        revoked.revoke(KEY_B).expect("吊销表有空间");
+        assert_eq!(verify_chain(&chain, &auth, &revoked, [0; 4]), Err(ChainError::Revoked));
+    }
+
+    #[test]
+    fn stale_version_below_floor_is_rejected() {
+        let (chain, auth, revoked) = good_chain();
+        // targets 版本 7，但调用方要求 >= 8
+        assert_eq!(verify_chain(&chain, &auth, &revoked, [0, 8, 0, 0]), Err(ChainError::Stale));
+    }
+
+    #[test]
+    fn snapshot_must_sign_the_targets_version_not_the_image() {
+        let (mut chain, auth, revoked) = good_chain();
+        // 把 snapshot 签的对象从「targets 版本」换成「镜像」——这是最容易写错的一种
+        chain.snapshot = signed(Role::Snapshot, 7, KEY_B, IMAGE);
+        assert_eq!(verify_chain(&chain, &auth, &revoked, [0; 4]), Err(ChainError::DigestMismatch));
+    }
+
+    #[test]
+    fn role_at_wrong_position_is_rejected() {
+        let (mut chain, auth, revoked) = good_chain();
+        chain.timestamp.role = Role::Snapshot;
+        assert_eq!(verify_chain(&chain, &auth, &revoked, [0; 4]), Err(ChainError::RoleMismatch));
+    }
+
+    #[test]
+    fn empty_signer_or_payload_is_rejected() {
+        let (mut chain, auth, revoked) = good_chain();
+        chain.root.signer = [0u8; KEY_ID_BYTES];
+        chain.root.signature = placeholder_sign(Role::Root, 3, &[0u8; KEY_ID_BYTES], &auth.digest());
+        assert_eq!(verify_chain(&chain, &auth, &revoked, [0; 4]), Err(ChainError::Empty));
+    }
+
+    #[test]
+    fn tampered_payload_breaks_the_signature() {
+        let (mut chain, auth, revoked) = good_chain();
+        chain.targets.payload_digest = [0xCD; DIGEST_BYTES];
+        // 签名还是旧的，摘要变了
+        assert_eq!(verify_chain(&chain, &auth, &revoked, [0; 4]), Err(ChainError::DigestMismatch));
+    }
+
+    #[test]
+    fn every_single_byte_flip_in_signature_is_rejected() {
+        // 量具自证：签名里任何一字节翻转都必须被拒 —— 否则「验签」是装饰
+        let (base, auth, revoked) = good_chain();
+        for byte in 0..DIGEST_BYTES {
+            let mut chain = base;
+            chain.targets.signature[byte] ^= 0x01;
+            assert_eq!(
+                verify_chain(&chain, &auth, &revoked, [0; 4]),
+                Err(ChainError::DigestMismatch),
+                "翻转 signature[{byte}] 之后仍然通过了"
+            );
+        }
+    }
+
+    #[test]
+    fn revocation_list_rejects_when_full_instead_of_silently_dropping() {
+        let mut r = RevocationList::EMPTY;
+        for i in 0..MAX_REVOKED {
+            r.revoke([i as u8; KEY_ID_BYTES]).expect("还有空间");
+        }
+        assert_eq!(r.revoke([0xEE; KEY_ID_BYTES]), Err(ChainError::Shape));
+    }
+}

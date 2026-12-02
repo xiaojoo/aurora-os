@@ -26635,6 +26635,24 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- REQ-404 的清单签名层 ADR-316：新建 `crates/host-aurorafs/src/tuf.rs`，实现 TUF 四角色信任链（no_std、零依赖、无 unsafe）。
+  现有 `update.rs` 只回答「这个候选该不该装」，不回答「这份清单是谁写的、写的人还该不该被信」——
+  缺了后者，「验签通过」就只是「某个我们认识的 key 签了它」，key 泄露就永远有效。
+  只实现 TUF 的**一条**核心不变量：每个角色只签「下一层」的摘要（root→targets 授权表、targets→镜像、
+  snapshot→targets 版本、timestamp→snapshot 版本），root key 可离线保管，targets key 泄露时换一把即可。
+  五条判据：targets 必须由 root 授权表里的 key 签（Unauthorized）、root 签的授权表摘要必须与调用方一致、
+  被吊销的 key 一律拒绝（Revoked，**即使它在授权表里** —— 授权与吊销是两件事，后者必须能压过前者）、
+  每层版本必须 > 下限（Stale）、snapshot 签的是 targets 版本不是镜像。
+  `cargo test -p host-aurorafs tuf` **11 passed**，其中一条是量具自证：逐字节翻转 32 字节签名，每次都必须被拒。
+  `cargo test -p host-aurorafs` **103 passed**（原 92 + 新增 11）；宿主总数 437→**448**，基线快照同步。
+  五条变异全部实测变红且**失败测试名指向被删的判据**：M1 不查授权 ⇒ `targets_signed_by_key_not_authorized_...`；
+  M2 不查吊销 ⇒ `revoked_signer_is_rejected_even_if_authorized`；M3 不查下限 ⇒ `stale_version_below_floor_...`；
+  M4 不校验签名 ⇒ 两条红（改载荷 + 改签名两种攻击）；M5 snapshot 签镜像 ⇒ 三条红。
+  **本片没做的（关键）**：①`placeholder_sign()` 是 crc32c 混合**不是密码学签名**，挡不住「知道算法就能重算」，
+  真实验签仍在 `security/sign.rs`（ADR-033），不许把本模块当安全边界；②`verify_chain()` **只有宿主测试在调**，
+  内核 `update_gate.rs` 仍用旧的 `verify_boot_candidate()`，接线要新的盘上四层清单格式（另一个 ADR）；
+  ③未做 threshold、时间戳新鲜度窗口、root 轮换双签、委托。
+  REQ-404 **仍不可勾选**：从「完全没做」变成「四分之三有结构、缺接线与真实密码学」。
 - **使用者裁决（2026-12-02）：KASLR 与栈保护均暂不实施。** 已写入 ADR-314 §7 / ADR-315 §5，
   `KNOWN-LIMITATIONS.md` §1.1/§1.2 各加一行裁定，`REQ-203` **仍保持 `[ ]` + `blocked-external`**。
   **「决定不做」与「做到了」是两件不同的事** —— REQ-203 不得因本裁决被勾选，也不得被读成「已通过」。

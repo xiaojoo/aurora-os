@@ -5,6 +5,7 @@ pub mod btree;
 pub mod data;
 pub mod namespace;
 pub mod snapshot;
+pub mod tuf;
 pub mod update;
 pub mod writeback;
 
