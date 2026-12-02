@@ -26576,6 +26576,7 @@ PASS，按环境形状记“不归因”，判据不动。
 - **2026-12-02 四轮（分组标题移出卡片）**：`Section` 的标题从卡片内部搬到卡片**外面**，样式和左侧菜单的分组标题完全一致（11px 灰字、无图标、无底色块），这段高度同时充当上下两张卡片之间的留白；卡片里只剩内容行。原先 18 个页面里给 `Section` 传的 `icon-source` / `has-icon` / `icon-tint` 共 100 行随之删除（`Section` 不再接受这三个属性）。卡片内上/下内边距 12/10 → 6/6，页面级间距统一 14px。复拍总览 / 存储与备份 / 声音 + 1280×800 桌面态，`check` 27/27 仍全绿。
 - **2026-12-02 五轮（菜单项高亮内缩 + 底部分隔线）**：`SidebarRow` 拆成两层——高亮块（选中/hover）在行内四周内缩 3px、底部多留 3px，和分隔线之间留出间隙；底部分隔线从图标右侧起画、右端内缩，**选中行自己不画线**（强调色块与下一行之间留白），与用户给的第二张图一致。另外发现 1280×800 桌面下工作区只有 676px，写死 790px 的窗口会被裁掉底部：`win-height` 改成 `Math.min(790px, area-height - 8px)`，侧栏行高/分组标题同步收窄到 34/38/22px 使 12 条仍一屏放下，`ScrollArea` 重新打开滚动条作兜底。复拍桌面态与设置页预览，`check` 27/27 仍全绿。
 - **2026-12-02 六轮（各页统一大图标页头）**：19 个设置页的标题从「17/20px 纯文字」换成 `PageHeader`（64×64 强调色图标块 + 24px 标题 + 12.5px 副标题），与总览页一致；副标题按页归类（显示/声音/网络/账户/系统各自的既有菜单副标题）。子页（Wi-Fi、VPN、防火墙、用户、存储池、应用列表、更新、疑难解答、环境变量）的返回行保留在页头之上。复拍总览 / 显示与外观 / 声音 / 存储与备份 / Wi-Fi / 系统与诊断 + 1280×800 桌面态，`check` 28/28 全绿（新增 `check-known-limitations-fresh`）。
+- **2026-12-02 七轮（左右留白对齐）**：内容区左内边距 46→20px。原因是侧栏卡片自己还有 12px 右内边距，左侧实际视觉间隙是「12 + 内容区左内边距」，右侧只有「内容区右内边距」；取 20 后两侧都是 32px。像素实测（y=400 一行扫色）：侧栏卡片右缘 x=392 → 内容卡片左缘 x=428 之间 35px 空档，内容卡片右缘 x=1125 → 窗口内缘 x=1157 之间 31px，两边一致。
 
 
 ## 605. 宿主 Slint 桌面 UI 高保真续迁（2026-11-30）【部分验证】
@@ -26639,6 +26640,22 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- AuroraFS 写路径第一片 ADR-321：新增 `crates/host-aurorafs/src/write.rs`。
+  **根因不是能力缺失，是一个常量**：`/aurora` 的写拒绝来自 `fs_open.rs` 的
+  `MountEntry { prefix: "/aurora", writable: false, … }`，`open_node_product` 先查 `m.writable` 就返回 `BadFlags`，
+  后端根本不参与判断。而格式层（alloc/btree/data/namespace/snapshot/writeback）其实已齐。
+  本片做两件事：**事务顺序表** `WRITE_STEPS`（AllocData→WriteData→AllocInode→WriteInode→AllocNode→WriteNode
+  →FlushBeforePublish→PublishRoot→FlushAfterPublish，`PublishRoot` 是唯一原子点）与**准入校验** `check_request`
+  （父目录必须存在且是目录、新建不许撞名、覆盖时 `expect_inode` 必须等于现有 `data_lba`、覆盖目标必须存在、
+  数据 ≤4096）。`InodeRecord` 没有独立 id，身份就是它指向的数据块，多加字段是改格式。
+  `cargo test -p host-aurorafs write` **20 passed**；宿主总数 470→**478**。
+  五条变异精确变红：M1 发布前不 flush、M2 先发布再写数据、M3 覆盖不比对 data_lba、M4 父目录缺失当根继续、M5 不查大小上限。
+  **两条变异第一版是编译失败不是变红**：M1 删掉 `Step::FlushBeforePublish` 让数组变 8 元素、
+  M4 的 `let _ = lookup(parent)` 变量未使用，都 `rc=101` 但没有失败测试、没有 test result 行。
+  **编译失败不是变异证红** —— 判据要的是「代码改了、测试跑了、指定那条红了」。重写后两条才真正变红。
+  本片**没有**把 `/aurora` 改成可写（挂载点仍 `writable: false`）、**没有真实执行写事务**
+  （`WRITE_STEPS` 现在是一张规格表，还没有执行者）、没有页缓存/并发挂载/多级目录/truncate/rename/unlink、
+  没有跑 QEMU（全部宿主测试）。
 - Firecracker 启动协议边界 ADR-320（提议，待裁决）：**两次自我更正**，都是实测推翻初稿。
   **更正一**：初稿写「`acpi::init` 拿不到 RSDP 会 `log_fatal!`，那是硬阻断」——**错的**。
   `log_fatal!` 展开是 `serial::line("fatal",…)`，只打日志不停止；`acpi::init` 失败后 `stage_acpi_and_pci()` 继续，

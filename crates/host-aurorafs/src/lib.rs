@@ -10,6 +10,7 @@ pub mod sha256;
 pub mod tuf;
 pub mod update;
 pub mod writeback;
+pub mod write;
 
 use alloc::{AllocatorRecord, RecordError};
 use data::DataError;

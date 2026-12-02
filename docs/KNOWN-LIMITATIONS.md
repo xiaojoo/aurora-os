@@ -81,12 +81,16 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 AuroraFS 只读
+### 4.1 AuroraFS 产品路径仍只读
 
-- **缺什么**：`/aurora` 是只读产品挂载；可写路径、页缓存、并发挂载、自动 scrub、快照持久化/快照树、
-  坏块重映射、后台线程均未实现。
-- **为什么不补**：写入路径需要 S3 的页缓存写回水位与 S6 的断电注入证据，两者都未到位。
-- **什么条件下重开**：断电注入仪器落地后。
+- **缺什么**：`/aurora` 挂载点写死 `writable: false`（`fs_open.rs` 的 `MountEntry`），
+  `open_node_product(path, OPEN_WRITE)` 直接返回 `BadFlags`。写路径只有规格，没有执行者。
+- **为什么不补**：ADR-321 只做了两件事 —— 事务顺序表 `WRITE_STEPS` 与准入校验 `check_request`。
+  把 `/aurora` 改成可写要动 `MOUNTS` 表并引入 `aurorafs-rw` 特性，
+  而 `WRITE_STEPS` 至今**没有执行者**（谁按这张表调 alloc/btree/data/namespace 还没定）。
+  先挂上可写、再发现执行者不存在，就是让用户写一个会静默失败的文件系统。
+- **什么条件下重开**：`WRITE_STEPS` 的执行者落地并跑通一次真实写入（ADR-321 §6 未决 1/2）。
+- **仍未做**：页缓存、并发挂载、多级目录创建、truncate/rename/unlink、真实断电注入。
 
 ### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
 
