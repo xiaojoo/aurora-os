@@ -27,7 +27,7 @@
 - [ ] REQ-202 ABI 1–77 文档评审完成，废弃/兼容策略明确。
   evidence: blocked-external: ABI 评审会未召开
 - [ ] REQ-203 KASLR、栈保护、W^X、SMEP/SMAP 默认开启并有证据。
-  evidence: blocked-external: W^X 与 SMEP/SMAP 已达成并有证据（linker.ld PHDRS + cr4 复核行 + fault-no-smap 负样本）；KASLR 需先改引导模型为可重定位（ADR-313 §2.3），栈保护需 nightly 或改验收口径（ADR-313 §2.4），两者都要独立裁决
+  evidence: blocked-external: W^X 与 SMEP/SMAP 已达成并有证据（linker.ld PHDRS + cr4 复核行 + fault-no-smap 负样本）；KASLR 与栈保护已裁定为**已知限制**（docs/KNOWN-LIMITATIONS.md §1.1/§1.2），熵指标已修订为「≥ 9 bit 或明确不做」（Linux x86_64 自己也只有 9 bit）；栈保护等 Rust 稳定化 -C stack-protector（ADR-314）
 - [ ] REQ-204 签名失败在生产档拒启；开发档明确标 detect-only。
   evidence: blocked-external: 生产档拒启依赖生产钥匙（ADR-011 正式方案）
 

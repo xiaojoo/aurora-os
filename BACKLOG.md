@@ -26571,6 +26571,8 @@ PASS，按环境形状记“不归因”，判据不动。
 - 工程登记：根 workspace、`crates.toml`、许可证白名单、`Cargo.lock`、SBOM 与 baseline 已更新。Slint 使用 royalty-free 桌面应用许可；UI 包自身许可证仍待 ADR-009b。
 - SBOM 量具修正：旧 `check-sbom` 只按包名对账，Slint 带入的同名多版本产生 40 余条假红；改为按 `(name, version)` 对账后，多版本误报消失。修复前红、修复后绿的证据来自本轮真实依赖图。
 - 仓库 `check` **20/22**：剩余 `check-unsafe` 与 `check-module-interfaces` 指向并行内核改动的 census/接口登记；未改这些在制文件。完整 QEMU 判定表与真机未验证。
+- **2026-12-02 二轮（按第二轮截图反馈）**：去掉全部描边——`Card` 不再画 1px 边框，`OptionRow` 不再画行间分隔线，`SettingsNav` 不再画右边缘竖线，`WindowFrame` 去掉标题栏底部那条 1px 线并把标题栏底色改成与内容同色（否则色差本身看起来就是一条线）。左侧菜单改成**四张分组卡片**（`NavGroupCard`，圆角 12、底色 `Theme.card`、内边距 5px），分组小标题在卡片外；行高 36/40、卡片间距 12px，12 条在 788px 高窗口内仍不滚动。分组标题图标改成裸字形（不再套底色块），底色块只留给行内图标。复核截图：总览 / 存储与备份 / 声音 / 系统与诊断 / 显示与外观 与 1280×800 桌面态；`check` 27/27 仍全绿。
+
 
 ## 605. 宿主 Slint 桌面 UI 高保真续迁（2026-11-30）【部分验证】
 
@@ -26633,6 +26635,28 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- REQ-203 三件套落地（ADR-313 补记 / ADR-314 / ADR-315）：①熵指标修订 + 新建 `docs/KNOWN-LIMITATIONS.md`；
+  ②栈保护裁定为「等 Rust 稳定化，不转 nightly」；③KASLR 的可重定位前提界定（不实现，只估工作面）。
+  **①指标修订**：原指标「KASLR 熵 ≥20 bit」是拍出来的。Linux `arch/x86/Kconfig` 的 `RANDOMIZE_BASE` 帮助文本原文：
+  「The virtual address will be randomized from 16MB up to 1GB (9 bits of entropy)… only 10 bits of entropy are
+  theoretically possible, but the implementations are further limited due to memory layouts」。**主流自己也到不了 20 bit**。
+  指标已改为「≥9 bit 或明确不做」。新建 `docs/KNOWN-LIMITATIONS.md`，每条三段（缺什么/为什么不补/什么条件下重开），
+  并明确写「内核栈 guard page 检测的是越界写、不是返回地址被改写，两者不能互相冒充」。
+  **②栈保护 ADR-314**：栈保护是编译器特性不是内核自己写的 —— Linux `include/linux/stackprotector.h` 只有
+  `get_random_canary()`（64 位 `CANARY_MASK=0xffffffffffffff00`，首字节清零剩 56 bit 熵）与 per-CPU `__stack_chk_guard`，
+  插桩由 GCC/Clang `-fstack-protector-strong` 做；Windows 同理（`/GS` + `__security_cookie`）。
+  Rust 侧实测（1.99.1 稳定版）：`-C stack-protector=strong` → `error: unknown codegen option`；
+  `-Z stack-protector=strong` → `error: the option Z is only accepted on the nightly compiler`。
+  三条路径裁决：改 nightly（破坏同工具链可复现，基线/CI/aurora.py 全要改，且 nightly 是移动靶）**不选**；
+  手写 canary（Rust 无逐函数插桩接口，覆盖不全的栈保护比没有更坏）**不选**；接受无栈保护并记进 KNOWN-LIMITATIONS **选这条**。
+  **③KASLR ADR-315（提议，待裁决）**：核实了 Limine **支持** PIE+KASLR —— `common/protos/limine.c` 有
+  `config_get_value(config, 0, "KASLR")` 与 `set_paging_mode(randomise_hhdm_base)`（按 1GiB 步进、higher half 四分之一范围），
+  `PROTOCOL.md` v8.x 原文「If the executable is a position independent executable, the bootloader is free to relocate it
+  as it sees fit, potentially performing KASLR」。**所以 Limine 那侧是通的，前提是我们的内核得是 PIE。**
+  工作面六项：relocation-model、linker.ld 固定 VA、页表建立、crash 符号化回溯、kdump 捕获内核、limine.conf。
+  其中页表/crash/kdump 三处是真正工作量，各要独立 ADR 与变异。**建议不做**（9 bit 挡不住有本地信息泄露的攻击者，
+  而它要动的是本仓库最不能动的页表与 crash 路径），但裁决权在使用者。
+  **三片都没有让 REQ-203 变成可勾选** —— 它们做的是把「做不到」记清楚并给出重开条件。
 - REQ-203 可行性与边界 ADR-313：把「KASLR、栈保护、W^X、SMEP/SMAP 默认开启」拆成四条分别裁决 ——
   把四条捆在一条里，会让「两条已达成」被另外两条拖成「全未做」。
   **已达成有证据**：W^X（linker.ld 的 PHDRS 三段权限分离 + `t_wx_construction_rejected`）、

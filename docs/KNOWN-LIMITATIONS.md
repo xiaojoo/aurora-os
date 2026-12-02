@@ -1,0 +1,92 @@
+# KNOWN LIMITATIONS
+
+状态：**持续维护**。本文件记录**已知的、被接受的**能力缺口 —— 不是待办清单（那是 `BACKLOG.md`），
+也不是未验证项（那是 `docs/hardware/bringup.md` 与发布清单的 `blocked-external`）。
+
+**纪律**：每一条都要写清「缺什么」「为什么不补」「什么条件下重开」。
+写「暂不支持」而不写原因的条目，等同于没有记录。
+
+## 1. 安全加固
+
+### 1.1 无 KASLR（内核地址空间布局随机化）
+
+- **缺什么**：内核镜像固定链接在 `0xffffffff80000000`（`kernel/linker.ld`），
+  `-C relocation-model=static`（`.cargo/config.toml`），启动期不做基址随机化。
+- **为什么不补**：KASLR 的前置是**内核可重定位**。Linux 的做法是 `CONFIG_RELOCATABLE=y`（**默认开**），
+  代价是镜像大约大 10%、重定位表运行时丢弃。Aurora 走的是 Limine 加载**不可重定位**内核这条路，
+  改它要动镜像布局、Limine 协议假设，以及所有依赖固定 VA 的代码（页表、符号化回溯、crash 记录）。
+  见 `docs/adr/ADR-313-REQ203可行性与边界.md` §2.3。
+- **什么条件下重开**：出现独立 ADR 决定「内核改为可重定位」，且该 ADR 覆盖上面三处影响面。
+- **验收口径**：原指标「熵 ≥ 20 bit」**已被修订**为「≥ 9 bit 或明确不做」——
+  因为 Linux x86_64 自己的 KASLR 虚拟地址随机化只有 **9 bit**（物理地址另算），
+  Kconfig 原文：「only 10 bits of entropy are theoretically possible」。20 bit 从来不是主流能做到的数。
+
+### 1.2 无栈保护（stack canary / `-fstack-protector`）
+
+- **缺什么**：内核函数没有 canary 插桩，栈溢出不会在函数返回时被检测。
+- **为什么不补**：栈保护是**编译器特性**，不是内核自己写的。Linux 的
+  `arch/x86/include/asm/stackprotector.h` 只负责「canary 从哪来、什么时候换」，
+  真正的插桩由 GCC/Clang 的 `-fstack-protector-strong` 完成。
+  Rust 侧实测（2026-12-02，本机 1.99.1 稳定版）：
+  - `-C stack-protector=strong` → `error: unknown codegen option`
+  - `-Z stack-protector=strong` → `error: the option Z is only accepted on the nightly compiler`
+  手写 canary 需要逐函数插桩，Rust 侧做不到，主流也没有人这么走。
+- **什么条件下重开**：Rust 把 `-C stack-protector` 稳定化；或使用者裁决「内核改 nightly 构建」
+  （代价：破坏「同工具链可复现」，`docs/BASELINE.md` 的 `toolchain` 字段与 CI 都要改）。
+- **补偿措施**：内核栈已有 guard page（`stage_cpu_protections()` 的 #DF 栈换页），
+  它检测的是**越界写**，不是**返回地址被改写**——两者不是一回事，不能互相冒充。
+
+### 1.3 已达成、不算缺口的
+
+W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_protections()` 开完读回 CR4 复核，
+`fault-no-smap` 负样本让「没开成不启动」变红）—— 这两项**有证据**，列在这里是为了避免被误当成缺口。
+
+## 2. 启动与更新
+
+### 2.1 验签只检测不拒启
+
+- **缺什么**：`stage_signature_check()` 真调、结果真打，但生产档不因验签失败拒启。
+- **为什么不补**：拒启需要 W5 身份/槽位 + ADR-011 正式方案 + W12 生产钥匙，三者都未到位。
+  开发档的拒启实验只证明机制，不证明生产安全启动。
+- **什么条件下重开**：生产钥匙与 ADR-011 正式方案落地。
+
+## 3. 硬件与平台
+
+### 3.1 真机零条已测
+
+- **缺什么**：`docs/hardware/bringup.md` 的 51 条（H-01…H-51）**全部**是「待测 / 未验证」，
+  目标机型表仍是「待填」。所有结论都来自 QEMU（q35 / ich9-ahci / OVMF，TCG）。
+- **为什么不补**：没有目标机型就没有 M7 的通过。这不是代码能解决的。
+- **什么条件下重开**：使用者提供机型表，逐条填真机读数。
+- **门禁**：`check-hardware-bringup`（ADR-312）会拦住任何「待测被写成已测」的改动。
+
+### 3.2 多段 MCFG 不解析
+
+- **缺什么**：只认第一条 MCFG 记录；`len` 不是 `44+16k` 的表直接 `BadMcfgLength`。
+- **为什么这样选**：真机若有多个 PCI host bridge（每段一条记录），会被**拒绝**而不是静默只用第一段 ——
+  拒绝比猜好。但那意味着这类机器起不来。见 ADR-310 §6。
+- **什么条件下重开**：M5 的 PCI 枚举扩展到多段。
+
+## 4. 文件系统与网络
+
+### 4.1 AuroraFS 只读
+
+- **缺什么**：`/aurora` 是只读产品挂载；可写路径、页缓存、并发挂载、自动 scrub、快照持久化/快照树、
+  坏块重映射、后台线程均未实现。
+- **为什么不补**：写入路径需要 S3 的页缓存写回水位与 S6 的断电注入证据，两者都未到位。
+- **什么条件下重开**：断电注入仪器落地后。
+
+### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
+
+- **缺什么**：内核 TCP 仍是**单段重传 + 固定 200 ms RTO**；
+  `crates/host-tcp` 里的 `cc.rs`(NewReno) / `sack.rs` / `cookie.rs` / `rto.rs` / `reasm.rs`
+  是**纯函数、已测（132 个宿主测试）、未接线**（`lib.rs` 自己标着）。
+  只有 `isn` 接了（`kernel/src/network/isn_source.rs`）。
+- **为什么不补**：接线要改 `socket.rs` 的重传状态机与发送窗口，属于 ADR-266 之后的独立切片。
+- **什么条件下重开**：packetdrill 测试床可用（否则接线了也没法验）。
+
+## 5. 维护约定
+
+- 本文件**不**列外部条件阻塞项（那些在 `docs/release/RELEASE-CHECKLIST.md` 的 `blocked-external`）。
+- 本文件**不**列未验证项（那些在 `bringup.md` 与发布清单）。
+- 新增条目必须写「缺什么 / 为什么不补 / 什么条件下重开」三段，缺一段就不算记录。
