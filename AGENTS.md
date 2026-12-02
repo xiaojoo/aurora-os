@@ -24,7 +24,7 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 `build` / `image` / `run` / `test` / `bench` / `check` / `ktests` / `release`。
 不要凭印象编命令或参数；不确定就跑 `--help`。
 
-- `check`：**25 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
+- `check`：**26 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
   fat32-ports、net-pattern、sha-primitives、sig-anchor、pkg-manifest、sbom、matrix-wiring、verdict、**syscall-abi-arms**、
   **capacity-baseline**、**ktest-anchors**、**doc-numbers**、**aurorafs-format**、**perf-compare**、**sbom-formats**、nofloat）。
   `check-syscall-abi-arms` 是 2026-11-21 加的，**三条判据**：①用户态 `syscall_abi(SYS_X)` 的每个名字，内核分派表里必须有同名臂；
@@ -128,6 +128,13 @@ S7d 另加两个终态探测档（默认关闭、互斥）：`acpi-reset-probe` 
 **单总线机上这个错误与正确值完全相同**。修后 `bus=0..255`、`span=256 MiB`，ktests 97/97。
 变异 M2（`end` 按 u16 读）**仍绿 —— 这是正确结论**：`Reserved` 必须为 0，故 `u16::from_le_bytes([end, 0]) ≡ end`；
 而 `start` 按 u16 会把 `end` 并进高字节（M5：ktests 49/99）。多段 MCFG 本片不解析（多主桥机器会被 `BadMcfgLength` 拒绝），真机 ECAM 未验证。
+**2026-12-02 S9 收口（ADR-311）**：发布清单改成机器可对账 —— 每条 `- [ ] REQ-<区块><两位> <结论>` + 紧邻一行 `evidence:`；
+第 26 道门禁 `check-release-evidence` 判四件事：每条有且只有一行 evidence、`[x]` 不得是 `blocked-external`、
+`[x]` 的每个路径必须存在且非空、`[ ]` 的 evidence 也不许指向不存在的文件。外部条件未到位的 12 条写成
+`evidence: blocked-external: <原因>`。**这一页当前零勾选，且这是正确状态**（v1.0 尚未达成）。
+三条变异实测变红且指名道姓。**它不判断证据内容是否支持结论**——那需要人，跨过去就是自欺。
+`check` 25→26。S9 不能写成「全部完成」：审计、三云 72h、200 次整链、10 万次断电、1000 次更新中断、
+packetdrill、生产钥匙与签名发行物全部 blocked-external；真机 M7 与生产拒启仍未验证。
 
 仍然开着的四个里程碑缺口（2026-11-26 复核）：
 1. **capability 的产品语义**——产品路径已接通，`dup` 共享游标，块设备失败统一 `-7=EIO`。

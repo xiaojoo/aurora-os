@@ -26621,6 +26621,23 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- S9 收口 ADR-311：发布清单改成机器可对账（第 26 道门禁 `check-release-evidence`）。
+  原清单是 24 条 `- [ ]` 加六处「证据栏：待填」，两个问题都不是笔误：①「没做」与「做了但没记」在文件里长得一模一样；
+  ②「证据」可以是任何字符串，写一个不存在的路径文件照样好看。S9 出口是「发布清单全绿」，在清单本身不可核对时那句话没有机器含义。
+  改法：每条 `- [ ] REQ-<区块><两位> <结论>` + 紧邻一行 `  evidence: ...`；门禁四条判据 ——
+  每条有且只有一行 evidence、`[x]` 不得是 blocked-external、`[x]` 的每个路径必须存在且非空、`[ ]` 的 evidence 也不许指向不存在的文件。
+  外部条件未到位的 12 条写成 `evidence: blocked-external: <原因>`（原因必填）。**这一页当前零勾选，且这是正确状态**：
+  v1.0 尚未达成；门禁在「零勾选」时通过，恰恰证明「未发布」是可判定状态而不是没人管。
+  三条变异全部实测变红且**指名道姓**：M1 把 blocked 的 `REQ-301` 改成 `[x]` ⇒「标了 blocked-external 却打了勾」；
+  M2 `REQ-303` 的 evidence 改成不存在路径 ⇒「指向不存在的路径 docs/testing/baselines/NOT-THERE.txt（第 41 行）」；
+  M3 删掉 `REQ-102` 的 evidence 行 ⇒「（第 16 行）缺 evidence: 行」。
+  **它不检查什么**：不判断证据内容是否支持结论 —— `REQ-201` 指向 `build/s7h-matrix.log`，门禁只确认文件存在且非空，
+  不会去读那份日志确认里面真有 BusyBox/HTTP/C hello 的通过记录。把「文件在」当成「结论成立」是这道门禁**故意不跨**的那一步。
+  门禁数 25→26（`check-doc-numbers` 的 BASELINE 标记与快照同步更新，tests=437 fuzz=6 checks=26），`check 26/26`。
+  **S9 不能写成「全部完成」**：第三方审计（REQ-502/503）、三云 72 小时（REQ-301）、200 次整链（REQ-302）、
+  10 万次断电（REQ-402）、1000 次更新中断（REQ-403）、packetdrill/丢包/SYN（REQ-304/305/501）、
+  生产钥匙与签名发行物（REQ-104/204/602）全部 blocked-external；真机 M7 的 H-01…H-51 与生产拒启仍未验证。
+  能写的是：**S9 里所有不依赖外部条件的那一半已收口，剩下的一半被门禁明确标成 blocked-external，而不是被含糊过去。**整链 `build/s9b-matrix.log` **120/120 全部符合、零偏差**（本片不动内核与判定表行，验的是新门禁没碰坏既有判据）；中途 1:19 被打断的 `build/s9-matrix.log` **作废不用**。`check 26/26`，门禁数 25→26 时 `check-doc-numbers` 当场报红（门禁自己把自己算进去了），同步 BASELINE 标记与快照（tests=437 fuzz=6 checks=26）后复绿。
 - S7h ADR-310 修 MCFG 总线区间（**已实测**）：`parse_mcfg` 从落地起返回 `(base, bus, bus)` —— `end_bus` 从来没被读过，
   本机 QEMU 声明 `StartBus=0`/`EndBus=255`，内核只映射了 **1 条总线**的 ECAM 窗口（1 MiB）；
   日志 `bus=0..0` 看起来完全正常，因为**单总线机上这个错误与正确值完全相同**。

@@ -4,7 +4,7 @@
 
 - 宿主测试：<!-- aurora:metric host_tests -->437<!-- /aurora:metric -->
 - fuzz 目标：<!-- aurora:metric fuzz_targets -->6<!-- /aurora:metric -->
-- 静态门禁：<!-- aurora:metric checks -->25<!-- /aurora:metric -->
+- 静态门禁：<!-- aurora:metric checks -->26<!-- /aurora:metric -->
 
 ## 口径
 

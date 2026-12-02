@@ -7921,6 +7921,79 @@ def do_release(timeout: int) -> int:
     return 0 if ok else 1
 
 
+def check_release_evidence() -> list[str]:
+    """第 26 道门禁（ADR-311）：发布清单的每一条都必须有可核对的证据行。
+
+    它**不**判断证据内容是否支持结论——那要人。它只判断四件机器可查的事：
+
+    1. 每条是 `- [ ]` 或 `- [x]`，编号唯一且形如 `REQ-<区块><两位>`；
+    2. 每条**有且只有一行** `evidence:`（写在条目下面两格缩进）；
+    3. `[x]` 的 evidence 不得是 `blocked-external`，且每个路径**存在且非空**；
+    4. `[ ]` 的 evidence 也不许指向不存在的文件（写错路径就是假证据）。
+
+    为什么要有这一道：清单原来是一堆 `[ ]` 加一句「证据栏：待填」，
+    于是「没做」与「做了但没记」在文件里长得一模一样。第 3/4 条把
+    「指向空气的证据」变成红格，第 2 条把「忘了写证据」变成红格。
+    """
+    path = ROOT / "docs" / "release" / "RELEASE-CHECKLIST.md"
+    if not path.is_file():
+        return ["缺 docs/release/RELEASE-CHECKLIST.md（发布清单不在位，整道门禁会空转）"]
+    lines = path.read_text(encoding="utf-8").splitlines()
+    bad: list[str] = []
+    item_re = re.compile(r"^- \[( |x)\] (REQ-\d{3})\s+(.*)$")
+    items: dict[str, tuple[bool, int]] = {}
+    # 每条收集到的 evidence 行：编号 -> (行号, 文本)
+    evidence: dict[str, list[tuple[int, str]]] = {}
+    current: str | None = None
+    for i, ln in enumerate(lines, 1):
+        m = item_re.match(ln)
+        if m:
+            checked, req = m.group(1) == "x", m.group(2)
+            if req in items:
+                bad.append(f"RELEASE-CHECKLIST.md:{i} 编号 {req} 重复（首次在 {items[req][1]} 行）")
+            items[req] = (checked, i)
+            evidence.setdefault(req, [])
+            current = req
+            continue
+        stripped = ln.strip()
+        if current and stripped.startswith("evidence:"):
+            evidence[current].append((i, stripped[len("evidence:"):].strip()))
+            continue
+        # 新标题或别的列表项都结束当前条目
+        if ln.startswith("## ") or (ln.startswith("- ") and not m):
+            current = None
+    if not items:
+        return ["RELEASE-CHECKLIST.md 里一条 `- [ ] REQ-xxx` 都没解析出来（格式变了？整道门禁会空转）"]
+    for req, (checked, line_no) in sorted(items.items()):
+        rows = evidence.get(req, [])
+        if not rows:
+            bad.append(f"{req}（第 {line_no} 行）缺 `evidence:` 行")
+            continue
+        if len(rows) > 1:
+            bad.append(f"{req}（第 {line_no} 行）有 {len(rows)} 行 `evidence:`，只许一行")
+            continue
+        ev_line, text = rows[0]
+        if not text:
+            bad.append(f"{req} 的 `evidence:` 是空的（要么写路径，要么写 `blocked-external: 原因`）")
+            continue
+        blocked = text.startswith("blocked-external:")
+        if blocked:
+            if not text[len("blocked-external:"):].strip():
+                bad.append(f"{req} 标了 `blocked-external` 但没写原因")
+            if checked:
+                bad.append(f"{req} 标了 `blocked-external` 却打了勾——外部条件未满足时不许勾选")
+            continue
+        for raw in text.split(","):
+            rel = raw.strip()
+            if not rel:
+                continue
+            target = ROOT / rel
+            if not target.exists():
+                bad.append(f"{req} 的 evidence 指向不存在的路径 `{rel}`（第 {ev_line} 行）")
+            elif target.is_file() and target.stat().st_size == 0:
+                bad.append(f"{req} 的 evidence `{rel}` 是空文件")
+    return bad
+
 def check_verdict_contract() -> list[str]:
     """判定契约的两端必须一致：kernel/src/exit.rs 的端口与退出码，和这里的常量。
 
@@ -8972,6 +9045,7 @@ def do_check(elf: Path | None) -> int:
         "check-perf-compare": lambda: check_perf_compare(),
         "check-sbom-formats": lambda: check_sbom_formats(),
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
+        "check-release-evidence": lambda: check_release_evidence(),
     }
     rc = 0
     for name, fn in gates.items():
