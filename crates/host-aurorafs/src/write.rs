@@ -252,6 +252,8 @@ where
     let mut inode_lba = 0u64;
     let mut payload_sectors = 0u32;
     let mut manifest_lba = 0u64;
+    // 整次写入的世代标记：在 `WriteData` 里固定，`PublishRoot` 用它做 `root_generation`。
+    let mut pinned_generation = 0u64;
     let mut manifest_payload = [0u8; SLOT_BYTES];
     // 条目数：新建 +1，覆盖不变。第一版没有这个变量，manifest 的 entry_count 永远是 0。
     let entry_count = match lookup(req.path) {
@@ -271,7 +273,29 @@ where
                 let mut padded = [0u8; MAX_OBJECT_BYTES];
                 padded[..req.data.len()].copy_from_slice(req.data);
                 let padded_len = (payload_sectors as usize) * SLOT_BYTES;
-                let slot = encode_header(generation, req.data.len() as u32, &padded[..padded_len])
+                // **数据头必须用 `root_generation`，不是 `superblock.generation`**（ADR-331）。
+                //
+                // `open` 的校验是 `header.generation != root_generation ⇒ Aurora`，
+                // 而这两个字段在 superblock 里是**不同的**：
+                //   `generation`      每次写入 +1（事务版本）
+                //   `root_generation` = 分配器记录世代（与 manifest 数据头同源）
+                //
+                // 第一版用了 `generation`，于是写成功、读失败，报 `err=Aurora`，
+                // 而且卡在 `open` 的第三处（日志之外）—— 找了很多轮。
+                // **数据头用「分配完数据块那一刻」的世代，并把它固定成整次写入的根世代**（ADR-333）。
+                //
+                // 为什么不能各取各的：`WriteData` 时只分配了 1 块（gen=9），
+                // 而 `PublishRoot` 时已经分配了 4 块（gen=12）。
+                // 两个值不一致 ⇒ `open` 报 `世代/大小不符 hdr_gen=9 root_gen=12`。
+                //
+                // 固定成数据头那个世代：数据头是**第一个**写下去的东西，后面所有分配
+                // 都发生在它之后，用它做整次写入的世代标记是自洽的。
+                let data_generation = allocator
+                    .record_for_publish()
+                    .map(|r| r.generation)
+                    .unwrap_or(alloc_record.generation);
+                pinned_generation = data_generation;
+                let slot = encode_header(data_generation, req.data.len() as u32, &padded[..padded_len])
                     .map_err(|_| ExecError::StepMismatch(idx))?;
                 store.write_data(data_lba, &slot).map_err(ExecError::Store)?;
                 // 载荷写在头之后的一个扇区起（与内核 aurorafs.rs 的布局一致）
@@ -378,7 +402,12 @@ where
                 // `transaction_target` 要求 `record.slot == current.root.slot 的对面`，
                 // 而 `record()` 给的是 `self.active`（上一次分配写完的槽）。
                 // QEMU 里因此报「记录槽未换边」。
-                let record = allocator.record_for_publish().unwrap_or(alloc_record);
+                let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+                // **根世代必须等于数据头的世代**，否则 `open` 的 `header.generation != root_generation` 会拒。
+                // 数据头在 `WriteData` 里固定成 `pinned_generation`，这里跟上它。
+                if pinned_generation != 0 {
+                    record.generation = pinned_generation;
+                }
                 let next = crate::Superblock { root_generation: record.generation, ..next };
                 // **`publish_data_object_transaction` 而不是 `publish_transaction`**：
                 // 后者要求 `next.root_lba` 是**已存在**的根；而这里新根是一份**刚写的数据对象**
@@ -639,7 +668,11 @@ mod exec_tests {
         let hdr = decode_header(&hdr_slot).expect("数据头可解码");
         assert_eq!(hdr.payload_bytes as usize, payload.len());
         assert_eq!(hdr.payload_crc32c, crc32c(payload));
-        assert_eq!(hdr.generation, 9);
+        // **数据头的 generation 是 `root_generation`，不是传入的事务 `generation`**（ADR-331）。
+        // `open` 的校验就是 `header.generation != root_generation ⇒ Aurora`，两者必须同源。
+        // 这里传的 `record_with(5)` 的 generation 是 1（`SeqAlloc` 没实现 `record_for_publish`），
+        // 所以数据头应当是 1 而不是 9。
+        assert_eq!(hdr.generation, 1, "数据头世代必须与 root_generation 同源");
         let inode_slot = disk.slots.borrow()[out.inode_lba as usize % 16];
         let inode = decode_inode(&inode_slot).expect("inode 可解码");
         assert_eq!(inode.data_lba, out.data_lba);

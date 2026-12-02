@@ -365,10 +365,17 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
     };
     let Some((inode_lba, inode)) = namespace
         .lookup_at(path.as_bytes())
-        .map_err(map_namespace)? else {
+        .map_err(|e| { crate::log_info!("aurorafs-open: lookup 失败 path={} err={:?}", path, e); map_namespace(e) })? else {
+        crate::log_info!("aurorafs-open: 条目不存在 path={}", path);
         return Err(super::vfs_ro::VfsError::NotFound);
     };
-    let stat = AuroraEntry::from_inode(inode, inode_lba)?;
+    let stat = match AuroraEntry::from_inode(inode, inode_lba) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::log_info!("aurorafs-open: from_inode 失败 path={} err={:?}", path, e);
+            return Err(e);
+        }
+    };
     if stat.is_dir {
         return Ok(AuroraOpened::Dir {
             state: AuroraDirState { port, root_lba, generation, inode_lba, skipped: 0, exhausted: false, revision: 0 },
@@ -378,9 +385,18 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
     let mut bytes = [0u8; host_aurorafs::SLOT_BYTES];
     store.read_data(inode.data_lba, &mut bytes)
         .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
-    let header = host_aurorafs::data::decode_header(&bytes)
-        .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
+    let header = match host_aurorafs::data::decode_header(&bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            crate::log_info!("aurorafs-open: 数据头解码失败 path={} lba={} err={:?}", path, inode.data_lba, e);
+            return Err(super::vfs_ro::VfsError::Aurora);
+        }
+    };
     if header.generation != generation || header.payload_bytes != stat.size {
+        crate::log_info!(
+            "aurorafs-open: 世代/大小不符 path={} hdr_gen={} root_gen={} hdr_bytes={} stat_size={}",
+            path, header.generation, generation, header.payload_bytes, stat.size
+        );
         return Err(super::vfs_ro::VfsError::Aurora);
     }
     Ok(AuroraOpened::File {

@@ -26643,6 +26643,20 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- **`/aurora` 真正可写（ADR-333 收口）**：`aurorafs-prodwrite: 挂载可写=true 产品写=true 写后可读=true`，
+  `判定=PASS qemu_rc=33`，**`ktests 181 / 181` 全过**。产品路径的写跑通了。
+  根因是**数据头与根世代的来源不同**：`WriteData` 时只分配了 1 块（gen=9），而 `PublishRoot` 时已分配 4 块（gen=12），
+  `open` 的 `header.generation != root_generation` 拒掉。修法：在 `WriteData` 里把世代钉成 `pinned_generation`，
+  `PublishRoot` 用它做 `root_generation` —— 数据头是第一个写下去的东西，用它做整次写入的标记是自洽的。
+  **撤回 ADR-331 的错误结论**（ADR-332）：它说「AHCI 口 2 持续设备错误」，依据 `tfd=0x0050`；
+  实际驱动里 `tfd` 低字节是 status、高字节才是 error，`0x50 & 0x01 == 0` 没有 ERR 位，`0x50` 是 `DRDY|DSC` 正常就绪。
+  **教训：判断寄存器位含义之前先读驱动的位定义，不要凭印象。**
+  **插桩密度的三段对比**：ADR-330 在三处关键点插桩→全没打、误判成「代码没执行」；
+  ADR-331 加 AHCI 观察→误读位含义得错结论；ADR-333 在 `open` 里**每一处 `?` 都插**→一次定位到 `hdr_gen=9 root_gen=12`。
+  **插桩不够密时「没打日志」会被误读成「没执行」；够密之后日志直接说出答案。**
+  `cargo test -p host-aurorafs` **144 passed**；`check 28/28`。
+  未做：**用户态 `write` 连续落盘**（当前是「打开即写」，数据是内核固定探针串，不是调用方给的；
+  且只支持新建，覆盖会撞 `AlreadyExists`）、页缓存/并发挂载/多级目录/truncate/rename/unlink、B 树删除、真实断电注入、真机。
 - 产品写路径诊断**未收敛** ADR-330（记录，不结案）。ADR-329 把 `/aurora` 改成 `writable: true` 之后，
   产品路径 `open_node_product(OPEN_WRITE)` 失败：`fs-open: aurora 打开失败 sub=/PRODWR.TXT err=Aurora`（打了两次）。
   **已确认**：①`write_file` 成功（`fs-open: aurora 写失败` 一次都没打）；②`open` 返回 `Aurora`；

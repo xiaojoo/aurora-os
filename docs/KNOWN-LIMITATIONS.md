@@ -81,21 +81,18 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 `/aurora` 挂载表说可写，但产品路径写不通
+### 4.1 `/aurora` 能写，但只有「打开即写」
 
-- **缺什么**：ADR-329 把 `/aurora` 改成 `writable: true`，写入能力本身已验证
-  （内核级 `t_aurorafs_write_product`：`data_lba=23 used=33→37 写入=true 可读=true`）。
-  但产品路径 `open_node_product(OPEN_WRITE)` 失败：`fs-open: aurora 打开失败 err=Aurora`。
-- **为什么不补**：ADR-330 记录了完整诊断，**未收敛**。已确认 `write_file` 成功、`open` 返回 `Aurora`，
-  但 `open` 里加的三处日志运行时一次都没打（字符串确实编进了 ELF），
-  说明失败点不在那三处。**需要逐行插桩**，不是在三处关键点插桩。
-- **什么条件下重开**：`t_aurorafs_product_write` 三条判据全真。
-- **当前状态的诚实描述**：挂载表说可写、实际写不通 —— 比 `writable: false` **更危险**，
-  因为「看起来可用」。保留它是因为那条红测试会一直提醒；若要发布，必须先改回 `false`。
-- **另一条待修**：该 ktest 第一版依赖别的用例先写过盘（`.ktests` 顺序由链接器决定），
-  违反 AGENTS.md「用例必须自足」。已补注释，真正修复未做。
-- **仍未做**：用户态 `write` 连续落盘、页缓存、并发挂载、多级目录、truncate/rename/unlink、
-  B 树删除、真实断电注入、真机。
+- **现状**：ADR-333 之后，`/aurora` 产品路径能写且写后可读
+  （`挂载可写=true 产品写=true 写后可读=true`，`ktests 181/181`，`判定=PASS`）。
+- **缺什么**：当前只支持「打开即写」—— 数据内容是**内核固定的探针串**，不是调用方给的。
+  用户态 `write` 系统调用连续落盘需要**文件游标与增量写**，尚未实现。
+  另外只支持**新建**文件（`expect_inode: 0`），覆盖已有文件会撞 `AlreadyExists`。
+- **为什么不补**：增量写要改 `AuroraCursor` 的写侧（现在是只读游标 + `PayloadVerifier`），
+  并保证「部分写失败时盘上不留半成品」—— 那是新的 COW 语义，需要独立 ADR。
+- **什么条件下重开**：`write` 系统调用能把用户数据写进 AuroraFS 且读回一致。
+- **仍未做**：页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除、
+  真实断电注入、真机。
 
 ### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
 
