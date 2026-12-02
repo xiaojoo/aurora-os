@@ -96,6 +96,10 @@ pub enum Step {
     AllocNode,
     /// 写 B 树节点
     WriteNode,
+    /// 分配新的根清单块（ADR-327：manifest 也要 COW）
+    AllocManifest,
+    /// 写新根清单（AURORAD 数据头 + AURORAN 清单两扇区）
+    WriteManifest,
     /// flush（**发布前必须有**）
     FlushBeforePublish,
     /// 发布新 root（唯一的原子点）
@@ -105,13 +109,17 @@ pub enum Step {
 }
 
 /// 写一次对象的固定步骤序列。**顺序即协议**，测试逐项比对。
-pub const WRITE_STEPS: [Step; 9] = [
+pub const WRITE_STEPS: [Step; 11] = [
     Step::AllocData,
     Step::WriteData,
     Step::AllocInode,
     Step::WriteInode,
     Step::AllocNode,
     Step::WriteNode,
+    // **manifest 必须与 superblock 同代发布**（ADR-327）。
+    // 少了这两步，写入成功但重启后查不回 —— 因为 `Namespace::mount` 从旧 manifest 拿旧树根。
+    Step::AllocManifest,
+    Step::WriteManifest,
     Step::FlushBeforePublish,
     Step::PublishRoot,
     Step::FlushAfterPublish,
@@ -191,6 +199,10 @@ pub enum ExecError<E> {
     BTreeOpen,
     /// B 树插入失败，带上分类（格式/存储/分配）——     /// 不带分类的错误码让排查变成猜，这是第二次吃亏。
     BTreeInsert(&'static str),
+    /// 分配 manifest 块失败
+    AllocManifest,
+    /// 写 manifest 失败（编码或落盘）
+    ManifestWrite,
     /// 发布失败。**不并进 `NoSpace`** —— 发布失败的原因有很多（generation 没前进、
     /// 槽不匹配、记录不一致），全报成「没空间」会让排查从「看一眼」变成「猜半天」。
     Publish,
@@ -217,7 +229,7 @@ pub fn execute<S, A>(
     root: &mut u64,
     txn: &mut crate::TransactionSelection,
     req: &WriteRequest<'_>,
-    lookup: impl FnMut(&[u8]) -> Option<InodeRecord>,
+    mut lookup: impl FnMut(&[u8]) -> Option<InodeRecord>,
     generation: u64,
     // 本次写入之后分配器的状态（由调用方从 `CowAllocator` 取出）。
     //
@@ -231,12 +243,19 @@ where
     A: NodeAllocator,
 {
     // 前置校验（ADR-321 的五条判据，不碰盘）
-    check_request(req, lookup).map_err(ExecError::Check)?;
+    check_request(req, &mut lookup).map_err(ExecError::Check)?;
 
     let mut steps_done = 0usize;
     let mut data_lba = 0u64;
     let mut inode_lba = 0u64;
     let mut payload_sectors = 0u32;
+    let mut manifest_lba = 0u64;
+    let mut manifest_payload = [0u8; SLOT_BYTES];
+    // 条目数：新建 +1，覆盖不变。第一版没有这个变量，manifest 的 entry_count 永远是 0。
+    let entry_count = match lookup(req.path) {
+        Some(_) => 0u64, // 覆盖：条目数不变，由调用方从旧 manifest 继承（见下）
+        None => 1u64,    // 新建：+1
+    };
 
     for (idx, step) in WRITE_STEPS.iter().enumerate() {
         match step {
@@ -302,6 +321,27 @@ where
                 }))?;
                 *root = bt.root();
             }
+            Step::AllocManifest => {
+                // **manifest 也要 COW**：新清单写到新块，旧清单原样留着。
+                // 这样 superblock 一换，读者看到的是「旧 manifest + 旧树」或
+                // 「新 manifest + 新树」，不会看到「新 manifest + 旧树」这种半成品。
+                manifest_lba = allocator.allocate().map_err(|_| ExecError::AllocManifest)?;
+            }
+            Step::WriteManifest => {
+                // **这一步只编码，不落盘。** 落盘交给 `PublishRoot` 的
+                // `publish_data_object_transaction` —— 它会先 `stage_data_object`
+                // （校验数据头与本代匹配）再提交事务。
+                //
+                // 第一版在这里直接写了头与清单，然后又在 `PublishRoot` 里走
+                // `publish_data_object_transaction` —— 等于写了两遍，且第一次写的数据头
+                // 用的 generation 与发布时不一致，发布被拒。
+                let manifest = crate::namespace::RootManifest {
+                    btree_root_lba: *root,
+                    entry_count: entry_count,
+                };
+                manifest_payload = crate::namespace::encode_manifest(&manifest)
+                    .map_err(|_| ExecError::ManifestWrite)?;
+            }
             Step::FlushBeforePublish | Step::FlushAfterPublish => {
                 store.flush().map_err(ExecError::Store)?;
             }
@@ -317,7 +357,10 @@ where
                 let next = crate::Superblock {
                     feature_flags: txn.root.superblock.feature_flags,
                     generation: txn.root.superblock.generation + 1,
-                    root_lba: *root,
+                    // **superblock 指向新 manifest，不是 B 树根**（ADR-327）。
+                    // `Namespace::mount` 把 `root_lba` 当 `AURORAD` 数据头；
+                    // 传 B 树根进去会报 `Data(Magic)` —— ADR-326 §2.3 那个坑。
+                    root_lba: manifest_lba,
                     root_generation: alloc_record.generation,
                     snapshot_id: txn.root.superblock.snapshot_id,
                     snapshot_parent: txn.root.superblock.snapshot_parent,
@@ -331,8 +374,24 @@ where
                 // 用它；没实现（如测试用的顺序分配器）才退回调用方那份。
                 let record = allocator.record().unwrap_or(alloc_record);
                 let next = crate::Superblock { root_generation: record.generation, ..next };
-                let next_txn = crate::publish_transaction(store, txn, &next, &record)
-                    .map_err(|_| ExecError::Publish)?;
+                // **`publish_data_object_transaction` 而不是 `publish_transaction`**：
+                // 后者要求 `next.root_lba` 是**已存在**的根；而这里新根是一份**刚写的数据对象**
+                // （`manifest_lba` 上有 `AURORAD` 头 + `AURORAN` 清单）。
+                // 前者会先 `stage_data_object` 校验「数据头与本代匹配」，再提交事务 ——
+                // 那正是「manifest 与 superblock 同代」的机器保证。
+                //
+                // 第一版用了 `publish_transaction`，QEMU 里报「发布失败（publish_transaction 拒绝）」，
+                // 因为 `transaction_target` 查 `next.root_lba == data_lba` 时对不上。
+                let next_txn = crate::publish_data_object_transaction(
+                    store,
+                    txn,
+                    manifest_lba,
+                    SLOT_BYTES as u32,
+                    &manifest_payload,
+                    &next,
+                    &record,
+                )
+                .map_err(|_| ExecError::Publish)?;
                 *txn = next_txn;
             }
         }
@@ -521,8 +580,10 @@ mod exec_tests {
         //   4. `FlushAfterPublish`（本表，第二道保险）
         //
         // 4 不是冗余：每一道挡的是不同的失败（数据没落盘 / 记录没落盘 / root 没落盘）。
-        assert_eq!(*disk.flushes.borrow(), 4, "必须 flush 四次");
-        // 写序列：数据头 → 载荷 → inode → B 树空根 → **COW 复制的叶节点**
+        // 5 次：`FlushBeforePublish` + `stage_data_object` 一次 + `publish_transaction` 一次
+        //       + `publish_root` 一次 + `FlushAfterPublish` —— 每一道挡不同的失败。
+        assert_eq!(*disk.flushes.borrow(), 5, "必须 flush 五次");
+        // 写序列：数据头 → 载荷 → inode → B 树空根 → **COW 复制的叶节点** → manifest 头 → manifest 清单
         //
         // 从 3 变到 5，每一步都有意义：
         //   4 = `BTree::new` 分配并写了一个空叶根；
@@ -531,7 +592,9 @@ mod exec_tests {
         // **第 5 次写就是 COW 的直接证据**：插入没有原地改旧叶节点，而是新开了一块。
         // 旧根仍然指向旧叶，读者看到的还是旧内容 —— 这正是「失败时不用回滚」的来路。
         let n = *disk.n_writes.borrow();
-        assert_eq!(n, 5, "应当写五次：数据头、载荷、inode、B 树空根、COW 复制的叶节点");
+        // 7 次：前 5 次是 ADR-323 的链路，第 6/7 次是 ADR-327 的 manifest（数据头 + 清单）。
+        // **manifest 也要 COW**：写新块，旧清单原样留着，superblock 一换就整代切换。
+        assert_eq!(n, 7, "应当写七次：数据头、载荷、inode、B 树空根、COW 叶节点、manifest 头、manifest 清单");
     }
 
     #[test]
@@ -661,15 +724,27 @@ mod exec_tests {
 
         // 「重启」：完全从盘上重新选槽，不碰内存里的 txn/root
         let reread = crate::read_latest(&disk).expect("重启后能读到 superblock");
-        assert_eq!(reread.superblock.root_lba, root,
-            "重启后的 root_lba 必须等于写进去的那个根");
+        // **`root_lba` 是 manifest 的 LBA，不是 B 树根**（ADR-327）。
+        // 重启后 `Namespace::mount` 拿它当 `AURORAD` 数据头，再往下读清单与树。
+        assert_ne!(reread.superblock.root_lba, 0, "重启后 root_lba 必须非 0（指向新 manifest）");
+        assert_ne!(reread.superblock.root_lba, root, "manifest 的 LBA 不该等于 B 树根");
         assert!(reread.superblock.generation > 0, "generation 必须前进");
 
-        // 用重启后的根查条目
-        let reader = BTreeReader::open(&disk, reread.superblock.root_lba);
-        let key = path_hash(b"/a/x").expect("路径合法");
-        assert_eq!(reader.lookup(key).expect("查询成功"), Some(out.inode_lba),
-            "重启后必须仍能查回刚写的条目");
+        // 用**真实的重启路径**查条目：`Namespace::mount` 会依次读
+        //   root_lba（AURORAD 数据头）→ root_lba+1（AURORAN 清单）→ manifest.btree_root_lba（树）
+        // 这正是内核 `write_file` 与只读挂载走的那条路。用 `BTreeReader` 直连树根会绕过 manifest，
+        // 测不出「manifest 有没有发布」—— 第一版就是这么写的，改完之后才真的验到点上。
+        let ns = crate::namespace::Namespace::mount(
+            &disk,
+            reread.superblock.root_lba,
+            reread.superblock.root_generation,
+        )
+        .expect("重启后能用 manifest 挂载命名空间");
+        let (lba, _inode) = ns
+            .lookup_at(b"/a/x")
+            .expect("查询成功")
+            .expect("重启后必须查得到刚写的条目");
+        assert_eq!(lba, out.inode_lba, "查回的 inode LBA 必须是写进去的那个");
     }
 
     #[test]

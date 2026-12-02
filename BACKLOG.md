@@ -26643,6 +26643,19 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- manifest 与 superblock 同代发布 ADR-327（写路径第五片）：`WRITE_STEPS` **9→11 步**（加 `AllocManifest`/`WriteManifest`），
+  manifest 也 COW（写新块、旧清单原样留着），superblock 的 `root_lba` 改为指向**新 manifest**（不是 B 树根），
+  发布改用 `publish_data_object_transaction`（它会先 `stage_data_object` 校验数据头与本代匹配）。
+  **宿主测试 143 条全过**，含关键一条：`publish_makes_the_write_visible_after_a_restart` 改走**真实重启路径**
+  （`Namespace::mount` → 读数据头 → 读清单 → 读树），而不是直连 `BTreeReader` ——
+  第一版直连树根**绕过了 manifest**，测不出它有没有发布，改完才真的验到点上。
+  **QEMU 里仍失败**，但诊断精确了：`发布失败 txn.root.slot=B txn.allocator.slot=B rec.slot=B rec.gen=8 alloc.gen=8 root_gen=8`。
+  `transaction_target` 要求 `record.generation > current.allocator.generation`，两者都是 8 —— **世代没前进**。
+  `CowAllocator::record()` 返回 `state(self.active)`，`restore_record` 把 gen=8 写进 `state(B)` 且 `active=B`；
+  若分配真的发生，`record()` 应给出 gen≥9。**它给了 8 ⇒ 本次写入的所有 allocate 都没推进世代，未验证原因。**
+  未做：查清世代为何停在 8、`/aurora` 仍 `writable:false`、页缓存/并发挂载/多级目录/truncate/rename/unlink、B 树删除。
+  **方法论**：宿主测试全过不代表产品路径能跑 —— 两者差别是**盘上状态的真实形状**（镜像里的槽位/世代/位图），
+  宿主用的是 `MemDisk` 的合成状态。这类差别只有真跑才暴露。
 - **ADR-326 续：写入链路跑通了。** 上一轮卡在 `manifest 解码失败 Magic lba=4`，本轮查清了「根有四种含义」：
   `superblock.root_lba`（=4，`AURORAD` 数据头）→ `root_lba+1`（=5，`AURORAN` 清单）→ `manifest.btree_root_lba`（=66，B 树根）。
   权威依据是 `tools/aurorafs_image_verify.py:91-92`。这个坑**咬了四次**，每次报不同的错：

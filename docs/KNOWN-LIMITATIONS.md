@@ -81,18 +81,21 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 AuroraFS 写入跑通了，但重启后不可见（manifest 未更新）
+### 4.1 AuroraFS 写入：宿主全过，QEMU 差世代推进
 
-- **缺什么**：ADR-326 之后写入链路**完整跑通** —— QEMU 实测 `data_lba=19 inode_lba=20 used=29→32 世代=8→9 写入=true`。
-  但 `可读=false`：**manifest 的 `btree_root_lba` 与 `entry_count` 没更新**，
-  重读时 `Namespace::mount` 从旧 manifest 拿旧树根，查不到新条目。`/aurora` 仍 `writable: false`。
-- **为什么不补**：修法要在 `WRITE_STEPS` 加一步「发布 manifest」
-  （用 `publish_data_object_transaction` 把新 manifest 写成数据对象），
-  步骤表从 9 步变 10 步 —— 那是 ADR-321 协议的改动，需要单独一片。
-- **什么条件下重开**：`WRITE_STEPS` 加「发布 manifest」且 ktest 的 `可读` 变 true。
-- **本片已修的**：`NoSpace` 拆成五类（正是这次拆分才定位到 `BTreeInsert(格式)` 与 manifest 的 LBA 问题）；
-  「根有四种含义」的坑（`root_lba` / `root_lba+1` / `btree_root_lba` / 执行者的 `root`）已查清并写进 ADR-326 §2.3。
-- **仍未做**：`/aurora` 可写、页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除、真实断电注入。
+- **缺什么**：ADR-327 把 `WRITE_STEPS` 从 9 步扩到 11 步（加 `AllocManifest`/`WriteManifest`），
+  superblock 改为指向新 manifest，用 `publish_data_object_transaction` 保证同代。
+  **宿主测试 143 条全过**，含「重启后经 `Namespace::mount` 查回」那条。
+  但 **QEMU 里仍失败**：`发布失败 ... rec.gen=8 alloc.gen=8` ——
+  `transaction_target` 要求 `record.generation > current.allocator.generation`，两者都是 8，**世代没前进**。
+- **为什么不补**：`CowAllocator::record()` 返回 `state(self.active)`，而 `allocate` 写 `state(target)` 后切 `active`。
+  世代字段是否在 `allocate` 里前进、以及 `CowNodeAllocator::allocate(1)` 是否真的成功，**都未验证**。
+  这需要再加一层日志逐次打 `allocate` 前后 `active`/`generation`，不是读代码能定的。
+- **什么条件下重开**：查清世代为什么停在 8，并让 QEMU 里 `可读=true`。
+- **本片已修的**：manifest 与 superblock 同代发布的**结构**（步骤表、COW 写新块、指向新 manifest）；
+  宿主侧的端到端判据改走**真实重启路径**（`Namespace::mount`）而不是直连树根 ——
+  第一版直连树根绕过了 manifest，测不出它有没有发布。
+- **仍未做**：`/aurora` 仍 `writable: false`、页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除。
 
 ### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
 

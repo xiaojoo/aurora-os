@@ -680,7 +680,20 @@ pub fn write_file(
             crate::log_info!("aurorafs-write: B 树插入失败 分类={}", kind);
             WriteOutcome::Publish
         }
-        Err(host_aurorafs::write::ExecError::Publish) => WriteOutcome::Publish,
+        Err(e @ (host_aurorafs::write::ExecError::AllocManifest
+                | host_aurorafs::write::ExecError::ManifestWrite)) => {
+            crate::log_info!("aurorafs-write: manifest 失败 {:?}", e);
+            WriteOutcome::Publish
+        }
+        Err(host_aurorafs::write::ExecError::Publish) => {
+            crate::log_info!(
+                "aurorafs-write: 发布失败 txn.root.slot={:?} txn.allocator.slot={:?} txn.allocator_slot={:?} rec.slot={:?} rec.gen={} alloc.gen={} root_gen={}",
+                txn.root.slot, txn.allocator.slot, txn.allocator_slot,
+                record_after.slot, record_after.generation, txn.allocator.generation,
+                txn.root.superblock.root_generation
+            );
+            WriteOutcome::Publish
+        }
         Err(e) => {
             crate::log_info!("aurorafs-write: 未归类错误 {:?}", e);
             WriteOutcome::Publish
