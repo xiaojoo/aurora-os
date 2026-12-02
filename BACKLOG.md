@@ -26642,6 +26642,25 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- 分配器记录随事务发布 ADR-325：**修掉 ADR-324 发现的那个真缺陷**（重启后已用块被重分 ⇒ 数据互相覆盖）。
+  修法：执行者从 `publish_root`（只发 superblock）换成 **`publish_transaction`**（同时发 allocator 记录 + superblock，
+  顺序：写记录槽 → flush → publish_root → flush）。签名改为 `&mut TransactionSelection` 并多收 `alloc_record`。
+  **不在执行者内部维护 allocator**：`CowAllocator<BLOCKS>` 的块数是编译期常量，执行者拿不到；
+  `AllocatorRecord` 只是快照，让调用方每次分配后刷新，执行者只负责原子发布。
+  **契约比想象中严**，`transaction_target` 三条这次都踩到：`record.generation > current`、
+  `record.slot == target`（当前槽的对面，**发布一次槽就换边，记录也要跟着换边**）、`next.root_generation == record.generation`。
+  **缺陷测试翻转**：`allocator_state_is_not_published_yet_so_restart_loses_it` 改成 `allocator_state_survives_a_restart`，
+  断言重启后 `used==5`、位图原样、`root_generation == allocator.generation`。
+  同一件事的两面 —— 缺陷存在时断言「丢了」，修好后断言「没丢」。**不是删掉测试，是把它翻过来。**
+  `cargo test -p host-aurorafs` **143 passed**；宿主总数 487→**488**。
+  **M16 第一版测不出来**：`root_generation` 用计数器而非记录的 generation，但 `record_with(5)` 的 generation 是 1，
+  错的值恰好等于对的值。补了 `root_generation_must_come_from_the_allocator_record_not_from_a_counter`（用 generation=7），
+  M16 现在精确变红。**与 ADR-310 的 M2 同类但结论相反**：那次不该改（改顺序凑红是错的），
+  这次该改（换一个能区分的输入是正当的）；判断依据是「错实现与对实现在所有输入上等价，还是只在某个特定输入上等价」。
+  另一个坑：`MemDisk` 第一版把 data 与 slot 塞进同一个数组（`lba % 16`），写数据会覆盖 superblock 槽 ⇒ `AllocatorMismatch`；
+  加了独立的 `records` 数组模拟真实盘的分离布局。
+  未做：**执行者仍未接进内核产品路径**（`/aurora` 仍 `writable:false`，只在宿主测试跑过、没在 QEMU 里跑过一次真实写入）、
+  页缓存/并发挂载/多级目录/truncate/rename/unlink、B 树删除、真实断电注入。
 - `PublishRoot` 接线 ADR-324：AuroraFS 写入**跨重启可见**；142 测试、3 变异精确变红；**并发现一个必须先修的真缺陷**。
   **又一次同类教训**：`host_aurorafs::publish_root` 早就实现了（内核只是转发），缺的是执行者不调用它。
   这已是第三次：ADR-318（virtio 多扇区）、ADR-323（B 树插入）、本片（publish_root）——

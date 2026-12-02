@@ -81,17 +81,17 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 AuroraFS 分配器位图不发布 —— 开可写前必须先修
+### 4.1 AuroraFS 写路径未接进产品
 
-- **缺什么**：ADR-324 让 `PublishRoot` 发布了 superblock，**但没有发布 `AllocatorRecord`（位图）**。
-  后果：重启后 `read_transaction` 读到的 allocator 是空的，**会把已经用掉的块再分配一次** —— 数据互相覆盖。
-  这个缺陷有专门的测试 `allocator_state_is_not_published_yet_so_restart_loses_it` 记录它，不是埋在代码里。
-- **为什么不补**：修它要把 allocator 的发布接进同一次事务（`publish_transaction` 已经存在，
-  但执行者的 `WRITE_STEPS` 里没有 allocator 那一步），并保证「superblock 与 allocator 同代」。
-  那是独立一片。**在此之前开 `/aurora` 可写 = 让用户写一个重启后数据互相覆盖的文件系统。**
-- **什么条件下重开**：allocator 发布接进 `WRITE_STEPS` 且「重启后 used 不丢」测试通过。
-- **仍未做**：`/aurora` 仍 `writable: false`、执行者没接进内核产品路径、页缓存、并发挂载、
-  多级目录创建、truncate/rename/unlink、B 树删除、真实断电注入。
+- **缺什么**：ADR-325 之后，执行者能跑完整条链 —— 数据、inode、B 树插入、
+  分配器记录与 superblock 同代发布，重启后 `used` 不丢（有测试钉住）。
+  但**执行者还没接进内核产品路径**：`/aurora` 仍 `writable: false`，
+  `open_node_product(..., OPEN_WRITE)` 仍直接返回 `BadFlags`。
+- **为什么不补**：接线要改 `MOUNTS` 表、引入 `aurorafs-rw` 特性（避免改无关档的 `-C metadata`，
+  ADR-298 的教训），并让 `fs_open` 的写路径调用 `write::execute` —— 那是独立一片。
+  当前执行者只在宿主测试里跑过，**没在 QEMU 里跑过一次真实写入**。
+- **什么条件下重开**：执行者接进内核并在 QEMU 里跑通「写→重启→读回」（ADR-325 §9 未决 1）。
+- **仍未做**：页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除、真实断电注入。
 
 ### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
 

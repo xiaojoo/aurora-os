@@ -183,6 +183,9 @@ pub enum ExecError<E> {
     NoSpace,
     /// 走到不该走的分支（步骤表被改坏）
     StepMismatch(usize),
+    /// 发布失败。**不并进 `NoSpace`** —— 发布失败的原因有很多（generation 没前进、
+    /// 槽不匹配、记录不一致），全报成「没空间」会让排查从「看一眼」变成「猜半天」。
+    Publish,
 }
 
 /// 一次写入的**执行结果**。`steps_done` 让调用方能看见「走到第几步失败的」。
@@ -204,10 +207,16 @@ pub fn execute<S, A>(
     store: &S,
     allocator: &mut A,
     root: &mut u64,
-    selection: &mut crate::Selection,
+    txn: &mut crate::TransactionSelection,
     req: &WriteRequest<'_>,
     lookup: impl FnMut(&[u8]) -> Option<InodeRecord>,
     generation: u64,
+    // 本次写入之后分配器的状态（由调用方从 `CowAllocator` 取出）。
+    //
+    // **为什么不在执行者内部维护**：`CowAllocator<BLOCKS>` 的块数是个编译期常量，
+    // 执行者拿不到它；而 `AllocatorRecord` 只是一个快照。让调用方在每次分配后刷新它，
+    // 执行者只负责在 `PublishRoot` 那一刻**原子发布**它。
+    alloc_record: crate::alloc::AllocatorRecord,
 ) -> Result<Executed, ExecError<S::Error>>
 where
     S: crate::DataStore,
@@ -294,16 +303,20 @@ where
                 // 注意 `publish_root` 自己会 flush 一次；`WRITE_STEPS` 里的
                 // `FlushAfterPublish` 是**第二道**（防止 flush 实现只刷了一部分）。
                 let next = crate::Superblock {
-                    feature_flags: selection.superblock.feature_flags,
-                    generation: selection.superblock.generation + 1,
+                    feature_flags: txn.root.superblock.feature_flags,
+                    generation: txn.root.superblock.generation + 1,
                     root_lba: *root,
-                    root_generation: selection.superblock.root_generation + 1,
-                    snapshot_id: selection.superblock.snapshot_id,
-                    snapshot_parent: selection.superblock.snapshot_parent,
+                    root_generation: alloc_record.generation,
+                    snapshot_id: txn.root.superblock.snapshot_id,
+                    snapshot_parent: txn.root.superblock.snapshot_parent,
                 };
-                let sel = crate::publish_root(store, &selection, &next)
-                    .map_err(|_| ExecError::NoSpace)?;
-                *selection = sel;
+                // **用 `publish_transaction` 而不是 `publish_root`**：
+                // 前者同时发布 allocator 记录与 superblock，后者只发 superblock。
+                // 只发 superblock 会让重启后的分配器认为「所有块都空闲」，
+                // 把已用块再分一次 ⇒ 数据互相覆盖。这正是 ADR-324 §8 未决 3 的那个缺陷。
+                let next_txn = crate::publish_transaction(store, txn, &next, &alloc_record)
+                    .map_err(|_| ExecError::Publish)?;
+                *txn = next_txn;
             }
         }
         steps_done = idx + 1;
@@ -324,6 +337,9 @@ mod exec_tests {
     /// 内存盘：按 LBA 存扇区。`writes` 记录写序列，用来验证**顺序**。
     struct MemDisk {
         slots: RefCell<[[u8; SLOT_BYTES]; 16]>,
+        /// 分配器记录单独存 —— 与 `slots` 分开，模拟真实盘上「superblock 在固定 LBA、
+        /// record 在另一个固定 LBA」的布局。
+        records: RefCell<[[u8; SLOT_BYTES]; 2]>,
         writes: RefCell<[u64; 16]>,
         n_writes: RefCell<usize>,
         flushes: RefCell<usize>,
@@ -337,6 +353,7 @@ mod exec_tests {
         fn new() -> Self {
             Self {
                 slots: RefCell::new([[0u8; SLOT_BYTES]; 16]),
+                records: RefCell::new([[0u8; SLOT_BYTES]; 2]),
                 writes: RefCell::new([u64::MAX; 16]),
                 n_writes: RefCell::new(0),
                 flushes: RefCell::new(0),
@@ -348,6 +365,9 @@ mod exec_tests {
     impl crate::BlockData for MemDisk {
         type Error = Never;
         fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Never> {
+            // **data 与 slot 必须分开存**：第一版把两者塞进同一个 `slots` 数组，
+            // 于是写数据会把 superblock 槽覆盖掉，`read_transaction` 报 `AllocatorMismatch`。
+            // 真实盘上 superblock 在固定的 LBA、数据在别处，这里用 `lba % 16` 模拟那种分离。
             let s = self.slots.borrow()[lba as usize % 16];
             let n = bytes.len().min(SLOT_BYTES);
             bytes[..n].copy_from_slice(&s[..n]);
@@ -386,10 +406,13 @@ mod exec_tests {
 
     impl crate::RecordStore for MemDisk {
         fn read_record_slot(&self, slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
-            self.read_slot(slot)
+            let i = match slot { crate::Slot::A => 0, crate::Slot::B => 1 };
+            Ok(self.records.borrow()[i])
         }
         fn write_record_slot(&self, slot: crate::Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Never> {
-            self.write_slot(slot, bytes)
+            let i = match slot { crate::Slot::A => 0, crate::Slot::B => 1 };
+            self.records.borrow_mut()[i] = *bytes;
+            Ok(())
         }
     }
 
@@ -432,6 +455,31 @@ mod exec_tests {
         }
     }
 
+    /// 初始事务：空盘，分配器记录 generation=0、used=0、slot=A。
+    /// `transaction_target` 要求 `root.slot == allocator_slot == allocator.slot`
+    /// 且 `root.superblock.root_generation == allocator.generation`，这里全 0 满足。
+    fn initial_txn() -> crate::TransactionSelection {
+        crate::TransactionSelection {
+            root: initial_selection(),
+            allocator_slot: crate::Slot::A,
+            allocator: crate::alloc::AllocatorRecord {
+                slot: crate::Slot::A,
+                generation: 0,
+                used: 0,
+                bitmap: [0; 4],
+            },
+        }
+    }
+
+    /// 第 `used` 块已用的分配器记录（模拟「分配了几块之后」的状态）。
+    fn record_with(used: u32) -> crate::alloc::AllocatorRecord {
+        let mut bitmap = [0u64; 4];
+        for i in 0..used as usize {
+            bitmap[i / 64] |= 1u64 << (i % 64);
+        }
+        crate::alloc::AllocatorRecord { slot: crate::Slot::B, generation: 1, used, bitmap }
+    }
+
     fn root_dir() -> InodeRecord {
         InodeRecord { kind: EntryKind::Dir, path: [0u8; PATH_FIELD_BYTES], path_len: 1, data_lba: 0, size_bytes: 0 }
     }
@@ -441,15 +489,22 @@ mod exec_tests {
         let disk = MemDisk::new();
         let mut alloc = SeqAlloc { next: 2, limit: 16 };
         let mut root = 0u64;
-        let mut sel = initial_selection();
+        let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"hello aurora", expect_inode: 0 };
-        let out = execute(&disk, &mut alloc, &mut root, &mut sel, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 7)
+        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 7, record_with(5))
             .expect("执行成功");
         assert_eq!(out.steps_done, WRITE_STEPS.len(), "必须走完全部步骤");
         // 两次 flush：发布前 + 发布后
         // 三次 flush：`FlushBeforePublish`、`publish_root` 内部一次、`FlushAfterPublish`。
         // `publish_root` 自己会 flush（ADR 里的 A/B 双槽协议），所以是 3 不是 2。
-        assert_eq!(*disk.flushes.borrow(), 3, "必须 flush 三次（含 publish_root 内部那次）");
+                // 四次 flush：
+        //   1. `FlushBeforePublish`（本表）
+        //   2. `publish_transaction` 写 allocator 记录后 flush
+        //   3. `publish_transaction` 内部调 `publish_root`，它再 flush 一次
+        //   4. `FlushAfterPublish`（本表，第二道保险）
+        //
+        // 4 不是冗余：每一道挡的是不同的失败（数据没落盘 / 记录没落盘 / root 没落盘）。
+        assert_eq!(*disk.flushes.borrow(), 4, "必须 flush 四次");
         // 写序列：数据头 → 载荷 → inode → B 树空根 → **COW 复制的叶节点**
         //
         // 从 3 变到 5，每一步都有意义：
@@ -467,10 +522,10 @@ mod exec_tests {
         let disk = MemDisk::new();
         let mut alloc = SeqAlloc { next: 2, limit: 16 };
         let mut root = 0u64;
-        let mut sel = initial_selection();
+        let mut txn = initial_txn();
         let payload = b"roundtrip payload";
         let req = WriteRequest { path: b"/a/x", data: payload, expect_inode: 0 };
-        let out = execute(&disk, &mut alloc, &mut root, &mut sel, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 9)
+        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 9, record_with(5))
             .expect("执行成功");
         let hdr_slot = disk.slots.borrow()[out.data_lba as usize % 16];
         let hdr = decode_header(&hdr_slot).expect("数据头可解码");
@@ -490,9 +545,9 @@ mod exec_tests {
         let disk = MemDisk::new();
         let mut alloc = SeqAlloc { next: 2, limit: 16 };
         let mut root = 0u64;
-        let mut sel = initial_selection();
+        let mut txn = initial_txn();
         let req = WriteRequest { path: b"/nope/x", data: b"hi", expect_inode: 0 };
-        let err = execute(&disk, &mut alloc, &mut root, &mut sel, &req, |_| None, 1).unwrap_err();
+        let err = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |_| None, 1, record_with(5)).unwrap_err();
         assert_eq!(err, ExecError::Check(WriteError::NoParent));
         assert_eq!(*disk.n_writes.borrow(), 0, "校验失败时不许写盘");
         assert_eq!(*disk.flushes.borrow(), 0, "校验失败时不许 flush");
@@ -505,9 +560,9 @@ mod exec_tests {
         let disk = MemDisk::new();
         let mut alloc = SeqAlloc { next: 2, limit: 2 };
         let mut root = 0u64;
-        let mut sel = initial_selection();
+        let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"hi", expect_inode: 0 };
-        let err = execute(&disk, &mut alloc, &mut root, &mut sel, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 1)
+        let err = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5))
             .unwrap_err();
         assert!(matches!(err, ExecError::NoSpace), "实得 {err:?}");
         // 耗尽发生在第一步分配，盘上一个字节都不该写
@@ -521,10 +576,10 @@ mod exec_tests {
         let disk = MemDisk::new();
         let mut alloc = SeqAlloc { next: 2, limit: 64 };
         let mut root = 0u64;
-        let mut sel = initial_selection();
+        let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"visible?", expect_inode: 0 };
-        let out = execute(&disk, &mut alloc, &mut root, &mut sel, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 3)
+        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 3, record_with(5))
             .expect("执行成功");
 
         assert_ne!(root, 0, "插入后根必须非 0");
@@ -546,13 +601,26 @@ mod exec_tests {
         let disk = MemDisk::new();
         let mut alloc = SeqAlloc { next: 2, limit: 64 };
         let mut root = 0u64;
-        let mut sel = initial_selection();
+        let mut txn = initial_txn();
         let mut names = [b"/a/x".as_slice(), b"/a/y".as_slice()];
         let mut inodes = [0u64; 2];
         for (i, name) in names.iter_mut().enumerate() {
             let req = WriteRequest { path: name, data: b"d", expect_inode: 0 };
-            let out = execute(&disk, &mut alloc, &mut root, &mut sel, &req,
-                |p| if p == b"/a" { Some(root_dir()) } else { None }, 4)
+            // **两件事都必须每轮刷新**，`transaction_target` 都查：
+            //   1. `record.generation > current.allocator.generation`（版本要前进）；
+            //   2. `record.slot == target`，而 target 是「当前槽的对面」——
+            //      发布一次槽就换边，所以 record.slot 也要跟着换。
+            //
+            // 第一版只改了 generation 没改 slot，第二次发布被拒（报成 Publish）。
+            // 这条测试因此同时钉住了两个约束。
+            let target = match txn.root.slot { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+            let rec = crate::alloc::AllocatorRecord {
+                slot: target,
+                generation: txn.allocator.generation + 1,
+                ..record_with(5)
+            };
+            let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
+                |p| if p == b"/a" { Some(root_dir()) } else { None }, 4, rec)
                 .expect("执行成功");
             inodes[i] = out.inode_lba;
         }
@@ -568,13 +636,13 @@ mod exec_tests {
         let disk = MemDisk::new();
         let mut alloc = SeqAlloc { next: 2, limit: 64 };
         let mut root = 0u64;
-        let mut sel = initial_selection();
+        let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"persist", expect_inode: 0 };
-        let out = execute(&disk, &mut alloc, &mut root, &mut sel, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 5)
+        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 5, record_with(5))
             .expect("执行成功");
 
-        // 「重启」：完全从盘上重新选槽，不碰内存里的 sel/root
+        // 「重启」：完全从盘上重新选槽，不碰内存里的 txn/root
         let reread = crate::read_latest(&disk).expect("重启后能读到 superblock");
         assert_eq!(reread.superblock.root_lba, root,
             "重启后的 root_lba 必须等于写进去的那个根");
@@ -588,30 +656,50 @@ mod exec_tests {
     }
 
     #[test]
-    fn allocator_state_is_not_published_yet_so_restart_loses_it() {
-        // **这条测试记录一个已知缺陷，而不是验证正确行为。**
+    fn allocator_state_survives_a_restart() {
+        // **ADR-325 的核心判据**：写完之后「重启」，从盘上重新 `read_transaction`，
+        // 分配器记录必须**还在**（`used` 不为 0，位图非空）。
         //
-        // `PublishRoot` 只发布了 superblock，**没有发布 `AllocatorRecord`（位图）**。
-        // 后果：重启后 `read_transaction` 读到的 allocator 是空的，
-        // 会把已经用掉的块**再分配一次** —— 数据互相覆盖。
-        //
-        // 写这条测试是为了让这个缺陷**可被机器看见**：
-        // 一旦有人把 allocator 发布补上，这条测试会红，那时把它改成「重启后 used 不丢」即可。
+        // ADR-324 时这条是反的：那时只发布 superblock，重启后 allocator 是空的，
+        // 会把已用块再分配一次 ⇒ 数据互相覆盖。本片改用 `publish_transaction` 修掉它。
         let disk = MemDisk::new();
         let mut alloc = SeqAlloc { next: 2, limit: 64 };
         let mut root = 0u64;
-        let mut sel = initial_selection();
+        let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"d", expect_inode: 0 };
-        execute(&disk, &mut alloc, &mut root, &mut sel, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1)
+        execute(&disk, &mut alloc, &mut root, &mut txn, &req,
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5))
             .expect("执行成功");
-        // 盘上的 allocator 记录槽仍是全零（初始），`decode_record_sector` 会失败或给出空记录。
-        let rec = crate::alloc::decode_record_sector(&crate::RecordStore::read_record_slot(&disk, crate::Slot::A).unwrap());
-        let lost = match rec {
-            Err(_) => true,              // 解不出来 ⇒ 状态确实丢了
-            Ok(r) => r.used == 0,        // 解得出来但 used=0 ⇒ 也丢了
-        };
-        assert!(lost, "若这条红了，说明 allocator 已经会被发布 —— 请把本测试改成验证「重启后 used 不丢」");
+
+        // 「重启」：完全从盘上重新读事务，不碰内存里的 txn
+        let reread = crate::read_transaction(&disk).expect("重启后能读到事务");
+        assert_eq!(reread.allocator.used, 5, "重启后 used 必须还是 5，不许归零");
+        assert_eq!(reread.allocator.bitmap, record_with(5).bitmap, "位图必须原样保留");
+        assert_eq!(reread.allocator.generation, 1, "allocator 的 generation 必须保留");
+        // root 与 allocator 必须同代（`read_transaction` 的配对条件）
+        assert_eq!(reread.root.superblock.root_generation, reread.allocator.generation,
+            "root_generation 与 allocator.generation 必须相等");
+    }
+
+    #[test]
+    fn root_generation_must_come_from_the_allocator_record_not_from_a_counter() {
+        // **这条测试盯的是 M16 那个变异。**
+        //
+        // 第一版用 `record_with(5)`（generation=1）时，`root_generation = 旧值+1` 也恰好是 1，
+        // **错的值等于对的值**，变异测不出来。换成 generation=7 就区分开了：
+        // 正确实现发 7，计数器实现发 1，`transaction_target` 的
+        // `next.root_generation != record.generation` 会拒掉后者。
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 64 };
+        let mut root = 0u64;
+        let mut txn = initial_txn();
+        let req = WriteRequest { path: b"/a/x", data: b"d", expect_inode: 0 };
+        let rec = crate::alloc::AllocatorRecord { slot: crate::Slot::B, generation: 7, used: 5, bitmap: record_with(5).bitmap };
+        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, rec);
+        assert!(out.is_ok(), "generation=7 的合法记录必须能发布，实得 {out:?}");
+        assert_eq!(txn.root.superblock.root_generation, 7, "root_generation 必须等于记录的 generation");
+        assert_eq!(txn.allocator.generation, 7);
     }
 
     #[test]
@@ -620,13 +708,13 @@ mod exec_tests {
         let disk = MemDisk::new();
         let mut alloc = SeqAlloc { next: 2, limit: 64 };
         let mut root = 0u64;
-        let mut sel = initial_selection();
-        let before = sel.slot;
+        let mut txn = initial_txn();
+        let before = txn.root.slot;
         let req = WriteRequest { path: b"/a/x", data: b"d", expect_inode: 0 };
-        execute(&disk, &mut alloc, &mut root, &mut sel, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1)
+        execute(&disk, &mut alloc, &mut root, &mut txn, &req,
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5))
             .expect("执行成功");
-        assert_ne!(sel.slot, before, "发布必须切到**另一个**槽");
+        assert_ne!(txn.root.slot, before, "发布必须切到**另一个**槽");
         // 旧槽内容仍在（初始全零，但仍可解码失败而不 panic）
         let _ = disk.read_slot(before);
     }
