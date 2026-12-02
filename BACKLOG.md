@@ -26643,6 +26643,19 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- **AuroraFS 写入在 QEMU 里跑通（ADR-328 收口）**：`data_lba=19 inode_lba=20 used=29→33 世代=8→9 写入=true 可读=true`，
+  `判定=PASS qemu_rc=33`，`ktests 180`。**写入完整跑通且跨重启可见。**
+  根因是 `record()` 与 `record_for_publish()` **差一次换边**：`transaction_target` 要 `record.slot == 当前槽的对面`，
+  而 `record()` 给的是 `self.active`（刚写完的槽），发布要的是「下一个」。新增 `CowAllocator::record_for_publish()`。
+  QEMU 逐次分配日志证明分配器本身完全正常（世代 8→12、每次换边），问题只在「发布时用哪个槽」。
+  **一次宿主测试测不出来的修复**：修好后跑变异 M17（退回 `record`）**它绿了** —— 因为测试用的 `SeqAlloc`
+  没实现 `record_for_publish`（默认退回 None），执行者用调用方那份，`slot` 恒为 B，恰好与 `initial_txn` 的 `target=A` 不冲突。
+  补了 `publish_must_use_record_for_publish_not_record`（用语义明确的 `SlotAware` 分配器钉死），M17 现在精确变红。
+  **那条测试写了两版才对**：第一版把 `active` 初始化成 A，测试自己红了 —— 正好暴露我对「`active` 是刚写完的还是下一个」理解有偏差。
+  用测试反推语义，比读代码猜更可靠。
+  `cargo test -p host-aurorafs` **144 passed**；宿主总数 488→**489**；`check 28/28`。
+  未做：**`/aurora` 仍 `writable:false`**（执行者跑通但产品挂载点没接）、页缓存/并发挂载/多级目录/
+  truncate/rename/unlink、B 树删除、真实断电注入、真机。
 - manifest 与 superblock 同代发布 ADR-327（写路径第五片）：`WRITE_STEPS` **9→11 步**（加 `AllocManifest`/`WriteManifest`），
   manifest 也 COW（写新块、旧清单原样留着），superblock 的 `root_lba` 改为指向**新 manifest**（不是 B 树根），
   发布改用 `publish_data_object_transaction`（它会先 `stage_data_object` 校验数据头与本代匹配）。

@@ -170,6 +170,14 @@ pub trait NodeAllocator {
     fn record(&self) -> Option<crate::alloc::AllocatorRecord> {
         None
     }
+
+    /// 发布用的记录（`slot` 是当前活动槽的对面）。默认退回 `record()`。
+    ///
+    /// 见 `CowAllocator::record_for_publish` 的说明：`transaction_target` 要的是
+    /// 「下一次要写的槽」，而 `record()` 给的是「刚写完的槽」—— 两者差一次换边。
+    fn record_for_publish(&self) -> Option<crate::alloc::AllocatorRecord> {
+        self.record()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

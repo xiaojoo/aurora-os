@@ -686,12 +686,11 @@ pub fn write_file(
             WriteOutcome::Publish
         }
         Err(host_aurorafs::write::ExecError::Publish) => {
-            crate::log_info!(
-                "aurorafs-write: 发布失败 txn.root.slot={:?} txn.allocator.slot={:?} txn.allocator_slot={:?} rec.slot={:?} rec.gen={} alloc.gen={} root_gen={}",
-                txn.root.slot, txn.allocator.slot, txn.allocator_slot,
-                record_after.slot, record_after.generation, txn.allocator.generation,
-                txn.root.superblock.root_generation
-            );
+            crate::log_info!("aurorafs-write: 发布失败（未分类）");
+            WriteOutcome::Publish
+        }
+        Err(host_aurorafs::write::ExecError::PublishDetail(kind)) => {
+            crate::log_info!("aurorafs-write: 发布失败 分类={}", kind);
             WriteOutcome::Publish
         }
         Err(e) => {
@@ -736,14 +735,31 @@ impl<const BLOCKS: usize> host_aurorafs::btree::NodeAllocator for CowNodeAllocat
     type Error = ();
 
     fn allocate(&mut self) -> Result<u64, ()> {
+        // 逐次打日志：ADR-327 里世代停在 8，需要看清每次分配到底有没有推进。
+        let before_gen = self.inner.generation();
+        let before_active = self.inner.active();
         match self.inner.allocate(1) {
-            Ok(allocation) => Ok(u64::from(allocation.start)),
-            Err(_) => Err(()),
+            Ok(allocation) => {
+                crate::log_info!(
+                    "aurorafs-alloc: ok start={} gen {}→{} active {:?}→{:?} used={}",
+                    allocation.start, before_gen, allocation.generation, before_active,
+                    allocation.slot, self.inner.used()
+                );
+                Ok(u64::from(allocation.start))
+            }
+            Err(e) => {
+                crate::log_info!("aurorafs-alloc: 失败 {:?} gen={} active={:?}", e, before_gen, before_active);
+                Err(())
+            }
         }
     }
 
     fn record(&self) -> Option<host_aurorafs::alloc::AllocatorRecord> {
         Some(self.inner.record())
+    }
+
+    fn record_for_publish(&self) -> Option<host_aurorafs::alloc::AllocatorRecord> {
+        Some(self.inner.record_for_publish())
     }
 }
 

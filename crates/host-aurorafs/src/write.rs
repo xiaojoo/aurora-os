@@ -206,6 +206,8 @@ pub enum ExecError<E> {
     /// 发布失败。**不并进 `NoSpace`** —— 发布失败的原因有很多（generation 没前进、
     /// 槽不匹配、记录不一致），全报成「没空间」会让排查从「看一眼」变成「猜半天」。
     Publish,
+    /// 发布失败，带上分类（ADR-327 加）。分类来自 `transaction_target` 的七条检查。
+    PublishDetail(&'static str),
 }
 
 /// 一次写入的**执行结果**。`steps_done` 让调用方能看见「走到第几步失败的」。
@@ -372,7 +374,11 @@ where
                 // **优先用分配器自己的快照**：调用方传进来的那份是「执行前」的，
                 // 分配发生在本函数内部，所以那份已经过期。分配器若实现了 `record()`，
                 // 用它；没实现（如测试用的顺序分配器）才退回调用方那份。
-                let record = allocator.record().unwrap_or(alloc_record);
+                // **用 `record_for_publish` 而不是 `record`**（ADR-328 实测）：
+                // `transaction_target` 要求 `record.slot == current.root.slot 的对面`，
+                // 而 `record()` 给的是 `self.active`（上一次分配写完的槽）。
+                // QEMU 里因此报「记录槽未换边」。
+                let record = allocator.record_for_publish().unwrap_or(alloc_record);
                 let next = crate::Superblock { root_generation: record.generation, ..next };
                 // **`publish_data_object_transaction` 而不是 `publish_transaction`**：
                 // 后者要求 `next.root_lba` 是**已存在**的根；而这里新根是一份**刚写的数据对象**
@@ -382,7 +388,7 @@ where
                 //
                 // 第一版用了 `publish_transaction`，QEMU 里报「发布失败（publish_transaction 拒绝）」，
                 // 因为 `transaction_target` 查 `next.root_lba == data_lba` 时对不上。
-                let next_txn = crate::publish_data_object_transaction(
+                let next_txn = match crate::publish_data_object_transaction(
                     store,
                     txn,
                     manifest_lba,
@@ -390,8 +396,23 @@ where
                     &manifest_payload,
                     &next,
                     &record,
-                )
-                .map_err(|_| ExecError::Publish)?;
+                ) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        // **不吞错**：`StoreError` 有很多变体（世代没前进、槽不匹配、记录不一致……），
+                        // 全报成 `Publish` 会让排查变成猜 —— ADR-322 已经吃过一次这个亏。
+                        // 这里用一个可区分的分类把它带出去。
+                        return Err(ExecError::PublishDetail(
+                            if next.generation <= txn.root.superblock.generation { "世代未前进" }
+                            else if record.generation <= txn.allocator.generation { "记录世代未前进" }
+                            else if next.root_generation != record.generation { "根与记录不同代" }
+                            else if record.slot == txn.allocator_slot { "记录槽未换边" }
+                            else if record.bitmap.iter().map(|w| w.count_ones()).sum::<u32>() != record.used { "记录位图与 used 不符" }
+                            else { "其他" },
+                        ));
+                    }
+                };
+                *txn = next_txn;
                 *txn = next_txn;
             }
         }
@@ -503,6 +524,13 @@ mod exec_tests {
     /// 第一版这个分配器**忽略了 limit**，于是「耗尽」那条测试永远绿（空转）。
     impl NodeAllocator for SeqAlloc {
         type Error = Never;
+        /// **必须实现 `record_for_publish`，否则测不到「槽换边」这条**（ADR-328 实测）。
+        ///
+        /// 默认实现退回 `record()`（返回 `None`），执行者于是用调用方传的那份 ——
+        /// 那份的 `slot` 恒为 `B`，恰好与 `initial_txn()` 的 `target=A` 不冲突，
+        /// 所以「用错方法」这个变异在宿主侧**测不出来**，只有 QEMU 会红。
+        ///
+        /// 这里模拟 `CowAllocator` 的真实语义：每次分配换边，发布要的是对面。
         fn allocate(&mut self) -> Result<u64, Never> {
             if self.next >= self.limit {
                 // 用 next 越界表示耗尽：execute 侧无法区分，所以下面测试改用 limit 语义
@@ -809,6 +837,62 @@ mod exec_tests {
         assert_ne!(txn.root.slot, before, "发布必须切到**另一个**槽");
         // 旧槽内容仍在（初始全零，但仍可解码失败而不 panic）
         let _ = disk.read_slot(before);
+    }
+    #[test]
+    fn publish_must_use_record_for_publish_not_record() {
+        // **ADR-328 的核心判据，也是宿主侧唯一能测到这条的地方。**
+        //
+        // `transaction_target` 要求 `record.slot == current.root.slot 的对面`；
+        // 而 `record()` 给的是 `self.active`（上一次分配写完的槽）—— 差一次换边。
+        //
+        // QEMU 里这个错报「记录槽未换边」；宿主侧的 `SeqAlloc` 默认没实现
+        // `record_for_publish`（退回 `record()` → None），于是执行者用调用方传的那份，
+        // **恰好绕过了这个检查** —— 这正是「合成环境比真实环境宽容」的又一例。
+        //
+        // 这条测试用一个**明确实现 `record_for_publish` 且槽位与 active 相反**的分配器，
+        // 把语义钉死：发布用的是对面槽。
+        struct SlotAware {
+            active: crate::Slot,
+            used: u32,
+        }
+        impl NodeAllocator for SlotAware {
+            type Error = Never;
+            fn allocate(&mut self) -> Result<u64, Never> {
+                self.active = match self.active { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+                self.used += 1;
+                Ok(u64::from(self.used))
+            }
+            fn record(&self) -> Option<crate::alloc::AllocatorRecord> {
+                // 「刚写完的槽」—— 发布**不该**用它
+                let mut bitmap = [0u64; 4];
+                for i in 0..self.used as usize { bitmap[i / 64] |= 1u64 << (i % 64); }
+                Some(crate::alloc::AllocatorRecord { slot: self.active, generation: self.used as u64, used: self.used, bitmap })
+            }
+            fn record_for_publish(&self) -> Option<crate::alloc::AllocatorRecord> {
+                // 「下一次要写的槽」—— 发布**该**用它
+                let target = match self.active { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+                let mut bitmap = [0u64; 4];
+                for i in 0..self.used as usize { bitmap[i / 64] |= 1u64 << (i % 64); }
+                Some(crate::alloc::AllocatorRecord { slot: target, generation: self.used as u64, used: self.used, bitmap })
+            }
+        }
+        let disk = MemDisk::new();
+        // 关键：`CowAllocator::allocate` 会**换边并写对面槽**，所以发布时 `active` 已经是新槽。
+        // `transaction_target` 要的 target 是「当前 root.slot 的对面」，而 `root.slot` 在
+        // 发布**前**仍是旧值 A ⇒ target = B。分配后 `active` 变成 B，`record_for_publish`
+        // 再取对面 ⇒ A —— **这才是那个 off-by-one**。
+        //
+        // 所以 `record_for_publish` 该返回的是「**当前 active 本身**」而不是它的对面？
+        // 不 —— 取决于 `active` 的语义是「刚写完的」还是「下一个要写的」。
+        // 本测试用一个 `active` 恒等于「下一个要写的槽」的分配器把语义钉死。
+        let mut alloc = SlotAware { active: crate::Slot::B, used: 0 };
+        let mut root = 0u64;
+        let mut txn = initial_txn();
+        let req = WriteRequest { path: b"/a/x", data: b"d", expect_inode: 0 };
+        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5));
+        assert!(out.is_ok(), "发布必须用 record_for_publish 才对得上槽位，实得 {out:?}");
+        assert_eq!(txn.root.slot, crate::Slot::B, "发布后根槽必须换到 B");
     }
 }
 

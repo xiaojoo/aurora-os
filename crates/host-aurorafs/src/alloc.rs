@@ -244,6 +244,20 @@ impl<const BLOCKS: usize> CowAllocator<BLOCKS> {
         AllocatorRecord { slot: self.active, generation: state.generation, used: state.used, bitmap: state.bitmap }
     }
 
+    /// 发布用的记录：`slot` 是**当前活动槽的对面**（也就是下一次分配要写的那个槽）。
+    ///
+    /// **为什么不能直接用 `record()`**（ADR-328 实测）：
+    /// `transaction_target` 要求 `record.slot == current.root.slot 的对面`，
+    /// 而 `record()` 给的是 `self.active` —— 那正是上一次分配写完的槽。
+    /// 两者差一次换边：分配 N 次后 `active` 是「刚写完的」，而发布要的是「下一个」。
+    ///
+    /// 世代与位图沿用 `active` 的（那就是最新状态），只把 `slot` 换成对面。
+    pub const fn record_for_publish(&self) -> AllocatorRecord {
+        let state = self.state(self.active);
+        let target = match self.active { Slot::A => Slot::B, Slot::B => Slot::A };
+        AllocatorRecord { slot: target, generation: state.generation, used: state.used, bitmap: state.bitmap }
+    }
+
     pub fn restore_record(&mut self, record: AllocatorRecord) -> Result<(), AllocError> {
         if record.used > BLOCKS as u32 {
             return Err(AllocError::InvalidRecord);
