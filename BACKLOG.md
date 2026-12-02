@@ -26639,6 +26639,23 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- Firecracker 启动协议边界 ADR-320（提议，待裁决）：**两次自我更正**，都是实测推翻初稿。
+  **更正一**：初稿写「`acpi::init` 拿不到 RSDP 会 `log_fatal!`，那是硬阻断」——**错的**。
+  `log_fatal!` 展开是 `serial::line("fatal",…)`，只打日志不停止；`acpi::init` 失败后 `stage_acpi_and_pci()` 继续，
+  `pci::init` 收到 `mcfg_base=None` 会退回 CAM。真正的硬依赖是 **MADT**，三处 `let Some(m) = … else`
+  （`main.rs:424` 键盘、`main.rs:446` 鼠标、`ktests/driver/driver.rs:10`），无 MADT 时各自返回不 panic。
+  **更正二**：初稿写「Firecracker 走 Linux boot protocol」——**不准确**。
+  实测 `qemu-system-x86_64 -M microvm -kernel <aurora-kernel>` 直接报
+  `Error loading uncompressed kernel without PVH ELF Note`。要的是 **PVH ELF Note**（`XEN_ELFNOTE_PHYS32_ENTRY`），
+  入口处 `%ebx` 指向 `hvm_start_info`（Xen `arch-x86/hvm/start_info.h`：magic/version/flags/nr_modules/
+  modlist_paddr/cmdline_paddr/**rsdp_paddr**/memmap_paddr/memmap_entries/reserved）。
+  `rsdp_paddr` 是标准字段，宿主机不填就是 0 —— 那正是「无 ACPI」情形。
+  实测细节：`-M microvm` 不接受 pflash/OVMF，走 `tools/aurora.py run` 直接 `NOEMU`（qemu_rc=1）；
+  手动 `-kernel` 才拿到那条 PVH 报错。给 `tools/aurora.py` 加了 `AURORA_MACHINE` 环境变量开关（默认仍 q35，既有判定参数逐字不变）。
+  本片**没有实现 PVH 入口、没有跑通 microvm、没有安装 Firecracker**（`Get-Command firecracker` 与
+  `C:\firecracker\firecracker.exe` 都不存在）、**没有改内核代码**。
+  四个待裁决：是否允许新增第二条启动入口与 Limine 并存、内存图如何统一（`hvm_start_info.memmap` vs Limine `memmap`，
+  改 `mm` 触硬约束 1）、`virtio-mmio` 是否独立 ADR（涉 `DriverCtx`）、Firecracker 何时装。
 - TUF 链真实密码学 ADR-319：**删除 `placeholder_sign`（crc32c 混合，不是签名）**，换成 SHA-256 + Lamport 一次性签名。
   新增 `crates/host-aurorafs/src/sha256.rs`（FIPS 180-4，零依赖零 unsafe，与 `kernel/security/sign.rs` 是同一算法的两份独立实现）
   与 `lamport.rs`（私钥 seed→512 原像→公钥→按消息摘要 256 比特各交一侧原像）。

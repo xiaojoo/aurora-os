@@ -4871,7 +4871,9 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     vars_run.write_bytes(tpl.read_bytes())
 
     cmd = [
-        str(QEMU), "-M", "q35", "-m", QEMU_MEM, "-smp", QEMU_SMP, "-cpu", QEMU_CPU,
+        # ADR-320：`AURORA_MACHINE` 仅供无-ACPI 实测（如 microvm）。
+        # 默认仍是 q35，既有判定的启动参数逐字不变。
+        str(QEMU), "-M", os.environ.get("AURORA_MACHINE", "q35"), "-m", QEMU_MEM, "-smp", QEMU_SMP, "-cpu", QEMU_CPU,
     ]
     # §480：只有显式指定时才加 `-accel`。默认不加 ⇒ 既有判定的启动参数逐字不变。
     if QEMU_ACCEL:
