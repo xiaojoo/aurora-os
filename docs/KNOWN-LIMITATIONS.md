@@ -81,16 +81,20 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 AuroraFS 写入跑通了，但产品挂载点仍只读
+### 4.1 AuroraFS 可写挂载已接，但「写后立刻打开」仍失败
 
-- **缺什么**：ADR-328 之后，写入在 QEMU 里**完整跑通且跨重启可见**
-  （`data_lba=19 inode_lba=20 used=29→33 世代=8→9 写入=true 可读=true`，`判定=PASS`）。
-  但 `/aurora` 仍 `writable: false` —— 执行者跑通了，**产品挂载点没接**。
-- **为什么不补**：接线要改 `MOUNTS` 表并让 `fs_open` 的写路径调 `write_file`，
-  且第一次让**用户态程序**真的写 AuroraFS —— 需要新的 ktest 与判定行。
-  另外 `write_file` 目前只支持「新建文件」，覆盖已有文件走 `expect_inode: 0` 会撞 `AlreadyExists`。
-- **什么条件下重开**：`MOUNTS` 的 `/aurora` 改可写、`fs_open` 写路径接通、用户态写用例通过。
-- **仍未做**：页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除、真实断电注入。
+- **缺什么**：ADR-329 把 `/aurora` 改成 `writable: true`（新增第 5 份 `MOUNTS` 表），
+  放宽 62 处 `aurorafs-ro` 门控，并在 `fs_open` 的写分支里调 `write_file`。
+  **写入能力本身已验证**（`data_lba=23 inode_lba=24 used=33→37 世代=9→10 写入=true 可读=true`，内核级 ktest 过）。
+  但**产品路径的「写后立刻打开」失败**：`fs-open: aurora 打开失败 sub=/PRODWR.TXT err=Aurora`。
+- **为什么不补**：已排除挂载表 `writable`、`resolve` 的 `sub`、世代不一致三项；
+  但给 `aurorafs::open` 加的 mount 层日志**没有打出来**，说明失败发生在 `open` 之前或它的更早分支。
+  下一步要把 `open_node_product` 的写分支与后续 `open` 之间的每一步都加日志。
+- **什么条件下重开**：产品级 ktest `t_aurorafs_product_write` 三条判据全真。
+- **另一条待修**：该 ktest 第一版**依赖别的用例先写过盘**（`.ktests` 顺序由链接器决定），
+  违反 AGENTS.md「用例必须自足」。已补注释，但真正修复未做。
+- **仍未做**：用户态 `write` 连续落盘（当前只有「打开即写」，数据内容是内核固定探针串）、
+  页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除、真实断电注入、真机。
 
 ### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
 

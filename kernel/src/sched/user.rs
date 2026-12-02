@@ -1361,9 +1361,9 @@ fn kind_of(o: &crate::handle::ObjRef) -> u32 {
         crate::handle::ObjRef::VfsFile { .. } => KIND_FILE,
         #[cfg(feature = "fs-open")]
         crate::handle::ObjRef::VfsDir { .. } => KIND_DIR,
-        #[cfg(feature = "aurorafs-ro")]
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         crate::handle::ObjRef::AuroraFile { .. } => KIND_FILE,
-        #[cfg(feature = "aurorafs-ro")]
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         crate::handle::ObjRef::AuroraDir { .. } => KIND_DIR,
         crate::handle::ObjRef::Vmo { .. } => KIND_VMO,
         crate::handle::ObjRef::Job { .. } => KIND_JOB,
@@ -1818,7 +1818,7 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
     let (port, mut cursor, size) = match fs_open::open(name, fs_open::OPEN_READ_ONLY) {
         Ok(Opened::File { port, cursor, stat }) => (port, cursor, stat.size as usize),
         Ok(Opened::Dir { .. }) => return Some(exec_deny(name, "不是文件")),
-        #[cfg(feature = "aurorafs-ro")]
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         Ok(Opened::AuroraFile { .. }) | Ok(Opened::AuroraDir { .. }) =>
             return Some(exec_deny(name, "Aurora执行未支持")),
         Err(e) => {
@@ -3045,7 +3045,7 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
                 file_read_h(h, frame.rsi, want)
             }
         }
-        #[cfg(feature = "aurorafs-ro")]
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         ObjRef::AuroraFile { .. } => {
             let want = frame.rdx as usize;
             if want == 0 { return E_INVALID; }
@@ -4590,12 +4590,12 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             Some(node),
             crate::handle::grant_vfs_dir_node(owner, port, None, stat, state, rights, node),
         ),
-        #[cfg(feature = "aurorafs-ro")]
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         OpenedNode::AuroraFile { port, cursor, stat } => (
             None,
             crate::handle::grant_aurora_file(owner, port, cursor, stat, rights),
         ),
-        #[cfg(feature = "aurorafs-ro")]
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         OpenedNode::AuroraDir { port, state, stat } => (
             None,
             crate::handle::grant_aurora_dir(owner, port, stat, state, rights),

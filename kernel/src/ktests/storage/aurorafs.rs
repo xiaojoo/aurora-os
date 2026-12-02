@@ -1238,3 +1238,12 @@ ktest!(KT_AURORAFS_STORE, t_aurorafs_store);
 /// 这是 `write::execute` 第一次在 QEMU 里跑——之前它只在宿主测试里跑过。
 #[cfg(feature = "aurorafs-rw")]
 ktest!(KT_AURORAFS_WRITE_PRODUCT, t_aurorafs_write_product);
+
+/// ADR-329：产品路径（`fs_open` 的挂载表 + 写分支）的写。
+#[cfg(feature = "aurorafs-rw")]
+fn t_aurorafs_product_write() -> bool {
+    crate::filesystem::aurorafs::t_aurorafs_product_write()
+}
+
+#[cfg(feature = "aurorafs-rw")]
+ktest!(KT_AURORAFS_PRODUCT_WRITE, t_aurorafs_product_write);

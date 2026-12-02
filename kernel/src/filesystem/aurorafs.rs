@@ -238,7 +238,7 @@ const RECORD_A: u64 = 2;
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 const RECORD_B: u64 = 3;
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuroraEntry {
     pub path: [u8; host_aurorafs::namespace::PATH_FIELD_BYTES],
@@ -248,7 +248,7 @@ pub struct AuroraEntry {
     pub inode_lba: u64,
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 impl AuroraEntry {
     fn from_inode(inode: host_aurorafs::namespace::InodeRecord, lba: u64) -> Result<Self, super::vfs_ro::VfsError> {
         let size = u32::try_from(inode.size_bytes).map_err(|_| super::vfs_ro::VfsError::Aurora)?;
@@ -275,7 +275,7 @@ impl AuroraEntry {
     }
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuroraCursor {
     pub port: u8,
@@ -289,7 +289,7 @@ pub struct AuroraCursor {
     pub revision: u64,
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuroraDirState {
     pub port: u8,
@@ -301,7 +301,7 @@ pub struct AuroraDirState {
     pub revision: u64,
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 #[derive(Debug, Clone, Copy)]
 pub enum AuroraOpened {
     File { cursor: AuroraCursor, stat: AuroraEntry },
@@ -314,7 +314,7 @@ fn aurora_store(disk: &dyn Block) -> Result<BlockStore<'_>, super::vfs_ro::VfsEr
         .map_err(|_| super::vfs_ro::VfsError::Aurora)
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 fn map_namespace<E: core::fmt::Debug>(error: host_aurorafs::namespace::NamespaceError<E>) -> super::vfs_ro::VfsError {
     match &error {
         host_aurorafs::namespace::NamespaceError::Path(host_aurorafs::namespace::PathError::Invalid) =>
@@ -328,20 +328,29 @@ fn map_namespace<E: core::fmt::Debug>(error: host_aurorafs::namespace::Namespace
     }
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 fn map_store<E: core::fmt::Debug>(error: StoreError<E>) -> super::vfs_ro::VfsError {
     crate::log_warn!("aurorafs: 事务拒绝 {:?}", error);
     super::vfs_ro::VfsError::Aurora
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, super::vfs_ro::VfsError> {
     let store = aurora_store(disk)?;
     let selected = host_aurorafs::read_transaction(&store).map_err(map_store)?;
     let root_lba = selected.root.superblock.root_lba;
     let generation = selected.root.superblock.root_generation;
-    let namespace = host_aurorafs::namespace::Namespace::mount(&store, root_lba, generation)
-        .map_err(map_namespace)?;
+    let namespace = match host_aurorafs::namespace::Namespace::mount(&store, root_lba, generation) {
+        Ok(n) => n,
+        Err(e) => {
+            crate::log_info!(
+                "aurorafs-open: mount 失败 path={} root_lba={} gen={} slot={:?} sb_gen={} err={:?}",
+                path, root_lba, generation, selected.root.slot,
+                selected.root.superblock.generation, e
+            );
+            return Err(map_namespace(e));
+        }
+    };
     let Some((inode_lba, inode)) = namespace
         .lookup_at(path.as_bytes())
         .map_err(map_namespace)? else {
@@ -377,7 +386,7 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
     })
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 impl AuroraCursor {
     fn check_root<'a>(&self, disk: &'a dyn Block) -> Result<BlockStore<'a>, super::vfs_ro::VfsError> {
         let store = aurora_store(disk)?;
@@ -457,7 +466,7 @@ impl AuroraCursor {
     }
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 impl AuroraDirState {
     pub fn advance(&mut self, disk: &dyn Block) -> Result<Option<AuroraEntry>, super::vfs_ro::VfsError> {
         if self.exhausted {
@@ -843,6 +852,43 @@ pub fn t_aurorafs_write_product() -> bool {
         "aurorafs-write: data_lba={} inode_lba={} used={}→{} 世代={}→{} 写入={} 可读={} ⇒ {}",
         data_lba, inode_lba, used_before, after.allocator.used,
         before.root.superblock.generation, after.root.superblock.generation, write_ok, readable, ok
+    );
+    ok
+}
+/// ADR-329：**产品路径**的写 —— 走 `open_node_product(..., OPEN_WRITE)`。
+///
+/// 与 `t_aurorafs_write_product` 的区别：那条直接调 `write_file`，
+/// 这条走**用户态真正会走的那条路**（`fs_open` 的挂载表解析 + 写分支）。
+/// 前者证明「写能力在」，后者证明「产品路径接上了」。
+/// ADR-329：**产品路径**的写 —— 走 `open_node_product(..., OPEN_WRITE)`。
+///
+/// 与 `t_aurorafs_write_product` 的区别：那条直接调 `write_file`，
+/// 这条走**用户态真正会走的那条路**（`fs_open` 的挂载表解析 + 写分支）。
+///
+/// **用例必须自足**（AGENTS.md）：`.ktests` 的顺序由链接器决定，不能假设别的用例已经写过盘。
+/// 第一版就是靠「另一个用例碰巧先跑过」才显得能过，实际先跑时报 `产品写=false`。
+#[cfg(feature = "aurorafs-rw")]
+pub fn t_aurorafs_product_write() -> bool {
+    // ① 挂载点必须可写（ADR-329 改了 MOUNTS）
+    let writable = crate::filesystem::fs_open::MOUNTS
+        .iter()
+        .any(|m| m.prefix == "/aurora" && m.writable);
+    // ② 产品路径的写必须成功（用一个**本用例独有**的路径，避免与别的用例抢名）
+    let opened = crate::filesystem::fs_open::open_node_product(
+        "/aurora/PRODWR.TXT",
+        crate::filesystem::fs_open::OPEN_WRITE,
+    )
+    .is_ok();
+    // ③ 写完之后按只读打开必须查得到（否则「写成功」是假的）
+    let readable = crate::filesystem::fs_open::open_node_product(
+        "/aurora/PRODWR.TXT",
+        crate::filesystem::fs_open::OPEN_READ_ONLY,
+    )
+    .is_ok();
+    let ok = writable && opened && readable;
+    crate::log_info!(
+        "aurorafs-prodwrite: 挂载可写={} 产品写={} 写后可读={} ⇒ {}",
+        writable, opened, readable, ok
     );
     ok
 }

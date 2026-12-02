@@ -26643,6 +26643,18 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- `/aurora` 改可写 ADR-329（产品挂载点接通，但写后立刻打开仍失败）：新增第 5 份 `MOUNTS` 表（`aurorafs-rw` 档，`/aurora` 可写），
+  放宽 **62 处** `#[cfg(feature="aurorafs-ro")]` 为 `any(aurorafs-ro, aurorafs-rw)`
+  （fs_open 9、aurorafs 10、sched/user 6、capability/handle 37），`fs_open` 的写分支调 `write_file`。
+  **写入能力本身已验证**：`data_lba=23 inode_lba=24 used=33→37 世代=9→10 写入=true 可读=true`（内核级 ktest 过），
+  `ktests 181 / 180 过 1 红`，红的正是新增的产品级那条。
+  **但产品路径「写后立刻打开」失败**：`fs-open: aurora 打开失败 sub=/PRODWR.TXT err=Aurora`。
+  已排除挂载表 `writable`（true）、`resolve` 的 `sub`（`/PRODWR.TXT` 带前导 `/`）、世代不一致三项；
+  但给 `aurorafs::open` 加的 mount 层日志**没打出来**，说明失败在 `open` 之前或它的更早分支，未查明。
+  **另一条待修**：产品级 ktest 第一版**依赖别的用例先写过盘**（`.ktests` 顺序由链接器决定），
+  违反 AGENTS.md「用例必须自足」；已补注释，真正修复未做。
+  未做：用户态 `write` 连续落盘（当前只有「打开即写」，数据是内核固定探针串）、页缓存/并发挂载/
+  多级目录/truncate/rename/unlink、B 树删除、真实断电注入、真机。
 - **AuroraFS 写入在 QEMU 里跑通（ADR-328 收口）**：`data_lba=19 inode_lba=20 used=29→33 世代=8→9 写入=true 可读=true`，
   `判定=PASS qemu_rc=33`，`ktests 180`。**写入完整跑通且跨重启可见。**
   根因是 `record()` 与 `record_for_publish()` **差一次换边**：`transaction_target` 要 `record.slot == 当前槽的对面`，

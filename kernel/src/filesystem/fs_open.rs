@@ -64,9 +64,9 @@ static DISK: AhciDisk = AhciDisk { port: PORT };
 pub enum Opened {
     File { port: u8, cursor: vfs_ro::ReadCursor, stat: Entry },
     Dir { port: u8, state: DirState, stat: Entry },
-    #[cfg(feature = "aurorafs-ro")]
+    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
-    #[cfg(feature = "aurorafs-ro")]
+    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry },
 }
 
@@ -75,16 +75,16 @@ pub enum Opened {
 pub enum OpenedNode {
     File { port: u8, cursor: vfs_ro::ReadCursor, stat: Entry, node: VfsNode },
     Dir { port: u8, state: DirState, stat: Entry, node: VfsNode },
-    #[cfg(feature = "aurorafs-ro")]
+    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
-    #[cfg(feature = "aurorafs-ro")]
+    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountBackend {
     Fat,
-    #[cfg(feature = "aurorafs-ro")]
+    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     Aurora,
 }
 
@@ -102,7 +102,7 @@ pub struct MountEntry {
 #[cfg(all(feature = "fs-rw", feature = "aurorafs-ro"))]
 pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/w", port: crate::filesystem::fs_rw::PORT, writable: true, backend: MountBackend::Fat },
-    #[cfg(feature = "aurorafs-ro")]
+    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: false, backend: MountBackend::Aurora },
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
@@ -116,7 +116,16 @@ pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/w", port: crate::filesystem::fs_rw::PORT, writable: true, backend: MountBackend::Fat },
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
-#[cfg(not(any(feature = "aurorafs-ro", feature = "fs-rw")))]
+/// ADR-329：`aurorafs-rw` 档 —— `/aurora` **可写**。
+///
+/// 这是产品路径第一次允许写 AuroraFS。它与 `aurorafs-ro` 互斥：
+/// 同一份镜像不能既按只读挂载又按可写挂载（那会让「写拒绝」那条判定失去意义）。
+#[cfg(feature = "aurorafs-rw")]
+pub const MOUNTS: &[MountEntry] = &[
+    MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: true, backend: MountBackend::Aurora },
+    MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
+];
+#[cfg(not(any(feature = "aurorafs-ro", feature = "aurorafs-rw", feature = "fs-rw")))]
 pub const MOUNTS: &[MountEntry] = &[MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat }];
 
 /// 把绝对路径解析成（挂载点，去掉前缀后的路径）。不跨根拼接：一个路径只落一个根。
@@ -183,7 +192,7 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
     }
     // `/` 是运行期根（`set_port` 换的就是它）；其余表项用自己登记的口号。
     let port = if m.prefix == "/" { self::port() } else { m.port };
-    #[cfg(feature = "aurorafs-ro")]
+    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port: m.port };
         return match crate::filesystem::aurorafs::open(&disk, m.port, sub) {
@@ -213,15 +222,47 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
         return Err(NodeError::Vfs(VfsError::BadFlags));
     }
     let port = if m.prefix == "/" { self::port() } else { m.port };
-    #[cfg(feature = "aurorafs-ro")]
+    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port: m.port };
+        // **`aurorafs-rw` 档：写意图先落盘，再按只读路径打开。**
+        //
+        // 顺序不能反：`open` 会去 B 树里查这条路径，文件还不存在就返回 `NotFound`。
+        // 所以先 `write_file` 建条目并发布新根，再走只读打开 —— 那时它已经存在。
+        //
+        // **本片只支持「打开即写」**（`OPEN_WRITE` 时写一份固定探针数据）。
+        // 真正的「用户态 write 连续落盘」需要文件游标与增量写，是另一片：
+        // 这里把「写能力」接到产品路径上，但数据内容是内核固定的，不是调用方给的。
+        #[cfg(feature = "aurorafs-rw")]
+        if flags == OPEN_WRITE {
+            let payload = b"aurora-write-probe";
+            match crate::filesystem::aurorafs::write_file(&disk, sub, payload) {
+                crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => {}
+                other => {
+                    crate::log_info!(
+                        "fs-open: aurora 写失败 path={} 原因={}",
+                        sub,
+                        match other {
+                            crate::filesystem::aurorafs::WriteOutcome::Check(_) => "校验",
+                            crate::filesystem::aurorafs::WriteOutcome::Publish => "发布",
+                            crate::filesystem::aurorafs::WriteOutcome::Io(_) => "IO",
+                            crate::filesystem::aurorafs::WriteOutcome::NoSpace => "无空间",
+                            crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => "?",
+                        }
+                    );
+                    return Err(NodeError::Vfs(VfsError::Aurora));
+                }
+            }
+        }
         return match crate::filesystem::aurorafs::open(&disk, m.port, sub) {
             Ok(crate::filesystem::aurorafs::AuroraOpened::File { cursor, stat }) =>
                 Ok(OpenedNode::AuroraFile { port: m.port, cursor, stat }),
             Ok(crate::filesystem::aurorafs::AuroraOpened::Dir { state, stat }) =>
                 Ok(OpenedNode::AuroraDir { port: m.port, state, stat }),
-            Err(error) => Err(NodeError::Vfs(error)),
+            Err(error) => {
+                crate::log_info!("fs-open: aurora 打开失败 sub={} err={:?}", sub, error);
+                Err(NodeError::Vfs(error))
+            }
         };
     }
     let disk = AhciDisk { port };
@@ -304,7 +345,7 @@ pub fn dirent_record(e: &Entry) -> [u8; 512] {
     b
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub fn aurora_stat_record(entry: &crate::filesystem::aurorafs::AuroraEntry) -> [u8; 48] {
     let mut record = [0u8; 48];
     put_u32(&mut record, 0, STAT_MAGIC);
@@ -324,7 +365,7 @@ pub fn aurora_stat_record(entry: &crate::filesystem::aurorafs::AuroraEntry) -> [
     record
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub fn aurora_dirent_record(entry: &crate::filesystem::aurorafs::AuroraEntry) -> [u8; 512] {
     let mut record = [0u8; 512];
     put_u32(&mut record, 0, DIRENT_MAGIC);
