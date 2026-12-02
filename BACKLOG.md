@@ -26578,6 +26578,7 @@ PASS，按环境形状记“不归因”，判据不动。
 - **2026-12-02 六轮（各页统一大图标页头）**：19 个设置页的标题从「17/20px 纯文字」换成 `PageHeader`（64×64 强调色图标块 + 24px 标题 + 12.5px 副标题），与总览页一致；副标题按页归类（显示/声音/网络/账户/系统各自的既有菜单副标题）。子页（Wi-Fi、VPN、防火墙、用户、存储池、应用列表、更新、疑难解答、环境变量）的返回行保留在页头之上。复拍总览 / 显示与外观 / 声音 / 存储与备份 / Wi-Fi / 系统与诊断 + 1280×800 桌面态，`check` 28/28 全绿（新增 `check-known-limitations-fresh`）。
 - **2026-12-02 七轮（左右留白对齐）**：内容区左内边距 46→20px。原因是侧栏卡片自己还有 12px 右内边距，左侧实际视觉间隙是「12 + 内容区左内边距」，右侧只有「内容区右内边距」；取 20 后两侧都是 32px。像素实测（y=400 一行扫色）：侧栏卡片右缘 x=392 → 内容卡片左缘 x=428 之间 35px 空档，内容卡片右缘 x=1125 → 窗口内缘 x=1157 之间 31px，两边一致。
 - **2026-12-02 八轮（二级页去掉大图标）**：`PageHeader` 新增 `show-icon`（默认 true）。Wi-Fi / VPN / 防火墙 / 用户与凭据 / 存储池与快照 / 已安装应用 / 更新历史 / 疑难解答 / 环境变量 九个二级页改为 `show-icon: false`——只留 24px 标题 + 副标题，「‹ 返回 + 面包屑」那一行在上方，与一级页的大图标页头区分开。复拍存储池与快照 / Wi-Fi / 用户与凭据三页，`check` 28/28 仍全绿。
+- **2026-12-02 九轮（二级页只留面包屑）**：新增 `components/breadcrumb.slint`，二级页的标题区只剩一行面包屑——「‹ 上级 / 当前页」，上级那一段是 `TouchArea`（hover 有底色、可点，点了调 `back()` 回上一层），当前页是灰字不可点。九个二级页（Wi-Fi / VPN / 防火墙 / 用户与凭据 / 存储池与快照 / 已安装应用 / 更新历史 / 疑难解答 / 环境变量）原来那行「‹ 返回」按钮 + 24px 大标题 + 副标题全部删掉。**真实点击验证**：预览器打开 VPN 页后点面包屑上的「网络与防火墙」，页面确实跳回网络与防火墙（截图对比前后两帧）。`check` 28/28 仍全绿。
 
 
 ## 605. 宿主 Slint 桌面 UI 高保真续迁（2026-11-30）【部分验证】
@@ -26641,6 +26642,24 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- `PublishRoot` 接线 ADR-324：AuroraFS 写入**跨重启可见**；142 测试、3 变异精确变红；**并发现一个必须先修的真缺陷**。
+  **又一次同类教训**：`host_aurorafs::publish_root` 早就实现了（内核只是转发），缺的是执行者不调用它。
+  这已是第三次：ADR-318（virtio 多扇区）、ADR-323（B 树插入）、本片（publish_root）——
+  **读文档得出的缺口，代码里往往已经存在。**
+  实现：`Step::PublishRoot` 构造 `generation+1`、`root_lba=*root` 的 `Superblock`，调 `publish_root` 写非活动槽 → flush → 更新内存 `Selection`。
+  这是整条链唯一的原子点：前面失败旧槽有效，这一步之后失败新槽已是更新的一代，下次挂载选它 —— 要么旧要么新，不会半新半旧。
+  两条旧断言自己变红且都是**正确的新事实**：写次数 5→6（多写一个 superblock 槽）、
+  flush 次数 2→**3**（`publish_root` 内部自己 flush 一次；不是冗余，`FlushAfterPublish` 是第二道）。
+  `cargo test -p host-aurorafs` **142 passed**；宿主总数 484→**487**。
+  三条变异精确变红且 `ran: true`：M12 generation 不前进（6 条红）、M13 不更新内存 selection、M14 root_lba 发布成旧值。
+  **变异检测器这次修对了**：ADR-323 §5.1 的坑是用 `'error:' not in txt` 判编译成功，而 cargo 测试失败时也打印
+  `error: test failed`；改成判「有 `test result` 行」后三条全部 `ran: true`。
+  **发现一个真缺陷（重要）**：`PublishRoot` 只发布了 superblock，**没发布 `AllocatorRecord`（位图）**。
+  后果：重启后 `read_transaction` 读到的 allocator 是空的，**会把已用块再分配一次 ⇒ 数据互相覆盖**。
+  专门写了 `allocator_state_is_not_published_yet_so_restart_loses_it` 记录它（断言「重启后 used == 0」），
+  一旦有人把 allocator 发布补上这条会红，那时改成「重启后 used 不丢」即可 —— 让缺陷**可被机器看见**而不是埋在代码里。
+  **在此之前开 `/aurora` 可写 = 让用户写一个重启后数据互相覆盖的文件系统**，所以仍 `writable: false`。
+  未做：allocator 发布接线、执行者接进内核产品路径、页缓存/并发挂载/多级目录/truncate/rename/unlink、B 树删除、没跑 QEMU。
 - B 树插入接线 ADR-323：AuroraFS 写入**变为可见**。
   **先更正 ADR-321/322 的一句话**：我写「B 树插入没做」——**不准确**。`btree.rs` 里 `BTree::insert`/
   `insert_at`/`insert_leaf`/`insert_internal`/`write_new` 全都已实现，`write_new` 每次 `allocate()` 新块**就是 COW 路径复制**，
