@@ -43,17 +43,16 @@
 W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_protections()` 开完读回 CR4 复核，
 `fault-no-smap` 负样本让「没开成不启动」变红）—— 这两项**有证据**，列在这里是为了避免被误当成缺口。
 
-### 1.4 清单签名链的「签名」是占位实现，不是密码学
+### 1.4 TUF 链的盘上布局装不下真实签名
 
-- **缺什么**：`crates/host-aurorafs/src/tuf.rs` 的 `placeholder_sign()` 是 crc32c 混合，
-  **不是签名**。它挡得住「改了内容忘了改签名」，挡不住「知道算法就能重算」。
-- **为什么不补**：该 crate 是 `no_std` 且零依赖，没有 Ed25519。
-  真实验签在 `kernel/src/security/sign.rs`（ADR-033）。
-  本模块验证的是**链的结构正确性**，不是安全强度。
-- **什么条件下重开**：决定引入 Ed25519（需裁决依赖），或复用 `security/sign.rs` 的一次性签名。
-- **另一个缺口**：`verify_chain()` 目前**只有宿主测试在调**，
-  内核 `update_gate.rs` 仍用旧的 `verify_boot_candidate()`，接线需新的盘上四层清单格式。
-
+- **缺什么**：盘上布局仍是 ADR-317 的「一层一扇区」，而一层 Lamport 签名是 **8 KiB = 16 扇区**。
+  所以 `tuf-chain-gate` 档现在跑的是**结构校验**（`verify_chain`），不是真实验签。
+- **为什么不补**：签名 8 KiB、公钥 16 KiB，四层链就是 32 KiB 签名 + 64 KiB 公钥。
+  盘上格式怎么排（一层 16 扇区？签名与层头分开？公钥改用 Merkle 树压到 32 字节？）
+  是个需要单独裁决的设计问题，不是「多读几个扇区」能了结的。
+- **什么条件下重开**：ADR-317 的扇区格式被替换（ADR-319 §6 未决 1）。
+- **另一个仍未做的**：Lamport 的一次性要求「每版本换 seed」，当前只有测试里手工按角色区分，
+  没有自动化轮换（ADR-319 §6 未决 2）。
 ## 2. 启动与更新
 
 ### 2.1 验签只检测不拒启
@@ -116,6 +115,14 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 **为什么单列一节**：BACKLOG §589 写「未交付」、§591 写「交付」但结尾写「未提交 Git」，
 两条记录**都过期了**（后来提交了）。只读 BACKLOG 的某一段会把已交付的东西记成缺口，
 进而重复投入。**查缺口必须以 `git log -S` 与实跑为准。**
+
+### 5.2 TUF 链的签名 —— **已换成真实密码学**
+
+- ADR-316 的 `placeholder_sign()`（crc32c 混合，不是签名）已**删除**。
+- 换成 `crates/host-aurorafs/src/{sha256,lamport}.rs`（ADR-319）：SHA-256 + Lamport 一次性签名。
+- SHA-256 对三条 FIPS 180-4 官方向量（`abc`、空串、448 位）；Lamport 有 8192 次逐字节翻转的量具自证。
+- `cargo test -p host-aurorafs` **125 passed**。
+- **仍未做**：盘上布局装不下 8 KiB 签名（见 §1.4）、seed 轮换未自动化。
 ## 6. 维护约定
 
 - 本文件**不**列外部条件阻塞项（那些在 `docs/release/RELEASE-CHECKLIST.md` 的 `blocked-external`）。

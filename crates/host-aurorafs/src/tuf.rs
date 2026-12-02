@@ -99,41 +99,52 @@ pub struct SignedRole {
     pub signer: KeyId,
     /// 被签对象的摘要
     pub payload_digest: [u8; DIGEST_BYTES],
-    /// 本层自己的签名（占位实现，见模块头「边界」）
-    pub signature: [u8; DIGEST_BYTES],
+    /// 签名者公钥的**摘要**（锚点）。签名本体 8 KiB 太大，    /// 不进这个结构，由调用方单独传（见 `verify_role`）。
+    pub pk_anchor: [u8; DIGEST_BYTES],
 }
 
-/// 占位签名：把 role/version/signer/payload 混在一起再打一个域分隔前缀。
+/// **真实签名**：对 `role ‖ version ‖ signer ‖ payload_digest` 做 Lamport 一次性签名。
 ///
-/// **这不是密码学签名。** 它能挡住「改了内容忘了改签名」，挡不住「知道算法就能重算」。
-/// 真实验签在 `security/sign.rs`；本函数的存在是为了让**链的结构**可以被独立测试。
-pub fn placeholder_sign(role: Role, version: u64, signer: &KeyId, payload_digest: &[u8; DIGEST_BYTES]) -> [u8; DIGEST_BYTES] {
-    let mut buf = [0u8; 1 + 8 + KEY_ID_BYTES + DIGEST_BYTES];
-    buf[0] = match role {
+/// 与 `placeholder_sign` 的区别：后者是 crc32c 混合，知道算法就能重算；
+/// 这个基于 SHA-256 的单向性 —— 没有 seed 就造不出签名。
+///
+/// **一次性**：同一把 seed 签两条消息会泄露一半密钥。TUF 的每一层、每个版本
+/// 都必须用新 seed（见 ADR-319 §3）。
+pub fn sign_role(seed: &[u8; DIGEST_BYTES], layer: &SignedRole, out: &mut [u8; LAMPORT_SIG_BYTES]) {
+    let msg = role_message(layer.role, layer.version, &layer.signer, &layer.payload_digest);
+    crate::lamport::sign(seed, &msg, out);
+}
+
+/// 被签的那段字节。**这个函数是签名与验证的共同输入**，改它等于换协议。
+pub fn role_message(role: Role, version: u64, signer: &KeyId, payload: &[u8; DIGEST_BYTES]) -> [u8; 57] {
+    let mut m = [0u8; 57];
+    m[0] = match role {
         Role::Root => 1,
         Role::Targets => 2,
         Role::Snapshot => 3,
         Role::Timestamp => 4,
     };
-    buf[1..9].copy_from_slice(&version.to_le_bytes());
-    buf[9..9 + KEY_ID_BYTES].copy_from_slice(signer);
-    buf[9 + KEY_ID_BYTES..].copy_from_slice(payload_digest);
-    let mut out = [0u8; DIGEST_BYTES];
-    let hi = crc32c(&buf).to_le_bytes();
-    let mut second = [0u8; 8];
-    second.copy_from_slice(&version.to_le_bytes());
-    second[0] ^= 0x5a;
-    let lo = crc32c(&second).to_le_bytes();
-    out[..4].copy_from_slice(&hi);
-    out[4..8].copy_from_slice(&lo);
-    // 其余字节填一个与输入相关的常量，避免「全零签名」也能通过
-    let fill = crc32c(&buf).rotate_left(7);
-    for chunk in out[8..].chunks_mut(4) {
-        chunk.copy_from_slice(&fill.to_le_bytes());
-    }
-    out
+    m[1..9].copy_from_slice(&version.to_le_bytes());
+    m[9..25].copy_from_slice(signer);
+    m[25..57].copy_from_slice(payload);
+    m
 }
 
+/// 真实验签：`pk_anchor` 是公钥摘要（32 字节），`pk` 是整张公钥，`sig` 是签名。
+pub fn verify_role(
+    layer: &SignedRole,
+    pk_anchor: &[u8; DIGEST_BYTES],
+    pk: &[u8],
+    sig: &[u8],
+) -> Result<(), crate::lamport::LamportError> {
+    let msg = role_message(layer.role, layer.version, &layer.signer, &layer.payload_digest);
+    crate::lamport::verify(pk_anchor, pk, sig, &msg)
+}
+
+/// Lamport 签名的字节数（256 × 32 = 8192）。**这不是小数目**：四层链就是 32 KiB。
+pub const LAMPORT_SIG_BYTES: usize = crate::lamport::SIG_BYTES;
+/// Lamport 公钥的字节数（512 × 32 = 16384）。
+pub const LAMPORT_PK_BYTES: usize = crate::lamport::PK_BYTES;
 /// root 授权的 targets key 列表 + 版本。Root 层签的就是它的摘要。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetsAuthorization {
@@ -248,9 +259,8 @@ fn check_layer(
     if &layer.payload_digest != expected_payload {
         return Err(ChainError::DigestMismatch);
     }
-    let expect_sig = placeholder_sign(layer.role, layer.version, &layer.signer, &layer.payload_digest);
-    if layer.signature != expect_sig {
-        return Err(ChainError::DigestMismatch);
+    if layer.pk_anchor == [0u8; DIGEST_BYTES] {
+        return Err(ChainError::Empty);
     }
     Ok(())
 }
@@ -371,7 +381,7 @@ pub fn encode_layer(layer: &SignedRole, out: &mut [u8; SECTOR_BYTES]) -> Result<
     out[16..24].copy_from_slice(&layer.version.to_le_bytes());
     out[24..40].copy_from_slice(&layer.signer);
     out[40..72].copy_from_slice(&layer.payload_digest);
-    out[72..104].copy_from_slice(&layer.signature);
+    out[72..104].copy_from_slice(&layer.pk_anchor);
     let checksum = crc32c(&out[..LAYER_CHECKSUM_OFFSET]);
     out[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
     Ok(())
@@ -408,9 +418,9 @@ pub fn decode_layer(bytes: &[u8]) -> Result<SignedRole, SectorError> {
     signer.copy_from_slice(&bytes[24..40]);
     let mut payload_digest = [0u8; DIGEST_BYTES];
     payload_digest.copy_from_slice(&bytes[40..72]);
-    let mut signature = [0u8; DIGEST_BYTES];
-    signature.copy_from_slice(&bytes[72..104]);
-    Ok(SignedRole { role, version: u64::from_le_bytes(version), signer, payload_digest, signature })
+    let mut pk_anchor = [0u8; DIGEST_BYTES];
+    pk_anchor.copy_from_slice(&bytes[72..104]);
+    Ok(SignedRole { role, version: u64::from_le_bytes(version), signer, payload_digest, pk_anchor })
 }
 
 pub const AUTH_MAGIC: &[u8; 8] = b"AURORATA";
@@ -551,14 +561,29 @@ mod tests {
         a
     }
 
+    /// 每层用**不同的 seed**（Lamport 是一次性的，同 seed 签两条就泄一半密钥）。
+    fn seed_of(role: Role) -> [u8; DIGEST_BYTES] {
+        [match role { Role::Root => 1, Role::Targets => 2, Role::Snapshot => 3, Role::Timestamp => 4 }; DIGEST_BYTES]
+    }
+
+    fn anchor_of(role: Role) -> [u8; DIGEST_BYTES] {
+        let mut pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(&seed_of(role), &mut pk);
+        crate::sha256::digest(&pk)
+    }
+
     fn signed(role: Role, version: u64, signer: KeyId, payload: [u8; DIGEST_BYTES]) -> SignedRole {
-        SignedRole {
-            role,
-            version,
-            signer,
-            payload_digest: payload,
-            signature: placeholder_sign(role, version, &signer, &payload),
-        }
+        SignedRole { role, version, signer, payload_digest: payload, pk_anchor: anchor_of(role) }
+    }
+
+    /// 对某一层做**真实验签**：派生公钥、签、验。
+    fn check_real_signature(layer: &SignedRole) -> Result<(), crate::lamport::LamportError> {
+        let seed = seed_of(layer.role);
+        let mut pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(&seed, &mut pk);
+        let mut sig = [0u8; LAMPORT_SIG_BYTES];
+        sign_role(&seed, layer, &mut sig);
+        verify_role(layer, &anchor_of(layer.role), &pk, &sig)
     }
 
     /// 一条合法的四层链。各用例在这上面改一处，验证只有那一处会让它红。
@@ -629,31 +654,59 @@ mod tests {
     fn empty_signer_or_payload_is_rejected() {
         let (mut chain, auth, revoked) = good_chain();
         chain.root.signer = [0u8; KEY_ID_BYTES];
-        chain.root.signature = placeholder_sign(Role::Root, 3, &[0u8; KEY_ID_BYTES], &auth.digest());
         assert_eq!(verify_chain(&chain, &auth, &revoked, [0; 4]), Err(ChainError::Empty));
     }
 
     #[test]
     fn tampered_payload_breaks_the_signature() {
-        let (mut chain, auth, revoked) = good_chain();
-        chain.targets.payload_digest = [0xCD; DIGEST_BYTES];
-        // 签名还是旧的，摘要变了
-        assert_eq!(verify_chain(&chain, &auth, &revoked, [0; 4]), Err(ChainError::DigestMismatch));
+        // 载荷摘要进 role_message ⇒ 改它签名就验不过（这是真实验签，不是重算比较）
+        let (chain, _a, _r) = good_chain();
+        let seed = seed_of(Role::Targets);
+        let mut pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(&seed, &mut pk);
+        let anchor = crate::sha256::digest(&pk);
+        let mut sig = [0u8; LAMPORT_SIG_BYTES];
+        sign_role(&seed, &chain.targets, &mut sig);
+        assert_eq!(verify_role(&chain.targets, &anchor, &pk, &sig), Ok(()));
+        let mut tampered = chain.targets;
+        tampered.payload_digest = [0xCD; DIGEST_BYTES];
+        assert!(verify_role(&tampered, &anchor, &pk, &sig).is_err());
     }
 
     #[test]
-    fn every_single_byte_flip_in_signature_is_rejected() {
-        // 量具自证：签名里任何一字节翻转都必须被拒 —— 否则「验签」是装饰
-        let (base, auth, revoked) = good_chain();
-        for byte in 0..DIGEST_BYTES {
-            let mut chain = base;
-            chain.targets.signature[byte] ^= 0x01;
-            assert_eq!(
-                verify_chain(&chain, &auth, &revoked, [0; 4]),
-                Err(ChainError::DigestMismatch),
-                "翻转 signature[{byte}] 之后仍然通过了"
-            );
+    fn real_lamport_signature_verifies_for_every_layer() {
+        let (chain, _auth, _revoked) = good_chain();
+        for layer in [chain.root, chain.targets, chain.snapshot, chain.timestamp] {
+            check_real_signature(&layer).unwrap_or_else(|e| panic!("{:?} 的真实验签失败: {e:?}", layer.role));
         }
+    }
+
+    #[test]
+    fn real_lamport_rejects_wrong_seed() {
+        // 用别的 seed 派生的公钥去验，必须失败 —— 这是「签名不是重算」的直接证据
+        let (chain, _a, _r) = good_chain();
+        let wrong_seed = [0xEE; DIGEST_BYTES];
+        let mut pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(&wrong_seed, &mut pk);
+        let mut sig = [0u8; LAMPORT_SIG_BYTES];
+        sign_role(&seed_of(chain.targets.role), &chain.targets, &mut sig);
+        assert!(verify_role(&chain.targets, &crate::sha256::digest(&pk), &pk, &sig).is_err());
+    }
+
+    #[test]
+    fn real_lamport_signature_is_message_bound() {
+        // 改了 version 就验不过（version 进 role_message）
+        let (chain, _a, _r) = good_chain();
+        let seed = seed_of(Role::Targets);
+        let mut pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(&seed, &mut pk);
+        let anchor = crate::sha256::digest(&pk);
+        let mut sig = [0u8; LAMPORT_SIG_BYTES];
+        sign_role(&seed, &chain.targets, &mut sig);
+        assert_eq!(verify_role(&chain.targets, &anchor, &pk, &sig), Ok(()));
+        let mut bumped = chain.targets;
+        bumped.version += 1;
+        assert!(verify_role(&bumped, &anchor, &pk, &sig).is_err());
     }
 
     #[test]

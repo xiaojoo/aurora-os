@@ -26575,6 +26575,7 @@ PASS，按环境形状记“不归因”，判据不动。
 - **2026-12-02 三轮（间距与分隔线）**：`OptionRow` 与 `SidebarRow` 都恢复 1px 横向分隔线（通栏、`Theme.divider` 调亮到 `#2B3446`——原 `#202634` 在卡片底上几乎看不见，等于没画）；选中行下方不画线，强调色块自己就是分界。卡片标题与第一行间隙 4→18px，页面头与卡片间距 14→18px；侧栏分组标题高度 28→36px 并垂直居中，正好落在上下两张卡片之间的空白里；行间距 4px、行高 40px，12 条仍一屏放得下。行内图标块底色 `#232B3A`→`#283142`，在卡片上能看出是一层。复拍总览 + 1280×800 桌面态，`check` 27/27 仍全绿。
 - **2026-12-02 四轮（分组标题移出卡片）**：`Section` 的标题从卡片内部搬到卡片**外面**，样式和左侧菜单的分组标题完全一致（11px 灰字、无图标、无底色块），这段高度同时充当上下两张卡片之间的留白；卡片里只剩内容行。原先 18 个页面里给 `Section` 传的 `icon-source` / `has-icon` / `icon-tint` 共 100 行随之删除（`Section` 不再接受这三个属性）。卡片内上/下内边距 12/10 → 6/6，页面级间距统一 14px。复拍总览 / 存储与备份 / 声音 + 1280×800 桌面态，`check` 27/27 仍全绿。
 - **2026-12-02 五轮（菜单项高亮内缩 + 底部分隔线）**：`SidebarRow` 拆成两层——高亮块（选中/hover）在行内四周内缩 3px、底部多留 3px，和分隔线之间留出间隙；底部分隔线从图标右侧起画、右端内缩，**选中行自己不画线**（强调色块与下一行之间留白），与用户给的第二张图一致。另外发现 1280×800 桌面下工作区只有 676px，写死 790px 的窗口会被裁掉底部：`win-height` 改成 `Math.min(790px, area-height - 8px)`，侧栏行高/分组标题同步收窄到 34/38/22px 使 12 条仍一屏放下，`ScrollArea` 重新打开滚动条作兜底。复拍桌面态与设置页预览，`check` 27/27 仍全绿。
+- **2026-12-02 六轮（各页统一大图标页头）**：19 个设置页的标题从「17/20px 纯文字」换成 `PageHeader`（64×64 强调色图标块 + 24px 标题 + 12.5px 副标题），与总览页一致；副标题按页归类（显示/声音/网络/账户/系统各自的既有菜单副标题）。子页（Wi-Fi、VPN、防火墙、用户、存储池、应用列表、更新、疑难解答、环境变量）的返回行保留在页头之上。复拍总览 / 显示与外观 / 声音 / 存储与备份 / Wi-Fi / 系统与诊断 + 1280×800 桌面态，`check` 28/28 全绿（新增 `check-known-limitations-fresh`）。
 
 
 ## 605. 宿主 Slint 桌面 UI 高保真续迁（2026-11-30）【部分验证】
@@ -26638,6 +26639,22 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- TUF 链真实密码学 ADR-319：**删除 `placeholder_sign`（crc32c 混合，不是签名）**，换成 SHA-256 + Lamport 一次性签名。
+  新增 `crates/host-aurorafs/src/sha256.rs`（FIPS 180-4，零依赖零 unsafe，与 `kernel/security/sign.rs` 是同一算法的两份独立实现）
+  与 `lamport.rs`（私钥 seed→512 原像→公钥→按消息摘要 256 比特各交一侧原像）。
+  为什么不用 Ed25519：本 crate 是 no_std 零依赖，Ed25519 要域运算与常数表；Lamport 只要 SHA-256，
+  而内核侧 ADR-033 已在用同一套 —— **复用已在生产路径验证过的算法比引入新依赖更安全**。
+  `cargo test -p host-aurorafs` **125 passed**（ADR-317 的 110 + SHA-256 5 + Lamport 6 + 真实验签 4）；宿主总数 457→**470**。
+  SHA-256 对三条 FIPS 180-4 官方向量（`abc`、空串、448 位=56 字节，正好踩补位边界）；
+  Lamport 有量具自证：逐字节翻转 8192 字节签名，8192 次必须全被拒（耗时 9.5 秒）。
+  四条变异精确变红：M1 SHA-256 轮常数错一个 ⇒ 三条 FIPS 向量红；M2 不查锚点 ⇒ `wrong_anchor_...`；
+  M3 不查逐比特 ⇒ 三条红；M4 `role_message` 不含 version ⇒ `real_lamport_signature_is_message_bound`。
+  **最大代价（必须记住）**：公钥 16 KiB、签名 8 KiB，四层链 32 KiB 签名 + 64 KiB 公钥。
+  **ADR-317 的「一层一扇区」因此不再成立** —— 一层签名 = 16 扇区。本片没改盘上布局，
+  而是把签名从 `SignedRole` 里挪出来（只留 `pk_anchor` 32 字节），签名由 `verify_role()` 调用方单独传入；
+  所以 `tuf-chain-gate` 档现在跑的是**结构校验**（`verify_chain`），不是真实验签。
+  Lamport 一次性约束：同 seed 签两条就泄一半密钥，每层每版本必须换 seed；当前只有测试里按角色手工区分，无自动轮换。
+  未做：盘上布局重做（ADR-319 §6 未决 1）、seed 轮换自动化、公钥是否改用 Merkle 树压到 32 字节未评估、真机未验证。
 - 已知限制表新鲜度门禁 ADR-318（第 28 道 `check-known-limitations-fresh`）：三条判据 ——
   每个缺口小节必须同时有「缺什么/为什么不补/什么条件下重开」、缺口正文里不许出现「已交付/已达成」、
   标题写明「不算缺口/已达成」的小节跳过（反向记录）。
