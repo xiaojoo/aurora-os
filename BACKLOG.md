@@ -26577,6 +26577,7 @@ PASS，按环境形状记“不归因”，判据不动。
 - **2026-12-02 五轮（菜单项高亮内缩 + 底部分隔线）**：`SidebarRow` 拆成两层——高亮块（选中/hover）在行内四周内缩 3px、底部多留 3px，和分隔线之间留出间隙；底部分隔线从图标右侧起画、右端内缩，**选中行自己不画线**（强调色块与下一行之间留白），与用户给的第二张图一致。另外发现 1280×800 桌面下工作区只有 676px，写死 790px 的窗口会被裁掉底部：`win-height` 改成 `Math.min(790px, area-height - 8px)`，侧栏行高/分组标题同步收窄到 34/38/22px 使 12 条仍一屏放下，`ScrollArea` 重新打开滚动条作兜底。复拍桌面态与设置页预览，`check` 27/27 仍全绿。
 - **2026-12-02 六轮（各页统一大图标页头）**：19 个设置页的标题从「17/20px 纯文字」换成 `PageHeader`（64×64 强调色图标块 + 24px 标题 + 12.5px 副标题），与总览页一致；副标题按页归类（显示/声音/网络/账户/系统各自的既有菜单副标题）。子页（Wi-Fi、VPN、防火墙、用户、存储池、应用列表、更新、疑难解答、环境变量）的返回行保留在页头之上。复拍总览 / 显示与外观 / 声音 / 存储与备份 / Wi-Fi / 系统与诊断 + 1280×800 桌面态，`check` 28/28 全绿（新增 `check-known-limitations-fresh`）。
 - **2026-12-02 七轮（左右留白对齐）**：内容区左内边距 46→20px。原因是侧栏卡片自己还有 12px 右内边距，左侧实际视觉间隙是「12 + 内容区左内边距」，右侧只有「内容区右内边距」；取 20 后两侧都是 32px。像素实测（y=400 一行扫色）：侧栏卡片右缘 x=392 → 内容卡片左缘 x=428 之间 35px 空档，内容卡片右缘 x=1125 → 窗口内缘 x=1157 之间 31px，两边一致。
+- **2026-12-02 八轮（二级页去掉大图标）**：`PageHeader` 新增 `show-icon`（默认 true）。Wi-Fi / VPN / 防火墙 / 用户与凭据 / 存储池与快照 / 已安装应用 / 更新历史 / 疑难解答 / 环境变量 九个二级页改为 `show-icon: false`——只留 24px 标题 + 副标题，「‹ 返回 + 面包屑」那一行在上方，与一级页的大图标页头区分开。复拍存储池与快照 / Wi-Fi / 用户与凭据三页，`check` 28/28 仍全绿。
 
 
 ## 605. 宿主 Slint 桌面 UI 高保真续迁（2026-11-30）【部分验证】
@@ -26640,6 +26641,24 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- `WRITE_STEPS` 执行者 ADR-322（AuroraFS 写路径第二片）：ADR-321 留了一张**没有执行者**的规格表，本片补上。
+  执行者放 `crates/host-aurorafs/src/write.rs` 而不是 `kernel/.../aurorafs.rs` —— 后者 1000+ 行且 `BlockStore` 绑死 `AhciDisk`；
+  放 crate 里可以让宿主测试与内核共用同一份逻辑（ADR-266 对 TCP 用过的同一招）。
+  抽象：`WriteTarget` + 另开的 `BlockStore`。**为什么要另开**：`Store` 的关联类型 `Error` 来自超 trait `BlockData`，
+  `dyn Store<Error = E>` 写不出来（E0437），薄包装把「按 LBA 读写 + flush」单独暴露绕开语言限制。
+  `Executed` 带 `steps_done` —— 「走到第几步」比「成没成」更能定位问题。
+  失败不回滚是 COW 的设计：发布前失败旧 root 仍有效（孤儿块交给分配器 GC），发布后失败新 root 已生效只是 flush 没做完。
+  本片**没有实现 PublishRoot**，执行者走到那步什么都不做，由调用方决定。
+  `cargo test -p host-aurorafs` **137 passed**；宿主总数 478→**482**。
+  三条变异精确变红：M6 校验失败后仍写盘⇒`check_failure_never_touches_disk`、
+  M7 inode 里写错 data_lba⇒`written_data_header_and_inode_roundtrip`、M8 发布前 flush 变空操作⇒`execute_walks_every_step_...`。
+  **两个实测踩到的坑**：①`encode_header` 要求 payload 是**扇区整数倍且零填充**（它按扇区算 CRC），
+  第一版传裸数据撞 `DataError::Length`；②`allocator_exhaustion_stops_at_the_failing_step` 第一版是**空转**的 ——
+  测试用的 `SeqAlloc` 完全忽略 `limit` 永远返回 Ok，而测试断言 `NoSpace`，它**本该红**。
+  **这条比变异证红更值得记**：变异能发现「判据删掉后不变红」，发现不了「判据从来没被触发过」。
+  M8 第一版又**编译失败**（match 少分支）—— 与 ADR-321 §3.1 同一个坑第二次踩到。
+  本片没做：PublishRoot、**B 树插入**（所以写进去的 inode 在命名空间里**查不到**）、`/aurora` 仍不可写、
+  页缓存/并发挂载/多级目录/truncate/rename/unlink、没跑 QEMU。
 - AuroraFS 写路径第一片 ADR-321：新增 `crates/host-aurorafs/src/write.rs`。
   **根因不是能力缺失，是一个常量**：`/aurora` 的写拒绝来自 `fs_open.rs` 的
   `MountEntry { prefix: "/aurora", writable: false, … }`，`open_node_product` 先查 `m.writable` 就返回 `BadFlags`，

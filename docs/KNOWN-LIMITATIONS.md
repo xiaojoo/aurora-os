@@ -81,16 +81,17 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 AuroraFS 产品路径仍只读
+### 4.1 AuroraFS 写入在命名空间里不可见
 
-- **缺什么**：`/aurora` 挂载点写死 `writable: false`（`fs_open.rs` 的 `MountEntry`），
-  `open_node_product(path, OPEN_WRITE)` 直接返回 `BadFlags`。写路径只有规格，没有执行者。
-- **为什么不补**：ADR-321 只做了两件事 —— 事务顺序表 `WRITE_STEPS` 与准入校验 `check_request`。
-  把 `/aurora` 改成可写要动 `MOUNTS` 表并引入 `aurorafs-rw` 特性，
-  而 `WRITE_STEPS` 至今**没有执行者**（谁按这张表调 alloc/btree/data/namespace 还没定）。
-  先挂上可写、再发现执行者不存在，就是让用户写一个会静默失败的文件系统。
-- **什么条件下重开**：`WRITE_STEPS` 的执行者落地并跑通一次真实写入（ADR-321 §6 未决 1/2）。
-- **仍未做**：页缓存、并发挂载、多级目录创建、truncate/rename/unlink、真实断电注入。
+- **缺什么**：`WRITE_STEPS` 有执行者了（ADR-322），但 **B 树插入没做** ——
+  `AllocNode` 只分配不插、`WriteNode` 是空的。所以写进去的 inode **查不到**：
+  盘上有数据，命名空间里没有 `path_hash → inode_lba` 的映射。`PublishRoot` 也没实现。
+  产品路径 `/aurora` 仍 `writable: false`。
+- **为什么不补**：B 树插入需要 COW 路径复制（从根到叶整条路径都要新分配），
+  格式层有 `btree` 的读侧与 `insert`，但接进执行者要处理「路径上有几个节点、每个都要新块」的分支，
+  以及失败时的孤儿回收。硬挂上 `/aurora` 可写会让用户写一个**写成功但读不到**的文件系统。
+- **什么条件下重开**：B 树插入接进执行者并跑通「写→查→读回」往返（ADR-322 §9 未决 1）。
+- **仍未做**：`PublishRoot`、页缓存、并发挂载、多级目录创建、truncate/rename/unlink、真实断电注入。
 
 ### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
 
