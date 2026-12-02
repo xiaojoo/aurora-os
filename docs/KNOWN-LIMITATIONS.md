@@ -81,17 +81,16 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 AuroraFS 写入在命名空间里不可见
+### 4.1 AuroraFS 写入跨重启不可见（缺 PublishRoot）
 
-- **缺什么**：`WRITE_STEPS` 有执行者了（ADR-322），但 **B 树插入没做** ——
-  `AllocNode` 只分配不插、`WriteNode` 是空的。所以写进去的 inode **查不到**：
-  盘上有数据，命名空间里没有 `path_hash → inode_lba` 的映射。`PublishRoot` 也没实现。
-  产品路径 `/aurora` 仍 `writable: false`。
-- **为什么不补**：B 树插入需要 COW 路径复制（从根到叶整条路径都要新分配），
-  格式层有 `btree` 的读侧与 `insert`，但接进执行者要处理「路径上有几个节点、每个都要新块」的分支，
-  以及失败时的孤儿回收。硬挂上 `/aurora` 可写会让用户写一个**写成功但读不到**的文件系统。
-- **什么条件下重开**：B 树插入接进执行者并跑通「写→查→读回」往返（ADR-322 §9 未决 1）。
-- **仍未做**：`PublishRoot`、页缓存、并发挂载、多级目录创建、truncate/rename/unlink、真实断电注入。
+- **缺什么**：ADR-323 之后，写入在**同一次运行内**可见（B 树插入已接线，独立 reader 能查回）。
+  但 `PublishRoot` 仍未实现 —— 执行者走到那步什么都不做，**新根只在内存里，没落盘**。
+  所以重启后查不到。`/aurora` 仍 `writable: false`。
+- **为什么不补**：`PublishRoot` 要把新根写进 manifest、选 root 槽、再 flush，
+  涉及 root 槽的世代选择与 manifest 的编解码，是独立一片。
+  硬挂 `/aurora` 可写会让用户写一个**重启就丢**的文件系统。
+- **什么条件下重开**：`PublishRoot` 落地并跑通「写→重启→读回」（ADR-323 §8 未决 1）。
+- **仍未做**：页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除、真实断电注入。
 
 ### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
 

@@ -380,6 +380,20 @@ impl<'a, S: BlockData, A: NodeAllocator> BTree<'a, S, A> {
         Ok(tree)
     }
 
+    /// 打开**已存在**的树（根 LBA 已知）。与 `new` 的区别：`new` 会分配并写一个新叶根。
+    ///
+    /// 缺了它，执行者无法在「第二次写入」时接上已有的树 —— 那正是 ADR-323 的起点。
+    pub fn open(
+        store: &'a S,
+        allocator: &'a mut A,
+        root: u64,
+    ) -> Result<Self, BTreeError<S::Error, A::Error>> {
+        if root == 0 {
+            return Err(BTreeError::Format(FormatError::ZeroChild));
+        }
+        Ok(Self { reader: BTreeReader::open(store, root), allocator })
+    }
+
     pub const fn root(&self) -> u64 {
         self.reader.root
     }

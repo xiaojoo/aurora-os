@@ -169,25 +169,10 @@ where
 // 宿主测试与内核共用同一份代码 —— 这是 ADR-266 对 TCP 用过的同一招。
 
 use crate::data::encode_header;
-use crate::{btree::NodeAllocator, crc32c, SLOT_BYTES, Store};
+use crate::btree::{BTree, NodeAllocator};
+use crate::{crc32c, SLOT_BYTES, Store};
 
 /// 执行一次写入所需的外部依赖。**只有这两样**，因为其余都在本模块内。
-pub trait WriteTarget {
-    /// 存储层错误（`Store` 的 `Error` 来自 `BlockData` 超 trait，不能写成 `Store<Error = …>`）
-    type Error;
-    fn store(&self) -> &dyn BlockStore<Error = Self::Error>;
-    fn allocator(&mut self) -> &mut dyn NodeAllocator<Error = Self::Error>;
-}
-
-/// 由于 `Store` 的关联类型来自超 trait `BlockData`，`dyn Store<Error = E>` 写不出来。
-/// 用这个薄包装把「按 LBA 读写 + flush」三件事暴露出来，避免在 trait 里绑死具体类型。
-pub trait BlockStore {
-    type Error;
-    fn read_block(&self, lba: u64, out: &mut [u8]) -> Result<(), Self::Error>;
-    fn write_block(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error>;
-    fn flush_blocks(&self) -> Result<(), Self::Error>;
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecError<E> {
     /// 前置校验没过（没碰盘）
@@ -215,12 +200,18 @@ pub struct Executed {
 /// `PublishRoot` 之后失败，新 root 已生效，只是 flush 没做完（下次挂载会看到它）。
 ///
 /// 返回 `Executed.steps_done` 而不是 bool：**「走到第几步」比「成没成」更能定位问题**。
-pub fn execute<T: WriteTarget>(
-    target: &mut T,
+pub fn execute<S, A>(
+    store: &S,
+    allocator: &mut A,
+    root: &mut u64,
     req: &WriteRequest<'_>,
     lookup: impl FnMut(&[u8]) -> Option<InodeRecord>,
     generation: u64,
-) -> Result<Executed, ExecError<T::Error>> {
+) -> Result<Executed, ExecError<S::Error>>
+where
+    S: crate::DataStore,
+    A: NodeAllocator,
+{
     // 前置校验（ADR-321 的五条判据，不碰盘）
     check_request(req, lookup).map_err(ExecError::Check)?;
 
@@ -232,7 +223,7 @@ pub fn execute<T: WriteTarget>(
     for (idx, step) in WRITE_STEPS.iter().enumerate() {
         match step {
             Step::AllocData => {
-                data_lba = target.allocator().allocate().map_err(|_| ExecError::NoSpace)?;
+                data_lba = allocator.allocate().map_err(|_| ExecError::NoSpace)?;
             }
             Step::WriteData => {
                 // `encode_header` 要求 payload 是**扇区整数倍且尾部零填充**（它按扇区算 CRC 与计数）。
@@ -243,14 +234,14 @@ pub fn execute<T: WriteTarget>(
                 let padded_len = (payload_sectors as usize) * SLOT_BYTES;
                 let slot = encode_header(generation, req.data.len() as u32, &padded[..padded_len])
                     .map_err(|_| ExecError::StepMismatch(idx))?;
-                target.store().write_block(data_lba, &slot).map_err(ExecError::Store)?;
+                store.write_data(data_lba, &slot).map_err(ExecError::Store)?;
                 // 载荷写在头之后的一个扇区起（与内核 aurorafs.rs 的布局一致）
                 if !req.data.is_empty() {
-                    target.store().write_block(data_lba + 1, &padded[..padded_len]).map_err(ExecError::Store)?;
+                    store.write_data(data_lba + 1, &padded[..padded_len]).map_err(ExecError::Store)?;
                 }
             }
             Step::AllocInode => {
-                inode_lba = target.allocator().allocate().map_err(|_| ExecError::NoSpace)?;
+                inode_lba = allocator.allocate().map_err(|_| ExecError::NoSpace)?;
             }
             Step::WriteInode => {
                 let mut path = [0u8; PATH_FIELD_BYTES];
@@ -264,18 +255,33 @@ pub fn execute<T: WriteTarget>(
                     size_bytes: req.data.len() as u64,
                 };
                 let slot = encode_inode(&inode).map_err(|_| ExecError::StepMismatch(idx))?;
-                target.store().write_block(inode_lba, &slot).map_err(ExecError::Store)?;
+                store.write_data(inode_lba, &slot).map_err(ExecError::Store)?;
             }
             Step::AllocNode => {
-                // B 树节点分配。本片**只分配不插入** —— 插入需要树的路径复制，
-                // 那是 ADR-321 §6 未决 3 的事。这一步存在是为了让顺序表完整。
-                let _node_lba = target.allocator().allocate().map_err(|_| ExecError::NoSpace)?;
+                // 分配留给 `BTree::insert` 自己做（它在每次分裂时 allocate）。
+                // 这里不预先分配：预先分配会让「插入不需要新块」的情况白白浪费一块。
             }
             Step::WriteNode => {
-                // 同上：本片不写节点内容。留空而不是假装写了。
+                // **真正把 path_hash → inode_lba 插进 COW B 树。**
+                //
+                // 为什么这一步是「可见性」的关键：在这之前，数据与 inode 都在盘上，
+                // 但命名空间里没有 path_hash → inode_lba 的映射 —— 读者查不到它。
+                // 插入走的是 `BTree::insert`，它在分裂时 allocate 新块（COW），
+                // 所以旧的树节点一个都不被覆盖：读者要么看到旧根（旧内容），
+                // 要么看到新根（含新条目），不会看到「插了一半」的树。
+                let key = path_hash(req.path).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+                let root_lba = *root;
+                let mut bt = if root_lba == 0 {
+                    // 首次写入：建一棵新树（`new` 会分配并写一个空叶根）
+                    BTree::new(store, allocator).map_err(|_| ExecError::NoSpace)?
+                } else {
+                    BTree::open(store, allocator, root_lba).map_err(|_| ExecError::NoSpace)?
+                };
+                bt.insert(key, inode_lba).map_err(|_| ExecError::NoSpace)?;
+                *root = bt.root();
             }
             Step::FlushBeforePublish | Step::FlushAfterPublish => {
-                target.store().flush_blocks().map_err(ExecError::Store)?;
+                store.flush().map_err(ExecError::Store)?;
             }
             Step::PublishRoot => {
                 // 本片**不发布 root** —— 那需要 manifest 与 root 槽的选择逻辑，
@@ -292,6 +298,7 @@ pub fn execute<T: WriteTarget>(
 #[cfg(test)]
 mod exec_tests {
     use super::*;
+    use crate::btree::BTreeReader;
     use crate::data::decode_header;
     use crate::namespace::decode_inode;
     use core::cell::RefCell;
@@ -320,34 +327,6 @@ mod exec_tests {
         }
     }
 
-    impl BlockStore for MemDisk {
-        type Error = Never;
-        fn read_block(&self, lba: u64, out: &mut [u8]) -> Result<(), Never> {
-            let s = self.slots.borrow()[lba as usize % 16];
-            let n = out.len().min(SLOT_BYTES);
-            out[..n].copy_from_slice(&s[..n]);
-            Ok(())
-        }
-        fn write_block(&self, lba: u64, bytes: &[u8]) -> Result<(), Never> {
-            let mut n = *self.n_writes.borrow();
-            if n < 16 {
-                self.writes.borrow_mut()[n] = lba;
-                n += 1;
-                *self.n_writes.borrow_mut() = n;
-            }
-            let mut s = self.slots.borrow()[lba as usize % 16];
-            let take = bytes.len().min(SLOT_BYTES);
-            s[..take].copy_from_slice(&bytes[..take]);
-            self.slots.borrow_mut()[lba as usize % 16] = s;
-            Ok(())
-        }
-        fn flush_blocks(&self) -> Result<(), Never> {
-            *self.flushes.borrow_mut() += 1;
-            Ok(())
-        }
-    }
-
-    #[allow(dead_code)]
     impl crate::BlockData for MemDisk {
         type Error = Never;
         fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Never> {
@@ -371,6 +350,33 @@ mod exec_tests {
         }
     }
 
+    impl Store for MemDisk {
+        fn read_slot(&self, slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+            let i = match slot { crate::Slot::A => 0, crate::Slot::B => 1 };
+            Ok(self.slots.borrow()[i])
+        }
+        fn write_slot(&self, slot: crate::Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+            let i = match slot { crate::Slot::A => 0, crate::Slot::B => 1 };
+            self.slots.borrow_mut()[i] = *bytes;
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), Never> {
+            *self.flushes.borrow_mut() += 1;
+            Ok(())
+        }
+    }
+
+    impl crate::RecordStore for MemDisk {
+        fn read_record_slot(&self, slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+            self.read_slot(slot)
+        }
+        fn write_record_slot(&self, slot: crate::Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+            self.write_slot(slot, bytes)
+        }
+    }
+
+    impl crate::DataStore for MemDisk {}
+
     struct SeqAlloc {
         next: u64,
         limit: u64,
@@ -392,52 +398,48 @@ mod exec_tests {
         }
     }
 
-    struct Target {
-        disk: MemDisk,
-        alloc: SeqAlloc,
-    }
-
-    impl WriteTarget for Target {
-        type Error = Never;
-        fn store(&self) -> &dyn BlockStore<Error = Never> {
-            &self.disk
-        }
-        fn allocator(&mut self) -> &mut dyn NodeAllocator<Error = Never> {
-            &mut self.alloc
-        }
-    }
-
     fn root_dir() -> InodeRecord {
         InodeRecord { kind: EntryKind::Dir, path: [0u8; PATH_FIELD_BYTES], path_len: 1, data_lba: 0, size_bytes: 0 }
     }
 
     #[test]
     fn execute_walks_every_step_and_writes_data_before_inode() {
-        let mut t = Target { disk: MemDisk::new(), alloc: SeqAlloc { next: 2, limit: 16 } };
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 16 };
+        let mut root = 0u64;
         let req = WriteRequest { path: b"/a/x", data: b"hello aurora", expect_inode: 0 };
-        let out = execute(&mut t, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 7)
+        let out = execute(&disk, &mut alloc, &mut root, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 7)
             .expect("执行成功");
         assert_eq!(out.steps_done, WRITE_STEPS.len(), "必须走完全部步骤");
         // 两次 flush：发布前 + 发布后
-        assert_eq!(*t.disk.flushes.borrow(), 2, "必须 flush 两次");
-        // 写序列：数据头 → 载荷 → inode
-        let n = *t.disk.n_writes.borrow();
-        assert_eq!(n, 3, "应当写三次：数据头、载荷、inode");
+        assert_eq!(*disk.flushes.borrow(), 2, "必须 flush 两次");
+        // 写序列：数据头 → 载荷 → inode → B 树空根 → **COW 复制的叶节点**
+        //
+        // 从 3 变到 5，每一步都有意义：
+        //   4 = `BTree::new` 分配并写了一个空叶根；
+        //   5 = `insert` 把这个叶节点**复制**到新块再改（COW 路径复制）。
+        //
+        // **第 5 次写就是 COW 的直接证据**：插入没有原地改旧叶节点，而是新开了一块。
+        // 旧根仍然指向旧叶，读者看到的还是旧内容 —— 这正是「失败时不用回滚」的来路。
+        let n = *disk.n_writes.borrow();
+        assert_eq!(n, 5, "应当写五次：数据头、载荷、inode、B 树空根、COW 复制的叶节点");
     }
 
     #[test]
     fn written_data_header_and_inode_roundtrip() {
-        let mut t = Target { disk: MemDisk::new(), alloc: SeqAlloc { next: 2, limit: 16 } };
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 16 };
+        let mut root = 0u64;
         let payload = b"roundtrip payload";
         let req = WriteRequest { path: b"/a/x", data: payload, expect_inode: 0 };
-        let out = execute(&mut t, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 9)
+        let out = execute(&disk, &mut alloc, &mut root, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 9)
             .expect("执行成功");
-        let hdr_slot = t.disk.slots.borrow()[out.data_lba as usize % 16];
+        let hdr_slot = disk.slots.borrow()[out.data_lba as usize % 16];
         let hdr = decode_header(&hdr_slot).expect("数据头可解码");
         assert_eq!(hdr.payload_bytes as usize, payload.len());
         assert_eq!(hdr.payload_crc32c, crc32c(payload));
         assert_eq!(hdr.generation, 9);
-        let inode_slot = t.disk.slots.borrow()[out.inode_lba as usize % 16];
+        let inode_slot = disk.slots.borrow()[out.inode_lba as usize % 16];
         let inode = decode_inode(&inode_slot).expect("inode 可解码");
         assert_eq!(inode.data_lba, out.data_lba);
         assert_eq!(inode.size_bytes as usize, payload.len());
@@ -447,28 +449,78 @@ mod exec_tests {
     #[test]
     fn check_failure_never_touches_disk() {
         // 前置校验失败 ⇒ 一个字节都不许写（ADR-321 的「不碰盘」承诺）
-        let mut t = Target { disk: MemDisk::new(), alloc: SeqAlloc { next: 2, limit: 16 } };
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 16 };
+        let mut root = 0u64;
         let req = WriteRequest { path: b"/nope/x", data: b"hi", expect_inode: 0 };
-        let err = execute(&mut t, &req, |_| None, 1).unwrap_err();
+        let err = execute(&disk, &mut alloc, &mut root, &req, |_| None, 1).unwrap_err();
         assert_eq!(err, ExecError::Check(WriteError::NoParent));
-        assert_eq!(*t.disk.n_writes.borrow(), 0, "校验失败时不许写盘");
-        assert_eq!(*t.disk.flushes.borrow(), 0, "校验失败时不许 flush");
+        assert_eq!(*disk.n_writes.borrow(), 0, "校验失败时不许写盘");
+        assert_eq!(*disk.flushes.borrow(), 0, "校验失败时不许 flush");
     }
 
     #[test]
     fn allocator_exhaustion_stops_at_the_failing_step() {
         // limit == next ⇒ 第一次分配就失败。这条测试在第一版是**空转**的：
         // 那时 SeqAlloc 完全忽略 limit，永远返回 Ok，测试却断言 NoSpace —— 它本该红。
-        let mut t = Target { disk: MemDisk::new(), alloc: SeqAlloc { next: 2, limit: 2 } };
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 2 };
+        let mut root = 0u64;
         let req = WriteRequest { path: b"/a/x", data: b"hi", expect_inode: 0 };
-        let err = execute(&mut t, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 1)
+        let err = execute(&disk, &mut alloc, &mut root, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 1)
             .unwrap_err();
         assert!(matches!(err, ExecError::NoSpace), "实得 {err:?}");
         // 耗尽发生在第一步分配，盘上一个字节都不该写
-        assert_eq!(*t.disk.n_writes.borrow(), 0, "分配失败时不许写盘");
+        assert_eq!(*disk.n_writes.borrow(), 0, "分配失败时不许写盘");
     }
+    #[test]
+    fn written_entry_is_visible_through_the_tree() {
+        // **这是 ADR-323 的核心判据**：写进去的条目必须能被 B 树查回来。
+        // ADR-322 时这一步是做不到的 —— 那时 `WriteNode` 是空的，
+        // 数据与 inode 都在盘上，但命名空间里没有 path_hash → inode_lba 的映射。
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 64 };
+        let mut root = 0u64;
+        let req = WriteRequest { path: b"/a/x", data: b"visible?", expect_inode: 0 };
+        let out = execute(&disk, &mut alloc, &mut root, &req,
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 3)
+            .expect("执行成功");
+
+        assert_ne!(root, 0, "插入后根必须非 0");
+        // 用独立的 reader 查 —— 不复用执行者内部的树，避免「自己查自己」
+        let reader = BTreeReader::open(&disk, root);
+        let key = path_hash(b"/a/x").expect("路径合法");
+        let found = reader.lookup(key).expect("查询成功");
+        assert_eq!(found, Some(out.inode_lba), "写进去的条目必须查得到，且指向同一个 inode");
+
+        // 查一个没写过的路径必须是 None（否则「查得到」是假的）
+        let absent = path_hash(b"/a/nope").expect("路径合法");
+        assert_eq!(reader.lookup(absent).expect("查询成功"), None, "没写过的路径不许查得到");
+    }
+
+    #[test]
+    fn second_write_appends_to_the_same_tree() {
+        // 第二次写入必须接上**已有的树**（走 `BTree::open` 而不是 `new`）。
+        // 若执行者每次都建新树，第一条会被第二条覆盖掉 —— 那正是「看起来能写、其实只剩最后一个」。
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 64 };
+        let mut root = 0u64;
+        let mut names = [b"/a/x".as_slice(), b"/a/y".as_slice()];
+        let mut inodes = [0u64; 2];
+        for (i, name) in names.iter_mut().enumerate() {
+            let req = WriteRequest { path: name, data: b"d", expect_inode: 0 };
+            let out = execute(&disk, &mut alloc, &mut root, &req,
+                |p| if p == b"/a" { Some(root_dir()) } else { None }, 4)
+                .expect("执行成功");
+            inodes[i] = out.inode_lba;
+        }
+        let reader = BTreeReader::open(&disk, root);
+        assert_eq!(reader.lookup(path_hash(b"/a/x").unwrap()).unwrap(), Some(inodes[0]), "第一条必须还在");
+        assert_eq!(reader.lookup(path_hash(b"/a/y").unwrap()).unwrap(), Some(inodes[1]), "第二条必须可查");
+    }
+
 }
-#[cfg(test)]
+
 mod tests {
     use super::*;
 

@@ -26641,6 +26641,25 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- B 树插入接线 ADR-323：AuroraFS 写入**变为可见**。
+  **先更正 ADR-321/322 的一句话**：我写「B 树插入没做」——**不准确**。`btree.rs` 里 `BTree::insert`/
+  `insert_at`/`insert_leaf`/`insert_internal`/`write_new` 全都已实现，`write_new` 每次 `allocate()` 新块**就是 COW 路径复制**，
+  已有 6 条测试含 300 key 分裂。真正的缺口是「**执行者没调用它**」。这与 ADR-318（virtio 多扇区早已交付）是同一类错。
+  本片：①给 `BTree` 加 `open`（原来只有 `new`，第二次写入接不上已有树 ⇒ 第一条被覆盖）；
+  ②执行者改泛型 `execute<S: DataStore, A: NodeAllocator>(store, allocator, root, …)`，
+  **删掉 ADR-322 的 `WriteTarget`/`BlockStore` 两个 trait** —— 它们是绕 `dyn Store<Error=E>` 写不出来（E0437）的薄包装，泛型后不需要；
+  ③`WriteNode` 真的调 `bt.insert(path_hash, inode_lba)` 并 `*root = bt.root()`。
+  **一条旧断言自己变红**：`execute_walks_every_step_…` 原来断言「写 3 次」，接上 B 树后实际 **5 次** ——
+  数据头、载荷、inode、B 树空叶根、**COW 复制的叶节点**。第 5 次就是 COW 的直接证据：插入没有原地改旧叶节点，而是新开一块。
+  `cargo test -p host-aurorafs` **139 passed**；宿主总数 482→**484**。
+  两条核心判据：`written_entry_is_visible_through_the_tree`（独立 reader 查回，且**没写过的路径必须查不到**）、
+  `second_write_appends_to_the_same_tree`（第一条不能丢）。
+  三条变异精确变红：M9 key 用错、M10 每次建新树、M11 不更新 root。
+  **变异脚本量具第三次出错**：三条我记成 `compiled:false`，但它们 `test result` 行都在（编译了、跑了、红了）。
+  原因是检测器写 `'error:' not in txt`，而 cargo 测试失败时**也打印** `error: test failed`。
+  判据应当是「有 `test result` 行」而不是「没有 `error:`」。
+  未做：**`PublishRoot` 仍未实现**（新根只在内存里没落盘）、`/aurora` 仍 `writable:false`、
+  页缓存/并发挂载/多级目录/truncate/rename/unlink、B 树删除、没跑 QEMU。
 - `WRITE_STEPS` 执行者 ADR-322（AuroraFS 写路径第二片）：ADR-321 留了一张**没有执行者**的规格表，本片补上。
   执行者放 `crates/host-aurorafs/src/write.rs` 而不是 `kernel/.../aurorafs.rs` —— 后者 1000+ 行且 `BlockStore` 绑死 `AhciDisk`；
   放 crate 里可以让宿主测试与内核共用同一份逻辑（ADR-266 对 TCP 用过的同一招）。
