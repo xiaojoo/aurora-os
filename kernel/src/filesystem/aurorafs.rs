@@ -225,15 +225,17 @@ pub fn scrub_replicated_data_object(
 const _: () = assert!(host_aurorafs::SLOT_BYTES == SECTOR_BYTES);
 const _: () = assert!(host_aurorafs::alloc::RECORD_BYTES <= SECTOR_BYTES);
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub const PORT: u8 = 2;
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+/// 分配器管理的块数。与 ktests 里用的 128 一致（ADR-289）。
+const ALLOC_BLOCKS: usize = 128;
 const SLOT_A: u64 = 0;
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 const SLOT_B: u64 = 1;
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 const RECORD_A: u64 = 2;
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 const RECORD_B: u64 = 3;
 
 #[cfg(feature = "aurorafs-ro")]
@@ -306,7 +308,7 @@ pub enum AuroraOpened {
     Dir { state: AuroraDirState, stat: AuroraEntry },
 }
 
-#[cfg(feature = "aurorafs-ro")]
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 fn aurora_store(disk: &dyn Block) -> Result<BlockStore<'_>, super::vfs_ro::VfsError> {
     BlockStore::new(disk, SLOT_A, SLOT_B, RECORD_A, RECORD_B)
         .map_err(|_| super::vfs_ro::VfsError::Aurora)
@@ -516,4 +518,268 @@ impl AuroraDirState {
         self.skipped += 1;
         AuroraEntry::from_inode(inode, lba).map(Some)
     }
+}
+
+// ============================================================================
+// ADR-326：写入的产品入口（把 `write::execute` 接到真盘）
+// ============================================================================
+
+/// 内核侧一次写入的结果。失败原因保留 `write::ExecError` 的**分类**，
+/// 不并成一个 bool —— 「校验没过」与「发布失败」是完全不同的事故。
+#[cfg(feature = "aurorafs-rw")]
+pub enum WriteOutcome {
+    Ok { data_lba: u64, inode_lba: u64 },
+    /// 前置校验没过（**一个字节都没写**）
+    Check(host_aurorafs::write::WriteError),
+    /// 发布失败（allocator 或 superblock）
+    Publish,
+    /// 存储层错误
+    Io(BlockError),
+    /// 分配器耗尽
+    NoSpace,
+}
+
+/// 把一份数据写进 AuroraFS，并发布新根。
+///
+/// **为什么这个函数要重读一次事务**：调用方可能持有旧的 `TransactionSelection`，
+/// 而盘上的状态可能已经被别的写入推进过。重读一次保证「以盘为准」，
+/// 也保证 `transaction_target` 的世代检查是在**当前真实状态**上做的。
+#[cfg(feature = "aurorafs-rw")]
+pub fn write_file(
+    disk: &dyn Block,
+    path: &str,
+    data: &[u8],
+) -> WriteOutcome {
+    let store = match aurora_store(disk) {
+        Ok(s) => s,
+        Err(_) => {
+            crate::log_info!("aurorafs-write: BlockStore 构造失败");
+            return WriteOutcome::Io(BlockError::Refused);
+        }
+    };
+    let mut txn = match host_aurorafs::read_transaction(&store) {
+        Ok(t) => t,
+        Err(_) => {
+            crate::log_info!("aurorafs-write: read_transaction 失败");
+            return WriteOutcome::Publish;
+        }
+    };
+    // **`root_lba` 是根清单扇区，不是 B 树根。**
+    //
+    // `superblock.root_lba`（本机 = 4）指向 `RootManifest` 扇区；
+    // 真正的 B 树根在 `manifest.btree_root_lba`（本机 = 66）。
+    // 第一版把 `root_lba` 当 B 树根喂给 `BTree::open`，QEMU 里报 `BTreeInsert(格式)` ——
+    // 因为那 512 字节是 manifest 不是树节点。
+    //
+    // 本片**只读不写 manifest**：写入路径要同时更新 manifest 与 superblock，
+    // 那是 ADR-326 §未决 的内容。所以这里先读 manifest 拿到树根，插入后**不发布**。
+    // 从根清单读出真正的 B 树根
+    let manifest = {
+        let store = match aurora_store(disk) {
+            Ok(s) => s,
+            Err(_) => return WriteOutcome::Io(BlockError::Refused),
+        };
+        let mut bytes = [0u8; host_aurorafs::SLOT_BYTES];
+        if store.read_data(txn.root.superblock.root_lba, &mut bytes).is_err() {
+            crate::log_info!("aurorafs-write: 读 manifest 失败 lba={}", txn.root.superblock.root_lba);
+            return WriteOutcome::Publish;
+        }
+        match host_aurorafs::namespace::decode_manifest(&bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                crate::log_info!("aurorafs-write: manifest 解码失败 {:?} lba={}", e, txn.root.superblock.root_lba);
+                return WriteOutcome::Publish;
+            }
+        }
+    };
+    let mut root = manifest.btree_root_lba;
+
+    // 分配器从盘上的记录恢复 —— **不是新建一个空的**。
+    // 新建空分配器会让「已用块」全部变回空闲，那是 ADR-324 那个缺陷的另一副面孔。
+    let mut allocator = CowNodeAllocator::<ALLOC_BLOCKS>::new();
+    if allocator.restore_record(txn.allocator).is_err() {
+        crate::log_info!("aurorafs-write: 分配器恢复失败 used={} gen={}", txn.allocator.used, txn.allocator.generation);
+        return WriteOutcome::Publish;
+    }
+    crate::log_info!("aurorafs-write: 分配器已恢复 used={} 空闲={}", allocator.used(), ALLOC_BLOCKS as u32 - allocator.used());
+
+    // 查询回调：用盘上的命名空间回答「这个路径现在是什么」。
+    // 它必须能回答**父目录**（`/a`）与**目标本身**（`/a/x`）两种问法。
+    //
+    // **先把要用到的值取出来**：闭包借用 `root` 与 `txn`，而后面还要可变借用它们，
+    // 直接捕获会撞 `E0502`（第一次编译就是这么红的）。
+    let txn_generation = txn.root.superblock.generation;
+    let lookup_root = root;
+    let lookup_generation = txn.root.superblock.root_generation;
+    let lookup = |p: &[u8]| -> Option<host_aurorafs::namespace::InodeRecord> {
+        let ns = host_aurorafs::namespace::Namespace::mount(&store, lookup_root, lookup_generation).ok()?;
+        ns.lookup(p).ok().flatten()
+    };
+
+    // 执行者每次分配后会用 `NodeAllocator::record()` 重新取快照（ADR-326 加的默认方法），
+    // 所以这里传进去的那份只是「起始状态」；真正发布的是分配完之后的那份。
+    let record_after = host_aurorafs::btree::NodeAllocator::record(&allocator).unwrap_or(txn.allocator);
+
+    let req = host_aurorafs::write::WriteRequest { path: path.as_bytes(), data, expect_inode: 0 };
+    let result = host_aurorafs::write::execute(
+        &store,
+        &mut allocator,
+        &mut root,
+        &mut txn,
+        &req,
+        lookup,
+        txn_generation,
+        record_after,
+    );
+    match result {
+        Ok(done) => WriteOutcome::Ok { data_lba: done.data_lba, inode_lba: done.inode_lba },
+        Err(host_aurorafs::write::ExecError::Check(e)) => WriteOutcome::Check(e),
+        Err(host_aurorafs::write::ExecError::Store(_)) => WriteOutcome::Io(BlockError::Refused),
+        Err(e @ (host_aurorafs::write::ExecError::AllocData
+                | host_aurorafs::write::ExecError::AllocInode)) => {
+            crate::log_info!("aurorafs-write: 分配失败 {:?}", e);
+            WriteOutcome::NoSpace
+        }
+        Err(host_aurorafs::write::ExecError::BTreeOpen) => {
+            crate::log_info!("aurorafs-write: B 树打开失败");
+            WriteOutcome::Publish
+        }
+        Err(host_aurorafs::write::ExecError::BTreeInsert(kind)) => {
+            crate::log_info!("aurorafs-write: B 树插入失败 分类={}", kind);
+            WriteOutcome::Publish
+        }
+        Err(host_aurorafs::write::ExecError::Publish) => WriteOutcome::Publish,
+        Err(e) => {
+            crate::log_info!("aurorafs-write: 未归类错误 {:?}", e);
+            WriteOutcome::Publish
+        }
+    }
+}
+
+// ============================================================================
+// ADR-326：把 `CowAllocator` 接成 `NodeAllocator`
+// ============================================================================
+
+/// `CowAllocator<BLOCKS>` 的 `allocate(count)` 要块数，而 `NodeAllocator::allocate()`
+/// 一次只问一块。这层适配把两者接上，并让 `record()` 返回**当前**快照 ——
+/// 那是发布时要用的那份（执行者内部会重新取）。
+#[cfg(feature = "aurorafs-rw")]
+pub struct CowNodeAllocator<const BLOCKS: usize> {
+    inner: host_aurorafs::alloc::CowAllocator<BLOCKS>,
+}
+
+#[cfg(feature = "aurorafs-rw")]
+impl<const BLOCKS: usize> CowNodeAllocator<BLOCKS> {
+    pub fn new() -> Self {
+        Self { inner: host_aurorafs::alloc::CowAllocator::new() }
+    }
+
+    pub fn restore_record(
+        &mut self,
+        record: host_aurorafs::alloc::AllocatorRecord,
+    ) -> Result<(), host_aurorafs::alloc::AllocError> {
+        self.inner.restore_record(record)
+    }
+
+    pub fn used(&self) -> u32 {
+        self.inner.used()
+    }
+}
+
+#[cfg(feature = "aurorafs-rw")]
+impl<const BLOCKS: usize> host_aurorafs::btree::NodeAllocator for CowNodeAllocator<BLOCKS> {
+    type Error = ();
+
+    fn allocate(&mut self) -> Result<u64, ()> {
+        match self.inner.allocate(1) {
+            Ok(allocation) => Ok(u64::from(allocation.start)),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn record(&self) -> Option<host_aurorafs::alloc::AllocatorRecord> {
+        Some(self.inner.record())
+    }
+}
+
+/// ADR-326：在真盘上跑一次完整写入 —— 写、重启式重读、查回。
+///
+/// 这是 `write::execute` 第一次在 QEMU 里跑。之前它只在宿主测试里跑过。
+#[cfg(feature = "aurorafs-rw")]
+pub fn t_aurorafs_write_product() -> bool {
+    // 引导盘就是 `PORT` 那块 —— 与 `fs_open` 的 `DISK` 同一个常量。
+    let disk = crate::filesystem::vfs::AhciDisk { port: PORT };
+    // 先读一次当前状态，记下起始根与 used
+    let before = {
+        let store = match aurora_store(&disk) {
+            Ok(s) => s,
+            Err(_) => {
+                crate::log_info!("aurorafs-write: 挂载失败 ⇒ false");
+                return false;
+            }
+        };
+        host_aurorafs::read_transaction(&store).ok()
+    };
+    let Some(before) = before else {
+        crate::log_info!("aurorafs-write: 读事务失败 ⇒ false");
+        return false;
+    };
+    let used_before = before.allocator.used;
+
+    // 写一条固定的测试数据
+    // **用一个镜像里不存在的路径**：`/AURORA.TXT` 是 mkfs 预置的，
+    // 用 `expect_inode: 0`（新建）去写它会撞 `AlreadyExists` —— 第一次跑就是这里红的。
+    let payload = b"aurora-rw-probe";
+    let outcome = write_file(&disk, "/RWPROBE.TXT", payload);
+    let (data_lba, inode_lba) = match outcome {
+        WriteOutcome::Ok { data_lba, inode_lba } => (data_lba, inode_lba),
+        other => {
+            crate::log_info!("aurorafs-write: 写入失败 {:?} ⇒ false", match other {
+                WriteOutcome::Check(_) => "校验",
+                WriteOutcome::Publish => "发布",
+                WriteOutcome::Io(_) => "IO",
+                WriteOutcome::NoSpace => "无空间",
+                WriteOutcome::Ok { .. } => "?",
+            });
+            return false;
+        }
+    };
+
+    // 「重启」：完全从盘上重读，不碰内存里的任何状态
+    let after = {
+        let store = match aurora_store(&disk) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        host_aurorafs::read_transaction(&store).ok()
+    };
+    let Some(after) = after else {
+        crate::log_info!("aurorafs-write: 重启后读事务失败 ⇒ false");
+        return false;
+    };
+
+    // 判据：①分配器 used 必须增长 ②root 世代前进 ③条目必须查得回
+    let used_grew = after.allocator.used > used_before;
+    let generation_advanced = after.root.superblock.generation > before.root.superblock.generation;
+    let readable = {
+        let store = match aurora_store(&disk) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        match host_aurorafs::namespace::Namespace::mount(
+            &store,
+            after.root.superblock.root_lba,
+            after.root.superblock.root_generation,
+        ) {
+            Ok(ns) => ns.lookup_at(b"/RWPROBE.TXT").ok().flatten().is_some_and(|(lba, _)| lba == inode_lba),
+            Err(_) => false,
+        }
+    };
+    let ok = used_grew && generation_advanced && readable;
+    crate::log_info!(
+        "aurorafs-write: data_lba={} inode_lba={} used={}→{} 世代={}→{} 可读={} ⇒ {}",
+        data_lba, inode_lba, used_before, after.allocator.used,
+        before.root.superblock.generation, after.root.superblock.generation, readable, ok
+    );
+    ok
 }

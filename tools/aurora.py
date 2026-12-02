@@ -727,7 +727,8 @@ FS_RW_FEATURES = {"fs-rw"}
 FS_RW_NAME = "fat32-rw"
 FS_RW_PORTS = {4: FS_RW_NAME}
 # ADR-297：AuroraFS /aurora 只读产品卷，固定 AHCI 口 2；不得与 scratch 同跑。
-AURORA_FEATURES = {"aurorafs-ro"}
+# ADR-326：`aurorafs-rw` 也需要这张卷（写入路径要读现有的事务）。
+AURORA_FEATURES = {"aurorafs-ro", "aurorafs-rw"}
 AURORA_PORT = 2
 AURORA_IMG = BUILD / "aurorafs.img"
 AURORA_VERIFY = ROOT / "tools" / "aurorafs_image_verify.py"

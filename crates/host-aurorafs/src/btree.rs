@@ -160,6 +160,16 @@ impl BTreeNode {
 pub trait NodeAllocator {
     type Error;
     fn allocate(&mut self) -> Result<u64, Self::Error>;
+
+    /// 当前分配器的记录快照。
+    ///
+    /// **为什么要有这个方法**（ADR-326）：写事务的发布必须带上「分配完之后」的记录，
+    /// 而分配发生在执行者内部 —— 调用方在执行**前**取的记录是过期的。
+    /// 默认返回 `None`：不实现它的分配器（如测试用的顺序分配器）不影响既有代码，
+    /// 执行者会在发布时退回调用方传入的那份。
+    fn record(&self) -> Option<crate::alloc::AllocatorRecord> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

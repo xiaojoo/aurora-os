@@ -183,6 +183,14 @@ pub enum ExecError<E> {
     NoSpace,
     /// 走到不该走的分支（步骤表被改坏）
     StepMismatch(usize),
+    /// 数据块分配失败
+    AllocData,
+    /// inode 块分配失败
+    AllocInode,
+    /// B 树打开失败（根不合法或分配器拒绝）
+    BTreeOpen,
+    /// B 树插入失败，带上分类（格式/存储/分配）——     /// 不带分类的错误码让排查变成猜，这是第二次吃亏。
+    BTreeInsert(&'static str),
     /// 发布失败。**不并进 `NoSpace`** —— 发布失败的原因有很多（generation 没前进、
     /// 槽不匹配、记录不一致），全报成「没空间」会让排查从「看一眼」变成「猜半天」。
     Publish,
@@ -233,7 +241,7 @@ where
     for (idx, step) in WRITE_STEPS.iter().enumerate() {
         match step {
             Step::AllocData => {
-                data_lba = allocator.allocate().map_err(|_| ExecError::NoSpace)?;
+                data_lba = allocator.allocate().map_err(|_| ExecError::AllocData)?;
             }
             Step::WriteData => {
                 // `encode_header` 要求 payload 是**扇区整数倍且尾部零填充**（它按扇区算 CRC 与计数）。
@@ -251,7 +259,7 @@ where
                 }
             }
             Step::AllocInode => {
-                inode_lba = allocator.allocate().map_err(|_| ExecError::NoSpace)?;
+                inode_lba = allocator.allocate().map_err(|_| ExecError::AllocInode)?;
             }
             Step::WriteInode => {
                 let mut path = [0u8; PATH_FIELD_BYTES];
@@ -283,11 +291,15 @@ where
                 let root_lba = *root;
                 let mut bt = if root_lba == 0 {
                     // 首次写入：建一棵新树（`new` 会分配并写一个空叶根）
-                    BTree::new(store, allocator).map_err(|_| ExecError::NoSpace)?
+                    BTree::new(store, allocator).map_err(|_| ExecError::BTreeOpen)?
                 } else {
-                    BTree::open(store, allocator, root_lba).map_err(|_| ExecError::NoSpace)?
+                    BTree::open(store, allocator, root_lba).map_err(|_| ExecError::BTreeOpen)?
                 };
-                bt.insert(key, inode_lba).map_err(|_| ExecError::NoSpace)?;
+                bt.insert(key, inode_lba).map_err(|e| ExecError::BTreeInsert(match e {
+                    crate::btree::BTreeError::Format(_) => "格式",
+                    crate::btree::BTreeError::Store(_) => "存储",
+                    crate::btree::BTreeError::Allocate(_) => "分配",
+                }))?;
                 *root = bt.root();
             }
             Step::FlushBeforePublish | Step::FlushAfterPublish => {
@@ -314,7 +326,12 @@ where
                 // 前者同时发布 allocator 记录与 superblock，后者只发 superblock。
                 // 只发 superblock 会让重启后的分配器认为「所有块都空闲」，
                 // 把已用块再分一次 ⇒ 数据互相覆盖。这正是 ADR-324 §8 未决 3 的那个缺陷。
-                let next_txn = crate::publish_transaction(store, txn, &next, &alloc_record)
+                // **优先用分配器自己的快照**：调用方传进来的那份是「执行前」的，
+                // 分配发生在本函数内部，所以那份已经过期。分配器若实现了 `record()`，
+                // 用它；没实现（如测试用的顺序分配器）才退回调用方那份。
+                let record = allocator.record().unwrap_or(alloc_record);
+                let next = crate::Superblock { root_generation: record.generation, ..next };
+                let next_txn = crate::publish_transaction(store, txn, &next, &record)
                     .map_err(|_| ExecError::Publish)?;
                 *txn = next_txn;
             }
@@ -564,7 +581,7 @@ mod exec_tests {
         let req = WriteRequest { path: b"/a/x", data: b"hi", expect_inode: 0 };
         let err = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5))
             .unwrap_err();
-        assert!(matches!(err, ExecError::NoSpace), "实得 {err:?}");
+        assert!(matches!(err, ExecError::AllocData), "实得 {err:?}");
         // 耗尽发生在第一步分配，盘上一个字节都不该写
         assert_eq!(*disk.n_writes.borrow(), 0, "分配失败时不许写盘");
     }

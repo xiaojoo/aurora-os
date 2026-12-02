@@ -1225,4 +1225,16 @@ fn t_aurorafs_store() -> bool {
     ok
 }
 
+/// ADR-326：包一层，把真正的写入实现留在 `filesystem::aurorafs`（它要访问 `PORT` 与 `BlockStore`）。
+#[cfg(feature = "aurorafs-rw")]
+fn t_aurorafs_write_product() -> bool {
+    crate::filesystem::aurorafs::t_aurorafs_write_product()
+}
+
 ktest!(KT_AURORAFS_STORE, t_aurorafs_store);
+
+/// ADR-326：写入路径的产品端到端（写 → 重读 → 查回）。
+///
+/// 这是 `write::execute` 第一次在 QEMU 里跑——之前它只在宿主测试里跑过。
+#[cfg(feature = "aurorafs-rw")]
+ktest!(KT_AURORAFS_WRITE_PRODUCT, t_aurorafs_write_product);

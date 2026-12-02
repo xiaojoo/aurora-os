@@ -100,6 +100,8 @@ aurorafs = ["dep:host-aurorafs"]
 # ADR-317：TUF 四角色链的盘上接线（新特性隔离，不动已验过的 aurorafs 拒启路径）。
 tuf-chain-gate = ["dep:host-aurorafs"]
 aurorafs-ro = ["fs-open", "aurorafs"]
+# ADR-326：AuroraFS 可写产品路径。独立特性避免改无关档的 -C metadata（ADR-298 的教训）。
+aurorafs-rw = ["fs-open", "aurorafs"]
 # S6：flush 负样本，命令未完成却必须被判定为不可发布。
 fault-ahci-flush-timeout = []
 # S6：root 发布跳过 flush 的负样本。

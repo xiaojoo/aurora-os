@@ -26579,6 +26579,7 @@ PASS，按环境形状记“不归因”，判据不动。
 - **2026-12-02 七轮（左右留白对齐）**：内容区左内边距 46→20px。原因是侧栏卡片自己还有 12px 右内边距，左侧实际视觉间隙是「12 + 内容区左内边距」，右侧只有「内容区右内边距」；取 20 后两侧都是 32px。像素实测（y=400 一行扫色）：侧栏卡片右缘 x=392 → 内容卡片左缘 x=428 之间 35px 空档，内容卡片右缘 x=1125 → 窗口内缘 x=1157 之间 31px，两边一致。
 - **2026-12-02 八轮（二级页去掉大图标）**：`PageHeader` 新增 `show-icon`（默认 true）。Wi-Fi / VPN / 防火墙 / 用户与凭据 / 存储池与快照 / 已安装应用 / 更新历史 / 疑难解答 / 环境变量 九个二级页改为 `show-icon: false`——只留 24px 标题 + 副标题，「‹ 返回 + 面包屑」那一行在上方，与一级页的大图标页头区分开。复拍存储池与快照 / Wi-Fi / 用户与凭据三页，`check` 28/28 仍全绿。
 - **2026-12-02 九轮（二级页只留面包屑）**：新增 `components/breadcrumb.slint`，二级页的标题区只剩一行面包屑——「‹ 上级 / 当前页」，上级那一段是 `TouchArea`（hover 有底色、可点，点了调 `back()` 回上一层），当前页是灰字不可点。九个二级页（Wi-Fi / VPN / 防火墙 / 用户与凭据 / 存储池与快照 / 已安装应用 / 更新历史 / 疑难解答 / 环境变量）原来那行「‹ 返回」按钮 + 24px 大标题 + 副标题全部删掉。**真实点击验证**：预览器打开 VPN 页后点面包屑上的「网络与防火墙」，页面确实跳回网络与防火墙（截图对比前后两帧）。`check` 28/28 仍全绿。
+- **2026-12-02 十轮（侧栏菜单上下留白相等）**：`ScrollArea` 新增 `center-content`——内容矮于视口时把内层布局拉到视口高度并居中（用 `max(flick.height, self.preferred-height)`，`preferred-height` 由子元素自下而上算出，不形成绑定环）。侧栏打开它，菜单在「搜索框以下」的剩余空间里垂直居中；底部补 8px 内边距，使「搜索框 → 菜单顶部」与「菜单底部 → 窗口下缘」两段留白相等。像素实测（预览器 1016×788）：两段都是 **64px**（改前是 68 / 60）。
 
 
 ## 605. 宿主 Slint 桌面 UI 高保真续迁（2026-11-30）【部分验证】
@@ -26642,6 +26643,24 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- AuroraFS 可写产品路径第一片 ADR-326：**部分交付，写入未跑通**。交付了内核侧入口 `write_file()`、
+  `aurorafs-rw` 独立特性（不蕴含 `aurorafs-ro`，避免改无关档 `-C metadata`）、`CowNodeAllocator<128>` 适配器、
+  产品级 ktest `t_aurorafs_write_product`（QEMU 里跑「写→重读→查回」）。
+  **三个真实缺口，都已精确定位**：
+  ①`NoSpace` 吞掉所有错误 —— `write::execute` 里五处 `map_err(|_| ExecError::NoSpace)` 全报「无空间」，
+  QEMU 里第一次跑就是「分配器已恢复 used=29 空闲=99」却报「无空间」，排查变成猜。
+  已拆成 `AllocData`/`AllocInode`/`BTreeOpen`/`BTreeInsert(分类)`/`Publish`，拆开后立刻定位到真因。
+  **这是 AGENTS.md 硬约束 6「关键路径禁止吞错」被我自己违反的一次。**
+  ②`root_lba` 不是 B 树根：`superblock.root_lba`（=4）指向 **`RootManifest` 扇区**，
+  真正的 B 树根在 `manifest.btree_root_lba`（=66）；第一版把 4 当树根喂 `BTree::open` 报 `BTreeInsert(格式)`。
+  这个语义差别在代码里**没有任何注释提示**。
+  ③**卡在这里**：改用 `manifest.btree_root_lba` 后报 `manifest 解码失败 Magic lba=4` ——
+  `store.read_data(4,…)` 读到的不是 manifest。可能 `BlockStore::read_data` 的 LBA 带分区偏移而 `mkfs` 用裸 LBA，**未验证**。
+  读数：三档构建全通过；`run --features aurorafs-rw` **ktests 180 / passed 179 / failed 1**（唯一失败是新增的），
+  产品写入**未通过**。
+  未做：写入没跑通、没更新 manifest（`btree_root_lba`/`entry_count`）、`/aurora` 仍 `writable:false`、
+  页缓存/并发挂载/多级目录/truncate/rename/unlink、B 树删除。
+  **方法论收获：「能编译、能跑、报了明确的错」不等于「部分可用」** —— 本片交付的是诊断能力，不是写入功能。
 - 分配器记录随事务发布 ADR-325：**修掉 ADR-324 发现的那个真缺陷**（重启后已用块被重分 ⇒ 数据互相覆盖）。
   修法：执行者从 `publish_root`（只发 superblock）换成 **`publish_transaction`**（同时发 allocator 记录 + superblock，
   顺序：写记录槽 → flush → publish_root → flush）。签名改为 `&mut TransactionSelection` 并多收 `alloc_record`。

@@ -81,17 +81,19 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 AuroraFS 写路径未接进产品
+### 4.1 AuroraFS 写入未跑通 —— 卡在 manifest 的 LBA 坐标
 
-- **缺什么**：ADR-325 之后，执行者能跑完整条链 —— 数据、inode、B 树插入、
-  分配器记录与 superblock 同代发布，重启后 `used` 不丢（有测试钉住）。
-  但**执行者还没接进内核产品路径**：`/aurora` 仍 `writable: false`，
-  `open_node_product(..., OPEN_WRITE)` 仍直接返回 `BadFlags`。
-- **为什么不补**：接线要改 `MOUNTS` 表、引入 `aurorafs-rw` 特性（避免改无关档的 `-C metadata`，
-  ADR-298 的教训），并让 `fs_open` 的写路径调用 `write::execute` —— 那是独立一片。
-  当前执行者只在宿主测试里跑过，**没在 QEMU 里跑过一次真实写入**。
-- **什么条件下重开**：执行者接进内核并在 QEMU 里跑通「写→重启→读回」（ADR-325 §9 未决 1）。
-- **仍未做**：页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除、真实断电注入。
+- **缺什么**：ADR-326 交付了内核侧入口 `write_file()`、`aurorafs-rw` 特性与产品级 ktest，
+  但**写入仍未跑通**。QEMU 里报 `manifest 解码失败 Magic lba=4` ——
+  `store.read_data(4, …)` 读到的字节不是 `RootManifest`。
+  根因未查明：可能是 `BlockStore::read_data` 的 LBA 带分区偏移，而 `mkfs` 用裸 LBA。
+- **为什么不补**：在坐标没查清之前做任何写入都是**往错的地方写**。
+  必须先对比「QEMU 里 LBA 0..8 的原始字节」与 `build/aurorafs.img` 的同偏移。
+  另外写入路径还要同时更新 manifest（`btree_root_lba`/`entry_count`）与 superblock，本片没做。
+- **什么条件下重开**：LBA 坐标查清并写进 ADR；manifest 发布接进 `WRITE_STEPS`。
+- **诊断能力**：`NoSpace` 已拆成 `AllocData`/`AllocInode`/`BTreeOpen`/`BTreeInsert(分类)`/`Publish`；
+  正是这次拆分才定位到 `BTreeInsert(格式)` 与 manifest 的 LBA 问题。
+- **仍未做**：`/aurora` 仍 `writable: false`、页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除。
 
 ### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
 
