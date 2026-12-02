@@ -81,19 +81,19 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 用户态连续写：表已建，接线未做
+### 4.1 用户态写：管道就位，但没有一条判据覆盖它
 
-- **缺什么**：ADR-335 建了 `aurorafs_writebuf`（写缓冲表，`RANK_WRITEBUF(18)`，
-  有编译期锁序断言 `_LOCK_ORDER_GUARD`），但**四个接线点一个没动**：
-  `fs_open` 的写分支、`write_chunk`、`begin_write`、`close` 的提交。
-  所以 `/aurora` 的产品写行为**一行没变** —— 仍是「打开即写固定探针串」。
-- **为什么不补**：接线要动 `close`（最热路径之一）与 `write_chunk`，并新增 5 条判据 + 1 条 ktest。
-  混在「建表」里做，出问题时无法区分是表错还是接线错。**表先落地、单独编译通过**，接线时才有稳定地基。
+- **缺什么**：ADR-336 建好了写管道（`ReadTicketKind::AuroraWrite`、`ObjRef::AuroraFile.write_slot`、
+  `begin_write` 占槽、`write_chunk` 追加、`close` 提交），编译通过、`ktests 181/181` 全过。
+  但**那 181 条里没有一条走 `write` 路径** —— 「用户态写 100 字节 → close → 读回」这条判据还没建。
+  且 `sys_file_write`（23 号）仍只开 `fs-rw`，**`aurorafs-rw` 档下 23 号不可用**。
+- **为什么不补**：要放开 23 号门控 + 建 5 条判据 + 每条配变异，是独立一片。
+  混在「接线」里做，出问题时无法区分是管道错还是判据错。
 - **什么条件下重开**：ADR-334 §4 的五条判据全部建立并通过。
 - **必须写进用户文档的语义偏离**：提交在 `close`，不在每次 `write`。
   POSIX 保证 `write` 返回后数据已在内核里、进程崩溃不丢 —— **Aurora 若走 `close` 提交，这个保证不成立**。
-- **仍未做**：页缓存、并发挂载、多级目录创建、truncate/rename/unlink、B 树删除、
-  真实断电注入、真机。
+- **仍未做**：`write` 判据与变异、`E_TOO_LONG`/`E_FAULT` 负样本、页缓存、并发挂载、
+  多级目录创建、truncate/rename/unlink、B 树删除、真实断电注入、真机。
 
 ### 4.2 TCP 无拥塞控制与 SACK（纯函数层未接线）
 

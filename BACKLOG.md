@@ -26643,6 +26643,21 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- 连续写接线 ADR-336（**管道就位，但没有一条判据覆盖它**）：
+  新增 `ReadTicketKind::AuroraWrite(u8)`（写票只带缓冲槽号，数据在 writebuf 表里，票要能 Copy）；
+  `ObjRef::AuroraFile` 加 `write_slot: Option<u8>`（**设计上必须**：票是 begin_write 的临时产物，
+  close 时早没了，而提交要在 close 做）；三个接线点 `begin_write` 占槽、`write_chunk` 追加（不碰盘）、
+  `close` 放锁**之后** `commit_aurora_write`（11 步事务，绝不能在 HANDLE(35) 锁内写盘）；
+  `fs_open` 写分支改为「先建占位条目 1 字节」（open 会去 B 树查路径，文件不存在就 NotFound）。
+  读数：`aurorafs-prodwrite: 挂载可写=true 产品写=true 写后可读=true`，`判定=PASS qemu_rc=33`，
+  **`ktests 181/181` 全过** —— 既有行为一行没坏（这条最重要，因为改的是 close 这条最热路径）。
+  **本片没有做的**：没有 `write` 的 ktest；没有跑通真实用户态写（fs_open 仍写占位字节，
+  而 close 的提交路径**尚未被任何用例覆盖**）；没有 `E_TOO_LONG`/`E_FAULT` 负样本；
+  **`sys_file_write`（23 号）仍只开 `fs-rw`，`aurorafs-rw` 档下 23 号不可用**。
+  **所以现在的状态是：管道建好了、编译通过、既有 181 条全过，但没有一条判据证明「用户态 write 能落盘」。**
+  **「接线就位」不等于「功能可用」** —— 那 181 条里没有一条走 write 路径；
+  把「管道通了」写成「写能用」，就是 AGENTS.md 禁止的那种夸大。
+  下一步：放开 23 号门控 → 建 5 条判据（ADR-334 §4）→ 每条配变异。
 - AuroraFS 写缓冲表 ADR-335（连续写第一片，**只建表不接线**）：`kernel/src/filesystem/aurorafs_writebuf.rs`（`aurorafs-rw` 门控）。
   `MAX_WRITEBUF=16`、`BUF_BYTES=4096`、`PATH_BYTES=128`、`RANK_WRITEBUF=18`，
   四个操作 `open`/`append`/`peek`/`release`。**`peek` 不清空槽** —— 提交成功后由调用方 `release`，

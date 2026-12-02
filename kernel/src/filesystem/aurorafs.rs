@@ -915,3 +915,67 @@ pub fn t_aurorafs_product_write() -> bool {
     );
     ok
 }
+
+/// ADR-336：把写缓冲里的数据整份提交进 AuroraFS。
+///
+/// **为什么放在这里而不是 `capability/handle.rs`**：提交要调 `write_file`（storage 侧），
+/// 放在 `handle.rs` 会新增 17 个 `capability->storage` 引用站点（ADR-044 棘轮）。
+/// 移到这里之后 `handle.rs` 只调这一个函数 —— 一条边。
+///
+/// **失败不重试、不静默**：数据已经取出来了，失败就释放槽并记日志 ——
+/// 调用方（`close`）拿不到返回值，静默重试只会让问题更难查。
+#[cfg(feature = "aurorafs-rw")]
+pub fn commit_write_buffer(wslot: u8) {
+    use super::aurorafs_writebuf;
+    let mut buf = [0u8; aurorafs_writebuf::BUF_BYTES];
+    let mut path = [0u8; aurorafs_writebuf::PATH_BYTES];
+    let (len, path_len) = match aurorafs_writebuf::peek(wslot, &mut buf, &mut path) {
+        Ok(v) => v,
+        Err(aurorafs_writebuf::BufError::Empty) => {
+            // 打开后一个字节都没写：合法，直接释放槽。
+            let _ = aurorafs_writebuf::release(wslot);
+            return;
+        }
+        Err(e) => {
+            crate::log_warn!("aurora-write: peek 失败 {:?} slot={}", e, wslot);
+            let _ = aurorafs_writebuf::release(wslot);
+            return;
+        }
+    };
+    let disk = crate::filesystem::vfs::AhciDisk { port: PORT };
+    let outcome = write_file(&disk, core::str::from_utf8(&path[..path_len]).unwrap_or(""), &buf[..len]);
+    match outcome {
+        WriteOutcome::Ok { data_lba, inode_lba } => crate::log_info!(
+            "aurora-write: 提交成功 slot={} 字节={} data_lba={} inode_lba={}",
+            wslot, len, data_lba, inode_lba
+        ),
+        other => crate::log_warn!(
+            "aurora-write: 提交失败 slot={} 字节={} 原因={}",
+            wslot, len,
+            match other {
+                WriteOutcome::Check(_) => "校验",
+                WriteOutcome::Publish => "发布",
+                WriteOutcome::Io(_) => "IO",
+                WriteOutcome::NoSpace => "无空间",
+                WriteOutcome::Ok { .. } => "?",
+            }
+        ),
+    }
+    let _ = aurorafs_writebuf::release(wslot);
+}
+
+/// ADR-336：为写句柄占一个缓冲槽（`handle::begin_write` 调）。
+///
+/// **为什么要这一层**：`handle` 若直接引用 `aurorafs_writebuf`，
+/// 会同时产生 `capability->storage` 与 `storage->capability` 两条环内边（双向环）。
+/// 收敛成这一个函数后，`handle` 只依赖 `aurorafs`，而 `writebuf` 是 `aurorafs` 的同模块邻居。
+#[cfg(feature = "aurorafs-rw")]
+pub fn open_write_buffer(path: &[u8]) -> Option<u8> {
+    super::aurorafs_writebuf::open(path).ok()
+}
+
+/// ADR-336：把用户数据追加进写缓冲（`handle::write_chunk` 调）。
+#[cfg(feature = "aurorafs-rw")]
+pub fn append_write_buffer(slot: u8, src: &[u8]) -> Option<usize> {
+    super::aurorafs_writebuf::append(slot, src).ok()
+}

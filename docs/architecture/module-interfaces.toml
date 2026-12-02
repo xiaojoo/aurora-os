@@ -860,6 +860,7 @@ layer = "service"
 source_modules = [
   "filesystem", "filesystem/aurorafs", "filesystem/block_io", "filesystem/block_notify", "filesystem/fat32", "filesystem/fs_open",
   "filesystem/fs_rw", "filesystem/fsw_lock", "filesystem/gpt", "filesystem/initramfs", "filesystem/vfs", "filesystem/vfs_ro",
+  "filesystem/aurorafs_writebuf",
   "filesystem/part"
 ]
 public_api = [
@@ -872,7 +873,12 @@ public_api = [
   "fat32::FileCursor", "fat32::FsError", "fat32::FatType", "fat32::MAX_CLUSTERS_WALKED",
   "vfs_ro::open_node", "vfs_ro::open_node_entry", "vfs_ro::INODE_MAX", "vfs_ro::close_node", "vfs_ro::node_consistent", "vfs_ro::VfsNode",
   "vfs_ro::NodeError",
-  "aurorafs::write_file", "aurorafs::WriteOutcome", "vfs_ro::volume_fingerprint_pub", "vfs_ro::sb_slot_of",
+  "aurorafs::write_file", "aurorafs::WriteOutcome",
+  "aurorafs::commit_write_buffer",
+  "aurorafs::open_write_buffer", "aurorafs::append_write_buffer",
+  "aurorafs_writebuf::open", "aurorafs_writebuf::append", "aurorafs_writebuf::peek",
+  "aurorafs_writebuf::release", "aurorafs_writebuf::BufError", "aurorafs_writebuf::BUF_BYTES",
+  "aurorafs_writebuf::PATH_BYTES", "vfs_ro::volume_fingerprint_pub", "vfs_ro::sb_slot_of",
 
   "fat32::FAT16_ENTRY_BYTES", "fs_open::DIRENT_RECORD_LEN", "fs_open::Opened", "fs_open::PORT",
   "fs_open::port", "fs_open::set_port", "fs_open::OPEN_READ_ONLY", "fs_open::OPEN_WRITE",
@@ -1364,7 +1370,7 @@ known_scc = [
 "time->diagnostics" = 3
   "capability->memory" = 27
   "capability->network" = 6
-  "capability->storage" = 38
+  "capability->storage" = 44
   "capability->sync" = 4
   "sched->arch" = 480
   "sched->boot" = 1

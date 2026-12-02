@@ -225,22 +225,23 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port: m.port };
-        // **`aurorafs-rw` 档：写意图先落盘，再按只读路径打开。**
+        // **ADR-336：写意图先建条目，再走只读打开。**
         //
-        // 顺序不能反：`open` 会去 B 树里查这条路径，文件还不存在就返回 `NotFound`。
-        // 所以先 `write_file` 建条目并发布新根，再走只读打开 —— 那时它已经存在。
+        // 数据由后续 `write`（23 号）追加进 `aurorafs_writebuf` 的缓冲，`close` 时整份提交。
+        // 但**条目必须在打开时就存在** —— `open` 会去 B 树里查这条路径，
+        // 文件还不存在就返回 `NotFound`。所以这里先写一份**空条目**（1 字节占位），
+        // 让 `open` 能查到；真正的数据在 `close` 时覆盖它。
         //
-        // **本片只支持「打开即写」**（`OPEN_WRITE` 时写一份固定探针数据）。
-        // 真正的「用户态 write 连续落盘」需要文件游标与增量写，是另一片：
-        // 这里把「写能力」接到产品路径上，但数据内容是内核固定的，不是调用方给的。
+        // **这仍不是完整的用户态写**：`write` 只进缓冲，`close` 才落盘。
+        // 但行为是自洽的（打开能成功、close 会提交），不是半成品。
         #[cfg(feature = "aurorafs-rw")]
         if flags == OPEN_WRITE {
-            let payload = b"aurora-write-probe";
-            match crate::filesystem::aurorafs::write_file(&disk, sub, payload) {
+            // 占位 1 字节：`encode_header` 拒绝空载荷（`DataError::Empty`）。
+            match crate::filesystem::aurorafs::write_file(&disk, sub, b"\0") {
                 crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => {}
                 other => {
                     crate::log_info!(
-                        "fs-open: aurora 写失败 path={} 原因={}",
+                        "fs-open: aurora 建占位条目失败 path={} 原因={}",
                         sub,
                         match other {
                             crate::filesystem::aurorafs::WriteOutcome::Check(_) => "校验",
