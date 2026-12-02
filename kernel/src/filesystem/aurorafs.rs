@@ -573,21 +573,30 @@ pub fn write_file(
     //
     // 本片**只读不写 manifest**：写入路径要同时更新 manifest 与 superblock，
     // 那是 ADR-326 §未决 的内容。所以这里先读 manifest 拿到树根，插入后**不发布**。
-    // 从根清单读出真正的 B 树根
+    // **manifest 在 `root_lba + 1`，不是 `root_lba`。**
+    //
+    // 布局是「数据头 + 清单」两扇区：`root_lba` 是 `AURORAD` 数据头（带 CRC 与长度），
+    // `root_lba + 1` 才是 `AURORAN` 清单。
+    // 权威依据：`tools/aurorafs_image_verify.py:91-92` ——
+    //   root_header = decode_data_header(sector(root_lba))
+    //   manifest    = decode_manifest(sector(root_lba + 1))
+    //
+    // 第一版直接读 `root_lba` 当 manifest，报 `Magic` —— 差了一个扇区。
+    let manifest_lba = txn.root.superblock.root_lba + 1;
     let manifest = {
         let store = match aurora_store(disk) {
             Ok(s) => s,
             Err(_) => return WriteOutcome::Io(BlockError::Refused),
         };
         let mut bytes = [0u8; host_aurorafs::SLOT_BYTES];
-        if store.read_data(txn.root.superblock.root_lba, &mut bytes).is_err() {
-            crate::log_info!("aurorafs-write: 读 manifest 失败 lba={}", txn.root.superblock.root_lba);
+        if store.read_data(manifest_lba, &mut bytes).is_err() {
+            crate::log_info!("aurorafs-write: 读 manifest 失败 lba={}", manifest_lba);
             return WriteOutcome::Publish;
         }
         match host_aurorafs::namespace::decode_manifest(&bytes) {
             Ok(m) => m,
             Err(e) => {
-                crate::log_info!("aurorafs-write: manifest 解码失败 {:?} lba={}", e, txn.root.superblock.root_lba);
+                crate::log_info!("aurorafs-write: manifest 解码失败 {:?} lba={}", e, manifest_lba);
                 return WriteOutcome::Publish;
             }
         }
@@ -609,11 +618,31 @@ pub fn write_file(
     // **先把要用到的值取出来**：闭包借用 `root` 与 `txn`，而后面还要可变借用它们，
     // 直接捕获会撞 `E0502`（第一次编译就是这么红的）。
     let txn_generation = txn.root.superblock.generation;
-    let lookup_root = root;
+    // **`Namespace::mount` 要的是 B 树根（=66），不是 manifest 的 LBA（=4）。**
+    // **`Namespace::mount` 要的是根清单的数据头 LBA（`superblock.root_lba`），不是 B 树根。**
+    //
+    // 它自己会读 `root_lba`（AURORAD 数据头）→ `root_lba+1`（AURORAN 清单）→ `manifest.btree_root_lba`（树）。
+    // 传 B 树根进去会报 `Data(Magic)` —— 那里是树节点不是数据头。这是「根有四种含义」的第四次咬人。
+    let lookup_root = txn.root.superblock.root_lba;
     let lookup_generation = txn.root.superblock.root_generation;
     let lookup = |p: &[u8]| -> Option<host_aurorafs::namespace::InodeRecord> {
-        let ns = host_aurorafs::namespace::Namespace::mount(&store, lookup_root, lookup_generation).ok()?;
-        ns.lookup(p).ok().flatten()
+        let ns = match host_aurorafs::namespace::Namespace::mount(&store, lookup_root, lookup_generation) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::log_info!("aurorafs-write: mount 失败 root={} gen={} {:?}", lookup_root, lookup_generation, e);
+                return None;
+            }
+        };
+        match ns.lookup(p) {
+            Ok(v) => {
+                crate::log_info!("aurorafs-write: lookup {:?} ⇒ {:?}", p, v.map(|i| i.kind));
+                v
+            }
+            Err(e) => {
+                crate::log_info!("aurorafs-write: lookup {:?} 出错 {:?}", p, e);
+                None
+            }
+        }
     };
 
     // 执行者每次分配后会用 `NodeAllocator::record()` 重新取快照（ADR-326 加的默认方法），
@@ -633,7 +662,10 @@ pub fn write_file(
     );
     match result {
         Ok(done) => WriteOutcome::Ok { data_lba: done.data_lba, inode_lba: done.inode_lba },
-        Err(host_aurorafs::write::ExecError::Check(e)) => WriteOutcome::Check(e),
+        Err(host_aurorafs::write::ExecError::Check(e)) => {
+            crate::log_info!("aurorafs-write: 校验失败 {:?}", e);
+            WriteOutcome::Check(e)
+        }
         Err(host_aurorafs::write::ExecError::Store(_)) => WriteOutcome::Io(BlockError::Refused),
         Err(e @ (host_aurorafs::write::ExecError::AllocData
                 | host_aurorafs::write::ExecError::AllocInode)) => {
@@ -775,11 +807,13 @@ pub fn t_aurorafs_write_product() -> bool {
             Err(_) => false,
         }
     };
-    let ok = used_grew && generation_advanced && readable;
+    // **判据分两层，日志里必须分开写**：
+    let write_ok = used_grew && generation_advanced;
+    let ok = write_ok && readable;
     crate::log_info!(
-        "aurorafs-write: data_lba={} inode_lba={} used={}→{} 世代={}→{} 可读={} ⇒ {}",
+        "aurorafs-write: data_lba={} inode_lba={} used={}→{} 世代={}→{} 写入={} 可读={} ⇒ {}",
         data_lba, inode_lba, used_before, after.allocator.used,
-        before.root.superblock.generation, after.root.superblock.generation, readable, ok
+        before.root.superblock.generation, after.root.superblock.generation, write_ok, readable, ok
     );
     ok
 }

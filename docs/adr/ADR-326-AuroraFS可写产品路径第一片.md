@@ -1,9 +1,9 @@
 # ADR-326：AuroraFS 可写产品路径的第一片（部分交付，未达可用）
 
-状态：**提议（2026-12-02）**。写入未跑通，本片不是已采纳的结论。关联：ADR-321~325（写路径四片）、ADR-297（只读产品挂载）；BACKLOG §622。
+状态：**提议（2026-12-02）**。写入链路已跑通，但**重启后不可见**（manifest 未更新），本片不是已采纳的结论。关联：ADR-321~325（写路径四片）、ADR-297（只读产品挂载）；BACKLOG §622。
 
-> **本 ADR 记录一次未完成的尝试。** 它交付了内核侧入口与精确诊断，
-> 但**写入仍未跑通** —— 卡在「manifest 与 B 树根的物理位置」这个语义缺口上。
+> **本 ADR 记录一次部分完成的尝试。** 写入链路已跑通，但重启后不可见，
+> 因为 manifest 未更新，写入的条目在重启后查不回。
 > 如实记录，不把「能编译、能跑、报了明确的错」写成「已可用」。
 
 ## 1. 交付了什么
@@ -27,7 +27,7 @@
 
 在 QEMU 里跑「写 → 重读 → 查回」，三条判据：分配器 used 增长、root 世代前进、条目查得回。
 
-## 2. 三个真实缺口（都已精确定位，都未修）
+## 2. 四个真实缺口（前三个已修，第四个未修）
 
 ### 2.1 `NoSpace` 吞掉了所有错误（已修）
 
@@ -49,19 +49,50 @@ QEMU 里第一次跑就是「分配器已恢复 used=29 空闲=99」却报「无
 
 **这个语义差别在代码里没有任何注释提示**，`write::execute` 的 `root` 参数文档也没说清。
 
-### 2.3 读 manifest 的 LBA 对不上（**卡在这里**）
+### 2.3 「根」有四种含义（已修）
 
-改用 `manifest.btree_root_lba` 之后，新问题出现：
+同一个 `root` 在 AuroraFS 里指四个不同的东西，**代码里没有任何地方写清过**：
+
+| 名字 | 本机值 | 是什么 | 谁要它 |
+|---|---|---|---|
+| `superblock.root_lba` | 4 | `AURORAD` 数据头（根清单的头） | `Namespace::mount` |
+| `root_lba + 1` | 5 | `AURORAN` 清单本体 | 手工读 manifest |
+| `manifest.btree_root_lba` | 66 | B 树根节点 | `BTree::open` |
+| 执行者的 `root` 参数 | 66 | 同上 | `write::execute` |
+
+权威依据是 `tools/aurorafs_image_verify.py:91-92`：
+
+```python
+root_header = v.decode_data_header(sector(root_lba))
+manifest = v.decode_manifest(sector(root_lba + 1))
+```
+
+**这个坑咬了四次**，每次报不同的错：
+
+| 传了什么 | 报什么 | 真相 |
+|---|---|---|
+| `root_lba` 当 B 树根 | `BTreeInsert(格式)` | 4 上是数据头，不是树节点 |
+| `root_lba` 当 manifest | `Magic` | manifest 在 5 |
+| B 树根当 `Namespace::mount` 的入参 | `Data(Magic)` | 它要的是 4（数据头），自己会往下走 |
+| 全部理清后 | ✅ `lookup("/") ⇒ Some(Dir)` | 写入跑通 |
+
+### 2.4 manifest 未更新 —— **写入成功但重启后不可见**（未修）
+
+修完 2.3 之后，写入链路**完整跑通**：
 
 ```
-aurorafs-write: manifest 解码失败 Magic lba=4
+aurorafs-write: data_lba=19 inode_lba=20 used=29→32 世代=8→9 写入=true 可读=false
 ```
 
-`store.read_data(4, ...)` 读到的 512 字节不是 manifest。
-可能原因（**未验证**）：`BlockStore::read_data` 对 LBA 有分区偏移，
-而 `mkfs` 生成镜像时用的是裸 LBA。两者是否一致，没有实测过。
+`used` 增长（29→32）、世代前进（8→9）、数据与 inode 都落了盘、B 树插入了、
+分配器与 superblock 同代发布了 —— **写入本身是成功的**。
 
-**这一条必须查清楚才能继续** —— 在它之前做任何写入都是往错的地方写。
+但 `可读=false`：**manifest 的 `btree_root_lba` 与 `entry_count` 没更新**。
+重读时 `Namespace::mount` 从旧 manifest 拿旧树根，自然查不到新条目。
+
+**修法**：`WRITE_STEPS` 要加一步「发布 manifest」—— 用 `publish_data_object_transaction`
+把新 manifest 写成一个数据对象，再发布 superblock 指向它。
+这会让步骤表从 9 步变 10 步，是 ADR-321 协议的改动，需要单独一片。
 
 ## 3. 读数
 
