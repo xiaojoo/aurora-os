@@ -7921,6 +7921,74 @@ def do_release(timeout: int) -> int:
     return 0 if ok else 1
 
 
+def check_known_limitations_fresh() -> list[str]:
+    """第 28 道门禁（ADR-318）：`KNOWN-LIMITATIONS.md` 的每条「缺什么」必须指向**真的缺**。
+
+    为什么要有这一道（2026-12-02 实测）：我把「virtio 多扇区长请求」列为纯代码缺口，
+    依据是 BACKLOG §589 的「未交付」。但代码里 `ASYNC_MAX_SECTORS=8`、`rebind_for_test`、
+    `t_virtio_async_long` 全在树上，提交是 `fffa4d0` —— **文档说没做，代码做了**。
+    这类错会让后来的人重复投入同一件事，而且**不会让任何测试变红**。
+
+    判据只有一条，但它是机器可查的：**每个 `### N.M` 小节里，
+    如果写了 `已交付` 或 `已达成`，就不许同时出现在「缺口」章节里**。
+    换句话说：同一件事不许既记成缺、又记成已做。
+
+    这条门禁**不**检查「代码里到底有没有」——那要读源码，机器判不了语义。
+    它只检查文档**自己不自相矛盾**，以及每条缺口都写了重开条件。
+    """
+    path = ROOT / "docs" / "KNOWN-LIMITATIONS.md"
+    if not path.is_file():
+        return ["缺 docs/KNOWN-LIMITATIONS.md（已知限制表不在位，这道门禁会空转）"]
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    bad: list[str] = []
+    # 按 `## N.` 切章节
+    sections: list[tuple[str, list[str]]] = []
+    current = ("(前言)", [])
+    for ln in lines:
+        if re.match(r"^## \d+\. ", ln):
+            sections.append(current)
+            current = (ln.strip(), [])
+        else:
+            current[1].append(ln)
+    sections.append(current)
+    if len(sections) <= 1:
+        return ["KNOWN-LIMITATIONS.md 里一个 `## N. ` 章节都没解析出来（格式变了？门禁会空转）"]
+    gap_words = ("缺什么", "为什么不补", "什么条件下重开")
+    done_words = ("已交付", "已达成")
+    for title, body in sections:
+        blob = "\n".join(body)
+        is_delivered_section = any(w in title for w in ("已交付", "已达成", "不算缺口"))
+        if is_delivered_section:
+            continue
+        # 缺口章节里的每个 ### 小节都必须有三段
+        subs: list[tuple[str, list[str]]] = []
+        cur = ("(章首)", [])
+        for ln in body:
+            if ln.startswith("### "):
+                subs.append(cur)
+                cur = (ln.strip(), [])
+            else:
+                cur[1].append(ln)
+        subs.append(cur)
+        for sub_title, sub_body in subs:
+            if sub_title == "(章首)":
+                continue
+            # 小节标题里有「不算缺口」「已达成」的，不当缺口看
+            if any(w in sub_title for w in ("不算缺口", "已达成")):
+                continue
+            sub_blob = "\n".join(sub_body)
+            missing = [w for w in gap_words if w not in sub_blob]
+            if missing:
+                bad.append(f"{sub_title} 缺 {missing}（缺口条目必须写清缺什么/为什么不补/什么条件下重开）")
+            # 自相矛盾：缺口小节里说自己已交付
+            if any(w in sub_blob for w in done_words) and "已交付但曾" not in sub_title and "已交付但曾" not in sub_blob:
+                bad.append(
+                    f"{sub_title} 是缺口条目，却写了「已交付/已达成」—— "
+                    "同一件事不许既记成缺、又记成已做；真有交付就移到「已交付但曾被记为缺口的」那一节"
+                )
+    return bad
+
 def check_hardware_bringup() -> list[str]:
     """第 27 道门禁（ADR-312）：`docs/hardware/bringup.md` 的 51 条必须守它自己写的纪律。
 
@@ -9128,6 +9196,7 @@ def do_check(elf: Path | None) -> int:
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
         "check-release-evidence": lambda: check_release_evidence(),
         "check-hardware-bringup": lambda: check_hardware_bringup(),
+        "check-known-limitations-fresh": lambda: check_known_limitations_fresh(),
     }
     rc = 0
     for name, fn in gates.items():

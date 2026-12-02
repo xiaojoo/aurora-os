@@ -26638,6 +26638,22 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 CPUID 分类修正：bit0/bit3 分别为 legacy/new 时钟能力，bit24 单列 stable-bit，bit1 不再冒充时钟；`handles,fs-open` 的 `run-895` **176/176 PASS**，把 new 时钟错接 bit1 的 `run-894` synthetic 格精确红。
 - S7 ADR-299 增 optional `pvclock-probe` 与 4096 对齐 `AtomicU32` 合成页 reader；不写 MSR、不映射物理页、不切时钟源。`run-896/898` 均 **96/96 PASS**，对齐/稳定读/奇版本/坏 shift 四格全真；把读取固定到 word 0 的 `run-897` 精确红。`host-pvclock` 普通/Miri 均 **10/10**，六包宿主 **432/432**，`check 25/25`。判定表增加独立行，总行数 110；最终矩阵当轮 109/110，唯一既有 handles 行同 ELF `7826bf59…` 单跑 `run-1015` 154/154 PASS，记“不归因”，清除后 **110/110 符合**；pvclock 行 `run-1014` PASS。KVM 实机 MSR/per-vCPU/时钟源切换仍未实现或未验证；AOCI MCP 仍不可用，索引未更新。
 - S7 ADR-300 增 `kvm-pvclock-probe`：BSP/AP 各分配一页并写 KVM system-time MSR，BSP 稳定双版本读回四个 vCPU；不切时钟源。首轮 MSR 编号误写为 EOI/wall-clock，按 Linux 文档纠正 `NEW=0x4b564d01`、legacy=`0x12`。WSL 真实 KVM 四核 **注册=4 读回=4 错误=0**，multiplier=2695135100、shift=-1、flags=1；删对齐检查精确红、还原复绿，TCG `run-1115` Unsupported 拒绝。证据 `build/s7-kvm-static-restored.log` / `build/s7-kvm-static-mutant.log` / `build/s7-kvm-static-tcg.log`。静态页方案不新增 unsafe，MM 镜像 VA→PA 换算放在 integration 层；最终 110 行矩阵 **110/110 全部符合、零偏差**，pvclock 行 `run-1347` PASS。真实 KVM 双轮快照 `样本=8 每核单调=true stable=true 跨核=true`，反转跨核比较的变异精确红、还原复绿。时钟源切换、迁移/挂起与三云仍未验证；AOCI MCP 仍不可用，索引未更新。
+- 已知限制表新鲜度门禁 ADR-318（第 28 道 `check-known-limitations-fresh`）：三条判据 ——
+  每个缺口小节必须同时有「缺什么/为什么不补/什么条件下重开」、缺口正文里不许出现「已交付/已达成」、
+  标题写明「不算缺口/已达成」的小节跳过（反向记录）。
+  **它不检查「代码到底做没做」** —— 那需要读代码理解语义，机器判不了；它只保证文档自己不自相矛盾。
+  三条变异实测变红且指名；**M1 第一次没咬**（「已交付」写在标题里、代码先按标题跳过），改成检查正文后才红。
+  门禁上线立刻抓到 KNOWN-LIMITATIONS 自己两个问题：§1.3 是「已达成」却被当缺口检查（改标题）、
+  §3.2 只写「为什么这样选」没写「为什么不补」（改措辞）。`check` 27→**28**。
+  另：KNOWN-LIMITATIONS 新增第 5 节「已交付但曾被记为缺口的（防止重复记账）」，第一条是 §5.1 virtio 多扇区。
+- **更正（2026-12-02）：virtio-blk 多扇区长请求早已交付，不是缺口。** 上一轮我把「virtio 多扇区」列为纯代码缺口，
+  依据是 BACKLOG §589 的「未交付」与 §591 结尾的「未提交 Git」—— **两条记录都已过期**。
+  实测：`ASYNC_MAX_SECTORS=8`（`driver/virtio.rs:425`）、`rebind_for_test`（:523）、`t_virtio_async_long`（`ktests/driver/virtio.rs:557`）都在树上；
+  提交 `fffa4d0`「virtio-blk 八扇区异步长请求交付；check 21/21，矩阵同 ELF 清除后 94/94」；
+  `run` 复跑 `--features virtio-blk,fs-rw` 判定 PASS(33)、`t_virtio_async_long -> ok`、`ktests: total=195 passed=195 failed=0`。
+  **教训**：BACKLOG 里同一件事的「未交付」与「已交付」可以并存（§589 写未交付、§591 写交付但「未提交 Git」，
+  实际后来提交了）。查缺口必须以 `git log -S` 与实跑为准，不能只读 BACKLOG 的某一段。
+  剩余纯代码缺口因此只有：TUF 真实密码学（ADR-316 §6.1）、Firecracker 启动协议、AuroraFS 可写产品化。
 - TUF 链盘上接线 ADR-317：ADR-316 做完了链但**只有宿主测试在调**，内核 `update_gate` 仍用旧的 `verify_boot_candidate()`。
   本片补接线与它需要的盘上格式。**一层一扇区不打包**：LBA 264201..264206 分别是 root/targets/snapshot/timestamp/授权表/吊销表；
   理由 —— root 一年换一次、timestamp 可能一天换一次，放同一扇区等于**每次刷 timestamp 都重写 root**，
