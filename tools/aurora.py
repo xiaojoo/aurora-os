@@ -7921,6 +7921,87 @@ def do_release(timeout: int) -> int:
     return 0 if ok else 1
 
 
+def check_hardware_bringup() -> list[str]:
+    """第 27 道门禁（ADR-312）：`docs/hardware/bringup.md` 的 51 条必须守它自己写的纪律。
+
+    该文件第 7 行自己定了规矩：**状态列只允许「待测」或「已测」；读数列未跑就写「未验证」，
+    不许抄 QEMU 的数充数**。但这条规矩此前**没有任何机器在看着它** ——
+    它只是一句写在文档里的话。本门禁把那句话变成四条判据：
+
+    1. 表里恰好 51 行 `H-NN`，编号从 01 连续到 51，不重不漏；
+    2. 状态列只能是「待测」或「已测」（第 7 行的原话）；
+    3. 状态是「待测」时，读数列**必须**是「未验证」——
+       这是「不许抄 QEMU 的数充数」的可执行版本；
+    4. 状态是「已测」时，读数列不许是「未验证」，且不许为空（真机读数必须写出来）。
+
+    它**不**检查读数对不对（那要真机与第二台仪器），只检查「未测的项有没有被冒充成已测」。
+    """
+    path = ROOT / "docs" / "hardware" / "bringup.md"
+    if not path.is_file():
+        return ["缺 docs/hardware/bringup.md（M7 待测清单不在位，这道门禁会空转）"]
+    text = path.read_text(encoding="utf-8")
+    rows = [ln for ln in text.splitlines() if re.match(r"^\| H-\d\d ", ln)]
+    bad: list[str] = []
+    if not rows:
+        return ["bringup.md 里一条 `| H-NN ` 行都没解析出来（表格格式变了？门禁会空转）"]
+    seen: dict[int, int] = {}
+    # 表格里允许 `\|` 转义（H-15 的 `SUD\|POD=1` 就是）：只按**未转义**的竖线切格，
+    # 否则转义符会把一个单元格劈成两半，门禁报出来的错就是量具自己造的。
+    def split_row(ln: str) -> list[str]:
+        cells: list[str] = []
+        cur: list[str] = []
+        i = 0
+        body = ln.strip()
+        while i < len(body):
+            ch = body[i]
+            if ch == "\\" and i + 1 < len(body) and body[i + 1] == "|":
+                cur.append("|")
+                i += 2
+                continue
+            if ch == "|":
+                cells.append("".join(cur).strip())
+                cur = []
+                i += 1
+                continue
+            cur.append(ch)
+            i += 1
+        cells.append("".join(cur).strip())
+        # 首尾各有一个空单元（行首/行尾的竖线）
+        return [c for c in cells if c != ""] if cells and cells[0] == "" else cells
+
+    for ln in rows:
+        cells = split_row(ln)
+        if len(cells) < 4:
+            bad.append(f"{cells[0] if cells else '?'} 列数不足 4：{ln[:60]}")
+            continue
+        tag, _item, status, reading = cells[0], cells[1], cells[2], cells[3]
+        m = re.match(r"H-(\d\d)$", tag)
+        if m is None:
+            bad.append(f"{tag} 编号不是 H-NN")
+            continue
+        num = int(m.group(1))
+        if num in seen:
+            bad.append(f"{tag} 重复")
+        seen[num] = 1
+        if status not in ("待测", "已测"):
+            bad.append(f"{tag} 状态是 {status!r}，只许「待测」或「已测」（bringup.md 第 7 行）")
+            continue
+        if status == "待测" and reading != "未验证":
+            bad.append(
+                f"{tag} 状态是「待测」但读数写成了 {reading!r} —— "
+                "未跑的项读数列必须是「未验证」，不许抄 QEMU 的数充数"
+            )
+        if status == "已测" and (reading == "未验证" or not reading):
+            bad.append(f"{tag} 标了「已测」却没有真机读数")
+    want = set(range(1, 52))
+    missing = sorted(want - set(seen))
+    extra = sorted(set(seen) - want)
+    if missing:
+        bad.append(f"bringup.md 缺编号 {['H-%02d' % n for n in missing]}")
+    if extra:
+        bad.append(f"bringup.md 多出编号 {['H-%02d' % n for n in extra]}")
+    return bad
+
 def check_release_evidence() -> list[str]:
     """第 26 道门禁（ADR-311）：发布清单的每一条都必须有可核对的证据行。
 
@@ -9046,6 +9127,7 @@ def do_check(elf: Path | None) -> int:
         "check-sbom-formats": lambda: check_sbom_formats(),
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
         "check-release-evidence": lambda: check_release_evidence(),
+        "check-hardware-bringup": lambda: check_hardware_bringup(),
     }
     rc = 0
     for name, fn in gates.items():

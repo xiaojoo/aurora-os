@@ -24,7 +24,7 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 `build` / `image` / `run` / `test` / `bench` / `check` / `ktests` / `release`。
 不要凭印象编命令或参数；不确定就跑 `--help`。
 
-- `check`：**26 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
+- `check`：**27 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
   fat32-ports、net-pattern、sha-primitives、sig-anchor、pkg-manifest、sbom、matrix-wiring、verdict、**syscall-abi-arms**、
   **capacity-baseline**、**ktest-anchors**、**doc-numbers**、**aurorafs-format**、**perf-compare**、**sbom-formats**、nofloat）。
   `check-syscall-abi-arms` 是 2026-11-21 加的，**三条判据**：①用户态 `syscall_abi(SYS_X)` 的每个名字，内核分派表里必须有同名臂；
@@ -135,6 +135,14 @@ S7d 另加两个终态探测档（默认关闭、互斥）：`acpi-reset-probe` 
 三条变异实测变红且指名道姓。**它不判断证据内容是否支持结论**——那需要人，跨过去就是自欺。
 `check` 25→26。S9 不能写成「全部完成」：审计、三云 72h、200 次整链、10 万次断电、1000 次更新中断、
 packetdrill、生产钥匙与签名发行物全部 blocked-external；真机 M7 与生产拒启仍未验证。
+**2026-12-02 真机清单纪律门禁（ADR-312）**：`docs/hardware/bringup.md` 第 7 行自己写着「状态只允许待测/已测、
+读数未跑就写未验证、不许抄 QEMU 的数」，但那只是文档里的一句话。第 27 道门禁 `check-hardware-bringup` 把它变成四条判据：
+51 行编号连续不重不漏、状态只许待测/已测、待测的读数必须未验证、已测的读数不许未验证或空。
+门禁当场抓到两个问题：H-15 那行 `SUD|POD=1` 竖线没转义（Markdown 表格里把单元格劈成两半，躺了 16 天）；
+以及**门禁自己**的 `split("|")` 不认识转义符（量具把转义符当分隔符）。四条变异全部指名变红。
+**51 条仍全部「待测/未验证」，M7 仍零条已测** —— 这道门禁不让真机条件变好，只让「假装测过」变难。
+`check` 26→27。其余 blocked-external 项（审计、三云 72h、200 次整链、10 万次断电、1000 次更新中断、
+packetdrill、生产钥匙、签名发行物、生产拒启、目标机型表）不受影响。
 
 仍然开着的四个里程碑缺口（2026-11-26 复核）：
 1. **capability 的产品语义**——产品路径已接通，`dup` 共享游标，块设备失败统一 `-7=EIO`。
