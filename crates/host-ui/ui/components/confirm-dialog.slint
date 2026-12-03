@@ -40,7 +40,9 @@ export component ConfirmDialog inherits Rectangle {
     // 对话框卡片:水平、垂直居中
     Rectangle {
         width: min(420px, parent.width - 48px);
-        height: dialog-body.preferred-height + 40px;
+        // dialog-body 的 preferred-height 已经包含它自己的上下内边距(各 20px),这里不再额外加高度,
+        // 否则按钮下方会多出 40px 空白。底部间隙 = 内边距 20px = 按钮右边到卡片右边的间隙。
+        height: dialog-body.preferred-height;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         border-radius: 14px;
@@ -67,6 +69,8 @@ export component ConfirmDialog inherits Rectangle {
                 padding-top: 8px;
                 spacing: 8px;
                 alignment: end;
+                // 行高 = 顶部 8px + 按钮 30px,固定下来
+                height: 38px;
                 LinkButton { text: root.cancel-text; btn-width: 72px; clicked => { root.cancelled(); } }
                 if !root.danger: LinkButton {
                     text: root.confirm-text;
