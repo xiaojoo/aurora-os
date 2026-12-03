@@ -63,7 +63,10 @@ crate.aurora-user-sdkdemo = "aurora-user-sdkdemo"
 
 # ADR-263 的 syncprobe 随“WIP 功能后移植”推迟（依赖 84 号 thread_start）。
 
-# ADR-276 的 echoargs 随“WIP 功能后移植”推迟（依赖 s2-path）。
+# S2（ADR-276）：PATH 独立 ELF 与完整 argv 的产品被测物。
+crate.aurora-user-echoargs = "aurora-user-echoargs"
+
+license.pending.aurora-user-echoargs = "同上：S2 PATH 独立 ELF 参数探针（ADR-276），许可证随内核一起定"
 # S5（ADR-278）：用户态 init/服务监督者与被监督的真实服务进程。
 crate.aurora-user-init = "aurora-user-init"
 crate.aurora-user-svcprobe = "aurora-user-svcprobe"

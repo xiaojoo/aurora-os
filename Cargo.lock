@@ -19,6 +19,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-user-echoargs"
+version = "0.0.0"
+dependencies = [
+ "aurora-user-runtime",
+]
+
+[[package]]
 name = "aurora-user-execprobe"
 version = "0.0.0"
 dependencies = [

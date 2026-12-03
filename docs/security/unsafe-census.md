@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 746 处。U1 114 · U2 185 · U3 13 · U4 237 · U5 154 · U6 43
+总计 786 处。U1 125 · U2 185 · U3 13 · U4 237 · U5 181 · U6 45
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
@@ -728,6 +728,13 @@ ADR-201：定时器的 128 条 `Slot` 进 `.bss`，八处指针都指向 `TABLE`
 | 类别 | 行 | 形状 |
 |---|---|---|
 | U1 | 31 | `unsafe { core::arch::asm!( "rdtsc",` |
+
+### user/echoargs
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U5 | 10 | `let console = match unsafe { rt::find_console(si_va) } {` |
+| U5 | 15 | `let args = match unsafe { rt::args_at(si_va) } {` |
 
 ### user/execprobe
 

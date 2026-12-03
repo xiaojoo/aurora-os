@@ -40,6 +40,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aurora-user-echoargs@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aurora-user-echoargs",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-user-execprobe@0.0.0",
       "externalReferences": [
         {
@@ -732,7 +751,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:47dfce73-a531-50f6-a56e-a18cbc394f89",
+  "serialNumber": "urn:uuid:7c28b08f-4016-59d6-a840-a8febadf0818",
   "specVersion": "1.6",
   "version": 1
 }

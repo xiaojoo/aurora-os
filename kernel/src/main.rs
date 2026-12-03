@@ -2089,7 +2089,11 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         #[cfg(not(feature = "s5-stress"))]
         const A3_CMD_S5: &[u8] = b"run /INIT.ELF; run /PIPE.ELF; /CHELLO.ELF; /CPIPEW.ELF; /NOOP.ELF; /NOOP.ELF | /NOOP.ELF | /NOOP.ELF; /CPIPEW.ELF | /CPIPER.ELF | /CPIPER.ELF; /BBOX.ELF echo busybox-ok; /BBOX.ELF cat /PIPE.TXT | /BBOX.ELF grep alpha | /BBOX.ELF wc -c; /LOGIN.ELF\0";
         let s5_volume = crate::filesystem::fs_open::port() == 1;
-        let cmd: &[u8] = if s5_volume { A3_CMD_S5 } else if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };
+        #[cfg_attr(not(feature = "s2-path"), allow(dead_code))]
+        const A3_CMD_PATH: &[u8] = b"run ECHO.ELF alpha \"two words\"";
+        let cmd: &[u8] = if cfg!(feature = "s2-path") { A3_CMD_PATH }
+        else if s5_volume { A3_CMD_S5 }
+        else if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };
         hdr[12..16].copy_from_slice(&280u32.to_le_bytes());
         hdr[16..20].copy_from_slice(&(cmd.len() as u32).to_le_bytes());
         if vmo::vmo_write(si, 280, cmd) != Ok(cmd.len()) {

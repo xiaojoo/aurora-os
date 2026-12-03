@@ -301,6 +301,12 @@ EXECPROBE_PKG = "aurora-user-execprobe"
 EXECPROBE_ELF = ROOT / "target" / TARGET / "debug" / "execprobe"
 EXECPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "execprobe.elf"
 EXECPROBE_RUSTFLAGS = "-C link-arg=-Tuser/execprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+
+# S2（ADR-276）：PATH 独立 ELF 与完整 argv 的产品被测物；构建纪律与 execprobe 逐条相同。
+ECHOARGS_PKG = "aurora-user-echoargs"
+ECHOARGS_ELF = ROOT / "target" / TARGET / "debug" / "echoargs"
+ECHOARGS_FIXTURE = ROOT / "kernel" / "fixtures" / "echoargs.elf"
+ECHOARGS_RUSTFLAGS = "-C link-arg=-Tuser/echoargs/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
 # D4（ADR-154）：应用 SDK 样板。构建纪律与 execprobe 逐条相同，只换包名与链接脚本。
 SDKDEMO_PKG = "aurora-user-sdkdemo"
 SDKDEMO_ELF = ROOT / "target" / TARGET / "debug" / "sdkdemo"
@@ -406,6 +412,25 @@ def do_build_execprobe() -> Path:
     return EXECPROBE_FIXTURE
 
 
+def do_build_echoargs() -> Path:
+    """S2（ADR-276）：构建参数探针并落成夹具。与 do_build_execprobe 逐条同形。"""
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", ECHOARGS_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": ECHOARGS_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("echoargs 构建失败：" + (r.stdout + r.stderr)[-3000:])
+    data = ECHOARGS_ELF.read_bytes()
+    ECHOARGS_FIXTURE.parent.mkdir(exist_ok=True)
+    changed = not ECHOARGS_FIXTURE.exists() or ECHOARGS_FIXTURE.read_bytes() != data
+    if changed:
+        ECHOARGS_FIXTURE.write_bytes(data)
+    import hashlib
+    print(f"参数探针: {ECHOARGS_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
+    return ECHOARGS_FIXTURE
+
 def do_build_shell() -> Path:
     """S5c：构建串口 shell 并落成夹具。与 do_build_probe 逐条同形（含"只在字节真变了才覆写"）。"""
     r = subprocess.run(
@@ -476,6 +501,7 @@ def do_build(features: list[str]) -> Path:
     do_build_notify()
     do_build_fileprobe()
     do_build_execprobe()
+    do_build_echoargs()
     do_build_sdkdemo()
     do_build_s5()
     elf = kernel_binary(features)
@@ -717,13 +743,13 @@ FAT_PORTS = {3: "fat32-small", 4: "fat32-wide"}
 FS_OPEN_FEATURES = {"fs-open"}
 # A3 切片：execprobe 的 22 号 open 打的是 fs_open::PORT=5 的 deep 卷（fs_open 自 mount 固定卷）。
 # 所以这一档的镜像也要装配 deep 卷——与 fs-open 同一份夹具、同一条指纹闸。
-A3_EXEC_FEATURES = {"a3-exec", "a3-shell", "a3-exec-bad", "a3-exec-seal", "a3-ls-deep", "a3-cred-guest"}
+A3_EXEC_FEATURES = {"a3-exec", "a3-shell", "a3-exec-bad", "a3-exec-seal", "a3-ls-deep", "a3-cred-guest", "s2-path"}
 FS_OPEN_PORTS = {5: "fat32-deep"}
 # ADR-111：写方向单独一档，挂在**可写**卷上（口 4）。它与 `FS_OPEN_PORTS` 一样要与内核的
 # `filesystem/fs_rw.rs` 的 `PORT` 对账（`check-fat32-ports` 里那一格扩成两张表）。
 # 为什么不是 6：q35 的 ich9-ahci 只映射 ide 0..5，`index=6` 直接"不支持"；这一档不编 FAT 探针，
 # 口 4 空着就用它——不新造一条没量过的挂线方式。
-FS_RW_FEATURES = {"fs-rw"}
+FS_RW_FEATURES = {"fs-rw", "s2-path"}
 FS_RW_NAME = "fat32-rw"
 FS_RW_PORTS = {4: FS_RW_NAME}
 # ADR-297：AuroraFS /aurora 只读产品卷，固定 AHCI 口 2；不得与 scratch 同跑。
@@ -787,7 +813,7 @@ FAT_DEEP_EXPECT = (34336768, "188439830af785f747c4ba12c9c48c19470f5e406c502b0c5a
 # ADR-111 的可写卷：同样按「现算 + 指纹」登记。它只给 `fs-rw` 档用；两块只读真卷与
 # 多级真卷永不以可写方式挂载——它们的 sha256 就是判据。
 FAT_RW_SCRIPT = ROOT / "tools" / "make_fat32_rw.py"
-FAT_RW_EXPECT = (1082368, "1aeb47a069a949285ed8afbe0f6ffdb108f7c277d644baf3aaf4f3ffc396eb9e")
+FAT_RW_EXPECT = (1082368, "a7409aefacd2d30b679009d3b56cc3312e8866e1cdb21e8a57eedac78e734657")
 # L3-C② 的内存夹具卷：11,264 字节，由 `tools/make_fat32_mem.py` 现算（这块卷**不在仓库里**——
 # `.gitignore` 的 `*.img` 把它挡了，而能被配方重新算出来的东西本来就该不进仓库）。
 # 指纹登记在这里，构建前先跑配方脚本：对不上就是"配方与镜像分家"，红在编译之前，
@@ -11960,6 +11986,18 @@ def do_test(timeout: int) -> int:
         all(ln in ashlog for ln in _ls_lines),
         "cat: /NOTES" in ashlog,
         f"cat: {_a_root['NOTES']['size']} bytes= fnv={_a_root['NOTES']['fnv']}" in ashlog,    ))
+    # =====================================================================
+    # S2（ADR-276）：PATH 命中独立 ELF，并把 argv[0..] 逐字交给子进程。
+    print("=== S2 PATH/独立ELF/完整argv（--features s2-path）===")
+    IMAGE.unlink(missing_ok=True)
+    spv, sprc, s2pathlog = do_run(["s2-path"], timeout)
+    _sp_plain = nl.join('' if x.startswith('[') else x.split('[', 1)[0]
+                        for x in s2pathlog.splitlines())
+    sp_ok = spv == "PASS" and (
+        "run: /w/ECHO.ELF\n/w/ECHO.ELF\nalpha\ntwo words\n exit=0" in _sp_plain
+    )
+    sp_verdict = "CONTENT-MISMATCH" if (spv == "PASS" and not sp_ok) else spv
+    sp_row_rc = 33 if sp_ok else sprc
     # ADR-151：低权限凭据档——同一份 argv、同一份资源，只因凭据不同而结果不同。
     # **不 unlink 镜像**：强制重建会让 AHCI/fs-open 的若干用例进入不同的盘状态
     # （实测：unlink 后 102/108，复用镜像后 108/108）。让 `ensure_image` 自己决定。
@@ -12377,6 +12415,8 @@ def do_test(timeout: int) -> int:
         ("A3 用户态装载器执行卷上ELF", r3_verdict, r3rc, "PASS", 33),
         # A3 验收句的后半："命令输出和退出码返回 Shell"——shell 自己装载并等收工。
         ("A3 shell执行argv命令并ps/free读数", ash_verdict, ashrc, "PASS", 33),
+        # S2（ADR-276）：PATH 命中 /w/ECHO.ELF，argv 逐字到达子进程形。
+        ("S2 PATH独立ELF与完整argv", sp_verdict, sp_row_rc, "PASS", 33),
         # ADR-151：低权限凭据的授权差异（C1 验收句的正面证据）
         ("低权限凭据的授权差异", gs_verdict, gs_row_rc, "PASS", 33),
         # S3（ADR-115）：闸门的拒启那一格——宿主改盘、包不动。
@@ -12498,6 +12538,7 @@ def do_test(timeout: int) -> int:
         "A2越界argv被校验拒": ablog,
         "A3 用户态装载器执行卷上ELF": r3log,
         "A3 shell执行argv命令并ps/free读数": ashlog,
+        "S2 PATH独立ELF与完整argv": s2pathlog,
         "低权限凭据的授权差异": gslog,
         "A3改盘一字节⇒16号拒启": edlog,
         "A3换代码字节⇒16号拒启": r4log,

@@ -437,38 +437,67 @@ fn cmd_run(c: &Ctx) -> bool {
     };
     // 拼绝对路径（静态缓冲，超长就拒而不是截断）。
     let mut buf = [0u8; 80];
-    let mut n = 0usize;
-    // 用模式匹配而不是 `!= Some(&b'/')`：后者会把 `b'/'` 取址成一个匿名 `.rodata` 常量，
-    // 4 GiB+ 链接基址下就是 `R_X86_64_32S`（2026-11-17 实测：cmd_run 里那一处炸链接）。
-    // **不用 `buf[0] = ...`**：索引赋值带越界检查，编译器会为它生成一条 panic location
-    // （文件名+行号的匿名 `.rodata`），4 GiB+ 基址下就是 `R_X86_64_32S`——这是本仓库
-    // 第三/四族 32S 的统一解法：所有索引改 `get`/`get_mut`。`buf` 长度是常量，
-    // 这里的 `None` 分支不可能走到，仍然写成不 panic 的形状。
-    if !matches!(arg.first(), Some(b'/')) {
-        if let Some(slot) = buf.get_mut(0) {
-            *slot = b'/';
-            n = 1;
-        }
-    }
-    let end = match n.checked_add(arg.len()) {
-        Some(e) if e <= buf.len() => e,
-        _ => {
+    let mut end = 0usize;
+    // ADR-276：含 `/` 的名字按显式路径解析；裸命令按 PATH=/w:/bin:/ 逐段探测。
+    // 仍沿用 32S 的两条老规矩：所有索引走 get/get_mut，不用 copy_from_slice。
+    let explicit = matches!(arg.first(), Some(b'/')) || arg.iter().any(|b| *b == b'/');
+    if explicit {
+        if arg.len() > buf.len() {
             con_write(c.h, msg(M_RUN_USAGE));
             return true;
         }
-    };
-    // **不用 `copy_from_slice`**：它的长度不等断言会带一条 panic 消息（格式化串落在
-    // 匿名 `.rodata`），4 GiB+ 基址下同样是 `R_X86_64_32S`。逐字节 `get_mut` + 有界循环。
-    let mut i = 0usize;
-    while i < arg.len() {
-        match (buf.get_mut(n + i), arg.get(i)) {
-            (Some(dst), Some(src)) => *dst = *src,
-            _ => {
-                con_write(c.h, msg(M_RUN_USAGE));
-                return true;
+        let mut i = 0usize;
+        while i < arg.len() {
+            match (buf.get_mut(i), arg.get(i)) {
+                (Some(dst), Some(src)) => *dst = *src,
+                _ => {
+                    con_write(c.h, msg(M_RUN_USAGE));
+                    return true;
+                }
             }
+            i += 1;
         }
-        i += 1;
+        end = arg.len();
+    } else {
+        let dirs = [[b'/', b'w', b'/', 0, 0], [b'/', b'b', b'i', b'n', b'/'], [b'/', 0, 0, 0, 0]];
+        let lens = [3usize, 5, 1];
+        let mut d = 0usize;
+        while d < dirs.len() {
+            let dl = match lens.get(d) { Some(v) => *v, None => 0 };
+            let total = match dl.checked_add(arg.len()) {
+                Some(v) if v <= buf.len() => v,
+                _ => { d += 1; continue; }
+            };
+            let mut ok = true;
+            let mut i = 0usize;
+            while i < total {
+                let src = if i < dl {
+                    match dirs.get(d).and_then(|row| row.get(i)) { Some(v) => *v, None => { ok = false; 0 } }
+                } else {
+                    match arg.get(i - dl) { Some(v) => *v, None => { ok = false; 0 } }
+                };
+                match buf.get_mut(i) {
+                    Some(dst) => *dst = src,
+                    None => ok = false,
+                }
+                i += 1;
+            }
+            if ok {
+                let hit = buf.get(..total).and_then(|p| rt::file_open(p, 0).ok());
+                if let Some(h) = hit {
+                    let _ = rt::handle_close(h);
+                    end = total;
+                    break;
+                }
+            }
+            d += 1;
+        }
+        if end == 0 {
+            con_write(c.h, msg(M_RUN_ERR));
+            put_i64(c.h, rt::RTError::NOTFOUND.0);
+            con_write(c.h, msg(M_NL));
+            return true;
+        }
     }
     let path = match buf.get(..end) {
         Some(p) => p,
@@ -491,10 +520,45 @@ fn cmd_run(c: &Ctx) -> bool {
     };
     con_write(c.h, msg(M_RUN_PREFIX));
     con_write(c.h, path);
+    // ADR-276：argv[0] = 解析后的路径，其余参数逐字（NUL 分隔由 runtime 写入）。
+    let mut argv_bufs = [[0u8; 80]; 9];
+    let mut argv_lens = [0usize; 9];
+    let mut argc = 1usize;
+    let mut k = 0usize;
+    while k < path.len() {
+        match (argv_bufs.first_mut().and_then(|row| row.get_mut(k)), path.get(k)) {
+            (Some(dst), Some(src)) => *dst = *src,
+            _ => break,
+        }
+        k += 1;
+    }
+    if let Some(slot) = argv_lens.get_mut(0) { *slot = k; }
+    let mut i = 1usize;
+    while i < c.p.args.count() && argc < argv_bufs.len() {
+        match c.p.args.get(i) {
+            Some(a) => {
+                let mut n = 0usize;
+                while n < a.len() {
+                    match (argv_bufs.get_mut(argc).and_then(|row| row.get_mut(n)), a.get(n)) {
+                        (Some(dst), Some(src)) => *dst = *src,
+                        _ => break,
+                    }
+                    n += 1;
+                }
+                if let Some(slot) = argv_lens.get_mut(argc) { *slot = n; }
+                argc += 1;
+            }
+            None => break,
+        }
+        i += 1;
+    }
+    let argv: [&[u8]; 9] = core::array::from_fn(|i| {
+        argv_bufs.get(i).and_then(|row| row.get(..argv_lens.get(i).copied().unwrap_or(0))).unwrap_or(&[])
+    });
     let result = if path == b"/INIT.ELF" || is_stress_path(path) {
         rt::exec::run_init(path, c.h, job, if is_stress_path(path) { 900_000 } else { 60_000 })
     } else {
-        rt::exec::run(path, c.h, job, 5_000)
+        rt::exec::run_args(path, c.h, job, 5_000, argv.get(..argc).unwrap_or(&[]))
     };
     match result {
         Ok(Some(code)) => {

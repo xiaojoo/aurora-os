@@ -4,8 +4,8 @@
     {
       "name": "ECHO.ELF",
       "path": "/w/ECHO.ELF",
-      "bytes": 7648,
-      "elf_sha256": "24810fb038f369526679139d41127e06c65626dd9ecf6bc11a4575ef62c842c0",
+      "bytes": 7656,
+      "elf_sha256": "24469a0c9935f1e5a6fc3b2ceb638d86a1ebe20c5bbe7e93db72eca62f4457ee",
       "argv": "NUL-separated; argv[0] is the resolved absolute path"
     }
   ]
