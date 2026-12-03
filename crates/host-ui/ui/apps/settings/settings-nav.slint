@@ -1,33 +1,102 @@
 import { SidebarRow } from "../../components/sidebar-row.slint";
 import { SearchBox } from "../../components/search-box.slint";
+import { ScrollArea } from "../../components/scroll-area.slint";
+import { Label } from "../../components/label.slint";
 import { Theme } from "../../theme/theme.slint";
+
+// 侧栏分组小标题:「常用 / 网络与电源 / …」。
+// 它同时充当上下两张卡片之间的空白:文字垂直居中在这段留白里,不再另加占位矩形。
+component NavGroupLabel inherits Rectangle {
+    in property <string> text;
+    // 文字上下的间隙相同:文字 17px 高,上下各留 9px,总高 35px。
+    height: 35px;
+    background: transparent;
+
+    Label {
+        text: root.text;
+        x: 6px;
+        y: 9px;
+        width: parent.width - 12px;
+        height: 17px;
+        color: Theme.tx3;
+        font-size: 11px;
+        vertical-alignment: center;
+    }
+}
+
+// 侧栏分组卡片:一组菜单项装在同一个圆角卡片里,卡片无描边,只靠底色分层。
+component NavGroupCard inherits Rectangle {
+    border-radius: 12px;
+    background: Theme.card;
+
+    VerticalLayout {
+        padding-top: 4px;
+        padding-bottom: 4px;
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 1px;
+        @children
+    }
+}
 
 export component SettingsNav inherits Rectangle {
     in-out property <string> page: "overview";
     in-out property <string> query;
 
-    width: 196px;
-    // 和右侧内容区用同一个背景色(Theme.bg2),不再靠颜色深浅区分左右,只用右边缘的分割线分区。
+    width: 268px;
+    // 侧栏与内容区同底色,不画右边缘分割线——分区只靠卡片本身。
     background: Theme.bg2;
 
-    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
-
     VerticalLayout {
-        padding: 10px; padding-left: 8px; padding-right: 9px;
-        spacing: 2px;
-        SearchBox { placeholder: "搜索设置"; field-bg: Theme.bg3; text <=> root.query; }
-        SidebarRow { icon-source: @image-url("../../assets/grid.svg"); label: "总览"; selected: root.page == "overview"; clicked => { root.page = "overview"; } }
-        SidebarRow { icon-source: @image-url("../../assets/monitor.svg"); label: "显示与外观"; selected: root.page == "display"; clicked => { root.page = "display"; } }
-        SidebarRow { icon-source: @image-url("../../assets/volume.svg"); label: "声音"; selected: root.page == "sound"; clicked => { root.page = "sound"; } }
-        SidebarRow { icon-source: @image-url("../../assets/settings.svg"); label: "输入与设备"; selected: root.page == "input"; clicked => { root.page = "input"; } }
-        SidebarRow { icon-source: @image-url("../../assets/wifi.svg"); label: "网络与防火墙"; selected: root.page == "network"; clicked => { root.page = "network"; } }
-        SidebarRow { icon-source: @image-url("../../assets/battery.svg"); label: "电源"; selected: root.page == "power"; clicked => { root.page = "power"; } }
-        SidebarRow { icon-source: @image-url("../../assets/drive.svg"); label: "存储与备份"; selected: root.page == "storage"; clicked => { root.page = "storage"; } }
-        SidebarRow { icon-source: @image-url("../../assets/store.svg"); label: "应用与默认项"; selected: root.page == "apps"; clicked => { root.page = "apps"; } }
-        SidebarRow { icon-source: @image-url("../../assets/shield.svg"); label: "账户与安全"; selected: root.page == "account"; clicked => { root.page = "account"; } }
-        SidebarRow { icon-source: @image-url("../../assets/clock.svg"); label: "时间与区域"; selected: root.page == "time"; clicked => { root.page = "time"; } }
-        SidebarRow { icon-source: @image-url("../../assets/user.svg"); label: "辅助功能"; selected: root.page == "access"; clicked => { root.page = "access"; } }
-        SidebarRow { icon-source: @image-url("../../assets/settings.svg"); label: "系统与诊断"; selected: root.page == "system"; clicked => { root.page = "system"; } }
-        Rectangle { vertical-stretch: 1; }
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 0px;
+
+        // 搜索框与菜单在同一个滚动区里:一直从顶部排布(不垂直居中),
+        // 滚轮滚动时搜索框跟着菜单一起滚出视口。
+        // 顶部 10px 与右侧内容区的 content-padding-top 保持一致,两边顶部对齐。
+        ScrollArea {
+            vertical-stretch: 1;
+            show-scrollbar: false;
+            VerticalLayout {
+                spacing: 0px;
+                alignment: start;
+                padding-top: 10px;
+                padding-bottom: 10px;
+
+                SearchBox { placeholder: "搜索设置…"; text <=> root.query; }
+
+                // 搜索框与第一个分组标题之间的留白。
+                Rectangle { height: 4px; }
+
+                NavGroupLabel { text: "常用"; }
+                NavGroupCard {
+                    SidebarRow { icon-source: @image-url("../../assets/grid.svg"); label: "系统状态"; selected: root.page == "overview"; clicked => { root.page = "overview"; } }
+                    SidebarRow { icon-source: @image-url("../../assets/monitor.svg"); label: "显示与外观"; selected: root.page == "display"; clicked => { root.page = "display"; } }
+                    SidebarRow { icon-source: @image-url("../../assets/volume.svg"); label: "声音"; selected: root.page == "sound"; clicked => { root.page = "sound"; } }
+                    SidebarRow { icon-source: @image-url("../../assets/settings.svg"); label: "输入与设备"; last: true; selected: root.page == "input"; clicked => { root.page = "input"; } }
+                }
+
+                NavGroupLabel { text: "网络与电源"; }
+                NavGroupCard {
+                    SidebarRow { icon-source: @image-url("../../assets/wifi.svg"); label: "网络与防火墙"; selected: root.page == "network" || root.page == "wifi" || root.page == "vpn" || root.page == "firewall"; clicked => { root.page = "network"; } }
+                    SidebarRow { icon-source: @image-url("../../assets/battery.svg"); label: "电源"; last: true; selected: root.page == "power"; clicked => { root.page = "power"; } }
+                }
+
+                NavGroupLabel { text: "存储与应用"; }
+                NavGroupCard {
+                    SidebarRow { icon-source: @image-url("../../assets/drive.svg"); label: "存储与备份"; selected: root.page == "storage" || root.page == "pool"; clicked => { root.page = "storage"; } }
+                    SidebarRow { icon-source: @image-url("../../assets/store.svg"); label: "应用与默认项"; last: true; selected: root.page == "apps" || root.page == "applist"; clicked => { root.page = "apps"; } }
+                }
+
+                NavGroupLabel { text: "账户与系统"; }
+                NavGroupCard {
+                    SidebarRow { icon-source: @image-url("../../assets/shield.svg"); label: "账户与安全"; selected: root.page == "account" || root.page == "users" || root.page == "env"; clicked => { root.page = "account"; } }
+                    SidebarRow { icon-source: @image-url("../../assets/clock.svg"); label: "时间与区域"; selected: root.page == "time"; clicked => { root.page = "time"; } }
+                    SidebarRow { icon-source: @image-url("../../assets/user.svg"); label: "辅助功能"; selected: root.page == "access"; clicked => { root.page = "access"; } }
+                    SidebarRow { icon-source: @image-url("../../assets/settings.svg"); label: "系统与诊断"; last: true; selected: root.page == "system" || root.page == "updates" || root.page == "trouble"; clicked => { root.page = "system"; } }
+                }
+            }
+        }
     }
 }

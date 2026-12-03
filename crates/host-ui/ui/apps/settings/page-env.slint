@@ -4,6 +4,8 @@ import { OptionRow } from "../../components/option-row.slint";
 import { LinkButton } from "../../components/link-button.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { Segmented3 } from "../../components/segmented3.slint";
+import { PageHeader } from "../../components/page-header.slint";
+import { Breadcrumb } from "../../components/breadcrumb.slint";
 import { Theme } from "../../theme/theme.slint";
 
 component TextField inherits Rectangle {
@@ -48,13 +50,12 @@ struct EnvVariable {
 
 component PageHeader inherits VerticalLayout {
     callback back();
-    spacing: 2px;
-    HorizontalLayout {
-        spacing: 8px;
-        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
-        Label { text: "系统与诊断  /  环境变量"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    spacing: 6px;
+    Breadcrumb {
+        parent-text: "账户与安全";
+        current-text: "环境变量";
+        back => { root.back(); }
     }
-    Label { text: "环境变量"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
 }
 
 component EnvRow inherits Rectangle {
@@ -62,8 +63,19 @@ component EnvRow inherits Rectangle {
     in property <int> index;
     callback edit(int);
     callback remove(int);
-    height: 44px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    // first=true:当前可见的第一行,顶部不画分隔线。分隔线画在行顶部,
+    // 这样筛选/搜索后最后一行下面不会残留分隔线。
+    in property <bool> first: false;
+    in property <bool> shown: true;
+    height: root.shown ? 44px : 0px;
+    visible: root.shown;
+    clip: true;
+    if !root.first: Rectangle {
+        y: 0px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
     HorizontalLayout {
         spacing: 10px;
         Label { text: root.variable.name; color: Theme.hi; font-family: Theme.mono; font-size: 11px; width: 132px; vertical-alignment: center; }
@@ -73,8 +85,15 @@ component EnvRow inherits Rectangle {
             overflow: elide;
         }
         Label { text: root.variable.visibility; color: Theme.tx3; font-size: 10.5px; width: 96px; vertical-alignment: center; }
-        LinkButton { text: "编辑"; btn-width: 48px; clicked => { root.edit(root.index); } }
-        LinkButton { text: "删除"; btn-width: 48px; clicked => { root.remove(root.index); } }
+        // 按钮放进垂直居中的容器:行内文字都是垂直居中的,按钮也要和它们在同一水平线上。
+        VerticalLayout {
+            alignment: center;
+            LinkButton { text: "编辑"; btn-width: 48px; clicked => { root.edit(root.index); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            LinkButton { text: "删除"; btn-width: 48px; clicked => { root.remove(root.index); } }
+        }
     }
 }
 
@@ -107,6 +126,26 @@ export component PageEnv inherits VerticalLayout {
     property <string> error;
     property <string> status;
     property <bool> copied;
+    pure function visible-at(k: int) -> bool {
+        return k < root.variable-count && root.variables[k].active
+            && (root.scope == 2 || (root.scope == 0 && root.variables[k].scope == "用户") || (root.scope == 1 && root.variables[k].scope == "系统"))
+            && (root.query == "" || root.variables[k].name == root.query || (!root.variables[k].sensitive && root.variables[k].value == root.query));
+    }
+    // 当前作用域/搜索条件下第一条可见变量的序号(没有则为 -1)。变量最多 11 条。
+    pure function find-first() -> int {
+        if root.visible-at(0) { return 0; }
+        if root.visible-at(1) { return 1; }
+        if root.visible-at(2) { return 2; }
+        if root.visible-at(3) { return 3; }
+        if root.visible-at(4) { return 4; }
+        if root.visible-at(5) { return 5; }
+        if root.visible-at(6) { return 6; }
+        if root.visible-at(7) { return 7; }
+        if root.visible-at(8) { return 8; }
+        if root.visible-at(9) { return 9; }
+        if root.visible-at(10) { return 10; }
+        return -1;
+    }
     spacing: 8px;
     alignment: start;
 
@@ -120,14 +159,16 @@ export component PageEnv inherits VerticalLayout {
 
     HorizontalLayout {
         spacing: 8px;
-        Segmented3 { t0: "用户变量"; t1: "系统变量"; t2: "全部"; current <=> root.scope; }
+        // 这一行三个元素统一 34px 高(与 Segmented3 一致),并垂直居中。
+        Segmented3 { t0: "用户变量"; t1: "系统变量"; t2: "全部"; width: 228px; current <=> root.scope; }
         TextField {
             text <=> root.query;
             placeholder: "搜索名称或值…";
             horizontal-stretch: 1;
+            height: 34px;
         }
         LinkButton {
-            text: "+ 新建"; btn-width: 68px;
+            text: "+ 新建"; btn-width: 68px; btn-height: 34px;
             clicked => {
                 root.editing-index = -1;
                 root.edit-scope = root.scope == 1 ? "系统" : "用户";
@@ -148,9 +189,8 @@ export component PageEnv inherits VerticalLayout {
         for variable[i] in root.variables: EnvRow {
             variable: variable;
             index: i;
-            visible: i < root.variable-count && variable.active
-                && (root.scope == 2 || (root.scope == 0 && variable.scope == "用户") || (root.scope == 1 && variable.scope == "系统"))
-                && (root.query == "" || variable.name == root.query || (!variable.sensitive && variable.value == root.query));
+            shown: root.visible-at(i);
+            first: root.find-first() == i;
             edit(index) => {
                 root.editing-index = index;
                 root.edit-scope = root.variables[index].scope;
@@ -260,7 +300,7 @@ export component PageEnv inherits VerticalLayout {
     Section {
         title: "导入与导出";
         OptionRow {
-            title: "导出"; detail: "把当前作用域的变量保存为 .env 文本";
+            title: "导出"; detail: "把当前作用域的变量保存为 .env 文本"; last: true;
             LinkButton {
                 text: root.copied ? "已复制" : "复制到剪贴板"; btn-width: 106px;
                 clicked => { root.copied = true; root.status = "当前作用域的变量已复制到剪贴板"; }

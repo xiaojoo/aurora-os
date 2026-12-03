@@ -4,6 +4,7 @@ import { OptionRow } from "../../components/option-row.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { Segmented } from "../../components/segmented.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
 // 时间与区域:时区 / 24 小时制 / 日期格式 / 语言 / 自动同步。状态由 SettingsApp 持有。
@@ -21,8 +22,7 @@ export component PageTime inherits VerticalLayout {
     spacing: 8px;
     alignment: start;
 
-    Label { text: "时间与区域"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
-
+    PageHeader { icon-source: @image-url("../../assets/clock.svg"); title: "时间与区域"; subtitle: "时间与区域设置"; }
     Section {
         title: "日期与时间";
         OptionRow { title: "自动设置时间"; detail: "通过网络时间服务同步"; Toggle { checked <=> root.auto-time; } }

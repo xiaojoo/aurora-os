@@ -3,6 +3,8 @@ import { Section } from "../../components/section.slint";
 import { OptionRow } from "../../components/option-row.slint";
 import { LinkButton } from "../../components/link-button.slint";
 import { ProgressBar } from "../../components/progress-bar.slint";
+import { PageHeader } from "../../components/page-header.slint";
+import { Breadcrumb } from "../../components/breadcrumb.slint";
 import { Theme } from "../../theme/theme.slint";
 
 struct Diagnostic {
@@ -20,20 +22,26 @@ struct CrashReport {
 
 component PageHeader inherits VerticalLayout {
     callback back();
-    spacing: 2px;
-    HorizontalLayout {
-        spacing: 8px;
-        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
-        Label { text: "系统与诊断  /  疑难解答"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    spacing: 6px;
+    Breadcrumb {
+        parent-text: "系统与诊断";
+        current-text: "疑难解答";
+        back => { root.back(); }
     }
-    Label { text: "疑难解答"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
 }
 
 component DiagnosticRow inherits Rectangle {
     in property <Diagnostic> diagnostic;
     in property <bool> running;
+    in property <bool> last: false;
     height: 54px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    // 行底部分隔线:最后一行不画。
+    if !root.last: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
     HorizontalLayout {
         spacing: 12px;
         Rectangle {
@@ -67,8 +75,15 @@ component ReportRow inherits Rectangle {
     in property <int> index;
     in property <int> expanded;
     callback expand(int);
+    in property <bool> last: false;
     height: 68px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    // 行底部分隔线:最后一行不画。
+    if !root.last: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
     HorizontalLayout {
         spacing: 12px;
         Rectangle {
@@ -85,7 +100,7 @@ component ReportRow inherits Rectangle {
             Label { text: root.report.title; color: Theme.tx; font-size: 12.5px; }
             Label { text: root.report.detail; color: Theme.tx3; font-size: 10.5px; }
         }
-        LinkButton { text: root.expanded == root.index ? "收起" : "查看"; btn-width: 58px; clicked => { root.expand(root.index); } }
+        VerticalLayout { alignment: center; LinkButton { text: root.expanded == root.index ? "收起" : "查看"; btn-width: 58px; clicked => { root.expand(root.index); } } }
     }
 }
 
@@ -120,31 +135,39 @@ export component PageTrouble inherits VerticalLayout {
             diagnostic: diagnostic;
             running: root.running && root.current-check == i;
         }
-        HorizontalLayout {
-            spacing: 10px;
-            LinkButton {
-                text: root.running ? "检测中…" : (root.finished ? "重新检测" : "开始检测");
-                btn-width: 92px;
-                clicked => {
-                    root.running = true;
-                    root.finished = false;
-                    root.current-check = 0;
-                    root.progress = 0;
-                    root.summary = "";
-                    root.diagnostics[0].result = "待检测";
-                    root.diagnostics[0].detail = "等待检测";
-                    root.diagnostics[1].result = "待检测";
-                    root.diagnostics[1].detail = "等待检测";
-                    root.diagnostics[2].result = "待检测";
-                    root.diagnostics[2].detail = "等待检测";
-                    root.diagnostics[3].result = "待检测";
-                    root.diagnostics[3].detail = "等待检测";
-                    root.diagnostics[4].result = "待检测";
-                    root.diagnostics[4].detail = "等待检测";
-                    check-timer.running = true;
+        // 按钮行与检测项同高(54px):按钮和说明文字垂直居中,
+        // 按钮上方到分隔线的距离和各检测项内容到分隔线的距离一致。
+        Rectangle {
+            height: 54px;
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    LinkButton {
+                        text: root.running ? "检测中…" : (root.finished ? "重新检测" : "开始检测");
+                        btn-width: 92px;
+                        clicked => {
+                            root.running = true;
+                            root.finished = false;
+                            root.current-check = 0;
+                            root.progress = 0;
+                            root.summary = "";
+                            root.diagnostics[0].result = "待检测";
+                            root.diagnostics[0].detail = "等待检测";
+                            root.diagnostics[1].result = "待检测";
+                            root.diagnostics[1].detail = "等待检测";
+                            root.diagnostics[2].result = "待检测";
+                            root.diagnostics[2].detail = "等待检测";
+                            root.diagnostics[3].result = "待检测";
+                            root.diagnostics[3].detail = "等待检测";
+                            root.diagnostics[4].result = "待检测";
+                            root.diagnostics[4].detail = "等待检测";
+                            check-timer.running = true;
+                        }
+                    }
                 }
+                Label { text: root.summary == "" ? "5 项检查 · 约需 3 秒" : root.summary; color: root.summary == "" ? Theme.tx3 : Theme.hi; font-size: 11px; vertical-alignment: center; }
             }
-            Label { text: root.summary == "" ? "5 项检查 · 约需 3 秒" : root.summary; color: root.summary == "" ? Theme.tx3 : Theme.hi; font-size: 11px; vertical-alignment: center; }
         }
         if root.running: ProgressBar { value: root.progress; }
     }
@@ -155,6 +178,8 @@ export component PageTrouble inherits VerticalLayout {
         for report[i] in root.reports: ReportRow {
             report: report;
             index: i;
+            // 最后一条下面不画线;但它被展开时,下面还跟着"报告摘要"块,这时保留分隔线。
+            last: i == root.reports.length - 1 && root.expanded-report != i;
             expanded: root.expanded-report;
             expand(index) => { root.expanded-report = root.expanded-report == index ? -1 : index; }
         }

@@ -1,10 +1,8 @@
 import { Label } from "../components/label.slint";
 import { WindowFrame } from "../components/window-frame.slint";
 import { SidebarRow } from "../components/sidebar-row.slint";
-import { SectionTitle } from "../components/section-title.slint";
 import { FileRow } from "../components/file-row.slint";
 import { Theme } from "../theme/theme.slint";
-import { HDivider } from "../components/divider.slint";
 import { MenuItem, MenuSep } from "../shell/context-menu.slint";
 
 export struct FileEntry {
@@ -12,21 +10,245 @@ export struct FileEntry {
     kind: int,
     size: string,
     date: string,
+    perm: string,
+}
+
+// 侧栏分组标题:和设置窗口一致,文字上下间隙相同。
+component FilesGroupLabel inherits Rectangle {
+    in property <string> text;
+    height: 35px;
+    background: transparent;
+    Label {
+        text: root.text;
+        x: 6px;
+        y: 9px;
+        width: parent.width - 12px;
+        height: 17px;
+        color: Theme.tx3;
+        font-size: 11px;
+        vertical-alignment: center;
+    }
+}
+
+// 侧栏分组卡片:一组行装进同一个圆角卡片,卡片上下内边距相同。
+component FilesGroupCard inherits Rectangle {
+    border-radius: 12px;
+    background: Theme.card;
+    VerticalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 1px;
+        @children
+    }
+}
+
+// 文件窗口右键菜单里的一项:左边图标 + 文字。
+// 不改共享的 MenuItem(桌面右键菜单也在用),这里单独做一份带图标的。
+component FileMenuItem inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> text;
+    in property <bool> danger: false;
+    in property <bool> disabled: false;
+    // 悬停状态变化时上报(子菜单用它来判断"鼠标是否还在子菜单里")
+    callback hover-changed(bool);
+    changed has-hover => { root.hover-changed(root.has-hover); }
+    // 鼠标按下就通知窗口(用来让搜索框失焦);不拦截点击,clicked 照常触发
+    callback pressed-any();
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down { root.pressed-any(); }
+    }
+    height: 28px;
+    enabled: !root.disabled;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        height: parent.height;
+        border-radius: 6px;
+        background: root.has-hover && !root.disabled ? Theme.hi-soft : transparent;
+        HorizontalLayout {
+            padding-left: 10px; padding-right: 10px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon-source;
+                    colorize: root.disabled ? Theme.tx3 : (root.danger ? Theme.warn : Theme.tx2);
+                    width: 14px; height: 14px;
+                }
+            }
+            Label {
+                text: root.text;
+                color: root.disabled ? Theme.tx3 : (root.danger ? Theme.warn : Theme.glass-ink);
+                font-size: 12.5px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// 带子菜单的右键菜单项("打开方式 ›"):左边图标、右边 chevron。
+// 鼠标移上去就触发 hover-in,移开触发 hover-out;展开/收起的延迟由使用处的定时器负责。
+component SubMenuItem inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> text;
+    in property <bool> disabled: false;
+    in property <bool> expanded: false;
+    callback hover-in();
+    callback hover-out();
+    // 鼠标按下就通知窗口(用来让搜索框失焦);不拦截点击,clicked 照常触发
+    callback pressed-any();
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down { root.pressed-any(); }
+    }
+    height: 28px;
+    enabled: !root.disabled;
+    accessible-role: button;
+    accessible-label: root.text;
+    changed has-hover => {
+        if root.has-hover { root.hover-in(); } else { root.hover-out(); }
+    }
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        height: parent.height;
+        border-radius: 6px;
+        background: (root.has-hover || root.expanded) && !root.disabled ? Theme.hi-soft : transparent;
+        animate background { duration: 120ms; }
+        HorizontalLayout {
+            padding-left: 10px; padding-right: 10px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon-source;
+                    colorize: root.disabled ? Theme.tx3 : Theme.tx2;
+                    width: 14px; height: 14px;
+                }
+            }
+            Label {
+                horizontal-stretch: 1;
+                text: root.text;
+                color: root.disabled ? Theme.tx3 : Theme.glass-ink;
+                font-size: 12.5px;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 6px; height: 10px;
+                    viewbox-width: 6; viewbox-height: 10;
+                    stroke: root.disabled ? Theme.tx3 : Theme.tx2;
+                    stroke-width: 1.4px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    MoveTo { x: 1; y: 1; }
+                    LineTo { x: 5; y: 5; }
+                    LineTo { x: 1; y: 9; }
+                }
+            }
+        }
+    }
+}
+
+// "更多"下拉里的一项:左边对勾(开启时显示)、中间图标、右边文字。
+component ViewOption inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> text;
+    in property <bool> checked: false;
+    // 鼠标按下就通知窗口(用来让搜索框失焦);不拦截点击,clicked 照常触发
+    callback pressed-any();
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down { root.pressed-any(); }
+    }
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        border-radius: 6px;
+        background: root.has-hover ? Theme.btn-hover : transparent;
+        HorizontalLayout {
+            padding-left: 8px; padding-right: 10px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 16px; height: 16px;
+                    if root.checked: Path {
+                        width: 14px; height: 11px;
+                        x: 1px; y: 2px;
+                        viewbox-width: 14; viewbox-height: 11;
+                        stroke: Theme.tx;
+                        stroke-width: 1.6px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        MoveTo { x: 1.5; y: 6; }
+                        LineTo { x: 5; y: 9.5; }
+                        LineTo { x: 12.5; y: 1.5; }
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Image { source: root.icon-source; colorize: Theme.hi; width: 16px; height: 16px; }
+            }
+            Label { text: root.text; color: Theme.tx; font-size: 12.5px; vertical-alignment: center; }
+        }
+    }
+}
+
+// 工具栏文字按钮:图标 + 文字,圆角,hover 时有底色;disabled 时变灰且不响应。
+component ActionButton inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> text;
+    in property <bool> disabled: false;
+    // 鼠标按下就通知窗口(用来让搜索框失焦);不拦截点击,clicked 照常触发
+    callback pressed-any();
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down { root.pressed-any(); }
+    }
+    width: 84px; height: 34px;
+    Rectangle {
+        border-radius: 10px;
+        background: root.has-hover && !root.disabled ? Theme.btn-hover : Theme.btn;
+        HorizontalLayout {
+            padding-left: 12px; padding-right: 12px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Image { source: root.icon-source; colorize: root.disabled ? Theme.tx3 : Theme.hi; width: 16px; height: 16px; }
+            }
+            Label { text: root.text; color: root.disabled ? Theme.tx3 : Theme.tx; font-size: 12.5px; vertical-alignment: center; }
+        }
+    }
 }
 
 component ToolIcon inherits TouchArea {
     in property <image> icon-source;
     in property <bool> disabled: false;
+    // 工具栏按钮:36×32,圆角;胶囊组里的按钮用 pill 控制是否带底色
+    in property <bool> pill: false;
+    // 鼠标按下就通知窗口(用来让搜索框失焦);不拦截点击,clicked 照常触发
+    callback pressed-any();
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down { root.pressed-any(); }
+    }
 
-    width: 28px; height: 28px;
+    width: 36px; height: 32px;
     Rectangle {
-        border-radius: 6px;
-        background: root.has-hover && !root.disabled ? Theme.bg3 : transparent;
+        border-radius: 10px;
+        background: root.has-hover && !root.disabled ? Theme.btn-hover : (root.pill ? Theme.btn : transparent);
         Image {
             source: root.icon-source;
-            colorize: root.disabled ? Theme.tx3 : Theme.tx2;
-            width: 18px; height: 18px;
-            x: 5px; y: 5px;
+            colorize: root.disabled ? Theme.tx3 : Theme.tx;
+            width: 16px; height: 16px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
         }
     }
 }
@@ -64,19 +286,82 @@ export component FilesApp inherits WindowFrame {
     callback open-app(int);
 
     property <string> path-draft: root.path;
-    property <bool> compact: false;
+    // 搜索框与缩放滑块目前只是界面元素,没有接过滤/缩放逻辑
+    in-out property <string> search;
+    property <length> size-w: 90px;
+    property <length> date-w: 90px;
+    property <length> perm-w: 100px;
+    // 缩放滑块的值 0..1;映射成内容区图标边长 16px..48px
+    in-out property <float> zoom: 0.375;
+    property <length> icon-size: 16px + 32px * root.zoom;
     property <bool> renaming: false;
     property <string> rename-text: "";
     // 自绘右键菜单:open 时在 (menu-x, menu-y) 显示,坐标为文件窗口内局部坐标
     property <bool> menu-open: false;
     property <length> menu-x: 0px;
     property <length> menu-y: 0px;
+    // "更多"下拉(查看选项):三个开关
+    property <bool> more-open: false;
+    // 右键菜单里"打开方式"子菜单是否展开
+    property <bool> openwith-open: false;
+    // 鼠标是否在"打开方式"项上、是否在子菜单上:两者任一为真时子菜单保持展开
+    property <bool> on-openwith-item: false;
+    // 子菜单四个项各自的悬停状态;任一为真就说明鼠标在子菜单里
+    property <bool> sub-hover-0: false;
+    property <bool> sub-hover-1: false;
+    property <bool> sub-hover-2: false;
+    property <bool> sub-hover-3: false;
+    property <bool> on-openwith-sub: root.sub-hover-0 || root.sub-hover-1 || root.sub-hover-2 || root.sub-hover-3;
+    // 被右键的文件序号;-1 表示右键在空白处,此时"打开""打开方式"不可用
+    property <int> ctx-index: -1;
+    // 右键主菜单的最终位置(靠右/靠下放不下就翻转);子菜单依赖它们
+    property <length> ctx-x: root.menu-x + 188px + 6px > root.width ? Math.max(6px, root.menu-x - 188px) : root.menu-x;
+    property <length> ctx-y: root.menu-y + 319px + 6px > root.height ? Math.max(6px, root.menu-y - 319px) : root.menu-y;
+    in-out property <bool> show-checkboxes: true;
+    in-out property <bool> show-extensions: true;
+    in-out property <bool> show-hidden: false;
+    in-out property <bool> show-borders: true;
 
-    changed path => { root.path-draft = root.path; root.error = ""; }
+    changed path => { root.path-draft = root.path; root.error = ""; root.blur-search(); }
 
     title: "文件 — " + root.path;
-    win-width: 560px;
-    win-height: 340px;
+    custom-titlebar: true;
+    // 标题栏拖拽区只保留到搜索框左边(含 8px 间隙),搜索框和它右边的区域不再被拖拽区盖住,点击才到得了搜索框。
+    // 搜索框在右侧内容列正中:左边缘 = 侧栏 240px + (右列宽 − 搜索框 220px) / 2,右列宽 = 窗口宽 − 240px − 右内边距 12px。
+    // 拖拽区宽 = 搜索框左边缘 − 8px;让出的宽度 = 窗口宽 − 拖拽区宽。
+    // 右上三键风格时三键在窗口最右边,在搜索框右边,不受影响。
+    drag-reserve-right: root.width - (240px + (root.width - 240px - 12px - 220px) / 2 - 8px);
+    win-width: 1000px;
+    win-height: 560px;
+
+    // 让搜索框失去焦点:把键盘焦点转交给窗口底层的哨兵。
+    function blur-search() {
+        blur-sentinel.focus();
+    }
+
+    // 顶部条显示的名称:与左侧菜单当前选中项一致;不在菜单里的路径(子文件夹)显示路径最后一段
+    pure function place-name() -> string {
+        if root.path == "/home/aurora/Desktop" { return "桌面"; }
+        if root.path == "/home/aurora/Documents" { return "文档"; }
+        if root.path == "/home/aurora/Downloads" { return "下载"; }
+        if root.path == "/home/aurora/Pictures" { return "图片"; }
+        if root.path == "/home/aurora/Music" { return "音乐"; }
+        if root.path == "/" { return "系统盘"; }
+        if root.path == "/media/USB-DISK" { return "U 盘"; }
+        return root.path;
+    }
+
+    // 顶部条左侧的图标:与左侧菜单当前选中项的图标一致;不在菜单里的路径用文件夹图标
+    pure function place-icon() -> image {
+        if root.path == "/home/aurora/Desktop" { return @image-url("../assets/monitor.svg"); }
+        if root.path == "/home/aurora/Documents" { return @image-url("../assets/folder.svg"); }
+        if root.path == "/home/aurora/Downloads" { return @image-url("../assets/download.svg"); }
+        if root.path == "/home/aurora/Pictures" { return @image-url("../assets/image.svg"); }
+        if root.path == "/home/aurora/Music" { return @image-url("../assets/music.svg"); }
+        if root.path == "/" { return @image-url("../assets/drive.svg"); }
+        if root.path == "/media/USB-DISK" { return @image-url("../assets/usb.svg"); }
+        return @image-url("../assets/folder.svg");
+    }
 
     function icon-for(kind: int) -> image {
         if kind == 0 { return @image-url("../assets/folder.svg"); }
@@ -96,67 +381,248 @@ export component FilesApp inherits WindowFrame {
         return Theme.tx3;
     }
 
+    // 失焦哨兵:铺满整个窗口、声明在所有内容之前(所以在最底层)。点到没有被别的控件处理的位置时
+    // 它会拿走键盘焦点,搜索框因此失去焦点。focus-on-click 默认就是 true,这里写出来是为了说明用意。
+    blur-sentinel := FocusScope {
+        x: 0px; y: 0px;
+        width: root.width; height: root.height;
+        focus-on-click: true;
+    }
+
     HorizontalLayout {
+        // ---- 侧栏:和设置窗口同样的分组卡片结构(分组标题 + 圆角卡片装一组行) ----
         Rectangle {
-            width: 150px;
-            background: Theme.bg1;
-            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+            width: 240px;
+            background: Theme.bg2;
+            // 红黄绿三点在窗口左上角(公共外壳绝对定位),侧栏顶部让出标题栏高度
             VerticalLayout {
-                padding: 10px; padding-left: 8px; padding-right: 9px;
-                spacing: 2px;
-                SectionTitle { text: "位置"; }
-                SidebarRow { icon-source: @image-url("../assets/monitor.svg"); label: "桌面"; selected: root.path == "/home/aurora/Desktop"; clicked => { root.navigate("/home/aurora/Desktop"); } }
-                SidebarRow { icon-source: @image-url("../assets/folder.svg"); label: "文档"; selected: root.path == "/home/aurora/Documents"; clicked => { root.navigate("/home/aurora/Documents"); } }
-                SidebarRow { icon-source: @image-url("../assets/download.svg"); label: "下载"; selected: root.path == "/home/aurora/Downloads"; clicked => { root.navigate("/home/aurora/Downloads"); } }
-                SidebarRow { icon-source: @image-url("../assets/image.svg"); label: "图片"; selected: root.path == "/home/aurora/Pictures"; clicked => { root.navigate("/home/aurora/Pictures"); } }
-                SidebarRow { icon-source: @image-url("../assets/music.svg"); label: "音乐"; selected: root.path == "/home/aurora/Music"; clicked => { root.navigate("/home/aurora/Music"); } }
-                SectionTitle { text: "设备"; }
-                SidebarRow { icon-source: @image-url("../assets/drive.svg"); label: "系统盘"; selected: root.path == "/"; clicked => { root.navigate("/"); } }
-                SidebarRow { icon-source: @image-url("../assets/usb.svg"); label: "U 盘"; selected: root.path == "/media/USB-DISK"; clicked => { root.navigate("/media/USB-DISK"); } }
-                Rectangle { vertical-stretch: 1; }
+                padding-top: 38px; padding-bottom: 72px; padding-left: 12px; padding-right: 12px; // 顶部 = 标题栏高度(三点所在行);底部 = 状态卡片 50 + 下边距 12 + 间隙 10
+                spacing: 0px;
+                alignment: start;
+
+                FilesGroupCard {
+                    SidebarRow { icon-source: @image-url("../assets/monitor.svg"); label: "桌面"; chevron: root.path == "/home/aurora/Desktop"; selected: root.path == "/home/aurora/Desktop"; clicked => { root.navigate("/home/aurora/Desktop"); } }
+                    SidebarRow { icon-source: @image-url("../assets/folder.svg"); label: "文档"; chevron: root.path == "/home/aurora/Documents"; selected: root.path == "/home/aurora/Documents"; clicked => { root.navigate("/home/aurora/Documents"); } }
+                    SidebarRow { icon-source: @image-url("../assets/download.svg"); label: "下载"; chevron: root.path == "/home/aurora/Downloads"; selected: root.path == "/home/aurora/Downloads"; clicked => { root.navigate("/home/aurora/Downloads"); } }
+                    SidebarRow { icon-source: @image-url("../assets/image.svg"); label: "图片"; chevron: root.path == "/home/aurora/Pictures"; selected: root.path == "/home/aurora/Pictures"; clicked => { root.navigate("/home/aurora/Pictures"); } }
+                    SidebarRow { icon-source: @image-url("../assets/music.svg"); label: "音乐"; last: true; chevron: root.path == "/home/aurora/Music"; selected: root.path == "/home/aurora/Music"; clicked => { root.navigate("/home/aurora/Music"); } }
+                }
+
+                FilesGroupLabel { text: "设备"; }
+                FilesGroupCard {
+                    SidebarRow { icon-source: @image-url("../assets/drive.svg"); label: "系统盘"; chevron: true; selected: root.path == "/"; clicked => { root.navigate("/"); } }
+                    SidebarRow { icon-source: @image-url("../assets/usb.svg"); label: "U 盘"; last: true; chevron: true; selected: root.path == "/media/USB-DISK"; clicked => { root.navigate("/media/USB-DISK"); } }
+                }
+
+                FilesGroupLabel { text: "网络"; }
+                FilesGroupCard {
+                    SidebarRow { icon-source: @image-url("../assets/globe.svg"); label: "网络"; last: true; chevron: true; }
+                }
+            }
+
+            FilesGroupCard {
+                // 固定在侧栏底部:左右与上面的卡片对齐(各 12px),底部留 12px
+                x: 12px;
+                width: parent.width - 24px;
+                // 高度与上面的"网络"卡片一致:内边距上下各 8px + 一行 34px(= SidebarRow 单行高度)= 50px
+                height: 50px;
+                y: parent.height - 50px - 12px;
+                Rectangle {
+                    height: 34px;
+                    HorizontalLayout {
+                        padding-left: 10px; padding-right: 10px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image { source: @image-url("../assets/folder.svg"); colorize: Theme.hi; width: 16px; height: 16px; }
+                        }
+                        Label { text: root.count + " 个项目"; color: Theme.tx2; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                        // 缩放滑块:拖动调节内容区图标大小(16px ~ 48px)。
+                        // 轨道左右各缩进半个圆点(7px),圆点中心在 0% 和 100% 时都落在轨道端点上,不会跑到轨道外面;
+                        // 鼠标位置也按同样的 7px..(宽度-7px) 范围换算成 0..1,圆点始终在鼠标正下方。
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 90px; height: 20px;
+                                // 轨道底色
+                                Rectangle { x: 7px; y: (parent.height - 4px) / 2; width: parent.width - 14px; height: 4px; border-radius: 2px; background: Theme.btn; }
+                                // 已选部分
+                                Rectangle { x: 7px; y: (parent.height - 4px) / 2; width: (parent.width - 14px) * root.zoom; height: 4px; border-radius: 2px; background: Theme.hi; }
+                                // 圆点:x = 7px + 可滑动长度 × zoom - 半个圆点 = (宽度-14px) × zoom
+                                Rectangle {
+                                    x: (parent.width - 14px) * root.zoom;
+                                    y: (parent.height - 14px) / 2;
+                                    width: 14px; height: 14px; border-radius: 7px; background: #FFFFFF;
+                                }
+                                TouchArea {
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down || (e.kind == PointerEventKind.move && self.pressed) {
+                                            root.zoom = Math.clamp((self.mouse-x - 7px) / (self.width - 14px), 0.0, 1.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
+        // ---- 右侧:顶部条 + 一整张大圆角内容卡片(与设置窗口右侧同样的"卡片"风格) ----
         VerticalLayout {
             horizontal-stretch: 1;
+            padding-right: 12px;
+            padding-bottom: 12px;
+            // 顶部条(38px)之后紧接内容卡片,间距为 0:卡片顶边 = 38px,
+            // 和左侧第一张菜单卡片顶边(侧栏顶部内边距 38px)在同一条水平线上。
+            spacing: 0px;
 
+            // 顶部条:图标 + "文件 / 名称" + 搜索框。搜索框右边缘与下面内容卡片的右边缘对齐(同在右侧列的 padding-right 之内)。
+            // 高度 = 标题栏高度,红黄绿点在标题栏里垂直居中,所以点的中线和这条的中线是同一条水平线。
             Rectangle {
-                height: 44px;
-                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                // 高度 = 标题栏高度,且从窗口最顶开始,所以它的中线就是红黄绿点的中线(同一行)
+                height: Theme.titlebar-h;
                 HorizontalLayout {
-                    padding: 8px; padding-left: 12px; padding-right: 12px;
-                    spacing: 4px;
-                    ToolIcon { icon-source: @image-url("../assets/arrow-left.svg"); disabled: !root.can-back; clicked => { if root.can-back { root.back(); } } }
-                    ToolIcon { icon-source: @image-url("../assets/arrow-right.svg"); disabled: !root.can-forward; clicked => { if root.can-forward { root.forward(); } } }
-                    ToolIcon { icon-source: @image-url("../assets/arrow-up.svg"); disabled: !root.can-up; clicked => { if root.can-up { root.up(); } } }
-                    Rectangle {
+                    padding-left: 6px;
+                    // 右上三键风格:顶部条右侧被三个窗口按钮占住,搜索框向左让开(三键 112px − 列右内边距 12px + 间隙 8px)
+                    padding-right: Theme.window-button-style == 1 ? 108px : 0px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image { source: root.place-icon(); colorize: Theme.hi; width: 20px; height: 20px; }
+                    }
+                    VerticalLayout {
                         horizontal-stretch: 1;
-                        border-radius: 6px;
-                        background: Theme.bg1;
-                        border-width: 1px;
-                        border-color: root.error != "" ? #EF4444 : Theme.line;
-                        TextInput {
-                            x: 10px;
-                            width: parent.width - 20px;
-                            height: parent.height;
-                            text <=> root.path-draft;
-                            color: Theme.tx2;
-                            font-family: Theme.mono;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                            accepted => { root.navigate(self.text); }
-                        }
-                        if root.error != "": Label {
-                            text: root.error;
-                            color: #FF8A8A;
-                            font-size: 10.5px;
-                            x: 8px;
-                            y: parent.height + 3px;
+                        alignment: center;
+                        Label {
+                            text: "文件  /  " + root.place-name();
+                            color: Theme.tx; font-size: 13px; font-weight: 600;
+                            overflow: elide;
                         }
                     }
-                    ToolIcon { icon-source: @image-url("../assets/list.svg"); clicked => { root.compact = !root.compact; } }
+                }
+
+                Rectangle {
+                    // 搜索框相对整个顶部条居中(不是相对剩余空间):x = (顶部条宽 - 框宽) / 2。
+                    // 38px 高的顶部条里放 26px 的框:上方间隙 6px = 下方间隙 6px。
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 220px; height: 26px;
+                    border-radius: 6px;
+                    background: search-input.has-focus ? Theme.bg2 : Theme.card;
+                    border-width: 1px;
+                    border-color: search-input.has-focus ? Theme.hi : Theme.line;
+                    // 点框内任何位置(含图标、边缘)都让输入控件获得焦点
+                    TouchArea {
+                        width: 100%; height: 100%;
+                        mouse-cursor: text;
+                        clicked => { search-input.focus(); }
+                    }
+                    Image { source: @image-url("../assets/search.svg"); colorize: Theme.tx3; width: 14px; height: 14px; x: 12px; y: (parent.height - self.height) / 2; }
+                    search-input := TextInput {
+                        x: 34px;
+                        width: parent.width - 34px - 30px;
+                        height: parent.height;
+                        text <=> root.search;
+                        color: Theme.tx;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        // Esc:清空搜索内容
+                        key-pressed(event) => {
+                            if event.text == Key.Escape {
+                                root.search = "";
+                                root.blur-search();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    // 有内容时右侧出现清除按钮
+                    if root.search != "": TouchArea {
+                        x: parent.width - 28px;
+                        width: 24px; height: parent.height;
+                        clicked => { root.search = ""; search-input.focus(); }
+                        Rectangle {
+                            x: 4px; y: (parent.height - 16px) / 2;
+                            width: 16px; height: 16px; border-radius: 8px;
+                            background: parent.has-hover ? Theme.btn-hover : Theme.btn;
+                            Path {
+                                x: 4px; y: 4px; width: 8px; height: 8px;
+                                viewbox-width: 8; viewbox-height: 8;
+                                stroke: Theme.tx2; stroke-width: 1.2px; stroke-line-cap: round;
+                                MoveTo { x: 1; y: 1; }
+                                LineTo { x: 7; y: 7; }
+                                MoveTo { x: 7; y: 1; }
+                                LineTo { x: 1; y: 7; }
+                            }
+                        }
+                    }
+                    if root.search == "": Label {
+                        x: 34px;
+                        width: parent.width - 46px;
+                        height: parent.height;
+                        text: "搜索文件…";
+                        color: Theme.tx3; font-size: 12px; vertical-alignment: center;
+                    }
                 }
             }
+
+            // 内容卡片:工具栏 + 表头 + 列表 + 底栏,全部装进同一张大圆角卡片
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 14px;
+                background: Theme.card;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    // 工具栏:返回/前进/上一级 + 竖分隔线 + 新建/删除/更多 + 路径输入框
+                    Rectangle {
+                        height: 56px;
+                        HorizontalLayout {
+                            // 右内边距 8px = 下面列表容器的左右内边距,路径框右边缘与表头底色条的右边缘对齐
+                            padding-left: 12px; padding-right: 8px;
+                            spacing: 8px;
+                            VerticalLayout { alignment: center; ToolIcon { pressed-any => { root.blur-search(); } pill: true; icon-source: @image-url("../assets/arrow-left.svg"); disabled: !root.can-back; clicked => { if root.can-back { root.back(); } } } }
+                            VerticalLayout { alignment: center; ToolIcon { pressed-any => { root.blur-search(); } pill: true; icon-source: @image-url("../assets/arrow-right.svg"); disabled: !root.can-forward; clicked => { if root.can-forward { root.forward(); } } } }
+                            VerticalLayout { alignment: center; ToolIcon { pressed-any => { root.blur-search(); } pill: true; icon-source: @image-url("../assets/arrow-up.svg"); disabled: !root.can-up; clicked => { if root.can-up { root.up(); } } } }
+                            VerticalLayout { alignment: center; Rectangle { width: 1px; height: 24px; background: Theme.line; } }
+                            VerticalLayout { alignment: center; ActionButton { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/plus-circle.svg"); text: "新建"; clicked => { root.new-folder(); } } }
+                            VerticalLayout { alignment: center; ActionButton { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/trash.svg"); text: "删除"; disabled: root.selected-count == 0; clicked => { root.delete(); } } }
+                            VerticalLayout { alignment: center; more-btn := ActionButton { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/list.svg"); text: "更多"; clicked => { root.more-open = !root.more-open; } } }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Rectangle {
+                                    height: 34px;
+                                    border-radius: 10px;
+                                    background: Theme.bg2;
+                                    border-width: 1px;
+                                    border-color: root.error != "" ? #EF4444 : Theme.line;
+                                    Image { source: @image-url("../assets/folder.svg"); colorize: Theme.tx2; width: 16px; height: 16px; x: 14px; y: (parent.height - self.height) / 2; }
+                                    TextInput {
+                                        x: 40px;
+                                        width: parent.width - 54px;
+                                        height: parent.height;
+                                        text <=> root.path-draft;
+                                        color: Theme.tx;
+                                        font-family: Theme.mono;
+                                        font-size: 12.5px;
+                                        vertical-alignment: center;
+                                        accepted => { root.navigate(self.text); }
+                                    }
+                                    if root.error != "": Label {
+                                        text: root.error;
+                                        color: #FF8A8A;
+                                        font-size: 10.5px;
+                                        x: 14px;
+                                        y: parent.height + 3px;
+                                    }
+                                }
+                            }
+                        }
+                    }
 
             list-area := Rectangle {
                 vertical-stretch: 1;
@@ -228,35 +694,95 @@ export component FilesApp inherits WindowFrame {
                     alignment: start;
                     padding: 6px; padding-left: 8px; padding-right: 8px;
                     spacing: 0px;
-                    HorizontalLayout {
-                        padding: 4px; padding-left: 16px; padding-right: 16px;
-                        spacing: 10px;
-                        TouchArea {
-                            horizontal-stretch: 1;
-                            clicked => { root.sort(0); }
-                            Label { text: "名称 " + (root.sort-key == 0 ? (root.sort-ascending ? "▲" : "▼") : "↕"); color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
-                        }
-                        TouchArea {
-                            clicked => { root.sort(1); }
-                            Label { text: "大小"; color: Theme.tx3; font-size: 11px; min-width: 70px; horizontal-alignment: right; vertical-alignment: center; }
-                        }
-                        TouchArea {
-                            clicked => { root.sort(2); }
-                            Label { text: "修改"; color: Theme.tx3; font-size: 11px; min-width: 56px; horizontal-alignment: right; vertical-alignment: center; }
+                    // 表头:圆角底色条;列宽与 FileRow 的 size-w / date-w 一致
+                    Rectangle {
+                        height: 40px;
+                        border-radius: 10px;
+                        background: Theme.bg2;
+                        HorizontalLayout {
+                            padding-left: 14px; padding-right: 14px;
+                            // 与行里的"复选框(18px)+ 图标列(28px)+ 间距(14px)"对齐
+                            spacing: 14px;
+                            if root.show-checkboxes: VerticalLayout { alignment: center; Rectangle { width: 18px; height: 18px; border-radius: 5px; border-width: 1.5px; border-color: Theme.tx3; } }
+                            Rectangle { width: root.icon-size; }
+                            TouchArea {
+                                horizontal-stretch: 1;
+                                clicked => { root.blur-search(); root.sort(0); }
+                                // "名称" + 排序方向图标:升序向上的 chevron(⌃),降序向下的 chevron(⌄);
+                                // 当前不是按名称排序时不显示图标。文字左对齐,图标紧跟在文字右边。
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 6px;
+                                    Label { text: "名称"; color: Theme.tx2; font-size: 12px; vertical-alignment: center; }
+                                    // 升序:⌃(尖朝上)
+                                    if root.sort-key == 0 && root.sort-ascending: VerticalLayout {
+                                        alignment: center;
+                                        Path {
+                                            width: 10px; height: 6px;
+                                            viewbox-width: 10; viewbox-height: 6;
+                                            stroke: Theme.tx2;
+                                            stroke-width: 1.5px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                            MoveTo { x: 1; y: 5; }
+                                            LineTo { x: 5; y: 1; }
+                                            LineTo { x: 9; y: 5; }
+                                        }
+                                    }
+                                    // 降序:⌄(尖朝下)
+                                    if root.sort-key == 0 && !root.sort-ascending: VerticalLayout {
+                                        alignment: center;
+                                        Path {
+                                            width: 10px; height: 6px;
+                                            viewbox-width: 10; viewbox-height: 6;
+                                            stroke: Theme.tx2;
+                                            stroke-width: 1.5px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                            MoveTo { x: 1; y: 1; }
+                                            LineTo { x: 5; y: 5; }
+                                            LineTo { x: 9; y: 1; }
+                                        }
+                                    }
+                                }
+                            }
+                            // 权限列:不参与排序,只是标题
+                            Rectangle {
+                                width: root.perm-w;
+                                Label { x: 0px; width: parent.width; height: parent.height; text: "权限"; color: Theme.tx2; font-size: 12px; horizontal-alignment: left; vertical-alignment: center; }
+                            }
+                            TouchArea {
+                                width: root.size-w;
+                                clicked => { root.blur-search(); root.sort(1); }
+                                Label { x: 0px; width: parent.width; height: parent.height; text: "大小"; color: Theme.tx2; font-size: 12px; horizontal-alignment: left; vertical-alignment: center; }
+                            }
+                            TouchArea {
+                                width: root.date-w;
+                                clicked => { root.blur-search(); root.sort(2); }
+                                Label { x: 0px; width: parent.width; height: parent.height; text: "修改时间"; color: Theme.tx2; font-size: 12px; horizontal-alignment: left; vertical-alignment: center; }
+                            }
                         }
                     }
+                    Rectangle { height: 4px; }
                     for entry[i] in root.entries: FileRow {
                         icon-source: root.icon-for(entry.kind);
                         icon-color: root.color-for(entry.kind);
                         name: entry.name;
                         size: entry.size;
                         date: entry.date;
+                        perm: entry.perm;
+                        perm-w: root.perm-w;
                         selected: root.selection[i];
-                        compact: root.compact;
+                        icon-size: root.icon-size;
+                        show-checkbox: root.show-checkboxes;
+                        show-border: root.show-borders;
+                        size-w: root.size-w;
+                        date-w: root.date-w;
+                        last: i == root.count - 1;
                         cut: root.cut-state && root.selection[i];
-                        selected-now(ctrl, shift) => { root.select(i, ctrl, shift); }
+                        selected-now(ctrl, shift) => { root.blur-search(); root.select(i, ctrl, shift); }
                         activated => { root.activate(i); }
-                        context(ax, ay) => { root.menu-x = ax - root.absolute-position.x; root.menu-y = ay - root.absolute-position.y; root.menu-open = true; }
+                        context(ax, ay) => { root.blur-search(); root.ctx-index = i; root.openwith-open = false; root.on-openwith-item = false; root.sub-hover-0 = false; root.sub-hover-1 = false; root.sub-hover-2 = false; root.sub-hover-3 = false; root.menu-x = ax - root.absolute-position.x; root.menu-y = ay - root.absolute-position.y; root.menu-open = true; }
                     }
                     if root.count == 0: Label {
                         text: "这个文件夹是空的";
@@ -274,11 +800,16 @@ export component FilesApp inherits WindowFrame {
                 // FileRow 是 TouchArea,自己处理右键;这里的层只覆盖列表下方的空白,不拦截行。
                 blank-ctx := TouchArea {
                     x: 0px;
-                    y: root.count * (root.compact ? 22px : 28px) + 40px;
+                    y: root.count * (root.icon-size + 24px) + 56px;
                     width: parent.width;
                     height: Math.max(0px, parent.height - self.y);
                     pointer-event(e) => {
+                        if e.kind == PointerEventKind.down { root.blur-search(); }
                         if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                            root.ctx-index = -1;
+                            root.openwith-open = false;
+                            root.on-openwith-item = false;
+                            root.sub-hover-0 = false; root.sub-hover-1 = false; root.sub-hover-2 = false; root.sub-hover-3 = false;
                             root.menu-x = self.absolute-position.x + self.mouse-x - root.absolute-position.x;
                             root.menu-y = self.absolute-position.y + self.mouse-y - root.absolute-position.y;
                             root.menu-open = true;
@@ -289,12 +820,43 @@ export component FilesApp inherits WindowFrame {
                 }
                 }
             }
-
-            Rectangle {
-                height: 28px;
-                HDivider { }
-                Label { text: root.count + " 项"; color: Theme.tx3; font-size: 11.5px; x: 12px; y: 1px; height: parent.height - 1px; vertical-alignment: center; }
+                }
             }
+        }
+    }
+
+    // ---- "更多"下拉:查看选项(项目复选框 / 文件扩展名 / 隐藏的项目),带对勾 ----
+    // 点击下拉以外的位置关闭:底层遮罩声明在下拉之前,下拉自身在其上方,不会被遮罩吃掉点击。
+    if root.more-open: TouchArea {
+        x: 0px; y: 0px;
+        width: root.width; height: root.height;
+        z: 82;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { root.more-open = false; }
+        }
+    }
+    if root.more-open: Rectangle {
+        z: 83;
+        // 紧贴"更多"按钮正下方 6px,左边缘与按钮左边缘对齐
+        x: more-btn.absolute-position.x - root.absolute-position.x;
+        y: more-btn.absolute-position.y - root.absolute-position.y + more-btn.height + 6px;
+        width: 210px;
+        height: 4 * 32px + 12px;
+        border-radius: 10px;
+        background: Theme.pop;
+        border-width: 1px;
+        border-color: Theme.line-focus;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-color: Theme.shadow;
+        VerticalLayout {
+            padding-top: 6px;
+            padding-bottom: 6px;
+            alignment: start;
+            ViewOption { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/grid.svg"); text: "项目复选框"; checked: root.show-checkboxes; clicked => { root.show-checkboxes = !root.show-checkboxes; } }
+            ViewOption { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/document.svg"); text: "文件扩展名"; checked: root.show-extensions; clicked => { root.show-extensions = !root.show-extensions; } }
+            ViewOption { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/eraser.svg"); text: "隐藏的项目"; checked: root.show-hidden; clicked => { root.show-hidden = !root.show-hidden; } }
+            ViewOption { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/list.svg"); text: "行分隔线"; checked: root.show-borders; clicked => { root.show-borders = !root.show-borders; } }
         }
     }
 
@@ -311,10 +873,10 @@ export component FilesApp inherits WindowFrame {
     if root.menu-open: Rectangle {
         z: 81;
         // 靠右/靠下放不下就翻转到鼠标另一侧
-        x: root.menu-x + 188px + 6px > root.width ? Math.max(6px, root.menu-x - 188px) : root.menu-x;
-        y: root.menu-y + 226px + 6px > root.height ? Math.max(6px, root.menu-y - 226px) : root.menu-y;
+        x: root.ctx-x;
+        y: root.ctx-y;
         width: 188px;
-        height: 226px;
+        height: 319px;
         border-radius: 10px;
         background: Theme.pop;
         border-width: 1px;
@@ -326,15 +888,74 @@ export component FilesApp inherits WindowFrame {
             padding-top: 6px;
             padding-bottom: 6px;
             alignment: start;
-            MenuItem { text: "新建文件夹"; clicked => { root.menu-open = false; root.new-folder(); } }
-            MenuItem { text: "新建文本文档"; clicked => { root.menu-open = false; root.new-text(); } }
+            // 刷新:重新进入当前路径(没有单独的刷新回调,navigate 到同一路径等同刷新)
+            FileMenuItem { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/refresh-cw.svg"); text: "刷新"; clicked => { root.menu-open = false; root.navigate(root.path); } }
+            // 打开:对被右键的文件调用 activate(与双击相同);右键空白处时不可用
+            FileMenuItem { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/folder.svg"); text: "打开"; disabled: root.ctx-index < 0; clicked => { root.menu-open = false; root.activate(root.ctx-index); } }
+            // 打开方式:展开子菜单;右键空白处时不可用
+            SubMenuItem { pressed-any => { root.blur-search(); }
+                icon-source: @image-url("../assets/link.svg");
+                text: "打开方式";
+                disabled: root.ctx-index < 0;
+                expanded: root.openwith-open;
+                // 鼠标移上去就展开(延迟见下方定时器),不需要点击
+                hover-in => { root.on-openwith-item = true; }
+                hover-out => { root.on-openwith-item = false; }
+            }
             MenuSep { }
-            MenuItem { text: "重命名"; disabled: root.selected-name == ""; clicked => { root.menu-open = false; root.renaming = true; root.rename-text = root.selected-name; } }
-            MenuItem { text: "复制"; disabled: root.selected-count == 0; clicked => { root.menu-open = false; root.copy(); } }
-            MenuItem { text: "剪切"; disabled: root.selected-count == 0; clicked => { root.menu-open = false; root.cut(); } }
-            MenuItem { text: "粘贴"; disabled: !root.can-paste; clicked => { root.menu-open = false; root.paste(); } }
+            FileMenuItem { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/plus-circle.svg"); text: "新建文件夹"; clicked => { root.menu-open = false; root.new-folder(); } }
+            FileMenuItem { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/file-plus.svg"); text: "新建文本文档"; clicked => { root.menu-open = false; root.new-text(); } }
             MenuSep { }
-            MenuItem { text: "删除"; danger: true; disabled: root.selected-count == 0; clicked => { root.menu-open = false; root.delete(); } }
+            FileMenuItem { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/edit.svg"); text: "重命名"; disabled: root.selected-name == ""; clicked => { root.menu-open = false; root.renaming = true; root.rename-text = root.selected-name; } }
+            FileMenuItem { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/copy.svg"); text: "复制"; disabled: root.selected-count == 0; clicked => { root.menu-open = false; root.copy(); } }
+            FileMenuItem { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/cut.svg"); text: "剪切"; disabled: root.selected-count == 0; clicked => { root.menu-open = false; root.cut(); } }
+            FileMenuItem { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/paste.svg"); text: "粘贴"; disabled: !root.can-paste; clicked => { root.menu-open = false; root.paste(); } }
+            MenuSep { }
+            FileMenuItem { pressed-any => { root.blur-search(); } icon-source: @image-url("../assets/trash.svg"); text: "删除"; danger: true; disabled: root.selected-count == 0; clicked => { root.menu-open = false; root.delete(); } }
+        }
+    }
+
+    // "打开方式"子菜单:鼠标移到"打开方式"上就展开(不用点击),带延迟和淡入淡出。
+    //   - 进入"打开方式"后等 180ms 再展开,防止鼠标只是掠过时闪一下;
+    //   - 离开"打开方式"和子菜单后等 400ms 再收起,留出鼠标从菜单项移到子菜单的时间;子菜单紧贴主菜单,中间没有空隙;
+    //   - 展开/收起时透明度在 140ms 内渐变。
+    // 注意:open-app 只负责把对应应用的窗口显示出来,不会把文件传给它(需要后端支持)。
+    open-timer := Timer {
+        interval: 180ms;
+        running: root.menu-open && root.on-openwith-item && !root.openwith-open;
+        triggered => { root.openwith-open = true; }
+    }
+    close-timer := Timer {
+        interval: 400ms;
+        running: root.openwith-open && !root.on-openwith-item && !root.on-openwith-sub;
+        triggered => { root.openwith-open = false; }
+    }
+    if root.menu-open: Rectangle {
+        z: 82;
+        width: 150px;
+        height: 4 * 28px + 12px;
+        // 紧贴主菜单右侧;右侧放不下就贴到主菜单左侧
+        x: root.ctx-x + 188px + 150px > root.width ? root.ctx-x - 150px : root.ctx-x + 188px;
+        // 与"打开方式"这一项顶部对齐:主菜单上内边距 6 + 刷新 28 + 打开 28,再减去子菜单自己的上内边距 6
+        y: root.ctx-y + 6px + 28px + 28px - 6px;
+        visible: root.openwith-open;
+        opacity: root.openwith-open ? 1.0 : 0.0;
+        animate opacity { duration: 140ms; easing: ease-out; }
+        border-radius: 10px;
+        background: Theme.pop;
+        border-width: 1px;
+        border-color: Theme.line-focus;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-color: Theme.shadow;
+        VerticalLayout {
+            padding-top: 6px;
+            padding-bottom: 6px;
+            alignment: start;
+            FileMenuItem { pressed-any => { root.blur-search(); } hover-changed(h) => { root.sub-hover-0 = h; } icon-source: @image-url("../assets/edit.svg"); text: "文本编辑"; clicked => { root.menu-open = false; root.openwith-open = false; root.open-app(0); } }
+            FileMenuItem { pressed-any => { root.blur-search(); } hover-changed(h) => { root.sub-hover-1 = h; } icon-source: @image-url("../assets/image.svg"); text: "图片查看"; clicked => { root.menu-open = false; root.openwith-open = false; root.open-app(1); } }
+            FileMenuItem { pressed-any => { root.blur-search(); } hover-changed(h) => { root.sub-hover-2 = h; } icon-source: @image-url("../assets/globe.svg"); text: "浏览器"; clicked => { root.menu-open = false; root.openwith-open = false; root.open-app(2); } }
+            FileMenuItem { pressed-any => { root.blur-search(); } hover-changed(h) => { root.sub-hover-3 = h; } icon-source: @image-url("../assets/music.svg"); text: "音乐"; clicked => { root.menu-open = false; root.openwith-open = false; root.open-app(3); } }
         }
     }
 }

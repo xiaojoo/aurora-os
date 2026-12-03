@@ -1,32 +1,81 @@
 import { Label } from "label.slint";
 import { Theme } from "../theme/theme.slint";
 
+// 侧栏行:图标 + 标题(+ 可选副标题)+ 可选右侧箭头。
+// 结构分两层,和设计稿一致:
+//   1) 高亮块(选中/hover)在行内**内缩**,四周留出间隙,不贴分隔线也不贴卡片边缘;
+//   2) 行底部画一条横向分隔线,左右各内缩一点,最后一行不画。
 export component SidebarRow inherits TouchArea {
     in property <image> icon-source;
     in property <string> label;
+    in property <string> detail: "";
     in property <bool> selected: false;
+    in property <bool> chevron: false;
+    in property <bool> last: false;
 
-    height: 30px;
+    height: root.detail == "" ? 34px : 38px;
     accessible-role: button;
     accessible-label: root.label;
 
+    // 高亮块:四周留 3px,底部再多留 3px 给分隔线让位。
     Rectangle {
-        border-radius: 6px;
-        background: root.selected ? Theme.hi-soft : (root.has-hover ? Theme.bg3 : transparent);
+        x: 3px;
+        y: 3px;
+        width: parent.width - 6px;
+        // 上留 3px;下留 3px(非最后一行再让出 1px 给分隔线),最后一行上下对称。
+        height: parent.height - (root.last ? 6px : 7px);
+        border-radius: 8px;
+        background: root.selected ? Theme.hi : (root.has-hover ? Theme.tile : transparent);
+        animate background { duration: 120ms; }
 
         Image {
             source: root.icon-source;
-            colorize: root.selected ? Theme.hi : (root.has-hover ? Theme.tx2 : Theme.tx3);
+            colorize: root.selected ? Theme.on-hi : (root.has-hover ? Theme.tx : Theme.tx2);
             width: 18px; height: 18px;
-            x: 9px; y: 6px;
+            x: 9px;
+            y: (parent.height - self.height) / 2;
         }
         Label {
             text: root.label;
-            x: 36px;
-            width: parent.width - 44px; height: 30px;
-            color: root.selected ? Theme.hi : Theme.tx2;
-            font-size: 12px;
-            vertical-alignment: center;
+            x: 39px;
+            width: parent.width - (root.chevron ? 63px : 51px);
+            height: root.detail == "" ? parent.height : 15px;
+            y: root.detail == "" ? 0px : 1px;
+            color: root.selected ? Theme.on-hi : Theme.tx;
+            font-size: 13px;
+            vertical-alignment: root.detail == "" ? center : bottom;
         }
+        if root.detail != "": Label {
+            text: root.detail;
+            x: 39px;
+            y: 13px;
+            width: parent.width - 51px;
+            height: 12px;
+            color: root.selected ? Theme.on-hi : Theme.tx3;
+            font-size: 10.5px;
+            vertical-alignment: top;
+        }
+        if root.chevron: Path {
+            x: parent.width - 24px;
+            y: (parent.height - 12px) / 2;
+            width: 7px; height: 12px;
+            viewbox-width: 7; viewbox-height: 12;
+            stroke: root.selected ? Theme.on-hi : Theme.tx3;
+            stroke-width: 1.6px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            MoveTo { x: 1; y: 1; }
+            LineTo { x: 6; y: 6; }
+            LineTo { x: 1; y: 11; }
+        }
+    }
+
+    // 底部分隔线:从图标右侧起画、右端内缩;选中行同样保留(位于高亮块下方的留白里),最后一行不画。
+    if !root.last: Rectangle {
+        x: 42px;
+        y: parent.height - 1px;
+        width: parent.width - 54px;
+        height: 1px;
+        background: Theme.divider;
     }
 }

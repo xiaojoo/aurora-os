@@ -17,22 +17,24 @@ export component WallpaperPreview inherits Rectangle {
         background: @linear-gradient(170deg, root.c1, root.c2);
     }
 
-    // 模拟桌面上的三个图标和一条滑动条,示意壁纸铺满后的效果
-    VerticalLayout {
-        x: 10px; y: 8px;
-        spacing: 14px;
-        alignment: start;
-        Rectangle { width: 14px; height: 14px; border-radius: 4px; background: #FFFFFF55; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px; drop-shadow-color: #00000066; }
-        Rectangle { width: 14px; height: 14px; border-radius: 4px; background: #FFFFFF55; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px; drop-shadow-color: #00000066; }
-        Rectangle { width: 14px; height: 14px; border-radius: 4px; background: #FFFFFF55; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px; drop-shadow-color: #00000066; }
+    // 左上角三颗 6px 的桌面图标示意:只做"这张图铺满后是什么样"的暗示,
+    // 不画 Dock/滑动条——那是壁纸内容,不是设置页控件。
+    Rectangle {
+        x: 14px; y: 16px;
+        width: 12px; height: 12px;
+        border-radius: 3px;
+        background: #FFFFFF4D;
     }
     Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: parent.height - 18px;
-        width: 96px; height: 12px;
-        border-radius: 6px;
-        background: #FFFFFF66;
-        border-width: 1px;
-        border-color: #FFFFFF80;
+        x: 14px; y: 34px;
+        width: 12px; height: 12px;
+        border-radius: 3px;
+        background: #FFFFFF40;
+    }
+    Rectangle {
+        x: 14px; y: 52px;
+        width: 12px; height: 12px;
+        border-radius: 3px;
+        background: #FFFFFF33;
     }
 }

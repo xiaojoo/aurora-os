@@ -7,9 +7,13 @@ component RecoveryItem inherits TouchArea {
     in property <string> title;
     in property <string> detail;
     in property <bool> last: false;
-    height: 56px;
+    height: 58px;
+    // 底部分隔线(最后一项不画)
     if !root.last: Rectangle { y: parent.height - 1px; height: 1px; background: #FFFFFF26; }
+    // 高亮块:上下各缩进 4px,不贴分隔线、不贴相邻选项;左右贴满
     Rectangle {
+        y: 4px;
+        height: parent.height - 9px;
         background: root.has-hover ? #FFFFFF18 : transparent;
         border-radius: 8px;
         HorizontalLayout {
@@ -35,9 +39,12 @@ export component RecoveryScreen inherits Rectangle {
     BootGlass {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
-        width: 480px; height: 320px;
+        width: 480px;
+        // 高度由内容撑开,按钮下方的间隙与上方内边距一致
+        height: body.preferred-height;
 
-        VerticalLayout {
+        body := VerticalLayout {
+            width: parent.width;
             padding: 24px;
             spacing: 6px;
             Label { text: "恢复环境"; color: #FFFFFF; font-size: 18px; font-weight: 600; }
@@ -46,9 +53,10 @@ export component RecoveryScreen inherits Rectangle {
             RecoveryItem { icon-source: @image-url("../../assets/refresh-cw.svg"); title: "重置为出厂设置"; detail: "保留个人文件,重新安装系统"; }
             RecoveryItem { icon-source: @image-url("../../assets/drive.svg"); title: "从备份恢复"; detail: "使用最近一次 AuroraFS 备份"; }
             RecoveryItem { icon-source: @image-url("../../assets/terminal.svg"); title: "打开恢复终端"; detail: "面向高级用户的命令行工具"; last: true; }
-            Rectangle { vertical-stretch: 1; }
+            Rectangle { height: 12px; }
             HorizontalLayout {
                 spacing: 8px;
+                alignment: end;
                 TouchArea {
                     width: 90px; height: 32px;
                     clicked => { root.exit(); }

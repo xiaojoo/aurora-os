@@ -13,17 +13,20 @@ struct LoginUser {
 
 component PinKey inherits TouchArea {
     in property <string> text;
+    in property <image> icon-source;
+    in property <bool> has-icon: false;
     width: 58px;
-    height: 42px;
+    height: 40px;
     accessible-role: button;
     accessible-label: root.text;
     Rectangle {
         width: 100%; height: 100%;
-        border-radius: 21px;
+        border-radius: 20px;
         background: root.has-hover ? #FFFFFF33 : #FFFFFF1F;
         border-width: 1px;
         border-color: #FFFFFF33;
-        Label { text: root.text; color: #FFFFFF; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
+        if !root.has-icon: Label { text: root.text; color: #FFFFFF; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
+        if root.has-icon: Image { source: root.icon-source; colorize: #FFFFFF; width: 18px; height: 18px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
     }
 }
 
@@ -98,7 +101,7 @@ export component LoginScreen inherits Rectangle {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2 - 20px;
         width: 340px;
-        height: 370px;
+        height: 430px;
 
         VerticalLayout {
             padding: 26px;
@@ -107,7 +110,11 @@ export component LoginScreen inherits Rectangle {
             padding-bottom: 22px;
             alignment: center;
             spacing: 6px;
-            Avatar { letter: root.current-user().initial; diameter: 76px; font-size: 30px; }
+            // 头像水平居中(竖向布局里的子元素默认靠左,要包一层居中的横向布局)
+            HorizontalLayout {
+                alignment: center;
+                Avatar { letter: root.current-user().initial; diameter: 76px; font-size: 30px; }
+            }
             Label { text: root.current-user().name; color: #FFFFFF; font-size: 21px; font-weight: 600; horizontal-alignment: center; }
             Label { text: root.current-user().role; color: #FFFFFFC7; font-size: 12px; horizontal-alignment: center; }
 
@@ -121,14 +128,25 @@ export component LoginScreen inherits Rectangle {
 
             if root.mode == 0: HorizontalLayout {
                 spacing: 8px;
-                TextInput {
+                // 输入框:比卡片明显更深的底色 + 清晰的边框,聚焦时边框变强调色
+                Rectangle {
                     horizontal-stretch: 1;
                     height: 40px;
-                    text <=> root.password;
-                    input-type: InputType.password;
-                    color: #FFFFFF;
-                    font-size: 13px;
-                    accepted => { root.submit-password(); }
+                    border-radius: 10px;
+                    background: #00000066;
+                    border-width: 1px;
+                    border-color: pwd-input.has-focus ? Theme.hi : #FFFFFF59;
+                    pwd-input := TextInput {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text <=> root.password;
+                        input-type: InputType.password;
+                        color: #FFFFFF;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        accepted => { root.submit-password(); }
+                    }
                 }
                 TouchArea {
                     width: 40px; height: 40px;
@@ -144,26 +162,33 @@ export component LoginScreen inherits Rectangle {
                     spacing: 10px;
                     for i in 4: Rectangle { width: 9px; height: 9px; border-radius: 4.5px; border-width: 1.5px; border-color: #FFFFFF; background: i < root.pin-count ? #FFFFFF : transparent; }
                 }
-                GridLayout {
-                    spacing: 8px;
-                    PinKey { row: 0; col: 0; text: "1"; clicked => { root.pin-key("1"); } }
-                    PinKey { row: 0; col: 1; text: "2"; clicked => { root.pin-key("2"); } }
-                    PinKey { row: 0; col: 2; text: "3"; clicked => { root.pin-key("3"); } }
-                    PinKey { row: 1; col: 0; text: "4"; clicked => { root.pin-key("4"); } }
-                    PinKey { row: 1; col: 1; text: "5"; clicked => { root.pin-key("5"); } }
-                    PinKey { row: 1; col: 2; text: "6"; clicked => { root.pin-key("6"); } }
-                    PinKey { row: 2; col: 0; text: "7"; clicked => { root.pin-key("7"); } }
-                    PinKey { row: 2; col: 1; text: "8"; clicked => { root.pin-key("8"); } }
-                    PinKey { row: 2; col: 2; text: "9"; clicked => { root.pin-key("9"); } }
-                    PinKey { row: 3; col: 1; text: "0"; clicked => { root.pin-key("0"); } }
-                    PinKey { row: 3; col: 2; text: "⌫"; clicked => { root.pin-key("back"); } }
+                // 键盘整体水平居中:外层横向布局 alignment: center,内层网格按键宽 58px 排列
+                HorizontalLayout {
+                    alignment: center;
+                    GridLayout {
+                        spacing: 8px;
+                        PinKey { row: 0; col: 0; text: "1"; clicked => { root.pin-key("1"); } }
+                        PinKey { row: 0; col: 1; text: "2"; clicked => { root.pin-key("2"); } }
+                        PinKey { row: 0; col: 2; text: "3"; clicked => { root.pin-key("3"); } }
+                        PinKey { row: 1; col: 0; text: "4"; clicked => { root.pin-key("4"); } }
+                        PinKey { row: 1; col: 1; text: "5"; clicked => { root.pin-key("5"); } }
+                        PinKey { row: 1; col: 2; text: "6"; clicked => { root.pin-key("6"); } }
+                        PinKey { row: 2; col: 0; text: "7"; clicked => { root.pin-key("7"); } }
+                        PinKey { row: 2; col: 1; text: "8"; clicked => { root.pin-key("8"); } }
+                        PinKey { row: 2; col: 2; text: "9"; clicked => { root.pin-key("9"); } }
+                        PinKey { row: 3; col: 1; text: "0"; clicked => { root.pin-key("0"); } }
+                        PinKey { row: 3; col: 2; text: "退格"; has-icon: true; icon-source: @image-url("../../assets/arrow-left.svg"); clicked => { root.pin-key("back"); } }
+                    }
                 }
             }
 
             if root.mode == 2: VerticalLayout {
                 alignment: center;
                 spacing: 10px;
-                Image { source: @image-url("../../assets/shield.svg"); colorize: Theme.hi; width: 64px; height: 64px; }
+                HorizontalLayout {
+                    alignment: center;
+                    Image { source: @image-url("../../assets/shield.svg"); colorize: Theme.hi; width: 64px; height: 64px; }
+                }
                 Label { text: "请将手指放在指纹传感器上…"; color: #FFFFFFC7; font-size: 12px; horizontal-alignment: center; }
             }
 

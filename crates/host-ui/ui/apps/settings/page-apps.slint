@@ -4,6 +4,7 @@ import { OptionRow } from "../../components/option-row.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { LinkButton } from "../../components/link-button.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
 // 已安装应用一行:名称 + 版本 + 默认打开类型。
@@ -12,7 +13,16 @@ component AppRow inherits Rectangle {
     in property <string> detail;
     in property <bool> last: false;
     height: 50px;
-    if !root.last: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+
+    // 行底部分隔线(与 OptionRow 一致):从图标右侧起画,最后一行不画。
+    if !root.last: Rectangle {
+        x: 42px;
+        y: parent.height - 1px;
+        width: parent.width - 42px;
+        height: 1px;
+        background: Theme.divider;
+    }
+
     HorizontalLayout {
         spacing: 12px;
         Rectangle {
@@ -54,8 +64,7 @@ export component PageApps inherits VerticalLayout {
     spacing: 8px;
     alignment: start;
 
-    Label { text: "应用与默认项"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
-
+    PageHeader { icon-source: @image-url("../../assets/store.svg"); title: "应用与默认项"; subtitle: "应用与默认设置"; }
     Section {
         title: "默认应用";
         OptionRow { title: "网页浏览器"; MiniSelect { options: ["Aurora 浏览器", "文本编辑"]; current <=> root.default-browser; box-width: 150px; } }

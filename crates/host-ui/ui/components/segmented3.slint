@@ -9,25 +9,38 @@ export component Segmented3 inherits Rectangle {
     in-out property <int> current: 1;
 
     width: 180px;
-    height: 30px;
-    border-radius: 8px;
+    height: 34px;
+    border-radius: 9px;
     background: Theme.bg2;
     border-width: 1px;
     border-color: Theme.line;
 
+    // 三段严格等宽:内部宽度 = 控件宽度 - 左右各 2px 内边距,再三等分。
+    // 蓝色高亮块与三个文字区域用同一个 seg-w,位置与宽度因此始终和文字一致。
+    // 蓝色高亮块与外框之间的间隙(四周相同)
+    property <length> gap: 4px;
+    property <length> seg-w: (self.width - root.gap * 2) / 3;
+
     Rectangle {
-        // 用三元表达式枚举三种位置,避免 int 与 length 混合运算
-        x: root.current == 0 ? 2px : (root.current == 1 ? parent.width / 3 + 2px : parent.width / 3 * 2 + 2px);
-        y: 2px;
-        width: parent.width / 3 - 4px;
-        height: parent.height - 4px;
-        border-radius: 6px;
+        // 三元表达式枚举三种位置,避免 int 与 length 混合运算
+        x: root.current == 0 ? root.gap : (root.current == 1 ? root.gap + root.seg-w : root.gap + root.seg-w * 2);
+        y: root.gap;
+        width: root.seg-w;
+        height: parent.height - root.gap * 2;
+        border-radius: 5px;
         background: Theme.hi;
         animate x { duration: 140ms; easing: ease-out; }
     }
-    HorizontalLayout {
-        TouchArea { clicked => { root.current = 0; } Label { text: root.t0; color: root.current == 0 ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
-        TouchArea { clicked => { root.current = 1; } Label { text: root.t1; color: root.current == 1 ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
-        TouchArea { clicked => { root.current = 2; } Label { text: root.t2; color: root.current == 2 ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+    Rectangle {
+        x: root.gap;
+        y: 0px;
+        width: parent.width - root.gap * 2;
+        height: parent.height;
+        HorizontalLayout {
+            spacing: 0px;
+            TouchArea { width: root.seg-w; clicked => { root.current = 0; } Label { text: root.t0; color: root.current == 0 ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+            TouchArea { width: root.seg-w; clicked => { root.current = 1; } Label { text: root.t1; color: root.current == 1 ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+            TouchArea { width: root.seg-w; clicked => { root.current = 2; } Label { text: root.t2; color: root.current == 2 ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+        }
     }
 }

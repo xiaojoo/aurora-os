@@ -2,34 +2,48 @@ import { Label } from "label.slint";
 import { Theme } from "../theme/theme.slint";
 
 // 分段控件:两项(例如 深色 / 浅色)。
+// 外观与 Segmented3 一致:细边框外框 + 蓝色高亮块(选中项)+ 滑动动画,
+// 蓝色高亮块与外框四周间隙相同(gap)。
 export component Segmented inherits Rectangle {
     in property <string> left-text;
     in property <string> right-text;
     in-out property <bool> left-selected: true;
 
     width: 156px;
-    height: 30px;
-    border-radius: 6px;
-    clip: true;
+    height: 34px;
+    border-radius: 9px;
+    background: Theme.bg2;
     border-width: 1px;
     border-color: Theme.line;
 
-    HorizontalLayout {
-        TouchArea {
-            clicked => { root.left-selected = true; }
-            Rectangle {
-                width: 100%; height: 100%;
-                background: root.left-selected ? Theme.hi : Theme.bg2;
-                Label { text: root.left-text; color: root.left-selected ? Theme.on-hi : Theme.tx2; font-size: 12.5px; horizontal-alignment: center; vertical-alignment: center; }
-            }
-        }
-        TouchArea {
-            clicked => { root.left-selected = false; }
-            Rectangle {
-                width: 100%; height: 100%;
-                background: root.left-selected ? Theme.bg2 : Theme.hi;
-                Label { text: root.right-text; color: root.left-selected ? Theme.tx2 : Theme.on-hi; font-size: 12.5px; horizontal-alignment: center; vertical-alignment: center; }
-            }
-        }
+    // 高亮块与外框之间的间隙(四周相同);两段严格等宽。
+    property <length> gap: 4px;
+    property <length> seg-w: (self.width - root.gap * 2) / 2;
+
+    Rectangle {
+        x: root.left-selected ? root.gap : root.gap + root.seg-w;
+        y: root.gap;
+        width: root.seg-w;
+        height: parent.height - root.gap * 2;
+        border-radius: 5px;
+        background: Theme.hi;
+        animate x { duration: 140ms; easing: ease-out; }
+    }
+    // 文字与点击区域:每段 seg-w 宽,绝对定位,与高亮块位置完全对应。
+    TouchArea {
+        x: root.gap;
+        y: 0px;
+        width: root.seg-w;
+        height: parent.height;
+        clicked => { root.left-selected = true; }
+        Label { text: root.left-text; color: root.left-selected ? Theme.on-hi : Theme.tx2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    TouchArea {
+        x: root.gap + root.seg-w;
+        y: 0px;
+        width: root.seg-w;
+        height: parent.height;
+        clicked => { root.left-selected = false; }
+        Label { text: root.right-text; color: root.left-selected ? Theme.tx2 : Theme.on-hi; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
     }
 }

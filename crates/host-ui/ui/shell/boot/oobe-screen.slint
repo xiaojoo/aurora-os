@@ -16,7 +16,7 @@ component Choice inherits TouchArea {
     in property <string> text;
     in property <bool> selected: false;
     callback choose();
-    width: 150px;
+    // 宽度由外层布局分配:两个选项平分内容宽度
     height: 38px;
     Rectangle {
         width: 100%; height: 100%;
@@ -40,6 +40,8 @@ export component OobeScreen inherits Rectangle {
     in-out property <bool> diagnostics: false;
     in-out property <bool> personalization: true;
     in-out property <int> theme: 0;
+    // 向导各页内容与底部按钮共用的宽度:内容水平居中,所以它们的右边缘在同一条竖线上。
+    property <length> content-w: 380px;
 
     background: #060B16;
     Image { source: @image-url("../../assets/wallpaper.png"); width: 100%; height: 100%; image-fit: cover; opacity: 0.3; }
@@ -82,11 +84,15 @@ export component OobeScreen inherits Rectangle {
                     alignment: center;
                     spacing: 14px;
                     Label { text: "选择语言与区域"; color: #FFFFFF; font-size: 20px; font-weight: 600; horizontal-alignment: center; }
+                    // 选项总宽 = content-w(与其他页的内容、底部按钮同宽),两个各占一半
                     HorizontalLayout {
                         alignment: center;
-                        spacing: 12px;
-                        Choice { text: "中文(简体)"; selected: root.language == 0; choose => { root.language = 0; } }
-                        Choice { text: "English"; selected: root.language == 1; choose => { root.language = 1; } }
+                        HorizontalLayout {
+                            width: root.content-w;
+                            spacing: 12px;
+                            Choice { horizontal-stretch: 1; text: "中文(简体)"; selected: root.language == 0; choose => { root.language = 0; } }
+                            Choice { horizontal-stretch: 1; text: "English"; selected: root.language == 1; choose => { root.language = 1; } }
+                        }
                     }
                     Label { text: "区域格式:中国 · 时区:(UTC+08:00) 上海"; color: #FFFFFF99; font-size: 12px; horizontal-alignment: center; }
                 }
@@ -96,19 +102,25 @@ export component OobeScreen inherits Rectangle {
                     spacing: 10px;
                     Label { text: "连接到网络"; color: #FFFFFF; font-size: 20px; font-weight: 600; horizontal-alignment: center; }
                     Label { text: "选择 Wi-Fi 网络,也可以稍后在设置中连接"; color: #FFFFFFA8; font-size: 12px; horizontal-alignment: center; }
-                    VerticalLayout {
-                        spacing: 6px;
-                        for n[i] in ["Aurora-5G", "Aurora-Guest", "Studio-2.4G"]: TouchArea {
-                            width: 360px; height: 42px;
-                            clicked => { root.network = i; }
-                            Rectangle {
-                                width: 100%; height: 100%;
-                                border-radius: 10px;
-                                background: root.network == i ? #2DD4BF26 : #FFFFFF14;
-                                border-width: 1px;
-                                border-color: root.network == i ? Theme.hi : #FFFFFF33;
-                                Label { text: n; color: #FFFFFF; font-size: 13px; x: 14px; vertical-alignment: center; }
-                                Label { text: root.network == i ? "已选择" : "WPA2"; color: root.network == i ? Theme.hi : #FFFFFF88; font-size: 11px; x: 290px; vertical-alignment: center; }
+                    // 外层横向布局 + alignment: center:列表整体水平居中
+                    HorizontalLayout {
+                        alignment: center;
+                        VerticalLayout {
+                            width: root.content-w;
+                            spacing: 6px;
+                            for n[i] in ["Aurora-5G", "Aurora-Guest", "Studio-2.4G"]: TouchArea {
+                                height: 42px;
+                                clicked => { root.network = i; }
+                                Rectangle {
+                                    width: 100%; height: 100%;
+                                    border-radius: 10px;
+                                    background: root.network == i ? #2DD4BF26 : #FFFFFF14;
+                                    border-width: 1px;
+                                    border-color: root.network == i ? Theme.hi : #FFFFFF33;
+                                    Label { text: n; color: #FFFFFF; font-size: 13px; x: 14px; vertical-alignment: center; }
+                                    // 右侧文字右对齐,距行右边 14px,和左侧文字的左边距对称
+                                    Label { text: root.network == i ? "已选择" : "WPA2"; color: root.network == i ? Theme.hi : #FFFFFF88; font-size: 11px; x: parent.width - self.width - 14px; width: 70px; horizontal-alignment: right; vertical-alignment: center; }
+                                }
                             }
                         }
                     }
@@ -118,12 +130,17 @@ export component OobeScreen inherits Rectangle {
                     alignment: center;
                     spacing: 12px;
                     Label { text: "创建你的账户"; color: #FFFFFF; font-size: 20px; font-weight: 600; horizontal-alignment: center; }
-                    VerticalLayout {
+                    // 外层横向布局 + alignment: center:表单整体水平居中
+                    HorizontalLayout {
+                        alignment: center;
+                        VerticalLayout {
+                        width: root.content-w;
                         spacing: 10px;
                         Label { text: "用户名"; color: #FFFFFFB8; font-size: 12px; }
-                        Rectangle { width: 340px; height: 38px; border-radius: 9px; background: #FFFFFF14; border-width: 1px; border-color: #FFFFFF47; TextInput { x: 12px; width: parent.width - 24px; height: parent.height; text <=> root.account-name; color: #FFFFFF; font-size: 13px; vertical-alignment: center; } }
+                        Rectangle { height: 38px; border-radius: 9px; background: #FFFFFF14; border-width: 1px; border-color: #FFFFFF47; TextInput { x: 12px; width: parent.width - 24px; height: parent.height; text <=> root.account-name; color: #FFFFFF; font-size: 13px; vertical-alignment: center; } }
                         Label { text: "密码"; color: #FFFFFFB8; font-size: 12px; }
-                        Rectangle { width: 340px; height: 38px; border-radius: 9px; background: #FFFFFF14; border-width: 1px; border-color: #FFFFFF47; TextInput { x: 12px; width: parent.width - 24px; height: parent.height; text <=> root.account-password; input-type: InputType.password; color: #FFFFFF; font-size: 13px; vertical-alignment: center; } }
+                        Rectangle { height: 38px; border-radius: 9px; background: #FFFFFF14; border-width: 1px; border-color: #FFFFFF47; TextInput { x: 12px; width: parent.width - 24px; height: parent.height; text <=> root.account-password; input-type: InputType.password; color: #FFFFFF; font-size: 13px; vertical-alignment: center; } }
+                        }
                     }
                 }
 
@@ -131,9 +148,18 @@ export component OobeScreen inherits Rectangle {
                     alignment: center;
                     spacing: 12px;
                     Label { text: "隐私与安全"; color: #FFFFFF; font-size: 20px; font-weight: 600; horizontal-alignment: center; }
-                    HorizontalLayout { width: 420px; height: 46px; alignment: center; Label { text: "使用位置服务改善本地体验"; color: #FFFFFF; font-size: 12.5px; horizontal-stretch: 1; } Toggle { checked <=> root.location; } }
-                    HorizontalLayout { width: 420px; height: 46px; alignment: center; Label { text: "发送诊断数据帮助改进 Aurora"; color: #FFFFFF; font-size: 12.5px; horizontal-stretch: 1; } Toggle { checked <=> root.diagnostics; } }
-                    HorizontalLayout { width: 420px; height: 46px; alignment: center; Label { text: "启用个性化内容与推荐"; color: #FFFFFF; font-size: 12.5px; horizontal-stretch: 1; } Toggle { checked <=> root.personalization; } }
+                    // 三行放进同一个 content-w 宽的容器并水平居中;每行标签占满剩余宽度,开关靠右,
+                    // 所以三个开关的右边缘在同一条竖线上。
+                    HorizontalLayout {
+                        alignment: center;
+                        VerticalLayout {
+                            width: root.content-w;
+                            spacing: 12px;
+                            HorizontalLayout { height: 46px; spacing: 12px; Label { text: "使用位置服务改善本地体验"; color: #FFFFFF; font-size: 12.5px; horizontal-stretch: 1; vertical-alignment: center; } VerticalLayout { alignment: center; Toggle { checked <=> root.location; } } }
+                            HorizontalLayout { height: 46px; spacing: 12px; Label { text: "发送诊断数据帮助改进 Aurora"; color: #FFFFFF; font-size: 12.5px; horizontal-stretch: 1; vertical-alignment: center; } VerticalLayout { alignment: center; Toggle { checked <=> root.diagnostics; } } }
+                            HorizontalLayout { height: 46px; spacing: 12px; Label { text: "启用个性化内容与推荐"; color: #FFFFFF; font-size: 12.5px; horizontal-stretch: 1; vertical-alignment: center; } VerticalLayout { alignment: center; Toggle { checked <=> root.personalization; } } }
+                        }
+                    }
                     Label { text: "所有数据只保存在本机,不会上传"; color: #FFFFFF88; font-size: 11.5px; horizontal-alignment: center; }
                 }
 
@@ -151,18 +177,23 @@ export component OobeScreen inherits Rectangle {
                 }
             }
 
+            // 底部按钮行:与内容同宽并居中,"下一步"的右边缘和上面的输入框、开关右边缘对齐。
             HorizontalLayout {
-                spacing: 8px;
-                Rectangle { horizontal-stretch: 1; }
-                if root.step > 0: TouchArea {
-                    width: 72px; height: 32px;
-                    clicked => { root.step -= 1; }
-                    Rectangle { border-radius: 8px; border-width: 1px; border-color: #FFFFFF47; Label { text: "上一步"; color: #FFFFFF; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
-                }
-                TouchArea {
-                    width: 72px; height: 32px;
-                    clicked => { if root.step < 5 { root.step += 1; } else { root.finish(); } }
-                    Rectangle { border-radius: 8px; background: Theme.hi; Label { text: root.step < 5 ? "下一步" : "完成"; color: Theme.on-hi; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
+                alignment: center;
+                HorizontalLayout {
+                    width: root.content-w;
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.step > 0: TouchArea {
+                        width: 72px; height: 32px;
+                        clicked => { root.step -= 1; }
+                        Rectangle { border-radius: 8px; border-width: 1px; border-color: #FFFFFF47; Label { text: "上一步"; color: #FFFFFF; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+                    }
+                    TouchArea {
+                        width: 72px; height: 32px;
+                        clicked => { if root.step < 5 { root.step += 1; } else { root.finish(); } }
+                        Rectangle { border-radius: 8px; background: Theme.hi; Label { text: root.step < 5 ? "下一步" : "完成"; color: Theme.on-hi; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
+                    }
                 }
             }
         }

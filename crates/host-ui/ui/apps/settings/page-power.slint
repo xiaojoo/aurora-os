@@ -5,6 +5,7 @@ import { Toggle } from "../../components/toggle.slint";
 import { ProgressBar } from "../../components/progress-bar.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { Segmented3 } from "../../components/segmented3.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
 export component PagePower inherits VerticalLayout {
@@ -17,8 +18,7 @@ export component PagePower inherits VerticalLayout {
     spacing: 8px;
     alignment: start;
 
-    Label { text: "电源"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
-
+    PageHeader { icon-source: @image-url("../../assets/battery.svg"); title: "电源"; subtitle: "电源管理设置"; }
     Section {
         title: "电源模式";
         OptionRow { title: "模式"; Segmented3 { t0: "节能"; t1: "平衡"; t2: "性能"; current <=> root.power-mode; } }

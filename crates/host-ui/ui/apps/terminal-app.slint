@@ -1,7 +1,6 @@
 import { MonoLabel } from "../components/label.slint";
 import { WindowFrame } from "../components/window-frame.slint";
 import { Theme } from "../theme/theme.slint";
-import { HDivider } from "../components/divider.slint";
 
 // kind: 0 普通输出  1 提示符/命令  2 告警  3 弱化文字
 export struct TerminalLine {
@@ -18,18 +17,41 @@ export component TerminalApp inherits WindowFrame {
     win-width: 520px;
     win-height: 290px;
 
-    VerticalLayout {
-        Rectangle {
-            vertical-stretch: 1;
-            background: Theme.term-bg;
-            clip: true;
-            Flickable {
-                VerticalLayout {
-                    padding: 10px; padding-left: 12px; padding-right: 12px;
-                    alignment: start;
+    // 终端整体:一整块背景,输出和输入在同一个可滚动区域里,输入行紧跟在最后一条输出后面(像 macOS 终端)。
+    Rectangle {
+        background: Theme.term-bg;
+        clip: true;
+
+        // 点终端里任何位置都聚焦到输入框(声明在最底层,不会挡住上层文字)
+        TouchArea {
+            width: 100%; height: 100%;
+            mouse-cursor: text;
+            clicked => { cmd-input.focus(); }
+        }
+
+        flick := Flickable {
+            width: parent.width;
+            height: parent.height;
+            // 内容比窗口矮时从顶部排布;内容变长时滚到底,让输入行始终在可视区域
+            content-height: max(content.preferred-height, self.height);
+            // 一直滚到底:输入行始终在可视区域。内容矮于窗口时为 0(从顶部排布)。
+            // 简化:用户手动往上滚后,下一次内容变化会被拉回底部。
+            content-y: -(max(content.preferred-height - self.height, 0px));
+
+            content := VerticalLayout {
+                padding: 10px; padding-left: 12px; padding-right: 12px; padding-bottom: 14px;
+                alignment: start;
+                spacing: 0px;
+
+                // 历史输出:最后一行是后端补的空提示符,它不在这里画,而是和输入框画在同一行。
+                // Slint 不允许 for 后面直接跟 if,所以每行包一层 VerticalLayout,条件放在里面。
+                for line[i] in root.lines: VerticalLayout {
                     spacing: 0px;
-                    for line in root.lines: MonoLabel {
-                        text: line.text == "" ? " " : line.text;
+                    alignment: start;
+                    // 空行:高度固定 10px,与窗口顶部到第一行文字的间隙(content 上内边距 10px)一致
+                    if i < root.lines.length - 1 && line.text == "": Rectangle { height: 10px; }
+                    if i < root.lines.length - 1 && line.text != "": MonoLabel {
+                        text: line.text;
                         color: line.kind == 1 ? Theme.hi
                              : line.kind == 2 ? Theme.warn
                              : line.kind == 3 ? #7E8DA8
@@ -38,24 +60,27 @@ export component TerminalApp inherits WindowFrame {
                         wrap: word-wrap;
                     }
                 }
-            }
-        }
-        Rectangle {
-            height: 32px;
-            background: Theme.term-bg;
-            HDivider { line-color: #FFFFFF14; }
-            HorizontalLayout {
-                padding-left: 12px; padding-right: 12px;
-                spacing: 6px;
-                MonoLabel { text: "aurora@desktop:~$"; color: Theme.hi; font-size: 12.5px; vertical-alignment: center; }
-                TextInput {
-                    text <=> root.command-text;
-                    color: #DCE6F5;
-                    font-family: Theme.mono;
-                    font-size: 12.5px;
-                    horizontal-stretch: 1;
-                    vertical-alignment: center;
-                    accepted => { root.run-command(self.text); }
+
+                // 输入行:提示符 + 输入框,同一行,紧跟在最后一条输出之后
+                HorizontalLayout {
+                    spacing: 6px;
+                    MonoLabel {
+                        text: "aurora@desktop:~$";
+                        color: Theme.hi;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                    }
+                    cmd-input := TextInput {
+                        text <=> root.command-text;
+                        color: #DCE6F5;
+                        font-family: Theme.mono;
+                        font-size: 12.5px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        // macOS 终端是块状光标:加宽到一个字符的宽度
+                        text-cursor-width: 8px;
+                        accepted => { root.run-command(self.text); }
+                    }
                 }
             }
         }

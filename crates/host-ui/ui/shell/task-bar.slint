@@ -54,6 +54,10 @@ export component TaskBar inherits Rectangle {
     in property <bool> editor-active;
     in property <bool> photos-active;
     in property <bool> monitor-active;
+    // 头像按钮在窗口里的位置,供主窗口把"用户菜单"放到它正上方
+    out property <length> user-btn-x: user-btn.absolute-position.x;
+    out property <length> user-btn-y: user-btn.absolute-position.y;
+    out property <length> user-btn-w: user-btn.width;
 
     callback desktop();
     callback toggle-user-menu();
@@ -91,7 +95,7 @@ export component TaskBar inherits Rectangle {
         Cell { TrayButton { icon-source: root.focus-icon; label: root.focus-name; clicked => { root.desktop(); } } }
 
         Cell {
-            TouchArea {
+            user-btn := TouchArea {
                 width: 136px;
                 height: 30px;
                 clicked => { root.toggle-user-menu(); }

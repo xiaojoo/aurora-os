@@ -42,6 +42,9 @@ __pycache__/
 # 多 agent 协作层（本机运行态：认领/锁/事件/各 agent 的 memory，都不进版本库）
 /.workbuddy/
 
+# 原生 UI 原型工程（独立 VS 解决方案，4.3 GB 含构建产物；按用户要求不进版本库）
+/native-ui/
+
 # AOCI agent host integration (machine-bound; do not commit)
 .mcp.json
 .mcp.json.backup.*

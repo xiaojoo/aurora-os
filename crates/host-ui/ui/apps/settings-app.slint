@@ -81,8 +81,10 @@ export component SettingsApp inherits WindowFrame {
     in-out property <int> access-key-repeat: 1;
 
     title: "设置";
-    win-width: 820px;
-    win-height: 520px;
+    // 2026-12-02 按截图放大:1016×788 内容 + 1px 描边,给 268px 侧栏和两栏卡片留出呼吸。
+    // 高度跟着工作区走——1280×800 的桌面减去顶栏和任务栏只剩 676px,写死 790 会被裁掉底部。
+    win-width: 1018px;
+    win-height: Math.min(790px, root.area-height - 8px);
 
     property <[SettingHit]> search-index: [
         { title: "显示与外观", detail: "主题、字体、颜色、任务栏", page: "display", icon: @image-url("../assets/monitor.svg") },
@@ -120,14 +122,18 @@ export component SettingsApp inherits WindowFrame {
 
         ScrollArea {
             horizontal-stretch: 1;
-            content-padding: 18px;
-            content-padding-left: 22px;
-            content-padding-right: 22px;
+            // 视觉留白要左右相等:左侧这段间隙 = 侧栏自身右内边距(12px) + 这里给的左内边距,
+            // 右侧 = 这里给的右内边距。所以左内边距取 32 - 12 = 20px,两侧才是同一个 32px。
+            // 内容区顶部与左侧搜索框顶部对齐:= SettingsNav 的 padding-top(10px)。
+            content-padding-top: 10px;
+            content-padding-bottom: 24px;
+            content-padding-left: 20px;
+            content-padding-right: 32px;
 
             if root.search != "": VerticalLayout {
                 spacing: 10px;
                 alignment: start;
-                Label { text: "搜索结果"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
+                Label { text: "搜索结果"; color: Theme.tx; font-size: 20px; font-weight: 600; height: 34px; }
                 for hit in root.search-index: SettingsTile {
                     visible: root.matches(hit.title, root.search) || root.matches(hit.detail, root.search);
                     icon-source: hit.icon;
@@ -138,6 +144,8 @@ export component SettingsApp inherits WindowFrame {
             }
 
             if root.search == "": VerticalLayout {
+                // 内容一直从顶部排布,不因为内容少而居中或被拉伸。
+                alignment: start;
                 if root.page == "overview": PageOverview { goto(p) => { root.page = p; } }
                 if root.page == "display": PageDisplay {
                     wallpaper <=> root.wallpaper;

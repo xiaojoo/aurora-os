@@ -1,0 +1,39 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 页面头:左侧强调色图标块 + 标题 + 副标题,对应截图顶部的「总览 / 系统概览与状态」。
+// 图标块是实心强调色圆角方块,标题与副标题左对齐,底部不画任何横线。
+// 二级页(带「返回」那一行)不套图标块:show-icon: false,只留标题与副标题。
+export component PageHeader inherits HorizontalLayout {
+    in property <image> icon-source;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> show-icon: true;
+
+    height: root.show-icon ? 68px : 56px;
+    spacing: root.show-icon ? 16px : 0px;
+    alignment: start;
+
+    if root.show-icon: Rectangle {
+        width: 64px;
+        height: 64px;
+        border-radius: 16px;
+        background: Theme.hi;
+
+        Image {
+            source: root.icon-source;
+            colorize: Theme.on-hi;
+            width: 30px;
+            height: 30px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 5px;
+        Label { text: root.title; color: Theme.tx; font-size: 24px; font-weight: 600; }
+        Label { text: root.subtitle; color: Theme.tx2; font-size: 12.5px; }
+    }
+}

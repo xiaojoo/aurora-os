@@ -114,6 +114,8 @@ export component MainWindow inherits Window {
     in property <string> editor-line-numbers: "1";
     in property <int> editor-char-count: 0;
     in property <string> editor-language: "纯文本";
+    // 编辑器窗口标题:当前文档名,有未保存修改时加"— 已编辑"(macOS 文本编辑的做法)
+    in property <string> editor-title: "文本编辑";
     in property <string> editor-save-status: "已保存";
     in property <bool> editor-dirty: false;
     in property <int> editor-match-count: 0;
@@ -245,6 +247,8 @@ export component MainWindow inherits Window {
     property <bool> control-center-open: false;
     property <bool> notifications-open: false;
     property <bool> power-open: false;
+    // 电源菜单的来源:true = 从任务栏头像打开(菜单放在头像上方);false = 从启动台电源按钮打开
+    property <bool> power-from-user: false;
     property <bool> notifications-cleared: false;
     property <bool> network-open: false;
     property <bool> calendar-popup-open: false;
@@ -420,16 +424,22 @@ export component MainWindow inherits Window {
         Theme.bar-h = root.taskbar-style == 1 ? 48px : 36px;
         Theme.appbar-h = root.taskbar-style == 1 ? 0px : 88px;
         if root.dark {
-            Theme.bg0 = #070C16;
-            Theme.bg1 = #0B1220;
-            Theme.bg2 = #111A2D;
-            Theme.bg3 = #18243B;
-            Theme.line = #25324D;
-            Theme.line-focus = #35507A;
-            Theme.tx = #E6EDF7;
-            Theme.tx2 = #9AA8C2;
-            Theme.tx3 = #62718F;
-            Theme.warn = #F59E0B;
+            // 2026-12-02 按截图重定的中性深色底:窗口底与卡片靠亮度分层,不靠描边。
+            Theme.bg0 = #070A11;
+            Theme.bg1 = #0E121A;
+            Theme.bg2 = #121722;
+            Theme.bg3 = #1B2230;
+            Theme.line = #232A38;
+            Theme.line-focus = #3D5AFE;
+            Theme.card = #171D29;
+            Theme.tile = #232B3A;
+            Theme.divider = #202634;
+            Theme.btn = #232B3A;
+            Theme.btn-hover = #2C3547;
+            Theme.tx = #EDF1F8;
+            Theme.tx2 = #9AA5B8;
+            Theme.tx3 = #6B7686;
+            Theme.warn = #F5A524;
             Theme.panel = root.reduce-transparency ? #111A2D : #111A2DDB;
             Theme.pop = root.reduce-transparency ? #0B1220 : #0B1220F7;
             Theme.bar = root.reduce-transparency ? #0D182A : #0D182AE6;
@@ -446,7 +456,12 @@ export component MainWindow inherits Window {
             Theme.bg2 = #FFFFFF;
             Theme.bg3 = #E8EEF6;
             Theme.line = #CBD5E3;
-            Theme.line-focus = #8FB3D9;
+            Theme.line-focus = #3D5AFE;
+            Theme.card = #FFFFFF;
+            Theme.tile = #EEF2F8;
+            Theme.divider = #E3E9F2;
+            Theme.btn = #EEF2F8;
+            Theme.btn-hover = #E2E8F2;
             Theme.tx = #0F1B2D;
             Theme.tx2 = #3A4B67;
             Theme.tx3 = #5F6F8B;
@@ -468,9 +483,9 @@ export component MainWindow inherits Window {
             Theme.hi-soft = #60A5FA29;
             Theme.on-hi = #0B1220;
         } else if root.accent == 2 {
-            Theme.hi = root.dark ? #F59E0B : #B45309;
+            Theme.hi = root.dark ? #F5A524 : #B45309;
             Theme.hi-d = root.dark ? #D97706 : #92400E;
-            Theme.hi-soft = #F59E0B29;
+            Theme.hi-soft = #F5A52429;
             Theme.on-hi = #1B1305;
         } else if root.accent == 3 {
             Theme.hi = root.dark ? #A78BFA : #7C3AED;
@@ -478,10 +493,11 @@ export component MainWindow inherits Window {
             Theme.hi-soft = #A78BFA29;
             Theme.on-hi = #160B2E;
         } else {
-            Theme.hi = root.dark ? #2DD4BF : #0B7F72;
-            Theme.hi-d = root.dark ? #14A090 : #0B7F72;
-            Theme.hi-soft = #2DD4BF24;
-            Theme.on-hi = root.dark ? #04201C : #FFFFFF;
+            // 默认强调色:截图里的靛蓝。选中行/图标块/开关都用它,文字恒为白色。
+            Theme.hi = #3D5AFE;
+            Theme.hi-d = root.dark ? #2F49E0 : #2F49E0;
+            Theme.hi-soft = #3D5AFE29;
+            Theme.on-hi = #FFFFFF;
         }
     }
 
@@ -777,6 +793,7 @@ export component MainWindow inherits Window {
         line-numbers: root.editor-line-numbers;
         char-count: root.editor-char-count;
         language: root.editor-language;
+        doc-title: root.editor-title;
         save-status: root.editor-save-status;
         dirty: root.editor-dirty;
         match-count: root.editor-match-count;
@@ -1072,6 +1089,7 @@ export component MainWindow inherits Window {
         editor-active: root.editor-open;
         photos-active: root.photos-open;
         monitor-active: root.monitor-open;
+        focused-window: root.focused;
         scales: root.dock-scales;
         offsets: root.dock-offsets;
         hover(x) => { if root.dock-magnify { root.dock-hover((x - self.absolute-position.x) / 1px); } else { root.dock-leave(); } }
@@ -1087,7 +1105,7 @@ export component MainWindow inherits Window {
         open-other => { root.show-trash(); }
     }
 
-    TaskBar {
+    task-bar := TaskBar {
         visible: !root.any-fullscreen;
         z: 60;
         y: root.height - self.height;
@@ -1110,7 +1128,7 @@ export component MainWindow inherits Window {
         focus-name: root.focus-name();
         has-unread: !root.notifications-cleared;
         desktop => { root.close-popups(); }
-        toggle-user-menu => { root.power-open = !root.power-open; root.launcher-open = false; }
+        toggle-user-menu => { root.power-from-user = true; root.power-open = !root.power-open; root.launcher-open = false; }
         toggle-control-center => { let o = !root.control-center-open; root.close-popups(); root.control-center-open = o; }
         toggle-notifications => { let o = !root.notifications-open; root.close-popups(); root.notifications-open = o; }
         toggle-network => { let o = !root.network-open; root.close-popups(); root.network-open = o; }
@@ -1181,7 +1199,7 @@ export component MainWindow inherits Window {
         y: root.height - Theme.bar-h - (root.taskbar-style == 0 ? 76px : 8px) - self.height;
         activate(a) => { root.activate-launcher(a); }
         matches(t, q) => { return root.search-match(t, q); }
-        toggle-power => { root.power-open = !root.power-open; }
+        toggle-power => { root.power-from-user = false; root.power-open = !root.power-open; }
     }
     if root.power-open: PowerMenu {
         z: 70;
@@ -1189,11 +1207,13 @@ export component MainWindow inherits Window {
         // 从任务栏用户区打开时,仍在右下角。
         // 启动台尺寸 600×460、水平居中、底边在 bar-h + (Dock 模式 76 / Windows 模式 8) 之上;
         // 电源按钮在启动台内:右内边距 16px、下内边距 16px、32×32。
-        x: root.launcher-open ? (root.width + 600px) / 2 - 16px - self.width : root.width - self.width - 10px;
+        x: root.launcher-open ? (root.width + 600px) / 2 - 16px - self.width
+            : (root.power-from-user ? task-bar.user-btn-x : root.width - self.width - 10px);
         // 启动台底边 y = height - bar-h - (76|8);电源按钮顶边 = 底边 - 16 - 32;菜单再上移 6px 留缝
         y: root.launcher-open
             ? root.height - Theme.bar-h - (root.taskbar-style == 0 ? 76px : 8px) - 16px - 32px - 6px - self.height
-            : root.height - Theme.bar-h - self.height - 6px;
+            : (root.power-from-user ? task-bar.user-btn-y - self.height - 6px
+                                    : root.height - Theme.bar-h - self.height - 6px);
         lock => { root.power-open = false; root.boot-stage = "lock"; }
         sleep => { root.power-open = false; root.boot-stage = "sleep"; }
         restart => { root.power-open = false; root.boot-stage = "boot"; root.boot-progress = 0; }

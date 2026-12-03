@@ -6,6 +6,8 @@ import { Toggle } from "../../components/toggle.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { Segmented3 } from "../../components/segmented3.slint";
 import { Avatar } from "../../components/avatar.slint";
+import { PageHeader } from "../../components/page-header.slint";
+import { Breadcrumb } from "../../components/breadcrumb.slint";
 import { Theme } from "../../theme/theme.slint";
 
 component TextField inherits Rectangle {
@@ -58,21 +60,27 @@ struct Capability {
 
 component PageHeader inherits VerticalLayout {
     callback back();
-    spacing: 2px;
-    HorizontalLayout {
-        spacing: 8px;
-        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
-        Label { text: "账户与安全  /  用户与凭据"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    spacing: 6px;
+    Breadcrumb {
+        parent-text: "账户与安全";
+        current-text: "用户与凭据";
+        back => { root.back(); }
     }
-    Label { text: "用户与凭据"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
 }
 
 component CapabilityRow inherits Rectangle {
     in property <Capability> capability;
     in property <int> index;
     callback toggled(int);
+    in property <bool> last: false;
     height: 48px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    // 行底部分隔线:最后一行不画。
+    if !root.last: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
     HorizontalLayout {
         spacing: 12px;
         VerticalLayout {
@@ -82,7 +90,7 @@ component CapabilityRow inherits Rectangle {
             Label { text: root.capability.name; color: Theme.tx; font-size: 12.5px; }
             Label { text: root.capability.detail; color: Theme.tx3; font-size: 11px; }
         }
-        Toggle { checked: root.capability.granted; clicked => { root.toggled(root.index); } }
+        VerticalLayout { alignment: center; Toggle { checked: root.capability.granted; clicked => { root.toggled(root.index); } } }
     }
 }
 
@@ -123,8 +131,17 @@ export component PageUsers inherits VerticalLayout {
         title: "用户";
         content-padding-top: 2px;
         for user[i] in root.users: Rectangle {
-            height: 58px;
+            // 未启用的槽位高度折叠为 0:visible 只隐藏不占位,会把卡片撑高。
+            height: i < root.user-count ? 58px : 0px;
             visible: i < root.user-count;
+            clip: true;
+            // 行底部分隔线:最后一个用户后面还有"添加用户"行,所以每个用户行都画。
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
             TouchArea { clicked => { root.selected-user = i; root.custom-caps = false; root.load-capabilities(i); root.status = "正在编辑 " + user.name + " 的能力"; } }
             if root.selected-user == i: Rectangle {
                 border-radius: 8px;
@@ -136,7 +153,10 @@ export component PageUsers inherits VerticalLayout {
                 padding-left: 8px;
                 padding-right: 8px;
                 spacing: 12px;
-                Avatar { letter: user.letter; diameter: 34px; font-size: 14px; }
+                VerticalLayout {
+                    alignment: center;
+                    Avatar { letter: user.letter; diameter: 34px; font-size: 14px; }
+                }
                 VerticalLayout {
                     horizontal-stretch: 1;
                     alignment: center;
@@ -149,13 +169,24 @@ export component PageUsers inherits VerticalLayout {
         }
         OptionRow {
             title: "添加用户"; detail: "创建新的本地账户";
-            TextField {
-                text <=> root.new-name;
-                placeholder: "用户名";
-                width: 120px;
-            }
-            MiniSelect { options: ["管理员", "标准账户"]; current <=> root.new-role; box-width: 88px; }
-            LinkButton {
+            // 三个控件必须横排:OptionRow 的右侧控件区是竖向布局,直接放三个会上下堆叠。
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    TextField {
+                        text <=> root.new-name;
+                        placeholder: "用户名";
+                        width: 120px;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    MiniSelect { options: ["管理员", "标准账户"]; current <=> root.new-role; box-width: 88px; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    LinkButton {
                 text: "添加"; btn-width: 56px;
                 clicked => {
                     if root.new-name == "" {
@@ -184,6 +215,8 @@ export component PageUsers inherits VerticalLayout {
                     }
                 }
             }
+                }
+            }
         }
         if root.form-error != "": Label { text: root.form-error; color: Theme.warn; font-size: 11.5px; }
     }
@@ -193,7 +226,6 @@ export component PageUsers inherits VerticalLayout {
         OptionRow {
             title: "当前账户";
             detail: root.selected-user < root.user-count ? root.users[root.selected-user].name + " · " + root.users[root.selected-user].role : "未选择账户";
-            last: true;
             LinkButton { text: "完成"; btn-width: 58px; clicked => { root.status = "账户能力已保存"; } }
         }
         OptionRow {
@@ -212,6 +244,7 @@ export component PageUsers inherits VerticalLayout {
             for capability[i] in root.capabilities: CapabilityRow {
                 capability: capability;
                 index: i;
+                last: i == root.capabilities.length - 1;
                 toggled(index) => {
                     root.capabilities[index].granted = !root.capabilities[index].granted;
                     root.custom-caps = true;

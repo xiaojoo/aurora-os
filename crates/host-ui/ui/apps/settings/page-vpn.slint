@@ -5,6 +5,8 @@ import { LinkButton } from "../../components/link-button.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { ProgressBar } from "../../components/progress-bar.slint";
+import { PageHeader } from "../../components/page-header.slint";
+import { Breadcrumb } from "../../components/breadcrumb.slint";
 import { Theme } from "../../theme/theme.slint";
 
 component TextField inherits Rectangle {
@@ -47,13 +49,12 @@ struct VpnProfile {
 
 component PageHeader inherits VerticalLayout {
     callback back();
-    spacing: 2px;
-    HorizontalLayout {
-        spacing: 8px;
-        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
-        Label { text: "网络与防火墙  /  VPN"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    spacing: 6px;
+    Breadcrumb {
+        parent-text: "网络与防火墙";
+        current-text: "VPN";
+        back => { root.back(); }
     }
-    Label { text: "VPN"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
 }
 
 component VpnRow inherits Rectangle {
@@ -62,8 +63,18 @@ component VpnRow inherits Rectangle {
     in property <bool> connecting;
     callback connect(int);
     callback disconnect(int);
-    height: 64px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    in property <bool> last: false;
+    in property <bool> shown: true;
+    height: root.shown ? 64px : 0px;
+    visible: root.shown;
+    clip: true;
+    // 行底部分隔线:最后一行不画。
+    if !root.last: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
     HorizontalLayout {
         spacing: 12px;
         Rectangle {
@@ -83,8 +94,8 @@ component VpnRow inherits Rectangle {
                 color: root.profile.connected ? Theme.hi : Theme.tx3; font-size: 11px;
             }
         }
-        if root.profile.connected: LinkButton { text: "断开"; btn-width: 58px; clicked => { root.disconnect(root.index); } }
-        if !root.profile.connected && !root.connecting: LinkButton { text: "连接"; btn-width: 58px; clicked => { root.connect(root.index); } }
+        if root.profile.connected: VerticalLayout { alignment: center; LinkButton { text: "断开"; btn-width: 58px; clicked => { root.disconnect(root.index); } } }
+        if !root.profile.connected && !root.connecting: VerticalLayout { alignment: center; LinkButton { text: "连接"; btn-width: 58px; clicked => { root.connect(root.index); } } }
         if root.connecting: Label { text: "连接中…"; color: Theme.hi; font-size: 11px; width: 58px; horizontal-alignment: center; vertical-alignment: center; }
     }
 }
@@ -119,7 +130,8 @@ export component PageVpn inherits VerticalLayout {
         for profile[i] in root.profiles: VpnRow {
             profile: profile;
             index: i;
-            visible: i < root.profile-count;
+            shown: i < root.profile-count;
+            last: i == root.profile-count - 1;
             connecting: root.connecting-index == i;
             connect(index) => {
                 root.connecting-index = index;

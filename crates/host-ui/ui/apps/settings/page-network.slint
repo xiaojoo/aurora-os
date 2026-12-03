@@ -4,6 +4,7 @@ import { OptionRow } from "../../components/option-row.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { LinkButton } from "../../components/link-button.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
 export component PageNetwork inherits VerticalLayout {
@@ -21,8 +22,7 @@ export component PageNetwork inherits VerticalLayout {
     spacing: 8px;
     alignment: start;
 
-    Label { text: "网络与防火墙"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
-
+    PageHeader { icon-source: @image-url("../../assets/wifi.svg"); title: "网络与防火墙"; subtitle: "网络与安全设置"; }
     Section {
         title: "连接";
         OptionRow {

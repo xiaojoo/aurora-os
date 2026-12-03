@@ -4,6 +4,7 @@ import { OptionRow } from "../../components/option-row.slint";
 import { AccentSlider } from "../../components/accent-slider.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { Toggle } from "../../components/toggle.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
 export component PageSound inherits VerticalLayout {
@@ -19,8 +20,7 @@ export component PageSound inherits VerticalLayout {
     spacing: 8px;
     alignment: start;
 
-    Label { text: "声音"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
-
+    PageHeader { icon-source: @image-url("../../assets/volume.svg"); title: "声音"; subtitle: "音频与提示音"; }
     Section {
         title: "输出";
         OptionRow { title: "输出设备"; MiniSelect { options: ["扬声器 (内置)", "耳机 (3.5mm)", "HDMI 显示器", "蓝牙耳机"]; current <=> root.output-device; box-width: 140px; } }

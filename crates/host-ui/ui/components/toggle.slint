@@ -1,27 +1,25 @@
 import { Theme } from "../theme/theme.slint";
 
-// 开关:圆形滑块左右移动,开启时背景变青色。
+// 开关:圆形滑块左右移动,开启时整条变成强调色。
 export component Toggle inherits TouchArea {
     in-out property <bool> checked: false;
 
-    width: 38px;
-    height: 22px;
+    width: 40px;
+    height: 24px;
 
     clicked => { root.checked = !root.checked; }
 
     Rectangle {
-        border-radius: 11px;
-        background: root.checked ? Theme.hi-d : Theme.bg3;
-        border-width: 1px;
-        border-color: root.checked ? Theme.hi : Theme.line;
-        animate background { duration: 180ms; }
+        border-radius: 12px;
+        background: root.checked ? Theme.hi : Theme.btn;
+        animate background { duration: 160ms; }
     }
     Rectangle {
-        x: root.checked ? 18px : 2px;
-        y: 2px;
-        width: 16px; height: 16px;
-        border-radius: 8px;
-        background: root.checked ? #FFFFFF : Theme.tx2;
-        animate x { duration: 180ms; easing: ease-out; }
+        x: root.checked ? 19px : 3px;
+        y: 3px;
+        width: 18px; height: 18px;
+        border-radius: 9px;
+        background: #FFFFFF;
+        animate x { duration: 160ms; easing: ease-out; }
     }
 }

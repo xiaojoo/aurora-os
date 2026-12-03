@@ -22,11 +22,11 @@ export component MiniSelect inherits Rectangle {
         ? (root.current >= 0 && root.current < root.options.length ? root.options[root.current] : "")
         : root.text;
 
-    // 平时是普通灰色描边,悬停时才变成青色高亮——不要一直常驻高亮。
+    // 平时是浅色描边按钮,悬停时描边变强调色——不要一直常驻高亮。
     border-radius: 8px;
-    background: Theme.bg2;
+    background: Theme.btn;
     border-width: 1px;
-    border-color: btn.has-hover ? Theme.hi : Theme.line;
+    border-color: btn.has-hover ? Theme.hi : transparent;
 
     btn := TouchArea {
         width: 100%; height: 100%;
@@ -34,19 +34,19 @@ export component MiniSelect inherits Rectangle {
         clicked => { popup.show(); }
     }
 
-    Label { text: root.display-text; x: 12px; width: parent.width - 32px; color: Theme.tx; font-size: 12.5px; vertical-alignment: center; }
+    Label { text: root.display-text; x: 12px; width: parent.width - 32px; color: Theme.tx; font-size: 12px; vertical-alignment: center; }
 
     if root.has-options: Path {
-        x: parent.width - 22px;
-        y: (parent.height - 6px) / 2;
-        width: 10px; height: 6px;
-        viewbox-width: 10; viewbox-height: 6;
-        stroke: Theme.tx3;
+        x: parent.width - 20px;
+        y: (parent.height - 5px) / 2;
+        width: 9px; height: 5px;
+        viewbox-width: 9; viewbox-height: 5;
+        stroke: Theme.tx2;
         stroke-width: 1.5px;
         stroke-line-cap: round;
         MoveTo { x: 1; y: 1; }
-        LineTo { x: 5; y: 5; }
-        LineTo { x: 9; y: 1; }
+        LineTo { x: 4.5; y: 4; }
+        LineTo { x: 8; y: 1; }
     }
 
     popup := PopupWindow {
@@ -57,11 +57,10 @@ export component MiniSelect inherits Rectangle {
 
         Rectangle {
             width: 100%;
-            // list 自身的 padding-top/padding-bottom 已经包含在 preferred-height 里,
-            // 这里不再额外加高度,否则多出来的空间会被挤到某一侧,导致顶部/底部留白不对称。
+            // 高度完全由内部布局撑开(上内边距 + 各项 + 下内边距),不额外加数字。
             height: list.preferred-height;
-            border-radius: 8px;
-            background: Theme.bg2;
+            border-radius: 10px;
+            background: Theme.bg3;
             border-width: 1px;
             border-color: Theme.line;
             drop-shadow-blur: 18px;
@@ -70,12 +69,12 @@ export component MiniSelect inherits Rectangle {
             clip: true;
 
             list := VerticalLayout {
-                padding-top: 5px;
-                padding-bottom: 5px;
+                // 首尾间隙必须相等:这里的上下内边距相同,每项的高亮块在自己 32px 里上下各留 1px,
+                // 所以第一项上方和最后一项下方的可见间隙都是 pad + 1px。
+                padding-top: 6px;
+                padding-bottom: 6px;
                 padding-left: 4px;
                 padding-right: 4px;
-                // 选项之间不用 spacing:布局会把它算进 preferred-height,
-                // 实际底部留白比顶部多出一个 spacing。改为每项自带 2px 上下余量,上下严格对称。
                 spacing: 0px;
                 alignment: start;
                 for opt[i] in root.options: TouchArea {
@@ -89,14 +88,14 @@ export component MiniSelect inherits Rectangle {
                         height: parent.height - 2px;
                         border-radius: 6px;
                         // 候选项之间靠间隙区分,不再用分隔线;悬停/选中时有淡淡的底色
-                        background: (i == root.current) ? Theme.hi-soft : (parent.has-hover ? Theme.bg3 : transparent);
+                        background: (i == root.current) ? Theme.hi-soft : (parent.has-hover ? Theme.tile : transparent);
 
                         HorizontalLayout {
                             padding-left: 10px; padding-right: 10px;
                             Label {
                                 text: opt;
                                 color: (i == root.current) ? Theme.hi : Theme.tx;
-                                font-size: 12.5px;
+                                font-size: 12px;
                                 horizontal-stretch: 1;
                                 vertical-alignment: center;
                             }

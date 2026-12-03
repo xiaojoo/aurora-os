@@ -1,0 +1,55 @@
+import { Label } from "label.slint";
+import { Theme } from "../theme/theme.slint";
+
+// 二级页的标题行:只保留面包屑。
+// 「‹ 上级」那一段可点击,点它回到上一层;当前页那一段是灰色不可点。
+// 宽度由内部布局自己算(不写死 width),避免与子元素宽度形成绑定环。
+export component Breadcrumb inherits HorizontalLayout {
+    in property <string> parent-text;
+    in property <string> current-text;
+
+    callback back();
+
+    height: 32px;
+    spacing: 6px;
+    alignment: start;
+
+    up := TouchArea {
+        accessible-role: button;
+        accessible-label: root.parent-text;
+        clicked => { root.back(); }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 7px;
+            background: up.has-hover ? Theme.tile : transparent;
+        }
+        HorizontalLayout {
+            padding-left: 7px;
+            padding-right: 7px;
+            spacing: 4px;
+            alignment: start;
+            Label {
+                text: root.parent-text;
+                color: up.has-hover ? Theme.tx : Theme.tx2;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    Label {
+        text: "/";
+        color: Theme.tx3;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+
+    Label {
+        text: root.current-text;
+        color: Theme.tx;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+}

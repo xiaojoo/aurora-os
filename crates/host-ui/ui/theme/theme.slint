@@ -1,22 +1,30 @@
 // 设计令牌:与设计稿 CSS 变量 (--page-*) 一一对应。
+// 2026-12-02 按截图重定:中性偏冷的深色底 + 靛蓝强调色 (#3D5AFE),
+// 新增 card / tile / divider / btn 四个表面令牌,设置页卡片与行内图标块统一走它们。
 export global Theme {
     // 背景层级
-    in-out property <color> bg0: #070C16;
-    in-out property <color> bg1: #0B1220;
-    in-out property <color> bg2: #111A2D;
-    in-out property <color> bg3: #18243B;
-    in-out property <color> line: #25324D;
-    in-out property <color> line-focus: #35507A;
+    in-out property <color> bg0: #070A11;
+    in-out property <color> bg1: #0E121A;   // 标题栏 / 侧栏
+    in-out property <color> bg2: #121722;   // 内容区 / 窗口底
+    in-out property <color> bg3: #1B2230;   // 悬停 / 输入框
+    in-out property <color> line: #232A38;
+    in-out property <color> line-focus: #3D5AFE;
+    // 表面
+    in-out property <color> card: #171D29;  // 卡片
+    in-out property <color> tile: #283142;  // 行内图标块
+    in-out property <color> divider: #2B3446; // 行内分隔线(要比卡片底明显,否则等于没画)
+    in-out property <color> btn: #232B3A;   // 次级按钮
+    in-out property <color> btn-hover: #2C3547;
     // 文本
-    in-out property <color> tx: #E6EDF7;
-    in-out property <color> tx2: #9AA8C2;
-    in-out property <color> tx3: #62718F;
+    in-out property <color> tx: #EDF1F8;
+    in-out property <color> tx2: #9AA5B8;
+    in-out property <color> tx3: #6B7686;
     // 强调 / 状态
-    in-out property <color> hi: #2DD4BF;
-    in-out property <color> hi-d: #14A090;
-    in-out property <color> hi-soft: #2DD4BF24;
-    in-out property <color> warn: #F59E0B;
-    in-out property <color> on-hi: #04201C;
+    in-out property <color> hi: #3D5AFE;
+    in-out property <color> hi-d: #2F49E0;
+    in-out property <color> hi-soft: #3D5AFE29;
+    in-out property <color> warn: #F5A524;
+    in-out property <color> on-hi: #FFFFFF;
     in-out property <color> term-bg: #050912;
     // 面板 / 玻璃
     in-out property <color> panel: #111A2DDB;
@@ -43,6 +51,6 @@ export global Theme {
     // 度量
     in-out property <length> bar-h: 36px;
     in-out property <length> appbar-h: 88px;
-    out property <length> titlebar-h: 34px;
-    out property <length> radius-window: 10px;
+    out property <length> titlebar-h: 38px;
+    out property <length> radius-window: 12px;
 }

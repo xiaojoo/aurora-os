@@ -1,6 +1,7 @@
 
 import { Theme } from "../theme/theme.slint";
 
+// 强调色滑块:细轨道 + 圆形滑块,已填充部分用强调色。
 export component AccentSlider inherits TouchArea {
     in-out property <float> value: 0.7;
 
@@ -15,7 +16,7 @@ export component AccentSlider inherits TouchArea {
         width: parent.width;
         height: 4px;
         border-radius: 2px;
-        background: #FFFFFF26;
+        background: Theme.btn;
         clip: true;
 
         Rectangle {

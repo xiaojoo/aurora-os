@@ -107,6 +107,15 @@ fn sync_editor(ui: &MainWindow, editor: &editor::Editor) {
     ui.set_editor_char_count(doc.char_count() as i32);
     ui.set_editor_language(editor.language().into());
     ui.set_editor_dirty(doc.dirty());
+    // 窗口标题:文档名;有未保存修改时加"— 已编辑",和 macOS 文本编辑一致
+    ui.set_editor_title(
+        if doc.dirty() {
+            format!("{} — 已编辑", doc.name)
+        } else {
+            doc.name.clone()
+        }
+        .into(),
+    );
     ui.set_editor_save_status(
         if doc.dirty() {
             "未保存"
@@ -374,6 +383,7 @@ fn sync_files(ui: &MainWindow, model: &files::FileModel) {
             kind: entry.kind,
             size: entry.size.into(),
             date: entry.date.into(),
+            perm: entry.perm.into(),
         })
         .collect();
     let count = entries.len() as i32;

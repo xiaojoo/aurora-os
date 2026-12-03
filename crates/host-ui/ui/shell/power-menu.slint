@@ -9,14 +9,15 @@ export component PowerMenu inherits GlassPanel {
 
     glass-color: #0A1426D9;
     width: 156px;
-    height: 148px;
+    // 高度 = 上下内边距 8+8 + 四行 34×4 + 三处间距 2×3 = 158px(SidebarRow 单行高度是 34px)
+    height: 158px;
 
     VerticalLayout {
         padding: 8px;
         spacing: 2px;
-        SidebarRow { icon-source: @image-url("../assets/lock.svg"); label: "锁定"; clicked => { root.lock(); } }
-        SidebarRow { icon-source: @image-url("../assets/moon.svg"); label: "睡眠"; clicked => { root.sleep(); } }
-        SidebarRow { icon-source: @image-url("../assets/rotate.svg"); label: "重启"; clicked => { root.restart(); } }
-        SidebarRow { icon-source: @image-url("../assets/power.svg"); label: "关机"; clicked => { root.shutdown(); } }
+        SidebarRow { icon-source: @image-url("../assets/lock.svg"); label: "锁定"; last: true; clicked => { root.lock(); } }
+        SidebarRow { icon-source: @image-url("../assets/moon.svg"); label: "睡眠"; last: true; clicked => { root.sleep(); } }
+        SidebarRow { icon-source: @image-url("../assets/rotate.svg"); label: "重启"; last: true; clicked => { root.restart(); } }
+        SidebarRow { icon-source: @image-url("../assets/power.svg"); label: "关机"; last: true; clicked => { root.shutdown(); } }
     }
 }

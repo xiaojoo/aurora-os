@@ -4,6 +4,8 @@ import { OptionRow } from "../../components/option-row.slint";
 import { LinkButton } from "../../components/link-button.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
+import { PageHeader } from "../../components/page-header.slint";
+import { Breadcrumb } from "../../components/breadcrumb.slint";
 import { Theme } from "../../theme/theme.slint";
 
 component TextField inherits Rectangle {
@@ -49,23 +51,36 @@ struct InstalledApp {
 
 component PageHeader inherits VerticalLayout {
     callback back();
-    spacing: 2px;
-    HorizontalLayout {
-        spacing: 8px;
-        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
-        Label { text: "应用与默认项  /  已安装应用"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    spacing: 6px;
+    Breadcrumb {
+        parent-text: "应用与默认项";
+        current-text: "已安装应用";
+        back => { root.back(); }
     }
-    Label { text: "已安装应用"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
 }
 
 component AppListRow inherits Rectangle {
     in property <InstalledApp> app;
     in property <int> index;
     in property <bool> confirming;
+    // first=true:当前可见的第一行,顶部不画分隔线(分隔线画在行顶部,搜索后最后一行下面不残留线)。
+    in property <bool> first: false;
+    in property <bool> shown: true;
     callback permissions(int);
     callback uninstall(int);
-    height: 78px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    height: root.shown ? 78px : 0px;
+    visible: root.shown;
+    clip: true;
+
+    // 行顶部分隔线:从图标右侧起画,第一行不画。
+    if !root.first: Rectangle {
+        x: 50px;
+        y: 0px;
+        width: parent.width - 50px;
+        height: 1px;
+        background: Theme.divider;
+    }
+
     HorizontalLayout {
         spacing: 12px;
         Rectangle {
@@ -111,6 +126,18 @@ export component PageApplist inherits VerticalLayout {
     in-out property <int> sort-mode: 0;
     in-out property <int> selected-app: -1;
     in-out property <[bool]> grants: [true, true, false];
+    pure function app-visible(k: int) -> bool {
+        return root.apps[k].active && (root.query == "" || root.apps[k].name == root.query || root.apps[k].capability == root.query);
+    }
+    // 按当前排序(order)找到第一个可见的应用序号(没有则为 -1),它的顶部不画分隔线。
+    pure function find-first-index() -> int {
+        if root.order.length > 0 && root.app-visible(root.order[0]) { return root.order[0]; }
+        if root.order.length > 1 && root.app-visible(root.order[1]) { return root.order[1]; }
+        if root.order.length > 2 && root.app-visible(root.order[2]) { return root.order[2]; }
+        if root.order.length > 3 && root.app-visible(root.order[3]) { return root.order[3]; }
+        return -1;
+    }
+    property <int> first-index: root.find-first-index();
     property <int> removed-count;
     property <int> removed-size;
     property <int> pending-uninstall: -1;
@@ -146,8 +173,9 @@ export component PageApplist inherits VerticalLayout {
         for index in root.order: AppListRow {
             app: root.apps[index];
             index: index;
-            visible: root.apps[index].active && (root.query == "" || root.apps[index].name == root.query || root.apps[index].capability == root.query);
+            shown: root.app-visible(index);
             confirming: root.pending-uninstall == index;
+            first: root.first-index == index;
             permissions(index) => {
                 root.selected-app = index;
                 root.pending-uninstall = -1;

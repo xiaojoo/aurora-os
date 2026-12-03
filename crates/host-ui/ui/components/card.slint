@@ -1,8 +1,8 @@
 import { Theme } from "../theme/theme.slint";
 
+// 卡片:设置页的分组容器。按截图不画描边,只靠比窗口底略亮的底色分层。
 export component Card inherits Rectangle {
-    border-radius: 10px;
-    background: Theme.bg1;
-    border-width: 1px;
-    border-color: Theme.line;
+    in property <length> radius: 12px;
+    border-radius: root.radius;
+    background: Theme.card;
 }

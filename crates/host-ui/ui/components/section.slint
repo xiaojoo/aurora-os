@@ -2,21 +2,41 @@ import { Label } from "label.slint";
 import { Card } from "card.slint";
 import { Theme } from "../theme/theme.slint";
 
-// 设置里的分组:标题与内容同属一张卡片。
+// 设置里的分组:标题在卡片**外面**,和左侧菜单的分组标题同一套样式(灰色小字、无图标),
+// 这段高度同时充当上下两张卡片之间的留白;卡片里只放内容行。
 export component Section inherits VerticalLayout {
     in property <string> title;
     in property <length> content-spacing: 0px;
-    in property <length> content-padding-top: 8px;
-    in property <length> content-padding-bottom: 8px;
+    in property <length> content-padding-top: 4px;
+    in property <length> content-padding-bottom: 4px;
 
     spacing: 0px;
     alignment: start;
 
+    Rectangle {
+        height: 32px;
+        background: transparent;
+
+        Label {
+            text: root.title;
+            x: 6px;
+            y: 0px;
+            width: parent.width - 12px;
+            height: parent.height;
+            color: Theme.tx3;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
     Card {
         VerticalLayout {
-            padding: 16px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            padding-left: 14px;
+            padding-right: 14px;
             spacing: 0px;
-            Label { text: root.title; color: Theme.tx3; font-size: 11.5px; font-weight: 500; height: 20px; vertical-alignment: center; }
+
             VerticalLayout {
                 padding-top: root.content-padding-top;
                 padding-bottom: root.content-padding-bottom;

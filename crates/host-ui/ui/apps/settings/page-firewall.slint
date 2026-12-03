@@ -5,6 +5,8 @@ import { LinkButton } from "../../components/link-button.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { Segmented3 } from "../../components/segmented3.slint";
+import { PageHeader } from "../../components/page-header.slint";
+import { Breadcrumb } from "../../components/breadcrumb.slint";
 import { Theme } from "../../theme/theme.slint";
 
 component TextField inherits Rectangle {
@@ -50,48 +52,69 @@ struct FirewallRule {
 
 component PageHeader inherits VerticalLayout {
     callback back();
-    spacing: 2px;
-    HorizontalLayout {
-        spacing: 8px;
-        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
-        Label { text: "网络与防火墙  /  防火墙规则"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    spacing: 6px;
+    Breadcrumb {
+        parent-text: "网络与防火墙";
+        current-text: "防火墙规则";
+        back => { root.back(); }
     }
-    Label { text: "防火墙规则"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
 }
 
 component RuleRow inherits Rectangle {
     in property <FirewallRule> rule;
     in property <int> index;
     callback toggled(int);
-    height: 58px;
-    if !root.rule.enabled: Rectangle { height: parent.height; width: parent.width; background: #00000020; }
-    if root.index >= 0: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
-    HorizontalLayout {
-        spacing: 10px;
-        Rectangle {
-            width: 46px; height: 22px;
-            y: (parent.height - 22px) / 2;
-            border-radius: 6px;
-            background: root.rule.action == "允许" ? Theme.hi-soft : #F59E0B20;
-            border-width: 1px;
-            border-color: root.rule.action == "允许" ? Theme.hi-d : Theme.warn;
-            Label {
-                text: root.rule.action;
-                color: root.rule.action == "允许" ? Theme.hi : Theme.warn;
-                font-size: 11px; horizontal-alignment: center; vertical-alignment: center;
-            }
+    // first=true:当前可见的第一条规则,顶部不画分隔线。
+    // 分隔线画在每行顶部而不是底部:筛选/搜索后,无论哪一条是最后一条可见规则,
+    // 它的下面都不会有线,不用去算"最后一条是哪一条"。
+    in property <bool> first: false;
+    in property <bool> shown: true;
+    height: root.shown ? 58px : 0px;
+    visible: root.shown;
+    clip: true;
+    if !root.first: Rectangle {
+        y: 0px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
+    // 全部用绝对定位:行高固定,每个控件按行高算出垂直居中的 y,
+    // 不依赖布局对齐(布局里的 y 会被覆盖,按钮、开关因此贴顶)。
+    // 左:徽章 46×22,x=0
+    Rectangle {
+        x: 0px;
+        y: (root.height - self.height) / 2;
+        width: 46px; height: 22px;
+        border-radius: 6px;
+        background: root.rule.action == "允许" ? Theme.hi-soft : #F59E0B20;
+        border-width: 1px;
+        border-color: root.rule.action == "允许" ? Theme.hi-d : Theme.warn;
+        Label {
+            text: root.rule.action;
+            color: root.rule.action == "允许" ? Theme.hi : Theme.warn;
+            font-size: 11px; horizontal-alignment: center; vertical-alignment: center;
         }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 3px;
-            Label { text: root.rule.name; color: root.rule.enabled ? Theme.tx : Theme.tx3; font-size: 13px; }
-            Label {
-                text: root.rule.direction + " · " + root.rule.protocol + " " + root.rule.ports + root.rule.scope;
-                color: Theme.tx3; font-size: 11px;
-            }
+    }
+    // 中:名称 + 说明,占徽章与开关之间的空间,整体垂直居中
+    VerticalLayout {
+        x: 56px;
+        y: 0px;
+        width: root.width - 56px - 40px - 10px;
+        height: root.height;
+        alignment: center;
+        spacing: 3px;
+        Label { text: root.rule.name; color: root.rule.enabled ? Theme.tx : Theme.tx3; font-size: 13px; }
+        Label {
+            text: root.rule.direction + " · " + root.rule.protocol + " " + root.rule.ports + root.rule.scope;
+            color: Theme.tx3; font-size: 11px;
         }
-        Toggle { checked: root.rule.enabled; clicked => { root.toggled(root.index); } }
+    }
+    // 右:开关 40×24,贴右侧,垂直居中
+    Toggle {
+        x: root.width - self.width;
+        y: (root.height - self.height) / 2;
+        checked: root.rule.enabled;
+        clicked => { root.toggled(root.index); }
     }
 }
 
@@ -121,6 +144,26 @@ export component PageFirewall inherits VerticalLayout {
     property <int> rule-action: 0;
     property <string> form-error;
     property <string> status;
+    pure function visible-at(k: int) -> bool {
+        return k < root.rule-count && root.firewall-on
+            && (root.filter == 0 || (root.filter == 1 && root.rules[k].direction == "入站") || (root.filter == 2 && root.rules[k].direction == "出站"))
+            && (root.query == "" || root.rules[k].name == root.query || root.rules[k].ports == root.query);
+    }
+    // 当前筛选/搜索条件下第一条可见规则的序号(没有则为 -1),用来决定哪一行顶部不画分隔线。
+    // 规则最多 9 条,按序号从小到大找第一个满足条件的。
+    pure function find-first() -> int {
+        if root.visible-at(0) { return 0; }
+        if root.visible-at(1) { return 1; }
+        if root.visible-at(2) { return 2; }
+        if root.visible-at(3) { return 3; }
+        if root.visible-at(4) { return 4; }
+        if root.visible-at(5) { return 5; }
+        if root.visible-at(6) { return 6; }
+        if root.visible-at(7) { return 7; }
+        if root.visible-at(8) { return 8; }
+        return -1;
+    }
+    property <int> first-visible: root.find-first();
     spacing: 8px;
     alignment: start;
 
@@ -138,15 +181,17 @@ export component PageFirewall inherits VerticalLayout {
 
     HorizontalLayout {
         spacing: 8px;
+        // 这一行三个元素统一 34px 高(与 Segmented3 一致)。
         TextField {
             text <=> root.query;
             placeholder: "搜索规则…";
             horizontal-stretch: 1;
+            height: 34px;
         }
         Segmented3 { t0: "全部"; t1: "入站"; t2: "出站"; current <=> root.filter; }
         LinkButton {
             text: root.form-open ? "收起" : "+ 新建规则";
-            btn-width: 94px;
+            btn-width: 94px; btn-height: 34px;
             clicked => { root.form-open = !root.form-open; root.form-error = ""; }
         }
     }
@@ -207,9 +252,10 @@ export component PageFirewall inherits VerticalLayout {
         for rule[i] in root.rules: RuleRow {
             rule: rule;
             index: i;
-            visible: i < root.rule-count && root.firewall-on
+            shown: i < root.rule-count && root.firewall-on
                 && (root.filter == 0 || (root.filter == 1 && rule.direction == "入站") || (root.filter == 2 && rule.direction == "出站"))
                 && (root.query == "" || rule.name == root.query || rule.ports == root.query);
+            first: root.first-visible == i;
             toggled(index) => {
                 root.rules[index].enabled = !root.rules[index].enabled;
                 root.status = root.rules[index].name + (root.rules[index].enabled ? " 已启用" : " 已停用");

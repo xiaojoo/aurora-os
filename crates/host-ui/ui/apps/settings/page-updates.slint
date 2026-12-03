@@ -5,6 +5,8 @@ import { LinkButton } from "../../components/link-button.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { Segmented3 } from "../../components/segmented3.slint";
 import { ProgressBar } from "../../components/progress-bar.slint";
+import { PageHeader } from "../../components/page-header.slint";
+import { Breadcrumb } from "../../components/breadcrumb.slint";
 import { Theme } from "../../theme/theme.slint";
 
 struct UpdateRecord {
@@ -16,19 +18,25 @@ struct UpdateRecord {
 
 component PageHeader inherits VerticalLayout {
     callback back();
-    spacing: 2px;
-    HorizontalLayout {
-        spacing: 8px;
-        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
-        Label { text: "系统与诊断  /  更新历史"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    spacing: 6px;
+    Breadcrumb {
+        parent-text: "系统与诊断";
+        current-text: "更新历史";
+        back => { root.back(); }
     }
-    Label { text: "更新历史"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
 }
 
 component HistoryRow inherits Rectangle {
     in property <UpdateRecord> record;
+    in property <bool> last: false;
     height: 66px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    // 行底部分隔线:最后一行不画。
+    if !root.last: Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.divider;
+    }
     HorizontalLayout {
         spacing: 12px;
         Rectangle {
@@ -103,7 +111,7 @@ export component PageUpdates inherits VerticalLayout {
     Section {
         title: "更新历史";
         content-padding-top: 2px;
-        for record in root.history: HistoryRow { record: record; }
+        for record[i] in root.history: HistoryRow { record: record; last: i == root.history.length - 1; }
     }
 
     Section {

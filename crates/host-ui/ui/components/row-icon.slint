@@ -1,0 +1,23 @@
+import { Theme } from "../theme/theme.slint";
+
+// 行内图标块:设置行左侧那颗 36×36 的圆角方块(深底 + 彩色线性图标)。
+// 对应截图里每一行标题左边的小图标;没有图标时不会占位。
+export component RowIcon inherits Rectangle {
+    in property <image> icon-source;
+    in property <color> tint: Theme.tx;
+    in property <length> box-size: 36px;
+
+    width: root.box-size;
+    height: root.box-size;
+    border-radius: 9px;
+    background: Theme.tile;
+
+    Image {
+        source: root.icon-source;
+        colorize: root.tint;
+        width: 18px;
+        height: 18px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+}

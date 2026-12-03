@@ -1,6 +1,5 @@
 import { Label } from "../components/label.slint";
 import { WindowFrame } from "../components/window-frame.slint";
-import { SidebarRow } from "../components/sidebar-row.slint";
 import { ProgressBar } from "../components/progress-bar.slint";
 import { Theme } from "../theme/theme.slint";
 
@@ -12,6 +11,41 @@ export struct AppItem {
     state: int,           // 0 未安装 / 1 安装中 / 2 已安装 / 3 有更新 / 4 更新中
     progress: float,
     system: bool,
+}
+
+// 侧栏大图标按钮:44×44,选中时强调色底块,悬停时淡底色。
+// 名称不画在按钮里,悬停状态通过 hover-changed 上报,由窗口根部画自绘气泡。
+component RailButton inherits TouchArea {
+    in property <image> icon-source;
+    in property <string> label;
+    in property <bool> selected: false;
+    // 右上角小红点/数字角标(例如待更新数量);0 不显示
+    in property <int> badge: 0;
+    callback hover-changed(bool);
+    changed has-hover => { root.hover-changed(root.has-hover); }
+    width: 44px;
+    height: 44px;
+    accessible-role: button;
+    accessible-label: root.label;
+    Rectangle {
+        border-radius: 12px;
+        background: root.selected ? Theme.hi : (root.has-hover ? Theme.bg3 : transparent);
+        animate background { duration: 120ms; }
+        Image {
+            source: root.icon-source;
+            colorize: root.selected ? Theme.on-hi : (root.has-hover ? Theme.tx : Theme.tx2);
+            width: 22px; height: 22px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+        if root.badge > 0: Rectangle {
+            x: parent.width - 16px; y: 4px;
+            width: 14px; height: 14px;
+            border-radius: 7px;
+            background: Theme.warn;
+            Label { text: root.badge; color: #1A1203; font-size: 9px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
 }
 
 component AppCard inherits Rectangle {
@@ -88,6 +122,8 @@ export component StoreApp inherits WindowFrame {
     in property <int> update-count: 0;
     in property <bool> show-banner: true;
     in-out property <string> query: "";
+    // 当前被悬停的侧栏按钮序号(-1 = 没有);气泡根据它显示
+    property <int> rail-hover: -1;
 
     callback set-section(int);
     callback set-category(int);
@@ -100,18 +136,19 @@ export component StoreApp inherits WindowFrame {
     win-height: 480px;
 
     HorizontalLayout {
+        // ---- 侧栏:窄竖条,四个大图标(名称在悬停时以自绘气泡显示) ----
         Rectangle {
-            width: 176px;
+            width: 64px;
             background: Theme.bg1;
             Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
             VerticalLayout {
-                padding: 10px; padding-left: 8px; padding-right: 8px;
-                spacing: 2px;
+                padding-top: 12px; padding-bottom: 12px; padding-left: 10px; padding-right: 10px;
+                spacing: 8px;
                 alignment: start;
-                SidebarRow { icon-source: @image-url("../assets/store.svg"); label: "推荐"; selected: root.section == 0; clicked => { root.set-section(0); } }
-                SidebarRow { icon-source: @image-url("../assets/grid.svg"); label: "全部应用"; selected: root.section == 1; clicked => { root.set-section(1); } }
-                SidebarRow { icon-source: @image-url("../assets/drive.svg"); label: "已安装"; selected: root.section == 2; clicked => { root.set-section(2); } }
-                SidebarRow { icon-source: @image-url("../assets/refresh-cw.svg"); label: root.update-count > 0 ? "更新 (" + root.update-count + ")" : "更新"; selected: root.section == 3; clicked => { root.set-section(3); } }
+                RailButton { icon-source: @image-url("../assets/store.svg"); label: "推荐"; selected: root.section == 0; hover-changed(h) => { if h { root.rail-hover = 0; } else if root.rail-hover == 0 { root.rail-hover = -1; } } clicked => { root.set-section(0); } }
+                RailButton { icon-source: @image-url("../assets/grid.svg"); label: "全部应用"; selected: root.section == 1; hover-changed(h) => { if h { root.rail-hover = 1; } else if root.rail-hover == 1 { root.rail-hover = -1; } } clicked => { root.set-section(1); } }
+                RailButton { icon-source: @image-url("../assets/drive.svg"); label: "已安装"; selected: root.section == 2; hover-changed(h) => { if h { root.rail-hover = 2; } else if root.rail-hover == 2 { root.rail-hover = -1; } } clicked => { root.set-section(2); } }
+                RailButton { icon-source: @image-url("../assets/refresh-cw.svg"); label: "更新"; badge: root.update-count; selected: root.section == 3; hover-changed(h) => { if h { root.rail-hover = 3; } else if root.rail-hover == 3 { root.rail-hover = -1; } } clicked => { root.set-section(3); } }
             }
         }
 
@@ -120,12 +157,23 @@ export component StoreApp inherits WindowFrame {
             padding: 16px;
             spacing: 10px;
 
-            HorizontalLayout {
-                spacing: 10px;
+            // 标题行:一个 30px 高的普通容器(竖向布局默认把子元素在横向铺满整列),
+            // 标题贴左、搜索框贴右,都用坐标定位,不再依赖横向布局去"推"——
+            // 没有软件时内容很窄,横向布局的占位撑不开,搜索框就会紧挨着标题。
+            Rectangle {
                 height: 30px;
-                Label { text: root.section-title; color: Theme.tx; font-size: 16px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                Label {
+                    x: 0px;
+                    height: parent.height;
+                    text: root.section-title;
+                    color: Theme.tx; font-size: 16px; font-weight: 600;
+                    vertical-alignment: center;
+                }
                 Rectangle {
+                    x: parent.width - self.width;
+                    y: (parent.height - self.height) / 2;
                     width: 200px;
+                    height: 30px;
                     border-radius: 7px;
                     background: Theme.bg2;
                     border-width: 1px;
@@ -152,9 +200,11 @@ export component StoreApp inherits WindowFrame {
                 alignment: start;
                 for c[i] in ["全部", "系统", "工具", "媒体", "开发"]: chip := TouchArea {
                     width: 52px;
+                    height: 26px;
                     clicked => { root.set-category(i); }
                     Rectangle {
-                        border-radius: 13px;
+                        // 圆角与同窗口里的搜索框、安装/更新按钮一致(7px)
+                        border-radius: 7px;
                         background: root.category == i ? Theme.hi-soft : (chip.has-hover ? Theme.bg3 : transparent);
                         border-width: 1px;
                         border-color: root.category == i ? Theme.hi : Theme.line;
@@ -162,19 +212,26 @@ export component StoreApp inherits WindowFrame {
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                if root.section == 3 && root.update-count > 0: upd := TouchArea {
+                if root.section == 3 && root.update-count > 0: VerticalLayout {
+                    alignment: center;
+                    upd := TouchArea {
                     width: 78px;
+                    height: 26px;
                     clicked => { root.update-all(); }
                     Rectangle {
+                        // 圆角、高度与左边的筛选按钮一致:7px / 26px
                         border-radius: 7px;
                         background: upd.has-hover ? Theme.hi-d : Theme.hi;
                         Label { text: "全部更新"; color: Theme.on-hi; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
                     }
                 }
             }
 
             Flickable {
                 vertical-stretch: 1;
+                // 横向也撑满整列:否则列宽由内容决定,没有软件时内容很窄,上面标题行里的搜索框就收不到右边
+                horizontal-stretch: 1;
                 VerticalLayout {
                     spacing: 10px;
                     alignment: start;
@@ -202,14 +259,70 @@ export component StoreApp inherits WindowFrame {
                         }
                     }
 
+                    // 没有内容时的提示:高度 90px → 36px,下面不再留一大块空白;文字靠左,与上面的标题、筛选按钮左边缘对齐
                     if root.apps.length == 0: Label {
                         text: root.query != "" ? "没有找到与“" + root.query + "”相关的应用" : "这里还没有内容";
                         color: Theme.tx3; font-size: 12.5px;
-                        horizontal-alignment: center;
-                        height: 90px; vertical-alignment: center;
+                        horizontal-alignment: left;
+                        height: 36px; vertical-alignment: center;
                     }
                 }
             }
+        }
+    }
+
+    // ---- 侧栏图标的名称气泡(自绘,不用系统默认的 tooltip) ----
+    // 位置:在被悬停按钮的右侧 8px、与按钮垂直居中。按钮纵向位置是固定的:
+    //   内容区顶(标题栏 38px 之下)+ 栏内顶内边距 12px + 序号 × (按钮高 44px + 间距 8px)。
+    // 显示:有悬停序号时 opacity 渐变到 1,否则渐变回 0 并隐藏(visible 跟着 opacity 走,避免挡住点击)。
+    bubble := Rectangle {
+        property <string> text: root.rail-hover == 0 ? "推荐"
+            : (root.rail-hover == 1 ? "全部应用"
+            : (root.rail-hover == 2 ? "已安装"
+            : (root.rail-hover == 3 ? (root.update-count > 0 ? "更新 (" + root.update-count + ")" : "更新") : "")));
+        x: 64px + 8px;
+        // 按钮纵向位置:栏顶内边距 12px + 序号 × 52px(按钮 44 + 间距 8)。
+        // 注意:气泡的 y 是相对窗口内容区的(内容区已经在标题栏之下),所以这里不再加标题栏高度。
+        // 用条件表达式枚举四种位置,避免整数和长度混合运算(三段控件里用过同样的写法)。
+        y: 12px
+            + (root.rail-hover == 1 ? 52px : (root.rail-hover == 2 ? 104px : (root.rail-hover == 3 ? 156px : 0px)))
+            + (44px - self.height) / 2;
+        width: bubble-label.preferred-width + 24px;
+        height: 28px;
+        z: 90;
+        visible: self.opacity > 0.01;
+        opacity: root.rail-hover >= 0 ? 1.0 : 0.0;
+        animate opacity { duration: 130ms; easing: ease-out; }
+        border-radius: 8px;
+        background: Theme.pop;
+        border-width: 1px;
+        border-color: Theme.line-focus;
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.shadow;
+        // 左边的小三角指向按钮:用路径画(软件渲染器不支持旋转变换,不能用旋转的方块)。
+        // 三角形尖朝左,贴在气泡左边外侧 5px,和气泡同色同描边。
+        Path {
+            x: -5px;
+            y: (parent.height - 10px) / 2;
+            width: 6px; height: 10px;
+            viewbox-width: 6; viewbox-height: 10;
+            fill: Theme.pop;
+            stroke: Theme.line-focus;
+            stroke-width: 1px;
+            MoveTo { x: 6; y: 0; }
+            LineTo { x: 0; y: 5; }
+            LineTo { x: 6; y: 10; }
+            Close { }
+        }
+        bubble-label := Label {
+            x: 12px;
+            width: self.preferred-width;
+            height: parent.height;
+            text: bubble.text;
+            color: Theme.glass-ink;
+            font-size: 12px;
+            vertical-alignment: center;
         }
     }
 }

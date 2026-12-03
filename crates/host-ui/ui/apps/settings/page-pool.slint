@@ -5,6 +5,9 @@ import { LinkButton } from "../../components/link-button.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { ProgressBar } from "../../components/progress-bar.slint";
+import { PageHeader } from "../../components/page-header.slint";
+import { Breadcrumb } from "../../components/breadcrumb.slint";
+import { ConfirmDialog } from "../../components/confirm-dialog.slint";
 import { Theme } from "../../theme/theme.slint";
 
 struct Snapshot {
@@ -17,21 +20,29 @@ struct Snapshot {
 
 component PageHeader inherits VerticalLayout {
     callback back();
-    spacing: 2px;
-    HorizontalLayout {
-        spacing: 8px;
-        LinkButton { text: "‹  返回"; btn-width: 72px; clicked => { root.back(); } }
-        Label { text: "存储与备份  /  存储池与快照"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
+    spacing: 6px;
+    Breadcrumb {
+        parent-text: "存储与备份";
+        current-text: "存储池与快照";
+        back => { root.back(); }
     }
-    Label { text: "存储池与快照"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 28px; vertical-alignment: center; }
 }
 
 component DiskRow inherits Rectangle {
     in property <string> name;
     in property <string> detail;
     in property <int> index;
+    in property <bool> last: false;
     height: 52px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+
+    // 行底部分隔线:最后一行不画。
+    if !root.last: Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width - 0px;
+        height: 1px;
+        background: Theme.divider;
+    }
     HorizontalLayout {
         spacing: 10px;
         Label { text: "▣"; color: Theme.hi; font-size: 19px; vertical-alignment: center; }
@@ -51,8 +62,21 @@ component SnapshotRow inherits Rectangle {
     in property <int> index: 0;
     callback rollback(string);
     callback remove(int);
-    height: 64px;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    in property <bool> last: false;
+    // shown=false 时高度折叠为 0:visible 只隐藏不占位会把卡片撑高。
+    in property <bool> shown: true;
+    height: root.shown ? 64px : 0px;
+    visible: root.shown;
+    clip: true;
+
+    // 行底部分隔线:最后一行不画。
+    if !root.last: Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width - 0px;
+        height: 1px;
+        background: Theme.divider;
+    }
     HorizontalLayout {
         spacing: 10px;
         Rectangle {
@@ -69,12 +93,12 @@ component SnapshotRow inherits Rectangle {
             Label { text: "快照 #" + root.snapshot.number + " · " + root.snapshot.label; color: Theme.tx; font-size: 12.5px; }
             Label { text: root.snapshot.created + " · " + root.snapshot.size; color: Theme.tx3; font-size: 11px; }
         }
-        LinkButton { text: "回滚"; btn-width: 58px; clicked => { root.rollback(root.snapshot.number); } }
-        LinkButton { text: "删除"; btn-width: 58px; clicked => { root.remove(root.index); } }
+        VerticalLayout { alignment: center; LinkButton { text: "回滚"; btn-width: 58px; clicked => { root.rollback(root.snapshot.number); } } }
+        VerticalLayout { alignment: center; LinkButton { text: "删除"; btn-width: 58px; clicked => { root.remove(root.index); } } }
     }
 }
 
-export component PagePool inherits VerticalLayout {
+export component PagePool inherits Rectangle {
     callback back();
     in-out property <[Snapshot]> snapshots: [
         { number: "42", label: "更新前", created: "今天 02:00", size: "3.1 GB", active: true },
@@ -91,8 +115,18 @@ export component PagePool inherits VerticalLayout {
     in-out property <bool> disk-added: false;
     property <string> status;
     property <string> rollback-target;
+    // 待确认的操作:"" = 没有;"rollback" = 回滚;"remove" = 删除。pending-index 是快照在列表里的序号。
+    property <string> pending-action;
+    property <int> pending-index: -1;
+    property <string> pending-number;
+    property <string> pending-label;
     property <float> operation-progress;
     property <int> next-snapshot: 43;
+    // 页面高度由内部布局撑开(页面在滚动区里,高度必须是确定的内容高度)。
+    height: content.preferred-height;
+
+    content := VerticalLayout {
+    width: root.width;
     spacing: 8px;
     alignment: start;
 
@@ -105,7 +139,7 @@ export component PagePool inherits VerticalLayout {
         DiskRow { name: "NVMe 1 · 512 GB"; detail: "健康 · 40°C"; index: 1; }
         if root.disk-added: DiskRow { name: "SATA 2 · 1 TB"; detail: "健康 · 32°C · 已加入镜像池"; index: 2; }
         OptionRow {
-            title: "可用容量"; detail: "镜像后 512 GB · 已用 412 GB";
+            title: "可用容量"; detail: "镜像后 512 GB · 已用 412 GB"; last: true;
             HorizontalLayout {
                 spacing: 6px;
                 MiniSelect { options: ["SATA 2 · 1 TB", "USB 备份盘"]; current <=> root.disk-choice; box-width: 116px; }
@@ -126,40 +160,53 @@ export component PagePool inherits VerticalLayout {
     Section {
         title: "系统快照 · 保留 7 个";
         content-spacing: 6px;
-        HorizontalLayout {
-            spacing: 8px;
-            LinkButton {
-                text: "立即创建快照"; btn-width: 112px;
-                clicked => {
-                    if root.snapshot-count >= 7 {
-                        root.status = "已达 7 个快照上限，请先删除旧快照";
-                    } else {
-                        root.snapshots[root.snapshot-count] = { number: root.next-snapshot, label: "手动", created: "刚刚", size: "3.1 GB", active: true };
-                        root.snapshot-count = root.snapshot-count + 1;
-                        root.status = "快照 #" + (root.next-snapshot - 1) + " 已创建";
-                        root.next-snapshot = root.next-snapshot + 1;
+        // 创建快照这一行:与快照行同样的行结构,底部有分隔线,按钮和计数文字垂直居中。
+        Rectangle {
+            height: 54px;
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    LinkButton {
+                        text: "立即创建快照"; btn-width: 112px;
+                        clicked => {
+                            if root.snapshot-count >= 7 {
+                                root.status = "已达 7 个快照上限，请先删除旧快照";
+                            } else {
+                                root.snapshots[root.snapshot-count] = { number: root.next-snapshot, label: "手动", created: "刚刚", size: "3.1 GB", active: true };
+                                root.snapshot-count = root.snapshot-count + 1;
+                                root.status = "快照 #" + (root.next-snapshot - 1) + " 已创建";
+                                root.next-snapshot = root.next-snapshot + 1;
+                            }
+                        }
                     }
                 }
+                Label { text: root.snapshot-count + " / 7"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
             }
-            Label { text: root.snapshot-count + " / 7"; color: Theme.tx3; font-size: 11.5px; vertical-alignment: center; }
         }
         for snapshot[i] in root.snapshots: SnapshotRow {
             snapshot: snapshot;
             index: i;
-            visible: i < root.snapshot-count && snapshot.active;
+            shown: i < root.snapshot-count && snapshot.active;
+            last: i == root.snapshot-count - 1;
+            // 回滚和删除都先弹确认框,点确认才真正执行(见页面底部的 ConfirmDialog)。
             rollback(number) => {
-                root.rollback-target = number;
-                root.operation-progress = 0;
-                root.status = "正在校验快照 #" + number + "…";
-                rollback-timer.running = true;
+                root.pending-action = "rollback";
+                root.pending-index = i;
+                root.pending-number = number;
+                root.pending-label = root.snapshots[i].label;
             }
             remove(index) => {
-                root.status = "快照 #" + root.snapshots[index].number + " 已删除";
-                root.snapshot-count = root.snapshot-count - 1;
-                if index != root.snapshot-count {
-                    root.snapshots[index] = root.snapshots[root.snapshot-count];
-                }
-                root.snapshots[root.snapshot-count].active = false;
+                root.pending-action = "remove";
+                root.pending-index = index;
+                root.pending-number = root.snapshots[index].number;
+                root.pending-label = root.snapshots[index].label;
             }
         }
         if root.rollback-target != "": VerticalLayout {
@@ -176,6 +223,45 @@ export component PagePool inherits VerticalLayout {
             title: "更新前自动创建快照"; detail: "失败时可一键回滚"; last: true;
             Toggle { checked <=> root.auto-snapshot; }
         }
+    }
+
+    }
+
+    function do-rollback() {
+        root.rollback-target = root.pending-number;
+        root.operation-progress = 0;
+        root.status = "正在校验快照 #" + root.pending-number + "…";
+        rollback-timer.running = true;
+        root.pending-action = "";
+    }
+
+    function do-remove() {
+        root.snapshot-count = root.snapshot-count - 1;
+        if root.pending-index != root.snapshot-count {
+            root.snapshots[root.pending-index] = root.snapshots[root.snapshot-count];
+        }
+        root.snapshots[root.snapshot-count].active = false;
+        root.pending-action = "";
+    }
+
+    // 确认弹层:盖住整个页面。回滚会重启系统,删除不可恢复,所以都需要二次确认。
+    ConfirmDialog {
+        open: root.pending-action != "";
+        overlay-width: root.width;
+        overlay-height: root.height;
+        danger: root.pending-action == "remove";
+        title: root.pending-action == "rollback"
+            ? "回滚到「快照 #" + root.pending-number + " · " + root.pending-label + "」?"
+            : "删除「快照 #" + root.pending-number + " · " + root.pending-label + "」?";
+        message: root.pending-action == "rollback"
+            ? "系统将重启并恢复到该快照时的状态。当前未保存的更改会丢失,更改前会自动创建新的快照。"
+            : "删除后无法再回滚到这个快照。";
+        confirm-text: root.pending-action == "rollback" ? "回滚并重启" : "删除";
+        confirmed => {
+            if root.pending-action == "rollback" { root.do-rollback(); }
+            else if root.pending-action == "remove" { root.do-remove(); }
+        }
+        cancelled => { root.pending-action = ""; }
     }
 
     rollback-timer := Timer {

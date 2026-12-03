@@ -1,75 +1,85 @@
 import { Label } from "../../components/label.slint";
-import { Card } from "../../components/card.slint";
-import { Avatar } from "../../components/avatar.slint";
-import { SettingsTile } from "../../components/settings-tile.slint";
+import { Section } from "../../components/section.slint";
+import { OptionRow } from "../../components/option-row.slint";
+import { Toggle } from "../../components/toggle.slint";
+import { LinkButton } from "../../components/link-button.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
-component StatusChip inherits Rectangle {
-    in property <string> text;
-    in property <image> icon-source;
-    height: 26px;
-    min-width: 110px;
-    border-radius: 13px;
-    background: Theme.bg3;
-    HorizontalLayout {
-        padding-left: 10px; padding-right: 10px; spacing: 6px;
-        Image { source: root.icon-source; colorize: Theme.hi; width: 12px; height: 12px; vertical-alignment: center; }
-        Label { text: root.text; color: Theme.tx2; font-size: 11.5px; vertical-alignment: center; }
-    }
-}
-
+// 总览页:页面头(强调色图标块 + 标题/副标题) + 两张分组卡片。
+// 对应截图:存储管理(文件历史 / 备份位置 / 系统恢复 / 恢复)与同步与索引(工作文件夹 / 搜索索引)。
 export component PageOverview inherits VerticalLayout {
     callback goto(string);
-    spacing: 12px;
+
+    in-out property <bool> file-history: true;
+    property <string> last-backup: "外接硬盘 · 上次 今天 09:12";
+    property <string> indexed-items: "已索引 48,210 个项目";
+
+    spacing: 14px;
     alignment: start;
 
-    Card {
-        height: 82px;
-        border-radius: 12px;
-        HorizontalLayout {
-            padding: 16px; padding-left: 18px; padding-right: 18px;
-            spacing: 14px;
-            Avatar { letter: "X"; diameter: 46px; font-size: 19px; }
-            VerticalLayout {
-                alignment: center;
-                spacing: 2px;
-                Label { text: "xiao"; color: Theme.tx; font-size: 15px; font-weight: 600; }
-                Label { text: "aurora@desktop · 管理员"; color: Theme.tx3; font-size: 12px; }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                StatusChip { icon-source: @image-url("../../assets/shield.svg"); text: "防火墙已开启"; }
-                StatusChip { icon-source: @image-url("../../assets/activity.svg"); text: "系统已是最新"; }
-                StatusChip { icon-source: @image-url("../../assets/drive.svg"); text: "磁盘 80% 已用"; }
-            }
+    PageHeader {
+        icon-source: @image-url("../../assets/grid.svg");
+        title: "总览";
+        subtitle: "系统概览与状态";
+    }
+
+    Section {
+        title: "存储管理";
+
+        OptionRow {
+            title: "文件历史记录";
+            detail: "每小时备份文档";
+            icon-source: @image-url("../../assets/rotate-ccw.svg");
+            has-icon: true;
+            icon-tint: #C9A6F2;
+            Toggle { checked <=> root.file-history; }
+        }
+        OptionRow {
+            title: "备份位置";
+            detail: root.last-backup;
+            icon-source: @image-url("../../assets/drive.svg");
+            has-icon: true;
+            icon-tint: #F2A6C0;
+            LinkButton { text: "立即备份"; btn-width: 88px; clicked => { root.last-backup = "外接硬盘 · 上次 刚刚"; } }
+        }
+        OptionRow {
+            title: "系统恢复";
+            detail: "保留 7 个,可回滚";
+            icon-source: @image-url("../../assets/rotate.svg");
+            has-icon: true;
+            icon-tint: #7FB3F2;
+            LinkButton { text: "管理恢复"; btn-width: 88px; stub: true; }
+        }
+        OptionRow {
+            title: "恢复";
+            icon-source: @image-url("../../assets/refresh-cw.svg");
+            has-icon: true;
+            icon-tint: #A6C8F2;
+            last: true;
+            LinkButton { text: "重置系统…"; btn-width: 92px; stub: true; }
         }
     }
 
-    Label { text: "快捷设置"; color: Theme.tx; font-size: 13px; font-weight: 600; }
+    Section {
+        title: "同步与索引";
 
-    HorizontalLayout { spacing: 10px;
-        SettingsTile { icon-source: @image-url("../../assets/monitor.svg"); title: "显示与外观"; detail: "主题、字体、颜色、任务栏"; clicked => { root.goto("display"); } }
-        SettingsTile { icon-source: @image-url("../../assets/volume.svg"); title: "声音"; detail: "输出、输入、系统提示音"; clicked => { root.goto("sound"); } }
-    }
-    HorizontalLayout { spacing: 10px;
-        SettingsTile { icon-source: @image-url("../../assets/settings.svg"); title: "输入与设备"; detail: "键盘、鼠标、打印机、设备管理"; clicked => { root.goto("input"); } }
-        SettingsTile { icon-source: @image-url("../../assets/wifi.svg"); title: "网络与防火墙"; detail: "Wi-Fi、VPN、防火墙、远程桌面"; clicked => { root.goto("network"); } }
-    }
-    HorizontalLayout { spacing: 10px;
-        SettingsTile { icon-source: @image-url("../../assets/battery.svg"); title: "电源"; detail: "电源模式、睡眠、电池"; clicked => { root.goto("power"); } }
-        SettingsTile { icon-source: @image-url("../../assets/drive.svg"); title: "存储与备份"; detail: "磁盘、备份、文件历史、恢复"; clicked => { root.goto("storage"); } }
-    }
-    HorizontalLayout { spacing: 10px;
-        SettingsTile { icon-source: @image-url("../../assets/document.svg"); title: "应用与默认项"; detail: "已安装应用、默认应用"; clicked => { root.goto("apps"); } }
-        SettingsTile { icon-source: @image-url("../../assets/shield.svg"); title: "账户与安全"; detail: "用户、凭据、磁盘加密"; clicked => { root.goto("account"); } }
-    }
-    HorizontalLayout { spacing: 10px;
-        SettingsTile { icon-source: @image-url("../../assets/clock.svg"); title: "时间与区域"; detail: "日期、时区、语言、同步"; clicked => { root.goto("time"); } }
-        SettingsTile { icon-source: @image-url("../../assets/user.svg"); title: "辅助功能"; detail: "显示、听觉、交互"; clicked => { root.goto("access"); } }
-    }
-    HorizontalLayout { spacing: 10px;
-        SettingsTile { icon-source: @image-url("../../assets/settings.svg"); title: "系统与诊断"; detail: "关于本机、更新、诊断"; clicked => { root.goto("system"); } }
+        OptionRow {
+            title: "工作文件夹";
+            detail: "公共文件夹同步";
+            icon-source: @image-url("../../assets/folder.svg");
+            has-icon: true;
+            icon-tint: #C9A6F2;
+            LinkButton { text: "设置"; btn-width: 76px; stub: true; }
+        }
+        OptionRow {
+            title: "搜索索引";
+            detail: root.indexed-items;
+            icon-source: @image-url("../../assets/search.svg");
+            has-icon: true;
+            icon-tint: #6FD3C7;
+            last: true;
+            LinkButton { text: "重建"; btn-width: 76px; stub: true; }
+        }
     }
 }

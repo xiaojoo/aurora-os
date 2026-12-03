@@ -1,15 +1,16 @@
 import { Label } from "label.slint";
 import { Theme } from "../theme/theme.slint";
 
+// 侧栏顶部的搜索框:无描边、深色底、左侧放大镜,对应截图「搜索设置…」。
 export component SearchBox inherits Rectangle {
     in property <string> placeholder: "搜索";
-    in property <color> field-bg: Theme.bg2;
-    in property <color> field-border: Theme.line;
+    in property <color> field-bg: Theme.bg3;
+    in property <color> field-border: transparent;
     in property <color> text-color: Theme.tx;
     in-out property <string> text;
 
-    height: 30px;
-    border-radius: 7px;
+    height: 34px;
+    border-radius: 9px;
     background: root.field-bg;
     border-width: 1px;
     border-color: field.has-focus ? Theme.hi : root.field-border;
@@ -17,13 +18,13 @@ export component SearchBox inherits Rectangle {
     Image {
         source: @image-url("../assets/search.svg");
         colorize: Theme.tx3;
-        width: 12px; height: 12px;
-        x: 10px;
-        y: floor((parent.height - self.height) / 2px) * 1px;
+        width: 13px; height: 13px;
+        x: 11px;
+        y: (parent.height - self.height) / 2;
     }
     field := TextInput {
-        x: 30px;
-        width: parent.width - 40px;
+        x: 32px;
+        width: parent.width - 42px;
         height: parent.height;
         text <=> root.text;
         color: root.text-color;
@@ -33,12 +34,11 @@ export component SearchBox inherits Rectangle {
     }
     if root.text == "": Label {
         text: root.placeholder;
-        x: 30px;
-        width: parent.width - 40px;
+        x: 32px;
+        width: parent.width - 42px;
         height: parent.height;
         color: Theme.tx3;
         font-size: 12px;
         vertical-alignment: center;
-        // 占位文字不拦截输入
     }
 }

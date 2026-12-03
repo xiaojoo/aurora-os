@@ -1,11 +1,19 @@
 import { Label } from "label.slint";
 import { Theme } from "../theme/theme.slint";
 
+// Dock 按钮(Windows 任务栏风格):
+//   - 平时只有图标,没有底色(包括"启动台";primary 属性保留但不再影响外观);
+//   - 鼠标悬停:淡淡的底色;
+//   - 窗口已打开(active):一直显示淡底色,底边上方有一条红色短横线;
+//   - 悬停时上方弹出预览卡片(图标 + 应用名 + 预览区),预览区目前是占位,不是真实窗口截图。
 export component DockButton inherits TouchArea {
     in property <image> icon-source;
     in property <string> label;
     in property <bool> active: false;
+    // 这个应用的窗口当前是否拿着焦点:有焦点 → 红色较长的指示线;没焦点(只是开着)→ 灰色较短的指示线
+    in property <bool> focused: false;
     in property <bool> primary: false;
+    // 后端仍会传入放大系数和偏移,界面里不再使用(放大、推开特效已去掉),保留属性是为了不改调用处
     in property <float> scale-factor: 1.0;
     in property <length> offset-x: 0px;
     callback hover(length);
@@ -23,59 +31,112 @@ export component DockButton inherits TouchArea {
     }
     changed has-hover => { if !root.has-hover { root.leave(); } }
 
-    Rectangle {
-        x: 3px + root.offset-x;
-        width: 46px * root.scale-factor;
-        height: 46px * root.scale-factor;
+    // 底块:46×46。平时没有任何底色和边框(包括"启动台"),只显示图标;
+    // 只有两种情况显示淡底色:鼠标悬停,或这个应用的窗口正拿着焦点(当前活动窗口)。
+    // 开着但没焦点的窗口:没有底色,只有下面那条灰色短线。
+    tile := Rectangle {
+        x: 3px;
+        y: 3px;
+        width: 46px;
+        height: 46px;
         border-radius: 10px;
-        background: root.primary
-            ? @linear-gradient(160deg, #6BF2DA, #12A894)
-            : @linear-gradient(160deg, #FFFFFF5C, #FFFFFF1F);
-        border-width: 1px;
-        border-color: root.primary ? #B9FFF44D : #FFFFFF4D;
-        y: 3px - (root.scale-factor - 1.0) * 10.4px;
-
-        Rectangle {
-            x: 1px; y: 1px;
-            width: parent.width - 2px;
-            height: 17px;
-            border-radius: 8px;
-            background: @linear-gradient(180deg, #FFFFFF59, #FFFFFF00);
-        }
+        background: (root.has-hover || (root.active && root.focused)) ? #FFFFFF2B : #FFFFFF00;
+        animate background { duration: 120ms; }
 
         Image {
             source: root.icon-source;
             colorize: Theme.glass-ink;
-            width: 24px * root.scale-factor; height: 24px * root.scale-factor;
+            width: 24px; height: 24px;
             x: (parent.width - 24px) / 2;
             y: (parent.height - 24px) / 2;
         }
     }
 
-    // 运行指示点:贴在方块下方 2px 处,悬停时随方块一起上移 2px
+    // 运行指示线:压在底块底边内侧、水平居中于底块。
+    //   有焦点:红色,宽 14px;没焦点(窗口开着但不是当前窗口):灰色,宽 8px(更短)。
+    // 位置以底块 tile 为参照:x = 底块中心 − 线宽/2;y = 底块底边 − 线高 − 2px(留 2px 不贴边框)。
     if root.active: Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: root.has-hover ? 46px : 48px;
-        width: 6px; height: 3px;
+        x: tile.x + (tile.width - self.width) / 2;
+        y: tile.y + tile.height - self.height - 2px;
+        width: root.focused ? 14px : 8px;
+        height: 3px;
         border-radius: 1.5px;
-        background: Theme.hi;
-        animate y { easing: spring(0.2); }
+        background: root.focused ? #E5484D : #FFFFFF8C;
+        animate width { duration: 120ms; }
     }
 
-    if root.has-hover: Rectangle {
+    // 悬停预览卡片(Windows 任务栏预览的样子):标题行(小图标 + 应用名) + 预览区。
+    // 只有窗口已打开(active)才显示;没打开的程序只显示下面那个气泡文字,没有预览。
+    // 卡片在图标上方,水平居中于按钮;预览区先用该应用图标放大淡化做占位(真实窗口截图见说明)。
+    if root.has-hover && root.active: Rectangle {
         x: (parent.width - self.width) / 2;
-        y: -34px - (root.scale-factor - 1.0) * 20px;
-        width: max(60px, tip.preferred-width + 20px);
-        height: 24px;
-        border-radius: 6px;
-        background: Theme.bg2;
+        y: -(self.height + 10px);
+        width: 200px;
+        height: 132px;
+        border-radius: 8px;
+        background: Theme.pop;
         border-width: 1px;
         border-color: Theme.line-focus;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.shadow;
 
-        tip := Label {
+        // 标题行:小图标 + 应用名
+        Image {
+            source: root.icon-source;
+            colorize: Theme.glass-ink;
+            width: 14px; height: 14px;
+            x: 10px; y: 9px;
+        }
+        Label {
+            x: 30px; y: 6px;
+            width: parent.width - 40px;
+            height: 20px;
             text: root.label;
-            color: Theme.tx;
-            font-size: 11px;
+            color: Theme.glass-ink;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // 预览区:圆角深色块,里面是放大淡化的应用图标(占位,不是真实窗口截图)
+        Rectangle {
+            x: 8px; y: 30px;
+            width: parent.width - 16px;
+            height: parent.height - 38px;
+            border-radius: 6px;
+            background: #0000004D;
+            clip: true;
+            Image {
+                source: root.icon-source;
+                colorize: #FFFFFF2E;
+                width: 56px; height: 56px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+    }
+
+    // 气泡文字(没打开的程序):只有名称,小圆角气泡,在图标上方居中。
+    if root.has-hover && !root.active: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: -(self.height + 8px);
+        width: max(48px, tip.preferred-width + 20px);
+        height: 24px;
+        border-radius: 6px;
+        background: Theme.pop;
+        border-width: 1px;
+        border-color: Theme.line-focus;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.shadow;
+        tip := Label {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text: root.label;
+            color: Theme.glass-ink;
+            font-size: 11.5px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }

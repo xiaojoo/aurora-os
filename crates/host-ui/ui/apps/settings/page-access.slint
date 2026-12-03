@@ -5,6 +5,7 @@ import { Toggle } from "../../components/toggle.slint";
 import { MiniSelect } from "../../components/mini-select.slint";
 import { Segmented3 } from "../../components/segmented3.slint";
 import { AccentSlider } from "../../components/accent-slider.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
 // 辅助功能:视觉 / 听觉 / 交互。减少透明度与减少动画在 SettingsApp 里与全局外观绑定。
@@ -26,8 +27,7 @@ export component PageAccess inherits VerticalLayout {
     spacing: 8px;
     alignment: start;
 
-    Label { text: "辅助功能"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
-
+    PageHeader { icon-source: @image-url("../../assets/user.svg"); title: "辅助功能"; subtitle: "无障碍与辅助功能"; }
     Section {
         title: "视觉";
         OptionRow { title: "减少透明度"; detail: "使用不透明的窗口与面板背景"; Toggle { checked <=> root.reduce-transparency; } }

@@ -7,6 +7,7 @@ import { AccentSlider } from "../../components/accent-slider.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { WallpaperSwatch } from "../../components/wallpaper-swatch.slint";
 import { WallpaperPreview } from "../../components/wallpaper-preview.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
 component Swatch inherits TouchArea {
@@ -77,8 +78,7 @@ export component PageDisplay inherits VerticalLayout {
     spacing: 8px;
     alignment: start;
 
-    Label { text: "显示与外观"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
-
+    PageHeader { icon-source: @image-url("../../assets/monitor.svg"); title: "显示与外观"; subtitle: "屏幕与外观设置"; }
     // ---- 桌面壁纸 ----
     Section {
         title: "桌面壁纸";
@@ -162,9 +162,9 @@ export component PageDisplay inherits VerticalLayout {
             title: "强调色"; detail: "用于选中、焦点与进度";
             HorizontalLayout {
                 spacing: 10px;
-                Swatch { swatch: #2DD4BF; on: root.accent == 0; clicked => { root.accent = 0; } }
+                Swatch { swatch: #3D5AFE; on: root.accent == 0; clicked => { root.accent = 0; } }
                 Swatch { swatch: #60A5FA; on: root.accent == 1; clicked => { root.accent = 1; } }
-                Swatch { swatch: #F59E0B; on: root.accent == 2; clicked => { root.accent = 2; } }
+                Swatch { swatch: #F5A524; on: root.accent == 2; clicked => { root.accent = 2; } }
                 Swatch { swatch: #A78BFA; on: root.accent == 3; clicked => { root.accent = 3; } }
             }
         }

@@ -3,6 +3,7 @@ import { Section } from "../../components/section.slint";
 import { OptionRow } from "../../components/option-row.slint";
 import { Toggle } from "../../components/toggle.slint";
 import { LinkButton } from "../../components/link-button.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
 // 分段堆叠条:应用 42% / 文档 22% / 系统 11% / 其他 5% / 剩余可用
@@ -46,8 +47,7 @@ export component PageStorage inherits VerticalLayout {
     spacing: 8px;
     alignment: start;
 
-    Label { text: "存储与备份"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
-
+    PageHeader { icon-source: @image-url("../../assets/drive.svg"); title: "存储与备份"; subtitle: "存储与数据管理"; }
     Section {
         title: "磁盘使用";
         content-spacing: 10px;

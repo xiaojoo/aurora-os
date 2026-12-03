@@ -5,6 +5,7 @@ import { Toggle } from "../../components/toggle.slint";
 import { Avatar } from "../../components/avatar.slint";
 import { LinkButton } from "../../components/link-button.slint";
 import { Segmented3 } from "../../components/segmented3.slint";
+import { PageHeader } from "../../components/page-header.slint";
 import { Theme } from "../../theme/theme.slint";
 
 component OkText inherits Label {
@@ -26,24 +27,38 @@ export component PageAccount inherits VerticalLayout {
     spacing: 8px;
     alignment: start;
 
-    Label { text: "账户与安全"; color: Theme.tx; font-size: 17px; font-weight: 600; height: 30px; }
-
+    PageHeader { icon-source: @image-url("../../assets/shield.svg"); title: "账户与安全"; subtitle: "账户与隐私设置"; }
     Section {
         title: "我的账户";
         Rectangle {
             height: 60px;
+            // 行底部分隔线,和下面的"登录选项"等行一致
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.divider;
+            }
             HorizontalLayout {
                 spacing: 14px;
-                Avatar { letter: "X"; diameter: 44px; font-size: 18px; }
                 VerticalLayout {
+                    alignment: center;
+                    Avatar { letter: "X"; diameter: 44px; font-size: 18px; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
                     alignment: center;
                     spacing: 2px;
                     Label { text: "xiao"; color: Theme.tx; font-size: 15px; font-weight: 600; }
                     Label { text: "管理员 · 本地账户"; color: Theme.tx3; font-size: 12px; }
                 }
+                // "管理用户"按钮与头像、名称同一行,靠右,垂直居中
+                VerticalLayout {
+                    alignment: center;
+                    LinkButton { text: "管理用户"; btn-width: 82px; clicked => { root.goto-users(); } }
+                }
             }
         }
-        OptionRow { title: "用户"; detail: "本地账户与角色"; LinkButton { text: "管理用户"; btn-width: 82px; clicked => { root.goto-users(); } } }
         OptionRow { title: "登录选项"; Segmented3 { t0: "密码"; t1: "PIN"; t2: "指纹"; current <=> root.login-option; } }
         OptionRow {
             title: "修改密码"; detail: root.password-detail; last: true;

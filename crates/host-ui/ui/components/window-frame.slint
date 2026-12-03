@@ -4,86 +4,84 @@ import { DragArea } from "drag-area.slint";
 import { Theme } from "../theme/theme.slint";
 
 component WinButton inherits TouchArea {
-    // kind: 0 最小化 / 1 最大化 / 2 还原 / 3 关闭
+    // kind: 0 最小化 / 1 最大化 / 2 还原 / 3 关闭。图标和尺寸按设计稿 .wc 的规格:
+    // 按钮 34×26、圆角 6px;图标 24×24 视框、显示 14×14、线宽 1.75、圆角端点。
     in property <int> kind: 0;
-    in property <color> hover-color: #FFFFFF14;
+    in property <color> hover-color: Theme.bg3;
     in property <string> a11y-label: "";
-    width: 42px;
+    width: 34px;
     height: Theme.titlebar-h;
     accessible-role: button;
     accessible-label: root.a11y-label;
 
-    // 三个符号共用一套规格:10×10 视框、1.2px 线宽、圆角端点,颜色随悬停变亮,
-    // 避免之前用字体字符("—" "□" "×")造成的粗细与大小不一致。
+    // 悬停:关闭是白色,其余是主文字色;平时是次级文字色
     property <color> ink: root.kind == 3 && root.has-hover ? #FFFFFF : (root.has-hover ? Theme.tx : Theme.tx2);
 
+    // 按钮本体 34×26 在 38px 高的标题栏里垂直居中,上下各 6px 间隙
     Rectangle {
-        width: 100%; height: 100%;
+        y: (parent.height - 26px) / 2;
+        height: 26px;
+        border-radius: 6px;
         background: root.has-hover ? root.hover-color : transparent;
 
-        // 最小化:一条横线
+        // 最小化:一条横线 M5 12 h14
         if root.kind == 0: Path {
-            x: (parent.width - 10px) / 2;
-            y: (parent.height - 10px) / 2;
-            width: 10px; height: 10px;
-            viewbox-width: 10; viewbox-height: 10;
+            x: (parent.width - 14px) / 2;
+            y: (parent.height - 14px) / 2;
+            width: 14px; height: 14px;
+            viewbox-width: 24; viewbox-height: 24;
             stroke: root.ink;
-            stroke-width: 1.2px;
+            stroke-width: 1.75px;
             stroke-line-cap: round;
-            MoveTo { x: 1; y: 5; }
-            LineTo { x: 9; y: 5; }
+            MoveTo { x: 5; y: 12; }
+            LineTo { x: 19; y: 12; }
         }
 
-        // 最大化:单个方框
-        if root.kind == 1: Path {
-            x: (parent.width - 10px) / 2;
-            y: (parent.height - 10px) / 2;
-            width: 10px; height: 10px;
-            viewbox-width: 10; viewbox-height: 10;
-            stroke: root.ink;
-            stroke-width: 1.2px;
-            stroke-line-join: round;
-            MoveTo { x: 1.5; y: 1.5; }
-            LineTo { x: 8.5; y: 1.5; }
-            LineTo { x: 8.5; y: 8.5; }
-            LineTo { x: 1.5; y: 8.5; }
-            Close { }
+        // 最大化:圆角方框(设计稿 rect 5,5 14×14 rx2:图标显示 14px 时方框约 8px,线宽约 1px)
+        if root.kind == 1: Rectangle {
+            x: (parent.width - 9px) / 2;
+            y: (parent.height - 9px) / 2;
+            width: 9px; height: 9px;
+            border-radius: 1.5px;
+            border-width: 1.2px;
+            border-color: root.ink;
         }
 
-        // 还原:前后两个错开的方框
+        // 还原:前后两个错开的圆角方框
         if root.kind == 2: Path {
-            x: (parent.width - 10px) / 2;
-            y: (parent.height - 10px) / 2;
-            width: 10px; height: 10px;
-            viewbox-width: 10; viewbox-height: 10;
+            x: (parent.width - 14px) / 2;
+            y: (parent.height - 14px) / 2;
+            width: 14px; height: 14px;
+            viewbox-width: 24; viewbox-height: 24;
             stroke: root.ink;
-            stroke-width: 1.2px;
+            stroke-width: 1.75px;
+            stroke-line-cap: round;
             stroke-line-join: round;
-            MoveTo { x: 1.5; y: 3.5; }
-            LineTo { x: 6.5; y: 3.5; }
-            LineTo { x: 6.5; y: 8.5; }
-            LineTo { x: 1.5; y: 8.5; }
+            MoveTo { x: 5; y: 9; }
+            LineTo { x: 15; y: 9; }
+            LineTo { x: 15; y: 19; }
+            LineTo { x: 5; y: 19; }
             Close { }
-            MoveTo { x: 3.5; y: 3.5; }
-            LineTo { x: 3.5; y: 1.5; }
-            LineTo { x: 8.5; y: 1.5; }
-            LineTo { x: 8.5; y: 6.5; }
-            LineTo { x: 6.5; y: 6.5; }
+            MoveTo { x: 9; y: 9; }
+            LineTo { x: 9; y: 5; }
+            LineTo { x: 19; y: 5; }
+            LineTo { x: 19; y: 15; }
+            LineTo { x: 15; y: 15; }
         }
 
-        // 关闭:两条交叉线
+        // 关闭:两条交叉线 M6 6 l12 12 M18 6 6 18
         if root.kind == 3: Path {
-            x: (parent.width - 10px) / 2;
-            y: (parent.height - 10px) / 2;
-            width: 10px; height: 10px;
-            viewbox-width: 10; viewbox-height: 10;
+            x: (parent.width - 14px) / 2;
+            y: (parent.height - 14px) / 2;
+            width: 14px; height: 14px;
+            viewbox-width: 24; viewbox-height: 24;
             stroke: root.ink;
-            stroke-width: 1.2px;
+            stroke-width: 1.75px;
             stroke-line-cap: round;
-            MoveTo { x: 1.5; y: 1.5; }
-            LineTo { x: 8.5; y: 8.5; }
-            MoveTo { x: 8.5; y: 1.5; }
-            LineTo { x: 1.5; y: 8.5; }
+            MoveTo { x: 6; y: 6; }
+            LineTo { x: 18; y: 18; }
+            MoveTo { x: 18; y: 6; }
+            LineTo { x: 6; y: 18; }
         }
     }
 }
@@ -102,6 +100,11 @@ export component WindowFrame inherits Rectangle {
     in-out property <bool> maximized: false;
     in-out property <bool> fullscreen: false;
     in property <bool> alt-held: false;
+    // 为 true 时:窗口自己负责标题栏内容(标题文字不画),标题栏背景透明,
+    // 红黄绿三点和拖拽区域仍然保留。用于侧栏通顶的窗口(如文件管理器)。
+    in property <bool> custom-titlebar: false;
+    // 标题栏拖拽区右侧让出的宽度:让出的区域里的控件(如文件窗口的搜索框)才能收到点击。默认 0,拖拽区铺满标题栏。
+    in property <length> drag-reserve-right: 0px;
     in property <length> screen-width: 1280px;
     in property <length> screen-height: 800px;
 
@@ -143,20 +146,21 @@ export component WindowFrame inherits Rectangle {
         height: 100%;
         clicked => { root.focus-requested(); }
 
-        VerticalLayout {
-            spacing: 0px;
-
         Rectangle {
+            // 标题栏与内容同底色:去掉底部分割线后,任何色差都会看起来像一条线。
+            // 绝对定位在窗口顶部;自定义标题栏时它浮在内容区上面(z 更高),三点和拖拽区照常可点。
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            z: 10;
             height: Theme.titlebar-h;
-            background: Theme.bg1;
-
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                background: Theme.line;
-            }
+            background: root.custom-titlebar ? transparent : Theme.bg2;
 
             drag := DragArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width - root.drag-reserve-right;
+                height: parent.height;
                 started => {
                     if root.snap-zone != "" {
                         root.win-x = root.x;
@@ -191,7 +195,7 @@ export component WindowFrame inherits Rectangle {
                 }
             }
 
-            Label {
+            if !root.custom-titlebar: Label {
                 text: root.title;
                 color: Theme.tx;
                 font-size: 12.5px;
@@ -234,27 +238,31 @@ export component WindowFrame inherits Rectangle {
             }
 
             if Theme.window-button-style == 1: Rectangle {
-                x: root.width - 126px;
+                // 三个 34px 按钮 + 两处 2px 间距 = 106px,右边缘离窗口右边 6px
+                x: root.width - 106px - 6px;
                 y: 0px;
-                width: 126px;
+                width: 106px;
                 height: Theme.titlebar-h;
                 HorizontalLayout {
                     alignment: end;
+                    spacing: 2px;
                     WinButton { kind: 0; a11y-label: "最小化"; clicked => { root.minimize(); } }
                     WinButton {
                         kind: (root.maximized || root.fullscreen) ? 2 : 1;
                         a11y-label: (root.maximized || root.fullscreen) ? "还原" : "最大化";
                         clicked => { root.snap-zone = ""; root.maximized = !root.maximized; }
                     }
-                    WinButton { kind: 3; a11y-label: "关闭"; hover-color: #E5484D; clicked => { root.close(); } }
+                    WinButton { kind: 3; a11y-label: "关闭"; hover-color: #D93A3A; clicked => { root.close(); } }
                 }
             }
         }
 
         Rectangle {
-            vertical-stretch: 1;
+            x: 0px;
+            y: root.custom-titlebar ? 0px : Theme.titlebar-h;
+            width: parent.width;
+            height: root.custom-titlebar ? parent.height : parent.height - Theme.titlebar-h;
             @children
-        }
         }
     }
 }

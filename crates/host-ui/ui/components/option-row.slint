@@ -1,26 +1,40 @@
 import { Label } from "label.slint";
+import { RowIcon } from "row-icon.slint";
 import { Theme } from "../theme/theme.slint";
 
-// 设置项一行:左侧标题 + 说明,右侧放控件(@children),底部分隔线。
+// 设置项一行:图标 + 标题/说明 + 右侧控件(@children)。
+// 行与行之间画一条 1px 横向分隔线(带图标的行从图标右侧起画),last 的那行不画。
 export component OptionRow inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     in property <bool> last: false;
+    in property <image> icon-source;
+    in property <bool> has-icon: false;
+    in property <color> icon-tint: Theme.tx2;
+    in property <bool> dense: false;
 
-    height: root.detail == "" ? 46px : 56px;
+    height: root.detail == "" ? (root.dense ? 48px : 52px) : 60px;
 
     if !root.last: Rectangle {
         y: parent.height - 1px;
+        width: parent.width;
         height: 1px;
-        background: Theme.line;
+        background: Theme.divider;
     }
 
     HorizontalLayout {
-        spacing: 16px;
+        spacing: 12px;
+
+        if root.has-icon: RowIcon {
+            icon-source: root.icon-source;
+            tint: root.icon-tint;
+            y: (parent.height - self.height) / 2;
+        }
+
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
-            spacing: 2px;
+            spacing: 3px;
             Label { text: root.title; color: Theme.tx; font-size: 13px; }
             if root.detail != "": Label { text: root.detail; color: Theme.tx3; font-size: 11.5px; }
         }

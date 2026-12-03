@@ -1,6 +1,7 @@
 import { Label } from "../components/label.slint";
 import { WindowFrame } from "../components/window-frame.slint";
 import { Theme } from "../theme/theme.slint";
+import { MenuItem, MenuSep } from "../shell/context-menu.slint";
 
 export struct EditorTab {
     name: string,
@@ -145,6 +146,8 @@ export component EditorApp inherits WindowFrame {
     in property <string> line-numbers: "1";
     in property <int> char-count: 0;
     in property <string> language: "纯文本";
+    // 窗口标题:当前文档名(有未保存修改时由后端加上"— 已编辑")
+    in property <string> doc-title: "文本编辑";
     in property <string> save-status: "已保存";
     in property <bool> dirty: false;
     in property <int> match-count: 0;
@@ -156,6 +159,15 @@ export component EditorApp inherits WindowFrame {
     in property <styled-text> highlighted;
     in-out property <bool> find-open: false;
     in-out property <string> find-text: "";
+    // 自绘光标:正文 TextInput 的文字是透明的(让下面带语法高亮的 StyledText 显示出来),
+    // 它自己的光标颜色跟着文字走,所以也是透明的——这里自己画一条竖线。
+    property <length> caret-x: 0px;
+    property <length> caret-y: 0px;
+    property <bool> caret-on: true;
+    // 右键菜单
+    property <bool> ctx-open: false;
+    property <length> ctx-x: 0px;
+    property <length> ctx-y: 0px;
 
     callback text-edited(string);
     callback select-tab(int);
@@ -169,7 +181,7 @@ export component EditorApp inherits WindowFrame {
     callback find-next();
     callback find-prev();
 
-    title: "文本编辑";
+    title: root.doc-title;
     win-width: 640px;
     win-height: 420px;
 
@@ -188,6 +200,14 @@ export component EditorApp inherits WindowFrame {
             if event.modifiers.control && (event.text == "f" || event.text == "F") { root.find-open = true; return accept; }
             if event.modifiers.control && (event.text == "n" || event.text == "N") { root.new-doc(); return accept; }
             if event.text == Key.Escape && root.find-open { root.find-open = false; return accept; }
+            if event.text == Key.Escape && root.ctx-open { root.ctx-open = false; return accept; }
+            // 键盘备用入口:Shift+F10 在光标处弹出右键菜单(防止鼠标右键被 TextInput 自己吃掉时没有入口)
+            if event.modifiers.shift && event.text == Key.F10 {
+                root.ctx-x = 18px + root.caret-x + 40px;
+                root.ctx-y = 36px * 2 + root.caret-y + 24px;
+                root.ctx-open = true;
+                return accept;
+            }
             return reject;
         }
 
@@ -215,7 +235,7 @@ export component EditorApp inherits WindowFrame {
                         HorizontalLayout {
                             padding-left: 7px; padding-right: 3px;
                             spacing: 4px;
-                            Image { source: @image-url("../assets/search.svg"); colorize: Theme.tx3; width: 12px; height: 12px; vertical-alignment: center; }
+                            VerticalLayout { alignment: center; Image { source: @image-url("../assets/search.svg"); colorize: Theme.tx3; width: 12px; height: 12px; } }
                             find-field := TextInput {
                                 horizontal-stretch: 1;
                                 height: parent.height;
@@ -242,63 +262,80 @@ export component EditorApp inherits WindowFrame {
                 }
             }
 
-            // 标签行(工具栏之下):底部一条分隔线与正文区隔开
+            // 标签行(工具栏之下):底部一条分隔线与正文区隔开。
+            // 标签多到放不下时可以横向滚动(鼠标滚轮),底部显示一条细滚动条;放得下时不显示。
             Rectangle {
                 height: 36px;
                 background: Theme.bg1;
-                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
-                HorizontalLayout {
-                    padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px;
-                    spacing: 2px;
-                    for t[i] in root.tabs: DocTab {
-                        name: t.name; dirty: t.dirty; active: t.active;
-                        min-width: 90px; max-width: 160px;
-                        select => { root.select-tab(i); }
-                        close => { root.close-tab(i); }
+                clip: true;
+
+                // 滚轮横向滚动:放在最底层,不挡住上层标签的点击;内容放得下时不处理(reject)。
+                TouchArea {
+                    width: 100%; height: 100%;
+                    scroll-event(event) => {
+                        if tab-flick.content-width <= tab-flick.width { return reject; }
+                        tab-flick.content-x = Math.clamp(
+                            tab-flick.content-x + event.delta-y + event.delta-x,
+                            -(tab-flick.content-width - tab-flick.width), 0px);
+                        return accept;
                     }
-                    newdoc := TouchArea {
-                        width: 26px;
-                        accessible-role: button;
-                        accessible-label: "新建";
-                        clicked => { root.new-doc(); }
-                        Label { text: "+"; color: newdoc.has-hover ? Theme.tx : Theme.tx3; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+
+                tab-flick := Flickable {
+                    x: 0px; y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    interactive: false;
+                    // 内容宽度 = 标签行布局的自然宽度(含左右内边距);不够宽时取窗口宽度
+                    content-width: max(tab-row.preferred-width, self.width);
+
+                    tab-row := HorizontalLayout {
+                        padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 7px;
+                        spacing: 2px;
+                        for t[i] in root.tabs: DocTab {
+                            name: t.name; dirty: t.dirty; active: t.active;
+                            width: 120px;
+                            select => { root.select-tab(i); }
+                            close => { root.close-tab(i); }
+                        }
+                        newdoc := TouchArea {
+                            width: 26px;
+                            accessible-role: button;
+                            accessible-label: "新建";
+                            clicked => { root.new-doc(); }
+                            Label { text: "+"; color: newdoc.has-hover ? Theme.tx : Theme.tx3; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
                     }
-                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                // 底部分隔线:紧贴标签行最底部
+                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.line; }
+
+                // 细滚动条:3px 高,在分隔线上方;只在内容超出窗口宽度时显示。
+                // 拇指宽度 = 轨道宽 × (可见宽 / 内容宽),位置按滚动比例算。
+                if tab-flick.content-width > tab-flick.width: Rectangle {
+                    y: parent.height - 5px;
+                    x: 8px + (parent.width - 16px - self.width) * (-tab-flick.content-x / max(tab-flick.content-width - tab-flick.width, 1px));
+                    width: max(24px, (parent.width - 16px) * (tab-flick.width / tab-flick.content-width));
+                    height: 3px;
+                    border-radius: 1.5px;
+                    background: #FFFFFF38;
                 }
             }
 
-            // 正文区:行号与正文放在同一个 Flickable,滚动同步。
-            // 行号是"一整段文本",与正文使用同一字体/字号,行距由同一套排版决定,
-            // 不再逐行手工定位(之前 22px 手工行距与正文实际行高不一致,行数越多错位越大)。
+            // 正文区:和 macOS 文本编辑一样没有行号列,正文左右各留 18px。
             Rectangle {
                 vertical-stretch: 1;
                 background: #0A1020;
                 clip: true;
 
                 Flickable {
-                    // 内容高度取"行号文本"与"正文文本"中较高者,再留出上下 12px
-                    content-height: Math.max(self.height, nums.preferred-height + 24px);
+                    // 内容高度 = 行数 × 单行高度 + 上下各 12px。单行高度按 12.5px 等宽字体取 19px(行高约 1.5 倍)。
+                    // 不用 TextInput 的 preferred-height:项目里没有这样用过,不确定可用。
+                    content-height: Math.max(self.height, 19px * root.line-count + 24px);
 
-                    // 行号列背景 + 右侧竖线,高度跟随内容,不会超出正文区
-                    Rectangle {
-                        x: 0px; y: 0px;
-                        width: 44px;
-                        height: Math.max(parent.height, nums.preferred-height + 24px);
-                        background: #0A1020;
-                        Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
-                    }
-                    nums := Text {
-                        x: 0px;
-                        y: 12px;
-                        width: 36px;
-                        text: root.line-numbers;
-                        color: Theme.tx3;
-                        font-family: Theme.mono;
-                        font-size: 12.5px;
-                        horizontal-alignment: right;
-                    }
                     StyledText {
-                        x: 56px;
+                        x: 18px;
                         y: 12px;
                         width: 10000px;
                         text: root.highlighted;
@@ -306,10 +343,26 @@ export component EditorApp inherits WindowFrame {
                         default-font-family: Theme.mono;
                         default-font-size: 12.5px;
                     }
+                    // 点正文任何位置都让输入控件聚焦;右键弹出菜单。声明在最底层,不挡住上面的文字和输入。
+                    TouchArea {
+                        x: 0px; y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: text;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { body.focus(); root.ctx-open = false; }
+                            if e.kind == PointerEventKind.up && e.button == PointerEventButton.right {
+                                body.focus();
+                                root.ctx-x = self.absolute-position.x + self.mouse-x - root.absolute-position.x;
+                                root.ctx-y = self.absolute-position.y + self.mouse-y - root.absolute-position.y;
+                                root.ctx-open = true;
+                            }
+                        }
+                    }
                     body := TextInput {
-                        x: 56px;
+                        x: 18px;
                         y: 12px;
-                        width: parent.width - 68px;
+                        width: parent.width - 30px;
                         color: transparent;
                         font-family: Theme.mono;
                         font-size: 12.5px;
@@ -317,27 +370,86 @@ export component EditorApp inherits WindowFrame {
                         wrap: no-wrap;
                         selection-background-color: #2DD4BF55;
                         edited => { root.text-edited(self.text); }
-                        cursor-position-changed(_) => { root.cursor(body.cursor-position-byte-offset); }
+                        cursor-position-changed(p) => {
+                            root.caret-x = p.x;
+                            root.caret-y = p.y;
+                            root.caret-on = true;
+                            root.cursor(body.cursor-position-byte-offset);
+                        }
+                    }
+                    // 自绘光标:一条 2px 的竖线,聚焦且处于"亮"的相位时显示
+                    if body.has-focus && root.caret-on: Rectangle {
+                        x: body.x + root.caret-x;
+                        y: body.y + root.caret-y;
+                        width: 2px;
+                        height: 17px;
+                        background: #DCE6F5;
+                    }
+                    // 光标闪烁:每 530ms 翻转一次;失焦时保持"亮",下次聚焦立即可见
+                    caret-timer := Timer {
+                        interval: 530ms;
+                        running: body.has-focus;
+                        triggered => { root.caret-on = !root.caret-on; }
                     }
                 }
             }
 
-            // 状态栏:语言 / 编码 / 换行 / 光标位置 / 保存状态。
+            // 状态栏(VS Code 风格):左边保存状态,右边依次是 行列 / 缩进 / 编码 / 换行 / 语言。
             Rectangle {
-                height: 26px;
+                height: 24px;
                 background: Theme.bg1;
                 Rectangle { height: 1px; background: Theme.line; }
                 HorizontalLayout {
                     padding-left: 12px; padding-right: 12px; padding-top: 1px;
-                    spacing: 14px;
-                    Label { text: root.language; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
-                    Label { text: "UTF-8"; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
-                    Label { text: "LF"; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
-                    Label { text: "行 " + root.cursor-line + ",列 " + root.cursor-column; color: Theme.tx3; font-size: 11px; vertical-alignment: center; }
-                    Rectangle { horizontal-stretch: 1; }
+                    spacing: 16px;
                     Label { text: root.save-status; color: root.dirty ? Theme.warn : Theme.tx3; font-size: 11px; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Label { text: "Ln " + root.cursor-line + ", Col " + root.cursor-column; color: Theme.tx2; font-size: 11px; vertical-alignment: center; }
+                    Label { text: "Spaces: 4"; color: Theme.tx2; font-size: 11px; vertical-alignment: center; }
+                    Label { text: "UTF-8"; color: Theme.tx2; font-size: 11px; vertical-alignment: center; }
+                    Label { text: "LF"; color: Theme.tx2; font-size: 11px; vertical-alignment: center; }
+                    Label { text: "{ } " + root.language; color: Theme.tx2; font-size: 11px; vertical-alignment: center; }
                 }
             }
+        }
+    }
+
+    // ---- 右键菜单:撤销 / 重做 / 剪切 / 复制 / 粘贴 / 全选 ----
+    // 点击菜单以外的位置先关闭:遮罩声明在菜单之前,菜单自身在上方,不会被遮罩吃掉点击。
+    if root.ctx-open: TouchArea {
+        x: 0px; y: 0px;
+        width: root.width; height: root.height;
+        z: 80;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { root.ctx-open = false; }
+        }
+    }
+    if root.ctx-open: Rectangle {
+        z: 81;
+        // 靠右/靠下放不下就翻转到鼠标另一侧
+        x: root.ctx-x + 168px + 6px > root.width ? Math.max(6px, root.ctx-x - 168px) : root.ctx-x;
+        y: root.ctx-y + 206px + 6px > root.height ? Math.max(6px, root.ctx-y - 206px) : root.ctx-y;
+        width: 168px;
+        height: 206px;
+        border-radius: 10px;
+        background: Theme.pop;
+        border-width: 1px;
+        border-color: Theme.line-focus;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-color: Theme.shadow;
+        VerticalLayout {
+            padding-top: 6px;
+            padding-bottom: 6px;
+            alignment: start;
+            MenuItem { text: "撤销"; disabled: !root.can-undo; clicked => { root.ctx-open = false; root.undo(); } }
+            MenuItem { text: "重做"; disabled: !root.can-redo; clicked => { root.ctx-open = false; root.redo(); } }
+            MenuSep { }
+            MenuItem { text: "剪切"; disabled: !body.has-selection; clicked => { root.ctx-open = false; body.cut(); } }
+            MenuItem { text: "复制"; disabled: !body.has-selection; clicked => { root.ctx-open = false; body.copy(); } }
+            MenuItem { text: "粘贴"; clicked => { root.ctx-open = false; body.paste(); } }
+            MenuSep { }
+            MenuItem { text: "全选"; clicked => { root.ctx-open = false; body.select-all(); } }
         }
     }
 }

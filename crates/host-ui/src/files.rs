@@ -13,6 +13,17 @@ pub struct EntryData {
     pub kind: i32,
     pub size: String,
     pub date: String,
+    /// Linux 风格的权限串,如 `drwxr-xr-x`、`-rw-r--r--`。
+    pub perm: String,
+}
+
+/// 文件的默认权限串:二进制可执行,其余普通文件 rw-r--r--。
+fn default_perm(kind: i32) -> &'static str {
+    if kind == KIND_BIN {
+        "-rwxr-xr-x"
+    } else {
+        "-rw-r--r--"
+    }
 }
 
 impl EntryData {
@@ -22,6 +33,7 @@ impl EntryData {
             kind: KIND_DIR,
             size: "—".to_string(),
             date: date.to_string(),
+            perm: "drwxr-xr-x".to_string(),
         }
     }
 
@@ -31,6 +43,7 @@ impl EntryData {
             kind,
             size: size.to_string(),
             date: date.to_string(),
+            perm: default_perm(kind).to_string(),
         }
     }
 }
@@ -638,6 +651,11 @@ impl FileModel {
                 "0 KB".to_string()
             },
             date: "今天".to_string(),
+            perm: if kind == KIND_DIR {
+                "drwxr-xr-x".to_string()
+            } else {
+                default_perm(kind).to_string()
+            },
         });
         self.clear_selection();
         true

@@ -12,6 +12,10 @@ export component ScrollArea inherits Rectangle {
     in property <length> content-padding-right: root.content-padding;
     in property <length> content-padding-top: root.content-padding;
     in property <length> content-padding-bottom: root.content-padding;
+    // 是否画右侧滚动条滑块:设置侧栏这类窄栏按截图不显示,滚轮仍然可用。
+    in property <bool> show-scrollbar: true;
+    // 内容比视口矮时是否上下居中(顶部与底部留白相等);内容更高时按 start 排布照常滚动。
+    in property <bool> center-content: false;
 
     clip: true;
 
@@ -44,16 +48,23 @@ export component ScrollArea inherits Rectangle {
         interactive: false;
 
         VerticalLayout {
+            // 内容固定从顶部(y = 0)开始排,绝不因为内容高度与视口高度的关系而被推到中间。
+            // 只有 center-content 为 true 时才把自身拉到视口高度并居中;
+            // preferred-height 由子元素自下而上算出,不依赖自身 height,因此不会形成绑定环。
+            x: 0px;
+            y: 0px;
+            width: flick.width;
+            height: root.center-content ? max(flick.height, self.preferred-height) : self.preferred-height;
             padding-left: root.content-padding-left;
             padding-right: root.content-padding-right;
             padding-top: root.content-padding-top;
             padding-bottom: root.content-padding-bottom;
-            alignment: start;
+            alignment: root.center-content ? center : start;
             @children
         }
     }
 
-    if root.scrollable: Rectangle {
+    if root.scrollable && root.show-scrollbar: Rectangle {
         x: root.width - 7px;
         y: 4px + root.scroll-ratio * (root.track-h - root.thumb-h);
         width: 4px;
