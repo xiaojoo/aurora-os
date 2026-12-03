@@ -64,6 +64,10 @@ pub const SYS_PROCESS_WAIT: u64 = 17;
 pub const SYS_PROCESS_KILL: u64 = 18;
 /// 83（ADR-270）：收走已终止的进程（僵尸），还槽/额度/子 AS/fd 表；返回退出码。
 pub const SYS_PROC_REAP: u64 = 83;
+/// 84（ADR-275）：放行一条由 15 号创建、仍以 start token 停住的线程。
+pub const SYS_THREAD_START: u64 = 84;
+/// 84 号可用。值取 32_768：主线 `F_PIPE` 占用了 16_384。
+pub const F_THREAD_START: u64 = 32_768;
 /// 85（ADR-279）：`pipe2(flags, int[2]*)`。
 pub const SYS_PIPE2: u64 = 85;
 /// 86（ADR-279）：`dup2(oldfd, newfd)`。
@@ -967,6 +971,11 @@ pub fn thread_create(proc_h: Handle, entry: u64, stack_top: u64, arg: u64) -> Re
     } else {
         Ok(ret as u64)
     }
+}
+/// ADR-275：放行一条 15 号建出、仍停住的线程；首参由 `arg` 指定。
+pub fn thread_start(thread: Handle, arg: u64) -> Result<(), RTError> {
+    let ret = unsafe { syscall_abi(SYS_THREAD_START, thread, arg, 0, 0) };
+    ret_zero(ret)
 }
 
 

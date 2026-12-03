@@ -37,6 +37,9 @@ pub(crate) static EXECPROBE_ELF: &[u8] = include_bytes!("../../fixtures/execprob
 /// 只在 `handles` 档嵌入：38/40 号要凭据表，没有那条路它只能读到 `Err`。
 #[cfg(feature = "handles")]
 pub(crate) static SDKDEMO_ELF: &[u8] = include_bytes!("../../fixtures/sdkdemo.elf");
+/// S2（ADR-263）：用户态同步探针，由 11/15/16/84 号产品路径启动。
+#[cfg(feature = "handles")]
+pub(crate) static SYNCPROBE_ELF: &[u8] = include_bytes!("../../fixtures/syncprobe.elf");
 
 /// M4-2 第二段：把**真 ELF** 装进用户窗口并跑起来。
 ///

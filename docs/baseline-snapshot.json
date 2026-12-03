@@ -19,7 +19,7 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-03T07:32:32.004312+00:00",
+  "generated_at": "2026-12-03T07:54:12.518617+00:00",
   "host_tests": {
     "by_crate": {
       "host-aurorafs": 144,
@@ -46,12 +46,12 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "c5950a7c90822d916deb26b3047eb00c317726ad",
+  "source_commit": "6eb5840e5b3deef969e9e315447fa20a9fa37a0f",
   "toolchain": {
     "cargo": "1.99.1"
   },
   "workspace": {
     "external_packages": 16,
-    "workspace_members": 19
+    "workspace_members": 20
   }
 }

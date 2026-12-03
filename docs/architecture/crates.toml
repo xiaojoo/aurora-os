@@ -61,7 +61,10 @@ crate.aurora-user-execprobe = "aurora-user-execprobe"
 # 它是 `run /SDKDEMO.ELF` 的被测物，也是"怎么写一个 Aurora 应用"的活文档。
 crate.aurora-user-sdkdemo = "aurora-user-sdkdemo"
 
-# ADR-263 的 syncprobe 随“WIP 功能后移植”推迟（依赖 84 号 thread_start）。
+# S2（ADR-263/275）：用户态同步验收探针，首个 Mutex/Event 产品调用者。
+crate.aurora-user-syncprobe = "aurora-user-syncprobe"
+
+license.pending.aurora-user-syncprobe = "同上：S2 用户态同步验收探针（ADR-263），许可证随内核一起定"
 
 # S2（ADR-276）：PATH 独立 ELF 与完整 argv 的产品被测物。
 crate.aurora-user-echoargs = "aurora-user-echoargs"

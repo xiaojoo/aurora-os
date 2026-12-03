@@ -1978,7 +1978,17 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
 /// 建一条用户线程。`arg` 写进首帧的 `rdi`（`TrapFrame` 的第 10 格），
 /// 也就是子线程第一条用户指令看到的第一个参数（ADR-075 决策 5）。
 /// **既有调用点全部传 0** ⇒ 行为逐字不变（`t_elf_load_run` 那一族本来就不看 rdi）。
-pub fn spawn_user(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: OwnedSet) -> Result<usize, mm::MmError> {
+pub fn spawn_user(entry_rip: u64, user_stack_top: u64, arg: u64, res: OwnedSet) -> Result<usize, mm::MmError> {
+    spawn_user_inner(entry_rip, user_stack_top, arg, res, false)
+}
+
+/// 同 [`spawn_user`]，但发布时即处于 start-token 停住态（ADR-275）。
+/// `thread_create` 先补完 AS/Proc 所有权再由 16/84 号显式放行；Runnable 发布会留下 SMP 抢跑窗口。
+pub fn spawn_user_parked(entry_rip: u64, user_stack_top: u64, arg: u64, res: OwnedSet) -> Result<usize, mm::MmError> {
+    spawn_user_inner(entry_rip, user_stack_top, arg, res, true)
+}
+
+fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: OwnedSet, parked: bool) -> Result<usize, mm::MmError> {
     let cpu = crate::arch::x86_64::cpu::self_slot();
     let win = mm::alloc_va_range(USER_STACK_VA_PAGES).ok_or(mm::MmError::OutOfMemory)?;
     let map_lo = win.0 + mm::PAGE as u64;
@@ -2010,9 +2020,21 @@ pub fn spawn_user(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: OwnedS
         // SAFETY: f 落在刚映射的内核栈内，长度 23*8 字节已按上面算过不越界
         unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) };
     }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let gidx = gidx(cpu, slot);
+    // queue 15 是 start-token 的合成队列号（见 sched/user.rs 的 start_token）：
+    // 不注册任何等待队列项，只借用 `Blocked` 状态机让 picker/terminate/收尾都按既有判据走。
+    let state = if parked {
+        TaskState::Blocked(crate::sync::WaitToken {
+            queue: 15,
+            seq: ((gidx as u64) << 32) | u64::from(id),
+        })
+    } else {
+        TaskState::Runnable
+    };
     s.entries[slot] = None; // 用户任务没有内核入口函数
     s.tasks[slot] = Task {
-        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        id,
         frame: f as u64,
         kstack_lo: map_lo,
         kstack_hi,
@@ -2020,7 +2042,7 @@ pub fn spawn_user(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: OwnedS
         stack_lo: 0,
         stack_hi: 0,
         guarded: true,
-        state: TaskState::Runnable,
+        state,
         user: true,
         resident: false, // 用户任务永远不进常驻名单：收尾判据对它本来就点名（ADR-050）
         never_ran: false, // 用户任务走 `user` 那条分支强制开窗，不靠这个标记
@@ -2034,7 +2056,7 @@ pub fn spawn_user(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: OwnedS
         left_tsc: 0,
         owned: res,
     };
-    Ok(gidx(cpu, slot))
+    Ok(gidx)
 }
 
 /// 所有任务入口的统一跳板。
@@ -2740,7 +2762,7 @@ pub fn set_proc_id(i: usize, pid: u16) -> bool {
         return false;
     }
     let mut s = my_rq();
-    if !matches!(s.tasks[slot_of(i)].state, TaskState::Runnable | TaskState::Running) {
+    if !matches!(s.tasks[slot_of(i)].state, TaskState::Runnable | TaskState::Running | TaskState::Blocked(_)) {
         return false;
     }
     s.tasks[slot_of(i)].proc_id = pid;
@@ -2803,7 +2825,7 @@ pub(crate) fn set_aspace_root(i: usize, slot: u16, pml4: u64) -> bool {
         return false;
     }
     let mut s = my_rq();
-    if !matches!(s.tasks[slot_of(i)].state, TaskState::Runnable | TaskState::Running) {
+    if !matches!(s.tasks[slot_of(i)].state, TaskState::Runnable | TaskState::Running | TaskState::Blocked(_)) {
         return false;
     }
     s.tasks[slot_of(i)].as_slot = slot;

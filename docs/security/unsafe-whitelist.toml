@@ -82,6 +82,11 @@ reason = "S5 Pipe ABI 探针：需要 RIP 相对读取自家缓冲/消息、注�
 scope_actual = "src/main.rs：MSG/A/B 的 lea 与定长切片；handle_of_role；sigaction_addr；global_asm 的 SIGPIPE handler 只写自家 PIPE_SEEN 并执行 68 号 int 0x80"
 expires = "若增加线程、共享页或新的用户页访问，必须重新裁决并登记"
 
+[crate.aurora-user-syncprobe]
+reason = "S2（ADR-263/275）ring3 同步探针：unsafe 仅用于取本模块 STATE/worker/SLOTS 的 RIP 相对地址、调用 runtime 的 syscall/StartupInfo/角色读取入口，以及写自家 .slots 结果；不碰内核对象"
+scope = "src/main.rs：state/worker_addr 两处 lea · find_role 四处调用 · SLOTS 的九格 volatile 写 · panic 不额外引入指针访问"
+expires = "S2 收口后若 unsafe 面扩大，回这条账重登记"
+
 [crate.aurora-user-echoargs]
 reason = "S2（ADR-276）独立参数探针：unsafe 仅用于读取内核校验过的 StartupInfo 控制台角色与 argv 区；不碰内核对象"
 scope = "src/main.rs：find_console 与 args_at 两次调用"
@@ -198,14 +203,14 @@ U2 = 10
 # 2026-12-01 ADR-308：+ktests/boot/acpi U6 1（t_acpi_fadt_offsets 按字面常量 109/112
 # 对真表再读一遍：一次有界的 volatile 现场读取，读回的值只进判据、不解引用）。
 # 对账：782+1=783、U6 43+1=44。
-total = 786
+total = 794
 # 2026-12-01 ADR-310：+ktests/boot/acpi U6 1（t_acpi_mcfg_segments 对真 MCFG 按字面常量 54/55 再读一遍）。
 # 对账：783+1=784、U6 44+1=45。
-U1 = 125
+U1 = 127
 U2 = 185
 U3 = 13
 U4 = 237
-U5 = 181
+U5 = 187
 U6 = 45
 
 [modules."arch/hooks"]
@@ -413,6 +418,10 @@ U1 = 1
 
 [modules."time/timer"]
 U4 = 14
+[modules."user/syncprobe"]
+U1 = 2
+U5 = 5
+
 [modules."user/echoargs"]
 U5 = 2
 
@@ -435,7 +444,7 @@ U5 = 6
 [modules."user/runtime"]
 # ADR-270：proc_reap（83 号）的 syscall 调用块 +1。
 U1 = 7
-U5 = 73
+U5 = 74
 # ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。
 # ADR-270：proc_reap（83 号）的 syscall 调用块 +1。
 # ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。

@@ -88,6 +88,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-user-syncprobe"
+version = "0.0.0"
+dependencies = [
+ "aurora-user-runtime",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

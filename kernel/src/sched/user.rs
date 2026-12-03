@@ -256,6 +256,13 @@ pub const SYS_PROC_REAP: u64 = 83;
 /// 84（ADR-275）：放行一条由 15 号创建、当前仍以 start token 停住的线程。
 /// `rdi` = Thread 句柄（要 `WRITE`）、`rsi` = 首参 → 成功 0；陈旧/已放行/已终止回 `E_BAD_HANDLE`。
 /// 与 16 号不同：不转移句柄、不回填 StartupInfo、不搬迁 AS 映射，只设置首参并 wake。
+pub const SYS_THREAD_START: u64 = 84;
+/// 84 号可用。**值取 32_768**：16_384 在合并后的主线已被 `F_PIPE` 占用（ADR-279），
+/// ADR-275 原文写的 16_384 只在它自己那条线上成立；本片按“PIPE 不动、THREAD_START 让位”重编号。
+pub const F_THREAD_START: u64 = 32_768;
+/// 84（ADR-275）：放行一条由 15 号创建、当前仍以 start token 停住的线程。
+/// `rdi` = Thread 句柄（要 `WRITE`）、`rsi` = 首参 → 成功 0；陈旧/已放行/已终止回 `E_BAD_HANDLE`。
+/// 与 16 号不同：不转移句柄、不回填 StartupInfo、不搬迁 AS 映射，只设置首参并 wake。
 /// 85（ADR-279）：`pipe2(flags, int[2]*)`。
 pub const SYS_PIPE2: u64 = 85;
 /// 86（ADR-279）：`dup2(oldfd, newfd)`。
@@ -373,7 +380,7 @@ pub fn abi_word() -> u64 {
     }
     #[cfg(feature = "handles")]
     {
-        f |= F_HANDLES | F_VMO | F_PROC | F_WAIT | F_CONSOLE | F_PROCINFO;
+        f |= F_HANDLES | F_VMO | F_PROC | F_WAIT | F_CONSOLE | F_PROCINFO | F_THREAD_START;
     }
     #[cfg(feature = "fs-open")]
     {
@@ -1492,7 +1499,7 @@ fn sys_thread_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if crate::proc::proc_attach_thread(pid).is_err() {
         return E_EXHAUSTED;
     }
-    let g = match crate::sched::spawn_user(entry, sp, frame.r10, crate::sched::OwnedSet::new()) {
+    let g = match crate::sched::spawn_user_parked(entry, sp, frame.r10, crate::sched::OwnedSet::new()) {
         Ok(v) => v,
         Err(_) => {
             let _ = crate::proc::proc_detach_thread(pid);
@@ -1519,11 +1526,8 @@ fn sys_thread_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     // 所以 stdio 走**惰性**：进程第一次真的要用 fd 0/1/2 时，由 `fd_lookup` 触发。
     // 见 `ensure_stdio`。
     let _ = (pid, pgen);
-    if !crate::sched::block_task(g, start_token(g, id)) {
-        let _ = crate::sched::terminate_task(g);
-        return E_EXHAUSTED;
-    }
-    // 要带 WRITE：16 号"放它跑"是对这条线程的写操作，只有 READ/TRANSFER 的名字不该能启动它
+    // 线程在 spawn 时已经是 start-token 停住态（spawn_user_parked），16/84 号负责放行。
+    // 要带 WRITE：16/84 号“放它跑”是对这条线程的写操作，只有 READ/TRANSFER 的名字不该能启动它
     let rights = crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE
         | crate::handle::RIGHT_DUP | crate::handle::RIGHT_TRANSFER;
     #[cfg(feature = "fault-thread-grant-fail")]
@@ -1545,6 +1549,29 @@ fn sys_thread_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 }
 
 
+
+#[cfg(feature = "handles")]
+#[inline(never)]
+fn sys_thread_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let (obj, _) = match crate::handle::resolve(crate::handle::Handle(frame.rdi), owner, crate::handle::RIGHT_WRITE) {
+        Ok(v) => v,
+        Err(e) => return handle_err(e),
+    };
+    let (gidx, tid) = match obj {
+        crate::handle::ObjRef::Thread { gidx, id } => (gidx, id),
+        _ => return E_DENIED,
+    };
+    if !crate::sched::thread_live(gidx, tid) {
+        return E_BAD_HANDLE;
+    }
+    if !crate::sched::set_thread_arg(gidx, frame.rsi)
+        || !crate::sched::wake_task(gidx, start_token(gidx, tid))
+    {
+        return E_BAD_HANDLE;
+    }
+    0
+}
 
 #[cfg(feature = "handles")]
 fn si_put32(vid: crate::vmo::VmoId, off: usize, v: u32) -> bool {
@@ -5588,6 +5615,8 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         // ---- 83：proc_reap（ADR-270）。handles 档才有进程表；其它档回 E_NOSYS（ADR-176：号在、功能不在）。
         #[cfg(feature = "handles")]
         SYS_PROC_REAP => sys_proc_reap(frame),
+        #[cfg(feature = "handles")]
+        SYS_THREAD_START => sys_thread_start(frame),
         #[cfg(not(feature = "handles"))]
         SYS_PROC_REAP => nosys(),
         #[cfg(feature = "pipe")]

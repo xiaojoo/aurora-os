@@ -426,6 +426,7 @@ public_api = [
   "sched::set_thread_arg",
   "sched::runs_of",
   "sched::spawn_user",
+  "sched::spawn_user_parked",
   "sched::terminate_task",
   "sched::task_proc_id",
   "sched::thread_live",
@@ -1372,16 +1373,16 @@ known_scc = [
   "capability->network" = 6
   "capability->storage" = 44
   "capability->sync" = 4
-  "sched->arch" = 480
+  "sched->arch" = 483
   "sched->boot" = 1
-  "sched->capability" = 183
+  "sched->capability" = 185
   "sched->diagnostics" = 11
   "sched->driver" = 38
   "sched->pci" = 3
-  "sched->memory" = 222
+  "sched->memory" = 224
   "sched->network" = 151
   "sched->storage" = 119
-  "sched->sync" = 30
+  "sched->sync" = 31
   "sched->time" = 28
   "storage->arch" = 36
   "storage->driver" = 62

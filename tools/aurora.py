@@ -307,6 +307,12 @@ ECHOARGS_PKG = "aurora-user-echoargs"
 ECHOARGS_ELF = ROOT / "target" / TARGET / "debug" / "echoargs"
 ECHOARGS_FIXTURE = ROOT / "kernel" / "fixtures" / "echoargs.elf"
 ECHOARGS_RUSTFLAGS = "-C link-arg=-Tuser/echoargs/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+
+# S2（ADR-263/275）：用户态同步验收探针。
+SYNCPROBE_PKG = "aurora-user-syncprobe"
+SYNCPROBE_ELF = ROOT / "target" / TARGET / "debug" / "syncprobe"
+SYNCPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "syncprobe.elf"
+SYNCPROBE_RUSTFLAGS = "-C link-arg=-Tuser/syncprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
 # D4（ADR-154）：应用 SDK 样板。构建纪律与 execprobe 逐条相同，只换包名与链接脚本。
 SDKDEMO_PKG = "aurora-user-sdkdemo"
 SDKDEMO_ELF = ROOT / "target" / TARGET / "debug" / "sdkdemo"
@@ -431,6 +437,25 @@ def do_build_echoargs() -> Path:
           f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
     return ECHOARGS_FIXTURE
 
+def do_build_syncprobe() -> Path:
+    """S2（ADR-263/275）：构建用户态同步探针并落成夹具。"""
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", SYNCPROBE_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": SYNCPROBE_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("syncprobe 构建失败：" + (r.stdout + r.stderr)[-3000:])
+    data = SYNCPROBE_ELF.read_bytes()
+    SYNCPROBE_FIXTURE.parent.mkdir(exist_ok=True)
+    changed = not SYNCPROBE_FIXTURE.exists() or SYNCPROBE_FIXTURE.read_bytes() != data
+    if changed:
+        SYNCPROBE_FIXTURE.write_bytes(data)
+    import hashlib
+    print(f"同步探针: {SYNCPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
+    return SYNCPROBE_FIXTURE
+
 def do_build_shell() -> Path:
     """S5c：构建串口 shell 并落成夹具。与 do_build_probe 逐条同形（含"只在字节真变了才覆写"）。"""
     r = subprocess.run(
@@ -502,6 +527,7 @@ def do_build(features: list[str]) -> Path:
     do_build_fileprobe()
     do_build_execprobe()
     do_build_echoargs()
+    do_build_syncprobe()
     do_build_sdkdemo()
     do_build_s5()
     elf = kernel_binary(features)

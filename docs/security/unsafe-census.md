@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 786 处。U1 125 · U2 185 · U3 13 · U4 237 · U5 181 · U6 45
+总计 794 处。U1 127 · U2 185 · U3 13 · U4 237 · U5 187 · U6 45
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
@@ -728,6 +728,18 @@ ADR-201：定时器的 128 条 `Slot` 进 `.bss`，八处指针都指向 `TABLE`
 | 类别 | 行 | 形状 |
 |---|---|---|
 | U1 | 31 | `unsafe { core::arch::asm!( "rdtsc",` |
+
+### user/syncprobe
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 36 | `unsafe { core::arch::asm!("lea {}, [rip + {sym}]", out(reg) p, sym = sym STATE,` |
+| U1 | 47 | `unsafe { core::arch::asm!("lea {}, [rip + {sym}]", out(reg) p, sym = sym worker,` |
+| U5 | 104 | `let work_proc = match unsafe { rt::find_role(si_va, WORK_PROC_ROLE) } {` |
+| U5 | 108 | `let self_proc = match unsafe { rt::find_role(si_va, rt::ROLE_SELF_PROC) } {` |
+| U5 | 112 | `let self_aspace = match unsafe { rt::find_role(si_va, rt::ROLE_SELF_ASPACE) } {` |
+| U5 | 116 | `let self_thread = match unsafe { rt::find_role(si_va, rt::ROLE_SELF_THREAD) } {` |
+| U5 | 176 | `unsafe { let p = core::ptr::addr_of!(SLOTS) as *mut u64;` |
 
 ### user/echoargs
 
