@@ -39,7 +39,8 @@ export component DockButton inherits TouchArea {
         y: 3px;
         width: 46px;
         height: 46px;
-        border-radius: 10px;
+        // 图标底块圆角 6px:Dock 与桌面图标统一
+        border-radius: 6px;
         background: (root.has-hover || (root.active && root.focused)) ? #FFFFFF2B : #FFFFFF00;
         animate background { duration: 120ms; }
 
