@@ -233,10 +233,21 @@ def kernel_binary(features: list[str]) -> Path:
     return kernel_path(features)
 
 
-def limine_conf() -> bytes:
-    """配置文件。路径写的是镜像里的实际位置（8.3 安全名，见 esp_image.py 顶部说明）。"""
+def limine_conf(features: list[str] | None = None) -> bytes:
+    """配置文件。路径写的是镜像里的实际位置（8.3 安全名，见 esp_image.py 顶部说明）。
+
+    `s2-initrd` 档**额外**挂一行 `module_path`。那一行必须落在 boot 条目下面：
+    Limine 的 `module_path` 是"附着在最近那个引导项上"的（CONFIG.md 原文），
+    写到文件末尾就挂到下一个（不存在的）条目上，表现是模块根本没被加载。
+    """
     p = ROOT / "boot" / "limine.conf"
-    return p.read_bytes()
+    body = p.read_bytes()
+    if features and "s2-initrd" in feature_closure(features):
+        # boot/limine.conf 的引导项是文件最后一段，且结尾没有换行 ⇒ 先补一个分隔符。
+        if not body.endswith(b"\n"):
+            body += b"\n"
+        body += f"    module_path: boot():/boot/{INITRD_MODULE_NAME}\n".encode("ascii")
+    return body
 
 
 # 第一个用户程序（M4-2）：它的 ELF 产物**当测试夹具**嵌进内核镜像。
@@ -285,6 +296,22 @@ SHELL_PKG = "aurora-user-shell"
 SHELL_ELF = ROOT / "target" / TARGET / "debug" / "shell"
 SHELL_FIXTURE = ROOT / "kernel" / "fixtures" / "shell.elf"
 SHELL_RUSTFLAGS = "-C link-arg=-Tuser/shell/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+# S2 initrd 只读根：**ESP 里的模块文件名**取 8.3 安全名（INITRD.CPI），与 boot/limine.conf
+# 的 module_path 同字面。为什么 8.3：limine.conf 的读法此前已按 8.3 选过一次（见
+# boot/limine.conf 顶部与 esp_image.py 顶部），模块名跟着同一条决定，不另开一档。
+INITRD_MODULE_NAME = "INITRD.CPI"
+INITRD_MODULE = ROOT / "kernel" / "fixtures" / "initramfs-product.cpio"
+# s2-initrd 的宿主机侧注入（**不是 cargo 特性**，纪律与 FAT_HOST_FAULTS 逐字相同）：
+# 负样本用的就是正向那一跑的同一个 ELF，只有镜像里那份 cpio 不同。
+#   fault-initrd-bad-magic  —— cpio 首字节改掉 ⇒ mount 必报 BadMagic ⇒ BOOT-INVALID
+#   fault-initrd-truncate   —— 模块长度砍掉一半 ⇒ 解析到一半没有 TRAILER ⇒ Truncated
+INITRD_HOST_FAULTS = {
+    "fault-initrd-bad-magic": "bad-magic",
+    "fault-initrd-drop-init": "drop-init",
+}
+# 当前这一跑要施加的注入（None = 正向）。**必须在这里而不是在 do_run 里就地改盘**：
+# cpio 由 do_build 现生成，改在生成之前会被覆盖、改在镜像之后又碰不到里面的字节。
+INITRD_FAULT: list[str | None] = [None]
 # ADR-259 第5片：同包第二 bin，独立 ring3 通知 broker；链接纪律与 shell 相同。
 NOTIFY_PKG = "aurora-user-shell"
 NOTIFY_ELF = ROOT / "target" / TARGET / "debug" / "notify"
@@ -520,7 +547,31 @@ def do_build_probe() -> Path:
 def do_build(features: list[str]) -> Path:
     if "initramfs-probe" in features:
         subprocess.run([sys.executable, str(ROOT / "tools" / "make_initramfs.py")], cwd=ROOT, env=env(), check=True)
+    # s2-initrd：产品 cpio **必须在 shell.elf 定稿之后**生成（/init 就是那份字节），
+    # 而 do_build_shell 在后面 ⇒ 先只构建 shell，再生成 cpio，再继续其余链路。
+    # 为什么不能省：cpio 是镜像输入不是编译输入，晚一步生成就是"上一份 shell 打进这一份
+    # initrd"，而那种错看起来像"initrd 挂上了但 init 不对"。
     do_build_user()
+    if "s2-initrd" in feature_closure(features):
+        do_build_shell()
+        subprocess.run([sys.executable, str(ROOT / "tools" / "make_initramfs.py"),
+                        "--product", "--out", str(INITRD_MODULE)],
+                       cwd=ROOT, env=env(), check=True)
+        if INITRD_FAULT[0]:
+            sys.path.insert(0, str(ROOT / "tools"))
+            import initrd_fault  # noqa: E402
+            bad = initrd_fault.apply(INITRD_FAULT[0])
+            if bad:
+                sys.exit("initrd 宿主机侧注入不成立：" + " / ".join(bad))
+    return _do_build_rest(features)
+
+
+def _do_build_rest(features: list[str]) -> Path:
+    """do_build 的后半段：shell 之后那些产物 + 内核本身。
+
+    拆出来只是因为 s2-initrd 要在"shell 已定稿、cpio 已生成"之后才能继续；
+    默认档的顺序与逐条调用的参数一个字都没变。
+    """
     do_build_probe()
     do_build_shell()
     do_build_notify()
@@ -576,8 +627,13 @@ echo --> DIAG DONE
         "boot": esp_image.Node("boot", children={
             # aurora-kernel 有 13 个字符，超出 8.3；镜像里用 aurora.bin
             "aurora.bin": esp_image.Node("aurora.bin", data=elf.read_bytes()),
+            # s2-initrd 档的模块。放在 boot/ 下而不是 ESP 根：limine.conf 的 kernel_path
+            # 已经用 boot():/boot/aurora.bin，模块跟它同目录最省事，也不给 FAT16 根目录
+            # 多加条目（根目录条目数是有账的）。
+            **({INITRD_MODULE_NAME: esp_image.Node(INITRD_MODULE_NAME, data=INITRD_MODULE.read_bytes())}
+               if "s2-initrd" in feature_closure(features) else {}),
         }),
-        "limine.conf": esp_image.Node("limine.conf", data=limine_conf()),
+        "limine.conf": esp_image.Node("limine.conf", data=limine_conf(features)),
         **extra_children,
     })
     img, back = esp_image.build_disk(root, esp_sectors, disk_sectors)
@@ -593,8 +649,10 @@ echo --> DIAG DONE
     expect = {
         "/EFI/BOOT/BOOTX64.EFI": bootx.read_bytes(),
         "/boot/aurora.bin": elf.read_bytes(),
-        "/limine.conf": limine_conf(),
+        "/limine.conf": limine_conf(features),
     }
+    if "s2-initrd" in feature_closure(features):
+        expect["/boot/" + INITRD_MODULE_NAME] = INITRD_MODULE.read_bytes()
     if os.environ.get("AURORA_ESP_DIAG") == "1":
         expect["/startup.nsh"] = extra_children["startup.nsh"].data
     bad = []
@@ -3361,6 +3419,25 @@ def ovmf_files() -> tuple[Path, Path]:
     return code, tpl
 
 
+def initrd_host_witness(kind: str, log: str) -> list[str]:
+    """跑完之后叫证人：串口里必须出现**这一种**坏形状对应的拒因，且必须是拒启。
+
+    **不能只看「内核没起来」**：任何一条别的失败也会让内核起不来，那种绿对判据没有意义。
+    所以按注入的种类点名要那一条 mount rejected <Enum> 与 boot-invalid。
+
+    与 FAT/GPT 的证人同一条纪律：判定链里那一行与手工 run --host-fault 走同一个入口。
+    """
+    want = {
+        "fault-initrd-bad-magic": "mount rejected BadMagic",
+        "fault-initrd-drop-init": "打不开 /init",
+    }[kind]
+    bad: list[str] = []
+    if want not in log:
+        bad.append(f"串口里没有 {want!r} ⇒ 内核没有按「{kind}」那一种形状拒绝")
+    if "boot-invalid:" not in log:
+        bad.append("串口里没有 boot-invalid ⇒ 坏 initrd 没有导致拒启（只是报了一句就继续跑）")
+    return bad
+
 def ensure_image(features: list[str]) -> None:
     """镜像里装的到底是哪个产物，必须由指纹说，不能靠"我记得刚才造过"。
 
@@ -3400,6 +3477,10 @@ def ensure_image(features: list[str]) -> None:
     # 不强制重造的话下一跑会复用改过的盘 ⇒ 第二条注入读到的是第一条留下的坏魔数，
     # 两条都报 BadHeader，而第二条明明改的是载荷（**实测撞过这个形状**）。
     if PKG_DIRTY or UPDATE_DIRTY:
+        fresh = False
+    if INITRD_FAULT[0]:
+        # **每次都必须重造**：模块在镜像里，而镜像不像 GPT 夹具那样每跑重造。
+        # 不强制重造的话下一跑会复用改过的盘 ⇒ 第二条注入读到的是第一条留下的坏字节。
         fresh = False
     if not fresh:
         do_image(features)
@@ -3919,6 +4000,53 @@ def check_initramfs(log: str) -> list[str]:
             bad.append(f"initramfs 内核 {label}=false")
     return bad
 
+
+# S2 initrd（ADR-337）：宿主这台仪器自己走一遍 newc 记录，给出与内核串口可比的三个数。
+# 为什么另写一遍而不是复用内核那份：两台仪器才叫对账；同一份解析器读两次只能证「没崩」。
+IR_INITRD_RE = re.compile(
+    r"s2-initrd: root=ro entries=(\d+) init_size=(\d+) init_sha=([0-9a-f]{16}) "
+    r"config_size=\d+ config_sha=([0-9a-f]{16})"
+)
+
+
+def initrd_fixture_facts(image: bytes) -> dict | None:
+    """按 newc 记录逐条走一遍，返回 entries / init_sha / init_size / config_sha。
+
+    镜像格式错（头不是 070701、名长越界、数据越界）时返回 None —— 宿主自己都读不动，
+    就没有资格去核内核报的数。
+    """
+    off = 0
+    count = 0
+    init_sha = init_size = config_sha = None
+    while off + 110 <= len(image):
+        if image[off:off + 6] != b"070701":
+            return None
+        try:
+            fields = [int(image[off + 6 + i * 8: off + 14 + i * 8], 16) for i in range(13)]
+        except ValueError:
+            return None
+        size, namesize = fields[6], fields[11]
+        name_start = off + 110
+        name_end = name_start + namesize
+        if namesize == 0 or name_end > len(image):
+            return None
+        name = image[name_start:name_end - 1]
+        data_start = (name_end + 3) & ~3
+        data_end = data_start + size
+        if data_end > len(image):
+            return None
+        if name == b"TRAILER!!!":
+            break
+        count += 1
+        blob = image[data_start:data_end]
+        if name == b"init":
+            init_sha, init_size = fnv1a64(blob), size
+        elif name == b"etc/config":
+            config_sha = fnv1a64(blob)
+        off = (data_end + 3) & ~3
+    if init_sha is None or config_sha is None:
+        return None
+    return {"entries": count, "init_sha": init_sha, "init_size": init_size, "config_sha": config_sha}
 
 def check_csprng(log: str) -> list[str]:
     """宿主独立实现 RFC 8439 块函数，核对固定 key/counter 的 16 个字。"""
@@ -4796,6 +4924,9 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 而 Python 要求 `global` 早于同一作用域里对这个名字的任何使用。
     global RUN_SEQ
     enabled = feature_closure(features)
+    # 注入旗标**在 do_run 入口就定**：`ensure_image` 要用它决定「必须重造镜像」，
+    # 而 cpio 是在 `do_build` 里现生成之后再改的。旗标只活一跑。
+    INITRD_FAULT[0] = INITRD_HOST_FAULTS.get(host_fault)
     serial_rx = "serial-rx-probe" in features or login_probe
     if serial_rx:
         rx_extra = (extra + " " + os.environ.get("AURORA_QEMU_EXTRA", "")).split()
@@ -4807,15 +4938,18 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 宿主机侧注入不是特性（见 FAT_HOST_FAULTS 那一段）：它改盘，不改构建。
     # 两道前置闸都在这里，因为"改了盘却没人读它"与"注入名写错了"都表现为一跑看不出成因的红。
     if host_fault and host_fault not in (set(FAT_HOST_FAULTS) | set(DEEP_HOST_FAULTS)
-                                   | set(GPT_HOST_FAULTS) | set(PKG_HOST_FAULTS) | set(UPDATE_HOST_FAULTS)):
+                                   | set(GPT_HOST_FAULTS) | set(PKG_HOST_FAULTS) | set(UPDATE_HOST_FAULTS)
+                                   | set(INITRD_HOST_FAULTS)):
         sys.exit(f"不认识的宿主机侧注入：{host_fault}"
-                 f"（有的那些：{sorted([*FAT_HOST_FAULTS, *DEEP_HOST_FAULTS, *GPT_HOST_FAULTS, *PKG_HOST_FAULTS, *UPDATE_HOST_FAULTS])}）")
+                 f"（有的那些：{sorted([*FAT_HOST_FAULTS, *DEEP_HOST_FAULTS, *GPT_HOST_FAULTS, *PKG_HOST_FAULTS, *UPDATE_HOST_FAULTS, *INITRD_HOST_FAULTS])}）")
     if host_fault in DEEP_HOST_FAULTS and not (FS_OPEN_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是多级真卷，这一跑却没带 fs-open ⇒ 改了也没人读")
     if host_fault in FAT_HOST_FAULTS and not (FAT_DISK_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是 FAT32 卷，这一跑却没带任何挂盘的特性 ⇒ 改了也没人读")
     if host_fault in GPT_HOST_FAULTS and not (GPT_FEATURES & enabled):
         sys.exit(f"{host_fault} 改的是 GPT 夹具盘，这一跑却没带 gpt-probe ⇒ 改了也没人读")
+    if host_fault in INITRD_HOST_FAULTS and "s2-initrd" not in enabled:
+        sys.exit(f"{host_fault} 改的是 initrd 模块，这一跑却没带 s2-initrd ⇒ 改了也没人读")
     if host_fault in UPDATE_HOST_FAULTS and "aurorafs" not in enabled:
         sys.exit(f"{host_fault} 改的是更新记录，这一跑却没带 aurorafs ⇒ 改了也没人读")
     # 改包注入必须从**pristine**镜像出发：先立脏旗让 ensure_image 重造，再改。
@@ -4884,7 +5018,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             bad = apply_fat_host_fault(host_fault)
             if bad:
                 sys.exit("多级真卷宿主机侧注入不成立：" + " / ".join(bad))
-        elif host_fault and host_fault not in FAT_HOST_FAULTS:
+        elif host_fault and host_fault not in FAT_HOST_FAULTS and host_fault not in INITRD_HOST_FAULTS:
             sys.exit(f"{host_fault} 改的是 FAT 卷，与 `fs-open` 挂的多级真卷无关"
                      "（要注入 FAT 卷得同时带 fat32-probe，别挂一块没人读的盘）")
     if S5_FEATURES <= enabled or S5_STRESS_FEATURES <= enabled:
@@ -11363,7 +11497,12 @@ def do_test(timeout: int) -> int:
     # 同一个变体再跑一遍给签名包那一行用：判定表要求每一行拿自己那一跑的日志
     spv, sprc, splog = do_run(["sig-check"], timeout)
     sig_bad = check_sig_package(splog)
-    sig_verdict = spv if spv != "PASS" else ("PASS" if not sig_bad else "CONTENT-MISMATCH")
+    # **名字必须与下面「信号往返」那一行分开**（2026-12-03 实测）：两处都叫 sig_verdict，
+    # 后者把前者覆盖掉 ⇒「签名包两份实现同答案」读的是信号那一跑的判定，
+    # 实测表现为 `FAIL(rc=33)`：rc 是签名那一跑的 33（通过），判定却是信号行的 FAIL。
+    # `check-matrix-wiring` 抓不到它——它只查「被 do_run 三元组接过的名字」，
+    # 而 sig_verdict 是算出来的、不是接出来的。
+    sigpkg_verdict = spv if spv != "PASS" else ("PASS" if not sig_bad else "CONTENT-MISMATCH")
     for x in sig_bad:
         print("    对账:", x)
     sha_bad = check_sha256(shlog)
@@ -12017,11 +12156,21 @@ def do_test(timeout: int) -> int:
     print("=== S2 PATH/独立ELF/完整argv（--features s2-path）===")
     IMAGE.unlink(missing_ok=True)
     spv, sprc, s2pathlog = do_run(["s2-path"], timeout)
-    _sp_plain = nl.join('' if x.startswith('[') else x.split('[', 1)[0]
-                        for x in s2pathlog.splitlines())
-    sp_ok = spv == "PASS" and (
-        "run: /w/ECHO.ELF\n/w/ECHO.ELF\nalpha\ntwo words\n exit=0" in _sp_plain
-    )
+    # **按行序判定，不按一整段连续文本**（2026-12-03 实测）。
+    #
+    # 旧写法要求五行在净化后的串里**紧挨着**。但 shell 打 run: /w/ECHO.ELF 时不带换行，
+    # 紧接着内核就可能插进一行 AHCI 取证日志；那行日志很长，会在串口里**折成两个物理行**，
+    # 第二段（62e 编程计数=1 ...）不以 [ 开头，净化规则留住了它 ⇒「连续段」判据永远不成立。
+    # 实测 run-20943 / run-21057 两次都是这个形状，单独跑也复现（**不是偶发**）。
+    # 判据本意是「argv 逐字、按顺序到达」，与中间有没有内核日志无关，所以改成按顺序
+    # 查这几个 token 各自出现在某一行上：仍要求逐字、仍要求先后次序，只是不再要求物理相邻。
+    _sp_seq = ["run: /w/ECHO.ELF", "/w/ECHO.ELF", "alpha", "two words", " exit=0"]
+    _sp_pos = 0
+    for _ln in s2pathlog.splitlines():
+        _sp_txt = "" if _ln.startswith("[") else _ln.split("[", 1)[0]
+        if _sp_pos < len(_sp_seq) and _sp_seq[_sp_pos] in _sp_txt:
+            _sp_pos += 1
+    sp_ok = spv == "PASS" and _sp_pos == len(_sp_seq)
     sp_verdict = "CONTENT-MISMATCH" if (spv == "PASS" and not sp_ok) else spv
     sp_row_rc = 33 if sp_ok else sprc
     # ADR-151：低权限凭据档——同一份 argv、同一份资源，只因凭据不同而结果不同。
@@ -12045,6 +12194,55 @@ def do_test(timeout: int) -> int:
     if not _tot or int(_tot.group(1)) < 1 or int(_tot.group(2)) != 0:
         ash_ok = False
     ash_verdict = "CONTENT-MISMATCH" if (ashv == "PASS" and not ash_ok) else ashv
+    IMAGE.unlink(missing_ok=True)
+
+    # =====================================================================
+    # S2 initrd 只读根（ADR-337）：/init 从 Limine 模块来，不从内核镜像内嵌夹具来。
+    #
+    # 这一行的判据是**两台仪器对同一批字节**：
+    #   ① 内核串口报 entries / init_sha / config_sha（它从 HHDM 里那份模块解出来的）；
+    #   ② 宿主机用 tools/initrd_fault.drop_init_has_no_init 那份**独立 newc 解析**
+    #      从 kernel/fixtures/initramfs-product.cpio 上算出同样的数。
+    # 只报 size 的读数「看起来对」太容易：cpio 的头/名长/对齐错一格，size 往往还是对的。
+    print("=== S2 initrd 只读根与 /init 产品启动（--features s2-initrd）===")
+    IMAGE.unlink(missing_ok=True)
+    irv, irrc, irlog = do_run(["s2-initrd"], timeout)
+    _initrd_host = (ROOT / "kernel" / "fixtures" / "initramfs-product.cpio").read_bytes()
+    _ird = initrd_fixture_facts(_initrd_host)
+    _irm = IR_INITRD_RE.search(irlog)
+    ir_ok = irv == "PASS" and _irm is not None and _ird is not None
+    # 分组号对着 IR_INITRD_RE 数：1=entries 2=init_size 3=init_sha 4=config_sha
+    # （config_size 在表达式里是非捕获的数字匹配，不占组号）。
+    # 第一版写错了组号（把 init_size 当 init_sha 解析），正向被判 CONTENT-MISMATCH ——
+    # 量具自己错了看起来像被测物坏了，这条注释就是为了下次别再数错。
+    if ir_ok:
+        ir_ok = all((
+            int(_irm.group(1)) == _ird["entries"],
+            int(_irm.group(2)) == _ird["init_size"],
+            int(_irm.group(3), 16) == _ird["init_sha"],
+            int(_irm.group(4), 16) == _ird["config_sha"],
+        ))
+    ir_verdict = "CONTENT-MISMATCH" if (irv == "PASS" and not ir_ok) else irv
+    for x in ([] if ir_ok else ["initrd 对账：内核报的 entries/init_sha/config_sha 与宿主独立解析对不上"]):
+        print("    对账:", x)
+    IMAGE.unlink(missing_ok=True)
+    # 负样本①：cpio 首字节改坏 ⇒ 内核必须报 BadMagic 并拒启。
+    print("=== S2 initrd 负样本：坏魔数必须拒启 ===")
+    IMAGE.unlink(missing_ok=True)
+    n1v, n1rc, n1log = do_run(["s2-initrd"], timeout, host_fault="fault-initrd-bad-magic")
+    n1_ok = n1v == "BOOT-INVALID" and "mount rejected BadMagic" in n1log and "boot-invalid:" in n1log
+    n1_verdict = "CONTENT-MISMATCH" if (n1v == "BOOT-INVALID" and not n1_ok) else n1v
+    n1_row_rc = 37 if n1_ok else n1rc
+    IMAGE.unlink(missing_ok=True)
+    # 负样本②：结构合法但**没有 /init** ⇒ 必须拒启（不是「跑了个空 init」）。
+    # 这一条与①配对：①证「包坏了能认出来」，②证「包是好的但缺关键文件也拒」。
+    # 只看「内核没起来」会两种都过：任何别的失败也让内核起不来。
+    print("=== S2 initrd 负样本：缺 /init 必须拒启 ===")
+    IMAGE.unlink(missing_ok=True)
+    n2v, n2rc, n2log = do_run(["s2-initrd"], timeout, host_fault="fault-initrd-drop-init")
+    n2_ok = n2v == "BOOT-INVALID" and "打不开 /init" in n2log and "boot-invalid: initrd missing /init" in n2log
+    n2_verdict = "CONTENT-MISMATCH" if (n2v == "BOOT-INVALID" and not n2_ok) else n2v
+    n2_row_rc = 37 if n2_ok else n2rc
     IMAGE.unlink(missing_ok=True)
 
     # =====================================================================
@@ -12355,7 +12553,7 @@ def do_test(timeout: int) -> int:
         ("SHA-256 十三向量与 hashlib 对账", sha_verdict, shrc, "PASS", 33),
         # M9-a②：盘上那份签名包，宿主机用自己的实现读一遍、验一遍、再按同一批篡改各验一遍，
         #          两边必须逐条给同一个答案（不是"内核拒了就行"）
-        ("签名包两份实现同答案", sig_verdict, sprc, "PASS", 33),
+        ("签名包两份实现同答案", sigpkg_verdict, sprc, "PASS", 33),
         # L3-C①：内核从两块卷读回的每一个数（几何 14 格 + 每文件 12 格）由宿主机第二台实现
         # 逐字段核对；内核绿而对不上 ⇒ CONTENT-MISMATCH，两种成因分得开
         ("FAT32两卷与宿主机对账", fat_verdict, fatrc, "PASS", 33),
@@ -12443,6 +12641,11 @@ def do_test(timeout: int) -> int:
         ("A3 shell执行argv命令并ps/free读数", ash_verdict, ashrc, "PASS", 33),
         # S2（ADR-276）：PATH 命中 /w/ECHO.ELF，argv 逐字到达子进程形。
         ("S2 PATH独立ELF与完整argv", sp_verdict, sp_row_rc, "PASS", 33),
+        # S2 initrd（ADR-337）：/init 来自 Limine 模块；串口三个哈希由宿主独立 newc 解析对账。
+        ("S2 initrd只读根与/init启动", ir_verdict, irrc, "PASS", 33),
+        # 两条负样本：坏魔数、缺 /init。各自点名要那一种拒因，不共用「内核没起来」。
+        ("S2 initrd坏魔数必须拒启", n1_verdict, n1_row_rc, "BOOT-INVALID", 37),
+        ("S2 initrd缺/init必须拒启", n2_verdict, n2_row_rc, "BOOT-INVALID", 37),
         # ADR-151：低权限凭据的授权差异（C1 验收句的正面证据）
         ("低权限凭据的授权差异", gs_verdict, gs_row_rc, "PASS", 33),
         # S3（ADR-115）：闸门的拒启那一格——宿主改盘、包不动。
@@ -12565,6 +12768,9 @@ def do_test(timeout: int) -> int:
         "A3 用户态装载器执行卷上ELF": r3log,
         "A3 shell执行argv命令并ps/free读数": ashlog,
         "S2 PATH独立ELF与完整argv": s2pathlog,
+        "S2 initrd只读根与/init启动": irlog,
+        "S2 initrd坏魔数必须拒启": n1log,
+        "S2 initrd缺/init必须拒启": n2log,
         "低权限凭据的授权差异": gslog,
         "A3改盘一字节⇒16号拒启": edlog,
         "A3换代码字节⇒16号拒启": r4log,
@@ -12731,7 +12937,8 @@ def main() -> int:
             # 别的子命令收下这个参数却不读它，就是"看着开了其实没开"那种绿。
             p.add_argument("--host-fault", default="",
                            choices=["", *sorted(FAT_HOST_FAULTS), *sorted(DEEP_HOST_FAULTS),
-                                    *sorted(GPT_HOST_FAULTS), *sorted(PKG_HOST_FAULTS), *sorted(UPDATE_HOST_FAULTS)])
+                                    *sorted(GPT_HOST_FAULTS), *sorted(PKG_HOST_FAULTS), *sorted(UPDATE_HOST_FAULTS),
+                                    *sorted(INITRD_HOST_FAULTS)])
         # §480：加速器。只给 `run`/`bench` —— 判定链要固定用默认（TCG），
         # 否则「整链读数」这条历史曲线会被换加速器的那一次打断。
         # 收下却不读它就是「看着开了其实没开」那种绿，所以这里**真的接进 do_run**。
@@ -12756,6 +12963,11 @@ def main() -> int:
         elif a.host_fault in PKG_HOST_FAULTS:
             # 改包注入的证人**不在** FAT 那张表里：以前落到下面的 `fat_host_witness` 会 KeyError。
             if pkg_host_witness(a.host_fault, log):
+                v = "CONTENT-MISMATCH"
+        elif a.host_fault in INITRD_HOST_FAULTS:
+            # initrd 注入的证人**不在** FAT 那张表里：落到下面 fat_host_witness 会 KeyError
+            # （本轮实测就是这个形状 —— 内核已经正确拒启，driver 却因为查表崩了）。
+            if initrd_host_witness(a.host_fault, log):
                 v = "CONTENT-MISMATCH"
         elif a.host_fault and fat_host_witness(a.host_fault, log):
             v = "CONTENT-MISMATCH"

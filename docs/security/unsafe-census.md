@@ -5,15 +5,15 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 794 处。U1 127 · U2 185 · U3 13 · U4 237 · U5 187 · U6 45
+总计 802 处。U1 127 · U2 193 · U3 13 · U4 237 · U5 187 · U6 45
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
-| U1 | 架构入口与特殊寄存器 | 114 |
-| U2 | 页表、物理内存与 MMIO | 185 |
+| U1 | 架构入口与特殊寄存器 | 127 |
+| U2 | 页表、物理内存与 MMIO | 193 |
 | U3 | DMA 与设备共享内存 | 13 |
 | U4 | 并发共享状态与 UnsafeCell | 237 |
-| U5 | 用户指针与地址空间访问 | 154 |
+| U5 | 用户指针与地址空间访问 | 187 |
 总计 784 处。U1 125 · U2 185 · U3 13 · U4 237 · U5 179 · U6 45
 | U1 | 架构入口与特殊寄存器 | 124 |
 | U5 | 用户指针与地址空间访问 | 179 |
@@ -184,25 +184,29 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U2 | 159 | `unsafe fn response<T>(p: &AtomicPtr<T>) -> Option<&T> { // SAFETY: 由本函数的调用约定保证（见函数文档） unsafe { p.load(Ordering` |
-| U2 | 161 | `unsafe { p.load(Ordering::Relaxed).cast_const().as_ref() } } ` |
-| U2 | 182 | `unsafe { response(&self.response) } } }` |
-| U2 | 283 | `unsafe { response(&self.response) } } }` |
-| U3 | 329 | `pub unsafe fn release_mp_cpu(p: *mut MpInfo, extra_argument: u64, entry: u64) { // SAFETY: 见函数文档。extra_argumen` |
-| U3 | 332 | `unsafe { core::ptr::write_volatile(&raw mut (*p).extra_argument, extra_argument) }; // goto_address 是 AtomicU6` |
-| U3 | 335 | `unsafe { &*(&raw const (*p).goto_address as *const core::sync::atomic::AtomicU64) } .store(entry, Ordering::Re` |
-| U2 | 358 | `let info = unsafe { resp.cpus.add(i).read() }; if info.is_null() { m.all_goto_null = false;` |
-| U3 | 364 | `let info = unsafe { &*info }; if info.goto_address.load(Ordering::Acquire) != 0 { m.all_goto_null = false;` |
-| U2 | 402 | `unsafe fn memmap_slice(resp: &MemmapResponse) -> &[*const MemmapEntry] { let base = resp.entries.load(Ordering` |
-| U2 | 405 | `unsafe { core::slice::from_raw_parts(base, resp.entry_count as usize) } } ` |
-| U2 | 430 | `let byte = unsafe { p.add(n).read_volatile() }; if byte == 0 \|\| !(0x20..0x7f).contains(&byte) { break;` |
-| U2 | 440 | `core::str::from_utf8(unsafe { core::slice::from_raw_parts(p, n) }).ok() } });` |
-| U2 | 444 | `let mmap_entries = unsafe { memmap_slice(memmap) }; Some(BootInfo { hhdm_offset: hhdm.offset, mmap_entries, rs` |
-| U2 | 484 | `let fb: *const Framebuffer = unsafe { *base }; if fb.is_null() { return None;` |
-| U2 | 489 | `let f = unsafe { &*fb }; Some(FbInfo { count: r.framebuffer_count,` |
-| U2 | 520 | `let entries = unsafe { memmap_slice(m) }; for e in entries { // SAFETY: 条目指针由 bootloader 提供；collect() 已经在按同样方式` |
-| U2 | 523 | `let Some(e) = (unsafe { e.as_ref() }) else { continue }; if MemmapType::from_raw(e.kind) == MemmapType::Frameb` |
-
+| U2 | 136 | `unsafe { response(&self.response) } } }` |
+| U2 | 166 | `let b = unsafe { path.add(n).read_volatile() }; if b == 0 { break; } buf[n] = b;` |
+| U2 | 203 | `let p = unsafe { base.add(i).read() }; if p.is_null() { continue; } // SAFETY: 非空指针指向协议规定的 LimineFile，响应生命周期内稳定。` |
+| U2 | 206 | `let f = unsafe { &*p }; // **认 path 的 basename，不是 string**：`string` 是 `module_string`/cmdline， // 我们在 limine.conf 里一个 module_string ` |
+| U2 | 221 | `let e = unsafe { &*e }; e.kind == 6 && phys >= e.base && end <= e.base.checked_add(e.length).unwrap_or(u64::MAX) });` |
+| U2 | 313 | `unsafe fn response<T>(p: &AtomicPtr<T>) -> Option<&T> { // SAFETY: 由本函数的调用约定保证（见函数文档） unsafe { p.load(Ordering::Relaxed).cast_const(` |
+| U2 | 315 | `unsafe { p.load(Ordering::Relaxed).cast_const().as_ref() } }` |
+| U2 | 336 | `unsafe { response(&self.response) } } }` |
+| U2 | 437 | `unsafe { response(&self.response) } } }` |
+| U3 | 483 | `pub unsafe fn release_mp_cpu(p: *mut MpInfo, extra_argument: u64, entry: u64) { // SAFETY: 见函数文档。extra_argument 是普通 u64 字段，用 volatil` |
+| U3 | 486 | `unsafe { core::ptr::write_volatile(&raw mut (*p).extra_argument, extra_argument) }; // goto_address 是 AtomicU64：借一个 & 出来做 store，语义就是` |
+| U3 | 489 | `unsafe { &*(&raw const (*p).goto_address as *const core::sync::atomic::AtomicU64) } .store(entry, Ordering::Release); }` |
+| U2 | 512 | `let info = unsafe { resp.cpus.add(i).read() }; if info.is_null() { m.all_goto_null = false;` |
+| U3 | 518 | `let info = unsafe { &*info }; if info.goto_address.load(Ordering::Acquire) != 0 { m.all_goto_null = false;` |
+| U2 | 558 | `unsafe fn memmap_slice(resp: &MemmapResponse) -> &[*const MemmapEntry] { let base = resp.entries.load(Ordering::Relaxed).cast_const(` |
+| U2 | 561 | `unsafe { core::slice::from_raw_parts(base, resp.entry_count as usize) } }` |
+| U2 | 586 | `let byte = unsafe { p.add(n).read_volatile() }; if byte == 0 \|\| !(0x20..0x7f).contains(&byte) { break;` |
+| U2 | 596 | `core::str::from_utf8(unsafe { core::slice::from_raw_parts(p, n) }).ok() } });` |
+| U2 | 600 | `let mmap_entries = unsafe { memmap_slice(memmap) }; #[cfg(feature = "s2-initrd")] let initrd = MODULE.get().and_then(\|r\| read_initrd` |
+| U2 | 650 | `let fb: *const Framebuffer = unsafe { *base }; if fb.is_null() { return None;` |
+| U2 | 655 | `let f = unsafe { &*fb }; Some(FbInfo { count: r.framebuffer_count,` |
+| U2 | 686 | `let entries = unsafe { memmap_slice(m) }; for e in entries { // SAFETY: 条目指针由 bootloader 提供；collect() 已经在按同样方式读这张表` |
+| U2 | 689 | `let Some(e) = (unsafe { e.as_ref() }) else { continue }; if MemmapType::from_raw(e.kind) == MemmapType::Framebuffer { return Some((e` |
 ### bus/acpi
 
 | 类别 | 行 | 形状 |
@@ -458,12 +462,13 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 137 | `unsafe impl Sync for MpCell {} static MP_SNAP: MpCell = MpCell(UnsafeCell::new(MpSlot(None))); ` |
-| U4 | 143 | `unsafe { (*MP_SNAP.0.get()) = MpSlot(Some(m)) }; } ` |
-| U4 | 148 | `unsafe { (*MP_SNAP.0.get()).0 } } ` |
-| U4 | 718 | `unsafe impl Sync for BootPkgCell {} static BOOT_PKG_BUF: BootPkgCell = BootPkgCell(UnsafeCell::new([0u8; sign:` |
-| U4 | 761 | `let buf = unsafe { &mut *BOOT_PKG_BUF.0.get() }; let mut off = 0usize; let mut reads = 0usize;` |
-
+| U4 | 143 | `unsafe impl Sync for MpCell {} static MP_SNAP: MpCell = MpCell(UnsafeCell::new(MpSlot(None)));` |
+| U4 | 149 | `unsafe { (*MP_SNAP.0.get()) = MpSlot(Some(m)) }; }` |
+| U4 | 154 | `unsafe { (*MP_SNAP.0.get()).0 } }` |
+| U2 | 197 | `unsafe { capture::enter_capture(&site, frame) }; } #[cfg(not(feature = "kdump"))]` |
+| U2 | 652 | `let image = unsafe { core::slice::from_raw_parts(va as *const u8, size) }; if let Err(e) = crate::filesystem::initramfs::mount_modul` |
+| U4 | 1088 | `unsafe impl Sync for BootPkgCell {} static BOOT_PKG_BUF: BootPkgCell = BootPkgCell(UnsafeCell::new([0u8; sign::PKG_BYTES]));` |
+| U4 | 1138 | `let buf = unsafe { &mut *BOOT_PKG_BUF.0.get() }; let mut off = 0usize; let mut reads = 0usize;` |
 ### memory/heap
 
 | 类别 | 行 | 形状 |
@@ -1048,3 +1053,10 @@ U1 1：启动期安装的 `extern "C"` 函数指针经 `transmute` 取出；U2 2
 | U5 | 72 | 从内核校验过的 StartupInfo 读 ROLE_LOG |
 | U1 | 97 | RIP 相对取得自家 `aurora_pipe_handler` 地址 |
 | U5 | 99 | 以有效用户态 handler 地址调用 `sigaction_addr(13, handler)` |
+
+### filesystem/initramfs
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U2 | 21 | `unsafe { ROOT = Some(fs) }; Ok(()) }` |
+| U2 | 28 | `unsafe { ROOT.as_ref() } }` |

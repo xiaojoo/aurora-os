@@ -48,6 +48,13 @@ const F32_INNER_LBA: usize = F32_DATA_START + 3; // 簇 5
 /// ESP 根的 VFAT 长名。短名 `LIMINE.CON` 与它指向同一目录项。
 const ESP_BUF: usize = 1024;
 static LIMINE_CONF: &[u8] = include_bytes!("../../../../boot/limine.conf");
+/// `s2-initrd` 档镜像里 `limine.conf` 的**尾行**：ESP 上那份比 `boot/limine.conf` 多这一句。
+///
+/// 为什么要在这里再写一遍：镜像生成器（`tools/aurora.py::limine_conf`）与内核这一侧
+/// 是两台仪器。若只让 ESP 那份「随便多点什么」，下一条改坏 `module_path` 的负样本就
+/// 无从谈起；写成**逐字节的期望尾串**，写错一个空格就会红。
+#[cfg(feature = "s2-initrd")]
+static S2_INITRD_CONF_TAIL: &[u8] = b"    module_path: boot():/boot/INITRD.CPI\n";
 
 const FILE_ROOT_LEN: usize = 5;
 const FILE_LFN_LEN: usize = 3;
@@ -997,7 +1004,19 @@ fn t_vfs_ro_esp() -> bool {
         Ok(n) => n,
         Err(e) => return fail("ESP 读 LIMINE.CON", e),
     };
-    let bytes_ok = n == LIMINE_CONF.len() && &buf[..n] == LIMINE_CONF;
+    // s2-initrd 档的 ESP 上那份 `limine.conf` = `boot/limine.conf` + 一行 `module_path`
+    // （镜像生成器在末尾补的；那一行必须落在 boot 条目下面，写到文件末尾会挂错条目）。
+    // 期望值在这里**逐字节**列出，而不是「多出来就算对」——两台仪器要对同一个字节串。
+    #[cfg(feature = "s2-initrd")]
+    let want: &[u8] = &[LIMINE_CONF, S2_INITRD_CONF_TAIL].concat();
+    #[cfg(not(feature = "s2-initrd"))]
+    let want: &[u8] = LIMINE_CONF;
+    // 拼出来的期望长度必须装得下 `ESP_BUF`；装不下时 `read_all` 会返回错误而不是静默截断，
+    // 但那种红看起来像「盘坏了」，所以先断死。
+    if want.len() > ESP_BUF {
+        return fail("ESP LIMINE.CON 期望超出缓冲", VfsError::TooLong);
+    }
+    let bytes_ok = n == want.len() && &buf[..n] == want;
 
     let root = fs.root();
     let mut cur = match fs.dir_cursor(&root) {
@@ -1016,7 +1035,7 @@ fn t_vfs_ro_esp() -> bool {
         && cur.lfn_entries() >= 1
         && cur.lfn_bad() == 0
         && !short.is_dir()
-        && short.size as usize == LIMINE_CONF.len();
+        && short.size as usize == want.len();
 
     // 负样本：base=0 时读到的是保护性 MBR，不能挂成 FAT。
     let bad_view = PartitionView { inner: &disk, part: Partition { base: 0, last: part.last } };

@@ -901,6 +901,7 @@ public_api = [
   "block_notify::mark_published", "block_notify::confirm_acked", "block_notify::invalidate", "block_notify::stats",
   "block_notify::reset_for_test",
   "initramfs::InitramfsError", "initramfs::EntryKind", "initramfs::Entry", "initramfs::Initramfs", "initramfs::File",
+  "initramfs::mount_module", "initramfs::root",
   "vfs::Block", "vfs::BlockError",
   "vfs::AsyncBlock", "vfs::AdapterId", "vfs::IoLease", "vfs::IoRequest", "vfs::IoCompletion", "vfs::CancelResult",
   "vfs::FileStat", "vfs::Partition", "vfs::PartitionView", "vfs::DiskKey",

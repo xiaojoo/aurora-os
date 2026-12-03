@@ -1074,7 +1074,9 @@ pub fn take_over(info: &limine::BootInfo, cont: extern "C" fn(usize) -> !, arg: 
     let split = align_up(unsafe { &raw const __rodata_end } as u64, PAGE as u64);
     let data_lo = (unsafe { &raw const __data_start } as u64) & !(PAGE as u64 - 1);
     let img_hi = align_up(unsafe { &raw const __bss_end } as u64, PAGE as u64);
-    let image_phys = exec_region_phys_base().ok_or(MmError::InvalidAddress)?;
+    // 判据用镜像自己的 VA 跨度：那条区间的长度必须装得下它（见函数文档）。
+    let img_span = img_hi.checked_sub(img_lo).ok_or(MmError::InvalidAddress)?;
+    let image_phys = exec_region_phys_base(img_span).ok_or(MmError::InvalidAddress)?;
     st.img_va_lo = img_lo;
     st.img_phys_lo = image_phys;
     if image_phys == 0 || image_phys >= st.max_phys {
@@ -1223,13 +1225,32 @@ fn early_frame() -> Option<u64> {
     Some(st.img_phys_lo + (va - st.img_va_lo))
 }
 
-/// 取 bootloader 报告的“内核镜像与模块”区间的物理基址。
-fn exec_region_phys_base() -> Option<u64> {
+/// 取**内核镜像**那一条 `ExecutableAndModules` 区间的物理基址。
+///
+/// ## 为什么不能取「第一条」（2026-12-03 实测）
+///
+/// 挂上 Limine `module_path` 之后 memmap 里会出现**两条** `ExecutableAndModules`：
+/// 一条是内核镜像、一条是 initrd 模块。哪条在前**不由我们决定**（Limine 按它自己的
+/// 分配顺序填表）。本机两次实测：一次内核在前（base=0x165e9000 len=0x17e4000）正常启动；
+/// 另一次模块在前（base=0x165ba000 len=0x25000）⇒ 取到模块基址 ⇒ 整张镜像按错误的
+/// 物理基址映射 ⇒ 切页表之后**无声挂死**（串口最后一行停在 mm: switching，无异常无 panic）。
+///
+/// ## 判据：装得下整个镜像跨度
+///
+/// 内核那条的长度恰好等于镜像 VA 跨度（img_hi - img_lo，两次实测逐字节相等），模块那条
+/// 小得多。所以按 `length >= img_span` 挑。**两条都满足就返回 None**（失败关闭，不猜）：
+/// 那是「这条信息不足以区分」，而按错的那条映射的代价是静默挂死。
+fn exec_region_phys_base(img_span: u64) -> Option<u64> {
     let count = s().region_count;
-    regs()[..count]
-        .iter()
-        .find(|r| r.kind == limine::MemmapType::ExecutableAndModules)
-        .map(|r| r.base)
+    let mut found: Option<u64> = None;
+    for r in &regs()[..count] {
+        if r.kind != limine::MemmapType::ExecutableAndModules || r.length < img_span {
+            continue;
+        }
+        if found.is_some() { return None; }
+        found = Some(r.base);
+    }
+    found
 }
 
 /// 内核镜像的 VA 区间映射到 image_phys 起始的物理区间（ Limine 把镜像连续加载）

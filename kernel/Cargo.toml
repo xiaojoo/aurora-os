@@ -170,6 +170,9 @@ a3-shell = ["fs-open"]
 
 # S2（ADR-276）：PATH 搜索 + 独立 ELF + 完整 argv 的产品端到端验收。
 s2-path = ["a3-shell", "fs-rw"]
+
+# S2：Limine initrd 模块、只读根与 /init 产品启动。
+s2-initrd = ["handles", "fs-open", "a3-shell"]
 a3-cred-guest = ["a3-shell"]
 # M5-g① 取证：把每台设备的 MSI/MSI-X 块与 INTx pin/line 读成一张证人表。
 # 只读不改，也不进四把尺子的构建：量具的开销不能算进产品基线（与 sig-check 同一形状）。

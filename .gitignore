@@ -5,6 +5,9 @@ target/
 **/*.rs.bk
 *.img
 /kernel/fixtures/capture.bin
+# S2 initrd（ADR-337）：产品 cpio 由 tools/make_initramfs.py --product 现算进镜像，
+# 不进仓库（与 capture.bin 同一条：能被配方重算出来的构建输入不该进库）。
+/kernel/fixtures/initramfs-product.cpio
 serial.log
 .qemu.pid
 

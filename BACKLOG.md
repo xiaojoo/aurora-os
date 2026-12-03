@@ -27082,3 +27082,54 @@ PASS，按环境形状记“不归因”，判据不动。
 - S7 ADR-307 增默认关闭的 `rtc-epoch-probe`（隐含 `acpi-reset-probe`，终态仍是 ADR-301 复位）：两位年份的世纪归属与民用历→Unix epoch。世纪取 FADT 偏移 108（ACPICA `actbl.h` 的 `Century`，一个 CMOS 索引；规范写的「0 或 50..FF」里的 50 是十进制 = 索引 `0x32`），寄存器值在 `19..=21` 内按 `世纪×100+两位年`，否则回落 70 年窗口（`year < 70 ⇒ 20xx`，与 Linux `rtc-cmos` 的 `tm_year<70 ⇒ +100` 等价）；守卫格覆盖 69/70/99两个边界。`epoch_seconds` 用 Hinnant `days_from_civil`，拒绝越界字段、拒绝 1900/2100 的 2 月 29、拒绝 1970 之前；新增 `is_leap(full_year)`，ADR-302 的两位年校验保留原状并登记「到 2100 必须一并替换」。判定表 118→**119 行**；新行要求四台仪器互相吻合：合成六格（window/century/leap/anchors/continuity/rejects）、锚点 `rtc-epoch: fadt_century=0x32 century=Some(20) full_year=2026 civil=… epoch=… 有效=true utc=assumed ⇒ true`、Python `calendar.timegm` 对同一组民用字段的第二份换算必须相等、宿主 UTC 秒差 ≤120 秒（VM 可能被宿主停顿）、以及 trace 里「NMI 屏蔽位选中 0x32 再读回 0x20」的配对事件由宿主重解码后与打印年份相符——最后一条是偏移取错时唯一能分辨的证据（窗口规则常给出同一个四位年份）。首跑 `run-4097` 合成格红是十六进制/十进制混用（把规范的 50 当 0x50）；`run-4098/4099`（同 ELF `9b5fb269af73`）三锚点全真。**量具自身也红过一次**：首版 `check_rtc_epoch` 用 `group(3)`取到的是「月」而非 BCD 标志，`bcd_as_binary` 变异保持绿把它暴露；改命名组后该变异精确变红。离线七条变异（epoch 偏一天、世纪数字错位、`century=` 与 trace 不符、BCD 当二进制、合成格 `rejects=false`、去 `0xb2` 索引写、空 trace）全部判红；宿主时钟偏 10 分钟也判红，日志过期 151 秒同样判红 ⇒ 120 秒界是活的。本片无宿主包改动、无新 unsafe（复用 `serial::out8/in8`）。四档构建通过、六包宿主 437/437、`check` 25/25（矩阵行 118→119）；首次 119 行整链 `build/s7e-matrix.log` 为 **118 直接符合 + 1 行偏差**：`A3换代码字节⇒16号拒启`（`e7020e9674a5`）报 FAIL(35)、同 ELF `run-4225` PASS(33) 19.6s ⇒ 环境形状、不归因；链级用时行未触发，新行与两条 ACPI 行同行 PASS(rc=0)。真机世纪寄存器取值、时区、NTP 与 `shell date` 仍**未验证**；AOCI MCP 仍不可用，索引未更新。
 - S2 ADR-276 移植回 main（合并时按裁决推迟）：kernel `s2-path` 特性、shell PATH 探测与完整 argv、A3 命令分支、`user/echoargs` 回工作区并写入 `/w/ECHO.ELF`（与 `docs/pkg/commands.json` 对账，7656 B / `24469a0c…`）、`FAT_RW_EXPECT` 重算、unsafe 登记 U5 2（总 786）。`run-20632/20635` 契约成立；变异「只传 argv[0]」`run-20633` 与「PATH 恒 miss」`run-20634` 均精确红；`check` 28/28。PATH 仍编译期默认值，真机未验证。
 - S2 ADR-275 移植回 main（合并时按裁决推迟）：`spawn_user_parked` 让 15 号建出的线程即 `Blocked(start-token)`、`set_proc_id`/`set_aspace_root` 放行停住态、84 号 `thread_start` 校验→设首参→唤醒、runtime 封装、`user/syncprobe` 回工作区与内核 ktest `t_syncprobe`。**特性位**：ADR 原文 `F_THREAD_START=16_384` 与主线 `F_PIPE` 撞车，按“PIPE 不动”重编号 **32_768**（内核+runtime）。`run-20636/20639` `判据=true 计数=4000 收场=true`、`t_syncprobe ok`；变异“不唤醒”`run-20637` 与“建出即 Runnable”`run-20638` 均精确红；`check` 28/28。环内棘轮按实测提高（480→483、183→185、222→224、30→31）并写明出处；`ABI_MINOR` 不另提。真机未验证。
+- S2 initrd 只读根与 /init 产品启动（ADR-337，2026-12-03）【已验证】。
+  这一片接的是 S2 最后一个缺口：**`/init` 从 Limine 模块来，不从内核镜像内嵌夹具来**。
+  开工时工作树里躺着一份半成品（未提交、未跑门禁），修掉的是它四处**结构性**错误：
+  ①`main.rs` 引用 `handle::grant_initrd_dir`，而那个函数全仓不存在 ⇒ `--features s2-initrd` 编不过；
+  ②打补丁的脚本复制了一份 `#[cfg(feature = "handles")]`，默认档出现两个 `stage_init_user` ⇒ 默认构建 50 错；
+  ③`read_initrd` 按 `limine_file.string`（module_string/cmdline）认模块，而 conf 里一个 module_string 都没写
+  ⇒ **命中条件永远不成立**（不是偶发）；④`stage_initrd` 直接 `from_raw_parts` 模块地址，没有先验 HHDM 是否盖住它。
+  改法：模块识别改成 **path 的 basename 大小写折叠比较**（不认全路径前缀：`boot():` 里带资源/分区名，
+  换引导介质就变；上限 256 字节，读到上限还没见 NUL 按不匹配——不可信指针的长度不能交给它自己说）；
+  `stage_initrd` 先 `is_mapped(va)` + `is_mapped(va_end)` 双端验证再解引用；`/init` 与 `/etc/config`
+  各自 open，三层失败各自 `boot_invalid`（「包坏了」与「包好但缺关键文件」分开拒）。
+  **本片最重的一处是实测撞出来的真缺陷**：挂上 `module_path` 后 memmap 里出现**两条**
+  `ExecutableAndModules`（内核镜像 + initrd 模块），哪条在前由 Limine 自己的分配顺序决定。
+  两次实测：`base=0x165e9000 len=0x17e4000`（内核在前）正常；`base=0x165ba000 len=0x25000`（模块在前）
+  ⇒ `exec_region_phys_base` 取到模块基址 ⇒ 整张镜像按错误物理基址映射 ⇒ 切页表后**无声挂死**
+  （串口最后一行停在 `mm: switching`，无异常无 panic，判定 NOBOOT）。修法：按 `length >= img_span`
+  挑（内核那条长度恰好等于镜像 VA 跨度，两次实测逐字节相等），**两条都满足返回 None**（失败关闭）。
+  读数：正向 `run-20646/20650`（elf `a90addb12abb`/`f26ea0c290df`）
+  `s2-initrd: root=ro entries=6 init_size=148472 init_sha=9f3d6449591cb892 config_size=13 config_sha=7e7d26ac42bf7f8a ⇒ true`、
+  `ktests total=179 passed=179`、PASS(33)。**第二台仪器**：`tools/aurora.py::initrd_fixture_facts()` 自己走一遍
+  newc 记录，从同一份 cpio 算出 entries/init_sha/init_size/config_sha，与串口逐格比（复核一致）。
+  两条负样本（**宿主机侧注入，不是 cargo 特性**——特性名进 `-C metadata` 会改 crate disambiguator，
+  负样本就不再是正向那一跑的同一个 ELF）：`fault-initrd-bad-magic` `run-20648` ⇒ `mount rejected BadMagic` +
+  `boot-invalid: bad initrd module`，**BOOT-INVALID(37)**；`fault-initrd-drop-init` `run-20649` ⇒
+  `打不开 /init NotFound` + `boot-invalid: initrd missing /init`，**BOOT-INVALID(37)**。两份证人各自点名要那一种拒因。
+  **同时修掉三条先前就红、与本片无关的量具/构建缺陷**（每条单独证过，不是顺手改）：
+  ①`kernel/src/filesystem/mod.rs` 第 12 行有一个**悬空 `#[cfg(feature = "aurorafs-rw")]`** 串到了
+  第 14 行的 `block_notify` 模块上 ⇒ **`--features block-notify` 单独编译必定 4 个 E0432/E0433**（实测复现）；
+  删掉那行后 `cargo check --features block-notify` 全过。②`tools/aurora.py` 的 `do_test` 里
+  `_sp_plain = nl.join(...)` 用了**没有定义**的 `nl` ⇒ 矩阵跑到 S2 PATH 那一行抛 `NameError` 整链中断（实测）。
+  ③`sig_verdict` 被「签名包两份实现同答案」与「信号 sigaction/sigreturn 往返」两行共用，
+  后者覆盖前者 ⇒ 前者读的是信号那一跑的判定，实测表现 `FAIL(rc=33)`（rc 是它自己那一跑的 33，判定却是别人的）。
+  `check-matrix-wiring` 抓不到它（它只查「被 `do_run` 三元组接过的名字」，而这个是算出来的），已改名 `sigpkg_verdict`。
+  另修一条**判据口径**（有实测依据）：`s2-path` 那行原来要求五行在净化后的串里**紧挨着**，但 shell 打
+  `run: /w/ECHO.ELF` 不带换行，内核下一秒插进的 AHCI 取证日志会在串口**折成两个物理行**，第二段不以 `[` 开头被净化留住
+  ⇒ 连续段判据永远不成立。实测 `run-20943`/`run-21057` 两次都复现（**单独跑也复现，不是偶发**）。改成按顺序查 token
+  各行出现：仍要求逐字、仍要求先后，只是不再要求物理相邻。
+  `check` **28/28**；判定表 124 行，最终链 `build/s2initrd-matrix6.log` **122 直接符合 + 2 行偏差**，
+  两行（`initramfs newc只读与宿主解析对账`、`S1句柄活性配额与转移`）都是**同一份 ELF 的 PIT 时钟校准被拒**
+  （`clock: calibration refused`）导致的偶发：前者同 ELF `6f6ca66dd209` 单跑 `run-21335` PASS，
+  后者同 ELF `f16a38471e32` 单跑 `run-21337` PASS（该跑 0 次校准拒绝）⇒ 按环境形状记"不归因"。
+  **本片还有一刀是删代码**：`ROLE_NS_ROOT` 撤回之后，`initramfs::activate/open_file/dir_offset` 与
+  `host-initramfs` 的 `dir_offset_of/dir_path/child_at` 都没有真实调用者了。按硬约束 #2（不创建没有真实
+  调用者的空模块）删掉，共 6 处；`as_slice` 保留（内核 `main.rs` 真的用它算 `/init` 的 FNV）。
+  删完三处登记立刻变红并指名：`check-unsafe`（initramfs U2 4→2、census 804→802）、
+  `check-module-interfaces`（三条 pub 符号没了）、`check-doc-numbers`（汇总行对不上）。
+  三条各自改完才复绿 —— 这正是「删代码也得走同一套账」该有的样子。
+  未做/未验证：**`ROLE_NS_ROOT` 未实现** —— shell 的文件命名空间仍是 FAT 根，**看不见 initrd**；
+  因此 A3 启动命令只跑 `uname; arch`，**不写 `file /init`**（那会让 shell 去 FAT 根找并打出 `file: empty`，
+  读数看起来像"initrd 没挂上"，实际是"shell 本来就看不见它"）。真机 HHDM 覆盖/模块落点/真实固件下的
+  `module_path` 行为未验证；多模块与压缩 cpio 未实现。

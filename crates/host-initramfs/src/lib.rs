@@ -212,7 +212,11 @@ impl<'a> Initramfs<'a> {
     }
 }
 
-impl File<'_> {
+impl<'a> File<'a> {
+    pub fn as_slice(&self) -> &'a [u8] {
+        self.data
+    }
+
     pub fn size(&self) -> u32 {
         self.data.len() as u32
     }

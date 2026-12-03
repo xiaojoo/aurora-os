@@ -73,6 +73,160 @@ pub struct BootloaderInfoResponse {
     pub version: AtomicPtr<u8>,
 }
 
+// ------------------------------------------------------------------ S2：initrd module
+#[cfg(feature = "s2-initrd")]
+#[repr(C)]
+pub struct LimineUuid {
+    pub a: u32,
+    pub b: u16,
+    pub c: u16,
+    pub d: [u8; 8],
+}
+
+#[cfg(feature = "s2-initrd")]
+#[repr(C)]
+pub struct LimineFile {
+    pub revision: u64,
+    pub address: AtomicPtr<u8>,
+    pub size: u64,
+    pub path: AtomicPtr<u8>,
+    pub string: AtomicPtr<u8>,
+    pub media_type: u32,
+    pub unused: u32,
+    pub tftp_ip: u32,
+    pub tftp_port: u32,
+    pub partition_index: u32,
+    pub mbr_disk_id: u32,
+    pub gpt_disk_uuid: LimineUuid,
+    pub gpt_part_uuid: LimineUuid,
+    pub part_uuid: LimineUuid,
+}
+
+#[cfg(feature = "s2-initrd")]
+#[repr(C)]
+pub struct ModuleResponse {
+    pub revision: u64,
+    pub module_count: u64,
+    pub modules: AtomicPtr<*const LimineFile>,
+}
+
+#[cfg(feature = "s2-initrd")]
+#[repr(C)]
+struct ModuleRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: AtomicPtr<ModuleResponse>,
+    internal_module_count: u64,
+    internal_modules: AtomicPtr<*const u8>,
+}
+
+#[cfg(feature = "s2-initrd")]
+impl ModuleRequest {
+    const fn new() -> Self {
+        Self {
+            id: [MAGIC[0], MAGIC[1], 0x3e7e279702be32af, 0xca1c4f3bd1280cee],
+            revision: 0,
+            response: AtomicPtr::new(core::ptr::null_mut()),
+            internal_module_count: 0,
+            internal_modules: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
+    fn get(&self) -> Option<&ModuleResponse> {
+        // SAFETY: 见 response()；请求已由 bootloader 填充。
+        unsafe { response(&self.response) }
+    }
+}
+
+#[cfg(feature = "s2-initrd")]
+#[used]
+#[link_section = ".requests"]
+static MODULE: ModuleRequest = ModuleRequest::new();
+
+#[cfg(feature = "s2-initrd")]
+#[derive(Clone, Copy, Debug)]
+pub struct ModuleFile {
+    pub phys: u64,
+    pub size: usize,
+}
+
+#[cfg(feature = "s2-initrd")]
+/// `path` 的 basename 是不是 initrd 模块（`initrd` / `INITRD.CPI` 都认）。
+///
+/// **不认全路径**：`limine.conf` 里写的是 `boot():/INITRD.CPI`，前缀带资源名与分区名，
+/// 换一种引导介质（网络引导、光驱）前缀就变了——拿前缀去比等于把判据绑在
+/// "这次是怎么引导的"上，而不是绑在"这是不是 initrd"上。
+///
+/// 上限 256 字节：`path` 是 NUL 结尾串、没有长度字段；不设上限就是把不可信指针的长度
+/// 交给它自己说。读到上限还没见 NUL 按不匹配处理（宁可拒，不可读越界）。
+fn path_is_initrd(path: *const u8) -> bool {
+    let mut buf = [0u8; 256];
+    let mut n = 0usize;
+    while n < buf.len() {
+        // SAFETY: path 非空且由协议保证 NUL 结尾；逐字节读到 NUL 或读满缓冲为止。
+        let b = unsafe { path.add(n).read_volatile() };
+        if b == 0 { break; }
+        buf[n] = b;
+        n += 1;
+    }
+    if n == 0 || n == buf.len() { return false; }
+    let s = &buf[..n];
+    let base = match s.iter().rposition(|&b| b == b'/') {
+        Some(i) => &s[i + 1..],
+        None => s,
+    };
+    const WANT: &[u8; 6] = b"initrd";
+    if base.len() < WANT.len() { return false; }
+    let mut i = 0usize;
+    while i < WANT.len() {
+        // ASCII 大小写折叠：配置里写小写，FAT 短名按大写存，两边都得认。
+        if base[i].to_ascii_lowercase() != WANT[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(feature = "s2-initrd")]
+fn read_initrd(
+    resp: &ModuleResponse,
+    hhdm: u64,
+    mmap: &[*const MemmapEntry],
+) -> Option<ModuleFile> {
+    if resp.revision < 2 || resp.module_count == 0 || resp.module_count > 64 {
+        return None;
+    }
+    let base = resp.modules.load(Ordering::Relaxed).cast_const();
+    if base.is_null() {
+        return None;
+    }
+    for i in 0..resp.module_count as usize {
+        // SAFETY: 数组长度由 module_count 限制，bootloader 在移交前填好。
+        let p = unsafe { base.add(i).read() };
+        if p.is_null() { continue; }
+        // SAFETY: 非空指针指向协议规定的 LimineFile，响应生命周期内稳定。
+        let f = unsafe { &*p };
+        // **认 path 的 basename，不是 string**：`string` 是 `module_string`/cmdline，
+        // 我们在 limine.conf 里一个 module_string 都没写 ⇒ 正常启动里它恒为空。
+        // 按它去认模块，命中条件永远不成立（本片第一版就是这么写的，必然找不到模块）。
+        let s = f.path.load(Ordering::Relaxed).cast_const();
+        if s.is_null() { continue; }
+        if !path_is_initrd(s) { continue; }
+        let addr = f.address.load(Ordering::Relaxed) as u64;
+        if addr < hhdm || f.size == 0 || f.size > 64 * 1024 * 1024 {
+            return None;
+        }
+        let phys = addr - hhdm;
+        let end = phys.checked_add(f.size)?;
+        let contained = mmap.iter().any(|&e| {
+            // SAFETY: mmap 条目来自 memmap 响应，数量与指针一致性由协议保证。
+            let e = unsafe { &*e };
+            e.kind == 6 && phys >= e.base && end <= e.base.checked_add(e.length).unwrap_or(u64::MAX)
+        });
+        if !contained { return None; }
+        return Some(ModuleFile { phys, size: f.size as usize });
+    }
+    None
+}
+
 // ------------------------------------------------------------------ S6a：framebuffer
 //
 // 逐字取自本仓库固定的 `.tools/limine-protocol/include/limine.h`：
@@ -393,6 +547,8 @@ pub struct BootInfo<'a> {
     /// 多处理器响应。**可选**：bootloader 不支持这个请求时是 None，
     /// M3b 起 AP 必须先判它，不能假设一定有。
     pub mp: Option<Mp>,
+    #[cfg(feature = "s2-initrd")]
+    pub initrd: Option<ModuleFile>,
 }
 
 /// 读取内存映射条目数组。
@@ -442,7 +598,17 @@ pub fn collect() -> Option<BootInfo<'static>> {
     });
     // SAFETY: 见 memmap_slice
     let mmap_entries = unsafe { memmap_slice(memmap) };
-    Some(BootInfo { hhdm_offset: hhdm.offset, mmap_entries, rsdp, bootloader_name, mp })
+    #[cfg(feature = "s2-initrd")]
+    let initrd = MODULE.get().and_then(|r| read_initrd(r, hhdm.offset, mmap_entries));
+    Some(BootInfo {
+        hhdm_offset: hhdm.offset,
+        mmap_entries,
+        rsdp,
+        bootloader_name,
+        mp,
+        #[cfg(feature = "s2-initrd")]
+        initrd,
+    })
 }
 
 /// 一份**只有数值**的 framebuffer 摘要（刻意不带指针）。

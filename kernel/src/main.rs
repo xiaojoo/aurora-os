@@ -158,6 +158,11 @@ pub fn mp_snapshot() -> Option<limine::Mp> {
 /// 不能等切换后再读启动信息：它位于可回收内存，帧被分配走之后就是别人的数据。
 pub(crate) static RSDP_VA: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "s2-initrd")]
+static INITRD_PHYS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "s2-initrd")]
+static INITRD_SIZE: AtomicU64 = AtomicU64::new(0);
+
 #[panic_handler]
 fn on_panic(info: &PanicInfo) -> ! {
     // panic=abort（ADR-005）：这里是终点，不是可恢复错误。
@@ -302,6 +307,11 @@ pub extern "C" fn kmain() -> ! {
     } else {
         crate::log_warn!("limine: MP request not supported (no response) -- M3b cannot start APs from this boot");
     }
+    #[cfg(feature = "s2-initrd")]
+    if let Some(m) = info.initrd {
+        INITRD_PHYS.store(m.phys, Ordering::Release);
+        INITRD_SIZE.store(m.size as u64, Ordering::Release);
+    }
     if let Err(e) = mm::take_over(&info, after_switch, 0) {
         // boot_invalid 是 -> !，原因必须先打出来
         crate::log_fatal!("mm::take_over failed: {:?}", e);
@@ -325,6 +335,8 @@ extern "C" fn after_switch(_: usize) -> ! {
     crate::network::socket::install_mac_of(crate::sched::user::mac_for_retx);
     // Task C（V1.0 §14）：启动编排按阶段函数组织；顺序与日志契约不变。
     stage_memory();
+    #[cfg(feature = "s2-initrd")]
+    stage_initrd();
     stage_rand();
     stage_cpu_protections();
     stage_probe_addr();
@@ -614,6 +626,63 @@ fn stage_memory() {
         }
     }
 }
+
+#[cfg(feature = "s2-initrd")]
+fn stage_initrd() {
+    let phys = INITRD_PHYS.load(Ordering::Acquire);
+    let size = INITRD_SIZE.load(Ordering::Acquire) as usize;
+    if phys == 0 || size == 0 {
+        crate::log_fatal!("s2-initrd: Limine 未交付 initrd 模块");
+        exit::boot_invalid("missing initrd module");
+    }
+    let va = phys + mm::hhdm();
+    // **先证 HHDM 真盖住了这块模块**，再解引用。
+    //
+    // 为什么不能假设：本内核的 `map_top` 只按 memmap 的 usable/boot_reclaimable 算，
+    // 而 Limine 把模块放进 `KERNEL_AND_MODULES` 那条区间；rev>=4 的 bootloader 会把它
+    // 一起铺进 HHDM，但**那是 bootloader 的行为，不是本内核的保证**。
+    // 不验就解引用 ⇒ 撞上一条没映射的地址是缺页，而缺页发生在 boot 阶段的表现是
+    // 一句没有成因的 EXCEPTION，看起来像别的东西坏了。
+    let va_end = va.saturating_add(size as u64 - 1);
+    if !mm::is_mapped(va) || !mm::is_mapped(va_end) {
+        crate::log_fatal!("s2-initrd: 模块 phys={:#x} size={} 不在 HHDM 映射内", phys, size);
+        exit::boot_invalid("initrd not mapped");
+    }
+    // SAFETY: 上面已按首末两页验过映射；地址来自 Limine 模块响应，已核验落在模块区间。
+    let image = unsafe { core::slice::from_raw_parts(va as *const u8, size) };
+    if let Err(e) = crate::filesystem::initramfs::mount_module(image) {
+        crate::log_fatal!("s2-initrd: mount rejected {:?}", e);
+        exit::boot_invalid("bad initrd module");
+    }
+    let fs = match crate::filesystem::initramfs::root() {
+        Some(f) => f,
+        None => {
+            crate::log_fatal!("s2-initrd: 挂载后取不到根");
+            exit::boot_invalid("initrd root missing");
+        }
+    };
+    // 取证：**/init 与 /etc/config 的哈希**。宿主机用自己那份 cpio 字节算同一个数，
+    // 两台仪器对同一个文件对不上就红 —— 只报 size 的读数"看起来对"太容易了。
+    let (init_sha, init_size) = match fs.open("/init") {
+        Ok(file) => (crate::ahci::fnv1a64(file.as_slice()), file.size()),
+        Err(e) => {
+            crate::log_fatal!("s2-initrd: 打不开 /init {:?}", e);
+            exit::boot_invalid("initrd missing /init");
+        }
+    };
+    let (config_sha, config_size) = match fs.open("/etc/config") {
+        Ok(file) => (crate::ahci::fnv1a64(file.as_slice()), file.size()),
+        Err(e) => {
+            crate::log_fatal!("s2-initrd: 打不开 /etc/config {:?}", e);
+            exit::boot_invalid("initrd missing /etc/config");
+        }
+    };
+    crate::log_info!(
+        "s2-initrd: root=ro entries={} init_size={} init_sha={:016x} config_size={} config_sha={:016x} ⇒ true",
+        fs.entry_count(), init_size, init_sha, config_size, config_sha
+    );
+}
+
 
 fn stage_rand() {
     let sources = crate::security::rand::init();
@@ -1956,6 +2025,30 @@ fn stage_a2_exec() {
 
 }
 
+/// init 会话要跑的镜像。
+///
+/// **默认档**仍是嵌进内核的 `SHELL_ELF` 夹具（`include_bytes!`），因为那条路上的
+/// 判据吃的是"内嵌字节 == 卷上字节"两仪器对账。
+///
+/// **`s2-initrd` 档**改成从只读根里 open `/init`：这一档的题目就是「init 从 initrd 来，
+/// 不从内核镜像里来」——继续用嵌入夹具等于没验任何东西。取不到就返回空切片，让
+/// `load_into` 自己去报「空 ELF」，而不是在这里静默回退到嵌入夹具
+/// （静默回退会把「initrd 没挂上」伪装成「跑起来了」）。
+#[cfg(feature = "handles")]
+fn stage_init_image() -> &'static [u8] {
+    #[cfg(feature = "s2-initrd")]
+    {
+        crate::filesystem::initramfs::root()
+            .and_then(|fs| fs.open("/init").ok())
+            .map(|f| f.as_slice())
+            .unwrap_or(&[])
+    }
+    #[cfg(not(feature = "s2-initrd"))]
+    {
+        crate::ktests::common::SHELL_ELF
+    }
+}
+
 /// 起一个 shell 会话：`sid` 决定它拿到的控制台句柄属于哪个会话（0 号兼作 init）。
 #[cfg(feature = "handles")]
 fn stage_init_user(sid: u8) -> Option<usize> {
@@ -2033,7 +2126,7 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     // end 放在 match **之前**执行 ⇒ 任何一条 `return None` 都不会把作用域留在打开状态。
     let loaded = {
         crate::user::begin_session_load(sid);
-        let r = crate::user::load_into(aslot, crate::ktests::common::SHELL_ELF);
+        let r = crate::user::load_into(aslot, stage_init_image());
         crate::user::end_session_load();
         match r {
             Ok(l) => l,
@@ -2091,7 +2184,14 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         let s5_volume = crate::filesystem::fs_open::port() == 1;
         #[cfg_attr(not(feature = "s2-path"), allow(dead_code))]
         const A3_CMD_PATH: &[u8] = b"run ECHO.ELF alpha \"two words\"";
-        let cmd: &[u8] = if cfg!(feature = "s2-path") { A3_CMD_PATH }
+        #[cfg_attr(not(feature = "s2-initrd"), allow(dead_code))]
+        // **不许写成 file /init**：initrd 只喂“init 这个 ELF 从哪来”，它**没有**接进
+        // shell 的文件命名空间（ROLE_NS_ROOT 那一刀还没做，见 ADR-337）。写 file /init
+        // 会让 shell 去 FAT 根上找，打出 file: empty —— 那读数看起来像“initrd 没挂上”，
+        // 实际是“shell 本来就看不见 initrd”。这里只证 shell 活着、身份来自内核。
+        const A3_CMD_INITRD: &[u8] = b"uname; arch";
+        let cmd: &[u8] = if cfg!(feature = "s2-initrd") { A3_CMD_INITRD }
+        else if cfg!(feature = "s2-path") { A3_CMD_PATH }
         else if s5_volume { A3_CMD_S5 }
         else if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };
         hdr[12..16].copy_from_slice(&280u32.to_le_bytes());

@@ -203,11 +203,11 @@ U2 = 10
 # 2026-12-01 ADR-308：+ktests/boot/acpi U6 1（t_acpi_fadt_offsets 按字面常量 109/112
 # 对真表再读一遍：一次有界的 volatile 现场读取，读回的值只进判据、不解引用）。
 # 对账：782+1=783、U6 43+1=44。
-total = 794
+total = 802
 # 2026-12-01 ADR-310：+ktests/boot/acpi U6 1（t_acpi_mcfg_segments 对真 MCFG 按字面常量 54/55 再读一遍）。
 # 对账：783+1=784、U6 44+1=45。
 U1 = 127
-U2 = 185
+U2 = 193
 U3 = 13
 U4 = 237
 U5 = 187
@@ -233,7 +233,7 @@ U1 = 18
 U4 = 9
 
 [modules."boot/limine"]
-U2 = 14
+U2 = 19
 U3 = 4
 
 [modules."bus/acpi"]
@@ -273,6 +273,12 @@ U4 = 14
 [modules."filesystem/block_notify"]
 # ADR-259 第5片：通知账本 UnsafeCell 的 Sync 与锁内可变视图；NOTIFY_LOCK(39) 是唯一访问门。
 U4 = 2
+
+[modules."filesystem/initramfs"]
+# ADR-337：只读根的挂载对象。两处都是单写者启动期状态：ROOT 只在 after_switch 的
+# stage_initrd 里写一次、此后整个内核生命周期只读。没有锁、没有并发窗口，
+# 指针来源是 Limine 模块的 HHDM 别名（stage_initrd 已按首末页验过映射）。
+U2 = 2
 
 [modules."filesystem/fs_open"]
 U2 = 2
@@ -318,7 +324,7 @@ U4 = 2
 U6 = 1
 
 [modules."main"]
-U2 = 1
+U2 = 2
 U4 = 5
 
 # ADR-247：每 CPU 独占 capture 栈与快照；旧栈现场只在跳转前复制，NMI 只写自身槽。
