@@ -27384,3 +27384,37 @@ PASS，按环境形状记“不归因”，判据不动。
   以及**四个锚点跟着换**（锚点嵌内核 ⇒ **换 seed 必须重编内核**，这是设计层面的问题）；
   ②`SeedUsage` 只防「同一进程内重复」，防不住跨进程/跨机器（那要 ADR-011 的可信存储）；
   ③Ed25519 的 1000 行是**推断**（按 RFC 8032 结构估），没有实测原型。
+- **TUF 授权链补齐与密钥轮换（ADR-342，2026-12-05）【已验证，check 29/29，QEMU PASS】**
+  **这是 ADR-341 未决 1 的关闭。**上一版的问题是「锚点嵌内核 ⇒ 换 seed 必须重编内核」。
+  **根因不是"缺一个轮换函数"，是授权链只覆盖了四层里的一层（实测）**：
+  `check_layer` 的 `authorized_by` 四处调用点是 root=None、targets=Some(auth)、
+  **snapshot=None、timestamp=None** —— 只有 targets 有授权链，另外两层只能靠锚点。
+  而标准 TUF 的语义是「root 授权**所有**下层角色」。
+  **改法**：
+  ① `TargetsAuthorization` → `RoleAuthorization`（四角色分槽，`authorizes(role, key)` 按角色查，
+     一个被授权签 targets 的 key 不能拿去签 snapshot）；`MAX_ROLE_KEYS = 2`（当前 + 下一把）；
+  ② 内核锚点从 4 个减到 **1 个 `ROOT_ANCHOR`**，其余三层从盘上授权表来；
+  ③ 于是 **targets/snapshot/timestamp 换钥只改授权表（盘上），不重编内核**；
+     root 换钥仍要重编内核 —— 这是 TUF 的固有代价，不是缺陷。
+  **实施中撞出一个自指漏洞（本片最值钱的部分）**：ADR 决策 2 写了「授权表要记公钥摘要」，
+  但第一版实现**没落实**——沿用 `KeyId`(16B)，而它与层头 `pk_anchor` 毫无约束。
+  于是 `verify_chain_full` 用**层头自己的 pk_anchor** 核下层公钥 ⇒ **自指**：
+  攻击者生成自己的 keypair、把公钥写到盘上、把层头锚点设成自己公钥摘要、用自己的私钥签名
+  —— **四步自洽，全部通过**。
+  **修法**：授权表每条记录改成 `KeyRef { id, pk_digest }`（48 字节），
+  验证时核 **`sha256(盘上公钥) == 授权表里的 pk_digest`**，并要求 `层头 pk_anchor == 授权表 pk_digest`。
+  负样本 `self_consistent_attacker_key_is_rejected` 按上述四步造，断言 `Signature`。
+  **读数**：`host-aurorafs` **159 passed**（154 + 本片 5）；
+  `check` **29/29**；QEMU `run-21941` PASS(33)，
+  `tuf-gate: root=3 targets=7 snapshot=7 timestamp=7 签名=真 锚点=1(root) 区=198扇区 ⇒ true`、`ktests 97/97`。
+  **第二台仪器**：Python 独立生成四角色授权表与 198 扇区全链（`fixtures/tuf-region.bin` sha256 `cac6eebc...`、
+  六扇区夹具 `97b313b1...`），Rust 侧验过。
+  **负样本五条**：跨角色授权（KEY_B 授 targets 不能签 snapshot）⇒ `Unauthorized`；
+  换 targets 钥只改授权表 ⇒ 通过（证明不重编内核）；旧授权表 ⇒ `DigestMismatch`；
+  槽位不串；自带公钥自洽攻击 ⇒ `Signature`。
+  **未做 / 未验证**：①**root 轮换链未做**（标准 TUF 允许「旧 root 签新 root」）；
+  ②生产 root 钥匙仍未配置（`ROOT_ANCHOR` 是 `[1;32]` 种子导出的，只证明机制对）；
+  ③授权表「多签阈值」未做（现在是「任意一把即可」）；
+  ④`SeedUsage` 跨进程持久化**未做**（ADR-342 决策 4 写了用状态区，本片只做了盘上格式与验证链，
+  没有动状态区 —— 如实记）；
+  ⑤「换钥后内核二进制不变」**未实测**（判据要比较两次构建的 ELF 哈希）。

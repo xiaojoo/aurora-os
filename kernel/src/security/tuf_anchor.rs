@@ -1,63 +1,37 @@
-//! TUF 四角色链的**内置锚点**（公钥摘要）。
+//! TUF 链的**唯一内置锚点**：root 公钥的摘要。
 //!
-//! ## 这些值是什么
+//! ## 2026-12-05 改（ADR-342）：从四个锚点减到一个
 //!
-//! 每层 Lamport 公钥的 SHA-256（32 字节）。验签顺序是：
-//! `sha256(盘上公钥) == 这里的锚点` → 再用该公钥逐比特验签。
-//! **锚点必须在核内**：若它也从盘上读，攻击者换公钥 + 换锚点 + 换签名就全能过（自指）。
+//! 原来这里有四个锚点（root/targets/snapshot/timestamp 各一个），
+//! 因为当时**只有 targets 有授权链**，另外两层只能靠锚点。
+//! 那意味着它们换钥必须改这里 ⇒ **换 seed 要重编内核**。
 //!
-//! ## 为什么是四个而不是一个
+//! 现在授权链补齐到标准 TUF 语义（root 授权所有下层角色），
+//! 所以 targets/snapshot/timestamp 的 key 从**盘上的授权表**来，不再需要内置锚点。
 //!
-//! TUF 的本意就是每层可以换钥。共用一把等于把四层的密钥风险合成一层 ——
-//! root 泄露连带 targets/snapshot/timestamp 全部失守。
+//! **root 仍要内置** —— 它是信任根，必须在某个地方被钉死。
+//! 换 root 钥仍要重编内核，这是 TUF 的固有代价，不是本实现的缺陷。
 //!
-//! ## 这些锚点来自哪里（**必须写清楚**）
+//! ## 这个值来自哪里（**必须写清楚**）
 //!
-//! 来自**测试种子**：`seed_of(role) = [role as u8; 32]`，即 root=`[1;32]`、
-//! targets=`[2;32]`、snapshot=`[3;32]`、timestamp=`[4;32]`。
+//! 来自**测试种子**：`seed_of(Role::Root) = [1; 32]`。
 //! 与 `crates/host-aurorafs/src/tuf.rs` 的 `tests::seed_of`、
-//! `tools/esp_image.py` 的 `TUF_SEEDS` **同值**。
+//! `tools/esp_image.py` 的 `TUF_SEEDS[1]` **同值**。
 //!
-//! **这不是生产信任根。** 生产钥匙的保管、轮换、离线签名与吊销流程一条都没有
-//! （ADR-033「没做到的」第 2 条、ADR-319 §6 未决 2）。
-//! 这些常量只能证明**机制**对：换了公钥会红、换了签名会红、换了对的才绿。
-//! 它们不能证明"这台机器上跑的是 Aurora 官方发布的镜像"。
+//! **这不是生产信任根。** 生产 root 钥匙的保管、离线签名与轮换流程一条都没有
+//! （ADR-033「没做到的」第 2 条、ADR-342 未决 2）。
+//! 这个常量只能证明**机制**对：换了 root 公钥会红、换了下层钥只要改授权表就行。
+//! 它不能证明"这台机器上跑的是 Aurora 官方发布的镜像"。
 //!
 //! 谁要把这条链当安全边界，先得把上面那句换成一份真实的三方保管方案。
 
-/// 每层公钥摘要的字节数。
+/// 锚点的字节数。
 pub const ANCHOR_BYTES: usize = 32;
 
 /// root 层公钥的 SHA-256（测试种子 `[1; 32]`）。
+///
+/// **这是唯一的内置锚点。** 其余三层的 key 从盘上授权表来（ADR-342）。
 pub const ROOT_ANCHOR: [u8; ANCHOR_BYTES] = [
     0x80, 0x80, 0x37, 0x43, 0x12, 0x2d, 0xb1, 0xbb, 0x29, 0x84, 0xe4, 0x81, 0x7d, 0x09, 0x8d, 0x1b,
     0xf5, 0xd8, 0xba, 0xb7, 0xee, 0xeb, 0x64, 0x7e, 0x97, 0xb0, 0x5d, 0x0a, 0x51, 0xf9, 0x96, 0xd6,
-];
-
-/// targets 层公钥的 SHA-256（测试种子 `[2; 32]`）。
-pub const TARGETS_ANCHOR: [u8; ANCHOR_BYTES] = [
-    0x6c, 0x0d, 0x82, 0x8d, 0x50, 0xe3, 0x30, 0x7d, 0x0f, 0xfa, 0x27, 0xbf, 0x5e, 0x68, 0x03, 0xd0,
-    0xb0, 0xc8, 0x88, 0x89, 0x15, 0x11, 0x86, 0x3b, 0x72, 0x64, 0x76, 0xf7, 0x9a, 0x96, 0xf4, 0x6f,
-];
-
-/// snapshot 层公钥的 SHA-256（测试种子 `[3; 32]`）。
-pub const SNAPSHOT_ANCHOR: [u8; ANCHOR_BYTES] = [
-    0x8f, 0xde, 0x11, 0xe3, 0x5a, 0x79, 0x56, 0x69, 0xe3, 0xf7, 0xac, 0x21, 0xc0, 0xd8, 0x04, 0x48,
-    0x1d, 0x3d, 0x96, 0x7c, 0x6f, 0xe7, 0x28, 0x63, 0x23, 0x05, 0xcb, 0xab, 0x5d, 0x42, 0xbd, 0x36,
-];
-
-/// timestamp 层公钥的 SHA-256（测试种子 `[4; 32]`）。
-pub const TIMESTAMP_ANCHOR: [u8; ANCHOR_BYTES] = [
-    0x8a, 0x56, 0x7d, 0xdb, 0x2e, 0x4b, 0x2e, 0x5c, 0xa1, 0xc9, 0x85, 0xb9, 0xfd, 0x5a, 0xa5, 0x8b,
-    0x15, 0xd7, 0x74, 0xd0, 0x5e, 0xd6, 0x21, 0x70, 0x59, 0x90, 0x5d, 0x7d, 0x29, 0x53, 0x3f, 0x9f,
-];
-
-/// 四层锚点，按 `root → targets → snapshot → timestamp` 顺序。
-///
-/// `verify_chain_full` 要的就是这个顺序的数组。
-pub const CHAIN_ANCHORS: [&[u8; ANCHOR_BYTES]; 4] = [
-    &ROOT_ANCHOR,
-    &TARGETS_ANCHOR,
-    &SNAPSHOT_ANCHOR,
-    &TIMESTAMP_ANCHOR,
 ];

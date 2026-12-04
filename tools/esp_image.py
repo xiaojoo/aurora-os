@@ -345,7 +345,8 @@ TUF_REVOKE_MAGIC = b"AURORATR"
 TUF_LAYER_VERSION = 1
 TUF_KEY_ID_BYTES = 16
 TUF_DIGEST_BYTES = 32
-TUF_MAX_TARGETS_KEYS = 4
+TUF_MAX_ROLE_KEYS = 2               # 每角色两把：当前 + 下一把（ADR-342）
+TUF_AUTH_KEY_BYTES = TUF_KEY_ID_BYTES + TUF_DIGEST_BYTES   # 48：KeyId + 公钥摘要
 TUF_MAX_REVOKED = 4
 # 每个角色的测试种子（生产钥匙未配置；与 Rust 测试里 `seed_of` 同值）
 TUF_SEEDS = {1: bytes([1]) * 32, 2: bytes([2]) * 32, 3: bytes([3]) * 32, 4: bytes([4]) * 32}
@@ -433,13 +434,27 @@ def tuf_version_digest(role: int, version: int) -> bytes:
     fill = ((a << 11) | (a >> 21)) & 0xFFFFFFFF
     return head + fill.to_bytes(4, "little") * 7
 
-def tuf_auth_digest(version: int, keys: list[bytes]) -> bytes:
-    """与 `TargetsAuthorization::digest` 同一式。"""
-    buf = bytearray(8 + TUF_MAX_TARGETS_KEYS * TUF_KEY_ID_BYTES + 1)
+def tuf_auth_digest(version: int, by_role: dict[int, list[tuple[bytes, bytes]]]) -> bytes:
+    """与 `RoleAuthorization::digest` 同一式（ADR-342：四角色分槽 + KeyRef）。
+
+    Rust 侧（tuf.rs）：
+      buf = version_le(8) ‖ counts(4) ‖ keys[4 × MAX_ROLE_KEYS × 48] = 396 字节
+      每条记录 48 字节 = KeyId(16) + 公钥摘要(32)
+      out[0..4] = crc32c(buf)，out[4..8] = crc32c(buf[8..])，
+      out[8..32] = crc32c(buf).rotate_left(13) 每 4 字节重复。
+
+    `by_role` 的值是 `[(key_id, pk_digest), ...]` —— **必须带公钥摘要**，
+    否则授权表与层头的 pk_anchor 之间没有约束（攻击者可自带公钥自洽通过）。
+    """
+    buf = bytearray(8 + 4 + 4 * TUF_MAX_ROLE_KEYS * TUF_AUTH_KEY_BYTES)
     buf[0:8] = version.to_bytes(8, "little")
-    buf[8] = len(keys)
-    for i, k in enumerate(keys):
-        buf[9 + i * TUF_KEY_ID_BYTES:9 + (i + 1) * TUF_KEY_ID_BYTES] = k
+    for r in range(4):
+        keys = by_role.get(r + 1, [])
+        buf[8 + r] = len(keys)
+        for i, (kid, pkd) in enumerate(keys):
+            at = 12 + (r * TUF_MAX_ROLE_KEYS + i) * TUF_AUTH_KEY_BYTES
+            buf[at:at + TUF_KEY_ID_BYTES] = kid
+            buf[at + TUF_KEY_ID_BYTES:at + TUF_AUTH_KEY_BYTES] = pkd
     a = tuf_crc32c(bytes(buf))
     b = tuf_crc32c(bytes(buf[8:]))
     head = a.to_bytes(4, "little") + b.to_bytes(4, "little")
@@ -476,15 +491,24 @@ def tuf_layer_full(role: int, version: int, signer: bytes, payload: bytes) -> by
     return hdr + sig + pk
 
 
-def tuf_auth_sector(version: int, keys: list[bytes]) -> bytes:
+def tuf_auth_sector(version: int, by_role: dict[int, list[tuple[bytes, bytes]]]) -> bytes:
+    """授权表扇区：magic(8) ver(2) len(2) version(8) counts(4) + keys(384) = 412，末 4 crc。
+
+    与 `encode_auth` 同一式（ADR-342：四角色分槽 + KeyRef 每条 48 字节）。
+    """
     out = bytearray(SECTOR)
     out[0:8] = TUF_AUTH_MAGIC
     out[8:10] = TUF_LAYER_VERSION.to_bytes(2, "little")
     out[10:12] = SECTOR.to_bytes(2, "little")
     out[16:24] = version.to_bytes(8, "little")
-    out[24] = len(keys)
-    for i, k in enumerate(keys):
-        out[32 + i * TUF_KEY_ID_BYTES:32 + (i + 1) * TUF_KEY_ID_BYTES] = k
+    for r in range(4):
+        keys = by_role.get(r + 1, [])
+        assert len(keys) <= TUF_MAX_ROLE_KEYS, f"角色 {r+1} 的 key 超过 {TUF_MAX_ROLE_KEYS}"
+        out[24 + r] = len(keys)
+        for i, (kid, pkd) in enumerate(keys):
+            at = 28 + (r * TUF_MAX_ROLE_KEYS + i) * TUF_AUTH_KEY_BYTES
+            out[at:at + TUF_KEY_ID_BYTES] = kid
+            out[at + TUF_KEY_ID_BYTES:at + TUF_AUTH_KEY_BYTES] = pkd
     out[SECTOR - 4:SECTOR] = tuf_crc32c(bytes(out[:SECTOR - 4])).to_bytes(4, "little")
     return bytes(out)
 
@@ -508,7 +532,12 @@ TUF_IMAGE = bytes([0xAB]) * TUF_DIGEST_BYTES
 
 def tuf_region() -> bytes:
     """整条链的 198 扇区（四层 + 授权 + 吊销），与 Rust 侧 `full_chain_bytes` 同值。"""
-    auth_digest = tuf_auth_digest(3, [TUF_KEY_B])
+    # ADR-342：授权表要覆盖 targets/snapshot/timestamp 三个角色
+    # 每条记录是 (KeyId, 公钥摘要)：公钥摘要必须与层头的 pk_anchor 一致
+    def keyref(role: int) -> tuple[bytes, bytes]:
+        return (TUF_KEY_B, tuf_anchor(role))
+    by_role = {2: [keyref(2)], 3: [keyref(3)], 4: [keyref(4)]}
+    auth_digest = tuf_auth_digest(3, by_role)
     layers = [
         tuf_layer_full(1, 3, TUF_KEY_A, auth_digest),
         tuf_layer_full(2, 7, TUF_KEY_B, TUF_IMAGE),
@@ -517,7 +546,7 @@ def tuf_region() -> bytes:
     ]
     body = b"".join(layers)
     assert len(body) == TUF_CHAIN_SECTORS * SECTOR
-    region = body + tuf_auth_sector(3, [TUF_KEY_B]) + tuf_revoke_sector([])
+    region = body + tuf_auth_sector(3, by_role) + tuf_revoke_sector([])
     assert len(region) == TUF_REGION_SECTORS * SECTOR
     return region
 

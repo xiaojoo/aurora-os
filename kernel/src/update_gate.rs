@@ -126,14 +126,16 @@ pub fn verify_tuf_chain(floors: [u64; 4]) -> Result<Verified, TufError> {
         auth: &region[4 * layer..4 * layer + SECTOR_BYTES],
         revoked: &region[4 * layer + SECTOR_BYTES..4 * layer + 2 * SECTOR_BYTES],
     };
+    // ADR-342：内核只有 **root 一个锚点**。其余三层的 key 从盘上授权表来，
+    // 所以换非 root 钥不需要重编内核。
     let verified = host_aurorafs::tuf::verify_chain_full(
         chain,
         floors,
-        crate::security::tuf_anchor::CHAIN_ANCHORS,
+        &crate::security::tuf_anchor::ROOT_ANCHOR,
     )
     .map_err(TufError::Chain)?;
     crate::log_info!(
-        "tuf-gate: root={} targets={} snapshot={} timestamp={} 签名=真 锚点=4 区={}扇区 ⇒ true",
+        "tuf-gate: root={} targets={} snapshot={} timestamp={} 签名=真 锚点=1(root) 区={}扇区 ⇒ true",
         verified.root_version, verified.targets_version, verified.snapshot_version,
         verified.timestamp_version, TUF_REGION_SECTORS
     );

@@ -1051,7 +1051,7 @@ public_api = [
   "sign::PATH_BYTES",
   "sign::DIGEST_BYTES",
   "sign::check_package",
-  "tuf_anchor::CHAIN_ANCHORS",
+  "tuf_anchor::ROOT_ANCHOR",
   "sign::covered_path",
   "sign::path_in_field",
   "sign::signed_msg",

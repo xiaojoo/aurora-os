@@ -151,26 +151,98 @@ pub fn verify_role(
 pub const LAMPORT_SIG_BYTES: usize = crate::lamport::SIG_BYTES;
 /// Lamport 公钥的字节数（512 × 32 = 16384）。
 pub const LAMPORT_PK_BYTES: usize = crate::lamport::PK_BYTES;
-/// root 授权的 targets key 列表 + 版本。Root 层签的就是它的摘要。
+/// 授权表里的一条 key 记录：**KeyId + 公钥摘要**。
+///
+/// **为什么必须有公钥摘要**（ADR-342 决策 2，2026-12-05 修）：
+/// 只记 `KeyId` 的话，它与层头里的 `pk_anchor` **毫无约束** ——
+/// 而验签用的恰恰是 `pk_anchor`。于是攻击者可以：
+///
+/// 1. 生成自己的 keypair；
+/// 2. 把公钥写到盘上；
+/// 3. 把层头的 `pk_anchor` 设成 `sha256(自己的公钥)`；
+/// 4. 用自己的私钥签名。
+///
+/// **自洽，全部通过** —— 因为没有任何东西把「授权表说谁可信」与「层头说自己是哪把公钥」绑起来。
+///
+/// 记上公钥摘要之后，验证必须同时满足：
+/// - `authorizes(role, signer)`：这条记录的 KeyId 被授权；
+/// - `sha256(盘上公钥) == 这条记录的 pk_digest`：公钥与授权表说的一致。
+///
+/// 攻击者要伪造第二条必须找到 SHA-256 原像。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TargetsAuthorization {
-    pub version: u64,
-    pub keys: [KeyId; MAX_TARGETS_KEYS],
-    pub key_count: usize,
+pub struct KeyRef {
+    /// 人读的标签（也用于结构判据里的 signer 比对）。
+    pub id: KeyId,
+    /// 这把 key 的公钥摘要。**验证时核的就是它。**
+    pub pk_digest: [u8; DIGEST_BYTES],
 }
 
-pub const MAX_TARGETS_KEYS: usize = 4;
+impl KeyRef {
+    pub const EMPTY: Self = Self { id: [0u8; KEY_ID_BYTES], pk_digest: [0u8; DIGEST_BYTES] };
 
-impl TargetsAuthorization {
-    pub const EMPTY: Self = Self { version: 0, keys: [[0u8; KEY_ID_BYTES]; MAX_TARGETS_KEYS], key_count: 0 };
+    /// 由公钥摘要造一条记录（KeyId 取摘要前 16 字节，稳定且可复现）。
+    pub fn from_pk_digest(pk_digest: [u8; DIGEST_BYTES]) -> Self {
+        let mut id = [0u8; KEY_ID_BYTES];
+        id.copy_from_slice(&pk_digest[..KEY_ID_BYTES]);
+        Self { id, pk_digest }
+    }
+
+    /// 显式给 id（测试与「key id 与摘要无关」的旧形状用）。
+    pub const fn with_id(id: KeyId, pk_digest: [u8; DIGEST_BYTES]) -> Self {
+        Self { id, pk_digest }
+    }
+}
+
+/// root 授权给**各角色**的 key 列表 + 版本。Root 层签的就是它的摘要。
+///
+/// **2026-12-05 改（ADR-342）**：原来叫 `TargetsAuthorization`，只列 targets 的 key。
+/// 那意味着 snapshot 与 timestamp **没有授权链** —— 它们换钥必须改内核锚点，
+/// 而锚点嵌 .rodata ⇒ 换 seed 要重编内核。
+///
+/// 标准 TUF 的语义是「root 授权**所有**下层角色」。现在补齐。
+///
+/// **按角色分槽而不是一张扁平表**：扁平表要靠「这个 key 给哪个角色」的额外标注，
+/// 而标注本身可伪造。分槽后 `authorizes(role, key)` 直接查，少一处可错语义。
+///
+/// **每条记录带公钥摘要**（`KeyRef`）：只记 KeyId 的话，它与层头的 `pk_anchor`
+/// 毫无约束，攻击者可以自带公钥 + 自带锚点自洽通过（见 `KeyRef` 的说明）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoleAuthorization {
+    pub version: u64,
+    /// 四个角色各自的授权 key。下标 = `role_byte(role) - 1`。
+    pub keys: [[KeyRef; MAX_ROLE_KEYS]; 4],
+    pub counts: [usize; 4],
+}
+
+/// 每个角色最多几把 key。两把 = 「当前 + 下一把」，够做一次平滑轮换。
+pub const MAX_ROLE_KEYS: usize = 2;
+
+impl RoleAuthorization {
+    pub const EMPTY: Self = Self {
+        version: 0,
+        keys: [[KeyRef::EMPTY; MAX_ROLE_KEYS]; 4],
+        counts: [0; 4],
+    };
+
+    /// 第 `role` 个角色的槽位下标。
+    #[inline]
+    fn slot(role: Role) -> usize {
+        usize::from(role_byte(role)) - 1
+    }
 
     pub fn digest(&self) -> [u8; DIGEST_BYTES] {
-        let mut buf = [0u8; 8 + MAX_TARGETS_KEYS * KEY_ID_BYTES + 1];
+        let mut buf = [0u8; 8 + 4 + 4 * MAX_ROLE_KEYS * (KEY_ID_BYTES + DIGEST_BYTES)];
         buf[..8].copy_from_slice(&self.version.to_le_bytes());
-        buf[8] = self.key_count as u8;
-        for (i, key) in self.keys[..self.key_count.min(MAX_TARGETS_KEYS)].iter().enumerate() {
-            let at = 9 + i * KEY_ID_BYTES;
-            buf[at..at + KEY_ID_BYTES].copy_from_slice(key);
+        for r in 0..4 {
+            buf[8 + r] = self.counts[r] as u8;
+        }
+        for r in 0..4 {
+            for i in 0..self.counts[r].min(MAX_ROLE_KEYS) {
+                let at = 12 + (r * MAX_ROLE_KEYS + i) * (KEY_ID_BYTES + DIGEST_BYTES);
+                buf[at..at + KEY_ID_BYTES].copy_from_slice(&self.keys[r][i].id);
+                buf[at + KEY_ID_BYTES..at + KEY_ID_BYTES + DIGEST_BYTES]
+                    .copy_from_slice(&self.keys[r][i].pk_digest);
+            }
         }
         let mut out = [0u8; DIGEST_BYTES];
         let a = crc32c(&buf).to_le_bytes();
@@ -184,10 +256,39 @@ impl TargetsAuthorization {
         out
     }
 
-    pub fn authorizes(&self, key: &KeyId) -> bool {
-        self.keys[..self.key_count.min(MAX_TARGETS_KEYS)].iter().any(|k| k == key)
+    /// 这一把 key 是否被授权**签这个角色**。
+    ///
+    /// **按角色查，不是全局查** —— 一个被授权签 targets 的 key，**不能**拿去签 snapshot。
+    pub fn authorizes(&self, role: Role, key: &KeyId) -> bool {
+        let s = Self::slot(role);
+        self.keys[s][..self.counts[s].min(MAX_ROLE_KEYS)].iter().any(|k| k.id == *key)
+    }
+
+    /// 这个角色被授权的那把 key 的**公钥摘要**。
+    ///
+    /// 验证时用它核盘上公钥 —— 这是「授权表说谁可信」与「层头说自己是哪把公钥」之间
+    /// 唯一的约束点。找不到就 `Unauthorized`。
+    pub fn pk_digest_for(&self, role: Role, key: &KeyId) -> Option<[u8; DIGEST_BYTES]> {
+        let s = Self::slot(role);
+        self.keys[s][..self.counts[s].min(MAX_ROLE_KEYS)]
+            .iter()
+            .find(|k| k.id == *key)
+            .map(|k| k.pk_digest)
+    }
+
+    /// 给某个角色授权一把 key。
+    pub fn authorize(&mut self, role: Role, key: KeyRef) -> Result<(), ChainError> {
+        let s = Self::slot(role);
+        if self.counts[s] >= MAX_ROLE_KEYS {
+            return Err(ChainError::Shape);
+        }
+        self.keys[s][self.counts[s]] = key;
+        self.counts[s] += 1;
+        Ok(())
     }
 }
+
+/// 每个角色最多几把 key。两把 = 「当前 + 下一把」，够做一次平滑轮换。
 
 /// root 层的吊销表：被吊销的 key 签的任何东西一律拒绝。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,7 +339,7 @@ fn check_layer(
     layer: &SignedRole,
     expect_role: Role,
     expected_payload: &[u8; DIGEST_BYTES],
-    authorized_by: Option<&TargetsAuthorization>,
+    auth: Option<&RoleAuthorization>,
     revoked: &RevocationList,
     floor: u64,
 ) -> Result<(), ChainError> {
@@ -254,8 +355,10 @@ fn check_layer(
     if revoked.is_revoked(&layer.signer) {
         return Err(ChainError::Revoked);
     }
-    if let Some(auth) = authorized_by {
-        if !auth.authorizes(&layer.signer) {
+    // **按角色授权**（ADR-342）：一个被授权签 targets 的 key，不能拿去签 snapshot。
+    // root 层不查授权表 —— 它是信任根，靠锚点。
+    if let Some(a) = auth {
+        if !a.authorizes(expect_role, &layer.signer) {
             return Err(ChainError::Unauthorized);
         }
     }
@@ -273,29 +376,33 @@ fn check_layer(
 
 /// 逐层验证。**任一层失败即整体失败**，不降级、不跳过、不「部分可信」。
 ///
-/// `auth` 是 root 授权的 targets key 列表（它自己的摘要必须等于 root 层签的那个）。
+/// `auth` 是 root 授权给**四个角色**的 key 列表（它自己的摘要必须等于 root 层签的那个）。
 /// `floors` 是四层各自的最低可接受版本（防回滚）；传 0 表示不设限。
+///
+/// **ADR-342：授权链补齐。** 原来只有 targets 查授权表，snapshot 与 timestamp 是 `None`
+/// —— 那意味着它们换钥必须改内核锚点。现在三层都查授权表，
+/// 只有 root 靠锚点（它是信任根，本该如此）。
 pub fn verify_chain(
     chain: &Chain,
-    auth: &TargetsAuthorization,
+    auth: &RoleAuthorization,
     revoked: &RevocationList,
     floors: [u64; 4],
 ) -> Result<Verified, ChainError> {
-    // 1) root 签的是 targets 授权表的摘要
+    // 1) root 签的是整张授权表的摘要。root 不查授权表 —— 它靠锚点。
     let auth_digest = auth.digest();
     check_layer(&chain.root, Role::Root, &auth_digest, None, revoked, floors[0])?;
 
-    // 2) targets 由 root 授权的 key 签，签的是镜像摘要
+    // 2) targets 由 root 授权给 targets 的 key 签，签的是镜像摘要
     let image_digest = chain.targets.payload_digest;
     check_layer(&chain.targets, Role::Targets, &image_digest, Some(auth), revoked, floors[1])?;
 
     // 3) snapshot 签的是 targets 的**版本号**摘要
     let targets_version_digest = version_digest(Role::Targets, chain.targets.version);
-    check_layer(&chain.snapshot, Role::Snapshot, &targets_version_digest, None, revoked, floors[2])?;
+    check_layer(&chain.snapshot, Role::Snapshot, &targets_version_digest, Some(auth), revoked, floors[2])?;
 
     // 4) timestamp 签的是 snapshot 的**版本号**摘要
     let snapshot_version_digest = version_digest(Role::Snapshot, chain.snapshot.version);
-    check_layer(&chain.timestamp, Role::Timestamp, &snapshot_version_digest, None, revoked, floors[3])?;
+    check_layer(&chain.timestamp, Role::Timestamp, &snapshot_version_digest, Some(auth), revoked, floors[3])?;
 
     Ok(Verified {
         image_digest,
@@ -501,27 +608,47 @@ pub fn decode_layer(bytes: &[u8]) -> Result<SignedRole, SectorError> {
 
 pub const AUTH_MAGIC: &[u8; 8] = b"AURORATA";
 
-/// 授权表扇区：magic(8) ver(2) len(2) version(8) count(1) pad(7) keys(4×16) = 96，末 4 字节 crc。
-pub fn encode_auth(auth: &TargetsAuthorization, out: &mut [u8; SECTOR_BYTES]) -> Result<(), SectorError> {
-    if auth.key_count > MAX_TARGETS_KEYS {
-        return Err(SectorError::Count);
+/// 授权表扇区：magic(8) ver(2) len(2) version(8) counts(4) + keys(4×2×48 = 384) = 412，
+/// 其余填零，末 4 字节 crc32c。
+///
+/// **2026-12-05 改（ADR-342）**：每条记录从 `KeyId(16)` 涨到 `KeyRef(16+32=48)` ——
+/// 多出来的 32 字节是**公钥摘要**。没有它，授权表与层头的 `pk_anchor` 毫无约束，
+/// 攻击者可以自带公钥 + 自带锚点自洽通过。
+pub const AUTH_COUNTS_OFF: usize = 24;
+pub const AUTH_KEYS_OFF: usize = 28;
+/// 一条记录的字节数：KeyId + 公钥摘要。
+pub const AUTH_KEY_BYTES: usize = KEY_ID_BYTES + DIGEST_BYTES;
+pub const AUTH_BYTES: usize = AUTH_KEYS_OFF + 4 * MAX_ROLE_KEYS * AUTH_KEY_BYTES;
+
+pub fn encode_auth(auth: &RoleAuthorization, out: &mut [u8; SECTOR_BYTES]) -> Result<(), SectorError> {
+    for r in 0..4 {
+        if auth.counts[r] > MAX_ROLE_KEYS {
+            return Err(SectorError::Count);
+        }
+    }
+    if AUTH_BYTES > LAYER_CHECKSUM_OFFSET {
+        return Err(SectorError::Length);
     }
     out.fill(0);
     out[..8].copy_from_slice(AUTH_MAGIC);
     out[8..10].copy_from_slice(&LAYER_VERSION.to_le_bytes());
     out[10..12].copy_from_slice(&(SECTOR_BYTES as u16).to_le_bytes());
     out[16..24].copy_from_slice(&auth.version.to_le_bytes());
-    out[24] = auth.key_count as u8;
-    for (i, key) in auth.keys[..auth.key_count].iter().enumerate() {
-        let at = 32 + i * KEY_ID_BYTES;
-        out[at..at + KEY_ID_BYTES].copy_from_slice(key);
+    for r in 0..4 {
+        out[AUTH_COUNTS_OFF + r] = auth.counts[r] as u8;
+        for i in 0..auth.counts[r] {
+            let at = AUTH_KEYS_OFF + (r * MAX_ROLE_KEYS + i) * AUTH_KEY_BYTES;
+            out[at..at + KEY_ID_BYTES].copy_from_slice(&auth.keys[r][i].id);
+            out[at + KEY_ID_BYTES..at + AUTH_KEY_BYTES]
+                .copy_from_slice(&auth.keys[r][i].pk_digest);
+        }
     }
     let checksum = crc32c(&out[..LAYER_CHECKSUM_OFFSET]);
     out[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
     Ok(())
 }
 
-pub fn decode_auth(bytes: &[u8]) -> Result<TargetsAuthorization, SectorError> {
+pub fn decode_auth(bytes: &[u8]) -> Result<RoleAuthorization, SectorError> {
     if bytes.len() != SECTOR_BYTES {
         return Err(SectorError::Length);
     }
@@ -534,13 +661,17 @@ pub fn decode_auth(bytes: &[u8]) -> Result<TargetsAuthorization, SectorError> {
     if u16::from_le_bytes([bytes[10], bytes[11]]) != SECTOR_BYTES as u16 {
         return Err(SectorError::Length);
     }
-    let count = bytes[24] as usize;
-    if count > MAX_TARGETS_KEYS {
-        return Err(SectorError::Count);
+    let mut counts = [0usize; 4];
+    for r in 0..4 {
+        let c = bytes[AUTH_COUNTS_OFF + r] as usize;
+        if c > MAX_ROLE_KEYS {
+            return Err(SectorError::Count);
+        }
+        counts[r] = c;
     }
+    // 保留区：12..16 与「最后一条记录之后到 crc 之前」都必须全零
     if bytes[12..16].iter().any(|b| *b != 0)
-        || bytes[25..32].iter().any(|b| *b != 0)
-        || bytes[32 + count * KEY_ID_BYTES..LAYER_CHECKSUM_OFFSET].iter().any(|b| *b != 0)
+        || bytes[AUTH_BYTES..LAYER_CHECKSUM_OFFSET].iter().any(|b| *b != 0)
     {
         return Err(SectorError::Reserved);
     }
@@ -553,12 +684,17 @@ pub fn decode_auth(bytes: &[u8]) -> Result<TargetsAuthorization, SectorError> {
     }
     let mut version = [0u8; 8];
     version.copy_from_slice(&bytes[16..24]);
-    let mut out = TargetsAuthorization::EMPTY;
+    let mut out = RoleAuthorization::EMPTY;
     out.version = u64::from_le_bytes(version);
-    out.key_count = count;
-    for i in 0..count {
-        let at = 32 + i * KEY_ID_BYTES;
-        out.keys[i].copy_from_slice(&bytes[at..at + KEY_ID_BYTES]);
+    out.counts = counts;
+    for r in 0..4 {
+        for i in 0..counts[r] {
+            let at = AUTH_KEYS_OFF + (r * MAX_ROLE_KEYS + i) * AUTH_KEY_BYTES;
+            out.keys[r][i].id.copy_from_slice(&bytes[at..at + KEY_ID_BYTES]);
+            out.keys[r][i]
+                .pk_digest
+                .copy_from_slice(&bytes[at + KEY_ID_BYTES..at + AUTH_KEY_BYTES]);
+        }
     }
     Ok(out)
 }
@@ -727,13 +863,23 @@ pub struct ChainBytes<'a> {
 
 /// 逐层拆 + 结构校验 + 真实验签。**任一层失败即整体失败**。
 ///
-/// `anchors` 是四层各自的内置公钥摘要（root/targets/snapshot/timestamp 顺序）。
-/// 为什么每层一个锚点而不是共用一把：TUF 的本意就是每层可以换钥，
-/// 共用一把等于把四层的密钥风险合成一层。
+/// `root_anchor` 是**唯一的内置锚点**（root 公钥的 SHA-256）。
+/// 其余三层的 key 从盘上的授权表来 —— 这是 ADR-342 的核心：
+/// **换非 root 钥只需改授权表（盘上），不需要重编内核。**
+///
+/// 验证顺序（结构在前：结构不过就不必烧 256 次哈希）：
+/// 1. `verify_chain` 跑结构判据（角色顺序、版本单调、**按角色授权**、吊销）；
+/// 2. root 层：`sha256(盘上公钥) == root_anchor` → 逐比特验原像；
+/// 3. 其余三层：**`sha256(盘上公钥) == 授权表里该角色的 pk_digest`** → 逐比特验原像。
+///
+/// **第 3 步是这条链的安全支点**（ADR-342 决策 2）：
+/// 若用层头自己的 `pk_anchor` 去核，攻击者可以自带公钥 + 自带锚点 + 自带签名，
+/// 三者自洽通过 —— 而授权表里的 `pk_digest` 把「授权表说谁可信」与
+/// 「盘上公钥是哪一把」绑起来，伪造它要找到 SHA-256 原像。
 pub fn verify_chain_full(
     bytes: ChainBytes<'_>,
     floors: [u64; 4],
-    anchors: [&[u8; DIGEST_BYTES]; 4],
+    root_anchor: &[u8; DIGEST_BYTES],
 ) -> Result<Verified, ChainError> {
     let root_parts = decode_layer_full(bytes.root).map_err(|_| ChainError::Shape)?;
     let targets_parts = decode_layer_full(bytes.targets).map_err(|_| ChainError::Shape)?;
@@ -750,15 +896,27 @@ pub fn verify_chain_full(
     };
     // 先跑结构校验（同一份代码，不复制判据）
     let verified = verify_chain(&chain, &auth, &revoked, floors)?;
-    // 再逐层验签。**顺序固定**：结构不过就不必烧 256 次哈希。
-    let pairs = [
-        (&root_parts, anchors[0]),
-        (&targets_parts, anchors[1]),
-        (&snapshot_parts, anchors[2]),
-        (&timestamp_parts, anchors[3]),
+
+    // root：唯一用内核锚点核的一层
+    if verify_layer_signature(&root_parts.layer, root_parts.sig, root_parts.pk, root_anchor).is_err() {
+        return Err(ChainError::Signature);
+    }
+    // 其余三层：用**授权表里该角色的公钥摘要**核
+    let rest: [(&LayerParts, Role); 3] = [
+        (&targets_parts, Role::Targets),
+        (&snapshot_parts, Role::Snapshot),
+        (&timestamp_parts, Role::Timestamp),
     ];
-    for (parts, anchor) in pairs {
-        if verify_layer_signature(&parts.layer, parts.sig, parts.pk, anchor).is_err() {
+    for (parts, role) in rest {
+        let Some(want) = auth.pk_digest_for(role, &parts.layer.signer) else {
+            // 结构校验已经查过 authorizes()，走到这里说明授权表与层不一致
+            return Err(ChainError::Unauthorized);
+        };
+        // 层头自称的 pk_anchor 必须与授权表一致（否则「层头说自己是哪把公钥」没人核）
+        if parts.layer.pk_anchor != want {
+            return Err(ChainError::Signature);
+        }
+        if verify_layer_signature(&parts.layer, parts.sig, parts.pk, &want).is_err() {
             return Err(ChainError::Signature);
         }
     }
@@ -773,11 +931,34 @@ mod tests {
     const KEY_C: KeyId = [0x33; KEY_ID_BYTES];
     const IMAGE: [u8; DIGEST_BYTES] = [0xAB; DIGEST_BYTES];
 
-    fn auth(version: u64, keys: &[KeyId]) -> TargetsAuthorization {
-        let mut a = TargetsAuthorization::EMPTY;
+    /// 造一张授权表：把 keys 全部授权给 targets（最常用的形状）。
+    ///
+    /// **ADR-342 之后 snapshot 与 timestamp 也要授权**，否则它们会 Unauthorized。
+    /// 这个辅助函数刻意只授 targets —— 需要授别的角色的用例自己调 authorize()，
+    /// 这样「忘了授 snapshot」会红在用例里，而不是被辅助函数掩盖。
+    fn auth(version: u64, keys: &[KeyId]) -> RoleAuthorization {
+        let mut a = RoleAuthorization::EMPTY;
         a.version = version;
-        a.key_count = keys.len();
-        a.keys[..keys.len()].copy_from_slice(keys);
+        for k in keys {
+            a.authorize(Role::Targets, KeyRef::with_id(*k, [0u8; DIGEST_BYTES])).expect("授权表有空间");
+        }
+        a
+    }
+
+    /// 造一张**四角色齐全**的授权表（正常链用这个）。
+    fn auth_all(version: u64, targets: &[KeyId], snapshot: &[KeyId], timestamp: &[KeyId]) -> RoleAuthorization {
+        // pk_digest 由 seed 导出（与层头的 pk_anchor 同源），这样 verify_chain_full 才能核过
+        let mut a = RoleAuthorization::EMPTY;
+        a.version = version;
+        for k in targets {
+            a.authorize(Role::Targets, KeyRef::with_id(*k, anchor_of(Role::Targets))).expect("空间");
+        }
+        for k in snapshot {
+            a.authorize(Role::Snapshot, KeyRef::with_id(*k, anchor_of(Role::Snapshot))).expect("空间");
+        }
+        for k in timestamp {
+            a.authorize(Role::Timestamp, KeyRef::with_id(*k, anchor_of(Role::Timestamp))).expect("空间");
+        }
         a
     }
 
@@ -807,8 +988,9 @@ mod tests {
     }
 
     /// 一条合法的四层链。各用例在这上面改一处，验证只有那一处会让它红。
-    fn good_chain() -> (Chain, TargetsAuthorization, RevocationList) {
-        let auth = auth(3, &[KEY_B]);
+    fn good_chain() -> (Chain, RoleAuthorization, RevocationList) {
+        // ADR-342：三个下层角色都要授权，否则 snapshot/timestamp 会 Unauthorized
+        let auth = auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]);
         let root = signed(Role::Root, 3, KEY_A, auth.digest());
         let targets = signed(Role::Targets, 7, KEY_B, IMAGE);
         let snapshot = signed(Role::Snapshot, 7, KEY_B, version_digest(Role::Targets, 7));
@@ -1018,9 +1200,14 @@ mod tests {
     #[test]
     fn python_generated_sectors_decode_identically() {
         // 第二台仪器：Python 独立生成这六个扇区，Rust 侧解码后必须与链的语义一致。
-        // 夹具已提交在 crates/host-aurorafs/fixtures/（由 Python 独立生成）。
-        // 编译期内嵌：crate 是 no_std，测试里也没有 std::fs。
-        // 夹具缺失时整个测试不编译 —— 那比「静默跳过」好：跳过的测试会假装通过。
+        //
+        // **2026-12-05 改（ADR-342）**：授权表从「只授 targets」变成「四角色分槽」，
+        // 格式从 96 字节涨到 152 字节。夹具已按新格式重生成。
+        //
+        // 注意这个夹具仍是**六扇区**（层头各一扇区，不含签名与公钥）——
+        // 它测的是 `decode_layer`/`decode_auth`/`verify_chain` 这一层（结构校验），
+        // 不是方案 A 的 198 扇区全链。全链的真实验签由
+        // `python_generated_full_chain_verifies` 覆盖 —— 两条各测各的，不互相顶替。
         let bytes: &[u8] = include_bytes!("../fixtures/tuf-sectors.bin");
         assert_eq!(bytes.len(), SECTOR_BYTES * 6, "夹具必须是六个扇区");
         let root = decode_layer(&bytes[0..SECTOR_BYTES]).expect("root 解码");
@@ -1029,6 +1216,10 @@ mod tests {
         let timestamp = decode_layer(&bytes[3 * SECTOR_BYTES..4 * SECTOR_BYTES]).expect("timestamp 解码");
         let auth = decode_auth(&bytes[4 * SECTOR_BYTES..5 * SECTOR_BYTES]).expect("auth 解码");
         let revoked = decode_revocation(&bytes[5 * SECTOR_BYTES..6 * SECTOR_BYTES]).expect("revocation 解码");
+        // ADR-342：三个下层角色都必须被授权，否则 verify_chain 会 Unauthorized
+        assert!(auth.authorizes(Role::Targets, &KEY_B), "targets 未被授权");
+        assert!(auth.authorizes(Role::Snapshot, &KEY_B), "snapshot 未被授权");
+        assert!(auth.authorizes(Role::Timestamp, &KEY_B), "timestamp 未被授权");
         let chain = Chain { root, targets, snapshot, timestamp };
         let v = verify_chain(&chain, &auth, &revoked, [0; 4]).expect("Python 生成的链必须通过");
         assert_eq!(v.image_digest, [0xAB; DIGEST_BYTES]);
@@ -1064,7 +1255,8 @@ mod tests {
         let auth = auth(9, &[KEY_A]);
         let mut s = [0u8; SECTOR_BYTES];
         encode_auth(&auth, &mut s).expect("编码成功");
-        s[24] = (MAX_TARGETS_KEYS + 1) as u8;
+        // ADR-342：counts 现在在偏移 24..28（四个角色各一个字节）
+        s[AUTH_COUNTS_OFF] = (MAX_ROLE_KEYS + 1) as u8;
         let ck = crate::crc32c(&s[..LAYER_CHECKSUM_OFFSET]);
         s[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&ck.to_le_bytes());
         assert_eq!(decode_auth(&s), Err(SectorError::Count));
@@ -1085,7 +1277,8 @@ mod tests {
 
     /// 造一条**带真签名**的四层链的盘上字节（49 扇区/层）。
     fn full_chain_bytes() -> ([u8; CHAIN_SECTORS * SECTOR_BYTES], [[u8; DIGEST_BYTES]; 4]) {
-        let auth = auth(3, &[KEY_B]);
+        // ADR-342：root 签的是**四角色授权表**的摘要，所以要按同一张表算
+        let auth = auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]);
         let root = signed(Role::Root, 3, KEY_A, auth.digest());
         let targets = signed(Role::Targets, 7, KEY_B, IMAGE);
         let snapshot = signed(Role::Snapshot, 7, KEY_B, version_digest(Role::Targets, 7));
@@ -1113,7 +1306,7 @@ mod tests {
         let l = LAYER_SECTORS * SECTOR_BYTES;
         let mut auth_sector = [0u8; SECTOR_BYTES];
         let mut revoke_sector = [0u8; SECTOR_BYTES];
-        encode_auth(&auth(3, &[KEY_B]), &mut auth_sector).expect("auth");
+        encode_auth(&auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]), &mut auth_sector).expect("auth");
         encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
         let bytes = ChainBytes {
             root: &buf[..l],
@@ -1123,8 +1316,7 @@ mod tests {
             auth: &auth_sector,
             revoked: &revoke_sector,
         };
-        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
-        let v = verify_chain_full(bytes, [0; 4], a).expect("真签名链必须通过");
+        let v = verify_chain_full(bytes, [0; 4], &anchors[0]).expect("真签名链必须通过");
         assert_eq!(v.image_digest, IMAGE);
         assert_eq!(v.targets_version, 7);
     }
@@ -1137,7 +1329,7 @@ mod tests {
         buf[l + SECTOR_BYTES] ^= 0x01;
         let mut auth_sector = [0u8; SECTOR_BYTES];
         let mut revoke_sector = [0u8; SECTOR_BYTES];
-        encode_auth(&auth(3, &[KEY_B]), &mut auth_sector).expect("auth");
+        encode_auth(&auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]), &mut auth_sector).expect("auth");
         encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
         let bytes = ChainBytes {
             root: &buf[..l],
@@ -1147,8 +1339,7 @@ mod tests {
             auth: &auth_sector,
             revoked: &revoke_sector,
         };
-        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
-        assert_eq!(verify_chain_full(bytes, [0; 4], a), Err(ChainError::Signature));
+        assert_eq!(verify_chain_full(bytes, [0; 4], &anchors[0]), Err(ChainError::Signature));
     }
 
     #[test]
@@ -1160,7 +1351,7 @@ mod tests {
         buf[pk_at] ^= 0xFF;
         let mut auth_sector = [0u8; SECTOR_BYTES];
         let mut revoke_sector = [0u8; SECTOR_BYTES];
-        encode_auth(&auth(3, &[KEY_B]), &mut auth_sector).expect("auth");
+        encode_auth(&auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]), &mut auth_sector).expect("auth");
         encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
         let bytes = ChainBytes {
             root: &buf[..l],
@@ -1170,19 +1361,22 @@ mod tests {
             auth: &auth_sector,
             revoked: &revoke_sector,
         };
-        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
-        assert_eq!(verify_chain_full(bytes, [0; 4], a), Err(ChainError::Signature));
+        assert_eq!(verify_chain_full(bytes, [0; 4], &anchors[0]), Err(ChainError::Signature));
     }
 
     #[test]
     fn full_chain_rejects_wrong_anchor() {
-        // 锚点错一个字节 ⇒ 也必须是 Signature（不能"锚点松一点"就放过）
+        // 锚点错一个字节 ⇒ 必须是 Signature（不能"锚点松一点"就放过）。
+        //
+        // **ADR-342 之后只有 root 一个锚点**，所以要改的是 anchors[0]。
+        // 改 anchors[1]（targets 的）已经没意义 —— 那个锚点不再被内核用，
+        // 下层三层的公钥摘要从盘上授权表来。
         let (buf, mut anchors) = full_chain_bytes();
-        anchors[1][0] ^= 0x01;
+        anchors[0][0] ^= 0x01;
         let l = LAYER_SECTORS * SECTOR_BYTES;
         let mut auth_sector = [0u8; SECTOR_BYTES];
         let mut revoke_sector = [0u8; SECTOR_BYTES];
-        encode_auth(&auth(3, &[KEY_B]), &mut auth_sector).expect("auth");
+        encode_auth(&auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]), &mut auth_sector).expect("auth");
         encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
         let bytes = ChainBytes {
             root: &buf[..l],
@@ -1192,8 +1386,7 @@ mod tests {
             auth: &auth_sector,
             revoked: &revoke_sector,
         };
-        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
-        assert_eq!(verify_chain_full(bytes, [0; 4], a), Err(ChainError::Signature));
+        assert_eq!(verify_chain_full(bytes, [0; 4], &anchors[0]), Err(ChainError::Signature));
     }
 
     #[test]
@@ -1237,9 +1430,9 @@ mod tests {
         };
         // 锚点由 Python 同一套 seed 导出，这里用 Rust 自己再算一遍 ——
         // **两边算出来必须一样**，否则 cross test 会红在锚点上而不是签名上。
+        // ADR-342：内核只有 root 一个锚点；其余三层的公钥摘要从盘上授权表来
         let anchors = anchor_of_seeds();
-        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
-        let v = verify_chain_full(chain, [0; 4], a).expect("Python 生成的真签名链必须通过");
+        let v = verify_chain_full(chain, [0; 4], &anchors[0]).expect("Python 生成的真签名链必须通过");
         assert_eq!(v.image_digest, IMAGE);
         assert_eq!(v.root_version, 3);
         assert_eq!(v.targets_version, 7);
@@ -1290,5 +1483,147 @@ mod tests {
         }
         // 满了之后再记：Shape（不是静默丢弃）
         assert_eq!(u.record(Role::Root, 999, &a), Err(ChainError::Shape));
+    }
+    // ---- ADR-342：授权链补齐与轮换 ----
+
+    /// **本片最关键的一格**：一个被授权签 targets 的 key，**不能**拿去签 snapshot。
+    ///
+    /// 这就是「按角色分槽」与「一张扁平表」的区别。扁平表要靠额外标注区分角色，
+    /// 而标注本身可伪造；分槽后 `authorizes(role, key)` 直接查。
+    #[test]
+    fn key_authorized_for_targets_cannot_sign_snapshot() {
+        // 只把 KEY_B 授权给 targets，snapshot 一把都不授
+        let mut auth = RoleAuthorization::EMPTY;
+        auth.version = 3;
+        auth.authorize(Role::Targets, KeyRef::with_id(KEY_B, anchor_of(Role::Targets))).expect("空间");
+        auth.authorize(Role::Timestamp, KeyRef::with_id(KEY_B, anchor_of(Role::Timestamp))).expect("空间");
+        // snapshot **故意不授**
+
+        let root = signed(Role::Root, 3, KEY_A, auth.digest());
+        let targets = signed(Role::Targets, 7, KEY_B, IMAGE);
+        let snapshot = signed(Role::Snapshot, 7, KEY_B, version_digest(Role::Targets, 7));
+        let timestamp = signed(Role::Timestamp, 7, KEY_B, version_digest(Role::Snapshot, 7));
+        let chain = Chain { root, targets, snapshot, timestamp };
+        // KEY_B 能签 targets，但不能签 snapshot ⇒ Unauthorized
+        assert_eq!(
+            verify_chain(&chain, &auth, &RevocationList::EMPTY, [0; 4]),
+            Err(ChainError::Unauthorized)
+        );
+    }
+
+    /// 换 targets 钥：改授权表 + 重签 root + 重签 targets ⇒ 通过。
+    ///
+    /// **这条证明「换非 root 钥不需要改内核」** —— 内核里只有 ROOT_ANCHOR，
+    /// 而这里 root 的公钥没变，只有 targets 的 KeyId 与授权表变了。
+    #[test]
+    fn rotating_targets_key_needs_only_auth_table_change() {
+        let old_auth = auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]);
+        // 换 targets 钥：KEY_B -> KEY_C
+        let new_auth = auth_all(4, &[KEY_C], &[KEY_B], &[KEY_B]);
+        let root = signed(Role::Root, 4, KEY_A, new_auth.digest());
+        let targets = signed(Role::Targets, 8, KEY_C, IMAGE);
+        let snapshot = signed(Role::Snapshot, 8, KEY_B, version_digest(Role::Targets, 8));
+        let timestamp = signed(Role::Timestamp, 8, KEY_B, version_digest(Role::Snapshot, 8));
+        let chain = Chain { root, targets, snapshot, timestamp };
+        assert!(verify_chain(&chain, &new_auth, &RevocationList::EMPTY, [0; 4]).is_ok());
+        // 旧授权表不认 KEY_C ⇒ Unauthorized
+        assert_eq!(
+            verify_chain(&chain, &old_auth, &RevocationList::EMPTY, [0; 4]),
+            Err(ChainError::DigestMismatch),
+            "旧授权表的摘要与 root 签的不同 ⇒ 先撞 DigestMismatch"
+        );
+    }
+
+    /// 授权表按角色分槽：同一把 key 授给两个角色，两个都能签；但槽位不串。
+    #[test]
+    fn authorization_slots_do_not_leak_between_roles() {
+        let mut a = RoleAuthorization::EMPTY;
+        a.version = 1;
+        a.authorize(Role::Targets, KeyRef::with_id(KEY_A, anchor_of(Role::Targets))).expect("空间");
+        a.authorize(Role::Snapshot, KeyRef::with_id(KEY_B, anchor_of(Role::Snapshot))).expect("空间");
+        assert!(a.authorizes(Role::Targets, &KEY_A));
+        assert!(!a.authorizes(Role::Snapshot, &KEY_A), "KEY_A 只授给 targets");
+        assert!(a.authorizes(Role::Snapshot, &KEY_B));
+        assert!(!a.authorizes(Role::Targets, &KEY_B), "KEY_B 只授给 snapshot");
+        // root 从不查授权表
+        assert!(!a.authorizes(Role::Root, &KEY_A));
+    }
+
+    /// 授权表扇区往返（新格式 152 字节）。
+    #[test]
+    fn role_auth_sector_roundtrip() {
+        let a = auth_all(5, &[KEY_A, KEY_B], &[KEY_C], &[KEY_A]);
+        let mut s = [0u8; SECTOR_BYTES];
+        encode_auth(&a, &mut s).expect("编码");
+        let back = decode_auth(&s).expect("解码");
+        assert_eq!(back, a);
+        assert_eq!(back.counts, [0, 2, 1, 1], "targets 两把、snapshot 一把、timestamp 一把");
+    }
+    /// **ADR-342 的安全支点负样本**：攻击者自带公钥 + 自带锚点 + 自带签名。
+    ///
+    /// 这是本片修掉的真漏洞的形状：如果验证时用**层头自己的 pk_anchor** 去核，
+    /// 攻击者可以生成自己的 keypair、把公钥写到盘上、把层头锚点设成自己公钥的摘要、
+    /// 用自己的私钥签名 —— 三者自洽，全部通过。
+    ///
+    /// 现在验证用的是**授权表里的 pk_digest**，伪造它要找到 SHA-256 原像。
+    #[test]
+    fn self_consistent_attacker_key_is_rejected() {
+        // 攻击者的 seed（与任何角色的测试种子都不同）
+        let evil_seed = [0xEEu8; DIGEST_BYTES];
+        let mut evil_pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(&evil_seed, &mut evil_pk);
+        let evil_anchor = crate::sha256::digest(&evil_pk);
+
+        // 授权表只授 KEY_B 给 targets，pk_digest 是**真** targets 公钥的摘要
+        let auth = auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]);
+
+        // 攻击者造一条自洽的 targets 层：
+        //   signer = KEY_B（授权表里有这个 id）
+        //   pk_anchor = sha256(自己的公钥)  <- 自洽！
+        //   签名用自己的私钥
+        let evil_targets = SignedRole {
+            role: Role::Targets,
+            version: 7,
+            signer: KEY_B,
+            payload_digest: IMAGE,
+            pk_anchor: evil_anchor,
+        };
+        let root = signed(Role::Root, 3, KEY_A, auth.digest());
+        let snapshot = signed(Role::Snapshot, 7, KEY_B, version_digest(Role::Targets, 7));
+        let timestamp = signed(Role::Timestamp, 7, KEY_B, version_digest(Role::Snapshot, 7));
+
+        // 装成盘上字节
+        let mut buf = [0u8; CHAIN_SECTORS * SECTOR_BYTES];
+        let layers = [root, evil_targets, snapshot, timestamp];
+        for (i, layer) in layers.iter().enumerate() {
+            let seed = if i == 1 { evil_seed } else { seed_of(layer.role) };
+            let mut pk = [0u8; LAMPORT_PK_BYTES];
+            crate::lamport::derive_pk(&seed, &mut pk);
+            let mut sig = [0u8; LAMPORT_SIG_BYTES];
+            sign_role(&seed, layer, &mut sig);
+            let at = i * LAYER_SECTORS * SECTOR_BYTES;
+            encode_layer_full(layer, &sig, &pk, &mut buf[at..at + LAYER_SECTORS * SECTOR_BYTES])
+                .expect("编码");
+        }
+        let mut auth_sector = [0u8; SECTOR_BYTES];
+        let mut revoke_sector = [0u8; SECTOR_BYTES];
+        encode_auth(&auth, &mut auth_sector).expect("auth");
+        encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let bytes = ChainBytes {
+            root: &buf[..l],
+            targets: &buf[l..2 * l],
+            snapshot: &buf[2 * l..3 * l],
+            timestamp: &buf[3 * l..4 * l],
+            auth: &auth_sector,
+            revoked: &revoke_sector,
+        };
+        // root 锚点用真的（攻击者换不了内核）
+        let root_anchor = anchor_of(Role::Root);
+        assert_eq!(
+            verify_chain_full(bytes, [0; 4], &root_anchor),
+            Err(ChainError::Signature),
+            "自带公钥 + 自带锚点 + 自带签名必须被拒（pk_anchor 与授权表的 pk_digest 不符）"
+        );
     }
 }
