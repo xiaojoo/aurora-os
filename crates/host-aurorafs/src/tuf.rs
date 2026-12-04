@@ -85,6 +85,8 @@ pub enum ChainError {
     Empty,
     /// 真实验签被拒（签名对不上 / 公钥摘要对不上锚点）
     Signature,
+    /// 同一把 seed 被用来签了两次同一个 (role, version)（ADR-341）
+    SeedReuse,
 }
 
 /// 一层签名。`payload_digest` 是**被签对象**的摘要：
@@ -350,6 +352,71 @@ pub const LAYER_VERSION: u16 = 1;
 /// （ADR-319 §6 未决 1）。旧注释把这一段写成 `signature(32)`，与代码不符。
 pub const LAYER_CHECKSUM_OFFSET: usize = SECTOR_BYTES - 4;
 
+// ============================================================================
+// ADR-341：Lamport 的「一次性」必须可见，不能静默
+// ============================================================================
+//
+// Lamport 的规则是「同一把 seed 签两条消息就泄露一半密钥」。而当前实现里
+// `TUF_SEEDS` 是四个固定常量，**每次重新生成镜像都用同一把 seed 签新的 version** ——
+// 而 version 进了 `role_message`，所以那是**不同消息**。
+//
+// 也就是说：现状是「每重新生成一次镜像，四把 seed 各泄露一半密钥」，而没有任何地方会说这件事。
+//
+// 本段不实现轮换（那要离线保管 + 每版本导出 + 锚点跟着换 = 重编内核，见 ADR-341 未决 1），
+// 只让「重复用 seed」从静默发生变成一次显式的拒绝。
+
+/// 一条已用过的 `(role, version, 消息摘要)` 记录。
+///
+/// **为什么记消息摘要而不只记 (role, version)**（2026-12-05 修）：
+/// Lamport 的泄露条件是「同一把 seed 签**两条不同消息**」——
+/// 第二次签释放出另一半原像，两半合起来就是完整私钥。
+/// 但**同一把 seed 签同一条消息**两次，释放的是同一批原像，**没有新信息**。
+/// 按 (role, version) 判会把「重新生成同一份镜像」误判成泄露，
+/// 那是假阳性，而且会挡住正常的幂等重建（`build_disk` 调两次就炸）。
+///
+/// **不持久化**：跨进程/跨机器的重复防不住（那要 ADR-011 的可信存储）。
+/// 它防的是「同一次生成里签了两条不同的消息」—— 那才是真泄露。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeedUsage {
+    used: [(u8, u64, [u8; DIGEST_BYTES]); MAX_SEED_USAGE],
+    count: usize,
+}
+
+/// 一次生成里最多记多少条。四层 × 少量版本够用；超了就报 `Shape`（不静默丢）。
+pub const MAX_SEED_USAGE: usize = 16;
+
+impl SeedUsage {
+    pub const EMPTY: Self = Self { used: [(0, 0, [0u8; DIGEST_BYTES]); MAX_SEED_USAGE], count: 0 };
+
+    /// 记一次「用 `role` 的 seed 签了 `version`、消息摘要为 `msg`」。
+    ///
+    /// 同一 `(role, version)` 且**同一消息摘要** ⇒ 幂等，允许（不占新槽）。
+    /// 同一 `(role, version)` 但**不同消息摘要** ⇒ `SeedReuse`（真泄露）。
+    ///
+    /// **为什么在签名方查而不是验签方**：验签方不该知道签名方用的是哪把 seed ——
+    /// 它只看公钥。把这件事放进 `verify_chain_full` 等于让验签方去猜签名方的密钥管理，
+    /// 那是错的边界。
+    pub fn record(&mut self, role: Role, version: u64, msg: &[u8; DIGEST_BYTES]) -> Result<(), ChainError> {
+        let tag = role_byte(role);
+        for &(r, v, m) in self.used[..self.count].iter() {
+            if r == tag && v == version {
+                // 同 role+version：看消息是否相同
+                return if m == *msg { Ok(()) } else { Err(ChainError::SeedReuse) };
+            }
+        }
+        if self.count >= MAX_SEED_USAGE {
+            return Err(ChainError::Shape);
+        }
+        self.used[self.count] = (tag, version, *msg);
+        self.count += 1;
+        Ok(())
+    }
+
+    /// 已记了几条（给调用方打日志用）。
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SectorError {
     Length,
@@ -1187,5 +1254,41 @@ mod tests {
             out[i] = crate::sha256::digest(&pk);
         }
         out
+    }
+    // ---- ADR-341：一次性约束必须可见 ----
+
+    #[test]
+    fn seed_usage_rejects_repeat_of_same_role_and_version() {
+        let mut u = SeedUsage::EMPTY;
+        let a = [0xAAu8; DIGEST_BYTES];
+        let b = [0xBBu8; DIGEST_BYTES];
+        assert_eq!(u.record(Role::Root, 3, &a), Ok(()));
+        assert_eq!(u.count(), 1);
+        // 同一 (role, version) 但**不同消息** ⇒ SeedReuse（真泄露）
+        assert_eq!(u.record(Role::Root, 3, &b), Err(ChainError::SeedReuse));
+        assert_eq!(u.count(), 1, "被拒的记录不该占槽");
+    }
+
+    #[test]
+    fn seed_usage_allows_new_version_and_other_role() {
+        let mut u = SeedUsage::EMPTY;
+        let a = [0xAAu8; DIGEST_BYTES];
+        assert_eq!(u.record(Role::Root, 3, &a), Ok(()));
+        // 同 role 新 version：Lamport 规则下也是新 seed ⇒ 允许
+        assert_eq!(u.record(Role::Root, 4, &a), Ok(()));
+        // 不同 role 同 version：不同 seed ⇒ 允许
+        assert_eq!(u.record(Role::Targets, 3, &a), Ok(()));
+        assert_eq!(u.count(), 3);
+    }
+
+    #[test]
+    fn seed_usage_overflow_is_shape_not_silent() {
+        let mut u = SeedUsage::EMPTY;
+        let a = [0xAAu8; DIGEST_BYTES];
+        for v in 0..MAX_SEED_USAGE as u64 {
+            assert_eq!(u.record(Role::Root, v, &a), Ok(()));
+        }
+        // 满了之后再记：Shape（不是静默丢弃）
+        assert_eq!(u.record(Role::Root, 999, &a), Err(ChainError::Shape));
     }
 }

@@ -373,6 +373,36 @@ def tuf_lamport_pk(role: int) -> bytes:
     return b"".join(hashlib.sha256(it).digest() for it in items)
 
 
+# ---- ADR-341：Lamport 一次性约束必须在生成时可见 ----
+#
+# Lamport 的泄露条件是「同一把 seed 签**两条不同消息**」——
+# 第二次签释放出另一半原像，两半合起来就是完整私钥。
+# 但**同一把 seed 签同一条消息**两次，释放的是同一批原像，没有新信息。
+#
+# 所以这里按 `(role, version, 消息摘要)` 判，不按 `(role, version)`：
+#   · 同 role+version+同摘要 ⇒ 幂等重算，允许
+#   · 同 role+version+不同摘要 ⇒ 真泄露，红
+#
+# 这条断言不实现轮换（那要离线保管 + 每版本导出 + 锚点跟着换 = 重编内核），
+# 只让「同一次生成里签了两条不同消息」从静默变成红。
+TUF_SEED_USAGE: dict[tuple[int, int], bytes] = {}
+
+
+def tuf_record_seed_use(role: int, version: int, msg: bytes) -> None:
+    """记一次 seed 使用。同 (role, version) 但消息不同 ⇒ 抛 AssertionError。"""
+    digest = hashlib.sha256(msg).digest()
+    key = (role, version)
+    prev = TUF_SEED_USAGE.get(key)
+    if prev is None:
+        TUF_SEED_USAGE[key] = digest
+        return
+    assert prev == digest, (
+        f"ADR-341：同一把 seed 被用来签了**两条不同消息** (role={role}, version={version})。"
+        " Lamport 是一次性签名——同 seed 签两条不同消息会泄露一半密钥。"
+        " 换一个 version，或换一把 seed 并同步更新内核锚点。"
+    )
+
+
 def tuf_lamport_sign(role: int, msg: bytes) -> bytes:
     seed = TUF_SEEDS[role]
     d = hashlib.sha256(msg).digest()
@@ -438,7 +468,9 @@ def tuf_layer_full(role: int, version: int, signer: bytes, payload: bytes) -> by
     pk = tuf_lamport_pk(role)
     anchor = hashlib.sha256(pk).digest()
     hdr = tuf_layer_header(role, version, signer, payload, anchor)
-    sig = tuf_lamport_sign(role, tuf_role_message(role, version, signer, payload))
+    msg = tuf_role_message(role, version, signer, payload)
+    tuf_record_seed_use(role, version, msg)
+    sig = tuf_lamport_sign(role, msg)
     assert len(sig) == TUF_LAYER_SIG_SECTORS * SECTOR
     assert len(pk) == TUF_LAYER_PK_SECTORS * SECTOR
     return hdr + sig + pk
