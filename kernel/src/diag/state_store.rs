@@ -61,6 +61,15 @@ pub const LOG_FIXED_OFF: usize = LOG_FIXED;
 pub const KIND_BOOT: u32 = 1;
 pub const KIND_CRASH: u32 = 2;
 pub const KIND_LOG: u32 = 3;
+/// **ADR-342 决策 4（2026-12-05）**：TUF 已用过的 (role, version) 记录。
+///
+/// 为什么需要它：Lamport 是一次性签名，「同一把 seed 签两条不同消息就泄露一半密钥」。
+/// ADR-341 的 SeedUsage 只防**同一进程内**重复；跨启动/跨机器的重复需要一个持久记录。
+///
+/// **诚实的边界**：状态区是**普通扇区**，不是 tamper-evident 存储。
+/// 攻击者能回滚它 ⇒ 这条只能防「自己犯蠢重复签」，**防不住主动攻击者回滚**。
+/// 真正要防回滚需要不可回退存储（TPM NV / eFuse / 远程证明），那是 ADR-011 的范围。
+pub const KIND_TUF_SEED: u32 = 10;
 /// 只给用例用的第三种记录：验"种类过滤"与"共用游标"时不许借用 `KIND_CRASH` ——
 /// 崩溃记录的正文形状是 V2，用 V1 的 28 字节冒充它，测的就不是生产路径的形状了。
 pub const KIND_PROBE: u32 = 9;
@@ -147,6 +156,14 @@ pub enum StoreError {
     Version(u32),
     /// 盘读不回来
     Io(AhciError),
+    /// 条数超过上限（ADR-342：seed 记录最多 MAX_TUF_SEED_RECORDS 条）——
+    /// **不静默截断**，调用方必须处理
+    TooMany,
+    /// 记录种类与期望不符（读 KIND_TUF_SEED 却拿到别的）
+    Kind,
+    /// version 超过 u32（这一格复用 V1 的 28 字节正文，只有 u32 槽位）——
+    /// **显式拒绝，不静默截断**
+    VersionTooLarge,
 }
 
 fn g32(buf: &[u8; SLOT_BYTES], off: usize) -> u32 {
@@ -542,6 +559,38 @@ pub fn write_crash(rec: &CrashRecord) -> Result<(u8, u64), StoreError> {
     Ok((slot, seq))
 }
 
+/// 读回 `KIND_TUF_SEED` 的记录。
+///
+/// **读不到就是读不到**（返回 `Err`），不返回「空列表」——
+/// 「没有记录」与「读失败」是两件事，而后者意味着**不能确认**没有重复用 seed。
+/// 调用方（`update_gate`）按 fail-closed 处理。
+pub fn read_tuf_seed() -> Result<(u8, u64, [TufSeedRecord; MAX_TUF_SEED_RECORDS], usize), StoreError> {
+    let (slot, seq, _) = read(KIND_TUF_SEED)?;
+    let buf = read_body(slot)?;
+    let (seq2, recs, n) = decode_tuf_seed(slot, &buf)?;
+    if seq2 != seq {
+        return Err(StoreError::Torn { slot, why: "头部与正文 seq 不符" });
+    }
+    Ok((slot, seq, recs, n))
+}
+
+/// 写一条 `KIND_TUF_SEED` 记录。条数超上限返回 `TooMany`。
+///
+/// **复用 `write` 而不是自己调 ahci**：那会重复一遍「取端口 + 取游标 + 写扇区」，
+/// 而 `check-module-interfaces` 的 `diagnostics->driver` 环内边棘轮按**站点**计数 ——
+/// 多写一遍就多两个站点（实测 15→17）。棘轮只许减不许增，所以这里必须复用。
+///
+/// 代价是 `encode_tuf_seed` 的条数检查要提前做一次（`write` 收的是 `BootState`，
+/// 看不到条数上限）。这个代价可接受：检查是纯函数，重复一次不影响正确性。
+pub fn write_tuf_seed(recs: &[TufSeedRecord]) -> Result<(u8, u64), StoreError> {
+    // 先按同一条规则校验一遍，拿到 `BootState` 再交给 `write`。
+    // `decode` 的第一个参数是**槽号**（u8），不是种类 —— 这里只借它把字节解回 `BootState`，
+    // 槽号传 0 不影响结果（`decode` 只把它写进错误里）。
+    let buf = encode_tuf_seed(0, recs)?;
+    let (_, _, st) = decode(0, &buf)?;
+    write(KIND_TUF_SEED, &st)
+}
+
 /// 抹掉整块区域：用例要把设备放回"全新镜像"的形状（`.ktests` 的顺序由链接器决定，
 /// 不能让前一跑的残留决定后一跑读到什么）
 /// 写一条"最近日志"。槽位与 `seq` 走同一个游标 ⇒ 三条记录共用一块区、一个计数，
@@ -554,6 +603,106 @@ pub fn write_log(crash_seq: u64, lines: u32, text: &[u8]) -> Result<(u8, u64), S
     let buf = encode_log(seq, crash_seq, lines, text);
     ahci::write_bytes(port, slot_lba(slot), &buf).map_err(StoreError::Io)?;
     Ok((slot, seq))
+}
+
+// ============================================================================
+// ADR-342 决策 4：TUF 已用过的 (role, version) 跨启动记录
+// ============================================================================
+//
+// **为什么单独一格**：`BootState` 是 §9.4 的启动计数，语义是「这台机器连续失败几次」；
+// 把 TUF 的 seed 用量塞进去会让两个不相干的东西共用一个字段，而
+// `boot_guard::decide` 每次启动都写 `BootState` —— 它会把 seed 记录覆盖掉。
+//
+// **为什么是 V1 形状（28 字节 BootState）而不是新 payload**：
+// 记录的种类由 `kind` 分家，正文形状复用 V1 是最小改动 —— 但这意味着字段含义要
+// 重新解释。这里用一个明确的映射而不是"凑巧对上"：
+//
+//   failed_boots  <- 已记录条数（0..=MAX_TRACKED）
+//   good_slot     <- 第 0 条记录的 role 字节
+//   bad_slot      <- 第 0 条记录的 version 低 32 位
+//   last_vector   <- 第 1 条记录的 role 字节
+//   last_cpu      <- 第 1 条记录的 version 低 32 位
+//   last_rip      <- 第 2 条记录的 role/version 打包（高 8 位 role，低 56 位 version）
+//
+// 这形状**丑**，但它是「不加新 payload 格式」的代价，而且下面有编解码函数把它封起来，
+// 调用方看不到这些字段名。ADR-342 未决 4 记了「将来若加 V3 payload 就该改掉」。
+
+/// 跨启动最多记几条。3 条够用：四层里真正会频繁换的是 timestamp/targets，
+/// 而且每多一条就要多占一个字段。超了返回 `StoreError`，**不静默丢**。
+pub const MAX_TUF_SEED_RECORDS: usize = 3;
+
+/// 一条「已用过的 seed」记录。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TufSeedRecord {
+    /// 角色字节（1=root 2=targets 3=snapshot 4=timestamp，与 `tuf::role_byte` 同值）
+    pub role: u8,
+    pub version: u64,
+}
+
+/// 把若干条记录编码成一条 `KIND_TUF_SEED` 槽。
+///
+/// 条数超过 `MAX_TUF_SEED_RECORDS` 返回 `Err(TooMany)` —— 调用方必须处理，不许截断。
+///
+/// **version 必须 < 2^32**，否则返回 `Err(VersionTooLarge)`。
+///
+/// 为什么有这个限制：这一格复用 V1 的 28 字节 `BootState` 正文，
+/// 而里面只有两个 u32（`bad_slot`/`last_cpu`）能装 version。
+/// 第一版**没检查**，测试值 `0xAB_CDEF_1234` 被静默截断成 `0xCDEF_1234`，
+/// 往返当场红 —— 那是好事（用例抓到了），但编码方本该拒绝而不是截断。
+///
+/// TUF 的 version 是 u64，实际取值是小整数；2^32 够用很久。
+/// 真到不够那天应该加 V3 payload，而不是在这里凑。
+pub fn encode_tuf_seed(seq: u64, recs: &[TufSeedRecord]) -> Result<[u8; SLOT_BYTES], StoreError> {
+    if recs.len() > MAX_TUF_SEED_RECORDS {
+        return Err(StoreError::TooMany);
+    }
+    for r in recs {
+        if r.version > u64::from(u32::MAX) {
+            return Err(StoreError::VersionTooLarge);
+        }
+    }
+    let mut st = BootState::default();
+    st.failed_boots = recs.len() as u32;
+    if let Some(r) = recs.first() {
+        st.good_slot = u32::from(r.role);
+        st.bad_slot = r.version as u32;
+    }
+    if let Some(r) = recs.get(1) {
+        st.last_vector = u32::from(r.role);
+        st.last_cpu = r.version as u32;
+    }
+    if let Some(r) = recs.get(2) {
+        // 高 8 位 role，低 32 位 version（**不是 56 位** —— 与上面两个 u32 保持同一宽度，
+        // 否则三条记录的 version 上限不一致，调用方要记三种规则）
+        st.last_rip = (u64::from(r.role) << 32) | r.version;
+    }
+    Ok(encode(KIND_TUF_SEED, seq, &st))
+}
+
+/// 从一条 `KIND_TUF_SEED` 槽解出记录。
+pub fn decode_tuf_seed(slot: u8, buf: &[u8; SLOT_BYTES]) -> Result<(u64, [TufSeedRecord; MAX_TUF_SEED_RECORDS], usize), StoreError> {
+    let (kind, seq, st) = decode(slot, buf)?;
+    if kind != KIND_TUF_SEED {
+        return Err(StoreError::Kind);
+    }
+    let n = st.failed_boots as usize;
+    if n > MAX_TUF_SEED_RECORDS {
+        return Err(StoreError::TooMany);
+    }
+    let mut out = [TufSeedRecord { role: 0, version: 0 }; MAX_TUF_SEED_RECORDS];
+    if n >= 1 {
+        out[0] = TufSeedRecord { role: st.good_slot as u8, version: u64::from(st.bad_slot) };
+    }
+    if n >= 2 {
+        out[1] = TufSeedRecord { role: st.last_vector as u8, version: u64::from(st.last_cpu) };
+    }
+    if n >= 3 {
+        out[2] = TufSeedRecord {
+            role: (st.last_rip >> 32) as u8,
+            version: st.last_rip & 0xFFFF_FFFF,
+        };
+    }
+    Ok((seq, out, n))
 }
 
 pub fn wipe() -> Result<(), StoreError> {

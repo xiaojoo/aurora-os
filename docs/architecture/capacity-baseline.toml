@@ -377,6 +377,22 @@ is_tradeoff = true
 cost = "LoadSegment x 8"
 
 [[const]]
+kernel_const = "MAX_TUF_SEED_RECORDS"
+value = 3
+section = "diag"
+linux_source = "Linux 无等价物（TUF root/targets/snapshot/timestamp 四角色是本项目 ADR-342 引入的）"
+reason = """
+ADR-342 决策 4：跨启动记住「签名方用过的 (role, version)」，防重复用 Lamport seed。
+3 条的理由：这一格复用 V1 的 28 字节 BootState 正文（见 state_store::encode_tuf_seed 的字段映射），
+里面只有 3 个 u32 槽位能装 version（bad_slot / last_cpu / last_rip 的低 32 位）。
+再多就得加 V3 payload —— 那是另一件事。
+**注意**：内核自己**不写**这一格（验签方不该记「验过哪些 version」，那会让机器只能启动一次，
+ADR-342 补记 3 实测撞过）。它只提供格式与读写原语，写入方是签名方工具。
+"""
+is_tradeoff = true
+cost = "TufSeedRecord x 3（每条 9 字节有效载荷，其余是 V1 的字段位）"
+
+[[const]]
 kernel_const = "MAX_MODULES"
 value = 64
 section = "resource"

@@ -139,5 +139,16 @@ pub fn verify_tuf_chain(floors: [u64; 4]) -> Result<Verified, TufError> {
         verified.root_version, verified.targets_version, verified.snapshot_version,
         verified.timestamp_version, TUF_REGION_SECTORS
     );
+    // **ADR-342 决策 4 撤回**（2026-12-05 实施时发现判据本身是错的，见下）：
+    //
+    // 原计划「把本轮 (role, version) 与状态区历史比对，重复即拒启」。
+    // 实测发现那会让这台机器**只能启动一次** —— 同一份镜像每次启动的
+    // (role, version) 完全相同，第二次就被判成「重复用 seed」。
+    //
+    // 错在把「同一条消息被**验**了两次」当成「同一把 seed **签**了两条消息」。
+    // **验签不泄露任何东西**；泄露发生在签名方。内核看不到 seed，也不该猜。
+    //
+    // 内核能做的只有 version 回退检测，那正是 floors 已经在做的事。
+    // 所以这一格不写 —— 见 ADR-342 补记 3。
     Ok(verified)
 }

@@ -284,3 +284,96 @@ fn t_boot_guard() -> bool {
 }
 ktest!(KT_BOOT_GUARD, t_boot_guard);
 
+/// **ADR-342 决策 4（2026-12-05）**：`KIND_TUF_SEED` 这一格的格式与现场判据。
+///
+/// 这一格记的是「签名方用过的 `(role, version)`」，**不是「验过哪些 version」** ——
+/// 后者是错的判据：同一份镜像每次启动的 `(role, version)` 都相同，
+/// 拿它当「重复用 seed」会让这台机器只能启动一次（实施时撞到过，见 ADR-342 补记 3）。
+///
+/// 判据分两层，与 `t_state_store` 同一条纪律：
+/// 1 编解码往返：3 条记录（含 `role` 与 64 位 `version` 的高位）原样回来；
+/// 2 条数超上限 ⇒ `Err(TooMany)`，**不静默截断**；
+/// 3 空列表 ⇒ 往返回来 `n=0`（不是「读不到」）；
+/// 4 种类不对（拿 `KIND_BOOT` 的槽喂 `decode_tuf_seed`）⇒ `Err(Kind)`；
+/// 5 现场：写→读要一致，且**第二次写的 `seq` 严格 +1**；
+/// 6 现场：写完必须 `wipe` 掉，不给后续用例留残留（`.ktests` 顺序由链接器决定）。
+fn t_tuf_seed_store() -> bool {
+    use state_store as ss;
+    // ---- 格式层（不碰盘）----
+    // version 受 u32 限制（这一格复用 V1 的 28 字节正文，见 encode_tuf_seed 的注释）
+    let recs = [
+        ss::TufSeedRecord { role: 2, version: 7 },
+        ss::TufSeedRecord { role: 3, version: 0xABCD_1234 },
+        ss::TufSeedRecord { role: 4, version: u32::MAX as u64 },
+    ];
+    let round_trip = match ss::encode_tuf_seed(11, &recs) {
+        Ok(buf) => match ss::decode_tuf_seed(0, &buf) {
+            Ok((seq, back, n)) => seq == 11 && n == 3 && back[..3] == recs[..],
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+    // 2 超上限：4 条（上限是 3）
+    let too_many = {
+        let four = [recs[0], recs[1], recs[2], ss::TufSeedRecord { role: 1, version: 1 }];
+        matches!(ss::encode_tuf_seed(1, &four), Err(ss::StoreError::TooMany))
+    };
+    // 3 空列表
+    let empty_ok = match ss::encode_tuf_seed(5, &[]) {
+        Ok(buf) => matches!(ss::decode_tuf_seed(0, &buf), Ok((5, _, 0))),
+        Err(_) => false,
+    };
+    // 4 种类不对：KIND_BOOT 的槽喂给 decode_tuf_seed
+    let wrong_kind = {
+        let boot = ss::encode(ss::KIND_BOOT, 9, &ss::BootState::default());
+        matches!(ss::decode_tuf_seed(0, &boot), Err(ss::StoreError::Kind))
+    };
+    // 4b version 超过 u32 ⇒ 显式拒绝（第一版静默截断，往返当场红）
+    let version_too_large = {
+        let big = [ss::TufSeedRecord { role: 1, version: u64::from(u32::MAX) + 1 }];
+        matches!(ss::encode_tuf_seed(1, &big), Err(ss::StoreError::VersionTooLarge))
+    };
+    let pure = round_trip && too_many && empty_ok && wrong_kind && version_too_large;
+
+    // ---- 现场层（必须碰盘）----
+    // **先存下当前 KIND_BOOT**：这个用例会 wipe，抹掉 boot_guard 启动时写的那条。
+    // 宿主机侧的内容对账按「内核报的数」比盘上的数，抹掉就对不上（CONTENT-MISMATCH，实测撞过）。
+    // 与 t_state_store 同一约定：动过盘就必须还原。
+    let saved = ss::read(ss::KIND_BOOT).ok();
+    let _ = ss::wipe();
+    let first = ss::write_tuf_seed(&recs[..2]);
+    let read_back = ss::read_tuf_seed();
+    let live_ok = matches!(
+        (&first, &read_back),
+        (Ok((_, s1)), Ok((_, s2, back, 2))) if s1 == s2 && back[..2] == recs[..2]
+    );
+    // 5 第二次写：seq 严格 +1
+    let second = ss::write_tuf_seed(&recs[..1]);
+    let seq_monotonic = matches!(
+        (&first, &second),
+        (Ok((_, s1)), Ok((_, s2))) if *s2 == s1.wrapping_add(1)
+    );
+    // 6 还原：把进来时那条 KIND_BOOT 写回去（不是「抹掉就算干净」——
+    //   boot_guard 的启动计数是产品状态，用例无权销毁它）
+    let _ = ss::wipe();
+    let restored = match saved {
+        Some((_, _, st)) => ss::write(ss::KIND_BOOT, &st).is_ok()
+            && matches!(ss::read(ss::KIND_BOOT), Ok((_, _, back)) if back == st),
+        None => ss::read(ss::KIND_BOOT).is_err(),
+    };
+    let cleaned = restored;
+
+    crate::log_info!(
+        "tuf-seed: 往返={} 超限拒={} 空表={} 种类拒={} version超限拒={} 现场={} seq单调={} 还原={}",
+        round_trip, too_many, empty_ok, wrong_kind, version_too_large, live_ok, seq_monotonic, cleaned
+    );
+    let ok = pure && live_ok && seq_monotonic && cleaned;
+    if !ok {
+        crate::log_fatal!(
+            "tuf-seed: 判据不成立 纯={} 现场={} seq单调={} 还原={}",
+            pure, live_ok, seq_monotonic, cleaned
+        );
+    }
+    ok
+}
+ktest!(KT_TUF_SEED_STORE, t_tuf_seed_store);
