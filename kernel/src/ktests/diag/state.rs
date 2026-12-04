@@ -333,7 +333,27 @@ fn t_tuf_seed_store() -> bool {
         let big = [ss::TufSeedRecord { role: 1, version: u64::from(u32::MAX) + 1 }];
         matches!(ss::encode_tuf_seed(1, &big), Err(ss::StoreError::VersionTooLarge))
     };
-    let pure = round_trip && too_many && empty_ok && wrong_kind && version_too_large;
+    // 4c **第二台仪器**：Python `tools/tuf_sign.py` 独立编码的一条记录，
+    //    内核必须逐字节一致地解出来。夹具由 Python 生成并提交。
+    //    与 `pkg_*` / `tuf-region.bin` 同一条纪律：两台实现各算一遍，不互相抄。
+    let py_fixture: &[u8] = include_bytes!("../../../fixtures/tuf-seed-slot.bin");
+    let cross_lang = if py_fixture.len() != ss::SLOT_BYTES {
+        false
+    } else {
+        let mut slot = [0u8; ss::SLOT_BYTES];
+        slot.copy_from_slice(py_fixture);
+        match ss::decode_tuf_seed(0, &slot) {
+            Ok((seq, back, n)) => {
+                seq == 11
+                    && n == 3
+                    && back[0] == ss::TufSeedRecord { role: 2, version: 7 }
+                    && back[1] == ss::TufSeedRecord { role: 3, version: 1234 }
+                    && back[2] == ss::TufSeedRecord { role: 4, version: 0xFFFF_FFFF }
+            }
+            Err(_) => false,
+        }
+    };
+    let pure = round_trip && too_many && empty_ok && wrong_kind && version_too_large && cross_lang;
 
     // ---- 现场层（必须碰盘）----
     // **先存下当前 KIND_BOOT**：这个用例会 wipe，抹掉 boot_guard 启动时写的那条。
@@ -364,8 +384,8 @@ fn t_tuf_seed_store() -> bool {
     let cleaned = restored;
 
     crate::log_info!(
-        "tuf-seed: 往返={} 超限拒={} 空表={} 种类拒={} version超限拒={} 现场={} seq单调={} 还原={}",
-        round_trip, too_many, empty_ok, wrong_kind, version_too_large, live_ok, seq_monotonic, cleaned
+        "tuf-seed: 往返={} 超限拒={} 空表={} 种类拒={} version超限拒={} 跨语言={} 现场={} seq单调={} 还原={}",
+        round_trip, too_many, empty_ok, wrong_kind, version_too_large, cross_lang, live_ok, seq_monotonic, cleaned
     );
     let ok = pure && live_ok && seq_monotonic && cleaned;
     if !ok {

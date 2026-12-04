@@ -7271,6 +7271,80 @@ def check_driver_no_raw() -> list[str]:
     return bad
 
 
+def check_tuf_seed_tool() -> list[str]:
+    """`tools/tuf_sign.py` 是**签名方**，它的槽格式必须与内核逐项一致。
+
+    这一对最容易漂的地方：工具是 Python，内核是 Rust，两边各写一份常量。
+    漂了之后的后果不是崩溃，而是**工具写的记录内核读不出**（或反过来），
+    于是查重静默失效 —— 而失效的表现是「一切正常」。
+
+    判据：
+      1. 槽格式常量（SLOT_BYTES / N_SLOTS / MAGIC / VERSION / HDR / PAYLOAD / KIND / MAX 条数）两边同值；
+      2. FNV 常量同值（校验和算法必须同一式）；
+      3. 工具**必须**在 docstring 里写明「记录会被启动计数挤掉」这条已知缺陷；
+      4. 工具的 `check` 在「无记录」时**必须**提示那条边界，不许假装安全。
+
+    判据 3/4 不是格式对账，是**诚实性**判据 —— 但它是这道门禁存在的主要理由：
+    一个「查重会静默失效」的工具比没有工具更危险。
+    """
+    bad: list[str] = []
+    tool_path = ROOT / "tools" / "tuf_sign.py"
+    if not tool_path.exists():
+        return ["tools/tuf_sign.py 不存在"]
+    tool = tool_path.read_text(encoding="utf-8")
+    rs = (ROOT / "kernel" / "src" / "diag" / "state_store.rs").read_text(encoding="utf-8")
+
+    # ---- 1) 槽格式常量 ----
+    pairs = (
+        ("SLOT_BYTES", r"pub const SLOT_BYTES: usize = (\d+);", r"^SLOT_BYTES = (\d+)\b"),
+        ("N_SLOTS", r"pub const N_SLOTS: u8 = (\d+);", r"^N_SLOTS = (\d+)\b"),
+        ("HDR", r"const HDR: usize = (\d+);", r"^HDR = (\d+)\b"),
+        ("PAYLOAD", r"const PAYLOAD: usize = (\d+);", r"^PAYLOAD = (\d+)\b"),
+        ("KIND_TUF_SEED", r"pub const KIND_TUF_SEED: u32 = (\d+);", r"^KIND_TUF_SEED = (\d+)\b"),
+        ("MAX_TUF_SEED_RECORDS", r"pub const MAX_TUF_SEED_RECORDS: usize = (\d+);", r"^MAX_TUF_SEED_RECORDS = (\d+)\b"),
+    )
+    for label, rs_pat, py_pat in pairs:
+        rv = re.search(rs_pat, rs)
+        pv = re.search(py_pat, tool, re.M)
+        if not (rv and pv):
+            bad.append(f"{label}: 两边没都找到（内核 `{rs_pat}` / 工具 `{py_pat}`）")
+            continue
+        if rv.group(1) != pv.group(1):
+            bad.append(f"{label} 不一致：内核 {rv.group(1)}，工具 {pv.group(1)}")
+
+    # MAGIC 是十六进制字面量，单独比
+    r_magic = re.search(r"const MAGIC: u32 = 0x([0-9A-Fa-f_]+);", rs)
+    p_magic = re.search(r"^MAGIC = 0x([0-9A-Fa-f_]+)\b", tool, re.M)
+    if not (r_magic and p_magic):
+        bad.append("MAGIC: 两边没都找到")
+    elif r_magic.group(1).replace("_", "").lower() != p_magic.group(1).replace("_", "").lower():
+        bad.append(f"MAGIC 不一致：内核 0x{r_magic.group(1)}，工具 0x{p_magic.group(1)}")
+
+    # ---- 2) FNV 常量 ----
+    ahci = (ROOT / "kernel" / "src" / "driver" / "ahci.rs").read_text(encoding="utf-8")
+    r_off = re.search(r"pub const FNV_OFFSET: u64 = 0x([0-9A-Fa-f_]+);", ahci)
+    r_prime = re.search(r"const FNV_PRIME: u64 = 0x([0-9A-Fa-f_]+);", ahci)
+    p_off = re.search(r"^FNV_OFFSET = 0x([0-9A-Fa-f_]+)", tool, re.M)
+    p_prime = re.search(r"^FNV_PRIME = 0x([0-9A-Fa-f_]+)", tool, re.M)
+    for label, rv, pv in (("FNV_OFFSET", r_off, p_off), ("FNV_PRIME", r_prime, p_prime)):
+        if not (rv and pv):
+            bad.append(f"{label}: 两边没都找到")
+            continue
+        if rv.group(1).replace("_", "").lower() != pv.group(1).replace("_", "").lower():
+            bad.append(f"{label} 不一致：内核 0x{rv.group(1)}，工具 0x{pv.group(1)}")
+
+    # ---- 3) 诚实性：docstring 必须写明挤掉缺陷 ----
+    head = tool[:3000]
+    if "启动 8 次之后就被覆盖" not in head and "启动 8 次后会被覆盖" not in tool:
+        bad.append("tuf_sign.py 没写明「记录会被启动计数挤掉」这条已知缺陷 —— 那是它最主要的失效模式")
+
+    # ---- 4) 诚实性：check 在无记录时必须提示 ----
+    if "不代表没签过" not in tool:
+        bad.append("tuf_sign.py 的 check 在「无记录」时没提示「不代表没签过」—— 不许假装安全")
+
+    return bad
+
+
 def check_rotation_isolation() -> list[str]:
     """ADR-342 的核心主张必须是**机器可查**的：换非 root 钥不需要重编内核。
 
@@ -9559,6 +9633,7 @@ def do_check(elf: Path | None) -> int:
         "check-state-window": lambda: check_state_window(),
         "check-tuf-layout": lambda: check_tuf_layout(),
         "check-rotation-isolation": lambda: check_rotation_isolation(),
+        "check-tuf-seed-tool": lambda: check_tuf_seed_tool(),
         "check-virtio-pattern": lambda: check_virtio_pattern(),
         "check-fat32-ports": lambda: check_fat32_ports(),
         "check-net-pattern": lambda: check_net_pattern(),
