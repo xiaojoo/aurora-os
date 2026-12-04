@@ -6,3 +6,6 @@
 pub(crate) mod cred;
 pub(crate) mod rand;
 pub(crate) mod sign;
+/// ADR-340：TUF 四角色链的内置锚点（方案 A 上盘布局）。
+#[cfg(feature = "tuf-chain-gate")]
+pub(crate) mod tuf_anchor;

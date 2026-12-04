@@ -83,6 +83,8 @@ pub enum ChainError {
     DigestMismatch,
     /// 空摘要或全零 key id
     Empty,
+    /// 真实验签被拒（签名对不上 / 公钥摘要对不上锚点）
+    Signature,
 }
 
 /// 一层签名。`payload_digest` 是**被签对象**的摘要：
@@ -551,6 +553,150 @@ pub fn decode_revocation(bytes: &[u8]) -> Result<RevocationList, SectorError> {
     }
     Ok(out)
 }
+// ============================================================================
+// 方案 A（2026-12-05）：一层 = 层头 1 + 签名 16 + 公钥 32 = 49 扇区
+// ============================================================================
+//
+// **为什么是 49 而不是 17**：Lamport 验签需要**整张公钥**（512×32 = 16 KiB = 32 扇区），
+// 而内核只嵌 `pk_anchor`（32 字节摘要）。光有摘要验不了签名 —— 必须把公钥交到盘上。
+// 但公钥上盘又不能说"锚点也从盘上读"，那是自指：攻击者换公钥 + 换锚点 + 换签名，
+// 三样一起换就都能过。所以 **锚点嵌内核、公钥随层交付**，验证顺序是
+// `sha256(盘上公钥) == 内核锚点` → 再用该公钥逐比特验签（与 ADR-033 签包同一条纪律）。
+//
+// **为什么方案 A 里写"公钥不上盘"是错的**（2026-12-05 更正）：那句只在
+// "签名只有 32 字节" 的旧占位实现下成立（`pk_anchor` 顶替了签名的位置，
+// 而验签根本没做）。要真验签，公钥必须到盘上。
+
+/// 一层的层头占几个扇区（格式与 `encode_layer` 完全一致）。
+pub const LAYER_HDR_SECTORS: usize = 1;
+/// Lamport 签名占几个扇区：256 × 32 = 8192 = 16。
+pub const LAYER_SIG_SECTORS: usize = LAMPORT_SIG_BYTES / SECTOR_BYTES;
+/// Lamport 公钥占几个扇区：512 × 32 = 16384 = 32。
+pub const LAYER_PK_SECTORS: usize = LAMPORT_PK_BYTES / SECTOR_BYTES;
+/// 一层总共占几个扇区：1 + 16 + 32 = 49。
+pub const LAYER_SECTORS: usize = LAYER_HDR_SECTORS + LAYER_SIG_SECTORS + LAYER_PK_SECTORS;
+/// 四层链的扇区数（不含授权表与吊销表）。
+pub const CHAIN_SECTORS: usize = LAYER_SECTORS * 4;
+/// 整条链 + 授权表 + 吊销表的扇区数：196 + 2 = 198。
+pub const TUF_REGION_SECTORS: usize = CHAIN_SECTORS + 2;
+
+/// 把「层头 + 签名 + 公钥」写进一块 49 扇区的区域。
+///
+/// 布局：`[0..512)` 层头（与 `encode_layer` 同字节）｜`[512..8704)` 签名｜`[8704..25088)` 公钥。
+/// 每段都必须**恰好**填满，多一个字节少一个字节都拒绝 —— 布局是协议的一部分。
+pub fn encode_layer_full(
+    layer: &SignedRole,
+    sig: &[u8],
+    pk: &[u8],
+    out: &mut [u8],
+) -> Result<(), SectorError> {
+    if sig.len() != LAMPORT_SIG_BYTES || pk.len() != LAMPORT_PK_BYTES {
+        return Err(SectorError::Length);
+    }
+    if out.len() != LAYER_SECTORS * SECTOR_BYTES {
+        return Err(SectorError::Length);
+    }
+    out.fill(0);
+    let mut hdr = [0u8; SECTOR_BYTES];
+    encode_layer(layer, &mut hdr)?;
+    out[..SECTOR_BYTES].copy_from_slice(&hdr);
+    let sig_at = SECTOR_BYTES;
+    out[sig_at..sig_at + LAMPORT_SIG_BYTES].copy_from_slice(sig);
+    let pk_at = sig_at + LAMPORT_SIG_BYTES;
+    out[pk_at..pk_at + LAMPORT_PK_BYTES].copy_from_slice(pk);
+    Ok(())
+}
+
+/// 一块 49 扇区区域里的三段字节。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerParts<'a> {
+    pub layer: SignedRole,
+    pub sig: &'a [u8],
+    pub pk: &'a [u8],
+}
+
+/// 拆开一块 49 扇区区域。层头走 `decode_layer`（保留区、校验和都照验）。
+pub fn decode_layer_full(bytes: &[u8]) -> Result<LayerParts<'_>, SectorError> {
+    if bytes.len() != LAYER_SECTORS * SECTOR_BYTES {
+        return Err(SectorError::Length);
+    }
+    let layer = decode_layer(&bytes[..SECTOR_BYTES])?;
+    let sig_at = SECTOR_BYTES;
+    let pk_at = sig_at + LAMPORT_SIG_BYTES;
+    Ok(LayerParts {
+        layer,
+        sig: &bytes[sig_at..sig_at + LAMPORT_SIG_BYTES],
+        pk: &bytes[pk_at..pk_at + LAMPORT_PK_BYTES],
+    })
+}
+
+/// 真实验签一层：`anchor` 是内核内置的公钥摘要，`sig`/`pk` 来自盘上。
+///
+/// 顺序与 ADR-033 签包**完全一致**：先核 `sha256(pk) == anchor`，再逐比特。
+/// 反过来的话，攻击者自带公钥就绕过去了。
+pub fn verify_layer_signature(
+    layer: &SignedRole,
+    sig: &[u8],
+    pk: &[u8],
+    anchor: &[u8; DIGEST_BYTES],
+) -> Result<(), crate::lamport::LamportError> {
+    let msg = role_message(layer.role, layer.version, &layer.signer, &layer.payload_digest);
+    crate::lamport::verify(anchor, pk, sig, &msg)
+}
+/// 一条**完整**的四层链：每层都带签名本体与公钥，锚点由调用方给。
+///
+/// 与 `verify_chain` 的区别：那个只做**结构校验**（`SignedRole` 里只有 `pk_anchor`
+/// 这个摘要，没有签名字节）；这个做**真实验签**。两者并存是刻意的 ——
+/// 结构校验的判据（角色顺序、版本单调、授权、吊销）在两条路径上**同一份代码**，
+/// 所以真实链不会因为"多验了签名"而少验一项结构。
+pub struct ChainBytes<'a> {
+    pub root: &'a [u8],
+    pub targets: &'a [u8],
+    pub snapshot: &'a [u8],
+    pub timestamp: &'a [u8],
+    pub auth: &'a [u8],
+    pub revoked: &'a [u8],
+}
+
+/// 逐层拆 + 结构校验 + 真实验签。**任一层失败即整体失败**。
+///
+/// `anchors` 是四层各自的内置公钥摘要（root/targets/snapshot/timestamp 顺序）。
+/// 为什么每层一个锚点而不是共用一把：TUF 的本意就是每层可以换钥，
+/// 共用一把等于把四层的密钥风险合成一层。
+pub fn verify_chain_full(
+    bytes: ChainBytes<'_>,
+    floors: [u64; 4],
+    anchors: [&[u8; DIGEST_BYTES]; 4],
+) -> Result<Verified, ChainError> {
+    let root_parts = decode_layer_full(bytes.root).map_err(|_| ChainError::Shape)?;
+    let targets_parts = decode_layer_full(bytes.targets).map_err(|_| ChainError::Shape)?;
+    let snapshot_parts = decode_layer_full(bytes.snapshot).map_err(|_| ChainError::Shape)?;
+    let timestamp_parts = decode_layer_full(bytes.timestamp).map_err(|_| ChainError::Shape)?;
+    let auth = decode_auth(bytes.auth).map_err(|_| ChainError::Shape)?;
+    let revoked = decode_revocation(bytes.revoked).map_err(|_| ChainError::Shape)?;
+
+    let chain = Chain {
+        root: root_parts.layer,
+        targets: targets_parts.layer,
+        snapshot: snapshot_parts.layer,
+        timestamp: timestamp_parts.layer,
+    };
+    // 先跑结构校验（同一份代码，不复制判据）
+    let verified = verify_chain(&chain, &auth, &revoked, floors)?;
+    // 再逐层验签。**顺序固定**：结构不过就不必烧 256 次哈希。
+    let pairs = [
+        (&root_parts, anchors[0]),
+        (&targets_parts, anchors[1]),
+        (&snapshot_parts, anchors[2]),
+        (&timestamp_parts, anchors[3]),
+    ];
+    for (parts, anchor) in pairs {
+        if verify_layer_signature(&parts.layer, parts.sig, parts.pk, anchor).is_err() {
+            return Err(ChainError::Signature);
+        }
+    }
+    Ok(verified)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,5 +1011,181 @@ mod tests {
         let ck2 = crate::crc32c(&r[..LAYER_CHECKSUM_OFFSET]);
         r[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&ck2.to_le_bytes());
         assert_eq!(decode_revocation(&r), Err(SectorError::Count));
+    }
+    // ================================================================
+    // 方案 A（2026-12-05）：一层 49 扇区，签名与公钥都上盘
+    // ================================================================
+
+    /// 造一条**带真签名**的四层链的盘上字节（49 扇区/层）。
+    fn full_chain_bytes() -> ([u8; CHAIN_SECTORS * SECTOR_BYTES], [[u8; DIGEST_BYTES]; 4]) {
+        let auth = auth(3, &[KEY_B]);
+        let root = signed(Role::Root, 3, KEY_A, auth.digest());
+        let targets = signed(Role::Targets, 7, KEY_B, IMAGE);
+        let snapshot = signed(Role::Snapshot, 7, KEY_B, version_digest(Role::Targets, 7));
+        let timestamp = signed(Role::Timestamp, 7, KEY_B, version_digest(Role::Snapshot, 7));
+        let layers = [root, targets, snapshot, timestamp];
+        let mut buf = [0u8; CHAIN_SECTORS * SECTOR_BYTES];
+        let mut anchors = [[0u8; DIGEST_BYTES]; 4];
+        for (i, layer) in layers.iter().enumerate() {
+            let seed = seed_of(layer.role);
+            let mut pk = [0u8; LAMPORT_PK_BYTES];
+            crate::lamport::derive_pk(&seed, &mut pk);
+            anchors[i] = crate::sha256::digest(&pk);
+            let mut sig = [0u8; LAMPORT_SIG_BYTES];
+            sign_role(&seed, layer, &mut sig);
+            let at = i * LAYER_SECTORS * SECTOR_BYTES;
+            encode_layer_full(layer, &sig, &pk, &mut buf[at..at + LAYER_SECTORS * SECTOR_BYTES])
+                .expect("编码");
+        }
+        (buf, anchors)
+    }
+
+    #[test]
+    fn full_chain_with_real_signatures_verifies() {
+        let (buf, anchors) = full_chain_bytes();
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let mut auth_sector = [0u8; SECTOR_BYTES];
+        let mut revoke_sector = [0u8; SECTOR_BYTES];
+        encode_auth(&auth(3, &[KEY_B]), &mut auth_sector).expect("auth");
+        encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
+        let bytes = ChainBytes {
+            root: &buf[..l],
+            targets: &buf[l..2 * l],
+            snapshot: &buf[2 * l..3 * l],
+            timestamp: &buf[3 * l..4 * l],
+            auth: &auth_sector,
+            revoked: &revoke_sector,
+        };
+        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
+        let v = verify_chain_full(bytes, [0; 4], a).expect("真签名链必须通过");
+        assert_eq!(v.image_digest, IMAGE);
+        assert_eq!(v.targets_version, 7);
+    }
+
+    #[test]
+    fn full_chain_rejects_tampered_signature() {
+        let (mut buf, anchors) = full_chain_bytes();
+        // 翻 targets 层签名里的一个字节
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        buf[l + SECTOR_BYTES] ^= 0x01;
+        let mut auth_sector = [0u8; SECTOR_BYTES];
+        let mut revoke_sector = [0u8; SECTOR_BYTES];
+        encode_auth(&auth(3, &[KEY_B]), &mut auth_sector).expect("auth");
+        encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
+        let bytes = ChainBytes {
+            root: &buf[..l],
+            targets: &buf[l..2 * l],
+            snapshot: &buf[2 * l..3 * l],
+            timestamp: &buf[3 * l..4 * l],
+            auth: &auth_sector,
+            revoked: &revoke_sector,
+        };
+        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
+        assert_eq!(verify_chain_full(bytes, [0; 4], a), Err(ChainError::Signature));
+    }
+
+    #[test]
+    fn full_chain_rejects_swapped_public_key() {
+        // 攻击者把公钥换成自己那张：锚点对不上 ⇒ Signature（不是逐比特红）
+        let (mut buf, anchors) = full_chain_bytes();
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let pk_at = l + SECTOR_BYTES + LAMPORT_SIG_BYTES;
+        buf[pk_at] ^= 0xFF;
+        let mut auth_sector = [0u8; SECTOR_BYTES];
+        let mut revoke_sector = [0u8; SECTOR_BYTES];
+        encode_auth(&auth(3, &[KEY_B]), &mut auth_sector).expect("auth");
+        encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
+        let bytes = ChainBytes {
+            root: &buf[..l],
+            targets: &buf[l..2 * l],
+            snapshot: &buf[2 * l..3 * l],
+            timestamp: &buf[3 * l..4 * l],
+            auth: &auth_sector,
+            revoked: &revoke_sector,
+        };
+        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
+        assert_eq!(verify_chain_full(bytes, [0; 4], a), Err(ChainError::Signature));
+    }
+
+    #[test]
+    fn full_chain_rejects_wrong_anchor() {
+        // 锚点错一个字节 ⇒ 也必须是 Signature（不能"锚点松一点"就放过）
+        let (buf, mut anchors) = full_chain_bytes();
+        anchors[1][0] ^= 0x01;
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let mut auth_sector = [0u8; SECTOR_BYTES];
+        let mut revoke_sector = [0u8; SECTOR_BYTES];
+        encode_auth(&auth(3, &[KEY_B]), &mut auth_sector).expect("auth");
+        encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
+        let bytes = ChainBytes {
+            root: &buf[..l],
+            targets: &buf[l..2 * l],
+            snapshot: &buf[2 * l..3 * l],
+            timestamp: &buf[3 * l..4 * l],
+            auth: &auth_sector,
+            revoked: &revoke_sector,
+        };
+        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
+        assert_eq!(verify_chain_full(bytes, [0; 4], a), Err(ChainError::Signature));
+    }
+
+    #[test]
+    fn layer_full_encode_decode_roundtrip() {
+        let (buf, _anchors) = full_chain_bytes();
+        let parts = decode_layer_full(&buf[..LAYER_SECTORS * SECTOR_BYTES]).expect("解码");
+        assert_eq!(parts.layer.role, Role::Root);
+        assert_eq!(parts.sig.len(), LAMPORT_SIG_BYTES);
+        assert_eq!(parts.pk.len(), LAMPORT_PK_BYTES);
+    }
+
+    #[test]
+    fn layer_full_rejects_wrong_length() {
+        let (buf, _a) = full_chain_bytes();
+        assert_eq!(decode_layer_full(&buf[..LAYER_SECTORS * SECTOR_BYTES - 1]), Err(SectorError::Length));
+        let mut out = [0u8; LAYER_SECTORS * SECTOR_BYTES - 1];
+        let (buf2, _a2) = full_chain_bytes();
+        let parts = decode_layer_full(&buf2[..LAYER_SECTORS * SECTOR_BYTES]).expect("解码");
+        assert_eq!(
+            encode_layer_full(&parts.layer, parts.sig, parts.pk, &mut out),
+            Err(SectorError::Length)
+        );
+    }
+    /// **第二台仪器**：Python 生成的一整条 198 扇区链，Rust 侧必须验过。
+    ///
+    /// 夹具由 `tools/esp_image.py` 的 `tuf_region()` 独立生成（Python 自己算
+    /// crc32c / sha256 / Lamport 签名与公钥），Rust 侧只管读与验。
+    /// 两台实现各自算一遍，不互相抄 —— 与 `pkg_*` 那套同一条纪律。
+    #[test]
+    fn python_generated_full_chain_verifies() {
+        let bytes: &[u8] = include_bytes!("../fixtures/tuf-region.bin");
+        assert_eq!(bytes.len(), TUF_REGION_SECTORS * SECTOR_BYTES, "夹具必须是 198 扇区");
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let chain = ChainBytes {
+            root: &bytes[..l],
+            targets: &bytes[l..2 * l],
+            snapshot: &bytes[2 * l..3 * l],
+            timestamp: &bytes[3 * l..4 * l],
+            auth: &bytes[4 * l..4 * l + SECTOR_BYTES],
+            revoked: &bytes[4 * l + SECTOR_BYTES..4 * l + 2 * SECTOR_BYTES],
+        };
+        // 锚点由 Python 同一套 seed 导出，这里用 Rust 自己再算一遍 ——
+        // **两边算出来必须一样**，否则 cross test 会红在锚点上而不是签名上。
+        let anchors = anchor_of_seeds();
+        let a = [&anchors[0], &anchors[1], &anchors[2], &anchors[3]];
+        let v = verify_chain_full(chain, [0; 4], a).expect("Python 生成的真签名链必须通过");
+        assert_eq!(v.image_digest, IMAGE);
+        assert_eq!(v.root_version, 3);
+        assert_eq!(v.targets_version, 7);
+    }
+
+    /// 四层锚点（公钥摘要），按 root/targets/snapshot/timestamp 顺序。
+    fn anchor_of_seeds() -> [[u8; DIGEST_BYTES]; 4] {
+        let mut out = [[0u8; DIGEST_BYTES]; 4];
+        for (i, role) in [Role::Root, Role::Targets, Role::Snapshot, Role::Timestamp].iter().enumerate() {
+            let mut pk = [0u8; LAMPORT_PK_BYTES];
+            crate::lamport::derive_pk(&seed_of(*role), &mut pk);
+            out[i] = crate::sha256::digest(&pk);
+        }
+        out
     }
 }

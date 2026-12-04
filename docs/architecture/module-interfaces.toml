@@ -1038,11 +1038,12 @@ status = "部分落地"
 module_id = "security"
 owner = "security"
 layer = "service"
-source_modules = ["security/sign", "security/cred", "security/rand"]
+source_modules = ["security/sign", "security/cred", "security/rand", "security/tuf_anchor"]
 public_api = [
   "sign::PKG_BYTES",
   "sign::PKG_PAYLOAD_BYTES",
   "sign::PKG_START_LBA",
+  "sign::PKG_SECTORS",
   "sign::PK_ANCHOR",
   "sign::SECTOR_BYTES",
   "sign::PAY_OFF",
@@ -1050,6 +1051,7 @@ public_api = [
   "sign::PATH_BYTES",
   "sign::DIGEST_BYTES",
   "sign::check_package",
+  "tuf_anchor::CHAIN_ANCHORS",
   "sign::covered_path",
   "sign::path_in_field",
   "sign::signed_msg",

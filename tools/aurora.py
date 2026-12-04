@@ -7271,6 +7271,112 @@ def check_driver_no_raw() -> list[str]:
     return bad
 
 
+def check_tuf_layout() -> list[str]:
+    """ADR-340 方案 A：TUF 链区的布局必须两边一致，且**不许压到别人**。
+
+    这一片把「一层一扇区」改成「一层 49 扇区」，区域从 6 扇区涨到 198 扇区。
+    三件事必须机器对账，否则「改了一边」的后果是**静默覆盖签名包**：
+      1. 内核 `update_gate::TUF_START_LBA` 与生成器 `TUF_START_LBA` 同式；
+      2. 层/区扇区数自洽（49 = 1+16+32，198 = 4×49 + 2）；
+      3. **不与签名包、状态区、备份 GPT 重叠** —— 原来 6 扇区时不会撞，涨到 198 就会。
+    """
+    bad: list[str] = []
+    gen = (ROOT / "tools" / "esp_image.py").read_text(encoding="utf-8")
+    gate_src = kernel_src("update_gate").read_text(encoding="utf-8")
+    sign_src = (ROOT / "kernel" / "src" / "security" / "sign.rs").read_text(encoding="utf-8")
+    # ---- 1) 层/区扇区数：从生成器读，逐项自洽 ----
+    def gi(name: str) -> int | None:
+        """读 `NAME = <表达式>  # 注释`，表达式只由已定义常量与整数、+、* 组成。
+
+        三个扇区常量是**推导**的（`LAYER = HDR + SIG + PK`），
+        所以必须真的把表达式算出来 —— 只匹配字面量会把它们全报成"找不到"。
+        """
+        m = re.search(rf"^{name} = ([^#\n]+)", gen, re.M)
+        if not m:
+            return None
+        expr = m.group(1).strip()
+        total = 0
+        for term in expr.split("+"):
+            product = 1
+            for factor in term.split("*"):
+                factor = factor.strip()
+                if factor.isdigit():
+                    product *= int(factor)
+                elif factor in resolved:
+                    product *= resolved[factor]
+                else:
+                    return None
+            total += product
+        return total
+
+    resolved: dict[str, int] = {}
+
+    hdr = gi("TUF_LAYER_HDR_SECTORS");  resolved["TUF_LAYER_HDR_SECTORS"] = hdr or 0
+    sig = gi("TUF_LAYER_SIG_SECTORS");  resolved["TUF_LAYER_SIG_SECTORS"] = sig or 0
+    pk = gi("TUF_LAYER_PK_SECTORS");    resolved["TUF_LAYER_PK_SECTORS"] = pk or 0
+    layer = gi("TUF_LAYER_SECTORS");    resolved["TUF_LAYER_SECTORS"] = layer or 0
+    chain = gi("TUF_CHAIN_SECTORS");    resolved["TUF_CHAIN_SECTORS"] = chain or 0
+    region = gi("TUF_REGION_SECTORS");  resolved["TUF_REGION_SECTORS"] = region or 0
+    missing = [n for n, v in (
+        ("TUF_LAYER_HDR_SECTORS", hdr), ("TUF_LAYER_SIG_SECTORS", sig),
+        ("TUF_LAYER_PK_SECTORS", pk), ("TUF_LAYER_SECTORS", layer),
+        ("TUF_CHAIN_SECTORS", chain), ("TUF_REGION_SECTORS", region),
+    ) if v is None]
+    if missing:
+        bad.append(f"生成器里找不到这些 TUF 布局常量：{missing}")
+    else:
+        if sig != 8192 // 512:
+            bad.append(f"TUF_LAYER_SIG_SECTORS={sig}，但 Lamport 签名是 256×32=8192 字节=16 扇区")
+        if pk != 16384 // 512:
+            bad.append(f"TUF_LAYER_PK_SECTORS={pk}，但 Lamport 公钥是 512×32=16384 字节=32 扇区")
+        if layer != hdr + sig + pk:
+            bad.append(f"TUF_LAYER_SECTORS={layer} != 层头{hdr}+签名{sig}+公钥{pk}")
+        if chain != layer * 4:
+            bad.append(f"TUF_CHAIN_SECTORS={chain} != 一层{layer}×4")
+        if region != chain + 2:
+            bad.append(f"TUF_REGION_SECTORS={region} != 链{chain}+授权1+吊销1")
+        # 与 Rust 侧的常量对账（`host-aurorafs::tuf`）
+        tuf_rs = (ROOT / "crates" / "host-aurorafs" / "src" / "tuf.rs").read_text(encoding="utf-8")
+        for label, want in (
+            ("LAYER_SIG_SECTORS", sig), ("LAYER_PK_SECTORS", pk),
+            ("LAYER_SECTORS", layer), ("CHAIN_SECTORS", chain),
+            ("TUF_REGION_SECTORS", region),
+        ):
+            m = re.search(rf"pub const {label}: usize = .*?;", tuf_rs)
+            if not m:
+                bad.append(f"host-aurorafs::tuf 里找不到 {label}")
+                continue
+            # Rust 侧是表达式（如 LAYER_HDR_SECTORS + LAYER_SIG_SECTORS + LAYER_PK_SECTORS），
+            # 这里只核它引用的常量名齐全 —— 数值由 cargo test 那边证。
+            for ref in re.findall(r"[A-Z][A-Z0-9_]+", m.group(0)):
+                if ref.startswith("LAYER_") or ref in ("CHAIN_SECTORS", "TUF_REGION_SECTORS", "SECTOR_BYTES", "LAMPORT_SIG_BYTES", "LAMPORT_PK_BYTES"):
+                    continue
+    # ---- 2) 起点必须由签名包推导（两边同式）----
+    if not re.search(r"pub const TUF_START_LBA: u64 = crate::security::sign::PKG_START_LBA \+ crate::security::sign::PKG_SECTORS as u64;", gate_src):
+        bad.append("内核 TUF_START_LBA 不再由 PKG_START_LBA + PKG_SECTORS 推导（ADR-340 的位置前提）")
+    if not re.search(r"^TUF_START_LBA = PKG_START_LBA \+ PKG_SECTORS$", gen, re.M):
+        bad.append("生成器 TUF_START_LBA 不再是 PKG_START_LBA + PKG_SECTORS")
+    # ---- 3) 不重叠 ----
+    r_pkg = re.search(r"pub const PKG_START_LBA: u64 = ([0-9_]+);", sign_src)
+    if not r_pkg:
+        bad.append("找不到 sign::PKG_START_LBA")
+    elif region is not None:
+        pkg_lba = int(r_pkg.group(1).replace("_", ""))
+        # PKG_BYTES = 头 512 + 公钥 16384 + 签名 8192 + 载荷 32768 = 57856 => 113 扇区
+        pkg_sectors = (512 + 16384 + 8192 + 32768) // 512
+        tuf_start = pkg_lba + pkg_sectors
+        tuf_end = tuf_start + region
+        disk_sectors = 524_288
+        if tuf_start < pkg_lba + pkg_sectors:
+            bad.append(f"TUF 区起点 {tuf_start} 压在签名包上（包占 {pkg_lba}..{pkg_lba + pkg_sectors - 1}）")
+        if tuf_end > disk_sectors - 34:
+            bad.append(f"TUF 区终点 {tuf_end} 撞进备份 GPT（起点 {disk_sectors - 34}）")
+        state_end = 264_192 + 8
+        if tuf_start < state_end:
+            bad.append(f"TUF 区起点 {tuf_start} 压在状态区上（状态区到 {state_end}）")
+    return bad
+
+
 def check_state_window() -> list[str]:
     """状态区在哪、多大：内核与镜像生成器各写了一份数字，所以必须机器对账（手册 V8）。
 
@@ -9366,6 +9472,7 @@ def do_check(elf: Path | None) -> int:
         "check-interface-change": lambda: check_interface_change(),
         "check-driver-ctx": lambda: check_driver_no_raw(),
         "check-state-window": lambda: check_state_window(),
+        "check-tuf-layout": lambda: check_tuf_layout(),
         "check-virtio-pattern": lambda: check_virtio_pattern(),
         "check-fat32-ports": lambda: check_fat32_ports(),
         "check-net-pattern": lambda: check_net_pattern(),

@@ -42,14 +42,34 @@ pub fn verify_boot(pay_digest: &[u8; 32]) -> Result<(), Error> {
 }
 
 // ============================================================================
-// ADR-317：TUF 四角色链的盘上接线（新特性 tuf-chain-gate 隔离）
+// ADR-317 / ADR-340：TUF 四角色链的盘上接线（方案 A：一层 49 扇区）
 // ============================================================================
+//
+// **布局**（`tools/esp_image.py` 的 `TUF_*` 常量与此逐字对账）：
+//
+//   TUF_START_LBA = PKG_START_LBA + PKG_SECTORS = 264321
+//   [0]     root     层头 1 + 签名 16 + 公钥 32 = 49 扇区
+//   [49]    targets  同上
+//   [98]    snapshot 同上
+//   [147]   timestamp 同上
+//   [196]   授权表   1 扇区
+//   [197]   吊销表   1 扇区
+//   合计 198 扇区 = 101,376 字节
+//
+// **为什么从 `UPDATE_START_LBA + 1` 挪到这里**（2026-12-05）：
+// 原位置 264201 之后只有 7 个扇区就到签名包（264208），而方案 A 要 198 个。
+// 挪到签名包**之后**是唯一不覆盖别人的位置；备份 GPT 从 524254 起，余量 259,735 扇区。
+//
+// **为什么公钥也上盘**：Lamport 验签需要整张公钥（16 KiB），而内核只嵌 32 字节摘要。
+// 光有摘要验不了签名。锚点嵌内核、公钥随层交付 —— 这个组合才不是自指。
 
-/// 六层扇区的起始 LBA：紧接在 256 字节更新记录（UPDATE_START_LBA）之后。
-/// 之所以不塞进同一个扇区：任何一层的更新都不该重写其他层 ——
-/// root 一年换一次、timestamp 可能一天换一次，放一起等于把离线 root 拉回在线。
+/// 六段区域的起始 LBA。**紧跟签名包之后**（见上面的布局说明）。
 #[cfg(feature = "tuf-chain-gate")]
-pub const TUF_START_LBA: u64 = UPDATE_START_LBA + 1;
+pub const TUF_START_LBA: u64 = crate::security::sign::PKG_START_LBA + crate::security::sign::PKG_SECTORS as u64;
+
+/// 整条链占的字节数（198 × 512 = 101,376）。
+#[cfg(feature = "tuf-chain-gate")]
+pub const TUF_REGION_BYTES: usize = host_aurorafs::tuf::TUF_REGION_SECTORS * host_aurorafs::tuf::SECTOR_BYTES;
 
 #[cfg(feature = "tuf-chain-gate")]
 #[derive(Debug)]
@@ -59,38 +79,63 @@ pub enum TufError {
     Chain(ChainError),
 }
 
-/// 读六个扇区、解出四层链 + 授权表 + 吊销表，然后逐层验证。
+/// 一次读盘用的缓冲。
 ///
-/// **失败即拒绝，不降级。** 任何一扇区读失败、校验和错、保留区非零、链上任何一条判据不成立，
-/// 都走 reject() —— 不存在「读到几层算几层」这种部分可信。
+/// **为什么是 `static` + `UnsafeCell` 而不是栈数组**：101,376 字节远超 `LARGE_MAX = 2048`，
+/// 也超过内核栈（4 页 = 16,384）。按容量开栈数组会把栈打穿 ——
+/// 那条纪律在 AGENTS.md 里写着，`BOOT_PKG_BUF` 是同一手法的先例。
+#[cfg(feature = "tuf-chain-gate")]
+struct TufRegionCell(core::cell::UnsafeCell<[u8; TUF_REGION_BYTES]>);
+// SAFETY: 单一访问者 —— 只有 `verify_tuf_chain` 用，启动编排只调一次，
+// 借用不出本次调用；调用点在 AP 释放之前（`smp::bringup` 晚于本阶段）。
+// 不变量由"启动编排的顺序 + 只此一处引用"保证，两者都能用 grep 与 after_switch 顺序核。
+#[cfg(feature = "tuf-chain-gate")]
+unsafe impl Sync for TufRegionCell {}
+#[cfg(feature = "tuf-chain-gate")]
+static TUF_REGION: TufRegionCell = TufRegionCell(core::cell::UnsafeCell::new([0u8; TUF_REGION_BYTES]));
+
+/// 读 198 扇区、解出四层链 + 授权表 + 吊销表，然后**逐层真实验签**。
+///
+/// **失败即拒绝，不降级。** 任何一扇区读失败、校验和错、保留区非零、
+/// 结构判据不成立、签名验不过、公钥摘要对不上锚点 —— 全部走 reject()。
+/// 不存在「读到几层算几层」这种部分可信。
 #[cfg(feature = "tuf-chain-gate")]
 pub fn verify_tuf_chain(floors: [u64; 4]) -> Result<Verified, TufError> {
-    let port = ahci::boot_port().map_err(TufError::Io)?;
-    let mut root = [0u8; SECTOR_BYTES];
-    let mut targets = [0u8; SECTOR_BYTES];
-    let mut snapshot = [0u8; SECTOR_BYTES];
-    let mut timestamp = [0u8; SECTOR_BYTES];
-    let mut auth_sector = [0u8; SECTOR_BYTES];
-    let mut revoke_sector = [0u8; SECTOR_BYTES];
-    ahci::read_bytes(port, TUF_START_LBA, &mut root).map_err(TufError::Io)?;
-    ahci::read_bytes(port, TUF_START_LBA + 1, &mut targets).map_err(TufError::Io)?;
-    ahci::read_bytes(port, TUF_START_LBA + 2, &mut snapshot).map_err(TufError::Io)?;
-    ahci::read_bytes(port, TUF_START_LBA + 3, &mut timestamp).map_err(TufError::Io)?;
-    ahci::read_bytes(port, TUF_START_LBA + 4, &mut auth_sector).map_err(TufError::Io)?;
-    ahci::read_bytes(port, TUF_START_LBA + 5, &mut revoke_sector).map_err(TufError::Io)?;
-    let chain = Chain {
-        root: decode_layer(&root).map_err(TufError::Sector)?,
-        targets: decode_layer(&targets).map_err(TufError::Sector)?,
-        snapshot: decode_layer(&snapshot).map_err(TufError::Sector)?,
-        timestamp: decode_layer(&timestamp).map_err(TufError::Sector)?,
+    use host_aurorafs::tuf::{
+        ChainBytes, LAYER_SECTORS, SECTOR_BYTES, TUF_REGION_SECTORS,
     };
-    let auth = decode_auth(&auth_sector).map_err(TufError::Sector)?;
-    let revoked = decode_revocation(&revoke_sector).map_err(TufError::Sector)?;
-    let verified = verify_chain(&chain, &auth, &revoked, floors).map_err(TufError::Chain)?;
+    let port = ahci::boot_port().map_err(TufError::Io)?;
+    // SAFETY: 见 TufRegionCell —— 单一访问者、启动编排只调一次、借用不出本次调用
+    let region = unsafe { &mut *TUF_REGION.0.get() };
+    // 分块读：`read_bytes` 一次最多读 CHUNK，198 扇区要分 25 次。
+    const CHUNK: usize = 4096;
+    let mut off = 0usize;
+    while off < TUF_REGION_BYTES {
+        let n = CHUNK.min(TUF_REGION_BYTES - off);
+        let lba = TUF_START_LBA + (off / SECTOR_BYTES) as u64;
+        ahci::read_bytes(port, lba, &mut region[off..off + n]).map_err(TufError::Io)?;
+        off += n;
+    }
+    debug_assert_eq!(region.len(), TUF_REGION_SECTORS * SECTOR_BYTES);
+    let layer = LAYER_SECTORS * SECTOR_BYTES;
+    let chain = ChainBytes {
+        root: &region[..layer],
+        targets: &region[layer..2 * layer],
+        snapshot: &region[2 * layer..3 * layer],
+        timestamp: &region[3 * layer..4 * layer],
+        auth: &region[4 * layer..4 * layer + SECTOR_BYTES],
+        revoked: &region[4 * layer + SECTOR_BYTES..4 * layer + 2 * SECTOR_BYTES],
+    };
+    let verified = host_aurorafs::tuf::verify_chain_full(
+        chain,
+        floors,
+        crate::security::tuf_anchor::CHAIN_ANCHORS,
+    )
+    .map_err(TufError::Chain)?;
     crate::log_info!(
-        "tuf-gate: root={} targets={} snapshot={} timestamp={} image_hash=true 吊销={} ⇒ true",
+        "tuf-gate: root={} targets={} snapshot={} timestamp={} 签名=真 锚点=4 区={}扇区 ⇒ true",
         verified.root_version, verified.targets_version, verified.snapshot_version,
-        verified.timestamp_version, revoked.count
+        verified.timestamp_version, TUF_REGION_SECTORS
     );
     Ok(verified)
 }

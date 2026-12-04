@@ -5,14 +5,14 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 802 处。U1 127 · U2 193 · U3 13 · U4 237 · U5 187 · U6 45
+总计 804 处。U1 127 · U2 193 · U3 13 · U4 239 · U5 187 · U6 45
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 127 |
 | U2 | 页表、物理内存与 MMIO | 193 |
 | U3 | DMA 与设备共享内存 | 13 |
-| U4 | 并发共享状态与 UnsafeCell | 237 |
+| U4 | 并发共享状态与 UnsafeCell | 239 |
 | U5 | 用户指针与地址空间访问 | 187 |
 总计 784 处。U1 125 · U2 185 · U3 13 · U4 237 · U5 179 · U6 45
 | U1 | 架构入口与特殊寄存器 | 124 |
@@ -573,6 +573,21 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 |---|---|---|
 | U4 | 105 | `unsafe impl Sync for Cell {}` |
 | U4 | 119 | `let state = unsafe { &mut *STATE.0.get() };` |
+
+### update_gate
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U4 | 93 | `unsafe impl Sync for TufRegionCell {}` （ADR-340：TUF 链区 198 扇区 = 101,376 字节的静态缓冲）|
+| U4 | 109 | `unsafe { &mut *TUF_REGION.0.get() }` （`verify_tuf_chain` 读盘前取唯一可变借用）|
+
+**为什么这里必须是 `UnsafeCell` 而不是栈数组**：198 扇区 = 101,376 字节，
+远超 `LARGE_MAX = 2048`，也远超内核栈（`STACK_PAGES = 4` = 16,384）。
+按容量开栈数组会把栈打穿 —— 那条纪律在 AGENTS.md 里写着（"栈数组不许跟容量走"），
+`main.rs` 的 `BOOT_PKG_BUF`（113 扇区）是同一手法的先例。
+
+**不变量**：单一访问者（只有 `verify_tuf_chain` 用）、启动编排只调一次、
+借用不出本次调用、调用点在 AP 释放之前。这四条都能用 grep 与 after_switch 顺序核。
 
 ### network/socket
 

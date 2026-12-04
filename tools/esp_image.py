@@ -319,6 +319,182 @@ def package_payload() -> bytes:
     return elf.read_bytes()
 
 
+# ============================================================================
+# ADR-340（2026-12-05）：TUF 链的盘上布局「方案 A」——一层 49 扇区
+# ============================================================================
+#
+# 一层 = 层头 1 + Lamport 签名 16 + Lamport 公钥 32 = 49 扇区。
+# 四层 196 + 授权表 1 + 吊销表 1 = **198 扇区**。
+#
+# **第二台仪器**：这里用 Python 独立算 crc32c / sha256 / Lamport 签名与公钥，
+# 与 Rust 侧 `host-aurorafs::tuf` 各自实现，两边必须得到同一批字节。
+# 与 `pkg_*` 那套一样：不是"内核说过了就行"，两台算出来要一样。
+
+TUF_LAYER_HDR_SECTORS = 1
+TUF_LAYER_SIG_SECTORS = 16          # 256 * 32 / 512
+TUF_LAYER_PK_SECTORS = 32           # 512 * 32 / 512
+TUF_LAYER_SECTORS = TUF_LAYER_HDR_SECTORS + TUF_LAYER_SIG_SECTORS + TUF_LAYER_PK_SECTORS   # 49
+TUF_CHAIN_SECTORS = TUF_LAYER_SECTORS * 4          # 196
+TUF_REGION_SECTORS = TUF_CHAIN_SECTORS + 2         # + 授权表 + 吊销表 = 198
+# **紧跟签名包之后**（方案 A 的前提：TUF 区不能压在签名包上）
+TUF_START_LBA = PKG_START_LBA + PKG_SECTORS
+
+TUF_LAYER_MAGIC = b"AURORATF"
+TUF_AUTH_MAGIC = b"AURORATA"
+TUF_REVOKE_MAGIC = b"AURORATR"
+TUF_LAYER_VERSION = 1
+TUF_KEY_ID_BYTES = 16
+TUF_DIGEST_BYTES = 32
+TUF_MAX_TARGETS_KEYS = 4
+TUF_MAX_REVOKED = 4
+# 每个角色的测试种子（生产钥匙未配置；与 Rust 测试里 `seed_of` 同值）
+TUF_SEEDS = {1: bytes([1]) * 32, 2: bytes([2]) * 32, 3: bytes([3]) * 32, 4: bytes([4]) * 32}
+
+
+def tuf_crc32c(data: bytes) -> int:
+    """与 `host-aurorafs::crc32c` 同一式（反射多项式 0x82F63B78，初值/末值取反）。"""
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+    return crc ^ 0xFFFFFFFF
+
+
+def tuf_role_message(role: int, version: int, signer: bytes, payload: bytes) -> bytes:
+    """与 `tuf::role_message` 同一式：role(1) ‖ version_le(8) ‖ signer(16) ‖ payload(32) = 57。"""
+    assert len(signer) == TUF_KEY_ID_BYTES and len(payload) == TUF_DIGEST_BYTES
+    return bytes([role]) + version.to_bytes(8, "little") + signer + payload
+
+
+def tuf_lamport_pk(role: int) -> bytes:
+    seed = TUF_SEEDS[role]
+    items = [hashlib.sha256(seed + KEY_LABEL + i.to_bytes(4, "big")).digest() for i in range(PK_ITEMS)]
+    return b"".join(hashlib.sha256(it).digest() for it in items)
+
+
+def tuf_lamport_sign(role: int, msg: bytes) -> bytes:
+    seed = TUF_SEEDS[role]
+    d = hashlib.sha256(msg).digest()
+    bs = [(d[i] >> (7 - j)) & 1 for i in range(32) for j in range(8)]
+    out = []
+    for i, b in enumerate(bs):
+        out.append(hashlib.sha256(seed + KEY_LABEL + (i * 2 + b).to_bytes(4, "big")).digest())
+    return b"".join(out)
+
+
+def tuf_anchor(role: int) -> bytes:
+    """内核要内置的 32 字节：整张公钥的 sha256。"""
+    return hashlib.sha256(tuf_lamport_pk(role)).digest()
+
+
+def tuf_version_digest(role: int, version: int) -> bytes:
+    """与 `tuf::version_digest` 同一式。
+
+    Rust 侧（tuf.rs:308-324）：out[0..4] = crc32c(buf)，
+    out[4..32] = crc32c(buf).rotate_left(11) 每 4 字节重复。
+    注意**不是** crc32c(buf[1:])，也**不是** rotate_left(13) ——
+    那是 TargetsAuthorization::digest 的式子（那边才有 b = crc32c(&buf[8..]) 与 rotate 13）。
+    两个函数容易串，这里逐字对齐 Rust。
+    """
+    buf = bytes([role]) + version.to_bytes(8, "little")
+    a = tuf_crc32c(buf)
+    head = a.to_bytes(4, "little")
+    fill = ((a << 11) | (a >> 21)) & 0xFFFFFFFF
+    return head + fill.to_bytes(4, "little") * 7
+
+def tuf_auth_digest(version: int, keys: list[bytes]) -> bytes:
+    """与 `TargetsAuthorization::digest` 同一式。"""
+    buf = bytearray(8 + TUF_MAX_TARGETS_KEYS * TUF_KEY_ID_BYTES + 1)
+    buf[0:8] = version.to_bytes(8, "little")
+    buf[8] = len(keys)
+    for i, k in enumerate(keys):
+        buf[9 + i * TUF_KEY_ID_BYTES:9 + (i + 1) * TUF_KEY_ID_BYTES] = k
+    a = tuf_crc32c(bytes(buf))
+    b = tuf_crc32c(bytes(buf[8:]))
+    head = a.to_bytes(4, "little") + b.to_bytes(4, "little")
+    fill = ((a << 13) | (a >> 19)) & 0xFFFFFFFF
+    return head + fill.to_bytes(4, "little") * 6
+
+
+def tuf_layer_header(role: int, version: int, signer: bytes, payload: bytes, pk_anchor: bytes) -> bytes:
+    """层头一扇区：magic(8) ver(2) len(2) role(1) pad(3) version(8) signer(16) payload(32) pk_anchor(32) → 104，末 4 字节 crc。"""
+    out = bytearray(SECTOR)
+    out[0:8] = TUF_LAYER_MAGIC
+    out[8:10] = TUF_LAYER_VERSION.to_bytes(2, "little")
+    out[10:12] = SECTOR.to_bytes(2, "little")
+    out[12] = role
+    out[16:24] = version.to_bytes(8, "little")
+    out[24:40] = signer
+    out[40:72] = payload
+    out[72:104] = pk_anchor
+    ck = tuf_crc32c(bytes(out[:SECTOR - 4]))
+    out[SECTOR - 4:SECTOR] = ck.to_bytes(4, "little")
+    return bytes(out)
+
+
+def tuf_layer_full(role: int, version: int, signer: bytes, payload: bytes) -> bytes:
+    """一层 49 扇区：层头 + 签名 + 公钥。"""
+    pk = tuf_lamport_pk(role)
+    anchor = hashlib.sha256(pk).digest()
+    hdr = tuf_layer_header(role, version, signer, payload, anchor)
+    sig = tuf_lamport_sign(role, tuf_role_message(role, version, signer, payload))
+    assert len(sig) == TUF_LAYER_SIG_SECTORS * SECTOR
+    assert len(pk) == TUF_LAYER_PK_SECTORS * SECTOR
+    return hdr + sig + pk
+
+
+def tuf_auth_sector(version: int, keys: list[bytes]) -> bytes:
+    out = bytearray(SECTOR)
+    out[0:8] = TUF_AUTH_MAGIC
+    out[8:10] = TUF_LAYER_VERSION.to_bytes(2, "little")
+    out[10:12] = SECTOR.to_bytes(2, "little")
+    out[16:24] = version.to_bytes(8, "little")
+    out[24] = len(keys)
+    for i, k in enumerate(keys):
+        out[32 + i * TUF_KEY_ID_BYTES:32 + (i + 1) * TUF_KEY_ID_BYTES] = k
+    out[SECTOR - 4:SECTOR] = tuf_crc32c(bytes(out[:SECTOR - 4])).to_bytes(4, "little")
+    return bytes(out)
+
+
+def tuf_revoke_sector(keys: list[bytes]) -> bytes:
+    out = bytearray(SECTOR)
+    out[0:8] = TUF_REVOKE_MAGIC
+    out[8:10] = TUF_LAYER_VERSION.to_bytes(2, "little")
+    out[10:12] = SECTOR.to_bytes(2, "little")
+    out[12] = len(keys)
+    for i, k in enumerate(keys):
+        out[16 + i * TUF_KEY_ID_BYTES:16 + (i + 1) * TUF_KEY_ID_BYTES] = k
+    out[SECTOR - 4:SECTOR] = tuf_crc32c(bytes(out[:SECTOR - 4])).to_bytes(4, "little")
+    return bytes(out)
+
+
+TUF_KEY_A = bytes([0x11]) * TUF_KEY_ID_BYTES
+TUF_KEY_B = bytes([0x22]) * TUF_KEY_ID_BYTES
+TUF_IMAGE = bytes([0xAB]) * TUF_DIGEST_BYTES
+
+
+def tuf_region() -> bytes:
+    """整条链的 198 扇区（四层 + 授权 + 吊销），与 Rust 侧 `full_chain_bytes` 同值。"""
+    auth_digest = tuf_auth_digest(3, [TUF_KEY_B])
+    layers = [
+        tuf_layer_full(1, 3, TUF_KEY_A, auth_digest),
+        tuf_layer_full(2, 7, TUF_KEY_B, TUF_IMAGE),
+        tuf_layer_full(3, 7, TUF_KEY_B, tuf_version_digest(2, 7)),
+        tuf_layer_full(4, 7, TUF_KEY_B, tuf_version_digest(3, 7)),
+    ]
+    body = b"".join(layers)
+    assert len(body) == TUF_CHAIN_SECTORS * SECTOR
+    region = body + tuf_auth_sector(3, [TUF_KEY_B]) + tuf_revoke_sector([])
+    assert len(region) == TUF_REGION_SECTORS * SECTOR
+    return region
+
+
+def tuf_anchors() -> list[bytes]:
+    """四个角色的内置锚点（root/targets/snapshot/timestamp 顺序）。"""
+    return [tuf_anchor(r) for r in (1, 2, 3, 4)]
+
+
 def pkg_reason(pkg: bytes) -> tuple[str, int]:
     """宿主机这一侧给"哪一个分支拒绝了、附带哪个数"，与内核 `sign::check_package` 同序同名。
 
@@ -373,7 +549,8 @@ TAMPERS = [
     # 覆盖名必须被签名罩住：翻成另一个仍合法的名字（/hELLO.ELF）⇒ 形状过得去，拒绝只能来自签名（BitMismatch）
     (PATH_OFF + 1, 0x20),
     # 形状那一格：首个 '/' 翻成 NUL ⇒ 空名，走 BadHeader（不经签名）
-    (PATH_OFF, 0x2F),    # 可打印那一格：翻成不可打印（形状仍不空）
+    (PATH_OFF, 0x2F),
+    # 可打印那一格：翻成不可打印（形状仍不空）
     (PATH_OFF + 1, 0x80),
 ]
 
@@ -672,6 +849,24 @@ def guid_bytes(text: str) -> bytes:
     return struct.pack("<I", int(a, 16)) + struct.pack("<H", int(b, 16)) + struct.pack("<H", int(c, 16)) + bytes.fromhex(d + e)
 
 
+# ---- ADR-340：TUF 链区（方案 A，198 扇区）----
+
+
+def seed_tuf_region(img: bytearray, disk_sectors: int) -> None:
+    """把 198 扇区的 TUF 区写进镜像（方案 A，ADR-340）。
+
+    位置紧跟签名包之后 —— 与 `TUF_START_LBA` 同式，两边都必须这么算。
+    `disk_sectors` 由调用方传（这个模块不持有全局盘几何）。
+    """
+    off = TUF_START_LBA * SECTOR
+    end = (TUF_START_LBA + TUF_REGION_SECTORS) * SECTOR
+    assert TUF_START_LBA >= PKG_START_LBA + PKG_SECTORS, "TUF 区压在签名包上"
+    assert end <= (disk_sectors - 34) * SECTOR, "TUF 区撞进备份 GPT"
+    region = tuf_region()
+    assert len(region) == TUF_REGION_SECTORS * SECTOR
+    img[off:off + len(region)] = region
+
+
 def build_disk(root: Node, esp_sectors: int, disk_sectors: int) -> tuple[bytes, dict[str, bytes]]:
     """生成整盘镜像，并**同时**读回一次做自检；返回 (镜像字节, 读回的文件表)。"""
     if disk_sectors < ESP_START_LBA + esp_sectors + 34:
@@ -765,6 +960,13 @@ def build_disk(root: Node, esp_sectors: int, disk_sectors: int) -> tuple[bytes, 
     assert PKG_START_LBA >= state_end, f"签名包压在状态区上：{PKG_START_LBA} < {state_end}"
     assert PKG_START_LBA + PKG_SECTORS <= disk_sectors - 34, "签名包撞进备份 GPT"
     seed_package(img, package_payload())
+    # ADR-340：TUF 链区（方案 A，198 扇区），紧跟签名包之后
+    tuf_off = TUF_START_LBA * SECTOR
+    tuf_end = tuf_off + TUF_REGION_SECTORS * SECTOR
+    assert TUF_START_LBA >= PKG_START_LBA + PKG_SECTORS, "TUF 区压在签名包上"
+    assert tuf_end <= (disk_sectors - 34) * SECTOR, "TUF 区撞进备份 GPT"
+    assert bytes(img[tuf_off:tuf_end]) == bytes(tuf_end - tuf_off), "TUF 区不是全 0（有别的写入方）"
+    seed_tuf_region(img, disk_sectors)
     ok, why = pkg_verify(bytes(img[PKG_START_LBA * SECTOR:(PKG_START_LBA + PKG_SECTORS) * SECTOR]))
     assert ok, f"生成器自己签的包自己验不过：{why}"
     return bytes(img), read_back(esp)
