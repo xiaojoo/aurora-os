@@ -27058,7 +27058,11 @@ PASS，按环境形状记“不归因”，判据不动。
   这是**正确结论**：`Reserved` 必须为 0，故 `u16::from_le_bytes([end, 0]) ≡ end`，`end` 的宽度错误在合法表上不可证伪；
   而 `start` 按 u16 会把 `end` 并进高字节（变异 M5：ktests **49/99**）。这条不对称如实记录，不为让变异变红而调整检查顺序。
   其余变异：M1 `end` 退回 `start`（原 bug）FAIL、M3 不查 `Reserved` FAIL、M4 不查 `end<start` FAIL。
-  未验证：多段 MCFG（本片只认第一条，多段表会被 `BadMcfgLength` 拒绝 ⇒ 多 host bridge 机器起不来）、
+  未验证：多段 MCFG（本片只认第一条）。**2026-12-04 更正**：原文写"多段表会被 `BadMcfgLength` 拒绝
+  ⇒ 多 host bridge 机器起不来"，这两句都错 —— `parse_mcfg` 的闸是 `60..=128` 字节栈缓冲，
+  所以 **2~5 段（表长 76~124）会被接受但只映射第一条记录的 ECAM 窗口**（能启动、只看得见第一个
+  host bridge），6 段以上才拒启且原因是 `Truncated` 而非 `BadMcfgLength`（后者只在 `rest%16!=0`
+  触发，合规表永不满足）。详见 `docs/KNOWN-LIMITATIONS.md` §3.2 的复算表；
   `segment != 0`、`MAX_ECAM_BUSES` 容量依据、真机 ECAM。整链 `build/s7h-matrix.log` **119 直接符合 + 1 行偏差**：`A2越界argv被校验拒`（ELF `fa3d828caae5`）报 FAIL(35) 而期望 PASS(33)，同 ELF 单跑 `run-20395` PASS(33) ⇒ 记“不归因”；`check 25/25`。
 - S7g ADR-309 从 DSDT 的 `_S5` 包读出 SLP_TYPa（**已实测**）：新增默认关闭的 `dsdt-s5-probe = ["acpi-reset-probe"]`，
   从 FADT 取 `X_DSDT`(140)、为 0 时退回 `DSDT`(40)，表头必须 `DSDT`、长度 36..256KiB、**整表校验和为 0**；
@@ -27166,3 +27170,49 @@ PASS，按环境形状记“不归因”，判据不动。
   与含本片改动的两跑（`re-h3` HANG、`re-h4` FAIL）同族 ⇒ 按环境形状记"不归因"，不改判据。
   **未验证**：`WindowVsIntervals` 容差在 5 GHz 机器上从 2.00 tick 放宽到 3.20 tick 的松紧变化
   （如实记进 ADR-036 补记，未用测试证）；标定失败仍无降级路径（要另一片 ADR，牵动 `clock::hz()` 全部调用者）；真机。
+
+## 607. AUI 草案 V1.1：按实测与三次性能事故重写（2026-12-04）【只改文档；未跑任何代码】
+
+- 任务：使用者要求把 `docs/design/AUI方案-Slint可行性验证与自研轻量UI-草案.md` 按“项目实际情况、主流 OS 用法、已发生 bug”重写，**明确不按“最小改动/性价比”裁剪**。原文 814 行 → **1023 行**（wc -l），16 节。
+- **V1.0 的四处事实错误**（本次逐条核对源码后更正，均给出文件与行号）：
+  1. 56–59（`SYS_INPUT_READ/POLL/GRAB/RELEASE`）被写成“用户态可用且语义不变”，实测 `kernel/src/sched/user.rs:5583-5586` 四条臂全是 `nosys()` ⇒ `-18 ENOSYS`（`nosys()@5043`）。V1.0 据此写的 §4.5“INPUT_GRAB/RELEASE 语义保持不变”没有实现可保持，G5 工作量被估空。
+  2. “按目标启动”被挂到内核 `main.rs` 的 `stage_init_user`。实测服务监督在用户态：`user/init/src/main.rs` + `user/runtime/src/supervise.rs:11 MAX_SVCS=4`；`main.rs:2054` 只负责装 `/init` 并 spawn。⇒ T1 可以不碰内核。
+  3. “`MAX_SVCS` 改大要做容量基线”方向反了：`check-capacity-baseline` 只扫 `kernel/src/**`（`tools/aurora.py:7170`），`MAX_SVCS` 在 `user/runtime`，**今天不受任何门禁管**——真相不是“贵”，是“改了没人咬”。
+  4. A0 的 Slint 特性集缺 `unsafe-single-threaded`/`libm`/`EmbedForSoftwareRenderer`。按 V1.0 写法会**因缺特性**而编译失败，再被 §7.2 的停止条件读成“Slint 不行”——量具自己错了却像被测物坏了。
+- **新增 §3「L0 前置：三块地基」**（V1.0 完全没有）：
+  - **像素缓冲容量**：VMO 单对象 `MAX_VMO_PAGES=16`（64 KiB）、VMO 表 `MAX_VMOS=16`（≈1 MiB，`vmo.rs:36-37`）、`mmap` `MAX_LAZY_PAGES=64`（256 KiB，`mm.rs:2753`）、`aspace_map` 16 页（`mm.rs:2408`）。**一块 1280×800×4 = 1000 页，现有原语一块都给不出来**；V1.0 把它写成“缺 `alloc`”，方向错。建议新增表面对象（对齐 `wl_shm`/`dma-buf`/D3D 共享表面的形状），容量 ≈78 MiB 需登记。
+  - **跨进程句柄传递**：`handle::transfer`（`handle.rs:1915`）唯一调用者是 16 号 `StartupInfo` 回填，上限 13（`user.rs:332`）；`FD_INSTALL/LOOKUP` 是每进程表。建议新增 `HANDLE_SEND/RECV`（语义对齐 `SCM_RIGHTS`/`DuplicateHandle`），三个错误码分开。
+  - **事件通知**：`object_wait`(19) 只认 `ObjRef::Proc`（`user.rs:2271-2273`），`signals==0` 只是纯睡眠 ⇒ “等共享缓冲信号位”从 V1.0 的“待核实”**升级为确定不行**；过渡方案是 `pipe2`(85)+`fcntl`(87) 当 eventfd（`E_AGAIN` @ `user.rs:3116`）。
+- **§4.2 按本仓库三次已发生的性能事故重写合成器事件循环**（BACKLOG §305 spawn 堵 UI 16 s→0.03 s、§312 `present` 整帧 4 MB 搬 MMIO、S6u `mirror_newlines_sid` 扫 8 KiB 环 140 ms），写成四条硬约束；§11 新增 **G11 性能回归门**（单帧 <16 ms、`present` 搬运 <整帧 1/10、空闲每秒写入≈0）。
+- **§4.6 新增**：`fbcon::freeze_band` 的 `FROZEN` 是**单向闩**（`fbcon.rs:4763` 只有一处 `store(true)`，无复位）⇒ `gui` 路径若触发过它，`RELEASE` 之后 `fbcon` 永远画不出字，“永不黑屏”变成空话。已列为红线 4。
+- **§5.5 新增三处联动**：改 `/etc/config` 会同时动夹具（`make_initramfs.py:45`，11 字节）、ktest 写死期望（`ktests/storage/initramfs.rs:17/43-44`）、判定行 `config_sha`（`aurora.py:12223`）。
+- **§14.2 新增**“禁止 crate 级 `#![allow]`”：`crates/host-ui/src/main.rs:3` 用内层属性关掉整套 lints，与“工作区 `unwrap_used=deny`”自相矛盾（代码里确实 0 处，但那是自觉不是门禁）。
+- **§2.6 新增纪律**：引用“未做”前先 `grep`。实例：`docs/hardware/display/Framebuffer设计.md` §2.2 仍写“显示域今天不在链里”，而 ADR-170 已落地（`aurora.py:3708 qmp_screendump`、判定表 `:12510`）。
+- **§16 新增修订依据表**：17 条，每条写“改了什么 / 依据（主流做法或仓库事故）/ 出处”，并列出 4 条**明确不采纳**的 V1.0 内容。
+- **同步**：桌面副本 `C:\Users\XIAOJOO\Desktop\AUI 方案草案(含可选安装).md` 已用同一份字节覆盖（sha256 前 16 位一致）。仓库内 `.bak-before-optional-ui` 仍在，未删（未获授权删文件）。
+- **未验证**：本文所有性能数字（
+  QEMU TCG 帧率、输入延迟 p99）仍是推断；§13 的 15 个未决**一条都没拍板**；未起草任何 ADR；**未跑 `check`/`ktests`/`test`**——本轮只改文档，符合“本文没有跑过任何东西”的口径。
+- MCFG 多段口径更正 + 第七格机器判据（ADR-310 补记，2026-12-04）【已验证】
+  **这是一处"文档比代码更悲观"被纠成"文档与代码一致"的改动，但没有只改文档。**
+  **错在哪（三处，同一句错话抄了三遍）**：
+  `docs/KNOWN-LIMITATIONS.md` §3.2、`docs/adr/ADR-310` §2 与 §6 都写着
+  「多 host bridge 机器会被**拒绝**而不是静默只用第一段 —— 拒绝比猜好，但那意味着这类机器起不来」。
+  按代码复算（`parse_mcfg` 闸是 `60..=128` 字节栈缓冲 + `decode_mcfg` 的 `(len-44)%16==0`）：
+  1 段 60 ▸ 2~5 段 76~124 **通过** ▸ 6 段 140+ `Truncated`。也就是说
+  **2~5 段的多主桥机器不会拒启，会带着只覆盖第一条记录的 ECAM 窗口正常启动** ——
+  正是 ADR-310 自己批评的那个"静默错误"形状；6 段以上拒启的原因是 `Truncated`（超固定缓冲），
+  **不是**旧文写的 `BadMcfgLength`（后者只在 `rest%16!=0` 触发，合规表永不满足 ⇒ 对真表从不生效）。
+  这个差别有运维后果：不是"起不来"，是"能起来但只看得见第一个 host bridge"。
+  **改法**：三处措辞改成实测口径 + 复算表；**同时给 `mcfg_self_test` 加第七格**
+  `多段首条`：造一张 2 记录表（`table(0,3,0,16)`，len=76），把第二条改成不同的 base/bus
+  （`0xE100_0000 / 0x40..0x7F`），断言 `decode_mcfg` 返回**第一条**的 `Ok((0xE000_0000, 0, 3))`。
+  加这一格的理由：文档纠正后若没有机器判据钉住，"改成多段一律拒绝"就又让旧文档变对了 ——
+  文档与代码各自漂移、互相背书是这个仓库记过多次的坑。
+  **读数**：正向 `run-21618`（默认档）
+  `acpi-mcfg-synthetic: ok=true top=true inverted=true too_high=true reserved=true bad_len=true wide_end=true 多段首条=true ⇒ true`、
+  `t_acpi_mcfg_segments -> ok`、`ktests 97/97`、PASS(33)。
+  **负样本**：把 `decode_mcfg` 改成 `rest % 16 != 0 || rest > 16`（多段一律拒）⇒
+  `run-21619` `多段首条=false`、`t_acpi_mcfg_segments -> failed`、`ktests 96/97`、rc=35（精确红）；
+  还原后 `run-21618` 复绿。`check` **28/28**。
+  未验证：真机多主桥机器上的实际段数（本机 QEMU 只有 1 段 60 字节）；`segment != 0` 的窗口选择；
+  多段解析本身仍未实现（本条只纠正"错在哪"并钉住现状）。

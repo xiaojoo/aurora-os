@@ -1296,15 +1296,40 @@ pub fn mcfg_self_test() -> bool {
     // end=0x7F 且 reserved[0]=1：正确代码应该先报 BadMcfgReserved；
     // 而按 u16 读时 end 会变成 0x017F=383，报的是 McfgBusTooHigh。
     let wide_end = matches!(decode_mcfg(&table(0, 0x7F, 1, 0)), Err(AcpiError::BadMcfgReserved));
-    let self_ok = ok && top && inverted && too_high && reserved && bad_len && wide_end;
+    // 第七格（2026-12-04）：**2 段表必须被接受，且解析出的是第一条记录**。
+    //
+    // 为什么要有这一格：`KNOWN-LIMITATIONS.md` §3.2 曾写"多主桥机器会被拒绝"，
+    // 而代码实际是"接受但只看第一条"。文档纠正之后必须有一条机器判据钉住这个事实；
+    // 否则下次谁把 `decode_mcfg` 改成"多段一律拒绝"，文档就又变成对的了 ——
+    // 「文档与代码各自漂移、互相背书」正是本仓库记过多次的坑。
+    //
+    // 造法：`table(.., extra = 16)` 的 len 就是 `44 + 2×16 = 76`（两条记录），
+    // 第二条初始全零；把它改成**不同**的 base/bus，于是"解析出的是哪一条"可判。
+    let mut two = table(0, 3, 0, MCFG_RECORD_BYTES);
+    let off = MCFG_RECORD_BYTES;
+    two[MCFG_BASE_OFF + off..MCFG_BASE_OFF + off + 8].copy_from_slice(&0xE100_0000u64.to_le_bytes());
+    two[MCFG_START_BUS_OFF + off] = 0x40;
+    two[MCFG_END_BUS_OFF + off] = 0x7F;
+    let multi = matches!(
+        decode_mcfg(&two[..44 + 2 * MCFG_RECORD_BYTES]),
+        Ok((0xE000_0000, 0, 3))
+    );
+    let self_ok = ok && top && inverted && too_high && reserved && bad_len && wide_end && multi;
     crate::log_info!(
-        "acpi-mcfg-synthetic: ok={} top={} inverted={} too_high={} reserved={} bad_len={} wide_end={} ⇒ {}",
-        ok, top, inverted, too_high, reserved, bad_len, wide_end, self_ok
+        "acpi-mcfg-synthetic: ok={} top={} inverted={} too_high={} reserved={} bad_len={} wide_end={} 多段首条={} ⇒ {}",
+        ok, top, inverted, too_high, reserved, bad_len, wide_end, multi, self_ok
     );
     self_ok
 }
 
-/// 读真 MCFG：表长从表头取，整表读进栈上 128 字节（本机 60 字节；多段表会被 `BadMcfgLength` 拒绝）。
+/// 读真 MCFG：表长从表头取，整表读进栈上 128 字节（本机 60 字节）。
+///
+/// **多段表的真实行为（2026-12-04 按代码复算，不是印象）**：`60..=128` 字节这道的闸之外，
+/// 还有 `(len-44) % 16 == 0` 的整齐性检查。结果是 **2~5 段（表长 76~124）被接受**，
+/// 但 `decode_mcfg` 只读第一条记录 ⇒ 这类机器**能启动、只看得见第一个 host bridge**，
+/// 而不是起不来。6 段以上（>=140 字节）才拒启，原因是 `Truncated`（超这个栈缓冲），
+/// **不是** `BadMcfgLength` —— 后者只在 `(len-44) % 16 != 0` 时触发，合规表永远满足。
+/// 旧注释写的是"多段表会被 `BadMcfgLength` 拒绝"，两句都错，见 ADR-310 补记。
 fn parse_mcfg(t: &TableRef) -> Result<(u64, u16, u16), AcpiError> {
     if t.length < 60 || t.length > 128 {
         return Err(AcpiError::Truncated);
