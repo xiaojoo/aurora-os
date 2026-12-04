@@ -7271,6 +7271,91 @@ def check_driver_no_raw() -> list[str]:
     return bad
 
 
+def check_rotation_isolation() -> list[str]:
+    """ADR-342 的核心主张必须是**机器可查**的：换非 root 钥不需要重编内核。
+
+    主张拆成三条判据，全部是静态可查的：
+      1. 内核里**只有 root 一个锚点**（若出现 targets/snapshot/timestamp 的锚点常量，
+         说明有人把下层锚点又塞回内核了，那条主张立刻不成立）；
+      2. `update_gate` 调 `verify_chain_full` 时传的是 `ROOT_ANCHOR`，不是别的；
+      3. 授权表里每条记录**必须带公钥摘要**（`KeyRef` 的 `pk_digest`），
+         且 `verify_chain_full` 对下层三层核的是授权表的摘要而不是层头自称的 `pk_anchor`。
+         第 3 条是自指漏洞的守卫 —— 2026-12-05 第一版实现就是漏了它。
+
+    **这道门禁不做的事**：它不重新编译内核比较 ELF 哈希（那要几分钟，不适合放 check）。
+    「换钥后 ELF 不变」的实测证据记在 ADR-342 与 BACKLOG 里（见下），
+    本门禁只保证**结构前提**不被人改回去。
+    """
+    bad: list[str] = []
+    anchor_src = (ROOT / "kernel" / "src" / "security" / "tuf_anchor.rs").read_text(encoding="utf-8")
+    gate_src = (ROOT / "kernel" / "src" / "update_gate.rs").read_text(encoding="utf-8")
+    tuf_src = (ROOT / "crates" / "host-aurorafs" / "src" / "tuf.rs").read_text(encoding="utf-8")
+
+    # 判据 1：只有 ROOT_ANCHOR 一个锚点常量
+    anchors = re.findall(r"pub const ([A-Z_]+)_ANCHOR: \[u8; ANCHOR_BYTES\]", anchor_src)
+    if anchors != ["ROOT"]:
+        bad.append(
+            f"内核锚点常量应当是只有 ROOT_ANCHOR 一个，实际 {anchors or '（一个都没有）'}"
+            " —— 出现下层锚点意味着「换非 root 钥不用重编内核」这条主张不成立"
+        )
+
+    # 判据 2：update_gate 传的必须是 ROOT_ANCHOR
+    if "verify_chain_full" not in gate_src:
+        bad.append("update_gate 不再调 verify_chain_full")
+    elif "tuf_anchor::ROOT_ANCHOR" not in gate_src:
+        bad.append("update_gate 调 verify_chain_full 时没有传 tuf_anchor::ROOT_ANCHOR")
+
+    # 判据 3a：KeyRef 有 pk_digest 字段
+    if "pub struct KeyRef {" not in tuf_src:
+        bad.append("host-aurorafs::tuf 里没有 KeyRef（授权表记录必须带公钥摘要）")
+    elif "pub pk_digest: [u8; DIGEST_BYTES]" not in tuf_src:
+        bad.append("KeyRef 没有 pk_digest 字段 —— 授权表与层头 pk_anchor 之间就没有约束")
+
+    # 判据 3b：verify_chain_full 核下层时用的是授权表的摘要，不是层头自称的
+    m = re.search(r"pub fn verify_chain_full\(.*?\n\}", tuf_src, re.S)
+    if not m:
+        bad.append("找不到 verify_chain_full 的函数体")
+    else:
+        body = m.group(0)
+        if "pk_digest_for" not in body:
+            bad.append(
+                "verify_chain_full 没有调 pk_digest_for —— "
+                "若它拿层头自己的 pk_anchor 去核，就是**自指**（攻击者自带公钥可自洽通过）"
+            )
+        # 危险的形状：把层头 pk_anchor **经由任何变量** 喂给 verify_layer_signature。
+        #
+        # 两次实测都假绿过：
+        #   ① 第一版匹配 `let anchor = parts.layer.pk_anchor` —— 变异体把变量改名成 `want` 就绕过；
+        #   ② 第二版匹配「验签调用里出现 pk_anchor」—— 变异体写 `&want`，pk_anchor 在上一行，
+        #      调用里根本没有那个词。
+        #
+        # 所以判据必须是**数据流**而不是词形：先收集「哪些变量被赋成了含 pk_anchor 的表达式」，
+        # 再看验签调用的锚点实参是不是这些变量之一。
+        tainted: set[str] = set()
+        for m2 in re.finditer(r"let (?:mut )?(\w+)(?:\s*:[^=]+)?\s*=\s*([^;]+);", body):
+            if "pk_anchor" in m2.group(2):
+                tainted.add(m2.group(1))
+        leaked = False
+        for call in re.findall(r"verify_layer_signature\(([^;]*?)\)", body, re.S):
+            args = [a.strip() for a in call.split(",")]
+            if not args:
+                continue
+            anchor_arg = args[-1].lstrip("&").strip()
+            if anchor_arg in tainted or "pk_anchor" in anchor_arg:
+                bad.append(
+                    f"verify_chain_full 把层头的 pk_anchor（经变量 {anchor_arg!r}）当锚点传给 "
+                    "verify_layer_signature —— 这是自指写法，攻击者自带公钥 + 自带锚点 + "
+                    "自带签名可自洽通过（ADR-342 实施补记）"
+                )
+                leaked = True
+                break
+        if not leaked and not tainted and "pk_digest_for" not in body:
+            bad.append(
+                "verify_chain_full 既没有 pk_digest_for 也没有 pk_anchor 赋值 —— 它没有核下层公钥"
+            )
+    return bad
+
+
 def check_tuf_layout() -> list[str]:
     """ADR-340 方案 A：TUF 链区的布局必须两边一致，且**不许压到别人**。
 
@@ -9473,6 +9558,7 @@ def do_check(elf: Path | None) -> int:
         "check-driver-ctx": lambda: check_driver_no_raw(),
         "check-state-window": lambda: check_state_window(),
         "check-tuf-layout": lambda: check_tuf_layout(),
+        "check-rotation-isolation": lambda: check_rotation_isolation(),
         "check-virtio-pattern": lambda: check_virtio_pattern(),
         "check-fat32-ports": lambda: check_fat32_ports(),
         "check-net-pattern": lambda: check_net_pattern(),
