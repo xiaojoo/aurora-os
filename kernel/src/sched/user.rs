@@ -4258,7 +4258,7 @@ pub(crate) fn console_io_sid(sid: u8, uptr: u64, want: usize, write: bool) -> u6
 ///
 /// 与 `sys_file_read` 对称：分块、每块成功才推进；中途用户内存不可读就**不提交游标**
 /// （先前那几块已经落盘，这是"覆盖写"语义下唯一诚实的做法——已写的字节不会因为后面的失败回滚）。
-#[cfg(feature = "fs-rw")]
+#[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
 fn sys_file_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let want = frame.rdx as usize;
     if want == 0 {
@@ -4277,7 +4277,7 @@ fn sys_file_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 ///
 /// **`fs-rw` 门控**：`begin_write`/`write_chunk` 只在开了写方向的档里存在。
 /// 没开的档里 `sys_file_write` 也不该被调到（分派表同样门控）。
-#[cfg(all(feature = "handles", feature = "fs-rw"))]
+#[cfg(all(feature = "handles", any(feature = "fs-rw", feature = "aurorafs-rw")))]
 fn file_write_h(h: crate::handle::Handle, uptr: u64, want: usize) -> u64 {
     let Some(owner) = crate::sched::current_identity() else {
         return E_BAD_HANDLE;
@@ -5425,7 +5425,7 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         },
         #[cfg(feature = "handles")]
         SYS_FILE_READ => sys_file_read(frame),
-        #[cfg(feature = "fs-rw")]
+        #[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
         SYS_FILE_WRITE => sys_file_write(frame),
         #[cfg(feature = "handles")]
         SYS_VMO_CREATE => sys_vmo_create(frame),

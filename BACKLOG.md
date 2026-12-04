@@ -27216,3 +27216,41 @@ PASS，按环境形状记“不归因”，判据不动。
   还原后 `run-21618` 复绿。`check` **28/28**。
   未验证：真机多主桥机器上的实际段数（本机 QEMU 只有 1 段 60 字节）；`segment != 0` 的窗口选择；
   多段解析本身仍未实现（本条只纠正"错在哪"并钉住现状）。
+- AuroraFS 用户态 23 号写打通（ADR-338，2026-12-04）【已验证】——底下的**五个真缺陷**与五条判据
+  前提更正：ADR-336 §3 的三条欠账（没有 write 的 ktest、23 号在 `aurorafs-rw` 档不可用、
+  无 `E_TOO_LONG`/`E_FAULT` 负样本）**不是"只差测试"**。把 cfg 放宽到能编译之后，底下压着 **5 个真缺陷**：
+  1. **Aurora 写分支从未编译过**：`begin_write` 整段挂在 `#[cfg(feature="fs-rw")]` 下，而
+     `aurorafs-rw` 不含 `fs-rw`。放宽后首次编译即报 3 错 —— `cannot find value \`path\``
+     （应为 `name`）、`cannot find \`aurorafs_writebuf\` in \`capability\`` ×2（真实在 `filesystem`）。
+     这是"写下来之后没人编译过"的形状。
+  2. **`write_slot` 从未写回表项**：6 处全是读或声明。`close` 的 `take_aurora_wslot` 永远拿 `None`
+     ⇒ 缓冲既不提交也不释放，用户以为写成功、盘上什么都没有，槽还永久泄漏。
+  3. **锁序反转**：`begin_write` 在 `RANK_HANDLE(35)` 内调 `RANK_WRITEBUF(18)`，注释还写着"方向正确"。
+     实测 `run-21623`：`L4 sync: 锁序违规，外层 rank=35 本次 rank=18` ⇒ **EXCEPTION(39)**。
+     `lock-order.md` 里 ADR-335 那行本来就写着"close 在放锁之后才提交"，**代码违背了自己引用的裁决**。
+  4. **`fs_open` 写分支无条件建占位**：`write_file` 是"新建"，路径已存在回 `AlreadyExists`
+     ⇒ **第二次写打开同一文件必然失败**（`run-21624`）。
+  5. **`AllocData` 只分 1 块而载荷写在 `data_lba+1`**：紧接的 `AllocInode` 正好拿到那块，
+     把载荷覆盖成 inode 记录。`run-21628` `data_lba=23 inode_lba=24` 后读回
+     `verifier update fail .. err=Padding`。**既有 `t_aurorafs_write_product` 抓不到**（它只查命名空间可见性，不验内容）。
+     另有第六处：`commit_write_buffer` 固定 `expect_inode: 0`（新建），而 close 提交的是覆盖。
+  **修法要点**：①两段式取票（HANDLE 锁内只读表项→放锁取 WRITEBUF→重取 HANDLE 回写槽号并复核世代，
+  不符则释放槽并回 `Stale`）；②第一次 write 占槽、后续复用同一槽 append 到 close；
+  ③`fs_open` 先探测存在与否再决定建不建占位；④`AllocData` 一次连续分配 `1+payload_sectors` 块，
+  **必须走新增的 `NodeAllocator::allocate_run`**（循环调 `allocate()` 会换 N 次边，偶数次回原槽 ⇒ 发布报
+  `记录槽未换边`，`host-aurorafs` 的 `publish_must_use_record_for_publish_not_record` 当场抓到）；
+  ⑤新增 `write_file_ex(.., expect_inode)`，close 用目标当前 `data_lba` 当 `expect_inode` 覆盖。
+  **五条判据**（`t_aurorafs_user_write`）：①写100→close→重开→逐字节读回；②同句柄两段各100→200顺序正确；
+  ③4097→`E_TOO_LONG` 且盘上停在上次成功内容(200)；④坏指针→`E_FAULT` 同上；⑤只读句柄→`E_DENIED`(-4)。
+  **正向**：`run-21632`/`run-21637` 同一 ELF `f0bfa725c4a0`，
+  `aurorafs-userwrite: ①=true ②=true ③超限=0xfffffffffffffffd且占位=200 ④坏指针=0xfffffffffffffffe且占位=200 ⑤只读拒=0xfffffffffffffffc ⇒ true`、
+  `ktests 183/183`、PASS(33)。**负样本三条全部实测精确红**：A 禁用槽复用⇒②=false(`run-21634`)；
+  B `AllocData` 只分1块⇒①②=false(`run-21635`)；C `fs_open` 无条件建占位⇒②=false 且④回 `E_INVALID`(`run-21636`)；
+  三者还原后复绿。**宿主侧第二台仪器** `host-aurorafs` **144/144**。
+  **棘轮**：`capability->storage` **44→40**（收紧）。上一片说"这条代价消不掉"只在"逐行引用包装函数"时成立；
+  把引用收进**一行 `use`** 后，一行算一个站点却覆盖四个符号 + 一个常量 ⇒ 真的降了 4。
+  `module-interfaces.toml` 新增 `aurorafs::write_file_ex` / `release_write_buffer` / `WRITE_BUFFER_PATH_BYTES`。
+  `check` **28/28**（`check-module-interfaces` 在改到一半时自己拦下"环内边 50>44 + 两个符号漏登记"）。
+  **未验证/未做**：占位写仍会覆盖旧内容（ADR-336 §1.4 偏离保留，只把"失败后停在哪"钉成判据）；
+  "先探测再提交"**不是原子的**（多进程同路径写有窗口）；>4096 字节多扇区载荷未通；
+  真机 ATA 连续段分配未验证；`t_aurorafs_product_write` 仍不验内容（刻意不动，理由见 ADR-338 备选方案）。

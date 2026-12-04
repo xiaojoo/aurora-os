@@ -236,22 +236,37 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
         // 但行为是自洽的（打开能成功、close 会提交），不是半成品。
         #[cfg(feature = "aurorafs-rw")]
         if flags == OPEN_WRITE {
-            // 占位 1 字节：`encode_header` 拒绝空载荷（`DataError::Empty`）。
-            match crate::filesystem::aurorafs::write_file(&disk, sub, b"\0") {
-                crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => {}
-                other => {
-                    crate::log_info!(
-                        "fs-open: aurora 建占位条目失败 path={} 原因={}",
-                        sub,
-                        match other {
-                            crate::filesystem::aurorafs::WriteOutcome::Check(_) => "校验",
-                            crate::filesystem::aurorafs::WriteOutcome::Publish => "发布",
-                            crate::filesystem::aurorafs::WriteOutcome::Io(_) => "IO",
-                            crate::filesystem::aurorafs::WriteOutcome::NoSpace => "无空间",
-                            crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => "?",
-                        }
-                    );
-                    return Err(NodeError::Vfs(VfsError::Aurora));
+            // **只在"查不到"时才建占位**（2026-12-04 修）。
+            //
+            // `write_file` 的语义是"新建"：路径已存在就回 `ExecError::Check(AlreadyExists)`。
+            // 旧实现无条件建占位，于是**第二次写打开同一个文件必然失败** ——
+            // 实测 `run-21624`：`aurorafs-write: 校验失败 AlreadyExists` →
+            // `fs-open: aurora 建占位条目失败` → 23 号拿不到句柄。
+            // 那是"写一次就再也写不开"的形状，比没有写还坏。
+            //
+            // 改法：先 `lookup`，没有才建；有就跳过（覆盖语义本来就由 `close` 的提交负责）。
+            // 占位仍然是 1 字节：`encode_header` 拒绝空载荷（`DataError::Empty`）。
+            let exists = matches!(
+                crate::filesystem::aurorafs::open(&disk, m.port, sub),
+                Ok(_)
+            );
+            if !exists {
+                match crate::filesystem::aurorafs::write_file(&disk, sub, b"\0") {
+                    crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => {}
+                    other => {
+                        crate::log_info!(
+                            "fs-open: aurora 建占位条目失败 path={} 原因={}",
+                            sub,
+                            match other {
+                                crate::filesystem::aurorafs::WriteOutcome::Check(_) => "校验",
+                                crate::filesystem::aurorafs::WriteOutcome::Publish => "发布",
+                                crate::filesystem::aurorafs::WriteOutcome::Io(_) => "IO",
+                                crate::filesystem::aurorafs::WriteOutcome::NoSpace => "无空间",
+                                crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => "?",
+                            }
+                        );
+                        return Err(NodeError::Vfs(VfsError::Aurora));
+                    }
                 }
             }
         }

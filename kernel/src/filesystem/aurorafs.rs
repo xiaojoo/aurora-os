@@ -582,10 +582,23 @@ pub enum WriteOutcome {
 /// 而盘上的状态可能已经被别的写入推进过。重读一次保证「以盘为准」，
 /// 也保证 `transaction_target` 的世代检查是在**当前真实状态**上做的。
 #[cfg(feature = "aurorafs-rw")]
-pub fn write_file(
+pub fn write_file(disk: &dyn Block, path: &str, data: &[u8]) -> WriteOutcome {
+    write_file_ex(disk, path, data, 0)
+}
+
+/// 带 `expect_inode` 的写入口（2026-12-04 加）：`0` = 新建，非 0 = 覆盖已有对象。
+///
+/// 为什么要这个：`close` 的提交必须能**覆盖** open 时建好的占位条目。
+/// 旧 `write_file` 固定写 `expect_inode: 0`（新建），于是提交撞 `AlreadyExists` ——
+/// 实测 `run-21624/21625`：`aurora-write: 提交失败 slot=0 字节=100 原因=校验`。
+/// 覆盖时传的是**目标当前的 `data_lba`**（`InodeRecord` 没有独立 id，它的身份就是
+/// 指向的数据块 —— 见 `host-aurorafs/src/write.rs:35-38`），不是随便一个非零值。
+#[cfg(feature = "aurorafs-rw")]
+pub fn write_file_ex(
     disk: &dyn Block,
     path: &str,
     data: &[u8],
+    expect_inode: u64,
 ) -> WriteOutcome {
     let store = match aurora_store(disk) {
         Ok(s) => s,
@@ -686,7 +699,7 @@ pub fn write_file(
     // 所以这里传进去的那份只是「起始状态」；真正发布的是分配完之后的那份。
     let record_after = host_aurorafs::btree::NodeAllocator::record(&allocator).unwrap_or(txn.allocator);
 
-    let req = host_aurorafs::write::WriteRequest { path: path.as_bytes(), data, expect_inode: 0 };
+    let req = host_aurorafs::write::WriteRequest { path: path.as_bytes(), data, expect_inode };
     let result = host_aurorafs::write::execute(
         &store,
         &mut allocator,
@@ -786,6 +799,31 @@ impl<const BLOCKS: usize> host_aurorafs::btree::NodeAllocator for CowNodeAllocat
             }
             Err(e) => {
                 crate::log_info!("aurorafs-alloc: 失败 {:?} gen={} active={:?}", e, before_gen, before_active);
+                Err(())
+            }
+        }
+    }
+
+    /// **一次拿一段连续块**（2026-12-04）：直接转给 `CowAllocator::allocate(count)`。
+    ///
+    /// 不覆写这个默认实现会退化成「循环调单块 allocate」，而 `CowAllocator` 每调一次
+    /// 换一次边 ⇒ 段长为偶数时回到原槽 ⇒ 发布报「记录槽未换边」。
+    fn allocate_run(&mut self, count: u64) -> Result<u64, ()> {
+        let ucount = match u32::try_from(count) {
+            Ok(v) => v,
+            Err(_) => return Err(()),
+        };
+        let before_gen = self.inner.generation();
+        match self.inner.allocate(ucount) {
+            Ok(allocation) => {
+                crate::log_info!(
+                    "aurorafs-alloc-run: ok start={} count={} gen {}",
+                    allocation.start, count, before_gen
+                );
+                Ok(u64::from(allocation.start))
+            }
+            Err(e) => {
+                crate::log_info!("aurorafs-alloc-run: fail {:?} count={}", e, count);
                 Err(())
             }
         }
@@ -943,7 +981,20 @@ pub fn commit_write_buffer(wslot: u8) {
         }
     };
     let disk = crate::filesystem::vfs::AhciDisk { port: PORT };
-    let outcome = write_file(&disk, core::str::from_utf8(&path[..path_len]).unwrap_or(""), &buf[..len]);
+    let path_str = core::str::from_utf8(&path[..path_len]).unwrap_or("");
+    // **覆盖语义（2026-12-04 修）**：`close` 提交的是覆盖，不是新建。
+    //
+    // `fs_open` 的写分支在 open 时已经建了占位条目，所以提交必然撞 `AlreadyExists`。
+    // 这里先查一次目标当前的 `data_lba` 当 `expect_inode`（`InodeRecord` 没有独立 id，
+    // 身份就是它指向的数据块），查不到（例如条目被删了）才退回新建。
+    //
+    // 为什么不用 `AuroraCursor::data_lba`：`commit_write_buffer` 只拿得到槽号，
+    // 句柄早就不在手上了（票是临时的）。重查一次是这里唯一自足的做法。
+    let expect_inode = match crate::filesystem::aurorafs::open(&disk, PORT, path_str) {
+        Ok(crate::filesystem::aurorafs::AuroraOpened::File { cursor, .. }) => cursor.data_lba,
+        _ => 0,
+    };
+    let outcome = write_file_ex(&disk, path_str, &buf[..len], expect_inode);
     match outcome {
         WriteOutcome::Ok { data_lba, inode_lba } => crate::log_info!(
             "aurora-write: 提交成功 slot={} 字节={} data_lba={} inode_lba={}",
@@ -978,4 +1029,20 @@ pub fn open_write_buffer(path: &[u8]) -> Option<u8> {
 #[cfg(feature = "aurorafs-rw")]
 pub fn append_write_buffer(slot: u8, src: &[u8]) -> Option<usize> {
     super::aurorafs_writebuf::append(slot, src).ok()
+}
+
+/// 写缓冲能容纳的路径上限（字节）。
+///
+/// **为什么要这个包装而不是让 `handle` 直接读 `writebuf::PATH_BYTES`**：
+/// 那是 `capability -> storage` 的一条环内边，ADR-044 的棘轮只许减不许增。
+/// 收敛成常量再导出，站点数就不变。
+#[cfg(feature = "aurorafs-rw")]
+pub const WRITE_BUFFER_PATH_BYTES: usize = super::aurorafs_writebuf::PATH_BYTES;
+
+/// 释放一个写缓冲槽（`handle::begin_write` 在世代复核失败时调）。
+///
+/// 与 `open_write_buffer` 对称：同样是为了不新增 `capability -> storage` 环内边。
+#[cfg(feature = "aurorafs-rw")]
+pub fn release_write_buffer(slot: u8) {
+    let _ = super::aurorafs_writebuf::release(slot);
 }

@@ -25,6 +25,11 @@ use crate::filesystem::fat32::{FileCursor, FsError};
 use crate::filesystem::vfs_ro::{self, DirState, Entry as VfsEntry, ReadCursor, VfsError, VfsNode};
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 use crate::filesystem::aurorafs::{AuroraCursor, AuroraDirState, AuroraEntry};
+#[cfg(feature = "aurorafs-rw")]
+use crate::filesystem::aurorafs::{
+    append_write_buffer, commit_write_buffer, open_write_buffer, release_write_buffer,
+    WRITE_BUFFER_PATH_BYTES as AURORA_PATH_BYTES,
+};
 use crate::filesystem::vfs::{AhciDisk, Block, Partition, PartitionView};
 use crate::sync::{IrqSpinLock, RANK_HANDLE};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -2043,7 +2048,7 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
     if let Some(wslot) = take_aurora_wslot(&obj) {
         // 提交实现放在 `filesystem/aurorafs.rs`：它要调 `write_file`，
         // 放这里会新增 17 个 `capability->storage` 引用站点（ADR-044 棘轮）。
-        crate::filesystem::aurorafs::commit_write_buffer(wslot);
+        commit_write_buffer(wslot);
     }
     Ok(())
 }
@@ -2467,6 +2472,12 @@ pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
                 old.revision = rev.wrapping_add(1);
                 true
             }
+            // **ADR-336：Aurora 写票的提交**。票里只有缓冲槽号，游标不走表项
+            // （数据在 aurorafs_writebuf 里，close 时整份落盘）=> 只有校验、没有回写。
+            // 没有这一臂，23 号的写会一路成功到最后一步再回 NoSuch，
+            // 那种失败看起来像「句柄丢了」，实际是提交路由缺了一格。
+            #[cfg(feature = "aurorafs-rw")]
+            (Some(ObjRef::AuroraFile { .. }), ReadTicketKind::AuroraWrite(_)) => true,
             _ => false,
         }
     };
@@ -2495,67 +2506,144 @@ pub fn abort(_ticket: ReadTicket) {}
 ///
 /// 票里装的是游标的**副本**：`write_at` 在副本上推进 `position`，成功之后由 `finish` 原样写回表
 /// （`finish` 只做 `*old = c`，不会再加一遍 `bytes`——那正是这里能直接复用它提交的原因）。
-#[cfg(feature = "fs-rw")]
+#[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
 pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
-    let mut g = TABLE.lock();
-    let t = g.get();
-    let slot = check(t, h, owner, RIGHT_WRITE)?;
-    let e_gen = t.slots[slot].gen;
-    match t.slots[slot].obj {
-        Some(ObjRef::VfsFile { port, part, cursor, share, vol, .. }) => {
-            let (cur, cell) = match share {
-                None => (cursor, None),
-                Some(i) => match t.cells[i as usize] {
-                    Cell {
-                        used: true,
-                        gen,
-                        cur: Some(CellCur::Vfs(c)),
-                        ..
-                    } => (c, Some((i, gen))),
-                    _ => return Err(HErr::Denied),
-                },
-            };
-            Ok(ReadTicket {
-                slot: slot as u16,
-                gen: e_gen,
-                port,
-                part,
-                cell,
-                kind: ReadTicketKind::Vfs(cur, vol),
-            })
-        }
-        // **ADR-336：AuroraFile 的写票。**
-        //
-        // 数据先进 `aurorafs_writebuf` 的表（`close` 时整份提交），所以票里只带槽号。
-        // 槽在 `begin_write` 时占、`close` 时释放 —— 中途 `write` 只 append。
-        #[cfg(feature = "aurorafs-rw")]
-        Some(ObjRef::AuroraFile { port, stat, .. }) => {
-            // 路径从 `stat` 里取（打开时已经解析过）。**必须在锁内取完**，
-            // 因为 `ObjRef` 是 Copy 值，出锁之后就拿不到它了。
-            let n = stat.path_len as usize;
-            if n == 0 || n > crate::capability::aurorafs_writebuf::PATH_BYTES {
-                return Err(HErr::Denied);
+    // **两段式取票（2026-12-04 修锁序）**：`AuroraFile` 那支要占一个写缓冲槽，
+    // 而 `aurorafs_writebuf` 的锁是 `RANK_WRITEBUF(18)`；本函数已经在 `RANK_HANDLE(35)` 里。
+    //
+    // 原实现把 `writebuf::open` 写在锁内，注释还写着"18 < 35，方向正确"——**方向反了**。
+    // 锁序要求后取的比先取的**深**，这里却是先 35 再 18 ⇒
+    // `L4 sync: 锁序违规，外层 rank=35 本次 rank=18` ⇒ EXCEPTION(39)。
+    // 实测：`run-21623`（新增的用户态写用例第一跑）就是这么死的。
+    //
+    // 改法与 `RANK_NET(36)` / `RANK_PIPE(19)` 的老纪律一致：**HANDLE 锁内只读表项，
+    // 把要用的信息拷出来，放锁之后再取内层锁**。路径上限 128 字节，拷到栈上即可
+    // （不是 `LARGE_MAX` 那种按容量开的缓冲）。
+    #[cfg(feature = "aurorafs-rw")]
+    let mut name = [0u8; AURORA_PATH_BYTES];
+    #[cfg(feature = "aurorafs-rw")]
+    let mut name_len = 0usize;
+    #[cfg(feature = "aurorafs-rw")]
+    let mut aurora: Option<(u8, AuroraEntry, AuroraCursor)> = None;
+    #[cfg(feature = "aurorafs-rw")]
+    let mut aurora_existing: Option<u8> = None;
+    #[cfg(feature = "aurorafs-rw")]
+    let mut aurora_slot = 0usize;
+    #[cfg(feature = "aurorafs-rw")]
+    let mut aurora_gen = 0u64;
+
+    {
+        let mut g = TABLE.lock();
+        let t = g.get();
+        let slot = check(t, h, owner, RIGHT_WRITE)?;
+        let e_gen = t.slots[slot].gen;
+        match t.slots[slot].obj {
+            Some(ObjRef::VfsFile { port, part, cursor, share, vol, .. }) => {
+                let (cur, cell) = match share {
+                    None => (cursor, None),
+                    Some(i) => match t.cells[i as usize] {
+                        Cell {
+                            used: true,
+                            gen,
+                            cur: Some(CellCur::Vfs(c)),
+                            ..
+                        } => (c, Some((i, gen))),
+                        _ => return Err(HErr::Denied),
+                    },
+                };
+                // VFS 写票不需要内层锁，锁内直接组装并返回（`g` 随 return drop）。
+                return Ok(ReadTicket {
+                    slot: slot as u16,
+                    gen: e_gen,
+                    port,
+                    part,
+                    cell,
+                    kind: ReadTicketKind::Vfs(cur, vol),
+                });
             }
-            let name = &stat.path[..n];
-            // **占槽在锁内做**：锁序 WRITEBUF(18) < HANDLE(35)，方向正确。
-            let wslot = crate::capability::aurorafs_writebuf::open(&path[..name.len()])
-                .map_err(|_| HErr::Denied)?;
-            Ok(ReadTicket {
-                slot: slot as u16,
-                gen: e_gen,
-                port,
-                part: None,
-                cell: None,
-                kind: ReadTicketKind::AuroraWrite(wslot),
-            })
+            // **ADR-336：AuroraFile 的写票。**
+            //
+            // 数据先进 `aurorafs_writebuf` 的表（`close` 时整份提交），所以票里只带槽号。
+            // 槽在 `begin_write` 时占、`close` 时释放 —— 中途 `write` 只 append。
+            //
+            // **锁内只把路径拷出来**，占槽放到放锁之后（见函数头）。
+            #[cfg(feature = "aurorafs-rw")]
+            Some(ObjRef::AuroraFile { port, stat, cursor, write_slot, .. }) => {
+                let n = stat.path_len as usize;
+                if n == 0 || n > AURORA_PATH_BYTES {
+                    return Err(HErr::Denied);
+                }
+                name[..n].copy_from_slice(&stat.path[..n]);
+                name_len = n;
+                // **复用已有槽号**（2026-12-04 修）：一次 `close` 之前可能有多次 `write`，
+                // 每次都会调 `begin_write`。`writebuf::open` 会**新占一个槽并把 len 清零**，
+                // 于是第二段写把第一段覆盖掉 —— 实测 `run-21629`：两段各 100 字节，
+                // 提交日志只有一条 `字节=100`（应为 200）。
+                //
+                // 正确语义：第一次 `write` 占槽，后续 `write` 复用同一个槽继续 append，
+                // 直到 `close` 提交并释放。
+                aurora_existing = write_slot;
+                aurora = Some((port, stat, cursor));
+                aurora_slot = slot;
+                aurora_gen = e_gen;
+            }
+            // 目录句柄、以及任何非文件对象：写不成立。与读的 `-11 EISDIR` 相对，这里回类型不符。
+            _ => return Err(HErr::Denied),
         }
-        // 目录句柄、以及任何非文件对象：写不成立。与读的 `-11 EISDIR` 相对，这里回类型不符。
-        _ => Err(HErr::Denied),
     }
+
+    // **放锁之后**才允许取 `RANK_WRITEBUF(18)`。
+    #[cfg(feature = "aurorafs-rw")]
+    if let Some((port, stat, cursor)) = aurora {
+        // **有槽就复用，没有才占**（2026-12-04 修）：一次 `close` 之前可能多次 `write`，
+        // 每次都会走 `begin_write`。每次都 `open` 新槽会把先前那段清掉。
+        let wslot = match aurora_existing {
+            Some(slot) => slot,
+            None => {
+                let Some(fresh) = open_write_buffer(&name[..name_len])
+                else {
+                    return Err(HErr::Denied);
+                };
+                fresh
+            }
+        };
+        // **把槽号写回表项**（ADR-336 的提交点靠 `close` 拿它）。
+        //
+        // 不写回的话 `take_aurora_wslot` 永远拿到 `None`：缓冲既不提交也不释放，
+        // 用户以为写成功了、盘上什么都没有，而且槽永久泄漏。
+        // 这是 ADR-334 那句「半成品比没有更坏」的另一种形状。
+        //
+        // 回写要**重取一次锁**并复核世代：占槽与回写之间句柄可能已被 close，
+        // 世代不符就释放刚占的槽（否则又漏一个）。
+        let mut g = TABLE.lock();
+        let t = g.get();
+        // `SlotArray` 只有 `Index`/`IndexMut`，没有 `get()`：先比长度再索引。
+        let same = aurora_slot < MAX_HANDLES
+            && t.slots[aurora_slot].used
+            && t.slots[aurora_slot].gen == aurora_gen;
+        if !same {
+            drop(g);
+            release_write_buffer(wslot);
+            return Err(HErr::Stale);
+        }
+        t.slots[aurora_slot].obj =
+            Some(ObjRef::AuroraFile { port, stat, cursor, share: None, write_slot: Some(wslot) });
+        return Ok(ReadTicket {
+            slot: aurora_slot as u16,
+            gen: aurora_gen,
+            port,
+            part: None,
+            cell: None,
+            kind: ReadTicketKind::AuroraWrite(wslot),
+        });
+    }
+
+    // 只有 `aurorafs-rw` 档才会走到这里（Vfs 早 return 了，Aurora 也在上面 return）。
+    Err(HErr::Denied)
 }
 
 /// 把一段字节写进票里的游标（覆盖已有区间，越 EOF 由 `write_at` 整次拒）。
-#[cfg(feature = "fs-rw")]
+#[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
 pub fn write_chunk(ticket: &mut ReadTicket, disk: &dyn Block, src: &[u8]) -> Result<usize, HErr> {
     match ticket.kind {
         // **ADR-336：Aurora 写只进内存缓冲，不碰盘。**
@@ -2563,8 +2651,11 @@ pub fn write_chunk(ticket: &mut ReadTicket, disk: &dyn Block, src: &[u8]) -> Res
         #[cfg(feature = "aurorafs-rw")]
         ReadTicketKind::AuroraWrite(slot) => {
             let _ = disk;
-            crate::filesystem::aurorafs::append_write_buffer(slot, src).ok_or(HErr::Denied)
+            append_write_buffer(slot, src).ok_or(HErr::Denied)
         }
+        // **FAT 可写卷的写臂**只在 `fs-rw` 档存在：`ReadCursor::write` 本身就是那个档的产物。
+        // `aurorafs-rw` 档不经过这里（它的票是 `AuroraWrite`）。
+        #[cfg(feature = "fs-rw")]
         ReadTicketKind::Vfs(ref mut c, _) => {
             #[cfg(not(feature = "fault-vfs-ops-bypass"))]
             {

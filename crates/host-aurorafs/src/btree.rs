@@ -178,6 +178,28 @@ pub trait NodeAllocator {
     fn record_for_publish(&self) -> Option<crate::alloc::AllocatorRecord> {
         self.record()
     }
+
+    /// 一次分配**连续** `count` 块，返回起始块（2026-12-04 加）。
+    ///
+    /// **为什么需要这个方法，而不是循环调 `allocate()`**：`CowAllocator::allocate(count)`
+    /// 一次调用**只换一次边**、拿一段连续块。循环调 N 次会换 N 次边 —— N 为偶数时
+    /// 回到原槽，于是 `record_for_publish` 算出的目标槽与 `root.slot` 撞车，
+    /// 发布报 `PublishDetail("记录槽未换边")`。
+    ///
+    /// 实测：不覆写这个方法、在 `AllocData` 里循环调 `allocate()`，
+    /// `host-aurorafs` 的 `publish_must_use_record_for_publish_not_record` 当场红。
+    ///
+    /// 默认实现按单块循环（给只会单块分配的测试分配器用）；
+    /// 能一次拿一段的实现**必须**覆写它，否则语义与 `CowAllocator` 不一致。
+    fn allocate_run(&mut self, count: u64) -> Result<u64, Self::Error> {
+        let first = self.allocate()?;
+        let mut got = 1u64;
+        while got < count {
+            self.allocate()?;
+            got += 1;
+        }
+        Ok(first)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

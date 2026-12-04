@@ -264,7 +264,24 @@ where
     for (idx, step) in WRITE_STEPS.iter().enumerate() {
         match step {
             Step::AllocData => {
-                data_lba = allocator.allocate().map_err(|_| ExecError::AllocData)?;
+                // **数据头 + 载荷扇区必须一起连续分配**（2026-12-04 修）。
+                //
+                // 旧实现只 allocate() **一块**，而 WriteData 把载荷写在 data_lba + 1。
+                // 紧接着的 AllocInode 是下一次单块分配，正好拿到 data_lba + 1 ——
+                // 于是 inode 记录把刚写好的载荷覆盖掉。
+                //
+                // 实测（run-21628）：提交成功 slot=0 字节=100 data_lba=23 inode_lba=24
+                // 之后读回报 aurorafs-cursor: verifier update fail lba=23 pos=0 size=100
+                // n=100 err=Padding —— 载荷扇区里躺着的是 inode 记录，不是数据。
+                //
+                // 为什么既有用例没抓到：t_aurorafs_write_product 只查「命名空间里
+                // 查得到这个 inode」，不验内容；载荷被覆盖它照样绿。
+                //
+                // **必须走 allocate_run 而不是循环 allocate()**：后者每调一次换一次边，
+                // 偶数次就回到原槽，发布报 记录槽未换边（host 测试当场抓到）。
+                payload_sectors = ((req.data.len() + SLOT_BYTES - 1) / SLOT_BYTES) as u32;
+                let need = 1u64 + u64::from(payload_sectors);
+                data_lba = allocator.allocate_run(need).map_err(|_| ExecError::AllocData)?;
             }
             Step::WriteData => {
                 // `encode_header` 要求 payload 是**扇区整数倍且尾部零填充**（它按扇区算 CRC 与计数）。
@@ -907,6 +924,16 @@ mod exec_tests {
                 let mut bitmap = [0u64; 4];
                 for i in 0..self.used as usize { bitmap[i / 64] |= 1u64 << (i % 64); }
                 Some(crate::alloc::AllocatorRecord { slot: target, generation: self.used as u64, used: self.used, bitmap })
+            }
+            /// **一次拿一段，只换一次边**（2026-12-04）：这是 `CowAllocator::allocate(count)`
+            /// 的真实语义。默认实现按单块循环会换 N 次边 —— 段长为偶数时回到原槽，
+            /// 于是这个测试会红在「记录槽未换边」上，而那不是被测物的错：
+            /// 是**模型**与真分配器不一致。
+            fn allocate_run(&mut self, count: u64) -> Result<u64, Never> {
+                let first = self.used + 1;
+                self.active = match self.active { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+                self.used += count as u32;
+                Ok(u64::from(first))
             }
         }
         let disk = MemDisk::new();

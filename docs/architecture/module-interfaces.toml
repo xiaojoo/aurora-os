@@ -874,9 +874,9 @@ public_api = [
   "fat32::FileCursor", "fat32::FsError", "fat32::FatType", "fat32::MAX_CLUSTERS_WALKED",
   "vfs_ro::open_node", "vfs_ro::open_node_entry", "vfs_ro::INODE_MAX", "vfs_ro::close_node", "vfs_ro::node_consistent", "vfs_ro::VfsNode",
   "vfs_ro::NodeError",
-  "aurorafs::write_file", "aurorafs::WriteOutcome",
+  "aurorafs::write_file", "aurorafs::write_file_ex", "aurorafs::WriteOutcome",
   "aurorafs::commit_write_buffer",
-  "aurorafs::open_write_buffer", "aurorafs::append_write_buffer",
+  "aurorafs::open_write_buffer", "aurorafs::append_write_buffer", "aurorafs::release_write_buffer", "aurorafs::WRITE_BUFFER_PATH_BYTES",
   "aurorafs_writebuf::open", "aurorafs_writebuf::append", "aurorafs_writebuf::peek",
   "aurorafs_writebuf::release", "aurorafs_writebuf::BufError", "aurorafs_writebuf::BUF_BYTES",
   "aurorafs_writebuf::PATH_BYTES", "vfs_ro::volume_fingerprint_pub", "vfs_ro::sb_slot_of",
@@ -1373,7 +1373,7 @@ known_scc = [
 "time->diagnostics" = 3
   "capability->memory" = 27
   "capability->network" = 6
-  "capability->storage" = 44
+  "capability->storage" = 40
   "capability->sync" = 4
   "sched->arch" = 483
   "sched->boot" = 1

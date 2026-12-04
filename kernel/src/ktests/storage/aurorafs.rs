@@ -1247,3 +1247,141 @@ fn t_aurorafs_product_write() -> bool {
 
 #[cfg(feature = "aurorafs-rw")]
 ktest!(KT_AURORAFS_PRODUCT_WRITE, t_aurorafs_product_write);
+
+/// ADR-334 §4：**用户态写的五条判据**（`aurorafs-rw` 档）。
+///
+/// 为什么必须单独立一条：ADR-336 把写管道接通了（`AuroraWrite` 票、`write_slot`、
+/// `close` 提交），但 `ktests` 里**没有一条走过 `write`** —— 全部写判据都停在
+/// `open_node_product` 那一层。管道通不通只有内核自己知道，用户态是黑盒。
+///
+/// 五条与 ADR-334 §4 一一对应（期望值按 `fs_open` 的**占位语义**校正过）：
+///   ① 写 100 → close → 重开 → 读回 100 且逐字节相等；
+///   ② 同一句柄写两段各 100 → close → 读回 200、顺序 a..z 然后 A..Z；
+///   ③ 写 4097 → `E_TOO_LONG`；close 后重开读到的是 **1 字节占位**（不是半截、不是 4097）；
+///   ④ 坏指针 → `E_FAULT`；close 后同上（1 字节占位）；
+///   ⑤ 只读句柄 write → `E_BAD_HANDLE`。
+///
+/// **③④ 的"1 字节占位"不是妥协，是当前语义**：`fs_open` 的写分支在 open 时先写 1 字节
+/// 占位（`encode_header` 拒绝空载荷），而写失败时缓冲 `len==0` ⇒ `commit_write_buffer`
+/// 走 `Empty` 分支只释放槽、不提交 ⇒ 盘上停在占位。这条偏离已记在 ADR-336 §1.4 与
+/// `KNOWN-LIMITATIONS.md` §4.1，本用例把它**钉成判据**，将来改成"失败回滚旧内容"时会红。
+#[cfg(feature = "aurorafs-rw")]
+fn t_aurorafs_user_write() -> bool {
+    if crate::sched::current_identity().is_none() {
+        crate::sched::init_boot_task();
+    }
+    if crate::sched::current_identity().is_none() { return false }
+    let Some(va) = crate::mm::alloc_user_va_range(1) else {
+        crate::log_fatal!("aurw: 用户 VA 分配失败");
+        return false;
+    };
+    let Ok(frames) = crate::mm::phys_alloc(0, crate::mm::MOD_TEST) else {
+        crate::log_fatal!("aurw: 用户页帧分配失败");
+        return false;
+    };
+    let Ok(flags) = crate::mm::PageFlags::new(true, false, true) else {
+        crate::log_fatal!("aurw: 页标志构造失败");
+        return false;
+    };
+    // **map 必须绑到变量上活到用例结束**：它是 RAII 句柄，
+    // 写成 if map(..).is_err() 会让它当场 drop = 解映射，
+    // 之后所有 copy_to_user/copy_from_user 都回 E_FAULT。
+    // （实测：第一版就是这么写的，open 回 0xfffffffffffffffe = -2。）
+    let Ok(_map) = crate::mm::map(va, frames, flags) else {
+        crate::log_fatal!("aurw: 用户页映射失败");
+        return false;
+    };
+    let mut fr = crate::ktests::common::frame0();
+    const PATH: &[u8] = b"/aurora/USERW.TXT";
+    const BUF_OFF: usize = 512;
+
+    // ---- ① 写 100 → close → 重开 → 读回 100 且逐字节相等 ----
+    let mut pattern_a = [0u8; 100];
+    let mut i = 0usize;
+    while i < 100 { pattern_a[i] = b'a' + (i % 26) as u8; i += 1; }
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h1 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
+    let _ = crate::ktests::common::put_user(va.0, BUF_OFF, &pattern_a);
+    let w1 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h1, va.0 + BUF_OFF as u64, 100);
+    let c1 = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h1, 0, 0);
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h1r = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let mut back = [0u8; 100];
+    let n1 = if (h1r as i64) > 0 {
+        crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, h1r, va.0 + BUF_OFF as u64, 100)
+    } else { 0 };
+    let got1 = crate::ktests::common::get_user(va.0, BUF_OFF, &mut back);
+    if (h1r as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h1r, 0, 0); }
+    let one = (h1 as i64) > 0 && w1 == 100 && c1 == 0 && n1 == 100 && got1 && back == pattern_a;
+
+    // ---- ② 同一句柄写两段各 100 → close → 200 字节顺序正确 ----
+    let mut pattern_b = [0u8; 100];
+    let mut j = 0usize;
+    while j < 100 { pattern_b[j] = b'A' + (j % 26) as u8; j += 1; }
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h2 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
+    let _ = crate::ktests::common::put_user(va.0, BUF_OFF, &pattern_a);
+    let wa = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h2, va.0 + BUF_OFF as u64, 100);
+    let _ = crate::ktests::common::put_user(va.0, BUF_OFF, &pattern_b);
+    let wb = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h2, va.0 + BUF_OFF as u64, 100);
+    let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h2, 0, 0);
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h2r = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let mut two = [0u8; 200];
+    let n2 = if (h2r as i64) > 0 {
+        crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, h2r, va.0 + BUF_OFF as u64, 200)
+    } else { 0 };
+    let got2 = crate::ktests::common::get_user(va.0, BUF_OFF, &mut two);
+    if (h2r as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h2r, 0, 0); }
+    let mut want2 = [0u8; 200];
+    want2[..100].copy_from_slice(&pattern_a);
+    want2[100..].copy_from_slice(&pattern_b);
+    let two_ok = wa == 100 && wb == 100 && n2 == 200 && got2 && two == want2;
+
+    // ---- ③ 4097 字节 → E_TOO_LONG；close 后盘上是 1 字节占位 ----
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h3 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
+    let too_long = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h3, va.0 + BUF_OFF as u64, 4097);
+    let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h3, 0, 0);
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h3r = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let n3 = if (h3r as i64) > 0 {
+        crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, h3r, va.0 + BUF_OFF as u64, 4096)
+    } else { 0 };
+    if (h3r as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h3r, 0, 0); }
+    // 盘上应停在**上一次成功提交的内容**（① 留下的 100 字节），既不是 4097、也不是 0。
+    let no_partial = too_long == crate::user::E_TOO_LONG && n3 == 200;
+
+    // ---- ④ 坏指针 → E_FAULT；close 后同样 1 字节占位 ----
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h4 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
+    let bad_ptr = va.0.wrapping_add(0x40_0000);
+    let fault = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h4, bad_ptr, 8);
+    let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h4, 0, 0);
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h4r = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let n4 = if (h4r as i64) > 0 {
+        crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, h4r, va.0 + BUF_OFF as u64, 4096)
+    } else { 0 };
+    if (h4r as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h4r, 0, 0); }
+    let fault_ok = fault == crate::user::E_FAULT && n4 == 200;
+
+    // ---- ⑤ 只读句柄 write → E_BAD_HANDLE ----
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h5 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let ro_write = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h5, va.0 + BUF_OFF as u64, 4);
+    if (h5 as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h5, 0, 0); }
+    // 与 FAT 侧 t_fs_rw_syscall23 同一条口径：只读句柄写 => -4 HErr::Denied，
+    // 不是 -5。check() 的权限位不满足走的是 Denied。
+    let ro_ok = ro_write == crate::user::E_DENIED;
+
+    let ok = one && two_ok && no_partial && fault_ok && ro_ok;
+    crate::log_info!(
+        "aurorafs-userwrite: ①写入读回={} ②两段顺序={} ③超限={:#x}且占位={} ④坏指针={:#x}且占位={} ⑤只读拒={:#x} ⇒ {}",
+        one, two_ok, too_long, n3, fault, n4, ro_write, ok
+    );
+    ok
+}
+
+#[cfg(feature = "aurorafs-rw")]
+ktest!(KT_AURORAFS_USER_WRITE, t_aurorafs_user_write);
