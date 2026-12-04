@@ -99,7 +99,9 @@ pub struct SignedRole {
     pub signer: KeyId,
     /// 被签对象的摘要
     pub payload_digest: [u8; DIGEST_BYTES],
-    /// 签名者公钥的**摘要**（锚点）。签名本体 8 KiB 太大，    /// 不进这个结构，由调用方单独传（见 `verify_role`）。
+    /// 签名者公钥的**摘要**（锚点）。
+    ///
+    /// 签名本体 8 KiB 太大，不进这个结构，由调用方单独传（见 `verify_role`）。
     pub pk_anchor: [u8; DIGEST_BYTES],
 }
 
@@ -338,7 +340,12 @@ pub const SECTOR_BYTES: usize = 512;
 pub const LAYER_MAGIC: &[u8; 8] = b"AURORATF";
 pub const LAYER_VERSION: u16 = 1;
 /// 扇区内布局：magic(8) ver(2) len(2) role(1) pad(3) version(8) signer(16)
-/// + payload(32) + signature(32) = 104，其余填零，末 4 字节 crc32c。
+/// + payload(32) + **pk_anchor(32)** = 104，其余填零，末 4 字节 crc32c。
+///
+/// **72..104 放的是公钥摘要（锚点），不是签名本体**（2026-12-04 更正）。
+/// 真实 Lamport 签名是 256×32 = **8192 字节 = 16 扇区**，装不进这一个扇区，
+/// 所以它从来没有被写进盘 —— `verify_chain` 做的是**结构校验**，不是真实验签
+/// （ADR-319 §6 未决 1）。旧注释把这一段写成 `signature(32)`，与代码不符。
 pub const LAYER_CHECKSUM_OFFSET: usize = SECTOR_BYTES - 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
