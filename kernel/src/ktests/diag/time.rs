@@ -220,8 +220,14 @@ fn t_clock_calibrated_by_pit() -> bool {
     // 差一段就是"有一次 tick 被数了两次"或"有一间隔没记"，那 tsc_hz 直接不可信。
     let cross = cal.samples >= 2 && cal.interval_n + 1 == cal.samples;
     let state_before = clock::current();
+    // 边界四格（ADR-036 2026-12-04 补记：上界 5 GHz -> 8 GHz）。
+    //   high  ：5 GHz 端点仍接受（旧判据不能因为抬上界就变松）
+    //   edge8 ：**新增**——恰好落在 8 GHz 边界上必须接受。没有这一格，
+    //           "上限抬到 8 GHz"就只是一句注释：把常量改回 5 GHz 没有任何用例会红。
+    //   absurd：9 GHz 必须拒（新的"荒唐"分界，原先是 6 GHz）
     let high = clock::estimate_pit_window(200_000_000, 4, 50_000_000, (150_000_000, 3));
-    let absurd = clock::estimate_pit_window(240_000_000, 4, 60_000_000, (180_000_000, 3));
+    let edge8 = clock::estimate_pit_window(320_000_000, 4, 80_000_000, (240_003_618, 3));
+    let absurd = clock::estimate_pit_window(360_000_000, 4, 90_000_000, (270_004_071, 3));
     let missed = clock::estimate_pit_window(120_000_000, 4, 90_000_000, (90_000_000, 3));
     let few = clock::estimate_pit_window(90_000_000, 3, 30_000_000, (60_000_000, 2));
     let state_after = clock::current();
@@ -233,13 +239,13 @@ fn t_clock_calibrated_by_pit() -> bool {
         (None, None) => true,
         _ => false,
     };
-    let range_ok = pure && high.is_ok()
+    let range_ok = pure && high.is_ok() && edge8.is_ok()
         && matches!(absurd, Err(clock::CalibrationError::OutOfRange(_)))
         && matches!(missed, Err(clock::CalibrationError::MissedTicks { .. }))
         && matches!(few, Err(clock::CalibrationError::NoSamples));
     crate::log_info!(
-        "clock 判据: 单位自洽={} 跨仪器等式={} 边界={} 纯校验不写状态={}（5GHz={:?} 6GHz={:?} 漏tick={:?} 少样本={:?}；samples={} interval_n={} interval_mean={} tsc_hz={}）",
-        unit_ok, cross, range_ok, pure, high, absurd, missed, few,
+        "clock 判据: 单位自洽={} 跨仪器等式={} 边界={} 纯校验不写状态={}（5GHz={:?} 8GHz={:?} 9GHz={:?} 漏tick={:?} 少样本={:?}；samples={} interval_n={} interval_mean={} tsc_hz={}）",
+        unit_ok, cross, range_ok, pure, high, edge8, absurd, missed, few,
         cal.samples, cal.interval_n, cal.interval_mean, cal.tsc_hz
     );
     unit_ok && cross && range_ok

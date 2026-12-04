@@ -27133,3 +27133,36 @@ PASS，按环境形状记“不归因”，判据不动。
   因此 A3 启动命令只跑 `uname; arch`，**不写 `file /init`**（那会让 shell 去 FAT 根找并打出 `file: empty`，
   读数看起来像"initrd 没挂上"，实际是"shell 本来就看不见它"）。真机 HHDM 覆盖/模块落点/真实固件下的
   `module_path` 行为未验证；多模块与压缩 cpio 未实现。
+- TSC 标定上界 5 GHz → 8 GHz，并修掉标定读取的自洽快照竞态（ADR-036 补记，2026-12-04）【已验证】
+  **A. 端点**：`MAX_TSC_HZ` `5_000_000_000` → `8_000_000_000`。
+  证据：本机宿主成功标定的 `tsc_hz=` 唯一值全部落在 **4.9918~4.9986 GHz**，离旧端点只有 0.2% 余量；
+  实测被拒读数 11 个（5,005~6,000 GHz）。后果链 `OutOfRange` → `calibration refused` →
+  `clock::hz()==None` → `BringupError::ClockNotCalibrated` → AP 起不来。
+  同一份 ELF 在四条矩阵链里被拒 **13 / 0 / 0 / 5** 次，跟着宿主负载走 —— 这不是"环境形状"，
+  是上界拍得太紧且**没有降级路径**：换一台 5.2 GHz 的机器每次启动都会标定失败、降级单核，且不报错。
+  **B. 竞态（本片自己撞出来的真缺陷）**：`timer_stop` 只屏蔽 IOAPIC RTE 与停 PIT，**不排空在途 ISR**；
+  而 `wait_ticks` 的 `w.cycles` 在退出时就定死，之后才读 `ticks`/`sum`/`n`。
+  落在"退出 → 停表 → 读 sum"之间的那一发 tick 会同时进 `ticks` 与 `sum/n` 但不进窗口 ⇒ 造出两种自相矛盾形状：
+  `sum > total` 与 `interval_n + 1 != samples`。`run-21427` 一次跑里两种都出现了
+  （`total=605,330,036` 而 `sum=605,362,297`；同跑第二次 `samples=19 interval_n=19`）。
+  改动前 `窗口短（samples 多为 6）` 把边界那一发的相对影响分摊掉了，所以 18962 次判据 0 次暴露；
+  端点抬高后窗口变长（samples 19~20），0.86% 概率暴露。
+  **修法**：不碰任何判据，只取一份**自洽快照** ——
+  ①窗口用自己夹的 `tsc_lo..tsc_hi`，不用 `w.cycles`（它比真实退出早最多一轮 spin）；
+  ②`tsc_hi` 放在读完 `sum` 之后取，保证 `total` 盖住 `samples` 覆盖的那段；
+  ③读 `sum` 前后各读一次 tick 数，不等就重来（`WindowVsIntervals` 路径不变）。
+  **读数**：`run-21342`（默认）`clock 判据: 边界=true …（5GHz=Ok((50000000, 4999924572))
+  8GHz=Ok((80001206, 7999999914)) 9GHz=Err(OutOfRange(8999999928))…）`；`run-21344`（handles）
+  `q2: 余量 等7条 最差=4‰ … 预算=640009648`、`ktests 147/147`。
+  **负样本**：把 `MAX_TSC_HZ` 改回 5 GHz ⇒ `run-21343` `边界=false`、
+  `8GHz=Err(OutOfRange(7999999914))`、`t_clock_calibrated_by_pit -> failed`、rc=35（精确红），还原后复绿。
+  新增 `edge8` 格正是这一刀：没有它，"抬到 8 GHz"只是注释，改回 5 GHz 没有任何用例会红。
+  **竞态修复的效果**：修后连续 3 跑 `esp-probe` 全 PASS，`interval_n+1==samples` 113/113 成立（修前 1/116 失败）。
+  `check` **28/28**（新增登记 `clock::CalibrationError` 到 module-interfaces）。
+  判定表：`build/tsc-matrix.log` **123/124**，唯一偏差 `ESP分区偏移真读文件`；
+  `build/tsc-matrix2.log` **121/124**，三条偏差（`S1句柄撤销不筛owner` HANG、`变体用时` CONTENT-MISMATCH、
+  `多级LFN校验和被改` HANG）。**三条都实测为先前存在**：把本片四处改动整体 `git stash` 后，
+  同特性 `fat32-probe,handles,fault-handle-revoke-owner` **连续两跑都 HANG**（`base-h1/h2`），
+  与含本片改动的两跑（`re-h3` HANG、`re-h4` FAIL）同族 ⇒ 按环境形状记"不归因"，不改判据。
+  **未验证**：`WindowVsIntervals` 容差在 5 GHz 机器上从 2.00 tick 放宽到 3.20 tick 的松紧变化
+  （如实记进 ADR-036 补记，未用测试证）；标定失败仍无降级路径（要另一片 ADR，牵动 `clock::hz()` 全部调用者）；真机。

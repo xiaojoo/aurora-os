@@ -3921,11 +3921,58 @@ pub fn calibrate_clock_once() -> Option<clock::Calibration> {
         // 原先这里写的是 `r < 4000` 轮：KVM 对照档实测同一颗 QEMU 只换 accel，
         // 4000 轮在 tcg 档值 2.08 亿 cycles（数到 6 个 tick）、在 kvm 档只值 1.01 亿（数到 4 个），
         // 样本数正好压在门槛上——第一次调用 3 个就报 NoSamples，第二次同样代码却有 4 个。
+        let tsc_lo = crate::tsc::now();
         let w = apic::wait_ticks(base_ticks, 20, clock::window_cycles(clock::MIN_SAMPLES + 4));
         apic::timer_stop().ok();
         let inv = cpuid::detect().tsc_inv;
+        // **一致性快照（2026-12-04 修）**：`timer_stop` 只屏蔽 IOAPIC RTE 与停 PIT，
+        // 它**不排空在途 ISR** —— 已经进了中断门的那一发照跑。而 `w.cycles` 在
+        // `wait_ticks` 退出时就定死了，之后才读 `ticks`/`sum`/`n`。
+        //
+        // 于是"退出 → 停表 → 读 sum"这段里若有 tick 落地，它同时进 `ticks` 与 `sum/n`，
+        // 但窗口 cycles 不再增长 ⇒ 出现两种自相矛盾的形状：
+        //   · `sum > total`（间隔和比它所在的窗口还长）→ WindowVsIntervals
+        //   · `interval_n + 1 != samples`（多出一段间隔）
+        // 实测（run-21427）：`total=640,044,604` 而 `sum=605,362,297` + 两端的半段，
+        // 差 34.7M cycles（约 1.09 个 tick）；同一跑第二次 `samples=19 interval_n=19`。
+        //
+        // 修法不是放宽判据，而是**取一份自洽的快照**：读 sum 前后各读一次 tick 数，
+        // 两次相等才认为这段时间没有 tick 落地，并用它当 `samples`。
+        // 判据本身（sum ≤ total ≤ sum + 2·max_tick_period、interval_n+1 == samples）一个字没改。
+        let t_before = apic::ticks();
         let ints = apic::tick_delta_sum();
-        let cal = match clock::from_pit_window(w.cycles, w.ticks, apic::tick_delta_max_cycles(), ints, inv) {
+        let t_after = apic::ticks();
+        // 窗口的**结束时刻放在最后**：`total` 必须盖住 `samples` 覆盖的那段。
+        // 反过来（先量 tsc_hi 再读 ticks）会让落在 [tsc_hi, t_before] 的那一发
+        // 只进 `samples` 不进 `total` ⇒ 正好造出 `sum > total`。
+        // 现在 `total` 至多比 `samples` 覆盖的区间多出「t_after 到 tsc_hi」那一小段，
+        // 由判据自带的 `2 × max_tick_period_cycles` 容差吸收 —— 那正是它存在的理由。
+        let tsc_hi = crate::tsc::now();
+        if t_after != t_before {
+            last_error = Some(clock::CalibrationError::WindowVsIntervals {
+                total_cycles: w.cycles, sum: ints.0, n: ints.1,
+            });
+            if _attempt == 0 {
+                crate::log_warn!("clock: 读 sum 期间有 tick 落地（{} -> {}），重来", t_before, t_after);
+            }
+            continue;
+        }
+        // 窗口用**我们自己量的** tsc_hi - tsc_lo，不用 `w.cycles`：
+        // `wait_ticks` 的 cycles 是它循环内最后一次采样，比真实退出时刻早最多一轮 spin(50_000)；
+        // 而 `sum` 是退出之后读的 ⇒ 两者不是同一个区间。自己夹一次，区间才闭合。
+        let total = tsc_hi.wrapping_sub(tsc_lo);
+        let samples = (t_before - base_ticks) as u64;
+        if total < w.cycles {
+            // 自检：自己量的窗口不该比 wait_ticks 报的还短（TSC 单调）。
+            last_error = Some(clock::CalibrationError::WindowVsIntervals {
+                total_cycles: total, sum: ints.0, n: ints.1,
+            });
+            if _attempt == 0 {
+                crate::log_warn!("clock: 自量窗口 {} < wait_ticks 报的 {}（TSC 非单调？），重来", total, w.cycles);
+            }
+            continue;
+        }
+        let cal = match clock::from_pit_window(total, samples, apic::tick_delta_max_cycles(), ints, inv) {
             Ok(c) => c,
             Err(e) => {
                 last_error = Some(e);

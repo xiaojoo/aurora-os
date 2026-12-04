@@ -1113,6 +1113,7 @@ layer = "core"
 source_modules = ["time/clock", "time/tsc", "time/timer", "time/rtc"]
 public_api = [
   "clock::Calibration",
+  "clock::CalibrationError",
   "clock::MIN_SAMPLES",
   "clock::PIT_DIVISOR",
   "clock::PIT_HZ",

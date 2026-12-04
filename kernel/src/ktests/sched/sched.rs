@@ -2473,8 +2473,9 @@ fn t_q2_workload_slots() -> bool {
     // 「宿主机 VM exit 开销随负载漂移」。要验它，得测**余量**而不是「有没有超时」——
     // 超时是个布尔，余量才是抖动的物理量。
     //
-    // 预算 `window_cycles(8)` 是按 **5 GHz 最坏情况**算的（`clock.rs` 的 MAX_TSC_HZ），
-    // 而实测 TSC 约 3.19 GHz ⇒ 正常余量应当很宽（比值远小于 1）。
+    // 预算 `window_cycles(8)` 是按 **8 GHz 最坏情况**算的（`clock.rs` 的 MAX_TSC_HZ，
+    // 2026-12-04 从 5 GHz 抬到 8 GHz，ADR-036 补记），
+    // 而实测 TSC 约 3.19 GHz => 正常余量应当很宽（比值远小于 1）。
     // 若某次跑这个比值接近 1000‰，就说明**那一次宿主确实慢**。
     let budget = clock::window_cycles(8);
     let mut worst_permille = 0u64;

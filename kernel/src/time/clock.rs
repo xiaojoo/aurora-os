@@ -23,18 +23,28 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub const PIT_HZ: u64 = 1_193_182;
 /// 我们把通道 0 分频到的计数值（`apic::pit_start_100hz`）
 pub const PIT_DIVISOR: u64 = 11_932;
-/// 标定的合理范围：低于 100 MHz 或高于 5 GHz 一律认为标定失败，不做"看起来能用"的换算。
+/// 标定的合理范围：低于 100 MHz 或高于 8 GHz 一律认为标定失败，不做"看起来能用"的换算。
 /// 这不是物理定律，是把明显荒唐的读数挡在换算之前；真正防假数的是漏 tick 与两把尺子
-/// 一致性检查。短窗只有四个样本时，相位与宿主抖动曾把边界读数推过 5GHz；标定调用点
-/// 因此多取四个周期的余量，但这里接受的频率端点不变（ADR-036）。
+/// 一致性检查。
+///
+/// **上限从 5 GHz 抬到 8 GHz（2026-12-04，ADR-036 补记）**：本机宿主 TSC 实测落在
+/// 4.9918~4.9986 GHz，离旧的 5.0 GHz 端点只有 0.2% 余量；宿主一抖就把标定推过线，
+/// 实测被拒读数为 5.005~6.000 GHz 共 11 个。后果链是 `OutOfRange` -> `calibration refused`
+/// -> `clock::hz()==None` -> `BringupError::ClockNotCalibrated` -> **AP 起不来**。
+/// 同一份 ELF 在四条矩阵链里分别被拒 13 / 0 / 0 / 5 次，跟着宿主负载走。
+/// 消费级最高睿频约 6.0 GHz，8 GHz 留约 33% 余量；9 GHz 起仍视为荒唐读数。
+///
+/// **代价**：`WindowVsIntervals` 的容差 `2 * max_tick_period_cycles()` 在 5 GHz 机器上
+/// 从 2.00 个 tick 放宽到 3.20 个。它仍挡得住"漏 tick / 除错量"这类量级错误，
+/// 但对"恰好切掉 2.5 个 tick"的边界形状会放过。该松紧变化**未用测试证过**。
 const MIN_TSC_HZ: u64 = 100_000_000;
-const MAX_TSC_HZ: u64 = 5_000_000_000;
+const MAX_TSC_HZ: u64 = 8_000_000_000;
 /// 一次标定至少要几个 tick 间隔。`from_pit_window` 和"要等多久"共用这一个数：
 /// 两边各写一份的话，改判据的人不知道窗口该跟着变（KVM 对照档就是栽在这对上）。
 pub const MIN_SAMPLES: u64 = 4;
 
 /// 一个 PIT tick 的周期，单位是"最坏（最快）可信 TSC 下"的 cycles：
-/// `MAX_TSC_HZ × PIT_DIVISOR / PIT_HZ` ≈ 5.0e7。任何能通过区间检查的 TSC，
+/// `MAX_TSC_HZ × PIT_DIVISOR / PIT_HZ` ≈ 8.0e7。任何能通过区间检查的 TSC，
 /// 它的真实 tick 周期都不会比这个数长。
 pub const fn max_tick_period_cycles() -> u64 {
     MAX_TSC_HZ * PIT_DIVISOR / PIT_HZ
