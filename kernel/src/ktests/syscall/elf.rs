@@ -419,10 +419,37 @@ fn t_elf_load_run() -> bool {
     };
     // §199：收尾按原样放回（与 t_handle_reap 同一律）。本用例需要表走，所以照样开；
     // 旧写法无条件 stop，把表停给了后面所有用例（第二终端的前置条件，BACKLOG §198/§199）。
-    let tick_in = apic::ticks();
-    let timer_was_running =
-        apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2)).ticks >= 2;
-    apic::timer_start().ok();
+    // **§199：入口状态用硬件门问，不靠"开中断窗口探测"（2026-12-04 修）**
+    //
+    // 旧写法是 `wait_ticks(ticks(), 2, window_cycles(2)).ticks >= 2` ——
+    // 那是**用开中断窗口去探测**，而 `apic.rs:442-443` 的注释早就写着为什么不能这样：
+    // 「只看硬件门，不用开中断窗口探测，避免探测本身把别的任务切上来后，
+    //   停掉的 PIT 再也没有周期 tick 把原上下文切回。」
+    //
+    // 实测（`run-21775` / `run-21772`）：HANG 率约 1/3~1/2，停点正是这里。
+    // 机理：进来时计时器已停（上一用例 stop 的）⇒ PIT 不再产生 tick；
+    // `with_interrupts` 把 IF 打开 ⇒ 已 Runnable 的用户任务或别的中断把 BSP 切走；
+    // **没有 tick 能把它切回来** ⇒ 这个 ktest 永远不返回 ⇒ 判定级 HANG(120s)。
+    // 这也解释了"同一份 ELF 一次红一次挂"：那是竞态，不是确定性错误。
+    //
+    // 修法与注释的意图一致：先问门，门开着才去等 tick。
+    let timer_was_running = apic::timer_running();
+    // **门关着就必须由本用例把它打开**（照 `common.rs:115-121` 的形状）。
+    //
+    // 为什么不能只"查到门关着就跳过等待"：下面那段 `with_interrupts` 窗口里
+    // 要等 `served` 到量、要等 `wait_for_boot_task` 把启动上下文还回来 ——
+    // **两者都要靠 tick 推调度器**。没有 tick，用户任务根本没有被换上的机会，
+    // 启动上下文也永远回不来 ⇒ 窗口里空转到预算耗尽，而用户任务一直占着 CPU。
+    // 实测 `vfix-6`（`run-21790`）就停在这里：容量行打完之后再无输出。
+    //
+    // 这与入口那个坑是**同一个前提**（计时器停着 + 开了中断窗口）的两个落点：
+    // 入口那处是"用开中断窗口去探测门"，这处是"门关着却在窗口里等 tick"。
+    if !timer_was_running {
+        if crate::clock::current().is_none() {
+            crate::calibrate_clock_once();
+        }
+        apic::timer_start().ok();
+    }
     // **容量的证人**（M4 欠账第一条的落点）：一个任务名下的映射条数。
     // 按段切块之前它是"页数 + 2"（这份夹具 5 页 ⇒ 7 条）；现在每段按"剩余页数的二进制位数"
     // 切块 ⇒ 同一份夹具 6 条（串口上那行 `收尾回收 released=6` 是第二台仪器）。
@@ -669,8 +696,9 @@ const PROBE_CALLS: u64 = 21;
 fn t_probe_ring3() -> bool {
     // §199：收尾按原样放回。**入口**记一次状态，只守卫**最后一个** stop；
     // 中间那些 stop 是被测语义本身（故意停表的窗口），一个都不动。
-    let timer_was_running =
-        apic::wait_ticks(apic::ticks(), 2, crate::clock::window_cycles(2)).ticks >= 2;
+    // **同一条修法**（2026-12-04）：入口状态用硬件门问，不用开中断窗口探测。
+    // 见 `t_elf_load_run` 里那段说明 —— 两处坑是同一个（`apic.rs:442-443`）。
+    let timer_was_running = apic::timer_running();
     use crate::ktests::common::PROBE_ELF;
     let Some(s) = acpi::summary() else { return false };
     let Some(m) = s.madt else { return false };
@@ -720,7 +748,9 @@ fn t_probe_ring3() -> bool {
         Ok(t) => t,
         Err(e) => { crate::log_fatal!("probe: spawn_user 失败 {:?}", e); return false; }
     };
-    apic::timer_start().ok();
+    if !timer_was_running {
+        apic::timer_start().ok();
+    }
     // 窗口内只让任务跑 + 读内核自己的计数器；**读用户页必须在窗口之外**（SMAP，
     // 与 t_elf_load_run 同一条纪律：开着 AC 的那几行里不许有中断）。
     let mut served = 0u64;
@@ -736,7 +766,9 @@ fn t_probe_ring3() -> bool {
             crate::log_fatal!("probe: 窗口收不了场（启动上下文没回到 CPU）");
         }
     });
-    apic::timer_stop().ok();
+    if !timer_was_running {
+        apic::timer_stop().ok();
+    }
     let slot = |off: u64| user::read_at(loaded.data_va + off).unwrap_or(u64::MAX);
     let magic = slot(0);
     let abi = slot(PROBE_OFF_ABI);
