@@ -22,19 +22,18 @@
 本工具只防「自己犯蠢重复签」，**防不住主动攻击者回滚**。
 真正要防回滚需要不可回退存储（TPM NV / eFuse / 远程证明），那是 ADR-011 的范围。
 
-### 边界 2：记录会被启动计数挤掉（**已知缺陷，未解决**）
+### 边界 2：记录会被启动计数挤掉（**已修复，ADR-342 补记 5**）
 
-状态区是 8 个槽轮转，而 `boot_guard` **每次启动都写一条 `KIND_BOOT`**。
-本工具写的 `KIND_TUF_SEED` 也在这 8 个槽里 ⇒ **启动 8 次之后就被覆盖**。
+原来状态区 8 个槽全轮转，`boot_guard` 每次启动写一条 `KIND_BOOT`，
+seed 记录启动 8 次就被覆盖（实测）。
 
-实测（2026-12-05）：槽 0/1 是 boot 的 seq 1/2，槽 2 是 seed 的 seq 3；
-再写 8 次 boot（seq 4..11）后，第 8 次落在槽 2 ⇒ `latest_seed_record` 返回 `None`。
+**修法**：内核把 7 号槽固定给 `KIND_TUF_SEED`（`TUF_SEED_SLOT`），
+轮转游标 `next_cursor()` 跳过它。本工具随之**把 seed 记录写到专属槽 7**，
+不再走轮转。QEMU 负样本实测：写 8 次 KIND_BOOT 后 seed 记录仍在、槽号仍是 7。
 
-**后果**：机器启动 8 次之后，`check` 会报「无记录」并放行重复的 version。
-
-**本工具对此的处理**：`check` 在读不到记录时**明确提示这条边界**，
-不假装「没记录 = 没签过」。真正的修法要改内核槽位分配（见 ADR-342 未决 5），
-不是工具能绕过的。
+**仍然保留的诚实提示**：`check` 在读不到记录时仍说明「不代表没签过」，
+因为状态区可能被整体抹掉/回滚 —— 那是 tamper-evident 的问题（边界 1），
+不是槽位挤掉的问题。
 
 ## 用法
 
@@ -63,6 +62,7 @@ VERSION_V1 = 1
 HDR = 24
 PAYLOAD = 28
 KIND_TUF_SEED = 10
+TUF_SEED_SLOT = 7               # ADR-342 补记 5：seed 记录专属槽（轮转写跳过）
 MAX_TUF_SEED_RECORDS = 3
 FNV_OFFSET = 0xCBF2_9CE4_8422_2325
 FNV_PRIME = 0x0000_0100_0000_01B3
@@ -177,16 +177,14 @@ def latest_seed_record(image: Path) -> tuple[int, int, list[tuple[int, int]]] | 
     return best
 
 
-def next_seq_and_slot(image: Path) -> tuple[int, int]:
-    """整块区最大 seq + 1，槽位轮转 —— 与内核 `next_cursor()` 同义。
+def next_seq(image: Path) -> int:
+    """整块区最大 seq + 1 —— 与内核 `write_tuf_seed` 的 seq 规则同义。
 
-    内核的 `next_cursor` 用 `scan(KIND_BOOT).any` 取「整块区最新」，
-    这里为了不依赖 KIND_BOOT 的具体解码，扫**所有**能解的槽取最大 seq。
-    两者在「seq 由整块区共享」这条规则下等价。
+    槽位**固定**为 `TUF_SEED_SLOT`（ADR-342 补记 5），不再轮转；
+    但 seq 仍由整块区（含专属槽）的最大值得出，保持全局单调。
     """
     region = read_region(image)
     max_seq = 0
-    max_slot = -1
     for slot in range(N_SLOTS):
         chunk = region[slot * SLOT_BYTES:(slot + 1) * SLOT_BYTES]
         size = int.from_bytes(chunk[0:4], "little")
@@ -200,10 +198,7 @@ def next_seq_and_slot(image: Path) -> tuple[int, int]:
         seq = int.from_bytes(chunk[16:24], "little")
         if seq > max_seq:
             max_seq = seq
-            max_slot = slot
-    if max_slot < 0:
-        return 1, 0
-    return max_seq + 1, (max_slot + 1) % N_SLOTS
+    return max_seq + 1
 
 
 def cmd_show(image: Path) -> int:
@@ -261,13 +256,14 @@ def cmd_record(image: Path, role: int, version: int) -> int:
         print(f"已记录过 (role={role}, version={version})，不重复写")
         return 0
     merged = (history + [(role, version)])[-MAX_TUF_SEED_RECORDS:]
-    seq, slot = next_seq_and_slot(image)
+    seq = next_seq(image)
+    slot = TUF_SEED_SLOT
     buf = encode_tuf_seed(seq, merged)
     data = bytearray(image.read_bytes())
     off = slot_lba(slot) * 512
     data[off:off + SLOT_BYTES] = buf
     image.write_bytes(bytes(data))
-    print(f"已记账：seq={seq} 槽={slot} 条数={len(merged)} → {merged}")
+    print(f"已记账：seq={seq} 槽={slot}(专属) 条数={len(merged)} → {merged}")
     return 0
 
 

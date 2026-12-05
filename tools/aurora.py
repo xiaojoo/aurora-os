@@ -7302,6 +7302,7 @@ def check_tuf_seed_tool() -> list[str]:
         ("PAYLOAD", r"const PAYLOAD: usize = (\d+);", r"^PAYLOAD = (\d+)\b"),
         ("KIND_TUF_SEED", r"pub const KIND_TUF_SEED: u32 = (\d+);", r"^KIND_TUF_SEED = (\d+)\b"),
         ("MAX_TUF_SEED_RECORDS", r"pub const MAX_TUF_SEED_RECORDS: usize = (\d+);", r"^MAX_TUF_SEED_RECORDS = (\d+)\b"),
+        ("TUF_SEED_SLOT", r"pub const TUF_SEED_SLOT: u8 = (\d+);", r"^TUF_SEED_SLOT = (\d+)\b"),
     )
     for label, rs_pat, py_pat in pairs:
         rv = re.search(rs_pat, rs)
@@ -7335,10 +7336,10 @@ def check_tuf_seed_tool() -> list[str]:
 
     # ---- 3) 诚实性：docstring 必须写明挤掉缺陷 ----
     head = tool[:3000]
-    if "启动 8 次之后就被覆盖" not in head and "启动 8 次后会被覆盖" not in tool:
-        bad.append("tuf_sign.py 没写明「记录会被启动计数挤掉」这条已知缺陷 —— 那是它最主要的失效模式")
+    if "已修复" not in head or "TUF_SEED_SLOT" not in tool:
+        bad.append("tuf_sign.py 没写明「挤掉缺陷已修复 + 专属槽 TUF_SEED_SLOT」—— 那是本轮修复的核心事实")
 
-    # ---- 4) 诚实性：check 在无记录时必须提示 ----
+    # ---- 4) 诚实性：check 在无记录时必须提示（tamper-evident 边界仍在）----
     if "不代表没签过" not in tool:
         bad.append("tuf_sign.py 的 check 在「无记录」时没提示「不代表没签过」—— 不许假装安全")
 

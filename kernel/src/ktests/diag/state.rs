@@ -397,3 +397,62 @@ fn t_tuf_seed_store() -> bool {
     ok
 }
 ktest!(KT_TUF_SEED_STORE, t_tuf_seed_store);
+/// **ADR-342 补记 5 的负样本**：seed 专属槽不会被 boot_guard 的轮转写入挤掉。
+///
+/// 修之前：8 个槽全参与轮转，写 8 次 KIND_BOOT 必然落在 seed 那一槽，
+/// `read_tuf_seed()` 返回 `NoValidSlot`（实测在真镜像上撞过）。
+/// 修之后：轮转游标跳过 `TUF_SEED_SLOT`，seed 记录必须活下来。
+///
+/// 判据：
+/// 1 写一条 seed 记录到专属槽；
+/// 2 连续写 `N_SLOTS` 条 KIND_BOOT（足够绕满原来的环）；
+/// 3 seed 记录仍读得到，且内容一致、**槽号仍是专属槽**；
+/// 4 专属槽的 raw header 仍是 KIND_TUF_SEED（不是被 KIND_BOOT 覆盖）；
+/// 5 还原启动记录。
+fn t_tuf_seed_not_evicted() -> bool {
+    use state_store as ss;
+    // 先存后动盘（与 t_tuf_seed_store 同一约定）
+    let saved = ss::read(ss::KIND_BOOT).ok();
+    let _ = ss::wipe();
+
+    let recs = [ss::TufSeedRecord { role: 2, version: 7 }];
+    let wrote = ss::write_tuf_seed(&recs).expect("写 seed 记录");
+    let (seed_slot, _) = wrote;
+    let slot_ok = seed_slot == ss::TUF_SEED_SLOT;
+
+    // 连续写 N_SLOTS 条 KIND_BOOT —— 修之前这会覆盖 seed 槽
+    let st = ss::BootState { failed_boots: 1, ..Default::default() };
+    for _ in 0..ss::N_SLOTS {
+        let _ = ss::write(ss::KIND_BOOT, &st);
+    }
+
+    // seed 记录必须还在
+    let survived = match ss::read_tuf_seed() {
+        Ok((slot, _, back, n)) => slot == ss::TUF_SEED_SLOT && n == 1 && back[0] == recs[0],
+        Err(_) => false,
+    };
+    // raw header 仍是 KIND_TUF_SEED（不是 KIND_BOOT）
+    let header_ok = match ss::read_body(ss::TUF_SEED_SLOT) {
+        Ok(buf) => matches!(ss::decode(ss::TUF_SEED_SLOT, &buf), Ok((k, _, _)) if k == ss::KIND_TUF_SEED),
+        Err(_) => false,
+    };
+
+    // 还原
+    let _ = ss::wipe();
+    let restored = match saved {
+        Some((_, _, s)) => ss::write(ss::KIND_BOOT, &s).is_ok()
+            && matches!(ss::read(ss::KIND_BOOT), Ok((_, _, back)) if back == s),
+        None => ss::read(ss::KIND_BOOT).is_err(),
+    };
+
+    crate::log_info!(
+        "tuf-evict: 专属槽={} 槽号对={} 写{}次后存活={} 头未变={} 还原={}",
+        seed_slot, slot_ok, ss::N_SLOTS, survived, header_ok, restored
+    );
+    let ok = slot_ok && survived && header_ok && restored;
+    if !ok {
+        crate::log_fatal!("tuf-evict: 判据不成立 槽号={} 存活={} 头={} 还原={}", slot_ok, survived, header_ok, restored);
+    }
+    ok
+}
+ktest!(KT_TUF_SEED_NOT_EVICTED, t_tuf_seed_not_evicted);

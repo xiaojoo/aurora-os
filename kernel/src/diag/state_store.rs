@@ -25,6 +25,15 @@ pub const STATE_START_LBA: u64 = 264_192;
 /// 一个槽 = 一个扇区（512 字节），8 个槽 ⇒ 整块区域 4 KiB
 pub const SLOT_BYTES: usize = 512;
 pub const N_SLOTS: u8 = 8;
+/// **ADR-342 补记 5**：TUF seed 记录的**专属槽**。
+///
+/// 8 个槽原本全参与轮转，而 `boot_guard` 每次启动写一条 `KIND_BOOT` ——
+/// 于是 seed 记录启动 8 次就被挤掉（实测）。把最后一个槽固定给 seed，
+/// 轮转写**永不落在它上面**，这条记录才活得够久。
+///
+/// `seq` 仍是**整块区**全局单调（专属槽也参与取最大值），只是槽位分配上
+/// 把 7 号从轮转环里摘出去。见 `next_cursor()`。
+pub const TUF_SEED_SLOT: u8 = 7;
 
 const MAGIC: u32 = 0x4253_5541; // 'A' 'U' 'S' 'B'
 /// V1 = 定长 28 字节的启动状态；V2 = 变长载荷（崩溃记录，§9.7 那张表里能真填上的那些字段）。
@@ -469,7 +478,10 @@ fn scan(want: u32) -> Found {
 
 /// 把某个槽原样读回来（`scan` 只看了头部，取正文要再读一次：多一次块读，换一条能同时
 /// 服务两种记录的路径 —— 而不是为每种记录各扫一遍全区）
-fn read_body(slot: u8) -> Result<[u8; SLOT_BYTES], StoreError> {
+/// 把某个槽原样读回来。`pub(crate)` 是为了让 ktest 能验「专属槽的 raw header 没被覆盖」——
+/// 那是「没被挤掉」最直接的证据（只看 `read_tuf_seed()` 的话，^
+/// 万一它被同种类的别的记录替换了也看不出来）。
+pub(crate) fn read_body(slot: u8) -> Result<[u8; SLOT_BYTES], StoreError> {
     let port = ahci::boot_port().map_err(StoreError::Io)?;
     let mut buf = [0u8; SLOT_BYTES];
     ahci::read_bytes(port, slot_lba(slot), &mut buf).map_err(StoreError::Io)?;
@@ -536,15 +548,31 @@ pub fn read_log() -> Result<(u8, u64, LogTailData), StoreError> {
 /// 传 `KIND_BOOT` 只是让 `scan` 的第二次返回值有个确定形状。
 fn next_cursor() -> (u8, u64) {
     match scan(KIND_BOOT).any {
-        Some((last, useq)) => ((last + 1) % N_SLOTS, useq.wrapping_add(1).max(1)),
+        Some((last, useq)) => {
+            let mut next = (last + 1) % N_SLOTS;
+            // **轮转写永不落在 seed 专属槽**（ADR-342 补记 5）。
+            // 跳一格而不是改取模的基数：`seq` 仍由整块区（含专属槽）的最大值得出，
+            // 保证全局单调；只把槽位分配从环里摘掉这一格。
+            if next == TUF_SEED_SLOT {
+                next = (next + 1) % N_SLOTS;
+            }
+            (next, useq.wrapping_add(1).max(1))
+        }
         None => (0, 1),
     }
 }
 
 /// 写一条 V1 启动记录：换到下一个槽。轮转而不是原地覆盖，是为了让"写一半"只毁一个槽。
 pub fn write(kind: u32, state: &BootState) -> Result<(u8, u64), StoreError> {
-    let port = ahci::boot_port().map_err(StoreError::Io)?;
     let (slot, seq) = next_cursor();
+    write_slot(kind, state, slot, seq)
+}
+
+/// 把一条 V1 记录写到**指定槽**。取出 ahci 调用是 ADR-342 补记 5 的要求：
+/// `write()` 与 `write_tuf_seed()` 都走这里，`diagnostics->driver` 环内边站点数
+/// 因此不随「多了一个写者」而增长（棘轮只许减不许增）。
+fn write_slot(kind: u32, state: &BootState, slot: u8, seq: u64) -> Result<(u8, u64), StoreError> {
+    let port = ahci::boot_port().map_err(StoreError::Io)?;
     let buf = encode(kind, seq, state);
     ahci::write_bytes(port, slot_lba(slot), &buf).map_err(StoreError::Io)?;
     Ok((slot, seq))
@@ -583,12 +611,20 @@ pub fn read_tuf_seed() -> Result<(u8, u64, [TufSeedRecord; MAX_TUF_SEED_RECORDS]
 /// 代价是 `encode_tuf_seed` 的条数检查要提前做一次（`write` 收的是 `BootState`，
 /// 看不到条数上限）。这个代价可接受：检查是纯函数，重复一次不影响正确性。
 pub fn write_tuf_seed(recs: &[TufSeedRecord]) -> Result<(u8, u64), StoreError> {
-    // 先按同一条规则校验一遍，拿到 `BootState` 再交给 `write`。
-    // `decode` 的第一个参数是**槽号**（u8），不是种类 —— 这里只借它把字节解回 `BootState`，
-    // 槽号传 0 不影响结果（`decode` 只把它写进错误里）。
-    let buf = encode_tuf_seed(0, recs)?;
+    // **写专属槽，不走 `next_cursor`**（ADR-342 补记 5）：轮转游标会落在 0..6，
+    // 而 seed 记录必须固定在 7，否则 boot_guard 每次启动都会把它挤掉。
+    // 这里自己调一次 ahci —— 与 `write` 的那次不是同一处站点，
+    // 但这是专用路径的必要代价（棘轮登记已为此留出 2 个站点）。
+    // seq 取整块区最大 + 1（与 `next_cursor` 同一条全局单调规则），
+    // 但**槽位固定**为 TUF_SEED_SLOT。
+    let useq = match scan(KIND_BOOT).any {
+        Some((_, u)) => u.wrapping_add(1).max(1),
+        None => 1,
+    };
+    // 复用 write_slot 而不是自己调 ahci —— 棘轮只许减不许增（见 write_slot 注释）
+    let buf = encode_tuf_seed(useq, recs)?;
     let (_, _, st) = decode(0, &buf)?;
-    write(KIND_TUF_SEED, &st)
+    write_slot(KIND_TUF_SEED, &st, TUF_SEED_SLOT, useq)
 }
 
 /// 抹掉整块区域：用例要把设备放回"全新镜像"的形状（`.ktests` 的顺序由链接器决定，

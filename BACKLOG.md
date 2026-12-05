@@ -27520,3 +27520,26 @@ PASS，按环境形状记“不归因”，判据不动。
   与 ADR-342 补记 2 的 v1/v2 假绿是同一族问题（**判据报错，但报错了原因**）。
   **仍未做**：①挤掉缺陷（需内核改动）；②真实签名集成（工具只查重记账，不真签）；
   ③跨机器查重（状态区是单机的）。
+- **seed 记录挤掉缺陷已修复（ADR-342 补记 5，2026-12-05）【已验证，check 31/31，QEMU PASS】**
+  补记 4 撞出的真缺陷：状态区 8 个槽全轮转，`boot_guard` 每次启动写一条 `KIND_BOOT`，
+  工具的 `KIND_TUF_SEED` 也在 8 槽里 ⇒ **启动 8 次之后就被覆盖**，查重静默失效。
+  **修法（内核改动）**：
+  ①新增 `TUF_SEED_SLOT: u8 = 7`，最后一个槽**固定**给 seed 记录；
+  ②`next_cursor()` 轮转**跳过 7**（`if next == TUF_SEED_SLOT { next = (next+1)%N_SLOTS }`）；
+     `seq` 仍由整块区（含专属槽）最大值得出，全局单调不变；
+  ③`write_tuf_seed()` 固定写槽 7，不走轮转；
+  ④抽出 `write_slot()` 让 `write()` 与 `write_tuf_seed()` 共用 ——
+     `diagnostics->driver` 环内边站点保持 **15**（第一次直接写 ahci 涨到 17 被棘轮门禁抓住，实测）；
+  ⑤`read_body()` 改 `pub(crate)`，供 ktest 验 raw header 没被覆盖。
+  **工具侧同步**：`tools/tuf_sign.py` 加 `TUF_SEED_SLOT=7`，`record` 写专属槽、
+  `next_seq()` 取整块区最大 seq+1（不再轮转槽位）；第 31 道门禁 `check-tuf-seed-tool`
+  增加 `TUF_SEED_SLOT` 两边同值对账，诚实性判据改成「写明已修复 + 专属槽」。
+  **负样本（实测）**：正向 `专属槽=7 槽号对=true 写8次后存活=true 头未变=true` ktests 99/99；
+  M-evict（`write_tuf_seed` 改回 `next_cursor()`）⇒ `专属槽=0 槽号对=false 存活=false 头未变=false`、
+  ktests 98/99、verdict FAIL。**红**。
+  **宿主机第二仪器**：镜像上真实写 seed 后模拟 8 次 boot 写（槽 0..6 轮转），
+  `latest_seed_record()` 仍返回 `(2, 7, [(2,7)])` —— 与内核 QEMU 结论一致。
+  **读数**：`check` 31/31；QEMU `run-21950` ktests **99/99**（新增 `t_tuf_seed_not_evicted`）PASS(33)；
+  工具端到端 `record → seq=2 槽=7(专属)`、`show → 槽=7`、`check → 警告 exit=2`。
+  **仍未解决**：边界 1（tamper-evident）不变 —— 状态区能被整体抹掉/回滚，
+  `check` 读不到时仍提示「不代表没签过」。专属槽只解决「被 boot 计数挤掉」，不解决回滚。

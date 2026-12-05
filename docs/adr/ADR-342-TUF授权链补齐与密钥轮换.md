@@ -389,3 +389,48 @@ sha256 `35d2a8a2...`），内核 `t_tuf_seed_store` 用 `decode_tuf_seed` 逐字
 - QEMU `run-21947`：`tuf-seed: 往返=true 超限拒=true 空表=true 种类拒=true version超限拒=true 跨语言=true 现场=true seq单调=true 还原=true`，
   `ktests 98/98`，PASS(33)；
 - 端到端实测（真镜像）：`show` 空 → `check` OK → `record` 写 seq=3 槽=2 → `show` 读到 → `check` 警告 exit=2。
+
+## 实施补记 5（2026-12-05）：挤掉缺陷**已修复** —— seed 记录专属槽
+
+### 缺陷回顾（补记 4 实测）
+
+状态区 8 个槽全轮转，而 `boot_guard` 每次启动写一条 `KIND_BOOT`。
+工具写的 `KIND_TUF_SEED` 也在这 8 个槽里 ⇒ **启动 8 次之后就被覆盖**，
+查重静默失效（`check` 报「无记录」并放行重复 version）。
+
+### 修法（内核改动）
+
+1. 新增 `TUF_SEED_SLOT: u8 = 7` —— 把最后一个槽**固定**给 seed 记录；
+2. `next_cursor()` 轮转时**跳过 7**（`if next == TUF_SEED_SLOT { next = (next+1)%N_SLOTS }`）——
+   `seq` 仍由整块区（含专属槽）的最大值得出，全局单调不变，只把槽位从环里摘掉；
+3. `write_tuf_seed()` 固定写到槽 7，不再走轮转游标；
+4. 抽出 `write_slot()` 让 `write()` 与 `write_tuf_seed()` 共用 ———
+   `diagnostics->driver` 环内边站点数保持 **15**（棘轮只许减不许增，实测第一次涨到 17 被门禁抓住）；
+5. `read_body()` 改为 `pub(crate)`，供 ktest 验「专属槽的 raw header 没被覆盖」。
+
+**工具侧同步**：`tools/tuf_sign.py` 增加 `TUF_SEED_SLOT=7`，
+`record` 写专属槽、`next_seq()` 取整块区最大 seq+1（不再轮转槽位）；
+第 31 道门禁 `check-tuf-seed-tool` 增加 `TUF_SEED_SLOT` 两边同值对账，
+并把诚实性判据从「写明缺陷未解决」改成「写明已修复 + 专属槽」。
+
+### 负样本（变异证红，实测）
+
+| 变异 | 读数 | 结论 |
+|---|---|---|
+| 正向 | `专属槽=7 槽号对=true 写8次后存活=true 头未变=true`，ktests 99/99 | 绿 |
+| M-evict：`write_tuf_seed` 改回 `next_cursor()` | `专属槽=0 槽号对=false 存活=false 头未变=false`，ktests 98/99，verdict FAIL | **红** |
+
+**宿主机侧第二仪器**：镜像上真实写 seed 记录后，模拟 8 次 boot 写（槽 0..6 轮转），
+`latest_seed_record()` 仍返回 `(2, 7, [(2,7)])` —— 与内核 QEMU 结论一致。
+
+### 读数
+
+- `check` **31/31**；
+- QEMU `run-21950`：`tuf-evict: 专属槽=7 槽号对=true 写8次后存活=true 头未变=true 还原=true`，
+  `ktests 99/99`（新增 `t_tuf_seed_not_evicted`），PASS(33)；
+- 工具端到端（真镜像）：`record → seq=2 槽=7(专属)`，`show → 槽=7`，`check → 警告 exit=2`。
+
+### 未决（这条修完仍开着的）
+
+- 边界 1（tamper-evident）不变：状态区能被整体抹掉/回滚，
+  `check` 读不到时仍提示「不代表没签过」。专属槽只解决了「被 boot 计数挤掉」，不解决回滚。
