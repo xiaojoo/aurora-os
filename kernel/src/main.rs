@@ -2621,6 +2621,10 @@ impl LiveTerm {
         // 几何由 `live_wait_and_redraw` 打一次（那一次还带"每轮窗口"）。
         // 终端模式开屏先清屏：启动阶段（S6a）画的测试图案会留在下面 2/3 屏上（用户截图里的红绿蓝）。
         term.clear(&frame);
+        // **必须立刻 present**：双缓冲开着时 `clear` 只写离屏 back buffer，不碰显存。
+        // 少了这一句，屏幕会一直显示 ktest `t_fb_pattern` 画的红绿蓝，直到第一次 `tick`
+        // 走到 `present` —— 而 tick 要等 init 起来才有，中间那几秒用户看到的就是图案。**这是「清屏清对了、但没上屏」的接缝 bug，不是 clear 没清满。**
+        frame.present();
         Some(Self {
             frame, term,
             sig: (u8::MAX, usize::MAX, u64::MAX, 0, 0, false),

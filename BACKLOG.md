@@ -27668,3 +27668,26 @@ PASS，按环境形状记“不归因”，判据不动。
   实测 `verify build/aurora.img`：层1(root) 锚点=v1、其余三层签名=真、过渡区全零，exit=0；
   两个锚点前 8 字节 `80803743122db1bb` / `87b50c0b3095c9f3` 与内核完全一致。
   `check` 31/31。**无新增门禁**，这是对现有第二仪器的事实对齐。
+- **启动红绿蓝的根因：清了没上屏（ADR-344，2026-12-05）【已验证，check 32/32】**
+  用户两次问「启动为什么有红绿蓝」。红绿蓝是 `t_fb_pattern` 画的测试图案（直写显存）。
+  **根因不是「clear 没清满」，是「清了没上屏」**：
+  `LiveTerm::open()` 调 `term.clear(&frame)` 时**双缓冲已开启**，clear 只写离屏 back buffer；
+  而 `present()` 只在 `tick()` 里调（`main.rs:3152/3462`），tick 要等 init 起来 —— 
+  于是显存里一直是图案，直到第一次 tick。
+  **修复**：open() 里 clear 之后立刻 `frame.present()`。
+  **判据拆成两条（本片最值钱的教训）**：
+  | 命题 | 形式 |
+  |---|---|
+  | `clear()` 覆盖整屏 | 运行时用例 `t_fbcon_clear_covers_screen` |
+  | `clear()` 后必须 present | 静态门禁 `check-fbcon-clear-presents`（第 32 道） |
+  **为什么必须拆**：第一版把两件都塞进运行时用例，用例里自己调了 `f.present()` ——
+  **实测把 open() 里的 present() 删掉，用例照样全绿**（`覆盖整屏=true`）。
+  它清的是 back buffer、验的也是 back buffer，**自己给自己作证**，是假证人。
+  「代码有没有调 present」是静态可达的事实，静态门禁才咬得住。
+  **负样本两条都实测变红**：
+  - A 删掉 `open()` 里的 `frame.present()` ⇒ 门禁红，点名「第 2623 行之后没有 frame.present()」；
+  - B `clear()` 只清上半屏（`0..h/2`）⇒ 用例红，`采样=1029 非背景=515 覆盖整屏=false`。
+  **读数**：`check` **32/32**；`fbclear` 判据 `清前有图案=true 采样=1029 非背景=0 覆盖整屏=true`。
+  **`t_kbd_inject` 的失败不归因本片**（实测）：改动前 HEAD 上 stash 后重跑，
+  同样 `ktests total=193 passed=192 failed=1`、同样 kbd 失败 ⇒ 既有 QMP 注入问题，与显示无关。
+  **未做**：①`t_kbd_inject` 既有失败没修；②真机帧缓冲未验证；③开屏那次 present 耗时未单独计时。

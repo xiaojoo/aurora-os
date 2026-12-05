@@ -136,3 +136,73 @@ ktest!(KT_KBD_INJECT, t_kbd_inject);
 
 /// ADR-239：图形设备层字节部分的判据。
 mod gpu;
+
+
+/// **`Term::clear()` 必须覆盖整屏**（2026-12-05，用户截图驱动）。
+///
+/// 用户两次问「启动时为什么会有红绿蓝」：那是 `t_fb_pattern` 画在显存里的测试图案。
+/// 根因是**两件事**，本用例只判第一件：
+/// 1. **`clear()` 覆盖整屏每一个像素**（含标签条区、正文区、底部冻结带）⇒ 本用例；
+/// 2. **清完立刻 `present()` 上屏** ⇒ 由门禁 `check-fbcon-clear-presents` 判（静态：
+///    `LiveTerm::open` 里 `term.clear(&frame)` 之后必须紧跟 `frame.present()`）。
+///
+/// **为什么第 2 件不走运行时用例**（实测教训）：第一版用例自己调了 `f.present()`，
+/// 于是把 `open()` 里的 `present()` 删掉它照样全绿 —— **自己给自己作证**，是假证人。
+/// 「代码有没有调 present」是**静态可达**的事实，用门禁判才咬得住。
+///
+/// **先画图案再清**：全屏本来就是 BG 时，clear 什么都不做也能通过 —— 那也是假证人。
+#[cfg(feature = "fbcon-live")]
+fn t_fbcon_clear_covers_screen() -> bool {
+    use crate::display::frame::Frame;
+    let f = match Frame::init() {
+        Ok(f) => f,
+        Err(e) => {
+            crate::log_fatal!("fbclear: 判据不成立 Frame::init 失败 {:?}", e);
+            return false;
+        }
+    };
+    let Some(term) = crate::fbcon::Term::new(&f) else {
+        crate::log_fatal!("fbclear: 判据不成立 几何放不下终端栅格");
+        return false;
+    };
+    if let Err(e) = f.draw_test_pattern() {
+        crate::log_fatal!("fbclear: 判据不成立 draw_test_pattern 失败 {:?}", e);
+        return false;
+    }
+    let (w, h, _) = f.geom();
+    let bg = f.packed(crate::fbcon::BG);
+    let mut dirty_before = 0usize;
+    for (sx, sy) in [(w / 6, h - h / 4), (w / 2, h - h / 4), (w - w / 6, h - h / 4)] {
+        if f.get(sx, sy).ok() != Some(bg) { dirty_before += 1; }
+    }
+    let pre_ok = dirty_before == 3;
+    // **只调 clear，不调 present** —— present 由门禁判，这里不替它作证。
+    // 单缓冲时 clear 直写显存，读回就是真值；双缓冲时读的是 back buffer，
+    // 判的仍是「clear 把这块 buffer 填满了没」，这正是本用例的命题。
+    term.clear(&f);
+    let mut bad = 0usize;
+    let mut n = 0usize;
+    let step_x = (w / 32).max(1);
+    let step_y = (h / 32).max(1);
+    let mut y = 0u64;
+    while y < h {
+        let mut x = 0u64;
+        while x < w {
+            n += 1;
+            if f.get(x, y).ok() != Some(bg) { bad += 1; }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    for (x, y) in [(0u64, 0u64), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w / 2, h / 2)] {
+        n += 1;
+        if f.get(x, y).ok() != Some(bg) { bad += 1; }
+    }
+    let covers = bad == 0;
+    crate::log_info!("fbclear: 判据 清前有图案={} 采样={} 非背景={} 覆盖整屏={}", pre_ok, n, bad, covers);
+    if !(pre_ok && covers) {
+        crate::log_fatal!("fbclear: 判据不成立 清前图案={} 覆盖={} 非背景点数={}", pre_ok, covers, bad);
+    }
+    pre_ok && covers
+}
+ktest!(KT_FBCON_CLEAR, t_fbcon_clear_covers_screen);

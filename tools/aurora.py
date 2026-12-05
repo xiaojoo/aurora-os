@@ -7271,6 +7271,72 @@ def check_driver_no_raw() -> list[str]:
     return bad
 
 
+def check_fbcon_clear_presents() -> list[str]:
+    """`fbcon-live` 清屏之后必须立刻上屏（2026-12-05，用户截图驱动）。
+
+    ## 为什么这条是**门禁**而不是运行时用例
+
+    用户两次问「启动时为什么会有红绿蓝」。根因是两件事拆开的：
+      1. `Term::clear()` 覆盖整屏 —— 运行时用例 `t_fbcon_clear_covers_screen` 判；
+      2. `clear()` 之后立刻 `present()` 上屏 —— **本门禁判**。
+
+    第一版把第 2 件塞进运行时用例，而用例自己调了 `f.present()` ——
+    于是把 `LiveTerm::open` 里的 `present()` 删掉它照样全绿（实测），
+    那是**自己给自己作证**的假证人。
+
+    「代码里有没有调 present」是静态可达的事实，静态门禁才咬得住。
+
+    判据：
+      `LiveTerm::open` 里 `term.clear(&frame)` 之后、到 `Some(Self {{` 之前，
+      必须出现 `frame.present()`。
+    """
+    bad: list[str] = []
+    path = ROOT / "kernel" / "src" / "main.rs"
+    if not path.is_file():
+        return ["缺 kernel/src/main.rs"]
+    src = path.read_text(encoding="utf-8")
+    lines = src.splitlines()
+
+    # 只找 LiveTerm::open 里那一处 clear
+    open_at = None
+    for i, ln in enumerate(lines):
+        if "impl LiveTerm" in ln:
+            for j in range(i, min(i + 80, len(lines))):
+                if "fn open()" in lines[j]:
+                    open_at = j
+                    break
+        if open_at is not None:
+            break
+    if open_at is None:
+        bad.append("找不到 LiveTerm::open()（改名了？这条门禁会空转）")
+        return bad
+
+    clear_at = None
+    for j in range(open_at, min(open_at + 80, len(lines))):
+        if "term.clear(&frame)" in lines[j]:
+            clear_at = j
+            break
+    if clear_at is None:
+        bad.append("LiveTerm::open() 里找不到 term.clear(&frame)（改名了？）")
+        return bad
+
+    # clear 之后、构造 Self 之前的窗口里必须出现 present
+    present_at = None
+    for j in range(clear_at + 1, min(clear_at + 20, len(lines))):
+        if "Some(Self {" in lines[j] or "Some(Self{" in lines[j]:
+            break
+        if "frame.present()" in lines[j]:
+            present_at = j
+            break
+    if present_at is None:
+        bad.append(
+            f"LiveTerm::open() 里 term.clear(&frame)（第 {clear_at + 1} 行）之后没有 frame.present() —— "
+            "双缓冲开着时 clear 只写离屏 back buffer，不碰显存；少了这一句，屏幕会一直显示 "
+            "ktest t_fb_pattern 画的红绿蓝，直到第一次 tick 走到 present"
+        )
+    return bad
+
+
 def check_tuf_seed_tool() -> list[str]:
     """`tools/tuf_sign.py` 是**签名方**，它的槽格式必须与内核逐项一致。
 
@@ -9642,6 +9708,7 @@ def do_check(elf: Path | None) -> int:
         "check-tuf-layout": lambda: check_tuf_layout(),
         "check-rotation-isolation": lambda: check_rotation_isolation(),
         "check-tuf-seed-tool": lambda: check_tuf_seed_tool(),
+        "check-fbcon-clear-presents": lambda: check_fbcon_clear_presents(),
         "check-virtio-pattern": lambda: check_virtio_pattern(),
         "check-fat32-ports": lambda: check_fat32_ports(),
         "check-net-pattern": lambda: check_net_pattern(),
