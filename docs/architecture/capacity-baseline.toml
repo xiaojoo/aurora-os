@@ -377,6 +377,19 @@ is_tradeoff = true
 cost = "LoadSegment x 8"
 
 [[const]]
+kernel_const = "MAX_ROOT_ANCHORS"
+value = 2
+section = "security"
+linux_source = "Linux 无等价物（TUF root 轮换链是本项目 ADR-343 引入的）"
+reason = """
+ADR-343 决策 1：内核保留旧 + 新两把 root 锚点，支持换根过渡期「老设备认新 root」。
+2 把足够表达过渡状态（旧 + 新）；更多就该清理旧锚点，那是下次重编内核时删一行的事。
+**仍然要重编内核**（决策 3）—— 本常量不解决「换根不用动设备」。
+"""
+is_tradeoff = true
+cost = "2 × 32 字节只读数据（root 公钥摘要）"
+
+[[const]]
 kernel_const = "MAX_TUF_SEED_RECORDS"
 value = 3
 section = "diag"

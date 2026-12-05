@@ -27568,3 +27568,23 @@ PASS，按环境形状记“不归因”，判据不动。
   **读数**：`check` 31/31；QEMU `run-21951` ktests 99/99，PASS(33)；
   工具五命令全跑通：show / check / record / verify / sign。
   **仍未做**：生产签名流程（真实钥匙保管 + 轮换 + 重编内核）—— ADR-343 root 轮换链仍是裁决未实施。
+- **root 轮换链决策 1 落地：内核多锚点（ADR-343 实施补记，2026-12-05）【已验证，check 31/31，QEMU PASS】**
+  **只实施了决策 1（多锚点），决策 2（旧 root 签新 root）未实施** —— 后者遇到格式缺口，不猜写。
+  **已实施**：
+  - `tuf_anchor.rs`：`ROOT_ANCHOR` 单个 → `ROOT_ANCHORS: [&[u8;32]; 2]`（ROOT_V1=种子[1;32]、ROOT_V2=种子[9;32]），
+    保留 `ROOT_ANCHOR` 兼容别名指向 v1；
+  - `verify_chain_full()`：`root_anchor: &[u8;32]` → `root_anchors: &[&[u8;32]]`，
+    root 层由**任一内置锚点**签过即合法；
+  - 内核传 `ROOT_ANCHORS`；新增容量登记 `MAX_ROOT_ANCHORS=2`；
+    `module-interfaces.toml` 登记 `ROOT_ANCHORS` / `MAX_ROOT_ANCHORS`。
+  **负样本（实测）**：
+  - `root_signed_by_second_anchor_is_accepted`：v2 根 seed 重签 root，传 [v1,v2] ⇒ 通过（换根过渡期老设备认新 root）；
+  - `root_signed_by_unknown_key_is_rejected`：陌生 seed 签 root，传两个合法锚点 ⇒ `Signature`。
+  **读数**：host-aurorafs **161 passed**（+2）；`check` 31/31；QEMU `run-21952` ktests 99/99 PASS(33)。
+  **决策 2 未实施的理由（格式缺口，安全关键，不猜）**：
+  ADR 要求「新 root 由**旧 root 私钥**签」，但当前每层只有 1 签名槽 + 该层自己的公钥，
+  内核只嵌 32 字节**摘要**而验签需要**完整公钥**（16 KiB）。「旧签名拿什么验」有三条路：
+  ①多存一层旧 root（49 扇区，TUF 区 198→247）；②内核嵌旧完整公钥（16 KiB .rodata）；
+  ③只做决策 1 放弃决策 2（要正式改判据）。三者收益/代价不同，本片不在无人确认下选。
+  **当前状态**：换根链**尚未闭环**，不能宣称「旧 root 签新 root」已实现。
+  ADR 核心结论（换根仍需重编内核）不变，只意味着过渡期平滑还缺一块。

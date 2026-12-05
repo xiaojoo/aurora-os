@@ -863,13 +863,13 @@ pub struct ChainBytes<'a> {
 
 /// 逐层拆 + 结构校验 + 真实验签。**任一层失败即整体失败**。
 ///
-/// `root_anchor` 是**唯一的内置锚点**（root 公钥的 SHA-256）。
+/// `root_anchors` 是**内置锚点集合**（ADR-343：旧 + 新两把 root 公钥摘要）。
 /// 其余三层的 key 从盘上的授权表来 —— 这是 ADR-342 的核心：
 /// **换非 root 钥只需改授权表（盘上），不需要重编内核。**
 ///
 /// 验证顺序（结构在前：结构不过就不必烧 256 次哈希）：
 /// 1. `verify_chain` 跑结构判据（角色顺序、版本单调、**按角色授权**、吊销）；
-/// 2. root 层：`sha256(盘上公钥) == root_anchor` → 逐比特验原像；
+/// 2. root 层：`sha256(盘上公钥)` 命中 `root_anchors` 中任一把 → 逐比特验原像；
 /// 3. 其余三层：**`sha256(盘上公钥) == 授权表里该角色的 pk_digest`** → 逐比特验原像。
 ///
 /// **第 3 步是这条链的安全支点**（ADR-342 决策 2）：
@@ -879,7 +879,7 @@ pub struct ChainBytes<'a> {
 pub fn verify_chain_full(
     bytes: ChainBytes<'_>,
     floors: [u64; 4],
-    root_anchor: &[u8; DIGEST_BYTES],
+    root_anchors: &[&[u8; DIGEST_BYTES]],
 ) -> Result<Verified, ChainError> {
     let root_parts = decode_layer_full(bytes.root).map_err(|_| ChainError::Shape)?;
     let targets_parts = decode_layer_full(bytes.targets).map_err(|_| ChainError::Shape)?;
@@ -897,8 +897,11 @@ pub fn verify_chain_full(
     // 先跑结构校验（同一份代码，不复制判据）
     let verified = verify_chain(&chain, &auth, &revoked, floors)?;
 
-    // root：唯一用内核锚点核的一层
-    if verify_layer_signature(&root_parts.layer, root_parts.sig, root_parts.pk, root_anchor).is_err() {
+    // root：由内置锚点集合里的**任意一把**签过即合法（ADR-343 决策 1）。
+    // 这允许换根过渡期同时认识旧/新 root；陌生钥签的仍被拒。
+    if !root_anchors.iter().any(|a| {
+        verify_layer_signature(&root_parts.layer, root_parts.sig, root_parts.pk, a).is_ok()
+    }) {
         return Err(ChainError::Signature);
     }
     // 其余三层：用**授权表里该角色的公钥摘要**核
@@ -1316,7 +1319,7 @@ mod tests {
             auth: &auth_sector,
             revoked: &revoke_sector,
         };
-        let v = verify_chain_full(bytes, [0; 4], &anchors[0]).expect("真签名链必须通过");
+        let v = verify_chain_full(bytes, [0; 4], &[&anchors[0]]).expect("真签名链必须通过");
         assert_eq!(v.image_digest, IMAGE);
         assert_eq!(v.targets_version, 7);
     }
@@ -1339,7 +1342,7 @@ mod tests {
             auth: &auth_sector,
             revoked: &revoke_sector,
         };
-        assert_eq!(verify_chain_full(bytes, [0; 4], &anchors[0]), Err(ChainError::Signature));
+        assert_eq!(verify_chain_full(bytes, [0; 4], &[&anchors[0]]), Err(ChainError::Signature));
     }
 
     #[test]
@@ -1361,7 +1364,7 @@ mod tests {
             auth: &auth_sector,
             revoked: &revoke_sector,
         };
-        assert_eq!(verify_chain_full(bytes, [0; 4], &anchors[0]), Err(ChainError::Signature));
+        assert_eq!(verify_chain_full(bytes, [0; 4], &[&anchors[0]]), Err(ChainError::Signature));
     }
 
     #[test]
@@ -1386,7 +1389,7 @@ mod tests {
             auth: &auth_sector,
             revoked: &revoke_sector,
         };
-        assert_eq!(verify_chain_full(bytes, [0; 4], &anchors[0]), Err(ChainError::Signature));
+        assert_eq!(verify_chain_full(bytes, [0; 4], &[&anchors[0]]), Err(ChainError::Signature));
     }
 
     #[test]
@@ -1432,7 +1435,7 @@ mod tests {
         // **两边算出来必须一样**，否则 cross test 会红在锚点上而不是签名上。
         // ADR-342：内核只有 root 一个锚点；其余三层的公钥摘要从盘上授权表来
         let anchors = anchor_of_seeds();
-        let v = verify_chain_full(chain, [0; 4], &anchors[0]).expect("Python 生成的真签名链必须通过");
+        let v = verify_chain_full(chain, [0; 4], &[&anchors[0]]).expect("Python 生成的真签名链必须通过");
         assert_eq!(v.image_digest, IMAGE);
         assert_eq!(v.root_version, 3);
         assert_eq!(v.targets_version, 7);
@@ -1621,9 +1624,96 @@ mod tests {
         // root 锚点用真的（攻击者换不了内核）
         let root_anchor = anchor_of(Role::Root);
         assert_eq!(
-            verify_chain_full(bytes, [0; 4], &root_anchor),
+            verify_chain_full(bytes, [0; 4], &[&root_anchor]),
             Err(ChainError::Signature),
             "自带公钥 + 自带锚点 + 自带签名必须被拒（pk_anchor 与授权表的 pk_digest 不符）"
+        );
+    }
+    // ---- ADR-343 决策 1：多锚点换根过渡 ----
+
+    /// root 由**第二个内置锚点**（v2）签也能通过 —— 这是换根过渡期「老设备认新 root」。
+    #[test]
+    fn root_signed_by_second_anchor_is_accepted() {
+        let (buf, anchors) = full_chain_bytes();
+        // 用 v2 的根 seed 重签 root 层（root 的 signer/payload 不变，只换签名与公钥）
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let mut buf2 = buf.clone();
+        let v2_seed = [9u8; DIGEST_BYTES];
+        let v2_pk_digest = {
+            let mut pk = [0u8; LAMPORT_PK_BYTES];
+            crate::lamport::derive_pk(&v2_seed, &mut pk);
+            crate::sha256::digest(&pk)
+        };
+        // root 层头里的 pk_anchor 也要换成 v2 公钥摘要
+        let mut root_hdr = [0u8; SECTOR_BYTES];
+        root_hdr.copy_from_slice(&buf2[..SECTOR_BYTES]);
+        root_hdr[72..104].copy_from_slice(&v2_pk_digest);
+        let ck = crate::crc32c(&root_hdr[..LAYER_CHECKSUM_OFFSET]);
+        root_hdr[LAYER_CHECKSUM_OFFSET..].copy_from_slice(&ck.to_le_bytes());
+        buf2[..SECTOR_BYTES].copy_from_slice(&root_hdr);
+        // 重签 root
+        let auth = auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]);
+        let root_layer = SignedRole {
+            role: Role::Root, version: 3, signer: KEY_A,
+            payload_digest: auth.digest(), pk_anchor: v2_pk_digest,
+        };
+        let mut sig = [0u8; LAMPORT_SIG_BYTES];
+        sign_role(&v2_seed, &root_layer, &mut sig);
+        let mut pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(&v2_seed, &mut pk);
+        encode_layer_full(&root_layer, &sig, &pk, &mut buf2[..l]).expect("编码");
+        // 构造 ChainBytes
+        let mut auth_sector = [0u8; SECTOR_BYTES];
+        let mut revoke_sector = [0u8; SECTOR_BYTES];
+        encode_auth(&auth, &mut auth_sector).expect("auth");
+        encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
+        let bytes = ChainBytes {
+            root: &buf2[..l], targets: &buf2[l..2*l],
+            snapshot: &buf2[2*l..3*l], timestamp: &buf2[3*l..4*l],
+            auth: &auth_sector, revoked: &revoke_sector,
+        };
+        // 两个锚点都传：v1 不能验（签里 pk 是 v2），v2 能验
+        let v1 = anchors[0];
+        let anchors2 = [v1, v2_pk_digest];
+        assert!(verify_chain_full(bytes, [0; 4], &[&anchors2[0], &anchors2[1]]).is_ok());
+    }
+
+    /// root 由**不在锚点集合里**的钥签 ⇒ 必须拒（陌生钥不能冒充 root）。
+    #[test]
+    fn root_signed_by_unknown_key_is_rejected() {
+        let (buf, anchors) = full_chain_bytes();
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let evil_seed = [0xEEu8; DIGEST_BYTES];
+        let evil_pk_digest = {
+            let mut pk = [0u8; LAMPORT_PK_BYTES];
+            crate::lamport::derive_pk(&evil_seed, &mut pk);
+            crate::sha256::digest(&pk)
+        };
+        let mut buf2 = buf.clone();
+        let auth = auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]);
+        let root_layer = SignedRole {
+            role: Role::Root, version: 3, signer: KEY_A,
+            payload_digest: auth.digest(), pk_anchor: evil_pk_digest,
+        };
+        let mut sig = [0u8; LAMPORT_SIG_BYTES];
+        sign_role(&evil_seed, &root_layer, &mut sig);
+        let mut pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(&evil_seed, &mut pk);
+        encode_layer_full(&root_layer, &sig, &pk, &mut buf2[..l]).expect("编码");
+        let mut auth_sector = [0u8; SECTOR_BYTES];
+        let mut revoke_sector = [0u8; SECTOR_BYTES];
+        encode_auth(&auth, &mut auth_sector).expect("auth");
+        encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
+        let bytes = ChainBytes {
+            root: &buf2[..l], targets: &buf2[l..2*l],
+            snapshot: &buf2[2*l..3*l], timestamp: &buf2[3*l..4*l],
+            auth: &auth_sector, revoked: &revoke_sector,
+        };
+        // 只给两个合法锚点（都不是 evil）⇒ Signature
+        let anchors2 = [anchors[0], [0x11u8; DIGEST_BYTES]];
+        assert_eq!(
+            verify_chain_full(bytes, [0; 4], &[&anchors2[0], &anchors2[1]]),
+            Err(ChainError::Signature)
         );
     }
 }

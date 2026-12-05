@@ -131,11 +131,11 @@ pub fn verify_tuf_chain(floors: [u64; 4]) -> Result<Verified, TufError> {
     let verified = host_aurorafs::tuf::verify_chain_full(
         chain,
         floors,
-        &crate::security::tuf_anchor::ROOT_ANCHOR,
+        &crate::security::tuf_anchor::ROOT_ANCHORS,   // ADR-343：旧+新两个内置锚点
     )
     .map_err(TufError::Chain)?;
     crate::log_info!(
-        "tuf-gate: root={} targets={} snapshot={} timestamp={} 签名=真 锚点=1(root) 区={}扇区 ⇒ true",
+        "tuf-gate: root={} targets={} snapshot={} timestamp={} 签名=真 锚点=2(root旧+新) 区={}扇区 ⇒ true",
         verified.root_version, verified.targets_version, verified.snapshot_version,
         verified.timestamp_version, TUF_REGION_SECTORS
     );

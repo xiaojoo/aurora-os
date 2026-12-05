@@ -144,3 +144,37 @@ root 层合法 ⟺
    那么它只能验证由 v2 签的 root，不能直接跳到 v3。标准 TUF 用「root 层序列」解决，
    本 ADR 的 2 锚点方案只能跨一代。这是**已知限制**，要跨多代需要保留更多锚点或
    盘上存完整 root 链（而后者又要解决「第一段从哪来」）。
+
+## 实施补记（2026-12-05）：决策 1 已实施；决策 2 遇到格式缺口，暂不实现
+
+### 已实施：决策 1（内核多锚点）
+
+- `tuf_anchor.rs`：`ROOT_ANCHOR`（单个）→ `ROOT_ANCHORS: [&[u8;32]; 2]`，
+  含 `ROOT_V1`（测试种子 [1;32]）与 `ROOT_V2`（测试种子 [9;32]）；
+  保留 `ROOT_ANCHOR` 作为兼容别名（指向 v1）。
+- `verify_chain_full()` 的 `root_anchor: &[u8;32]` → `root_anchors: &[&[u8;32]]`；
+  root 层只要有**任一内置锚点**验得过就算合法。
+- 内核调用点传 `ROOT_ANCHORS`；新增容量登记 `MAX_ROOT_ANCHORS = 2`；
+  `module-interfaces.toml` 登记 `tuf_anchor::ROOT_ANCHORS` 与 `MAX_ROOT_ANCHORS`。
+
+**负样本（实测）**：
+- `root_signed_by_second_anchor_is_accepted`：用 v2 根 seed 重签 root 层，
+  传 [v1, v2] 两个锚点 ⇒ 通过（换根过渡期老设备认新 root）。
+- `root_signed_by_unknown_key_is_rejected`：用陌生 seed 签 root，
+  传两个合法锚点 ⇒ `ChainError::Signature`。
+- host-aurorafs **161 passed**；`check` 31/31；QEMU 99/99 PASS。
+
+### 决策 2 未实施：格式缺口需要裁决（**不猜写**）
+
+ADR 决策 2 要求「新 root 由**旧 root 的私钥**签过」，但当前盘上每层只有
+1 个签名槽 + 该层自己的公钥；内核只嵌 32 字节**摘要**，验签需要**完整公钥**（16 KiB）。
+于是「旧签名拿什么验」有三种走法，收益/代价不同，属于**安全关键的语义裁决**，
+本片不在无人确认的情况下选：
+
+1. **多存一层旧 root**（49 扇区）—— 最贴合 ADR，但 TUF 区 198→247 扇区、格式变；
+2. **内核嵌旧 root 完整公钥**（16 KiB .rodata）—— 能验旧签名，但可读段增大；
+3. **只做决策 1、放弃决策 2** —— 改动最小，但要在本 ADR 里正式改判据。
+
+**当前状态**：决策 1 交付、决策 2 挂着。
+「旧 root 签新 root」这条链**尚未真正实现**，不能宣称换根链已闭环。
+这不改变 ADR 的核心结论（换根仍需重编内核），只意味着过渡期平滑还缺一块。
