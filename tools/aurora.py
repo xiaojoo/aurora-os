@@ -7206,6 +7206,43 @@ def check_capacity_baseline() -> list[str]:
 
     bad: list[str] = []
 
+    # ---- ①b 非 MAX_ 前缀的容量：**显式名单**，不做名字启发式
+    #
+    # 为什么不按"名字里含 MAX/SLOTS/PAGES"扫：实测会卷进 38 个协议常量
+    # （`COPY_MAX` 是协议上限、`NAME_MAX`/`PATH_MAX` 是格式宽度、`NET_TX_MAX` 是 MTU、
+    # `IDT_ENTRIES` 是硬件规定），把"举证 Linux 依据"的要求加给本来没有选择余地的值。
+    #
+    # 但"不扫"不等于"不管"：**名单里的每个名字都必须在源码里存在、值相等、且已登记**。
+    # 这份名单是[meta] non_max_capacities，加一个名字就多一个受管的容量。
+    # 漏登记**会红**——这正是原来那个缺口的补丁。
+    non_max = meta.get("non_max_capacities") or []
+    if not isinstance(non_max, list) or any(not isinstance(x, str) for x in non_max):
+        return ["[meta] non_max_capacities 必须是字符串数组"]
+    # 名单里每个名字在源码里出现的次数（按根扫，只用宽松正则取第一个值）
+    non_max_found: dict[str, tuple[int, str]] = {}
+    for root_name in scan_roots:
+        for src in (ROOT / root_name).rglob("*.rs"):
+            try:
+                text = src.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for nm in non_max:
+                if nm in non_max_found:
+                    continue
+                m = re.search(r"^\s*(?:pub )?const " + re.escape(nm) + r": usize = (\d+);", text, re.M)
+                if m:
+                    non_max_found[nm] = (int(m.group(1)), str(src.relative_to(ROOT)).replace("\\", "/"))
+    for nm in non_max:
+        got = non_max_found.get(nm)
+        if got is None:
+            bad.append(f"[meta] non_max_capacities 里的 {nm} 在扫描范围内找不到"
+                       "（名单过期：源码改名/删除了，请同步名单）")
+        elif nm not in declared:
+            bad.append(f"源码有但未登记: {nm} = {got[0]}（{got[1]}）"
+                       " —— 它在 non_max_capacities 名单里，必须登记")
+        elif declared[nm] != got[0]:
+            bad.append(f"{nm} 值不符: 基线={declared[nm]} 源码={got[0]}（{got[1]}）")
+
     # 登记项里的非 MAX_ 名字（`AS_PT_SLOTS` 那一类）不在 `found` 里，用宽松正则补查。
     extra_found: dict[str, tuple[int, str]] = {}
     for m in any_pat.finditer("".join(p.read_text(encoding="utf-8", errors="replace")
