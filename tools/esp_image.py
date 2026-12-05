@@ -416,6 +416,21 @@ def tuf_lamport_sign(role: int, msg: bytes) -> bytes:
     return b"".join(out)
 
 
+def tuf_pk_from_seed(seed: bytes) -> bytes:
+    """由任意 seed 导出 Lamport 公钥（与内核 lamport::derive_pk 同一式）。"""
+    assert len(seed) == 32, f"seed 必须 32 字节，实际 {len(seed)}"
+    items = [hashlib.sha256(seed + KEY_LABEL + i.to_bytes(4, "big")).digest() for i in range(PK_ITEMS)]
+    return b"".join(hashlib.sha256(it).digest() for it in items)
+
+
+def tuf_anchor_from_seed(seed: bytes) -> bytes:
+    """由任意 seed 导出锚点（公钥摘要）。"""
+    return hashlib.sha256(tuf_pk_from_seed(seed)).digest()
+
+
+# 内核内置的两个 root 锚点（kernel/src/security/tuf_anchor.rs 的 ROOT_V1/ROOT_V2）
+TUF_ROOT_ANCHORS = [tuf_anchor_from_seed(bytes([1]) * 32), tuf_anchor_from_seed(bytes([9]) * 32)]
+
 def tuf_anchor(role: int) -> bytes:
     """内核要内置的 32 字节：整张公钥的 sha256。"""
     return hashlib.sha256(tuf_lamport_pk(role)).digest()

@@ -270,10 +270,13 @@ def cmd_record(image: Path, role: int, version: int) -> int:
 
 
 def cmd_verify(image: Path) -> int:
-    """验镜像上的 TUF 198 扇区链（Python 第二仪器）。
+    """验镜像上的 TUF 247 扇区链（Python 第二仪器）。
 
     这是「真验签」：公钥摘要、层头校验和、逐比特 Lamport 验签都做，
-    与内核 verify_chain_full 同一式。
+    与内核 verify_chain_full_with_transition 同一式（ADR-343）。
+
+    root 用两个内置锚点（v1=[1;32]、v2=[9;32]）中的任一把验；
+    若由 v2 签，末尾 49 扇区过渡层必须存在、由 v1 签、且 payload 指向当前 root 层头。
     """
     import esp_image as E
     if not hasattr(E, "tuf_verify_layer"):
@@ -281,18 +284,47 @@ def cmd_verify(image: Path) -> int:
         return 1
     data = image.read_bytes()
     off = E.TUF_START_LBA * 512
-    size = E.TUF_REGION_SECTORS * 512
+    size = E.TUF_REGION_TOTAL_SECTORS * 512
     if off + size > len(data):
         print(f"**错误**：镜像太小，TUF 区要到 {off+size} 字节")
         return 1
     region = data[off:off + size]
     layer = E.TUF_LAYER_SECTORS * 512
+    # 两个内置 root 锚点（与 kernel/src/security/tuf_anchor.rs 同值）
+    root_anchors = E.TUF_ROOT_ANCHORS
     try:
-        for i, role in enumerate([1, 2, 3, 4]):
-            r, v, signer, payload = E.tuf_verify_layer(region[i*layer:(i+1)*layer], E.tuf_anchor(role))
-            print(f"  层{role}: role={r} version={v} 签名=真 锚点=OK")
+        # root 层：尝试任一内置锚点
+        root_layer = region[:layer]
+        signed_by = None
+        for i, a in enumerate(root_anchors):
+            try:
+                E.tuf_verify_layer(root_layer, a)
+                signed_by = i
+                break
+            except AssertionError:
+                continue
+        if signed_by is None:
+            print("**TUF 链验签失败**：root 不匹配任何内置锚点")
+            return 1
+        print(f"  层1(root): 签名=真 锚点=v{signed_by+1}")
+        # 其余三层
+        for i, role in enumerate([2, 3, 4]):
+            r, v, signer, payload = E.tuf_verify_layer(region[(i+1)*layer:(i+2)*layer], E.tuf_anchor(role))
+            print(f"  层{role}: role={r} version={v} 签名=真")
             assert r == role, f"层{i} 角色错位"
-        print("TUF 链验签通过（Python 第二仪器）")
+        # 过渡区（ADR-343）
+        transition = region[E.TUF_REGION_SECTORS * 512:off + size]
+        if signed_by == 0:
+            assert all(b == 0 for b in transition), "v1 直签时过渡区必须全零"
+            print("  过渡区: 全零（无换根）")
+        else:
+            assert any(b != 0 for b in transition), "新 root 必须有过渡层"
+            tr_role, tr_ver, tr_signer, tr_payload = E.tuf_verify_layer(transition, root_anchors[0])
+            # payload 必须等于当前 root 层头的 sha256
+            import hashlib
+            assert tr_payload == hashlib.sha256(root_layer[:512]).digest(), "过渡层 payload 不指向当前 root"
+            print(f"  过渡区: 签名=真 锚点=v1 payload 指向当前 root")
+        print("TUF 链验签通过（Python 第二仪器，含换根过渡层）")
         return 0
     except AssertionError as e:
         print(f"**TUF 链验签失败**：{e}")

@@ -27658,3 +27658,13 @@ PASS，按环境形状记“不归因”，判据不动。
   **读数**：host-aurorafs 167 passed（+4）；check 31/31；QEMU run-21955 ktests 99/99 PASS(33)。
   **仍未做**：①生产 root 钥匙保管（两锚点仍测试种子）；②多签阈值（决策 4 不做）；
   ③TPM NV/eFuse 存锚点（真机零条已测）。
+- **Python 第二仪器跟上换根过渡层（2026-12-05）**：
+  `tools/tuf_sign.py verify` 之前只读 198 扇区、只拿 `tuf_anchor(role)` 验 root ——
+  内核已经是 247 扇区、两把内置 root 锚点 + 49 扇区过渡层，第二仪器落后了，
+  给了假信心（自己验过 ≠ 和内核验的一样）。
+  修法：`esp_image` 新增 `tuf_pk_from_seed` / `tuf_anchor_from_seed` / `TUF_ROOT_ANCHORS`（v1=[1;32]、v2=[9;32]，与内核 tuf_anchor.rs 同值）；
+  `verify` 改读 247 扇区：root 试任一内置锚点、其余三层按角色锚点验、
+  v1 直签要求过渡区全零、v2 直签要求过渡层由 v1 签且 payload 指向当前 root 层头。
+  实测 `verify build/aurora.img`：层1(root) 锚点=v1、其余三层签名=真、过渡区全零，exit=0；
+  两个锚点前 8 字节 `80803743122db1bb` / `87b50c0b3095c9f3` 与内核完全一致。
+  `check` 31/31。**无新增门禁**，这是对现有第二仪器的事实对齐。
