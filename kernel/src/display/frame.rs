@@ -297,6 +297,20 @@ impl Frame {
         self.region.read32(off).map_err(FrameError::Map)
     }
 
+    /// 直接读**真实显存**，绕过 back buffer。
+    ///
+    /// 存在的理由只有一个（2026-12-05，用户第五次反馈）：
+    /// 要证明「某条用例有没有把东西画到**真屏幕**上」。
+    /// `get()` 在双缓冲下读的是 BACK，看不见显存被污染 —— 那正是我们踩了两次的盲区。
+    /// 这个方法**故意不参与正常绘制**，只给判据用。
+    pub fn read_vram(&self, x: u64, y: u64) -> Result<u32, FrameError> {
+        if x >= self.info.width || y >= self.info.height {
+            return Err(FrameError::OutOfBounds { x, y, width: self.info.width, height: self.info.height });
+        }
+        let off = (y * self.info.pitch + x * 4) as usize;
+        self.region.read32(off).map_err(FrameError::Map)
+    }
+
     pub fn fill(&self, rgb: u32) -> Result<(), FrameError> {
         for y in 0..self.info.height {
             for x in 0..self.info.width {

@@ -24,6 +24,104 @@
 
 use crate::ktest;
 
+/// **判据：显示类用例不许把像素留在真实显存里**（2026-12-05，用户第五次反馈）。
+///
+/// 被同一个 bug 打三次才加的：
+///   1. `t_fb_pattern` 画完不擦 ⇒ 用户看到红绿蓝；
+///   2. 改成擦黑 ⇒ 仍闪 1 帧（画到擦之间夹着串口日志）；
+///   3. 改成离屏 ⇒ **仍有 1 次**，因为 `t_fbcon_clear_covers_screen` 也在画，被漏掉。
+///
+/// 前两次修补都只改了「被点名的那一处」。这个 helper 把「同类点全查」变成机器判据：
+/// 每条显示用例**自己**在结束时读一遍真实显存，脏了就红 —— 不依赖用例执行顺序。
+///
+/// **为什么必须读 `read_vram` 而不是 `get`**：双缓冲下 `get` 读的是 BACK。
+/// 用 `get` 写这条判据等于让被检查者自己出证词，那正是前面踩过的「假证人」。
+///
+/// **采样而不全扫**：1280×800 逐像素读 MMIO 在 QEMU 下要几十秒；
+/// 图案是大色块，24×24 网格足够；四角与中心另加，覆盖边界。
+#[cfg(feature = "framebuffer")]
+fn vram_fingerprint() -> Option<(u64, u64)> {
+    use crate::display::frame::Frame;
+    let f = Frame::init().ok()?;
+    let (w, h, _) = f.geom();
+    let sx = (w / 24).max(1);
+    let sy = (h / 24).max(1);
+    let mut n = 0u64;
+    let mut acc = 0u64;
+    let mut y = 0u64;
+    while y < h {
+        let mut x = 0u64;
+        while x < w {
+            let c = f.read_vram(x, y).ok()?;
+            acc = acc.wrapping_mul(31).wrapping_add(c as u64 ^ (x.rotate_left(7) ^ y.rotate_left(13)));
+            n += 1;
+            x += sx;
+        }
+        y += sy;
+    }
+    Some((n, acc))
+}
+
+fn vram_is_clean(tag: &str) -> bool {
+    use crate::display::frame::Frame;
+    let f = match Frame::init() {
+        Ok(f) => f,
+        Err(e) => {
+            crate::log_fatal!("{}: 判据不成立 Frame::init 失败 {:?}", tag, e);
+            return false;
+        }
+    };
+    let (w, h, _) = f.geom();
+    // 「所有通道 ≤ 0x20」算干净：终端底色 0x0C0C0C 与擦黑 0x000000 都过，
+    // 而图案的红/绿/蓝与任何未初始化垃圾都远离这两者。
+    let clean_px = |c: u32| {
+        ((c >> 16) & 0xFF) <= 0x20 && ((c >> 8) & 0xFF) <= 0x20 && (c & 0xFF) <= 0x20
+    };
+    let mut bad = 0usize;
+    let mut n = 0usize;
+    let mut first: Option<(u64, u64, u32)> = None;
+    let sx = (w / 24).max(1);
+    let sy = (h / 24).max(1);
+    let mut y = 0u64;
+    while y < h {
+        let mut x = 0u64;
+        while x < w {
+            n += 1;
+            match f.read_vram(x, y) {
+                Ok(c) if clean_px(c) => {}
+                Ok(c) => {
+                    bad += 1;
+                    if first.is_none() { first = Some((x, y, c)); }
+                }
+                Err(_) => {
+                    crate::log_fatal!("{}: 判据不成立 读显存失败 ({},{})", tag, x, y);
+                    return false;
+                }
+            }
+            x += sx;
+        }
+        y += sy;
+    }
+    for (x, y) in [(0u64, 0u64), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w / 2, h / 2)] {
+        n += 1;
+        if let Ok(c) = f.read_vram(x, y) {
+            if !clean_px(c) {
+                bad += 1;
+                if first.is_none() { first = Some((x, y, c)); }
+            }
+        }
+    }
+    crate::log_info!("{}: 显存 采样={} 非背景={} 干净={}", tag, n, bad, bad == 0);
+    if let Some((x, y, c)) = first {
+        crate::log_fatal!("{}: 判据不成立 显存首个脏点 ({},{}) = {:#08x}", tag, x, y, c);
+    }
+    bad == 0
+}
+
+#[cfg(not(feature = "framebuffer"))]
+fn vram_is_clean(_tag: &str) -> bool { true }
+
+
 /// 显示：画测试图案，报采样点读数。
 ///
 /// **没有帧缓冲时明确返回 false**，不假装通过——`framebuffer` 特性没开时
@@ -63,6 +161,9 @@ fn t_fb_pattern() -> bool {
     if !offscreen {
         crate::log_info!("fb: 离屏=没有（几何超 back buffer 或非 fbcon-live 档）⇒ 直写显存");
     }
+    // **画之前**取一次真实显存指纹。离屏生效时，整条用例跑完显存应当**一个字节都没变**。
+    // 这比「结束时显存干净」强得多：后者会被「画完又清掉」蒙混过关（实测过）。
+    let vram_before = vram_fingerprint();
 
     if let Err(e) = f.draw_test_pattern() {
         crate::log_fatal!("fb: 判据不成立 draw_test_pattern 失败 {:?}", e);
@@ -120,7 +221,21 @@ fn t_fb_pattern() -> bool {
     if clear_bad != 0 {
         return false;
     }
-    all_ok
+    // 最后再读一遍**真实显存**：前两次修补都只改了 back buffer 这一侧，
+    // 而用户看的是显存。这一句把「离屏到底有没有离干净」变成可判的。
+    let vram_ok = vram_is_clean("fb");
+    // **离屏隔离判据**：画之前与画之后的显存指纹必须一致。
+    // 不开离屏时这里必红 —— 那正是用户第五次看到的那一次（fbclear 直写显存）。
+    let vram_after = vram_fingerprint();
+    let isolated = match (vram_before, vram_after) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    crate::log_info!("fb: 离屏隔离 前={:?} 后={:?} 未碰显存={}", vram_before, vram_after, isolated);
+    if !isolated {
+        crate::log_fatal!("fb: 判据不成立 这条用例碰了真实显存（离屏={}）", offscreen);
+    }
+    all_ok && vram_ok && isolated
 }
 
 #[cfg(not(feature = "framebuffer"))]
@@ -204,20 +319,45 @@ mod gpu;
 #[cfg(feature = "fbcon-live")]
 fn t_fbcon_clear_covers_screen() -> bool {
     use crate::display::frame::Frame;
-    let f = match Frame::init() {
+    let mut f = match Frame::init() {
         Ok(f) => f,
         Err(e) => {
             crate::log_fatal!("fbclear: 判据不成立 Frame::init 失败 {:?}", e);
             return false;
         }
     };
+    // **整条用例也走离屏**（2026-12-05，用户第五次反馈「还是有出现一次」）。
+    //
+    // 上一版只让 `t_fb_pattern` 走了离屏，**漏掉了这一条** —— 它同样要
+    // `draw_test_pattern()` 造「清之前确实有东西」的前置状态，在单缓冲下直写显存，
+    // 而它**故意不调 `present()`**（present 由门禁判），于是图案一直留在显存里
+    // 直到第一次 tick ⇒ 用户仍然看到一次。
+    //
+    // 教训：修「同一类问题」时要**把同类点全部找出来**，而不是修被点名的那一处。
+    // 上一版改完 `t_fb_pattern` 就收工，等于把同一颗雷留在隔壁。
+    let _ = f.enable_double_buffer();
     let Some(term) = crate::fbcon::Term::new(&f) else {
         crate::log_fatal!("fbclear: 判据不成立 几何放不下终端栅格");
         return false;
     };
+    // **画之前**取真实显存指纹。
+    //
+    // 这里必须用指纹而不是「结束时显存干净」：本用例的正题就是「画完再 clear」，
+    // 结束时当然干净 —— 那个判据会被自己的 clear 蒙混过去（实测绿过，那是假证人）。
+    // 要证的是「画的那一刻有没有进显存」，所以只在**画完、清之前**这一瞬比对。
+    let vram_before = vram_fingerprint();
     if let Err(e) = f.draw_test_pattern() {
         crate::log_fatal!("fbclear: 判据不成立 draw_test_pattern 失败 {:?}", e);
         return false;
+    }
+    let vram_after_draw = vram_fingerprint();
+    let isolated = match (vram_before, vram_after_draw) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    crate::log_info!("fbclear: 离屏隔离 前={:?} 画完={:?} 未碰显存={}", vram_before, vram_after_draw, isolated);
+    if !isolated {
+        crate::log_fatal!("fbclear: 判据不成立 画图案时写了真实显存 —— 用户会看到它直到第一次 tick");
     }
     let (w, h, _) = f.geom();
     let bg = f.packed(crate::fbcon::BG);
@@ -253,6 +393,9 @@ fn t_fbcon_clear_covers_screen() -> bool {
     if !(pre_ok && covers) {
         crate::log_fatal!("fbclear: 判据不成立 清前图案={} 覆盖={} 非背景点数={}", pre_ok, covers, bad);
     }
-    pre_ok && covers
+    // 真实显存也要干净 —— 这条用例**故意不调 present**，若它画到了显存，
+    // 就会一直留到第一次 tick（用户第五次反馈的那一次就是它）。
+    let vram_ok = vram_is_clean("fbclear");
+    pre_ok && covers && vram_ok && isolated
 }
 ktest!(KT_FBCON_CLEAR, t_fbcon_clear_covers_screen);
