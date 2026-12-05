@@ -16,7 +16,9 @@ component NavBtn inherits TouchArea {
 }
 
 component DayCell inherits TouchArea {
-    in property <int> day;          // 0 = 空格
+    in property <int> day;          // 0 = 不属于本月(上月尾 / 下月头),此时 shown-day 给出要显示的日号
+    in property <int> shown-day: 0; // 不属于本月的格子要显示的日号
+    in property <string> lunar: ""; // 农历小字(节日 / 节气 / 初一月名 / 农历日)
     in property <bool> today: false;
     in property <bool> selected: false;
     width: 44px;
@@ -26,13 +28,26 @@ component DayCell inherits TouchArea {
         width: 38px; height: 42px;
         border-radius: 9px;
         background: root.today ? Theme.hi : (root.selected ? Theme.hi-soft : (root.has-hover && root.day > 0 ? Theme.glass-tile : transparent));
-        Label {
-            text: root.day > 0 ? root.day : "";
-            color: root.today ? Theme.on-hi : Theme.glass-ink;
-            font-size: 12px;
-            font-weight: root.today ? 700 : 400;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        // 日号 + 农历两行,整体垂直居中
+        VerticalLayout {
+            alignment: center;
+            spacing: 0px;
+            Label {
+                text: root.day > 0 ? root.day : (root.shown-day > 0 ? root.shown-day : "");
+                color: root.today ? Theme.on-hi : Theme.glass-ink;
+                opacity: root.day > 0 ? 1.0 : 0.38;
+                font-size: 12px;
+                font-weight: root.today ? 700 : 400;
+                horizontal-alignment: center;
+            }
+            Label {
+                text: root.lunar;
+                color: root.today ? Theme.on-hi : Theme.glass-ink;
+                opacity: root.today ? 0.85 : (root.day > 0 ? 0.6 : 0.3);
+                font-size: 9.5px;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
         }
     }
 }
@@ -45,6 +60,9 @@ export component CalendarPopup inherits GlassPanel {
     in property <int> today-month: 11;
     in property <int> today-day: 29;
     callback open-calendar();
+    // 农历:由 Rust(lunar.rs)提供。label = 格子小字,detail = 选中日期的农历月日(如"十月廿六")
+    pure callback lunar-label(int, int, int) -> string;
+    pure callback lunar-detail(int, int, int) -> string;
 
     in-out property <int> year: root.today-year;
     in-out property <int> month: root.today-month;
@@ -92,6 +110,30 @@ export component CalendarPopup inherits GlassPanel {
     function is-today(d: int) -> bool {
         return d > 0 && root.year == root.today-year && root.month == root.today-month && d == root.today-day;
     }
+    // 第 cell 个格子对应的真实日期(含上月尾 / 下月头),拆成年 / 月 / 日三个单值函数(避免返回数组)
+    function date-year-at(cell: int) -> int {
+        let d = cell - root.first-weekday(root.year, root.month) + 1;
+        if d < 1 { return root.month == 1 ? root.year - 1 : root.year; }
+        if d > root.days-in(root.year, root.month) { return root.month == 12 ? root.year + 1 : root.year; }
+        return root.year;
+    }
+    function date-month-at(cell: int) -> int {
+        let d = cell - root.first-weekday(root.year, root.month) + 1;
+        if d < 1 { return root.month == 1 ? 12 : root.month - 1; }
+        if d > root.days-in(root.year, root.month) { return root.month == 12 ? 1 : root.month + 1; }
+        return root.month;
+    }
+    function date-day-at(cell: int) -> int {
+        let d = cell - root.first-weekday(root.year, root.month) + 1;
+        if d < 1 {
+            let pm = root.month == 1 ? 12 : root.month - 1;
+            let py = root.month == 1 ? root.year - 1 : root.year;
+            return root.days-in(py, pm) + d;
+        }
+        let dim = root.days-in(root.year, root.month);
+        if d > dim { return d - dim; }
+        return d;
+    }
 
     VerticalLayout {
         padding: 12px;
@@ -134,6 +176,8 @@ export component CalendarPopup inherits GlassPanel {
             height: 44px;
             for col in 7: DayCell {
                 day: root.day-at(row * 7 + col);
+                shown-day: root.date-day-at(row * 7 + col);
+                lunar: root.lunar-label(root.date-year-at(row * 7 + col), root.date-month-at(row * 7 + col), root.date-day-at(row * 7 + col));
                 today: root.is-today(self.day);
                 selected: self.day > 0 && self.day == root.selected-day;
                 clicked => { if self.day > 0 { root.selected-day = self.day; } }
@@ -149,7 +193,9 @@ export component CalendarPopup inherits GlassPanel {
                 alignment: center;
                 spacing: 1px;
                 Label {
-                    text: root.selected-day > 0 ? (root.month + " 月 " + root.selected-day + " 日") : "未选择日期";
+                    text: root.selected-day > 0
+                        ? (root.month + " 月 " + root.selected-day + " 日 · 农历" + root.lunar-detail(root.year, root.month, root.selected-day))
+                        : "未选择日期";
                     color: Theme.glass-ink; font-size: 12px; font-weight: 600;
                 }
                 Label {

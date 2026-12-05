@@ -176,6 +176,13 @@ version = "0.1.0"
 [[package]]
 name = "host-svc"
 version = "0.1.0"
+dependencies = [
+ "host-svc-unit",
+]
+
+[[package]]
+name = "host-svc-unit"
+version = "0.1.0"
 
 [[package]]
 name = "host-tcp"

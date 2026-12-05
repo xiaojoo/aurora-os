@@ -19,20 +19,22 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-05T15:05:32.740453+00:00",
+  "generated_at": "2026-12-05T15:36:04.378718+00:00",
   "host_tests": {
     "by_crate": {
+      "aui-core": 11,
       "host-aurorafs": 167,
       "host-fw": 70,
       "host-initramfs": 70,
       "host-pvclock": 13,
       "host-svc": 60,
+      "host-svc-unit": 8,
       "host-tcp": 132
     },
-    "count": 512,
+    "count": 531,
     "ignored": 0,
     "minimum": 300,
-    "names_sha256": "323cf14cd82c37be51b76b48d2ba6c28d09163a47567bca1f1f7c3c93b2bac43"
+    "names_sha256": "4342681f9814fa259ef8c247fc0b2e07d91447d8bd29ef44dc151a646cb4af90"
   },
   "miri": {
     "nightly": "nightly",
@@ -42,16 +44,18 @@
       "host-fw",
       "host-svc",
       "host-aurorafs",
-      "host-pvclock"
+      "host-pvclock",
+      "host-svc-unit",
+      "aui-core"
     ]
   },
   "schema_version": 1,
-  "source_commit": "763084611880e593e38c890714830d8957a202e1",
+  "source_commit": "661307629b157e8785eddc119bef447c530e6359",
   "toolchain": {
     "cargo": "1.99.1"
   },
   "workspace": {
     "external_packages": 16,
-    "workspace_members": 21
+    "workspace_members": 22
   }
 }

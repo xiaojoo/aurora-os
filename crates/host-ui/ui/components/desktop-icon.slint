@@ -7,6 +7,10 @@ export component DesktopIcon inherits TouchArea {
     in property <image> icon-source;
     in property <string> label;
     in property <bool> selected: false;
+    // 缩放倍数:小 1.0 / 中 1.25 / 大 1.5。下面所有尺寸都是"小图标"的像素数乘它。
+    in property <float> scale: 1.0;
+    // 桌面上有图标正在被拖动(任意一个):拖动中位置变化要立刻跟手,不能带动画;松手后吸附到格子才用滑动动画
+    in property <bool> any-dragging: false;
 
     callback activated();      // 双击
     callback selected-now(bool, bool);   // 单击,Ctrl/Shift
@@ -16,13 +20,26 @@ export component DesktopIcon inherits TouchArea {
 
     property <bool> dragging: false;
     property <bool> drag-moved: false;
-    property <length> start-x: 0px;
-    property <length> start-y: 0px;
-    property <length> last-x: 0px;
-    property <length> last-y: 0px;
+    // 按下点相对图标左上角的位置(整个拖动过程中固定不变)。
+    // 拖动时图标要保持"鼠标始终抓在这个点上":图标没跟上时 mouse-x 会偏离它,偏离多少就补多少。
+    property <length> grab-x: 0px;
+    property <length> grab-y: 0px;
+    // 文字占几行(最多两行):用一个看不见的不换行 Text 量出这个名字在单行时有多宽,
+    // 超过可用宽度(格子 78px 扣左右各 2px = 74px)就按两行算,否则一行。
+    property <bool> two-lines: measure.preferred-width > 74px * root.scale;
+    // 单行高度约 17px(12px 字号);文字区高度 = 行数 × 17px
+    property <length> text-h: (root.two-lines ? 34px : 17px) * root.scale;
+    // 选中框高度 = 顶部 7 + 图标 42 + 间隔 2 + 文字区 + 底部 7:上下间隙固定都是 7px,框随文字行数变高变矮
+    property <length> box-h: (7px + 42px + 2px + 7px) * root.scale + root.text-h;
 
-    width: 78px;
-    height: 92px;
+    width: 78px * root.scale;
+    height: 92px * root.scale;
+    // 松手后吸附到格子时滑过去,而不是瞬移;拖动过程中时长为 0,保持跟手。
+    // 鼠标一按下(dragging 为真)就关动画,不等第一次移动:否则起步第一帧会带 160ms 动画,
+    // 图标一边被动画拖着走、一边被拿来换算鼠标位置,增量忽大忽小就是闪烁。
+    animate x { duration: (root.dragging || root.any-dragging) ? 0ms : 160ms; easing: ease-out; }
+    animate y { duration: (root.dragging || root.any-dragging) ? 0ms : 160ms; easing: ease-out; }
+    // 注意:不再在拖动时改透明度。drag-moved 变真的那一帧透明度从 1 突变到 0.72,肉眼可见一次闪烁。
     accessible-role: button;
     accessible-label: root.label;
 
@@ -32,21 +49,20 @@ export component DesktopIcon inherits TouchArea {
         } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
             root.dragging = true;
             root.drag-moved = false;
-            // 用窗口内的绝对坐标:图标自己在移动,相对图标的 mouse-x 会随之变化,
-            // 用它算增量会把上一次的位移回灌进下一次,表现为抖动/闪烁。
-            root.start-x = self.absolute-position.x + self.mouse-x;
-            root.start-y = self.absolute-position.y + self.mouse-y;
-            root.last-x = root.start-x;
-            root.last-y = root.start-y;
+            // 记下"抓在图标的哪个点上"。之后只用 mouse-x/mouse-y(相对图标)与它的差,
+            // 完全不读 absolute-position:事件到达时 absolute-position 和 mouse-x 可能分属图标移动前后的两帧,
+            // 相加会抖;而"鼠标偏离抓取点多少,图标就补多少"是闭环,图标跟上后偏差自动归零,不会累积。
+            root.grab-x = self.mouse-x;
+            root.grab-y = self.mouse-y;
         } else if event.kind == PointerEventKind.move && root.dragging {
-            if Math.abs(self.absolute-position.x + self.mouse-x - root.start-x) + Math.abs(self.absolute-position.y + self.mouse-y - root.start-y) > 4px {
+            if !root.drag-moved && Math.abs(self.mouse-x - root.grab-x) + Math.abs(self.mouse-y - root.grab-y) > 4px {
                 root.drag-moved = true;
+                // 越过阈值的这一下:把抓取点移到当前位置,这 4px 的"死区"不补,图标不会在起步时跳一下
+                root.grab-x = self.mouse-x;
+                root.grab-y = self.mouse-y;
+            } else if root.drag-moved {
+                root.drag-delta(self.mouse-x - root.grab-x, self.mouse-y - root.grab-y);
             }
-            if root.drag-moved {
-                root.drag-delta(self.absolute-position.x + self.mouse-x - root.last-x, self.absolute-position.y + self.mouse-y - root.last-y);
-            }
-            root.last-x = self.absolute-position.x + self.mouse-x;
-            root.last-y = self.absolute-position.y + self.mouse-y;
         } else if event.kind == PointerEventKind.up && root.dragging {
             root.dragging = false;
             if root.drag-moved {
@@ -58,23 +74,23 @@ export component DesktopIcon inherits TouchArea {
     }
     double-clicked => { root.activated(); }
 
-    // 选中 / 悬停框
+    // 选中 / 悬停框:高度随文字行数变化(单行 75px,两行 92px),上下间隙固定 7px
     Rectangle {
         x: 0px; y: 0px;
         width: parent.width;
-        height: parent.height;
+        height: root.box-h;
         border-radius: 3px;
         background: root.selected ? Theme.hi-soft
                   : root.has-hover ? #FFFFFF1F : transparent;
         border-width: 0px;
     }
 
-    // 图标:32px 居中,上边距 6px(深色底块去掉,直接绘制线条图标)
+    // 图标底块:顶部间隙 7px(格子总高 92px:顶 7 + 图标 42 + 与文字间隔 2 + 文字两行 34 + 底 7 = 92)
     Rectangle {
-        x: 18px; y: 8px;
-        width: 42px; height: 42px;
+        x: 18px * root.scale; y: 7px * root.scale;
+        width: 42px * root.scale; height: 42px * root.scale;
         // 图标底块圆角 6px:与 Dock 图标统一
-        border-radius: 6px;
+        border-radius: 6px * root.scale;
         background: Theme.bg3;
         border-width: 1px;
         border-color: Theme.line;
@@ -82,22 +98,31 @@ export component DesktopIcon inherits TouchArea {
         Image {
             source: root.icon-source;
             colorize: Theme.hi;
-            width: 24px; height: 24px;
-            x: 9px; y: 9px;
+            width: 24px * root.scale; height: 24px * root.scale;
+            x: 9px * root.scale; y: 9px * root.scale;
         }
     }
 
-    // 文字:白色带深色描边感,居中,单行省略
+    // 文字:最多两行,超出的部分被裁掉并用省略号收尾;容器高度 = 实际行数 × 17px,所以底部间隙固定 7px。
     Label {
         text: root.label;
-        x: 2px;
-        y: 56px;
-        width: parent.width - 4px;
-        height: 30px;
+        x: 2px * root.scale;
+        y: 51px * root.scale;
+        width: parent.width - 4px * root.scale;
+        height: root.text-h;
         color: Theme.dark ? #FFFFFF : #0F1B2D;
-        font-size: 12px;
+        font-size: 12px * root.scale;
         horizontal-alignment: center;
         vertical-alignment: top;
         wrap: word-wrap;
+        overflow: elide;
+    }
+
+    // 量尺:不可见、不换行的同样文字,只用来读 preferred-width(判断需不需要两行)
+    measure := Text {
+        visible: false;
+        text: root.label;
+        font-size: 12px * root.scale;
+        wrap: no-wrap;
     }
 }

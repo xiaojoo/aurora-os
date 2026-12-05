@@ -1,0 +1,17 @@
+[package]
+name = "host-svc-unit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Aurora OS 服务单元文件解析层（从 host-svc 拆出，见 ADR-347）"
+
+[dependencies]
+
+[features]
+# 与 host-svc 同名的负样本开关：解析层留在这里，所以这些开关也跟着搬过来。
+fault-svc-parse-accept-dup = []
+fault-svc-needs-allow-empty = []
+fault-svc-cpu-pct-no-upper = []
+
+[lints]
+workspace = true

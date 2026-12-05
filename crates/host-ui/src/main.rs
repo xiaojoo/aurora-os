@@ -8,6 +8,7 @@ mod desktop;
 mod dock;
 mod editor;
 mod files;
+mod lunar;
 mod mail;
 mod maps;
 mod model;
@@ -251,6 +252,8 @@ fn sync_desktop(ui: &MainWindow, desktop: &desktop::Desktop) {
         flat.push(y);
     }
     ui.set_desktop_layout(slint::ModelRc::new(slint::VecModel::from(flat)));
+    // 当前图标缩放一并下发:界面里图标、选中框、拖动范围、框选范围都按它换算
+    ui.set_desktop_scale(desktop.icon_size().scale());
 }
 
 fn sync_calc(ui: &MainWindow, calc: &calc::Calculator) {
@@ -645,6 +648,9 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.on_search_match(|text, query| model::search_matches(text.as_str(), query.as_str()));
+    // 日历的农历文字
+    ui.on_lunar_label(|y, m, d| lunar::label(y, m, d).into());
+    ui.on_lunar_detail(|y, m, d| lunar::detail(y, m, d).into());
 
     let browser_state = Rc::new(RefCell::new(browser::Browser::new()));
     sync_browser(&ui, &browser_state.borrow());
@@ -773,13 +779,53 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     {
+        // 右键菜单"查看":图标大小、自动排列、与网格对齐
+        let state = Rc::clone(&desktop_state);
+        let weak = ui.as_weak();
+        ui.on_desktop_set_icon_size(move |n| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            state.borrow_mut().set_icon_size(desktop::IconSize::from_index(n));
+            sync_desktop(&ui, &state.borrow());
+        });
+        let state = Rc::clone(&desktop_state);
+        let weak = ui.as_weak();
+        ui.on_desktop_set_auto_arrange(move |on| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            state.borrow_mut().set_auto_arrange(on);
+            sync_desktop(&ui, &state.borrow());
+        });
+        let state = Rc::clone(&desktop_state);
+        let weak = ui.as_weak();
+        ui.on_desktop_set_align_grid(move |on| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            state.borrow_mut().set_align_grid(on);
+            sync_desktop(&ui, &state.borrow());
+        });
+        // 右键菜单"排序方式"
+        let state = Rc::clone(&desktop_state);
+        let weak = ui.as_weak();
+        ui.on_desktop_sort(move |n| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            state.borrow_mut().sort_by(desktop::SortKey::from_index(n));
+            sync_desktop(&ui, &state.borrow());
+        });
+    }
+    {
         let state = Rc::clone(&desktop_state);
         let weak = ui.as_weak();
         ui.on_desktop_arrange(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            state.borrow_mut().arrange();
+            state.borrow_mut().tidy();
             sync_desktop(&ui, &state.borrow());
         });
     }
@@ -791,8 +837,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
             // 窗口缩放/Dock 样式切换时工作区尺寸会变:图标放不下就整理,否则保持原位
-            state.borrow_mut().set_area(width, height);
-            sync_desktop(&ui, &state.borrow());
+            // 只有格子真的被整理过才回写:尺寸通知在拖动途中也可能到达,无条件回写会把正在拖的图标拉回旧位置
+            let rearranged = state.borrow_mut().set_area(width, height);
+            if rearranged {
+                sync_desktop(&ui, &state.borrow());
+            }
         });
     }
 

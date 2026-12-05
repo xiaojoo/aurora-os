@@ -60,8 +60,9 @@ export component DockButton inherits TouchArea {
         x: tile.x + (tile.width - self.width) / 2;
         y: tile.y + tile.height - self.height - 2px;
         width: root.focused ? 14px : 8px;
-        height: 3px;
-        border-radius: 1.5px;
+        // 线高 4px、圆角 2px(= 线高的一半,两端是完整的半圆):3px 高时圆角只有 1.5px,肉眼看不出
+        height: 4px;
+        border-radius: 2px;
         background: root.focused ? #E5484D : #FFFFFF8C;
         animate width { duration: 120ms; }
     }

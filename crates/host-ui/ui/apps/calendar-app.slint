@@ -11,14 +11,16 @@ struct CalEvent {
 }
 
 component DayCell inherits TouchArea {
-    in property <int> day;                 // 0 = 空格(不属于本月)
+    in property <int> day;                 // 0 = 不属于本月(上月尾 / 下月头),此时 shown-day 给出要显示的日号
+    in property <int> shown-day: 0;
+    in property <string> lunar: "";        // 农历小字(节日 / 节气 / 初一月名 / 农历日)
     in property <bool> today: false;
     in property <bool> selected: false;
     in property <bool> has-event: false;
     in property <bool> weekend: false;
-    height: 44px;
+    height: 52px;
     accessible-role: button;
-    accessible-label: root.day > 0 ? "" + root.day : "";
+    accessible-label: root.day > 0 ? "" + root.day + " " + root.lunar : "";
     Rectangle {
         x: 2px; y: 2px;
         width: parent.width - 4px;
@@ -29,13 +31,22 @@ component DayCell inherits TouchArea {
         border-color: Theme.hi;
         VerticalLayout {
             alignment: center;
-            spacing: 2px;
+            spacing: 1px;
             Label {
-                text: root.day > 0 ? "" + root.day : "";
+                text: root.day > 0 ? "" + root.day : (root.shown-day > 0 ? "" + root.shown-day : "");
                 color: root.today ? Theme.on-hi : (root.weekend ? Theme.tx2 : Theme.tx);
+                opacity: root.day > 0 ? 1.0 : 0.38;
                 font-size: 13px;
                 font-weight: root.today ? 700 : 400;
                 horizontal-alignment: center;
+            }
+            Label {
+                text: root.lunar;
+                color: root.today ? Theme.on-hi : Theme.tx2;
+                opacity: root.today ? 0.9 : (root.day > 0 ? 0.85 : 0.4);
+                font-size: 9.5px;
+                horizontal-alignment: center;
+                overflow: elide;
             }
             Rectangle {
                 height: 5px;
@@ -97,6 +108,10 @@ export component CalendarApp inherits WindowFrame {
     in-out property <int> month: root.today-month;
     in-out property <int> selected-day: root.today-day;
 
+    // 农历:由 Rust(lunar.rs)提供。label = 格子小字,detail = 选中日期的农历月日(如"十月廿六")
+    pure callback lunar-label(int, int, int) -> string;
+    pure callback lunar-detail(int, int, int) -> string;
+
     property <[CalEvent]> events: [
         { month: 11, day: 29, title: "设计评审", time: "10:00 · 会议室 3", kind: 0 },
         { month: 11, day: 29, title: "内核周会", time: "15:30 · 线上", kind: 1 },
@@ -139,6 +154,30 @@ export component CalendarApp inherits WindowFrame {
     }
     function is-today(d: int) -> bool {
         return d > 0 && root.year == root.today-year && root.month == root.today-month && d == root.today-day;
+    }
+    // 第 cell 个格子对应的真实日期(含上月尾 / 下月头),拆成年 / 月 / 日三个单值函数
+    function date-year-at(cell: int) -> int {
+        let d = cell - root.lead-blanks() + 1;
+        if d < 1 { return root.month == 1 ? root.year - 1 : root.year; }
+        if d > root.days-in(root.year, root.month) { return root.month == 12 ? root.year + 1 : root.year; }
+        return root.year;
+    }
+    function date-month-at(cell: int) -> int {
+        let d = cell - root.lead-blanks() + 1;
+        if d < 1 { return root.month == 1 ? 12 : root.month - 1; }
+        if d > root.days-in(root.year, root.month) { return root.month == 12 ? 1 : root.month + 1; }
+        return root.month;
+    }
+    function date-day-at(cell: int) -> int {
+        let d = cell - root.lead-blanks() + 1;
+        if d < 1 {
+            let pm = root.month == 1 ? 12 : root.month - 1;
+            let py = root.month == 1 ? root.year - 1 : root.year;
+            return root.days-in(py, pm) + d;
+        }
+        let dim = root.days-in(root.year, root.month);
+        if d > dim { return d - dim; }
+        return d;
     }
     // 某月某日的日程数。Slint 函数里没有循环,所以用显式查表(与上面 events 列表保持一致)。
     function event-count(d: int) -> int {
@@ -229,6 +268,8 @@ export component CalendarApp inherits WindowFrame {
                         for col in 7: DayCell {
                             horizontal-stretch: 1;
                             day: root.day-at(row * 7 + col);
+                            shown-day: root.date-day-at(row * 7 + col);
+                            lunar: root.lunar-label(root.date-year-at(row * 7 + col), root.date-month-at(row * 7 + col), root.date-day-at(row * 7 + col));
                             today: root.is-today(self.day);
                             selected: self.day > 0 && self.day == root.selected-day;
                             has-event: self.day > 0 && root.event-count(self.day) > 0;
@@ -251,6 +292,10 @@ export component CalendarApp inherits WindowFrame {
                     Label {
                         text: root.selected-day > 0 ? root.month + "月" + root.selected-day + "日 · " + root.weekday-name(root.selected-day) : "未选择日期";
                         color: Theme.tx3; font-size: 11.5px;
+                    }
+                    if root.selected-day > 0: Label {
+                        text: "农历" + root.lunar-detail(root.year, root.month, root.selected-day);
+                        color: Theme.tx2; font-size: 12px;
                     }
                     if root.selected-day > 0 && root.is-today(root.selected-day): Label { text: "今天"; color: Theme.hi; font-size: 11px; }
                     for e in root.events: EventRow {

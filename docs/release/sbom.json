@@ -2,7 +2,7 @@
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
   "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 21,
+  "workspace_packages": 22,
   "external_packages": 16,
   "packages": [
     {
@@ -195,6 +195,13 @@
       "description": ""
     },
     {
+      "name": "host-svc-unit",
+      "version": "0.1.0",
+      "license": "",
+      "source": "workspace",
+      "description": "Aurora OS 服务单元文件解析层（从 host-svc 拆出，见 ADR-347）"
+    },
+    {
       "name": "host-tcp",
       "version": "0.1.0",
       "license": "",
@@ -291,14 +298,14 @@
       "license_file": "licenses/Argon2-20171227-LICENSE"
     }
   ],
-  "kernel_elf_sha256": "c6432f03ff9e310675124a200440d0d87dc9bf57db57fe949911b7080dd2d91c",
-  "image_sha256": "ca593bca19d7518922bb8dad20614f04eb259c73f09444b53236f016ad97b3b5",
+  "kernel_elf_sha256": "ce7b8114f6232bd3a479b5115e03d7cec6f78d431db8fd5682c9892f07db7bd7",
+  "image_sha256": "1e48429b8bfaeee7ada286b45bfd2813358668813f187ffd21d87e9f7ade40e0",
   "image_file_digests": {
     "/EFI/": "e3b0c44298fc1c14",
     "/EFI/BOOT/": "e3b0c44298fc1c14",
     "/EFI/BOOT/BOOTX64.EFI": "333f7a69379b1f47",
     "/boot/": "e3b0c44298fc1c14",
-    "/boot/aurora.bin": "c6432f03ff9e3106",
+    "/boot/aurora.bin": "ce7b8114f6232bd3",
     "/limine.conf": "ceb9d14a0d1eea51"
   }
 }

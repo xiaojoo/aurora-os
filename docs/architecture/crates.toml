@@ -17,6 +17,11 @@ crate.host-tcp = "host-tcp"
 crate.host-fw = "host-fw"
 crate.host-svc = "host-svc"
 
+# ADR-347：服务单元文件的解析层（Unit/parse_unit/next_delay/ParseErr/Restart 与容量常量）。
+# 从 host-svc 拆出**不是分层审美**：加 needs/mem_mib/cpu_pct 之后 parse_unit 的 .rodata 把
+# user/init（. = 0x100000000）的 R_X86_64_32S 撑爆（实测 4294987952）。拆开后同一份代码能链上。
+crate.host-svc-unit = "host-svc-unit"
+
 # ADR-277 的 host-ui 随“WIP 功能后移植”推迟：文件在树里，但暂不进工作区成员，
 # 等移植 slice 重新登记（Slint 依赖树会让 SBOM 的门禁假设失效）。
 # S6（ADR-280）：AuroraFS 磁盘格式层，内核与宿主机共用 CRC32C/双 superblock 选择实现。
@@ -110,6 +115,7 @@ license.pending.host-initramfs = "ADR-009b 未定；随内核一起确定发布�
 license.pending.host-tcp = "ADR-009b 未定；随内核一起确定发布许可证"
 license.pending.host-fw = "ADR-009b 未定；随内核一起确定发布许可证"
 license.pending.host-svc = "ADR-009b 未定；随内核一起确定发布许可证"
+license.pending.host-svc-unit = "ADR-009b 未定；ADR-347 从 host-svc 拆出的解析层，随内核一起确定发布许可证"
 license.pending.host-aurorafs = "ADR-009b 未定；S6 AuroraFS 格式层，随内核一起确定发布许可证"
 license.pending.host-pvclock = "ADR-009b 未定；S7 pvclock 纯函数层，随内核一起确定发布许可证"
 license.pending.aurora-user-hello = "同上：它是内核的产物夹具，许可证随内核一起定"

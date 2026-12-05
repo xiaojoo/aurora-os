@@ -39,7 +39,103 @@ export component MenuSep inherits Rectangle {
     }
 }
 
+// 带右箭头的一级菜单项(用于"查看""排序方式"):悬停时把状态交给父级,由父级决定展开哪个二级菜单。
+component MenuParentItem inherits TouchArea {
+    in property <string> text;
+    in property <bool> expanded: false;
+    height: 28px;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        height: parent.height;
+        border-radius: 6px;
+        background: (root.has-hover || root.expanded) ? Theme.hi-soft : transparent;
+        Label {
+            x: 10px;
+            width: parent.width - 40px;
+            text: root.text;
+            color: Theme.glass-ink;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+        Path {
+            x: parent.width - 20px;
+            y: (parent.height - 10px) / 2;
+            width: 6px; height: 10px;
+            viewbox-width: 6; viewbox-height: 10;
+            stroke: Theme.tx2;
+            stroke-width: 1.4px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            MoveTo { x: 1; y: 1; }
+            LineTo { x: 5; y: 5; }
+            LineTo { x: 1; y: 9; }
+        }
+    }
+}
+
+// 二级菜单里的一项:左侧 22px 放"选中标记"(圆点或对勾),右侧可带快捷键文字。
+component SubMenuItem inherits TouchArea {
+    in property <string> text;
+    in property <string> shortcut: "";
+    // 0 = 无标记,1 = 圆点(三选一),2 = 对勾(开关)
+    in property <int> mark: 0;
+    // 悬停变化时通知父级:二级菜单据此判断"光标是否还在菜单上"
+    callback hover-changed(bool);
+    changed has-hover => { root.hover-changed(self.has-hover); }
+    height: 28px;
+    accessible-role: button;
+    accessible-label: root.text;
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        height: parent.height;
+        border-radius: 6px;
+        background: root.has-hover ? Theme.hi-soft : transparent;
+        if root.mark == 1: Rectangle {
+            x: 11px;
+            y: (parent.height - 5px) / 2;
+            width: 5px; height: 5px;
+            border-radius: 2.5px;
+            background: Theme.glass-ink;
+        }
+        if root.mark == 2: Path {
+            x: 9px;
+            y: (parent.height - 9px) / 2;
+            width: 11px; height: 9px;
+            viewbox-width: 11; viewbox-height: 9;
+            stroke: Theme.glass-ink;
+            stroke-width: 1.5px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            MoveTo { x: 1; y: 4.5; }
+            LineTo { x: 4; y: 7.5; }
+            LineTo { x: 10; y: 1.5; }
+        }
+        Label {
+            x: 28px;
+            width: parent.width - 28px - (root.shortcut == "" ? 10px : 110px);
+            text: root.text;
+            color: Theme.glass-ink;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+        if root.shortcut != "": Label {
+            x: parent.width - 104px;
+            width: 94px;
+            text: root.shortcut;
+            color: Theme.tx2;
+            font-size: 11px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
 // 桌面右键菜单:位置由父级设置(x / y),点击任一项后由父级关闭。
+// "查看""排序方式"各带二级菜单:悬停 180ms 后展开,离开 400ms 后收起(与文件管理器"打开方式"同一套手感)。
 export component DesktopContextMenu inherits GlassPanel {
     callback new-folder();
     callback new-text();
@@ -48,15 +144,66 @@ export component DesktopContextMenu inherits GlassPanel {
     callback open-personalize();
     callback refresh();
     callback arrange();
+    // 查看:size 0 大 / 1 中 / 2 小;auto-arrange、align-grid、show-icons 为三个开关
+    callback set-icon-size(int);
+    callback toggle-auto-arrange();
+    callback toggle-align-grid();
+    callback toggle-show-icons();
+    // 排序:0 名称 / 1 大小 / 2 项目类型 / 3 修改日期
+    callback sort-by(int);
+
+    // 当前状态(由父级传入,菜单只负责显示)
+    in property <int> icon-size: 2;
+    in property <bool> auto-arrange: false;
+    in property <bool> align-grid: true;
+    in property <bool> show-icons: true;
+    // 右侧放不下二级菜单时,由父级置真,二级菜单改为向左展开
+    in property <bool> flip-sub: false;
+
+    // 0 = 无,1 = 查看,2 = 排序方式
+    property <int> sub-open: 0;
+    // 想展开哪一个:光标在哪个一级项上就是哪个(直接读一级项自己的 has-hover)
+    property <int> want: view-item.has-hover ? 1 : (sort-item.has-hover ? 2 : 0);
+    // 光标是否停在二级菜单的某一项上(子项各自上报,合并成一个判断;不能用垫在下面的 TouchArea,
+    // 它会被上层的子项 TouchArea 盖住,光标一进子项就读不到悬停)
+    property <bool> sv0: false;
+    property <bool> sv1: false;
+    property <bool> sv2: false;
+    property <bool> sv3: false;
+    property <bool> sv4: false;
+    property <bool> sv5: false;
+    property <bool> ss0: false;
+    property <bool> ss1: false;
+    property <bool> ss2: false;
+    property <bool> ss3: false;
+    property <bool> on-view-sub: root.sv0 || root.sv1 || root.sv2 || root.sv3 || root.sv4 || root.sv5;
+    property <bool> on-sort-sub: root.ss0 || root.ss1 || root.ss2 || root.ss3;
 
     width: 188px;
-    height: 236px;
+    height: 301px;
+
+    open-timer := Timer {
+        interval: 180ms;
+        running: root.want != 0 && root.sub-open != root.want;
+        triggered => { root.sub-open = root.want; }
+    }
+    // 收起计时器不能放在这里:它要读「光标是否停在二级菜单上」,而那个 TouchArea 的 id
+    // 声明在下面的 if 块里,块内 id 对组件根不可见。改为每块各带一个计时器(见 view-guard / sort-guard)。
 
     VerticalLayout {
         padding-top: 6px;
         padding-bottom: 6px;
         spacing: 0px;
         alignment: start;
+        view-item := MenuParentItem {
+            text: "查看";
+            expanded: root.sub-open == 1;
+        }
+        sort-item := MenuParentItem {
+            text: "排序方式";
+            expanded: root.sub-open == 2;
+        }
+        MenuSep { }
         MenuItem { text: "新建文件夹"; clicked => { root.new-folder(); } }
         MenuItem { text: "新建文本文档"; clicked => { root.new-text(); } }
         MenuSep { }
@@ -67,6 +214,55 @@ export component DesktopContextMenu inherits GlassPanel {
         MenuItem { text: "个性化"; clicked => { root.open-personalize(); } }
         MenuSep { }
         MenuItem { text: "刷新"; clicked => { root.refresh(); } }
+    }
+
+    // ---- 二级菜单:查看(第 1 项,顶边对齐一级菜单第 1 项,y = 6px 内边距) ----
+    if root.sub-open == 1: GlassPanel {
+        x: root.flip-sub ? -self.width + 4px : root.width - 4px;
+        y: 2px;
+        width: 232px;
+        height: 28px * 6 + 9px + 12px;
+        VerticalLayout {
+            padding-top: 6px;
+            padding-bottom: 6px;
+            spacing: 0px;
+            alignment: start;
+            SubMenuItem { text: "大图标"; shortcut: "Ctrl+Shift+2"; mark: root.icon-size == 0 ? 1 : 0; clicked => { root.set-icon-size(0); } hover-changed(h) => { root.sv0 = h; } }
+            SubMenuItem { text: "中等图标"; shortcut: "Ctrl+Shift+3"; mark: root.icon-size == 1 ? 1 : 0; clicked => { root.set-icon-size(1); } hover-changed(h) => { root.sv1 = h; } }
+            SubMenuItem { text: "小图标"; shortcut: "Ctrl+Shift+4"; mark: root.icon-size == 2 ? 1 : 0; clicked => { root.set-icon-size(2); } hover-changed(h) => { root.sv2 = h; } }
+            MenuSep { }
+            SubMenuItem { text: "自动排列图标"; mark: root.auto-arrange ? 2 : 0; clicked => { root.toggle-auto-arrange(); } hover-changed(h) => { root.sv3 = h; } }
+            SubMenuItem { text: "将图标与网格对齐"; mark: root.align-grid ? 2 : 0; clicked => { root.toggle-align-grid(); } hover-changed(h) => { root.sv4 = h; } }
+            SubMenuItem { text: "显示桌面图标"; mark: root.show-icons ? 2 : 0; clicked => { root.toggle-show-icons(); } hover-changed(h) => { root.sv5 = h; } }
+        }
+        view-close := Timer {
+            interval: 400ms;
+            running: !root.on-view-sub && root.want != 1;
+            triggered => { root.sub-open = 0; }
+        }
+    }
+
+    // ---- 二级菜单:排序方式(第 2 项,顶边下移 28px) ----
+    if root.sub-open == 2: GlassPanel {
+        x: root.flip-sub ? -self.width + 4px : root.width - 4px;
+        y: 2px + 28px;
+        width: 124px;
+        height: 28px * 4 + 12px;
+        VerticalLayout {
+            padding-top: 6px;
+            padding-bottom: 6px;
+            spacing: 0px;
+            alignment: start;
+            SubMenuItem { text: "名称"; clicked => { root.sort-by(0); } hover-changed(h) => { root.ss0 = h; } }
+            SubMenuItem { text: "大小"; clicked => { root.sort-by(1); } hover-changed(h) => { root.ss1 = h; } }
+            SubMenuItem { text: "项目类型"; clicked => { root.sort-by(2); } hover-changed(h) => { root.ss2 = h; } }
+            SubMenuItem { text: "修改日期"; clicked => { root.sort-by(3); } hover-changed(h) => { root.ss3 = h; } }
+        }
+        sort-close := Timer {
+            interval: 400ms;
+            running: !root.on-sort-sub && root.want != 2;
+            triggered => { root.sub-open = 0; }
+        }
     }
 }
 

@@ -13,7 +13,7 @@ struct LauncherApp {
 component LauncherTile inherits TouchArea {
     in property <image> icon-source;
     in property <string> label;
-    width: 78px;
+    // 宽度不写死:由网格按列平分内容宽度,图标和文字在格子内水平居中
     height: 68px;
     accessible-role: button;
     accessible-label: root.label;
@@ -22,7 +22,7 @@ component LauncherTile inherits TouchArea {
         border-radius: 8px;
         background: root.has-hover ? #FFFFFF14 : transparent;
         Rectangle {
-            x: 18px; y: 6px;
+            x: (parent.width - self.width) / 2; y: 6px;
             width: 42px; height: 42px;
             border-radius: 10px;
             background: @linear-gradient(160deg, #FFFFFF40, #FFFFFF12);
@@ -98,9 +98,11 @@ export component Launcher inherits GlassPanel {
                 spacing: 10px;
                 alignment: start;
                 Label { text: "所有应用"; color: #F2F7FFC7; font-size: 11px; }
+                // 六列平分整条内容宽度:每个格子宽度相同,图标在格子正中,所以左右两侧的间隙相等
                 GridLayout {
-                    spacing: 8px;
+                    spacing: 0px;
                     for app[i] in root.apps: LauncherTile {
+                        horizontal-stretch: 1;
                         row: Math.floor(i / 6);
                         col: Math.mod(i, 6);
                         visible: root.query == "" || root.matches(app.name, root.query);

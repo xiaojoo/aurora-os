@@ -515,6 +515,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/host-svc-unit@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "host-svc-unit",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:generic/host-tcp@0.1.0",
       "externalReferences": [
         {
@@ -789,7 +808,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:bd3b05cc-bc1a-589f-aab9-86c58aa12344",
+  "serialNumber": "urn:uuid:878f4dcf-1ae5-55f8-9f03-ea56d81115ba",
   "specVersion": "1.6",
   "version": 1
 }

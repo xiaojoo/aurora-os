@@ -57,6 +57,13 @@ reason = "ADR-269 纯函数服务监督层；源码只有 #![forbid(unsafe_code)
 scope = "src/lib.rs: #![forbid(unsafe_code)]"
 expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
 
+# ADR-347：从 host-svc 拆出的单元文件解析层。与 host-svc 同一形状——
+# 源码只有 #![forbid(unsafe_code)]，登记是因为 check-unsafe 的包级文本扫描把 forbid 行也计入。
+[crate.host-svc-unit]
+reason = "ADR-347 从 host-svc 拆出的单元文件解析层；纯解析，只有 #![forbid(unsafe_code)]，无任何实际 unsafe 块。"
+scope = "src/lib.rs: #![forbid(unsafe_code)]"
+expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
+
 [crate.aurora-user-execprobe]
 reason = "A2 外部命令探针（ADR-130）：unsafe 需求是 msgs_base 的 RIP 相对 lea、panic 自跳转、对自家静态 blob 的切片、以及对 rt::handle_of_role / rt::args_at 两个 unsafe fn 的调用；不碰任何内核对象"
 scope = "src/main.rs：msgs_base 的 lea 块 · msg 的 from_raw_parts · panic 自跳转 · _start 的两处 runtime unsafe fn 调用"

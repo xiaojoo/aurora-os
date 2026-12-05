@@ -17,7 +17,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOT = ROOT / "docs" / "baseline-snapshot.json"
 BASELINE_DOC = ROOT / "docs" / "BASELINE.md"
-PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs", "host-pvclock")
+PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs", "host-pvclock",
+            "host-svc-unit", "aui-core")
 FUZZ_SECONDS = 600
 FUZZ_MAX_LEN = 4096
 

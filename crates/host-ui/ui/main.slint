@@ -220,8 +220,18 @@ export component MainWindow inherits Window {
     callback desktop-drop(int, [length]);
     callback desktop-arrange();
     callback desktop-area(length, length);
+    // 右键菜单"查看 / 排序方式":交给 Rust(desktop.rs)处理,处理完会重新下发 desktop-layout 与 desktop-scale
+    callback desktop-set-icon-size(int);
+    callback desktop-set-auto-arrange(bool);
+    callback desktop-set-align-grid(bool);
+    callback desktop-sort(int);
+    // 当前图标缩放(小 1.0 / 中 1.25 / 大 1.5),由 Rust 下发
+    in property <float> desktop-scale: 1.0;
     callback run-command(string);
     pure callback search-match(string, string) -> bool;
+    // 日历的农历文字:由 Rust(lunar.rs)实现
+    pure callback lunar-label(int, int, int) -> string;
+    pure callback lunar-detail(int, int, int) -> string;
     callback file-navigate(string);
     callback file-back();
     callback file-forward();
@@ -259,6 +269,12 @@ export component MainWindow inherits Window {
     property <length> ctx-x: 0px;
     property <length> ctx-y: 0px;
     property <int> ctx-icon: -1;
+    // 桌面右键菜单"查看 / 排序方式"的当前选择(菜单上的圆点/对勾显示用);真正的效果由 Rust 的 desktop.rs 执行。
+    property <int> desk-icon-size: 2;        // 0 大 / 1 中 / 2 小
+    property <bool> desk-auto-arrange: false;
+    property <bool> desk-align-grid: true;
+    property <bool> desk-show-icons: true;
+    property <int> desk-sort: 0;             // 0 名称 / 1 大小 / 2 项目类型 / 3 修改日期
     // 0 = files, 1 = terminal, 2 = settings;最后一次聚焦的窗口位于最上层
     property <int> focused: 0;
 
@@ -422,7 +438,8 @@ export component MainWindow inherits Window {
         Theme.glass-strength = root.glass-strength;
         Theme.window-button-style = root.window-button-style;
         Theme.bar-h = root.taskbar-style == 1 ? 48px : 36px;
-        Theme.appbar-h = root.taskbar-style == 1 ? 0px : 88px;
+        // Dock 浮在窗口上面,不占高度:工作区一直延伸到底部状态栏上沿(原来 Dock 模式预留 88px)
+        Theme.appbar-h = 0px;
         if root.dark {
             // 2026-12-02 按截图重定的中性深色底:窗口底与卡片靠亮度分层,不靠描边。
             Theme.bg0 = #070A11;
@@ -623,6 +640,7 @@ export component MainWindow inherits Window {
     }
     icons := DesktopIcons {
         visible: !root.any-fullscreen;
+        icons-visible: root.desk-show-icons;
         width: root.width;
         height: root.work-height;
         area-height: root.work-height;
@@ -635,6 +653,7 @@ export component MainWindow inherits Window {
         drop-icons(mask, pos) => { root.desktop-drop(mask, pos); }
         arrange-requested => { root.desktop-arrange(); }
         area-changed(w, h) => { root.desktop-area(w, h); }
+        scale: root.desktop-scale;
         toggle-launcher-key => {
             let o = !root.launcher-open;
             root.close-popups();
@@ -646,7 +665,7 @@ export component MainWindow inherits Window {
             root.ctx-icon = index;
             // 放得下就贴鼠标右下;右边放不下就向左翻,下边放不下就向上翻
             root.ctx-x = mx + (kind == 0 ? 188px : 150px) + 6px > root.width ? mx - (kind == 0 ? 188px : 150px) : mx;
-            root.ctx-y = my + (kind == 0 ? 236px : 134px) + 6px > root.work-height ? Math.max(6px, my - (kind == 0 ? 236px : 134px)) : my;
+            root.ctx-y = my + (kind == 0 ? 301px : 134px) + 6px > root.work-height ? Math.max(6px, my - (kind == 0 ? 301px : 134px)) : my;
         }
     }
     Widgets {
@@ -888,6 +907,8 @@ export component MainWindow inherits Window {
         today-year: root.today-year;
         today-month: root.today-month;
         today-day: root.today-day;
+        lunar-label(y, mo, d) => { return root.lunar-label(y, mo, d); }
+        lunar-detail(y, mo, d) => { return root.lunar-detail(y, mo, d); }
         close => { root.calendar-open = false; }
         minimize => { root.calendar-minimized = true; }
         focus-requested => { root.focused = 7; }
@@ -1079,7 +1100,8 @@ export component MainWindow inherits Window {
     // ---- 底部:Dock + 任务栏 ----
     if root.taskbar-style == 0: Dock {
         visible: !root.any-fullscreen;
-        z: 50;
+        // 浮在所有普通窗口之上(有焦点的窗口 z 是 100),但仍在全屏窗口(200)之下
+        z: 150;
         x: (root.width - self.width) / 2;
         y: root.height - Theme.bar-h - self.height - 10px;
         files-active: root.files-open;
@@ -1119,6 +1141,7 @@ export component MainWindow inherits Window {
         editor-active: root.editor-open;
         photos-active: root.photos-open;
         monitor-active: root.monitor-open;
+        focused-window: root.focused;
         time: root.current-time;
         date: root.current-date;
         control-center-open: root.control-center-open;
@@ -1158,6 +1181,8 @@ export component MainWindow inherits Window {
         today-month: root.today-month;
         today-day: root.today-day;
         open-calendar => { root.show-calendar(); }
+        lunar-label(y, mo, d) => { return root.lunar-label(y, mo, d); }
+        lunar-detail(y, mo, d) => { return root.lunar-detail(y, mo, d); }
         x: root.width - self.width - 10px;
         y: root.height - Theme.bar-h - self.height - 6px;
     }
@@ -1165,6 +1190,17 @@ export component MainWindow inherits Window {
         z: 75;
         x: root.ctx-x;
         y: root.ctx-y;
+        icon-size: root.desk-icon-size;
+        auto-arrange: root.desk-auto-arrange;
+        align-grid: root.desk-align-grid;
+        show-icons: root.desk-show-icons;
+        // 二级菜单最宽 232px:菜单右边 + 232 超出窗口就向左展开
+        flip-sub: root.ctx-x + 188px + 232px - 4px > root.width;
+        set-icon-size(n) => { root.desk-icon-size = n; root.desktop-set-icon-size(n); root.ctx-kind = 0; }
+        toggle-auto-arrange => { root.desk-auto-arrange = !root.desk-auto-arrange; root.desktop-set-auto-arrange(root.desk-auto-arrange); root.ctx-kind = 0; }
+        toggle-align-grid => { root.desk-align-grid = !root.desk-align-grid; root.desktop-set-align-grid(root.desk-align-grid); root.ctx-kind = 0; }
+        toggle-show-icons => { root.desk-show-icons = !root.desk-show-icons; root.ctx-kind = 0; }
+        sort-by(n) => { root.desk-sort = n; root.desktop-sort(n); root.ctx-kind = 0; }
         new-folder => { root.file-new-folder(); root.ctx-kind = 0; }
         new-text => { root.file-new-text(); root.ctx-kind = 0; }
         open-terminal => { root.show-terminal(); }
@@ -1196,7 +1232,8 @@ export component MainWindow inherits Window {
     if root.launcher-open: Launcher {
         z: 70;
         x: (root.width - self.width) / 2;
-        y: root.height - Theme.bar-h - (root.taskbar-style == 0 ? 76px : 8px) - self.height;
+        // Dock 顶边距屏幕底 bar-h + 80px,启动台底边再上抬 12px 留出间隙(Windows 模式任务栏下方 8px 不变)
+        y: root.height - Theme.bar-h - (root.taskbar-style == 0 ? 92px : 8px) - self.height;
         activate(a) => { root.activate-launcher(a); }
         matches(t, q) => { return root.search-match(t, q); }
         toggle-power => { root.power-from-user = false; root.power-open = !root.power-open; }
@@ -1211,7 +1248,7 @@ export component MainWindow inherits Window {
             : (root.power-from-user ? task-bar.user-btn-x : root.width - self.width - 10px);
         // 启动台底边 y = height - bar-h - (76|8);电源按钮顶边 = 底边 - 16 - 32;菜单再上移 6px 留缝
         y: root.launcher-open
-            ? root.height - Theme.bar-h - (root.taskbar-style == 0 ? 76px : 8px) - 16px - 32px - 6px - self.height
+            ? root.height - Theme.bar-h - (root.taskbar-style == 0 ? 92px : 8px) - 16px - 32px - 6px - self.height
             : (root.power-from-user ? task-bar.user-btn-y - self.height - 6px
                                     : root.height - Theme.bar-h - self.height - 6px);
         lock => { root.power-open = false; root.boot-stage = "lock"; }

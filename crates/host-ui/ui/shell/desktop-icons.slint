@@ -25,6 +25,14 @@ export component DesktopIcons inherits Rectangle {
 
     in-out property <int> selected: -1;
     in property <length> area-height: 650px;
+    // 有图标正在被拖动:拖动开始时为真,松手(drop-icons)后为假。图标的位置动画据此在"跟手"与"滑入格子"间切换。
+    property <bool> any-dragging: false;
+    // 右键菜单"显示桌面图标"关闭时置假:只隐藏图标本身,底层空白区(右键、框选)仍然保留,否则菜单再也调不出来
+    in property <bool> icons-visible: true;
+    // 图标缩放(小 1.0 / 中 1.25 / 大 1.5):格子 = 78×92 乘它,由 Rust 的 desktop.rs 下发
+    in property <float> scale: 1.0;
+    property <length> icon-w: 78px * root.scale;
+    property <length> icon-h: 92px * root.scale;
     property <bool> sel0: false;
     property <bool> sel1: false;
     property <bool> sel2: false;
@@ -35,8 +43,8 @@ export component DesktopIcons inherits Rectangle {
     // 网格单元(设计稿 78×92)与边距
     property <length> cell-w: 78px;
     property <length> cell-h: 92px;
-    property <length> pad-x: 18px;
-    property <length> pad-y: 16px;
+    property <length> pad-x: 0px;
+    property <length> pad-y: 0px;
 
     // 框选状态
     property <bool> boxing: false;
@@ -50,18 +58,19 @@ export component DesktopIcons inherits Rectangle {
     width: 100%;
     height: 100%;
 
-    property <length> x0: 18px;
-    property <length> y0: 16px;
-    property <length> x1: 18px;
-    property <length> y1: 114px;
-    property <length> x2: 18px;
-    property <length> y2: 212px;
-    property <length> x3: 18px;
-    property <length> y3: 310px;
-    property <length> x4: 18px;
-    property <length> y4: 408px;
-    property <length> x5: 18px;
-    property <length> y5: 506px;
+    // 初始位置:与 Rust 端 desktop.rs 的列优先排布一致(PAD = 0,格高 92px)。启动后由后端同步覆盖。
+    property <length> x0: 0px;
+    property <length> y0: 0px;
+    property <length> x1: 0px;
+    property <length> y1: 92px;
+    property <length> x2: 0px;
+    property <length> y2: 184px;
+    property <length> x3: 0px;
+    property <length> y3: 276px;
+    property <length> x4: 0px;
+    property <length> y4: 368px;
+    property <length> x5: 0px;
+    property <length> y5: 460px;
 
     function clear-selection() {
         root.sel0 = false;
@@ -128,33 +137,34 @@ export component DesktopIcons inherits Rectangle {
 
     function nudge(index: int, dx: length, dy: length) {
         if index == 0 {
-            root.x0 = Math.clamp(root.x0 + dx, 0px, root.width - 78px);
-            root.y0 = Math.clamp(root.y0 + dy, 0px, root.area-height - 92px);
+            root.x0 = Math.clamp(root.x0 + dx, 0px, root.width - root.icon-w);
+            root.y0 = Math.clamp(root.y0 + dy, 0px, root.area-height - root.icon-h);
         }
         if index == 1 {
-            root.x1 = Math.clamp(root.x1 + dx, 0px, root.width - 78px);
-            root.y1 = Math.clamp(root.y1 + dy, 0px, root.area-height - 92px);
+            root.x1 = Math.clamp(root.x1 + dx, 0px, root.width - root.icon-w);
+            root.y1 = Math.clamp(root.y1 + dy, 0px, root.area-height - root.icon-h);
         }
         if index == 2 {
-            root.x2 = Math.clamp(root.x2 + dx, 0px, root.width - 78px);
-            root.y2 = Math.clamp(root.y2 + dy, 0px, root.area-height - 92px);
+            root.x2 = Math.clamp(root.x2 + dx, 0px, root.width - root.icon-w);
+            root.y2 = Math.clamp(root.y2 + dy, 0px, root.area-height - root.icon-h);
         }
         if index == 3 {
-            root.x3 = Math.clamp(root.x3 + dx, 0px, root.width - 78px);
-            root.y3 = Math.clamp(root.y3 + dy, 0px, root.area-height - 92px);
+            root.x3 = Math.clamp(root.x3 + dx, 0px, root.width - root.icon-w);
+            root.y3 = Math.clamp(root.y3 + dy, 0px, root.area-height - root.icon-h);
         }
         if index == 4 {
-            root.x4 = Math.clamp(root.x4 + dx, 0px, root.width - 78px);
-            root.y4 = Math.clamp(root.y4 + dy, 0px, root.area-height - 92px);
+            root.x4 = Math.clamp(root.x4 + dx, 0px, root.width - root.icon-w);
+            root.y4 = Math.clamp(root.y4 + dy, 0px, root.area-height - root.icon-h);
         }
         if index == 5 {
-            root.x5 = Math.clamp(root.x5 + dx, 0px, root.width - 78px);
-            root.y5 = Math.clamp(root.y5 + dy, 0px, root.area-height - 92px);
+            root.x5 = Math.clamp(root.x5 + dx, 0px, root.width - root.icon-w);
+            root.y5 = Math.clamp(root.y5 + dy, 0px, root.area-height - root.icon-h);
         }
     }
 
     // 选中的图标一起移动
     function move-icon(index: int, dx: length, dy: length) {
+        root.any-dragging = true;
         root.begin-drag(index);
         if root.sel0 { root.nudge(0, dx, dy); }
         if root.sel1 { root.nudge(1, dx, dy); }
@@ -169,6 +179,8 @@ export component DesktopIcons inherits Rectangle {
         // 掩码:bit i 表示第 i 个图标被选中、正在被放下。
         let mask = (root.sel0 ? 1 : 0) + (root.sel1 ? 2 : 0) + (root.sel2 ? 4 : 0)
             + (root.sel3 ? 8 : 0) + (root.sel4 ? 16 : 0) + (root.sel5 ? 32 : 0);
+        // 先让动画恢复,再把落点交给 Rust:Rust 回写吸附后的坐标时,图标会滑过去而不是瞬移
+        root.any-dragging = false;
         root.drop-icons(mask, [
             root.x0, root.y0, root.x1, root.y1, root.x2, root.y2,
             root.x3, root.y3, root.x4, root.y4, root.x5, root.y5,
@@ -189,12 +201,12 @@ export component DesktopIcons inherits Rectangle {
         let t = Math.min(root.box-y0, root.box-y1);
         let b = Math.max(root.box-y0, root.box-y1);
         if !ctrl { root.clear-selection(); }
-        if root.x0 < r && root.x0 + 78px > l && root.y0 < b && root.y0 + 92px > t { root.sel0 = true; root.selected = 0; }
-        if root.x1 < r && root.x1 + 78px > l && root.y1 < b && root.y1 + 92px > t { root.sel1 = true; root.selected = 1; }
-        if root.x2 < r && root.x2 + 78px > l && root.y2 < b && root.y2 + 92px > t { root.sel2 = true; root.selected = 2; }
-        if root.x3 < r && root.x3 + 78px > l && root.y3 < b && root.y3 + 92px > t { root.sel3 = true; root.selected = 3; }
-        if root.x4 < r && root.x4 + 78px > l && root.y4 < b && root.y4 + 92px > t { root.sel4 = true; root.selected = 4; }
-        if root.x5 < r && root.x5 + 78px > l && root.y5 < b && root.y5 + 92px > t { root.sel5 = true; root.selected = 5; }
+        if root.x0 < r && root.x0 + root.icon-w > l && root.y0 < b && root.y0 + root.icon-h > t { root.sel0 = true; root.selected = 0; }
+        if root.x1 < r && root.x1 + root.icon-w > l && root.y1 < b && root.y1 + root.icon-h > t { root.sel1 = true; root.selected = 1; }
+        if root.x2 < r && root.x2 + root.icon-w > l && root.y2 < b && root.y2 + root.icon-h > t { root.sel2 = true; root.selected = 2; }
+        if root.x3 < r && root.x3 + root.icon-w > l && root.y3 < b && root.y3 + root.icon-h > t { root.sel3 = true; root.selected = 3; }
+        if root.x4 < r && root.x4 + root.icon-w > l && root.y4 < b && root.y4 + root.icon-h > t { root.sel4 = true; root.selected = 4; }
+        if root.x5 < r && root.x5 + root.icon-w > l && root.y5 < b && root.y5 + root.icon-h > t { root.sel5 = true; root.selected = 5; }
     }
 
     changed selected => { if root.selected == -1 { root.clear-selection(); } }
@@ -274,12 +286,12 @@ export component DesktopIcons inherits Rectangle {
             return reject;
         }
 
-        DesktopIcon { x: root.x0; y: root.y0; icon-source: @image-url("../assets/monitor.svg"); label: "此电脑"; selected: root.sel0; selected-now(ctrl, shift) => { root.select(0, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(0, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(0); root.context-menu(1, 0, root.x0 + mx, root.y0 + my); } activated => { root.activate-index(0); } }
-        DesktopIcon { x: root.x1; y: root.y1; icon-source: @image-url("../assets/folder.svg"); label: "文档"; selected: root.sel1; selected-now(ctrl, shift) => { root.select(1, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(1, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(1); root.context-menu(1, 1, root.x1 + mx, root.y1 + my); } activated => { root.activate-index(1); } }
-        DesktopIcon { x: root.x2; y: root.y2; icon-source: @image-url("../assets/terminal.svg"); label: "终端"; selected: root.sel2; selected-now(ctrl, shift) => { root.select(2, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(2, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(2); root.context-menu(1, 2, root.x2 + mx, root.y2 + my); } activated => { root.activate-index(2); } }
-        DesktopIcon { x: root.x3; y: root.y3; icon-source: @image-url("../assets/trash.svg"); label: "回收站"; selected: root.sel3; selected-now(ctrl, shift) => { root.select(3, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(3, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(3); root.context-menu(1, 3, root.x3 + mx, root.y3 + my); } activated => { root.activate-index(3); } }
-        DesktopIcon { x: root.x4; y: root.y4; icon-source: @image-url("../assets/document.svg"); label: "项目资料"; selected: root.sel4; selected-now(ctrl, shift) => { root.select(4, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(4, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(4); root.context-menu(1, 4, root.x4 + mx, root.y4 + my); } activated => { root.activate-index(4); } }
-        DesktopIcon { x: root.x5; y: root.y5; icon-source: @image-url("../assets/edit.svg"); label: "待办.txt"; selected: root.sel5; selected-now(ctrl, shift) => { root.select(5, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(5, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(5); root.context-menu(1, 5, root.x5 + mx, root.y5 + my); } activated => { root.activate-index(5); } }
+        DesktopIcon { visible: root.icons-visible; scale: root.scale; any-dragging: root.any-dragging; x: root.x0; y: root.y0; icon-source: @image-url("../assets/monitor.svg"); label: "此电脑"; selected: root.sel0; selected-now(ctrl, shift) => { root.select(0, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(0, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(0); root.context-menu(1, 0, root.x0 + mx, root.y0 + my); } activated => { root.activate-index(0); } }
+        DesktopIcon { visible: root.icons-visible; scale: root.scale; any-dragging: root.any-dragging; x: root.x1; y: root.y1; icon-source: @image-url("../assets/folder.svg"); label: "文档"; selected: root.sel1; selected-now(ctrl, shift) => { root.select(1, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(1, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(1); root.context-menu(1, 1, root.x1 + mx, root.y1 + my); } activated => { root.activate-index(1); } }
+        DesktopIcon { visible: root.icons-visible; scale: root.scale; any-dragging: root.any-dragging; x: root.x2; y: root.y2; icon-source: @image-url("../assets/terminal.svg"); label: "终端"; selected: root.sel2; selected-now(ctrl, shift) => { root.select(2, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(2, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(2); root.context-menu(1, 2, root.x2 + mx, root.y2 + my); } activated => { root.activate-index(2); } }
+        DesktopIcon { visible: root.icons-visible; scale: root.scale; any-dragging: root.any-dragging; x: root.x3; y: root.y3; icon-source: @image-url("../assets/trash.svg"); label: "回收站"; selected: root.sel3; selected-now(ctrl, shift) => { root.select(3, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(3, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(3); root.context-menu(1, 3, root.x3 + mx, root.y3 + my); } activated => { root.activate-index(3); } }
+        DesktopIcon { visible: root.icons-visible; scale: root.scale; any-dragging: root.any-dragging; x: root.x4; y: root.y4; icon-source: @image-url("../assets/document.svg"); label: "项目资料"; selected: root.sel4; selected-now(ctrl, shift) => { root.select(4, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(4, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(4); root.context-menu(1, 4, root.x4 + mx, root.y4 + my); } activated => { root.activate-index(4); } }
+        DesktopIcon { visible: root.icons-visible; scale: root.scale; any-dragging: root.any-dragging; x: root.x5; y: root.y5; icon-source: @image-url("../assets/edit.svg"); label: "待办.txt"; selected: root.sel5; selected-now(ctrl, shift) => { root.select(5, ctrl, shift); } drag-delta(dx, dy) => { root.move-icon(5, dx, dy); } drag-end => { root.snap-all(); } context(mx, my) => { root.begin-drag(5); root.context-menu(1, 5, root.x5 + mx, root.y5 + my); } activated => { root.activate-index(5); } }
     }
 
     // 框选矩形(最上层,不拦截事件)
