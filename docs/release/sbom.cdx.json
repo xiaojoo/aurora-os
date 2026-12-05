@@ -21,6 +21,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-render@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aui-render",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-capture@0.0.0",
       "externalReferences": [
         {
@@ -808,7 +827,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:878f4dcf-1ae5-55f8-9f03-ea56d81115ba",
+  "serialNumber": "urn:uuid:5398e2ef-d95c-5c40-b600-dc37ddc6875d",
   "specVersion": "1.6",
   "version": 1
 }

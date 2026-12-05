@@ -15,6 +15,7 @@
 //! `exit` 回 `false`。签名带整个 [`Parsed`] 而不是只有 `args`：echo 需要
 //! `rest`（原始剩余）才能保住逐字节回归线，见 `cmd_echo`。
 
+use crate::env;
 use crate::parser::{self, Parsed};
 use aurora_user_runtime as rt;
 
@@ -44,6 +45,9 @@ use crate::{
     M_PING_TIMEOUT, M_PING_USAGE, M_RUN_USAGE,
     M_SLEEP_USAGE, M_SP, M_TOP_FRAME, M_UPTIME_USAGE,
     M_TOP_USAGE, M_TRYHELP, M_UNKNOWN,
+    // S-B 环境变量（本片）：export / unset 的用法与四类失败。
+    M_EXPORT_USAGE, M_EXPORT_BADNAME, M_EXPORT_NAME_LONG, M_EXPORT_VAL_LONG, M_EXPORT_FULL,
+    M_UNSET_USAGE,
 };
 
 /// 控制台句柄（内核按角色 `ROLE_LOG` 转移给 shell 的那个 u64）。
@@ -117,6 +121,10 @@ const CMD_DMESG: [u8; 5] = [b'd', b'm', b'e', b's', b'g'];
 const CMD_LSPCI: [u8; 5] = [b'l', b's', b'p', b'c', b'i'];
 const CMD_UPTIME: [u8; 6] = [b'u', b'p', b't', b'i', b'm', b'e'];
 const CMD_SLEEP: [u8; 5] = [b's', b'l', b'e', b'e', b'p'];
+// S-B 环境变量：两个都是 **6 字节**，必须走 cmd_is（见下面 cmd_is 的注释：
+// 5 字节以上的数组被 LLVM 降成 memcmp + 对 .rodata 的 32 位绝对取址 ⇒ 链接期 32S 炸）。
+const CMD_EXPORT: [u8; 6] = [b'e', b'x', b'p', b'o', b'r', b't'];
+const CMD_UNSET: [u8; 5] = [b'u', b'n', b's', b'e', b't'];
 
 /// 命令词比较。走 `&[u8] == &[u8]`，LLVM 折成 immediate 比较（旧 dispatch 同款）。
 fn streq(a: &[u8], b: &[u8]) -> bool {
@@ -165,37 +173,36 @@ fn cmd_help(c: &Ctx) -> bool {
 /// 原始剩余"——多空格、Tab、引号都原样回显。`args` 是切分去引号后的词，
 /// 用它会在 `echo a  b`、`echo "x"` 这类输入上改字节，撞逐字节回归线。
 /// 引号切分的收益留给将来真正带参的命令（先查 `p.err` 再用 `args`）。
+/// **`#[inline(never)]` 是栈预算要求**：本函数现在带着展开器的 32 B 值暂存，
+/// 内联进 `dispatch` 会把它的帧撑大——而 `dispatch` 已经在 shell 唯一那页
+/// 用户栈的最深处（实测 4000/4080，余量 80 B）。本片实测：不标这一行时
+/// `dispatch` 的帧从 2200 涨到 2248。
+#[inline(never)]
 fn cmd_echo(c: &Ctx) -> bool {
-    // `$?` 是**目前唯一**被识别的变量（环境变量展开是另一片，别在这里顺手做：
-    // 它会和 `parser.rs` 的改动抢同一批字节）。
+    // **S-B：$? 与 $NAME 走同一个扫描器**（`env::expand_with`）。之前这里有一份
+    // 手写的 `$?` 扫描，环境变量再加一份就是两套扫描——两套扫描意味着两套引号/边界
+    // 判断，迟早分家。现在本函数只负责"把展开出来的段写控制台 + 收尾换行"。
     //
-    // 为什么逐段扫而不是整体替换：`rest` 是原始剩余、要求逐字节兼容
-    // （`echo a  b` 的双空格必须留着）。所以只在**命中 `$?`** 的地方断开输出，
-    // 其余字节原样写出，不重排、不裁空格。
-    let rest = c.p.rest;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < rest.len() {
-        // 需要一个 '$' 后面紧跟 '?'
-        let hit = rest.get(i) == Some(&b'$') && rest.get(i + 1) == Some(&b'?');
-        if !hit {
-            i += 1;
-            continue;
-        }
-        if let Some(lead) = rest.get(start..i) {
-            con_write(c.h, lead);
-        }
-        put_u64(c.h, u64::from(c.st.status()));
-        i += 2;
-        start = i;
-    }
-    if let Some(tail) = rest.get(start..) {
-        con_write(c.h, tail);
-    }
+    // 为什么流式（逐段 emit）而不是先展开进缓冲：`rest` 是原始剩余、要求逐字节兼容
+    // （`echo a  b` 的双空格必须留着），而**流式天然满足**——没命中 `$` 的字节
+    // 整段原样写出，不重排、不裁空格。同时它不占栈：shell 只有一页用户栈，
+    // 最深路径已吃到 4000/4080（见 env.rs 模块头），展开结果缓冲在这里放不下。
+    let h = c.h;
+    let status = c.st.status();
+    let mut emit = |chunk: &[u8]| con_write(h, chunk);
+    env::expand_with(c.p.rest, status, env_lookup, &mut emit);
     con_write(c.h, msg(M_NL));
     // `echo` 自己永远成功：它已经打印完了。
     c.st.set_status(0);
     true
+}
+
+/// 展开器用的查表闭包：`$NAME` ⇒ 产品表 `env::ENV`。未定义回 `None`（⇒ 空串）。
+///
+/// 单独抽成 fn 而不是内联闭包：`expand_with` 是泛型，闭包写在调用点上会让
+/// 每个调用点各实例化一份（本片只 echo 一处，但下一个调用方就是第二份）。
+fn env_lookup(name: &[u8], out: &mut [u8]) -> Option<usize> {
+    env::get(name, out)
 }
 
 #[inline(never)]
@@ -2510,6 +2517,139 @@ fn cmd_write(c: &Ctx) -> bool {
     true
 }
 
+/// S-B：export NAME=VALUE —— 写一条环境变量。
+///
+/// ## 语法（本片只有这一种，多一种都要有判据）
+///
+/// * export NAME=VALUE —— 定义/覆盖。
+/// * export NAME= —— **空值**：允许，语义是"已定义但为空"。展开出来是空串，
+///   与未定义**看起来一样**，但它在表里**占一个槽**、unset NAME 能删掉它。
+///   本片把这条写进判据：export E=; unset E 必须**成功**（而 unset NOPE 失败）。
+/// * export / export NAME / export A=B C=D —— 一律 M_EXPORT_USAGE 失败。
+///   **不做 bash 那种"无参列全部"**：列全部需要 env 命令与一套输出格式，
+///   那是另一片；今天没有它就没有它，不假装有。
+///
+/// ## 为什么自己切 '=' 而不用 parser::args 的词边界
+///
+/// args 已经在词法层去过引号、并按空格切好，但 NAME=VALUE 里的 '=' 是
+/// **词内字节**，parser 不认识它（它只认空格与双引号）。所以这里拿 args.get(0)
+/// 的原词，自己按**第一个** '=' 切成两半：A=B=C ⇒ 名字 A、值 B=C
+/// （与 bash 一致，'=' 不是特殊字符，只是赋值那一个位置的分隔）。
+///
+/// 容量与失败原因全部来自 `env::set`（`EnvError` 四个变体各一条输出）——
+/// 本函数**不自己判长度**，否则"谁负责判超限"就有两份实现。
+/// `#[inline(never)]` 不是性能考虑：本函数若被内联进 `dispatch`，它的局部缓冲会算进
+/// dispatch 的帧——而 `dispatch` 已经在 shell 唯一那页用户栈的最深处
+/// （实测 `dispatch(2200) → cmd_part(424) → put_u64(40)`，总 4000/4080）。
+/// 加两个命令分支就已经让余量从 80 B 掉到 32 B（本片实测），再内联就是打穿。
+#[inline(never)]
+fn cmd_export(c: &Ctx) -> bool {
+    // 词法超限（参数太多/太长/引号没闭合）先拒：此时 args 只含出错前的完整词。
+    if c.p.err.is_some() || c.p.args.count() != 1 {
+        con_write(c.h, msg(M_EXPORT_USAGE));
+        c.st.set_status(1);
+        return true;
+    }
+    let word = match c.p.args.get(0) {
+        Some(w) if !w.is_empty() => w,
+        _ => {
+            con_write(c.h, msg(M_EXPORT_USAGE));
+            c.st.set_status(1);
+            return true;
+        }
+    };
+    let eq = match word.iter().position(|&b| b == b'=') {
+        Some(i) => i,
+        None => {
+            // 没有 '='：export NAME（把已有变量导出）本片不支持，如实报 usage。
+            con_write(c.h, msg(M_EXPORT_USAGE));
+            c.st.set_status(1);
+            return true;
+        }
+    };
+    let name = match word.get(..eq) {
+        Some(n) => n,
+        None => {
+            con_write(c.h, msg(M_EXPORT_USAGE));
+            c.st.set_status(1);
+            return true;
+        }
+    };
+    let value = word.get(eq + 1..).unwrap_or(&[]);
+    // **为什么这里用 if 链而不是 match 五个变体**：五臂 match 会被 LLVM 降成
+    // 跳转表，表落 .rodata 后被 32 位绝对取址引用 ⇒ 链接期 `R_X86_64_32S out of range`
+    // （本轮实测：`cmd_export` 第一版就是五臂 match，报 `references section
+    // '.rodata.…cmd_export'`）。这与 dispatch 的"不写 match lookup()"是同一条纪律。
+    let err = match env::set(name, value) {
+        Ok(()) => None,
+        Err(e) => Some(e),
+    };
+    if err.is_none() {
+        // 成功**无输出**（Unix 惯例，与 sleep/cd 同口径）：判据按 $? 与
+        // 随后的 echo $NAME 对账，不按这一行有没有字。
+        c.st.set_status(0);
+        return true;
+    }
+    c.st.set_status(1);
+    if err == Some(env::EnvError::BadName) {
+        con_write(c.h, msg(M_EXPORT_BADNAME));
+    } else if err == Some(env::EnvError::NameTooLong) {
+        con_write(c.h, msg(M_EXPORT_NAME_LONG));
+    } else if err == Some(env::EnvError::ValueTooLong) {
+        con_write(c.h, msg(M_EXPORT_VAL_LONG));
+    } else {
+        con_write(c.h, msg(M_EXPORT_FULL));
+    }
+    true
+}
+
+/// S-B：unset NAME —— 删一条环境变量。删不掉（本来就没有）⇒ 失败，不假装成功。
+///
+/// **为什么"没这条变量"要算失败**：它是唯一能把"空值已定义"与"未定义"区分开的
+/// 可观察行为（见 env.rs 的槽位语义）。若这里静默成功，export E= 与 unset E
+/// 就都"成功"且都没输出，判据再也分不出表里到底有没有 E。
+/// `#[inline(never)]` 的理由同 `cmd_export`（别把帧算进 dispatch）。
+#[inline(never)]
+fn cmd_unset(c: &Ctx) -> bool {
+    if c.p.err.is_some() || c.p.args.count() != 1 {
+        con_write(c.h, msg(M_UNSET_USAGE));
+        c.st.set_status(1);
+        return true;
+    }
+    let name = match c.p.args.get(0) {
+        Some(n) if !n.is_empty() => n,
+        _ => {
+            con_write(c.h, msg(M_UNSET_USAGE));
+            c.st.set_status(1);
+            return true;
+        }
+    };
+    if env::unset(name) {
+        c.st.set_status(0);
+    } else {
+        con_write(c.h, msg(M_UNSET_USAGE));
+        c.st.set_status(1);
+    }
+    true
+}
+
+/// 环境变量两条命令的分派口。**只由 `dispatch` 在名字已经命中后调用**（见那里的预分流）。
+///
+/// **为什么是一个助手而不是 dispatch 里两个 `if`**：见 dispatch 里的调用点注释——
+/// 直接在 dispatch 展开会把它的栈帧撑大，而 dispatch 已在 4080 B 用户栈的最深处。
+///
+/// **为什么用 `cmd_is` 而不是 `streq`**：export 是 6 字节、unset 是 5 字节，
+/// 都在"`streq` 会被 LLVM 折成 `memcmp` + 对 `.rodata` 的 32 位绝对取址"的那一侧
+/// （见 `cmd_is` 的注释：那是 ADR-137 实测的 32S 事故的修法）。
+#[inline(never)]
+fn env_cmd(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -> bool {
+    let c = Ctx { h, si_va, p, st };
+    if cmd_is(p.cmd, &CMD_EXPORT) {
+        return cmd_export(&c);
+    }
+    cmd_unset(&c)
+}
+
 /// `write` 的本体。**与 `cmd_write` 分开**（函数专属 `.rodata` 常量池的纪律）。
 #[inline(never)]
 fn write_run(c: &Ctx, path: &[u8], text: &[u8]) {
@@ -2548,9 +2688,10 @@ fn write_run(c: &Ctx, path: &[u8], text: &[u8]) {
 /// 带参命令在处理器里先查 `p.err` 再用 `p.args`。
 pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -> bool {
     let mut c = Ctx { h, si_va, p, st };
-    // 默认成功：任何命令进来先把 $? 清 0，失败分支各自覆盖成 1。
-    // 这样"不写状态"的成功路径不会残留上一条命令的退出码。
-    c.st.set_status(0);
+    // 入口：把上一条的状态挪进 prev_status（$? 读它），再把本条清 0。
+    // **必须挪而不是直接清**：`echo $?` 自己也要走 dispatch，直接清就等于
+    // 把上一条的退出码擦掉再读它——实测 `cat /NOPE; echo s2=$?` 打出 s2=0 就是这个原因。
+    c.st.begin_command();
     if p.cmd.is_empty() {
         // 空行：旧实现静默回到提示符，不产出任何输出。
         return true;
@@ -2650,6 +2791,15 @@ pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -
     }
     if cmd_is(p.cmd, &CMD_SLEEP) {
         return cmd_sleep(&c);
+    }
+    // S-B 环境变量。**收在一个 #[inline(never)] 的助手后面**，不是为了好看：
+    // 直接在 dispatch 里展开这两个分支，实测把 dispatch 的帧从 2200 涨到 2248，
+    // 而 dispatch 已经在 shell 唯一那页用户栈的最深处（4000/4080）——余量从 80 B
+    // 掉到 32 B。收进助手后 dispatch 只多一次 call，帧不再涨。
+    // 先用纯名字比较分流，再进助手：助手回 `Option<bool>` 时 dispatch 要多留一个
+    // 判别式槽位（实测帧 +48 B）。这里两个 `cmd_is` 都是 immediate 比较、不产生槽位。
+    if cmd_is(p.cmd, &CMD_EXPORT) || cmd_is(p.cmd, &CMD_UNSET) {
+        return env_cmd(h, si_va, p, st);
     }
     if streq(p.cmd, &CMD_LS) {
         return cmd_ls(&c);

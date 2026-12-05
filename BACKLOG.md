@@ -27930,3 +27930,65 @@ settings 23/3 380、desktop.rs 32 测试、lunar.rs 12 测试、`freeze_band`@47
 - **未做**：host-svc 的三组键（见 609b，要 ADR）；GUI 的 G0.5 之后各片；FPU 的任何代码。
 - **环境**：本机无 clang/gcc/make；`cargo` 必须把 `.tools/cargo/bin` 加进 `PATH` 才能跑
   `gen_baseline_snapshot`（否则 `num-traits` 的 build script 找不到外部程序）。
+
+## 610. 三线并行第二片：Shell $?/环境变量、aui-render、服务依赖排序、Column/Stack（2026-12-06）【QEMU 已验证 Shell 两片，其余宿主验证】
+
+- 形态：4 个子 agent 并行（shell-env / aui-render / svc-order / aui-layout2），主 agent 负责 QEMU 探针、
+  链接期救火、登记表与基线。**这一轮子 agent 全部有产出**，但其中两个在链接期撞了同一类事故（见 610d）。
+
+### 610a Shell `$?`（ADR-348）【QEMU 实测】
+
+- `ShellState` 拆成 `last_status`（本条）+ `prev_status`（上一条，`$?` 读它），
+  `dispatch` 入口调 `begin_command()` 做"挪+清"。
+- **第一版是错的，QEMU 抓出来了**：只有一个字段、入口清 0 ⇒ `echo` 自己走 dispatch 时把上一条的 1
+  擦成 0。`run-21969` 读数 `s1=0 s2=0 s3=0 s4=0`（五格错两格）。改成两个字段后 `run-21970`
+  `s1=0 s2=1 s3=0 s4=1 a0b` 全对。
+- 探针：`kernel/src/main.rs` 新增 `A3_CMD_EXITCODE` + 特性 `exitcode-probe = ["a3-shell"]`，
+  **`A3_CMD` 一个字节没动**（a3-shell 那一行的既有判据不受影响）。
+
+### 610b Shell 环境变量（ADR-349）【QEMU 实测】
+
+- 新增 `user/shell/src/env.rs`：定长表（`ENV_MAX=16`/`ENV_NAME_LEN=16`/`ENV_VALUE_LEN=32`）、
+  模块级 `static [AtomicU8; N]`、`$?` 与 `$NAME` 共用一个扫描器、`export`/`unset` 命令。
+- 17 格判据全部在 `run-21974` 通过：`s1..s4`、`a0b`、`e1=[bar]`、`e2=[]`、`e3=[]`、`e4=1`、`e5=1`、
+  `e6=1`、`e7=[1]`、`u1=[]`、`u2=1`、`u3=1`、`u4=1`、`u5=[B=C]`。
+- 其中 `u1..u5` 是子 agent 报告里自称"只有编译证据"的四条（`unset` / `1BAD` / `NOEQ` / `A=B=C`），
+  主 agent 补测后**全部有行为证据**。
+
+### 610c aui-render / Column / Stack / 服务依赖排序【宿主测试，无 QEMU】
+
+| 片 | 读数 | 说明 |
+|---|---|---|
+| `aui-render`（新 crate） | **8/8** + no_std build 通过 | 预乘 RGBA8888、整数 src-over、`MemoryTarget`、`execute`；`Blit` 只计数不实现 |
+| `aui-core` Column/Stack | **23/23**（11 旧 + 12 新） | Row 与 Column 共用 `layout_linear`，不复制两份 |
+| `host-svc-unit` 依赖排序 | **17/17**（8 旧 + 9 新） | `dependency_order` + `OrderError`（未知依赖/环/同名/超量四个变体） |
+| `host-svc` Plan | **68/68**（60 旧 + 8 新） | `Plan::of/next_after`，消费 `needs` |
+
+- **子 agent 自己纠正了两条"假判据"**（值得记）：svc-order 第一版环检测有两处 `return`，
+  删掉一处后仍绿（兜底替它咬了）⇒ 改成唯一一处；`next_after` 里复查依赖是**可证冗余的死判据**
+  （拓扑序已保证）⇒ 删掉并补一条钉在 `Plan::of` 上的用例。
+
+### 610d 本轮撞了三次 `R_X86_64_32S`，两次是我的修法不对
+
+| # | 位置 | 症状 | 最终修法 |
+|---|---|---|---|
+| 1 | `env::ENV`（struct static） | 取址 ⇒ `4295114776 ... references 'shell::env::ENV'` | 改成**模块级数组 static + 自由函数 + 常量下标**；不要"一个含数组的结构体" |
+| 2 | 同上，第一版修法是加 `env_base()` 做 RIP 相对 lea | **能链上** | 但把"表是一个对象"钉死了、还多一处 unsafe。**"能链上"≠"对的做法"**，已放弃并在 ADR-349 里写明 |
+| 3 | 探针串带 `\n` | `unknown command: \nexport` —— 命令名被换行截断 | 探针串必须单行（脚本模式按 `;` 分段，不按换行） |
+
+- 子 agent 的实测补充（写进 `env.rs` 模块头）：**会炸**的形状有 `&STATIC`、`black_box(&ENV)`、
+  返回 `&'static T` 的函数、方法内 `self.field.get(运行时下标)`、二维展平 `[T; N*K]`；
+  **不炸**的只有给 static 加**常量下标**（`ARR[7]` ⇒ `movzbl ARR+7(%rip)`）。
+  他们用 `--emit=asm` 复核全文件 `movq $sym` 0 处。
+
+### 610e 读数与未验证
+
+- `check` **32/32**（`build/_check_final9.txt`）。
+- 宿主测试 **568/568**（7 个受门禁 crate：host-aurorafs 167、host-fw 70、host-initramfs 70、
+  host-pvclock 13、host-svc 68、host-svc-unit 17、host-tcp 132、aui-core 23、aui-render 8）。
+- QEMU：`run-21973`/`run-21974` `判定=PASS qemu_rc=33`（exitcode-probe,fat32-probe）。
+- **未验证**：交互模式下的 `$?`/`$NAME`（探针都是脚本模式）；`needs` **仍未接进
+  `user/runtime/src/supervise.rs`**（排序与消费接口有了，启动时按依赖排还没做）；
+  `aui-render`/`aui-core` 没有任何内核或产品调用方（只有单元测试）；真机 0/51。
+- **容量**：`NEEDS_MAX_MAX=16` 是新常量、**不在** `kernel/src` 所以 `check-capacity-baseline`
+  扫不到，也没有 Linux 出处（按 `NEEDS_MAX=8`×2 定的）。

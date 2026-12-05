@@ -341,6 +341,229 @@ pub fn next_delay(tries: u32, table: &[u32]) -> Option<u32> {
     table.get(tries as usize).copied().or_else(|| table.last().copied())
 }
 
+// ---------------------------------------------------------------------------
+// 依赖拓扑序（ADR-347 未决 2 的另一半）
+// ---------------------------------------------------------------------------
+
+/// 一次拓扑排序最多接受的单元数。
+///
+/// 与 [`NEEDS_MAX`] 是**两个**数，别合并：`NEEDS_MAX` 是"一个单元最多依赖几个"，
+/// 这个是"一次启动计划最多排几个单元"。名字里的两个 `MAX` 都是刻意的——
+/// 容量基线门禁（第 19 道）扫的是 `kernel/src` 下的 `MAX_*`，本 crate 不在扫描范围，
+/// 但仍按同一纪律写清楚：这是个**容量**，不是格式宽度。
+pub const NEEDS_MAX_MAX: usize = 16;
+
+/// 拓扑排序的错误。每个变体对应一类拒绝，判据能指名道姓说是哪一格拒的。
+///
+/// **为什么未知依赖、重名、环都是错误而不是跳过**：这三种输入下"排出来的顺序"不是
+/// "不完美但能用"，而是**没有意义**——跳过未知依赖会把"B 依赖 A，但 A 没交给我"变成
+/// "B 先启"，启动顺序与服务真正的前提正好相反。ADR-347 未决 2 要的正是"执行"，
+/// 执行一个错的顺序比不执行更坏。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderError {
+    /// 输入单元数超过 [`NEEDS_MAX_MAX`]。
+    TooManyUnits,
+    /// 两个单元同名。`a` 是被撞上的那一个的下标，`b` 是后来的那一个。
+    ///
+    /// 两个下标都要给出：只说"重名了"的话，调用方没法知道该删哪一个。
+    DuplicateName {
+        /// 先出现的那个单元在输入里的下标。
+        a: usize,
+        /// 后出现的那个单元在输入里的下标。
+        b: usize,
+    },
+    /// 某个单元依赖的名字不在输入里。`unit` 是**依赖方**的下标，`need` 是它点名的依赖。
+    UnknownNeed {
+        /// 依赖方在输入里的下标。
+        unit: usize,
+        /// 它点名却不在输入里的依赖名（零填充槽位，用 [`need_slot`] 取实长）。
+        need: [u8; NEED_MAX],
+    },
+    /// 依赖成环。`unit` 是环上**下标最小**的那个单元——环本身不唯一，下标最小才是确定的。
+    CycleDetected {
+        /// 环上下标最小的那个单元。
+        unit: usize,
+    },
+}
+
+/// 取 [`OrderError::UnknownNeed`] 里那个依赖名的实长切片。
+///
+/// 错误变体里给的是定长槽位（`OrderError` 要保持 `Copy`，不能装 `&[u8]`），
+/// 所以这里按"到第一个 0 为止"裁。**`Unit` 里的依赖名本身不含 NUL**（`parse_unit` 先拒 NUL），
+/// 所以这个裁法对来自解析器的名字是精确的。
+pub fn need_slot(slot: &[u8; NEED_MAX]) -> &[u8] {
+    let n = slot.iter().position(|&b| b == 0).unwrap_or(NEED_MAX);
+    slot.get(..n).unwrap_or(&[])
+}
+
+/// 两个单元名是否相等（按实长比较，不比零填充）。
+fn same_name(a: &Unit, b: &Unit) -> bool {
+    let (x, y) = (a.name(), b.name());
+    !x.is_empty() && x == y
+}
+
+/// 名字 `need` 是否等于单元 `u` 的名字。
+fn name_eq(u: &Unit, need: &[u8]) -> bool {
+    let n = u.name();
+    !n.is_empty() && n == need
+}
+
+/// 按 `needs` 给出**先启谁后启谁**的顺序：依赖一定排在依赖方之前。
+///
+/// 返回的是 `(顺序, 长度)`：`order[i]` 是输入 `units` 里的下标，`i` 从 `0` 到 `len-1`。
+/// 用"下标数组 + 长度"而不是 `[Option<usize>; N]`，是因为长度是**结果的一部分**：
+/// 空输入要返回**空顺序**（不是错误，也不是 16 个 `None`），调用方不该去数 `None`。
+///
+/// ## 语义
+/// * **稳定**：同一层（互不依赖）的单元按输入顺序出现。同样的输入永远给同样的输出。
+/// * **依赖在前**：`A` 的 `needs` 里有 `B` ⇒ `B` 在结果里排在 `A` 之前。
+/// * **未知依赖是错误**（[`OrderError::UnknownNeed`]），不是"忽略这一条"。
+/// * **环是错误**（[`OrderError::CycleDetected`]），不是死循环、也不是"把环上剩下的按输入序接上"。
+/// * **重名是错误**（[`OrderError::DuplicateName`]）：重名之后"B 依赖 A"到底指哪个 A 无法回答。
+/// * 空输入 ⇒ 空顺序，`Ok`。
+///
+/// ## 为什么是 O(n²) 的反复扫描而不是 Kahn 队列
+/// `n <= NEEDS_MAX_MAX = 16`，16² 是 256 次名字比较——为这点规模引一个队列不值得，
+/// 而且"每轮扫一遍、挑出所有依赖已满足的"这段代码**没有下标算术**，不会越界。
+/// 循环上界写成 `units.len() + 1`：只要有一轮一个都没排出去，就一定是环（或自环），
+/// 于是**不可能**死循环——这条不变量是环检测的全部，负样本就是删掉它。
+pub fn dependency_order(units: &[Unit]) -> Result<([usize; NEEDS_MAX_MAX], usize), OrderError> {
+    let n = units.len();
+    if n > NEEDS_MAX_MAX {
+        return Err(OrderError::TooManyUnits);
+    }
+    // 重名先查：它在"按名字找依赖"之前，否则下面每个查找都得先决定"同名取哪个"。
+    let mut a = 0usize;
+    while a < n {
+        let mut b = a + 1;
+        while b < n {
+            if let (Some(ua), Some(ub)) = (units.get(a), units.get(b)) {
+                if same_name(ua, ub) {
+                    return Err(OrderError::DuplicateName { a, b });
+                }
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    // 未知依赖也先查：它不属于"排序"这件事，先拒掉能让主循环只处理"名字都认识"的图。
+    let mut u = 0usize;
+    while u < n {
+        if let Some(unit) = units.get(u) {
+            let mut k = 0usize;
+            while k < unit.needs().len() {
+                let need = unit.need_at(k);
+                if !name_eq_any(units, need) {
+                    let mut slot = [0u8; NEED_MAX];
+                    for (d, s) in slot.iter_mut().zip(need.iter()) {
+                        *d = *s;
+                    }
+                    return Err(OrderError::UnknownNeed { unit: u, need: slot });
+                }
+                k += 1;
+            }
+        }
+        u += 1;
+    }
+    let mut order = [0usize; NEEDS_MAX_MAX];
+    let mut done = [false; NEEDS_MAX_MAX];
+    let mut len = 0usize;
+    // 上界 n+1：每一轮至少要排出去一个，否则就是环。
+    let mut round = 0usize;
+    while round <= n {
+        if len == n {
+            return Ok((order, len));
+        }
+        let mut progressed = false;
+        let mut i = 0usize;
+        while i < n {
+            let already = done.get(i).copied().unwrap_or(true);
+            if !already {
+                if let Some(unit) = units.get(i) {
+                    let mut ready = true;
+                    let mut k = 0usize;
+                    while k < unit.needs().len() {
+                        let need = unit.need_at(k);
+                        // 未知依赖上面已拒，这里每个名字都找得到。
+                        if !all_done(units, &done, need) {
+                            ready = false;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if ready {
+                        if let Some(slot) = order.get_mut(len) {
+                            *slot = i;
+                        }
+                        if let Some(d) = done.get_mut(i) {
+                            *d = true;
+                        }
+                        len += 1;
+                        progressed = true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if !progressed {
+            // 这一轮一个都没排出去，而还有没排的 ⇒ 剩下的全在环里（含自环）。
+            // 跳出，由循环后**唯一那一处**统一报环。
+            break;
+        }
+        round += 1;
+    }
+    if len == n {
+        return Ok((order, len));
+    }
+    // **环检测只有这一处**。别在循环里再补一个同样的 return——那样"删掉环检测"
+    // 这个负样本会因为另一处兜底而照样绿，判据就成了摆设（实测踩过：第一版两处都返回
+    // CycleDetected，把第一处删掉后环用例仍 ok）。
+    //
+    // 报环上下标最小的那个：环不唯一，最小下标才是确定的。
+    // **不返回半个顺序**——半个顺序会被调用方当成完整计划去执行。
+    Err(OrderError::CycleDetected { unit: first_pending(&done, n) })
+}
+
+/// `units` 里有没有名字等于 `need` 的单元。
+fn name_eq_any(units: &[Unit], need: &[u8]) -> bool {
+    let mut j = 0usize;
+    while j < units.len() {
+        if let Some(other) = units.get(j) {
+            if name_eq(other, need) {
+                return true;
+            }
+        }
+        j += 1;
+    }
+    false
+}
+
+/// `need` 指向的那些单元（可能有多个同名？不可能——重名已拒）是否都已排进顺序。
+fn all_done(units: &[Unit], done: &[bool; NEEDS_MAX_MAX], need: &[u8]) -> bool {
+    let mut j = 0usize;
+    while j < units.len() {
+        if let Some(other) = units.get(j) {
+            if name_eq(other, need) && !done.get(j).copied().unwrap_or(true) {
+                return false;
+            }
+        }
+        j += 1;
+    }
+    true
+}
+
+/// 第一个还没排进顺序的下标；全排完了返回 0（调用方只在"还有没排的"时用）。
+fn first_pending(done: &[bool; NEEDS_MAX_MAX], n: usize) -> usize {
+    let mut i = 0usize;
+    while i < n {
+        if !done.get(i).copied().unwrap_or(true) {
+            return i;
+        }
+        i += 1;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     //! 解析层自己的用例。**只测解析**：`Breaker`/`on_exit` 在 `host-svc` 里，那些用例也跟着留在那边
@@ -408,6 +631,126 @@ mod tests {
         assert_eq!(u.needs().len(), 0);
         assert_eq!(u.mem_mib(), 0);
         assert_eq!(u.cpu_pct(), 0);
+    }
+
+    // ---------------------------------------------------------------- 依赖拓扑序
+
+    /// 造一个单元：名字 `name`、依赖 `needs`。走 `parse_unit` 而不是直接写私有字段，
+    /// 这样用例同时钉住"解析出来的 `needs` 正好能被排序层消费"。
+    fn unit(name: &str, needs: &[&str]) -> Unit {
+        let mut s = std::format!("name={name}\nexec=/{name}\n");
+        if !needs.is_empty() {
+            s.push_str("needs=");
+            s.push_str(&needs.join(","));
+            s.push('\n');
+        }
+        match parse_unit(s.as_bytes()) {
+            Ok(u) => u,
+            Err(e) => panic!("夹具自己坏了：{name} => {e:?}"),
+        }
+    }
+
+    /// 把 `(order, len)` 翻成名字序列，好让判据读起来就是"先启谁后启谁"。
+    fn names(units: &[Unit], got: Result<([usize; NEEDS_MAX_MAX], usize), OrderError>) -> std::vec::Vec<std::string::String> {
+        let (order, len) = match got {
+            Ok(v) => v,
+            Err(e) => panic!("期望 Ok，实得 {e:?}"),
+        };
+        let mut out = std::vec::Vec::new();
+        let mut i = 0usize;
+        while i < len {
+            let j = order.get(i).copied().unwrap_or(usize::MAX);
+            let u = units.get(j).unwrap_or_else(|| panic!("顺序里第 {i} 项下标 {j} 越界"));
+            out.push(std::string::String::from_utf8_lossy(u.name()).into_owned());
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn order_puts_dependencies_first() {
+        // 判据：A(needs=B), B(needs=C), C(无) ⇒ C,B,A。
+        // 负样本：把主循环里 `ready` 的判定从"依赖都已排"改成"恒 true"，
+        // 会得到输入序 A,B,C —— 这条立刻红。
+        let units = [unit("A", &["B"]), unit("B", &["C"]), unit("C", &[])];
+        assert_eq!(names(&units, dependency_order(&units)), ["C", "B", "A"]);
+    }
+
+    #[test]
+    fn order_unknown_need_is_error() {
+        // 判据：needs 点名了但输入里没有 ⇒ UnknownNeed，**不是**静默忽略。
+        // 负样本：把未知依赖查表那段删掉，会得到 Ok([A]) —— A 先启，而它的前提根本不在。
+        let units = [unit("A", &["ghost"])];
+        let got = dependency_order(&units);
+        match got {
+            Err(OrderError::UnknownNeed { unit, need }) => {
+                assert_eq!(unit, 0);
+                assert_eq!(need_slot(&need), b"ghost");
+            }
+            other => panic!("期望 UnknownNeed{{unit:0,need:\"ghost\"}}，实得 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn order_cycle_is_error() {
+        // 判据：A->B->A ⇒ CycleDetected{unit:0}，**不是**死循环、**不是**静默截断。
+        // 负样本：把 `if !progressed` 那段与末尾兜底都改成 `return Ok((order, len))`，
+        // 这条会拿到 Ok([], 0) —— 红。
+        let units = [unit("A", &["B"]), unit("B", &["A"])];
+        assert_eq!(dependency_order(&units), Err(OrderError::CycleDetected { unit: 0 }));
+    }
+
+    #[test]
+    fn order_self_cycle_is_error() {
+        // 自环也要咬：`A` 依赖 `A`。它在"未知依赖"查表里是找得到的，只能靠环检测抓。
+        let units = [unit("A", &["A"])];
+        assert_eq!(dependency_order(&units), Err(OrderError::CycleDetected { unit: 0 }));
+    }
+
+    #[test]
+    fn order_duplicate_name_is_error() {
+        // 判据：同名 ⇒ DuplicateName{a,b}。重名之后"B 依赖 A"指的是哪个 A 无法回答。
+        let units = [unit("A", &[]), unit("A", &[])];
+        assert_eq!(dependency_order(&units), Err(OrderError::DuplicateName { a: 0, b: 1 }));
+    }
+
+    #[test]
+    fn order_empty_input_is_empty_order() {
+        // 判据：空输入 ⇒ 空顺序，**不是**错误。调用方不该去数 16 个 None。
+        match dependency_order(&[]) {
+            Ok((_, len)) => assert_eq!(len, 0),
+            Err(e) => panic!("空输入不该报错，实得 {e:?}"),
+        }
+    }
+
+    #[test]
+    fn order_is_stable_within_a_layer() {
+        // 同一层（互不依赖）按输入序出现：同样的输入永远给同样的输出。
+        let units = [unit("x", &[]), unit("y", &[]), unit("z", &[])];
+        assert_eq!(names(&units, dependency_order(&units)), ["x", "y", "z"]);
+        // 依赖把某个单元往前拽，但同层内部仍按输入序。
+        let units = [unit("x", &["z"]), unit("y", &[]), unit("z", &[])];
+        assert_eq!(names(&units, dependency_order(&units)), ["y", "z", "x"]);
+    }
+
+    #[test]
+    fn order_too_many_units_is_error() {
+        // 容量是显式的：超过 NEEDS_MAX_MAX 就拒，不截断（截断会静默丢掉单元）。
+        let mut units = std::vec::Vec::new();
+        let mut i = 0usize;
+        while i <= NEEDS_MAX_MAX {
+            units.push(unit(&std::format!("u{i}"), &[]));
+            i += 1;
+        }
+        assert_eq!(units.len(), NEEDS_MAX_MAX + 1);
+        assert_eq!(dependency_order(&units), Err(OrderError::TooManyUnits));
+    }
+
+    #[test]
+    fn order_diamond_orders_both_sides_before_root() {
+        // 菱形：top 依赖 l/r，l 与 r 都依赖 base ⇒ base 最先，top 最后。
+        let units = [unit("top", &["l", "r"]), unit("l", &["base"]), unit("r", &["base"]), unit("base", &[])];
+        assert_eq!(names(&units, dependency_order(&units)), ["base", "l", "r", "top"]);
     }
 
     #[test]

@@ -25,6 +25,7 @@
 
 use aurora_user_runtime as rt;
 
+mod env;
 mod parser;
 mod redir;
 mod registry;
@@ -39,7 +40,7 @@ mod registry;
 /// （hello/probe 的模块头都记过这个坑，本轮实测又撞一次）。改成 RIP 相对 lea 取基址 + 常量偏移。
 /// S6u：横幅的前导 `\x0a` 去掉了——那是当年为了跟上面的内核日志隔开留的，
 /// ADR-096 之后画面正文只有会话输出，前面什么都没有，那一格就成了纯粹的空行。
-static MSGS: [u8; 1431] = *b"dmesg: usage\x0admesg: err=\x0admesg: tail\x0acommands: help | echo <text> | ping | abi | ps | free | top | kill | exit\x0aAurora OS 6.1.0-aurora (tty1)\x0aaurora@os:~$ \x0aline too long, discarded\x0aunknown command:  (try help)\x0aping=abi_info=bye\x0a\x08 \x08^C\x0arun:  exit= (timeout) error=usage: run <path>\x0a-PID GEN THR ST PAGES\x0aps: no job handle\x0alivedead ps: error=free: procs= threads= pages=#\x0atop: usage\x0aframe kill: usage\x0akilled=dmesg: usage\x0admesg: err=dmesg: tail\x0alspci: usage\x0auptime: sleep <ms>\x0aping <ip>\x0afrom \x20\x0ap\x2e\x0a: seq=\x0atimeout\x0aip: usage\x0alink addr mtu=state=up\x0adown\x0amac gw dns \x3als: cat: d f  entries bytes= fnv=pwd: cd:  not a directoryusage: cd <path>usage: cat <path> | cd | pwdneigh neigh: empty\x0aip: usage\x0a\x0aroute default via  mask=/lsdev usage\x0aclass 0x count=devctl status\x0adevctl usage\x0apciblknetdisplaybridgeotheruid= gid= caps=whoami: id: usage: whoami\x0ano creddenied: part: entries= used= usable= lba=type=0xpart: no disk\x0aclear: no fb\x0aclear: done\x0apipe: empty segment\x0apipe: input truncated\x0agrep: usage <pattern>\x0agrep: no input\x0awc: usage\x0a lines= words= bytes=\x0astat: usage <path>\x0astat: kind= size= fnv=head: usage [-n N] <path>\x0atail: usage [-n N] <path>\x0afile: usage <path>\x0afile: ELF\x0afile: empty\x0afile: text\x0afile: binary\x0ausage: uname\x0aaurora usage: arch\x0ax86_64 usage: meminfo\x0a total= free= used= page=nslookup: usage <name>\x0anslookup: name= ip= ancount= rcode=nslookup: no answer\x0awrite: usage <path> <text>\x0awrite: ok bytes=write: err=write: read-only vol\x0a";
+static MSGS: [u8; 1570] = *b"dmesg: usage\x0admesg: err=\x0admesg: tail\x0acommands: help | echo <text> | ping | abi | ps | free | top | kill | exit\x0aAurora OS 6.1.0-aurora (tty1)\x0aaurora@os:~$ \x0aline too long, discarded\x0aunknown command:  (try help)\x0aping=abi_info=bye\x0a\x08 \x08^C\x0arun:  exit= (timeout) error=usage: run <path>\x0a-PID GEN THR ST PAGES\x0aps: no job handle\x0alivedead ps: error=free: procs= threads= pages=#\x0atop: usage\x0aframe kill: usage\x0akilled=dmesg: usage\x0admesg: err=dmesg: tail\x0alspci: usage\x0auptime: sleep <ms>\x0aping <ip>\x0afrom \x20\x0ap\x2e\x0a: seq=\x0atimeout\x0aip: usage\x0alink addr mtu=state=up\x0adown\x0amac gw dns \x3als: cat: d f  entries bytes= fnv=pwd: cd:  not a directoryusage: cd <path>usage: cat <path> | cd | pwdneigh neigh: empty\x0aip: usage\x0a\x0aroute default via  mask=/lsdev usage\x0aclass 0x count=devctl status\x0adevctl usage\x0apciblknetdisplaybridgeotheruid= gid= caps=whoami: id: usage: whoami\x0ano creddenied: part: entries= used= usable= lba=type=0xpart: no disk\x0aclear: no fb\x0aclear: done\x0apipe: empty segment\x0apipe: input truncated\x0agrep: usage <pattern>\x0agrep: no input\x0awc: usage\x0a lines= words= bytes=\x0astat: usage <path>\x0astat: kind= size= fnv=head: usage [-n N] <path>\x0atail: usage [-n N] <path>\x0afile: usage <path>\x0afile: ELF\x0afile: empty\x0afile: text\x0afile: binary\x0ausage: uname\x0aaurora usage: arch\x0ax86_64 usage: meminfo\x0a total= free= used= page=nslookup: usage <name>\x0anslookup: name= ip= ancount= rcode=nslookup: no answer\x0awrite: usage <path> <text>\x0awrite: ok bytes=write: err=write: read-only vol\x0aexport: usage: export NAME=VALUE\x0aexport: bad name\x0aexport: name too long\x0aexport: value too long\x0aexport: table full\x0aunset: usage: unset NAME\x0a";
 
 const M_HELP: (usize, usize) = (37, 14);
 const M_BANNER: (usize, usize) = (111, 30);
@@ -190,6 +191,15 @@ const M_WR_USAGE: (usize, usize) = (1356, 27);
 const M_WR_OK: (usize, usize) = (1383, 16);
 const M_WR_ERR: (usize, usize) = (1399, 11);
 const M_WR_RO: (usize, usize) = (1410, 21);
+// S-B 环境变量（本片）：export / unset 的用法与四类失败。**四类失败各占一条串**——
+// 合并成一条"export failed"之后，"名字太长"与"表满"在串口上就分不出来，
+// 而判据要按原因对账（env.rs 的 EnvError 也是同一个理由分成四个变体）。
+const M_EXPORT_USAGE: (usize, usize) = (1431, 33);
+const M_EXPORT_BADNAME: (usize, usize) = (1464, 17);
+const M_EXPORT_NAME_LONG: (usize, usize) = (1481, 22);
+const M_EXPORT_VAL_LONG: (usize, usize) = (1503, 23);
+const M_EXPORT_FULL: (usize, usize) = (1526, 19);
+const M_UNSET_USAGE: (usize, usize) = (1545, 25);
 const M_CLASS_PREFIX: (usize, usize) = (726, 8);
 const M_COUNT: (usize, usize) = (734, 7);
 const M_DEVCTL_STATUS: (usize, usize) = (741, 13);
@@ -793,13 +803,29 @@ pub struct ShellState {
     /// `Cell<u8>` 让 35 个处理函数都能写退出码，**一个函数签名都不用改**。
     /// 单线程程序，`Cell` 没有 Sync 要求，也不进 unsafe 白名单。
     pub last_status: core::cell::Cell<u8>,
+    /// **上一条**命令的退出码，`$?` 读的就是它。
+    ///
+    /// 为什么必须分成两个字段（这是**实测**出来的，不是设计洁癖）：
+    /// 第一版只有 `last_status`，在 `dispatch` 入口清 0、失败分支置 1。
+    /// 结果 `cat /NOPE; echo s2=$?` 打出 `s2=0` —— 因为 `echo` 自己也要走 `dispatch`，
+    /// 一进 dispatch 就把 `cat` 留下的 1 擦掉了。`$?` 于是永远是 0。
+    /// 探针读数见 ADR-348（`run-21969`：s1=0 s2=0 s3=0 s4=0，五格里错两格）。
+    ///
+    /// 现在：`dispatch` 入口把 `last_status` 挪进 `prev_status` 再清 0；
+    /// `$?` 读 `prev_status`。这正好是 POSIX 的"上一条命令的退出状态"语义。
+    pub prev_status: core::cell::Cell<u8>,
 }
 
 impl ShellState {
     pub fn new() -> Self {
         let mut cwd = [0u8; 128];
         cwd[0] = b'/';
-        ShellState { cwd, cwd_len: 1, last_status: core::cell::Cell::new(0) }
+        ShellState {
+            cwd,
+            cwd_len: 1,
+            last_status: core::cell::Cell::new(0),
+            prev_status: core::cell::Cell::new(0),
+        }
     }
 
     /// 记一条命令的成败。只接受 `u8`，超范围是调用方的事。
@@ -807,9 +833,15 @@ impl ShellState {
         self.last_status.set(code);
     }
 
-    /// 当前 `$?`。
+    /// 当前 `$?` —— **上一条**命令的退出码（不是正在跑的这一条）。
     pub fn status(&self) -> u8 {
-        self.last_status.get()
+        self.prev_status.get()
+    }
+
+    /// `dispatch` 入口调用：把上一条的状态存进 `prev_status`，再把 `last_status` 清 0。
+    pub fn begin_command(&self) {
+        self.prev_status.set(self.last_status.get());
+        self.last_status.set(0);
     }
 }
 /// 入口。`rdi` = StartupInfo 那一页在子 AS 里的 VA（`process_start` 的 set_thread_arg）。

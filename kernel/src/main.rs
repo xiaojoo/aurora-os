@@ -2177,6 +2177,17 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     {
         const A3_CMD: &[u8] = b"run /HELLO.ELF; ls; cat /NOTES; ps; free; top 2; kill 9999; lspci; uptime; sleep 1100; uptime; top 2; uptime; ping 10.0.2.2; ip link; ip addr; ip neigh; ip route; lsdev; devctl status; whoami; id; clear; ls | wc; ls | grep NOTES; stat /NOTES; file /NOTES; uname; arch; meminfo; nslookup localhost; write /LOG.TXT abc; dmesg ";
         const A3_CMD_DEEP: &[u8] = b"pwd; cd /PROJECT; pwd; ls DOCS; cat DOCS/NESTED.TXT; cd ..; ls; ps; free ";
+        // ADR-348：`$?` 的行为探针；ADR-349：`$NAME` 的探针。**单独一条命令串**，
+        // 不改 A3_CMD 一个字节 —— 判定表里 a3-shell 那一行是按 A3_CMD 的完整输出对账的。
+        //
+        // **必须写成单行**：脚本模式按 `;` 分段、不按换行分段；串里带 `\n` 会让
+        // `Parsed::cmd` 在换行处截断，`export` 变成上一条命令的参数
+        // （实测读数：`unknown command: \nexport`，五格环境变量判据全废）。
+        //
+        // $? 五格（ADR-348）：①成功=0 ②失败≠0 ③分段不残留 ④未知命令=1 ⑤拼接位也替换
+        // $NAME 六格（ADR-349）：⑥export 后能读回 ⑦未定义展开成空串（不是字面）
+        //   ⑧空值 ⑨超长名被拒(退出码≠0) ⑩超长值被拒 ⑪$? 与 $NAME 共存不打架
+        const A3_CMD_EXITCODE: &[u8] = b"ls; echo s1=$?; cat /NOPE; echo s2=$?; uname; echo s3=$?; nosuchcmd; echo s4=$?; echo a$?b; export FOO=bar; echo e1=[$FOO]; echo e2=[$NOPE]; export EMPTY=; echo e3=[$EMPTY]; export THIS_NAME_IS_FAR_TOO_LONG_FOR_THE_TABLE=1; echo e4=$?; export K=0123456789012345678901234567890123456789012345678901234567890123456789; echo e5=$?; export A=1; cat /NOPE; echo e6=$?; echo e7=[$A]; unset A; echo u1=[$A]; unset NOPE; echo u2=$?; export 1BAD=x; echo u3=$?; export NOEQ; echo u4=$?; export M=B=C; echo u5=[$M]";
         #[cfg(feature = "s5-stress")]
         const A3_CMD_S5: &[u8] = b"run /STRESS.ELF\0";
         #[cfg(not(feature = "s5-stress"))]
@@ -2190,7 +2201,10 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         // 会让 shell 去 FAT 根上找，打出 file: empty —— 那读数看起来像“initrd 没挂上”，
         // 实际是“shell 本来就看不见 initrd”。这里只证 shell 活着、身份来自内核。
         const A3_CMD_INITRD: &[u8] = b"uname; arch";
-        let cmd: &[u8] = if cfg!(feature = "s2-initrd") { A3_CMD_INITRD }
+        #[cfg_attr(not(feature = "exitcode-probe"), allow(dead_code))]
+        let _ = A3_CMD_EXITCODE;
+        let cmd: &[u8] = if cfg!(feature = "exitcode-probe") { A3_CMD_EXITCODE }
+        else if cfg!(feature = "s2-initrd") { A3_CMD_INITRD }
         else if cfg!(feature = "s2-path") { A3_CMD_PATH }
         else if s5_volume { A3_CMD_S5 }
         else if cfg!(feature = "a3-ls-deep") { A3_CMD_DEEP } else { A3_CMD };

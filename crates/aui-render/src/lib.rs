@@ -1,0 +1,463 @@
+//! AuroraUI 渲染（AUI 线 B 第二片）：预乘 RGBA8888、内存目标与绘制命令执行。
+//!
+//! ## 这个 crate 刻意**不**做什么
+//!
+//! 不做字体、不做抗锯齿、不做 PNG、不做窗口后端（winit 之类）。`aui-core` 只**声明**
+//! [`aui_core::PixelTarget`]，这里给出它的**一个**实现 [`MemoryTarget`]，并把
+//! [`aui_core::DrawCmd`] 跑一遍（[`execute`]）。
+//!
+//! ## 颜色一律预乘
+//!
+//! `aui-core` 的 `DrawCmd::FillRect { rgba }` 注释写着"预乘后的颜色"，所以本 crate 内外
+//! 只有一种约定：
+//!
+//! - 交给 [`execute`] 的 `rgba` **必须**是预乘的（用 [`Rgba8888::premultiplied_u32`] 得到）；
+//! - [`blend_over`] 的两个参数也**必须**是预乘的。
+//!
+//! 预乘之后 src-over 退化成一次乘法加一次加法：
+//!
+//! ```text
+//! out = src + dst * (255 - src.a) / 255      （逐通道，含 alpha 通道）
+//! ```
+//!
+//! 未预乘的写法要做 `(src*sa + dst*(255-sa)*da/255) / out_a`，那才会引入浮点（或定点
+//! 除法的中间溢出）。**本文件没有任何浮点**。
+//!
+//! ## 越界一律静默裁剪，不 panic
+//!
+//! [`MemoryTarget::fill_span`] 的每个像素都经 `get_mut` 落地，**绝不直接索引**：
+//! 越界的 `y`、越界的 `x1`、以及"缓冲区根本放不下声明的几何"，都只是**少画几个像素**。
+//! 这与 UI 的常规做法一致（一个算错的矩形不应该把整帧打崩），代价是**画错不会报错**——
+//! 所以边界行为由文件末尾的单元测试钉住，而不是靠调用方自觉。
+//!
+//! **`get_mut` 是承重的，不是摆设**：构造期只把 `stride` 抬到 `>= width`，
+//! **不**把高度裁到缓冲区大小 —— 裁高度会让 `size()` 撒谎（调用方按 `size()` 排的版
+//! 与实际能画的对不上），也会让 `get_mut` 变成一行永远走不到的防御代码。
+//! 现在"缓冲区比 `width * height` 小"只由 `fill_span` 的 `get_mut` 兜，
+//! 把它换成直接索引就会 panic（变异证红见 `short_buffer_is_dropped_per_pixel`）。
+//!
+//! ## 本片不实现的
+//!
+//! `DrawCmd::Blit`：位图要先有"源图从哪来"（句柄/像素所有权）这件事，**留给下一片**。
+//! 现在它只被计数（[`ExecStats::blits_skipped`]）并跳过，一个像素都不动。
+
+#![cfg_attr(not(test), no_std)]
+
+use aui_core::{DrawCmd, Px, PixelTarget};
+
+/// 一次 `blend_over` 里 `dst * k / 255` 的定点实现。
+///
+/// `+127` 是四舍五入（`k == 255` 时 `(255*255+127)/255 == 255`，不会溢出 u8）：
+/// 少了这个 127，`128/255` 这类值会系统性偏小，多张半透明叠起来就发暗。
+#[inline]
+const fn mul_255(v: u8, k: u8) -> u8 {
+    (((v as u32) * (k as u32) + 127) / 255) as u8
+}
+
+/// 颜色，**预乘** RGBA8888。
+///
+/// 内存序是 `0xRRGGBBAA`（红在最高字节）。这是本 crate 自己的约定，
+/// 与帧缓冲的物理像素格式（BGRA/RGBX 由固件决定）无关 —— 上屏那一步才需要转换，
+/// 本片不做上屏。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Rgba8888 {
+    /// 红。
+    pub r: u8,
+    /// 绿。
+    pub g: u8,
+    /// 蓝。
+    pub b: u8,
+    /// alpha（255 = 不透明）。
+    pub a: u8,
+}
+
+impl Rgba8888 {
+    /// 全透明。
+    pub const TRANSPARENT: Rgba8888 = Rgba8888 { r: 0, g: 0, b: 0, a: 0 };
+
+    /// 从四个通道构造（**未预乘**的原始值；要预乘请接着调 [`Self::premultiply`]）。
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Rgba8888 {
+        Rgba8888 { r, g, b, a }
+    }
+
+    /// 从 `0xRRGGBBAA` 拆包。
+    pub const fn from_u32(v: u32) -> Rgba8888 {
+        Rgba8888 {
+            r: ((v >> 24) & 0xff) as u8,
+            g: ((v >> 16) & 0xff) as u8,
+            b: ((v >> 8) & 0xff) as u8,
+            a: (v & 0xff) as u8,
+        }
+    }
+
+    /// 打包成 `0xRRGGBBAA`。
+    pub const fn to_u32(self) -> u32 {
+        ((self.r as u32) << 24) | ((self.g as u32) << 16) | ((self.b as u32) << 8) | (self.a as u32)
+    }
+
+    /// 预乘：`c *= a / 255`（逐通道，alpha 不变）。`a == 255` 原样返回，`a == 0` 全零。
+    pub const fn premultiply(self) -> Rgba8888 {
+        if self.a == 255 {
+            return self;
+        }
+        if self.a == 0 {
+            return Rgba8888::TRANSPARENT;
+        }
+        Rgba8888 {
+            r: mul_255(self.r, self.a),
+            g: mul_255(self.g, self.a),
+            b: mul_255(self.b, self.a),
+            a: self.a,
+        }
+    }
+
+    /// 预乘并打包成 `aui-core` 的 `DrawCmd::FillRect { rgba }` 需要的 `u32`。
+    pub const fn premultiplied_u32(self) -> u32 {
+        self.premultiply().to_u32()
+    }
+}
+
+/// src-over 混合。**两个参数都必须是预乘的**（见模块头注释）。
+///
+/// 逐通道：`out = src + dst * (255 - src.a) / 255`，alpha 通道同样按这个式子算
+/// （预乘表示下 alpha 也是"覆盖率"，不能单独处理）。
+///
+/// `src.a == 255` 时 `255 - src.a == 0`，结果**精确等于** `src`（不透明覆盖）；
+/// `src.a == 0` 时结果精确等于 `dst`。
+pub const fn blend_over(dst: Rgba8888, src: Rgba8888) -> Rgba8888 {
+    let inv = 255 - src.a;
+    // 上界：src.c <= src.a，mul_255(dst.c, inv) <= inv ⇒ 和 <= src.a + inv = 255，
+    // 所以这里不会溢出；saturating 只是把"预乘不变量被破坏"时的行为钉成可预期的。
+    Rgba8888 {
+        r: src.r.saturating_add(mul_255(dst.r, inv)),
+        g: src.g.saturating_add(mul_255(dst.g, inv)),
+        b: src.b.saturating_add(mul_255(dst.b, inv)),
+        a: src.a.saturating_add(mul_255(dst.a, inv)),
+    }
+}
+
+/// 一块内存里的绘制目标：`&mut [u32]` + 宽高 + 步长（步长单位是**像素**，不是字节）。
+///
+/// 构造时**不**改写你给的几何（只有 `stride` 会被抬到 `>= width`），
+/// 越界由每个像素的 `get_mut` 兜住，所以任何输入都不会 panic（见 [`Self::new`]）。
+pub struct MemoryTarget<'a> {
+    buf: &'a mut [u32],
+    width: u16,
+    height: u16,
+    /// 每行起始像素的下标差；恒 `>= width`。
+    stride: usize,
+}
+
+impl<'a> MemoryTarget<'a> {
+    /// 在 `buf` 上建目标。`stride` 是每行**像素**数（不是字节数）。
+    ///
+    /// **只有一处静默修正**：`stride < width` 时按 `width` 抬上去。否则相邻行会互相覆盖，
+    /// 而那种"画出来是对的、改一行就串色"的 bug 极难查。
+    ///
+    /// **不校验 `buf` 是否放得下 `width * height`**，理由有三条：
+    ///
+    /// 1. [`aui_core::PixelTarget::size`] 的契约是"目标尺寸"，把它报成缓冲区放得下的尺寸
+    ///    等于让调用方按一个它没申请的几何排版 —— 那比越界更难查；
+    /// 2. 越界写入已经由 `fill_span` 的 `get_mut` 逐像素挡住（静默少画），不需要第二层；
+    /// 3. 缓冲短了是**调用方的错**，不是要在这里猜一个"应该多大"。
+    ///
+    /// 所以 `size()` 报的永远是**你给的** `(width, height)`，画到哪里停由 `get_mut` 决定。
+    pub fn new(buf: &'a mut [u32], width: u16, height: u16, stride: usize) -> MemoryTarget<'a> {
+        let stride = if stride < width as usize { width as usize } else { stride };
+        MemoryTarget { buf, width, height, stride }
+    }
+
+    /// 读一个像素；越界返回 `None`（不 panic）。
+    pub fn pixel(&self, x: u16, y: u16) -> Option<u32> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let row = (y as usize).checked_mul(self.stride)?;
+        let idx = row.checked_add(x as usize)?;
+        self.buf.get(idx).copied()
+    }
+}
+
+impl PixelTarget for MemoryTarget<'_> {
+    fn size(&self) -> (Px, Px) {
+        (Px(self.width), Px(self.height))
+    }
+
+    /// 填一条扫描线 `[x0, x1)`。
+    ///
+    /// **裁剪语义**（本 crate 的全部"越界"都走这一条路）：
+    /// - `y >= height` ⇒ 整条丢掉；
+    /// - `x0`/`x1` 夹到 `[0, width]`，夹完 `x0 >= x1` ⇒ 整条丢掉。
+    ///
+    /// 写入一律 `get_mut`：即使 `stride` 把行尾顶出缓冲区，也只是提前结束这一行，
+    /// **不会**写到下一行去，也不会 panic。**声明的 `height` 同样约束写入**——
+    /// 缓冲区里有余量不代表那一行归你（它可能是另一块 surface 的地盘）。
+    fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
+        if y >= self.height {
+            return;
+        }
+        let w = self.width;
+        let x0 = if x0 > w { w } else { x0 };
+        let x1 = if x1 > w { w } else { x1 };
+        if x0 >= x1 {
+            return;
+        }
+        let row = match (y as usize).checked_mul(self.stride) {
+            Some(r) => r,
+            None => return,
+        };
+        let mut x = x0 as usize;
+        while x < x1 as usize {
+            let idx = match row.checked_add(x) {
+                Some(i) => i,
+                None => return,
+            };
+            match self.buf.get_mut(idx) {
+                Some(p) => *p = rgba,
+                None => return,
+            }
+            x += 1;
+        }
+    }
+}
+
+/// [`execute`] 的计数结果。**不是**错误码：越界被裁剪、`Blit` 被跳过，都只在这里体现。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ExecStats {
+    /// 真正走了一遍的 `FillRect` 条数（裁剪掉的也算"走了一遍"）。
+    pub rects: u32,
+    /// 被跳过的 `Blit` 条数（本片不实现，见模块头注释）。
+    pub blits_skipped: u32,
+}
+
+/// 把一串绘制命令按**顺序**跑一遍（后画的盖住先画的）。
+///
+/// `FillRect` 逐行调 [`aui_core::PixelTarget::fill_span`]；`Blit` 只计数并跳过。
+/// 顺序语义就是 `cmds` 的切片顺序 —— 没有 z 序、没有重排。
+pub fn execute<T: PixelTarget>(target: &mut T, cmds: &[DrawCmd]) -> ExecStats {
+    let mut stats = ExecStats::default();
+    for cmd in cmds {
+        match *cmd {
+            DrawCmd::FillRect { rect, rgba } => {
+                let x0 = rect.origin.x;
+                // Px::add 是饱和的：右/下边越界在 u16 上就已经夹住，不会回绕成 0 宽。
+                let x1 = x0.add(rect.w);
+                let y_end = rect.origin.y.add(rect.h);
+                let mut y = rect.origin.y.0;
+                while y < y_end.0 {
+                    target.fill_span(y, x0.0, x1.0, rgba);
+                    y += 1;
+                }
+                stats.rects = stats.rects.saturating_add(1);
+            }
+            DrawCmd::Blit { .. } => {
+                // 本片不实现：Blit 需要"源图从哪来"（句柄/像素所有权），留给下一片。
+                stats.blits_skipped = stats.blits_skipped.saturating_add(1);
+            }
+        }
+    }
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aui_core::{Point, Rect};
+
+    const SENTINEL: u32 = 0xdead_beef;
+
+    fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect { origin: Point { x: Px(x), y: Px(y) }, w: Px(w), h: Px(h) }
+    }
+
+    /// 判据 1：不透明覆盖 ⇒ 结果**精确等于** src（与 dst 是什么无关）。
+    ///
+    /// 负样本：把 `blend_over` 里的 `inv = 255 - src.a` 改成 `inv = src.a`
+    /// （或干脆 `inv = 255`）⇒ dst 混进来，本测试变红。
+    #[test]
+    fn opaque_src_replaces_dst_exactly() {
+        let src = Rgba8888::new(0x12, 0x34, 0x56, 0xff).premultiply();
+        for dst in [
+            Rgba8888::TRANSPARENT,
+            Rgba8888::new(0xaa, 0xbb, 0xcc, 0xff),
+            Rgba8888::new(0x01, 0x02, 0x03, 0x7f).premultiply(),
+        ] {
+            assert_eq!(blend_over(dst, src), src, "不透明 src 必须原样盖上去");
+        }
+    }
+
+    /// 判据 2：50% 红盖不透明蓝，结果可手算。
+    ///
+    /// 算式（全部整数，`mul_255(v,k) = (v*k+127)/255`）：
+    ///
+    /// ```text
+    /// src = premultiply(255,0,0,128):
+    ///   r = (255*128+127)/255 = 32767/255 = 128
+    ///   g = (0*128+127)/255   = 127/255   = 0
+    ///   b = 0, a = 128
+    /// dst = (0,0,255,255)
+    /// inv = 255-128 = 127
+    ///   r = 128 + (0*127+127)/255   = 128 + 0   = 128
+    ///   g = 0   + 0                 = 0
+    ///   b = 0   + (255*127+127)/255 = 32512/255 = 127
+    ///   a = 128 + (255*127+127)/255 = 128 + 127 = 255
+    /// ```
+    ///
+    /// 负样本：把 `mul_255` 的 `/255` 改成 `/256` ⇒ b 变 126、a 变 254，本测试变红。
+    #[test]
+    fn half_red_over_blue_is_hand_computable() {
+        let src = Rgba8888::new(255, 0, 0, 128).premultiply();
+        assert_eq!(src, Rgba8888::new(128, 0, 0, 128), "预乘本身要对");
+        let dst = Rgba8888::new(0, 0, 255, 255);
+        assert_eq!(blend_over(dst, src), Rgba8888::new(128, 0, 127, 255));
+    }
+
+    /// 判据 3：`fill_span` 越界不 panic、不写坏相邻行。
+    ///
+    /// 四个分支，各配一个负样本（四条都已实测变红，见交付报告）：
+    /// - 去掉 `x1` 夹取 ⇒ (a) 越界写到下一行；
+    /// - 去掉 `y >= height` 提前返回 ⇒ (d) 写到"缓冲里有、几何外"的那一行；
+    /// - 去掉 `new` 里 `stride` 抬到 `>= width` ⇒ (c) 第 1 行盖掉第 0 行；
+    /// - 把 `get_mut` 换成直接索引 ⇒ `short_buffer_is_dropped_per_pixel` 当场 panic。
+    #[test]
+    fn fill_span_clips_instead_of_panicking() {
+        // (a) 4x2、stride == width：x1 超过宽度，只许画到行尾。
+        let mut buf = [0u32; 8];
+        {
+            let mut t = MemoryTarget::new(&mut buf, 4, 2, 4);
+            t.fill_span(0, 2, 9, 0x1111_1111);
+            t.fill_span(5, 0, 4, 0x2222_2222); // y >= height：整条丢
+        }
+        assert_eq!(buf, [0, 0, 0x1111_1111, 0x1111_1111, 0, 0, 0, 0]);
+
+        // (b) width 2、stride 4：行尾有 2 个像素的空隙，越界写入不许踩到下一行。
+        let mut buf2 = [0u32; 8];
+        {
+            let mut t = MemoryTarget::new(&mut buf2, 2, 2, 4);
+            t.fill_span(1, 0, 9, 0x3333_3333);
+        }
+        assert_eq!(buf2, [0, 0, 0, 0, 0x3333_3333, 0x3333_3333, 0, 0],
+                   "只写本行前两个像素，空隙与第 0 行都不许动");
+
+        // (d) 声明 4x1、缓冲却有 2 行的余量：第 1 行**在切片里**，但**在声明几何外**。
+        //     它可能是别人（另一块 surface、帧缓冲的另一段）的地盘，绝不许写。
+        //     这条也是 `y >= height` 早退的负样本：去掉早退，`get_mut` 会照写不误。
+        let mut buf4 = [0u32; 8];
+        {
+            let mut t = MemoryTarget::new(&mut buf4, 4, 1, 4);
+            t.fill_span(1, 0, 4, 0x6666_6666);
+        }
+        assert_eq!(buf4, [0u32; 8], "声明 4x1 就只能画 1 行，缓冲余量不是许可");
+
+        // (c) stride(2) < width(4)：必须被抬到 4，否则第 1 行从下标 2 起写，
+        //     把第 0 行的后两个像素盖掉 —— 那种串色在真机上表现为"改一行、上面一行跟着变"。
+        let mut buf3 = [0u32; 8];
+        {
+            let mut t = MemoryTarget::new(&mut buf3, 4, 2, 2);
+            t.fill_span(1, 0, 4, 0x4444_4444);
+        }
+        assert_eq!(buf3, [0, 0, 0, 0, 0x4444_4444, 0x4444_4444, 0x4444_4444, 0x4444_4444],
+                   "第 1 行必须从下标 4 起，不许盖第 0 行");
+    }
+
+    /// 判据 3b：缓冲区短于 `width * height` 时，`get_mut` 是最后一道边界 ——
+    /// 只画放得下的那部分，不 panic、不越界写、也**不**改 `size()`。
+    ///
+    /// 负样本：把 `fill_span` 里的 `self.buf.get_mut(idx)` 换成 `self.buf[idx]`
+    /// ⇒ 第 2 行写到 idx 8（缓冲只有 8 个）当场 panic，本测试变红（已实测）。
+    #[test]
+    fn short_buffer_is_dropped_per_pixel() {
+        // 声称 4x100，实际只有 2 行：size() 必须照实报 4x100（不替调用方改几何）。
+        let mut buf = [0u32; 8];
+        {
+            let mut t = MemoryTarget::new(&mut buf, 4, 100, 4);
+            assert_eq!(t.size(), (Px(4), Px(100)), "size() 报调用方给的几何");
+            assert_eq!(t.pixel(0, 1), Some(0));
+            assert_eq!(t.pixel(0, 2), None, "越界的 y 返回 None，不是猜一个值");
+            // 画满声称的 100 行：只有前两行落地，其余被 get_mut 挡掉。
+            let stats = execute(&mut t, &[DrawCmd::FillRect { rect: rect(0, 0, 4, 100), rgba: 0x5555_5555 }]);
+            assert_eq!(stats.rects, 1);
+        }
+        assert_eq!(buf, [0x5555_5555; 8], "恰好填满真实的两行，一个像素都没越界");
+    }
+
+    /// 判据 4：一条 `FillRect` ⇒ 区域里全是该色，区域外一个像素都没动。
+    ///
+    /// 负样本：把 `x1` 从 `x0.add(w)` 改成 `x0.add(w).add(Px(1))`（右边界多算一列）
+    /// ⇒ 右侧一列被染色，本测试变红。
+    #[test]
+    fn one_fill_rect_paints_exactly_its_rect() {
+        const RED: u32 = 0xff00_00ff; // 预乘的不透明红 (255,0,0,255)
+        let mut buf = [SENTINEL; 8 * 4];
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 4, 8);
+            let stats = execute(&mut t, &[DrawCmd::FillRect { rect: rect(2, 1, 3, 2), rgba: RED }]);
+            assert_eq!(stats.rects, 1);
+            assert_eq!(stats.blits_skipped, 0);
+        }
+        for y in 0..4u16 {
+            for x in 0..8u16 {
+                let got = buf[(y as usize) * 8 + x as usize];
+                let inside = (2..5).contains(&x) && (1..3).contains(&y);
+                let want = if inside { RED } else { SENTINEL };
+                assert_eq!(got, want, "像素 ({x},{y}) 不对");
+            }
+        }
+    }
+
+    /// 判据 5：两条重叠 `FillRect` ⇒ 后一条盖住前一条（顺序语义，不重排）。
+    ///
+    /// 负样本：把 `execute` 改成倒序遍历（`cmds.iter().rev()`）⇒ (3,3) 变回 A，本测试变红。
+    #[test]
+    fn later_fill_rect_covers_earlier_one() {
+        const A: u32 = 0x1122_33ff;
+        const B: u32 = 0x4455_66ff;
+        let mut buf = [SENTINEL; 8 * 8];
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            execute(&mut t, &[
+                DrawCmd::FillRect { rect: rect(0, 0, 4, 4), rgba: A },
+                DrawCmd::FillRect { rect: rect(2, 2, 4, 4), rgba: B },
+            ]);
+        }
+        let at = |x: usize, y: usize| buf[y * 8 + x];
+        assert_eq!(at(0, 0), A, "只被 A 盖住的地方还是 A");
+        assert_eq!(at(3, 3), B, "重叠处必须是后画的 B");
+        assert_eq!(at(5, 5), B, "只被 B 盖住的地方是 B");
+        assert_eq!(at(0, 7), SENTINEL, "两个矩形都没到的地方不动");
+    }
+
+    /// 判据 6：`Blit` 不改任何像素，并返回"跳过数 1"。
+    ///
+    /// 负样本：把 `DrawCmd::Blit` 臂改成 `stats.rects += 1`（假装处理了）
+    /// ⇒ `blits_skipped` 是 0，本测试变红。
+    #[test]
+    fn blit_is_skipped_and_counted() {
+        let mut buf = [SENTINEL; 4 * 4];
+        {
+            let mut t = MemoryTarget::new(&mut buf, 4, 4, 4);
+            let stats = execute(&mut t, &[DrawCmd::Blit { dst: rect(0, 0, 4, 4), image: 7 }]);
+            assert_eq!(stats.blits_skipped, 1, "跳过数必须是 1");
+            assert_eq!(stats.rects, 0, "Blit 不是 FillRect，不许记成画过");
+        }
+        assert_eq!(buf, [SENTINEL; 16], "Blit 一个像素都不许动");
+    }
+
+    /// 判据 7：矩形整体在目标外（起点越界）⇒ 不 panic、不写任何像素。
+    ///
+    /// 负样本：去掉 `fill_span` 里的 `if y >= self.height` 之后仍靠 `get_mut` 兜住，
+    /// 所以这条测的是 `execute` 的越界路径不 panic、不乱写。
+    #[test]
+    fn fill_rect_fully_outside_writes_nothing() {
+        let mut buf = [SENTINEL; 4 * 4];
+        {
+            let mut t = MemoryTarget::new(&mut buf, 4, 4, 4);
+            let stats = execute(&mut t, &[
+                DrawCmd::FillRect { rect: rect(10, 10, 4, 4), rgba: 0xffff_ffff },
+                DrawCmd::FillRect { rect: rect(0, 99, 4, 4), rgba: 0xffff_ffff },
+            ]);
+            assert_eq!(stats.rects, 2, "越界的矩形也算走过一遍");
+        }
+        assert_eq!(buf, [SENTINEL; 16]);
+    }
+}

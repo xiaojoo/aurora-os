@@ -208,87 +208,196 @@ fn distribute(avail: Px, weights: &[u32]) -> [Px; MAX_CHILDREN] {
     out
 }
 
-/// 两遍约束布局：`Row`。
-///
-/// - 第一遍：按 `flex` 权重分**可用宽度**（`avail.w - padding.horizontal()`）；
-/// - 第二遍：逐个放，交叉轴按 `cross`（默认 `Start`）。
-///
-/// 不参与 flex 的孩子（`flex == 0`）拿 `min` 当宽度。
-pub fn layout_row(avail: Rect, pad: Padding, children: &[Child], cross: Cross) -> Result<Placement, LayoutError> {
-    if children.len() > MAX_CHILDREN {
-        return Err(LayoutError::TooManyChildren);
+/// 主轴方向上的长度（`Horizontal` 取 `w`，`Vertical` 取 `h`）。
+const fn axis_main(r: Rect, axis: Axis) -> Px {
+    match axis {
+        Axis::Horizontal => r.w,
+        Axis::Vertical => r.h,
     }
-    // 权重为 0 但显式声明了 flex 的，按"没声明"处理前先把 0 权重检查做掉：
-    // 这里 `flex: 0` 是合法语义（不参与 flex），所以只在不参与 flex 且没给 min 时才是 0 宽。
-    let avail_w = avail.w.sub(pad.horizontal());
-    let weights: [u32; MAX_CHILDREN] = core::array::from_fn(|i| children.get(i).map(|c| c.flex).unwrap_or(0));
+}
+
+/// 交叉轴方向上的长度。
+const fn axis_cross(r: Rect, axis: Axis) -> Px {
+    match axis {
+        Axis::Horizontal => r.h,
+        Axis::Vertical => r.w,
+    }
+}
+
+/// 主轴方向上的内边距之和。
+const fn axis_pad_main(pad: Padding, axis: Axis) -> Px {
+    match axis {
+        Axis::Horizontal => pad.horizontal(),
+        Axis::Vertical => pad.vertical(),
+    }
+}
+
+/// 交叉轴方向上的内边距之和。
+const fn axis_pad_cross(pad: Padding, axis: Axis) -> Px {
+    match axis {
+        Axis::Horizontal => pad.vertical(),
+        Axis::Vertical => pad.horizontal(),
+    }
+}
+
+/// 主轴份额。**Row 与 Column 共用这一份**，不许各写一套。
+///
+/// 语义（`layout_row` 的历史行为，已由单元测试钉住）：
+/// - 没有 flex 孩子：全部取 `min`，剩余空间留白（**不拉伸**，与 Slint 默认一致）；
+/// - 有 flex 孩子：非 flex 先占 `min`，剩余按权重分；整数除法的余数补最后一项。
+fn main_shares(inner_main: Px, children: &[Child]) -> [Px; MAX_CHILDREN] {
     let n_flex = children.iter().filter(|c| c.flex > 0).count();
-    let shares = if n_flex == 0 {
-        // 没有 flex 孩子：全部按 min 取，剩余空间留白（**不拉伸** —— 与 Slint 的默认一致）。
-        let mut w = [Px::ZERO; MAX_CHILDREN];
+    if n_flex == 0 {
+        let mut out = [Px::ZERO; MAX_CHILDREN];
         let mut i = 0usize;
         while i < children.len() {
-            if let (Some(slot), Some(c)) = (w.get_mut(i), children.get(i)) {
+            if let (Some(slot), Some(c)) = (out.get_mut(i), children.get(i)) {
                 *slot = c.min;
             }
             i += 1;
         }
-        w
-    } else {
-        // 有 flex 孩子时，flex 权重只在 flex 孩子之间分；非 flex 孩子先占 min。
-        let mut fixed = Px::ZERO;
-        let mut i = 0usize;
-        while i < children.len() {
-            if let Some(c) = children.get(i) {
-                if c.flex == 0 {
-                    fixed = fixed.add(c.min);
-                }
+        return out;
+    }
+    let mut fixed = Px::ZERO;
+    let mut i = 0usize;
+    while i < children.len() {
+        if let Some(c) = children.get(i) {
+            if c.flex == 0 {
+                fixed = fixed.add(c.min);
             }
-            i += 1;
         }
-        let flex_space = avail_w.sub(fixed);
-        let flex_weights: [u32; MAX_CHILDREN] = core::array::from_fn(|i| {
-            children.get(i).map(|c| if c.flex > 0 { c.flex } else { 0 }).unwrap_or(0)
-        });
-        let flex_shares = distribute(flex_space, &flex_weights[..children.len().min(MAX_CHILDREN)]);
-        let mut w = [Px::ZERO; MAX_CHILDREN];
-        let mut i = 0usize;
-        while i < children.len() {
-            if let (Some(slot), Some(c)) = (w.get_mut(i), children.get(i)) {
-                *slot = if c.flex > 0 { flex_shares.get(i).copied().unwrap_or(Px::ZERO) } else { c.min };
-            }
-            i += 1;
+        i += 1;
+    }
+    let flex_space = inner_main.sub(fixed);
+    let flex_weights: [u32; MAX_CHILDREN] = core::array::from_fn(|i| {
+        children.get(i).map(|c| if c.flex > 0 { c.flex } else { 0 }).unwrap_or(0)
+    });
+    let flex_shares = distribute(flex_space, &flex_weights[..children.len().min(MAX_CHILDREN)]);
+    let mut out = [Px::ZERO; MAX_CHILDREN];
+    let mut i = 0usize;
+    while i < children.len() {
+        if let (Some(slot), Some(c)) = (out.get_mut(i), children.get(i)) {
+            *slot = if c.flex > 0 { flex_shares.get(i).copied().unwrap_or(Px::ZERO) } else { c.min };
         }
-        w
-    };
-    let _ = weights;
+        i += 1;
+    }
+    out
+}
+
+/// `Row` / `Column` 的**唯一实现**：同一份代码，只有主轴/交叉轴的取法不同。
+///
+/// `axis` 决定哪个方向吃 flex、哪个方向被拉满；除此之外两种布局逐条同义
+/// （镜像，不是第二套语义）。分成两份复制粘贴迟早会漂。
+fn layout_linear(
+    avail: Rect,
+    pad: Padding,
+    children: &[Child],
+    cross: Cross,
+    axis: Axis,
+) -> Result<Placement, LayoutError> {
+    if children.len() > MAX_CHILDREN {
+        return Err(LayoutError::TooManyChildren);
+    }
+    let inner_main = axis_main(avail, axis).sub(axis_pad_main(pad, axis));
+    let inner_cross = axis_cross(avail, axis).sub(axis_pad_cross(pad, axis));
+    let shares = main_shares(inner_main, children);
 
     let mut p = Placement::empty();
-    let mut x = pad.left;
-    let inner_h = avail.h.sub(pad.vertical());
+    let mut main = match axis {
+        Axis::Horizontal => pad.left,
+        Axis::Vertical => pad.top,
+    };
     let mut i = 0usize;
     while i < children.len() {
         let c = match children.get(i) {
             Some(v) => *v,
             None => break,
         };
-        let w = shares.get(i).copied().unwrap_or(Px::ZERO);
+        let m = shares.get(i).copied().unwrap_or(Px::ZERO);
+        // 交叉轴：默认 Start（AUI §7.4 第一条）。
+        // Center/End 需要孩子的**显式交叉轴尺寸**才能算偏移，而 `Child` 目前没有这个字段，
+        // 所以三种取值现在等价于 Start —— 这是已知缺口，不是"已支持居中"。
+        // 将来给 `Child` 加交叉轴尺寸时，这里是唯一要改的地方。
         let cs = c.cross.unwrap_or(cross);
-        let y = match cs {
+        let off = match cs {
             Cross::Start => Px::ZERO,
-            Cross::Center => Px::ZERO, // 见下：Center/End 只在有显式高度时才有意义，当前一律 start 等价
+            Cross::Center => Px::ZERO,
             Cross::End => Px::ZERO,
         };
-        let r = Rect {
-            origin: Point { x: x.add(avail.origin.x), y: avail.origin.y.add(pad.top).add(y) },
-            w,
-            h: inner_h,
+        let (x, y) = match axis {
+            Axis::Horizontal => (
+                avail.origin.x.add(main),
+                avail.origin.y.add(pad.top).add(off),
+            ),
+            Axis::Vertical => (
+                avail.origin.x.add(pad.left).add(off),
+                avail.origin.y.add(main),
+            ),
         };
+        let (w, h) = match axis {
+            Axis::Horizontal => (m, inner_cross),
+            Axis::Vertical => (inner_cross, m),
+        };
+        if let Some(slot) = p.rects.get_mut(i) {
+            *slot = Rect { origin: Point { x, y }, w, h };
+            p.len = i + 1;
+        }
+        main = main.add(m);
+        i += 1;
+    }
+    Ok(p)
+}
+
+/// 两遍约束布局：`Row`。
+///
+/// - 第一遍：按 `flex` 权重分**可用宽度**（`avail.w - padding.horizontal()`）；
+/// - 第二遍：逐个放，交叉轴按 `cross`（默认 `Start`）。
+///
+/// 不参与 flex 的孩子（`flex == 0`）拿 `min` 当宽度。
+/// `Column` 是它的镜像，见 [`layout_column`]。
+pub fn layout_row(avail: Rect, pad: Padding, children: &[Child], cross: Cross) -> Result<Placement, LayoutError> {
+    layout_linear(avail, pad, children, cross, Axis::Horizontal)
+}
+
+/// 两遍约束布局：`Column` —— [`layout_row`] 的**逐条镜像**。
+///
+/// - 主轴换成纵向：按 `flex` 权重分**可用高度**（`avail.h - padding.vertical()`）；
+/// - 交叉轴换成横向：`x` 由 `cross` 决定，默认 `Start` ⇒ `x == avail.origin.x + pad.left`，
+///   **不居中**（AUI §7.4 第一条的镜像）；
+/// - 不参与 flex 的孩子拿 `min` 当高度；余数补最后一项（与 Row 同一份 `main_shares`）。
+///
+/// 与 [`layout_row`] 共用 `layout_linear`，不存在第二套语义。
+pub fn layout_column(avail: Rect, pad: Padding, children: &[Child], cross: Cross) -> Result<Placement, LayoutError> {
+    layout_linear(avail, pad, children, cross, Axis::Vertical)
+}
+
+/// 绝对定位容器：`Stack`。
+///
+/// AUI 文档 §7.4 把 `Stack` 定义成"显式 x/y/w/h"的绝对定位容器。**但 `Child` 目前没有位置
+/// 字段**，所以本函数当前只能实现"层叠"：每个孩子都占满内边距内的整个区域，矩形完全相同。
+///
+/// 这里**不**加一个没人用的 `position` 字段来凑功能（AGENTS.md 硬约束 2：不创建没有真实
+/// 调用者的空结构）；真正的绝对定位要等 `Child` 长出位置字段，那要另开一片。
+/// 也因此这里**没有**"手动 x/y"可拒绝：`LayoutError::ManualPositionInLayout` 在 `Child`
+/// 有位置字段之前始终不可达。
+///
+/// `flex` / `min` / `cross` 在 `Stack` 里**不参与计算**（没有主轴可言）。
+pub fn layout_stack(avail: Rect, pad: Padding, children: &[Child]) -> Result<Placement, LayoutError> {
+    if children.len() > MAX_CHILDREN {
+        return Err(LayoutError::TooManyChildren);
+    }
+    let r = Rect {
+        origin: Point { x: avail.origin.x.add(pad.left), y: avail.origin.y.add(pad.top) },
+        w: avail.w.sub(pad.horizontal()),
+        h: avail.h.sub(pad.vertical()),
+    };
+    let mut p = Placement::empty();
+    let mut i = 0usize;
+    while i < children.len() {
         if let Some(slot) = p.rects.get_mut(i) {
             *slot = r;
             p.len = i + 1;
         }
-        x = x.add(w);
         i += 1;
     }
     Ok(p)
@@ -327,6 +436,163 @@ mod tests {
 
     fn rect(w: u16, h: u16) -> Rect {
         Rect { origin: Point::default(), w: Px(w), h: Px(h) }
+    }
+
+    // ---- Column：与 Row 逐条镜像 ----
+
+    #[test]
+    fn column_equal_weights_split_evenly() {
+        let kids = [Child { flex: 1, ..Default::default() }, Child { flex: 1, ..Default::default() }];
+        let p = layout_column(rect(20, 100), Padding::default(), &kids, Cross::Start).unwrap();
+        let a = p.get(0).unwrap();
+        let b = p.get(1).unwrap();
+        assert_eq!(a.h, Px(50), "1:1 必须等高");
+        assert_eq!(b.h, Px(50));
+        assert_eq!(a.h.add(b.h), Px(100), "两份之和必须等于可用高度");
+        // 主轴纵向：第二项紧贴第一项。
+        assert_eq!(b.origin.y, Px(50));
+    }
+
+    #[test]
+    fn column_remainder_goes_to_last_item() {
+        let kids = [Child { flex: 1, ..Default::default() },
+                    Child { flex: 1, ..Default::default() },
+                    Child { flex: 1, ..Default::default() }];
+        let p = layout_column(rect(10, 10), Padding::default(), &kids, Cross::Start).unwrap();
+        let a = p.get(0).unwrap().h;
+        let b = p.get(1).unwrap().h;
+        let c = p.get(2).unwrap().h;
+        assert_eq!(a.add(b).add(c), Px(10), "10 px 分三份也必须一 px 不差");
+        assert_eq!(a, Px(3));
+        assert_eq!(b, Px(3));
+        assert_eq!(c, Px(4), "余数补最后一项（与 Row 同口径）");
+    }
+
+    #[test]
+    fn column_cross_axis_defaults_to_start() {
+        // AUI §7.4 第一条的镜像：Column 的交叉轴是横向，默认贴左，不是居中。
+        let pad = Padding::all(Px(8));
+        let kids = [Child { flex: 1, ..Default::default() }];
+        let p = layout_column(rect(100, 40), pad, &kids, Cross::Start).unwrap();
+        let r = p.get(0).unwrap();
+        assert_eq!(r.origin.x, Px(8), "x == pad.left，不是 (100-84)/2");
+        assert_eq!(r.origin.y, Px(8), "主轴从 pad.top 开始");
+        assert_eq!(r.w, Px(84), "100 - 8 - 8");
+        assert_eq!(r.h, Px(24), "40 - 8 - 8");
+    }
+
+    #[test]
+    fn column_is_the_transpose_of_row() {
+        // 镜像判据：把可用矩形转置，Column 的结果必须等于 Row 结果的转置。
+        let kids = [Child { flex: 1, ..Default::default() },
+                    Child { flex: 2, ..Default::default() },
+                    Child { flex: 0, min: Px(10), ..Default::default() }];
+        let row = layout_row(rect(100, 40), Padding::default(), &kids, Cross::Start).unwrap();
+        let col = layout_column(rect(40, 100), Padding::default(), &kids, Cross::Start).unwrap();
+        let mut i = 0usize;
+        while i < kids.len() {
+            let a = row.get(i).unwrap();
+            let b = col.get(i).unwrap();
+            assert_eq!(a.w, b.h, "Row 的主轴宽度 == Column 的主轴高度");
+            assert_eq!(a.h, b.w, "Row 的交叉轴高度 == Column 的交叉轴宽度");
+            assert_eq!(a.origin.x, b.origin.y);
+            assert_eq!(a.origin.y, b.origin.x);
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn column_padding_does_not_double_count() {
+        let pad = Padding::all(Px(12));
+        let kids = [Child { flex: 1, ..Default::default() }];
+        let p = layout_column(rect(100, 40), pad, &kids, Cross::Start).unwrap();
+        let r = p.get(0).unwrap();
+        assert_eq!(r.h, Px(16), "40 - 12 - 12，只减一次");
+        assert_eq!(r.w, Px(76), "100 - 12 - 12");
+        assert_eq!(r.origin.y, Px(12));
+    }
+
+    #[test]
+    fn column_non_flex_takes_min_height() {
+        let kids = [Child { flex: 0, min: Px(80), ..Default::default() },
+                    Child { flex: 1, min: Px::ZERO, ..Default::default() }];
+        let p = layout_column(rect(10, 100), Padding::default(), &kids, Cross::Start).unwrap();
+        assert_eq!(p.get(0).unwrap().h, Px(80), "非 flex 孩子拿 min");
+        assert_eq!(p.get(1).unwrap().h, Px(20), "flex 孩子拿剩下的");
+    }
+
+    #[test]
+    fn column_zero_flex_with_no_min_is_zero_height() {
+        let kids = [Child { flex: 0, min: Px::ZERO, ..Default::default() }];
+        let p = layout_column(rect(10, 100), Padding::default(), &kids, Cross::Start).unwrap();
+        assert_eq!(p.get(0).unwrap().h, Px::ZERO, "不 flex 也没 min ⇒ 0 高，不拉伸");
+    }
+
+    #[test]
+    fn column_too_many_children_is_rejected() {
+        let kids = [Child::default(); MAX_CHILDREN + 1];
+        assert_eq!(
+            layout_column(rect(10, 10), Padding::default(), &kids, Cross::Start),
+            Err(LayoutError::TooManyChildren)
+        );
+    }
+
+    // ---- Stack：层叠（当前语义） ----
+
+    #[test]
+    fn stack_children_overlap_fully() {
+        let kids = [Child::default(), Child { flex: 3, min: Px(5), cross: Some(Cross::End) }];
+        let p = layout_stack(rect(100, 40), Padding::default(), &kids).unwrap();
+        let a = p.get(0).unwrap();
+        let b = p.get(1).unwrap();
+        assert_eq!(a, b, "层叠：两个孩子矩形必须完全相同");
+        assert_eq!(a.w, Px(100));
+        assert_eq!(a.h, Px(40));
+        assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn stack_respects_padding_and_origin() {
+        let avail = Rect { origin: Point { x: Px(10), y: Px(20) }, w: Px(100), h: Px(40) };
+        let pad = Padding { left: Px(2), top: Px(3), right: Px(5), bottom: Px(7) };
+        let kids = [Child::default(), Child::default()];
+        let p = layout_stack(avail, pad, &kids).unwrap();
+        let mut i = 0usize;
+        while i < kids.len() {
+            let r = p.get(i).unwrap();
+            assert_eq!(r.origin.x, Px(12), "avail.x + pad.left");
+            assert_eq!(r.origin.y, Px(23), "avail.y + pad.top");
+            assert_eq!(r.w, Px(93), "100 - 2 - 5");
+            assert_eq!(r.h, Px(30), "40 - 3 - 7");
+            // 都在内边距内。
+            assert!(r.origin.x >= avail.origin.x.add(pad.left));
+            assert!(r.origin.y >= avail.origin.y.add(pad.top));
+            assert!(r.origin.x.add(r.w) <= avail.origin.x.add(avail.w).sub(pad.right));
+            assert!(r.origin.y.add(r.h) <= avail.origin.y.add(avail.h).sub(pad.bottom));
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn stack_ignores_flex_min_and_cross() {
+        // Stack 没有主轴，flex/min/cross 不参与计算 —— 这是显式语义，不是遗漏。
+        let plain = [Child::default(), Child::default()];
+        let decorated = [Child { flex: 9, min: Px(77), cross: Some(Cross::Center) }, Child::default()];
+        let a = layout_stack(rect(50, 50), Padding::all(Px(5)), &plain).unwrap();
+        let b = layout_stack(rect(50, 50), Padding::all(Px(5)), &decorated).unwrap();
+        assert_eq!(a, b, "flex/min/cross 在 Stack 里不改变结果");
+    }
+
+    #[test]
+    fn stack_empty_and_too_many() {
+        let p = layout_stack(rect(10, 10), Padding::default(), &[]).unwrap();
+        assert!(p.is_empty());
+        assert_eq!(p.len(), 0);
+        let kids = [Child::default(); MAX_CHILDREN + 1];
+        assert_eq!(
+            layout_stack(rect(10, 10), Padding::default(), &kids),
+            Err(LayoutError::TooManyChildren)
+        );
     }
 
     #[test]

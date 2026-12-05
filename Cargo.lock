@@ -7,6 +7,13 @@ name = "aui-core"
 version = "0.1.0"
 
 [[package]]
+name = "aui-render"
+version = "0.1.0"
+dependencies = [
+ "aui-core",
+]
+
+[[package]]
 name = "aurora-capture"
 version = "0.0.0"
 

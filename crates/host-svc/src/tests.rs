@@ -215,6 +215,118 @@ fn empty_backoff_table_yields_none_not_panic() {
     assert_eq!(on_exit(&u, &mut b, 0, Exit::Failed, 1), Action::None);
 }
 
+// ---------------------------------------------------------------- 启动计划（ADR-347 未决 2）
+
+/// 造一个单元：名字 `name`、依赖 `needs`。走 `parse_unit`，让夹具与真实来路一致。
+fn plan_unit(name: &str, needs: &[&str]) -> Unit {
+    let mut s = std::format!("name={name}\nexec=/{name}\n");
+    if !needs.is_empty() {
+        s.push_str("needs=");
+        s.push_str(&needs.join(","));
+        s.push('\n');
+    }
+    match parse_unit(s.as_bytes()) {
+        Ok(u) => u,
+        Err(e) => panic!("夹具自己坏了：{name} => {e:?}"),
+    }
+}
+
+/// 计划里第 `i` 个单元的名字（按调用方自己的切片取）。
+fn plan_name(units: &[Unit], p: &Plan, i: usize) -> std::string::String {
+    let j = p.at(i).unwrap_or_else(|| panic!("计划第 {i} 项越界"));
+    let u = units.get(j).unwrap_or_else(|| panic!("计划第 {i} 项下标 {j} 越界"));
+    std::string::String::from_utf8_lossy(u.name()).into_owned()
+}
+
+#[test]
+fn plan_orders_dependencies_first() {
+    // 判据：A(needs=B), B(needs=C), C(无) ⇒ C,B,A。
+    // 负样本：把 `Plan::of` 改成"原样抄输入序"（不调 dependency_order），会得到 A,B,C —— 红。
+    let units = [plan_unit("A", &["B"]), plan_unit("B", &["C"]), plan_unit("C", &[])];
+    let p = Plan::of(&units).unwrap_or_else(|e| panic!("期望 Ok，实得 {e:?}"));
+    assert_eq!(p.len(), 3);
+    assert_eq!(plan_name(&units, &p, 0), "C");
+    assert_eq!(plan_name(&units, &p, 1), "B");
+    assert_eq!(plan_name(&units, &p, 2), "A");
+    assert_eq!(p.at(3), None, "越界必须是 None，不是 panic");
+}
+
+#[test]
+fn plan_rejects_unknown_need() {
+    // 判据：未知依赖是错误，不是"忽略这一条接着排"。
+    let units = [plan_unit("A", &["ghost"])];
+    match Plan::of(&units) {
+        Err(OrderError::UnknownNeed { unit, need }) => {
+            assert_eq!(unit, 0);
+            assert_eq!(need_slot(&need), b"ghost");
+        }
+        other => panic!("期望 UnknownNeed，实得 {other:?}"),
+    }
+}
+
+#[test]
+fn plan_rejects_cycle() {
+    // 判据：A->B->A ⇒ CycleDetected。负样本见 host-svc-unit 的 order_cycle_is_error。
+    let units = [plan_unit("A", &["B"]), plan_unit("B", &["A"])];
+    assert_eq!(Plan::of(&units).err(), Some(OrderError::CycleDetected { unit: 0 }));
+}
+
+#[test]
+fn plan_rejects_duplicate_name() {
+    let units = [plan_unit("A", &[]), plan_unit("A", &[])];
+    assert_eq!(Plan::of(&units).err(), Some(OrderError::DuplicateName { a: 0, b: 1 }));
+}
+
+#[test]
+fn plan_empty_input_is_empty_plan() {
+    let p = Plan::of(&[]).unwrap_or_else(|e| panic!("空输入不该报错，实得 {e:?}"));
+    assert!(p.is_empty());
+    assert_eq!(p.len(), 0);
+    assert_eq!(p.order(), &[] as &[usize]);
+    assert_eq!(p.next_after(&[false; NEEDS_MAX_MAX]), None);
+}
+
+#[test]
+fn plan_next_after_walks_the_plan_in_order() {
+    // 判据：**可消费**——监督者每轮问"下一个该启谁"，拿到的是计划里的下一个，不是输入序的下一个。
+    // 负样本：把 `next_after` 改成按**输入切片**顺序找第一个没起的（`units` 而不是 `self.order`），
+    // 第一轮会返回 0（A）而不是 2（C）—— 红。
+    let units = [plan_unit("A", &["B"]), plan_unit("B", &["C"]), plan_unit("C", &[])];
+    let p = Plan::of(&units).unwrap_or_else(|e| panic!("期望 Ok，实得 {e:?}"));
+    let mut started = [false; NEEDS_MAX_MAX];
+    assert_eq!(p.next_after(&started), Some(2), "先起 C");
+    started[2] = true;
+    assert_eq!(p.next_after(&started), Some(1), "C 起了才轮到 B");
+    started[1] = true;
+    assert_eq!(p.next_after(&started), Some(0), "B 起了才轮到 A");
+    started[0] = true;
+    assert_eq!(p.next_after(&started), None, "全起了就没有下一个");
+}
+
+#[test]
+fn plan_next_after_never_returns_a_unit_whose_needs_are_unstarted() {
+    // 这条把"依赖没起就不许起依赖方"钉在**计划本身**上（而不是靠 `next_after` 再查一遍）。
+    // 做法：对每一个单元，假设只有它自己没起、其余全起，问 `next_after` 会给谁——
+    // 若它真有未起的依赖，就**不该**轮到它（应轮到那个依赖，或干脆没有）。
+    // 负样本：把 `Plan::of` 换成"原样抄输入序"（不排序），A 会在第一轮被选中——红。
+    let units = [plan_unit("A", &["B"]), plan_unit("B", &["C"]), plan_unit("C", &[])];
+    let p = Plan::of(&units).unwrap_or_else(|e| panic!("期望 Ok，实得 {e:?}"));
+    // 只起 C，则下一个必须是 B（A 的依赖 B 还没起）。
+    let mut started = [false; NEEDS_MAX_MAX];
+    started[2] = true;
+    assert_eq!(p.next_after(&started), Some(1), "A 的依赖 B 未起 ⇒ 不许轮到 A");
+}
+
+#[test]
+fn plan_position_of_finds_by_name() {
+    let units = [plan_unit("A", &["B"]), plan_unit("B", &[])];
+    let p = Plan::of(&units).unwrap_or_else(|e| panic!("期望 Ok，实得 {e:?}"));
+    assert_eq!(p.position_of(&units, b"B"), Some(0));
+    assert_eq!(p.position_of(&units, b"A"), Some(1));
+    assert_eq!(p.position_of(&units, b"nope"), None);
+    assert_eq!(p.position_of(&units, b""), None, "空名不许匹配任何东西");
+}
+
 /// 重启风暴证人：以极短间隔连续退出，必须在 `max+1` 次内熔断，且熔断后**持续**熔断（不会自己恢复）。
 #[test]
 fn restart_storm_trips_and_stays_tripped() {

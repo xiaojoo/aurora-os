@@ -1,0 +1,14 @@
+[package]
+name = "aui-render"
+version = "0.1.0"
+edition = "2021"
+description = "AuroraUI render: premultiplied RGBA8888, software memory target, draw-command execution."
+# 不写 license 字段：ADR-009b（发布许可证）未定，docs/architecture/crates.toml 的
+# license.pending.aui-render 就是这条"登记过的留空"。
+publish = false
+
+[dependencies]
+aui-core = { path = "../aui-core" }
+
+[lints]
+workspace = true

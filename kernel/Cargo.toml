@@ -168,6 +168,10 @@ a3-ls-deep = ["a3-shell"]
 # 本档自己认领盘、自己切口 3，只起一个会话。
 a3-shell = ["fs-open"]
 
+# ADR-348：`$?` 的行为探针。**必须显式叠加 a3-shell**（它复用那条 argv 通道），
+# 但换掉启动命令串，所以 a3-shell 那一行的既有判据一个字节都不动。
+exitcode-probe = ["a3-shell"]
+
 # S2（ADR-276）：PATH 搜索 + 独立 ELF + 完整 argv 的产品端到端验收。
 s2-path = ["a3-shell", "fs-rw"]
 

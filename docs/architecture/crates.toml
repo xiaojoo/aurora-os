@@ -35,6 +35,11 @@ crate.host-pvclock = "host-pvclock"
 # 它今天**没有内核调用者**——这是"线 B 骨架"本身，不是空壳：布局语义已用 11 条宿主测试钉住。
 crate.aui-core = "aui-core"
 
+# AUI 线 B 的第二片：渲染侧最小实现（预乘 RGBA8888 / 整数 src-over / 内存目标 / 命令执行）。
+# **唯一依赖 aui-core**；不做字体、抗锯齿、PNG、窗口后端。`DrawCmd::Blit` 本片只计数并跳过。
+# 它同样**没有内核调用者**——G6 的渲染侧骨架，边界语义用 8 条宿主测试钉住（含越界裁剪）。
+crate.aui-render = "aui-render"
+
 # M4-2：第一个用户程序的**产物**包。它不是库、没有 api/impl 之分，
 # 登记它是为了让 §2.5 R10 的双向比对覆盖到"仓库里存在的包都必须有说明"这条。
 crate.aurora-user-hello = "aurora-user-hello"
@@ -118,6 +123,7 @@ license.pending.host-svc = "ADR-009b 未定；随内核一起确定发布许可�
 license.pending.host-svc-unit = "ADR-009b 未定；ADR-347 从 host-svc 拆出的解析层，随内核一起确定发布许可证"
 license.pending.host-aurorafs = "ADR-009b 未定；S6 AuroraFS 格式层，随内核一起确定发布许可证"
 license.pending.host-pvclock = "ADR-009b 未定；S7 pvclock 纯函数层，随内核一起确定发布许可证"
+license.pending.aui-render = "ADR-009b 未定；AUI 线 B 第二片（aui-render 渲染侧），随内核一起确定发布许可证"
 license.pending.aurora-user-hello = "同上：它是内核的产物夹具，许可证随内核一起定"
 license.pending.aurora-user-probe = "同上：第二个用户产物夹具（W3 P5a），许可证随内核一起定"
 license.pending.aurora-user-shell = "同上：第三个用户产物（S5c 串口 shell），许可证随内核一起定"

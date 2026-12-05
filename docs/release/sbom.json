@@ -2,7 +2,7 @@
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
   "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 22,
+  "workspace_packages": 23,
   "external_packages": 16,
   "packages": [
     {
@@ -11,6 +11,13 @@
       "license": "MIT OR Apache-2.0",
       "source": "workspace",
       "description": "AuroraUI core: length types, geometry, layout and draw commands. No backend, no render."
+    },
+    {
+      "name": "aui-render",
+      "version": "0.1.0",
+      "license": "",
+      "source": "workspace",
+      "description": "AuroraUI render: premultiplied RGBA8888, software memory target, draw-command execution."
     },
     {
       "name": "aurora-capture",
@@ -298,14 +305,14 @@
       "license_file": "licenses/Argon2-20171227-LICENSE"
     }
   ],
-  "kernel_elf_sha256": "ce7b8114f6232bd3a479b5115e03d7cec6f78d431db8fd5682c9892f07db7bd7",
-  "image_sha256": "1e48429b8bfaeee7ada286b45bfd2813358668813f187ffd21d87e9f7ade40e0",
+  "kernel_elf_sha256": "127ad2ee704a084c8d5fe8c0e374007bc226ec3407bd5a4ee3d41d8ed76bf45c",
+  "image_sha256": "356a7901b8e4f7625b8118a074b954230437e25a87f25948757c3dc064ffcff4",
   "image_file_digests": {
     "/EFI/": "e3b0c44298fc1c14",
     "/EFI/BOOT/": "e3b0c44298fc1c14",
     "/EFI/BOOT/BOOTX64.EFI": "333f7a69379b1f47",
     "/boot/": "e3b0c44298fc1c14",
-    "/boot/aurora.bin": "ce7b8114f6232bd3",
+    "/boot/aurora.bin": "127ad2ee704a084c",
     "/limine.conf": "ceb9d14a0d1eea51"
   }
 }
