@@ -33,7 +33,7 @@ fn t_fb_pattern() -> bool {
     use crate::display::frame::{Frame, FrameError};
 
     // 用例自足（AGENTS.md）：`.ktests` 顺序由链接器决定，不假设别人已经 init 过。
-    let f = match Frame::init() {
+    let mut f = match Frame::init() {
         Ok(f) => f,
         Err(FrameError::NotProvided) => {
             crate::log_fatal!("fb: 判据不成立 没有帧缓冲（启动信息没给）");
@@ -44,6 +44,26 @@ fn t_fb_pattern() -> bool {
             return false;
         }
     };
+    // **`fbcon-live` 档：整条用例都在离屏 back buffer 里做**（2026-12-05，用户第四次反馈）。
+    //
+    // 前面试过「画完擦黑」，实测仍然可见 **1 帧（60fps 下约 16ms）**：
+    // 图案画进显存之后、擦掉之前，中间还夹着两次串口 `log_info`（每行几十字节，
+    // 115200 波特下各要几毫秒），显示器就吃到了那一帧。用户的原话是「闪烁了两下」。
+    //
+    // 正确做法是**根本不让它进显存**：开双缓冲后在 BACK 里画、在 BACK 里验，
+    // **不调 `present()`** ⇒ 显存一个字节都没被这条用例碰过。
+    //
+    // 判据强度不降：`put`/`get` 在双缓冲下都走 BACK，读回仍是「我们写进去的那幅画」；
+    // 「真的显示出来了」由取样变体（`framebuffer`/`fbcon-mirror`）的
+    // 宿主机 `check_fb_pattern` 从 QMP screendump 对账 —— 那才是它该在的地方。
+    #[cfg(feature = "fbcon-live")]
+    let offscreen = f.enable_double_buffer();
+    #[cfg(not(feature = "fbcon-live"))]
+    let offscreen = false;
+    if !offscreen {
+        crate::log_info!("fb: 离屏=没有（几何超 back buffer 或非 fbcon-live 档）⇒ 直写显存");
+    }
+
     if let Err(e) = f.draw_test_pattern() {
         crate::log_fatal!("fb: 判据不成立 draw_test_pattern 失败 {:?}", e);
         return false;
@@ -80,24 +100,25 @@ fn t_fb_pattern() -> bool {
     // **只在这一档擦**：`framebuffer` / `fbcon-mirror` 是**取样变体**（ADR-088），
     // 图案本身就是宿主机 `check_fb_pattern` 从 QMP screendump 里对账的被测物 ——
     // 在那里擦掉会把第二台仪器的证人一起擦掉（那不是修，是毁证据）。
-    #[cfg(feature = "fbcon-live")]
-    {
-        let mut clear_bad = 0usize;
-        if let Err(e) = f.fill(0x00_00_00) {
-            crate::log_fatal!("fb: 判据不成立 画完擦黑失败 {:?}", e);
-            return false;
+    // **擦回纯黑并再判一次**：不擦干净和没擦是两回事，这一步自己也要有判据。
+    //
+    // 离屏路径下这一擦是可选的（显存本来就没被碰过），但保留它能覆盖两件事：
+    //   ① 几何超容量退回直写时，仍要擦掉；
+    //   ② 后续 `present()` 第一次会把这些脏行搬上屏 —— 那里必须是黑的，不能是图案。
+    let mut clear_bad = 0usize;
+    if let Err(e) = f.fill(0x00_00_00) {
+        crate::log_fatal!("fb: 判据不成立 画完擦黑失败 {:?}", e);
+        return false;
+    }
+    for (name, x, y, _) in samples.iter() {
+        if f.get(*x, *y).ok() != Some(f.packed(0x00_00_00)) {
+            clear_bad += 1;
+            crate::log_warn!("fb: 擦黑后 {} ({},{}) 不是黑", name, x, y);
         }
-        // 擦完再判一次：不擦干净和没擦是两回事，这一步自己也要有判据。
-        for (name, x, y, _) in samples.iter() {
-            if f.get(*x, *y).ok() != Some(f.packed(0x00_00_00)) {
-                clear_bad += 1;
-                crate::log_warn!("fb: 擦黑后 {} ({},{}) 不是黑", name, x, y);
-            }
-        }
-        crate::log_info!("fb: 擦黑 采样={} 不黑={}", samples.len(), clear_bad);
-        if clear_bad != 0 {
-            return false;
-        }
+    }
+    crate::log_info!("fb: 擦黑 采样={} 不黑={} 离屏={}", samples.len(), clear_bad, offscreen);
+    if clear_bad != 0 {
+        return false;
     }
     all_ok
 }
