@@ -36,7 +36,7 @@
 | WP-2 内存扩展 | `kernel/src/memory/mm.rs`(`MAX_PHYS_COVER`、大页、只读文件 mmap) | 与 GUI 的表面对象**部分重叠**(都在 mm 的映射路径上) |
 | WP-3 网络接线 | `kernel/src/network/socket.rs`、`tcp_conn.rs` | **独占** |
 | WP-4 远程管理面 | 新 crate `crates/host-ssh`(或 TLS 方案)、`user/` 新服务 | 与 GUI 竞争 **`user/runtime`** 与**用户态堆** |
-| WP-5 文件系统可写 | `kernel/src/filesystem/aurorafs*`、`user.rs` 分派臂 | 与 GUI 竞争 **`user.rs`** |
+| WP-5 文件系统可写 | `kernel/src/filesystem/aurorafs*`、`user.rs` 分派臂 | 与 GUI 竞争 **`user.rs`**。**注**：①②③④ 已交付（ADR-338，`ktests 183/183`），剩 ⑤⑥⑦ 是补口，不是从零开始 |
 | WP-6 运行库 + AI PoC | `user/runtime`、musl/C++ 工具链 | 与 GUI 竞争 **`user/runtime` + 用户态堆** |
 | WP-7 服务运维 | `crates/host-svc`、`user/runtime/src/supervise.rs`、新日志服务 | 与 GUI 竞争 **`user/runtime`** |
 
@@ -117,7 +117,7 @@
      收口判据:check 全绿 + cargo build --target x86_64-unknown-none 通过 + ktests 不掉数
 
 阶段 C(两条线真正并行,各占各的文件):
-  ├─ 服务器:WP-5 文件系统写 → WP-2 内存 → WP-3 网络
+  ├─ 服务器:WP-5 剩余补口（⑤⑥⑦）→ WP-2 内存 → WP-3 网络
   ├─ GUI   :G0.5 表面 → G0.6 句柄 → G0.7 事件 → G1 显示提交
   └─ Shell:继续 P1/P2(仍然只动 user/shell)
 ~~~
@@ -138,7 +138,7 @@
 |---|---|
 | 三线同时改 `user.rs` 各加号 | 号值撞车、分派臂互相覆盖、`check-syscall-abi-arms` 一次红三处 |
 | 服务器 WP-6 与 GUI 各写一个用户态分配器 | `global_allocator` 只能有一个,直接编译失败 |
-| GUI 的 G0.5~G0.7 与服务器 WP-5 同时改 `filesystem/` 与 `user.rs` | WP-5 要动 23 号门控,GUI 要加新号;两者都在 `syscall_abi` 那张大匹配里 |
+| GUI 的 G0.5~G0.7 与服务器 WP-5 同时改 `filesystem/` 与 `user.rs` | WP-5 要动 `fs_open` 的探测→提交路径与 `filesystem/`,GUI 要加新号;两者都会碰 `user.rs` 的分派匹配与 `syscall_abi` |
 
 ---
 
