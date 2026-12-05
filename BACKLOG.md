@@ -27754,3 +27754,74 @@ PASS，按环境形状记“不归因”，判据不动。
 
   **读数**：check 32/32；60fps 录制 897 帧命中 0 帧；串口两条都 `未碰显存=true`。
   **教训**：修一类问题时，先把这一类点全部列出来，再动手。
+
+## 608. 三份专项文档核对 + 三线并行裁决（2026-12-05）【只改文档；未跑内核代码】
+
+- 任务：使用者给出三份 AUI 文档路径与两份桌面 docx（《Aurora OS 服务器版完整化开发文档》《Shell 企业级现代化专项方案》），
+  要求"结合项目分析内容、看是否正确、修改后提交"，并问"服务器 / GUI / Shell 三条线能否同时开工"。
+- **本片只改文档**：内核、`user/`、`crates/` 一行代码没动；没跑 `build`、`ktests`、`test`；
+  `check` 的结果见本节末尾"读数"。
+- 新增/更新的文件：
+  - `docs/design/服务器版完整化开发文档-整理稿.md`（由桌面 docx 转 Markdown，559 行）
+  - `docs/design/Shell企业级现代化专项方案-整理稿.md`（同前，348 行）
+  - `docs/design/AUI方案-图形栈与界面框架详细文档-整理稿.md`（改 8 处数字/行号 + 追加《附:事实核对与修订记录》）
+  - `docs/design/AUI方案-待裁决清单.md`（更新第 7 条的可行性验证状态 + 追加《复核补记》）
+  - `docs/adr/ADR-345提案稿-引入LVGL评估.md`（追加 §7 核对补记）
+  - `docs/design/三线并行-服务器-Shell-GUI-计划.md`（新，212 行）
+
+### 608a 核对出来的硬错误（每条都有文件/行号）
+
+| # | 文档 | 原说法 | 实测 |
+|---|---|---|---|
+| 1 | 服务器 | "ADR-313~337 含 FPU 裁决" | `docs/adr/` grep `XSAVE|XRSTOR|OSXSAVE` **零命中**；FPU **没有任何 ADR**，却要动 `trap.rs`+`sched/mod.rs`+`unsafe` 白名单 |
+| 2 | 服务器 | ADR 编号到 337 | 最大 **345**（ADR-345 是**提案稿**）；带号 ADR 共 **320** 份 |
+| 3 | 服务器 | 门禁 27 道 | **32 道**（`docs/baseline-snapshot.json` `checks.count`） |
+| 4 | 服务器 | 宿主测试合计约 336 | 受门禁 6 crate 合计 **512**；`host-ui` **不是** workspace member |
+| 5 | 服务器 | unsafe 约 513 处 | 普查 **804** 处（`docs/security/unsafe-census.md` 首行） |
+| 6 | 服务器 | `[service]`/`needs`/`caps` 服务单元 | `host-svc::parse_unit` 只认 5 个键，**未知键与段头直接 Err**（`crates/host-svc/src/lib.rs`） |
+| 7 | 服务器 | "host-svc 已提供能力/依赖/资源预算纯函数层" | **没有** `budget`/`needs`/`caps`；`MAX_SVCS=4` 且**不在**容量门禁扫描范围 |
+| 8 | 服务器 | `FAST_AREAS` 在 `cpu.rs` | 在 `arch/x86_64/trap.rs`；`preempt_point` 在 `sched/mod.rs:2913` |
+| 9 | 服务器 | WP-5 "23 号在 `aurorafs-rw` 不可用、无 write 判据" | **ADR-338 已关闭**：门控是 `any(fs-rw, aurorafs-rw)`（`user.rs:4261/5428`），`ktests 183/183` |
+| 10 | 服务器 | "AGENTS.md 与 ADR-176 已确认 posix_spawn" | ADR-176 全文**无** `posix_spawn`；见 **ADR-268** |
+| 11 | 服务器 | 网络"接了 NewReno 就行" | BACKLOG 已更正"**接了也是装饰**"：缺每连接重传队列/发送窗口/多段连续发送 |
+| 12 | Shell | 内置命令含 `wc` | `registry.rs` **没有** `cmd_wc`；`route`/`neigh` 是 `ip` 子命令 |
+| 13 | Shell | 重定向"尚在推进中" | **已接线**（`run_one_redirected` → `redir::strip`） |
+| 14 | Shell | 补全示例 `&registry::CMD_LS` | `CMD_*` 是**私有 const**，这样写**编译不过** |
+| 15 | AUI | frame.rs 342 行 | **356** 行 / 16 个 `pub fn` |
+| 16 | AUI | .slint 13 788 行、壳层 12 个 1 611 行 + boot 6 个 633 行 | **13 693** 行；壳层 **18 个 2 238 行**；仓库**没有** `ui/boot/` |
+| 17 | AUI | handle.rs:1915 是 `transfer` | **:1920**（1915 是文档注释） |
+| 18 | AUI | 判定行在 aurora.py:12223 | **:12566**（12223 是 fat32 代码） |
+| 19 | AUI | font16x16.hex 覆盖 532 字 | **571** 条（`WIDE_CP` 亦为 571）；fbcon.rs:16 的 532 注释已过期 |
+
+### 608b 核对为正确的（防止"整篇都要打问号"的误读）
+
+fbcon.rs 5 086 行 / 55 `pub fn` / 零 `unsafe`、gpu.rs 269、mm.rs 4 116、host-ui main.rs 1 196、
+photos.rs 188、12 个逻辑模块 5 382、theme.slint 56、components 35/2 026、apps 17/4 671、
+settings 23/3 380、desktop.rs 32 测试、lunar.rs 12 测试、`freeze_band`@4747 且全文件只有一处
+`FROZEN.store`、56–59 全 `nosys()`、`nosys()`@5043、85 个 `SYS_*`、`user/` 零 `global_allocator`、
+`MAX_VMO_PAGES=16`/`MAX_VMOS=16`/`MAX_LAZY_PAGES=64`/`MAX_AS_MAP_PAGES=16`/`MAX_SVCS=4`、
+`MAX_STARTUP_TRANSFERS=13`、Slint `=1.19.0`。
+
+### 608c 三线并行的结论（详见 `docs/design/三线并行-服务器-Shell-GUI-计划.md`）
+
+- **Shell 可立即并行**：只动 `user/shell/**`，与内核/服务器/GUI **零文件重叠**。
+- **服务器与 GUI 不能立即并行**：两者都必须在 `kernel/src/sched/user.rs`（新号+分派臂）与
+  `user/runtime/**`（用户态堆）上动手 ⇒ 必须先做一个**共享地基片**（堆 + 号段一次预留 + 容量/白名单/接口表登记）。
+- **硬理由（不是资源）**：①`global_allocator` 全 crate 只能有一个，两线各写必然编译失败；
+  ②`check-capacity-baseline` 是双向对账，两条线各加一个 `MAX_*` 谁后合并谁重跑；
+  ③`check-syscall-abi-arms` 三条判据会同时咬号值撞车。
+
+### 608d 读数与未验证
+
+- `check`：**31 ok + 1 FAIL**。唯一红的是第 25 道 `check-doc-numbers`，它的实现是调用 `tools/gen_baseline_snapshot.py --check`，
+  而后者要跑 `cargo test -p <6 crate> -- --list`，本机**死在 `num-traits` 的 build script**（`autocfg` 找不到外部程序）。
+  **这是本机环境问题，不是文档改动引起的**：该门禁不读本片改过的任何文件（它只读 `docs/BASELINE.md` 与
+  `docs/baseline-snapshot.json`），且同一条命令 `cargo test -p host-tcp -- --list` 单独跑也失败。
+- `check` 明细：31 道 ok（含 `check-unsafe`、`check-crates`、`check-module-interfaces`）。
+  上一轮用系统 python（GBK）跑时还在 `check-interface-change` 因解码崩过一次，带 `PYTHONIOENCODING=utf-8` 后升到 31/32 ——
+  **"本机控制台是 GBK"** 这条纪律又验了一遍（AGENTS.md 明写）。
+- **未验证**：三份文档里所有"X 人月"都是估计；AUI 的 10 窗口 ≈ 78 MiB 未进 `capacity-baseline.toml`；
+  FPU 的 XSAVE 区大小与真 CPU 行为未验；真机 0/51。
+- **环境限制（实测）**：本机无 clang/gcc/cc/make（只有 CMake）；`cargo test -p host-tcp` 实测**失败**在
+  `num-traits` 的 build script（`autocfg` 找不到外部程序）⇒ 本轮**没有**重跑宿主测试，"512"取自登记值。
+- **仍开着的欠账**：ADR-345（LVGL）仍是提案；FPU 没有 ADR；`user.rs` 号段尚未预留。
