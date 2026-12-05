@@ -70,6 +70,35 @@ fn t_fb_pattern() -> bool {
     crate::log_info!("fb: 判据 采样={} 全对={}", samples.len(), all_ok);
     let (w, h, pitch) = f.geom();
     crate::log_info!("fb: 几何 宽={} 高={} 步长={} bpp={}", w, h, pitch, f.masks().len());
+
+    // **`fbcon-live` 档画完必须擦成纯黑**（2026-12-05，用户第三次截图）。
+    //
+    // 这条用例是「显示通路」的判据，它必须真的画一次图案才有效；
+    // 但它画在**显存**里，而 `fbcon-live` 的终端要等 init 起来才接管清屏 ——
+    // 中间那几秒用户看到的就是这三条色带。用户的原话是「改成纯黑铺满」。
+    //
+    // **只在这一档擦**：`framebuffer` / `fbcon-mirror` 是**取样变体**（ADR-088），
+    // 图案本身就是宿主机 `check_fb_pattern` 从 QMP screendump 里对账的被测物 ——
+    // 在那里擦掉会把第二台仪器的证人一起擦掉（那不是修，是毁证据）。
+    #[cfg(feature = "fbcon-live")]
+    {
+        let mut clear_bad = 0usize;
+        if let Err(e) = f.fill(0x00_00_00) {
+            crate::log_fatal!("fb: 判据不成立 画完擦黑失败 {:?}", e);
+            return false;
+        }
+        // 擦完再判一次：不擦干净和没擦是两回事，这一步自己也要有判据。
+        for (name, x, y, _) in samples.iter() {
+            if f.get(*x, *y).ok() != Some(f.packed(0x00_00_00)) {
+                clear_bad += 1;
+                crate::log_warn!("fb: 擦黑后 {} ({},{}) 不是黑", name, x, y);
+            }
+        }
+        crate::log_info!("fb: 擦黑 采样={} 不黑={}", samples.len(), clear_bad);
+        if clear_bad != 0 {
+            return false;
+        }
+    }
     all_ok
 }
 
