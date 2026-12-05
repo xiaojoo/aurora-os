@@ -39,7 +39,7 @@ note = "本文件不再以当前开发机为依据；改任何值先改对应 [[
 # 参与**双向**对账的根（ADR-350）。加入这里的根，它下面每个 `MAX_*: usize` 都必须登记。
 # 原来是写死 `kernel/src`；用户态与共享 crate 的容量因此**完全不受管**
 # （`MAX_SVCS=4` 改了没人咬、漂了没人知，AUI 方案 §4.3 的核对注点出过这一条）。
-scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src"]
+scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src", "crates/host-fw/src", "crates/host-tcp/src", "crates/host-aurorafs/src", "crates/host-ui/src"]
 
 # ---------------------------------------------------------------- Linux 权威常量
 # 这些是 Linux 的原始值，Aurora 不改它们，只作推导依据。
@@ -590,3 +590,84 @@ linux_source = "systemd 的依赖图无固定单元数（按 unit 文件实际�
 reason = "一次启动计划里最多能排多少个服务单元（dependency_order 的输入上限）。取 16 = MAX_SVCS(4) x 4 的余量：垂直切片今天最多 4 个服务，GUI 目标要拉起合成器+壳+登录+若干应用，16 是给那时留的接缝。**超了返回 OrderError::TooManyUnits，不截断**——截断会静默丢掉单元，那比拒绝更坏（ADR-347 未决 2 的另一半）。这是接缝尺，不是硬件依据。"
 is_tradeoff = true
 cost = "order/done 各一个 [usize; 16] + [bool; 16]，在 dependency_order 的栈帧里（约 200 B）"
+
+# ADR-350 未决 2 的逐 crate 收口（第 1 批：host-fw）。
+
+[[const]]
+kernel_const = "MAX_INSNS"
+value = 128
+section = "network"
+source_root = "crates/host-fw/src"
+linux_source = "include/uapi/linux/bpf_common.h: BPF_MAXINSNS = 4096（经典 BPF 单程序指令上限）"
+reason = "与内核侧 MAX_FW_INSNS=128 是**同一个值**（kernel/src/network/fw.rs:34 有编译期断言 assert!(MAX_FW_INSNS == host_fw::MAX_INSNS)，改一边不改另一边当场编译失败）。这里登记它是因为它住在 crates/host-fw，而内核那条登记只覆盖 kernel/src 里的那份。两条记录指向同一个决定，理由见 MAX_FW_INSNS 那条（栈预算 1 KiB 缓冲 + 每包 ≤128 步的执行上界）。**这是接缝尺，不是硬件依据。**"
+is_tradeoff = true
+cost = "与 MAX_FW_INSNS 同一份开销（Program = 128 × 8 B + 8 B ≈ 1 KiB），不重复计"
+
+[[const]]
+kernel_const = "MAX_BLOCKS"
+value = 4
+section = "network"
+source_root = "crates/host-tcp/src"
+linux_source = "RFC 2018 §3：SACK 选项最多容纳 4 个块（带时间戳选项时 3 个）；Linux net/ipv4/tcp_input.c 的 TCP_SACK_MAX_BLOCKS 亦为 4"
+reason = "SACK 块数上限。**这条是协议规定，不是我们选的容量**——RFC 2018 §3 的选项长度上限（40 字节）决定了最多 4 块。登记它是因为它住在 crates/host-tcp 且以 MAX_ 开头，进了 scan_roots 就要登记；但它的值**没有可调余地**，改大就等于发明一个不兼容的 TCP 选项。sack.rs 里另有 SB_SLOTS=16（内部块表槽位）不受此限。"
+is_tradeoff = false
+cost = "SackBlock x 4，在连接状态里"
+
+# ADR-350 未决 2 逐 crate 收口（第 3 批：host-aurorafs）。
+# 这四条里有三条是 TUF 规范/格式决定的，不是"我们选的"——但它们同样以 MAX_ 开头、
+# 同样会因为漂了而破坏盘上兼容性，所以照样登记并写清"没有可调余地"。
+
+[[const]]
+kernel_const = "MAX_OBJECT_BYTES"
+value = 4096
+section = "storage"
+source_root = "crates/host-aurorafs/src"
+linux_source = "无直接对应：AuroraFS 是自有格式。参照 ext4 的 4 KiB 块与 Linux 页大小（include/asm-generic/page.h: PAGE_SIZE 4 KiB）"
+reason = "单个数据对象的上限，与 data::DataHeader 的 payload 上限一致。取 4096 = 一个 4 KiB 块：超过就必须分片，那是另一个切片（ADR-289 的多扇区数据头今天只到这一档）。改大要同时改盘上格式与 DataHeader，属于破坏兼容的改动。"
+is_tradeoff = true
+cost = "无静态开销（只是写路径的循环上界）；内核侧对应的写缓冲是 MAX_WRITEBUF x 4 KiB"
+
+[[const]]
+kernel_const = "MAX_ROLE_KEYS"
+value = 2
+section = "storage"
+source_root = "crates/host-aurorafs/src"
+linux_source = "TUF 规范（theupdateframework/specification）：一个角色的 keys 列表长度不限，但轮换实践只需要「当前 + 下一把」"
+reason = "每个 TUF 角色最多几把 key。2 = 当前 + 下一把，够做一次平滑轮换（ADR-342 的授权链补齐按这个形状设计）。**这是轮换策略的选择，不是硬件限制**：多于 2 把会让盘上 TUF 区按比例膨胀（每把 key 都是完整公钥），而 198 扇区的区已经按 2 把算过。改这个数要重算 TUF 区布局。"
+is_tradeoff = true
+cost = "每角色 2 把 key x 公钥长度；盘上 TUF 区 198 扇区按此估算"
+
+[[const]]
+kernel_const = "MAX_REVOKED"
+value = 4
+section = "storage"
+source_root = "crates/host-aurorafs/src"
+linux_source = "TUF 规范：撤销列表无固定长度（由 snapshot 元数据表达）"
+reason = "盘上撤销表的槽数。取 4 是**接缝尺**：垂直切片里最多撤销过 1 把 key，4 给轮换留余量。**超了必须报错不截断**——静默丢掉一条撤销记录等于让已撤销的 key 重新生效，那是最坏的一类安全缺陷。"
+is_tradeoff = true
+cost = "4 x (key_id + 版本号)，在 TUF 区里"
+
+[[const]]
+kernel_const = "MAX_SEED_USAGE"
+value = 16
+section = "storage"
+source_root = "crates/host-aurorafs/src"
+linux_source = "无直接对应：这是 AuroraFS 的一次性签名（Lamport）防重放记录，Linux 无此概念"
+reason = "一次生成里最多记多少条 seed 使用记录（ADR-341 的 Lamport 一次性约束）。四层 TUF 角色 x 少量版本 = 16 条够用。**超了报 Shape 而不是静默丢**——漏记一条就等于允许同一把一次性 key 签两次，那会直接破坏 Lamport 的安全性。"
+is_tradeoff = true
+cost = "16 x (角色 + 版本 + 计数器)，在生成器的栈/静态缓冲里"
+
+# ADR-350 未决 2 逐 crate 收口（第 4 批：host-ui）。
+# host-ui **不是 workspace member**（ADR-277 的 Slint 依赖树会让 SBOM 假设失效），
+# 但它住在 crates/host-ui/src，扫描范围照样覆盖得到——这正是 scan_roots 按目录而不是按
+# workspace 成员定的理由：**容量该不该受管，看它是不是我们选的值，不看它是不是成员**。
+
+[[const]]
+kernel_const = "MAX_DIGITS"
+value = 14
+section = "ui"
+source_root = "crates/host-ui/src"
+linux_source = "无直接对应：这是桌面计算器应用的显示位数，Linux 内核不管 UI。参照 macOS 计算器约 12-16 位、Windows 计算器标准模式 16 位"
+reason = "计算器的最大显示位数。取 14 是因为 f64 的十进制有效精度约 15-17 位，超过之后显示的就是噪声（1/3 那种循环小数尤其明显）。**这是精度边界，不是表长**：改大不会更准，只会把浮点误差当结果显示出来。calc.rs 里超限时返回错误而不是截断。"
+is_tradeoff = true
+cost = "无静态开销（只是显示缓冲的长度与一个循环上界）"

@@ -28018,3 +28018,30 @@ settings 23/3 380、desktop.rs 32 测试、lunar.rs 12 测试、`freeze_band`@47
 - **未做**：`crates/host-tcp`/`host-fw`/`host-aurorafs` 里的 `MAX_*` 本轮**没有**加进 `scan_roots`
   （会一次性要求登记十来个值），建议下一轮按 crate 逐个加。非 `MAX_` 前缀的容量
   （`NEEDS_MAX_MAX`、`AS_PT_SLOTS`）仍不被双向扫描覆盖——**漏登记不会红**，这是已知缺口。
+
+## 612. ADR-350 未决 2 收口：把 4 个 crate 逐个纳入容量基线（2026-12-06）【门禁，五条变异证红】
+
+- 做法：**按 crate 逐个加、每加一个就跑一次门禁**（不是一次性把十来个值压上去）。
+  顺序：`host-fw`(1) → `host-tcp`(1) → `host-aurorafs`(4) → `host-ui`(1)。
+- 最终 `scan_roots` 8 个根：`kernel/src`、`user/runtime/src`、`crates/{aui-core,host-svc-unit,host-fw,
+  host-tcp,host-aurorafs,host-ui}/src`。
+- 新登记 6 条，**每条都写清了"这是协议规定 / 精度边界 / 接缝尺"中的哪一种**：
+  - `MAX_INSNS`=128：与内核 `MAX_FW_INSNS` 同一个值（内核 `fw.rs:34` 有编译期断言绑定）；
+  - `MAX_BLOCKS`=4：**RFC 2018 §3 协议规定**，没有可调余地，改大等于发明不兼容的 TCP 选项；
+  - `MAX_OBJECT_BYTES`=4096：一个 4 KiB 块，改大要同时改盘上格式与 DataHeader；
+  - `MAX_ROLE_KEYS`=2：TUF 轮换策略「当前 + 下一把」，多于 2 把按比例膨胀 TUF 区；
+  - `MAX_REVOKED`=4：接缝尺，**超了必须报错不截断**（丢一条撤销 = 已撤销 key 复活）；
+  - `MAX_SEED_USAGE`=16：Lamport 防重放，**漏记一条 = 允许一把 key 签两次**；
+  - `MAX_DIGITS`=14：**精度边界**（f64 有效位 15-17），不是表长，改大只会把浮点噪声当结果显示。
+- **`crates/host-ui` 不是 workspace member**（ADR-277 的 Slint 依赖树会让 SBOM 假设失效），
+  但它住在 `crates/host-ui/src`，扫描照样覆盖得到。这正是 `scan_roots` 按**目录**而不是按
+  workspace 成员定的理由：**容量该不该受管，看它是不是我们选的值，不看它是不是成员。**
+- **五条变异全部实测变红**：四个 crate 各改一个值（MAX_INSNS 128→256 / MAX_BLOCKS 4→8 /
+  MAX_REVOKED 4→8 / MAX_DIGITS 14→20）+ 去掉 `host-ui` 根但留着它的登记。
+  最后那条报的是"半覆盖比不覆盖更坏"，正是 ADR-350 决策 3 要防的形状。
+- **覆盖复核**（脚本扫全树）：`crates/` 下 5 个含 `MAX_*` 的 crate 全部 COVERED；
+  `user/` 下 4 个常量里 3 个已登记，`MAX_STARTUP_HANDLES` 因**内核侧有同名常量**
+  （`kernel/src/sched/user.rs:330`）已被既有登记覆盖——双向对账通过，不需要重复登记。
+- 读数：`check` **32/32**（`build/_check_cap2.txt`）。
+- **仍未做**：非 `MAX_` 前缀的容量（`NEEDS_MAX_MAX`、`AS_PT_SLOTS`）不在双向扫描里，
+  漏登记不会红——这是 ADR-350 未决 1，需要先定"哪些名字算容量"的判据。真机 0/51。
