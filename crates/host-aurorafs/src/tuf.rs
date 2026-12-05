@@ -780,8 +780,10 @@ pub const LAYER_PK_SECTORS: usize = LAMPORT_PK_BYTES / SECTOR_BYTES;
 pub const LAYER_SECTORS: usize = LAYER_HDR_SECTORS + LAYER_SIG_SECTORS + LAYER_PK_SECTORS;
 /// 四层链的扇区数（不含授权表与吊销表）。
 pub const CHAIN_SECTORS: usize = LAYER_SECTORS * 4;
-/// 整条链 + 授权表 + 吊销表的扇区数：196 + 2 = 198。
+/// 四层链 + 授权表 + 吊销表的扇区数：196 + 2 = 198（**不含**换根过渡区）。
 pub const TUF_REGION_SECTORS: usize = CHAIN_SECTORS + 2;
+/// 换根过渡区追加在 198 扇区之后，整块 TUF 区 = 198 + 49 = 247 扇区（ADR-343 决策 2）。
+pub const TUF_REGION_TOTAL_SECTORS: usize = TUF_REGION_WITH_TRANSITION_SECTORS;
 
 /// 把「层头 + 签名 + 公钥」写进一块 49 扇区的区域。
 ///
@@ -852,6 +854,7 @@ pub fn verify_layer_signature(
 /// 这个摘要，没有签名字节）；这个做**真实验签**。两者并存是刻意的 ——
 /// 结构校验的判据（角色顺序、版本单调、授权、吊销）在两条路径上**同一份代码**，
 /// 所以真实链不会因为"多验了签名"而少验一项结构。
+#[derive(Clone, Copy)]
 pub struct ChainBytes<'a> {
     pub root: &'a [u8],
     pub targets: &'a [u8],
@@ -859,6 +862,78 @@ pub struct ChainBytes<'a> {
     pub timestamp: &'a [u8],
     pub auth: &'a [u8],
     pub revoked: &'a [u8],
+}
+
+// ============================================================================
+// ADR-343 决策 2：换根过渡层（旧 root 签新 root）
+// ============================================================================
+//
+// 布局：TUF 区在 198 扇区（链 + 授权 + 吊销）之后再加 49 扇区，
+// 存一条「过渡层」（形状与 root 层完全相同：层头 + 签名 + 公钥）：
+//
+//   过渡层 = 新 root 的身份摘要（payload_digest = sha256(新 root 层头)）
+//          + 旧 root 私钥 对该消息的签名
+//          + 旧 root 公钥（16 KiB）
+//
+// 验证：
+//   1. sha256(过渡层公钥) == 内置旧锚点 => 旧钥是真的；
+//   2. 旧签名验过过渡层消息             => 旧 root 授权了新 root；
+//   3. 过渡层 payload == sha256(当前 root 层头)
+//      => 授权的就是这一把新 root。
+//
+// 当前 root 由最旧锚点直接签过时，过渡区全零（没在换根）。
+// 当前 root 由较新锚点签过时，过渡区必须存在且验得过。
+
+/// 过渡层占几个扇区（与一层同形状）。
+pub const TRANSITION_SECTORS: usize = LAYER_SECTORS;
+/// 过渡区在 TUF 区里的扇区偏移（紧接授权 + 吊销之后）。
+pub const TRANSITION_OFFSET_SECTORS: usize = CHAIN_SECTORS + 2;
+/// 带过渡区的整块 TUF 区扇区数：198 + 49 = 247。
+pub const TUF_REGION_WITH_TRANSITION_SECTORS: usize = TRANSITION_OFFSET_SECTORS + TRANSITION_SECTORS;
+
+/// 过渡区是否「不存在」（全零 = 没在换根）。
+pub fn transition_is_absent(transition: &[u8]) -> bool {
+    transition.len() == TRANSITION_SECTORS * SECTOR_BYTES && transition.iter().all(|b| *b == 0)
+}
+
+/// 带「旧 root 签新 root」过渡区的完整验签。
+///
+/// `transition` 是 TUF 区末尾的 49 扇区（全零 = 无换根）。
+/// `root_anchors` 按版本从旧到新：第 0 把是最旧锚点，其余是换入的新锚点。
+///
+/// 判据：
+/// - 当前 root 由第 0 把签过 => 过渡区必须全零（没在换根却带过渡层，拒绝）；
+/// - 当前 root 由第 i>0 把签过 => 过渡区必须存在，由第 0..i-1 把中任一把验过，
+///   且其 payload 等于当前 root 层头的 SHA-256（旧 root 签的就是这一把新 root）。
+pub fn verify_chain_full_with_transition(
+    bytes: ChainBytes<'_>,
+    transition: &[u8],
+    floors: [u64; 4],
+    root_anchors: &[&[u8; DIGEST_BYTES]],
+) -> Result<Verified, ChainError> {
+    let verified = verify_chain_full(bytes, floors, root_anchors)?;
+    if root_anchors.is_empty() { return Err(ChainError::Shape); }
+    let root_parts = decode_layer_full(bytes.root).map_err(|_| ChainError::Shape)?;
+    let signed_by = root_anchors
+        .iter()
+        .position(|a| verify_layer_signature(&root_parts.layer, root_parts.sig, root_parts.pk, a).is_ok())
+        .ok_or(ChainError::Signature)?;
+    if signed_by == 0 {
+        if !transition_is_absent(transition) { return Err(ChainError::Shape); }
+        return Ok(verified);
+    }
+    if transition_is_absent(transition) { return Err(ChainError::Signature); }
+    let tr_parts = decode_layer_full(transition).map_err(|_| ChainError::Shape)?;
+    let old_anchors = &root_anchors[..signed_by];
+    if !old_anchors.iter().any(|a| {
+        verify_layer_signature(&tr_parts.layer, tr_parts.sig, tr_parts.pk, a).is_ok()
+    }) { return Err(ChainError::Signature); }
+    let mut root_hdr = [0u8; SECTOR_BYTES];
+    encode_layer(&root_parts.layer, &mut root_hdr).map_err(|_| ChainError::Shape)?;
+    if tr_parts.layer.payload_digest != crate::sha256::digest(&root_hdr) {
+        return Err(ChainError::DigestMismatch);
+    }
+    Ok(verified)
 }
 
 /// 逐层拆 + 结构校验 + 真实验签。**任一层失败即整体失败**。
@@ -1413,7 +1488,7 @@ mod tests {
             Err(SectorError::Length)
         );
     }
-    /// **第二台仪器**：Python 生成的一整条 198 扇区链，Rust 侧必须验过。
+    /// **第二台仪器**：Python 生成的一整条 247 扇区链（含换根过渡区），Rust 侧必须验过。
     ///
     /// 夹具由 `tools/esp_image.py` 的 `tuf_region()` 独立生成（Python 自己算
     /// crc32c / sha256 / Lamport 签名与公钥），Rust 侧只管读与验。
@@ -1421,7 +1496,7 @@ mod tests {
     #[test]
     fn python_generated_full_chain_verifies() {
         let bytes: &[u8] = include_bytes!("../fixtures/tuf-region.bin");
-        assert_eq!(bytes.len(), TUF_REGION_SECTORS * SECTOR_BYTES, "夹具必须是 198 扇区");
+        assert_eq!(bytes.len(), TUF_REGION_TOTAL_SECTORS * SECTOR_BYTES, "夹具必须是 247 扇区");
         let l = LAYER_SECTORS * SECTOR_BYTES;
         let chain = ChainBytes {
             root: &bytes[..l],
@@ -1435,7 +1510,11 @@ mod tests {
         // **两边算出来必须一样**，否则 cross test 会红在锚点上而不是签名上。
         // ADR-342：内核只有 root 一个锚点；其余三层的公钥摘要从盘上授权表来
         let anchors = anchor_of_seeds();
-        let v = verify_chain_full(chain, [0; 4], &[&anchors[0]]).expect("Python 生成的真签名链必须通过");
+        // ADR-343 决策 2：当前 root 由最旧锚点直接签，过渡区必须全零。
+        let transition = &bytes[TUF_REGION_SECTORS * SECTOR_BYTES..];
+        assert!(transition_is_absent(transition), "v1 root 直签时过渡区必须全零");
+        let v = verify_chain_full_with_transition(chain, transition, [0; 4], &[&anchors[0]])
+            .expect("Python 生成的真签名链必须通过");
         assert_eq!(v.image_digest, IMAGE);
         assert_eq!(v.root_version, 3);
         assert_eq!(v.targets_version, 7);
@@ -1715,5 +1794,85 @@ mod tests {
             verify_chain_full(bytes, [0; 4], &[&anchors2[0], &anchors2[1]]),
             Err(ChainError::Signature)
         );
+    }
+    // ---- ADR-343 决策 2：旧 root 签新 root 过渡层 ----
+
+    /// 造一个「当前 root 由 v2 签 + 过渡层由 v1 签」的整套字节。
+    fn chain_with_transition(include_transition: bool) -> ([u8; TUF_REGION_TOTAL_SECTORS * SECTOR_BYTES], [[u8; DIGEST_BYTES]; 2]) {
+        let v1 = seed_of(Role::Root);                // [1;32]
+        let v2 = [9u8; DIGEST_BYTES];                // 新 root seed
+        let mut region = [0u8; TUF_REGION_TOTAL_SECTORS * SECTOR_BYTES];
+        let auth = auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]);
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+
+        // 当前 root 身份（v2 的 key id 用 KEY_A）
+        let root_layer = SignedRole { role: Role::Root, version: 3, signer: KEY_A, payload_digest: auth.digest(), pk_anchor: [0u8; DIGEST_BYTES] };
+        let mut root_pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(&v2, &mut root_pk);
+        let root_anchor = crate::sha256::digest(&root_pk);
+        let mut root_layer = root_layer;
+        root_layer.pk_anchor = root_anchor;
+        let mut root_sig = [0u8; LAMPORT_SIG_BYTES];
+        sign_role(&v2, &root_layer, &mut root_sig);
+        encode_layer_full(&root_layer, &root_sig, &root_pk, &mut region[..l]).expect("root");
+
+        // 其余三层照旧（v2 seed 签）
+        // 下层三层仍用各自角色种子签（授权表里的 pk_digest 就是它们的摘要）
+        let others = [
+            (SignedRole { role: Role::Targets, version: 7, signer: KEY_B, payload_digest: IMAGE, pk_anchor: anchor_of(Role::Targets) }, seed_of(Role::Targets)),
+            (SignedRole { role: Role::Snapshot, version: 7, signer: KEY_B, payload_digest: version_digest(Role::Targets, 7), pk_anchor: anchor_of(Role::Snapshot) }, seed_of(Role::Snapshot)),
+            (SignedRole { role: Role::Timestamp, version: 7, signer: KEY_B, payload_digest: version_digest(Role::Snapshot, 7), pk_anchor: anchor_of(Role::Timestamp) }, seed_of(Role::Timestamp)),
+        ];
+        for (i, (layer, seed)) in others.iter().enumerate() {
+            let mut pk = [0u8; LAMPORT_PK_BYTES];
+            crate::lamport::derive_pk(seed, &mut pk);
+            let mut sig = [0u8; LAMPORT_SIG_BYTES];
+            sign_role(seed, layer, &mut sig);
+            let at = (i + 1) * l;
+            encode_layer_full(layer, &sig, &pk, &mut region[at..at + l]).expect("layer");
+        }
+
+        let mut auth_sector = [0u8; SECTOR_BYTES];
+        let mut revoke_sector = [0u8; SECTOR_BYTES];
+        encode_auth(&auth, &mut auth_sector).expect("auth");
+        encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
+        region[4 * l..4 * l + SECTOR_BYTES].copy_from_slice(&auth_sector);
+        region[4 * l + SECTOR_BYTES..4 * l + 2 * SECTOR_BYTES].copy_from_slice(&revoke_sector);
+
+        if include_transition {
+            // 过渡层：payload = sha256(当前 root 层头)，由 v1 签
+            let mut root_hdr = [0u8; SECTOR_BYTES];
+            encode_layer(&root_layer, &mut root_hdr).expect("hdr");
+            let tr = SignedRole { role: Role::Root, version: 3, signer: KEY_A, payload_digest: crate::sha256::digest(&root_hdr), pk_anchor: anchor_of(Role::Root) };
+            let mut tr_sig = [0u8; LAMPORT_SIG_BYTES];
+            sign_role(&v1, &tr, &mut tr_sig);
+            let mut tr_pk = [0u8; LAMPORT_PK_BYTES];
+            crate::lamport::derive_pk(&v1, &mut tr_pk);
+            let at = TUF_REGION_SECTORS * SECTOR_BYTES;
+            encode_layer_full(&tr, &tr_sig, &tr_pk, &mut region[at..at + l]).expect("transition");
+        }
+        (region, [anchor_of(Role::Root), root_anchor])
+    }
+
+    /// 新 root 有合法的「旧 root 签新 root」过渡层 ⇒ 通过。
+    #[test]
+    fn root_rotation_with_valid_transition_is_accepted() {
+        let (region, anchors) = chain_with_transition(true);
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let chain = ChainBytes { root: &region[..l], targets: &region[l..2*l], snapshot: &region[2*l..3*l], timestamp: &region[3*l..4*l], auth: &region[4*l..4*l+SECTOR_BYTES], revoked: &region[4*l+SECTOR_BYTES..4*l+2*SECTOR_BYTES] };
+        let transition = &region[TUF_REGION_SECTORS * SECTOR_BYTES..];
+        let a = [&anchors[0], &anchors[1]];
+        assert!(verify_chain_full_with_transition(chain, transition, [0; 4], &a).is_ok());
+    }
+
+    /// 新 root 却没有过渡层 ⇒ 拒（「新 root 自称新 root」无旧钥背书）。
+    #[test]
+    fn root_rotation_without_transition_is_rejected() {
+        let (region, anchors) = chain_with_transition(false);
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let chain = ChainBytes { root: &region[..l], targets: &region[l..2*l], snapshot: &region[2*l..3*l], timestamp: &region[3*l..4*l], auth: &region[4*l..4*l+SECTOR_BYTES], revoked: &region[4*l+SECTOR_BYTES..4*l+2*SECTOR_BYTES] };
+        let transition = &region[TUF_REGION_SECTORS * SECTOR_BYTES..];
+        let a = [&anchors[0], &anchors[1]];
+        assert_eq!(verify_chain_full_with_transition(chain, transition, [0; 4], &a), Err(ChainError::Signature));
     }
 }

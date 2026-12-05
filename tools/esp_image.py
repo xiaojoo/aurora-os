@@ -336,6 +336,8 @@ TUF_LAYER_PK_SECTORS = 32           # 512 * 32 / 512
 TUF_LAYER_SECTORS = TUF_LAYER_HDR_SECTORS + TUF_LAYER_SIG_SECTORS + TUF_LAYER_PK_SECTORS   # 49
 TUF_CHAIN_SECTORS = TUF_LAYER_SECTORS * 4          # 196
 TUF_REGION_SECTORS = TUF_CHAIN_SECTORS + 2         # + 授权表 + 吊销表 = 198
+TUF_TRANSITION_SECTORS = TUF_LAYER_SECTORS             # ADR-343 决策 2：旧 root 签新 root 过渡层 = 49 扇区
+TUF_REGION_TOTAL_SECTORS = TUF_REGION_SECTORS + TUF_TRANSITION_SECTORS   # 198 + 49 = 247
 # **紧跟签名包之后**（方案 A 的前提：TUF 区不能压在签名包上）
 TUF_START_LBA = PKG_START_LBA + PKG_SECTORS
 
@@ -591,6 +593,10 @@ def tuf_region() -> bytes:
     assert len(body) == TUF_CHAIN_SECTORS * SECTOR
     region = body + tuf_auth_sector(3, by_role) + tuf_revoke_sector([])
     assert len(region) == TUF_REGION_SECTORS * SECTOR
+    # ADR-343 决策 2：末尾追加 49 扇区换根过渡区。
+    # 当前是 v1 root（最旧锚点）直签，没有换根在进行 ⇒ 过渡区全零。
+    region = region + bytes(TUF_TRANSITION_SECTORS * SECTOR)
+    assert len(region) == TUF_REGION_TOTAL_SECTORS * SECTOR
     return region
 
 
@@ -953,21 +959,21 @@ def guid_bytes(text: str) -> bytes:
     return struct.pack("<I", int(a, 16)) + struct.pack("<H", int(b, 16)) + struct.pack("<H", int(c, 16)) + bytes.fromhex(d + e)
 
 
-# ---- ADR-340：TUF 链区（方案 A，198 扇区）----
+# ---- ADR-340/343：TUF 链区（198 扇区 + 49 扇区换根过渡区 = 247）----
 
 
 def seed_tuf_region(img: bytearray, disk_sectors: int) -> None:
-    """把 198 扇区的 TUF 区写进镜像（方案 A，ADR-340）。
+    """把 247 扇区的 TUF 区写进镜像（ADR-340 方案 A + ADR-343 换根过渡区）。
 
     位置紧跟签名包之后 —— 与 `TUF_START_LBA` 同式，两边都必须这么算。
     `disk_sectors` 由调用方传（这个模块不持有全局盘几何）。
     """
     off = TUF_START_LBA * SECTOR
-    end = (TUF_START_LBA + TUF_REGION_SECTORS) * SECTOR
+    end = (TUF_START_LBA + TUF_REGION_TOTAL_SECTORS) * SECTOR
     assert TUF_START_LBA >= PKG_START_LBA + PKG_SECTORS, "TUF 区压在签名包上"
     assert end <= (disk_sectors - 34) * SECTOR, "TUF 区撞进备份 GPT"
     region = tuf_region()
-    assert len(region) == TUF_REGION_SECTORS * SECTOR
+    assert len(region) == TUF_REGION_TOTAL_SECTORS * SECTOR
     img[off:off + len(region)] = region
 
 
@@ -1066,7 +1072,7 @@ def build_disk(root: Node, esp_sectors: int, disk_sectors: int) -> tuple[bytes, 
     seed_package(img, package_payload())
     # ADR-340：TUF 链区（方案 A，198 扇区），紧跟签名包之后
     tuf_off = TUF_START_LBA * SECTOR
-    tuf_end = tuf_off + TUF_REGION_SECTORS * SECTOR
+    tuf_end = tuf_off + TUF_REGION_TOTAL_SECTORS * SECTOR
     assert TUF_START_LBA >= PKG_START_LBA + PKG_SECTORS, "TUF 区压在签名包上"
     assert tuf_end <= (disk_sectors - 34) * SECTOR, "TUF 区撞进备份 GPT"
     assert bytes(img[tuf_off:tuf_end]) == bytes(tuf_end - tuf_off), "TUF 区不是全 0（有别的写入方）"

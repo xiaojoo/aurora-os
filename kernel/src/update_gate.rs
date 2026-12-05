@@ -69,7 +69,7 @@ pub const TUF_START_LBA: u64 = crate::security::sign::PKG_START_LBA + crate::sec
 
 /// 整条链占的字节数（198 × 512 = 101,376）。
 #[cfg(feature = "tuf-chain-gate")]
-pub const TUF_REGION_BYTES: usize = host_aurorafs::tuf::TUF_REGION_SECTORS * host_aurorafs::tuf::SECTOR_BYTES;
+pub const TUF_REGION_BYTES: usize = host_aurorafs::tuf::TUF_REGION_TOTAL_SECTORS * host_aurorafs::tuf::SECTOR_BYTES;   // ADR-343: 247 sectors
 
 #[cfg(feature = "tuf-chain-gate")]
 #[derive(Debug)]
@@ -102,7 +102,8 @@ static TUF_REGION: TufRegionCell = TufRegionCell(core::cell::UnsafeCell::new([0u
 #[cfg(feature = "tuf-chain-gate")]
 pub fn verify_tuf_chain(floors: [u64; 4]) -> Result<Verified, TufError> {
     use host_aurorafs::tuf::{
-        ChainBytes, LAYER_SECTORS, SECTOR_BYTES, TUF_REGION_SECTORS,
+        ChainBytes, LAYER_SECTORS, SECTOR_BYTES, TUF_REGION_TOTAL_SECTORS,
+        TRANSITION_OFFSET_SECTORS,
     };
     let port = ahci::boot_port().map_err(TufError::Io)?;
     // SAFETY: 见 TufRegionCell —— 单一访问者、启动编排只调一次、借用不出本次调用
@@ -116,7 +117,7 @@ pub fn verify_tuf_chain(floors: [u64; 4]) -> Result<Verified, TufError> {
         ahci::read_bytes(port, lba, &mut region[off..off + n]).map_err(TufError::Io)?;
         off += n;
     }
-    debug_assert_eq!(region.len(), TUF_REGION_SECTORS * SECTOR_BYTES);
+    debug_assert_eq!(region.len(), TUF_REGION_TOTAL_SECTORS * SECTOR_BYTES);
     let layer = LAYER_SECTORS * SECTOR_BYTES;
     let chain = ChainBytes {
         root: &region[..layer],
@@ -128,8 +129,9 @@ pub fn verify_tuf_chain(floors: [u64; 4]) -> Result<Verified, TufError> {
     };
     // ADR-342：内核只有 **root 一个锚点**。其余三层的 key 从盘上授权表来，
     // 所以换非 root 钥不需要重编内核。
-    let verified = host_aurorafs::tuf::verify_chain_full(
+    let verified = host_aurorafs::tuf::verify_chain_full_with_transition(
         chain,
+        &region[TRANSITION_OFFSET_SECTORS * SECTOR_BYTES..TRANSITION_OFFSET_SECTORS * SECTOR_BYTES + layer],
         floors,
         &crate::security::tuf_anchor::ROOT_ANCHORS,   // ADR-343：旧+新两个内置锚点
     )
@@ -137,7 +139,7 @@ pub fn verify_tuf_chain(floors: [u64; 4]) -> Result<Verified, TufError> {
     crate::log_info!(
         "tuf-gate: root={} targets={} snapshot={} timestamp={} 签名=真 锚点=2(root旧+新) 区={}扇区 ⇒ true",
         verified.root_version, verified.targets_version, verified.snapshot_version,
-        verified.timestamp_version, TUF_REGION_SECTORS
+        verified.timestamp_version, TUF_REGION_TOTAL_SECTORS
     );
     // **ADR-342 决策 4 撤回**（2026-12-05 实施时发现判据本身是错的，见下）：
     //

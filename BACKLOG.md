@@ -27588,3 +27588,22 @@ PASS，按环境形状记“不归因”，判据不动。
   ③只做决策 1 放弃决策 2（要正式改判据）。三者收益/代价不同，本片不在无人确认下选。
   **当前状态**：换根链**尚未闭环**，不能宣称「旧 root 签新 root」已实现。
   ADR 核心结论（换根仍需重编内核）不变，只意味着过渡期平滑还缺一块。
+- **root 轮换链决策 2 落地：旧 root 签新 root 过渡层（ADR-343 实施补记 2，2026-12-05）【已验证，check 31/31，QEMU PASS】**
+  使用者裁决选项 1（多存一层旧 root），本片落地。换根链**闭环了**。
+  **布局**：TUF 区 198 -> **247 扇区**，末尾追加 49 扇区（一层大小）作换根过渡区。
+  常量 `TRANSITION_SECTORS=49` / `TRANSITION_OFFSET_SECTORS=199` / `TUF_REGION_TOTAL_SECTORS=247` 两侧同值。
+  **过渡层内容**：形状与 root 层相同（层头+签名+公钥）；`payload_digest = sha256(当前 root 层头)`，
+  签名由**旧 root 私钥**出，公钥是**旧 root 完整公钥**（16 KiB）。
+  **验签**（`verify_chain_full_with_transition`）：先跑普通四层验签，再找 root 由哪把锚点签过；
+  `signed_by==0`（最旧锚点直签）⇒ 过渡区**必须全零**；
+  `signed_by>0`（新 root）⇒ 过渡区必须存在、由**更旧锚点**验过、且 payload 等于当前 root 层头摘要。
+  **关键**：过渡区公钥是盘上完整旧公钥、锚点内核内置，先核 `sha256(盘上旧公钥)==内置旧锚点` 再逐比特验 —— 不是自指。
+  **负样本（实测）**：v2 root + v1 签的过渡层 => 通过；v2 root 无过渡层 => `Signature`；
+  两锚点 v2 签 root => 通过；陌生 seed 签 root => `Signature`。
+  **实施中撞到的问题**：①`ChainBytes` 被 move 两次 ⇒ 加 `#[derive(Clone, Copy)]`；
+  ②测试里下层误用 v2 seed 签与授权表 pk_digest 不符 ⇒ 改回角色种子；
+  ③TUF 扩到 247 后三处 assert 仍是 198 ⇒ 全改；
+  ④一次全局替换把 `tuf_region` 内部**基础区**的 assert 也改成 247，导致追加前就失败 ⇒ 改回 198。
+  **读数**：host-aurorafs **163 passed**；`check` 31/31；QEMU `run-21953` `区=247扇区` ktests 99/99 PASS(33)。
+  **仍未做**：①生产 root 钥匙保管（两个锚点仍是测试种子）；
+  ②跨多代换根（2 锚点只能跨一代 v1->v2，v3 要重编删 v1）；③多签阈值（ADR-343 决策 4 不做）。
