@@ -166,8 +166,35 @@ fn cmd_help(c: &Ctx) -> bool {
 /// 用它会在 `echo a  b`、`echo "x"` 这类输入上改字节，撞逐字节回归线。
 /// 引号切分的收益留给将来真正带参的命令（先查 `p.err` 再用 `args`）。
 fn cmd_echo(c: &Ctx) -> bool {
-    con_write(c.h, c.p.rest);
+    // `$?` 是**目前唯一**被识别的变量（环境变量展开是另一片，别在这里顺手做：
+    // 它会和 `parser.rs` 的改动抢同一批字节）。
+    //
+    // 为什么逐段扫而不是整体替换：`rest` 是原始剩余、要求逐字节兼容
+    // （`echo a  b` 的双空格必须留着）。所以只在**命中 `$?`** 的地方断开输出，
+    // 其余字节原样写出，不重排、不裁空格。
+    let rest = c.p.rest;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < rest.len() {
+        // 需要一个 '$' 后面紧跟 '?'
+        let hit = rest.get(i) == Some(&b'$') && rest.get(i + 1) == Some(&b'?');
+        if !hit {
+            i += 1;
+            continue;
+        }
+        if let Some(lead) = rest.get(start..i) {
+            con_write(c.h, lead);
+        }
+        put_u64(c.h, u64::from(c.st.status()));
+        i += 2;
+        start = i;
+    }
+    if let Some(tail) = rest.get(start..) {
+        con_write(c.h, tail);
+    }
     con_write(c.h, msg(M_NL));
+    // `echo` 自己永远成功：它已经打印完了。
+    c.st.set_status(0);
     true
 }
 
@@ -179,6 +206,7 @@ fn cmd_ping(c: &Ctx) -> bool {
         (true, Some(a)) => a,
         _ => {
             con_write(c.h, msg(M_PING_USAGE));
+            c.st.set_status(1);
             return true;
         }
     };
@@ -209,6 +237,7 @@ fn cmd_ping(c: &Ctx) -> bool {
     }
     if !ok_parse || digits == 0 || seg != 3 {
         con_write(c.h, msg(M_PING_USAGE));
+        c.st.set_status(1);
         return true;
     }
     match ip.get_mut(3) { Some(s) => *s = val as u8, None => {} }
@@ -239,6 +268,7 @@ fn cmd_ping(c: &Ctx) -> bool {
     let arp = rt::net_build_arp(&our_mac, &our_ip, &hop);
     if rt::net_send(&arp).is_err() {
         con_write(c.h, msg(M_PING_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let mut rbuf = [0u8; 512];
@@ -267,6 +297,7 @@ fn cmd_ping(c: &Ctx) -> bool {
     let f = rt::net_build_icmp(&gw_mac, &our_mac, &our_ip, &ip, 1);
     if rt::net_send(&f).is_err() {
         con_write(c.h, msg(M_PING_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let mut icmp_ok = false;
@@ -341,11 +372,13 @@ fn is_stress_path(path: &[u8]) -> bool {
 fn cmd_external(c: &Ctx) -> bool {
     if c.p.err.is_some() {
         con_write(c.h, msg(M_RUN_USAGE));
+        c.st.set_status(1);
         return true;
     }
     // SAFETY: si_va 是内核校验并映射的 StartupInfo 页。
     let Some(job) = (unsafe { rt::handle_of_role(c.si_va, rt::ROLE_JOB) }) else {
         con_write(c.h, msg(M_RUN_ERR));
+        c.st.set_status(1);
         put_i64(c.h, -4);
         con_write(c.h, msg(M_NL));
         return true;
@@ -355,6 +388,7 @@ fn cmd_external(c: &Ctx) -> bool {
     if busybox {
         let Some(applet) = c.p.args.get(0) else {
             con_write(c.h, msg(M_RUN_USAGE));
+            c.st.set_status(1);
             return true;
         };
         if let Some(slot) = argv.get_mut(0) { *slot = applet; }
@@ -385,11 +419,11 @@ fn cmd_external(c: &Ctx) -> bool {
     };
     let loaded = match rt::exec::load(c.p.cmd) {
         Ok(v) => v,
-        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; }
+        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; c.st.set_status(1); }
     };
     let proc = match rt::exec::spawn(loaded, job, &attr) {
         Ok(v) => v,
-        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; }
+        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; c.st.set_status(1); }
     };
     match rt::exec::wait_and_reap(proc, 5_000) {
         Ok(Some(code)) => {
@@ -409,6 +443,7 @@ fn cmd_external(c: &Ctx) -> bool {
             let _ = rt::process_kill(proc);
             let _ = rt::exec::wait_and_reap(proc, 1_000);
             con_write(c.h, msg(M_RUN_ERR));
+            c.st.set_status(1);
             put_i64(c.h, e.0);
             con_write(c.h, msg(M_NL));
             true
@@ -564,11 +599,20 @@ fn cmd_run(c: &Ctx) -> bool {
         Ok(Some(code)) => {
             con_write(c.h, msg(M_RUN_EXIT));
             put_u64(c.h, code as u64);
+            // 子进程退出码直接当 `$?`：**截断到 u8 是刻意的**——shell 的 `$?` 是
+            // 0..=255，超范围在 POSIX 里本来就被 & 0xFF 截断（`exit(-1)` 读 255）。
+            // 这里用 saturating 而不是 wrapping，因为"退出码 300"更像"异常"而不是
+            // "成功"；两种口径都说得通，选一个并写死在这里，别留给下一个人猜。
+            c.st.set_status(code.min(255) as u8);
         }
-        Ok(None) => con_write(c.h, msg(M_RUN_TIMEOUT)),
+        Ok(None) => {
+            con_write(c.h, msg(M_RUN_TIMEOUT));
+            c.st.set_status(1);
+        }
         Err(e) => {
             con_write(c.h, msg(M_RUN_ERR));
             put_i64(c.h, e.0);
+            c.st.set_status(1);
         }
     }
     con_write(c.h, msg(M_NL));
@@ -622,6 +666,7 @@ fn cmd_ps(c: &Ctx) -> bool {
             }
             Err(e) => {
                 con_write(c.h, msg(M_PS_ERR));
+                c.st.set_status(1);
                 put_i64(c.h, e.0);
                 con_write(c.h, msg(M_NL));
                 break;
@@ -659,6 +704,7 @@ fn cmd_free(c: &Ctx) -> bool {
             }
             Err(e) => {
                 con_write(c.h, msg(M_PS_ERR));
+                c.st.set_status(1);
                 put_i64(c.h, e.0);
                 con_write(c.h, msg(M_NL));
                 return true;
@@ -842,6 +888,7 @@ fn cmd_top(c: &Ctx) -> bool {
             Some(a) => a,
             None => {
                 con_write(c.h, msg(M_TOP_USAGE));
+                c.st.set_status(1);
                 return true;
             }
         };
@@ -849,6 +896,7 @@ fn cmd_top(c: &Ctx) -> bool {
             Some(v) if v >= 2 && v <= 5 => v,
             _ => {
                 con_write(c.h, msg(M_TOP_USAGE));
+                c.st.set_status(1);
                 return true;
             }
         }
@@ -862,6 +910,7 @@ fn cmd_top(c: &Ctx) -> bool {
         Some(h) => h,
         None => {
             con_write(c.h, msg(M_TOP_USAGE));
+            c.st.set_status(1);
             return true;
         }
     };
@@ -927,6 +976,7 @@ fn cmd_kill(c: &Ctx) -> bool {
         (true, Some(a)) => a,
         _ => {
             con_write(c.h, msg(M_KILL_USAGE));
+            c.st.set_status(1);
             return true;
         }
     };
@@ -934,6 +984,7 @@ fn cmd_kill(c: &Ctx) -> bool {
         Some(v) if v <= u64::from(u16::MAX) => v as u16,
         _ => {
             con_write(c.h, msg(M_KILL_USAGE));
+            c.st.set_status(1);
             return true;
         }
     };
@@ -968,6 +1019,7 @@ fn cmd_dmesg(c: &Ctx) -> bool {
     // 只接受无参形式：过滤/翻页属后续片，带参一律 usage（不静默忽略）。
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_DMESG_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let mut buf = [0u8; 256];
@@ -985,6 +1037,7 @@ fn cmd_dmesg(c: &Ctx) -> bool {
         }
         Err(e) => {
             con_write(c.h, msg(M_DMESG_ERR));
+            c.st.set_status(1);
             put_i64(c.h, e.0);
             con_write(c.h, msg(M_NL));
         }
@@ -1002,6 +1055,7 @@ fn cmd_lspci(c: &Ctx) -> bool {
     if !allow(c, rt::CAP_DEV) { return true; }
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_LSPCI_USAGE));
+        c.st.set_status(1);
         return true;
     }
     const REC: usize = rt::PCI_ENUM_REC; // 32
@@ -1039,6 +1093,7 @@ fn cmd_lspci(c: &Ctx) -> bool {
             }
             Err(_e) => {
                 con_write(c.h, msg(M_LSPCI_USAGE));
+                c.st.set_status(1);
                 break;
             }
         }
@@ -1054,6 +1109,7 @@ fn cmd_lspci(c: &Ctx) -> bool {
 fn cmd_uptime(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_UPTIME_USAGE));
+        c.st.set_status(1);
         return true;
     }
     match rt::uptime_us() {
@@ -1078,11 +1134,13 @@ fn cmd_sleep(c: &Ctx) -> bool {
             Some(v) if v >= 1 && v <= rt::WAIT_MAX_MS => v,
             _ => {
                 con_write(c.h, msg(M_SLEEP_USAGE));
+                c.st.set_status(1);
                 return true;
             }
         },
         _ => {
             con_write(c.h, msg(M_SLEEP_USAGE));
+            c.st.set_status(1);
             return true;
         }
     };
@@ -1094,6 +1152,7 @@ fn cmd_sleep(c: &Ctx) -> bool {
         Some(h) => h,
         None => {
             con_write(c.h, msg(M_SLEEP_USAGE));
+            c.st.set_status(1);
             return true;
         }
     };
@@ -1115,6 +1174,7 @@ fn cmd_ip(c: &Ctx) -> bool {
         (true, Some(a)) => a,
         _ => {
             con_write(c.h, msg(M_IP_USAGE));
+            c.st.set_status(1);
             return true;
         }
     };
@@ -1129,6 +1189,7 @@ fn cmd_ip(c: &Ctx) -> bool {
     }
     if !want_link && !want_addr && !is_route {
         con_write(c.h, msg(M_IP_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let info = match rt::net_info() {
@@ -1142,8 +1203,10 @@ fn cmd_ip(c: &Ctx) -> bool {
     if is_route {
         // ADR-147：今天只有一条默认路由，打出来就是全部内容。
         con_write(c.h, msg(M_ROUTE_DEFAULT));
+        c.st.set_status(1);
         put_dotted(c.h, info.get(10..14));
         con_write(c.h, msg(M_ROUTE_MASK_EQ));
+        c.st.set_status(1);
         // 数掩码里连续的 1（从高到低）——255.255.255.0 -> 24。
         let mut prefix = 0u32;
         let mut m = 0usize;
@@ -1158,6 +1221,7 @@ fn cmd_ip(c: &Ctx) -> bool {
         }
         put_u64(c.h, u64::from(prefix));
         con_write(c.h, msg(M_ROUTE_NL));
+        c.st.set_status(1);
         return true;
     }
     if want_link {
@@ -1408,6 +1472,7 @@ fn cmd_cd(c: &mut Ctx) -> bool {
     let Some(n) = resolve_path(c.st, arg, &mut buf) else {
         con_write(c.h, msg(M_CD_USAGE));
         con_write(c.h, msg(M_NL));
+        c.st.set_status(1);
         return true;
     };
     // `&buf[..n]` 的越界检查也会生成 panic Location（本轮实测在 .rodata 里抓到）；
@@ -1415,6 +1480,7 @@ fn cmd_cd(c: &mut Ctx) -> bool {
     let Some(img) = buf.get(..n) else {
         con_write(c.h, msg(M_CD_USAGE));
         con_write(c.h, msg(M_NL));
+        c.st.set_status(1);
         return true;
     };
     match path_is_dir(img) {
@@ -1434,9 +1500,11 @@ fn cmd_cd(c: &mut Ctx) -> bool {
             }
             if ok {
                 c.st.cwd_len = n;
+                c.st.set_status(0);
             } else {
                 con_write(c.h, msg(M_CD_USAGE));
                 con_write(c.h, msg(M_NL));
+                c.st.set_status(1);
             }
         }
         Ok(false) => {
@@ -1444,6 +1512,7 @@ fn cmd_cd(c: &mut Ctx) -> bool {
             con_write(c.h, img);
             con_write(c.h, msg(M_NOTDIR));
             con_write(c.h, msg(M_NL));
+            c.st.set_status(1);
         }
         Err(e) => {
             con_write(c.h, msg(M_CD));
@@ -1451,6 +1520,7 @@ fn cmd_cd(c: &mut Ctx) -> bool {
             con_write(c.h, msg(M_RUN_ERR));
             put_i64(c.h, e.0);
             con_write(c.h, msg(M_NL));
+            c.st.set_status(1);
         }
     }
     true
@@ -1469,12 +1539,14 @@ fn cmd_ls(c: &Ctx) -> bool {
         con_write(c.h, msg(M_LS));
         con_write(c.h, msg(M_RUN_ERR));
         con_write(c.h, msg(M_NL));
+        c.st.set_status(1);
         return true;
     };
     let Some(path) = abuf.get(..al) else {
         con_write(c.h, msg(M_LS));
         con_write(c.h, msg(M_RUN_ERR));
         con_write(c.h, msg(M_NL));
+        c.st.set_status(1);
         return true;
     };
     con_write(c.h, msg(M_LS));
@@ -1498,11 +1570,13 @@ fn cmd_ls(c: &Ctx) -> bool {
             put_u64(c.h, n);
             con_write(c.h, msg(M_ENTRIES));
             con_write(c.h, msg(M_NL));
+            c.st.set_status(0);
         }
         Err(e) => {
             con_write(c.h, msg(M_RUN_ERR));
             put_i64(c.h, e.0);
             con_write(c.h, msg(M_NL));
+            c.st.set_status(1);
         }
     }
     true
@@ -1511,12 +1585,16 @@ fn cmd_ls(c: &Ctx) -> bool {
 /// `cat <path>`：原样打印文件字节，随后一行 `cat: <字节数> bytes= fnv=<FNV-1a 64>`。
 /// 那条尾巴是**第二台仪器**：宿主机用自己解析 FAT 的同一份字节算同一个数（行里对得上）。
 fn cmd_cat(c: &Ctx) -> bool {
-    if !allow(c, rt::CAP_READ) { return true; }
+    if !allow(c, rt::CAP_READ) {
+        c.st.set_status(1);
+        return true;
+    }
     let path = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) if !a.is_empty() => a,
         _ => {
             con_write(c.h, msg(M_CAT_USAGE));
             con_write(c.h, msg(M_NL));
+            c.st.set_status(1);
             return true;
         }
     };
@@ -1525,12 +1603,14 @@ fn cmd_cat(c: &Ctx) -> bool {
         con_write(c.h, msg(M_CAT));
         con_write(c.h, msg(M_RUN_ERR));
         con_write(c.h, msg(M_NL));
+        c.st.set_status(1);
         return true;
     };
     let Some(path) = abuf.get(..al) else {
         con_write(c.h, msg(M_CAT));
         con_write(c.h, msg(M_RUN_ERR));
         con_write(c.h, msg(M_NL));
+        c.st.set_status(1);
         return true;
     };
     con_write(c.h, msg(M_CAT));
@@ -1557,11 +1637,13 @@ fn cmd_cat(c: &Ctx) -> bool {
             con_write(c.h, msg(M_FNV));
             put_u64(c.h, hsh);
             con_write(c.h, msg(M_NL));
+            c.st.set_status(0);
         }
         Err(e) => {
             con_write(c.h, msg(M_RUN_ERR));
             put_i64(c.h, e.0);
             con_write(c.h, msg(M_NL));
+            c.st.set_status(1);
         }
     }
     true
@@ -1577,6 +1659,7 @@ fn cmd_cat(c: &Ctx) -> bool {
 fn cmd_lsdev(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_LSDEV_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let mut classes = [0u32; 16];
@@ -1693,10 +1776,11 @@ fn cmd_devctl_status(c: &Ctx) -> bool {
 fn cmd_devctl(c: &Ctx) -> bool {
     let sub = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) => a,
-        _ => { con_write(c.h, msg(M_DEVCTL_USAGE)); return true; }
+        _ => { con_write(c.h, msg(M_DEVCTL_USAGE)); return true; c.st.set_status(1); }
     };
     if sub.len() != 6 || !matches!(sub.first(), Some(b's')) {
         con_write(c.h, msg(M_DEVCTL_USAGE));
+        c.st.set_status(1);
         return true;
     }
     cmd_devctl_status(c)
@@ -1710,6 +1794,7 @@ fn cmd_devctl(c: &Ctx) -> bool {
 fn cmd_whoami(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_WHOAMI_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let rec = match rt::cred_self() {
@@ -1740,6 +1825,7 @@ fn cmd_whoami(c: &Ctx) -> bool {
 fn cmd_id(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_WHOAMI_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let rec = match rt::cred_self() {
@@ -1780,8 +1866,11 @@ fn allow(c: &Ctx, cap: u32) -> bool {
         Ok(true) => true,
         Ok(false) => {
             con_write(c.h, msg(M_DENIED));
+            c.st.set_status(1);
             put_u64(c.h, u64::from(cap));
             con_write(c.h, msg(M_NL));
+            // 授权拒绝 = 命令失败。放在闸门里统一写，20 多条命令不必各抄一遍。
+            c.st.set_status(1);
             false
         }
         // 没有凭据（E_BAD_HANDLE）⇒ 不拦；其它错误也放行，闸门不替内核判故障
@@ -1799,6 +1888,7 @@ fn allow(c: &Ctx, cap: u32) -> bool {
 fn cmd_part(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() > 1 {
         con_write(c.h, msg(M_PART_NODISK));
+        c.st.set_status(1);
         return true;
     }
     // `part <port>`：**端口必给**。不给就用根卷那块盘（0xFF），而根卷所在口
@@ -1811,11 +1901,13 @@ fn cmd_part(c: &Ctx) -> bool {
             let ch = a.get(k).copied().unwrap_or(b'x');
             if ch < b'0' || ch > b'9' {
                 con_write(c.h, msg(M_PART_NODISK));
+                c.st.set_status(1);
                 return true;
             }
             v = v * 10 + u32::from(ch - b'0');
             if v > 31 {
                 con_write(c.h, msg(M_PART_NODISK));
+                c.st.set_status(1);
                 return true;
             }
             k += 1;
@@ -1826,6 +1918,7 @@ fn cmd_part(c: &Ctx) -> bool {
         Ok(v) => v,
         Err(_) => {
             con_write(c.h, msg(M_PART_NODISK));
+            c.st.set_status(1);
             return true;
         }
     };
@@ -1913,12 +2006,14 @@ fn cmd_part(c: &Ctx) -> bool {
 fn cmd_clear(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_CLEAR_NOFB));
+        c.st.set_status(1);
         return true;
     }
     if rt::fb_clear() {
         con_write(c.h, msg(M_CLEAR_DONE));
     } else {
         con_write(c.h, msg(M_CLEAR_NOFB));
+        c.st.set_status(1);
     }
     true
 }
@@ -1937,12 +2032,14 @@ fn cmd_grep(c: &Ctx) -> bool {
         (true, Some(a)) if !a.is_empty() => a,
         _ => {
             con_write(c.h, msg(M_GREP_USAGE));
+            c.st.set_status(1);
             return true;
         }
     };
     let input = read_stdin();
     if input.is_empty() {
         con_write(c.h, msg(M_GREP_NOIN));
+        c.st.set_status(1);
         return true;
     }
     // 逐行扫：找到行边界就判一次"这一行含不含 pattern"。
@@ -1997,26 +2094,28 @@ fn cmd_stat(c: &Ctx) -> bool {
     if !allow(c, rt::CAP_READ) { return true; }
     let path = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) if !a.is_empty() => a,
-        _ => { con_write(c.h, msg(M_STAT_USAGE)); return true; }
+        _ => { con_write(c.h, msg(M_STAT_USAGE)); return true; c.st.set_status(1); }
     };
     let mut abuf = [0u8; 160];
     let Some(al) = resolve_path(c.st, Some(path), &mut abuf) else {
         con_write(c.h, msg(M_STAT_USAGE));
+        c.st.set_status(1);
         return true;
     };
     let Some(ap) = abuf.get(..al) else {
         con_write(c.h, msg(M_STAT_USAGE));
+        c.st.set_status(1);
         return true;
     };
     let h = match rt::file_open(ap, 0) {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_STAT_USAGE)); return true; }
+        Err(_) => { con_write(c.h, msg(M_STAT_USAGE)); return true; c.st.set_status(1); }
     };
     let st = rt::file_stat(h);
     let _ = rt::handle_close(h);
     let rec = match st {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_STAT_USAGE)); return true; }
+        Err(_) => { con_write(c.h, msg(M_STAT_USAGE)); return true; c.st.set_status(1); }
     };
     con_write(c.h, msg(M_STAT_KIND));
     put_u64(c.h, u64::from(rec.kind()));
@@ -2155,15 +2254,17 @@ fn cmd_file(c: &Ctx) -> bool {
     if !allow(c, rt::CAP_READ) { return true; }
     let path = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) if !a.is_empty() => a,
-        _ => { con_write(c.h, msg(M_FILE_USAGE)); return true; }
+        _ => { con_write(c.h, msg(M_FILE_USAGE)); return true; c.st.set_status(1); }
     };
     let mut abuf = [0u8; 160];
     let Some(al) = resolve_path(c.st, Some(path), &mut abuf) else {
         con_write(c.h, msg(M_FILE_USAGE));
+        c.st.set_status(1);
         return true;
     };
     let Some(ap) = abuf.get(..al) else {
         con_write(c.h, msg(M_FILE_USAGE));
+        c.st.set_status(1);
         return true;
     };
     file_classify(c, ap);
@@ -2216,11 +2317,12 @@ fn file_classify(c: &Ctx, path: &[u8]) {
 fn cmd_uname(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_UNAME_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let rec = match rt::sysinfo() {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_UNAME_USAGE)); return true; }
+        Err(_) => { con_write(c.h, msg(M_UNAME_USAGE)); return true; c.st.set_status(1); }
     };
     // 魔数校验：不是 sysinfo 记录就不打印（不猜）
     let magic = u32::from(rec.get(0).copied().unwrap_or(0))
@@ -2229,6 +2331,7 @@ fn cmd_uname(c: &Ctx) -> bool {
         | (u32::from(rec.get(3).copied().unwrap_or(0)) << 24);
     if magic != rt::SYSINFO_MAGIC {
         con_write(c.h, msg(M_UNAME_USAGE));
+        c.st.set_status(1);
         return true;
     }
     con_write(c.h, msg(M_UNAME_OUT));
@@ -2253,11 +2356,12 @@ fn cmd_uname(c: &Ctx) -> bool {
 fn cmd_arch(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_ARCH_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let rec = match rt::sysinfo() {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_ARCH_USAGE)); return true; }
+        Err(_) => { con_write(c.h, msg(M_ARCH_USAGE)); return true; c.st.set_status(1); }
     };
     let a = u32::from(rec.get(8).copied().unwrap_or(0))
         | (u32::from(rec.get(9).copied().unwrap_or(0)) << 8)
@@ -2282,11 +2386,12 @@ fn cmd_arch(c: &Ctx) -> bool {
 fn cmd_meminfo(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() != 0 {
         con_write(c.h, msg(M_MEM_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let rec = match rt::sysinfo() {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_MEM_USAGE)); return true; }
+        Err(_) => { con_write(c.h, msg(M_MEM_USAGE)); return true; c.st.set_status(1); }
     };
     mem_print(c, &rec);
     true
@@ -2325,11 +2430,12 @@ fn mem_print(c: &Ctx, rec: &[u8; rt::SYSINFO_LEN]) {
 fn cmd_nslookup(c: &Ctx) -> bool {
     if c.p.err.is_some() || c.p.args.count() != 1 {
         con_write(c.h, msg(M_NS_USAGE));
+        c.st.set_status(1);
         return true;
     }
     let name = match c.p.args.get(0) {
         Some(a) if !a.is_empty() => a,
-        _ => { con_write(c.h, msg(M_NS_USAGE)); return true; }
+        _ => { con_write(c.h, msg(M_NS_USAGE)); return true; c.st.set_status(1); }
     };
     ns_run(c, name);
     true
@@ -2359,6 +2465,7 @@ fn ns_run(c: &Ctx, name: &[u8]) {
         }
         Err(_) => {
             con_write(c.h, msg(M_NS_NOANS));
+            c.st.set_status(1);
         }
     }
 }
@@ -2382,19 +2489,21 @@ fn cmd_write(c: &Ctx) -> bool {
     if !allow(c, rt::CAP_WRITE) { return true; }
     let path = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) if !a.is_empty() => a,
-        _ => { con_write(c.h, msg(M_WR_USAGE)); return true; }
+        _ => { con_write(c.h, msg(M_WR_USAGE)); return true; c.st.set_status(1); }
     };
     let text = match c.p.args.get(1) {
         Some(t) if !t.is_empty() => t,
-        _ => { con_write(c.h, msg(M_WR_USAGE)); return true; }
+        _ => { con_write(c.h, msg(M_WR_USAGE)); return true; c.st.set_status(1); }
     };
     let mut abuf = [0u8; 160];
     let Some(al) = resolve_path(c.st, Some(path), &mut abuf) else {
         con_write(c.h, msg(M_WR_USAGE));
+        c.st.set_status(1);
         return true;
     };
     let Some(ap) = abuf.get(..al) else {
         con_write(c.h, msg(M_WR_USAGE));
+        c.st.set_status(1);
         return true;
     };
     write_run(c, ap, text);
@@ -2409,6 +2518,7 @@ fn write_run(c: &Ctx, path: &[u8], text: &[u8]) {
         Ok(v) => v,
         Err(_) => {
             con_write(c.h, msg(M_WR_RO));
+            c.st.set_status(1);
             return;
         }
     };
@@ -2422,6 +2532,7 @@ fn write_run(c: &Ctx, path: &[u8], text: &[u8]) {
         }
         Err(e) => {
             con_write(c.h, msg(M_WR_ERR));
+            c.st.set_status(1);
             put_i64(c.h, e.0);
             con_write(c.h, msg(M_NL));
         }
@@ -2437,6 +2548,9 @@ fn write_run(c: &Ctx, path: &[u8], text: &[u8]) {
 /// 带参命令在处理器里先查 `p.err` 再用 `p.args`。
 pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -> bool {
     let mut c = Ctx { h, si_va, p, st };
+    // 默认成功：任何命令进来先把 $? 清 0，失败分支各自覆盖成 1。
+    // 这样"不写状态"的成功路径不会残留上一条命令的退出码。
+    c.st.set_status(0);
     if p.cmd.is_empty() {
         // 空行：旧实现静默回到提示符，不产出任何输出。
         return true;
@@ -2550,8 +2664,10 @@ pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -
         return cmd_pwd(&c);
     }
     // unknown：三段输出与旧实现逐字节一致——词原样回显（借用不拷贝，全长不截断）。
+    // 退出码是新增的：**未知命令算失败**（1）。输出字节一个没动，只多写一个状态。
     con_write(c.h, msg(M_UNKNOWN));
     con_write(c.h, c.p.cmd);
     con_write(c.h, msg(M_TRYHELP));
+    c.st.set_status(1);
     true
 }

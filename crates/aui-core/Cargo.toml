@@ -1,0 +1,12 @@
+[package]
+name = "aui-core"
+version = "0.1.0"
+edition = "2021"
+description = "AuroraUI core: length types, geometry, layout and draw commands. No backend, no render."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

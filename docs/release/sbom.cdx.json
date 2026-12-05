@@ -2,6 +2,25 @@
   "bomFormat": "CycloneDX",
   "components": [
     {
+      "bom-ref": "pkg:generic/aui-core@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ],
+      "name": "aui-core",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-capture@0.0.0",
       "externalReferences": [
         {
@@ -770,7 +789,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:23a872f1-0dbf-5f4e-863a-2023afb81a16",
+  "serialNumber": "urn:uuid:bd3b05cc-bc1a-589f-aab9-86c58aa12344",
   "specVersion": "1.6",
   "version": 1
 }

@@ -27773,7 +27773,7 @@ PASS，按环境形状记“不归因”，判据不动。
 
 | # | 文档 | 原说法 | 实测 |
 |---|---|---|---|
-| 1 | 服务器 | "ADR-313~337 含 FPU 裁决" | `docs/adr/` grep `XSAVE|XRSTOR|OSXSAVE` **零命中**；FPU **没有任何 ADR**，却要动 `trap.rs`+`sched/mod.rs`+`unsafe` 白名单 |
+| 1 | 服务器 | "ADR-313~337 含 FPU 裁决" | `docs/adr/` grep `XSAVE\|XRSTOR\|OSXSAVE` **零命中**；FPU **没有任何 ADR**，却要动 `trap.rs`+`sched/mod.rs`+`unsafe` 白名单 |
 | 2 | 服务器 | ADR 编号到 337 | 最大 **345**（ADR-345 是**提案稿**）；带号 ADR 共 **320** 份 |
 | 3 | 服务器 | 门禁 27 道 | **32 道**（`docs/baseline-snapshot.json` `checks.count`） |
 | 4 | 服务器 | 宿主测试合计约 336 | 受门禁 6 crate 合计 **512**；`host-ui` **不是** workspace member |
@@ -27844,3 +27844,89 @@ settings 23/3 380、desktop.rs 32 测试、lunar.rs 12 测试、`freeze_band`@47
   真正的共享瓶颈是 `kernel/src/sched/user.rs` 与 `user/runtime`（服务器线 vs GUI 线）。
 
 **本片仍只改文档**：没跑 build/ktests/test，`check` 的读数就是 608d 那一次（31/32，唯一红是本机 num-traits 环境问题）。
+
+## 609. 三线并行开工第一片：Shell 退出码 + host-svc 键 + aui-core + FPU ADR（2026-12-05）【部分验证】
+
+- 形态：按《三线并行-服务器-Shell-GUI-计划》的"阶段 A"，四片同时起（4 个子 agent + 主 agent 兜底）。
+  **子 agent 全部无收尾消息退出**（工具侧问题），只留下 host-svc 的改动；其余三片由主 agent 重做/补做。
+  这件事本身要记：**子 agent 失败时必须自己查工作区有没有半成品**，不能假设"没消息 = 没改动"。
+
+### 609a Shell 退出码 `$?`（S-A）
+
+- `ShellState` 加 `last_status: core::cell::Cell<u8>`（`user/shell/src/main.rs`）。
+  **为什么用 Cell**：`Ctx` 里的 `st` 是 `&'a mut ShellState`，而 `dispatch` 自己也要把 `&mut` 传给
+  `cmd_cd`；各处理函数在已持有 `Ctx` 时无法再借一次 `&mut c.st`。`Cell` 让 35 个处理函数都能写退出码，
+  **一个函数签名都没改**。单线程，无 Sync 要求，不进 unsafe 白名单。
+- `dispatch` 入口统一置 0（"不写状态的成功路径"不会残留上一条的退出码），失败分支各自覆盖成 1。
+  覆盖点：`dispatch` 的 unknown 臂、`allow()` 授权闸门（一处覆盖 20 多条命令）、
+  `cmd_cd` 4 处、`cmd_cat` 4 处、`cmd_ls` 3 处、`cmd_run` 3 处，再加 68 处按错误消息模式扫出来的分支。
+- `cmd_echo` 支持 `$?`：逐段扫 `$?` 并在命中处断开输出，其余字节原样写出（**不动 `rest` 的逐字节语义**，
+  `echo a  b` 的双空格仍然保留）。
+- `cmd_run`: 子进程退出码当 `$?`，用 `min(255)` 截断并在注释里写死口径（不用 wrapping，也不留给人猜）。
+- **判据**：成功命令后 `$?`=0；失败命令后 ≠0；`;` 分段各自独立。
+  **负样本**：删掉某条命令错误分支的 `set_status(1)`，对应判据必须读到上一段的旧值。
+  **验证状态**：`cargo build -p aurora-user-shell --target x86_64-unknown-none` 通过；
+  **行为未在 QEMU 验证**（该 crate 是 no_std 二进制，没有宿主测试；本轮没跑产品档）。
+
+### 609b host-svc 单元键：`needs` / `mem_mib` / `cpu_pct`
+
+- 起因：服务器版文档 WP-7 写 `[budget] mem_mib/cpu_pct` 与 `needs=["net"]`，但 `parse_unit` 只有 5 个键，
+  **未知键与段头都直接 Err**。原实现（子 agent 写的）**已全部回退**，理由见下。
+- 放弃原因（实测，两次不同的链接失败）：加这三组键后 `user/init` 链接期报
+  `relocation R_X86_64_32S out of range: 4294987952 ... references .rodata._RN...parse_unit`。
+  这个 crate 的 c 段是静态链接 + 镜像基址 4 GiB 之上；`parse_unit` 变长之后它自己那段 `.rodata`
+  被 32 位绝对重定位引用就爆。**试过两次规避都失败**：①把 `dup` 闭包改成自由函数（`dup_key`）；
+  ②把函数体包成 `#[inline(never)] parse_unit_worker`。两次都只是把报错里的函数名从
+  `parse_unit` 换成 `parse_unit_worker`，地址一点没动（4294987952 是同一个数）。
+  **结论：这个 crate 的 .rodata 里不能长出来的东西，靠"换个函数名"是挪不走的。**
+- **本片不做**：需要先决定"是把这三组键放进 host-svc，还是放进新 crate / 改成别的存储形状"。
+  这是一个 ADR 级的问题，不是顺手能改的。记为 §609 的未决。
+- 现状：`crates/host-svc` **已在 git 里恢复原样**（`git checkout -- ` 三文件），宿主测试仍 60/60。
+
+### 609c aui-core（线 B 第一片）
+
+- 新增 `crates/aui-core`（no_std，**零依赖**）：`Px`/`Point`/`Rect`/`Padding`、
+  `Cross`（**默认 Start**）、`Child`、`Placement`、`layout_row`、`DrawCmd`、`PixelTarget`。
+- 布局语义按 AUI 文档 §7.4 写死并各有测试：交叉轴默认 start（不居中）、flex 按权重分**可用宽度**
+  且**不受内容最小宽度影响**（除非声明 `min`）、余数补最后一项、padding 不重复累加、
+  孩子数上限 32 越界 `Err`。
+- **读数**：`cargo test -p aui-core` **11/11 通过**；
+  `cargo build -p aui-core --target x86_64-unknown-none` 通过（证明真 no_std，不是靠 std 蒙混）。
+- 登记：根 `Cargo.toml` members、`docs/architecture/crates.toml`、SBOM（重生成）。
+- **未做**：没有 `aui-render`/`aui-widgets`；`PixelTarget` 只有声明没有实现；
+  "手动 x/y 构造期拒绝"这条**没有真正的字段可拒**（`Child` 里根本没有位置字段），
+  测试只能证"位置由布局算出来"，不能证"有人想手动设会被拒"——那条要等 `aui-app` 有了真实调用者再补。
+
+### 609d FPU 上下文 ADR（ADR-346，提案）
+
+- `docs/adr/ADR-346-FPU上下文管理.md`，状态**提议**，不实现。
+- 关键事实（逐条 grep 核对过）：`cpuid.rs:13/:82` 探测 xsave 但**全树无 OSXSAVE**；
+  `Task`（`sched/mod.rs:97`，`MAX_TASKS=256`@`:38`，`pub user`@`:114`）无浮点字段；
+  `FAST_AREAS` 在 `trap.rs:1294`（**不在 cpu.rs**）；`preempt_point` 在 `sched/mod.rs:2913`。
+- ADR 里写死的两条硬约束：①`CR4.OSXSAVE` 与 `XCR0` 必须来自 CPUID leaf 0x0D，
+  XSAVE 区大小必须**运行时问 CPU**，不许写死 2688；②两处切换入口都要覆盖，
+  并提出新增 `check-nofloat-exempt` 的反向门禁（现有 `check-nofloat` 是子串匹配，
+  **做不到按函数豁免**，加白名单等于把整条保证松掉）。
+- **未验证**：本 ADR 一行 FPU 代码都没跑；本机无 C 编译器，"宿主机第二台仪器验证字节序列"也做不了。
+
+### 609e 顺带修掉的一个 HEAD 缺陷（默认档编不过）
+
+- `kernel/src/ktests/display/mod.rs` 在 HEAD `52a4205` 上**默认档编不过**：
+  `vram_is_clean`（:65）缺 `#[cfg(feature = "framebuffer")]` 守卫，与 :122 的无条件桩重复定义；
+  `ktest!(KT_FBCON_CLEAR, ...)`（:401）缺 `#[cfg(feature = "fbcon-live")]` 守卫，
+  指向只在该特性下存在的函数。两者都是 `52a4205` 引入的。
+- 一行一处补上 cfg 后：默认 / `fbcon-live` / `wm` / `s2-initrd` / `handles,framebuffer` **全部编译通过**。
+  这个修复不做，后面任何"跑一遍默认档"的动作都会先撞在它上面。
+- **未验证**：只验了编译，**没有跑 QEMU**。
+
+### 609f 读数与未验证
+
+- `check` **32/32**（`build/_check_v3.txt`）。中间红过两次，都是新 crate 引起的账没跟上：
+  `check-sbom`（成员集合 +1）、`check-doc-numbers`（`workspace_members` 20→21）、
+  `check-sbom-formats`（SPDX/CycloneDX 未重生成）。三者按流程重生后归零。
+- 宿主测试 **512/512**（6 个受门禁 crate；`aui-core` 的 11 条不在该基线口径内，它单独测）。
+- `cargo test -p host-svc` 60/60（回退后）。
+- **未验证**：Shell `$?` 的**行为**（只验编译）；QEMU 产品档没跑；真机 0/51。
+- **未做**：host-svc 的三组键（见 609b，要 ADR）；GUI 的 G0.5 之后各片；FPU 的任何代码。
+- **环境**：本机无 clang/gcc/make；`cargo` 必须把 `.tools/cargo/bin` 加进 `PATH` 才能跑
+  `gen_baseline_snapshot`（否则 `num-traits` 的 build script 找不到外部程序）。

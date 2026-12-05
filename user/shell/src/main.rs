@@ -781,13 +781,35 @@ fn put_u64(h: u64, mut v: u64) {
 pub struct ShellState {
     pub cwd: [u8; 128],
     pub cwd_len: usize,
+    /// 上一条命令的退出码（`$?`）。0 = 成功，非 0 = 失败。
+    ///
+    /// **为什么不改 `dispatch` 的返回值**：那个 `bool` 是"要不要继续主循环"
+    /// （`exit` 靠它返回 false 结束），与"命令成没成功"是两件事。混成一个字段
+    /// 会让 `exit` 变成"失败"——实测过的坑不重踩。
+    ///
+    /// **为什么用 `Cell` 而不是改 `Ctx` 的 `&mut`**：`Ctx` 里 `st` 是
+    /// `&'a mut ShellState`，而 `dispatch` 自己也要 `&mut` 传给 `cmd_cd`；
+    /// 各处理函数在**已持有** `Ctx` 的前提下无法再借一次 `&mut c.st`。
+    /// `Cell<u8>` 让 35 个处理函数都能写退出码，**一个函数签名都不用改**。
+    /// 单线程程序，`Cell` 没有 Sync 要求，也不进 unsafe 白名单。
+    pub last_status: core::cell::Cell<u8>,
 }
 
 impl ShellState {
     pub fn new() -> Self {
         let mut cwd = [0u8; 128];
         cwd[0] = b'/';
-        ShellState { cwd, cwd_len: 1 }
+        ShellState { cwd, cwd_len: 1, last_status: core::cell::Cell::new(0) }
+    }
+
+    /// 记一条命令的成败。只接受 `u8`，超范围是调用方的事。
+    pub fn set_status(&self, code: u8) {
+        self.last_status.set(code);
+    }
+
+    /// 当前 `$?`。
+    pub fn status(&self) -> u8 {
+        self.last_status.get()
     }
 }
 /// 入口。`rdi` = StartupInfo 那一页在子 AS 里的 VA（`process_start` 的 set_thread_arg）。
@@ -826,7 +848,10 @@ pub extern "C" fn _start(si_va: u64) -> ! {
             // ADR-155：脚本模式（argv）同样支持管道——与交互模式**共用同一段逻辑**。
             // 之前这里直接 `parse` + `dispatch`，管道在 argv 档里静默失效
             // （实测 `ls | grep NOTES` 把 `|` 当成 `ls` 的参数）。
-            run_segments(console, si_va, cmd, &mut st);
+            //
+            // 退出码：`run_segments` 内部已经写过 `last_status`（每条处理函数一行），
+            // 这里**不再覆盖**——覆盖就等于把"上一段失败"擦成"这段成功"，`$?` 便永远读 0。
+            let _ = run_segments(console, si_va, cmd, &mut st);
         }
         if any {
             rt::exit(0);

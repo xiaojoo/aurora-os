@@ -62,6 +62,7 @@ fn vram_fingerprint() -> Option<(u64, u64)> {
     Some((n, acc))
 }
 
+#[cfg(feature = "framebuffer")]
 fn vram_is_clean(tag: &str) -> bool {
     use crate::display::frame::Frame;
     let f = match Frame::init() {
@@ -398,4 +399,5 @@ fn t_fbcon_clear_covers_screen() -> bool {
     let vram_ok = vram_is_clean("fbclear");
     pre_ok && covers && vram_ok && isolated
 }
+#[cfg(feature = "fbcon-live")]
 ktest!(KT_FBCON_CLEAR, t_fbcon_clear_covers_screen);

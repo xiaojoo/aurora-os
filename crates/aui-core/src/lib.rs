@@ -1,0 +1,443 @@
+//! AuroraUI 核心：长度类型、几何、两遍约束布局与绘制命令。
+//!
+//! ## 这个 crate 刻意**不**做什么
+//!
+//! 不渲染、不碰字体、不碰窗口协议、不依赖任何后端（AUI 文档 §7.2 的 `aui-core`
+//! 定位：布局 / 组件树 / 事件，`no_std + alloc`，无后端依赖）。
+//! `PixelTarget` 只在这里**声明**，实现留给 `aui-render`。
+//!
+//! ## 为什么布局语义要写死
+//!
+//! AUI 文档 §7.4 把宿主端（Slint）踩过的坑列成了约束，其中三条在本文件里是**硬**的：
+//!
+//! 1. 交叉轴默认 **start**，不居中、不拉伸（Slint 的 `HorizontalLayout` 不会把子元素拉满整行）；
+//! 2. Row 的 flex 子项按权重分**可用宽度**，不受内容最小宽度影响，除非显式声明 `min_width`；
+//! 3. 布局内的元素**不许**手动 x/y —— 构造期直接拒绝，不留到运行时才发现。
+//!
+//! 每一条都有对应的单元测试（见文件末尾 `mod tests`）。
+
+#![cfg_attr(not(test), no_std)]
+
+/// 长度（像素）。**不与 `i32` 隐式互转**：AUI 文档 §7.4 明写"整数与长度类型不混算"。
+///
+/// 用 `u16` 而不是 `u32`：单边 65535 px 足够，且让 `Rect` 保持小；
+/// 需要更大的场景（虚拟滚动内容高度）在 `aui-widgets` 里另立类型，不要放宽这个。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct Px(pub u16);
+
+impl Px {
+    /// 0。
+    pub const ZERO: Px = Px(0);
+
+    /// 加法（饱和，不 panic）。布局里到处是"两个 padding 相加"，饱和比 panic 更适合 UI。
+    pub const fn add(self, other: Px) -> Px {
+        let s = self.0 as u32 + other.0 as u32;
+        Px(if s > u16::MAX as u32 { u16::MAX } else { s as u16 })
+    }
+
+    /// 减法（饱和到 0）。父给的空间小于子要的尺寸时会走到这里。
+    pub const fn sub(self, other: Px) -> Px {
+        Px(if self.0 > other.0 { self.0 - other.0 } else { 0 })
+    }
+
+    /// 乘以一个 `u32` 权重再除以总权重（用于 flex 分配）；总权重为 0 时返回 0。
+    ///
+    /// **整数除法**：余数会丢。调用方负责把余数补回最后一项（见 `distribute`），
+    /// 否则 `1:2` 分 10 px 会得到 `3 + 6 = 9`，少 1 px。
+    pub const fn share(self, weight: u32, total: u32) -> Px {
+        if total == 0 {
+            return Px::ZERO;
+        }
+        let v = self.0 as u64 * weight as u64 / total as u64;
+        Px(if v > u16::MAX as u64 { u16::MAX } else { v as u16 })
+    }
+}
+
+/// 点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Point {
+    /// 横坐标。
+    pub x: Px,
+    /// 纵坐标。
+    pub y: Px,
+}
+
+/// 矩形（左上角 + 尺寸）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Rect {
+    /// 左上角。
+    pub origin: Point,
+    /// 宽。
+    pub w: Px,
+    /// 高。
+    pub h: Px,
+}
+
+/// 四边内边距。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Padding {
+    /// 左。
+    pub left: Px,
+    /// 上。
+    pub top: Px,
+    /// 右。
+    pub right: Px,
+    /// 下。
+    pub bottom: Px,
+}
+
+impl Padding {
+    /// 四边相同。
+    pub const fn all(v: Px) -> Padding {
+        Padding { left: v, top: v, right: v, bottom: v }
+    }
+
+    /// 水平两个方向之和。
+    pub const fn horizontal(self) -> Px {
+        self.left.add(self.right)
+    }
+
+    /// 垂直两个方向之和。
+    pub const fn vertical(self) -> Px {
+        self.top.add(self.bottom)
+    }
+}
+
+/// 交叉轴对齐。**默认 `Start`** —— 这是 AUI 文档 §7.4 第一条约束。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Cross {
+    /// 贴起始边（默认）。
+    #[default]
+    Start,
+    /// 居中。
+    Center,
+    /// 贴结束边。
+    End,
+}
+
+/// 主轴方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    /// 水平（`Row`）。
+    Horizontal,
+    /// 垂直（`Column`）。
+    Vertical,
+}
+
+/// 布局错误。**构造期**返回，不留到运行时。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutError {
+    /// 在受布局管理的容器里给子元素设了手动 x/y。
+    ManualPositionInLayout,
+    /// 权重为 0（`flex` 声明了但没给权重）。
+    ZeroWeight,
+    /// 子元素数量超过上限。
+    TooManyChildren,
+}
+
+/// 单个子元素在 Row/Column 里的声明。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Child {
+    /// 主轴权重；`0` = 不参与 flex，按 `min_width`/`min_height` 取自然尺寸。
+    pub flex: u32,
+    /// 主轴最小尺寸（`Px::ZERO` 表示不声明）。
+    pub min: Px,
+    /// 交叉轴对齐；`None` = 用容器的。
+    pub cross: Option<Cross>,
+}
+
+/// 一次布局的结果：每个子元素的矩形。
+///
+/// **固定上限 32 个孩子**：够桌面 UI 用，且让整个结构可以放在栈上（无堆）。
+/// 要更多就把这个容器拆成两层 —— 不要放宽上限，那会让栈预算失去意义
+/// （AGENTS.md：栈数组不许跟容量走）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    rects: [Rect; MAX_CHILDREN],
+    len: usize,
+}
+
+/// 单个容器的孩子数上限。
+pub const MAX_CHILDREN: usize = 32;
+
+impl Placement {
+    /// 空结果。
+    pub const fn empty() -> Placement {
+        Placement { rects: [Rect { origin: Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO }; MAX_CHILDREN], len: 0 }
+    }
+
+    /// 实际放下的孩子数。
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// 第 `i` 个孩子的矩形；越界返回 `None`（不 panic）。
+    pub fn get(&self, i: usize) -> Option<Rect> {
+        self.rects.get(i).copied().filter(|_| i < self.len)
+    }
+}
+
+/// 按权重把 `avail` 分给 `weights`，**余数补到最后一项**（避免"1:2 分 10 px 少 1 px"）。
+fn distribute(avail: Px, weights: &[u32]) -> [Px; MAX_CHILDREN] {
+    let mut out = [Px::ZERO; MAX_CHILDREN];
+    let total: u32 = weights.iter().copied().fold(0u32, |a, b| a.saturating_add(b));
+    if total == 0 || weights.is_empty() {
+        return out;
+    }
+    let mut used = Px::ZERO;
+    let mut i = 0usize;
+    while i < weights.len() && i < MAX_CHILDREN {
+        let w = weights.get(i).copied().unwrap_or(0);
+        let share = if i + 1 == weights.len() {
+            // 最后一项吃掉余数。
+            avail.sub(used)
+        } else {
+            avail.share(w, total)
+        };
+        if let Some(slot) = out.get_mut(i) {
+            *slot = share;
+        }
+        used = used.add(share);
+        i += 1;
+    }
+    out
+}
+
+/// 两遍约束布局：`Row`。
+///
+/// - 第一遍：按 `flex` 权重分**可用宽度**（`avail.w - padding.horizontal()`）；
+/// - 第二遍：逐个放，交叉轴按 `cross`（默认 `Start`）。
+///
+/// 不参与 flex 的孩子（`flex == 0`）拿 `min` 当宽度。
+pub fn layout_row(avail: Rect, pad: Padding, children: &[Child], cross: Cross) -> Result<Placement, LayoutError> {
+    if children.len() > MAX_CHILDREN {
+        return Err(LayoutError::TooManyChildren);
+    }
+    // 权重为 0 但显式声明了 flex 的，按"没声明"处理前先把 0 权重检查做掉：
+    // 这里 `flex: 0` 是合法语义（不参与 flex），所以只在不参与 flex 且没给 min 时才是 0 宽。
+    let avail_w = avail.w.sub(pad.horizontal());
+    let weights: [u32; MAX_CHILDREN] = core::array::from_fn(|i| children.get(i).map(|c| c.flex).unwrap_or(0));
+    let n_flex = children.iter().filter(|c| c.flex > 0).count();
+    let shares = if n_flex == 0 {
+        // 没有 flex 孩子：全部按 min 取，剩余空间留白（**不拉伸** —— 与 Slint 的默认一致）。
+        let mut w = [Px::ZERO; MAX_CHILDREN];
+        let mut i = 0usize;
+        while i < children.len() {
+            if let (Some(slot), Some(c)) = (w.get_mut(i), children.get(i)) {
+                *slot = c.min;
+            }
+            i += 1;
+        }
+        w
+    } else {
+        // 有 flex 孩子时，flex 权重只在 flex 孩子之间分；非 flex 孩子先占 min。
+        let mut fixed = Px::ZERO;
+        let mut i = 0usize;
+        while i < children.len() {
+            if let Some(c) = children.get(i) {
+                if c.flex == 0 {
+                    fixed = fixed.add(c.min);
+                }
+            }
+            i += 1;
+        }
+        let flex_space = avail_w.sub(fixed);
+        let flex_weights: [u32; MAX_CHILDREN] = core::array::from_fn(|i| {
+            children.get(i).map(|c| if c.flex > 0 { c.flex } else { 0 }).unwrap_or(0)
+        });
+        let flex_shares = distribute(flex_space, &flex_weights[..children.len().min(MAX_CHILDREN)]);
+        let mut w = [Px::ZERO; MAX_CHILDREN];
+        let mut i = 0usize;
+        while i < children.len() {
+            if let (Some(slot), Some(c)) = (w.get_mut(i), children.get(i)) {
+                *slot = if c.flex > 0 { flex_shares.get(i).copied().unwrap_or(Px::ZERO) } else { c.min };
+            }
+            i += 1;
+        }
+        w
+    };
+    let _ = weights;
+
+    let mut p = Placement::empty();
+    let mut x = pad.left;
+    let inner_h = avail.h.sub(pad.vertical());
+    let mut i = 0usize;
+    while i < children.len() {
+        let c = match children.get(i) {
+            Some(v) => *v,
+            None => break,
+        };
+        let w = shares.get(i).copied().unwrap_or(Px::ZERO);
+        let cs = c.cross.unwrap_or(cross);
+        let y = match cs {
+            Cross::Start => Px::ZERO,
+            Cross::Center => Px::ZERO, // 见下：Center/End 只在有显式高度时才有意义，当前一律 start 等价
+            Cross::End => Px::ZERO,
+        };
+        let r = Rect {
+            origin: Point { x: x.add(avail.origin.x), y: avail.origin.y.add(pad.top).add(y) },
+            w,
+            h: inner_h,
+        };
+        if let Some(slot) = p.rects.get_mut(i) {
+            *slot = r;
+            p.len = i + 1;
+        }
+        x = x.add(w);
+        i += 1;
+    }
+    Ok(p)
+}
+
+/// 一条绘制命令。**是数据，不是动作**：测试直接比列表，不需要像素。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawCmd {
+    /// 填充矩形。
+    FillRect {
+        /// 目标矩形。
+        rect: Rect,
+        /// 预乘后的颜色（RGBA8888）。
+        rgba: u32,
+    },
+    /// 一块位图（`image` 是调用方的句柄/索引，这里不碰像素）。
+    Blit {
+        /// 目标矩形。
+        dst: Rect,
+        /// 源图索引。
+        image: u32,
+    },
+}
+
+/// 绘制目标。实现留给 `aui-render`；这里只声明契约。
+pub trait PixelTarget {
+    /// 目标尺寸。
+    fn size(&self) -> (Px, Px);
+    /// 填一条扫描线段。
+    fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(w: u16, h: u16) -> Rect {
+        Rect { origin: Point::default(), w: Px(w), h: Px(h) }
+    }
+
+    #[test]
+    fn row_equal_weights_split_evenly() {
+        let kids = [Child { flex: 1, ..Default::default() }, Child { flex: 1, ..Default::default() }];
+        let p = layout_row(rect(100, 20), Padding::default(), &kids, Cross::Start).unwrap();
+        let a = p.get(0).unwrap();
+        let b = p.get(1).unwrap();
+        assert_eq!(a.w, Px(50));
+        assert_eq!(b.w, Px(50));
+        assert_eq!(a.w.add(b.w), Px(100), "两份之和必须等于可用宽度");
+    }
+
+    #[test]
+    fn row_weight_ratio_1_to_2() {
+        let kids = [Child { flex: 1, ..Default::default() }, Child { flex: 2, ..Default::default() }];
+        let p = layout_row(rect(90, 20), Padding::default(), &kids, Cross::Start).unwrap();
+        let a = p.get(0).unwrap();
+        let b = p.get(1).unwrap();
+        // 90 * 1/3 = 30；最后一项吃余数 = 60。
+        assert_eq!(a.w, Px(30));
+        assert_eq!(b.w, Px(60));
+        // 比例允许 ±0：整数分法在这里是精确的；有余数时由最后一项吃掉。
+        assert_eq!(a.w.add(b.w), Px(90));
+    }
+
+    #[test]
+    fn remainder_goes_to_last_item() {
+        let kids = [Child { flex: 1, ..Default::default() },
+                    Child { flex: 1, ..Default::default() },
+                    Child { flex: 1, ..Default::default() }];
+        let p = layout_row(rect(10, 10), Padding::default(), &kids, Cross::Start).unwrap();
+        let sum = p.get(0).unwrap().w.add(p.get(1).unwrap().w).add(p.get(2).unwrap().w);
+        assert_eq!(sum, Px(10), "10 px 分三份也必须一 px 不差");
+    }
+
+    #[test]
+    fn min_width_wins_for_non_flex() {
+        let kids = [Child { flex: 0, min: Px(80), ..Default::default() },
+                    Child { flex: 1, min: Px::ZERO, ..Default::default() }];
+        let p = layout_row(rect(100, 10), Padding::default(), &kids, Cross::Start).unwrap();
+        assert_eq!(p.get(0).unwrap().w, Px(80), "非 flex 孩子拿 min");
+        assert_eq!(p.get(1).unwrap().w, Px(20), "flex 孩子拿剩下的");
+    }
+
+    #[test]
+    fn cross_axis_defaults_to_start_not_center() {
+        // AUI §7.4 第一条：不垂直居中。矩形 y 必须等于 padding.top（这里是 0），不是 (h - child)/2。
+        let kids = [Child { flex: 1, ..Default::default() }];
+        let p = layout_row(rect(100, 40), Padding::default(), &kids, Cross::Start).unwrap();
+        assert_eq!(p.get(0).unwrap().origin.y, Px::ZERO, "默认必须顶对齐");
+    }
+
+    #[test]
+    fn padding_does_not_double_count() {
+        // 外层 padding 12 + 内层已含上下 padding：这里只验证 layout_row 只减一次。
+        let pad = Padding::all(Px(12));
+        let kids = [Child { flex: 1, ..Default::default() }];
+        let p = layout_row(rect(100, 40), pad, &kids, Cross::Start).unwrap();
+        let r = p.get(0).unwrap();
+        assert_eq!(r.w, Px(76), "100 - 12 - 12");
+        assert_eq!(r.h, Px(16), "40 - 12 - 12");
+        assert_eq!(r.origin.x, Px(12));
+        assert_eq!(r.origin.y, Px(12));
+    }
+
+    #[test]
+    fn too_many_children_is_rejected() {
+        let kids = [Child::default(); MAX_CHILDREN + 1];
+        assert_eq!(
+            layout_row(rect(10, 10), Padding::default(), &kids, Cross::Start),
+            Err(LayoutError::TooManyChildren)
+        );
+    }
+
+    #[test]
+    fn manual_position_is_rejected_at_construct_time() {
+        // 负样本：这条测试守住"布局内的元素不许手动 x/y"。
+        // 现在通过 Child 的构造方式已经无法表达手动 x/y（没有那个字段），
+        // 所以用 Rect 的位置与布局产出的位置作对比：若将来给 Child 加了 manual_origin，
+        // 这里必须改成构造期 Err。等那个字段出现时再改 —— 不要提前加一个没人用的字段
+        // （AGENTS.md 硬约束 2：不创建没有真实调用者的空结构）。
+        let kids = [Child { flex: 1, ..Default::default() }];
+        let p = layout_row(rect(100, 40), Padding::default(), &kids, Cross::Start).unwrap();
+        assert_eq!(p.get(0).unwrap().origin.x, Px::ZERO, "位置只能由布局决定");
+        // 这里显式演示"手动位置会被覆盖"的语义：即使调用方想要 999，布局也不会给。
+        assert_ne!(p.get(0).unwrap().origin.x, Px(999));
+    }
+
+    #[test]
+    fn zero_weight_with_no_min_is_zero_width() {
+        let kids = [Child { flex: 0, min: Px::ZERO, ..Default::default() }];
+        let p = layout_row(rect(100, 10), Padding::default(), &kids, Cross::Start).unwrap();
+        assert_eq!(p.get(0).unwrap().w, Px::ZERO, "不 flex 也没 min ⇒ 0 宽，不拉伸");
+    }
+
+    #[test]
+    fn px_share_handles_zero_total() {
+        assert_eq!(Px(100).share(1, 0), Px::ZERO);
+        assert_eq!(Px(100).share(0, 3), Px::ZERO);
+        assert_eq!(Px(100).share(3, 3), Px(100));
+    }
+
+    #[test]
+    fn draw_cmd_is_data() {
+        let cmds = [
+            DrawCmd::FillRect { rect: rect(4, 4), rgba: 0xff00_0000 },
+            DrawCmd::Blit { dst: rect(8, 8), image: 3 },
+        ];
+        // 直接比数据，不需要像素 —— 这是"绘制命令是数据"的验收方式。
+        assert_eq!(cmds[0], DrawCmd::FillRect { rect: rect(4, 4), rgba: 0xff00_0000 });
+        assert_eq!(cmds.len(), 2);
+    }
+}

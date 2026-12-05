@@ -25,6 +25,11 @@ crate.host-aurorafs = "host-aurorafs"
 # S7（ADR-283）：KVM pvclock 共享页稳定读取与纯时间换算。
 crate.host-pvclock = "host-pvclock"
 
+# AUI 线 B（AUI 方案 §7.2）的第一片：渲染无关的核心（长度类型/几何/两遍约束布局/绘制命令）。
+# no_std + alloc，**零外部依赖**；`PixelTarget` 只声明契约，实现留给 aui-render。
+# 它今天**没有内核调用者**——这是"线 B 骨架"本身，不是空壳：布局语义已用 11 条宿主测试钉住。
+crate.aui-core = "aui-core"
+
 # M4-2：第一个用户程序的**产物**包。它不是库、没有 api/impl 之分，
 # 登记它是为了让 §2.5 R10 的双向比对覆盖到"仓库里存在的包都必须有说明"这条。
 crate.aurora-user-hello = "aurora-user-hello"
