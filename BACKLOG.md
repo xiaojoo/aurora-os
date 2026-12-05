@@ -27637,3 +27637,24 @@ PASS，按环境形状记“不归因”，判据不动。
   REQ-404 evidence 改为「机制已交付，但生产 root 钥匙未提供，两个锚点仍是测试种子」；
   ADR-343 未决 4 标记已实施（保留编号让追踪链不断）。
   `check` 31/31。**这只是文档与事实对齐，没有新增代码或判据。**
+- **跨多代换根：纠正误判并落地（ADR-343 实施补记 3，2026-12-05）【已验证，check 31/31，QEMU PASS】**
+  **先纠正前一次的错误记录**：补记 2 后曾尝试跨多代换根（root 不在锚点集里，靠已知锚点签的过渡层背书），
+  当时判为「安全回归、自指漏洞」并回退、在 BACKLOG 记了「已回退」。**那个判断是错的**。
+  - 自指漏洞＝用**被验证对象自己提供**的锚点验它自己（自带公钥+锚点+签名三者自洽）；
+  - 本设计＝用**内核内置锚点**验过渡层，攻击者没有那把私钥，造不出合法过渡层；
+  - 重放旧过渡层也不行（payload 绑定旧 root 层头 sha256，抗原像）。
+  **这次按正确方式重做：先写四条负样本/正样本，再实现**：
+  | 用例 | 期望 | 实测 |
+  |---|---|---|
+  | 陌生 key 签 root + 内置锚点签指向它的过渡层 | 通过 | 通过 |
+  | root 与过渡层都陌生 key 签（无内置锚点背书） | `Signature` | `Signature` |
+  | 过渡层内置锚点签、payload 指向别的 root | `DigestMismatch` | `DigestMismatch` |
+  | 陌生 root、无过渡层 | `Signature` | `Signature` |
+  **实现**：抽出 `verify_chain_core()`（解码+结构校验+下层按授权表验签，不含 root），
+  `verify_chain_full` 与 `verify_chain_full_with_transition` 共用；
+  后者按 `direct` 三路：`Some(0)` 最旧直签过渡区必须全零、`Some(i)` 较新直签要更旧锚点背书、
+  `None` 跨多代要任一内置锚点签的过渡层且 payload 指向当前 root。
+  `check-rotation-isolation` 的判据目标随公共逻辑移到 `verify_chain_core`（判据内容不变）。
+  **读数**：host-aurorafs 167 passed（+4）；check 31/31；QEMU run-21955 ktests 99/99 PASS(33)。
+  **仍未做**：①生产 root 钥匙保管（两锚点仍测试种子）；②多签阈值（决策 4 不做）；
+  ③TPM NV/eFuse 存锚点（真机零条已测）。

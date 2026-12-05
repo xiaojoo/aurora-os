@@ -911,31 +911,46 @@ pub fn verify_chain_full_with_transition(
     floors: [u64; 4],
     root_anchors: &[&[u8; DIGEST_BYTES]],
 ) -> Result<Verified, ChainError> {
-    let verified = verify_chain_full(bytes, floors, root_anchors)?;
+    let (verified, root_parts) = verify_chain_core(bytes, floors)?;
     if root_anchors.is_empty() { return Err(ChainError::Shape); }
-    let root_parts = decode_layer_full(bytes.root).map_err(|_| ChainError::Shape)?;
-    let signed_by = root_anchors
-        .iter()
-        .position(|a| verify_layer_signature(&root_parts.layer, root_parts.sig, root_parts.pk, a).is_ok())
-        .ok_or(ChainError::Signature)?;
-    if signed_by == 0 {
-        if !transition_is_absent(transition) { return Err(ChainError::Shape); }
-        return Ok(verified);
-    }
-    if transition_is_absent(transition) { return Err(ChainError::Signature); }
-    let tr_parts = decode_layer_full(transition).map_err(|_| ChainError::Shape)?;
-    let old_anchors = &root_anchors[..signed_by];
-    if !old_anchors.iter().any(|a| {
-        verify_layer_signature(&tr_parts.layer, tr_parts.sig, tr_parts.pk, a).is_ok()
-    }) { return Err(ChainError::Signature); }
+
+    // 当前 root 由哪把内置锚点直接签过；None = 不在锚点集里（跨多代）
+    let direct = root_anchors.iter().position(|a| {
+        verify_layer_signature(&root_parts.layer, root_parts.sig, root_parts.pk, a).is_ok()
+    });
+
     let mut root_hdr = [0u8; SECTOR_BYTES];
     encode_layer(&root_parts.layer, &mut root_hdr).map_err(|_| ChainError::Shape)?;
-    if tr_parts.layer.payload_digest != crate::sha256::digest(&root_hdr) {
-        return Err(ChainError::DigestMismatch);
-    }
-    Ok(verified)
-}
+    let root_hdr_digest = crate::sha256::digest(&root_hdr);
 
+    match direct {
+        Some(0) => {
+            if !transition_is_absent(transition) { return Err(ChainError::Shape); }
+            Ok(verified)
+        }
+        Some(i) => {
+            if transition_is_absent(transition) { return Err(ChainError::Signature); }
+            let tr = decode_layer_full(transition).map_err(|_| ChainError::Shape)?;
+            let older = &root_anchors[..i];
+            if !older.iter().any(|a| verify_layer_signature(&tr.layer, tr.sig, tr.pk, a).is_ok()) {
+                return Err(ChainError::Signature);
+            }
+            if tr.layer.payload_digest != root_hdr_digest { return Err(ChainError::DigestMismatch); }
+            Ok(verified)
+        }
+        None => {
+            // 跨多代：root 不在锚点集里。必须有内置锚点签过的过渡层，
+            // 且过渡层 payload 指向当前 root 层头摘要。
+            if transition_is_absent(transition) { return Err(ChainError::Signature); }
+            let tr = decode_layer_full(transition).map_err(|_| ChainError::Shape)?;
+            if !root_anchors.iter().any(|a| verify_layer_signature(&tr.layer, tr.sig, tr.pk, a).is_ok()) {
+                return Err(ChainError::Signature);
+            }
+            if tr.layer.payload_digest != root_hdr_digest { return Err(ChainError::DigestMismatch); }
+            Ok(verified)
+        }
+    }
+}
 /// 逐层拆 + 结构校验 + 真实验签。**任一层失败即整体失败**。
 ///
 /// `root_anchors` 是**内置锚点集合**（ADR-343：旧 + 新两把 root 公钥摘要）。
@@ -956,6 +971,17 @@ pub fn verify_chain_full(
     floors: [u64; 4],
     root_anchors: &[&[u8; DIGEST_BYTES]],
 ) -> Result<Verified, ChainError> {
+    let (verified, root_parts) = verify_chain_core(bytes, floors)?;
+    if !root_anchors.iter().any(|a| {
+        verify_layer_signature(&root_parts.layer, root_parts.sig, root_parts.pk, a).is_ok()
+    }) { return Err(ChainError::Signature); }
+    Ok(verified)
+}
+
+fn verify_chain_core(
+    bytes: ChainBytes<'_>,
+    floors: [u64; 4],
+) -> Result<(Verified, LayerParts<'_>), ChainError> {
     let root_parts = decode_layer_full(bytes.root).map_err(|_| ChainError::Shape)?;
     let targets_parts = decode_layer_full(bytes.targets).map_err(|_| ChainError::Shape)?;
     let snapshot_parts = decode_layer_full(bytes.snapshot).map_err(|_| ChainError::Shape)?;
@@ -972,13 +998,6 @@ pub fn verify_chain_full(
     // 先跑结构校验（同一份代码，不复制判据）
     let verified = verify_chain(&chain, &auth, &revoked, floors)?;
 
-    // root：由内置锚点集合里的**任意一把**签过即合法（ADR-343 决策 1）。
-    // 这允许换根过渡期同时认识旧/新 root；陌生钥签的仍被拒。
-    if !root_anchors.iter().any(|a| {
-        verify_layer_signature(&root_parts.layer, root_parts.sig, root_parts.pk, a).is_ok()
-    }) {
-        return Err(ChainError::Signature);
-    }
     // 其余三层：用**授权表里该角色的公钥摘要**核
     let rest: [(&LayerParts, Role); 3] = [
         (&targets_parts, Role::Targets),
@@ -998,8 +1017,9 @@ pub fn verify_chain_full(
             return Err(ChainError::Signature);
         }
     }
-    Ok(verified)
+    Ok((verified, root_parts))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1874,5 +1894,119 @@ mod tests {
         let transition = &region[TUF_REGION_SECTORS * SECTOR_BYTES..];
         let a = [&anchors[0], &anchors[1]];
         assert_eq!(verify_chain_full_with_transition(chain, transition, [0; 4], &a), Err(ChainError::Signature));
+    }
+    // ---- ADR-343 补记 3：跨多代换根（root 不在锚点集里）----
+
+    /// 造一条 root 由 `root_seed` 签、过渡层由 `tr_seed` 签的链。
+    /// `tr_seed=None` 表示无过渡层；`tr_payload_override` 可造「过渡层指向别的 root」的攻击。
+    /// 返回的 anchors 只含 v1（内置锚点）：调用方按需要传子集。
+    fn multigen_chain(
+        root_seed: &[u8; DIGEST_BYTES],
+        tr_seed: Option<&[u8; DIGEST_BYTES]>,
+        tr_payload_override: Option<[u8; DIGEST_BYTES]>,
+    ) -> ([u8; TUF_REGION_TOTAL_SECTORS * SECTOR_BYTES], [u8; DIGEST_BYTES]) {
+        let mut region = [0u8; TUF_REGION_TOTAL_SECTORS * SECTOR_BYTES];
+        let auth = auth_all(3, &[KEY_B], &[KEY_B], &[KEY_B]);
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+
+        let mut root_pk = [0u8; LAMPORT_PK_BYTES];
+        crate::lamport::derive_pk(root_seed, &mut root_pk);
+        let root_digest = crate::sha256::digest(&root_pk);
+        let root_layer = SignedRole { role: Role::Root, version: 3, signer: KEY_A, payload_digest: auth.digest(), pk_anchor: root_digest };
+        let mut root_sig = [0u8; LAMPORT_SIG_BYTES];
+        sign_role(root_seed, &root_layer, &mut root_sig);
+        encode_layer_full(&root_layer, &root_sig, &root_pk, &mut region[..l]).expect("root");
+
+        let others = [
+            (SignedRole { role: Role::Targets, version: 7, signer: KEY_B, payload_digest: IMAGE, pk_anchor: anchor_of(Role::Targets) }, seed_of(Role::Targets)),
+            (SignedRole { role: Role::Snapshot, version: 7, signer: KEY_B, payload_digest: version_digest(Role::Targets, 7), pk_anchor: anchor_of(Role::Snapshot) }, seed_of(Role::Snapshot)),
+            (SignedRole { role: Role::Timestamp, version: 7, signer: KEY_B, payload_digest: version_digest(Role::Snapshot, 7), pk_anchor: anchor_of(Role::Timestamp) }, seed_of(Role::Timestamp)),
+        ];
+        for (i, (layer, seed)) in others.iter().enumerate() {
+            let mut pk = [0u8; LAMPORT_PK_BYTES];
+            crate::lamport::derive_pk(seed, &mut pk);
+            let mut sig = [0u8; LAMPORT_SIG_BYTES];
+            sign_role(seed, layer, &mut sig);
+            let at = (i + 1) * l;
+            encode_layer_full(layer, &sig, &pk, &mut region[at..at + l]).expect("layer");
+        }
+        let mut auth_sector = [0u8; SECTOR_BYTES];
+        let mut revoke_sector = [0u8; SECTOR_BYTES];
+        encode_auth(&auth, &mut auth_sector).expect("auth");
+        encode_revocation(&RevocationList::EMPTY, &mut revoke_sector).expect("revoke");
+        region[4 * l..4 * l + SECTOR_BYTES].copy_from_slice(&auth_sector);
+        region[4 * l + SECTOR_BYTES..4 * l + 2 * SECTOR_BYTES].copy_from_slice(&revoke_sector);
+
+        if let Some(tr_seed) = tr_seed {
+            let mut root_hdr = [0u8; SECTOR_BYTES];
+            encode_layer(&root_layer, &mut root_hdr).expect("hdr");
+            let payload = tr_payload_override.unwrap_or(crate::sha256::digest(&root_hdr));
+            let tr = SignedRole { role: Role::Root, version: 3, signer: KEY_A, payload_digest: payload, pk_anchor: [0u8; DIGEST_BYTES] };
+            let mut tr_sig = [0u8; LAMPORT_SIG_BYTES];
+            sign_role(tr_seed, &tr, &mut tr_sig);
+            let mut tr_pk = [0u8; LAMPORT_PK_BYTES];
+            crate::lamport::derive_pk(tr_seed, &mut tr_pk);
+            let tr_digest = crate::sha256::digest(&tr_pk);
+            let mut tr2 = tr; tr2.pk_anchor = tr_digest;
+            let mut tr_sig2 = [0u8; LAMPORT_SIG_BYTES];
+            sign_role(tr_seed, &tr2, &mut tr_sig2);
+            let at = TUF_REGION_SECTORS * SECTOR_BYTES;
+            encode_layer_full(&tr2, &tr_sig2, &tr_pk, &mut region[at..at + l]).expect("transition");
+        }
+        (region, root_digest)
+    }
+
+    /// root 不在锚点集里，但内置锚点签了指向它的过渡层 ⇒ 通过（跨多代换根）。
+    #[test]
+    fn multigen_root_with_valid_transition_is_accepted() {
+        let v1 = seed_of(Role::Root);
+        let v3 = [7u8; DIGEST_BYTES];
+        let (region, _) = multigen_chain(&v3, Some(&v1), None);
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let chain = ChainBytes { root: &region[..l], targets: &region[l..2*l], snapshot: &region[2*l..3*l], timestamp: &region[3*l..4*l], auth: &region[4*l..4*l+SECTOR_BYTES], revoked: &region[4*l+SECTOR_BYTES..4*l+2*SECTOR_BYTES] };
+        let transition = &region[TUF_REGION_SECTORS * SECTOR_BYTES..];
+        let a = [anchor_of(Role::Root)];
+        let aa = [&a[0]];
+        assert!(verify_chain_full_with_transition(chain, transition, [0; 4], &aa).is_ok());
+    }
+
+    /// 攻击 A：root 与过渡层都是陌生 key 签的（没有内置锚点背书）⇒ 必须拒。
+    #[test]
+    fn multigen_attack_both_keys_unknown_is_rejected() {
+        let evil = [0xEEu8; DIGEST_BYTES];
+        let (region, _) = multigen_chain(&evil, Some(&evil), None);
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let chain = ChainBytes { root: &region[..l], targets: &region[l..2*l], snapshot: &region[2*l..3*l], timestamp: &region[3*l..4*l], auth: &region[4*l..4*l+SECTOR_BYTES], revoked: &region[4*l+SECTOR_BYTES..4*l+2*SECTOR_BYTES] };
+        let transition = &region[TUF_REGION_SECTORS * SECTOR_BYTES..];
+        let a = [anchor_of(Role::Root)];
+        let aa = [&a[0]];
+        assert_eq!(verify_chain_full_with_transition(chain, transition, [0; 4], &aa), Err(ChainError::Signature));
+    }
+
+    /// 攻击 B：过渡层由内置锚点签，但 payload 指向**别的 root**（重放/错绑）⇒ 必须拒。
+    #[test]
+    fn multigen_attack_transition_points_to_other_root_is_rejected() {
+        let v1 = seed_of(Role::Root);
+        let evil = [0xEEu8; DIGEST_BYTES];
+        let (region, _) = multigen_chain(&evil, Some(&v1), Some([0xAB; DIGEST_BYTES]));
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let chain = ChainBytes { root: &region[..l], targets: &region[l..2*l], snapshot: &region[2*l..3*l], timestamp: &region[3*l..4*l], auth: &region[4*l..4*l+SECTOR_BYTES], revoked: &region[4*l+SECTOR_BYTES..4*l+2*SECTOR_BYTES] };
+        let transition = &region[TUF_REGION_SECTORS * SECTOR_BYTES..];
+        let a = [anchor_of(Role::Root)];
+        let aa = [&a[0]];
+        assert_eq!(verify_chain_full_with_transition(chain, transition, [0; 4], &aa), Err(ChainError::DigestMismatch));
+    }
+
+    /// 攻击 C：陌生 root 没有过渡层 ⇒ 必须拒。
+    #[test]
+    fn multigen_attack_no_transition_is_rejected() {
+        let evil = [0xEEu8; DIGEST_BYTES];
+        let (region, _) = multigen_chain(&evil, None, None);
+        let l = LAYER_SECTORS * SECTOR_BYTES;
+        let chain = ChainBytes { root: &region[..l], targets: &region[l..2*l], snapshot: &region[2*l..3*l], timestamp: &region[3*l..4*l], auth: &region[4*l..4*l+SECTOR_BYTES], revoked: &region[4*l+SECTOR_BYTES..4*l+2*SECTOR_BYTES] };
+        let transition = &region[TUF_REGION_SECTORS * SECTOR_BYTES..];
+        let a = [anchor_of(Role::Root)];
+        let aa = [&a[0]];
+        assert_eq!(verify_chain_full_with_transition(chain, transition, [0; 4], &aa), Err(ChainError::Signature));
     }
 }

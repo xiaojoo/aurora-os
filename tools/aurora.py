@@ -7394,14 +7394,14 @@ def check_rotation_isolation() -> list[str]:
         bad.append("KeyRef 没有 pk_digest 字段 —— 授权表与层头 pk_anchor 之间就没有约束")
 
     # 判据 3b：verify_chain_full 核下层时用的是授权表的摘要，不是层头自称的
-    m = re.search(r"pub fn verify_chain_full\(.*?\n\}", tuf_src, re.S)
+    m = re.search(r"fn verify_chain_core\(.*?\n\}", tuf_src, re.S) # ADR-343: 下层验签在 core
     if not m:
-        bad.append("找不到 verify_chain_full 的函数体")
+        bad.append("找不到 verify_chain_core 的函数体")
     else:
         body = m.group(0)
         if "pk_digest_for" not in body:
             bad.append(
-                "verify_chain_full 没有调 pk_digest_for —— "
+                "verify_chain_core 没有调 pk_digest_for —— "
                 "若它拿层头自己的 pk_anchor 去核，就是**自指**（攻击者自带公钥可自洽通过）"
             )
         # 危险的形状：把层头 pk_anchor **经由任何变量** 喂给 verify_layer_signature。
