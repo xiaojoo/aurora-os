@@ -10,6 +10,14 @@
  * 20 KiB 又不够（本轮实测：dispatch 的 32S 重定位 out of range），提到 24 KiB。
  * ADR-143 的 ping（点分十进制解析 + 两次收发循环）再涨 ~2 KiB，24 KiB 又不够
  * （本轮实测：.text 结束 0x100006xxx > .rodata 起点），提到 32 KiB。
+ *
+ * **ADR-357 的教训（下一片做别名时会用到，本轮代码已回退但教训保留）**：
+ * ① `.text` 窗口不够时报 `section .text virtual address range overlaps with .rodata`；
+ * ② 把 `.rodata` 上移时必须**与 `.text` 平移同样的距离**——只动一个会让 `.data`
+ *    离 `.text` 超过 ±2 GiB，报 `R_X86_64_PC32 out of range`（本轮实测踩过一次：
+ *    我把 .rodata 挪到 0x10040000 而 .text 还在 0x100000000，距离 4 GiB，PC32 直接爆）；
+ * ③ 槽号分发**不要用 `match slot`**——16 分支会被降成跳转表落在函数专属 `.rodata`，
+ *    又变成 32S 重定位；用 `if` 链。
  * 段仍各自 ALIGN(4K)，窗口约束不变。
  */
 

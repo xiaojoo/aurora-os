@@ -28109,3 +28109,26 @@ settings 23/3 380、desktop.rs 32 测试、lunar.rs 12 测试、`freeze_band`@47
   约束，而今天**没有任何真实调用者需要堆**（aui-core/render 都是定长无堆，shell 也是）。
   AGENTS.md 硬约束 2 不许建空模块 ⇒ 等 G0.5 表面对象落地、真有调用方时再做。
   ③ 容量/白名单/接口表登记：白名单已做（aui-host），容量与接口表随实现走。
+
+## 615. Shell 别名（S-D）**暂不交付**：四道链接期硬墙，代码已回退（ADR-357，2026-12-06）
+
+- 计划把 S-D 标成"改动最小、低垂果实"（0.5 人月）。**实测撞了四道墙**，每道都有链接器原文：
+  1. `&STATIC` + 运行期下标 ⇒ `R_X86_64_32S ... references shell::alias::EXP_LENS`。
+     修法（const 泛型，与 `env.rs` 同款）**有效**，32S 消失。
+  2. `.text` 窗口 128 KiB 不够 ⇒ `section .text virtual address range overlaps with .rodata`。
+  3. 把 `.rodata` 上移时**只动了一个** ⇒ `.data` 离 `.text` 4 GiB ⇒ `R_X86_64_PC32 out of range`。
+     **教训**：`.rodata`/`.data` 必须与 `.text` 一起平移同样距离。
+  4. 槽号分发用 `match slot`（16 分支）被降成**跳转表**落在函数专属 `.rodata` ⇒ 又是 32S。
+     这正是 `registry.rs` 模块头警告过的形状；修法是 `if` 链。
+- **判断：到此停。** 理由不是"做不完"，是"现在不值得做"：
+  ① 每道墙都要动 `link.ld`，而那是**所有 shell 判据都依赖**的文件；
+  ② 动它会让 `shell.elf` 的 sha 变，牵动 `include_bytes!` 与卷夹具；
+  ③ AGENTS.md 要求"每一步都能独立通过门禁"，而本片到最后一步都没能独立通过链接。
+- **代码全部回退**（`alias.rs` 删除、`main.rs`/`registry.rs`/`link.ld`/`kernel/src/main.rs` 全部 `git checkout`）。
+  回退后 `cargo build -p aurora-user-shell` 通过。
+- **只在 `link.ld` 里留了一条注释**（不是代码改动）：把上面三道墙的教训写给下一片，
+  含"`.rodata` 必须跟着 `.text` 平移"与"不要用 `match slot`"两条。
+- **Shell P0 现状**：S-A（`$?`）✅、S-B（环境变量）✅、S-C（历史）❌、S-D（别名）❌。
+  计划里"Shell 可立即并行"这条结论需要修正：**S-C/S-D 都撞同一类链接期墙**，
+  不是"只动 `user/shell/**` 就零冲突"——它们与 `link.ld` 强耦合，而 `link.ld` 是全局的。
+- 真机 0/51。
