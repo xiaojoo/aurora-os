@@ -27992,3 +27992,29 @@ settings 23/3 380、desktop.rs 32 测试、lunar.rs 12 测试、`freeze_band`@47
   `aui-render`/`aui-core` 没有任何内核或产品调用方（只有单元测试）；真机 0/51。
 - **容量**：`NEEDS_MAX_MAX=16` 是新常量、**不在** `kernel/src` 所以 `check-capacity-baseline`
   扫不到，也没有 Linux 出处（按 `NEEDS_MAX=8`×2 定的）。
+
+## 611. 容量基线扫描范围扩展到用户态与共享 crate（ADR-350，2026-12-06）【门禁改动，五条变异证红】
+
+- 起因：`NEEDS_MAX_MAX=16` 是新容量、**不在 `kernel/src`**，所以 `check-capacity-baseline`
+  根本扫不到它。使用者裁决"登记进容量基线"。
+- **不能只登记**：门禁只扫 `kernel/src`，单独登记 `NEEDS_MAX_MAX` 会被判"登记了但源码里没有"。
+  所以先扩门禁，再登记。
+- 改法：`capacity-baseline.toml` 的 `[meta]` 增 `scan_roots`（默认 `["kernel/src"]`，**不写就等于没变**），
+  每个 `[[const]]` 可用 `source_root` 指定根。**`source_root` 必须在 `scan_roots` 里**，否则报错：
+  "半覆盖比不覆盖更坏"（只登记一个、其余照旧不受管，门禁会看起来在管）。
+- 加入 `scan_roots` 的：`kernel/src`、`user/runtime/src`、`crates/aui-core/src`、`crates/host-svc-unit/src`。
+- 门禁一开就抓到 4 个未登记容量，其中 **`MAX_SVCS=4` 正是 AUI 方案 §4.3 点名"改了没人咬"的那个**：
+  `MAX_CHILDREN=32`、`MAX_SEGS=16`、`MAX_SEG_PAGES=2048`、`MAX_SVCS=4`。
+- 登记依据（五条都 `is_tradeoff = true` + `reason`，因为**没有可直接照抄的 Linux 常量**）：
+  `MAX_SVCS`=垂直切片接缝尺（CLI 清单刚好 4 条）/ `MAX_SEGS`=对齐内核 `MAX_AS_MAP_PAGES` /
+  `MAX_SEG_PAGES`=防呆不是容量规划 / `MAX_CHILDREN`=按栈预算定（Placement 384 B）/
+  `NEEDS_MAX_MAX`=`MAX_SVCS`×4 余量。
+- **五条变异全部实测变红**（M1 source_root 不在 scan_roots / M2 已登记值被改 /
+  M3 非 MAX_ 登记名写错 / M4 scan_roots 指向不存在目录 / M5 加一个未登记的根 ⇒
+  `源码有但未登记: MAX_INSNS = 128（crates/host-fw/src/insn.rs）`）。
+  **M5 是这次扩展真正的价值**：证明"加一个根 ⇒ 那个根下所有容量立刻受管"。
+- 读数：`check` **32/32**（`build/_check_cap.txt`）；加 `scan_roots` 之前先跑过一次 `BAD: none`，
+  证明**既有行为零变化**。
+- **未做**：`crates/host-tcp`/`host-fw`/`host-aurorafs` 里的 `MAX_*` 本轮**没有**加进 `scan_roots`
+  （会一次性要求登记十来个值），建议下一轮按 crate 逐个加。非 `MAX_` 前缀的容量
+  （`NEEDS_MAX_MAX`、`AS_PT_SLOTS`）仍不被双向扫描覆盖——**漏登记不会红**，这是已知缺口。

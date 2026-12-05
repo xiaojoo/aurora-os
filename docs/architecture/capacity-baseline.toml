@@ -36,6 +36,10 @@ basis = "linux-mainline"
 target_min_ram_mib = 1024
 target_min_cpus = 2
 note = "本文件不再以当前开发机为依据；改任何值先改对应 [[const]] 的 linux_source"
+# 参与**双向**对账的根（ADR-350）。加入这里的根，它下面每个 `MAX_*: usize` 都必须登记。
+# 原来是写死 `kernel/src`；用户态与共享 crate 的容量因此**完全不受管**
+# （`MAX_SVCS=4` 改了没人咬、漂了没人知，AUI 方案 §4.3 的核对注点出过这一条）。
+scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src"]
 
 # ---------------------------------------------------------------- Linux 权威常量
 # 这些是 Linux 的原始值，Aurora 不改它们，只作推导依据。
@@ -527,3 +531,62 @@ linux_source = "Linux 无固定全局写缓冲数；每个打开的写文件用 
 reason = "ADR-335：每个槽含 4 KiB 缓冲；16 个同时打开的 Aurora 写句柄是产品接缝容量，与 MAX_PIPES 同量级"
 is_tradeoff = true
 cost = "16 × 4 KiB 缓冲 + 路径 128 字节"
+
+# ---------------------------------------------------------------- 用户态与共享 crate
+# ADR-350：这几条以前**完全不受门禁管**（门禁只扫 kernel/src）。
+# 加入 [meta] scan_roots 之后它们进了双向对账——这才是它们该有的位置：
+# 同样是"我们选的值"，同样会因为漂了而变成事故。
+
+[[const]]
+kernel_const = "MAX_SVCS"
+value = 4
+section = "service"
+source_root = "user/runtime/src"
+linux_source = "systemd 的 DefaultTasksMax 默认 15%（按内核 pid 上限算，不是定值）；s6/runit 无固定上限（按目录里的服务文件数）"
+reason = "AUI 方案 §4.3 的核对注早就点出：这个值以前**不在任何门禁扫描范围**（门禁只扫 kernel/src），改了没人咬。它是 init 服务监督的定长表（`svcs: [Svc; MAX_SVCS]` 直接内嵌在 Supervisor 里），4 是垂直切片的接缝尺：CLI 清单（日志/网络/login/shell）刚好 4 条。GUI 目标要拉起合成器+壳+登录，必然超；**超了必须显式改这个数并重跑基线，不许静默丢弃服务**（supervise.rs 里 add() 超限回 EXHAUSTED，不覆盖）。这是接缝尺，不是硬件依据。"
+is_tradeoff = true
+cost = "Svc 结构体 x 4，内嵌在 Supervisor（栈上）；每个 Svc 含 Unit（约 300 B）"
+
+[[const]]
+kernel_const = "MAX_SEGS"
+value = 16
+section = "user-elf"
+source_root = "user/runtime/src"
+linux_source = "include/uapi/linux/binfmts.h: MAX_ARG_PAGES 等无直接对应；ELF 程序头数由 PT_LOAD 实际条数决定（Linux 无固定上限，按 phnum 遍历）"
+reason = "用户态装载器（user/runtime/src/elf.rs）的分段槽数。取 16 是因为**内核侧单次映射上限 MAX_AS_MAP_PAGES=16**：一个 PT_LOAD 会被按 16 页拆开，装载器要能装下拆出来的段。改这个数必须同时看内核那条。超限报错不截断。"
+is_tradeoff = true
+cost = "SegSlot x 16，在装载函数的栈帧里"
+
+[[const]]
+kernel_const = "MAX_SEG_PAGES"
+value = 2048
+section = "user-elf"
+source_root = "user/runtime/src"
+linux_source = "Linux 单段无页数上限（按 vma 实际长度）；这里是防呆上限"
+reason = "单段页数上限 2048 页 = 8 MiB。用户窗口只有 1 MiB，远小于此——**这是防呆，不是容量规划**：一个畸形 ELF 声明 p_memsz 巨大时，装载器在分配前就拒绝，而不是先算页数再炸。超限报错不截断。"
+is_tradeoff = true
+cost = "无静态开销（只是循环上界）"
+
+[[const]]
+kernel_const = "MAX_CHILDREN"
+value = 32
+section = "ui-layout"
+source_root = "crates/aui-core/src"
+linux_source = "无直接对应：Linux 内核不管 UI 布局。参照 Wayland 客户端自绘，容器子元素数由应用决定；Qt 的 QLayout 无固定上限（动态）"
+reason = "aui-core 单个布局容器的孩子数上限。取 32 是为了让 Placement（[Rect; MAX_CHILDREN]）能整个放在栈上（32 x 12 B = 384 B），符合 AGENTS.md「栈数组不许跟容量走」的反面——这里的容量**就是**按栈预算定的。桌面 UI 一个容器放 32 个控件已远超实际（Dock 图标 6 个、桌面图标 6 个）。超限返回 LayoutError::TooManyChildren，不截断。"
+is_tradeoff = true
+cost = "Placement 内含 [Rect; 32] = 384 B（栈）"
+
+# 非 MAX_ 前缀的容量：走「登记了 + 宽松正则补查」那条路（与 AS_PT_SLOTS 同形状）。
+# 它不以 MAX_ 开头，所以**不在双向扫描**里——这意味着「漏登记」不会红，
+# 只有「登记了但值不对/找不到」会红。这是已知的覆盖缺口，如实记在这里。
+
+[[const]]
+kernel_const = "NEEDS_MAX_MAX"
+value = 16
+section = "service"
+source_root = "crates/host-svc-unit/src"
+linux_source = "systemd 的依赖图无固定单元数（按 unit 文件实际条数动态建图）；Linux 无对应常量"
+reason = "一次启动计划里最多能排多少个服务单元（dependency_order 的输入上限）。取 16 = MAX_SVCS(4) x 4 的余量：垂直切片今天最多 4 个服务，GUI 目标要拉起合成器+壳+登录+若干应用，16 是给那时留的接缝。**超了返回 OrderError::TooManyUnits，不截断**——截断会静默丢掉单元，那比拒绝更坏（ADR-347 未决 2 的另一半）。这是接缝尺，不是硬件依据。"
+is_tradeoff = true
+cost = "order/done 各一个 [usize; 16] + [bool; 16]，在 dependency_order 的栈帧里（约 200 B）"

@@ -7118,6 +7118,18 @@ def check_capacity_baseline() -> list[str]:
     它们才是容量（表长、循环上界）。`MAX_CPUS` 也在这条线上，但它同时受 `nr_cpu_ids`
     与 ACPI MADT 约束，属于「硬件探测」而不是「我们选的值」——仍要求登记，
     理由写在 `[[const]]` 的 `reason` 里。
+
+    ## 扫描范围（2026-12-06 扩过一次，见 ADR-350）
+
+    原来只扫 `kernel/src`。后果是 `user/runtime` 的 `MAX_SVCS=4`、新 crate 的
+    `NEEDS_MAX_MAX=16` 这类**同样是「我们选的值」**的容量**完全没有门禁**——
+    改了没人咬，漂了没人知。AUI 方案 §4.3 的核对注早就点出过这一条。
+
+    现在：`[meta] scan_roots` 列出参与**双向**对账的根（默认只有 `kernel/src`，
+    保持既有语义不变）；每个 `[[const]]` 可以用 `source_root` 指定它在哪个根下
+    （默认 `kernel/src`）。**加入 scan_roots 的根，它下面每个 `MAX_*: usize` 都必须登记**——
+    这才是双向；只加 `source_root` 不把根加进 `scan_roots`，等于只登记一个、其余照旧不受管，
+    那种「半覆盖」比不覆盖更坏（门禁看起来在管，实际只管了一个）。
     """
     reg = ROOT / "docs" / "architecture" / "capacity-baseline.toml"
     if not reg.exists():
@@ -7130,7 +7142,16 @@ def check_capacity_baseline() -> list[str]:
     except Exception as e:  # noqa: BLE001 —— 解析失败要原样报出来，不能吞
         return [f"capacity-baseline.toml 解析失败: {e}"]
 
+    # 参与双向对账的根。默认 `kernel/src`（保持既有语义：不写 scan_roots 就等于只有它）。
+    # 加入这个列表的根，它下面**每个** `MAX_*: usize` 都必须登记 —— 那才是双向。
+    meta = data.get("meta", {})
+    scan_roots = meta.get("scan_roots") or ["kernel/src"]
+    for root_name in scan_roots:
+        if not (ROOT / root_name).is_dir():
+            return [f"[meta] scan_roots 里的 {root_name} 不是目录"]
+
     declared: dict[str, int] = {}
+    declared_root: dict[str, str] = {}
     for ent in data.get("const", []):
         name = ent.get("kernel_const", "")
         val = ent.get("value")
@@ -7143,7 +7164,12 @@ def check_capacity_baseline() -> list[str]:
             return [f"{name} 缺 linux_source（没有 Linux 依据的容量不许登记）"]
         if ent.get("is_tradeoff") and not ent.get("reason"):
             return [f"{name} 标了 is_tradeoff 但没写 reason"]
+        src_root = ent.get("source_root", "kernel/src")
+        if src_root not in scan_roots:
+            return [f"{name} 的 source_root={src_root} 不在 [meta] scan_roots 里"
+                    f"（那样它只被单向核对，别的容量照旧不受管 —— 半覆盖比不覆盖更坏）"]
         declared[name] = val
+        declared_root[name] = src_root
 
     # ---- ① 收源码里的容量常量
     found: dict[str, tuple[int, str]] = {}
@@ -7167,22 +7193,24 @@ def check_capacity_baseline() -> list[str]:
     pat = re.compile(r"^\s*(?:pub )?const (MAX_[A-Z0-9_]+): usize = (\d+);", re.M)
     # 登记项里的非 MAX_ 名字（如 AS_PT_SLOTS）用这条去源码里核实
     any_pat = re.compile(r"^\s*(?:pub )?const ([A-Za-z_][A-Za-z0-9_]*): usize = (\d+);", re.M)
-    for src in (ROOT / "kernel" / "src").rglob("*.rs"):
-        try:
-            text = src.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for m in pat.finditer(text):
-            name, val = m.group(1), int(m.group(2))
-            if name not in found:
-                found[name] = (val, str(src.relative_to(ROOT)).replace("\\", "/"))
+    for root_name in scan_roots:
+        for src in (ROOT / root_name).rglob("*.rs"):
+            try:
+                text = src.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in pat.finditer(text):
+                name, val = m.group(1), int(m.group(2))
+                if name not in found:
+                    found[name] = (val, str(src.relative_to(ROOT)).replace("\\", "/"))
 
     bad: list[str] = []
 
     # 登记项里的非 MAX_ 名字（`AS_PT_SLOTS` 那一类）不在 `found` 里，用宽松正则补查。
     extra_found: dict[str, tuple[int, str]] = {}
     for m in any_pat.finditer("".join(p.read_text(encoding="utf-8", errors="replace")
-                                        for p in (ROOT / "kernel" / "src").rglob("*.rs"))):
+                                        for root_name in scan_roots
+                                        for p in (ROOT / root_name).rglob("*.rs"))):
         nm = m.group(1)
         if nm not in extra_found:
             extra_found[nm] = (int(m.group(2)), "")
