@@ -1,0 +1,15 @@
+[package]
+name = "aui-host"
+version = "0.1.0"
+edition = "2021"
+description = "AuroraUI host backend: memory target to RGB8 and P6 PPM preview. std only, preview and tests."
+# 不写 license 字段：ADR-009b（发布许可证）未定，docs/architecture/crates.toml 的
+# license.pending.aui-host 就是这条"登记过的留空"。
+publish = false
+
+[dependencies]
+aui-core = { path = "../aui-core" }
+aui-render = { path = "../aui-render" }
+
+[lints]
+workspace = true

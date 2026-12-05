@@ -397,6 +397,38 @@ pub fn abi_word() -> u64 {
     (ABI_MAJOR << 32) | (ABI_MINOR << 16) | f
 }
 /// 故意留一个没人认领的号，用来测"未知调用号返回错误码而不是崩"
+// ---------------------------------------------------------------- 88..=101：GUI 地基号段（ADR-356）
+//
+// **一次性预留、只留号不实现**：每个号的分派臂都是 `nosys()`，返回 `-18 ENOSYS`。
+// 这是 AGENTS.md 与 ADR-176 的既有做法："号在、功能不在"必须能被诚实地表达出来——
+// 落到 `_ =>` 会被读成"参数错"（-1），那是**错误的归因**。
+//
+// 为什么一次性预留而不是"用到了再加"：AUI 方案 §2 的三块地基（表面/句柄/事件）与 §3.5 的
+// 显示提交**互相依赖**，分四次加号会让 `check-syscall-abi-arms` 的号值/臂顺序被改四遍，
+// 每遍都要重跑全量门禁。一次定下来，后面每片只填实现、不动号表。
+//
+// 号段取 88 起：87（`fcntl`）是当前最大号；78/79 已被 ADR-263 明确作废、不复用。
+/// 88（ADR-352 提案）：`surface_create(w, h, format)` → 表面句柄。**未实现**。
+pub const SYS_SURFACE_CREATE: u64 = 88;
+/// 89（ADR-352 提案）：`surface_destroy(h)`。**未实现**。
+pub const SYS_SURFACE_DESTROY: u64 = 89;
+/// 90（ADR-353 提案）：`handle_send(channel, handle)` —— 对齐 SCM_RIGHTS。**未实现**。
+pub const SYS_HANDLE_SEND: u64 = 90;
+/// 91（ADR-353 提案）：`handle_recv(channel, &out)`。**未实现**。
+pub const SYS_HANDLE_RECV: u64 = 91;
+/// 92（ADR-354 提案）：`event_create(init)` → 事件句柄（对齐 eventfd）。**未实现**。
+pub const SYS_EVENT_CREATE: u64 = 92;
+/// 93（ADR-354 提案）：`event_wait(h, timeout_ms)`。**未实现**。
+pub const SYS_EVENT_WAIT: u64 = 93;
+/// 94（ADR-355 提案）：`display_info(buf)` → 写入 DisplayInfoV1。**未实现**。
+pub const SYS_DISPLAY_INFO: u64 = 94;
+/// 95（ADR-355 提案）：`display_present(surface, rect)` —— 只有持显示权限的进程可调。**未实现**。
+pub const SYS_DISPLAY_PRESENT: u64 = 95;
+/// 96（ADR-355 提案）：`display_acquire()` —— 合成器独占显示，fbcon 停写。**未实现**。
+pub const SYS_DISPLAY_ACQUIRE: u64 = 96;
+/// 97（ADR-355 提案）：`display_release()` —— 归还显示，fbcon 接管。**未实现**。
+pub const SYS_DISPLAY_RELEASE: u64 = 97;
+
 pub const SYS_NOT_A_NUMBER: u64 = 99;
 /// 任务自己结束（§10.2 的 ABI：号在 rax）。
 ///
@@ -5652,6 +5684,23 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
                 }
             }
         }
+// ---- 88..=97：GUI 地基号段（ADR-356）。**只留号、不实现**，全部回 E_NOSYS。
+        //
+        // 每个号一条显式臂，不是靠 `_ =>` 兜：`_ =>` 回的是 E_INVALID(-1)，
+        // 而"号登记了但这份构建没实现它"是 E_NOSYS(-18)。两者混同会让调用方
+        // 去检查自己的参数，而真相是功能不在（ADR-176 的原话）。
+        //
+        // 实现落地时把对应的 `=> nosys()` 换成真 handler 即可，**号值不动**。
+        SYS_SURFACE_CREATE => nosys(),
+        SYS_SURFACE_DESTROY => nosys(),
+        SYS_HANDLE_SEND => nosys(),
+        SYS_HANDLE_RECV => nosys(),
+        SYS_EVENT_CREATE => nosys(),
+        SYS_EVENT_WAIT => nosys(),
+        SYS_DISPLAY_INFO => nosys(),
+        SYS_DISPLAY_PRESENT => nosys(),
+        SYS_DISPLAY_ACQUIRE => nosys(),
+        SYS_DISPLAY_RELEASE => nosys(),
         _ => {
             UNKNOWN_NR.fetch_add(1, Ordering::Relaxed);
             E_INVALID

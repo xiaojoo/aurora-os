@@ -21,6 +21,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-host@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aui-host",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-render@0.1.0",
       "externalReferences": [
         {
@@ -827,7 +846,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:5398e2ef-d95c-5c40-b600-dc37ddc6875d",
+  "serialNumber": "urn:uuid:67d1acd6-bbb5-54cf-b5d1-c660bb95eea6",
   "specVersion": "1.6",
   "version": 1
 }

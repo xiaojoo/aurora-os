@@ -481,8 +481,11 @@ ktest!(KT_TASK_EXIT, t_task_exit);
 // 改动会让它落到 `_ =>` 去涨 UNKNOWN_NR，而用例照样绿。
 #[cfg(feature = "handles")]
 fn t_syscall_abi_arms() -> bool {
-    use crate::user::{self, syscall_dispatch, SYS_AUDIO_STREAM, SYS_INPUT_READ,
-                      SYS_NET_RECV, SYS_NET_SEND, SYS_SOCK_RECV, SYS_SOCK_SEND};
+    use crate::user::{self, syscall_dispatch, SYS_AUDIO_STREAM, SYS_DISPLAY_ACQUIRE,
+                      SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT, SYS_DISPLAY_RELEASE, SYS_EVENT_CREATE,
+                      SYS_EVENT_WAIT, SYS_HANDLE_RECV, SYS_HANDLE_SEND, SYS_INPUT_READ,
+                      SYS_NET_RECV, SYS_NET_SEND, SYS_SOCK_RECV, SYS_SOCK_SEND, SYS_SURFACE_CREATE,
+                      SYS_SURFACE_DESTROY};
     let mut f = crate::arch::x86_64::trap::TrapFrame {
         cr2: 0, r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
         rbp: 0, rdi: 0, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0, vector: 0,
@@ -557,17 +560,45 @@ fn t_syscall_abi_arms() -> bool {
         && user::unknown_nr() == u5
         && f.rax == user::E_NOSYS;
 
+    // ---- 88..=97（ADR-356 的 GUI 地基号段）：**十个号全部必须"号在、功能不在"**。
+    //
+    // 为什么十条都要证、不像 56/60 那样抽样：这一段是**一次性预留**的号，
+    // 它们今天没有任何调用者。只声明不验证，就等于"号表里多十个数"——
+    // 而 `check-syscall-abi-arms` 只对账"有没有臂"，一条 `=> E_INVALID` 的错臂照样绿。
+    // 这里逐个真调一次，判据是**三个数同时成立**：回 -18、nosys_nr 涨 1、unknown_nr 不涨。
+    //
+    // 负样本：把任一号的 `=> nosys()` 改成 `=> E_INVALID`（或删掉那条臂），
+    // 对应的格立刻红——`rax` 会是 -1，或 unknown_nr 涨 1。
+    let mut gui_ok = true;
+    let mut gui_bad = 0u32;
+    for nr in [SYS_SURFACE_CREATE, SYS_SURFACE_DESTROY, SYS_HANDLE_SEND, SYS_HANDLE_RECV,
+               SYS_EVENT_CREATE, SYS_EVENT_WAIT, SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT,
+               SYS_DISPLAY_ACQUIRE, SYS_DISPLAY_RELEASE] {
+        let u = user::unknown_nr();
+        let n = user::nosys_nr();
+        f.rax = nr;
+        f.rdi = 0; f.rsi = 0; f.rdx = 0; f.r10 = 0;
+        syscall_dispatch(&mut f);
+        let one = user::nosys_nr() == n + 1 && user::unknown_nr() == u && f.rax == user::E_NOSYS;
+        if !one {
+            gui_bad += 1;
+            crate::log_fatal!("abi-arms: GUI 号 {} 不是 号在功能不在（rax={:#x}）", nr, f.rax);
+        }
+        gui_ok = gui_ok && one;
+    }
+
     let ok = send_known && recv_known
         && sock_send_impl && sock_recv_impl
-        && input_read_nosys && audio_stream_nosys;
+        && input_read_nosys && audio_stream_nosys
+        && gui_ok;
     // 日志要能分辨**四个**计数器（ADR-176 决策 4）：两个 unknown 起点、两个 nosys 起点，
     // 再加末值。只打一个数的话，红的那一遍分不清是"号没登记"还是"号没实现"。
     crate::log_info!(
         "abi-arms: 33已知={} 34已知={} 53已实现={} 54已实现={} 56未实现={} 60未实现={} \
-         ⇒ unknown {}→{} nosys {}→{} 判据={}",
+         GUI十号={}(坏{}) ⇒ unknown {}→{} nosys {}→{} 判据={}",
         send_known, recv_known,
         sock_send_impl, sock_recv_impl, input_read_nosys, audio_stream_nosys,
-        u0, user::unknown_nr(), n2, user::nosys_nr(), ok
+        gui_ok, gui_bad, u0, user::unknown_nr(), n2, user::nosys_nr(), ok
     );
     if !ok {
         crate::log_fatal!(

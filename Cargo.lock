@@ -7,6 +7,14 @@ name = "aui-core"
 version = "0.1.0"
 
 [[package]]
+name = "aui-host"
+version = "0.1.0"
+dependencies = [
+ "aui-core",
+ "aui-render",
+]
+
+[[package]]
 name = "aui-render"
 version = "0.1.0"
 dependencies = [

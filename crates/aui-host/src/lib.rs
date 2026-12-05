@@ -1,0 +1,342 @@
+//! AuroraUI 宿主端后端（AUI 线 B 第三片）：把 [`MemoryTarget`] 的像素转成 RGB8 字节流，
+//! 再写成 P6 二进制 PPM，供宿主预览与测试逐字节对账。
+//!
+//! ## 这是 `aui-*` 里**唯一**允许用 `std` 的 crate
+//!
+//! AUI 文档 §7.2 把 `aui-host` 定位成"宿主端后端：画到内存/PNG/winit，**仅预览与测试**（std）"。
+//! 所以本文件 `use std::...` 是设计意图，不是漏了 `#![no_std]`。
+//! **代价**：它**不能**编到 `x86_64-unknown-none`（裸机目标没有 `std`），
+//! 也不该被内核或用户态 ELF 依赖 —— 它只活在宿主 `cargo test` 与预览工具里。
+//!
+//! ## 这里做的是"内存 → RGB8"，**不是**上屏
+//!
+//! `aui-render` 的内存序是 `0xRRGGBBAA`（预乘），那是 **crate 自己的约定**，
+//! 与内核帧缓冲的物理像素格式（BGRA / RGBX，由固件与 `Frame` 决定）**不同**。
+//! 上屏那一步必须另做一次转换（线 B 的 G1 显示提交），本片**不做**：
+//! [`render_to_rgb8`] 只保证"同一块内存 → 3 字节/像素的 R,G,B 顺序"，
+//! 供 PPM 与测试逐字节比对。
+//!
+//! 拆包**复用** [`Rgba8888::from_u32`]，不在这里重抄一遍位布局：
+//! 颜色约定只有一份，改了那边这边跟着改，不会出现两套 `0xRRGGBBAA`。
+//!
+//! ## 越界：读不到就是黑，不 panic、不猜邻居
+//!
+//! [`render_to_rgb8`] 按 `w`/`h` 逐像素走 [`MemoryTarget::pixel`]，拿不到就是 `None`。
+//! `None` 一律写成 `(0,0,0)`：这是**显式语义**（由 `out_of_geometry_reads_as_black` 钉住），
+//! 不是"顺手兜底"。绘制侧的越界裁剪归 `aui-render`（`fill_span` 逐像素 `get_mut`），
+//! 本 crate 不重复实现，也不假设它没做。
+//!
+//! ## 本片刻意**不**做
+//!
+//! 不做 winit、不做 PNG、不做字体、不接内核、不碰显示提交号。
+//! [`TestTarget`] 只是"省得每个测试自己造缓冲"的固定尺寸目标，不是第二个渲染器。
+
+#![forbid(unsafe_code)]
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
+
+use aui_core::DrawCmd;
+use aui_render::{execute, ExecStats, MemoryTarget, Rgba8888};
+
+/// 把 `target` 的 `w × h` 个像素转成 RGB8 字节流：**3 字节/像素，顺序 R,G,B，丢掉 alpha**。
+///
+/// - 内存序 `0xRRGGBBAA` 由 [`Rgba8888::from_u32`] 拆，本函数不重复位运算；
+/// - `alpha` **被丢弃**，不参与任何合成：预乘后的半透明像素给出的是它自己的预乘值，
+///   不会"垫一层白底/黑底"。要合成请在 `aui-render` 里先 `blend_over`；
+/// - 目标几何外（`x >= target` 宽或 `y >= target` 高）的像素写成 `(0,0,0)`，见模块头。
+///
+/// 输出长度**恒为** `w as usize * h as usize * 3`，与 `target` 实际能读到的像素数无关 ——
+/// 这样调用方可以先按 `w/h` 算好 PPM 头再填像素，不需要第二遍问"到底画了几个"。
+pub fn render_to_rgb8(target: &MemoryTarget<'_>, w: u16, h: u16) -> Vec<u8> {
+    let pixels = (w as usize) * (h as usize);
+    let mut out = Vec::with_capacity(pixels * 3);
+    let mut y = 0u16;
+    while y < h {
+        let mut x = 0u16;
+        while x < w {
+            match target.pixel(x, y) {
+                Some(p) => {
+                    let c = Rgba8888::from_u32(p);
+                    out.push(c.r);
+                    out.push(c.g);
+                    out.push(c.b);
+                }
+                // 几何外：黑。显式写出来，不用 unwrap_or_default 把"读不到"藏成"读到了 0"。
+                None => {
+                    out.push(0);
+                    out.push(0);
+                    out.push(0);
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+/// P6 二进制 PPM 的头部：`P6\n{w} {h}\n255\n`。
+///
+/// 宽高顺序是 **`w h`**（PPM 规范），不是 `h w`；`255` 是每通道最大值。
+fn ppm_header(w: u16, h: u16) -> String {
+    format!("P6\n{w} {h}\n255\n")
+}
+
+/// 写一个 P6 二进制 PPM：头 + 原始 RGB8 字节。
+///
+/// 头固定是 `P6\n{w} {h}\n255\n`（[`ppm_header`]），所以文件总长 = 头长 + `w*h*3`。
+///
+/// **`rgb.len()` 必须恰好等于 `w as usize * h as usize * 3`**，否则返回
+/// [`io::ErrorKind::InvalidInput`] 且**不创建文件**。这条校验是刻意的：PPM 头里写的是
+/// `w h`，像素少了会被看图软件当成"文件截断"，多了会留一截垃圾 —— 两种都**看不出来**
+/// 是调用方算错了，只会在对账时表现为"图偏了"。宁可在写之前报错。
+pub fn write_ppm(path: impl AsRef<Path>, w: u16, h: u16, rgb: &[u8]) -> io::Result<()> {
+    let want = (w as usize) * (h as usize) * 3;
+    if rgb.len() != want {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("PPM 像素字节数 {} 与 {w}x{h}x3={want} 不符", rgb.len()),
+        ));
+    }
+    let header = ppm_header(w, h);
+    let mut file = File::create(path)?;
+    file.write_all(header.as_bytes())?;
+    file.write_all(rgb)?;
+    Ok(())
+}
+
+/// 测试用的固定尺寸目标：自己持有 `Vec<u32>`，省得每个测试都写一遍缓冲与 `MemoryTarget`。
+///
+/// 缓冲长度恰好是 `width * height`（**没有**行尾余量），步长等于宽度 ——
+/// 所以"写越界"在这里会直接撞上 `MemoryTarget` 的逐像素 `get_mut`，不会被余量兜住。
+#[derive(Clone, Debug)]
+pub struct TestTarget {
+    buf: Vec<u32>,
+    width: u16,
+    height: u16,
+}
+
+impl TestTarget {
+    /// 全零（透明黑）的 `width × height` 目标。
+    pub fn new(width: u16, height: u16) -> TestTarget {
+        TestTarget::filled(width, height, 0)
+    }
+
+    /// 用 `rgba` 填满的 `width × height` 目标（测试里当"哨兵底色"用）。
+    pub fn filled(width: u16, height: u16, rgba: u32) -> TestTarget {
+        let n = (width as usize) * (height as usize);
+        TestTarget { buf: vec![rgba; n], width, height }
+    }
+
+    /// 尺寸 `(宽, 高)`。
+    pub fn size(&self) -> (u16, u16) {
+        (self.width, self.height)
+    }
+
+    /// 原始像素（`0xRRGGBBAA`，行优先）。
+    pub fn pixels(&self) -> &[u32] {
+        &self.buf
+    }
+
+    /// 把一串绘制命令跑一遍（顺序语义与 [`execute`] 一致）。
+    pub fn draw(&mut self, cmds: &[DrawCmd]) -> ExecStats {
+        let mut t = MemoryTarget::new(&mut self.buf, self.width, self.height, self.width as usize);
+        execute(&mut t, cmds)
+    }
+
+    /// 把当前像素渲染成 RGB8（见 [`render_to_rgb8`]）。
+    pub fn render_rgb8(&mut self) -> Vec<u8> {
+        let t = MemoryTarget::new(&mut self.buf, self.width, self.height, self.width as usize);
+        render_to_rgb8(&t, self.width, self.height)
+    }
+
+    /// 渲染成 RGB8 并写成 PPM（见 [`write_ppm`]）。
+    pub fn write_ppm(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        let (w, h) = (self.width, self.height);
+        let rgb = self.render_rgb8();
+        write_ppm(path, w, h, &rgb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aui_core::{Point, Px, Rect};
+
+    /// 测试用的不透明色：`0x112233FF`。**三个通道互不相等**，所以 R/B 一换位就看得出来。
+    const SAMPLE: u32 = 0x1122_33ff;
+    /// 哨兵底色：没被画到的地方必须还是它。
+    const SENTINEL: u32 = 0xdead_beef;
+
+    fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect { origin: Point { x: Px(x), y: Px(y) }, w: Px(w), h: Px(h) }
+    }
+
+    /// 唯一的临时文件命名：进程号 + 标签 + 纳秒时间戳，避免并行测试互相覆盖。
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut p = std::env::temp_dir();
+        p.push(format!("aui-host-{}-{}-{}.ppm", std::process::id(), tag, n));
+        p
+    }
+
+    /// 判据 1：4x4 一次 `FillRect`，RGB8 字节**逐字节**等于预期，且是 **R,G,B** 顺序。
+    ///
+    /// 负样本（已实测）：把 `render_to_rgb8` 里的 `push(c.r)/push(c.g)/push(c.b)`
+    /// 换成 `push(c.b)/push(c.g)/push(c.r)`（BGR）⇒ 本测试变红。
+    #[test]
+    fn fill_rect_4x4_rgb8_is_byte_exact() {
+        let mut t = TestTarget::new(4, 4);
+        let stats = t.draw(&[DrawCmd::FillRect { rect: rect(0, 0, 4, 4), rgba: SAMPLE }]);
+        assert_eq!(stats.rects, 1, "一条 FillRect 必须真的走了一遍");
+        assert_eq!(stats.blits_skipped, 0);
+
+        let got = t.render_rgb8();
+        let mut want = Vec::new();
+        for _ in 0..16 {
+            want.extend_from_slice(&[0x11, 0x22, 0x33]);
+        }
+        assert_eq!(got.len(), 4 * 4 * 3, "3 字节/像素");
+        assert_eq!(got, want, "RGB 顺序必须是 R,G,B（0x11,0x22,0x33），不是 BGR");
+    }
+
+    /// 判据 2：alpha **被丢弃**，不垫底色、不参与合成。
+    ///
+    /// 负样本：把 `render_to_rgb8` 改成"先按 alpha 叠到黑底"（`c.r * a / 255` 之类）
+    /// ⇒ 半透明像素的三个通道一起变小，本测试变红。
+    #[test]
+    fn alpha_is_dropped_not_composited() {
+        // 预乘过的半透明像素（r=0x80, a=0x80 是自洽的预乘值）。
+        let mut t = TestTarget::filled(2, 1, 0x8040_2080);
+        assert_eq!(
+            t.render_rgb8(),
+            vec![0x80, 0x40, 0x20, 0x80, 0x40, 0x20],
+            "只取 R/G/B 三个通道；alpha 与任何底色都不参与"
+        );
+    }
+
+    /// 判据 3：PPM 头是 `P6\n{w} {h}\n255\n`，且总长度 = 头长 + `w*h*3`。
+    ///
+    /// 用 **5x3**（不是正方形）是为了同时钉住"头里是 `w h` 而不是 `h w`"。
+    ///
+    /// 负样本（已实测）：把 `ppm_header` 的 `P6` 改成 `P5`（灰度 PPM 的魔数）
+    /// ⇒ 本测试变红。
+    #[test]
+    fn ppm_header_and_total_length() {
+        let path = temp_path("header");
+        let rgb: Vec<u8> = (0..(5 * 3 * 3)).map(|i| (i * 7) as u8).collect();
+        write_ppm(&path, 5, 3, &rgb).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let header: &[u8] = b"P6\n5 3\n255\n";
+        assert_eq!(&bytes[..header.len()], header, "PPM 头必须逐字节是 P6/宽 高/255");
+        assert_eq!(bytes.len(), header.len() + 5 * 3 * 3, "总长 = 头 + w*h*3");
+        assert_eq!(&bytes[header.len()..], &rgb[..], "头后面必须原样是像素字节");
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// 判据 4：写出的 PPM 能被**自己再读回来**，逐字节与渲染结果一致（round-trip）。
+    ///
+    /// 两个颜色、3x2，读回后按头切分再逐字节比 —— 不是"能打开就算过"。
+    ///
+    /// 负样本（已实测）：把 `write_ppm` 的 `file.write_all(rgb)` 改成
+    /// `file.write_all(&rgb[..rgb.len() - 1])`（少写一个字节）⇒ 本测试变红。
+    #[test]
+    fn ppm_round_trip_is_byte_exact() {
+        let path = temp_path("roundtrip");
+        let mut t = TestTarget::new(3, 2);
+        t.draw(&[
+            DrawCmd::FillRect { rect: rect(0, 0, 2, 2), rgba: SAMPLE },
+            DrawCmd::FillRect { rect: rect(2, 0, 1, 2), rgba: 0xaabb_ccff },
+        ]);
+        let want = t.render_rgb8();
+        assert_eq!(want.len(), 3 * 2 * 3);
+        t.write_ppm(&path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let header: &[u8] = b"P6\n3 2\n255\n";
+        assert_eq!(&bytes[..header.len()], header);
+        let payload = &bytes[header.len()..];
+        assert_eq!(payload.len(), want.len(), "读回来的像素字节数必须一样");
+        assert_eq!(payload, &want[..], "读回来的每个字节都必须一样");
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// 判据 5：越界 `FillRect` 不 panic（裁剪由 `aui-render` 的 `fill_span` 逐像素兜住），
+    /// 且**越界部分一个像素都不写**。
+    ///
+    /// 三个分支：右下越界（只画到边界）、起点完全在外（一个像素都不画）、
+    /// 宽高把 `u16` 撑到饱和（`Px::add` 饱和，不许回绕成 0 宽）。
+    ///
+    /// 负样本（已实测）：把 `TestTarget::draw` 里的 `execute` 换成"直接下标写"的循环
+    /// （`self.buf[y * width + x] = rgba`，不裁剪）⇒ 本测试当场 panic 变红。
+    #[test]
+    fn out_of_bounds_fill_rect_does_not_panic() {
+        let mut t = TestTarget::filled(4, 4, SENTINEL);
+        let stats = t.draw(&[
+            // (3,3) 起、10x10：只有 (3,3) 这一个像素在几何内。
+            DrawCmd::FillRect { rect: rect(3, 3, 10, 10), rgba: SAMPLE },
+            // 起点完全在外：一个像素都不许动。
+            DrawCmd::FillRect { rect: rect(10, 10, 4, 4), rgba: 0xffff_ffff },
+            // 宽高饱和：不许回绕成 0 宽而把整块画黑。
+            DrawCmd::FillRect { rect: rect(0, 0, u16::MAX, u16::MAX), rgba: SAMPLE },
+        ]);
+        assert_eq!(stats.rects, 3, "越界的矩形也算走过一遍");
+
+        let mut painted = 0usize;
+        for (i, px) in t.pixels().iter().enumerate() {
+            if *px == SAMPLE {
+                painted += 1;
+            } else {
+                assert_eq!(*px, SENTINEL, "第 {i} 个像素既不是 SAMPLE 也不是哨兵 ⇒ 有人写了别的东西");
+            }
+        }
+        assert_eq!(painted, 16, "第三个矩形饱和后应当盖满 4x4，前两个不许画出界");
+    }
+
+    /// 判据 6：`rgb.len()` 与 `w*h*3` 不符 ⇒ `InvalidInput`，且**不创建文件**。
+    ///
+    /// 负样本（已实测）：删掉 `write_ppm` 开头那段长度校验 ⇒ 少一字节也照样写成功，
+    /// 本测试变红。
+    #[test]
+    fn write_ppm_rejects_wrong_length() {
+        let path = temp_path("badlen");
+        // 5x3 需要 45 字节，这里只给 44。
+        let err = write_ppm(&path, 5, 3, &[0u8; 44]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!path.exists(), "校验在 File::create 之前 ⇒ 不许留下半个文件");
+
+        // 多一个字节也一样拒绝（不是只挡"少"）。
+        let err = write_ppm(&path, 5, 3, &[0u8; 46]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!path.exists());
+    }
+
+    /// 判据 7：请求的 `w/h` 大于目标几何时，**几何外写成黑**，长度仍按 `w*h*3`。
+    ///
+    /// 负样本：把 `None => push 0,0,0` 改成 `None => continue`（跳过不写）
+    /// ⇒ 输出长度变短，本测试变红。
+    #[test]
+    fn out_of_geometry_reads_as_black() {
+        let mut t = TestTarget::filled(2, 1, SAMPLE);
+        let rgb = t.render_rgb8();
+        assert_eq!(rgb, vec![0x11, 0x22, 0x33, 0x11, 0x22, 0x33]);
+
+        // 直接对 2x1 的目标要 4x2：多出来的 6 个像素是黑，长度仍是 4*2*3。
+        let mut t2 = TestTarget::filled(2, 1, SAMPLE);
+        let big = {
+            let target = MemoryTarget::new(&mut t2.buf, 2, 1, 2);
+            render_to_rgb8(&target, 4, 2)
+        };
+        assert_eq!(big.len(), 4 * 2 * 3, "长度只由 w/h 决定");
+        assert_eq!(&big[..6], &[0x11, 0x22, 0x33, 0x11, 0x22, 0x33], "前两个像素是真的");
+        assert_eq!(&big[6..], &[0u8; 18], "其余全是黑，一个字节都不许是垃圾");
+    }
+}

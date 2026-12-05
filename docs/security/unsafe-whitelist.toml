@@ -59,6 +59,16 @@ expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
 
 # ADR-347：从 host-svc 拆出的单元文件解析层。与 host-svc 同一形状——
 # 源码只有 #![forbid(unsafe_code)]，登记是因为 check-unsafe 的包级文本扫描把 forbid 行也计入。
+# AUI 线 B 的 aui-host：只有它有 #![forbid(unsafe_code)]（aui-core/aui-render 没有这一行，
+# 所以它们不进本表 —— 登记了会报"白名单虚报"）。
+# 登记它是因为 check-unsafe 的包级文本扫描把 forbid 那一行也计入"含 unsafe 的行"。
+
+
+[crate.aui-host]
+reason = "AUI 线 B 宿主后端（内存→RGB8/PPM，std）；#![forbid(unsafe_code)]，零 unsafe 块。"
+scope = "src/lib.rs: #![forbid(unsafe_code)]"
+expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
+
 [crate.host-svc-unit]
 reason = "ADR-347 从 host-svc 拆出的单元文件解析层；纯解析，只有 #![forbid(unsafe_code)]，无任何实际 unsafe 块。"
 scope = "src/lib.rs: #![forbid(unsafe_code)]"

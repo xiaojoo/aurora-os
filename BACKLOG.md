@@ -28066,3 +28066,46 @@ settings 23/3 380、desktop.rs 32 测试、lunar.rs 12 测试、`freeze_band`@47
   作者既没登记也没加进名单 ⇒ 门禁**仍然看不见**。它保证"名单内的不漏"，不保证"名单外的被发现"。
   要真正闭合得让"哪些名字算容量"变成机器可判的事实（例如 `#[capacity]` 属性），那是另一份 ADR。
   真机 0/51。
+
+## 614. 三线并行阶段 B 起步：GUI 地基号段预留（ADR-356）+ aui-host（2026-12-06）【QEMU 已验证号段】
+
+### 614a 号段 88..=97 一次性预留（ADR-356）【QEMU 实测】
+
+- 按《三线并行》§3.2 阶段 B 的 ② 做：**一次性预留**，不是"用到了再加"。
+  理由在 §3.3：`check-syscall-abi-arms` 的三条判据会在每次加号时同时咬，分四次加要重跑四遍全量门禁。
+- 十个号：88 `SURFACE_CREATE`、89 `SURFACE_DESTROY`、90 `HANDLE_SEND`、91 `HANDLE_RECV`、
+  92 `EVENT_CREATE`、93 `EVENT_WAIT`、94 `DISPLAY_INFO`、95 `DISPLAY_PRESENT`、
+  96 `DISPLAY_ACQUIRE`、97 `DISPLAY_RELEASE`。全部 `=> nosys()`（`-18 ENOSYS`）。
+- **从 88 起**：87(`fcntl`) 是当前最大号；78/79 已被 ADR-263 作废，**作废≠空闲**——
+  复用会让旧日志里的 78/79 不可解释。
+- **每个号一条显式臂**，不靠 `_ =>` 兜底：`_ =>` 回 `E_INVALID`(-1)，而"号在、功能不在"是
+  `E_NOSYS`(-18)。两者混同会让调用方去查自己的参数，而真相是功能不在（ADR-176 原话）。
+- **判据逐个真调十个号**（不像 56/60 那样抽样）：这十个号今天**没有任何调用者**，
+  只声明不验证就等于"号表里多十个数"——`check-syscall-abi-arms` 只对账"有没有臂"，
+  一条 `=> E_INVALID` 的错臂照样绿。
+- **正向** `run-21975`（`--features handles`，`判定=PASS qemu_rc=33`）：
+  `GUI十号=true(坏0) ⇒ unknown 1→1 nosys 0→12 判据=true`。
+  `nosys 0→12` = 56 + 60 + 十个 GUI 号，一个不差；`unknown 1→1` = 一个都没落进兜底。
+- **负样本** `run-21976`（把 88 改成 `=> E_INVALID`）：`GUI 号 88 ... rax=0xffffffffffffffff`、
+  `GUI十号=false(坏1)`、`nosys 0→11`、`ktests total=149 passed=148 failed=1`、`判定=FAIL qemu_rc=35`。
+  **三处同时点名**（具体号 / 计数 / nosys 少涨一次）。还原后复绿。
+
+### 614b aui-host（AUI 线 B 第三片，子 agent 交付）
+
+- 新 crate `crates/aui-host`（**唯一允许 std 的 aui-* crate**，AUI §7.2 明写例外）：
+  `render_to_rgb8`（`0xRRGGBBAA` → RGB8）、`write_ppm`（P6）、`TestTarget`。
+- **7/7 宿主测试绿**；七条变异逐条实测变红（RGB→BGR、P6→P5、少写 1 字节、不裁剪、
+  按 alpha 合成、删长度校验、几何外不填黑），每条还原后文件**逐字节相同**。
+- **`--target x86_64-unknown-none` 编译失败是预期的**（它用 std），已实测确认不是"目标没装"。
+
+### 614c 登记与读数
+
+- `aui-host` 进 workspace members（24 个）、`crates.toml`、`license.pending`、基线 PACKAGES。
+- **`check-unsafe` 只登记 `aui-host`**：`aui-core`/`aui-render` **没有** `#![forbid(unsafe_code)]` 那一行，
+  登记它们会报"白名单虚报"——这是门禁的正确行为，不是漏登记。
+- 宿主测试 **575/575**（8 个受门禁 crate，含 aui-host 的 7 条）。
+- `check` **32/32**；`release` 判定符合，SBOM 成员 24。
+- **未做**：阶段 B 的 ① 用户态堆**没有做**。理由：`user/runtime` 模块头明写"无堆分配"是 A2 的设计
+  约束，而今天**没有任何真实调用者需要堆**（aui-core/render 都是定长无堆，shell 也是）。
+  AGENTS.md 硬约束 2 不许建空模块 ⇒ 等 G0.5 表面对象落地、真有调用方时再做。
+  ③ 容量/白名单/接口表登记：白名单已做（aui-host），容量与接口表随实现走。
