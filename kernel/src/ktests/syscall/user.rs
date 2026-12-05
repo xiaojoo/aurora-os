@@ -571,9 +571,18 @@ fn t_syscall_abi_arms() -> bool {
     // 对应的格立刻红——`rax` 会是 -1，或 unknown_nr 涨 1。
     let mut gui_ok = true;
     let mut gui_bad = 0u32;
-    for nr in [SYS_SURFACE_CREATE, SYS_SURFACE_DESTROY, SYS_HANDLE_SEND, SYS_HANDLE_RECV,
-               SYS_EVENT_CREATE, SYS_EVENT_WAIT, SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT,
-               SYS_DISPLAY_ACQUIRE, SYS_DISPLAY_RELEASE] {
+    // ADR-352：88/89 在 `framebuffer` 档**已实现**，不再是"号在功能不在"。
+    // 判据必须跟着实现走（ADR-181 的 53/54 是同一条教训）：继续断言"未实现"
+    // 会在功能上线时变红，而那个红是判据过时，不是功能坏了。
+    // 所以这两号只在**没有 framebuffer** 的档里进"未实现"清单。
+    #[cfg(not(feature = "framebuffer"))]
+    let surface_nrs = [SYS_SURFACE_CREATE, SYS_SURFACE_DESTROY];
+    #[cfg(feature = "framebuffer")]
+    let surface_nrs: [u64; 0] = [];
+    let others = [SYS_HANDLE_SEND, SYS_HANDLE_RECV,
+                  SYS_EVENT_CREATE, SYS_EVENT_WAIT, SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT,
+                  SYS_DISPLAY_ACQUIRE, SYS_DISPLAY_RELEASE];
+    for nr in surface_nrs.iter().chain(others.iter()).copied() {
         let u = user::unknown_nr();
         let n = user::nosys_nr();
         f.rax = nr;

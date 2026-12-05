@@ -28132,3 +28132,72 @@ settings 23/3 380、desktop.rs 32 测试、lunar.rs 12 测试、`freeze_band`@47
   计划里"Shell 可立即并行"这条结论需要修正：**S-C/S-D 都撞同一类链接期墙**，
   不是"只动 `user/shell/**` 就零冲突"——它们与 `link.ld` 强耦合，而 `link.ld` 是全局的。
 - 真机 0/51。
+
+## 616. 阶段 C 的 G0.5：表面对象落地（ADR-352 实施）+ 四份地基 ADR（2026-12-06）【QEMU 实测】
+
+### 616a 表面对象（ADR-352 从提案变成实现）
+
+- 新模块 `kernel/src/display/surface.rs`（约 360 行）：
+  `MAX_SURFACES=20`（10 窗口 x 双缓冲）、`MAX_SURFACE_PAGES=1000`（1280x800x4 / 4096）、
+  `MAX_SURFACE_SEGS=16`（ceil(1000/64)）、格式白名单 `XRGB8888`/`ARGB8888`。
+- **页集合按段记**（`SegRef{base_page,n}`，每段 ≤ 64 页），不按页展开：
+  `[u64; 1000]` x 20 = 160 KiB 静态表 + 一次 1000 项清零，ADR-179 记过同形（打穿内核栈）。
+- **88/89 从 `=> nosys()` 变成真实现**；`ObjRef::Surface{slot,gen}` + `grant_surface`
+  （与 `ObjRef::Socket` 同形状：close 撤名字、销毁走 `surface::destroy`）。
+- **`framebuffer` 特性改为传递启用 `handles`**：没有句柄表就发不出名字，而 `surface_create`
+  的返回类型就是句柄。这不是顺手，是结构上的必要条件。
+- **新增 `mm::phys_free_pages(base_page, n, owner)`**：`phys_alloc_contig` 返回的 `OwnedFrames`
+  把 `order` 填 0（表示"非 2 的幂块"），而 `OwnedFrames::drop` 按 `1<<order` 归还 ⇒
+  **一段 N 页连续块没有任何公开原语能一次还回去**。这条是补那个缺口，内部逐页走既有私有 `phys_free`。
+
+### 616b ktest `t_surface_object`：七格判据，QEMU 全绿
+
+`run-21979` 实测读数：
+```
+surface: 几何=true(w=640 h=480 stride=2560 pages=300) 白名单=true 尺寸=true 满屏=true
+         生命周期=true(gen 1→2) 页账=true(94704→94704) ⇒ true
+```
+- 几何手算对账：640x4=2560 stride，2560x480=1 228 800 B，ceil/4096=**300 页**；
+- 白名单：`format=0`/`format=3` 都 `BadFormat` 且 `bad_format` 计数 +2；
+- 尺寸：`w=0`/`h=0` ⇒ `ZeroSize`；`1281x800`/`1280x801` ⇒ `TooBig`；
+- **边界**：`1280x800` 正好 1000 页必须**成功**（这是"满屏一块"）；
+- 生命周期：`destroy` 一次 true、二次 false；重建后 `gen 1→2`（槽号复用不能让旧句柄生效）；
+- 页账：`free_frames` 创建前后差 = pages，销毁后**回到原值**（94704→94704）。
+
+### 616c `t_fb_pattern` 的 1 个失败是**既有失败**，已用 stash 对照证明
+
+- `framebuffer` 档 `ktests: total=151 passed=150 failed=1`，唯一红是 `t_fb_pattern`。
+- **对照实验**：把本轮改动全部 stash 后跑 HEAD 基线 ⇒ `total=100 passed=99 failed=1`，
+  **同样只有 `t_fb_pattern` 红**。所以它是既有失败，不是本轮引入。
+- 原因：该用例要求"离屏隔离"（画之前与画之后的显存指纹必须一致），而离屏只在 `fbcon-live` 档开启；
+  `framebuffer` 档是**取样变体**（ADR-088），它本来就该直写显存——它正是宿主机
+  `check_fb_pattern` 从 QMP screendump 对账的被测对象。**判据与特性组合不匹配**，
+  不是功能坏了。已记进 BACKLOG，未修（修它要动判据适用范围，需要单独裁决）。
+
+### 616d 四份地基 ADR（子 agent 交付，352/353/354/355）
+
+| ADR | 行数 | 核心裁决 |
+|---|---|---|
+| 352 表面对象 | 320 | 格式白名单**由内核校验**（不信客户端自述）、20x1000 页预算 78.125 MiB = 目标 RAM 的 7.63% |
+| 353 跨进程句柄 | 238 | 队列上限 8、三个错误码分开、发送方原句柄当场失效、channel 复用 socket+pipe |
+| 354 事件通知 | 242 | 64 位计数器、**不用 pipe 当 eventfd**（三缺陷）、不做 epoll 级多路等待 |
+| 355 显示提交 | 281 | 四号形状、只有持有者能 PRESENT、fbcon 互斥、**FROZEN 在 ACQUIRE 前显式排除** |
+
+- 子 agent 自己 grep 复核了 136 条 `文件:行号`，**抓到我给的两处不准**（transfer 在 :2113 不是 :2066；
+  `FROZEN.store` 在 :4763 不是 :4747）。
+- **V4 实测发现一个真实的门禁盲区**：`MAX_SURFACE_W/H` 是 `u32` 不是 `usize`，
+  **不受 `check-capacity-baseline` 管**；`= 10 * 2`（表达式）/ `SURFACE_MAX`（前缀）也都不扫。
+  三种写法静默通过。已写进 ADR-352 §2.7 与 §7 未决 5。
+
+### 616e 登记与读数
+
+- `capacity-baseline.toml`：`scan_roots` 加 `kernel/src/display`，登记 3 条（`MAX_SURFACES`/
+  `MAX_SURFACE_PAGES`/`MAX_SURFACE_SEGS`），全部 `is_tradeoff=true` 并写明"为什么是这个数"。
+- `module-interfaces.toml`：`display.public_api` 加 8 条、`source_modules` 加 `display/surface`；
+  `capability.dependencies` 加 `display`；`display.dependencies` 加 `sync`；
+  `sync.allowed_callers` 加 `display`；`display.allowed_callers` 加 `capability`；
+  `mm::phys_free_pages` 登记；ADR-044 棘轮 `sched->arch` 483→489、`sched->capability` 185→193。
+- `check` **32/32**（`build/_check_surf8.txt`）。
+- **未验证**：63 次 `aspace_map_slot` 的耗时、4 MiB 清零耗时、30fps 可行性（全标未验证）；
+  `SYS_ASPACE_MAP`(14) 的 Surface 臂**没做**（映射路径是下一片 G0.5 的剩余）；
+  90..97 仍全是 `=> nosys()`；真机 0/51。

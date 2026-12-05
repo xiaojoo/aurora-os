@@ -3725,6 +3725,27 @@ pub fn frame_sealed(frame: u64) -> bool {
 /// 两者都从 `min_phys` 之上找，区别只是「块大小」：
 /// `phys_alloc_above` 要 2 的幂（给 `OwnedFrames` 的 `order` 字段），
 /// 本函数要任意页数（只给 HHDM 地址，不用 `OwnedFrames`）。
+/// 归还一段**连续**物理页（`phys_alloc_contig` 的逆）。
+///
+/// **为什么需要它**：`phys_alloc_contig` 返回的 `OwnedFrames` 把 `order` 填 0 表示"非 2 的幂块"，
+/// 而 `OwnedFrames::drop` 按 `1 << order` 归还 ⇒ 一段 N 页的连续块**没有任何公开原语能一次还回去**。
+/// ADR-352 的表面对象按段（每段 ≤ 64 页）持有连续块，销毁时必须还——这条是补那个缺口，
+/// 不是绕过所有权：内部逐页调既有的私有 `phys_free`，台账与 `free_frames` 记账完全同一条路。
+///
+/// `base_page` 是**页号**（物理基址 / PAGE），与 `SegRef.base_page` 同口径。
+pub fn phys_free_pages(base_page: u64, n: usize, owner: ModuleId) {
+    let mut k = 0usize;
+    while k < n {
+        let pa = PhysAddr((base_page + k as u64) * PAGE as u64);
+        if let Err(e) = phys_free(pa, 0, owner) {
+            // 归还失败是 L4（同页可能被两个所有者持有）——与 OwnedFrames::drop 的处置一致。
+            free_violation(e, pa, owner);
+            return;
+        }
+        k += 1;
+    }
+}
+
 pub fn phys_alloc_contig(pages: usize, owner: ModuleId, min_phys: u64) -> Result<OwnedFrames, MmError> {
     if pages == 0 {
         return Err(MmError::InvalidAddress);

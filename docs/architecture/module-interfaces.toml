@@ -317,6 +317,7 @@ public_api = [
   "mm::image_phys_end",
   "mm::image_phys_of",
   "mm::phys_alloc_contig",
+  "mm::phys_free_pages",
   "mm::alloc_fd_table_pages",
   "mm::release_fd_table",
   "mm::reclaim_bootloader_regions",
@@ -542,7 +543,7 @@ public_api = [
 ]
 allowed_callers = [
   "storage",
-  "driver","arch", "capability", "integration", "memory", "resource", "sched", "network", "time", "security"]
+  "driver","arch", "capability", "integration", "memory", "resource", "sched", "network", "time", "security", "display"]
 dependencies = ["arch", "diagnostics", "time"]
 forbidden_dependencies = []
 known_violations = []
@@ -561,7 +562,7 @@ status = "部分落地"
 module_id = "display"
 owner = "display"
 layer = "hal"
-source_modules = ["display/frame", "display/fbcon"]
+source_modules = ["display/frame", "display/fbcon", "display/surface"]
 public_api = [
   "fbcon::BAND_ROWS",
   "fbcon::drain_and_draw",
@@ -572,6 +573,14 @@ public_api = [
   "fbcon::Term",
   "frame::Frame",
   "frame::FrameError",
+  "surface::SurfError",
+  "surface::SurfaceInfo",
+  "surface::create",
+  "surface::destroy",
+  "surface::info",
+  "surface::seg_at",
+  "surface::reject_counters",
+  "surface::surface_count",
   "fbcon::redraw_window",
   "fbcon::redraw_input",
   "fbcon::MenuRow",
@@ -600,8 +609,8 @@ public_api = [
   "fbcon::win_hit",
   "fbcon::Chrome",
 ]
-allowed_callers = ["integration", "sched"]
-dependencies = ["boot", "diagnostics", "memory", "pci"]
+allowed_callers = ["integration", "sched", "capability"]
+dependencies = ["boot", "diagnostics", "memory", "pci", "sync"]
 forbidden_dependencies = ["storage", "capability"]
 known_violations = []
 context = ["BOOT", "KERNEL"]
@@ -1214,6 +1223,7 @@ public_api = [
   # ADR-181：socket 句柄与族常量。
   "handle::grant_socket",
   "handle::grant_pipe",
+"handle::grant_surface",
   "handle::pin_pipe",
   "pipe::End",
   "pipe::PipeError",
@@ -1241,7 +1251,7 @@ public_api = [
   "handle::install_proc_of",
 ]
 allowed_callers = ["integration", "sched"]
-dependencies = ["memory", "storage", "sync", "network"]
+dependencies = ["memory", "storage", "sync", "network", "display"]
 forbidden_dependencies = []
 known_violations = []
 context = ["KERNEL", "USER_ENTRY"]
@@ -1379,9 +1389,9 @@ known_scc = [
   "capability->network" = 6
   "capability->storage" = 40
   "capability->sync" = 4
-  "sched->arch" = 483
+  "sched->arch" = 489
   "sched->boot" = 1
-  "sched->capability" = 185
+  "sched->capability" = 193
   "sched->diagnostics" = 11
   "sched->driver" = 38
   "sched->pci" = 3

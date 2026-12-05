@@ -39,7 +39,7 @@ note = "本文件不再以当前开发机为依据；改任何值先改对应 [[
 # 参与**双向**对账的根（ADR-350）。加入这里的根，它下面每个 `MAX_*: usize` 都必须登记。
 # 原来是写死 `kernel/src`；用户态与共享 crate 的容量因此**完全不受管**
 # （`MAX_SVCS=4` 改了没人咬、漂了没人知，AUI 方案 §4.3 的核对注点出过这一条）。
-scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src", "crates/host-fw/src", "crates/host-tcp/src", "crates/host-aurorafs/src", "crates/host-ui/src"]
+scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src", "crates/host-fw/src", "crates/host-tcp/src", "crates/host-aurorafs/src", "crates/host-ui/src", "kernel/src/display"]
 # 非 `MAX_` 前缀、但**确实是我们选的容量**的名字（ADR-351）。
 # 名单里的每个名字都必须：在扫描范围内存在、值相等、且已登记 —— 漏登记会红。
 # 不做"名字里含 MAX/SLOTS/PAGES"的启发式：实测会卷进 38 个协议常量
@@ -676,3 +676,35 @@ linux_source = "无直接对应：这是桌面计算器应用的显示位数，L
 reason = "计算器的最大显示位数。取 14 是因为 f64 的十进制有效精度约 15-17 位，超过之后显示的就是噪声（1/3 那种循环小数尤其明显）。**这是精度边界，不是表长**：改大不会更准，只会把浮点误差当结果显示出来。calc.rs 里超限时返回错误而不是截断。"
 is_tradeoff = true
 cost = "无静态开销（只是显示缓冲的长度与一个循环上界）"
+
+# ---------------------------------------------------------------- GUI 地基（ADR-352）
+# 这三条是 AUI 方案 §2.2 的"表面对象"容量。它们**没有 Linux 直接对应**：
+# Linux 用 DRM/GEM，容量由显卡驱动与显存管理器动态决定，没有编译期常量。
+# 所以三条都是 is_tradeoff = true，理由写清"为什么是这个数"。
+
+[[const]]
+kernel_const = "MAX_SURFACES"
+value = 20
+section = "ui-surface"
+linux_source = "无直接对应：Linux DRM/GEM 的表面数由显存与驱动动态决定（drm_gem_object 无编译期上限）；参照 Wayland 合成器通常按窗口数 x 双缓冲配置"
+reason = "AUI §2.2 裁决窗口数上限 10；双缓冲是每窗口两块表面 ⇒ 表长必须 20。**不是 10**：10 是窗口数，不是表面数。若将来改成内核管双缓冲（一个对象里两块），表长可回到 10 而内存不变。超限回 E_EXHAUSTED（表就这么大，不是参数错）。"
+is_tradeoff = true
+cost = "SurfaceEntry 每条 16 段 x 16 B + 元数据 ≈ 300 B；20 条 ≈ 6 KiB（.bss 静态表）"
+
+[[const]]
+kernel_const = "MAX_SURFACE_PAGES"
+value = 1000
+section = "ui-surface"
+linux_source = "无直接对应：Linux 单块 GEM 缓冲的页数由显存决定，无编译期上限"
+reason = "1280x800x4 = 4 096 000 B / 4096 = **1000 页**，正好一块满屏 32bpp 缓冲。超限回 E_TOO_LONG（长度类失败，调用方应换尺寸）而不是 E_EXHAUSTED（关点东西再来）——两者方向不同。页集合按段记（每段 ≤ SEG_PAGES=64 页），不按页展开：[u64; 1000] x 20 = 160 KiB 静态表 + 一次 1000 项清零，ADR-179 记过同形（打穿内核栈）。"
+is_tradeoff = true
+cost = "无静态开销（只是上界）；实际页由 phys_alloc_contig 按段分配，段表在 SurfaceEntry 里"
+
+[[const]]
+kernel_const = "MAX_SURFACE_SEGS"
+value = 16
+section = "ui-surface"
+linux_source = "无直接对应：Linux 用 scatter-gather 表（drm_gem_object 的 sgt 动态长度）"
+reason = "单表面的段数上限 = ceil(1000 / SEG_PAGES=64) = 16。分段是退化而不是失败的手段：一次要 1000 页连续块在 1 GiB 机器刚启动时大概率能拿到，跑一会儿之后不保证；分段让找不到大块退化成多几次分配，而不是整块放弃。代价：每次 aspace_map_slot 仍受 MAX_AS_MAP_PAGES=16 限制，整块映射要 63 次调用（写进 ADR-352 §4 负面，不藏）。"
+is_tradeoff = true
+cost = "SegRef 16 B x 16 = 256 B/表面；20 表面 ≈ 5 KiB（含在 MAX_SURFACES 的 cost 里）"

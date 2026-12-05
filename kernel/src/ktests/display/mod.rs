@@ -401,3 +401,110 @@ fn t_fbcon_clear_covers_screen() -> bool {
 }
 #[cfg(feature = "fbcon-live")]
 ktest!(KT_FBCON_CLEAR, t_fbcon_clear_covers_screen);
+
+/// ADR-352：表面对象的形状、容量、拒绝与销毁。
+///
+/// ## 判据（每格都要能红）
+///
+/// ① 正向：`surface_create(640, 480, XRGB8888)` 成功，`info` 的宽/高/stride/pages 与手算一致；
+/// ② 格式白名单：`format=0` 与 `format=3` 都必须 `BadFormat`，且 `bad_format` 计数 +1 各一次；
+/// ③ 尺寸：`w=0` / `h=0` ⇒ `ZeroSize`；`w=1281` / `h=801` ⇒ `TooBig`；
+/// ④ 太大：`1280x800` 正好 1000 页**应当成功**（边界），再大不可能（已由 MAX_SURFACE_W/H 挡住）；
+/// ⑤ 销毁：`destroy` 成功一次、第二次 `false`（幂等不重复还页）；
+/// ⑥ 世代号：销毁后重建，`gen` 必须变（槽号复用不能让旧句柄生效）；
+/// ⑦ 页账：创建前后 `mm::free_frames()` 差 = `pages`，销毁后回到原值。
+///
+/// ## 负样本（造哪个错会让它红）
+///
+/// * 把格式白名单从 `from_u16` 里删掉 ⇒ ② 红（`format=3` 会被接受）；
+/// * 把 `pages > MAX_SURFACE_PAGES` 的检查删掉 ⇒ ④ 的 1280x800 边界仍绿，但把
+///   `MAX_SURFACE_W` 临时改成 2000 后 1280x800 仍绿而 1920x1080 会红——所以 ④ 单独不足以咬，
+///   **真正咬的是 ③**（尺寸上限）；
+/// * 把 `destroy` 里的 `release_segs` 删掉 ⇒ ⑦ 红（页不还）；
+/// * 把 `gen` 比较删掉 ⇒ ⑥ 红（旧句柄复活）。
+#[cfg(all(feature = "framebuffer", feature = "handles"))]
+fn t_surface_object() -> bool {
+    use crate::display::surface::{self, Format, SurfError};
+
+    // ---- ① 正向 + 手算几何
+    let free0 = crate::memory::mm::free_frames();
+    let (slot, gen) = match surface::create(640, 480, 0x01) {
+        Ok(v) => v,
+        Err(_) => {
+            crate::log_fatal!("surface: 判据不成立 640x480 XRGB8888 创建失败");
+            return false;
+        }
+    };
+    let info = match surface::info(slot, gen) {
+        Some(v) => v,
+        None => {
+            crate::log_fatal!("surface: 判据不成立 刚创建的表面 info 拿不到");
+            return false;
+        }
+    };
+    // 640 * 4 = 2560 stride；2560 * 480 = 1 228 800 B；ceil/4096 = 300 页。
+    let geom_ok = info.width == 640
+        && info.height == 480
+        && info.stride == 2560
+        && info.pages == 300
+        && info.format == 0x01
+        && info.gen == gen;
+
+    // ---- ② 格式白名单
+    let (bf0, _, _, _) = surface::reject_counters();
+    let bad0 = surface::create(64, 64, 0x00) == Err(SurfError::BadFormat);
+    let bad3 = surface::create(64, 64, 0x03) == Err(SurfError::BadFormat);
+    let (bf1, _, _, _) = surface::reject_counters();
+    let fmt_ok = bad0 && bad3 && bf1 == bf0 + 2;
+
+    // ---- ③ 尺寸
+    let zero = surface::create(0, 64, 0x01) == Err(SurfError::ZeroSize)
+        && surface::create(64, 0, 0x01) == Err(SurfError::ZeroSize);
+    let big = surface::create(1281, 800, 0x01) == Err(SurfError::TooBig)
+        && surface::create(1280, 801, 0x01) == Err(SurfError::TooBig);
+    let size_ok = zero && big;
+
+    // ---- ④ 边界：1280x800 正好 1000 页，必须成功（这是"满屏一块"）
+    let edge = match surface::create(1280, 800, 0x02) {
+        Ok((s2, g2)) => {
+            let i2 = surface::info(s2, g2);
+            let ok = i2.map(|i| i.pages == 1000 && i.stride == 5120).unwrap_or(false);
+            let _ = surface::destroy(s2, g2);
+            ok
+        }
+        Err(_) => false,
+    };
+
+    // ---- ⑤⑥ 销毁 + 世代号
+    let d1 = surface::destroy(slot, gen);
+    let d2 = surface::destroy(slot, gen);
+    let (slot2, gen2) = match surface::create(640, 480, 0x01) {
+        Ok(v) => v,
+        Err(_) => {
+            crate::log_fatal!("surface: 判据不成立 重建失败");
+            return false;
+        }
+    };
+    let gen_ok = slot2 == slot && gen2 != gen;
+    let _ = surface::destroy(slot2, gen2);
+    let life_ok = d1 && !d2 && gen_ok;
+
+    // ---- ⑦ 页账回到原值
+    let free1 = crate::memory::mm::free_frames();
+    let pages_ok = free1 == free0;
+
+    let ok = geom_ok && fmt_ok && size_ok && edge && life_ok && pages_ok;
+    crate::log_info!(
+        "surface: 几何={}(w={} h={} stride={} pages={}) 白名单={} 尺寸={} 满屏={} 生命周期={}(gen {}→{}) 页账={}({}→{}) ⇒ {}",
+        geom_ok, info.width, info.height, info.stride, info.pages,
+        fmt_ok, size_ok, edge, life_ok, gen, gen2, pages_ok, free0, free1, ok
+    );
+    if !ok {
+        crate::log_fatal!(
+            "surface: 判据不成立（几何/白名单/尺寸/满屏/生命周期/页账 六项之一失败）"
+        );
+    }
+    ok
+}
+#[cfg(all(feature = "framebuffer", feature = "handles"))]
+ktest!(KT_SURFACE, t_surface_object);

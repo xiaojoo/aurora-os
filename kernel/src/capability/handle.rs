@@ -272,6 +272,14 @@ pub enum ObjRef {
     /// 内核 Pipe 端（ADR-279）；本体住在 capability::pipe。
     #[cfg(feature = "pipe")]
     Pipe { id: crate::capability::pipe::PipeId, end: crate::capability::pipe::End },
+    /// 表面对象（ADR-352）：可共享的大块像素内存。本体住在 `display::surface` 的槽表，
+    /// 这里只存带世代号的引用——与 `Socket` 同一形状（close 撤名字，销毁走 `surface::destroy`）。
+    ///
+    /// **为什么不是 VMO**：`VmoEntry.frames: [u64; MAX_VMO_PAGES=16]` 装不下 1000 页，
+    /// 而把它改成 `[u64; 1000]` 就是 8 KiB x 20 = 160 KiB 静态表 + 一次 1000 项清零
+    /// （ADR-179 记过同形：`[0u8; MAX_HANDLES]` 打穿内核栈）。
+    #[cfg(feature = "framebuffer")]
+    Surface { slot: u16, gen: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -1794,6 +1802,19 @@ pub fn grant_socket(owner: (usize, u32), slot: u16, gen: u32, rights: u32) -> Re
     }
     let mut g = TABLE.lock();
     insert(g.get(), owner, rights, ObjRef::Socket { slot, gen })
+}
+
+/// 授一个表面句柄（ADR-352）。
+///
+/// 与 `grant_socket` 同形：本体住 `display::surface` 的槽表，这里只发一个带世代号的引用。
+/// 世代号必须带上——槽号会复用，只比槽号会让新表面继承旧句柄（同 `Proc`/`Job`/`Socket` 的坑）。
+#[cfg(feature = "framebuffer")]
+pub fn grant_surface(owner: (usize, u32), slot: u16, gen: u32, rights: u32) -> Result<Handle, HErr> {
+    if crate::display::surface::info(slot, gen).is_none() {
+        return Err(note(HErr::NoSuch));
+    }
+    let mut g = TABLE.lock();
+    insert(g.get(), owner, rights, ObjRef::Surface { slot, gen })
 }
 
 /// 给 Pipe 的一端发名字（ADR-279）。对象的初始端计数由 `pipe::create` 预留。

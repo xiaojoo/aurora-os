@@ -317,7 +317,10 @@ resident-init = ["handles"]
 # 变体（W6 S6a，BACKLOG §240）：声明 Limine 的 framebuffer 请求、按 memmap 的物理区间自己开
 # UC 窗口、画一张**宿主机可独立复算**的测试图案。判据两半：核内写后读回（只证窗口自洽）+
 # 宿主机 QMP screendump 取 PPM 采样对账（证设备真显示了）。默认档不编译整个模块。
-framebuffer = []
+# ADR-352：表面对象需要句柄层（ObjRef::Surface / grant_surface），所以传递启用 handles。
+# 这是**必要的**而不是顺手：没有 handles 就没有句柄表，表面发不出名字，
+# 而 surface_create 的返回类型就是句柄。
+framebuffer = ["handles"]
 # 变体（W6 S6b-3，BACKLOG §244/§245）：在上面之上，把日志正文的最后几行真画到屏幕上。
 # 单独一档是因为它会继续滚动——会顶掉 §242"滚动恰好一次"的像素判据，两个判据要各自可复现。
 fbcon-mirror = ["framebuffer"]

@@ -361,6 +361,8 @@ pub const KIND_DIR: u32 = 8;
 pub const KIND_SOCKET: u32 = 9;
 /// ADR-279：内核 Pipe 端。
 pub const KIND_PIPE: u32 = 10;
+/// ADR-352：表面对象。
+pub const KIND_SURFACE: u32 = 11;
 
 /// `(major << 32) | (minor << 16) | features`。位一律**读回真实状态**，不读"我打算开"。
 pub fn abi_word() -> u64 {
@@ -541,8 +543,8 @@ pub const E_NOSYS: u64 = err_ret(AbiError::NoSys);
 /// 句柄层错误 → 用户可见的 `rax`。`pub(crate)` 只为 ktest 能拿**同一张表**验 `-7` 那一格
 /// （`sys_file_read` 自己的分支用它）；用例里另抄一份映射就是在给这张表写第三个副本。
 #[cfg(feature = "handles")]
-pub(crate) fn handle_err(e: crate::handle::HErr) -> u64 {
-    use crate::handle::HErr;
+pub(crate) fn handle_err(e: crate::capability::handle::HErr) -> u64 {
+    use crate::capability::handle::HErr;
     match e {
         HErr::Invalid => E_INVALID,
         HErr::NoSuch | HErr::Stale => E_BAD_HANDLE,
@@ -1079,15 +1081,78 @@ fn sys_vmo_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         // 表满与帧不够都按 -6 带出：今天 ABI 没有单独的 ENOMEM（新增要 ADR 级批准）
         Err(_) => return E_EXHAUSTED,
     };
-    let rights = crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE
-        | crate::handle::RIGHT_MAP | crate::handle::RIGHT_DUP;
-    let r = crate::handle::grant_vmo(owner, id, rights);
+    let rights = crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_WRITE
+        | crate::capability::handle::RIGHT_MAP | crate::capability::handle::RIGHT_DUP;
+    let r = crate::capability::handle::grant_vmo(owner, id, rights);
     // 句柄拿到了自己那份引用，创建者这份必须交出去；grant 失败也一样要还，否则漏帧
     crate::vmo::vmo_unref(id);
     match r {
         Ok(h) => h.0,
         Err(e) => handle_err(e),
     }
+}
+
+
+// ---------------------------------------------------------------- ADR-352：表面对象
+
+/// 88：`surface_create(width, height, format)` → 表面句柄。
+///
+/// 返回：成功 = 新句柄（`> 0`）；失败 = `E_INVALID`(-1 形状) / `E_TOO_LONG`(-3 太大) /
+/// `E_EXHAUSTED`(-6 表满或无页)。**每种拒绝各有一个计数器**（`surface::reject_counters`），
+/// 否则"起不来"会看起来像"卡住"。
+#[cfg(feature = "framebuffer")]
+#[inline(never)]
+fn sys_surface_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let width = frame.rdi as u32;
+    let height = frame.rsi as u32;
+    let format = frame.rdx as u16;
+    // 高 32 位必须为 0：形状检查不静默忽略（与 14 号"要么原样拿到、要么明确拒绝"同口径）。
+    if frame.rdi >> 32 != 0 || frame.rsi >> 32 != 0 || frame.rdx >> 16 != 0 {
+        return E_INVALID;
+    }
+    let (slot, gen) = match crate::display::surface::create(width, height, format) {
+        Ok(v) => v,
+        Err(crate::display::surface::SurfError::BadFormat)
+        | Err(crate::display::surface::SurfError::ZeroSize) => return E_INVALID,
+        Err(crate::display::surface::SurfError::TooBig)
+        | Err(crate::display::surface::SurfError::TooManyPages) => return E_TOO_LONG,
+        Err(crate::display::surface::SurfError::TableFull)
+        | Err(crate::display::surface::SurfError::NoPages) => return E_EXHAUSTED,
+        Err(crate::display::surface::SurfError::NoSuch) => return E_BAD_HANDLE,
+    };
+    // 句柄层：与 `ObjRef::Socket` 同一形状（槽号 + 世代号）。
+    let rights = crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_WRITE | crate::capability::handle::RIGHT_MAP
+        | crate::capability::handle::RIGHT_DUP | crate::capability::handle::RIGHT_TRANSFER;
+    match crate::capability::handle::grant_surface(owner, slot, gen, rights) {
+        Ok(h) => h.0,
+        Err(_) => {
+            // 句柄发不出去 ⇒ 表面必须还回去，否则表项泄漏。
+            let _ = crate::display::surface::destroy(slot, gen);
+            E_EXHAUSTED
+        }
+    }
+}
+
+/// 89：`surface_destroy(handle)`。**只有主人能调**（句柄层校验 `RIGHT_WRITE`）。
+///
+/// 语义是"撤名字 + 销毁本体"：本号显式销毁，`8` 号 close 只撤名字（与 Socket 同律）。
+#[cfg(feature = "framebuffer")]
+#[inline(never)]
+fn sys_surface_destroy(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let h = crate::capability::handle::Handle(frame.rdi);
+    let (obj, _) = match crate::capability::handle::resolve(h, owner, crate::capability::handle::RIGHT_WRITE) {
+        Ok(v) => v,
+        Err(e) => return handle_err(e),
+    };
+    let crate::capability::handle::ObjRef::Surface { slot, gen } = obj else { return E_INVALID };
+    if !crate::display::surface::destroy(slot, gen) {
+        return E_BAD_HANDLE;
+    }
+    // 名字也撤掉：销毁了本体却留着句柄，会让后续 resolve 拿到一个死引用。
+    let _ = crate::capability::handle::close(h, owner);
+    0
 }
 
 /// 13：把用户缓冲写进 VMO。512 字节一块搬（与 `sys_file_read` 同一手法，不按用户的数开缓冲）。
@@ -1106,7 +1171,7 @@ fn sys_vmo_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         return E_TOO_LONG;
     }
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let id = match crate::handle::vmo_of(crate::handle::Handle(frame.rdi), owner, crate::handle::RIGHT_WRITE) {
+    let id = match crate::capability::handle::vmo_of(crate::capability::handle::Handle(frame.rdi), owner, crate::capability::handle::RIGHT_WRITE) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
@@ -1161,7 +1226,7 @@ fn sys_vmo_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 #[inline(never)]
 fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let id = match crate::handle::vmo_of(crate::handle::Handle(frame.rdi), owner, crate::handle::RIGHT_MAP) {
+    let id = match crate::capability::handle::vmo_of(crate::capability::handle::Handle(frame.rdi), owner, crate::capability::handle::RIGHT_MAP) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
@@ -1181,13 +1246,13 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let (as_slot, map_job) = if frame.rdx == 0 {
         (None, None)
     } else {
-        let (obj, _) = match crate::handle::resolve(crate::handle::Handle(frame.rdx), owner, crate::handle::RIGHT_MAP) {
+        let (obj, _) = match crate::capability::handle::resolve(crate::capability::handle::Handle(frame.rdx), owner, crate::capability::handle::RIGHT_MAP) {
             Ok(v) => v,
             Err(e) => return handle_err(e),
         };
         match obj {
-            crate::handle::ObjRef::ASpace { slot, .. } => (Some(slot), None),
-            crate::handle::ObjRef::Proc { slot, gen } => {
+            crate::capability::handle::ObjRef::ASpace { slot, .. } => (Some(slot), None),
+            crate::capability::handle::ObjRef::Proc { slot, gen } => {
                 if !crate::proc::proc_live(slot, gen) {
                     return E_BAD_HANDLE;
                 }
@@ -1361,8 +1426,8 @@ fn preset_std_for(gidx: usize, tid: u32, pid: u16, pgen: u32) {
     //
     // POSIX 里 0/1/2 是三个**独立的**打开文件描述，但我们的 Console 对象
     // 同时支持读写，所以一个句柄服务三个 fd 是正确的最小实现。
-    let rights = crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE;
-    let Ok(h) = crate::handle::grant_console(owner, rights, 0) else {
+    let rights = crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_WRITE;
+    let Ok(h) = crate::capability::handle::grant_console(owner, rights, 0) else {
         crate::log_warn!("stdio: 预置 0/1/2 失败（进程 {} 起来但没有 stdio）", pid);
         return;
     };
@@ -1392,26 +1457,28 @@ fn start_token(gidx: usize, id: u32) -> crate::sync::WaitToken {
 }
 
 #[cfg(feature = "handles")]
-fn kind_of(o: &crate::handle::ObjRef) -> u32 {
+fn kind_of(o: &crate::capability::handle::ObjRef) -> u32 {
     match o {
-        crate::handle::ObjRef::Console(_) => KIND_CONSOLE,
-        crate::handle::ObjRef::File(_) => KIND_FILE,
+        crate::capability::handle::ObjRef::Console(_) => KIND_CONSOLE,
+        crate::capability::handle::ObjRef::File(_) => KIND_FILE,
         #[cfg(feature = "fs-open")]
-        crate::handle::ObjRef::VfsFile { .. } => KIND_FILE,
+        crate::capability::handle::ObjRef::VfsFile { .. } => KIND_FILE,
         #[cfg(feature = "fs-open")]
-        crate::handle::ObjRef::VfsDir { .. } => KIND_DIR,
+        crate::capability::handle::ObjRef::VfsDir { .. } => KIND_DIR,
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        crate::handle::ObjRef::AuroraFile { .. } => KIND_FILE,
+        crate::capability::handle::ObjRef::AuroraFile { .. } => KIND_FILE,
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        crate::handle::ObjRef::AuroraDir { .. } => KIND_DIR,
-        crate::handle::ObjRef::Vmo { .. } => KIND_VMO,
-        crate::handle::ObjRef::Job { .. } => KIND_JOB,
-        crate::handle::ObjRef::Proc { .. } => KIND_PROC,
-        crate::handle::ObjRef::ASpace { .. } => KIND_ASPACE,
-        crate::handle::ObjRef::Thread { .. } => KIND_THREAD,
-        crate::handle::ObjRef::Socket { .. } => KIND_SOCKET,
+        crate::capability::handle::ObjRef::AuroraDir { .. } => KIND_DIR,
+        crate::capability::handle::ObjRef::Vmo { .. } => KIND_VMO,
+        crate::capability::handle::ObjRef::Job { .. } => KIND_JOB,
+        crate::capability::handle::ObjRef::Proc { .. } => KIND_PROC,
+        crate::capability::handle::ObjRef::ASpace { .. } => KIND_ASPACE,
+        crate::capability::handle::ObjRef::Thread { .. } => KIND_THREAD,
+        crate::capability::handle::ObjRef::Socket { .. } => KIND_SOCKET,
         #[cfg(feature = "pipe")]
-        crate::handle::ObjRef::Pipe { .. } => KIND_PIPE,
+        crate::capability::handle::ObjRef::Pipe { .. } => KIND_PIPE,
+        #[cfg(feature = "framebuffer")]
+        crate::capability::handle::ObjRef::Surface { .. } => KIND_SURFACE,
     }
 }
 
@@ -1422,8 +1489,8 @@ fn kind_of(o: &crate::handle::ObjRef) -> u32 {
 #[cfg(feature = "handles")]
 fn undo_transfers(newvals: &[u64], done: usize, child: (usize, u32), parent: (usize, u32)) {
     for v in newvals.iter().take(done) {
-        if let Ok(restored) = crate::handle::transfer_rollback(crate::handle::Handle(*v), child, parent) {
-            let _ = crate::handle::close(restored, parent);
+        if let Ok(restored) = crate::capability::handle::transfer_rollback(crate::capability::handle::Handle(*v), child, parent) {
+            let _ = crate::capability::handle::close(restored, parent);
         }
     }
 }
@@ -1438,12 +1505,12 @@ fn undo_transfers(newvals: &[u64], done: usize, child: (usize, u32), parent: (us
 #[inline(never)]
 fn sys_process_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let (obj, _) = match crate::handle::resolve(crate::handle::Handle(frame.rdi), owner, crate::handle::RIGHT_CREATE) {
+    let (obj, _) = match crate::capability::handle::resolve(crate::capability::handle::Handle(frame.rdi), owner, crate::capability::handle::RIGHT_CREATE) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
     let (job, jgen) = match obj {
-        crate::handle::ObjRef::Job { slot, gen } => (slot, gen),
+        crate::capability::handle::ObjRef::Job { slot, gen } => (slot, gen),
         _ => return E_DENIED,
     };
     if !crate::proc::job_live(job, jgen) {
@@ -1466,9 +1533,9 @@ fn sys_process_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         let _ = crate::proc::proc_discard(pid);
         crate::log_info!("11: set_aspace fail Exhausted"); return E_EXHAUSTED;
     }
-    let rights = crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE | crate::handle::RIGHT_MAP
-        | crate::handle::RIGHT_DUP | crate::handle::RIGHT_TRANSFER;
-    match crate::handle::grant_proc(owner, pid, pgen, rights) {
+    let rights = crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_WRITE | crate::capability::handle::RIGHT_MAP
+        | crate::capability::handle::RIGHT_DUP | crate::capability::handle::RIGHT_TRANSFER;
+    match crate::capability::handle::grant_proc(owner, pid, pgen, rights) {
         Ok(h) => h.0,
         Err(e) => {
             crate::mm::aspace_destroy(aslot);
@@ -1498,12 +1565,12 @@ pub(crate) fn set_thread_grant_fail_for_test(fail: bool) {
 #[inline(never)]
 fn sys_thread_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let (obj, _) = match crate::handle::resolve(crate::handle::Handle(frame.rdi), owner, crate::handle::RIGHT_WRITE) {
+    let (obj, _) = match crate::capability::handle::resolve(crate::capability::handle::Handle(frame.rdi), owner, crate::capability::handle::RIGHT_WRITE) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
     let (pid, pgen) = match obj {
-        crate::handle::ObjRef::Proc { slot, gen } => (slot, gen),
+        crate::capability::handle::ObjRef::Proc { slot, gen } => (slot, gen),
         _ => return E_DENIED,
     };
     if !crate::proc::proc_live(pid, pgen) {
@@ -1560,17 +1627,17 @@ fn sys_thread_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let _ = (pid, pgen);
     // 线程在 spawn 时已经是 start-token 停住态（spawn_user_parked），16/84 号负责放行。
     // 要带 WRITE：16/84 号“放它跑”是对这条线程的写操作，只有 READ/TRANSFER 的名字不该能启动它
-    let rights = crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE
-        | crate::handle::RIGHT_DUP | crate::handle::RIGHT_TRANSFER;
+    let rights = crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_WRITE
+        | crate::capability::handle::RIGHT_DUP | crate::capability::handle::RIGHT_TRANSFER;
     #[cfg(feature = "fault-thread-grant-fail")]
-    let granted: Result<crate::handle::Handle, crate::handle::HErr> =
+    let granted: Result<crate::capability::handle::Handle, crate::capability::handle::HErr> =
         if THREAD_GRANT_FAIL.load(Ordering::Acquire) {
-            Err(crate::handle::HErr::Exhausted)
+            Err(crate::capability::handle::HErr::Exhausted)
         } else {
-            crate::handle::grant_thread(owner, g, id, rights)
+            crate::capability::handle::grant_thread(owner, g, id, rights)
         };
     #[cfg(not(feature = "fault-thread-grant-fail"))]
-    let granted = crate::handle::grant_thread(owner, g, id, rights);
+    let granted = crate::capability::handle::grant_thread(owner, g, id, rights);
     match granted {
         Ok(h) => h.0,
         Err(e) => {
@@ -1586,12 +1653,12 @@ fn sys_thread_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 #[inline(never)]
 fn sys_thread_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let (obj, _) = match crate::handle::resolve(crate::handle::Handle(frame.rdi), owner, crate::handle::RIGHT_WRITE) {
+    let (obj, _) = match crate::capability::handle::resolve(crate::capability::handle::Handle(frame.rdi), owner, crate::capability::handle::RIGHT_WRITE) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
     let (gidx, tid) = match obj {
-        crate::handle::ObjRef::Thread { gidx, id } => (gidx, id),
+        crate::capability::handle::ObjRef::Thread { gidx, id } => (gidx, id),
         _ => return E_DENIED,
     };
     if !crate::sched::thread_live(gidx, tid) {
@@ -1627,7 +1694,7 @@ fn undo_start(
 ) {
     undo_transfers(newvals, done, child, parent);
     for v in granted.iter().take(ng) {
-        let _ = crate::handle::close(crate::handle::Handle(*v), child);
+        let _ = crate::capability::handle::close(crate::capability::handle::Handle(*v), child);
     }
 }
 
@@ -1964,31 +2031,31 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
 fn sys_process_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(parent) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     // ① 校验：进程、线程、页、形状
-    let (pobj, _) = match crate::handle::resolve(crate::handle::Handle(frame.rdi), parent, crate::handle::RIGHT_WRITE) {
+    let (pobj, _) = match crate::capability::handle::resolve(crate::capability::handle::Handle(frame.rdi), parent, crate::capability::handle::RIGHT_WRITE) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
     let (pid, pgen) = match pobj {
-        crate::handle::ObjRef::Proc { slot, gen } => (slot, gen),
+        crate::capability::handle::ObjRef::Proc { slot, gen } => (slot, gen),
         _ => return E_DENIED,
     };
     if !crate::proc::proc_live(pid, pgen) {
         return E_BAD_HANDLE;
     }
     let Some((aslot, _)) = crate::proc::proc_aspace(pid, pgen) else { return E_BAD_HANDLE };
-    let (tobj, _) = match crate::handle::resolve(crate::handle::Handle(frame.rsi), parent, crate::handle::RIGHT_WRITE) {
+    let (tobj, _) = match crate::capability::handle::resolve(crate::capability::handle::Handle(frame.rsi), parent, crate::capability::handle::RIGHT_WRITE) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
     let (gidx, tid) = match tobj {
-        crate::handle::ObjRef::Thread { gidx, id } => (gidx, id),
+        crate::capability::handle::ObjRef::Thread { gidx, id } => (gidx, id),
         _ => return E_DENIED,
     };
     if !crate::sched::thread_live(gidx, tid) || crate::sched::proc_id_of(gidx) != pid {
         return E_DENIED;
     }
-    let vid = match crate::handle::vmo_of(crate::handle::Handle(frame.rdx), parent,
-        crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE) {
+    let vid = match crate::capability::handle::vmo_of(crate::capability::handle::Handle(frame.rdx), parent,
+        crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_WRITE) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
@@ -2101,8 +2168,8 @@ fn sys_process_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let mut kinds = [0u32; MAX_STARTUP_TRANSFERS];
     let mut done = 0usize;
     for i in 0..n {
-        let h = crate::handle::Handle(olds[i]);
-        let (obj, _) = match crate::handle::resolve(h, parent, crate::handle::RIGHT_TRANSFER) {
+        let h = crate::capability::handle::Handle(olds[i]);
+        let (obj, _) = match crate::capability::handle::resolve(h, parent, crate::capability::handle::RIGHT_TRANSFER) {
             Ok(v) => v,
             Err(e) => {
                 undo_transfers(&newvals, done, child, parent);
@@ -2110,7 +2177,7 @@ fn sys_process_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             }
         };
         kinds[i] = kind_of(&obj);
-        match crate::handle::transfer(h, parent, child) {
+        match crate::capability::handle::transfer(h, parent, child) {
             Ok(nh) => {
                 newvals[i] = nh.0;
                 done += 1;
@@ -2125,11 +2192,11 @@ fn sys_process_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     // ③ 回填：先 grant 三个 SELF_*（失败就把②整套回滚），再经帧的 HHDM 写进那一页
     let mut granted = [0u64; 3];
     let mut ng = 0usize;
-    let rr = crate::handle::RIGHT_READ | crate::handle::RIGHT_DUP | crate::handle::RIGHT_TRANSFER;
+    let rr = crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_DUP | crate::capability::handle::RIGHT_TRANSFER;
     let selfs = [
-        (ROLE_SELF_PROC, crate::handle::grant_proc(child, pid, pgen, rr).map(|h| h.0)),
-        (ROLE_SELF_ASPACE, crate::handle::grant_aspace(child, aslot, rr | crate::handle::RIGHT_MAP).map(|h| h.0)),
-        (ROLE_SELF_THREAD, crate::handle::grant_thread(child, gidx, tid, rr).map(|h| h.0)),
+        (ROLE_SELF_PROC, crate::capability::handle::grant_proc(child, pid, pgen, rr).map(|h| h.0)),
+        (ROLE_SELF_ASPACE, crate::capability::handle::grant_aspace(child, aslot, rr | crate::capability::handle::RIGHT_MAP).map(|h| h.0)),
+        (ROLE_SELF_THREAD, crate::capability::handle::grant_thread(child, gidx, tid, rr).map(|h| h.0)),
     ];
     for (role, r) in selfs {
         match r {
@@ -2169,11 +2236,11 @@ fn sys_process_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
 
     if std_roles != 0 {
-        let mut std_fds = [crate::handle::Handle(0); 3];
+        let mut std_fds = [crate::capability::handle::Handle(0); 3];
         for fd in 0..3 {
             if std_roles & (1u8 << fd) != 0 {
                 if let Some(&i) = std_indices.get(fd) {
-                    if let Some(&h) = newvals.get(i) { std_fds[fd] = crate::handle::Handle(h); }
+                    if let Some(&h) = newvals.get(i) { std_fds[fd] = crate::capability::handle::Handle(h); }
                 }
             }
         }
@@ -2289,19 +2356,19 @@ fn wait_cycles(ms: u64) -> Option<u64> {
 
 /// 17/19 共用的实体：等一个进程收工，返回 `(observed << 32) | 退出码`，超时返回 0。
 #[cfg(feature = "handles")]
-fn wait_on_proc(h: crate::handle::Handle, owner: (usize, u32), signals: u64, ms: u64) -> u64 {
+fn wait_on_proc(h: crate::capability::handle::Handle, owner: (usize, u32), signals: u64, ms: u64) -> u64 {
     if signals & !WAIT_TERMINATED != 0 {
         return E_INVALID; // 不认识的信号位：明确拒，不静默忽略
     }
     if ms > WAIT_MAX_MS {
         return E_INVALID;
     }
-    let (obj, _) = match crate::handle::resolve(h, owner, crate::handle::RIGHT_READ) {
+    let (obj, _) = match crate::capability::handle::resolve(h, owner, crate::capability::handle::RIGHT_READ) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
     let (pid, pgen) = match obj {
-        crate::handle::ObjRef::Proc { slot, gen } => (slot, gen),
+        crate::capability::handle::ObjRef::Proc { slot, gen } => (slot, gen),
         _ => return E_DENIED,
     };
     if !crate::proc::proc_live(pid, pgen) {
@@ -2335,7 +2402,7 @@ fn wait_on_proc(h: crate::handle::Handle, owner: (usize, u32), signals: u64, ms:
 #[inline(never)]
 fn sys_process_wait(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    wait_on_proc(crate::handle::Handle(frame.rdi), owner, WAIT_TERMINATED, frame.rsi)
+    wait_on_proc(crate::capability::handle::Handle(frame.rdi), owner, WAIT_TERMINATED, frame.rsi)
 }
 
 /// 19：通用对象等待。今天只支持 Proc（见常量注释），其余 kind 明确 `-4`。
@@ -2346,7 +2413,7 @@ fn sys_process_wait(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 #[inline(never)]
 fn sys_object_wait(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    wait_on_proc(crate::handle::Handle(frame.rdi), owner, frame.rsi, frame.rdx)
+    wait_on_proc(crate::capability::handle::Handle(frame.rdi), owner, frame.rsi, frame.rdx)
 }
 /// 18：收掉一个进程的全部线程。返回真收掉的条数；杀自己的进程回 `-4`（交给 `SYS_EXIT`）。
 /// 进程本身随最后一条线程收工而被置 signal（`terminate_task` → `proc_thread_exited`），
@@ -2358,7 +2425,7 @@ fn sys_object_wait(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 #[inline(never)]
 fn sys_process_kill(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    sys_process_kill_core(crate::handle::Handle(frame.rdi), owner)
+    sys_process_kill_core(crate::capability::handle::Handle(frame.rdi), owner)
 }
 
 /// ADR-134 (29): rdi=pid. Find a RIGHT_WRITE Proc handle in the CALLER OWN
@@ -2370,7 +2437,7 @@ fn sys_proc_kill_by_pid(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let pid = frame.rdi as u16;
     let Some(gen) = crate::proc::proc_gen(pid) else { return E_BAD_HANDLE };
-    let h = match crate::handle::find_proc(owner, pid, gen, crate::handle::RIGHT_WRITE) {
+    let h = match crate::capability::handle::find_proc(owner, pid, gen, crate::capability::handle::RIGHT_WRITE) {
         Ok(h) => h,
         Err(e) => return handle_err(e),
     };
@@ -2380,13 +2447,13 @@ fn sys_proc_kill_by_pid(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 /// Shared tail of 18 and 29: the part after a Proc handle is resolved.
 #[cfg(feature = "handles")]
 #[inline(never)]
-fn sys_process_kill_core(h: crate::handle::Handle, owner: (usize, u32)) -> u64 {
-    let (obj, _) = match crate::handle::resolve(h, owner, crate::handle::RIGHT_WRITE) {
+fn sys_process_kill_core(h: crate::capability::handle::Handle, owner: (usize, u32)) -> u64 {
+    let (obj, _) = match crate::capability::handle::resolve(h, owner, crate::capability::handle::RIGHT_WRITE) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
     let (pid, pgen) = match obj {
-        crate::handle::ObjRef::Proc { slot, gen } => (slot, gen),
+        crate::capability::handle::ObjRef::Proc { slot, gen } => (slot, gen),
         _ => return E_DENIED,
     };
     if !crate::proc::proc_live(pid, pgen) {
@@ -2816,13 +2883,13 @@ fn sys_fw_ctl(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 #[inline(never)]
 fn sys_proc_reap(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let h = crate::handle::Handle(frame.rdi);
-    let (obj, _) = match crate::handle::resolve(h, owner, crate::handle::RIGHT_WRITE) {
+    let h = crate::capability::handle::Handle(frame.rdi);
+    let (obj, _) = match crate::capability::handle::resolve(h, owner, crate::capability::handle::RIGHT_WRITE) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
     let (pid, pgen) = match obj {
-        crate::handle::ObjRef::Proc { slot, gen } => (slot, gen),
+        crate::capability::handle::ObjRef::Proc { slot, gen } => (slot, gen),
         _ => return E_DENIED,
     };
     if !crate::proc::proc_live(pid, pgen) {
@@ -2844,7 +2911,7 @@ fn sys_proc_reap(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         Err(_) => return E_DENIED,
     };
     PROC_REAP_CALLS.fetch_add(1, Ordering::Relaxed);
-    let _ = crate::handle::close(h, owner);
+    let _ = crate::capability::handle::close(h, owner);
     u64::from(code)
 }
 
@@ -3053,7 +3120,7 @@ fn sys_fd_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 /// **不静默降级成 Console**：那会把文件内容写到串口上。
 #[cfg(feature = "handles")]
 fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
-    use crate::handle::{Handle, ObjRef, RIGHT_READ, RIGHT_WRITE};
+    use crate::capability::handle::{Handle, ObjRef, RIGHT_READ, RIGHT_WRITE};
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let Some((pid, gen)) = current_proc() else { return E_BAD_HANDLE };
     // 惰性 stdio：第一次 IO 时 0/1/2 可能还没建（ADR-187）
@@ -3066,7 +3133,7 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
         return crate::network::socket::E_BAD_FD;
     };
     let need = if write { RIGHT_WRITE } else { RIGHT_READ };
-    let obj = match crate::handle::resolve(h, owner, need) {
+    let obj = match crate::capability::handle::resolve(h, owner, need) {
         Ok((o, _)) => o,
         Err(e) => return handle_err(e),
     };
@@ -3119,7 +3186,7 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
         }
         #[cfg(feature = "pipe")]
         ObjRef::Pipe { id, end } => {
-            let pinned = match crate::handle::pin_pipe(h, owner, need) {
+            let pinned = match crate::capability::handle::pin_pipe(h, owner, need) {
                 Ok(v) => v,
                 Err(e) => return handle_err(e),
             };
@@ -3169,7 +3236,7 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
                 }
             }
             })();
-            let _ = crate::handle::close(pinned, owner);
+            let _ = crate::capability::handle::close(pinned, owner);
             result
         }
         ObjRef::Socket { .. } => {
@@ -3206,27 +3273,27 @@ fn sys_pipe2(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let Some((pid, gen)) = current_proc() else { return E_BAD_HANDLE };
     let id = match pipe::create(flags & pipe::O_NONBLOCK != 0) { Ok(v) => v, Err(e) => return pipe_err(e) };
-    let rights = crate::handle::RIGHT_DUP | crate::handle::RIGHT_TRANSFER;
-    let hr = match crate::handle::grant_pipe(owner, id, pipe::End::Read, rights | crate::handle::RIGHT_READ) {
+    let rights = crate::capability::handle::RIGHT_DUP | crate::capability::handle::RIGHT_TRANSFER;
+    let hr = match crate::capability::handle::grant_pipe(owner, id, pipe::End::Read, rights | crate::capability::handle::RIGHT_READ) {
         Ok(h) => h,
         Err(e) => { pipe::abort(id); return handle_err(e); }
     };
-    let hw = match crate::handle::grant_pipe(owner, id, pipe::End::Write, rights | crate::handle::RIGHT_WRITE) {
+    let hw = match crate::capability::handle::grant_pipe(owner, id, pipe::End::Write, rights | crate::capability::handle::RIGHT_WRITE) {
         Ok(h) => h,
-        Err(e) => { let _ = crate::handle::close(hr, owner); pipe::abort(id); return handle_err(e); }
+        Err(e) => { let _ = crate::capability::handle::close(hr, owner); pipe::abort(id); return handle_err(e); }
     };
     let Some(mut t) = crate::proc::proc_fd_table(pid, gen) else {
-        let _ = crate::handle::close(hr, owner); let _ = crate::handle::close(hw, owner); return E_BAD_HANDLE;
+        let _ = crate::capability::handle::close(hr, owner); let _ = crate::capability::handle::close(hw, owner); return E_BAD_HANDLE;
     };
     let fr = match t.install(hr) {
         Ok(v) => v,
-        Err(e) => { let _ = crate::handle::close(hr, owner); let _ = crate::handle::close(hw, owner); return handle_err(e); }
+        Err(e) => { let _ = crate::capability::handle::close(hr, owner); let _ = crate::capability::handle::close(hw, owner); return handle_err(e); }
     };
     let fw = match t.install(hw) {
         Ok(v) => v,
         Err(e) => {
             let _ = t.release(fr);
-            let _ = crate::handle::close(hr, owner); let _ = crate::handle::close(hw, owner);
+            let _ = crate::capability::handle::close(hr, owner); let _ = crate::capability::handle::close(hw, owner);
             return handle_err(e);
         }
     };
@@ -3236,7 +3303,7 @@ fn sys_pipe2(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     out[4..].copy_from_slice(&fw.to_le_bytes());
     if copy_to_user(&out, frame.rsi).is_err() {
         let _ = t.release(fr); let _ = t.release(fw);
-        let _ = crate::handle::close(hr, owner); let _ = crate::handle::close(hw, owner);
+        let _ = crate::capability::handle::close(hr, owner); let _ = crate::capability::handle::close(hw, owner);
         let _ = crate::proc::proc_set_fd_table(pid, gen, t.base(), t.cap());
         return E_FAULT;
     }
@@ -3253,19 +3320,19 @@ fn sys_dup2(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let newfd = frame.rsi as u32;
     let Some(mut t) = crate::proc::proc_fd_table(pid, gen) else { return crate::network::socket::E_BAD_FD };
     let Some(old) = t.lookup(oldfd) else { return crate::network::socket::E_BAD_FD };
-    let (_obj, rights) = match crate::handle::resolve(old, owner, crate::handle::RIGHT_DUP) {
+    let (_obj, rights) = match crate::capability::handle::resolve(old, owner, crate::capability::handle::RIGHT_DUP) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
     if oldfd == newfd { return newfd as u64; }
-    let dup = match crate::handle::dup(old, owner, rights) { Ok(h) => h, Err(e) => return handle_err(e) };
+    let dup = match crate::capability::handle::dup(old, owner, rights) { Ok(h) => h, Err(e) => return handle_err(e) };
     let replaced = match t.install_at(dup, newfd) {
         Ok(v) => v,
-        Err(e) => { let _ = crate::handle::close(dup, owner); return handle_err(e); }
+        Err(e) => { let _ = crate::capability::handle::close(dup, owner); return handle_err(e); }
     };
     let _ = crate::proc::proc_set_fd_table(pid, gen, t.base(), t.cap());
     if let Some(oldh) = replaced {
-        let _ = crate::handle::close(oldh, owner);
+        let _ = crate::capability::handle::close(oldh, owner);
     }
     newfd as u64
 }
@@ -3279,12 +3346,12 @@ fn sys_fcntl(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some((pid, gen)) = current_proc() else { return E_BAD_HANDLE };
     let Some(t) = crate::proc::proc_fd_table(pid, gen) else { return crate::network::socket::E_BAD_FD };
     let Some(h) = t.lookup(frame.rdi as u32) else { return crate::network::socket::E_BAD_FD };
-    let id = match crate::handle::resolve(h, owner, 0) {
-        Ok((crate::handle::ObjRef::Pipe { id, .. }, _)) => id,
+    let id = match crate::capability::handle::resolve(h, owner, 0) {
+        Ok((crate::capability::handle::ObjRef::Pipe { id, .. }, _)) => id,
         Ok(_) => return E_NOT_SUPPORTED,
         Err(e) => return handle_err(e),
     };
-    let pinned = match crate::handle::pin_pipe(h, owner, 0) {
+    let pinned = match crate::capability::handle::pin_pipe(h, owner, 0) {
         Ok(v) => v,
         Err(e) => return handle_err(e),
     };
@@ -3300,7 +3367,7 @@ fn sys_fcntl(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         }
         _ => E_INVALID,
     })();
-    let _ = crate::handle::close(pinned, owner);
+    let _ = crate::capability::handle::close(pinned, owner);
     result
 }
 
@@ -3316,13 +3383,13 @@ fn sys_fd_install(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let Some((pid, gen)) = current_proc() else { return E_BAD_HANDLE };
     // 先验句柄有效（不然会把垃圾装进 fd 表）
-    if crate::handle::resolve(crate::handle::Handle(frame.rdi), owner, 0).is_err() {
+    if crate::capability::handle::resolve(crate::capability::handle::Handle(frame.rdi), owner, 0).is_err() {
         return E_BAD_HANDLE;
     }
     let Some(mut t) = crate::proc::proc_fd_table(pid, gen) else {
         return E_BAD_HANDLE;
     };
-    match t.install(crate::handle::Handle(frame.rdi)) {
+    match t.install(crate::capability::handle::Handle(frame.rdi)) {
         Ok(fd) => {
             // 扩容之后容量变了，必须写回主人（ADR-180 补记二）
             let _ = crate::proc::proc_set_fd_table(pid, gen, t.base(), t.cap());
@@ -3373,8 +3440,8 @@ fn sys_fd_close(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     match t.release(frame.rdi as u32) {
         Some(h) => {
             #[cfg(feature = "pipe")]
-            if let Ok((crate::handle::ObjRef::Pipe { .. }, _)) = crate::handle::resolve(h, owner, 0) {
-                let _ = crate::handle::close(h, owner);
+            if let Ok((crate::capability::handle::ObjRef::Pipe { .. }, _)) = crate::capability::handle::resolve(h, owner, 0) {
+                let _ = crate::capability::handle::close(h, owner);
             }
             0
         }
@@ -3410,7 +3477,7 @@ fn sys_fd_list(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             break;
         }
         let Some(h) = t.lookup(fd as u32) else { continue };
-        let kind = match crate::handle::resolve(h, owner, 0) {
+        let kind = match crate::capability::handle::resolve(h, owner, 0) {
             Ok((o, _)) => kind_of(&o),
             // 句柄已失效但 fd 还在：报 KIND_FILE 不对，报 0 表示「未知」
             Err(_) => 0,
@@ -3524,9 +3591,9 @@ fn sys_sock_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let h = match crate::handle::grant_socket(
+    let h = match crate::capability::handle::grant_socket(
         owner, slot, gen,
-        crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE,
+        crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_WRITE,
     ) {
         Ok(h) => h,
         Err(e) => {
@@ -3538,12 +3605,12 @@ fn sys_sock_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     // **返回 fd，不是句柄**（ADR-186 决策 3）：POSIX 的 `socket()` 返回 fd。
     // 句柄仍然存在（可以用 73 号从 fd 查回来），只是不再直接暴露给用户态。
     let Some((pid, pgen)) = current_proc() else {
-        let _ = crate::handle::close(h, owner);
+        let _ = crate::capability::handle::close(h, owner);
         crate::network::socket::destroy(slot, gen);
         return E_BAD_HANDLE;
     };
     let Some(mut t) = crate::proc::proc_fd_table(pid, pgen) else {
-        let _ = crate::handle::close(h, owner);
+        let _ = crate::capability::handle::close(h, owner);
         crate::network::socket::destroy(slot, gen);
         return E_BAD_HANDLE;
     };
@@ -3553,7 +3620,7 @@ fn sys_sock_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             fd as u64
         }
         Err(e) => {
-            let _ = crate::handle::close(h, owner);
+            let _ = crate::capability::handle::close(h, owner);
             crate::network::socket::destroy(slot, gen);
             handle_err(e)
         }
@@ -3633,15 +3700,15 @@ fn sys_sock_accept(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
                             let _ = crate::network::socket::destroy(ns, ng);
                             return E_BAD_HANDLE;
                         };
-                        let Ok(h) = crate::handle::grant_socket(
+                        let Ok(h) = crate::capability::handle::grant_socket(
                             owner, ns, ng,
-                            crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE,
+                            crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_WRITE,
                         ) else {
                             let _ = crate::network::socket::destroy(ns, ng);
                             return E_BAD_HANDLE;
                         };
                         let Some(mut t) = crate::proc::proc_fd_table(pid, pgen) else {
-                            let _ = crate::handle::close(h, owner);
+                            let _ = crate::capability::handle::close(h, owner);
                             let _ = crate::network::socket::destroy(ns, ng);
                             return E_BAD_HANDLE;
                         };
@@ -3651,7 +3718,7 @@ fn sys_sock_accept(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
                                 fd as u64
                             }
                             Err(e) => {
-                                let _ = crate::handle::close(h, owner);
+                                let _ = crate::capability::handle::close(h, owner);
                                 let _ = crate::network::socket::destroy(ns, ng);
                                 handle_err(e)
                             }
@@ -4020,7 +4087,7 @@ fn sys_sock_close(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         Err(e) => return e,
     };
     // 先撤名字（close 的语义），再**减引用**
-    if let Err(e) = crate::handle::close(h, owner) {
+    if let Err(e) = crate::capability::handle::close(h, owner) {
         return handle_err(e);
     }
     // **减引用，不是无条件销毁**（ADR-192）：`dup` 出两条名字时，关一条不该
@@ -4040,7 +4107,7 @@ fn sys_sock_close(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 
 /// 把「fd 或句柄」统一解析成句柄（ADR-186）。
 #[cfg(feature = "handles")]
-fn resolve_arg_to_handle(arg: u64, owner: (usize, u32)) -> Result<crate::handle::Handle, u64> {
+fn resolve_arg_to_handle(arg: u64, owner: (usize, u32)) -> Result<crate::capability::handle::Handle, u64> {
     if arg < 0x1_0000 {
         if let Some((pid, gen)) = current_proc() {
             if let Some(t) = crate::proc::proc_fd_table(pid, gen) {
@@ -4052,8 +4119,8 @@ fn resolve_arg_to_handle(arg: u64, owner: (usize, u32)) -> Result<crate::handle:
         return Err(crate::network::socket::E_BAD_FD);
     }
     // 句柄路径：验一下有效性
-    match crate::handle::resolve(crate::handle::Handle(arg), owner, 0) {
-        Ok(_) => Ok(crate::handle::Handle(arg)),
+    match crate::capability::handle::resolve(crate::capability::handle::Handle(arg), owner, 0) {
+        Ok(_) => Ok(crate::capability::handle::Handle(arg)),
         Err(e) => Err(handle_err(e)),
     }
 }
@@ -4092,14 +4159,14 @@ pub(crate) fn socket_arg(arg: u64, owner: (usize, u32)) -> Result<(u16, u32), u6
 /// 从句柄解出 `(slot, gen)`。**只接受 `ObjRef::Socket`**。
 #[cfg(feature = "handles")]
 fn socket_slot_of(h: u64, owner: (usize, u32)) -> Result<(u16, u32), u64> {
-    let (obj, _) = match crate::handle::resolve(
-        crate::handle::Handle(h), owner, crate::handle::RIGHT_READ,
+    let (obj, _) = match crate::capability::handle::resolve(
+        crate::capability::handle::Handle(h), owner, crate::capability::handle::RIGHT_READ,
     ) {
         Ok(v) => v,
         Err(e) => return Err(handle_err(e)),
     };
     match obj {
-        crate::handle::ObjRef::Socket { slot, gen } => Ok((slot, gen)),
+        crate::capability::handle::ObjRef::Socket { slot, gen } => Ok((slot, gen)),
         _ => Err(E_BAD_HANDLE),
     }
 }
@@ -4217,11 +4284,11 @@ pub fn set_active_session(sid: u8) {
 
 #[cfg(feature = "handles")]
 fn sys_console_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
-    use crate::handle::{self, Handle, ObjRef, RIGHT_READ, RIGHT_WRITE};
+    use crate::capability::handle::{self, Handle, ObjRef, RIGHT_READ, RIGHT_WRITE};
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let need = if write { RIGHT_WRITE } else { RIGHT_READ };
     let sid = match handle::resolve(Handle(frame.rdi), owner, need) {
-        Ok((crate::handle::ObjRef::Console(sid), _)) => sid,
+        Ok((crate::capability::handle::ObjRef::Console(sid), _)) => sid,
         Ok(_) => return E_DENIED,
         Err(e) => return handle_err(e),
     };
@@ -4299,7 +4366,7 @@ fn sys_file_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if want > COPY_MAX {
         return E_TOO_LONG;
     }
-    file_write_h(crate::handle::Handle(frame.rdi), frame.rsi, want)
+    file_write_h(crate::capability::handle::Handle(frame.rdi), frame.rsi, want)
 }
 
 /// 文件写的核心：句柄 + 用户缓冲 + 长度（ADR-189）。
@@ -4310,11 +4377,11 @@ fn sys_file_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 /// **`fs-rw` 门控**：`begin_write`/`write_chunk` 只在开了写方向的档里存在。
 /// 没开的档里 `sys_file_write` 也不该被调到（分派表同样门控）。
 #[cfg(all(feature = "handles", any(feature = "fs-rw", feature = "aurorafs-rw")))]
-fn file_write_h(h: crate::handle::Handle, uptr: u64, want: usize) -> u64 {
+fn file_write_h(h: crate::capability::handle::Handle, uptr: u64, want: usize) -> u64 {
     let Some(owner) = crate::sched::current_identity() else {
         return E_BAD_HANDLE;
     };
-    let mut ticket = match crate::handle::begin_write(h, owner) {
+    let mut ticket = match crate::capability::handle::begin_write(h, owner) {
         Ok(t) => t,
         Err(e) => return handle_err(e),
     };
@@ -4330,14 +4397,14 @@ fn file_write_h(h: crate::handle::Handle, uptr: u64, want: usize) -> u64 {
             _ => {
                 // 用户缓冲读不回来：票作废，游标一格不动（与读路径同一条纪律）。
                 BAD_PTRS.fetch_add(1, Ordering::Relaxed);
-                crate::handle::abort(ticket);
+                crate::capability::handle::abort(ticket);
                 crate::log_info!("abi: file_write 读用户缓冲失败，游标未提交");
                 return E_FAULT;
             }
         }
         let wrote = match part {
-            None => crate::handle::write_chunk(&mut ticket, &disk, &buf[..ask]),
-            Some(p) => crate::handle::write_chunk(
+            None => crate::capability::handle::write_chunk(&mut ticket, &disk, &buf[..ask]),
+            Some(p) => crate::capability::handle::write_chunk(
                 &mut ticket,
                 &crate::filesystem::vfs::PartitionView { inner: &disk, part: p },
                 &buf[..ask],
@@ -4346,12 +4413,12 @@ fn file_write_h(h: crate::handle::Handle, uptr: u64, want: usize) -> u64 {
         match wrote {
             Ok(n) => done += n,
             Err(e) => {
-                crate::handle::abort(ticket);
+                crate::capability::handle::abort(ticket);
                 return handle_err(e);
             }
         }
     }
-    match crate::handle::finish(ticket, done) {
+    match crate::capability::handle::finish(ticket, done) {
         Ok(()) => done as u64,
         Err(e) => handle_err(e),
     }
@@ -4365,7 +4432,7 @@ fn sys_file_read(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if want > COPY_MAX {
         return E_TOO_LONG;
     }
-    file_read_h(crate::handle::Handle(frame.rdi), frame.rsi, want)
+    file_read_h(crate::capability::handle::Handle(frame.rdi), frame.rsi, want)
 }
 
 /// 文件读的核心：句柄 + 用户缓冲 + 长度（ADR-189）。
@@ -4381,11 +4448,11 @@ fn sys_file_read(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 ///
 /// **若顺序反过来**（先 begin_read 再取 NET），就是 35 → 36 的反向嵌套 ⇒ L4。
 #[cfg(feature = "handles")]
-fn file_read_h(h: crate::handle::Handle, uptr: u64, want: usize) -> u64 {
+fn file_read_h(h: crate::capability::handle::Handle, uptr: u64, want: usize) -> u64 {
     let Some(owner) = crate::sched::current_identity() else {
         return E_BAD_HANDLE;
     };
-    let mut ticket = match crate::handle::begin_read(h, owner) {
+    let mut ticket = match crate::capability::handle::begin_read(h, owner) {
         Ok(t) => t,
         Err(e) => return handle_err(e),
     };
@@ -4408,7 +4475,7 @@ fn file_read_h(h: crate::handle::Handle, uptr: u64, want: usize) -> u64 {
                 _ => {
                     // 中途写用户内存失败：**不提交游标**（重试会重新交付这几字节）。
                     BAD_PTRS.fetch_add(1, Ordering::Relaxed);
-                    crate::handle::abort(ticket);
+                    crate::capability::handle::abort(ticket);
                     crate::log_info!(
                     "abi: file_read 写用户缓冲失败，游标未提交（目标 va={:#x} 长度={} done={}）",
                     uptr + done as u64, n, done
@@ -4418,12 +4485,12 @@ fn file_read_h(h: crate::handle::Handle, uptr: u64, want: usize) -> u64 {
             },
             Err(e) => {
                 // 盘读失败：票作废，游标一格不动
-                crate::handle::abort(ticket);
+                crate::capability::handle::abort(ticket);
                 return handle_err(e);
             }
         }
     }
-    match crate::handle::finish(ticket, done) {
+    match crate::capability::handle::finish(ticket, done) {
         Ok(()) => done as u64,
         Err(e) => handle_err(e),
     }
@@ -4523,8 +4590,8 @@ fn sys_proc_enum(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
     let cap = len / PROC_ENUM_LEN;
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let (job, jgen) = match crate::handle::resolve(crate::handle::Handle(frame.rdi), owner, crate::handle::RIGHT_READ) {
-        Ok((crate::handle::ObjRef::Job { slot, gen }, _)) => (slot, gen),
+    let (job, jgen) = match crate::capability::handle::resolve(crate::capability::handle::Handle(frame.rdi), owner, crate::capability::handle::RIGHT_READ) {
+        Ok((crate::capability::handle::ObjRef::Job { slot, gen }, _)) => (slot, gen),
         Ok(_) => return E_DENIED,   // 类型不符按 -4：别把"拿错句柄"读成"没有进程"
         Err(e) => return handle_err(e),
     };
@@ -4565,8 +4632,8 @@ fn sys_proc_stat(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         return E_TOO_LONG;
     }
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let (pid, pgen) = match crate::handle::resolve(crate::handle::Handle(frame.rdi), owner, crate::handle::RIGHT_READ) {
-        Ok((crate::handle::ObjRef::Proc { slot, gen }, _)) => (slot, gen),
+    let (pid, pgen) = match crate::capability::handle::resolve(crate::capability::handle::Handle(frame.rdi), owner, crate::capability::handle::RIGHT_READ) {
+        Ok((crate::capability::handle::ObjRef::Proc { slot, gen }, _)) => (slot, gen),
         Ok(_) => return E_DENIED,
         Err(e) => return handle_err(e),
     };
@@ -4636,28 +4703,28 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     };
     use crate::filesystem::fs_open::OpenedNode;
     let rights = if flags == crate::filesystem::fs_open::OPEN_WRITE {
-        crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE
+        crate::capability::handle::RIGHT_READ | crate::capability::handle::RIGHT_WRITE
     } else {
-        crate::handle::RIGHT_READ
+        crate::capability::handle::RIGHT_READ
     };
     let (node, granted) = match opened {
         OpenedNode::File { port, cursor, stat, node } => (
             Some(node),
-            crate::handle::grant_vfs_file_node(owner, port, None, cursor, stat, rights, node),
+            crate::capability::handle::grant_vfs_file_node(owner, port, None, cursor, stat, rights, node),
         ),
         OpenedNode::Dir { port, state, stat, node } => (
             Some(node),
-            crate::handle::grant_vfs_dir_node(owner, port, None, stat, state, rights, node),
+            crate::capability::handle::grant_vfs_dir_node(owner, port, None, stat, state, rights, node),
         ),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         OpenedNode::AuroraFile { port, cursor, stat } => (
             None,
-            crate::handle::grant_aurora_file(owner, port, cursor, stat, rights),
+            crate::capability::handle::grant_aurora_file(owner, port, cursor, stat, rights),
         ),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         OpenedNode::AuroraDir { port, state, stat } => (
             None,
-            crate::handle::grant_aurora_dir(owner, port, stat, state, rights),
+            crate::capability::handle::grant_aurora_dir(owner, port, stat, state, rights),
         ),
     };
     match granted {
@@ -4683,21 +4750,21 @@ fn sys_file_seek(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else {
         return E_BAD_HANDLE;
     };
-    let h = crate::handle::Handle(frame.rdi);
-    let stat = match crate::handle::stat(h, owner) {
+    let h = crate::capability::handle::Handle(frame.rdi);
+    let stat = match crate::capability::handle::stat(h, owner) {
         Ok(s) => s,
         Err(e) => return handle_err(e),
     };
     if !stat.is_file() {
         return E_NOT_SUPPORTED;
     }
-    let mut ticket = match crate::handle::begin_read(h, owner) {
+    let mut ticket = match crate::capability::handle::begin_read(h, owner) {
         Ok(t) => t,
         Err(e) => return handle_err(e),
     };
     let pos = ticket.position() as i64;
     let size = ticket.size() as i64;
-    crate::handle::abort(ticket);
+    crate::capability::handle::abort(ticket);
     let offset = frame.rsi as i64;
     let base = match frame.rdx {
         0 => 0,
@@ -4709,7 +4776,7 @@ fn sys_file_seek(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if newpos < 0 || newpos > size {
         return E_INVALID;
     }
-    match crate::handle::seek(h, owner, newpos as u32) {
+    match crate::capability::handle::seek(h, owner, newpos as u32) {
         Ok(n) => n as u64,
         Err(e) => handle_err(e),
     }
@@ -4732,7 +4799,7 @@ fn sys_file_stat(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else {
         return E_BAD_HANDLE;
     };
-    let stat = match crate::handle::stat(crate::handle::Handle(frame.rdi), owner) {
+    let stat = match crate::capability::handle::stat(crate::capability::handle::Handle(frame.rdi), owner) {
         Ok(s) => s,
         Err(e) => return handle_err(e),
     };
@@ -4764,13 +4831,13 @@ fn sys_dir_read(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         return E_BAD_HANDLE;
     };
     let limit = len / crate::filesystem::fs_open::DIRENT_RECORD_LEN as usize;
-    let mut ticket = match crate::handle::begin_dir_read(crate::handle::Handle(frame.rdi), owner) {
+    let mut ticket = match crate::capability::handle::begin_dir_read(crate::capability::handle::Handle(frame.rdi), owner) {
         Ok(t) => t,
         Err(e) => return handle_err(e),
     };
     let mut count = 0usize;
     while count < limit {
-        let entry = match crate::handle::next_dir_entry(&mut ticket) {
+        let entry = match crate::capability::handle::next_dir_entry(&mut ticket) {
             Ok(Some(e)) => e,
             Ok(None) => break,
             Err(e) => return handle_err(e),
@@ -4786,7 +4853,7 @@ fn sys_dir_read(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             }
         }
     }
-    match crate::handle::commit_dir_read(ticket) {
+    match crate::capability::handle::commit_dir_read(ticket) {
         Ok(()) => count as u64,
         Err(e) => handle_err(e),
     }
@@ -5437,7 +5504,7 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_ABI_INFO => abi_word(),
         #[cfg(feature = "handles")]
         SYS_HANDLE_CLOSE => match crate::sched::current_identity() {
-            Some(owner) => match crate::handle::close(crate::handle::Handle(frame.rdi), owner) {
+            Some(owner) => match crate::capability::handle::close(crate::capability::handle::Handle(frame.rdi), owner) {
                 Ok(()) => 0,
                 Err(e) => handle_err(e),
             },
@@ -5445,8 +5512,8 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         },
         #[cfg(feature = "handles")]
         SYS_HANDLE_DUP => match crate::sched::current_identity() {
-            Some(owner) => match crate::handle::dup(
-                crate::handle::Handle(frame.rdi),
+            Some(owner) => match crate::capability::handle::dup(
+                crate::capability::handle::Handle(frame.rdi),
                 owner,
                 frame.rsi as u32,
             ) {
@@ -5691,7 +5758,13 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         // 去检查自己的参数，而真相是功能不在（ADR-176 的原话）。
         //
         // 实现落地时把对应的 `=> nosys()` 换成真 handler 即可，**号值不动**。
+        #[cfg(feature = "framebuffer")]
+        SYS_SURFACE_CREATE => sys_surface_create(frame),
+        #[cfg(not(feature = "framebuffer"))]
         SYS_SURFACE_CREATE => nosys(),
+        #[cfg(feature = "framebuffer")]
+        SYS_SURFACE_DESTROY => sys_surface_destroy(frame),
+        #[cfg(not(feature = "framebuffer"))]
         SYS_SURFACE_DESTROY => nosys(),
         SYS_HANDLE_SEND => nosys(),
         SYS_HANDLE_RECV => nosys(),
