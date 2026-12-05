@@ -53,7 +53,7 @@
 - [ ] REQ-403 1,000 次 A/B 更新中断，每次均可启动。
   evidence: blocked-external: A/B 槽位与生产钥匙未提供
 - [ ] REQ-404 防回滚下限、revocation、TUF-like 清单与健康确认有证据。
-  evidence: blocked-external: 盘上只做结构校验（签名未落盘）；ADR-317 扇区格式的 A/B/C 裁决未定
+  evidence: blocked-external: 生产 root 钥匙未提供；TUF 真验签/换根机制已交付（ADR-340/342/343），但两个锚点仍是测试种子，生产拒启需真实钥匙
 
 ## 5. 网络与审计
 
