@@ -530,6 +530,49 @@ TUF_KEY_B = bytes([0x22]) * TUF_KEY_ID_BYTES
 TUF_IMAGE = bytes([0xAB]) * TUF_DIGEST_BYTES
 
 
+def tuf_verify_layer(layer: bytes, anchor: bytes | None = None) -> tuple[int, int, bytes, bytes]:
+    """验一层 49 扇区（Python 侧第二仪器，与内核 verify_chain_full 同一式）。
+
+    顺序：形状 → 层头校验和 → 公钥摘要 → 逐比特验签。任一步失败抛 AssertionError。
+    `anchor` 不为空时还要求 `sha256(pk) == anchor`（内核内置锚点的那一步）。
+
+    返回 (role, version, signer, payload)。
+    """
+    assert len(layer) == TUF_LAYER_SECTORS * SECTOR, f"层必须 49 扇区，实际 {len(layer)}"
+    hdr = layer[:SECTOR]
+    assert hdr[0:8] == TUF_LAYER_MAGIC, "层魔数不符"
+    assert int.from_bytes(hdr[8:10], "little") == TUF_LAYER_VERSION, "层版本不符"
+    assert int.from_bytes(hdr[10:12], "little") == SECTOR, "层长度不符"
+    assert hdr[13:16] == bytes(3), "层头保留区非零"
+    assert hdr[104:SECTOR - 4] == bytes(SECTOR - 4 - 104), "层头保留区非零"
+    ck = int.from_bytes(hdr[SECTOR - 4:SECTOR], "little")
+    assert tuf_crc32c(hdr[:SECTOR - 4]) == ck, "层头校验和错"
+
+    role = hdr[12]
+    version = int.from_bytes(hdr[16:24], "little")
+    signer = hdr[24:40]
+    payload = hdr[40:72]
+    pk_anchor = hdr[72:104]
+
+    sig = layer[SECTOR:SECTOR + TUF_LAYER_SIG_SECTORS * SECTOR]
+    pk = layer[SECTOR + TUF_LAYER_SIG_SECTORS * SECTOR:
+                 SECTOR + (TUF_LAYER_SIG_SECTORS + TUF_LAYER_PK_SECTORS) * SECTOR]
+    assert len(pk) == 512 * 32 and len(sig) == 256 * 32, "签名/公钥长度不符"
+    got_anchor = hashlib.sha256(pk).digest()
+    assert got_anchor == pk_anchor, "层头 pk_anchor 与盘上公钥不符"
+    if anchor is not None:
+        assert got_anchor == anchor, "公钥摘要与内置锚点不符（AnchorMismatch）"
+
+    msg = tuf_role_message(role, version, signer, payload)
+    d = hashlib.sha256(msg).digest()
+    bs = [(d[i] >> (7 - j)) & 1 for i in range(32) for j in range(8)]
+    for i, bit in enumerate(bs):
+        given = sig[i * 32:(i + 1) * 32]
+        slot = (i * 2 + bit) * 32
+        assert hashlib.sha256(given).digest() == pk[slot:slot + 32], f"BitMismatch({i})"
+    return role, version, signer, payload
+
+
 def tuf_region() -> bytes:
     """整条链的 198 扇区（四层 + 授权 + 吊销），与 Rust 侧 `full_chain_bytes` 同值。"""
     # ADR-342：授权表要覆盖 targets/snapshot/timestamp 三个角色

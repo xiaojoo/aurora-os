@@ -7343,6 +7343,13 @@ def check_tuf_seed_tool() -> list[str]:
     if "不代表没签过" not in tool:
         bad.append("tuf_sign.py 的 check 在「无记录」时没提示「不代表没签过」—— 不许假装安全")
 
+
+    # ---- 5) 真验签：Python 第二仪器必须存在（ADR-342 补记 6）----
+    esp = (ROOT / "tools" / "esp_image.py").read_text(encoding="utf-8")
+    if "def tuf_verify_layer(" not in esp:
+        bad.append("esp_image.py 没有 tuf_verify_layer() —— 真验签的 Python 第二仪器缺失")
+    if "def cmd_verify(" not in tool or "def cmd_sign(" not in tool:
+        bad.append("tuf_sign.py 没有 verify/sign 子命令 —— 真验签/真签名没接上")
     return bad
 
 

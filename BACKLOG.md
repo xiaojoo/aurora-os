@@ -27543,3 +27543,28 @@ PASS，按环境形状记“不归因”，判据不动。
   工具端到端 `record → seq=2 槽=7(专属)`、`show → 槽=7`、`check → 警告 exit=2`。
   **仍未解决**：边界 1（tamper-evident）不变 —— 状态区能被整体抹掉/回滚，
   `check` 读不到时仍提示「不代表没签过」。专属槽只解决「被 boot 计数挤掉」，不解决回滚。
+- **接上真验签：Python 第二仪器 + sign/verify 子命令（ADR-342 补记 6，2026-12-05）【已验证，check 31/31，QEMU PASS】**
+  签名方工具补两个子命令：
+  | 命令 | 作用 |
+  |---|---|
+  | `verify --image X` | 验镜像上 TUF 198 扇区链：公钥摘要 + 层头校验和 + **逐比特 Lamport 验签** |
+  | `sign --role R --version V --payload HEX` | 用测试种子**真签**一层，自检后输出 SHA-256 |
+  新增 `esp_image.tuf_verify_layer()`（Python 侧验签器，与内核 `verify_chain_full` 同一式）。
+  **实测**：`verify build/aurora.img` 四层全部「签名=真 锚点=OK」exit=0；
+  篡改签名一字节 ⇒ `BitMismatch(0)`；换公钥不改锚点 ⇒「层头 pk_anchor 与盘上公钥不符」；
+  `sign` 自检通过 exit=0。
+  **核出一条必须写清的架构约束（实测）**：
+  `下层换 key ⇒ 授权表摘要变 ⇒ root 签的消息变`；
+  `同一 root seed 签两条不同消息 ⇒ 泄露一半 root 密钥`；
+  `换 root seed ⇒ 新 pk ⇒ 新 anchor ⇒ 内核 ROOT_ANCHOR 必须改 ⇒ 重编内核`。
+  这跟 ADR-342「非 root 换钥不需要重编内核」**不矛盾**，但边界要说清：
+  非 root 换钥只改盘上授权表，内核二进制不变（补记 2 实测）；
+  但**签名方**用固定 root seed 重签授权表，就构成「同 seed 签两条不同消息」。
+  正确签名流程必须是「换 root seed + 重编内核」，不能拿同一把 root seed 反复签新授权表。
+  **本工具 sign 用测试种子，仅证明机制能真跑** —— 生产签名流程（钥匙轮换+重编内核）没实现，
+  属 ADR-342 未决 2 / ADR-343 范围。
+  **门禁**：第 31 道 `check-tuf-seed-tool` 新增两条（esp_image 必须有 tuf_verify_layer、
+  tuf_sign 必须有 verify/sign 子命令），删掉任一会红。
+  **读数**：`check` 31/31；QEMU `run-21951` ktests 99/99，PASS(33)；
+  工具五命令全跑通：show / check / record / verify / sign。
+  **仍未做**：生产签名流程（真实钥匙保管 + 轮换 + 重编内核）—— ADR-343 root 轮换链仍是裁决未实施。

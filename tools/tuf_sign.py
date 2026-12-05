@@ -45,6 +45,7 @@ seed 记录启动 8 次就被覆盖（实测）。
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 from pathlib import Path
 
@@ -267,6 +268,62 @@ def cmd_record(image: Path, role: int, version: int) -> int:
     return 0
 
 
+
+def cmd_verify(image: Path) -> int:
+    """验镜像上的 TUF 198 扇区链（Python 第二仪器）。
+
+    这是「真验签」：公钥摘要、层头校验和、逐比特 Lamport 验签都做，
+    与内核 verify_chain_full 同一式。
+    """
+    import esp_image as E
+    if not hasattr(E, "tuf_verify_layer"):
+        print("**错误**：esp_image.py 没有 tuf_verify_layer")
+        return 1
+    data = image.read_bytes()
+    off = E.TUF_START_LBA * 512
+    size = E.TUF_REGION_SECTORS * 512
+    if off + size > len(data):
+        print(f"**错误**：镜像太小，TUF 区要到 {off+size} 字节")
+        return 1
+    region = data[off:off + size]
+    layer = E.TUF_LAYER_SECTORS * 512
+    try:
+        for i, role in enumerate([1, 2, 3, 4]):
+            r, v, signer, payload = E.tuf_verify_layer(region[i*layer:(i+1)*layer], E.tuf_anchor(role))
+            print(f"  层{role}: role={r} version={v} 签名=真 锚点=OK")
+            assert r == role, f"层{i} 角色错位"
+        print("TUF 链验签通过（Python 第二仪器）")
+        return 0
+    except AssertionError as e:
+        print(f"**TUF 链验签失败**：{e}")
+        return 1
+
+
+def cmd_sign(image: Path, role: int, version: int, payload_hex: str) -> int:
+    """用 TUF 测试种子**真签**一层，输出 49 扇区到 stdout（hex）。
+
+    **边界**：用的是 esp_image.TUF_SEEDS 测试种子，不是生产钥匙。
+    这个命令证明「签名机制能真跑」，不证明「这是官方镜像」。
+    """
+    import esp_image as E
+    try:
+        payload = bytes.fromhex(payload_hex)
+    except ValueError:
+        print("**错误**：--payload 必须是 hex 字符串")
+        return 1
+    if len(payload) != 32:
+        print(f"**错误**：payload 必须 32 字节，实际 {len(payload)}")
+        return 1
+    signer = E.TUF_KEY_A if role == 1 else E.TUF_KEY_B
+    layer = E.tuf_layer_full(role, version, signer, payload)
+    # 立刻自检：真签的层必须能验过
+    r, v, _, _ = E.tuf_verify_layer(layer, E.tuf_anchor(role))
+    assert r == role and v == version
+    print(f"已签 role={role} version={version} seed=测试种子 自检=通过")
+    print("层字节(hex，前 64 字节):", layer[:64].hex())
+    print("层字节 SHA-256:", hashlib.sha256(layer).hexdigest())
+    print("（完整 49 扇区层未写入镜像；用 esp_image.tuf_region() 生成整链）")
+    return 0
 def main() -> int:
     ap = argparse.ArgumentParser(description="TUF 签名方工具（查重 + 记账）")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -275,12 +332,16 @@ def main() -> int:
         ("show", "显示状态区里最新的 seed 记录"),
         ("check", "签名前查重"),
         ("record", "签名后记账"),
+        ("verify", "验镜像上的 TUF 链（Python 第二仪器真验签）"),
+        ("sign", "用测试种子真签一层（输出摘要与自检）"),
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--image", type=Path, default=ROOT / "build" / "aurora.img")
-        if name != "show":
+        if name in ("check", "record", "sign"):
             p.add_argument("--role", type=int, required=True, help="1=root 2=targets 3=snapshot 4=timestamp")
             p.add_argument("--version", type=int, required=True)
+        if name == "sign":
+            p.add_argument("--payload", type=str, required=True, help="32 字节 payload 的 hex")
 
     args = ap.parse_args()
     if not args.image.exists():
@@ -289,7 +350,10 @@ def main() -> int:
         return cmd_show(args.image)
     if args.cmd == "check":
         return cmd_check(args.image, args.role, args.version)
-    return cmd_record(args.image, args.role, args.version)
+    if args.cmd == "verify":
+        return cmd_verify(args.image)
+    if args.cmd == "sign":
+        return cmd_sign(args.image, args.role, args.version, args.payload)
 
 
 if __name__ == "__main__":
