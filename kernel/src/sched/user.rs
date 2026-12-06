@@ -6836,7 +6836,17 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
         // 效果实测：夹具原来 5 页 ⇒ 5 条映射，现在 ⇒ 4 条（`kt` 那行 `released` 是证人）。
         let mut k = 0u64;
         while k < pages {
-            let order = (pages - k).ilog2() as u8;
+            // **ADR-370**：块大小必须同时受两个上限约束 ——
+            // ① 物理分配器能拿到的 2 的幂（`(pages-k).ilog2()`）；
+            // ② `MAX_AS_MAP_PAGES`（`aspace_map_slot` 单次能铺的页数，16）。
+            //
+            // 原来只看了 ①。shell 涨到 132 KiB（33 页）之后，①给出 order=5（32 页），
+            // 而 `map_shared` 的 `frames.len() > MAX_AS_MAP_PAGES` 直接回 `InvalidAddress` ——
+            // 表现为 `load_into 失败 内存层拒绝（其它错误码）`，看不出是块太大。
+            // 实测：`Mm::InvalidAddress`，段 vaddr=0x100000000 memsz=0x204ee。
+            let max_order = (mm::MAX_AS_MAP_PAGES as u64).ilog2() as u8;
+            let want = (pages - k).ilog2() as u8;
+            let order = if want > max_order { max_order } else { want };
             let block = 1u64 << order;
             let frame = mm::phys_alloc(order, MOD_USER).map_err(LoadError::Mm)?;
             let block_base = frame.base().via_hhdm().0;
@@ -6937,7 +6947,17 @@ pub fn load_into(aslot: u16, bytes: &[u8]) -> Result<Loaded, LoadError> {
         };
         let mut k = 0u64;
         while k < pages {
-            let order = (pages - k).ilog2() as u8;
+            // **ADR-370**：块大小必须同时受两个上限约束 ——
+            // ① 物理分配器能拿到的 2 的幂（`(pages-k).ilog2()`）；
+            // ② `MAX_AS_MAP_PAGES`（`aspace_map_slot` 单次能铺的页数，16）。
+            //
+            // 原来只看了 ①。shell 涨到 132 KiB（33 页）之后，①给出 order=5（32 页），
+            // 而 `map_shared` 的 `frames.len() > MAX_AS_MAP_PAGES` 直接回 `InvalidAddress` ——
+            // 表现为 `load_into 失败 内存层拒绝（其它错误码）`，看不出是块太大。
+            // 实测：`Mm::InvalidAddress`，段 vaddr=0x100000000 memsz=0x204ee。
+            let max_order = (mm::MAX_AS_MAP_PAGES as u64).ilog2() as u8;
+            let want = (pages - k).ilog2() as u8;
+            let order = if want > max_order { max_order } else { want };
             let block = 1u64 << order;
             let frame = mm::phys_alloc(order, MOD_USER).map_err(LoadError::Mm)?;
             let block_base = frame.base().via_hhdm().0;
@@ -7219,6 +7239,37 @@ pub fn read_at_refused_by_kind() -> (u64, u64, u64, u64, u64) {
 
 
 /// 容器加载那条路径的判据要能自己说明失败原因，这里给一份人话（同 `elf::describe`）。
+/// 带具体值的版本（归因用）。
+///
+/// `describe_load` 返回静态字符串，把 `Mm(_)` 归并成一句话 —— 那句话**无法归因**。
+/// 本函数把具体的 `MmError` 变体名放进一个定长缓冲，保留可归因的细节。
+pub fn debug_load(e: LoadError) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    let s = match e {
+        LoadError::Mm(m) => match m {
+            mm::MmError::OutOfMemory => "Mm::OutOfMemory",
+            mm::MmError::AlreadyMapped => "Mm::AlreadyMapped",
+            mm::MmError::HugeConflict => "Mm::HugeConflict",
+            mm::MmError::InvalidAddress => "Mm::InvalidAddress",
+            mm::MmError::NotMapped => "Mm::NotMapped",
+            _ => "Mm::<other>",
+        },
+        LoadError::SegmentOutsideWindow { .. } => "SegmentOutsideWindow",
+        LoadError::ImageInDynamicRegion { .. } => "ImageInDynamicRegion",
+        LoadError::SegmentNotPageAligned { .. } => "SegmentNotPageAligned",
+        LoadError::VaTaken { .. } => "VaTaken",
+        LoadError::FileSliceGone { .. } => "FileSliceGone",
+        LoadError::Elf(_) => "Elf(<detail>)",
+    };
+    let b = s.as_bytes();
+    let n = if b.len() < 96 { b.len() } else { 96 };
+    let mut i = 0usize;
+    while i < n {
+        if let (Some(d), Some(&src)) = (out.get_mut(i), b.get(i)) { *d = src; }
+        i += 1;
+    }
+    out
+}
 pub fn describe_load(e: LoadError) -> &'static str {
     match e {
         LoadError::Elf(x) => elf::describe(x),

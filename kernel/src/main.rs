@@ -2130,7 +2130,14 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         crate::user::end_session_load();
         match r {
             Ok(l) => l,
-            Err(e) => { crate::log_warn!("init-user: load_into 失败 {}", crate::user::describe_load(e)); bail!(1235, led, led_n, owner); }
+            Err(e) => {
+                // **ADR-370**：带上具体错误码。只写"内存层拒绝（其它错误码）"无法归因。
+                let dbg = crate::user::debug_load(e);
+                let n = dbg.iter().position(|&b| b == 0).unwrap_or(dbg.len());
+                crate::log_warn!("init-user: load_into 失败 {} [{}]", crate::user::describe_load(e),
+                    core::str::from_utf8(&dbg[..n]).unwrap_or("?"));
+                bail!(1235, led, led_n, owner);
+            }
         }
     };
     // 装载器把映射柄**交回调用方**而不是自动入袋（用例要能自己丢弃并核账）。不归创建者，

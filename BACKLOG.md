@@ -28828,3 +28828,53 @@ check_display_d4: NONE (通过)
 - `check` **32/32**（`build/_check_369c.txt`）。
 - 宿主：`cargo test -p aurora-shell-core` **16/16**。
 - 登记：`crates.toml`、`Cargo.toml` 成员、SBOM（24→25）、`baseline-snapshot.json`、unsafe 白名单。
+
+## 631. S-C 产品档归因：两个真缺陷 + 一个档位缺口（ADR-370，2026-12-06）
+
+### 631a 三个根因（按发现顺序）
+
+**① `ESP_BUF = 1024` 跟不上 `limine.conf` 的 1610 字节** —— 不是我的 shell 改动引入的，
+是我在 ADR-358 里给 `boot/limine.conf` 加注释造成的（1002 → 1610）。
+【实测】`t_vfs_ro_esp` 报 `ESP LIMINE.CON 期望超出缓冲`。**看起来像盘坏了，其实是测试自己的容量没跟上内容。**
+修法：`const ESP_BUF: usize = LIMINE_CONF.len() + 256;`（按实际内容算，内容再涨自动跟上）。
+
+**② 加载器按 2 的幂切块，却不检查是否超过 `MAX_AS_MAP_PAGES`** —— **这是加载器的真缺陷。**
+```
+let order = (pages - k).ilog2() as u8;      // 33 页 ⇒ order=5 ⇒ 32 页一块
+if frames.len() > MAX_AS_MAP_PAGES { ... }  // 16 ⇒ 32 > 16 ⇒ InvalidAddress
+```
+【实测】shell 涨到 132 KiB（33 页）后 `load_into 失败 [Mm::InvalidAddress]`。
+**为什么难查**：`describe_load` 把 `Mm(_)` 归并成「内存层拒绝（其它错误码）」——
+**那句话无法归因**，正是 ADR-166 决策 2 要禁的形状。加 `debug_load()` 打出具体变体名才定位。
+修法：块大小同时受两个上限约束。**`load()` 与 `load_into()` 各有一份循环，两处都要改**
+（本轮第一遍只改了前者，红还在）。
+
+**③ `pic` 让 shell 从 152 KB 涨到 911 KB** —— GOT/重定位 section 达 76 万字节，
+而两个 PT_LOAD 只占 150 KB，加载器按文件大小走 ⇒ 被拒。
+修法：`-C link-arg=--strip-all` ⇒ **157440 字节**（比原 152560 只大 5 KB）。
+
+### 631b **档位缺口：`a3-shell` 是脚本模式，不吃串口**
+
+- 【实测】`main.rs:2185` 的 `A3_CMD` 是硬编码命令串，通过 `set_thread_arg` 传给 shell。
+  **shell 在 `a3-shell` 档走 argv 模式，根本不读串口** ⇒ 串口注入的 `echo SCA` 到不了它。
+- 所以 S-C 的产品档**不可能**在 `a3-shell` 上做，要一个**交互档**（新特性，需裁决）。
+- **不擅自开档。** 缺口写进 ADR-370 §3。
+
+### 631c 实测读数
+
+| 项 | 读数 |
+|---|---|
+| `t_vfs_ro_esp` | 修 ① 后 `-> ok`（`run-22078`） |
+| shell 加载 | 修 ② 后 `load_into 失败` **消失**，`段=2 页=38 entry=0x10001b2e0`（`run-22085`） |
+| shell 真的跑起来 | ✅ 日志里有 `x86_64`/`meminfo`/`nslookup`/`write`/`dmesg` 的真实输出 |
+| 串口注入 | ❌ 到不了 shell（档位缺口） |
+| `check` | **32/32** |
+
+### 631d 未决
+
+1. **交互档没开**，S-C 产品档判据仍无证据。
+2. `check_shell_history` 的锚点已从提示符改成命令输出（提示符无换行、日志按行缓冲，实测零命中），
+   但**改完没跑过**（因为档位缺口）。
+3. `-C relocation-model=pic` 对其它用户程序是否适用没试；`NOTIFY_RUSTFLAGS = SHELL_RUSTFLAGS`
+   也跟着变了，**没单独验证**。
+4. 真机 0/51。

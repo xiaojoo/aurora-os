@@ -46,7 +46,15 @@ const F32_LFN_LBA: usize = F32_DATA_START + 2; // 簇 4
 const F32_INNER_LBA: usize = F32_DATA_START + 3; // 簇 5
 
 /// ESP 根的 VFAT 长名。短名 `LIMINE.CON` 与它指向同一目录项。
-const ESP_BUF: usize = 1024;
+///
+/// **ADR-370**：这个缓冲原来写死 1024，而 `boot/limine.conf` 在 ADR-358 里
+/// 加注释后涨到 1610 ⇒ `want.len() > ESP_BUF` ⇒ 用例报「期望超出缓冲」。
+/// 那条红看起来像盘坏了，其实是**测试自己的容量**没跟上内容。
+///
+/// 现在按实际内容算：`LIMINE_CONF.len() + 256`（256 给 `s2-initrd` 那条尾行留余量）。
+/// 用 `const` 表达式而不是写死一个数 —— 内容再涨时这里自动跟上，不会再
+/// 出现「内容变了、测试容量没变」这种假红。
+const ESP_BUF: usize = LIMINE_CONF.len() + 256;
 static LIMINE_CONF: &[u8] = include_bytes!("../../../../boot/limine.conf");
 /// `s2-initrd` 档镜像里 `limine.conf` 的**尾行**：ESP 上那份比 `boot/limine.conf` 多这一句。
 ///

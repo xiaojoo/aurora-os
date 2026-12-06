@@ -467,6 +467,7 @@ public_api = [
   "proc::proc_is_terminated",
   "proc::proc_exit_code",
   "user::describe_load",
+"user::debug_load",
   "user::ABI_MAJOR",
   "user::ABI_MINOR",
   "user::load",
@@ -1442,7 +1443,7 @@ known_scc = [
   "sched->diagnostics" = 11
   "sched->driver" = 38
   "sched->pci" = 3
-  "sched->memory" = 251
+  "sched->memory" = 258
   "sched->network" = 151
   "sched->storage" = 119
   "sched->sync" = 36

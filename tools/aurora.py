@@ -301,7 +301,7 @@ SHELL_FIXTURE = ROOT / "kernel" / "fixtures" / "shell.elf"
 # 改成 `pic` 之后同一段内走 **RIP 相对**，不产生 32S。
 # 代价：`pic` 默认产出 `ET_DYN`（e_type=3），而内核加载器只收 `ET_EXEC`（e_type=2）
 # ⇒ 必须再加 `-no-pie` 把它按固定基址链（本轮实测：不加时 `e_type=3`，加载后内核态 #PF）。
-SHELL_RUSTFLAGS = "-C link-arg=-Tuser/shell/link.ld -C relocation-model=pic -C link-arg=-no-pie -C panic=abort -C opt-level=1 -C debuginfo=0"
+SHELL_RUSTFLAGS = "-C link-arg=-Tuser/shell/link.ld -C relocation-model=pic -C link-arg=-no-pie -C link-arg=-Bsymbolic -C link-arg=--strip-all -C panic=abort -C opt-level=1 -C debuginfo=0"
 # S2 initrd 只读根：**ESP 里的模块文件名**取 8.3 安全名（INITRD.CPI），与 boot/limine.conf
 # 的 module_path 同字面。为什么 8.3：limine.conf 的读法此前已按 8.3 选过一次（见
 # boot/limine.conf 顶部与 esp_image.py 顶部），模块名跟着同一条决定，不另开一档。
@@ -4815,14 +4815,27 @@ SERIAL_RX_SIZES = (16, 300, 32)
 #   ⑥ 等 `echo SCB` → 打回车 ⇒ 执行 ⇒ 串口出现 `SCB`
 ESC_UP = b"\x1b[A"
 ESC_DOWN = b"\x1b[B"
-PROMPT = b"aurora@os:~$ "
+BANNER = b"Aurora OS 6.1.0-aurora"
+ECHO_A = b"echo SCA"
+ECHO_B = b"echo SCB"
 SHELL_HISTORY_STEPS: list[tuple[bytes, bytes]] = [
-    (PROMPT, b"echo SCA\n"),
-    (PROMPT, b"echo SCB\n"),
-    (PROMPT, ESC_UP),
-    (b"echo SCA", ESC_UP),
-    (b"echo SCB", ESC_DOWN),
-    (b"echo SCB", b"\n"),
+    # **ADR-370**：锚点不能用提示符。提示符 `aurora@os:~$ ` 后面没有换行，
+    # 串口日志按行缓冲，它会被粘在前一行末尾或干脆不出现
+    # （实测：`grep aurora@os` 零命中，而命令输出全在）。
+    # 改用**命令输出**做锚点 —— 稳定且必然出现。
+    #
+    # ① 看到 banner ⇒ 打第一条
+    (BANNER, b"echo SCA\n"),
+    # ② 看到 SCA 输出 ⇒ 打第二条
+    (b"SCA", b"echo SCB\n"),
+    # ③ 看到 SCB 输出 ⇒ 按上箭头（应回填 echo SCB）
+    (b"SCB", ESC_UP),
+    # ④ 回填出现 ⇒ 再按上箭头（应回填 echo SCA）
+    (ECHO_B, ESC_UP),
+    # ⑤ 回填到 echo SCA ⇒ 按下箭头（应回到 echo SCB）
+    (ECHO_A, ESC_DOWN),
+    # ⑥ 回车执行
+    (ECHO_B, b"\n"),
 ]
 
 CONSOLE_PAYLOAD = bytes((i * 37 + 53) & 255 for i in range(32))
