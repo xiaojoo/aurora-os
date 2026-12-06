@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 824 处。U1 141 · U2 198 · U3 13 · U4 239 · U5 187 · U6 46
+总计 832 处。U1 148 · U2 198 · U3 13 · U4 239 · U5 188 · U6 46
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
@@ -444,6 +444,19 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 | U6 | 650 | `unsafe { let buf = &mut *dst; buf[fed..fed + chunk.len()].copy_from_slice(chunk);` |
 | U6 | 660 | `let head = unsafe { (*dst).as_ptr() }; (w, unsafe { core::slice::from_raw_parts(head, size) }) }` |
 | U6 | 661 | `(w, unsafe { core::slice::from_raw_parts(head, size) }) } Err(e) => {` |
+
+### user/sseprobe
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 75 | `core::arch::asm!("int 0x80", ...)` |
+| U1 | 87 | `core::arch::asm!("movq xmm0, {}", ...)` |
+| U1 | 96 | `core::arch::asm!("movq {}, xmm0", ...)` |
+| U1 | 105 | `core::arch::asm!("movdqu xmm1, [{p}]", ...)` |
+| U1 | 114 | `core::arch::asm!("movdqu [{p}], xmm1", ...)` |
+| U1 | 152 | `core::arch::asm!("0 号不返回")` + 自跳转 |
+| U1 | 157 | `core::arch::asm!("2: jmp 2b", ...)` |
+| U5 | 105 | `pair.as_ptr()` 栈上 16 字节 |
 
 ### arch/x86_64/fpu
 

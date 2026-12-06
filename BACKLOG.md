@@ -30296,3 +30296,77 @@ ktests: total=105 passed=104 failed=1   判定=FAIL
 ### 654h 读数
 
 - `check` **34/34**；`ktests` **105/105**。
+
+## 655. WP-6 首片：用户态 SSE 的端到端验证（ADR-393，2026-12-07）
+
+### 655a 补的是 ADR-373/374 的缺口
+
+ADR-373 的 F1–F5 证的是「**内核自己**存/恢一个 XSAVE 区」（同一任务内 save→restore）。
+**它没有证「两个用户任务各自用 SSE 时不互相踩」** —— 那才是 WP-6 §9.2 的前提。
+
+【实测】全仓库用户目录里 `movaps`/`movq xmm`/`addsd` **零命中** —— 「用户态用 SSE」这条链**从来没跑过**。
+
+### 655b 做法
+
+新增最小用户态探针 `user/sseprobe`：① 往 `xmm0` 写魔数 → ② 自旋（被时钟抢占）→ ③ 读回比对。
+**两个实例并发跑、魔数不同**。若 FPU 没保存，后跑的踩掉前一个 ⇒ 读回不对。
+
+### 655c 判据与实测
+
+正向（`run-22140`）：
+```
+user-sse: V1 单实例=true(ok=1 after=0x1111222233334444 spins=80000000)
+          V2 双实例=true(A ok=1 after=0xaaaa000011112222 | B ok=1 after=0xbbbb000033334444) ⇒ true
+ktests: total=157 passed=153 failed=4
+```
+
+### 655d **负样本（决定性证据）**
+
+把 `fpu::save`/`restore` 改成空操作（`run-22141`）：
+```
+fpu: F4 存恢=false F5 隔离=false ⇒ false
+user-sse: V1 单实例=true(ok=1 after=0x1111222233334444)
+          V2 双实例=false(A ok=0 after=0xbbbb000033334444 | B ok=1 after=0xbbbb000033334444) ⇒ false
+```
+**A 读回了 B 的魔数**（`0xbbbb...` 而 A 写的是 `0xaaaa...`）—— 正是「后跑的踩掉前一个」的直接现场。
+**而且 V1 仍为 true** —— 完全印证了「V1 单独不咬人、V2 才是判据」。
+
+### 655e 五处踩坑（都是实测）
+
+| # | 坑 | 现象 |
+|---|---|---|
+| ① | 缺 `#[used]` | 链接器删掉整个 `.slots` 段 ⇒ `data_va=0` ⇒「槽 done1 读不到（base=0x0）」 |
+| ② | 两份容器同基址 | `load()` 按固定 vaddr 装 ⇒「第二个实例装载失败（VA 冲突？）」。改成链接脚本参数化 `SSEPROBE_BASE` |
+| ③ | 自旋太短（3M） | QEMU 上 1–2 ms，而 tick 是 10 ms ⇒ **两实例根本没交替** ⇒ 变异测不出（V2 仍绿）。抬到 80M |
+| ④ | 槽偏移与结构不对应 | `AtomicU64` 8 字节对齐：`spins` 占 40..48 ⇒ `mid`=48、`done`=56。第一版写 56/64 ⇒ V1 假红 |
+| ⑤ | 用例不收尾 | 「t_user_sse 之后 cpu0 仍有 1 个未登记的可运行任务」。补 `terminate_task` + `drain_reap` |
+
+### 655f 顺带修好一处既有断言
+
+`t_syscall_abi_arms` 原来断言「56/60 必须未实现」。ADR-392 把 56 实现了，
+所以那一格改成「53/54/56 已实现（两计数器都不涨）」—— **判据跟着实现走**。
+
+### 655g **4 个既有失败（不是本片引入）**
+
+【实测】`git stash` 掉本片全部改动后重跑（`run-22135`），以下四条**同样失败**：
+`t_probe_ring3`、`t_two_containers`、`t_process_startup`、`t_tcp_conn`。
+共同症状是判据里那格 `收场=false` —— **既有的收尾不变量问题**，与 FPU/SSE 无关。
+
+### 655h 登记
+
+- `unsafe-whitelist`：`[crate.aurora-user-sseprobe]` + `[modules."user/sseprobe"]`（U1=7、U5=1）；
+- 总数字 824 → **832**（U1 141→148、U5 187→188）；
+- `crates.toml`：新增 crate + `license.pending`；
+- SBOM 重新生成：成员 **27**、外部 crate 48。
+
+### 655i 未决
+
+1. **4 个既有失败没修**（§655g）—— 本片只做 SSE，不顺手改别的。
+2. **真机 0/51**。
+3. **只做单核**：SMP 下两核同时跑两个用户任务要更强同步，判据会脆。
+4. **AVX（`ymm`）没验**：`XCR0` bit2 本机报了但没测。
+5. **L0 推理 PoC 不做** —— 本片只做它的**前提**（用户态向量指令可用）。
+
+### 655j 读数
+
+- `check` **34/34**；`ktests` **157 格 / 153 通过 / 4 既有失败**；`host_tests` 617。

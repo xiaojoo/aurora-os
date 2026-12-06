@@ -291,6 +291,18 @@ PROBE_PKG = "aurora-user-probe"
 PROBE_ELF = ROOT / "target" / TARGET / "debug" / "probe"
 PROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "probe.elf"
 PROBE_RUSTFLAGS = "-C link-arg=-Tuser/probe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+# **ADR-393**：用户态 SSE 探针。构建纪律与 probe 逐条相同，只换包名与链接脚本。
+SSEPROBE_PKG = "aurora-user-sseprobe"
+SSEPROBE_ELF = ROOT / "target" / TARGET / "debug" / "sseprobe"
+SSEPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "sseprobe.elf"
+# **ADR-393**：同一个源链出**两份基址不同**的容器 —— 两个实例要同时在世。
+# 为什么需要两份：`load()` 按 ELF 的固定 vaddr 装载，两份同基址的容器会撞同一批 VA，
+# 实测报 `第二个实例装载失败（VA 冲突？）`。
+SSEPROBE_BASE_A = "0x1000c0000"
+SSEPROBE_BASE_B = "0x1000d0000"
+SSEPROBE_RUSTFLAGS = f"-C link-arg=-Tuser/sseprobe/link.ld -C link-arg=--defsym=SSEPROBE_BASE={SSEPROBE_BASE_A} -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+SSEPROBE_RUSTFLAGS_B = f"-C link-arg=-Tuser/sseprobe/link.ld -C link-arg=--defsym=SSEPROBE_BASE={SSEPROBE_BASE_B} -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+SSEPROBE_FIXTURE_B = ROOT / "kernel" / "fixtures" / "sseprobeb.elf"
 # S5c：第三个用户产物（串口 shell）。与 probe 同一条构建纪律，只换链接脚本与包名。
 SHELL_PKG = "aurora-user-shell"
 SHELL_ELF = ROOT / "target" / TARGET / "debug" / "shell"
@@ -550,6 +562,40 @@ def do_build_probe() -> Path:
     return PROBE_FIXTURE
 
 
+def do_build_sseprobe() -> Path:
+    """**ADR-393**：构建用户态 SSE 探针并落成夹具。与 do_build_probe 逐条同形。"""
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", SSEPROBE_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": SSEPROBE_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("SSE 探针构建失败：" + (r.stdout + r.stderr)[-2000:])
+    data = SSEPROBE_ELF.read_bytes()
+    SSEPROBE_FIXTURE.parent.mkdir(exist_ok=True)
+    changed = not SSEPROBE_FIXTURE.exists() or SSEPROBE_FIXTURE.read_bytes() != data
+    if changed:
+        SSEPROBE_FIXTURE.write_bytes(data)
+    import hashlib
+    print(f"SSE 探针: {SSEPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'(夹具已更新)' if changed else '(与夹具一致)'}")
+    # ---- 第二份（基址不同）
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", SSEPROBE_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": SSEPROBE_RUSTFLAGS_B},
+    )
+    if r.returncode != 0:
+        sys.exit("SSE 探针 B 构建失败：" + (r.stdout + r.stderr)[-2000:])
+    data_b = SSEPROBE_ELF.read_bytes()
+    changed_b = not SSEPROBE_FIXTURE_B.exists() or SSEPROBE_FIXTURE_B.read_bytes() != data_b
+    if changed_b:
+        SSEPROBE_FIXTURE_B.write_bytes(data_b)
+    print(f"SSE 探针B: {SSEPROBE_FIXTURE_B.relative_to(ROOT)}  {len(data_b)} 字节  "
+          f"sha256={hashlib.sha256(data_b).hexdigest()[:12]} {'(夹具已更新)' if changed_b else '(与夹具一致)'}")
+    return SSEPROBE_FIXTURE
+
+
 def do_build(features: list[str]) -> Path:
     if "initramfs-probe" in features:
         subprocess.run([sys.executable, str(ROOT / "tools" / "make_initramfs.py")], cwd=ROOT, env=env(), check=True)
@@ -579,6 +625,7 @@ def _do_build_rest(features: list[str]) -> Path:
     默认档的顺序与逐条调用的参数一个字都没变。
     """
     do_build_probe()
+    do_build_sseprobe()
     do_build_shell()
     do_build_notify()
     do_build_fileprobe()

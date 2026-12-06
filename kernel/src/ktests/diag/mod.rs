@@ -6,6 +6,9 @@
 mod crash;
 /// ADR-392：G5 输入事件族的编码判据。
 mod input_event;
+/// ADR-393：用户态 SSE 上下文端到端。
+#[cfg(feature = "handles")]
+mod user_sse;
 #[cfg(feature = "kdump-ap-probe")]
 mod capture;
 #[cfg(feature = "handles")]

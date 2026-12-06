@@ -325,6 +325,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aurora-user-sseprobe@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aurora-user-sseprobe",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-user-svcprobe@0.0.0",
       "externalReferences": [
         {
@@ -1492,7 +1511,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:596176d8-3ed5-5ef1-85ed-6ce9707f31c4",
+  "serialNumber": "urn:uuid:280b0b78-e0a3-5d48-98f6-ab95bf4a7487",
   "specVersion": "1.6",
   "version": 1
 }

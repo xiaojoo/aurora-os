@@ -1,0 +1,16 @@
+[package]
+name = "aurora-user-sseprobe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# **ADR-393**：用户态 SSE 上下文的探针（WP-6 §9.2 的前提）。
+#
+# 与 probe/sdkdemo 同一条构建纪律：另一个链接脚本、另一个入口、
+# 永远不该被宿主 cargo test 编译，构建入口只有 python tools/aurora.py。
+[[bin]]
+name = "sseprobe"
+path = "src/main.rs"
+
+[lints]
+workspace = true

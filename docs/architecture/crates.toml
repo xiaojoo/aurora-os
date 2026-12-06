@@ -90,11 +90,14 @@ crate.aurora-user-execprobe = "aurora-user-execprobe"
 # ①只经 runtime 调号、②38/40 号读凭据并做授权判定、③44/45 号把文本写到屏幕上。
 # 它是 `run /SDKDEMO.ELF` 的被测物，也是"怎么写一个 Aurora 应用"的活文档。
 crate.aurora-user-sdkdemo = "aurora-user-sdkdemo"
+# ADR-393：用户态 SSE 探针（WP-6 §9.2 的前提）。
+crate.aurora-user-sseprobe = "aurora-user-sseprobe"
 
 # S2（ADR-263/275）：用户态同步验收探针，首个 Mutex/Event 产品调用者。
 crate.aurora-user-syncprobe = "aurora-user-syncprobe"
 
 license.pending.aurora-user-syncprobe = "同上：S2 用户态同步验收探针（ADR-263），许可证随内核一起定"
+license.pending.aurora-user-sseprobe = "同上：WP-6 用户态 SSE 上下文探针（ADR-393），许可证随内核一起定"
 
 # S2（ADR-276）：PATH 独立 ELF 与完整 argv 的产品被测物。
 crate.aurora-user-echoargs = "aurora-user-echoargs"

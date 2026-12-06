@@ -115,6 +115,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-user-sseprobe"
+version = "0.0.0"
+
+[[package]]
 name = "aurora-user-svcprobe"
 version = "0.0.0"
 dependencies = [

@@ -546,9 +546,15 @@ fn t_syscall_abi_arms() -> bool {
     f.rax = SYS_INPUT_READ;
     f.rdi = 0; f.rsi = 0; f.rdx = 0;
     syscall_dispatch(&mut f);
-    let input_read_nosys = user::nosys_nr() == n4 + 1
+    // **ADR-392 改了这一格**：56 号从 `nosys()` 变成真实现。
+    //
+    // 旧断言是「56 必须 nosys」（那时它确实是）。判据跟着实现走，
+    // 所以这里改成「56 已实现」：**两个计数器都不许涨**，且返回值不是 E_NOSYS。
+    //
+    // `rdi=0` 走的是 `sys_input_read` 的「指针为 0」分支 ⇒ 回 `E_INVALID`。
+    let input_read_impl = user::nosys_nr() == n4
         && user::unknown_nr() == u4
-        && f.rax == user::E_NOSYS;
+        && f.rax == user::E_INVALID;
 
     // ---- 60（AUDIO_STREAM）：抽样覆盖**音频族**。
     let u5 = user::unknown_nr();
@@ -611,7 +617,7 @@ fn t_syscall_abi_arms() -> bool {
 
     let ok = send_known && recv_known
         && sock_send_impl && sock_recv_impl
-        && input_read_nosys && audio_stream_nosys
+        && input_read_impl && audio_stream_nosys
         && gui_ok;
     // 日志要能分辨**四个**计数器（ADR-176 决策 4）：两个 unknown 起点、两个 nosys 起点，
     // 再加末值。只打一个数的话，红的那一遍分不清是"号没登记"还是"号没实现"。
@@ -619,7 +625,7 @@ fn t_syscall_abi_arms() -> bool {
         "abi-arms: 33已知={} 34已知={} 53已实现={} 54已实现={} 56未实现={} 60未实现={} \
          GUI十号={}(坏{}) ⇒ unknown {}→{} nosys {}→{} 判据={}",
         send_known, recv_known,
-        sock_send_impl, sock_recv_impl, input_read_nosys, audio_stream_nosys,
+        sock_send_impl, sock_recv_impl, input_read_impl, audio_stream_nosys,
         gui_ok, gui_bad, u0, user::unknown_nr(), n2, user::nosys_nr(), ok
     );
     if !ok {
