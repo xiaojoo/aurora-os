@@ -207,11 +207,21 @@ pub fn pos() -> (i32, i32) {
 }
 
 /// 取走"动过"标记。
+/// **ADR-392**：有没有待取移动（不消费）。
+pub fn has_moved() -> bool {
+    MOVED.load(Ordering::Relaxed)
+}
+
 pub fn take_moved() -> bool {
     MOVED.swap(false, Ordering::Relaxed)
 }
 
 /// 取走一次点击（任务上下文用；返回 (x, y)）。
+/// **ADR-392**：有没有待取点击（不消费）。
+pub fn has_click() -> bool {
+    CLICK_PENDING.load(Ordering::Relaxed)
+}
+
 pub fn take_click() -> Option<(i32, i32)> {
     if !CLICK_PENDING.swap(false, Ordering::Relaxed) {
         return None;

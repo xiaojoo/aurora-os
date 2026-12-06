@@ -369,6 +369,14 @@ pub fn read_char() -> Option<u8> {
     Some(b)
 }
 
+/// **ADR-392**：环里有没有待取字符（不消费）。
+///
+/// 与 [`read_char`] **同源**（都读 `HEAD`/`TAIL`）。`INPUT_POLL`(57) 用这个，
+/// 因为「看一眼」不能把字符吃掉。
+pub fn has_char() -> bool {
+    TAIL.load(Ordering::Relaxed) != HEAD.load(Ordering::Acquire)
+}
+
 /// `(收到字节, ISR 次数, 入环字符, 环满丢弃, break 码, E0 前缀, 表内未映射, 环内排队)`
 pub fn stats() -> (usize, usize, usize, usize, usize, usize, usize, usize, usize) {
     let h = HEAD.load(Ordering::Acquire);

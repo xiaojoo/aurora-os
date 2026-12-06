@@ -1044,10 +1044,14 @@ status = "部分落地"
 module_id = "input"
 owner = "input"
 layer = "hal"
-source_modules = ["input/kbd", "input/mouse"]
+source_modules = ["input/kbd", "input/mouse", "input/input_event"]
 public_api = [
   "kbd::enable",
   "kbd::read_char",
+  "kbd::has_char",
+  "mouse::has_click",
+  "mouse::has_moved",
+  "mouse::take_moved",
   "kbd::ring_cap",
   "kbd::apply_ctrl",
   "mouse::MOUSE_IRQ",
@@ -1059,6 +1063,11 @@ public_api = [
   "kbd::stats",
   "kbd::take_ui_key",
   "kbd::set_ui_capture",
+  "input_event::EVENT_BYTES",
+  "input_event::Event",
+  "input_event::KIND_KEY",
+  "input_event::KIND_MOVE",
+  "input_event::KIND_CLICK",
 ]
 allowed_callers = ["integration", "sched"]
 dependencies = ["arch", "diagnostics", "irq", "memory", "pci"]
@@ -1441,7 +1450,7 @@ known_scc = [
   "capability->network" = 6
   "capability->storage" = 40
   "capability->sync" = 7
-  "sched->arch" = 531
+  "sched->arch" = 543
   "sched->boot" = 1
   "sched->capability" = 228
   "sched->diagnostics" = 11

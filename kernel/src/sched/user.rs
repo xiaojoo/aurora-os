@@ -6192,10 +6192,11 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_SOCK_CLOSE => sys_sock_close(frame),
         #[cfg(not(feature = "handles"))]
         SYS_SOCK_CLOSE => nosys(),
-        SYS_INPUT_READ => nosys(),
-        SYS_INPUT_POLL => nosys(),
-        SYS_INPUT_GRAB => nosys(),
-        SYS_INPUT_RELEASE => nosys(),
+        // **ADR-392**：G5 输入事件族（原来四个全是 nosys）。
+        SYS_INPUT_READ => sys_input_read(frame),
+        SYS_INPUT_POLL => sys_input_poll(frame),
+        SYS_INPUT_GRAB => sys_input_grab(frame),
+        SYS_INPUT_RELEASE => sys_input_release(frame),
         SYS_AUDIO_STREAM => nosys(),
         SYS_AUDIO_CONTROL => nosys(),
         // ---- 64–66：内存映射族（ADR-177 切片 2b）。
@@ -7385,4 +7386,105 @@ extern "C" {
     // 少一个声明就少一个"看起来可以随手开窗"的入口。
     fn ucopy_from(dst: *mut u8, src: *const u8, len: usize) -> usize;
     fn ucopy_to(dst: *mut u8, src: *const u8, len: usize) -> usize;
+}
+
+// ---------------------------------------------------------------- ADR-392：G5 输入事件族
+//
+// 四个 handler 放在**文件末尾**：它们只依赖 `crate::input::*` 与 `copy_to_user`，
+// 插在中间会打断相邻函数的边界（第一版插在 `sys_sock_recv` 前面，把它的函数头吞掉了，
+// 报「unclosed delimiter」）。末尾追加不会与任何既有函数相邻。
+
+/// **ADR-392**：56 号 `INPUT_READ` —— 取一个事件写进用户缓冲。
+///
+/// 返回：`1` 表示取到了一条（写了 16 字节）；`0` 表示暂无事件（**不写缓冲**）；
+/// `E_INVALID` 表示指针或长度不对。
+///
+/// **无事件时不写缓冲**（判据 I4）：写 16 字节垃圾比返回 0 坏得多 ——
+/// 用户态无法区分「垃圾」与「一个 kind 非法的真事件」。
+fn sys_input_read(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let dst = frame.rdi;
+    let want = frame.rsi;
+    if dst == 0 || want < crate::input::input_event::EVENT_BYTES as u64 {
+        return E_INVALID;
+    }
+    let ev = match take_event() {
+        Some(e) => e,
+        None => return 0, // 暂无事件：一个字节都不写
+    };
+    let bytes = ev.encode();
+    match copy_to_user(&bytes, dst) {
+        Ok(n) if n == crate::input::input_event::EVENT_BYTES => 1,
+        _ => E_INVALID,
+    }
+}
+
+/// **ADR-392**：57 号 `INPUT_POLL` —— 有没有待取事件（不回内容）。
+///
+/// **必须与 `READ` 一致**（判据 I2）：`POLL` 说 1，紧接着 `READ` 就该取到。
+/// 两者都走同一个 `has_*` 判定（`take_event` 与 `peek_event` 同源），
+/// 所以「不一致」在结构上不可能 —— 但判据仍然逐条核
+///（「同一个函数」不等于「同一个结论」，ADR-372 的教训）。
+fn sys_input_poll(_frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    if peek_event() { 1 } else { 0 }
+}
+
+/// **ADR-392**：58 号 `INPUT_GRAB` —— 抢键盘焦点。
+///
+/// **不新增第二套焦点机制**：直接调 `kbd::set_ui_capture(true)`。
+///
+/// **已知局限**：只有「UI 抢到了」一个布尔，**没有「是哪个进程抢的」**。
+/// 所以两个进程同时 GRAB 时第二次是 no-op（不是排队）。已记进 ADR-392 未决 1。
+fn sys_input_grab(_frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    #[cfg(feature = "ps2-kbd")]
+    crate::input::kbd::set_ui_capture(true);
+    0
+}
+
+/// **ADR-392**：59 号 `INPUT_RELEASE` —— 放键盘焦点。
+fn sys_input_release(_frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    #[cfg(feature = "ps2-kbd")]
+    crate::input::kbd::set_ui_capture(false);
+    0
+}
+
+/// 取一个待处理的输入事件。
+///
+/// **顺序固定**：键盘优先，然后鼠标点击，最后鼠标移动。
+/// 为什么键盘优先：按键是**不可丢**的（用户期望看到的字符），
+/// 而鼠标移动是可丢的（丢了下一帧还有）。
+fn take_event() -> Option<crate::input::input_event::Event> {
+    #[cfg(feature = "ps2-kbd")]
+    {
+        if let Some(ch) = crate::input::kbd::read_char() {
+            return Some(crate::input::input_event::Event::key(ch));
+        }
+    }
+    #[cfg(feature = "ps2-mouse")]
+    {
+        if let Some((x, y)) = crate::input::mouse::take_click() {
+            return Some(crate::input::input_event::Event::click(x, y, crate::input::mouse::buttons()));
+        }
+        if crate::input::mouse::take_moved() {
+            let (x, y) = crate::input::mouse::pos();
+            return Some(crate::input::input_event::Event::moved(x, y));
+        }
+    }
+    None
+}
+
+/// 有没有待处理事件。**与 [`take_event`] 必须同源**（判据 I2）。
+///
+/// 为什么不直接 `take_event().is_some()`：那会**消费**事件。
+/// `POLL` 的语义是「看一眼」，不是「取一个」。
+fn peek_event() -> bool {
+    let mut any = false;
+    #[cfg(feature = "ps2-kbd")]
+    {
+        any |= crate::input::kbd::has_char();
+    }
+    #[cfg(feature = "ps2-mouse")]
+    {
+        any |= crate::input::mouse::has_click() || crate::input::mouse::has_moved();
+    }
+    any
 }

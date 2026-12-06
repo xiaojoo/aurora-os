@@ -4,6 +4,8 @@
 //! 改它等于改判定表覆盖的用例集。
 
 mod crash;
+/// ADR-392：G5 输入事件族的编码判据。
+mod input_event;
 #[cfg(feature = "kdump-ap-probe")]
 mod capture;
 #[cfg(feature = "handles")]
