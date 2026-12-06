@@ -4116,6 +4116,43 @@ def check_csprng(log: str) -> list[str]:
     return bad
 
 
+def check_display_d4(ppm: tuple[int, int, bytes] | str) -> list[str]:
+    """ADR-368：D4 的像素证据 —— RELEASE 之后 fbcon 真的能画吗。
+
+    ## 内核侧留了什么
+
+    `t_display_submit_live` 在 RELEASE 之后：①`f.fill(0)` 整屏刷黑；②`print_line` 写两行
+    `@` 与 `#`；③`present()`；④打锚点 `fb: D4 像素锚点就绪`。
+
+    **先刷黑是关键**：ACQUIRE 期间 D2 已经把左上角涂成纯绿，不刷黑就分不清
+    "这行字画出来了"还是"看到的是 D2 那块绿"。
+
+    ## 判据
+
+    屏幕上**只有**那两行字 ⇒ 非黑像素数应该显著大于 0、又远小于整屏。
+    两个方向都要判：
+      - 全黑 ⇒ RELEASE 后 fbcon 没恢复（D4 失败）；
+      - 接近整屏 ⇒ 刷黑没生效或看到的是别的画面（判据不可信）。
+    """
+    bad: list[str] = []
+    if isinstance(ppm, str):
+        return ["D4 截屏取不到：" + ppm]
+    w, h, px = ppm
+    total = w * h
+    if total == 0:
+        return ["D4 截屏几何为 0"]
+    nonblack = sum(1 for i in range(0, len(px), 3) if px[i] or px[i + 1] or px[i + 2])
+    ratio = nonblack / total
+    # 两行 20 字符 × 8x16 点阵 ≈ 2 × 20 × 128 = 5120 个前景像素，占 1280x800 的 0.5%。
+    # 给宽区间：> 0.05%（确实画了东西）且 < 20%（不是整屏有内容）。
+    if ratio < 0.0005:
+        bad.append(f"D4 屏幕上几乎没有非黑像素（{nonblack}/{total} = {ratio:.4%}）"
+                   " ⇒ RELEASE 后 fbcon 没恢复，或者刷黑之后那两行没画出来")
+    if ratio > 0.20:
+        bad.append(f"D4 非黑像素占 {ratio:.2%}，远超两行字的量"
+                   " ⇒ 刷黑没生效，或者截到的是别的画面（判据不可信）")
+    return bad
+
 def check_display_submit(log: str, ppm: tuple[int, int, bytes] | str) -> list[str]:
     """ADR-355 的 D2/D3/D4 宿主机侧对账：从 PPM 看"合成器画的色块真的上屏了吗"。
 
@@ -5280,6 +5317,8 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             _inject_notes: list[str] = []
             if _need_inject:
                 _shoot.unlink(missing_ok=True)
+                _shoot_d4 = BUILD / "qmp-shot-d4.ppm"
+                _shoot_d4.unlink(missing_ok=True)
                 def _worker():
                     if "ps2-kbd" in _closure:
                         _inject_notes.extend(qmp_inject_and_shoot(
@@ -5294,6 +5333,17 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                         # 而实测 `-vga std` 下两者**是同一块** `0x80000000`。
                         _inject_notes.extend(qmp_inject_and_shoot(
                             qmp_port, _shoot, 0.0, SERIAL_LOG, "fb: 图案就绪", inject_key=False))
+                        # **ADR-368**：D4 的像素证据要**第二张**图。
+                        #
+                        # 第一张拍的是 `t_fb_pattern` 的三色条（D2 的仪器）；
+                        # 第二张拍的是 `t_display_submit_live` 在 RELEASE 之后
+                        # 清黑屏 + 写两行 `@`/`#` 的结果 —— 屏幕上除了那两行什么都没有，
+                        # 所以"有非黑像素"就等价于"RELEASE 后 fbcon 真的能画"。
+                        #
+                        # 两张图分开存，不覆盖：第一张的判据还在用。
+                        _inject_notes.extend(qmp_inject_and_shoot(
+                            qmp_port, _shoot_d4, 0.0, SERIAL_LOG,
+                            "fb: D4 像素锚点就绪", inject_key=False))
                     else:
                         _inject_notes.extend(qmp_inject_and_shoot(qmp_port, _shoot, 2.5))
                 import threading as _th
@@ -11674,12 +11724,17 @@ def do_test(timeout: int) -> int:
     finally:
         os.environ.pop("AURORA_QEMU_QMP", None)
     _ppm = ppm_read(BUILD / "qmp-shot.ppm")
+    # ADR-368：D4 的第二张图。
+    _ppm_d4 = ppm_read(BUILD / "qmp-shot-d4.ppm")
+    _d4_bad = check_display_d4(_ppm_d4)
+    for x in _d4_bad:
+        print("    D4 对账:", x)
     fb_bad = check_fb_pattern(fblog, _ppm)
     # ADR-365：D2 的宿主机侧（合成器提交的色块是否真的上屏）。
     _ds_bad = check_display_submit(fblog, _ppm)
     for x in _ds_bad:
         print("    D2 对账:", x)
-    fb_bad = fb_bad + _ds_bad
+    fb_bad = fb_bad + _ds_bad + _d4_bad
     # **ADR-365**：第二台仪器的结论必须能**独立**让这一行变红，
     # 不能被第一台仪器的 PASS 短路。
     #

@@ -915,6 +915,19 @@ fn t_display_submit_live() -> bool {
                 let scroll_after = t.scroll_up(&f);
                 let resumed = rel_ok && painted_after > 0 && scroll_after
                     && !submit::gfx_owns_display();
+                // **D4 的像素锚点**（ADR-368）：RELEASE 之后把整屏刷黑、再写一行字，
+                // 然后打锚点让宿主机截第二张图。
+                //
+                // 为什么要"先刷黑"：ACQUIRE 期间 D2 已经把左上角 64x64 涂成纯绿，
+                // 不刷黑的话宿主机分不清"这行字画出来了"还是"看到的是 D2 那块绿"。
+                // 刷黑之后**屏幕上除了这行字什么都没有**，判据就没有歧义。
+                let _ = f.fill(0x00_00_00);
+                // 用 `@` 与 `#` 这种笔画最密的字符：8x16 点阵里它们的前景色最多，
+                // 宿主机数非黑像素时信号最强。
+                let _ = t.print_line(&f, 0, "@@@@@@@@@@@@@@@@@@@@");
+                let _ = t.print_line(&f, 1, "####################");
+                f.present();
+                crate::log_info!("fb: D4 像素锚点就绪（宿主机可截第二张）");
                 crate::log_info!(
                     "disp-live: D3 ACQUIRE 期间 print_line={}格 put_char放行={} scroll_up放行={}（三道都必须拦住）；D4 RELEASE 后 print_line={}格（必须 >0）",
                     painted, !put_blocked, !scroll_blocked, painted_after
