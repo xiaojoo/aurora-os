@@ -1640,6 +1640,7 @@ fn surface_map_blocks(
     Ok(())
 }
 
+#[cfg(feature = "handles")]
 fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     // 句柄可以是 **VMO** 或 **表面**（ADR-352 §2.6：不新增映射号，给 14 号加一条臂）。

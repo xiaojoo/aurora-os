@@ -562,7 +562,7 @@ status = "部分落地"
 module_id = "display"
 owner = "display"
 layer = "hal"
-source_modules = ["display/frame", "display/fbcon", "display/surface", "display/submit"]
+source_modules = ["display/frame", "display/fbcon", "display/surface", "display/submit", "display/ramfb"]
 public_api = [
   "fbcon::BAND_ROWS",
   "fbcon::drain_and_draw",
@@ -591,6 +591,12 @@ public_api = [
 "submit::info_bytes",
 "submit::present_rects",
 "submit::MAX_DIRTY_RECTS",
+"ramfb::ScanBuffer",
+"ramfb::RamfbError",
+"ramfb::register",
+"ramfb::note_registered",
+"ramfb::counters",
+"ramfb::MAX_SCAN_PAGES",
 "submit::DISPLAY_INFO_BYTES",
 "submit::DIRTY_RECT_BYTES",
   "fbcon::redraw_window",
@@ -622,7 +628,7 @@ public_api = [
   "fbcon::Chrome",
 ]
 allowed_callers = ["integration", "sched", "capability"]
-dependencies = ["boot", "diagnostics", "memory", "pci", "sync"]
+dependencies = ["boot", "diagnostics", "memory", "pci", "sync", "driver"]
 forbidden_dependencies = ["storage", "capability"]
 known_violations = []
 context = ["BOOT", "KERNEL"]
@@ -750,10 +756,13 @@ unsafe_scope = []
 module_id = "driver"
 owner = "driver"
 layer = "hal"
-source_modules = ["driver", "driver/ahci", "driver/virtio", "driver/nvme", "driver/xhci"]
+source_modules = ["driver", "driver/ahci", "driver/virtio", "driver/nvme", "driver/xhci", "driver/fw_cfg"]
 public_api = [
   "driver::DriverCtx", "driver::DmaHandle", "driver::DriverError", "driver::IrqHandle",
-  "driver::MmioHandle", "ahci::REG_CAP", "ahci::REG_GHC", "ahci::SECTOR", "ahci::boot_port",
+  "driver::MmioHandle", 
+  "fw_cfg::find", "fw_cfg::set_ramfb", "fw_cfg::RamfbConfig", "fw_cfg::FwCfgError",
+  "fw_cfg::RAMFB_CONFIG_BYTES", "fw_cfg::FOURCC_XR24",
+  "ahci::REG_CAP", "ahci::REG_GHC", "ahci::SECTOR", "ahci::boot_port",
   "ahci::fnv1a64", "ahci::init", "ahci::enumerate", "ahci::prepare_capture", "ahci::CaptureIo",
   "ahci::is_capture_port", "ahci::read_bytes", "ahci::write_bytes", "ahci::flush", "ahci::flush_stats", "ahci::read_modify_write", "ahci::AhciError",
   "ahci::AhciCancel", "ahci::AhciIoCompletion", "ahci::AhciAsyncStats",
@@ -784,7 +793,7 @@ public_api = [
   "xhci::build_erst_entry", "xhci::parse_erst_entry", "xhci::ERST_ENTRY_BYTES",
   "xhci::run_device", "xhci::RunReading", "xhci::RunError",
 ]
-allowed_callers = ["diagnostics", "integration", "sched", "storage", "network"]
+allowed_callers = ["diagnostics", "integration", "sched", "storage", "network", "display"]
 dependencies = [
   "sync","arch", "boot", "irq", "memory", "network", "pci", "time"]
 forbidden_dependencies = ["storage"]
@@ -821,6 +830,10 @@ public_api = [
   "hw::HwError",
   "hw::inl",
   "hw::outl",
+"hw::inb",
+"hw::outb",
+"hw::inw",
+"hw::outw",
   "pci::Backend",
   "pci::Dev",
   "pci::Msi",
@@ -1401,7 +1414,7 @@ known_scc = [
 "driver->boot" = 1
 "driver->irq" = 19
 "driver->memory" = 40
-"driver->pci" = 32
+"driver->pci" = 35
 "driver->time" = 19
 "irq->arch" = 29
 "irq->memory" = 1

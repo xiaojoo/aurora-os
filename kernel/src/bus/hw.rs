@@ -111,6 +111,42 @@ impl MmioRegion {
 //
 // PCI 的 CAM 回退路径要 `in/out`；除此之外内核只用它访问 isa-debug-exit（见 exit.rs 的同一写法）。
 
+/// 8 位端口写。fw_cfg 的 selector 是 16 位端口、data 是 8 位端口。
+pub fn outb(port: u16, v: u8) {
+    // SAFETY: 端口写不影响内存，调用方负责端口是对的
+    unsafe {
+        core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags))
+    }
+}
+
+/// 8 位端口读。
+pub fn inb(port: u16) -> u8 {
+    let v: u8;
+    // SAFETY: 同上；端口读没有内存副作用，但不能被优化掉
+    unsafe {
+        core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags))
+    }
+    v
+}
+
+/// 16 位端口写。
+pub fn outw(port: u16, v: u16) {
+    // SAFETY: 同 outb
+    unsafe {
+        core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags))
+    }
+}
+
+/// 16 位端口读。
+pub fn inw(port: u16) -> u16 {
+    let v: u16;
+    // SAFETY: 同 inb
+    unsafe {
+        core::arch::asm!("in ax, dx", in("dx") port, out("ax") v, options(nomem, nostack, preserves_flags))
+    }
+    v
+}
+
 pub fn outl(port: u16, v: u32) {
     // SAFETY: 端口写不影响内存，调用方负责端口是对的
     unsafe {

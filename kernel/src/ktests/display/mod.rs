@@ -190,6 +190,14 @@ fn t_fb_pattern() -> bool {
     let all_ok = ok_n == samples.len();
     // 这一行的形状是宿主机 `check_fb_pattern` 的正则锚点，**改它要同步改那一侧**。
     crate::log_info!("fb: 判据 采样={} 全对={}", samples.len(), all_ok);
+    // **ADR-364**：宿主机靠这一行判定"图案已经画完，可以截屏了"。
+    //
+    // 为什么需要它：宿主机原来用**固定 2.5 秒延迟**截屏，而本条用例要跑到约 10 秒，
+    // 于是截到的永远是"还没画"或"已经擦黑"的屏 —— 全黑（ADR-358 把这个误判成地址问题，
+    // 实测 `-vga std` 下 `vga.vram` 就在 `0x80000000`，与 Limine 报的**同一块**）。
+    //
+    // 这一行必须在**擦黑之前**打：擦黑之后就拍不到图案了（取样档不擦，但顺序仍要稳）。
+    crate::log_info!("fb: 图案就绪（宿主机可截屏）");
     let (w, h, pitch) = f.geom();
     crate::log_info!("fb: 几何 宽={} 高={} 步长={} bpp={}", w, h, pitch, f.masks().len());
 

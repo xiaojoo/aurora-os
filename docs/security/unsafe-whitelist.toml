@@ -69,6 +69,12 @@ reason = "AUI 线 B 宿主后端（内存→RGB8/PPM，std）；#![forbid(unsafe
 scope = "src/lib.rs: #![forbid(unsafe_code)]"
 expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
 
+[modules."display/ramfb"]
+# ADR-364：`register` 把刚分配的连续物理页清零（经 HHDM）。
+# 指针来源：`phys_alloc_contig` 刚返回、本函数独占的区间，页对齐由分配器保证。
+# 生命周期：所有权 `forget` 给 QEMU 的扫描器，不释放。并发：只在首次 init 调一次。
+U2 = 1
+
 [modules."display/submit"]
 # ADR-362：`surface_pixel` 从表面的物理页读一个 u32（经 HHDM）。
 # 指针来源：`surface::seg_at` 给出的段基页 + 段内偏移，本函数自己核对过
@@ -241,14 +247,14 @@ U2 = 10
 # 2026-12-01 ADR-308：+ktests/boot/acpi U6 1（t_acpi_fadt_offsets 按字面常量 109/112
 # 对真表再读一遍：一次有界的 volatile 现场读取，读回的值只进判据、不解引用）。
 # 对账：782+1=783、U6 43+1=44。
-total = 806
+total = 811
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
 # 2026-12-01 ADR-310：+ktests/boot/acpi U6 1（t_acpi_mcfg_segments 对真 MCFG 按字面常量 54/55 再读一遍）。
 # 对账：783+1=784、U6 44+1=45。
-U1 = 127
-U2 = 194
+U1 = 131
+U2 = 195
 U3 = 13
 U4 = 239
 U5 = 187
@@ -282,7 +288,7 @@ U2 = 1
 U4 = 6
 
 [modules."bus/hw"]
-U1 = 2
+U1 = 6
 U2 = 7
 
 [modules."bus/pci"]

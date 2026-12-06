@@ -562,6 +562,8 @@ pub fn mmio_gen_at(slot: u16) -> Option<u32> {
 // `ahci` 与 `virtio` 放进 driver 域。注意这**不改变依赖边**：登记表里
 // ahci / virtio 本来就与 driver 同属一个逻辑模块，所以环 A 与棘轮基线一格不动。
 pub(crate) mod ahci;
+/// ADR-364：QEMU fw_cfg 最小驱动（只做 ramfb 需要的那三件事）。
+pub(crate) mod fw_cfg;
 pub(crate) mod virtio;
 /// NVMe（ADR-169）。挂在 `nvme` 特性下：新驱动先按特性落地、判据跑过再谈常开
 /// （AHCI/virtio 都是这个顺序）。

@@ -3667,6 +3667,8 @@ def qmp_inject_and_shoot(
     delay_s: float,
     serial_path: Path | None = None,
     ready_anchor: str | None = None,
+    inject_key: bool = True,
+    shoot_settle_s: float = 0.3,
 ) -> list[str]:
     """等就绪锚点或固定延迟后注入 `KBD_INJECT_CHAR`，再等 1 秒截屏。
 
@@ -3677,16 +3679,29 @@ def qmp_inject_and_shoot(
 
     out: list[str] = []
     if serial_path is not None and ready_anchor is not None:
-        deadline = time.monotonic() + 20.0
+        # **ADR-364**：锚点等待窗口从 20s 提到 60s。
+        # 显示对账的锚点（`fb: 图案就绪`）要等内核跑到第 ~300 行日志，实测约 10s；
+        # 20s 在某些档（`framebuffer,pipe` 等慢档）会不够，而超时的后果是
+        # "截屏取消"被当成"对账失败"，两个完全不同的原因混成一个。
+        deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
             text = serial_path.read_text(encoding="utf-8", errors="replace") if serial_path.exists() else ""
             if ready_anchor in text:
                 break
             time.sleep(0.05)
         else:
-            return [f"注入取消：串口未在 20s 内出现就绪锚点 {ready_anchor!r}"]
+            return [f"注入取消：串口未在 60s 内出现就绪锚点 {ready_anchor!r}"]
     else:
         time.sleep(delay_s)
+    if not inject_key:
+        # 只等锚点、不注入按键（显示对账不需要按键）。
+        time.sleep(shoot_settle_s)
+        err = qmp_screendump(port, shoot_path)
+        if err:
+            out.append("截屏失败：" + err)
+        else:
+            out.append("截屏 " + shoot_path.name)
+        return out
     err = qmp_input_key(port, [KBD_INJECT_CHAR], True)
     if err:
         out.append("注入失败（按下）：" + err)
@@ -5223,6 +5238,16 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                     if "ps2-kbd" in _closure:
                         _inject_notes.extend(qmp_inject_and_shoot(
                             qmp_port, _shoot, 2.5, SERIAL_LOG, "kbd: 已开 IRQ=1"))
+                    elif "framebuffer" in _closure:
+                        # **ADR-364**：显示对账等"图案就绪"锚点，不用固定延迟。
+                        #
+                        # 原来这里走 `qmp_inject_and_shoot(qmp_port, _shoot, 2.5)` ——
+                        # 2.5 秒时内核还没跑到 `t_fb_pattern`（实测约 10 秒），
+                        # 截到的是"还没画"的黑屏，于是 `check_fb_pattern` 恒红。
+                        # ADR-358 把那个红误判成"OVMF GOP 缓冲 ≠ vga.vram 地址不同"，
+                        # 而实测 `-vga std` 下两者**是同一块** `0x80000000`。
+                        _inject_notes.extend(qmp_inject_and_shoot(
+                            qmp_port, _shoot, 0.0, SERIAL_LOG, "fb: 图案就绪", inject_key=False))
                     else:
                         _inject_notes.extend(qmp_inject_and_shoot(qmp_port, _shoot, 2.5))
                 import threading as _th

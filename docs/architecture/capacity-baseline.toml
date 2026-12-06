@@ -39,7 +39,7 @@ note = "本文件不再以当前开发机为依据；改任何值先改对应 [[
 # 参与**双向**对账的根（ADR-350）。加入这里的根，它下面每个 `MAX_*: usize` 都必须登记。
 # 原来是写死 `kernel/src`；用户态与共享 crate 的容量因此**完全不受管**
 # （`MAX_SVCS=4` 改了没人咬、漂了没人知，AUI 方案 §4.3 的核对注点出过这一条）。
-scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src", "crates/host-fw/src", "crates/host-tcp/src", "crates/host-aurorafs/src", "crates/host-ui/src", "kernel/src/display", "kernel/src/capability"]
+scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src", "crates/host-fw/src", "crates/host-tcp/src", "crates/host-aurorafs/src", "crates/host-ui/src", "kernel/src/display", "kernel/src/capability", "kernel/src/driver"]
 # 非 `MAX_` 前缀、但**确实是我们选的容量**的名字（ADR-351）。
 # 名单里的每个名字都必须：在扫描范围内存在、值相等、且已登记 —— 漏登记会红。
 # 不做"名字里含 MAX/SLOTS/PAGES"的启发式：实测会卷进 38 个协议常量
@@ -754,3 +754,25 @@ linux_source = "无直接对应：Linux DRM 的 dirty rect 走 drm_mode_fb_dirty
 reason = "一次 PRESENT 最多几个脏矩形。取 32 是接缝尺：一个窗口一帧的常见脏区（标题栏 + 正文 + 光标 + 滚动条 + 若干控件）在 10~20 之间，32 给一倍余量。超过回 E_TOO_LONG 且**不截断**——截断会让少画一块看起来像画完了。每条 DirtyRect 16 B ⇒ 32 x 16 = 512 B 栈上临时数组（ktest 实测可接受）。"
 is_tradeoff = true
 cost = "DirtyRect x 32 = 512 B（栈上临时）；不进 .bss"
+
+# ADR-364：fw_cfg 与 ramfb（最小显示驱动）。
+
+[[const]]
+kernel_const = "MAX_ENTRIES"
+value = 256
+section = "fw-cfg"
+source_root = "kernel/src/driver"
+linux_source = "QEMU docs/specs/fw_cfg.txt：文件目录条数由 QEMU 决定，实测十几个；Linux 的 fw_cfg 驱动按 count 动态遍历，无编译期上限"
+reason = "读文件目录时的防呆上限。QEMU 实际只注册十几个条目（etc/ramfb、etc/acpi/tables 等），256 是“不会真的撞到、但能挡住畸形目录“的接缝尺。超过回 BadCount（不截断、不猜）。"
+is_tradeoff = true
+cost = "无静态开销（只是循环上界）"
+
+[[const]]
+kernel_const = "MAX_SCAN_PAGES"
+value = 1024
+section = "display"
+source_root = "kernel/src/display"
+linux_source = "无直接对应：Linux DRM 的扫描缓冲大小由驱动与显示模式决定（drm_framebuffer 的 size 是运行时算的）"
+reason = "ramfb 扫描缓冲的页数上限。1280x800x4 = 4 000 000 B / 4096 = 977 页，取 1024 给 4.7% 余量（支持到 1310x800 或 1280x819）。超过回 BadGeometry。**这是接缝尺**：真正的上限是 phys_alloc_contig 能找到多大的连续块。"
+is_tradeoff = true
+cost = "1024 页 = 4 MiB 连续物理页（只在注册成功时占用；失败即归还）"

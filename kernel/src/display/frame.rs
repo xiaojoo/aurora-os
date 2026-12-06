@@ -74,11 +74,68 @@ const BACK_MAX: usize = 1280 * 800;
 /// 是点击卡顿的主因（每 tick 全帧 copy）。指针/输入行只脏十几行，开销降一个量级。
 static mut ROW_DIRTY: [bool; 800] = [false; 800];
 
+/// 我们自己拥有的扫描缓冲（ADR-364）。`None` = 没成功，退回 Limine 给的那块。
+///
+/// **为什么是全局而不是每个 `Frame` 一份**：`Frame::init()` 被 ktest 与 present 反复调用，
+/// 每次都分配 4 MB 会立刻把物理内存吃光。所以第一次调用尝试注册，之后复用。
+static SCAN: crate::sync::IrqSpinLock<Option<crate::display::ramfb::ScanBuffer>> =
+    crate::sync::IrqSpinLock::new(crate::sync::RANK_VMM, None);
+/// 是否已经尝试过注册（**成功失败都算**：失败不重试，否则每次 init 都去碰 fw_cfg）。
+static SCAN_TRIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 首次调用尝试注册 `ramfb`；返回当前生效的扫描缓冲（可能为 `None`）。
+fn ensure_scan() -> Option<crate::display::ramfb::ScanBuffer> {
+    let mut g = SCAN.lock();
+    if let Some(s) = *g.get() {
+        return Some(s);
+    }
+    if SCAN_TRIED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        // 试过了但没成功 —— 不重试（fw_cfg 的失败是"这台机器没有"，不是"暂时没有"）。
+        return None;
+    }
+    // 用 Limine 报的几何去注册：那是"用户实际看到的分辨率"，换成别的会让终端错位。
+    let info = match crate::limine::framebuffer() {
+        Some(i) => i,
+        None => return None,
+    };
+    match crate::display::ramfb::register(info.width as u32, info.height as u32) {
+        Ok(buf) => {
+            crate::display::ramfb::note_registered((buf.pages * crate::mm::PAGE) as u64);
+            crate::log_info!(
+                "frame: ramfb 注册 pa={:#x} {}x{} stride={} 页={}（QEMU 从这块扫描）",
+                buf.pa, buf.width, buf.height, buf.stride, buf.pages
+            );
+            *g.get() = Some(buf);
+            Some(buf)
+        }
+        Err(e) => {
+            // **不降级、不猜**：明确报出来，然后继续用 Limine 那块。
+            crate::log_info!("frame: ramfb 不可用（{:?}）⇒ 继续用 Limine 的帧缓冲", e);
+            None
+        }
+    }
+}
+
+
 impl Frame {
     /// 取启动信息、校验几何、映射窗口。任何一步不成立都**返回错误**，不"先画了再说"。
     pub fn init() -> Result<Self, FrameError> {
         let info = limine::framebuffer().ok_or(FrameError::NotProvided)?;
-        let (pa, len) = limine::framebuffer_memmap().ok_or(FrameError::NotProvided)?;
+        let (limine_pa, limine_len) = limine::framebuffer_memmap().ok_or(FrameError::NotProvided)?;
+        // **ADR-364**：优先用我们自己注册的 `ramfb` 扫描缓冲。
+        //
+        // 为什么：ADR-358 实测 OVMF 的 GOP 缓冲（`0x80000000`）与 QEMU 的 `vga.vram`
+        // （`0xfd000000`）不是同一块内存 ⇒ `screendump` 永远拍全黑 ⇒ 第二台仪器失效。
+        // 注册 `ramfb` 之后 QEMU 从**我们给的地址**扫描，两边就是同一块了。
+        //
+        // 拿不到就退回 Limine 那块 —— **行为与改造前逐字节相同**（没有 ramfb 的机器照常工作）。
+        // ADR-364：ramfb 现在是**可选加速**——有 `etc/ramfb` 就自己拥有扫描输出，
+    // 没有就退回 Limine 那块（两种情形行为都正确，见 `ramfb.rs` 模块头）。
+    let scan = ensure_scan();
+        let (pa, len) = match scan {
+            Some(b) => (b.pa, (b.pages * crate::mm::PAGE) as u64),
+            None => (limine_pa, limine_len),
+        };
         if !SUPPORTED_BPPS.contains(&info.bpp) || info.memory_model != MEMORY_MODEL_RGB {
             // 报**实际值**：只报「不支持」的失败无法归因（ADR-166 决策 2）。
             return Err(FrameError::UnsupportedMode { bpp: info.bpp, memory_model: info.memory_model });

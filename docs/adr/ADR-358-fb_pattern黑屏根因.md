@@ -1,6 +1,20 @@
 # ADR-358：`t_fb_pattern` 的宿主机对账为什么永远黑屏 —— OVMF GOP 缓冲 ≠ QEMU vga.vram
 
-状态：**已采纳（判据按档分开的决定）**（2026-12-06；证据链见下，全部实测）
+> **⚠ 本文已被 ADR-364 推翻。** 2026-12-06 复测发现：
+>
+> 1. **地址其实一致** —— `-vga std` 下 `vga.vram` 就在 `0x80000000`（QMP `info mtree` / `info pci` 双证），
+>    与 Limine 报的同一块。本文测到的 `0xfd000000` 是**没加 `-vga std`** 的默认设备。
+> 2. **全黑的真因是截屏时机** —— `qmp_inject_and_shoot` 固定 2.5 秒截屏，而 `t_fb_pattern` 要跑到约 10 秒。
+> 3. 按图案就绪锚点截屏后，宿主机拍到 上左黑 / 下左红 / 下中绿 / 下右蓝，`check_fb_pattern BAD: NONE`。
+>
+> **保留本文的用途**：它是「一个能解释现象、但没被独立验证的假设」如何被写进 ADR 的样本。
+> 缺的那一步是：验证两个读数是在同一次实验条件下测的——它们不是。
+
+
+状态：**已取代**（被 ADR-364 推翻；原为已采纳，2026-12-06） —— 本文的地址不同结论是错的，
+真正原因是**截屏时机**（固定 2.5 秒 vs 内核约 10 秒才画完）。
+实测：`-vga std` 下 `vga.vram` 就在 `0x80000000`，与 Limine 报的**同一块**；
+按锚点截屏后 `check_fb_pattern BAD: NONE`。**保留本文作为错误记录的样本。**
 关联：ADR-088（取样变体）、ADR-170（显示/输入第二台仪器）、ADR-344 补记 2/3（同一类"只修被点名那处"）；
 `kernel/src/ktests/display/mod.rs`、`kernel/src/display/frame.rs`、`boot/limine.conf`、`tools/aurora.py`。
 
