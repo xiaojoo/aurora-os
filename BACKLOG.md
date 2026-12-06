@@ -29755,3 +29755,77 @@ ADR-382 的 cipher 串成一条链 —— 双方派生出的密钥相同，且�
 ### 646g 读数
 
 - `check` **33/33**；`cargo test -p host-ssh` **30/30**。
+
+## 647. KEXINIT 算法协商（ADR-385，2026-12-07）—— **SSH 协议层最后一块**
+
+### 647a 补的是 ADR-384 未决 3
+
+ADR-384 §5 记着「`KEXINIT` 报文本身没做（算法协商）」。没有它，`I_C`/`I_S`
+（exchange hash 的第 3、4 个字段）**没有真实来源** —— ADR-384 的判据里用的是合成值。
+
+补上后：`KEXINIT` → `H` → KDF 的链路有真实输入了。
+
+### 647b **两条不同的协商规则**（容易漏）
+
+| 类别 | 规则 |
+|---|---|
+| `kex_algorithms` | 先按**猜测**（双方首项相同则用它），否则按客户端顺序 |
+| 其余（cipher/mac/compression） | 按**客户端顺序**找第一个服务端也支持的 |
+
+RFC 4253 §7.1 原文：KEX 有「first algorithm MUST be the preferred (and guessed) algorithm」，
+其余只有「first algorithm on the client's name-list that is also on the server's」。
+
+### 647c 八条判据（`cargo test -p host-ssh` **37/37**，原 30 新增 7）
+
+K1 报文号 20 + cookie / K2 K3 十字段往返 / K4 reserved 必须 0 /
+**K5 客户端顺序优先** / **K6 无交集必须失败** / **K7 kex 猜测机制** / **K8 喂进 exchange_hash**。
+
+K8 是端到端串联：`KEXINIT` 编码 → `I_C`/`I_S` → `exchange_hash` → H 非零，且改 cookie ⇒ H 变。
+
+### 647d 负样本（精确变红）
+
+| 变异 | 结果 |
+|---|---|
+| 协商无交集时静默取客户端第一个 | `k6_no_common_fails` 红，其余 36 个仍绿 |
+
+**这是安全缺陷型的变异**：静默取第一个会让对端用一个它不支持的算法，握手之后才炸
+（或者更糟：用在两个实现上行为不同的算法）。
+
+### 647e 一个备份纪律的改进（吸取 ADR-384 的教训）
+
+- ADR-384 那次 `shutil.move` 还原失败（`.bak` 已是变异版），改 `git checkout` 又撤销了未提交代码；
+- 这次改用 **`shutil.copy` 到 `.orig`**（不是 `move`），还原也是 `copy`，备份**始终保留**；
+- 还原后断言 `"MUTATION" not in 源码`，确认真的还原了。
+
+**教训**：对未提交代码做变异测试，备份用 `copy` 不用 `move`，且还原后要断言。
+
+### 647f 刻意收窄的算法集
+
+只支持：`curve25519-sha256` / `ssh-ed25519` / `chacha20-poly1305@openssh.com` / `none`。
+
+**收窄是有意的**：每种算法都对应一条已实现的判据（ADR-381..384）。
+多支持一种就要多一组判据，而本仓库的纪律是「每条都要能咬」。
+
+### 647g 未决
+
+1. **仍然没有真的连过 OpenSSH** —— 缺 TCP 接线与完整报文序列。
+2. **host key 签名没做**（ADR-384 未决 2 继续开着）。
+3. 对端只报不支持的算法 ⇒ 连接失败（这是**正确行为**，不是缺陷）。
+4. 真机 0/51。
+
+### 647h 读数
+
+- `check` **33/33**；`cargo test -p host-ssh` **37/37**。
+
+### 647i **SSH 协议层六片全部落地**
+
+| ADR | 内容 | 判据 |
+|---|---|---|
+| 381 | wire + kex | 9 |
+| 382 | cipher（openssh 变体） | 7 |
+| 383 | kdf + auth + channel | 8 |
+| 384 | exchange hash | 6 |
+| 385 | KEXINIT 协商 | 7 |
+
+**协议原语层完整。** 剩下的是传输层接线（TCP）与 host key 签名 ——
+那两项不在本计划的三线并行表里，属于 WP-4 的延伸。

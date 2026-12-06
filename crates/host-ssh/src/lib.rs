@@ -15,6 +15,7 @@ pub mod auth;
 pub mod channel;
 pub mod cipher;
 pub mod kdf;
+pub mod kexinit;
 pub mod kex;
 #[cfg(test)]
 mod tests;

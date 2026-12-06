@@ -605,3 +605,131 @@ fn h6_end_to_end_keys_match() {
     let m = sk.open(0, &ct[..n], &mut back).expect("open with peer key");
     assert_eq!(&back[..m], pt, "用对端派生的密钥必须能解开");
 }
+
+// ---------------------------------------------------------------- ADR-385
+
+use crate::kexinit::{encode as kxe, negotiate, parse as kxp, KexInitError, MACS, MSG_KEXINIT, NAME_LISTS};
+
+fn sample_lists() -> [&'static [&'static [u8]]; NAME_LISTS] {
+    [
+        crate::kexinit::KEX_ALGS,
+        crate::kexinit::HOSTKEY_ALGS,
+        crate::kexinit::CIPHERS,
+        crate::kexinit::CIPHERS,
+        MACS,
+        MACS,
+        crate::kexinit::COMPRESSIONS,
+        crate::kexinit::COMPRESSIONS,
+        &[],
+        &[],
+    ]
+}
+
+/// K1：报文号是 20，后 16 字节是 cookie。
+#[test]
+fn k1_header_and_cookie() {
+    let mut out = [0u8; crate::kexinit::MAX_KEXINIT];
+    let cookie = [0xABu8; 16];
+    let n = kxe(&mut out, &cookie, sample_lists(), false).expect("encode");
+    assert_eq!(out[0], MSG_KEXINIT);
+    assert_eq!(20, MSG_KEXINIT);
+    assert_eq!(&out[1..17], &cookie[..]);
+    assert!(n > 17);
+}
+
+/// K2 / K3：10 个 name-list 编解码往返一致。
+#[test]
+fn k2_k3_roundtrip() {
+    let mut out = [0u8; crate::kexinit::MAX_KEXINIT];
+    let cookie = [0x11u8; 16];
+    let n = kxe(&mut out, &cookie, sample_lists(), true).expect("encode");
+    let k = kxp(&out[..n]).expect("parse");
+    assert_eq!(k.lists[0], b"curve25519-sha256");
+    assert_eq!(k.lists[1], b"ssh-ed25519");
+    assert_eq!(k.lists[2], b"chacha20-poly1305@openssh.com");
+    // MAC 是空 list（AEAD 不需要）
+    assert_eq!(k.lists[4], b"");
+    assert_eq!(k.lists[6], b"none");
+    // 语言列表为空
+    assert_eq!(k.lists[8], b"");
+    assert_eq!(k.lists[9], b"");
+    assert!(k.guess_follows);
+}
+
+/// K4：`reserved` 必须为 0。
+#[test]
+fn k4_reserved_must_be_zero() {
+    let mut out = [0u8; crate::kexinit::MAX_KEXINIT];
+    let cookie = [0x22u8; 16];
+    let n = kxe(&mut out, &cookie, sample_lists(), false).expect("encode");
+    // 篡改最后 4 字节（reserved）
+    out[n - 1] = 1;
+    assert!(matches!(kxp(&out[..n]), Err(KexInitError::BadReserved)));
+}
+
+/// K5：协商按**客户端顺序**优先。
+#[test]
+fn k5_client_order_wins() {
+    // 客户端首选 B，服务端首选 A；两边都有 A 和 B ⇒ 选 B（客户端顺序）
+    let c = b"B,A";
+    let s = b"A,B";
+    let got = negotiate(c, s, false).expect("neg");
+    assert_eq!(got, b"B");
+}
+
+/// K6：无交集 ⇒ 失败（不许静默取第一个）。
+#[test]
+fn k6_no_common_fails() {
+    let c = b"X,Y";
+    let s = b"A,B";
+    assert_eq!(negotiate(c, s, false), Err(KexInitError::NoCommonAlgorithm));
+}
+
+/// K7：`kex` 有猜测机制 —— 双方首项相同就用首项。
+#[test]
+fn k7_kex_guess() {
+    // 双方首项都是 Z（且都在列表里）；按猜测应该直接选 Z
+    let c = b"Z,A";
+    let s = b"Z,B";
+    let got = negotiate(c, s, true).expect("neg");
+    assert_eq!(got, b"Z");
+    // 换成非 kex 类别：仍按客户端顺序，也是 Z（因为首项相同）
+    let got2 = negotiate(c, s, false).expect("neg");
+    assert_eq!(got2, b"Z");
+    // 但首项不同时，kex 的猜测不生效，回落到客户端顺序
+    let c2 = b"A,Z";
+    let s2 = b"Z,A";
+    let got3 = negotiate(c2, s2, true).expect("neg");
+    assert_eq!(got3, b"A");
+}
+
+/// **K8：编出的 KEXINIT 能喂进 `exchange_hash`**（与 ADR-384 串起来）。
+#[test]
+fn k8_kexinit_feeds_exchange_hash() {
+    let mut ic = [0u8; crate::kexinit::MAX_KEXINIT];
+    let mut is = [0u8; crate::kexinit::MAX_KEXINIT];
+    let nc = kxe(&mut ic, &[0x01u8; 16], sample_lists(), false).expect("c");
+    let ns = kxe(&mut is, &[0x02u8; 16], sample_lists(), false).expect("s");
+
+    let vc: &[u8] = b"SSH-2.0-Client";
+    let vs: &[u8] = b"SSH-2.0-Aurora_1.0";
+    let ks: &[u8] = b"HOSTKEY";
+    let qc = [0x33u8; 32];
+    let qs = [0x44u8; 32];
+    let k = [0x55u8; 32];
+
+    let mut h = [0u8; 32];
+    assert!(crate::kex::exchange_hash(
+        &mut h, vc, vs, &ic[..nc], &is[..ns], ks, &qc, &qs, &k
+    ));
+    assert!(h.iter().any(|&x| x != 0), "H 不能全零");
+
+    // 换 cookie ⇒ I_C 变 ⇒ H 必须变
+    let mut ic2 = [0u8; crate::kexinit::MAX_KEXINIT];
+    let nc2 = kxe(&mut ic2, &[0x99u8; 16], sample_lists(), false).expect("c2");
+    let mut h2 = [0u8; 32];
+    assert!(crate::kex::exchange_hash(
+        &mut h2, vc, vs, &ic2[..nc2], &is[..ns], ks, &qc, &qs, &k
+    ));
+    assert_ne!(h, h2, "cookie 变了 I_C 就变，H 必须变");
+}
