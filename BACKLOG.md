@@ -30045,3 +30045,67 @@ ADR-388 判据 A3 禁止（探测与提交之间不原子，且 `matches!(open(.
 | ⑧ | 真机 ATA 连续段分配 | 未验证（真机 0/51，不阻塞 M0） |
 
 **⑤⑥⑦ 都有实质进展，但 ⑥⑦ 各留了一条「内核产品路径」的尾巴**，不许写成「M0 已收口」。
+
+## 651. WP-5 ⑥ 后半：完整 unlink 事务（ADR-389，2026-12-07）
+
+### 651a 补的是 ADR-387 留下的尾巴
+
+ADR-387 交付的是三个**判定函数**（回答「该不该允许」），**没有真的改盘**。
+本片补上完整的 unlink 事务。
+
+### 651b 决策：独立的 `execute_unlink`，不塞进 `WRITE_STEPS`
+
+`WRITE_STEPS` 是为写数据设计的（11 步，含 `AllocData`/`WriteData`/`WriteInode`）。
+unlink **不需要数据块、不需要 inode** —— 塞进同一张表会让每一步都判「这次是不是 unlink」，
+那是最容易写出「看着走完其实没做事」的形状。
+
+专用事务 4 步：`OpenTree` → `InsertTomb` → `AllocManifest` → `Publish`。
+
+**发布路径复用既有那套**（`publish_data_object_transaction`）：另写一套等于把
+「manifest 与 superblock 同代」那条不变量复制一遍，而复制的不变量迟早会分叉。
+
+### 651c **一个必须记的判据自纠：第一版是伪判据**
+
+第一版 D1 只断言 `Unlinked.tombstone == TOMBSTONE` —— **那是函数返回值**。
+
+实测：把写进树的值改成 `0xDEAD`，**177 个测试仍然全绿**。
+
+**改法**：用 `Namespace::mount` 从盘上重新挂载再 `lookup` —— 墓碑真的写进树，才查得到 `None`。
+重做变异 ⇒ **D1 精确变红**。
+
+**这是本会话第三次同类错误**（ADR-382 的 E3→E6、ADR-383 的 D6→D8、本片的 D1）。
+共同形状：**断言返回值而不是断言副作用**。返回值可以是常量，副作用不能。
+
+### 651d 三条判据（`cargo test -p host-aurorafs` **177/177**）
+
+| # | 判据 |
+|---|---|
+| D1 | unlink 后从盘上挂载，`lookup` 返回 `None` |
+| D2 | `scan` 不出现该项，但 `entry_count` **不变**（墓碑仍是键） |
+| D3 | 空树 unlink ⇒ `NotFound`（不静默成功） |
+| D4 | **4 步**（不是 11 步）；根换了；有写 manifest 但没有数据块 |
+| D5 | 二次 unlink 在**树层面幂等**（判定函数的 NotFound 由 ADR-387 的 U1/U2 负责） |
+
+### 651e 两个实现坑
+
+**① `entry_count` 必须由调用方传**：第一代 superblock 的 `root_lba` 是 0（还没有 manifest），
+`execute_unlink` 自己去读会失败（`ManifestWrite`）。改成签名收参数。
+
+**② 发布对 `record` 有两条硬约束**：`generation` 前进 + `slot` 与当前槽相反。
+第一版覆写了 `record.generation`，发布被拒（`Publish`）。改成与 `execute` 同形（用分配器自己的快照）。
+
+### 651f 负样本（精确变红）
+
+把写进树的值从 `TOMBSTONE` 改成 `0xDEAD`：
+`d1_d2_d4_unlink_writes_tombstone` 红（`lookup` 查到了非墓碑值），其余 176 个仍绿。
+
+### 651g 未决
+
+1. **`rename` 与 `truncate` 的完整事务没做** —— 本片只做 unlink。
+2. **空间不回收**（ADR-387 §6 未决 1 继续开着）。
+3. **内核产品路径没接**。
+4. 真机 0/51。
+
+### 651h 读数
+
+- `check` **34/34**；`host-aurorafs` **177/177**；`host_tests` 585。

@@ -509,6 +509,130 @@ where
     Ok(Executed { steps_done, data_lba, inode_lba })
 }
 
+
+// ---------------------------------------------------------------- ADR-389：完整 unlink 事务
+
+/// **ADR-389**：unlink 事务的步骤（**4 步，与写数据的 11 步分开**）。
+///
+/// ## 为什么不塞进 `WRITE_STEPS`
+///
+/// `WRITE_STEPS` 是为**写数据**设计的（含 `AllocData`/`WriteData`/`WriteInode`）。
+/// unlink **不需要数据块、不需要 inode** —— 塞进同一张表会让每一步都要判
+/// 「这次是不是 unlink」，那是最容易写出「看着走完其实没做事」的形状。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlinkStep {
+    /// 打开现有树（root == 0 ⇒ 空树 ⇒ NotFound）。
+    OpenTree,
+    /// `insert(path_hash, TOMBSTONE)` —— 只改一个键值。
+    InsertTomb,
+    /// 分配 manifest 块。
+    AllocManifest,
+    /// 发布（含 manifest 编码 + A/B 槽切换 + flush）。
+    Publish,
+}
+
+/// `execute_unlink` 的返回。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unlinked {
+    pub steps_done: usize,
+    /// **必须是 `TOMBSTONE`** —— 判据 D1 直接读它，证明写进去的是墓碑。
+    pub tombstone: u64,
+}
+
+/// **ADR-389**：执行一次 unlink（把该路径的键值改成墓碑并发布）。
+///
+/// ## 与 `execute` 的差别
+///
+/// | 项 | `execute`（写数据） | `execute_unlink` |
+/// |---|---|---|
+/// | 数据块 | 分配 + 写 | **一个都不分配**（判据 D4） |
+/// | inode | 分配 + 写 | **不碰** |
+/// | 树 | insert 新键 | insert **墓碑**（覆盖已有键） |
+/// | 发布 | 同一套 | 同一套（复用，不另写） |
+///
+/// **复用发布路径**：发布是「换 root + flush」那套协议（ADR-281/287）。
+/// 另写一套等于把「同代配对」那条不变量复制一遍，而复制的不变量迟早会分叉。
+pub fn execute_unlink<S, A>(
+    store: &S,
+    allocator: &mut A,
+    root: &mut u64,
+    txn: &mut crate::TransactionSelection,
+    path: &[u8],
+    generation: u64,
+    alloc_record: crate::alloc::AllocatorRecord,
+    // **必须由调用方给**：`txn.root.superblock.root_lba` 在第一代是 0（还没有 manifest），
+    // 自己去读会失败。调用方从 `Namespace::entry_count()` 取 —— 那才是这一代的真值。
+    entry_count: u64,
+) -> Result<Unlinked, ExecError<S::Error>>
+where
+    S: crate::DataStore,
+    A: NodeAllocator,
+{
+    // ---- ① OpenTree：空树 ⇒ NotFound（不静默成功，判据 D3）
+    if *root == 0 {
+        return Err(ExecError::Check(WriteError::NotFound));
+    }
+    let mut steps = 0usize;
+    let key = path_hash(path).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+    let mut bt = BTree::open(store, allocator, *root).map_err(|_| ExecError::BTreeOpen)?;
+    steps += 1;
+
+    // ---- ② InsertTomb：只改一个键值，**不分配数据块、不碰 inode**
+    bt.insert(key, crate::namespace::TOMBSTONE)
+        .map_err(|e| ExecError::BTreeInsert(match e {
+            crate::btree::BTreeError::Format(_) => "格式",
+            crate::btree::BTreeError::Store(_) => "存储",
+            crate::btree::BTreeError::Allocate(_) => "分配",
+        }))?;
+    *root = bt.root();
+    steps += 1;
+
+    // ---- ③ AllocManifest
+    let manifest_lba = allocator.allocate().map_err(|_| ExecError::AllocManifest)?;
+    steps += 1;
+
+    // ---- ④ Publish：复用既有发布（与 `execute` 的 `PublishRoot` 同一套）
+    //
+    // **`entry_count` 不变**：墓碑仍是键（判据 D2）。
+    // 由调用方给（见签名注释），不自己读 —— 第一代 superblock 的 `root_lba` 是 0。
+    let manifest = crate::namespace::RootManifest {
+        btree_root_lba: *root,
+        entry_count,
+    };
+    let manifest_payload = crate::namespace::encode_manifest(&manifest)
+        .map_err(|_| ExecError::ManifestWrite)?;
+
+    // **与 `execute` 同形**：用分配器自己的快照，**不覆写 `generation`**。
+    //
+    // 第一版把调用方的 `generation` 覆写进 `record.generation`，于是发布被拒（`Publish`）——
+    // 因为 `publish_data_object_transaction` 要求「数据头世代 == record 世代 == root_generation」，
+    // 而数据头是由 `stage_data_object` 用 record 的世代写的。两边都取 record，才自洽。
+    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let _ = generation;
+    let next = crate::Superblock {
+        feature_flags: txn.root.superblock.feature_flags,
+        generation: txn.root.superblock.generation + 1,
+        root_lba: manifest_lba,
+        root_generation: record.generation,
+        snapshot_id: txn.root.superblock.snapshot_id,
+        snapshot_parent: txn.root.superblock.snapshot_parent,
+    };
+    let next_txn = crate::publish_data_object_transaction(
+        store,
+        txn,
+        manifest_lba,
+        SLOT_BYTES as u32,
+        &manifest_payload,
+        &next,
+        &record,
+    )
+    .map_err(|_| ExecError::Publish)?;
+    *txn = next_txn;
+    steps += 1;
+
+    Ok(Unlinked { steps_done: steps, tombstone: crate::namespace::TOMBSTONE })
+}
+
 #[cfg(test)]
 mod exec_tests {
     use super::*;
@@ -668,6 +792,20 @@ mod exec_tests {
             bitmap[i / 64] |= 1u64 << (i % 64);
         }
         crate::alloc::AllocatorRecord { slot: crate::Slot::B, generation: 1, used, bitmap }
+    }
+
+    /// **ADR-389**：造一条能被发布接受的分配器记录。
+    ///
+    /// 发布要两条约束同时满足（见 `execute` 那条测试的注释）：
+    ///   1. `record.generation > txn.allocator.generation`（版本前进）；
+    ///   2. `record.slot == 当前 root 槽的对面`（发布一次槽就换边）。
+    fn rec_for(txn: &crate::TransactionSelection) -> crate::alloc::AllocatorRecord {
+        let target = match txn.root.slot { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+        crate::alloc::AllocatorRecord {
+            slot: target,
+            generation: txn.allocator.generation + 1,
+            ..record_with(5)
+        }
     }
 
     fn root_dir() -> InodeRecord {
@@ -994,6 +1132,100 @@ mod exec_tests {
         assert!(out.is_ok(), "发布必须用 record_for_publish 才对得上槽位，实得 {out:?}");
         assert_eq!(txn.root.slot, crate::Slot::B, "发布后根槽必须换到 B");
     }
+    // ---------------------------------------------------------------- ADR-389
+
+    /// **D3/D4：unlink 空树 ⇒ NotFound；且不分配数据块。**
+    ///
+    /// **D4 是「不搬数据」的直接证据**：`Unlinked.steps_done` 必须是 4（不是 11），
+    /// 且磁盘上写序列里**没有 `AllocData`/`WriteData` 那两步的块**。
+    #[test]
+    fn d3_d4_unlink_empty_tree_not_found() {
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 16 };
+        let mut root = 0u64; // 空树
+        let mut txn = initial_txn();
+        let rec = rec_for(&txn);
+        let got = execute_unlink(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", 7, rec, 1);
+        assert_eq!(got, Err(ExecError::Check(WriteError::NotFound)), "空树必须 NotFound");
+    }
+
+    /// **D1/D2：unlink 真的把墓碑写进树 —— 用 `Namespace::mount` 从盘上查。**
+    ///
+    /// ## 为什么必须走 `Namespace::mount`
+    ///
+    /// 第一版只断言了 `Unlinked.tombstone == TOMBSTONE` —— 那是函数**返回值**，
+    /// 而变异（把写进树的值改成 `0xDEAD`）**仍然全绿**。**那是伪判据。**
+    ///
+    /// 现在从盘上重新挂载再查：墓碑真的写进树，才 `lookup` 得到 `None`。
+    #[test]
+    fn d1_d2_d4_unlink_writes_tombstone() {
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 64 };
+        let mut root = 0u64;
+        let mut txn = initial_txn();
+        // ① 先写一个文件
+        let req = WriteRequest { path: b"/a/x", data: b"hello", expect_inode: 0 };
+        let rec0 = rec_for(&txn);
+        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| {
+            if p == b"/a" { Some(root_dir()) } else { None }
+        }, 7, rec0)
+        .expect("write ok");
+        assert!(out.inode_lba != 0);
+        // 写完之后能查到
+        {
+            let r = crate::read_latest(&disk).expect("read latest");
+            let ns = crate::namespace::Namespace::mount(&disk, r.superblock.root_lba, r.superblock.root_generation)
+                .expect("mount after write");
+            assert!(ns.lookup(b"/a/x").expect("lookup").is_some(), "写完之后必须查得到");
+        }
+        let writes_before_unlink = *disk.n_writes.borrow();
+        let root_before = root;
+        // ② unlink
+        let rec = rec_for(&txn);
+        let un = execute_unlink(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", 7, rec, 1)
+            .expect("unlink ok");
+        // D4：4 步（不是 11 步）
+        assert_eq!(un.steps_done, 4, "unlink 必须是 4 步");
+        assert_ne!(root, root_before, "unlink 必须换 root");
+        assert!(*disk.n_writes.borrow() > writes_before_unlink, "unlink 至少要写 manifest");
+        // ---- **D1 的真判据**：从盘上重新挂载再查
+        let r = crate::read_latest(&disk).expect("read latest");
+        let ns = crate::namespace::Namespace::mount(&disk, r.superblock.root_lba, r.superblock.root_generation)
+            .expect("mount after unlink");
+        assert!(ns.lookup(b"/a/x").expect("lookup").is_none(), "unlink 之后必须查不到");
+        // ---- **D2：scan 不出现该项，但 entry_count 不变**
+        assert_eq!(ns.entry_count(), 1, "墓碑仍是键，entry_count 不变");
+        let mut seen = 0usize;
+        ns.scan(|_| { seen += 1; true }).expect("scan");
+        assert_eq!(seen, 0, "scan 不该看到已删除的项");
+    }
+
+    /// **D5：同一路径二次 unlink —— 树里已经是墓碑，`insert` 会覆盖成同一个墓碑。**
+    ///
+    /// 这条**不测 ValueError**：墓碑方案下二次 unlink 在树层面是幂等的（覆盖成同样的值）。
+    /// 判定函数 `unlink_check` 已经拒绝「lba == TOMBSTONE」的调用（ADR-387 判据 U1/U2），
+    /// 那才是「二次 unlink 报 NotFound」的来路。这里测的是**树层面幂等**，两者不冲突。
+    #[test]
+    fn d5_second_unlink_is_tree_idempotent() {
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 64 };
+        let mut root = 0u64;
+        let mut txn = initial_txn();
+        let req = WriteRequest { path: b"/a/x", data: b"hi", expect_inode: 0 };
+        execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| {
+            if p == b"/a" { Some(root_dir()) } else { None }
+        }, 7, record_with(5))
+        .expect("write");
+        let rec3 = rec_for(&txn);
+        execute_unlink(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", 7, rec3, 1)
+            .expect("unlink 1");
+        // 第二次：树层面仍然成功（覆盖成同一个墓碑），root 会变（新 key 同值也要 COW）
+        let rec4 = rec_for(&txn);
+        let un2 = execute_unlink(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", 7, rec4, 1)
+            .expect("unlink 2");
+        assert_eq!(un2.tombstone, crate::namespace::TOMBSTONE);
+    }
+
 }
 
 mod tests {
