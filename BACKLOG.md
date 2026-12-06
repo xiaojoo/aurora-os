@@ -28693,3 +28693,44 @@ ktests: total=156 passed=155 failed=1   判定=FAIL
   单跑正常。记下来：门禁不要与 QEMU 同时跑。
 - **未决**：`scroll_up` 也有同一道闸（`fbcon.rs:4716`）但没有独立判据；
   D4 的「文本真的重新出现」仍只有内核侧返回值，没有宿主机 PPM 像素证据。真机 0/51。
+
+## 628. `scroll_up` 的独立判据 —— 三道闸各有各的证人（ADR-367，2026-12-06）【负样本精确红】
+
+- **补 ADR-366 §6 未决 1**：`scroll_up` 有同一道闸（`fbcon.rs:4716`）但没有独立判据，
+  靠 `print_line`/`put_char` 间接覆盖。**间接覆盖不是覆盖。**
+- `scroll_up` 的注释自己写着为什么需要单独一条：**它直接搬像素、绕过 `put_char`** ——
+  是三层闸里唯一不经过 `put_char` 的那道。
+- 判据：ACQUIRE 期间三个入口各试一次都必须"没画"；RELEASE 后 `scroll_up` 也必须恢复。
+
+### 628a 实测
+
+正向（ELF `364764f5e055`）：
+```
+D3 ACQUIRE 期间 print_line=0格 put_char放行=false scroll_up放行=false（三道都必须拦住）
+ktests: total=156 passed=156 failed=0   判定=PASS
+```
+负样本（**只删 `scroll_up` 的闸**，ELF `354c5dc9660f`）：
+```
+D3 ACQUIRE 期间 print_line=0格 put_char放行=false scroll_up放行=true（三道都必须拦住）
+D3闸关=false D4归还后开=false ⇒ false
+ktests: total=156 passed=155 failed=1   判定=FAIL
+```
+**`scroll_up放行=true` 精确点名被删的那一道**，另外两道仍被拦住 ⇒ 判据不是靠别的兜底。
+还原后同一 ELF 哈希回到 `364764f5e055`、全绿。
+
+### 628b 三道闸的判据矩阵
+
+| 闸 | 位置 | 判据 | 删它会不会红 |
+|---|---|---|---|
+| `print_line` | `fbcon.rs:4642` | `painted == 0` | 会（但 `put_char` 兜底，需配合） |
+| `put_char` | `fbcon.rs:3729` | `put_blocked` | **会**（`run-22065`） |
+| `scroll_up` | `fbcon.rs:4716` | `scroll_blocked` | **会**（本轮） |
+
+`print_line` 那条是唯一需要"配合"的：它内部逐字调 `put_char`，单删它时 `put_char` 兜底、
+`painted` 仍是 0。**这不是判据弱，是实现本身就是双层的** —— 判据只覆盖了外层（ADR-366 §5）。
+
+### 628c 读数与未决
+
+- `check` **32/32**（`build/_check_367.txt`）。`--features framebuffer`：`ktests 156/156`。
+- **门禁必须单跑**：上一轮并发跑 QEMU 时门禁连续两次崩（`EXIT=-1073740791`），单跑正常。
+- **未决**：D4 的"文本真的重新出现"仍只有内核侧返回值，没有宿主机 PPM 像素证据。真机 0/51。

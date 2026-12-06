@@ -904,14 +904,20 @@ fn t_display_submit_live() -> bool {
                 // 判据照样绿，而"哪一层在起作用"没被证明。
                 // 实测过这个坑：只删 `print_line` 的闸时，整跑仍 PASS。
                 let put_blocked = !t.put_char(&f, 0, 3, 'X');
-                let gated = painted == 0 && put_blocked;
+                // **第三道闸也要单独证**（ADR-367）：`scroll_up` 直接搬像素，
+                // 绕过 `put_char`，所以前两层拦住它不代表拦得住它。
+                let scroll_blocked = !t.scroll_up(&f);
+                let gated = painted == 0 && put_blocked && scroll_blocked;
                 // RELEASE 之后再画一次，这一行**必须**画出去。
                 let rel_ok = submit::release(0x7101, 1).is_ok();
                 let painted_after = t.print_line(&f, 2, "D4 RELEASE OK");
-                let resumed = rel_ok && painted_after > 0 && !submit::gfx_owns_display();
+                // RELEASE 后 `scroll_up` 也必须恢复（它有自己的闸，不能只证 print_line）。
+                let scroll_after = t.scroll_up(&f);
+                let resumed = rel_ok && painted_after > 0 && scroll_after
+                    && !submit::gfx_owns_display();
                 crate::log_info!(
-                    "disp-live: D3 ACQUIRE 期间 print_line={}格 put_char放行={}（都必须拦住）；D4 RELEASE 后 print_line={}格（必须 >0）",
-                    painted, !put_blocked, painted_after
+                    "disp-live: D3 ACQUIRE 期间 print_line={}格 put_char放行={} scroll_up放行={}（三道都必须拦住）；D4 RELEASE 后 print_line={}格（必须 >0）",
+                    painted, !put_blocked, !scroll_blocked, painted_after
                 );
                 gated && resumed
             }
