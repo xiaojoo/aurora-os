@@ -8,6 +8,16 @@
 #
 # 检查脚本：python tools/aurora.py check
 
+# **ADR-381 修正（2026-12-07）**：以下五块登记已删除 ——
+# `host-fw` / `host-svc` / `host-svc-unit` / `aurora-shell-core` / `aui-host`。
+#
+# 它们的 reason 自己就写着「源码只有 #![forbid(unsafe_code)]，没有任何实际 unsafe 块；
+# 登记此项是因为 check-unsafe 的包级文本扫描把 forbid 行也计入含 unsafe 行」——
+# 那是 **workaround**，不是真实登记。
+#
+# 门禁已修（`_is_unsafe_forbid_decl` 排除 forbid/deny 声明），workaround 随之撤销。
+# 这五个 crate 现在零实际 unsafe，**不该在白名单里**。
+
 [crate.aurora-kernel]
 reason = "垂直切片阶段整个内核就是一个二进制 crate，异常桩/描述符表/端口 I/O 都在里面"
 scope = "arch/x86_64/trap.rs(asm+描述符+CR2) · serial.rs(端口) · limine.rs(启动信息指针转引用) · arch/x86_64/cpuid.rs · main.rs(启动期 UnsafeCell)"
@@ -47,38 +57,12 @@ reason = "A2 用户态运行时库（总设计切片，2026-11-16）：unsafe �
 scope = "src/lib.rs：syscall_abi 的 int 0x80（rax/rdi/rsi/rdx/r10）· 18 个封装函数各自的调用块 · find_console 的 read_unaligned（头 24 字节 + 最多 16 条描述，全在那一页内）"
 expires = "A2 接线片（shell 迁入 runtime）之后 unsafe 面若无变化则维持；若新增号或读新页，回这条账重登记"
 
-[crate.host-fw]
-reason = "ADR-267 纯函数防火墙层；源码只有 #![forbid(unsafe_code)]，没有任何实际 unsafe 块。登记此项是因为 check-unsafe 的包级文本扫描把 forbid 行也计入含 unsafe 行。"
-scope = "src/lib.rs: #![forbid(unsafe_code)]"
-expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
-
-[crate.host-svc]
-reason = "ADR-269 纯函数服务监督层；源码只有 #![forbid(unsafe_code)]，没有任何实际 unsafe 块。登记此项是因为 check-unsafe 的包级文本扫描把 forbid 行也计入含 unsafe 行。"
-scope = "src/lib.rs: #![forbid(unsafe_code)]"
-expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
-
 # ADR-347：从 host-svc 拆出的单元文件解析层。与 host-svc 同一形状——
 # 源码只有 #![forbid(unsafe_code)]，登记是因为 check-unsafe 的包级文本扫描把 forbid 行也计入。
 # AUI 线 B 的 aui-host：只有它有 #![forbid(unsafe_code)]（aui-core/aui-render 没有这一行，
 # 所以它们不进本表 —— 登记了会报"白名单虚报"）。
 # 登记它是因为 check-unsafe 的包级文本扫描把 forbid 那一行也计入"含 unsafe 的行"。
 
-
-[crate.aui-host]
-reason = "AUI 线 B 宿主后端（内存→RGB8/PPM，std）；#![forbid(unsafe_code)]，零 unsafe 块。"
-scope = "src/lib.rs: #![forbid(unsafe_code)]"
-expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
-
-[crate.aurora-shell-core]
-# ADR-369：本 crate 是 `#![forbid(unsafe_code)]`，源码里没有 unsafe。
-# 这一条是**测试辅助**里的一行注释引用了 `unsafe` 字样（`"不碰 unsafe"`），
-# 文本网关按行匹配把它当成了代码。登记 0 处，说明"确实没有"。
-U1 = 0
-U2 = 0
-U3 = 0
-U4 = 0
-U5 = 0
-U6 = 0
 
 [modules."arch/x86_64/fpu"]
 # ADR-346 WP-1a：XSAVE/XRSTOR/CR0/CR4/XSETBV/XGETBV/CLTS。
@@ -112,11 +96,6 @@ U2 = 2
 # 走的是 HHDM 映射（启动期建立、覆盖全部物理内存），只碰刚由本用例创建的那一页。
 # 生命周期：该物理页属于本用例创建的表面对象，函数返回前销毁。
 U6 = 1
-
-[crate.host-svc-unit]
-reason = "ADR-347 从 host-svc 拆出的单元文件解析层；纯解析，只有 #![forbid(unsafe_code)]，无任何实际 unsafe 块。"
-scope = "src/lib.rs: #![forbid(unsafe_code)]"
-expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
 
 [crate.aurora-user-execprobe]
 reason = "A2 外部命令探针（ADR-130）：unsafe 需求是 msgs_base 的 RIP 相对 lea、panic 自跳转、对自家静态 blob 的切片、以及对 rt::handle_of_role / rt::args_at 两个 unsafe fn 的调用；不碰任何内核对象"

@@ -29508,3 +29508,78 @@ ktests: total=104 passed=104 failed=0   判定=PASS
 ### 642g 本轮没写任何 WP-4 代码
 
 **选型没定就写代码，等于把裁决结果当成既成事实。** 这是停下来问的理由。
+
+## 643. WP-4 第一片：SSH 协议子集骨架（ADR-381，2026-12-07）【裁决 B + 三个依赖】
+
+### 643a 裁决
+
+使用者 2026-12-07 裁决：**方案 B（SSH 协议子集）**，允许新增
+`x25519-dalek` + `ed25519-dalek` + `chacha20poly1305`。ADR-380 的三个问题都有答案了。
+
+### 643b 依赖实测能拉下来
+
+【实测】`cargo build -p host-ssh` 成功，拉下 11 个传递依赖（`block-buffer`/`cipher`/`aead`/
+`ed25519`/`inout`/`signature`/`poly1305`/`chacha20poly1305`/`curve25519-dalek-derive`/
+`opaque-debug`/`universal-hash`/`generic-array`）。**全部纯 Rust，无 C 依赖。**
+
+### 643c 本片交付
+
+| 模块 | 内容 | 状态 |
+|---|---|---|
+| `wire` | 报文编解码（长度前缀 + 填充，RFC 4251 §5/§6） | ✅ |
+| `kex` | curve25519-sha256（RFC 8731） | ✅ |
+| `auth` | Ed25519 公钥认证 | ⏸ 下一片 |
+| `channel` | 会话通道（RFC 4254） | ⏸ 下一片 |
+| 传输加密 | chacha20poly1305 | ⏸ 下一片 |
+
+### 643d 八条判据（`cargo test -p host-ssh` **9/9**）
+
+N1 块对齐 / N2 最小填充 / N3 往返 / N4 超长拒绝 / N5 坏填充拒绝 /
+N6 string 往返 / **N7 双方共享秘密相同** / N8 低阶点被拒。
+
+### 643e **N3 抓到一个真缺陷**
+
+`decode` 的填充检查写成 `pad + PKT_HDR > pkt_len`，但 `pkt_len` 只含 `padding_length` 那 1 字节、
+**不含** `packet_length` 那 4 字节。正确条件是 `pad + 1 > pkt_len`。
+
+实测：payload 长度 0..8 的往返全被误判成 `BadPadding`。改成 `pad + 1 > pkt_len` 后 9/9。
+
+### 643f 两条负样本（精确变红）
+
+| 变异 | 结果 |
+|---|---|
+| 填充不补到 8 对齐 | `n1_block_aligned` 红（`len=0 时 9 不是 8 的倍数`），其余 8 个仍绿 |
+| 去掉低阶点检查 | `n8_low_order_rejected` 红，其余 8 个仍绿 |
+
+### 643g **顺带修了 `check-unsafe` 的一个真误报，撤销了 5 个 workaround 登记**
+
+- 门禁判据是 `"unsafe" in ln`，把 `#![forbid(unsafe_code)]` **禁止声明**也算成使用；
+- `host-ssh` 只写了 `forbid` 就被报「越权 unsafe」；
+- **那 5 个 crate 的白名单 reason 自己就写着**：「源码只有 `#![forbid(unsafe_code)]`，
+  没有任何实际 unsafe 块。登记此项是因为 check-unsafe 的包级文本扫描把 forbid 行也计入」——
+  那是 **workaround**，不是真实登记。
+- 修法：加 `_is_unsafe_forbid_decl`，把 `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]` 排除；
+- 撤销 `host-fw` / `host-svc` / `host-svc-unit` / `aurora-shell-core` / `aui-host` 五块登记（**只删 15 行**）。
+
+**中途教训**：第一版用正则删块，**吃掉了 83 行**（把别的 crate 条目一起删了），
+`git checkout` 恢复后改成按行精确删除。**破坏性删除前要先确认行数**。
+
+### 643h **顺带修了 `check-sbom` 的一个真误报**
+
+- 门禁按 `name` 建索引，但 **Cargo 允许多版本共存**：实测 `chacha20` 同时有 0.9.1
+  （`chacha20poly1305` 的依赖）与 0.10.2（`proptest` 的依赖）；
+- 按 `name` 建索引让后者覆盖前者 ⇒ 报「版本不同 / 许可证不同」的**假红**；
+- 修法：按 `(name, version)` 建索引。
+
+### 643i 未决
+
+1. **`auth`/`channel`/传输加密没做** —— 本片只到 KEX。
+2. **没有真的连过 OpenSSH** —— 本片只证「原语与线格式对」，
+   要证「OpenSSH 能连」还需要 TCP 接线 + 完整报文序列。
+3. **CSPRNG 未接**：`Kex::new` 收调用方给的 32 字节，本 crate 不做 RNG。
+4. 真机 0/51。
+
+### 643j 读数
+
+- `check` **33/33**；`cargo test -p host-ssh` **9/9**；`release 判定：符合`（可复现构建）。
+- SBOM 重新生成：成员 26、外部 crate 48（原 16）。

@@ -6483,6 +6483,17 @@ def unsafe_census() -> dict[tuple[str, str], int]:
     return c
 
 
+def _is_unsafe_forbid_decl(line: str) -> bool:
+    """这一行是不是 `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]` 这类**禁止声明**。
+
+    **ADR-381**：它们是「本 crate 不许有 unsafe」，不是「这里用了 unsafe」。
+    门禁把它们算成使用，会让「写了 forbid 的 crate」反而被报越权。
+    """
+    t = line.strip()
+    if not t.startswith("#!["):
+        return False
+    return "forbid(unsafe_code)" in t or "deny(unsafe_code)" in t
+
 def check_unsafe_registry() -> list[str]:
     """登记表 <-> 实际 unsafe 双向对账（手册 §1.3 第 6 条），两层粒度。
 
@@ -6513,7 +6524,16 @@ def check_unsafe_registry() -> list[str]:
         n = 0
         for f in root_dir.rglob("*.rs"):
             text = f.read_text(encoding="utf-8")
-            n += sum(1 for ln in text.splitlines() if "unsafe" in ln and not ln.strip().startswith("//"))
+            # **ADR-381 修正**：`#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]` 是
+            # **禁止声明**，不是 unsafe 的使用。旧判据只看 `"unsafe" in ln`，把那一行也算成一处 ——
+            # 结果是「越权 unsafe」误报（实测：`host-ssh` 只写了 forbid 就被点名）。
+            n += sum(
+                1
+                for ln in text.splitlines()
+                if "unsafe" in ln
+                and not ln.strip().startswith("//")
+                and not _is_unsafe_forbid_decl(ln)
+            )
         if name in listed and n == 0:
             bad.append(f"{name}: 登记了 unsafe 但实际统计为 0（白名单虚报）")
         if name not in listed and n > 0:
@@ -8796,12 +8816,25 @@ def check_sbom() -> list[str]:
     allow, pending = license_policy()
     got = json.loads(SBOM_PATH.read_text(encoding="utf-8"))
     want = sbom_current()
-    if {c["name"] for c in got.get("packages", [])} != {c["name"] for c in want["packages"]}:
-        bad.append(f"SBOM 的成员集合与 cargo metadata 不同：SBOM {sorted(c['name'] for c in got.get('packages', []))} "
-                   f"实际 {sorted(c['name'] for c in want['packages'])}")
-    by_name = {c["name"]: c for c in got.get("packages", [])}
+    # **ADR-381 修正**：按 `(name, version)` 建索引，不按 `name`。
+    #
+    # Cargo **允许**同一个 crate 的多个大版本共存 —— 实测：`chacha20` 同时有 0.9.1
+    # （`chacha20poly1305` 的依赖）与 0.10.2（`proptest` 的依赖）。
+    # 按 `name` 建索引会让后者覆盖前者，于是报出「版本不同 / 许可证不同」的**假红**。
+    #
+    # 按 `(name, version)` 建索引才是对的：同名同版本才该比对。
+    def key(c: dict) -> tuple:
+        return (c["name"], c.get("version", ""))
+
+    if {key(c) for c in got.get("packages", [])} != {key(c) for c in want["packages"]}:
+        bad.append(
+            f"SBOM 的成员集合与 cargo metadata 不同："
+            f"SBOM {sorted(key(c) for c in got.get('packages', []))} "
+            f"实际 {sorted(key(c) for c in want['packages'])}"
+        )
+    by_key = {key(c): c for c in got.get("packages", [])}
     for w in want["packages"]:
-        g = by_name.get(w["name"])
+        g = by_key.get(key(w))
         if not g:
             continue
         if g.get("version") != w["version"]:

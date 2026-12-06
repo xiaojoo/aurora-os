@@ -19,7 +19,7 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-06T15:01:08.451941+00:00",
+  "generated_at": "2026-12-06T17:07:34.488026+00:00",
   "host_tests": {
     "by_crate": {
       "aui-core": 23,
@@ -54,12 +54,12 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "9afc98f51deb4a3cbd8f93453d82f70f235f1d4b",
+  "source_commit": "d53da48cfa7d403e62737a9fa67424f93043f1a6",
   "toolchain": {
     "cargo": "1.99.1"
   },
   "workspace": {
-    "external_packages": 16,
-    "workspace_members": 25
+    "external_packages": 48,
+    "workspace_members": 26
   }
 }

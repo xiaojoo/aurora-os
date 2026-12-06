@@ -1,0 +1,29 @@
+[package]
+name = "host-ssh"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# ADR-381：SSH 协议子集（RFC 4251-4254）的纯逻辑层。
+#
+# ## 为什么是这个方案（使用者 2026-12-07 裁决）
+#
+# 三个候选里只有它能让 **OpenSSH 当第二台仪器** —— 独立实现接受我们的握手，
+# 就说明我们对了。TLS 方案要自带客户端，那是**自证**（ADR-380 §4）。
+#
+# ## 为什么是这三个依赖
+#
+# `x25519-dalek`（KEX）、`ed25519-dalek`（公钥认证）、`chacha20poly1305`（会话加密）
+# 都是纯 Rust、无 C 依赖，符合 AGENTS.md 的「不为引入 C 而引入 C」。
+# **不自研密码学** —— 使用者裁决明确允许用成熟库。
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
+ed25519-dalek = { version = "2", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true
