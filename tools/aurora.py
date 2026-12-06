@@ -7504,6 +7504,8 @@ def check_capacity_baseline() -> list[str]:
             return [f"[meta] scan_roots 里的 {root_name} 不是目录"]
 
     declared: dict[str, int] = {}
+    # **ADR-375**：`u64` 容量的登记项必须带 `not_usize_because`。
+    declared_not_usize: dict[str, str] = {}
     declared_root: dict[str, str] = {}
     for ent in data.get("const", []):
         name = ent.get("kernel_const", "")
@@ -7522,6 +7524,8 @@ def check_capacity_baseline() -> list[str]:
             return [f"{name} 的 source_root={src_root} 不在 [meta] scan_roots 里"
                     f"（那样它只被单向核对，别的容量照旧不受管 —— 半覆盖比不覆盖更坏）"]
         declared[name] = val
+        if isinstance(ent.get("not_usize_because"), str):
+            declared_not_usize[name] = ent["not_usize_because"]
         declared_root[name] = src_root
 
     # ---- ① 收源码里的容量常量
@@ -7543,7 +7547,12 @@ def check_capacity_baseline() -> list[str]:
     # 分支时会用宽松正则再确认一次源码里是否真有这个名字与值。
     #
     # 这条取舍如实记在这里，而不是假装「扫描覆盖了所有容量」。
-    pat = re.compile(r"^\s*(?:pub )?const (MAX_[A-Z0-9_]+): usize = (\d+);", re.M)
+    # **ADR-375**：`u64` 的 `MAX_` 也要扫（物理地址空间覆盖这类容量）。
+    # 但 `u64` 那批**必须在登记项里多写 `not_usize_because`** —— 说清为什么不能写 usize。
+    # 这是「加一类」而不是「放宽正则」：放宽是自动扫，加一类是「扫，但你必须解释」。
+    # 值可以是**字面数字**，也可以是 `4 * 1024 * 1024 * 1024` 这种纯乘式 ——
+    # `MAX_PHYS_COVER` 就是后者。只接受「数字与 `*`」，别的一律不猜。
+    pat = re.compile(r"^\s*(?:pub )?const (MAX_[A-Z0-9_]+): (usize|u64) = ([0-9_ *]+);", re.M)
     # 登记项里的非 MAX_ 名字（如 AS_PT_SLOTS）用这条去源码里核实
     any_pat = re.compile(r"^\s*(?:pub )?const ([A-Za-z_][A-Za-z0-9_]*): usize = (\d+);", re.M)
     for root_name in scan_roots:
@@ -7553,9 +7562,17 @@ def check_capacity_baseline() -> list[str]:
             except OSError:
                 continue
             for m in pat.finditer(text):
-                name, val = m.group(1), int(m.group(2))
+                name, ty = m.group(1), m.group(2)
+                # 求值：只允许数字与 `*`（去下划线）。求不出来就跳过 —— **不猜**。
+                expr = m.group(3).replace("_", "")
+                if not re.fullmatch(r"[0-9 *]+", expr):
+                    continue
+                try:
+                    val = int(eval(expr, {"__builtins__": {}}, {}))  # noqa: S307 —— 只含数字与 *
+                except Exception:
+                    continue
                 if name not in found:
-                    found[name] = (val, str(src.relative_to(ROOT)).replace("\\", "/"))
+                    found[name] = (val, str(src.relative_to(ROOT)).replace("\\", "/"), ty)
 
     bad: list[str] = []
 
@@ -7613,11 +7630,18 @@ def check_capacity_baseline() -> list[str]:
             where = f"（{got[1]}）" if got[1] else ""
             bad.append(f"{name} 值不符: 基线={want} 源码={got[0]}{where}")
 
-    for name, (val, where) in sorted(found.items()):
+    for name, (val, where, ty) in sorted(found.items()):
         if name not in declared:
             bad.append(
-                f"源码有但未登记: {name} = {val}（{where}）"
+                f"源码有但未登记: {name} = {val}（{where}，类型 {ty}）"
                 " —— 新容量必须先在 capacity-baseline.toml 写明 Linux 依据"
+            )
+        elif ty == "u64" and not declared_not_usize.get(name):
+            # **ADR-375**：`u64` 容量必须在登记项里解释「为什么不是 usize」。
+            # 没有就红 —— 这是「加一类」而不是「放宽正则」的分界。
+            bad.append(
+                f"{name} 是 u64 容量但登记项缺 not_usize_because（ADR-375）"
+                "：说清它的自然类型为什么是 u64、为什么不能写 usize"
             )
 
     # ---- ② 位宽前提：槽号位宽必须容得下 AS 表容量

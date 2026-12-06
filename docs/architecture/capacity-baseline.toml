@@ -788,3 +788,40 @@ linux_source = "Linux 的 XSAVE 区大小运行时由 CPUID.(0Dh,0).EBX 决定�
 reason = "XSAVE 区的**防呆上界**（页）。真正的分配大小来自 CPUID.(0Dh,0).EBX —— 本机实测 576 字节（XCR0=0x21f，含 AVX）。16 页 = 64 KiB 是 24 倍余量，够 AVX-512 全开（2688 字节）。超过回 BadSize 而不是猜。"
 is_tradeoff = true
 cost = "每用户任务 1 页（576 B 实占）；256 任务上限 ⇒ 最多 1 MiB"
+
+# ADR-375：容量门禁扩到 u64（物理地址空间覆盖这类容量）。
+
+[[const]]
+kernel_const = "MAX_PHYS_COVER"
+value = 4294967296
+section = "memory"
+source_root = "kernel/src"
+linux_source = "Linux 的物理内存覆盖由 max_pfn 运行时探测决定（e820/EFI memmap），无编译期上限；x86_64 的 MAX_PHYSMEM_BITS 在 4 级页表下是 46 位 = 64 TiB"
+not_usize_because = "物理地址是 u64（x86_64 的 MAXPHYADDR 最多 52 位，4 级页表下有效 46 位 = 64 TiB）。写成 usize 在 32 位目标上会截断，而这是地址空间的量纲，不是表长。"
+reason = "位图与 FrameInfo 的覆盖上限。本机实测 usable 只有 420 MiB（`mm: usable memory = 420 MiB over 39 regions`），4 GiB 覆盖绰绰有余。**这一条登记的目的是让门禁能咬住它** —— 它原来因为类型是 u64 而完全不在门禁视野里（服务器文档 §5.2 的核对注早就点名过）。改成运行时探测是另一片（需要 >4 GiB 的验证环境）。"
+is_tradeoff = true
+cost = "位图 16384 x 8 B = 128 KiB + FrameInfo 16384 x 8 B = 128 KiB，共 256 KiB 常驻"
+
+# ADR-375：门禁扩到 u64 之后抓到的两个「一直不在视野里」的容量。
+
+[[const]]
+kernel_const = "MAX_ECAM_BUSES"
+value = 256
+section = "pci"
+source_root = "kernel/src"
+linux_source = "PCI Express 规范：ECAM 的 bus 范围由 MCFG 描述，start_bus/end_bus 各一个字节，所以最多 256 条总线。Linux 的 pci_mmcfg 直接用 MCFG 报的 end_bus"
+not_usize_because = "MCFG 的 start_bus/end_bus 是**单字节**字段（ADR-310 实测过：按 u16 读会把 end 并进高字节）。256 是那个字段的定义域，不是表长。"
+reason = "ECAM 的 bus 数上界。取 256 = 2^8 = MCFG 单字节字段的定义域，不是「够用」拍出来的。本机 QEMU 报 0..=255（ADR-310 实测），正好撞上这个上界。"
+is_tradeoff = false
+cost = "无独立开销（只是 span 计算的上界）"
+
+[[const]]
+kernel_const = "MAX_TSC_HZ"
+value = 8000000000
+section = "time"
+source_root = "kernel/src"
+linux_source = "Linux 的 tsc_khz 是运行时从 CPUID.15h / MSR 0xCE 探测的 u32（最大 ~4.29 THz），无编译期上限"
+not_usize_because = "频率是 u64：现代 CPU 的 TSC 频率已到 GHz 量级，乘以纳秒换算系数后中间值会超过 u32。这不是表长。"
+reason = "TSC 频率的**合法值上界**（防呆，不是分配依据）。8 GHz 是当前商用 CPU 的两倍余量。真正的频率来自运行时探测；超过这个上界说明探测结果荒谬（比如 CPUID 坏），要拒绝而不是拿去算时间。"
+is_tradeoff = true
+cost = "无（只是一个比较常量）"
