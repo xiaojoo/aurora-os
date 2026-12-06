@@ -39,6 +39,66 @@ pub struct Kex {
     theirs: Option<PublicKey>,
 }
 
+/// **ADR-384**：exchange hash（RFC 5656 §4，`curve25519-sha256` 用它的结构）。
+///
+/// ## 字段顺序（8 个，**顺序不能错**）
+///
+/// ```text
+/// string V_C, string V_S, string I_C, string I_S, string K_S,
+/// string Q_C, string Q_S, mpint K
+/// ```
+///
+/// ## **`Q_C`/`Q_S` 是 `string`，不是 `mpint`**（最容易错的一条）
+///
+/// RFC 4253 §8 的 DH group 版本用的是 `mpint e` / `mpint f`；
+/// 而 RFC 8731 §3 说 curve25519 的 exchange hash「identical to Section 4 of RFC 5656」，
+/// 那里是 `string Q_C` / `string Q_S`。
+///
+/// **为什么危险**：X25519 公钥 32 字节，最高位**可能是 1**。若误按 mpint 编码会多补
+/// 一个 `0x00`（33 字节）⇒ H 完全不同 ⇒ 派生密钥错 ⇒ 握手失败，且**看不出哪步错的**。
+///
+/// 只有 `K`（共享秘密）是 `mpint`。
+///
+/// 返回 H 的 32 字节。`out` 不够时返回 `false`。
+#[allow(clippy::too_many_arguments)]
+pub fn exchange_hash(
+    out: &mut [u8; 32],
+    v_c: &[u8],
+    v_s: &[u8],
+    i_c: &[u8],
+    i_s: &[u8],
+    k_s: &[u8],
+    q_c: &[u8; 32],
+    q_s: &[u8; 32],
+    k: &[u8],
+) -> bool {
+    use sha2::{Digest, Sha256};
+    let mut d = Sha256::new();
+    // 一个 string = 4 字节长度 + 内容。
+    fn put_str(d: &mut Sha256, s: &[u8]) {
+        d.update((s.len() as u32).to_be_bytes());
+        d.update(s);
+    }
+    put_str(&mut d, v_c);
+    put_str(&mut d, v_s);
+    put_str(&mut d, i_c);
+    put_str(&mut d, i_s);
+    put_str(&mut d, k_s);
+    // **`Q_C`/`Q_S` 是 string**（不是 mpint）。
+    put_str(&mut d, q_c);
+    put_str(&mut d, q_s);
+    // **`K` 是 mpint**（要补零规则）。
+    let mut kbuf = [0u8; 64];
+    let kn = match crate::kdf::put_mpint(&mut kbuf, 0, k) {
+        Some(n) => n,
+        None => return false,
+    };
+    d.update(&kbuf[..kn]);
+    let h = d.finalize();
+    out.copy_from_slice(&h);
+    true
+}
+
 impl Kex {
     /// 用给定的 32 字节私钥材料建一个 KEX 会话。
     ///

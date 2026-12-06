@@ -421,3 +421,187 @@ fn extra_channel_roundtrip() {
     assert_eq!(&out[8..12], b"exec");
     assert_eq!(out[12], 1);
 }
+
+// ---------------------------------------------------------------- ADR-384
+
+use crate::kex::exchange_hash;
+
+fn sample_h_args() -> (&'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], [u8; 32], [u8; 32], [u8; 32]) {
+    (
+        b"SSH-2.0-Client",
+        b"SSH-2.0-Aurora_1.0",
+        b"KEXINIT-C",
+        b"KEXINIT-S",
+        b"HOSTKEY",
+        [0x80u8; 32], // Q_C：最高位为 1，专门用来咬「mpint 会多补 0x00」
+        [0xFFu8; 32], // Q_S：同上
+        [0x7Fu8; 32], // K：最高位为 0
+    )
+}
+
+/// H1：`Q_C`/`Q_S` 按 **string** 编码（32 字节 + 4 长度）。
+///
+/// 做法：把同样的字段按 `string` 手工拼一遍，与 `exchange_hash` 的结果比。
+/// 若实现误用 mpint（最高位为 1 时补零），结果会不同。
+#[test]
+fn h1_q_is_string_not_mpint() {
+    use sha2::{Digest, Sha256};
+    let (vc, vs, ic, is, ks, qc, qs, k) = sample_h_args();
+    let mut got = [0u8; 32];
+    assert!(exchange_hash(&mut got, vc, vs, ic, is, ks, &qc, &qs, &k));
+
+    // 手工按 string 拼（Q 是 32 字节固定长度，不加 mpint 的补零）
+    let mut d = Sha256::new();
+    for s in [vc, vs, ic, is, ks] {
+        d.update((s.len() as u32).to_be_bytes());
+        d.update(s);
+    }
+    for q in [&qc[..], &qs[..]] {
+        assert_eq!(q.len(), 32);
+        d.update(32u32.to_be_bytes());
+        d.update(q);
+    }
+    // K 按 mpint（最高位 0x7F < 0x80 ⇒ 不补零）
+    d.update(32u32.to_be_bytes());
+    d.update(&k[..]);
+    let want = d.finalize();
+    assert_eq!(&got[..], &want[..], "Q 必须按 string 编码");
+
+    // 反面：若按 mpint 编码（补零），结果**必须不同**
+    let mut d2 = Sha256::new();
+    for s in [vc, vs, ic, is, ks] {
+        d2.update((s.len() as u32).to_be_bytes());
+        d2.update(s);
+    }
+    for q in [&qc[..], &qs[..]] {
+        // mpint：最高位为 1 ⇒ 33 字节，前面补 0x00
+        d2.update(33u32.to_be_bytes());
+        d2.update([0u8]);
+        d2.update(q);
+    }
+    d2.update(32u32.to_be_bytes());
+    d2.update(&k[..]);
+    let wrong = d2.finalize();
+    assert_ne!(&got[..], &wrong[..], "string 与 mpint 两种编码必须给出不同的 H");
+}
+
+/// H2：字段顺序与 RFC 5656 §4 逐字节一致。
+#[test]
+fn h2_field_order() {
+    let (vc, vs, ic, is, ks, qc, qs, k) = sample_h_args();
+    let mut got = [0u8; 32];
+    assert!(exchange_hash(&mut got, vc, vs, ic, is, ks, &qc, &qs, &k));
+    // 换两个字段（i_c 与 i_s）⇒ H 必须不同
+    let mut swapped = [0u8; 32];
+    assert!(exchange_hash(&mut swapped, vc, vs, is, ic, ks, &qc, &qs, &k));
+    assert_ne!(got, swapped, "I_C 与 I_S 顺序不能换");
+}
+
+/// H3：双方算出同一个 H（端到端的 KEX 一半）。
+#[test]
+fn h3_both_sides_same_h() {
+    let (vc, vs, ic, is, ks, qc, qs, k) = sample_h_args();
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    assert!(exchange_hash(&mut a, vc, vs, ic, is, ks, &qc, &qs, &k));
+    assert!(exchange_hash(&mut b, vc, vs, ic, is, ks, &qc, &qs, &k));
+    assert_eq!(a, b);
+}
+
+/// H4：`K` 按 **mpint** 编码（最高位为 1 时补零）。
+#[test]
+fn h4_k_is_mpint() {
+    use sha2::{Digest, Sha256};
+    let (vc, vs, ic, is, ks, qc, qs, _) = sample_h_args();
+    // 把 K 的最高位设成 1 ⇒ mpint 要补 0x00
+    let k = [0x80u8; 32];
+    let mut got = [0u8; 32];
+    assert!(exchange_hash(&mut got, vc, vs, ic, is, ks, &qc, &qs, &k));
+
+    let mut d = Sha256::new();
+    for s in [vc, vs, ic, is, ks] {
+        d.update((s.len() as u32).to_be_bytes());
+        d.update(s);
+    }
+    for q in [&qc[..], &qs[..]] {
+        d.update(32u32.to_be_bytes());
+        d.update(q);
+    }
+    // mpint：33 字节，前面 0x00
+    d.update(33u32.to_be_bytes());
+    d.update([0u8]);
+    d.update(&k[..]);
+    let want = d.finalize();
+    assert_eq!(&got[..], &want[..], "K 必须按 mpint 编码（最高位为 1 时补零）");
+}
+
+/// H5：改任一字段 ⇒ H 变化。
+#[test]
+fn h5_every_field_matters() {
+    let (vc, vs, ic, is, ks, qc, qs, k) = sample_h_args();
+    let mut base = [0u8; 32];
+    assert!(exchange_hash(&mut base, vc, vs, ic, is, ks, &qc, &qs, &k));
+
+    let mut v = [0u8; 32];
+    // 改 V_C
+    assert!(exchange_hash(&mut v, b"X", vs, ic, is, ks, &qc, &qs, &k));
+    assert_ne!(base, v, "V_C 必须进哈希");
+    // 改 K_S
+    assert!(exchange_hash(&mut v, vc, vs, ic, is, b"X", &qc, &qs, &k));
+    assert_ne!(base, v, "K_S 必须进哈希");
+    // 改 Q_S 的一个字节
+    let mut qs2 = qs;
+    qs2[0] ^= 1;
+    assert!(exchange_hash(&mut v, vc, vs, ic, is, ks, &qc, &qs2, &k));
+    assert_ne!(base, v, "Q_S 必须进哈希");
+}
+
+/// **H6：端到端 —— 双方 KEX → 算 H → 派生密钥 ⇒ 两边的 K_1/K_2 相同。**
+///
+/// 这是「KDF 真能用」的直接证据：把 ADR-381 的 KEX、ADR-384 的 H、ADR-383 的 KDF
+/// 串成一条链。
+#[test]
+fn h6_end_to_end_keys_match() {
+    let vc: &[u8] = b"SSH-2.0-Client";
+    let vs: &[u8] = b"SSH-2.0-Aurora_1.0";
+    let ic: &[u8] = b"KEXINIT-C";
+    let is: &[u8] = b"KEXINIT-S";
+    let ks: &[u8] = b"HOSTKEY";
+
+    // ① 双方各生成临时密钥对
+    let mut client = Kex::new([0x11u8; 32]);
+    let mut server = Kex::new([0x22u8; 32]);
+    let qc = client.public_bytes();
+    let qs = server.public_bytes();
+
+    // ② 交换公钥
+    client.accept(qs).expect("client accept");
+    server.accept(qc).expect("server accept");
+    let kc = client.shared_secret().expect("client K");
+    let ks_ = server.shared_secret().expect("server K");
+    assert_eq!(kc, ks_, "共享秘密必须相同");
+
+    // ③ 双方各算 H（用同一个 K）
+    let mut hc = [0u8; 32];
+    let mut hs = [0u8; 32];
+    assert!(exchange_hash(&mut hc, vc, vs, ic, is, ks, &qc, &qs, &kc));
+    assert!(exchange_hash(&mut hs, vc, vs, ic, is, ks, &qc, &qs, &ks_));
+    assert_eq!(hc, hs, "双方 H 必须相同");
+
+    // ④ 用 H 做 session_id，双方各派生 64 字节（K_2 || K_1）
+    let mut kb_c = [0u8; 64];
+    let mut kb_s = [0u8; 64];
+    derive(&kc, &hc, &hc, Label::KeyC2S, 64, &mut kb_c).expect("client kdf");
+    derive(&ks_, &hs, &hs, Label::KeyC2S, 64, &mut kb_s).expect("server kdf");
+    assert_eq!(kb_c, kb_s, "双方派生的密钥必须相同 —— 这是「KDF 真能用」的证据");
+
+    // ⑤ 用派生出的密钥跑一次真实的加解密
+    let ck = Keys::from_kdf_bytes(&kb_c);
+    let sk = Keys::from_kdf_bytes(&kb_s);
+    let pt = b"hello over ssh";
+    let mut ct = [0u8; 128];
+    let n = ck.seal(0, pt, &mut ct).expect("seal");
+    let mut back = [0u8; 128];
+    let m = sk.open(0, &ct[..n], &mut back).expect("open with peer key");
+    assert_eq!(&back[..m], pt, "用对端派生的密钥必须能解开");
+}

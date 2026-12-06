@@ -29693,3 +29693,65 @@ D5 超长扩展（K2/K3 链）/ D6 Ed25519 验签正反 / D7 `verify_strict` / *
 ### 645g 读数
 
 - `check` **33/33**；`cargo test -p host-ssh` **24/24**。
+
+## 646. exchange hash（H）—— 让 KDF 真能用（ADR-384，2026-12-07）
+
+### 646a 为什么没有 H，KDF 就是死的
+
+ADR-383 的 `kdf::derive` 收 `h` 作参数，但**没人能算出合法的 `h`**：
+`K1 = HASH(K || H || X || session_id)` —— 这个 `H` 从哪来？
+
+`H` 同时是**签名的对象**（RFC 4253 §8：「The signature algorithm MUST be applied over H」）。
+没有它，KDF 派生不出正确密钥，认证也签不出对的东西。
+
+### 646b **本片最重要的发现：curve25519 与 DH group 的 H 形状不同**
+
+【实测】RFC 4253 §8（DH group）：`mpint e, mpint f, mpint K`
+【实测】RFC 8731 §3 说 curve25519「identical to Section 4 of RFC 5656」，而 RFC 5656 §4 是：
+`string Q_C, string Q_S, mpint K`
+
+**差别**：DH group 的 `e`/`f` 是 **mpint**，curve25519 的 `Q_C`/`Q_S` 是 **string**。
+
+**为什么危险**：X25519 公钥 32 字节，最高位**可能是 1**。若误按 mpint 编码会多补
+一个 `0x00`（33 字节）⇒ H 完全不同 ⇒ 派生密钥错 ⇒ 握手失败，**且看不出哪步错的**。
+
+只有 `K`（共享秘密）是 `mpint`。
+
+### 646c 六条判据（`cargo test -p host-ssh` **30/30**，原 24 新增 6）
+
+H1 Q 用 string / H2 字段顺序 / H3 双方同 H / H4 K 用 mpint / H5 每字段都进哈希 /
+**H6 端到端（KEX → H → KDF → 加解密）**。
+
+**H6 是「KDF 真能用」的直接证据**：它把 ADR-381 的 KEX、ADR-384 的 H、ADR-383 的 KDF、
+ADR-382 的 cipher 串成一条链 —— 双方派生出的密钥相同，且能用对端的密钥解开密文。
+
+### 646d 两条负样本（精确变红）
+
+| 变异 | 结果 |
+|---|---|
+| Q 按 mpint 编码 | **H1 + H4 红**（H4 的手工重算也走同一路径），**H6 仍绿** |
+| K 按 string 编码 | **H4 红** |
+
+**H6 在 Q 变异时仍绿**——因为双方用同一个（错的）实现，**自洽**。
+这第三次印证：**自洽的端到端证不了「按规格实现」，只有逐字节核对的判据才咬得住**。
+
+### 646e **一个必须记住的教训：`git checkout` 撤销了未提交的改动**
+
+- 做 K 变异时用 `shutil.move` 还原，但 `.bak` 内容已是变异版（前一次还原时被覆盖）；
+- 改用 `git checkout -- kex.rs` 想恢复，**结果把整个未提交的 `exchange_hash` 一起撤销了**；
+- 只能重新写一遍（第二次写时有完整的 ADR 文本可对照，没走偏）。
+
+**教训**：`git checkout` 恢复的是**上次提交**，不是「变异前的状态」。
+对未提交的新代码做变异测试，备份要放在 git 之外且**每次变异前重新做**。
+
+### 646f 未决
+
+1. **仍然没有真的连过 OpenSSH** —— 缺 TCP 接线与 `KEXINIT` 协商（`I_C`/`I_S` 的真实内容）。
+   本片的 `I_C`/`I_S` 是合成值。
+2. **host key 签名没做** —— 本片只算 H，不验服务端签名。
+3. **`KEXINIT` 报文本身没做**（算法协商）。
+4. 真机 0/51。
+
+### 646g 读数
+
+- `check` **33/33**；`cargo test -p host-ssh` **30/30**。
