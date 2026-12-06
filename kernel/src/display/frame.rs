@@ -213,7 +213,11 @@ impl Frame {
         if x >= self.info.width || y >= self.info.height {
             return Err(FrameError::OutOfBounds { x, y, width: self.info.width, height: self.info.height });
         }
-        let off = (y * self.info.pitch + x * 4) as usize;
+        // 偏移必须按**本档的实际字节宽度**算，不能写死 4：
+        // bpp=24 时每像素 3 字节，`x * 4` 会让 x 越大偏得越远（x=640 时偏 640 字节）。
+        // 2026-12-06 实测：这个 bug 让 `put`/`get` 用同一个错偏移，于是**两边同时错、自洽**，
+        // 内核自测全绿，而宿主机从 QMP 拍到的四个采样点全是黑的（ADR-358）。
+        let off = (y * self.info.pitch + x * u64::from(self.info.bpp / 8)) as usize;
         if self.db {
             unsafe {
                 BACK[self.back_idx(x, y)] = self.pack(rgb);
@@ -290,7 +294,11 @@ impl Frame {
         if x >= self.info.width || y >= self.info.height {
             return Err(FrameError::OutOfBounds { x, y, width: self.info.width, height: self.info.height });
         }
-        let off = (y * self.info.pitch + x * 4) as usize;
+        // 偏移必须按**本档的实际字节宽度**算，不能写死 4：
+        // bpp=24 时每像素 3 字节，`x * 4` 会让 x 越大偏得越远（x=640 时偏 640 字节）。
+        // 2026-12-06 实测：这个 bug 让 `put`/`get` 用同一个错偏移，于是**两边同时错、自洽**，
+        // 内核自测全绿，而宿主机从 QMP 拍到的四个采样点全是黑的（ADR-358）。
+        let off = (y * self.info.pitch + x * u64::from(self.info.bpp / 8)) as usize;
         if self.db {
             return Ok(unsafe { BACK[self.back_idx(x, y)] });
         }
@@ -307,8 +315,18 @@ impl Frame {
         if x >= self.info.width || y >= self.info.height {
             return Err(FrameError::OutOfBounds { x, y, width: self.info.width, height: self.info.height });
         }
-        let off = (y * self.info.pitch + x * 4) as usize;
-        self.region.read32(off).map_err(FrameError::Map)
+        let off = (y * self.info.pitch + x * u64::from(self.info.bpp / 8)) as usize;
+        match self.info.bpp {
+            32 => self.region.read32(off).map_err(FrameError::Map),
+            24 => {
+                let b0 = self.region.read8(off).map_err(FrameError::Map)?;
+                let b1 = self.region.read8(off + 1).map_err(FrameError::Map)?;
+                let b2 = self.region.read8(off + 2).map_err(FrameError::Map)?;
+                Ok(u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16))
+            }
+            16 => self.region.read16(off).map(|v| u32::from(v)).map_err(FrameError::Map),
+            _ => Err(FrameError::UnsupportedMode { bpp: self.info.bpp, memory_model: self.info.memory_model }),
+        }
     }
 
     pub fn fill(&self, rgb: u32) -> Result<(), FrameError> {

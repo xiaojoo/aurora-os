@@ -28201,3 +28201,58 @@ surface: 几何=true(w=640 h=480 stride=2560 pages=300) 白名单=true 尺寸=tr
 - **未验证**：63 次 `aspace_map_slot` 的耗时、4 MiB 清零耗时、30fps 可行性（全标未验证）；
   `SYS_ASPACE_MAP`(14) 的 Surface 臂**没做**（映射路径是下一片 G0.5 的剩余）；
   90..97 仍全是 `=> nosys()`；真机 0/51。
+
+## 617. 修 `t_fb_pattern`：三个真缺陷 + 一个环境限制（ADR-358，2026-12-06）【QEMU 实测】
+
+### 617a 修掉的三个真缺陷
+
+| # | 缺陷 | 修法 | 证据 |
+|---|---|---|---|
+| 1 | 擦黑**无条件**执行，而注释写着"只在这一档擦" | `must_erase` 按 `fbcon-live` 门控 | 取样档画完立刻擦黑 ⇒ 宿主机拍到黑屏 |
+| 2 | 离屏隔离判据套到取样档 | `isolated_required` 按档门控 | `framebuffer` 档的图案**本来就该留在显存**（它是被测物） |
+| 3 | `vram_is_clean` 在取样档必红 | 取样档 `vram_ok = true` | 取样档显存里就是图案，拿"干净"判它必红 |
+
+- **注释与代码不符**是这片的典型：注释读起来是对的（"只在这一档擦"），所以三次修补都没人回头看它。
+  **教训：注释不是判据**，判据必须是能被变异证红的代码。
+- 另加 `boot/limine.conf` 显式 `resolution: 1280x800x32`（原来自动挑，几何不确定）。
+- 读数：`--features framebuffer` **`ktests: total=151 passed=151 failed=0`、`判定=PASS`**
+  【`run-21980`/`run-21982`】；`fbcon-live` 档 `t_fb_pattern` 也绿（`本档要求=true`、`未碰显存=true`）
+  【`run-21984`】。
+
+### 617b 第四个缺陷：档位判断没展开特性闭包
+
+- `_need_inject = bool({"ps2-kbd","framebuffer"} & set(features))`，而 `fbcon-live = ["framebuffer","ps2-kbd"]`。
+  只传 `["fbcon-live"]` 时 `set(features)` 里没有 `ps2-kbd` ⇒ 不注入 ⇒ `t_kbd_inject` 必红。
+- 已改用 `feature_closure(features)`。**"档位判断用原始名字、编译判断用闭包"是一个分叉**：两边看到两套特性。
+
+### 617c 环境限制：宿主机 `screendump` 拍不到 GOP 缓冲（**未解决**）
+
+**证据链（全部实测）**：
+1. 内核日志：`frame: 地址 memmap基址=0x80000000`；
+2. QMP `info mtree`：QEMU 只有一块 `vga.vram` 在 **`0xfd000000`**；
+3. 四个 VGA 模型的 vram 全在 `0xfc000000`–`0xfe000000`，**没有一个是 `0x80000000`**；
+4. 诊断（同坐标同时 `get()` 与 `read_vram()`）：**完全一致**，且读到的正是图案的红/绿/蓝
+   （`16711680`/`65280`/`255`）⇒ **内核真的写进去了、读得回来**；
+5. QMP `screendump` 拍的 1280x800 PPM **1024000 个像素全 0**。
+
+**结论**：OVMF GOP 在 guest RAM 里分配软件缓冲（`0x80000000`），而 `screendump` 读的是
+VGA 设备 vram（`0xfd000000`）。**两者在 OVMF 下天生不是同一块内存。**
+这不是内核 bug，是环境限制。三条可行路线（都未验证）已写进 ADR-358 §4，**需要使用者裁决**。
+
+### 617d 一条元教训：判据被短路
+
+```python
+fb_verdict = fbv if fbv != "PASS" else ("PASS" if not fb_bad else "CONTENT-MISMATCH")
+```
+内核侧 PASS 时，宿主机对账的失败**根本不会让这一行变红**——只打印。
+所以"内容全黑"藏了很久，而每次看判定表都是 PASS。
+**规则：第二台仪器的结论必须能独立让判定行变红，不能被第一台仪器的 PASS 短路。**
+本轮**没有**改那行（改它会让 119 行里所有"双仪器"行的语义变化，需单独裁决）。
+
+### 617e 顺带发现
+
+- **`t_kbd_inject` 是既有失败**：`ps2-kbd` 档单跑也红（`run-21986`，`ktests 101/100 failed=1`，
+  `派发=1 入环=0`）。本轮没修（超出范围），但现在被单独点名。
+- **日志标签写错**：`fb: 几何 ... bpp={}` 打的是 `f.masks().len()`（掩码数量 3），不是 bpp（实际 32）。
+  我据此改过偏移公式，改完等价、无效果——**改对了形状、诊断了错方向**。
+- 读数：`check` **32/32**（`build/_check_fb.txt`）。真机 0/51。

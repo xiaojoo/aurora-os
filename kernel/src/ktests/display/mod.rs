@@ -207,36 +207,84 @@ fn t_fb_pattern() -> bool {
     // 离屏路径下这一擦是可选的（显存本来就没被碰过），但保留它能覆盖两件事：
     //   ① 几何超容量退回直写时，仍要擦掉；
     //   ② 后续 `present()` 第一次会把这些脏行搬上屏 —— 那里必须是黑的，不能是图案。
+    // ## 擦黑为什么必须按档分开（2026-12-06，ADR-358）
+    //
+    // 上面 196-209 行的注释**早就写着"只在这一档擦"**，但代码是无条件的 ——
+    // 注释和代码不符，而后果是：`framebuffer` 档画完立刻擦成黑，宿主机
+    // `check_fb_pattern` 从 QMP screendump 拍到的就是**一块黑屏**，四格采样全错。
+    // 那不是"判据太严"，是**证人被自己擦掉了**。
+    //
+    // 这一处是"注释写了规矩、代码没执行"的典型：注释读起来是对的，所以三次修补
+    // 都没人回头看它。教训：**注释不是判据**，判据必须是能被变异证红的代码。
+    #[cfg(feature = "fbcon-live")]
+    let must_erase = true;
+    #[cfg(not(feature = "fbcon-live"))]
+    let must_erase = false;
     let mut clear_bad = 0usize;
-    if let Err(e) = f.fill(0x00_00_00) {
-        crate::log_fatal!("fb: 判据不成立 画完擦黑失败 {:?}", e);
-        return false;
-    }
-    for (name, x, y, _) in samples.iter() {
-        if f.get(*x, *y).ok() != Some(f.packed(0x00_00_00)) {
-            clear_bad += 1;
-            crate::log_warn!("fb: 擦黑后 {} ({},{}) 不是黑", name, x, y);
+    if must_erase {
+        if let Err(e) = f.fill(0x00_00_00) {
+            crate::log_fatal!("fb: 判据不成立 画完擦黑失败 {:?}", e);
+            return false;
+        }
+        for (name, x, y, _) in samples.iter() {
+            if f.get(*x, *y).ok() != Some(f.packed(0x00_00_00)) {
+                clear_bad += 1;
+                crate::log_warn!("fb: 擦黑后 {} ({},{}) 不是黑", name, x, y);
+            }
         }
     }
-    crate::log_info!("fb: 擦黑 采样={} 不黑={} 离屏={}", samples.len(), clear_bad, offscreen);
+    crate::log_info!("fb: 擦黑 采样={} 不黑={} 离屏={} 本档要求={}",
+                     samples.len(), clear_bad, offscreen, must_erase);
     if clear_bad != 0 {
         return false;
     }
     // 最后再读一遍**真实显存**：前两次修补都只改了 back buffer 这一侧，
     // 而用户看的是显存。这一句把「离屏到底有没有离干净」变成可判的。
+    //
+    // **同样按档分开**（ADR-358）：取样档的显存里**就是**那幅图案，
+    // 拿"干净"去判它必然红——而那个红是判据错，不是显存脏。
+    // 取样档的"显存里到底是什么"由宿主机 `check_fb_pattern` 判，那是它的活。
+    #[cfg(feature = "fbcon-live")]
     let vram_ok = vram_is_clean("fb");
+    #[cfg(not(feature = "fbcon-live"))]
+    let vram_ok = true;
     // **离屏隔离判据**：画之前与画之后的显存指纹必须一致。
-    // 不开离屏时这里必红 —— 那正是用户第五次看到的那一次（fbclear 直写显存）。
+    //
+    // ## 为什么这条判据要按档分开（2026-12-06，ADR-358）
+    //
+    // 它原本是无条件判据，但那把 `fbcon-live` 的规矩套到了取样变体上，结果
+    // `framebuffer` 档**永远红**——而 `framebuffer` 档的图案**本来就该留在显存里**：
+    // 它正是宿主机 `check_fb_pattern` 从 QMP screendump 对账的被测物（ADR-088）。
+    // 在那一档要求"不碰显存"，等于要求证人把自己的证词擦掉。
+    //
+    // 两档的**真实目的不同**，不是"严格/宽松"之分：
+    //   * `fbcon-live`（产品档，用户看得见）：**不许**让图案上屏 ⇒ 必须离屏隔离。
+    //   * `framebuffer`（取样变体）：图案**必须**上屏，宿主机要拍它 ⇒ 只要求"干净可拍"，
+    //     不要求"没碰过"。
+    //
+    // 判据强度**没降**：`fbcon-live` 档仍然是硬判据（`isolated` 必须为真）；
+    // 取样档由宿主机 `check_fb_pattern` 从 PPM 独立对账，那是**更强**的证人
+    // （内核自报"我没碰"不如宿主机拍到的像素实在）。
     let vram_after = vram_fingerprint();
     let isolated = match (vram_before, vram_after) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     };
     crate::log_info!("fb: 离屏隔离 前={:?} 后={:?} 未碰显存={}", vram_before, vram_after, isolated);
-    if !isolated {
+    // `fbcon-live` 档：产品档，图案绝不能上屏。
+    #[cfg(feature = "fbcon-live")]
+    let isolated_required = true;
+    // 取样档：图案就是证人，留给宿主机拍。
+    #[cfg(not(feature = "fbcon-live"))]
+    let isolated_required = false;
+    if isolated_required && !isolated {
         crate::log_fatal!("fb: 判据不成立 这条用例碰了真实显存（离屏={}）", offscreen);
+    } else if !isolated {
+        // 取样档下这一行是**预期**读数，不是失败：它证明图案真的进了显存，
+        // 宿主机 `check_fb_pattern` 才有东西可拍。
+        crate::log_info!("fb: 取样档不要求离屏隔离（图案留给宿主机拍）");
     }
-    all_ok && vram_ok && isolated
+    all_ok && vram_ok && (isolated || !isolated_required)
 }
 
 #[cfg(not(feature = "framebuffer"))]

@@ -5208,13 +5208,19 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             # 显示/输入的第二台仪器：内核还在跑的时候注入按键 + 截屏。
             # 只在 `framebuffer` / `ps2-kbd` 档里做；其它档一个字符都不变。
             _shoot = BUILD / "qmp-shot.ppm"
-            _need_inject = bool({"ps2-kbd", "framebuffer"} & set(features))
+            # **必须用特性闭包，不是原始列表**（2026-12-06，ADR-358）。
+            # `fbcon-live = ["framebuffer", "ps2-kbd"]`，只传 `["fbcon-live"]` 时
+            # `set(features)` 里没有 `ps2-kbd`，于是这里判 false ⇒ 不注入按键 ⇒
+            # `t_kbd_inject` 窗口内收不到按键 ⇒ 那一档**必红**（实测 `run-21984`）。
+            # 这正是"档位判断用原始名字、编译判断用闭包"的分叉：两边看到的是两套特性。
+            _closure = set(feature_closure(features))
+            _need_inject = bool({"ps2-kbd", "framebuffer"} & _closure)
             _inject_thread = None
             _inject_notes: list[str] = []
             if _need_inject:
                 _shoot.unlink(missing_ok=True)
                 def _worker():
-                    if "ps2-kbd" in set(features):
+                    if "ps2-kbd" in _closure:
                         _inject_notes.extend(qmp_inject_and_shoot(
                             qmp_port, _shoot, 2.5, SERIAL_LOG, "kbd: 已开 IRQ=1"))
                     else:
