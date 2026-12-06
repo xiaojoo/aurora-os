@@ -39,7 +39,7 @@ note = "本文件不再以当前开发机为依据；改任何值先改对应 [[
 # 参与**双向**对账的根（ADR-350）。加入这里的根，它下面每个 `MAX_*: usize` 都必须登记。
 # 原来是写死 `kernel/src`；用户态与共享 crate 的容量因此**完全不受管**
 # （`MAX_SVCS=4` 改了没人咬、漂了没人知，AUI 方案 §4.3 的核对注点出过这一条）。
-scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src", "crates/host-fw/src", "crates/host-tcp/src", "crates/host-aurorafs/src", "crates/host-ui/src", "kernel/src/display", "kernel/src/capability", "kernel/src/driver"]
+scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src", "crates/host-fw/src", "crates/host-tcp/src", "crates/host-aurorafs/src", "crates/host-ui/src", "kernel/src/display", "kernel/src/capability", "kernel/src/driver", "kernel/src/arch/x86_64"]
 # 非 `MAX_` 前缀、但**确实是我们选的容量**的名字（ADR-351）。
 # 名单里的每个名字都必须：在扫描范围内存在、值相等、且已登记 —— 漏登记会红。
 # 不做"名字里含 MAX/SLOTS/PAGES"的启发式：实测会卷进 38 个协议常量
@@ -776,3 +776,15 @@ linux_source = "无直接对应：Linux DRM 的扫描缓冲大小由驱动与显
 reason = "ramfb 扫描缓冲的页数上限。1280x800x4 = 4 000 000 B / 4096 = 977 页，取 1024 给 4.7% 余量（支持到 1310x800 或 1280x819）。超过回 BadGeometry。**这是接缝尺**：真正的上限是 phys_alloc_contig 能找到多大的连续块。"
 is_tradeoff = true
 cost = "1024 页 = 4 MiB 连续物理页（只在注册成功时占用；失败即归还）"
+
+# ADR-346 WP-1a：FPU 上下文管理。
+
+[[const]]
+kernel_const = "MAX_XSAVE_PAGES"
+value = 16
+section = "fpu"
+source_root = "kernel/src/arch/x86_64"
+linux_source = "Linux 的 XSAVE 区大小运行时由 CPUID.(0Dh,0).EBX 决定（xstate_size），无编译期上限；分配走 kmalloc"
+reason = "XSAVE 区的**防呆上界**（页）。真正的分配大小来自 CPUID.(0Dh,0).EBX —— 本机实测 576 字节（XCR0=0x21f，含 AVX）。16 页 = 64 KiB 是 24 倍余量，够 AVX-512 全开（2688 字节）。超过回 BadSize 而不是猜。"
+is_tradeoff = true
+cost = "每用户任务 1 页（576 B 实占）；256 任务上限 ⇒ 最多 1 MiB"

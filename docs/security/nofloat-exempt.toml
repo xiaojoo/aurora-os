@@ -28,3 +28,13 @@
 # function = "arch::x86_64::fpu::save"
 # max_float_insns = 0
 # reason = "XSAVE 本身。它搬的是 XSAVE 区，不是用户向量寄存器。"
+
+# ---------------------------------------------------------------- ADR-346 WP-1a
+# `t_fpu_context` 用 `movq xmm0, r64` / `movq r64, xmm0` 验证 F4（存恢）与 F5（隔离）。
+#
+# **这是判据本身需要的**：不往 xmm0 写标记就证不了「XRSTOR 真的恢复了」。
+# 4 条 = 写 A、写 B、读回 A、读回 B。上界正好 4，多一条就红。
+[[exempt]]
+function = "_RNvNtNtNtCsjhaGfMqTFaU_13aurora_kernel6ktests4boot3fpu13t_fpu_context"
+max_float_insns = 4
+reason = "ADR-346 F4/F5 判据：往 xmm0 写标记再读回，证 XRSTOR 真恢复、两区互不干扰"

@@ -52,7 +52,7 @@ layer = "arch"
 source_modules = [
   "arch", "arch/x86_64", "arch/x86_64/apic", "arch/x86_64/cpu", "arch/hooks",
   "arch/x86_64/cpuid", "arch/x86_64/pvclock", "arch/x86_64/smp", "arch/x86_64/trap"
-]
+, "arch/x86_64/fpu"]
 public_api = [
   "apic::ApicError",
   "apic::TimerError",
@@ -116,6 +116,10 @@ public_api = [
   "cpu::user_protections_active",
   "cpu::wrmsr",
   "cpuid::detect",
+  "x86_64::fpu",
+  "fpu::init", "fpu::available", "fpu::size_bytes", "fpu::xcr0_valid",
+  "fpu::xcr0_current", "fpu::alloc_area", "fpu::free_area", "fpu::save",
+  "fpu::restore", "fpu::XsaveArea", "fpu::FpuError", "fpu::MAX_XSAVE_PAGES",
   "hooks::SchedHooks",
   "hooks::install",
   "hooks::sched",
@@ -1399,7 +1403,7 @@ known_scc = [
 "arch->boot" = 2
 "arch->diagnostics" = 19
 "arch->irq" = 2
-"arch->memory" = 21
+"arch->memory" = 31
 "arch->pci" = 6
 "arch->sync" = 3
 "arch->time" = 23
@@ -1437,13 +1441,13 @@ known_scc = [
   "capability->network" = 6
   "capability->storage" = 40
   "capability->sync" = 7
-  "sched->arch" = 513
+  "sched->arch" = 531
   "sched->boot" = 1
   "sched->capability" = 228
   "sched->diagnostics" = 11
   "sched->driver" = 38
   "sched->pci" = 3
-  "sched->memory" = 258
+  "sched->memory" = 259
   "sched->network" = 151
   "sched->storage" = 119
   "sched->sync" = 36

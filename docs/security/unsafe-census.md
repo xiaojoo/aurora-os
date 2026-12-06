@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 812 处。U1 131 · U2 196 · U3 13 · U4 239 · U5 187 · U6 46
+总计 824 处。U1 141 · U2 198 · U3 13 · U4 239 · U5 187 · U6 46
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
@@ -444,6 +444,28 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 | U6 | 650 | `unsafe { let buf = &mut *dst; buf[fed..fed + chunk.len()].copy_from_slice(chunk);` |
 | U6 | 660 | `let head = unsafe { (*dst).as_ptr() }; (w, unsafe { core::slice::from_raw_parts(head, size) }) }` |
 | U6 | 661 | `(w, unsafe { core::slice::from_raw_parts(head, size) }) } Err(e) => {` |
+
+### arch/x86_64/fpu
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 138 | `core::arch::asm!("mov {}, cr0", ...)` / `mov cr0, {}` |
+| U1 | 158 | `cr4 |= (1 << 9) | (1 << 10) | (1 << 18)` + `mov cr4, {}` |
+| U1 | 168 | `core::arch::asm!("xsetbv", ...)` |
+| U1 | 72 | `core::arch::asm!("xgetbv", ...)` |
+| U1 | 145 | `core::arch::asm!("clts", ...)` |
+| U2 | 200 | `unsafe { core::ptr::write_volatile((hhdm + pa + i) as *mut u8, 0) }` |
+| U2 | 215 | `core::arch::asm!("xsave [{}]", ...)` |
+| U2 | 232 | `core::arch::asm!("xrstor [{}]", ...)` |
+
+### ktests/boot/fpu
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 60 | `core::arch::asm!("movq xmm0, {}", ...)` |
+| U1 | 68 | `core::arch::asm!("movq xmm0, {}", ...)` |
+| U1 | 76 | `core::arch::asm!("movq {}, xmm0", ...)` |
+| U1 | 84 | `core::arch::asm!("movq {}, xmm0", ...)` |
 
 ### display/ramfb
 

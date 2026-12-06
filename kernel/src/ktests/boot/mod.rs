@@ -5,5 +5,7 @@
 
 mod acpi;
 mod boot;
+/// ADR-346 WP-1a：FPU 上下文管理（XSAVE/XRSTOR）。
+mod fpu;
 #[cfg(feature = "handles")]
 mod pcienum;

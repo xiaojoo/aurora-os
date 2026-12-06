@@ -285,6 +285,22 @@ pub extern "C" fn kmain() -> ! {
     crate::log_info!("cpu: nx={} smep={} smap={} pcid={} x2apic={} xsave={} rdrand={} tsc_inv={}", feats.nx, feats.smep, feats.smap, feats.pcid, feats.x2apic, feats.xsave, feats.rdrand, feats.tsc_inv);
     crate::log_info!("cpu: hypervisor={} kvm={} kvm_clock={} signature={:?}", feats.hypervisor, feats.kvm, feats.kvm_clock, feats.hypervisor_signature);
     crate::log_info!("tsc: rdtscp_available={}", tsc::rdtscp_available());
+    // **ADR-346 WP-1a**：按 CPUID 的结果初始化 FPU 上下文管理。
+    //
+    // 三件事在这里一次做完（**不硬编码任何掩码**）：
+    //   ① 设 `CR4.OSXSAVE`；② 写 `XCR0 = CPUID.(0Dh,0).EAX:EDX`；③ 记下区大小 `CPUID.(0Dh,0).EBX`。
+    //
+    // 失败**不阻止启动**：没有 XSAVE 的机器照样跑（用户任务拿不到 FPU 状态，
+    // `fpu::available()` 为假，换人点跳过）。但**要明确报出来** —— "静默没有 FPU"
+    // 会让"用户程序用 SSE 时错数"变成一条查不出的悬案。
+    match crate::arch::x86_64::fpu::init() {
+        Ok(()) => crate::log_info!(
+            "fpu: 可用 区字节={} XCR0合法={:#x}",
+            crate::arch::x86_64::fpu::size_bytes(),
+            crate::arch::x86_64::fpu::xcr0_valid()
+        ),
+        Err(e) => crate::log_info!("fpu: 不可用 {:?}（用户任务不会有 FPU 状态）", e),
+    }
     tsc::stage("bootinfo+cpu");
 
     // ---- Stage2：自己的 GDT/TSS/IDT。协议保证交接时 IDT 状态未定义、FS/GS base = 0，

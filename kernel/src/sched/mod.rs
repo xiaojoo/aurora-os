@@ -112,6 +112,13 @@ pub struct Task {
     pub state: TaskState,
     /// 是不是用户态任务（决定换入时要不要装 rsp0，也决定故障该杀还是该停机）。
     pub user: bool,
+    /// **ADR-346**：这个用户任务的 XSAVE 区（物理地址 + 页数）。
+    ///
+    /// `pa == 0` 表示没有（内核任务一律为 0）。**缓冲不嵌在这里**（ADR-346 约束 4）：
+    /// `Task` 常驻 256 份，每份多几千字节会把常驻体积推高一个量级。
+    pub xsave_pa: u64,
+    /// XSAVE 区占几页（归还时用）。
+    pub xsave_pages: u16,
     /// **设计上就不退出的常驻工人**：每 CPU 的启动/空闲上下文（slot 0）、BSP 的兜底 idle、
     /// AP 队列里的工人。收尾判据只豁免这一份名单里的内核任务，其余还 `Runnable` 的
     /// 内核工人一律点名（关掉 ADR-050 未决 1 的另一半、ADR-061 未决 3）。
@@ -815,6 +822,23 @@ pub fn reap(cpu: usize) -> usize {
             #[cfg(feature = "handles")]
             crate::handle::revoke_task(gi, _id);
             // ADR-362 §6 未决 2：清显示所有权（与上面 `revoke_task` 同一时刻、同一理由）。
+            // **ADR-346 WP-1a**：归还这个任务的 XSAVE 区。
+            //
+            // 位置与 `revoke_task`/`force_release_for` 同一时刻：任务确实没了。
+            // 不归还的话每次用户任务进出都漏几页 —— 那是**慢泄漏**，
+            // 单跑看不出来，长链才炸。
+            {
+                let (pa, pages) = {
+                    let s = rq(cpu);
+                    (s.tasks[slot].xsave_pa, s.tasks[slot].xsave_pages)
+                };
+                if pa != 0 {
+                    crate::arch::x86_64::fpu::free_area(crate::arch::x86_64::fpu::XsaveArea {
+                        pa,
+                        pages: pages as usize,
+                    });
+                }
+            }
             #[cfg(feature = "framebuffer")]
             crate::display::submit::force_release_for(gi, _id);
             release_owned(cpu, slot);
@@ -843,6 +867,8 @@ const EMPTY_TASK: Task = Task {
     guarded: false,
     state: TaskState::Free,
     user: false,
+    xsave_pa: 0,
+    xsave_pages: 0,
     resident: false,
     never_ran: false,
     proc_id: crate::proc::NO_PROC,
@@ -1529,6 +1555,8 @@ pub fn init_boot_task() {
         guarded: false,
         state: TaskState::Running,
         user: false,
+        xsave_pa: 0,
+        xsave_pages: 0,
         resident: true, // 每 CPU 的启动/空闲上下文：设计上不退出（名单见 Task::resident）
         never_ran: false, // 启动上下文已经在跑，不是首次
         proc_id: crate::proc::NO_PROC,
@@ -1565,6 +1593,8 @@ pub fn init_idle_task(stack_lo: u64, stack_hi: u64, guarded: bool) {
         guarded,
         state: TaskState::Running,
         user: false,
+        xsave_pa: 0,
+        xsave_pages: 0,
         resident: true, // 每 CPU 的启动/空闲上下文：设计上不退出（名单见 Task::resident）
         never_ran: false, // 启动上下文已经在跑，不是首次
         proc_id: crate::proc::NO_PROC,
@@ -1822,6 +1852,8 @@ pub fn init_idle() -> bool {
         guarded: false, // .bss 数组，与启动栈同理：上一格属于同一个静态量
         state: TaskState::Runnable,
         user: false,
+        xsave_pa: 0,
+        xsave_pages: 0,
         resident: true, // 兜底 idle 永不退出（ADR-051）：它是"没人可换"时的最后一格
         never_ran: true, // §481：首次运行必须开窗（合成帧 rflags=0x2）
         proc_id: crate::proc::NO_PROC,
@@ -1958,6 +1990,8 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
         guarded: true,
         state: TaskState::Runnable,
         user: false,
+        xsave_pa: 0,
+        xsave_pages: 0,
         resident,
         // §481：**首次运行必须开窗**。合成帧 `rflags=0x2`（IF=0），而首次运行没有
         // 「中断帧把 IF 装回来」那一步 ⇒ 自旋等门的任务（`q2_worker`）会带 IF=0 自旋，
@@ -2040,6 +2074,19 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
     } else {
         TaskState::Runnable
     };
+    // **ADR-346 WP-1a**：给这个用户任务分配 XSAVE 区。
+    //
+    // 约束 4：**分配失败必须拒绝该任务创建**，不得静默降级成
+    // 「这个任务没有 FPU 状态」（那会让它在用 SSE 时静默错数）。
+    // 所以这里返回 `OutOfMemory` 而不是继续。
+    let (xsave_pa, xsave_pages) = if crate::arch::x86_64::fpu::available() {
+        match crate::arch::x86_64::fpu::alloc_area() {
+            Ok(a) => (a.pa, a.pages as u16),
+            Err(_) => return Err(mm::MmError::OutOfMemory),
+        }
+    } else {
+        (0, 0)
+    };
     s.entries[slot] = None; // 用户任务没有内核入口函数
     s.tasks[slot] = Task {
         id,
@@ -2052,6 +2099,8 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
         guarded: true,
         state,
         user: true,
+        xsave_pa,
+        xsave_pages,
         resident: false, // 用户任务永远不进常驻名单：收尾判据对它本来就点名（ADR-050）
         never_ran: false, // 用户任务走 `user` 那条分支强制开窗，不靠这个标记
         proc_id: crate::proc::NO_PROC,
@@ -3023,6 +3072,48 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
     // 那是唯一可靠的不变量（代价是每次换人多一条特权读，它在 P1 区间里，如实计入）。
     // 位置三条约束：①放掉 RUNQ 之后；②在 P1 的 `t0..d` 区间之内（§7.2：CR3 写是被测成本）；
     // ③在 `context_load` 之前，此后到换人只碰内核半区（所有 AS 共享，ADR-070 A1）⇒ 不会踩空。
+    // **ADR-346 WP-1a**：FPU/SSE/AVX 上下文的立即保存（eager）。
+    //
+    // 为什么在**这里**（放掉 RUNQ 之后、`aspace_switch` 之前）：
+    //   ① `XSAVE`/`XRSTOR` 会写内存，不能在持 RUNQ 的时候做；
+    //   ② 它在 `aspace_switch` 之前 —— XSAVE 区经 HHDM 访问，与 CR3 无关；
+    //   ③ 只对**用户任务**做：内核任务不碰 FPU（`user == false` 时 `xsave_pa == 0`）。
+    //
+    // **ADR-346 约束 3（两条入口）在本仓库是同一条**：
+    //
+    // `syscall_entry`（`trap.rs:1720`）最后也 `call aurora_trap_entry`，
+    // 而 `aurora_trap_entry` 出口必经 `preempt_point`；`int 0xF0` 的 `yield_now` 同理。
+    // 所以**这里就是唯一的换人点** —— 不存在「另一条路径漏掉」的可能。
+    //
+    // 如实记：ADR-346 写这条约束时假设有两条独立的换人入口。**本仓库不是那个形状**，
+    // 两档入口在 Rust 侧合并成同一个函数。这条约束在这里自动满足，
+    // 但「满足」是因为「只有一条路」。
+    //
+    // 仍然只对**用户任务**做：内核任务不碰 FPU（`user == false` 时 `xsave_pa == 0`）。
+    if crate::arch::x86_64::fpu::available() {
+        // 换出前：若 prev 是用户任务且有区 ⇒ 保存。
+        let (prev_pa, prev_pages, prev_user) = {
+            let s = rq(cpu);
+            (s.tasks[mslot].xsave_pa, s.tasks[mslot].xsave_pages, s.tasks[mslot].user)
+        };
+        if prev_user && prev_pa != 0 {
+            crate::arch::x86_64::fpu::save(crate::arch::x86_64::fpu::XsaveArea {
+                pa: prev_pa,
+                pages: prev_pages as usize,
+            });
+        }
+        // 换入前：若 next 是用户任务且有区 ⇒ 恢复。
+        let (next_pa, next_pages, next_user) = {
+            let s = rq(cpu);
+            (s.tasks[nslot].xsave_pa, s.tasks[nslot].xsave_pages, s.tasks[nslot].user)
+        };
+        if next_user && next_pa != 0 {
+            crate::arch::x86_64::fpu::restore(crate::arch::x86_64::fpu::XsaveArea {
+                pa: next_pa,
+                pages: next_pages as usize,
+            });
+        }
+    }
     let target = if next_as == 0 { mm::our_cr3() } else { next_as };
     // SAFETY: target 来自登记时核对过的 AS 表项或内核根；内核半区等价由 aspace_new 保证；
     // 槽号与根表来自同一格的同一次读，所以位图写的是"这个表所属的 AS"

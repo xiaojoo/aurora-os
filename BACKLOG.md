@@ -28990,3 +28990,75 @@ UART RX 对账: S-C 回填没发生：'echo SCB' 只出现 1 次（应该 >= 2�
 - `check` **32 → 33**（新门禁），`BASELINE.md` 与 `baseline-snapshot.json` 同步。
 - **未决**：函数边界靠 `objdump` 的 `<symbol>:` 行切分；LTO 之后符号可能被合并，
   那时「按函数豁免」会退化成「按合并后的函数豁免」——**这一点没验证**。真机 0/51。
+
+## 634. FPU 上下文管理落地（WP-1a）—— ADR-346 漏掉的两个 CR4 位（ADR-373，2026-12-06）
+
+### 634a 做成了什么
+
+- 新模块 `arch/x86_64/fpu.rs`：`init` / `alloc_area` / `free_area` / `save` / `restore`；
+- 每个用户任务一个 XSAVE 区（`Task` 里只存 `xsave_pa` + `xsave_pages`，**不嵌缓冲**）；
+- 换人点 `preempt_point` 里 XSAVE/XRSTOR；任务回收时归还；
+- 五条判据（F1–F5）全绿，负样本精确红。
+
+### 634b **ADR-346 漏掉了 `CR4.OSFXSR`**（本文最重要）
+
+ADR-346 约束 1 只说「`CR4.OSXSAVE` 与 `XCR0` 必须来自 CPUID」。我照做了 ——
+设 `OSXSAVE`、写 `XCR0 = 0x21f`、清 `CR0.EM/TS`。**然后 `movq xmm0, r64` 仍然 EXCEPTION(39)。**
+
+排查（每步实测）：
+| 步 | 做法 | 结果 |
+|---|---|---|
+| 1 | 清 `CR0.EM`/`CR0.TS` | 仍崩 |
+| 2 | 加 `CLTS` | 仍崩 |
+| 3 | 读回 `XCR0` | `0x21f`，`XSETBV` 生效了 |
+| 4 | 加 `CR4.OSFXSR`(bit9) + `OSXMMEXCPT`(bit10) | **好了** |
+
+**根因**：`XSAVE` 只查 `CR4.OSXSAVE`，而 **SSE 指令还查 `CR4.OSFXSR`**。两个独立条件，ADR 只写了前一个。
+**教训**：「OS 支持 XSAVE」和「OS 支持 SSE」是**两条独立的声明**。
+
+### 634c 五条判据（`run-22108`）
+
+```
+fpu: F1 init=true 可用=true 区字节=576
+     F2 XCR0合法=0x21f 当前=0x21f
+     F3 页对齐=true 页数=1
+     F4 存恢=true(0x1111222233334444)
+     F5 隔离=true(0x5555666677778888) ⇒ true
+ktests: total=100 passed=100 failed=0   判定=PASS
+```
+
+- **576 不是硬编码的 2688**（CPUID 报的）；`0x21f == 0x21f` 证 `XSETBV` 真生效；
+- **F4/F5 是真存真恢复**：不是「函数返回了」而是「寄存器里是那个值」。
+
+### 634d 负样本（精确变红）
+
+`restore` 改成空操作（ELF `df60c4e7304f`）：
+```
+F4 存恢=false(0x5555666677778888)    <- 期望 0x1111...，拿到 B 的值
+F5 隔离=false(0x5555666677778888) ⇒ false
+ktests: total=100 passed=99 failed=1   判定=FAIL
+```
+**F4 读回了 B 的标记而不是 A 的** —— 正是「不 XRSTOR ⇒ 寄存器停在上次写的值」。F1/F2/F3 仍 true。
+
+### 634e ADR-372 的门禁真的救了这一片
+
+- FPU 判据需要 `movq xmm0` 四条 ⇒ `check-nofloat` 红。
+  **如果 ADR-372 没先装好，这里唯一能过的办法是把 `check-nofloat` 删掉。**
+- 实际做的是在 `nofloat-exempt.toml` 登记（`max_float_insns = 4`），
+  结果 `逐函数 869 个，浮点/向量命中 4，豁免 1 条`、`BAD: NONE`。**上界正好 4，多一条就红**。
+- 同时把 `check_nofloat` 改成**委派**给 `check_nofloat_exempt`（ADR-372 §4 落地）：
+  两条门禁分工而不是重叠。
+
+### 634f 未决
+
+1. **性能没测**：每次用户任务切换多一次 XSAVE/XRSTOR，ADR-346 说要 bench 量化，**本轮没做**。
+2. **惰性保存（WP-1b）没做**：不用向量的任务也付钱。
+3. **真机 0/51**。
+4. ADR-346 说「两条换人入口」，本仓库 `syscall_entry` 最后也 `call aurora_trap_entry`，
+   所以只有一条 —— 约束 3 自动满足，但**满足方式与 ADR 描述不同**（已写进代码注释）。
+
+### 634g 读数
+
+- `check` **33/33**；`ktests 100/100`（新增 F1–F5 一格）。
+- 登记：`capacity-baseline`（`MAX_XSAVE_PAGES=16` + scan_roots）、`module-interfaces`（棘轮 + public_api）、
+  `unsafe-whitelist`（U1=141 U2=198 总 824）、`nofloat-exempt`（1 条豁免）。

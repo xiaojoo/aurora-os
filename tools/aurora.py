@@ -7314,26 +7314,21 @@ def check_ktest_anchors() -> list[str]:
     return bad
 
 def check_nofloat(elf: Path) -> list[str]:
-    """镜像里不允许出现 SSE/x87 指令：本目标默认不发浮点，但这个保证可被单个
-    #[target_feature] 或 C 侧选项悄悄拆掉，而 §5.3 的入口桩不保存浮点状态。"""
-    objdump = None
-    for c in (TOOLS / "rustup" / "toolchains").glob("*/lib/rustlib/*/bin/llvm-objdump.exe"):
-        objdump = c
-        break
-    if objdump is None:
-        return ["找不到 llvm-objdump（rustup 组件 llvm-tools 未装？）"]
-    r = subprocess.run([str(objdump), "-d", str(elf)], capture_output=True, text=True, env=env())
-    out = r.stdout
-    # 先自证量具能看见东西：反汇编行数为 0 时，"没找到浮点指令"是假的通过
-    body = [ln for ln in out.splitlines() if ln.strip() and not ln.lstrip().startswith(("-", ".", "H:", "In"))]
-    if len(body) < 50:
-        return [f"反汇编只有 {len(body)} 行，尺子看不见代码 -> 判失败（objdump rc={r.returncode}）"]
-    pats = ("xmm", "ymm", "fld", "fst", "fist", "fild", "paddd", "cvtsi", "movaps", "movups")
-    hits = [ln.strip() for ln in body if any(p in ln.lower() for p in pats)]
-    if hits:
-        return [f"镜像里出现 {len(hits)} 条浮点/向量指令"] + hits[:10]
-    print(f"       （反汇编 {len(body)} 行，浮点/向量命中 0）")
-    return []
+    """整镜像级的浮点/向量指令闸（豁免由 `check_nofloat_exempt` 裁决）。
+
+    ## ADR-372 之后的形状
+
+    原来这条只看「镜像里有没有浮点指令」，一条就红。ADR-372 加了按函数豁免表之后，
+    两条门禁必须**分工**而不是**重叠**：
+
+    - `check_nofloat`：判「有没有**未豁免**的浮点指令」。它自己不做函数切分，
+      而是**问 `check_nofloat_exempt`** —— 后者是唯一的裁决者。
+    - `check_nofloat_exempt`：逐函数统计 + 豁免表 + 清单过期。
+
+    **为什么不是两条各判一遍**：那样豁免表放行了、旧门禁还红，
+    唯一能过的办法是删旧门禁 —— 那正好是 ADR-372 想避免的事。
+    """
+    return check_nofloat_exempt(elf)
 
 
 NOFLOAT_EXEMPT = ROOT / "docs" / "security" / "nofloat-exempt.toml"

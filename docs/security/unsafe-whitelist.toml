@@ -80,6 +80,19 @@ U4 = 0
 U5 = 0
 U6 = 0
 
+[modules."arch/x86_64/fpu"]
+# ADR-346 WP-1a：XSAVE/XRSTOR/CR0/CR4/XSETBV/XGETBV/CLTS。
+# U1 六处：CR0 读写各一、CR4 读写各一、XSETBV、XGETBV、CLTS（含在 U1 里）。
+# U2 两处：XSAVE 写区、XRSTOR 读区 —— 都是"刚分配的连续物理页经 HHDM"，
+#   页对齐由 alloc_area 保证，大小 == size_bytes()（CPUID 报的）。
+U1 = 6
+U2 = 2
+
+[modules."ktests/boot/fpu"]
+# 判据里用 movq 读写 xmm0（F4/F5 的存恢与隔离）。
+# U1 四处：写标记、改标记、读回 A、读回 B。
+U1 = 4
+
 [modules."display/ramfb"]
 # ADR-364：`register` 把刚分配的连续物理页清零（经 HHDM）。
 # 指针来源：`phys_alloc_contig` 刚返回、本函数独占的区间，页对齐由分配器保证。
@@ -258,14 +271,14 @@ U2 = 10
 # 2026-12-01 ADR-308：+ktests/boot/acpi U6 1（t_acpi_fadt_offsets 按字面常量 109/112
 # 对真表再读一遍：一次有界的 volatile 现场读取，读回的值只进判据、不解引用）。
 # 对账：782+1=783、U6 43+1=44。
-total = 812
+total = 824
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
 # 2026-12-01 ADR-310：+ktests/boot/acpi U6 1（t_acpi_mcfg_segments 对真 MCFG 按字面常量 54/55 再读一遍）。
 # 对账：783+1=784、U6 44+1=45。
-U1 = 131
-U2 = 196
+U1 = 141
+U2 = 198
 U3 = 13
 U4 = 239
 U5 = 187

@@ -7,6 +7,12 @@
 pub mod apic;
 pub mod cpu;
 pub mod cpuid;
+/// ADR-346 的 WP-1a：FPU/SSE/AVX 上下文的立即保存（XSAVE/XRSTOR）。
+///
+/// 它在这里而不是在 `sched` 里：`XSAVE`/`XRSTOR`/`XSETBV` 是**机器指令**，
+/// 与 `CR4.OSXSAVE`、`XCR0` 一起只描述这台机器的寄存器；
+/// 换人点在哪、什么时候调是 `sched` 的事。这条边界与 `apic`/`cpu` 同一形状。
+pub mod fpu;
 #[cfg(feature = "pvclock-probe")]
 pub mod pvclock;
 pub mod smp;
