@@ -299,6 +299,174 @@ impl Default for EscParser {
     }
 }
 
+// ---------------------------------------------------------------- S-D 别名（ADR-390）
+
+/// 最多几个别名。
+///
+/// 会话内别名不会多；16 × (32 + 96) ≈ 2 KiB，用户态栈可接受。
+pub const ALIAS_CAP: usize = 16;
+
+/// 别名名字最长几个字节。
+///
+/// **超过的拒绝而不是截断**：两个不同的长名字截断后可能相同，那时 `unalias` 会删错。
+pub const ALIAS_NAME: usize = 32;
+
+/// 别名展开文本最长几个字节。
+pub const ALIAS_VALUE: usize = 96;
+
+/// 别名操作的失败原因。每种各一个名字 —— 「加不上」必须能归因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasError {
+    /// 名字为空或超长。
+    BadName,
+    /// 展开文本为空或超长。
+    BadValue,
+    /// **表满**（不静默丢弃）。
+    Full,
+    /// `unalias` 时找不到。
+    NotFound,
+    /// 输出缓冲不够。
+    NoSpace,
+}
+
+/// 一条别名：定长名字 + 定长展开文本。
+#[derive(Clone, Copy)]
+struct Alias {
+    name: [u8; ALIAS_NAME],
+    name_len: u8,
+    value: [u8; ALIAS_VALUE],
+    value_len: u8,
+}
+
+impl Alias {
+    const EMPTY: Self = Self {
+        name: [0u8; ALIAS_NAME],
+        name_len: 0,
+        value: [0u8; ALIAS_VALUE],
+        value_len: 0,
+    };
+
+    fn name(&self) -> &[u8] {
+        &self.name[..usize::from(self.name_len)]
+    }
+
+    fn value(&self) -> &[u8] {
+        &self.value[..usize::from(self.value_len)]
+    }
+}
+
+/// 别名表。
+pub struct Aliases {
+    items: [Alias; ALIAS_CAP],
+    n: usize,
+}
+
+impl Aliases {
+    pub const fn new() -> Self {
+        Self { items: [Alias::EMPTY; ALIAS_CAP], n: 0 }
+    }
+
+    /// 当前有几个别名（判据用）。
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// 定义一个别名。**同名覆盖**（不是存两条 —— 判据 L7）。
+    pub fn define(&mut self, name: &[u8], value: &[u8]) -> Result<(), AliasError> {
+        if name.is_empty() || name.len() > ALIAS_NAME {
+            return Err(AliasError::BadName);
+        }
+        if value.is_empty() || value.len() > ALIAS_VALUE {
+            return Err(AliasError::BadValue);
+        }
+        let mut a = Alias::EMPTY;
+        a.name[..name.len()].copy_from_slice(name);
+        a.name_len = name.len() as u8;
+        a.value[..value.len()].copy_from_slice(value);
+        a.value_len = value.len() as u8;
+        // 同名覆盖。
+        if let Some(slot) = self.find(name) {
+            self.items[slot] = a;
+            return Ok(());
+        }
+        if self.n == ALIAS_CAP {
+            // **表满必须拒绝**，不静默丢（判据 L8）。
+            return Err(AliasError::Full);
+        }
+        self.items[self.n] = a;
+        self.n += 1;
+        Ok(())
+    }
+
+    fn find(&self, name: &[u8]) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.n {
+            if self.items[i].name() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// 删除一个别名。
+    pub fn remove(&mut self, name: &[u8]) -> Result<(), AliasError> {
+        let slot = self.find(name).ok_or(AliasError::NotFound)?;
+        self.items[slot] = self.items[self.n - 1];
+        self.n -= 1;
+        Ok(())
+    }
+
+    /// **展开一行**（判据 L1/L2/L3/L5 的核心）。
+    ///
+    /// ## 只展开**行首**
+    ///
+    /// POSIX 的别名只在**命令位置**展开。全文替换会让 `echo ll` 输出 `ls -l` ——
+    /// 那是一个可观察的 bug（判据 L2 咬的就是它）。
+    pub fn expand(&self, line: &[u8], out: &mut [u8]) -> Result<usize, AliasError> {
+        let head_end = line.iter().position(|&b| b == b' ').unwrap_or(line.len());
+        let head = &line[..head_end];
+        let rest = &line[head_end..];
+        let value = match self.find(head) {
+            Some(i) => self.items[i].value(),
+            None => {
+                if out.len() < line.len() {
+                    return Err(AliasError::NoSpace);
+                }
+                out[..line.len()].copy_from_slice(line);
+                return Ok(line.len());
+            }
+        };
+        let need = value.len() + rest.len();
+        if out.len() < need {
+            return Err(AliasError::NoSpace);
+        }
+        out[..value.len()].copy_from_slice(value);
+        out[value.len()..need].copy_from_slice(rest);
+        Ok(need)
+    }
+
+    /// 把第 `i` 条写成 `name=value`（供 `alias` 无参列表用）。
+    pub fn entry(&self, i: usize, out: &mut [u8]) -> Result<usize, AliasError> {
+        if i >= self.n {
+            return Err(AliasError::NotFound);
+        }
+        let a = &self.items[i];
+        let need = a.name().len() + 1 + a.value().len();
+        if out.len() < need {
+            return Err(AliasError::NoSpace);
+        }
+        out[..a.name().len()].copy_from_slice(a.name());
+        out[a.name().len()] = b'=';
+        out[a.name().len() + 1..need].copy_from_slice(a.value());
+        Ok(need)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,4 +690,110 @@ mod tests {
         assert_eq!(p.feed(b'z'), EscEvent::Discard);
         assert_eq!(p.state(), EscState::Idle);
     }
+
+    // ---------------------------------------------------------------- S-D 别名（ADR-390）
+
+    /// L1：定义后行首展开。
+    #[test]
+    fn l1_head_expands() {
+        let mut a = Aliases::new();
+        a.define(b"ll", b"ls -l").expect("define");
+        let mut out = [0u8; 128];
+        let n = a.expand(b"ll", &mut out).expect("expand");
+        assert_eq!(&out[..n], b"ls -l");
+    }
+
+    /// **L2：只展开行首** —— `echo ll` 不许展开（最容易错的一条）。
+    #[test]
+    fn l2_only_head_expands() {
+        let mut a = Aliases::new();
+        a.define(b"ll", b"ls -l").expect("define");
+        let mut out = [0u8; 128];
+        let n = a.expand(b"echo ll", &mut out).expect("expand");
+        assert_eq!(&out[..n], b"echo ll", "行中间的 ll 不许展开");
+    }
+
+    /// L3：带参数。
+    #[test]
+    fn l3_with_args() {
+        let mut a = Aliases::new();
+        a.define(b"ll", b"ls -l").expect("define");
+        let mut out = [0u8; 128];
+        let n = a.expand(b"ll /tmp", &mut out).expect("expand");
+        assert_eq!(&out[..n], b"ls -l /tmp");
+    }
+
+    /// L4：unalias 后不再展开。
+    #[test]
+    fn l4_remove_stops_expansion() {
+        let mut a = Aliases::new();
+        a.define(b"ll", b"ls -l").expect("define");
+        a.remove(b"ll").expect("remove");
+        let mut out = [0u8; 128];
+        let n = a.expand(b"ll", &mut out).expect("expand");
+        assert_eq!(&out[..n], b"ll", "删了之后必须原样");
+    }
+
+    /// L5：未定义的别名原样返回。
+    #[test]
+    fn l5_unknown_passthrough() {
+        let a = Aliases::new();
+        let mut out = [0u8; 128];
+        let n = a.expand(b"ls -l", &mut out).expect("expand");
+        assert_eq!(&out[..n], b"ls -l");
+    }
+
+    /// L6：名字/文本超长拒绝（不截断）。
+    #[test]
+    fn l6_long_rejected() {
+        let mut a = Aliases::new();
+        let long_name = [b'x'; ALIAS_NAME + 1];
+        assert_eq!(a.define(&long_name, b"x"), Err(AliasError::BadName));
+        // 边界：正好 ALIAS_NAME 字节可以
+        let exact_name = [b'y'; ALIAS_NAME];
+        assert_eq!(a.define(&exact_name, b"x"), Ok(()));
+        // 展开文本超长拒绝
+        let long_val = [b'z'; ALIAS_VALUE + 1];
+        assert_eq!(a.define(b"yy", &long_val), Err(AliasError::BadValue));
+    }
+
+    /// L7：同名覆盖（不是存两条）。
+    #[test]
+    fn l7_same_name_overwrites() {
+        let mut a = Aliases::new();
+        a.define(b"ll", b"ls -l").expect("1");
+        a.define(b"ll", b"ls -la").expect("2");
+        assert_eq!(a.len(), 1, "同名必须覆盖，不是两条");
+        let mut out = [0u8; 128];
+        let n = a.expand(b"ll", &mut out).expect("expand");
+        assert_eq!(&out[..n], b"ls -la", "取最后一次定义");
+    }
+
+    /// L8：容量满拒绝（不静默丢弃）；但覆盖已有名字不受影响。
+    #[test]
+    fn l8_full_rejected() {
+        let mut a = Aliases::new();
+        let mut i = 0usize;
+        while i < ALIAS_CAP {
+            // 造 ALIAS_CAP 个两字节名字：a0, a1, ...
+            let name = [b'a' + (i as u8 % 26), b'0' + (i as u8 / 26)];
+            a.define(&name, b"x").expect("define");
+            i += 1;
+        }
+        assert_eq!(a.len(), ALIAS_CAP);
+        assert_eq!(a.define(b"zzz", b"y"), Err(AliasError::Full), "满表必须拒绝");
+        // 覆盖不占新槽，所以不该被表满挡住
+        assert_eq!(a.define(b"a0", b"new"), Ok(()), "覆盖不该被表满挡住");
+    }
+
+    /// 额外：`entry` 列出 `name=value`。
+    #[test]
+    fn extra_entry_format() {
+        let mut a = Aliases::new();
+        a.define(b"ll", b"ls -l").expect("define");
+        let mut out = [0u8; 128];
+        let n = a.entry(0, &mut out).expect("entry");
+        assert_eq!(&out[..n], b"ll=ls -l");
+    }
+
 }
