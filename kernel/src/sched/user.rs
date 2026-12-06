@@ -1305,6 +1305,7 @@ fn surface_map_blocks(
         }
         seg_i += 1;
     }
+    crate::log_info!("surface_map: 段数={} 块数={}", info.segs_len, out.len());
     Ok(())
 }
 

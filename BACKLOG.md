@@ -28289,3 +28289,27 @@ fb_verdict = fbv if fbv != "PASS" else ("PASS" if not fb_bad else "CONTENT-MISMA
 - **读数**：`check` **32/32**；`--features framebuffer` `ktests 151/151`、`判定=PASS`【`run-21989`】。
 - **未验证（重要）**：14 号的 Surface 臂**完全未验证**——编译通过、逻辑看着对，但**没有任何一次
   实测证明它能工作**。不许写成"已交付"。真机 0/51。
+
+## 619. 表面映射判据**通过**（ADR-359 从"未通过"改"已通过"）（2026-12-06）【QEMU run-21994】
+
+- **前一轮（§618）判据两次失败，本轮回过头把它跑通了。** 原来的"处置"是注释掉 ktest，
+  本轮重新注册并定位到真因。
+- **两次失败的真因都不是 `surface_map_blocks`**：
+  - `run-21987` 的 #PF：**读映射的用户 VA** 会崩（内核 AS 里访问用户半区，SMAP/SMEP 与 U/S 位），
+    已改成经 HHDM 读写表面页；
+  - `run-21988` 的 HANG：**未复现**。最可能是我当时改 `MmError` 变体留下的中间态编译产物。
+    **不能声称"已修复"**，只能说"不再复现"——没有证据说明它为什么挂，也就不能说明它不会再挂。
+- **定位方法（值得复用）**：三级递进探针，每级只比上一级多一件事：
+  ① 只 `alloc_user_va_range` + `aspace_map_self` + drop ⇒ PASS（`va=0x100104000 映射=true`）；
+  ② 加 `Vec<AspaceMapping>` ⇒ PASS（`块数=1`，同时看到 `heap oversize: got=true oom 0->1`）；
+  ③ 再加 `surface::create` + `destroy` ⇒ PASS（`映射=true 表面=true`）。
+  三级都过才把嫌疑落到循环体，然后加段级日志一次打穿。
+- **最终读数**（`run-21994`，清日志后复跑）：
+  `surface_map: 段数=1 块数=1` / `surface-map: 映射=true 读回=true 块数=true(1/1) 页合计=4 ⇒ true` /
+  `ktests: total=153 passed=153 failed=0` / `判定=PASS`。
+- **判据覆盖**：表面能被 14 号铺进 AS（1 段 4 页）、表面页可读写、块数与页数对得上。
+- **判据不覆盖**（如实留未决）：多段表面（16 段/1000 页 = 63 块，装不下 `MAX_OWNED=24`）、
+  用户态真的能访问那段 VA（要真跑 ring3 程序）。
+- 保留一条 `asmap-probe` 用例（`KT_ASPACE_MAP_PROBE`）——它是**定位工具的固化**，
+  以后这块再出问题，先跑它；它能分开"映射坏了"与"表面/循环坏了"。
+- 读数：`check` **32/32**。真机 0/51。

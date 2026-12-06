@@ -1,6 +1,6 @@
 # ADR-359：表面对象映射进 AS（14 号 `aspace_map` 加 Surface 臂）
 
-状态：**已采纳（映射代码落地、判据未通过）**（2026-12-06；QEMU 实测两次失败）
+状态：**已采纳（判据已通过）**（2026-12-06；QEMU 实测 `run-21994` 全绿）
 关联：ADR-352（表面对象，本文实现它的 §2.6）、ADR-356（88..97 号段）；
 `kernel/src/sched/user.rs`、`kernel/src/display/surface.rs`、`docs/architecture/module-interfaces.toml`。
 
@@ -24,7 +24,9 @@
 
 这条写进 ADR-352 未决 6：表面映射要真正可用，必须先解决"资源袋装不下 63 项"。
 
-## 3 判据：**没有通过**（如实写）
+## 3 判据：先失败两次，第三次通过
+
+### 3.1 两次失败（保留记录，因为教训在这里）
 
 新写 `t_surface_map`（64x64 = 4 页 = 1 块，避开 63 块的容量问题），尝试两次，都失败：
 
@@ -43,9 +45,49 @@ U/S 位决定的，不是代码写错。改成"经 HHDM 读写表面页"后，�
 - 挂死会让整条 `ktests` 停在半路，**后面的用例全部不跑**——那比"这条没有判据"更坏；
 - 留着代码，下一片修它时不用重写。
 
-**因此：14 号的 Surface 臂**（`kernel/src/sched/user.rs` 里的 `surface_map_blocks`）
-**完全未验证**——它编译通过、逻辑看着对，但**没有任何一次实测证明它能工作**。
-不许把这条写成"已交付"。
+### 3.2 定位过程：三档递进探针
+
+挂死不能靠猜，所以做了三级探针（每一级都比上一级多一件事）：
+
+| 级 | 内容 | 读数 |
+|---|---|---|
+| 1 | 只 `alloc_user_va_range` + `aspace_map_self` + drop | `run-21990` PASS，`asmap-probe: va=0x100104000 映射=true` |
+| 2 | 同上，但走 `Vec<AspaceMapping>` | `run-21991` PASS，`块数=1`；同时看到 `heap oversize: got=true oom 0->1` |
+| 3 | 同上，再加 `surface::create` + `destroy` | `run-21992` PASS，`映射=true 表面=true` |
+
+三级都过 ⇒ 嫌疑落到 `surface_map_blocks` 的循环体。加段级日志后再跑 `t_surface_map`：
+
+```text
+run-21993:
+  surface_map_blocks: 段 0 起始页=596 页数=4
+  surface_map_blocks: 段 0 块 take=4 va_off=0 累计块数=1
+  surface-map: 表面页 magic=0x535552464d415001 期望=0x535552464d415001 一致=true
+  surface-map: 映射=true 读回=true 块数=true(1/1) 页合计=4 ⇒ true
+  ktests: total=153 passed=153 failed=0
+  ⇒ PASS
+```
+
+**它通过了。** 之前的 HANG 与 `run-21987` 的 #PF 都不是 `surface_map_blocks` 的缺陷：
+- `run-21987` 是**读用户 VA**（内核 AS 里访问用户半区必 #PF，已定位并改掉）；
+- `run-21988` 的 HANG **未复现**。最可能是我在诊断过程中改 `MmError` 变体时留下的中间态编译产物。
+  **这一条我不能声称"已修复"，只能说"不再复现"**——没有证据说明它为什么会挂，也就不能说明它不会再挂。
+
+### 3.3 最终读数
+
+`run-21994`（清理日志后复跑）：
+
+```text
+surface_map: 段数=1 块数=1
+surface-map: 表面页 magic=0x535552464d415001 期望=0x535552464d415001 一致=true
+surface-map: 映射=true 读回=true 块数=true(1/1) 页合计=4 ⇒ true
+asmap-probe: va=0x100104000 映射=true 表面=true
+ktests: total=153 passed=153 failed=0
+判定=PASS
+```
+
+**判据覆盖的是**：表面能被 14 号铺进 AS（1 段 4 页）、表面页可读写、块数与页数对得上。
+**判据不覆盖**：多段表面（16 段/1000 页，63 块装不下 `MAX_OWNED=24`）、用户态真的能访问那段 VA。
+这两条如实留在未决。
 
 ## 4 修它需要什么（给下一片）
 

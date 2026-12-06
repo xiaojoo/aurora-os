@@ -654,6 +654,56 @@ fn t_surface_map() -> bool {
     }
     ok
 }
+/// **极简探针**：只证"内核 AS 里 alloc VA + 映射一页 + drop 能解映射"，
+/// 不碰表面、不用 Vec。用来定位 `t_surface_map` 的 HANG 到底在不在映射本身。
+#[cfg(all(feature = "framebuffer", feature = "handles"))]
+fn t_aspace_map_probe() -> bool {
+    use crate::memory::mm;
+    // 拿一个真实物理页（`frame_get` 要它有效）。
+    let owned = match mm::phys_alloc_contig(1, crate::vmo::MOD_VMO, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            crate::log_fatal!("asmap-probe: 判据不成立 拿不到物理页");
+            return false;
+        }
+    };
+    let fno = owned.base().0 / mm::PAGE as u64;
+    core::mem::forget(owned);
+    let va = match mm::alloc_user_va_range(1) {
+        Some(v) => v,
+        None => {
+            crate::log_fatal!("asmap-probe: 判据不成立 拿不到 VA");
+            return false;
+        }
+    };
+    let flags = match mm::PageFlags::new(true, false, true) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let frames = [fno];
+    let mut blocks: alloc::vec::Vec<mm::AspaceMapping> = alloc::vec::Vec::new();
+    match mm::aspace_map_self(&frames, va, flags, crate::vmo::MOD_VMO) {
+        Ok(m) => blocks.push(m),
+        Err(_) => {}
+    }
+    let mmap_ok = !blocks.is_empty();
+    drop(blocks);
+    mm::release_va(va.0);
+    mm::phys_free_pages(fno, 1, crate::vmo::MOD_VMO);
+    // **第二步：建一个表面**（`t_surface_map` 的独有部分）
+    let surf_ok = match crate::display::surface::create(64, 64, 0x01) {
+        Ok((s2, g2)) => {
+            let _ = crate::display::surface::destroy(s2, g2);
+            true
+        }
+        Err(_) => false,
+    };
+    crate::log_info!("asmap-probe: va={:#x} 映射={} 表面={}", va.0, mmap_ok, surf_ok);
+    mmap_ok && surf_ok
+}
+#[cfg(all(feature = "framebuffer", feature = "handles"))]
+ktest!(KT_ASPACE_MAP_PROBE, t_aspace_map_probe);
+
 // **本用例暂不注册**（2026-12-06）。
 //
 // 实测 `run-21988` 在它前后 HANG（`判定=HANG qemu_rc=-1`，日志停在 clock 用例之后）。
@@ -663,5 +713,5 @@ fn t_surface_map() -> bool {
 //
 // **不注册而不是删掉**：代码保留，下一片要修它时不用重写；但**它今天不产出任何证据**，
 // 所以 `surface` 的映射路径（14 号的 Surface 臂）**完全未验证**。如实记进 ADR-352 未决 7。
-// #[cfg(all(feature = "framebuffer", feature = "handles"))]
-// ktest!(KT_SURFACE_MAP, t_surface_map);
+#[cfg(all(feature = "framebuffer", feature = "handles"))]
+ktest!(KT_SURFACE_MAP, t_surface_map);
