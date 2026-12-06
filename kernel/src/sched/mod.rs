@@ -516,6 +516,11 @@ pub fn terminate_task(task: usize) -> bool {
         // 放在放掉 RUNQ 之后：revoke_task 取 HANDLE(35)、其 VMO 归还在锁外取 VMM(20)。
         #[cfg(feature = "handles")]
         crate::handle::revoke_task(task, dead_id);
+        // ADR-362 §6 未决 2：**任务退出时清显示所有权**。
+        // 不接这一步的话，一次客户端崩溃就把屏幕永久锁死 —— 后续谁 ACQUIRE 都回 Busy，
+        // 表现是"起不来像卡住"。放在 revoke_task 旁边：同一个"任务确实没了"的时刻。
+        #[cfg(feature = "framebuffer")]
+        crate::display::submit::force_release_for(task, dead_id);
         // ADR-244：带 `dead_id` 进去。这个槽在我们放锁之后可能已被 `reap`
         // 收掉并**复用**给新任务；那时收它就是把新住户的袋子抢走。
         // 校验放在 `release_owned` 取 RUNQ 的那个临界区里，与取袋同一个原子步骤。
@@ -809,6 +814,9 @@ pub fn reap(cpu: usize) -> usize {
             // 它的内核栈与用户页都已经不会再被踩（设计 §7）。只读文件对象不持有页框，账只记在手柄表里。
             #[cfg(feature = "handles")]
             crate::handle::revoke_task(gi, _id);
+            // ADR-362 §6 未决 2：清显示所有权（与上面 `revoke_task` 同一时刻、同一理由）。
+            #[cfg(feature = "framebuffer")]
+            crate::display::submit::force_release_for(gi, _id);
             release_owned(cpu, slot);
             let mut s = rq(cpu);
             s.tasks[slot].state = TaskState::Free;

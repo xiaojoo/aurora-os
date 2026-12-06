@@ -28472,3 +28472,26 @@ ktests: total=155 passed=155 failed=0   判定=PASS
 - `check` **32/32**。
 - **未决**：**进程退出时清 `DISPLAY_OWNER` 没接**（`force_release_for` 写了但 `reap` 路径没调它）——
   今天没有真实客户端 ACQUIRE 所以没暴露，一旦有，崩溃就把屏幕锁死；`format` 恒为 0x01 写死；真机 0/51。
+
+## 623. 接上 reap 清显示所有权（ADR-362 未决 2 收口，2026-12-06）【QEMU 判据绿】
+
+- **缺口**：ADR-362 写了 `force_release_for` 但 `reap` 路径没调它 ⇒ 一次客户端崩溃就把屏幕永久锁死，
+  后续谁 ACQUIRE 都回 `Busy`，表现是"起不来像卡住"。
+- **接线两处**（都是"任务确实没了"的时刻，与 `revoke_task` 并列）：
+  - `sched/mod.rs:518` 就地回收路径（已经不在 CPU 上）；
+  - `sched/mod.rs:811` `reap` 路径（内核栈与用户页都不会再被踩）。
+- `sched.dependencies` 已含 `display`、`display.allowed_callers` 已含 `sched` ⇒ **无需新增依赖边**。
+- 测试里补了 `force_release_for` 的语义判据：**只清那个人的所有权**（清错人会让无辜的持有者丢屏）。
+
+### 623a 一次测试顺序写错（自己踩的）
+
+- 第一版把 `force_release_for` 放在 `release` **之后** ⇒ 那时所有权已归零 ⇒ `wrong_force` 假 ⇒ `收尾=false`
+  假红（`run-22013`）。
+- 正确顺序：**先** `acquire` 一个新持有者 → 用别人的身份 `force_release_for` 验"清错人不生效" →
+  再 `force_release_for` 真正的持有者 → 最后核所有权归零。
+- 修后 `run-22014`：`disp: ... 收尾=true ⇒ true`、`ktests 155/155`、`判定=PASS`。
+
+### 623b 读数
+
+- `check` **32/32**；`--features framebuffer` `ktests 155/155`、`判定=PASS`【`run-22014`】。
+- 真机 0/51。

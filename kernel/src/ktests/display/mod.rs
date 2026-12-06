@@ -777,9 +777,20 @@ fn t_display_submit() -> bool {
     let decode_ok = dec.w == 10 && dec.h == 20 && dec.x == 30 && dec.y == 40;
 
     // ---- 收尾：确保所有权回到 fbcon（不留半截）
-    submit::force_release_for(0x7001, 1);
-    let clean = !submit::gfx_owns_display();
+    //
+    // 顺带证 ADR-362 §6 未决 2 的那条：`force_release_for` 只清**那个人的**所有权。
+    // 这条是 `reap` 路径依赖的语义 —— 清错人会让无辜的持有者丢屏。
+    //
+    // **必须在 release 之前做**：release 之后所有权已归零，
+    // 再调 force_release_for 看不到持有者，判据会假红（第一次就这么写错了）。
+    let _ = submit::acquire(0x7003, 3);
+    submit::force_release_for(0x9999, 9);
+    let wrong_force = submit::gfx_owns_display();
+    submit::force_release_for(0x7003, 3);
+    let force_ok = !submit::gfx_owns_display();
+    let clean = force_ok && wrong_force;
 
+    // `wrong_force` 为真 = "清错人没生效"（所有权还在），这正是我们要的。
     let ok = not_owned && !frozen_now && acquired && dup_busy && owned
         && wrong_owner && rel && back_to_fbcon && d7 && decode_ok && clean;
     crate::log_info!(
