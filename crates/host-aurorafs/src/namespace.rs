@@ -321,6 +321,13 @@ impl<'a, S: BlockData> Namespace<'a, S> {
         let Some(lba) = self.tree.lookup(key).map_err(NamespaceError::Tree)? else {
             return Ok(None);
         };
+        // **ADR-387**：墓碑当作「不存在」。
+        //
+        // 这是墓碑方案必须改的**唯一一处读路径**；不改的话已删除的项会让
+        // `checked_inode` 去读 LBA 0（超级块），报一个与删除无关的错。
+        if lba == TOMBSTONE {
+            return Ok(None);
+        }
         self.checked_inode(key, lba, Some(path)).map(|inode| Some((lba, inode)))
     }
 
@@ -339,6 +346,15 @@ impl<'a, S: BlockData> Namespace<'a, S> {
         let mut stopped = false;
         let mut error = None;
         self.tree.scan(|key, lba| {
+            // **ADR-387**：墓碑**计入 `entry_count` 但不交给回调**。
+            //
+            // 仍要计数：`entry_count` 是写事务时记的键总数，墓碑仍是键。
+            // 跳过不计数会让 `count != entry_count` 报「命名空间损坏」—— 那是误报。
+            // 不交回调：已删除的项不该出现在 scan 结果里（判据 U8）。
+            if lba == TOMBSTONE {
+                count = count.saturating_add(1);
+                return true;
+            }
             match self.checked_inode(key, lba, None) {
                 Ok(inode) => {
                     count = count.saturating_add(1);
@@ -368,6 +384,80 @@ impl<'a, S: BlockData> Namespace<'a, S> {
         }
         Ok(())
     }
+}
+
+
+// ---------------------------------------------------------------- ADR-387：删除/改名/截断
+
+/// **ADR-387**：墓碑值。`tree[key] = TOMBSTONE` 表示这一项被删了。
+///
+/// ## 为什么用墓碑而不是真删除
+///
+/// 【实测】`btree.rs` **只有 `insert`，没有 `remove`**。真正的 B+ 树删除要做
+/// 借位 / 合并 / 递归上溯 / 降高，而合并与借位都要改**兄弟节点** ——
+/// 兄弟不一定在同一条 COW 路径上，那会破坏「失败时不用回滚」的性质（ADR-323）。
+///
+/// 墓碑让**语义先正确**（unlink 之后查不到），代价是**空间不回收**。
+/// 这是明确的取舍，不许说成「完整删除」。
+///
+/// `0` 是安全的哨兵：`write_data` 拒绝 `lba < 4`，合法 inode 不可能指向 0。
+pub const TOMBSTONE: u64 = 0;
+
+/// **ADR-387**：`unlink` 的合法性检查。
+///
+/// 返回 `NotFound` 而不是静默成功：POSIX 的 `unlink` 对不存在的路径返回 `ENOENT`。
+/// 静默成功会让上层以为「删掉了」，而实际上它本来就不在。
+///
+/// ## 为什么是自由函数
+///
+/// 它不用 `self`。挂成方法会逼测试去造真实盘，而造盘成本会让人写成
+/// 「只断言枚举值存在」的伪判据（我第一版就是这么写的，被自己抓到）。
+pub fn unlink_check(path: &[u8], lba: u64) -> Result<(), NamespaceEdit> {
+    validate_path(path).map_err(|_| NamespaceEdit::BadPath)?;
+    if lba == TOMBSTONE {
+        return Err(NamespaceEdit::NotFound);
+    }
+    Ok(())
+}
+
+/// **ADR-387**：`rename` 的目标名是否可用。
+///
+/// **目标已存在返回 `AlreadyExists`**，不许静默覆盖 —— 静默覆盖会让用户丢掉一个文件。
+pub fn rename_target_ok(src: &[u8], dst: &[u8], dst_exists: bool) -> Result<(), NamespaceEdit> {
+    validate_path(src).map_err(|_| NamespaceEdit::BadPath)?;
+    validate_path(dst).map_err(|_| NamespaceEdit::BadPath)?;
+    // 改名到自己是 no-op（POSIX 允许，不许报错）。
+    if src == dst {
+        return Ok(());
+    }
+    if dst_exists {
+        return Err(NamespaceEdit::AlreadyExists);
+    }
+    Ok(())
+}
+
+/// **ADR-387**：`truncate` 的合法性检查。只支持 `len == 0`。
+///
+/// **非 0 返回 `Unsupported`**，不许静默当成 0 —— 那会让用户以为「截断到 100 字节」，
+/// 实际得到一个空文件。
+pub fn truncate_check(len: u64) -> Result<(), NamespaceEdit> {
+    if len != 0 {
+        return Err(NamespaceEdit::Unsupported);
+    }
+    Ok(())
+}
+
+/// **ADR-387**：删除 / 改名 / 截断的失败原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamespaceEdit {
+    /// 目标不存在。
+    NotFound,
+    /// **目标已存在**（`rename` 的目标名被占用）。不许静默覆盖。
+    AlreadyExists,
+    /// **不支持的操作**（如 `truncate` 到非 0 长度）。
+    Unsupported,
+    /// 路径非法。
+    BadPath,
 }
 
 #[cfg(test)]
@@ -521,5 +611,42 @@ mod tests {
         }
         assert_eq!(validate_path(b"/"), Ok(()));
         assert_eq!(validate_path(b"/A/B"), Ok(()));
+    }
+
+    // ---------------------------------------------------------------- ADR-387
+
+    /// **U1/U2：`unlink_check` 真值表** —— 墓碑必须返回 NotFound（不静默成功）。
+    #[test]
+    fn u1_unlink_check_truth_table() {
+        assert_eq!(unlink_check(b"/a/x", 16), Ok(()));
+        assert_eq!(unlink_check(b"/a/x", super::TOMBSTONE), Err(NamespaceEdit::NotFound));
+        // **`/` 是合法路径（根）** —— 我第一版这里写成 BadPath，是判据错了。
+        // 真正非法的是空路径与相对路径。
+        assert_eq!(unlink_check(b"", 16), Err(NamespaceEdit::BadPath));
+        assert_eq!(unlink_check(b"relative", 16), Err(NamespaceEdit::BadPath));
+        assert_eq!(unlink_check(b"/", 16), Ok(()), "根路径合法");
+    }
+
+    /// **U5：`rename_target_ok` 真值表** —— 目标已存在必须拒绝。
+    #[test]
+    fn u5_rename_target_truth_table() {
+        assert_eq!(rename_target_ok(b"/a/x", b"/a/y", false), Ok(()));
+        assert_eq!(
+            rename_target_ok(b"/a/x", b"/a/y", true),
+            Err(NamespaceEdit::AlreadyExists)
+        );
+        // 改名到自己是 no-op（POSIX 允许）
+        assert_eq!(rename_target_ok(b"/a/x", b"/a/x", true), Ok(()));
+        // 空路径与相对路径非法；`/` 合法（同上）。
+        assert_eq!(rename_target_ok(b"", b"/a/y", false), Err(NamespaceEdit::BadPath));
+        assert_eq!(rename_target_ok(b"/a/x", b"rel", false), Err(NamespaceEdit::BadPath));
+    }
+
+    /// **U7：`truncate_check` 真值表** —— 只接受 0，非 0 明确拒绝。
+    #[test]
+    fn u7_truncate_check_truth_table() {
+        assert_eq!(truncate_check(0), Ok(()));
+        assert_eq!(truncate_check(1), Err(NamespaceEdit::Unsupported));
+        assert_eq!(truncate_check(u64::MAX), Err(NamespaceEdit::Unsupported));
     }
 }

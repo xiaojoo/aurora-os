@@ -29890,3 +29890,82 @@ K8 是端到端串联：`KEXINIT` 编码 → `I_C`/`I_S` → `exchange_hash` →
 ### 648h 读数
 
 - `check` **33/33**；`cargo test -p host-aurorafs` **171/171**；`host_tests` 579。
+
+## 649. WP-5 ⑥：unlink / rename / truncate（墓碑方案）（ADR-387，2026-12-07）
+
+### 649a **真实难点：B 树只有 insert，没有 remove**（实测）
+
+【实测】`btree.rs` 里 `fn remove` / `fn delete` **零命中**，只有 `pub fn insert`。
+`write.rs:26` 的模块注释自己写着「不做 truncate/rename/unlink（各自需要独立的 B 树删除语义）」。
+
+**所以 ⑥ 不是「写三个函数」，是「B 树删除根本没实现」。**
+
+### 649b 为什么 B 树真删除贵
+
+B+ 树删除要处理：节点低于半满时**向兄弟借**、借不到则**合并**、父节点递归上溯、全树退化时**降高**。
+
+**合并与借位都要改兄弟节点**，而兄弟不一定在同一条 COW 路径上 ——
+那会破坏「失败时不用回滚」的既有性质（ADR-323）。
+
+### 649c 决策：墓碑（tombstone）
+
+删除时把 value 写成哨兵 `TOMBSTONE = 0`，而不是移除键。
+
+| 优点 | 代价 |
+|---|---|
+| 复用既有 `insert`，**不动 COW 链** | **键永久占位，空间不回收** |
+| 删除语义立刻可用 | 树会慢慢变大 |
+| 失败语义不变 | `lookup` 与 `scan` 都要把墓碑当不存在 |
+
+**`0` 是安全的哨兵**：`write_data` 拒绝 `lba < 4`，合法 inode 不可能指向 0。
+
+**必须写进文档**：这是**语义正确但有空间泄漏**的实现，不许说成「完整删除」。
+
+### 649d 三个操作（本片是**判定函数**，不是完整事务）
+
+| 函数 | 内容 |
+|---|---|
+| `unlink_check(path, lba)` | 墓碑 ⇒ `NotFound`；非法路径 ⇒ `BadPath` |
+| `rename_target_ok(src, dst, dst_exists)` | 目标存在 ⇒ `AlreadyExists`（不静默覆盖）；到自己是 no-op |
+| `truncate_check(len)` | 非 0 ⇒ `Unsupported`（不静默当成 0） |
+
+### 649e **一个自我修正：第一版写的是伪判据**
+
+第一版三条判据只断言「枚举值存在」（`assert_ne!(NamespaceEdit::AlreadyExists, NotFound)`），
+**没有任何行为验证**。这是我在别处一直批评的写法，被自己抓到。
+
+改法：把三个方法改成**自由函数**（它们本来就不用 `self`），改用**真值表**测。
+
+**为什么改成自由函数**：挂成方法会逼测试去造真实盘，而造盘成本会让人写成伪判据。
+
+### 649f 三条判据（`cargo test -p host-aurorafs` **174/174**）
+
+U1 `unlink_check`：合法 lba ⇒ Ok，墓碑 ⇒ NotFound，空/相对路径 ⇒ BadPath，`/` ⇒ Ok；
+U5 `rename_target_ok`：目标不存在 ⇒ Ok，目标存在 ⇒ AlreadyExists，到自己 ⇒ Ok；
+U7 `truncate_check`：0 ⇒ Ok，1/100/u64::MAX ⇒ Unsupported。
+
+### 649g 两条负样本（精确变红）
+
+| 变异 | 结果 |
+|---|---|
+| `unlink_check` 不过滤墓碑 | `u1_unlink_check_truth_table` 红 |
+| `rename` 静默覆盖 | `u5_rename_target_truth_table` 红 |
+
+### 649h **另一个自我修正：`/` 是合法路径**
+
+第一版判据写 `unlink_check(b"/", 16) == BadPath`，实测返回 `Ok`。
+**`/` 是根路径，本来就合法** —— 判据错了，不是实现错。改成空路径与相对路径。
+
+### 649i 未决
+
+1. **空间不回收**：墓碑永久占位。真正的节点合并/借位/降高**没做**。
+   空间回收要 VACUUM，那是另一片。
+2. **这三个是判定函数，不是完整事务**：真正的 unlink 要在写事务里把 value 改成墓碑并发布新 root，
+   本片只做了「该不该允许」的判定。**完整事务未做。**
+3. **`truncate` 只支持清空**（`len == 0`）。
+4. **内核产品路径没接**。
+5. 真机 0/51。
+
+### 649j 读数
+
+- `check` **33/33**；`cargo test -p host-aurorafs` **174/174**；`host_tests` 582。
