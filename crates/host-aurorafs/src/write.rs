@@ -58,7 +58,14 @@ pub enum WriteError {
 
 /// 单个数据对象的上限。与 `data::DataHeader` 的 payload 上限一致；
 /// 超过就必须分片，那是另一个切片。
-pub const MAX_OBJECT_BYTES: usize = 4096;
+/// **ADR-386**：单个对象的字节上限。
+///
+/// 原来 4096（= 一个扇区组的栈数组尺寸）。抬到 1 MiB 是因为：
+/// 它现在**只是一个校验阈值**，不再是栈数组尺寸 —— 写路径已改成按扇区逐块写
+/// （`write_payload_chunked`），栈上只有 512 字节。
+///
+/// 1 MiB 覆盖「模型权重分片」「日志轮转」这类真实用例；再大就该走流式 API。
+pub const MAX_OBJECT_BYTES: usize = 1024 * 1024;
 
 /// 把路径拆成（父目录路径, 文件名）。**只认一级**：`/a/b/c` 的父是 `/a/b`，名字是 `c`。
 ///
@@ -180,6 +187,37 @@ use crate::data::encode_header;
 use crate::btree::{BTree, NodeAllocator};
 use crate::{crc32c, SLOT_BYTES, Store};
 
+/// **ADR-386**：把载荷按扇区逐块写，最后一块补零。
+///
+/// ## 为什么不用 `[0u8; MAX_OBJECT_BYTES]` 一次复制
+///
+/// `MAX_OBJECT_BYTES` 抬到 1 MiB 之后，那个栈数组就是 1 MiB ——
+/// **直接违反 AGENTS.md 的「栈数组不许跟容量走」**（ADR-179 已经为这条付过代价：
+/// `[0u8; MAX_HANDLES]` 在 131072 时把内核栈打穿）。
+///
+/// 这里每块只用 **512 字节**的栈数组，与容量无关。
+fn write_payload_chunked<S: Store>(store: &S, lba: u64, data: &[u8]) -> Result<(), ExecError<S::Error>> {
+    // 每块一个扇区。
+    let mut buf = [0u8; SLOT_BYTES];
+    let mut off = 0usize;
+    let mut cur = lba;
+    while off < data.len() {
+        let take = core::cmp::min(SLOT_BYTES, data.len() - off);
+        buf[..take].copy_from_slice(&data[off..off + take]);
+        // 最后一块补零到整扇区（`encode_header` 与读回都按扇区算）。
+        let mut k = take;
+        while k < SLOT_BYTES {
+            buf[k] = 0;
+            k += 1;
+        }
+        store.write_data(cur, &buf).map_err(ExecError::Store)?;
+        cur += 1;
+        off += take;
+    }
+    Ok(())
+}
+
+
 /// 执行一次写入所需的外部依赖。**只有这两样**，因为其余都在本模块内。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecError<E> {
@@ -287,9 +325,11 @@ where
                 // `encode_header` 要求 payload 是**扇区整数倍且尾部零填充**（它按扇区算 CRC 与计数）。
                 // 直接传裸数据会撞 `DataError::Length` —— 这是第一版实测踩到的。
                 payload_sectors = ((req.data.len() + SLOT_BYTES - 1) / SLOT_BYTES) as u32;
-                let mut padded = [0u8; MAX_OBJECT_BYTES];
-                padded[..req.data.len()].copy_from_slice(req.data);
-                let padded_len = (payload_sectors as usize) * SLOT_BYTES;
+                // **ADR-386**：不再复制到 `[0u8; MAX_OBJECT_BYTES]` —— 那是 1 MiB 的栈数组。
+                // 头只需要第一个扇区（补零），载荷按扇区逐块写。
+                let mut first = [0u8; SLOT_BYTES];
+                let first_take = core::cmp::min(SLOT_BYTES, req.data.len());
+                first[..first_take].copy_from_slice(&req.data[..first_take]);
                 // **数据头必须用 `root_generation`，不是 `superblock.generation`**（ADR-331）。
                 //
                 // `open` 的校验是 `header.generation != root_generation ⇒ Aurora`，
@@ -312,12 +352,12 @@ where
                     .map(|r| r.generation)
                     .unwrap_or(alloc_record.generation);
                 pinned_generation = data_generation;
-                let slot = encode_header(data_generation, req.data.len() as u32, &padded[..padded_len])
+                let slot = encode_header(data_generation, req.data.len() as u32, &first)
                     .map_err(|_| ExecError::StepMismatch(idx))?;
                 store.write_data(data_lba, &slot).map_err(ExecError::Store)?;
                 // 载荷写在头之后的一个扇区起（与内核 aurorafs.rs 的布局一致）
                 if !req.data.is_empty() {
-                    store.write_data(data_lba + 1, &padded[..padded_len]).map_err(ExecError::Store)?;
+                    write_payload_chunked(store, data_lba + 1, req.data)?;
                 }
             }
             Step::AllocInode => {
@@ -1045,4 +1085,184 @@ mod tests {
         let wn = WRITE_STEPS.iter().position(|s| *s == Step::WriteNode).unwrap();
         assert!(wd < pb && wi < pb && wn < pb, "所有写都必须在发布之前");
     }
+    // ---------------------------------------------------------------- ADR-386
+    use core::cell::RefCell;
+
+    extern crate alloc;
+    use alloc::vec;
+
+    /// 永不发生的错误（本测试盘的 `Error` 类型）。
+    #[derive(Debug, PartialEq, Eq)]
+    struct Never;
+
+    /// 记录每次 `write_data` 的 `(lba, 长度, 首字节)`，用来证「按扇区逐块写」。
+    struct TraceDisk {
+        writes: RefCell<[Option<(u64, usize, u8)>; 64]>,
+        n: RefCell<usize>,
+    }
+
+    impl TraceDisk {
+        fn new() -> Self {
+            Self {
+                writes: RefCell::new([None; 64]),
+                n: RefCell::new(0),
+            }
+        }
+    }
+
+    impl crate::BlockData for TraceDisk {
+        type Error = Never;
+        fn read_data(&self, _lba: u64, bytes: &mut [u8]) -> Result<(), Never> {
+            for b in bytes.iter_mut() {
+                *b = 0;
+            }
+            Ok(())
+        }
+        fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Never> {
+            let mut n = *self.n.borrow();
+            if n < 64 {
+                self.writes.borrow_mut()[n] = Some((lba, bytes.len(), bytes[0]));
+                n += 1;
+                *self.n.borrow_mut() = n;
+            }
+            Ok(())
+        }
+    }
+
+    impl crate::Store for TraceDisk {
+        fn read_slot(&self, _slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+            Ok([0u8; SLOT_BYTES])
+        }
+        fn write_slot(&self, _slot: crate::Slot, _b: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), Never> {
+            Ok(())
+        }
+    }
+    impl crate::RecordStore for TraceDisk {
+        fn read_record_slot(&self, _slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+            Ok([0u8; SLOT_BYTES])
+        }
+        fn write_record_slot(&self, _slot: crate::Slot, _b: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+            Ok(())
+        }
+    }
+    impl crate::DataStore for TraceDisk {}
+
+    /// **S1/S2/S3：多扇区载荷按扇区逐块写，块数与长度都对。**
+    ///
+    /// 用 `TraceDisk` 数「写了几次、每次多少字节」—— 这是「不再复制整块到栈上」的直接证据：
+    /// 若仍用 `[0u8; MAX_OBJECT_BYTES]` 一次写，就只会有 **1 次** 大写入。
+    #[test]
+    fn s1_s2_s3_chunked_write() {
+        // 4096：不回归（正好 8 个扇区）
+        for (len, want_chunks) in [(4096usize, 8usize), (4097, 9), (5000, 10), (1, 1)] {
+            let data = vec![0x5Au8; len];
+            let disk = TraceDisk::new();
+            write_payload_chunked(&disk, 100, &data).expect("chunked");
+            let n = *disk.n.borrow();
+            assert_eq!(n, want_chunks, "len={len} 应该写 {want_chunks} 块，实际 {n}");
+            // 每块都是 512 字节（最后一扇区补零后也是整扇区）
+            for i in 0..n {
+                let (lba, bytes, _) = disk.writes.borrow()[i].expect("write");
+                assert_eq!(lba, 100 + i as u64, "LBA 必须连续");
+                assert_eq!(bytes, SLOT_BYTES, "每块必须是整扇区");
+            }
+        }
+    }
+
+    /// **S3：非 512 倍数长度的最后一块补零。**
+    #[test]
+    fn s3_tail_is_zero_padded() {
+        // 5000 = 9 * 512 + 392 ⇒ 10 块，最后一块 392 字节数据 + 120 零
+        let len = 5000usize;
+        let mut data = vec![0x77u8; len];
+        // 最后一块的首字节应该是数据（不是零）
+        let last_off = 9 * SLOT_BYTES;
+        data[last_off] = 0xAB;
+        let disk = ZeroTailDisk::new();
+        write_payload_chunked(&disk, 0, &data).expect("chunked");
+        let tail = disk.last_block.borrow().expect("last block");
+        assert_eq!(tail[0], 0xAB, "最后一块首字节是数据");
+        // 数据部分是 392 字节，之后必须全零
+        let data_in_last = len - last_off;
+        assert_eq!(data_in_last, 392);
+        for i in data_in_last..SLOT_BYTES {
+            assert_eq!(tail[i], 0, "尾部第 {i} 字节必须是零填充");
+        }
+    }
+
+    /// 只保存「最后一次写入的内容」的盘。
+    struct ZeroTailDisk {
+        last_block: RefCell<Option<[u8; SLOT_BYTES]>>,
+    }
+
+    impl ZeroTailDisk {
+        fn new() -> Self {
+            Self { last_block: RefCell::new(None) }
+        }
+    }
+
+    impl crate::BlockData for ZeroTailDisk {
+        type Error = Never;
+        fn read_data(&self, _lba: u64, bytes: &mut [u8]) -> Result<(), Never> {
+            for b in bytes.iter_mut() {
+                *b = 0;
+            }
+            Ok(())
+        }
+        fn write_data(&self, _lba: u64, bytes: &[u8]) -> Result<(), Never> {
+            let mut b = [0u8; SLOT_BYTES];
+            let n = bytes.len().min(SLOT_BYTES);
+            b[..n].copy_from_slice(&bytes[..n]);
+            *self.last_block.borrow_mut() = Some(b);
+            Ok(())
+        }
+    }
+
+    impl crate::Store for ZeroTailDisk {
+        fn read_slot(&self, _slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+            Ok([0u8; SLOT_BYTES])
+        }
+        fn write_slot(&self, _slot: crate::Slot, _b: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), Never> {
+            Ok(())
+        }
+    }
+    impl crate::RecordStore for ZeroTailDisk {
+        fn read_record_slot(&self, _slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+            Ok([0u8; SLOT_BYTES])
+        }
+        fn write_record_slot(&self, _slot: crate::Slot, _b: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+            Ok(())
+        }
+    }
+    impl crate::DataStore for ZeroTailDisk {}
+
+    /// **S5：超过 `MAX_OBJECT_BYTES` 仍被拒。**
+    #[test]
+    fn s5_oversized_still_rejected() {
+        assert_eq!(MAX_OBJECT_BYTES, 1024 * 1024, "上限必须已抬到 1 MiB");
+        let big = vec![0u8; MAX_OBJECT_BYTES + 1];
+        let req = WriteRequest { path: b"/a/x", data: &big, expect_inode: 0 };
+        let got = check_request(&req, |p| {
+            if p == b"/a" { Some(inode(10, EntryKind::Dir)) } else { None }
+        });
+        assert_eq!(got, Err(WriteError::TooLarge));
+    }
+
+    /// **S2：4097 字节（刚过旧的 4096 界）必须通过校验。**
+    #[test]
+    fn s2_just_over_old_limit_passes() {
+        let data = vec![0u8; 4097];
+        let req = WriteRequest { path: b"/a/x", data: &data, expect_inode: 0 };
+        let got = check_request(&req, |p| {
+            if p == b"/a" { Some(inode(10, EntryKind::Dir)) } else { None }
+        });
+        assert_eq!(got, Ok(()), "4097 字节必须能通过（旧的 4096 界已抬到 1 MiB）");
+    }
+
 }

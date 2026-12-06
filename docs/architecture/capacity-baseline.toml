@@ -624,7 +624,7 @@ cost = "SackBlock x 4，在连接状态里"
 
 [[const]]
 kernel_const = "MAX_OBJECT_BYTES"
-value = 4096
+value = 1048576
 section = "storage"
 source_root = "crates/host-aurorafs/src"
 linux_source = "无直接对应：AuroraFS 是自有格式。参照 ext4 的 4 KiB 块与 Linux 页大小（include/asm-generic/page.h: PAGE_SIZE 4 KiB）"

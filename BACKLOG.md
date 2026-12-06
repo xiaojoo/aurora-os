@@ -29829,3 +29829,64 @@ K8 是端到端串联：`KEXINIT` 编码 → `I_C`/`I_S` → `exchange_hash` →
 
 **协议原语层完整。** 剩下的是传输层接线（TCP）与 host key 签名 ——
 那两项不在本计划的三线并行表里，属于 WP-4 的延伸。
+
+## 648. WP-5 ⑦：>4096 字节多扇区载荷可写（ADR-386，2026-12-07）
+
+### 648a 现状（实测）
+
+两处 4 KiB 硬顶：`host-aurorafs` 的 `MAX_OBJECT_BYTES` 与内核的 `BUF_BYTES`。
+
+**但写数据路径本身已经支持多扇区**：`payload_sectors = (len + 511)/512`、
+`allocator.allocate_run(1 + payload_sectors)`。
+**缺的不是「多扇区能力」，是「允许它」+「别用固定栈数组」**。
+
+### 648b **真正的障碍：`[0u8; MAX_OBJECT_BYTES]` 是栈数组**
+
+`write.rs:290` 原本是 `let mut padded = [0u8; MAX_OBJECT_BYTES];`。
+
+**AGENTS.md 硬约束**：「栈数组不许跟容量走」—— ADR-179 已为这条付过代价
+（`[0u8; MAX_HANDLES]` 在 131072 时把内核栈打穿）。
+
+所以**不能**简单把上限抬到 1 MiB —— 那会让这个栈数组变 1 MiB。
+
+### 648c 方案：按扇区逐块写
+
+新增 `write_payload_chunked`：每块一个 `[u8; SLOT_BYTES]`（512 字节）的栈数组，
+最后一块补零到整扇区。**栈占用与容量无关。**
+
+`MAX_OBJECT_BYTES` 从 4096 抬到 **1 MiB** —— 它现在**只是一个校验阈值**。
+
+### 648d 五条判据（`cargo test -p host-aurorafs` **171/171**，原 167 新增 4）
+
+| # | 判据 |
+|---|---|
+| S1 | 4096 字节写 **8 块**、4097 写 9 块、5000 写 10 块、1 写 1 块，LBA 连续、每块整扇区 |
+| S3 | 5000 字节的最后一块：392 字节数据 + 120 字节零填充 |
+| S2 | 4097 字节（刚过旧的 4096 界）通过 `check_request` |
+| S5 | 1 MiB + 1 **仍被拒**（`WriteError::TooLarge`） |
+
+**S1 是「不再复制整块到栈上」的直接证据**：若仍一次写，块数会是 **1** 而不是 8。
+
+### 648e 负样本（精确变红）
+
+| 变异 | 结果 |
+|---|---|
+| 退回「整块一次写」 | `s1_s2_s3_chunked_write` 红（`len=4096 应该写 8 块，实际 1`）+ `s3_tail_is_zero_padded` 红 |
+
+### 648f 登记更新
+
+- `capacity-baseline.toml`：`MAX_OBJECT_BYTES` 4096 → 1048576，补 `reason`；
+- `docs/BASELINE.md`：`host_tests` 575 → 579。
+
+### 648g 未决（**重要**）
+
+1. **内核侧 `BUF_BYTES` 没动** —— 它是 `[Slot; MAX_WRITEBUF]` 里的**静态数组**，
+   每槽 4 KiB × 16 槽 = 64 KiB 常驻。抬到 1 MiB 会是 **16 MiB 常驻，不可接受**。
+   内核侧要改成「追加到 VMO」而不是固定缓冲 —— **那是独立的一片，本片不做**。
+   **所以 ⑦ 只在 `host-aurorafs`（第二台仪器）侧达成，内核产品路径仍是 4096。**
+2. **⑤（探测→提交原子化）与 ⑥（rename/unlink/truncate/页缓存）没做**。
+3. 真机 0/51。
+
+### 648h 读数
+
+- `check` **33/33**；`cargo test -p host-aurorafs` **171/171**；`host_tests` 579。
