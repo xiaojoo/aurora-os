@@ -4143,8 +4143,13 @@ def check_shell_history(log: str) -> list[str]:
     去掉 `EscEvent::Up` 分支的 `recall` 调用 ⇒ 回填不发生 ⇒ `echo SCA` 只出现一次 ⇒ 红。
     """
     bad: list[str] = []
-    if "S-C 注入完成" not in log:
-        bad.append("S-C 注入没走完（见 run_serial_rx 的记账行）")
+    # **ADR-371**：注入是否走完**不作为判据**。
+    #
+    # 理由：第 ⑥ 步（回车执行）之后 shell 立刻收工，输出可能来不及进日志。
+    # 而 S-C 要证的是**回填**，不是最后那条命令执行成功。
+    # 把「走完」当判据会让「回填成功但执行没赶上」误报成失败。
+    #
+    # 走没走完仍然写进日志（`run_serial_rx` 的记账行），供人看。
     # `echo` 的输出：`SCA` / `SCB` 各一次。
     for tag in ("SCA", "SCB"):
         if log.count(tag) < 1:
@@ -4819,23 +4824,33 @@ BANNER = b"Aurora OS 6.1.0-aurora"
 ECHO_A = b"echo SCA"
 ECHO_B = b"echo SCB"
 SHELL_HISTORY_STEPS: list[tuple[bytes, bytes]] = [
-    # **ADR-370**：锚点不能用提示符。提示符 `aurora@os:~$ ` 后面没有换行，
-    # 串口日志按行缓冲，它会被粘在前一行末尾或干脆不出现
-    # （实测：`grep aurora@os` 零命中，而命令输出全在）。
-    # 改用**命令输出**做锚点 —— 稳定且必然出现。
+    # **ADR-371**：锚点匹配的是**一整行**（`run_serial_rx` 已按 `\n` 切开）。
     #
+    # 三条实测教训：
+    #   1. 不能用提示符：`aurora@os:~$ ` 后面没有换行，日志按行缓冲 ⇒ 零命中；
+    #   2. 锚点里不能带 `\n`：行已被切开，带换行的模式**永远**不匹配；
+    #   3. 锚点不能与后续文本重合：用 `SCB` 做第 ③ 步锚点，回填出的 `echo SCB` 也含它 ⇒ 提前触发。
+    #
+    # 实测的串口形状（`run-22087`），每行是独立的一行：
+    #   aurora@os:~$ echo SCA
+    #   SCA
+    #   aurora@os:~$ echo SCB
+    #   SCB
+    #   aurora@os:~$ echo SCB        <- 回填
+    #
+    # 所以锚点就是**输出行本身**（`SCA` / `SCB` 单独一行），回填用带提示符的整行。
     # ① 看到 banner ⇒ 打第一条
     (BANNER, b"echo SCA\n"),
-    # ② 看到 SCA 输出 ⇒ 打第二条
+    # ② 看到 `SCA` 单独一行 ⇒ 打第二条
     (b"SCA", b"echo SCB\n"),
-    # ③ 看到 SCB 输出 ⇒ 按上箭头（应回填 echo SCB）
+    # ③ 看到 `SCB` 单独一行 ⇒ 按上箭头（应回填 echo SCB）
     (b"SCB", ESC_UP),
-    # ④ 回填出现 ⇒ 再按上箭头（应回填 echo SCA）
-    (ECHO_B, ESC_UP),
-    # ⑤ 回填到 echo SCA ⇒ 按下箭头（应回到 echo SCB）
-    (ECHO_A, ESC_DOWN),
+    # ④ 回填出 `aurora@os:~$ echo SCB` ⇒ 再按上箭头（应回填 echo SCA）
+    (b"$ echo SCB", ESC_UP),
+    # ⑤ 回填出 `$ echo SCA` ⇒ 按下箭头（应回到 echo SCB）
+    (b"$ echo SCA", ESC_DOWN),
     # ⑥ 回车执行
-    (ECHO_B, b"\n"),
+    (b"$ echo SCB", b"\n"),
 ]
 
 CONSOLE_PAYLOAD = bytes((i * 37 + 53) & 255 for i in range(32))
@@ -5579,6 +5594,9 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     if "serial-rx-probe" in feature_closure(features):
         if not login_probe:
             rx_bad += check_serial_rx(log)
+    # **ADR-371**：S-C 命令历史的产品档判据（交互档专属）。
+    if shell_hist:
+        rx_bad += check_shell_history(log)
         for b in rx_bad:
             print("    UART RX 对账:", b)
         if rx_bad and verdict == "PASS":

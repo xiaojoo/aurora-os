@@ -311,6 +311,11 @@ serial-atomic-probe = []
 serial-rx-probe = []
 # ADR-369：S-C 命令历史的产品档探针（走串口 socket 注入 ESC 序列）。
 shell-history-probe = []
+# ADR-371：交互档。与 `a3-shell` 同一套初始化，但**不写 argv** ⇒ shell 走交互模式
+# （读串口）。S-C 的箭头键回填只能在这个档上验证 —— `a3-shell` 是脚本模式，不吃串口。
+# 它隐含 `a3-shell`（要那套 AHCI 认领与控制台授予），但**不**隐含 `shell-history-probe`
+# （后者只是宿主机侧的注入脚本）。
+shell-interactive = ["a3-shell"]
 console-probe = ["handles"]
 # 变体（W5 S5d，BACKLOG §237）：init 真常驻——verdict 打完**不退出**，等到 init 自己收工才
 # `debug-exit`。**为什么不并进 handles**：判定表里 `do_run(["handles"])` 那一行（探针 ELF 几何对账）

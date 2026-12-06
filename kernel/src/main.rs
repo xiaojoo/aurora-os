@@ -2222,6 +2222,18 @@ fn stage_init_user(sid: u8) -> Option<usize> {
             bail!(1275, led, led_n, owner);
         }
     }
+    // **ADR-371**：`shell-interactive` 档**不写 argv** ⇒ `rt::args_at` 回 `None`
+    // ⇒ shell 走交互模式（读串口）。这是 S-C 产品档唯一能验证箭头键回填的档位：
+    // `a3-shell` 走 argv（脚本）模式，**根本不读串口**（实测注入的 echo 到不了它）。
+    //
+    // 做法是把 `hdr[12..16]`（argv 偏移）与 `hdr[16..20]`（argv 长度）都显式写 0 ——
+    // `hdr` 初值就是 0，这里只是**把它写成一条显式的决定**，不让「恰好是 0」冒充「有意为 0」。
+    #[cfg(feature = "shell-interactive")]
+    {
+        hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+        hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+        crate::log_info!("init-user: shell-interactive 档 ⇒ 不写 argv，走交互模式");
+    }
     if vmo::vmo_write(si, 0, &hdr) != Ok(hdr.len()) { crate::log_warn!("init-user: si 头写失败"); bail!(1274, led, led_n, owner); }
     let mut d = [0u8; SI_DESC_BYTES];
     d[SI_DESC_ROLE..SI_DESC_ROLE + 4].copy_from_slice(&ROLE_JOB.to_le_bytes());

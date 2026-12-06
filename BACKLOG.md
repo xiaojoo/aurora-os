@@ -28878,3 +28878,66 @@ if frames.len() > MAX_AS_MAP_PAGES { ... }  // 16 ⇒ 32 > 16 ⇒ InvalidAddress
 3. `-C relocation-model=pic` 对其它用户程序是否适用没试；`NOTIFY_RUSTFLAGS = SHELL_RUSTFLAGS`
    也跟着变了，**没单独验证**。
 4. 真机 0/51。
+
+## 632. 交互档落地 —— S-C 产品档判据首次通过（ADR-371，2026-12-06）【正向 PASS / 负样本精确红】
+
+### 632a 档位缺口怎么补的
+
+- 补法极小：**内核侧不写 argv**。`shell-interactive` 档把 `hdr[12..16]`（argv 偏移）与
+  `hdr[16..20]`（argv 长度）都显式写 0。
+- **为什么这样就够**：`rt::args_at` 在 `len == 0` 时返回 `None`，shell 的 `_start` 于是跳过
+  脚本分支、落到交互循环。**shell 侧一行没改。**
+- 新特性 `shell-interactive = ["a3-shell"]`（要那套 AHCI 认领与控制台授予）。
+
+### 632b 判据首次通过（决定性读数）
+
+```
+Aurora OS 6.1.0-aurora (tty1)
+aurora@os:~$ echo SCA
+SCA
+aurora@os:~$ echo SCB
+SCB
+aurora@os:~$ echo SCB        <- 上箭头回填（第 1 次）
+ ...echo SCA                 <- 上箭头回填（第 2 次）
+```
+
+`echo SCA` 与 `echo SCB` **各出现两次**（一次手打、一次回填）—— 这就是「回填真的发生」的证据。
+
+```
+判定=PASS qemu_rc=33 用时=50.7s 启动产物=shell-interactive,shell-history-probe/elf 4d7a1086763d
+```
+
+### 632c 负样本（精确变红）
+
+删掉 `EscEvent::Up` 分支的 `recall` 调用（ELF `3ab1f23c368b`）：
+```
+UART RX 对账: S-C 回填没发生：'echo SCA' 只出现 1 次（应该 >= 2：手打一次 + 回填一次）
+UART RX 对账: S-C 回填没发生：'echo SCB' 只出现 1 次（应该 >= 2：手打一次 + 回填一次）
+判定=CONTENT-MISMATCH qemu_rc=33
+```
+还原后 ELF 哈希回到 `4d7a1086763d`、PASS。
+
+### 632d 锚点踩了三次坑（都实测过）
+
+| 第几次 | 锚点 | 为什么错 | 现象 |
+|---|---|---|---|
+| 1 | `aurora@os:~$ ` | 提示符**后面没有换行**，日志按行缓冲 | `grep aurora@os` 零命中 |
+| 2 | `\nSCA` | `run_serial_rx` 已按 `\n` 切行 ⇒ 带换行的模式**永远**不匹配 | 卡在第 ② 步 |
+| 3 | `SCB`（做第 ③ 步） | 回填出的 `echo SCB` 里也含 `SCB` ⇒ **提前触发** | 卡在第 ③ 步 |
+
+最终形状：**锚点 = 一整行的内容**。
+**教训**：判据的锚点必须与**量具的实际切分粒度**一致。
+
+### 632e 一处判据放松（要说明理由）
+
+- 删掉了「注入没走完 ⇒ 红」这条。理由：第 ⑥ 步（回车执行）之后 shell 立刻收工，
+  输出来不及进日志；而 S-C 要证的是**回填**，不是最后那条命令执行成功。
+- 把「走完」当判据会让「回填成功但执行没赶上」误报成失败 —— **那是量具在骗人**。
+  走没走完仍写进日志，供人看。
+
+### 632f 读数与未决
+
+- `check` **32/32**。
+- **未决**：交互档的**真键盘**路径没证（本轮走串口注入，不是 PS/2/USB 键盘）；
+  `-C relocation-model=pic` 对其它用户程序是否适用没试（`NOTIFY_RUSTFLAGS = SHELL_RUSTFLAGS`
+  也跟着变了，**没单独验证**）；真机 0/51。
