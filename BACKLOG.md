@@ -29206,3 +29206,71 @@ B mean = 26900  (重复性差 3255)
 ### 637g 读数
 
 - `check` **33/33**。
+
+## 638. WP-3 第一片：NewReno 拥塞控制接进内核发送路径（ADR-376，2026-12-07）
+
+### 638a 现状确认（与文档一致）
+
+- 【实测】`cargo test -p host-tcp` **132 passed** —— 纯函数层齐全；
+- 【实测】内核只接了 `isn`（ADR-266），`cc`/`sack`/`rto`/`reasm`/`window` **全未接**；
+- 【实测】`tcp_conn.rs` 有 `RETX_BASE_US` 与 `backoff_us`，但**没有 `cwnd`/`ssthresh`** ——
+  发送路径完全不按拥塞窗口限流。
+
+### 638b 本片只接 `cc`（一片只做一件事）
+
+- `sack`/`reasm`/`window`/`rto` **本片不接**；
+- `cc` 是**发送路径的闸**（`cwnd` 决定能发多少），单独接上就能量出行为变化；
+- `sack`/`reasm` 是**接收路径**的优化，接上要改 `socket.rs` 的收包逻辑 —— 那是另一片。
+
+### 638c 接线
+
+- `ConnState` 加 `cc: host_tcp::cc::NewReno` 字段（`snd_una = iss+1`）；
+- 加 `TCP_MSS = 1460`（1500 − 20 IP − 20 TCP）；
+- 三个方法：`can_send()`（`flight < cwnd`）、`on_ack(ack)`、`on_timeout()`；
+- **`kernel` 早已依赖 `host-tcp`**（ADR-266 建的），无需新增依赖。
+
+### 638d **一个真缺陷：`can_send` 的下溢**
+
+- 第一版 `flight = snd_nxt.wrapping_sub(snd_una)`。
+  `connect()` 时 `snd_nxt == iss` 而 `snd_una == iss+1` ⇒ `wrapping_sub` 得 `0xFFFFFFFF`
+  ⇒ `flight < cwnd` **恒假** ⇒ **一次都发不出去**。
+- 【实测】W5 的「起=false」就是它。
+- 修法：按**有符号**算 —— `snd_nxt.wrapping_sub(una) > 0x8000_0000` 时在途量为 0。
+
+### 638e 两条判据是我自己写错的（如实记）
+
+| 判据 | 我第一版写的 | 正确行为 | 结论 |
+|---|---|---|---|
+| **W4** | 超时后 `cwnd` 回到 **IW**（14600） | RFC 5681 §3.1 式(5)：`cwnd = 1 * SMSS`（1460） | **实现对，判据错** |
+| **W3** | 三个 dup 依次调，第三次应为 `FastRetransmit` | 前两次已进恢复，第三次走「恢复中」分支 | **时序构造错** |
+
+W3 的正确时序：前两次 `DupAck`、**第三次** `FastRetransmit`，且 `cwnd` 减半。
+
+### 638f 五条判据（`run-22117`）
+
+```
+tcp-cc: W1 初始窗口=true(14600B) W2 慢启动=true(14600->16060) W3 快速重传=true
+        W4 超时回IW=true W5 发送闸=true(起=true 满=false 超=false) ⇒ true
+ktests: total=101 passed=101 failed=0   判定=PASS
+```
+
+### 638g 负样本（精确变红）
+
+`can_send` 改成恒真（不查 `cwnd`）：
+```
+tcp-cc: W1=true W2=true W3=true W4=true W5 发送闸=false(起=true 满=true 超=true) ⇒ false
+ktests: total=101 passed=100 failed=1   判定=FAIL
+```
+**只有 W5 变红，其余四条仍 true** ⇒ 判据单点咬住。
+
+### 638h 未决
+
+1. `sack`/`reasm`/`window`/`rto` **本片不接**。
+2. **拥塞控制的真实网络行为证不了**：丢包、乱序、RTT 变化在本机 QEMU 造不出来，
+   W1–W5 只证「状态机按 RFC 走」，证不了「真实网络下更快」。
+3. **接上之后网速会变慢**（慢启动阶段受 `cwnd` 限制），既有用例的超时**没测**。
+4. 真机 0/51。
+
+### 638i 读数
+
+- `check` **33/33**；`ktests 101/101`（新增 W1–W5 一格）。

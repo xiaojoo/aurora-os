@@ -5,6 +5,8 @@
 
 #[cfg(feature = "virtio-net")]
 mod net;
+/// ADR-376：NewReno 拥塞控制接线。
+mod tcp_cc;
 
 // ADR-266：ISN/临时端口判据。只依赖 `network::socket`（`handles` 门控），不依赖网卡，故不挂 virtio-net。
 #[cfg(feature = "handles")]

@@ -104,6 +104,12 @@ impl RetxState {
 /// 原为 200 ms。公网 RTT 下 200 ms 易产生伪重传；代价是放弃总等待升至约 123 s。
 pub const RETX_BASE_US: u32 = 1_000_000;
 
+/// **ADR-376**：MSS（最大段大小）。
+///
+/// 取 1460 = 1500（以太网 MTU）− 20（IP 头）− 20（TCP 头）。
+/// 这是 IPv4 over 以太网的经典值，也是 Linux 在 MTU 1500 链路上的默认 MSS。
+pub const TCP_MSS: u32 = 1460;
+
 /// 退避上限：**60 s**（RFC 6298 (2.5)：上限须 ≥ 60 s）。
 pub const RETX_MAX_BACKOFF_US: u32 = 60_000_000;
 
@@ -129,6 +135,13 @@ pub struct ConnState {
     /// 今天只有一条：记「最近发出、尚未被确认的那一段」。真实 TCP 有队列，
     /// 连续发两段时第一段的记录会被第二段覆盖 —— **这是真实的能力缺失**，已记进未决 1。
     pub retx: RetxState,
+    /// **ADR-376**：拥塞控制（NewReno，RFC 5681 + RFC 6582）。
+    ///
+    /// 它决定「还能发多少」：`flight < cwnd()` 才允许再发。今天没有这道闸 ——
+    /// 发送路径一次把数据全推出去，拥塞控制完全缺失。
+    ///
+    /// `snd_una` 在握手完成时初始化为 `iss + 1`（SYN 已确认后的首个未确认序号）。
+    pub cc: host_tcp::cc::NewReno,
 }
 
 /// 状态机对收到的一个段的**反应**。
@@ -159,15 +172,77 @@ pub struct Reply {
 impl ConnState {
     /// 新建一个**监听**连接。
     pub fn listen(iss: u32) -> Self {
-        Self { state: State::Listen, snd_nxt: iss, rcv_nxt: 0, iss, rcv_wnd: 8192, retx: RetxState::EMPTY }
+        Self {
+            state: State::Listen,
+            snd_nxt: iss,
+            rcv_nxt: 0,
+            iss,
+            rcv_wnd: 8192,
+            retx: RetxState::EMPTY,
+            // SYN 会占一个序号，所以握手完成后的 snd_una 是 iss+1。
+            cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
+        }
     }
 
     /// 新建一个**主动连接**（SYN_SENT）。
     pub fn connect(iss: u32) -> Self {
-        Self { state: State::SynSent, snd_nxt: iss, rcv_nxt: 0, iss, rcv_wnd: 8192, retx: RetxState::EMPTY }
+        Self {
+            state: State::SynSent,
+            snd_nxt: iss,
+            rcv_nxt: 0,
+            iss,
+            rcv_wnd: 8192,
+            retx: RetxState::EMPTY,
+            cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
+        }
     }
 
     /// 本端要发 SYN 时的段（主动连接用）。
+    /// **ADR-376**：还能不能再发一个满 MSS 的段。
+    ///
+    /// 判据是 `flight < cwnd`，其中 `flight = snd_nxt - snd_una`（在途字节数）。
+    /// **今天没有这道闸** —— 发送路径一次把数据全推出去，拥塞控制完全缺失。
+    ///
+    /// 返回 `true` 表示「可以再发至少一个 MSS」。
+    pub fn can_send(&self) -> bool {
+        use host_tcp::cc::CongestionOps;
+        // **ADR-376**：`snd_nxt` 可能**小于** `snd_una` —— `connect()` 时
+        // `snd_nxt == iss` 而 `snd_una == iss+1`（SYN 占一个序号）。
+        // 直接 `wrapping_sub` 会得到 0xFFFFFFFF，`flight < cwnd` 恒假 ⇒ **一次都发不出去**。
+        // 实测：W5 的「起=false」就是它。
+        //
+        // 所以按**有符号**算：`snd_nxt < snd_una` 时在途量是 0（没有未确认的数据）。
+        let una = self.cc.snd_una();
+        let flight = if self.snd_nxt.wrapping_sub(una) > 0x8000_0000 {
+            // 回绕：snd_nxt 在 snd_una 之前 ⇒ 在途为 0
+            0
+        } else {
+            self.snd_nxt.wrapping_sub(una)
+        };
+        flight < self.cc.cwnd()
+    }
+
+    /// **ADR-376**：把收到的 ACK 喂给拥塞控制。
+    ///
+    /// **必须在 `snd_nxt` 更新之后调**（`on_ack` 要用它算在途量）。
+    /// 返回 `AckEvent` 供调用方判断是否要触发快速重传。
+    pub fn on_ack(&mut self, ack: u32) -> host_tcp::cc::AckEvent {
+        use host_tcp::cc::CongestionOps;
+        self.cc.on_ack(ack, self.snd_nxt)
+    }
+
+    /// **ADR-376**：RTO 超时时喂给拥塞控制（`cwnd` 回 IW、`ssthresh` 减半）。
+    pub fn on_timeout(&mut self) {
+        use host_tcp::cc::CongestionOps;
+        self.cc.on_timeout(self.snd_nxt);
+    }
+
+    /// 当前拥塞窗口（字节）。判据用。
+    pub fn cwnd(&self) -> u32 {
+        use host_tcp::cc::CongestionOps;
+        self.cc.cwnd()
+    }
+
     pub fn syn_segment(&self) -> Reply {
         Reply {
             seq: self.iss,
