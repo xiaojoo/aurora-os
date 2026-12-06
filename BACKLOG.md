@@ -28648,3 +28648,48 @@ ktests: total=156 passed=155 failed=1   判定=FAIL
 
 - `check` **32/32**。`--features framebuffer`：`ktests 156/156`、`判定=PASS`【`run-22059`】。
 - 真机 0/51。
+
+## 627. D3/D4 从「看门锁着」到「推门推不开」（ADR-366，2026-12-06）【负样本精确变红】
+
+- **补 ADR-365 §4 的缺口**：D3/D4 原来只证 `Term::frozen() || gfx_owns_display()` ——
+  **「看门锁着」不是「推门推不开」**。
+- 补法：`Term::new(&Frame)` 只算几何不分配资源 ⇒ 直接造活 Term，真调 `print_line`：
+  ACQUIRE 期间必须返 0，RELEASE 后必须 > 0。
+  【实测】`D3 ACQUIRE 期间 print_line 画了 0 格；D4 RELEASE 后画了 159 格`。
+
+### 627a 但仍然咬不住：双层防护让单点变异失效
+
+- **本轮最重要的一段**：补上真调用后做负样本，删掉 `print_line` 里的闸 ⇒ **整跑仍然 PASS**。
+- 原因：`print_line` 内部逐字调 `put_char`，而 **`put_char` 也有同一道闸**（`fbcon.rs:3729`）。
+- **双层防护本身是好事，但它让「单点变异」这个验证手段失效了。**
+
+### 627b 修法：两层闸各给一条判据
+
+- 判据改成 `painted == 0 && put_blocked`（`put_blocked = !t.put_char(...)`）。
+- 【实测，只删 `put_char` 的闸】：
+  ```
+  D3 ACQUIRE 期间 print_line=0格 put_char放行=true（都必须拦住）
+  D3闸关=false D4归还后开=false ⇒ false
+  ktests: total=156 passed=155 failed=1   判定=FAIL
+  ```
+  **`put_char放行=true` 精确点名了被删的那一道**，其余四格仍真。
+- 还原后 `print_line=0格 put_char放行=false`、`ktests 156/156`、`判定=PASS`。
+
+### 627c 一条方法论
+
+**「有防护」不等于「判据能咬住」。** 双层防护的系统里删一层不会红——
+那不是判据强，是判据**只覆盖了外层**。做法：**每层防护各给一条判据**，负样本**逐层删**。
+
+### 627d 一次误判（记下来）
+
+- 中途删两道闸（`print_line` + `put_char`）时整跑 HANG，日志停在 clock 之后——
+  是既有长链抖动（与 `run-22052`/`22062` 同形），**不是判据变红**。
+- 所以最终用的是「只删一道」的变异，那个是精确的。
+
+### 627e 读数与未决
+
+- `check` **32/32**（`build/_check_366c.txt`，`0` 失败）。
+- **一次门禁崩溃**（`EXIT=-1073740791`，连续两次）：是**并发跑多个 QEMU** 导致的资源争抢，
+  单跑正常。记下来：门禁不要与 QEMU 同时跑。
+- **未决**：`scroll_up` 也有同一道闸（`fbcon.rs:4716`）但没有独立判据；
+  D4 的「文本真的重新出现」仍只有内核侧返回值，没有宿主机 PPM 像素证据。真机 0/51。

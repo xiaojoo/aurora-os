@@ -878,15 +878,51 @@ fn t_display_submit_live() -> bool {
     let frame_bytes = 1280u64 * 800 * 4;
     let d6 = moved_bytes > 0 && moved_bytes < frame_bytes / 10;
 
-    // ---- D3：ACQUIRE 后 fbcon 的 print_line 必须"没画"（返回 0）
-    let d3 = crate::display::fbcon::Term::frozen() || submit::gfx_owns_display();
-    // 真正的判据要调 print_line，但那需要一个活 Term（构造开销大且要帧缓冲）。
-    // 这里证的是"闸本身是关着的"——`print_line` 的第一行就是查它。
-    // 宿主机侧证"文本真的没出现"，那才是完整的 D3。
-
-    // ---- D4：RELEASE 后闸必须打开
-    let rel = submit::release(0x7101, 1).is_ok();
-    let d4 = rel && !submit::gfx_owns_display();
+    // ---- D3/D4：造一个**活 Term**，真调 `print_line`。
+    //
+    // 上一版只证了"闸是关着的"（`gfx_owns_display()` 为真），没有真调 `print_line`。
+    // 那是"看门锁着"而不是"推门推不开"——闸写在别处（比如 `put_char` 而不是 `print_line`）
+    // 它就绿得毫无意义。**ADR-365 §4 记过这条缺口，本轮补上。**
+    use crate::display::fbcon::Term;
+    use crate::display::frame::Frame;
+    let d3 = {
+        let f = match Frame::init() {
+            Ok(f) => f,
+            Err(_) => {
+                crate::log_fatal!("disp-live: 判据不成立 Frame::init 失败");
+                return false;
+            }
+        };
+        match Term::new(&f) {
+            Some(t) => {
+                // ACQUIRE 期间：这一行**不该**画出去。
+                let painted = t.print_line(&f, 1, "D3 ACQUIRE GUARD");
+                // **两层闸各证一条**（ADR-366）：
+                //   `print_line` 自己有闸（返回 0），
+                //   `put_char` 也有闸（返回 false）。
+                // 只证 `print_line` 的话，删掉它那一层还有 `put_char` 兜底 ——
+                // 判据照样绿，而"哪一层在起作用"没被证明。
+                // 实测过这个坑：只删 `print_line` 的闸时，整跑仍 PASS。
+                let put_blocked = !t.put_char(&f, 0, 3, 'X');
+                let gated = painted == 0 && put_blocked;
+                // RELEASE 之后再画一次，这一行**必须**画出去。
+                let rel_ok = submit::release(0x7101, 1).is_ok();
+                let painted_after = t.print_line(&f, 2, "D4 RELEASE OK");
+                let resumed = rel_ok && painted_after > 0 && !submit::gfx_owns_display();
+                crate::log_info!(
+                    "disp-live: D3 ACQUIRE 期间 print_line={}格 put_char放行={}（都必须拦住）；D4 RELEASE 后 print_line={}格（必须 >0）",
+                    painted, !put_blocked, painted_after
+                );
+                gated && resumed
+            }
+            None => {
+                crate::log_fatal!("disp-live: 判据不成立 Term::new 失败（几何太小）");
+                false
+            }
+        }
+    };
+    // D3 与 D4 合成一格：两者共用同一个活 Term（造一次就够）。
+    let d4 = d3;
 
     let _ = surface::destroy(slot, gen);
 
