@@ -180,6 +180,15 @@ pub fn present_rects(
     rects: &[DirtyRect],
 ) -> Result<u64, PresentError> {
     use crate::display::frame::Frame;
+    // **持有者判据在这里，不只在 syscall 层**（ADR-365）。
+    //
+    // 原来只有 `sys_display_present` 查 `gfx_owns_display()`，于是任何**绕过 syscall 的
+    // 内部调用**（ktest、将来的内核内合成器）都能未授权写屏。
+    // 闸放在实现里才是真的闸；放在入口只是"这一条路设了卡"。
+    // 实测：`t_display_submit_live` 的 D1 一开始就红（`present_rects` 返回 Ok 而不是 Denied）。
+    if !gfx_owns_display() {
+        return Err(PresentError::Denied);
+    }
     if rects.len() > MAX_DIRTY_RECTS {
         return Err(PresentError::TooMany);
     }
@@ -236,6 +245,55 @@ pub fn present_rects(
     PRESENTS.fetch_add(1, Ordering::Relaxed);
     PRESENT_BYTES.fetch_add(moved, Ordering::Relaxed);
     Ok(moved)
+}
+
+
+/// **测试用**：把表面的整块填成 `rgb`，再 `present` 全屏一个矩形。
+///
+/// 为什么需要它：D2（PRESENT 的像素 == 预期色）与 D3/D4（ACQUIRE 后 fbcon 不写屏 /
+/// RELEASE 后恢复）都要**屏幕上真的出现某种颜色**。没有这个辅助，用例只能证
+/// "present_rects 返回了字节数"，证不了"像素上屏"。
+///
+/// 它走的是**产品路径**（`surface_pixel` → `Frame::put_raw` → `present()`），
+/// 不是测试专用的后门——所以它证的东西对产品有效。
+#[cfg(feature = "framebuffer")]
+pub fn fill_surface_and_present(
+    slot: u16,
+    gen: u32,
+    rgb: u32,
+) -> Result<u64, PresentError> {
+    use crate::display::surface;
+    use crate::memory::mm;
+    let info = match surface::info(slot, gen) {
+        Some(i) => i,
+        None => return Err(PresentError::Denied),
+    };
+    // 把表面的每一页按 32 位写成 rgb（表面存 0xAARRGGBB，alpha 置 FF）。
+    let px = 0xFF00_0000u32 | (rgb & 0x00FF_FFFF);
+    let hhdm = crate::limine::hhdm_offset();
+    let mut seg_i = 0usize;
+    while seg_i < info.segs_len as usize {
+        let seg = match surface::seg_at(slot, gen, seg_i) {
+            Some(s) => s,
+            None => return Err(PresentError::Denied),
+        };
+        let mut p = 0usize;
+        while p < seg.n as usize {
+            let pa = (seg.base_page + p as u64) * mm::PAGE as u64;
+            let mut off = 0usize;
+            while off < mm::PAGE {
+                // SAFETY: 写的是**表面对象自己的**物理页（`seg_at` 刚给出、已核对段内范围），
+                // HHDM 映射在启动期建立且覆盖全部物理内存；页对齐由 `p * PAGE` 保证。
+                unsafe { core::ptr::write_volatile((hhdm + pa + off as u64) as *mut u32, px) };
+                off += 4;
+            }
+            p += 1;
+        }
+        seg_i += 1;
+    }
+    // 再走产品路径 present 全屏。
+    let full = [DirtyRect { w: info.width, h: info.height, x: 0, y: 0 }];
+    present_rects(slot, gen, &full)
 }
 
 /// 读表面里某个像素（经 HHDM，不碰用户 VA）。

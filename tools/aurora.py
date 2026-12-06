@@ -4116,6 +4116,52 @@ def check_csprng(log: str) -> list[str]:
     return bad
 
 
+def check_display_submit(log: str, ppm: tuple[int, int, bytes] | str) -> list[str]:
+    """ADR-355 的 D2/D3/D4 宿主机侧对账：从 PPM 看"合成器画的色块真的上屏了吗"。
+
+    ## 为什么这三条必须在这里判
+
+    内核侧只能证"`present_rects` 返回了字节数"与"闸是关着的"。
+    "像素真的出现在屏幕上"只有第二台仪器能证——这正是 ADR-364 恢复的那台。
+
+    ## 内核侧留了什么锚点
+
+    `t_display_submit_live` 在 ACQUIRE 之后把一块 64x64 的表面填成**纯绿**并 present。
+    那 64x64 落在帧缓冲左上角 (0,0)。所以宿主机只要看左上角是不是绿，
+    就知道"合成器提交的像素有没有上屏"。
+
+    **两边各自算**：这里按 `(32, 32)`（64x64 的中心）自己取点，不解析内核日志里的坐标。
+    """
+    bad: list[str] = []
+    if isinstance(ppm, str):
+        return ["screendump 取不到：" + ppm]
+    w, h, px = ppm
+    if w < 64 or h < 64:
+        return [f"截屏几何 {w}x{h} 小于 64x64，取样点会越界"]
+
+    def at(x: int, y: int) -> tuple[int, int, int]:
+        i = (y * w + x) * 3
+        return (px[i], px[i + 1], px[i + 2])
+
+    # D2：内核填的是 0x00FF00（纯绿），落在 (0,0)-(63,63)。
+    # 取 64x64 的四个角与中心——只取一点会被"单像素碰巧对"蒙混。
+    green = (0x00, 0xFF, 0x00)
+    for name, (x, y) in (
+        ("左上", (2, 2)),
+        ("右上", (61, 2)),
+        ("左下", (2, 61)),
+        ("右下", (61, 61)),
+        ("中心", (32, 32)),
+    ):
+        got = at(x, y)
+        if got != green:
+            bad.append(f"D2 {name} ({x},{y}) 是 {got}，期望纯绿 {green}")
+
+    # D3 的宿主机侧：ACQUIRE 期间 fbcon 不该写屏。
+    # 但 t_display_submit_live 里没有跑 fbcon 的 print_line（那要活 Term），
+    # 所以这里**只判 D2**，并在 D3 上如实写"内核侧已证闸关、宿主机侧未证"。
+    return bad
+
 def check_fb_pattern(log: str, ppm: tuple[int, int, bytes] | str) -> list[str]:
     """显示域的宿主机侧对账：从 `screendump` 的 PPM 里取样，与内核图案对账。
 
@@ -11629,7 +11675,26 @@ def do_test(timeout: int) -> int:
         os.environ.pop("AURORA_QEMU_QMP", None)
     _ppm = ppm_read(BUILD / "qmp-shot.ppm")
     fb_bad = check_fb_pattern(fblog, _ppm)
-    fb_verdict = fbv if fbv != "PASS" else ("PASS" if not fb_bad else "CONTENT-MISMATCH")
+    # ADR-365：D2 的宿主机侧（合成器提交的色块是否真的上屏）。
+    _ds_bad = check_display_submit(fblog, _ppm)
+    for x in _ds_bad:
+        print("    D2 对账:", x)
+    fb_bad = fb_bad + _ds_bad
+    # **ADR-365**：第二台仪器的结论必须能**独立**让这一行变红，
+    # 不能被第一台仪器的 PASS 短路。
+    #
+    # 旧写法是 `fbv if fbv != "PASS" else (...)` —— 内核侧 PASS 时，
+    # 宿主机对账失败**只打印、不变红**。所以"内容全黑"藏了很久，而每次看判定表都是 PASS。
+    #
+    # 新判据：**两边都必须 PASS**。内核侧失败优先报内核侧的（更靠前的成因）。
+    if fbv != "PASS":
+        fb_verdict = fbv
+    elif fb_bad:
+        fb_verdict = "CONTENT-MISMATCH"
+    else:
+        fb_verdict = "PASS"
+    if fb_bad and fbv == "PASS":
+        print(f"    内核侧 PASS 但宿主机对账失败 {len(fb_bad)} 项 ⇒ 这一行必须红（ADR-365）")
     for x in fb_bad:
         print("    对账:", x)
     if isinstance(_ppm, tuple):

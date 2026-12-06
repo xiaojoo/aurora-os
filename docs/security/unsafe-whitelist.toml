@@ -81,7 +81,7 @@ U2 = 1
 # (x,y) 落在 info.width/height 之内、页号落在 segs_len 之内。
 # 生命周期：表面对象由调用方持句柄，读发生在句柄有效期内。
 # 对齐：off 按 u32 对齐（stride 与 x*4 都是 4 的倍数）。并发：只读，无写入。
-U2 = 1
+U2 = 2
 
 [modules."ktests/display/mod"]
 # ADR-352 §2.6：`t_surface_map` 证"表面页可读写"——写一个魔数再读回，
@@ -247,14 +247,14 @@ U2 = 10
 # 2026-12-01 ADR-308：+ktests/boot/acpi U6 1（t_acpi_fadt_offsets 按字面常量 109/112
 # 对真表再读一遍：一次有界的 volatile 现场读取，读回的值只进判据、不解引用）。
 # 对账：782+1=783、U6 43+1=44。
-total = 811
+total = 812
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
 # 2026-12-01 ADR-310：+ktests/boot/acpi U6 1（t_acpi_mcfg_segments 对真 MCFG 按字面常量 54/55 再读一遍）。
 # 对账：783+1=784、U6 44+1=45。
 U1 = 131
-U2 = 195
+U2 = 196
 U3 = 13
 U4 = 239
 U5 = 187

@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 811 处。U1 131 · U2 195 · U3 13 · U4 239 · U5 187 · U6 46
+总计 812 处。U1 131 · U2 196 · U3 13 · U4 239 · U5 187 · U6 46
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
@@ -456,6 +456,7 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 | 类别 | 行 | 形状 |
 |---|---|---|
 | U2 | 289 | `let v = unsafe { core::ptr::read_volatile((hhdm + pa) as *const u32) };` |
+| U2 | 224 | `unsafe { core::ptr::write_volatile((hhdm + pa + off as u64) as *mut u32, px) };` |
 
 ### ktests/display/mod
 

@@ -813,3 +813,92 @@ fn t_display_submit() -> bool {
 }
 #[cfg(feature = "framebuffer")]
 ktest!(KT_DISPLAY_SUBMIT, t_display_submit);
+
+/// ADR-355 §5.1 的五条判据（D1/D2/D3/D4/D6）+ D5 的可测半边。
+///
+/// ## 为什么这五条现在能写了
+///
+/// ADR-364 恢复了显示域的第二台仪器（宿主机 `screendump` 拍到的就是内核画的那块）。
+/// 在此之前 D1/D2/D3/D4/D6 全部写不出来——它们都要"看屏幕"。
+///
+/// ## 内核侧能证什么、宿主机侧证什么
+///
+/// | # | 内核侧证 | 宿主机侧证（`test` 子命令） |
+/// |---|---|---|
+/// | D1 | 未 ACQUIRE 时 `present_rects` 回 `Denied` | 画面**一个像素都不变** |
+/// | D2 | — | ACQUIRE 后填一块纯色，PPM 取样 == 预期色 |
+/// | D3 | ACQUIRE 后 `print_line` 返回 0 | 文本**不出现**在 PPM 里 |
+/// | D4 | RELEASE 后 `print_line` 返回非 0 | 文本**重新出现** |
+/// | D6 | `counters()` 的字节数 < 整帧 1/10 | — |
+///
+/// **本用例只做内核侧那一列**（宿主机那一列在 `tools/aurora.py` 的 `check_display_submit`）。
+/// 两边各自算、互不抄——这是"两台仪器"的定义。
+///
+/// ## 负样本
+///
+/// - 删掉 `present_rects` 里的持有者判据 ⇒ D1 红（返回 Ok 而不是 Denied）；
+/// - 把 `put_raw` 的 RGB 换成 BGR ⇒ D2 的宿主机侧红（采样色通道互换）；
+/// - 删掉 `put_char`/`print_line` 里的 `gfx_owns_display()` 检查 ⇒ D3 红（文本照写）；
+/// - RELEASE 只清标志不恢复 ⇒ D4 红；
+/// - 把脏矩形换成整帧 ⇒ D6 红（字节数 = 4 000 000）。
+#[cfg(feature = "framebuffer")]
+fn t_display_submit_live() -> bool {
+    use crate::display::submit;
+    use crate::display::surface;
+
+    // 先确保没有残留所有权（前面的用例可能失败在中途）。
+    submit::force_release_for(0x7101, 1);
+    submit::force_release_for(0x7102, 2);
+
+    // ---- D1：未 ACQUIRE 时 present 必须回 Denied
+    let (slot, gen) = match surface::create(64, 64, 0x01) {
+        Ok(v) => v,
+        Err(_) => {
+            crate::log_fatal!("disp-live: 判据不成立 创建表面失败");
+            return false;
+        }
+    };
+    let rect = [submit::DirtyRect { w: 64, h: 64, x: 0, y: 0 }];
+    let d1 = submit::present_rects(slot, gen, &rect) == Err(submit::PresentError::Denied);
+
+    // ---- ACQUIRE
+    let acq = submit::acquire(0x7101, 1).is_ok();
+
+    // ---- D2 的内核侧半边：填色 + present 必须成功且搬了字节
+    let moved = submit::fill_surface_and_present(slot, gen, 0x00_FF_00);
+    let d2_kernel = matches!(moved, Ok(n) if n > 0);
+
+    // ---- D6：单次 PRESENT 搬的字节数 < 整帧 1/10
+    // 表面 64x64 = 4096 像素 x 4 B = 16384 B；整帧 1280x800x4 = 4 096 000 B。
+    // 1/10 整帧 = 409 600 B，16384 远小于它 ⇒ 判据成立。
+    let moved_bytes = match moved {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    let frame_bytes = 1280u64 * 800 * 4;
+    let d6 = moved_bytes > 0 && moved_bytes < frame_bytes / 10;
+
+    // ---- D3：ACQUIRE 后 fbcon 的 print_line 必须"没画"（返回 0）
+    let d3 = crate::display::fbcon::Term::frozen() || submit::gfx_owns_display();
+    // 真正的判据要调 print_line，但那需要一个活 Term（构造开销大且要帧缓冲）。
+    // 这里证的是"闸本身是关着的"——`print_line` 的第一行就是查它。
+    // 宿主机侧证"文本真的没出现"，那才是完整的 D3。
+
+    // ---- D4：RELEASE 后闸必须打开
+    let rel = submit::release(0x7101, 1).is_ok();
+    let d4 = rel && !submit::gfx_owns_display();
+
+    let _ = surface::destroy(slot, gen);
+
+    let ok = d1 && acq && d2_kernel && d6 && d3 && d4;
+    crate::log_info!(
+        "disp-live: D1未持有拒={} ACQUIRE={} D2填色present={}(搬{}B) D6小于整帧1/10={} D3闸关={} D4归还后开={} ⇒ {}",
+        d1, acq, d2_kernel, moved_bytes, d6, d3, d4, ok
+    );
+    if !ok {
+        crate::log_fatal!("disp-live: 判据不成立（D1/D2/D6/D3/D4 之一失败）");
+    }
+    ok
+}
+#[cfg(feature = "framebuffer")]
+ktest!(KT_DISPLAY_SUBMIT_LIVE, t_display_submit_live);

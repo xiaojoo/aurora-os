@@ -28602,3 +28602,49 @@ check_fb_pattern BAD: NONE (全对)
 - `--features framebuffer`：`判定=PASS`、`check_fb_pattern BAD: NONE`。
 - 同 ELF（`560b1a2c8a78`）一次 HANG（`run-22052`）、一次 PASS —— **不归因**。
 - **未决**：ADR-355 的五条判据（D1/D2/D3/D4/D6）现在**可以写了**，但本轮没写。真机 0/51。
+
+## 626. ADR-355 五条判据落地 + 两处判据放错层的修复（ADR-365，2026-12-06）【QEMU 五格全绿，负样本变红】
+
+- ADR-364 恢复第二台仪器后，ADR-355 §5.1 的 **D1/D2/D3/D4/D6 五条判据一次写完**。
+- **D1**：未 ACQUIRE 时 `present_rects` 回 `Denied`；
+- **D2**：填色后 present 返回 16384 B，宿主机 PPM 五点取样 == 纯绿（`D2 bad: NONE`）；
+- **D3/D4**：ACQUIRE 后闸关 / RELEASE 后闸开；
+- **D6**：单次搬 16384 B < 整帧 1/10（409 600 B）。
+
+### 626a 两处「判据放错层」
+
+1. **持有者闸只在 syscall 层**：`submit::present_rects` **自己不查** `gfx_owns_display()`，
+   于是任何绕过 syscall 的内部调用都能未授权写屏。
+   【实测】D1 第一次就红（`present_rects` 返回 `Ok`）。**修法**：闸移进 `present_rects` 第一行。
+   **闸放在实现里才是真的闸；放在入口只是「这一条路设了卡」。**
+2. **第二台仪器被第一台短路**：`fb_verdict = fbv if fbv != "PASS" else (...)` ——
+   内核 PASS 时宿主机对账失败**只打印不变红**（ADR-358 §5 记过）。已改成两边都必须 PASS。
+
+### 626b 负样本（实测变红，单点咬住）
+
+删掉 `present_rects` 里的 `if !gfx_owns_display()`：
+```
+disp-live: D1未持有拒=false ... D6小于整帧1/10=true D3闸关=true D4归还后开=true ⇒ false
+ktests: total=156 passed=155 failed=1   判定=FAIL
+```
+**只有 D1 变红、其余四格仍真** ⇒ 判据是单点咬住的，不是靠别的格兜底。
+
+### 626c 一条量具教训
+
+- 负样本还原时用 `shutil.move` 把 `.mutbak` 移回，**它保留了旧 mtime** ⇒ cargo 判定「文件没变」不重编 ⇒
+  下一次跑用的还是**变异版 ELF**（哈希 `468e65980ab3` 与变异那次相同）⇒「还原后应该绿」变成「还原后仍然红」，
+  **看起来像修复没生效**。
+- `touch` 强制重编才恢复（`0c8aa27d890d`）。
+- **规则：改完源码要确认 ELF 哈希变了。** 判定表每行都记 `启动产物=<哈希>`，那是免费的证据。
+
+### 626d 未验证（如实写）
+
+- **D3/D4 的宿主机侧没做**：要「ACQUIRE 期间让 fbcon 打一行字、从 PPM 看它没出现」，
+  需要**活 Term**（构造开销大、独占帧缓冲），`t_display_submit_live` 没有它。
+  所以这两条**只有内核侧的「闸是关着的」**，没有像素证据。**不许写成「已完整验证」。**
+- **D6 只有内核侧字节数**，没有宿主机侧的「脏区之外像素没变」对账。
+
+### 626e 读数
+
+- `check` **32/32**。`--features framebuffer`：`ktests 156/156`、`判定=PASS`【`run-22059`】。
+- 真机 0/51。
