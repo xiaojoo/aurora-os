@@ -7410,11 +7410,29 @@ def check_nofloat_exempt(elf: Path) -> list[str]:
         if any(p in low for p in pats):
             seen[cur] = seen.get(cur, 0) + 1
 
+    # **ADR-372 补记**：符号名里的 crate hash（`CsjhaGfMqTFaU` 那段）会随
+    # **任何 cargo 特性变化**改变 —— 因为特性名进 `-C metadata`、改 crate disambiguator。
+    # 实测：加一个 `bench-fpu-off` 特性，符号从 `CsjhaGfMqTFaU_...` 变成 `Csj3aJsCMCI2F_...`，
+    # 于是判据③报「清单过期」，而那个函数**明明还在**。
+    #
+    # 所以豁免表用**后缀匹配**：登记的 `function` 与镜像里的符号做 `endswith`。
+    # 这不是放松 —— `t_fpu_context` 这种名字在镜像里唯一，后缀已经能唯一定位。
+    # 而 hash 段本身**不携带语义**，把它写进豁免表只会让表随构建配置漂移。
+    def matches(sym: str, pattern: str) -> bool:
+        if sym == pattern:
+            return True
+        # 只允许「pattern 是 sym 的后缀」，且 pattern 至少要有一个 `::` 段之后的路径。
+        return sym.endswith(pattern) and len(pattern) >= 8
+
     # 判据 ② / ④：逐函数。
     for fn, n in sorted(seen.items()):
         if n == 0:
             continue
-        cap = exempt.get(fn)
+        cap = None
+        for (pat, v) in exempt.items():
+            if matches(fn, pat):
+                cap = v
+                break
         if cap is None:
             bad.append(f"{fn} 有 {n} 条浮点/向量指令但未登记豁免（ADR-372 判据④）")
         elif n > cap:
@@ -7422,7 +7440,7 @@ def check_nofloat_exempt(elf: Path) -> list[str]:
 
     # 判据 ③：登记了但函数不存在 ⇒ 清单过期。
     for fn in sorted(exempt):
-        if fn not in seen:
+        if not any(matches(sym, fn) for sym in seen):
             bad.append(f"豁免表登记了 {fn}，但镜像里没有这个函数（清单过期，ADR-372 判据③）")
 
     if not bad:

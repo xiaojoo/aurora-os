@@ -29062,3 +29062,93 @@ ktests: total=100 passed=99 failed=1   判定=FAIL
 - `check` **33/33**；`ktests 100/100`（新增 F1–F5 一格）。
 - 登记：`capacity-baseline`（`MAX_XSAVE_PAGES=16` + scan_roots）、`module-interfaces`（棘轮 + public_api）、
   `unsafe-whitelist`（U1=141 U2=198 总 824）、`nofloat-exempt`（1 条豁免）。
+
+## 635. FPU 切换代价量化（ADR-374，2026-12-06）【差值 7322 周期 = 噪声 2.25 倍】
+
+### 635a 结论先行
+
+**FPU 上下文管理让每次任务切换多花约 7300 周期**（P1 mean：34222 vs 26900）。
+差值 7322 是噪声地板（3255）的 **2.25 倍** —— **能分辨**，不是「测不出」。
+
+### 635b 方法
+
+新特性 `bench-fpu-off` 让 `fpu::available()` 返回假 ⇒ 换人点跳过 XSAVE/XRSTOR。
+`init()` 照旧设 CR0/CR4/XCR0（判据 F1/F2 要的），**只跳过换人时的保存/恢复**。每组跑两遍量重复性。
+
+### 635c 实测（收尾阶段 `samples=308`，样本量相同才可比）
+
+| 跑 | 条件 | samples | mean | min |
+|---|---|---|---|---|
+| A1 | FPU 开 | 308 | 35561 | 10596 |
+| A2 | FPU 开 | 308 | 32883 | 10427 |
+| B1 | FPU 关 | 308 | 28527 | 7608 |
+| B2 | FPU 关 | 308 | 25272 | 7333 |
+
+```
+A mean = 34222  (重复性差 2678)
+B mean = 26900  (重复性差 3255)
+差值   = 7322 周期
+噪声地板 = 3255
+差值/噪声 = 2.25x
+```
+
+`min` 那条线方向一致（A 10427~10596 vs B 7333~7608，差约 3000），但更小。
+
+### 635d 三条判据
+
+| # | 判据 | 结果 |
+|---|---|---|
+| **N1** | A 的 mean > B 的 mean | ✅ 成立（34222 > 26900，差 7322 > 噪声 3255） |
+| **N2** | 差值 < `bench-switch-load` 的注入效应 | ✅ 成立（7322 < 20000） |
+| **N3** | 两跑 samples 数量级相同 | ✅ 成立（都是 308） |
+
+**ADR 草案里我写「预期 N1 很可能不成立」—— 那个预期错了**，实测差值显著。如实记：**预设的悲观判断被数据推翻**。
+
+### 635e 一个差点读错的量具坑
+
+- 第一遍用 `Select-String -Path build\run-*.log -Pattern "p1 switch" | Select-Object -Last 1` 读读数，
+  得到 A 与 B **逐位相同**（`mean=21457 min=5766`）—— 那不可能。
+- 原因：`run-*.log` 是**通配**，`Select-Object -Last 1` 取的是**文件名排序的最后**，不是**最新**的。
+- **教训**：读特定跑的读数要**指名那个日志文件**，不能用通配 + 排序。
+  「两个不同构建给出逐位相同的读数」本身就是量具坏了的信号，不该当成「噪声为零」的好消息。
+
+### 635f 未决
+
+1. **A/B 有布局效应**：`bench-fpu-off` 是 cargo 特性 ⇒ 改 crate disambiguator ⇒
+   两跑链接布局不同（实测 ELF 哈希 `50dc790afcd7` vs `069736003914`）。
+   **所以 7322 里混着布局效应，不能全算给 XSAVE。**
+2. TSC 直接计数（在 `save`/`restore` 前后各读一次）**没做**。
+3. 真机 0/51。
+
+## 636. 豁免表改成后缀匹配（ADR-372 补记，2026-12-06）【cargo 特性会改 crate hash】
+
+### 636a 撞到的问题
+
+加 `bench-fpu-off` 特性之后，`check-nofloat` 与 `check-nofloat-exempt` 同时报：
+```
+豁免表登记了 _RNvNtNtNtCsjhaGfMqTFaU_13aurora_kernel6ktests4boot3fpu13t_fpu_context，
+但镜像里没有这个函数（清单过期，ADR-372 判据③）
+```
+**而那个函数明明还在。**
+
+### 636b 根因
+
+符号名里的 crate hash（`CsjhaGfMqTFaU`）会随**任何 cargo 特性变化**改变 ——
+因为特性名进 `-C metadata`、改 crate disambiguator。
+
+【实测】加 `bench-fpu-off` 后，符号从 `CsjhaGfMqTFaU_...` 变成 `Csj3aJsCMCI2F_...`。
+
+**这是 ADR-372「按函数豁免」的真实局限**：写死完整符号名会让豁免表**随构建配置漂移**。
+
+### 636c 修法：后缀匹配
+
+- 豁免表的 `function` 写**后缀**（`13aurora_kernel6ktests4boot3fpu13t_fpu_context`），不写 hash 段；
+- 门禁做 `sym.endswith(pattern)`，且要求 `len(pattern) >= 8`（防太短的后缀误匹配）。
+- **这不是放松**：`t_fpu_context` 这种名字在镜像里唯一，后缀已经能唯一定位；
+  而 hash 段本身**不携带语义**。
+
+### 636d 读数
+
+- `逐函数 867 个，浮点/向量命中 0，豁免 1 条`、`BAD: NONE`（当前 ELF 是 `bench-fpu-off` 变体，
+  FPU 用例没编进去，所以命中 0；切回默认档会重新命中 4）。
+- `check` **33/33**。

@@ -315,6 +315,9 @@ shell-history-probe = []
 # （读串口）。S-C 的箭头键回填只能在这个档上验证 —— `a3-shell` 是脚本模式，不吃串口。
 # 它隐含 `a3-shell`（要那套 AHCI 认领与控制台授予），但**不**隐含 `shell-history-probe`
 # （后者只是宿主机侧的注入脚本）。
+# ADR-374：P1 对照用的运行时开关 —— 让换人点跳过 XSAVE/XRSTOR。
+# 与 `bench-pf-load`/`bench-switch-load` 同一族（只用于 bench，不进判定表）。
+bench-fpu-off = []
 shell-interactive = ["a3-shell"]
 console-probe = ["handles"]
 # 变体（W5 S5d，BACKLOG §237）：init 真常驻——verdict 打完**不退出**，等到 init 自己收工才

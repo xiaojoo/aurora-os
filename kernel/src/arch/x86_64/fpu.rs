@@ -86,6 +86,14 @@ pub fn xcr0_valid() -> u64 {
 
 /// FPU 上下文管理是否可用。
 pub fn available() -> bool {
+    // **ADR-374**：`bench-fpu-off` 是 P1 对照用的运行时开关（默认关闭）。
+    //
+    // 它让换人点跳过 XSAVE/XRSTOR，从而量出「FPU 开 vs 关」的 P1 差值。
+    // **它不改 `init()` 的行为** —— CR0/CR4/XCR0 照旧设好（那是判据 F1/F2 要的），
+    // 只是换人时不做保存/恢复。这样两跑的内核镜像差异只有这一条分支。
+    if cfg!(feature = "bench-fpu-off") {
+        return false;
+    }
     AVAILABLE.load(Ordering::Acquire)
 }
 
