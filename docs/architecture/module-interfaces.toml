@@ -1169,7 +1169,7 @@ status = "部分落地"
 module_id = "capability"
 owner = "capability"
 layer = "core"
-source_modules = ["capability/handle", "capability/pipe"]
+source_modules = ["capability/handle", "capability/pipe", "capability/event"]
 public_api = [
   "handle::HErr",
   "handle::begin_write",
@@ -1224,6 +1224,17 @@ public_api = [
   "handle::grant_socket",
   "handle::grant_pipe",
 "handle::grant_surface",
+"event::EventError",
+"event::EventId",
+"event::add",
+"event::create",
+"event::ready",
+"event::release",
+"event::take",
+"event::live",
+"event::note_wake",
+"event::EventError",
+"handle::grant_event",
   "handle::pin_pipe",
   "pipe::End",
   "pipe::PipeError",
@@ -1388,18 +1399,18 @@ known_scc = [
   "capability->memory" = 27
   "capability->network" = 6
   "capability->storage" = 40
-  "capability->sync" = 4
-  "sched->arch" = 489
+  "capability->sync" = 5
+  "sched->arch" = 495
   "sched->boot" = 1
-  "sched->capability" = 196
+  "sched->capability" = 214
   "sched->diagnostics" = 11
   "sched->driver" = 38
   "sched->pci" = 3
   "sched->memory" = 250
   "sched->network" = 151
   "sched->storage" = 119
-  "sched->sync" = 31
-  "sched->time" = 28
+  "sched->sync" = 36
+  "sched->time" = 29
   "storage->arch" = 36
   "storage->driver" = 62
   "storage->sched" = 4

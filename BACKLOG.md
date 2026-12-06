@@ -28313,3 +28313,53 @@ fb_verdict = fbv if fbv != "PASS" else ("PASS" if not fb_bad else "CONTENT-MISMA
 - 保留一条 `asmap-probe` 用例（`KT_ASPACE_MAP_PROBE`）——它是**定位工具的固化**，
   以后这块再出问题，先跑它；它能分开"映射坏了"与"表面/循环坏了"。
 - 读数：`check` **32/32**。真机 0/51。
+
+## 620. G0.7 事件通知落地：92/93 号 + 76 号写复用（ADR-360，2026-12-06）【QEMU 五格判据全绿】
+
+- 新模块 `kernel/src/capability/event.rs`：`MAX_EVENTS=64`、`EventId{slot,gen}`、`EventState`（4 个原子量）。
+- 三个操作按 ADR-354 §2.2：`event_create`(92)、`event_wait`(93)、**写复用 76 号 `fd_write`**
+  （事件经 72 号装进 fd 表后天然是 fd，加一条 `ObjRef::Event` 臂比新开号少一份分叉）。
+- 三条计数器语义：**write 累加**（`checked_add`+CAS 循环，溢出**饱和**到 `u64::MAX` 并置 `saturated`，
+  **不回绕**）/ **read 取走并清零**（一次 `swap(0)`）/ **计数>0 只唤醒一个**（`wake_one` 不是 `wake_all`）。
+- `RANK_EVENT=19` 与 `RANK_PIPE` **同 rank、从不互相嵌套**；WAITQ 编号取 **10**（0 调度器、8/9 pipe）。
+- close/revoke **五处**逐处减引用，不靠通用兜底（`release_obj_ref` 被 `fs-open` 门控，事件不该依赖文件系统）。
+
+### 620a 判据五格（`run-21997`）
+
+```
+ev: E1初值0=true E2累加=true 取走清零=true E5饱和=true E7表满=true 在用=0 ⇒ true
+ktests: total=154 passed=154 failed=0   判定=PASS
+```
+
+| # | 判据 | 负样本 |
+|---|---|---|
+| E1 | 初值 0 + timeout=0 ⇒ 立刻回 0 | 当成"永久等" ⇒ HANG ⇒ 整跑超时红 |
+| E2 | 写 3 次 1，一次 take 回 3，再 take 回 0 | 累加改"置 1" ⇒ 回 1 ⇒ 红 |
+| — | take 后 peek 必须 0（取走清零的单线程半边） | — |
+| E5 | 初值 MAX 再写 1 ⇒ 仍 MAX 且 saturated | `wrapping_add` ⇒ 回绕到 0 ⇒ 红 |
+| E7 | 表满第 65 个 ⇒ `E_EXHAUSTED` | 映成 `E_INVALID` ⇒ 归因方向错 ⇒ 红 |
+
+### 620b **未验证的四条**（ADR-354 的 E3/E4/E6/E8）
+
+- E3（多等待者只唤醒一个）、E4（并发下取走总数==写入总数）、E6（第 17 个等待者）、
+  E8（close 时正在等的那位）**都没有判据**——它们要多线程或真实等待，而 ktest 单线程顺序执行。
+- **所以"只唤醒一个"与"原子取走清零"今天只有代码、没有证据。**
+- 不许把这片写成"eventfd 语义已实现"，它是"**单线程可证的那部分**已实现"。
+
+### 620c 一次未归因的 HANG
+
+- 同一份 ELF `fe318c9a563d`：`run-21996` HANG（240s 超时，日志停在 clock 之后）；
+  `run-21997` PASS。按纪律**不归因**。
+- 与 §618 记的那次 HANG 形状相同（都在 clock 之后），怀疑是既有长链抖动，但**没有证据**。
+
+### 620d 登记与读数
+
+- `capacity-baseline.toml`：`scan_roots` 加 `kernel/src/capability`，登记 `MAX_EVENTS=64`
+  （`is_tradeoff=true`：64 = 10 窗口 x 2 缓冲 + 壳 + 合成器 + 余量，一窗口要"帧完成"与"配置变更"两条源）。
+- `lock-order.md` 加 `RANK_EVENT|19` 行。
+- `module-interfaces.toml`：`capability.source_modules` 加 `capability/event`；public_api 加 9 条
+  （event 的 8 个 + `handle::grant_event`）；棘轮 `sched->arch` 495、`sched->capability` 214、
+  `sched->sync` 36、`sched->time` 29、`capability->sync` 5。
+- `check` **32/32**（`build/_check_ev6.txt`）。
+- **未决**：`fd_read` 的 Event 臂给了 `E_AGAIN` 但**没有非阻塞标志位**，与 pipe 的 `O_NONBLOCK` 不一致。
+  真机 0/51。

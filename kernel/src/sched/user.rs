@@ -363,6 +363,8 @@ pub const KIND_SOCKET: u32 = 9;
 pub const KIND_PIPE: u32 = 10;
 /// ADR-352：表面对象。
 pub const KIND_SURFACE: u32 = 11;
+/// ADR-354：事件对象。
+pub const KIND_EVENT: u32 = 12;
 
 /// `(major << 32) | (minor << 16) | features`。位一律**读回真实状态**，不读"我打算开"。
 pub fn abi_word() -> u64 {
@@ -1155,6 +1157,119 @@ fn sys_surface_destroy(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     0
 }
 
+
+// ---------------------------------------------------------------- ADR-354：事件通知
+
+/// 92：`event_create(init)` → 事件句柄。`init` 是计数器初值（**允许 0**）。
+#[cfg(feature = "handles")]
+#[inline(never)]
+fn sys_event_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    use crate::capability::{event, handle};
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let init = frame.rdi;
+    let id = match event::create(init) {
+        Ok(v) => v,
+        Err(event::EventError::Exhausted) => return E_EXHAUSTED,
+        Err(_) => return E_INVALID,
+    };
+    let rights = handle::RIGHT_READ | handle::RIGHT_WRITE | handle::RIGHT_DUP | handle::RIGHT_TRANSFER;
+    match handle::grant_event(owner, id, rights) {
+        Ok(h) => h.0,
+        Err(_) => {
+            // 句柄发不出去 ⇒ 引用要还，否则槽位泄漏。
+            let _ = event::release(id);
+            E_EXHAUSTED
+        }
+    }
+}
+
+/// 93：`event_wait(h, timeout_ms)` —— 计数 > 0 就**取走全部并清零**、立刻返回；
+/// 计数 == 0 就睡到超时或被写叫醒。返回取走的计数（超时回 0）。
+///
+/// `timeout_ms == 0` = **不阻塞**（立刻返回当前计数），与 Linux eventfd 的
+/// 非阻塞语义同口径，也是 ADR-354 判据 E1 的靶子。
+#[cfg(feature = "handles")]
+#[inline(never)]
+fn sys_event_wait(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    use crate::capability::{event, handle};
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let h = handle::Handle(frame.rdi);
+    let id = match handle::resolve(h, owner, handle::RIGHT_READ) {
+        Ok((handle::ObjRef::Event { id }, _)) => id,
+        Ok(_) => return E_DENIED,
+        Err(e) => return handle_err(e),
+    };
+    let timeout_ms = frame.rsi;
+    // 快路径：有计数就立刻取走，不进等待队列。
+    if event::ready(id) {
+        return match event::take(id) {
+            Ok(v) => v,
+            Err(_) => E_BAD_HANDLE,
+        };
+    }
+    if timeout_ms == 0 {
+        // 不阻塞：回 0（"这一瞬间没有计数"），不是错误。
+        return 0;
+    }
+    // 慢路径：进等待队列。谓词是"计数 > 0"；唤醒由 76 号的 Event 臂负责。
+    let Some(q) = crate::sync::wait_queue(EVENT_QID) else { return E_EXHAUSTED };
+    // 截止时刻用**微秒**（`timer::now_us()` 的刻度），把毫秒参数换算过来。
+    // 不用 `now_ms()`：那个函数不存在（我第一版写错了，编译时抓到）。
+    let now_us = crate::time::timer::now_us().unwrap_or(0);
+    let deadline = match timeout_ms.checked_mul(1000).and_then(|d| now_us.checked_add(d)) {
+        Some(v) => v,
+        None => u64::MAX,
+    };
+    match q.wait_while_until(EVENT_QID, || event::ready(id), deadline) {
+        Ok(crate::sync::WaitOutcome::Condition) => match event::take(id) {
+            Ok(v) => v,
+            Err(_) => E_BAD_HANDLE,
+        },
+        // 超时：回 0（不是错误——"没等到"与"等错了"要分开）。
+        Ok(crate::sync::WaitOutcome::TimedOut) => 0,
+        Err(crate::sync::WaitError::NoCapacity) => E_EXHAUSTED,
+        Err(_) => E_EXHAUSTED,
+    }
+}
+
+/// 事件等待队列编号。0 给调度器、8/9 给 pipe，这里用 **10**（ADR-354 §2.6）。
+#[cfg(feature = "handles")]
+const EVENT_QID: u8 = 10;
+
+/// 向事件对象累加计数（76 号 `fd_write` 的 Event 臂调用）。
+///
+/// 返回写入的字节数（8），失败返回错误码。长度**必须是 8 字节**——那是 u64 的宽度，
+/// 与 Linux eventfd 的 `write` 契约一致；不是 8 就拒，不猜。
+#[cfg(feature = "handles")]
+#[inline(never)]
+fn event_write(id: crate::capability::event::EventId, ptr: u64, len: usize) -> u64 {
+    use crate::capability::event;
+    if len != 8 {
+        return E_INVALID;
+    }
+    // 从用户态拷 8 字节（走既有的 copy_from_user，不自己拼指针）。
+    let mut buf = [0u8; 8];
+    match copy_from_user(ptr, &mut buf) {
+        Ok(8) => {}
+        Ok(_) => return E_INVALID,
+        Err(e) => return ptr_err_to_ret(e),
+    }
+    let n = u64::from_le_bytes(buf);
+    match event::add(id, n) {
+        Ok(_) => {
+            // 计数涨了 ⇒ 叫醒一个等待者（**只一个**：它会把计数全部取走）。
+            if let Some(q) = crate::sync::wait_queue(EVENT_QID) {
+                if q.wake_one() > 0 {
+                    event::note_wake();
+                }
+            }
+            8
+        }
+        Err(event::EventError::NoSuch) => E_BAD_HANDLE,
+        Err(_) => E_INVALID,
+    }
+}
+
 /// 13：把用户缓冲写进 VMO。512 字节一块搬（与 `sys_file_read` 同一手法，不按用户的数开缓冲）。
 /// **整段先校验长度**：放不下就一个字节都不写，不留"写了一半再报错"的中间态。
 #[cfg(feature = "handles")]
@@ -1633,6 +1748,8 @@ fn kind_of(o: &crate::capability::handle::ObjRef) -> u32 {
         crate::capability::handle::ObjRef::Pipe { .. } => KIND_PIPE,
         #[cfg(feature = "framebuffer")]
         crate::capability::handle::ObjRef::Surface { .. } => KIND_SURFACE,
+        #[cfg(feature = "handles")]
+        crate::capability::handle::ObjRef::Event { .. } => KIND_EVENT,
     }
 }
 
@@ -3337,6 +3454,30 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
                 { return E_OPNOTSUPP; }
             }
             file_read_h(h, frame.rsi, want)
+        }
+        ObjRef::Event { id } => {
+            // ADR-354 §2.2：写走 76 号累加计数；读走取走并清零。
+            // **不新开 SYS_EVENT_SET**：事件经 72 号装进 fd 表后天然是一个 fd，
+            // 给它加一条臂比新开一个号少一份"两种写路径"的分叉。
+            let want = frame.rdx as usize;
+            if write {
+                event_write(id, frame.rsi, want)
+            } else {
+                // 读：非阻塞语义（fd 读没有超时参数），有计数就取走。
+                match crate::capability::event::take(id) {
+                    Ok(v) => {
+                        if v == 0 { return E_AGAIN; }
+                        // 把一个 u64 写回用户缓冲（8 字节）。
+                        let buf = v.to_le_bytes();
+                        match copy_to_user(&buf, frame.rsi) {
+                            Ok(8) => 8,
+                            Ok(_) => E_INVALID,
+                            Err(e) => ptr_err_to_ret(e),
+                        }
+                    }
+                    Err(_) => E_BAD_HANDLE,
+                }
+            }
         }
         #[cfg(feature = "pipe")]
         ObjRef::Pipe { id, end } => {
@@ -5922,7 +6063,13 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_SURFACE_DESTROY => nosys(),
         SYS_HANDLE_SEND => nosys(),
         SYS_HANDLE_RECV => nosys(),
+        #[cfg(feature = "handles")]
+        SYS_EVENT_CREATE => sys_event_create(frame),
+        #[cfg(not(feature = "handles"))]
         SYS_EVENT_CREATE => nosys(),
+        #[cfg(feature = "handles")]
+        SYS_EVENT_WAIT => sys_event_wait(frame),
+        #[cfg(not(feature = "handles"))]
         SYS_EVENT_WAIT => nosys(),
         SYS_DISPLAY_INFO => nosys(),
         SYS_DISPLAY_PRESENT => nosys(),

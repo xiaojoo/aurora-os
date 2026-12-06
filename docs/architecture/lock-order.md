@@ -16,6 +16,7 @@
 | `RANK_HEAP` | 10 | `heap::Heap` 的光标/自由链表 | VMM(20)、PMM(30)、台账(40) | **ADR-081 后运行时增长已移出 HEAP**（走 GROW(4)，见上一行）；本行保留 VMM/PMM 是因为 `init()` 仍在持 HEAP 时增长（启动期单核，故意例外）。旧依据 `try_alloc → map_more_through → mm::map` 现在只适用于 `init()` | 否 |
 | `RANK_WRITEBUF` | 18 | AuroraFS 写缓冲表（`filesystem/aurorafs_writebuf.rs`，ADR-335） | （叶子：append/peek 都在锁内完成，不放锁调别的） | **ADR-335（2026-12-02）**：照抄 `RANK_PIPE(19)` 的形状 —— 18 < HANDLE(35)，`close` 在**放锁之后**才提交（绝不在 HANDLE 锁内写盘）。 | 否 |
 | `RANK_PIPE` | 19 | Pipe 表、4 KiB 环形缓冲、游标与端引用计数（`capability/pipe.rs`，ADR-279） | （叶子：状态变更后放锁，再 wake WAITQ(8/9)） | **ADR-279（2026-11-29）**：HANDLE(35) 只在锁内取 Pipe 引用，锁外调用 retain/release/read/write；WAITQ(5) 的条件只读原子 epoch/端计数，禁止 5→19 与 35→19。 | 否 |
+| `RANK_EVENT` | 19 | 事件对象表（`capability/event.rs`，ADR-354） | （叶子：create/release 只在锁内改表；count/refs 是原子量，读写不等锁） | **ADR-354（2026-12-06）**：与 `RANK_PIPE(19)` **同 rank、从不互相嵌套** —— 两者都由 `RANK_HANDLE(35)` 之下的句柄操作调用，内部不取任何别的锁。`wait_while_until` 用的 WAITQ(10) 只在 **放锁之后**才取。 | 否 |
 | `RANK_VMM` | 20 | 页表结构与 VA 保留登记表 | PMM(30)、台账(40) | `map`/`alloc_va_range` 内部要新页表页，走 `phys_alloc` | 否 |
 | `RANK_PMM` | 30 | 物理帧位图与 `free_frames` 计数 | 台账(40) | `phys_alloc`/`phys_free` 结束时记账 | 否 |
 | `RANK_HANDLE` | 35 | 用户句柄表（`kernel/src/handle.rs`，`handles` 特性） | 台账(40) | ADR-007 裁决 E（2026-11-07 批准，同日落地）：第一版对象是只读文件、**不持有页框** ⇒ 表锁内只许调台账、不许调 mm；盘 I/O 在锁外（取票/提交两段）。**P5c-1 起再加一条**：对象**活性判定**也在锁外（`resolve` 取完引用放锁，再判 `mm::aspace_live` ⇒ 那一步要取 VMM(20)）。负样本 M19：把判定留在 35 之内 ⇒ `L4 sync: 锁序违规，外层 rank=35 本次 rank=20` ⇒ EXCEPTION(39) | 否 |

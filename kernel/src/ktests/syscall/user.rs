@@ -579,10 +579,15 @@ fn t_syscall_abi_arms() -> bool {
     let surface_nrs = [SYS_SURFACE_CREATE, SYS_SURFACE_DESTROY];
     #[cfg(feature = "framebuffer")]
     let surface_nrs: [u64; 0] = [];
+    // ADR-354：92/93 在 `handles` 档**已实现**，与 88/89 同理移出"未实现"清单。
+    #[cfg(not(feature = "handles"))]
+    let event_nrs = [SYS_EVENT_CREATE, SYS_EVENT_WAIT];
+    #[cfg(feature = "handles")]
+    let event_nrs: [u64; 0] = [];
     let others = [SYS_HANDLE_SEND, SYS_HANDLE_RECV,
-                  SYS_EVENT_CREATE, SYS_EVENT_WAIT, SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT,
+                  SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT,
                   SYS_DISPLAY_ACQUIRE, SYS_DISPLAY_RELEASE];
-    for nr in surface_nrs.iter().chain(others.iter()).copied() {
+    for nr in surface_nrs.iter().chain(event_nrs.iter()).chain(others.iter()).copied() {
         let u = user::unknown_nr();
         let n = user::nosys_nr();
         f.rax = nr;
@@ -3570,3 +3575,99 @@ fn t_retx_payload() -> bool {
 #[cfg(feature = "handles")]
 ktest!(KT_RETX_PAYLOAD, t_retx_payload);
 
+/// ADR-354：事件通知的计数器语义。
+///
+/// ## 判据（对应 ADR-354 §5.1 的编号）
+///
+/// **E1** 初值 0 + `timeout=0` ⇒ 立刻回 0（不阻塞）；
+/// **E2** 写 3 次 1，一次 wait 回 **3**，再 wait 回 0；
+/// **E5** 饱和：初值 `u64::MAX` 再写 1 ⇒ 仍是 `u64::MAX` 且 `saturated=true`（不回绕）；
+/// **E7** 事件表满（第 65 个）⇒ `E_EXHAUSTED`，不是 `E_INVALID`；
+/// 外加"取走并清零是原子的"（连续 take 两次，第二次是 0）。
+///
+/// ## 负样本（怎么造这个错）
+///
+/// - 把 `add` 的 `checked_add` 换成 `wrapping_add` ⇒ E5 红（回绕到 0）；
+/// - 把 `take` 的 `swap(0)` 拆成"先 load 再 store" ⇒ 单线程下仍绿，
+///   **所以本条只能证语义、证不了并发**（并发要两线程，见 ADR-354 E4，今天没做）；
+/// - 把 `Exhausted` 映成 `E_INVALID` ⇒ E7 红（归因方向错）；
+/// - 把 `timeout_ms == 0` 当成"永久等" ⇒ E1 变 HANG ⇒ 整跑超时判红。
+#[cfg(feature = "handles")]
+fn t_event_basic() -> bool {
+    use crate::capability::event;
+
+    // ---- E1：初值 0，不阻塞
+    let id0 = match event::create(0) {
+        Ok(v) => v,
+        Err(_) => {
+            crate::log_fatal!("ev: 判据不成立 create(0) 失败");
+            return false;
+        }
+    };
+    let e1 = event::peek(id0) == Some(0) && event::take(id0) == Ok(0);
+
+    // ---- E2：写 3 次 1 ⇒ 一次取走得 3，再一次得 0
+    let _ = event::add(id0, 1);
+    let _ = event::add(id0, 1);
+    let _ = event::add(id0, 1);
+    let got3 = event::take(id0) == Ok(3);
+    let got0 = event::take(id0) == Ok(0);
+    let e2 = got3 && got0;
+
+    // ---- 原子性（单线程可证的半边）：take 之后 peek 必须是 0
+    let _ = event::add(id0, 7);
+    let took = event::take(id0) == Ok(7);
+    let cleared = event::peek(id0) == Some(0);
+    let atomicish = took && cleared;
+
+    // ---- E5：饱和不回绕
+    let id_max = match event::create(u64::MAX) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let _ = event::add(id_max, 1);
+    let e5 = event::peek(id_max) == Some(u64::MAX) && event::saturated(id_max);
+    let _ = event::release(id_max);
+
+    let _ = event::release(id0);
+
+    // ---- E7：表满回 Exhausted（不是 Invalid）
+    // 先记下当前在用数，好把它清回去。
+    let base = event::live_count();
+    let mut made: [Option<event::EventId>; event::MAX_EVENTS] = [None; event::MAX_EVENTS];
+    let mut n = 0usize;
+    let mut full_ok = true;
+    while n < event::MAX_EVENTS - base {
+        match event::create(0) {
+            Ok(id) => {
+                if let Some(s) = made.get_mut(n) { *s = Some(id); }
+                n += 1;
+            }
+            Err(_) => {
+                full_ok = false;
+                break;
+            }
+        }
+    }
+    let e7 = full_ok && matches!(event::create(0), Err(event::EventError::Exhausted));
+    // 清场
+    let mut k = 0usize;
+    while k < n {
+        if let Some(Some(id)) = made.get(k) {
+            let _ = event::release(*id);
+        }
+        k += 1;
+    }
+
+    let ok = e1 && e2 && atomicish && e5 && e7;
+    crate::log_info!(
+        "ev: E1初值0={} E2累加={} 取走清零={} E5饱和={} E7表满={} 在用={} ⇒ {}",
+        e1, e2, atomicish, e5, e7, event::live_count(), ok
+    );
+    if !ok {
+        crate::log_fatal!("ev: 判据不成立（E1/E2/原子/E5/E7 之一失败）");
+    }
+    ok
+}
+#[cfg(feature = "handles")]
+ktest!(KT_EVENT_BASIC, t_event_basic);

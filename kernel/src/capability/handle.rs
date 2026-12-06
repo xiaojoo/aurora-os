@@ -280,6 +280,9 @@ pub enum ObjRef {
     /// （ADR-179 记过同形：`[0u8; MAX_HANDLES]` 打穿内核栈）。
     #[cfg(feature = "framebuffer")]
     Surface { slot: u16, gen: u32 },
+    /// 事件对象（ADR-354）：对齐 eventfd 的 64 位计数器。本体住在 `capability::event` 的槽表。
+    #[cfg(feature = "handles")]
+    Event { id: crate::capability::event::EventId },
 }
 
 #[derive(Clone, Copy)]
@@ -1817,6 +1820,18 @@ pub fn grant_surface(owner: (usize, u32), slot: u16, gen: u32, rights: u32) -> R
     insert(g.get(), owner, rights, ObjRef::Surface { slot, gen })
 }
 
+/// 授一个事件句柄（ADR-354）。
+///
+/// `event::create` 已经把引用计数置 1，这里只发名字。
+#[cfg(feature = "handles")]
+pub fn grant_event(owner: (usize, u32), id: crate::capability::event::EventId, rights: u32) -> Result<Handle, HErr> {
+    if !crate::capability::event::live(id) {
+        return Err(note(HErr::NoSuch));
+    }
+    let mut g = TABLE.lock();
+    insert(g.get(), owner, rights, ObjRef::Event { id })
+}
+
 /// 给 Pipe 的一端发名字（ADR-279）。对象的初始端计数由 `pipe::create` 预留。
 #[cfg(feature = "pipe")]
 pub fn grant_pipe(owner: (usize, u32), id: crate::capability::pipe::PipeId, end: crate::capability::pipe::End, rights: u32) -> Result<Handle, HErr> {
@@ -2055,6 +2070,10 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
             }
         }
     }
+    // ADR-354：事件对象在 close 上减引用，归零释放槽位。
+    if let Some(ObjRef::Event { id }) = obj {
+        let _ = crate::capability::event::release(id);
+    }
     #[cfg(feature = "fs-open")]
     if let Some(node) = node {
         if !crate::filesystem::vfs_ro::close_node(&node) {
@@ -2241,6 +2260,10 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
                     crate::capability::pipe::End::Write => crate::capability::pipe::wake_readers(),
                 }
             }
+        }
+        // ADR-354：事件对象在 revoke 上减引用。
+        if let ObjRef::Event { id } = obj {
+            let _ = crate::capability::event::release(id);
         }
     }
     r
@@ -2785,6 +2808,12 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
                 if let Some(ObjRef::Vmo { slot }) = obj {
                     if nv < vmos.len() { vmos[nv] = slot; nv += 1; }
                 }
+                // ADR-354：事件对象在 revoke 上减引用（槽位归零时释放）。
+                // **放在这里而不是 `release_obj_ref`**：后者被 `fs-open` 门控，
+                // 而事件对象不该依赖文件系统特性。
+                if let Some(ObjRef::Event { id }) = obj {
+                    let _ = crate::capability::event::release(id);
+                }
                 #[cfg(feature = "fs-open")]
                 if let Some(obj) = obj {
                     collect_node(&mut nodes, &mut nn, release_obj_ref(t, obj));
@@ -2852,6 +2881,10 @@ pub fn preset_gen(slot: usize, gen: u64) {
     #[cfg(feature = "pipe")]
     if let Some(ObjRef::Pipe { id, end }) = obj {
         let _ = crate::capability::pipe::release(id, end);
+    }
+    // ADR-354：事件对象在 close 上减引用，归零释放槽位。
+    if let Some(ObjRef::Event { id }) = obj {
+        let _ = crate::capability::event::release(id);
     }
     #[cfg(feature = "fs-open")]
     if let Some(obj) = obj {

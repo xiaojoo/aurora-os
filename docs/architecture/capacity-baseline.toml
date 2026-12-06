@@ -39,7 +39,7 @@ note = "本文件不再以当前开发机为依据；改任何值先改对应 [[
 # 参与**双向**对账的根（ADR-350）。加入这里的根，它下面每个 `MAX_*: usize` 都必须登记。
 # 原来是写死 `kernel/src`；用户态与共享 crate 的容量因此**完全不受管**
 # （`MAX_SVCS=4` 改了没人咬、漂了没人知，AUI 方案 §4.3 的核对注点出过这一条）。
-scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src", "crates/host-fw/src", "crates/host-tcp/src", "crates/host-aurorafs/src", "crates/host-ui/src", "kernel/src/display"]
+scan_roots = ["kernel/src", "user/runtime/src", "crates/aui-core/src", "crates/host-svc-unit/src", "crates/host-fw/src", "crates/host-tcp/src", "crates/host-aurorafs/src", "crates/host-ui/src", "kernel/src/display", "kernel/src/capability"]
 # 非 `MAX_` 前缀、但**确实是我们选的容量**的名字（ADR-351）。
 # 名单里的每个名字都必须：在扫描范围内存在、值相等、且已登记 —— 漏登记会红。
 # 不做"名字里含 MAX/SLOTS/PAGES"的启发式：实测会卷进 38 个协议常量
@@ -708,3 +708,15 @@ linux_source = "无直接对应：Linux 用 scatter-gather 表（drm_gem_object 
 reason = "单表面的段数上限 = ceil(1000 / SEG_PAGES=64) = 16。分段是退化而不是失败的手段：一次要 1000 页连续块在 1 GiB 机器刚启动时大概率能拿到，跑一会儿之后不保证；分段让找不到大块退化成多几次分配，而不是整块放弃。代价：每次 aspace_map_slot 仍受 MAX_AS_MAP_PAGES=16 限制，整块映射要 63 次调用（写进 ADR-352 §4 负面，不藏）。"
 is_tradeoff = true
 cost = "SegRef 16 B x 16 = 256 B/表面；20 表面 ≈ 5 KiB（含在 MAX_SURFACES 的 cost 里）"
+
+# ADR-354：事件通知对象（对齐 Linux eventfd 的 64 位计数器）。
+
+[[const]]
+kernel_const = "MAX_EVENTS"
+value = 64
+section = "ipc"
+source_root = "kernel/src/capability"
+linux_source = "fs/eventfd.c：Linux 的 eventfd 无编译期上限（每个 eventfd_ctx 动态分配，受 RLIMIT_NOFILE 与内存约束）"
+reason = "AUI §2.4 裁决要 eventfd 语义。64 = 10 窗口 x 2 缓冲 + 壳 + 合成器 + 余量；与 MAX_PIPES=16 相比大 4 倍，因为一个窗口要“帧完成“与“配置变更“两条独立事件源。表项每条约 40 B（4 个原子量 + 元数据）⇒ 64 x 40 = 2.5 KiB 静态表，可忽略。超限回 E_EXHAUSTED（表就这么大，不是参数错）。"
+is_tradeoff = true
+cost = "EventState x 64 ≈ 2.5 KiB（.bss）+ 一张锁保护的计数表"
