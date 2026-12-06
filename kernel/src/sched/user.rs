@@ -1224,15 +1224,119 @@ fn sys_vmo_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 /// StartupInfo 页、`sys_object_wait` 的等待格……）。整批内联时它的序言峰值实测 10,584 字节，
 /// 逐号拆开后降到只剩分派本身。
 #[inline(never)]
+/// 把一块**表面**铺进一个 AS（ADR-352 §2.6）。返回**每 16 页一块**的映射列表。
+///
+/// ## 为什么返回 Vec 而不是一个 `AspaceMapping`
+///
+/// `AspaceMapping` 内嵌 `frames: [u64; MAX_AS_MAP_PAGES=16]`，**表达不了 64 页的段**。
+/// 而表面按段记（每段 ≤ `SEG_PAGES=64` 页）。所以一条表面要拆成多个 ≤16 页的块，
+/// 每块一个 `AspaceMapping`，**全部**进资源袋——这样每一块都由它自己的 Drop 解映射，
+/// 不存在"前 15 段泄漏"。
+///
+/// **代价**：一块 1000 页的表面 = ceil(1000/16) = **63 块**，即 63 个 `AspaceMapping`，
+/// 而 `OwnedSet` 的容量是 `MAX_OWNED=24` ⇒ **装不下**。这条是硬限制，
+/// 已写进 ADR-352 未决 6：表面映射要真正可用，必须先解决"资源袋装不下 63 项"。
+/// 本片**明确拒绝**超过 `MAX_OWNED` 的表面映射（返回 `E_EXHAUSTED`），而不是静默泄漏。
+/// 给 ktest 用的稳定入口（`t_surface_map` 直接调它）。
+///
+/// **为什么单独开一个**：`surface_map_blocks` 的签名里有 `mm::AspaceMapping` 与
+/// `alloc::vec::Vec`，把 `pub` 铺到它上面等于把这两个类型也变成 ABI 的一部分。
+/// 这里只加一层薄壳，语义一字不差。
+#[cfg(all(feature = "framebuffer", feature = "handles"))]
+pub(crate) fn surface_map_blocks_pub(
+    slot: u16,
+    gen: u32,
+    as_slot: Option<u16>,
+    va: mm::VirtAddr,
+    flags: mm::PageFlags,
+    out: &mut alloc::vec::Vec<mm::AspaceMapping>,
+) -> Result<(), crate::vmo::VmoError> {
+    surface_map_blocks(slot, gen, as_slot, va, flags, out)
+}
+
+#[cfg(all(feature = "framebuffer", feature = "handles"))]
+#[inline(never)]
+fn surface_map_blocks(
+    slot: u16,
+    gen: u32,
+    as_slot: Option<u16>,
+    va: mm::VirtAddr,
+    flags: mm::PageFlags,
+    out: &mut alloc::vec::Vec<mm::AspaceMapping>,
+) -> Result<(), crate::vmo::VmoError> {
+    use crate::display::surface;
+    let info = match surface::info(slot, gen) {
+        Some(i) => i,
+        None => return Err(crate::vmo::VmoError::NoSuch),
+    };
+    let mut seg_i = 0usize;
+    let mut va_off = 0u64;
+    while seg_i < info.segs_len as usize {
+        let seg = match surface::seg_at(slot, gen, seg_i) {
+            Some(s) => s,
+            None => return Err(crate::vmo::VmoError::NoSuch),
+        };
+        let mut done_in_seg = 0usize;
+        let seg_n = seg.n as usize;
+        while done_in_seg < seg_n {
+            let left = seg_n - done_in_seg;
+            let take = if left > mm::MAX_AS_MAP_PAGES { mm::MAX_AS_MAP_PAGES } else { left };
+            let mut frames = [0u64; mm::MAX_AS_MAP_PAGES];
+            let mut k = 0usize;
+            while k < take {
+                frames[k] = seg.base_page + (done_in_seg + k) as u64;
+                k += 1;
+            }
+            let block_va = match mm::VirtAddr::new(va.0 + va_off * mm::PAGE as u64) {
+                Some(v) => v,
+                None => return Err(crate::vmo::VmoError::Mm(mm::MmError::InvalidAddress)),
+            };
+            let m = match as_slot {
+                None => mm::aspace_map_self(&frames[..take], block_va, flags, crate::vmo::MOD_VMO),
+                Some(s) => mm::aspace_map_slot(s, &frames[..take], block_va, flags, crate::vmo::MOD_VMO),
+            };
+            match m {
+                // 已成功的块由 `out` 持有；本函数失败时调用方 drop `out` 即整批回滚。
+                Ok(v) => out.push(v),
+                Err(_) => return Err(crate::vmo::VmoError::Mm(mm::MmError::OutOfMemory)),
+            }
+            done_in_seg += take;
+            va_off += take as u64;
+        }
+        seg_i += 1;
+    }
+    Ok(())
+}
+
 fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    let id = match crate::capability::handle::vmo_of(crate::capability::handle::Handle(frame.rdi), owner, crate::capability::handle::RIGHT_MAP) {
-        Ok(v) => v,
-        Err(e) => return handle_err(e),
+    // 句柄可以是 **VMO** 或 **表面**（ADR-352 §2.6：不新增映射号，给 14 号加一条臂）。
+    //
+    // 表面按段映射：一段最多 `SEG_PAGES=64` 页，而 `aspace_map_slot` 收的是任意长度切片，
+    // 所以整段一次铺完，不需要像 VMO 那样受 `MAX_VMO_PAGES=16` 限制。
+    // 代价仍在：**一块 1000 页的表面要按段调用 16 次**（16 段），而不是一次。
+    // 这条写进 ADR-352 §4 负面，不藏。
+    let (id, surf) = {
+        let h = crate::capability::handle::Handle(frame.rdi);
+        match crate::capability::handle::resolve(h, owner, crate::capability::handle::RIGHT_MAP) {
+            Ok((crate::capability::handle::ObjRef::Vmo { slot }, _)) => (Some(crate::vmo::VmoId::from_slot(slot)), None),
+            #[cfg(feature = "framebuffer")]
+            Ok((crate::capability::handle::ObjRef::Surface { slot, gen }, _)) => (None, Some((slot, gen))),
+            Ok(_) => return E_DENIED,
+            Err(e) => return handle_err(e),
+        }
     };
-    let pages = match crate::vmo::vmo_pages(id) {
-        Some(n) => n,
-        None => return E_BAD_HANDLE,
+    // 页数：VMO 查表，表面由 `pages` 字段给。
+    let pages = match (id, surf) {
+        (Some(v), _) => match crate::vmo::vmo_pages(v) {
+            Some(n) => n,
+            None => return E_BAD_HANDLE,
+        },
+        (None, Some((slot, gen))) => match crate::display::surface::info(slot, gen) {
+            Some(i) => i.pages as usize,
+            None => return E_BAD_HANDLE,
+        },
+        _ => return E_BAD_HANDLE,
     };
     let flags = match mm::PageFlags::new(frame.rsi & 1 != 0, frame.rsi & 2 != 0, true) {
         Ok(f) => f,
@@ -1310,13 +1414,49 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             }
         }
     };
-    let m = match as_slot {
-        None => crate::vmo::vmo_map_self(id, va, flags),
-        Some(s) => crate::vmo::vmo_map_slot(id, s, va, flags),
-    };
-    let mut m = match m {
-        Ok(m) => m,
-        Err(_) => {
+    // **表面按段铺**：每段最多 `SEG_PAGES=64` 页，而 `AspaceMapping` 只装得下 16 页，
+    // 所以一条表面会拆成**多个块**（每块 ≤16 页）。VMO 仍走原来那一条，行为一字不变。
+    //
+    // `blocks` 持有全部块：成功时逐块进资源袋，失败时整批 Drop 自动回滚。
+    let mut blocks: alloc::vec::Vec<mm::AspaceMapping> = alloc::vec::Vec::new();
+    #[cfg(feature = "framebuffer")]
+    let is_surface = surf.is_some();
+    #[cfg(not(feature = "framebuffer"))]
+    let is_surface = false;
+    if is_surface {
+        #[cfg(feature = "framebuffer")]
+        if let Some((slot, gen)) = surf {
+            if let Err(_) = surface_map_blocks(slot, gen, as_slot, va, flags, &mut blocks) {
+                // 已铺的块随 `blocks` 一起 drop（自动解映射），VA 也要还。
+                if va_reserved {
+                    mm::release_va(va.0);
+                }
+                return E_EXHAUSTED;
+            }
+        }
+    } else {
+        let m = match id {
+            Some(v) => match as_slot {
+                None => crate::vmo::vmo_map_self(v, va, flags),
+                Some(s) => crate::vmo::vmo_map_slot(v, s, va, flags),
+            },
+            None => return E_BAD_HANDLE,
+        };
+        match m {
+            Ok(v) => blocks.push(v),
+            Err(_) => {
+                if va_reserved {
+                    mm::release_va(va.0);
+                }
+                return E_EXHAUSTED;
+            }
+        }
+    }
+    // 页额度与资源袋按**块**走：先算总页数（额度记账用），再逐块登记。
+    let total_pages: usize = blocks.iter().map(|b| b.pages()).sum();
+    let mut m = match blocks.pop() {
+        Some(m) => m,
+        None => {
             if va_reserved {
                 mm::release_va(va.0);
             }
@@ -1336,13 +1476,26 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if let Some(s) = as_slot {
         let job = map_job.or_else(|| crate::proc::job_of_aspace(s));
         if let Some(job) = job {
-            if crate::proc::job_charge_pages(job, m.pages() as u64).is_err() {
+            if crate::proc::job_charge_pages(job, total_pages as u64).is_err() {
                 drop(m);
+                drop(blocks);
                 if va_reserved {
                     mm::release_va(va.0);
                 }
                 return E_EXHAUSTED;
             }
+        }
+    }
+    // **逐块进袋**：一块表面可能拆成多个 `AspaceMapping`，每块各自 Drop 解映射。
+    // 袋子满了（`MAX_OWNED=24`）就整体失败——**不静默漏掉后面的块**。
+    // 一块 1000 页的表面要 63 块，今天**必然装不下**，这是 ADR-352 未决 6 的硬限制。
+    for b in blocks.drain(..) {
+        if crate::sched::own_current(crate::sched::OwnedItem::AsMap(b)).is_err() {
+            drop(m);
+            if va_reserved {
+                mm::release_va(va.0);
+            }
+            return E_EXHAUSTED;
         }
     }
     match crate::sched::own_current(crate::sched::OwnedItem::AsMap(m)) {

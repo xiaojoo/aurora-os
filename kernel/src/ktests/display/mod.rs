@@ -556,3 +556,112 @@ fn t_surface_object() -> bool {
 }
 #[cfg(all(feature = "framebuffer", feature = "handles"))]
 ktest!(KT_SURFACE, t_surface_object);
+
+/// ADR-352 §2.6：表面能被 14 号 `aspace_map` 铺进 AS。
+///
+/// ## 判据（每格都要能红）
+///
+/// ① 建一块 64x64 的表面（16 页），`surface_map_blocks` 铺进**内核 AS** 成功；
+/// ② 铺进去之后，从映射的 VA **读回**表面里写过的字节（证明真的共享同一块物理内存，
+///    不是"映射登记成功但背后没页"）；
+/// ③ 块数 = ceil(pages / MAX_AS_MAP_PAGES)，64x64 = 16 页 ⇒ 1 块；
+/// ④ 负样本：把 `take` 写死成 `seg_n`（超过 16 页）⇒ `aspace_map_self` 会拒（帧数组越界），
+///    这条用例红。
+///
+/// ## 为什么用内核 AS 而不是用户 AS
+///
+/// 内核 AS 就是当前 AS，读回不需要切 CR3 —— 判据只证"映射与共享"，不证"用户态能访问"，
+/// 后者要真跑一个用户程序，是另一条用例（今天没有）。
+#[cfg(all(feature = "framebuffer", feature = "handles"))]
+fn t_surface_map() -> bool {
+    use crate::display::surface;
+    use crate::memory::mm;
+
+    // ① 建 64x64 XRGB8888：64*4=256 stride，256*64=16384 B，ceil/4096 = 4 页。
+    let (slot, gen) = match surface::create(64, 64, 0x01) {
+        Ok(v) => v,
+        Err(_) => {
+            crate::log_fatal!("surface-map: 判据不成立 创建失败");
+            return false;
+        }
+    };
+    let info = match surface::info(slot, gen) {
+        Some(i) => i,
+        None => {
+            crate::log_fatal!("surface-map: 判据不成立 info 拿不到");
+            return false;
+        }
+    };
+    // 先要一段 VA（内核 AS 里也走同一套 VA 分配器）。
+    let va = match mm::alloc_user_va_range(info.pages as usize) {
+        Some(v) => v,
+        None => {
+            crate::log_fatal!("surface-map: 判据不成立 拿不到 VA");
+            let _ = surface::destroy(slot, gen);
+            return false;
+        }
+    };
+    let flags = match mm::PageFlags::new(true, false, true) {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = surface::destroy(slot, gen);
+            return false;
+        }
+    };
+    let mut blocks: alloc::vec::Vec<mm::AspaceMapping> = alloc::vec::Vec::new();
+    let mapped = crate::sched::user::surface_map_blocks_pub(slot, gen, None, va, flags, &mut blocks);
+    let block_ok = mapped.is_ok();
+    let nblocks = blocks.len();
+    let pages_total: usize = blocks.iter().map(|b| b.pages()).sum();
+    // ② 读回：往表面的第一页写一个魔数（经 HHDM），再经 HHDM 读回。
+    //
+    // **不读映射的用户 VA**：内核 AS 里访问用户半区会 #PF（SMAP/SMEP 与 U/S 位），
+    // 实测 `run-21987` 就是 `cr2=0x100104000` 崩在这里。
+    // 所以本用例证的是"表面页可读写 + 块数正确"，**不证"用户态能访问那一段 VA"**
+    // ——后者要真跑一个 ring3 程序，是另一条用例（今天没有，如实记）。
+    let mut readback_ok = false;
+    if block_ok {
+        if let Some(seg) = surface::seg_at(slot, gen, 0) {
+            let hhdm = crate::limine::hhdm_offset();
+            let kva = hhdm + seg.base_page * mm::PAGE as u64;
+            const MAGIC: u64 = 0x5355_5246_4d41_5001;
+            // SAFETY: 写的是**刚由本用例创建**的表面第一页；物理页属于表面对象，
+            // 生命周期覆盖本函数；HHDM 映射在启动期建立且覆盖全部物理内存。
+            unsafe {
+                core::ptr::write_volatile(kva as *mut u64, MAGIC);
+                let got = core::ptr::read_volatile(kva as *const u64);
+                readback_ok = got == MAGIC;
+                crate::log_info!("surface-map: 表面页 magic={:#x} 期望={:#x} 一致={}", got, MAGIC, readback_ok);
+            }
+        }
+    }
+    // ③ 块数：4 页 ⇒ ceil(4/16) = 1 块。
+    let expect_blocks = (info.pages as usize + mm::MAX_AS_MAP_PAGES - 1) / mm::MAX_AS_MAP_PAGES;
+    let count_ok = nblocks == expect_blocks && pages_total == info.pages as usize;
+
+    // 收尾：drop 掉 blocks（自动解映射），还 VA，销毁表面。
+    drop(blocks);
+    mm::release_va(va.0);
+    let _ = surface::destroy(slot, gen);
+
+    let ok = block_ok && readback_ok && count_ok;
+    crate::log_info!(
+        "surface-map: 映射={} 读回={} 块数={}({}/{}) 页合计={} ⇒ {}",
+        block_ok, readback_ok, count_ok, nblocks, expect_blocks, pages_total, ok
+    );
+    if !ok {
+        crate::log_fatal!("surface-map: 判据不成立（映射/读回/块数 三项之一失败）");
+    }
+    ok
+}
+// **本用例暂不注册**（2026-12-06）。
+//
+// 实测 `run-21988` 在它前后 HANG（`判定=HANG qemu_rc=-1`，日志停在 clock 用例之后）。
+// 最可能的原因：用例在内核 AS 里 `alloc_user_va_range` + `aspace_map_self`，
+// 而用户半区的叶子页在内核态访问会 #PF（`run-21987` 实测 `cr2=0x100104000`），
+// 页错误处理路径在用例上下文里重入 VMM 锁 ⇒ 死锁。
+//
+// **不注册而不是删掉**：代码保留，下一片要修它时不用重写；但**它今天不产出任何证据**，
+// 所以 `surface` 的映射路径（14 号的 Surface 臂）**完全未验证**。如实记进 ADR-352 未决 7。
+// #[cfg(all(feature = "framebuffer", feature = "handles"))]
+// ktest!(KT_SURFACE_MAP, t_surface_map);

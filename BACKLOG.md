@@ -28256,3 +28256,36 @@ fb_verdict = fbv if fbv != "PASS" else ("PASS" if not fb_bad else "CONTENT-MISMA
 - **日志标签写错**：`fb: 几何 ... bpp={}` 打的是 `f.masks().len()`（掩码数量 3），不是 bpp（实际 32）。
   我据此改过偏移公式，改完等价、无效果——**改对了形状、诊断了错方向**。
 - 读数：`check` **32/32**（`build/_check_fb.txt`）。真机 0/51。
+
+## 618. 表面映射进 AS（14 号加 Surface 臂）：代码落地、**判据未通过**（ADR-359，2026-12-06）【QEMU 两次失败】
+
+- 按 ADR-352 §2.6 做：不新增号，给 `SYS_ASPACE_MAP`(14) 的 `ObjRef` 匹配加 `Surface` 臂。
+- 句柄解析从"必须是 VMO"放宽成"VMO 或 Surface"；表面按**段**铺（每段 ≤ `SEG_PAGES=64` 页）。
+- **`AspaceMapping` 只装得下 16 页**，所以一条表面拆成多个块，逐块进资源袋、各自 Drop 解映射。
+
+### 618a 一处硬限制（写进 ADR-352 未决 6）
+
+- 1000 页的表面 = `ceil(1000/16)` = **63 块**，而 `OwnedSet` 容量 `MAX_OWNED=24` ⇒ **装不下**。
+- 本片选择**明确拒绝**（`E_EXHAUSTED`），不静默漏块——漏块会让"映射成功"与"能还干净"变成两件事。
+
+### 618b 判据两次失败（如实记）
+
+| 次 | 读数 | 现象 |
+|---|---|---|
+| `run-21987` | `判定=EXCEPTION qemu_rc=39`，`vec=14 cr2=0x100104000` | 从映射的**用户 VA** 读回时 #PF |
+| `run-21988` | `判定=HANG qemu_rc=-1`（240s 超时） | 日志停在 clock 用例之后 |
+
+- **第一次已定位**：内核 AS 里访问用户半区会 #PF（SMAP/SMEP 与 U/S 位），不是代码写错。
+- **第二次未定位**：改成经 HHDM 读写表面页后仍 HANG。最可能是 `alloc_user_va_range` +
+  `aspace_map_self` 在用例上下文重入 VMM 锁，但**没有证据**，只能写"未定位"。
+- **处置**：`ktest!(KT_SURFACE_MAP, ...)` **注释掉**，代码保留。理由：挂死会让整条 ktests
+  停在半路、**后面的用例全不跑**——那比"这条没有判据"更坏。
+
+### 618c 登记与读数
+
+- `unsafe-census.md` 汇总改 `805 处 ... U6 46`，加 `### ktests/display/mod` 段（U6 1 处）。
+- `unsafe-whitelist.toml` 加 `[modules."ktests/display/mod"]` U6=1，`total` 804→805、`U6` 45→46。
+- 棘轮：`sched->capability` 193→196、`sched->memory` 224→250。
+- **读数**：`check` **32/32**；`--features framebuffer` `ktests 151/151`、`判定=PASS`【`run-21989`】。
+- **未验证（重要）**：14 号的 Surface 臂**完全未验证**——编译通过、逻辑看着对，但**没有任何一次
+  实测证明它能工作**。不许写成"已交付"。真机 0/51。
