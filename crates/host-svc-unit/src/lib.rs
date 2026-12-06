@@ -564,6 +564,91 @@ fn first_pending(done: &[bool; NEEDS_MAX_MAX], n: usize) -> usize {
     0
 }
 
+
+// ---------------------------------------------------------------- ADR-391：预算闸
+
+/// 一个服务的预算（从 [`Unit`] 取）。
+///
+/// **0 表示未声明** —— 与 `parse_unit` 的语义一致（`mem_mib=0` 在解析期就被拒，
+/// 所以「0」只可能是「没写这个键」）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// 内存上限（MiB）；0 = 未声明。
+    pub mem_mib: u32,
+    /// CPU 上限（百分比）；0 = 未声明。
+    pub cpu_pct: u32,
+}
+
+impl Budget {
+    /// 从单元取预算。
+    pub const fn of(u: &Unit) -> Self {
+        Self { mem_mib: u.mem_mib(), cpu_pct: u.cpu_pct() }
+    }
+
+    /// 两项都没声明。
+    pub const fn is_unlimited(&self) -> bool {
+        self.mem_mib == 0 && self.cpu_pct == 0
+    }
+}
+
+/// 当前用量（由调用方传入**实测值**，本模块不猜）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    /// 已用内存（MiB）。
+    pub mem_mib: u32,
+    /// 已用 CPU（百分比）。
+    pub cpu_pct: u32,
+}
+
+/// 拒绝原因。**必须能区分是哪一项超了** —— 只说「超预算」会让排错变成猜。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverBudget {
+    /// 内存超限。
+    Mem,
+    /// CPU 超限。
+    Cpu,
+}
+
+/// **ADR-391**：判断「再加上这个服务的预算会不会超」。
+///
+/// ## 六条语义（对应判据 B1–B6）
+///
+/// | 情况 | 结果 |
+/// |---|---|
+/// | 预算两项都是 0（未声明） | **放行**（无限制就是无限制 —— 判据 B1） |
+/// | 只声明内存 | 只查内存（判据 B6） |
+/// | 内存超 | `Err(Mem)` |
+/// | CPU 超 | `Err(Cpu)` |
+/// | 两项都超 | **`Err(Mem)`**（顺序固定，判据 B4） |
+/// | 正好等于上限 | **放行**（`<=` 不是 `<` —— 判据 B5） |
+///
+/// **为什么「正好等于」放行**：预算语义是「不许超过」而不是「必须小于」。
+/// 写成 `<` 会让 `mem_mib=128` 的服务在用量 128 时起不来 —— 那是差一格的 bug。
+pub fn admit(budget: &Budget, used: &Usage) -> Result<(), OverBudget> {
+    // **未声明 = 不限制**（判据 B1）。0 不是「零预算」，是「没写这个键」。
+    if budget.is_unlimited() {
+        return Ok(());
+    }
+    // 内存先判（判据 B4：两项都超时报内存）。
+    if budget.mem_mib != 0 && used.mem_mib > budget.mem_mib {
+        return Err(OverBudget::Mem);
+    }
+    if budget.cpu_pct != 0 && used.cpu_pct > budget.cpu_pct {
+        return Err(OverBudget::Cpu);
+    }
+    Ok(())
+}
+
+/// 拒绝原因的可读名（日志用）。
+impl OverBudget {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            OverBudget::Mem => "内存",
+            OverBudget::Cpu => "CPU",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! 解析层自己的用例。**只测解析**：`Breaker`/`on_exit` 在 `host-svc` 里，那些用例也跟着留在那边
@@ -759,4 +844,80 @@ mod tests {
         // 这条把"我们**没有**支持段头"钉成事实，免得下次有人以为它 work。
         assert!(matches!(with("[budget]\nmem_mib=128\n"), Err(ParseErr::NoEquals)));
     }
+
+    // ---------------------------------------------------------------- ADR-391：预算闸
+
+    use crate::{admit, Budget, OverBudget, Usage};
+
+    /// **B1：未声明预算 ⇒ 永不放行拒绝。**
+    ///
+    /// 0 是「没写这个键」，不是「零预算」。把 0 当零预算会让**所有**没写预算的服务
+    /// 都起不来 —— 那是灾难级的语义反转。
+    #[test]
+    fn b1_unlimited_always_admits() {
+        let none = Budget { mem_mib: 0, cpu_pct: 0 };
+        assert!(none.is_unlimited());
+        // 无论用量多大都放行
+        assert_eq!(admit(&none, &Usage { mem_mib: 0, cpu_pct: 0 }), Ok(()));
+        assert_eq!(admit(&none, &Usage { mem_mib: 99999, cpu_pct: 100 }), Ok(()));
+    }
+
+    /// **B2：内存超限 ⇒ `Mem`。**
+    #[test]
+    fn b2_mem_over() {
+        let b = Budget { mem_mib: 128, cpu_pct: 0 };
+        assert_eq!(admit(&b, &Usage { mem_mib: 129, cpu_pct: 0 }), Err(OverBudget::Mem));
+    }
+
+    /// **B3：CPU 超限 ⇒ `Cpu`。**
+    #[test]
+    fn b3_cpu_over() {
+        let b = Budget { mem_mib: 0, cpu_pct: 50 };
+        assert_eq!(admit(&b, &Usage { mem_mib: 0, cpu_pct: 51 }), Err(OverBudget::Cpu));
+    }
+
+    /// **B4：两项都超 ⇒ 报内存（顺序固定）。**
+    #[test]
+    fn b4_both_over_reports_mem() {
+        let b = Budget { mem_mib: 128, cpu_pct: 50 };
+        assert_eq!(
+            admit(&b, &Usage { mem_mib: 200, cpu_pct: 90 }),
+            Err(OverBudget::Mem),
+            "两项都超时必须报内存（顺序固定，便于排错）"
+        );
+    }
+
+    /// **B5：正好等于上限 ⇒ 放行（`<=` 不是 `<`）。**
+    #[test]
+    fn b5_exact_limit_admits() {
+        let b = Budget { mem_mib: 128, cpu_pct: 50 };
+        assert_eq!(admit(&b, &Usage { mem_mib: 128, cpu_pct: 50 }), Ok(()), "正好等于必须放行");
+        // 差一 MiB 也放行
+        assert_eq!(admit(&b, &Usage { mem_mib: 127, cpu_pct: 49 }), Ok(()));
+        // 超一 MiB 拒绝
+        assert_eq!(admit(&b, &Usage { mem_mib: 129, cpu_pct: 50 }), Err(OverBudget::Mem));
+    }
+
+    /// **B6：只声明内存 ⇒ 只管内存，CPU 不受限。**
+    #[test]
+    fn b6_only_mem_declared() {
+        let b = Budget { mem_mib: 128, cpu_pct: 0 };
+        // CPU 用到 100% 也不该被拦（没声明就不管）
+        assert_eq!(admit(&b, &Usage { mem_mib: 100, cpu_pct: 100 }), Ok(()));
+        // 但内存超了要拦
+        assert_eq!(admit(&b, &Usage { mem_mib: 129, cpu_pct: 0 }), Err(OverBudget::Mem));
+    }
+
+    /// 额外：`Budget::of` 从 Unit 取值；`OverBudget::tag` 可读。
+    #[test]
+    fn extra_budget_of_and_tag() {
+        let u = with("mem_mib=256\ncpu_pct=25\n").unwrap();
+        let b = Budget::of(&u);
+        assert_eq!(b.mem_mib, 256);
+        assert_eq!(b.cpu_pct, 25);
+        assert!(!b.is_unlimited());
+        assert_eq!(OverBudget::Mem.tag(), "内存");
+        assert_eq!(OverBudget::Cpu.tag(), "CPU");
+    }
+
 }
