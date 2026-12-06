@@ -10115,6 +10115,52 @@ def check_timer_window(log: str, src: Path) -> tuple[list[str], str]:
                  f"全跑投出={d_all} recurring={mrec.group(1) if mrec else '?'}")
 
 
+def check_fs_open_atomic() -> list[str]:
+    """**ADR-388 判据 A3**：`fs_open` 的写意图分支不许「先探测再提交」。
+
+    ## 这条门禁防什么
+
+    旧实现是两步：先 `aurora::open(..)` 探测存在性，再 `aurora::write_file(..)` 建占位。
+    【实测】那有两类问题：
+
+    ① SMP 下探测与提交之间可能被抢占，另一核同时建同名文件 ⇒ 两边都判「不存在」；
+    ② **`matches!(open(..), Ok(_))` 把 `Err(Io)` 也判成「不存在」**——真正的 IO 错误
+       被掩盖成一个创建尝试。这是最坏的一条。
+
+    ## 判据
+
+    在 `fs_open.rs` 的写意图分支里，**不许出现 `aurora::open(` 的探测式调用**；
+    只许一次 `write_file`，用 `WriteError::AlreadyExists` 区分「已存在」。
+    """
+    src = ROOT / "kernel" / "src" / "filesystem" / "fs_open.rs"
+    if not src.is_file():
+        return ["缺 kernel/src/filesystem/fs_open.rs（ADR-388 判据 A3 的判据对象）"]
+    text = src.read_text(encoding="utf-8", errors="replace")
+    bad: list[str] = []
+    # 只在写意图分支附近找（`OPEN_WRITE` 之后到 `return match` 之前）。
+    marker = '#[cfg(feature = "aurorafs-rw")]\n        if flags == OPEN_WRITE {'
+    if marker not in text:
+        return ["fs_open.rs 里找不到 `if flags == OPEN_WRITE {`（判据锚点变了，改代码要连这里一起改）"]
+    # **锚点必须带 `#[cfg(feature = "aurorafs-rw")]` 前缀**：`fs_open.rs` 里有**三处**
+    # `if flags == OPEN_WRITE {`（多个后端），只有 Aurora 那处带这个 cfg。
+    # 实测：只用 `if flags == OPEN_WRITE {` 会取到第一处，区间跨过整个文件 ——
+    # 判据看起来在跑，实际检查的是别的后端。
+    start = text.index(marker)
+    end = text.index("return match crate::filesystem::aurorafs::open", start)
+    seg = text[start:end]
+    if "aurorafs::open(&disk" in seg:
+        bad.append(
+            "fs_open 的写意图分支里仍有 `aurorafs::open(&disk` 探测调用 —— "
+            "那是「先探测再提交」，ADR-388 判据 A3 禁止（探测与提交之间不原子，"
+            "且 `matches!(open(..), Ok(_))` 会把 IO 错误当成「不存在」）"
+        )
+    if "WriteError::AlreadyExists" not in seg:
+        bad.append(
+            "fs_open 的写意图分支没有区分 `WriteError::AlreadyExists` —— "
+            "「已存在」是正常的覆盖意图，不该报错（ADR-388 判据 A2）"
+        )
+    return bad
+
 def check_doc_numbers() -> list[str]:
     script = ROOT / "tools" / "gen_baseline_snapshot.py"
     if not script.is_file():
@@ -10197,6 +10243,7 @@ def do_check(elf: Path | None) -> int:
         "check-capacity-baseline": lambda: check_capacity_baseline(),
         "check-ktest-anchors": lambda: check_ktest_anchors(),
         "check-doc-numbers": lambda: check_doc_numbers(),
+        "check-fs-open-atomic": lambda: check_fs_open_atomic(),
         "check-aurorafs-format": lambda: check_aurorafs_format(),
         "check-perf-compare": lambda: check_perf_compare(),
         "check-sbom-formats": lambda: check_sbom_formats(),

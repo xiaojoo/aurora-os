@@ -2278,6 +2278,7 @@ fn t_tcp_segment() -> bool {
     let n = match tcp::build_segment(
         &mut buf, &src, &dst, 12345, 80, 1000, 2000,
         tcp::SYN | tcp::ACK, 8192, b"hello",
+        &[],
     ) {
         Some(n) => n,
         None => {
@@ -2311,18 +2312,15 @@ fn t_tcp_segment() -> bool {
     let syn_len_ok = seg.seq_len() == 6; // 5 字节数据 + SYN 1 字节
     let fin_seg = tcp::Segment {
         src_port: 0, dst_port: 0, seq: 0, ack: 0,
-        flags: tcp::FIN, window: 0, data_off: 5, payload: &[],
-    };
+        flags: tcp::FIN, window: 0, data_off: 5, payload: &[], sacked: &[] };
     let fin_len_ok = fin_seg.seq_len() == 1;
     let syn_fin_seg = tcp::Segment {
         src_port: 0, dst_port: 0, seq: 0, ack: 0,
-        flags: tcp::SYN | tcp::FIN, window: 0, data_off: 5, payload: &[],
-    };
+        flags: tcp::SYN | tcp::FIN, window: 0, data_off: 5, payload: &[], sacked: &[] };
     let syn_fin_ok = syn_fin_seg.seq_len() == 2;
     let data_seg = tcp::Segment {
         src_port: 0, dst_port: 0, seq: 0, ack: 0,
-        flags: tcp::ACK, window: 0, data_off: 5, payload: b"abc",
-    };
+        flags: tcp::ACK, window: 0, data_off: 5, payload: b"abc", sacked: &[] };
     let data_len_ok = data_seg.seq_len() == 3;
     let seq_len_ok = syn_len_ok && fin_len_ok && syn_fin_ok && data_len_ok;
     if !seq_len_ok {
@@ -2388,7 +2386,7 @@ fn t_tcp_segment() -> bool {
     let big = [0u8; tcp::TCP_PAYLOAD_MAX + 1];
     let mut out2 = [0u8; tcp::TCP_HDR_MIN + tcp::TCP_PAYLOAD_MAX + 1];
     let reject_big = tcp::build_segment(
-        &mut out2, &src, &dst, 1, 2, 0, 0, tcp::ACK, 0, &big,
+        &mut out2, &src, &dst, 1, 2, 0, 0, tcp::ACK, 0, &big, &[],
     )
     .is_none();
     if !reject_big {
@@ -2435,8 +2433,7 @@ fn t_tcp_conn() -> bool {
     let syn = tcp::Segment {
         src_port: 12345, dst_port: 80,
         seq: 1000, ack: 0,
-        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[],
-    };
+        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let r1 = tcp_conn::on_segment(&mut srv, &syn);
     let synack_ok = srv.state == State::SynReceived
         && srv.rcv_nxt == 1001
@@ -2446,8 +2443,7 @@ fn t_tcp_conn() -> bool {
     let ack3 = tcp::Segment {
         src_port: 12345, dst_port: 80,
         seq: 1001, ack: 5001,
-        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[],
-    };
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let r2 = tcp_conn::on_segment(&mut srv, &ack3);
     let established = srv.state == State::Established && matches!(r2, Reaction::Silent);
     if !synack_ok || !established {
@@ -2460,8 +2456,7 @@ fn t_tcp_conn() -> bool {
     let synack = tcp::Segment {
         src_port: 80, dst_port: 12345,
         seq: 5000, ack: 1001,
-        flags: tcp::SYN | tcp::ACK, window: 4096, data_off: 5, payload: &[],
-    };
+        flags: tcp::SYN | tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let r3 = tcp_conn::on_segment(&mut cli, &synack);
     let active_ok = cli.state == State::Established
         && cli.rcv_nxt == 5001
@@ -2476,8 +2471,7 @@ fn t_tcp_conn() -> bool {
     let bad_ack = tcp::Segment {
         src_port: 80, dst_port: 12345,
         seq: 5000, ack: 9999, // 错的
-        flags: tcp::SYN | tcp::ACK, window: 4096, data_off: 5, payload: &[],
-    };
+        flags: tcp::SYN | tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let r4 = tcp_conn::on_segment(&mut cli2, &bad_ack);
     let bad_reject = matches!(r4, Reaction::Ignore) && cli2.state == State::SynSent;
     if !bad_reject {
@@ -2490,8 +2484,7 @@ fn t_tcp_conn() -> bool {
     let data = tcp::Segment {
         src_port: 12345, dst_port: 80,
         seq: before_rcv, ack: srv.snd_nxt,
-        flags: tcp::ACK | tcp::PSH, window: 4096, data_off: 5, payload: b"hello",
-    };
+        flags: tcp::ACK | tcp::PSH, window: 4096, data_off: 5, payload: b"hello", sacked: &[] };
     let r5 = tcp_conn::on_segment(&mut srv, &data);
     let data_ok = srv.rcv_nxt == before_rcv + 5
         && srv.state == State::Established
@@ -2507,8 +2500,7 @@ fn t_tcp_conn() -> bool {
         src_port: 12345, dst_port: 80,
         seq: before_bad + 100, // 跳了
         ack: srv.snd_nxt,
-        flags: tcp::ACK, window: 4096, data_off: 5, payload: b"xyz",
-    };
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: b"xyz", sacked: &[] };
     let r6 = tcp_conn::on_segment(&mut srv, &ooo);
     let ooo_ok = matches!(r6, Reaction::Ignore) && srv.rcv_nxt == before_bad;
     if !ooo_ok {
@@ -2521,8 +2513,7 @@ fn t_tcp_conn() -> bool {
     let fin = tcp::Segment {
         src_port: 12345, dst_port: 80,
         seq: before_fin, ack: srv.snd_nxt,
-        flags: tcp::FIN | tcp::ACK, window: 4096, data_off: 5, payload: &[],
-    };
+        flags: tcp::FIN | tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let r7 = tcp_conn::on_segment(&mut srv, &fin);
     let fin_ok = srv.state == State::CloseWait
         && srv.rcv_nxt == before_fin + 1
@@ -2634,8 +2625,7 @@ fn t_tcp_socket() -> bool {
     let synack = tcp::Segment {
         src_port: 80, dst_port: 0,
         seq: 7000, ack: iss.wrapping_add(1),
-        flags: tcp::SYN | tcp::ACK, window: 4096, data_off: 5, payload: &[],
-    };
+        flags: tcp::SYN | tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let reply = socket::tcp_on_segment(slot, gen, &synack, socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 80 });
     let handshake_ok = matches!(reply, Ok(Some(r)) if r.flags == tcp::ACK && r.ack == 7001)
         && matches!(socket::tcp_info(slot, gen), Some(i) if i.state == tcp_conn::State::Established);
@@ -2665,8 +2655,7 @@ fn t_tcp_socket() -> bool {
     let data = tcp::Segment {
         src_port: 80, dst_port: 45990,
         seq: 7001, ack: 0,
-        flags: tcp::ACK | tcp::PSH, window: 4096, data_off: 5, payload: b"hi",
-    };
+        flags: tcp::ACK | tcp::PSH, window: 4096, data_off: 5, payload: b"hi", sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &data, socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 80 });
     let mut out = [0u8; 64];
     let got = socket::dequeue(slot, gen, &mut out);
@@ -2739,12 +2728,12 @@ fn t_tcp_syscall() -> bool {
         ip: crate::network::dhcp::DHCP_GUEST_IP, port: 46010 });
     // 被动握手到 Established
     let syn = tcp::Segment { src_port: 9999, dst_port: 46010, seq: 100, ack: 0,
-        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &syn,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9999 });
     let iss = socket::tcp_info(slot, gen).map(|i| i.snd_nxt - 1).unwrap_or(0);
     let ack3 = tcp::Segment { src_port: 9999, dst_port: 46010, seq: 101, ack: iss.wrapping_add(1),
-        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &ack3,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9999 });
     // 设对端（send 要求有 peer）
@@ -2802,12 +2791,12 @@ fn t_tcp_syscall() -> bool {
     let empty_ok = socket::tcp_accept(lslot, lgen) == Err(socket::E_AGAIN);
     // 建一条连接
     let syn2 = tcp::Segment { src_port: 8888, dst_port: 46011, seq: 500, ack: 0,
-        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(lslot, lgen, &syn2,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 8888 });
     let iss2 = socket::tcp_info(lslot, lgen).map(|i| i.snd_nxt - 1).unwrap_or(0);
     let ack4 = tcp::Segment { src_port: 8888, dst_port: 46011, seq: 501, ack: iss2.wrapping_add(1),
-        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(lslot, lgen, &ack4,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 8888 });
     let accepted = socket::tcp_accept(lslot, lgen);
@@ -3286,12 +3275,12 @@ fn t_tcp_retx() -> bool {
         ip: crate::network::dhcp::DHCP_GUEST_IP, port: 46020 });
     // 握手到 Established
     let syn = tcp::Segment { src_port: 7777, dst_port: 46020, seq: 100, ack: 0,
-        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &syn,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 7777 });
     let iss = socket::tcp_info(slot, gen).map(|i| i.snd_nxt - 1).unwrap_or(0);
     let ack3 = tcp::Segment { src_port: 7777, dst_port: 46020, seq: 101, ack: iss.wrapping_add(1),
-        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &ack3,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 7777 });
     let _ = socket::connect(slot, gen, socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 7777 });
@@ -3319,7 +3308,7 @@ fn t_tcp_retx() -> bool {
     let e2e_arm = socket::tcp_info(slot, gen).is_some();
     let ack_seg = tcp::Segment { src_port: 7777, dst_port: 46020,
         seq: 101, ack: sent_seq.wrapping_add(8),
-        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &ack_seg,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 7777 });
     // 取消之后再分派重传，应该回 None（armed 已清）
@@ -3430,12 +3419,12 @@ fn t_idle_drain() -> bool {
         ip: crate::network::dhcp::DHCP_GUEST_IP, port: 46030 });
     use crate::network::tcp;
     let syn = tcp::Segment { src_port: 6666, dst_port: 46030, seq: 100, ack: 0,
-        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &syn,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 6666 });
     let iss = socket::tcp_info(slot, gen).map(|i| i.snd_nxt - 1).unwrap_or(0);
     let ack3 = tcp::Segment { src_port: 6666, dst_port: 46030, seq: 101, ack: iss.wrapping_add(1),
-        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &ack3,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 6666 });
     let _ = socket::connect(slot, gen, socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 6666 });
@@ -3546,12 +3535,12 @@ fn t_retx_payload() -> bool {
     let _ = socket::bind(slot, gen, socket::SockAddr::V4 {
         ip: crate::network::dhcp::DHCP_GUEST_IP, port: 46040 });
     let syn = tcp::Segment { src_port: 5555, dst_port: 46040, seq: 100, ack: 0,
-        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &syn,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 5555 });
     let iss = socket::tcp_info(slot, gen).map(|i| i.snd_nxt - 1).unwrap_or(0);
     let ack3 = tcp::Segment { src_port: 5555, dst_port: 46040, seq: 101, ack: iss.wrapping_add(1),
-        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[] };
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(slot, gen, &ack3,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 5555 });
     // 直接存（模拟 tcp_send 的存载荷那一步）；判据不经过用户态指针

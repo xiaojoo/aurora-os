@@ -24,7 +24,7 @@ fn t_isn_passive_per_tuple() -> bool {
         let local = socket::SockAddr::V4 { ip: [0, 0, 0, 0], port: 8080 };
         if socket::bind(slot, gen, local).is_err() { return false; }
         if socket::tcp_listen(slot, gen).is_err() { return false; }
-        let syn = tcp::Segment { src_port: *cport, dst_port: 8080, seq: 1000 + i as u32, ack: 0, flags: tcp::SYN, window: 8192, data_off: 5, payload: &[] };
+        let syn = tcp::Segment { src_port: *cport, dst_port: 8080, seq: 1000 + i as u32, ack: 0, flags: tcp::SYN, window: 8192, data_off: 5, payload: &[], sacked: &[] };
         let r = socket::tcp_on_segment(slot, gen, &syn, socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: *cport });
         match r { Ok(Some(rep)) => seqs[i] = rep.seq, _ => return false }
         let _ = socket::destroy(slot, gen);
@@ -53,12 +53,12 @@ fn t_isn_active_selfconsistent() -> bool {
     let real_iss = syn.seq;
     let differs = real_iss != placeholder;
     // 错 ack（占位+1）→ 必须被忽略（状态仍 SynSent）
-    let bad = tcp::Segment { src_port: 80, dst_port: 41000, seq: 9000, ack: placeholder.wrapping_add(1), flags: tcp::SYN | tcp::ACK, window: 8192, data_off: 5, payload: &[] };
+    let bad = tcp::Segment { src_port: 80, dst_port: 41000, seq: 9000, ack: placeholder.wrapping_add(1), flags: tcp::SYN | tcp::ACK, window: 8192, data_off: 5, payload: &[], sacked: &[] };
     let r_bad = socket::tcp_on_segment(slot, gen, &bad, socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 80 });
     let rejected = matches!(r_bad, Ok(None));
     let still_synsent = socket::tcp_info(slot, gen).map(|i| i.state == tcp_conn::State::SynSent).unwrap_or(false);
     // 正确 ack → Established
-    let good = tcp::Segment { src_port: 80, dst_port: 41000, seq: 9000, ack: real_iss.wrapping_add(1), flags: tcp::SYN | tcp::ACK, window: 8192, data_off: 5, payload: &[] };
+    let good = tcp::Segment { src_port: 80, dst_port: 41000, seq: 9000, ack: real_iss.wrapping_add(1), flags: tcp::SYN | tcp::ACK, window: 8192, data_off: 5, payload: &[], sacked: &[] };
     let r_good = socket::tcp_on_segment(slot, gen, &good, socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 80 });
     let est = socket::tcp_info(slot, gen).map(|i| i.state == tcp_conn::State::Established).unwrap_or(false);
     let _ = socket::destroy(slot, gen);

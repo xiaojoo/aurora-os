@@ -246,27 +246,39 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
             //
             // 改法：先 `lookup`，没有才建；有就跳过（覆盖语义本来就由 `close` 的提交负责）。
             // 占位仍然是 1 字节：`encode_header` 拒绝空载荷（`DataError::Empty`）。
-            let exists = matches!(
-                crate::filesystem::aurorafs::open(&disk, m.port, sub),
-                Ok(_)
-            );
-            if !exists {
-                match crate::filesystem::aurorafs::write_file(&disk, sub, b"\0") {
-                    crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => {}
-                    other => {
-                        crate::log_info!(
-                            "fs-open: aurora 建占位条目失败 path={} 原因={}",
-                            sub,
-                            match other {
-                                crate::filesystem::aurorafs::WriteOutcome::Check(_) => "校验",
-                                crate::filesystem::aurorafs::WriteOutcome::Publish => "发布",
-                                crate::filesystem::aurorafs::WriteOutcome::Io(_) => "IO",
-                                crate::filesystem::aurorafs::WriteOutcome::NoSpace => "无空间",
-                                crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => "?",
-                            }
-                        );
-                        return Err(NodeError::Vfs(VfsError::Aurora));
-                    }
+            // **ADR-388：一次调用，不探测。**
+            //
+            // 旧实现是「先 `open` 探测，再 `write_file` 建占位」—— 两步之间不原子，且有三个问题：
+            //
+            // ① SMP 下探测与提交之间可能被抢占，另一核同时建同名文件 ⇒ 两边都判「不存在」；
+            // ② **`matches!(open(..), Ok(_))` 把 `Err(Io)` 也判成「不存在」**，
+            //    于是真正的 IO 错误被掩盖成一个创建尝试（这条最坏）；
+            // ③ 失败只压成 `VfsError::Aurora`，上层看不出是「已存在」还是「盘坏了」。
+            //
+            // `write_file` 本来就支持 `expect_inode`：`AlreadyExists` 表示「已经有了」，
+            // 那是**正常情况**（覆盖语义由 close 的提交负责），不是失败。
+            // 其它错误才是真失败，且原因直接来自 `WriteError`。
+            match crate::filesystem::aurorafs::write_file(&disk, sub, b"\0") {
+                crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => {}
+                // **已存在 = 正常的覆盖意图**，不重建、不报错。
+                crate::filesystem::aurorafs::WriteOutcome::Check(
+                    host_aurorafs::write::WriteError::AlreadyExists,
+                ) => {}
+                other => {
+                    // **ADR-388 判据 A4**：归因必须能区分「校验/发布/IO/无空间」，
+                    // 不许压成一个泛化的 `Aurora` —— 那会让排查退化成猜。
+                    crate::log_info!(
+                        "fs-open: aurora 建占位条目失败 path={} 原因={}",
+                        sub,
+                        match other {
+                            crate::filesystem::aurorafs::WriteOutcome::Check(_) => "校验",
+                            crate::filesystem::aurorafs::WriteOutcome::Publish => "发布",
+                            crate::filesystem::aurorafs::WriteOutcome::Io(_) => "IO",
+                            crate::filesystem::aurorafs::WriteOutcome::NoSpace => "无空间",
+                            crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => "?",
+                        }
+                    );
+                    return Err(NodeError::Vfs(VfsError::Aurora));
                 }
             }
         }

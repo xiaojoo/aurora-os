@@ -4334,7 +4334,7 @@ fn tcp_send(slot: u16, gen: u32, uptr: u64, len: usize) -> u64 {
         reply.ack,
         reply.flags,
         reply.window,
-        &payload[..len],
+        &payload[..len], &[],
     ) {
         Some(n) => n,
         None => return E_INVALID,
