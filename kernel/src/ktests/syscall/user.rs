@@ -589,9 +589,13 @@ fn t_syscall_abi_arms() -> bool {
     let xfer_nrs = [SYS_HANDLE_SEND, SYS_HANDLE_RECV];
     #[cfg(all(feature = "handles", feature = "pipe"))]
     let xfer_nrs: [u64; 0] = [];
-    let others = [SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT,
-                  SYS_DISPLAY_ACQUIRE, SYS_DISPLAY_RELEASE];
-    for nr in surface_nrs.iter().chain(event_nrs.iter()).chain(xfer_nrs.iter()).chain(others.iter()).copied() {
+    // ADR-362：94..97 在 `framebuffer` 档**已实现**，移出"未实现"清单。
+    #[cfg(not(feature = "framebuffer"))]
+    let disp_nrs = [SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT, SYS_DISPLAY_ACQUIRE, SYS_DISPLAY_RELEASE];
+    #[cfg(feature = "framebuffer")]
+    let disp_nrs: [u64; 0] = [];
+    let others: [u64; 0] = [];
+    for nr in surface_nrs.iter().chain(event_nrs.iter()).chain(xfer_nrs.iter()).chain(disp_nrs.iter()).chain(others.iter()).copied() {
         let u = user::unknown_nr();
         let n = user::nosys_nr();
         f.rax = nr;

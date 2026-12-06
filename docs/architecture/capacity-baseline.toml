@@ -742,3 +742,15 @@ linux_source = "无直接对应：Linux 的 unix socket 数量由 RLIMIT_NOFILE 
 reason = "带句柄队列的通道数上限。取 16 = MAX_PIPES(16) —— 今天通道只能是 pipe（socket 还没有端语义，见 ADR-361 未决 1），所以队列数与 pipe 数一比一。若将来 socket 也支持，这个数要重估（socket 是 MAX_SOCKETS=256）。"
 is_tradeoff = true
 cost = "HandleQueue x 16，每条约 140 B（8 条队列 + head/len/gen/used）≈ 2.2 KiB"
+
+# ADR-362：显示提交（94/95/96/97 号）。
+
+[[const]]
+kernel_const = "MAX_DIRTY_RECTS"
+value = 32
+section = "ui-surface"
+source_root = "kernel/src/display"
+linux_source = "无直接对应：Linux DRM 的 dirty rect 走 drm_mode_fb_dirty 的 clip 列表，长度由驱动决定；Wayland 的 wl_surface_damage 每次调用加一个矩形，无编译期上限"
+reason = "一次 PRESENT 最多几个脏矩形。取 32 是接缝尺：一个窗口一帧的常见脏区（标题栏 + 正文 + 光标 + 滚动条 + 若干控件）在 10~20 之间，32 给一倍余量。超过回 E_TOO_LONG 且**不截断**——截断会让少画一块看起来像画完了。每条 DirtyRect 16 B ⇒ 32 x 16 = 512 B 栈上临时数组（ktest 实测可接受）。"
+is_tradeoff = true
+cost = "DirtyRect x 32 = 512 B（栈上临时）；不进 .bss"

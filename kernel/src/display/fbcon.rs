@@ -3725,7 +3725,9 @@ impl Term {
 
     /// 画一个字符（宽字符占 2 格）。冻结之后是 no-op（返回 false 表示"没画"，调用方可以据此数账）。
     pub fn put_char(&self, f: &Frame, col: u64, row: u64, ch: char) -> bool {
-        if Self::frozen() || row >= self.rows || col + char_cells(ch) > self.cols {
+        // ADR-355 §2.3：图形栈持有显示时，fbcon 不写屏（返回形状与 `frozen()` 逐字相同）。
+        if Self::frozen() || crate::display::submit::gfx_owns_display()
+            || row >= self.rows || col + char_cells(ch) > self.cols {
             return false;
         }
         // 1× 格子：正文也用界面那份 8×16 / 16×16 灰阶字（与标签条同源），按正文底色混合。
@@ -4636,7 +4638,8 @@ impl Term {
 
     /// 写一行文本（按字符宽度步进、末尾按格补空格）。返回占用的格数。
     pub fn print_line(&self, f: &Frame, row: u64, s: &str) -> usize {
-        if Self::frozen() {
+        // ADR-355 §2.3：图形栈持有显示时不写屏（与 `put_char` 同一道闸）。
+        if Self::frozen() || crate::display::submit::gfx_owns_display() {
             return 0;
         }
         let mut col = 0u64;
@@ -4709,7 +4712,8 @@ impl Term {
     /// 逐像素搬：`get` 拿原生打包值、`put_raw` 写回去，中间不做任何色彩转换。
     /// 不"只搬最后几行"糊弄——那会让"滚动了"这件事只有日志证人、没有像素证人。
     pub fn scroll_up(&self, f: &Frame) -> bool {
-        if Self::frozen() {
+        // ADR-355 §2.3：图形栈持有显示时不滚动（它会直接搬像素，绕过 put_char）。
+        if Self::frozen() || crate::display::submit::gfx_owns_display() {
             return false;
         }
         let top = 0u64;

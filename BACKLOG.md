@@ -28418,3 +28418,57 @@ ktests: total=154 passed=154 failed=0   判定=PASS
 - **未决**：socket 通道没开（socket 无"端"概念，队列必须挂在一端上）；阻塞 `recv` 没做
   （今天空队列回 `E_AGAIN`；ADR-353 提议的 WAITQ 10 已被 ADR-360 的事件占用）；
   `recv` 失败放回是"队尾"不是"队头"（一条不丢但顺序变）。真机 0/51。
+
+## 622. G1 显示提交落地：94/95/96/97 号（ADR-362，2026-12-06）【QEMU 判据全绿】
+
+- 新模块 `kernel/src/display/submit.rs`：`MAX_DIRTY_RECTS=32`、`DISPLAY_OWNER` 原子标志、
+  `DisplayInfoV1` 32 字节、`DirtyRect::inside()` 整批校验。
+- 三条硬约束：①只有持显示权限的进程能 PRESENT（已 ACQUIRE + 是持有者）；
+  ②`DISPLAY_OWNER=1` 时 fbcon 的 `put_char`/`print_line`/`scroll_up` 全部直接返回"没画"
+  （返回形状与 `frozen()` **逐字相同**）；③`acquire` **先查 FROZEN 再 CAS**（红线，顺序不能反）。
+- **不 ACQUIRE 时 `DISPLAY_OWNER` 恒为 0** ⇒ fbcon 行为与改造前逐字节相同，既有判定行不受影响。
+
+### 622a 一处 ADR 算术错（本文修正）
+
+- ADR-355 §2.1 的 `DisplayInfoV1` 字段表：`u32 + u16x4 + u32 + [u32;4]` = **34 字节**，
+  而 ADR 声称 32。**字段表自身矛盾。**
+- 我第一版照抄 ⇒ `info_bytes` 返 34 ⇒ `&buf[..34]` 对 32 字节数组切片 ⇒ **panic**。
+  实测 `run-22010`：`[fatal] kernel panic at kernel\src\sched\user.rs:1397`、`判定=EXCEPTION qemu_rc=39`。
+- 修正为自洽的 32 字节布局（`magic u32 | version u16 | format u16 | w u16 | h u16 | stride u16 |
+  flags u16 | reserved [u32;3] | pad u32` = 32）。
+- **教训**：ADR 里的"字节数"必须与字段表**分别**验算。这次是编译器（切片越界 panic）替我抓住的，
+  而它抓的方式是"内核崩在 syscall 里"——如果那条路径在 ktest 覆盖之外，就是"客户端一调 94 号就崩"。
+
+### 622b 判据（`run-22012`）
+
+```
+disp: 初始不持有=true 冻结=false 取到=true 重复拒=true 持有=true 非主人拒=true 归还=true
+      回到fbcon=true D7越界=true 解码=true 收尾=true ⇒ true
+ktests: total=155 passed=155 failed=0   判定=PASS
+```
+
+| # | 判据 | 负样本 |
+|---|---|---|
+| D1 半边 | 初始 `gfx_owns_display()` 为假 | 默认值写成 1 ⇒ fbcon 一开始就不画 ⇒ 红 |
+| D8 | 重复 ACQUIRE ⇒ `Busy` / 非主人 RELEASE ⇒ `NotOwner` / 归还后回假 | 不校验主人 ⇒ 任何人能抢 ⇒ 红 |
+| D7 | 越界矩形为假、**恰好贴边**为真、`x+w` 溢出为假 | 改成裁剪 ⇒ 部分应用 ⇒ 红；`wrapping_add` ⇒ 溢出误判 ⇒ 红 |
+| — | `DirtyRect::from_bytes` 与手算对账 | 字节序写反 ⇒ 红 |
+
+### 622c **像素上屏没有证据**（ADR-358 的直接后果）
+
+- ADR-355 的 **D1/D2/D3/D4/D6 五条判据都要看屏幕**（QMP `screendump` 取样），
+  而 ADR-358 已实测：OVMF 的 GOP 缓冲在 `0x80000000`、QEMU 的 `vga.vram` 在 `0xfd000000`，
+  **不是同一块内存**，`screendump` 拍到的永远全黑。
+- 所以"PRESENT 的像素真的上屏""ACQUIRE 后 fbcon 不写屏""RELEASE 后文本回来"**今天都无法验证**。
+- **本片是"所有权状态机与矩形校验已实现并验证"，不是"显示提交可用"。**
+
+### 622d 登记与读数
+
+- `capacity-baseline.toml` 登记 `MAX_DIRTY_RECTS=32`（`is_tradeoff=true`：一帧常见脏区 10~20，32 给一倍余量）。
+- `unsafe-whitelist.toml` 加 `[modules."display/submit"]` U2=1（`surface_pixel` 经 HHDM 读表面页），
+  `total` 805→806、`U2` 193→194；`unsafe-census.md` 同步。
+- `module-interfaces.toml`：`display.source_modules` 加 `display/submit`；public_api 加 12 条；
+  棘轮 `sched->arch` 513、`sched->capability` 228。
+- `check` **32/32**。
+- **未决**：**进程退出时清 `DISPLAY_OWNER` 没接**（`force_release_for` 写了但 `reap` 路径没调它）——
+  今天没有真实客户端 ACQUIRE 所以没暴露，一旦有，崩溃就把屏幕锁死；`format` 恒为 0x01 写死；真机 0/51。

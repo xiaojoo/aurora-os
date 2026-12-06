@@ -1381,6 +1381,111 @@ fn sys_handle_recv(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
 }
 
+
+// ---------------------------------------------------------------- ADR-355：显示提交
+
+/// 94：`display_info(buf)` —— 写 `DisplayInfoV1`（32 字节）到用户缓冲。
+#[cfg(feature = "framebuffer")]
+#[inline(never)]
+fn sys_display_info(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    use crate::display::submit;
+    let mut buf = [0u8; submit::DISPLAY_INFO_BYTES];
+    let n = match submit::info_bytes(&mut buf) {
+        Some(n) => n,
+        None => return E_NOT_SUPPORTED,
+    };
+    match copy_to_user(&buf[..n], frame.rdi) {
+        Ok(k) if k == n => n as u64,
+        Ok(_) => E_INVALID,
+        Err(e) => ptr_err_to_ret(e),
+    }
+}
+
+/// 95：`display_present(surface, rects, count)` —— 把表面的脏矩形拷到帧缓冲。
+///
+/// **两道持有者判据**（ADR-355 §2.2）：①已 ACQUIRE；②是持有者。任一不过回 `E_DENIED`。
+#[cfg(feature = "framebuffer")]
+#[inline(never)]
+fn sys_display_present(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    use crate::capability::handle;
+    use crate::display::{submit, surface};
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    // ① 必须先 ACQUIRE。
+    if !submit::gfx_owns_display() {
+        return E_DENIED;
+    }
+    // ② 表面句柄（要 RIGHT_READ：PRESENT 是读表面）。
+    let id = match handle::resolve(handle::Handle(frame.rdi), owner, handle::RIGHT_READ) {
+        Ok((handle::ObjRef::Surface { slot, gen }, _)) => (slot, gen),
+        Ok(_) => return E_DENIED,
+        Err(e) => return handle_err(e),
+    };
+    let count = frame.rdx as usize;
+    if count > submit::MAX_DIRTY_RECTS {
+        return E_TOO_LONG;
+    }
+    // 从用户态读脏矩形数组（每条 16 字节）。
+    let mut rects = [submit::DirtyRect { w: 0, h: 0, x: 0, y: 0 }; submit::MAX_DIRTY_RECTS];
+    let mut i = 0usize;
+    while i < count {
+        let mut raw = [0u8; submit::DIRTY_RECT_BYTES];
+        let addr = frame.rsi + (i * submit::DIRTY_RECT_BYTES) as u64;
+        match copy_from_user(addr, &mut raw) {
+            Ok(k) if k == submit::DIRTY_RECT_BYTES => {}
+            Ok(_) => return E_INVALID,
+            Err(e) => return ptr_err_to_ret(e),
+        }
+        if let Some(r) = rects.get_mut(i) {
+            *r = submit::DirtyRect::from_bytes(&raw);
+        }
+        i += 1;
+    }
+    // 表面存在性先核（`present_rects` 里也会核，这里是为了错误码更准）。
+    if surface::info(id.0, id.1).is_none() {
+        return E_BAD_HANDLE;
+    }
+    match submit::present_rects(id.0, id.1, &rects[..count]) {
+        Ok(bytes) => bytes,
+        Err(submit::PresentError::Denied) => E_DENIED,
+        Err(submit::PresentError::TooMany) => E_TOO_LONG,
+        Err(submit::PresentError::OutOfBounds) => E_INVALID,
+        Err(submit::PresentError::NoFramebuffer) => E_NOT_SUPPORTED,
+    }
+}
+
+/// 96：`display_acquire()` —— 合成器独占显示，fbcon 停写。
+#[cfg(feature = "framebuffer")]
+#[inline(never)]
+fn sys_display_acquire(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let _ = frame;
+    use crate::display::submit;
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    match submit::acquire(owner.0, owner.1) {
+        Ok(()) => 0,
+        // 已被别人持有 / 同一持有者重复 ACQUIRE。
+        Err(submit::AcquireError::Busy) => E_DENIED,
+        // **红线**：FROZEN 已置位 ⇒ 拒。见 ADR-355 §2.4。
+        Err(submit::AcquireError::Frozen) => {
+            crate::log_fatal!("display: ACQUIRE 被拒 —— FROZEN 已置位（不可逆，见 ADR-355 §2.4）");
+            E_DENIED
+        }
+        Err(submit::AcquireError::NotOwner) => E_DENIED,
+    }
+}
+
+/// 97：`display_release()` —— 归还显示，fbcon 恢复。
+#[cfg(feature = "framebuffer")]
+#[inline(never)]
+fn sys_display_release(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let _ = frame;
+    use crate::display::submit;
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    match submit::release(owner.0, owner.1) {
+        Ok(()) => 0,
+        Err(_) => E_DENIED,
+    }
+}
+
 /// 13：把用户缓冲写进 VMO。512 字节一块搬（与 `sys_file_read` 同一手法，不按用户的数开缓冲）。
 /// **整段先校验长度**：放不下就一个字节都不写，不留"写了一半再报错"的中间态。
 #[cfg(feature = "handles")]
@@ -6189,9 +6294,21 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_EVENT_WAIT => sys_event_wait(frame),
         #[cfg(not(feature = "handles"))]
         SYS_EVENT_WAIT => nosys(),
+        #[cfg(feature = "framebuffer")]
+        SYS_DISPLAY_INFO => sys_display_info(frame),
+        #[cfg(not(feature = "framebuffer"))]
         SYS_DISPLAY_INFO => nosys(),
+        #[cfg(feature = "framebuffer")]
+        SYS_DISPLAY_PRESENT => sys_display_present(frame),
+        #[cfg(not(feature = "framebuffer"))]
         SYS_DISPLAY_PRESENT => nosys(),
+        #[cfg(feature = "framebuffer")]
+        SYS_DISPLAY_ACQUIRE => sys_display_acquire(frame),
+        #[cfg(not(feature = "framebuffer"))]
         SYS_DISPLAY_ACQUIRE => nosys(),
+        #[cfg(feature = "framebuffer")]
+        SYS_DISPLAY_RELEASE => sys_display_release(frame),
+        #[cfg(not(feature = "framebuffer"))]
         SYS_DISPLAY_RELEASE => nosys(),
         _ => {
             UNKNOWN_NR.fetch_add(1, Ordering::Relaxed);

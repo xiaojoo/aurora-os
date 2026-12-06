@@ -111,6 +111,14 @@ impl Frame {
         Ok(Self { region, info, pa, len, limine_is_hhdm, limine_is_ours, limine_mapped_in_ours, db: false, dirty: core::cell::Cell::new(false) })
     }
 
+    /// 几何装得下 back buffer 吗（**只读**，不真的开）。
+    ///
+    /// `DisplayInfoV1.flags` 的 bit0 用它回答"双缓冲可不可用"；
+    /// 真开还是走 `enable_double_buffer()`（那个会改 `db` 与脏标记）。
+    pub fn can_double_buffer(&self) -> bool {
+        (self.info.width * self.info.height) as usize <= BACK_MAX
+    }
+
     /// S9k：开启双缓冲。几何超出 back buffer 容量时返回 false（退回直写，不硬画）。
     pub fn enable_double_buffer(&mut self) -> bool {
         let n = (self.info.width * self.info.height) as usize;

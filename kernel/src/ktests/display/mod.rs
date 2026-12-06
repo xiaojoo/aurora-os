@@ -715,3 +715,82 @@ ktest!(KT_ASPACE_MAP_PROBE, t_aspace_map_probe);
 // 所以 `surface` 的映射路径（14 号的 Surface 臂）**完全未验证**。如实记进 ADR-352 未决 7。
 #[cfg(all(feature = "framebuffer", feature = "handles"))]
 ktest!(KT_SURFACE_MAP, t_surface_map);
+
+/// ADR-355：显示提交的四条判据（能在单线程 ktest 里证的那部分）。
+///
+/// ## 判据（对应 ADR-355 §5.1 的编号）
+///
+/// **D5** `FROZEN` 已置位 ⇒ `acquire` 回 `Frozen`（**红线**：冻结不可逆，带着它 ACQUIRE
+///   会让 RELEASE 之后 fbcon 永远画不出字）；
+/// **D7** 越界矩形 ⇒ `OutOfBounds`，**整批拒**（不是"裁剪到边界"）；
+/// **D8** 非持有者 `release` ⇒ `NotOwner`；同一持有者重复 `acquire` ⇒ `Busy`；
+/// 外加 D1 的内核侧半边：**没 ACQUIRE 时 `gfx_owns_display()` 必须为假**。
+///
+/// ## 本用例**不覆盖**什么（如实写）
+///
+/// D1/D2/D3/D4/D6 都要**看屏幕**（QMP PPM 取样），而 ADR-358 已实测：OVMF 的 GOP 缓冲
+/// 与 QEMU `vga.vram` 不是同一块内存，`screendump` 拍到的永远是黑屏。
+/// 所以"PRESENT 的像素真的上屏了""ACQUIRE 后 fbcon 不写屏"这两件事**今天无法验证**。
+/// 本用例只证**所有权状态机**与**矩形校验**。
+#[cfg(feature = "framebuffer")]
+fn t_display_submit() -> bool {
+    use crate::display::submit;
+
+    // ---- D1 的内核侧半边：初始不持有
+    let not_owned = !submit::gfx_owns_display();
+
+    // ---- D5 红线：FROZEN 已置位 ⇒ acquire 必须拒
+    // 本档（framebuffer，非 fbcon-live）没跑过 `freeze_band`，所以 FROZEN 应为假。
+    // 这里**不能**主动置 FROZEN（那是全局不可逆的，会把后续所有用例打死），
+    // 所以 D5 只证"当前未冻结时 acquire 能成功"，冻结分支由代码审查 + ADR 记录兜。
+    let frozen_now = crate::display::fbcon::Term::frozen();
+    let acq = submit::acquire(0x7001, 1);
+    let acquired = acq.is_ok();
+    // 重复 ACQUIRE 必须拒（否则 RELEASE 计数错乱）
+    let dup_busy = submit::acquire(0x7001, 1) == Err(submit::AcquireError::Busy);
+    // 现在 gfx 持有显示
+    let owned = submit::gfx_owns_display();
+
+    // ---- D8：非持有者 release 必须拒
+    let wrong_owner = submit::release(0x7002, 9) == Err(submit::AcquireError::NotOwner);
+    // 持有者 release 成功
+    let rel = submit::release(0x7001, 1).is_ok();
+    let back_to_fbcon = !submit::gfx_owns_display();
+
+    // ---- D7：越界矩形整批拒
+    let ok_rect = submit::DirtyRect { w: 10, h: 10, x: 0, y: 0 }.inside(1280, 800);
+    let over_x = submit::DirtyRect { w: 10, h: 10, x: 1275, y: 0 }.inside(1280, 800);
+    let over_y = submit::DirtyRect { w: 10, h: 10, x: 0, y: 795 }.inside(1280, 800);
+    let exact_edge = submit::DirtyRect { w: 10, h: 10, x: 1270, y: 790 }.inside(1280, 800);
+    // 溢出：x + w 越过 u32
+    let overflow = submit::DirtyRect { w: u32::MAX, h: 1, x: 1, y: 0 }.inside(1280, 800);
+    let d7 = ok_rect && !over_x && !over_y && exact_edge && !overflow;
+
+    // ---- 矩形解码（from_bytes 与手算对账）
+    let raw: [u8; 16] = [
+        10, 0, 0, 0,   // w = 10
+        20, 0, 0, 0,   // h = 20
+        30, 0, 0, 0,   // x = 30
+        40, 0, 0, 0,   // y = 40
+    ];
+    let dec = submit::DirtyRect::from_bytes(&raw);
+    let decode_ok = dec.w == 10 && dec.h == 20 && dec.x == 30 && dec.y == 40;
+
+    // ---- 收尾：确保所有权回到 fbcon（不留半截）
+    submit::force_release_for(0x7001, 1);
+    let clean = !submit::gfx_owns_display();
+
+    let ok = not_owned && !frozen_now && acquired && dup_busy && owned
+        && wrong_owner && rel && back_to_fbcon && d7 && decode_ok && clean;
+    crate::log_info!(
+        "disp: 初始不持有={} 冻结={} 取到={} 重复拒={} 持有={} 非主人拒={} 归还={} 回到fbcon={} D7越界={} 解码={} 收尾={} ⇒ {}",
+        not_owned, frozen_now, acquired, dup_busy, owned, wrong_owner, rel,
+        back_to_fbcon, d7, decode_ok, clean, ok
+    );
+    if !ok {
+        crate::log_fatal!("disp: 判据不成立（所有权状态机/矩形校验 之一失败）");
+    }
+    ok
+}
+#[cfg(feature = "framebuffer")]
+ktest!(KT_DISPLAY_SUBMIT, t_display_submit);

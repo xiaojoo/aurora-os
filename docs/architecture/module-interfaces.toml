@@ -562,7 +562,7 @@ status = "部分落地"
 module_id = "display"
 owner = "display"
 layer = "hal"
-source_modules = ["display/frame", "display/fbcon", "display/surface"]
+source_modules = ["display/frame", "display/fbcon", "display/surface", "display/submit"]
 public_api = [
   "fbcon::BAND_ROWS",
   "fbcon::drain_and_draw",
@@ -581,6 +581,18 @@ public_api = [
   "surface::seg_at",
   "surface::reject_counters",
   "surface::surface_count",
+"submit::AcquireError",
+"submit::DirtyRect",
+"submit::PresentError",
+"submit::acquire",
+"submit::gfx_owns_display",
+"submit::release",
+"submit::force_release_for",
+"submit::info_bytes",
+"submit::present_rects",
+"submit::MAX_DIRTY_RECTS",
+"submit::DISPLAY_INFO_BYTES",
+"submit::DIRTY_RECT_BYTES",
   "fbcon::redraw_window",
   "fbcon::redraw_input",
   "fbcon::MenuRow",
@@ -1411,9 +1423,9 @@ known_scc = [
   "capability->network" = 6
   "capability->storage" = 40
   "capability->sync" = 7
-  "sched->arch" = 501
+  "sched->arch" = 513
   "sched->boot" = 1
-  "sched->capability" = 226
+  "sched->capability" = 228
   "sched->diagnostics" = 11
   "sched->driver" = 38
   "sched->pci" = 3
