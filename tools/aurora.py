@@ -7336,6 +7336,105 @@ def check_nofloat(elf: Path) -> list[str]:
     return []
 
 
+NOFLOAT_EXEMPT = ROOT / "docs" / "security" / "nofloat-exempt.toml"
+
+
+def check_nofloat_exempt(elf: Path) -> list[str]:
+    """ADR-372：按**函数**豁免 `check-nofloat`，不按文件。
+
+    ## 为什么需要它
+
+    ADR-346 决策 5 要求「豁免必须按函数做」。现有 `check_nofloat` 是整镜像级的子串匹配，
+    它做不到按函数豁免 —— 所以 FPU 代码一进来，任何一条合理的 `movaps`（搬 XSAVE 区）
+    都会让整条门禁红，而那时唯一能过的办法是**把门禁放宽**，那是把保证松掉。
+
+    ## 判据（四条，双向）
+
+    ① 豁免必须登记在 `nofloat-exempt.toml`（函数全名 + `max_float_insns` 上界）；
+    ② 逐函数统计浮点指令，豁免函数不得超过上界；
+    ③ 登记了但函数不存在 ⇒ 红（清单过期与豁免生效必须能分开）；
+    ④ 未登记的函数出现浮点指令 ⇒ 红（不比 `check_nofloat` 松）。
+
+    ## 负样本（ADR-372 §3）
+
+    E1 删一条登记 / E2 字段非法 / E3 登记不存在的函数 /
+    E4 非豁免函数加 movaps / E5 豁免函数超上界。
+    """
+    bad: list[str] = []
+    objdump = None
+    for c in (TOOLS / "rustup" / "toolchains").glob("*/lib/rustlib/*/bin/llvm-objdump.exe"):
+        objdump = c
+        break
+    if objdump is None:
+        return ["找不到 llvm-objdump（rustup 组件 llvm-tools 未装？）"]
+
+    # 读豁免表。文件不存在 = 空表（不是错误：还没有 FPU 代码时它就该是空的）。
+    exempt: dict[str, int] = {}
+    if NOFLOAT_EXEMPT.exists():
+        try:
+            data = tomllib.loads(NOFLOAT_EXEMPT.read_text(encoding="utf-8"))
+        except Exception as e:
+            return [f"{NOFLOAT_EXEMPT.relative_to(ROOT)} 解析失败：{e}"]
+        for i, row in enumerate(data.get("exempt", [])):
+            fn = row.get("function")
+            cap = row.get("max_float_insns")
+            if not isinstance(fn, str) or not fn:
+                bad.append(f"exempt[{i}] 缺 function")
+                continue
+            if not isinstance(cap, int) or cap < 0:
+                bad.append(f"exempt[{i}] ({fn}) 的 max_float_insns 必须是 >= 0 的整数")
+                continue
+            if fn in exempt:
+                bad.append(f"exempt[{i}] 重复登记 {fn}")
+                continue
+            exempt[fn] = cap
+
+    r = subprocess.run([str(objdump), "-d", str(elf)], capture_output=True, text=True, env=env())
+    out = r.stdout
+    # 自证量具能看见东西（与 check_nofloat 同一条纪律）。
+    body = [ln for ln in out.splitlines() if ln.strip() and not ln.lstrip().startswith(("-", ".", "H:", "In"))]
+    if len(body) < 50:
+        return [f"反汇编只有 {len(body)} 行，尺子看不见代码 -> 判失败（objdump rc={r.returncode}）"]
+
+    pats = ("xmm", "ymm", "zmm", "fld", "fst", "fist", "fild", "paddd", "cvtsi", "movaps", "movups")
+    # 按 `<symbol>:` 切函数。objdump 的形状是：
+    #   0000000000001234 <symbol>:
+    #    ...指令...
+    func_re = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+    seen: dict[str, int] = {}
+    cur: str | None = None
+    for ln in out.splitlines():
+        m = func_re.match(ln.strip())
+        if m:
+            cur = m.group(1)
+            seen.setdefault(cur, 0)
+            continue
+        if cur is None:
+            continue
+        low = ln.lower()
+        if any(p in low for p in pats):
+            seen[cur] = seen.get(cur, 0) + 1
+
+    # 判据 ② / ④：逐函数。
+    for fn, n in sorted(seen.items()):
+        if n == 0:
+            continue
+        cap = exempt.get(fn)
+        if cap is None:
+            bad.append(f"{fn} 有 {n} 条浮点/向量指令但未登记豁免（ADR-372 判据④）")
+        elif n > cap:
+            bad.append(f"{fn} 有 {n} 条浮点/向量指令，超过登记上界 {cap}（ADR-372 判据②）")
+
+    # 判据 ③：登记了但函数不存在 ⇒ 清单过期。
+    for fn in sorted(exempt):
+        if fn not in seen:
+            bad.append(f"豁免表登记了 {fn}，但镜像里没有这个函数（清单过期，ADR-372 判据③）")
+
+    if not bad:
+        total = sum(seen.values())
+        print(f"       （逐函数 {len(seen)} 个，浮点/向量命中 {total}，豁免 {len(exempt)} 条）")
+    return bad
+
 def check_capacity_baseline() -> list[str]:
     """容量基线双向对账（`docs/architecture/capacity-baseline.toml`）。
 
@@ -10032,6 +10131,10 @@ def do_check(elf: Path | None) -> int:
         "check-perf-compare": lambda: check_perf_compare(),
         "check-sbom-formats": lambda: check_sbom_formats(),
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
+        # **ADR-372**：按函数豁免 nofloat。这是 FPU 代码（ADR-346 的 WP-1a）进来的前置闸 ——
+        # 没有它，任何一条合理的 `movaps`（搬 XSAVE 区）都会让 check-nofloat 红，
+        # 而那时唯一能过的办法是把整条门禁放宽，那是把保证松掉。
+        "check-nofloat-exempt": (lambda: check_nofloat_exempt(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
         "check-release-evidence": lambda: check_release_evidence(),
         "check-hardware-bringup": lambda: check_hardware_bringup(),
         "check-known-limitations-fresh": lambda: check_known_limitations_fresh(),
