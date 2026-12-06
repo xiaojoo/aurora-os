@@ -28787,3 +28787,44 @@ check_display_d4: NONE (通过)
 - `check` **32/32**（`build/_check_368.txt`）。`--features framebuffer`：`ktests 156/156`。
 - **未决**：D3 宿主机侧不做（§629b 理由）；D6 只有内核侧字节数，没有「脏区之外像素没变」对账；
   真机 0/51。
+
+## 630. Shell 历史逻辑抽成可测 crate（ADR-369/369a，2026-12-06）【宿主 16/16；**产品档未通**】
+
+- **新 crate `user/shell-core`**：`History`（环形缓冲 + 游标）+ `EscParser`（转义序列状态机）。
+- **16 条宿主测试，0.00s 跑完**；**3 个负样本实测变红**：
+  `up` 回绕 ⇒ H2 红；去重删掉 ⇒ H5 红；`ESC` 不归位 ⇒ E4 红。
+- 抽出来的理由（《三线并行》§4.1 的注早就写了）：`user/shell` 是 `[[bin]]`，
+  `cargo test` 会因 `duplicate lang item panic_impl` 失败 ⇒ 判据只能起 QEMU、成本高、负样本做不细。
+
+### 630a 三个链接期根因（都实测过）
+
+1. **`.text` 窗口不够**（第三次撞）：`.text` 结束在 `0x1000200C3` 刚好越过 `0x100020000`。
+   32 KiB → 48 KiB，`.rodata`/`.data` **同步平移 16 KiB**。
+2. **`relocation-model=static` 是 32S 的真正根因**（本轮最大发现）：它强制**绝对寻址**，
+   而镜像在 4 GiB 之上 ⇒ 任何 `.rodata` 引用必然撑爆。改成 `pic` 后**链接通过**。
+   **ADR-357 教训③（「不要用 match」）只是症状缓解，不是根因** ——
+   本轮把 `_start` 的 `match` 改成 `if` 链，**报错地址一字不变**（`0x100011C68`）。
+3. **`pic` 产出 `ET_DYN`，加载器不收**：加 `pic` 后 `e_type=3`，内核只收 `ET_EXEC`（=2），
+   加载后内核态 `#PF`（`rip=0xffffffff8001eee3 cr2=0x0 cpu_cpl=0`）。
+   再加 `-C link-arg=-no-pie` 之后 `e_type=2`、链接通过。
+
+### 630b **产品档没通**（如实写）
+
+- `--features a3-shell,shell-history-probe` 判定 **FAIL**：`[FAIL] t_vfs_ro_esp -> failed`。
+- **串口里没有 `aurora@os:~$ ` 提示符 —— shell 根本没跑起来** ⇒ 注入序列一步都没执行。
+- **所以 S-C 今天只有宿主侧证据，没有产品档证据。**
+  宿主测试证「游标逻辑对」；产品档要证「箭头键真的驱动了它」——**后者没证**。
+
+### 630c 未决
+
+1. **产品档为什么没通，未归因**：要么特性组合改变了镜像布局，要么 shell 加载失败。
+2. `check_shell_history` 判据**没被真跑过一次**，它自己会不会咬也未知。
+3. `-C relocation-model=pic` 对其它用户程序是否适用**没试**；
+   而 `NOTIFY_RUSTFLAGS = SHELL_RUSTFLAGS` 也跟着变了，**这一条没单独验证**。
+4. 真机 0/51。
+
+### 630d 读数
+
+- `check` **32/32**（`build/_check_369c.txt`）。
+- 宿主：`cargo test -p aurora-shell-core` **16/16**。
+- 登记：`crates.toml`、`Cargo.toml` 成员、SBOM（24→25）、`baseline-snapshot.json`、unsafe 白名单。

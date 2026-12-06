@@ -732,6 +732,40 @@ fn sink_write(s: &[u8]) -> Option<usize> {
 
 /// 从控制台读**一个**字节。返回 None 表示当前没有输入（21 号不阻塞）。
 /// A2 接线：本体迁到 `rt::console_read`；判据与旧版逐字同义（成功且恰好 1 字节）。
+/// 擦掉命令行上已有的 `n` 个字符（退格 + 空格 + 退格）。
+///
+/// **为什么要擦**：上/下箭头回填是「用新行替换旧行」。不擦的话新行会接在旧行后面，
+/// 屏幕显示与内核里的 `line` 缓冲区不一致 —— 那正是 S-C 负样本的形状。
+fn erase_line(h: u64, n: usize) {
+    let mut i = 0usize;
+    while i < n {
+        con_write(h, msg(M_BS));
+        i += 1;
+    }
+}
+
+/// 把历史里的一条拷进 `line`，返回长度。`up=false` 时取 `down()`。
+fn recall(
+    hist: &mut aurora_shell_core::History,
+    up: bool,
+    line: &mut [u8; LINE_MAX],
+) -> usize {
+    let mut tmp = [0u8; LINE_MAX];
+    let got = if up { hist.up(&mut tmp) } else { hist.down(&mut tmp) };
+    let n = match got {
+        Some(v) => v,
+        None => return 0,
+    };
+    let mut i = 0usize;
+    while i < n {
+        if let (Some(dst), Some(&src)) = (line.get_mut(i), tmp.get(i)) {
+            *dst = src;
+        }
+        i += 1;
+    }
+    n
+}
+
 fn con_read_byte(h: u64, slot: &mut u8) -> Option<u8> {
     match rt::console_read(h, core::slice::from_mut(slot)) {
         Ok(1) => Some(*slot),
@@ -849,9 +883,13 @@ impl ShellState {
 pub extern "C" fn _start(si_va: u64) -> ! {
     // SAFETY: si_va 由内核校验并映射（user+只读）；`rt::find_console` 的 Safety 契约
     // 与旧 shell 版逐字相同（那一页在读取期间不被解映射）。
-    let console = match unsafe { rt::find_console(si_va) } {
-        Some(h) => h,
-        None => {
+    // **ADR-369**：这里不用 `match` —— `_start` 里的 `match` 会被降成跳转表落在
+    // 函数专属 `.rodata._start`，而 `.rodata` 在 4 GiB 之上 ⇒ `R_X86_64_32S` 撑爆
+    // （ADR-357 教训③，本轮实测：`.rodata._start` 引用 4295097064）。用 `if` 链。
+    let console = if let Some(h) = unsafe { rt::find_console(si_va) } {
+        h
+    } else {
+        {
             // 没有控制台就什么都做不了。**不**静默自旋假装在跑：
             // 直接 exit(1)，让内核侧的收工读数能看出"shell 没拿到控制台"。
             // `rt::exit` 是 `-> !`：失败时 runtime 侧已带自旋兜底，不再手写第二份 asm。
@@ -892,6 +930,10 @@ pub extern "C" fn _start(si_va: u64) -> ! {
     let mut line = [0u8; LINE_MAX];
     let mut len = 0usize;
     let mut overflow = false;
+    // ADR-369：历史游标 + 转义序列解析（纯逻辑在 `aurora-shell-core` 里，
+    // 16 条判据在宿主上跑；这里只负责接到真实输入上）。
+    let mut hist = aurora_shell_core::History::new();
+    let mut esc = aurora_shell_core::EscParser::new();
     con_write(console, msg(M_PROMPT));
     loop {
         let mut b = 0u8;
@@ -904,6 +946,29 @@ pub extern "C" fn _start(si_va: u64) -> ! {
             }
             Some(c) => c,
         };
+        // **ADR-369**：先过转义解析器。上/下箭头是三字节序列 `ESC [ A/B`，
+        // 逐字节读必须跨调用记状态（解析器自己记）。
+        match esc.feed(b) {
+            aurora_shell_core::EscEvent::Pending => continue,
+            aurora_shell_core::EscEvent::Discard => continue,
+            aurora_shell_core::EscEvent::Up => {
+                erase_line(console, len);
+                len = recall(&mut hist, true, &mut line);
+                if let Some(s) = line.get(..len) {
+                    con_write(console, s);
+                }
+                continue;
+            }
+            aurora_shell_core::EscEvent::Down => {
+                erase_line(console, len);
+                len = recall(&mut hist, false, &mut line);
+                if let Some(s) = line.get(..len) {
+                    con_write(console, s);
+                }
+                continue;
+            }
+            aurora_shell_core::EscEvent::Literal => {}
+        }
         if b == b'\n' || b == b'\r' {
             con_write(console, msg(M_NL));
             if overflow {
@@ -911,6 +976,10 @@ pub extern "C" fn _start(si_va: u64) -> ! {
             } else {
                 // ADR-155：切管道 → 逐段执行。单段走的就是原来的路径。
                 let raw = line.get(..len).unwrap_or(&[]);
+                // ADR-369：记历史（空行/重复由 `push` 自己挡）。
+                if let Ok(text) = core::str::from_utf8(raw) {
+                    let _ = hist.push(text);
+                }
                 if !run_segments(console, si_va, raw, &mut st) {
                     rt::exit(0);
                 }

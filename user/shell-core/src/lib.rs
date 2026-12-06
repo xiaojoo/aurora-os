@@ -1,0 +1,525 @@
+//! Shell 的历史游标逻辑（ADR-369）。
+//!
+//! ## 为什么单独一个 crate
+//!
+//! `user/shell` 是 `no_std` 二进制，**永远不进宿主测试**（`cargo test -p aurora-user-shell`
+//! 会因 `duplicate lang item panic_impl` 失败，那是设计如此）。
+//! 所以历史的判据如果写在 shell 里，就只能靠「起 QEMU 读串口」——成本高、负样本做不细。
+//!
+//! 本 crate 只装**纯逻辑**：环形缓冲 + 游标。没有 I/O、没有分配、没有全局状态。
+//! 于是 8 条判据在宿主上毫秒级跑完，负样本可以随便做。
+//!
+//! ## 不装什么
+//!
+//! - **不装**「读串口字节」「判断上箭头还是下箭头」——那是 I/O，要真键盘，属产品档；
+//! - **不装**「重绘屏幕」——那要帧缓冲；
+//! - **不装**持久化——那要文件系统（服务器线 WP-5）。
+//!
+//! 这条线划在这里，是因为判据要证的是「游标与内容一致」，那是纯函数的事。
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// 历史最多记几条。
+///
+/// 理由：Shell 的历史是**会话内**的，不是持久化的。32 条覆盖一次典型交互，
+/// 且 `32 × 128 B = 4 KiB` 在用户态栈上可接受。
+pub const HISTORY_CAP: usize = 32;
+
+/// 单行最多几个字节。
+///
+/// 超过**截断而不是丢弃** —— 「按上箭头看到被截断的行」比「按上箭头什么都没有」
+/// 更容易发现问题。
+pub const HISTORY_LINE: usize = 128;
+
+/// 一条历史记录：定长字节缓冲 + 实际长度。
+#[derive(Clone, Copy)]
+struct Entry {
+    buf: [u8; HISTORY_LINE],
+    len: u8,
+}
+
+impl Entry {
+    const EMPTY: Self = Self { buf: [0u8; HISTORY_LINE], len: 0 };
+
+    fn set(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let n = if bytes.len() > HISTORY_LINE { HISTORY_LINE } else { bytes.len() };
+        let mut i = 0usize;
+        while i < n {
+            if let (Some(dst), Some(&src)) = (self.buf.get_mut(i), bytes.get(i)) {
+                *dst = src;
+            }
+            i += 1;
+        }
+        self.len = n as u8;
+    }
+
+    /// 把这条记录拷进调用方的缓冲，返回拷了几个字节。
+    ///
+    /// **为什么不返回 `&str`**：整个镜像在 4 GiB 之上（`USER_VA_BASE = 0x100000000`），
+    /// 而 `R_X86_64_32S` 只能寻址 ±2 GiB。任何「取某个静态/匿名常量的绝对地址」
+    /// 都会变成 32S 重定位直接撑爆（ADR-357 教训②③，本轮实测了三次）。
+    ///
+    /// 拷贝到调用方缓冲就**不需要任何绝对地址** —— 这是 `no_std` 里避开这类问题的
+    /// 通用做法，也让本 crate 不依赖链接布局。
+    fn copy_to(&self, out: &mut [u8]) -> usize {
+        let n = if (self.len as usize) < out.len() { self.len as usize } else { out.len() };
+        let mut i = 0usize;
+        while i < n {
+            if let (Some(dst), Some(&src)) = (out.get_mut(i), self.buf.get(i)) {
+                *dst = src;
+            }
+            i += 1;
+        }
+        n
+    }
+}
+
+/// 历史环形缓冲 + 游标。
+///
+/// ## 游标语义
+///
+/// - `0` = **编辑态**（用户正在敲的那一行，不是历史里的任何一条）；
+/// - `1..=len` = 倒数第几条（`1` 是最新一条）。
+///
+/// 这个编号与「上箭头按几次」一致：按一次 `1`，再按一次 `2`。
+pub struct History {
+    entries: [Entry; HISTORY_CAP],
+    /// 已有条数（`<= HISTORY_CAP`）。
+    len: usize,
+    /// 写指针（下一条写到哪）。
+    head: usize,
+    /// 游标，见类型文档。
+    cursor: usize,
+}
+
+impl History {
+    /// 建一个空历史。
+    pub const fn new() -> Self {
+        Self { entries: [Entry::EMPTY; HISTORY_CAP], len: 0, head: 0, cursor: 0 }
+    }
+
+    /// 已有条数。
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// 当前游标（`0` = 编辑态）。
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// 记一条命令。**空行不入、与上一条相同不入、游标归零。**
+    ///
+    /// 返回 `true` 表示真的记进去了。
+    pub fn push(&mut self, line: &str) -> bool {
+        // 提交任何一行（哪怕空行）都把游标归零：用户已经不在翻历史了。
+        self.cursor = 0;
+        if line.is_empty() {
+            return false;
+        }
+        // 去重：与最新一条相同就不记。
+        if self.len > 0 {
+            // 去重要比内容：把最新一条拷出来再比（不能拿 `&str`，见 `copy_to` 的注释）。
+            let mut buf = [0u8; HISTORY_LINE];
+            if let Some(n) = self.at_from_newest(1, &mut buf) {
+                if let (Some(latest), Ok(text)) = (buf.get(..n), core::str::from_utf8(&buf[..n])) {
+                    let _ = latest;
+                    if text == line {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(slot) = self.entries.get_mut(self.head) {
+            slot.set(line);
+        }
+        self.head = (self.head + 1) % HISTORY_CAP;
+        if self.len < HISTORY_CAP {
+            self.len += 1;
+        }
+        true
+    }
+
+    /// 上箭头：游标向旧的方向走一格，返回该位置的文本。到头**不动**。
+    pub fn up(&mut self, out: &mut [u8]) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        // 到头就停：`cursor == len` 时再按不动（返回最旧那条）。
+        if self.cursor < self.len {
+            self.cursor += 1;
+        }
+        self.current(out)
+    }
+
+    /// 下箭头：游标向新的方向走一格，返回该位置的文本。
+    ///
+    /// 走到 `0` 时返回 `None`（**编辑态没有文本**，调用方应该显示空行）。
+    pub fn down(&mut self, out: &mut [u8]) -> Option<usize> {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+        self.current(out)
+    }
+
+    /// 当前游标位置的文本。`0` 时返回 `None`。
+    pub fn current(&self, out: &mut [u8]) -> Option<usize> {
+        if self.cursor == 0 {
+            return None;
+        }
+        self.at_from_newest(self.cursor, out)
+    }
+
+    /// 游标归零（回到编辑态）。
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// 从最新往旧数第 `n` 条（`n` 从 1 开始）。
+    fn at_from_newest(&self, n: usize, out: &mut [u8]) -> Option<usize> {
+        if n == 0 || n > self.len {
+            return None;
+        }
+        // `head` 指向"下一条要写的格子"，所以最新一条在 `head - 1`。
+        let idx = (self.head + HISTORY_CAP - n) % HISTORY_CAP;
+        // **不用 `.map(...)`**：闭包会被降成匿名 `.rodata` 里的函数指针表，
+        // 那条路又是 32S（本轮实测）。用 if。
+        if let Some(e) = self.entries.get(idx) {
+            return Some(e.copy_to(out));
+        }
+        None
+    }
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 转义序列解析器的状态。
+///
+/// 上/下箭头在终端里是 **三字节** 序列：`ESC [ A`（上）与 `ESC [ B`（下）。
+/// 逐字节读的输入循环必须跨调用记住"我现在在序列的第几个字节"。
+///
+/// ## 为什么单独做成类型
+///
+/// 它是纯状态机 —— 没有 I/O。放进 shell-core 就能在宿主上把每条分支都测到，
+/// 包括「收到半个序列就断了」这种在真键盘上很难复现的情形。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscState {
+    /// 普通状态，下一个字节按字面处理。
+    Idle,
+    /// 刚收到 `ESC`，等 `[`。
+    SawEsc,
+    /// 收到 `ESC [`，等方向字节。
+    SawBracket,
+}
+
+/// 一个字节喂进解析器之后的结论。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscEvent {
+    /// 不是转义序列的一部分 —— 调用方按字面处理这个字节。
+    Literal,
+    /// 上箭头。
+    Up,
+    /// 下箭头。
+    Down,
+    /// 是序列的一部分但还没收完，调用方**什么都不做**。
+    Pending,
+    /// 序列不完整或不是我们认识的方向键（比如 `ESC [ C` 右箭头）。
+    /// 调用方**丢掉整段**，不把 `[` 或 `C` 当字面字符打进命令行。
+    Discard,
+}
+
+/// 转义序列状态机。
+#[derive(Clone, Copy, Debug)]
+pub struct EscParser {
+    state: EscState,
+}
+
+impl EscParser {
+    /// 新建。
+    pub const fn new() -> Self {
+        Self { state: EscState::Idle }
+    }
+
+    /// 当前状态（判据用）。
+    pub fn state(&self) -> EscState {
+        self.state
+    }
+
+    /// 喂一个字节。
+    ///
+    /// **关键约定**：返回 `Discard` 之后状态一定回到 `Idle` —— 一个坏序列只丢一次，
+    /// 不会把后面的正常输入也吞掉。
+    pub fn feed(&mut self, b: u8) -> EscEvent {
+        match self.state {
+            EscState::Idle => {
+                if b == 0x1b {
+                    self.state = EscState::SawEsc;
+                    EscEvent::Pending
+                } else {
+                    EscEvent::Literal
+                }
+            }
+            EscState::SawEsc => {
+                if b == b'[' {
+                    self.state = EscState::SawBracket;
+                    EscEvent::Pending
+                } else {
+                    // `ESC` 后面不是 `[`：不是我们认识的序列，整段丢掉。
+                    self.state = EscState::Idle;
+                    EscEvent::Discard
+                }
+            }
+            EscState::SawBracket => {
+                self.state = EscState::Idle;
+                match b {
+                    b'A' => EscEvent::Up,
+                    b'B' => EscEvent::Down,
+                    // 右箭头、Delete 等：认识是序列，但不处理 ⇒ Discard。
+                    _ => EscEvent::Discard,
+                }
+            }
+        }
+    }
+}
+
+impl Default for EscParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 取一条历史，返回长度与内容。
+    fn got(h: &mut History, up: bool) -> (usize, [u8; HISTORY_LINE]) {
+        let mut buf = [0u8; HISTORY_LINE];
+        let n = if up { h.up(&mut buf) } else { h.down(&mut buf) }.unwrap_or(0);
+        (n, buf)
+    }
+
+    /// 取一条，与期望串比较。
+    fn eq(h: &mut History, up: bool, want: &str) -> bool {
+        let (n, buf) = got(h, up);
+        match buf.get(..n) {
+            Some(s) => s == want.as_bytes(),
+            None => false,
+        }
+    }
+
+    /// 取一条，返回长度（用于"应该拿到多少字节"的判据）。
+    fn len_of(h: &mut History, up: bool) -> usize {
+        got(h, up).0
+    }
+
+    /// H1：`push` 三条后 `up()` 依次拿到第 3、2、1 条。
+    #[test]
+    fn h1_up_walks_backwards() {
+        let mut h = History::new();
+        h.push("one");
+        h.push("two");
+        h.push("three");
+        assert!(eq(&mut h, true, "three"));
+        assert!(eq(&mut h, true, "two"));
+        assert!(eq(&mut h, true, "one"));
+    }
+
+    /// H2：到头后再 `up()` 停在最旧一条（不越界回绕）。
+    #[test]
+    fn h2_up_stops_at_oldest() {
+        let mut h = History::new();
+        h.push("a");
+        h.push("b");
+        assert!(eq(&mut h, true, "b"));
+        assert!(eq(&mut h, true, "a"));
+        assert!(eq(&mut h, true, "a"));
+        assert!(eq(&mut h, true, "a"));
+    }
+
+    /// H3：`down()` 回到 `0` 时拿到 None（编辑态没有文本）。
+    #[test]
+    fn h3_down_returns_to_edit() {
+        let mut h = History::new();
+        h.push("x");
+        assert!(eq(&mut h, true, "x"));
+        let mut buf = [0u8; HISTORY_LINE];
+        assert_eq!(h.down(&mut buf), None);
+        assert_eq!(h.cursor(), 0);
+    }
+
+    /// H4：空行不入历史。
+    #[test]
+    fn h4_empty_not_pushed() {
+        let mut h = History::new();
+        assert!(!h.push(""));
+        assert!(h.is_empty());
+        let mut buf = [0u8; HISTORY_LINE];
+        assert_eq!(h.up(&mut buf), None);
+    }
+
+    /// H5：与上一条相同不入（去重）。
+    #[test]
+    fn h5_dedup_consecutive() {
+        let mut h = History::new();
+        assert!(h.push("ls"));
+        assert!(!h.push("ls"));
+        assert_eq!(h.len(), 1);
+        assert!(h.push("cd"));
+        assert!(h.push("ls"));
+        assert_eq!(h.len(), 3);
+    }
+
+    /// H6：满 `HISTORY_CAP` 后第 `CAP+1` 条覆盖最旧。
+    #[test]
+    fn h6_wraps_and_overwrites_oldest() {
+        let mut h = History::new();
+        let mut i = 0usize;
+        while i < HISTORY_CAP {
+            let mut buf = [0u8; 2];
+            buf[0] = b'a' + (i % 26) as u8;
+            buf[1] = b'0' + (i / 26) as u8;
+            let s = core::str::from_utf8(&buf).unwrap_or("?");
+            assert!(h.push(s), "第 {} 条应该记进去", i);
+            i += 1;
+        }
+        assert_eq!(h.len(), HISTORY_CAP);
+        assert!(h.push("zzz"));
+        assert_eq!(h.len(), HISTORY_CAP);
+        assert!(eq(&mut h, true, "zzz"));
+        let mut last = "";
+        let mut n = 0usize;
+        while n < HISTORY_CAP {
+            last = if eq(&mut h, true, "a0") { "a0" } else { "" };
+            n += 1;
+        }
+        assert_ne!(last, "a0", "最旧那条应该被覆盖");
+    }
+
+    /// H7：超 `HISTORY_LINE` 字节的行被**截断**而不是丢弃。
+    #[test]
+    fn h7_long_line_truncated_not_dropped() {
+        let mut h = History::new();
+        let buf = [b'x'; 200];
+        let long = core::str::from_utf8(&buf).unwrap_or("");
+        assert!(h.push(long), "长行必须被记进去（截断，不是丢弃）");
+        let (n, out) = got(&mut h, true);
+        assert_eq!(n, HISTORY_LINE, "应该正好截到 HISTORY_LINE 字节");
+        assert!(out[..n].iter().all(|&c| c == b'x'));
+    }
+
+    /// H8：`reset()` 后 `up()` 拿到最新一条。
+    #[test]
+    fn h8_reset_returns_to_newest() {
+        let mut h = History::new();
+        h.push("first");
+        h.push("second");
+        assert!(eq(&mut h, true, "second"));
+        assert!(eq(&mut h, true, "first"));
+        h.reset();
+        assert!(eq(&mut h, true, "second"));
+    }
+
+    /// 补：`push` 会把游标归零。
+    #[test]
+    fn push_always_resets_cursor() {
+        let mut h = History::new();
+        h.push("a");
+        h.push("b");
+        let mut buf = [0u8; HISTORY_LINE];
+        let _ = h.up(&mut buf);
+        assert_eq!(h.cursor(), 1);
+        h.push("c");
+        assert_eq!(h.cursor(), 0);
+    }
+
+    /// 补：非 ASCII 截断在字符边界中间时不 panic。
+    #[test]
+    fn multibyte_truncation_is_safe() {
+        let mut h = History::new();
+        let mut s = [0u8; 132];
+        let mut i = 0usize;
+        while i < 44 {
+            let b = "中".as_bytes();
+            s[i * 3] = b[0];
+            s[i * 3 + 1] = b[1];
+            s[i * 3 + 2] = b[2];
+            i += 1;
+        }
+        let long = core::str::from_utf8(&s).unwrap_or("");
+        assert!(h.push(long));
+        let (n, out) = got(&mut h, true);
+        assert!(n <= HISTORY_LINE);
+        // 不应该 panic；拷出来的字节数不超过容量。
+        let _ = out;
+    }
+
+    /// E1：`ESC [ A` 识别成 Up。
+    #[test]
+    fn e1_up_sequence() {
+        let mut p = EscParser::new();
+        assert_eq!(p.feed(0x1b), EscEvent::Pending);
+        assert_eq!(p.feed(b'['), EscEvent::Pending);
+        assert_eq!(p.feed(b'A'), EscEvent::Up);
+        assert_eq!(p.state(), EscState::Idle);
+    }
+
+    /// E2：`ESC [ B` 识别成 Down。
+    #[test]
+    fn e2_down_sequence() {
+        let mut p = EscParser::new();
+        assert_eq!(p.feed(0x1b), EscEvent::Pending);
+        assert_eq!(p.feed(b'['), EscEvent::Pending);
+        assert_eq!(p.feed(b'B'), EscEvent::Down);
+        assert_eq!(p.state(), EscState::Idle);
+    }
+
+    /// E3：普通字节是 Literal。
+    #[test]
+    fn e3_plain_byte_is_literal() {
+        let mut p = EscParser::new();
+        assert_eq!(p.feed(b'a'), EscEvent::Literal);
+        assert_eq!(p.state(), EscState::Idle);
+    }
+
+    /// E4：`ESC` 后不是 `[` ⇒ 整段丢掉且回 Idle。
+    #[test]
+    fn e4_bad_esc_discards_and_resets() {
+        let mut p = EscParser::new();
+        assert_eq!(p.feed(0x1b), EscEvent::Pending);
+        assert_eq!(p.feed(b'x'), EscEvent::Discard);
+        assert_eq!(p.state(), EscState::Idle);
+        assert_eq!(p.feed(b'a'), EscEvent::Literal);
+    }
+
+    /// E5：右箭头是 Discard。
+    #[test]
+    fn e5_right_arrow_discards() {
+        let mut p = EscParser::new();
+        assert_eq!(p.feed(0x1b), EscEvent::Pending);
+        assert_eq!(p.feed(b'['), EscEvent::Pending);
+        assert_eq!(p.feed(b'C'), EscEvent::Discard);
+        assert_eq!(p.state(), EscState::Idle);
+    }
+
+    /// E6：半个序列后来普通字节 ⇒ Discard 且回 Idle。
+    #[test]
+    fn e6_half_sequence_then_literal() {
+        let mut p = EscParser::new();
+        assert_eq!(p.feed(0x1b), EscEvent::Pending);
+        assert_eq!(p.feed(b'['), EscEvent::Pending);
+        assert_eq!(p.feed(b'z'), EscEvent::Discard);
+        assert_eq!(p.state(), EscState::Idle);
+    }
+}

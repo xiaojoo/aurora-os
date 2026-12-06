@@ -22,6 +22,8 @@ workspace = true
 # （int 0x80 入口、console 读写、find_console）迁到 runtime，本 crate 只剩交互逻辑。
 [dependencies]
 aurora-user-runtime = { path = "../runtime" }
+# ADR-369：历史游标 + 转义序列解析。抽成独立 crate 是为了能在宿主上测（16 条判据）。
+aurora-shell-core = { path = "../shell-core" }
 
 [profile.dev]
 panic = "abort"

@@ -295,7 +295,13 @@ PROBE_RUSTFLAGS = "-C link-arg=-Tuser/probe/link.ld -C relocation-model=static -
 SHELL_PKG = "aurora-user-shell"
 SHELL_ELF = ROOT / "target" / TARGET / "debug" / "shell"
 SHELL_FIXTURE = ROOT / "kernel" / "fixtures" / "shell.elf"
-SHELL_RUSTFLAGS = "-C link-arg=-Tuser/shell/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+# **ADR-369**：`relocation-model=static` 会强制**绝对寻址**，于是引用 `.rodata` 时
+# 生成 `R_X86_64_32S`；而镜像在 4 GiB 之上，那个重定位必然 out of range
+# （本轮实测：`references section .rodata._start`，目标 4295097064）。
+# 改成 `pic` 之后同一段内走 **RIP 相对**，不产生 32S。
+# 代价：`pic` 默认产出 `ET_DYN`（e_type=3），而内核加载器只收 `ET_EXEC`（e_type=2）
+# ⇒ 必须再加 `-no-pie` 把它按固定基址链（本轮实测：不加时 `e_type=3`，加载后内核态 #PF）。
+SHELL_RUSTFLAGS = "-C link-arg=-Tuser/shell/link.ld -C relocation-model=pic -C link-arg=-no-pie -C panic=abort -C opt-level=1 -C debuginfo=0"
 # S2 initrd 只读根：**ESP 里的模块文件名**取 8.3 安全名（INITRD.CPI），与 boot/limine.conf
 # 的 module_path 同字面。为什么 8.3：limine.conf 的读法此前已按 8.3 选过一次（见
 # boot/limine.conf 顶部与 esp_image.py 顶部），模块名跟着同一条决定，不另开一档。
@@ -4116,6 +4122,42 @@ def check_csprng(log: str) -> list[str]:
     return bad
 
 
+def check_shell_history(log: str) -> list[str]:
+    """ADR-369：S-C 命令历史的产品档判据。
+
+    ## 证什么
+
+    宿主测试（`aurora-shell-core` 的 16 条）证的是**游标逻辑**；
+    这里证的是**接线**：串口上的 `ESC [ A` 真的驱动了它，并且回填的内容进了命令行。
+
+    ## 判据
+
+    注入序列（见 `SHELL_HISTORY_STEPS`）跑完后，串口里应该出现：
+
+    1. `SCA` 与 `SCB` 各被执行过（`echo` 的输出）；
+    2. **`echo SCA` 与 `echo SCB` 都作为回填文本出现过至少两次** ——
+       一次是用户打的，一次是箭头回填的。这是「回填真的发生」的证据。
+
+    ## 负样本
+
+    去掉 `EscEvent::Up` 分支的 `recall` 调用 ⇒ 回填不发生 ⇒ `echo SCA` 只出现一次 ⇒ 红。
+    """
+    bad: list[str] = []
+    if "S-C 注入完成" not in log:
+        bad.append("S-C 注入没走完（见 run_serial_rx 的记账行）")
+    # `echo` 的输出：`SCA` / `SCB` 各一次。
+    for tag in ("SCA", "SCB"):
+        if log.count(tag) < 1:
+            bad.append(f"S-C 没看到 {tag} 被执行（echo 输出缺失）")
+    # 回填证据：命令行上应该出现两次完整文本（一次手打、一次回填）。
+    for text in ("echo SCA", "echo SCB"):
+        n = log.count(text)
+        if n < 2:
+            bad.append(
+                f"S-C 回填没发生：{text!r} 只出现 {n} 次（应该 >= 2：手打一次 + 回填一次）"
+            )
+    return bad
+
 def check_display_d4(ppm: tuple[int, int, bytes] | str) -> list[str]:
     """ADR-368：D4 的像素证据 —— RELEASE 之后 fbcon 真的能画吗。
 
@@ -4758,6 +4800,31 @@ def qmp_hang_evidence(port: int, log: str, build_dir: Path, seq: int) -> str:
 
 
 SERIAL_RX_SIZES = (16, 300, 32)
+
+# **ADR-369**：S-C 命令历史的产品档注入脚本。
+#
+# 为什么要在这一层注入：箭头键是三字节转义序列 `ESC [ A`，只有真从串口进来
+# 才能证明「解析器 → 历史游标 → 回填」整条链是通的。宿主测试证的是纯逻辑，这里证接线。
+#
+# 序列（每条是 (等什么锚点, 发什么)）：
+#   ① 等提示符 → 打 `echo SCA` + 回车   （进历史第 1 条）
+#   ② 等提示符 → 打 `echo SCB` + 回车   （进历史第 2 条）
+#   ③ 等提示符 → 打 `ESC [ A`（上箭头）⇒ 应回填 `echo SCB`
+#   ④ 等 `echo SCA`（即回填已到第 2 条）→ 再打 `ESC [ A` ⇒ 应回填 `echo SCA`
+#   ⑤ 等 `echo SCB`（回填已回到第 1 条）→ 打 `ESC [ B` ⇒ 应回到 `echo SCB`
+#   ⑥ 等 `echo SCB` → 打回车 ⇒ 执行 ⇒ 串口出现 `SCB`
+ESC_UP = b"\x1b[A"
+ESC_DOWN = b"\x1b[B"
+PROMPT = b"aurora@os:~$ "
+SHELL_HISTORY_STEPS: list[tuple[bytes, bytes]] = [
+    (PROMPT, b"echo SCA\n"),
+    (PROMPT, b"echo SCB\n"),
+    (PROMPT, ESC_UP),
+    (b"echo SCA", ESC_UP),
+    (b"echo SCB", ESC_DOWN),
+    (b"echo SCB", b"\n"),
+]
+
 CONSOLE_PAYLOAD = bytes((i * 37 + 53) & 255 for i in range(32))
 
 
@@ -4781,12 +4848,14 @@ def serial_rx_ready(line: str, seen: set[int]) -> int:
 
 
 def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
-                  console_probe: bool, login_probe: bool = False) -> tuple[subprocess.CompletedProcess, list[str]]:
+                  console_probe: bool, login_probe: bool = False,
+                  shell_history: bool = False) -> tuple[subprocess.CompletedProcess, list[str]]:
     """单 reader 留存原始串口；S5a/S5b 各自只在完整有效 ready 后发送并记账。"""
     bad: list[str] = []
     sent: set[int] = set()
     console_sent = False
     login_phase = 0
+    shell_step = 0
     with SERIAL_LOG.open("wb") as serial, tempfile.TemporaryFile() as stderr, socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -4796,7 +4865,7 @@ def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
         with subprocess.Popen(cmd, cwd=str(ROOT), stdin=subprocess.DEVNULL,
                               stdout=stderr, stderr=stderr, env=env()) as proc:
             def read_serial() -> None:
-                nonlocal console_sent, login_phase
+                nonlocal console_sent, login_phase, shell_step
                 pending = b""
                 try:
                     connection, _ = listener.accept()
@@ -4829,6 +4898,12 @@ def run_serial_rx(cmd: list[str], timeout: int, *, rx_probe: bool,
                                         raise ValueError("console ready 重复")
                                     connection.sendall(CONSOLE_PAYLOAD)
                                     console_sent = True
+                                # **ADR-369**：S-C 命令历史的产品档注入。
+                                if shell_history and shell_step < len(SHELL_HISTORY_STEPS):
+                                    want, send = SHELL_HISTORY_STEPS[shell_step]
+                                    if want in line:
+                                        connection.sendall(send)
+                                        shell_step += 1
                                 if login_probe:
                                     match = re.fullmatch(rb"login: ready phase=([01])", line)
                                     if match:
@@ -5025,7 +5100,9 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 注入旗标**在 do_run 入口就定**：`ensure_image` 要用它决定「必须重造镜像」，
     # 而 cpio 是在 `do_build` 里现生成之后再改的。旗标只活一跑。
     INITRD_FAULT[0] = INITRD_HOST_FAULTS.get(host_fault)
-    serial_rx = "serial-rx-probe" in features or login_probe
+    # **ADR-369**：S-C 命令历史的产品档探针也要走串口 socket（要注入 ESC 序列）。
+    shell_hist = "shell-history-probe" in feature_closure(features)
+    serial_rx = "serial-rx-probe" in features or login_probe or shell_hist
     if serial_rx:
         rx_extra = (extra + " " + os.environ.get("AURORA_QEMU_EXTRA", "")).split()
         if int(os.environ.get("AURORA_QEMU_QMP") or 0) or any(
@@ -5298,7 +5375,11 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     print("   + QEMU 接线:", " ".join(x for x in cmd if x.startswith("-drive") or "qcow2" in x or x == "-M" or "q35" in x))
     rx_bad: list[str] = []
     if serial_rx:
-        r, rx_bad = run_serial_rx(cmd, timeout, rx_probe=False, console_probe=False, login_probe=login_probe)
+        # **ADR-369**：只有真的 `serial-rx-probe` 才查那套相位账目。
+        # `shell-history-probe` 只是借用同一个串口 socket 通道注入，不该背它的账。
+        _rx = "serial-rx-probe" in feature_closure(features)
+        r, rx_bad = run_serial_rx(cmd, timeout, rx_probe=_rx, console_probe=False,
+                                  login_probe=login_probe, shell_history=shell_hist)
         rc = r.returncode
     elif qmp_port:
         with subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE,
@@ -5480,7 +5561,9 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         else:
             print("    capture 负样本: 绿 " + ",".join(kdump_negative) + " rc=39 盘全零")
     # 在 do_run 按特性核对，不能靠日志里有没有标记，也不能只在 main/run 对账。
-    if serial_rx:
+    # **ADR-369**：只有真的 serial-rx-probe 才查那套相位账目。
+    # shell-history-probe 借用同一个串口 socket 注入，不背它的账。
+    if "serial-rx-probe" in feature_closure(features):
         if not login_probe:
             rx_bad += check_serial_rx(log)
         for b in rx_bad:

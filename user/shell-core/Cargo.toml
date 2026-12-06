@@ -1,0 +1,19 @@
+[package]
+name = "aurora-shell-core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# ADR-369：Shell 的历史游标逻辑。
+#
+# 它**不是**产物二进制，是一个 `no_std` 库：既能被 `no_std` 的 `user/shell` 用，
+# 也能被宿主 `cargo test` 编译（那样 8 条判据毫秒级跑完，负样本可以随便做）。
+# 之所以要拆出来，是因为 `user/shell` 是 `[[bin]]`，`cargo test` 会因
+# `duplicate lang item panic_impl` 失败（设计如此），判据只能靠起 QEMU。
+
+[lib]
+name = "aurora_shell_core"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

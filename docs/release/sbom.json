@@ -2,7 +2,7 @@
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
   "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 24,
+  "workspace_packages": 25,
   "external_packages": 16,
   "packages": [
     {
@@ -39,6 +39,13 @@
       "license": "",
       "source": "workspace",
       "description": ""
+    },
+    {
+      "name": "aurora-shell-core",
+      "version": "0.0.0",
+      "license": "",
+      "source": "workspace",
+      "description": "Aurora OS 服务单元文件解析层（从 host-svc 拆出，见 ADR-347）"
     },
     {
       "name": "aurora-user-echoargs",

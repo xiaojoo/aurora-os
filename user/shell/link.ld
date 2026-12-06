@@ -18,6 +18,12 @@
  *    我把 .rodata 挪到 0x10040000 而 .text 还在 0x100000000，距离 4 GiB，PC32 直接爆）；
  * ③ 槽号分发**不要用 `match slot`**——16 分支会被降成跳转表落在函数专属 `.rodata`，
  *    又变成 32S 重定位；用 `if` 链。
+ *
+ * **ADR-369 再涨（本轮实测）**：命令历史 + 转义序列解析接进来之后 `.text` 结束在
+ * `0x1000200C3`，**刚好越过** `0x100020000` ⇒ 又是同一条 `overlaps with .rodata`。
+ * 32 KiB -> 48 KiB，`.rodata`/`.data` **同步平移 16 KiB**（教训②：只动一个会让距离
+ * 超过 ±2 GiB 报 PC32 out of range）。
+ *
  * 段仍各自 ALIGN(4K)，窗口约束不变。
  */
 
@@ -34,18 +40,28 @@ PHDRS {
 SECTIONS {
   . = 0x100000000;
 
+  /* **ADR-369**：`.rodata` 并进 text 段（同一个 PT_LOAD）。
+   *
+   * 为什么：整个镜像在 4 GiB 之上（`USER_VA_BASE = 0x100000000`），而
+   * `R_X86_64_32S` 只能寻址 ±2 GiB。只要 `.rodata` 是**独立段**，链接器就会用
+   * 绝对地址引用它（跳转表、函数指针表、`.map(...)` 的匿名常量），于是必然报
+   * `relocation R_X86_64_32S out of range: 4295163904`。
+   *
+   * 并进 text 段之后，同一段内的引用走 **RIP 相对**，不产生 32S。
+   * 代价：`.rodata` 变成 R+X（可执行）——本程序是单用户 shell，不加载不可信代码，
+   * 这个代价可接受；W^X 的约束针对 `.data`（仍是 RW），那一条不变。
+   */
   .text ALIGN(4K) : {
     *(.text.unlikely .text.unlikely.*)
     *(.text .text.*)
+    /* **必须用通配 `.rodata*`**：函数专属的 section 名是 `.rodata._start`
+     * 这种形状，`.rodata.*` 在部分链接器版本上匹配不到（本轮实测：加了这条
+     * 通配之后 `.rodata._start` 才真的并进来）。 */
+    *(.rodata*)
+    *(.rdata*)
   } :text
 
-  . = 0x100020000;
-  .rodata ALIGN(4K) : {
-    *(.rodata .rodata.*)
-    *(.rdata)
-  } :rodata
-
-  . = 0x100021000;
+  . = 0x100030000;
   .data ALIGN(4K) : {
     *(.data .data.*)
   } :data

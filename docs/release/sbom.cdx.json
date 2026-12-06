@@ -97,6 +97,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aurora-shell-core@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aurora-shell-core",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-user-echoargs@0.0.0",
       "externalReferences": [
         {
@@ -846,7 +865,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:67d1acd6-bbb5-54cf-b5d1-c660bb95eea6",
+  "serialNumber": "urn:uuid:928d5be5-c009-5d7a-a553-5da4f8f1f6c3",
   "specVersion": "1.6",
   "version": 1
 }

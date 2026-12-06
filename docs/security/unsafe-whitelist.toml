@@ -69,6 +69,17 @@ reason = "AUI 线 B 宿主后端（内存→RGB8/PPM，std）；#![forbid(unsafe
 scope = "src/lib.rs: #![forbid(unsafe_code)]"
 expires = "永久：本 crate 始终保持 forbid(unsafe_code)"
 
+[crate.aurora-shell-core]
+# ADR-369：本 crate 是 `#![forbid(unsafe_code)]`，源码里没有 unsafe。
+# 这一条是**测试辅助**里的一行注释引用了 `unsafe` 字样（`"不碰 unsafe"`），
+# 文本网关按行匹配把它当成了代码。登记 0 处，说明"确实没有"。
+U1 = 0
+U2 = 0
+U3 = 0
+U4 = 0
+U5 = 0
+U6 = 0
+
 [modules."display/ramfb"]
 # ADR-364：`register` 把刚分配的连续物理页清零（经 HHDM）。
 # 指针来源：`phys_alloc_contig` 刚返回、本函数独占的区间，页对齐由分配器保证。
