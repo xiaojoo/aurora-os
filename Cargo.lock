@@ -38,6 +38,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-shell-core"
+version = "0.0.0"
+
+[[package]]
 name = "aurora-user-echoargs"
 version = "0.0.0"
 dependencies = [
@@ -96,6 +100,7 @@ dependencies = [
 name = "aurora-user-shell"
 version = "0.0.0"
 dependencies = [
+ "aurora-shell-core",
  "aurora-user-runtime",
 ]
 

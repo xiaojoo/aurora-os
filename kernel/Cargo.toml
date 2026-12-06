@@ -309,6 +309,8 @@ irq-sticky-pxis = []
 # 常态下一行 ≈130 字节的串口输出会挪动 P2/P4 的绝对数，而这一格要量的是行锁，不是产品热路径。
 serial-atomic-probe = []
 serial-rx-probe = []
+# ADR-369：S-C 命令历史的产品档探针（走串口 socket 注入 ESC 序列）。
+shell-history-probe = []
 console-probe = ["handles"]
 # 变体（W5 S5d，BACKLOG §237）：init 真常驻——verdict 打完**不退出**，等到 init 自己收工才
 # `debug-exit`。**为什么不并进 handles**：判定表里 `do_run(["handles"])` 那一行（探针 ELF 几何对账）
