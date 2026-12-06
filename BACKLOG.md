@@ -28495,3 +28495,40 @@ ktests: total=155 passed=155 failed=0   判定=PASS
 
 - `check` **32/32**；`--features framebuffer` `ktests 155/155`、`判定=PASS`【`run-22014`】。
 - 真机 0/51。
+
+## 624. 显示域第二台仪器的路线裁决：走 `ramfb`（ADR-363，2026-12-06）【实验，未实现】
+
+- **使用者问"主流系统用的是哪种方式"**，答案是：**OS 自己拥有扫描输出**，固件缓冲只是临时移交。
+  Linux 的 `simpledrm`/`efifb` 只临时用固件缓冲，真正 DRM 驱动加载后自己分配缓冲并编程 CRTC；
+  Windows WDDM 同形。**所以"我写 A、屏幕显示 B"在主流系统里不会出现**——扫描地址由 OS 定。
+  Aurora 今天出现它，是因为**还没有显示驱动**，只能吃 Limine 递过来的那块。
+- QEMU 上对应的正规机制是 **`ramfb`**：让 QEMU 从 guest RAM 的任意地址扫描。
+
+### 624a 三步实测（逐步收窄）
+
+| 路线 | 读数 | 结论 |
+|---|---|---|
+| legacy BIOS（SeaBIOS）+ VBE | `screendump=OK 720x400 nonblack=4387`，但**串口 0 字节** | 内核没引导（本仓镜像走 UEFI）。**否决** |
+| `-device ramfb -vga none` | `screendump=OK 800x600 nonblack=6925`，串口 3067 字节全是 OVMF ANSI | `ramfb` 设备工作，但 `-vga none` 让 OVMF 失去输出 |
+| `-device ramfb -vga std` | `判定=NOBOOT`，串口停在 `l i m i n e :   L o a d i n g` | Limine 检测到 ramfb 想走它，而内核没实现 ramfb 协议 ⇒ 卡死 |
+
+### 624b 裁决与代价
+
+- **走 `ramfb`，但必须内核侧配合**，要做三件事（都未做）：
+  ①读 QEMU fw_cfg 的 `etc/ramfb` selector；②自己分配 4 MB 连续物理页；
+  ③把 `{addr, fourcc, flags, width, height, stride}` 写回 fw_cfg。
+- **代价**：这是"写一个最小显示驱动"，不是配置调整。三条都不是改一行：
+  fw_cfg 读写要新的 MMIO 路径（`check-driver-ctx` 要合规入口）；4 MB 连续页要 `phys_alloc_contig`；
+  它会**改变 `Frame::init()` 的数据来源**，而那是既有判定行依赖的路径。
+- 所以本轮**只做到实验，没做到实现**。
+
+### 624c 一个被证伪的猜想
+
+- ADR-358 时我给 `boot/limine.conf` 加过 `resolution: 1280x800x32`，希望它改变 framebuffer 位置。
+- **实测没有**：`memmap基址=0x80000000` 一字未变。说明 Limine 用的是 GOP 给的地址，
+  `resolution` 只影响几何、不影响位置。这条猜想**证伪**，如实记。
+
+### 624d 读数
+
+- `check` **32/32**。
+- **未决**：§624b 的三件事没做 ⇒ 显示域 D1/D2/D3/D4/D6 五条判据仍写不出来。真机 0/51。
