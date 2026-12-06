@@ -11,6 +11,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod cipher;
 pub mod kex;
 #[cfg(test)]
 mod tests;

@@ -24,6 +24,13 @@ path = "src/lib.rs"
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
 ed25519-dalek = { version = "2", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# **ADR-382**：`chacha20-poly1305@openssh.com` **不是标准 AEAD** —— 它用两个独立密钥
+# （K_1 加密长度、K_2 加密载荷并算 Poly1305），所以 `chacha20poly1305` crate 的
+# `ChaCha20Poly1305` 不能直接用。要底层 `chacha20` + `poly1305` 自己拼。
+#
+# 版本必须与 `chacha20poly1305` 的传递依赖一致（0.9 / 0.8），否则两套类型不兼容。
+chacha20 = { version = "0.9", default-features = false }
+poly1305 = { version = "0.8", default-features = false }
 
 [lints]
 workspace = true
