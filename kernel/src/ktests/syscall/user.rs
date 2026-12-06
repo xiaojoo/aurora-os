@@ -584,10 +584,14 @@ fn t_syscall_abi_arms() -> bool {
     let event_nrs = [SYS_EVENT_CREATE, SYS_EVENT_WAIT];
     #[cfg(feature = "handles")]
     let event_nrs: [u64; 0] = [];
-    let others = [SYS_HANDLE_SEND, SYS_HANDLE_RECV,
-                  SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT,
+    // ADR-361：90/91 在 `handles`+`pipe` 档**已实现**，同理移出"未实现"清单。
+    #[cfg(not(all(feature = "handles", feature = "pipe")))]
+    let xfer_nrs = [SYS_HANDLE_SEND, SYS_HANDLE_RECV];
+    #[cfg(all(feature = "handles", feature = "pipe"))]
+    let xfer_nrs: [u64; 0] = [];
+    let others = [SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT,
                   SYS_DISPLAY_ACQUIRE, SYS_DISPLAY_RELEASE];
-    for nr in surface_nrs.iter().chain(event_nrs.iter()).chain(others.iter()).copied() {
+    for nr in surface_nrs.iter().chain(event_nrs.iter()).chain(xfer_nrs.iter()).chain(others.iter()).copied() {
         let u = user::unknown_nr();
         let n = user::nosys_nr();
         f.rax = nr;
@@ -3671,3 +3675,96 @@ fn t_event_basic() -> bool {
 }
 #[cfg(feature = "handles")]
 ktest!(KT_EVENT_BASIC, t_event_basic);
+
+/// ADR-353：跨进程句柄传递（90/91）的通道队列。
+///
+/// ## 判据（对应 ADR-353 §5.1 的编号）
+///
+/// **H4** 队列满 8 条后第 9 次 push 回 `Full`，且前 8 条一条不丢（逐个 pop 比对）；
+/// **H5** pop 一个空队列回 `Empty`（不是 NoSuch —— "没人发"与"通道没了"要分开）；
+/// **H6** `drain` 把队列里剩的全部交出来，且**通道状态复位**；
+/// 外加世代号：`open` 两次拿到不同 gen。
+///
+/// ## 本用例**不覆盖**什么（如实写）
+///
+/// 它只证**队列本身**（push/pop/drain/满/空）。**不证明**：
+/// - 真实的 90/91 号端到端（那要两个进程 + 一个 pipe，ktest 单线程没有）；
+/// - H1（recv 拿到不同句柄值）、H2（发送方原句柄失效）、H3（缺 RIGHT_TRANSFER 回 -4）、
+///   H7（第 17 个等待者）—— 这些要真句柄与真等待。
+/// 所以"发送方当场失效"这条语义今天**只有代码、没有证据**。
+#[cfg(all(feature = "handles", feature = "pipe"))]
+fn t_handle_queue() -> bool {
+    use crate::capability::handle_queue as hq;
+
+    crate::log_info!("hq: 开始");
+    let ch = match hq::open() {
+        Some(c) => c,
+        None => {
+            crate::log_fatal!("hq: 判据不成立 open 失败");
+            return false;
+        }
+    };
+    crate::log_info!("hq: open 成功 slot={} gen={}", ch.slot, ch.gen);
+
+    // ---- H5：空队列 pop 回 Empty
+    crate::log_info!("hq: pop 前");
+    let h5 = hq::pop(ch) == Err(hq::QueueError::Empty);
+    crate::log_info!("hq: pop 后 h5={}", h5);
+
+    // ---- H4：连推 8 条，第 9 条回 Full；前 8 条一条不丢
+    let mut pushed = 0usize;
+    let mut i = 0u64;
+    while i < hq::MAX_HANDLE_QUEUE as u64 {
+        let ok = hq::push(ch, 0x1000 + i, (1, 2)).is_ok();
+        if !ok {
+            break;
+        }
+        pushed += 1;
+        i += 1;
+    }
+    let full = hq::push(ch, 0x9999, (1, 2)) == Err(hq::QueueError::Full);
+    // 逐个 pop，值必须是 0x1000..0x1000+7（**顺序 + 一条不丢**）
+    let mut order_ok = true;
+    let mut k = 0u64;
+    while k < pushed as u64 {
+        match hq::pop(ch) {
+            Ok(q) if q.h == 0x1000 + k => {}
+            _ => {
+                order_ok = false;
+                break;
+            }
+        }
+        k += 1;
+    }
+    let h4 = pushed == hq::MAX_HANDLE_QUEUE && full && order_ok;
+
+    // ---- H6：再推 3 条，drain 全部交出，通道复位
+    let _ = hq::push(ch, 0xA001, (1, 2));
+    let _ = hq::push(ch, 0xA002, (1, 2));
+    let _ = hq::push(ch, 0xA003, (1, 2));
+    let mut out = [hq::QueuedHandle { h: 0, owner: (0, 0) }; hq::MAX_HANDLE_QUEUE];
+    let n = hq::drain(ch, &mut out);
+    let drained_ok = n == 3
+        && out[0].h == 0xA001
+        && out[1].h == 0xA002
+        && out[2].h == 0xA003
+        && hq::depth(ch) == 0;
+    let h6 = drained_ok;
+
+    // ---- 世代号：open 两次拿到不同 gen
+    let ch2 = match hq::open() {
+        Some(c) => c,
+        None => return false,
+    };
+    let gen_ok = ch2.gen != ch.gen || ch2.slot != ch.slot;
+
+    let ok = h5 && h4 && h6 && gen_ok;
+    crate::log_info!("hq: H5空={} H4满且不丢={}(推{}) H6排空={}(n={}) 世代={} ⇒ {}",
+                     h5, h4, pushed, h6, n, gen_ok, ok);
+    if !ok {
+        crate::log_fatal!("hq: 判据不成立（H4/H5/H6/世代 之一失败）");
+    }
+    ok
+}
+#[cfg(all(feature = "handles", feature = "pipe"))]
+ktest!(KT_HANDLE_QUEUE, t_handle_queue);

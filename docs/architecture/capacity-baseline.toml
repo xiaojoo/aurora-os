@@ -720,3 +720,25 @@ linux_source = "fs/eventfd.c：Linux 的 eventfd 无编译期上限（每个 eve
 reason = "AUI §2.4 裁决要 eventfd 语义。64 = 10 窗口 x 2 缓冲 + 壳 + 合成器 + 余量；与 MAX_PIPES=16 相比大 4 倍，因为一个窗口要“帧完成“与“配置变更“两条独立事件源。表项每条约 40 B（4 个原子量 + 元数据）⇒ 64 x 40 = 2.5 KiB 静态表，可忽略。超限回 E_EXHAUSTED（表就这么大，不是参数错）。"
 is_tradeoff = true
 cost = "EventState x 64 ≈ 2.5 KiB（.bss）+ 一张锁保护的计数表"
+
+# ADR-361：跨进程句柄传递的通道队列（90/91 号）。
+
+[[const]]
+kernel_const = "MAX_HANDLE_QUEUE"
+value = 8
+section = "ipc"
+source_root = "kernel/src/capability"
+linux_source = "ipc/msg.c：Linux 的 SCM_RIGHTS 一次最多传 253 个 fd（SCM_MAX_FD），但那是一次 sendmsg 的批量；内核的 unix socket 接收队列长度由 net.core.wmem_default 动态决定，无编译期定值"
+reason = "每通道待收句柄的队列深度。取 8 是**接缝尺**：ADR-353 §2.4 的裁决值，8 个在途句柄 + 16 个等待者（MAX_WAITERS）覆盖了 合成器 + 壳 + 若干客户端 的常见形态。满则回 E_EXHAUSTED（不丢不覆盖），与 block_notify 的满队列拒绝同律。每条 QueuedHandle 16 B ⇒ 8 x 16 = 128 B/通道。"
+is_tradeoff = true
+cost = "QueuedHandle x 8 = 128 B/通道；MAX_HANDLE_CHANNELS 条通道合计约 2 KiB"
+
+[[const]]
+kernel_const = "MAX_HANDLE_CHANNELS"
+value = 16
+section = "ipc"
+source_root = "kernel/src/capability"
+linux_source = "无直接对应：Linux 的 unix socket 数量由 RLIMIT_NOFILE 与内存约束（每个 socket 一个 inode），无编译期上限"
+reason = "带句柄队列的通道数上限。取 16 = MAX_PIPES(16) —— 今天通道只能是 pipe（socket 还没有端语义，见 ADR-361 未决 1），所以队列数与 pipe 数一比一。若将来 socket 也支持，这个数要重估（socket 是 MAX_SOCKETS=256）。"
+is_tradeoff = true
+cost = "HandleQueue x 16，每条约 140 B（8 条队列 + head/len/gen/used）≈ 2.2 KiB"

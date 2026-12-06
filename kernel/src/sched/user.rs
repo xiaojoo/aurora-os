@@ -1270,6 +1270,117 @@ fn event_write(id: crate::capability::event::EventId, ptr: u64, len: usize) -> u
     }
 }
 
+
+// ---------------------------------------------------------------- ADR-353：句柄传递（90/91）
+
+/// 通道句柄解析：接受 pipe（主用）与 socket（将来）。
+///
+/// 返回通道槽号对应的 `ChannelId`。**今天只给 pipe 开**：socket 的 `ObjRef::Socket` 没有"端"
+/// 概念，而队列必须挂在**一端**上（读端收、写端发），所以 socket 要先定端语义。
+/// 这条写进 ADR-361 未决 1，不假装支持。
+#[cfg(all(feature = "handles", feature = "pipe"))]
+#[inline(never)]
+fn channel_of(obj: &crate::capability::handle::ObjRef) -> Option<crate::capability::handle_queue::ChannelId> {
+    use crate::capability::handle::ObjRef;
+    match obj {
+        ObjRef::Pipe { id, .. } => Some(crate::capability::handle_queue::ChannelId {
+            slot: id.slot,
+            gen: id.gen,
+        }),
+        _ => None,
+    }
+}
+
+/// 90：`handle_send(channel, handle)` —— 把一个句柄转移进通道队列。
+///
+/// 三件事按顺序：①解析 channel（不是 pipe 就 `E_DENIED`）；②`transfer` 到"队列"这个中间主人；
+/// ③入队（满则 `E_EXHAUSTED`，**不丢不覆盖**，已转移的要回滚）。
+#[cfg(all(feature = "handles", feature = "pipe"))]
+#[inline(never)]
+fn sys_handle_send(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    use crate::capability::{handle, handle_queue as hq};
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    // ① 解析通道句柄（要 RIGHT_WRITE：发是"写"通道）。
+    let ch = handle::Handle(frame.rdi);
+    let chan = match handle::resolve(ch, owner, handle::RIGHT_WRITE) {
+        Ok((obj, _)) => match channel_of(&obj) {
+            Some(c) => c,
+            None => return E_DENIED,
+        },
+        Err(e) => return handle_err(e),
+    };
+    if !hq::live(chan) {
+        return E_BAD_HANDLE;
+    }
+    // 队列满**先判**：先 transfer 再判满会让"满了"变成"句柄已经被转走但没入队"。
+    if hq::depth(chan) >= hq::MAX_HANDLE_QUEUE {
+        return E_EXHAUSTED;
+    }
+    // ② 转移到"队列"名下。队列用通道的 (slot, gen) 当身份，与任何任务身份都不冲突。
+    let to = (QUEUE_OWNER_GIDX, chan.gen);
+    let h = handle::Handle(frame.rsi);
+    let moved = match handle::transfer(h, owner, to) {
+        Ok(v) => v,
+        Err(e) => return handle_err(e),
+    };
+    // ③ 入队。到这里不该失败（刚判过深度），但真失败必须回滚转移。
+    match hq::push(chan, moved.0, to) {
+        Ok(()) => 0,
+        Err(hq::QueueError::Full) => {
+            // 回滚：把那个已转移的句柄再转回去，让发送方还能用。
+            let _ = handle::transfer_rollback(moved, to, owner);
+            E_EXHAUSTED
+        }
+        Err(_) => E_BAD_HANDLE,
+    }
+}
+
+/// 队列主人的 `owner_gidx`。取一个**不可能是真实任务下标**的值（`MAX_TASKS_TOTAL` 之上），
+/// 这样 `revoke_task` 永远不会把它当成某个任务的句柄去撤——
+/// 队列的回收必须走 `drain`（ADR-353 §2.4："这是最容易漏的一处"）。
+#[cfg(all(feature = "handles", feature = "pipe"))]
+const QUEUE_OWNER_GIDX: usize = 0xFFFE;
+
+/// 91：`handle_recv(channel, &out)` —— 从通道队列取一个句柄，转到接收方名下。
+#[cfg(all(feature = "handles", feature = "pipe"))]
+#[inline(never)]
+fn sys_handle_recv(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    use crate::capability::{handle, handle_queue as hq};
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let ch = handle::Handle(frame.rdi);
+    let chan = match handle::resolve(ch, owner, handle::RIGHT_READ) {
+        Ok((obj, _)) => match channel_of(&obj) {
+            Some(c) => c,
+            None => return E_DENIED,
+        },
+        Err(e) => return handle_err(e),
+    };
+    let item = match hq::pop(chan) {
+        Ok(v) => v,
+        // 空：回 E_AGAIN（非阻塞语义；阻塞版要等待队列，见 ADR-361 未决 2）。
+        Err(hq::QueueError::Empty) => return E_AGAIN,
+        Err(_) => return E_BAD_HANDLE,
+    };
+    // 从"队列"转到接收方名下。
+    let got = match handle::transfer(handle::Handle(item.h), item.owner, owner) {
+        Ok(v) => v,
+        Err(_) => {
+            // 转移失败（例如接收方配额满）：把这条放回队头，不丢。
+            // **注意**：这一步会退化成"队尾"，不是"队头"——顺序变了但一条不丢，
+            // 与"丢一条"相比这个代价可以接受（ADR-361 未决 3 记着）。
+            let _ = hq::push(chan, item.h, item.owner);
+            return E_EXHAUSTED;
+        }
+    };
+    // 写回用户指针（8 字节句柄值）。
+    let buf = got.0.to_le_bytes();
+    match copy_to_user(&buf, frame.rsi) {
+        Ok(8) => 0,
+        Ok(_) => E_INVALID,
+        Err(e) => ptr_err_to_ret(e),
+    }
+}
+
 /// 13：把用户缓冲写进 VMO。512 字节一块搬（与 `sys_file_read` 同一手法，不按用户的数开缓冲）。
 /// **整段先校验长度**：放不下就一个字节都不写，不留"写了一半再报错"的中间态。
 #[cfg(feature = "handles")]
@@ -1432,7 +1543,7 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     // 所以整段一次铺完，不需要像 VMO 那样受 `MAX_VMO_PAGES=16` 限制。
     // 代价仍在：**一块 1000 页的表面要按段调用 16 次**（16 段），而不是一次。
     // 这条写进 ADR-352 §4 负面，不藏。
-    let (id, surf) = {
+    let (id, surf): (Option<crate::vmo::VmoId>, Option<(u16, u32)>) = {
         let h = crate::capability::handle::Handle(frame.rdi);
         match crate::capability::handle::resolve(h, owner, crate::capability::handle::RIGHT_MAP) {
             Ok((crate::capability::handle::ObjRef::Vmo { slot }, _)) => (Some(crate::vmo::VmoId::from_slot(slot)), None),
@@ -1448,6 +1559,7 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             Some(n) => n,
             None => return E_BAD_HANDLE,
         },
+        #[cfg(feature = "framebuffer")]
         (None, Some((slot, gen))) => match crate::display::surface::info(slot, gen) {
             Some(i) => i.pages as usize,
             None => return E_BAD_HANDLE,
@@ -6061,7 +6173,13 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_SURFACE_DESTROY => sys_surface_destroy(frame),
         #[cfg(not(feature = "framebuffer"))]
         SYS_SURFACE_DESTROY => nosys(),
+        #[cfg(all(feature = "handles", feature = "pipe"))]
+        SYS_HANDLE_SEND => sys_handle_send(frame),
+        #[cfg(not(all(feature = "handles", feature = "pipe")))]
         SYS_HANDLE_SEND => nosys(),
+        #[cfg(all(feature = "handles", feature = "pipe"))]
+        SYS_HANDLE_RECV => sys_handle_recv(frame),
+        #[cfg(not(all(feature = "handles", feature = "pipe")))]
         SYS_HANDLE_RECV => nosys(),
         #[cfg(feature = "handles")]
         SYS_EVENT_CREATE => sys_event_create(frame),

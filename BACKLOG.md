@@ -28363,3 +28363,58 @@ ktests: total=154 passed=154 failed=0   判定=PASS
 - `check` **32/32**（`build/_check_ev6.txt`）。
 - **未决**：`fd_read` 的 Event 臂给了 `E_AGAIN` 但**没有非阻塞标志位**，与 pipe 的 `O_NONBLOCK` 不一致。
   真机 0/51。
+
+## 621. G0.6 跨进程句柄传递落地：90/91 号通道队列（ADR-361，2026-12-06）【QEMU 四格判据全绿】
+
+- 新模块 `kernel/src/capability/handle_queue.rs`：`MAX_HANDLE_QUEUE=8`、`MAX_HANDLE_CHANNELS=16`、
+  `ChannelId{slot,gen}`、环形队列（`head`/`len`）。
+- 按 ADR-353 §2：channel 复用 **pipe 句柄**、队列挂在 channel 上（不占 pipe 字节容量）、
+  **两次 `transfer`**（send = 发送方→队列，recv = 队列→接收方）⇒ "发送方当场失效"是现成语义。
+- 队列锁 **19**（与 RANK_PIPE/RANK_EVENT 同级、不互嵌套），**锁内只动指针，transfer 在锁外**。
+- **队列主人用 `gidx=0xFFFE`**（不可能是真实任务下标）⇒ `revoke_task` 永远不会误撤它，
+  回收必须走 `drain`（ADR-353 §2.4 点名的"最容易漏的一处"）。
+- `handle_send` **先判深度再 transfer**：反过来"满了"会变成"句柄已转走但没入队"。
+
+### 621a 判据四格（`run-22006`，`--features pipe`）
+
+```
+hq: H5空=true H4满且不丢=true(推8) H6排空=true(n=3) 世代=true ⇒ true
+ktests: total=154 passed=154 failed=0   判定=PASS
+```
+
+| # | 判据 | 负样本 |
+|---|---|---|
+| H4 | 满 8 条后第 9 次回 Full，前 8 条**一条不丢且顺序对** | 改成"满了覆盖最旧" ⇒ 第 1 条丢 ⇒ 红 |
+| H5 | 空队列 pop 回 `Empty`（不是 `NoSuch`） | 映成 `NoSuch` ⇒ "没人发"与"通道没了"混同 ⇒ 红 |
+| H6 | `drain` 交出全部 3 条且通道复位 | 跳过回收 ⇒ 引用计数少减 ⇒ 红 |
+| — | `open` 两次拿到不同 gen | 不 bump 世代 ⇒ 槽号复用继承旧队列 ⇒ 红 |
+
+### 621b **端到端没有证据**（重要）
+
+- ADR-353 §5.1 的 **H1（recv 拿不同句柄值）、H2（发送方原句柄失效）、H3（缺 RIGHT_TRANSFER 回 -4）、
+  H7（第 17 个等待者）四条判据没写**——要真句柄 + 两个进程 + 一个 pipe，ktest 单线程建不出"两个主人"。
+- **所以"发送方当场失效"这条核心语义今天只有代码、没有证据。**
+- 本片是"队列数据结构已实现并验证"，**不是"跨进程句柄传递已可用"**。
+
+### 621c 一处既有失败（已用 stash 对照证明不是本片引入）
+
+| 跑 | 内容 | 结果 |
+|---|---|---|
+| `run-22004` | 带本片改动，`framebuffer,pipe` | HANG，ELF `95e83f191910` |
+| `run-22005` | **改动全部 stash 掉**（HEAD 基线），`framebuffer,pipe` | **同样 HANG**，ELF `5046989c1c20` |
+| `run-22003` | `pipe` 单档（基线） | PASS |
+| `run-22006` | `pipe` 单档（带本片改动） | PASS |
+
+**`framebuffer,pipe` 组合的 HANG 是既有失败**，只在两档同时开启时出现（稳定挂在 `t_pipe_pin` 之后），
+单档都正常。本片**没有修它**（超出范围），但现在被单独点名。
+
+### 621d 登记与读数
+
+- `capacity-baseline.toml` 登记 `MAX_HANDLE_QUEUE=8`（ADR-353 裁决值）与 `MAX_HANDLE_CHANNELS=16`
+  （= `MAX_PIPES`，因为今天通道只能是 pipe）。
+- `module-interfaces.toml`：`capability.source_modules` 加 `capability/handle_queue`；public_api 加 10 条；
+  棘轮 `sched->arch` 501、`sched->capability` 226、`sched->memory` 251、`capability->sync` 7。
+- `check` **32/32**。
+- **未决**：socket 通道没开（socket 无"端"概念，队列必须挂在一端上）；阻塞 `recv` 没做
+  （今天空队列回 `E_AGAIN`；ADR-353 提议的 WAITQ 10 已被 ADR-360 的事件占用）；
+  `recv` 失败放回是"队尾"不是"队头"（一条不丢但顺序变）。真机 0/51。

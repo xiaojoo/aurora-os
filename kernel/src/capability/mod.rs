@@ -12,3 +12,6 @@ pub(crate) mod pipe;
 /// ADR-354：事件通知对象（对齐 eventfd 的 64 位计数器）。
 #[cfg(feature = "handles")]
 pub(crate) mod event;
+/// ADR-353：跨进程句柄传递的通道队列（90/91 号）。
+#[cfg(all(feature = "handles", feature = "pipe"))]
+pub(crate) mod handle_queue;
