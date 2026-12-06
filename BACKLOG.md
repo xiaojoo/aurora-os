@@ -29640,3 +29640,56 @@ E5 用错序号 ⇒ 失败 / **E6 独立重算 MAC** / 额外：序号变化 ⇒
 ### 644g 读数
 
 - `check` **33/33**；`cargo test -p host-ssh` **16/16**（原 9，新增 7）。
+
+## 645. WP-4 第三片：KDF + 认证 + 通道（ADR-383，2026-12-07）
+
+### 645a 补了 ADR-382 §6 列的三块缺口
+
+| 模块 | 内容 |
+|---|---|
+| `kdf` | RFC 4253 §7.2 密钥派生（六个标签 A–F + 超长扩展） |
+| `auth` | RFC 4252 `publickey` 方法：Ed25519 验签 + 签名数据拼装 |
+| `channel` | RFC 4254 报文类型常量 + `CHANNEL_DATA`/`exec` 编解码 |
+
+### 645b **两个最容易错的点（都实测踩到）**
+
+**① `K` 必须按 `mpint` 编码**（RFC 4253 §7.2 原文「Here K is encoded as mpint」）：
+- 4 字节长度 + 大端字节；
+- **最高位为 1 时前面补 `0x00`**（否则对端读成负数）；
+- **值为 0 ⇒ 零长度**（不是 `00 00 00 01 00`）。
+
+**② `auth` 的签名数据字段顺序不能错**（RFC 4252 §7）：
+session_id → byte 50 → user → service → "publickey" → TRUE → "ssh-ed25519" → pubkey blob。
+
+### 645c 八条判据（`cargo test -p host-ssh` **24/24**，原 16 新增 8）
+
+D1 mpint 补零 / D2 mpint 零长度 / D3 派生稳定 / D4 六标签互异 /
+D5 超长扩展（K2/K3 链）/ D6 Ed25519 验签正反 / D7 `verify_strict` / **D8 字段顺序逐字节**。
+
+### 645d **D8 才是抓字段顺序变异的判据**（重要）
+
+- 把 `build_signed_data` 里 user/service 顺序对调；
+- **`d6_d7_ed25519_verify` 仍然通过** —— 因为签名与验签用同一个函数，**自洽**；
+- **只有 `d8_signed_data_layout` 变红**（它逐字节核对期望布局）。
+
+**这是 ADR-382 §644d 那个教训的重演**：自洽的往返证不了「按规格实现」。
+
+### 645e 两条负样本（精确变红）
+
+| 变异 | 结果 |
+|---|---|
+| mpint 不补 `0x00` | `d1_mpint_high_bit_padding` 红，其余 23 个仍绿 |
+| 签名数据 user/service 顺序对调 | `d8_signed_data_layout` 红（`d6_d7` 仍绿），其余仍绿 |
+
+### 645f 未决
+
+1. **仍然没有真的连过 OpenSSH** —— 缺 TCP 接线与完整报文序列。
+2. **`H`（exchange hash）的算法没做** —— 要按 RFC 4253 §8 对 KEX 全部报文做 HASH，
+   本片只做「给定 K 与 H 的派生」。
+3. **`channel` 只做常量与最小编解码**，不做状态机。
+4. **不做 `password` 认证**。
+5. 真机 0/51。
+
+### 645g 读数
+
+- `check` **33/33**；`cargo test -p host-ssh` **24/24**。

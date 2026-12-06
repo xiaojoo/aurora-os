@@ -245,3 +245,179 @@ fn extra_no_accept_no_secret() {
     let a = Kex::new([4u8; 32]);
     assert!(a.shared_secret().is_none());
 }
+
+// ---------------------------------------------------------------- ADR-383
+
+use crate::auth::{build_signed_data, parse_ed25519_blob, verify_publickey, AuthError};
+use crate::channel::{decode_data_header, encode_data_header, encode_exec_request};
+use crate::kdf::{derive, put_mpint, Label};
+
+/// D1：`mpint` 最高位为 1 时补 `0x00`。
+#[test]
+fn d1_mpint_high_bit_padding() {
+    let mut out = [0u8; 16];
+    // 0x80 最高位为 1 ⇒ 要补 0x00
+    let n = put_mpint(&mut out, 0, &[0x80]).expect("put");
+    assert_eq!(n, 6);
+    assert_eq!(&out[..4], &2u32.to_be_bytes());
+    assert_eq!(&out[4..6], &[0x00, 0x80]);
+    // 0x7F 最高位为 0 ⇒ 不补
+    let n = put_mpint(&mut out, 0, &[0x7F]).expect("put");
+    assert_eq!(n, 5);
+    assert_eq!(&out[4..5], &[0x7F]);
+}
+
+/// D2：`mpint` 值为 0 ⇒ 零长度。
+#[test]
+fn d2_mpint_zero_is_empty() {
+    let mut out = [0u8; 16];
+    let n = put_mpint(&mut out, 0, &[0]).expect("put");
+    assert_eq!(n, 4);
+    assert_eq!(&out[..4], &0u32.to_be_bytes());
+    // 前导零也要去掉
+    let n = put_mpint(&mut out, 0, &[0, 0, 0x01]).expect("put");
+    assert_eq!(n, 5);
+    assert_eq!(&out[4..5], &[0x01]);
+}
+
+/// D3：同一输入派生结果稳定。
+#[test]
+fn d3_derive_stable() {
+    let k = [0x11u8; 32];
+    let h = [0x22u8; 32];
+    let sid = h;
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    derive(&k, &h, &sid, Label::KeyC2S, 32, &mut a).expect("a");
+    derive(&k, &h, &sid, Label::KeyC2S, 32, &mut b).expect("b");
+    assert_eq!(a, b);
+}
+
+/// D4：六个标签派生出两两不同的密钥。
+#[test]
+fn d4_labels_differ() {
+    let k = [0x33u8; 32];
+    let h = [0x44u8; 32];
+    let sid = h;
+    let labels = [Label::IvC2S, Label::IvS2C, Label::KeyC2S, Label::KeyS2C, Label::MacC2S, Label::MacS2C];
+    let mut seen: Vec<[u8; 32]> = Vec::new();
+    for l in labels {
+        let mut out = [0u8; 32];
+        derive(&k, &h, &sid, l, 32, &mut out).expect("derive");
+        assert!(!seen.contains(&out), "标签 {:?} 派生出了重复的密钥", l);
+        seen.push(out);
+    }
+    assert_eq!(seen.len(), 6);
+}
+
+/// D5：超 HASH 长度时正确扩展（K2/K3 链）。
+#[test]
+fn d5_derive_extends() {
+    let k = [0x55u8; 32];
+    let h = [0x66u8; 32];
+    let sid = h;
+    let mut long = [0u8; 96];
+    derive(&k, &h, &sid, Label::KeyC2S, 96, &mut long).expect("derive");
+    // 前 32 字节应该与派生 32 字节时相同（K1 一样）
+    let mut short = [0u8; 32];
+    derive(&k, &h, &sid, Label::KeyC2S, 32, &mut short).expect("short");
+    assert_eq!(&long[..32], &short[..]);
+    // 后 64 字节不应该全是 0（真的扩展了）
+    assert!(long[32..].iter().any(|&x| x != 0), "扩展段全是 0 ⇒ 没有真的扩展");
+    // 三段应该两两不同
+    assert_ne!(&long[..32], &long[32..64]);
+    assert_ne!(&long[32..64], &long[64..96]);
+}
+
+/// D6 / D7：Ed25519 验签。
+#[test]
+fn d6_d7_ed25519_verify() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    // 用固定种子造一对密钥（测试里不需要真随机）。
+    let sk = SigningKey::from_bytes(&[7u8; 32]);
+    let vk = sk.verifying_key();
+    let vkb = vk.to_bytes();
+
+    // 造 SSH 公钥 blob：string "ssh-ed25519" || string key
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&11u32.to_be_bytes());
+    blob.extend_from_slice(b"ssh-ed25519");
+    blob.extend_from_slice(&32u32.to_be_bytes());
+    blob.extend_from_slice(&vkb);
+
+    // 解析
+    let parsed = parse_ed25519_blob(&blob).expect("parse");
+    assert_eq!(parsed.to_bytes(), vkb);
+
+    // 造签名数据
+    let sid = [0x99u8; 32];
+    let user = b"aurora";
+    let service = b"ssh-connection";
+    let mut data = [0u8; 512];
+    let n = build_signed_data(&mut data, &sid, user, service, &blob).expect("build");
+    let sig = sk.sign(&data[..n]);
+
+    // D6：正确签名通过
+    verify_publickey(&blob, &sid, user, service, &sig.to_bytes()).expect("verify");
+
+    // D6 反面：错误签名拒绝
+    let mut bad = sig.to_bytes();
+    bad[0] ^= 0xFF;
+    assert_eq!(
+        verify_publickey(&blob, &sid, user, service, &bad),
+        Err(AuthError::VerifyFailed)
+    );
+
+    // D8：字段顺序错了（换 service）⇒ 真签名也验不过
+    assert_eq!(
+        verify_publickey(&blob, &sid, user, b"ssh-other", &sig.to_bytes()),
+        Err(AuthError::VerifyFailed)
+    );
+}
+
+/// D8：签名数据的字段顺序（逐字节核对）。
+#[test]
+fn d8_signed_data_layout() {
+    let sid = [0xAAu8; 4];
+    let user = b"u";
+    let service = b"s";
+    let blob = b"K";
+    let mut data = [0u8; 128];
+    let n = build_signed_data(&mut data, &sid, user, service, blob).expect("build");
+    // string sid(4) + byte 50 + string user + string service + string "publickey"
+    // + boolean + string "ssh-ed25519" + string blob
+    let mut want: Vec<u8> = Vec::new();
+    want.extend_from_slice(&4u32.to_be_bytes());
+    want.extend_from_slice(&sid);
+    want.push(50);
+    want.extend_from_slice(&1u32.to_be_bytes());
+    want.extend_from_slice(user);
+    want.extend_from_slice(&1u32.to_be_bytes());
+    want.extend_from_slice(service);
+    want.extend_from_slice(&9u32.to_be_bytes());
+    want.extend_from_slice(b"publickey");
+    want.push(1);
+    want.extend_from_slice(&11u32.to_be_bytes());
+    want.extend_from_slice(b"ssh-ed25519");
+    want.extend_from_slice(&1u32.to_be_bytes());
+    want.extend_from_slice(blob);
+    assert_eq!(&data[..n], &want[..], "签名数据的字段顺序必须与 RFC 4252 §7 一致");
+}
+
+/// 额外：channel 编解码往返。
+#[test]
+fn extra_channel_roundtrip() {
+    let mut out = [0u8; 64];
+    let n = encode_data_header(&mut out, 7, 100).expect("enc");
+    assert_eq!(n, 9);
+    let h = decode_data_header(&out[..n]).expect("dec");
+    assert_eq!(h.recipient, 7);
+    assert_eq!(h.len, 100);
+
+    let n = encode_exec_request(&mut out, 3, b"ls", true).expect("exec");
+    assert_eq!(n, 17 + 2);
+    assert_eq!(&out[4..8], &4u32.to_be_bytes());
+    assert_eq!(&out[8..12], b"exec");
+    assert_eq!(out[12], 1);
+}

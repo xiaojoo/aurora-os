@@ -31,6 +31,8 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 # 版本必须与 `chacha20poly1305` 的传递依赖一致（0.9 / 0.8），否则两套类型不兼容。
 chacha20 = { version = "0.9", default-features = false }
 poly1305 = { version = "0.8", default-features = false }
+# ADR-383：KDF 用 SHA-256（RFC 4253 §7.2 要求与 KEX 的 hash 一致）。
+sha2 = { version = "0.10", default-features = false }
 
 [lints]
 workspace = true

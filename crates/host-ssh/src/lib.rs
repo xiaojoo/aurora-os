@@ -11,7 +11,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod auth;
+pub mod channel;
 pub mod cipher;
+pub mod kdf;
 pub mod kex;
 #[cfg(test)]
 mod tests;
