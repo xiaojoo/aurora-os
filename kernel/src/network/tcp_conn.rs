@@ -142,6 +142,12 @@ pub struct ConnState {
     ///
     /// `snd_una` 在握手完成时初始化为 `iss + 1`（SYN 已确认后的首个未确认序号）。
     pub cc: host_tcp::cc::NewReno,
+    /// **ADR-377**：SACK 接收侧（RFC 2018）。
+    ///
+    /// 它记「收到了哪些乱序段」，让回给对端的 ACK 带上块。
+    /// 今天乱序段是**直接丢弃**的（`:444` 的注释写着「简化，丢弃」）——
+    /// 那意味着对端只能等 RTO 重传，是真实的性能缺陷。
+    pub sack: host_tcp::sack::SackRx,
 }
 
 /// 状态机对收到的一个段的**反应**。
@@ -167,6 +173,30 @@ pub struct Reply {
     pub window: u16,
     /// 载荷长度（回段一般不带载荷；`Reply` 不持有载荷本体）。
     pub payload_len: u16,
+    /// **ADR-377**：SACK 块（RFC 2018）。`nblocks == 0` 表示不带 SACK 选项。
+    ///
+    /// 只有**乱序**分支会填它 —— 顺序段的 ACK 不该带块（带了会让对端以为有洞）。
+    pub sack_blocks: [host_tcp::sack::Block; host_tcp::sack::MAX_BLOCKS],
+    /// SACK 块个数（`0..=MAX_BLOCKS`）。
+    pub sack_n: usize,
+}
+
+/// **ADR-377**：`Reply` 的 `Default` —— 不带 SACK 块，与接线前的行为逐字一致。
+///
+/// 用它改写十几处构造点，比逐处手写两个新字段安全（漏一处就是编译错，不是静默错）。
+impl Reply {
+    /// 造一个**不带 SACK** 的回段（绝大多数调用点用这个）。
+    pub const fn plain(seq: u32, ack: u32, flags: u8, window: u16, payload_len: u16) -> Self {
+        Self {
+            seq,
+            ack,
+            flags,
+            window,
+            payload_len,
+            sack_blocks: [host_tcp::sack::Block { l: 0, r: 0 }; host_tcp::sack::MAX_BLOCKS],
+            sack_n: 0,
+        }
+    }
 }
 
 impl ConnState {
@@ -181,6 +211,7 @@ impl ConnState {
             retx: RetxState::EMPTY,
             // SYN 会占一个序号，所以握手完成后的 snd_una 是 iss+1。
             cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
+            sack: host_tcp::sack::SackRx::new(0),
         }
     }
 
@@ -194,6 +225,7 @@ impl ConnState {
             rcv_wnd: 8192,
             retx: RetxState::EMPTY,
             cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
+            sack: host_tcp::sack::SackRx::new(0),
         }
     }
 
@@ -244,13 +276,7 @@ impl ConnState {
     }
 
     pub fn syn_segment(&self) -> Reply {
-        Reply {
-            seq: self.iss,
-            ack: 0,
-            flags: tcp::SYN,
-            window: self.rcv_wnd,
-            payload_len: 0,
-        }
+        Reply::plain(self.iss, 0, tcp::SYN, self.rcv_wnd, 0)
     }
 }
 
@@ -278,13 +304,7 @@ pub fn on_segment(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
             st.rcv_nxt = seg.seq.wrapping_add(1);
             st.state = State::SynReceived;
             // 回 SYN-ACK：本端序号 = iss，确认 = rcv_nxt；**SYN 也占自己一格**
-            let r = Reply {
-                seq: st.iss,
-                ack: st.rcv_nxt,
-                flags: tcp::SYN | tcp::ACK,
-                window: st.rcv_wnd,
-                payload_len: 0,
-            };
+            let r = Reply::plain(st.iss, st.rcv_nxt, tcp::SYN | tcp::ACK, st.rcv_wnd, 0);
             st.snd_nxt = st.iss.wrapping_add(1);
             Reaction::Reply(r)
         }
@@ -306,13 +326,7 @@ pub fn on_segment(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
             st.snd_nxt = st.iss.wrapping_add(1);
             st.state = State::Established;
             // 回 ACK（三次握手的第三步）
-            Reaction::Reply(Reply {
-                seq: st.snd_nxt,
-                ack: st.rcv_nxt,
-                flags: tcp::ACK,
-                window: st.rcv_wnd,
-                payload_len: 0,
-            })
+            Reaction::Reply(Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::ACK, st.rcv_wnd, 0))
         }
 
         // ---- SYN_RECEIVED：等第三次握手的 ACK
@@ -358,13 +372,7 @@ pub fn on_segment(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
                     // 对端同时关了（FIN 与 ACK 同来）
                     st.rcv_nxt = seg.seq.wrapping_add(1);
                     st.state = State::TimeWait;
-                    return Reaction::Reply(Reply {
-                        seq: st.snd_nxt,
-                        ack: st.rcv_nxt,
-                        flags: tcp::ACK,
-                        window: st.rcv_wnd,
-                        payload_len: 0,
-                    });
+                    return Reaction::Reply(Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::ACK, st.rcv_wnd, 0));
                 }
                 st.state = State::FinWait2;
                 return Reaction::Silent;
@@ -380,13 +388,7 @@ pub fn on_segment(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
                 }
                 st.rcv_nxt = st.rcv_nxt.wrapping_add(1);
                 st.state = State::TimeWait;
-                return Reaction::Reply(Reply {
-                    seq: st.snd_nxt,
-                    ack: st.rcv_nxt,
-                    flags: tcp::ACK,
-                    window: st.rcv_wnd,
-                    payload_len: 0,
-                });
+                return Reaction::Reply(Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::ACK, st.rcv_wnd, 0));
             }
             Reaction::Ignore
         }
@@ -431,27 +433,41 @@ fn handle_data_or_fin(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
         st.rcv_nxt = seg.seq.wrapping_add(seg.payload.len() as u32).wrapping_add(1);
         // 本端进入 CLOSE_WAIT（对端关了写方向）
         st.state = State::CloseWait;
-        return Reaction::Reply(Reply {
-            seq: st.snd_nxt,
-            ack: st.rcv_nxt,
-            flags: tcp::ACK,
-            window: st.rcv_wnd,
-            payload_len: 0,
-        });
+        return Reaction::Reply(Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::ACK, st.rcv_wnd, 0));
     }
     // 纯数据
     if !seg.payload.is_empty() {
         if seg.seq != st.rcv_nxt {
-            return Reaction::Ignore; // 乱序：简化，丢弃
+            // **ADR-377**：乱序段不再直接丢 —— 记进 SACK，回带块的 ACK。
+            //
+            // 原来这里 `return Reaction::Ignore`（注释写着「简化，丢弃」），
+            // 后果是对端只能等 RTO 重传 —— 那是真实的性能缺陷。
+            //
+            // 现在：把段的范围记进 SACK，回 ACK 时带上块，对端据此只重传缺的那段。
+            // **注意：数据本身仍然不交付给用户态**（那要 reasm 重组缓冲，本片不做）。
+            // 所以这是「告诉对端我收到了」而不是「我把它交给了应用」——
+            // 两者必须分清，否则会以为乱序数据已经可读。
+            let out = st.sack.on_segment(
+                seg.seq,
+                seg.payload.len() as u32,
+                host_tcp::sack::MAX_BLOCKS,
+            );
+            let mut r = Reply::plain(
+                st.snd_nxt,
+                out.ack,
+                tcp::ACK,
+                st.rcv_wnd,
+                0,
+            );
+            r.sack_blocks = out.blocks;
+            r.sack_n = out.nblocks;
+            return Reaction::Reply(r);
         }
         st.rcv_nxt = st.rcv_nxt.wrapping_add(seg.payload.len() as u32);
-        return Reaction::Reply(Reply {
-            seq: st.snd_nxt,
-            ack: st.rcv_nxt,
-            flags: tcp::ACK,
-            window: st.rcv_wnd,
-            payload_len: 0,
-        });
+        // **ADR-377**：顺序段补齐了空洞 ⇒ 让 SACK 把已被覆盖的块移除，
+        // 否则会永远报旧块（对端会以为那里还有洞）。
+        let _ = st.sack.on_segment(seg.seq, seg.payload.len() as u32, host_tcp::sack::MAX_BLOCKS);
+        return Reaction::Reply(Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::ACK, st.rcv_wnd, 0));
     }
     // 纯 ACK：不改变状态
     Reaction::Silent
@@ -465,13 +481,7 @@ pub fn close_send_fin(st: &mut ConnState) -> Option<Reply> {
         return None;
     }
     st.state = State::FinWait1;
-    let r = Reply {
-        seq: st.snd_nxt,
-        ack: st.rcv_nxt,
-        flags: tcp::FIN | tcp::ACK,
-        window: st.rcv_wnd,
-        payload_len: 0,
-    };
+    let r = Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::FIN | tcp::ACK, st.rcv_wnd, 0);
     st.snd_nxt = st.snd_nxt.wrapping_add(1); // FIN 占一格
     Some(r)
 }
@@ -482,13 +492,7 @@ pub fn close_send_fin_from_close_wait(st: &mut ConnState) -> Option<Reply> {
         return None;
     }
     st.state = State::LastAck;
-    let r = Reply {
-        seq: st.snd_nxt,
-        ack: st.rcv_nxt,
-        flags: tcp::FIN | tcp::ACK,
-        window: st.rcv_wnd,
-        payload_len: 0,
-    };
+    let r = Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::FIN | tcp::ACK, st.rcv_wnd, 0);
     st.snd_nxt = st.snd_nxt.wrapping_add(1);
     Some(r)
 }
@@ -560,13 +564,7 @@ impl ConnState {
         // 指数退避，封顶
         let next = self.retx.backoff_us.saturating_mul(2).min(RETX_MAX_BACKOFF_US);
         self.retx.backoff_us = next;
-        Some(Reply {
-            seq: self.retx.seq,
-            ack: self.rcv_nxt,
-            flags: self.retx.flags,
-            window: self.rcv_wnd,
-            payload_len: self.retx.len,
-        })
+        Some(Reply::plain(self.retx.seq, self.rcv_nxt, self.retx.flags, self.rcv_wnd, self.retx.len))
     }
 
     /// 当前应当等多长时间（µs）再重传。`0` = 没有待重传。

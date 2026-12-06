@@ -7,6 +7,8 @@
 mod net;
 /// ADR-376：NewReno 拥塞控制接线。
 mod tcp_cc;
+/// ADR-377：SACK 接进接收路径。
+mod tcp_sack;
 
 // ADR-266：ISN/临时端口判据。只依赖 `network::socket`（`handles` 门控），不依赖网卡，故不挂 virtio-net。
 #[cfg(feature = "handles")]

@@ -868,13 +868,7 @@ pub fn tcp_send_payload(
             if !st.state.can_send() {
                 return Err(E_OPNOTSUPP);
             }
-            let r = crate::network::tcp_conn::Reply {
-                seq: st.snd_nxt,
-                ack: st.rcv_nxt,
-                flags: tcp::ACK | tcp::PSH,
-                window: st.rcv_wnd,
-                payload_len: payload_len as u16,
-            };
+            let r = crate::network::tcp_conn::Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::ACK | tcp::PSH, st.rcv_wnd, payload_len as u16);
             // **登记重传**（ADR-203）：记下这一段的序号/长度/标志，
             // 没收到的 ACK 之前要能原样再发一次。
             st.arm_retx(r.seq, r.payload_len, r.flags);
