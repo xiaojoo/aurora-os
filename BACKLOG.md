@@ -29395,3 +29395,62 @@ ktests: total=103 passed=102 failed=1   判定=FAIL
 ### 640g 读数
 
 - `check` **33/33**；`ktests 103/103`（新增 K1–K5 一格）。
+
+## 641. 接收侧 SACK 解析（ADR-379，2026-12-07）【R1–R7 全绿；**sanitize 层测不到，如实记**】
+
+### 641a 补的是什么缺口
+
+ADR-377 让我们**发出** SACK，ADR-378 让块**真的进报文**，
+但**对端发给我们的 SACK，我们一个字节都没读** —— 那是半闭环。
+
+本片补上：解析（`parse_sack_opts`）→ 记录（`Scoreboard`）→ 选择性重传（`next_hole`）。
+
+### 641b 三个实现细节
+
+1. **`Segment.sacked` 是解码后的值**，不是原字节切片 ⇒ 借不到 `seg` 的生命周期。
+   所以加 `parse_segment_with_sack(seg, &mut buf)`，块写进调用方的栈上数组；
+   旧的 `parse_segment` 保留作薄壳（**不能**用新函数包装 —— 返回的 `Segment.sacked` 会借局部 `buf`，E0515）。
+2. **畸形选项丢块不丢段**：选项坏了不代表数据坏了。返回 `(块数组, 块数)`，畸形处停止解析、保留已解出的。
+3. **`sanitize_blocks` 在 `Scoreboard` 之前**：伪造块（超出 `snd_nxt`、左边缘早于 `snd_una`）会让记分板
+   记出不存在的洞，重传就打到没发过的序号上。
+
+### 641c 七条判据（`run-22124`）
+
+```
+tcp-sack-rx: R1 无选项=true R2 一块=true R3 两块=true R4 NOP=true
+             R5 畸形=true R6 选洞=true R7 伪造块=true 超时清=true 旧入口=true ⇒ true
+ktests: total=104 passed=104 failed=0   判定=PASS
+```
+
+| # | 判据 |
+|---|---|
+| R1 | 无选项时 `sacked` 为空 |
+| R2 | 一个块（Kind=5 Len=10）解出，`l`/`r` 正确（大端） |
+| R3 | 两个块（Len=18）都解出 |
+| R4 | `NOP` 被跳过，不产生块 |
+| R5 | 畸形（Len 说 30 但只剩 4 字节）**丢块但段仍可解析** |
+| R6 | `next_hole` 给出洞 `[0x1000,0x1100)` 而不是 `snd_una` |
+| R7 | 伪造块（`r=0x9000` 远超 `snd_nxt`）被过滤 ⇒ 记分板无洞 |
+
+### 641d **`sanitize` 那一层测不到（如实记）**
+
+- 我把 `sanitize_blocks` 删掉，R7 **仍然通过**。
+- 原因：`Scoreboard::insert` 内部**自己也会过滤**（`seq_le(nb.r, snd_una)` 跳过、`seq_lt(nb.l, snd_una)` 裁剪）。
+  两层是**重叠**的，所以删一层另一层兜底。
+- **这是 ADR-366 记过的同一形状**：双层防护让单点变异失效，判据只覆盖了外层。
+- **没有强行造一个能咬 `sanitize` 的样本**：要造它，得找一个 `Scoreboard` 不过滤但 `sanitize` 过滤的输入，
+  而两者的过滤条件目前完全一致。**如实记为「这一层未被判据覆盖」。**
+
+### 641e 未决
+
+1. **真实乱序环境造不出来**：QEMU 的 virtio-net 不乱序，R6 只能证
+   「`Scoreboard` 找洞正确」，证不了「真实网络下重传次数真的变少」。
+2. **重传队列仍只有一段**（`RetxState` 的能力缺失，ADR-203 未决 1）。
+   所以「重传那个洞」实际是「把洞的序号记进 `RetxState` 再重传」——**一次只能重传一段**这个限制没变。
+3. **DSACK（重复 SACK，RFC 2883）不处理**。
+4. `sanitize` 层未被判据覆盖（§641d）。
+5. 真机 0/51。
+
+### 641f 读数
+
+- `check` **33/33**；`ktests 104/104`（新增 R1–R7 一格）。

@@ -23,7 +23,7 @@ fn t_tcp_sack() -> bool {
     let mut st1 = ConnState::connect(iss);
     st1.state = crate::network::tcp_conn::State::Established;
     st1.rcv_nxt = 0x3000;
-    let seg1 = Segment { src_port: 1234, dst_port: 80, seq: 0x3000, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload };
+    let seg1 = Segment { src_port: 1234, dst_port: 80, seq: 0x3000, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload , sacked: &[] };
     let r1 = crate::network::tcp_conn::on_segment(&mut st1, &seg1);
     let s1 = match r1 {
         Reaction::Reply(r) => r.sack_n == 0,
@@ -35,7 +35,7 @@ fn t_tcp_sack() -> bool {
     st2.state = crate::network::tcp_conn::State::Established;
     st2.rcv_nxt = 0x3000;
     // 序号 0x3100 = rcv_nxt + 256，中间有 256 字节的洞
-    let seg2 = Segment { src_port: 1234, dst_port: 80, seq: 0x3100, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload };
+    let seg2 = Segment { src_port: 1234, dst_port: 80, seq: 0x3100, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload , sacked: &[] };
     let r2 = crate::network::tcp_conn::on_segment(&mut st2, &seg2);
     let s2 = match r2 {
         Reaction::Reply(r) => {
@@ -48,10 +48,10 @@ fn t_tcp_sack() -> bool {
     let mut st3 = ConnState::connect(iss);
     st3.state = crate::network::tcp_conn::State::Established;
     st3.rcv_nxt = 0x3000;
-    let seg3a = Segment { src_port: 1234, dst_port: 80, seq: 0x3100, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload };
+    let seg3a = Segment { src_port: 1234, dst_port: 80, seq: 0x3100, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload , sacked: &[] };
     let _ = crate::network::tcp_conn::on_segment(&mut st3, &seg3a);
     // 第二段隔开 1000 字节
-    let seg3b = Segment { src_port: 1234, dst_port: 80, seq: 0x3100 + 1000, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload };
+    let seg3b = Segment { src_port: 1234, dst_port: 80, seq: 0x3100 + 1000, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload , sacked: &[] };
     let r3 = crate::network::tcp_conn::on_segment(&mut st3, &seg3b);
     let s3 = match r3 {
         Reaction::Reply(r) => r.sack_n == 2,
@@ -63,11 +63,11 @@ fn t_tcp_sack() -> bool {
     st4.state = crate::network::tcp_conn::State::Established;
     st4.rcv_nxt = 0x3000;
     // 先记一个乱序段（0x3100）
-    let seg4a = Segment { src_port: 1234, dst_port: 80, seq: 0x3100, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload };
+    let seg4a = Segment { src_port: 1234, dst_port: 80, seq: 0x3100, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload , sacked: &[] };
     let _ = crate::network::tcp_conn::on_segment(&mut st4, &seg4a);
     // 再补齐 0x3000..0x3100 的空洞（256 字节）
     let hole = [0u8; 256];
-    let seg4b = Segment { src_port: 1234, dst_port: 80, seq: 0x3000, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &hole };
+    let seg4b = Segment { src_port: 1234, dst_port: 80, seq: 0x3000, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &hole , sacked: &[] };
     let _ = crate::network::tcp_conn::on_segment(&mut st4, &seg4b);
     // 现在 rcv_nxt 应该到 0x3100，且 0x3100 那段已经被覆盖 ⇒ 块应该被移除
     let s4 = st4.rcv_nxt == 0x3100;
@@ -80,7 +80,7 @@ fn t_tcp_sack() -> bool {
     let mut max_seen = 0usize;
     while i < 10 {
         // 每段隔开 1000 字节，制造 10 个不连续的洞
-        let s = Segment { src_port: 1234, dst_port: 80, seq: 0x3100 + i * 1000, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload };
+        let s = Segment { src_port: 1234, dst_port: 80, seq: 0x3100 + i * 1000, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &payload , sacked: &[] };
         if let Reaction::Reply(r) = crate::network::tcp_conn::on_segment(&mut st5, &s) {
             if r.sack_n > max_seen {
                 max_seen = r.sack_n;

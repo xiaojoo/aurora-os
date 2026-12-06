@@ -11,6 +11,8 @@ mod tcp_cc;
 mod tcp_sack;
 /// ADR-378：SACK 选项序列化。
 mod tcp_sack_opt;
+/// ADR-379：接收侧 SACK 解析。
+mod tcp_sack_rx;
 
 // ADR-266：ISN/临时端口判据。只依赖 `network::socket`（`handles` 门控），不依赖网卡，故不挂 virtio-net。
 #[cfg(feature = "handles")]

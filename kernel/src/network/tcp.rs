@@ -48,6 +48,11 @@ pub struct Segment<'a> {
     pub data_off: u8,
     /// 载荷。空段（纯 SYN/ACK/FIN）这里是空的。
     pub payload: &'a [u8],
+    /// **ADR-379**：对端发来的 SACK 块（RFC 2018，已解出）。
+    ///
+    /// 空切片 = 报文里没有 SACK 选项，或选项畸形（**畸形丢块不丢段**）。
+    /// 这些块喂给 `sack::Scoreboard`，用于选择性重传。
+    pub sacked: &'a [host_tcp::sack::Block],
 }
 
 impl<'a> Segment<'a> {
@@ -200,7 +205,69 @@ pub fn build_segment(
 }
 
 /// 解析一个 TCP 段。**任何形状不对都回 `None`**（不猜、不截短）。
-pub fn parse_segment(seg: &[u8]) -> Option<Segment<'_>> {
+/// **ADR-379**：解析 TCP 选项区里的 SACK 块（RFC 2018）。
+///
+/// ## 为什么不返回 `Result`
+///
+/// **畸形选项丢块不丢段**：选项坏了不代表数据坏了。返回 `(块数组, 块数)`，
+/// 畸形处**停止解析**、保留已解出的块。
+///
+/// ## 形状
+///
+/// ```text
+/// Kind=0 (EOL)  => 停止
+/// Kind=1 (NOP)  => 跳过 1 字节
+/// Kind=5 (SACK) => Length 字节，内含 (2..Length) 每 8 字节一块
+/// 其它 Kind      => Length 字节跳过（Length 缺失则停，不猜）
+/// ```
+fn parse_sack_opts(opts: &[u8], out: &mut [host_tcp::sack::Block; host_tcp::sack::MAX_BLOCKS]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < opts.len() {
+        let kind = opts[i];
+        if kind == 0 {
+            break; // EOL
+        }
+        if kind == 1 {
+            i += 1; // NOP
+            continue;
+        }
+        // 其它 Kind 都要 Length 字节；取不到就停（不猜）。
+        let len = match opts.get(i + 1) {
+            Some(v) => *v as usize,
+            None => break,
+        };
+        if len < 2 || i + len > opts.len() {
+            break; // 畸形：停止，保留已解出的
+        }
+        if kind == 5 {
+            // SACK：从 i+2 起每 8 字节一块。
+            let body = &opts[i + 2..i + len];
+            let mut k = 0usize;
+            while k + 8 <= body.len() {
+                if n >= host_tcp::sack::MAX_BLOCKS {
+                    break;
+                }
+                let l = u32::from_be_bytes([body[k], body[k + 1], body[k + 2], body[k + 3]]);
+                let r = u32::from_be_bytes([body[k + 4], body[k + 5], body[k + 6], body[k + 7]]);
+                out[n] = host_tcp::sack::Block { l, r };
+                n += 1;
+                k += 8;
+            }
+        }
+        i += len;
+    }
+    n
+}
+
+/// **ADR-379**：解析时把 SACK 块写进调用方给的缓冲。
+///
+/// 为什么不放在 `Segment` 内部：块是**解码后**的值（8 字节 → 两个 u32），
+/// 不是原字节的切片，所以借不到 `seg` 的生命周期。调用方给一个栈上数组最省事。
+pub fn parse_segment_with_sack<'a>(
+    seg: &'a [u8],
+    sack_buf: &'a mut [host_tcp::sack::Block; host_tcp::sack::MAX_BLOCKS],
+) -> Option<(Segment<'a>, usize)> {
     if seg.len() < TCP_HDR_MIN {
         return None;
     }
@@ -216,6 +283,49 @@ pub fn parse_segment(seg: &[u8]) -> Option<Segment<'_>> {
     if hdr < TCP_HDR_MIN || hdr > TCP_HDR_MAX || hdr > seg.len() {
         return None;
     }
+    // **ADR-379**：解析选项区里的 SACK 块。
+    let sack_n = if hdr > TCP_HDR_MIN {
+        parse_sack_opts(&seg[TCP_HDR_MIN..hdr], sack_buf)
+    } else {
+        0
+    };
+    Some((
+        Segment {
+            src_port,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            window,
+            data_off,
+            payload: &seg[hdr..],
+            sacked: &sack_buf[..sack_n],
+        },
+        sack_n,
+    ))
+}
+
+/// 旧入口：不解析 SACK（`sacked` 恒为空）。
+///
+/// **保留它是因为调用点多**；要用 SACK 的地方改调 `parse_segment_with_sack`。
+pub fn parse_segment(seg: &[u8]) -> Option<Segment<'_>> {
+    // **不能**用 `parse_segment_with_sack` 包装：返回的 `Segment.sacked` 会借
+    // 局部的 `buf`，编译不过（E0515）。所以这里写一份**不带 SACK** 的解析 ——
+    // `sacked` 恒为空切片，静态生命周期。
+    if seg.len() < TCP_HDR_MIN {
+        return None;
+    }
+    let src_port = u16::from_be_bytes([seg[0], seg[1]]);
+    let dst_port = u16::from_be_bytes([seg[2], seg[3]]);
+    let seq = u32::from_be_bytes([seg[4], seg[5], seg[6], seg[7]]);
+    let ack = u32::from_be_bytes([seg[8], seg[9], seg[10], seg[11]]);
+    let data_off = seg[12] >> 4;
+    let flags = seg[13];
+    let window = u16::from_be_bytes([seg[14], seg[15]]);
+    let hdr = data_off as usize * 4;
+    if hdr < TCP_HDR_MIN || hdr > TCP_HDR_MAX || hdr > seg.len() {
+        return None;
+    }
     Some(Segment {
         src_port,
         dst_port,
@@ -225,5 +335,6 @@ pub fn parse_segment(seg: &[u8]) -> Option<Segment<'_>> {
         window,
         data_off,
         payload: &seg[hdr..],
+        sacked: &[],
     })
 }

@@ -148,6 +148,11 @@ pub struct ConnState {
     /// 今天乱序段是**直接丢弃**的（`:444` 的注释写着「简化，丢弃」）——
     /// 那意味着对端只能等 RTO 重传，是真实的性能缺陷。
     pub sack: host_tcp::sack::SackRx,
+    /// **ADR-379**：发送侧 SACK 记分板（RFC 2018 发端）。
+    ///
+    /// 它记「对端告诉我们的哪些段已收到」，用来找洞做选择性重传。
+    /// 与 `sack`（收端）配对：一个说「我收到了什么」，一个记「对端收到了什么」。
+    pub scoreboard: host_tcp::sack::Scoreboard,
 }
 
 /// 状态机对收到的一个段的**反应**。
@@ -212,6 +217,7 @@ impl ConnState {
             // SYN 会占一个序号，所以握手完成后的 snd_una 是 iss+1。
             cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
             sack: host_tcp::sack::SackRx::new(0),
+            scoreboard: host_tcp::sack::Scoreboard::new(iss.wrapping_add(1)),
         }
     }
 
@@ -226,6 +232,7 @@ impl ConnState {
             retx: RetxState::EMPTY,
             cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
             sack: host_tcp::sack::SackRx::new(0),
+            scoreboard: host_tcp::sack::Scoreboard::new(iss.wrapping_add(1)),
         }
     }
 
@@ -259,14 +266,43 @@ impl ConnState {
     /// **必须在 `snd_nxt` 更新之后调**（`on_ack` 要用它算在途量）。
     /// 返回 `AckEvent` 供调用方判断是否要触发快速重传。
     pub fn on_ack(&mut self, ack: u32) -> host_tcp::cc::AckEvent {
+        self.on_ack_with_sack(ack, &[])
+    }
+
+    /// **ADR-379**：带 SACK 块的 ACK 处理。
+    ///
+    /// 顺序：先 `sanitize`（过滤畸形块）→ 喂 `Scoreboard` → 喂 `cc`。
+    /// **`sanitize` 必须在 `Scoreboard` 之前**：伪造的块（超出 `snd_nxt`、
+    /// 左边缘早于 `snd_una`）会让记分板记出不存在的洞，重传就打到没发过的序号上。
+    pub fn on_ack_with_sack(
+        &mut self,
+        ack: u32,
+        sacked: &[host_tcp::sack::Block],
+    ) -> host_tcp::cc::AckEvent {
         use host_tcp::cc::CongestionOps;
+        // ① sanitize：过滤畸形块。
+        let mut clean = [host_tcp::sack::Block { l: 0, r: 0 }; host_tcp::sack::MAX_BLOCKS];
+        let n = host_tcp::sack::sanitize_blocks(sacked, self.cc.snd_una(), self.snd_nxt, &mut clean);
+        // ② 记分板。
+        self.scoreboard.update(ack, &clean[..n]);
+        // ③ 拥塞控制。
         self.cc.on_ack(ack, self.snd_nxt)
+    }
+
+    /// **ADR-379**：下一个要重传的洞（选择性重传）。
+    ///
+    /// `None` 表示没有洞（要么全收到了，要么还没有 SACK 信息）。
+    pub fn next_retx_hole(&self, from: u32) -> Option<host_tcp::sack::Block> {
+        self.scoreboard.next_hole(from)
     }
 
     /// **ADR-376**：RTO 超时时喂给拥塞控制（`cwnd` 回 IW、`ssthresh` 减半）。
     pub fn on_timeout(&mut self) {
         use host_tcp::cc::CongestionOps;
         self.cc.on_timeout(self.snd_nxt);
+        // **RFC 2018 §5**：RTO 时清空所有 SACK 信息。
+        // 超时说明网络状况变了，旧的 SACK 块不能再用来选洞。
+        self.scoreboard.on_timeout();
     }
 
     /// 当前拥塞窗口（字节）。判据用。
