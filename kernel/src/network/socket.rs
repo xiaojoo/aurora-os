@@ -1229,6 +1229,12 @@ fn tcp_retransmit_send(slot: u16, gen: u32, reply: &crate::network::tcp_conn::Re
         reply.flags,
         reply.window,
         &payload[..got],
+        // **ADR-378**：把 `Reply` 里的 SACK 块真的写进报文。
+        //
+        // ADR-377 填了 `reply.sack_blocks` 却没序列化 —— 对端收不到任何 SACK 信息。
+        // 这里按 `sack_n` 切出有效前缀传进去；`sack_n == 0` 时是空切片，
+        // `build_segment` 一个字节选项都不加（与接线前逐字一致）。
+        &reply.sack_blocks[..reply.sack_n.min(reply.sack_blocks.len())],
     ) {
         Some(n) => n,
         None => return false,

@@ -29346,3 +29346,52 @@ ktests: total=102 passed=101 failed=1   判定=FAIL
 ### 639h 读数
 
 - `check` **33/33**；`ktests 102/102`（新增 S1–S5 一格）。
+
+## 640. SACK 选项序列化（ADR-378，2026-12-07）【补上 ADR-377 §6 的缺口】
+
+### 640a 缺口是什么
+
+ADR-377 填了 `Reply.sack_blocks` / `sack_n`，但**没有代码把它们序列化成 TCP 选项** ——
+`tcp::build_segment` 不认这两个字段。**对端收不到任何 SACK 信息。**
+
+### 640b 编码（RFC 2018）
+
+- `Kind=5 | Length=2+8n | (left, right) × n`，每块 8 字节**大端**；
+- **选项区必须 4 字节对齐**，不足补 `NOP`（Kind=1）；
+- `n` 上限 4（`20 + 2 + 32 + 2 = 56 <= 60`）；
+- **校验和必须覆盖选项区** —— 只算到 20 字节的话报文会被对端丢弃。
+
+### 640c 五条判据（`run-22122`）
+
+```
+tcp-sack-opt: K1 无选项=true(20B/偏移5) K2 n=1=true(32B/偏移8) K3 大端=true
+              K4 n=4=true(56B/偏移14) K5 校验和=true 截断=true ⇒ true
+ktests: total=103 passed=103 failed=0   判定=PASS
+```
+
+### 640d 负样本（精确变红）
+
+校验和只算到 20 字节：
+```
+tcp-sack-opt: K1=true K2=true K3=true K4=true K5 校验和=false 截断=true ⇒ false
+ktests: total=103 passed=102 failed=1   判定=FAIL
+```
+**只有 K5 变红**，其余四条仍 true。
+
+### 640e 现在 SACK 真的发出去了
+
+- `socket.rs` 的发送路径把 `reply.sack_blocks[..sack_n]` 传给 `build_segment`；
+- `sack_n == 0` 时是空切片，**一个字节选项都不加** —— 与接线前逐字一致；
+- 乱序段回 ACK 时（ADR-377 的路径）带块 ⇒ **对端这次真的能收到 SACK 了**。
+
+### 640f 未决
+
+1. **接收侧解析 SACK 选项没做** —— 本片只做**发送**（我们告诉对端）。
+   解析对端发来的 SACK 并驱动重传是另一片（要接 `sack::Scoreboard`）。
+2. **真实乱序环境造不出来**：QEMU 的 virtio-net 不乱序，K1–K5 只证
+   「字节形状按 RFC 2018 正确」，证不了「对端真的按它选择性重传」。
+3. 真机 0/51。
+
+### 640g 读数
+
+- `check` **33/33**；`ktests 103/103`（新增 K1–K5 一格）。

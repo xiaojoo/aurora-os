@@ -124,11 +124,37 @@ pub fn build_segment(
     flags: u8,
     window: u16,
     payload: &[u8],
+    // **ADR-378**：SACK 块（RFC 2018）。空切片 = 不带选项。
+    //
+    // 用 `&[Block]` 而不是「两个字段」：调用方传 `&[]` 就表示不带，
+    // 传 `&reply.sack_blocks[..reply.sack_n]` 就带 —— 一个参数表达两件事，
+    // 不会出现「n=0 但 blocks 有值」的错配。
+    sack: &[host_tcp::sack::Block],
 ) -> Option<usize> {
     if payload.len() > TCP_PAYLOAD_MAX {
         return None;
     }
-    let total = TCP_HDR_MIN + payload.len();
+    // **ADR-378**：编码 SACK 选项（RFC 2018）。
+    //
+    // 选项形状：`Kind=5 | Length=2+8n | (left, right) × n`，每块 8 字节大端。
+    // **选项区必须 4 字节对齐**，不足补 `NOP`（Kind=1）。
+    //
+    // `n` 的上限由「TCP 头 ≤ 60 字节」反推：`20 + 2 + 8n + pad <= 60`
+    // ⇒ `n <= 4`（`n=4` 时 `2+32=34`，补 2 字节 NOP ⇒ 头 56 字节）。
+    let n = if sack.len() > host_tcp::sack::MAX_BLOCKS {
+        host_tcp::sack::MAX_BLOCKS
+    } else {
+        sack.len()
+    };
+    // 选项区字节数（未对齐）。`n == 0` 时是 0，**一个字节都不加**。
+    let opt_raw = if n == 0 { 0 } else { 2 + 8 * n };
+    // 补到 4 的倍数。
+    let opt_len = (opt_raw + 3) & !3;
+    let hdr = TCP_HDR_MIN + opt_len;
+    if hdr > TCP_HDR_MAX {
+        return None;
+    }
+    let total = hdr + payload.len();
     if out.len() < total {
         return None;
     }
@@ -136,15 +162,38 @@ pub fn build_segment(
     out[2..4].copy_from_slice(&dst_port.to_be_bytes());
     out[4..8].copy_from_slice(&seq.to_be_bytes());
     out[8..12].copy_from_slice(&ack.to_be_bytes());
-    // 数据偏移（5 个 32 位字 = 20 字节）在**高 4 位**
-    out[12] = ((TCP_HDR_MIN / 4) as u8) << 4;
+    // 数据偏移以 **32 位字**为单位，在高 4 位。
+    out[12] = ((hdr / 4) as u8) << 4;
     out[13] = flags;
     out[14..16].copy_from_slice(&window.to_be_bytes());
     // 校验和字段先清零，算完再填
     out[16] = 0;
     out[17] = 0;
     out[18..20].copy_from_slice(&0u16.to_be_bytes()); // 紧急指针
-    out[TCP_HDR_MIN..total].copy_from_slice(payload);
+    // 选项区：只有 `n > 0` 才写。
+    if n > 0 {
+        out[20] = 5; // Kind = SACK
+        out[21] = (2 + 8 * n) as u8; // Length
+        let mut k = 0usize;
+        while k < n {
+            let b = match sack.get(k) {
+                Some(v) => *v,
+                None => break,
+            };
+            let at = 22 + k * 8;
+            out[at..at + 4].copy_from_slice(&b.l.to_be_bytes());
+            out[at + 4..at + 8].copy_from_slice(&b.r.to_be_bytes());
+            k += 1;
+        }
+        // 对齐填充：`NOP`（Kind=1）。
+        let mut pad = 22 + 8 * n;
+        while pad < hdr {
+            out[pad] = 1;
+            pad += 1;
+        }
+    }
+    out[hdr..total].copy_from_slice(payload);
+    // **校验和必须覆盖选项区** —— 只算到 20 字节的话报文会被对端丢弃（判据 K5）。
     let ck = tcp_checksum(src_ip, dst_ip, &out[..total]);
     out[16..18].copy_from_slice(&ck.to_be_bytes());
     Some(total)
