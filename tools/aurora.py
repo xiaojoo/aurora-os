@@ -132,7 +132,7 @@ QEMU_SMP = "4"
 # 「模拟器慢」，唯一干净的对照是**同一份镜像换加速器跑**。
 # 取值：""（默认，TCG）/ "tcg" / "whpx" / "kvm"（仅显式跨环境验证）。
 QEMU_ACCEL = ""
-QEMU_MEM = "512M"
+QEMU_MEM = os.environ.get("AURORA_MEM", "512M")
 # 第 30 行的窗口按"每秒几万条 raise"的量级定，不是按一次观测值定（BACKLOG 71）
 STORM_TIMEOUT = 6
 STORM_FLOOR = 10_000

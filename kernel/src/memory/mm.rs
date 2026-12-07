@@ -2170,7 +2170,18 @@ pub fn pick_map_hole_pa(pages: usize) -> Option<u64> {
     // 上限：46 位物理地址空间（避免无限循环）
     const LIMIT: u64 = 1u64 << 46;
     while pa + len <= LIMIT {
-        // 条件一：不能落在任何 usable 区
+        // **ADR-455**：这条检查在结构上**永远不会触发**。
+        //
+        // 证明：`map_top` = max(所有 usable/boot_reclaimable 区的 end)（`:1070`），
+        // HHDM 铺到 `align_up(map_top, LARGE_PAGE)`（`:1113`），
+        // 而本函数从 `hhdm_huge_end()` 开始搜索 ⇒ `pa >= map_top >= 所有 usable 区的 end`。
+        //
+        // **那为什么还留着**：搜索起点是可变的实现细节。
+        // 若将来有人把起点改成 0（想找更低的地址），这条检查**立刻变成承重的**；
+        // 删它就会让那个改动静默引入「把 RAM 别名 UC 化」的错误。
+        //
+        // 判据层面：去掉它**两档都不变红**（ADR-454 §715f 实测）—— 那不是「恰好」，是上面那个证明。
+        // 所以**它不能被负样本证明**，而不是「偶然没测到」。
         let mut in_usable = false;
         for r in &regs()[..n] {
             if r.usable && pa < r.base + r.length && r.base < pa + len {
