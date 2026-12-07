@@ -24,6 +24,8 @@
 pub use host_svc_unit::{
     dependency_order, need_slot, next_delay, parse_unit, OrderError, ParseErr, Restart, Unit,
     BACKOFF_MAX, EXEC_MAX, NAME_MAX, NEEDS_MAX, NEEDS_MAX_MAX, NEED_MAX, RING_MAX, WINDOW_MS,
+    // **ADR-400**：定时任务（WP-7 §10.2）。与预算闸同一层。
+    next_fire, parse_schedule, Schedule, SchedErr, MAX_EVERY_SECS,
 };
 
 // ---------------------------------------------------------------------------
