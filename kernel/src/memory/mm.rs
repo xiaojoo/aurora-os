@@ -2151,6 +2151,51 @@ pub fn unmap(va: VirtAddr, pages: usize) {
 /// 区间内任一页已被 HHDM 映射拒（Unsupported，覆盖内重铺推迟，ADR-066 决策 5）。
 /// 与 map_mmio 分工：后者是今天 PCI BAR 路径（自动发 VA、无覆盖检查），不动。
 /// 返回 MmioMapping：drop 解映射 + 放手保留、不还帧（既有语义）。
+/// **ADR-454**：为 `map_hole` 挑一个合法的 `pa`（判据用）。
+///
+/// 合法 = 页对齐 + **不在任何 usable 区** + **未被 HHDM 覆盖**。
+/// 这三条正是 `map_hole` 自己拒绝的三种情况（`:2155` / `:2168` / `:2174`）。
+///
+/// 为什么要它：判据原写硬编码 `0xFEC0_0000`（q35 IOAPIC），
+/// 而 8 GiB 机器上 HHDM 覆盖到 10 GiB ⇒ 该地址不再合法（ADR-452 实测）。
+/// **判据不能假设机器大小。**
+pub fn pick_map_hole_pa(pages: usize) -> Option<u64> {
+    if pages == 0 || !is_ready() {
+        return None;
+    }
+    let len = pages as u64 * PAGE as u64;
+    let n = s().region_count;
+    // 起点：HHDM 大页覆盖的末尾之上（那之下全被覆盖）
+    let mut pa = hhdm_huge_end();
+    // 上限：46 位物理地址空间（避免无限循环）
+    const LIMIT: u64 = 1u64 << 46;
+    while pa + len <= LIMIT {
+        // 条件一：不能落在任何 usable 区
+        let mut in_usable = false;
+        for r in &regs()[..n] {
+            if r.usable && pa < r.base + r.length && r.base < pa + len {
+                in_usable = true;
+                break;
+            }
+        }
+        if !in_usable {
+            // 条件二：不能被 HHDM 覆盖
+            let mut covered = false;
+            for k in 0..pages as u64 {
+                if is_mapped(s().hhdm + pa + k * PAGE as u64) {
+                    covered = true;
+                    break;
+                }
+            }
+            if !covered {
+                return Some(pa);
+            }
+        }
+        // 步进：按 2 MiB 跳（HHDM 大页粒度，减少迭代）
+        pa += LARGE_PAGE;
+    }
+    None
+}
 pub fn map_hole(pa: u64, pages: usize) -> Result<MmioMapping, MmError> {
     if pages == 0 || (pa % PAGE as u64) != 0 {
         return Err(MmError::InvalidAddress);

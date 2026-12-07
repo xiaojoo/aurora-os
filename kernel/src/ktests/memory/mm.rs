@@ -571,18 +571,16 @@ ktest!(KT_SPLIT_HUGE, t_split_huge);
 /// P4（ADR-066）：map_hole 高地址 UC 窗口。单属性（HHDM 无别名 + 生效位）、覆盖内拒、
 /// usable 拒、往返回基线；leaf 原始值打出，宿主机按 PAT 规则独立重算对账。
 fn t_map_hole() -> bool {
-    let pa: u64 = 0xFEC0_0000; // q35 IOAPIC：在 map_top 之上、HHDM 未覆盖（前提下面自证）
-    if mm::is_mapped(mm::hhdm() + pa) {
-        // **ADR-453**：前提不成立 ⇒ **跳过并报告**，不是失败。
-        //
-        // ADR-446 §5：「前提不成立时判据应该跳过并报告，而不是失败——
-        // 否则『没测到』与『测到失败』长得一样。」
-        //
-        // 本机 HHDM 已覆盖 `0xFEC0_0000` ⇒ 这台机器太大，
-        // 该地址不再适合做「HHDM 未覆盖」的证人。
-        crate::log_warn!("map_hole: 前提不成立（pa={:#x} 已在 HHDM 内）⇒ 本机跳过", pa);
+    // **ADR-454**：运行时挑选合法的 `pa`，不再硬编码 `0xFEC0_0000`。
+    //
+    // 原写硬编码的 q35 IOAPIC 地址，在 512 MiB 机器上合法；
+    // 但 8 GiB 机器上 HHDM 覆盖到 10 GiB ⇒ 该地址不再合法（ADR-452 实测）。
+    // **判据不能假设机器大小。**
+    let Some(pa) = mm::pick_map_hole_pa(2) else {
+        // **真找不到才跳过**（极端内存布局）。
+        crate::log_warn!("map_hole: 找不到合法 pa ⇒ 本机跳过");
         return true;
-    }
+    };
     let mh = match mm::map_hole(pa, 2) {
         Ok(m) => m,
         Err(e) => {
