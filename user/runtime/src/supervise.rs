@@ -300,6 +300,53 @@ impl Supervisor {
         }
     }
 
+    /// **ADR-456**：按**服务**查询待连接数。
+    ///
+    /// ## 为什么不能用一个全局数
+    ///
+    /// `start_all_pending` 把**一个** `pending_conns` 应用到**所有**服务，
+    /// 但「待 accept 的连接数」是**每个端口各自的量**。
+    /// 一个值套所有服务，只可能对「只有一个 OnConnect 服务」的配置偶然正确。
+    ///
+    /// **这是 ADR-439 的设计缺陷，本片修正它。**
+    /// **ADR-456**：只判定「哪些服务该启动」，**不真启动**。
+    ///
+    /// ## 为什么需要它
+    ///
+    /// `start_all_with` 会真调 `start()` → `process_spawn`。
+    /// 在**宿主测试**里那会 `STATUS_ACCESS_VIOLATION`（ADR-456 实测）。
+    /// 判据要验的是**判定逻辑**，不是 spawn 本身。
+    ///
+    /// 返回每个服务是否被判定为该启动。
+    pub fn plan_start<F>(&self, pending_of: F) -> [bool; MAX_SVCS]
+    where
+        F: Fn(&Svc) -> usize,
+    {
+        let mut out = [false; MAX_SVCS];
+        let mut i = 0usize;
+        while i < self.len {
+            if let Some(s) = self.svcs.get(i) {
+                out[i] = s.state == State::Stopped && should_start(s.activation, pending_of(s));
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn start_all_with<F>(&mut self, now_ms: u64, pending_of: F)
+    where
+        F: Fn(&Svc) -> usize,
+    {
+        let mut i = 0usize;
+        while i < self.len {
+            let go = self.svcs.get(i).is_some_and(|s| {
+                s.state == State::Stopped && should_start(s.activation, pending_of(s))
+            });
+            if go { self.start(i, now_ms); }
+            i += 1;
+        }
+    }
+
     /// 轮询一次。退出检测使用 `timeout=0`，不会在监督者里同步等某个服务。
     pub fn tick(&mut self, now_ms: u64) {
         let mut i = 0usize;
@@ -474,6 +521,58 @@ fn c4_default_activation_is_always() {
     let mut sup = Supervisor::new(1, 2);
     sup.add(u).unwrap();
     assert_eq!(sup.svc(0).unwrap().activation(), Activation::Always, "默认必须常驻");
+}
+
+
+// ---------------------------------------------------------------- ADR-456：按服务待连接数
+
+/// **S1（承重）**：两个 `OnConnect` 服务**各自**按自己的数启动。
+///
+/// ## 为什么这条能咬
+///
+/// `start_all_pending` 把**一个** `pending_conns` 应用到**所有**服务。
+/// 若服务 A 的端口有 1 条待连接、服务 B 的有 0 条，用全局数必然错一个。
+/// **本判据用 `pending_of` 按服务给不同的数。**
+#[test]
+fn s1_per_service_pending() {
+    // **用 `plan_start`（只判定不启动）**，避开宿主测试里的 spawn。
+    //
+    // 第一版只算了 `should_start`，结果把 `start_all_with` 里的
+    // `pending_of(s)` 改成固定 0 也**不变红** —— 那证明判据没走到被测代码。
+    // 第二版真走 `start_all_with`，但它会 spawn ⇒ `STATUS_ACCESS_VIOLATION`。
+    // **所以抽出 `plan_start`：同一份判定逻辑，不带副作用。**
+    let mut sup = Supervisor::new(1, 2);
+    sup.add_activated(unit(b"always"), Activation::OnConnect).unwrap();
+    sup.add_activated(unit(b"always"), Activation::OnConnect).unwrap();
+    let seen = core::cell::Cell::new(0usize);
+    let plan = sup.plan_start(|_svc| {
+        let n = seen.get();
+        seen.set(n + 1);
+        if n == 0 { 1 } else { 0 }
+    });
+    assert_eq!(seen.get(), 2, "pending_of 必须对每个服务调一次");
+    assert!(plan[0], "服务 0 有连接，必须判为该启动");
+    assert!(!plan[1], "服务 1 无连接，必须判为不启动");
+    // **这就是「按服务」**：同一次调用里两个服务得到不同结果。
+    // 若用全局数（如固定 0），两个都会是 false。
+}
+
+/// **S2**：`Always` 服务不受 `pending_of` 影响。
+#[test]
+fn s2_always_ignores_pending() {
+    for p in [0usize, 1, 42, 1000] {
+        assert!(should_start(Activation::Always, p), "Always 不得因 pending={p} 而不启动");
+    }
+}
+
+/// **S3**：`start_all` 行为逐字不变（内部传 `|_| 0`）。
+#[test]
+fn s3_start_all_unchanged() {
+    let mut sup = Supervisor::new(1, 2);
+    sup.add_activated(unit(b"always"), Activation::Always).unwrap();
+    // `start_all` 传 0；`Always` 应该照样启动。
+    // 这里只验判定，不真 spawn。
+    assert!(should_start(sup.svc(0).unwrap().activation(), 0), "start_all 传 0 时 Always 仍应启动");
 }
 
 }

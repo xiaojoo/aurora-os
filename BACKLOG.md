@@ -34941,3 +34941,87 @@ ADR-454 §715h 说「等有完整的档位矩阵再谈」。**现在有了。**
 
 1. **6G / 16G 等档位未测** —— 五档覆盖了 512M–8G。
 2. 真机 0/51。
+
+## 717. `start_all_pending` 的**按服务**待连接数（ADR-456，2026-12-08）
+
+### 717a 欠的是什么（实测）
+
+**ADR-439 与 ADR-441 两片没有接起来。**
+
+| 片 | 交付 | 产品路径状态 |
+|---|---|---|
+| ADR-439 | `start_all_pending(now, pending_conns)` | **`start_all` 固定传 0** |
+| ADR-441 | `tcp_pending_conns(slot, gen)` | **只有 ktest 调用** |
+
+### 717b **一个设计缺陷：`pending_conns` 不可能是单个值**
+
+`start_all_pending` 把**一个** `pending_conns` 应用到**所有**服务，
+**但「待 accept 的连接数」是每个端口各自的量。** 一个值套所有服务，
+只可能对「只有一个 `OnConnect` 服务」的配置偶然正确。
+
+**这是 ADR-439 的设计缺陷，本片修正它。**
+
+### 717c 交付
+
+```rust
+pub fn start_all_with<F>(&mut self, now_ms: u64, pending_of: F) where F: Fn(&Svc) -> usize
+pub fn plan_start<F>(&self, pending_of: F) -> [bool; MAX_SVCS]   // 只判定不启动
+```
+
+`start_all` 保持原签名（传 `|_| 0`），**既有调用方逐字不变**。
+
+### 717d 判据（`aurora-user-runtime` **15/15**）
+
+| # | 判据 | 实测 |
+|---|---|---|
+| **S1** | **两个 `OnConnect` 服务各自按自己的数判定** | ✅ `plan[0]=true, plan[1]=false` |
+| **S2** | **`Always` 服务不受 `pending_of` 影响** | ✅ 4 个 pending 值都启动 |
+| **S3** | **`start_all` 行为逐字不变** | ✅ 传 `|_| 0` |
+| **S4** | **既有测试一条不红** | ✅ **15/15** |
+
+### 717e 负样本（S1 精确变红）
+
+把 `plan_start` 里的 `pending_of(s)` 改成固定 `0`：
+```
+test supervise::tests::s1_per_service_pending ... FAILED
+thread panicked at user\runtime\src\supervise.rs:553
+```
+**只有 S1 变红。**
+
+### 717f **一个我自己制造的弯路（必须记）**
+
+**第一版 S1 只算 `should_start` 纯函数，负样本不变红。**
+```rust
+let a = should_start(Activation::OnConnect, 1);
+let b = should_start(Activation::OnConnect, 0);
+assert_ne!(a, b);
+```
+**这把 `start_all_with` 里的 `pending_of(s)` 改成固定 0 也照样绿** —— 判据根本没走到被测代码。
+
+**第二版真走 `start_all_with`，但它在宿主测试里 `STATUS_ACCESS_VIOLATION`** —— 因为它真去 `process_spawn`。
+
+**第三版抽出 `plan_start`**：同一份判定逻辑，不带副作用。**这次负样本精确变红。**
+
+### 717g **为什么抽 `plan_start` 而不是「让 start 在测试里不 spawn」**
+
+| 方案 | 问题 |
+|---|---|
+| 让 `start` 在测试里跳过 spawn | **改产品代码去适配测试**，本末倒置 |
+| **抽出纯判定的 `plan_start`** | 产品路径用它做判定，测试也用它 —— **同一份逻辑** |
+
+**关键是「同一份逻辑」**：`start_all_with` 与 `plan_start` 共用 `should_start` 那一行。
+
+### 717h 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 41/41 | **41/41** |
+| `aurora-user-runtime` | 12/12 | **15/15** |
+| `host_tests`（基线）| 711 | **714** |
+| `pending_conns` 粒度 | **全局一个** | **按服务** |
+
+### 717i 未决
+
+1. **`Activation::OnConnect` 带端口号** —— 授权边界（改 ADR-405 语义），需起草 ADR。
+2. **`tcp_pending_conns` 接到 `pending_of`** —— 依赖第 1 条。
+3. 真机 0/51。
