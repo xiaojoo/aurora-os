@@ -28,7 +28,29 @@ BASELINE_DOC = ROOT / "docs" / "BASELINE.md"
 # 一直在 `cargo test -p host-ssh` 里跑，但**从没进过基线统计** ——
 # 那是与 ADR-390（`aurora-shell-core`）**同一形状**的漏。补上。
 PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs", "host-pvclock",
-            "host-svc-unit", "aui-core", "aui-render", "aui-host", "aurora-shell-core", "host-ssh")
+            "host-svc-unit", "aui-core", "aui-render", "aui-host", "aurora-shell-core", "host-ssh",
+
+            "aurora-user-runtime")
+
+
+
+# **ADR-436：为什么 `aurora-kernel` 与 `aurora-user-shell` 不在这里**
+
+#
+
+# 它们也有 `#[test]`，但**是 `no_std` 二进制**（自带 `#[panic_handler]`），
+
+# `cargo test -p aurora-kernel` 直接报：
+
+#   error[E0152]: found duplicate lang item `panic_impl`
+
+#
+
+# 它们的测试是**内核内 ktest**，由 `ktests` 那一跑覆盖 —— 那是**另一条门禁**。
+
+#
+
+# **把它们加进来会让 `cargo test` 直接失败** —— 那不是「补漏」，是「弄坏门禁」。
 FUZZ_SECONDS = 600
 FUZZ_MAX_LEN = 4096
 

@@ -33410,3 +33410,82 @@ docs/BASELINE.md 的 host_tests=658，实际=653
 2. **不做 rekey** —— 一次会话只做一次 KEX。
 3. **不做多通道** —— 只单通道。
 4. 真机 0/51。
+
+## 698. 基线漏统的**系统排查**（ADR-436，2026-12-08）—— 第三次同形，改成主动排查
+
+### 698a 这是第三次同形
+
+| 次 | 片 | 漏了谁 | 怎么发现的 |
+|---|---|---|---|
+| 1 | ADR-390 | `aurora-shell-core` | 有人注意到它在跑但没进统计 |
+| 2 | ADR-435 | `host-ssh` | **改数字仍报差**，追下去才看到 |
+| 3 | **ADR-436** | **`aurora-user-runtime`** | **主动比对 workspace 成员与 `PACKAGES`** |
+
+**前两次都是「撞上了才发现」。本片改成主动排查。**
+
+### 698b 排查方法与结果
+
+```
+workspace members（Cargo.toml，28 个）  ⟷  PACKAGES（gen_baseline_snapshot.py，12 个）
+```
+
+对每个 member：读包名、看 `src/**` 有没有 `#[test]`、比它是否在 `PACKAGES` 里。
+
+| member | 包名 | 有测试 | 在 PACKAGES | 结论 |
+|---|---|---|---|---|
+| `kernel` | `aurora-kernel` | 是 | ❌ | **不能跑宿主测试** |
+| `user/shell` | `aurora-user-shell` | 是 | ❌ | **不能跑宿主测试** |
+| `user/runtime` | `aurora-user-runtime` | 是 | ❌ | **真漏** |
+
+### 698c 为什么前两个不是漏
+
+实测 `cargo test -p aurora-kernel` 与 `cargo test -p aurora-user-shell`：
+```
+error[E0152]: found duplicate lang item `panic_impl`
+```
+**它们是 `no_std` 二进制**（自带 `#[panic_handler]`），宿主测试跑不起来。
+它们的测试是**内核内 ktest**，由 `ktests` 那一跑覆盖 —— 那是**另一条门禁**。
+
+**把它们加进 `PACKAGES` 会让 `cargo test` 直接失败** —— 那不是「补漏」，是「弄坏门禁」。
+
+### 698d 真漏的是 `aurora-user-runtime`
+
+```
+cargo test -p aurora-user-runtime  →  8 passed; 0 failed
+```
+
+**8 条测试，一条都没进基线** —— 其中包括 ADR-434 新增的 4 条定时任务判据，
+**它们从未被基线门禁看过**。
+
+### 698e 判据与负样本
+
+| # | 判据 | 负样本 |
+|---|---|---|
+| B1 | `host_tests` 含 `aurora-user-runtime` 的 8 条 | 缺 ⇒ 红 |
+| **B2** | **`PACKAGES` 里每个包都能跑 `cargo test`** | 加了 no_std 二进制 ⇒ 红 |
+| B3 | `aurora-kernel` / `aurora-user-shell` **不在** `PACKAGES` | 在 ⇒ 红 |
+
+**B2 负样本实测**（把 `aurora-kernel` 加进 `PACKAGES`）：
+```
+Traceback (most recent call last):
+  File "tools/gen_baseline_snapshot.py", line 206, in <module>
+    raise SystemExit(main())
+  File "tools/gen_baseline_snapshot.py", line 180, in main
+    data = collect()
+```
+**生成器直接崩溃** —— 门禁无法生成基线。还原后恢复 `tests=707`。
+
+### 698f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `aurora-user-runtime` | 8/8 | **8/8**（现已计入基线）|
+| `host_tests`（基线）| 699 | **707** |
+| `PACKAGES` 数 | 12 | **13** |
+
+### 698g 未决
+
+1. **没有自动门禁**保证 `PACKAGES` 与 workspace 同步 —— 本片只做了人工排查。
+   加自动门禁需先解决「怎么判断一个包能不能跑宿主测试」，那是下一片。
+2. 真机 0/51。
