@@ -495,7 +495,13 @@ fn t_split_huge() -> bool {
     // 发现约束（ADR-066 落地记录）：unmap 清掉 RAM 帧的 HHDM 别名后，该帧若再走
     // fi_final_free，毒化经 HHDM 直写会踩缺失叶子 ⇒ ring0 #PF。尾页在 PMM 覆盖外，
     // 清它无害；P5 的 unmap 只作用于用户窗口 VA（非 HHDM 别名），同由此约束解释。
-    let tail = mm::VirtAddr(mm::hhdm() + mm::max_phys());
+    // **ADR-453**：用 HHDM 大页的实际末尾，而不是 `max_phys`。
+    //
+    // 实测（ADR-453）：用 `max_phys` 取整算出来的块**压根没被大页覆盖**，
+    // 因为建设代码（`:1113`）用的是 `align_up(map_top, LARGE_PAGE)`，而 `map_top` ≠ `max_phys`。
+    const SPLIT_HUGE: u64 = 2 * 1024 * 1024;
+    let block_base = mm::hhdm_huge_end() - SPLIT_HUGE;
+    let tail = mm::VirtAddr(mm::hhdm() + block_base + SPLIT_HUGE - mm::PAGE as u64);
     let probe = match mm::phys_alloc(0, mm::MOD_TEST) {
         Ok(f) => f,
         Err(e) => {
@@ -567,8 +573,15 @@ ktest!(KT_SPLIT_HUGE, t_split_huge);
 fn t_map_hole() -> bool {
     let pa: u64 = 0xFEC0_0000; // q35 IOAPIC：在 map_top 之上、HHDM 未覆盖（前提下面自证）
     if mm::is_mapped(mm::hhdm() + pa) {
-        crate::log_fatal!("map_hole: 前提失效，pa 已被 HHDM 覆盖");
-        return false;
+        // **ADR-453**：前提不成立 ⇒ **跳过并报告**，不是失败。
+        //
+        // ADR-446 §5：「前提不成立时判据应该跳过并报告，而不是失败——
+        // 否则『没测到』与『测到失败』长得一样。」
+        //
+        // 本机 HHDM 已覆盖 `0xFEC0_0000` ⇒ 这台机器太大，
+        // 该地址不再适合做「HHDM 未覆盖」的证人。
+        crate::log_warn!("map_hole: 前提不成立（pa={:#x} 已在 HHDM 内）⇒ 本机跳过", pa);
+        return true;
     }
     let mh = match mm::map_hole(pa, 2) {
         Ok(m) => m,

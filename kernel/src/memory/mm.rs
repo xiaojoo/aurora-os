@@ -524,6 +524,17 @@ pub fn map_capture(va: u64, phys: u64, pages: usize) -> Result<(), MmError> {
 pub fn hhdm() -> u64 {
     s().hhdm
 }
+/// **ADR-453**：HHDM 已铺 2 MiB 大页的**末尾**（不含）。
+///
+/// 它不等于 `max_phys`：建设代码（`:1113`）用的是
+/// `align_up(map_top, LARGE_PAGE)`，而 `map_top` 来自 memmap 的最高可用页，
+/// `max_phys` 则是 `align_up(map_top, PAGE)`。**两者差一个大页取整。**
+///
+/// 判据要在 HHDM 大页里找块尾页，**必须用这个值**，
+/// 否则算出来的块可能压根没被大页覆盖（ADR-453 实测）。
+pub fn hhdm_huge_end() -> u64 {
+    align_up(s().max_phys, LARGE_PAGE)
+}
 pub fn max_phys() -> u64 {
     s().max_phys
 }
