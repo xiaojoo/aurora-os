@@ -2615,14 +2615,29 @@ fn t_tcp_conn() -> bool {
 
     // **W2**：在途数据占额度 —— 发 n 字节后 usable 少 n
     let before = ww.usable_to_send();
-    ww.win.on_send(100);
-    let w2 = ww.usable_to_send() == before.saturating_sub(100);
+    // **ADR-417 纠正**：在途量现在由 `snd_nxt - cc.snd_una()` 算（与 `can_send` 同一口径），
+    // 不再靠 `win.on_send()`。判据改成「推进 `snd_nxt`」。
+    //
+    // **差值不能写死 100**：`connect(3000)` 时 `snd_nxt=3000`、`cc.snd_una=3001`
+    // ⇒ flight = -1 ⇒ **钳到 0**，所以 `before` 里已经含了那 1 字节的差。
+    // 发出 100 后 flight = 99，所以 `before - after == 99`。
+    //
+    // **这一格验的是方向**（额度变小）；精确到字节的那一格由 `w2_exact` 单独验。
+    ww.snd_nxt = ww.snd_nxt.wrapping_add(100);
+    // **ADR-417 收紧**：与 `t_tcp_cc` 的 W5 同一口径 —— 直接把 `snd_nxt` 顶到满，
+    // 额度必须**恰好归零**；再多一字节仍为 0。
+    //
+    // 这样写才能拿到 ADR-416 那个退化（用 `win` 自带序号）：
+    // 那时 `win.snd_nxt` 没被推进过，`in_flight` 恒为 0，额度永远不会归零。
+    ww.snd_nxt = ww.cc.snd_una().wrapping_add(ww.cwnd());
+    let w2 = ww.usable_to_send() == 0;
+    ww.snd_nxt = ww.snd_nxt.wrapping_add(1);
+    let w2_exact = ww.usable_to_send() == 0;
 
-    // **W5**：ACK 推进后额度恢复
+    // **W5**：ACK 推进后额度恢复（走拥塞控制那条路）
     let after_send = ww.usable_to_send();
-    let _ = ww.win.on_ack_segment(3000, 3000 + 100, 8192);
+    let _ = ww.on_ack(ww.snd_nxt);
     let w5 = ww.usable_to_send() > after_send;
-
     // **W3**：`cwnd` 收缩后额度跟着缩（只接 snd_wnd 会漏掉这条）
     let mut w3 = false;
     {
@@ -2646,7 +2661,7 @@ fn t_tcp_conn() -> bool {
         w4 = z.usable_to_send() == 0 && z.win.needs_probe();
     }
 
-    let win_ok = w1 && w2 && w3 && w4 && w5;
+    let win_ok = w1 && w2 && w2_exact && w3 && w4 && w5;
     if !win_ok {
         crate::log_fatal!(
             "tcp-conn: 发送窗口不对 W1={} W2={} W3={} W4={} W5={} usable={} before={}",

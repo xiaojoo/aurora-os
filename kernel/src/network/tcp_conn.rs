@@ -765,7 +765,24 @@ impl ConnState {
     /// 那会让拥塞控制形同虚设（丢包后仍然全速发）。
     pub fn usable_to_send(&self) -> u32 {
         use host_tcp::cc::CongestionOps;
-        self.win.usable(self.cc.cwnd())
+        // **ADR-417：在途量用「与 `can_send` 同一口径」的算法。**
+        //
+        // ADR-416 四版失败，根因是在 `SendWindow` 那边**重新造了一遍**在途量：
+        // `win` 自带 `snd_una`/`snd_nxt`，而连接也有一对，两份状态各自演进。
+        // **而正确算法就在本文件 `can_send()`（:366）**，隔着一百多行。
+        //
+        // `snd_nxt < snd_una` 时（`connect()` 的 `iss` vs `iss+1`，SYN 占一格）
+        // 在途量当 0 —— 否则 `wrapping_sub` 会得到 `0xFFFFFFFF`，一次都发不出去。
+        // 那正是 ADR-416 第 2 版的 `sent=0`。
+        let una = self.cc.snd_una();
+        let flight = if self.snd_nxt.wrapping_sub(una) > 0x8000_0000 {
+            0
+        } else {
+            self.snd_nxt.wrapping_sub(una)
+        };
+        // 对端通告窗口仍由 `win` 管（它还有 WL1/WL2 防旧段更新窗口的逻辑）。
+        let lim = self.win.snd_wnd.min(self.cc.cwnd());
+        lim.saturating_sub(flight)
     }
 
     /// 当前应当等多长时间（µs）再重传。`0` = 没有待重传。

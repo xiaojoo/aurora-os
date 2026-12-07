@@ -31933,3 +31933,77 @@ check-module-interfaces: 环内边 network->security 站点数 3 > 登记 2
 2. **产品 ACK 路径接 `on_ack_segment`** —— 与 1 同源。
 3. **`usable_to_send()` 仍是「存在但未生效」**。
 4. 真机 0/51。
+
+## 679. 序号状态统一：`usable_to_send` 复用 `can_send` 的算法（ADR-417，2026-12-07）
+
+### 679a ADR-416 的诊断是错的
+
+ADR-416 §4 说「让 `SendWindow` 成为序号的唯一真源」。**实测：那个方向反了。**
+
+`ConnState` 已经有一套**完整的、正确的**序号机制 —— `can_send()`（`tcp_conn.rs:358`）：
+```rust
+let una = self.cc.snd_una();
+let flight = if self.snd_nxt.wrapping_sub(una) > 0x8000_0000 { 0 }
+             else { self.snd_nxt.wrapping_sub(una) };
+flight < self.cc.cwnd()
+```
+
+**那段注释（`:360-365`）已经把坑写在墙上**：「`snd_nxt` 可能小于 `snd_una` —— `connect()` 时
+`snd_nxt == iss` 而 `snd_una == iss+1`（SYN 占一个序号）。直接 `wrapping_sub` 会得到 `0xFFFFFFFF`，
+一次都发不出去。实测：W5 的「起=false」就是它。」
+
+**ADR-416 四版失败，正是因为没有先看这一段** —— 在 `SendWindow` 那边重新造了一遍，
+而正确算法就在同一个文件里，隔着一百多行。
+
+### 679b 交付
+
+`usable_to_send()` 不再调 `win.usable(...)`，改为复用 `can_send` 的算法：
+
+| 项 | 来源 |
+|---|---|
+| 在途量 | `snd_nxt - cc.snd_una()`（有符号口径）|
+| 拥塞窗口 | `cc.cwnd()` |
+| **对端通告窗口** | **`win.snd_wnd`**（`win` 只剩这一个职责）|
+
+**为什么保留 `win`**：`snd_wnd` 与 `wl1`/`wl2` 是它独有的（防旧段更新窗口），那部分逻辑是对的。
+
+### 679c 负样本：`t_tcp_cc` 的 W5 精确变红
+
+```
+tcp-cc: W5 发送闸=false(起=true 满=true 超=true)
+ktests: total=158 passed=157 failed=1
+```
+
+它直接把 `snd_nxt` 顶到 `cwnd`，而退化版本下 `win.snd_nxt` 没被推进过，`in_flight` 恒为 0，额度永不归零。
+
+### 679d **一个必须记的弱判据**
+
+**`t_tcp_conn` 的 W2 在同一个变异下没有变红。**
+
+它写的是「把 `snd_nxt` 顶到 `cc.snd_una() + cwnd`，额度应为 0」，而退化版本的 `usable_to_send()`
+读的是 `win` —— 两者的 `cwnd` 取值不同源，于是那一格碰巧仍成立。
+
+**这是弱判据，不是错判据** —— 它确实验了一件事（额度会归零），但它**不足以**区分两种实现。
+**承重的是 `t_tcp_cc` 的 W5。** 实务上不删 W2（它守的是另一件事），但不能把它当本片的证据。
+
+### 679e 一个反复出现的数值坑
+
+第一版 W2 写的是 `before - after == 100`，实测 `before=8192 after=8093`（差 99）。
+
+**原因**：`connect(3000)` 时 `snd_nxt=3000`、`cc.snd_una=3001` ⇒ flight = -1 ⇒ **钳到 0**，
+所以 `before` 里已经含了那 1 字节的差。**那不是实现错，是判据的期望值算错。**
+
+### 679f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests` | 158/158 | **158/158** |
+| `usable_to_send()` 在途量口径 | 用 `win` 的第二份状态 | **用 `snd_nxt - cc.snd_una()`（与 `can_send` 同源）** |
+
+### 679g 未决
+
+1. **产品发送路径仍未接 `usable_to_send`** —— ADR-416 的接线留待下一片。
+2. **产品 ACK 路径仍未接 `win.on_ack_segment`** —— `snd_wnd` 今天恒为 8192。
+3. **`t_tcp_conn` 的 W2 是弱判据**（§679d）—— 承重的是 `t_tcp_cc` W5。
+4. 真机 0/51。
