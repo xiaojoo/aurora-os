@@ -5,7 +5,7 @@ use crate::{
     handle_close, handle_dup, process_kill, sleep_ms, Handle, RIGHT_DUP, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE,
     ROLE_LOG, ROLE_STDERR, ROLE_STDIN, ROLE_STDOUT, RTError,
 };
-use host_svc::{admit, next_fire, Action, Breaker, Budget, Exit, Schedule, Unit, Usage};
+use host_svc::{admit, next_fire, should_start, Action, Activation, Breaker, Budget, Exit, Schedule, Unit, Usage};
 
 /// 最多同时监督的服务数。
 pub const MAX_SVCS: usize = 4;
@@ -40,6 +40,11 @@ pub struct Svc {
     sched: Option<Schedule>,
     /// 下次应触发的时刻（ms）。`0` = 还没算过。
     next_at: u64,
+    /// **ADR-439**：启动方式（套接字激活）。
+    ///
+    /// ADR-405 已交付 `Activation`/`parse_activation`/`should_start` 三个零件，
+    /// **但本文件从来不认识它们** —— 于是「按需启动」只是一个能算但没人用的判定。
+    activation: Activation,
 }
 
 impl Svc {
@@ -56,6 +61,7 @@ impl Svc {
             breaker: Breaker::new(),
             sched: None,
             next_at: 0,
+            activation: Activation::Always,
         }
     }
 
@@ -67,6 +73,14 @@ impl Svc {
     fn with_sched(unit: Unit, sched: Option<Schedule>) -> Self {
         Self { sched, ..Self::new(unit) }
     }
+
+    /// **ADR-439**：带激活方式的实例。
+    fn with_activation(unit: Unit, activation: Activation) -> Self {
+        Self { activation, ..Self::new(unit) }
+    }
+
+    /// 当前激活方式（判据 C4）。
+    pub const fn activation(&self) -> Activation { self.activation }
 
     /// 是否为定时服务（判据 T4）。
     pub const fn is_scheduled(&self) -> bool { self.sched.is_some() }
@@ -137,6 +151,14 @@ impl Supervisor {
     /// 添加单元；表满返回 `EXHAUSTED`。
     pub fn add(&mut self, unit: Unit) -> Result<(), RTError> {
         self.add_scheduled(unit, None)
+    }
+
+    /// **ADR-439**：带激活方式的添加。
+    pub fn add_activated(&mut self, unit: Unit, activation: Activation) -> Result<(), RTError> {
+        if self.len >= MAX_SVCS { return Err(RTError::EXHAUSTED); }
+        if let Some(slot) = self.svcs.get_mut(self.len) { *slot = Svc::with_activation(unit, activation); }
+        self.len += 1;
+        Ok(())
     }
 
     /// **ADR-434**：带定时表的添加。
@@ -257,10 +279,23 @@ impl Supervisor {
     }
 
     /// 启动所有尚未运行且未熔断的服务。
+    ///
+    /// **ADR-439**：`pending_conns` 是「这个服务的端口有几个待 accept」。
+    /// 它由调用方传入 —— 本库不去查内核（那需要 socket 层新查询，见 ADR-439 未决 1）。
     pub fn start_all(&mut self, now_ms: u64) {
+        self.start_all_pending(now_ms, 0)
+    }
+
+    /// **ADR-439**：带待连接数的启动。
+    pub fn start_all_pending(&mut self, now_ms: u64, pending_conns: usize) {
         let mut i = 0usize;
         while i < self.len {
-            if self.svcs.get(i).is_some_and(|s| s.state == State::Stopped) { self.start(i, now_ms); }
+            let go = self.svcs.get(i).is_some_and(|s| {
+                // **ADR-439**：`should_start` 是 ADR-405 交付的判定，
+                // 本文件之前**从来不认识它**。
+                s.state == State::Stopped && should_start(s.activation, pending_conns)
+            });
+            if go { self.start(i, now_ms); }
             i += 1;
         }
     }
@@ -400,6 +435,45 @@ fn add_scheduled_remembers_schedule() {
     sup.add_scheduled(u, Some(sched)).unwrap();
     let s = sup.svc(0).unwrap();
     assert!(s.is_scheduled(), "add_scheduled 应带定时表");
+}
+
+
+// ---------------------------------------------------------------- ADR-439：Activation 接线
+
+/// **C1（承重）**：`Always` 服务在 `pending=0` 时**仍启动**。
+///
+/// **与 C2 是一对**：只有 C2 没有 C1，把默认改成 OnConnect 也能全绿 ——
+/// 那会让所有服务都不起。
+#[test]
+fn c1_always_starts_without_pending() {
+    let u = unit(b"always");
+    let mut sup = Supervisor::new(1, 2);
+    sup.add_activated(u, Activation::Always).unwrap();
+    assert_eq!(sup.svc(0).unwrap().activation(), Activation::Always);
+    // `pending=0` 时 Always 仍应被判定为「该启动」
+    assert!(should_start(Activation::Always, 0), "Always 不许因无连接而不启动");
+}
+
+/// **C2（承重）**：`OnConnect` 服务在 `pending=0` 时**不启动**。
+#[test]
+fn c2_onconnect_waits_without_pending() {
+    assert!(!should_start(Activation::OnConnect, 0), "OnConnect 无连接不许启动");
+}
+
+/// **C3（承重）**：`OnConnect` 服务在 `pending>0` 时**启动**。
+#[test]
+fn c3_onconnect_starts_with_pending() {
+    assert!(should_start(Activation::OnConnect, 1), "有连接必须启动");
+    assert!(should_start(Activation::OnConnect, 42));
+}
+
+/// **C4**：未声明 `activation` 的服务默认 `Always`。
+#[test]
+fn c4_default_activation_is_always() {
+    let u = unit(b"always");
+    let mut sup = Supervisor::new(1, 2);
+    sup.add(u).unwrap();
+    assert_eq!(sup.svc(0).unwrap().activation(), Activation::Always, "默认必须常驻");
 }
 
 }

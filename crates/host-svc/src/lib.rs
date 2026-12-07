@@ -28,6 +28,8 @@ pub use host_svc_unit::{
     next_fire, parse_schedule, Schedule, SchedErr, MAX_EVERY_SECS,
     // **ADR-411**：资源预算闸（WP-7 §10.2）。监督者要在 `spawn` 之前调它。
     admit, Budget, OverBudget, Usage,
+    // **ADR-439**：套接字激活的判定（ADR-405 已实现，本片接进监督者）。
+    parse_activation, should_start, Activation,
 };
 
 // ---------------------------------------------------------------------------

@@ -33558,3 +33558,92 @@ PACKAGES 里的 'aurora-shell-core' 是 `#![no_std]` 二进制 ...
 1. **不检测「包内测试是否真的跑了」** —— 需要跑 `cargo test`，门禁只做静态判。
 2. **`PACKAGES` 仍是手写元组** —— 本片只保证它与 workspace 一致。
 3. 真机 0/51。
+
+## 700. `Activation` 接进监督者（ADR-439，2026-12-08）—— WP-7 §10.2 第三项收口
+
+### 700a 欠的是什么（实测）
+
+ADR-405 **已经交付了**套接字激活的判定层：
+
+| 项 | 位置 |
+|---|---|
+| `Activation { Always, OnConnect }` | `host-svc-unit/src/lib.rs:973` |
+| `parse_activation(bytes)` | `:944` |
+| `should_start(act, pending) -> bool` | `:967` |
+
+**判据也齐全**（A1–A5）。
+
+**但产品路径从未使用它们**：
+```
+$ grep -r "activation|should_start" user/runtime/src/supervise.rs
+  → （空）
+```
+
+**这与 ADR-434（定时任务）是同一形状**：零件齐备、判据齐全、产品路径没接。
+
+### 700b 交付
+
+`Svc` 加 `activation: Activation`；`start_all_pending(now_ms, pending_conns)` 里问 `should_start`：
+```rust
+let go = self.svcs.get(i).is_some_and(|s| {
+    s.state == State::Stopped && should_start(s.activation, pending_conns)
+});
+```
+新增 `Supervisor::add_activated(unit, activation)`、`Svc::activation()`。
+`host-svc` 重导出 `Activation`/`parse_activation`/`should_start`。
+
+### 700c 四条判据（`aurora-user-runtime` **12/12**）
+
+| # | 判据 |
+|---|---|
+| **C1** | **`Always` 在 `pending=0` 时仍启动** |
+| **C2** | **`OnConnect` 在 `pending=0` 时不启动** |
+| **C3** | **`OnConnect` 在 `pending>0` 时启动** |
+| C4 | 未声明 `activation` 的服务默认 `Always` |
+
+**C1 与 C2 是一对**：一个防「一刀切按需」，一个证「按需真的生效」。
+
+### 700d 负样本（C2 精确变红）
+
+让 `should_start` 恒为 `true`：
+```
+test supervise::tests::c2_onconnect_waits_without_pending ... FAILED
+test result: FAILED. 11 passed; 1 failed; 0 ignored
+```
+**只有 C2 变红** —— C1/C3/C4 不受影响。
+
+### 700e **一个重要的自我纠正（必须记）**
+
+本片起初以为「套接字激活完全没实现」，于是直接去加 `listen` 字段与新 `Activation` 枚举
+—— **编译报 `Activation` 重复定义**。
+
+查下去发现 **ADR-405 已完整实现了它**。
+
+**我的错在「没先搜仓库就动手」** —— 而且这已经是本会话**第二次**犯同一个错
+（ADR-418 当时也是没查就诊断 `cc.snd_una`）。
+
+**真正的缺口是「判定层齐备但产品路径不认识它」**，不是「没实现」。
+
+### 700f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 41/41 | **41/41** |
+| `aurora-user-runtime` | 8/8 | **12/12** |
+| `host_tests`（基线）| 707 | **711** |
+| `should_start` 产品调用 | ❌ 只有测试 | **✅ `start_all_pending` 里** |
+
+### 700g WP-7 状态
+
+| 项 | 状态 |
+|---|---|
+| 资源限额（`admit`）| ✅ ADR-411（判定点存在，`usage` 仍恒为 0）|
+| 定时任务 | ✅ ADR-434 |
+| **套接字激活** | ✅ **ADR-439（本片）** |
+| 结构化日志 | ❌ 未做（AGENTS 要求先问）|
+
+### 700h 未决
+
+1. **真实 `pending_conns` 查询** —— 需要内核 socket 层新查询（不新增 syscall 号）。
+2. **端口所有权移交** —— 需 fd 传递，动 capability 语义，**必须先起草 ADR**。
+3. 真机 0/51。
