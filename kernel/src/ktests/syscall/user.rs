@@ -2879,6 +2879,47 @@ fn t_tcp_conn() -> bool {
     }
 
 
+
+    // ---- ⑬ **ADR-426**：零窗口持续探测（判据 P1–P4）
+    //
+    // `needs_probe()`（window.rs:45）从 ADR-414 起就写好了，但产品路径从未调用。
+    // 本段验「零窗口能发探测段，窗口更新 ACK 能解开死锁」。
+    let mut pp = tcp_conn::ConnState::connect(0x7000_0000);
+    pp.state = tcp_conn::State::Established;
+    pp.rcv_nxt = 0x8001;
+    pp.snd_nxt = pp.iss.wrapping_add(1);
+    { use host_tcp::cc::CongestionOps; pp.cc.set_snd_una(pp.snd_nxt); }
+    // **P3**：窗口非 0 ⇒ 不探测
+    let p3 = pp.persist_probe().is_none() && !pp.win.needs_probe();
+    // 把对端窗口设为 0（通过合法 ACK）
+    let ack0 = tcp::Segment {
+        src_port: 80, dst_port: 40000,
+        seq: pp.rcv_nxt, ack: pp.snd_nxt,
+        flags: tcp::ACK, window: 0, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut pp, &ack0);
+    // **P1**：窗口 0 且无在途 ⇒ needs_probe() 为 true
+    let p1 = pp.win.needs_probe();
+    // **P2（承重）**：persist_probe() 返回探测段，seq = snd_nxt-1、载荷 1
+    let probe = pp.persist_probe();
+    let p2 = match probe {
+        Some(r) => r.seq == pp.snd_nxt.wrapping_sub(1) && r.payload_len == 1,
+        None => false,
+    };
+    // **P4（承重）**：收到窗口更新 ACK ⇒ needs_probe() 变 false
+    let ack_up = tcp::Segment {
+        src_port: 80, dst_port: 40000,
+        seq: pp.rcv_nxt.wrapping_add(1), ack: pp.snd_nxt,
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut pp, &ack_up);
+    let p4 = !pp.win.needs_probe() && pp.persist_probe().is_none();
+    let probe_ok = p1 && p2 && p3 && p4;
+    crate::log_info!("tcp-conn-persist: P1={} P2={} P3={} P4={} wnd={} flight={}",
+        p1, p2, p3, p4, pp.win.snd_wnd, pp.win.in_flight());
+    if !probe_ok {
+        crate::log_fatal!("tcp-conn: 零窗口探测不对 P1={} P2={} P3={} P4={}", p1, p2, p3, p4);
+        ok = false;
+    }
+
     // ---- ⑥ 对端 FIN ⇒ CLOSE_WAIT，rcv_nxt 前进一格
     let before_fin = srv.rcv_nxt;
     let fin = tcp::Segment {

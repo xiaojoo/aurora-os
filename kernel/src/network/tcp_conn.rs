@@ -815,6 +815,32 @@ impl ConnState {
     ///
     /// **为什么两个都要看**：只看 `snd_wnd` 是「只接了一半」——
     /// 那会让拥塞控制形同虚设（丢包后仍然全速发）。
+    /// **ADR-426**：零窗口持续探测（RFC 9293 §3.8.6.1）。
+    ///
+    /// 当对端窗口为 0 且无在途数据时，当前无法发送。
+    /// 若窗口更新 ACK **丢了**，发送方会永远等下去（死锁）。
+    ///
+    /// 唯一出路：发 1 字节探测，强迫对端回一个带当前窗口的 ACK。
+    ///
+    /// `needs_probe()`（`window.rs:45`）从 ADR-414 起就写好了，
+    /// **但产品路径从未调过它** —— 那句「应由持续定时器探测」的注释一直是空话。
+    pub fn persist_probe(&self) -> Option<Reply> {
+        if !self.win.needs_probe() {
+            return None;
+        }
+        // **为什么探 `snd_nxt - 1` 而不是 `snd_nxt`**：
+        // RFC 9293 说探测的是窗口右边界**之前**那一字节。
+        // 若发 `snd_nxt`，对端在窗口为 0 时不会接受，也不会回 ACK —— 死锁依旧。
+        // 重发已确认的那一字节不会重复交付给应用，但会引出对端回 ACK。
+        Some(Reply::plain(
+            self.snd_nxt.wrapping_sub(1),
+            self.rcv_nxt,
+            tcp::ACK,
+            self.rcv_wnd,
+            1,
+        ))
+    }
+
     pub fn usable_to_send(&self) -> u32 {
         use host_tcp::cc::CongestionOps;
         // **ADR-417：在途量用「与 `can_send` 同一口径」的算法。**

@@ -32616,3 +32616,71 @@ ktests: total=158 passed=157 failed=1
 1. **不做窗口缩放**。
 2. **不做 persist 定时器**（零窗口后探测 1 字节）—— `needs_probe` 已有判定，但没接线。
 3. 真机 0/51。
+
+## 688. 零窗口持续探测（ADR-426，2026-12-07）—— `needs_probe` 从空话变成实现
+
+### 688a 欠的是什么（实测）
+
+ADR-425 让对端窗口为 0 时 `usable_to_send()` 返回 0，发送方停发。但带来新问题（RFC 9293 §3.8.6.1）：
+
+| 场景 | 后果 |
+|---|---|
+| 对端窗口从 0 恢复，但**窗口更新 ACK 丢了** | 发送方永远等不到非零窗口 ⇒ **死锁** |
+
+唯一出路是**持续定时器**发 1 字节探测：对端回 ACK 时会带上当前窗口。
+
+`SendWindow::needs_probe()`（`window.rs:45`）已经写好判定：`snd_wnd == 0 && in_flight() == 0`。
+**但它只有测试调用过，产品路径从没用过。** 那句「应由持续定时器探测」的注释从 ADR-414 起就是空话。
+
+### 688b 交付
+
+`ConnState::persist_probe()`：
+```rust
+pub fn persist_probe(&self) -> Option<Reply> {
+    if !self.win.needs_probe() { return None; }
+    Some(Reply::plain(self.snd_nxt.wrapping_sub(1), self.rcv_nxt, tcp::ACK, self.rcv_wnd, 1))
+}
+```
+
+**为什么探测 `snd_nxt - 1` 而不是 `snd_nxt`**：RFC 9293 说探测的是窗口右边界**之前**那一个字节。
+若发 `snd_nxt`，对端在窗口为 0 时不会接受、也不会回 ACK —— 死锁依旧。重发已确认的那一字节不会重复交付，但会引出 ACK。
+
+**本片只给判定与构造**，定时器接线（新增 `Kind::TcpPersist`）是下一片。
+
+### 688c 四条判据（`ktests` **158/158**）
+
+```
+tcp-conn-persist: P1=true P2=true P3=true P4=true wnd=4096 flight=0
+```
+
+| # | 判据 |
+|---|---|
+| P1 | 窗口 0 且无在途 ⇒ `needs_probe()` 为 true |
+| **P2** | **`persist_probe()` 返回探测段，seq = snd_nxt-1、载荷 1** |
+| P3 | 窗口非 0 ⇒ 返回 None |
+| **P4** | **收到窗口更新 ACK 后 `needs_probe()` 变 false** |
+
+**P2 与 P4 是承重判据**：P2 证「探测能发」，P4 证「探测能解开死锁」。
+
+### 688d 负样本（P2 精确变红）
+
+把探测 `seq` 从 `snd_nxt-1` 改成 `snd_nxt`：
+```
+tcp-conn-persist: P1=true P2=false P3=true P4=true wnd=4096 flight=0
+ktests: total=158 passed=157 failed=1
+```
+**只变 P2 而 P4 不变**，说明它们确实独立。
+
+### 688e 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests` | 158/158 | **158/158** |
+| `persist_probe()` | 不存在（`needs_probe` 只有测试调）| **实现 + 判据** |
+
+### 688f 未决
+
+1. **定时器接线**（新增 `Kind::TcpPersist`）— 下一片。
+2. **不做指数退避的探测间隔** — 用固定间隔即可。
+3. 真机 0/51。
