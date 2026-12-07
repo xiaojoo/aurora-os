@@ -183,7 +183,7 @@ where
 // 且它的 `BlockStore` 绑死了 `AhciDisk`。把执行逻辑放进 crate 里，
 // 宿主测试与内核共用同一份代码 —— 这是 ADR-266 对 TCP 用过的同一招。
 
-use crate::data::encode_header;
+use crate::data::{encode_header, encode_header_for_len};
 use crate::btree::{BTree, NodeAllocator};
 use crate::{crc32c, SLOT_BYTES, Store};
 
@@ -352,8 +352,19 @@ where
                     .map(|r| r.generation)
                     .unwrap_or(alloc_record.generation);
                 pinned_generation = data_generation;
-                let slot = encode_header(data_generation, req.data.len() as u32, &first)
-                    .map_err(|_| ExecError::StepMismatch(idx))?;
+                // **ADR-404**：数据头用「总长 + 流式 CRC」编码。
+                //
+                // 第一版调的是 `encode_header(gen, 总长, &first)`，而 `first` 只有 512 字节。
+                // `encode_header` 要求 `payload` 是**完整且按扇区对齐**的，于是
+                // `used(5000) > payload.len()(512)` ⇒ `Padding` ⇒ `StepMismatch(1)`。
+                // **多扇区写入从来没真正工作过**。
+                let payload_crc = crate::crc32c(req.data);
+                let slot = encode_header_for_len(
+                    data_generation,
+                    req.data.len() as u32,
+                    payload_crc,
+                )
+                .map_err(|_| ExecError::StepMismatch(idx))?;
                 store.write_data(data_lba, &slot).map_err(ExecError::Store)?;
                 // 载荷写在头之后的一个扇区起（与内核 aurorafs.rs 的布局一致）
                 if !req.data.is_empty() {

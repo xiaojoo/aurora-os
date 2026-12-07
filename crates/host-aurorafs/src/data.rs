@@ -122,6 +122,43 @@ fn encode_header_version(
     Ok(out)
 }
 
+
+/// **ADR-404**：按「总长 + 已算好的 CRC」编码数据头。
+///
+/// ## 为什么需要这个变体
+///
+/// `encode_header` 的 `payload` 参数要求**完整且按扇区对齐**的载荷：
+/// 它要从里面算 `payload_sectors`（`len / SLOT_BYTES`）和 CRC。
+/// 但 1 MiB 的载荷不可能全放栈上（AGENTS 硬约束），
+/// 而调用方是**逐扇区**写下去的（`write_payload_chunked`）。
+///
+/// 实测后果（ADR-403 那轮）：5000 字节写入 ⇒ `encode_header` 收到
+/// `payload_bytes=5000` 而 `payload.len()=512` ⇒ `used(5000) > len(512)` ⇒ `Padding`
+/// ⇒ `StepMismatch(1)`。**多扇区写入从来没真正工作过**。
+///
+/// 所以：CRC 由调用方流式算好传进来，`payload_sectors` 由总长算出。
+pub fn encode_header_for_len(
+    generation: u64,
+    payload_bytes: u32,
+    payload_crc32c: u32,
+) -> Result<[u8; SLOT_BYTES], DataError> {
+    if payload_bytes == 0 {
+        return Err(DataError::Empty);
+    }
+    let payload_sectors = payload_bytes.div_ceil(SLOT_BYTES as u32);
+    let mut out = [0u8; SLOT_BYTES];
+    out[..8].copy_from_slice(MAGIC);
+    put_u16(&mut out, 8, VERSION);
+    put_u16(&mut out, 10, SLOT_BYTES as u16);
+    put_u64(&mut out, 16, generation);
+    put_u32(&mut out, PAYLOAD_BYTES_OFFSET, payload_bytes);
+    put_u32(&mut out, PAYLOAD_SECTORS_OFFSET, payload_sectors);
+    put_u32(&mut out, PAYLOAD_CRC_OFFSET, payload_crc32c);
+    let checksum = crate::crc32c(&out[..CHECKSUM_OFFSET]);
+    out[CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+    Ok(out)
+}
+
 pub fn decode_header(bytes: &[u8; SLOT_BYTES]) -> Result<DataHeader, DataError> {
     if &bytes[..8] != MAGIC {
         return Err(DataError::Magic);

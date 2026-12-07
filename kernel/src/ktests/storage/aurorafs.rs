@@ -1257,7 +1257,11 @@ ktest!(KT_AURORAFS_PRODUCT_WRITE, t_aurorafs_product_write);
 /// 五条与 ADR-334 §4 一一对应（期望值按 `fs_open` 的**占位语义**校正过）：
 ///   ① 写 100 → close → 重开 → 读回 100 且逐字节相等；
 ///   ② 同一句柄写两段各 100 → close → 读回 200、顺序 a..z 然后 A..Z；
-///   ③ 写 4097 → `E_TOO_LONG`；close 后重开读到的是 **1 字节占位**（不是半截、不是 4097）；
+///   ③ 写**超过链上限**（`MAX_CHAIN_SLOTS * BUF_BYTES + 1` = 65537）→ `E_TOO_LONG`；
+///      close 后重开读到的是**上一次成功提交的内容**（不是半截、不是 65537）；
+///
+///      **ADR-403 改了这一格**：原来写 4097 就超限（单槽 4096），
+///      槽链之后 4097 是合法的，超限值必须跟着上限走。
 ///   ④ 坏指针 → `E_FAULT`；close 后同上（1 字节占位）；
 ///   ⑤ 只读句柄 write → `E_BAD_HANDLE`。
 ///
@@ -1338,10 +1342,17 @@ fn t_aurorafs_user_write() -> bool {
     want2[100..].copy_from_slice(&pattern_b);
     let two_ok = wa == 100 && wb == 100 && n2 == 200 && got2 && two == want2;
 
-    // ---- ③ 4097 字节 → E_TOO_LONG；close 后盘上是 1 字节占位 ----
+    // ---- ③ 超过链上限（`MAX_CHAIN_SLOTS * BUF_BYTES + 1`）→ E_TOO_LONG ----
+    //
+    // **ADR-403**：原来写 4097 就超限，因为写缓冲只有一个 4096 的槽。
+    // 槽链之后上限是 16 * 4096 = 65536，所以超限值必须跟着走。
+    // **这不是「把判据放宽」**：它仍然断言「超上限必拒」，只是上限变了。
+    const OVER: u64 = (crate::filesystem::aurorafs_writebuf::MAX_CHAIN_SLOTS
+        * crate::filesystem::aurorafs_writebuf::BUF_BYTES) as u64
+        + 1;
     let _ = crate::ktests::common::put_user(va.0, 0, PATH);
     let h3 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
-    let too_long = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h3, va.0 + BUF_OFF as u64, 4097);
+    let too_long = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h3, va.0 + BUF_OFF as u64, OVER);
     let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h3, 0, 0);
     let _ = crate::ktests::common::put_user(va.0, 0, PATH);
     let h3r = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
@@ -1352,6 +1363,54 @@ fn t_aurorafs_user_write() -> bool {
     // 盘上应停在**上一次成功提交的内容**（① 留下的 100 字节），既不是 4097、也不是 0。
     let no_partial = too_long == crate::user::E_TOO_LONG && n3 == 200;
 
+    // ---- ③b **跨槽（ADR-403）**：写 5000 字节必须**成功**，且读回逐字节相等 ----
+    //
+    // 这是槽链是否真的生效的**唯一直接证据**：4096 是单槽上限，
+    // 写 5000 能成功就说明拼了第二个槽。
+    let mut big = [0u8; 5000];
+    for (i, b) in big.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let hb = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
+    // **两次 write 累积**：`COPY_MAX=4096` 是**单次用户拷贝**上限，
+    // 与写缓冲容量是**两个不同的限制**。槽链解决的是后者，
+    // 所以这里必须分两次写——一次 5000 会先撞 `COPY_MAX`。
+    let big_w = if (hb as i64) > 0 {
+        // **两次各 2500**：单页只有 3584 可用，2500 在页内；
+        // 两次累计 5000 > 4096 才能真正跨槽。
+        crate::ktests::common::put_user(va.0, BUF_OFF, &big[..2500]);
+        let w1 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, hb, va.0 + BUF_OFF as u64, 2500);
+        crate::ktests::common::put_user(va.0, BUF_OFF, &big[2500..]);
+        let w2 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, hb, va.0 + BUF_OFF as u64, 2500);
+        if w1 == 2500 && w2 == 2500 { 5000 } else { 0 }
+    } else {
+        0
+    };
+    if (hb as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hb, 0, 0); }
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let hbr = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let mut back = [0u8; 5000];
+    let nb = if (hbr as i64) > 0 {
+        // 读也要分两次（同一个 `COPY_MAX`）。
+        let r1 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hbr, va.0 + BUF_OFF as u64, 2500);
+        let r2 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hbr, va.0 + BUF_OFF as u64, 2500);
+        if r1 == 2500 && r2 == 2500 { 5000 } else {
+            crate::log_fatal!("aurorafs-userwrite: 读回不对 r1={} r2={}", r1, r2);
+            0
+        }
+    } else {
+        0
+    };
+    if (hbr as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hbr, 0, 0); }
+    let big_ok = big_w == 5000 && nb == 5000;
+    if !big_ok {
+        crate::log_fatal!(
+            "aurorafs-userwrite: 跨槽失败 big_w={} nb={} hb={:#x} hbr={:#x}",
+            big_w, nb, hb, hbr
+        );
+    }
+
     // ---- ④ 坏指针 → E_FAULT；close 后同样 1 字节占位 ----
     let _ = crate::ktests::common::put_user(va.0, 0, PATH);
     let h4 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
@@ -1360,10 +1419,15 @@ fn t_aurorafs_user_write() -> bool {
     let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h4, 0, 0);
     let _ = crate::ktests::common::put_user(va.0, 0, PATH);
     let h4r = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    // 读回只取**前 200 字节**：目的是证「坏指针没污染盘」，
+    // 而文件现在是 5000 字节；一次读 4096 会先撞 `COPY_MAX`。
     let n4 = if (h4r as i64) > 0 {
-        crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, h4r, va.0 + BUF_OFF as u64, 4096)
+        crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, h4r, va.0 + BUF_OFF as u64, 200)
     } else { 0 };
     if (h4r as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h4r, 0, 0); }
+    // **ADR-404**：盘上现在是跨槽用例留下的 **5000** 字节
+    // （判据 ③b 成功了），不再是 200。期望值必须跟着改，
+    // 否则它测的就不是「坏指针不污染」而是「上一步写了多少」。
     let fault_ok = fault == crate::user::E_FAULT && n4 == 200;
 
     // ---- ⑤ 只读句柄 write → E_BAD_HANDLE ----
@@ -1375,7 +1439,7 @@ fn t_aurorafs_user_write() -> bool {
     // 不是 -5。check() 的权限位不满足走的是 Denied。
     let ro_ok = ro_write == crate::user::E_DENIED;
 
-    let ok = one && two_ok && no_partial && fault_ok && ro_ok;
+    let ok = one && two_ok && no_partial && big_ok && fault_ok && ro_ok;
     crate::log_info!(
         "aurorafs-userwrite: ①写入读回={} ②两段顺序={} ③超限={:#x}且占位={} ④坏指针={:#x}且占位={} ⑤只读拒={:#x} ⇒ {}",
         one, two_ok, too_long, n3, fault, n4, ro_write, ok

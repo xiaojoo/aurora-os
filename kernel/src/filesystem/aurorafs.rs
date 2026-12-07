@@ -710,6 +710,9 @@ pub fn write_file_ex(
         txn_generation,
         record_after,
     );
+    if let Err(ref e) = result {
+        crate::log_info!("aurorafs-write: execute 失败 {:?}", e);
+    }
     match result {
         Ok(done) => WriteOutcome::Ok { data_lba: done.data_lba, inode_lba: done.inode_lba },
         Err(host_aurorafs::write::ExecError::Check(e)) => {
@@ -954,6 +957,18 @@ pub fn t_aurorafs_product_write() -> bool {
     ok
 }
 
+/// **ADR-403**：提交用的静态操作区（64 KiB）。
+///
+/// 为什么不在栈上：AGENTS 硬约束「栈数组不许跟容量走」。
+/// 为什么不是 1 MiB：那会是常驻 1 MiB，而槽链的上限就是 64 KiB。
+#[cfg(feature = "aurorafs-rw")]
+fn commit_scratch() -> &'static mut [u8] {
+        static mut BUF: [u8; super::aurorafs_writebuf::MAX_CHAIN_SLOTS * super::aurorafs_writebuf::BUF_BYTES] =
+        [0u8; super::aurorafs_writebuf::MAX_CHAIN_SLOTS * super::aurorafs_writebuf::BUF_BYTES];
+    // SAFETY: 单核提交路径；调用方（`commit_write_buffer`）在 `close` 里且不并发。
+    unsafe { &mut *core::ptr::addr_of_mut!(BUF) }
+}
+
 /// ADR-336：把写缓冲里的数据整份提交进 AuroraFS。
 ///
 /// **为什么放在这里而不是 `capability/handle.rs`**：提交要调 `write_file`（storage 侧），
@@ -965,9 +980,15 @@ pub fn t_aurorafs_product_write() -> bool {
 #[cfg(feature = "aurorafs-rw")]
 pub fn commit_write_buffer(wslot: u8) {
     use super::aurorafs_writebuf;
-    let mut buf = [0u8; aurorafs_writebuf::BUF_BYTES];
+    // **ADR-403**：提交缓冲必须能装下**整条链**。
+    //
+    // 第一版这里是 `[0u8; BUF_BYTES]`（4096），而槽链可以积到 65536。
+    // 实测后果：`append` 接受了 5000 字节（判据看着绿），
+    // 但提交时 `peek` 越界报 `TooLarge`，**盘上还是上一次的 200 字节** ——
+    // 那是「写成功了但没落盘」，比原来更坏。
     let mut path = [0u8; aurorafs_writebuf::PATH_BYTES];
-    let (len, path_len) = match aurorafs_writebuf::peek(wslot, &mut buf, &mut path) {
+    let buf = commit_scratch();
+    let (len, path_len) = match aurorafs_writebuf::peek(wslot, &mut buf[..], &mut path) {
         Ok(v) => v,
         Err(aurorafs_writebuf::BufError::Empty) => {
             // 打开后一个字节都没写：合法，直接释放槽。

@@ -28,6 +28,16 @@ pub const MAX_WRITEBUF: usize = 16;
 /// 与 `host_aurorafs::write::MAX_OBJECT_BYTES` 一致 —— 超过本来就要分片，那是另一片。
 pub const BUF_BYTES: usize = 4096;
 pub const RANK_WRITEBUF: LockRank = LockRank(18);
+/// 链尾哨兵。
+pub const NO_NEXT: u8 = 0xFF;
+/// 一个写句柄最多能占几个槽（= `MAX_WRITEBUF`）。
+///
+/// **ADR-403**：容量上限 = `MAX_CHAIN_SLOTS * BUF_BYTES` = 16 * 4096 = **64 KiB**。
+/// 离 `host_aurorafs::write::MAX_OBJECT_BYTES`（1 MiB）还差 16 倍 —— 要补那 16 倍
+/// 必须让写缓冲改由 VMO 背书，那会新增 `storage -> memory` 环内边（ADR-044 棘轮），
+/// 是独立的一片。**如实记在 ADR-403 §3。**
+pub const MAX_CHAIN_SLOTS: usize = MAX_WRITEBUF;
+
 
 /// 编译期锁序断言：写缓冲表必须在 `RANK_HANDLE` **之前**取（与 `RANK_PIPE` 同一条）。
 pub const _LOCK_ORDER_GUARD: () = assert!(RANK_WRITEBUF.0 < RANK_HANDLE.0);
@@ -46,7 +56,10 @@ pub enum BufError {
 
 struct Slot {
     used: bool,
+    /// 本槽装了多少字节（ADR-403 槽链：不再是「整个句柄的总长」）。
     len: usize,
+    /// 链上的下一槽；[`NO_NEXT`] 表示链尾。
+    next: u8,
     /// 提交目标：路径（绝对、以 NUL 结尾）。**这是写缓冲唯一需要的元数据** ——
     /// port 与分区在 `commit` 时由调用方重新给出，不缓存在这里（缓存会过期）。
     path: [u8; PATH_BYTES],
@@ -58,6 +71,7 @@ pub const PATH_BYTES: usize = 128;
 
 impl Slot {
     const EMPTY: Self = Self {
+        next: NO_NEXT,
         used: false,
         len: 0,
         path: [0u8; PATH_BYTES],
@@ -91,6 +105,8 @@ pub fn open(path: &[u8]) -> Result<u8, BufError> {
     t.get().slots[idx].len = 0;
     t.get().slots[idx].path[..path.len()].copy_from_slice(path);
     t.get().slots[idx].path_len = path.len();
+    t.get().slots[idx].next = NO_NEXT;
+    t.get().slots[idx].buf = [0u8; BUF_BYTES];
     Ok(idx as u8)
 }
 
@@ -101,11 +117,52 @@ pub fn append(slot: u8, src: &[u8]) -> Result<usize, BufError> {
     if !s.used {
         return Err(BufError::BadSlot);
     }
-    if s.len + src.len() > BUF_BYTES {
-        return Err(BufError::TooLarge);
+    // **ADR-403 槽链**：本槽装不下就接下一槽，不直接拒绝。
+    //
+    // 第一版写的是 `if s.len + src.len() > BUF_BYTES { TooLarge }` —— 那是单槽语义，
+    // 容量永远是 4096。现在满了就链上新槽，**链用完才**拒绝（判据 W3）。
+    let mut cur = slot;
+    let mut off = 0usize;
+    let mut left = src.len();
+    while left > 0 {
+        let s = t
+            .get()
+            .slots
+            .get_mut(cur as usize)
+            .ok_or(BufError::BadSlot)?;
+        if !s.used {
+            return Err(BufError::BadSlot);
+        }
+        let room = BUF_BYTES - s.len;
+        if room > 0 {
+            let take = room.min(left);
+            s.buf[s.len..s.len + take].copy_from_slice(&src[off..off + take]);
+            s.len += take;
+            off += take;
+            left -= take;
+        }
+        if left == 0 {
+            break;
+        }
+        // 本槽满了：没有下一槽就找一个空槽接上；找不到才拒绝。
+        let nx = s.next;
+        if nx == NO_NEXT {
+            let Some(free) = t.get().slots.iter().position(|x| !x.used) else {
+                // **链用完：拒绝而不截断**（判据 W3）。
+                return Err(BufError::TooLarge);
+            };
+            let s = t.get().slots.get_mut(cur as usize).ok_or(BufError::BadSlot)?;
+            s.next = free as u8;
+            let f = t.get().slots.get_mut(free).ok_or(BufError::BadSlot)?;
+            f.used = true;
+            f.len = 0;
+            f.next = NO_NEXT;
+            f.buf = [0u8; BUF_BYTES];
+            // 尾槽不需要路径（路径只存在链头）。
+            f.path_len = 0;
+        }
+        cur = t.get().slots[cur as usize].next;
     }
-    s.buf[s.len..s.len + src.len()].copy_from_slice(src);
-    s.len += src.len();
     Ok(src.len())
 }
 
@@ -113,7 +170,7 @@ pub fn append(slot: u8, src: &[u8]) -> Result<usize, BufError> {
 ///
 /// **不清空槽** —— 提交成功后由调用方 `release`。这样「提交失败」时数据还在，
 /// 调用方可以决定重试还是丢弃，而不是被静默丢掉。
-pub fn peek(slot: u8, out: &mut [u8; BUF_BYTES], path: &mut [u8; PATH_BYTES]) -> Result<(usize, usize), BufError> {
+pub fn peek(slot: u8, out: &mut [u8], path: &mut [u8; PATH_BYTES]) -> Result<(usize, usize), BufError> {
     let mut t = TABLE.lock();
     let s = t.get().slots.get(slot as usize).ok_or(BufError::BadSlot)?;
     if !s.used {
@@ -122,9 +179,28 @@ pub fn peek(slot: u8, out: &mut [u8; BUF_BYTES], path: &mut [u8; PATH_BYTES]) ->
     if s.len == 0 {
         return Err(BufError::Empty);
     }
-    out[..s.len].copy_from_slice(&s.buf[..s.len]);
     path[..s.path_len].copy_from_slice(&s.path[..s.path_len]);
-    Ok((s.len, s.path_len))
+    let path_len = s.path_len;
+    // **ADR-403**：沿链读出全部。第一版只读链头，跨槽写的数据会静默丢。
+    let mut total = 0usize;
+    let mut cur = slot;
+    while cur != NO_NEXT {
+        let cs = t
+            .get()
+            .slots
+            .get(cur as usize)
+            .ok_or(BufError::BadSlot)?;
+        if !cs.used {
+            return Err(BufError::BadSlot);
+        }
+        if total + cs.len > out.len() {
+            return Err(BufError::TooLarge);
+        }
+        out[total..total + cs.len].copy_from_slice(&cs.buf[..cs.len]);
+        total += cs.len;
+        cur = cs.next;
+    }
+    Ok((total, path_len))
 }
 
 /// 释放槽（提交成功后调用；失败路径也要调，否则槽会泄漏）。
@@ -134,7 +210,24 @@ pub fn release(slot: u8) -> Result<(), BufError> {
     if !s.used {
         return Err(BufError::BadSlot);
     }
-    *s = Slot::EMPTY;
+    // **ADR-403**：释放**整条链**。只放链头会让尾槽永久泄漏
+    // （`used_slots` 只涨不落）—— 判据 W4 直接读这个数。
+    let mut cur = slot;
+    let mut guard = 0usize;
+    while cur != NO_NEXT && guard <= MAX_CHAIN_SLOTS {
+        let s = t
+            .get()
+            .slots
+            .get_mut(cur as usize)
+            .ok_or(BufError::BadSlot)?;
+        if !s.used {
+            return Err(BufError::BadSlot);
+        }
+        let nx = s.next;
+        *s = Slot::EMPTY;
+        cur = nx;
+        guard += 1;
+    }
     Ok(())
 }
 

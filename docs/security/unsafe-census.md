@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 832 处。U1 148 · U2 198 · U3 13 · U4 239 · U5 188 · U6 46
+总计 833 处。U1 148 · U2 199 · U3 13 · U4 239 · U5 188 · U6 46
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
@@ -32,6 +32,12 @@ ADR-179：句柄槽数组从 `.bss` 改为运行时分配。四处的指针来�
 分出的 MOD_BOOT 连续帧（永不归还）、长度 `MAX_HANDLES`、生命周期整个内核，
 访问都在 `RANK_HANDLE(35)` 锁内。
 
+
+### filesystem/aurorafs
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U2 | 969 | `unsafe { &mut *core::ptr::addr_of_mut!(BUF) }` （ADR-403 提交静态区）|
 
 ### filesystem/block_io
 

@@ -906,6 +906,9 @@ source_modules = [
 public_api = [
   "filesystem::block_io", "filesystem::block_notify", "filesystem::fat32", "filesystem::fs_open", "filesystem::gpt",
   "filesystem::initramfs",
+  # **ADR-403**：写缓冲槽链的容量上限（被 `filesystem/aurorafs` 的提交操作区引用）。
+  "aurorafs_writebuf::MAX_CHAIN_SLOTS", "aurorafs_writebuf::BUF_BYTES",
+  "aurorafs_writebuf::NO_NEXT",
   "filesystem::vfs", "filesystem::vfs_ro", "gpt::Entry", "gpt::GptError", "gpt::Header",
   "gpt::Table", "gpt::crc32", "gpt::find_by_type", "gpt::find_esp", "gpt::parse_header",
   "gpt::protective_mbr", "gpt::scan", "gpt::ESP_TYPE_GUID", "gpt::MAX_ARRAY_BYTES",

@@ -261,14 +261,17 @@ U2 = 10
 # 2026-12-01 ADR-308：+ktests/boot/acpi U6 1（t_acpi_fadt_offsets 按字面常量 109/112
 # 对真表再读一遍：一次有界的 volatile 现场读取，读回的值只进判据、不解引用）。
 # 对账：782+1=783、U6 43+1=44。
-total = 832
+total = 833
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
 # 2026-12-01 ADR-310：+ktests/boot/acpi U6 1（t_acpi_mcfg_segments 对真 MCFG 按字面常量 54/55 再读一遍）。
 # 对账：783+1=784、U6 44+1=45。
 U1 = 148
-U2 = 198
+# 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
+# 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
+# 对账：832+1=833、U2 198+1=199。
+U2 = 199
 U3 = 13
 U4 = 239
 U5 = 188
@@ -328,6 +331,17 @@ U4 = 17
 [modules."driver/virtio"]
 U4 = 8
 
+[modules."filesystem/aurorafs"]
+# **ADR-403**：提交用的静态操作区 `commit_scratch()`。
+#
+# 指针来源：`core::ptr::addr_of_mut!` 取的是本文件 `static mut BUF` 的地址，不来自外部。
+# 地址范围：`MAX_CHAIN_SLOTS * BUF_BYTES` = 65536 字节，编译期常量，不越界。
+# 对齐：`[u8; N]` 只需 1 字节对齐，无对齐要求。
+# 生命周期：`'static`；只在 `commit_write_buffer` 里使用，用完即弃（不缓存指针）。
+# 并发规则：写提交在 `close` 路径上，单核串行；没有第二个写者同时进这个函数。
+# 上下文约束：进程上下文（`close` syscall），不在中断里。
+# 由谁保证不变量：调用方 `commit_write_buffer` 是唯一入口；`release` 之后不持有指针。
+U2 = 1
 [modules."filesystem/block_io"]
 U4 = 14
 
