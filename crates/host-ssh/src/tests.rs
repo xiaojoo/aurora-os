@@ -860,3 +860,91 @@ fn a4_no_user_enumeration() {
         "A4：已知/未知用户的失败必须不可区分（防用户名枚举）"
     );
 }
+
+// ---------------------------------------------------------------- ADR-435：服务端会话状态机
+
+use crate::server::{Phase, Server, ServerError};
+
+/// 造一个真实的 `Verified`（走 `authenticate`，不绕过类型闸）。
+fn mk_verified() -> Verified<'static> {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+    let vk = sk.verifying_key();
+    let mut blob = [0u8; 64];
+    let n = mk_ed25519_blob(&vk, &mut blob);
+    let sid: &'static [u8] = b"srv-1";
+    let user: &'static [u8] = b"admin";
+    let service: &'static [u8] = b"ssh-connection";
+    let mut data = [0u8; 512];
+    let dn = crate::auth::build_signed_data(&mut data, sid, user, service, &blob[..n]).expect("data");
+    use ed25519_dalek::Signer;
+    let sig = sk.sign(&data[..dn]);
+    authenticate(&blob[..n], sid, user, service, &sig.to_bytes()).expect("verified")
+}
+
+/// **V1**：初始 `WaitVersion`，喂版本串后到 `WaitKexInit`。
+#[test]
+fn v1_version_advances_phase() {
+    let mut s = Server::new();
+    assert_eq!(s.phase(), Phase::WaitVersion);
+    assert!(s.feed_version(b"SSH-2.0-OpenSSH_9.0").is_ok());
+    assert_eq!(s.phase(), Phase::WaitKexInit);
+    // 非 SSH 版本串被拒，阶段不动
+    let mut t = Server::new();
+    assert_eq!(t.feed_version(b"HTTP/1.1 200"), Err(ServerError::BadPhase));
+    assert_eq!(t.phase(), Phase::WaitVersion);
+}
+
+/// **V2（承重）**：未认证时 `session()` 恒为 `None`。
+#[test]
+fn v2_no_session_before_auth() {
+    let mut s = Server::new();
+    assert!(s.session().is_none());
+    let _ = s.feed_version(b"SSH-2.0-x");
+    assert!(s.session().is_none(), "过版本不该产出会话");
+    assert!(!s.is_authenticated());
+}
+
+/// **V3（承重）**：走完全流程后 `Authenticated` 且 `session()` 为 `Some`。
+#[test]
+fn v3_full_flow_reaches_authenticated() {
+    let mut s = Server::new();
+    assert!(s.feed_version(b"SSH-2.0-x").is_ok());
+    // 造一个可解析的 KEXINIT：用本 crate 的 `encode`，每个 name-list 至少一项
+    let mut buf = [0u8; 1024];
+    let cookie = [0u8; 16];
+    let one: &[&[u8]] = &[b"a"];
+    let lists: [&[&[u8]]; crate::kexinit::NAME_LISTS] = [one; crate::kexinit::NAME_LISTS];
+    let n = crate::kexinit::encode(&mut buf, &cookie, lists, false).expect("encode");
+    assert!(s.feed_kexinit(&buf[..n]).is_ok());
+    assert!(s.feed_kex_dh([3u8; 32]).is_ok());
+    assert!(s.feed_newkeys().is_ok());
+    assert_eq!(s.phase(), Phase::WaitAuth);
+    let v = mk_verified();
+    assert!(s.complete_auth(v).is_ok());
+    assert_eq!(s.phase(), Phase::Authenticated);
+    assert!(s.session().is_some(), "认证后必须有会话");
+    assert_eq!(s.session().expect("s").user(), b"admin");
+}
+
+/// **V4（承重）**：未认证直接请求通道 ⇒ 拒绝。
+#[test]
+fn v4_channel_requires_auth() {
+    let s = Server::new();
+    assert_eq!(s.request_channel(), Err(ServerError::BadPhase));
+    let mut t = Server::new();
+    let _ = t.feed_version(b"SSH-2.0-x");
+    assert_eq!(t.request_channel(), Err(ServerError::BadPhase), "未认证不许开通道");
+}
+
+/// **V5**：乱序（未 KEX 就发认证）⇒ 拒绝。
+#[test]
+fn v5_out_of_order_rejected() {
+    let mut s = Server::new();
+    // 还没过版本就发 KEXINIT
+    assert_eq!(s.feed_kexinit(&[0u8; 16]), Err(ServerError::BadPhase));
+    // 还没到 WaitAuth 就认证
+    let _ = s.feed_version(b"SSH-2.0-x");
+    let v = mk_verified();
+    assert_eq!(s.complete_auth(v), Err(ServerError::BadPhase), "跳过 KEX 不许认证");
+    assert!(s.session().is_none());
+}

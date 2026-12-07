@@ -22,8 +22,13 @@ BASELINE_DOC = ROOT / "docs" / "BASELINE.md"
 # 它是 `user/shell-core` 的包名（16 条历史/ESC 判据 + 9 条别名判据），
 # 一直在 `cargo test -p aurora-shell-core` 里跑，但**从没进过基线统计** ——
 # 那是「门禁看起来在管，实际漏了一个包」的形状。补上。
+# **ADR-435 补记**：`host-ssh` 原来**不在**这个列表里。
+#
+# 它是 `crates/host-ssh` 的包名（SSH 协议层，ADR-381 起），
+# 一直在 `cargo test -p host-ssh` 里跑，但**从没进过基线统计** ——
+# 那是与 ADR-390（`aurora-shell-core`）**同一形状**的漏。补上。
 PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs", "host-pvclock",
-            "host-svc-unit", "aui-core", "aui-render", "aui-host", "aurora-shell-core")
+            "host-svc-unit", "aui-core", "aui-render", "aui-host", "aurora-shell-core", "host-ssh")
 FUZZ_SECONDS = 600
 FUZZ_MAX_LEN = 4096
 

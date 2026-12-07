@@ -17,6 +17,7 @@ pub mod cipher;
 pub mod kdf;
 pub mod kexinit;
 pub mod kex;
+pub mod server;
 #[cfg(test)]
 mod tests;
 pub mod wire;

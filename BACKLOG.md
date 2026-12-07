@@ -33334,3 +33334,79 @@ test result: FAILED. 7 passed; 1 failed; 0 ignored
 3. **套接字激活** —— 依赖 WP-4。
 4. **结构化日志** —— AGENTS 把日志契约列为「改它要先问」。
 5. 真机 0/51。
+
+## 697. SSH 服务端会话状态机（ADR-435，2026-12-08）—— WP-4 §7.3 组装层
+
+### 697a 欠的是什么（实测）
+
+`crates/host-ssh` 已有 9 个模块，**协议零件齐备**（kexinit/kex/kdf/cipher/auth/channel/wire），
+**但没有「服务端会话」这一层** —— 没有把上面这些按顺序串起来的状态机。
+
+`lib.rs` 自己写着边界：
+> **只做协议逻辑**：报文编解码、密钥交换的状态机、认证的状态机。
+> 不做 socket、不做线程、不做文件系统 —— 那些是调用方的事。
+
+**「调用方」不存在。** 本片补上它（**仍然不做 socket**）。
+
+### 697b 交付
+
+新增 `crates/host-ssh/src/server.rs`：`Phase` 七态 + `Server<'a>` 状态机。
+
+```rust
+pub enum Phase { WaitVersion, WaitKexInit, WaitKexDh, WaitNewKeys, WaitAuth, Authenticated, Closed }
+```
+
+**`complete_auth` 只接受 `Verified`** —— 那个类型外部无法凭空构造（ADR-412），
+所以状态机不可能被绕过认证直接进入 `Authenticated`。
+
+### 697c 五条判据（`host-ssh` **46/46**）
+
+| # | 判据 |
+|---|---|
+| V1 | 初始 `WaitVersion`，喂版本串后到 `WaitKexInit`；非 SSH 版本串被拒 |
+| **V2** | **未认证时 `session()` 恒为 `None`** |
+| **V3** | **走完全流程后 `Authenticated` 且 `session()` 为 `Some`** |
+| **V4** | **未认证直接请求通道 ⇒ `BadPhase`** |
+| V5 | 乱序（未 KEX 就认证）⇒ `BadPhase`，且 `session()` 仍为 `None` |
+
+### 697d 负样本（V4 精确变红）
+
+去掉 `request_channel` 的认证检查：
+```
+test tests::v4_channel_requires_auth ... FAILED
+test result: FAILED. 45 passed; 1 failed; 0 ignored
+```
+**只有 V4 变红** —— V1/V2/V3/V5 验的是阶段推进，与通道检查无关。
+
+### 697e **一个顺手抓到的基线漏统（必须记）**
+
+本片新增 5 条测试后，`check-doc-numbers` 报：
+```
+docs/BASELINE.md 的 host_tests=658，实际=653
+```
+
+**改完数字仍报差** —— 查下去发现 `tools/gen_baseline_snapshot.py` 的 `PACKAGES` 元组
+**根本没有 `host-ssh`**。
+
+**这与 ADR-390 记的 `aurora-shell-core` 是同一形状**：
+> 它一直在 `cargo test -p aurora-shell-core` 里跑，但**从没进过基线统计** ——
+> 那是「门禁看起来在管，实际漏了一个包」的形状。
+
+`host-ssh` 自 ADR-381 就存在，41 条测试**一直没计入基线**。本片补上：
+`PACKAGES` 加 `host-ssh`，`host_tests` 从 653 → **699**（653 + 46）。
+
+### 697f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `host-ssh` | 41/41 | **46/46** |
+| `host_tests`（基线）| 653 | **699**（补上 host-ssh 的 46 条）|
+| SSH 服务端会话状态机 | ❌ 不存在 | **✅ `server.rs` + 5 条判据** |
+
+### 697g 未决
+
+1. **不做 socket / 线程** —— 仍由调用方驱动。
+2. **不做 rekey** —— 一次会话只做一次 KEX。
+3. **不做多通道** —— 只单通道。
+4. 真机 0/51。
