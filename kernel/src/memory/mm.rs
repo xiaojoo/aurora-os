@@ -1462,6 +1462,32 @@ fn set_leaf_in(
 /// 单独写一遍遍历而不是复用 `walk_leaf`：`walk_leaf` 现在遇到大页会**拒绝下钻**，
 /// 而这里正是要把"遇到大页"这件事本身报出来。两级 huge 只认 level 1（2 MiB），
 /// 本内核不在 level 2/3 铺大页，真出现说明表被写坏了，不该在这里猜。
+/// **ADR-447**：判据用的 `huge_block_of` 包装。
+pub fn huge_block_of_pub(va: u64) -> Option<u64> { huge_block_of(va) }
+/// **ADR-447：在指定根表里判是否落在 2 MiB 大页内。**
+///
+/// 现有 `huge_block_of` 只查**内核 PML4**（`:1472`）；
+/// 而 `aspace_map_huge` 映射到的是 `space` 自己的 AS ——
+/// **不是同一棵树**。判据要查自己的那棵。
+pub fn huge_block_of_in(root: u64, va: u64) -> Option<u64> {
+    let st = s();
+    let hhdm = st.hhdm;
+    // SAFETY: root is a valid PML4 per caller, va is canonical, read-only walk
+    unsafe {
+        let mut table = (root + hhdm) as *const Page;
+        for level in (1u8..=3u8).rev() {
+            let entry = (*table).0[idx(va, level)];
+            if entry & P_PRESENT == 0 {
+                return None;
+            }
+            if entry & P_HUGE != 0 {
+                return if level == 1 { Some(va & !(LARGE_PAGE - 1)) } else { None };
+            }
+            table = ((entry & ADDR_MASK) + hhdm) as *const Page;
+        }
+        None
+    }
+}
 fn huge_block_of(va: u64) -> Option<u64> {
     let st = s();
     let hhdm = st.hhdm;
@@ -2669,6 +2695,140 @@ pub fn aspace_map_slot(
     map_shared(e.pml4, Some(slot), frames, va, flags, owner)
 }
 
+/// **ADR-447：大页映射的独立所有权句柄。**
+///
+/// ## 为什么不用 `AspaceMapping`
+///
+/// ADR-444 撞在 `MAX_AS_MAP_PAGES = 16`，而一个 2 MiB 大页是 **512** 帧。
+/// 把它扩到 512 会让每个 `AspaceMapping` 从 128 字节涨到 4 KiB+，栈上不可接受。
+///
+/// ## 关键洞察：连续帧不需要逐个记
+///
+/// `phys_alloc_above`（`:3637`）把基帧号强制按 `n` 对齐：
+/// 对 `order=9`（n=512），返回的 512 帧**必然 2 MiB 对齐且连续**。
+/// 所以只需记「基帧号 + 大页个数」，**不需要 512 个帧号**。
+pub struct HugeMapping {
+    as_slot: Option<u16>,
+    root: u64,
+    va: VirtAddr,
+    /// 基帧号（必然 512 对齐）。
+    base_frame: u64,
+    /// 2 MiB 大页个数。
+    huge_pages: usize,
+    owner: ModuleId,
+}
+
+impl HugeMapping {
+    /// 映射的虚地址。
+    pub const fn virt(&self) -> VirtAddr { self.va }
+    /// 2 MiB 大页个数。
+    pub const fn huge_pages(&self) -> usize { self.huge_pages }
+}
+
+impl Drop for HugeMapping {
+    fn drop(&mut self) {
+        {
+            let _g = vmm();
+            let live = match self.as_slot {
+                None => true,
+                Some(slot) => {
+                    let e = &aspaces().items[usize::from(slot)];
+                    e.used && e.pml4 == self.root
+                }
+            };
+            if live {
+                const HUGE: u64 = 2 * 1024 * 1024;
+                for k in 0..self.huge_pages {
+                    let a = self.va.0 + (k as u64) * HUGE;
+                    // SAFETY: root validated, va canonical, VMM held
+                    if let Some(leaf) = unsafe { walk_leaf_in(self.root, None, a, false, false, false) } {
+                        // SAFETY: valid entry pointer
+                        unsafe { *leaf = 0 };
+                        tlb_invalidate(a);
+                    }
+                }
+            }
+        }
+        for k in 0..self.huge_pages {
+            let f = self.base_frame + (k as u64) * 512;
+            if let Err(e) = frame_put(f) {
+                free_violation(e, PhysAddr(f * PAGE as u64), self.owner);
+            }
+        }
+    }
+}
+
+/// **ADR-447：建立 2 MiB 大页映射（不碰 `map_shared`）。**
+///
+/// `base_frame` 必须 512 对齐（`phys_alloc(9)` 保证），`va` 必须 2 MiB 对齐且在低半区。
+pub fn aspace_map_huge(
+    space: &AspaceHandle,
+    base_frame: u64,
+    va: VirtAddr,
+    huge_pages: usize,
+    flags: PageFlags,
+    owner: ModuleId,
+) -> Result<HugeMapping, MmError> {
+    const HUGE: u64 = 2 * 1024 * 1024;
+    if !is_ready() {
+        return Err(MmError::NotInit);
+    }
+    if huge_pages == 0 || base_frame % 512 != 0 {
+        return Err(MmError::InvalidAddress);
+    }
+    if VirtAddr::new(va.0).is_none() || (va.0 % HUGE) != 0 {
+        return Err(MmError::InvalidAddress);
+    }
+    if idx(va.0, 3) >= 256 {
+        return Err(MmError::KernelHalfFrozen);
+    }
+    let _g = vmm();
+    let e = aspaces().items.get(usize::from(space.slot)).ok_or(MmError::NoSuchAspace)?;
+    if !e.used {
+        return Err(MmError::NoSuchAspace);
+    }
+    let root = e.pml4;
+    for k in 0..huge_pages {
+        let a = va.0 + (k as u64) * HUGE;
+        // SAFETY: root validated, va canonical and 2MiB aligned, VMM held
+        if let Some(leaf) = unsafe { walk_leaf_in(root, None, a, false, false, false) } {
+            // SAFETY: valid entry pointer
+            if unsafe { *leaf } & P_PRESENT != 0 {
+                return Err(MmError::AlreadyMapped);
+            }
+        }
+    }
+    let mut done = 0usize;
+    for k in 0..huge_pages {
+        let a = va.0 + (k as u64) * HUGE;
+        let f = base_frame + (k as u64) * 512;
+        let shared = frame_get(f);
+        core::mem::forget(shared);
+        if let Err(err) = set_leaf_in(root, Some(space.slot), a, f * PAGE as u64 | flags.bits() | P_HUGE, true, flags.user) {
+            for j in 0..done {
+                let b = va.0 + (j as u64) * HUGE;
+                // SAFETY: same as above
+                if let Some(leaf) = unsafe { walk_leaf_in(root, None, b, false, false, false) } {
+                    // SAFETY: valid entry pointer
+                    unsafe { *leaf = 0 };
+                    tlb_invalidate(b);
+                }
+            }
+            for j in 0..=done {
+                let g = base_frame + (j as u64) * 512;
+                if let Err(e2) = frame_put(g) {
+                    free_violation(e2, PhysAddr(g * PAGE as u64), owner);
+                }
+            }
+            return Err(err);
+        }
+        tlb_invalidate(a);
+        done += 1;
+    }
+    MAP_CALLS.fetch_add(1, Ordering::Relaxed);
+    MAPPED_PAGES.fetch_add(huge_pages * 512, Ordering::Relaxed);
+    Ok(HugeMapping { as_slot: Some(space.slot), root, va, base_frame, huge_pages, owner })
+}
 /// 两个入口共用的铺设体。调用方已持 VMM 并核对过根。
 fn map_shared(
     root: u64,

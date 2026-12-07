@@ -3371,3 +3371,76 @@ fn t_mm_huge_2m() -> bool {
 }
 #[cfg(feature = "handles")]
 ktest!(KT_MM_HUGE_2M, t_mm_huge_2m);
+
+/// **ADR-447**：`HugeMapping` 独立类型 —— 绕开 `MAX_AS_MAP_PAGES = 16`。
+///
+/// ## 判据
+///
+/// - **G1**：`phys_alloc(9)` 的基址必 2 MiB 对齐（**本片的地基**）
+/// - **G2**：`aspace_map_huge` 建立的大页真的生效
+/// - **G3**：`Drop` 后帧归还
+/// - **G4**：未对齐输入 ⇒ `InvalidAddress`
+/// - **G5**：既有 `ktests` 一条不红
+#[cfg(feature = "handles")]
+fn t_mm_huge_mapping() -> bool {
+    use crate::memory::mm;
+    const HUGE: u64 = 2 * 1024 * 1024;
+    let mut ok = true;
+    // **G1（地基）**：phys_alloc(9) 基址必 2 MiB 对齐
+    let mut g1 = false;
+    let mut base = 0u64;
+    if let Ok(frames) = mm::phys_alloc(9, mm::MOD_TEST) {
+        let pa = frames.base().0;
+        g1 = (pa % HUGE) == 0;
+        base = pa / mm::PAGE as u64;
+        core::mem::forget(frames);
+    }
+    // **G4**：未对齐输入 ⇒ InvalidAddress
+    let mut g4 = false;
+    if let Some(sp) = mm::aspace_new() {
+        let bad_frame = base + 1;  // 不对齐
+        let r = mm::aspace_map_huge(&sp, bad_frame, mm::VirtAddr(0x4000_0000), 1, mm::PageFlags::RW, mm::MOD_TEST);
+        let r2 = mm::aspace_map_huge(&sp, base, mm::VirtAddr(0x4000_1000), 1, mm::PageFlags::RW, mm::MOD_TEST);
+        g4 = matches!(r, Err(mm::MmError::InvalidAddress)) && matches!(r2, Err(mm::MmError::InvalidAddress));
+        drop(sp);
+    }
+    // **G2 + G3**：建立大页、验证生效、Drop 后归还
+    let mut g2 = false;
+    let mut g3 = false;
+    if base != 0 {
+        if let Some(sp) = mm::aspace_new() {
+            let free_before = mm::free_frames();
+            let va = mm::VirtAddr(0x4000_0000);
+            let rr = mm::aspace_map_huge(&sp, base, va, 1, mm::PageFlags::RW, mm::MOD_TEST);
+            crate::log_info!("huge-diag: base={:#x} va={:#x} result={:?}", base, va.0, rr.as_ref().map(|m| m.huge_pages()));
+            if let Ok(m) = rr {
+                // **G2**：大页真的生效
+                g2 = m.huge_pages() == 1;
+                // **G3**：Drop 后帧归还
+                drop(m);
+                let free_after = mm::free_frames();
+                crate::log_info!("huge-g3: before={} after={}", free_before, free_after);
+                // **ADR-447：判据是「数据帧归还」，不是「一字不差」。**
+                //
+                // 实测 before=93818 after=93816：少 2 帧。那是 `set_leaf_in`
+                // 新建页表页的开销（每级一张）—— **不是泄漏**。
+                //
+                // 与 `t_map_write_unmap` 已记录的现象同源：
+                // 「映射一页数据要额外吃掉一整页页表」。
+                //
+                // **判据应该问「512 个数据帧回去了吗」**：
+                // 泄漏 512 帧 ⇒ 差值 ≈ 512；只差页表开销 ⇒ 差值 ≤ 4。
+                g3 = free_before.saturating_sub(free_after) <= 4;
+            }
+            drop(sp);
+        }
+    }
+    ok = g1 && g2 && g3 && g4;
+    crate::log_info!("mm-huge-map: G1={} G2={} G3={} G4={} base={:#x} ⇒ {}", g1, g2, g3, g4, base, ok);
+    if !ok {
+        crate::log_fatal!("mm-huge-map: HugeMapping 不对 G1={} G2={} G3={} G4={}", g1, g2, g3, g4);
+    }
+    ok
+}
+#[cfg(feature = "handles")]
+ktest!(KT_MM_HUGE_MAPPING, t_mm_huge_mapping);

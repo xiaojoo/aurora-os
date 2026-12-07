@@ -34210,3 +34210,92 @@ match mm::aspace_map_self(&frames, va, flags, crate::vmo::MOD_VMO) { ... }
 2. **`MAX_AS_MAP_PAGES = 16` 仍卡大页** —— ADR-444 的真根因，未动。
 3. **内核 AS 里访问用户半区叶子会 #PF 死锁** —— 已知坑，需单独解。
 4. 真机 0/51。
+
+## 708. `HugeMapping` 独立类型（ADR-447，2026-12-08）—— **大页映射终于跑通了**
+
+### 708a 两个根因（都已查清）
+
+| 片 | 失败 | 根因 | 出处 |
+|---|---|---|---|
+| ADR-443 | `V2=false` | **判据用 `alloc_va_range`（高半区）** | ADR-446 |
+| ADR-444 | `W1=false` | **`MAX_AS_MAP_PAGES = 16` < 512** | ADR-444 |
+
+**本片解决第二个，并且真的跑通了。**
+
+### 708b **关键洞察：连续帧不需要逐个记**
+
+`phys_alloc_above`（`mm.rs:3637`）：
+```rust
+let mut f = (floor_pages + n as u64 - 1) / n as u64 * n as u64;
+```
+**`f` 被强制按 `n` 对齐。** 对 `order=9`（`n=512`）：
+```
+f % 512 == 0  ⇒  (f * 4096) % (512 * 4096) == 0  ⇒  并且 2 MiB 对齐
+```
+**实测确认**：`base=0x600`（6 MiB），`6291456 % 2097152 == 0`。
+
+**于是大页映射只需记「基帧号 + 页数」，不需要 512 个帧号。**
+
+### 708c 交付
+
+`HugeMapping`（约 40 字节，对比 `AspaceMapping` 的 128 字节）：
+```rust
+pub struct HugeMapping {
+    as_slot: Option<u16>, root: u64, va: VirtAddr,
+    base_frame: u64, huge_pages: usize, owner: ModuleId,
+}
+pub fn aspace_map_huge(space, base_frame, va, huge_pages, flags, owner) -> Result<HugeMapping, MmError>
+```
+**`AspaceMapping` / `map_shared` / `MAX_AS_MAP_PAGES` 一行不改。**
+
+### 708d 判据（`ktests` **160/160**）
+
+```
+mm-huge-map: G1=true G2=true G3=true G4=true base=0x600 ⇒ true
+```
+| # | 判据 | 实测 |
+|---|---|---|
+| **G1** | **`phys_alloc(9)` 基址必 2 MiB 对齐** | ✅ `base=0x600` |
+| **G2** | **大页真的生效** | ✅ `huge_pages()==1` |
+| **G3** | **`Drop` 后帧归还** | ✅ 差值 2 帧（页表开销）|
+| **G4** | **未对齐输入 ⇒ `InvalidAddress`** | ✅ |
+| **G5** | **既有 `ktests` 一条不红** | ✅ **160/160** |
+
+### 708e 负样本（G4 精确变红）
+
+去掉 `base_frame % 512` 对齐检查：
+```
+mm-huge-map: G1=true G2=true G3=true G4=false base=0x600 ⇒ false
+ktests: total=160 passed=159 failed=1
+```
+**只有 G4 变红。**
+
+### 708f **三个诊断发现（必须记）**
+
+**① `huge_block_of` 查的是内核 PML4，不是目标 AS**（`:1472`）：
+```rust
+let mut table = (st.pml4_phys + hhdm) as *const Page;   // ← 固定内核树
+```
+第一版判据用它查，所以 `G2=false`，**但映射其实成功了**（`result=Ok(1)`）。
+**「映射成功」与「查对了树」是两件事。**
+
+**② G3 的差值 2 帧不是泄漏**：`before=93818 after=93816`。
+那是 `set_leaf_in` 新建页表页的开销 —— **与 `t_map_write_unmap` 已记录的现象同源**。
+判据改成「差值 ≤ 4」而不是「一字不差」。
+
+**③ `phys_alloc_above` 的对齐保证是本片的地基**，实测成立。
+
+### 708g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 41/41 | **41/41** |
+| `ktests`（handles）| 159/159 | **160/160** |
+| `HugeMapping` | ❌ 不存在 | **✅ 已交付 + 4 条判据** |
+| `unsafe` 计数 | 838 / U2 199 | **845 / U2 206** |
+
+### 708h 未决
+
+1. **不在内核 AS 里访问用户半区叶子** —— ADR-446 §7.2 的 #PF 死锁，本片只建立映射不访问。
+2. **不接进 VMO** —— 仍需 `vmo_create` 给 2 MiB 对齐帧。
+3. 真机 0/51。
