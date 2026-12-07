@@ -10354,6 +10354,8 @@ def do_check(elf: Path | None) -> int:
         "check-probe-exit": lambda: check_ktest_probe_exit(),
         # **ADR-410**：纯函数层与内核实现口径对账。
         "check-tcp-wiring": lambda: check_tcp_wiring(),
+        # **ADR-411**：服务预算字段必须有实际强制点。
+        "check-service-budget": lambda: check_service_budget(),
     }
     rc = 0
     for name, fn in gates.items():
@@ -10583,6 +10585,56 @@ def check_tcp_wiring() -> list[str]:
     if "self.rto.on_timeout()" not in ctext:
         bad.append(
             "check-tcp-wiring: tcp_conn.rs 的退避没调 `Rto::on_timeout`（ADR-410 W3 判据 2）"
+        )
+    return bad
+
+
+
+def check_service_budget() -> list[str]:
+    """**ADR-411**：服务单元声明的资源预算必须有**实际强制点**（§11.2）。
+
+    ## 为什么要这一格
+
+    §10.2 原文：
+
+    > 资源限额：服务单元的 [budget] mem_mib/cpu_pct 字段目前**只是声明**，
+    > 未与调度器/内存分配器实际挂钩强制执行。
+
+    字段有了、判定函数有了，**但没有人调它** —— 那就是「声明」而不是「限额」。
+    这一格就是拦这个的。
+
+    ## 两条判据
+
+    1. `supervise.rs` 必须**引用** `admit`；
+    2. `admit` 必须出现在 `spawn(` **之前**。
+
+    **判据 2 是这道门禁的价值**：只有判据 1 的话，把 `admit` 写在 `spawn` 之后也能过 ——
+    而那样服务已经起来了，限额形同虚设。
+    """
+    bad: list[str] = []
+    sup = ROOT / "user" / "runtime" / "src" / "supervise.rs"
+    if not sup.exists():
+        return [f"check-service-budget: 找不到 {sup}"]
+    text = sup.read_text(encoding="utf-8", errors="replace")
+
+    # 判据 1：必须引用 admit
+    if "admit(" not in text:
+        bad.append(
+            "check-service-budget: supervise.rs 没有调 `admit(` —— 预算字段只是声明，没有强制点（ADR-411 G1）"
+        )
+        return bad
+
+    # 判据 2：admit 必须在 spawn( 之前
+    i_admit = text.find("admit(")
+    i_spawn = text.find("spawn(loaded")
+    if i_spawn < 0:
+        i_spawn = text.find("spawn(")
+    if i_spawn < 0:
+        bad.append("check-service-budget: supervise.rs 里找不到 `spawn(`（门禁自己过期）")
+        return bad
+    if i_admit > i_spawn:
+        bad.append(
+            "check-service-budget: `admit` 在 `spawn(` 之**后** —— 服务已经起来了，限额形同虚设（ADR-411 G2）"
         )
     return bad
 

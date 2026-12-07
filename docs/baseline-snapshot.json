@@ -1,7 +1,7 @@
 {
   "checks": {
-    "count": 38,
-    "names_sha256": "ef2aae27b7f3119b4d451cbf31e817a29d8799debab186b5a482c1a78bf78846"
+    "count": 39,
+    "names_sha256": "d4974539b7dc99b80dc3e9dd98184c745d3894ae96c5e8535e9d26b2e9682471"
   },
   "doc_scope": [
     "docs/BASELINE.md"
@@ -19,7 +19,7 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-07T10:34:52.579385+00:00",
+  "generated_at": "2026-12-07T10:42:59.748129+00:00",
   "host_tests": {
     "by_crate": {
       "aui-core": 23,
@@ -56,7 +56,7 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "e136b0639946247b85ff3db425dcc848b424a8ae",
+  "source_commit": "5c82d9e606cb1c4762a3d0d09c8d2d937ed720e2",
   "toolchain": {
     "cargo": "1.99.1"
   },

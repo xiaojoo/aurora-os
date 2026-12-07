@@ -5,7 +5,7 @@ use crate::{
     handle_close, handle_dup, process_kill, sleep_ms, Handle, RIGHT_DUP, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE,
     ROLE_LOG, ROLE_STDERR, ROLE_STDIN, ROLE_STDOUT, RTError,
 };
-use host_svc::{Action, Breaker, Exit, Unit};
+use host_svc::{admit, Action, Breaker, Budget, Exit, Unit, Usage};
 
 /// 最多同时监督的服务数。
 pub const MAX_SVCS: usize = 4;
@@ -145,6 +145,34 @@ impl Supervisor {
             }
         };
         let own = [stdio[0], stdio[1], stdio[2], log];
+        // **ADR-411**：资源预算的**强制点**。
+        //
+        // §10.2 原文：「资源限额：服务单元的 [budget] mem_mib/cpu_pct 字段目前只是声明，
+        // 未与调度器/内存分配器实际挂钩强制执行」。本处把它变成执行点。
+        //
+        // **为什么在 `load` 之前**：超预算的服务**根本不该起来** ——
+        // 先 load 再拒会留下一个已经占了内存的窗口。
+        //
+        // **今天 `usage` 恒为 0**：判定点存在，但没有真实输入。
+        // 要接真得先有用量查询 syscall —— 那是独立一片（ADR-411 未决 1）。
+        // 本片诚实地把「判定点存在」与「判定点有真实输入」分开。
+        let usage = Usage { mem_mib: 0, cpu_pct: 0 };
+        if let Err(over) = admit(&Budget::of(&svc.unit), &usage) {
+            Self::close4(&own);
+            // 预算超限不是「启动失败」，是「不许启动」—— 但对监督者而言处置相同：
+            // 记错、进入 Failed、不重试（重试只会再拒一次）。
+            // **用户态没有 `log_warn!`**（那是内核宏），所以错误只走 
+            // `last_error` 这一条通道 —— 与本文件其它失败路径同形。
+            //
+            // 代价：日志里看不到「是哪一项超了」（`over.tag()`）。
+            // 它仍在 `OverBudget` 里可查，只是不进日志。如实记（ADR-411 未决 5）。
+            let _ = over;
+            self.last_error = Some(RTError::EXHAUSTED);
+            svc.state = State::Failed;
+            svc.proc = 0;
+            if let Some(slot) = self.svcs.get_mut(i) { *slot = svc; }
+            return;
+        }
         let loaded = match load(svc.unit.exec()) {
             Ok(l) => l,
             Err(e) => {
