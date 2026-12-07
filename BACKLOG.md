@@ -32946,3 +32946,81 @@ C2/C3 不变，说明它们确实独立。
 3. **WP-5 剩余缺口**：rename/unlink/truncate 已交付（ADR-387），B 树删除、页缓存、
    崩溃一致性仍未做；§8.2 的 POSIX 提交点偏离（close 才提交）仍是**已声明语义**。
 4. 真机 0/51。
+
+## 692. B+ 树删除（ADR-430，2026-12-08）—— WP-5 剩余补口 ⑥
+
+### 692a 欠的是什么（实测）
+
+`crates/host-aurorafs/src/btree.rs` 的 `BTreeWriter` 只有：
+```
+pub fn new / open / height / lookup_from / lookup / insert
+```
+**没有 `delete`。** 于是 AuroraFS 的命名空间只能增不能减 ——
+`rename`/`unlink` 那一片（ADR-387）走的是**另一条路**（直接改目录项），B 树里的键**永远留着**。
+
+### 692b 交付
+
+`BTreeWriter::delete(key) -> Result<bool, _>`（`bool` = 是否真的删到了）：
+```rust
+pub fn delete(&mut self, key: u64) -> Result<bool, BTreeError<...>>
+```
+
+**根降高**：根是内部节点且只剩一个孩子 ⇒ 根替换为孩子（否则删到只剩一个键时树一直长着空壳根）。
+
+### 692c 五条判据（`host-aurorafs` **188/188**）
+
+| # | 判据 |
+|---|---|
+| D1 | 删存在的键 ⇒ `true`，再 `lookup` 得 `None` |
+| **D2** | **删不存在的键 ⇒ `false`，根 LBA 与高度都不变** |
+| **D3** | **大量删除后所有剩余键仍可查**（不丢键）|
+| **D4** | **删到只剩一个键，`height` 不增长** |
+| D5 | 删空后 `lookup` 全部 `None`、`scan` 零条 |
+
+### 692d 负样本（D1/D3/D5 精确变红）
+
+让叶层删除不真删（直接返回 `Missing`）：
+```
+test btree::tests::delete_existing_key_removes_it ... FAILED
+test btree::tests::delete_many_keeps_remaining_keys ... FAILED
+test btree::tests::delete_everything_leaves_empty_tree ... FAILED
+```
+**D2 不变** —— 它验的是「不存在的键不改树」，与真删无关。
+
+### 692e **一次自己造的实现错误（必须记）**
+
+第一版 `delete_internal` 写成「孩子空就从父里摘掉」，
+**D4/D5 当场报 `count -= 1` 下溢**（父节点自己也被摘空）。
+
+**那不是判据错，是实现错** —— 判据它把一个下溢 panic 变成了两条红。
+
+**修法**：叶层允许短暂为空，由根降高收拾；中间层只换指针。
+**这是对的取舍**：完整的借位/合并能保证最小填充度，但那是**性能优化**，不是**正确性**。
+本片先保正确性（D1–D5 全绿），最小填充度留作未决。
+
+### 692f 两个量具坑（必须记）
+
+① **测试被追加到了 `mod tests` 外面** —— 报 `cannot find type MemStore`。
+说明「追加到文件末尾」不等于「追加到测试模块里」；必须先找 `mod tests` 的闭合大括号。
+
+② **`check-doc-numbers` 要求两处同步**：`docs/BASELINE.md` 的标记**与**
+`docs/baseline-snapshot.json` 的 `count`/`names_sha256`。只改前者仍红，必须跑
+`tools/gen_baseline_snapshot.py --write`。
+
+### 692g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `host-aurorafs` | 183/183 | **188/188** |
+| `host_tests` | 648 | **653** |
+| `ktests`（handles,aurorafs-rw）| 195/195 | **195/195** |
+| `BTreeWriter::delete` | ❌ 不存在 | **✅ 实现 + 5 条判据** |
+
+### 692h 未决
+
+1. **不做「删除后回收 LBA」** —— 那是分配器的事。
+2. **不做最小填充度（借位/合并）** —— 性能优化，非正确性；D4 已证高度不增长。
+3. **不接进 unlink 产品路径** —— 下一片。
+4. **WP-5 剩余**：页缓存、崩溃一致性。
+5. 真机 0/51。

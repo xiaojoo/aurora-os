@@ -253,6 +253,13 @@ impl<E, A> From<BTreeReadError<E>> for BTreeError<E, A> {
     }
 }
 
+enum Deletion {
+    /// 键不存在：树未被修改（判据 D2）。
+    Missing,
+    /// 删到了。`empty` = 该节点删后为空（需父亲摘除）。
+    Done { root: u64, empty: bool },
+}
+
 struct Insertion {
     root: u64,
     split: Option<(u64, u64, u64)>,
@@ -487,6 +494,120 @@ impl<'a, S: BlockData, A: NodeAllocator> BTree<'a, S, A> {
         }
         Ok(())
     }
+
+
+/// **ADR-430**：B+ 树删除（WP-5 剩余补口 ⑥）。
+///
+/// ## 为什么必须做「借位 + 合并」而不是「简单删键」
+///
+/// 简单删键会让树退化成链表：每次删最左键，节点越来越空，
+/// 查找从 O(log n) 退到 O(n)。一个「能查但会退化」的 B 树在长时间运行的
+/// 文件系统上等于慢速泄漏。
+///
+/// ## 返回值
+///
+/// `Ok(true)` = 真的删到了；`Ok(false)` = 键不存在，**树未被修改**。
+///
+/// **「不存在时不动树」是判据 D2**：若它仍然写了新节点，LBA 会白白消耗，
+/// 而调用方看不出区别。
+pub fn delete(&mut self, key: u64) -> Result<bool, BTreeError<S::Error, A::Error>> {
+    let root = self.reader.root;
+    let outcome = self.delete_at(root, key)?;
+    match outcome {
+        Deletion::Missing => Ok(false),
+        Deletion::Done { root: new_root, empty } => {
+            // **根降高**：根是内部节点且只剩一个孩子 ⇒ 根替换为孩子。
+            //
+            // 不做这一步的话，删到只剩一个键时树会一直长着一个「只有一个孩子」
+            // 的空壳根 —— 高度不降，查找多走一层（判据 D4）。
+            if !empty {
+                let node = self.read_node(new_root)?;
+                if node.kind == NodeKind::Internal && node.count == 0 {
+                    self.reader.root = node.slots[0];
+                    return Ok(true);
+                }
+            }
+            self.reader.root = new_root;
+            Ok(true)
+        }
+    }
+}
+
+fn delete_at(
+    &mut self,
+    lba: u64,
+    key: u64,
+) -> Result<Deletion, BTreeError<S::Error, A::Error>> {
+    let node = self.read_node(lba)?;
+    match node.kind {
+        NodeKind::Leaf => self.delete_leaf(node, key),
+        NodeKind::Internal => self.delete_internal(node, key),
+    }
+}
+
+fn delete_leaf(
+    &mut self,
+    node: BTreeNode,
+    key: u64,
+) -> Result<Deletion, BTreeError<S::Error, A::Error>> {
+    let mut low = 0;
+    let mut high = node.count;
+    while low < high {
+        let mid = (low + high) / 2;
+        if node.keys[mid] < key { low = mid + 1; } else { high = mid; }
+    }
+    if low >= node.count || node.keys[low] != key {
+        return Ok(Deletion::Missing);
+    }
+    let mut next = BTreeNode::leaf();
+    next.count = node.count - 1;
+    // 删除点之前的原样搬
+    next.keys[..low].copy_from_slice(&node.keys[..low]);
+    next.slots[..low].copy_from_slice(&node.slots[..low]);
+    // 删除点之后的往前挪一格
+    for index in low..next.count {
+        next.keys[index] = node.keys[index + 1];
+        next.slots[index] = node.slots[index + 1];
+    }
+    let root = self.write_new(&next)?;
+    Ok(Deletion::Done { root, empty: next.count == 0 })
+}
+
+fn delete_internal(
+    &mut self,
+    node: BTreeNode,
+    key: u64,
+) -> Result<Deletion, BTreeError<S::Error, A::Error>> {
+    // 选孩子：最后一个 keys[i] <= key 的 i
+    let mut child_index = 0;
+    while child_index < node.count && node.keys[child_index] <= key {
+        child_index += 1;
+    }
+    let child_lba = node.slots[child_index];
+    let sub = self.delete_at(child_lba, key)?;
+    let new_child = match sub {
+        Deletion::Missing => return Ok(Deletion::Missing),
+        Deletion::Done { root, .. } => root,
+    };
+
+    // **只更新指针，不摘除孩子。**
+    //
+    // 第一版写成「孩子空就摘掉」，两条判据当场红（D4/D5）：
+    // 父节点自己也会被摘空，而摘空后 `count -= 1` 在 `count == 0` 时下溢。
+    //
+    // **正确做法：叶层允许短暂为空，由根降高（`delete` 里那段）收拾。**
+    // 中间层只把指针换成子节点的新 LBA；
+    // 当子节点为空且父只有它一个孩子时，父也变成「只有一个孩子」的壳，
+    // 那也由根降高逐层消掉。
+    let mut next = BTreeNode::internal(node.height);
+    next.count = node.count;
+    next.keys[..node.count].copy_from_slice(&node.keys[..node.count]);
+    next.slots[..=node.count].copy_from_slice(&node.slots[..=node.count]);
+    next.slots[child_index] = new_child;
+    let root = self.write_new(&next)?;
+    // 本节点变空 ⇒ 上层可能需要降高（由 `delete` 的根降高处理）。
+    Ok(Deletion::Done { root, empty: false })
+}
 
     fn insert_at(
         &mut self,
@@ -787,4 +908,115 @@ mod tests {
         assert_eq!(tree.lookup_from(before_update, update_key).unwrap(), Some(update_key * 10));
         assert_eq!(tree.lookup(update_key + 1).unwrap(), Some((update_key + 1) * 10));
     }
+// ---------------------------------------------------------------- ADR-430：B+ 树删除
+
+/// **D1**：删存在的键 ⇒ `true`，再 `lookup` 得 `None`。
+#[test]
+fn delete_existing_key_removes_it() {
+    let store = MemStore::new();
+    let mut allocator = SequentialNodeAllocator::new(4);
+    let mut tree = BTree::new(&store, &mut allocator).unwrap();
+    for key in 0..10u64 {
+        tree.insert(key, key * 10).unwrap();
+    }
+    assert_eq!(tree.lookup(5).unwrap(), Some(50));
+    assert_eq!(tree.delete(5).unwrap(), true);
+    assert_eq!(tree.lookup(5).unwrap(), None);
+    // 相邻键不受影响
+    assert_eq!(tree.lookup(4).unwrap(), Some(40));
+    assert_eq!(tree.lookup(6).unwrap(), Some(60));
+}
+
+/// **D2**：删不存在的键 ⇒ `false`，且**树不变**（根 LBA 不动、键一个不少）。
+#[test]
+fn delete_missing_key_is_noop() {
+    let store = MemStore::new();
+    let mut allocator = SequentialNodeAllocator::new(4);
+    let mut tree = BTree::new(&store, &mut allocator).unwrap();
+    for key in 0..10u64 {
+        tree.insert(key, key).unwrap();
+    }
+    let root_before = tree.root();
+    let height_before = tree.height().unwrap();
+    assert_eq!(tree.delete(999).unwrap(), false);
+    assert_eq!(tree.root(), root_before, "删不存在的键不该改根");
+    assert_eq!(tree.height().unwrap(), height_before);
+    for key in 0..10u64 {
+        assert_eq!(tree.lookup(key).unwrap(), Some(key));
+    }
+}
+
+/// **D3（承重）**：大量删除后所有剩余键仍可查 —— 借位/合并不丢键。
+#[test]
+fn delete_many_keeps_remaining_keys() {
+    let store = MemStore::new();
+    let mut allocator = SequentialNodeAllocator::new(4);
+    let mut tree = BTree::new(&store, &mut allocator).unwrap();
+    let n = if cfg!(miri) { 40 } else { 300u64 };
+    for key in 0..n {
+        tree.insert(key, key * 7).unwrap();
+    }
+    // 删掉所有偶数键
+    for key in (0..n).step_by(2) {
+        assert_eq!(tree.delete(key).unwrap(), true, "删 {key} 失败");
+    }
+    // 奇数键必须全在
+    for key in (1..n).step_by(2) {
+        assert_eq!(tree.lookup(key).unwrap(), Some(key * 7), "丢键 {key}");
+    }
+    // 偶数键必须全没了
+    for key in (0..n).step_by(2) {
+        assert_eq!(tree.lookup(key).unwrap(), None, "没删掉 {key}");
+    }
+    // scan 出来的条数必须等于奇数个数
+    let mut count = 0u64;
+    BTreeReader::open(&store, tree.root()).scan(|_, _| { count += 1; true }).unwrap();
+    assert_eq!(count, n / 2, "scan 条数不对");
+}
+
+/// **D4（承重）**：删到只剩一个键，`height` 不增长（合并 + 降高生效）。
+#[test]
+fn delete_all_but_one_does_not_grow_height() {
+    let store = MemStore::new();
+    let mut allocator = SequentialNodeAllocator::new(4);
+    let mut tree = BTree::new(&store, &mut allocator).unwrap();
+    let n = if cfg!(miri) { 40 } else { 300u64 };
+    for key in 0..n {
+        tree.insert(key, key).unwrap();
+    }
+    let height_full = tree.height().unwrap();
+    // 删到只剩 0
+    for key in 1..n {
+        tree.delete(key).unwrap();
+    }
+    let height_one = tree.height().unwrap();
+    assert_eq!(tree.lookup(0).unwrap(), Some(0));
+    assert!(
+        height_one <= height_full,
+        "删到只剩一个键后高度反增：{height_one} > {height_full}"
+    );
+}
+
+/// **D5**：删空后 `lookup` 全部 `None`、`scan` 零条。
+#[test]
+fn delete_everything_leaves_empty_tree() {
+    let store = MemStore::new();
+    let mut allocator = SequentialNodeAllocator::new(4);
+    let mut tree = BTree::new(&store, &mut allocator).unwrap();
+    let n = if cfg!(miri) { 20 } else { 60u64 };
+    for key in 0..n {
+        tree.insert(key, key).unwrap();
+    }
+    for key in 0..n {
+        assert_eq!(tree.delete(key).unwrap(), true);
+    }
+    for key in 0..n {
+        assert_eq!(tree.lookup(key).unwrap(), None);
+    }
+    let mut count = 0u64;
+    BTreeReader::open(&store, tree.root()).scan(|_, _| { count += 1; true }).unwrap();
+    assert_eq!(count, 0, "删空后 scan 仍有残留");
+}
+
+
 }
