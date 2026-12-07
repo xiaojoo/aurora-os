@@ -69,10 +69,31 @@ impl NewReno {
     #[inline] fn half_flight(&self, snd_nxt: u32) -> u32 { (self.flight(snd_nxt) / 2).max(2 * self.mss) }
     pub fn snd_una(&self) -> u32 { self.snd_una }
     pub fn mss(&self) -> u32 { self.mss }
+
+    /// **ADR-421**：改写 `snd_una`。
+    ///
+    /// ## 为什么需要它
+    ///
+    /// 被动端在 `LISTEN` 收到 SYN 的那一刻才知道四元组，于是要用
+    /// `isn_for(...)` 重算 `iss`。而 `NewReno` 是在**构造时**就用
+    /// `legacy_isn+1` 定了 `snd_una` —— 两者从那一刻起就不同源。
+    ///
+    /// **实测后果**（ADR-416/418/420 三次失败的真根因）：
+    /// `snd_nxt=0x8aae9116` 而 `snd_una=0x10000104`，差 20 亿 ⇒ 被 `flight` 的
+    /// 回绕钳位吞掉 ⇒ `flight` 恒为 0 ⇒ `usable_to_send()` 恒为满额度。
+    ///
+    /// ## 只改 `snd_una`
+    ///
+    /// 不动 `cwnd`、不动 `ssthresh`、不动 `recover` —— 那三个是拥塞度量，
+    /// 与「序号从哪里开始」是两件事（判据 R3）。
+    pub fn set_snd_una(&mut self, snd_una: u32) {
+        self.snd_una = snd_una;
+    }
 }
 
 impl CongestionOps for NewReno {
     fn cwnd(&self) -> u32 { self.cwnd }
+
     fn ssthresh(&self) -> u32 { self.ssthresh }
     fn in_recovery(&self) -> bool { self.in_recovery }
 

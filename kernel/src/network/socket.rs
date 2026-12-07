@@ -649,6 +649,10 @@ pub struct TcpInfo {
     pub state: crate::network::tcp_conn::State,
     pub snd_nxt: u32,
     pub rcv_nxt: u32,
+    /// **ADR-421**：拥塞控制的 `snd_una`（只读快照）。
+    ///
+    /// 加它是为了**能测量**它与 `snd_nxt` 是否同源 —— ADR-420 §6 要求的前置步骤。
+    pub cc_snd_una: u32,
 }
 
 /// 取一个 stream socket 的 TCP 状态快照。**dgram socket 回 `None`**。
@@ -660,7 +664,8 @@ pub fn tcp_info(slot: u16, gen: u32) -> Option<TcpInfo> {
         return None;
     }
     let st = s.tcp.get()?;
-    Some(TcpInfo { state: st.state, snd_nxt: st.snd_nxt, rcv_nxt: st.rcv_nxt })
+    Some(TcpInfo { state: st.state, snd_nxt: st.snd_nxt, rcv_nxt: st.rcv_nxt,
+        cc_snd_una: { use host_tcp::cc::CongestionOps; st.cc.snd_una() } })
 }
 
 /// `listen`：把 stream socket 从 `Listen` 状态保持住（幂等），并记下本地端口。
@@ -770,7 +775,19 @@ pub fn tcp_on_segment(
         Some(st) => {
             let before = st.rcv_nxt;
             if st.state == crate::network::tcp_conn::State::Listen {
-                if let Some(iss) = isn_for_syn { st.iss = iss; st.snd_nxt = iss; } // on_segment 的 LISTEN 分支读 st.iss
+                // **ADR-421：改写 `iss` 时必须同步 `cc.snd_una`。**
+                //
+                // 这一行只改了 `iss` 与 `snd_nxt`，而 `cc` 里那个 `snd_una` 还是构造时的
+                // `legacy_isn(slot, gen)+1` —— 两者从这一刻起不同源。
+                //
+                // **实测**：`snd_nxt=0x8aae9116` 而 `snd_una=0x10000104`，差 20 亿 ⇒
+                // 被 `flight` 的回绕钳位吞掉 ⇒ `usable_to_send()` 恒为满额度（ADR-420）。
+                if let Some(iss) = isn_for_syn {
+                    st.iss = iss;
+                    st.snd_nxt = iss;
+                    // SYN 占一格：首个未确认序号是 `iss+1`。
+                    st.cc.set_snd_una(iss.wrapping_add(1));
+                }
             }
             let r = tcp_conn::on_segment(st, seg);
             let acc = st.rcv_nxt != before && payload_len > 0;

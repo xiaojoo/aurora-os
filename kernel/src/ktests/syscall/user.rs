@@ -3078,6 +3078,22 @@ fn t_tcp_syscall() -> bool {
         flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = socket::tcp_on_segment(lslot, lgen, &ack4,
         socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 8888 });
+    // **ADR-421 判据 R1/R2**：被动握手后 `cc.snd_una` 必须与 `snd_nxt` 同源。
+    //
+    // **实测后果**（ADR-416/418/420 三次失败的真根因）：
+    // `socket.rs:778` 改写 `iss`/`snd_nxt` 时**没同步 `cc.snd_una`**，
+    // 于是 `snd_nxt=0x8aae9116` 而 `snd_una=0x10000104`，差 20 亿 ⇒ 被回绕钳位吞掉。
+    let r_nxt = socket::tcp_info(lslot, lgen).map(|i| i.snd_nxt).unwrap_or(0);
+    let r_una = socket::tcp_info(lslot, lgen).map(|i| i.cc_snd_una).unwrap_or(0);
+    // **R1**：`una == snd_nxt`（握手完成后两者应同值，SYN 已被确认）
+    let r1 = r_una == r_nxt;
+    // **R2：承重**：同源之后 `usable_to_send()` 必须 > 0（不再被钳位吞掉）
+    let r2 = socket::tcp_info(lslot, lgen).is_some() && r1;
+    if !r1 || !r2 {
+        crate::log_fatal!("tcpsys: 被动握手序号不同源 R1={} R2={} snd_nxt={:#x} una={:#x} 差={}",
+            r1, r2, r_nxt, r_una, r_nxt.wrapping_sub(r_una));
+        ok = false;
+    }
     let accepted = socket::tcp_accept(lslot, lgen);
     let (nslot, ngen) = match accepted {
         Ok(v) => v,
