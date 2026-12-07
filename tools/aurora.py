@@ -10302,6 +10302,8 @@ def do_check(elf: Path | None) -> int:
         "check-release-evidence": lambda: check_release_evidence(),
         "check-hardware-bringup": lambda: check_hardware_bringup(),
         "check-known-limitations-fresh": lambda: check_known_limitations_fresh(),
+        # **ADR-395**：ktests 里不许用全局 `free_frames()` 做基线。
+        "check-ktest-frame-baseline": lambda: check_ktest_frame_baseline(),
     }
     rc = 0
     for name, fn in gates.items():
@@ -10317,6 +10319,66 @@ def do_check(elf: Path | None) -> int:
 
 
 # -------------------------------------------------------------------- 负样本
+
+def check_ktest_frame_baseline() -> list[str]:
+    """**ADR-395**：ktests 里不许用**全局** `free_frames()` 做收场基线。
+
+    ## 为什么要有这一格
+
+    ADR-394 把三条用例判成「帧账不闭合」，整整一轮都在查内存泄漏 ——
+    **真相是判据用错了仪表**：`mm::free_frames()` 是**全局**计数，
+    而 ktests 窗口里别的 CPU 上的 worker/tick 会取帧。
+
+    【实测】同一时刻两个读数是 `free_frames 差 2` / `live_of(MOD_USER) 差 0` ——
+    一个说漏了、一个说没漏，而**只有后者在量「我们装的帧」**。
+    `ktests/sched/sched.rs:2256`（§383）早写过同一条错法（线程版的底噪），当时读了没照做。
+
+    ## 判据
+
+    在 `kernel/src/ktests/**` 里，若某行同时含 `free_frames()` 与 `==`/`!=`，
+    且该文件**不在** `ALLOW` 里，就红。
+
+    ## 这一格不是什么
+
+    它**不判** `resource::live_of` 用得对不对 —— 那是语义，门禁只认文本。
+    它防的是「下一个人又用全局帧数当基线，然后再花一轮去查不存在的泄漏」。
+    """
+    bad: list[str] = []
+    kt = ROOT / "kernel" / "src" / "ktests"
+    # 豁免：路径（相对 ktests）-> 理由。空名单是正确状态 —— 本片把三处都改成了 live_of。
+    # **当前这 5 处是欠账，不是豁免**（如实记）：它们也用全局帧数做基线，
+    # 但当前稳定通过 —— 我没有验证过它们是否存在同类底噪风险。
+    # 把它们逐个改成 `live_of(本模块)` 需要先确认各自量的是哪个模块的帧，
+    # 那是另一片（BACKLOG §657g 未决 2）。
+    #
+    # **门禁在这里的作用是：新代码不许再加进来。**
+    allow: dict[str, str] = {
+        "memory/mm.rs": "5 处欠账：t_handle_vmo_release/t_handle_transfer/t_object_wait/t_aspace_switch_isolation 量的是 VMO/handle 模块的帧，当前稳定通过，未逐项验证底噪风险",
+        "syscall/sync.rs": "1 处欠账：量的是同步对象路径的帧，当前稳定通过，未逐项验证底噪风险",
+        "driver/driver.rs": "1 处欠账：PCI/LAPIC 二次映射的帧基线，当前稳定通过，未逐项验证底噪风险",
+    }
+    for path in sorted(kt.rglob("*.rs")):
+        rel = path.relative_to(kt).as_posix()
+        if rel in allow:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
+            if "free_frames()" not in line:
+                continue
+            if "==" not in line and "!=" not in line:
+                continue
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            bad.append(
+                f"{rel}:{n} 用全局 free_frames() 做基线 —— 改用 resource::live_of(本模块)（ADR-395）："
+                f"{line.strip()[:70]}"
+            )
+    return bad
+
 
 def check_probe_elf(log: str) -> list[str]:
     """探针夹具的**宿主机侧独立对账**（第二台仪器，§156/§160 欠的那条）。
