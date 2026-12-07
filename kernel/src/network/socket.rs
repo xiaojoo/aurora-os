@@ -653,6 +653,8 @@ pub struct TcpInfo {
     ///
     /// 加它是为了**能测量**它与 `snd_nxt` 是否同源 —— ADR-420 §6 要求的前置步骤。
     pub cc_snd_una: u32,
+    /// **ADR-425**：本端通告的接收窗口（应反映真实剩余容量）。
+    pub rcv_wnd: u16,
 }
 
 /// 取一个 stream socket 的 TCP 状态快照。**dgram socket 回 `None`**。
@@ -665,7 +667,8 @@ pub fn tcp_info(slot: u16, gen: u32) -> Option<TcpInfo> {
     }
     let st = s.tcp.get()?;
     Some(TcpInfo { state: st.state, snd_nxt: st.snd_nxt, rcv_nxt: st.rcv_nxt,
-        cc_snd_una: { use host_tcp::cc::CongestionOps; st.cc.snd_una() } })
+        cc_snd_una: { use host_tcp::cc::CongestionOps; st.cc.snd_una() },
+        rcv_wnd: st.rcv_wnd })
 }
 
 /// `listen`：把 stream socket 从 `Listen` 状态保持住（幂等），并记下本地端口。
@@ -789,7 +792,17 @@ pub fn tcp_on_segment(
                     st.cc.set_snd_una(iss.wrapping_add(1));
                 }
             }
-            let r = tcp_conn::on_segment(st, seg);
+                    // **ADR-425：`rcv_wnd` 必须反映**真实剩余容量**。
+            //
+            // 实测：`rcv_wnd` 恒为 8192，而接收队列只有 8 个槽（`SOCK_RX_QUEUE`）。
+            // **我们向对端承诺了 8192 字节，而实际只能排 8 个包** ——
+            // 队列满就丢（`socket.rs:433`），对端只能等 RTO 重传。
+            //
+            // **这不是「窗口没生效」，是「窗口在说谎」。**
+            let free = SOCK_RX_QUEUE.saturating_sub(s.rx_count.load(Ordering::Acquire) as usize);
+            let cap = free * UDP_PAYLOAD_MAX;
+            st.rcv_wnd = if cap > u16::MAX as usize { u16::MAX } else { cap as u16 };
+    let r = tcp_conn::on_segment(st, seg);
             let acc = st.rcv_nxt != before && payload_len > 0;
             // **收到 ACK ⇒ 取消重传**（ADR-203）。
             //

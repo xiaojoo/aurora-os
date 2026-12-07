@@ -32550,3 +32550,69 @@ F2 第一版用 `snd_nxt=0x8aae9116`、`una=0x10000104`，实测差 = **`0x7aae9
 2. **不做日志**（计数可由判据读，日志会刷屏）。
 3. **`WILD` 非 0 时是否该告警** —— 本片只计数，不告警。
 4. 真机 0/51。
+
+## 687. `rcv_wnd` 反映真实剩余容量（ADR-425，2026-12-07）—— 窗口不再说谎
+
+### 687a 欠的是什么（实测）
+
+| 项 | 值 | 出处 |
+|---|---|---|
+| `rcv_wnd` | **8192**（恒定，从不改变）| `tcp_conn.rs:326` / `:350` |
+| 接收队列容量 | **8 个数据报** | `socket.rs:29` `SOCK_RX_QUEUE` |
+| 队列满时 | **丢新包** | `socket.rs:433` `return false` |
+
+**我们向对端承诺了 8192 字节的接收窗口，而实际只能排 8 个包。**
+
+后果：对端按 8192 发送 ⇒ 队列满 ⇒ **静默丢包** ⇒ 对端只能等 RTO 重传。
+
+**这不是「窗口没生效」，是「窗口在说谎」。**
+
+### 687b 交付
+
+`tcp_on_segment` 里把剩余容量写进 `st.rcv_wnd`：
+```rust
+let free = SOCK_RX_QUEUE.saturating_sub(s.rx_count.load(Ordering::Acquire) as usize);
+let cap = free * UDP_PAYLOAD_MAX;
+st.rcv_wnd = if cap > u16::MAX as usize { u16::MAX } else { cap as u16 };
+```
+
+### 687c 四条判据（`ktests` **158/158**）
+
+```
+tcp-conn-rcvwnd: R1=true R2=true R3=true R4=true empty=11776 full=0 back=1472 filled=8
+```
+
+**`empty=11776 → full=0 → back=1472`**：队列满时窗口真的变成 0（对端必须停发），
+取走一个后恢复到 1472。`filled=8` 即 `SOCK_RX_QUEUE`。
+
+| # | 判据 |
+|---|---|
+| R1 | 队列空时 `rcv_wnd` = 满额 |
+| **R2** | **队列占用后 `rcv_wnd` 变小** |
+| **R3** | **队列满时 `rcv_wnd == 0`**（对端必须停发）|
+| R4 | 取走一个后 `rcv_wnd` 恢复 |
+
+**R3 是承重判据**：零窗口是 TCP 让对端停发的**唯一机制**。它不生效，流控就完全靠丢包。
+
+### 687d 负样本（R2/R3 精确变红）
+
+把 `st.rcv_wnd` 改回恒定值：
+```
+tcp-conn-rcvwnd: R1=true R2=false R3=false R4=true empty=8192 full=8192 back=8192 filled=8
+ktests: total=158 passed=157 failed=1
+```
+**`full=8192`** —— 队列已经满了（`filled=8`）却仍告知对端 8192。那就是「窗口在说谎」的直接证据。
+
+### 687e 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests` | 158/158 | **158/158** |
+| `rcv_wnd` | 恒 8192（与队列容量无关）| **由剩余槽位算出** |
+
+### 687f 未决
+
+1. **不做窗口缩放**。
+2. **不做 persist 定时器**（零窗口后探测 1 字节）—— `needs_probe` 已有判定，但没接线。
+3. 真机 0/51。

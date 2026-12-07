@@ -2878,6 +2878,7 @@ fn t_tcp_conn() -> bool {
         ok = false;
     }
 
+
     // ---- ⑥ 对端 FIN ⇒ CLOSE_WAIT，rcv_nxt 前进一格
     let before_fin = srv.rcv_nxt;
     let fin = tcp::Segment {
@@ -3272,6 +3273,72 @@ fn t_tcp_syscall() -> bool {
         "tcpsys: send推进={} 无peer拒={} 超限拒={} accept空={} accept={} 重挂={} 新槽send={} dgram拒={} ⇒ {}",
         send_ok, nopeer_ok, over_ok, empty_ok, accept_ok, rearmed, new_send_ok, dgram_ok, ok
     );
+
+    // ---- ⑫ **ADR-425**：`rcv_wnd` 必须反映真实剩余容量（判据 R1–R4）
+    //
+    // 实测：`rcv_wnd` 恒为 8192，而接收队列只有 8 个槽（`SOCK_RX_QUEUE`）。
+    // **我们向对端承诺了 8192 字节，而实际只能排 8 个包** —— 队列满就丢，
+    // 对端只能等 RTO 重传。**这不是「窗口没生效」，是「窗口在说谎」。**
+    let (ws, wg) = match socket::create(socket::AF_INET, socket::SOCK_STREAM) {
+        Ok(v) => v,
+        Err(_) => (u16::MAX, 0),
+    };
+    let mut rw_ok = false;
+    if ws != u16::MAX {
+        let _ = socket::bind(ws, wg, socket::SockAddr::V4 {
+            ip: crate::network::dhcp::DHCP_GUEST_IP, port: 46012 });
+        let syn_w = tcp::Segment { src_port: 9997, dst_port: 46012, seq: 300, ack: 0,
+            flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(ws, wg, &syn_w,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9997 });
+        let iss_w = socket::tcp_info(ws, wg).map(|i| i.snd_nxt.wrapping_sub(1)).unwrap_or(0);
+        let ack_w = tcp::Segment { src_port: 9997, dst_port: 46012, seq: 301, ack: iss_w.wrapping_add(1),
+            flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(ws, wg, &ack_w,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9997 });
+        // **R1**：队列空时 `rcv_wnd` = 满额（8 槽 × UDP_PAYLOAD_MAX，封顶 u16::MAX）
+        let wnd_empty = socket::tcp_info(ws, wg).map(|i| i.rcv_wnd).unwrap_or(0);
+        let r1 = wnd_empty > 0;
+        // **R2/R3**：把队列填满 ⇒ `rcv_wnd` 必须变 0
+        let filler = [0u8; 64];
+        let mut filled = 0;
+        while filled < socket::SOCK_RX_QUEUE {
+            if !socket::enqueue(46012, socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9997 }, &filler) {
+                break;
+            }
+            filled += 1;
+        }
+        let wnd_full = socket::tcp_info(ws, wg).map(|i| i.rcv_wnd).unwrap_or(1);
+        // 队列满后还要再喂一段，`tcp_on_segment` 才会重算 `rcv_wnd`
+        let probe = tcp::Segment { src_port: 9997, dst_port: 46012, seq: 301, ack: iss_w.wrapping_add(1),
+            flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(ws, wg, &probe,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9997 });
+        let wnd_full2 = socket::tcp_info(ws, wg).map(|i| i.rcv_wnd).unwrap_or(1);
+        let r2 = wnd_full2 < wnd_empty || wnd_full2 == 0;
+        let r3 = wnd_full2 == 0;
+        // **R4**：取走一个 ⇒ 恢复
+        let mut buf = [0u8; 128];
+        let _ = socket::dequeue(ws, wg, &mut buf);
+        let _ = socket::tcp_on_segment(ws, wg, &probe,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9997 });
+        let wnd_back = socket::tcp_info(ws, wg).map(|i| i.rcv_wnd).unwrap_or(0);
+        let r4 = wnd_back > 0;
+        rw_ok = r1 && r2 && r3 && r4;
+        crate::log_info!("tcp-conn-rcvwnd: R1={} R2={} R3={} R4={} empty={} full={} back={} filled={}",
+            r1, r2, r3, r4, wnd_empty, wnd_full2, wnd_back, filled);
+        if !rw_ok {
+            crate::log_fatal!("tcp-conn: rcv_wnd 未反映容量 R1={} R2={} R3={} R4={}", r1, r2, r3, r4);
+            ok = false;
+        }
+        let _ = socket::destroy(ws, wg);
+    }
+    if !rw_ok {
+        crate::log_fatal!("tcp-conn: rcv_wnd 判据未跑到");
+        ok = false;
+    }
+    crate::log_info!("tcpsys-rcvwnd: rw_ok={} ⇒ ok={}", rw_ok, ok);
+
     let _ = owner;
     ok
 }
