@@ -885,6 +885,18 @@ pub fn tcp_send_payload(
             if !st.state.can_send() {
                 return Err(E_OPNOTSUPP);
             }
+            // **ADR-422：窗口闸（第四次尝试）。**
+            //
+            // 前三次失败的根因已由 ADR-417 / 419 / 421 分别修好，
+            // 且本轮**实测确认三项前提都在位**（不是猜的）：
+            //   tcp_conn.rs:798  `usable_to_send()` 用 `cc.snd_una()`
+            //   tcp_conn.rs:591  ACK 喂拥塞控制
+            //   socket.rs:789    被动端 ISN 改写时同步 `cc.snd_una`
+            //
+            // `E_AGAIN` 而不是 `E_INVAL`：调用方**没写错参数**，它只是碰上了窗口满。
+            if payload_len as u32 > st.usable_to_send() {
+                return Err(E_AGAIN);
+            }
             let r = crate::network::tcp_conn::Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::ACK | tcp::PSH, st.rcv_wnd, payload_len as u16);
             // **登记重传**（ADR-203）：记下这一段的序号/长度/标志，
             // 没收到的 ACK 之前要能原样再发一次。

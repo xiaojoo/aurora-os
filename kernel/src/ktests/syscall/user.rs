@@ -3036,6 +3036,46 @@ fn t_tcp_syscall() -> bool {
         ok = false;
     }
 
+
+    // ①b **ADR-422**：窗口闸真的接在发送路径上（判据 S2/S3）
+    //
+    // **ADR-416 第一版把它写成「只验 `usable_to_send()` 的数值」**，
+    // 结果把 `socket.rs` 里那道 if 整段删掉仍全绿 —— 那是**伪判据**。
+    // 这里**真的反复调 `tcp_send_payload` 发到窗口满**，再用 ACK 打开。
+    let mut sent = 0u32;
+    let mut hit_gate = false;
+    let mut rounds = 0;
+    while rounds < 64 {
+        match socket::tcp_send_payload(slot, gen, 1000) {
+            Ok(_) => { sent += 1000; }
+            Err(e) => {
+                hit_gate = e == socket::E_AGAIN;
+                break;
+            }
+        }
+        rounds += 1;
+    }
+    // **S2**：窗口满时回 `E_AGAIN`
+    let s2_ok = hit_gate && sent > 0;
+    // **S3**：喂 ACK 把 `cc.snd_una` 推上去，窗口应重新打开
+    let s3_ok = if hit_gate {
+        let cur_nxt = socket::tcp_info(slot, gen).map(|i| i.snd_nxt).unwrap_or(0);
+        let peer_ack = tcp::Segment {
+            src_port: 9999, dst_port: 46010,
+            seq: 0x5001, ack: cur_nxt,
+            flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(slot, gen, &peer_ack,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9999 });
+        socket::tcp_send_payload(slot, gen, 100).is_ok()
+    } else { false };
+    // **ADR-422**：无论成败都打一行 —— 否则「判据没执行」与「判据通过」看不出区别。
+    crate::log_info!("tcpsys-gate: S2={} S3={} sent={} rounds={} hit={}",
+        s2_ok, s3_ok, sent, rounds, hit_gate);
+    if !s2_ok || !s3_ok {
+        crate::log_fatal!("tcpsys: 窗口闸不对 S2={} S3={} sent={} rounds={}", s2_ok, s3_ok, sent, rounds);
+        ok = false;
+    }
+
     // ② 未 connect 的 send 回 EDESTADDRREQ
     let (s2, g2) = socket::create(socket::AF_INET, socket::SOCK_STREAM).unwrap_or((u16::MAX, 0));
     // **判据：新 socket 的 peer 端口是 0**（`sys_sock_send` 就是按这个回 EDESTADDRREQ）。
