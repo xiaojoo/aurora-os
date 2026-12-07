@@ -649,6 +649,117 @@ impl OverBudget {
     }
 }
 
+
+// ---------------------------------------------------------------- ADR-400：定时任务
+
+/// `every` 的最大秒数。
+///
+/// 超过一天的间隔用 `daily` 表达更清楚；再大就拒绝（**拒绝而不是夹断**：
+/// 一个超过一天的 `every` 几乎肯定是写错了）。
+pub const MAX_EVERY_SECS: u32 = 86_400;
+
+/// 一天的毫秒数。
+const DAY_MS: u64 = 86_400_000;
+
+/// 一个定时触发规则。**只有两种形式**（文档 §10.2 明确「不实现完整 cron 语法」）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schedule {
+    /// 每 `secs` 秒一次（`secs >= 1`）。
+    Every { secs: u32 },
+    /// 每日固定时刻（自午夜起的分与秒）。
+    Daily { hour: u8, minute: u8 },
+}
+
+/// `schedule = ...` 的解析错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedErr {
+    /// 既不是 `every` 也不是 `daily`。
+    BadKind,
+    /// `every` 的秒数非法（0 或 > [`MAX_EVERY_SECS`]）。
+    BadEvery,
+    /// `daily` 的时刻非法（hour > 23 或 minute > 59）。
+    BadDaily,
+    /// 数字字段不是十进制。
+    NotNumber,
+}
+
+/// 若 `s` 以 `pre` 开头，返回剩下的部分。
+fn strip_prefix<'a>(s: &'a [u8], pre: &[u8]) -> Option<&'a [u8]> {
+    if s.len() >= pre.len() && &s[..pre.len()] == pre {
+        Some(&s[pre.len()..])
+    } else {
+        None
+    }
+}
+
+/// 解析 `every 30s` 或 `daily 03:15`。
+///
+/// ## 为什么不在解析期夹断越界值
+///
+/// `daily 24:00` **拒绝**而不是夹成 23:59：夹断会静默改掉用户写的东西，
+/// 而「24:00 是午夜」这件事本来就该由写的人用 `daily 00:00` 表达。
+/// 同理 `every 0s` 拒绝 —— 0 间隔会让调用方忙等。
+pub fn parse_schedule(bytes: &[u8]) -> Result<Schedule, SchedErr> {
+    let s = trim(bytes);
+    if s.is_empty() {
+        return Err(SchedErr::BadKind);
+    }
+    // `every <n>[s]`
+    if let Some(rest) = strip_prefix(s, b"every") {
+        let arg = trim(rest);
+        if arg.is_empty() {
+            return Err(SchedErr::BadEvery);
+        }
+        // 允许尾部一个 `s`
+        let digits = if arg.last() == Some(&b's') { &arg[..arg.len() - 1] } else { arg };
+        let n = parse_u32(digits).map_err(|_| SchedErr::NotNumber)?;
+        if n == 0 || n > MAX_EVERY_SECS {
+            return Err(SchedErr::BadEvery);
+        }
+        return Ok(Schedule::Every { secs: n });
+    }
+    // `daily HH:MM`
+    if let Some(rest) = strip_prefix(s, b"daily") {
+        let arg = trim(rest);
+        let colon = arg.iter().position(|&b| b == b':').ok_or(SchedErr::BadDaily)?;
+        let (h, m) = (&arg[..colon], &arg[colon + 1..]);
+        let hour = parse_u32(h).map_err(|_| SchedErr::NotNumber)?;
+        let minute = parse_u32(m).map_err(|_| SchedErr::NotNumber)?;
+        if hour > 23 || minute > 59 {
+            return Err(SchedErr::BadDaily);
+        }
+        return Ok(Schedule::Daily { hour: hour as u8, minute: minute as u8 });
+    }
+    Err(SchedErr::BadKind)
+}
+
+/// 给定「现在」（**自当日午夜的毫秒数**），算出**距离下次触发还有多少毫秒**。
+///
+/// ## 两条容易写反的语义
+///
+/// 1. **`Every` 不取整**：返回 `secs * 1000`，不是「对齐到整分」。
+///    用户写「每 30 秒」要的是「从现在起每 30 秒」，取整只会让第一次等更久。
+/// 2. **`Daily` 恰好等于触发时刻时返回「明天」**（一整天），不是 0。
+///    返回 0 会让调用方立刻触发一次 —— 而「现在就是 03:15」的那一刻，
+///    该触发的是**已经到点的这一次**，不该由本函数再报一次。
+///
+/// `now_ms` 超过一天时按取模处理（调用方可以传绝对时间）。
+pub fn next_fire(s: Schedule, now_ms: u64) -> u64 {
+    match s {
+        Schedule::Every { secs } => (secs as u64) * 1000,
+        Schedule::Daily { hour, minute } => {
+            let target = (hour as u64) * 3_600_000 + (minute as u64) * 60_000;
+            let today = now_ms % DAY_MS;
+            // 用 `<` 而不是 `<=`：**恰好等于时算明天**（判据 T4）。
+            if today < target {
+                target - today
+            } else {
+                DAY_MS - today + target
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! 解析层自己的用例。**只测解析**：`Breaker`/`on_exit` 在 `host-svc` 里，那些用例也跟着留在那边
@@ -918,6 +1029,93 @@ mod tests {
         assert!(!b.is_unlimited());
         assert_eq!(OverBudget::Mem.tag(), "内存");
         assert_eq!(OverBudget::Cpu.tag(), "CPU");
+    }
+
+
+    // ---------------------------------------------------------------- ADR-400：定时任务
+
+    use crate::{next_fire, parse_schedule, Schedule, SchedErr, MAX_EVERY_SECS};
+
+    /// **T1：`every 30s` ⇒ 30000，不取整。**
+    #[test]
+    fn t1_every_is_not_rounded() {
+        let s = parse_schedule(b"every 30s").expect("parse");
+        assert_eq!(s, Schedule::Every { secs: 30 });
+        // 现在 = 01:00:17.500（不是整分），延迟仍是 30000 —— 不取整
+        let now = 3_600_000 + 17_500;
+        assert_eq!(next_fire(s, now), 30_000, "every 不许对齐到整分");
+    }
+
+    /// **T2：`daily 03:15` 在 01:00 ⇒ 当天 03:15。**
+    #[test]
+    fn t2_daily_today() {
+        let s = parse_schedule(b"daily 03:15").expect("parse");
+        let now = 3_600_000; // 01:00:00
+        let target = 3 * 3_600_000 + 15 * 60_000;
+        assert_eq!(next_fire(s, now), target - now);
+    }
+
+    /// **T3：`daily 03:15` 在 04:00 ⇒ 次日 03:15。**
+    #[test]
+    fn t3_daily_tomorrow() {
+        let s = parse_schedule(b"daily 03:15").expect("parse");
+        let now = 4 * 3_600_000; // 04:00:00
+        let target = 3 * 3_600_000 + 15 * 60_000;
+        let day = 86_400_000u64;
+        assert_eq!(next_fire(s, now), day - now + target);
+    }
+
+    /// **T4：恰好等于触发时刻 ⇒ 次日（不是 0）。**
+    ///
+    /// 返回 0 会让调用方**立刻**触发一次，而那一刻该触发的是已经到点的这次，
+    /// 不该由 `next_fire` 再报一次。
+    #[test]
+    fn t4_exact_moment_is_tomorrow() {
+        let s = parse_schedule(b"daily 03:15").expect("parse");
+        let now = 3 * 3_600_000 + 15 * 60_000; // 恰好 03:15:00
+        assert_eq!(next_fire(s, now), 86_400_000, "恰好等于时必须算明天，不是 0");
+    }
+
+    /// **T5：`daily 23:59` 在 23:59 ⇒ 次日 23:59（跨日不溢出）。**
+    #[test]
+    fn t5_daily_day_wrap() {
+        let s = parse_schedule(b"daily 23:59").expect("parse");
+        let target = 23 * 3_600_000 + 59 * 60_000;
+        let now = target; // 恰好 23:59
+        assert_eq!(next_fire(s, now), 86_400_000, "跨日必须是一整天，不是 0 或负数");
+    }
+
+    /// **T6：`every 0s` 拒绝**（0 间隔会忙等）。
+    #[test]
+    fn t6_every_zero_rejected() {
+        assert_eq!(parse_schedule(b"every 0s"), Err(SchedErr::BadEvery));
+        assert_eq!(parse_schedule(b"every 0"), Err(SchedErr::BadEvery));
+        // 超过一天的也拒绝（不是夹断）
+        let over = format!("every {}s", MAX_EVERY_SECS + 1);
+        assert_eq!(parse_schedule(over.as_bytes()), Err(SchedErr::BadEvery));
+        // 边界：正好一天可以
+        let exact = format!("every {}s", MAX_EVERY_SECS);
+        assert!(parse_schedule(exact.as_bytes()).is_ok(), "正好一天必须允许");
+    }
+
+    /// **T7：`daily 24:00` / `daily 3:60` 拒绝**（不是夹到边界）。
+    #[test]
+    fn t7_daily_out_of_range_rejected() {
+        assert_eq!(parse_schedule(b"daily 24:00"), Err(SchedErr::BadDaily));
+        assert_eq!(parse_schedule(b"daily 3:60"), Err(SchedErr::BadDaily));
+        // 边界：23:59 与 00:00 都可以
+        assert!(parse_schedule(b"daily 23:59").is_ok());
+        assert!(parse_schedule(b"daily 00:00").is_ok());
+        // 缺冒号
+        assert_eq!(parse_schedule(b"daily 0315"), Err(SchedErr::BadDaily));
+    }
+
+    /// 额外：非两种形式一律拒绝（不给第三种语法留口子）。
+    #[test]
+    fn extra_unknown_kind_rejected() {
+        assert_eq!(parse_schedule(b"cron * * * *"), Err(SchedErr::BadKind));
+        assert_eq!(parse_schedule(b""), Err(SchedErr::BadKind));
+        assert_eq!(parse_schedule(b"hourly"), Err(SchedErr::BadKind));
     }
 
 }
