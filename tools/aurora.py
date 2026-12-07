@@ -10252,6 +10252,118 @@ def check_fs_open_atomic() -> list[str]:
         )
     return bad
 
+def check_baseline_packages() -> list[str]:
+    """**ADR-437**：`PACKAGES` 与 workspace 成员双向对账。
+
+    ## 为什么要它
+
+    ADR-390 / ADR-435 / ADR-436 三次漏统：`aurora-shell-core`、`host-ssh`、
+    `aurora-user-runtime` 各自有 25/41/8 条测试**长期不在基线**。
+    它们都是「新增包时忘了加」—— 而「忘了加」与「故意不加」在代码里长得一样。
+
+    ## 三条判据
+
+    - **G1**：workspace 里每个「能跑宿主测试」的包都在 `PACKAGES`
+    - **G2**：`PACKAGES` 里每个包都真的能跑宿主测试
+    - G3：`PACKAGES` 里没有重复项
+
+    ## 「能不能跑宿主测试」怎么判（ADR-436 说难的地方）
+
+    **不看包，看 crate 属性**：
+      - `#![cfg_attr(not(test), no_std)]` ⇒ **能**（`no_std` 只在非 test 时生效）
+      - 无条件 `#![no_std]` ⇒ **不能**（自带 `#[panic_handler]`，与 std 冲突）
+
+    实测：`cargo test -p aurora-kernel` 与 `-p aurora-user-shell` 都报
+    `error[E0152]: found duplicate lang item panic_impl`。
+    """
+    bad: list[str] = []
+    cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'members\s*=\s*\[(.*?)\]', cargo, re.S)
+    if not m:
+        return ["Cargo.toml 里找不到 workspace.members"]
+    members = re.findall(r'"([^"]+)"', m.group(1))
+
+    gen = (ROOT / "tools" / "gen_baseline_snapshot.py").read_text(encoding="utf-8")
+    m2 = re.search(r'PACKAGES\s*=\s*\((.*?)\)', gen, re.S)
+    if not m2:
+        return ["gen_baseline_snapshot.py 里找不到 PACKAGES"]
+    packages = re.findall(r'"([^"]+)"', m2.group(1))
+
+    # G3：重复
+    seen: set[str] = set()
+    for pkg in packages:
+        if pkg in seen:
+            bad.append(f"PACKAGES 里 {pkg!r} 重复登记")
+        seen.add(pkg)
+
+    def crate_is_host_testable(member: str) -> tuple[bool, str]:
+        """返回 (能不能跑宿主测试, 包名或空)。"""
+        d = ROOT / member
+        ct = d / "Cargo.toml"
+        if not ct.is_file():
+            return (False, "")
+        t = ct.read_text(encoding="utf-8")
+        mm = re.search('^name\s*=\s*"([^"]+)"', t, re.M)
+        if not mm:
+            return (False, "")
+        name = mm.group(1)
+        src = d / "src"
+        if not src.is_dir():
+            return (False, name)
+        # **判据是「有没有 `src/lib.rs`」，不是「有没有 `#![no_std]`」。**
+        #
+        # 第一版写成「无条件 `#![no_std]` ⇒ 不能跑」，**当场误报三个包**：
+        # `host-aurorafs`(188) / `host-pvclock`(13) / `aurora-shell-core`(25) 都是 `#![no_std]`，
+        # 但**都能跑宿主测试** —— 因为它们是**库**，
+        # `#![no_std]` 在 `cfg(test)` 下不冲突（lib 没有自带 `#[panic_handler]`）。
+        #
+        # **真正不能跑的是二进制**：只有 `src/main.rs`、没有 `src/lib.rs` 的包
+        # 自带 `#[panic_handler]`，与 std 冲突 ⇒ `duplicate lang item panic_impl`。
+        # 实测：`aurora-kernel`、`aurora-user-shell` 都只有 `main.rs`。
+        if not (src / "lib.rs").is_file():
+            return (False, name)
+        # **同时有 `[[bin]]` 也不行** —— `cargo test` 会把 bin 目标也编译进去，
+        # 而 `no_std` 二进制自带 `#[panic_handler]` ⇒ 同样报
+        # `duplicate lang item panic_impl`。
+        #
+        # 实测：`aurora-capture` 有 `src/lib.rs` **也**有 `[[bin]]`，
+        # `cargo test -p aurora-capture` 仍报 duplicate ⇒ **不能跑。**
+        # **关键在「bin 目标是不是 `no_std`」，不在「有没有 bin」。**
+        #
+        # 实测两个对照点：
+        #   `aurora-capture`  有 lib.rs + `[[bin]]`，且 bin 是 `#![no_std]` ⇒ **不能跑**
+        #   `aurora-shell-core` 有 lib.rs + `[[bin]]`，但 bin 不是 no_std  ⇒ **能跑**（25 条）
+        #
+        # 所以只看「有没有 bin」会误判 `aurora-shell-core`。
+        # 真正要问的是：**这个包的任何编译目标里，有没有带自带 `#[panic_handler]` 的**。
+        if "[[bin]]" in t:
+            main = src / "main.rs"
+            if main.is_file():
+                mt = main.read_text(encoding="utf-8", errors="replace") if main.is_file() else ""
+                # bin 自带 panic_handler 或 no_std ⇒ 不能跑
+                if "no_std" in mt or "panic_handler" in mt:
+                    return (False, name)
+        return (True, name)
+
+    member_pkgs: dict[str, bool] = {}
+    for member in members:
+        ok, name = crate_is_host_testable(member)
+        if name:
+            member_pkgs[name] = ok
+
+    # G1：能跑的必须在 PACKAGES
+    for name, ok in sorted(member_pkgs.items()):
+        if ok and name not in packages:
+            bad.append(f"{name}（能跑宿主测试）不在 PACKAGES 里 —— 它的测试不会进基线")
+
+    # G2：PACKAGES 里的必须能跑
+    for pkg in packages:
+        if pkg in member_pkgs and not member_pkgs[pkg]:
+            bad.append(f"PACKAGES 里的 {pkg!r} 是 `#![no_std]` 二进制，"
+                       "`cargo test` 会报 duplicate lang item panic_impl")
+    return bad
+
+
 def check_doc_numbers() -> list[str]:
     script = ROOT / "tools" / "gen_baseline_snapshot.py"
     if not script.is_file():
@@ -10333,6 +10445,9 @@ def do_check(elf: Path | None) -> int:
         "check-syscall-abi-arms": lambda: check_syscall_abi_arms(),
         "check-capacity-baseline": lambda: check_capacity_baseline(),
         "check-ktest-anchors": lambda: check_ktest_anchors(),
+                # **ADR-437**：`PACKAGES` 与 workspace 成员双向对账。
+        # 三次漏统（ADR-390/435/436）的共同原因是「新增包时忘了加」。
+        "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),
         "check-aurorafs-format": lambda: check_aurorafs_format(),
