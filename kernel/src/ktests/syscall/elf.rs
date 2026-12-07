@@ -708,6 +708,7 @@ fn t_probe_ring3() -> bool {
     }
     let f0 = mm::free_frames();
     let va0 = mm::reservation_count();
+    let mv0 = crate::resource::live_of(crate::user::MOD_USER);
     let lv0 = crate::handle::live();
     let v0 = crate::vmo::vmo_count();
     let loaded = match user::load(PROBE_ELF) {
@@ -981,7 +982,11 @@ fn t_probe_ring3() -> bool {
     mm::release_va(mbox_va.0);
     let f1 = mm::free_frames();
     let va1 = mm::reservation_count();
-    let base_ok = drained && preaped && jdel && f1 == f0 && va1 == va0
+    let mv1 = crate::resource::live_of(crate::user::MOD_USER);
+    // **ADR-395**：用 MOD_USER 活帧而不是全局 free_frames。
+    // 全局计数在 ktests 窗口里会被并发 worker/tick 污染（q2 先例）；
+    // 而本用例真正要证的是「我们装的容器帧全部还了」。
+    let base_ok = drained && preaped && jdel && mv1 == mv0 && va1 == va0
         && crate::handle::live() == lv0 && crate::vmo::vmo_count() == v0
         && crate::proc::proc_residual().0 == 0 && crate::proc::job_residual().0 == 0
         && mm::aspace_count() == 0;
@@ -1045,6 +1050,7 @@ fn t_two_containers() -> bool {
     // 但判据从此不依赖那道闸还在。
     let h0 = crate::handle::live();
     let f0 = mm::free_frames();
+    let mv0 = crate::resource::live_of(crate::user::MOD_USER);
     let va0 = mm::reservation_count();
     let act0 = sched::stats().2;
     // 两份**同时**装着：第二次 load 不许因为第一份还活着就失败
@@ -1129,9 +1135,18 @@ fn t_two_containers() -> bool {
     let dp = crate::ktests::common::drain_reap_for(tp);
     let f1 = mm::free_frames();
     let va1 = mm::reservation_count();
+    // **ADR-395 诊断**：直接读 MOD_USER 名下活着的帧数。
+    // 回零 ⇒ 帧已归还（那是 free_frames 口径问题）；不回零 ⇒ 真泄漏。
+    let mv1 = crate::resource::live_of(crate::user::MOD_USER);
+    if mv1 != mv0 {
+        crate::log_fatal!(
+            "2box: MOD_USER 活帧 {} -> {} (差 {})",
+            mv0, mv1, mv1 as i64 - mv0 as i64
+        );
+    }
     // **比基线，不比 0**（§463）。两份容器各自名下的句柄都要收掉：多一格是漏关，
     // 少一格是误清别人的表项，两种都红。
-    let base_ok = dh && dp && f1 == f0 && va1 == va0 && sched::stats().2 == act0
+    let base_ok = dh && dp && mv1 == mv0 && va1 == va0 && sched::stats().2 == act0
         && crate::handle::live() == h0;
     crate::log_info!(
         "2box(P7): 同时装=(hello段{} probe段{} 地址互不相同{}) 各读各的=(hello魔数{:#x} probe魔数{:#x} 判据{}) 各自条数=(hello{}>=装载{}+1 probe{}>=装载{}+1) 生效位={} 都跑过=(h{} p{}) 完成标记=(h{} p{}) 收场=(dh{} dp{} free{}->{} va{}->{} active{}->{})",

@@ -2404,6 +2404,7 @@ fn t_process_startup() -> bool {
     }
     let f0 = mm::free_frames();
     let va0 = mm::reservation_count();
+    let mv0 = crate::resource::live_of(crate::user::MOD_USER);
     let c0 = handle::counters();
     let tick_in = apic::ticks();
     let probe = apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2));
@@ -2441,8 +2442,11 @@ fn t_process_startup() -> bool {
     let quota_ok = r[28] == 3 && r[29] == crate::user::E_EXHAUSTED && r[30] == 0 && r[31] == 0;
     // **比基线，不比 0**（§463）。psys 收场必须回到进来时的句柄数：多一格是漏关，
     // 少一格是误清别人的表项，两种都红。
+    // **ADR-395**：用 MOD_USER 活帧代替全局 free_frames。
+    // 全局计数在 ktests 窗口里会被并发 worker/tick 污染（q2 先例）。
+    let mv1 = crate::resource::live_of(crate::user::MOD_USER);
     let base_ok = drained && disc && jdel && handle::live() == h0 && vmo::vmo_count() == 0
-        && mm::free_frames() == f0 && mm::reservation_count() == va0
+        && mv1 == mv0 && mm::reservation_count() == va0
         && mm::aspace_count() == 0 && proc::proc_residual().0 == 0 && proc::job_residual().0 == 0;
     crate::log_info!(
         "psys(P5c-3): 无CREATE拒={} Proc句柄={} 14的Proc别名={} 15停住=(未映射拒{} 句柄{} Blocked{} runs{}) 形状拒且不转移={} 16=(ret{} nhandles{} 新值{:#x} kind{} 三角色{}) 首参={} 放行={} Stale计数={} 18杀={} 页额度=(记{} 超额拒{:#x} 拒后用量{} 退后{}) 收场=(drained{} disc{} jdel{} live{} vmo{} free{}->{} va{}->{} as{})",
