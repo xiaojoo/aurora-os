@@ -20,6 +20,8 @@
 //!
 //! 这些都是「可靠性层」，不在本 ADR 的范围。本 ADR 只证**状态转移本身是对的**。
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::network::tcp::{self, Segment};
 
 /// 连接状态（RFC 793 的 11 个状态，`CLOSED` 用槽的 `used=false` 表示）。
@@ -109,6 +111,19 @@ pub const RETX_BASE_US: u32 = 1_000_000;
 /// 取 1460 = 1500（以太网 MTU）− 20（IP 头）− 20（TCP 头）。
 /// 这是 IPv4 over 以太网的经典值，也是 Linux 在 MTU 1500 链路上的默认 MSS。
 pub const TCP_MSS: u32 = 1460;
+
+/// **ADR-424**：`flight` 钳位计数 —— 合法小负差（SYN 占一格）。
+///
+/// 每个连接握手时都会发生一次（`snd_nxt == iss`、`snd_una == iss+1`），属设计内。
+pub static FLIGHT_CLAMP_TINY: AtomicU32 = AtomicU32::new(0);
+
+/// **ADR-424**：`flight` 钳位计数 —— **异常大负差**（结构性错位）。
+///
+/// **正常路径下应恒为 0。** 非 0 意味着序号来源又分岉了。
+///
+/// 为什么要它：ADR-421 之前那个 20 亿的错位被钳位**静默吞掉**，
+/// 没有计数、没有日志 —— 三次失败才找到它。
+pub static FLIGHT_CLAMP_WILD: AtomicU32 = AtomicU32::new(0);
 
 /// 退避上限：**60 s**（RFC 6298 (2.5)：上限须 ≥ 60 s）。
 pub const RETX_MAX_BACKOFF_US: u32 = 60_000_000;
@@ -365,7 +380,13 @@ impl ConnState {
         // 所以按**有符号**算：`snd_nxt < snd_una` 时在途量是 0（没有未确认的数据）。
         let una = self.cc.snd_una();
         let flight = if self.snd_nxt.wrapping_sub(una) > 0x8000_0000 {
-            // 回绕：snd_nxt 在 snd_una 之前 ⇒ 在途为 0
+            // **ADR-424**：拆两类计数。** `0xFFFF_FFFF`（即 -1）是 SYN 占一格的
+            // 合法小负差；其它都是不该发生的结构性错位。
+            if self.snd_nxt.wrapping_sub(una) == 0xFFFF_FFFF {
+                FLIGHT_CLAMP_TINY.fetch_add(1, Ordering::Relaxed);
+            } else {
+                FLIGHT_CLAMP_WILD.fetch_add(1, Ordering::Relaxed);
+            }
             0
         } else {
             self.snd_nxt.wrapping_sub(una)
@@ -807,6 +828,13 @@ impl ConnState {
         // 那正是 ADR-416 第 2 版的 `sent=0`。
         let una = self.cc.snd_una();
         let flight = if self.snd_nxt.wrapping_sub(una) > 0x8000_0000 {
+            // **ADR-424**：拆两类计数。** `0xFFFF_FFFF`（即 -1）是 SYN 占一格的
+            // 合法小负差；其它都是不该发生的结构性错位。
+            if self.snd_nxt.wrapping_sub(una) == 0xFFFF_FFFF {
+                FLIGHT_CLAMP_TINY.fetch_add(1, Ordering::Relaxed);
+            } else {
+                FLIGHT_CLAMP_WILD.fetch_add(1, Ordering::Relaxed);
+            }
             0
         } else {
             self.snd_nxt.wrapping_sub(una)

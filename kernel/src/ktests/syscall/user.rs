@@ -2836,6 +2836,48 @@ fn t_tcp_conn() -> bool {
         ok = false;
     }
 
+
+    // ---- ⑪ **ADR-424**：`flight` 钳位分类计数（判据 F1–F3）
+    //
+    // 钳位本意是处理 SYN 占一格那种 **1 字节**负差，但它把 ADR-421 那个 **20 亿**的
+    // 结构性错位也一起吞掉了 —— 而且**静默**（无计数、无日志），三次失败才找到。
+    // 本段验「两类各自计数」。
+    let tiny0 = tcp_conn::FLIGHT_CLAMP_TINY.load(core::sync::atomic::Ordering::Relaxed);
+    let wild0 = tcp_conn::FLIGHT_CLAMP_WILD.load(core::sync::atomic::Ordering::Relaxed);
+    // **F1**：握手形状（`snd_nxt == iss`、`una == iss+1`）⇒ TINY 增加
+    let mut fc = tcp_conn::ConnState::connect(0x3000_0000);
+    fc.state = tcp_conn::State::Established;
+    fc.snd_nxt = fc.iss;   // 故意造 -1
+    let _ = fc.can_send();
+    let tiny1 = tcp_conn::FLIGHT_CLAMP_TINY.load(core::sync::atomic::Ordering::Relaxed);
+    let f1 = tiny1 > tiny0;
+    // **F2**：结构性错位（差 20 亿）⇒ WILD 增加
+    let mut fw = tcp_conn::ConnState::connect(0x4000_0000);
+    fw.state = tcp_conn::State::Established;
+    // **ADR-424 纠正**：必须让差值 **> 0x8000_0000** 才会进钳位分支。
+    // 第一版用 `snd=0x8aae9116 una=0x10000104`，实测差 = `0x7aae9012`（**小于**阈值），
+    // 于是根本不进钳位 —— 那是**判据构造错**，不是实现错。
+    fw.snd_nxt = 0x1000_0104;   // 比 una 小一点点
+    { use host_tcp::cc::CongestionOps; fw.cc.set_snd_una(0x8aae_9116); }
+    let _ = fw.can_send();
+    let wild1 = tcp_conn::FLIGHT_CLAMP_WILD.load(core::sync::atomic::Ordering::Relaxed);
+    let f2 = wild1 > wild0;
+    // **F3**：正常连接（同源）**不产生 WILD**
+    let mut fn2 = tcp_conn::ConnState::connect(0x5000_0000);
+    fn2.state = tcp_conn::State::Established;
+    fn2.snd_nxt = fn2.iss.wrapping_add(1);
+    { use host_tcp::cc::CongestionOps; fn2.cc.set_snd_una(fn2.snd_nxt); }
+    let _ = fn2.can_send();
+    let wild2 = tcp_conn::FLIGHT_CLAMP_WILD.load(core::sync::atomic::Ordering::Relaxed);
+    let f3 = wild2 == wild1;
+    let clamp_ok = f1 && f2 && f3;
+    crate::log_info!("tcp-conn-clamp: F1={} F2={} F3={} tiny={}->{} wild={}->{}->{}",
+        f1, f2, f3, tiny0, tiny1, wild0, wild1, wild2);
+    if !clamp_ok {
+        crate::log_fatal!("tcp-conn: 钳位计数不对 F1={} F2={} F3={}", f1, f2, f3);
+        ok = false;
+    }
+
     // ---- ⑥ 对端 FIN ⇒ CLOSE_WAIT，rcv_nxt 前进一格
     let before_fin = srv.rcv_nxt;
     let fin = tcp::Segment {
