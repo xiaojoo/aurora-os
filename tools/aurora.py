@@ -10350,6 +10350,8 @@ def do_check(elf: Path | None) -> int:
         "check-ktest-frame-baseline": lambda: check_ktest_frame_baseline(),
         # **ADR-399**：ktests 收场不许用 drained_or_free 的弱分支。
         "check-ktest-drained-predicate": lambda: check_ktest_drained_predicate(),
+        # **ADR-408**：用户态探针不许用 0 号当 exit。
+        "check-probe-exit": lambda: check_ktest_probe_exit(),
     }
     rc = 0
     for name, fn in gates.items():
@@ -10517,6 +10519,65 @@ def check_ktest_drained_predicate() -> list[str]:
             bad.append(
                 f"{rel}: allow 登记 {want} 处，实际只剩 {got} 处 —— 请把账面收紧到 {got}（ADR-399 棘轮）"
             )
+    return bad
+
+
+
+def check_ktest_probe_exit() -> list[str]:
+    """**ADR-408**：用户态探针不许用 0 号当 exit。
+
+    ## 为什么要有这一格
+
+    ADR-407 实测揪出一个**假通过**：
+
+    ```rust
+    // SAFETY: 0 号不返回。
+    unsafe { sys1(0, 0) };
+    ```
+
+    `SYS_EXIT` 是 **3 号**（`kernel/src/sched/user.rs:444`），0 号落进 `nosys()` 兜底。
+    于是探针进了 `loop { spin_loop() }` **永远不退**，靠 `wait_for_task` 的
+    **窗口超时**被当成「跑完了」。
+
+    **`user/sseprobe` 因此从 ADR-393 起一直是假通过。**
+
+    ## 判据
+
+    `user/**` 里若某行含 `sys1(0` 或 `sys1(0,`，且不在 `ALLOW` 里，就红。
+    注释行不算（说明文字里提它是正常的 —— 本片自己就在注释里写了那行）。
+
+    ## 这一格不是什么
+
+    它**不判**「写完 done 后该自旋还是该 exit」—— 那是语义（ADR-407 §6.3 记了：
+    真 exit 会让用户页被 reap，内核读不到槽）。它只防「用错号」。
+    """
+    bad: list[str] = []
+    user_dir = ROOT / "user"
+    allow: dict[str, tuple[str, int]] = {}
+    seen: dict[str, int] = {}
+    for path in sorted(user_dir.rglob("*.rs")):
+        rel = path.relative_to(user_dir).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
+            if "sys1(0" not in line:
+                continue
+            if line.lstrip().startswith("//"):
+                continue
+            if rel in allow:
+                seen[rel] = seen.get(rel, 0) + 1
+                continue
+            bad.append(
+                f"{rel}:{n} 用 0 号当 exit —— `SYS_EXIT` 是 3 号（ADR-408）：{line.strip()[:70]}"
+            )
+    for rel, (_reason, want) in sorted(allow.items()):
+        got = seen.get(rel, 0)
+        if got > want:
+            bad.append(f"{rel}: allow 登记 {want} 处，实际 {got} 处 —— 新增的必须改掉（ADR-408 棘轮）")
+        elif got < want:
+            bad.append(f"{rel}: allow 登记 {want} 处，实际只剩 {got} 处 —— 请把账面收紧到 {got}（ADR-408 棘轮）")
     return bad
 
 
