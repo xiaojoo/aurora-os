@@ -31864,3 +31864,72 @@ check-module-interfaces: 环内边 network->security 站点数 3 > 登记 2
 3. **不做时间戳/ECN 选项保留**（cookie 的固有代价）。
 4. **变异验证前必须先 `cargo build` 确认 `Finished`**（§677f）。
 5. 真机 0/51。
+
+## 678. 尝试把窗口闸接进发送路径 —— **未完成，已回退**（ADR-416，2026-12-07）
+
+### 678a 想做什么
+
+`tcp_send_payload`（`socket.rs:848`）**直接改 `st.snd_nxt`**，绕过 `win.on_send()`。
+于是 `SendWindow::in_flight()` 永远是 0，ADR-414 的判定点从没生效过。
+
+本片想加一道闸：`if payload_len > st.usable_to_send() { return Err(E_AGAIN) }`。
+
+### 678b 实测：连试四版，全部失败
+
+| 版本 | 做法 | 结果 |
+|---|---|---|
+| 1 | `st.win.on_send(n)`，然后 `st.snd_nxt = st.win.snd_nxt` | **`t_tcp_syscall` 红**：`snd_nxt 2402455529 -> 268435467`（一步退回初值）|
+| 2 | 先 `win.snd_nxt = st.snd_nxt` 再推进 | **`sent=0`**：窗口永远满 |
+| 3 | 再把 `win.snd_una = st.snd_nxt` | **`sent=64000 rounds=64`**：窗口永远满不了 |
+| 4 | `usable_to_send()` 改用 `cc.snd_una()` | **三个用例同时红**：`t_tcp_conn`、`t_idle_drain`、`t_tcp_syscall` |
+
+**四版全部回退。基线 `ktests 158/158` 已恢复（实测）。**
+
+### 678c 根因：**序号状态有两份，各自演进**
+
+`ConnState` 有一对 `snd_nxt`，`SendWindow` 有另一对 `snd_una`/`snd_nxt`。
+**它们从来没有统一来源**：
+- `ConnState::snd_nxt` 在握手、发送、FIN 各处被改；
+- `SendWindow::snd_nxt` 只在 `on_send` 里动，而 `on_send` **从没被产品路径调过**；
+- `SendWindow::snd_una` 只在 `on_ack_segment` 里动，而**产品 ACK 路径也没接它**。
+
+于是任何「同步一下」的补丁都只能治一头：
+
+| 补丁 | 治了 | 坏了 |
+|---|---|---|
+| 同步 `win.snd_nxt` | `in_flight` 有值 | 覆盖了连接的 `snd_nxt` |
+| 同步 `win.snd_una` | 首次发送不误判 | 每次发送都把在途量归零 |
+| 改用 `cc.snd_una()` | 不再有第二份 `snd_una` | 但 `cc` 的 `snd_una` 在产品路径上也**从没被 ACK 推进过** |
+
+**这不是「再试一版就能成」的问题，是结构问题。**
+
+### 678d 正确做法（下一片该做的，三步是一件事）
+
+1. `ConnState::snd_nxt` / `snd_una` 改成**转发到 `win`**（或直接删掉，全用 `win`）；
+2. 产品 ACK 路径调 `win.on_ack_segment()`（现在没调）；
+3. 那时 `usable_to_send()` 才有意义。
+
+**本片试图只做第 0 步（加个 if），而那个 if 依赖的两个值都不可信。**
+
+### 678e 为什么记成「未完成」而不是「部分完成」
+
+本片**没有留下任何代码改动** —— 四版全回退。
+所以它不是「做了一半」，是「**试了，发现前提不成立，退回去记清楚**」。
+
+**ADR-414 那个判定点仍然是「存在但未生效」** —— 这一点没有因为本片而改变。
+
+### 678f 一条方法论收获
+
+**「加一个 if」看起来是最小改动，但它依赖的每个值都要先可信。**
+
+本片四版失败的共同形状：**每次都在补一个不可信的值**，而没有先问「这两个序号为什么会有两份」。
+
+下次遇到「判定点已存在但未生效」，**先查它的输入来自哪里、那来源是否被维护**，
+再决定是「接线」还是「先统一状态」。
+
+### 678g 未决
+
+1. **序号状态统一**（§678d 三步）—— 本片暴露的真问题，独立一片。
+2. **产品 ACK 路径接 `on_ack_segment`** —— 与 1 同源。
+3. **`usable_to_send()` 仍是「存在但未生效」**。
+4. 真机 0/51。
