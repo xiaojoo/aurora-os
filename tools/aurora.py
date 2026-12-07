@@ -10304,6 +10304,8 @@ def do_check(elf: Path | None) -> int:
         "check-known-limitations-fresh": lambda: check_known_limitations_fresh(),
         # **ADR-395**：ktests 里不许用全局 `free_frames()` 做基线。
         "check-ktest-frame-baseline": lambda: check_ktest_frame_baseline(),
+        # **ADR-399**：ktests 收场不许用 drained_or_free 的弱分支。
+        "check-ktest-drained-predicate": lambda: check_ktest_drained_predicate(),
     }
     rc = 0
     for name, fn in gates.items():
@@ -10396,6 +10398,80 @@ def check_ktest_frame_baseline() -> list[str]:
         elif got < want:
             bad.append(
                 f"{rel}: allow 登记 {want} 处，实际只剩 {got} 处 —— 请把账面收紧到 {got}（ADR-395 棘轮）"
+            )
+    return bad
+
+
+
+def check_ktest_drained_predicate() -> list[str]:
+    """**ADR-399**：ktests 收场不许用 `drained_or_free` 的**弱分支**。
+
+    ## 为什么要有这一格
+
+    `common.rs:85` 的 `drained_or_free` 有三个分支，第一个是：
+
+    ```rust
+    crate::sched::reap_released() > rel0   // 任何任务被回收就为真
+    ```
+
+    **它是本仓自己记过的弱判据**（`common.rs` 的 `drain_reap_for` 注释、ADR-395 §3）。
+    实测代价：ADR-394 那一轮把三条用例的「没等到」读成「帧泄漏」，
+    整整一轮在查不存在的内存泄漏。
+
+    ## 判据
+
+    在 `kernel/src/ktests/**` 里，若某行调用 `drained_or_free(`，且该文件不在 `ALLOW` 里，就红。
+    `common.rs` 自己（定义处）不算 —— 那是定义不是使用。
+
+    `ALLOW` 的每个条目带**站点数**，进棘轮：只许减不许增（ADR-044/396 同形）。
+
+    ## 这一格不是什么
+
+    它**不判** `drain_reap_for` 用得对不对 —— 那是语义，门禁只认文本。
+    它防的是「下一个人又用弱判据，然后再花一轮去查不存在的问题」。
+    """
+    bad: list[str] = []
+    kt = ROOT / "kernel" / "src" / "ktests"
+    # **欠账清单，不是豁免清单**：每条写清为什么暂时留着，站点数进棘轮。
+    allow: dict[str, tuple[str, int]] = {
+        "memory/mm.rs": ("3 处（t_aspace_create_switch_destroy / t_handle_transfer / "
+                         "t_vmo_syscalls 的收场）；当前稳定通过，未逐项验证是否该换 drain_reap_for", 3),
+        "storage/fs_open.rs": ("2 处（fileprobe 收场 + import）；当前稳定通过，未逐项验证", 2),
+        "syscall/sync.rs": ("2 处（t_syncprobe 之前的等待辅助 + import）；当前稳定通过，未逐项验证", 2),
+        "syscall/elf.rs": ("1 处（import 行，t_probe_ring3 已改用 drain_reap_for）；"
+                          "import 待清理", 1),
+    }
+    seen: dict[str, int] = {}
+    for path in sorted(kt.rglob("*.rs")):
+        rel = path.relative_to(kt).as_posix()
+        if rel == "common.rs":
+            continue  # 定义处，不算使用
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
+            if "drained_or_free" not in line:
+                continue
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            if rel in allow:
+                seen[rel] = seen.get(rel, 0) + 1
+                continue
+            bad.append(
+                f"{rel}:{n} 用了 drained_or_free 的弱分支 —— 改用 drain_reap_for(本任务)（ADR-399）："
+                f"{line.strip()[:70]}"
+            )
+    for rel, (_reason, want) in sorted(allow.items()):
+        got = seen.get(rel, 0)
+        if got > want:
+            bad.append(
+                f"{rel}: allow 登记 {want} 处，实际 {got} 处 —— 新增的必须改掉，不许加进 allow（ADR-399 棘轮）"
+            )
+        elif got < want:
+            bad.append(
+                f"{rel}: allow 登记 {want} 处，实际只剩 {got} 处 —— 请把账面收紧到 {got}（ADR-399 棘轮）"
             )
     return bad
 
