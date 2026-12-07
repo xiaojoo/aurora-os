@@ -1798,6 +1798,12 @@ fn t_handle_vmo_release() -> bool {
     // ⑥ 锁序零违规：这一格是"释放在锁外"那条裁决的正向证人（搬进锁内就是 35→20，当场 L4）
     let ls1 = sync::stats();
     let lock_ok = ls1.order_violations == ls0.order_violations && ls1.reentrant_hits == ls0.reentrant_hits;
+    // **ADR-397 已核实：这里的全局 free_frames 是可信的。**
+    //
+    // 与 ADR-395 那三处的关键差异：那里跑在有 tick 的窗口里，这里跑在关中断窗口内。
+    // 连运 4 次读数完全一致（free 95645->95645，MOD_VMO 活帧=10）—— 那是「可重现」，
+    // 不是「恰好过了」。改成 live_of 反而会松：MOD_VMO 活帧是 10 而不是 0（别的用例还在用），
+    // 用它做「回基线」的判据会比全局计数更松。
     let base_ok = handle::live() == lv0 && vmo::vmo_count() == 0 && mm::free_frames() == f0;
     crate::log_info!(
         "hvmo(P4): dup共享={} close一个还活着={} 两个都close才还={} revoke={} 类型拒={} 锁序=(viol{}->{}/reent{}->{}) 基线=(live{}->{} free{}->{})",
