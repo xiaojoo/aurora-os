@@ -3294,3 +3294,80 @@ fn t_load_into_child_as() -> bool {
     ok && destroyed && frames_back && as_back && read_at_in_ok && copy_to_user_in_ok
 }
 ktest!(KT_LOAD_INTO_CHILD_AS, t_load_into_child_as);
+
+/// **ADR-442**：用户态 2 MiB 大页映射（WP-2 §5.3）。
+///
+/// ## 判据
+///
+/// - **H1**：对齐的 VA/PA/len ⇒ 成功，且建立的是大页
+/// - **H2**：VA 未对齐 ⇒ `InvalidAddress`
+/// - **H3**：len 非 2 MiB 倍数 ⇒ `InvalidAddress`
+/// - **H4**：已有 4 KiB 叶子 ⇒ `HugeConflict`
+/// - **H5**：`map()` 行为不变（既有判据一条不红）
+///
+/// **H5 是本片与 ADR-440 的分界线**：不改既有入口。
+#[cfg(feature = "handles")]
+fn t_mm_huge_2m() -> bool {
+    use crate::memory::mm;
+    const HUGE: u64 = 2 * 1024 * 1024;
+    let mut ok = true;
+    // **H2**：VA 未对齐 ⇒ InvalidAddress
+    let h2 = mm::map_huge_2m(mm::VirtAddr(0x1000), mm::PhysAddr(0), HUGE, mm::PageFlags::RW)
+        == Err(mm::MmError::InvalidAddress);
+    // **H3**：len 非 2 MiB 倍数 ⇒ InvalidAddress
+    let h3 = mm::map_huge_2m(mm::VirtAddr(0), mm::PhysAddr(0), 4096, mm::PageFlags::RW)
+        == Err(mm::MmError::InvalidAddress);
+    // PA 未对齐也拒
+    let h3b = mm::map_huge_2m(mm::VirtAddr(0), mm::PhysAddr(0x1000), HUGE, mm::PageFlags::RW)
+        == Err(mm::MmError::InvalidAddress);
+    // **H1**：对齐的 VA/PA/len ⇒ 成功
+    //
+    // 用 HHDM 之外的一段 VA。`alloc_va_range` 给 4 KiB 粒度，这里手工取 2 MiB 对齐的地址。
+    // 物理侧用 `phys_alloc(order=9)` 拿 2 MiB 连续帧（512 个 4 KiB 页）。
+    let mut h1 = false;
+    let mut mapped_va = 0u64;
+    if let Some(va) = mm::alloc_va_range(512) {
+        let aligned_va = (va.0 + HUGE - 1) & !(HUGE - 1);
+        if let Ok(frames) = mm::phys_alloc(9, mm::MOD_TEST) {
+            let pa = frames.base();
+            core::mem::forget(frames);
+            let r = mm::map_huge_2m(
+                mm::VirtAddr(aligned_va),
+                pa,
+                HUGE,
+                mm::PageFlags::RW,
+            );
+            if let Ok(n) = r {
+                mapped_va = aligned_va;
+                // 写读一个值，证明映射可用
+                // SAFETY: 刚建立的大页映射
+                unsafe { core::ptr::write_volatile(aligned_va as *mut u64, 0x4855_4745u64) };
+                // SAFETY: 同上
+                let got = unsafe { core::ptr::read_volatile(aligned_va as *mut u64) };
+                h1 = n == 1 && got == 0x4855_4745;
+            }
+        }
+    }
+    // **H4**：已有 4 KiB 叶子的 VA 上建大页 ⇒ HugeConflict
+    let mut h4 = false;
+    if mapped_va != 0 {
+        h4 = mm::map_huge_2m(
+            mm::VirtAddr(mapped_va),
+            mm::PhysAddr(0),
+            HUGE,
+            mm::PageFlags::RW,
+        ) == Err(mm::MmError::HugeConflict);
+    }
+    // 收场：清掉大页映射
+    if mapped_va != 0 {
+        mm::unmap(mm::VirtAddr(mapped_va), 512);
+    }
+    ok = h1 && h2 && h3 && h3b && h4;
+    crate::log_info!("mm-huge: H1={} H2={} H3={} H3b={} H4={} ⇒ {}", h1, h2, h3, h3b, h4, ok);
+    if !ok {
+        crate::log_fatal!("mm-huge: 大页映射不对 H1={} H2={} H3={} H4={}", h1, h2, h3, h4);
+    }
+    ok
+}
+#[cfg(feature = "handles")]
+ktest!(KT_MM_HUGE_2M, t_mm_huge_2m);

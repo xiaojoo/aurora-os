@@ -1269,6 +1269,62 @@ fn map_image_range(lo: u64, hi: u64, flags: PageFlags, phys_lo: u64) -> Result<(
     Ok(())
 }
 
+/// **ADR-442：用态 2 MiB 大页映射（WP-2 §5.3）。**
+///
+/// ## 为什么不让 `map()` 自动大页
+///
+/// `map()` 只铺 4 KiB 叶子，而且会**主动拒绝**落在已有大页内的 VA（`:1481` 的 `HugeConflict`）。
+/// 把它改成自动选粒度会动到所有调用方。
+///
+/// ## 为什么不合格就拒绝而不退化到 4 KiB
+///
+/// 文档 §5.3 说「边界不足时退化为标准页」。**本片不做退化**：
+/// 自动退化会让调用方拿到「成功」但**不知道实际粒度**，
+/// 而「大页真的生效」必须是可判据的事实。
+/// **与 ADR-441 「回 1 而不是假装有队列」是同一条纪律。**
+///
+/// 退化策略留作未决 —— 它需要调用方显式选择（`TryHuge` vs `MustHuge`）。
+pub fn map_huge_2m(
+    va: VirtAddr,
+    pa: PhysAddr,
+    len: u64,
+    flags: PageFlags,
+) -> Result<usize, MmError> {
+    const HUGE: u64 = 2 * 1024 * 1024;
+    if !is_ready() {
+        return Err(MmError::NotInit);
+    }
+    // 三个必要条件：VA 对齐、PA 对齐、len 是大页整数倍
+    if (va.0 % HUGE) != 0 || (pa.0 % HUGE) != 0 || len == 0 || (len % HUGE) != 0 {
+        return Err(MmError::InvalidAddress);
+    }
+    if VirtAddr::new(va.0).is_none() {
+        return Err(MmError::InvalidAddress);
+    }
+    let n = (len / HUGE) as usize;
+    let _g = vmm();
+    for k in 0..n {
+        let a = va.0 + (k as u64) * HUGE;
+        let p = pa.0 + (k as u64) * HUGE;
+        // 已有 4 KiB 叶子的 VA 不能被大页覆盖 —— 那会静默丢掉已有映射
+        if is_mapped(a) {
+            for j in 0..k {
+                clear_leaf(VirtAddr(va.0 + (j as u64) * HUGE));
+            }
+            return Err(MmError::HugeConflict);
+        }
+        if let Err(e) = map_huge(a, p, flags) {
+            for j in 0..k {
+                clear_leaf(VirtAddr(va.0 + (j as u64) * HUGE));
+            }
+            return Err(e);
+        }
+        tlb_invalidate(a);
+    }
+    MAP_CALLS.fetch_add(1, Ordering::Relaxed);
+    MAPPED_PAGES.fetch_add(n * (HUGE as usize / PAGE), Ordering::Relaxed);
+    Ok(n)
+}
 fn map_huge(va: u64, phys: u64, flags: PageFlags) -> Result<(), MmError> {
     set_leaf(va, phys | flags.bits() | P_HUGE, true, flags.user)
 }
