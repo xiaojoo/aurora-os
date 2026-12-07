@@ -552,6 +552,11 @@ pub(crate) fn handle_err(e: crate::capability::handle::HErr) -> u64 {
         HErr::NoSuch | HErr::Stale => E_BAD_HANDLE,
         HErr::NotOwner | HErr::Denied => E_DENIED,
         HErr::Exhausted => E_EXHAUSTED,
+        // **ADR-429：并发写隔离** —— 同路径已有写者在写。
+        //
+        // **为什么不是 `E_DENIED`**：调用方没做错什么，它只是碰上了
+        // 一个正在进行的写。`E_AGAIN`是「稍后再试」的正确语义。
+        HErr::Busy => E_AGAIN,
         // 块设备/VFS 的盘失败对用户统一 `-7`（用户裁决 2026-11-16，BACKLOG §364）：
         // 分区越界、设备报错、超时/取消都从 `BlockError` 原样上来，不再降级成"参数坏了"(-2)。
         // 旧口径曾是 -2（避免 10 号旧调用方的返回集合变宽）；全仓没有一格钉 -2，这次换掉。

@@ -52,6 +52,8 @@ pub enum BufError {
     TooLarge,
     /// 没有待提交的数据
     Empty,
+    /// **ADR-429**：同路径已被另一个写者占用（并发写隔离）。
+    Busy,
 }
 
 struct Slot {
@@ -98,6 +100,20 @@ pub fn open(path: &[u8]) -> Result<u8, BufError> {
         return Err(BufError::TooLarge);
     }
     let mut t = TABLE.lock();
+    // **ADR-429：同路径独占。**
+    //
+    // 之前只把路径拷进槽里，**从不检查是否已被别的槽占用**。
+    // 两个句柄打开同一路径 ⇒ 各占一槽 ⇒ 各自 append ⇒
+    // **`close` 时后写者整份覆盖先写者**，且没有任何错误 ——
+    // 那是**静默数据丢失**，不是「顺序不确定」。
+    //
+    // **为什么是拒绝而不是合并**：合并会让「谁也没写这个完整内容」
+    // 变成提交结果，语义含混。**「知道失败」比「悄悄合并」好**。
+    if t.get().slots.iter().any(|s| {
+        s.used && s.path_len == path.len() && s.path[..s.path_len] == *path
+    }) {
+        return Err(BufError::Busy);
+    }
     let Some(idx) = t.get().slots.iter().position(|s| !s.used) else {
         return Err(BufError::NoSlot);
     };

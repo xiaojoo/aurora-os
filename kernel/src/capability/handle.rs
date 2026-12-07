@@ -159,6 +159,8 @@ pub enum HErr {
     Stale,
     NotOwner,
     Denied,
+    /// **ADR-429**：同路径已有另一个写者在写（并发写隔离）。
+    Busy,
     Exhausted,
     /// 块设备失败。ABI 表里还没有 EIO 码，先按 `-2` 带出去并**记日志点名成因**（BACKLOG 待批）。
     Io(FsError),
@@ -175,6 +177,7 @@ impl HErr {
             HErr::Stale => "世代不符",
             HErr::NotOwner => "不是主人",
             HErr::Denied => "权限/撤销",
+            HErr::Busy => "路径正被写",
             HErr::Exhausted => "表满",
             HErr::Io(_) => "块设备失败",
             #[cfg(feature = "fs-open")]
@@ -1723,6 +1726,7 @@ fn note(err: HErr) -> HErr {
         HErr::Stale => t.c.stale += 1,
         HErr::NotOwner => t.c.not_owner += 1,
         HErr::Denied => t.c.denied += 1,
+        HErr::Busy => t.c.denied += 1,
         HErr::Exhausted => t.c.exhausted += 1,
         HErr::Io(_) => t.c.denied += 1,
         #[cfg(feature = "fs-open")]
@@ -2644,11 +2648,16 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
         let wslot = match aurora_existing {
             Some(slot) => slot,
             None => {
-                let Some(fresh) = open_write_buffer(&name[..name_len])
-                else {
-                    return Err(HErr::Denied);
-                };
-                fresh
+                // **ADR-429：并发写隔离。** 同路径已被另一个写者占用时，
+                // `writebuf::open` 回 `Busy`。那不是「调用方做错了」，
+                // 而是「碰上了一个正在进行的写」。
+                //
+                // **为什么不能一律 `Denied`**：那会让调用方以为自己没权限，
+                // 而实际只需重试。`Again`→`E_AGAIN`是「稍后再试」的正确语义。
+                match open_write_buffer(&name[..name_len]) {
+                    Some(fresh) => fresh,
+                    None => return Err(HErr::Busy),
+                }
             }
         };
         // **把槽号写回表项**（ADR-336 的提交点靠 `close` 拿它）。

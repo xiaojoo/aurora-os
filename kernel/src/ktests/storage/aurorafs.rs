@@ -1449,3 +1449,60 @@ fn t_aurorafs_user_write() -> bool {
 
 #[cfg(feature = "aurorafs-rw")]
 ktest!(KT_AURORAFS_USER_WRITE, t_aurorafs_user_write);
+
+/// **ADR-429**：写缓冲按路径独占 —— 并发写隔离。
+///
+/// ## 为什么这条判据必须存在
+///
+/// 计划文档 §8.3 自己列着「`fs_open` 的『先探测再提交』不是原子的，多进程同路径写有窗口」。
+///
+/// 实测：`writebuf::open` 占槽时**只把路径拷进槽里，从不检查该路径是否已被占用**。
+/// 两个句柄打开同一路径 ⇒ 各占一槽 ⇒ 各自 append ⇒ **`close` 时后写者整份覆盖先写者**，
+/// 且**没有任何错误**。那是静默数据丢失，不是「顺序不确定」。
+///
+/// ## 判据
+///
+/// - **C1**：同路径第二次 `open` 返回 `Busy`
+/// - **C2**：不同路径互不影响
+/// - **C3**：第一个 `release` 后，同路径能再次 `open`
+/// - **C4**：被拒的写者不产生任何槽（`used_slots` 不增）
+///
+/// **C2 与 C4 是承重判据**：C2 防「一刀切锁死」，C4 防「拒了但还是占了槽」。
+///
+/// **负样本**：去掉 `open` 里的路径独占检查 ⇒ C1/C4 变红。
+#[cfg(feature = "aurorafs-rw")]
+fn t_aurorafs_writebuf_exclusive() -> bool {
+    use crate::filesystem::aurorafs_writebuf as wb;
+    let mut ok = true;
+    // 先清场：确保从空表开始（前面的用例可能留槽）
+    let base = wb::used_slots();
+    // **C1/C4**：同路径第二次 open ⇒ Busy，且槽数不增
+    let a = wb::open(b"/excl-a.txt");
+    let a_ok = a.is_ok();
+    let before_b = wb::used_slots();
+    let b = wb::open(b"/excl-a.txt");
+    let after_b = wb::used_slots();
+    let c1 = matches!(b, Err(wb::BufError::Busy));
+    let c4 = after_b == before_b;
+    // **C2**：不同路径互不影响
+    let c = wb::open(b"/excl-b.txt");
+    let c2 = c.is_ok();
+    // **C3**：释放后能再次 open
+    let c3 = if let Ok(slot_a) = a {
+        let _ = wb::release(slot_a);
+        wb::open(b"/excl-a.txt").is_ok()
+    } else { false };
+    // 收场：释放本用例占的槽
+    if let Ok(s) = c { let _ = wb::release(s); }
+    let _ = base;
+    let ok_all = a_ok && c1 && c2 && c3 && c4;
+    crate::log_info!("aurorafs-wbuf-excl: C1={} C2={} C3={} C4={} base={} before={} after={} ⇒ {}",
+        c1, c2, c3, c4, base, before_b, after_b, ok_all);
+    if !ok_all {
+        crate::log_fatal!("aurorafs-wbuf-excl: 同路径未独占 C1={} C2={} C3={} C4={}", c1, c2, c3, c4);
+        ok = false;
+    }
+    ok
+}
+#[cfg(feature = "aurorafs-rw")]
+ktest!(KT_AURORAFS_WBUF_EXCL, t_aurorafs_writebuf_exclusive);

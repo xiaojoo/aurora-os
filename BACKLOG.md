@@ -32861,3 +32861,88 @@ ktests: total=158 passed=157 failed=1
 1. **`wl1`/`wl2` 仍留在 `SendWindow`** —— 它们不是连接序号，留在窗口里是对的。
 2. **周期重登记**：探测后窗口仍 0 则再来一次（已实现，未验「连续多次」）。
 3. 真机 0/51。
+
+## 691. 写缓冲按路径独占（ADR-429，2026-12-08）—— WP-5 并发写隔离补口
+
+### 691a 欠的是什么（实测）
+
+计划文档 §8.3 自己列着这个缺口：
+> | 并发写隔离 | `fs_open` 的「先探测再提交」**不是原子的**，多进程同路径写有窗口 |
+
+**实测代码**：`aurorafs_writebuf::open`（`:96`）占槽时**只把路径拷进槽里**，
+**从不检查该路径是否已被别的槽占用**：
+```rust
+let Some(idx) = t.get().slots.iter().position(|s| !s.used) else { ... };
+t.get().slots[idx].used = true;
+t.get().slots[idx].path[..path.len()].copy_from_slice(path);   // ← 只记录，不检查
+```
+
+**后果**：两个句柄打开同一路径 ⇒ 各占一个槽 ⇒ 各自 append ⇒
+**`close` 时后写者整份覆盖先写者**，且**没有任何错误**。
+
+**这是静默数据丢失**，不是「顺序不确定」。
+
+### 691b 交付
+
+`open` 里加路径独占检查，新增 `BufError::Busy` → `HErr::Busy` → `E_AGAIN`：
+```rust
+if t.get().slots.iter().any(|s| {
+    s.used && s.path_len == path.len() && s.path[..s.path_len] == *path
+}) {
+    return Err(BufError::Busy);
+}
+```
+
+**为什么是 `E_AGAIN` 而不是 `E_DENIED`**：调用方没做错什么，它只是撞上了一个正在进行的写。
+`E_DENIED` 会让它以为自己没权限。
+
+### 691c 为什么是「独占」而不是「合并」
+
+| 方案 | close 时的行为 | 问题 |
+|---|---|---|
+| 合并 | 两份数据一起提交 | 谁也没写这个完整内容，语义含混 |
+| **独占** | 第二个写者直接失败 | 调用方**知道**自己没写成 |
+
+**「知道失败」比「悄悄合并」好** —— 与 ADR-421 的教训一致：静默的错比明说的错危险。
+
+### 691d 四条判据（`ktests` **195/195**）
+
+```
+aurorafs-wbuf-excl: C1=true C2=true C3=true C4=true base=0 before=1 after=1 ⇒ true
+```
+
+| # | 判据 |
+|---|---|
+| C1 | 同路径第二次 `open` 返回 `Busy` |
+| **C2** | **不同路径互不影响** |
+| C3 | 第一个 `release` 后，同路径能再次 `open` |
+| **C4** | **被拒的写者不产生任何槽**（`used_slots` 不增）|
+
+**`before=1 after=1`** —— 被拒的第二个写者**没有占槽**。
+
+### 691e 负样本（C1/C4 精确变红）
+
+让 `open` 不再返回 `Busy`：
+```
+aurorafs-wbuf-excl: C1=false C2=true C3=true C4=false base=0 before=1 after=2 ⇒ false
+ktests: total=195 passed=194 failed=1
+```
+**`after=2`** —— 同一路径占了**两个槽**。那正是「`close` 时后写者覆盖先写者」的直接证据。
+C2/C3 不变，说明它们确实独立。
+
+### 691f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests`（`handles`）| 158/158 | **158/158** |
+| `ktests`（`handles,aurorafs-rw`）| 195/195 | **195/195** |
+| 同路径并发写 | ❌ 静默覆盖 | **✅ `E_AGAIN`** |
+
+### 691g 未决
+
+1. **不做写者排队** —— 直接 `E_AGAIN`，调用方自己重试。
+2. **不做跨进程可见性** —— 槽表本来就是全局的，独占即全局独占。
+3. **WP-5 剩余缺口**：rename/unlink/truncate 已交付（ADR-387），B 树删除、页缓存、
+   崩溃一致性仍未做；§8.2 的 POSIX 提交点偏离（close 才提交）仍是**已声明语义**。
+4. 真机 0/51。
