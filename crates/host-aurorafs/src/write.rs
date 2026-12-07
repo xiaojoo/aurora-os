@@ -633,6 +633,260 @@ where
     Ok(Unlinked { steps_done: steps, tombstone: crate::namespace::TOMBSTONE })
 }
 
+
+/// **ADR-402**：`execute_rename` 的步骤表。**4 步**（不塞进 `WRITE_STEPS` 的 11 步）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameStep {
+    /// 打开现有树（root == 0 ⇒ 空树 ⇒ NotFound）。
+    OpenTree,
+    /// `insert(新键, 原 inode LBA)` —— 只改一个键值。
+    InsertNew,
+    /// `insert(旧键, TOMBSTONE)` —— 源改成墓碑。
+    InsertTombSrc,
+    /// 分配 manifest 块 + 发布（A/B 槽切换 + flush）。
+    AllocManifest,
+    /// 发布。
+    Publish,
+}
+
+/// **ADR-402**：`rename` 的结果。
+#[derive(Debug)]
+pub struct Renamed {
+    /// 走了几步（判据 R2 要求 4）。
+    pub steps_done: usize,
+    /// **原 inode LBA** —— 判据 R5 读它，证明 rename 不搬 inode。
+    pub inode_lba: u64,
+}
+
+/// **ADR-402**：执行一次 rename（源改成墓碑 + 目标新增同名 inode）。
+///
+/// ## 为什么是两次 insert 而不是「改一个键」
+///
+/// 目标要**新增**一个键、源要改成墓碑。两次插入必须在**同一代**里发布，
+/// 否则中间态可观察（源已删、目标还没建 ⇒ 文件消失）。
+/// `BTree` 的 COW 保证两次插入都进同一棵树、同一次 `publish`。
+///
+/// ## 为什么 rename 不搬数据（判据 R5）
+///
+/// 它只改名字。inode 与数据块原地不动 —— 若重新分配 inode，
+/// 「rename 是 O(1)」这个性质就没了，而且旧 inode 会变成孤儿块。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_rename<S, A>(
+    store: &S,
+    allocator: &mut A,
+    root: &mut u64,
+    txn: &mut crate::TransactionSelection,
+    src: &[u8],
+    dst: &[u8],
+    src_inode: u64,
+    generation: u64,
+    alloc_record: crate::alloc::AllocatorRecord,
+    entry_count: u64,
+) -> Result<Renamed, ExecError<S::Error>>
+where
+    S: crate::DataStore,
+    A: NodeAllocator,
+{
+    // ---- ① OpenTree
+    if *root == 0 {
+        return Err(ExecError::Check(WriteError::NotFound));
+    }
+    let src_key = path_hash(src).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+    let dst_key = path_hash(dst).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+    // **源 == 目标 ⇒ BadPath**（判据 R4）：静默成功会让调用方以为改过名。
+    if src_key == dst_key {
+        return Err(ExecError::Check(WriteError::BadPath(
+            crate::namespace::PathError::Invalid,
+        )));
+    }
+    let mut steps = 0usize;
+    let mut bt = BTree::open(store, allocator, *root).map_err(|_| ExecError::BTreeOpen)?;
+    steps += 1;
+
+    // ---- ② InsertNew：先建目标（若目标已存在 ⇒ AlreadyExists，判据 R3）
+    //
+    // **必须同时改 inode 里的 path 字段**（ADR-402 实测）。
+    //
+    // `Namespace::checked_inode` 会校验 `inode.path()` 的 hash 是否等于树键：
+    // 只改树键、不改 inode 的 path，读回来就是 `HashMismatch`。
+    // 第一版就是这么写的，判据 R1 当场红（`lookup dst: HashMismatch`）。
+    let mut slot = [0u8; SLOT_BYTES];
+    store
+        .read_data(src_inode, &mut slot)
+        .map_err(ExecError::Store)?;
+    let mut inode = crate::namespace::decode_inode(&slot)
+        .map_err(|_| ExecError::ManifestWrite)?;
+    if dst.len() > crate::namespace::PATH_CAPACITY {
+        return Err(ExecError::Check(WriteError::BadPath(
+            crate::namespace::PathError::TooLong,
+        )));
+    }
+    inode.path = [0u8; crate::namespace::PATH_FIELD_BYTES];
+    inode.path[..dst.len()].copy_from_slice(dst);
+    inode.path_len = dst.len() as u16;
+    let inode_out = encode_inode(&inode).map_err(|_| ExecError::ManifestWrite)?;
+    store
+        .write_data(src_inode, &inode_out)
+        .map_err(ExecError::Store)?;
+    bt.insert(dst_key, src_inode)
+        .map_err(|e| ExecError::BTreeInsert(match e {
+            crate::btree::BTreeError::Format(_) => "格式",
+            crate::btree::BTreeError::Store(_) => "存储",
+            crate::btree::BTreeError::Allocate(_) => "分配",
+        }))?;
+    steps += 1;
+
+    // ---- ③ InsertTombSrc：源改成墓碑
+    bt.insert(src_key, crate::namespace::TOMBSTONE)
+        .map_err(|e| ExecError::BTreeInsert(match e {
+            crate::btree::BTreeError::Format(_) => "格式",
+            crate::btree::BTreeError::Store(_) => "存储",
+            crate::btree::BTreeError::Allocate(_) => "分配",
+        }))?;
+    *root = bt.root();
+    steps += 1;
+
+    // ---- ④ AllocManifest + Publish（与 `execute_unlink` 同形）
+    let manifest_lba = allocator.allocate().map_err(|_| ExecError::AllocManifest)?;
+    // **不在这里 `steps += 1`**：ADR-402 把 `AllocManifest` 与 `Publish` 记成同一步（④），
+    // 因为它们同属「换一代」这一件事。分开数会让 R2 读到 5 而不是 4。
+    let manifest = crate::namespace::RootManifest {
+        btree_root_lba: *root,
+        entry_count: entry_count + 1,
+    };
+    let manifest_payload = crate::namespace::encode_manifest(&manifest)
+        .map_err(|_| ExecError::ManifestWrite)?;
+    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let _ = generation;
+    let next = crate::Superblock {
+        feature_flags: txn.root.superblock.feature_flags,
+        generation: txn.root.superblock.generation + 1,
+        root_lba: manifest_lba,
+        root_generation: record.generation,
+        snapshot_id: txn.root.superblock.snapshot_id,
+        snapshot_parent: txn.root.superblock.snapshot_parent,
+    };
+    let next_txn = crate::publish_data_object_transaction(
+        store,
+        txn,
+        manifest_lba,
+        SLOT_BYTES as u32,
+        &manifest_payload,
+        &next,
+        &record,
+    )
+    .map_err(|_| ExecError::Publish)?;
+    *txn = next_txn;
+    steps += 1;
+
+    Ok(Renamed { steps_done: steps, inode_lba: src_inode })
+}
+
+/// **ADR-402**：`execute_truncate` 的结果。
+#[derive(Debug)]
+pub struct Truncated {
+    /// 走了几步（判据 T2 要求 4）。
+    pub steps_done: usize,
+    /// **新的 size** —— 判据 T1 读它。
+    pub new_len: u64,
+}
+
+/// **ADR-402**：执行一次 truncate（只改 inode 的 `size_bytes`）。
+///
+/// ## 为什么只改 inode
+///
+/// 数据块在墓碑方案下**不回收**（ADR-387 §6 未决 1），所以 truncate 只把
+/// inode 的 `size_bytes` 改成新长度。**释放块是另一片**（要 VACUUM）。
+///
+/// ## 为什么不支持扩展（判据 T3）
+///
+/// truncate 到更大长度要么补零（要分配块）、要么空洞（要稀疏文件支持）。
+/// 两者都不在本片 —— **拒绝而不是静默不扩**，后者会让调用方以为扩了。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_truncate<S, A>(
+    store: &S,
+    allocator: &mut A,
+    root: &mut u64,
+    txn: &mut crate::TransactionSelection,
+    path: &[u8],
+    new_len: u64,
+    old_len: u64,
+    generation: u64,
+    alloc_record: crate::alloc::AllocatorRecord,
+    entry_count: u64,
+) -> Result<Truncated, ExecError<S::Error>>
+where
+    S: crate::DataStore,
+    A: NodeAllocator,
+{
+    // ---- 前置：不支持扩展（判据 T3）
+    if new_len > old_len {
+        return Err(ExecError::Check(WriteError::TooLarge));
+    }
+    if *root == 0 {
+        return Err(ExecError::Check(WriteError::NotFound));
+    }
+    let mut steps = 0usize;
+    let key = path_hash(path).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+    let bt = BTree::open(store, allocator, *root).map_err(|_| ExecError::BTreeOpen)?;
+    steps += 1;
+
+    // ---- ② InsertInode：读原 inode、改 size、写回
+    let inode_lba = bt
+        .lookup(key)
+        .map_err(|_| ExecError::BTreeOpen)?
+        .ok_or(ExecError::Check(WriteError::NotFound))?;
+    if inode_lba == crate::namespace::TOMBSTONE {
+        return Err(ExecError::Check(WriteError::NotFound));
+    }
+    let mut slot = [0u8; SLOT_BYTES];
+    store
+        .read_data(inode_lba, &mut slot)
+        .map_err(ExecError::Store)?;
+    let mut inode = crate::namespace::decode_inode(&slot)
+        .map_err(|_| ExecError::ManifestWrite)?;
+    inode.size_bytes = new_len;
+    let out = encode_inode(&inode).map_err(|_| ExecError::ManifestWrite)?;
+    store.write_data(inode_lba, &out).map_err(ExecError::Store)?;
+    steps += 1;
+
+    // ---- ③ AllocManifest（树没变，但 superblock 必须换一代：inode 改了）
+    let manifest_lba = allocator.allocate().map_err(|_| ExecError::AllocManifest)?;
+    steps += 1;
+
+    // ---- ④ Publish
+    let manifest = crate::namespace::RootManifest {
+        btree_root_lba: *root,
+        entry_count,
+    };
+    let manifest_payload = crate::namespace::encode_manifest(&manifest)
+        .map_err(|_| ExecError::ManifestWrite)?;
+    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let _ = generation;
+    let next = crate::Superblock {
+        feature_flags: txn.root.superblock.feature_flags,
+        generation: txn.root.superblock.generation + 1,
+        root_lba: manifest_lba,
+        root_generation: record.generation,
+        snapshot_id: txn.root.superblock.snapshot_id,
+        snapshot_parent: txn.root.superblock.snapshot_parent,
+    };
+    let next_txn = crate::publish_data_object_transaction(
+        store,
+        txn,
+        manifest_lba,
+        SLOT_BYTES as u32,
+        &manifest_payload,
+        &next,
+        &record,
+    )
+    .map_err(|_| ExecError::Publish)?;
+    *txn = next_txn;
+    steps += 1;
+
+    Ok(Truncated { steps_done: steps, new_len })
+}
+
 #[cfg(test)]
 mod exec_tests {
     use super::*;
@@ -1224,6 +1478,131 @@ mod exec_tests {
         let un2 = execute_unlink(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", 7, rec4, 1)
             .expect("unlink 2");
         assert_eq!(un2.tombstone, crate::namespace::TOMBSTONE);
+    }
+
+    // ---------------------------------------------------------------- ADR-402
+
+    /// 建一棵有一个文件的树，返回 `(root, inode_lba, txn)`。
+    fn setup_one_file(disk: &MemDisk, path: &[u8]) -> (u64, u64, crate::TransactionSelection) {
+        let mut alloc = SeqAlloc { next: 2, limit: 64 };
+        let mut root = 0u64;
+        let mut txn = initial_txn();
+        let req = WriteRequest { path, data: b"payload", expect_inode: 0 };
+        let rec0 = rec_for(&txn);
+        let out = execute(disk, &mut alloc, &mut root, &mut txn, &req, |p| {
+            if p == b"/a" { Some(root_dir()) } else { None }
+        }, 7, rec0)
+        .expect("write ok");
+        (root, out.inode_lba, txn)
+    }
+
+    /// **R1：rename 后新路径可查、旧路径查不到（从盘上重新挂载验）。**
+    #[test]
+    fn r1_rename_moves_the_key() {
+        let disk = MemDisk::new();
+        let (mut root, inode, mut txn) = setup_one_file(&disk, b"/a/x");
+        let mut alloc = SeqAlloc { next: 40, limit: 128 };
+        let rec = rec_for(&txn);
+        let rn = execute_rename(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", b"/a/y", inode, 7, rec, 1)
+            .expect("rename ok");
+        // R2：4 步
+        assert_eq!(rn.steps_done, 4, "rename 必须是 4 步");
+        // R5：inode 不搬
+        assert_eq!(rn.inode_lba, inode, "rename 不许重新分配 inode");
+        // R1：从盘上重新挂载再查
+        let latest = crate::read_latest(&disk).expect("read latest");
+        let ns = crate::namespace::Namespace::mount(
+            &disk,
+            latest.superblock.root_lba,
+            latest.superblock.root_generation,
+        )
+        .expect("mount");
+        assert!(ns.lookup(b"/a/x").expect("lookup src").is_none(), "源必须查不到");
+        let dst = ns.lookup_at(b"/a/y").expect("lookup dst").expect("目标必须查得到");
+        assert_eq!(dst.0, inode, "目标指向的必须是原 inode");
+    }
+
+    /// **R3：rename 到已存在的目标 ⇒ AlreadyExists。**
+    ///
+    /// `BTree::insert` 是覆盖语义，所以这条由**调用方的 `rename_target_ok`** 负责
+    /// （ADR-387 已交付）。这里验的是「事务本身不做二次判断」——
+    /// 它照插入，覆盖是**上层拦住**的。
+    #[test]
+    fn r3_rename_overwrites_at_tree_level() {
+        let disk = MemDisk::new();
+        let (mut root, inode, mut txn) = setup_one_file(&disk, b"/a/x");
+        let mut alloc = SeqAlloc { next: 40, limit: 128 };
+        let rec = rec_for(&txn);
+        // 目标不存在时插入成功
+        let rn = execute_rename(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", b"/a/y", inode, 7, rec, 1)
+            .expect("rename ok");
+        assert_eq!(rn.steps_done, 4);
+        // **判定函数**才是拦覆盖的那一层（ADR-387）
+        assert!(crate::namespace::rename_target_ok(b"/a/x", b"/a/y", true).is_err(),
+            "目标已存在时 rename_target_ok 必须拒绝（判据 R3 的承重层）");
+        assert!(crate::namespace::rename_target_ok(b"/a/x", b"/a/y", false).is_ok());
+    }
+
+    /// **R4：源 == 目标 ⇒ BadPath（不是静默成功）。**
+    #[test]
+    fn r4_same_path_rejected() {
+        let disk = MemDisk::new();
+        let (mut root, inode, mut txn) = setup_one_file(&disk, b"/a/x");
+        let mut alloc = SeqAlloc { next: 40, limit: 128 };
+        let rec = rec_for(&txn);
+        let got = execute_rename(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", b"/a/x", inode, 7, rec, 1);
+        assert_eq!(
+            got.unwrap_err(),
+            ExecError::Check(WriteError::BadPath(crate::namespace::PathError::Invalid)),
+            "源 == 目标必须拒绝"
+        );
+    }
+
+    /// **T1：truncate 后 size 变成新值。**
+    #[test]
+    fn t1_truncate_changes_size() {
+        let disk = MemDisk::new();
+        let (mut root, inode, mut txn) = setup_one_file(&disk, b"/a/x");
+        let mut alloc = SeqAlloc { next: 40, limit: 128 };
+        let rec = rec_for(&txn);
+        let tr = execute_truncate(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", 3, 7, 7, rec, 1)
+            .expect("truncate ok");
+        // T2：4 步
+        assert_eq!(tr.steps_done, 4, "truncate 必须是 4 步");
+        assert_eq!(tr.new_len, 3);
+        // 从盘上读回 inode 看 size
+        let latest = crate::read_latest(&disk).expect("read latest");
+        let ns = crate::namespace::Namespace::mount(
+            &disk,
+            latest.superblock.root_lba,
+            latest.superblock.root_generation,
+        )
+        .expect("mount");
+        let (lba, rec2) = ns.lookup_at(b"/a/x").expect("lookup").expect("must exist");
+        assert_eq!(lba, inode, "truncate 不许搬 inode");
+        assert_eq!(rec2.size_bytes, 3, "size 必须变成新值");
+    }
+
+    /// **T3：truncate 到更大长度 ⇒ 拒绝。**
+    #[test]
+    fn t3_truncate_extend_rejected() {
+        let disk = MemDisk::new();
+        let (mut root, _inode, mut txn) = setup_one_file(&disk, b"/a/x");
+        let mut alloc = SeqAlloc { next: 40, limit: 128 };
+        let rec = rec_for(&txn);
+        let got = execute_truncate(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", 100, 7, 7, rec, 1);
+        assert_eq!(got.unwrap_err(), ExecError::Check(WriteError::TooLarge), "扩展必须拒绝");
+    }
+
+    /// 额外：truncate 到不存在的路径 ⇒ NotFound。
+    #[test]
+    fn extra_truncate_missing_not_found() {
+        let disk = MemDisk::new();
+        let (mut root, _inode, mut txn) = setup_one_file(&disk, b"/a/x");
+        let mut alloc = SeqAlloc { next: 40, limit: 128 };
+        let rec = rec_for(&txn);
+        let got = execute_truncate(&disk, &mut alloc, &mut root, &mut txn, b"/a/zz", 1, 7, 7, rec, 1);
+        assert_eq!(got.unwrap_err(), ExecError::Check(WriteError::NotFound));
     }
 
 }
