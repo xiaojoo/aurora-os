@@ -570,6 +570,8 @@ pub(crate) mod virtio;
 #[cfg(feature = "nvme")]
 pub(crate) mod nvme;
 pub(crate) mod xhci;
+/// **ADR-457**：Intel HDA 音频控制器（ADR-163 分片 A-1）。
+pub(crate) mod hda;
 
 // ---------------------------------------------------------------- ADR-196：驱动注册表与 probe 链
 

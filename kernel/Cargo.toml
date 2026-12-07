@@ -34,6 +34,9 @@ rtc-epoch-probe = ["acpi-reset-probe"]
 dsdt-s5-probe = ["acpi-reset-probe"]
 fault-initramfs-no-align = ["host-initramfs/fault-initramfs-no-align"]
 xhci = []
+# **ADR-457**：HDA 音频控制器（ADR-163 分片 A-1）。与 `xhci` 同形：
+# 默认关 ⇒ 既有判定的启动参数与构建逐字不变。
+hda = []
 
 # ADR-213：命令环闭环（Enable Slot）。**默认关** —— 见 ADR-213 未决 1：
 # CRCR 的 CRR 位在 QEMU xHCI 上读回 0，命令不被消费。开了只会红。

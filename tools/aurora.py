@@ -837,6 +837,10 @@ NVME_FEATURES = {
 # ADR-210：xHCI 设备。**必须挂在 QEMU 上**，否则 USB 的每一层都只能
 # 证「推导对」，不能证「真的能跑」（AGENTS.md：涉及硬件的结论要有第二台仪器对账）。
 XHCI_FEATURES = {"xhci"}
+# **ADR-457**：HDA 音频控制器。与 xHCI 同形：设备**必须挂在 QEMU 上**，
+# 否则「能不能认出控制器」只能推导。ADR-163 分片 A-1…A-4，本片只做 A-1。
+# 默认不开 ⇒ 既有判定的启动参数逐字不变。
+HDA_FEATURES = {"hda"}
 # NVMe 单独一块盘：命名空间大小由 `-device nvme` 的 drive= 决定，
 # 与 AHCI/virtio 的口/槽无关。复用会让「NVMe 容量对账」与别的盘混在一起。
 VBLK2_FEATURES = {"virtio-two-probe"}
@@ -5449,6 +5453,11 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             cmd += [
                 "-trace", f"enable=pci_nvme_*,file={_trace}",
             ]
+    if HDA_FEATURES & set(features):
+        # `ich9-intel-hda`：QEMU 的 HDA 控制器（class 0x04/0x03）。
+        # ADR-163 已核实该设备存在；不写死 BDF —— 驱动按 PCI class 找，
+        # 与 AHCI/virtio/xHCI 同一条纪律。
+        cmd += ["-device", "ich9-intel-hda"]
     if XHCI_FEATURES & set(features):
         # `qemu-xhci`：QEMU 的 xHCI 控制器（class 0x0c/0x03/0x30）。
         # 不写死 BDF —— 驱动按 PCI class 找，与 AHCI/virtio 同一条纪律。
