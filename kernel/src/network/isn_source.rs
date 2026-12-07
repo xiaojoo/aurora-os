@@ -46,7 +46,12 @@ fn secret() -> Option<[u8; 16]> {
 
 /// PRF：SHA-256(secret ‖ 输入) 的前 4 字节。用仓库里已有、已被宿主机 hashlib 第二仪器对账的 `crate::security::sign::digest`（签名 `fn digest(msg:&[u8]) -> [u8; DIGEST_BYTES]`，security/sign.rs:86）。
 /// **性能**：每个 ISN/端口一次 SHA-256（约几百 ns~µs 量级，**未实测**）；连接建立路径可接受，不得放进逐包路径。
-fn prf32(parts: &[&[u8]]) -> Option<u32> {
+/// **ADR-415**：本函数对外可用 —— `tcp_conn` 的 SYN cookie 直接复用它，
+/// **而不是自己再调一次 `crate::security::sign::digest`**。
+///
+/// 理由是 ADR-044 棘轮：`network->security` 环内边只许减不许增（登记 2 个站点）。
+/// 新增一处 `digest` 调用会把它变成 3，门禁当场拦下来了（实测）。
+pub fn prf32(parts: &[&[u8]]) -> Option<u32> {
     let s = secret()?;
     let mut buf = [0u8; 16 + 32];
     buf[..16].copy_from_slice(&s);

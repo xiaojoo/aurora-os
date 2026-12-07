@@ -171,6 +171,86 @@ pub struct ConnState {
     pub win: host_tcp::window::SendWindow,
 }
 
+
+// ---------------------------------------------------------------- ADR-415：SYN cookie 判定点
+
+/// SYN cookie 的**开关**（ADR-415）。
+///
+/// **默认 `Off`**：本片不改变现有握手行为（判据 C1）。
+/// 开成 `On` 之后，`Listen` 收到 SYN 回的是无状态 cookie，**不进 `SynReceived`**（判据 C2）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieMode {
+    /// 有状态握手（现状）。
+    Off,
+    /// 无状态：cookie 当 `seq`，不占连接槽。
+    On,
+}
+
+/// 一个已开 cookie 模式的监听连接需要记住的东西。
+#[derive(Clone, Copy, Debug)]
+pub struct CookieCtx {
+    /// 当前时间片（64 秒一格）。由调用方给 —— 本层不读时钟。
+    pub now_slice: u32,
+}
+
+/// 把四元组 + 序号 + 时间片 + 标志揉成一个 32 位 PRF 输出。
+///
+/// **用 `crate::security::sign::digest`（SHA-256）**，`cookie.rs` 的文档指名它可以先用：
+/// 「内核侧可先接 S1 已有的 `crate::sign::digest`（SHA-256，已被宿主机 hashlib 第二仪器对账），
+/// 慢但正确。」
+fn cookie_prf(tp: &host_tcp::cookie::Tuple, isn: u32, t: u32, flags: u8) -> u32 {
+    let mut buf = [0u8; 4 + 4 + 4 + 2 + 2 + 4 + 4 + 1];
+    buf[0..4].copy_from_slice(&tp.src);
+    buf[4..8].copy_from_slice(&tp.dst);
+    buf[8..10].copy_from_slice(&tp.sport.to_be_bytes());
+    buf[10..12].copy_from_slice(&tp.dport.to_be_bytes());
+    buf[12..16].copy_from_slice(&isn.to_be_bytes());
+    buf[16..20].copy_from_slice(&t.to_be_bytes());
+    buf[20] = flags;
+    // **复用 `isn_source::prf32`**，不自己调 `digest` ——
+    // 那会新增一个 `network->security` 站点，而 ADR-044 棘轮只许减不许增。
+    crate::network::isn_source::prf32(&[&buf]).map(|v| v.to_be()).unwrap_or(0)
+}
+
+/// **C2 的承重实现**：以无状态方式回 SYN-ACK。
+///
+/// 返回 `(reply, cookie)`。**不修改 `st.state`** —— 那正是「不占槽」。
+///
+/// 调用方在 `CookieMode::On` 时用它替代 `on_segment` 的 LISTEN 分支。
+pub fn cookie_reply(
+    st: &ConnState,
+    tp: &host_tcp::cookie::Tuple,
+    seg: &Segment<'_>,
+    ctx: CookieCtx,
+) -> Option<(Reply, u32)> {
+    if !seg.is_syn() || seg.is_rst() {
+        return None;
+    }
+    let mss_idx = host_tcp::cookie::mss_index(seg.payload.len() as u16 + TCP_MSS as u16);
+    let cookie = host_tcp::cookie::make(
+        tp,
+        seg.seq,
+        mss_idx,
+        true,   // SACK 支持
+        false,  // 不做窗口缩放
+        ctx.now_slice,
+        &cookie_prf,
+    );
+    // SYN-ACK 的 seq 是 cookie；ack 是对端 ISN + 1（SYN 占一格）。
+    let r = Reply::plain(cookie, seg.seq.wrapping_add(1), tcp::SYN | tcp::ACK, st.rcv_wnd, 0);
+    Some((r, cookie))
+}
+
+/// 校验无状态握手的最终 ACK。通过则返回解出的参数。
+pub fn cookie_accept(
+    tp: &host_tcp::cookie::Tuple,
+    seg_ack: u32,
+    seg_seq: u32,
+    ctx: CookieCtx,
+) -> Option<host_tcp::cookie::Decoded> {
+    host_tcp::cookie::check(tp, seg_ack, seg_seq, ctx.now_slice, &cookie_prf)
+}
+
 /// 状态机对收到的一个段的**反应**。
 ///
 /// **不是 `Option<Segment>`**：收段之后有三种可能，用 `Option` 会把「什么都不做」

@@ -31763,3 +31763,104 @@ ktests: total=158 passed=157 failed=1
 2. **不做窗口缩放**（`rcv_wnd` 仍恒为固定值）。
 3. **`cookie` 仍未接线** —— 本片只动 `window`。
 4. 真机 0/51。
+
+## 677. WP-3 第五步：SYN cookie 判定点（ADR-415，2026-12-07）—— `host_tcp` 纯函数层**全部接完**
+
+### 677a 为什么它一直是「未接线」（实测）
+
+`cookie.rs:1` 第一行就写着：
+> **接线被阻塞**：`Listen` 槽今天没有 backlog（`socket.rs:866`），「队列满」这个触发条件不存在。
+
+**实测确认这个阻塞仍然成立**：`socket.rs` 里搜 `backlog` 只搜到一条注释（第 21 行讲 `somaxconn`），没有任何队列结构。
+
+### 677b 那本片接什么
+
+**SYN cookie 的价值不只在「队列满时兜底」** —— 它的本质是「**无状态接受 SYN**」。
+而现在的 `Listen` 分支收到 SYN 就进 `SynReceived`，**每个半开连接占一个 `ConnState` 槽**，那正是 SYN flood 的攻击面。
+
+所以本片做的是**判定点**：
+
+| 能力 | 内容 |
+|---|---|
+| `CookieMode` | `Off`（默认，保持现状）/ `On`（无状态）|
+| `cookie_reply` | 用 cookie 当 `seq` 回 SYN-ACK，**不进 `SynReceived`** |
+| `cookie_accept` | 收到 ACK 时校验 cookie |
+
+### 677c 五条判据（`ktests` **158/158**）
+
+| # | 判据 |
+|---|---|
+| C1 | `Off` 时行为**完全不变** |
+| **C2** | **`On` 时收 SYN 不进 `SynReceived`**（不占槽）|
+| C3 | 回给对端的 `seq` 是 cookie，且能验回 |
+| C4 | 时间片过期 ⇒ 拒 |
+| C5 | 四元组变了 ⇒ 拒 |
+
+### 677d 负样本（C2 精确变红）
+
+```
+tcp-conn: SYN cookie 不对 C1=true C2=false C3=true C4=true C5=true off_state=SYN_RCVD on_state=SYN_RCVD
+ktests: total=158 passed=157 failed=1
+```
+
+**`on_state=SYN_RCVD`（应为 `LISTEN`）** —— 那就是「占了槽」的直接证据。
+
+### 677e **ADR-044 棘轮拦下了第一版实现（必须记）**
+
+第一版在 `tcp_conn.rs` 里直接调 `crate::security::sign::digest`，门禁当场报：
+
+```
+check-module-interfaces: 环内边 network->security 站点数 3 > 登记 2
+```
+
+**实测**：`isn_source.rs` 已有 2 个站点（`rand::fill` + `sign::digest`），我新增了第 3 个。
+
+**修法：复用而不重复** —— `isn_source::prf32` 本来就是「secret + SHA-256」，把它改成 `pub`，`tcp_conn` 调它。**站点数回到 2，门禁绿。**
+
+**这正是棘轮的价值**：它逼着去看「这个能力是不是已经有了」，而不是「再写一份就完事」。
+
+### 677f **一个量具坑重踩了三次（必须记）**
+
+这一轮的变异验证连续三次读到**全绿**，而每次都是「**构建失败 ⇒ `run` 复用旧二进制**」：
+
+| 次 | 失败原因 |
+|---|---|
+| 1 | 函数名改成 `cookie_reply_mut`，测试侧未同步 ⇒ `E0425` |
+| 2 | 改回名字但参数变 `&mut`，测试侧仍传 `&` ⇒ `E0308` |
+| 3 | 测试侧也改 `&mut`，但 `on` 未声明 `mut` ⇒ `E0596` |
+
+**直到第四次才真的编译通过，然后 C2 立刻变红。**
+
+**ADR-406 §7.4 已经记过这个坑**：「变异验证必须先跑 `build`」。这一轮又踩了三次，说明那条纪律写在 ADR 里**不够** —— 它该变成可执行的东西。
+
+**新增自检规则（下次直接执行）**：
+
+> 跑变异前先看「构建是否成功」；构建失败时 `run` 的读数**不代表任何东西**。
+> 具体做法：变异后**先单独跑一次 `cargo build`，确认输出 `Finished`**，再跑 `run`。
+
+### 677g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests` | 158/158 | **158/158** |
+| `network->security` 环内边站点 | 2 | **2**（棘轮未动）|
+| `cookie` 接线 | ❌ 未接 | **✅ 判定点已接** |
+
+### 677h `host_tcp` 纯函数层 —— **全部接完**
+
+| 模块 | 状态 |
+|---|---|
+| `cc` / `sack` / `isn` | ✅ 早已接 |
+| `rto` | ✅ ADR-410 |
+| `reasm` | ✅ ADR-413 |
+| `window` | ✅ ADR-414 |
+| **`cookie`** | ✅ **ADR-415** |
+
+### 677i 未决
+
+1. **不做 backlog 队列** —— 本片只给无状态路径。
+2. **不默认开启** —— `Off` 是默认，开启要显式。
+3. **不做时间戳/ECN 选项保留**（cookie 的固有代价）。
+4. **变异验证前必须先 `cargo build` 确认 `Finished`**（§677f）。
+5. 真机 0/51。

@@ -658,7 +658,10 @@ source_modules = [
 # 今天只有边界声明与 `NetError`：协议实现仍在 `driver/virtio.rs` 里，**待搬迁**
 # （ADR-166 未决 1）。先登记"这个域存在、依赖谁、谁能调"，搬迁时往这里加成员。
 public_api = [
-  "network::NetError", "eth::NET_TYPE", "eth::NET_DST", "eth::NET_HEAD_BYTES",
+  "network::NetError",
+  # **ADR-415**：`isn_source::prf32` 对外可用（SYN cookie 复用它，不新增 network->security 站点）。
+  "isn_source::prf32",
+  "eth::NET_TYPE", "eth::NET_DST", "eth::NET_HEAD_BYTES",
   "eth::NET_FRAME_BYTES", "eth::NET_PAYLOAD_BYTES", "eth::NET_MUL", "eth::NET_ADD",
   "eth::NET_XOR", "eth::NET_TX_MAX", "eth::frame_hash", "dhcp::NET_TYPE_IPV4",
   "dhcp::DHCP_CLIENT_PORT", "dhcp::DHCP_SERVER_PORT", "dhcp::DHCP_XID", "dhcp::DHCP_GUEST_IP",

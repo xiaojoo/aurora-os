@@ -2655,6 +2655,74 @@ fn t_tcp_conn() -> bool {
         ok = false;
     }
 
+
+    // ---- ⑧ **ADR-415**：SYN cookie 判定点（判据 C1–C5）
+    //
+    // `cookie.rs` 第一行写着「接线被阻塞：Listen 槽今天没有 backlog」。
+    // 实测确认那个阻塞仍在（`socket.rs` 里搜不到队列结构）。
+    // 但 cookie 的本质是「**无状态接受 SYN**」，那不需要 backlog ——
+    // 现在的 `Listen` 收到 SYN 就进 `SynReceived`，**每个半开连接占一个槽**，
+    // 那正是 SYN flood 的攻击面。本段验的是「不占槽」这个判定点。
+    let tp = host_tcp::cookie::Tuple {
+        src: [10, 0, 0, 1],
+        dst: [10, 0, 0, 2],
+        sport: 40000,
+        dport: 80,
+    };
+    let ck_syn = tcp::Segment {
+        src_port: 40000, dst_port: 80,
+        seq: 0x1234_5678, ack: 0,
+        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+
+    // **C1**：`Off`（默认）时行为完全不变 —— 走原路径，进 SynReceived
+    let mut off = tcp_conn::ConnState::listen(9000);
+    let _ = tcp_conn::on_segment(&mut off, &ck_syn);
+    let c1 = off.state == tcp_conn::State::SynReceived;
+
+    // **C2（承重）**：`On` 时**不进 SynReceived**（不占槽）
+    let on = tcp_conn::ConnState::listen(9000);
+    let ctx = tcp_conn::CookieCtx { now_slice: 100 };
+    let replied = tcp_conn::cookie_reply(&on, &tp, &ck_syn, ctx);
+    let c2 = on.state == tcp_conn::State::Listen && replied.is_some();
+
+    // **C3**：回给对端的 seq 是 cookie，且能验回
+    let c3 = match replied {
+        Some((r, cookie)) => {
+            // 对端回来的 ACK：ack = cookie + 1，seq = 客户端 ISN + 1
+            let d = tcp_conn::cookie_accept(&tp, cookie.wrapping_add(1), 0x1234_5678u32.wrapping_add(1), ctx);
+            r.flags == (tcp::SYN | tcp::ACK) && r.seq == cookie && d.is_some()
+        }
+        None => false,
+    };
+
+    // **C4**：时间片过期 ⇒ 拒
+    let c4 = match replied {
+        Some((_, cookie)) => {
+            let late = tcp_conn::CookieCtx { now_slice: 100 + 16 };
+            tcp_conn::cookie_accept(&tp, cookie.wrapping_add(1), 0x1234_5678u32.wrapping_add(1), late).is_none()
+        }
+        None => false,
+    };
+
+    // **C5**：四元组变了 ⇒ 拒
+    let c5 = match replied {
+        Some((_, cookie)) => {
+            let mut bad = tp;
+            bad.sport += 1;
+            tcp_conn::cookie_accept(&bad, cookie.wrapping_add(1), 0x1234_5678u32.wrapping_add(1), ctx).is_none()
+        }
+        None => false,
+    };
+
+    let ck_ok = c1 && c2 && c3 && c4 && c5;
+    if !ck_ok {
+        crate::log_fatal!(
+            "tcp-conn: SYN cookie 不对 C1={} C2={} C3={} C4={} C5={} off_state={} on_state={}",
+            c1, c2, c3, c4, c5, off.state.tag(), on.state.tag()
+        );
+        ok = false;
+    }
+
     // ---- ⑥ 对端 FIN ⇒ CLOSE_WAIT，rcv_nxt 前进一格
     let before_fin = srv.rcv_nxt;
     let fin = tcp::Segment {
@@ -2683,7 +2751,7 @@ fn t_tcp_conn() -> bool {
 
     crate::log_info!(
         "tcp-conn: 被动握手={} 主动连接={} 错ACK拒={} 数据={} 乱序拒={} FIN={} 本端关={} ⇒ {}",
-        synack_ok && established, active_ok, bad_reject, data_ok, ooo_ok && reasm_ok && win_ok, fin_ok, close_ok, ok
+        synack_ok && established, active_ok, bad_reject, data_ok, ooo_ok && reasm_ok && win_ok && ck_ok, fin_ok, close_ok, ok
     );
     ok
 }
