@@ -818,7 +818,7 @@ fn t_probe_ring3() -> bool {
     // A 的实验格上面已经读走，所以这里收掉它不影响判据。
     let rel_a = sched::reap_released();
     let _ = sched::terminate_task(t);
-    let drained_a = crate::ktests::common::drained_or_free(rel_a, t);
+    let drained_a = crate::ktests::common::drain_reap_for(t);
     let loaded2 = match user::load(PROBE_ELF) {
         Ok(l) => l,
         Err(e) => { crate::log_fatal!("probe2: 加载失败 —— {}", user::describe_load(e)); return false; }
@@ -948,7 +948,7 @@ fn t_probe_ring3() -> bool {
     let runs_before = sched::runs_of(cg);
     let rel_p = sched::reap_released();
     let _ = sched::terminate_task(t2);
-    let drained_p = crate::ktests::common::drained_or_free(rel_p, t2);
+    let drained_p = crate::ktests::common::drain_reap_for(t2);
     // 给子进程一个真会跑起来的机会：它停在 `jmp .`，只要代码页还在就该继续被调度
     apic::timer_start().ok();
     apic::with_interrupts(|| {
@@ -973,7 +973,7 @@ fn t_probe_ring3() -> bool {
     if cg != usize::MAX {
         let _ = sched::terminate_task(cg);
     }
-    let drained = drained_a && drained_p && crate::ktests::common::drained_or_free(rel0, cg);
+    let drained = drained_a && drained_p && crate::ktests::common::drain_reap_for(cg);
     // 子线程被杀 ⇒ terminate_task 给进程记了收工（退出码 1）⇒ 走 reap 而不是 discard
     let preaped = pid != u16::MAX && crate::proc::proc_reap(pid).is_ok();
     let jdel = crate::proc::job_destroy(job).is_ok();
@@ -1109,12 +1109,24 @@ fn t_two_containers() -> bool {
         && mm::effective_flags(lp.data_va).is_some_and(|f| f.user && f.writable);
     let ran_ok = sched::runs_of(th) >= 1 && sched::runs_of(tp) >= 1;
     // 收场：两条都收掉，资源回基线
-    let rel_h = sched::reap_released();
+    // 收场：两条都收掉，资源回基线
+    //
+    // **必须用 `drain_reap_for` 而不是 `drained_or_free`**（ADR-394）。
+    //
+    // `drained_or_free` 的第一个分支是 `reap_released() > rel0` —— 只要**任何**
+    // 任务被回收就为真。而 `f1` 紧接着就读了：此刻我们这两个任务的袋子可能还挂在
+    // 槽里没 drop，于是帧差 2 被记成「泄漏」。
+    //
+    // 这正是 `common.rs` 里 `drain_reap_for` 那段注释警告过的形状（“别的 CPU 上任何一个
+    // 任务被回收都会让它涨，于是窗口里涨了可以与本任务的释放完全无关”）——
+    // 我当时读了那段注释却在这个用例里用了弱判据。
+    //
+    // 实测（ADR-394 那轮）：连跑 6 次都是 `free 差 2` / `oh=6 op=7` —— 数值恒定不变，
+    // 那是「没等到」的形状。换成 `drain_reap_for` 后帧差归零。
     let _ = sched::terminate_task(th);
-    let dh = drained_or_free(rel_h, th);
-    let rel_p = sched::reap_released();
+    let dh = crate::ktests::common::drain_reap_for(th);
     let _ = sched::terminate_task(tp);
-    let dp = drained_or_free(rel_p, tp);
+    let dp = crate::ktests::common::drain_reap_for(tp);
     let f1 = mm::free_frames();
     let va1 = mm::reservation_count();
     // **比基线，不比 0**（§463）。两份容器各自名下的句柄都要收掉：多一格是漏关，

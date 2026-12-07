@@ -2423,7 +2423,7 @@ ktest!(KT_TCP_SEGMENT, t_tcp_segment);
 /// 2. **主动连接**：SYN_SENT 收 SYN-ACK ⇒ ESTABLISHED 回 ACK；
 /// 3. **SYN-ACK 的 ack 不对时拒**（这是握手的核心校验）；
 /// 4. **数据传输**：ESTABLISHED 收数据 ⇒ `rcv_nxt` 前进、回 ACK；
-/// 5. **乱序数据被丢弃**（序号不等于 `rcv_nxt`）；
+/// 5. **乱序数据不进 `rcv_nxt`**，但要回带 SACK 块的 ACK（ADR-377 改的）；
 /// 6. **对端 FIN** ⇒ CLOSE_WAIT 回 ACK，`rcv_nxt` 前进一格；
 /// 7. **本端关**：ESTABLISHED ⇒ FIN_WAIT1，`snd_nxt` 前进一格。
 ///
@@ -2500,7 +2500,7 @@ fn t_tcp_conn() -> bool {
         ok = false;
     }
 
-    // ---- ⑤ 乱序数据被丢弃
+    // ---- ⑤ 乱序数据不进 rcv_nxt，但回带 SACK 块的 ACK（ADR-377）
     let before_bad = srv.rcv_nxt;
     let ooo = tcp::Segment {
         src_port: 12345, dst_port: 80,
@@ -2508,9 +2508,38 @@ fn t_tcp_conn() -> bool {
         ack: srv.snd_nxt,
         flags: tcp::ACK, window: 4096, data_off: 5, payload: b"xyz", sacked: &[] };
     let r6 = tcp_conn::on_segment(&mut srv, &ooo);
-    let ooo_ok = matches!(r6, Reaction::Ignore) && srv.rcv_nxt == before_bad;
+    // **ADR-377 改了这一格**：乱序段不再 `Ignore`，而是记进 SACK 块并回带块的 ACK。
+    //
+    // 旧断言是 `matches!(r6, Reaction::Ignore)`（那时确实是）。改完实现没改判据，
+    // 于是这条从 ADR-377 起就一直红 —— 而它是**既有失败**，被 4 条一起掩盖着。
+    //
+    // 新判据三条，缺一不可：
+    //   ① `rcv_nxt` **不动**（乱序数据没被当成顺序数据交付）；
+    //   ② 回的是 `Reply` 而不是 `Ignore`（连 ACK 都不回就等于装死）；
+    //   ③ 回的 ACK 带 **SACK 块**（这才叫「我收到了但不是下一个」）。
+    // **`sack_n >= 1` 而不是 `== 1`**：块表是累积的，前面的用例步骤可能已经记过别的
+    // 乱序段（实测 run-22144 那轮是 `sack_n=2`，第二块才是本段 1106..1109）。
+    // 断言「等于 1」是把「有没有记上」写成了「表里有几条」—— 后者取决于前面跑过什么，
+    // 那正是**用例不该依赖别的步骤**的同一条错法（AGENTS 的「用例必须自足」）。
+    //
+    // 真正要证的是：**本段被记进了块表，且 ACK 回的仍是 rcv_nxt（没吞掉乱序数据）**。
+    let ooo_ok = srv.rcv_nxt == before_bad
+        && matches!(&r6, Reaction::Reply(r) if r.sack_n >= 1
+            && r.ack == before_bad
+            && r.sack_blocks[..r.sack_n].iter().any(|b| b.l == before_bad + 100 && b.r == before_bad + 103));
     if !ooo_ok {
-        crate::log_fatal!("tcp-conn: 乱序数据被接受了");
+        crate::log_fatal!(
+            "tcp-conn: 乱序处理不对 rcv_nxt={}（期望不变 {}） reaction={} 期望 Reply(sack=1,ack={})",
+            srv.rcv_nxt, before_bad,
+            match &r6 { Reaction::Ignore => "Ignore", Reaction::Silent => "Silent", Reaction::Reply(_) => "Reply" },
+            before_bad
+        );
+        if let Reaction::Reply(r) = &r6 {
+            crate::log_fatal!("tcp-conn: Reply 形状 sack_n={} ack={} 期望 ack={} sacked[0]=(l={},r={})",
+                r.sack_n, r.ack, before_bad,
+                if r.sack_n > 0 { r.sack_blocks[0].l } else { 0 },
+                if r.sack_n > 0 { r.sack_blocks[0].r } else { 0 });
+        }
         ok = false;
     }
 

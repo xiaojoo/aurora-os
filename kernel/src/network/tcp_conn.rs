@@ -483,6 +483,20 @@ fn handle_data_or_fin(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
             // **注意：数据本身仍然不交付给用户态**（那要 reasm 重组缓冲，本片不做）。
             // 所以这是「告诉对端我收到了」而不是「我把它交给了应用」——
             // 两者必须分清，否则会以为乱序数据已经可读。
+            // **ADR-377 补记：`SackRx` 的 `rcv_nxt` 必须先与连接同步**。
+            //
+            // `SackRx` 有**自己的** `rcv_nxt`（它按 RFC 2018 判「这是不是乱序」），
+            // 而连接状态里的 `st.rcv_nxt` 是另一个字段。两者的初值都是 0，
+            // 但连接一路推进 `st.rcv_nxt` 时**从没写过 `st.sack.rcv_nxt`** ——
+            // 于是 `seq_le(seq, self.rcv_nxt)` 恒为假（0 很小），
+            // 任何段都被判成「推进左边缘」而不是「乱序」，SACK 块永远记不上，
+            // 回的 ACK 也不带块。
+            //
+            // 实测（run-22142）：`t_tcp_conn` 的 ⑤ 报 `reaction=Reply` 但判据仍红 ——
+            // 因为 `sack_n=0`。**这条从 ADR-377 起就没真正工作过**，
+            // 而 `t_tcp_sack_rx` 用的是直接的 `SackRx` 用例，绕开了这个连接，
+            // 所以没抓到。
+            st.sack.rcv_nxt = st.rcv_nxt;
             let out = st.sack.on_segment(
                 seg.seq,
                 seg.payload.len() as u32,
