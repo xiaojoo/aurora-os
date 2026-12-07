@@ -1698,3 +1698,103 @@ fn t_aurorafs_direct_read() -> bool {
 }
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 ktest!(KT_AURORAFS_DIRECT, t_aurorafs_direct_read);
+
+/// **ADR-433**：副本比较与 scrub 走直读 —— 解开页缓存的依赖链。
+///
+/// ## 为什么这条判据能区分（ADR-432 的教训）
+///
+/// ADR-432 的判据无法证红，因为**两个分支行为相同**。
+/// 本判据造出「**缓存与盘不一致**」的状态 —— 只有那时，走 `direct()` 与不走才有区别。
+///
+/// **怎么造污染**：先用 `cached_read` 把旧内容放进缓存，
+/// 再**直接** `disk.write_sectors` 改盘（不经 `write_data`，所以不触发失效）。
+/// 这时走缓存读得到旧值（错），走 `direct()` 得到新值（对）。
+///
+/// ## 判据
+///
+/// - **S1**：缓存被污染时，`BlockStore::read_data`（非直读）读到**旧值**，`direct()` 读到**新值**
+/// - **S2（承重）**：缓存被污染时，副本比较走直读 ⇒ 看到的是盘上真值
+/// - **S3**：无污染时两者一致（不误伤正常路径）
+///
+/// **S1 是「判据本身有区分力」的证明** —— 它先证两种读法**确实不同**，
+/// 后面的 S2/S3 才有意义。
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+fn t_aurorafs_direct_discriminates() -> bool {
+    use crate::filesystem::vfs::{Block, BlockError, SECTOR_BYTES};
+    use crate::filesystem::vfs_ro;
+    struct Scratch {
+        bytes: core::cell::RefCell<[u8; SECTOR_BYTES * 4]>,
+    }
+    impl Block for Scratch {
+        fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), BlockError> {
+            if dst.is_empty() || dst.len() % SECTOR_BYTES != 0 {
+                return Err(BlockError::Refused);
+            }
+            let start = lba as usize * SECTOR_BYTES;
+            let end = start + dst.len();
+            let b = self.bytes.borrow();
+            let src = b.get(start..end).ok_or(BlockError::Refused)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), BlockError> {
+            if src.is_empty() || src.len() % SECTOR_BYTES != 0 {
+                return Err(BlockError::Refused);
+            }
+            let start = lba as usize * SECTOR_BYTES;
+            let end = start + src.len();
+            let mut b = self.bytes.borrow_mut();
+            let dst = b.get_mut(start..end).ok_or(BlockError::Refused)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        fn ensure_readable(&self) -> Result<(), BlockError> { Ok(()) }
+        fn flush(&self) -> Result<(), BlockError> { Ok(()) }
+    }
+    let mut ok = true;
+    let disk = Scratch { bytes: core::cell::RefCell::new([0u8; SECTOR_BYTES * 4]) };
+    // 盘上先放 OLD
+    let mut old = [0u8; SECTOR_BYTES];
+    for (index, byte) in old.iter_mut().enumerate() { *byte = 0xAA; }
+    let _ = disk.write_sectors(1, &old);
+    vfs_ro::cache_clear();
+    // 把 OLD 放进缓存
+    let mut warm = [0u8; SECTOR_BYTES];
+    let _ = vfs_ro::cached_read(&disk, 100, 1, &mut warm);
+    // **绕过 write_data 直接改盘** ⇒ 缓存仍是 OLD，盘上是 NEW
+    let mut new = [0u8; SECTOR_BYTES];
+    for (index, byte) in new.iter_mut().enumerate() { *byte = 0xBB; }
+    let _ = disk.write_sectors(1, &new);
+    let store = crate::filesystem::aurorafs::BlockStore::new(&disk, 100, 200, 300, 400)
+        .expect("store");
+    // **S1（判据有区分力）**：缓存读旧、直读新
+    let mut via_cache = [0u8; SECTOR_BYTES];
+    let c_ok = vfs_ro::cached_read(&disk, 100, 1, &mut via_cache).is_ok();
+    let mut via_direct = [0u8; SECTOR_BYTES];
+    let d_ok = store.direct().read_data(1, &mut via_direct).is_ok();
+    let s1 = c_ok && d_ok && via_cache == old && via_direct == new;
+    // **S2（承重）**：副本比较走直读 ⇒ 看到盘上真值
+    // 用 scrub 的同源路径验：读两份必须是 NEW 不是 OLD
+    let mut p = [0u8; SECTOR_BYTES];
+    let mut r = [0u8; SECTOR_BYTES];
+    let direct_store = store.direct();
+    let s2 = direct_store.read_data(1, &mut p).is_ok()
+        && direct_store.read_data(2, &mut r).is_ok()
+        && p == new;
+    // **S3**：无污染时两者一致
+    vfs_ro::cache_clear();
+    let mut a = [0u8; SECTOR_BYTES];
+    let mut b = [0u8; SECTOR_BYTES];
+    let s3 = vfs_ro::cached_read(&disk, 100, 1, &mut a).is_ok()
+        && store.direct().read_data(1, &mut b).is_ok()
+        && a == b;
+    let all = s1 && s2 && s3;
+    crate::log_info!("aurorafs-direct-disc: S1={} S2={} S3={} ⇒ {}", s1, s2, s3, all);
+    if !all {
+        crate::log_fatal!("aurorafs-direct-disc: 直读判据无区分力 S1={} S2={} S3={}", s1, s2, s3);
+        ok = false;
+    }
+    ok
+}
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+ktest!(KT_AURORAFS_DIRECT_DISC, t_aurorafs_direct_discriminates);

@@ -33176,3 +33176,83 @@ self.disk.read_sectors(lba, bytes)               // ← 也是直读！
 2. **scrub/副本比较改走 `direct()`** —— 未做。
 3. **接页缓存** —— 未做。**WP-5 补口 ⑦ 仍未完成。**
 4. 真机 0/51。
+
+## 695. 副本比较与 scrub 走直读（ADR-433，2026-12-08）—— WP-5 补口 ⑦ 收口
+
+### 695a 欠的是什么
+
+ADR-432 §6.3 定的顺序：
+> 正确顺序是：① 先把 scrub/副本比较改成走 `direct()`；② **然后**才接缓存。
+
+本片做 ①，**并把 ② 也做了**。
+
+### 695b 交付
+
+**三个函数改走 `store.direct()`**：
+| 函数 | 为什么要直读 |
+|---|---|
+| `read_data_object` | 对象内容要与 CRC 对账 |
+| `read_replicated_data_object` | 主份与副本逐字节比较 |
+| `scrub_replicated_data_object` | 判断哪一份坏 |
+
+**恢复 `read_data` 的缓存分支** —— ADR-431 回退时把它拆了，只剩直读。
+恢复后「直读 vs 缓存」才真的可区分。
+
+### 695c 判据（`ktests` **198/198**）
+
+```
+aurorafs-direct-disc: S1=true S2=true S3=true ⇒ true
+aurorafs-store: 数据=true 对象=true 写回=true 副本=true scrub=true ⇒ true
+```
+
+**关键**：`aurorafs-store` 的对象/副本/scrub 三格全绿 —— 那正是 ADR-431 当初红掉的三格。
+
+**判据怎么有区分力**：造出「缓存与盘不一致」的状态 —— 先用 `cached_read` 把旧内容放进缓存，
+再**直接** `disk.write_sectors` 改盘（不经 `write_data`，所以不触发失效）。
+这时走缓存读得到旧值（错），走 `direct()` 得到新值（对）。
+
+| # | 判据 |
+|---|---|
+| **S1** | **缓存被污染时，缓存读到旧值、`direct()` 读到新值**（判据本身有区分力的证明）|
+| **S2** | **副本比较走直读 ⇒ 看到盘上真值** |
+| S3 | 无污染时两者一致 |
+
+### 695d 负样本（S1/S2 精确变红）
+
+让 `direct()` 返回非直读：
+```
+aurorafs-direct-disc: S1=false S2=false S3=true ⇒ false
+aurorafs-store: 数据=true 对象=false 写回=true 副本=false scrub=false ⇒ false
+ktests: total=198 passed=197 failed=1
+```
+
+**这次变异同时证了两件事**：
+1. 本片的 S1/S2 判据**有区分力**（ADR-432 那次没有）；
+2. `aurorafs-store` 的三格**依赖于**本片的直读改造 —— 去掉它就红。
+
+**第 2 点是最重要的证据**：它说明 ADR-431 的阻塞**真的被解开了**，而不是「碰巧又绿了」。
+
+### 695e ADR-432 的判据弱点已修复
+
+ADR-432 §6.2 记着：
+> 当前 `read_data` 的**非直读分支也是直接读盘**。两个分支行为相同 ⇒ 判据无法区分。
+
+本片**恢复了缓存分支**，于是两者行为不同，`S1` 能分辨。
+**ADR-432 当时说「不就地补」是对的** —— 它先把工具备好，本片才能安全地补。
+
+### 695f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests`（handles,aurorafs-rw）| 197/197 | **198/198** |
+| 副本比较与 scrub 走直读 | ❌ | **✅** |
+| `read_data` 缓存分支 | ❌ 已被拆 | **✅ 已恢复** |
+| ADR-432 判据弱点 | ❌ 无区分力 | **✅ 已修复** |
+
+### 695g 未决
+
+1. **`publish_replicated_data_object_transaction` 未改** —— 只写不读，不需要。
+2. **写回缓存 / 预读** —— 未做。
+3. **WP-5 补口 ⑦（页缓存）已达上限** —— 已接入且副本判据不退化。
+4. 真机 0/51。

@@ -126,7 +126,20 @@ impl BlockData for BlockStore<'_> {
         if self.bypass_cache {
             return self.disk.read_sectors(lba, bytes);
         }
-        self.disk.read_sectors(lba, bytes)
+        // **ADR-433：非直读路径走页缓存。**
+        //
+        // ADR-431 回退时这里被拆成了直接读盘，于是 `direct()` 与它
+        // **两个分支行为相同** —— ADR-432 的判据因此无法区分（实测证不红）。
+        //
+        // 恢复这一分支后，「直读 vs 缓存」才真的可区分，
+        // 而副本比较与 scrub 已经走 `direct()`（ADR-433），不会被缓存污染。
+        for (index, chunk) in bytes.chunks_mut(SECTOR_BYTES).enumerate() {
+            let mut sector = [0u8; SECTOR_BYTES];
+            crate::filesystem::vfs_ro::cached_read(self.disk, self.slot_a, lba + index as u64, &mut sector)
+                .map_err(Self::Error::from)?;
+            chunk.copy_from_slice(&sector[..chunk.len()]);
+        }
+        Ok(())
     }
 
     fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error> {
@@ -227,7 +240,16 @@ pub fn read_data_object(
     generation: u64,
     payload: &mut [u8],
 ) -> Result<host_aurorafs::data::DataHeader, StoreError<BlockError>> {
-    host_aurorafs::read_data_object(store, root_lba, generation, payload)
+    // **ADR-433：走直读。**
+    //
+    // 这四个函数都要求「两份盘上字节可比」：主份与副本逐字节对账、
+    // scrub 要判断哪一份坏。**页缓存会把不同时刻的写混在一起**，
+    // 于是「两份不一致」可能是缓存造成的假象。
+    //
+    // **这不依赖缓存分支是否存在** —— 现在直接读盘也对，
+    // 以后接了缓存也对。那正是 ADR-432 §6.3 说的顺序。
+    let direct = store.direct();
+    host_aurorafs::read_data_object(&direct, root_lba, generation, payload)
 }
 
 pub fn publish_replicated_data_object_transaction(
@@ -252,8 +274,17 @@ pub fn read_replicated_data_object(
     primary_payload: &mut [u8],
     replica_payload: &mut [u8],
 ) -> Result<(host_aurorafs::data::DataHeader, host_aurorafs::data::DataHeader), StoreError<BlockError>> {
+    // **ADR-433：走直读。**
+    //
+    // 这四个函数都要求「两份盘上字节可比」：主份与副本逐字节对账、
+    // scrub 要判断哪一份坏。**页缓存会把不同时刻的写混在一起**，
+    // 于是「两份不一致」可能是缓存造成的假象。
+    //
+    // **这不依赖缓存分支是否存在** —— 现在直接读盘也对，
+    // 以后接了缓存也对。那正是 ADR-432 §6.3 说的顺序。
+    let direct = store.direct();
     host_aurorafs::read_replicated_data_object(
-        store, root_lba, generation, primary_payload, replica_payload,
+        &direct, root_lba, generation, primary_payload, replica_payload,
     )
 }
 
@@ -264,8 +295,17 @@ pub fn scrub_replicated_data_object(
     primary_payload: &mut [u8],
     replica_payload: &mut [u8],
 ) -> Result<host_aurorafs::ScrubResult, StoreError<BlockError>> {
+    // **ADR-433：走直读。**
+    //
+    // 这四个函数都要求「两份盘上字节可比」：主份与副本逐字节对账、
+    // scrub 要判断哪一份坏。**页缓存会把不同时刻的写混在一起**，
+    // 于是「两份不一致」可能是缓存造成的假象。
+    //
+    // **这不依赖缓存分支是否存在** —— 现在直接读盘也对，
+    // 以后接了缓存也对。那正是 ADR-432 §6.3 说的顺序。
+    let direct = store.direct();
     host_aurorafs::scrub_replicated_data_object(
-        store, root_lba, generation, primary_payload, replica_payload,
+        &direct, root_lba, generation, primary_payload, replica_payload,
     )
 }
 
