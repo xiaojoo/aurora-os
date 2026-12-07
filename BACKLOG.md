@@ -30539,3 +30539,67 @@ gate: syscall/elf.rs:1149 用全局 free_frames() 做基线 —— 改用 resour
 | `check` | 34/34 | **35/35** |
 | `ktests` | 157/157 | **157/157** |
 | 判定 | PASS | **PASS** |
+
+## 658. 门禁棘轮 + 修掉一处「量错了东西」的断言（ADR-396，2026-12-07）
+
+### 658a 补的三笔账
+
+| # | 欠账（上一轮如实记的） | 本片 |
+|---|---|---|
+| 1 | `t_tcp_conn` 的修复**没有独立负样本** | 补上，精确变红 |
+| 2 | `allow` 名单**没有棘轮**，加一行就绕过 | 加上，**双向**变红 |
+| 3 | `driver/driver.rs` 那处 `free_frames` | **真修掉**（见 658d）|
+
+### 658b `t_tcp_conn` 的负样本（精确变红）
+
+去掉 `st.sack.rcv_nxt = st.rcv_nxt;`：
+```
+[fatal] tcp-conn: 乱序处理不对 rcv_nxt=1006（期望不变 1006） reaction=Reply
+[fatal] tcp-conn: Reply 形状 sack_n=2 ack=0 期望 ack=1006
+tcp-conn: ... 乱序拒=false ⇒ false
+ktests: total=157 passed=156 failed=1
+```
+**`ack=0` 是那条同步的直接证据**：不同步时 `SackRx` 用自己 `rcv_nxt=0` 去 `emit`，回的 ACK 就带 0。
+
+### 658c allow 棘轮（**双向**都咬）
+
+`allow` 的值从 `理由: str` 改成 `(理由, 站点数): tuple`，门禁查账面与实际是否相等：
+
+| 变异 | 读数 |
+|---|---|
+| 往 `syscall/sync.rs` 加**一行**新的 | `allow 登记 1 处，实际 2 处 —— 新增的必须改掉` |
+| 修掉 `driver.rs` 那处但**不收账** | `allow 登记 1 处，实际只剩 0 处 —— 请把账面收紧到 0` |
+
+**只咬一个方向的棘轮能被「修一半」绕过**：修了不收账，账面就比现实宽松，下次就有余量可用。
+
+### 658d `driver/driver.rs`：这处**本来就量错了东西**
+
+原断言 `mmio_ok = mm::free_frames() == frames_before && mm::reservation_count() == res_before;`
+
+【实测】`mm::map_mmio` 映射的是**设备 MMIO**（`PageFlags::DEVICE`），只调 `alloc_va_range` + `set_leaf`，
+**一页数据帧都不分配**。所以「帧数不变」恒真 —— **那半句从来没验过任何东西**，还会被 worker/tick 弄脏。
+真正会变的是 VA 保留，已由 `reservation_count()` 覆盖。**去掉前半句就对了。**
+
+**这不是「为了让门禁变绿而删断言」**：删掉的那半句在语义上就不该存在。
+
+### 658e 一个数我上一轮数错了
+
+ADR-395 的 `allow` 里写 `memory/mm.rs` 是「5 处」。**实际是 13 处。**
+棘轮第一次跑就抓出来了：`allow 登记 5 处，实际 13 处`。
+**这正是棘轮的价值**：手写的数没人核对时会一直错着；进了对账就变成会自己咬人的判据。
+
+### 658f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 35/35 | **35/35** |
+| `ktests` | 157/157 | **157/157** |
+| `allow` 文件数 | 3 | **2** |
+| `allow` 站点数 | 7 | **14** |
+
+### 658g 未决
+
+1. **`memory/mm.rs` 的 13 处没改**（`syscall/sync.rs` 的 1 处也没改）—— 逐个改要先确认各自量的是哪个模块
+   （`MOD_VMO` 20 / `MOD_BOOT` 1 / `MOD_AS_PT` 18……），而 `t_put_double_free_must_escalate` 那几处
+   测的是**分配器本身**，模块号是 `MOD_TEST`。**欠账记在 allow 里，棘轮保证只减不增。**
+2. 真机 0/51。

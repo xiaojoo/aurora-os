@@ -163,7 +163,14 @@ fn t_pci_config() -> bool {
                     && matches!(r.read32(1), Err(hw::HwError::NotAligned))
                     && matches!(r.write32(4096, 0), Err(hw::HwError::OutOfRange));
                 drop(r);
-                mmio_ok = mm::free_frames() == frames_before && mm::reservation_count() == res_before;
+                // **ADR-396**：去掉 `free_frames()`。
+                //
+                // `map_mmio` 映射的是**设备 MMIO**（`PageFlags::DEVICE`），
+                // 一页数据帧都不分配 —— 它只调 `alloc_va_range` + `set_leaf`。
+                // 所以这里断言「帧数不变」本来就是量错了东西：
+                // 真正会变的只有 VA 保留，那一格已由 `reservation_count()` 覆盖。
+                // 而全局 `free_frames()` 在窗口里还会被 worker/tick 污染（ADR-395）。
+                mmio_ok = mm::reservation_count() == res_before;
             }
             Err(e) => crate::log_fatal!("pci: LAPIC 二次映射失败 {:?}", e),
         }

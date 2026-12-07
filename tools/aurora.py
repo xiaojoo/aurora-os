@@ -10352,15 +10352,20 @@ def check_ktest_frame_baseline() -> list[str]:
     # 那是另一片（BACKLOG §657g 未决 2）。
     #
     # **门禁在这里的作用是：新代码不许再加进来。**
-    allow: dict[str, str] = {
-        "memory/mm.rs": "5 处欠账：t_handle_vmo_release/t_handle_transfer/t_object_wait/t_aspace_switch_isolation 量的是 VMO/handle 模块的帧，当前稳定通过，未逐项验证底噪风险",
-        "syscall/sync.rs": "1 处欠账：量的是同步对象路径的帧，当前稳定通过，未逐项验证底噪风险",
-        "driver/driver.rs": "1 处欠账：PCI/LAPIC 二次映射的帧基线，当前稳定通过，未逐项验证底噪风险",
+    # **allow 是欠账清单，不是豁免清单**：每一条都必须写清「量的是哪个模块」。
+    #
+    # 值是 (理由, 该文件里的站点数)。站点数进**棘轮**：只许减不许增 ——
+    # 否则下一个人只要往 allow 里加一行就绕过了整道门禁，而那正是本片要防的事。
+    allow: dict[str, tuple[str, int]] = {
+        "memory/mm.rs": ("13 处（t_put_double_free_must_escalate / t_split_huge / t_map_hole / "
+                         "t_aspace_create_switch_destroy / t_handle_vmo_release / t_handle_transfer / "
+                         "t_object_wait / t_aspace_switch_isolation 等）的收场基线；"
+                         "当前稳定通过，未逐项验证底噪风险", 13),
+        "syscall/sync.rs": ("同步对象路径的收场基线；当前稳定通过，未逐项验证底噪风险", 1),
     }
+    seen: dict[str, int] = {}
     for path in sorted(kt.rglob("*.rs")):
         rel = path.relative_to(kt).as_posix()
-        if rel in allow:
-            continue
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -10373,9 +10378,24 @@ def check_ktest_frame_baseline() -> list[str]:
             stripped = line.lstrip()
             if stripped.startswith("//"):
                 continue
+            if rel in allow:
+                seen[rel] = seen.get(rel, 0) + 1
+                continue
             bad.append(
                 f"{rel}:{n} 用全局 free_frames() 做基线 —— 改用 resource::live_of(本模块)（ADR-395）："
                 f"{line.strip()[:70]}"
+            )
+    # **棘轮**（ADR-044 同形）：allow 里登记几条，实际就必须几条。
+    # 多出来 = 有人往 allow 里加了一行想绕过；少下来 = 有人修好了一处却没收紧账面。
+    for rel, (_reason, want) in sorted(allow.items()):
+        got = seen.get(rel, 0)
+        if got > want:
+            bad.append(
+                f"{rel}: allow 登记 {want} 处，实际 {got} 处 —— 新增的必须改掉，不许加进 allow（ADR-395 棘轮）"
+            )
+        elif got < want:
+            bad.append(
+                f"{rel}: allow 登记 {want} 处，实际只剩 {got} 处 —— 请把账面收紧到 {got}（ADR-395 棘轮）"
             )
     return bad
 
