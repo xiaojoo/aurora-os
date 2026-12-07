@@ -2602,6 +2602,59 @@ fn t_tcp_conn() -> bool {
         ok = false;
     }
 
+
+    // ---- ⑤c **ADR-414**：发送窗口限速（判据 W1–W5）
+    //
+    // §6.6 判据 1：「丢包场景下 cwnd 按 NewReno 规则收缩，**不再无限制发送**」。
+    // 这一段验的是「发送额度的判定点」，而不是产品发送循环（那在 socket.rs）。
+    let mut ww = tcp_conn::ConnState::connect(3000);
+    ww.state = tcp_conn::State::Established;
+
+    // **W1**：初始可用额度 = min(snd_wnd, cwnd)
+    let w1 = ww.usable_to_send() > 0 && ww.usable_to_send() <= 8192;
+
+    // **W2**：在途数据占额度 —— 发 n 字节后 usable 少 n
+    let before = ww.usable_to_send();
+    ww.win.on_send(100);
+    let w2 = ww.usable_to_send() == before.saturating_sub(100);
+
+    // **W5**：ACK 推进后额度恢复
+    let after_send = ww.usable_to_send();
+    let _ = ww.win.on_ack_segment(3000, 3000 + 100, 8192);
+    let w5 = ww.usable_to_send() > after_send;
+
+    // **W3**：`cwnd` 收缩后额度跟着缩（只接 snd_wnd 会漏掉这条）
+    let mut w3 = false;
+    {
+        use host_tcp::cc::CongestionOps;
+        let mut c = tcp_conn::ConnState::connect(4000);
+        c.state = tcp_conn::State::Established;
+        let wide = c.usable_to_send();
+        // 触发 cwnd 收缩：超时把它打回 IW
+        c.cc.on_timeout(c.snd_nxt);
+        let narrow = c.usable_to_send();
+        w3 = narrow < wide;
+    }
+
+    // **W4**：零窗口 ⇒ 额度 0 且要探测
+    let mut w4 = false;
+    {
+        let mut z = tcp_conn::ConnState::connect(5000);
+        z.state = tcp_conn::State::Established;
+        // 对端通告零窗口（用一个新的段序号触发窗口更新）
+        let _ = z.win.on_ack_segment(5000, 5001, 0);
+        w4 = z.usable_to_send() == 0 && z.win.needs_probe();
+    }
+
+    let win_ok = w1 && w2 && w3 && w4 && w5;
+    if !win_ok {
+        crate::log_fatal!(
+            "tcp-conn: 发送窗口不对 W1={} W2={} W3={} W4={} W5={} usable={} before={}",
+            w1, w2, w3, w4, w5, ww.usable_to_send(), before
+        );
+        ok = false;
+    }
+
     // ---- ⑥ 对端 FIN ⇒ CLOSE_WAIT，rcv_nxt 前进一格
     let before_fin = srv.rcv_nxt;
     let fin = tcp::Segment {
@@ -2630,7 +2683,7 @@ fn t_tcp_conn() -> bool {
 
     crate::log_info!(
         "tcp-conn: 被动握手={} 主动连接={} 错ACK拒={} 数据={} 乱序拒={} FIN={} 本端关={} ⇒ {}",
-        synack_ok && established, active_ok, bad_reject, data_ok, ooo_ok && reasm_ok, fin_ok, close_ok, ok
+        synack_ok && established, active_ok, bad_reject, data_ok, ooo_ok && reasm_ok && win_ok, fin_ok, close_ok, ok
     );
     ok
 }

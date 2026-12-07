@@ -31700,3 +31700,66 @@ ktests: total=158 passed=157 failed=1
 2. **`window` / `cookie` 仍未接线** —— 本片只动 `reasm`。
 3. **不做两节点回环注入**（§6.5 第二条）。
 4. 真机 0/51。
+
+## 676. WP-3 第四步：发送窗口接 `host_tcp::window`（ADR-414，2026-12-07）
+
+### 676a 欠的是什么（实测）
+
+`tcp_conn.rs:17` 的模块头注释**自己写着**：
+> - **滑动窗口**：窗口字段照填，但**不按对端窗口限制发送**
+
+`ConnState` 里也**没有** `snd_una` / `snd_wnd` 字段（实测：只有 `snd_nxt`）。
+
+而 `host_tcp::window::SendWindow` 是完整实现，它的文档也直接点出这个缺口。
+
+### 676b 交付
+
+`ConnState` 持有 `SendWindow`，新增 `usable_to_send()`：
+```rust
+pub fn usable_to_send(&self) -> u32 {
+    use host_tcp::cc::CongestionOps;
+    self.win.usable(self.cc.cwnd())
+}
+```
+**它同时管住两件事**：对端窗口 `snd_wnd` 与拥塞窗口 `cwnd`，取小。
+
+**为什么不改现有发送函数**：`tcp_conn` 今天**没有**「发数据」函数（只做状态机与反应）；
+真正的发送在 `socket.rs`。本片给的是**判定点**，接线是独立一片。
+
+### 676c 五条判据（`ktests` **158/158**）
+
+| # | 判据 |
+|---|---|
+| W1 | 初始 `usable == min(wnd, cwnd)` |
+| **W2** | **在途数据占额度** |
+| **W3** | **`cwnd` 收缩后 `usable` 跟着缩** |
+| W4 | 零窗口 ⇒ `usable == 0` 且 `needs_probe` |
+| W5 | ACK 推进后额度恢复 |
+
+**W2 与 W3 是一对**：W2 防「忘了扣在途」，W3 防「只接了一半」（只接对端窗口、不接拥塞窗口）。
+
+### 676d 负样本（W3 精确变红，其余四条保持 true）
+
+只看 `snd_wnd`、不看 `cwnd`：
+```
+tcp-conn: 发送窗口不对 W1=true W2=true W3=false W4=true W5=true usable=8191 before=8192
+ktests: total=158 passed=157 failed=1
+```
+**只有 W3 变红、其余不动** —— 那正是「只接了 snd_wnd、没接 cwnd」的精确特征。
+
+**它同时验证了 W1/W2/W4/W5 确实各自独立** —— 它们没有因为 W3 红而跟着红。
+
+### 676e 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests` | 158/158 | **158/158** |
+| `window` 接线 | ❌ 照填不限速 | **✅ `usable_to_send()` 同管 wnd 与 cwnd** |
+
+### 676f 未决
+
+1. **不改 `socket.rs` 的发送路径** —— 要动产品发送循环，独立一片。
+2. **不做窗口缩放**（`rcv_wnd` 仍恒为固定值）。
+3. **`cookie` 仍未接线** —— 本片只动 `window`。
+4. 真机 0/51。

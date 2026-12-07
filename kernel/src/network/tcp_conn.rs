@@ -164,6 +164,11 @@ pub struct ConnState {
     /// `host_tcp::rto::Rto` 已经是完整实现（SRTT/RTTVAR/Karn 口径），
     /// 而本文件又手写了一份 `backoff_us.saturating_mul(2).min(MAX)` —— 那是重复实现。
     pub rto: host_tcp::rto::Rto,
+    /// **ADR-414**：发送窗口（对端通告 + 在途字节）。
+    ///
+    /// 本文件模块头注释自己写着「窗口字段照填，但**不按对端窗口限制发送**」。
+    /// 本字段把那一条补上：`usable_to_send()` 同时管住 `snd_wnd` 与 `cwnd`。
+    pub win: host_tcp::window::SendWindow,
 }
 
 /// 状态机对收到的一个段的**反应**。
@@ -234,6 +239,9 @@ impl ConnState {
             // **ADR-413**：8 个乱序区间，窗口外上限 64 KiB。
             // 容量取值与 `MAX_LAZY_PAGES` 无关 —— 这是 TCP 接收侧的有界缓存（§6.1）。
             reasm: host_tcp::reasm::Reasm::new(64 * 1024),
+            // **ADR-414**：初始对端窗口取 8192（与 `rcv_wnd` 同量级）。
+            // 真实值在握手第三步的 ACK 里由 `on_ack_segment` 更新。
+            win: host_tcp::window::SendWindow::new(iss.wrapping_add(1), 8192),
         }
     }
 
@@ -254,6 +262,9 @@ impl ConnState {
             // **ADR-413**：8 个乱序区间，窗口外上限 64 KiB。
             // 容量取值与 `MAX_LAZY_PAGES` 无关 —— 这是 TCP 接收侧的有界缓存（§6.1）。
             reasm: host_tcp::reasm::Reasm::new(64 * 1024),
+            // **ADR-414**：初始对端窗口取 8192（与 `rcv_wnd` 同量级）。
+            // 真实值在握手第三步的 ACK 里由 `on_ack_segment` 更新。
+            win: host_tcp::window::SendWindow::new(iss.wrapping_add(1), 8192),
         }
     }
 
@@ -664,6 +675,17 @@ impl ConnState {
         self.rto.on_timeout();
         self.retx.backoff_us = self.rto.rto_us();
         Some(Reply::plain(self.retx.seq, self.rcv_nxt, self.retx.flags, self.rcv_wnd, self.retx.len))
+    }
+
+    /// **ADR-414**：现在最多能发多少字节。
+    ///
+    /// 同时管住两件事：对端通告窗口 `snd_wnd` 与拥塞窗口 `cwnd`，取小。
+    ///
+    /// **为什么两个都要看**：只看 `snd_wnd` 是「只接了一半」——
+    /// 那会让拥塞控制形同虚设（丢包后仍然全速发）。
+    pub fn usable_to_send(&self) -> u32 {
+        use host_tcp::cc::CongestionOps;
+        self.win.usable(self.cc.cwnd())
     }
 
     /// 当前应当等多长时间（µs）再重传。`0` = 没有待重传。
