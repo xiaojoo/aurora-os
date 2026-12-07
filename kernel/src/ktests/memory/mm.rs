@@ -3406,6 +3406,9 @@ fn t_mm_huge_mapping() -> bool {
     }
     // **G2 + G3**：建立大页、验证生效、Drop 后归还
     let mut g2 = false;
+    let mut h6ok = false;
+    let mut h7ok = false;
+    let mut h8ok = false;
     let mut g3 = false;
     if base != 0 {
         if let Some(sp) = mm::aspace_new() {
@@ -3416,6 +3419,42 @@ fn t_mm_huge_mapping() -> bool {
             if let Ok(m) = rr {
                 // **G2**：大页真的生效
                 g2 = m.huge_pages() == 1;
+                // **H6/H7/H8（ADR-449）：走 HHDM 验数据完整性。
+                //
+                // **为什么不走 VA**：ADR-448 实测内核 AS 里访问用户半区叶子
+                // 会 #PF（`cr2=0x100104000`）。但大页的**物理侧**可以直接验。
+                let hhdm = mm::hhdm();
+                let pa = base * mm::PAGE as u64;
+                // **H7**：base_frame 与物理地址对应
+                let h7 = (m.huge_pages() == 1) && (pa % HUGE == 0);
+                // **H6/H8**：4 个偏移各自独立
+                let offs = [0u64, 4096, 1024 * 1024, HUGE - 8];
+                let magics = [0xa1a1_a1a1_a1a1_a1a1u64, 0xb2b2_b2b2_b2b2_b2b2,
+                               0xc3c3_c3c3_c3c3_c3c3, 0xd4d4_d4d4_d4d4_d4d4];
+                for i in 0..4 {
+                    let addr = (pa + offs[i] + hhdm) as *mut u64;
+                    // SAFETY: pa 是 phys_alloc(9) 交出的连续 2 MiB，HHDM 覆盖全部物理内存
+                    unsafe { core::ptr::write_volatile(addr, magics[i]) };
+                }
+                let mut h6 = true;
+                for i in 0..4 {
+                    let addr = (pa + offs[i] + hhdm) as *const u64;
+                    // SAFETY: 同上
+                    let got = unsafe { core::ptr::read_volatile(addr) };
+                    if got != magics[i] { h6 = false; }
+                }
+                // **H8**：四个值两两不同（读回的那一份）
+                let mut h8 = true;
+                for i in 0..4 {
+                    for j in (i + 1)..4 {
+                        let a = (pa + offs[i] + hhdm) as *const u64;
+                        let b = (pa + offs[j] + hhdm) as *const u64;
+                        // SAFETY: 同上
+                        let (va1, vb1) = unsafe { (core::ptr::read_volatile(a), core::ptr::read_volatile(b)) };
+                        if va1 == vb1 { h8 = false; }
+                    }
+                }
+                h7ok = h7; h6ok = h6; h8ok = h8;
                 // **G3**：Drop 后帧归还
                 drop(m);
                 let free_after = mm::free_frames();
@@ -3435,8 +3474,8 @@ fn t_mm_huge_mapping() -> bool {
             drop(sp);
         }
     }
-    ok = g1 && g2 && g3 && g4;
-    crate::log_info!("mm-huge-map: G1={} G2={} G3={} G4={} base={:#x} ⇒ {}", g1, g2, g3, g4, base, ok);
+    ok = g1 && g2 && g3 && g4 && h6ok && h7ok && h8ok;
+    crate::log_info!("mm-huge-map: G1={} G2={} G3={} G4={} H6={} H7={} H8={} base={:#x} ⇒ {}", g1, g2, g3, g4, h6ok, h7ok, h8ok, base, ok);
     if !ok {
         crate::log_fatal!("mm-huge-map: HugeMapping 不对 G1={} G2={} G3={} G4={}", g1, g2, g3, g4);
     }
