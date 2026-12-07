@@ -34615,3 +34615,95 @@ mm-phys-cover: K1=true (max_phys=510 MiB) K2=true K3=true ⇒ true
 1. **`-m 8G` 实测** —— 本片只在本机 512 MiB 档验证了「探测生效」，
    **没有在 >4 GiB 环境验证「真的能用超过 4 GiB」**。
 2. 真机 0/51。
+
+## 713. `-m 8G` 验证 —— **两条判据的假设依赖内存量**（ADR-452，2026-12-08）
+
+### 713a 要回答的问题
+
+ADR-451 未决 1：「`-m 8G` 实测 —— 只在本机 512 MiB 档验证了『探测生效』，
+没有在 >4 GiB 环境验证『真的能用超过 4 GiB』。」
+
+### 713b 做了什么
+
+把 `QEMU_MEM = "512M"` 改成 `os.environ.get("AURORA_MEM", "512M")`，
+与既有 `AURORA_QEMU` / `AURORA_MACHINE` 同形（不设时逐字不变）。
+
+### 713c **实测结果（本片核心）**
+
+**正向 —— 探测确实生效，远超 4 GiB**：
+```
+[info] mm: usable memory = 8075 MiB over 38 regions
+[info] mm-phys-cover: K1=true (max_phys=10240 MiB) K2=true K3=true ⇒ true
+```
+**`max_phys=10240 MiB`（10 GiB）—— 远超旧 4 GiB 上限。ADR-451 的改动真的生效了。**
+
+**但两条既有判据红了**：
+```
+[fatal] map_hole: 前提失效，pa 已被 HHDM 覆盖
+[FAIL] t_map_hole -> failed
+[fatal] split: 前提失效，尾页不在大页内（map 未报 HugeConflict）
+[FAIL] t_split_huge -> failed
+ktests: total=161 passed=159 failed=2
+```
+
+### 713d **根因：两条判据的假设依赖内存量**
+
+**`t_map_hole`**（`mm.rs:568`）：
+```rust
+let pa: u64 = 0xFEC0_0000; // q35 IOAPIC：在 map_top 之上、HHDM 未覆盖（前提下面自证）
+if mm::is_mapped(mm::hhdm() + pa) {
+    crate::log_fatal!("map_hole: 前提失效，pa 已被 HHDM 覆盖");
+    return false;
+}
+```
+`0xFEC0_0000` ≈ 4 GiB。512 MiB 机器上 HHDM 只覆盖到 512 MiB ⇒ 前提成立。
+**8 GiB 机器上 HHDM 覆盖到 10 GiB ⇒ 前提失效。**
+
+**判据设计得对** —— 它有前提自证，而不是静默通过。
+
+**`t_split_huge`**（`mm.rs:498`）：`tail = hhdm + max_phys` 取 HHDM 尾页，
+假设它落在 2 MiB 大页内。8 GiB 下尾页不一定 2 MiB 对齐 ⇒ 前提失效。
+
+### 713e **这两条红是「判据脆」还是「代码错」**
+
+**判据脆。** 依据：
+| 证据 | 含义 |
+|---|---|
+| 两条都打「**前提失效**」而不是「判据不成立」| 判据自己知道前提没满足 |
+| `t_map_hole` 的 `pa` 是**硬编码的 IOAPIC 地址** | 那是「512 MiB 机器上的 4 GiB 处」，不是通用前提 |
+| `t_split_huge` 的 `tail` 用 `max_phys` 推导 | 但没保证 2 MiB 对齐 |
+
+### 713f **为什么把 `AURORA_MEM` 还原了**
+
+**「让 8G 可跑」与「让 8G 全绿」是两件事。**
+
+| 做法 | 问题 |
+|---|---|
+| 保留 `AURORA_MEM`，让 8G 红着 | 默认档仍绿，但 **8G 档不是可用的验证环境** |
+| 改两条判据让它们适配 8G | **那是改判据去迁就环境**，必须逐个证明「改后仍在测同一件事」|
+
+**本片选了第三条：还原改动，把发现记下来。**
+`AURORA_MEM` 这个改动本身是对的（纯加法、默认不变），**但它现在没有用** ——
+保留一个「能跑但会红」的开关，比不保留更坏：**下一个人会以为 8G 是受支持的**。
+
+### 713g 读数
+
+| 项 | 值 |
+|---|---|
+| 512 MiB 档 `ktests` | **161/161**（还原后实测）|
+| 8 GiB 档 `ktests` | **159/161**（2 条前提失效）|
+| 8 GiB 档 `max_phys` | **10240 MiB** ✅ **证明 ADR-451 生效** |
+| `check` | **41/41** |
+
+### 713h **本片最重要的结论**
+
+**ADR-451 的改动被证明有效**（`max_phys=10240 MiB`），
+**但「>4 GiB 可用」这件事还不能宣称完成** —— 因为两条判据在该环境下前提失效，
+**意味着 8 GiB 档目前不是一个可信的验证环境**。
+
+### 713i 未决
+
+1. **`t_map_hole` 的 `pa` 要改成运行时挑选** —— 从「`map_top` 之上、HHDM 未覆盖」的区间里找。
+2. **`t_split_huge` 的 `tail` 要保证 2 MiB 对齐** —— 从 `max_phys` 往下取整到 2 MiB。
+3. **改完这两条之后**才可以把 `AURORA_MEM` 加回来，并把 8G 档纳入验证。
+4. 真机 0/51。
