@@ -760,6 +760,165 @@ pub fn next_fire(s: Schedule, now_ms: u64) -> u64 {
     }
 }
 
+
+// ---------------------------------------------------------------- ADR-404：结构化日志
+
+/// 日志级别。**只有四个值**（判据 J6：其它值不可构造）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// 调试。
+    Debug,
+    /// 常规。
+    Info,
+    /// 警告。
+    Warn,
+    /// 错误。
+    Error,
+}
+
+impl Level {
+    /// JSON 里用的字面。
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        }
+    }
+}
+
+/// 一条结构化日志记录。
+///
+/// **可选字段用 `Option`**：`None` 时**省略该键**而不是输出 `null`（判据 J5）。
+/// 理由：`null` 与「字段不存在」在 JSON 里是两件事，下游按「有没有这个键」分流时，
+/// `null` 会被当成「有值但是空」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record<'a> {
+    /// 时间戳（由调用方给；本层不读时钟）。
+    pub ts: &'a str,
+    /// 来源（如 `"sshd"`）。
+    pub source: &'a str,
+    /// 级别。
+    pub level: Level,
+    /// 事件名（如 `"login_success"`）。
+    pub event: &'a str,
+    /// 可选：用户。
+    pub user: Option<&'a str>,
+    /// 可选：远端指纹。
+    pub remote_fingerprint: Option<&'a str>,
+}
+
+/// 编码失败原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogErr {
+    /// 缓冲装不下（**不截断** —— 判据 J4）。
+    NoSpace,
+    /// 字段里有本层不接受的字符（目前只有「裸换行」与「不可打印控制字符」）。
+    BadField,
+}
+
+/// 把一段字符串以 JSON 字面量形式写进 `out`（含两侧引号），返回写入字节数。
+///
+/// ## 转义规则（判据 J2/J3）
+///
+/// - `"` → `\"`
+/// - `\\` → `\\\\`
+/// - `\n` → `\\n`、`\r` → `\\r`、`\t` → `\\t`
+/// - 其它 `< 0x20` 的控制字符 → `\\u00XX`
+/// - 其余字节原样（UTF-8 多字节按字节透传，不破坏编码）
+///
+/// **裸换行必须转义**：一条记录就是一行（判据 J3）。
+fn write_quoted(s: &[u8], out: &mut [u8], at: &mut usize) -> Result<(), LogErr> {
+    let put = |out: &mut [u8], at: &mut usize, b: u8| -> Result<(), LogErr> {
+        if *at >= out.len() {
+            return Err(LogErr::NoSpace);
+        }
+        out[*at] = b;
+        *at += 1;
+        Ok(())
+    };
+    put(out, at, b'"')?;
+    for &b in s {
+        match b {
+            b'"' => {
+                put(out, at, b'\\')?;
+                put(out, at, b'"')?;
+            }
+            b'\\' => {
+                put(out, at, b'\\')?;
+                put(out, at, b'\\')?;
+            }
+            b'\n' => {
+                put(out, at, b'\\')?;
+                put(out, at, b'n')?;
+            }
+            b'\r' => {
+                put(out, at, b'\\')?;
+                put(out, at, b'r')?;
+            }
+            b'\t' => {
+                put(out, at, b'\\')?;
+                put(out, at, b't')?;
+            }
+            0x00..=0x1f => {
+                // 其它控制字符：`\u00XX`
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                put(out, at, b'\\')?;
+                put(out, at, b'u')?;
+                put(out, at, b'0')?;
+                put(out, at, b'0')?;
+                put(out, at, HEX[(b >> 4) as usize])?;
+                put(out, at, HEX[(b & 0xf) as usize])?;
+            }
+            _ => put(out, at, b)?,
+        }
+    }
+    put(out, at, b'"')
+}
+
+fn put_str(s: &[u8], out: &mut [u8], at: &mut usize) -> Result<(), LogErr> {
+    if *at + s.len() > out.len() {
+        return Err(LogErr::NoSpace);
+    }
+    out[*at..*at + s.len()].copy_from_slice(s);
+    *at += s.len();
+    Ok(())
+}
+
+/// 把一条记录编码成**单行** JSON Lines（含结尾 `\n`），返回写入字节数。
+///
+/// ## 为什么不截断
+///
+/// 缓冲不够时返回 `NoSpace`（判据 J4）。截断会产出一行**不完整但看起来正常**的 JSON，
+/// 外部工具读到一半才失败 —— 那比直接报错坏得多。
+///
+/// ## 字段顺序固定
+///
+/// `ts` → `source` → `level` → `event` → `user?` → `remote_fingerprint?`。
+/// 顺序固定让判据能逐字节比对，也让下游 diff 稳定。
+pub fn encode_json_line(r: &Record<'_>, out: &mut [u8]) -> Result<usize, LogErr> {
+    let mut at = 0usize;
+    put_str(b"{\"ts\":", out, &mut at)?;
+    write_quoted(r.ts.as_bytes(), out, &mut at)?;
+    put_str(b",\"source\":", out, &mut at)?;
+    write_quoted(r.source.as_bytes(), out, &mut at)?;
+    put_str(b",\"level\":", out, &mut at)?;
+    write_quoted(r.level.tag().as_bytes(), out, &mut at)?;
+    put_str(b",\"event\":", out, &mut at)?;
+    write_quoted(r.event.as_bytes(), out, &mut at)?;
+    if let Some(u) = r.user {
+        put_str(b",\"user\":", out, &mut at)?;
+        write_quoted(u.as_bytes(), out, &mut at)?;
+    }
+    if let Some(f) = r.remote_fingerprint {
+        put_str(b",\"remote_fingerprint\":", out, &mut at)?;
+        write_quoted(f.as_bytes(), out, &mut at)?;
+    }
+    put_str(b"}\n", out, &mut at)?;
+    Ok(at)
+}
+
 #[cfg(test)]
 mod tests {
     //! 解析层自己的用例。**只测解析**：`Breaker`/`on_exit` 在 `host-svc` 里，那些用例也跟着留在那边
@@ -1116,6 +1275,126 @@ mod tests {
         assert_eq!(parse_schedule(b"cron * * * *"), Err(SchedErr::BadKind));
         assert_eq!(parse_schedule(b""), Err(SchedErr::BadKind));
         assert_eq!(parse_schedule(b"hourly"), Err(SchedErr::BadKind));
+    }
+
+
+    // ---------------------------------------------------------------- ADR-404：结构化日志
+
+    use crate::{encode_json_line, Level, LogErr, Record};
+
+    fn rec() -> Record<'static> {
+        Record {
+            ts: "2026-12-05T12:00:00Z",
+            source: "sshd",
+            level: Level::Info,
+            event: "login_success",
+            user: None,
+            remote_fingerprint: None,
+        }
+    }
+
+    /// **J1：基本记录编码成合法 JSON（含 5 个字段、`\n` 结尾）。**
+    #[test]
+    fn j1_basic_shape() {
+        let mut buf = [0u8; 512];
+        let n = encode_json_line(&rec(), &mut buf).expect("encode");
+        let s = core::str::from_utf8(&buf[..n]).expect("utf8");
+        assert_eq!(
+            s,
+            "{\"ts\":\"2026-12-05T12:00:00Z\",\"source\":\"sshd\",\"level\":\"info\",\"event\":\"login_success\"}\n"
+        );
+        assert!(s.ends_with('\n'), "必须换行结尾");
+        // 恰好一个换行（J3 的一半）
+        assert_eq!(s.matches('\n').count(), 1, "一条记录只能有一个换行");
+    }
+
+    /// **J2：字符串转义。**
+    #[test]
+    fn j2_escaping() {
+        let r = Record {
+            ts: "t",
+            source: "a\"b",
+            level: Level::Warn,
+            event: "back\\slash",
+            user: None,
+            remote_fingerprint: None,
+        };
+        let mut buf = [0u8; 512];
+        let n = encode_json_line(&r, &mut buf).expect("encode");
+        let s = core::str::from_utf8(&buf[..n]).expect("utf8");
+        assert!(s.contains("\"a\\\"b\""), "引号必须转义: {}", s);
+        assert!(s.contains("\"back\\\\slash\""), "反斜杠必须转义: {}", s);
+    }
+
+    /// **J3：不许输出裸换行**（一条记录必须是一行）。
+    #[test]
+    fn j3_no_raw_newline() {
+        let r = Record {
+            ts: "t",
+            source: "line1\nline2",
+            level: Level::Error,
+            event: "tab\there",
+            user: None,
+            remote_fingerprint: None,
+        };
+        let mut buf = [0u8; 512];
+        let n = encode_json_line(&r, &mut buf).expect("encode");
+        let s = core::str::from_utf8(&buf[..n]).expect("utf8");
+        assert_eq!(s.matches('\n').count(), 1, "内嵌换行必须转义成 \\n");
+        assert!(s.contains("line1\\nline2"), "换行必须转义: {}", s);
+        assert!(s.contains("tab\\there"), "制表符必须转义: {}", s);
+    }
+
+    /// **J4：缓冲不够 ⇒ `NoSpace`，不截断。**
+    #[test]
+    fn j4_nospace_not_truncate() {
+        let mut small = [0u8; 10];
+        assert_eq!(encode_json_line(&rec(), &mut small), Err(LogErr::NoSpace));
+        // 边界：正好够的长度可以
+        let mut exact = [0u8; 512];
+        let n = encode_json_line(&rec(), &mut exact).expect("encode");
+        let mut tight = [0u8; 512];
+        let m = encode_json_line(&rec(), &mut tight[..n]).expect("exact fit");
+        assert_eq!(n, m, "正好够时必须成功");
+    }
+
+    /// **J5：可选字段 `None` ⇒ 省略该键（不是 `null`）。**
+    #[test]
+    fn j5_optional_omitted() {
+        let mut with = rec();
+        with.user = Some("admin");
+        with.remote_fingerprint = Some("SHA256:abc");
+        let mut buf = [0u8; 512];
+        let n = encode_json_line(&with, &mut buf).expect("encode");
+        let s = core::str::from_utf8(&buf[..n]).expect("utf8");
+        assert!(s.contains("\"user\":\"admin\""), "有值时必须有键: {}", s);
+        assert!(s.contains("\"remote_fingerprint\":\"SHA256:abc\""), "{}", s);
+        assert!(!s.contains("null"), "不许出现 null: {}", s);
+
+        // None 时键不存在
+        let mut buf2 = [0u8; 512];
+        let n2 = encode_json_line(&rec(), &mut buf2).expect("encode");
+        let s2 = core::str::from_utf8(&buf2[..n2]).expect("utf8");
+        assert!(!s2.contains("user"), "None 时不许有 user 键: {}", s2);
+        assert!(!s2.contains("remote_fingerprint"), "None 时不许有该键: {}", s2);
+    }
+
+    /// **J6：`level` 只有 4 个合法值。**
+    #[test]
+    fn j6_level_vocabulary() {
+        assert_eq!(Level::Debug.tag(), "debug");
+        assert_eq!(Level::Info.tag(), "info");
+        assert_eq!(Level::Warn.tag(), "warn");
+        assert_eq!(Level::Error.tag(), "error");
+        // 四个互不相同
+        let all = [Level::Debug.tag(), Level::Info.tag(), Level::Warn.tag(), Level::Error.tag()];
+        for i in 0..all.len() {
+            for j in 0..all.len() {
+                if i != j {
+                    assert_ne!(all[i], all[j], "级别字面不许重复");
+                }
+            }
+        }
     }
 
 }
