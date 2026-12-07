@@ -934,7 +934,10 @@ public_api = [
   "aurorafs::PORT", "aurorafs::open", "aurorafs::AuroraOpened", "aurorafs::AuroraCursor",
   "aurorafs::AuroraDirState", "aurorafs::AuroraEntry",
   "vfs_ro::Entry", "vfs_ro::PATH_MAX", "vfs_ro::ReadCursor", "vfs_ro::ReadOnlyFs",
-  "vfs_ro::VfsError", "vfs_ro::read_disk", "vfs_ro::read_disk_cached", "vfs_ro::seek_disk", "vfs_ro::write_at", "vfs_ro::create_in_dir", "vfs_ro::unlink_in_dir", "fs_rw::disk", "fs_rw::mount", "fs_open::OpenedNode", "fs_open::open_node_product", "vfs_ro::PATH_MAX",
+  "vfs_ro::VfsError", "vfs_ro::read_disk",
+  # **ADR-431**：页缓存计数与失效 —— AuroraFS 的写路径要用它们。
+  "vfs_ro::cache_invalidate", "vfs_ro::cache_stats",
+  "vfs_ro::cache_clear", "vfs_ro::cached_read", "vfs_ro::read_disk_cached", "vfs_ro::seek_disk", "vfs_ro::write_at", "vfs_ro::create_in_dir", "vfs_ro::unlink_in_dir", "fs_rw::disk", "fs_rw::mount", "fs_open::OpenedNode", "fs_open::open_node_product", "vfs_ro::PATH_MAX",
   "fat32::EOC_MARKER", "fat32::FAT16_EOC_MARKER",
   "block_io::Budget", "block_io::read_checked", "block_io::TargetId", "block_io::DrainReport",
   "block_io::submit_for", "block_io::pending_for", "block_io::disk_queue_stats",

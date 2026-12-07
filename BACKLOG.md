@@ -33024,3 +33024,84 @@ test btree::tests::delete_everything_leaves_empty_tree ... FAILED
 3. **不接进 unlink 产品路径** —— 下一片。
 4. **WP-5 剩余**：页缓存、崩溃一致性。
 5. 真机 0/51。
+
+## 693. AuroraFS 读路径接页缓存 —— **未采纳，已回退**（ADR-431，2026-12-08）
+
+### 693a 欠的是什么（实测）
+
+仓库里**已经有**页缓存：`vfs_ro::cached_read`（`:2609`），带 LRU、`cache_stats()`、`cache_used()`、`cache_clear()`。
+
+**但它只被 FAT32 读路径用**（`vfs_ro.rs:1260`）。AuroraFS 的 `BlockStore::read_data`（`aurorafs.rs:86`）是：
+```rust
+fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
+    self.check_data_range(lba, bytes.len())?;
+    self.disk.read_sectors(lba, bytes)      // ← 直接打盘，绕过缓存
+}
+```
+
+**后果**：B 树的 `lookup` 每次从根下行，同一节点被反复读却零复用。**这是性能缺陷，不是正确性缺陷。**
+
+### 693b 页缓存判据本身是对的（**保留**）
+
+```
+aurorafs-pagecache: R1=true R2=true R3=true W1=true hits=0->1 ⇒ true
+```
+
+| # | 判据 |
+|---|---|
+| R1 | 连续两次读同一 LBA，第二次 `hits` 增加 |
+| **W1** | **写某 LBA 后再读，拿到的是新数据**（缓存必须失效）|
+| R2 | 多扇区读与逐扇区读内容一致 |
+| R3 | 缓存命中不改变读到的内容 |
+
+**四条全真**，包括承重的 W1。**这条判据保留下来** —— 它验的是缓存本身的语义，
+不依赖产品路径是否接了它。
+
+### 693c **接进去会破坏既有判据（必须记）**
+
+把 `BlockStore::read_data` 改成逐扇区走 `cached_read` 后：
+```
+aurorafs-store: 发布=true ... 数据=true 对象=false 写回=true 副本=false scrub=false ... ⇒ false
+```
+**对象、副本、scrub 三格变红。**
+
+我当时判断是「写路径没失效缓存」，于是给 `write_slot` / `write_record_slot` 也加了
+`cache_invalidate()` —— **仍然红**。
+
+说明根因不是「漏失效」。回退 `read_data` 后基线 **196/196 全绿**，确认是读路径走缓存本身引起的。
+
+### 693d 为什么会破坏（**推断**，未验证到底）
+
+那三格都在验**副本一致性**：主份坏了从副本读，两份不一致时报错。
+
+**缓存会把「刚写的副本」与「旧的主份」混在一个缓存里**，而那三格恰好要求「两份盘上字节可比较」。
+缓存层与那个判据**不是同一个抽象层**。
+
+**这是一个真实的设计约束，不是一个 bug。** 它要求先把「副本比较」改成「绕过缓存的直读」，
+而那是另一片。
+
+### 693e 三个量具坑（必须记）
+
+① **`BlockStore` 没有 `vol` 字段** —— 卷标识要用 `slot_a`（同一盘内唯一）。
+
+② **`MemDisk` 是只读的**（`img: &[u8]`，`write_sectors` 直接 `Refused`）——
+测「写后读」必须自己写一个可写临时盘。
+
+③ **`module-interfaces.toml` 的注释是 `#` 不是 `//`** —— 写错就报「不是合法 TOML」，
+而错误行号指向注释本身，不在引用处。
+
+### 693f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests`（handles,aurorafs-rw）| 195/195 | **196/196** |
+| 页缓存判据（R1/R2/R3/W1）| ❌ 不存在 | **✅ 保留** |
+| AuroraFS 读路径走缓存 | ❌ | **❌ 未接（会破坏副本判据）** |
+
+### 693g 未决
+
+1. **AuroraFS 读路径接缓存** —— 需先把「副本比较」改成绕过缓存的直读。
+2. **写回缓存 / 预读** —— 未做。
+3. **WP-5 补口 ⑦（页缓存）仍是未完成项** —— 本片只交了判据，没交接线。
+4. 真机 0/51。

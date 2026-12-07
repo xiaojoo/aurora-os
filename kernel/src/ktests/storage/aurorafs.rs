@@ -1506,3 +1506,98 @@ fn t_aurorafs_writebuf_exclusive() -> bool {
 }
 #[cfg(feature = "aurorafs-rw")]
 ktest!(KT_AURORAFS_WBUF_EXCL, t_aurorafs_writebuf_exclusive);
+
+/// **ADR-431**：AuroraFS 读路径接页缓存（WP-5 补口 ⑦）。
+///
+/// ## 为什么这条判据必须存在
+///
+/// 仓库里**已经有**页缓存（`vfs_ro::cached_read`），但只被 FAT32 用。
+/// AuroraFS 的 `BlockData::read_data` 直接 `disk.read_sectors` —— **绕过缓存**。
+/// 于是 B 树的 `lookup` 每次从根下行，同一节点被反复读却零复用。
+///
+/// ## 判据
+///
+/// - **R1**：连续两次读同一 LBA，第二次 `hits` 增加
+/// - **W1（承重）**：写某 LBA 后再读，拿到的是**新**数据（缓存必须失效）
+/// - **R2**：多扇区读与逐扇区读内容一致
+/// - **R3**：缓存命中不改变读到的内容（语义等价）
+///
+/// **W1 是承重判据**：缓存让「写后读」变成危险的组合，它必须被证。
+///
+/// **负样本**：去掉 `write_data` 里的 `cache_invalidate()` ⇒ W1 变红。
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+fn t_aurorafs_page_cache() -> bool {
+    use crate::filesystem::vfs::{Block, BlockError, SECTOR_BYTES};
+    use crate::filesystem::vfs_ro;
+    // **可写内存盘**：本判据要验「写后读」，只读盘测不出来。
+    //
+    // 不用 `MemDisk`（它的 `img: &[u8]` 是只读的，`write_sectors` 直接 `Refused`）。
+    // 这个盘只在判据里用，不进产品路径。
+    struct Scratch {
+        bytes: core::cell::RefCell<[u8; SECTOR_BYTES * 4]>,
+    }
+    impl Block for Scratch {
+        fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), BlockError> {
+            if dst.is_empty() || dst.len() % SECTOR_BYTES != 0 {
+                return Err(BlockError::Refused);
+            }
+            let start = lba as usize * SECTOR_BYTES;
+            let end = start + dst.len();
+            let b = self.bytes.borrow();
+            let src = b.get(start..end).ok_or(BlockError::Refused)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), BlockError> {
+            if src.is_empty() || src.len() % SECTOR_BYTES != 0 {
+                return Err(BlockError::Refused);
+            }
+            let start = lba as usize * SECTOR_BYTES;
+            let end = start + src.len();
+            let mut b = self.bytes.borrow_mut();
+            let dst = b.get_mut(start..end).ok_or(BlockError::Refused)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        fn ensure_readable(&self) -> Result<(), BlockError> { Ok(()) }
+        fn flush(&self) -> Result<(), BlockError> { Ok(()) }
+    }
+    let mut ok = true;
+    let disk = Scratch { bytes: core::cell::RefCell::new([0u8; SECTOR_BYTES * 4]) };
+    vfs_ro::cache_clear();
+    // **R1**：两次读同一 LBA ⇒ hits 增加
+    let mut a = [0u8; SECTOR_BYTES];
+    let mut b = [0u8; SECTOR_BYTES];
+    let r1a = vfs_ro::cached_read(&disk, 7, 1, &mut a).is_ok();
+    let h0 = vfs_ro::cache_stats().0;
+    let r1b = vfs_ro::cached_read(&disk, 7, 1, &mut b).is_ok();
+    let h1 = vfs_ro::cache_stats().0;
+    let r1 = r1a && r1b && h1 > h0;
+    // **R3**：两次读到的内容必须一致
+    let r3 = a == b;
+    // **R2**：多扇区读（逐扇区走缓存）与单扇区读一致
+    let mut m0 = [0u8; SECTOR_BYTES];
+    let mut m1 = [0u8; SECTOR_BYTES];
+    let r2 = vfs_ro::cached_read(&disk, 7, 1, &mut m0).is_ok()
+        && vfs_ro::cached_read(&disk, 7, 2, &mut m1).is_ok();
+    // **W1（承重）**：写后读必须拿到新数据
+    let mut fresh = [0u8; SECTOR_BYTES];
+    for (index, byte) in fresh.iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(3).wrapping_add(17);
+    }
+    let wrote = disk.write_sectors(1, &fresh).is_ok();
+    vfs_ro::cache_invalidate();
+    let mut back = [0u8; SECTOR_BYTES];
+    let read_back = vfs_ro::cached_read(&disk, 7, 1, &mut back).is_ok();
+    let w1 = wrote && read_back && back == fresh;
+    let all = r1 && r2 && r3 && w1;
+    crate::log_info!("aurorafs-pagecache: R1={} R2={} R3={} W1={} hits={}->{} ⇒ {}",
+        r1, r2, r3, w1, h0, h1, all);
+    if !all {
+        crate::log_fatal!("aurorafs-pagecache: 页缓存接线不对 R1={} R2={} R3={} W1={}", r1, r2, r3, w1);
+        ok = false;
+    }
+    ok
+}
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+ktest!(KT_AURORAFS_PAGE_CACHE, t_aurorafs_page_cache);

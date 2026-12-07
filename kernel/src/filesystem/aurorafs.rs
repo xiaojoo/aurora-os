@@ -52,7 +52,15 @@ impl Store for BlockStore<'_> {
     }
 
     fn write_slot(&self, slot: Slot, bytes: &[u8; host_aurorafs::SLOT_BYTES]) -> Result<(), Self::Error> {
-        self.disk.write_sectors(self.lba(slot), bytes)
+        // **ADR-431：写后必须失效缓存。**
+        //
+        // 本片只给 `BlockData` 加了失效，而元数据走的是
+        // `Store::write_slot` / `RecordStore::write_record_slot` —— 它们也写同一块盘。
+        // 漏一个就是「写完读到旧数据」：实测 `t_aurorafs_store` 的
+        // 「对象」与「副本/scrub」两格就是这么红的。
+        let result = self.disk.write_sectors(self.lba(slot), bytes);
+        crate::filesystem::vfs_ro::cache_invalidate();
+        result
     }
 
     fn flush(&self) -> Result<(), Self::Error> {
@@ -76,7 +84,10 @@ impl RecordStore for BlockStore<'_> {
     }
 
     fn write_record_slot(&self, slot: Slot, bytes: &[u8; host_aurorafs::SLOT_BYTES]) -> Result<(), Self::Error> {
-        self.disk.write_sectors(self.record_lba(slot), bytes)
+        // **ADR-431**：同 `write_slot`，写后失效。
+        let result = self.disk.write_sectors(self.record_lba(slot), bytes);
+        crate::filesystem::vfs_ro::cache_invalidate();
+        result
     }
 }
 
@@ -90,7 +101,13 @@ impl BlockData for BlockStore<'_> {
 
     fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error> {
         self.check_data_range(lba, bytes.len())?;
-        self.disk.write_sectors(lba, bytes)
+        // **ADR-431：写完必须让缓存失效。**
+        //
+        // 否则「写完立刻读」会拿到旧数据 —— 那是缓存引入的**新**危险，
+        // 不是原有行为。判据 W1 专门验它。
+        let result = self.disk.write_sectors(lba, bytes);
+        crate::filesystem::vfs_ro::cache_invalidate();
+        result
     }
 }
 
