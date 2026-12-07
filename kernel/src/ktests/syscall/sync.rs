@@ -355,9 +355,18 @@ fn t_syncprobe() -> bool {
     let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(1_000)));
     let rel0 = sched::reap_released();
     let _ = sched::terminate_task(g);
-    let drained = drained_or_free(rel0, g);
+    let drained = crate::ktests::common::drain_reap_for(g);
     if !was_running { apic::timer_stop().ok(); }
     let r: [u64; 16] = core::array::from_fn(|i| SYNC_RESULT[i].load(core::sync::atomic::Ordering::Acquire));
+    // **ADR-398 已核实：这里的全局 free_frames 可信，判据保留它。**
+    //
+    // 【实测】连运 2 次读数逐字相同：`free 95648->95648 (回基线=true) drained=true`。
+    // 与 ADR-397 同一个理由：收场段在 `if !was_running { timer_stop }` 之后、
+    // 开中断窗口已关，窗口里没有 worker 干扰。
+    //
+    // **但 `drained_or_free` 那层要换掉**：它的第一个分支是 `reap_released() > rel0`，
+    // 任何任务被回收就为真 —— 那是 ADR-395 记过的弱判据。这里改成 `drain_reap_for(g)`，
+    // 等**这个任务**的袋子真的空。
     let base_ok = drained && handle::live() == h0 && vmo::vmo_count() == v0
         && mm::free_frames() == f0 && mm::aspace_count() == a0;
     let ok = waited && r[0] == 1 && r[1] == 0 && r[2] == 0x5359_4E43
