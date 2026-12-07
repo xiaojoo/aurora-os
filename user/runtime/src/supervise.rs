@@ -5,7 +5,7 @@ use crate::{
     handle_close, handle_dup, process_kill, sleep_ms, Handle, RIGHT_DUP, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE,
     ROLE_LOG, ROLE_STDERR, ROLE_STDIN, ROLE_STDOUT, RTError,
 };
-use host_svc::{admit, Action, Breaker, Budget, Exit, Unit, Usage};
+use host_svc::{admit, next_fire, Action, Breaker, Budget, Exit, Schedule, Unit, Usage};
 
 /// 最多同时监督的服务数。
 pub const MAX_SVCS: usize = 4;
@@ -33,6 +33,13 @@ pub struct Svc {
     started_at: u64,
     restart_at: u64,
     breaker: Breaker,
+    /// **ADR-434**：`Some` ⇒ 定时服务（按间隔触发，不常驻）。
+    ///
+    /// 之前 `Schedule`/`parse_schedule`/`next_fire` 三个零件都已存在
+    /// （ADR-400），**但产品路径从没用过** —— 服务只能常驻。
+    sched: Option<Schedule>,
+    /// 下次应触发的时刻（ms）。`0` = 还没算过。
+    next_at: u64,
 }
 
 impl Svc {
@@ -47,12 +54,25 @@ impl Svc {
             started_at: 0,
             restart_at: 0,
             breaker: Breaker::new(),
+            sched: None,
+            next_at: 0,
         }
     }
 
     fn new(unit: Unit) -> Self {
         Self { unit, ..Self::empty() }
     }
+
+    /// **ADR-434**：带定时表的实例。
+    fn with_sched(unit: Unit, sched: Option<Schedule>) -> Self {
+        Self { sched, ..Self::new(unit) }
+    }
+
+    /// 是否为定时服务（判据 T4）。
+    pub const fn is_scheduled(&self) -> bool { self.sched.is_some() }
+
+    /// 下次触发时刻（判据 T2）。
+    pub const fn next_at(&self) -> u64 { self.next_at }
 
     /// 服务名。
     pub fn name(&self) -> &[u8] { self.unit.name() }
@@ -71,6 +91,17 @@ impl Svc {
 
     fn observe_exit(&mut self, code: u32, now_ms: u64) {
         self.proc = 0;
+        // **ADR-434：定时服务退出后不重启，等下一次触发。**
+        //
+        // 两种服务的区别是**可观察的**（ADR-432 的教训：
+        // 分支行为相同就无法判据）：
+        //   常驻 → `restarts` 增加；定时 → `restarts` **不增**、`next_at` **前进**。
+        if let Some(sched) = self.sched {
+            self.state = State::Stopped;
+            let delta = next_fire(sched, now_ms);
+            self.next_at = now_ms.wrapping_add(delta);
+            return;
+        }
         match host_svc::on_exit(&self.unit, &mut self.breaker, self.tries, Exit::from_code(code), now_ms) {
             Action::None => self.state = State::Stopped,
             Action::MarkFailed => self.state = State::Failed,
@@ -105,8 +136,13 @@ impl Supervisor {
 
     /// 添加单元；表满返回 `EXHAUSTED`。
     pub fn add(&mut self, unit: Unit) -> Result<(), RTError> {
+        self.add_scheduled(unit, None)
+    }
+
+    /// **ADR-434**：带定时表的添加。
+    pub fn add_scheduled(&mut self, unit: Unit, sched: Option<Schedule>) -> Result<(), RTError> {
         if self.len >= MAX_SVCS { return Err(RTError::EXHAUSTED); }
-        if let Some(slot) = self.svcs.get_mut(self.len) { *slot = Svc::new(unit); }
+        if let Some(slot) = self.svcs.get_mut(self.len) { *slot = Svc::with_sched(unit, sched); }
         self.len += 1;
         Ok(())
     }
@@ -310,4 +346,60 @@ mod tests {
         s.note_stable(5 + STABLE_MS);
         assert_eq!(s.tries, 0);
     }
+
+// ---------------------------------------------------------------- ADR-434：定时任务
+
+/// **T1/T2（承重）**：定时服务退出后 `restarts` 不增，`next_at` 按 `next_fire` 前进。
+#[test]
+fn scheduled_service_does_not_restart_but_reschedules() {
+    let u = unit(b"always");
+    let sched = host_svc::parse_schedule(b"every 30").unwrap();
+    let mut svc = Svc::with_sched(u, Some(sched));
+    svc.started_once = true;
+    svc.state = State::Running;
+    svc.restarts = 0;
+    svc.observe_exit(0, 5_000);
+    // **T1**：定时服务退出后不重启
+    assert_eq!(svc.restarts(), 0, "定时服务不该增加 restarts");
+    assert_eq!(svc.state(), State::Stopped);
+    // **T2**：next_at = now + next_fire（30s = 30000ms）
+    assert_eq!(svc.next_at(), 5_000 + 30_000, "next_at 应按 next_fire 前进");
+}
+
+/// **T3（承重）**：常驻服务行为不变 —— 退出仍按策略重启。
+#[test]
+fn resident_service_still_restarts() {
+    let u = unit(b"always");
+    let mut svc = Svc::with_sched(u, None);
+    svc.started_once = true;
+    svc.state = State::Running;
+    svc.observe_exit(1, 1_000);
+    assert!(!svc.is_scheduled(), "常驻服务不该被判成定时");
+    // `restart=always` ⇒ 应进入 Waiting 并设 restart_at
+    assert_eq!(svc.state(), State::Waiting, "常驻服务退出后应等待重启");
+    assert!(svc.restart_at > 1_000, "restart_at 应被设置");
+}
+
+/// **T4**：无 `schedule` 的服务 `is_scheduled()` 为 false。
+#[test]
+fn plain_add_has_no_schedule() {
+    let u = unit(b"always");
+    let mut sup = Supervisor::new(1, 2);
+    sup.add(u).unwrap();
+    let s = sup.svc(0).unwrap();
+    assert!(!s.is_scheduled(), "普通 add 不该带定时表");
+    assert_eq!(s.next_at(), 0);
+}
+
+/// **T4b**：`add_scheduled` 带的表被记住。
+#[test]
+fn add_scheduled_remembers_schedule() {
+    let u = unit(b"always");
+    let sched = host_svc::parse_schedule(b"daily 03:30").unwrap();
+    let mut sup = Supervisor::new(1, 2);
+    sup.add_scheduled(u, Some(sched)).unwrap();
+    let s = sup.svc(0).unwrap();
+    assert!(s.is_scheduled(), "add_scheduled 应带定时表");
+}
+
 }

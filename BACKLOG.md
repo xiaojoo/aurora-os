@@ -33256,3 +33256,81 @@ ADR-432 §6.2 记着：
 2. **写回缓存 / 预读** —— 未做。
 3. **WP-5 补口 ⑦（页缓存）已达上限** —— 已接入且副本判据不退化。
 4. 真机 0/51。
+
+## 696. 定时任务接进监督者（ADR-434，2026-12-08）—— WP-7 §10.2 第二项
+
+### 696a 欠的是什么（实测）
+
+`host_svc_unit` 里**已经有**定时任务的全部零件：
+
+| 项 | 位置 |
+|---|---|
+| `Schedule { Every{secs}, Daily{hour,minute} }` | `host-svc-unit/src/lib.rs:666` |
+| `parse_schedule(bytes)` | `:702` |
+| `next_fire(schedule, now_ms) -> u64` | `:747` |
+
+**但产品路径从没用过它们** —— 实测调用者只有 `supervise.rs` 里一个测试函数名。
+**`Svc` 结构（`supervise.rs:26`）没有定时字段** —— 服务只能常驻，不能按间隔触发。
+
+### 696b 交付
+
+`Svc` 加 `sched: Option<Schedule>` 与 `next_at: u64`；`observe_exit` 里分流：
+```rust
+if let Some(sched) = self.sched {
+    self.state = State::Stopped;
+    let delta = next_fire(sched, now_ms);
+    self.next_at = now_ms.wrapping_add(delta);
+    return;
+}
+```
+新增 `Supervisor::add_scheduled(unit, sched)`、`Svc::is_scheduled()`、`Svc::next_at()`。
+
+### 696c 四条判据（`aurora-user-runtime` **8/8**）
+
+| # | 判据 |
+|---|---|
+| T1 | 定时服务退出后 `restarts` **不增加** |
+| **T2** | **`next_at` 按 `next_fire` 前进（`5000 + 30000`）** |
+| **T3** | **常驻服务退出仍重启** |
+| T4 | 无 `schedule` 的服务 `is_scheduled()` 为 false |
+
+**T2 与 T3 是承重判据**：T2 证定时真的生效，T3 证不误伤常驻。
+
+### 696d 负样本（T1/T2 精确变红）
+
+让定时分支失效（`self.sched.filter(|_| false)`）：
+```
+test supervise::tests::scheduled_service_does_not_restart_but_reschedules ... FAILED
+test result: FAILED. 7 passed; 1 failed; 0 ignored
+```
+
+**只有 T1/T2 变红，T3/T4 不变** —— 说明它们确实独立。
+
+**关键**：定时与常驻的区别是**可观察的**（`restarts` 增不增、`next_at` 进不进），
+不是 ADR-432 那种「两个分支行为相同」。
+
+### 696e 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `aurora-user-runtime` | 4/4 | **8/8** |
+| `ktests`（handles,aurorafs-rw）| 198/198 | **198/198** |
+| `next_fire`/`parse_schedule` 产品调用 | ❌ 只有测试 | **✅ 监督循环里** |
+
+### 696f WP-7 状态
+
+| 项 | 状态 |
+|---|---|
+| 资源限额（`admit`）| ✅ ADR-411（判定点存在，`usage` 仍恒为 0）|
+| **定时任务** | **✅ ADR-434（本片）** |
+| 套接字激活 | ❌ 未做（依赖 WP-4）|
+| 结构化日志 | ❌ 未做（AGENTS 要求先问）|
+
+### 696g 未决
+
+1. **不做完整 cron 语法** —— 只 `every N` 与 `daily HH:MM`。
+2. **不做「错过补跑」** —— 错过的触发直接跳过。
+3. **套接字激活** —— 依赖 WP-4。
+4. **结构化日志** —— AGENTS 把日志契约列为「改它要先问」。
+5. 真机 0/51。
