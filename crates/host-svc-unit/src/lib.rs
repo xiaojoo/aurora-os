@@ -971,6 +971,78 @@ pub const fn should_start(act: Activation, pending: usize) -> bool {
     }
 }
 
+
+// ---------------------------------------------------------------- ADR-409：只读文件 mmap 的映射计划
+
+/// 一次只读文件 mmap 的**映射计划**（ADR-409，§5.4）。
+///
+/// 它回答三件事：要占几个页、首页要跳过多少字节、覆盖文件多少字节。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MmapPlan {
+    /// 要占的页数（按 4096 算）。
+    pub page_count: u64,
+    /// 首页内要跳过的字节数（`offset % PAGE_BYTES`）。
+    ///
+    /// **少了它，读回来的第一页会多出 `offset` 个字节的错位** ——
+    /// 而那看起来像「数据是对的但整体偏了」。
+    pub head_skip: u64,
+    /// 覆盖文件多少字节（= 调用方要的 `len`）。
+    pub file_bytes: u64,
+}
+
+/// 页大小。与内核 `mm::PAGE` 一致；这里独立声明，靠判据对账。
+pub const PAGE_BYTES: u64 = 4096;
+
+/// 映射计划失败原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmapErr {
+    /// `len == 0`（**不**当成「映射到文件尾」）。
+    Zero,
+    /// 加法或乘法溢出（**不**饱和）。
+    Overflow,
+    /// 区间越过文件尾（**不**静默截断）。
+    BeyondEof,
+}
+
+/// 算一次只读文件 mmap 的映射计划。
+///
+/// ## 四条语义（对应判据 P1–P6）
+///
+/// | 输入 | 结果 |
+/// |---|---|
+/// | `len == 0` | `Err(Zero)` —— **不是**「到文件尾」|
+/// | `offset + len > file_len` | `Err(BeyondEof)` —— **不截断** |
+/// | `offset + len == file_len` | **合法**（P6）|
+/// | 任意溢出 | `Err(Overflow)` —— **不饱和** |
+///
+/// ## 为什么 `len == 0` 要拒
+///
+/// 「长度为 0 就映射到文件尾」是一个**很方便的默认**，但它让
+/// 「调用方算错了长度」和「调用方故意要全部」变成同一件事。
+/// 前者应当报错，后者应当显式写 `file_len - offset`。
+pub fn plan_ro_mmap(file_len: u64, offset: u64, len: u64) -> Result<MmapPlan, MmapErr> {
+    if len == 0 {
+        return Err(MmapErr::Zero);
+    }
+    // **不 saturating**：饱和会把一个荒谬的长度变成一个正常长度。
+    let end = offset.checked_add(len).ok_or(MmapErr::Overflow)?;
+    if end > file_len {
+        return Err(MmapErr::BeyondEof);
+    }
+    let head_skip = offset % PAGE_BYTES;
+    // 要覆盖的字节 = head_skip + len；向上取整到页。
+    let span = head_skip.checked_add(len).ok_or(MmapErr::Overflow)?;
+    let page_count = span
+        .checked_add(PAGE_BYTES - 1)
+        .ok_or(MmapErr::Overflow)?
+        / PAGE_BYTES;
+    Ok(MmapPlan {
+        page_count,
+        head_skip,
+        file_bytes: len,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     //! 解析层自己的用例。**只测解析**：`Breaker`/`on_exit` 在 `host-svc` 里，那些用例也跟着留在那边
@@ -1503,6 +1575,72 @@ mod tests {
         assert!(parse_activation(b"Always").is_err(), "大小写敏感");
         assert!(parse_activation(b"").is_err(), "空值必须拒绝");
         assert!(parse_activation(b"auto").is_err(), "未知值必须拒绝");
+    }
+
+
+    // ---------------------------------------------------------------- ADR-409：只读文件 mmap 计划
+
+    use crate::{plan_ro_mmap, MmapErr, MmapPlan, PAGE_BYTES};
+
+    /// **P1：对齐的区间 ⇒ 1 页、`head_skip=0`。**
+    #[test]
+    fn p1_aligned_single_page() {
+        let p = plan_ro_mmap(4096, 0, 4096).expect("plan");
+        assert_eq!(p.page_count, 1, "一页就够");
+        assert_eq!(p.head_skip, 0, "对齐时首页不跳");
+        assert_eq!(p.file_bytes, 4096);
+    }
+
+    /// **P2：不对齐的 offset ⇒ `head_skip` 必须是 `offset % PAGE`，且页数算上错位。**
+    ///
+    /// 少了 `head_skip`，读回来的第一页会多出 `offset` 个字节的错位。
+    #[test]
+    fn p2_unaligned_offset_records_head_skip() {
+        let p = plan_ro_mmap(100_000, 100, 100).expect("plan");
+        assert_eq!(p.head_skip, 100, "首页要跳过 100 字节");
+        // 100 跳过 + 100 要读 = 200 字节 ⇒ 1 页
+        assert_eq!(p.page_count, 1, "200 字节仍在 1 页内");
+
+        // 跨页的不对齐：offset=4000, len=200 ⇒ 4000+200=4200 > 4096 ⇒ 2 页
+        let q = plan_ro_mmap(100_000, 4000, 200).expect("plan");
+        assert_eq!(q.head_skip, 4000);
+        assert_eq!(q.page_count, 2, "4000 跳过 + 200 要读 = 4200 ⇒ 2 页");
+    }
+
+    /// **P3：`len == 0` ⇒ `Zero`（不许当成「映射到文件尾」）。**
+    #[test]
+    fn p3_zero_len_rejected() {
+        assert_eq!(plan_ro_mmap(4096, 0, 0), Err(MmapErr::Zero));
+        assert_eq!(plan_ro_mmap(0, 0, 0), Err(MmapErr::Zero));
+    }
+
+    /// **P4：越过文件尾 ⇒ `BeyondEof`（不许静默截断）。**
+    #[test]
+    fn p4_beyond_eof_rejected() {
+        assert_eq!(plan_ro_mmap(1000, 0, 1001), Err(MmapErr::BeyondEof));
+        assert_eq!(plan_ro_mmap(1000, 500, 501), Err(MmapErr::BeyondEof));
+        assert_eq!(plan_ro_mmap(1000, 1000, 1), Err(MmapErr::BeyondEof));
+    }
+
+    /// **P5：溢出 ⇒ `Overflow`（不许 `saturating`）。**
+    #[test]
+    fn p5_overflow_rejected() {
+        assert_eq!(plan_ro_mmap(u64::MAX, u64::MAX, 2), Err(MmapErr::Overflow));
+        assert_eq!(plan_ro_mmap(u64::MAX, 1, u64::MAX), Err(MmapErr::Overflow));
+    }
+
+    /// **P6：正好到文件尾 ⇒ 合法。**
+    ///
+    /// **P4 与 P6 是一对**：差一个字节，两条判据同时失效。
+    #[test]
+    fn p6_exact_eof_ok() {
+        let p = plan_ro_mmap(4096, 0, 4096).expect("正好到尾部必须合法");
+        assert_eq!(p.page_count, 1);
+        let q = plan_ro_mmap(1000, 0, 1000).expect("正好到尾部必须合法");
+        assert_eq!(q.page_count, 1);
+        let r = plan_ro_mmap(1000, 999, 1).expect("最后一字节必须合法");
+        assert_eq!(r.head_skip, 999);
+        assert_eq!(r.page_count, 1);
     }
 
 }
