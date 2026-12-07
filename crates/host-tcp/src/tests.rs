@@ -118,36 +118,39 @@ fn retx_empty_timeout_is_nothing() {
 }
 
 // ------------------------------------------------------------ window
+// **ADR-428**：序号由调用方传入，`SendWindow` 只持窗口。
 #[test]
 fn window_limits_sending_to_peer_window() {
-    let mut w = SendWindow::new(1000, 5000);
-    assert_eq!(w.usable(u32::MAX), 5000);
-    w.on_send(3000); assert_eq!(w.usable(u32::MAX), 2000);
-    w.on_send(2000); assert_eq!(w.usable(u32::MAX), 0); // 对端窗口满：不得再发
-    assert!(w.on_ack_segment(1, 4000, 2000));
-    assert_eq!(w.usable(u32::MAX), 0);                   // inflight=2000, wnd=2000
-    assert!(w.on_ack_segment(2, 6000, 8000));
-    assert_eq!(w.usable(u32::MAX), 8000);
+    // snd_una=1000, snd_nxt=1000 → in_flight=0
+    let w = SendWindow::new(5000);
+    assert_eq!(w.usable(u32::MAX, 0), 5000);
+    assert_eq!(w.usable(u32::MAX, 3000), 2000);
+    assert_eq!(w.usable(u32::MAX, 5000), 0); // 对端窗口满：不得再发
 }
 #[test]
 fn window_rejects_bad_acks_and_stale_window_updates() {
-    let mut w = SendWindow::new(1000, 5000);
-    w.on_send(5000);
-    assert!(w.on_ack_segment(2, 6000, 8000));
-    assert!(!w.on_ack_segment(3, 6001, 1));   // 超过 snd_nxt
-    assert!(!w.on_ack_segment(3, 5000, 1));   // 旧 ACK（< snd_una）
-    assert!(w.on_ack_segment(1, 6000, 1));    // 旧 seq 的段：ACK 可接受，但不得回退窗口
+    let mut w = SendWindow::new(5000);
+    // 合法：seg_ack 在 (1000, 6000]
+    assert!(w.on_ack_segment(2, 6000, 8000, 1000, 6000));
+    assert_eq!(w.snd_wnd, 8000);
+    // 超过 snd_nxt：拒
+    assert!(!w.on_ack_segment(3, 6001, 1, 1000, 6000));
+    // 旧 ACK（< snd_una）：拒
+    assert!(!w.on_ack_segment(3, 500, 1, 1000, 6000));
+    // 旧 seq 的段：ACK 可接受，但不得回退窗口
+    assert!(w.on_ack_segment(1, 6000, 1, 1000, 6000));
     assert_eq!(w.snd_wnd, 8000);
 }
 #[test]
 fn window_zero_needs_probe() {
-    let w = SendWindow::new(1, 0);
-    assert!(w.needs_probe());
+    let w = SendWindow::new(0);
+    assert!(w.needs_probe(0));   // 窗口 0 且无在途 ⇒ 需探测
+    assert!(!w.needs_probe(10)); // 有在途 ⇒ 不探测
 }
 #[test]
 fn window_cwnd_also_limits() {
-    let w = SendWindow::new(0, 10_000);
-    assert_eq!(w.usable(3_000), 3_000);
+    let w = SendWindow::new(10_000);
+    assert_eq!(w.usable(3_000, 0), 3_000);
 }
 
 // ------------------------------------------------------------ reasm

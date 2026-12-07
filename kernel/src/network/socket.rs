@@ -1088,7 +1088,7 @@ pub fn tcp_arm_persist_timer(slot: u16) -> Option<u16> {
         let mut g = TABLE.lock();
         let t = g.get();
         let s = t.slots.get(slot as usize)?;
-        s.tcp.get().map(|st| st.win.needs_probe()).unwrap_or(false)
+        s.tcp.get().map(|st| st.win.needs_probe(st.in_flight())).unwrap_or(false)
     };
     if !need {
         return None;

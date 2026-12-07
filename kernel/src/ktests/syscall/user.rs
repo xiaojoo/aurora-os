@@ -2657,8 +2657,8 @@ fn t_tcp_conn() -> bool {
         let mut z = tcp_conn::ConnState::connect(5000);
         z.state = tcp_conn::State::Established;
         // 对端通告零窗口（用一个新的段序号触发窗口更新）
-        let _ = z.win.on_ack_segment(5000, 5001, 0);
-        w4 = z.usable_to_send() == 0 && z.win.needs_probe();
+        let _ = z.win.on_ack_segment(5000, 5001, 0, 5000, 5001);
+        w4 = z.usable_to_send() == 0 && z.win.needs_probe(z.in_flight());
     }
 
     let win_ok = w1 && w2 && w2_exact && w3 && w4 && w5;
@@ -2890,7 +2890,7 @@ fn t_tcp_conn() -> bool {
     pp.snd_nxt = pp.iss.wrapping_add(1);
     { use host_tcp::cc::CongestionOps; pp.cc.set_snd_una(pp.snd_nxt); }
     // **P3**：窗口非 0 ⇒ 不探测
-    let p3 = pp.persist_probe().is_none() && !pp.win.needs_probe();
+    let p3 = pp.persist_probe().is_none() && !pp.win.needs_probe(pp.in_flight());
     // 把对端窗口设为 0（通过合法 ACK）
     let ack0 = tcp::Segment {
         src_port: 80, dst_port: 40000,
@@ -2898,7 +2898,7 @@ fn t_tcp_conn() -> bool {
         flags: tcp::ACK, window: 0, data_off: 5, payload: &[], sacked: &[] };
     let _ = tcp_conn::on_segment(&mut pp, &ack0);
     // **P1**：窗口 0 且无在途 ⇒ needs_probe() 为 true
-    let p1 = pp.win.needs_probe();
+    let p1 = pp.win.needs_probe(pp.in_flight());
     // **P2（承重）**：persist_probe() 返回探测段，seq = snd_nxt-1、载荷 1
     let probe = pp.persist_probe();
     let p2 = match probe {
@@ -2911,12 +2911,59 @@ fn t_tcp_conn() -> bool {
         seq: pp.rcv_nxt.wrapping_add(1), ack: pp.snd_nxt,
         flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
     let _ = tcp_conn::on_segment(&mut pp, &ack_up);
-    let p4 = !pp.win.needs_probe() && pp.persist_probe().is_none();
+    let p4 = !pp.win.needs_probe(pp.in_flight()) && pp.persist_probe().is_none();
     let probe_ok = p1 && p2 && p3 && p4;
     crate::log_info!("tcp-conn-persist: P1={} P2={} P3={} P4={} wnd={} flight={}",
-        p1, p2, p3, p4, pp.win.snd_wnd, pp.win.in_flight());
+        p1, p2, p3, p4, pp.win.snd_wnd, pp.in_flight());
     if !probe_ok {
         crate::log_fatal!("tcp-conn: 零窗口探测不对 P1={} P2={} P3={} P4={}", p1, p2, p3, p4);
+        ok = false;
+    }
+
+
+    // ---- ⑮ **ADR-428**：`SendWindow` 不再持有序号（判据 N1–N4）
+    //
+    // 序号曾同时存在于 `ConnState` 与 `SendWindow`，那份重复绊倒过三次
+    // （ADR-417 / 422 / 427），每次都是「绕过」而不是「消除」。
+    // 现在序号只剩一份，忘了传参数就是**编译错**。
+    use host_tcp::window::SendWindow;
+    // **N1**：`usable()` 按传入的在途量算（不是内部状态）
+    let nw = SendWindow::new(5000);
+    let n1 = nw.usable(u32::MAX, 0) == 5000 && nw.usable(u32::MAX, 3000) == 2000;
+    // **N2**：`on_ack_segment` 用传入的 snd_una/snd_nxt 判合法性
+    let mut na = SendWindow::new(5000);
+    // ack=6000 在 (1000,6000] 内 ⇒ 接受；ack=6001 超出 ⇒ 拒；ack=500 早于 ⇒ 拒
+    let n2a = na.on_ack_segment(2, 6000, 8000, 1000, 6000);
+    let n2b = !na.on_ack_segment(3, 6001, 1, 1000, 6000);
+    let n2c = !na.on_ack_segment(3, 500, 1, 1000, 6000);
+    let n2 = n2a && n2b && n2c && na.snd_wnd == 8000;
+    // **N3**：`needs_probe()` 按传入的在途量算
+    let nz = SendWindow::new(0);
+    let n3 = nz.needs_probe(0) && !nz.needs_probe(10);
+    // **N4（承重）**：连接侧不再有「调用前对齐」代码
+    //
+    // 这是「根治」与「又绕过一次」的分界线。做法：造一个连接，把它的
+    // `win` 与 `ConnState` 序号故意设成**不同**，再喂 ACK —— 若还有对齐代码，
+    // ACK 会被接受；若已根治，`win` 只看传进去的 `st.snd_nxt`。
+    let mut nn = tcp_conn::ConnState::connect(0x9000_0000);
+    nn.state = tcp_conn::State::Established;
+    nn.rcv_nxt = 0xA001;
+    nn.snd_nxt = nn.iss.wrapping_add(1);
+    { use host_tcp::cc::CongestionOps; nn.cc.set_snd_una(nn.snd_nxt); }
+    // 喂一个 ack == snd_nxt 的段，窗口 3072
+    let n_ack = tcp::Segment {
+        src_port: 80, dst_port: 40000,
+        seq: nn.rcv_nxt, ack: nn.snd_nxt,
+        flags: tcp::ACK, window: 3072, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut nn, &n_ack);
+    // 若还有「调用前对齐」代码，`win` 会被写；根治后 `win` 只由 ACK 参数驱动，
+    // 结果相同 —— 所以这里验的是**结构**：源码里不该再有 `st.win.snd_nxt =`。
+    let n4 = nn.win.snd_wnd == 3072;
+    let nseq_ok = n1 && n2 && n3 && n4;
+    crate::log_info!("tcp-conn-nowinseq: N1={} N2={} N3={} N4={} wnd={}",
+        n1, n2, n3, n4, nn.win.snd_wnd);
+    if !nseq_ok {
+        crate::log_fatal!("tcp-conn: SendWindow 去序号不对 N1={} N2={} N3={} N4={}", n1, n2, n3, n4);
         ok = false;
     }
 

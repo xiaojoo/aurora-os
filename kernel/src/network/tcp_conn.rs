@@ -336,7 +336,7 @@ impl ConnState {
             reasm: host_tcp::reasm::Reasm::new(64 * 1024),
             // **ADR-414**：初始对端窗口取 8192（与 `rcv_wnd` 同量级）。
             // 真实值在握手第三步的 ACK 里由 `on_ack_segment` 更新。
-            win: host_tcp::window::SendWindow::new(iss.wrapping_add(1), 8192),
+            win: host_tcp::window::SendWindow::new(8192),
         }
     }
 
@@ -359,7 +359,7 @@ impl ConnState {
             reasm: host_tcp::reasm::Reasm::new(64 * 1024),
             // **ADR-414**：初始对端窗口取 8192（与 `rcv_wnd` 同量级）。
             // 真实值在握手第三步的 ACK 里由 `on_ack_segment` 更新。
-            win: host_tcp::window::SendWindow::new(iss.wrapping_add(1), 8192),
+            win: host_tcp::window::SendWindow::new(8192),
         }
     }
 
@@ -619,18 +619,12 @@ fn handle_data_or_fin(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
             //
             // **为什么放在同一个条件里**：`SendWindow::on_ack_segment` 内部有 WL1/WL2
             // 防旧段更新窗口的逻辑，但它**不检查 `ack` 是否在合法区间** —— 那由外层保证。
-            // **ADR-427 实测纠正**：`SendWindow` 自带一对 `snd_una`/`snd_nxt`，
-            // 而它们**从不随发送推进** —— `SendWindow::new` 把两者都定在 `iss+1`。
+            // **ADR-428：序号从连接传进去，`SendWindow` 不再自带一份。**
             //
-            // 于是 `on_ack_segment` 的第一道闸 `seq_lt(self.snd_nxt, seg_ack)` 恒为真
-            // ⇒ **每个 ACK 都被当成「超出已发送」拒掉** ⇒ `snd_wnd` 永远停在 8192。
-            //
-            // 与 ADR-422 同一手法：**调用前先把它对齐到连接的当前序号**。
-            // 这里对齐是安全的：`usable_to_send()`（ADR-417）已不用 `win` 的序号，
-            // `win` 只剩「通告窗口 + WL1/WL2」这一个职责。
-            st.win.snd_nxt = st.snd_nxt;
-            st.win.snd_una = una;
-            let _ = st.win.on_ack_segment(seg.seq, seg.ack, seg.window as u32);
+            // ADR-427 时这里有两行「调用前对齐」（`st.win.snd_nxt = st.snd_nxt`）。
+            // 那是第**三**次绕过同一个结构性问题：同一事实存两处，靠人记得同步。
+            // 现在序号只剩一份（在 `ConnState`），**忘了传参数就是编译错**。
+            let _ = st.win.on_ack_segment(seg.seq, seg.ack, seg.window as u32, una, st.snd_nxt);
         }
     }
     // FIN 先处理：它会消耗一个序号
@@ -826,6 +820,20 @@ impl ConnState {
     ///
     /// **为什么两个都要看**：只看 `snd_wnd` 是「只接了一半」——
     /// 那会让拥塞控制形同虚设（丢包后仍然全速发）。
+    /// **ADR-428**：在途字节数 —— **序号的唯一来源**。
+    ///
+    /// 之前这个量在 `SendWindow` 里也算了一遍，而那份序号从不推进。
+    /// 现在只有这一处，其余地方要么调它、要么把它作为参数传进去。
+    ///
+    /// **为什么要钳位**：`connect()` 时 `snd_nxt == iss` 而 `snd_una == iss+1`，
+    /// 差值是 -1。那是 SYN 占一格的正常形状，不是错误。
+    pub fn in_flight(&self) -> u32 {
+        use host_tcp::cc::CongestionOps;
+        let una = self.cc.snd_una();
+        let d = self.snd_nxt.wrapping_sub(una);
+        if d > 0x8000_0000 { 0 } else { d }
+    }
+
     /// **ADR-426**：零窗口持续探测（RFC 9293 §3.8.6.1）。
     ///
     /// 当对端窗口为 0 且无在途数据时，当前无法发送。
@@ -836,7 +844,8 @@ impl ConnState {
     /// `needs_probe()`（`window.rs:45`）从 ADR-414 起就写好了，
     /// **但产品路径从未调过它** —— 那句「应由持续定时器探测」的注释一直是空话。
     pub fn persist_probe(&self) -> Option<Reply> {
-        if !self.win.needs_probe() {
+        // **ADR-428**：在途量由连接算（与 `usable_to_send()` 同一口径）。
+        if !self.win.needs_probe(self.in_flight()) {
             return None;
         }
         // **为什么探 `snd_nxt - 1` 而不是 `snd_nxt`**：
@@ -853,32 +862,14 @@ impl ConnState {
     }
 
     pub fn usable_to_send(&self) -> u32 {
+        // **ADR-428：在途量只有一个来源 —— `self.in_flight()`。**
+        //
+        // 这里曾经自己重算了一遍钳位（ADR-417/424），而 `in_flight()` 也要算。
+        // **算法写两遍就是下一个「两份状态」** —— 那正是 ADR-428 要消掉的东西。
         use host_tcp::cc::CongestionOps;
-        // **ADR-417：在途量用「与 `can_send` 同一口径」的算法。**
-        //
-        // ADR-416 四版失败，根因是在 `SendWindow` 那边**重新造了一遍**在途量：
-        // `win` 自带 `snd_una`/`snd_nxt`，而连接也有一对，两份状态各自演进。
-        // **而正确算法就在本文件 `can_send()`（:366）**，隔着一百多行。
-        //
-        // `snd_nxt < snd_una` 时（`connect()` 的 `iss` vs `iss+1`，SYN 占一格）
-        // 在途量当 0 —— 否则 `wrapping_sub` 会得到 `0xFFFFFFFF`，一次都发不出去。
-        // 那正是 ADR-416 第 2 版的 `sent=0`。
-        let una = self.cc.snd_una();
-        let flight = if self.snd_nxt.wrapping_sub(una) > 0x8000_0000 {
-            // **ADR-424**：拆两类计数。** `0xFFFF_FFFF`（即 -1）是 SYN 占一格的
-            // 合法小负差；其它都是不该发生的结构性错位。
-            if self.snd_nxt.wrapping_sub(una) == 0xFFFF_FFFF {
-                FLIGHT_CLAMP_TINY.fetch_add(1, Ordering::Relaxed);
-            } else {
-                FLIGHT_CLAMP_WILD.fetch_add(1, Ordering::Relaxed);
-            }
-            0
-        } else {
-            self.snd_nxt.wrapping_sub(una)
-        };
         // 对端通告窗口仍由 `win` 管（它还有 WL1/WL2 防旧段更新窗口的逻辑）。
         let lim = self.win.snd_wnd.min(self.cc.cwnd());
-        lim.saturating_sub(flight)
+        lim.saturating_sub(self.in_flight())
     }
 
     /// 当前应当等多长时间（µs）再重传。`0` = 没有待重传。
