@@ -32419,3 +32419,61 @@ ktests: total=158 passed=157 failed=1
 2. **`win.snd_wnd` 仍恒为 8192** —— 产品 ACK 路径还没调 `win.on_ack_segment`。
 3. **`flight` 钳位仍无计数**。
 4. 真机 0/51。
+
+## 685. 对端通告窗口生效（ADR-423，2026-12-07）
+
+### 685a 欠的是什么（实测）
+
+`win.on_ack_segment` 的调用者只有测试（`user.rs:2660`），**产品 ACK 路径从不调它**。
+
+于是 `win.snd_wnd` 永远停在构造时的 **8192** —— 对端通告多少窗口都不生效。
+
+`tcp_conn.rs:323` / `:346` 的注释**自己写着**：
+> 真实值在握手第三步的 ACK 里由 `on_ack_segment` 更新。
+**那句承诺从 ADR-414 起就没兑现过。**
+
+### 685b 交付
+
+在 ADR-419 那个 ACK 块里紧跟着调：
+```rust
+if !seq_lt(st.snd_nxt, seg.ack) && !seq_lt(seg.ack, una) {
+    let _ = st.on_ack_with_sack(seg.ack, seg.sacked);
+    let _ = st.win.on_ack_segment(seg.seq, seg.ack, seg.window as u32);   // ← 本片
+}
+```
+
+**为什么放在同一个条件里**：`SendWindow::on_ack_segment` 内部有 WL1/WL2 防旧段更新窗口的逻辑，
+但它**不检查 `ack` 是否在合法区间** —— 那由外层条件保证。
+
+### 685c 四条判据（`ktests` **158/158**）
+
+| # | 判据 |
+|---|---|
+| W1 | 收到通告窗口 4096 的 ACK 后 `snd_wnd` 变成 4096 |
+| **W2** | **零窗口 ACK ⇒ `usable_to_send() == 0`** |
+| W3 | 再收到非零窗口 ACK ⇒ 恢复 |
+| **W4** | **旧段（WL1/WL2 更小）不能把窗口改回去** |
+
+**W2 与 W4 是承重判据**：W2 证「窗口真的限制发送」；W4 证「防旧段逻辑没被绕过」。
+
+### 685d 负样本（W1–W4 全部精确变红）
+```
+tcp-conn-wnd: W1=false W2=false W3=false W4=false wnd=8192 usable=8192
+ktests: total=158 passed=157 failed=1
+```
+**`wnd=8192` 停在初始值** —— 「对端通告窗口从未生效」的直接证据。
+
+### 685e 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests` | 158/158 | **158/158** |
+| `win.on_ack_segment` 产品路径调用 | ❌ 只有测试 | **✅ ACK 路径里** |
+
+### 685f 未决
+
+1. **不做窗口缩放**（`rcv_wnd` 仍恒为 8192）。
+2. **不做发送队列**。
+3. **`flight` 钳位仍无计数**。
+4. 真机 0/51。

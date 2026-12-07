@@ -2787,6 +2787,55 @@ fn t_tcp_conn() -> bool {
     }
 
 
+
+    // ---- ⑩ **ADR-423**：对端通告窗口生效（判据 W1–W4）
+    //
+    // `win.on_ack_segment` 的调用者之前**只有测试**，于是 `win.snd_wnd` 永远停在 8192。
+    // `tcp_conn.rs:323` / `:346` 的注释自己写着「真实值在握手第三步的 ACK 里由它更新」——
+    // **那句承诺从 ADR-414 起就没兑现过。**
+    let mut ww = tcp_conn::ConnState::connect(0x2000_0000);
+    ww.state = tcp_conn::State::Established;
+    ww.rcv_nxt = 0x6001;
+    ww.snd_nxt = ww.iss.wrapping_add(1);
+    { use host_tcp::cc::CongestionOps; ww.cc.set_snd_una(ww.snd_nxt); }
+    let wnd0 = ww.win.snd_wnd;
+    // **W1**：收到通告窗口 4096 的 ACK 后 `snd_wnd` 变成 4096
+    let ack_w = tcp::Segment {
+        src_port: 80, dst_port: 40000,
+        seq: ww.rcv_nxt, ack: ww.snd_nxt,
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut ww, &ack_w);
+    let w1 = wnd0 == 8192 && ww.win.snd_wnd == 4096;
+    // **W2**：零窗口 ACK ⇒ `usable_to_send() == 0`
+    let ack_zero = tcp::Segment {
+        src_port: 80, dst_port: 40000,
+        seq: ww.rcv_nxt.wrapping_add(1), ack: ww.snd_nxt,
+        flags: tcp::ACK, window: 0, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut ww, &ack_zero);
+    let w2 = ww.win.snd_wnd == 0 && ww.usable_to_send() == 0;
+    // **W3**：再收到非零窗口 ACK ⇒ 恢复
+    let ack_back = tcp::Segment {
+        src_port: 80, dst_port: 40000,
+        seq: ww.rcv_nxt.wrapping_add(2), ack: ww.snd_nxt,
+        flags: tcp::ACK, window: 2048, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut ww, &ack_back);
+    let w3 = ww.win.snd_wnd == 2048 && ww.usable_to_send() > 0;
+    // **W4**：旧段（seq 更小）不能把窗口改回去
+    let ack_old = tcp::Segment {
+        src_port: 80, dst_port: 40000,
+        seq: ww.rcv_nxt, ack: ww.snd_nxt,
+        flags: tcp::ACK, window: 512, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut ww, &ack_old);
+    let w4 = ww.win.snd_wnd == 2048;
+    let wnd_ok = w1 && w2 && w3 && w4;
+    crate::log_info!("tcp-conn-wnd: W1={} W2={} W3={} W4={} wnd={} usable={}",
+        w1, w2, w3, w4, ww.win.snd_wnd, ww.usable_to_send());
+    if !wnd_ok {
+        crate::log_fatal!("tcp-conn: 对端窗口未生效 W1={} W2={} W3={} W4={} wnd={}",
+            w1, w2, w3, w4, ww.win.snd_wnd);
+        ok = false;
+    }
+
     // ---- ⑥ 对端 FIN ⇒ CLOSE_WAIT，rcv_nxt 前进一格
     let before_fin = srv.rcv_nxt;
     let fin = tcp::Segment {

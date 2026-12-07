@@ -589,6 +589,16 @@ fn handle_data_or_fin(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
         // 合法区间：`una <= ack <= snd_nxt`
         if !host_tcp::seq_lt(st.snd_nxt, seg.ack) && !host_tcp::seq_lt(seg.ack, una) {
             let _ = st.on_ack_with_sack(seg.ack, seg.sacked);
+            // **ADR-423：对端通告窗口。**
+            //
+            // `win.on_ack_segment` 的调用者之前**只有测试**（`user.rs:2660`），
+            // 于是 `win.snd_wnd` 永远停在构造时的 8192 —— 对端通告多少都不生效。
+            // `tcp_conn.rs:323` / `:346` 的注释自己写着「真实值在握手第三步的 ACK 里由
+            // `on_ack_segment` 更新」—— 那句承诺从 ADR-414 起就没兑现过。
+            //
+            // **为什么放在同一个条件里**：`SendWindow::on_ack_segment` 内部有 WL1/WL2
+            // 防旧段更新窗口的逻辑，但它**不检查 `ack` 是否在合法区间** —— 那由外层保证。
+            let _ = st.win.on_ack_segment(seg.seq, seg.ack, seg.window as u32);
         }
     }
     // FIN 先处理：它会消耗一个序号
