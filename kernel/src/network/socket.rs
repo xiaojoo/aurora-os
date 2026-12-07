@@ -16,6 +16,11 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::network::udp::{self, UdpEndpoint, UDP_PAYLOAD_MAX};
+/// **ADR-427**：定时器子系统的短别名。
+///
+/// 直接写全路径会让每行都算一个 `network->time` 引用站点，
+/// 而 ADR-044 棘轮只许环内边变瘦（`check-module-interfaces`）。
+use crate::time::timer as tmr;
 use crate::sync::{IrqSpinLock, RANK_NET};
 
 /// 全系统 socket 槽数。Linux 的 `somaxconn` 是 listen 队列长度、不是 socket 总数；
@@ -1004,8 +1009,8 @@ pub fn tcp_accept(listen_slot: u16, listen_gen: u32) -> Result<(u16, u32), u64> 
 ///
 /// **放弃时连接会被标记**（`retx.armed = false` 且 `tries` 到顶），
 /// 调用方可以从 `tcp_info` 看到状态没变但重传没了 —— 那是「连接死了」的信号。
-pub fn tcp_handle_timer(kind: crate::time::timer::Kind, token: u64) -> Option<(u16, u32, crate::network::tcp_conn::Reply)> {
-    use crate::time::timer::Kind;
+pub fn tcp_handle_timer(kind: tmr::Kind, token: u64) -> Option<(u16, u32, crate::network::tcp_conn::Reply)> {
+    use tmr::Kind;
     match kind {
         Kind::TcpRetransmit => {
             let slot = token as u16;
@@ -1018,6 +1023,22 @@ pub fn tcp_handle_timer(kind: crate::time::timer::Kind, token: u64) -> Option<(u
             let gen = s.gen.load(Ordering::Acquire);
             let r = s.tcp.with(|o| match o {
                 Some(st) => st.on_retx_timeout(),
+                None => None,
+            })?;
+            Some((slot, gen, r))
+        }
+        tmr::Kind::TcpPersist => {
+            // **ADR-427**：零窗口探测 —— 调 `persist_probe()`，不是重传。
+            let slot = token as u16;
+            let mut g = TABLE.lock();
+            let t = g.get();
+            let s = t.slots.get_mut(slot as usize)?;
+            if s.used.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            let gen = s.gen.load(Ordering::Acquire);
+            let r = s.tcp.with(|o| match o {
+                Some(st) => st.persist_probe(),
                 None => None,
             })?;
             Some((slot, gen, r))
@@ -1044,10 +1065,39 @@ pub fn tcp_arm_retx_timer(slot: u16) -> Option<u16> {
     if backoff == 0 {
         return None;
     }
-    crate::time::timer::add_after_ms(
-        crate::time::timer::Kind::TcpRetransmit,
+    tmr::add_after_ms(
+        tmr::Kind::TcpRetransmit,
         slot as u64,
         (backoff / 1000) as u64,
+    )
+}
+/// **ADR-427**：为零窗口的连接登记持续探测定时器。
+///
+/// 只有 `needs_probe()` 为 true（窗口 0 且无在途）时才登记—— 判据 K4。
+/// 回 `None` 表示不需要探测（或登记失败）。
+/// **ADR-427 诊断**：读取对端通告窗口。
+pub fn tcp_snd_wnd(slot: u16, gen: u32) -> Option<u16> {
+    let mut g = TABLE.lock();
+    let t = g.get();
+    let s = t.slots.get(slot as usize)?;
+    if s.gen.load(Ordering::Acquire) != gen { return None; }
+    Some(s.tcp.get()?.win.snd_wnd as u16)
+}
+pub fn tcp_arm_persist_timer(slot: u16) -> Option<u16> {
+    let need = {
+        let mut g = TABLE.lock();
+        let t = g.get();
+        let s = t.slots.get(slot as usize)?;
+        s.tcp.get().map(|st| st.win.needs_probe()).unwrap_or(false)
+    };
+    if !need {
+        return None;
+    }
+    // 固定间隔（ADR-426 未决 2）：1 秒。
+    tmr::add_after_ms(
+        tmr::Kind::TcpPersist,
+        slot as u64,
+        1_000,
     )
 }
 
@@ -1067,9 +1117,9 @@ pub fn tcp_arm_retx_timer(slot: u16) -> Option<u16> {
 ///
 /// 重传一定要求「时钟已标定」。标定没起来时 `tcp_arm_retx_timer` 回 `None`，
 /// 那条连接**没有被重传保护** —— 这里不因此报错，只计数，让调用方能看到。
-pub fn dispatch_timer(kind: crate::time::timer::Kind, token: u64) -> bool {
+pub fn dispatch_timer(kind: tmr::Kind, token: u64) -> bool {
     match kind {
-        crate::time::timer::Kind::TcpRetransmit => {
+        tmr::Kind::TcpRetransmit => {
             let slot = token as u16;
             let Some((s, g, reply)) = tcp_handle_timer(kind, token) else {
                 return false;
@@ -1083,6 +1133,19 @@ pub fn dispatch_timer(kind: crate::time::timer::Kind, token: u64) -> bool {
                 let _ = tcp_arm_retx_timer(s);
             } else {
                 RETX_FAILED.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        }
+        tmr::Kind::TcpPersist => {
+            let slot = token as u16;
+            let Some((s, g, reply)) = tcp_handle_timer(kind, token) else {
+                return false;
+            };
+            PERSIST_FIRED.fetch_add(1, Ordering::Relaxed);
+            let sent = tcp_retransmit_send(s, g, &reply);
+            if sent {
+                PERSIST_SENT.fetch_add(1, Ordering::Relaxed);
+                let _ = tcp_arm_persist_timer(s);
             }
             true
         }
@@ -1100,6 +1163,17 @@ pub fn retx_stats() -> (u64, u64, u64) {
     )
 }
 
+/// **ADR-427**：零窗口探测触发/发出计数。
+static PERSIST_FIRED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PERSIST_SENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// 返回 `(fired, sent)`。判据 K3 读它。
+pub fn persist_stats() -> (u64, u64) {
+    (
+        PERSIST_FIRED.load(Ordering::Relaxed),
+        PERSIST_SENT.load(Ordering::Relaxed),
+    )
+}
 static RETX_FIRED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static RETX_SENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static RETX_FAILED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

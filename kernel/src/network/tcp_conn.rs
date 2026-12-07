@@ -619,6 +619,17 @@ fn handle_data_or_fin(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
             //
             // **为什么放在同一个条件里**：`SendWindow::on_ack_segment` 内部有 WL1/WL2
             // 防旧段更新窗口的逻辑，但它**不检查 `ack` 是否在合法区间** —— 那由外层保证。
+            // **ADR-427 实测纠正**：`SendWindow` 自带一对 `snd_una`/`snd_nxt`，
+            // 而它们**从不随发送推进** —— `SendWindow::new` 把两者都定在 `iss+1`。
+            //
+            // 于是 `on_ack_segment` 的第一道闸 `seq_lt(self.snd_nxt, seg_ack)` 恒为真
+            // ⇒ **每个 ACK 都被当成「超出已发送」拒掉** ⇒ `snd_wnd` 永远停在 8192。
+            //
+            // 与 ADR-422 同一手法：**调用前先把它对齐到连接的当前序号**。
+            // 这里对齐是安全的：`usable_to_send()`（ADR-417）已不用 `win` 的序号，
+            // `win` 只剩「通告窗口 + WL1/WL2」这一个职责。
+            st.win.snd_nxt = st.snd_nxt;
+            st.win.snd_una = una;
             let _ = st.win.on_ack_segment(seg.seq, seg.ack, seg.window as u32);
         }
     }

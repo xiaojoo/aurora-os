@@ -48,6 +48,8 @@ pub enum Kind {
     TcpRetransmit,
     /// TCP 的 TIME_WAIT（2MSL）。`token` = 连接槽号。
     TcpTimeWait,
+    /// TCP 零窗口持续探测。`token` = 连接槽号（ADR-427）。
+    TcpPersist,
     /// USB 传输超时。`token` = 端点号。
     UsbTimeout,
     /// 块层请求超时。`token` = 请求号。
@@ -61,6 +63,7 @@ impl Kind {
         match self {
             Kind::TcpRetransmit => "tcp-retx",
             Kind::TcpTimeWait => "tcp-tw",
+            Kind::TcpPersist => "tcp-persist",
             Kind::UsbTimeout => "usb",
             Kind::BlockTimeout => "block",
             Kind::Generic => "generic",

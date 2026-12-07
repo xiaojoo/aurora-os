@@ -3306,6 +3306,79 @@ fn t_tcp_syscall() -> bool {
         ok = false;
     }
 
+
+    // ---- ⑭ **ADR-427**：TcpPersist 定时器接线（判据 K1–K4）
+    //
+    // ADR-426 的 persist_probe() 已实现，但产品路径没有任何定时器会触发它。
+    // 本段验「定时器真的能挂上并发出探测段」。
+    // **K1**：Kind::tag()
+    let k1 = crate::time::timer::Kind::TcpPersist.tag() == "tcp-persist";
+    // 造一个零窗口的 socket（复用 ADR-425 的手法）
+    let (ps, pg) = match socket::create(socket::AF_INET, socket::SOCK_STREAM) {
+        Ok(v) => v,
+        Err(_) => (u16::MAX, 0),
+    };
+    let mut k_ok = false;
+    if ps != u16::MAX {
+        let _ = socket::bind(ps, pg, socket::SockAddr::V4 {
+            ip: crate::network::dhcp::DHCP_GUEST_IP, port: 46013 });
+        let syn_p = tcp::Segment { src_port: 9996, dst_port: 46013, seq: 400, ack: 0,
+            flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(ps, pg, &syn_p,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9996 });
+        let iss_p = socket::tcp_info(ps, pg).map(|i| i.snd_nxt.wrapping_sub(1)).unwrap_or(0);
+        let ack_p = tcp::Segment { src_port: 9996, dst_port: 46013, seq: 401, ack: iss_p.wrapping_add(1),
+            flags: tcp::ACK, window: 0, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(ps, pg, &ack_p,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9996 });
+        // **K2**：零窗口时 tcp_arm_persist_timer 能登记成功
+        // ADR-427 诊断
+        let pi = socket::tcp_info(ps, pg);
+        crate::log_info!("persist-diag: rcv_wnd={} wnd={} una={:#x} snd_nxt={:#x}",
+            pi.map(|i| i.rcv_wnd).unwrap_or(0),
+            socket::tcp_snd_wnd(ps, pg).unwrap_or(0),
+            pi.map(|i| i.cc_snd_una).unwrap_or(0),
+            pi.map(|i| i.snd_nxt).unwrap_or(0));
+        // **ADR-427 纠正**：第三次握手的 ACK 走 `SynReceived`，
+        // 不进 `handle_data_or_fin`，因此 `win.on_ack_segment` 没被调过。
+        // 必须再发一个 **握手后**的零窗口 ACK。
+        let ack_zero = tcp::Segment {
+            src_port: 9996, dst_port: 46013,
+            seq: 402, ack: iss_p.wrapping_add(1),
+            flags: tcp::ACK, window: 0, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(ps, pg, &ack_zero,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9996 });
+        let need = socket::tcp_snd_wnd(ps, pg).unwrap_or(1) == 0;
+        crate::log_info!("persist-need: need={} wnd={}", need, socket::tcp_snd_wnd(ps, pg).unwrap_or(1));
+        let before = socket::persist_stats();
+        let dispatched = socket::dispatch_timer(crate::time::timer::Kind::TcpPersist, ps as u64);
+        let after = socket::persist_stats();
+        let k3 = dispatched && after.0 > before.0;
+        let armed = socket::tcp_arm_persist_timer(ps);
+        // **K4**：窗口非 0 时不登记（先把窗口恢复）
+        let ack_up = tcp::Segment { src_port: 9996, dst_port: 46013, seq: 402, ack: iss_p.wrapping_add(1),
+            flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(ps, pg, &ack_up,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9996 });
+        let no_arm = socket::tcp_arm_persist_timer(ps).is_none();
+        let k2 = armed.is_some();
+        let k4 = no_arm;
+        // **K3**：dispatch_timer(TcpPersist) 发探测段并计数
+        k_ok = k1 && k2 && k3 && k4;
+        crate::log_info!("tcp-persist-timer: K1={} K2={} K3={} K4={} armed={:?} fired={}->{}",
+            k1, k2, k3, k4, armed, before.0, after.0);
+        if !k_ok {
+            crate::log_fatal!("tcpsys: persist定时器不对 K1={} K2={} K3={} K4={}", k1, k2, k3, k4);
+            ok = false;
+        }
+        let _ = socket::destroy(ps, pg);
+    }
+    if !k_ok {
+        crate::log_fatal!("tcpsys: persist定时器判据未跑到");
+        ok = false;
+    }
+
+
     // 收场
     let _ = socket::destroy(slot, gen);
     let _ = socket::destroy(lslot, lgen);
