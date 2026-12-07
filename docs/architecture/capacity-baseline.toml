@@ -791,17 +791,18 @@ cost = "每用户任务 1 页（576 B 实占）；256 任务上限 ⇒ 最多 1 
 
 # ADR-375：容量门禁扩到 u64（物理地址空间覆盖这类容量）。
 
+
+
 [[const]]
-kernel_const = "MAX_PHYS_COVER"
+kernel_const = "MAX_PHYS_COVER_MIN"
 value = 4294967296
 section = "memory"
 source_root = "kernel/src"
 linux_source = "Linux 的物理内存覆盖由 max_pfn 运行时探测决定（e820/EFI memmap），无编译期上限；x86_64 的 MAX_PHYSMEM_BITS 在 4 级页表下是 46 位 = 64 TiB"
 not_usize_because = "物理地址是 u64（x86_64 的 MAXPHYADDR 最多 52 位，4 级页表下有效 46 位 = 64 TiB）。写成 usize 在 32 位目标上会截断，而这是地址空间的量纲，不是表长。"
-reason = "位图与 FrameInfo 的覆盖上限。本机实测 usable 只有 420 MiB（`mm: usable memory = 420 MiB over 39 regions`），4 GiB 覆盖绰绰有余。**这一条登记的目的是让门禁能咬住它** —— 它原来因为类型是 u64 而完全不在门禁视野里（服务器文档 §5.2 的核对注早就点名过）。改成运行时探测是另一片（需要 >4 GiB 的验证环境）。"
+reason = "**ADR-451**：引导期位图的**保证覆盖下限**，不再是硬上限。实测：bit_get/bit_set 的全部调用点都在 !frame_info_active() 分支，而 FrameInfo 已是运行时分配（frame_info_frames = limit）——接管后不受 4 GiB 限制。超 4 GiB 的帧在引导期被 bit_get 当成「已用」（越界返 true），**保守且不越界写**。"
 is_tradeoff = true
-cost = "位图 16384 x 8 B = 128 KiB + FrameInfo 16384 x 8 B = 128 KiB，共 256 KiB 常驻"
-
+cost = "位图 16384 x 8 B = 128 KiB（引导期常驻）"
 # ADR-375：门禁扩到 u64 之后抓到的两个「一直不在视野里」的容量。
 
 [[const]]

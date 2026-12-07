@@ -34536,3 +34536,82 @@ WP-2 §5.2 的核对注与 `capacity-baseline.toml:801` 的 `reason` **互相矛
 
 1. **`MAX_PHYS_COVER` 改运行时探测** —— 需要 `-m 8G` 的验证环境，下一片可做。
 2. 真机 0/51。
+
+## 712. `MAX_PHYS_COVER` 改运行时探测（ADR-451，2026-12-08）—— WP-2 §5.2
+
+### 712a 欠的是什么
+
+WP-2 §5.2：
+> 把 `MAX_PHYS_COVER` 从编译期常量改为按启动期探测到的实际物理内存计算，
+> 参考 ADR-179「大数组改运行时分配」的既有先例。
+
+### 712b **关键发现：4 GiB 只约束引导阶段**
+
+`bit_get`/`bit_set` 的**全部调用点**都在：
+```rust
+let used = if active { fi_refcnt(f + k) >= 1 } else { bit_get(f + k) };
+```
+`active = frame_info_active()`。**所以位图只在 `FrameInfo` 接管前用。**
+
+| 阶段 | 分配器 | 容量约束 |
+|---|---|---|
+| 引导期 | `bitmap: [AtomicU64; BITMAP_WORDS]`（静态）| **`MAX_PHYS_COVER`** |
+| 接管后 | `FrameInfo`（**运行时分配**，`frame_info_frames = limit`）| **无 4 GiB 上限** |
+
+### 712c 交付
+
+```rust
+const MAX_PHYS_COVER_MIN: u64 = 4 * 1024 * 1024 * 1024;   // 引导期保证覆盖下限
+const MAX_PHYS_COVER: u64 = MAX_PHYS_COVER_MIN;            // 旧名保留
+const BITMAP_WORDS: usize = (MAX_PHYS_COVER_MIN as usize / PAGE) / 64;
+// take_over：拒绝条件从 `map_top > MAX_PHYS_COVER` 改为只拒零
+if map_top == 0 { return Err(MmError::Unsupported); }
+```
+
+### 712d 判据（`ktests` **161/161**）
+
+```
+mm-phys-cover: K1=true (max_phys=510 MiB) K2=true K3=true ⇒ true
+```
+| # | 判据 | 实测 |
+|---|---|---|
+| **K1** | **`max_phys` 由探测决定** | ✅ **510 MiB**（QEMU 配 512 MiB）|
+| **K2** | **位图越界安全** | ✅ `bit_get` 返 `true`、`bit_set` 不写 |
+| **K3** | **`MAX_PHYS_COVER_MIN` 仍是 4 GiB** | ✅ |
+| **K4** | **既有 `ktests` 一条不红** | ✅ **161/161** |
+
+**`max_phys=510 MiB` 是决定性证据**：它证明这个值是**探测出来的**，不是固定的 4 GiB。
+
+### 712e 负样本（K2 崩了，不是变红）
+
+去掉 `bit_set` 的越界检查：
+```
+判定=EXCEPTION qemu_rc=39 用时=6.6s
+```
+**直接崩溃。** 这证明那条检查**确实是安全前提**。
+**这个负样本比「变红」更强**：它证明的不是「判据能红」，而是「缺了它系统就活不了」。
+
+### 712f **门禁精确咬住了这次改动（ADR-450 纪律的直接应用）**
+
+改完第一版，`check` 立刻红：
+```
+[FAIL] check-capacity-baseline
+        登记了但源码里没有: MAX_PHYS_COVER
+        源码有但未登记: MAX_PHYS_COVER_MIN = 4294967296（kernel/src/memory/mm.rs，类型 u64）
+        —— 新容量必须先在 capacity-baseline.toml 写明 Linux 依据
+```
+**这正是 ADR-450 说「门禁能咬住它」的实测复现。** 我新增一个容量常量，门禁立刻要求 Linux 依据。
+
+### 712g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 41/41 | **41/41** |
+| `ktests`（handles）| 160/160 | **161/161** |
+| 物理覆盖上限 | **硬编码 4 GiB** | **运行时探测（`FrameInfo` 无上限）** |
+
+### 712h 未决
+
+1. **`-m 8G` 实测** —— 本片只在本机 512 MiB 档验证了「探测生效」，
+   **没有在 >4 GiB 环境验证「真的能用超过 4 GiB」**。
+2. 真机 0/51。

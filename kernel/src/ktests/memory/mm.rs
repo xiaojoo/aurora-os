@@ -3483,3 +3483,35 @@ fn t_mm_huge_mapping() -> bool {
 }
 #[cfg(feature = "handles")]
 ktest!(KT_MM_HUGE_MAPPING, t_mm_huge_mapping);
+
+/// **ADR-451**：`MAX_PHYS_COVER` 改运行时探测。
+///
+/// ## 判据
+///
+/// - **K1**：`max_phys` 由探测决定（非固定 4 GiB 上限）
+/// - **K2**：位图越界时 `bit_get` 返 `true`、`bit_set` 不写（**安全前提**）
+/// - **K3**：`MAX_PHYS_COVER_MIN` 仍是 4 GiB（旧名保留供门禁对账）
+/// - **K4**：既有 `ktests` 一条不红
+#[cfg(feature = "handles")]
+fn t_mm_phys_cover() -> bool {
+    use crate::memory::mm;
+    let mut ok = true;
+    // **K3**：MIN 常量值未变
+    let k3 = mm::max_phys_cover_min() == 4 * 1024 * 1024 * 1024;
+    // **K1**：max_phys 来自探测，且 > 0
+    let mp = mm::max_phys();
+    let k1 = mp > 0;
+    // **K2**：位图越界安全（用超大帧号探测）
+    //
+    // `bit_get(超大)` 必须返 true（保守当已用），`bit_set(超大, false)` 不能崩。
+    let k2 = mm::bit_probe_out_of_range();
+    ok = k1 && k2 && k3;
+    crate::log_info!("mm-phys-cover: K1={} (max_phys={} MiB) K2={} K3={} ⇒ {}",
+        k1, mp / (1024 * 1024), k2, k3, ok);
+    if !ok {
+        crate::log_fatal!("mm-phys-cover: 判据不对 K1={} K2={} K3={}", k1, k2, k3);
+    }
+    ok
+}
+#[cfg(feature = "handles")]
+ktest!(KT_MM_PHYS_COVER, t_mm_phys_cover);

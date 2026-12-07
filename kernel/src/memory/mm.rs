@@ -69,8 +69,18 @@ const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 // 每次启动都会把实际用量打进日志（`pool=`），余量是真余量不是猜测。
 const EARLY_POOL_PAGES: usize = 128;
 /// 位图覆盖 4 GiB；超出部分本里程碑明确不支持（BACKLOG 已记）
-const MAX_PHYS_COVER: u64 = 4 * 1024 * 1024 * 1024;
-const BITMAP_WORDS: usize = (MAX_PHYS_COVER as usize / PAGE) / 64;
+/// **ADR-451**：引导期位图的**保证覆盖下限**（不是上限）。
+///
+/// 它只约束 `bitmap` 数组的大小，而位图**只在 `FrameInfo` 接管前使用**
+/// （`bit_get`/`bit_set` 的全部调用点都在 `!active` 分支）。
+/// 接管后由 `FrameInfo`（**运行时分配**，`frame_info_frames = limit`）负责，**不受 4 GiB 限制**。
+///
+/// 超 4 GiB 的帧在引导期会被 `bit_get` 当成「已用」（越界返 `true`）——
+/// **那是保守的正确行为**：宁可引导期不用，也不越界写。
+const MAX_PHYS_COVER_MIN: u64 = 4 * 1024 * 1024 * 1024;
+/// **旧名保留**：容量基线登记与门禁按这个名字对账（ADR-450）。
+const MAX_PHYS_COVER: u64 = MAX_PHYS_COVER_MIN;
+const BITMAP_WORDS: usize = (MAX_PHYS_COVER_MIN as usize / PAGE) / 64;
 const MAX_REGIONS: usize = 96;
 
 /// 每帧元数据（ADR-063，W2 P1a）。P1a 阶段它是**影子**：位图仍驱动分配，
@@ -1058,7 +1068,9 @@ pub fn take_over(info: &limine::BootInfo, cont: extern "C" fn(usize) -> !, arg: 
         n += 1;
     }
     st.region_count = n;
-    if map_top == 0 || map_top > MAX_PHYS_COVER {
+    // **ADR-451**：只拒零。超 4 GiB 的部分由 `FrameInfo` 接管，
+    // 引导期位图对越界帧返「已用」（不越界写），所以放宽是安全的。
+    if map_top == 0 {
         return Err(MmError::Unsupported);
     }
     st.max_phys = align_up(map_top, PAGE as u64);
@@ -3660,6 +3672,20 @@ fn pmm() -> IrqGuard<'static, ()> {
 
 // ------------------------------------------------------------------ 物理分配
 
+/// **ADR-451**：`MAX_PHYS_COVER_MIN` 的读数（判据 K3）。
+pub const fn max_phys_cover_min() -> u64 { MAX_PHYS_COVER_MIN }
+/// **ADR-451**：位图越界安全探针（判据 K2）。
+///
+/// 用一个远超 BITMAP_WORDS 覆盖范围的帧号去读与写：
+/// `bit_get` 必须返 `true`（保守当成已用），`bit_set` 必须不崩。
+pub fn bit_probe_out_of_range() -> bool {
+    let huge = (BITMAP_WORDS as u64) * 64 + 1024;
+    let got = bit_get(huge);
+    bit_set(huge, true);
+    bit_set(huge, false);
+    // 越界必须当成已用（宁可不用，不越界写）
+    got
+}
 fn bit_get(frame: u64) -> bool {
     let st = s();
     let w = (frame / 64) as usize;
