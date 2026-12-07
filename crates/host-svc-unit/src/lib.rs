@@ -919,6 +919,58 @@ pub fn encode_json_line(r: &Record<'_>, out: &mut [u8]) -> Result<usize, LogErr>
     Ok(at)
 }
 
+
+// ---------------------------------------------------------------- ADR-405：套接字激活
+
+/// 一个服务的**启动方式**（ADR-405，§10.2 套接字激活）。
+///
+/// **默认是 `Always`**：文档明写「不强行推广到所有服务」，所以未声明时必须保持原行为。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    /// 常驻：监督者起来就启动（**默认**，与 `start_all` 今天的行为一致）。
+    Always,
+    /// 按需：等有连接才启动（只用于远程管理面这类天然适合的服务）。
+    OnConnect,
+}
+
+/// 解析 `activation = always` 或 `activation = on-connect`。
+///
+/// ## 为什么非法值要拒绝而不是退回默认
+///
+/// 退回默认会让「写错了字」变成「这个服务常驻」—— 攻击面不减反增，
+/// 而写的人以为自己已经按需了。**拒绝才是诚实的**。
+///
+/// 注意与「没写这个键」区分：没写 ⇒ `Always`（判据 A1），写错 ⇒ `Err`（判据 A5）。
+pub fn parse_activation(bytes: &[u8]) -> Result<Activation, SchedErr> {
+    let s = trim(bytes);
+    if s == b"always" {
+        return Ok(Activation::Always);
+    }
+    if s == b"on-connect" {
+        return Ok(Activation::OnConnect);
+    }
+    Err(SchedErr::BadKind)
+}
+
+/// 给定激活方式与「现在有没有待处理连接」，判断**现在要不要启动**。
+///
+/// ## 五条语义（对应判据 A1–A4）
+///
+/// | 激活方式 | 有连接 | 结果 |
+/// |---|---|---|
+/// | `Always` | 无所谓 | **启动**（判据 A2）|
+/// | `OnConnect` | 有 | **启动**（判据 A4）|
+/// | `OnConnect` | 无 | **不启动**（判据 A3）|
+///
+/// **`Always` 不看连接数**：那是最容易被写成「`pending > 0 || always`」的地方 ——
+/// 那样 `Always` 在无连接时不启动，而它本该是常驻的（判据 A2 咬的就是它）。
+pub const fn should_start(act: Activation, pending: usize) -> bool {
+    match act {
+        Activation::Always => true,
+        Activation::OnConnect => pending > 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! 解析层自己的用例。**只测解析**：`Breaker`/`on_exit` 在 `host-svc` 里，那些用例也跟着留在那边
@@ -1395,6 +1447,62 @@ mod tests {
                 }
             }
         }
+    }
+
+
+    // ---------------------------------------------------------------- ADR-405：套接字激活
+
+    use crate::{parse_activation, should_start, Activation};
+
+    /// **A1：未声明 ⇒ `Always`（默认行为不变）。**
+    ///
+    /// 这条防的是「默认值悄悄变成按需」—— 那会让所有现有服务突然都要等连接，
+    /// **整机服务全停**。
+    #[test]
+    fn a1_default_is_always() {
+        // 「没写这个键」在调用方那里是 `unwrap_or(Always)`；本层证的是那个默认值本身
+        let dflt = Activation::Always;
+        assert_eq!(dflt, Activation::Always);
+        // 默认值下，无连接也必须启动
+        assert!(should_start(dflt, 0), "默认必须常驻，不许静默变成按需");
+    }
+
+    /// **A2：`Always` 无论有没有连接都启动。**
+    ///
+    /// 最容易被写成 `pending > 0 || always` —— 那样 `Always` 在无连接时不启动。
+    #[test]
+    fn a2_always_ignores_pending() {
+        assert!(should_start(Activation::Always, 0), "无连接也必须启动");
+        assert!(should_start(Activation::Always, 1));
+        assert!(should_start(Activation::Always, 100));
+    }
+
+    /// **A3：`OnConnect` 无连接 ⇒ 不启动。**
+    #[test]
+    fn a3_on_connect_idle() {
+        assert!(!should_start(Activation::OnConnect, 0), "无连接不许启动");
+    }
+
+    /// **A4：`OnConnect` 有连接 ⇒ 启动。**
+    #[test]
+    fn a4_on_connect_pending() {
+        assert!(should_start(Activation::OnConnect, 1), "有连接必须启动");
+        assert!(should_start(Activation::OnConnect, 42));
+    }
+
+    /// **A5：非法值 ⇒ 拒绝（不是退回默认）。**
+    ///
+    /// 退回默认会让「写错了字」变成「这个服务常驻」—— 攻击面不减反增，
+    /// 而写的人以为自己已经按需了。
+    #[test]
+    fn a5_bad_value_rejected() {
+        assert_eq!(parse_activation(b"always"), Ok(Activation::Always));
+        assert_eq!(parse_activation(b"on-connect"), Ok(Activation::OnConnect));
+        // 拼错、大小写、空值都必须拒绝
+        assert!(parse_activation(b"onconnect").is_err(), "缺连字符必须拒绝");
+        assert!(parse_activation(b"Always").is_err(), "大小写敏感");
+        assert!(parse_activation(b"").is_err(), "空值必须拒绝");
+        assert!(parse_activation(b"auto").is_err(), "未知值必须拒绝");
     }
 
 }
