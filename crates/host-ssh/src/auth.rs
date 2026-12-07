@@ -146,3 +146,76 @@ pub fn verify_publickey(
     vk.verify_strict(&data[..n], &signature)
         .map_err(|_| AuthError::VerifyFailed)
 }
+
+// ---------------------------------------------------------------- ADR-412：认证闸（类型级）
+
+/// **「这个连接已经过认证」的证明**。
+///
+/// ## 为什么它是个类型而不是一个 bool
+///
+/// §11.2 要的门禁是「每个会话建立路径都经过认证检查」。
+/// 文本门禁只能证「某段代码出现过」，而**出现不等于生效**
+/// （ADR-399 的 `drained_or_free` 就是这条教训）。
+///
+/// 这里改用**类型级**保证：
+///
+/// - `Verified` 的字段是**私有的**，且**没有 `pub fn new()`**；
+/// - 唯一产出点是 [`verify_publickey`] 的成功分支。
+///
+/// 于是「拿不到 `Verified`」就等于「过不了认证」，而那是编译器保证的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verified<'a> {
+    user: &'a [u8],
+}
+
+impl<'a> Verified<'a> {
+    /// 这个证明属于哪个用户。
+    ///
+    /// 判据 A3：它必须与请求里的用户名一致 —— 否则会出现
+    /// 「以 A 的身份认证、以 B 的身份建会话」。
+    pub fn user(&self) -> &'a [u8] {
+        self.user
+    }
+}
+
+/// 一个**已认证**的会话。
+///
+/// **外部无法凭空构造它**：字段私有、无 `pub fn new()`。
+/// 要拿到它就必须先有 [`Verified`]，而那只从 [`verify_publickey`] 来。
+#[derive(Debug)]
+pub struct Session<'a> {
+    proof: Verified<'a>,
+}
+
+impl<'a> Session<'a> {
+    /// 从认证证明建会话。**这是 `Session` 的唯一入口。**
+    pub fn open(proof: Verified<'a>) -> Self {
+        Self { proof }
+    }
+
+    /// 会话所属用户。
+    pub fn user(&self) -> &'a [u8] {
+        self.proof.user()
+    }
+}
+
+/// **ADR-412**：验证公钥签名，成功则产出 [`Verified`]。
+///
+/// 与 [`verify_publickey`] 的区别：后者只回 `Result<(), _>`（没有凭据），
+/// 这个回 `Result<Verified, _>` —— **凭据即权限**。
+///
+/// ## 判据 A4：不泄露用户是否存在
+///
+/// 本函数**不查用户表** —— 它只验签名。所以「用户不存在」与「签名不对」
+/// 在**这一层**无法区分，都返回 `VerifyFailed`。
+/// 用户表的存在性检查属于调用方，且 §7.6 要求它**也**返回同一个错误。
+pub fn authenticate<'a>(
+    pubkey_blob: &[u8],
+    session_id: &[u8],
+    user: &'a [u8],
+    service: &[u8],
+    sig: &[u8],
+) -> Result<Verified<'a>, AuthError> {
+    verify_publickey(pubkey_blob, session_id, user, service, sig)?;
+    Ok(Verified { user })
+}

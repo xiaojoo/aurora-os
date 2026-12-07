@@ -733,3 +733,130 @@ fn k8_kexinit_feeds_exchange_hash() {
     ));
     assert_ne!(h, h2, "cookie 变了 I_C 就变，H 必须变");
 }
+
+// ---------------------------------------------------------------- ADR-412：认证闸
+
+use crate::auth::{authenticate, Session, Verified};
+
+/// 造 SSH 公钥 blob：`string "ssh-ed25519" || string key`（与 ADR-383 那几条同形）。
+fn mk_ed25519_blob(vk: &ed25519_dalek::VerifyingKey, out: &mut [u8; 64]) -> usize {
+    let kb = vk.to_bytes();
+    let mut at = 0usize;
+    out[at..at + 4].copy_from_slice(&11u32.to_be_bytes());
+    at += 4;
+    out[at..at + 11].copy_from_slice(b"ssh-ed25519");
+    at += 11;
+    out[at..at + 4].copy_from_slice(&32u32.to_be_bytes());
+    at += 4;
+    out[at..at + 32].copy_from_slice(&kb);
+    at += 32;
+    at
+}
+
+
+/// **A1：认证成功才产出 `Verified`；失败分支不产出。**
+#[test]
+fn a1_verified_only_on_success() {
+    // 造一对真密钥
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let vk = sk.verifying_key();
+    let mut blob = [0u8; 64];
+    let n = mk_ed25519_blob(&vk, &mut blob);
+    let sid = b"session-1";
+    let user = b"admin";
+    let service = b"ssh-connection";
+    let mut data = [0u8; 512];
+    let dn = crate::auth::build_signed_data(&mut data, sid, user, service, &blob[..n]).expect("data");
+    use ed25519_dalek::Signer;
+    let sig = sk.sign(&data[..dn]);
+
+    let ok = authenticate(&blob[..n], sid, user, service, &sig.to_bytes());
+    assert!(ok.is_ok(), "正确签名必须产出 Verified");
+    assert_eq!(ok.expect("v").user(), user, "A3：证明必须属于请求的那个用户");
+
+    // 错签名 ⇒ 不产出
+    let mut bad = sig.to_bytes();
+    bad[0] ^= 0xFF;
+    assert!(authenticate(&blob[..n], sid, user, service, &bad).is_err(), "坏签名不许产出 Verified");
+
+    // 错用户名 ⇒ 不产出（签名覆盖了 user）
+    assert!(authenticate(&blob[..n], sid, b"other", service, &sig.to_bytes()).is_err(), "换用户名必须验签失败");
+}
+
+/// **A2：`Session` 只能由 `Verified` 构造。**
+///
+/// **这条判据的负样本是编译错误** —— 那正是它的价值。
+/// 绕过它需要的不是「改一行」，而是「加一个公开构造函数」，而那在 review 里看得见。
+#[test]
+fn a2_session_requires_verified() {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let vk = sk.verifying_key();
+    let mut blob = [0u8; 64];
+    let n = mk_ed25519_blob(&vk, &mut blob);
+    let sid = b"s2";
+    let user = b"ops";
+    let service = b"ssh-connection";
+    let mut data = [0u8; 512];
+    let dn = crate::auth::build_signed_data(&mut data, sid, user, service, &blob[..n]).expect("data");
+    use ed25519_dalek::Signer;
+    let sig = sk.sign(&data[..dn]);
+
+    let proof: Verified = authenticate(&blob[..n], sid, user, service, &sig.to_bytes()).expect("auth");
+    let session = Session::open(proof);
+    assert_eq!(session.user(), user);
+    // 下面这行**编译不过**，那就是 A2：
+    //     let fake = Session { proof: todo!() };   // 字段私有
+    //     let fake = Session::new();               // 没有这个函数
+}
+
+/// **A3：`Verified` 带的是请求里的那个用户。**
+#[test]
+fn a3_verified_carries_requested_user() {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+    let vk = sk.verifying_key();
+    let mut blob = [0u8; 64];
+    let n = mk_ed25519_blob(&vk, &mut blob);
+    let sid = b"s3";
+    let user = b"alice";
+    let service = b"ssh-connection";
+    let mut data = [0u8; 512];
+    let dn = crate::auth::build_signed_data(&mut data, sid, user, service, &blob[..n]).expect("data");
+    use ed25519_dalek::Signer;
+    let sig = sk.sign(&data[..dn]);
+    let p = authenticate(&blob[..n], sid, user, service, &sig.to_bytes()).expect("auth");
+    assert_eq!(p.user(), b"alice", "不许串到别的用户");
+}
+
+/// **A4：不泄露用户是否存在**（§7.6 防用户名枚举）。
+///
+/// 用**同一个坏签名**分别对已知与未知用户验一次：
+/// 两者必须返回**同一个错误** —— 否则攻击者能靠错误码枚举出哪些用户存在。
+///
+/// **第一版写错了**：用对应的签名验已知用户，当然通过（签名就是给它签的），
+/// 于是 `e_known.is_err()` 断言失败。那是**判据写错**，不是实现错。
+#[test]
+fn a4_no_user_enumeration() {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[13u8; 32]);
+    let vk = sk.verifying_key();
+    let mut blob = [0u8; 64];
+    let n = mk_ed25519_blob(&vk, &mut blob);
+    let sid = b"s4";
+    let service = b"ssh-connection";
+    let mut data = [0u8; 512];
+    let dn = crate::auth::build_signed_data(&mut data, sid, b"known", service, &blob[..n]).expect("data");
+    use ed25519_dalek::Signer;
+    let mut bad = sk.sign(&data[..dn]).to_bytes();
+    bad[0] ^= 0xFF;  // 坏签名
+
+    // 同一个坏签名，分别对已知与未知用户
+    let e_known = authenticate(&blob[..n], sid, b"known", service, &bad);
+    let e_unknown = authenticate(&blob[..n], sid, b"nobody", service, &bad);
+    assert!(e_known.is_err(), "坏签名必须拒");
+    assert!(e_unknown.is_err(), "未知用户必须拒");
+    // **两者必须是同一个错误** —— 否则可以枚举用户
+    assert_eq!(
+        e_known.err(),
+        e_unknown.err(),
+        "A4：已知/未知用户的失败必须不可区分（防用户名枚举）"
+    );
+}

@@ -10356,6 +10356,8 @@ def do_check(elf: Path | None) -> int:
         "check-tcp-wiring": lambda: check_tcp_wiring(),
         # **ADR-411**：服务预算字段必须有实际强制点。
         "check-service-budget": lambda: check_service_budget(),
+        # **ADR-412**：远程管理面的会话必须经过认证。
+        "check-remote-admin-auth": lambda: check_remote_admin_auth(),
     }
     rc = 0
     for name, fn in gates.items():
@@ -10588,6 +10590,77 @@ def check_tcp_wiring() -> list[str]:
         )
     return bad
 
+
+
+
+def check_remote_admin_auth() -> list[str]:
+    """**ADR-412**：远程管理面的会话必须经过认证（§11.2）。
+
+    ## §11.2 原文与它的前提
+
+    > 确认远程管理面的**每个会话建立路径**都经过认证检查，不存在绕过分支。
+
+    **实测：仓库里没有 sshd**（`user/` 下 15 个目录，无 sshd；
+    `supervise.rs` 不引用 ssh），所以「检查每个会话建立路径」今天没有对象可查。
+
+    因此本门禁分两层：
+
+    1. **类型层**（强）：`host-ssh` 里 `Session` 的唯一入口必须是
+       `pub fn open(proof: Verified)` —— 它接一个**认证证明**。
+       那是编译器保证的，比文本门禁强。
+    2. **文本层**（弱，补类型层的盲区）：不允许出现另一个能造 `Session` 的公开函数。
+
+    第 2 层要拦的是这个：
+
+    ```rust
+    impl Session<'_> {
+        pub fn new() -> Self { ... }   // 绕过认证，必须拦
+    }
+    ```
+
+    类型层拦不住它（那确实是一个合法的构造函数），所以需要文本层。
+    """
+    bad: list[str] = []
+    auth = ROOT / "crates" / "host-ssh" / "src" / "auth.rs"
+    if not auth.exists():
+        return [f"check-remote-admin-auth: 找不到 {auth}"]
+    text = auth.read_text(encoding="utf-8", errors="replace")
+
+    # 判据 1：Verified 必须存在且字段私有
+    if "pub struct Verified" not in text:
+        bad.append(
+            "check-remote-admin-auth: 找不到 `pub struct Verified` —— 认证证明类型丢了（ADR-412）"
+        )
+        return bad
+
+    # 判据 2：Session 的唯一入口是 open(proof: Verified)
+    if "pub struct Session" not in text:
+        bad.append("check-remote-admin-auth: 找不到 `pub struct Session`（ADR-412）")
+        return bad
+    m = re.search(r"pub fn open\(proof: Verified", text)
+    if not m:
+        bad.append(
+            "check-remote-admin-auth: `Session` 的入口不是 `pub fn open(proof: Verified)` —— 它未必接认证证明（ADR-412）"
+        )
+
+    # 判据 3：不允许另一个能造 Session 的公开函数
+    for mm in re.finditer(r"pub (?:const )?fn (\w+)\s*\(([^)]*)\)\s*->\s*(?:Self|Session)", text):
+        name, args = mm.group(1), mm.group(2)
+        if name == "open":
+            continue
+        if "Verified" in args:
+            continue
+        bad.append(
+            f"check-remote-admin-auth: `pub fn {name}({args}) -> Session` 绕过了认证证明（ADR-412）"
+        )
+
+    # 判据 4：Verified 的字段不许 pub
+    vm = re.search(r"pub struct Verified<[^>]*> \{(.*?)\}", text, re.S)
+    if vm and re.search(r"\bpub\s+\w+\s*:", vm.group(1)):
+        bad.append(
+            "check-remote-admin-auth: `Verified` 的字段是 pub —— 外部可以凭空造一个证明（ADR-412）"
+        )
+    return bad
 
 
 def check_service_budget() -> list[str]:
