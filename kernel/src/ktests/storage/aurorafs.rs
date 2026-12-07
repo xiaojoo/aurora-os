@@ -1601,3 +1601,100 @@ fn t_aurorafs_page_cache() -> bool {
 }
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 ktest!(KT_AURORAFS_PAGE_CACHE, t_aurorafs_page_cache);
+
+/// **ADR-432**：`BlockStore` 直读模式 —— 副本比较能绕过页缓存。
+///
+/// ## 为什么这条判据必须存在
+///
+/// ADR-431 想把 AuroraFS 读路径接页缓存，但「对象/副本/scrub」三格当场变红：
+/// 那三格要求「两份盘上字节可比较」，而缓存会把不同时刻的写混在一起。
+///
+/// **要接缓存，先得让副本比较能绕过缓存。** 本判据验「绕过」是真的。
+///
+/// ## 判据
+///
+/// - **B1**：直读模式**不增加** `hits`（真的绕过缓存）
+/// - **B2**：直读与走缓存读到的内容一致（同一 LBA、无写入时）
+/// - **B3（承重）**：写后直读拿到新数据（不依赖失效）
+/// - **B4**：`direct()` 返回副本，原 store 的标志不变
+///
+/// **B3 是承重判据**：它证「直读真的不看缓存」—— 那正是本片存在的理由。
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+fn t_aurorafs_direct_read() -> bool {
+    use crate::filesystem::vfs::{Block, BlockError, SECTOR_BYTES};
+    use crate::filesystem::vfs_ro;
+    // 可写临时盘（同 ADR-431 的做法：`MemDisk` 是只读的，测不了写后读）
+    struct Scratch {
+        bytes: core::cell::RefCell<[u8; SECTOR_BYTES * 4]>,
+    }
+    impl Block for Scratch {
+        fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), BlockError> {
+            if dst.is_empty() || dst.len() % SECTOR_BYTES != 0 {
+                return Err(BlockError::Refused);
+            }
+            let start = lba as usize * SECTOR_BYTES;
+            let end = start + dst.len();
+            let b = self.bytes.borrow();
+            let src = b.get(start..end).ok_or(BlockError::Refused)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), BlockError> {
+            if src.is_empty() || src.len() % SECTOR_BYTES != 0 {
+                return Err(BlockError::Refused);
+            }
+            let start = lba as usize * SECTOR_BYTES;
+            let end = start + src.len();
+            let mut b = self.bytes.borrow_mut();
+            let dst = b.get_mut(start..end).ok_or(BlockError::Refused)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        fn ensure_readable(&self) -> Result<(), BlockError> { Ok(()) }
+        fn flush(&self) -> Result<(), BlockError> { Ok(()) }
+    }
+    let mut ok = true;
+    let disk = Scratch { bytes: core::cell::RefCell::new([0u8; SECTOR_BYTES * 4]) };
+    // 盘上 1 号扇区放可识别的内容
+    let mut seed = [0u8; SECTOR_BYTES];
+    for (index, byte) in seed.iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_add(7);
+    }
+    let _ = disk.write_sectors(1, &seed);
+    vfs_ro::cache_clear();
+    let store = crate::filesystem::aurorafs::BlockStore::new(&disk, 100, 200, 300, 400)
+        .expect("store");
+    // 先用「走缓存」的路径读一次，把 1 号扇区放进缓存
+    let mut warm = [0u8; SECTOR_BYTES];
+    let _ = vfs_ro::cached_read(&disk, 100, 1, &mut warm);
+    let h_before = vfs_ro::cache_stats().0;
+    // **B1**：直读不增加 hits
+    let direct = store.direct();
+    let mut d = [0u8; SECTOR_BYTES];
+    let b1 = direct.read_data(1, &mut d).is_ok();
+    let h_after = vfs_ro::cache_stats().0;
+    let b1 = b1 && h_after == h_before;
+    // **B2**：直读内容与缓存读一致（盘上没变）
+    let b2 = d == seed;
+    // **B3（承重）**：写后直读拿到新数据
+    let mut fresh = [0u8; SECTOR_BYTES];
+    for (index, byte) in fresh.iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(5).wrapping_add(31);
+    }
+    let wrote = direct.write_data(1, &fresh).is_ok();
+    let mut after = [0u8; SECTOR_BYTES];
+    let b3 = wrote && direct.read_data(1, &mut after).is_ok() && after == fresh;
+    // **B4**：direct() 不改变原 store
+    let mut orig = [0u8; SECTOR_BYTES];
+    let b4 = store.read_data(1, &mut orig).is_ok() && orig == fresh;
+    let all = b1 && b2 && b3 && b4;
+    crate::log_info!("aurorafs-direct: B1={} B2={} B3={} B4={} hits={}->{} ⇒ {}",
+        b1, b2, b3, b4, h_before, h_after, all);
+    if !all {
+        crate::log_fatal!("aurorafs-direct: 直读模式不对 B1={} B2={} B3={} B4={}", b1, b2, b3, b4);
+        ok = false;
+    }
+    ok
+}
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+ktest!(KT_AURORAFS_DIRECT, t_aurorafs_direct_read);

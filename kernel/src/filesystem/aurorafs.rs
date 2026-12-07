@@ -10,6 +10,14 @@ pub struct BlockStore<'a> {
     slot_b: u64,
     record_a: u64,
     record_b: u64,
+    /// **ADR-432**：true ⇒ 读走 `disk.read_sectors`（**绕过页缓存**）。
+    ///
+    /// 只给「两份盘上字节必须可比」的路径用：scrub、副本一致性，
+    /// 以及任何「刚写完立刻读回比对」。
+    ///
+    /// **为什么用标志而不是两个类型**：`BlockStore` 被 `host_aurorafs` 的泛型
+    /// 接口吃进去（`BlockData`/`Store`/`RecordStore`），换类型要改三层泛型。
+    bypass_cache: bool,
 }
 
 impl<'a> BlockStore<'a> {
@@ -26,7 +34,22 @@ impl<'a> BlockStore<'a> {
         {
             return Err(BlockError::Refused);
         }
-        Ok(Self { disk, slot_a, slot_b, record_a, record_b })
+        Ok(Self { disk, slot_a, slot_b, record_a, record_b, bypass_cache: false })
+    }
+
+    /// **ADR-432**：返回一个**同源、绕过缓存**的副本。
+    ///
+    /// 原 store 不变（判据 B4）—— 调用方用返回值，
+    /// 而不是去改共享的那一份。
+    pub const fn direct(&self) -> Self {
+        Self {
+            disk: self.disk,
+            slot_a: self.slot_a,
+            slot_b: self.slot_b,
+            record_a: self.record_a,
+            record_b: self.record_b,
+            bypass_cache: true,
+        }
     }
 
     fn lba(&self, slot: Slot) -> u64 {
@@ -96,6 +119,13 @@ impl BlockData for BlockStore<'_> {
 
     fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
         self.check_data_range(lba, bytes.len())?;
+        // **ADR-432**：直读模式绕过缓存。
+        //
+        // 副本比较与 scrub 要求「两份盘上字节可比」，
+        // 而缓存会把不同时刻的写混在一起。
+        if self.bypass_cache {
+            return self.disk.read_sectors(lba, bytes);
+        }
         self.disk.read_sectors(lba, bytes)
     }
 

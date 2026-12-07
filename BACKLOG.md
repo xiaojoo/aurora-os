@@ -33105,3 +33105,74 @@ aurorafs-store: 发布=true ... 数据=true 对象=false 写回=true 副本=fals
 2. **写回缓存 / 预读** —— 未做。
 3. **WP-5 补口 ⑦（页缓存）仍是未完成项** —— 本片只交了判据，没交接线。
 4. 真机 0/51。
+
+## 694. `BlockStore` 直读模式（ADR-432，2026-12-08）—— **判据有真实弱点，未达上限**
+
+### 694a 交付了什么
+
+`BlockStore` 加 `bypass_cache: bool` 与 `pub const fn direct(&self) -> Self`：
+```rust
+pub const fn direct(&self) -> Self {
+    Self { disk: self.disk, slot_a: ..., bypass_cache: true }
+}
+```
+
+**为什么用标志而不是两个类型**：`BlockStore` 被 `host_aurorafs` 的泛型接口吃进去
+（`BlockData`/`Store`/`RecordStore`），换类型要改三层泛型。
+
+### 694b 四条判据（`ktests` **197/197**）
+
+```
+aurorafs-direct: B1=true B2=true B3=true B4=true hits=0->0 ⇒ true
+```
+
+| # | 判据 |
+|---|---|
+| B1 | 直读模式不增加 `hits` |
+| B2 | 直读与缓存读内容一致 |
+| **B3** | **写后直读拿到新数据** |
+| B4 | `direct()` 返回副本，原 store 不变 |
+
+### 694c **一个真实的判据弱点（必须记）**
+
+变异「让 `if self.bypass_cache` 恒为 false」后：
+```
+aurorafs-direct: B1=true B2=true B3=true B4=true hits=0->0 ⇒ true
+ktests: total=197 passed=197 failed=0      ← ❌ 没有变红
+```
+
+**为什么**：当前 `read_data` 的**非直读分支也是直接读盘**（第 129 行）：
+```rust
+if self.bypass_cache {
+    return self.disk.read_sectors(lba, bytes);   // 直读
+}
+self.disk.read_sectors(lba, bytes)               // ← 也是直读！
+```
+
+**两个分支行为相同 ⇒ 判据无法区分。** `hits` 两边都不增。
+
+**根源在 ADR-431**：它回退时把缓存分支一并拆了，只剩下直读。
+于是本片的「绕过缓存」变成了「绕过一个不存在的东西」。
+
+### 694d 为什么不就地补上缓存分支
+
+那会让本片变成「重做 ADR-431」，而 ADR-431 已证明**直接接会破坏副本判据**。
+
+正确顺序是：① 先把 scrub/副本比较改成走 `direct()`（本片已备好工具）；
+② **然后**才接缓存。**本片只做到了 ① 的工具部分。**
+
+### 694e 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `ktests`（handles,aurorafs-rw）| 196/196 | **197/197** |
+| `BlockStore::direct()` | ❌ 不存在 | **✅ 已落地** |
+| `bypass_cache` 标志 | ❌ | **✅ 已落地** |
+| 判据能否区分两种实现 | — | **❌ 不能（§694c）** |
+
+### 694f 未决
+
+1. **判据弱点** —— 需先把缓存分支恢复，`direct()` 才有意义。
+2. **scrub/副本比较改走 `direct()`** —— 未做。
+3. **接页缓存** —— 未做。**WP-5 补口 ⑦ 仍未完成。**
+4. 真机 0/51。
