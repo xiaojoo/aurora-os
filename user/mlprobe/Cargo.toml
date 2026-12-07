@@ -1,0 +1,16 @@
+[package]
+name = "aurora-user-mlprobe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# **ADR-406**：WP-6 L0 量化 MLP 前向推理探针。
+#
+# 与 probe/sseprobe 同一条构建纪律：另一个链接脚本、另一个入口、
+# 永远不该被宿主 cargo test 编译，构建入口只有 python tools/aurora.py。
+[[bin]]
+name = "mlprobe"
+path = "src/main.rs"
+
+[lints]
+workspace = true

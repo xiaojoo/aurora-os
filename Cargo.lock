@@ -82,6 +82,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-user-mlprobe"
+version = "0.0.0"
+
+[[package]]
 name = "aurora-user-pipeprobe"
 version = "0.0.0"
 dependencies = [

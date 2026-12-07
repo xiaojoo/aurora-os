@@ -230,6 +230,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aurora-user-mlprobe@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aurora-user-mlprobe",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-user-pipeprobe@0.0.0",
       "externalReferences": [
         {
@@ -1511,7 +1530,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:280b0b78-e0a3-5d48-98f6-ab95bf4a7487",
+  "serialNumber": "urn:uuid:33849ca4-b7cd-5d8c-b0b5-9d8d97504cdb",
   "specVersion": "1.6",
   "version": 1
 }

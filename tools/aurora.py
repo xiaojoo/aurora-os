@@ -303,6 +303,11 @@ SSEPROBE_BASE_B = "0x1000d0000"
 SSEPROBE_RUSTFLAGS = f"-C link-arg=-Tuser/sseprobe/link.ld -C link-arg=--defsym=SSEPROBE_BASE={SSEPROBE_BASE_A} -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
 SSEPROBE_RUSTFLAGS_B = f"-C link-arg=-Tuser/sseprobe/link.ld -C link-arg=--defsym=SSEPROBE_BASE={SSEPROBE_BASE_B} -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
 SSEPROBE_FIXTURE_B = ROOT / "kernel" / "fixtures" / "sseprobeb.elf"
+# **ADR-406**：WP-6 L0 量化 MLP 推理探针。
+MLPROBE_PKG = "aurora-user-mlprobe"
+MLPROBE_ELF = ROOT / "target" / TARGET / "debug" / "mlprobe"
+MLPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "mlprobe.elf"
+MLPROBE_RUSTFLAGS = "-C link-arg=-Tuser/mlprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=2 -C debuginfo=0 -C target-feature=+sse2"
 # S5c：第三个用户产物（串口 shell）。与 probe 同一条构建纪律，只换链接脚本与包名。
 SHELL_PKG = "aurora-user-shell"
 SHELL_ELF = ROOT / "target" / TARGET / "debug" / "shell"
@@ -596,6 +601,26 @@ def do_build_sseprobe() -> Path:
     return SSEPROBE_FIXTURE
 
 
+def do_build_mlprobe() -> Path:
+    """**ADR-406**：构建 L0 推理探针并落成夹具。与 do_build_sseprobe 逐条同形。"""
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", MLPROBE_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": MLPROBE_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("MLP 探针构建失败：" + (r.stdout + r.stderr)[-2000:])
+    data = MLPROBE_ELF.read_bytes()
+    MLPROBE_FIXTURE.parent.mkdir(exist_ok=True)
+    changed = not MLPROBE_FIXTURE.exists() or MLPROBE_FIXTURE.read_bytes() != data
+    if changed:
+        MLPROBE_FIXTURE.write_bytes(data)
+    import hashlib
+    print(f"MLP 探针: {MLPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'(夹具已更新)' if changed else '(与夹具一致)'}")
+    return MLPROBE_FIXTURE
+
+
 def do_build(features: list[str]) -> Path:
     if "initramfs-probe" in features:
         subprocess.run([sys.executable, str(ROOT / "tools" / "make_initramfs.py")], cwd=ROOT, env=env(), check=True)
@@ -626,6 +651,7 @@ def _do_build_rest(features: list[str]) -> Path:
     """
     do_build_probe()
     do_build_sseprobe()
+    do_build_mlprobe()
     do_build_shell()
     do_build_notify()
     do_build_fileprobe()

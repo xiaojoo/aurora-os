@@ -9,6 +9,9 @@ mod input_event;
 /// ADR-393：用户态 SSE 上下文端到端。
 #[cfg(feature = "handles")]
 mod user_sse;
+/// ADR-406：WP-6 L0 量化 MLP 推理的数值一致性。
+#[cfg(feature = "handles")]
+mod mlp;
 #[cfg(feature = "kdump-ap-probe")]
 mod capture;
 #[cfg(feature = "handles")]
