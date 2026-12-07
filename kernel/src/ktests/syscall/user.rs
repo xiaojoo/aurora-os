@@ -3426,6 +3426,48 @@ fn t_tcp_syscall() -> bool {
     }
 
 
+
+    // ---- ⑰ **ADR-441**：`tcp_pending_conns` 查询（判据 P1–P4）
+    //
+    // **这是「加法」**：只读现有状态，不加字段、不改握手语义、不改 accept。
+    // ADR-440 把查询与行为改动混在一片，四条既有判据红；本片只做查询。
+    let (qs, qg) = match socket::create(socket::AF_INET, socket::SOCK_STREAM) {
+        Ok(v) => v,
+        Err(_) => (u16::MAX, 0),
+    };
+    let mut q_ok = false;
+    if qs != u16::MAX {
+        let _ = socket::bind(qs, qg, socket::SockAddr::V4 {
+            ip: crate::network::dhcp::DHCP_GUEST_IP, port: 46015 });
+        // **P1**：未握手 ⇒ Some(0)
+        let p1 = socket::tcp_pending_conns(qs, qg) == Some(0);
+        // 完成握手
+        let syn_q = tcp::Segment { src_port: 9994, dst_port: 46015, seq: 600, ack: 0,
+            flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(qs, qg, &syn_q,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9994 });
+        let iss_q = socket::tcp_info(qs, qg).map(|i| i.snd_nxt.wrapping_sub(1)).unwrap_or(0);
+        let ack_q = tcp::Segment { src_port: 9994, dst_port: 46015, seq: 601, ack: iss_q.wrapping_add(1),
+            flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+        let _ = socket::tcp_on_segment(qs, qg, &ack_q,
+            socket::SockAddr::V4 { ip: [10, 0, 2, 2], port: 9994 });
+        // **P2**：握手完成 ⇒ Some(1)
+        let p2 = socket::tcp_pending_conns(qs, qg) == Some(1);
+        // **P3**：accept 之后 ⇒ Some(0)
+        let acc_q = socket::tcp_accept(qs, qg);
+        let p3 = acc_q.is_ok() && socket::tcp_pending_conns(qs, qg) == Some(0);
+        // **P4**：世代不符 ⇒ None
+        let p4 = socket::tcp_pending_conns(qs, qg.wrapping_add(1)).is_none();
+        if let Ok((nq, ng2)) = acc_q { let _ = socket::destroy(nq, ng2); }
+        let _ = socket::destroy(qs, qg);
+        q_ok = p1 && p2 && p3 && p4;
+        crate::log_info!("tcp-pendingq: P1={} P2={} P3={} P4={} ⇒ {}", p1, p2, p3, p4, q_ok);
+        if !q_ok {
+            crate::log_fatal!("tcpsys: pending_conns 不对 P1={} P2={} P3={} P4={}", p1, p2, p3, p4);
+            ok = false;
+        }
+    }
+
     // 收场
     let _ = socket::destroy(slot, gen);
     let _ = socket::destroy(lslot, lgen);

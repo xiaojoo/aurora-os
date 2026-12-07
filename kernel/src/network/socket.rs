@@ -939,6 +939,35 @@ pub fn tcp_send_payload(
 /// 对今天的用例够用；真实服务端需要队列。已写进未决 1。
 ///
 /// 返回 `(新槽, 新世代)`；没有已建立的连接时回 `E_AGAIN`（非阻塞）。
+/// **ADR-441**：这个监听端口上有几条待 `accept` 的连接。
+///
+/// **这是 ADR-439 未决 1 要的数**，但它**只读现有状态、不改任何行为**。
+///
+/// ## 为什么上限是 1
+///
+/// 因为**没有 backlog**（`socket.rs:938` 自己写着：同一时刻一个 `Listen`
+/// 槽只能承载一条连接）。所以这里只能回 0 或 1。
+///
+/// **回 1 而不是「假装有队列」** —— 那才是诚实的读数。
+///
+/// ## 为什么这是「加法」（ADR-440 的教训）
+///
+/// 它**不加 `Socket` 字段、不改握手语义、不改 `tcp_accept`** ——
+/// 只读现有的 `state`。ADR-440 把查询与行为改动混在一片，四条既有判据红。
+pub fn tcp_pending_conns(slot: u16, gen: u32) -> Option<usize> {
+    use crate::network::tcp_conn::State;
+    let mut g = TABLE.lock();
+    let t = g.get();
+    let s = t.slots.get(slot as usize)?;
+    if s.used.load(Ordering::Acquire) == 0 || s.gen.load(Ordering::Acquire) != gen {
+        return None;
+    }
+    if s.ty != SOCK_STREAM {
+        return None;
+    }
+    let ready = s.tcp.get().map(|st| st.state == State::Established).unwrap_or(false);
+    Some(if ready { 1 } else { 0 })
+}
 pub fn tcp_accept(listen_slot: u16, listen_gen: u32) -> Result<(u16, u32), u64> {
     use crate::network::tcp_conn::State;
     let mut g = TABLE.lock();
