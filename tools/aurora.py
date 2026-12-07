@@ -10352,6 +10352,8 @@ def do_check(elf: Path | None) -> int:
         "check-ktest-drained-predicate": lambda: check_ktest_drained_predicate(),
         # **ADR-408**：用户态探针不许用 0 号当 exit。
         "check-probe-exit": lambda: check_ktest_probe_exit(),
+        # **ADR-410**：纯函数层与内核实现口径对账。
+        "check-tcp-wiring": lambda: check_tcp_wiring(),
     }
     rc = 0
     for name, fn in gates.items():
@@ -10521,6 +10523,68 @@ def check_ktest_drained_predicate() -> list[str]:
             )
     return bad
 
+
+
+
+def check_tcp_wiring() -> list[str]:
+    """**ADR-410**：纯函数层与内核实现的口径必须对账（§6.2 / §11.2）。
+
+    ## 为什么要这一格
+
+    `host_tcp::rto::Rto::adr203()` 的注释直接写着一条承诺：
+
+    > 接入内核时用它，并由门禁对账三个数相等。
+
+    **没有这一格，两处数字今天相等是巧合。** 明天有人改一处，
+    就变成「一个惄惄生效、另一个成了死代码」。
+
+    ## 判据
+
+    1. `host-tcp/src/rto.rs` 的 `adr203()` 三个数（初值/下限/上限）必须等于
+       `tcp_conn.rs` 的 `RETX_BASE_US` / `RETX_BASE_US` / `RETX_MAX_BACKOFF_US`。
+    2. `tcp_conn.rs` 的退避必须调 `Rto::on_timeout`，不得再手写 `saturating_mul(2)`。
+    """
+    bad: list[str] = []
+    rto = ROOT / "crates" / "host-tcp" / "src" / "rto.rs"
+    conn = ROOT / "kernel" / "src" / "network" / "tcp_conn.rs"
+    if not rto.exists() or not conn.exists():
+        return [f"check-tcp-wiring: 找不到 {rto} 或 {conn}"]
+    rtext = rto.read_text(encoding="utf-8", errors="replace")
+    ctext = conn.read_text(encoding="utf-8", errors="replace")
+
+    m = re.search(r"pub const fn adr203\(\) -> Self \{ Rto::new\(([^)]*)\) \}", rtext)
+    if not m:
+        return ["check-tcp-wiring: rto.rs 里找不到 adr203() 的定义"]
+    nums = [x.strip().replace("_", "") for x in m.group(1).split(",")]
+    if len(nums) < 3:
+        return [f"check-tcp-wiring: adr203() 参数不足 3 个：{nums}"]
+    initial, minimum, maximum = nums[0], nums[1], nums[2]
+
+    def kernel_const(name: str) -> str | None:
+        mm = re.search(rf"pub const {name}: u32 = ([0-9_]+);", ctext)
+        return mm.group(1).replace("_", "") if mm else None
+
+    base = kernel_const("RETX_BASE_US")
+    top = kernel_const("RETX_MAX_BACKOFF_US")
+    if base is None or top is None:
+        return ["check-tcp-wiring: tcp_conn.rs 里找不到 RETX_BASE_US / RETX_MAX_BACKOFF_US"]
+
+    pairs = [
+        ("初值", initial, base, "adr203 初值", "RETX_BASE_US"),
+        ("下限", minimum, base, "adr203 下限", "RETX_BASE_US"),
+        ("上限", maximum, top, "adr203 上限", "RETX_MAX_BACKOFF_US"),
+    ]
+    for label, a, b, an, bn in pairs:
+        if a != b:
+            bad.append(
+                f"check-tcp-wiring: RTO {label}不对账：{an}={a} 但 {bn}={b}（ADR-410 W3）"
+            )
+
+    if "self.rto.on_timeout()" not in ctext:
+        bad.append(
+            "check-tcp-wiring: tcp_conn.rs 的退避没调 `Rto::on_timeout`（ADR-410 W3 判据 2）"
+        )
+    return bad
 
 
 def check_ktest_probe_exit() -> list[str]:

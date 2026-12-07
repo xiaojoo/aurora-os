@@ -121,6 +121,7 @@ pub const RETX_MAX_TRIES: u8 = 6;
 /// 连接的状态（**纯数据**，不含锁、不含槽号）。
 #[derive(Clone, Copy, Debug)]
 pub struct ConnState {
+
     pub state: State,
     /// 本端下一个要发的序号（SND.NXT）。
     pub snd_nxt: u32,
@@ -153,6 +154,11 @@ pub struct ConnState {
     /// 它记「对端告诉我们的哪些段已收到」，用来找洞做选择性重传。
     /// 与 `sack`（收端）配对：一个说「我收到了什么」，一个记「对端收到了什么」。
     pub scoreboard: host_tcp::sack::Scoreboard,
+    /// **ADR-410**：RFC 6298 退避的**唯一真源**。
+    ///
+    /// `host_tcp::rto::Rto` 已经是完整实现（SRTT/RTTVAR/Karn 口径），
+    /// 而本文件又手写了一份 `backoff_us.saturating_mul(2).min(MAX)` —— 那是重复实现。
+    pub rto: host_tcp::rto::Rto,
 }
 
 /// 状态机对收到的一个段的**反应**。
@@ -218,6 +224,8 @@ impl ConnState {
             cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
             sack: host_tcp::sack::SackRx::new(0),
             scoreboard: host_tcp::sack::Scoreboard::new(iss.wrapping_add(1)),
+            // **ADR-410**：与 `RETX_BASE_US`/`RETX_MAX_BACKOFF_US` 同口径（门禁 W3 对账）。
+            rto: host_tcp::rto::Rto::adr203(),
         }
     }
 
@@ -233,6 +241,8 @@ impl ConnState {
             cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
             sack: host_tcp::sack::SackRx::new(0),
             scoreboard: host_tcp::sack::Scoreboard::new(iss.wrapping_add(1)),
+            // **ADR-410**：与 `RETX_BASE_US`/`RETX_MAX_BACKOFF_US` 同口径（门禁 W3 对账）。
+            rto: host_tcp::rto::Rto::adr203(),
         }
     }
 
@@ -611,9 +621,13 @@ impl ConnState {
             return None;
         }
         self.retx.tries += 1;
-        // 指数退避，封顶
-        let next = self.retx.backoff_us.saturating_mul(2).min(RETX_MAX_BACKOFF_US);
-        self.retx.backoff_us = next;
+        // **ADR-410**：退避走 `Rto::on_timeout`（RFC 6298 §5.5），不再手写翻倍。
+        //
+        // 第一版是 `backoff_us.saturating_mul(2).min(RETX_MAX_BACKOFF_US)`：
+        // 数值与 `Rto::adr203()` 当前一致，但那是**两份实现恰好相等**。
+        // 现在 `Rto` 是唯一真源，`backoff_us` 从它镜像。
+        self.rto.on_timeout();
+        self.retx.backoff_us = self.rto.rto_us();
         Some(Reply::plain(self.retx.seq, self.rcv_nxt, self.retx.flags, self.rcv_wnd, self.retx.len))
     }
 
