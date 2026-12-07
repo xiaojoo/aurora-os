@@ -29,11 +29,13 @@ fn t_hda_a1() -> bool {
     // **A1-1**：能认到控制器
     // 按 `xhci` 形状：由调用方枚举 PCI、把 `Dev` 传给 driver。
     let mut found = None;
+    let mut ctx_dev: Option<crate::driver::DriverCtx> = None;
     if let Some(info) = crate::bus::pci::info() {
         let mut i = 0usize;
         while i < info.n {
             if let Some(d) = crate::bus::pci::dev(i) {
                 let (cls, sub) = d.class_subclass();
+                ctx_dev = Some(crate::driver::DriverCtx::for_device(crate::vmo::MOD_VMO, d));
                 if let Some(c) = hda::probe_device(d.bdf, cls, sub, d.bar0) { found = Some(c); break; }
             }
             i += 1;
@@ -54,11 +56,35 @@ fn t_hda_a1() -> bool {
     // 所以 A1-2/A1-3 报「未验证」而不是假通过。
     //
     // **这是 ADR-446 §5 的纪律**：前提不成立就报告，不装作通过。
-    let a2 = false;
-    let a3 = false;
-    crate::log_warn!("hda-a1: A1-2/A1-3 未验证 —— MMIO 尚未映射（A-1 只做认领）");
+    // **ADR-458：A-2 把 MMIO 映射起来，真读寄存器。**
+    let mut c2 = c;
+    let a2;
+    let a3;
+    match ctx_dev {
+        Some(ctx) => {
+            match hda::read_regs(&ctx, &mut c2) {
+                Ok(()) => {
+                    // A2-1：GCAP 的 OSS/ISS 至少一个为 1
+                    a2 = c2.supports_output() || c2.supports_input();
+                    // A2-3：STATESTS 的 codec 位非空
+                    a3 = c2.codecs() != 0;
+                    crate::log_info!("hda-a2: GCAP={:#x} GCTL={:#x} STATESTS={:#x} CRST={}",
+                        c2.gcap, c2.gctl, c2.statests, c2.reset_done());
+                }
+                Err(e) => {
+                    crate::log_fatal!("hda-a2: 读寄存器失败 {:?}", e);
+                    a2 = false; a3 = false;
+                }
+            }
+        }
+        None => {
+            crate::log_fatal!("hda-a2: 拿不到 DriverCtx");
+            a2 = false; a3 = false;
+        }
+    }
     // A1-1 成立就算通过（A-2 才是寄存器与 codec）
-    ok = a1;
+    // **A2 三条都要成立**（ADR-458）
+    ok = a1 && a2 && a3;
     crate::log_info!("hda-a1: A1-1={} A1-2={} A1-3={} ⇒ {}", a1, a2, a3, ok);
     ok
 }

@@ -5458,6 +5458,9 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # ADR-163 已核实该设备存在；不写死 BDF —— 驱动按 PCI class 找，
         # 与 AHCI/virtio/xHCI 同一条纪律。
         cmd += ["-device", "ich9-intel-hda"]
+        # **ADR-458**：必须挂一个 codec 后端，否则 `STATESTS=0`（实测）。
+        # `hda-duplex` 是 QEMU 的标准 codec 模型（输入+输出）。
+        cmd += ["-device", "hda-duplex"]
     if XHCI_FEATURES & set(features):
         # `qemu-xhci`：QEMU 的 xHCI 控制器（class 0x0c/0x03/0x30）。
         # 不写死 BDF —— 驱动按 PCI class 找，与 AHCI/virtio 同一条纪律。

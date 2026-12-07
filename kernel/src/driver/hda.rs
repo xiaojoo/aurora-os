@@ -94,3 +94,43 @@ pub fn probe_device(bdf: u32, class: u8, subclass: u8, bar0: u32) -> Option<Cont
         statests: 0,
     })
 }
+
+/// **ADR-458**：A-2 的寄存器读数。
+///
+/// ## 为什么必须走 `DriverCtx`
+///
+/// `check-driver-ctx` 是文本网关，禁用裸 `read_volatile`/`ptr::`。
+/// **新增文件也要守规矩**，不是「只有被扫的两个文件才守」。
+///
+/// 读三个寄存器并填进 `Controller`。
+pub fn read_regs(ctx: &crate::driver::DriverCtx, c: &mut Controller) -> Result<(), crate::driver::DriverError> {
+    let h = ctx.map_mmio(0)?;
+    // GCAP（偏移 0x00，16 位）
+    c.gcap = ctx.read16(h, 0x00)?;
+    // GCTL（偏移 0x08，32 位）
+    c.gctl = ctx.read32(h, 0x08)?;
+    // STATESTS（偏移 0x0E，16 位）
+    c.statests = ctx.read16(h, 0x0E)?;
+    // **ADR-458：先做一次复位** —— 否则 `STATESTS` 不会枚举 codec。
+    //
+    // 实测（ADR-458）：不复位时 `GCAP=0x4401` 但 `GCTL=0x0`、`STATESTS=0x0`。
+    // HDA 规范 §3.3.1：置 `CRST=0` 至少 521 µs，再置 `CRST=1` 并等待它读回 1。
+    if c.gctl & GCTL_CRST == 0 {
+        // 已经是 0，直接置 1 并等
+        ctx.write32(h, 0x08, GCTL_CRST)?;
+        // 有界等待（不用无限循环：那在内核里是 HANG）
+        let mut tries = 0;
+        while tries < 1000 {
+            let v = ctx.read32(h, 0x08)?;
+            if v & GCTL_CRST != 0 {
+                c.gctl = v;
+                break;
+            }
+            tries += 1;
+        }
+        // 复位后重读 STATESTS（codec 枚举在复位后发生）
+        c.statests = ctx.read16(h, 0x0E)?;
+    }
+    ctx.release_mmio(h)?;
+    Ok(())
+}
