@@ -32076,3 +32076,89 @@ ADR-417 §679f 记过：「加一个 if 之前，先查它依赖的值是否被�
 3. **发送路径的窗口闸仍未接**（ADR-416/418 两次尝试都失败）。
 4. **产品 ACK 路径仍未接 `win.on_ack_segment`**。
 5. 真机 0/51。
+
+## 681. ACK 接拥塞控制（ADR-419，2026-12-07）—— 补上 `on_segment` 与 `on_ack_with_sack` 之间缺的那条边
+
+### 681a ADR-418 的诊断是错的
+
+ADR-418 §3 说「`cc.snd_una` 从来没与连接的 `snd_nxt` 同步过」。**实测反驳**：
+```
+tcp-probe: can_send=true usable=8192 iss=0x3c663a16 snd_nxt=0x3c663a17 cc.snd_una=0x3c663a17 cwnd=14600
+```
+`cc.snd_una == snd_nxt == iss+1`，**构造时就是对的**。`can_send()` 返回 `true`。
+
+**ADR-418 看到的 `usable=0` 不是 bug** —— 那个 socket 已经发满了数据，额度本来就该是 0。
+
+### 681b 真正的缺口（实测）
+
+`on_ack_with_sack`（`:389`）是唯一推进 `cc.snd_una` 的地方，而它**只被 `on_ack` 调用**，
+`on_ack` **只被测试调用**。
+
+`on_segment` 的各个 ACK 分支（`:486` / `:517` / `:546` / `:555`）只比较 `seg.ack == st.snd_nxt`，
+**从不调 `on_ack_with_sack`**。
+
+**后果**：
+| 项 | 后果 |
+|---|---|
+| `cc.snd_una` | 停在 `iss+1`，永不前进 |
+| `flight` | 随发送单调增大 |
+| `can_send()` | 发满一个窗口后**永久为 false** |
+
+**那正是 ADR-418 看到的 `usable=0`** —— 不是状态没同步，是**ACK 从来没喂进去**。
+
+### 681c 交付
+
+在 `handle_data_or_fin` 里，收到**可接受**的 ACK 后调 `on_ack_with_sack`：
+```rust
+if seg.is_ack() {
+    let una = st.cc.snd_una();
+    if !host_tcp::seq_lt(st.snd_nxt, seg.ack) && !host_tcp::seq_lt(seg.ack, una) {
+        let _ = st.on_ack_with_sack(seg.ack, seg.sacked);
+    }
+}
+```
+
+**为什么带条件**：非法 ACK（超出 `snd_nxt`、早于 `snd_una`）不该进拥塞控制 —— 那会让 `cwnd` 被伪造的 ACK 打乱。
+**为什么用 `on_ack_with_sack`**：`seg.sacked` 已经解出来了（ADR-379），丢掉它等于白算。
+
+### 681d 四条判据（`ktests` **158/158**）
+
+| # | 判据 |
+|---|---|
+| A1 | 握手后 `can_send()` 为 true |
+| **A2** | **收到 ACK 后 `cc.snd_una` 前进** |
+| **A3** | **发满窗口后 `can_send()` 转 false，ACK 后恢复 true** |
+| A4 | 非法 ACK（超出 `snd_nxt`）**不推进** `cc.snd_una` |
+
+### 681e 负样本（A2/A3 精确变红）
+```
+tcp-conn: ACK 喂拥塞不对 A1=true 满=true A2=false A3=false A4=true una=0xfbebb89c->0xfbebb89c cwnd=14600
+ktests: total=158 passed=157 failed=1
+```
+**`una` 一字不动** —— 「ACK 没喂进拥塞控制」的直接证据。
+
+### 681f **一个自己造的假通过（必须记）**
+
+变异第一次跑出来时，**A2/A3 日志已经报红，但 `ktests` 仍报 158/158**。
+
+原因：我写的 `if !ack_ok { log_fatal!(...); }` **没有 `ok = false`** —— 只打日志不置结果。
+
+**这是本人造的假通过**：日志里明明写着不对，而判定值说它对。补上 `ok = false` 后才变成 157/158。
+
+**这一条要引为纪律**：新判据的 `if !x { ... }` 必须同时有**日志**与**置位**，
+只有日志的那一行在跑起来时看不出区别。
+
+### 681g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 40/40 | **40/40** |
+| `ktests` | 158/158 | **158/158** |
+| ACK → 拥塞控制边 | ❌ 不存在 | **✅ `on_segment` 调 `on_ack_with_sack`** |
+
+### 681h 未决
+
+1. **发送路径的窗口闸仍未接**（ADR-416/418 两次失败）—— 但本片修好了它的**前提**。
+2. **`win.snd_wnd` 仍恒为 8192** —— 产品 ACK 路径还没调 `win.on_ack_segment`。
+3. **新判据的 `if !x` 必须同时置位**（§681f）。
+4. 真机 0/51。

@@ -2738,6 +2738,55 @@ fn t_tcp_conn() -> bool {
         ok = false;
     }
 
+
+    // ---- ⑨ **ADR-419**：ACK 接拥塞控制（判据 A1–A4）
+    //
+    // `on_ack_with_sack`（:389）是**唯一**推进 `cc.snd_una` 的地方，
+    // 而 `on_segment` 的 ACK 分支**从来不调它** ——
+    // 于是收到的 ACK 只推进状态机，不推进拥塞控制。
+    let real_iss = crate::network::isn_source::isn_for(
+        [10, 0, 0, 1], 40000, [10, 0, 0, 2], 80, 7, 1,
+    );
+    let mut prod = tcp_conn::ConnState::connect(real_iss);
+    prod.state = tcp_conn::State::Established;
+    prod.rcv_nxt = 0x5001;
+    prod.snd_nxt = prod.iss.wrapping_add(1);
+    // **A1**：握手后能发
+    let a1 = prod.can_send();
+    // 发满一个窗口
+    let cwnd0 = prod.cwnd();
+    prod.snd_nxt = prod.snd_nxt.wrapping_add(cwnd0);
+    let full = !prod.can_send();
+    // **A2**：收到合法 ACK 后 `cc.snd_una` 前进
+    let una_before = { use host_tcp::cc::CongestionOps; prod.cc.snd_una() };
+    let ack_seg = tcp::Segment {
+        src_port: 80, dst_port: 40000,
+        seq: prod.rcv_nxt, ack: prod.snd_nxt,
+        flags: tcp::ACK, window: 8192, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut prod, &ack_seg);
+    let una_after = { use host_tcp::cc::CongestionOps; prod.cc.snd_una() };
+    let a2 = una_after != una_before;
+    // **A3**：ACK 后能再发（窗口被放开）
+    let a3 = prod.can_send();
+    // **A4**：非法 ACK（超出 snd_nxt）不推进
+    let una_before_bad = una_after;
+    let bad_ack = tcp::Segment {
+        src_port: 80, dst_port: 40000,
+        seq: prod.rcv_nxt, ack: prod.snd_nxt.wrapping_add(0x10000),
+        flags: tcp::ACK, window: 8192, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut prod, &bad_ack);
+    let una_after_bad = { use host_tcp::cc::CongestionOps; prod.cc.snd_una() };
+    let a4 = una_after_bad == una_before_bad;
+    let ack_ok = a1 && full && a2 && a3 && a4;
+    if !ack_ok {
+        crate::log_fatal!("tcp-conn: ACK 喂拥塞不对 A1={} 满={} A2={} A3={} A4={} una={:#x}->{:#x} cwnd={}",
+            a1, full, a2, a3, a4, una_before, una_after, cwnd0);
+        // **第一版漏了这一行**：只打日志不置 ok=false，
+        // 于是变异下 A2/A3 红了而 `ktests` 仍报 158/158（实测）。
+        ok = false;
+    }
+
+
     // ---- ⑥ 对端 FIN ⇒ CLOSE_WAIT，rcv_nxt 前进一格
     let before_fin = srv.rcv_nxt;
     let fin = tcp::Segment {

@@ -570,6 +570,27 @@ fn handle_data_or_fin(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
         st.state = State::Listen;
         return Reaction::Silent;
     }
+    // **ADR-419：把 ACK 喂给拥塞控制。**
+    //
+    // `on_ack_with_sack`（:389）是**唯一**推进 `cc.snd_una` 的地方，
+    // 而它只被 `on_ack` 调用，`on_ack` 只被测试调用。
+    //
+    // **后果（实测 ADR-418）**：收到的 ACK 只推进状态机，**不推进拥塞控制**，
+    // 于是 `cc.snd_una` 停在 `iss+1`、`flight` 单调增大、`can_send()` 发满一个窗口后**永久为 false**。
+    //
+    // **为什么带条件**：非法 ACK（超出 `snd_nxt`、早于 `snd_una`）不该进拥塞控制 ——
+    // 那会让 `cwnd` 被伪造的 ACK 打乱。
+    //
+    // **为什么用 `on_ack_with_sack` 而不是 `on_ack`**：`seg.sacked` 已经解出来了（ADR-379），
+    // 丢掉它等于白算。
+    if seg.is_ack() {
+        use host_tcp::cc::CongestionOps;
+        let una = st.cc.snd_una();
+        // 合法区间：`una <= ack <= snd_nxt`
+        if !host_tcp::seq_lt(st.snd_nxt, seg.ack) && !host_tcp::seq_lt(seg.ack, una) {
+            let _ = st.on_ack_with_sack(seg.ack, seg.sacked);
+        }
+    }
     // FIN 先处理：它会消耗一个序号
     if seg.is_fin() {
         // FIN 的序号 = seg.seq + payload 长度
