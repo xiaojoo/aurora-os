@@ -184,9 +184,15 @@ pub extern "C" fn _start(arg: u64) -> ! {
 
     // ---- 收尾：写 done，然后 exit(0)
     SLOTS.done.store(1, Ordering::Relaxed);
-    // 1 号是 SYS_PING（保活），0 号是 exit。这里用 0 号退出。
-    // SAFETY: 0 号不返回。
-    unsafe { sys1(0, 0) };
+    // **ADR-407 纠正：写完 `done` 后自旋，不调 exit。**
+    //
+    // 第一版写的是 `sys1(0, 0)`（0 号不是 exit），于是探针从来没真退出，
+    // 靠 `wait_for_task` 超时被当成「跑完了」—— 那是假通过。
+    //
+    // 但改成真的 `exit(3)` 也不行：任务一退出，它的用户页就被 reap，
+    // 内核读不到 `.slots`（实测 `槽 doneA 读不到`）。
+    //
+    // **所以正确的形状是：写完 done 就自旋，由用例在读完槽之后 `terminate_task`。**
     loop {
         core::hint::spin_loop();
     }

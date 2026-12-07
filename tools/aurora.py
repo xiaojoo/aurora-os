@@ -307,7 +307,11 @@ SSEPROBE_FIXTURE_B = ROOT / "kernel" / "fixtures" / "sseprobeb.elf"
 MLPROBE_PKG = "aurora-user-mlprobe"
 MLPROBE_ELF = ROOT / "target" / TARGET / "debug" / "mlprobe"
 MLPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "mlprobe.elf"
-MLPROBE_RUSTFLAGS = "-C link-arg=-Tuser/mlprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=2 -C debuginfo=0 -C target-feature=+sse2"
+MLPROBE_BASE_A = "0x1000e0000"
+MLPROBE_BASE_B = "0x1000f0000"
+MLPROBE_RUSTFLAGS = f"-C link-arg=-Tuser/mlprobe/link.ld -C link-arg=--defsym=MLPROBE_BASE={MLPROBE_BASE_A} -C relocation-model=static -C panic=abort -C opt-level=2 -C debuginfo=0 -C target-feature=+sse2"
+MLPROBE_RUSTFLAGS_B = f"-C link-arg=-Tuser/mlprobe/link.ld -C link-arg=--defsym=MLPROBE_BASE={MLPROBE_BASE_B} -C relocation-model=static -C panic=abort -C opt-level=2 -C debuginfo=0 -C target-feature=+sse2"
+MLPROBE_FIXTURE_B = ROOT / "kernel" / "fixtures" / "mlprobeb.elf"
 # S5c：第三个用户产物（串口 shell）。与 probe 同一条构建纪律，只换链接脚本与包名。
 SHELL_PKG = "aurora-user-shell"
 SHELL_ELF = ROOT / "target" / TARGET / "debug" / "shell"
@@ -618,6 +622,20 @@ def do_build_mlprobe() -> Path:
     import hashlib
     print(f"MLP 探针: {MLPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
           f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'(夹具已更新)' if changed else '(与夹具一致)'}")
+    # ---- 第二份（基址不同）
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", MLPROBE_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": MLPROBE_RUSTFLAGS_B},
+    )
+    if r.returncode != 0:
+        sys.exit("MLP 探针 B 构建失败：" + (r.stdout + r.stderr)[-2000:])
+    data_b = MLPROBE_ELF.read_bytes()
+    changed_b = not MLPROBE_FIXTURE_B.exists() or MLPROBE_FIXTURE_B.read_bytes() != data_b
+    if changed_b:
+        MLPROBE_FIXTURE_B.write_bytes(data_b)
+    print(f"MLP 探针B: {MLPROBE_FIXTURE_B.relative_to(ROOT)}  {len(data_b)} 字节  "
+          f"sha256={hashlib.sha256(data_b).hexdigest()[:12]} {'(夹具已更新)' if changed_b else '(与夹具一致)'}")
     return MLPROBE_FIXTURE
 
 

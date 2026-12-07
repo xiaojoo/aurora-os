@@ -26,6 +26,9 @@ pub(crate) static SSEPROBE_ELF_B: &[u8] = include_bytes!("../../fixtures/sseprob
 /// **ADR-406**：WP-6 L0 量化 MLP 推理探针。
 #[cfg(feature = "handles")]
 pub(crate) static MLPROBE_ELF: &[u8] = include_bytes!("../../fixtures/mlprobe.elf");
+/// **ADR-407**：第二份（基址不同）。两个实例要同时在世。
+#[cfg(feature = "handles")]
+pub(crate) static MLPROBE_ELF_B: &[u8] = include_bytes!("../../fixtures/mlprobeb.elf");
 /// 第三个用户产物（S5c）：串口 shell。与前两个同一条构建纪律，**不进签名链**。
 /// 只在 `handles` 档嵌入：控制台句柄要经 `grant_console` 授予，默认档没有这条路。
 #[cfg(feature = "handles")]

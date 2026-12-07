@@ -31,8 +31,10 @@ pub const OFF_OUT2: u64 = 24;
 pub const OFF_DET: u64 = 40;
 /// 两个输入的输出是否**不同**（1 = 不同，证明不是常量函数）。
 pub const OFF_DISTINCT: u64 = 48;
+/// **ADR-407**：轮数（实际跑了几轮）。
+pub const OFF_ROUNDS: u64 = 56;
 /// 跑完标记。
-pub const OFF_DONE: u64 = 56;
+pub const OFF_DONE: u64 = 64;
 
 const IN: usize = 16;
 const HID: usize = 8;
@@ -45,6 +47,7 @@ struct Slots {
     out2: [AtomicU64; 2],
     det: AtomicU64,
     distinct: AtomicU64,
+    rounds: AtomicU64,
     done: AtomicU64,
 }
 
@@ -57,6 +60,7 @@ static SLOTS: Slots = Slots {
     out2: [AtomicU64::new(0), AtomicU64::new(0)],
     det: AtomicU64::new(0),
     distinct: AtomicU64::new(0),
+    rounds: AtomicU64::new(0),
     done: AtomicU64::new(0),
 };
 
@@ -117,7 +121,7 @@ unsafe fn sys1(nr: u64, a1: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn _start(_arg: u64) -> ! {
+pub extern "C" fn _start(arg: u64) -> ! {
     let mut w1 = [0i8; IN * HID];
     let mut b1 = [0i8; HID];
     let mut w2 = [0i8; HID * OUT];
@@ -127,36 +131,39 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     gen_i8(&mut w2, 777);
     gen_i8(&mut b2, 555);
 
-    let mut x1 = [0i8; IN];
-    let mut x2 = [0i8; IN];
-    gen_i8(&mut x1, 42);
-    gen_i8(&mut x2, 4242);
+    // **ADR-407**：`arg` 选输入（1 = x1，其它 = x2）。
+    // 两份容器各自跑一份，并发执行 —— 结果必须与 L0 单线程相同。
+    let mut x = [0i8; IN];
+    if arg == 1 { gen_i8(&mut x, 42); } else { gen_i8(&mut x, 4242); }
 
-    // ---- M1/M2：两个输入各跑一次
-    let o1 = forward(&x1, &w1, &b1, &w2, &b2);
-    let o2 = forward(&x2, &w1, &b1, &w2, &b2);
-    let (a1, a2) = pack(&o1);
-    let (c1, c2) = pack(&o2);
-    SLOTS.out1[0].store(a1, Ordering::Relaxed);
-    SLOTS.out1[1].store(a2, Ordering::Relaxed);
-    SLOTS.out2[0].store(c1, Ordering::Relaxed);
-    SLOTS.out2[1].store(c2, Ordering::Relaxed);
-
-    // ---- M3：输入 1 连跑 3 次必须完全一致
-    let mut det = true;
+    // ---- 跑 3 轮，每一轮都必须与第一轮相同（判据 N4）
+    let mut first: Option<[i32; OUT]> = None;
+    let mut stable = true;
+    let mut rounds = 0u64;
     for _ in 0..3 {
-        let again = forward(&x1, &w1, &b1, &w2, &b2);
-        if again != o1 { det = false; }
+        let o = forward(&x, &w1, &b1, &w2, &b2);
+        match first {
+            None => first = Some(o),
+            Some(f) => { if o != f { stable = false; } }
+        }
+        rounds += 1;
     }
-    SLOTS.det.store(if det { 1 } else { 0 }, Ordering::Relaxed);
-
-    // ---- M4：两个输入必须给出不同输出（防常量函数）
-    let distinct = o1 != o2;
-    SLOTS.distinct.store(if distinct { 1 } else { 0 }, Ordering::Relaxed);
-
+    let out = first.unwrap_or([0i32; OUT]);
+    let (lo, hi) = pack(&out);
+    // 两个实例写同一组槽位（它们是两份容器，各有自己的 `.slots`）
+    SLOTS.out1[0].store(lo, Ordering::Relaxed);
+    SLOTS.out1[1].store(hi, Ordering::Relaxed);
+    SLOTS.det.store(if stable { 1 } else { 0 }, Ordering::Relaxed);
+    SLOTS.distinct.store(arg, Ordering::Relaxed);
+    SLOTS.rounds.store(rounds, Ordering::Relaxed);
     SLOTS.done.store(1, Ordering::Relaxed);
-    // SAFETY: 0 号（exit）不返回。
-    unsafe { sys1(0, 0) };
+    // **`SYS_EXIT` 是 3 号**（`kernel/src/sched/user.rs:444`），不是 0。
+    //
+    // 实测（run-22196）：用 0 号时 `done` 槽写成了 1（探针跑完），
+    // 但任务状态仍是 `Runnable` —— 0 号落进 `nosys()` 兜底，
+    // 探针进了 `loop { spin_loop() }` 永远不退。
+    // SAFETY: 3 号（exit）不返回。
+    unsafe { sys1(3, 0) };
     loop {
         core::hint::spin_loop();
     }

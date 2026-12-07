@@ -19,20 +19,21 @@ PHDRS {
 }
 
 SECTIONS {
-  . = 0x1000e0000;
+  /* **ADR-407**：基址由编译器参数决定 —— 同一份源要能链出两份基址不同的容器。 */
+  . = DEFINED(MLPROBE_BASE) ? MLPROBE_BASE : 0x1000e0000;
 
   .text ALIGN(4K) : {
     *(.text.unlikely .text.unlikely.*)
     *(.text .text.*)
   } :text
 
-  . = 0x1000e1000;
+  . = DEFINED(MLPROBE_BASE) ? MLPROBE_BASE + 0x1000 : 0x1000e1000;
   .rodata ALIGN(4K) : {
     *(.rodata .rodata.*)
     *(.rdata)
   } :rodata
 
-  . = 0x1000e2000;
+  . = DEFINED(MLPROBE_BASE) ? MLPROBE_BASE + 0x2000 : 0x1000e2000;
   .slots ALIGN(4K) : {
     KEEP(*(.slots .slots.*))
   } :data

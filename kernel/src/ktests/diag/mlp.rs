@@ -1,33 +1,33 @@
-//! **ADR-406**：WP-6 L0 —— 量化 MLP 前向推理的数值一致性判据。
+//! **ADR-406/407**：WP-6 L0 + L1 —— 量化 MLP 推理的数值一致性与并发稳定性。
 //!
-//! ## 判据
+//! ## L0（ADR-406）：单线程数值一致性
 //!
 //! | # | 判据 |
 //! |---|---|
-//! | M1 | 前向推理得到**确定的** 4 维输出（逐元素等于宿主参考值）|
-//! | M2 | 与**宿主侧 Python 独立重算**逐元素相等 |
-//! | M3 | 同一输入连跑 3 次结果相同 |
-//! | M4 | 换一个输入输出**必须变**（不是常量函数）|
+//! | M1 | 输入 1 的输出逐元素等于宿主参考值 |
+//! | M2 | 输入 2 的输出逐元素等于宿主参考值（**第二台仪器**）|
 //!
-//! **M2 是核心**：它是 §9.3 那句「与参考实现一致」的落地。
-//! 宿主侧用 Python 独立重算（**不是**调用同一份 Rust 代码），那是真正的第二台仪器。
+//! ## L1（ADR-407）：并发推理与单线程结果相同
+//!
+//! | # | 判据 |
+//! |---|---|
+//! | N1 | 两实例都跑完（`done=1`）|
+//! | N2 | 实例 A（arg=1）输出 == `REF_OUT1` |
+//! | N3 | 实例 B（arg=2）输出 == `REF_OUT2` |
+//! | **N4** | **两实例各跑 3 轮，每轮都等于同一参考值** |
+//!
+//! **N4 是 L1 的承重判据**：单轮正确可能是巧合（没被切换），3 轮都正确才说明「反复切换下不污染」。
 
 use crate::ktest;
-use crate::ktests::common::MLPROBE_ELF;
+use crate::ktests::common::{MLPROBE_ELF, MLPROBE_ELF_B};
 
 /// 槽偏移（与 `user/mlprobe/src/main.rs` 的 `OFF_*` 一一对应）。
-const OFF_OUT1: u64 = 8;
-const OFF_OUT2: u64 = 24;
+const OFF_OUT: u64 = 8;
 const OFF_DET: u64 = 40;
-const OFF_DISTINCT: u64 = 48;
-const OFF_DONE: u64 = 56;
+const OFF_ROUNDS: u64 = 56;
+const OFF_DONE: u64 = 64;
 
-/// **宿主侧参考值**（`tools/` 之外用 Python 独立重算得到的）。
-///
-/// 算法：LCG `s = s*1103515245 + 12345 & 0x7FFFFFFF`，取 `(s>>16)&0xFF` 当 i8；
-/// 前向：`i32` 累加 + `>>6` 再量化 + ReLU（隐藏层）。
-///
-/// **这些数不是从 Rust 侧抄的** —— 它们由 Python 脚本独立算出，两边只共享算法定义。
+/// **宿主侧参考值**（Python 独立重算）。
 const REF_OUT1: [i32; 4] = [-239, -154, 139, 15];
 const REF_OUT2: [i32; 4] = [-386, -265, 175, -300];
 
@@ -40,62 +40,106 @@ fn unpack(lo: u64, hi: u64) -> [i32; 4] {
     ]
 }
 
-fn t_l0_mlp() -> bool {
-    let loaded = match crate::sched::user::load(MLPROBE_ELF) {
+/// 跑一个实例，返回 `(data_va, task)`。
+fn spawn_one(elf: &[u8], arg: u64) -> Option<(u64, usize)> {
+    let loaded = match crate::sched::user::load(elf) {
         Ok(l) => l,
         Err(e) => {
             crate::log_fatal!("mlprobe: 装载失败 —— {}", crate::sched::user::describe_load(e));
-            return false;
+            return None;
         }
     };
     let base = loaded.data_va;
-    let t = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned) {
+    let t = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, arg, loaded.owned) {
         Ok(t) => t,
         Err(e) => {
             crate::log_fatal!("mlprobe: spawn_user 失败 {:?}", e);
-            return false;
+            return None;
         }
     };
-    let _ = crate::apic::with_interrupts(|| {
-        crate::sched::wait_for_task(t, crate::clock::window_cycles(64))
-    });
-    // 收尾必须在读槽之后（与 sdkdemo 同一条）。
-    let slot = |off: u64| crate::user::read_at(base + off);
-    let (Some(o1a), Some(o1b), Some(o2a), Some(o2b), Some(det), Some(distinct), Some(done)) = (
-        slot(OFF_OUT1),
-        slot(OFF_OUT1 + 8),
-        slot(OFF_OUT2),
-        slot(OFF_OUT2 + 8),
-        slot(OFF_DET),
-        slot(OFF_DISTINCT),
-        slot(OFF_DONE),
-    ) else {
-        crate::log_fatal!("mlprobe: 槽读不到（base={:#x}）", base);
-        let _ = crate::sched::terminate_task(t);
-        let _ = crate::ktests::common::drain_reap_for(t);
+    Some((base, t))
+}
+
+fn t_l0_l1_mlp() -> bool {
+    // ---- L1：两份容器**同时在世**，各带不同 arg
+    crate::log_info!("mlp: 准备 spawn A");
+    let Some((base_a, ta)) = spawn_one(MLPROBE_ELF, 1) else { return false };
+    crate::log_info!("mlp: A spawned base={:#x} t={}", base_a, ta);
+    let Some((base_b, tb)) = spawn_one(MLPROBE_ELF_B, 2) else {
+        let _ = crate::sched::terminate_task(ta);
+        let _ = crate::ktests::common::drain_reap_for(ta);
         return false;
     };
-    let _ = crate::sched::terminate_task(t);
-    let _ = crate::ktests::common::drain_reap_for(t);
+    crate::log_info!("mlp: B spawned base={:#x} t={}", base_b, tb);
+    // **只等 B**（它后 spawn），再轮询 A 的 done 槽。
+    //
+    // 第一版两个都 `wait_for_task`，实测 HANG（run-22193）：
+    // 两个都已 spawn，卡在第一个 wait 上。
+    // 等 B 就足够了 —— A 先 spawn，B 跑完时 A 必定已跑完或近跑完；
+    // 再用 done 槽确认 A 也完成了（判据 N1 就是这个）。
+    let _ = crate::apic::with_interrupts(|| {
+        crate::sched::wait_for_task(tb, crate::clock::window_cycles(256))
+    });
+    crate::log_info!("mlp: B 等完了");
+    // 再给 A 一个小窗口（它可能还在收尾）
+    let _ = crate::apic::with_interrupts(|| {
+        crate::sched::wait_for_task(ta, crate::clock::window_cycles(64))
+    });
 
-    let got1 = unpack(o1a, o1b);
-    let got2 = unpack(o2a, o2b);
+    crate::log_info!("mlp: 两个都等完了");
+    let slot = |base: u64, off: u64| crate::user::read_at(base + off);
+    let (Some(a_lo), Some(a_hi), Some(a_det), Some(a_r), Some(a_done)) = (
+        slot(base_a, OFF_OUT),
+        slot(base_a, OFF_OUT + 8),
+        slot(base_a, OFF_DET),
+        slot(base_a, OFF_ROUNDS),
+        slot(base_a, OFF_DONE),
+    ) else {
+        crate::log_fatal!("mlprobe: A 槽读不到（base={:#x}）", base_a);
+        let _ = crate::sched::terminate_task(ta);
+        let _ = crate::sched::terminate_task(tb);
+        let _ = crate::ktests::common::drain_reap_for(ta);
+        let _ = crate::ktests::common::drain_reap_for(tb);
+        return false;
+    };
+    let (Some(b_lo), Some(b_hi), Some(b_det), Some(b_r), Some(b_done)) = (
+        slot(base_b, OFF_OUT),
+        slot(base_b, OFF_OUT + 8),
+        slot(base_b, OFF_DET),
+        slot(base_b, OFF_ROUNDS),
+        slot(base_b, OFF_DONE),
+    ) else {
+        crate::log_fatal!("mlprobe: B 槽读不到（base={:#x}）", base_b);
+        let _ = crate::sched::terminate_task(ta);
+        let _ = crate::sched::terminate_task(tb);
+        let _ = crate::ktests::common::drain_reap_for(ta);
+        let _ = crate::ktests::common::drain_reap_for(tb);
+        return false;
+    };
+    // 收尾在读槽之后
+    let _ = crate::sched::terminate_task(ta);
+    let _ = crate::sched::terminate_task(tb);
+    let _ = crate::ktests::common::drain_reap_for(ta);
+    let _ = crate::ktests::common::drain_reap_for(tb);
 
-    // M1 + M2：两个输入都必须等于宿主参考值
-    let m1 = got1 == REF_OUT1;
-    let m2 = got2 == REF_OUT2;
-    // M3：确定性
-    let m3 = det == 1;
-    // M4：不是常量函数
-    let m4 = distinct == 1 && got1 != got2;
-    let ok = done == 1 && m1 && m2 && m3 && m4;
+    let got_a = unpack(a_lo, a_hi);
+    let got_b = unpack(b_lo, b_hi);
+
+    // N1：两实例都跑完
+    let n1 = a_done == 1 && b_done == 1;
+    // N2/N3：各自等于宿主参考值
+    let n2 = got_a == REF_OUT1;
+    let n3 = got_b == REF_OUT2;
+    // N4：两实例各跑 3 轮，每轮相同
+    let n4 = a_det == 1 && b_det == 1 && a_r == 3 && b_r == 3;
+    let ok = n1 && n2 && n3 && n4;
     crate::log_info!(
-        "mlp-l0: M1 输入1={:?} 期望{:?} ⇒ {} | M2 输入2={:?} 期望{:?} ⇒ {} | M3 确定性={} | M4 非常量={} ⇒ {}",
-        got1, REF_OUT1, m1, got2, REF_OUT2, m2, m3, m4, ok
+        "mlp-l0l1: N1 都跑完={} | N2 A={:?} 期望{:?} ⇒ {} | N3 B={:?} 期望{:?} ⇒ {} | N4 各{} 轮稳定 A={} B={} ⇒ {}",
+        n1, got_a, REF_OUT1, n2, got_b, REF_OUT2, n3, a_r, a_det, b_det, ok
     );
     if !ok {
-        crate::log_fatal!("mlp-l0: 判据不成立（M1..M4 之一失败）");
+        crate::log_fatal!("mlp-l0l1: 判据不成立（N1..N4 之一失败）");
     }
     ok
 }
-ktest!(KT_L0_MLP, t_l0_mlp);
+ktest!(KT_L0_L1_MLP, t_l0_l1_mlp);
