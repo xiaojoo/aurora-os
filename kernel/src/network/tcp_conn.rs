@@ -154,6 +154,11 @@ pub struct ConnState {
     /// 它记「对端告诉我们的哪些段已收到」，用来找洞做选择性重传。
     /// 与 `sack`（收端）配对：一个说「我收到了什么」，一个记「对端收到了什么」。
     pub scoreboard: host_tcp::sack::Scoreboard,
+    /// **ADR-413**：乱序重组的**区间簿记**。
+    ///
+    /// `Reasm` **不存载荷字节**（它自己的文档写着），它只回答
+    /// 「现在 `rcv_nxt` 能推进到哪」。本字段让乱序段从「丢弃」变成「记账」。
+    pub reasm: host_tcp::reasm::Reasm<8>,
     /// **ADR-410**：RFC 6298 退避的**唯一真源**。
     ///
     /// `host_tcp::rto::Rto` 已经是完整实现（SRTT/RTTVAR/Karn 口径），
@@ -226,6 +231,9 @@ impl ConnState {
             scoreboard: host_tcp::sack::Scoreboard::new(iss.wrapping_add(1)),
             // **ADR-410**：与 `RETX_BASE_US`/`RETX_MAX_BACKOFF_US` 同口径（门禁 W3 对账）。
             rto: host_tcp::rto::Rto::adr203(),
+            // **ADR-413**：8 个乱序区间，窗口外上限 64 KiB。
+            // 容量取值与 `MAX_LAZY_PAGES` 无关 —— 这是 TCP 接收侧的有界缓存（§6.1）。
+            reasm: host_tcp::reasm::Reasm::new(64 * 1024),
         }
     }
 
@@ -243,6 +251,9 @@ impl ConnState {
             scoreboard: host_tcp::sack::Scoreboard::new(iss.wrapping_add(1)),
             // **ADR-410**：与 `RETX_BASE_US`/`RETX_MAX_BACKOFF_US` 同口径（门禁 W3 对账）。
             rto: host_tcp::rto::Rto::adr203(),
+            // **ADR-413**：8 个乱序区间，窗口外上限 64 KiB。
+            // 容量取值与 `MAX_LAZY_PAGES` 无关 —— 这是 TCP 接收侧的有界缓存（§6.1）。
+            reasm: host_tcp::reasm::Reasm::new(64 * 1024),
         }
     }
 
@@ -521,12 +532,36 @@ fn handle_data_or_fin(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
             );
             r.sack_blocks = out.blocks;
             r.sack_n = out.nblocks;
+            // **ADR-413**：乱序段进 `reasm` 账本。
+            //
+            // 第一版只记 SACK、不记 reasm —— 于是「记账」与「丢弃」
+            // 在外部观察上**完全一样**（两者都不推进 `rcv_nxt`）。
+            // 现在记下区间，等补洞段到达时才能推进。
+            match st.reasm.insert(st.rcv_nxt, seg.seq, seg.payload.len() as u32) {
+                // 补洞了：**推进 `rcv_nxt`**（判据 R2）
+                host_tcp::reasm::Insert::Advanced(n) => st.rcv_nxt = n,
+                // 其它三种不推进 —— 丢弃/重复/缓存都不能让序号前进
+                _ => {}
+            }
             return Reaction::Reply(r);
         }
-        st.rcv_nxt = st.rcv_nxt.wrapping_add(seg.payload.len() as u32);
         // **ADR-377**：顺序段补齐了空洞 ⇒ 让 SACK 把已被覆盖的块移除，
         // 否则会永远报旧块（对端会以为那里还有洞）。
         let _ = st.sack.on_segment(seg.seq, seg.payload.len() as u32, host_tcp::sack::MAX_BLOCKS);
+        // **ADR-413：顺序段到达后，要看「洞是否被填上了」**。
+        //
+        // **第一版写错了**：只把顺序段自己推进了 `rcv_nxt`，
+        // 没去问 `reasm` 「现在能推到哪」。实测（run 日志）：
+        // 先收 base+10 的乱序段（记账），再收 base 的补洞段 ⇒ `rcv_nxt` 只到 base+10，
+        // 而正确值是 base+20（补洞段 10 + 已记账的 10）。
+        //
+        // 正确顺序：先把这个顺序段交给 `reasm`（它会走 `Advanced（base+10）`），
+        // 然后**用它返回的值直接设 `rcv_nxt`** —— 那个值已经吃掉了相邻区间。
+        match st.reasm.insert(st.rcv_nxt, seg.seq, seg.payload.len() as u32) {
+            host_tcp::reasm::Insert::Advanced(n) => st.rcv_nxt = n,
+            // 理论上不会走到这里（顺序段必然 Advanced），但不能假设
+            _ => st.rcv_nxt = st.rcv_nxt.wrapping_add(seg.payload.len() as u32),
+        }
         return Reaction::Reply(Reply::plain(st.snd_nxt, st.rcv_nxt, tcp::ACK, st.rcv_wnd, 0));
     }
     // 纯 ACK：不改变状态

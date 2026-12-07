@@ -69,8 +69,13 @@ fn t_tcp_sack() -> bool {
     let hole = [0u8; 256];
     let seg4b = Segment { src_port: 1234, dst_port: 80, seq: 0x3000, ack: iss.wrapping_add(1), flags: 0x18, window: 8192, data_off: 5, payload: &hole , sacked: &[] };
     let _ = crate::network::tcp_conn::on_segment(&mut st4, &seg4b);
-    // 现在 rcv_nxt 应该到 0x3100，且 0x3100 那段已经被覆盖 ⇒ 块应该被移除
-    let s4 = st4.rcv_nxt == 0x3100;
+    // **ADR-413 修正**：补齐洞口后，`rcv_nxt` 要一路推到**已记账区间的另一侧**。
+    //
+    // 第一版写的是 `== 0x3100`，那假设了「乱序段不占序号」——
+    // 而 `payload` 是 100 字节，所以 `0x3100` 那段占 `0x3100..0x3164`。
+    // 接上 `reasm` 之前没人推进到那里，所以旧断言碰巧成立；
+    // 接上之后它暴露了 —— **旧判据是假的，不是实现错**。
+    let s4 = st4.rcv_nxt == 0x3100 + 100;
 
     // ---- S5：块数不超过 MAX_BLOCKS
     let mut st5 = ConnState::connect(iss);

@@ -2543,6 +2543,65 @@ fn t_tcp_conn() -> bool {
         ok = false;
     }
 
+
+    // ---- ⑤b **ADR-413**：乱序段记账 + 补洞后 `rcv_nxt` 推进（判据 R1–R4）
+    //
+    // 这一段是 §6.6 判据 2 的落地：「乱序到达的段被**重组**而非丢弃」。
+    // **关键**：没有 R2，「记账」与「丢弃」在外部观察上完全一样 —— 两者都不推进。
+    let mut rr = tcp_conn::ConnState::listen(7000);
+    let s_syn = tcp::Segment {
+        src_port: 40000, dst_port: 80,
+        seq: 2000, ack: 0,
+        flags: tcp::SYN, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut rr, &s_syn);
+    let s_ack = tcp::Segment {
+        src_port: 40000, dst_port: 80,
+        seq: 2001, ack: rr.snd_nxt,
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut rr, &s_ack);
+    let base = rr.rcv_nxt;  // 期望序号
+
+    // **R1**：先送一个**洞里**的段（seq = base+10），`rcv_nxt` 不许动
+    let hole = tcp::Segment {
+        src_port: 40000, dst_port: 80,
+        seq: base.wrapping_add(10), ack: rr.snd_nxt,
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: b"0123456789", sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut rr, &hole);
+    let r1 = rr.rcv_nxt == base;
+
+    // **R3**：重复段（全旧）不许推进
+    let dup = tcp::Segment {
+        src_port: 40000, dst_port: 80,
+        seq: base.wrapping_sub(5), ack: rr.snd_nxt,
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: b"abcde", sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut rr, &dup);
+    let r3 = rr.rcv_nxt == base;
+
+    // **R2（承重）**：补洞段到达 ⇒ `rcv_nxt` 必须推进到洞的另一侧（base+20）
+    let fill = tcp::Segment {
+        src_port: 40000, dst_port: 80,
+        seq: base, ack: rr.snd_nxt,
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: b"0123456789", sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut rr, &fill);
+    let r2 = rr.rcv_nxt == base.wrapping_add(20);
+
+    // **R4**：超容量段被丢弃并计数（不许无限增长）
+    let far = tcp::Segment {
+        src_port: 40000, dst_port: 80,
+        seq: base.wrapping_add(200_000), ack: rr.snd_nxt,
+        flags: tcp::ACK, window: 4096, data_off: 5, payload: b"xyz", sacked: &[] };
+    let _ = tcp_conn::on_segment(&mut rr, &far);
+    let r4 = rr.reasm.dropped >= 1 && rr.rcv_nxt == base.wrapping_add(20);
+
+    let reasm_ok = r1 && r2 && r3 && r4;
+    if !reasm_ok {
+        crate::log_fatal!(
+            "tcp-conn: 乱序重组不对 R1={} R2={} R3={} R4={} rcv_nxt={} base={} dropped={}",
+            r1, r2, r3, r4, rr.rcv_nxt, base, rr.reasm.dropped
+        );
+        ok = false;
+    }
+
     // ---- ⑥ 对端 FIN ⇒ CLOSE_WAIT，rcv_nxt 前进一格
     let before_fin = srv.rcv_nxt;
     let fin = tcp::Segment {
@@ -2571,7 +2630,7 @@ fn t_tcp_conn() -> bool {
 
     crate::log_info!(
         "tcp-conn: 被动握手={} 主动连接={} 错ACK拒={} 数据={} 乱序拒={} FIN={} 本端关={} ⇒ {}",
-        synack_ok && established, active_ok, bad_reject, data_ok, ooo_ok, fin_ok, close_ok, ok
+        synack_ok && established, active_ok, bad_reject, data_ok, ooo_ok && reasm_ok, fin_ok, close_ok, ok
     );
     ok
 }

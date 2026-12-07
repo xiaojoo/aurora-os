@@ -23,6 +23,10 @@ pub enum Insert {
     Dropped,
 }
 
+/// **ADR-413**：加 `Clone`/`Copy`/`Debug` —— 它被嵌进 `ConnState`，
+/// 而那个结构是 `Copy` 且被整体拷贝传递的（监听表里的每格都是值语义）。
+/// 它只有 `[Range; SEGS]` + 两个标量，`Copy` 不会隐含分配。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reasm<const SEGS: usize> {
     r: [Range; SEGS],
     n: usize,
