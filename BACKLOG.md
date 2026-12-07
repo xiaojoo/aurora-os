@@ -33961,3 +33961,72 @@ pub fn aspace_map_huge_2m(space, frames, va, flags, owner) -> Result<AspaceMappi
 2. **VMO 大页优先** —— 应改为独立入口，不改 `map_shared`。
 3. **`vmo_create` 给 2 MiB 对齐帧** —— 未做。
 4. 真机 0/51。
+
+## 705. `aspace_map_huge_2m` 独立入口 —— **未采纳，已回退**（ADR-444，2026-12-08）
+
+### 705a 本片做了什么（全部已回退）
+
+按 ADR-443 §7 的建议，加**独立入口** `aspace_map_huge_2m`，**完全不碰 `map_shared`**。
+
+**这个做法本身是对的** —— 实测证明它**没有破坏任何既有判据**（159 条全绿）。
+
+### 705b **失败读数**
+
+```
+aspace-huge-diag: pa=0x600000 result=Err(InvalidAddress)
+mm-aspace-huge: W1=false W2=true W3=true W4=false ⇒ false
+ktests: total=160 passed=159 failed=1
+```
+
+**关键**：`159 passed` —— **没有一条既有判据变红**。ADR-443 那次是 `t_object_wait` 红。
+**独立入口的做法确实做到了零破坏面。**
+
+### 705c 根因：`MAX_AS_MAP_PAGES = 16`
+
+```rust
+pub const MAX_AS_MAP_PAGES: usize = 16;   // mm.rs:2466
+```
+
+**一个 2 MiB 大页 = 512 个 4 KiB 帧**，而 `MAX_AS_MAP_PAGES` 是 **16**。
+于是 `frames.len() > MAX_AS_MAP_PAGES` **直接拒绝**。
+
+**这不是 bug，是结构性限制**：`AspaceMapping.frames` 是 `[u64; 16]`，装不下 512 帧。
+
+### 705d 两次尝试的对照
+
+| 片 | 做法 | 既有判据 | 新判据 |
+|---|---|---|---|
+| ADR-443 | 改 `map_shared` | **`t_object_wait` 红** | — |
+| **ADR-444** | **独立入口** | **159/159 全绿** | W1/W4 红 |
+
+**独立入口的做法被证实是对的**（零破坏面），**但撞上了容量限制**。
+
+### 705e 为什么记「未完成」
+
+**代码零改动** —— 已 `git checkout` 回退，基线 **159/159 已实测恢复**。
+
+**W1（大页真的建立）没达成** —— 那是本片的核心目标，不能报成完成。
+
+### 705f 下次该怎么做
+
+| 方案 | 代价 |
+|---|---|
+| 扩 `MAX_AS_MAP_PAGES` 到 512+ | 每个 `AspaceMapping` 从 128 字节涨到 4 KiB+；栈上不可接受 |
+| `AspaceMapping` 改为不持帧表 | 要改 `Drop` 逻辑，影响面大 |
+| **大页走独立的映射类型**（不共用 `AspaceMapping`）| 新增一个类型，但零破坏面 |
+
+**第三条最符合本会话已经验证的模式**：加独立的东西，不改共用的。
+
+### 705g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `ktests`（handles）| 159/159 | **159/159**（回退后实测确认）|
+| 代码改动 | — | **零** |
+
+### 705h 未决
+
+1. **`MAX_AS_MAP_PAGES = 16` 卡住大页** —— 真根因，不是 bug。
+2. **`aspace_map_huge_2m` 的做法是对的**（零破坏面），但需先解决帧表容量。
+3. **VMO 大页优先** —— 仍需它先给 2 MiB 对齐的帧。
+4. 真机 0/51。
