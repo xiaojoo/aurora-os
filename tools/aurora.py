@@ -10439,6 +10439,67 @@ def check_fs_open_atomic() -> list[str]:
         )
     return bad
 
+# **ADR-560**：CJK 字形覆盖下限。文档 §7.6 要求常用 3500 汉字。
+GLYPH_CJK_MIN = 3500
+
+def check_glyph_coverage() -> list[str]:
+    """**ADR-560**：宽字形表覆盖率门禁（AUI §7.6）。
+
+    文档 600 行：「字符集：先覆盖 ASCII + **常用 3500 汉字** + 本项目符号」。
+
+    它为什么存在：本仓库长期只有 848 项（826 CJK），
+    而那个数字没有任何东西在守 —— 它可以静静地不变，
+    也可以静静地变小。
+
+    三条判据：
+    1. `WIDE_UI_CP` 与 `WIDE_UI_GLYPHS` 的长度必须相等；
+    2. 必须是**严格升序**（二分查找的前提）；
+    3. CJK 覆盖数不得低于登记的下限。
+    """
+    bad: list[str] = []
+    src = ROOT / "crates" / "aui-text" / "src" / "font_ui.rs"
+    if not src.exists():
+        return ["缺 crates/aui-text/src/font_ui.rs"]
+    t = src.read_text(encoding="utf-8", errors="replace")
+
+    # 1) 两个表的声明里的长度必须一致
+    import re
+    m_cp = re.search(r"WIDE_UI_CP:\s*\[u32;\s*(\d+)\]", t)
+    m_gl = re.search(r"WIDE_UI_GLYPHS:\s*\[\[u64;\s*5\];\s*(\d+)\]", t)
+    if m_cp is None:
+        return ["找不到 WIDE_UI_CP 的声明"]
+    n_cp = int(m_cp.group(1))
+    if m_gl is not None and int(m_gl.group(1)) != n_cp:
+        bad.append(f"WIDE_UI_CP={n_cp} 但 WIDE_UI_GLYPHS={m_gl.group(1)}（必须相等）")
+
+    # 2) 取出码点并检查升序
+    i = t.find("WIDE_UI_CP")
+    j = t.find("];", i)
+    seg = t[i:j]
+    cps = []
+    for tok in seg.replace(",", " ").split():
+        if tok.startswith("0x"):
+            try:
+                cps.append(int(tok, 16))
+            except ValueError:
+                pass
+    if len(cps) != n_cp:
+        bad.append(f"声明 {n_cp} 项，实际读出 {len(cps)} 项")
+    for k in range(1, len(cps)):
+        if cps[k] <= cps[k - 1]:
+            bad.append(f"WIDE_UI_CP 不是升序：第 {k} 项 0x{cps[k]:04X} <= 0x{cps[k-1]:04X}")
+            break
+
+    # 3) CJK 覆盖下限
+    cjk = [c for c in cps if 0x4E00 <= c <= 0x9FFF]
+    if len(cjk) < GLYPH_CJK_MIN:
+        bad.append(
+            f"CJK 字形只有 {len(cjk)} 项，低于登记下限 {GLYPH_CJK_MIN}"
+            " —— 文档 §7.6 要求常用 3500 汉字。"
+            " 用 python tools/gen_wide_glyphs.py --write 重新生成。"
+        )
+    return bad
+
 def check_ui_widgets() -> list[str]:
     """**ADR-460**：AUI 控件规格与清单双向对账（G7 前置）。
 
@@ -10701,6 +10762,8 @@ def do_check(elf: Path | None) -> int:
         # 三次漏统（ADR-390/435/436）的共同原因是「新增包时忘了加」。
                 # **ADR-460**：AUI 控件规格与清单双向对账（G7 前置）。
         "check-ui-widgets": lambda: check_ui_widgets(),
+        # **ADR-560**：宽字形表覆盖率（§7.6：常用 3500 汉字）。
+        "check-glyph-coverage": lambda: check_glyph_coverage(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),

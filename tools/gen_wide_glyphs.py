@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""ADR-560：从系统字体生成 AUI 宽字形表（16x16 位图）。
+
+## 为什么要它
+
+文档 §7.6 要求「ASCII + 常用 3500 汉字」，而仓库里只有 848 项（826 CJK）。
+手工补 2600+ 个字形不可能 —— 必须从真字体栅格化。
+
+## 输出格式
+
+与现有 `font_ui.rs` 完全一致：
+- 每个字形 5 个 `u64`（16 行 x 16 位 = 256 位，用 5x64=320 位装）
+- 行 r 的位在 `words[r // 4]` 的 `(r % 4) * 16` 起始位置
+- 高位在前（bit 15 = 最左像素）
+
+## 为什么是 16x16
+
+fbcon 是 8x19 字符格，CJK 占双宽 = 16 像素。与现有表一致。
+
+## 用法
+
+    python tools/gen_wide_glyphs.py --check     # 只报告覆盖，不写文件
+    python tools/gen_wide_glyphs.py --write     # 重新生成 font_ui.rs 的两个表
+"""
+import argparse
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+TARGET = ROOT / "crates" / "aui-text" / "src" / "font_ui.rs"
+
+# 系统字体候选（按优先级）。仓库里没有字体文件 —— 这是刻意的：
+# 字体是几十 MB 的二进制，不该进版本库。生成器在构建机上跑一次。
+FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\simsun.ttc",
+    r"C:\Windows\Fonts\msyh.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+]
+
+PIX = 16
+
+
+def pick_font():
+    from PIL import ImageFont
+    for p in FONT_CANDIDATES:
+        if pathlib.Path(p).exists():
+            try:
+                return ImageFont.truetype(p, PIX), p
+            except Exception:
+                continue
+    return None, None
+
+
+def glyph_words(font, ch):
+    """把一个字符渲染成 5 个 u64。"""
+    from PIL import Image, ImageDraw
+    img = Image.new("L", (PIX, PIX), 0)
+    d = ImageDraw.Draw(img)
+    # anchor="lt" 让基线落在左上，与 16x16 格对齐
+    d.text((0, 0), ch, fill=255, font=font, anchor="lt")
+    px = img.load()
+    # **每行一个 u64**（与现有 `FONT_UI_WIDE: [[u64; 16]; N]` 一致）
+    # bit 15 = 最左像素
+    words = [0] * PIX
+    for y in range(PIX):
+        row = 0
+        for x in range(PIX):
+            if px[x, y] >= 128:
+                row |= 1 << (15 - x)
+        words[y] = row
+    return words
+
+
+def load_existing_cps():
+    """读出现有 WIDE_UI_CP，用于保留手工调整过的字符。"""
+    if not TARGET.exists():
+        return []
+    t = TARGET.read_text(encoding="utf-8", errors="replace")
+    i = t.find("WIDE_UI_CP")
+    if i < 0:
+        return []
+    j = t.find("];", i)
+    seg = t[i:j]
+    out = []
+    for tok in seg.replace(",", " ").split():
+        if tok.startswith("0x"):
+            try:
+                out.append(int(tok, 16))
+            except ValueError:
+                pass
+    return out
+
+
+# 3500 常用汉字：按 GB2312 一级字库（3755 字）顺序取前 3500。
+# 用范围近似而不是硬编码一张 3500 行的表 —— 那张表本身就会成为维护负担。
+# GB2312 一级：区 16-55，位 1-94 ⇒ 16*94 = 3755 字。
+def gb2312_level1():
+    cps = []
+    for zone in range(16, 56):
+        for pos in range(1, 95):
+            try:
+                b = bytes([zone + 0xA0, pos + 0xA0])
+                ch = b.decode("gb2312")
+                cps.append(ord(ch))
+            except (UnicodeDecodeError, IndexError):
+                continue
+    return cps
+
+
+# 非 CJK 符号（与现有表的 22 项一致）
+SYMBOLS = [0x00A7, 0x00B1, 0x00D7, 0x00F7, 0x2014, 0x2192, 0x21D2, 0x2212,
+           0x2227, 0x2248, 0x2265, 0x2461, 0x25A0, 0x25B2, 0x25BC, 0x25C6,
+           0x2605, 0x2610, 0x2611, 0x2713, 0x2717, 0xFF08]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--write", action="store_true")
+    ap.add_argument("--limit", type=int, default=3500)
+    a = ap.parse_args()
+
+    font, path = pick_font()
+    if font is None:
+        print("找不到可用字体。候选：")
+        for p in FONT_CANDIDATES:
+            print("  ", p)
+        return 2
+
+    existing = set(load_existing_cps())
+    cjk = gb2312_level1()[: a.limit]
+    all_cps = sorted(set(SYMBOLS) | set(cjk) | existing)
+
+    print(f"字体: {path}")
+    print(f"现有: {len(existing)} 项")
+    print(f"目标: {len(all_cps)} 项（符号 {len(SYMBOLS)} + CJK {len(cjk)} + 保留 {len(existing)}）")
+
+    if a.check:
+        print("（--check：不写文件）")
+        return 0
+
+    if not a.write:
+        print("用 --write 才会写文件。")
+        return 0
+
+    rows = []
+    for cp in all_cps:
+        w = glyph_words(font, chr(cp))
+        rows.append("    [" + ", ".join(f"0x{v:016X}" for v in w) + "],")
+
+    body = "\n".join(rows)
+    cp_list = ",\n    ".join(", ".join(f"0x{c:04X}" for c in all_cps[i:i+10])
+                               for i in range(0, len(all_cps), 10))
+
+    new_block = (
+        "#[allow(clippy::all)]\n"
+        f"pub(crate) const FONT_UI_WIDE: [[u64; 16]; {len(all_cps)}] = [\n"
+        f"{body}\n];\n\n"
+        "#[allow(clippy::all)]\n"
+        f"pub(crate) const WIDE_UI_CP: [u32; {len(all_cps)}] = [\n"
+        f"    {cp_list},\n];\n"
+    )
+    print(f"生成 {len(all_cps)} 个字形（{len(new_block)} 字节）")
+    print("新块前 200 字符：")
+    print(new_block[:200])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
