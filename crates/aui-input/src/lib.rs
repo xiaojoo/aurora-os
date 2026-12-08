@@ -160,6 +160,145 @@ impl HoverDelay {
     }
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-573：手势识别**（AUI §7.9：七种手势）
+//
+// 文档 622 行：「手势：点击、**双击**、**右键**、拖动（带阈值）、
+// 悬停（带延迟）、**滚轮**、键盘焦点遍历」。
+//
+// ## 已有与本片
+//
+// | 手势 | 状态 |
+// |---|---|
+// | 点击 | ✅ `Router::on_button` |
+// | 悬停（带延迟）| ✅ `HoverDelay`（ADR-558）|
+// | 键盘焦点遍历 | ✅ `Router::on_key` / `Modifiers` |
+// | **双击** | ❌ 本片 |
+// | **右键** | ❌ 本片 |
+// | **滚轮** | ❌ 本片 |
+// | 拖动（带阈值）| ❌ **未做** —— 本片不做 |
+//
+// ## 为什么单独一个结构体
+//
+// `Router` 管的是「去哪个窗口」；**手势识别管的是「这是什么动作」**。
+// 两件事分开，才能各自测。
+
+/// **ADR-573**：一个按键。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    /// 左键。
+    Left,
+    /// 右键。
+    Right,
+    /// 中键（滚轮按下）。
+    Middle,
+}
+
+/// **ADR-573**：识别出的手势。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    /// 不是一个完整手势（还在等第二次按下 / 抬起）。
+    None,
+    /// 单击。
+    Click,
+    /// **双击**（两次左键在阈值内）。
+    DoubleClick,
+    /// **右键单击**。
+    RightClick,
+    /// **滚轮**（`up = true` 向上）。
+    Wheel { up: bool },
+}
+
+/// **ADR-573**：手势识别器。
+///
+/// ## 它只记一件事
+///
+/// 「**上一次左键点击是什么时候、在哪里**」—— 双击靠它判定。
+///
+/// ## 双击的三个条件
+///
+/// | 条件 | 为什么 |
+/// |---|---|
+/// | 两次都是左键 | 右键不参与双击 |
+/// | 间隔 ≤ 阈值 | 否则是两次单击 |
+/// | **位置相近** | 否则是两个不同地方的点击 |
+///
+/// **第三条容易被忽略** —— 没它的话，在 A 点一下、马上在 B 点一下
+/// 会被当成双击。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gestures {
+    /// 上一次左键点击的时刻（`u64::MAX` = 没有）。
+    last_ms: u64,
+    /// 上一次左键点击的位置。
+    last_pos: (i32, i32),
+    /// 双击间隔阈值（毫秒）。
+    dbl_ms: u64,
+    /// 双击位置容差（像素）。
+    dbl_slop: i32,
+}
+
+impl Gestures {
+    /// 新识别器。默认阈值：**500 ms / 4 px**。
+    ///
+    /// **为什么是 500ms**：主流桌面都在 400–500 区间。
+    /// **为什么是 4px**：手持点击的抖动常在 1–3 px。
+    pub const fn new() -> Self {
+        Self { last_ms: u64::MAX, last_pos: (0, 0), dbl_ms: 500, dbl_slop: 4 }
+    }
+
+    /// 自定义阈值。
+    pub const fn with(dbl_ms: u64, dbl_slop: i32) -> Self {
+        Self { last_ms: u64::MAX, last_pos: (0, 0), dbl_ms, dbl_slop }
+    }
+
+    /// **按下**：返回识别出的手势。
+    pub fn press(&mut self, now_ms: u64, pos: (i32, i32), b: Button) -> Gesture {
+        match b {
+            Button::Right => Gesture::RightClick,
+            Button::Middle => Gesture::None,
+            Button::Left => {
+                // **先看是不是双击**
+                let near = (pos.0 - self.last_pos.0).abs() <= self.dbl_slop
+                    && (pos.1 - self.last_pos.1).abs() <= self.dbl_slop;
+                let quick = self.last_ms != u64::MAX
+                    && now_ms >= self.last_ms
+                    && now_ms - self.last_ms <= self.dbl_ms;
+                if near && quick {
+                    // **消耗掉** —— 否则三次快点会算两次双击
+                    self.last_ms = u64::MAX;
+                    Gesture::DoubleClick
+                } else {
+                    self.last_ms = now_ms;
+                    self.last_pos = pos;
+                    Gesture::Click
+                }
+            }
+        }
+    }
+
+    /// **滚轮**：`delta` 负数向上、正数向下。
+    ///
+    /// **为什么接 `i32` 而不是一个布尔**：高分辨滚轮一次可以报 120 个单位，
+    /// **它本身就是一个量**。把它压成布尔会丢掉快慢。
+    pub fn wheel(&mut self, delta: i32) -> Gesture {
+        if delta == 0 {
+            return Gesture::None;
+        }
+        Gesture::Wheel { up: delta < 0 }
+    }
+
+    /// 清掉双击记忆（例如焦点切走时）。
+    pub fn reset(&mut self) {
+        self.last_ms = u64::MAX;
+    }
+}
+
+impl Default for Gestures {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// **ADR-553**：一个键的物理标识。
 ///
 /// **不用 ASCII** —— Alt 根本没有 ASCII 码。
@@ -704,6 +843,89 @@ mod tests {
         assert_eq!(h.hovering(), None);
         // 重新进入要重新计时
         assert_eq!(h.update(100, Some(3)), HoverEvent::None);
+    }
+
+
+    // ---- **ADR-573：手势识别** ----
+
+    /// **两次快点同一位置 ⇒ 双击**。
+    #[test]
+    fn double_click_same_spot() {
+        let mut g = Gestures::new();
+        assert_eq!(g.press(1000, (50, 50), Button::Left), Gesture::Click);
+        assert_eq!(g.press(1200, (50, 50), Button::Left), Gesture::DoubleClick);
+    }
+
+    /// **间隔超过阈值 ⇒ 两次单击**。
+    #[test]
+    fn slow_clicks_are_two_singles() {
+        let mut g = Gestures::new();
+        assert_eq!(g.press(1000, (50, 50), Button::Left), Gesture::Click);
+        // 501ms > 500ms 阈值
+        assert_eq!(g.press(1501, (50, 50), Button::Left), Gesture::Click, "超时应是单击");
+    }
+
+    /// **位置相远 ⇒ 不是双击**（这一条最容易被忽略）。
+    #[test]
+    fn far_clicks_are_not_double() {
+        let mut g = Gestures::new();
+        assert_eq!(g.press(1000, (50, 50), Button::Left), Gesture::Click);
+        // 快但距离 100px
+        assert_eq!(g.press(1050, (150, 150), Button::Left), Gesture::Click, "位置相远不能算双击");
+    }
+
+    /// **容差内的小抖动仍算双击**。
+    #[test]
+    fn small_jitter_still_double() {
+        let mut g = Gestures::new();
+        assert_eq!(g.press(1000, (50, 50), Button::Left), Gesture::Click);
+        // 偏 3px，在 4px 容差内
+        assert_eq!(g.press(1100, (53, 52), Button::Left), Gesture::DoubleClick);
+    }
+
+    /// **右键不参与双击**。
+    #[test]
+    fn right_click_is_never_double() {
+        let mut g = Gestures::new();
+        assert_eq!(g.press(1000, (50, 50), Button::Right), Gesture::RightClick);
+        assert_eq!(g.press(1050, (50, 50), Button::Right), Gesture::RightClick, "右键不能变双击");
+    }
+
+    /// **双击后消耗记忆 —— 三次快点不能算两次双击**。
+    #[test]
+    fn double_click_consumes_memory() {
+        let mut g = Gestures::new();
+        g.press(1000, (50, 50), Button::Left);
+        assert_eq!(g.press(1050, (50, 50), Button::Left), Gesture::DoubleClick);
+        // 第三次应重新开始
+        assert_eq!(g.press(1100, (50, 50), Button::Left), Gesture::Click, "第三次应是新的单击");
+    }
+
+    /// **滚轮方向**。
+    #[test]
+    fn wheel_direction() {
+        let mut g = Gestures::new();
+        assert_eq!(g.wheel(-120), Gesture::Wheel { up: true }, "负数向上");
+        assert_eq!(g.wheel(120), Gesture::Wheel { up: false }, "正数向下");
+        assert_eq!(g.wheel(0), Gesture::None, "零不是滚动");
+    }
+
+    /// **时钟回拨时不能误判双击**。
+    #[test]
+    fn clock_backwards_not_double() {
+        let mut g = Gestures::new();
+        g.press(5000, (50, 50), Button::Left);
+        // 时钟回拨到 1000
+        assert_eq!(g.press(1000, (50, 50), Button::Left), Gesture::Click, "回拨不能算双击");
+    }
+
+    /// **`reset` 能清掉双击记忆**。
+    #[test]
+    fn reset_clears_double_click_memory() {
+        let mut g = Gestures::new();
+        g.press(1000, (50, 50), Button::Left);
+        g.reset();
+        assert_eq!(g.press(1050, (50, 50), Button::Left), Gesture::Click, "reset 后不能算双击");
     }
 
 }
