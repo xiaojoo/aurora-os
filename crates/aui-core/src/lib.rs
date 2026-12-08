@@ -1731,6 +1731,58 @@ pub trait PixelTarget {
     }
 }
 
+/// **ADR-634：一个会**数写入字节**的 `PixelTarget` 包装。**
+///
+/// **为什么要它**：G11 第三条是「空闲时每秒写入 ≤ 64 B」。
+/// 而 `MemoryTarget` **不数写入** —— 它只写像素，不知道写了多少。
+///
+/// **为什么包装而不是改 `MemoryTarget`**：那会把一个计数器强加给所有调用方，
+/// 而它们中大多数不需要。包装是零侵入的。
+pub struct CountingTarget<'a, T: PixelTarget> {
+    inner: &'a mut T,
+    /// 累计写入的**字节**数。
+    ///
+    /// 每个像素 4 字节（XRGB8888）—— 与 `FrameBudget.present_bytes` 同一口径。
+    bytes: u64,
+    /// 累计写入的**像素**数。
+    px: u64,
+}
+
+impl<'a, T: PixelTarget> CountingTarget<'a, T> {
+    /// 包一个目标。计数器从 0 开始。
+    pub fn new(inner: &'a mut T) -> Self {
+        CountingTarget { inner, bytes: 0, px: 0 }
+    }
+    /// 到目前为止写了多少**字节**。
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    /// 到目前为止写了多少**像素**。
+    pub const fn pixels(&self) -> u64 {
+        self.px
+    }
+    /// 把计数器清零（不动像素）。
+    pub fn reset(&mut self) {
+        self.bytes = 0;
+        self.px = 0;
+    }
+}
+
+impl<T: PixelTarget> PixelTarget for CountingTarget<'_, T> {
+    fn size(&self) -> (Px, Px) {
+        self.inner.size()
+    }
+
+    fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
+        // **只数真正写的那些像素** —— `x1 <= x0` 时一个都没写。
+        if x1 > x0 {
+            let n = (x1 - x0) as u64;
+            self.px = self.px.saturating_add(n);
+            self.bytes = self.bytes.saturating_add(n * 4);
+        }
+        self.inner.fill_span(y, x0, x1, rgba);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2907,4 +2959,39 @@ mod tests {
         assert_eq!(u.changed_pct(), 25);
     }
 
+
+    /// **ADR-634：`CountingTarget` 必须只数真写的那些像素。**
+    struct NullTarget;
+    impl PixelTarget for NullTarget {
+        fn size(&self) -> (Px, Px) {
+            (Px(10), Px(10))
+        }
+        fn fill_span(&mut self, _y: u16, _x0: u16, _x1: u16, _rgba: u32) {}
+    }
+
+    #[test]
+    fn counting_target_counts_only_written_pixels() {
+        let mut inner = NullTarget;
+        let mut ct = CountingTarget::new(&mut inner);
+        ct.fill_span(0, 2, 7, 0xFFFF_FFFF);
+        assert_eq!(ct.pixels(), 5);
+        assert_eq!(ct.bytes(), 20);
+        ct.fill_span(1, 5, 5, 0);
+        assert_eq!(ct.pixels(), 5);
+        ct.fill_span(2, 9, 3, 0);
+        assert_eq!(ct.pixels(), 5);
+        ct.reset();
+        assert_eq!(ct.bytes(), 0);
+    }
+
+    /// **ADR-634：G11 第三条 —— 空闲时每秒写入 ≤ 64 B。**
+    #[test]
+    fn idle_budget_with_zero_writes_meets_g11_third() {
+        let mut inner = NullTarget;
+        let mut ct = CountingTarget::new(&mut inner);
+        let b = IdleBudget { idle_ms: 1000, bytes_written: ct.bytes() };
+        assert_eq!(ct.bytes(), 0);
+        assert!(b.idle_ok());
+        assert_eq!(b.bytes_per_sec(), Some(0));
+    }
 }
