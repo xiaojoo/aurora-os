@@ -13,6 +13,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use aui_core::{Px, Rect};
+use aui_core::A11y;
 use aui_widgets::{Rendered, card, label};
 
 /// 四则运算。
@@ -174,6 +175,80 @@ pub fn handle(c: &mut Calc, m: CalcMsg) -> bool {
             c.clear();
             true
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// **ADR-578：计算器按键的无障碍节点**（AUI §7.9 第 624 行）
+//
+// ## ADR-577 留下的问题
+//
+// **`a11y_labeled` 已经能给控件绑名字，但没有一个调用方用它。**
+//
+// ## 为什么在 `aui-calc` 而不是内核测试
+//
+// **实测：内核不依赖 `aui-widgets`**（`kernel/Cargo.toml` 里没有它）。
+// **而 `aui-calc` 依赖它** —— 所以这里是零破坏的接入点。
+//
+// ## 一个计算器按键的三个属性
+//
+// | 属性 | 值 |
+// |---|---|
+// | `role` | **都是 `Button`** |
+// | `label` | **键面上写的字**（`7` / `+` / `=` / `C`）|
+// | `value` | **没有** —— 按键不存在「当前值」 |
+//
+// **第三条容易错**：有人会想把当前显示数字当成按键的 `value` ——
+// 那是**显示行**的值，不是按键的。
+
+/// **ADR-578**：一个计算器按键的无障碍节点**（按键面上的字）。
+///
+/// ## 返回 `None` 的情形
+///
+/// | 情形 | 为什么 |
+/// |---|---|
+/// | 字符串不是一个合法按键 | **不能给不存在的按键起名字** |
+///
+/// ## 为什么用 `&'static str` 而不是 `CalcMsg`
+///
+/// **因为读屏要的是「这个按键叫什么」，不是「它发什么消息」。**
+/// 两者在计算器上恰好同形，**但不是所有消息都有名字**（例：`Clear` 对应 `C`）。
+pub fn key_a11y(key: &str) -> Option<A11y> {
+    // **合法按键白名单** —— 与 `key_at` 的输出同源
+    let ok = matches!(
+        key,
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+            | "+" | "-" | "*" | "/" | "=" | "C"
+    );
+    if !ok {
+        return None;
+    }
+    aui_widgets::a11y_labeled("icon-tile", label_of_key(key))
+}
+
+/// **ADR-578**：按键字符 → 它的无障碍名字。
+///
+/// **为什么要一层转接**：字符串是 `&'static str`，但它必须指向一个
+/// **不会被释放的字面量**。直接把入参传下去会让生命周期不对。
+pub fn label_of_key(key: &str) -> &'static str {
+    match key {
+        "0" => "零",
+        "1" => "一",
+        "2" => "二",
+        "3" => "三",
+        "4" => "四",
+        "5" => "五",
+        "6" => "六",
+        "7" => "七",
+        "8" => "八",
+        "9" => "九",
+        "+" => "加",
+        "-" => "减",
+        "*" => "乘",
+        "/" => "除",
+        "=" => "等于",
+        "C" => "清除",
+        _ => "",
     }
 }
 
@@ -850,6 +925,59 @@ mod tests {
         let win = rect(0, 0, WIN_W, WIN_H);
         assert_eq!(key_at(win, Point { x: Px(50), y: Px(20) }), None, "记录行不应命中按键");
         assert_eq!(key_at(win, Point { x: Px(500), y: Px(500) }), None);
+    }
+
+
+    // ---- **ADR-578：计算器按键的无障碍节点** ----
+
+    /// **16 个按键全都有名字，且都不是空串**。
+    #[test]
+    fn all_keys_have_labels() {
+        let keys = ["0","1","2","3","4","5","6","7","8","9","+","-","*","/","=","C"];
+        for k in keys {
+            let a = key_a11y(k).unwrap_or_else(|| panic!("{} 没有 a11y", k));
+            assert!(a.has_label(), "{} 的名字是空的", k);
+            assert!(a.is_specified(), "{} 落到了 Unspecified", k);
+        }
+    }
+
+    /// **按键的 role 全是 Button**。
+    #[test]
+    fn all_keys_are_buttons() {
+        for k in ["0", "7", "+", "=", "C"] {
+            assert_eq!(key_a11y(k).unwrap().role, aui_core::Role::Button, "{} 应是 Button", k);
+        }
+    }
+
+    /// **按键没有 value** —— 按键不存在「当前值」。
+    #[test]
+    fn keys_have_no_value() {
+        for k in ["0", "+", "C"] {
+            assert!(key_a11y(k).unwrap().value.is_none(), "{} 不该有值", k);
+        }
+    }
+
+    /// **非法按键返回 None**。
+    #[test]
+    fn invalid_key_is_none() {
+        assert!(key_a11y("X").is_none());
+        assert!(key_a11y("").is_none());
+        assert!(key_a11y("10").is_none());
+    }
+
+    /// **16 个按键的名字两两不同**（否则读屏分不清）。
+    #[test]
+    fn key_labels_are_unique() {
+        let keys = ["0","1","2","3","4","5","6","7","8","9","+","-","*","/","=","C"];
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(
+                    label_of_key(keys[i]),
+                    label_of_key(keys[j]),
+                    "{} 与 {} 名字撞了", keys[i], keys[j]
+                );
+            }
+        }
     }
 
 }
