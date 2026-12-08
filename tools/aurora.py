@@ -4325,6 +4325,74 @@ def check_display_d4(ppm: tuple[int, int, bytes] | str) -> list[str]:
                    " ⇒ 刷黑没生效，或者截到的是别的画面（判据不可信）")
     return bad
 
+def check_auicalc_anchors(ppm: tuple[int, int, bytes] | str) -> list[str]:
+    """**ADR-488**：G8 的宿主机侧对账 —— 从 PPM 里独立取样验证计算器的两个锚点。
+
+    ## 两边各自算
+
+    程序自己报的是 `pxA=0xff00ff00` / `pxB=0xffff0000`（见 `.slots`）。
+    这里**不读那些槽**，而是按屏幕几何自己算采样点。
+    若抄程序的坐标，两边同时错就都绿了。
+
+    ## 图案形状
+
+    程序在 64x64 表面的左上角画了（坐标从 (0,0) 起）：
+
+    | 区域 | 颜色 |
+    |---|---|
+    | 全表面 | 深灰 `0x202020` |
+    | y < 8 且 x ≥ 8 | 纯红 `0xFF0000` |
+    | y < 8 且 x < 8 | 纯绿 `0x00FF00` |
+
+    **两个采样点都在 y=2：**A 在 x=2（绿）、B 在 x=12（红）。
+    它们分开在 x=2 与 x=12，能同时验「颜色对」与「位置对」。
+
+    返回对账失败项（空 = 全对）。
+    """
+    bad: list[str] = []
+    if isinstance(ppm, str):
+        return ["screendump 取不到：" + ppm]
+    w, h, px = ppm
+    if w < 16 or h < 8:
+        return [f"截屏几何 {w}x{h} 太小，取样点会越界"]
+
+    def at(x: int, y: int) -> tuple[int, int, int]:
+        i = (y * w + x) * 3
+        return (px[i], px[i + 1], px[i + 2])
+
+    # **几何式独立写一遍**：不读程序的槽，不读内核日志。
+    want = [
+        ("锚点A(2,2) 纯绿", 2, 2, (0x00, 0xFF, 0x00)),
+        ("锚点B(12,2) 纯红", 12, 2, (0xFF, 0x00, 0x00)),
+        ("底色(2,20) 深灰", 2, 20, (0x20, 0x20, 0x20)),
+    ]
+    for name, x, y, exp in want:
+        if not (0 <= x < w and 0 <= y < h):
+            bad.append(f"{name} 采样点 ({x},{y}) 越出 {w}x{h}")
+            continue
+        got = at(x, y)
+        if got != exp:
+            bad.append(f"{name} 像素 ({x},{y}) 是 {got}，期望 {exp}")
+
+    # **结构判据**：y=2 整行只允许三种颜色。
+    # 只查两个点会漏掉「只画了一半」—— 而那正是
+    # ADR-486 里 x=30 截断那个现象的形状。
+    row_bad = 0
+    for xx in range(64):
+        if xx >= w:
+            break
+        r, g, b = at(xx, 2)
+        if xx < 8:
+            exp = (0x00, 0xFF, 0x00)
+        else:
+            exp = (0xFF, 0x00, 0x00)
+        if (r, g, b) != exp:
+            row_bad += 1
+    if row_bad:
+        bad.append(f"y=2 整行有 {row_bad}/64 个像素不符（前 8 应绿、其余应红）")
+
+    return bad
+
 def check_display_submit(log: str, ppm: tuple[int, int, bytes] | str) -> list[str]:
     """ADR-355 的 D2/D3/D4 宿主机侧对账：从 PPM 看"合成器画的色块真的上屏了吗"。
 
@@ -12816,6 +12884,15 @@ def do_test(timeout: int) -> int:
     for x in _ds_bad:
         print("    D2 对账:", x)
     fb_bad = fb_bad + _ds_bad + _d4_bad
+    # **ADR-488**：G8 的宿主机侧 —— 从 PPM 里独立取样验证计算器的两个锚点。
+    #
+    # 程序自己报的是 `pxA=0xff00ff00` / `pxB=0xffff0000`（见 `.slots`）。
+    # **这里不读那些槽**，而是按屏幕几何自己算采样点。
+    # 若抄程序的坐标，两边同时错就都绿了。
+    _aui_bad = check_auicalc_anchors(_ppm)
+    for x in _aui_bad:
+        print("    G8 对账:", x)
+    fb_bad = fb_bad + _aui_bad
     # **ADR-365**：第二台仪器的结论必须能**独立**让这一行变红，
     # 不能被第一台仪器的 PASS 短路。
     #
