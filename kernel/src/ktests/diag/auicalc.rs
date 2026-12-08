@@ -110,10 +110,19 @@ fn t_auicalc_executes() -> bool {
     //
     // **第一版就错在这里**：我把等待循环写在了开中断之外，
     // 于是“等了 400 万次”而用户任务**一步都没跑**（所有槽都是 0）。
+    // **ADR-483：每轮都读 `read_at` —— 它的锁操作就是调度点。**
+    //
+    // 实测三个版本：
+    //   ① 每轮 read_at（2000 万次）⇒ 任务跑到 prog=15（但 done 永远 0）；
+    //   ② 完全不读（只空转）⇒ 全部槽为 0，任务根本没跑；
+    //   ③ 分批（100 批 × 100/200 万空转）⇒ 仍然全部为 0。
+    //
+    // 结论：**`read_at` 的锁操作本身就是调度点**。去掉它，用户任务就没机会被换上。
+    // 下一片要找一个**不取 VMM 锁但仍能让出 CPU** 的等待方式。
     crate::arch::x86_64::apic::with_interrupts(|| {
         let mut waited = 0u32;
         while waited < 200_000_000 {
-            let done = crate::user::read_at(loaded.data_va + 9 * 8).unwrap_or(0);
+            let done = crate::user::read_at(loaded.data_va + 12 * 8).unwrap_or(0);
             if done != 0 {
                 break;
             }
