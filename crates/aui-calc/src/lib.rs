@@ -528,6 +528,96 @@ pub fn render_calc_frame<T: aui_core::PixelTarget>(
     })
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-611：让三棵树有真实调用方**
+//
+// ## 实测：之前的「三棵树」是两条路
+//
+// | 路径 | 做什么 |
+// |---|---|
+// | `render_frame`（ADR-584）| **自己实现 diff → repaint → execute**，不走 `frame()` |
+// | `aui_render::frame`（ADR-608）| 三棵树串联，**但没有调用方** |
+//
+// **两条路各自存在，而 `frame()` 从未被真实调用。**
+//
+// ## 本片做什么
+//
+// **新增一个 `calc_frame_3t`，走 `frame()`，并把三棵树都交给它。**
+//
+// **为什么不直接改 `render_frame`**：
+// **它被 12 个测试使用，而 `frame()` 还没在真实数据上验过。**
+// **先让新路径跑通，再考虑合并 —— 那是 ADR-604 的教训。**
+
+/// **ADR-611**：一次真实的三树帧的读数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreeTreeFrame {
+    /// 第一步：比较了多少节点。
+    pub compared: usize,
+    /// 第二步：组件树更新了多少节点。
+    pub widgets_updated: usize,
+    /// 第三步：渲染对象重算了多少个。
+    pub objects_rebuilt: usize,
+    /// **本帧是否有变化**。
+    pub dirty: bool,
+}
+
+/// **ADR-611**：用 `aui_render::frame()` 跑一次真实的三树帧。
+///
+/// ## 三棵树各自在哪
+///
+/// | 树 | 参数 | 谁维护 |
+/// |---|---|---|
+/// | 第一棵（View）| `old` / `new` 的 `Rendered` | 应用（每帧重建）|
+/// | 第二棵（Widget）| `widgets` | **调用方持久保存** |
+/// | 第三棵（RenderObject）| `objects` | **调用方持久保存** |
+///
+/// **后两棵必须由调用方持久保存 —— 那正是它们存在的理由。**
+///
+/// ## 一个边界
+///
+/// **两次绘制的矩形数不同时，`rects` 只能取交集。**
+/// **多出来的节点拿不到矩形，拿默认值。**
+pub fn calc_frame_3t(
+    old: &Rendered,
+    new: &Rendered,
+    widgets: &mut [aui_core::WidgetNode],
+    objects: &mut [aui_render::RenderObject],
+    old_nodes: &mut [aui_core::ViewNode],
+    new_nodes: &mut [aui_core::ViewNode],
+    diffs: &mut [aui_core::Diff],
+) -> Option<ThreeTreeFrame> {
+    let n_old = rendered_to_nodes(old, old_nodes);
+    let n_new = rendered_to_nodes(new, new_nodes);
+    let rects = new.rects();
+    // **颜色：从命令里拿（与 ADR-587 同一个取法）**
+    let mut rgba_buf = [0u32; 32];
+    let rn = if rects.len() < 32 { rects.len() } else { 32 };
+    let mut i = 0usize;
+    while i < rn {
+        rgba_buf[i] = new.fill_rgba_of(i).unwrap_or(0);
+        i += 1;
+    }
+    let st = aui_render::frame(
+        aui_core::ViewTree::new(&old_nodes[..n_old]),
+        aui_core::ViewTree::new(&new_nodes[..n_new]),
+        widgets,
+        objects,
+        diffs,
+        rects,
+        &rgba_buf[..rn],
+    );
+    // **本帧无变化 ⇒ 返 None**（与 `render_frame` 同一个约定）
+    if !st.dirty {
+        return None;
+    }
+    Some(ThreeTreeFrame {
+        compared: st.compared,
+        widgets_updated: st.widgets_updated,
+        objects_rebuilt: st.objects_rebuilt,
+        dirty: st.dirty,
+    })
+}
+
 /// **ADR-593：计算器按键格的**唯一**布局源。
 ///
 /// ## 为什么要有它【实测】
@@ -1643,6 +1733,91 @@ mod tests {
     fn no_frame_means_zero_pct() {
         let f = CalcFrame { rects: 0, repainted: 0, written: 0, if_full: 0 };
         assert_eq!(present_pct_of(&f, 1000), 0);
+    }
+
+
+    // ---- **ADR-611：三棵树的真实调用方** ----
+
+    fn fresh_nodes() -> [aui_core::ViewNode; 32] {
+        [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 32]
+    }
+
+    /// **同一状态 ⇒ 无帧**。
+    #[test]
+    fn three_tree_no_change_returns_none() {
+        let c = Calc::new();
+        let a = draw(calc_win(), &c, 0, 0xFFFFFF, 0x333333);
+        let b = draw(calc_win(), &c, 0, 0xFFFFFF, 0x333333);
+        let mut widgets = [aui_core::WidgetNode::default(); 32];
+        let mut objects = [aui_render::RenderObject::default(); 32];
+        let mut on = fresh_nodes();
+        let mut nn = fresh_nodes();
+        let mut diffs = [aui_core::Diff::Same; 32];
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs);
+        assert!(r.is_none(), "无变化时不应有帧");
+    }
+
+    /// **按一个键 ⇒ 三棵树都动了**。
+    #[test]
+    fn three_tree_real_change_touches_all() {
+        let c0 = Calc::new();
+        let a = draw(calc_win(), &c0, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut c1 = Calc::new();
+        c1.digit(7);
+        let b = draw(calc_win(), &c1, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut widgets = [aui_core::WidgetNode::default(); 32];
+        let mut objects = [aui_render::RenderObject::default(); 32];
+        let mut on = fresh_nodes();
+        let mut nn = fresh_nodes();
+        let mut diffs = [aui_core::Diff::Same; 32];
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs)
+            .expect("按了键应有帧");
+        assert!(r.dirty);
+        assert!(r.compared > 0, "第一步应比较了节点");
+        assert!(r.widgets_updated > 0, "第二步应更新了组件");
+        assert!(r.objects_rebuilt > 0, "第三步应重算了对象");
+    }
+
+    /// **只有少数对象被重算**（三棵树的意义）。
+    #[test]
+    fn three_tree_only_few_rebuilt() {
+        let c0 = Calc::new();
+        let a = draw(calc_win(), &c0, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut c1 = Calc::new();
+        c1.digit(7);
+        let b = draw(calc_win(), &c1, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut widgets = [aui_core::WidgetNode::default(); 32];
+        let mut objects = [aui_render::RenderObject::default(); 32];
+        let mut on = fresh_nodes();
+        let mut nn = fresh_nodes();
+        let mut diffs = [aui_core::Diff::Same; 32];
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs).unwrap();
+        assert!(
+            r.objects_rebuilt < r.compared,
+            "重算 {} 不应等于全部 {}",
+            r.objects_rebuilt, r.compared
+        );
+    }
+
+    /// **第二帧无变 ⇒ 第二帧返 None**（持久树真的持久）。
+    #[test]
+    fn three_tree_second_pass_clean() {
+        let c0 = Calc::new();
+        let a = draw(calc_win(), &c0, 0, 0xFFFFFF, 0x333333);
+        let mut c1 = Calc::new();
+        c1.digit(7);
+        let b = draw(calc_win(), &c1, 0, 0xFFFFFF, 0x333333);
+        let mut widgets = [aui_core::WidgetNode::default(); 32];
+        let mut objects = [aui_render::RenderObject::default(); 32];
+        let mut on = fresh_nodes();
+        let mut nn = fresh_nodes();
+        let mut diffs = [aui_core::Diff::Same; 32];
+        let r1 = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs);
+        assert!(r1.is_some());
+        // **第二帧：两边都是 b**
+        let r2 = calc_frame_3t(&b, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs);
+        assert!(r2.is_none(), "第二帧没变，不应有帧");
     }
 
 }
