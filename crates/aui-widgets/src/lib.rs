@@ -723,6 +723,62 @@ pub fn a11y_of(widget: &str) -> Option<A11y> {
         _ => return None,
     })
 }
+// ---------------------------------------------------------------------------
+// **ADR-577：运行时绑定的无障碍节点**（AUI §7.9 第 624 行）
+//
+// ## ADR-576 留下的问题
+//
+// **`a11y_of()` 返回的 `label` 全是空字符串。**
+//
+// 原因：控件函数（`label` / `link_button` / `search_box`…）**只画几何与颜色，
+// 不接收文本**；文本由调用方另行画。所以 `label` 只能**在调用处**填。
+//
+// ## 为什么不改 47 个函数的签名
+//
+// **那会把破坏面扩到所有调用点，而且它们中大多数根本不需要文本**（`divider` / `card` / `wallpaper`）。
+//
+// **正确的形状是：控件名 + 运行时名字 → 一个完整的 `A11y`。**
+//
+// ## 它还做一件事：拒绝未知控件
+//
+// **`a11y_of()` 对未知名字返 `None`，而本函数把那个 `None` 传递下去** ——
+// 调用方不能给一个不存在的控件起名字。
+
+/// **ADR-577**：给一个控件绑上它的**运行时名字**（按钮上写的字）。
+///
+/// ## 返回 `None` 的两种情形
+///
+/// | 情形 | 为什么 |
+/// |---|---|
+/// | 控件名不存在 | **给不存在的东西起名字是一个 bug** |
+/// | 名字是空串 | **一个有名字的控件不应该叫空** |
+///
+/// ## 为什么空字串要拒绝
+///
+/// **空字串会让「忘了填」与「故意没有名字」看起来一样。**
+/// 右键菜单里的分隔线就是真的没有名字 —— 但它不该调用本函数。
+pub fn a11y_labeled(widget: &str, label: &'static str) -> Option<A11y> {
+    if label.is_empty() {
+        return None;
+    }
+    let base = a11y_of(widget)?;
+    Some(A11y { role: base.role, label, value: base.value })
+}
+
+/// **ADR-577**：绑名字**并**绑当前值（输入框 / 滑杆）。
+///
+/// **为什么要单独一个函数**：有值的控件必须**两个都有**。
+/// 只给名字不给值，读屏会把它当成一个没有值的控件。
+pub fn a11y_valued(
+    widget: &str,
+    label: &'static str,
+    value: &'static str,
+) -> Option<A11y> {
+    let mut a = a11y_labeled(widget, label)?;
+    a.value = Some(value);
+    Some(a)
+}
+
 
 /// **ADR-576**：全部 47 个控件名（**与文档 §8.3 清单逐项对账**）。
 ///
@@ -1475,6 +1531,55 @@ mod tests {
         }
         for w in ["context-menu", "launcher", "power-menu", "mini-select"] {
             assert_eq!(a11y_of(w).unwrap().role, Role::Menu, "{} 应是 Menu", w);
+        }
+    }
+
+
+    // ---- **ADR-577：运行时绑定的无障碍节点** ----
+
+    /// **绑上名字后 `label` 真的有值**（ADR-576 的缺口在这里补上）。
+    #[test]
+    fn labeled_widget_has_real_label() {
+        let a = a11y_labeled("link-button", "了解更多").expect("应有映射");
+        assert_eq!(a.label, "了解更多");
+        assert_eq!(a.role, Role::Button, "角色不能丢");
+        assert!(a.has_label());
+    }
+
+    /// **空名字必须被拒绝**（否则「忘了填」与「故意没名字」混为一谈）。
+    #[test]
+    fn empty_label_is_rejected() {
+        assert!(a11y_labeled("link-button", "").is_none(), "空名字不能通过");
+    }
+
+    /// **未知控件名必须被拒绝**（不能给不存在的东西起名字）。
+    #[test]
+    fn unknown_widget_cannot_be_labeled() {
+        assert!(a11y_labeled("no-such-widget", "名字").is_none());
+    }
+
+    /// **带值的绑定必须同时有名字与值**。
+    #[test]
+    fn valued_widget_has_both() {
+        let a = a11y_valued("search-box", "搜索", "aurora").expect("应有映射");
+        assert_eq!(a.label, "搜索");
+        assert_eq!(a.value, Some("aurora"));
+        assert_eq!(a.role, Role::TextField);
+    }
+
+    /// **空名字的带值绑定也被拒绝**。
+    #[test]
+    fn valued_with_empty_label_is_rejected() {
+        assert!(a11y_valued("search-box", "", "x").is_none());
+    }
+
+    /// **角色不被绑定改变** —— 绑名字只补 `label`，不能改 `role`。
+    #[test]
+    fn labeling_preserves_role() {
+        for w in ["confirm-dialog", "context-menu", "accent-slider", "dock"] {
+            let base = a11y_of(w).unwrap();
+            let named = a11y_labeled(w, "x").unwrap();
+            assert_eq!(named.role, base.role, "{} 的角色被改了", w);
         }
     }
 
