@@ -79,11 +79,11 @@ U5 = 1
 
 [modules."user/auicalc"]
 # **ADR-477**：第一个 ring3 的 AUI 应用。
-# U1 五处 = sys4 里一次 int 0x80、sys1/sys0 各一次内联 asm 块、_start 里两次 sys1（退出与 panic）。
-# U5 九处 = `info.as_mut_ptr()`、`&r as *const DirtyRect`两次、以及它们在 sys4 调用点的展开。
+# **ADR-479**：U1 四处 = sys4 里一次 int 0x80 + sys1/sys0 各一次内联 asm 块 + panic 里一次 sys1。
+# **ADR-479**：U5 十处 = `info.as_mut_ptr()` 与 `&r as *const DirtyRect` 两次（它们在 sys4 调用点的展开）。
 # 指针来源：本进程栈与 `.slots`；地址范围：用户态低半区；对齐：自然对齐。
-U1 = 5
-U5 = 9
+U1 = 4
+U5 = 10
 [modules."user/sseprobe"]
 # ADR-393：U1 七处 = int 0x80 一次 + movq/movdqu 六次。
 # **ADR-407 收紧**：原来还登记了 U5 1 处（说是 movdqu 的栈数组指针），
@@ -291,14 +291,14 @@ total = 862
 # 对账：783+1=784、U6 44+1=45。
 # 2026-12-07 ADR-406：+user/mlprobe U1 3、U5 1（int 0x80 与两处自跳转）。
 # 对账：833+4=837、U1 148+3=151、U5 188+1=189。
-U1 = 156
+U1 = 155
 # 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
 # 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
 # 对账：832+1=833、U2 198+1=199。
 U2 = 206
 U3 = 13
 U4 = 239
-U5 = 197
+U5 = 198
 U6 = 51
 
 [modules."arch/hooks"]

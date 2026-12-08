@@ -143,17 +143,23 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     let mut info = [0u8; 32];
     let n = unsafe { sys1(SYS_DISPLAY_INFO, info.as_mut_ptr() as u64) };
     SLOTS.info_ret.store(n, Ordering::Relaxed);
-    // `DisplayInfoV1` 的布局：magic(u32) / width(u32) / height(u32) / ...
-    // **只读前 12 字节**，不猜后面的字段。
+    // **ADR-479**：`DisplayInfoV1` 的**真实**布局（`submit.rs:365-367`）：
+    //   magic u32 | version u16 | format u16 | **w u16 | h u16** | stride u16 | flags u16 | ...
+    //
+    // 第一版我按 `magic(u32) / width(u32) / height(u32)` 读（偏移 4/8），
+    // 实测读出 `65537x52430080` —— **那是把 version+format 当成了宽、w+h 当成了高**。
+    // **字段宽度不是猜的，必须去读写入方的代码。**
     if n >= 12 {
-        let w = u32::from_le_bytes([info[4], info[5], info[6], info[7]]);
-        let h = u32::from_le_bytes([info[8], info[9], info[10], info[11]]);
-        SLOTS.screen_w.store(w as u64, Ordering::Relaxed);
-        SLOTS.screen_h.store(h as u64, Ordering::Relaxed);
+        let w = u16::from_le_bytes([info[8], info[9]]) as u64;
+        let h = u16::from_le_bytes([info[10], info[11]]) as u64;
+        SLOTS.screen_w.store(w, Ordering::Relaxed);
+        SLOTS.screen_h.store(h, Ordering::Relaxed);
     }
 
     // ---- 2) 创建表面（64x64，XRGB8888 = 0）
-    let surf = unsafe { sys4(SYS_SURFACE_CREATE, 64, 64, 0, 0) };
+    // **ADR-479**：format 白名单是 `0x01`(Xrgb8888) / `0x02`(Argb8888)（`surface.rs:59-65`）。
+    // 第一版我传了 `0`，实测拿到 `-1`（`E_INVALID`）—— **拒得对**，是我传错了。
+    let surf = unsafe { sys4(SYS_SURFACE_CREATE, 64, 64, 0x01, 0) };
     SLOTS.surface.store(surf, Ordering::Relaxed);
 
     // ---- 3) **先试一次未 ACQUIRE 的 PRESENT** —— 应得 E_DENIED

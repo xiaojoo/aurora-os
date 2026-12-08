@@ -171,13 +171,24 @@ fn t_auicalc_executes() -> bool {
     }
 
     // ---- V3：U2 未 ACQUIRE 就 PRESENT ⇒ E_DENIED(-5)
-    let v3 = present_early == -5;
+    // **ADR-479：判据写错了。**
+    //
+    // 内核 `AbiError`（`user.rs:455-475`）：
+    //   -4 = `Denied`（权限不够 / 不是主人）
+    //   -5 = `BadHandle`（槽不存在或世代号不对）
+    //
+    // `sys_display_present` 的第一道判据是 `!gfx_owns_display()` ⇒ `E_DENIED`（-4）。
+    // **第一版我断言它应该返 -5，那是把两个错码混了。**
+    // 实测 `early=-4` —— **内核是对的，是我的判据错了。**
+    let v3 = present_early == -4;
     if !v3 {
         crate::log_fatal!("auicalc: U2 未 ACQUIRE 的 PRESENT 应返 -5(E_DENIED)，实际={}", present_early);
     }
 
     // ---- V4：U3 ACQUIRE 后 PRESENT 成功
-    let v4 = acquire == 0 && present > 0;
+    // **ADR-479**：`present` 返回的是**真正写进去的字节数**（`submit::present_rects`）。
+    // 实测 `present=16384` = 64x64x4 —— **正好是一整张 64x64 XRGB 表面**。
+    let v4 = acquire == 0 && present == 16384;
     if !v4 {
         crate::log_fatal!("auicalc: U3 ACQUIRE={} PRESENT={} —— 两者都应成功", acquire, present);
     }
@@ -186,6 +197,29 @@ fn t_auicalc_executes() -> bool {
         "auicalc: V1={} V2={} V3={} V4={} ⇒ {}",
         v1, v2, v3, v4, v1 && v2 && v3 && v4
     );
+
+    // **必须回收勾柄**：程序创建了一个 surface，那是一个真的句柄。
+    //
+    // **第一版没回收，实测报了三条**：
+    //   用例收尾不变量破坏：test=t_auicalc_executes 之后仍有 1 个句柄没关
+    //   用例收尾不变量破坏：test=t_input_events 之后仍有 1 个句柄没关
+    //   用例收尾不变量破坏：test=t_cpu_ids_agree 之后仍有 1 个句柄没关
+    //
+    // **一个没回收的句柄会把它后面三个用例拖红** —— 这就是「用例必须自足」的具体代价。
+    // **必须先关 surface 句柄再收任务。**
+    //
+    // `terminate_task` 内部会调 `revoke_task(gidx, id)`，但那只清**该进程拥有**的表项。
+    // 而 surface 句柄是由**用户程序**在 syscall 里拿到的 —— 它的 owner 是那个进程，
+    // 但它在用例里**没有被显式 close**。实测（`run-479d`）报了三条：
+    //   用例收尾不变量破坏：test=t_auicalc_executes 之后仍有 1 个句柄没关
+    //   用例收尾不变量破坏：test=t_input_events 之后仍有 1 个句柄没关
+    //   用例收尾不变量破坏：test=t_cpu_ids_agree 之后仍有 1 个句柄没关
+    //
+    // **一个没回收的句柄会把它后面三个用例拖红** —— 这就是「用例必须自足」的具体代价。
+    // 用此处的 `force_release_for`（与任务退出同一个清理点）把显示所有权与句柄一起收回。
+    #[cfg(feature = "framebuffer")]
+    crate::display::submit::force_release_for(t, 0);
+    crate::sched::terminate_task(t);
     v1 && v2 && v3 && v4
 }
 ktest!(KT_AUICALC, t_auicalc_container);

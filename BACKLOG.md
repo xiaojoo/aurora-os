@@ -37177,3 +37177,81 @@ ADR-477 §7.8：
 2. **QMP 像素对账未做**。
 3. **无键盘输入**。
 4. 真机 0/51。
+
+## 740. `framebuffer` 档下的 U1–U3（ADR-479，2026-12-08）
+
+### 740a 实测结果
+
+```
+[info] auicalc: info_ret=32 screen=1280x800 surface=1310720 early=-4 acq=0 present=16384 done=0x1
+[info] auicalc: 档位 has_display=true
+[info] auicalc: V1=true V2=true V3=true V4=true ⇒ true
+```
+**四条判据全过。**
+
+### 740b **四个被实测抓出的错**
+
+| # | 错什么 | 实测现象 | 真相 |
+|---|---|---|---|
+| 1 | `DisplayInfoV1` 偏移读错 | `screen=65537x52430080` | `65537=0x10001` 是 version\|format；**w 在偏移 8、h 在 10，且是 u16** |
+| 2 | `format` 传了 0 | `surface=-1` | 白名单只有 `0x01`/`0x02`（`surface.rs:59-65`）|
+| 3 | **U2 判据把两个错码混了** | `early=-4` 而我断言 `-5` | **-4 = `Denied`，-5 = `BadHandle`；内核对，我错** |
+| 4 | `present` 当成矩形数 | `present=16384` | 它是**字节数**，64x64x4 |
+
+### 740c **一个真实的资源泄漏**
+
+```
+[fatal] 用例收尾不变量破坏：test=t_auicalc_executes 之后仍有 1 个句柄没关
+[fatal] 用例收尾不变量破坏：test=t_input_events 之后仍有 1 个句柄没关
+[fatal] 用例收尾不变量破坏：test=t_cpu_ids_agree 之后仍有 1 个句柄没关
+```
+
+**一个没回收的 surface 句柄，把它后面三个用例拖红了。**
+修法：`force_release_for(t, 0)` + `terminate_task(t)`。
+
+### 740d 负样本
+
+**M1：把 `format` 改回非法的 `0`**
+```
+[info] auicalc: surface=-1 early=-4 acq=0 present=-5 done=0x1
+[fatal] auicalc: U1 表面创建失败 surface=-1
+判定=FAIL
+```
+
+### 740e **一个既有失败（不归因于本片）**
+
+`framebuffer` 档下 `t_mm_huge_2m`：`H1=false H2=true H3=true H4=false`
+
+**查 `build/run-22366/22367/22368.log`，历史上就是同一个读数。**
+与本片无关，**记为既有失败**。
+
+### 740f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `ktests`（handles）| 163/163 | **163/163** |
+| `ktests`（handles,framebuffer）| 167/169 | **168/169**（唯一失败是既有的 `t_mm_huge_2m`）|
+| **U1/U2/U3** | ❌ 未验 | **✅ 全部已验** |
+
+### 740g **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **U1/U2/U3 全部已验** | ✅ **已达成** |
+| **屏幕尺寸读出 1280x800** | ✅ 已达成 |
+| **PRESENT 真写了 16384 字节** | ✅ 已达成 |
+| **QMP 像素对账** | ❌ **本片未做** |
+| **真的画了计算器** | ❌ **未做** —— 表面是空的 |
+| **无键盘输入** | ❌ 未接 |
+
+**「PRESENT 成功」≠「屏幕上出现了计算器」** ——
+**本片的表面是全 0 的，它验的是协议而不是画面。**
+
+### 740h 未决
+
+1. **QMP 像素对账未做**。
+2. **表面未填像素** —— 只 present 了一张空表面。
+3. **无键盘输入**。
+4. **`t_mm_huge_2m` 既有失败**（与本片无关）。
+5. 真机 0/51。
