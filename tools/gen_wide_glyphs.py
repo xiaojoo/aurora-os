@@ -79,14 +79,20 @@ def glyph_words(font, ch):
     dy = (PIX - (bb[3] - bb[1])) // 2 - bb[1]
     d.text((0, dy), ch, fill=255, font=font, anchor="lt")
     px = img.load()
-    # **每行一个 u64**（与现有 `FONT_UI_WIDE: [[u64; 16]; N]` 一致）
-    # bit 15 = 最左像素
+    # **ADR-562：每像素 4 位 alpha，不是 1 位。**
+    #
+    # 实测：`GlyphRows::Wide(rows) => ((rows[row] >> (60 - 4 * c)) & 0xF)`
+    # —— 它从每个 u64 里读**每像素 4 位**的 alpha（16 像素 x 4 位 = 64 位）。
+    # 而 ADR-560/561 生成的是 **1 位位图** —— 那会让所有字变成锯齿。
+    #
+    # 位序：第 c 个像素在 `60 - 4*c`（c=0 是最左，c=15 是最右）。
     words = [0] * PIX
     for y in range(PIX):
         row = 0
         for x in range(PIX):
-            if px[x, y] >= 128:
-                row |= 1 << (15 - x)
+            # 取 4 位灰度（0..15）
+            a = px[x, y] >> 4
+            row |= (a & 0xF) << (60 - 4 * x)
         words[y] = row
     return words
 
