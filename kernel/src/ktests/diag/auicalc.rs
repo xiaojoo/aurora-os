@@ -211,12 +211,16 @@ fn t_auicalc_executes() -> bool {
 
     // **ADR-504**：处理过的输入事件数。
     let handled = rd(13);
+    // **ADR-507**：处理过的鼠标点击数。
+    let clicks = rd(14);
     let px_a = rd(10) as u32;
     let px_b = rd(11) as u32;
 
     crate::log_info!(
         "auicalc: info_ret={} screen={}x{} surface={} early={} acq={} present={} va={:#x} pxA={:#x} pxB={:#x} prog={} done={:#x}",
         info_ret, screen_w, screen_h, surface, present_early, acquire, present, mapped_va, px_a, px_b, progress, done
+    );
+    crate::log_info!("auicalc: handled={} clicks={}", handled, clicks
     );
 
     // ---- V1：跑到尾
@@ -310,7 +314,6 @@ fn t_auicalc_executes() -> bool {
     let has_kbd_source = cfg!(feature = "ps2-kbd");
     let has_kbd_source = cfg!(feature = "ps2-kbd");
     let w4 = if has_kbd_source { handled >= 3 } else { true };
-    crate::log_info!("auicalc: W4 detail kbd={} handled={} w4={}", has_kbd_source, handled, w4);
     if !w3 {
         crate::log_fatal!("auicalc: W3 左下(60,60) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_b);
     }

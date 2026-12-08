@@ -89,6 +89,8 @@ struct Slots {
     done: AtomicU64,
     /// **ADR-504**：处理过的输入事件数。
     handled: AtomicU64,
+    /// **ADR-507**：处理过的鼠标点击数。
+    clicks: AtomicU64,
 }
 
 /// **`#[used]` 是必须的**：没它链接器会因「没人读」把整个 `.slots` 段删掉，
@@ -125,6 +127,7 @@ static SLOTS: Slots = Slots {
     px_b: AtomicU64::new(0),
     done: AtomicU64::new(0),
     handled: AtomicU64::new(0),
+    clicks: AtomicU64::new(0),
 };
 
 // --------------------------------------------------------------------------- 系统调用
@@ -374,7 +377,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             }
         }
         // **ADR-506**：`clicks` 不要覆盖 `px_b`（那是按键格像素的被测物）。
-        SLOTS.release.store(50 + clicks, Ordering::Relaxed);
+        SLOTS.clicks.store(clicks, Ordering::Relaxed);
 
 
         // 处理过事件就用新状态重画一遍（让屏上看得到变化）。
