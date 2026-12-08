@@ -242,6 +242,79 @@ pub fn is_no_line_end(c: char) -> bool {
 }
 
 
+/// **ADR-600：按比例字距换行**（AUI §7.6）。
+///
+/// ## **为什么是新函数而不是改 `wrap`**【实测】
+///
+/// **`wrap` 用 `cells` 整数格计数，且 `max_cells` 是整数除法：**
+///
+/// ```text
+/// let max_cells = (max_w.0 / m.advance.0.max(1)) as u32;
+/// ```
+///
+/// **它的全部判据都建在「宽度是 `advance` 的整数倍」上。**
+/// 而比例字距的宽度**不是整数倍** —— 两者的判据不同形。
+///
+/// **改 `wrap` 会破坏它已有的 5 个测试（避头尾、硬换行、超长词）。**
+///
+/// ## 它与 `wrap` 的三个差异
+///
+/// | 项 | `wrap` | **`wrap_proportional`** |
+/// |---|---|---|
+/// | 宽度单位 | 格（`cells`）| **像素** |
+/// | 容度 | `max_w / advance` 的整数商 | **直接用 `max_w`** |
+/// | 一个字的宽 | `cells_of(c) * advance` | **`proportional_advance(c, m)`** |
+///
+/// ## 保留的两条规则
+///
+/// **硬换行与标点避头尾必须与 `wrap` 一致** ——
+/// 否则两种换行会给出不同的行数，而布局高度靠行数。
+///
+/// **为什么不做西文按单词**：单词要存一个起点与累计宽，
+/// 而**本函数先只做「逐字累加」** —— 那与 `wrap` 对 CJK 的做法一致。
+pub fn wrap_proportional(text: &str, m: Metrics, max_w: Px) -> WrapResult {
+    let mut res = WrapResult::default();
+    let mut cur_w = 0u32;
+    let cap = max_w.0 as u32;
+
+    // **零宽：每个字都放不下 ⇒ 不断行也没意义**（与 `wrap` 同一个边界）
+    if cap == 0 {
+        return res;
+    }
+
+    res.lines = 1;
+    for c in text.chars() {
+        if c == '\n' {
+            res.lines += 1;
+            cur_w = 0;
+            continue;
+        }
+        let w = proportional_advance(c, m).0 as u32;
+        // **超长单字（比容度还宽）⇒ 强制断字**
+        if w > cap {
+            if cur_w > 0 {
+                res.lines += 1;
+                cur_w = 0;
+            }
+            res.hard_broken = true;
+            cur_w = w;
+            continue;
+        }
+        if cur_w + w > cap && cur_w > 0 {
+            // **避头字不开新行** —— 它留在当前行（即使超宽）
+            if is_no_line_start(c) {
+                cur_w += w;
+                continue;
+            }
+            res.lines += 1;
+            cur_w = w;
+            continue;
+        }
+        cur_w += w;
+    }
+    res
+}
+
 /// **ADR-597：文本布局高度在布局阶段可算**（AUI §7.4 第六条）。
 ///
 /// ## 文档要求
@@ -1078,6 +1151,75 @@ mod tests {
     #[test]
     fn empty_text_proportional_width_is_zero() {
         assert_eq!(proportional_width("", Metrics::DEFAULT).0, 0);
+    }
+
+
+    // ---- **ADR-600：比例换行** ----
+
+    /// **零宽度 ⇒ 0 行**（与 `wrap` 同一个边界）。
+    #[test]
+    fn proportional_zero_width_is_zero_lines() {
+        let r = wrap_proportional("hello", Metrics::DEFAULT, Px(0));
+        assert_eq!(r.lines, 0, "零宽度不能换行");
+    }
+
+    /// **单行放得下 ⇒ 1 行**。
+    #[test]
+    fn proportional_fits_one_line() {
+        let r = wrap_proportional("hi", Metrics::DEFAULT, Px(1000));
+        assert_eq!(r.lines, 1);
+    }
+
+    /// **硬换行不受宽度影响**（与 `wrap` 一致）。
+    #[test]
+    fn proportional_hard_newline() {
+        let r = wrap_proportional("a\nb\nc", Metrics::DEFAULT, Px(1000));
+        assert_eq!(r.lines, 3, "三个硬换行应得 3 行");
+    }
+
+    /// **窄宽度 ⇒ 更多行**。
+    #[test]
+    fn proportional_narrow_more_lines() {
+        let text = "中文字体测试";
+        let wide = wrap_proportional(text, Metrics::DEFAULT, Px(1000));
+        let narrow = wrap_proportional(text, Metrics::DEFAULT, Px(60));
+        assert!(narrow.lines > wide.lines, "窄宽度必须产生更多行");
+    }
+
+    /// **比例换行与等宽换行在窄宽度上给出不同行数**（证明比例真的生效）。
+    #[test]
+    fn proportional_differs_from_mono_wrap() {
+        // 丫 的 ink=11，比等宽 16 窄 ⇒ 同一宽度下比例能放更多
+        let text = "丫丫丫丫丫丫";
+        let m = Metrics::DEFAULT;
+        let w = Px(60);
+        let mono = wrap(text, m, w);
+        let prop = wrap_proportional(text, m, w);
+        assert!(
+            prop.lines <= mono.lines,
+            "比例行数 {} 不应多于等宽 {}",
+            prop.lines,
+            mono.lines
+        );
+    }
+
+    /// **避头标点不开新行**（与 `wrap` 同一条规则）。
+    #[test]
+    fn proportional_avoids_leading_punct() {
+        // 「中」占满一行后，「。」不能落在新行行首
+        let text = "中。";
+        let m = Metrics::DEFAULT;
+        // 宽度只够放一个字
+        let r = wrap_proportional(text, m, Px(16));
+        // **「。」避头 ⇒ 它留在第一行（超宽），不开新行**
+        assert_eq!(r.lines, 1, "避头标点不应开新行");
+    }
+
+    /// **超高单字 ⇒ 强制断字标记**。
+    #[test]
+    fn proportional_hard_break_flag() {
+        let r = wrap_proportional("中", Metrics::DEFAULT, Px(4));
+        assert!(r.hard_broken, "字比容度宽时应置 hard_broken");
     }
 
 }

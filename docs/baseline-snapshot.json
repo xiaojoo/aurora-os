@@ -19,7 +19,7 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-08T19:39:42.635203+00:00",
+  "generated_at": "2026-12-08T19:42:45.220412+00:00",
   "host_tests": {
     "by_crate": {
       "aui-app": 11,
@@ -31,7 +31,7 @@
       "aui-input": 44,
       "aui-render": 39,
       "aui-shell": 32,
-      "aui-text": 50,
+      "aui-text": 57,
       "aui-widgets": 89,
       "aurora-shell-core": 25,
       "aurora-user-runtime": 20,
@@ -44,10 +44,10 @@
       "host-svc-unit": 49,
       "host-tcp": 132
     },
-    "count": 1181,
+    "count": 1188,
     "ignored": 0,
     "minimum": 300,
-    "names_sha256": "049a1d844369c986ee9cd87ab09ac61fc11a74d729537c4cbe5058f844883601"
+    "names_sha256": "0ef34a49201942982a9a0828ac26f43034506111c2f62639bab0d5dd420a51cc"
   },
   "miri": {
     "nightly": "nightly",
@@ -76,7 +76,7 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "bdee6f2813f7f810f2b781a1fb0ba29704f9503d",
+  "source_commit": "671f13ddd0033b21c0869871f43af0a0b2b512f5",
   "toolchain": {
     "cargo": "1.99.1"
   },
