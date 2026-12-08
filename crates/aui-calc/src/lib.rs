@@ -278,7 +278,11 @@ pub fn key_at(at: Rect, p: aui_core::Point) -> Option<CalcMsg> {
 fn key_msg(row: u16, col: u16) -> Option<CalcMsg> {
     let idx = row * KEY_COLS + col;
     if idx < 9 {
-        return Some(CalcMsg::Digit((idx + 1) as u8));
+        // **ADR-541：与 `auicalc` 的现有映射一致 —— 第 0 行是 9/8/7（计算器惯例）。**
+        //
+        // 实测（ADR-541）：`auicalc` 原来自己写了一套 `9 - (row*3+col)`，
+        // 而本函数写的是 `idx + 1` —— **两套对同一布局给出不同按键。**
+        return Some(CalcMsg::Digit((9 - idx) as u8));
     }
     None
 }
@@ -818,7 +822,8 @@ mod tests {
         let win = rect(0, 0, WIN_W, WIN_H);
         let ix = 8u16;
         let iy = 8u16;
-        let mut expected = 1u8;
+        // **ADR-541**：第 0 行是 9/8/7。
+        let mut expected = 9u8;
         let mut row = 0u16;
         while row < 3 {
             let mut col = 0u16;
@@ -832,7 +837,7 @@ mod tests {
                     "格子({},{}) 中心应命中数字 {}",
                     row, col, expected
                 );
-                expected += 1;
+                expected -= 1;
                 col += 1;
             }
             row += 1;

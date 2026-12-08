@@ -447,25 +447,16 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         }
         let _ = unsafe { sys0(SYS_INPUT_RELEASE) };
         SLOTS.handled.store(handled, Ordering::Relaxed);
-        // **ADR-506：鼠标点击 → 按键格 → 计算器。**
+        // **ADR-541：点击交给 `aui_calc::key_at` —— 布局只算一处。**
         //
-        // 布局来自 `aui_calc::render`：内区从 (8,8) 起，
-        // 显示行高 48，按键格 64x64、三列三行。
-        // 所以按键格的左上角 = (8 + 64*col, 8 + 48 + 64*row)。
+        // 实测（ADR-540/541）：这里原来自己算了一套布局（`(cx-8, cy-48-8)` + `9-(row*3+col)`），
+        // 而 `aui_calc::key_at` 也算了一套 —— **两处各算就是 ADR-521 漂移的病因。**
+        // 现在只调它。
         let mut clicks = 0u64;
         if let Some((cx, cy)) = click_xy {
-            let (ix, iy) = (cx as i64 - 8, cy as i64 - 48 - 8);
-            if ix >= 0 && iy >= 0 {
-                let col = (ix / 64) as u32;
-                let row = (iy / 64) as u32;
-                if col < 3 && row < 3 {
-                    // 键盘布局：第 0 行 = 7/8/9，第 1 行 = 4/5/6，第 2 行 = 1/2/3。
-                    let digit = 9 - (row * 3 + col);
-                    let m = aui_calc::CalcMsg::Digit(digit as u8);
-                    if aui_calc::handle(&mut calc2, m) {
-                        clicks += 1;
-                    }
-                }
+            let p = aui_core::Point { x: aui_core::Px(cx as u16), y: aui_core::Px(cy as u16) }
+            ; if let Some(m) = aui_calc::key_at(area2, p) {
+                if aui_calc::handle(&mut calc2, m) { clicks += 1; }
             }
         }
         // **ADR-506**：`clicks` 不要覆盖 `px_b`（那是按键格像素的被测物）。
