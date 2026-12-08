@@ -74,6 +74,9 @@ static PKT_LEN: AtomicUsize = AtomicUsize::new(3);
 static PKT_IDX: AtomicUsize = AtomicUsize::new(0);
 static BAD_SYNC: AtomicUsize = AtomicUsize::new(0);
 static PACKETS: AtomicUsize = AtomicUsize::new(0);
+/// **ADR-514**：累计收到的**字节数**。用来反推包长：
+/// 包数×3 与 包数×4 哪一个对得上，就能知道设备实际发的是几字节包。
+static BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// 一次按下事件的记录（由 ISR 写、任务上下文取走打印）。
 static CLICK_X: AtomicI32 = AtomicI32::new(0);
@@ -222,6 +225,7 @@ pub fn isr() -> bool {
         return false;
     }
     let b = in8(KBD_DATA);
+    BYTES.fetch_add(1, Ordering::Relaxed);
     let idx = PKT_IDX.load(Ordering::Relaxed);
     PKT[idx].store(b, Ordering::Relaxed);
     // **ADR-513**：包长由 `PKT_LEN` 决定，不是写死的 3。
@@ -320,12 +324,14 @@ pub fn take_click() -> Option<(i32, i32)> {
     Some((CLICK_X.load(Ordering::Relaxed), CLICK_Y.load(Ordering::Relaxed)))
 }
 
-pub fn stats() -> (usize, usize, usize, usize) {
+pub fn stats() -> (usize, usize, usize, usize, usize, usize) {
     (
         PACKETS.load(Ordering::Relaxed),
         BAD_SYNC.load(Ordering::Relaxed),
         CLICKS.load(Ordering::Relaxed),
         PKT_IDX.load(Ordering::Relaxed),
+        BYTES.load(Ordering::Relaxed),
+        PKT_LEN.load(Ordering::Relaxed),
     )
 }
 

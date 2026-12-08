@@ -3109,3 +3109,48 @@ fn t_mouse_wheel_decode() -> bool {
 }
 
 ktest!(KT_MOUSE_WHEEL_DECODE, t_mouse_wheel_decode);
+
+// ---------------------------------------------------------------------------
+// **ADR-514**：用**字节数与包数的比值**反推本机鼠标的包长。
+//
+// ## 为什么要这一条
+//
+// ADR-513 里设备 ID 读到 0x00（超时），于是「本机鼠标到底发 3 字节还是 4 字节」悬而未决。
+// **没有这个数字，后面的滚轮接线全是在猜。**
+//
+// 判据只看**已收到的字节数与包数**的关系，不依赖设备 ID：
+//
+// - BYTES == PACKETS * 4 ⇒ 设备已在发 4 字节包
+// - BYTES == PACKETS * 3 ⇒ 3 字节包
+// - 两者都不对 ⇒ **说明还没有一个完整包**（刚开机就跑这条）
+//
+// 所以它**不能拿来当「一定要满足」的硬判据** —— 它的作用是**把悬案变成一个读数**。
+// 判据本身只验「两个计数器是否自洽」：BYTES 必须能被 PACKETS 整除。
+fn t_mouse_packet_len_probe() -> bool {
+    use crate::input::mouse;
+
+    let (packets, bad_sync, clicks, idx, bytes, pkt_len) = mouse::stats();
+
+    // **自洽性**：字节数必须能被包数整除。
+    // 这一条不假设包长是 3 还是 4 —— 它只说「不能有半个包」。
+    let consistent = if packets == 0 { true } else { bytes % packets == 0 };
+
+    // 推导出来的实际包长（0 = 还没数据）。
+    let actual_len = if packets == 0 { 0 } else { bytes / packets };
+
+    crate::log_info!(
+        "mouse: 判据 包长探针 packets={} bytes={} 实际包长={} 注册包长={} idx={} bad={} clicks={} （packets=0 表示本轮无鼠标活动，不是故障）",
+        packets, bytes, actual_len, pkt_len, idx, bad_sync, clicks
+    );
+
+    if !consistent {
+        crate::log_fatal!(
+            "mouse: 判据不成立 字节数 {} 不能被包数 {} 整除（不应存在半个包）",
+            bytes, packets
+        );
+        return false;
+    }
+    true
+}
+
+ktest!(KT_MOUSE_PACKET_LEN_PROBE, t_mouse_packet_len_probe);
