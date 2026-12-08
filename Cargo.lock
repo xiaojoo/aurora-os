@@ -32,6 +32,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aui-widgets"
+version = "0.0.0"
+dependencies = [
+ "aui-core",
+]
+
+[[package]]
 name = "aurora-capture"
 version = "0.0.0"
 
