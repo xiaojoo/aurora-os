@@ -1449,4 +1449,42 @@ mod tests {
         assert_eq!(c.window_rect(999), None);
     }
 
+
+    // ---- **ADR-550：`raise` 会改变窗口 id** ----
+
+    /// **本片验一个真实的陷阱：`raise` 移动数组元素，所以 id 会变。**
+    ///
+    /// 这一条**不是验功能，是验现状** —— 它把一个容易被忽略的行为固定下来，
+    /// 以便 Alt-Tab 的接线代码知道要重新取列表。
+    #[test]
+    fn raise_moves_window_ids() {
+        static PX: [u32; 4] = [1, 2, 3, 4];
+        let mut c = Compositor::new(0xFF00_0000);
+        let a = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        let b = c.add_window(rect(10, 0, 2, 2)).unwrap();
+        let d = c.add_window(rect(20, 0, 2, 2)).unwrap();
+        assert!(c.commit(a, Surface { pixels: &PX, stride: 2, opaque: true }));
+        assert!(c.commit(b, Surface { pixels: &PX, stride: 2, opaque: true }));
+        assert!(c.commit(d, Surface { pixels: &PX, stride: 2, opaque: true }));
+
+        // 提上 a 之前：a 在 id 0，b 在 1，d 在 2
+        assert_eq!(c.window_rect(a).unwrap().origin.x.0, 0);
+        assert_eq!(c.window_rect(b).unwrap().origin.x.0, 10);
+        assert_eq!(c.window_rect(d).unwrap().origin.x.0, 20);
+
+        // **提上 a** —— 它被挪到最后
+        assert!(c.raise(a));
+
+        // **现在 id 0 是原来的 b（x=10），id 2 是原来的 a（x=0）**
+        assert_eq!(c.window_rect(0).unwrap().origin.x.0, 10, "raise 后 id 0 已不是原来那个窗口");
+        assert_eq!(c.window_rect(2).unwrap().origin.x.0, 0, "raise 后 a 在 id 2");
+
+        // **这意味着：任何缓存过的 id 在 raise 后都不可信**
+        let mut buf = [0usize; 8];
+        let n = c.live_windows(&mut buf);
+        assert_eq!(n, 3);
+        // 新的列表里 id 仍是 0,1,2 —— 但它们指向的窗口已经换过了
+        assert_eq!(&buf[..3], &[0, 1, 2]);
+    }
+
 }
