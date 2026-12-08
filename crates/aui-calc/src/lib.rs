@@ -1999,4 +1999,27 @@ mod tests {
         // **字节数 = 像素数 × 4**
         assert_eq!(ct.bytes(), ct.pixels() * 4);
     }
+
+    /// **ADR-658：`render()` 在 (40,88) 必须画出按键格色。**
+    ///
+    /// 实测（ADR-657）：`framebuffer` 档下读回 `pxB=0xff202020`（背景），
+    /// 而 (40,88) 落在第一个按键格 (8,56)..(72,120) 内 —— 应为 `0xFF40_4040`。
+    #[test]
+    fn render_draws_key_cell_at_40_88() {
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let c = Calc::new();
+        let st = render(&mut t, calc_win(), &c, Colors {
+            bg: 0xFF20_2020,
+            fg: 0xFFE0_E0E0,
+            key_bg: 0xFF40_4040,
+            accent: 0xFF10_3060,
+        });
+        // **它必须写了东西**
+        assert!(st.spans > 0);
+        // **而 (40,88) 必须是按键格色**
+        let px = buf[88 * (WIN_W as usize) + 40];
+        assert_eq!(px, 0xFF40_4040, "(40,88) 应为按键格色，实际={:#x}", px);
+    }
+
 }
