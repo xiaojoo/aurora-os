@@ -11010,6 +11010,48 @@ def check_doc_numbers() -> list[str]:
         return [(proc.stdout + proc.stderr).strip() or "baseline 门禁非零退出"]
     return []
 
+def check_host_ui_inventory() -> list[str]:
+    """ADR-644: AUI 9.1 的模块数与行数必须与实测一致。"""
+    """
+    实测（ADR-643）：那张表写着 12 个纯逻辑模块、5382 行，
+    而实际是 14 个模块、6792 行。文档会过期，而过期的数字比没有数字更坏。
+    """
+    import re
+    bad: list[str] = []
+    src = ROOT / "crates" / "host-ui" / "src"
+    if not src.is_dir():
+        return ["缺 crates/host-ui/src"]
+    files = sorted(src.glob("*.rs"))
+    total = pure = stdm = slint = 0
+    for f in files:
+        txt = f.read_text(encoding="utf-8", errors="replace")
+        n = txt.count(chr(10)) + 1
+        total += n
+        if "slint::" in txt:
+            slint += n
+        elif "std::" in txt:
+            stdm += n
+        else:
+            pure += n
+    doc = ROOT / "docs" / "design" / "AUI方案-图形栈与界面框架详细文档-整理稿.md"
+    if not doc.is_file():
+        return ["缺 AUI 整理稿"]
+    d = doc.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"(\d+) 个模块，([\d ]+) 行", d)
+    if not m:
+        bad.append("9.1 找不到 N 个模块 M 行 这一句")
+    else:
+        dn = int(m.group(1))
+        dl = int(m.group(2).replace(" ", ""))
+        if dn != len(files):
+            bad.append(f"9.1 写 {dn} 个模块，实测 {len(files)} 个")
+        if dl != total:
+            bad.append(f"9.1 写 {dl} 行，实测 {total} 行")
+    if pure + stdm + slint != total:
+        bad.append(f"三类之和 {pure}+{stdm}+{slint} != 总数 {total}")
+    return bad
+
+
 def check_aurorafs_format() -> list[str]:
     proc = subprocess.run([sys.executable, str(ROOT / "tools" / "aurorafs_verify.py"), "--self-test"],
                           cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
@@ -11100,6 +11142,8 @@ def do_check(elf: Path | None) -> int:
         "check-kernel-build": lambda: check_kernel_build(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
+        # **ADR-644**: host-ui 模块数与行数必须与 9.1 一致。
+        "check-host-ui-inventory": lambda: check_host_ui_inventory(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),
         "check-aurorafs-format": lambda: check_aurorafs_format(),
         "check-perf-compare": lambda: check_perf_compare(),

@@ -704,13 +704,13 @@ trait PixelTarget {
 
 ### 9.1 迁移对应表
 
-| 现状(实测) | 拆成 | 说明 |
+| **现状(实测 2026-12-09)** | 拆成 | 说明 |
 |---|---|---|
-| 12 个纯逻辑模块,5 382 行 | aui-logic(no_std + alloc)或各应用 crate 的 logic 子模块 | 实测:只有 files.rs 用 std::collections(是 BTreeMap),是 no_std 的 alloc::collections::BTreeMap 直接可用 |
-| files.rs 与真实文件系统耦合 | 抽 trait Vfs;宿主用内存实现,Aurora 用 syscall 实现 | 这是唯一需要真改结构的模块 |
-| main.rs(1 196 行) | host-shell(Windows,保留 Slint) | 保持现状,不是迁移对象 |
-| photos.rs(188 行) | 图像解码留逻辑层,slint::Image 转换留 host-shell | 拆 2 个文件 |
-| ui/**/*.slint(13 788 行) | 线 A 验证期不动;线 B 期间作为视觉基线 | 两条线都不删 |
+| **14 个模块，6 792 行** | 见下面的三类（三类之和 = 3 513 + 1 893 + 1 386 = 6 792）| **上一版写的「12 个、 5 382 行」已过期** |
+| **7 个纯逻辑模块**（browser/calc/desktop/editor/lunar/mail/maps，**3 513 行**）| `aui-logic`(no_std + alloc) 或各应用 crate 的 logic 子模块 | **它们不用 `slint::`，也不用 `std::`** |
+| **5 个用 `std::` 的模块**（dock/files/model/monitor/store，1 893 行）| 同上，但**需先抽掉 std 依赖** | `files.rs` 与真实文件系统耦合，是唯一需真改结构的 |
+| **2 个用 `slint::` 的模块**（main/photos，1 386 行）| `host-shell`（Windows，保留 Slint）| **不是迁移对象** |
+| `ui/**/*.slint` | 线 A 验证期不动；线 B 期间作为视觉基线 | 两条线都不删 |
 | crates/host-svc / host-fw / host-tcp / host-aurorafs / host-initramfs / host-pvclock | 不动 | 与 UI 无关 |
 
 ### 9.2 迁移门禁与前置要求
