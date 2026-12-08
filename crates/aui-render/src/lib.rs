@@ -305,6 +305,80 @@ pub fn execute<T: PixelTarget>(target: &mut T, cmds: &[DrawCmd]) -> ExecStats {
     }
     stats
 }
+// ---------------------------------------------------------------------------
+// **ADR-582：裁剪执行 —— 只刷重绘区**（AUI §7.5）
+//
+// ## ADR-581 留下的问题
+//
+// **`repaints_from_diffs` 算出了哪些矩形要重绘，但 `execute` 不接受它。**
+//
+// ## 三个边界，每个都是一个 bug 源
+//
+// | 情形 | 处理 |
+// |---|---|
+// | 矩形完全在裁剪外 | **一个像素都不写** |
+// | 矩形部分在裁剪内 | **只写交集那一块** |
+// | 矩形完全在裁剪内 | 照常写 |
+//
+// **第二条是本函数存在的理由**：若只做「全在内 / 全在外」两分，
+// 那一个距离边界只差 1px 的矩形会被整个丢掉 —— **那是一条没刷的边**。
+
+/// **ADR-582**：在一个裁剪矩形内执行绘制命令**（只写交集）**。
+///
+/// ## 它与 `execute` 的关系
+///
+/// **`execute` = `execute_clipped` 传入一个无穷大的裁剪框。**
+/// 两个函数共享同一份逻辑，**不会漂开**。
+///
+/// ## 为什么裁剪框是 `Rect` 而不是四个数
+///
+/// **四个数会让调用方自己算 `x+w`**，而那正是 `Px::add` 饱和语义
+/// 要保护的地方。用 `Rect` 就能复用同一套边界处理。
+pub fn execute_clipped<T: PixelTarget>(
+    target: &mut T,
+    cmds: &[DrawCmd],
+    clip: aui_core::Rect,
+) -> ExecStats {
+    let mut stats = ExecStats::default();
+    // 裁剪框的边界（**已饱和**，不会回绕）
+    let cx0 = clip.origin.x.0;
+    let cx1 = clip.origin.x.add(clip.w).0;
+    let cy0 = clip.origin.y.0;
+    let cy1 = clip.origin.y.add(clip.h).0;
+    // **空裁剪 ⇒ 一个像素都不写**
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return stats;
+    }
+    for cmd in cmds {
+        match *cmd {
+            DrawCmd::FillRect { rect, rgba } => {
+                let rx0 = rect.origin.x.0;
+                let rx1 = rect.origin.x.add(rect.w).0;
+                let ry0 = rect.origin.y.0;
+                let ry1 = rect.origin.y.add(rect.h).0;
+                // **交集**
+                let x0 = if rx0 > cx0 { rx0 } else { cx0 };
+                let x1 = if rx1 < cx1 { rx1 } else { cx1 };
+                let y0 = if ry0 > cy0 { ry0 } else { cy0 };
+                let y1 = if ry1 < cy1 { ry1 } else { cy1 };
+                // **交集为空 ⇒ 不写**（但仍算「走了一遍」）
+                if x0 < x1 && y0 < y1 {
+                    let mut y = y0;
+                    while y < y1 {
+                        target.fill_span(y, x0, x1, rgba);
+                        y += 1;
+                    }
+                }
+                stats.rects = stats.rects.saturating_add(1);
+            }
+            DrawCmd::Blit { .. } => {
+                stats.blits_skipped = stats.blits_skipped.saturating_add(1);
+            }
+        }
+    }
+    stats
+}
+
 /// **ADR-469**：文本样式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextStyle {
@@ -1104,6 +1178,138 @@ mod tests {
         let mut t = MemoryTarget::new(&mut buf, 8, 32, 8);
         let stats = draw_text(&mut t, "", aui_core::Point { x: Px(0), y: Px(0) }, TextStyle::fg(0xFF_FF_FF_FF));
         assert_eq!(stats, DrawTextStats::default());
+    }
+
+
+    // ---- **ADR-582：裁剪执行** ----
+
+    /// 造一块 8x8 的靶，全部初始为 0，返回 (buf, 写入区)。
+    fn blank() -> [u32; 64] {
+        [0u32; 64]
+    }
+
+    /// **完全在裁剪外的矩形：一个像素都不写**。
+    #[test]
+    fn rect_outside_clip_writes_nothing() {
+        let mut buf = blank();
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            let cmds = [DrawCmd::FillRect {
+                rect: Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(4), h: Px(4) },
+                rgba: 0xFF00_00FF,
+            }];
+            // 裁剪框在右下角
+            let clip = Rect { origin: aui_core::Point { x: Px(6), y: Px(6) }, w: Px(2), h: Px(2) };
+            let s = execute_clipped(&mut t, &cmds, clip);
+            assert_eq!(s.rects, 1, "仍算走了一遍");
+        }
+        assert!(buf.iter().all(|&p| p == 0), "裁剪外不能写任何像素");
+    }
+
+    /// **完全在裁剪内的矩形：照常写**。
+    #[test]
+    fn rect_inside_clip_writes_all() {
+        let mut buf = blank();
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            let cmds = [DrawCmd::FillRect {
+                rect: Rect { origin: aui_core::Point { x: Px(1), y: Px(1) }, w: Px(2), h: Px(2) },
+                rgba: 0xFF00_00FF,
+            }];
+            let clip = Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(8), h: Px(8) };
+            execute_clipped(&mut t, &cmds, clip);
+        }
+        // (1,1) (2,1) (1,2) (2,2) 四个像素
+        assert_eq!(buf[1 * 8 + 1], 0xFF00_00FF);
+        assert_eq!(buf[1 * 8 + 2], 0xFF00_00FF);
+        assert_eq!(buf[2 * 8 + 1], 0xFF00_00FF);
+        assert_eq!(buf[2 * 8 + 2], 0xFF00_00FF);
+        assert_eq!(buf[0], 0, "别处不能写");
+    }
+
+    /// **部分相交：只写交集**（本片存在的理由）。
+    #[test]
+    fn partial_overlap_writes_intersection_only() {
+        let mut buf = blank();
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            // 矩形 (0,0) 4x4，裁剪 (2,2) 2x2 → 交集 (2,2) 2x2
+            let cmds = [DrawCmd::FillRect {
+                rect: Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(4), h: Px(4) },
+                rgba: 0xFFFF_FFFF,
+            }];
+            let clip = Rect { origin: aui_core::Point { x: Px(2), y: Px(2) }, w: Px(2), h: Px(2) };
+            execute_clipped(&mut t, &cmds, clip);
+        }
+        // 交集内的 4 个像素
+        assert_eq!(buf[2 * 8 + 2], 0xFFFF_FFFF);
+        assert_eq!(buf[2 * 8 + 3], 0xFFFF_FFFF);
+        assert_eq!(buf[3 * 8 + 2], 0xFFFF_FFFF);
+        assert_eq!(buf[3 * 8 + 3], 0xFFFF_FFFF);
+        // 交集外（但在原矩形内）不能写
+        assert_eq!(buf[0], 0, "(0,0) 在裁剪外");
+        assert_eq!(buf[1 * 8 + 1], 0, "(1,1) 在裁剪外");
+    }
+
+    /// **空裁剪 ⇒ 一个像素都不写**。
+    #[test]
+    fn empty_clip_writes_nothing() {
+        let mut buf = blank();
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            let cmds = [DrawCmd::FillRect {
+                rect: Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(8), h: Px(8) },
+                rgba: 0xFFFF_FFFF,
+            }];
+            let clip = Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(0), h: Px(0) };
+            execute_clipped(&mut t, &cmds, clip);
+        }
+        assert!(buf.iter().all(|&p| p == 0), "空裁剪不能写");
+    }
+
+    /// **写出的像素数 = 交集面积**（量化验证）。
+    #[test]
+    fn written_pixels_equal_intersection_area() {
+        let mut buf = blank();
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            // 矩形 (0,0) 6x6，裁剪 (3,3) 5x5 → 交集 (3,3) 到 (5,5) = 3x3 = 9
+            let cmds = [DrawCmd::FillRect {
+                rect: Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(6), h: Px(6) },
+                rgba: 0x0000_00FF,
+            }];
+            let clip = Rect { origin: aui_core::Point { x: Px(3), y: Px(3) }, w: Px(5), h: Px(5) };
+            execute_clipped(&mut t, &cmds, clip);
+        }
+        let written = buf.iter().filter(|&&p| p != 0).count();
+        assert_eq!(written, 9, "交集 3x3 = 9 个像素");
+    }
+
+    /// **不带裁剪的 `execute` 与带全屏裁剪的 `execute_clipped` 等价**。
+    #[test]
+    fn full_clip_matches_plain_execute() {
+        let cmds = [
+            DrawCmd::FillRect {
+                rect: Rect { origin: aui_core::Point { x: Px(1), y: Px(1) }, w: Px(3), h: Px(3) },
+                rgba: 0x1234_5678,
+            },
+            DrawCmd::FillRect {
+                rect: Rect { origin: aui_core::Point { x: Px(2), y: Px(2) }, w: Px(2), h: Px(2) },
+                rgba: 0x8765_4321,
+            },
+        ];
+        let mut a = blank();
+        let mut b = blank();
+        {
+            let mut t = MemoryTarget::new(&mut a, 8, 8, 8);
+            execute(&mut t, &cmds);
+        }
+        {
+            let mut t = MemoryTarget::new(&mut b, 8, 8, 8);
+            let clip = Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(8), h: Px(8) };
+            execute_clipped(&mut t, &cmds, clip);
+        }
+        assert_eq!(a, b, "全屏裁剪必须与不裁剪完全一致");
     }
 
 }
