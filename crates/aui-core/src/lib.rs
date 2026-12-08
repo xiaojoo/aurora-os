@@ -506,9 +506,12 @@ impl A11y {
 // 那在大多数情况下对，**但当两个类型的子节点结构不同时会出错**。
 
 /// **ADR-579**：一个节点的类型（用于差异比对）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NodeKind {
     /// 分组容器（不自己画，只包子节点）。
+    ///
+    /// **ADR-606：它是 `Default`** —— 组件树删除节点时需要一个「什么都不是」的值。
+    #[default]
     Group,
     /// 文本。
     Text,
@@ -1152,6 +1155,162 @@ impl IdleBudget {
             None => false,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// **ADR-606：第二棵树 —— 组件树（Widget）**（AUI §7.3）
+//
+// 文档 553 行：
+//
+// > 组件树(Widget/Element) | `aui-core` | 与 View 做差异比对，**只更新变化节点**
+//
+// ## 它与第一棵树的区别
+//
+// | 树 | 生命周期 | 归谁 |
+// |---|---|---|
+// | `ViewTree`（第一棵）| **每次状态变化重新生成** | 应用代码 |
+// | **`WidgetTree`（第二棵）** | **持久存在，只被差异更新** | **`aui-core`** |
+//
+// **第一棵是「描述」，第二棵是「实体」。**
+//
+// ## 为什么不能直接用 View 树当组件树
+//
+// **因为 View 树每帧都被重新生成——它里面装不下「持久状态」。**
+//
+// | 状态 | 存在哪 |
+// |---|---|
+// | 当前点击态 | **必须在组件树**（View 每帧都新）|
+// | 悬停计时 | 同上 |
+// | 动画进度 | 同上 |
+//
+// ## 本片只做最小一步
+//
+// **一个持久的节点数组 + 一个「按差异更新」的函数。**
+// **不做布局、不做绘制、不做状态机** —— 那些是后续分片。
+
+/// **ADR-606**：组件树的一个节点**（第二棵树）**。
+///
+/// **它比 `ViewNode` 多两个字段**：
+///
+/// | 字段 | 为什么组件树需要而 View 树不需要 |
+/// |---|---|
+/// | `rect` | **布局结果存在这里**（View 树只说「是什么」）|
+/// | `dirty` | **它是「只更新变化节点」的载体** |
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct WidgetNode {
+    /// 节点类型。
+    pub kind: NodeKind,
+    /// 内容标识（与 `ViewNode.payload` 同义）。
+    pub payload: u64,
+    /// **布局结果**（组件树才有）。
+    pub rect: Rect,
+    /// **本次更新后是否需要重绘**。
+    pub dirty: bool,
+    /// 稳定标识（与 `ViewNode.key` 同义）。
+    pub key: u32,
+}
+
+/// **ADR-606**：组件树上一次差异更新的读数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WidgetUpdate {
+    /// 被比较的节点数。
+    pub compared: usize,
+    /// **真正被更新的节点数**（`Changed`/`Added`/`Replaced`）。
+    pub updated: usize,
+    /// **被删除的节点数**（`Removed`）。
+    pub removed: usize,
+    /// **未变的节点数**（`Same`）。
+    pub unchanged: usize,
+}
+
+impl WidgetUpdate {
+    /// **有多少比例的节点真的变了**（百分比）。
+    ///
+    /// **`compared == 0` 时返 0** —— 没比过就不能说「变了多少」。
+    pub const fn changed_pct(&self) -> u32 {
+        if self.compared == 0 {
+            return 0;
+        }
+        ((self.updated as u64 * 100) / self.compared as u64) as u32
+    }
+}
+
+/// **ADR-606**：把 View 树的差异**应用到**组件树上**（AUI §7.3 第二棵）。
+///
+/// ## 它做什么
+///
+/// **逐位看 `Diff`，只对真正变了的节点动手。**
+///
+/// | `Diff` | 对组件树的动作 |
+/// |---|---|
+/// | `Same` | **不动**（`dirty = false`）|
+/// | `Changed` | 更新 `payload`，`dirty = true` |
+/// | `Added` | 从 `ViewNode` 建一个新节点，`dirty = true` |
+/// | `Replaced` | 同 `Added`（类型变了 = 整个重建）|
+/// | `Removed` | **标记为零节点**，`dirty = true` |
+///
+/// ## 一个必须裁决的边界
+///
+/// **`Removed` 不能把数组缩短** —— 那会让后面所有下标都变。
+///
+/// **本片用「标记为零节点 + `dirty`」，真正的回收留给布局层。**
+///
+/// ## 为什么要传 `rects`
+///
+/// **`ViewNode` 不存布局结果（那是第三棵树的事），**
+/// **而组件节点需要一个矩形才能被绘制。**
+/// 本片让调用方把已算好的矩形传进来 —— **不在这里重算布局**。
+pub fn update_widget_tree(
+    tree: &mut [WidgetNode],
+    view: ViewTree,
+    diffs: &[Diff],
+    rects: &[Rect],
+) -> WidgetUpdate {
+    let mut u = WidgetUpdate::default();
+    let n = if tree.len() < diffs.len() { tree.len() } else { diffs.len() };
+    let mut i = 0usize;
+    while i < n {
+        u.compared += 1;
+        match diffs[i] {
+            Diff::Same => {
+                // **不动内容，但要清掉上一次的 dirty**
+                tree[i].dirty = false;
+                u.unchanged += 1;
+            }
+            Diff::Changed => {
+                if let Some(v) = view.node(i) {
+                    tree[i].payload = v.payload;
+                    tree[i].kind = v.kind;
+                }
+                if let Some(r) = rects.get(i) {
+                    tree[i].rect = *r;
+                }
+                tree[i].dirty = true;
+                u.updated += 1;
+            }
+            Diff::Added | Diff::Replaced => {
+                if let Some(v) = view.node(i) {
+                    tree[i] = WidgetNode {
+                        kind: v.kind,
+                        payload: v.payload,
+                        rect: rects.get(i).copied().unwrap_or_default(),
+                        dirty: true,
+                        key: v.key,
+                    };
+                }
+                u.updated += 1;
+            }
+            Diff::Removed => {
+                // **不缩短数组** —— 只标记
+                tree[i] = WidgetNode::default();
+                tree[i].dirty = true;
+                u.removed += 1;
+                u.updated += 1;
+            }
+        }
+        i += 1;
+    }
+    u
 }
 
 /// 矩形（左上角 + 尺寸）。
@@ -2621,6 +2780,131 @@ mod tests {
     fn idle_constant_is_16_pixels() {
         assert_eq!(G11_IDLE_BYTES_PER_SEC_MAX, 64);
         assert_eq!(G11_IDLE_BYTES_PER_SEC_MAX / 4, 16, "64 字节 = 16 个 u32 像素");
+    }
+
+
+    // ---- **ADR-606：组件树（第二棵）** ----
+
+    fn wn(kind: NodeKind, payload: u64) -> WidgetNode {
+        WidgetNode { kind, payload, rect: Rect::default(), dirty: false, key: 0 }
+    }
+
+    fn vn(kind: NodeKind, payload: u64) -> ViewNode {
+        ViewNode { kind, payload, first_child: 0, child_count: 0, key: 0 }
+    }
+
+    /// **`Same` 不动内容，且清掉上一次的 dirty**。
+    #[test]
+    fn widget_same_clears_dirty() {
+        let mut tree = [wn(NodeKind::Text, 7)];
+        tree[0].dirty = true;   // 上一次的脏
+        let view_nodes = [vn(NodeKind::Text, 7)];
+        let diffs = [Diff::Same];
+        let u = update_widget_tree(&mut tree, ViewTree::new(&view_nodes), &diffs, &[]);
+        assert!(!tree[0].dirty, "Same 必须清掉 dirty");
+        assert_eq!(tree[0].payload, 7, "内容不变");
+        assert_eq!(u.unchanged, 1);
+        assert_eq!(u.updated, 0);
+    }
+
+    /// **`Changed` 只更新那一个节点**。
+    #[test]
+    fn widget_changed_updates_only_that() {
+        let mut tree = [wn(NodeKind::Text, 1), wn(NodeKind::Rect, 2)];
+        let view_nodes = [vn(NodeKind::Text, 9), vn(NodeKind::Rect, 2)];
+        let diffs = [Diff::Changed, Diff::Same];
+        let u = update_widget_tree(&mut tree, ViewTree::new(&view_nodes), &diffs, &[]);
+        assert_eq!(tree[0].payload, 9, "第一个应被更新");
+        assert!(tree[0].dirty);
+        assert_eq!(tree[1].payload, 2, "第二个不动");
+        assert!(!tree[1].dirty);
+        assert_eq!(u.updated, 1);
+        assert_eq!(u.unchanged, 1);
+    }
+
+    /// **`Added` 从 View 建新节点**。
+    #[test]
+    fn widget_added_builds_from_view() {
+        let mut tree = [WidgetNode::default()];
+        let view_nodes = [vn(NodeKind::Icon, 42)];
+        let diffs = [Diff::Added];
+        let u = update_widget_tree(&mut tree, ViewTree::new(&view_nodes), &diffs, &[]);
+        assert_eq!(tree[0].kind, NodeKind::Icon);
+        assert_eq!(tree[0].payload, 42);
+        assert!(tree[0].dirty);
+        assert_eq!(u.updated, 1);
+    }
+
+    /// **`Replaced` 也整个重建**（类型变了）。
+    #[test]
+    fn widget_replaced_rebuilds() {
+        let mut tree = [wn(NodeKind::Text, 1)];
+        let view_nodes = [vn(NodeKind::Image, 5)];
+        let diffs = [Diff::Replaced];
+        update_widget_tree(&mut tree, ViewTree::new(&view_nodes), &diffs, &[]);
+        assert_eq!(tree[0].kind, NodeKind::Image, "类型必须换掉");
+        assert_eq!(tree[0].payload, 5);
+    }
+
+    /// **`Removed` 不缩短数组 —— 只标记**。
+    #[test]
+    fn widget_removed_marks_not_shrinks() {
+        let mut tree = [wn(NodeKind::Text, 1), wn(NodeKind::Text, 2)];
+        let view_nodes = [vn(NodeKind::Text, 1)];
+        let diffs = [Diff::Same, Diff::Removed];
+        let u = update_widget_tree(&mut tree, ViewTree::new(&view_nodes), &diffs, &[]);
+        assert_eq!(tree.len(), 2, "数组长度不能变");
+        assert_eq!(tree[1].payload, 0, "已删节点应被零化");
+        assert!(tree[1].dirty);
+        assert_eq!(u.removed, 1);
+    }
+
+    /// **`rects` 被应用到变化的节点上**。
+    #[test]
+    fn widget_rects_applied() {
+        let mut tree = [wn(NodeKind::Rect, 1)];
+        let view_nodes = [vn(NodeKind::Rect, 1)];
+        let diffs = [Diff::Changed];
+        let r = [Rect { origin: Point { x: Px(10), y: Px(20) }, w: Px(30), h: Px(40) }];
+        update_widget_tree(&mut tree, ViewTree::new(&view_nodes), &diffs, &r);
+        assert_eq!(tree[0].rect.origin.x.0, 10);
+        assert_eq!(tree[0].rect.w.0, 30);
+    }
+
+    /// **`changed_pct` 计算正确，且 compared=0 时为 0**。
+    #[test]
+    fn widget_changed_pct() {
+        let u = WidgetUpdate { compared: 4, updated: 1, removed: 0, unchanged: 3 };
+        assert_eq!(u.changed_pct(), 25);
+        let z = WidgetUpdate::default();
+        assert_eq!(z.changed_pct(), 0, "没比过就是 0");
+    }
+
+    /// **一次真实的差异更新：只有少数节点被更新**。
+    #[test]
+    fn widget_real_update_touches_few() {
+        let mut tree = [
+            wn(NodeKind::Group, 0),
+            wn(NodeKind::Text, 1),
+            wn(NodeKind::Rect, 2),
+            wn(NodeKind::Icon, 3),
+        ];
+        let view_nodes = [
+            vn(NodeKind::Group, 0),
+            vn(NodeKind::Text, 99),   // 只有这个变了
+            vn(NodeKind::Rect, 2),
+            vn(NodeKind::Icon, 3),
+        ];
+        let mut diffs = [Diff::Same; 4];
+        let n = diff(ViewTree::new(&tree.map(|w| ViewNode {
+            kind: w.kind, payload: w.payload, first_child: 0, child_count: 0, key: 0,
+        })), ViewTree::new(&view_nodes), &mut diffs);
+        assert_eq!(n, 4);
+        let u = update_widget_tree(&mut tree, ViewTree::new(&view_nodes), &diffs, &[]);
+        assert_eq!(u.compared, 4);
+        assert_eq!(u.updated, 1, "只有一个节点应被更新");
+        assert_eq!(u.unchanged, 3);
+        assert_eq!(u.changed_pct(), 25);
     }
 
 }
