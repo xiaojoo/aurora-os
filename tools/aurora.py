@@ -11047,6 +11047,24 @@ def check_host_ui_inventory() -> list[str]:
             bad.append(f"9.1 写 {dn} 个模块，实测 {len(files)} 个")
         if dl != total:
             bad.append(f"9.1 写 {dl} 行，实测 {total} 行")
+    # **ADR-645：§1.4 的 Rust 模块数与行数也要对**
+    m14 = re.search(r"Rust 模块[^|]*\| \*\*(\d+) 个 / ([\d ]+) 行", d)
+    if not m14:
+        bad.append("§1.4 找不到「Rust 模块（实测…）| **N 个 / M 行」")
+    else:
+        n14 = int(m14.group(1))
+        l14 = int(m14.group(2).replace(" ", ""))
+        if n14 != len(files):
+            bad.append(f"§1.4 写 {n14} 个模块，实测 {len(files)} 个")
+        if l14 != total:
+            bad.append(f"§1.4 写 {l14} 行，实测 {total} 行")
+    # **ADR-645：三类分解也要对**
+    m3 = re.search(r"\*\*(\d[٠-٩ \d]*) / (\d[ \d]*) / (\d[ \d]*) 行\*\*", d)
+    if m3:
+        a3 = [int(x.replace(" ", "")) for x in m3.groups()]
+        if a3 != [pure, stdm, slint]:
+            bad.append(f"§1.4 写 {a3}，实测 [{pure}, {stdm}, {slint}]")
+
     if pure + stdm + slint != total:
         bad.append(f"三类之和 {pure}+{stdm}+{slint} != 总数 {total}")
     return bad

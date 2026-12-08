@@ -109,10 +109,12 @@
 | 设置子页 ui/apps/settings | 23 个 / 3 380 行 |
 | theme.slint | 56 行 |
 | main.slint | 1 322 行 |
-| Rust 纯逻辑模块 | 12 个 / 5 382 行(browser calc desktop dock editor files lunar mail maps model monitor store),全部不依赖 Slint |
-| main.rs / photos.rs | 1 196 行(接线)/ 188 行(构造 slint::Image) |
+| Rust 模块（实测 2026-12-09）| **14 个 / 6 792 行**（browser calc desktop dock editor files lunar mail maps model monitor photos store + main）|
+| 其中纯逻辑 / 用 `std::` / 用 `slint::` | **3 814 / 1 592 / 1 386 行** |
 
-这是迁移的最大利好:业务逻辑已经和界面分开,12 个模块每个都带单元测试(desktop.rs 32 个、lunar.rs 12 个)。
+这是迁移的最大利好:业务逻辑已经和界面分开,
+**13 个模块带单元测试（实测共 127 个）**；**只有 `main.rs` 是 0 个**（它是接线，不是逻辑）。
+desktop.rs 32 个、editor.rs 12、lunar.rs 12、calc.rs 10、files.rs 10 —— 那些是真的。
 
 但两条质量证据要打折扣:
 - crates/host-ui/src/main.rs:3 有 `#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]`——这是 crate 级内层属性,对全部 14 个模块生效。所以"工作区 unwrap_used = deny"在这里并未实际约束。代码里确实 0 处(实测非测试区),但那是自觉,不是门禁。
@@ -706,9 +708,9 @@ trait PixelTarget {
 
 | **现状(实测 2026-12-09)** | 拆成 | 说明 |
 |---|---|---|
-| **14 个模块，6 792 行** | 见下面的三类（三类之和 = 3 513 + 1 893 + 1 386 = 6 792）| **上一版写的「12 个、 5 382 行」已过期** |
-| **7 个纯逻辑模块**（browser/calc/desktop/editor/lunar/mail/maps，**3 513 行**）| `aui-logic`(no_std + alloc) 或各应用 crate 的 logic 子模块 | **它们不用 `slint::`，也不用 `std::`** |
-| **5 个用 `std::` 的模块**（dock/files/model/monitor/store，1 893 行）| 同上，但**需先抽掉 std 依赖** | `files.rs` 与真实文件系统耦合，是唯一需真改结构的 |
+| **14 个模块，6 792 行** | 见下面的三类（三类之和 = 3 814 + 1 592 + 1 386 = 6 792）| **上一版写的「12 个、 5 382 行」已过期** |
+| **8 个纯逻辑模块**（browser/calc/desktop/editor/lunar/mail/maps/store，**3 814 行**）| `aui-logic`(no_std + alloc) 或各应用 crate 的 logic 子模块 | **它们不用 `slint::`，也不用 `std::`** |
+| **4 个用 `std::` 的模块**（dock/files/model/monitor，**1 592 行**）| 同上，但**需先抽掉 std 依赖** | `files.rs` 与真实文件系统耦合，是唯一需真改结构的 |
 | **2 个用 `slint::` 的模块**（main/photos，1 386 行）| `host-shell`（Windows，保留 Slint）| **不是迁移对象** |
 | `ui/**/*.slint` | 线 A 验证期不动；线 B 期间作为视觉基线 | 两条线都不删 |
 | crates/host-svc / host-fw / host-tcp / host-aurorafs / host-initramfs / host-pvclock | 不动 | 与 UI 无关 |
