@@ -17,7 +17,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
-use aui_core::{A11y, DrawCmd, Padding, PixelTarget, Px, Rect, Role};
+use aui_core::{A11y, Diff, DrawCmd, Padding, PixelTarget, Px, Rect, Role};
 
 pub mod theme;
 
@@ -743,6 +743,122 @@ pub fn a11y_of(widget: &str) -> Option<A11y> {
 //
 // **`a11y_of()` 对未知名字返 `None`，而本函数把那个 `None` 传递下去** ——
 // 调用方不能给一个不存在的控件起名字。
+
+// ---------------------------------------------------------------------------
+// **ADR-581：差异结果的消费方**（AUI §7.3 + §7.5）
+//
+// ## ADR-579/580 留下的问题
+//
+// **差异算得很准，但没有人用它少重绘。**
+//
+// ## 它做什么
+//
+// **把「哪些节点变了」翻译成「哪些矩形要重绘」。**
+//
+// ```text
+// diff:  [Same, Changed, Same, Added]
+//   ↓
+// 重绘: 只有下标 1 与 3 的矩形
+// ```
+//
+// ## 三个边界情况
+//
+// | 情形 | 处理 |
+// |---|---|
+// | `Same` | **跳过** —— 这是本函数存在的意义 |
+// | `Changed` / `Added` / `Replaced` | **重绘该下标的矩形** |
+// | `Removed` | **不重绘** —— 它已不在新树里 |
+//
+// **第三条容易错**：`Removed` 的节点在新树里没有矩形，
+// 对着新树取矩形会取到错的那一个。
+
+/// **ADR-581**：一个要重绘的区域**（带它来自哪个节点）**。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repaint {
+    /// 节点下标（**对齐新树**）。
+    pub index: usize,
+    /// 它的矩形。
+    pub rect: Rect,
+}
+
+/// **ADR-581**：根据差异结果选出要重绘的矩形。
+///
+/// ## 参数
+///
+/// | 参数 | 含义 |
+/// |---|---|
+/// | `diffs` | 差异结果（下标对齐新树）|
+/// | `rects` | **新树**每个节点的矩形 |
+/// | `out` | 输出缓冲 |
+///
+/// ## 返回值
+///
+/// **实际写入 `out` 的条数。** 它可能小于 `diffs.len()`（因为 `Same` 被跳过）。
+pub fn repaints_from_diffs(
+    diffs: &[Diff],
+    rects: &[Rect],
+    out: &mut [Repaint],
+) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < diffs.len() {
+        // **Same 与 Removed 都跳过**
+        let need = matches!(
+            diffs[i],
+            Diff::Changed | Diff::Added | Diff::Replaced
+        );
+        if need {
+            // **取不到矩形就停** —— 不能拿一个假矩形去重绘
+            let rect = match rects.get(i) {
+                Some(r) => *r,
+                None => break,
+            };
+            if n >= out.len() {
+                break;
+            }
+            out[n] = Repaint { index: i, rect };
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// **ADR-581**：把一批重绘区域合成**一个包围盒**。
+///
+/// ## 为什么要它
+///
+/// **有些后端只能刷一个矩形**（双缓冲交换、部分硬件光标）。
+/// 它们需要一个包围盒而不是一组矩形。
+///
+/// **代价是重绘面积变大** —— 所以只在必须时用。
+pub fn union_of_repaints(items: &[Repaint]) -> Option<Rect> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut x0 = items[0].rect.origin.x.0 as i32;
+    let mut y0 = items[0].rect.origin.y.0 as i32;
+    let mut x1 = x0 + items[0].rect.w.0 as i32;
+    let mut y1 = y0 + items[0].rect.h.0 as i32;
+    let mut i = 1usize;
+    while i < items.len() {
+        let r = items[i].rect;
+        let rx0 = r.origin.x.0 as i32;
+        let ry0 = r.origin.y.0 as i32;
+        let rx1 = rx0 + r.w.0 as i32;
+        let ry1 = ry0 + r.h.0 as i32;
+        if rx0 < x0 { x0 = rx0; }
+        if ry0 < y0 { y0 = ry0; }
+        if rx1 > x1 { x1 = rx1; }
+        if ry1 > y1 { y1 = ry1; }
+        i += 1;
+    }
+    Some(Rect {
+        origin: aui_core::Point { x: Px(x0 as u16), y: Px(y0 as u16) },
+        w: Px((x1 - x0) as u16),
+        h: Px((y1 - y0) as u16),
+    })
+}
 
 /// **ADR-577**：给一个控件绑上它的**运行时名字**（按钮上写的字）。
 ///
@@ -1581,6 +1697,113 @@ mod tests {
             let named = a11y_labeled(w, "x").unwrap();
             assert_eq!(named.role, base.role, "{} 的角色被改了", w);
         }
+    }
+
+
+    // ---- **ADR-581：差异结果的消费方** ----
+
+    fn rc(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect { origin: aui_core::Point { x: Px(x), y: Px(y) }, w: Px(w), h: Px(h) }
+    }
+
+    /// **全 Same ⇒ 零重绘**（这是本函数存在的意义）。
+    #[test]
+    fn all_same_means_no_repaint() {
+        let diffs = [Diff::Same, Diff::Same, Diff::Same];
+        let rects = [rc(0, 0, 10, 10), rc(0, 10, 10, 10), rc(0, 20, 10, 10)];
+        let mut out = [Repaint { index: 99, rect: rc(0, 0, 0, 0) }; 3];
+        let n = repaints_from_diffs(&diffs, &rects, &mut out);
+        assert_eq!(n, 0, "全 Same 不能有任何重绘");
+    }
+
+    /// **只有 Changed 的被选中**。
+    #[test]
+    fn only_changed_is_selected() {
+        let diffs = [Diff::Same, Diff::Changed, Diff::Same];
+        let rects = [rc(0, 0, 10, 10), rc(0, 10, 10, 10), rc(0, 20, 10, 10)];
+        let mut out = [Repaint { index: 99, rect: rc(0, 0, 0, 0) }; 3];
+        let n = repaints_from_diffs(&diffs, &rects, &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(out[0].index, 1);
+        assert_eq!(out[0].rect, rc(0, 10, 10, 10), "必须是下标 1 的矩形");
+    }
+
+    /// **Added 与 Replaced 也要重绘**。
+    #[test]
+    fn added_and_replaced_are_selected() {
+        let diffs = [Diff::Added, Diff::Replaced, Diff::Same];
+        let rects = [rc(0, 0, 5, 5), rc(5, 0, 5, 5), rc(10, 0, 5, 5)];
+        let mut out = [Repaint { index: 99, rect: rc(0, 0, 0, 0) }; 3];
+        let n = repaints_from_diffs(&diffs, &rects, &mut out);
+        assert_eq!(n, 2);
+        assert_eq!(out[0].index, 0);
+        assert_eq!(out[1].index, 1);
+    }
+
+    /// **Removed 不重绘** —— 它在新树里没有矩形。
+    #[test]
+    fn removed_is_not_repainted() {
+        let diffs = [Diff::Removed, Diff::Same];
+        let rects = [rc(0, 0, 5, 5), rc(5, 0, 5, 5)];
+        let mut out = [Repaint { index: 99, rect: rc(0, 0, 0, 0) }; 2];
+        let n = repaints_from_diffs(&diffs, &rects, &mut out);
+        assert_eq!(n, 0, "Removed 不该重绘");
+    }
+
+    /// **矩形数组比差异短 ⇒ 停下，不取假矩形**。
+    #[test]
+    fn short_rects_stops_safely() {
+        let diffs = [Diff::Changed, Diff::Changed];
+        let rects = [rc(0, 0, 5, 5)];   // 只有 1 个
+        let mut out = [Repaint { index: 99, rect: rc(0, 0, 0, 0) }; 2];
+        let n = repaints_from_diffs(&diffs, &rects, &mut out);
+        assert_eq!(n, 1, "只能写 1 条");
+    }
+
+    /// **输出缓冲区小 ⇒ 只写满，不越界**。
+    #[test]
+    fn small_out_buffer_is_safe() {
+        let diffs = [Diff::Changed, Diff::Changed, Diff::Changed];
+        let rects = [rc(0, 0, 5, 5), rc(5, 0, 5, 5), rc(10, 0, 5, 5)];
+        let mut out = [Repaint { index: 99, rect: rc(0, 0, 0, 0) }; 1];
+        let n = repaints_from_diffs(&diffs, &rects, &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(out[0].index, 0);
+    }
+
+    /// **包围盒必须覆盖全部**。
+    #[test]
+    fn union_covers_all() {
+        let items = [
+            Repaint { index: 0, rect: rc(10, 10, 5, 5) },
+            Repaint { index: 1, rect: rc(30, 20, 5, 5) },
+        ];
+        let u = union_of_repaints(&items).unwrap();
+        assert_eq!(u.origin.x.0, 10);
+        assert_eq!(u.origin.y.0, 10);
+        assert_eq!(u.w.0, 25, "10..35 宽 25");
+        assert_eq!(u.h.0, 15, "10..25 高 15");
+    }
+
+    /// **空集合 ⇒ None**。
+    #[test]
+    fn empty_union_is_none() {
+        assert!(union_of_repaints(&[]).is_none());
+    }
+
+    /// **一个真实场景：重绘面积确实变小**（本片的核心主张）。
+    #[test]
+    fn repaint_area_shrinks_in_real_case() {
+        // 3 项列表，只有中间一项变了
+        let diffs = [Diff::Same, Diff::Changed, Diff::Same];
+        let rects = [rc(0, 0, 100, 30), rc(0, 30, 100, 30), rc(0, 60, 100, 30)];
+        let mut out = [Repaint { index: 99, rect: rc(0, 0, 0, 0) }; 3];
+        let n = repaints_from_diffs(&diffs, &rects, &mut out);
+        let area: u32 = out[..n].iter().map(|r| r.rect.w.0 as u32 * r.rect.h.0 as u32).sum();
+        let full: u32 = rects.iter().map(|r| r.w.0 as u32 * r.h.0 as u32).sum();
+        assert_eq!(area, 3000, "只重绘中间那一项 100x30");
+        assert_eq!(full, 9000, "全量是 9000");
+        assert!(area < full / 2, "重绘面积必须显著小于全量");
     }
 
 }
