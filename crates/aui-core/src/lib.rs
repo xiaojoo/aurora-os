@@ -1013,6 +1013,86 @@ pub fn layout_overlay(
     Ok(p)
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-594：G11 帧预算判据**（AUI §10.1 G11）
+//
+// 文档 745 行三条主判据：
+//
+// | 判据 | 阈值 |
+// |---|---|
+// | 单帧合成耗时 | **< 16 ms** |
+// | present 搬运字节 | **< 整帧 1/10** |
+// | 空闲时每秒写入字节数 | **≈ 0** |
+//
+// ## 本片做前两条
+//
+// **第三条需要「空闲」的定义与一个真实的事件循环** —— 那还不存在。
+//
+// ## 为什么这两条能先做
+//
+// **它们都是「一帧的度量」，而一帧的东西我们已经有了：**
+//
+// | 判据 | 已有的输入 |
+// |---|---|
+// | 合成耗时 | **调用方传入的毫秒数**（本包不读时钟）|
+// | 搬运字节 | `RegionStats.written`（ADR-583）|
+//
+// ## **为什么不在这里读时钟**
+//
+// **与 `HoverDelay` / `Anim` 同一个理由**：`no_std` 下取时钟的方式每个宿主都不同，
+// **而且调用方传入才能让它被完全确定地测。**
+
+/// **ADR-594**：G11 的两条可测阈值**（文档 745 行）**。
+pub const G11_FRAME_MS_MAX: u32 = 16;
+
+/// **ADR-594**：present 搬运字节上限是整帧的**十分之一**。
+pub const G11_PRESENT_DIVISOR: u64 = 10;
+
+/// **ADR-594**：一帧的 G11 读数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameBudget {
+    /// 合成耗时（毫秒，**调用方传入**）。
+    pub compose_ms: u32,
+    /// present 搬运的字节数。
+    pub present_bytes: u64,
+    /// 整帧字节数（**分母**）。
+    pub full_frame_bytes: u64,
+}
+
+impl FrameBudget {
+    /// **第一条：合成耗时 < 16 ms**。
+    ///
+    /// **为什么是 `<` 而不是 `<=`**：文档写的是「< 16 ms」，
+    /// 而 16 ms 恰好是 60 fps 的帧间隔 —— **卡在线上就已经掉帧了**。
+    pub const fn compose_ok(&self) -> bool {
+        self.compose_ms < G11_FRAME_MS_MAX
+    }
+
+    /// **第二条：present 搬运字节 < 整帧 / 10**。
+    ///
+    /// **整帧为 0 时返 `false`** —— 没有分母就无法说「小于十分之一」，
+    /// **而一个看不出对错的判据不能返 true。**
+    pub const fn present_ok(&self) -> bool {
+        if self.full_frame_bytes == 0 {
+            return false;
+        }
+        self.present_bytes < self.full_frame_bytes / G11_PRESENT_DIVISOR
+    }
+
+    /// **两条都过**。
+    pub const fn all_ok(&self) -> bool {
+        self.compose_ok() && self.present_ok()
+    }
+
+    /// **present 占整帧的百分比**（供读数）。
+    pub const fn present_pct(&self) -> u32 {
+        if self.full_frame_bytes == 0 {
+            return 0;
+        }
+        ((self.present_bytes * 100) / self.full_frame_bytes) as u32
+    }
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -2360,6 +2440,65 @@ mod tests {
             layout_overlay(vp100(), Padding::all(Px(0)), Cross::Start, (10, 10), MAX_CHILDREN + 1),
             Err(LayoutError::TooManyChildren)
         );
+    }
+
+
+    // ---- **ADR-594：G11 帧预算判据** ----
+
+    /// **15 ms 过，16 ms 不过**（文档要求 `<`，不是 `<=`）。
+    #[test]
+    fn compose_ms_boundary() {
+        let ok = FrameBudget { compose_ms: 15, present_bytes: 0, full_frame_bytes: 1000 };
+        assert!(ok.compose_ok(), "15ms 应通过");
+        let edge = FrameBudget { compose_ms: 16, present_bytes: 0, full_frame_bytes: 1000 };
+        assert!(!edge.compose_ok(), "16ms 正好卡在线上，应不通过");
+        let slow = FrameBudget { compose_ms: 100, present_bytes: 0, full_frame_bytes: 1000 };
+        assert!(!slow.compose_ok());
+    }
+
+    /// **present < 整帧 / 10**。
+    #[test]
+    fn present_bytes_boundary() {
+        // 整帧 10000，上限 1000
+        let ok = FrameBudget { compose_ms: 1, present_bytes: 999, full_frame_bytes: 10000 };
+        assert!(ok.present_ok(), "999 < 1000 应通过");
+        let edge = FrameBudget { compose_ms: 1, present_bytes: 1000, full_frame_bytes: 10000 };
+        assert!(!edge.present_ok(), "1000 不 < 1000，应不通过");
+        let full = FrameBudget { compose_ms: 1, present_bytes: 10000, full_frame_bytes: 10000 };
+        assert!(!full.present_ok(), "整帧搬运必须不通过");
+    }
+
+    /// **整帧为 0 ⇒ 判据不通过**（没有分母，不能返 true）。
+    #[test]
+    fn zero_full_frame_fails_closed() {
+        let b = FrameBudget { compose_ms: 1, present_bytes: 0, full_frame_bytes: 0 };
+        assert!(!b.present_ok(), "分母为 0 时必须失败关闭");
+        assert_eq!(b.present_pct(), 0);
+    }
+
+    /// **`all_ok` 要求两条都过**。
+    #[test]
+    fn all_ok_requires_both() {
+        let good = FrameBudget { compose_ms: 10, present_bytes: 100, full_frame_bytes: 10000 };
+        assert!(good.all_ok());
+        let slow = FrameBudget { compose_ms: 20, present_bytes: 100, full_frame_bytes: 10000 };
+        assert!(!slow.all_ok(), "合成慢必须不过");
+        let heavy = FrameBudget { compose_ms: 10, present_bytes: 5000, full_frame_bytes: 10000 };
+        assert!(!heavy.all_ok(), "搬运多必须不过");
+    }
+
+    /// **百分比读数正确**。
+    #[test]
+    fn present_pct_is_correct() {
+        let b = FrameBudget { compose_ms: 1, present_bytes: 250, full_frame_bytes: 1000 };
+        assert_eq!(b.present_pct(), 25);
+    }
+
+    /// **`16` 这个常量本身就是 60fps 的帧间隔** —— 卡在线上已经掉帧。
+    #[test]
+    fn frame_ms_max_is_16() {
+        assert_eq!(G11_FRAME_MS_MAX, 16, "文档 §10.1 G11 写的是 16 ms");
+        assert_eq!(G11_PRESENT_DIVISOR, 10, "文档写的是整帧的 1/10");
     }
 
 }
