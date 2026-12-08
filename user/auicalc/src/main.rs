@@ -384,6 +384,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     // **必须在退出前调**：程序退出后，它的句柄已经无效，内核侧再 resolve 也拿不到。
     let _ = unsafe { sys1(SYS_SURFACE_DESTROY, surf) };
     SLOTS.release.store(35, Ordering::Relaxed);
+    // **ADR-503**：处理过的事件数存在 `acquire` 槽（它的使用已结束）。
     // ---- 7) 完成标志
     SLOTS.done.store(1, Ordering::Relaxed);
 
