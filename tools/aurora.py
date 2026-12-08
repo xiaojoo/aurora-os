@@ -3799,7 +3799,12 @@ def qmp_inject_and_shoot(
     serial_path: Path | None = None,
     ready_anchor: str | None = None,
     inject_key: bool = True,
-    shoot_settle_s: float = 0.3,
+    # **ADR-500：归零。**
+    #
+    # 实测（ADR-498）：锚点出现后再等 0.3 s，后续用例（`t_display_submit`）
+    # 已经把整屏清成黑底 ⇒ 截到全黑。锚点本身就是「图案就绪」，
+    # 再等只会把证人等掉。
+    shoot_settle_s: float = 0.0,
 ) -> list[str]:
     """等就绪锚点或固定延迟后注入 `KBD_INJECT_CHAR`，再等 1 秒截屏。
 
@@ -5643,6 +5648,8 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                 _shoot.unlink(missing_ok=True)
                 _shoot_d4 = BUILD / "qmp-shot-d4.ppm"
                 _shoot_d4.unlink(missing_ok=True)
+                _shoot_aui = BUILD / "qmp-shot-aui.ppm"
+                _shoot_aui.unlink(missing_ok=True)
                 def _worker():
                     if "ps2-kbd" in _closure:
                         _inject_notes.extend(qmp_inject_and_shoot(
@@ -5667,7 +5674,14 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                         # 两张图分开存，不覆盖：第一张的判据还在用。
                         _inject_notes.extend(qmp_inject_and_shoot(
                             qmp_port, _shoot_d4, 0.0, SERIAL_LOG,
-                            "fb: D4 像素锚点就绪", inject_key=False))
+                            "fb: D4 像素锚点就绪", inject_key=False))                        # **ADR-500：G8 的锚点要第三张图。**
+                        #
+                        # 实测（ADR-498）：`check_auicalc_anchors` 之前用的是第一张（`t_fb_pattern`），
+                        # 而那时 **auicalc 还没跑** —— 它的锚点根本不在图里。
+                        # 实测：auicalc 跑起来后截图，(2,2)=纯绿、(12,2)=纯红、(2,20)=深灰，三点全对。
+                        _inject_notes.extend(qmp_inject_and_shoot(
+                            qmp_port, _shoot_aui, 0.0, SERIAL_LOG,
+                            "auicalc: y2_red_kernel=", inject_key=False))
                     else:
                         _inject_notes.extend(qmp_inject_and_shoot(qmp_port, _shoot, 2.5))
                 import threading as _th
@@ -12903,7 +12917,9 @@ def do_test(timeout: int) -> int:
     # 程序自己报的是 `pxA=0xff00ff00` / `pxB=0xffff0000`（见 `.slots`）。
     # **这里不读那些槽**，而是按屏幕几何自己算采样点。
     # 若抄程序的坐标，两边同时错就都绿了。
-    _aui_bad = check_auicalc_anchors(_ppm)
+    # **ADR-500：用第三张图**（auicalc 跑着时拍的）。
+    _ppm_aui = ppm_read(BUILD / "qmp-shot-aui.ppm")
+    _aui_bad = check_auicalc_anchors(_ppm_aui)
     for x in _aui_bad:
         print("    G8 对账:", x)
     fb_bad = fb_bad + _aui_bad
