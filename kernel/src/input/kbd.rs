@@ -259,63 +259,69 @@ pub fn kbd_isr() -> bool {
     }
     let sc = in8(KBD_DATA);
     BYTES.fetch_add(1, Ordering::Relaxed);
-    // Ctrl 的按下/松开（S6q）：这两个字节本身仍按 Unmapped/Break 记账，
-    // 账目一格不动，只是多记一个"修饰键现在按着没"。
-    match sc {
-        0x1D => CTRL.store(true, Ordering::Relaxed),
-        0x9D => CTRL.store(false, Ordering::Relaxed),
-        _ => {}
-    }
-    let prev = EXT.load(Ordering::Relaxed);
-    let (now_ext, code) = step(prev, sc);
-    EXT.store(now_ext, Ordering::Relaxed);
-    // **分账**：一个字节只落进一格，于是 `字节 = 入环 + 丢弃 + break + 扩展 + 吞掉 + 不映射`
-    // 是一条宿主机能独立复算的闭合判据；缺任何一格，等式就先在那一格上咬人。
-    // 这一格只问 `code`，**不再自己判 bit7**——否则解码器错了也量不出来。
-    match code {
-        Code::ExtPrefix => {
-            EXT_SEQ.fetch_add(1, Ordering::Relaxed);
-        }
-        Code::ExtTail => {
-            SWALLOWED.fetch_add(1, Ordering::Relaxed);
-        }
-        Code::Break => {
-            BREAKS.fetch_add(1, Ordering::Relaxed);
-        }
-        Code::Unmapped => {
-            // 表里没有的 make 码（Ctrl、F1-F12、小键盘那些）计数后什么都不做，**不猜**
-            UNMAPPED.fetch_add(1, Ordering::Relaxed);
-        }
-        Code::Ui(k) => {
-            // 单一槽：UI 每拍取一次；没取走就被下一次覆盖（丢一次方向键无害）。
-            UI_KEY.store(k, Ordering::Release);
-            // 账目：这一字节**没变成字符**，仍记在"吞掉"格 —— 与它从前当 ExtTail 时同格，
-            // 于是分账等式（见 `kbd_isr` 的分账注释）不用改口径。
-            SWALLOWED.fetch_add(1, Ordering::Relaxed);
-        }
-        Code::Char(c) => {
-            // S6q：Ctrl 按着就把字母压成控制码（Ctrl+C = 0x03）。账目不变：
-            // 这个字节仍然只落进"入环"这一格，只是入环的**值**是控制码。
-            let c = apply_ctrl(CTRL.load(Ordering::Relaxed), c);
-            // **ADR-534**：走抽出来的纯函数（用例与 ISR 同一个判定）。
-            if capture_claims(CAPTURE.load(Ordering::Relaxed), c) {
-                // 模态捕获：Esc / Enter 交给 UI，**不进环**。账目仍记在"吞掉"（没变成字符）。
-                UI_KEY.store(c, Ordering::Release);
-                SWALLOWED.fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-            let h = HEAD.load(Ordering::Relaxed);
-            if (h + 1) % RING_CAP == TAIL.load(Ordering::Relaxed) {
-                DROPPED.fetch_add(1, Ordering::Relaxed);   // 环满：丢新键并计数，不覆盖、不等待
-            } else {
-                RING[h].store(c, Ordering::Relaxed);
-                HEAD.store((h + 1) % RING_CAP, Ordering::Release);
-                PUSHED.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
+    // **ADR-535**：之后的全部处理交给 `feed_scancode`（用例与它同一个函数）。
+    feed_scancode(sc);
     true
 }
+
+/// **ADR-535：把「得到一个扫描码之后的全部处理」抽出来。**
+///
+/// 实测（ADR-534）：判断函数抽出来了，但**「真实按键事件驱动」这条链仍然没验** ——
+/// 因为 `kbd_isr` 从端口读，没有注入入口。
+///
+/// 现在 `kbd_isr` 只做三件事：看状态、读字节、交给这里。
+/// **用例与 ISR 调同一个函数。**
+pub fn feed_scancode(sc: u8) {
+let prev = EXT.load(Ordering::Relaxed);
+let (now_ext, code) = step(prev, sc);
+EXT.store(now_ext, Ordering::Relaxed);
+// **分账**：一个字节只落进一格，于是 `字节 = 入环 + 丢弃 + break + 扩展 + 吞掉 + 不映射`
+// 是一条宿主机能独立复算的闭合判据；缺任何一格，等式就先在那一格上咬人。
+// 这一格只问 `code`，**不再自己判 bit7**——否则解码器错了也量不出来。
+match code {
+    Code::ExtPrefix => {
+        EXT_SEQ.fetch_add(1, Ordering::Relaxed);
+    }
+    Code::ExtTail => {
+        SWALLOWED.fetch_add(1, Ordering::Relaxed);
+    }
+    Code::Break => {
+        BREAKS.fetch_add(1, Ordering::Relaxed);
+    }
+    Code::Unmapped => {
+        // 表里没有的 make 码（Ctrl、F1-F12、小键盘那些）计数后什么都不做，**不猜**
+        UNMAPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    Code::Ui(k) => {
+        // 单一槽：UI 每拍取一次；没取走就被下一次覆盖（丢一次方向键无害）。
+        UI_KEY.store(k, Ordering::Release);
+        // 账目：这一字节**没变成字符**，仍记在"吞掉"格 —— 与它从前当 ExtTail 时同格，
+        // 于是分账等式（见 `kbd_isr` 的分账注释）不用改口径。
+        SWALLOWED.fetch_add(1, Ordering::Relaxed);
+    }
+    Code::Char(c) => {
+        // S6q：Ctrl 按着就把字母压成控制码（Ctrl+C = 0x03）。账目不变：
+        // 这个字节仍然只落进"入环"这一格，只是入环的**值**是控制码。
+        let c = apply_ctrl(CTRL.load(Ordering::Relaxed), c);
+        // **ADR-534**：走抽出来的纯函数（用例与 ISR 同一个判定）。
+        if capture_claims(CAPTURE.load(Ordering::Relaxed), c) {
+            // 模态捕获：Esc / Enter 交给 UI，**不进环**。账目仍记在"吞掉"（没变成字符）。
+            UI_KEY.store(c, Ordering::Release);
+            SWALLOWED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let h = HEAD.load(Ordering::Relaxed);
+        if (h + 1) % RING_CAP == TAIL.load(Ordering::Relaxed) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);   // 环满：丢新键并计数，不覆盖、不等待
+        } else {
+            RING[h].store(c, Ordering::Relaxed);
+            HEAD.store((h + 1) % RING_CAP, Ordering::Release);
+            PUSHED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+}
+
 
 /// 开键盘：认领 IRQ1 → 路由 IOAPIC → 读命令字节核对 → 让键盘开始扫描。
 /// 任一步失败都返回**具体**错误（含实际读到的字节），不降级成"键盘不能用就算了"。

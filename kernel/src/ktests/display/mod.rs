@@ -1380,3 +1380,53 @@ fn t_input_grab_semantics() -> bool {
 }
 
 ktest!(KT_INPUT_GRAB_SEMANTICS, t_input_grab_semantics);
+
+// ---------------------------------------------------------------------------
+// **ADR-535：真实扫描码驱动的 GRAB 链**（AUI §10.1 G5）
+//
+// ## 为什么要有它
+//
+// ADR-534 验的是判断函数 `capture_claims`，**但「真实按键事件驱动」这条链没验**。
+//
+// 本片把 `kbd_isr` 里「得到扫描码之后的全部处理」抽成 `feed_scancode(sc)`，
+// 于是用例可以**直接喂一个真实扫描码**，走完 ISR 的全部分账与入环逻辑。
+//
+// 扫描码：Esc = 0x01，Enter = 0x1C，'a' = 0x1E（都是 PS/2 set-1 make 码）。
+fn t_input_grab_scancode_chain() -> bool {
+    use crate::input::kbd;
+
+    // ---- 判据 A：**未捕获时 Esc 进环**
+    kbd::set_ui_capture(false);
+    // 清掉可能残留的键
+    while kbd::read_char().is_some() {}
+    let _ = kbd::take_ui_key();
+    kbd::feed_scancode(0x01);   // Esc make
+    let a = kbd::read_char() == Some(0x1B);
+
+    // ---- 判据 B：**捕获时 Esc 不进环，而进 UI 槽**
+    kbd::set_ui_capture(true);
+    kbd::feed_scancode(0x01);   // Esc make
+    let b = kbd::read_char().is_none() && kbd::take_ui_key() == Some(0x1B);
+
+    // ---- 判据 C：**捕获时 Enter 也归 UI**
+    kbd::feed_scancode(0x1C);   // Enter make
+    let c = kbd::read_char().is_none() && kbd::take_ui_key() == Some(0x0D);
+
+    // ---- 判据 D：**捕获时普通字符仍进环**（否则整个键盘被独占）
+    kbd::feed_scancode(0x1E);   // 'a' make
+    let d = kbd::read_char() == Some(b'a') && kbd::take_ui_key().is_none();
+
+    // ---- 判据 E：**RELEASE 后 Esc 回到环里**
+    kbd::set_ui_capture(false);
+    kbd::feed_scancode(0x01);   // Esc make
+    let e = kbd::read_char() == Some(0x1B) && kbd::take_ui_key().is_none();
+
+    crate::log_info!("grab2: 判据 A={} B={} C={} D={} E={}", a, b, c, d, e);
+    if !(a && b && c && d && e) {
+        crate::log_fatal!("grab2: 判据不成立 A={} B={} C={} D={} E={}", a, b, c, d, e);
+        return false;
+    }
+    true
+}
+
+ktest!(KT_INPUT_GRAB_SCANCODE_CHAIN, t_input_grab_scancode_chain);
