@@ -87,6 +87,8 @@ struct Slots {
     px_b: AtomicU64,
     /// 完成标志（1 = 跑到尾）。
     done: AtomicU64,
+    /// **ADR-504**：处理过的输入事件数。
+    handled: AtomicU64,
 }
 
 /// **`#[used]` 是必须的**：没它链接器会因「没人读」把整个 `.slots` 段删掉，
@@ -122,6 +124,7 @@ static SLOTS: Slots = Slots {
     px_a: AtomicU64::new(0),
     px_b: AtomicU64::new(0),
     done: AtomicU64::new(0),
+    handled: AtomicU64::new(0),
 };
 
 // --------------------------------------------------------------------------- 系统调用
@@ -340,7 +343,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             }
         }
         let _ = unsafe { sys0(SYS_INPUT_RELEASE) };
-        SLOTS.acquire.store(handled, Ordering::Relaxed);
+        SLOTS.handled.store(handled, Ordering::Relaxed);
         // 处理过事件就用新状态重画一遍（让屏上看得到变化）。
         if handled > 0 {
             let slice2 = unsafe { core::slice::from_raw_parts_mut(base, 64 * 64) };

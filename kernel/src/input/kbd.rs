@@ -369,6 +369,29 @@ pub fn read_char() -> Option<u8> {
     Some(b)
 }
 
+/// **ADR-504**：往环里**直接放一个字符**。仅供内核用例做「预置按键」。
+///
+/// 实测（ADR-503）：宿主机用 QMP 注入按键时，那个事件到达的时刻
+/// 与用户程序开始轮询的时刻**对不上** ⇒ 事件被丢。
+///
+/// 而「按键能不能驱动计算器」是**一个逻辑命题**，不应该取决于两个时钟的相对快慢。
+/// 预置把它变成确定性的：字符**已经在环里**，程序一轮询就能拿到。
+///
+/// **不是伪造**：它只把字符放进与 ISR 同一个环，
+/// 之后的取字路径（`has_char` / `read_char` / `INPUT_POLL` / `INPUT_READ`）**一模一样**。
+///
+/// 返回 `false` 表示环满（丢弃，与 ISR 同一个策略）。
+pub fn inject_char(ch: u8) -> bool {
+    let h = HEAD.load(Ordering::Acquire);
+    let next = (h + 1) % RING_CAP;
+    if next == TAIL.load(Ordering::Acquire) {
+        return false;
+    }
+    RING[h].store(ch, Ordering::Relaxed);
+    HEAD.store(next, Ordering::Release);
+    true
+}
+
 /// **ADR-392**：环里有没有待取字符（不消费）。
 ///
 /// 与 [`read_char`] **同源**（都读 `HEAD`/`TAIL`）。`INPUT_POLL`(57) 用这个，

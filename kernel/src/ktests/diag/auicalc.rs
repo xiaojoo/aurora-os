@@ -89,6 +89,27 @@ fn t_auicalc_executes() -> bool {
     crate::sched::init_boot_task();
     crate::sched::start_workers();
 
+    // **ADR-504**：在起任务**之前**把按键预置进键盘环。
+    //
+    // 实测（ADR-503）：宿主机用 QMP 注入按键时，事件到达的时刻
+    // 与程序开始轮询的时刻对不上 ⇒ 事件被丢。
+    //
+    // 预置把它变成确定性的：字符**已经在环里**，
+    // 而之后的 `INPUT_POLL` / `INPUT_READ` 路径与真按键**一模一样**。
+    #[cfg(feature = "ps2-kbd")]
+    let injected = {
+        let mut n = 0usize;
+        for ch in [b'5', b'+', b'3'] {
+            if crate::input::kbd::inject_char(ch) {
+                n += 1;
+            }
+        }
+        n
+    };
+    #[cfg(not(feature = "ps2-kbd"))]
+    let injected = 0usize;
+    crate::log_info!("auicalc: 预置按键={}个", injected);
+
     let t = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned) {
         Ok(t) => t,
         Err(e) => {
@@ -188,6 +209,8 @@ fn t_auicalc_executes() -> bool {
     }
     let progress = rd(8);
 
+    // **ADR-504**：处理过的输入事件数。
+    let handled = rd(13);
     let px_a = rd(10) as u32;
     let px_b = rd(11) as u32;
 
@@ -276,6 +299,11 @@ fn t_auicalc_executes() -> bool {
         crate::log_fatal!("auicalc: W2 窗口底(1,1) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_a);
     }
     let w3 = px_b == CALC_BG;
+    // **ADR-504：第四条 W 判据 —— 按键真的被处理了。**
+    //
+    // 前三条 W 只验「界面画对了」；实测（ADR-503）证明那不够——
+    // 通道接上了但按键一个都没到。
+    let w4 = handled >= 3;
     if !w3 {
         crate::log_fatal!("auicalc: W3 左下(60,60) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_b);
     }
@@ -285,8 +313,8 @@ fn t_auicalc_executes() -> bool {
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, v2 && v3 && w1 && w2 && w3
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, w4, v2 && v3 && w1 && w2 && w3 && w4
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**
