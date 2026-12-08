@@ -158,6 +158,8 @@ struct Window {
     /// `None` = 已创建但**尚未 commit**（不画任何东西）。
     surface: Option<Surface<'static>>,
     visible: bool,
+    /// **ADR-551**：永不重复的句柄。`raise` 不会改它。
+    handle: u64,
 }
 
 impl Window {
@@ -165,6 +167,7 @@ impl Window {
         rect: Rect { origin: Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO },
         surface: None,
         visible: false,
+        handle: 0,
     };
 }
 
@@ -191,6 +194,8 @@ pub struct Compositor {
     damage_n: usize,
     /// 脏区表溢出过（已合并为包围盒）。
     damage_overflow: bool,
+    /// **ADR-551**：下一个句柄。**只增不减** —— 句柄永不复用。
+    next_handle: u64,
 }
 
 impl Compositor {
@@ -203,6 +208,8 @@ impl Compositor {
             damage: [Rect { origin: Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO }; MAX_DAMAGE],
             damage_n: 0,
             damage_overflow: false,
+            // **从 1 开始**：0 是「无句柄」哨兵。
+            next_handle: 1,
         }
     }
 
@@ -229,7 +236,10 @@ impl Compositor {
             return None;
         }
         let id = self.n;
-        self.windows[id] = Window { rect, surface: None, visible: true };
+        // **ADR-551**：取句柄并增。**不复用** —— 旧句柄永远指向死窗口。
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1);
+        self.windows[id] = Window { rect, surface: None, visible: true, handle };
         self.n += 1;
         self.add_damage(rect);
         Some(id)
@@ -415,6 +425,44 @@ impl Compositor {
             i += 1;
         }
         n
+    }
+
+
+    /// **ADR-551：拿一个窗口的稳定句柄。**
+    ///
+    /// ## 为什么不用 `id`
+    ///
+    /// **ADR-550 实测：`raise` 挪数组，所以 `id`（数组下标）指向的窗口会变。**
+    ///
+    /// 而文档 166 行要求「**句柄与 VMO 同形**」—— 句柄必须是**稳定、可适用于跨调用**的。
+    ///
+    /// ## 句柄永不复用
+    ///
+    /// 句柄只增不减。一个已关闭窗口的句柄**永远不会指向新窗口** ——
+    /// 否则「关闭后还拿着旧句柄」会静默地写到别人身上。
+    pub fn handle(&self, id: usize) -> Option<u64> {
+        if id >= self.n {
+            return None;
+        }
+        Some(self.windows[id].handle)
+    }
+
+    /// **按句柄找当前的 `id`**（已关闭返 `None`）。
+    ///
+    /// 这是「稳定句柄 → 瞬时下标」的桥。**调用方每次用前重新查一次**，
+    /// 就不会被 `raise` 抛下。
+    pub fn find(&self, handle: u64) -> Option<usize> {
+        if handle == 0 {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < self.n {
+            if self.windows[i].handle == handle && self.windows[i].surface.is_some() {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 
     /// 窗口是否仍存在（按 `surface` 有没有判）。
@@ -1485,6 +1533,61 @@ mod tests {
         assert_eq!(n, 3);
         // 新的列表里 id 仍是 0,1,2 —— 但它们指向的窗口已经换过了
         assert_eq!(&buf[..3], &[0, 1, 2]);
+    }
+
+
+    // ---- **ADR-551：稳定句柄** ----
+
+    /// **句柄在 `raise` 后仍指向同一个窗口**（这是 ADR-550 那个陷阱的解）。
+    ///
+    /// ADR-550 实测：`raise` 后 `id` 指向的窗口变了。**本片验的是句柄不变**。
+    #[test]
+    fn handle_survives_raise() {
+        static PX: [u32; 4] = [1, 2, 3, 4];
+        let mut c = Compositor::new(0xFF00_0000);
+        let a = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        let b = c.add_window(rect(10, 0, 2, 2)).unwrap();
+        assert!(c.commit(a, Surface { pixels: &PX, stride: 2, opaque: true }));
+        assert!(c.commit(b, Surface { pixels: &PX, stride: 2, opaque: true }));
+
+        let ha = c.handle(a).unwrap();
+        assert_ne!(ha, 0, "句柄 0 是哨兵");
+
+        // **提上 a** —— id 会变
+        assert!(c.raise(a));
+
+        // **句柄不变：用它能找回 a（现在在 id 1）**
+        let idx = c.find(ha).unwrap();
+        assert_eq!(c.window_rect(idx).unwrap().origin.x.0, 0, "句柄应仍指向原来那个窗口");
+        assert_ne!(idx, a, "它已不在原来的 id");
+    }
+
+    /// **关闭后句柄不能再找到任何东西**（也不会静默地指向新窗口）。
+    #[test]
+    fn handle_not_reused_after_close() {
+        static PX: [u32; 4] = [1, 2, 3, 4];
+        let mut c = Compositor::new(0xFF00_0000);
+        let a = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        assert!(c.commit(a, Surface { pixels: &PX, stride: 2, opaque: true }));
+        let ha = c.handle(a).unwrap();
+        assert!(c.find(ha).is_some());
+
+        assert!(c.close_window(a));
+        assert_eq!(c.find(ha), None, "关闭后旧句柄必须找不到");
+
+        // **新窗口要拿到不同的句柄**
+        let b = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        let hb = c.handle(b).unwrap();
+        assert_ne!(ha, hb, "句柄不能复用");
+        // 而且用旧句柄仍然找不到
+        assert_eq!(c.find(ha), None);
+    }
+
+    /// **句柄 0 不是任何窗口**（哨兵）。
+    #[test]
+    fn handle_zero_is_never_a_window() {
+        let c = Compositor::new(0xFF00_0000);
+        assert_eq!(c.find(0), None);
     }
 
 }
