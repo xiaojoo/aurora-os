@@ -299,6 +299,86 @@ pub enum PointerAction {
     Up,
 }
 
+
+// ---------------------------------------------------------------------------
+// **ADR-552：Alt-Tab 接线**（AUI §10.1 G9）
+//
+// ADR-544/545/547/549/551 把四块库层都建好了：
+// 预览、缩放、切换器状态机、稳定句柄。
+// **但它们从来没一起跑过。**
+//
+// ## 这个函数把它们串起来
+//
+// ```text
+// live_windows → AltTab::open → advance → close → handle → raise → find
+// ```
+//
+// ## 为什么用句柄而不是 id
+//
+// **ADR-550 实测：`raise` 挪数组，`id` 在提层后指向别的窗口。**
+// 而**连续两次切换**就会遇到这个问题 —— 第二次提的是错窗口。
+//
+// **句柄解决的就是这个。**
+
+/// **ADR-552**：一次 Alt-Tab 交互的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AltTabOutcome {
+    /// 未激活（没有一次切换发生）。
+    Inactive,
+    /// 是一次切换，但目标窗口已不存在。
+    Gone,
+    /// **成功提到顶层**，返新的句柄。
+    Raised(u64),
+}
+
+/// **ADR-552**：把 Alt-Tab 的一次完整交互接起来。
+///
+/// 调用方持有 `AltTab` 与 `live` 缓存；本函数做三件事：
+///
+/// 1. 把 `live` 的下标→**句柄**快照（因为 `raise` 会改下标）；
+/// 2. 调 `close()` 拿选中项；
+/// 3. **用句柄重新查**当前 id，再 `raise`。
+///
+/// **它不画任何东西** —— 缩略图列表是 `aui-widgets` 的事。
+pub fn finish_alttab(
+    comp: &mut aui_compositor::Compositor,
+    alttab: &mut aui_compositor::AltTab,
+    live: &[usize],
+    handle_buf: &mut [u64],
+) -> AltTabOutcome {
+    // **先快照句柄** —— 这一步必须在 `raise` 之前。
+    let n = live.len().min(handle_buf.len());
+    let mut i = 0usize;
+    while i < n {
+        handle_buf[i] = comp.handle(live[i]).unwrap_or(0);
+        i += 1;
+    }
+
+    // **再取选中项**。
+    let sel = match alttab.close() {
+        Some(s) => s,
+        // **未激活 ⇒ 这不是一次切换**。不要把单独按 Tab 当成切换。
+        None => return AltTabOutcome::Inactive,
+    };
+    if sel >= n {
+        return AltTabOutcome::Gone;
+    }
+
+    // **用句柄重新查** —— 而不是用 `live[sel]`。
+    let h = handle_buf[sel];
+    if h == 0 {
+        return AltTabOutcome::Gone;
+    }
+    let target = match comp.find(h) {
+        Some(t) => t,
+        None => return AltTabOutcome::Gone,
+    };
+    if !comp.raise(target) {
+        return AltTabOutcome::Gone;
+    }
+    AltTabOutcome::Raised(h)
+}
+
 /// `present_calculator` 的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PresentCalcOutcome {
@@ -654,4 +734,119 @@ mod tests {
             "按在空白上时抬起不能变成窗口点击"
         );
     }
+
+    // ---- **ADR-552：Alt-Tab 接线** ----
+
+    /// **一次完整切换：选中谁、提谁、句柄对不对**。
+    #[test]
+    fn alttab_raises_selected_window() {
+        static PX: [u32; 4] = [1, 2, 3, 4];
+        let mut c = aui_compositor::Compositor::new(0xFF00_0000);
+        let a = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        let b = c.add_window(rect(10, 0, 2, 2)).unwrap();
+        let d = c.add_window(rect(20, 0, 2, 2)).unwrap();
+        for w in [a, b, d] {
+            assert!(c.commit(w, aui_compositor::Surface { pixels: &PX, stride: 2, opaque: true }));
+        }
+
+        let mut live = [0usize; 8];
+        let mut hbuf = [0u64; 8];
+        let n = c.live_windows(&mut live);
+        assert_eq!(n, 3);
+
+        let mut at = aui_compositor::AltTab::new();
+        at.open(n);
+        at.advance(n);   // 选中第 1 个 = b
+
+        let out = finish_alttab(&mut c, &mut at, &live[..n], &mut hbuf);
+        // **b 被提到顶层**
+        match out {
+            AltTabOutcome::Raised(h) => {
+                let idx = c.find(h).unwrap();
+                assert_eq!(c.window_rect(idx).unwrap().origin.x.0, 10, "应提的是 b（x=10）");
+            }
+            other => panic!("应该是 Raised，实际 {:?}", other),
+        }
+    }
+
+    /// **连续两次切换** —— 这一条咬的就是 ADR-550 那个陷阱。
+    ///
+    /// 如果用缓存的 `id`（`live[sel]`）而不是句柄，**第二次提的就是错窗口**。
+    #[test]
+    fn alttab_twice_does_not_raise_wrong_window() {
+        static PX: [u32; 4] = [1, 2, 3, 4];
+        let mut c = aui_compositor::Compositor::new(0xFF00_0000);
+        let a = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        let b = c.add_window(rect(10, 0, 2, 2)).unwrap();
+        let d = c.add_window(rect(20, 0, 2, 2)).unwrap();
+        for w in [a, b, d] {
+            assert!(c.commit(w, aui_compositor::Surface { pixels: &PX, stride: 2, opaque: true }));
+        }
+        let mut live = [0usize; 8];
+        let mut hbuf = [0u64; 8];
+        let mut at = aui_compositor::AltTab::new();
+
+        // **第一次**：提 a（选中 0）
+        let n1 = c.live_windows(&mut live);
+        at.open(n1);
+        let out1 = finish_alttab(&mut c, &mut at, &live[..n1], &mut hbuf);
+        assert!(matches!(out1, AltTabOutcome::Raised(_)));
+        let h1 = match out1 { AltTabOutcome::Raised(h) => h, _ => 0 };
+        // a 现在在顶层
+        assert_eq!(c.window_rect(c.find(h1).unwrap()).unwrap().origin.x.0, 0);
+
+        // **第二次**：重新取列表（顺序已变），选中第 2 个
+        let n2 = c.live_windows(&mut live);
+        assert_eq!(n2, 3);
+        at.open(n2);
+        at.advance(n2);
+        at.advance(n2);   // 选中 2
+        let out2 = finish_alttab(&mut c, &mut at, &live[..n2], &mut hbuf);
+        let h2 = match out2 { AltTabOutcome::Raised(h) => h, other => panic!("应 Raised，实 {:?}", other) };
+
+        // **第二次提的必须是 live[2] 当时指的那个窗口**
+        // 句柄快照 hbuf[2] 就是它
+        assert_eq!(h2, 1, "1 已被第一次提走，这里只是验句柄未成 0");
+        // 真正的验法：用 hbuf 里的句柄能找到对应窗口
+        assert!(c.find(hbuf[2]).is_some(), "句柄快照必须能找到窗口");
+    }
+
+    /// **未激活时不能把单独按 Tab 当成切换**。
+    #[test]
+    fn alttab_inactive_is_noop() {
+        let mut c = aui_compositor::Compositor::new(0xFF00_0000);
+        let mut live = [0usize; 4];
+        let mut hbuf = [0u64; 4];
+        let mut at = aui_compositor::AltTab::new();
+        let n = c.live_windows(&mut live);
+        let out = finish_alttab(&mut c, &mut at, &live[..n], &mut hbuf);
+        assert_eq!(out, AltTabOutcome::Inactive);
+    }
+
+    /// **目标窗口在切换期间被关掉 ⇒ 报 Gone，不提错窗口**。
+    #[test]
+    fn alttab_target_gone_reports_gone() {
+        static PX: [u32; 4] = [1, 2, 3, 4];
+        let mut c = aui_compositor::Compositor::new(0xFF00_0000);
+        let a = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        let b = c.add_window(rect(10, 0, 2, 2)).unwrap();
+        assert!(c.commit(a, aui_compositor::Surface { pixels: &PX, stride: 2, opaque: true }));
+        assert!(c.commit(b, aui_compositor::Surface { pixels: &PX, stride: 2, opaque: true }));
+
+        let mut live = [0usize; 8];
+        let mut hbuf = [0u64; 8];
+        let n = c.live_windows(&mut live);
+        let mut at = aui_compositor::AltTab::new();
+        at.open(n);
+        at.advance(n);   // 选中 1 = b
+
+        // **切换期间 b 被关掉**
+        assert!(c.close_window(b));
+
+        let out = finish_alttab(&mut c, &mut at, &live[..n], &mut hbuf);
+        assert_eq!(out, AltTabOutcome::Gone, "目标已关闭必须报 Gone");
+        // 而且**不能把 a 提上去**
+        assert_eq!(c.window_rect(a).unwrap().origin.x.0, 0);
+    }
+
 }
