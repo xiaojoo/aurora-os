@@ -32,6 +32,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aui-shell"
+version = "0.0.0"
+dependencies = [
+ "aui-core",
+ "aui-widgets",
+]
+
+[[package]]
 name = "aui-widgets"
 version = "0.0.0"
 dependencies = [

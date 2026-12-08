@@ -35858,3 +35858,112 @@ test result: FAILED. 15 passed; 1 failed
 3. **S 层 15 个控件未实现**。
 4. **视觉基线 PNG 未建**。
 5. 真机 0/51。
+
+## 727. `aui-shell` —— S 层 15 个控件（ADR-466，2026-12-08）
+
+### 727a 欠的是什么
+
+ADR-463 §5.7：`| **S 层 15 个**（`aui-shell`）| ❌ **未做** |`
+
+实测：`docs/ui/widgets/` 里已有 15 个 S 层规格，但 **`crates/aui-shell` 不存在**。
+**门禁绿只证明规格齐，不证实现齐。**
+
+### 727b 交付
+
+新建 `crates/aui-shell`（依赖 `aui-widgets`，符合 `aui-shell → aui-widgets → aui-core`）：
+
+| 分组 | 控件 |
+|---|---|
+| 壳子 | `dock` / `task_bar` / `launcher` / `desktop_icons` / `context_menu` |
+| 面板 | `control_center` / `notification_center` / `notification_card` / `calendar_popup` / `network_popup` / `power_menu` / `widgets` |
+| 构件 | `dock_button` / `desktop_icon` / `window_frame` |
+
+**本 crate 不定义回调** —— 事件由 `aui-app` 的事件循环接。
+若把回调也放进来，本 crate 就会依赖事件系统 —— **那会把「控件库」变成「应用框架」**。
+
+### 727c 承重判据（25 条测试）
+
+| 判据 | 测什么 |
+|---|---|
+| **S1** | **`dock` 五个 `*-active` 各自只亮对应那个**；五槽相接且到边 |
+| **S2** | **`task_bar` 的 `active` 与 `focused` 是两个独立量** |
+| **S3** | `window_frame` 三种 `kind` 主体与标题栏色不同 |
+| **S4** | `notification_card` 的 `warning` 改配色 |
+| **S5** | **`widgets` 的 25% → 50px，75% → 150px** |
+
+### 727d 负样本（三条承重判据全部精确变红）
+
+**M1：`dock` 只看 bit0**
+```
+test tests::s1_dock_each_active_bit_lights_its_own_item ... FAILED
+assertion `left == right` failed: S1：bit0 只能亮一个
+test result: FAILED. 24 passed; 1 failed
+```
+
+**M2：`task_bar` 把 `focused` 归并进 `active`**
+```
+test tests::s2_task_bar_active_and_focused_are_independent ... FAILED
+assertion `left == right` failed: S2：active
+test result: FAILED. 24 passed; 1 failed
+```
+
+**M3：`widgets` 忽略 `ratio`，总是满宽**
+```
+test tests::s5_widgets_ratio_changes_fill_width ... FAILED
+test tests::s5b_widgets_zero_ratio_has_no_fill ... FAILED
+test result: FAILED. 23 passed; 2 failed
+```
+
+### 727e **一个登记漏洞（必须记）**
+
+第一次生成基线时报：`wrote docs\baseline-snapshot.json: tests=791`
+**791 = 旧值，`aui-shell` 的 25 条根本没进去。**
+
+**原因**：`aui-shell` 没加进 `gen_baseline_snapshot.py` 的 `PACKAGES`。
+
+**该门禁是按「登记了的包」算的，而「漏登记」它不管。**
+**本片靠人工注意发现，不是靠门禁。**
+
+（ADR-437 的 `check-baseline-packages` 确实能咬这个，但它在**之后**才跑。）
+
+### 727f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 791 | **816**（+25）|
+| workspace 成员 | 29 | **30** |
+| **S 层 15 个控件** | ❌ 无 crate | **✅ 25 条测试** |
+
+### 727g **`check-ui-widgets` 清单现在全部有实现**
+
+| 层 | 清单数 | 实现 |
+|---|---|---|
+| P | 12 | ✅ ADR-461 |
+| W | 13 | ✅ ADR-462 |
+| C | 7 | ✅ ADR-463 |
+| **S** | **15** | **✅ ADR-466（本片）** |
+| **合计** | **47** | **✅ 47 个全部实现** |
+
+**这是本会话第一次「清单上的每一个控件都有 Rust 实现」。**
+
+### 727h **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **S 层 15 个控件（布局 + 命令）** | ✅ **已达成** |
+| **`desktop_icons` 用 `n_icons` 代替 `layout: [length]`** | ⚠️ **与宿主端 slint 偏离** |
+| **回调未定义** | ⚠️ 有意（事件归 `aui-app`）|
+| **字体渲染** | ❌ 未做（壳控件大量用文字）|
+| **视觉基线 PNG** | ❌ 未建 |
+| **`aui-app`（事件循环）** | ❌ 未建 |
+
+**「控件能算出布局与命令」≠「能响应点击」** —— 后者需 `aui-app`。
+
+### 727i 未决
+
+1. **`aui-app`（事件循环）未建**。
+2. **字体渲染未做**。
+3. **视觉基线 PNG 未建**。
+4. **新 crate 漏登记时基线门禁不报警** —— 本片实测到的真实缺口。
+5. 真机 0/51。

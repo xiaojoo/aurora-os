@@ -78,6 +78,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-shell@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aui-shell",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-widgets@0.0.0",
       "externalReferences": [
         {
@@ -1549,7 +1568,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:3dcca7b1-ca42-5187-b41a-dcbb2d5784c5",
+  "serialNumber": "urn:uuid:2ac719c2-7b14-5498-9b89-ab200066952d",
   "specVersion": "1.6",
   "version": 1
 }

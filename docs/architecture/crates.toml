@@ -48,6 +48,12 @@ crate.aui-core = "aui-core"
 # 产出是 `DrawCmd` 列表（数据不是动作），所以判据可以直接比命令，不需像素对账。
 crate.aui-widgets = "aui-widgets"
 
+# **ADR-466**：AUI 桌面壳控件（S 层 15 个）。
+# 依赖 `aui-widgets`（AUI §7.2：`aui-shell → aui-widgets → aui-core`）。
+# **本 crate 不定义回调** —— 事件由 `aui-app` 的事件循环接，
+# 否则「控件库」会变成「应用框架」。
+crate.aui-shell = "aui-shell"
+
 # AUI 线 B 的第二片：渲染侧最小实现（预乘 RGBA8888 / 整数 src-over / 内存目标 / 命令执行）。
 # **唯一依赖 aui-core**；不做字体、抗锯齿、PNG、窗口后端。`DrawCmd::Blit` 本片只计数并跳过。
 # 它同样**没有内核调用者**——G6 的渲染侧骨架，边界语义用 8 条宿主测试钉住（含越界裁剪）。
@@ -164,3 +170,4 @@ license.pending.aurora-user-init = "ADR-009b 未定；S5 init/服务监督者，
 license.pending.aurora-user-svcprobe = "ADR-009b 未定；S5 服务验收探针，许可证随项目发布政策一起定"
 license.pending.aurora-user-pipeprobe = "ADR-009b 未定；S5 Pipe ABI 验收探针，许可证随项目发布政策一起定"
 license.pending.aui-widgets = "ADR-009b 未定：AUI 控件库（P 层 12 个原语），许可证随 AUI 线一起定（ADR-461）"
+license.pending.aui-shell = "ADR-009b 未定：AUI 桌面壳控件（S 层 15 个），许可证随 AUI 线一起定（ADR-466）"
