@@ -70,12 +70,17 @@ pub struct Router {
     pointer_grab: Option<usize>,
     hot: Option<usize>,
     last_button: Option<usize>,
+    /// **ADR-537**：按下时命中的是空白。
+    ///
+    /// 实测：它与 `pointer_grab == None` 不是同一件事 ——
+    /// 「没按下」与「按在空白上」都是 `None`，但抬起行为完全不同。
+    pressed_on_empty: bool,
 }
 
 impl Router {
     /// 新路由器（无焦点、无抓取）。
     pub const fn new() -> Router {
-        Router { focus: None, pointer_grab: None, hot: None, last_button: None }
+        Router { focus: None, pointer_grab: None, hot: None, last_button: None, pressed_on_empty: false }
     }
 
     /// 当前键盘焦点。
@@ -126,6 +131,8 @@ impl Router {
     pub fn on_button(&mut self, hit: Option<usize>, pressed: bool) -> Route {
         if pressed {
             self.last_button = hit;
+            // **ADR-537：记下「按在空白上」** —— 它与「没按下」不同。
+            self.pressed_on_empty = hit.is_none();
             if let Some(h) = hit {
                 self.pointer_grab = Some(h);
             }
@@ -135,10 +142,15 @@ impl Router {
             }
         } else {
             // **抬起去抓取者** —— 哪怕指针已经移到别处
-            let target = self.pointer_grab.or(hit);
+            //
+            // **ADR-537**：旧写法 `pointer_grab.or(hit)` 在「按在空白上、拖到窗口、
+            // 抬起」时会把 `hit`（那时已是拖到的窗口）当成目标 ——
+            // 于是抬起被算成那个窗口的点击。**按在空白上不是点击。**
+            let target = if self.pressed_on_empty { None } else { self.pointer_grab.or(hit) };
             // **抬起后必须释放**，否则下一次拖动会被误锁
             self.pointer_grab = None;
             self.last_button = None;
+            self.pressed_on_empty = false;
             match target {
                 Some(t) => Route::To(t),
                 None => Route::Nowhere,
@@ -207,6 +219,30 @@ mod tests {
     fn f2b_move_on_empty_goes_nowhere() {
         let mut r = Router::new();
         assert_eq!(r.on_pointer_move(None), Route::Nowhere);
+    }
+
+    // ---- **ADR-537：一个真实缺陷**（按空白后抬起）----
+
+    /// **F2c：按在空白上、拖到窗口、抬起 ⇒ 仍不能回窗口。**
+    ///
+    /// 实测（ADR-537）：旧 `on_button(None, true)` 不建抓取，
+    /// 而抬起时走的是 `pointer_grab.or(hit)` —— **`hit` 那时已经是拖到的窗口了**，
+    /// 于是抬起被算成那个窗口的点击。
+    ///
+    /// **不是用户做的事。**
+    #[test]
+    fn f2c_press_on_empty_then_release_on_window_stays_nowhere() {
+        let mut r = Router::new();
+        // 按在空白上
+        assert_eq!(r.on_button(None, true), Route::Nowhere);
+        // 拖到窗口 A（id=1）上
+        let _ = r.on_pointer_move(Some(1));
+        // 抬起在 A 上——**仍然不能回 A**
+        assert_eq!(
+            r.on_button(Some(1), false),
+            Route::Nowhere,
+            "**按在空白上时，抬起不能变成窗口点击**"
+        );
     }
 
     // ---- F3（承重）：拖动中移出 A → 抬起仍回 A
