@@ -759,7 +759,7 @@ G11 的由来:这个仓库三次性能事故都是"功能对了、性能坏了�
 | # | 判据 | 阈值 | 读数 | 来路 |
 |---|---|---|---|---|
 | 1 | 单帧合成耗时 | < 16 ms | **0.0064 ms（6400 ns）** | **实测**：`aui-calc` 宿主测试，20 次取最小，`Instant` 真实时钟 |
-| 2 | present 搬运字节 | < 整帧 1/10 | **1%**（1408 px / 5632 B / 307200 B） | **实测**：ADR-596，内核侧 `MemoryTarget` |
+| 2 | present 搬运字节 | < 整帧 1/10 | **1%（1408 px / 5632 B / 307200 B）** | **实测**：ADR-638，`CountingTarget` 交叉验证 |
 | 3 | 空闲每秒写入 | ≤ 64 B/s | **0 B/s（空闲帧一字不写）** | **实测**：ADR-634，`CountingTarget` 数真写像素 |
 
 ### 10.3.1 第 1 条的读数必须带来路
@@ -784,6 +784,24 @@ ADR-634 引入 `CountingTarget`：一个包装任意 `PixelTarget` 的计数器�
 那需要事件循环本身，而宿主测试与内核侧都没有。
 
 **所以这一条的状态是「判据被测到了（空闲 ⇒ 0），而事件循环下的真实写入率仍未验证」。
+
+### 10.3.3 第 2 条现在有交叉验证了(ADR-638)
+
+ADR-596 的 1% 来自 `CalcFrame.written`。而那个数是 `execute_regions` **自己报**的。
+一个自报的分子不能直接当判据 —— 它必须被另一个仪器对账。
+
+ADR-638 用 `CountingTarget` 包了一层，断言两者相等：
+
+```text
+let mut ct = aui_core::CountingTarget::new(&mut mt);
+let f = render_calc_frame(&a, &b, &mut ct, ...)?
+assert_eq!(f.written as u64, ct.pixels());   // 自报的 == 实测的
+```
+
+**实测：两者相等（都是 1408 px）。**
+**变异（`written: stats.written + 1`）精确变红：`left: 1409, right: 1408`。**
+
+**所以 1% 这个读数现在有两个仪器对账 —— 而不是一个自报值。**
 
 ---
 

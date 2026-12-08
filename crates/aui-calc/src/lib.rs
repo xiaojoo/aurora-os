@@ -1971,4 +1971,32 @@ mod tests {
         );
         assert!(best_ns > 0, "clock must produce nonzero");
     }
+
+    /// **ADR-638：`CalcFrame.written` 必须等于**实测**写入的像素数。**
+    ///
+    /// `written` 是 `execute_regions` 报的数，而 `CountingTarget` 数的是
+    /// **真正调用到 `fill_span` 的像素**。两者若不等，那 `written` 就不能当 G11 #2 的分子。
+    #[test]
+    fn calc_frame_written_matches_real_target_writes() {
+        let mut c1 = Calc::new();
+        let _ = handle(&mut c1, CalcMsg::Digit(7));
+        let a = draw(calc_win(), &Calc::new(), 0, 0xFFFFFF, 0x333333);
+        let b = draw(calc_win(), &c1, 0, 0xFFFFFF, 0x333333);
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut mt = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let mut ct = aui_core::CountingTarget::new(&mut mt);
+        let mut on = fresh_nodes();
+        let mut nn = fresh_nodes();
+        let mut diffs = [aui_core::Diff::Same; 32];
+        let mut reps = [aui_widgets::Repaint {
+            index: 0,
+            rect: Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(0), h: Px(0) },
+        }; 32];
+        let f = render_calc_frame(&a, &b, &mut ct, &mut on, &mut nn, &mut diffs, &mut reps);
+        let f = f.expect("two frames differ -> must have frame");
+        // **报的数 == 实测的数**
+        assert_eq!(f.written as u64, ct.pixels());
+        // **字节数 = 像素数 × 4**
+        assert_eq!(ct.bytes(), ct.pixels() * 4);
+    }
 }
