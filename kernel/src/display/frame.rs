@@ -73,6 +73,12 @@ const BACK_MAX: usize = 1280 * 800;
 /// S9o：行级脏标记。present 只搬**改过的行**，不再整帧 4MB——QEMU 软件 MMIO 下整帧搬
 /// 是点击卡顿的主因（每 tick 全帧 copy）。指针/输入行只脏十几行，开销降一个量级。
 static mut ROW_DIRTY: [bool; 800] = [false; 800];
+/// **ADR-525：脏行范围 —— `present()` 只扫这一段。**
+///
+/// 实测（ADR-524）：旧版 `present()` 遍历全屏 800 行，即使只改 1 行也要 18.7 ms。
+/// 现在只扫 `[DIRTY_LO, DIRTY_HI]`。两个都是 `usize::MAX` 表示没有脏行。
+static mut DIRTY_LO: usize = usize::MAX;
+static mut DIRTY_HI: usize = 0;
 
 /// 我们自己拥有的扫描缓冲（ADR-364）。`None` = 没成功，退回 Limine 给的那块。
 ///
@@ -184,7 +190,12 @@ impl Frame {
         }
         self.db = true;
         self.dirty.set(true);
-        unsafe { ROW_DIRTY.iter_mut().for_each(|d| *d = true) };
+        unsafe {
+            ROW_DIRTY.iter_mut().for_each(|d| *d = true);
+            // **ADR-525**：全屏标脏 ⇒ 范围也要是全屏。
+            DIRTY_LO = 0;
+            DIRTY_HI = 799;
+        }
         true
     }
 
@@ -195,7 +206,21 @@ impl Frame {
             return;
         }
         let w = self.info.width as usize;
-        for y in 0..self.info.height as usize {
+        // **ADR-525：只扫脏行范围，而不是全屏 800 行。**
+        //
+        // 实测（ADR-524）：旧版即使只改 1 行也要 18.7 ms，
+        // 而 60 Hz 帧预算是 16 ms ⇒ 超预算。
+        //
+        // 现在只走 `[lo, hi]`。它是一个**包住**区间 ——
+        // 不是精确集合，但对「指针 + 少数几行」这种形状足够了，
+        // 而且**不可能漏行**。
+        let (lo, hi) = unsafe { (DIRTY_LO, DIRTY_HI) };
+        if lo == usize::MAX {
+            self.dirty.set(false);
+            return;
+        }
+        let mut y = lo;
+        while y <= hi && y < self.info.height as usize {
             unsafe {
                 if ROW_DIRTY[y] {
                     let row = &BACK[y * w..(y + 1) * w];
@@ -204,7 +229,8 @@ impl Frame {
                         let _ = self.region.write_slice(y * self.info.pitch as usize, row);
                     } else {
                         // 24/16bpp：逐像素写。**必须分档**——`write_slice` 会把 32 位字
-                        // 写进窄像素的显存，每行错位且不报错（比拒绝更糟）。
+                        // 写进窄像素的显存，每行错位且不报错（比拒绝更
+                        // 糟）。
                         // 慢一个量级，但这两档在真机上罕见，正确性优先。
                         let bytes_pp = u64::from(self.info.bpp / 8);
                         let base = y as u64 * self.info.pitch;
@@ -215,10 +241,30 @@ impl Frame {
                     ROW_DIRTY[y] = false;
                 }
             }
+            y += 1;
+        }
+        unsafe {
+            DIRTY_LO = usize::MAX;
+            DIRTY_HI = 0;
         }
         self.dirty.set(false);
     }
-
+    /// **ADR-525**：标一行为脏，并扩展脏行范围。
+    #[inline]
+    fn mark_row(y: usize) {
+        unsafe {
+            if y >= 800 {
+                return;
+            }
+            Self::mark_row(y);
+            if y < DIRTY_LO {
+                DIRTY_LO = y;
+            }
+            if y > DIRTY_HI {
+                DIRTY_HI = y;
+            }
+        }
+    }
     #[inline]
     fn back_idx(&self, x: u64, y: u64) -> usize {
         (y * self.info.width + x) as usize
@@ -286,7 +332,7 @@ impl Frame {
         if self.db {
             unsafe {
                 BACK[self.back_idx(x, y)] = self.pack(rgb);
-                ROW_DIRTY[y as usize] = true;
+                Self::mark_row(y as usize);
             }
             self.dirty.set(true);
             return Ok(());
@@ -304,7 +350,7 @@ impl Frame {
         if self.db {
             unsafe {
                 BACK[self.back_idx(x, y)] = packed;
-                ROW_DIRTY[y as usize] = true;
+                Self::mark_row(y as usize);
             }
             self.dirty.set(true);
             return Ok(());

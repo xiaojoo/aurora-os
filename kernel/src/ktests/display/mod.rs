@@ -1081,6 +1081,13 @@ fn t_g11_frame_budget() -> bool {
     // **ADR-524：测三个尺寸，看耗时是否随像素数线性。**
     // 这一步是为了区分「固定开销」与「逐像素开销」——
     // 那两种情况的修法完全不同。
+    // **ADR-525：先量一次「空提交」—— 它不脏任何行，
+    // 所以它的耗时就是**固定开销本身**。这一步把开销拆成两块。
+    let tb0 = crate::time::tsc::now();
+    let _ = submit::present_rects(slot, gen, &[]);
+    let tb1 = crate::time::tsc::now();
+    let base_us = ((tb1.saturating_sub(tb0)) as u128 * 1_000_000u128 / cal.tsc_hz as u128) as u64;
+    crate::log_info!("g11b: 空提交 ≈{}us（固定开销）", base_us);
     let mut samples: [(u32, u64); 3] = [(1, 0), (4, 0), (16, 0)];
     for s in samples.iter_mut() {
         let n = s.0;
@@ -1133,7 +1140,7 @@ fn t_g11_frame_budget() -> bool {
     // 判据：实测必须 < 预算。它当前不满足 —— 这是诚实的红。
     if us > BUDGET_US {
         crate::log_fatal!(
-            "g11b: 判据不成立 单帧 {}us > 预算 {}us（根因：present() 遍历全屏 800 行）",
+            "g11b: 判据不成立 单帧 {}us > 预算 {}us（根因：Frame::init() 每次重新映射 4MB 显存）",
             us, BUDGET_US
         );
         return false;
