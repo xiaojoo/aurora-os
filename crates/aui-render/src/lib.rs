@@ -2150,4 +2150,45 @@ mod tests {
         assert!(!objects[2].rebuilt);
         assert!(objects[3].rebuilt);
     }
+
+    /// **ADR-641：`FrameStats.compared` 必须等于 `min(max(old_len, new_len), buf_len)`。**
+    ///
+    /// **这一条与 ADR-640 那个不同**：它有一个**可独立算出的正确值**。
+    /// 所以它不只能验自洽，还能验对错。
+    #[test]
+    fn frame_stats_compared_equals_independently_computed_value() {
+        // 一对长度 3，一对长度 5 ⇒ compared 应是 max = 5
+        let a = [vnode(aui_core::NodeKind::Rect, 1); 3];
+        let b = [vnode(aui_core::NodeKind::Rect, 1); 5];
+        let mut widgets = [aui_core::WidgetNode::default(); 8];
+        let mut objects = [RenderObject::default(); 8];
+        let mut diffs = [aui_core::Diff::Same; 8];
+        let rects = [tgt_rect(0, 0, 4, 4); 8];
+        let rgba = [0xFFFF_FFFFu32; 8];
+        let st = frame(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &rects, &rgba,
+        );
+        // **独立算出的正确值**
+        let expect = 3usize.max(5).min(8);
+        assert_eq!(st.compared, expect);
+    }
+
+    /// **ADR-641：缓冲比双方都小时，`compared` 应被缓冲长度限住。**
+    #[test]
+    fn frame_stats_compared_is_capped_by_buffer_length() {
+        let a = [vnode(aui_core::NodeKind::Rect, 1); 10];
+        let b = [vnode(aui_core::NodeKind::Rect, 1); 10];
+        let mut widgets = [aui_core::WidgetNode::default(); 4];
+        let mut objects = [RenderObject::default(); 4];
+        // **缓冲只有 4**
+        let mut diffs = [aui_core::Diff::Same; 4];
+        let rects = [tgt_rect(0, 0, 4, 4); 10];
+        let rgba = [0xFFFF_FFFFu32; 10];
+        let st = frame(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &rects, &rgba,
+        );
+        assert_eq!(st.compared, 4);
+    }
 }
