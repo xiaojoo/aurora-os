@@ -384,6 +384,67 @@ impl Compositor {
         Ok(())
     }
 
+    /// **ADR-556：按 `max_w`/`max_h` 等比适配后预览**（文档 344 行的 `get_window_preview`）。
+    ///
+    /// ## 为什么不直接用 `preview_scaled`
+    ///
+    /// `preview_scaled(id, dst, dw, dh)` 要的是**确切尺寸**。
+    /// 而文档 344 行要的是 `(id, max_w, max_h)` —— **上限**。
+    ///
+    /// **两者不是一回事**：把一个 100×50 的窗口拉到 800×800 会变形。
+    ///
+    /// ## 等比规则
+    ///
+    /// ```text
+    /// scale = min(max_w / sw, max_h / sh)      取小者 → 两边都不超
+    /// dw = sw * scale, dh = sh * scale          比例不变
+    /// ```
+    ///
+    /// **全整数运算** —— 用交叉乘法比较而不是除法，避开截断误差。
+    ///
+    /// ## 不放大
+    ///
+    /// **`scale > 1` 时按 1 算** —— Dock 预览要的是缩略图，
+    /// 把一个 64×64 的窗口放大到 200×200 只会变糊。
+    pub fn preview_fit(
+        &self,
+        id: usize,
+        dst: &mut [u32],
+        max_w: u16,
+        max_h: u16,
+    ) -> Result<(u16, u16), PreviewError> {
+        if max_w == 0 || max_h == 0 {
+            return Err(PreviewError::BadTarget);
+        }
+        let s = self.preview(id)?;
+        let sw = s.stride;
+        if sw == 0 {
+            return Err(PreviewError::BadTarget);
+        }
+        let sh = s.pixels.len() / sw;
+        if sh == 0 {
+            return Err(PreviewError::BadTarget);
+        }
+        // **等比：用交叉乘法比较**（sw/max_w vs sh/max_h）
+        // **交叉乘法：`max_w/sw <= max_h/sh` ⇔ `max_w*sh <= max_h*sw` ⇒ 宽度先到边**
+        // **先看两边都不超吗** —— 那就不缩放。
+        //
+        // 实测（ADR-556 首版）：先用交叉乘法判「哪个先到边」是错的 ——
+        // 它会把一个 100×50 的窗口在 max 40×100 下算成 (100,50)。
+        let (dw, dh) = if sw <= max_w as usize && sh <= max_h as usize {
+            (sw as u16, sh as u16)
+        } else if (sw as u64) * (max_h as u64) >= (sh as u64) * (max_w as u64) {
+            // 宽度先到边
+            let h = (sh as u64 * max_w as u64) / (sw as u64);
+            (max_w, h.max(1) as u16)
+        } else {
+            let w = (sw as u64 * max_h as u64) / (sh as u64);
+            (w.max(1) as u16, max_h)
+        };
+        self.preview_scaled(id, dst, dw, dh)?;
+        Ok((dw, dh))
+    }
+
     /// **关闭窗口**：清掉 `surface`，之后 `preview` 返 `Err(Closed)`。
     ///
     /// 这是 G9 负样本的正面：「关闭后预览句柄失效 ⇒ **返回错误而不是野指针**」。
@@ -1588,6 +1649,81 @@ mod tests {
     fn handle_zero_is_never_a_window() {
         let c = Compositor::new(0xFF00_0000);
         assert_eq!(c.find(0), None);
+    }
+
+
+    // ---- **ADR-556：等比适配预览** ----
+
+    /// **宽度先到边**：100×50 的源，max 40×100 ⇒ 按宽缩到 40×20。
+    #[test]
+    fn preview_fit_width_limited() {
+        static PX: [u32; 100 * 50] = [1u32; 100 * 50];
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 100, 50)).unwrap();
+        assert!(c.commit(w, Surface { pixels: &PX, stride: 100, opaque: true }));
+        let mut dst = [0u32; 100 * 100];
+        // max 40×100：按宽 40/100 = 0.4，高 50*0.4 = 20 ≤ 100 ✓
+        let (dw, dh) = c.preview_fit(w, &mut dst, 40, 100).unwrap();
+        assert_eq!((dw, dh), (40, 20), "应按宽缩到 40x20");
+    }
+
+    /// **高度先到边**：100×50 的源，max 1000×10 ⇒ 按高缩到 20×10。
+    #[test]
+    fn preview_fit_height_limited() {
+        static PX: [u32; 100 * 50] = [1u32; 100 * 50];
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 100, 50)).unwrap();
+        assert!(c.commit(w, Surface { pixels: &PX, stride: 100, opaque: true }));
+        let mut dst = [0u32; 100 * 100];
+        // max 1000×10：高 10/50 = 0.2，宽 100*0.2 = 20
+        let (dw, dh) = c.preview_fit(w, &mut dst, 1000, 10).unwrap();
+        assert_eq!((dw, dh), (20, 10), "应按高缩到 20x10");
+    }
+
+    /// **不放大**：64×64 的源，max 200×200 ⇒ **仍是 64×64**。
+    ///
+    /// 这一条是本片最重要的判据 —— 没它的话，一个小窗口会被拉大到模糊。
+    #[test]
+    fn preview_fit_never_enlarges() {
+        static PX: [u32; 64 * 64] = [1u32; 64 * 64];
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 64, 64)).unwrap();
+        assert!(c.commit(w, Surface { pixels: &PX, stride: 64, opaque: true }));
+        let mut dst = [0u32; 200 * 200];
+        let (dw, dh) = c.preview_fit(w, &mut dst, 200, 200).unwrap();
+        assert_eq!((dw, dh), (64, 64), "不能把小窗口放大");
+    }
+
+    /// **比例不变**：宽高比在缩放前后应一致（容差 1 像素）。
+    #[test]
+    fn preview_fit_keeps_aspect() {
+        static PX: [u32; 320 * 240] = [1u32; 320 * 240];
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 320, 240)).unwrap();
+        assert!(c.commit(w, Surface { pixels: &PX, stride: 320, opaque: true }));
+        let mut dst = [0u32; 320 * 240];
+        let (dw, dh) = c.preview_fit(w, &mut dst, 64, 64).unwrap();
+        // 320/240 = 4/3；缩到 64 宽 ⇒ 高 = 240*64/320 = 48
+        assert_eq!((dw, dh), (64, 48), "宽高比应保持 4:3");
+        assert_eq!(dw as u32 * 240, dh as u32 * 320, "交叉乘应相等");
+    }
+
+    /// **已关闭窗口返 Closed**。
+    #[test]
+    fn preview_fit_closed_errors() {
+        static PX: [u32; 4] = [1; 4];
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        assert!(c.commit(w, Surface { pixels: &PX, stride: 2, opaque: true }));
+        assert!(c.close_window(w));
+        let mut dst = [0u32; 16];
+        assert!(matches!(c.preview_fit(w, &mut dst, 4, 4), Err(PreviewError::Closed)));
+        // 宽或高为 0
+        let mut c2 = Compositor::new(0xFF00_0000);
+        let w2 = c2.add_window(rect(0, 0, 2, 2)).unwrap();
+        assert!(c2.commit(w2, Surface { pixels: &PX, stride: 2, opaque: true }));
+        let mut d2 = [0u32; 4];
+        assert!(matches!(c2.preview_fit(w2, &mut d2, 0, 4), Err(PreviewError::BadTarget)));
     }
 
 }
