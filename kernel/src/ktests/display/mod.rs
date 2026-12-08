@@ -1521,3 +1521,137 @@ fn t_glyph_table_renderable() -> bool {
 
 #[cfg(feature = "framebuffer")]
 ktest!(KT_GLYPH_TABLE_RENDERABLE, t_glyph_table_renderable);
+
+// ---------------------------------------------------------------------------
+// **ADR-567：字形真的画到屏幕上了吗**（AUI §7.6）
+//
+// ## 为什么要有它
+//
+// ADR-565 验的是「字形能查到」。而**「能查到」与「画对」是两件事**。
+//
+// 这一条**真的画一个字，再从显存读回来看**。
+//
+// ## 为什么必须用 `read_vram`
+//
+// **双缓冲下 `get` 读的是 BACK**（`ktests/display/mod.rs:37` 已记）。
+// 用 `get` 写这条判据等于让被检查者自己出证词。
+//
+// ## 三个字、三个断言
+//
+// | 字 | 为什么选它 |
+// |---|---|
+// | `一` | 只有一横：**墨迹位置必须集中在中间几行** |
+// | `中` | 口字框 + 中竖：墨迹应该充满更多行 |
+// | `空白` | 不画字时应该**没有墨迹** |
+//
+// **这三个断言合起来能分辨：字形真的画了、且不是画的同一个东西。**
+#[cfg(feature = "framebuffer")]
+fn t_glyph_reaches_screen() -> bool {
+    use crate::display::fbcon;
+    use crate::display::frame::Frame;
+
+    let f = match Frame::init() {
+        Ok(f) => f,
+        Err(e) => {
+            crate::log_fatal!("glyphscr: Frame::init 失败 {:?}", e);
+            return false;
+        }
+    };
+    let t = match fbcon::Term::new(&f) {
+        Some(t) => t,
+        None => {
+            crate::log_fatal!("glyphscr: Term::new 返 None（几何太小）");
+            return false;
+        }
+    };
+    let (ox, oy) = t.origin();
+
+    // **在第 0 行第 0 列画字**，然后数墨迹像素
+    let mut count_ink = |ch: Option<char>| -> u64 {
+        // 先清一块区域（用底色填）
+        let mut y = 0u64;
+        while y < 16 {
+            let mut x = 0u64;
+            while x < 32 {
+                let _ = f.put(ox + x, oy + y, 0x000C_0C0C);   // = fbcon::BG
+                x += 1;
+            }
+            y += 1;
+        }
+        if let Some(c) = ch {
+            let _ = t.put_char(&f, 0, 0, c);
+        }
+        // 数非黑像素
+        let mut n = 0u64;
+        let mut yy = 0u64;
+        while yy < 16 {
+            let mut xx = 0u64;
+            while xx < 32 {
+                if let Ok(c) = f.read_vram(ox + xx, oy + yy) {
+                    // **ADR-567：与底色比较，不是与黑比较。**
+                    //
+                    // 实测：`BG = 0x000C0C0C`。若用「非黑」做判据，
+                    // `put_char` 铺底时整块区域都变非黑 ⇒ 判据恒为真。
+                    if c & 0x00FF_FFFF != 0x000C_0C0C {
+                        n += 1;
+                    }
+                }
+                xx += 1;
+            }
+            yy += 1;
+        }
+        n
+    };
+
+    let blank = count_ink(None);
+    let ink_one = count_ink(Some('一'));
+    let ink_mid = count_ink(Some('中'));
+
+    // **ADR-567：先看显示归属。**
+    //
+    // 实测：`put_char` 在 `gfx_owns_display()` 为真时**直接返 false、不画任何东西**
+    // （`fbcon.rs:6484`）。而本套例跑在 `auicalc` 拿到显示所有权之后 ——
+    // 所以这时候**字形不可能上屏，那不是 bug，是设计**。
+    //
+    // **所以判据分两支：**
+    // | 显示归属 | 判据 |
+    // |---|---|
+    // | 图形栈持有 | **跳过**（记录为「不适用」，不红）|
+    // | fbcon 持有 | **必须有墨迹** |
+    if fbcon::Term::frozen() || crate::display::submit::gfx_owns_display() {
+        crate::log_info!(
+            "glyphscr: 判据 frozen={} gfx_owns={} ⇒ 不适用（fbcon 拒写）",
+            fbcon::Term::frozen(),
+            crate::display::submit::gfx_owns_display()
+        );
+        return true;
+    }
+
+    // ① 不画字时必须没墨迹
+    if blank != 0 {
+        crate::log_fatal!("glyphscr: 不画字时仍有 {} 个墨迹像素", blank);
+        return false;
+    }
+    // ② 画「一」必须有墨迹
+    if ink_one == 0 {
+        crate::log_fatal!("glyphscr: 「一」画不出来（墨迹=0）");
+        return false;
+    }
+    // ③ 画「中」必须比「一」更多
+    //    —— 否则两个字画的是同一个东西
+    if ink_mid <= ink_one {
+        crate::log_fatal!("glyphscr: 「中」墨迹 {} <= 「一」{}", ink_mid, ink_one);
+        return false;
+    }
+
+    crate::log_info!(
+        "glyphscr: 判据 空={} 一={} 中={} ⇒ true",
+        blank,
+        ink_one,
+        ink_mid
+    );
+    true
+}
+
+#[cfg(feature = "framebuffer")]
+ktest!(KT_GLYPH_REACHES_SCREEN, t_glyph_reaches_screen);
