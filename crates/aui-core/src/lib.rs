@@ -228,6 +228,139 @@ impl Theme {
     }
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-572：动画与时间**（AUI §7.7）
+//
+// 文档 606–611 行四条要求：
+//
+// | 行 | 要求 |
+// |---|---|
+// | 608 | 动画 = 随时间变化的属性（**f32 插值** + 缓动）；由应用事件循环的帧时钟驱动 |
+// | 609 | **静止时不请求下一帧**（无动画 = 零重绘）|
+// | 610 | 缓动只做 linear / ease-out / ease-in-out |
+// | 611 | **拖动中禁用属性动画** |
+//
+// ## **一个必须标出的偏离**
+//
+// **文档 608 行要求 `f32` 插值，而本仓库已有相反的已采纳决策：**
+//
+// > `aui-widgets/src/lib.rs:342`：「**为什么不用 `f32`**：本 crate 是 `no_std`，
+// > 目标可能没启 FPU。」
+//
+// **按 `AGENTS.md`：「已采纳 ADR 与有测试证据的事实 > V1.2 强制规范」。**
+//
+// 所以本片用**千分数（permille）定点**：`0..=1000` 表示 `0.0..=1.0`。
+// **语义与 f32 版本一致，但不触浮点。**
+
+/// **ADR-572**：缓动曲线（文档 610 行：只做三种）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Easing {
+    /// 匀速。
+    Linear,
+    /// 先快后慢。
+    EaseOut,
+    /// 两头慢、中间快。
+    EaseInOut,
+}
+
+impl Easing {
+    /// **把线性进度映射成缓动进度**（都是 `0..=1000`）。
+    ///
+    /// ## 为什么用定点
+    ///
+    /// **`no_std` 目标可能没启 FPU**（`aui-widgets:342` 已记）。
+    /// 千分数的精度对 UI 动画足够（1/1000 帧不可见）。
+    ///
+    /// ## 三个曲线的形状
+    ///
+    /// ```text
+    /// Linear:     y = t
+    /// EaseOut:    y = 1 - (1-t)^2           先快后慢
+    /// EaseInOut:  y = 2t^2        (t<0.5)   两头慢
+    ///               1-2(1-t)^2    (t>=0.5)
+    /// ```
+    pub const fn apply(self, t: u16) -> u16 {
+        let t = if t > 1000 { 1000 } else { t } as u32;
+        match self {
+            Easing::Linear => t as u16,
+            // **1 - (1-t)^2**：在千分数上就是 `1000 - (1000-t)^2/1000`
+            Easing::EaseOut => {
+                let r = 1000 - t;
+                (1000 - r * r / 1000) as u16
+            }
+            // **两头慢**：前半 `2t^2`，后半 `1-2(1-t)^2`
+            Easing::EaseInOut => {
+                if t < 500 {
+                    (2 * t * t / 1000) as u16
+                } else {
+                    let r = 1000 - t;
+                    (1000 - 2 * r * r / 1000) as u16
+                }
+            }
+        }
+    }
+}
+
+/// **ADR-572**：一条动画**仅在需要时**请求下一帧（文档 609）。
+///
+/// ## 它只记一件事
+///
+/// 「**还有没走完的动画吗**」。没有 ⇒ 不重绘。
+///
+/// ## 为什么要有它
+///
+/// **没它时，应用会每帧都重绘 —— 那正是 G11 第三条要咬的「空闲时每秒写入字节数 ≈ 0」。**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anim {
+    /// 起始时刻（毫秒）。
+    start_ms: u64,
+    /// 持续时长（毫秒）。`0` = 无动画。
+    dur_ms: u64,
+    /// 缓动曲线。
+    easing: Easing,
+}
+
+impl Anim {
+    /// 一条动画。`dur_ms == 0` 表示「无动画」。
+    pub const fn new(start_ms: u64, dur_ms: u64, easing: Easing) -> Self {
+        Self { start_ms, dur_ms, easing }
+    }
+
+    /// 没有动画。
+    pub const fn none() -> Self {
+        Self { start_ms: 0, dur_ms: 0, easing: Easing::Linear }
+    }
+
+    /// 是否还在跑（**这就是「要不要请求下一帧」的答案**）。
+    pub const fn is_running(&self, now_ms: u64) -> bool {
+        if self.dur_ms == 0 {
+            return false;
+        }
+        // **ADR-572：时钟回拨时不能当成「还在跑」。**
+        //
+        // 实测：只用 `saturating_sub` 会在 `now < start` 时得 0，
+        // 而 `0 < dur_ms` 为真 ⇒ **永远要帧**。必须显式排除。
+        if now_ms < self.start_ms {
+            return false;
+        }
+        now_ms - self.start_ms < self.dur_ms
+    }
+
+    /// 当前的缓动进度（`0..=1000`）。已结束时返 `1000`。
+    pub fn progress(&self, now_ms: u64) -> u16 {
+        if self.dur_ms == 0 {
+            return 1000;
+        }
+        let elapsed = now_ms.saturating_sub(self.start_ms);
+        if elapsed >= self.dur_ms {
+            return 1000;
+        }
+        // 先算线性千分数，再过缓动
+        let t = (elapsed * 1000 / self.dur_ms) as u16;
+        self.easing.apply(t)
+    }
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -993,6 +1126,95 @@ mod tests {
         assert!(Theme::DEFAULT.allows_alpha());
         let t = Theme { reduce_alpha: true, ..Theme::DEFAULT };
         assert!(!t.allows_alpha(), "开了 reduce_alpha 就不允许半透明");
+    }
+
+
+    // ---- **ADR-572：动画与时间** ----
+
+    /// **三个缓动曲线的端点都必须正确**（t=0 → 0，t=1000 → 1000）。
+    #[test]
+    fn easing_endpoints_are_exact() {
+        for e in [Easing::Linear, Easing::EaseOut, Easing::EaseInOut] {
+            assert_eq!(e.apply(0), 0, "{:?} 在 t=0 应为 0", e);
+            assert_eq!(e.apply(1000), 1000, "{:?} 在 t=1000 应为 1000", e);
+        }
+    }
+
+    /// **Linear 是恒等**。
+    #[test]
+    fn easing_linear_is_identity() {
+        for t in [0u16, 250, 500, 750, 1000] {
+            assert_eq!(Easing::Linear.apply(t), t);
+        }
+    }
+
+    /// **EaseOut 在中间点应超过线性**（先快后慢）。
+    #[test]
+    fn ease_out_leads_linear() {
+        // t=500: 1000 - 500*500/1000 = 1000 - 250 = 750
+        assert_eq!(Easing::EaseOut.apply(500), 750, "中间点应在 750");
+        assert!(Easing::EaseOut.apply(500) > Easing::Linear.apply(500));
+        // 单调递增
+        let mut prev = 0u16;
+        for t in (0u16..=1000).step_by(50) {
+            let v = Easing::EaseOut.apply(t);
+            assert!(v >= prev, "EaseOut 应单调: t={} v={} prev={}", t, v, prev);
+            prev = v;
+        }
+    }
+
+    /// **EaseInOut 在中间点恰好 500**，两头慢。
+    #[test]
+    fn ease_in_out_is_symmetric() {
+        assert_eq!(Easing::EaseInOut.apply(500), 500, "中间点应在 500");
+        // 前半应比线性慢
+        assert!(Easing::EaseInOut.apply(250) < 250);
+        // 后半应比线性快
+        assert!(Easing::EaseInOut.apply(750) > 750);
+    }
+
+    /// **静止时不请求下一帧**（文档 609）。
+    #[test]
+    fn no_animation_means_no_repaint() {
+        let a = Anim::none();
+        assert!(!a.is_running(0), "无动画不能要帧");
+        assert!(!a.is_running(1_000_000));
+        assert_eq!(a.progress(0), 1000, "无动画进度应为完成");
+    }
+
+    /// **动画期间要帧，结束后不要**。
+    #[test]
+    fn animation_requests_frames_until_done() {
+        let a = Anim::new(1000, 200, Easing::Linear);
+        assert!(a.is_running(1000), "刚开始要帧");
+        assert!(a.is_running(1099));
+        assert!(a.is_running(1199));
+        assert!(!a.is_running(1200), "到时不要帧");
+        assert!(!a.is_running(2000), "之后也不要");
+    }
+
+    /// **进度在时间上单调递增，且结束后锁在 1000**。
+    #[test]
+    fn progress_is_monotonic_and_clamps() {
+        let a = Anim::new(0, 100, Easing::EaseOut);
+        assert_eq!(a.progress(0), 0);
+        let mut prev = 0u16;
+        for now in (0u64..=100).step_by(10) {
+            let v = a.progress(now);
+            assert!(v >= prev, "进度应单调: now={} v={} prev={}", now, v, prev);
+            prev = v;
+        }
+        assert_eq!(a.progress(100), 1000, "到时应为 1000");
+        assert_eq!(a.progress(999), 1000, "过了也是 1000");
+    }
+
+    /// **时钟回拨不下溢**。
+    #[test]
+    fn clock_backwards_does_not_underflow() {
+        let a = Anim::new(5000, 100, Easing::Linear);
+        // 时钟回拨到 1000（早于起始）
+        assert!(!a.is_running(1000), "回拨不能下溢成真");
+        assert_eq!(a.progress(1000), 0, "回拨时进度应为 0");
     }
 
 }
