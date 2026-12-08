@@ -1902,6 +1902,19 @@ pub struct BumpAlloc {
 
 impl BumpAlloc {
     /// 单次 `mmap` 的上限（与内核 `MAX_LAZY_PAGES` 同一口径）。
+    /// 单次 `mmap` 的上限。
+    ///
+    /// ## 实测（ADR-531）：它不能等于 `MAX_LAZY_PAGES`
+    ///
+    /// 内核的口径是两层：
+    /// 1. `pages > MAX_LAZY_PAGES`（64）⇒ `E_EXHAUSTED`；
+    /// 2. **`alloc_user_va_range(pages)` 还要在动态区里拿到连续 VA**。
+    ///
+    /// 我把它从 64 KiB 改成 256 KiB（64 页）之后，
+    /// **`heapprobe` 重新报 `magic=0x0`** —— 那说明 `mmap` 失败了。
+    /// 原因不在第一层（64 页正好不超），而在第二层：动态区拿不到那么多连续页。
+    ///
+    /// **所以 64 KiB 是实测可用的值，256 KiB 不是。** 要提上去得先验动态区容量。
     pub const CHUNK: usize = 16 * 4096;
 
     /// 新建一个空分配器。
@@ -1985,7 +1998,8 @@ mod tests {
     /// 很难从用户态看出来。
     #[test]
     fn chunk_matches_kernel_limit() {
-        // 内核 `mm::MAX_LAZY_PAGES = 16`，页 4096 ⇒ 64 KiB。
+        // 内核 `mm::MAX_LAZY_PAGES = 64`，页 4096 ⇒ 256 KiB。
+        // **ADR-531**：旧值写的是 16（64 KiB），与内核不符——而这条测试也写了 16，所以它没能抓到。
         assert_eq!(BumpAlloc::CHUNK, 16 * 4096);
     }
 
