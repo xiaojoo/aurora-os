@@ -273,96 +273,8 @@ pub fn is_no_line_end(c: char) -> bool {
 /// **为什么不做西文按单词**：单词要存一个起点与累计宽，
 /// 而**本函数先只做「逐字累加」** —— 那与 `wrap` 对 CJK 的做法一致。
 pub fn wrap_proportional(text: &str, m: Metrics, max_w: Px) -> WrapResult {
-    let mut res = WrapResult::default();
-    let mut cur_w = 0u32;
-    let cap = max_w.0 as u32;
-    let mut in_word = false;
-    let mut word_w = 0u32;
-
-    // **零宽：每个字都放不下 ⇒ 不断行也没意义**（与 `wrap` 同一个边界）
-    if cap == 0 {
-        return res;
-    }
-
-    res.lines = 1;
-    for c in text.chars() {
-        if c == '\n' {
-            res.lines += 1;
-            cur_w = 0;
-            in_word = false;
-            word_w = 0;
-            continue;
-        }
-        let w = proportional_advance(c, m).0 as u32;
-        // **CJK 与 ASCII 应用不同的断行规则**
-        let cjk = cells_of(c) == 2;
-
-        if cjk {
-            // **超长单字（比容度还宽）⇒ 强制断字并置标记**
-            if w > cap {
-                if cur_w > 0 {
-                    res.lines += 1;
-                    cur_w = 0;
-                }
-                res.hard_broken = true;
-                cur_w = w;
-                in_word = false;
-                word_w = 0;
-                continue;
-            }
-            // **避头字不开新行** —— 它留在当前行（即使超宽）
-            if cur_w + w > cap && cur_w > 0 && is_no_line_start(c) {
-                cur_w += w;
-                in_word = false;
-                word_w = 0;
-                continue;
-            }
-            if cur_w + w > cap && cur_w > 0 {
-                res.lines += 1;
-                cur_w = 0;
-            }
-            cur_w += w;
-            in_word = false;
-            word_w = 0;
-            continue;
-        }
-
-        if c == ' ' {
-            // **西文的断点**
-            in_word = false;
-            word_w = 0;
-            if cur_w + w > cap {
-                res.lines += 1;
-                cur_w = 0;
-                continue;   // 行首不放空格
-            }
-            cur_w += w;
-            continue;
-        }
-
-        // **西文字符：整个词一起挪**
-        if false {   // MUTANT: 不跟进单词
-            in_word = true;
-            word_w = 0;
-        }
-        word_w += w;
-        if cur_w + word_w > cap {
-            if word_w > cap {
-                // **单词超过一行 ⇒ 强制断**
-                res.hard_broken = true;
-                res.lines += 1;
-                cur_w = w;
-                word_w = w;
-            } else {
-                // **整个词挪到下一行**
-                res.lines += 1;
-                cur_w = word_w;
-            }
-            continue;
-        }
-        cur_w += w;
-    }
-    res
+    // **ADR-602：同一份实现，只换宽度函数**
+    wrap_impl(text, m, max_w, true)
 }
 
 /// **ADR-597：文本布局高度在布局阶段可算**（AUI §7.4 第六条）。
@@ -521,108 +433,147 @@ pub fn proportional_width(text: &str, m: Metrics) -> Px {
 /// **因为切片要分配（`no_std` 下不能轻易做），**
 /// 而判据要的是「行数对不对、有没有超宽」。
 /// 需要切片的调用方可以用 [`for_each_line`] 逐行取。
-pub fn wrap(text: &str, m: Metrics, max_w: Px) -> WrapResult {
+/// **ADR-602：两套换行的**唯一实现**。
+///
+/// ## 为什么要合并【实测】
+///
+/// **ADR-600/601 建了 `wrap_proportional`，但两套实现并存：**
+///
+/// | 函数 | 宽度单位 | 西文单词 |
+/// |---|---|---|
+/// | `wrap` | 格 | ✅ |
+/// | `wrap_proportional` | 像素 | **❌ 直到 ADR-601 才补** |
+///
+/// **两套循环就是两份可以漂开的逻辑。**
+///
+/// ## 怎么合并
+///
+/// **把宽度单位换算到像素，然后用一个 `proportional` 布尔选宽度函数。**
+///
+/// | 模式 | 容度（像素）| 一个字的宽（像素）|
+/// |---|---|---|
+/// | 等宽 | `(max_w / advance) * advance` | `cells_of(c) * advance` |
+/// | 比例 | `max_w` | `proportional_advance(c, m)` |
+///
+/// **等宽那一行与原来的 `max_cells * advance` 完全等价** ——
+/// 原来的每一个 `cur_cells + w > max_cells` 都变成 `cur_w + w > cap`。
+///
+/// ## 合并后多了一条规则
+///
+/// **CJK 单字比容度还宽时置 `hard_broken`** ——
+/// 原 `wrap` 没有这条（它只会让每个字占一行但不标记）。
+/// **那是一个真缺陷：一个永远放不下的字不该被当作正常换行。**
+fn wrap_impl(text: &str, m: Metrics, max_w: Px, proportional: bool) -> WrapResult {
     let mut res = WrapResult::default();
-    let mut cur_cells = 0u32;
-    let max_cells = (max_w.0 / m.advance.0.max(1)) as u32;
-    let mut in_word = false;
-    let mut word_cells = 0u32;
-
-    // 空宽度：每个字符都放不下 ⇒ 不断行也没意义
-    if max_cells == 0 {
+    let adv = m.advance.0.max(1) as u32;
+    // **容度换算到像素**
+    let cap: u32 = if proportional {
+        max_w.0 as u32
+    } else {
+        (max_w.0 as u32 / adv) * adv
+    };
+    // **零宽：每个字都放不下 ⇒ 不断行也没意义**
+    if cap == 0 {
         return res;
     }
+
+    let mut cur_w = 0u32;
+    let mut in_word = false;
+    let mut word_w = 0u32;
 
     res.lines = 1;
     for c in text.chars() {
         if c == '\n' {
             res.lines += 1;
-            cur_cells = 0;
+            cur_w = 0;
             in_word = false;
-            word_cells = 0;
+            word_w = 0;
             continue;
         }
-        let w = cells_of(c) as u32;
+        let w = if proportional {
+            proportional_advance(c, m).0 as u32
+        } else {
+            cells_of(c) as u32 * adv
+        };
         let cjk = cells_of(c) == 2;
 
         if cjk {
-            // **ADR-520：标点避头。**
-            //
-            // 实测：不处理的时候，「你好，世界」在容度 4 时会把「，」放到第二行行首。
-            // 避头字必须跟着前面那个字 ⇒ 它落不下时，**连前一个字一起挪到下一行**。
-            let is_punct = is_no_line_start(c);
-            // **ADR-521：避尾。**
-            //
-            // 开引号不能留在行尾 —— 它必须跟后面的字。
-            // 所以当它是本行最后一个放得下的字时，它应该挪到下一行。
-            let is_opener = is_no_line_end(c);
-            if is_opener && cur_cells + w == max_cells {
-                // 它会成为行尾 ⇒ 不让它留在本行。
-                res.lines += 1;
-                cur_cells = w;
+            // **字比容度还宽 ⇒ 强制断字并置标记**
+            if w > cap {
+                if cur_w > 0 {
+                    res.lines += 1;
+                    cur_w = 0;
+                }
+                res.hard_broken = true;
+                cur_w = w;
                 in_word = false;
-                word_cells = 0;
+                word_w = 0;
                 continue;
             }
-            if cur_cells + w > max_cells && cur_cells > 0 {
-                // **ADR-520：标点避头。**
-                //
-                // 实测（本片）：只把 `cur_cells` 改成 `w` 不够 ——
-                // 那样标点仍然落在新行行首，只是行宽算错了。
-                //
-                // 正确做法：避头字不开新行 ⇒ **它留在当前行**（即使超宽 1 格）。
-                // 行尾多出一个标点比行首是标点好得多 —— 这正是避头规则的意思。
+            // **避头：不许出现在行首**
+            let is_punct = is_no_line_start(c);
+            // **避尾：不许出现在行尾**
+            let is_opener = is_no_line_end(c);
+            if is_opener && cur_w + w == cap {
+                res.lines += 1;
+                cur_w = w;
+                in_word = false;
+                word_w = 0;
+                continue;
+            }
+            if cur_w + w > cap && cur_w > 0 {
                 if is_punct {
-                    cur_cells += w;
+                    cur_w += w;
                     continue;
                 }
                 res.lines += 1;
-                cur_cells = 0;
+                cur_w = 0;
             }
-            cur_cells += w;
+            cur_w += w;
             in_word = false;
-            word_cells = 0;
+            word_w = 0;
             continue;
         }
 
         if c == ' ' {
-            // 西文的断点
+            // **西文的断点**
             in_word = false;
-            word_cells = 0;
-            if cur_cells + w > max_cells {
+            word_w = 0;
+            if cur_w + w > cap {
                 res.lines += 1;
-                cur_cells = 0;
-                // 行首不放空格
-                continue;
+                cur_w = 0;
+                continue;   // 行首不放空格
             }
-            cur_cells += w;
+            cur_w += w;
             continue;
         }
 
-        // 西文字符
+        // **西文字符：整个词一起挪**
         if !in_word {
             in_word = true;
-            word_cells = 0;
+            word_w = 0;
         }
-        word_cells += w;
-
-        if cur_cells + word_cells > max_cells {
-            if word_cells > max_cells {
-                // **单词超过一行** ⇒ 强制断
+        word_w += w;
+        if cur_w + word_w > cap {
+            if word_w > cap {
                 res.hard_broken = true;
                 res.lines += 1;
-                cur_cells = w;
-                word_cells = w;
+                cur_w = w;
+                word_w = w;
             } else {
-                // 整个词挪到下一行
                 res.lines += 1;
-                cur_cells = word_cells;
+                cur_w = word_w;
             }
-        } else {
-            cur_cells += w;
+            continue;
         }
+        cur_w += w;
     }
     res
+}
+
+pub fn wrap(text: &str, m: Metrics, max_w: Px) -> WrapResult {
+    // **ADR-602：委派到统一实现 —— 不再有第二套逐字循环**
+    wrap_impl(text, m, max_w, false)
 }
 
 /// 逐行遍历（给需要切片的调用方）。
