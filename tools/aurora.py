@@ -5470,6 +5470,20 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         "-device", f"isa-debug-exit,iobase={DEBUGEXIT_IOBASE},iosize=0x04",
         "-display", "none", "-no-reboot", "-monitor", "none",
     ]
+    # **ADR-497：`framebuffer` 档用 `-vnc` 代替纯 `-display none`。**
+    #
+    # 实测（ADR-493/496）：纯 `-display none` 下 `screendump` 拍不到内核写的像素
+    # （内核确实写进了 `0x80000000`，但截图全黑）。
+    #
+    # 而 `-vnc` 下截图**能拍到真实内容**：实测 `t_fb_pattern` 的三色条
+    # 在 y=384..796 处出现纯红/纯绿/纯蓝三段，与内核画的一致。
+    #
+    # 为什么是这个而不是 ramfb：`-device ramfb` 会让 OVMF 找不到启动盘
+    # （`BdsDxe: No bootable option or device was found`，ADR-496 实测）；而 `-vnc` 不影响启动。
+    if "framebuffer" in set(features):
+        # 端口用**进程号派生**，避免并发或重跑时占用冲突。
+        # VNC 端口基数 5900（标准）+ (pid % 60)。
+        cmd += ["-vnc", f"127.0.0.1:{5900 + (os.getpid() % 60)}"]
     if SCRATCH_FEATURES & set(features):
         # `if=ide,index=2` 实测落在 AHCI 的**口 2**（q35 的内置 ich9-ahci 把 IDE 兼容总线
         # 映射到它的端口上），驱动侧就能在端口表里看到第二块 `sig=0x101 ssts=0x113` 的盘
