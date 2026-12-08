@@ -1,0 +1,15 @@
+[package]
+name = "aui-compositor"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aui-core = { path = "../aui-core" }
+aui-render = { path = "../aui-render" }
+
+[lints]
+workspace = true

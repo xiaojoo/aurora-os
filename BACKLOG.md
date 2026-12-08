@@ -36381,3 +36381,106 @@ test result: FAILED. 27 passed; 1 failed
 3. **字形缓存未做**。
 4. **全 CJK 未覆盖** —— 只有 848 个常用字。
 5. 真机 0/51。
+
+## 732. `aui-compositor` —— 脏区合成器雏形（ADR-471，2026-12-08）
+
+### 732a 欠的是什么
+
+AUI §10.1 G4：
+> L0 第二片：窗口缓冲协议最小子集 + 合成器雏形
+> | 主判据：QMP 取 PPM：重叠区像素 == 预期叠加；移动窗口后露出区正确
+> | 负样本：不 commit ⇒ 画面不更新；越界 damage ⇒ 被拒
+
+**实测**：`aui-compositor` crate **不存在**。
+
+### 732b 三个设计决定
+
+| # | 决定 | 理由 |
+|---|---|---|
+| 1 | **固定数组而非 `Vec`** | `no_std`，且窗口数本来就有上限（`MAX_WINDOWS = 16`）|
+| 2 | **damage 是表而非单矩形** | 只保留并集会把中间无关区域也重绘 —— 那正是 S9o 的卡顿来源 |
+| 3 | **不 commit 就不更新** | G4 的负样本就是这条。`add_window` 只给位置，像素只能通过 `commit` 进来 |
+
+### 732c **G4 四条判据的直接对应**
+
+| G4 判据 | 测试 | 结果 |
+|---|---|---|
+| **不 commit ⇒ 画面不更新** | `c1_uncommitted_window_draws_nothing` / `c1b_commit_then_pixels_appear` | ✅ |
+| **重叠区像素 == 预期叠加** | `c2_overlap_upper_window_wins` / `c2b_raise_changes_order` | ✅ |
+| **移动窗口后露出区正确** | `c3_move_window_restores_exposed_area` / `c3b_move_adds_both_rects_to_damage` | ✅ |
+| **越界 damage 被拒** | `c4_zero_size_damage_rejected` / `c4b_overflow_damage_rejected` / `c4c` / `c4d` | ✅ |
+
+### 732d **两个真实的实现 bug，被判据拓住**
+
+第一轮 19 条测试里 2 条红，**都是实现错，不是测试错**：
+
+| 测试 | 实际 | 期望 | 根因 |
+|---|---|---|---|
+| `c1b_commit_then_pixels_appear` | `windows = 2` | 1 | **同一窗口被两个脏区各计一次** |
+| `c4d_damage_overflow_merges_not_drops` | `damage().len() = 5` | 1 | **溢出合并只在那刻做，之后又往里加** |
+
+**修法**：
+
+1. `composite` 里加 `counted[MAX_WINDOWS]`，同一窗口多个脏区只算一次。
+2. `add_damage` 开头加：`if self.damage_overflow { 合并到 damage[0] 并 return }`。
+
+**这是本会话第二次「判据抓到真实 bug」**（上一次是 ADR-469 的 G3）。
+
+### 732e 负样本（两条都精确变红）
+
+**M1：未 commit 不计数**
+```
+test tests::c1_uncommitted_window_draws_nothing ... FAILED
+assertion `left == right` failed: C1：未 commit 必须被计数
+test result: FAILED. 18 passed; 1 failed
+```
+
+**M2：`hit_test` 改成自下而上**
+```
+test tests::c5_hit_test_top_down ... FAILED
+assertion `left == right` failed: **C5：必须自上而下**
+test result: FAILED. 18 passed; 1 failed
+```
+
+### 732f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 868 | **887**（+19）|
+| workspace 成员 | 32 | **33** |
+| **合成器** | ❌ 无 crate | **✅ 19 条测试** |
+
+### 732g **AUI §3.4 七条职责的落地**
+
+| 职责 | 状态 |
+|---|---|
+| 维护窗口序列与 z 序 | ✅ `raise` |
+| **脏区合成** | ✅ **只重绘受影响区域** |
+| **合成顺序** | ✅ 背景→窗口（本片不做壳/浮层/指针）|
+| 透明 | ⚠️ **部分**（不透明层直接写；半透明层交给调用方）|
+| **输入分发（命中测试）** | ✅ **自上而下** |
+| 提交到显示 | ❌ **未接 syscall** |
+| 预览提供者 | ❌ 未做 |
+
+### 732h **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **脏区合成与 z 序** | ✅ **已达成** |
+| **命中测试** | ✅ 已达成 |
+| **上屏（`SYS_DISPLAY_PRESENT`）** | ❌ **未接** —— 本片只合成到内存目标 |
+| **QMP 像素对账** | ❌ **未做** —— 需上屏 |
+| **窗口树（只有平铺序列）** | ❌ 未做 |
+| **半透明合成** | ⚠️ 部分（需调用方提供已有底色）|
+| **阴影 / 毛玻璃** | ❌ 未做（文档说默认关）|
+
+**「能合成到内存」≠「能上屏」** —— 后者需 `SYS_DISPLAY_PRESENT` 与 QMP 对账。
+
+### 732i 未决
+
+1. **不接 `SYS_DISPLAY_PRESENT`**。
+2. **无 QMP 像素对账**。
+3. **无窗口树** —— 只有平铺序列。
+4. **半透明合成不完整** —— `PixelTarget` 没有读接口。
+5. 真机 0/51。

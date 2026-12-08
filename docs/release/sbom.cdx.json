@@ -40,6 +40,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-compositor@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aui-compositor",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-core@0.1.0",
       "externalReferences": [
         {
@@ -1606,7 +1625,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:8d267d77-e6cc-5a66-8307-d921d9491764",
+  "serialNumber": "urn:uuid:e37b23a5-e2e2-5466-87c4-ebb9f6ee47ae",
   "specVersion": "1.6",
   "version": 1
 }

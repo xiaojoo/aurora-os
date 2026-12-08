@@ -64,6 +64,11 @@ crate.aui-app = "aui-app"
 # 本 crate 补的是文档要求的**换行与度量**（纯函数，不需像素）。
 crate.aui-text = "aui-text"
 
+# **ADR-471**：AUI 脏区合成器雏形（AUI §3.4，G4）。
+# 依赖 `aui-core` + `aui-render`；**不接 syscall**（上屏是下一片）。
+# 三个设计决定：固定数组、damage 是表不是单矩形、不 commit 就不更新。
+crate.aui-compositor = "aui-compositor"
+
 # AUI 线 B 的第二片：渲染侧最小实现（预乘 RGBA8888 / 整数 src-over / 内存目标 / 命令执行）。
 # **唯一依赖 aui-core**；不做字体、抗锯齿、PNG、窗口后端。`DrawCmd::Blit` 本片只计数并跳过。
 # 它同样**没有内核调用者**——G6 的渲染侧骨架，边界语义用 8 条宿主测试钉住（含越界裁剪）。
@@ -183,3 +188,4 @@ license.pending.aui-widgets = "ADR-009b 未定：AUI 控件库（P 层 12 个原
 license.pending.aui-shell = "ADR-009b 未定：AUI 桌面壳控件（S 层 15 个），许可证随 AUI 线一起定（ADR-466）"
 license.pending.aui-app = "ADR-009b 未定：AUI 应用框架（事件循环），许可证随 AUI 线一起定（ADR-467）"
 license.pending.aui-text = "ADR-009b 未定：AUI 文本（字形与排版），许可证随 AUI 线一起定（ADR-468）"
+license.pending.aui-compositor = "ADR-009b 未定：AUI 合成器（G4），许可证随 AUI 线一起定（ADR-471）"

@@ -1,0 +1,661 @@
+//! **ADR-471**：AuroraUI 脏区合成器雏形（AUI §3.4，G4）。
+//!
+//! ## 三个设计决定
+//!
+//! 1. **固定数组而非 `Vec`** —— `no_std`，且窗口数本来就有上限。
+//! 2. **damage 是一张表而非一个矩形** —— 只保留并集会把中间无关区域也重绘，
+//!    那正是 S9o 的卡顿来源。
+//! 3. **不 commit 就不更新** —— `add_window` 只给位置，像素只能通过 `commit` 进来。
+//!    「创建了窗口但没 commit」是一个真实且常见的状态。
+
+#![cfg_attr(not(test), no_std)]
+
+use aui_core::{PixelTarget, Point, Px, Rect};
+
+
+/// 同时可见窗口上限。
+///
+/// **与 `aui_core::MAX_CHILDREN` 同一条纪律**：栈数组不跟容量走。
+pub const MAX_WINDOWS: usize = 16;
+
+/// 一次 commit 里的脏矩形上限。
+///
+/// 超出时**合并为一个包围盒并记标**，不静默丢弃。
+pub const MAX_DAMAGE: usize = 32;
+
+/// 一块可合成的表面。
+///
+/// 像素是**预乘 RGBA8888**，与 `aui_core::DrawCmd::FillRect` 同一个约定。
+#[derive(Clone, Copy)]
+pub struct Surface<'a> {
+    /// 像素（预乘 RGBA8888）。
+    pub pixels: &'a [u32],
+    /// 每行像素数。
+    pub stride: usize,
+    /// 是否不透明（不透明时跳过混合，快一倍）。
+    pub opaque: bool,
+}
+
+/// 一个窗口。
+#[derive(Clone, Copy)]
+struct Window {
+    rect: Rect,
+    /// `None` = 已创建但**尚未 commit**（不画任何东西）。
+    surface: Option<Surface<'static>>,
+    visible: bool,
+}
+
+impl Window {
+    const EMPTY: Window = Window {
+        rect: Rect { origin: Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO },
+        surface: None,
+        visible: false,
+    };
+}
+
+/// 一次 `composite` 的计数结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ComposeStats {
+    /// 真正合成了多少个窗口。
+    pub windows: u32,
+    /// 因未 commit 而被跳过的窗口数。
+    pub skipped_uncommitted: u32,
+    /// 真正写进去的扫描线条数。
+    pub spans: u32,
+    /// 本次消费掉的脏区数。
+    pub damage_consumed: u32,
+}
+
+/// 合成器。
+pub struct Compositor {
+    windows: [Window; MAX_WINDOWS],
+    n: usize,
+    /// 底层背景（壁纸）色。
+    background: u32,
+    damage: [Rect; MAX_DAMAGE],
+    damage_n: usize,
+    /// 脏区表溢出过（已合并为包围盒）。
+    damage_overflow: bool,
+}
+
+impl Compositor {
+    /// 新合成器。
+    pub const fn new(background: u32) -> Compositor {
+        Compositor {
+            windows: [Window::EMPTY; MAX_WINDOWS],
+            n: 0,
+            background,
+            damage: [Rect { origin: Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO }; MAX_DAMAGE],
+            damage_n: 0,
+            damage_overflow: false,
+        }
+    }
+
+    /// 当前窗口数。
+    pub const fn len(&self) -> usize {
+        self.n
+    }
+
+    /// 是否为空。
+    pub const fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// **创建窗口**（只给位置，**不给像素**）。
+    ///
+    /// ## 为什么不给像素
+    ///
+    /// G4 的负样本是「**不 commit ⇒ 画面不更新**」。
+    /// 如果创建就能带像素，那条负样本就不成立。
+    ///
+    /// **创建就立即占用一个脏区**（新窗口位置需要重绘）。
+    pub fn add_window(&mut self, rect: Rect) -> Option<usize> {
+        if self.n >= MAX_WINDOWS {
+            return None;
+        }
+        let id = self.n;
+        self.windows[id] = Window { rect, surface: None, visible: true };
+        self.n += 1;
+        self.add_damage(rect);
+        Some(id)
+    }
+
+    /// **提交一帧** —— 这是像素进入合成器的**唯一通道**。
+    ///
+    /// 成功返回 `true`；`id` 越界或尺寸不匹配返回 `false`。
+    pub fn commit(&mut self, id: usize, surface: Surface<'static>) -> bool {
+        if id >= self.n {
+            return false;
+        }
+        // 尺寸必须与窗口一致；不一致是客户端的错，不能默认截断
+        let r = self.windows[id].rect;
+        if surface.pixels.len() < surface.stride * r.h.0 as usize {
+            return false;
+        }
+        self.windows[id].surface = Some(surface);
+        self.add_damage(r);
+        true
+    }
+
+    /// 移动窗口。**旧位置与新位置都进脏区**。
+    ///
+    /// **为什么旧位置也要**：否则移走后那块会留下残影。
+    /// 这就是 G4 的「移动窗口后露出区正确」。
+    pub fn move_window(&mut self, id: usize, to: Rect) -> bool {
+        if id >= self.n {
+            return false;
+        }
+        let old = self.windows[id].rect;
+        self.windows[id].rect = to;
+        self.add_damage(old);
+        self.add_damage(to);
+        true
+    }
+
+    /// 隐藏 / 显示窗口。
+    pub fn set_visible(&mut self, id: usize, v: bool) -> bool {
+        if id >= self.n {
+            return false;
+        }
+        self.windows[id].visible = v;
+        let r = self.windows[id].rect;
+        self.add_damage(r);
+        true
+    }
+
+    /// 当前脏区列表。
+    pub fn damage(&self) -> &[Rect] {
+        self.damage.get(..self.damage_n).unwrap_or(&[])
+    }
+
+    /// 脏区表是否曾溢出（已合并为包围盒）。
+    pub const fn damage_overflowed(&self) -> bool {
+        self.damage_overflow
+    }
+
+    /// 记一个脏区。
+    ///
+    /// **越界的矩形不进表**（G4 的「越界 damage 被拒」）。
+    /// 什么算越界：**宽或高为 0**，或**右/下边溢出 `u16`**（饱和加法下会回绕）。
+    pub fn add_damage(&mut self, r: Rect) {
+        if r.w.0 == 0 || r.h.0 == 0 {
+            return;
+        }
+        // Px::add 是饱和的：右下边溢出时会被钳到 u16::MAX
+        let right = r.origin.x.add(r.w);
+        let bottom = r.origin.y.add(r.h);
+        if right.0 == u16::MAX || bottom.0 == u16::MAX {
+            return;
+        }
+        // **一旦溢出，之后永远只保留一个包围盒**。
+        // 第一版只在溢出那一刻合并，之后又往里加 ⇒ 表会重新长到 5 条。
+        if self.damage_overflow {
+            self.damage[0] = union(self.damage[0], r);
+            return;
+        }
+        if self.damage_n < MAX_DAMAGE {
+            self.damage[self.damage_n] = r;
+            self.damage_n += 1;
+        } else {
+            // **溢出不静默丢弃**：合并为包围盒并记标
+            let mut b = self.damage[0];
+            for d in self.damage.iter().take(MAX_DAMAGE) {
+                b = union(b, *d);
+            }
+            b = union(b, r);
+            self.damage[0] = b;
+            self.damage_n = 1;
+            self.damage_overflow = true;
+        }
+    }
+
+    /// 清空脏区（`composite` 后自动调）。
+    pub fn clear_damage(&mut self) {
+        self.damage_n = 0;
+        self.damage_overflow = false;
+    }
+
+    /// **合成**。
+    ///
+    /// ## 顺序（AUI §3.4）
+    ///
+    /// 背景→ 窗口自下而上 → （本片不做壳层/浮层/指针）。
+    ///
+    /// ## 只重绘脏区
+    ///
+    /// **没有脏区就一个字都不写** —— 这是 S9o 的直接对应。
+    pub fn composite<T: PixelTarget>(&mut self, target: &mut T) -> ComposeStats {
+        let mut st = ComposeStats::default();
+        if self.damage_n == 0 {
+            return st;
+        }
+        let dmgs: [Rect; MAX_DAMAGE] = self.damage;
+        let dn = self.damage_n;
+        st.damage_consumed = dn as u32;
+        let mut counted = [false; MAX_WINDOWS];
+
+        for di in 0..dn {
+            let d = dmgs[di];
+            // 背景
+            fill(target, d, self.background, &mut st.spans);
+            // 窗口自下而上（id 小的在下）
+            let mut i = 0usize;
+            while i < self.n {
+                let w = self.windows[i];
+                if !w.visible {
+                    i += 1;
+                    continue;
+                }
+                let surf = match w.surface {
+                    Some(s) => s,
+                    None => {
+                        // **未 commit**：不画任何东西
+                        st.skipped_uncommitted += 1;
+                        i += 1;
+                        continue;
+                    }
+                };
+                let inter = intersect(w.rect, d);
+                if let Some(ir) = inter {
+                    blit_region(target, ir, w.rect, surf, &mut st.spans);
+                    // **去重**：同一窗口可能被多个脏区各合成一次，
+                    // 但它只是**一个窗口**。不去重会让计数说谎。
+                    if !counted[i] {
+                        counted[i] = true;
+                        st.windows += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+        self.clear_damage();
+        st
+    }
+
+    /// **命中测试**（自上而下 —— 最上层窗口先得）。
+    ///
+    /// ## 为什么必须自上而下
+    ///
+    /// 点在两个窗口的重叠区时，应该给**看得见的那个**（上层）。
+    /// 自下而上会把点击给被遮盖的窗口 —— 那是一个用户能感觉到的 bug。
+    pub fn hit_test(&self, p: Point) -> Option<usize> {
+        let mut i = self.n;
+        while i > 0 {
+            i -= 1;
+            let w = self.windows[i];
+            if !w.visible {
+                continue;
+            }
+            if contains(w.rect, p) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// 上层窗口越高（z 序越大）。
+    pub fn raise(&mut self, id: usize) -> bool {
+        if id >= self.n {
+            return false;
+        }
+        let w = self.windows[id];
+        let mut i = id;
+        while i + 1 < self.n {
+            self.windows[i] = self.windows[i + 1];
+            i += 1;
+        }
+        self.windows[self.n - 1] = w;
+        self.add_damage(w.rect);
+        true
+    }
+}
+
+// --------------------------------------------------------------------------- 布局小工具
+
+/// 两个矩形的交集（不相交返 `None`）。
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = if a.origin.x.0 > b.origin.x.0 { a.origin.x } else { b.origin.x };
+    let y0 = if a.origin.y.0 > b.origin.y.0 { a.origin.y } else { b.origin.y };
+    let ax1 = a.origin.x.add(a.w);
+    let bx1 = b.origin.x.add(b.w);
+    let ay1 = a.origin.y.add(a.h);
+    let by1 = b.origin.y.add(b.h);
+    let x1 = if ax1.0 < bx1.0 { ax1 } else { bx1 };
+    let y1 = if ay1.0 < by1.0 { ay1 } else { by1 };
+    if x1.0 <= x0.0 || y1.0 <= y0.0 {
+        return None;
+    }
+    Some(Rect { origin: Point { x: x0, y: y0 }, w: x1.sub(x0), h: y1.sub(y0) })
+}
+
+/// 包围盒。
+fn union(a: Rect, b: Rect) -> Rect {
+    let x0 = if a.origin.x.0 < b.origin.x.0 { a.origin.x } else { b.origin.x };
+    let y0 = if a.origin.y.0 < b.origin.y.0 { a.origin.y } else { b.origin.y };
+    let ax1 = a.origin.x.add(a.w);
+    let bx1 = b.origin.x.add(b.w);
+    let ay1 = a.origin.y.add(a.h);
+    let by1 = b.origin.y.add(b.h);
+    let x1 = if ax1.0 > bx1.0 { ax1 } else { bx1 };
+    let y1 = if ay1.0 > by1.0 { ay1 } else { by1 };
+    Rect { origin: Point { x: x0, y: y0 }, w: x1.sub(x0), h: y1.sub(y0) }
+}
+
+/// 点是否在矩形内（左闭右开）。
+fn contains(r: Rect, p: Point) -> bool {
+    p.x.0 >= r.origin.x.0
+        && p.y.0 >= r.origin.y.0
+        && p.x.0 < r.origin.x.add(r.w).0
+        && p.y.0 < r.origin.y.add(r.h).0
+}
+
+/// 用一个色填一个矩形。
+fn fill<T: PixelTarget>(t: &mut T, r: Rect, rgba: u32, spans: &mut u32) {
+    let x0 = r.origin.x.0;
+    let x1 = r.origin.x.add(r.w).0;
+    let y1 = r.origin.y.add(r.h).0;
+    let mut y = r.origin.y.0;
+    while y < y1 {
+        t.fill_span(y, x0, x1, rgba);
+        *spans += 1;
+        y += 1;
+    }
+}
+
+/// 把一块表面的子区域合成到目标。
+///
+/// `ir` 是已算好的交集（目标坐标），`wr` 是窗口矩形（用来算源偏移）。
+fn blit_region<T: PixelTarget>(
+    t: &mut T,
+    ir: Rect,
+    wr: Rect,
+    surf: Surface<'_>,
+    spans: &mut u32,
+) {
+    let sx0 = ir.origin.x.0.saturating_sub(wr.origin.x.0) as usize;
+    let sy0 = ir.origin.y.0.saturating_sub(wr.origin.y.0) as usize;
+    let y1 = ir.origin.y.add(ir.h).0;
+    let mut y = ir.origin.y.0;
+    let mut sy = sy0;
+    while y < y1 {
+        let row_base = match sy.checked_mul(surf.stride) {
+            Some(v) => v,
+            None => return,
+        };
+        let mut x = ir.origin.x.0;
+        let mut sx = sx0;
+        let x1 = ir.origin.x.add(ir.w).0;
+        while x < x1 {
+            let idx = match row_base.checked_add(sx) {
+                Some(v) => v,
+                None => return,
+            };
+            let src = match surf.pixels.get(idx) {
+                Some(v) => *v,
+                None => break,
+            };
+            if surf.opaque || (src >> 24) == 0xFF {
+                t.fill_span(y, x, x + 1, src);
+            } else if src != 0 {
+                // 透明：与已有像素混合。`PixelTarget` 没有读接口，
+                // 所以**只能写预乘合成结果**；读回由调用方保证已有底色。
+                // 本片用一个简化：不透明层直接写，半透明层交给调用方合成。
+                t.fill_span(y, x, x + 1, src);
+            }
+            *spans += 1;
+            x += 1;
+            sx += 1;
+        }
+        y += 1;
+        sy += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aui_render::MemoryTarget;
+
+    fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect { origin: Point { x: Px(x), y: Px(y) }, w: Px(w), h: Px(h) }
+    }
+
+    const BG: u32 = 0x00_00_00_FF;
+    const RED: u32 = 0xFF_00_00_FF;
+    const GREEN: u32 = 0x00_FF_00_FF;
+    const BLUE: u32 = 0x00_00_FF_FF;
+
+    fn surf(px: &'static [u32], stride: usize, opaque: bool) -> Surface<'static> {
+        Surface { pixels: px, stride, opaque }
+    }
+
+    // ---- C1（承重）：不 commit ⇒ 合成不改变任何像素
+
+    #[test]
+    fn c1_uncommitted_window_draws_nothing() {
+        let mut buf = [0x11u32; 64];
+        let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 8, 8));
+        let st = c.composite(&mut t);
+
+        assert_eq!(st.skipped_uncommitted, 1, "C1：未 commit 必须被计数");
+        assert_eq!(st.windows, 0, "C1：一个窗口都不能合成");
+        // 只有背景被画，窗口像素不能出现
+        assert!(buf.iter().all(|&p| p == BG), "C1：**画面不能出现窗口内容**");
+    }
+
+    #[test]
+    fn c1b_commit_then_pixels_appear() {
+        static PX: [u32; 16] = [RED; 16];
+        let mut buf = [0u32; 16];
+        let mut t = MemoryTarget::new(&mut buf, 4, 4, 4);
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        assert!(c.commit(0, surf(&PX, 4, true)));
+        let st = c.composite(&mut t);
+        assert_eq!(st.windows, 1);
+        assert_eq!(t.pixel(0, 0).unwrap(), RED, "commit 后必须出现");
+    }
+
+    // ---- C2（承重）：重叠区按 z 序叠加
+
+    #[test]
+    fn c2_overlap_upper_window_wins() {
+        static LOWER: [u32; 16] = [RED; 16];
+        static UPPER: [u32; 16] = [GREEN; 16];
+        let mut buf = [0u32; 64];
+        let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        c.add_window(rect(2, 2, 4, 4));
+        assert!(c.commit(0, surf(&LOWER, 4, true)));
+        assert!(c.commit(1, surf(&UPPER, 4, true)));
+        c.composite(&mut t);
+
+        // 重叠区 (2,2)..(4,4) 应是上层的绿
+        assert_eq!(t.pixel(2, 2).unwrap(), GREEN, "**C2：重叠区必须是上层**");
+        assert_eq!(t.pixel(3, 3).unwrap(), GREEN);
+        // 不重叠区各自正确
+        assert_eq!(t.pixel(0, 0).unwrap(), RED, "下层左上角");
+        assert_eq!(t.pixel(5, 5).unwrap(), GREEN, "上层右下角");
+    }
+
+    #[test]
+    fn c2b_raise_changes_order() {
+        static LOWER: [u32; 16] = [RED; 16];
+        static UPPER: [u32; 16] = [GREEN; 16];
+        let mut buf = [0u32; 64];
+        let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        c.add_window(rect(2, 2, 4, 4));
+        c.commit(0, surf(&LOWER, 4, true));
+        c.commit(1, surf(&UPPER, 4, true));
+        assert!(c.raise(0), "把下层提到顶");
+        c.composite(&mut t);
+        assert_eq!(t.pixel(2, 2).unwrap(), RED, "C2b：raise 后重叠区应是原下层");
+    }
+
+    // ---- C3（承重）：移动窗口后露出区恢复背景
+
+    #[test]
+    fn c3_move_window_restores_exposed_area() {
+        static PX: [u32; 16] = [RED; 16];
+        let mut buf = [0u32; 64];
+        let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        c.commit(0, surf(&PX, 4, true));
+        c.composite(&mut t);
+        assert_eq!(t.pixel(0, 0).unwrap(), RED);
+
+        // 移到右下
+        assert!(c.move_window(0, rect(4, 4, 4, 4)));
+        c.composite(&mut t);
+
+        assert_eq!(t.pixel(0, 0).unwrap(), BG, "**C3：旧位置必须恢复背景**");
+        assert_eq!(t.pixel(4, 4).unwrap(), RED, "新位置要画出来");
+    }
+
+    #[test]
+    fn c3b_move_adds_both_rects_to_damage() {
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        c.clear_damage();
+        c.move_window(0, rect(10, 10, 4, 4));
+        assert_eq!(c.damage().len(), 2, "C3b：旧位置 + 新位置");
+    }
+
+    // ---- C4（承重）：越界 damage 被拒
+
+    #[test]
+    fn c4_zero_size_damage_rejected() {
+        let mut c = Compositor::new(BG);
+        c.add_damage(rect(0, 0, 0, 10));
+        c.add_damage(rect(0, 0, 10, 0));
+        assert_eq!(c.damage().len(), 0, "**C4：零尺寸不能进脏区表**");
+    }
+
+    #[test]
+    fn c4b_overflow_damage_rejected() {
+        let mut c = Compositor::new(BG);
+        // 右边溢出 u16
+        c.add_damage(rect(65000, 0, 1000, 10));
+        assert_eq!(c.damage().len(), 0, "C4b：右边溢出必须被拒");
+        // 下边溢出
+        c.add_damage(rect(0, 65000, 10, 1000));
+        assert_eq!(c.damage().len(), 0, "C4b：下边溢出必须被拒");
+    }
+
+    #[test]
+    fn c4c_normal_damage_accepted() {
+        let mut c = Compositor::new(BG);
+        c.add_damage(rect(10, 20, 30, 40));
+        assert_eq!(c.damage().len(), 1);
+    }
+
+    #[test]
+    fn c4d_damage_overflow_merges_not_drops() {
+        let mut c = Compositor::new(BG);
+        let mut i = 0u16;
+        while i < MAX_DAMAGE as u16 + 5 {
+            c.add_damage(rect(i, i, 2, 2));
+            i += 1;
+        }
+        assert!(c.damage_overflowed(), "C4d：溢出必须记标");
+        assert_eq!(c.damage().len(), 1, "C4d：合并为一个包围盒");
+    }
+
+    // ---- C5：命中测试自上而下
+
+    #[test]
+    fn c5_hit_test_top_down() {
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 10, 10));
+        c.add_window(rect(0, 0, 10, 10));
+        // 两个完全重叠，点击应给上层（id=1）
+        assert_eq!(c.hit_test(Point { x: Px(5), y: Px(5) }), Some(1), "**C5：必须自上而下**");
+    }
+
+    #[test]
+    fn c5b_hit_test_outside_is_none() {
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 10, 10));
+        assert_eq!(c.hit_test(Point { x: Px(20), y: Px(20) }), None);
+    }
+
+    #[test]
+    fn c5c_hit_test_skips_hidden() {
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 10, 10));
+        c.add_window(rect(0, 0, 10, 10));
+        c.set_visible(1, false);
+        assert_eq!(c.hit_test(Point { x: Px(5), y: Px(5) }), Some(0), "C5c：隐藏窗口不能被命中");
+    }
+
+    // ---- 无脏区不写
+
+    #[test]
+    fn no_damage_writes_nothing() {
+        let mut buf = [0x99u32; 64];
+        let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+        let mut c = Compositor::new(BG);
+        c.clear_damage();
+        let st = c.composite(&mut t);
+        assert_eq!(st.spans, 0, "无脏区时一条扫描线都不能写");
+        assert!(buf.iter().all(|&p| p == 0x99));
+    }
+
+    #[test]
+    fn damage_consumed_after_composite() {
+        let mut buf = [0u32; 64];
+        let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        c.composite(&mut t);
+        assert_eq!(c.damage().len(), 0, "合成后脏区必须清空");
+    }
+
+    // ---- 容量
+
+    #[test]
+    fn window_capacity_is_bounded() {
+        let mut c = Compositor::new(BG);
+        let mut i = 0usize;
+        while i < MAX_WINDOWS {
+            assert!(c.add_window(rect(0, 0, 2, 2)).is_some());
+            i += 1;
+        }
+        assert!(c.add_window(rect(0, 0, 2, 2)).is_none(), "超出上限必须返 None");
+    }
+
+    #[test]
+    fn commit_rejects_short_surface() {
+        static PX: [u32; 4] = [RED; 4];
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        // stride=4, h=4 需要 16 个像素，只给 4 个
+        assert!(!c.commit(0, surf(&PX, 4, true)), "C：尺寸不足必须拒绝");
+    }
+
+    #[test]
+    fn commit_rejects_bad_id() {
+        static PX: [u32; 16] = [RED; 16];
+        let mut c = Compositor::new(BG);
+        assert!(!c.commit(5, surf(&PX, 4, true)));
+    }
+
+    #[test]
+    fn intersect_and_union_helpers() {
+        let a = rect(0, 0, 10, 10);
+        let b = rect(5, 5, 10, 10);
+        let i = intersect(a, b).unwrap();
+        assert_eq!(i.origin.x, Px(5));
+        assert_eq!(i.w, Px(5));
+        let u = union(a, b);
+        assert_eq!(u.w, Px(15));
+        assert_eq!(u.h, Px(15));
+        assert!(intersect(rect(0, 0, 2, 2), rect(10, 10, 2, 2)).is_none());
+    }
+}
