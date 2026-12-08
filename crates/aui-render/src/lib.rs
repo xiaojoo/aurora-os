@@ -309,6 +309,88 @@ pub struct ExecStats {
 // **一个持久的渲染对象数组 + 一个「按脏标记重算」的函数。**
 // **不做布局、不做样式解析** —— 那些已在别处。
 
+// ---------------------------------------------------------------------------
+// **ADR-608：一次帧 —— 把三棵树串起来**（AUI §7.3）
+//
+// ## ADR-607 留下的话
+//
+// > 三棵树都建了，但没有一个「帧驱动」把它们连起来。
+//
+// ## 本片做什么
+//
+// **一个函数，按顺序走三步：**
+//
+// | 步 | 调什么 | 产出 |
+// |---|---|---|
+// | 1 | `diff(old, new, diffs)` | 逐位差异 |
+// | 2 | `update_widget_tree(widgets, new, diffs, rects)` | 只更新变化节点 |
+// | 3 | `rebuild_objects(objects, widgets, rects, rgba)` | 只重算脏的 |
+//
+// **为什么要它：三个函数各自对——调用方很容易漏一步。**
+//
+// ## 一个必须裁决的边界
+//
+// **`diffs` 缓冲必须由调用方传入** —— `no_std` 下不能在这里开一个堆数组。
+//
+// **而且它必须被清空** —— 否则上一帧的旧值会混进来。
+
+/// **ADR-608**：一次帧的三步读数**。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// 第一步：被比较的节点数。
+    pub compared: usize,
+    /// 第二步：组件树被更新的节点数。
+    pub widgets_updated: usize,
+    /// 第三步：被重算的渲染对象数。
+    pub objects_rebuilt: usize,
+    /// **本帧是否有任何变化**（全 `Same` 时为 `false`）。
+    ///
+    /// **为什么要它**：一个完全没变的帧不应该让合成器做任何事。
+    pub dirty: bool,
+}
+
+/// **ADR-608**：走一次帧 —— `diff` → `update_widget_tree` → `rebuild_objects`。
+///
+/// ## 三个参数必须一起传
+///
+/// | 参数 | 为什么 |
+/// |---|---|
+/// | `diffs` | **第一步的产出，第二步的输入** |
+/// | `rects` | 布局结果（**本函数不算布局**）|
+/// | `rgba` | 颜色（**本函数不知道主题**）|
+///
+/// ## 返回值里有一个「真假」
+///
+/// **`dirty == false` 时，调用方应该直接跳过提交。**
+/// 那是 G11 第三条（空闲时每秒写入 ≈ 0）的前提。
+pub fn frame(
+    old_view: aui_core::ViewTree,
+    new_view: aui_core::ViewTree,
+    widgets: &mut [aui_core::WidgetNode],
+    objects: &mut [RenderObject],
+    diffs: &mut [aui_core::Diff],
+    rects: &[Rect],
+    rgba: &[u32],
+) -> FrameStats {
+    let mut st = FrameStats::default();
+
+    // **第一步：差异比对**
+    let n = aui_core::diff(old_view, new_view, diffs);
+    st.compared = n;
+
+    // **第二步：只更新变化节点**
+    let wu = aui_core::update_widget_tree(widgets, new_view, &diffs[..n], rects);
+    st.widgets_updated = wu.updated;
+
+    // **第三步：只重算脏的**
+    let rs = rebuild_objects(objects, widgets, rects, rgba);
+    st.objects_rebuilt = rs.rebuilt;
+
+    // **有任何一步动了 ⇒ 这一帧有变化**
+    st.dirty = wu.updated > 0 || rs.rebuilt > 0;
+    st
+}
+
 /// **ADR-607**：一个渲染对象**（第三棵树）**。
 ///
 /// **它是「发给绘制器的最终形式」** —— 比 `WidgetNode` 少了 `dirty`、
@@ -1716,6 +1798,136 @@ mod tests {
         assert_eq!(s.rebuilt, 1);
         assert_eq!(s.rebuilt_pct(), 10);
         assert!(objs[3].rebuilt);
+    }
+
+
+    // ---- **ADR-608：一次帧（三棵树串联）** ----
+
+    fn vnode(kind: aui_core::NodeKind, payload: u64) -> aui_core::ViewNode {
+        aui_core::ViewNode { kind, payload, first_child: 0, child_count: 0, key: 0 }
+    }
+
+    fn rct(x: u16, w: u16) -> Rect {
+        Rect { origin: aui_core::Point { x: Px(x), y: Px(0) }, w: Px(w), h: Px(10) }
+    }
+
+    /// **完全没变 ⇒ `dirty == false`**。
+    #[test]
+    fn frame_no_change_is_not_dirty() {
+        let a = [vnode(aui_core::NodeKind::Text, 1)];
+        let b = [vnode(aui_core::NodeKind::Text, 1)];
+        let mut widgets = [aui_core::WidgetNode::default()];
+        let mut objects = [RenderObject::default()];
+        let mut diffs = [aui_core::Diff::Same];
+        let st = frame(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &[], &[],
+        );
+        assert_eq!(st.compared, 1);
+        assert_eq!(st.widgets_updated, 0, "没变不应更新");
+        assert_eq!(st.objects_rebuilt, 0, "没变不应重算");
+        assert!(!st.dirty, "没变不应脏");
+    }
+
+    /// **一个节点变 ⇒ 三步都有读数，且 `dirty == true`**。
+    #[test]
+    fn frame_one_change_is_dirty() {
+        let a = [vnode(aui_core::NodeKind::Text, 1)];
+        let b = [vnode(aui_core::NodeKind::Text, 2)];
+        let mut widgets = [aui_core::WidgetNode::default()];
+        let mut objects = [RenderObject::default()];
+        let mut diffs = [aui_core::Diff::Same];
+        let r = [rct(5, 20)];
+        let c = [0x00_00FF00u32];
+        let st = frame(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &r, &c,
+        );
+        assert_eq!(st.compared, 1);
+        assert_eq!(st.widgets_updated, 1, "变了应更新");
+        assert_eq!(st.objects_rebuilt, 1, "变了应重算");
+        assert!(st.dirty);
+        // **三步都真的生效了**
+        assert_eq!(widgets[0].payload, 2);
+        assert_eq!(objects[0].rect.w.0, 20);
+        assert_eq!(objects[0].rgba, 0x00_00FF00);
+    }
+
+    /// **只有一个变时，只有一个对象被重算**。
+    #[test]
+    fn frame_only_changed_object_rebuilt() {
+        let a = [
+            vnode(aui_core::NodeKind::Text, 1),
+            vnode(aui_core::NodeKind::Rect, 2),
+            vnode(aui_core::NodeKind::Icon, 3),
+        ];
+        let mut b = a;
+        b[1].payload = 99;
+        let mut widgets = [aui_core::WidgetNode::default(); 3];
+        let mut objects = [RenderObject::default(); 3];
+        let mut diffs = [aui_core::Diff::Same; 3];
+        let st = frame(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &[], &[],
+        );
+        assert_eq!(st.compared, 3);
+        assert_eq!(st.widgets_updated, 1, "只有一个变");
+        assert_eq!(st.objects_rebuilt, 1, "只有一个重算");
+    }
+
+    /// **类型变了 ⇒ 整个重建**。
+    #[test]
+    fn frame_type_change_rebuilds() {
+        let a = [vnode(aui_core::NodeKind::Text, 1)];
+        let b = [vnode(aui_core::NodeKind::Image, 1)];
+        let mut widgets = [aui_core::WidgetNode::default()];
+        let mut objects = [RenderObject::default()];
+        let mut diffs = [aui_core::Diff::Same];
+        let st = frame(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &[], &[],
+        );
+        assert_eq!(st.widgets_updated, 1);
+        assert!(st.dirty);
+        assert_eq!(widgets[0].kind, aui_core::NodeKind::Image);
+    }
+
+    /// **空树 ⇒ 不脏且不崩**。
+    #[test]
+    fn frame_empty_trees() {
+        let a: [aui_core::ViewNode; 0] = [];
+        let b: [aui_core::ViewNode; 0] = [];
+        let mut widgets: [aui_core::WidgetNode; 0] = [];
+        let mut objects: [RenderObject; 0] = [];
+        let mut diffs: [aui_core::Diff; 0] = [];
+        let st = frame(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &[], &[],
+        );
+        assert_eq!(st.compared, 0);
+        assert!(!st.dirty);
+    }
+
+    /// **连续两帧：第二帧没变 ⇒ 第二帧不脏**。
+    #[test]
+    fn frame_second_pass_clean() {
+        let a = [vnode(aui_core::NodeKind::Text, 1)];
+        let b = [vnode(aui_core::NodeKind::Text, 2)];
+        let mut widgets = [aui_core::WidgetNode::default()];
+        let mut objects = [RenderObject::default()];
+        let mut diffs = [aui_core::Diff::Same];
+        let s1 = frame(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &[], &[],
+        );
+        assert!(s1.dirty);
+        // **第二帧：两边都是 b**
+        let s2 = frame(
+            aui_core::ViewTree::new(&b), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &[], &[],
+        );
+        assert!(!s2.dirty, "第二帧没变，不应脏");
+        assert_eq!(s2.objects_rebuilt, 0);
     }
 
 }
