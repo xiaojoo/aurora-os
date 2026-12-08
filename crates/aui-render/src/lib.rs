@@ -275,6 +275,8 @@ pub struct ExecStats {
     pub rects: u32,
     /// 被跳过的 `Blit` 条数（本片不实现，见模块头注释）。
     pub blits_skipped: u32,
+    /// **ADR-583：真正写入的像素数**（交集面积之和）。
+    pub pixels: u64,
 }
 
 /// 把一串绘制命令按**顺序**跑一遍（后画的盖住先画的）。
@@ -345,6 +347,13 @@ pub fn execute_clipped<T: PixelTarget>(
     let cx1 = clip.origin.x.add(clip.w).0;
     let cy0 = clip.origin.y.0;
     let cy1 = clip.origin.y.add(clip.h).0;
+    // **ADR-583：裁剪框先与目标尺寸取交。**
+    //
+    // 实测：不取交时，一个 (6,6) 4x4 的区域在 8x8 目标上
+    // 会报「写了 16 像素」，而实际只能写 4 个。
+    let (tw, th) = target.size();
+    let cx1 = if cx1 < tw.0 { cx1 } else { tw.0 };
+    let cy1 = if cy1 < th.0 { cy1 } else { th.0 };
     // **空裁剪 ⇒ 一个像素都不写**
     if cx0 >= cx1 || cy0 >= cy1 {
         return stats;
@@ -368,6 +377,10 @@ pub fn execute_clipped<T: PixelTarget>(
                         target.fill_span(y, x0, x1, rgba);
                         y += 1;
                     }
+                    // **ADR-583：累加真正写入的像素**
+                    stats.pixels = stats
+                        .pixels
+                        .saturating_add((x1 - x0) as u64 * (y1 - y0) as u64);
                 }
                 stats.rects = stats.rects.saturating_add(1);
             }
@@ -377,6 +390,87 @@ pub fn execute_clipped<T: PixelTarget>(
         }
     }
     stats
+}
+
+// ---------------------------------------------------------------------------
+// **ADR-583：逐区域重绘 —— 把四段串成一步**（AUI §7.5）
+//
+// ## ADR-579–582 留下的问题
+//
+// **四段都能单测，但没有一个函数把它们连起来。**
+//
+// ```text
+// View 树 → diff_keyed → repaints_from_diffs → execute_clipped
+// ```
+//
+// ## **为什么只能串后两段**【实测】
+//
+// **实测的依赖方向：**
+//
+// ```toml
+// # crates/aui-widgets/Cargo.toml
+// [dependencies]
+// aui-core = { path = "../aui-core" }
+//
+// # **ADR-464**：仅测试用
+// [dev-dependencies]
+// aui-render = { path = "../aui-render" }
+// ```
+//
+// **`aui-render` 对 `aui-widgets` 只是 dev-dependency —— 产品方向是 `aui-widgets → aui-core`。**
+//
+// **所以 `render_frame`（要调 `diff_keyed` + `repaints_from_diffs`）不能放在 render 里，
+// 而放在 widgets 里会需要把 dev-dependency 升为正式依赖 —— 那是改依赖方向，需要授权。**
+//
+// **本片只串后两段：从「要重绘的矩形」到「真实写像素」。**
+
+/// **ADR-583**：一次逐区域重绘的结果**（供调用方看「省了多少」）**。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegionStats {
+    /// 走了几个区域。
+    pub regions: usize,
+    /// **真正写入的像素数**（交集面积）。
+    pub written: u64,
+    /// **裁掉的像素数**（原矩形面积 - 交集面积）。
+    pub clipped: u64,
+}
+
+/// **ADR-583**：对每个重绘区域跑一遍裁剪执行，并统计**真实写入量**。
+///
+/// ## 它与 `execute_clipped` 的区别
+///
+/// | 函数 | 输入 | 输出 |
+/// |---|---|---|
+/// | `execute_clipped` | 一个裁剪框 | `ExecStats`（命令条数）|
+/// | **`execute_regions`** | **一组裁剪框** | **`RegionStats`（真实像素数）|
+///
+/// ## 为什么要统计真实像素数
+///
+/// **`ExecStats.rects` 数的是命令条数，不是像素。**
+/// 而「重绘面积变小了吗」问的是**像素**。
+///
+/// ## 为什么裁剪框要先与目标尺寸取交
+///
+/// **目标（屏幕）可能比裁剪框小。** 若不取交，
+/// 统计会把屏幕外的像素也算进去 —— **那会高估写入量**。
+pub fn execute_regions<T: PixelTarget>(
+    target: &mut T,
+    cmds: &[DrawCmd],
+    clips: &[aui_core::Rect],
+) -> RegionStats {
+    let mut st = RegionStats::default();
+    for c in clips {
+        st.regions += 1;
+        // **原矩形面积**
+        let full = (c.w.0 as u64) * (c.h.0 as u64);
+        // **交集面积**：用目标的宽高再夹一次
+
+        // **真实执行，它自己报写入了多少像素**
+        let ex = execute_clipped(target, cmds, *c);
+        st.written = st.written.saturating_add(ex.pixels);
+        st.clipped = st.clipped.saturating_add(full.saturating_sub(ex.pixels));
+    }
+    st
 }
 
 /// **ADR-469**：文本样式。
@@ -1310,6 +1404,104 @@ mod tests {
             execute_clipped(&mut t, &cmds, clip);
         }
         assert_eq!(a, b, "全屏裁剪必须与不裁剪完全一致");
+    }
+
+
+    // ---- **ADR-583：逐区域重绘** ----
+
+    fn r8(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect { origin: aui_core::Point { x: Px(x), y: Px(y) }, w: Px(w), h: Px(h) }
+    }
+
+    /// **两个区域都写，统计等于两块面积之和**。
+    #[test]
+    fn two_regions_both_written() {
+        let mut buf = blank();
+        let st;
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            let cmds = [DrawCmd::FillRect {
+                rect: r8(0, 0, 8, 8),
+                rgba: 0x00FF_00FF,
+            }];
+            let clips = [r8(0, 0, 2, 2), r8(4, 4, 2, 2)];
+            st = execute_regions(&mut t, &cmds, &clips);
+        }
+        assert_eq!(st.regions, 2);
+        assert_eq!(st.written, 8, "2x2 + 2x2 = 8");
+        assert_eq!(st.clipped, 0, "没有被裁掉的");
+    }
+
+    /// **区域被目标尺寸夹住 ⇒ clipped 记到**。
+    #[test]
+    fn region_beyond_target_is_clipped() {
+        let mut buf = blank();
+        let st;
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            let cmds = [DrawCmd::FillRect {
+                rect: r8(0, 0, 16, 16),
+                rgba: 0x00FF_00FF,
+            }];
+            // 区域 (6,6) 4x4，但目标只有 8x8 → 只有 2x2 能写
+            let clips = [r8(6, 6, 4, 4)];
+            st = execute_regions(&mut t, &cmds, &clips);
+        }
+        assert_eq!(st.written, 4, "只有 2x2 能写");
+        assert_eq!(st.clipped, 12, "16 - 4 = 12 被裁掉");
+    }
+
+    /// **空区域列表 ⇒ 全零**。
+    #[test]
+    fn no_regions_writes_nothing() {
+        let mut buf = blank();
+        let st;
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            let cmds = [DrawCmd::FillRect { rect: r8(0, 0, 8, 8), rgba: 0xFFFF_FFFF }];
+            st = execute_regions(&mut t, &cmds, &[]);
+        }
+        assert_eq!(st.regions, 0);
+        assert_eq!(st.written, 0);
+        assert!(buf.iter().all(|&p| p == 0));
+    }
+
+    /// **`ExecStats.pixels` 在 `execute_clipped` 里也准**。
+    #[test]
+    fn exec_stats_pixels_are_exact() {
+        let mut buf = blank();
+        let s;
+        {
+            let mut t = MemoryTarget::new(&mut buf, 8, 8, 8);
+            let cmds = [DrawCmd::FillRect { rect: r8(0, 0, 6, 6), rgba: 0x0000_00FF }];
+            s = execute_clipped(&mut t, &cmds, r8(3, 3, 5, 5));
+        }
+        assert_eq!(s.pixels, 9, "交集 3x3 = 9");
+        let written = buf.iter().filter(|&&p| p != 0).count();
+        assert_eq!(written, 9, "报的数必须与实际写的一致");
+    }
+
+    /// **逐区域重绘 vs 全屏重绘：写入量必须小**（本片的核心主张）。
+    #[test]
+    fn region_repaint_writes_less_than_full() {
+        let cmds = [DrawCmd::FillRect { rect: r8(0, 0, 8, 8), rgba: 0x0000_00FF }];
+        // 全屏：64 像素
+        let mut full_buf = blank();
+        let full;
+        {
+            let mut t = MemoryTarget::new(&mut full_buf, 8, 8, 8);
+            full = execute_regions(&mut t, &cmds, &[r8(0, 0, 8, 8)]);
+        }
+        // 两个 2x2 区域：8 像素
+        let mut part_buf = blank();
+        let part;
+        {
+            let mut t = MemoryTarget::new(&mut part_buf, 8, 8, 8);
+            part = execute_regions(&mut t, &cmds, &[r8(0, 0, 2, 2), r8(4, 4, 2, 2)]);
+        }
+        assert_eq!(full.written, 64);
+        assert_eq!(part.written, 8);
+        assert!(part.written < full.written / 4, "逐区域必须显著更少");
     }
 
 }
