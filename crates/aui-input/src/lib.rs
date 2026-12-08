@@ -62,6 +62,104 @@ impl Route {
 // 内核的 `kbd.rs` 负责「扫描码 → ASCII」。而「Alt 按着时 Tab 是切换」
 // 是**UI 语义**，不是硬件语义。放在内核里会让内核知道窗口管理的事。
 
+// ---------------------------------------------------------------------------
+// **ADR-558：悬停延迟**（AUI §7.9：手势里的「悬停（带延迟）」）
+//
+// ## 为什么要延迟
+//
+// 没延迟时，鼠标从 A 划到 B 的路上会依次穿过 C、D、E，
+// **于是 C/D/E 的悬停效果全都闪一下** —— 那不是用户想看的。
+//
+// ## 一个关键区分
+//
+// **「刚进入」与「已停留超过阈值」是两件下事。**
+//
+// | 时刻 | 发生什么 |
+// |---|---|
+// | 鼠标进入项 i | **计时从 0 开始**，不发悬停事件 |
+// | 停留超过阈值 | **发一次**，之后不重发 |
+// | 离开项 i | **清计时**，且发「离开」 |
+//
+// **「不重发」很重要**：否则停留 10 秒会发 600 次悬停事件。
+
+/// **ADR-558**：悬停状态机的一次输出。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoverEvent {
+    /// 什么都不发。
+    None,
+    /// **停留超过阈值**：进入第 `i` 项的悬停态。
+    Enter(usize),
+    /// **离开了原来的悬停项**。
+    Leave(usize),
+}
+
+/// **ADR-558**：悬停延迟状态机。
+///
+/// ## 时间由调用方提供
+///
+/// **本包不读时钟** —— `no_std` 下获取时间的方式每个宿主都不同。
+/// 调用方每帧把「现在是第几毫秒」传进来，**这样它可以被完全确定地测**。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoverDelay {
+    /// 当前鼠标在哪个项上（`None` = 不在任何项上）。
+    hot: Option<usize>,
+    /// 进入当前项的时刻（毫秒）。
+    since_ms: u64,
+    /// **已经发过「进入」了吗** —— 防止重发。
+    fired: bool,
+    /// 阈值（毫秒）。
+    delay_ms: u64,
+}
+
+impl HoverDelay {
+    /// 新状态。
+    ///
+    /// `delay_ms` 是「停留多久才算悬停」。**文档 §615 要求它走 Theme**，
+    /// 但 `Theme` 本包尚未实现 —— 所以本片先由调用方传入，将来接 Theme 时换一个来源即可。
+    pub const fn new(delay_ms: u64) -> Self {
+        Self { hot: None, since_ms: 0, fired: false, delay_ms }
+    }
+
+    /// 当前已经算悬停的项（`None` = 还没到时间 / 不在任何项上）。
+    pub const fn hovering(&self) -> Option<usize> {
+        if self.fired { self.hot } else { None }
+    }
+
+    /// **每帧调一次**：告诉它「现在鼠标在哪、现在几点」。
+    pub fn update(&mut self, now_ms: u64, hot: Option<usize>) -> HoverEvent {
+        // **换了项**（含从有到无、从无到有）
+        if hot != self.hot {
+            let old = self.hot;
+            self.hot = hot;
+            self.since_ms = now_ms;
+            self.fired = false;
+            // 离开旧项优先于进入新项 —— 否则调用方会看到「先进后出」
+            return match old {
+                Some(o) => HoverEvent::Leave(o),
+                None => HoverEvent::None,
+            };
+        }
+        // **同一项**：看是否到时间
+        if !self.fired {
+            if let Some(i) = self.hot {
+                // 用饱和减：时钟回拨也不会下溢
+                if now_ms.saturating_sub(self.since_ms) >= self.delay_ms {
+                    self.fired = true;
+                    return HoverEvent::Enter(i);
+                }
+            }
+        }
+        HoverEvent::None
+    }
+
+    /// 强制重置（例如窗口失去焦点时）。
+    pub fn reset(&mut self) {
+        self.hot = None;
+        self.since_ms = 0;
+        self.fired = false;
+    }
+}
+
 /// **ADR-553**：一个键的物理标识。
 ///
 /// **不用 ASCII** —— Alt 根本没有 ASCII 码。
@@ -529,6 +627,83 @@ mod tests {
         m.reset();
         assert!(!m.alt_down(), "reset 应清掉 Alt");
         assert_eq!(m.feed(Key::Tab, KeyAction::Down), TabCmd::None);
+    }
+
+
+    // ---- **ADR-558：悬停延迟** ----
+
+    /// **到时间才发一次**。
+    #[test]
+    fn hover_fires_once_after_delay() {
+        let mut h = HoverDelay::new(500);
+        // 进入项 0
+        assert_eq!(h.update(1000, Some(0)), HoverEvent::None);
+        assert_eq!(h.hovering(), None, "刚进入不能算悬停");
+        // 过了 499ms —— 还不够
+        assert_eq!(h.update(1499, Some(0)), HoverEvent::None);
+        // 过了 500ms —— 发
+        assert_eq!(h.update(1500, Some(0)), HoverEvent::Enter(0));
+        assert_eq!(h.hovering(), Some(0));
+        // **不重发**
+        assert_eq!(h.update(2000, Some(0)), HoverEvent::None);
+        assert_eq!(h.update(9999, Some(0)), HoverEvent::None);
+    }
+
+    /// **离开时发 Leave，且清计时**。
+    #[test]
+    fn hover_leaves_and_resets() {
+        let mut h = HoverDelay::new(100);
+        h.update(0, Some(2));
+        assert_eq!(h.update(100, Some(2)), HoverEvent::Enter(2));
+        // 离开
+        assert_eq!(h.update(200, None), HoverEvent::Leave(2));
+        assert_eq!(h.hovering(), None);
+    }
+
+    /// **从 A 划到 B：只发 Leave(A)，不发 Enter(A)**。
+    ///
+    /// 这一条验的就是「划过去的项不该闪一下」。
+    #[test]
+    fn hover_does_not_fire_for_passed_items() {
+        let mut h = HoverDelay::new(500);
+        // 进 A
+        assert_eq!(h.update(0, Some(0)), HoverEvent::None);
+        // 100ms 后到 B（没停够 500ms）
+        assert_eq!(h.update(100, Some(1)), HoverEvent::Leave(0), "应先报离开 A");
+        assert_eq!(h.hovering(), None, "A 从未算悬停");
+        // B 停够了
+        assert_eq!(h.update(600, Some(1)), HoverEvent::Enter(1));
+    }
+
+    /// **时钟回拨不下溢**（用饱和减）。
+    #[test]
+    fn hover_clock_backwards_does_not_underflow() {
+        let mut h = HoverDelay::new(100);
+        h.update(5000, Some(0));
+        // 时钟回拨到 1000
+        assert_eq!(h.update(1000, Some(0)), HoverEvent::None, "不能下溢成巨大值");
+    }
+
+    /// **不在任何项上时不发任何事件**。
+    #[test]
+    fn hover_none_stays_silent() {
+        let mut h = HoverDelay::new(100);
+        assert_eq!(h.update(0, None), HoverEvent::None);
+        assert_eq!(h.update(10000, None), HoverEvent::None);
+        assert_eq!(h.hovering(), None);
+    }
+
+    /// **`reset` 能清掉卡住的悬停态**。
+    #[test]
+    fn hover_reset_clears() {
+        let mut h = HoverDelay::new(10);
+        h.update(0, Some(3));
+        h.update(10, Some(3));
+        assert_eq!(h.hovering(), Some(3));
+        h.reset();
+        assert_eq!(h.hovering(), None);
+        // 重新进入要重新计时
+        assert_eq!(h.update(100, Some(3)), HoverEvent::None);
     }
 
 }
