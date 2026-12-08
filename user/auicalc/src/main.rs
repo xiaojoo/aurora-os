@@ -91,6 +91,10 @@ struct Slots {
     handled: AtomicU64,
     /// **ADR-507**：处理过的鼠标点击数。
     clicks: AtomicU64,
+    /// **ADR-518**：拼音候选框框底的一个像素。
+    ime_box: AtomicU64,
+    /// **ADR-518**：拼音候选框选中格的一个像素。
+    ime_sel: AtomicU64,
 }
 
 /// **`#[used]` 是必须的**：没它链接器会因「没人读」把整个 `.slots` 段删掉，
@@ -128,6 +132,8 @@ static SLOTS: Slots = Slots {
     done: AtomicU64::new(0),
     handled: AtomicU64::new(0),
     clicks: AtomicU64::new(0),
+    ime_box: AtomicU64::new(0),
+    ime_sel: AtomicU64::new(0),
 };
 
 // --------------------------------------------------------------------------- 系统调用
@@ -271,6 +277,36 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 accent: 0xFF10_3060,
             },
         );
+        // **ADR-518：在计算器界面上叠一个拼音候选框。**
+        //
+        // 为什么叠在这里而不是另开一个应用：
+        // 候选框是**浮层**，它必须能画在任意应用之上。
+        // 而本档已有一个真实应用（计算器）在跑 —— 它是最真实的承载面。
+        //
+        // 位置：底部（y = 320 - 28），不遮挡显示行与按键格。
+        let mut ime = aui_ime::Ime::new();
+        // 模拟一次拼音输入：n、i ⇒ 候选框应出现「你/呢/泥…」
+        ime.push_letter(b'n');
+        ime.push_letter(b'i');
+        let box_y = 320u16 - aui_ime::BoxLayout::CELL_H;
+        let drawn = aui_ime::draw_box(
+            &mut target,
+            (0, box_y),
+            ime.candidates(),
+            ime.sel,
+            aui_ime::BoxColors::DEFAULT,
+        );
+        SLOTS.handled.store(drawn as u64, Ordering::Relaxed);
+        // 候选框框底的一个像素（用于判据）。
+        // **ADR-518**：采样点要分开——第一格被选中（sel 色），
+        // 所以**框底要取未选中的格**，否则两个采样点会得到同一个颜色。
+        let cell_w = aui_ime::BoxLayout::compute(ime.candidates()).map(|l| l.cell_w).unwrap_or(0) as usize;
+        let c = unsafe { base.add((box_y as usize + 4) * 240 + cell_w + 4).read_volatile() };
+        SLOTS.ime_box.store(c as u64, Ordering::Relaxed);
+        // 选中格的一个像素（第一格被选中 ⇒ sel 色）。
+        let d = unsafe { base.add((box_y as usize + 4) * 240 + 4).read_volatile() };
+        SLOTS.ime_sel.store(d as u64, Ordering::Relaxed);
+
         // **ADR-502：存真实界面的两个像素**，而不是统计值。
         let _ = stats;
         let a = unsafe { base.add(1 * 240 + 1).read_volatile() };

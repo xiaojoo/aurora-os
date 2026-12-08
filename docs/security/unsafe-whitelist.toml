@@ -84,7 +84,7 @@ U5 = 1
 # 指针来源：本进程栈与 `.slots`；地址范围：用户态低半区；对齐：自然对齐。
 U1 = 6
 U4 = 3
-U5 = 22
+U5 = 24
 [modules."user/sseprobe"]
 # ADR-393：U1 七处 = int 0x80 一次 + movq/movdqu 六次。
 # **ADR-407 收紧**：原来还登记了 U5 1 处（说是 movdqu 的栈数组指针），
@@ -284,7 +284,7 @@ U2 = 10
 #   sys4 一次 int 0x80 + sys1/sys0 各一次内联 asm + _start 里两次 sys1；
 #   九处 U5 = info.as_mut_ptr() 与 &r as *const DirtyRect）。
 # 对账：848+14=862、U1 151+5=156、U5 188+9=197。
-total = 879
+total = 881
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -299,7 +299,7 @@ U1 = 157
 U2 = 206
 U3 = 13
 U4 = 242
-U5 = 210
+U5 = 212
 U6 = 51
 
 [modules."arch/hooks"]

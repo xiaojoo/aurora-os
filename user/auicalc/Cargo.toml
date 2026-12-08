@@ -12,6 +12,7 @@ path = "src/main.rs"
 # **ADR-501**：直接用 `aui-calc` 画真实界面（它本来就是 `no_std`）。
 # 之前手写像素只能验证「像素能上屏」，不能验证「界面真的画对了」。
 aui-calc = { path = "../../crates/aui-calc" }
+aui-ime = { path = "../../crates/aui-ime" }
 aui-core = { path = "../../crates/aui-core" }
 aui-render = { path = "../../crates/aui-render" }
 aui-text = { path = "../../crates/aui-text" }

@@ -229,6 +229,9 @@ fn t_auicalc_executes() -> bool {
     let handled = rd(13);
     // **ADR-507**：处理过的鼠标点击数。
     let clicks = rd(14);
+    // **ADR-518**：拼音候选框的两个像素。
+    let ime_box = rd(15) as u32;
+    let ime_sel = rd(16) as u32;
     let px_a = rd(10) as u32;
     let px_b = rd(11) as u32;
 
@@ -315,6 +318,9 @@ fn t_auicalc_executes() -> bool {
     const CALC_BG: u32 = 0xFF20_2020;
     const CALC_ACCENT: u32 = 0xFF10_3060;
     const CALC_KEY: u32 = 0xFF40_4040;
+    // **ADR-518**：拼音候选框的两个颜色（与 aui_ime::BoxColors::DEFAULT 一致）。
+    const IME_BG: u32 = 0xFF2A_2A2A;
+    const IME_SEL: u32 = 0xFF10_3060;
     let w2 = px_a == CALC_BG;
     if !w2 {
         crate::log_fatal!("auicalc: W2 窗口底(1,1) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_a);
@@ -338,6 +344,11 @@ fn t_auicalc_executes() -> bool {
     // 没有 `ps2-mouse` 的档没有点击事件源 ⇒ 这一格不适用（true）。
     let has_mouse_source = cfg!(feature = "ps2-mouse");
     let w5 = if has_mouse_source { clicks >= 1 } else { true };
+    // **ADR-518：第六条 W 判据 —— 拼音候选框真的上屏了。**
+    //
+    // 实测（ADR-517）： draw_box 在宿主上能画、不越界。
+    // 但「能画」与「真的上了屏」是两回事 —— W4/W5 已经教过我一次。
+    let w6 = ime_box == IME_BG && ime_sel == IME_SEL;
 
 
     if !w3 {
@@ -349,8 +360,8 @@ fn t_auicalc_executes() -> bool {
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, w4, w5, v2 && v3 && w1 && w2 && w3 && w4 && w5
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w6
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**

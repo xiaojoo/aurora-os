@@ -123,6 +123,7 @@ version = "0.0.0"
 dependencies = [
  "aui-calc",
  "aui-core",
+ "aui-ime",
  "aui-render",
  "aui-text",
  "aui-widgets",
