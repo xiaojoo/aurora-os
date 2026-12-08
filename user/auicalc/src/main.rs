@@ -506,8 +506,19 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         // 而用户态自己回读只数到 30 —— **写入是对的，回读读到了陈旧值**。
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
-        let a = unsafe { base.add(2 * 64 + 2).read_volatile() };
-        let b = unsafe { base.add(2 * 64 + 12).read_volatile() };
+        // **ADR-620：回读必须在 `va > 0` 守卫内。**
+        //
+        // 实测：它原来在 `if (va as i64) > 0` 块外面。
+        // 而无 `framebuffer` 档下 `surf=0`、`va` 是错误码（负数），
+        // `base = va as *mut u32` 就是个无效指针 —— 解引用必崩。
+        //
+        // 那正是 `done=0x0` 的根因：程序在这里崩了，走不到 `done.store(1)`。
+        if (va as i64) > 0 {
+            let a = unsafe { base.add(2 * 64 + 2).read_volatile() };
+            let b = unsafe { base.add(2 * 64 + 12).read_volatile() };
+            SLOTS.px_a.store(a as u64, Ordering::Relaxed);
+            SLOTS.px_b.store(b as u64, Ordering::Relaxed);
+        }
 
     // **ADR-487：这里原来有一段 ADR-480 的诊断，它把 `px_a`/`px_b` **覆盖成了别的位置**：
     //
