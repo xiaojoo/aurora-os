@@ -13,7 +13,7 @@
 
 本文档整理 Aurora OS 图形用户界面(GUI)方向的技术方案,基础材料是《AUI 方案草案(含可选安装)V1.1》(2026-12-04 依据实测与事故重写),并与仓库当前代码逐条核对。核心结论如下:
 
-- **现状(实测)**:内核侧已有帧缓冲(含双缓冲 present)、PS/2 键鼠、文本控制台;用户态目前只有 SYS_FB_TEXT(44)、SYS_FB_CLEAR(45) 两个已实现的显示号。SYS_INPUT_*(56–59)已声明但全部派到 nosys(),返回 -18 ENOSYS。
+- **现状(实测)**:内核侧已有帧缓冲(含双缓冲 present)、PS/2 键鼠、文本控制台;用户态目前只有 SYS_FB_TEXT(44)、SYS_FB_CLEAR(45) 两个已实现的显示号。SYS_INPUT_*(56–59)已声明。**【ADR-533 更正】四条全部已实现**（user.rs:6201-6204 四条都有真实臂；旧文写的「全部 → nosys()」已过期）。
 - **L0 真正的缺口不是 syscall 数量,是三块地基**:可共享的大块像素内存、跨进程句柄传递、事件通知。三者现有原语容量/通道都不够,必须先补,否则后续里程碑无法开工。
 - 界面上两条线并存:线 A 保留 Slint 做 no_std 可行性验证(不进主线);线 B 自研 AuroraUI 是长期路线。两线共用窗口缓冲协议。
 - "每窗口独立缓冲"决定了预览能不能做:Dock 悬停预览、Alt-Tab、最小化动画在"每窗口一块缓冲"的架构下是缩放合成;在"单窗口内画所有东西"的架构下做不到。
@@ -72,11 +72,11 @@
 | 键盘 | PS/2 i8042 + IRQ1,字符环;set_ui_capture / take_ui_key | input/kbd.rs |
 | 鼠标 | PS/2 第二口 + IRQ12,3字节包;pos/buttons/take_click/take_moved;无滚轮、无 IntelliMouse 扩展包 | input/mouse.rs |
 | **已实现的显示号** | **44 SYS_FB_TEXT、45 SYS_FB_CLEAR** | user.rs:5487/5489 |
-| **已声明但未实现** | **56 SYS_INPUT_READ、57 POLL、58 GRAB、59 RELEASE 全部 → nosys() → -18 ENOSYS** | user.rs:5583-5586、nosys()@5043 |
+| **输入四号（已全部实现）** | 56 SYS_INPUT_READ、57 POLL、58 GRAB、59 RELEASE | user.rs:6201-6204（【ADR-533 更正】旧表写的「全部 → nosys()」已过期）|
 | 用户态内存/线程/时间 | 64/65 MMAP/MUNMAP、66 MPROTECT、15/84 线程、32 CLOCK_UPTIME、85 PIPE2、14 ASPACE_MAP | user.rs |
 | syscall 总数 | 85 个 pub const SYS_* | user.rs 实测 |
 
-> **更正**:早期草案版本把 56–59 列为"用户态可用",并据此写"现有 INPUT_GRAB/RELEASE 的语义保持不变"。实测四条全是 nosys()。这不是笔误,它会让焦点/抓取相关的工作量估算少掉一整片工作。
+> **更正（两次）**：早期草案把 56–59 列为「用户态可用」；随后又改成「实测四条全是 nosys()」。**【ADR-533】第二次也过期了**——实测：四条全部已实现（user.rs:6201-6204）。这是本仓库第四次「文档说未做、实测已做」。**引用任何「未做」之前必须 grep 一遍**。
 
 ### 1.2 内核侧没有的
 
