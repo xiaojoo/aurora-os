@@ -43,6 +43,10 @@ pub enum PreviewError {
     NoSuchWindow,
     /// 窗口已关闭或从未 commit —— **没有最后一帧**。
     Closed,
+    /// **ADR-545**：调用方给的缓存不够 `dw * dh` 个元素。
+    BufferSmall,
+    /// **ADR-545**：目标尺寸无效（宽或高为 0 / 源尺寸不可推）。
+    BadTarget,
 }
 
 /// 一个窗口。
@@ -206,6 +210,66 @@ impl Compositor {
             // **不返回野指针。** 没有就明确报错。
             None => Err(PreviewError::Closed),
         }
+    }
+
+
+    /// **ADR-545：把某窗口的最后一帧缩放写进调用方缓冲**（Dock 预览用）。
+    ///
+    /// ## 为什么不返 `Surface`
+    ///
+    /// 缩放结果是一张**新**图，它不属于窗口自己的 `surface`。
+    /// 而本包是 `no_std`、**无堆** —— 所以缓存必须由调用方提供。
+    ///
+    /// ## 算法：最近邻（整数）
+    ///
+    /// `src_x = x * sw / dw`，`src_y = y * sh / dh`。**全部整数运算** ——
+    /// 本仓库有 `check-nofloat` 门禁，用浮点会被它咬。
+    ///
+    /// **为什么是最近邻而不是双线性**：Dock 预览只有几十像素，
+    /// 双线性的开销换不来可见的质量提升；而最近邻**逐像素可预测**，判据好写。
+    ///
+    /// ## 容量检查
+    ///
+    /// `dst` 必须至少 `dw * dh` 个元素；不足返 `Err(BufferSmall)` 而不是部分写入。
+    pub fn preview_scaled(
+        &self,
+        id: usize,
+        dst: &mut [u32],
+        dw: u16,
+        dh: u16,
+    ) -> Result<(), PreviewError> {
+        if dw == 0 || dh == 0 {
+            return Err(PreviewError::BadTarget);
+        }
+        let need = dw as usize * dh as usize;
+        if dst.len() < need {
+            return Err(PreviewError::BufferSmall);
+        }
+        let s = self.preview(id)?;
+        // 源的宽高从 `stride` 与像素数推出：目标是「取最后一帧」，
+        // 而 `Surface` 只存 stride。行数 = pixels.len() / stride。
+        let sw = s.stride;
+        if sw == 0 {
+            return Err(PreviewError::BadTarget);
+        }
+        let sh = s.pixels.len() / sw;
+        if sh == 0 {
+            return Err(PreviewError::BadTarget);
+        }
+        let mut y = 0usize;
+        while y < dh as usize {
+            // **整数最近邻**：先乘后除，用 `usize` 避开溢出。
+            let sy = y * sh / dh as usize;
+            let row = sy * sw;
+            let mut x = 0usize;
+            while x < dw as usize {
+                let sx = x * sw / dw as usize;
+                dst[y * dw as usize + x] = s.pixels[row + sx];
+                x += 1;
+            }
+            y += 1;
+        }
+        Ok(())
     }
 
     /// **关闭窗口**：清掉 `surface`，之后 `preview` 返 `Err(Closed)`。
@@ -1039,6 +1103,80 @@ mod tests {
         let mut c = Compositor::new(0xFF00_0000);
         let w = c.add_window(rect(0, 0, 4, 4)).unwrap();
         assert!(matches!(c.preview(w), Err(PreviewError::Closed)));
+    }
+
+
+    // ---- **ADR-545：缩放预览** ----
+
+    /// **2×2 源 → 4×4 目标**：每个源像素应该被放大成 2×2。
+    ///
+    /// 手算：`src_x = x * 2 / 4`，所以 x=0,1 → 0；x=2,3 → 1。
+    #[test]
+    fn preview_scaled_upscales_by_nearest() {
+        static PIX: [u32; 4] = [1, 2, 3, 4];   // 2×2: (0,0)=1 (1,0)=2 (0,1)=3 (1,1)=4
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        assert!(c.commit(w, Surface { pixels: &PIX, stride: 2, opaque: true }));
+
+        let mut dst = [0u32; 16];
+        assert!(c.preview_scaled(w, &mut dst, 4, 4).is_ok());
+
+        // 每个源像素被放大成 2×2
+        assert_eq!(dst[0], 1);
+        assert_eq!(dst[1], 1);
+        assert_eq!(dst[4], 1);
+        assert_eq!(dst[5], 1);
+        // 右上角是源 (1,0) = 2
+        assert_eq!(dst[2], 2);
+        assert_eq!(dst[3], 2);
+        // 左下角是源 (0,1) = 3
+        assert_eq!(dst[8], 3);
+        // 右下角是源 (1,1) = 4
+        assert_eq!(dst[15], 4);
+    }
+
+    /// **缩小**：4×4 源 → 2×2 目标（取每 2 个取一个）。
+    #[test]
+    fn preview_scaled_downscales() {
+        let mut src = [0u32; 16];
+        let mut i = 0usize;
+        while i < 16 {
+            src[i] = (i as u32) + 1;
+            i += 1;
+        }
+        // `commit` 要 `'static`，所以用 Box::leak 换一份。
+        let leaked: &'static [u32] = Box::leak(src.to_vec().into_boxed_slice());
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 4, 4)).unwrap();
+        assert!(c.commit(w, Surface { pixels: leaked, stride: 4, opaque: true }));
+
+        let mut dst = [0u32; 4];
+        assert!(c.preview_scaled(w, &mut dst, 2, 2).is_ok());
+        // src_x = x*4/2 = 0,2; src_y 同 ⇒ dst[0]=src[0]=1, dst[1]=src[2]=3
+        assert_eq!(dst[0], 1);
+        assert_eq!(dst[1], 3);
+        assert_eq!(dst[2], 9);
+        assert_eq!(dst[3], 11);
+    }
+
+    /// **缓存不够 ⇒ 报错，不部分写入**。
+    #[test]
+    fn preview_scaled_rejects_small_buffer() {
+        static PIX: [u32; 4] = [1, 2, 3, 4];
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        assert!(c.commit(w, Surface { pixels: &PIX, stride: 2, opaque: true }));
+        let mut small = [0u32; 3];   // 4×4 需要 16
+        assert!(matches!(c.preview_scaled(w, &mut small, 4, 4), Err(PreviewError::BufferSmall)));
+        // 一个字都没写
+        assert_eq!(small, [0u32; 3]);
+        // 宽或高为 0
+        let mut dst = [0u32; 4];
+        assert!(matches!(c.preview_scaled(w, &mut dst, 0, 2), Err(PreviewError::BadTarget)));
+        // 已关闭的窗口
+        assert!(c.close_window(w));
+        let mut dst2 = [0u32; 4];
+        assert!(matches!(c.preview_scaled(w, &mut dst2, 2, 2), Err(PreviewError::Closed)));
     }
 
 }
