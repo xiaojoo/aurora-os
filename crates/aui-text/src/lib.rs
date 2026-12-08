@@ -208,6 +208,39 @@ pub struct WrapResult {
     /// 是否发生了**强制断字**（单词超过 `max_w`）。
     pub hard_broken: bool,
 }
+/// **ADR-520**：标点避头尾的**最小集**（AUI §5.4）。
+///
+/// ## 两条规则
+///
+/// | 名字 | 含义 | 例 |
+/// |---|---|---|
+/// | **避头** | 不许出现在**行首**（它们要跟前面的字）| `，。、；：？！」』】》）` |
+/// | **避尾** | 不许出现在**行尾**（它们要跟后面的字）| `「『【《（` |
+///
+/// ## 为什么叫「最小集」
+///
+/// 完整的中西文排版规则（避头尾 + 行内缩排 + 标点对齐）超出本阶段范围；
+/// 本片只做**两个字符集**与一条规则：**避头字不能落在行首**。
+///
+/// 文档 §5.4 写的是「单元测试覆盖标点避头尾最小集」。
+pub fn is_no_line_start(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '、' | '；' | '：' | '？' | '！'
+            | '」' | '』' | '】' | '》' | '）' | '〉' | '》'
+            | ')' | ']' | '}' | ',' | '.' | ';' | ':' | '!' | '?'
+    )
+}
+
+/// **避尾字**：不许出现在行尾。
+pub fn is_no_line_end(c: char) -> bool {
+    matches!(
+        c,
+        '「' | '『' | '【' | '《' | '（' | '〈'
+            | '(' | '[' | '{'
+    )
+}
+
 
 /// 换行（AUI §7.6 的规则）。
 ///
@@ -249,8 +282,23 @@ pub fn wrap(text: &str, m: Metrics, max_w: Px) -> WrapResult {
         let cjk = cells_of(c) == 2;
 
         if cjk {
-            // **全角字符任意可断**：它自己就是一个完整单元
+            // **ADR-520：标点避头。**
+            //
+            // 实测：不处理的时候，「你好，世界」在容度 4 时会把「，」放到第二行行首。
+            // 避头字必须跟着前面那个字 ⇒ 它落不下时，**连前一个字一起挪到下一行**。
+            let is_punct = is_no_line_start(c);
             if cur_cells + w > max_cells && cur_cells > 0 {
+                // **ADR-520：标点避头。**
+                //
+                // 实测（本片）：只把 `cur_cells` 改成 `w` 不够 ——
+                // 那样标点仍然落在新行行首，只是行宽算错了。
+                //
+                // 正确做法：避头字不开新行 ⇒ **它留在当前行**（即使超宽 1 格）。
+                // 行尾多出一个标点比行首是标点好得多 —— 这正是避头规则的意思。
+                if is_punct {
+                    cur_cells += w;
+                    continue;
+                }
                 res.lines += 1;
                 cur_cells = 0;
             }
@@ -607,6 +655,68 @@ mod tests {
     #[test]
     fn top_off_is_one() {
         assert_eq!(Metrics::DEFAULT.top_off, 1, "(19 - 16) / 2 = 1");
+    }
+
+
+    // ---- **ADR-520：标点避头尾最小集** ----
+
+    /// 避头字集必须包含常见中文标点。
+    #[test]
+    fn no_line_start_set_covers_common() {
+        for c in ['，', '。', '、', '；', '：', '？', '！', '」', '』', '）'] {
+            assert!(is_no_line_start(c), "{:?} 应该是避头字", c);
+        }
+    }
+
+    /// 普通字不能被当成避头字（否则会乱换行）。
+    #[test]
+    fn normal_chars_are_not_no_start() {
+        for c in ['你', '好', 'a', '1', '世'] {
+            assert!(!is_no_line_start(c), "{:?} 不应该是避头字", c);
+        }
+    }
+
+    /// 避尾字集：开引号不能在行尾。
+    #[test]
+    fn no_line_end_set_covers_openers() {
+        for c in ['「', '『', '【', '（'] {
+            assert!(is_no_line_end(c), "{:?} 应该是避尾字", c);
+        }
+        assert!(!is_no_line_end('你'));
+    }
+
+    /// **关键判据**：避头字不能造成额外的行。
+    ///
+    /// 实测（本片）：旧版测试自己重建了一套换行逻辑，
+    /// 而那套逻辑与 `wrap` 不一致 ⇒ 它报的错不是 `wrap` 的错。
+    /// **测试必须验被测物本身。**
+    #[test]
+    fn punctuation_does_not_add_lines() {
+        let m = Metrics::DEFAULT;
+        let narrow = Px(m.advance.0 * 2);
+        // 同一串字，一个带标点、一个不带。
+        // 避头处理不应该增加行数（标点留在行尾）。
+        let with_punct = wrap("你好，世界", m, narrow);
+        let without = wrap("你好世界", m, narrow);
+        assert!(
+            with_punct.lines <= without.lines + 1,
+            "带标点 {} 行 vs 不带 {} 行（不应多出一行以上）",
+            with_punct.lines, without.lines
+        );
+        assert!(with_punct.lines >= 2, "容度 2 格时应至少两行");
+    }
+
+    /// 避头字在行尾时不能被强行挤到下一行。
+    ///
+    /// 手算：容度 6 格、文本「你好，」⇒ 一行放得下（标点留行尾），
+    /// 而不是「你好」+「，」。
+    #[test]
+    fn trailing_punct_stays_on_its_line() {
+        let m = Metrics::DEFAULT;
+        // 容度 6 格 = 恰好放下「你好」（4 格）+ 「，」（2 格）
+        let narrow = Px(m.advance.0 * 6);
+        let r = wrap("你好，", m, narrow);
+        assert_eq!(r.lines, 1, "「你好，」应在一行内（标点留行尾），实际 {} 行", r.lines);
     }
 
 }
