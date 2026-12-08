@@ -19,7 +19,7 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-08T19:11:23.842489+00:00",
+  "generated_at": "2026-12-08T19:16:13.431350+00:00",
   "host_tests": {
     "by_crate": {
       "aui-app": 11,
@@ -76,7 +76,7 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "bb718b8a429a2865b24fe6ddf17fbadda47b0eaf",
+  "source_commit": "afaf6326f81a64b13b921b5cb00760f8dc49fd27",
   "toolchain": {
     "cargo": "1.99.1"
   },

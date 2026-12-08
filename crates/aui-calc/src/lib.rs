@@ -552,40 +552,51 @@ pub fn draw(at: Rect, c: &Calc, bg: u32, fg: u32, key_bg: u32) -> Rendered {
         out.push_rect(*x);
     }
     // 按键格：3 列，每格 64x64
-    let kw = Px(64);
-    let kh = Px(64);
-    let mut row = 0u16;
-    while row < 3 {
-        let mut col = 0u16;
-        while col < KEY_COLS {
-            let x = inner.origin.x.add(Px(kw.0 * col));
-            let y = inner.origin.y.add(Px(48 + kh.0 * row));
-            if x.add(kw).0 <= inner.origin.x.add(inner.w).0
-                && y.add(kh).0 <= inner.origin.y.add(inner.h).0
-            {
-                let cell = Rect { origin: aui_core::Point { x, y }, w: kw, h: kh };
-                // **ADR-586：按下数字后，对应按键格高亮**
-                //
-                // 实测（ADR-585）：之前 `draw()` 从不看 `c`，所以按键不改变任何产物。
-                // 现在让它看：当前值的个位对应哪个按键格，那个就用 `fg`。
-                let idx = row * KEY_COLS + col;
-                let cur_digit = (c.current() % 10) as u16;
-                let hot = idx == cur_digit;
-                let r = aui_widgets::icon_tile(cell, Px(24), hot, key_bg, fg);
-                // **ADR-587：逐矩形拿它自己的颜色**
-                //
-                // 实测（ADR-586）：把 `rects` 与 `cmds` 分开 push 会让两个数组
-                // 的下标无法对应 —— 于是按键格高亮的颜色漏掉。
-                let mut k = 0usize;
-                while k < r.rects().len() {
-                    let rgba = r.fill_rgba_of(k).unwrap_or(key_bg);
-                    out.push_rect_with_fill(r.rects()[k], rgba);
-                    k += 1;
-                }
+    //
+    // **ADR-592：改用 `layout_grid` —— 不再手写 row/col 双重循环。**
+    //
+    // 实测（ADR-589）：`layout_grid` 的三条分配规则已写死并有测试，
+    // 而这里的双重循环是**第二套网格实现** —— 两套并存迟早漂开。
+    // **网格区 = 显示行以下的区域**
+    let grid_area = Rect {
+        origin: aui_core::Point { x: inner.origin.x, y: inner.origin.y.add(Px(48)) },
+        w: inner.w,
+        h: inner.h.sub(Px(48)),
+    };
+    // **只给前 9 个格子孩子声明**（3x3），每个占一格
+    let kids = [aui_core::Child::default(); 9];
+    let cells = aui_core::layout_grid(
+        grid_area,
+        aui_core::Padding::all(Px(0)),
+        &kids,
+        KEY_COLS,
+        3,
+    );
+    if let Ok(pl) = cells {
+        let mut idx = 0usize;
+        while idx < pl.len() {
+            // **用 `get()` 访问器 —— `rects` 是私有字段**
+            let cell = match pl.get(idx) {
+                Some(r) => r,
+                None => break,
+            };
+            // **格子里放图标块（24x24），居中**
+            let ix = cell.origin.x.add(Px(cell.w.0.saturating_sub(24) / 2));
+            let iy = cell.origin.y.add(Px(cell.h.0.saturating_sub(24) / 2));
+            let tile = Rect { origin: aui_core::Point { x: ix, y: iy }, w: Px(24), h: Px(24) };
+            // **ADR-586：按下数字后，对应按键格高亮**
+            let cur_digit = (c.current() % 10) as u16;
+            let hot = (idx as u16) == cur_digit;
+            let r = aui_widgets::icon_tile(tile, Px(16), hot, key_bg, fg);
+            // **ADR-587：逐矩形拿它自己的颜色**
+            let mut k = 0usize;
+            while k < r.rects().len() {
+                let rgba = r.fill_rgba_of(k).unwrap_or(key_bg);
+                out.push_rect_with_fill(r.rects()[k], rgba);
+                k += 1;
             }
-            col += 1;
+            idx += 1;
         }
-        row += 1;
     }
     out
 }
@@ -608,20 +619,42 @@ pub fn draw(at: Rect, c: &Calc, bg: u32, fg: u32, key_bg: u32) -> Rendered {
 /// 那正是 ADR-521 两套换行实现漂移的同一个病因。
 pub fn key_at(at: Rect, p: aui_core::Point) -> Option<CalcMsg> {
     let inner = card(at, aui_core::Padding::all(Px(8)));
-    let kw = 64u16;
-    let kh = 64u16;
-    let mut row = 0u16;
-    while row < 3 {
-        let mut col = 0u16;
-        while col < KEY_COLS {
-            let x0 = inner.origin.x.0 + kw * col;
-            let y0 = inner.origin.y.0 + 48 + kh * row;
-            if p.x.0 >= x0 && p.x.0 < x0 + kw && p.y.0 >= y0 && p.y.0 < y0 + kh {
-                return key_msg(row, col);
-            }
-            col += 1;
+    // **ADR-592：命中测试必须与 `draw` 用**同一套**布局。**
+    //
+    // 实测：`draw` 已改用 `layout_grid`（格宽 74/76、格高 85/86），
+    // 而这里仍是手写的 64x64 —— **两套布局会让点击位置与显示位置对不上**。
+    let grid_area = Rect {
+        origin: aui_core::Point { x: inner.origin.x, y: inner.origin.y.add(Px(48)) },
+        w: inner.w,
+        h: inner.h.sub(Px(48)),
+    };
+    let kids = [aui_core::Child::default(); 9];
+    let pl = match aui_core::layout_grid(
+        grid_area,
+        aui_core::Padding::all(Px(0)),
+        &kids,
+        KEY_COLS,
+        3,
+    ) {
+        Ok(x) => x,
+        Err(_) => return None,
+    };
+    let mut idx = 0usize;
+    while idx < pl.len() {
+        let c = match pl.get(idx) {
+            Some(r) => r,
+            None => break,
+        };
+        let x0 = c.origin.x.0;
+        let y0 = c.origin.y.0;
+        let x1 = x0.saturating_add(c.w.0);
+        let y1 = y0.saturating_add(c.h.0);
+        if p.x.0 >= x0 && p.x.0 < x1 && p.y.0 >= y0 && p.y.0 < y1 {
+            // **`key_msg` 内部会算 `row * KEY_COLS + col`** ——
+            // 所以传 `(0, idx)` 就等于传了展开后的 idx。
+            return key_msg(0, idx as u16);
         }
-        row += 1;
+        idx += 1;
     }
     None
 }
@@ -1182,16 +1215,28 @@ mod tests {
     #[test]
     fn key_at_hits_nine_cells_in_order() {
         let win = rect(0, 0, WIN_W, WIN_H);
-        let ix = 8u16;
-        let iy = 8u16;
-        // **ADR-541**：第 0 行是 9/8/7。
+        // **ADR-592：命中测试必须用与 `draw` / `key_at` **同一套**布局。**
+        //
+        // 实测：之前这里写死了 `64`，而 `layout_grid` 算出的是 74/76。
+        let inner = card(win, aui_core::Padding::all(Px(8)));
+        let grid_area = Rect {
+            origin: aui_core::Point { x: inner.origin.x, y: inner.origin.y.add(Px(48)) },
+            w: inner.w,
+            h: inner.h.sub(Px(48)),
+        };
+        let kids = [aui_core::Child::default(); 9];
+        let pl = aui_core::layout_grid(
+            grid_area, aui_core::Padding::all(Px(0)), &kids, KEY_COLS, 3
+        ).unwrap();
+        // **ADR-541：第 0 行是 9/8/7。**
         let mut expected = 9u8;
         let mut row = 0u16;
         while row < 3 {
             let mut col = 0u16;
             while col < 3 {
-                let cx = ix + 64 * col + 32;
-                let cy = iy + 48 + 64 * row + 32;
+                let cell = pl.get((row * 3 + col) as usize).unwrap();
+                let cx = cell.origin.x.0 + cell.w.0 / 2;
+                let cy = cell.origin.y.0 + cell.h.0 / 2;
                 let got = key_at(win, Point { x: Px(cx), y: Px(cy) });
                 assert_eq!(
                     got,
