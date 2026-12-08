@@ -180,6 +180,12 @@ def main():
         print("用 --write 才会写文件。")
         return 0
 
+    # **ADR-564：同时写两份。**
+    write_aui_text(all_cps, font)
+    write_kernel(all_cps, font, extra=load_kernel_cps())
+    print("两份已同步写入。")
+    return 0
+
     rows = []
     for cp in all_cps:
         w = glyph_words(font, chr(cp))
@@ -201,6 +207,80 @@ def main():
     print("新块前 200 字符：")
     print(new_block[:200])
     return 0
+
+
+def write_aui_text(all_cps, font):
+    # 写 crates/aui-text/src/font_ui.rs 的两个表。
+    rows = []
+    for cp in all_cps:
+        w = glyph_words(font, chr(cp))
+        rows.append("    [" + ", ".join(f"0x{v:016X}" for v in w) + "],")
+    body = chr(10).join(rows)
+    cp_list = ("," + chr(10) + "    ").join(
+        ", ".join(f"0x{c:04X}" for c in all_cps[i:i+10])
+        for i in range(0, len(all_cps), 10))
+
+    src = ROOT / "crates" / "aui-text" / "src" / "font_ui.rs"
+    t = src.read_text(encoding="utf-8")
+    lines = t.split(chr(10))
+    si = next(i for i, l in enumerate(lines) if l.startswith("pub(crate) const FONT_UI:"))
+    ei = next(i for i in range(si + 1, len(lines)) if lines[i].strip() == "];")
+    narrow = chr(10).join(lines[:ei+1])
+    block = ("#[allow(clippy::all)]" + chr(10)
+        + f"pub(crate) const FONT_UI_WIDE: [[u64; 16]; {len(all_cps)}] = [" + chr(10)
+        + body + chr(10) + "];" + chr(10) + chr(10)
+        + "#[allow(clippy::all)]" + chr(10)
+        + f"pub(crate) const WIDE_UI_CP: [u32; {len(all_cps)}] = [" + chr(10)
+        + "    " + cp_list + "," + chr(10) + "];" + chr(10))
+    src.write_text(narrow + chr(10) + chr(10) + block, encoding="utf-8", newline=chr(10))
+    print(f"aui-text: {len(all_cps)} 项")
+
+
+def load_kernel_cps():
+    # 读内核侧现有码点 —— 合并时要保留它们。
+    k = ROOT / "kernel" / "src" / "display" / "fbcon.rs"
+    if not k.exists():
+        return []
+    t = k.read_text(encoding="utf-8", errors="replace")
+    i = t.find("WIDE_UI_CP")
+    if i < 0:
+        return []
+    j = t.find("];", i)
+    out = []
+    for tok in t[i:j].replace(",", " ").split():
+        if tok.startswith("0x"):
+            try:
+                out.append(int(tok, 16))
+            except ValueError:
+                pass
+    return out
+
+
+def write_kernel(all_cps, font, extra):
+    # 写 kernel/src/display/fbcon.rs 的两个表。
+    merged = sorted(set(all_cps) | set(extra))
+    rows = []
+    for cp in merged:
+        w = glyph_words(font, chr(cp))
+        rows.append("    [" + ", ".join(f"0x{v:016X}" for v in w) + "],")
+    body = chr(10).join(rows)
+    cp_list = ("," + chr(10) + "    ").join(
+        ", ".join(f"0x{c:04X}" for c in merged[i:i+10])
+        for i in range(0, len(merged), 10))
+
+    src = ROOT / "kernel" / "src" / "display" / "fbcon.rs"
+    t = src.read_text(encoding="utf-8")
+    lines = t.split(chr(10))
+    si = next(i for i, l in enumerate(lines) if l.startswith("const WIDE_UI_CP:"))
+    wi = next(i for i, l in enumerate(lines) if l.startswith("const FONT_UI_WIDE:"))
+    ei = next(i for i in range(wi + 1, len(lines)) if lines[i].strip() == "];")
+    block = (f"const WIDE_UI_CP: [u32; {len(merged)}] = [" + chr(10)
+        + "    " + cp_list + "," + chr(10) + "];" + chr(10) + chr(10)
+        + f"const FONT_UI_WIDE: [[u64; 16]; {len(merged)}] = [" + chr(10)
+        + body + chr(10) + "];" + chr(10))
+    new_lines = lines[:si] + block.split(chr(10)) + lines[ei+1:]
+    src.write_text(chr(10).join(new_lines), encoding="utf-8", newline=chr(10))
+    print(f"kernel: {len(merged)} 项")
 
 
 if __name__ == "__main__":

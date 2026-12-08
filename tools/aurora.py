@@ -10498,6 +10498,42 @@ def check_glyph_coverage() -> list[str]:
             " —— 文档 §7.6 要求常用 3500 汉字。"
             " 用 python tools/gen_wide_glyphs.py --write 重新生成。"
         )
+    # 4) **ADR-564：内核侧的字形表必须与这份一致。**
+    #
+    # 为什么：两份数据分别在 `kernel/src/display/fbcon.rs` 与
+    # `crates/aui-text/src/font_ui.rs`。ADR-563 只是手工同步了它们一次 ——
+    # **下一次改字形时它们会再次漂开**。
+    #
+    # 判据：两边的 `WIDE_UI_CP` 必须**逐项相等**。
+    ksrc = ROOT / "kernel" / "src" / "display" / "fbcon.rs"
+    if not ksrc.exists():
+        bad.append("缺 kernel/src/display/fbcon.rs")
+        return bad
+    kt = ksrc.read_text(encoding="utf-8", errors="replace")
+    ki = kt.find("WIDE_UI_CP")
+    if ki < 0:
+        bad.append("内核侧找不到 WIDE_UI_CP")
+        return bad
+    kj = kt.find("];", ki)
+    kcps = []
+    for tok in kt[ki:kj].replace(",", " ").split():
+        if tok.startswith("0x"):
+            try:
+                kcps.append(int(tok, 16))
+            except ValueError:
+                pass
+    # **判据：aui-text 必须是内核的子集。**
+    #
+    # 实测（ADR-563）：内核侧有 11 个字不在 aui-text 里
+    # 它们是中文排版必备字符 —— **所以两边不可能相等**。
+    #
+    # 真正要守的是：**aui-text 用到的每个字，内核侧也必须有**。
+    missing = [c for c in cps if c not in set(kcps)]
+    if missing:
+        bad.append(
+            f"内核字形表缺 {len(missing)} 个 aui-text 用到的字"
+            f"（{missing[:8]}）—— 用 python tools/gen_wide_glyphs.py --write 同步。"
+        )
     return bad
 
 def check_ui_widgets() -> list[str]:
