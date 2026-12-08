@@ -21,6 +21,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aui-calc"
+version = "0.0.0"
+dependencies = [
+ "aui-core",
+ "aui-render",
+ "aui-text",
+ "aui-widgets",
+]
+
+[[package]]
 name = "aui-compositor"
 version = "0.0.0"
 dependencies = [

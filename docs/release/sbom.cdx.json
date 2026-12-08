@@ -40,6 +40,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-calc@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aui-calc",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-compositor@0.0.0",
       "externalReferences": [
         {
@@ -1644,7 +1663,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:87db0331-3284-5a47-b128-7e070e626c10",
+  "serialNumber": "urn:uuid:da117881-2172-5aae-8b65-557fb757a6e1",
   "specVersion": "1.6",
   "version": 1
 }

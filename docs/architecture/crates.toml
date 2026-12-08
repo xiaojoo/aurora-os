@@ -74,6 +74,11 @@ crate.aui-compositor = "aui-compositor"
 # G5 要的是按窗口的抓取（拖动锁定），那是合成器/客户端层的职责。
 crate.aui-input = "aui-input"
 
+# **ADR-474**：G8 的第一个应用（计算器）。
+# 逻辑是纯函数（不碰像素）；绘制用已有控件，**不新造控件**。
+# 协议消息用穷举 match：**少一个分支就编译不过**（G8 负样本）。
+crate.aui-calc = "aui-calc"
+
 # AUI 线 B 的第二片：渲染侧最小实现（预乘 RGBA8888 / 整数 src-over / 内存目标 / 命令执行）。
 # **唯一依赖 aui-core**；不做字体、抗锯齿、PNG、窗口后端。`DrawCmd::Blit` 本片只计数并跳过。
 # 它同样**没有内核调用者**——G6 的渲染侧骨架，边界语义用 8 条宿主测试钉住（含越界裁剪）。
@@ -195,3 +200,4 @@ license.pending.aui-app = "ADR-009b 未定：AUI 应用框架（事件循环）�
 license.pending.aui-text = "ADR-009b 未定：AUI 文本（字形与排版），许可证随 AUI 线一起定（ADR-468）"
 license.pending.aui-compositor = "ADR-009b 未定：AUI 合成器（G4），许可证随 AUI 线一起定（ADR-471）"
 license.pending.aui-input = "ADR-009b 未定：AUI 输入路由（G5），许可证随 AUI 线一起定（ADR-473）"
+license.pending.aui-calc = "ADR-009b 未定：AUI 示范应用（计算器），许可证随 AUI 线一起定（ADR-474）"

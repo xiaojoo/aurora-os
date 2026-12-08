@@ -1,0 +1,17 @@
+[package]
+name = "aui-calc"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aui-core = { path = "../aui-core" }
+aui-render = { path = "../aui-render" }
+aui-text = { path = "../aui-text" }
+aui-widgets = { path = "../aui-widgets" }
+
+[lints]
+workspace = true

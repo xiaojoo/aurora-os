@@ -36669,3 +36669,91 @@ test result: FAILED. 14 passed; 1 failed
 2. **滚轮未做** —— `Event` 里没有滚轮类型。
 3. **本片不调 syscall** —— 只做路由决策。
 4. 真机 0/51。
+
+## 735. G8 —— 第一个用户态 AUI 应用（ADR-474，2026-12-08）
+
+### 735a **三步搜索的结果**
+
+| 项 | 实测 |
+|---|---|
+| `framebuffer` 档 | ✅ 已存在 |
+| **QMP 截图对账机制** | ✅ **已完整存在**（`check_fb_pattern` / `check_display_submit` / `check_display_d4`）|
+| `SYS_SURFACE_CREATE`（88） | ✅ 已实现 |
+| `SYS_DISPLAY_PRESENT`（95） | ✅ 已实现 |
+| **使用这些号的用户程序** | ❌ **一个都没有** |
+
+**所以 G8 的真正缺口不是机制，是「没有一个用户程序走过这条路」。**
+
+### 735b 交付
+
+`crates/aui-calc`：
+
+| 部分 | 内容 |
+|---|---|
+| **逻辑** | `Calc`（`acc`/`cur`/`op`）+ `Op` 四则 + `equals`/除零拒绝/连续运算 |
+| **协议** | `CalcMsg`（Digit/Op/Equals/Clear）+ `handle` **穷举 `match`** |
+| **绘制** | `draw` 用 `card`/`label`/`icon_tile`，**不新造控件** |
+
+### 735c 18 条测试
+
+| 判据 | 测试 | 验什么 |
+|---|---|---|
+| **A1** | `a1_add` / `a1_sub` / `a1_mul` / `a1_div` | **四则运算对** |
+| **A2** | **`a2_div_by_zero_is_rejected`** / `a2_overflow` / `a2_invalid_digit` | **除零不 panic** |
+| **A3** | **`a3_chained_operations`** / `a3_digits_accumulate` / `a3_new_digit_resets` / `a3_clear` / `a3_equals_identity` | **连续运算** |
+| **A4** | **`a4_all_messages_are_handled`** / `a4_message_count_matches_enum` | **每个协议消息都有分支** |
+| **A5** | `a5_draw_emits_commands` / `a5_draw_fits_window` | 绘制产出非空且不超窗口 |
+
+### 735d 负样本（两条承重判据都精确变红）
+
+**M1：除零不拒绝，给 0**
+```
+test tests::a2_div_by_zero_is_rejected ... FAILED
+test result: FAILED. 17 passed; 1 failed
+```
+
+**M2：连续运算不先算前一个**
+```
+test tests::a3_chained_operations ... FAILED
+assertion `left == right` failed: **A3：连续运算必须先算前一个**
+test result: FAILED. 17 passed; 1 failed
+```
+
+### 735e **A4 是 G8 负样本的直接对应**
+
+G8 负样本：「少注册一个协议消息 ⇒ 应用起不来」。
+
+`handle` 用**穷举 `match`**：新增 `CalcMsg` 变体时，**不加分支就编译不过**。
+**这比「运行时报错」提前了一整个阶段。**
+
+### 735f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 913 | **931**（+18）|
+| workspace 成员 | 34 | **35** |
+| **第一个应用** | ❌ 无 | **✅ 计算器 18 条测试** |
+
+### 735g **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **计算器逻辑（四则/连续/除零）** | ✅ **已达成** |
+| **协议消息穷举处理** | ✅ **已达成** |
+| **绘制产出命令** | ✅ 已达成 |
+| **真跑在 QEMU 里** | ❌ **未做** |
+| **QMP 截图对账** | ❌ **未做** |
+| **键盘输入** | ❌ **未接** |
+| **字形渲染到像素** | ⚠️ **未接** —— `draw` 只给布局，没调 `draw_text` |
+
+**「应用逻辑对 + 能算出命令」≠「真的跑在 Aurora 上」** ——
+**G8 的主判据是 QMP 截图对账，本片没有做到。**
+
+### 735h 未决
+
+1. **不真跑在 QEMU 里** —— 本片只做逻辑与绘制。
+2. **QMP 对账未做** —— 需真实上屏。
+3. **无键盘输入** —— 计算器只有逻辑。
+4. **`draw` 未调 `draw_text`** —— 只给了布局。
+5. 真机 0/51。
