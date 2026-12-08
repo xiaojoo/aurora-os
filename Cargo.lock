@@ -37,6 +37,7 @@ name = "aui-render"
 version = "0.1.0"
 dependencies = [
  "aui-core",
+ "aui-text",
 ]
 
 [[package]]

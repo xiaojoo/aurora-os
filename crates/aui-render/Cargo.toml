@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 aui-core = { path = "../aui-core" }
+# **ADR-469**：字形→像素。`aui-text` 只依赖 `aui-core`，不会形成环。
+aui-text = { path = "../aui-text" }
 
 [lints]
 workspace = true

@@ -36190,3 +36190,92 @@ assert_eq!(w2.0, w1.0, "两个 CJK = 四个 ASCII 宽");  // 自相矛盾
 3. **输入法（拼音候选框）未做** —— AUI §7.6 已裁决必须有。
 4. **标点避头尾未做**。
 5. 真机 0/51。
+
+## 730. 字形 → 像素 —— 文字真正画到目标上（ADR-469，2026-12-08）
+
+### 730a 欠的是什么
+
+ADR-468 §6.7：`| **字形→像素渲染** | ❌ **未做** |`
+
+### 730b **一个形状问题**
+
+`aui-text` 的字形是 `[u16; 32]`（**位掩码**），而 `aui-render` 的 `Image` 要 `&[u32]`（**像素**）。
+
+**不能直接转**：掩码并不携带颜色。字的颜色由**调用方**给。
+
+### 730c 为什么不走 `Image`
+
+| 方案 | 问题 |
+|---|---|
+| 字形 → 临时 `Image` | 要一块堆缓冲（`no_std` 下不能随便分配），每次画字都要构造 |
+| **直接写 `fill_span`** | **无分配，逐行写像素** |
+
+**字形本质上是「一个遮罩」，不是「一张图」。**
+
+### 730d 交付
+
+```rust
+pub struct TextStyle { pub fg: u32, pub bg: Option<u32>, pub metrics: Metrics }
+pub fn draw_text<T: PixelTarget>(t: &mut T, text: &str, at: Point, st: TextStyle) -> DrawTextStats
+```
+
+**逐行而不是逐像素**：同一行里连续的同色像素合成一段 `fill_span`。
+
+### 730e 负样本
+
+**M1：墨位不写**
+```
+test tests::g1_exclamation_writes_ink ... FAILED
+test tests::g4_second_char_is_offset_by_advance ... FAILED
+test tests::g4b_newline_resets_pen_x ... FAILED
+test result: FAILED. 22 passed; 3 failed
+```
+
+**M2：不推进笔位**
+```
+test tests::g4_second_char_is_offset_by_advance ... FAILED
+test result: FAILED. 24 passed; 1 failed
+```
+
+### 730f **一个真实的 bug，被 G3 拓住（必须记）**
+
+第一轮 25 条测试里只有 `g3_space_fills_bg_when_present` 一条红。
+
+**根因**：`draw_mask_row` 的循环是 `while i <= n`，
+当 `i == n` 时那一位颜色仍与当前段相同 ⇒ **那一段从未进入 `other` 分支**。
+
+**空格 + `bg` 时整行都是 `bg`，于是一段都没写。**
+
+**修法**：循环后补写末尾那一段。
+
+**这是本会话第一次「判据抓到真实 bug」（之前都是判据自己写错）。**
+
+### 730g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 849 | **858**（+9）|
+| `aui-render` 测试 | 16 | **25** |
+| **字形→像素** | ❌ 未做 | **✅ 已深通** |
+
+### 730h **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **ASCII 字形→像素** | ✅ **已达成** |
+| **`\n` 换行** | ✅ |
+| **背景色支持** | ✅ |
+| **宽字符字形** | ❌ **未接** —— 中文只推进笔位 |
+| **抗锯齿** | ❌ 未做（位图字本就是 1-bit）|
+| **字形缓存** | ❌ 未做 |
+
+**「能画 ASCII」≠「能画中文」** —— 中文需 848 个宽字符字形接入。
+
+### 730i 未决
+
+1. **宽字符字形未接** —— 中文只推进笔位。
+2. **抗锯齿未做**。
+3. **字形缓存未做**。
+4. **输入法未做**。
+5. 真机 0/51。

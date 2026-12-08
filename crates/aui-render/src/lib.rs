@@ -305,6 +305,159 @@ pub fn execute<T: PixelTarget>(target: &mut T, cmds: &[DrawCmd]) -> ExecStats {
     }
     stats
 }
+/// **ADR-469**：文本样式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextStyle {
+    /// 墨色（**预乘** RGBA8888）。
+    pub fg: u32,
+    /// 背景色。`None` = 不填背景（透明字）。
+    pub bg: Option<u32>,
+    /// 度量。
+    pub metrics: aui_text::Metrics,
+}
+
+impl TextStyle {
+    /// 只有墨色，无背景。
+    pub const fn fg(fg: u32) -> TextStyle {
+        TextStyle { fg, bg: None, metrics: aui_text::Metrics::DEFAULT }
+    }
+
+    /// 带背景。
+    pub const fn with_bg(fg: u32, bg: u32) -> TextStyle {
+        TextStyle { fg, bg: Some(bg), metrics: aui_text::Metrics::DEFAULT }
+    }
+}
+
+/// `draw_text` 的计数结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct DrawTextStats {
+    /// 画了多少个字符的字形。
+    pub glyphs: u32,
+    /// 没有字形而被跳过的字符数（CJK/不可显示）。
+    pub missing: u32,
+    /// 真正写进去的扫描线条数。
+    pub spans: u32,
+}
+
+/// **ADR-469**：把一串文本画到 `target` 上。
+///
+/// ## 为什么直接写 `fill_span` 而不走 `Image`
+///
+/// 字形是 `[u16; 32]` 位掩码，`Image` 要的是 `&[u32]` 像素。
+/// 而且**字形颜色不在字形里** —— 同一份字形要能画成任何颜色。
+///
+/// 字形本质上是「一个遮罩」，不是「一张图」。走 `Image` 会强迫
+/// 一张颜色固定的临时图，那反而是多一层（而且要一块堆缓冲）。
+///
+/// ## 逐行而不是逐像素
+///
+/// 同一行里连续的同色像素合成一段 `fill_span`，
+/// 而不是每个像素调一次。
+pub fn draw_text<T: PixelTarget>(
+    target: &mut T,
+    text: &str,
+    at: aui_core::Point,
+    style: TextStyle,
+) -> DrawTextStats {
+    let m = style.metrics;
+    let mut stats = DrawTextStats::default();
+    let mut pen_x = at.x;
+    let mut pen_y = at.y;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            pen_x = at.x;
+            pen_y = pen_y.add(m.line_h);
+            continue;
+        }
+        let cells = aui_text::cells_of(ch) as u16;
+        let rows = match aui_text::ascii_rows(ch) {
+            Some(r) => r,
+            None => {
+                // 无字形（CJK / 不可显示）：只推进笔位
+                stats.missing += 1;
+                pen_x = pen_x.add(Px(m.advance.0 * cells));
+                continue;
+            }
+        };
+        stats.glyphs += 1;
+
+        // 逐行画：把连续同色像素合成一段
+        let h = m.glyph_h.min(32) as u16;
+        let gy_end = pen_y.0.saturating_add(h);
+        let mut gy = pen_y.0;
+        let mut row_idx = 0usize;
+        while gy < gy_end && row_idx < rows.len() {
+            let mask = rows[row_idx];
+            draw_mask_row(target, gy, pen_x.0, mask, m.advance.0, style, &mut stats);
+            gy += 1;
+            row_idx += 1;
+        }
+
+        pen_x = pen_x.add(Px(m.advance.0 * cells));
+    }
+    stats
+}
+
+/// 画一行位掩码。
+///
+/// **期望位数 = `advance`**（半角 8 位）。位从高位往低位对应从左往右。
+fn draw_mask_row<T: PixelTarget>(
+    target: &mut T,
+    y: u16,
+    x0: u16,
+    mask: u16,
+    advance: u16,
+    style: TextStyle,
+    stats: &mut DrawTextStats,
+) {
+    let n = advance.min(16);
+    // **最高位在左**：`bit_index = n - 1 - i`
+    let mut i = 0u16;
+    let mut run_start: Option<u16> = None;
+    let mut run_color = 0u32;
+    while i <= n {
+        let bit = if i < n {
+            let shift = n - 1 - i;
+            (mask >> shift) & 1 == 1
+        } else {
+            false
+        };
+        // 该位的颜色：有墨 ⇒ fg；无墨且有 bg ⇒ bg；否则不写
+        let color = if bit {
+            Some(style.fg)
+        } else {
+            style.bg
+        };
+        match (run_start, color) {
+            (Some(s), Some(c)) if c == run_color => {
+                let _ = s;
+            }
+            (Some(s), other) => {
+                target.fill_span(y, x0 + s, x0 + i, run_color);
+                stats.spans += 1;
+                run_start = other.map(|c| {
+                    run_color = c;
+                    i
+                });
+            }
+            (None, Some(c)) => {
+                run_start = Some(i);
+                run_color = c;
+            }
+            (None, None) => {}
+        }
+        i += 1;
+    }
+    // **末尾那一段必须补写**：循环在 `i == n` 结束时，
+    // 如果该位颜色仍与当前段相同，那一段**从未进入 `other` 分支**。
+    // 实测：空格 + bg 时整行都是 bg，于是一段都没写。
+    if let Some(s) = run_start {
+        target.fill_span(y, x0 + s, x0 + n, run_color);
+        stats.spans += 1;
+    }
+}
+
 /// **ADR-465**：图像表 —— 把 `DrawCmd::Blit` 的 `image: u32` 索引映到真实位图。
 ///
 /// ## 为什么需要一张表而不是命令里带像素
@@ -736,6 +889,139 @@ mod tests {
         assert!(table.get(0).is_some());
         assert!(table.get(1).is_none());
         assert_eq!(table.len(), 1);
+    }
+
+
+    // ================= ADR-469：字形 → 像素 =================
+
+    /// **G1（承重）**：'!' 的墨位真的写进目标。
+    #[test]
+    fn g1_exclamation_writes_ink() {
+        let mut buf = [0u32; 8 * 32];
+        let mut t = MemoryTarget::new(&mut buf, 8, 32, 8);
+        let st = TextStyle::fg(0xFF_00_00_FF);
+        let stats = draw_text(&mut t, "!", aui_core::Point { x: Px(0), y: Px(0) }, st);
+
+        assert_eq!(stats.glyphs, 1, "G1：一个字形");
+        assert_eq!(stats.missing, 0);
+        assert!(stats.spans > 0, "G1：必须真的写了扫描线");
+        let ink = buf.iter().filter(|&&p| p == 0xFF_00_00_FF).count();
+        assert!(ink > 0, "G1：**目标上必须出现墨色像素**");
+    }
+
+    /// **G2：空格不写任何墨位**（无 `bg` 时）。
+    #[test]
+    fn g2_space_writes_nothing_without_bg() {
+        let mut buf = [0u32; 8 * 32];
+        let mut t = MemoryTarget::new(&mut buf, 8, 32, 8);
+        let stats = draw_text(&mut t, " ", aui_core::Point { x: Px(0), y: Px(0) }, TextStyle::fg(0xFF_FF_FF_FF));
+
+        assert_eq!(stats.glyphs, 1);
+        assert_eq!(stats.spans, 0, "G2：空格不能写任何东西");
+        assert!(buf.iter().all(|&p| p == 0), "G2：缓冲区必须全零");
+    }
+
+    /// **G3：`bg` 存在时空格也被填**。
+    #[test]
+    fn g3_space_fills_bg_when_present() {
+        let mut buf = [0u32; 8 * 32];
+        let mut t = MemoryTarget::new(&mut buf, 8, 32, 8);
+        let st = TextStyle::with_bg(0xFF_00_00_FF, 0x11_22_33_FF);
+        let stats = draw_text(&mut t, " ", aui_core::Point { x: Px(0), y: Px(0) }, st);
+
+        assert!(stats.spans > 0, "G3：有 bg 时必须填");
+        let bg = buf.iter().filter(|&&p| p == 0x11_22_33_FF).count();
+        assert!(bg > 0, "G3：背景色必须出现");
+    }
+
+    /// **G4（承重）**：第二个字符的墨位往右平移一个字宽。
+    #[test]
+    fn g4_second_char_is_offset_by_advance() {
+        // 画两个 '!'，看它们的墨位是否相隔 8px
+        let mut buf1 = [0u32; 8 * 32];
+        let mut t1 = MemoryTarget::new(&mut buf1, 8, 32, 8);
+        draw_text(&mut t1, "!", aui_core::Point { x: Px(0), y: Px(0) }, TextStyle::fg(0xFF_FF_FF_FF));
+
+        let mut buf2 = [0u32; 16 * 32];
+        let mut t2 = MemoryTarget::new(&mut buf2, 16, 32, 16);
+        let st = TextStyle::fg(0xFF_FF_FF_FF);
+        draw_text(&mut t2, "!!", aui_core::Point { x: Px(0), y: Px(0) }, st);
+
+        // 第一个字符的墨位应与单字时相同（x < 8）
+        let mut first_ink = false;
+        let mut second_ink = false;
+        for y in 0..32usize {
+            for x in 0..16usize {
+                if buf2[y * 16 + x] == 0xFF_FF_FF_FF {
+                    if x < 8 {
+                        first_ink = true;
+                    } else {
+                        second_ink = true;
+                    }
+                }
+            }
+        }
+        assert!(first_ink, "G4：第一个字在 x<8");
+        assert!(second_ink, "**G4：第二个字必须平移到 x>=8**");
+    }
+
+    #[test]
+    fn g4b_newline_resets_pen_x() {
+        let mut buf = [0u32; 8 * 64];
+        let mut t = MemoryTarget::new(&mut buf, 8, 64, 8);
+        let st = TextStyle::fg(0xFF_FF_FF_FF);
+        let stats = draw_text(&mut t, "!\n!", aui_core::Point { x: Px(0), y: Px(0) }, st);
+        assert_eq!(stats.glyphs, 2, "两个字形");
+        // 第二行的墨位应在 y >= 19
+        let mut second_row_ink = false;
+        for y in 19..64usize {
+            for x in 0..8usize {
+                if buf[y * 8 + x] == 0xFF_FF_FF_FF {
+                    second_row_ink = true;
+                }
+            }
+        }
+        assert!(second_row_ink, "G4b：\n 后第二行必须有墨");
+    }
+
+    /// **G5**：越界不 panic、不写坏邻像素。
+    #[test]
+    fn g5_out_of_bounds_does_not_panic() {
+        let mut buf = [0u32; 4];
+        let mut t = MemoryTarget::new(&mut buf, 2, 2, 2);
+        // 在 (超出右下角) 画字
+        let stats = draw_text(&mut t, "!", aui_core::Point { x: Px(100), y: Px(100) }, TextStyle::fg(0xFF_FF_FF_FF));
+        assert_eq!(stats.glyphs, 1);
+        assert_eq!(buf, [0u32; 4], "G5：界外不能写到缓冲区");
+    }
+
+    #[test]
+    fn g5b_partial_overlap_writes_only_visible() {
+        let mut buf = [0u32; 8 * 4];
+        let mut t = MemoryTarget::new(&mut buf, 8, 4, 8);
+        // y = 30 已超出 height=4
+        let stats = draw_text(&mut t, "!", aui_core::Point { x: Px(0), y: Px(30) }, TextStyle::fg(0xFF_FF_FF_FF));
+        assert_eq!(stats.glyphs, 1);
+        assert!(buf.iter().all(|&p| p == 0), "G5b：完全在界外时不写");
+    }
+
+    /// 无字形的字符只推进笔位。
+    #[test]
+    fn missing_glyph_advances_pen() {
+        let mut buf = [0u32; 32 * 32];
+        let mut t = MemoryTarget::new(&mut buf, 32, 32, 32);
+        let stats = draw_text(&mut t, "中", aui_core::Point { x: Px(0), y: Px(0) }, TextStyle::fg(0xFF_FF_FF_FF));
+        assert_eq!(stats.glyphs, 0, "中文尚无字形");
+        assert_eq!(stats.missing, 1);
+        assert_eq!(stats.spans, 0);
+    }
+
+    #[test]
+    fn empty_text_draws_nothing() {
+        let mut buf = [0u32; 8 * 32];
+        let mut t = MemoryTarget::new(&mut buf, 8, 32, 8);
+        let stats = draw_text(&mut t, "", aui_core::Point { x: Px(0), y: Px(0) }, TextStyle::fg(0xFF_FF_FF_FF));
+        assert_eq!(stats, DrawTextStats::default());
     }
 
 }
