@@ -118,6 +118,21 @@ unsafe impl Sync for RectCell {}
 // 链接脚本把同一段里的 static 连续排，而内核只认 `.slots` 的第一个。
 #[used]
 static RECT: RectCell = RectCell(core::cell::UnsafeCell::new(DirtyRect { w: 0, h: 0, x: 0, y: 0 }));
+/// **ADR-546：输入路由器。**
+///
+/// **为什么放静态量而不是栈上**：`_start` 的用户栈只有 4 页（16 KiB），
+/// 而这个函数已经很长。ADR-542 尝试放栈上时报 `prog=25 done=0x0`。
+///
+/// **为什么放 `.data` 而不是 `.slots`**：ADR-480 实测过 —— 放 `.slots` 会把 `SLOTS` 挤到后面，
+/// 内核只认 `.slots` 的第一个。
+#[used]
+static ROUTER: RouterCell = RouterCell(core::cell::UnsafeCell::new(aui_input::Router::new()));
+
+/// **ADR-546**：单线程宿主（ring3 不开线程）。
+struct RouterCell(core::cell::UnsafeCell<aui_input::Router>);
+// SAFETY: 单线程；ring3 不开线程，且 `_start` 里顺序访问。
+unsafe impl Sync for RouterCell {}
+
 #[used]
 #[link_section = ".slots"]
 static SLOTS: Slots = Slots {
@@ -403,6 +418,8 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         // **ADR-506**：记下最后一次鼠标点击的坐标。
         let mut click_xy: Option<(i32, i32)> = None;
         let mut spins = 0u32;
+        // **ADR-546**：本应用只有一个窗口。
+        const WIN_ID: usize = 0;
         // **ADR-502**：上限必须小到能在用例窗口内退出。
         // 实测：200_000 次会把程序卡死（`prog=0 done=0x0`）。
         // **ADR-502**：上限必须小到能在用例窗口内退出。
@@ -420,11 +437,19 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             }
             spins = 0;
             // kind == 1 是键盘；a[0] 是字符。
+            // **ADR-546：点击走 `Router::on_button`。**
+            //
+            // 本应用只有一个窗口（id=0）。按下随即抬起 ——
+            // 这样 Router 的抓取与释放在真实路径上跑一遍。
             if ev[0] == 3 {
-                // kind == 3 是鼠标点击；a/b 是 x/y（i32）。
                 let x = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
                 let y = i32::from_le_bytes([ev[8], ev[9], ev[10], ev[11]]);
-                click_xy = Some((x, y));
+                let router = unsafe { &mut *ROUTER.0.get() };
+                let down = router.on_button(Some(WIN_ID), true);
+                let up = router.on_button(Some(WIN_ID), false);
+                if down.id() == Some(WIN_ID) && up.id() == Some(WIN_ID) {
+                    click_xy = Some((x, y));
+                }
             }
             if ev[0] == 1 {
                 let ch = ev[4];

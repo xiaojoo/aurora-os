@@ -17,6 +17,8 @@ aui-core = { path = "../../crates/aui-core" }
 aui-render = { path = "../../crates/aui-render" }
 aui-text = { path = "../../crates/aui-text" }
 aui-widgets = { path = "../../crates/aui-widgets" }
+# **ADR-546**：真实输入路由（G5）。no_std，指针抓取已在 ADR-537 修好。
+aui-input = { path = "../../crates/aui-input" }
 
 [lints]
 workspace = true

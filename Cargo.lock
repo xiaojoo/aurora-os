@@ -125,6 +125,7 @@ dependencies = [
  "aui-calc",
  "aui-core",
  "aui-ime",
+ "aui-input",
  "aui-render",
  "aui-text",
  "aui-widgets",
