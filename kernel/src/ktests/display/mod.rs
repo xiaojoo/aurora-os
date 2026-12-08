@@ -1249,7 +1249,6 @@ fn t_heapprobe_heap() -> bool {
             return false;
         }
     };
-    // **坏象：槽地址必须非 0。**
     if loaded.data_va == 0 {
         crate::log_fatal!("heapprobe: data_va=0（.slots 段被链接器删了）");
         return false;
@@ -1258,10 +1257,42 @@ fn t_heapprobe_heap() -> bool {
         crate::log_fatal!("heapprobe: spawn_user 失败");
         return false;
     }
-    if !crate::sched::wait_for_boot_task(300_000_000) {
-        crate::log_fatal!("heapprobe: 未在预算内退出");
-        return false;
+
+    // 计时器门（与 `auicalc` 同一形）。
+    let timer_was_running = crate::arch::x86_64::apic::timer_running();
+    if !timer_was_running {
+        if crate::clock::current().is_none() {
+            crate::calibrate_clock_once();
+        }
+        crate::arch::x86_64::apic::timer_start().ok();
     }
+
+    // **ADR-530：必须在 `with_interrupts` 里等。**
+    //
+    // 实测（ADR-529）：我直接调 `wait_for_boot_task`，而它在
+    // `current_id() == 0` 时立即返回 ⇒ **用户任务一步都没跑**。
+    // `auicalc` 的注释里写着同一件事：「第一版就错在这里」。
+    //
+    // 用 `served()`（内核 .data 里的原子量）做等待信号。
+    // heapprobe 一共打一个号（`exit`），而 `SYS_EXIT` 不返回
+    // ⇒ `served()` 最多只能增到 0。所以等它进入用户态就够了。
+    let served0 = crate::sched::user::served();
+    crate::arch::x86_64::apic::with_interrupts(|| {
+        let t0 = crate::tsc::now();
+        // 等两个中任一个：它跑完了（current_id 回 0），或超时。
+        while crate::sched::current_id() != 0
+            && crate::tsc::now().wrapping_sub(t0) < 2_000_000_000
+        {
+            crate::tsc::spin(20_000);
+        }
+        // 再给它一小段时间落地。
+        crate::tsc::spin(2_000_000);
+        let _ = crate::sched::wait_for_boot_task(300_000_000);
+    });
+    crate::log_info!(
+        "heapprobe: 内核侧 entry={:#x} data_va={:#x} served0={} served={}",
+        loaded.entry, loaded.data_va, served0, crate::sched::user::served()
+    );
 
     let rd = |i: u64| -> u64 { crate::user::read_at(loaded.data_va + i * 8).unwrap_or(0) };
     let magic = rd(0);
@@ -1273,7 +1304,6 @@ fn t_heapprobe_heap() -> bool {
         magic, heap, used, done
     );
 
-    // ---- 四条判据
     if magic != 0x4845_4150 {
         crate::log_fatal!("heapprobe: 判据不成立 魔数={:#x}（期望 0x48454150）", magic);
         return false;
@@ -1282,12 +1312,10 @@ fn t_heapprobe_heap() -> bool {
         crate::log_fatal!("heapprobe: 判据不成立 done={}（0xDEAD=panic）", done);
         return false;
     }
-    // **堆基址必须非 0** —— 它为 0 就说明 `mmap` 没给到内存。
     if heap == 0 {
         crate::log_fatal!("heapprobe: 判据不成立 堆基址=0（mmap 没给到）");
         return false;
     }
-    // **8 个 u64 = 64 字节** —— 说明 `Vec::push` 真的走了分配器。
     if used != 64 {
         crate::log_fatal!("heapprobe: 判据不成立 used={}（期望 64）", used);
         return false;
@@ -1295,10 +1323,4 @@ fn t_heapprobe_heap() -> bool {
     true
 }
 
-// **ADR-529：暂不注册。**
-//
-// 实测（本片）：探针跑完后任务没被回收，把后续用例全带崩（failed 5→12）。
-// 在那个问题修好之前不能让它进基线——**一个会污染别人的用例比没有用例更坏**。
-// 代码与夹具保留，下一片接着查。
-#[allow(dead_code)]
-fn _heapprobe_pending() -> bool { t_heapprobe_heap() }
+ktest!(KT_HEAPPROBE_HEAP, t_heapprobe_heap);
