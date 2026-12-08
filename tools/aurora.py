@@ -11047,6 +11047,34 @@ def check_host_ui_inventory() -> list[str]:
             bad.append(f"9.1 写 {dn} 个模块，实测 {len(files)} 个")
         if dl != total:
             bad.append(f"9.1 写 {dl} 行，实测 {total} 行")
+    # **ADR-646：§1.5 的 native-ui 源码数与行数**
+    nu = ROOT / "native-ui"
+    if nu.is_dir():
+        nsrc = 0
+        nlines = 0
+        for f in sorted(nu.glob("*")):
+            if not f.is_file():
+                continue
+            low = f.name.lower()
+            if f.suffix.lower() not in (".cpp", ".h", ".xaml", ".vcxproj", ".idl", ".sln"):
+                continue
+            if low.endswith("_h.h") or low.endswith(".g.h"):
+                continue
+            nsrc += 1
+            nlines += f.read_text(encoding="utf-8", errors="replace").count(chr(10)) + 1
+        s15 = d.find("§1.5") if "§1.5" in d else d.find("### 1.5")
+        seg15 = d[s15:s15 + 4000] if s15 >= 0 else ""
+        m15 = re.search(r"\*\*(\d+) 个 / ([\d ]+) 行\*\*", seg15)
+        if not m15:
+            bad.append("§1.5 找不到「**N 个 / M 行**」")
+        else:
+            a15 = int(m15.group(1))
+            b15 = int(m15.group(2).replace(" ", ""))
+            if a15 != nsrc:
+                bad.append(f"§1.5 写 {a15} 个源码文件，实测 {nsrc} 个")
+            if b15 != nlines:
+                bad.append(f"§1.5 写 {b15} 行，实测 {nlines} 行")
+
     # **ADR-645：§1.4 的 Rust 模块数与行数也要对**
     m14 = re.search(r"Rust 模块[^|]*\| \*\*(\d+) 个 / ([\d ]+) 行", d)
     if not m14:

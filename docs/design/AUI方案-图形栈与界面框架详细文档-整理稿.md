@@ -122,7 +122,19 @@ desktop.rs 32 个、editor.rs 12、lunar.rs 12、calc.rs 10、files.rs 10 ——
 
 ### 1.5 并存的第二套界面(native-ui)
 
-native-ui/:C++/WinUI 3 工程(AuroraDesktop.vcxproj、DesktopShell.xaml、GenericApp.cpp 等)。推断:只能在 Windows 上运行,不可能接入 Aurora 内核。本文档不依赖它(**已裁决:冻结,仅作参考,见待裁决清单第11条**)。
+**实测（2026-12-09）：**
+
+| 项 | 数量 |
+|---|---|
+| 目录下全部文件 | **7 195 个** |
+| 其中 `.h` / `.dll` / `.exe` / `.mui` / `.winmd` | **5 723 个**（**SDK 与 `packages/` 的产物**）|
+| **顶层工程源码**（`.cpp/.h/.xaml/.vcxproj/.idl`，排除生成物）| **60 个 / 4 464 行** |
+
+**为什么要写这个数**：实测——目录下有 **259 万行**，但那几乎全是
+`x64/*/Generated Files/winrt/*.h`（单文件 79 053 行）与 `packages/` 里的第三方库。
+**真正的工程源码只有顶层那 60 个文件。**
+
+推断：只能在 Windows 上构建（WinUI 3 + `Microsoft.WindowsAppSDK`）。**本机未验证它能不能构建**。
 
 ### 1.6 现状盘点的两条纪律教训
 
