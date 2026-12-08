@@ -99,6 +99,12 @@ struct Slots {
     ime_glyphs: AtomicU64,
     /// **ADR-519**：候选框字形墨迹的一个像素。
     ime_ink: AtomicU64,
+    /// **ADR-626：`&SLOTS` 的地址。**
+    ///
+    /// 用途：与内核算出的 `loaded.data_va` 对账。
+    /// 这是四个假设被否定后剩下的唯一直接实验。
+    /// **放在末尾** —— 不改既有字段的偏移。
+    slots_addr: AtomicU64,
 }
 
 /// **`#[used]` 是必须的**：没它链接器会因「没人读」把整个 `.slots` 段删掉，
@@ -155,6 +161,7 @@ static SLOTS: Slots = Slots {
     ime_sel: AtomicU64::new(0),
     ime_glyphs: AtomicU64::new(0),
     ime_ink: AtomicU64::new(0),
+    slots_addr: AtomicU64::new(0),
 };
 
 // --------------------------------------------------------------------------- 系统调用
@@ -221,6 +228,13 @@ struct DirtyRect {
 /// 入口。`_arg` 是内核传进来的参数（本片不用）。
 #[no_mangle]
 pub extern "C" fn _start(_arg: u64) -> ! {
+    // **ADR-626：第一件事就把 `&SLOTS` 存下来。**
+    //
+    // 为什么：内核算出的 `data_va` 与程序自己的 `&SLOTS` 若不等，
+    // 那就是「两边算的不是同一个地址」——而不是内存屏障、CR3、TLB 或 `Drop`。
+    SLOTS
+        .slots_addr
+        .store(&SLOTS as *const Slots as u64, Ordering::Relaxed);
     // ---- 1) 读显示信息（32 字节）
     let mut info = [0u8; 32];
     let n = unsafe { sys1(SYS_DISPLAY_INFO, info.as_mut_ptr() as u64) };

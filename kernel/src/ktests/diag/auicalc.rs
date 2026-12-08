@@ -237,6 +237,19 @@ fn t_auicalc_executes() -> bool {
     let ime_ink = rd(18) as u32;
     let px_a = rd(10) as u32;
     let px_b = rd(11) as u32;
+    // **ADR-626：地址对账 —— 四个假设被否定后剩下的直接实验。**
+    //
+    // 程序把 `&SLOTS` 存在槽 20；内核算的是 `loaded.data_va`。
+    // 两者不等 ⇒ 根因是「两边算的不是同一个地址」。
+    // **槽位编号必须数对**：`slots_addr` 是第 20 个字段，而槽 0 是 `magic`
+    // ⇒ **槽 19**。第一版写了 20，读到的是越界的 0。
+    let prog_slots_addr = rd(19);
+    crate::log_info!(
+        "auicalc: 地址对账 prog=&SLOTS={:#x} kernel=data_va={:#x} diff={}",
+        prog_slots_addr,
+        loaded.data_va,
+        prog_slots_addr.wrapping_sub(loaded.data_va)
+    );
 
     crate::log_info!(
         "auicalc: info_ret={} screen={}x{} surface={} early={} acq={} present={} va={:#x} pxA={:#x} pxB={:#x} prog={} done={:#x}",
