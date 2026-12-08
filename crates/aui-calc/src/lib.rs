@@ -1884,6 +1884,54 @@ mod tests {
         assert!(buf.iter().all(|&p| p == 0), "无变化不应写入像素");
     }
 
+    /// **ADR-635：无变化不写像素 —— 但用**字节计数器**说话。**
+    ///
+    /// 上一个测试断言的是「缓冲全 0」。那是一个**结果**：
+    /// 写了但写的是 0 也会让它成立。
+    ///
+    /// 而 `CountingTarget` 数的是**写过的像素数** —— 写 0 个就是 0，
+    /// 写了 100 个但都是 0 就是 100。两者不同。
+    #[test]
+    fn three_tree_no_change_writes_zero_bytes() {
+        let c = Calc::new();
+        let a = draw(calc_win(), &c, 0, 0xFFFFFF, 0x333333);
+        let b = draw(calc_win(), &c, 0, 0xFFFFFF, 0x333333);
+        let mut widgets = [aui_core::WidgetNode::default(); 32];
+        let mut objects = [aui_render::RenderObject::default(); 32];
+        let mut on = fresh_nodes();
+        let mut nn = fresh_nodes();
+        let mut diffs = [aui_core::Diff::Same; 32];
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut mt = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let mut ct = aui_core::CountingTarget::new(&mut mt);
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs, &mut ct);
+        assert!(r.is_none());
+        assert_eq!(ct.pixels(), 0);
+        assert_eq!(ct.bytes(), 0);
+    }
+
+    /// **ADR-635：有变化时必须**真的写东西**。**
+    ///
+    /// 它是上一条的反面：若两条都成立，说明计数器**能分辨**两种情形。
+    #[test]
+    fn three_tree_change_writes_some_bytes() {
+        let mut c1 = Calc::new();
+        let _ = handle(&mut c1, CalcMsg::Digit(7));
+        let a = draw(calc_win(), &Calc::new(), 0, 0xFFFFFF, 0x333333);
+        let b = draw(calc_win(), &c1, 0, 0xFFFFFF, 0x333333);
+        let mut widgets = [aui_core::WidgetNode::default(); 32];
+        let mut objects = [aui_render::RenderObject::default(); 32];
+        let mut on = fresh_nodes();
+        let mut nn = fresh_nodes();
+        let mut diffs = [aui_core::Diff::Same; 32];
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut mt = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let mut ct = aui_core::CountingTarget::new(&mut mt);
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs, &mut ct);
+        assert!(r.is_some());
+        assert!(ct.bytes() > 0);
+    }
+
 
     #[test]
     fn bench_compose_ms_is_measured_with_a_real_clock() {
