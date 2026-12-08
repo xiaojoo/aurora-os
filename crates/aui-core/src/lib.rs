@@ -938,6 +938,81 @@ pub fn layout_scroll(
     Ok(p)
 }
 
+/// 浮层容器：`Overlay`（AUI 文档 §7.4 第五个容器）。
+///
+/// ## 文档要求
+///
+/// > `Overlay`：浮层**独立层级**（对应 Slint 的 `PopupWindow`）。
+///
+/// ## **它与 `layout_stack` 的区别**【实测】
+///
+/// | 容器 | 孩子位置 | 层级 |
+/// |---|---|---|
+/// | `layout_stack` | **全部占满内边距内的整个区域** | 无序（都一样）|
+/// | **`layout_overlay`** | **按锚点定位** | **按数组顺序（后面的在上）** |
+///
+/// **若 Overlay 也全部占满，那它就是一个换了名字的 `layout_stack`** ——
+/// **那不是实现，是重复。**
+///
+/// ## 三个锚点
+///
+/// | 锚点 | 浮层贴在哪 |
+/// |---|---|
+/// | `Start` | 左上角 |
+/// | `Center` | 正中央 |
+/// | `End` | 右下角 |
+///
+/// **三个都相对于内边距后的区域** —— 与其他容器同一个内边距语义，
+/// **不会叠加**（§7.4 最后一条约束）。
+///
+/// ## 为什么浮层要有自己的尺寸
+///
+/// **浮层不是「容器里的一块」，而是「浮在容器上面的一张纸」。**
+/// 它的大小由内容决定，**不被容器拉伸**。
+///
+/// **所以它的尺寸是参数，不是从 `avail` 算出来的。**
+pub fn layout_overlay(
+    avail: Rect,
+    pad: Padding,
+    anchor: Cross,
+    size: (u16, u16),
+    count: usize,
+) -> Result<Placement, LayoutError> {
+    if count > MAX_CHILDREN {
+        return Err(LayoutError::TooManyChildren);
+    }
+    let inner = Rect {
+        origin: Point { x: avail.origin.x.add(pad.left), y: avail.origin.y.add(pad.top) },
+        w: avail.w.sub(pad.horizontal()),
+        h: avail.h.sub(pad.vertical()),
+    };
+    // **浮层不能比容器内区大** —— 拉伸会让它看不出是浮层
+    let w = if size.0 > inner.w.0 { inner.w.0 } else { size.0 };
+    let h = if size.1 > inner.h.0 { inner.h.0 } else { size.1 };
+    let x = match anchor {
+        Cross::Start => inner.origin.x,
+        Cross::Center => inner.origin.x.add(Px(inner.w.0.saturating_sub(w) / 2)),
+        Cross::End => inner.origin.x.add(Px(inner.w.0.saturating_sub(w))),
+    };
+    let y = match anchor {
+        Cross::Start => inner.origin.y,
+        Cross::Center => inner.origin.y.add(Px(inner.h.0.saturating_sub(h) / 2)),
+        Cross::End => inner.origin.y.add(Px(inner.h.0.saturating_sub(h))),
+    };
+    let r = Rect { origin: Point { x, y }, w: Px(w), h: Px(h) };
+    // **所有孩子共享同一个矩形 —— 层级靠数组顺序表达**
+    let mut p = Placement::empty();
+    let mut i = 0usize;
+    while i < count {
+        if let Some(slot) = p.rects.get_mut(i) {
+            *slot = r;
+            p.len = i + 1;
+        }
+        i += 1;
+    }
+    Ok(p)
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -2204,6 +2279,87 @@ mod tests {
         let p = layout_scroll(vp, Padding::all(Px(0)), (100, 100), 0, &kids).unwrap();
         assert_eq!(p.len, 2, "第二项下标仍是 1");
         assert_eq!(p.rects[1].origin.y.0, 0, "零高项不占空间");
+    }
+
+
+    // ---- **ADR-591：浮层容器** ----
+
+    fn vp100() -> Rect {
+        Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(100) }
+    }
+
+    /// **Start 锚点：浮层贴左上角**。
+    #[test]
+    fn overlay_start_anchors_top_left() {
+        let p = layout_overlay(vp100(), Padding::all(Px(0)), Cross::Start, (40, 30), 1).unwrap();
+        assert_eq!(p.rects[0].origin.x.0, 0);
+        assert_eq!(p.rects[0].origin.y.0, 0);
+        assert_eq!(p.rects[0].w.0, 40, "浮层尺寸不被拉伸");
+        assert_eq!(p.rects[0].h.0, 30);
+    }
+
+    /// **Center 锚点：浮层居中**。
+    #[test]
+    fn overlay_center_centers() {
+        let p = layout_overlay(vp100(), Padding::all(Px(0)), Cross::Center, (40, 30), 1).unwrap();
+        assert_eq!(p.rects[0].origin.x.0, 30, "(100-40)/2");
+        assert_eq!(p.rects[0].origin.y.0, 35, "(100-30)/2");
+    }
+
+    /// **End 锚点：浮层贴右下角**。
+    #[test]
+    fn overlay_end_anchors_bottom_right() {
+        let p = layout_overlay(vp100(), Padding::all(Px(0)), Cross::End, (40, 30), 1).unwrap();
+        assert_eq!(p.rects[0].origin.x.0, 60, "100-40");
+        assert_eq!(p.rects[0].origin.y.0, 70, "100-30");
+    }
+
+    /// **浮层尺寸超过容器 ⇒ 被夹到容器内**（不溢出）。
+    #[test]
+    fn overlay_size_is_clamped_to_container() {
+        let p = layout_overlay(vp100(), Padding::all(Px(0)), Cross::Start, (200, 300), 1).unwrap();
+        assert_eq!(p.rects[0].w.0, 100, "不能超出容器宽");
+        assert_eq!(p.rects[0].h.0, 100, "不能超出容器高");
+    }
+
+    /// **内边距只减一次**（§7.4 最后一条约束）。
+    #[test]
+    fn overlay_padding_applied_once() {
+        let p = layout_overlay(vp100(), Padding::all(Px(10)), Cross::Start, (40, 30), 1).unwrap();
+        assert_eq!(p.rects[0].origin.x.0, 10, "应偏移内边距");
+        assert_eq!(p.rects[0].origin.y.0, 10);
+        // 内容区 80x80，浮层 40x30 装得下
+        assert_eq!(p.rects[0].w.0, 40);
+        assert_eq!(p.rects[0].h.0, 30);
+    }
+
+    /// **多个孩子共享同一矩形 —— 层级靠数组顺序表达**。
+    #[test]
+    fn overlay_children_share_same_rect() {
+        let p = layout_overlay(vp100(), Padding::all(Px(0)), Cross::Center, (40, 30), 3).unwrap();
+        assert_eq!(p.len, 3);
+        assert_eq!(p.rects[0], p.rects[1], "三个孩子矩形必须相同");
+        assert_eq!(p.rects[1], p.rects[2]);
+    }
+
+    /// **与 `layout_stack` 的区别：浮层不被拉满**。
+    #[test]
+    fn overlay_differs_from_stack() {
+        let kids = [gch(), gch()];
+        let stack = layout_stack(vp100(), Padding::all(Px(0)), &kids).unwrap();
+        let ov = layout_overlay(vp100(), Padding::all(Px(0)), Cross::Center, (40, 30), 2).unwrap();
+        assert_eq!(stack.rects[0].w.0, 100, "stack 拉满");
+        assert_eq!(ov.rects[0].w.0, 40, "overlay 不拉满");
+        assert_ne!(stack.rects[0], ov.rects[0], "两者必须不同");
+    }
+
+    /// **孩子数超上限 ⇒ 报错**。
+    #[test]
+    fn overlay_too_many_children_is_error() {
+        assert_eq!(
+            layout_overlay(vp100(), Padding::all(Px(0)), Cross::Start, (10, 10), MAX_CHILDREN + 1),
+            Err(LayoutError::TooManyChildren)
+        );
     }
 
 }
