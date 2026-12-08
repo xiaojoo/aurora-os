@@ -235,6 +235,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             }
             y += 1;
         }
+
         // 锚点 2：左半 8 列纯绿（覆盖红色的左上角）
         let mut y2 = 0usize;
         while y2 < 8 {
@@ -246,6 +247,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             y2 += 1;
         }
         // **回读两个锚点**（写完再读，验「写进去了」）
+
         let a = unsafe { base.add(2 * 64 + 2).read_volatile() };
         let b = unsafe { base.add(2 * 64 + 12).read_volatile() };
         SLOTS.px_a.store(a as u64, Ordering::Relaxed);

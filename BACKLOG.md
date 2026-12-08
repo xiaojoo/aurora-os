@@ -37563,3 +37563,89 @@ check: 42/42
 2. **QMP 像素对账未做**。
 3. **`t_mm_huge_2m` 既有失败**。
 4. 真机 0/51。
+
+## 745. 用内核原子计数器做等待信号（ADR-484，2026-12-08）
+
+### 745a **突破：程序完整跑完了**
+
+```
+[info] auicalc: served0=86 served=94
+[info] auicalc: info_ret=32 screen=1280x800 surface=1310720 early=-4 acq=0 present=16384
+              va=0x100106000 pxA=0xff00ff00 pxB=0xff202020 prog=30 done=0x1
+[info] auicalc: V1=true V2=true V3=true V4=true W1=true W2=true W3=false ⇒ false
+```
+
+| 判据 | 结果 | 读数 |
+|---|---|---|
+| **V1 跑到尾** | ✅ | `done=0x1` |
+| **V2 U1 表面创建** | ✅ | `surface=1310720` |
+| **V3 U2 未 ACQUIRE ⇒ E_DENIED** | ✅ | `early=-4` |
+| **V4 U3 ACQUIRE 后 PRESENT** | ✅ | `present=16384` |
+| **W1 映射** | ✅ | `va=0x100106000` |
+| **W2 锚点 A 纯绿** | ✅ | `pxA=0xff00ff00` |
+| W3 锚点 B 纯红 | ❌ | `pxB=0xff202020`（底色）|
+
+**这是 G8 第一次把「程序跑到尾 + PRESENT 返回 16384」同时拿到。**
+
+### 745b **修法：照 `elf.rs` 的正确形状**
+
+ADR-483 定位到：`read_at` 要取 VMM 锁，与用户任务的 syscall 互相等。
+
+**`elf.rs:479-482` 早就写清了正确形状**：
+> 「窗口内只做「让任务跑起来 + 看内核自己的计数器」，关掉之后才碰用户页。」
+
+本片的写法：
+```rust
+let served0 = crate::sched::user::served();
+crate::arch::x86_64::apic::with_interrupts(|| {
+    let t0 = crate::tsc::now();
+    while crate::sched::user::served().wrapping_sub(served0) < 8
+        && crate::tsc::now().wrapping_sub(t0) < 2_000_000_000
+    { crate::tsc::spin(20_000); }
+    crate::tsc::spin(2_000_000);
+    if !crate::sched::wait_for_boot_task(300_000_000) { /* fatal */ }
+});
+```
+
+| # | 做法 | 为什么 |
+|---|---|---|
+| 1 | **只读 `served()`**（内核 `.data` 原子量）| 不取任何锁 |
+| 2 | **`tsc::spin` 而不是裸空转** | 让出时间片 |
+| 3 | **`wait_for_boot_task` 收尾** | 把启动上下文还回 CPU |
+
+### 745c **W3 的真相（未修）**
+
+红色循环结束后**立即读 (12,2)**，仍然得到 `0xff202020`（底色）。
+**说明红色循环没有写到 (12,2)**。
+
+**最可能：表面的 `stride` 不是 256 字节/行。**
+本片尝试读 `surface::info` 取证，**但那个调用触发了 HANG**（它要表面表锁）。
+
+### 745d 读数
+
+| 档 | 结果 |
+|---|---|
+| `handles` | `t_auicalc_executes -> ok`（`V1=true V2=true`）；整档 FAIL 是**既有的 `t_l0_l1_mlp`** |
+| `handles,framebuffer` | `V1..V4=true`、`W1/W2=true`、`W3=false` |
+| `check` | 42/42 |
+
+### 745e **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **程序完整跑到尾** | ✅ **已达成**（`done=0x1`）|
+| **U1/U2/U3 全部已验** | ✅ **已达成** |
+| **表面映射 + 锚点 A 像素** | ✅ 已达成 |
+| **锚点 B 像素（W3）** | ❌ **未修** —— 疑 `stride` 不是 256 |
+| **QMP 像素对账** | ❌ **未做** |
+| **`t_l0_l1_mlp`** | ❌ 既有偶发失败（ADR-459）|
+| **`t_mm_huge_2m`** | ❌ 既有失败 |
+
+**「程序跑到尾」这一条已经成立 —— 这是 G8 最大的一块。**
+
+### 745f 未决
+
+1. **W3 锚点 B 未修** —— 疑 `stride` 假设错。
+2. **QMP 像素对账未做**。
+3. **`t_l0_l1_mlp` / `t_mm_huge_2m` 既有失败**。
+4. 真机 0/51。

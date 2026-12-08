@@ -110,26 +110,28 @@ fn t_auicalc_executes() -> bool {
     //
     // **第一版就错在这里**：我把等待循环写在了开中断之外，
     // 于是“等了 400 万次”而用户任务**一步都没跑**（所有槽都是 0）。
-    // **ADR-483：每轮都读 `read_at` —— 它的锁操作就是调度点。**
+    // **ADR-484：用内核原子计数器 `served()` 做等待信号。**
     //
-    // 实测三个版本：
-    //   ① 每轮 read_at（2000 万次）⇒ 任务跑到 prog=15（但 done 永远 0）；
-    //   ② 完全不读（只空转）⇒ 全部槽为 0，任务根本没跑；
-    //   ③ 分批（100 批 × 100/200 万空转）⇒ 仍然全部为 0。
+    // ADR-483 的实测：`read_at` 要取 VMM 锁，与用户任务的 syscall 互相等。
+    // `elf.rs:485` 的正确形状是：窗口内**只读内核 .data 里的原子量**。
+    // `user::served()` 正好是那样一个（`SYSCALLS_SERVED`）。
     //
-    // 结论：**`read_at` 的锁操作本身就是调度点**。去掉它，用户任务就没机会被换上。
-    // 下一片要找一个**不取 VMM 锁但仍能让出 CPU** 的等待方式。
+    // 本程序一共打 8 个号：info / create / present(early) / map / acquire / present / release / exit。
+    // 等到 `served()` 增长 ≥ 8 就说明它跑到尾了。
+    let served0 = crate::sched::user::served();
     crate::arch::x86_64::apic::with_interrupts(|| {
-        let mut waited = 0u32;
-        while waited < 200_000_000 {
-            let done = crate::user::read_at(loaded.data_va + 12 * 8).unwrap_or(0);
-            if done != 0 {
-                break;
-            }
-            core::hint::spin_loop();
-            waited += 1;
+        let t0 = crate::tsc::now();
+        while crate::sched::user::served().wrapping_sub(served0) < 8
+            && crate::tsc::now().wrapping_sub(t0) < 2_000_000_000
+        {
+            crate::tsc::spin(20_000);
+        }
+        crate::tsc::spin(2_000_000);
+        if !crate::sched::wait_for_boot_task(300_000_000) {
+            crate::log_fatal!("auicalc: 窗口收不了场");
         }
     });
+    crate::log_info!("auicalc: served0={} served={}", served0, crate::sched::user::served());
     let _ = t;
 
     // ---- 读七个槽
@@ -144,6 +146,7 @@ fn t_auicalc_executes() -> bool {
     let done = rd(12);
     let mapped_va = rd(9) as i64;
     let progress = rd(8);
+
     let px_a = rd(10) as u32;
     let px_b = rd(11) as u32;
 
