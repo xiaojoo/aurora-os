@@ -15,6 +15,8 @@ aui-compositor = { path = "../aui-compositor" }
 # **ADR-539**：输入路由（G5）。上一片把它的重复实现从 `aui-compositor` 删掉，本片给它接上真实调用方。
 aui-input = { path = "../aui-input" }
 aui-calc = { path = "../aui-calc" }
+# **ADR-557**：Dock 悬停预览接线（§3.8 / G9）。
+aui-shell = { path = "../aui-shell" }
 
 [lints]
 workspace = true

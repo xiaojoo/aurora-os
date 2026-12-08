@@ -51,6 +51,7 @@ dependencies = [
  "aui-core",
  "aui-input",
  "aui-render",
+ "aui-shell",
 ]
 
 [[package]]

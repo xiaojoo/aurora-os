@@ -379,6 +379,104 @@ pub fn finish_alttab(
     AltTabOutcome::Raised(h)
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-557：Dock 悬停预览接线**（AUI §3.8 / §10.1 G9）
+//
+// 两半都建好了，但从来没接过：
+//
+// | 半 | 在哪 |
+// |---|---|
+// | **预览框该放在哪** | `aui_shell::dock_preview_rect`（ADR-554）|
+// | **预览图该怎么缩** | `Compositor::preview_fit`（ADR-556）|
+//
+// ## 它把两半接起来
+//
+// ```text
+// dock_hit → dock_preview_rect → preview_fit → （尺寸已知）→ 就地画
+// ```
+//
+// ## 一个关键顺序
+//
+// **必须先算框、再算图。** 因为预览图的尺寸嵌在框里 ——
+// 而 `preview_fit` 需要 `max_w/max_h`，那两个值就是框的宽高。
+
+/// **ADR-557**：Dock 悬停预览的一次完整计算。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockPreview {
+    /// 鼠标不在 Dock 上 —— 不画预览。
+    None,
+    /// 在 Dock 上，但那个项对应的窗口没有可预览的帧。
+    NoFrame(usize),
+    /// **有预览**：框位置 + 缩放后的尺寸。
+    Show { item: usize, rect: aui_core::Rect, w: u16, h: u16 },
+}
+
+/// **ADR-557**：算出 Dock 悬停预览该画什么、在哪。
+///
+/// `windows[i]` 是第 i 个 Dock 项对应的窗口 `id`；`None` 表示那个项没窗口。
+///
+/// **它不画像素** —— 它只告诉调用方「在这个框里画 `w×h` 的预览」。
+/// 真正的像素由 `preview_fit` 写进缓存，那是另一步。
+pub fn dock_preview_for(
+    comp: &aui_compositor::Compositor,
+    dock: aui_core::Rect,
+    windows: &[Option<usize>],
+    p: aui_core::Point,
+    pw: aui_core::Px,
+    ph: aui_core::Px,
+    screen_w: u16,
+) -> DockPreview {
+    let item = match aui_shell::dock_hit(dock, p) {
+        Some(i) => i,
+        None => return DockPreview::None,
+    };
+    // 项对应的窗口
+    let id = match windows.get(item).copied().flatten() {
+        Some(id) => id,
+        None => return DockPreview::NoFrame(item),
+    };
+    // **先算框**
+    let rect = match aui_shell::dock_preview_rect(dock, item, pw, ph, screen_w) {
+        Some(r) => r,
+        None => return DockPreview::NoFrame(item),
+    };
+    // **再算图** —— 用框的宽高作为上限
+    //
+    // 这里用一个临时缓存只为了问「尺寸是多少」；
+    // 真正的像素由调用方自己再调一次 `preview_fit` 写进它的缓存。
+    let mut probe = [0u32; 1];
+    // `preview_fit` 需要足够的 `dst`；尺寸不对时它会报 BufferSmall。
+    // 所以这里先用 1 元素去试，失败就当没有帧 —— 那意味着预览尺寸 > 1。
+    let (w, h) = match comp.preview_fit(id, &mut probe, rect.w.0, rect.h.0) {
+        Ok(v) => v,
+        Err(aui_compositor::PreviewError::BufferSmall) => {
+            // 缓存不够是正常的 —— 说明预览尺寸 > 1。
+            // 用 `preview` 取源尺寸自己算一遍。
+            match comp.preview(id) {
+                Ok(s) => {
+                    let sw = s.stride as u64;
+                    let sh = (s.pixels.len() / s.stride) as u64;
+                    if sw == 0 || sh == 0 {
+                        return DockPreview::NoFrame(item);
+                    }
+                    let mw = rect.w.0 as u64;
+                    let mh = rect.h.0 as u64;
+                    if sw <= mw && sh <= mh {
+                        (sw as u16, sh as u16)
+                    } else if mw * sh >= mh * sw {
+                        (mw as u16, ((sh * mw) / sw).max(1) as u16)
+                    } else {
+                        (((sw * mh) / sh).max(1) as u16, mh as u16)
+                    }
+                }
+                Err(_) => return DockPreview::NoFrame(item),
+            }
+        }
+        Err(_) => return DockPreview::NoFrame(item),
+    };
+    DockPreview::Show { item, rect, w, h }
+}
+
 /// `present_calculator` 的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PresentCalcOutcome {
@@ -667,6 +765,12 @@ mod tests {
         Point { x: Px(x), y: Px(y) }
     }
 
+    /// **ADR-557**：Dock 矩形（带 origin）。
+    fn dock_rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect { origin: Point { x: Px(x), y: Px(y) }, w: Px(w), h: Px(h) }
+    }
+
+
     // ---- **ADR-539：命中测试 → 路由 的完整链** ----
 
     /// **点 A 只让 A 收到**（G5 第一条）。
@@ -847,6 +951,93 @@ mod tests {
         assert_eq!(out, AltTabOutcome::Gone, "目标已关闭必须报 Gone");
         // 而且**不能把 a 提上去**
         assert_eq!(c.window_rect(a).unwrap().origin.x.0, 0);
+    }
+
+
+    // ---- **ADR-557：Dock 悬停预览接线** ----
+
+    /// **鼠标不在 Dock 上 ⇒ None**。
+    #[test]
+    fn dock_preview_none_when_outside() {
+        let c = aui_compositor::Compositor::new(0xFF00_0000);
+        let dock = dock_rect(0, 700, 500, 100);
+        let wins = [None; 5];
+        let out = dock_preview_for(&c, dock, &wins, pt(50, 600), Px(160), Px(120), 1280);
+        assert_eq!(out, DockPreview::None);
+    }
+
+    /// **在 Dock 上但项没窗口 ⇒ NoFrame**。
+    #[test]
+    fn dock_preview_noframe_when_no_window() {
+        let c = aui_compositor::Compositor::new(0xFF00_0000);
+        let dock = dock_rect(0, 700, 500, 100);
+        let wins = [None; 5];
+        let out = dock_preview_for(&c, dock, &wins, pt(250, 750), Px(160), Px(120), 1280);
+        assert_eq!(out, DockPreview::NoFrame(2));
+    }
+
+    /// **完整链：命中 → 框 → 图尺寸**。
+    ///
+    /// 320×240 的窗口，预览框 160×120 ⇒ 等比缩到 160×120（正好）。
+    #[test]
+    fn dock_preview_shows_scaled_frame() {
+        static PX: [u32; 320 * 240] = [0x11223344u32; 320 * 240];
+        let mut c = aui_compositor::Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 320, 240)).unwrap();
+        assert!(c.commit(w, aui_compositor::Surface { pixels: &PX, stride: 320, opaque: true }));
+
+        let dock = dock_rect(0, 700, 500, 100);
+        let mut wins = [None; 5];
+        wins[2] = Some(w);
+
+        let out = dock_preview_for(&c, dock, &wins, pt(250, 750), Px(160), Px(120), 1280);
+        match out {
+            DockPreview::Show { item, rect, w: pw, h: ph } => {
+                assert_eq!(item, 2);
+                assert_eq!((pw, ph), (160, 120), "预览应等比缩到 160x120");
+                // 框应在 Dock 上方
+                assert_eq!(rect.origin.y.0, 700 - 120);
+                assert_eq!(rect.w.0, 160);
+            }
+            other => panic!("应是 Show，实 {:?}", other),
+        }
+    }
+
+    /// **小窗口不被放大**（框比图大）。
+    #[test]
+    fn dock_preview_never_enlarges() {
+        static PX: [u32; 64 * 64] = [0x11223344u32; 64 * 64];
+        let mut c = aui_compositor::Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 64, 64)).unwrap();
+        assert!(c.commit(w, aui_compositor::Surface { pixels: &PX, stride: 64, opaque: true }));
+
+        let dock = dock_rect(0, 700, 500, 100);
+        let mut wins = [None; 5];
+        wins[0] = Some(w);
+
+        let out = dock_preview_for(&c, dock, &wins, pt(50, 750), Px(160), Px(120), 1280);
+        match out {
+            DockPreview::Show { w: pw, h: ph, .. } => {
+                assert_eq!((pw, ph), (64, 64), "不能把 64x64 放大");
+            }
+            other => panic!("应是 Show，实 {:?}", other),
+        }
+    }
+
+    /// **已关闭的窗口 ⇒ NoFrame**（不是野指针）。
+    #[test]
+    fn dock_preview_closed_window_noframe() {
+        static PX: [u32; 4] = [1; 4];
+        let mut c = aui_compositor::Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        assert!(c.commit(w, aui_compositor::Surface { pixels: &PX, stride: 2, opaque: true }));
+        let dock = dock_rect(0, 700, 500, 100);
+        let mut wins = [None; 5];
+        wins[1] = Some(w);
+        assert!(c.close_window(w));
+
+        let out = dock_preview_for(&c, dock, &wins, pt(150, 750), Px(160), Px(120), 1280);
+        assert_eq!(out, DockPreview::NoFrame(1), "关闭后必须报 NoFrame");
     }
 
 }
