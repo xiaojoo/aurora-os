@@ -36856,3 +36856,104 @@ assert!(p == 0 || p == C.bg || p == C.fg || p == C.key_bg || p == C.accent);
 2. **无键盘输入**。
 3. **无滚动/动画**。
 4. 真机 0/51。
+
+## 737. `SYS_DISPLAY_PRESENT` 的真实 `Presenter` 实现（ADR-476，2026-12-08）
+
+### 737a 欠的是什么
+
+ADR-472 §7.7：`| **真正调 SYS_DISPLAY_PRESENT** | ❌ **未做** —— 需实现 Presenter |`
+
+ADR-472 定义了 `Presenter` trait，但**没有任何实现**。
+
+### 737b **一个必须先澄清的形状问题**
+
+| 位置 | 能发 syscall？ | 本片 |
+|---|---|---|
+| `aui-compositor` | ❌ `no_std` 纯数据 | 只定义 trait |
+| **`aui-host`（宿主）** | ❌ **没有内核** | **✅ 本片（只记录）** |
+| `user/*`（ring3） | ✅ `int 0x80` | ❌ 本片未做 |
+
+**用一个模拟层去证明「真的上屏了」是自欺**，
+所以 `RecordingPresenter` **只记录「调用了什么」**。
+
+### 737c 交付
+
+```rust
+pub struct RecordingPresenter { pub rects: Vec<DirtyRect>, pub calls: u32, pub fail_next: bool }
+impl aui_compositor::Presenter for RecordingPresenter { ... }
+
+pub fn present_calculator<P: Presenter>(calc, w, h, colors, presenter) -> PresentCalcOutcome
+```
+
+**`present_calculator` 把三层串起来**：
+```
+aui_calc::render（像素）→ aui_compositor::Compositor（脏区）→ Presenter（上屏）
+```
+
+### 737d 7 条新增测试
+
+| 判据 | 测试 | 验什么 |
+|---|---|---|
+| **P1** | **`p1_presenter_is_called`** | **`Presenter` 恰好调一次且成功** |
+| **P2** | `p2_render_succeeds` | 渲染有扫描线与字形 |
+| **P3** | **`p3_presented_rect_matches_window`** | **交出的矩形与窗口一致** |
+| **P4** | **`p4_failure_is_reported`** / **`p4b_retry_after_failure`** | **失败报 `ok=false`；重试成功** |
+
+### 737e 负样本（P1 精确变红）
+
+**M1：`present_calculator` 不调 `comp.present()`**
+```
+test p1_presenter_is_called ... FAILED
+test p3_presented_rect_matches_window ... FAILED
+test p4_failure_is_reported ... FAILED
+test p4b_retry_after_failure ... FAILED
+test different_values_differ_end_to_end ... FAILED
+assertion `left == right` failed: **P1：必须恰好调一次**
+test result: FAILED. 9 passed; 5 failed
+```
+
+### 737f **一次连续插错位（必须记）**
+
+本片在往 `aui-host/src/lib.rs` 插代码时**连续三次插错位置**：
+
+| 次 | 错什么 | 报什么 |
+|---|---|---|
+| 1 | 实现块插到 `mod tests` **之后** | `expected identifier, found keyword const` |
+| 2 | 移动时截断了结构体的 `}` | `expected identifier, found keyword mod` |
+| 3 | 补 `}` 时又多了一个 | `unexpected closing delimiter` |
+
+**根因**：我用「按行号切片」的方式改大文件，而行号在每次修改后都变了。
+
+**最后靠「找结构标志」（`#[cfg(test)]`、最后一个非空行）而不是行号才修对。**
+
+**这是一条工具纪律**：改大文件要用**结构锚点**，不用行号。
+
+### 737g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 945 | **952**（+7）|
+| `aui-host` 测试 | 7 | **14** |
+| **三层串联** | ❌ 无 | **✅ `present_calculator`** |
+
+### 737h **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **`Presenter` 实现存在** | ✅ **已达成**（`RecordingPresenter`）|
+| **三层串联** | ✅ **已达成** |
+| **失败不丢帧** | ✅ 已达成 |
+| **真发 `SYS_DISPLAY_PRESENT`** | ❌ **未做** —— 宿主没有 `int 0x80` |
+| **ring3 程序** | ❌ **未建** |
+| **QMP 像素对账** | ❌ **未做** |
+| **无键盘输入** | ❌ 未接 |
+
+**「三层串起来了」≠「真的上屏了」** —— G8 仍未达成。
+
+### 737i 未决
+
+1. **不在 QEMU 里跑** —— 需 ring3 程序 + 新增判定行。
+2. **无 QMP 像素对账**。
+3. **无键盘输入**。
+4. 真机 0/51。

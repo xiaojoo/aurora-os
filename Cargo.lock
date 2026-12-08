@@ -46,6 +46,8 @@ version = "0.1.0"
 name = "aui-host"
 version = "0.1.0"
 dependencies = [
+ "aui-calc",
+ "aui-compositor",
  "aui-core",
  "aui-render",
 ]

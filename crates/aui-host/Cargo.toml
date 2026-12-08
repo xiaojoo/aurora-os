@@ -10,6 +10,9 @@ publish = false
 [dependencies]
 aui-core = { path = "../aui-core" }
 aui-render = { path = "../aui-render" }
+# **ADR-476**：`Presenter` 的宿主模拟实现（可测）。
+aui-compositor = { path = "../aui-compositor" }
+aui-calc = { path = "../aui-calc" }
 
 [lints]
 workspace = true

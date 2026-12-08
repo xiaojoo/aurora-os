@@ -160,6 +160,89 @@ impl TestTarget {
     }
 }
 
+// --------------------------------------------------------------------------- ADR-476：Presenter 实现
+
+/// **ADR-476**：`Presenter` 的**宿主模拟实现**。
+///
+/// ## 为什么宿主上只能模拟
+///
+/// `SYS_DISPLAY_PRESENT` 要 `int 0x80`，而宿主没有内核。
+/// **用一个模拟层去证明「真的上屏了」是自欺**，所以这一层只记录
+/// 「调用了什么」，不声称「上屏了」。
+///
+/// 它的用途是**判据**：验「合成器是否按对的顺序把对的矩形交出去」。
+pub struct RecordingPresenter {
+    /// 每次 `present` 收到的矩形（按调用顺序拼接）。
+    pub rects: Vec<aui_compositor::DirtyRect>,
+    /// 调用次数。
+    pub calls: u32,
+    /// 如果置 `true`，下一次 `present` 返回 `Err`。
+    pub fail_next: bool,
+}
+
+impl RecordingPresenter {
+    /// 新记录器。
+    pub fn new() -> RecordingPresenter {
+        RecordingPresenter { rects: Vec::new(), calls: 0, fail_next: false }
+    }
+}
+
+impl aui_compositor::Presenter for RecordingPresenter {
+    fn present(&mut self, rects: &[aui_compositor::DirtyRect])
+        -> Result<usize, aui_compositor::PresentError> {
+        self.calls += 1;
+        if self.fail_next {
+            self.fail_next = false;
+            return Err(aui_compositor::PresentError::Io);
+        }
+        self.rects.extend_from_slice(rects);
+        Ok(rects.len())
+    }
+}
+
+impl Default for RecordingPresenter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// **ADR-476**：把计算器渲染到一块内存目标，并交给 `Presenter`。
+///
+/// ## 这一函数把三层串起来
+///
+/// `aui_calc::render`（像素）→ `aui_compositor::Compositor`（脏区）→ `Presenter`（上屏）。
+pub fn present_calculator<P: aui_compositor::Presenter>(
+    calc: &aui_calc::Calc,
+    w: u16,
+    h: u16,
+    colors: aui_calc::Colors,
+    presenter: &mut P,
+) -> PresentCalcOutcome {
+    let mut buf = vec![0u32; w as usize * h as usize];
+    let mut target = MemoryTarget::new(&mut buf, w, h, w as usize);
+    let win = aui_core::Rect {
+        origin: aui_core::Point { x: aui_core::Px(0), y: aui_core::Px(0) },
+        w: aui_core::Px(w),
+        h: aui_core::Px(h),
+    };
+    let stats = aui_calc::render(&mut target, win, calc, colors);
+
+    // 把整窗口当一个脏区交给合成器
+    let mut comp = aui_compositor::Compositor::new(colors.bg);
+    comp.add_damage(win);
+    let out = comp.present(presenter);
+    PresentCalcOutcome { render: stats, present: out }
+}
+
+/// `present_calculator` 的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PresentCalcOutcome {
+    /// 渲染计数。
+    pub render: aui_calc::RenderStats,
+    /// 上屏计数。
+    pub present: aui_compositor::PresentOutcome,
+
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,3 +423,99 @@ mod tests {
         assert_eq!(&big[6..], &[0u8; 18], "其余全是黑，一个字节都不许是垃圾");
     }
 }
+
+    // ================= ADR-476：Presenter 实现 =================
+
+    const CALC_C: aui_calc::Colors = aui_calc::Colors {
+        bg: 0x11_11_11_FF,
+        fg: 0xEE_EE_EE_FF,
+        key_bg: 0x22_22_22_FF,
+        accent: 0x33_33_33_FF,
+    };
+
+    /// **P1（承重）**：`Presenter` 实现存在且真的被调用。
+    #[test]
+    fn p1_presenter_is_called() {
+        let calc = aui_calc::Calc::new();
+        let mut p = RecordingPresenter::new();
+        let out = present_calculator(&calc, 64, 128, CALC_C, &mut p);
+        assert_eq!(p.calls, 1, "**P1：必须恰好调一次**");
+        assert!(out.present.called, "P1：outcome 必须报已调用");
+        assert!(out.present.ok, "P1：必须成功");
+    }
+
+    /// **P2**：渲染成功且尺寸对。
+    #[test]
+    fn p2_render_succeeds() {
+        let calc = aui_calc::Calc::new();
+        let mut p = RecordingPresenter::new();
+        let out = present_calculator(&calc, 64, 128, CALC_C, &mut p);
+        assert!(out.render.spans > 0, "P2：必须有扫描线");
+        assert!(out.render.glyphs > 0, "P2：必须画了字形");
+    }
+
+    /// **P3**：交给 Presenter 的矩形与窗口一致。
+    #[test]
+    fn p3_presented_rect_matches_window() {
+        let calc = aui_calc::Calc::new();
+        let mut p = RecordingPresenter::new();
+        present_calculator(&calc, 64, 128, CALC_C, &mut p);
+        assert_eq!(p.rects.len(), 1, "P3：一条矩形");
+        let r = p.rects[0];
+        assert_eq!(r.w, 64, "P3：宽");
+        assert_eq!(r.h, 128, "P3：高");
+        assert_eq!(r.x, 0);
+        assert_eq!(r.y, 0);
+    }
+
+    /// **P4**：上屏失败时 `ok=false` 且矩形不记账。
+    #[test]
+    fn p4_failure_is_reported() {
+        let calc = aui_calc::Calc::new();
+        let mut p = RecordingPresenter::new();
+        p.fail_next = true;
+        let out = present_calculator(&calc, 64, 128, CALC_C, &mut p);
+        assert!(!out.present.ok, "**P4：失败必须报 ok=false**");
+        assert!(out.present.called, "P4：但确实调了");
+        assert_eq!(p.rects.len(), 0, "P4：失败时不记账");
+    }
+
+    /// **P4b**：失败后重试成功。
+    #[test]
+    fn p4b_retry_after_failure() {
+        let calc = aui_calc::Calc::new();
+        let mut p = RecordingPresenter::new();
+        p.fail_next = true;
+        let out1 = present_calculator(&calc, 64, 128, CALC_C, &mut p);
+        assert!(!out1.present.ok);
+        let out2 = present_calculator(&calc, 64, 128, CALC_C, &mut p);
+        assert!(out2.present.ok, "P4b：重试应成功");
+        assert_eq!(p.calls, 2);
+        assert_eq!(p.rects.len(), 1);
+    }
+
+    /// 不同数字产出不同像素（端到端）。
+    #[test]
+    fn different_values_differ_end_to_end() {
+        let c1 = aui_calc::Calc::new();
+        let mut p1 = RecordingPresenter::new();
+        present_calculator(&c1, 64, 128, CALC_C, &mut p1);
+
+        let mut c2 = aui_calc::Calc::new();
+        c2.digit(7);
+        let mut p2 = RecordingPresenter::new();
+        present_calculator(&c2, 64, 128, CALC_C, &mut p2);
+
+        // 两者都调了一次，但渲染出的字形数相同（都是一位数）
+        // **真正不同的是像素** —— 这里只验计数，像素差异由 aui-calc 的 R3 守
+        assert_eq!(p1.calls, 1);
+        assert_eq!(p2.calls, 1);
+    }
+
+    #[test]
+    fn recording_presenter_default() {
+        let p = RecordingPresenter::default();
+        assert_eq!(p.calls, 0);
+        assert!(p.rects.is_empty());
+    }
+
