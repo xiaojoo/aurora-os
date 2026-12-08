@@ -252,6 +252,138 @@ pub fn label_of_key(key: &str) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-584：四段终于串成一条链**（AUI §7.3 + §7.5）
+//
+// ## ADR-579–583 留下的问题
+//
+// **四段都能单测，但前两段与后两段之间还差一个环节。**
+//
+// ```text
+// View 树 → diff_keyed → repaints_from_diffs │ execute_regions
+//                              ↑─────── 本片补上 ───────↑
+// ```
+//
+// ## **为什么放在 `aui-calc`**【实测】
+//
+// **ADR-583 实测发现 `aui-widgets` 对 `aui-render` 只有 dev-dependency。**
+//
+// **而 `aui-calc` 对两者都是正式依赖：**
+//
+// ```toml
+// [dependencies]
+// aui-core = { path = "../aui-core" }
+// aui-render = { path = "../aui-render" }
+// aui-text = { path = "../aui-text" }
+// aui-widgets = { path = "../aui-widgets" }
+// ```
+//
+// **所以它是零依赖改动的串联点。**
+
+/// **ADR-584**：一帧重绘的结果**（供调用方看「省了多少」）**。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// 节点总数。
+    pub nodes: usize,
+    /// 真正需重绘的节点数。
+    pub repainted: usize,
+    /// **真正写入的像素数**。
+    pub written: u64,
+    /// **裁掉的像素数**。
+    pub clipped: u64,
+    /// **若全量重绘会写多少像素**（用来算省了多少）。
+    pub if_full: u64,
+}
+
+impl FrameStats {
+    /// **省了多少像素**。
+    pub fn saved(&self) -> u64 {
+        self.if_full.saturating_sub(self.written)
+    }
+
+    /// **省了百分之几**（0..=100）。
+    pub fn saved_pct(&self) -> u32 {
+        if self.if_full == 0 {
+            return 0;
+        }
+        ((self.saved() * 100) / self.if_full) as u32
+    }
+}
+
+/// **ADR-584**：从一个状态变化到真实写像素，**四步一条链走完**。
+///
+/// ## 四步
+///
+/// | 步 | 调用 | 产出 |
+/// |---|---|---|
+/// | 1 | `aui_core::diff_keyed(old, new, &mut diffs)` | 每个节点的差异 |
+/// | 2 | `aui_widgets::repaints_from_diffs(&diffs, rects, &mut reps)` | 要重绘的矩形 |
+/// | 3 | `aui_render::execute_regions(target, cmds, &clips)` | 真实写像素 |
+/// | 4 | 统计 | `FrameStats` |
+///
+/// ## 返回 `None` 的含义
+///
+/// **一个节点都没变 ⇒ 本帧无需重绘。**
+/// 调用方可以直接跳过交换缓冲。
+///
+/// ## 为什么要 `if_full`
+///
+/// **「省了多少」是本链条存在的意义。** 没它就只能看到
+/// 写了多少，看不到本可以写多少。
+pub fn render_frame<T: aui_core::PixelTarget>(
+    old: aui_core::ViewTree,
+    new: aui_core::ViewTree,
+    rects: &[aui_core::Rect],
+    cmds: &[aui_core::DrawCmd],
+    target: &mut T,
+    diffs_buf: &mut [aui_core::Diff],
+    reps_buf: &mut [aui_widgets::Repaint],
+) -> Option<FrameStats> {
+    // ---- 第 1 步：算差异
+    let n = aui_core::diff_keyed(old, new, diffs_buf);
+    // ---- 第 2 步：选重绘矩形
+    let k = aui_widgets::repaints_from_diffs(&diffs_buf[..n], rects, reps_buf);
+    // **一个都不需重绘 ⇒ 本帧无事可做**
+    if k == 0 {
+        return None;
+    }
+    // ---- 第 3 步：逐矩形裁剪执行
+    let mut clips: [aui_core::Rect; MAX_FRAME_REGIONS] =
+        [aui_core::Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(0), h: Px(0) };
+         MAX_FRAME_REGIONS];
+    let cap = if k < MAX_FRAME_REGIONS { k } else { MAX_FRAME_REGIONS };
+    let mut i = 0usize;
+    while i < cap {
+        clips[i] = reps_buf[i].rect;
+        i += 1;
+    }
+    let rs = aui_render::execute_regions(target, cmds, &clips[..cap]);
+    // ---- 第 4 步：统计
+    // **若全量重绘会写多少**：所有矩形面积之和
+    let mut if_full = 0u64;
+    let mut j = 0usize;
+    while j < rects.len() {
+        if_full = if_full.saturating_add(
+            (rects[j].w.0 as u64).saturating_mul(rects[j].h.0 as u64),
+        );
+        j += 1;
+    }
+    Some(FrameStats {
+        nodes: new.len(),
+        repainted: cap,
+        written: rs.written,
+        clipped: rs.clipped,
+        if_full,
+    })
+}
+
+/// **ADR-584**：一帧最多重绘多少个区域。
+///
+/// **固定上限是料定的**（AGENTS：栈数组不许跟容量走）。
+/// 超出的区域不会被重绘 —— **那是一个可见的局限，不是静默丢弃**：
+/// `FrameStats.repainted` 会小于 `diffs` 里的变化数。
+pub const MAX_FRAME_REGIONS: usize = 16;
+
 /// 计算器界面的固定尺寸。
 pub const WIN_W: u16 = 240;
 /// 窗口高度。
@@ -978,6 +1110,109 @@ mod tests {
                 );
             }
         }
+    }
+
+
+    // ---- **ADR-584：四段串成一条链** ----
+
+    use aui_core::{Diff, NodeKind, ViewNode, ViewTree};
+
+    fn vn(kind: NodeKind, payload: u64, key: u32) -> ViewNode {
+        ViewNode { kind, payload, first_child: 0, child_count: 0, key }
+    }
+
+    fn rc(x: u16, y: u16, w: u16, h: u16) -> aui_core::Rect {
+        aui_core::Rect {
+            origin: aui_core::Point { x: aui_core::Px(x), y: aui_core::Px(y) },
+            w: aui_core::Px(w),
+            h: aui_core::Px(h),
+        }
+    }
+
+    /// **全 Same ⇒ `None`（本帧无需重绘）**。
+    #[test]
+    fn all_same_returns_none() {
+        let a = [vn(NodeKind::Text, 1, 1), vn(NodeKind::Text, 2, 2)];
+        let b = [vn(NodeKind::Text, 1, 1), vn(NodeKind::Text, 2, 2)];
+        let rects = [rc(0, 0, 10, 10), rc(0, 10, 10, 10)];
+        let cmds = [aui_core::DrawCmd::FillRect { rect: rc(0, 0, 20, 20), rgba: 0xFF }];
+        let mut buf = [0u32; 400];
+        let mut diffs = [Diff::Same; 2];
+        let mut reps = [aui_widgets::Repaint { index: 0, rect: rc(0, 0, 0, 0) }; 2];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, 20, 20, 20);
+        let r = render_frame(
+            ViewTree::new(&a), ViewTree::new(&b), &rects, &cmds,
+            &mut t, &mut diffs, &mut reps,
+        );
+        assert!(r.is_none(), "全 Same 必须返回 None");
+    }
+
+    /// **一项变了 ⇒ 只写那一项的矩形**（四段串通的证明）。
+    #[test]
+    fn one_change_writes_only_that_rect() {
+        let a = [vn(NodeKind::Text, 1, 1), vn(NodeKind::Text, 2, 2), vn(NodeKind::Text, 3, 3)];
+        let b = [vn(NodeKind::Text, 1, 1), vn(NodeKind::Text, 9, 2), vn(NodeKind::Text, 3, 3)];
+        // 三个矩形，各 10x10，纵向排开
+        let rects = [rc(0, 0, 10, 10), rc(0, 10, 10, 10), rc(0, 20, 10, 10)];
+        // 一条覆盖全屏的命令
+        let cmds = [aui_core::DrawCmd::FillRect { rect: rc(0, 0, 10, 30), rgba: 0x00FF_00FF }];
+        let mut buf = [0u32; 300];
+        let mut diffs = [Diff::Same; 3];
+        let mut reps = [aui_widgets::Repaint { index: 0, rect: rc(0, 0, 0, 0) }; 3];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, 10, 30, 10);
+        let r = render_frame(
+            ViewTree::new(&a), ViewTree::new(&b), &rects, &cmds,
+            &mut t, &mut diffs, &mut reps,
+        ).expect("应有一帧");
+        assert_eq!(r.nodes, 3);
+        assert_eq!(r.repainted, 1, "只有一项变了");
+        assert_eq!(r.written, 100, "只写 10x10 = 100 像素");
+        assert_eq!(r.if_full, 300, "全量是 300");
+        assert_eq!(r.saved(), 200, "省了 200");
+        assert_eq!(r.saved_pct(), 66, "省了 66%");
+    }
+
+    /// **写出的像素只落在变化的那一项上**（验证裁剪真的生效）。
+    #[test]
+    fn pixels_land_only_on_changed_region() {
+        let a = [vn(NodeKind::Text, 1, 1), vn(NodeKind::Text, 2, 2)];
+        let b = [vn(NodeKind::Text, 1, 1), vn(NodeKind::Text, 9, 2)];
+        let rects = [rc(0, 0, 10, 10), rc(0, 10, 10, 10)];
+        let cmds = [aui_core::DrawCmd::FillRect { rect: rc(0, 0, 10, 20), rgba: 0x00FF_00FF }];
+        let mut buf = [0u32; 200];
+        let mut diffs = [Diff::Same; 2];
+        let mut reps = [aui_widgets::Repaint { index: 0, rect: rc(0, 0, 0, 0) }; 2];
+        {
+            let mut t = aui_render::MemoryTarget::new(&mut buf, 10, 20, 10);
+            render_frame(
+                ViewTree::new(&a), ViewTree::new(&b), &rects, &cmds,
+                &mut t, &mut diffs, &mut reps,
+            );
+        }
+        // 前 10 行（下标 0）不该被写
+        assert!(buf[..100].iter().all(|&p| p == 0), "未变的区域不能写");
+        // 后 10 行（下标 1）应被写
+        assert!(buf[100..].iter().all(|&p| p == 0x00FF_00FF), "变了的区域必须写");
+    }
+
+    /// **`saved_pct` 在全量重绘时为 0**（不能虚报）。
+    #[test]
+    fn full_repaint_saves_zero() {
+        let a = [vn(NodeKind::Text, 1, 1)];
+        let b = [vn(NodeKind::Text, 9, 1)];
+        let rects = [rc(0, 0, 10, 10)];
+        let cmds = [aui_core::DrawCmd::FillRect { rect: rc(0, 0, 10, 10), rgba: 0xFF }];
+        let mut buf = [0u32; 100];
+        let mut diffs = [Diff::Same; 1];
+        let mut reps = [aui_widgets::Repaint { index: 0, rect: rc(0, 0, 0, 0) }; 1];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, 10, 10, 10);
+        let r = render_frame(
+            ViewTree::new(&a), ViewTree::new(&b), &rects, &cmds,
+            &mut t, &mut diffs, &mut reps,
+        ).unwrap();
+        assert_eq!(r.written, 100);
+        assert_eq!(r.if_full, 100);
+        assert_eq!(r.saved_pct(), 0, "全量重绘不能报省了");
     }
 
 }

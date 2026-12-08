@@ -2,7 +2,7 @@
 
 本文件只登记当前快照数字；历史读数留在 `BACKLOG.md`，不参与机器门禁。
 
-- 宿主测试：<!-- aurora:metric host_tests -->1121<!-- /aurora:metric -->
+- 宿主测试：<!-- aurora:metric host_tests -->1125<!-- /aurora:metric -->
 - fuzz 目标：<!-- aurora:metric fuzz_targets -->6<!-- /aurora:metric -->
 - 静态门禁：<!-- aurora:metric checks -->46<!-- /aurora:metric -->
 
