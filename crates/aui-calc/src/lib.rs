@@ -228,6 +228,149 @@ pub fn draw(at: Rect, c: &Calc, bg: u32, fg: u32, key_bg: u32) -> Rendered {
     out
 }
 
+// --------------------------------------------------------------------------- 真正渲染到像素（ADR-475）
+
+/// 一组颜色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Colors {
+    /// 窗口底。
+    pub bg: u32,
+    /// 数字与文字。
+    pub fg: u32,
+    /// 按键格底。
+    pub key_bg: u32,
+    /// 强调色（显示行底）。
+    pub accent: u32,
+}
+
+/// 一次 `render` 的计数结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RenderStats {
+    /// 真正写进去的扫描线条数。
+    pub spans: u32,
+    /// 画了几个字形。
+    pub glyphs: u32,
+    /// 数字字符串的字节数。
+    pub digits: usize,
+}
+
+/// **`no_std` 下的 `itoa`**。
+///
+/// ## 为什么要手写
+///
+/// `no_std` 没有 `format!`，也没有 `ToString`。而显示行必须把 `i64` 变成字符串。
+///
+/// ## 两个坑
+///
+/// 1. **负数** —— 要先写 `-`。
+/// 2. **`i64::MIN`** —— 它的绝对值溢出（`-i64::MIN` 会 panic）。
+///    所以**用 `unsigned_abs()`** 取绝对值。
+pub fn itoa(buf: &mut [u8], v: i64) -> usize {
+    let neg = v < 0;
+    // **用 unsigned_abs 而不是 -v**：`-i64::MIN` 溢出
+    let mut u = v.unsigned_abs();
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if u == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while u > 0 && n < tmp.len() {
+            tmp[n] = b'0' + (u % 10) as u8;
+            u /= 10;
+            n += 1;
+        }
+    }
+    let total = n + if neg { 1 } else { 0 };
+    if buf.len() < total {
+        return 0;
+    }
+    let mut w = 0usize;
+    if neg {
+        buf[0] = b'-';
+        w = 1;
+    }
+    // 反着写回去
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        buf[w] = tmp[k];
+        w += 1;
+    }
+    w
+}
+
+/// **ADR-475：把计算器真正渲染到 `PixelTarget`。**
+///
+/// ## 为什么不走 `draw` 的命令列表
+///
+/// 一个 16x16 字形最差有 256 个像素命令，而 `MAX_CMDS = 16`。
+/// **字形本质上不能当命令列表传**，所以这一路直接写像素。
+pub fn render<T: aui_core::PixelTarget>(
+    target: &mut T,
+    at: Rect,
+    c: &Calc,
+    colors: Colors,
+) -> RenderStats {
+    let mut st = RenderStats::default();
+    // ① 背景
+    fill_rect(target, at, colors.bg, &mut st.spans);
+    let inner = card(at, aui_core::Padding::all(Px(8)));
+    // ② 显示行（顶部 48px）——**数字真的变成像素**
+    let disp = Rect { origin: inner.origin, w: inner.w, h: Px(48) };
+    fill_rect(target, disp, colors.accent, &mut st.spans);
+    let mut buf = [0u8; 24];
+    let n = itoa(&mut buf, c.display());
+    st.digits = n;
+    if n > 0 {
+        if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+            let style = aui_render::TextStyle {
+                fg: colors.fg,
+                bg: None,
+                metrics: aui_text::Metrics::DEFAULT,
+            };
+            // 字形垂直居中在 48px 的显示行里
+            let ty = disp.origin.y.add(Px((48u16.saturating_sub(19)) / 2));
+            let tx = disp.origin.x.add(Px(8));
+            let d = aui_render::draw_text(target, s, aui_core::Point { x: tx, y: ty }, style);
+            st.glyphs = d.glyphs;
+            st.spans += d.spans;
+        }
+    }
+    // ③ 按键格
+    let kw = Px(64);
+    let kh = Px(64);
+    let mut row = 0u16;
+    while row < 3 {
+        let mut col = 0u16;
+        while col < KEY_COLS {
+            let x = inner.origin.x.add(Px(kw.0 * col));
+            let y = inner.origin.y.add(Px(48 + kh.0 * row));
+            if x.add(kw).0 <= inner.origin.x.add(inner.w).0
+                && y.add(kh).0 <= inner.origin.y.add(inner.h).0
+            {
+                let cell = Rect { origin: aui_core::Point { x, y }, w: kw, h: kh };
+                fill_rect(target, cell, colors.key_bg, &mut st.spans);
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    st
+}
+
+/// 用 `fill_span` 填一个矩形（逐行）。
+fn fill_rect<T: aui_core::PixelTarget>(t: &mut T, r: Rect, rgba: u32, spans: &mut u32) {
+    let x0 = r.origin.x.0;
+    let x1 = r.origin.x.add(r.w).0;
+    let y1 = r.origin.y.add(r.h).0;
+    let mut y = r.origin.y.0;
+    while y < y1 {
+        t.fill_span(y, x0, x1, rgba);
+        *spans += 1;
+        y += 1;
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,4 +570,183 @@ mod tests {
     fn default_equals_new() {
         assert_eq!(Calc::default(), Calc::new());
     }
+
+    // ================= ADR-475：渲染到像素 =================
+
+    fn mk() -> [u32; 64 * 128] {
+        [0u32; 64 * 128]
+    }
+
+    fn win() -> Rect {
+        Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(64), h: Px(128) }
+    }
+
+    const C: Colors = Colors { bg: 0x11, fg: 0xEE, key_bg: 0x22, accent: 0x33 };
+
+    // ---- R1（承重）：itoa
+
+    #[test]
+    fn r1_itoa_zero() {
+        let mut b = [0u8; 24];
+        let n = itoa(&mut b, 0);
+        assert_eq!(&b[..n], b"0");
+    }
+
+    #[test]
+    fn r1_itoa_positive() {
+        let mut b = [0u8; 24];
+        let n = itoa(&mut b, 12345);
+        assert_eq!(&b[..n], b"12345");
+    }
+
+    #[test]
+    fn r1_itoa_negative() {
+        let mut b = [0u8; 24];
+        let n = itoa(&mut b, -42);
+        assert_eq!(&b[..n], b"-42", "**R1：负数必须带负号**");
+    }
+
+    #[test]
+    fn r1_itoa_i64_min() {
+        let mut b = [0u8; 24];
+        let n = itoa(&mut b, i64::MIN);
+        // **i64::MIN 的绝对值溢出**，用 unsigned_abs 才不 panic
+        assert_eq!(&b[..n], b"-9223372036854775808", "**R1：i64::MIN 必须正确**");
+    }
+
+    #[test]
+    fn r1_itoa_single_digits() {
+        let mut b = [0u8; 24];
+        let mut d = 0u8;
+        while d <= 9 {
+            let n = itoa(&mut b, d as i64);
+            assert_eq!(n, 1, "一位数应占 1 字节");
+            assert_eq!(b[0], b'0' + d);
+            d += 1;
+        }
+    }
+
+    #[test]
+    fn r1_itoa_short_buffer_returns_zero() {
+        let mut b = [0u8; 2];
+        assert_eq!(itoa(&mut b, 12345), 0, "R1：缓冲不够必须返 0");
+    }
+
+    // ---- R2（承重）：render 把数字真的写成像素
+
+    #[test]
+    fn r2_render_writes_pixels() {
+        let mut buf = mk();
+        let mut t = aui_render::MemoryTarget::new(&mut buf, 64, 128, 64);
+        let c = Calc::new();
+        let st = render(&mut t, win(), &c, C);
+        assert!(st.spans > 0, "**R2：必须写了扫描线**");
+        assert!(st.glyphs > 0, "**R2：必须画了字形**");
+        assert_eq!(st.digits, 1, "初始显示 0，一个字符");
+        let ink = buf.iter().filter(|&&p| p == 0xEE).count();
+        assert!(ink > 0, "**R2：目标上必须出现墨色**");
+    }
+
+    #[test]
+    fn r2b_render_draws_multi_digit() {
+        let mut buf = mk();
+        let mut t = aui_render::MemoryTarget::new(&mut buf, 64, 128, 64);
+        let mut c = Calc::new();
+        c.digit(1);
+        c.digit(2);
+        c.digit(3);
+        let st = render(&mut t, win(), &c, C);
+        assert_eq!(st.digits, 3, "123 是三个字符");
+        assert_eq!(st.glyphs, 3, "R2b：三个字形");
+    }
+
+    // ---- R3（承重）：不同数字产出不同像素
+
+    #[test]
+    fn r3_different_digits_produce_different_pixels() {
+        let mut b1 = mk();
+        let mut t1 = aui_render::MemoryTarget::new(&mut b1, 64, 128, 64);
+        render(&mut t1, win(), &Calc::new(), C);
+
+        let mut b2 = mk();
+        let mut t2 = aui_render::MemoryTarget::new(&mut b2, 64, 128, 64);
+        let mut c = Calc::new();
+        c.digit(8);
+        render(&mut t2, win(), &c, C);
+
+        assert_ne!(b1, b2, "**R3：0 与 8 必须产出不同像素**");
+    }
+
+    #[test]
+    fn r3b_same_value_same_pixels() {
+        let mut b1 = mk();
+        let mut t1 = aui_render::MemoryTarget::new(&mut b1, 64, 128, 64);
+        render(&mut t1, win(), &Calc::new(), C);
+        let mut b2 = mk();
+        let mut t2 = aui_render::MemoryTarget::new(&mut b2, 64, 128, 64);
+        render(&mut t2, win(), &Calc::new(), C);
+        assert_eq!(b1, b2, "R3b：确定性");
+    }
+
+    #[test]
+    fn r3c_negative_renders_differently() {
+        let mut b1 = mk();
+        let mut t1 = aui_render::MemoryTarget::new(&mut b1, 64, 128, 64);
+        let mut c1 = Calc::new();
+        c1.digit(5);
+        render(&mut t1, win(), &c1, C);
+
+        let mut b2 = mk();
+        let mut t2 = aui_render::MemoryTarget::new(&mut b2, 64, 128, 64);
+        let mut c2 = Calc::new();
+        c2.digit(5);
+        c2.set_op(Op::Sub);
+        c2.digit(9);
+        c2.equals(); // 5 - 9 = -4
+        assert_eq!(c2.display(), -4);
+        render(&mut t2, win(), &c2, C);
+
+        assert_ne!(b1, b2, "R3c：负数与正数像素必须不同");
+    }
+
+    // ---- R4：render 不超窗口
+
+    #[test]
+    fn r4_render_does_not_panic_out_of_bounds() {
+        // 把窗口放在一个很小的目标上
+        let mut buf = [0u32; 16];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, 4, 4, 4);
+        let small = Rect { origin: aui_core::Point { x: Px(0), y: Px(0) }, w: Px(4), h: Px(4) };
+        // 不能 panic
+        let _ = render(&mut t, small, &Calc::new(), C);
+    }
+
+    #[test]
+    fn r4b_render_respects_window_bounds() {
+        // **目标比窗口大**：窗口只占左上 64x128，目标是 128x128。
+        // 窗口**外**的像素必须仍为 0。
+        //
+        // （第一版写成「窗口内的像素必须是四种基色之一」，那是错的：
+        //  字形抗锯齿会把墨色与底色混合，产生中间色。）
+        let mut buf = [0u32; 128 * 128];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, 128, 128, 128);
+        render(&mut t, win(), &Calc::new(), C);
+        // 右半边（x >= 64）一个像素都不能被写
+        for y in 0..128usize {
+            for x in 64..128usize {
+                assert_eq!(buf[y * 128 + x], 0,
+                    "**R4b：窗口外（x={x}, y={y}）不能被写**");
+            }
+        }
+    }
+
+    #[test]
+    fn r4c_render_returns_stats() {
+        let mut buf = mk();
+        let mut t = aui_render::MemoryTarget::new(&mut buf, 64, 128, 64);
+        let st = render(&mut t, win(), &Calc::new(), C);
+        assert!(st.spans > 0);
+        assert!(st.digits > 0);
+    }
+
 }

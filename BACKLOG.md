@@ -36757,3 +36757,102 @@ G8 负样本：「少注册一个协议消息 ⇒ 应用起不来」。
 3. **无键盘输入** —— 计算器只有逻辑。
 4. **`draw` 未调 `draw_text`** —— 只给了布局。
 5. 真机 0/51。
+
+## 736. 计算器渲染到像素（ADR-475，2026-12-08）
+
+### 736a 欠的是什么
+
+ADR-474 §5.8：`| **字形渲染到像素** | ⚠️ **未接** —— draw 只给布局，没调 draw_text |`
+
+### 736b **一个形状冲突与它的解法**
+
+| 现有 | 形状 |
+|---|---|
+| `aui_calc::draw` | 返回 `Rendered`（**命令列表**）|
+| `aui_render::draw_text` | 直接写 `PixelTarget`（**像素**）|
+
+**为什么不把字变成 `DrawCmd`**：一个 16x16 字形最差有 256 个像素命令，
+而 `MAX_CMDS = 16`。**字形本质上不能当命令列表传。**
+
+**所以加了 `render`，两条路并存**：
+
+| 路 | 用途 |
+|---|---|
+| `draw`（命令）| 判据直接比命令列表 |
+| **`render`（像素）** | **真正上屏用** |
+
+### 736c 交付
+
+| 项 | 内容 |
+|---|---|
+| `itoa(buf, v)` | **`no_std` 手写**；用 `unsigned_abs()` 避开 `i64::MIN` 溢出 |
+| `render<T: PixelTarget>` | 背景 → 显示行（`draw_text`）→ 按键格 |
+| `Colors` / `RenderStats` | 四种颜色 + 三项计数 |
+
+### 736d 14 条新增测试
+
+| 判据 | 测试 | 验什么 |
+|---|---|---|
+| **R1** | `r1_itoa_zero` / `r1_itoa_positive` / `r1_itoa_negative` / **`r1_itoa_i64_min`** / `r1_itoa_single_digits` / `r1_itoa_short_buffer` | **`itoa` 正确** |
+| **R2** | **`r2_render_writes_pixels`** / `r2b_render_draws_multi_digit` | **数字真的写成像素** |
+| **R3** | **`r3_different_digits_produce_different_pixels`** / `r3b_same_value_same_pixels` / `r3c_negative_renders_differently` | **不同数字不同像素** |
+| **R4** | `r4_render_does_not_panic_out_of_bounds` / **`r4b_render_respects_window_bounds`** / `r4c` | 越界不 panic；窗口外不被写 |
+
+### 736e 负样本（两条承重判据都精确变红）
+
+**M1：`itoa` 用 `-v` 而不是 `unsigned_abs`**
+```
+test tests::r1_itoa_i64_min ... FAILED
+thread panicked at crates\aui-calc\src\lib.rs:271
+test result: FAILED. 31 passed; 1 failed
+```
+**`i64::MIN` 的绝对值溢出 ⇒ panic。这就是那个经典坑。**
+
+**M2：`render` 不叫 `draw_text`**
+```
+test tests::r2_render_writes_pixels ... FAILED
+test tests::r2b_render_draws_multi_digit ... FAILED
+test tests::r3_different_digits_produce_different_pixels ... FAILED
+test tests::r3c_negative_renders_differently ... FAILED
+test result: FAILED. 28 passed; 4 failed
+```
+
+### 736f **一个我自己写错的测试**
+
+`r4b` 第一版写成「**窗口内的像素必须是四种基色之一**」：
+```rust
+assert!(p == 0 || p == C.bg || p == C.fg || p == C.key_bg || p == C.accent);
+```
+
+**失败于 `0xf`** —— 那是**字形抗锯齿把墨色与底色混合**后的中间色。
+**断言假设了「只有四种颜色」，而渲染层本来就会混合。**
+
+### 736g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 931 | **945**（+14）|
+| `aui-calc` 测试 | 18 | **32** |
+| **数字→像素** | ❌ 未接 | **✅ 已接并有判据** |
+
+### 736h **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **数字→像素（`render`）** | ✅ **已达成** |
+| **`itoa`（含 `i64::MIN`）** | ✅ **已达成** |
+| **窗口外不被写** | ✅ 已达成 |
+| **仍不真跑在 QEMU 里** | ❌ **未做** |
+| **QMP 截图对账** | ❌ **本片不做** |
+| **无键盘输入** | ❌ 未接 |
+| **无滚动/动画** | ❌ 未做 |
+
+**「像素对了」≠「上屏了」** —— G8 仍未达成。
+
+### 736i 未决
+
+1. **仍不真跑在 QEMU 里**。
+2. **无键盘输入**。
+3. **无滚动/动画**。
+4. 真机 0/51。
