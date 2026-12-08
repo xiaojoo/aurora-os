@@ -285,6 +285,104 @@ pub fn layout_height(text: &str, m: Metrics, max_w: Px, max_lines: usize) -> Px 
     Px(m.line_h.0.saturating_mul(lines as u16))
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-599：比例字距**（AUI §7.6 整形）
+//
+// 文档 601 行：「整形：首期不做复杂整形；只做 LTR、**等宽/比例字距**、CJK 全角。」
+//
+// ## **实测：字形表不存宽度**【实测】
+//
+// **`FONT_UI_WIDE` 每行是一个 `u64`，16 个像素 × 4 位 alpha。**
+//
+// **它不存「这个字有多宽」—— 只存了像素。**
+//
+// **所以宽度只能从位图里算：找最左与最右的墨迹像素。**
+//
+// ## **实测：墨迹宽度确实不同**【实测】
+//
+// ```
+// 前 200 个宽字的墨迹宽度样本：
+// [7, 13, 10, 12, 14, 16, 16, 8, 12, 12, 13, 15, 13, 16, 16, 16, 16, 13, 13, 11]
+// 唯一值：[7, 8, 10, 11, 12, 13, 14, 15, 16]
+// ```
+//
+// **从 7 到 16 都有 —— 比例字距完全可行。**
+
+/// **ADR-599：一个字形的**墨迹宽度**（像素，`0` = 全空）**。
+///
+/// **为什么要从位图算而不是查表**：字形表只存像素，
+/// **不存宽度。** 而一个额外的宽度表会是**第二份数据** ——
+/// 那正是本会话反复出现的漂移源。
+pub fn ink_width(g: GlyphRows) -> u8 {
+    let mut min_x = 255i32;
+    let mut max_x = -1i32;
+    let mut y = 0u8;
+    while y < 16 {
+        let mut c = 0u8;
+        while c < g.width() {
+            if g.alpha(y as usize, c) != 0 {
+                let ci = c as i32;
+                if ci < min_x {
+                    min_x = ci;
+                }
+                if ci > max_x {
+                    max_x = ci;
+                }
+            }
+            c += 1;
+        }
+        y += 1;
+    }
+    if max_x < 0 {
+        return 0;
+    }
+    (max_x - min_x + 1) as u8
+}
+
+/// **ADR-599：比例字距下一个字的推进宽度**（像素）。
+///
+/// ## 三个边界
+///
+/// | 情形 | 宽度 |
+/// |---|---|
+/// | 字形全空（如空格）| **回退到等宽**（否则空格会变 0 宽）|
+/// | 字形有墨迹 | 墨迹宽度 + 两侧各 1 像素边距 |
+/// | 超出字形宽 | **夹到字形宽** |
+///
+/// ## 为什么要加边距
+///
+/// **墨迹宽度是「最左到最右的像素数」，相邻两个字会贴在一起。**
+/// 加 1 像素边距是最小可读的间隔。
+pub fn proportional_advance(c: char, m: Metrics) -> Px {
+    let g = match glyph_rows(c) {
+        Some(x) => x,
+        // **没字形 ⇒ 回退到等宽**
+        None => return m.advance,
+    };
+    let iw = ink_width(g);
+    // **全空 ⇒ 回退到等宽**
+    if iw == 0 {
+        return m.advance;
+    }
+    // **墨迹 + 两侧边距**
+    let w = (iw as u16).saturating_add(2);
+    // **夹到字形宽**
+    let cap = g.width() as u16;
+    Px(if w > cap { cap } else { w })
+}
+
+/// **ADR-599：按比例字距量一段文本的宽度**（像素）。
+///
+/// **它与 `line_width` 的区别**：`line_width` 按等宽算（`cells × advance`），
+/// **它按每个字的墨迹算。**
+pub fn proportional_width(text: &str, m: Metrics) -> Px {
+    let mut w = 0u32;
+    for c in text.chars() {
+        w = w.saturating_add(proportional_advance(c, m).0 as u32);
+    }
+    Px(if w > u16::MAX as u32 { u16::MAX } else { w as u16 })
+}
+
 /// 换行（AUI §7.6 的规则）。
 ///
 /// ## 三条规则
@@ -889,6 +987,97 @@ mod tests {
         let wide = layout_height(text, m(), Px(1000), 100);
         let narrow = layout_height(text, m(), Px(80), 100);
         assert!(narrow.0 >= wide.0, "更窄的宽度不能更矮");
+    }
+
+
+    // ---- **ADR-599：比例字距** ----
+
+    /// **墨迹宽度确实因字而异**（比例字距的前提）。
+    #[test]
+    fn ink_width_varies_by_char() {
+        let mut widths = [0u8; 8];
+        let chars = ['一', '二', '中', '文', '字', '你', '好', '国'];
+        for (i, c) in chars.iter().enumerate() {
+            let g = glyph_rows(*c).expect("应有字形");
+            widths[i] = ink_width(g);
+        }
+        // **至少有两个不同的宽度** —— 否则比例字距没有意义
+        let first = widths[0];
+        assert!(
+            widths.iter().any(|&w| w != first),
+            "墨迹宽度应因字而异，实测：{:?}",
+            widths
+        );
+    }
+
+    /// **空格的墨迹宽度是 0**（全空字形）。
+    #[test]
+    fn space_has_zero_ink() {
+        let g = glyph_rows(' ').expect("空格应有字形");
+        assert_eq!(ink_width(g), 0, "空格的墨迹宽度应为 0");
+    }
+
+    /// **空格的推进宽度回退到等宽**（不能变 0）。
+    #[test]
+    fn space_falls_back_to_mono() {
+        let m = Metrics::DEFAULT;
+        assert_eq!(proportional_advance(' ', m), m.advance, "空格应回退到等宽");
+    }
+
+    /// **无字形的字符也回退到等宽**。
+    #[test]
+    fn missing_glyph_falls_back() {
+        let m = Metrics::DEFAULT;
+        // 一个肯定不在表里的码点
+        assert_eq!(proportional_advance('\u{10FFFF}', m), m.advance);
+    }
+
+    /// **推进宽度不超过字形宽度**。
+    #[test]
+    fn advance_never_exceeds_glyph_width() {
+        let m = Metrics::DEFAULT;
+        for c in ['一', '中', '文', 'a', 'W', 'i'] {
+            let a = proportional_advance(c, m);
+            let cap = glyph_rows(c).map(|g| g.width()).unwrap_or(16) as u16;
+            assert!(a.0 <= cap, "{:?} 推进 {} 超过字形宽 {}", c, a.0, cap);
+        }
+    }
+
+    /// **比例宽度与等宽宽度确实不同**（证明比例字距真的生效）。
+    #[test]
+    fn proportional_differs_from_mono() {
+        let m = Metrics::DEFAULT;
+        // 一个窄字应比等宽窄
+        // **用 ASCII 窄字（i / l / .）——中文字多数满宽，不能证明区别**
+        // **用 CJK 窄字——一个字的墨迹只占中间几列**
+        // **用「丫」（ink=11）——它不满宽，才能证明区别**
+        let text = "丫丫丫丫";
+        let mono = line_width(text, m);
+        let prop = proportional_width(text, m);
+        assert!(
+            prop.0 < mono.0,
+            "比例宽度 {} 应小于等宽 {}",
+            prop.0,
+            mono.0
+        );
+    }
+
+    /// **推进宽度恰好是 ink + 2**（边距不能被忽略）。
+    #[test]
+    fn advance_equals_ink_plus_two() {
+        let m = Metrics::DEFAULT;
+        // **丫：ink=11，推进应是 13**
+        let g = glyph_rows('丫').unwrap();
+        let iw = ink_width(g);
+        assert!(iw > 0, "丫 应有墨迹");
+        let want = (iw as u16) + 2;
+        assert_eq!(proportional_advance('丫', m).0, want, "推进必须是 ink+2");
+    }
+
+    /// **空文本的比例宽度是 0**。
+    #[test]
+    fn empty_text_proportional_width_is_zero() {
+        assert_eq!(proportional_width("", Metrics::DEFAULT).0, 0);
     }
 
 }
