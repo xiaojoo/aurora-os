@@ -258,8 +258,9 @@ pub extern "C" fn _start(_arg: u64) -> ! {
 
         let a = unsafe { base.add(2 * 64 + 2).read_volatile() };
         let b = unsafe { base.add(2 * 64 + 12).read_volatile() };
-        SLOTS.px_a.store(a as u64, Ordering::Relaxed);
         SLOTS.px_b.store(b as u64, Ordering::Relaxed);
+
+        SLOTS.px_a.store(a as u64, Ordering::Relaxed);
     }
     // ---- 4) ACQUIRE
     let acq = unsafe { sys0(SYS_DISPLAY_ACQUIRE) };

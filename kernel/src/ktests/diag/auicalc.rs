@@ -150,17 +150,40 @@ fn t_auicalc_executes() -> bool {
     let present = rd(7) as i64;
     let done = rd(12);
     let mapped_va = rd(9) as i64;
-    // **ADR-487：从内核侧读用户 VA 的像素**（不靠程序自己的回读）。
+    // **ADR-490：从内核侧读用户 VA 的 y=2 整行**，并**逐个 x 打印**。
+    //
+    // **上一片的探针有一个错**：它读的是 `mapped_va + kx*4`，那是 **y=0 行**，
+    // 不是 y=2。所以 `kernel_side_red_in_row2=56` 那个名字是错的 —— 它数的是 y=0。
+    // **而 y=0 确实应该有 56 个红像素**（x≥8）。所以那个 56 是真的，只是名字错了。
+    //
+    // 本片改成读 y=2，并把 64 个值分 4 段打出来。
     let mut k_ok = 0u64;
+    let row_base = |x: u64| -> u64 { mapped_va as u64 + (2 * 64 + x) * 4 };
     if mapped_va > 0 {
         let mut kx = 0u64;
         while kx < 64 {
-            if let Some(v) = crate::user::read_at(mapped_va as u64 + kx * 4) {
+            if let Some(v) = crate::user::read_at(row_base(kx)) {
                 if (v as u32) == 0xFFFF_0000 {
                     k_ok += 1;
                 }
             }
             kx += 1;
+        }
+    }
+    crate::log_info!("auicalc: y2_red_kernel={}", k_ok);
+    if mapped_va > 0 {
+        let mut seg = 0u64;
+        while seg < 4 {
+            let mut vals = [0u32; 4];
+            let mut j = 0u64;
+            while j < 4 {
+                vals[j as usize] = crate::user::read_at(row_base(seg * 16 + j)).unwrap_or(0) as u32;
+                j += 1;
+            }
+            crate::log_info!("auicalc: y2 x={:02},{:02},{:02},{:02} = {:08x} {:08x} {:08x} {:08x}",
+                seg * 16, seg * 16 + 1, seg * 16 + 2, seg * 16 + 3,
+                vals[0], vals[1], vals[2], vals[3]);
+            seg += 1;
         }
     }
     let progress = rd(8);
