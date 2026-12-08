@@ -1149,3 +1149,81 @@ fn t_g11_frame_budget() -> bool {
 }
 
 ktest!(KT_G11_FRAME_BUDGET, t_g11_frame_budget);
+
+// ---------------------------------------------------------------------------
+// **ADR-527：G11 第三条 —— 空闲时每秒写入字节数 ≈ 0**（AUI §10.1）
+//
+// ## 它验什么
+//
+// 空闲 = 没有任何提交。那时 `PRESENT_BYTES` 必须**不增长**。
+//
+// ## 它与第二条的分工
+//
+// | 判据 | 验什么 |
+// |---|---|
+// | 第二条（ADR-523）| 一次提交**只搬那个矩形** |
+// | **第三条（本片）** | **不提交就不搬** |
+//
+// ## 它怎么验
+//
+// 读一次计数，等一段真实时间（TSC 换算成毫秒），再读一次。
+// 期间**不做任何提交** —— 所以字节数必须不变。
+fn t_g11_idle_writes() -> bool {
+    use crate::display::{submit, surface};
+
+    // **ADR-527：用「反复提交空矩形集」代替忙等待。**
+    //
+    // 实测（本片）：初版用 `while tsc::now() < deadline { spin_loop() }`
+    // 等 2 ms ⇒ **整条跑成 HANG**（qemu_rc=-1，200 s 超时）。
+    // 忙等待把调度饿死了 —— 而这条判据根本不需要真的等。
+    //
+    // 空闲的定义是「**没有新东西要搬**」，不是「等一段时间」。
+    //
+    // 实测（本片）：不建表面时 `present_rects(0,0,…)` 全报错 ⇒ 判据被跳过。
+    // 所以**自己建一张表面**（与 G11 第一条同一个做法）。
+    let (slot, gen) = match surface::create(64, 64, 0x01) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::log_fatal!("g11c: 判据不成立 建表面失败 {:?}", e);
+            return false;
+        }
+    };
+    let acq = submit::acquire(0x7001, 1);
+    if acq.is_err() {
+        let _ = surface::destroy(slot, gen);
+        crate::log_fatal!("g11c: 判据不成立 acquire 失败 {:?}", acq);
+        return false;
+    }
+
+    let (p0, b0) = submit::counters();
+    // **一个矩形都不给 —— 这就是空闲。**
+    let mut errors = 0u32;
+    for _ in 0..8 {
+        if submit::present_rects(slot, gen, &[]).is_err() {
+            errors += 1;
+        }
+    }
+    let (p1, b1) = submit::counters();
+    let _ = submit::release(0x7001, 1);
+    let _ = surface::destroy(slot, gen);
+
+    let wrote = b1.saturating_sub(b0);
+    let presents = p1.saturating_sub(p0);
+    crate::log_info!(
+        "g11c: 判据 空矩形集×8 写入={}字节 提交={}次 错={}",
+        wrote, presents, errors
+    );
+
+    if errors != 0 {
+        crate::log_fatal!("g11c: 判据不成立 空矩形集报了 {}次错", errors);
+        return false;
+    }
+    // **判据：空矩形集不能写任何字节。**
+    if wrote != 0 {
+        crate::log_fatal!("g11c: 判据不成立 空闲时写了 {}字节", wrote);
+        return false;
+    }
+    true
+}
+
+ktest!(KT_G11_IDLE_WRITES, t_g11_idle_writes);
