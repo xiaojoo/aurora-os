@@ -1341,6 +1341,7 @@ ktest!(KT_HEAPPROBE_HEAP, t_heapprobe_heap);
 // `inject_char` 又**绕过**这个判断。
 //
 // 所以把判断抽成 `kbd::capture_claims(capturing, c)`：**ISR 调它，本用例也调它**。
+#[cfg(feature = "ps2-kbd")]
 fn t_input_grab_semantics() -> bool {
     use crate::input::kbd;
 
@@ -1379,6 +1380,7 @@ fn t_input_grab_semantics() -> bool {
     true
 }
 
+#[cfg(feature = "ps2-kbd")]
 ktest!(KT_INPUT_GRAB_SEMANTICS, t_input_grab_semantics);
 
 // ---------------------------------------------------------------------------
@@ -1392,6 +1394,7 @@ ktest!(KT_INPUT_GRAB_SEMANTICS, t_input_grab_semantics);
 // 于是用例可以**直接喂一个真实扫描码**，走完 ISR 的全部分账与入环逻辑。
 //
 // 扫描码：Esc = 0x01，Enter = 0x1C，'a' = 0x1E（都是 PS/2 set-1 make 码）。
+#[cfg(feature = "ps2-kbd")]
 fn t_input_grab_scancode_chain() -> bool {
     use crate::input::kbd;
 
@@ -1429,4 +1432,5 @@ fn t_input_grab_scancode_chain() -> bool {
     true
 }
 
+#[cfg(feature = "ps2-kbd")]
 ktest!(KT_INPUT_GRAB_SCANCODE_CHAIN, t_input_grab_scancode_chain);
