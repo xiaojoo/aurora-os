@@ -10698,6 +10698,39 @@ def check_a11y_coverage() -> list[str]:
     return bad
 
 
+RECT_CMD_PAIR_LIMIT = 0
+
+def check_rect_cmd_pairing() -> list[str]:
+    """**ADR-588**：矩形与命令必须**成对记录**（AUI §7.5）。
+
+    为什么要它：ADR-586/587 实测发现 `Rendered` 的 `rects` 与 `cmds`
+    是**两个独立数组**，分开 `push` 会让下标无法对应 ——
+    而任何「取第 i 个矩形的颜色」的代码都会失效。
+
+    判据：统计 `aui-widgets` 里「`push_rect(` 紧跟 `push_cmd`」的次数，
+    **不得超过登记的上限**。
+
+    **这是一道「只减不增」的门禁** —— 每迁移一处，上限就调低一步。
+    """
+    bad: list[str] = []
+    src = ROOT / "crates" / "aui-widgets" / "src" / "lib.rs"
+    if not src.is_file():
+        return ["缺 crates/aui-widgets/src/lib.rs"]
+    lines = src.read_text(encoding="utf-8", errors="replace").split(chr(10))
+    n = 0
+    i = 0
+    while i + 1 < len(lines):
+        if "push_rect(" in lines[i] and "push_cmd" in lines[i + 1]:
+            n += 1
+        i += 1
+    if n > RECT_CMD_PAIR_LIMIT:
+        bad.append(
+            f"分开调的矩形/命令对有 {n} 处，超过登记上限 {RECT_CMD_PAIR_LIMIT}"
+            " —— 改用 push_rect_with_fill，然后调低上限。"
+        )
+    return bad
+
+
 def check_ui_widgets() -> list[str]:
     """**ADR-460**：AUI 控件规格与清单双向对账（G7 前置）。
 
@@ -10968,6 +11001,8 @@ def do_check(elf: Path | None) -> int:
         "check-asset-orphans": lambda: check_asset_orphans(),
         # **ADR-576**：控件无障碍角色覆盖率。
         "check-a11y-coverage": lambda: check_a11y_coverage(),
+        # **ADR-588**：矩形与命令成对记录（只减不增）。
+        "check-rect-cmd-pairing": lambda: check_rect_cmd_pairing(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),

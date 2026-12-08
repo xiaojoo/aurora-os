@@ -193,8 +193,8 @@ pub fn divider(at: Rect, at_bottom: bool, rgba: u32) -> Rendered {
     } else {
         Rect { origin: aui_core::Point { x: at.origin.x.add(at.w), y: at.origin.y }, w: Px(1), h: at.h }
     };
-    r.push_rect(line);
-    r.push_cmd(DrawCmd::FillRect { rect: line, rgba });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(line, rgba);
     r
 }
 
@@ -257,14 +257,14 @@ pub fn icon_tile(at: Rect, icon: Px, selected: bool, base: u32, sel: u32) -> Ren
 /// **W4 判据**：0 / 500 / 1000 三个点都要测。只测两端会漏掉中间的舍入错误。
 pub fn progress_bar(at: Rect, permille: u16, track: u32, fill: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: track });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, track);
     let p = if permille > 1000 { 1000 } else { permille };
     let w = Px(((at.w.0 as u32 * p as u32) / 1000) as u16);
     if w.0 > 0 {
         let f = Rect { origin: at.origin, w, h: at.h };
-        r.push_rect(f);
-        r.push_cmd(DrawCmd::FillRect { rect: f, rgba: fill });
+        // **ADR-588**：成对记录（原本分开调）
+        r.push_rect_with_fill(f, fill);
     }
     r
 }
@@ -274,8 +274,8 @@ pub fn progress_bar(at: Rect, permille: u16, track: u32, fill: u32) -> Rendered 
 /// 与 `card` 的差别：它**自己画一层半透明底**（`card` 只算内容盒）。
 pub fn glass_panel(at: Rect, glass_rgba: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: glass_rgba });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, glass_rgba);
     r
 }
 
@@ -335,8 +335,8 @@ pub fn wallpaper_preview(at: Rect, c1: u32, c2: u32) -> Rendered {
 /// `checked` 两态底色不同（**X1**），圆形指示器靠左/右。
 pub fn toggle(at: Rect, checked: bool, on_rgba: u32, off_rgba: u32, knob_rgba: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if checked { on_rgba } else { off_rgba } });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, if checked { on_rgba } else { off_rgba });
     let d = at.h;
     let knob_x = if checked {
         at.origin.x.add(at.w).sub(d)
@@ -344,8 +344,8 @@ pub fn toggle(at: Rect, checked: bool, on_rgba: u32, off_rgba: u32, knob_rgba: u
         at.origin.x
     };
     let knob = Rect { origin: aui_core::Point { x: knob_x, y: at.origin.y }, w: d, h: d };
-    r.push_rect(knob);
-    r.push_cmd(DrawCmd::FillRect { rect: knob, rgba: knob_rgba });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(knob, knob_rgba);
     r
 }
 
@@ -390,8 +390,8 @@ pub fn segmented3(at: Rect, current: u8, sel_rgba: u32, rest_rgba: u32) -> Rende
 /// **X4**：0 / 500 / 1000 三个位置都要测。
 pub fn accent_slider(at: Rect, permille: u16, track: u32, fill: u32, knob_rgba: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: track });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, track);
     let p = if permille > 1000 { 1000 } else { permille };
     let w = Px(((at.w.0 as u32 * p as u32) / 1000) as u16);
     if w.0 > 0 {
@@ -402,8 +402,8 @@ pub fn accent_slider(at: Rect, permille: u16, track: u32, fill: u32, knob_rgba: 
     let kh = Px(at.h.0.saturating_mul(2));
     let kx = at.origin.x.add(w).sub(Px(at.h.0 / 2));
     let knob = Rect { origin: aui_core::Point { x: kx, y: at.origin.y.sub(Px(at.h.0 / 2)) }, w: kh, h: kh };
-    r.push_rect(knob);
-    r.push_cmd(DrawCmd::FillRect { rect: knob, rgba: knob_rgba });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(knob, knob_rgba);
     r
 }
 
@@ -412,15 +412,15 @@ pub fn accent_slider(at: Rect, permille: u16, track: u32, fill: u32, knob_rgba: 
 /// 输出底框与左侧放大镜位置；文本由字体引擎画。
 pub fn search_box(at: Rect, field_bg: u32, icon_size: Px, icon_rgba: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: field_bg });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, field_bg);
     let icon = Rect {
         origin: aui_core::Point { x: at.origin.x.add(Px(8)), y: at.origin.y.add(Px((at.h.0.saturating_sub(icon_size.0)) / 2)) },
         w: icon_size,
         h: icon_size,
     };
-    r.push_rect(icon);
-    r.push_cmd(DrawCmd::FillRect { rect: icon, rgba: icon_rgba });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(icon, icon_rgba);
     r
 }
 
@@ -430,13 +430,13 @@ pub fn search_box(at: Rect, field_bg: u32, icon_size: Px, icon_rgba: u32) -> Ren
 /// 选项数由 `n_options` 给（不传数组，因为 `no_std` 下不带 `Vec`）。
 pub fn mini_select(at: Rect, n_options: usize, open: bool, row_h: Px, bg: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: bg });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, bg);
     if open && n_options > 0 {
         let h = Px((row_h.0 as u32 * n_options as u32).min(u16::MAX as u32) as u16);
         let list = Rect { origin: aui_core::Point { x: at.origin.x, y: at.origin.y.add(at.h) }, w: at.w, h };
-        r.push_rect(list);
-        r.push_cmd(DrawCmd::FillRect { rect: list, rgba: bg });
+        // **ADR-588**：成对记录（原本分开调）
+        r.push_rect_with_fill(list, bg);
     }
     r
 }
@@ -466,8 +466,8 @@ pub fn scroll_area(at: Rect, pad: Padding, show_scrollbar: bool, bar: Px, bar_rg
     r.push_rect(content);
     if show_scrollbar {
         let sb = Rect { origin: aui_core::Point { x: at.origin.x.add(at.w).sub(bar), y: at.origin.y }, w: bar, h: at.h };
-        r.push_rect(sb);
-        r.push_cmd(DrawCmd::FillRect { rect: sb, rgba: bar_rgba });
+        // **ADR-588**：成对记录（原本分开调）
+        r.push_rect_with_fill(sb, bar_rgba);
     }
     r
 }
@@ -495,8 +495,8 @@ pub fn confirm_dialog(at: Rect, open: bool, danger: bool, ok_rgba: u32, danger_r
     if !open {
         return r;
     }
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: scrim_rgba });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, scrim_rgba);
     // 底面板（居中偏下）
     let panel = Rect {
         origin: aui_core::Point { x: at.origin.x.add(Px(at.w.0 / 6)), y: at.origin.y.add(Px(at.h.0 / 4)) },
@@ -510,8 +510,8 @@ pub fn confirm_dialog(at: Rect, open: bool, danger: bool, ok_rgba: u32, danger_r
         w: Px(64),
         h: Px(24),
     };
-    r.push_rect(btn);
-    r.push_cmd(DrawCmd::FillRect { rect: btn, rgba: if danger { danger_rgba } else { ok_rgba } });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(btn, if danger { danger_rgba } else { ok_rgba });
     r
 }
 
@@ -551,13 +551,13 @@ pub fn window_dot(at: Rect, kind: u8, close_rgba: u32, min_rgba: u32, max_rgba: 
 /// `badge` 在右上角加一个小点；`active` 改底色。
 pub fn tray_button(at: Rect, active: bool, badge: bool, active_rgba: u32, rest_rgba: u32, badge_rgba: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if active { active_rgba } else { rest_rgba } });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, if active { active_rgba } else { rest_rgba });
     if badge {
         let d = Px(6);
         let b = Rect { origin: aui_core::Point { x: at.origin.x.add(at.w).sub(d), y: at.origin.y }, w: d, h: d };
-        r.push_rect(b);
-        r.push_cmd(DrawCmd::FillRect { rect: b, rgba: badge_rgba });
+        // **ADR-588**：成对记录（原本分开调）
+        r.push_rect_with_fill(b, badge_rgba);
     }
     r
 }
@@ -611,12 +611,12 @@ pub fn option_row(at: Rect, last: bool, dense: bool, pad: Padding, line_rgba: u3
 /// **Y2**：`selected` 改底色。**Y3**：`chevron` 决定右侧箭头位。
 pub fn sidebar_row(at: Rect, selected: bool, chevron: bool, last: bool, sel_rgba: u32, rest_rgba: u32, chevron_rgba: u32, line_rgba: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if selected { sel_rgba } else { rest_rgba } });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, if selected { sel_rgba } else { rest_rgba });
     if chevron {
         let c = Rect { origin: aui_core::Point { x: at.origin.x.add(at.w).sub(Px(12)), y: at.origin.y.add(Px(at.h.0 / 2)).sub(Px(4)) }, w: Px(8), h: Px(8) };
-        r.push_rect(c);
-        r.push_cmd(DrawCmd::FillRect { rect: c, rgba: chevron_rgba });
+        // **ADR-588**：成对记录（原本分开调）
+        r.push_rect_with_fill(c, chevron_rgba);
     }
     if !last {
         let line = Rect { origin: aui_core::Point { x: at.origin.x, y: at.origin.y.add(at.h).sub(Px(1)) }, w: at.w, h: Px(1) };
@@ -633,8 +633,8 @@ pub fn page_header(at: Rect, show_icon: bool, icon: Px, icon_rgba: u32) -> Rende
     r.push_rect(at);
     let text_x = if show_icon {
         let ib = Rect { origin: aui_core::Point { x: at.origin.x, y: at.origin.y.add(Px((at.h.0.saturating_sub(icon.0)) / 2)) }, w: icon, h: icon };
-        r.push_rect(ib);
-        r.push_cmd(DrawCmd::FillRect { rect: ib, rgba: icon_rgba });
+        // **ADR-588**：成对记录（原本分开调）
+        r.push_rect_with_fill(ib, icon_rgba);
         at.origin.x.add(icon).add(Px(8))
     } else {
         at.origin.x
@@ -667,8 +667,8 @@ pub fn settings_tile(at: Rect, icon: Px, icon_rgba: u32) -> Rendered {
     let mut r = Rendered::empty();
     r.push_rect(at);
     let ib = Rect { origin: aui_core::Point { x: at.origin.x.add(Px(12)), y: at.origin.y.add(Px(12)) }, w: icon, h: icon };
-    r.push_rect(ib);
-    r.push_cmd(DrawCmd::FillRect { rect: ib, rgba: icon_rgba });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(ib, icon_rgba);
     let title = Rect { origin: aui_core::Point { x: ib.origin.x.add(icon).add(Px(10)), y: ib.origin.y }, w: Px(120), h: Px(16) };
     r.push_rect(title);
     let detail = Rect { origin: aui_core::Point { x: title.origin.x, y: title.origin.y.add(Px(18)) }, w: Px(120), h: Px(14) };
@@ -681,11 +681,11 @@ pub fn settings_tile(at: Rect, icon: Px, icon_rgba: u32) -> Rendered {
 /// **Y5**：`active` 改底色。
 pub fn control_tile(at: Rect, active: bool, active_rgba: u32, rest_rgba: u32, icon: Px, icon_rgba: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if active { active_rgba } else { rest_rgba } });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(at, if active { active_rgba } else { rest_rgba });
     let ib = Rect { origin: aui_core::Point { x: at.origin.x.add(Px(10)), y: at.origin.y.add(Px((at.h.0.saturating_sub(icon.0)) / 2)) }, w: icon, h: icon };
-    r.push_rect(ib);
-    r.push_cmd(DrawCmd::FillRect { rect: ib, rgba: icon_rgba });
+    // **ADR-588**：成对记录（原本分开调）
+    r.push_rect_with_fill(ib, icon_rgba);
     r
 }
 
