@@ -47,6 +47,14 @@ pub struct Calc {
 }
 
 impl Calc {
+    /// **ADR-586：当前显示值**（供 `draw()` 感知状态）。
+    ///
+    /// **为什么要它**：实测（ADR-585）发现 `draw()` 的 `c` 参数**从未被使用**，
+    /// 于是按键不改变任何产物。本片让 `draw()` 真正用它。
+    pub const fn current(&self) -> i64 {
+        self.cur
+    }
+
     /// 新计算器（显示 0）。
     pub const fn new() -> Calc {
         Calc { acc: 0, cur: 0, op: None, entering: false }
@@ -415,6 +423,18 @@ pub const MAX_FRAME_REGIONS: usize = 16;
 /// **ADR-585**：把一份 `Rendered` 的矩形序列**展平成 View 节点**。
 ///
 /// **返回写入的节点数。** 它可能小于 `out.len()`。
+/// **ADR-586**：取第 `i` 个矩形对应的颜色**（没有则为 0）**。
+///
+/// **为什么要它**：`Rendered` 的 `rects` 与 `cmds` 是两个平行数组，
+/// 但**下标不一定一一对应**（一个矩形可能没有命令）。
+/// 所以这里只能「尽力而为」：取下标相同的那个命令。
+fn cmd_rgba(r: &Rendered, i: usize) -> u32 {
+    match r.cmds().get(i) {
+        Some(aui_core::DrawCmd::FillRect { rgba, .. }) => *rgba,
+        _ => 0,
+    }
+}
+
 pub fn rendered_to_nodes(r: &Rendered, out: &mut [aui_core::ViewNode]) -> usize {
     let rects = r.rects();
     let cap = if out.len() < rects.len() { out.len() } else { rects.len() };
@@ -422,10 +442,18 @@ pub fn rendered_to_nodes(r: &Rendered, out: &mut [aui_core::ViewNode]) -> usize 
     while i < cap {
         let q = rects[i];
         // **四个 16 位字段压成 u64**
+        // **ADR-586：指纹必须含颜色。**
+        //
+        // 实测（ADR-585）：只编码几何时，一个只改颜色的变化
+        // （按键格高亮）**检测不到** —— 那是一个真缺陷。
+        //
+        // 现在把颜色也压进去（取哈希，因为 u64 装不下五个字段）。
+        let rgba = cmd_rgba(r, i);
         let payload = (q.origin.x.0 as u64)
             | ((q.origin.y.0 as u64) << 16)
             | ((q.w.0 as u64) << 32)
-            | ((q.h.0 as u64) << 48);
+            | ((q.h.0 as u64) << 48)
+            ^ ((rgba as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32);
         out[i] = aui_core::ViewNode {
             kind: aui_core::NodeKind::Rect,
             payload,
@@ -546,7 +574,14 @@ pub fn draw(at: Rect, c: &Calc, bg: u32, fg: u32, key_bg: u32) -> Rendered {
                 && y.add(kh).0 <= inner.origin.y.add(inner.h).0
             {
                 let cell = Rect { origin: aui_core::Point { x, y }, w: kw, h: kh };
-                let r = aui_widgets::icon_tile(cell, Px(24), false, key_bg, fg);
+                // **ADR-586：按下数字后，对应按键格高亮**
+                //
+                // 实测（ADR-585）：之前 `draw()` 从不看 `c`，所以按键不改变任何产物。
+                // 现在让它看：当前值的个位对应哪个按键格，那个就用 `fg`。
+                let idx = row * KEY_COLS + col;
+                let cur_digit = (c.current() % 10) as u16;
+                let hot = idx == cur_digit;
+                let r = aui_widgets::icon_tile(cell, Px(24), hot, key_bg, fg);
                 for x2 in r.rects() {
                     out.push_rect(*x2);
                 }
@@ -1369,32 +1404,37 @@ mod tests {
         assert!(r.is_none(), "同一状态不能重绘");
     }
 
-    /// **按数字键不改变 draw() 的产物 —— 而那是一个真缺陷**【实测】
+    /// **按数字键现在真的会改变产物**【实测】
     ///
-    /// **实测：`draw()` 的 `c: &Calc` 参数从未被使用**（编译器报 `unused variable: c`）。
-    /// 所以按数字键后两次绘制完全相同，`render_frame` 返 `None`。
+    /// **ADR-585 发现 `draw()` 从不看 `c`；本轮（ADR-586）修好了它。**
     ///
-    /// **本测试把这个事实写死** —— 等 `draw` 真正用上 `c` 时，它会红。
+    /// **两处修正**：
+    /// 1. `draw()` 让当前值的个位对应的按键格高亮；
+    /// 2. `rendered_to_nodes` 的 `payload` **开始包含颜色** —— 否则只改颜色的变化检测不到。
     #[test]
-    fn draw_ignores_calc_state_for_now() {
+    fn pressing_digit_changes_draw_output() {
         let c0 = Calc::new();
         let a = draw(calc_win(), &c0, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
         let mut c1 = Calc::new();
         c1.digit(7);
         let b = draw(calc_win(), &c1, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
-        // **当前事实：两次产物逐项相同**
-        assert_eq!(a.rects().len(), b.rects().len(), "矩形数应相同");
-        assert_eq!(a.rects(), b.rects(), "当前 draw 不用 c，所以矩形必待相同");
-        // **且 render_frame 必须返 None**
-        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
-        let mut on = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+        // 几何不变（按键格位置不变）
+        assert_eq!(a.rects().len(), b.rects().len(), "矩形数不应变");
+        // 但指纹变了（高亮颜色）
+        let mut na = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
             first_child: 0, child_count: 0, key: 0 }; 32];
-        let mut nn = on;
-        let mut d = [aui_core::Diff::Same; 32];
-        let mut rp = [aui_widgets::Repaint { index: 0, rect: calc_win() }; 32];
-        let mut t = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
-        let r = render_calc_frame(&a, &b, &mut t, &mut on, &mut nn, &mut d, &mut rp);
-        assert!(r.is_none(), "draw 不用 c，所以应无需重绘");
+        let mut nb = na;
+        let ka = rendered_to_nodes(&a, &mut na);
+        let kb = rendered_to_nodes(&b, &mut nb);
+        assert_eq!(ka, kb, "节点数应相同");
+        let mut changed = 0usize;
+        for i in 0..ka {
+            if na[i].payload != nb[i].payload {
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "按键后必须有节点指纹变化");
+        assert!(changed < ka, "不能全部都变（那就是全量重绘）");
     }
 
     /// **矩形压成 u64 再解出来，四个字段都对**。
