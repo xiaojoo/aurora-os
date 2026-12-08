@@ -43,7 +43,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
-use aui_core::{DrawCmd, Image, Px, PixelTarget};
+use aui_core::{DrawCmd, Image, Px, PixelTarget, Rect, WidgetNode};
 
 /// 一次 `blend_over` 里 `dst * k / 255` 的定点实现。
 ///
@@ -277,6 +277,125 @@ pub struct ExecStats {
     pub blits_skipped: u32,
     /// **ADR-583：真正写入的像素数**（交集面积之和）。
     pub pixels: u64,
+}
+
+// ---------------------------------------------------------------------------
+// **ADR-607：第三棵树 —— 渲染对象（Render Object）**（AUI §7.3）
+//
+// 文档 554 行：
+//
+// > 渲染对象(Render Object) | `aui-render` | **仅在布局/样式脏时重算**
+//
+// ## 它与第二棵树的分工
+//
+// | 树 | 存什么 | 供谁用 |
+// |---|---|---|
+// | 第二棵（`WidgetNode`）| 节点 + `dirty` | 布局 |
+// | **第三棵（`RenderObject`）** | **真正要发给绘制器的命令** | **绘制** |
+//
+// **第二棵说「这个节点在哪、变了没」，第三棵说「该画什么」。**
+//
+// ## **关键词是「仅」**
+//
+// **它不是「每帧重建渲染对象」，而是「只在脏的时候重算那一个」。**
+//
+// | 做法 | 每帧开销 |
+// |---|---|
+// | 每帧重建全部 | O(n) |
+// | **只重算脏的** | **O(脏节点数)** |
+//
+// ## 本片只做最小一步
+//
+// **一个持久的渲染对象数组 + 一个「按脏标记重算」的函数。**
+// **不做布局、不做样式解析** —— 那些已在别处。
+
+/// **ADR-607**：一个渲染对象**（第三棵树）**。
+///
+/// **它是「发给绘制器的最终形式」** —— 比 `WidgetNode` 少了 `dirty`、
+/// 多了「真的要画的颜色与矩形」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RenderObject {
+    /// 要画的矩形。
+    pub rect: Rect,
+    /// 颜色（预乘 Rgba8888 的原始 `u32`）。
+    pub rgba: u32,
+    /// **这个对象本次是否真的被重算了**。
+    ///
+    /// **为什么要留它**：调用方需要知道「哪几个重算了」才能只重绘那几个。
+    pub rebuilt: bool,
+}
+
+/// **ADR-607**：一次渲染对象重算的读数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RebuildStats {
+    /// 考虑过的节点数。
+    pub considered: usize,
+    /// **真正重算了的对象数**。
+    pub rebuilt: usize,
+    /// 因不脏而跳过的对象数。
+    pub skipped: usize,
+}
+
+impl RebuildStats {
+    /// **重算比例**（百分比）。
+    ///
+    /// **`considered == 0` 时返 0** —— 没考虑过就不能说「重算了多少」。
+    pub const fn rebuilt_pct(&self) -> u32 {
+        if self.considered == 0 {
+            return 0;
+        }
+        ((self.rebuilt as u64 * 100) / self.considered as u64) as u32
+    }
+}
+
+/// **ADR-607**：按组件树的 `dirty` 标记**只重算脏的渲染对象**（AUI §7.3 第三棵）。
+///
+/// ## 它做什么
+///
+/// **逐个看组件节点的 `dirty`：**
+///
+/// | `dirty` | 对渲染对象的动作 |
+/// |---|---|
+/// | `false` | **不动**（`rebuilt = false`）|
+/// | `true` | **重算**（矩形与颜色从参数取）|
+///
+/// ## **为什么要传 `rgba`**
+///
+/// **第二棵树只存 `payload`（内容标识），不存颜色。**
+///
+/// **颜色来自主题（`Theme`），而主题可能在两次布局之间变。**
+/// 所以它必须由调用方传入 —— **本函数不知道主题**。
+///
+/// ## 一个边界
+///
+/// **两个数组长度不一致时，只处理共同的那一段** ——
+/// **不猜测多出来的那一半是什么。**
+pub fn rebuild_objects(
+    objects: &mut [RenderObject],
+    widgets: &[WidgetNode],
+    rects: &[Rect],
+    rgba: &[u32],
+) -> RebuildStats {
+    let mut s = RebuildStats::default();
+    let n = if objects.len() < widgets.len() { objects.len() } else { widgets.len() };
+    let mut i = 0usize;
+    while i < n {
+        s.considered += 1;
+        if !widgets[i].dirty {
+            // **不脏 ⇒ 不动**
+            objects[i].rebuilt = false;
+            s.skipped += 1;
+            i += 1;
+            continue;
+        }
+        // **脏 ⇒ 重算**
+        let r = rects.get(i).copied().unwrap_or(widgets[i].rect);
+        let c = rgba.get(i).copied().unwrap_or(0);
+        objects[i] = RenderObject { rect: r, rgba: c, rebuilt: true };
+        s.rebuilt += 1;
+        i += 1;
+    }
+    s
 }
 
 /// 把一串绘制命令按**顺序**跑一遍（后画的盖住先画的）。
@@ -1502,6 +1621,101 @@ mod tests {
         assert_eq!(full.written, 64);
         assert_eq!(part.written, 8);
         assert!(part.written < full.written / 4, "逐区域必须显著更少");
+    }
+
+
+    // ---- **ADR-607：渲染对象树（第三棵）** ----
+
+    fn wnode(dirty: bool) -> aui_core::WidgetNode {
+        aui_core::WidgetNode {
+            kind: aui_core::NodeKind::Rect,
+            payload: 1,
+            rect: aui_core::Rect::default(),
+            dirty,
+            key: 0,
+        }
+    }
+
+    /// **不脏的对象不重算**。
+    #[test]
+    fn object_not_dirty_is_skipped() {
+        let mut objs = [RenderObject::default()];
+        let ws = [wnode(false)];
+        let s = rebuild_objects(&mut objs, &ws, &[], &[]);
+        assert_eq!(s.rebuilt, 0, "不脏不应重算");
+        assert_eq!(s.skipped, 1);
+        assert!(!objs[0].rebuilt);
+    }
+
+    /// **脏的对象重算**。
+    #[test]
+    fn object_dirty_is_rebuilt() {
+        let mut objs = [RenderObject::default()];
+        let ws = [wnode(true)];
+        let r = [aui_core::Rect { origin: aui_core::Point { x: Px(1), y: Px(2) }, w: Px(3), h: Px(4) }];
+        let c = [0x00FF0000u32];
+        let s = rebuild_objects(&mut objs, &ws, &r, &c);
+        assert_eq!(s.rebuilt, 1);
+        assert!(objs[0].rebuilt);
+        assert_eq!(objs[0].rect.w.0, 3);
+        assert_eq!(objs[0].rgba, 0x00FF0000);
+    }
+
+    /// **只有脏的那个被重算，其余不动**。
+    #[test]
+    fn only_dirty_one_is_rebuilt() {
+        let mut objs = [RenderObject::default(), RenderObject::default(), RenderObject::default()];
+        let ws = [wnode(false), wnode(true), wnode(false)];
+        let s = rebuild_objects(&mut objs, &ws, &[], &[]);
+        assert_eq!(s.considered, 3);
+        assert_eq!(s.rebuilt, 1, "只有一个脏");
+        assert_eq!(s.skipped, 2);
+        assert!(!objs[0].rebuilt);
+        assert!(objs[1].rebuilt);
+        assert!(!objs[2].rebuilt);
+    }
+
+    /// **两数组长度不一致时只处理共同段**。
+    #[test]
+    fn mismatched_lengths_process_common_prefix() {
+        let mut objs = [RenderObject::default(); 2];
+        let ws = [wnode(true); 4];
+        let s = rebuild_objects(&mut objs, &ws, &[], &[]);
+        assert_eq!(s.considered, 2, "只能处理共同的 2 个");
+    }
+
+    /// **上一次重算过的对象，这次不脏就不再重算**。
+    #[test]
+    fn rebuilt_flag_clears_on_next_pass() {
+        let mut objs = [RenderObject::default()];
+        let ws1 = [wnode(true)];
+        rebuild_objects(&mut objs, &ws1, &[], &[]);
+        assert!(objs[0].rebuilt);
+        let ws2 = [wnode(false)];
+        rebuild_objects(&mut objs, &ws2, &[], &[]);
+        assert!(!objs[0].rebuilt, "不脏时应清掉上一次的重算标记");
+    }
+
+    /// **`rebuilt_pct` 正确，且 considered=0 时为 0**。
+    #[test]
+    fn rebuilt_pct() {
+        let s = RebuildStats { considered: 4, rebuilt: 1, skipped: 3 };
+        assert_eq!(s.rebuilt_pct(), 25);
+        let z = RebuildStats::default();
+        assert_eq!(z.rebuilt_pct(), 0, "没考虑过就是 0");
+    }
+
+    /// **一个真实场景：多数节点不变时开销很小**。
+    #[test]
+    fn real_scene_rebuilds_few() {
+        let mut objs = [RenderObject::default(); 10];
+        let mut ws = [wnode(false); 10];
+        ws[3].dirty = true;
+        let s = rebuild_objects(&mut objs, &ws, &[], &[]);
+        assert_eq!(s.considered, 10);
+        assert_eq!(s.rebuilt, 1);
+        assert_eq!(s.rebuilt_pct(), 10);
+        assert!(objs[3].rebuilt);
     }
 
 }
