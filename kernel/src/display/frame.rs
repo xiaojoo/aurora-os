@@ -45,8 +45,23 @@ pub enum FrameError {
 }
 
 /// 一个已映射、已核对过几何的帧缓冲。
+/// ADR-526: 已映射的显存基址与长度。
+///
+/// 实测（ADR-524/525）：Frame::init() 里的 MmioRegion::map() 要建约 1000 个
+/// 页表项（4 MB），单次约 18 ms；而 init() 在整个内核里被调 8 处。
+/// 空提交实验证明那 18 ms 就是它。
+///
+/// 本片不改 mm（AGENTS.md 硬约束 1）—— 只在这里缓存已映射的基址，
+/// 命中就不再 map()。
+static MAPPED_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MAPPED_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 pub struct Frame {
-    region: MmioRegion,
+
+    /// **ADR-526**：显存的已映射基址（不再持有 MmioRegion）。
+    base: u64,
+    /// 可用窗口长度。
+    region_len: usize,
     info: FbInfo,
     /// memmap 里那段物理区间，映射的就是它
     pa: u64,
@@ -161,17 +176,40 @@ impl Frame {
             return Err(FrameError::BadGeometry { need, have: len, pitch: info.pitch, height: info.height });
         }
         let pages = ((need + (crate::mm::PAGE as u64 - 1)) / crate::mm::PAGE as u64) as usize;
-        let region = MmioRegion::map(pa, (pages * crate::mm::PAGE) as usize).map_err(FrameError::Map)?;
+        // ADR-526: 先查缓存。命中就不再建 1000 个页表项。
+        let (base, region_len) = {
+            use core::sync::atomic::Ordering;
+            let b0 = MAPPED_BASE.load(Ordering::Acquire);
+            let l0 = MAPPED_LEN.load(Ordering::Relaxed);
+            let cached: Option<(u64, usize)> = if b0 != 0 { Some((b0, l0)) } else { None };
+            match cached {
+                Some((b, l)) => (b, l),
+                None => {
+                    let r = MmioRegion::map(pa, (pages * crate::mm::PAGE) as usize)
+                        .map_err(FrameError::Map)?;
+                    let b = r.base();
+                    let l = r.len();
+                    // 不能让 r drop —— drop 会解除映射。
+                    core::mem::forget(r);
+                    {
+                        use core::sync::atomic::Ordering;
+                        MAPPED_LEN.store(l, Ordering::Relaxed);
+                        MAPPED_BASE.store(b, Ordering::Release);
+                    }
+                    (b, l)
+                }
+            }
+        };
         // 对账：Limine 的地址与 HHDM+pa、与我们自己映射的 VA 各差多少。
         // 只测量、不据此决定要不要映射——映射已经按物理区间做了。
         let hhdm = crate::limine::hhdm_offset();
-        let ours = region.base();
+        let ours = base;
         let limine_is_hhdm = hhdm != 0 && info.limine_address == hhdm + pa;
         let limine_is_ours = info.limine_address == ours;
         // **不 deref 那个地址去"试试看"**：§236 记过顺着叶子 deref 把内核打挂的现场
         // （run-943，cr2 落在 RAM 之外）。问页表要答案，不要问硬件。
         let limine_mapped_in_ours = crate::mm::is_mapped(info.limine_address);
-        Ok(Self { region, info, pa, len, limine_is_hhdm, limine_is_ours, limine_mapped_in_ours, db: false, dirty: core::cell::Cell::new(false) })
+        Ok(Self { base, region_len, info, pa, len, limine_is_hhdm, limine_is_ours, limine_mapped_in_ours, db: false, dirty: core::cell::Cell::new(false) })
     }
 
     /// 几何装得下 back buffer 吗（**只读**，不真的开）。
@@ -226,7 +264,7 @@ impl Frame {
                     let row = &BACK[y * w..(y + 1) * w];
                     if self.info.bpp == 32 {
                         // 快路径：整行一次搬（32bpp 的像素值就是 `u32`，与 BACK 同宽）。
-                        let _ = self.region.write_slice(y * self.info.pitch as usize, row);
+                        Self::write_row(self.base, y * self.info.pitch as usize, row, self.region_len);
                     } else {
                         // 24/16bpp：逐像素写。**必须分档**——`write_slice` 会把 32 位字
                         // 写进窄像素的显存，每行错位且不报错（比拒绝更
@@ -265,6 +303,59 @@ impl Frame {
             }
         }
     }
+    /// **ADR-526**：把一行写到显存基址的给定偏移。
+    ///
+    /// 它取代了 `MmioRegion::write_slice()` —— 后者需要 `MmioRegion` 实体，
+    /// 而本片不再持有它（那样才能缓存基址）。
+    ///
+    /// 边界检查与 `write_slice` 同一口径：偏移 4 字节对齐、不越窗口。
+    /// **ADR-526**：以下四个取代 `MmioRegion` 的读写方法。
+    ///
+    /// 它们与原方法**同一口径**：偏移对齐、不越窗口、
+    /// 超界返 `FrameError::Map`（与原来 `map_err(FrameError::Map)` 一致）。
+    fn write_u8(base: u64, off: usize, v: u8, len: usize) -> Result<(), FrameError> {
+        if off + 1 > len { return Err(FrameError::Map(crate::bus::hw::HwError::OutOfRange)); }
+        unsafe { core::ptr::write_volatile((base + off as u64) as *mut u8, v) };
+        Ok(())
+    }
+
+    fn write_u16(base: u64, off: usize, v: u16, len: usize) -> Result<(), FrameError> {
+        if off % 2 != 0 || off + 2 > len { return Err(FrameError::Map(crate::bus::hw::HwError::OutOfRange)); }
+        unsafe { core::ptr::write_volatile((base + off as u64) as *mut u16, v) };
+        Ok(())
+    }
+
+    fn write_u32(base: u64, off: usize, v: u32, len: usize) -> Result<(), FrameError> {
+        if off % 4 != 0 || off + 4 > len { return Err(FrameError::Map(crate::bus::hw::HwError::OutOfRange)); }
+        unsafe { core::ptr::write_volatile((base + off as u64) as *mut u32, v) };
+        Ok(())
+    }
+
+    fn read_u8(base: u64, off: usize, len: usize) -> Result<u8, FrameError> {
+        if off + 1 > len { return Err(FrameError::Map(crate::bus::hw::HwError::OutOfRange)); }
+        Ok(unsafe { core::ptr::read_volatile((base + off as u64) as *const u8) })
+    }
+
+    fn read_u16(base: u64, off: usize, len: usize) -> Result<u16, FrameError> {
+        if off % 2 != 0 || off + 2 > len { return Err(FrameError::Map(crate::bus::hw::HwError::OutOfRange)); }
+        Ok(unsafe { core::ptr::read_volatile((base + off as u64) as *const u16) })
+    }
+
+    fn read_u32(base: u64, off: usize, len: usize) -> Result<u32, FrameError> {
+        if off % 4 != 0 || off + 4 > len { return Err(FrameError::Map(crate::bus::hw::HwError::OutOfRange)); }
+        Ok(unsafe { core::ptr::read_volatile((base + off as u64) as *const u32) })
+    }
+    fn write_row(base: u64, off: usize, src: &[u32], region_len: usize) {
+        let bytes = src.len() * 4;
+        if off % 4 != 0 || off + bytes > region_len {
+            return;
+        }
+        // SAFETY: `off + bytes <= region_len` 已在上面检过，
+        // 而 `region_len` 来自建区时向上取整的整页映射。
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), (base + off as u64) as *mut u32, src.len());
+        }
+    }
     #[inline]
     fn back_idx(&self, x: u64, y: u64) -> usize {
         (y * self.info.width + x) as usize
@@ -276,7 +367,7 @@ impl Frame {
 
     /// (物理基址, memmap 长度, Limine 给的原样地址, 我们的窗口基址)——日志与对账都要用。
     pub fn addrs(&self) -> (u64, u64, u64, u64) {
-        (self.pa, self.len, self.info.limine_address, self.region.base())
+        (self.pa, self.len, self.info.limine_address, self.base)
     }
 
     /// Limine 地址与两种"应该等于"的关系读数。
@@ -368,13 +459,13 @@ impl Frame {
     #[inline]
     fn write_pixel(&self, off: usize, packed: u32) -> Result<(), FrameError> {
         match self.info.bpp {
-            32 => self.region.write32(off, packed).map_err(FrameError::Map),
+            32 => Self::write_u32(self.base, off, packed, self.region_len),
             24 => {
-                self.region.write8(off, packed as u8).map_err(FrameError::Map)?;
-                self.region.write8(off + 1, (packed >> 8) as u8).map_err(FrameError::Map)?;
-                self.region.write8(off + 2, (packed >> 16) as u8).map_err(FrameError::Map)
+                Self::write_u8(self.base, off, packed as u8, self.region_len)?;
+                Self::write_u8(self.base, off + 1, (packed >> 8) as u8, self.region_len)?;
+                Self::write_u8(self.base, off + 2, (packed >> 16) as u8, self.region_len)
             }
-            16 => self.region.write16(off, packed as u16).map_err(FrameError::Map),
+            16 => Self::write_u16(self.base, off, packed as u16, self.region_len),
             // 进不来：`init()` 已经用 `SUPPORTED_BPPS` 挡过了。留一条显式的
             // 失败而不是 `unreachable!()`——后者在 no_std 里会变成 panic 路径。
             _ => Err(FrameError::UnsupportedMode {
@@ -413,7 +504,7 @@ impl Frame {
         if self.db {
             return Ok(unsafe { BACK[self.back_idx(x, y)] });
         }
-        self.region.read32(off).map_err(FrameError::Map)
+        Self::read_u32(self.base, off, self.region_len)
     }
 
     /// 直接读**真实显存**，绕过 back buffer。
@@ -428,14 +519,14 @@ impl Frame {
         }
         let off = (y * self.info.pitch + x * u64::from(self.info.bpp / 8)) as usize;
         match self.info.bpp {
-            32 => self.region.read32(off).map_err(FrameError::Map),
+            32 => Self::read_u32(self.base, off, self.region_len),
             24 => {
-                let b0 = self.region.read8(off).map_err(FrameError::Map)?;
-                let b1 = self.region.read8(off + 1).map_err(FrameError::Map)?;
-                let b2 = self.region.read8(off + 2).map_err(FrameError::Map)?;
+                let b0 = Self::read_u8(self.base, off, self.region_len)?;
+                let b1 = Self::read_u8(self.base, off + 1, self.region_len)?;
+                let b2 = Self::read_u8(self.base, off + 2, self.region_len)?;
                 Ok(u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16))
             }
-            16 => self.region.read16(off).map(|v| u32::from(v)).map_err(FrameError::Map),
+            16 => Self::read_u16(self.base, off, self.region_len).map(u32::from),
             _ => Err(FrameError::UnsupportedMode { bpp: self.info.bpp, memory_model: self.info.memory_model }),
         }
     }
