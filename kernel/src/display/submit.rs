@@ -241,6 +241,17 @@ pub fn present_rects(
         }
         k += 1;
     }
+    // **ADR-480 诊断**：moved=0 时把三个尺寸打出来，定位「为什么一个像素都没搬」。
+    if moved == 0 {
+        crate::log_info!(
+            "present_rects: moved=0 rects={} surf={}x{} fw={} fh={} r0=({},{},{}x{})",
+            rects.len(), info.width, info.height, fw, fh,
+            rects.first().map(|r| r.x).unwrap_or(0),
+            rects.first().map(|r| r.y).unwrap_or(0),
+            rects.first().map(|r| r.w).unwrap_or(0),
+            rects.first().map(|r| r.h).unwrap_or(0),
+        );
+    }
     f.present();
     PRESENTS.fetch_add(1, Ordering::Relaxed);
     PRESENT_BYTES.fetch_add(moved, Ordering::Relaxed);

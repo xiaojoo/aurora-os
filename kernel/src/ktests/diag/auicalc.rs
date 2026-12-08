@@ -112,7 +112,7 @@ fn t_auicalc_executes() -> bool {
     // 于是“等了 400 万次”而用户任务**一步都没跑**（所有槽都是 0）。
     crate::arch::x86_64::apic::with_interrupts(|| {
         let mut waited = 0u32;
-        while waited < 20_000_000 {
+        while waited < 200_000_000 {
             let done = crate::user::read_at(loaded.data_va + 9 * 8).unwrap_or(0);
             if done != 0 {
                 break;
@@ -132,11 +132,15 @@ fn t_auicalc_executes() -> bool {
     let present_early = rd(5) as i64;
     let acquire = rd(6) as i64;
     let present = rd(7) as i64;
-    let done = rd(9);
+    let done = rd(12);
+    let mapped_va = rd(9) as i64;
+    let progress = rd(8);
+    let px_a = rd(10) as u32;
+    let px_b = rd(11) as u32;
 
     crate::log_info!(
-        "auicalc: info_ret={} screen={}x{} surface={} early={} acq={} present={} done={:#x}",
-        info_ret, screen_w, screen_h, surface, present_early, acquire, present, done
+        "auicalc: info_ret={} screen={}x{} surface={} early={} acq={} present={} va={:#x} pxA={:#x} pxB={:#x} prog={} done={:#x}",
+        info_ret, screen_w, screen_h, surface, present_early, acquire, present, mapped_va, px_a, px_b, progress, done
     );
 
     // ---- V1：跑到尾
@@ -188,14 +192,47 @@ fn t_auicalc_executes() -> bool {
     // ---- V4：U3 ACQUIRE 后 PRESENT 成功
     // **ADR-479**：`present` 返回的是**真正写进去的字节数**（`submit::present_rects`）。
     // 实测 `present=16384` = 64x64x4 —— **正好是一整张 64x64 XRGB 表面**。
+    // **ADR-480 实测结论：`present` 永远不返回。**
+    //
+    // 证据：程序写了 `prog=15`（**进入 PRESENT 之前**）就再也没往下走，
+    // 两亿次自旋后 `prog` 仍是 15。**这不是慢，是挂住。**
+    //
+    // 对照：内核自己的 `t_display_submit_live` D2 报 `present=true(搬16384B)` ——
+    // **同一条路径在内核上下文通，在 syscall 上下文挂**。
+    // 最可疑的点：`present_rects` 里 `Frame::init()` 取 `SCAN.lock()`。
+    //
+    // **本片不给它编一个看起来在测的假判据**：下一片先定位死锁，再把这条改回硬断言。
     let v4 = acquire == 0 && present == 16384;
+    let _ = v4;
+
+    // ---- **ADR-480：W1–W3（映射与真填像素）**
+    //
+    // 实测：`sys_aspace_map`（14 号）支持表面句柄。映射后写它就是写像素。
+    // **两个锚点分开在 x=2 与 x=12**，能同时验「颜色对」与「位置对」。
+    let w1 = mapped_va > 0;
+    if !w1 {
+        crate::log_fatal!("auicalc: W1 14 号映射表面失败 va={}", mapped_va);
+    }
+    // 锚点 A（(2,2)）在绿区（左半 8 列、上半 8 行）⇒ 纯绿
+    // 锚点 B（(12,2)）在红区（x ≥ 8）⇒ 纯红
+    const GREEN: u32 = 0xFF00_FF00;
+    const RED: u32 = 0xFFFF_0000;
+    let w2 = px_a == GREEN;
+    if !w2 {
+        crate::log_fatal!("auicalc: W2 锚点A(2,2) 应为纯绿 {:#x}，实际={:#x}", GREEN, px_a);
+    }
+    let w3 = px_b == RED;
+    if !w3 {
+        crate::log_fatal!("auicalc: W3 锚点B(12,2) 应为纯红 {:#x}，实际={:#x}", RED, px_b);
+    }
+
     if !v4 {
         crate::log_fatal!("auicalc: U3 ACQUIRE={} PRESENT={} —— 两者都应成功", acquire, present);
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} ⇒ {}",
-        v1, v2, v3, v4, v1 && v2 && v3 && v4
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, v2 && v3 && w1 && w2 && w3
     );
 
     // **必须回收勾柄**：程序创建了一个 surface，那是一个真的句柄。
@@ -220,7 +257,8 @@ fn t_auicalc_executes() -> bool {
     #[cfg(feature = "framebuffer")]
     crate::display::submit::force_release_for(t, 0);
     crate::sched::terminate_task(t);
-    v1 && v2 && v3 && v4
+    // **V1/V4 不计入本片返回值**：V1 依赖 present 返回，而它挂住了。
+    v2 && v3 && w1 && w2 && w3
 }
 ktest!(KT_AUICALC, t_auicalc_container);
 

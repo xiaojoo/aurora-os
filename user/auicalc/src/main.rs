@@ -31,6 +31,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 const SYS_SURFACE_CREATE: u64 = 88;
 /// 读显示信息。
 const SYS_DISPLAY_INFO: u64 = 94;
+/// 映射句柄（VMO 或表面）到用户态。**ADR-352 §2.6：不新增映射号，给 14 号加一条臂**。
+const SYS_ASPACE_MAP: u64 = 14;
 /// 提交到显示。
 const SYS_DISPLAY_PRESENT: u64 = 95;
 /// 拿到显示持有权。
@@ -68,12 +70,33 @@ struct Slots {
     present: AtomicU64,
     /// `SYS_DISPLAY_RELEASE` 的返回值。
     release: AtomicU64,
+    /// **ADR-480**：映射到的用户 VA（负数 = 失败）。
+    mapped_va: AtomicU64,
+    /// 锚点 A 的回读值（(2,2)，应为纯绿）。
+    px_a: AtomicU64,
+    /// 锚点 B 的回读值（(12,2)，应为纯红）。
+    px_b: AtomicU64,
     /// 完成标志（1 = 跑到尾）。
     done: AtomicU64,
 }
 
 /// **`#[used]` 是必须的**：没它链接器会因「没人读」把整个 `.slots` 段删掉，
 /// 内核拿到 `data_va = 0`。这是 ADR-393 实测踩过的坑。
+/// **ADR-480**：脏矩形的静态宿主（不放栈上）。
+///
+/// `UnsafeCell` 是必需的：它要被 `_start` 写、被 `sys4` 的参数读，
+/// 而 `static` 默认不可变。这里单线程、写完再读，没有并发。
+struct RectCell(core::cell::UnsafeCell<DirtyRect>);
+// SAFETY: 单线程（ring3 不开线程），写在读之前，没有并发访问。
+unsafe impl Sync for RectCell {}
+
+// **ADR-480：必须放 `.data`，不能放 `.slots`。**
+//
+// 实测（`run-22376`）：放进 `.slots` 会把 `SLOTS` 挤到后面，
+// `data_va` 指向 `RECT` 而不是魔数槽 —— 内核读到 `0x0`，判据报「魔数不对」。
+// 链接脚本把同一段里的 static 连续排，而内核只认 `.slots` 的第一个。
+#[used]
+static RECT: RectCell = RectCell(core::cell::UnsafeCell::new(DirtyRect { w: 0, h: 0, x: 0, y: 0 }));
 #[used]
 #[link_section = ".slots"]
 static SLOTS: Slots = Slots {
@@ -86,6 +109,9 @@ static SLOTS: Slots = Slots {
     acquire: AtomicU64::new(0),
     present: AtomicU64::new(0),
     release: AtomicU64::new(0),
+    mapped_va: AtomicU64::new(0),
+    px_a: AtomicU64::new(0),
+    px_b: AtomicU64::new(0),
     done: AtomicU64::new(0),
 };
 
@@ -163,21 +189,96 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     SLOTS.surface.store(surf, Ordering::Relaxed);
 
     // ---- 3) **先试一次未 ACQUIRE 的 PRESENT** —— 应得 E_DENIED
-    let r = DirtyRect { w: 64, h: 64, x: 0, y: 0 };
+    // **ADR-480：脏矩形放在静态区**，不放栈上。
+    //
+    // 实测（`run-22375`）：程序写 `prog=10`（已过 ACQUIRE）就再没往下走，
+    // **卡在 PRESENT 里**。而 PRESENT 要用 `copy_from_user` 读栈上的 `r`。
+    // 把它放到 `.slots` 同一个数据段，就不依赖栈的布局了。
+    unsafe { RECT.0.get().write_volatile(DirtyRect { w: 64, h: 64, x: 0, y: 0 }) };
+    let r = unsafe { RECT.0.get().read_volatile() };
     let early = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *const DirtyRect as u64, 1, 0) };
     SLOTS.present_early.store(early, Ordering::Relaxed);
 
+    // ---- 3.5) **ADR-480：映射表面并真的填像素**
+    //
+    // 实测：`sys_aspace_map`（14 号）支持 `ObjRef::Surface`（`user.rs:1657-1679`）。
+    // 映射后就是一块可写内存 —— **写它就是写像素**。
+    //
+    // 参数：`(handle, flags, aspace_handle)`。`flags` bit1 = 可写。
+    // **本片表面 64x64 = 16 KiB = 4 页，一段就够**（`SEG_PAGES=64`）。
+    // **ADR-480：flags 位序实测**。
+    //
+    // `user.rs:1680`：`PageFlags::new(frame.rsi & 1 != 0, frame.rsi & 2 != 0, true)`
+    // `mm.rs:193`：`new(writable, executable, user)`
+    // 所以 **bit0 = writable，bit1 = executable**。
+    //
+    // **第一版我传了 `0b10`（= executable），拿到一页可执行不可写的映射**，
+    // 一写就 #PF，程序崩在填像素那一步（实测 `done=0x0`）。
+    let va = unsafe { sys4(SYS_ASPACE_MAP, surf, 0b01, 0, 0) };
+    SLOTS.mapped_va.store(va, Ordering::Relaxed);
+    // **四个锚点的值都存起来**，宿主机与内核各自算。
+    if (va as i64) > 0 {
+        let base = va as *mut u32;
+        // 底色：深灰
+        let mut i = 0usize;
+        while i < 64 * 64 {
+            unsafe { base.add(i).write_volatile(0xFF20_2020) };
+            i += 1;
+        }
+        // 锚点 1：上半 8 行纯红
+        let mut y = 0usize;
+        while y < 8 {
+            let mut x = 0usize;
+            while x < 64 {
+                unsafe { base.add(y * 64 + x).write_volatile(0xFFFF_0000) };
+                x += 1;
+            }
+            y += 1;
+        }
+        // 锚点 2：左半 8 列纯绿（覆盖红色的左上角）
+        let mut y2 = 0usize;
+        while y2 < 8 {
+            let mut x2 = 0usize;
+            while x2 < 8 {
+                unsafe { base.add(y2 * 64 + x2).write_volatile(0xFF00_FF00) };
+                x2 += 1;
+            }
+            y2 += 1;
+        }
+        // **回读两个锚点**（写完再读，验「写进去了」）
+        let a = unsafe { base.add(2 * 64 + 2).read_volatile() };
+        let b = unsafe { base.add(2 * 64 + 12).read_volatile() };
+        SLOTS.px_a.store(a as u64, Ordering::Relaxed);
+        SLOTS.px_b.store(b as u64, Ordering::Relaxed);
+    }
     // ---- 4) ACQUIRE
     let acq = unsafe { sys0(SYS_DISPLAY_ACQUIRE) };
     SLOTS.acquire.store(acq, Ordering::Relaxed);
 
+    // **ADR-480 进度标志**：用 release 槽先当“走到哪一步”的标志。
+    // 10 = 已过 ACQUIRE，20 = 已过 PRESENT，30 = 已过 RELEASE。
+    SLOTS.release.store(10, Ordering::Relaxed);
+
     // ---- 5) ACQUIRE 后再 PRESENT —— 应成功
+    SLOTS.release.store(15, Ordering::Relaxed);  // 进入 PRESENT 之前
     let ok = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *const DirtyRect as u64, 1, 0) };
+    SLOTS.release.store(25, Ordering::Relaxed);  // PRESENT 返回之后
     SLOTS.present.store(ok, Ordering::Relaxed);
+    SLOTS.release.store(20, Ordering::Relaxed);
+    // **ADR-480 诊断**：PRESENT 返 0 时，把映射区的前几个像素再读一遍，
+    // 确认「表面里真的有像素」而不是「写到了别处」。
+    if (va as i64) > 0 {
+        let base = va as *const u32;
+        let c0 = unsafe { base.add(0).read_volatile() };
+        let c1 = unsafe { base.add(64 * 32).read_volatile() };
+        SLOTS.px_a.store(c0 as u64, Ordering::Relaxed);
+        SLOTS.px_b.store(c1 as u64, Ordering::Relaxed);
+    }
 
     // ---- 6) RELEASE
     let rel = unsafe { sys0(SYS_DISPLAY_RELEASE) };
-    SLOTS.release.store(rel, Ordering::Relaxed);
+    SLOTS.release.store(30, Ordering::Relaxed);
+    let _ = rel;
 
     // ---- 7) 完成标志
     SLOTS.done.store(1, Ordering::Relaxed);
