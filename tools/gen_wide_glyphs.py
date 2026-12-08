@@ -183,6 +183,7 @@ def main():
     # **ADR-564：同时写两份。**
     write_aui_text(all_cps, font)
     write_kernel(all_cps, font, extra=load_kernel_cps())
+    write_kernel_body(all_cps, font, extra=load_body_cps())
     print("两份已同步写入。")
     return 0
 
@@ -281,6 +282,57 @@ def write_kernel(all_cps, font, extra):
     new_lines = lines[:si] + block.split(chr(10)) + lines[ei+1:]
     src.write_text(chr(10).join(new_lines), encoding="utf-8", newline=chr(10))
     print(f"kernel: {len(merged)} 项")
+
+
+def load_body_cps():
+    # **ADR-568**：读正文表 `WIDE_BODY_CP` 的现有码点。
+    k = ROOT / "kernel" / "src" / "display" / "fbcon.rs"
+    if not k.exists():
+        return []
+    t = k.read_text(encoding="utf-8", errors="replace")
+    i = t.find("const WIDE_BODY_CP:")
+    if i < 0:
+        return []
+    j = t.find("];", i)
+    out = []
+    for tok in t[i:j].replace(",", " ").split():
+        if tok.startswith("0x"):
+            try:
+                out.append(int(tok, 16))
+            except ValueError:
+                pass
+    return out
+
+
+def write_kernel_body(all_cps, font, extra):
+    # **ADR-568**：写 `WIDE_BODY_CP` + `FONT_BODY_WIDE`（正文字号）。
+    #
+    # 为什么要它：ADR-567 实测发现 `put_char` 走的是
+    # `ch_ink` → `WIDE_BODY_CP`（848 项），**而不是** `WIDE_UI_CP`（3788）。
+    # 所以前几轮扩的是界面字号，正文一直只能显示 848 个字。
+    merged = sorted(set(all_cps) | set(extra))
+    rows = []
+    for cp in merged:
+        w = glyph_words(font, chr(cp))
+        rows.append("    [" + ", ".join(f"0x{v:016X}" for v in w) + "],")
+    body = chr(10).join(rows)
+    cp_list = ("," + chr(10) + "    ").join(
+        ", ".join(f"0x{c:04X}" for c in merged[i:i+10])
+        for i in range(0, len(merged), 10))
+
+    src = ROOT / "kernel" / "src" / "display" / "fbcon.rs"
+    t = src.read_text(encoding="utf-8")
+    lines = t.split(chr(10))
+    si = next(i for i, l in enumerate(lines) if l.startswith("const WIDE_BODY_CP:"))
+    wi = next(i for i, l in enumerate(lines) if l.startswith("const FONT_BODY_WIDE:"))
+    ei = next(i for i in range(wi + 1, len(lines)) if lines[i].strip() == "];")
+    block = (f"const WIDE_BODY_CP: [u32; {len(merged)}] = [" + chr(10)
+        + "    " + cp_list + "," + chr(10) + "];" + chr(10) + chr(10)
+        + f"const FONT_BODY_WIDE: [[u64; 16]; {len(merged)}] = [" + chr(10)
+        + body + chr(10) + "];" + chr(10))
+    new_lines = lines[:si] + block.split(chr(10)) + lines[ei+1:]
+    src.write_text(chr(10).join(new_lines), encoding="utf-8", newline=chr(10))
+    print(f"kernel body: {len(merged)} 项")
 
 
 if __name__ == "__main__":
