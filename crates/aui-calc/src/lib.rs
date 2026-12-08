@@ -565,6 +565,59 @@ fn key_cells(at: Rect) -> Option<aui_core::Placement> {
     .ok()
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-596：G11 第二条的**真实读数**（AUI §10.1）
+//
+// ## ADR-595 留下的问题
+//
+// **三条判据都实现了，但一条都没量过真实系统。**
+//
+// ## 本片量第二条（present 搬运 < 整帧 1/10）
+//
+// **为什么只量这一条**：
+//
+// | 判据 | 能不能在宿主上量 |
+// |---|---|
+// | 合成耗时 | ❌ **需要时钟** —— 宿主上的毫秒数不代表内核 |
+// | **present 字节** | ✅ **纯数字，与宿主无关** |
+// | 空闲写入 | ❌ **需要真实事件循环** |
+//
+// ## 它做什么
+//
+// **跑一次真实的 `render_calc_frame`，拿 `CalcFrame` 的两个数，
+// 填进 `FrameBudget`，然后用 `present_ok` 判。**
+//
+// ## **为什么要 `CalcFrame` 而不是直接算**
+//
+// **因为那两个数已经在那里了（ADR-585），重算一遍只会多一处可以写错。**
+
+/// **ADR-596**：把一次真实绘制的读数填进 G11 判据。
+///
+/// **返回 `None` 表示本帧无需重绘**（与 `render_calc_frame` 一致）。
+pub fn g11_budget_of(f: &CalcFrame, full_frame_bytes: u64) -> Option<aui_core::FrameBudget> {
+    // **无需重绘时没有帧可量**
+    if f.repainted == 0 {
+        return None;
+    }
+    Some(aui_core::FrameBudget {
+        // **合成耗时在宿主上没意义** —— 填 0 但不用它做判据
+        compose_ms: 0,
+        // **真正写入的像素 × 4 字节**
+        present_bytes: f.written.saturating_mul(4),
+        full_frame_bytes,
+    })
+}
+
+/// **ADR-596**：一帧的真实 present 比例读数**（百分比）**。
+///
+/// **它与 `g11_budget_of` 分开**：一个填判据，一个给人看。
+pub fn present_pct_of(f: &CalcFrame, full_frame_bytes: u64) -> u32 {
+    match g11_budget_of(f, full_frame_bytes) {
+        Some(b) => b.present_pct(),
+        None => 0,
+    }
+}
+
 /// 计算器界面的固定尺寸。
 pub const WIN_W: u16 = 240;
 /// 窗口高度。
@@ -1512,6 +1565,84 @@ mod tests {
         for i in 0..n {
             assert_ne!(out[i].key, 0, "下标 {} 的 key 是 0", i);
         }
+    }
+
+
+    // ---- **ADR-596：G11 第二条的真实读数** ----
+
+    fn full_frame_bytes() -> u64 {
+        (WIN_W as u64) * (WIN_H as u64) * 4
+    }
+
+    /// **同一状态 ⇒ 无帧 ⇒ `None`**。
+    #[test]
+    fn no_change_means_no_budget() {
+        let c = Calc::new();
+        let a = draw(calc_win(), &c, 0, 0xFFFFFF, 0x333333);
+        let b = draw(calc_win(), &c, 0, 0xFFFFFF, 0x333333);
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut on = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 32];
+        let mut nn = on;
+        let mut d = [aui_core::Diff::Same; 32];
+        let mut rp = [aui_widgets::Repaint { index: 0, rect: calc_win() }; 32];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let r = render_calc_frame(&a, &b, &mut t, &mut on, &mut nn, &mut d, &mut rp);
+        assert!(r.is_none(), "无变化时没有帧");
+    }
+
+    /// **真实一帧的 present 比例必须 < 10%**（G11 第二条）。
+    #[test]
+    fn real_frame_present_ratio_meets_g11() {
+        let c0 = Calc::new();
+        let a = draw(calc_win(), &c0, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut c1 = Calc::new();
+        c1.digit(7);
+        let b = draw(calc_win(), &c1, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut on = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 32];
+        let mut nn = on;
+        let mut d = [aui_core::Diff::Same; 32];
+        let mut rp = [aui_widgets::Repaint { index: 0, rect: calc_win() }; 32];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let f = render_calc_frame(&a, &b, &mut t, &mut on, &mut nn, &mut d, &mut rp)
+            .expect("按了键应有帧");
+        let budget = g11_budget_of(&f, full_frame_bytes()).expect("有帧就有预算");
+        // **这是 G11 第二条的真实读数**
+        let pct = budget.present_pct();
+        assert!(pct < 10, "真实 present 比例 {}% 必须 < 10%（G11 第二条）", pct);
+        assert!(budget.present_ok(), "G11 第二条必须通过");
+    }
+
+    /// **整帧搬运必须让判据红**（文档 745 行的负样本）。
+    #[test]
+    fn full_frame_present_fails_g11() {
+        let f = CalcFrame {
+            rects: 1,
+            repainted: 1,
+            // **整帧所有像素**
+            written: (WIN_W as u64) * (WIN_H as u64),
+            if_full: (WIN_W as u64) * (WIN_H as u64),
+        };
+        let budget = g11_budget_of(&f, full_frame_bytes()).unwrap();
+        assert!(!budget.present_ok(), "整帧搬运必须不通过 G11 第二条");
+        assert_eq!(budget.present_pct(), 100, "整帧搬运是 100%");
+    }
+
+    /// **`present_pct_of` 与 `g11_budget_of` 一致**。
+    #[test]
+    fn present_pct_of_matches_budget() {
+        let f = CalcFrame { rects: 1, repainted: 1, written: 100, if_full: 1000 };
+        let b = g11_budget_of(&f, 1000).unwrap();
+        assert_eq!(present_pct_of(&f, 1000), b.present_pct());
+    }
+
+    /// **无帧时 `present_pct_of` 返 0**。
+    #[test]
+    fn no_frame_means_zero_pct() {
+        let f = CalcFrame { rects: 0, repainted: 0, written: 0, if_full: 0 };
+        assert_eq!(present_pct_of(&f, 1000), 0);
     }
 
 }
