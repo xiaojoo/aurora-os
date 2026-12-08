@@ -184,6 +184,11 @@ def main():
     write_aui_text(all_cps, font)
     write_kernel(all_cps, font, extra=load_kernel_cps())
     write_kernel_body(all_cps, font, extra=load_body_cps())
+    # **ADR-569：资源文件也要同步**
+    write_hex_asset(ROOT / "kernel" / "assets" / "font16x16_body.hex",
+                   sorted(set(all_cps) | set(load_body_cps())), font)
+    write_hex_asset(ROOT / "kernel" / "assets" / "font16x16_ui.hex",
+                   all_cps, font)
     print("两份已同步写入。")
     return 0
 
@@ -333,6 +338,20 @@ def write_kernel_body(all_cps, font, extra):
     new_lines = lines[:si] + block.split(chr(10)) + lines[ei+1:]
     src.write_text(chr(10).join(new_lines), encoding="utf-8", newline=chr(10))
     print(f"kernel body: {len(merged)} 项")
+
+
+def write_hex_asset(path, all_cps, font):
+    # **ADR-569**：同时写资源文件。
+    #
+    # 实测：`kernel/assets/*.hex` 与代码里的表**不一致**，
+    # 而且**没有任何门禁或产品代码读它们** —— 它们是孤儿数据。
+    # 本片让生成器同时写，再加门禁比对。
+    lines = []
+    for cp in all_cps:
+        w = glyph_words(font, chr(cp))
+        lines.append(f"{cp:04X}: " + " ".join(f"{v:016X}" for v in w))
+    path.write_text(chr(10).join(lines) + chr(10), encoding="utf-8", newline=chr(10))
+    print(f"asset {path.name}: {len(all_cps)} 项")
 
 
 if __name__ == "__main__":

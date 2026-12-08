@@ -10537,6 +10537,68 @@ def check_glyph_coverage() -> list[str]:
         )
     return bad
 
+def check_glyph_assets() -> list[str]:
+    """**ADR-569**：字形资源文件与代码里的表必须一致。
+
+    实测：`kernel/assets/*.hex` 在版本库里，但**没有任何门禁或产品代码读它们**。
+    于是它们静静地与代码脱节：
+
+    | 资源 | 当时项数 | 代码里的表 | 当时项数 |
+    |---|---|---|---|
+    | `font16x16_body.hex` | 848 | `FONT_BODY_WIDE` | 3788 |
+    | `font16x16_ui.hex`   | 848 | `FONT_UI_WIDE`   | 3777 |
+
+    判据：每对的**码点序列必须逐项相等**。
+    """
+    bad: list[str] = []
+    pairs = [
+        ("kernel/assets/font16x16_body.hex", "const FONT_BODY_WIDE:"),
+        ("kernel/assets/font16x16_ui.hex", "const FONT_UI_WIDE:"),
+    ]
+    src = ROOT / "kernel" / "src" / "display" / "fbcon.rs"
+    if not src.exists():
+        return ["缺 kernel/src/display/fbcon.rs"]
+    code = src.read_text(encoding="utf-8", errors="replace")
+
+    import re
+    for rel, marker in pairs:
+        p = ROOT / rel
+        if not p.exists():
+            bad.append(f"缺 {rel}")
+            continue
+        # 资源文件的码点
+        at = p.read_text(encoding="utf-8", errors="replace")
+        a_cps = [int(m.group(1), 16) for m in re.finditer(r"^([0-9A-Fa-f]{2,5}):", at, re.M)]
+        # 代码表的码点：从 marker 往前找最近的 const WIDE_*_CP
+        i = code.find(marker)
+        if i < 0:
+            bad.append(f"{rel}：代码里找不到 {marker}")
+            continue
+        # 往前找 const WIDE_BODY_CP / WIDE_UI_CP 的声明
+        head = code[:i]
+        ci = max(head.rfind("const WIDE_BODY_CP:"), head.rfind("const WIDE_UI_CP:"))
+        if ci < 0:
+            bad.append(f"{rel}：代码里找不到对应的 WIDE_*_CP")
+            continue
+        cj = code.find("];", ci)
+        c_cps = [int(t, 16) for t in re.findall(r"0x([0-9A-Fa-f]{4,5})", code[ci:cj])]
+
+        if a_cps != c_cps:
+            only_a = [c for c in a_cps if c not in set(c_cps)]
+            only_c = [c for c in c_cps if c not in set(a_cps)]
+            d = ""
+            if only_a:
+                d += f" 仅资源有 {len(only_a)} 个；"
+            if only_c:
+                d += f" 仅代码有 {len(only_c)} 个；"
+            bad.append(
+                f"{rel}（{len(a_cps)} 项）与代码表（{len(c_cps)} 项）不一致"
+                + d
+                + " —— 用 python tools/gen_wide_glyphs.py --write 同步。"
+            )
+    return bad
+
+
 def check_ui_widgets() -> list[str]:
     """**ADR-460**：AUI 控件规格与清单双向对账（G7 前置）。
 
@@ -10801,6 +10863,8 @@ def do_check(elf: Path | None) -> int:
         "check-ui-widgets": lambda: check_ui_widgets(),
         # **ADR-560**：宽字形表覆盖率（§7.6：常用 3500 汉字）。
         "check-glyph-coverage": lambda: check_glyph_coverage(),
+        # **ADR-569**：字形资源文件与代码表一致。
+        "check-glyph-assets": lambda: check_glyph_assets(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),
