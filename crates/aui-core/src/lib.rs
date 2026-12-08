@@ -849,6 +849,95 @@ pub fn layout_grid(
     Ok(p)
 }
 
+/// 滚动容器：`Scroll`（AUI 文档 §7.4 第四个容器之一）。
+///
+/// ## 文档要求
+///
+/// > `Scroll`：视口 + 内容尺寸。
+/// > **滚动容器内容尺寸是显式属性。**
+///
+/// ## 为什么要单独一个函数而不能用 `layout_column`
+///
+/// **`layout_column` 把孩子全塞进可见区。** 而滚动要的是
+/// 「孩子按**内容尺寸**排，只把**视口内**那一段交给调用方」。
+///
+/// ## 三个参数的含义
+///
+/// | 参数 | 含义 |
+/// |---|---|
+/// | `viewport` | 屏幕上看得到的那一块 |
+/// | `content` | **内容总尺寸**（文档要求它是显式属性）|
+/// | `offset` | 滚动偏移（向下为正）|
+///
+/// ## 一个必须裁决的边界
+///
+/// **当 `content` 比 `viewport` 小时，滚动偏移应被归零。**
+///
+/// **否则调用方可以把一个比视口小的内容「滚出去」，那是不可达状态。**
+///
+/// ## 返回什么
+///
+/// **视口内孩子的矩形**（已应用偏移）。**视口外的孩子不返回** ——
+/// 它们被裁掉了，而 `Placement.len` 会小于孩子数。
+pub fn layout_scroll(
+    viewport: Rect,
+    pad: Padding,
+    content: (u16, u16),
+    offset: i32,
+    children: &[Child],
+) -> Result<Placement, LayoutError> {
+    if children.len() > MAX_CHILDREN {
+        return Err(LayoutError::TooManyChildren);
+    }
+    let vw = viewport.w.sub(pad.horizontal()).0;
+    let vh = viewport.h.sub(pad.vertical()).0;
+    // **内容比视口小 ⇒ 偏移归零**（不可达状态）
+    let max_off = if content.1 > vh { (content.1 - vh) as i32 } else { 0 };
+    let off = if offset < 0 {
+        0
+    } else if offset > max_off {
+        max_off
+    } else {
+        offset
+    };
+    let mut p = Placement::empty();
+    let mut i = 0usize;
+    let mut y = 0i32;
+    while i < children.len() {
+        let c = children[i];
+        // **每个孩子占内容宽度的一条**（高度取 `min`，默认 0）
+        let h = c.min.0;
+        let top = y - off;
+        let bot = top + h as i32;
+        // **完全在视口上方 ⇒ 跳过但不停**
+        // **完全在视口下方 ⇒ 后面的也都在下方，可以停**
+        if top >= vh as i32 {
+            break;
+        }
+        if bot > 0 && h > 0 {
+            // **上边界裁到视口内**
+            let clamped_top = if top < 0 { 0 } else { top };
+            let clamped_h = if bot > vh as i32 { vh as i32 - clamped_top } else { bot - clamped_top };
+            if clamped_h > 0 {
+                if let Some(slot) = p.rects.get_mut(i) {
+                    *slot = Rect {
+                        origin: Point {
+                            x: viewport.origin.x.add(pad.left),
+                            y: viewport.origin.y.add(pad.top).add(Px(clamped_top as u16)),
+                        },
+                        w: Px(vw),
+                        h: Px(clamped_h as u16),
+                    };
+                    p.len = i + 1;
+                }
+            }
+        }
+        y += h as i32;
+        i += 1;
+    }
+    Ok(p)
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -2043,6 +2132,78 @@ mod tests {
         assert_eq!(p.rects[2].origin.x.0, 60);
         assert_eq!(p.rects[3].origin.x.0, 0, "第 4 个换行回第 0 列");
         assert_eq!(p.rects[3].origin.y.0, 30, "第 4 个在第 2 行");
+    }
+
+
+    // ---- **ADR-590：滚动容器** ----
+
+    fn sch(h: u16) -> Child {
+        Child { flex: 0, min: Px(h), cross: None }
+    }
+
+    /// **内容比视口小 ⇒ 偏移归零**（不可达状态）。
+    #[test]
+    fn scroll_offset_clamps_when_content_fits() {
+        let vp = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(100) };
+        let kids = [sch(20), sch(20)];
+        // 内容高 40 < 视口 100，偏移 50 应被归零
+        let p = layout_scroll(vp, Padding::all(Px(0)), (100, 40), 50, &kids).unwrap();
+        assert_eq!(p.rects[0].origin.y.0, 0, "内容装得下时不能滚动");
+        assert_eq!(p.rects[1].origin.y.0, 20);
+    }
+
+    /// **偏移被限制在 [0, content - viewport]**。
+    #[test]
+    fn scroll_offset_is_clamped() {
+        let vp = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(50) };
+        let kids = [sch(30), sch(30), sch(30)];
+        // 内容高 90，视口 50 ⇒ 最大偏移 40
+        let p = layout_scroll(vp, Padding::all(Px(0)), (100, 90), 999, &kids).unwrap();
+        // 偏移 40：第一项 top = 0-40 = -40，底 30-40 = -10 → 完全在上方，跳过
+        // 第二项 top = 30-40 = -10，底 60-40 = 20 → 可见，裁到 [0,20]
+        assert!(p.len >= 1);
+        assert_eq!(p.rects[1].origin.y.0, 0, "第二项被裁到视口顶部");
+        assert_eq!(p.rects[1].h.0, 20, "只露出 20 高");
+    }
+
+    /// **负偏移被归零**。
+    #[test]
+    fn scroll_negative_offset_is_zero() {
+        let vp = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(50) };
+        let kids = [sch(30), sch(30)];
+        let p = layout_scroll(vp, Padding::all(Px(0)), (100, 90), -10, &kids).unwrap();
+        assert_eq!(p.rects[0].origin.y.0, 0, "负偏移应归零");
+    }
+
+    /// **视口外的孩子不返回**。
+    #[test]
+    fn scroll_outside_children_not_returned() {
+        let vp = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(30) };
+        let kids = [sch(20), sch(20), sch(20)];
+        // 视口 30：第一项 0-20 可见，第二项 20-40 部分可见，第三项 40-60 全在下方
+        let p = layout_scroll(vp, Padding::all(Px(0)), (100, 60), 0, &kids).unwrap();
+        assert!(p.len <= 2, "第三项应被裁掉，实际 len={}", p.len);
+    }
+
+    /// **内边距只减一次**。
+    #[test]
+    fn scroll_padding_applied_once() {
+        let vp = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(100) };
+        let kids = [sch(20)];
+        let p = layout_scroll(vp, Padding::all(Px(10)), (100, 100), 0, &kids).unwrap();
+        assert_eq!(p.rects[0].origin.x.0, 10, "应偏移内边距");
+        assert_eq!(p.rects[0].origin.y.0, 10);
+        assert_eq!(p.rects[0].w.0, 80, "宽度应减去左右内边距");
+    }
+
+    /// **零高孩子不产生矩形**（否则会有一堆 0 高垃圾）。
+    #[test]
+    fn scroll_zero_height_child_is_skipped() {
+        let vp = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(100) };
+        let kids = [sch(0), sch(20)];
+        let p = layout_scroll(vp, Padding::all(Px(0)), (100, 100), 0, &kids).unwrap();
+        assert_eq!(p.len, 2, "第二项下标仍是 1");
+        assert_eq!(p.rects[1].origin.y.0, 0, "零高项不占空间");
     }
 
 }
