@@ -393,7 +393,10 @@ fn t_auicalc_executes() -> bool {
 
 
     if !w3 {
-        crate::log_fatal!("auicalc: W3 左下(60,60) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_b);
+        // **ADR-657：这里原来打的是 `CALC_BG`，而判据是 `CALC_KEY`**。
+        // 实测：错误消息把期望值打成 0xff202020，而实际也是 0xff202020
+        // —— 看起来「相同却报错」，真相是期望值应为 0xff404040。
+        crate::log_fatal!("auicalc: W3 左下(60,60) 应为按键格色 {:#x}，实际={:#x}", CALC_KEY, px_b);
     }
 
     if !v4 {
