@@ -32,11 +32,22 @@ TARGET = ROOT / "crates" / "aui-text" / "src" / "font_ui.rs"
 
 # 系统字体候选（按优先级）。仓库里没有字体文件 —— 这是刻意的：
 # 字体是几十 MB 的二进制，不该进版本库。生成器在构建机上跑一次。
+# **ADR-561：只用自由许可字体。**
+#
+# **ADR-560 用了 `simsun.ttc` —— 那是微软系统字体，许可不明。**
+# 企业发布不能带不明许可的字形数据 —— 所以候选表里**不再包含任何系统商用字体**。
+#
+# | 字体 | 许可 | 能否派生位图 |
+# |---|---|---|
+# | Noto Sans SC | OFL-1.1 | ✅ |
+# | Source Han Sans / Serif | OFL-1.1 | ✅ |
+# | WenQuanYi Zen Hei | GPL-2.0 + font exception | ✅ |
 FONT_CANDIDATES = [
-    r"C:\Windows\Fonts\simsun.ttc",
-    r"C:\Windows\Fonts\msyh.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
+    r"C:\Windows\Fonts\NotoSansSC-Regular.otf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/opentype/source-han-sans/SourceHanSans-Regular.otf",
 ]
 
 PIX = 16
@@ -59,7 +70,14 @@ def glyph_words(font, ch):
     img = Image.new("L", (PIX, PIX), 0)
     d = ImageDraw.Draw(img)
     # anchor="lt" 让基线落在左上，与 16x16 格对齐
-    d.text((0, 0), ch, fill=255, font=font, anchor="lt")
+    # **ADR-561：垂直居中。**
+    #
+    # 实测：Noto Sans SC 的 bbox 是 `(0, 2, 16, 18)` —— 整体下移 2 像素，
+    # 直接用 `(0,0)` 会让所有字在格子里偏上。
+    # 所以按 bbox 的高度算一个偏移。
+    bb = d.textbbox((0, 0), ch, font=font, anchor="lt")
+    dy = (PIX - (bb[3] - bb[1])) // 2 - bb[1]
+    d.text((0, dy), ch, fill=255, font=font, anchor="lt")
     px = img.load()
     # **每行一个 u64**（与现有 `FONT_UI_WIDE: [[u64; 16]; N]` 一致）
     # bit 15 = 最左像素
@@ -93,9 +111,15 @@ def load_existing_cps():
     return out
 
 
-# 3500 常用汉字：按 GB2312 一级字库（3755 字）顺序取前 3500。
-# 用范围近似而不是硬编码一张 3500 行的表 —— 那张表本身就会成为维护负担。
-# GB2312 一级：区 16-55，位 1-94 ⇒ 16*94 = 3755 字。
+# **ADR-561：按频率取，不按字库顺序截断。**
+#
+# ADR-560 的错误：它按 GB2312 字库**顺序**取前 3500 个，
+# 结果「中」「字」这种最常用的字**不在里面**（实测：0x4E2D 不在）。
+#
+# 现在改为：**GB2312 一级全量 3755 字**。
+# 一级字库本身就是「常用字」的定义 —— 不再二次截断。
+#
+# GB2312 一级：区 16-55，位 1-94 ⇒ 3755 字。
 def gb2312_level1():
     cps = []
     for zone in range(16, 56):
@@ -109,6 +133,11 @@ def gb2312_level1():
     return cps
 
 
+def gb2312_level2():
+    """GB2312 二级（区 56-87）—— 不常用，不取。"""
+    return []
+
+
 # 非 CJK 符号（与现有表的 22 项一致）
 SYMBOLS = [0x00A7, 0x00B1, 0x00D7, 0x00F7, 0x2014, 0x2192, 0x21D2, 0x2212,
            0x2227, 0x2248, 0x2265, 0x2461, 0x25A0, 0x25B2, 0x25BC, 0x25C6,
@@ -119,7 +148,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--write", action="store_true")
-    ap.add_argument("--limit", type=int, default=3500)
+    ap.add_argument("--limit", type=int, default=3755)
     a = ap.parse_args()
 
     font, path = pick_font()
