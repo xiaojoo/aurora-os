@@ -391,6 +391,75 @@ pub fn frame(
     st
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-612：让 `frame()` 也能提交**（分两步的第一步）
+//
+// ## ADR-611 留下的两条路
+//
+// | 路径 | 三棵树 | 提交 |
+// |---|---|---|
+// | `render_frame`（calc）| ❌ 自己算 | ✅ |
+// | `frame`（本包）| ✅ | ❌ |
+//
+// ## **本片只做第一步**
+//
+// **新增一个 `frame_with_target`，而不改 `frame` 的签名。**
+//
+// **为什么不直接给 `frame` 加参数**：
+//
+// | 做法 | 风险 |
+// |---|---|
+// | 改 `frame` 的签名 | **它的 6 个测试都要改** |
+// | **新增 `frame_with_target`** | ✅ **零破坏** |
+//
+// **这是 ADR-611 方法论的直接延续。**
+//
+// ## 一个必须裁决的边界
+//
+// **只重绘「真的被重算的那几个对象」的矩形。**
+//
+// **而不是全部命令 —— 否则三棵树白建。**
+///
+/// ## 为什么要单独一个函数而不是给 `frame` 加 `Option`
+///
+/// **`frame` 的调用方不一定有 `PixelTarget`（比如只想知道有没有变化）。**
+/// **而一个 `Option<&mut T>` 会让签名变得难读，且强迫所有调用方多写一个 `None`。**
+pub fn frame_with_target<T: PixelTarget>(
+    old_view: aui_core::ViewTree,
+    new_view: aui_core::ViewTree,
+    widgets: &mut [aui_core::WidgetNode],
+    objects: &mut [RenderObject],
+    diffs: &mut [aui_core::Diff],
+    rects: &[Rect],
+    rgba: &[u32],
+    cmds: &[DrawCmd],
+    target: &mut T,
+) -> FrameStats {
+    // **先走三棵树**
+    let st = frame(old_view, new_view, widgets, objects, diffs, rects, rgba);
+    // **无变化 ⇒ 不提交**
+    if !st.dirty {
+        return st;
+    }
+    // **只重绘「真的被重算」的那几个对象的矩形**
+    let mut clips = [Rect::default(); 32];
+    let mut k = 0usize;
+    let mut i = 0usize;
+    while i < objects.len() && k < 32 {
+        if objects[i].rebuilt {
+            clips[k] = objects[i].rect;
+            k += 1;
+        }
+        i += 1;
+    }
+    // **一个都没重算 ⇒ 不提交**
+    if k == 0 {
+        return st;
+    }
+    let _ = execute_regions(target, cmds, &clips[..k]);
+    st
+}
+
 /// **ADR-607**：一个渲染对象**（第三棵树）**。
 ///
 /// **它是「发给绘制器的最终形式」** —— 比 `WidgetNode` 少了 `dirty`、
@@ -1928,6 +1997,81 @@ mod tests {
         );
         assert!(!s2.dirty, "第二帧没变，不应脏");
         assert_eq!(s2.objects_rebuilt, 0);
+    }
+
+
+    // ---- **ADR-612：`frame_with_target`** ----
+
+    fn tgt_rect(x: u16, y: u16, w: u16, h: u16) -> aui_core::Rect {
+        aui_core::Rect { origin: aui_core::Point { x: Px(x), y: Px(y) }, w: Px(w), h: Px(h) }
+    }
+
+    /// **无变化 ⇒ 一个像素都不写**。
+    #[test]
+    fn frame_with_target_no_change_writes_nothing() {
+        let mut buf = [0u32; 16 * 16];
+        let a = [vnode(aui_core::NodeKind::Text, 1)];
+        let b = [vnode(aui_core::NodeKind::Text, 1)];
+        let mut widgets = [aui_core::WidgetNode::default()];
+        let mut objects = [RenderObject::default()];
+        let mut diffs = [aui_core::Diff::Same];
+        let cmds = [aui_core::DrawCmd::FillRect { rect: tgt_rect(0, 0, 16, 16), rgba: 0xFF00FF00 }];
+        let mut t = MemoryTarget::new(&mut buf, 16, 16, 16);
+        let st = frame_with_target(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &[], &[], &cmds, &mut t,
+        );
+        assert!(!st.dirty);
+        assert!(buf.iter().all(|&p| p == 0), "无变化不应写入任何像素");
+    }
+
+    /// **有变化 ⇒ 真的写了像素**。
+    #[test]
+    fn frame_with_target_change_writes_pixels() {
+        let mut buf = [0u32; 16 * 16];
+        let a = [vnode(aui_core::NodeKind::Text, 1)];
+        let b = [vnode(aui_core::NodeKind::Text, 2)];
+        let mut widgets = [aui_core::WidgetNode::default()];
+        let mut objects = [RenderObject::default()];
+        let mut diffs = [aui_core::Diff::Same];
+        let r = [tgt_rect(0, 0, 16, 16)];
+        let c = [0xFF00FF00u32];
+        let cmds = [aui_core::DrawCmd::FillRect { rect: tgt_rect(0, 0, 16, 16), rgba: 0xFF00FF00 }];
+        let mut t = MemoryTarget::new(&mut buf, 16, 16, 16);
+        let st = frame_with_target(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &r, &c, &cmds, &mut t,
+        );
+        assert!(st.dirty);
+        assert!(buf.iter().any(|&p| p != 0), "有变化应写入像素");
+    }
+
+    /// **只重绘被重算的那一块**（三棵树的意义）。
+    #[test]
+    fn frame_with_target_clips_to_rebuilt() {
+        let mut buf = [0u32; 32 * 32];
+        // **两个节点，只有第二个变**
+        let a = [vnode(aui_core::NodeKind::Rect, 1), vnode(aui_core::NodeKind::Rect, 2)];
+        let b = [vnode(aui_core::NodeKind::Rect, 1), vnode(aui_core::NodeKind::Rect, 9)];
+        let mut widgets = [aui_core::WidgetNode::default(); 2];
+        let mut objects = [RenderObject::default(); 2];
+        let mut diffs = [aui_core::Diff::Same; 2];
+        // **两个矩形：左半与右半**
+        let r = [tgt_rect(0, 0, 16, 32), tgt_rect(16, 0, 16, 32)];
+        let c = [0xFF0000FFu32, 0xFF0000FFu32];
+        // **两条命令：各填一半**
+        let cmds = [
+            aui_core::DrawCmd::FillRect { rect: tgt_rect(0, 0, 16, 32), rgba: 0xFF0000FF },
+            aui_core::DrawCmd::FillRect { rect: tgt_rect(16, 0, 16, 32), rgba: 0xFF0000FF },
+        ];
+        let mut t = MemoryTarget::new(&mut buf, 32, 32, 32);
+        frame_with_target(
+            aui_core::ViewTree::new(&a), aui_core::ViewTree::new(&b),
+            &mut widgets, &mut objects, &mut diffs, &r, &c, &cmds, &mut t,
+        );
+        // **只有第二个对象被重算 ⇒ 只有右半被写**
+        assert!(buf[0] == 0, "左半不应被写");
+        assert!(buf[16] != 0, "右半应被写");
     }
 
 }
