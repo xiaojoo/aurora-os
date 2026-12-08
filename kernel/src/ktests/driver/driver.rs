@@ -3074,6 +3074,7 @@ ktest!(KT_XHCI_ENABLE_SLOT, t_xhci_enable_slot);
 //
 // ADR-511 两次把本文件的结构弄坏，都是因为**插到中间**（`#[cfg]` 属性与它修饰的函数被拆开）。
 // 追加到末尾没有这个风险：不碰任何既有语法单元。
+#[cfg(feature = "ps2-mouse")]
 fn t_mouse_wheel_decode() -> bool {
     use crate::input::mouse::{decode, decode4};
 
@@ -3108,6 +3109,7 @@ fn t_mouse_wheel_decode() -> bool {
     ok
 }
 
+#[cfg(feature = "ps2-mouse")]
 ktest!(KT_MOUSE_WHEEL_DECODE, t_mouse_wheel_decode);
 
 // ---------------------------------------------------------------------------
@@ -3126,6 +3128,7 @@ ktest!(KT_MOUSE_WHEEL_DECODE, t_mouse_wheel_decode);
 //
 // 所以它**不能拿来当「一定要满足」的硬判据** —— 它的作用是**把悬案变成一个读数**。
 // 判据本身只验「两个计数器是否自洽」：BYTES 必须能被 PACKETS 整除。
+#[cfg(feature = "ps2-mouse")]
 fn t_mouse_packet_len_probe() -> bool {
     use crate::input::mouse;
 
@@ -3163,4 +3166,5 @@ fn t_mouse_packet_len_probe() -> bool {
     true
 }
 
+#[cfg(feature = "ps2-mouse")]
 ktest!(KT_MOUSE_PACKET_LEN_PROBE, t_mouse_packet_len_probe);

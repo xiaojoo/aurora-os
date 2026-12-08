@@ -977,6 +977,7 @@ ktest!(KT_DISPLAY_SUBMIT_LIVE, t_display_submit_live);
 //
 // **本片只做第二条** —— 它是三条里唯一能在当前用例里稳定量出来的。
 // 另两条写进未决。
+#[cfg(feature = "framebuffer")]
 fn t_g11_present_bytes() -> bool {
     use crate::display::{submit, surface};
 
@@ -1031,6 +1032,7 @@ fn t_g11_present_bytes() -> bool {
     true
 }
 
+#[cfg(feature = "framebuffer")]
 ktest!(KT_G11_PRESENT_BYTES, t_g11_present_bytes);
 
 // ---------------------------------------------------------------------------
@@ -1048,6 +1050,7 @@ ktest!(KT_G11_PRESENT_BYTES, t_g11_present_bytes);
 //
 // **不假设 TSC 频率**：标定拿不到就报「无法量」，而不是拿 1 GHz 去算。
 // 那一点在 `main.rs:1495` 已经写死：「没标定就只报 cycles，不回退成假设 1 GHz」。
+#[cfg(feature = "framebuffer")]
 fn t_g11_frame_budget() -> bool {
     use crate::display::{submit, surface};
 
@@ -1148,6 +1151,7 @@ fn t_g11_frame_budget() -> bool {
     true
 }
 
+#[cfg(feature = "framebuffer")]
 ktest!(KT_G11_FRAME_BUDGET, t_g11_frame_budget);
 
 // ---------------------------------------------------------------------------
@@ -1168,6 +1172,7 @@ ktest!(KT_G11_FRAME_BUDGET, t_g11_frame_budget);
 //
 // 读一次计数，等一段真实时间（TSC 换算成毫秒），再读一次。
 // 期间**不做任何提交** —— 所以字节数必须不变。
+#[cfg(feature = "framebuffer")]
 fn t_g11_idle_writes() -> bool {
     use crate::display::{submit, surface};
 
@@ -1226,6 +1231,7 @@ fn t_g11_idle_writes() -> bool {
     true
 }
 
+#[cfg(feature = "framebuffer")]
 ktest!(KT_G11_IDLE_WRITES, t_g11_idle_writes);
 
 // ---------------------------------------------------------------------------
