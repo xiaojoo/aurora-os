@@ -35753,3 +35753,108 @@ test result: FAILED. 66 passed; 3 failed
 4. **视觉基线 PNG 未建**。
 5. **`execute()` 不调 `blend_over`**。
 6. 真机 0/51。
+
+## 726. `DrawCmd::Blit` 与图像表 —— 位图路径（ADR-465，2026-12-08）
+
+### 726a 欠的是什么
+
+ADR-464 §7.7 未决 1：`| **`DrawCmd::Blit`** | ❌ **未实现** |`
+
+**实测现状**：`Blit { dst, image: u32 }` 已定义，但**位图类型 `Image` 不存在**、
+**`PixelTarget` 没有 blit 能力**、`execute()` 只计数并跳过。
+**所以 `Blit` 今天是一条「能表达、不能执行」的命令。**
+
+### 726b **一个必须先说清的形状问题**
+
+`Blit` 只带 `image: u32`（**一个索引**），不带像素。渲染层必须有一张表把索引映到真实位图。
+
+**为什么命令里不带像素**：
+
+| 理由 | 说明 |
+|---|---|
+| `DrawCmd` 是 `Copy` 的 | 带像素就变成持有堆内存，不能 `Copy` |
+| 同一张图可能被多个控件用 | 每次都拷贝像素是浪费 |
+| 判据要比命令列表 | 命令里带像素就比不了 |
+
+**所以引入「图像表」（`ImageTable`），而不是改 `DrawCmd` 的形状。**
+
+### 726c 交付
+
+| crate | 新增 |
+|---|---|
+| `aui-core` | **`Image<'a>`**（width/height/stride/pixels，只引用）+ **`PixelTarget::blit_span`**（**带默认实现**）|
+| `aui-render` | **`ImageTable<'a>`** + **`execute_with_images()`** + `MemoryTarget` 的 `blit_span` 实现 |
+
+**`blit_span` 的默认实现是刻意的**：让已有的 `PixelTarget` 实现（含测试里的假目标）
+**不用改就能编译**。否则「加位图」就变成了「改所有目标」—— 那正是 ADR-440/443 两次回退的形状。
+
+**`execute()` 保持原样**（`Blit` 仍计数并跳过）—— 它是「只有矩形」的路。
+
+### 726d 新增 8 条测试
+
+| 判据 | 测什么 |
+|---|---|
+| **B1** | **四个源像素逐个到位** |
+| **B2** | dst 小时裁剪；源小时不动剩余 |
+| **B3** | 空表 + 越界索引 ⇒ 计进 skip，一个像素不动 |
+| **B3b** | **两张图时索引 0/1 各取对应那张** |
+| **B4** | `execute()` 逐字不变；两条路 `FillRect` 一致 |
+
+### 726e 负样本
+
+**M1：`blit_span` 不写像素**
+```
+test tests::b1_blit_copies_source_pixels ... FAILED
+test tests::b2_blit_clips_to_dst_size ... FAILED
+test tests::b2b_blit_leaves_uncovered_pixels_alone ... FAILED
+test result: FAILED. 12 passed; 3 failed
+```
+
+**M2：`execute_with_images` 忽略 `image` 索引，一律取 0 号**
+```
+test tests::b3b_image_index_selects_the_right_image ... FAILED
+assertion `left == right` failed: B3b：**索引 1 必须取第二张**
+test result: FAILED. 15 passed; 1 failed
+```
+
+### 726f **一个「不能的负样本」带出的一条真判据（必须记）**
+
+**M2 第一次跑的时候没有变红。**
+
+原因：我只有 `b3_unknown_image_index_is_skipped`，它用**空表**。
+而 `images.get(0)` 在空表上也是 `None` ⇒ **变异后行为完全相同**。
+
+**所以我补了 `b3b`：表里有两张图，索引 0 与 1 必须取不同的那张。** 补上之后 M2 立刻精确变红。
+
+**这是本会话第四次「判据没咬住」**（ADR-454/455/456 同形）。
+**负样本没变红不是「代码没错」，而是「测试没覆盖到」。**
+
+### 726g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 783 | **791**（+8）|
+| `aui-render` 测试 | 8 | **16** |
+| `DrawCmd::Blit` | ❌ 只计数并跳过 | **✅ 真正执行** |
+
+### 726h **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| `Blit` 1:1 拷贝 | ✅ **已达成** |
+| **缩放 / `src_rect`** | ❌ **未做**（AUI §7.5 列了）|
+| **字体渲染** | ❌ 未做（需 glyph 图像）|
+| **S 层 15 个控件** | ❌ 未实现 |
+| **视觉基线 PNG** | ❌ 未建 |
+
+**「能贴一块位图」≠「能渲染文字」** —— 字体需要 glyph 图像与排版，
+那是 AUI §7.6 自认的「最大单项工作量」。
+
+### 726i 未决
+
+1. **图像表不支持缩放与 `src_rect`**。
+2. **字体渲染未做**。
+3. **S 层 15 个控件未实现**。
+4. **视觉基线 PNG 未建**。
+5. 真机 0/51。

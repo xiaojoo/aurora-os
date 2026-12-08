@@ -403,6 +403,36 @@ pub fn layout_stack(avail: Rect, pad: Padding, children: &[Child]) -> Result<Pla
     Ok(p)
 }
 
+/// **ADR-465**：一块位图。像素归调用方所有，本结构**只引用**。
+///
+/// 与 [`MemoryTarget`] 同形（那一个在 `aui-render` 里，这一个在这里因为
+/// `DrawCmd::Blit` 要能指向它）。
+///
+/// **`stride` 是每行像素数**（不是字节数），与 `MemoryTarget::new` 的参数同义。
+#[derive(Clone, Copy, Debug)]
+pub struct Image<'a> {
+    /// 宽（像素）。
+    pub width: u16,
+    /// 高（像素）。
+    pub height: u16,
+    /// 每行起始像素的下标差；恒 `>= width`。
+    pub stride: usize,
+    /// 像素（预乘 RGBA8888）。
+    pub pixels: &'a [u32],
+}
+
+impl<'a> Image<'a> {
+    /// 读一个像素；越界返回 `None`。
+    pub fn pixel(&self, x: u16, y: u16) -> Option<u32> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let row = (y as usize).checked_mul(self.stride)?;
+        let idx = row.checked_add(x as usize)?;
+        self.pixels.get(idx).copied()
+    }
+}
+
 /// 一条绘制命令。**是数据，不是动作**：测试直接比列表，不需要像素。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawCmd {
@@ -428,6 +458,21 @@ pub trait PixelTarget {
     fn size(&self) -> (Px, Px);
     /// 填一条扫描线段。
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32);
+
+    /// **ADR-465**：把源图的一条扫描线写到目标的 `y` 行。
+    ///
+    /// `src_x0` 是源图里起始列；写入 `[x0, x1)` 范围。
+    ///
+    /// ## 为什么带**默认实现**
+    ///
+    /// 让已有的 `PixelTarget` 实现（含测试里的假目标）**不用改就能编译**。
+    /// 否则「加位图」就变成了「改所有目标」—— 那正是 ADR-440/443 两次
+    /// 回退的形状（改共用路径）。
+    ///
+    /// 默认不做任何事，与今天 `execute()` 对 `Blit` 的「计数并跳过」语义一致。
+    fn blit_span(&mut self, y: u16, x0: u16, x1: u16, src: &Image<'_>, src_x0: u16) {
+        let _ = (y, x0, x1, src, src_x0);
+    }
 }
 
 #[cfg(test)]

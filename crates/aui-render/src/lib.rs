@@ -43,7 +43,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
-use aui_core::{DrawCmd, Px, PixelTarget};
+use aui_core::{DrawCmd, Image, Px, PixelTarget};
 
 /// 一次 `blend_over` 里 `dst * k / 255` 的定点实现。
 ///
@@ -219,6 +219,53 @@ impl PixelTarget for MemoryTarget<'_> {
             x += 1;
         }
     }
+
+    /// **ADR-465**：把源图一行写到目标的 `y` 行。
+    ///
+    /// ## 裁剪语义
+    ///
+    /// 与 `fill_span` **同一条纪律**：
+    /// - `y >= height` ⇒ 整条丢掉；
+    /// - `x0`/`x1` 夹到 `[0, width]`；
+    /// - 源图那一行越界 ⇒ 跳过那一像素（不 panic）。
+    ///
+    /// **`src_x0` 是源图的行号**（不是列）：调用方把已算好的源行给进来，
+    /// 本函数只做 `[x0,x1)` 与源行对齐的 1:1 拷贝。
+    fn blit_span(&mut self, y: u16, x0: u16, x1: u16, src: &Image<'_>, src_x0: u16) {
+        if y >= self.height {
+            return;
+        }
+        let w = self.width;
+        let x0 = if x0 > w { w } else { x0 };
+        let x1 = if x1 > w { w } else { x1 };
+        if x0 >= x1 {
+            return;
+        }
+        let row = match (y as usize).checked_mul(self.stride) {
+            Some(r) => r,
+            None => return,
+        };
+        let mut x = x0 as usize;
+        while x < x1 as usize {
+            let idx = match row.checked_add(x) {
+                Some(i) => i,
+                None => return,
+            };
+            // 源图里的对应像素；按 dst 的绝对 x 取源
+            let px = match src.pixel((x - x0 as usize) as u16, src_x0) {
+                Some(p) => p,
+                None => {
+                    x += 1;
+                    continue;
+                }
+            };
+            match self.buf.get_mut(idx) {
+                Some(p) => *p = px,
+                None => return,
+            }
+            x += 1;
+        }
+    }
 }
 
 /// [`execute`] 的计数结果。**不是**错误码：越界被裁剪、`Blit` 被跳过，都只在这里体现。
@@ -258,6 +305,90 @@ pub fn execute<T: PixelTarget>(target: &mut T, cmds: &[DrawCmd]) -> ExecStats {
     }
     stats
 }
+/// **ADR-465**：图像表 —— 把 `DrawCmd::Blit` 的 `image: u32` 索引映到真实位图。
+///
+/// ## 为什么需要一张表而不是命令里带像素
+///
+/// `DrawCmd` 是 `Copy` 的。带像素就变成持有堆内存，不能 `Copy`；
+/// 而且同一张图可能被多个控件用，每次都拷贝像素是浪费。
+///
+/// ## 索引越界静默跳过
+///
+/// 与 `MemoryTarget` 的边界行为同一条纪律：**画错不应该把整帧打崩**。
+#[derive(Clone, Copy)]
+pub struct ImageTable<'a> {
+    images: &'a [Image<'a>],
+}
+
+impl<'a> ImageTable<'a> {
+    /// 从一个切片建表。
+    pub const fn new(images: &'a [Image<'a>]) -> ImageTable<'a> {
+        ImageTable { images }
+    }
+
+    /// 按索引取图；越界返回 `None`。
+    pub fn get(&self, idx: u32) -> Option<&'a Image<'a>> {
+        self.images.get(idx as usize)
+    }
+
+    /// 图像个数。
+    pub fn len(&self) -> usize {
+        self.images.len()
+    }
+}
+
+/// **ADR-465**：跑一串命令，**带图像表**（所以 `Blit` 会真正执行）。
+///
+/// ## 与 [`execute`] 的关系
+///
+/// `execute()` **保持原样**：`Blit` 仍只计数并跳过。它是「只有矩形」的路，
+/// 引入图像表会让所有现有调用方都要改。
+///
+/// 本函数是另一条路，两者**行为对 `FillRect` 完全一致**。
+pub fn execute_with_images<T: PixelTarget>(
+    target: &mut T,
+    cmds: &[DrawCmd],
+    images: &ImageTable<'_>,
+) -> ExecStats {
+    let mut stats = ExecStats::default();
+    for cmd in cmds {
+        match *cmd {
+            DrawCmd::FillRect { rect, rgba } => {
+                stats.rects += 1;
+                let x0 = rect.origin.x;
+                let x1 = x0.add(rect.w);
+                let y_end = rect.origin.y.add(rect.h);
+                let mut y = rect.origin.y.0;
+                while y < y_end.0 {
+                    target.fill_span(y, x0.0, x1.0, rgba);
+                    y += 1;
+                }
+            }
+            DrawCmd::Blit { dst, image } => {
+                let src = match images.get(image) {
+                    Some(s) => s,
+                    None => {
+                        stats.blits_skipped += 1;
+                        continue;
+                    }
+                };
+                stats.rects += 1;
+                let x0 = dst.origin.x;
+                let x1 = x0.add(dst.w);
+                let y_end = dst.origin.y.add(dst.h);
+                let mut y = dst.origin.y.0;
+                while y < y_end.0 {
+                    // 源行：与 dst 对齐（只做 1:1，不缩放）
+                    let sy = y.saturating_sub(dst.origin.y.0);
+                    target.blit_span(y, x0.0, x1.0, src, sy);
+                    y += 1;
+                }
+            }
+        }
+    }
+    stats
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -460,4 +591,151 @@ mod tests {
         }
         assert_eq!(buf, [SENTINEL; 16]);
     }
+
+    // ================= ADR-465：位图路径 =================
+
+    /// **B1（承重）**：`Blit` 把源图像素真正写到目标。
+    #[test]
+    fn b1_blit_copies_source_pixels() {
+        // 源：2x2，四个不同颜色
+        let src_px = [0x11_00_00_FFu32, 0x22_00_00_FF,
+                      0x33_00_00_FF, 0x44_00_00_FF];
+        let src = Image { width: 2, height: 2, stride: 2, pixels: &src_px };
+        let imgs = [src];
+        let table = ImageTable::new(&imgs);
+
+        let mut buf = [0u32; 4];
+        let mut t = MemoryTarget::new(&mut buf, 2, 2, 2);
+        let cmds = [DrawCmd::Blit { dst: rect(0, 0, 2, 2), image: 0 }];
+        let stats = execute_with_images(&mut t, &cmds, &table);
+
+        assert_eq!(stats.rects, 1, "B1：一条 Blit");
+        assert_eq!(stats.blits_skipped, 0, "B1：不能被跳过");
+        assert_eq!(t.pixel(0, 0).unwrap(), 0x11_00_00_FF);
+        assert_eq!(t.pixel(1, 0).unwrap(), 0x22_00_00_FF);
+        assert_eq!(t.pixel(0, 1).unwrap(), 0x33_00_00_FF);
+        assert_eq!(t.pixel(1, 1).unwrap(), 0x44_00_00_FF);
+    }
+
+    /// **B2**：`dst` 比源图小时裁剪，不越界。
+    #[test]
+    fn b2_blit_clips_to_dst_size() {
+        // 源 3x1，但 dst 只有 2 列
+        let src_px = [0xA1u32, 0xA2, 0xA3];
+        let src = Image { width: 3, height: 1, stride: 3, pixels: &src_px };
+        let imgs = [src];
+        let table = ImageTable::new(&imgs);
+
+        let mut buf = [0u32; 4];
+        let mut t = MemoryTarget::new(&mut buf, 2, 2, 2);
+        let cmds = [DrawCmd::Blit { dst: rect(0, 0, 2, 1), image: 0 }];
+        execute_with_images(&mut t, &cmds, &table);
+
+        assert_eq!(t.pixel(0, 0).unwrap(), 0xA1);
+        assert_eq!(t.pixel(1, 0).unwrap(), 0xA2);
+        // 第二行不该被写
+        assert_eq!(t.pixel(0, 1).unwrap(), 0, "B2：不越界");
+    }
+
+    /// **B2b**：源图比 dst 小时，缺的部分保持原样。
+    #[test]
+    fn b2b_blit_leaves_uncovered_pixels_alone() {
+        let src_px = [0xB1u32];
+        let src = Image { width: 1, height: 1, stride: 1, pixels: &src_px };
+        let imgs = [src];
+        let table = ImageTable::new(&imgs);
+
+        let mut buf = [0x77u32; 4];
+        let mut t = MemoryTarget::new(&mut buf, 2, 2, 2);
+        let cmds = [DrawCmd::Blit { dst: rect(0, 0, 2, 2), image: 0 }];
+        execute_with_images(&mut t, &cmds, &table);
+
+        assert_eq!(t.pixel(0, 0).unwrap(), 0xB1, "源内部要写");
+        assert_eq!(t.pixel(1, 0).unwrap(), 0x77, "源外保持原样");
+        assert_eq!(t.pixel(0, 1).unwrap(), 0x77);
+    }
+
+    /// **B3**：索引越界静默跳过，不 panic。
+    #[test]
+    fn b3_unknown_image_index_is_skipped() {
+        let imgs: [Image; 0] = [];
+        let table = ImageTable::new(&imgs);
+        let mut buf = [0u32; 4];
+        let mut t = MemoryTarget::new(&mut buf, 2, 2, 2);
+        let cmds = [DrawCmd::Blit { dst: rect(0, 0, 2, 2), image: 99 }];
+        let stats = execute_with_images(&mut t, &cmds, &table);
+
+        assert_eq!(stats.blits_skipped, 1, "B3：计进 skip");
+        assert_eq!(stats.rects, 0, "B3：不算真正执行");
+        assert_eq!(buf, [0u32; 4], "B3：一个像素都不能动");
+    }
+
+    /// **B3b**：表里有多张图时，**索引必须真的选中对应那张**。
+    ///
+    /// 为什么需要这一条：`b3_unknown_image_index_is_skipped` 用空表，
+    /// 把「取 `image` 索引」改成「取 0号」**它照样绿** —— 因为 `get(0)` 也是 `None`。
+    /// 本条填上那个空格。
+    #[test]
+    fn b3b_image_index_selects_the_right_image() {
+        let a_px = [0xA0u32];
+        let b_px = [0xB0u32];
+        let a = Image { width: 1, height: 1, stride: 1, pixels: &a_px };
+        let b = Image { width: 1, height: 1, stride: 1, pixels: &b_px };
+        let imgs = [a, b];
+        let table = ImageTable::new(&imgs);
+
+        let mut buf = [0u32; 2];
+        let mut t = MemoryTarget::new(&mut buf, 2, 1, 2);
+        let cmds = [
+            DrawCmd::Blit { dst: rect(0, 0, 1, 1), image: 0 },
+            DrawCmd::Blit { dst: rect(1, 0, 1, 1), image: 1 },
+        ];
+        execute_with_images(&mut t, &cmds, &table);
+
+        assert_eq!(t.pixel(0, 0).unwrap(), 0xA0, "B3b：索引 0 取第一张");
+        assert_eq!(t.pixel(1, 0).unwrap(), 0xB0, "B3b：**索引 1 必须取第二张**");
+    }
+    /// **B4**：`execute()` 行为逐字不变 —— `Blit` 仍计数并跳过。
+    #[test]
+    fn b4_execute_still_skips_blit() {
+        let mut buf = [0u32; 4];
+        let mut t = MemoryTarget::new(&mut buf, 2, 2, 2);
+        let cmds = [DrawCmd::Blit { dst: rect(0, 0, 2, 2), image: 0 }];
+        let stats = execute(&mut t, &cmds);
+
+        assert_eq!(stats.blits_skipped, 1, "B4：execute() 仍跳过 Blit");
+        assert_eq!(stats.rects, 0);
+        assert_eq!(buf, [0u32; 4]);
+    }
+
+    /// **B4b**：两条路对 `FillRect` 行为完全一致。
+    #[test]
+    fn b4b_fillrect_same_on_both_paths() {
+        let cmds = [DrawCmd::FillRect { rect: rect(0, 0, 2, 1), rgba: 0xAB_CD_EF_FF }];
+
+        let mut b1 = [0u32; 2];
+        let mut t1 = MemoryTarget::new(&mut b1, 2, 1, 2);
+        execute(&mut t1, &cmds);
+
+        let mut b2 = [0u32; 2];
+        let mut t2 = MemoryTarget::new(&mut b2, 2, 1, 2);
+        let imgs: [Image; 0] = [];
+        let table = ImageTable::new(&imgs);
+        execute_with_images(&mut t2, &cmds, &table);
+
+        assert_eq!(b1, b2, "B4b：FillRect 在两条路上必须一致");
+    }
+
+    /// 图像表本身：越界返 `None`。
+    #[test]
+    fn image_table_get_out_of_range() {
+        let px = [1u32];
+        let img = Image { width: 1, height: 1, stride: 1, pixels: &px };
+        let imgs = [img];
+        let table = ImageTable::new(&imgs);
+        assert!(table.get(0).is_some());
+        assert!(table.get(1).is_none());
+        assert_eq!(table.len(), 1);
+    }
+
 }
