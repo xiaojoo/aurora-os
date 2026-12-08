@@ -110,6 +110,22 @@ fn t_auicalc_executes() -> bool {
     let injected = 0usize;
     crate::log_info!("auicalc: 预置按键={}个", injected);
 
+    // **ADR-508**：在起任务**之前**预置一次鼠标点击（落在第一个按键格中心）。
+    //
+    // 实测（ADR-507）：宿主机用 QMP 注入点击时，事件到达的时刻
+    // 与程序开始轮询的时刻对不上 ⇒ 事件被丢。
+    //
+    // 点击坐标按 `aui_calc::render` 的布局算：第一个按键格是
+    // (8, 8+48) 到 (8+64, 8+48+64)，中心 = (40, 88)。
+    #[cfg(feature = "ps2-mouse")]
+    let injected_clicks = {
+        crate::input::mouse::inject_click(40, 88);
+        1usize
+    };
+    #[cfg(not(feature = "ps2-mouse"))]
+    let injected_clicks = 0usize;
+    crate::log_info!("auicalc: 预置点击={}个", injected_clicks);
+
     let t = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned) {
         Ok(t) => t,
         Err(e) => {
@@ -314,6 +330,16 @@ fn t_auicalc_executes() -> bool {
     let has_kbd_source = cfg!(feature = "ps2-kbd");
     let has_kbd_source = cfg!(feature = "ps2-kbd");
     let w4 = if has_kbd_source { handled >= 3 } else { true };
+    // **ADR-508：第五条 W 判据 —— 鼠标点击真的被处理了。**
+    //
+    // 与 W4 同一个道理：**不问「点击真的生效了吗」的判据集合**
+    // **会让「写完了」冒充「能用」。**
+    //
+    // 没有 `ps2-mouse` 的档没有点击事件源 ⇒ 这一格不适用（true）。
+    let has_mouse_source = cfg!(feature = "ps2-mouse");
+    let w5 = if has_mouse_source { clicks >= 1 } else { true };
+
+
     if !w3 {
         crate::log_fatal!("auicalc: W3 左下(60,60) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_b);
     }
@@ -323,8 +349,8 @@ fn t_auicalc_executes() -> bool {
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, w4, v2 && v3 && w1 && w2 && w3 && w4
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, w4, w5, v2 && v3 && w1 && w2 && w3 && w4 && w5
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**

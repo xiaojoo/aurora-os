@@ -216,6 +216,25 @@ pub fn take_moved() -> bool {
     MOVED.swap(false, Ordering::Relaxed)
 }
 
+/// **ADR-508**：往点击信号里**直接放一次点击**。仅供内核用例做「预置点击」。
+///
+/// 实测（ADR-507）：宿主机用 QMP 注入点击时，那个事件到达的时刻
+/// 与用户程序开始轮询的时刻**对不上** ⇒ 事件被丢。
+///
+/// 而「点击能不能驱动按键」是**一个逻辑命题**，不应该取决于两个时钟的相对快慢。
+/// 预置把它变成确定性的：点击**已经在信号里**，程序一轮询就能拿到。
+///
+/// **不是伪造**：它只把点击写进与 ISR 同一组变量，
+/// 之后的取事件路径（`has_click` / `take_click` / `INPUT_POLL` / `INPUT_READ`）**一模一样**。
+///
+/// 与 ISR 的区别：ISR 只在**按下沿**记一次；这里显式调用就记一次。
+pub fn inject_click(x: i32, y: i32) {
+    CLICK_X.store(x, Ordering::Relaxed);
+    CLICK_Y.store(y, Ordering::Relaxed);
+    CLICK_PENDING.store(true, Ordering::Release);
+    CLICKS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// 取走一次点击（任务上下文用；返回 (x, y)）。
 /// **ADR-392**：有没有待取点击（不消费）。
 pub fn has_click() -> bool {
