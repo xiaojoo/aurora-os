@@ -95,6 +95,10 @@ struct Slots {
     ime_box: AtomicU64,
     /// **ADR-518**：拼音候选框选中格的一个像素。
     ime_sel: AtomicU64,
+    /// **ADR-519**：候选框里画出的字形数。
+    ime_glyphs: AtomicU64,
+    /// **ADR-519**：候选框字形墨迹的一个像素。
+    ime_ink: AtomicU64,
 }
 
 /// **`#[used]` 是必须的**：没它链接器会因「没人读」把整个 `.slots` 段删掉，
@@ -134,6 +138,8 @@ static SLOTS: Slots = Slots {
     clicks: AtomicU64::new(0),
     ime_box: AtomicU64::new(0),
     ime_sel: AtomicU64::new(0),
+    ime_glyphs: AtomicU64::new(0),
+    ime_ink: AtomicU64::new(0),
 };
 
 // --------------------------------------------------------------------------- 系统调用
@@ -286,7 +292,10 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         // 位置：底部（y = 320 - 28），不遮挡显示行与按键格。
         let mut ime = aui_ime::Ime::new();
         // 模拟一次拼音输入：n、i ⇒ 候选框应出现「你/呢/泥…」
-        ime.push_letter(b'n');
+        // **ADR-519：用「shi」——它有 5 个可画的候选，候选框才有多格。**
+        // （实测：「ni」只剩 1 个可画的字，候选框只有一格。）
+        ime.push_letter(b's');
+        ime.push_letter(b'h');
         ime.push_letter(b'i');
         let box_y = 320u16 - aui_ime::BoxLayout::CELL_H;
         let drawn = aui_ime::draw_box(
@@ -298,6 +307,53 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         );
         SLOTS.handled.store(drawn as u64, Ordering::Relaxed);
         // 候选框框底的一个像素（用于判据）。
+        // **ADR-519：在候选框里叠上字形。**
+        //
+        // 字形由**调用方**画（本文件已依赖 aui-render），
+        // 而 aui-ime 只给坐标 —— 那样它不用反向依赖 aui-render。
+        let style = aui_render::TextStyle {
+            fg: 0xFFE0_E0E0,
+            bg: None,
+            metrics: aui_text::Metrics::DEFAULT,
+        };
+        let layout = aui_ime::BoxLayout::compute(ime.candidates());
+        let mut glyphs = 0u32;
+        if let Some(l) = layout {
+            for (i, cand) in ime.candidates().iter().enumerate() {
+                let spot = l.text_spot(i as u16, 19);
+                let at = aui_core::Point {
+                    x: aui_core::Px(spot.x),
+                    y: aui_core::Px(box_y.saturating_add(spot.y)),
+                };
+                let d = aui_render::draw_text(&mut target, cand.as_str(), at, style);
+                glyphs += d.glyphs as u32;
+            }
+        }
+        SLOTS.ime_glyphs.store(glyphs as u64, Ordering::Relaxed);
+        // **ADR-519：找一个真的墨迹像素。**
+        //
+        // 实测：固定坐标会落在字形的空白处。
+        // 所以**扫描整个候选框区域**，取第一个既不是框底也不是选中色的像素。
+        let mut ink = 0u32;
+        if let Some(l) = layout {
+            let w = l.w as usize;
+            let h = l.h as usize;
+            let mut yy = 0usize;
+            'scan: while yy < h {
+                let mut xx = 0usize;
+                while xx < w {
+                    let v = unsafe { base.add((box_y as usize + yy) * 240 + xx).read_volatile() };
+                    if v != 0xFF2A_2A2A && v != 0xFF10_3060 && v != 0xFF44_4444 {
+                        ink = v;
+                        break 'scan;
+                    }
+                    xx += 1;
+                }
+                yy += 1;
+            }
+        }
+        SLOTS.ime_ink.store(ink as u64, Ordering::Relaxed);
+
         // **ADR-518**：采样点要分开——第一格被选中（sel 色），
         // 所以**框底要取未选中的格**，否则两个采样点会得到同一个颜色。
         let cell_w = aui_ime::BoxLayout::compute(ime.candidates()).map(|l| l.cell_w).unwrap_or(0) as usize;

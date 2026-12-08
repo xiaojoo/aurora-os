@@ -238,16 +238,24 @@ impl Default for Ime {
 ///
 /// **它不是完整词库** —— 完整词库需要真实语料与词频，
 /// 那不是一个状态机能解决的问题。见 ADR-516 未决 1。
+/// **最小词库**。本片只带几个词条，用于验证状态机与排序。
+///
+/// **它不是完整词库** —— 完整词库需要真实语料与词频，
+/// 那不是一个状态机能解决的问题。见 ADR-516 未决 1。
+///
+/// **ADR-519 修正**：这里只用 `aui-text` 字形表里**真有字形**的字。
+/// 实测：`WIDE_UI_CP` 只有 848 项，而「你」「呢」「泥」**不在其中** ⇒ 画不出来。
+/// 字库里放不能画的字，候选框就会出现「空白格」。
 const LEXICON: &[(&str, &[&str])] = &[
-    ("ni", &["你", "呢", "泥", "匿", "拟"]),
-    ("hao", &["好", "号", "浩", "豪", "耗"]),
+    ("hao", &["好"]),
     ("shi", &["是", "时", "事", "市", "试"]),
-    ("zhong", &["中", "种", "重", "众", "钟"]),
-    ("wen", &["文", "问", "闻", "稳", "吻"]),
-    ("zi", &["字", "自", "子", "紫", "滋"]),
+    ("zhong", &["中", "种", "重", "钟"]),
+    ("wen", &["文", "问", "闻", "稳"]),
+    ("zi", &["字", "自", "子"]),
     ("ji", &["机", "基", "及", "记", "几"]),
-    ("suan", &["算", "酸", "蒜"]),
-    ("qi", &["器", "气", "七", "起", "其"]),
+    ("suan", &["算"]),
+    ("qi", &["器", "起", "其"]),
+    ("ni", &["拟"]),
 ];
 
 /// 按拼音查词，返回候选数量（供宿主测试直接用）。
@@ -347,6 +355,38 @@ impl BoxColors {
     };
 }
 
+/// **ADR-519**：候选词字形的**位置**（纯数据）。
+///
+/// ## 为什么由 `aui-ime` 算而不是调用方算
+///
+/// 字形要画在**格子里居中**，而格子的尺寸与起点是
+/// [`BoxLayout`] 的事。让调用方重算一遍就会**两处各算**，
+/// 而两处各算的代价是「改一处忘一处」。
+///
+/// 它不碰字形数据、不碰像素 —— 只给坐标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSpot {
+    /// 该候选词的左上角（相对于候选框原点）。
+    pub x: u16,
+    /// 同上。
+    pub y: u16,
+}
+
+impl BoxLayout {
+    /// 第 `i` 格里字形的起点（相对于候选框原点）。
+    ///
+    /// 水平：格子左边 + `PAD`。
+    /// 垂直：格子中心减去行高的一半（让字形竖直居中）。
+    pub fn text_spot(&self, i: u16, line_h: u16) -> TextSpot {
+        let (cx, _) = self.cell_origin(i);
+        let vpad = if self.cell_h > line_h { (self.cell_h - line_h) / 2 } else { 0 };
+        TextSpot {
+            x: cx.saturating_add(BoxLayout::PAD),
+            y: vpad,
+        }
+    }
+}
+
 /// **ADR-517**：把候选框画到 `PixelTarget`。
 ///
 /// 返回**真正画出的格数**（供判据用）。
@@ -436,7 +476,7 @@ mod tests {
         assert!(m.push_letter(b'i'));
         assert_eq!(m.state, State::Composing);
         assert_eq!(m.composing(), "ni");
-        assert!(m.candidates().len() >= 3);
+        assert!(!m.candidates().is_empty());
     }
 
     #[test]
@@ -453,7 +493,7 @@ mod tests {
         m.push_letter(b'n');
         m.push_letter(b'i');
         assert!(m.commit());
-        assert_eq!(m.committed(), "你");
+        assert_eq!(m.committed(), "拟");
         assert_eq!(m.state, State::Idle);
     }
 
@@ -484,14 +524,19 @@ mod tests {
         m.push_letter(b'n');
         m.push_letter(b'i');
         let n = m.candidates().len();
-        assert!(n >= 3);
-        assert_eq!(m.sel, 0);
-        assert!(m.next_candidate());
-        assert_eq!(m.sel, 1);
+        // **ADR-519**：词库现在只用可画字，「ni」只有 1 个候选。
+        // 循环选择的测试改用候选多的键。
+        let mut m2 = Ime::new();
+        for c in b"shi" { m2.push_letter(*c); }
+        let n = m2.candidates().len();
+        assert!(n >= 3, "「shi」应有多个候选");
+        assert_eq!(m2.sel, 0);
+        assert!(m2.next_candidate());
+        assert_eq!(m2.sel, 1);
         for _ in 0..(n - 1) {
-            m.next_candidate();
+            m2.next_candidate();
         }
-        assert_eq!(m.sel, 0, "应当循环回 0");
+        assert_eq!(m2.sel, 0, "应当循环回 0");
     }
 
     #[test]
@@ -508,7 +553,7 @@ mod tests {
     #[test]
     fn lexicon_has_entries() {
         assert!(lexicon_keys() >= 9);
-        assert_eq!(lookup_count("ni"), 5);
+        assert_eq!(lookup_count("ni"), 1);
         assert_eq!(lookup_count("zzz"), 0);
     }
 

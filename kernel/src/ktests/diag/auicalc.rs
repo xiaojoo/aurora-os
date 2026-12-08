@@ -232,6 +232,9 @@ fn t_auicalc_executes() -> bool {
     // **ADR-518**：拼音候选框的两个像素。
     let ime_box = rd(15) as u32;
     let ime_sel = rd(16) as u32;
+    // **ADR-519**：候选框里的字形数与墨迹像素。
+    let ime_glyphs = rd(17);
+    let ime_ink = rd(18) as u32;
     let px_a = rd(10) as u32;
     let px_b = rd(11) as u32;
 
@@ -349,6 +352,11 @@ fn t_auicalc_executes() -> bool {
     // 实测（ADR-517）： draw_box 在宿主上能画、不越界。
     // 但「能画」与「真的上了屏」是两回事 —— W4/W5 已经教过我一次。
     let w6 = ime_box == IME_BG && ime_sel == IME_SEL;
+    // **ADR-519：第七条 W 判据 —— 候选框里的字真的画出来了。**
+    //
+    // W6 只验「框子在不在」。字形是另一件事 —— 框子画对了
+    // 但里面一个字都没有，那不是候选框。
+    let w7 = ime_glyphs >= 3 && ime_ink != IME_BG && ime_ink != IME_SEL;
 
 
     if !w3 {
@@ -360,8 +368,8 @@ fn t_auicalc_executes() -> bool {
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w6
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w6 && w7
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**
