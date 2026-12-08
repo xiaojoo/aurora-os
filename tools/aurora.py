@@ -10510,7 +10510,8 @@ def check_glyph_coverage() -> list[str]:
         bad.append("缺 kernel/src/display/fbcon.rs")
         return bad
     kt = ksrc.read_text(encoding="utf-8", errors="replace")
-    ki = kt.find("WIDE_UI_CP")
+    # **ADR-566：定位「const WIDE_UI_CP」声明，不是注释里提到它**
+    ki = kt.find("const WIDE_UI_CP")   # **带 const 前缀，避开注释**
     if ki < 0:
         bad.append("内核侧找不到 WIDE_UI_CP")
         return bad
