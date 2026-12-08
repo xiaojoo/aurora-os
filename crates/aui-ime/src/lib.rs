@@ -268,6 +268,155 @@ pub fn lexicon_keys() -> usize {
     LEXICON.len()
 }
 
+/// **ADR-517**：候选框的**尺寸与布局**（纯数据，可测）。
+///
+/// ## 为什么尺寸要单独拿出来
+///
+/// 候选框是**浮层**：它的大小取决于候选数量与最长候选词的宽度，
+/// 而那些又取决于当前输入。**先算尺寸再画**，
+/// 否则宿主侧无法在画之前知道要预留多大的区域。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoxLayout {
+    /// 整个候选框的宽（像素）。
+    pub w: u16,
+    /// 整个候选框的高（像素）。
+    pub h: u16,
+    /// 每一格的宽（等宽，取最长候选）。
+    pub cell_w: u16,
+    /// 每一格的高。
+    pub cell_h: u16,
+}
+
+impl BoxLayout {
+    /// 单格高度。
+    pub const CELL_H: u16 = 28;
+    /// 内边距。
+    pub const PAD: u16 = 6;
+    /// 每个字符的宽度估算（CJK 全宽）。
+    pub const CHAR_W: u16 = 16;
+
+    /// 按候选列表算布局；空列表返 `None`。
+    pub fn compute(cands: &[Candidate]) -> Option<Self> {
+        if cands.is_empty() {
+            return None;
+        }
+        // 每格宽度 = 最长候选词的**字符数** × CHAR_W。
+        // 注意：UTF-8 字节数 ≠ 字符数 —— 一个汉字是 3 字节。
+        let mut max_chars = 1u16;
+        for c in cands {
+            let s = c.as_str();
+            let n = s.chars().count() as u16;
+            if n > max_chars {
+                max_chars = n;
+            }
+        }
+        let cell_w = max_chars * BoxLayout::CHAR_W + BoxLayout::PAD * 2;
+        let cell_h = BoxLayout::CELL_H;
+        let n = cands.len() as u16;
+        Some(Self {
+            w: cell_w * n,
+            h: cell_h,
+            cell_w,
+            cell_h,
+        })
+    }
+
+    /// 第 `i` 格的左上角（相对于候选框原点）。
+    pub fn cell_origin(&self, i: u16) -> (u16, u16) {
+        (self.cell_w * i, 0)
+    }
+}
+
+/// **ADR-517**：候选框的**颜色令牌**。
+#[derive(Clone, Copy, Debug)]
+pub struct BoxColors {
+    /// 框底。
+    pub bg: u32,
+    /// 选中格底。
+    pub sel: u32,
+    /// 分隔线。
+    pub line: u32,
+}
+
+impl BoxColors {
+    /// 默认配色（深色主题）。
+    pub const DEFAULT: Self = Self {
+        bg: 0xFF2A_2A2A,
+        sel: 0xFF10_3060,
+        line: 0xFF44_4444,
+    };
+}
+
+/// **ADR-517**：把候选框画到 `PixelTarget`。
+///
+/// 返回**真正画出的格数**（供判据用）。
+///
+/// ## 它画什么
+///
+/// | 元素 | 颜色 |
+/// |---|---|
+/// | 整体框底 | `colors.bg` |
+/// | 选中格 | `colors.sel` |
+/// | 格与格之间的竖线 | `colors.line` |
+///
+/// **它不画字** —— 字形需要 `aui-text`，而那会让
+/// `aui-ime` 反向依赖。字形由调用方在本函数之后叠上。
+pub fn draw_box<T: aui_core::PixelTarget>(
+    target: &mut T,
+    origin: (u16, u16),
+    cands: &[Candidate],
+    sel: u8,
+    colors: BoxColors,
+) -> u16 {
+    let Some(layout) = BoxLayout::compute(cands) else {
+        return 0;
+    };
+    let (ox, oy) = origin;
+    // **ADR-517：按目标尺寸夹住。**
+    //
+    // 实测（本片）：不夹的时候，贴边起点会让 fill_span 收到
+    // x1 > 屏宽 的参数 —— 那是**越界写**。夹住它，而不是相信调用方。
+    let (tw, th) = {
+        let s = target.size();
+        (s.0 .0, s.1 .0)
+    };
+    if ox >= tw || oy >= th {
+        return 0;
+    }
+    // ① 整体框底
+    let mut y = oy;
+    while y < oy.saturating_add(layout.h) {
+        target.fill_span(y, ox, ox.saturating_add(layout.w).min(tw), colors.bg);
+        y += 1;
+    }
+    // ② 逐格：选中格填 sel，并在右侧画竖线
+    let mut drawn = 0u16;
+    let mut i = 0u16;
+    while i < cands.len() as u16 {
+        let (cx, _) = layout.cell_origin(i);
+        let x0 = ox.saturating_add(cx);
+        if i == sel as u16 {
+            let mut yy = oy;
+            while yy < oy.saturating_add(layout.h) {
+                target.fill_span(yy, x0, x0.saturating_add(layout.cell_w).min(tw), colors.sel);
+                yy += 1;
+            }
+        }
+        // 右侧分隔线（最后一格不画）
+        if i + 1 < cands.len() as u16 {
+            let xr = x0.saturating_add(layout.cell_w).saturating_sub(1);
+            let mut yy = oy;
+            while yy < oy.saturating_add(layout.h) {
+                target.fill_span(yy, xr, xr.saturating_add(1), colors.line);
+                yy += 1;
+            }
+        }
+        drawn += 1;
+        i += 1;
+    }
+    drawn
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +510,81 @@ mod tests {
         assert!(lexicon_keys() >= 9);
         assert_eq!(lookup_count("ni"), 5);
         assert_eq!(lookup_count("zzz"), 0);
+    }
+
+    // ---- **ADR-517**：候选框布局与绘制 ----
+
+    /// 空列表 ⇒ 没有布局（不画）。
+    #[test]
+    fn empty_box_has_no_layout() {
+        assert!(BoxLayout::compute(&[]).is_none());
+    }
+
+    /// 布局宽度随候选数增长；单格宽取最长候选。
+    #[test]
+    fn layout_grows_with_candidates() {
+        let a = Candidate::new("你").unwrap();
+        let b = Candidate::new("你好").unwrap();
+        let one = BoxLayout::compute(&[a]).unwrap();
+        let two = BoxLayout::compute(&[a, b]).unwrap();
+        // **注意：不能直接拿 one.w * 2 比。**
+        // `cell_w` 按**最长候选**算：只有 「你」时它是 1 字符，
+        // 加上 「你好」后它变成 2 字符 ⇒ 两格并不等于两倍。
+        // 这是**正确语义**（等宽格子要容得下最长那个），
+        // 所以这里验的是「总宽 = 单格宽 × 格数」这个恒等式。
+        assert_eq!(two.w, two.cell_w * 2, "总宽应是单格宽×格数");
+        assert_eq!(one.w, one.cell_w, "单格时总宽等于单格宽");
+        // 单格宽只能变大（因为最长候选变长了）。
+        assert!(two.cell_w > one.cell_w, "加入更长候选后单格应变宽");
+        // 单格宽应该按**字符数**算：你好 = 2 字符
+        assert_eq!(two.cell_w, 2 * BoxLayout::CHAR_W + BoxLayout::PAD * 2);
+    }
+
+    /// **绘制不能越界**（这是这一组里最容易出错的）。
+    #[test]
+    fn draw_stays_in_bounds() {
+        use aui_core::PixelTarget;
+        struct T { w: u16, h: u16, bad: u32 }
+        impl PixelTarget for T {
+            fn size(&self) -> (aui_core::Px, aui_core::Px) {
+                (aui_core::Px(self.w), aui_core::Px(self.h))
+            }
+            fn fill_span(&mut self, y: u16, x0: u16, x1: u16, _rgba: u32) {
+                if y >= self.h || x1 > self.w || x0 > x1 {
+                    self.bad += 1;
+                }
+            }
+        }
+        let mut t = T { w: 640, h: 480, bad: 0 };
+        let c = [
+            Candidate::new("你").unwrap(),
+            Candidate::new("好").unwrap(),
+            Candidate::new("是").unwrap(),
+        ];
+        let n = draw_box(&mut t, (10, 10), &c, 1, BoxColors::DEFAULT);
+        assert_eq!(n, 3, "应画三格");
+        assert_eq!(t.bad, 0, "不应有越界填充");
+    }
+
+    /// **贴边时也不能越界** —— 这一格是用来咬饱和加法的。
+    #[test]
+    fn draw_at_right_edge_saturates() {
+        use aui_core::PixelTarget;
+        struct T { w: u16, h: u16, bad: u32 }
+        impl PixelTarget for T {
+            fn size(&self) -> (aui_core::Px, aui_core::Px) {
+                (aui_core::Px(self.w), aui_core::Px(self.h))
+            }
+            fn fill_span(&mut self, y: u16, x0: u16, x1: u16, _rgba: u32) {
+                if y >= self.h || x1 > self.w || x0 > x1 {
+                    self.bad += 1;
+                }
+            }
+        }
+        let mut t = T { w: 100, h: 100, bad: 0 };
+        let c = [Candidate::new("你").unwrap()];
+        // 起点贴近右边 ⇒ 宽度会超出屏幕，必须被饱和夹住
+        let _ = draw_box(&mut t, (90, 10), &c, 0, BoxColors::DEFAULT);
+        assert_eq!(t.bad, 0, "贴边也不能越界");
     }
 }
