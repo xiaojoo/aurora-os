@@ -10731,6 +10731,43 @@ def check_rect_cmd_pairing() -> list[str]:
     return bad
 
 
+def check_kernel_build() -> list[str]:
+    """**ADR-616**：默认档内核必须能构建**。
+
+    为什么要它：ADR-615 实测发现**默认档构建从 ADR-512 起坏了 4 天**，
+    而 48 道静态门禁一道都不跑 `build` —— 所以它们全绿。
+
+    判据：**用空特性列表调一次 `kernel_binary([])`，成功即绿**。
+
+    为什么只构内核不构用户程序：
+    **`do_build([])` 会跑十几个 `do_build_*`，那对一道门禁来说太重。**
+    而 ADR-615 那个缺陷**就在内核自身**。
+
+    为什么用 `kernel_binary` 而不是 `do_build`：
+    **`kernel_binary` 只跑 `cargo build -p aurora-kernel`，增量编译约 2 秒。**
+
+    它不判仿真器、不跑 ktests、不跑 release ——
+    **只判「源码能不能编译」这一件事**。
+    """
+    import contextlib
+    import io
+
+    bad: list[str] = []
+    buf = io.StringIO()
+    try:
+        # **把 cargo 的输出收走 —— 它很长（本库约 1000 条警告）**
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            kernel_binary([])
+    except SystemExit:
+        # **`kernel_binary` 在失败时 `sys.exit("构建失败")`**
+        tail = buf.getvalue()[-800:]
+        bad.append("默认档内核构建失败 —— 先跑 `python tools/aurora.py build` 看完整输出。")
+        bad.append("末尾：" + tail.replace(chr(10), " | ")[-400:])
+    except Exception as e:  # noqa: BLE001
+        bad.append(f"默认档内核构建抛异常：{e!r}")
+    return bad
+
+
 def check_survey_counts() -> list[str]:
     """**ADR-610**：对照表的汇总数字必须与表格自身一致**。
 
@@ -11059,6 +11096,8 @@ def do_check(elf: Path | None) -> int:
         "check-rect-cmd-pairing": lambda: check_rect_cmd_pairing(),
         # **ADR-610**：对照表汇总数字与明细对账。
         "check-survey-counts": lambda: check_survey_counts(),
+        # **ADR-616**：默认档内核必须能构建。
+        "check-kernel-build": lambda: check_kernel_build(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),
