@@ -15,6 +15,9 @@ aui-calc = { path = "../../crates/aui-calc" }
 aui-ime = { path = "../../crates/aui-ime" }
 aui-core = { path = "../../crates/aui-core" }
 aui-render = { path = "../../crates/aui-render" }
+# **ADR-653**：接合成器 —— AUI §3.2 的实质缺口。
+# 它是 no_std，只依赖 aui-core + aui-render，两个本包都已有。
+aui-compositor = { path = "../../crates/aui-compositor" }
 aui-text = { path = "../../crates/aui-text" }
 aui-widgets = { path = "../../crates/aui-widgets" }
 # **ADR-546**：真实输入路由（G5）。no_std，指针抓取已在 ADR-537 修好。
