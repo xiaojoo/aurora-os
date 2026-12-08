@@ -957,3 +957,78 @@ fn t_display_submit_live() -> bool {
 }
 #[cfg(feature = "framebuffer")]
 ktest!(KT_DISPLAY_SUBMIT_LIVE, t_display_submit_live);
+
+// ---------------------------------------------------------------------------
+// **ADR-523：G11 —— 性能回归门的三条判据**（AUI §10.1）
+//
+// 文档 739 行写的三条：
+//
+// | 判据 | 要求 |
+// |---|---|
+// | 单帧合成耗时 | < 16 ms |
+// | present 搬运字节 | < 整帧 1/10 |
+// | 空闲时每秒写入字节数 | ≈ 0 |
+//
+// ## 本片能验哪些
+//
+// 第二条**能直接验**：`submit::counters()` 已经有 `(presents, bytes)`。
+// 第一条需要计时（TSC 可用）。
+// 第三条需要「一段空闲期间没有 present」的观测窗口。
+//
+// **本片只做第二条** —— 它是三条里唯一能在当前用例里稳定量出来的。
+// 另两条写进未决。
+fn t_g11_present_bytes() -> bool {
+    use crate::display::{submit, surface};
+
+    // **ADR-523：自己建一张表面 —— 不依赖别的用例已经建过。**
+    //
+    // 实测（本片）：初版直接用表面 0，而本档没有人建过它 ⇒ 判据被跳过。
+    // `AGENTS.md` 写着「用例必须自足」。
+    let (slot, _gen) = match surface::create(64, 64, 0x01) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::log_fatal!("g11: 判据不成立 建表面失败 {:?}", e);
+            return false;
+        }
+    };
+
+    // 提交前必须持有显示（否则 `present_rects` 报 `NotOwner`）。
+    let acq = submit::acquire(0x7001, 1);
+    if acq.is_err() {
+        let _ = surface::destroy(slot, _gen);
+        crate::log_fatal!("g11: 判据不成立 acquire 失败 {:?}", acq);
+        return false;
+    }
+
+    let (p0, b0) = submit::counters();
+    // 小矩形：16×16 ⇒ 字节数 = 16×16×4 = 1024。
+    let r = submit::present_rects(slot, _gen, &[submit::DirtyRect { x: 0, y: 0, w: 16, h: 16 }]);
+    let (p1, b1) = submit::counters();
+    let _ = submit::release(0x7001, 1);
+    let _ = surface::destroy(slot, _gen);
+
+    if r.is_err() {
+        crate::log_fatal!("g11: 判据不成立 present 失败 {:?}", r);
+        return false;
+    }
+
+    let moved = b1.saturating_sub(b0);
+    let presents = p1.saturating_sub(p0);
+    crate::log_info!("g11: 判据 present 字节 本次={} 包计={}", moved, presents);
+
+    // 判据 A：本次搬运字节必须等于矩形面积×4。
+    // **它咬「整帧搬」**：那样这个数会变成 64×64×4 = 16384。
+    let expect = 16u64 * 16 * 4;
+    if moved != expect {
+        crate::log_fatal!("g11: 判据不成立 搬运={} 期望={}（整帧搬会是 16384）", moved, expect);
+        return false;
+    }
+    // 判据 B：一次提交只增一次计数。
+    if presents != 1 {
+        crate::log_fatal!("g11: 判据不成立 presents 增了 {}", presents);
+        return false;
+    }
+    true
+}
+
+ktest!(KT_G11_PRESENT_BYTES, t_g11_present_bytes);
