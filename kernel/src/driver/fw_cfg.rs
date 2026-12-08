@@ -98,14 +98,19 @@ pub fn find(name: &[u8]) -> Result<(u16, u32), FwCfgError> {
         return Err(FwCfgError::NotFound);
     }
     select(FW_CFG_FILE_DIR);
-    let count = read_u32();
+    // **ADR-495：`FW_CFG_FILE_DIR` 的所有多字节字段都是「大端」。**
+    //
+    // 实测：直接读得 `count=234881024` = `0x0E000000`；QEMU 实际只有 **14** 个条目。
+    // 高字节在前 ⇒ 字段是大端，而 `read_u32` 按小端组装。
+    let count = read_u32().swap_bytes();
     if count == 0 || count as usize > MAX_ENTRIES {
         return Err(FwCfgError::BadCount);
     }
     let mut i = 0u32;
     while i < count {
-        let size = read_u32();
-        let sel = read_u16();
+        // 同样是大端（见上）。
+        let size = read_u32().swap_bytes();
+        let sel = read_u16().swap_bytes();
         let _reserved = read_u16();
         // 读名字：先收进本地缓冲，再比。
         let mut buf = [0u8; NAME_LEN];
