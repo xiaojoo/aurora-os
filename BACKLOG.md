@@ -36484,3 +36484,87 @@ test result: FAILED. 18 passed; 1 failed
 3. **无窗口树** —— 只有平铺序列。
 4. **半透明合成不完整** —— `PixelTarget` 没有读接口。
 5. 真机 0/51。
+
+## 733. 合成器 → 上屏桥接（ADR-472，2026-12-08）
+
+### 733a 欠的是什么
+
+ADR-471 §7.7：`| **上屏（SYS_DISPLAY_PRESENT）** | ❌ **未接** |`
+
+### 733b **一个必须澄清的实测事实**
+
+`SYS_DISPLAY_PRESENT` **已经完整实现了**（`kernel/src/sched/user.rs:1414`）。
+**本片不是去实现它，是去接它。**
+
+| 项 | 值 | 来源 |
+|---|---|---|
+| 参数 | `(surface_handle, rects_ptr, count)` | `user.rs:1409` |
+| 两道持有者判据 | ① 已 ACQUIRE；② 是持有者 | `user.rs:1418-1421` |
+| `MAX_DIRTY_RECTS` | **32** | `submit.rs:27` |
+| `DIRTY_RECT_BYTES` | **16** | `submit.rs:31` |
+
+### 733c 为什么用 trait
+
+`aui-compositor` 是 `no_std` 且**不能依赖内核**（方向相反）。
+而且 `SYS_DISPLAY_PRESENT` 需 `framebuffer` 特性 —— 默认档里它是 `nosys()`。
+
+```rust
+pub trait Presenter {
+    fn present(&mut self, rects: &[DirtyRect]) -> Result<usize, PresentError>;
+}
+```
+
+### 733d 交付
+
+| 项 | 内容 |
+|---|---|
+| `DirtyRect { w, h, x, y }` | **字段顺序与内核逐位一致**（16 字节）|
+| `take_damage_rects()` | 脏区 → `[DirtyRect; 32]` |
+| `present<P: Presenter>()` | **成功才清脏区**，失败保留 |
+
+**「成功才清」是关键**：上屏失败了还清脏区，那一帧就**永远丢了**。
+
+### 733e 负样本（两条承重判据都精确变红）
+
+**M1：无脏区也调 `present`**
+```
+test tests::d1_no_damage_never_presents ... FAILED
+assertion `left == right` failed: **D1：无脏区时一次都不能调**
+test result: FAILED. 28 passed; 2 failed
+```
+
+**M2：上屏失败也清脏区**
+```
+test tests::d4_failure_keeps_damage ... FAILED
+assertion `left == right` failed: **D4：失败后脏区必须保留（不丢帧）**
+test result: FAILED. 28 passed; 2 failed
+```
+
+### 733f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 887 | **898**（+11）|
+| `aui-compositor` 测试 | 19 | **30** |
+| **合成器→上屏形状** | ❌ 无 | **✅ 已定义并有判据** |
+
+### 733g **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **脏区→`DirtyRect` 转换** | ✅ **已达成** |
+| **上屏形状（`Presenter` trait）** | ✅ **已定义** |
+| **失败不丢帧** | ✅ **已实现** |
+| **真正调 `SYS_DISPLAY_PRESENT`** | ❌ **未做** —— 需实现 `Presenter` |
+| **QMP 像素对账** | ❌ **未做** —— 需 `framebuffer` 档 + QEMU 实跑 |
+| **双缓冲** | ❌ 未做 |
+
+**「形状对了」≠「已上屏」** —— 后者需真实的 `Presenter` 实现。
+
+### 733h 未决
+
+1. **本片不调 syscall** —— 只定义形状与转换。
+2. **QMP 像素对账未做**。
+3. **无双缓冲**。
+4. 真机 0/51。

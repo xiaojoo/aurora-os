@@ -310,6 +310,116 @@ impl Compositor {
     }
 }
 
+// --------------------------------------------------------------------------- 上屏桥接（ADR-472）
+
+/// **ADR-472**：一条脏矩形，**字段顺序与内核逐位一致**。
+///
+/// 内核侧是 `kernel/src/display/submit.rs` 的 `DirtyRect { w, h, x, y }`（各 u32，16 字节）。
+/// **顺序错了就是一个静默的画面错乱** —— 没有任何东西会报错。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct DirtyRect {
+    /// 宽（像素）。
+    pub w: u32,
+    /// 高（像素）。
+    pub h: u32,
+    /// 左上 x。
+    pub x: u32,
+    /// 左上 y。
+    pub y: u32,
+}
+
+/// 与内核 `submit::MAX_DIRTY_RECTS` 一致。
+pub const MAX_DIRTY_RECTS: usize = 32;
+
+/// 上屏失败的原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentError {
+    /// 调用方未获得显示持有权（未 ACQUIRE）。
+    Denied,
+    /// 参数形状不对。
+    Invalid,
+    /// 底层失败。
+    Io,
+}
+
+/// **ADR-472**：上屏者。
+///
+/// ## 为什么是 trait 而不是直接调 syscall
+///
+/// `aui-compositor` 是 `no_std` 且**不能依赖内核**（方向相反）。
+/// 而且 `SYS_DISPLAY_PRESENT` 需要 `framebuffer` 特性 —— 默认档里它是 `nosys()`。
+///
+/// 所以本层只定义**形状**；具体实现由调用方（未来的 `aui-host` 或
+/// 用户态程序）提供。
+pub trait Presenter {
+    /// 把这批脏矩形提交到显示。返回真正提交的条数。
+    fn present(&mut self, rects: &[DirtyRect]) -> Result<usize, PresentError>;
+}
+
+/// 一次 `present` 的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PresentOutcome {
+    /// 是否真的调了 `Presenter::present`。
+    pub called: bool,
+    /// 交出去的矩形数。
+    pub rects: usize,
+    /// 上屏是否成功。
+    pub ok: bool,
+}
+
+impl Compositor {
+    /// **ADR-472**：把当前脏区转成 `[DirtyRect; MAX_DIRTY_RECTS]`。
+    ///
+    /// 超出 32 条时取**包围盒**（不应发生，因为 `add_damage` 已合并）。
+    pub fn take_damage_rects(&self) -> ([DirtyRect; MAX_DIRTY_RECTS], usize) {
+        let mut out = [DirtyRect::default(); MAX_DIRTY_RECTS];
+        let n = self.damage_n.min(MAX_DIRTY_RECTS);
+        let mut i = 0usize;
+        while i < n {
+            let r = self.damage[i];
+            out[i] = DirtyRect {
+                w: r.w.0 as u32,
+                h: r.h.0 as u32,
+                x: r.origin.x.0 as u32,
+                y: r.origin.y.0 as u32,
+            };
+            i += 1;
+        }
+        (out, n)
+    }
+
+    /// **ADR-472**：把脏区交给上屏者。
+    ///
+    /// ## 顺序
+    ///
+    /// 1. 取脏区；
+    /// 2. **无脏区 ⇒ 不调 `present`**（与 S9o 同一条纪律）；
+    /// 3. 有脏区 ⇒ 交给 `Presenter`；
+    /// 4. **成功后才清脏区**。
+    ///
+    /// **第 4 步是关键**：上屏失败了还清脏区，那一帧就**永远丢了**。
+    pub fn present<P: Presenter>(&mut self, p: &mut P) -> PresentOutcome {
+        if self.damage_n == 0 {
+            return PresentOutcome::default();
+        }
+        let (rects, n) = self.take_damage_rects();
+        let slice = match rects.get(..n) {
+            Some(s) => s,
+            None => return PresentOutcome::default(),
+        };
+        match p.present(slice) {
+            Ok(k) => {
+                // **成功才清脏区**
+                self.clear_damage();
+                PresentOutcome { called: true, rects: k, ok: true }
+            }
+            Err(_) => {
+                // **失败保留脏区** —— 下一轮重试，不丢帧
+                PresentOutcome { called: true, rects: 0, ok: false }
+            }
+        }
+    }
+}
 // --------------------------------------------------------------------------- 布局小工具
 
 /// 两个矩形的交集（不相交返 `None`）。
@@ -658,4 +768,158 @@ mod tests {
         assert_eq!(u.h, Px(15));
         assert!(intersect(rect(0, 0, 2, 2), rect(10, 10, 2, 2)).is_none());
     }
+
+    // ================= ADR-472：上屏桥接 =================
+
+    /// 一个记录调用的假上屏者。
+    struct FakePresenter {
+        calls: u32,
+        last_n: usize,
+        fail: bool,
+    }
+
+    impl FakePresenter {
+        fn new() -> FakePresenter {
+            FakePresenter { calls: 0, last_n: 0, fail: false }
+        }
+    }
+
+    impl Presenter for FakePresenter {
+        fn present(&mut self, rects: &[DirtyRect]) -> Result<usize, PresentError> {
+            self.calls += 1;
+            self.last_n = rects.len();
+            if self.fail {
+                return Err(PresentError::Io);
+            }
+            Ok(rects.len())
+        }
+    }
+
+    // ---- D1（承重）：无脏区 ⇒ Presenter 一次都不调
+
+    #[test]
+    fn d1_no_damage_never_presents() {
+        let mut c = Compositor::new(BG);
+        c.clear_damage();
+        let mut p = FakePresenter::new();
+        let o = c.present(&mut p);
+        assert_eq!(p.calls, 0, "**D1：无脏区时一次都不能调**");
+        assert!(!o.called);
+    }
+
+    // ---- D2：有脏区 ⇒ 恰好一次，矩形数对
+
+    #[test]
+    fn d2_present_once_with_right_count() {
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        assert_eq!(c.damage().len(), 1);
+        let mut p = FakePresenter::new();
+        let o = c.present(&mut p);
+        assert_eq!(p.calls, 1, "D2：恰好一次");
+        assert_eq!(p.last_n, 1, "D2：一条矩形");
+        assert!(o.ok);
+        assert_eq!(o.rects, 1);
+    }
+
+    #[test]
+    fn d2b_two_damages_two_rects() {
+        let mut c = Compositor::new(BG);
+        c.add_damage(rect(0, 0, 4, 4));
+        c.add_damage(rect(10, 10, 4, 4));
+        let mut p = FakePresenter::new();
+        c.present(&mut p);
+        assert_eq!(p.last_n, 2, "D2b：两条脏区就是两条");
+    }
+
+    // ---- D3：上屏成功后脏区被清
+
+    #[test]
+    fn d3_success_clears_damage() {
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        let mut p = FakePresenter::new();
+        let o = c.present(&mut p);
+        assert!(o.ok);
+        assert_eq!(c.damage().len(), 0, "D3：成功后脏区必须清空");
+    }
+
+    // ---- D4（承重）：上屏失败后脏区保留
+
+    #[test]
+    fn d4_failure_keeps_damage() {
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        let mut p = FakePresenter::new();
+        p.fail = true;
+        let o = c.present(&mut p);
+        assert!(!o.ok, "D4：应报失败");
+        assert!(o.called, "D4：但确实调了");
+        assert_eq!(c.damage().len(), 1, "**D4：失败后脏区必须保留（不丢帧）**");
+    }
+
+    #[test]
+    fn d4b_retry_after_failure_succeeds() {
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        let mut p = FakePresenter::new();
+        p.fail = true;
+        c.present(&mut p);
+        // 修好后重试
+        p.fail = false;
+        let o = c.present(&mut p);
+        assert!(o.ok, "D4b：重试应成功");
+        assert_eq!(c.damage().len(), 0, "D4b：成功后才清");
+        assert_eq!(p.calls, 2);
+    }
+
+    // ---- D5（承重）：DirtyRect 字段顺序与内核一致
+
+    #[test]
+    fn d5_dirty_rect_field_mapping() {
+        let mut c = Compositor::new(BG);
+        c.add_damage(rect(3, 5, 7, 11));
+        let (arr, n) = c.take_damage_rects();
+        assert_eq!(n, 1);
+        let d = arr[0];
+        assert_eq!(d.w, 7, "**D5：w = 宽**");
+        assert_eq!(d.h, 11, "**D5：h = 高**");
+        assert_eq!(d.x, 3, "**D5：x = 左上 x**");
+        assert_eq!(d.y, 5, "**D5：y = 左上 y**");
+    }
+
+    #[test]
+    fn d5b_dirty_rect_is_16_bytes() {
+        // 内核侧 `DIRTY_RECT_BYTES = 16`（w/h/x/y 各 u32）
+        assert_eq!(core::mem::size_of::<DirtyRect>(), 16, "D5b：必须是 16 字节");
+    }
+
+    #[test]
+    fn d5c_max_dirty_rects_matches_kernel() {
+        // 内核侧 `submit::MAX_DIRTY_RECTS = 32`
+        assert_eq!(MAX_DIRTY_RECTS, 32);
+    }
+
+    #[test]
+    fn d5d_damage_overflow_fits_in_rect_array() {
+        let mut c = Compositor::new(BG);
+        let mut i = 0u16;
+        while i < MAX_DAMAGE as u16 + 10 {
+            c.add_damage(rect(i, i, 2, 2));
+            i += 1;
+        }
+        let (_, n) = c.take_damage_rects();
+        assert!(n <= MAX_DIRTY_RECTS, "D5d：溢出合并后必须放得下");
+    }
+
+    #[test]
+    fn present_does_not_call_when_damage_cleared_explicitly() {
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(0, 0, 4, 4));
+        c.clear_damage();
+        let mut p = FakePresenter::new();
+        c.present(&mut p);
+        assert_eq!(p.calls, 0);
+    }
+
 }
