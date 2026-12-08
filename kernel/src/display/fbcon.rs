@@ -4624,7 +4624,19 @@ impl Term {
     }
 
     /// 整屏刷成背景色。终端模式开屏第一步：把启动阶段画的测试图案（S6a 的红绿蓝三条带）清掉。
+    ///
+    /// **ADR-499：它也必须守 `FROZEN` 闸门。**
+    ///
+    /// 本模块头写着「`freeze_band()` 一旦调用，之后所有写入都是 no-op」，
+    /// 而 `print_line` / `put_char` 都查了这道闸 —— **只有 `clear()` 漏了**。
+    ///
+    /// 实测（ADR-498）：`t_fb_pattern` 画完三色条后，终端模式起来调 `clear()`，
+    /// 整屏被刷成背景色 ⇒ 宿主机截到的是一块黑屏，`check_fb_pattern` 恒红。
     pub fn clear(&self, f: &Frame) {
+        // 与 `print_line` / `put_char` 同一道闸（ADR-355 §2.3）。
+        if Self::frozen() || crate::display::submit::gfx_owns_display() {
+            return;
+        }
         // 整屏（含标签条那一块）：绝对坐标，不随正文视口下移。
         let (w, h, _) = f.geom();
         for y in 0..h {
@@ -4768,6 +4780,18 @@ impl Term {
         (top, wrote)
     }
 
+    /// **ADR-499：整屏冻结** —— 只关闸门，不画任何东西。
+    ///
+    /// 用途：某个用例刚画完一幅需要被宿主机截图对账的图案，
+    /// 而后续用例（`t_fbclear` / `t_display_submit_live`）会整屏刷黑 ⇒ 证人被自己人毁掉。
+    ///
+    /// 实测（ADR-498）：宿主机等到 `fb: 图案就绪` 后 0.3 s 才截图，
+    /// 而那 0.3 s 里后续用例已经把整屏清成黑底 ⇒ 截到全黑。
+    ///
+    /// **与 `freeze_band()` 的区别**：那个先写一行带文字再关闸，这个只关闸。
+    pub fn freeze_all() {
+        FROZEN.store(true, Ordering::Release);
+    }
     /// 冻结带首行的像素左上角（宿主机按同一个数去 PPM 里取样）。
     pub fn band_origin(&self) -> (u64, u64) {
         (0, (self.rows - BAND_ROWS) * CELL_H)
