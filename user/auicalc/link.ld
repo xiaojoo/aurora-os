@@ -30,13 +30,35 @@ SECTIONS {
     *(.text .text.*)
   } :text
 
-  . = 0x100001000;
+  /* **ADR-501**：加了 aui 五个 crate 之后 `.text` 超过了 4 KiB，
+   * 而 `.rodata` 原来被写死在 `0x100001000` ⇒ 两段重叠 ⇒ 链接失败：
+   *   rust-lld: error: section .text virtual address range overlaps with .rodata
+   *
+   * 现在把 `.rodata` 放到 **64 KiB** 处。这一项对应的隔离不靠「它估计够不够」，
+   * 而靠链接器自己报错：下次再涨过 64 KiB 它会再报一次。 */
+  /* **ADR-501：加了 aui 五个 crate 之后，三个隐形约束浮出来了：**
+   *
+   * 1) `.text` 超过了原来的 4 KiB ⇒ 与 `.rodata` 重叠；
+   * 2) `.rodata` 变大 ⇒ 与 `.slots` 重叠；
+   * 3) 把 `.slots` 挪远之后，`R_X86_64_32S` 重定位超出 ±2 GiB ——
+   *    因为 `-C relocation-model=static` 用 32 位绝对寻址，两段相距不能太远。
+   *
+   * 所以布局改成「**四段相邻、各自 256 KiB 预留**」。
+   * 预留量不是拍脑袋：下次哪一段涨破，链接器会再报一次 overlaps，
+   * 而不是静默出一个错的镜像。 */
+  . = 0x100000000;
+  .text ALIGN(4K) : {
+    *(.text.unlikely .text.unlikely.*)
+    *(.text .text.*)
+  } :text
+
+  . = 0x100040000;
   .rodata ALIGN(4K) : {
     *(.rodata .rodata.*)
     *(.rdata)
   } :rodata
 
-  . = 0x100002000;
+  . = 0x100080000;
   .slots ALIGN(4K) : {
     KEEP(*(.slots .slots.*))
   } :data
@@ -50,7 +72,6 @@ SECTIONS {
     *(.bss .bss.*)
     *(COMMON)
   } :data
-
   /DISCARD/ : {
     *(.comment)
     *(.eh_frame .eh_frame.*)

@@ -308,7 +308,14 @@ SSEPROBE_FIXTURE_B = ROOT / "kernel" / "fixtures" / "sseprobeb.elf"
 AUICALC_PKG = "aurora-user-auicalc"
 AUICALC_ELF = ROOT / "target" / TARGET / "debug" / "auicalc"
 AUICALC_FIXTURE = ROOT / "kernel" / "fixtures" / "auicalc.elf"
-AUICALC_RUSTFLAGS = "-C link-arg=-Tuser/auicalc/link.ld -C relocation-model=static -C panic=abort -C opt-level=1"
+# **ADR-501：`auicalc` 改用 `pic` + `-no-pie`（与 ADR-369 的 `shell` 同一配方）。**
+#
+# 原因：引入 `aui-calc` 等五个 crate 之后，它们的 `.rodata`（字形表）被引用，
+# `relocation-model=static` 会生成 `R_X86_64_32S`；而镜像在 4 GiB 之上，那个重定位必然 out of range
+# （本轮实测：`references section .rodata..Lanon...`，目标 4295229680）。
+# 改成 `pic` 之后同一段内走 **RIP 相对**，不产生 32S。
+# 代价：`pic` 默认产出 `ET_DYN`，而内核加载器只收 `ET_EXEC` ⇒ 必须再加 `-no-pie`。
+AUICALC_RUSTFLAGS = "-C link-arg=-Tuser/auicalc/link.ld -C relocation-model=pic -C link-arg=-no-pie -C link-arg=-Bsymbolic -C panic=abort -C opt-level=1"
 # **ADR-406**：WP-6 L0 量化 MLP 推理探针。
 MLPROBE_PKG = "aurora-user-mlprobe"
 MLPROBE_ELF = ROOT / "target" / TARGET / "debug" / "mlprobe"
@@ -4331,26 +4338,20 @@ def check_display_d4(ppm: tuple[int, int, bytes] | str) -> list[str]:
     return bad
 
 def check_auicalc_anchors(ppm: tuple[int, int, bytes] | str) -> list[str]:
-    """**ADR-488**：G8 的宿主机侧对账 —— 从 PPM 里独立取样验证计算器的两个锚点。
+    """**ADR-501**：G8 的宿主机侧对账 —— 验证**真实的计算器界面**。
 
     ## 两边各自算
 
-    程序自己报的是 `pxA=0xff00ff00` / `pxB=0xffff0000`（见 `.slots`）。
-    这里**不读那些槽**，而是按屏幕几何自己算采样点。
-    若抄程序的坐标，两边同时错就都绿了。
+    程序用 `aui_calc::render()` 把界面写进 64x64 表面。
+    这里**不读程序的槽**，而是按界面布局自己算采样点。
 
-    ## 图案形状
-
-    程序在 64x64 表面的左上角画了（坐标从 (0,0) 起）：
+    ## 界面形状（`aui_calc::render` 的布局）
 
     | 区域 | 颜色 |
     |---|---|
-    | 全表面 | 深灰 `0x202020` |
-    | y < 8 且 x ≥ 8 | 纯红 `0xFF0000` |
-    | y < 8 且 x < 8 | 纯绿 `0x00FF00` |
-
-    **两个采样点都在 y=2：**A 在 x=2（绿）、B 在 x=12（红）。
-    它们分开在 x=2 与 x=12，能同时验「颜色对」与「位置对」。
+    | 窗口底 | 深灰 `(32,32,32)` |
+    | 显示行（顶部内区）| 蓝 `(16,48,96)` |
+    | 数字 | 白 `(224,224,224)` |
 
     返回对账失败项（空 = 全对）。
     """
@@ -4358,45 +4359,42 @@ def check_auicalc_anchors(ppm: tuple[int, int, bytes] | str) -> list[str]:
     if isinstance(ppm, str):
         return ["screendump 取不到：" + ppm]
     w, h, px = ppm
-    if w < 16 or h < 8:
-        return [f"截屏几何 {w}x{h} 太小，取样点会越界"]
+    if w < 64 or h < 64:
+        return [f"截屏几何 {w}x{h} 太小"]
 
     def at(x: int, y: int) -> tuple[int, int, int]:
         i = (y * w + x) * 3
         return (px[i], px[i + 1], px[i + 2])
 
-    # **几何式独立写一遍**：不读程序的槽，不读内核日志。
+    BG = (32, 32, 32)
+    ACCENT = (16, 48, 96)
     want = [
-        ("锚点A(2,2) 纯绿", 2, 2, (0x00, 0xFF, 0x00)),
-        ("锚点B(12,2) 纯红", 12, 2, (0xFF, 0x00, 0x00)),
-        ("底色(2,20) 深灰", 2, 20, (0x20, 0x20, 0x20)),
+        ("窗口底(1,1)深灰", 1, 1, BG),
+        ("显示行(10,10)蓝", 10, 10, ACCENT),
+        ("显示行(40,10)蓝", 40, 10, ACCENT),
     ]
     for name, x, y, exp in want:
-        if not (0 <= x < w and 0 <= y < h):
-            bad.append(f"{name} 采样点 ({x},{y}) 越出 {w}x{h}")
-            continue
         got = at(x, y)
         if got != exp:
             bad.append(f"{name} 像素 ({x},{y}) 是 {got}，期望 {exp}")
 
-    # **结构判据**：y=2 整行只允许三种颜色。
-    # 只查两个点会漏掉「只画了一半」—— 而那正是
-    # ADR-486 里 x=30 截断那个现象的形状。
-    row_bad = 0
-    for xx in range(64):
-        if xx >= w:
-            break
-        r, g, b = at(xx, 2)
-        if xx < 8:
-            exp = (0x00, 0xFF, 0x00)
-        else:
-            exp = (0xFF, 0x00, 0x00)
-        if (r, g, b) != exp:
-            row_bad += 1
-    if row_bad:
-        bad.append(f"y=2 整行有 {row_bad}/64 个像素不符（前 8 应绿、其余应红）")
+    # **结构判据**：蓝色显示行必须是一条连续的横带。
+    row_blue = sum(1 for x in range(8, 56) if at(x, 10) == ACCENT)
+    if row_blue < 40:
+        bad.append(f"显示行 y=10 只有 {row_blue}/48 个蓝像素，期望 >=40")
+
+    # 数字必须真的出现：显示行里要有浅色像素（文字墨迹）。
+    ink = 0
+    for y in range(0, 40):
+        for x in range(8, 56):
+            r, g, b = at(x, y)
+            if r > 180 and g > 180 and b > 180:
+                ink += 1
+    if ink < 3:
+        bad.append(f"显示行里只有 {ink} 个浅色像素，数字没画出来")
 
     return bad
+
 
 def check_display_submit(log: str, ppm: tuple[int, int, bytes] | str) -> list[str]:
     """ADR-355 的 D2/D3/D4 宿主机侧对账：从 PPM 看"合成器画的色块真的上屏了吗"。

@@ -221,34 +221,33 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     // **四个锚点的值都存起来**，宿主机与内核各自算。
     if (va as i64) > 0 {
         let base = va as *mut u32;
-        // 底色：深灰
-        let mut i = 0usize;
-        while i < 64 * 64 {
-            unsafe { base.add(i).write_volatile(0xFF20_2020) };
-            i += 1;
-        }
-        // 锚点 1：上半 8 行纯红
-        let mut y = 0usize;
-        while y < 8 {
-            let mut x = 0usize;
-            while x < 64 {
-                unsafe { base.add(y * 64 + x).write_volatile(0xFFFF_0000) };
-                x += 1;
-            }
-            y += 1;
-        }
-
-        // 锚点 2：左半 8 列纯绿（覆盖红色的左上角）
-        let mut y2 = 0usize;
-        while y2 < 8 {
-            let mut x2 = 0usize;
-            while x2 < 8 {
-                unsafe { base.add(y2 * 64 + x2).write_volatile(0xFF00_FF00) };
-                x2 += 1;
-            }
-            y2 += 1;
-        }
-        // **回读两个锚点**（写完再读，验「写进去了」）
+        // **ADR-501：用 `aui_calc::render()` 画真实的计算器界面。**
+        //
+        // 之前这里手写三色块，只能验证「像素能上屏」；
+        // 现在画的是真界面：显示行 + 按键格，字形来自 `aui_text`。
+        let calc = aui_calc::Calc::new();
+        let area = aui_core::Rect {
+            origin: aui_core::Point { x: aui_core::Px(0), y: aui_core::Px(0) },
+            w: aui_core::Px(64),
+            h: aui_core::Px(64),
+        };
+        // 把映射区当作 `&mut [u32]` 交给 MemoryTarget。
+        let slice = unsafe { core::slice::from_raw_parts_mut(base, 64 * 64) };
+        let mut target = aui_render::MemoryTarget::new(slice, 64, 64, 64);
+        let stats = aui_calc::render(
+            &mut target,
+            area,
+            &calc,
+            aui_calc::Colors {
+                bg: 0xFF20_2020,
+                fg: 0xFFE0_E0E0,
+                key_bg: 0xFF40_4040,
+                accent: 0xFF10_3060,
+            },
+        );
+        SLOTS.px_a.store(stats.glyphs as u64, Ordering::Relaxed);
+        SLOTS.px_b.store(stats.spans as u64, Ordering::Relaxed);
+        let _ = (0xFF20_2020u32, 0xFFFF_0000u32, 0xFF00_FF00u32);        // **回读两个锚点**（写完再读，验「写进去了」）
 
         // **ADR-487：写完后加屏障再读。**
         //
