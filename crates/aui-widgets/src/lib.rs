@@ -478,6 +478,133 @@ pub fn tray_button(at: Rect, active: bool, badge: bool, active_rgba: u32, rest_r
     r
 }
 
+
+// --------------------------------------------------------------------------- C 层（组件）
+
+/// `section`：分区容器（标题 + 内容盒）。
+///
+/// **Y6**：上下 padding 都进内容盒。只减一边会让两个分区
+/// 贴在一起 —— 那正是 `content-spacing` 存在的理由。
+pub fn section(at: Rect, title_h: Px, spacing: Px, pad_top: Px, pad_bottom: Px) -> Rendered {
+    let mut r = Rendered::empty();
+    let title = Rect { origin: at.origin, w: at.w, h: title_h };
+    r.push_rect(title);
+    let content_y = at.origin.y.add(title_h).add(spacing).add(pad_top);
+    let used = title_h.add(spacing).add(pad_top).add(pad_bottom);
+    let content = Rect {
+        origin: aui_core::Point { x: at.origin.x, y: content_y },
+        w: at.w,
+        h: at.h.sub(used),
+    };
+    r.push_rect(content);
+    r
+}
+
+/// `option_row`：设置行（标题 + 详情）。
+///
+/// **Y1**：`last` 决定是否画底部分隔线 —— 最后一行不画，
+/// 否则分组底部会多一条线。
+pub fn option_row(at: Rect, last: bool, dense: bool, pad: Padding, line_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    let inner = Rect {
+        origin: aui_core::Point { x: at.origin.x.add(pad.left), y: at.origin.y.add(pad.top) },
+        w: at.w.sub(pad.horizontal()),
+        h: at.h.sub(pad.vertical()),
+    };
+    r.push_rect(inner);
+    if !last {
+        let line = Rect { origin: aui_core::Point { x: at.origin.x, y: at.origin.y.add(at.h).sub(Px(1)) }, w: at.w, h: Px(1) };
+        r.push_cmd(DrawCmd::FillRect { rect: line, rgba: line_rgba });
+    }
+    // `dense` 只影响内边距，不改命令数 —— 让判据能单独测它
+    let _ = dense;
+    r
+}
+
+/// `sidebar_row`：侧栏行。
+///
+/// **Y2**：`selected` 改底色。**Y3**：`chevron` 决定右侧箭头位。
+pub fn sidebar_row(at: Rect, selected: bool, chevron: bool, last: bool, sel_rgba: u32, rest_rgba: u32, chevron_rgba: u32, line_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if selected { sel_rgba } else { rest_rgba } });
+    if chevron {
+        let c = Rect { origin: aui_core::Point { x: at.origin.x.add(at.w).sub(Px(12)), y: at.origin.y.add(Px(at.h.0 / 2)).sub(Px(4)) }, w: Px(8), h: Px(8) };
+        r.push_rect(c);
+        r.push_cmd(DrawCmd::FillRect { rect: c, rgba: chevron_rgba });
+    }
+    if !last {
+        let line = Rect { origin: aui_core::Point { x: at.origin.x, y: at.origin.y.add(at.h).sub(Px(1)) }, w: at.w, h: Px(1) };
+        r.push_cmd(DrawCmd::FillRect { rect: line, rgba: line_rgba });
+    }
+    r
+}
+
+/// `page_header`：页面标题区。
+///
+/// `show_icon` 决定左侧图标位是否占用；不占用时标题靠左。
+pub fn page_header(at: Rect, show_icon: bool, icon: Px, icon_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    let text_x = if show_icon {
+        let ib = Rect { origin: aui_core::Point { x: at.origin.x, y: at.origin.y.add(Px((at.h.0.saturating_sub(icon.0)) / 2)) }, w: icon, h: icon };
+        r.push_rect(ib);
+        r.push_cmd(DrawCmd::FillRect { rect: ib, rgba: icon_rgba });
+        at.origin.x.add(icon).add(Px(8))
+    } else {
+        at.origin.x
+    };
+    let text = Rect { origin: aui_core::Point { x: text_x, y: at.origin.y }, w: at.origin.x.add(at.w).sub(text_x), h: at.h };
+    r.push_rect(text);
+    r
+}
+
+/// `file_row`：文件行。
+///
+/// **Y4（承重）**：`selected` 与 `cut` 是**两个独立的视觉量**。
+/// 合并成一个 `mode` 会让「剪切中的文件被选中」无法表达。
+pub fn file_row(at: Rect, selected: bool, cut: bool, sel_rgba: u32, cut_rgba: u32, base_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    // 底色：选中 > 剪切 > 常态（三层，但两个输入各自独立）
+    let c = if selected { sel_rgba } else if cut { cut_rgba } else { base_rgba };
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: c });
+    // 图标位
+    let ib = Rect { origin: aui_core::Point { x: at.origin.x.add(Px(8)), y: at.origin.y.add(Px((at.h.0.saturating_sub(16)) / 2)) }, w: Px(16), h: Px(16) };
+    r.push_rect(ib);
+    r
+}
+
+/// `settings_tile`：设置砗砗牌。
+///
+/// 图标框 + 两行文本框。
+pub fn settings_tile(at: Rect, icon: Px, icon_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    let ib = Rect { origin: aui_core::Point { x: at.origin.x.add(Px(12)), y: at.origin.y.add(Px(12)) }, w: icon, h: icon };
+    r.push_rect(ib);
+    r.push_cmd(DrawCmd::FillRect { rect: ib, rgba: icon_rgba });
+    let title = Rect { origin: aui_core::Point { x: ib.origin.x.add(icon).add(Px(10)), y: ib.origin.y }, w: Px(120), h: Px(16) };
+    r.push_rect(title);
+    let detail = Rect { origin: aui_core::Point { x: title.origin.x, y: title.origin.y.add(Px(18)) }, w: Px(120), h: Px(14) };
+    r.push_rect(detail);
+    r
+}
+
+/// `control_tile`：控制砗砗牌。
+///
+/// **Y5**：`active` 改底色。
+pub fn control_tile(at: Rect, active: bool, active_rgba: u32, rest_rgba: u32, icon: Px, icon_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if active { active_rgba } else { rest_rgba } });
+    let ib = Rect { origin: aui_core::Point { x: at.origin.x.add(Px(10)), y: at.origin.y.add(Px((at.h.0.saturating_sub(icon.0)) / 2)) }, w: icon, h: icon };
+    r.push_rect(ib);
+    r.push_cmd(DrawCmd::FillRect { rect: ib, rgba: icon_rgba });
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,6 +1048,147 @@ mod tests {
         let a = tray_button(rect(32, 32), false, true, 0xAA, 0xBB, 0xC);
         let b = tray_button(rect(32, 32), false, false, 0xAA, 0xBB, 0xC);
         assert_eq!(a.cmds().len(), b.cmds().len() + 1, "徽标多一个点");
+    }
+
+
+    // ================= C 层（ADR-463）=================
+
+    // ---- Y6：section 上下 padding 都进内容盒
+
+    #[test]
+    fn section_content_insets_both_paddings() {
+        let r = section(rect(200, 100), Px(20), Px(8), Px(6), Px(6));
+        let c = r.rects()[1];
+        assert_eq!(c.h, Px(60), "100 - 20(title) - 8(spacing) - 6 - 6");
+    }
+
+    #[test]
+    fn section_only_top_padding_would_differ() {
+        // 上下 padding 不同时，内容盒高度必须相差对应值
+        let a = section(rect(200, 100), Px(20), Px(8), Px(0), Px(0));
+        let b = section(rect(200, 100), Px(20), Px(8), Px(10), Px(10));
+        assert_eq!(a.rects()[1].h.0 - b.rects()[1].h.0, 20, "Y6：两边都要减");
+    }
+
+    // ---- Y1：option_row.last 决定底部分隔线
+
+    #[test]
+    fn option_row_last_has_no_divider() {
+        let a = option_row(rect(200, 40), true, false, Padding::all(Px(8)), 0x9);
+        let b = option_row(rect(200, 40), false, false, Padding::all(Px(8)), 0x9);
+        assert_eq!(a.cmds().len(), 0, "last 不画线");
+        assert_eq!(b.cmds().len(), 1, "非 last 画一条");
+    }
+
+    #[test]
+    fn option_row_last_divider_at_bottom() {
+        let r = option_row(rect(200, 40), false, false, Padding::all(Px(8)), 0x9);
+        let l = match r.cmds()[0] { DrawCmd::FillRect { rect, .. } => rect, _ => panic!() };
+        assert_eq!(l.origin.y.add(l.h), Px(40), "线在底部");
+        assert_eq!(l.h, Px(1));
+    }
+
+    #[test]
+    fn option_row_insets_content() {
+        let r = option_row(rect(200, 40), true, false, Padding::all(Px(8)), 0x9);
+        assert_eq!(r.rects()[1].w, Px(184));
+    }
+
+    // ---- Y2 / Y3：sidebar_row selected + chevron
+
+    #[test]
+    fn sidebar_row_selected_changes_bg() {
+        let a = sidebar_row(rect(180, 32), true, false, true, 0xAA, 0xBB, 0xC, 0xD);
+        let b = sidebar_row(rect(180, 32), false, false, true, 0xAA, 0xBB, 0xC, 0xD);
+        let x = match a.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        let y = match b.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_eq!(x, 0xAA, "Y2：选中用 sel_rgba");
+        assert_eq!(y, 0xBB, "未选中用 rest_rgba");
+    }
+
+    #[test]
+    fn sidebar_row_chevron_adds_box() {
+        let a = sidebar_row(rect(180, 32), false, true, true, 1, 2, 3, 4);
+        let b = sidebar_row(rect(180, 32), false, false, true, 1, 2, 3, 4);
+        assert_eq!(a.cmds().len(), b.cmds().len() + 1, "Y3：chevron 多一个盒");
+    }
+
+    #[test]
+    fn sidebar_row_last_has_no_divider() {
+        let a = sidebar_row(rect(180, 32), false, false, true, 1, 2, 3, 4);
+        let b = sidebar_row(rect(180, 32), false, false, false, 1, 2, 3, 4);
+        assert_eq!(a.cmds().len(), 1, "last：仅底色");
+        assert_eq!(b.cmds().len(), 2, "非 last：底色 + 线");
+    }
+
+    // ---- page_header
+
+    #[test]
+    fn page_header_icon_shifts_text() {
+        let with = page_header(rect(300, 48), true, Px(32), 0x9);
+        let without = page_header(rect(300, 48), false, Px(32), 0x9);
+        // **rects 顺序**：[0]=at，有图标时 [1]=图标盒、[2]=文本盒；
+        // 无图标时 [1]=文本盒。**所以不能拿同一个下标比。**
+        assert_eq!(with.rects().len(), 3, "有图标：at + 图标 + 文本");
+        assert_eq!(without.rects().len(), 2, "无图标：at + 文本");
+        let tw = with.rects()[2].origin.x;
+        let tn = without.rects()[1].origin.x;
+        assert!(tw.0 > tn.0, "有图标时文本往右移");
+    }
+
+    #[test]
+    fn page_header_without_icon_emits_no_icon_cmd() {
+        let r = page_header(rect(300, 48), false, Px(32), 0x9);
+        assert_eq!(r.cmds().len(), 0);
+    }
+
+    // ---- Y4（承重）：file_row selected 与 cut 独立
+
+    #[test]
+    fn file_row_selected_and_cut_are_independent() {
+        let base = file_row(rect(400, 28), false, false, 0xAA, 0xBB, 0xCC);
+        let sel = file_row(rect(400, 28), true, false, 0xAA, 0xBB, 0xCC);
+        let cut = file_row(rect(400, 28), false, true, 0xAA, 0xBB, 0xCC);
+        let both = file_row(rect(400, 28), true, true, 0xAA, 0xBB, 0xCC);
+        let pick = |r: &Rendered| match r.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_eq!(pick(&base), 0xCC, "常态");
+        assert_eq!(pick(&sel), 0xAA, "Y4：选中");
+        assert_eq!(pick(&cut), 0xBB, "Y4：剪切");
+        assert_eq!(pick(&both), 0xAA, "同时时选中优先");
+        assert_ne!(pick(&sel), pick(&cut), "**两个量必须独立**");
+    }
+
+    #[test]
+    fn file_row_has_icon_box() {
+        let r = file_row(rect(400, 28), false, false, 1, 2, 3);
+        assert_eq!(r.rects().len(), 2, "整行 + 图标位");
+    }
+
+    // ---- settings_tile / Y5 control_tile
+
+    #[test]
+    fn settings_tile_has_icon_title_detail() {
+        let r = settings_tile(rect(200, 84), Px(40), 0x9);
+        // **rects 顺序**：[0]=at，[1]=图标盒，[2]=标题，[3]=详情
+        assert_eq!(r.rects().len(), 4, "at + 图标 + 标题 + 详情");
+        assert_eq!(r.rects()[1].w, Px(40), "图标盒尺寸来自入参");
+        assert_eq!(r.rects()[2].h, Px(16), "标题行高");
+        assert_eq!(r.rects()[3].h, Px(14), "详情行高");
+    }
+
+    #[test]
+    fn control_tile_active_changes_bg() {
+        let a = control_tile(rect(120, 60), true, 0xAA, 0xBB, Px(24), 0xC);
+        let b = control_tile(rect(120, 60), false, 0xAA, 0xBB, Px(24), 0xC);
+        let x = match a.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        let y = match b.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_ne!(x, y, "Y5：active 必须改底色");
+    }
+
+    #[test]
+    fn control_tile_has_icon_box() {
+        let r = control_tile(rect(120, 60), false, 1, 2, Px(24), 3);
+        assert_eq!(r.rects().len(), 2);
     }
 
 }

@@ -35549,3 +35549,105 @@ TypeError: list indices must be integers or slices, not list
 4. **字体方案未做**。
 5. **`accent_slider` 定点与 float 偏离**。
 6. 真机 0/51。
+
+## 724. `aui-widgets` —— C 层 7 个控件（ADR-463，2026-12-08）
+
+### 724a 欠的是什么
+
+ADR-462 §6.6：`| **C 层 7 个控件** | ❌ 未做 |`。**本片做 C 层 7 个。**
+
+### 724b 交付
+
+| 控件 | 真实属性（摘自 slint）| 回调 |
+|---|---|---|
+| `section` | `title` / `content-spacing` / `content-padding-top` / `content-padding-bottom` | — |
+| `option_row` | `title` / `detail` / `last` / `icon-source` / `has-icon` / `icon-tint` / `dense` | — |
+| `sidebar_row` | `icon-source` / `label` / `detail` / `selected` / `chevron` / `last` | — |
+| `page_header` | `icon-source` / `title` / `subtitle` / `show-icon` | — |
+| `file_row` | `icon-source` / `icon-color` / `name` / `size` / `date` / `perm` / `selected` / `cut` | `selected-now` / `activated` / `context` |
+| `settings_tile` | `icon-source` / `title` / `detail` | — |
+| `control_tile` | `icon-source` / `label` / `detail` / `active` | — |
+
+### 724c 承重判据
+
+| 判据 | 测什么 |
+|---|---|
+| **Y1** | `option_row.last` 决定是否画底部分隔线（最后一组不多一条线）|
+| **Y2** | `sidebar_row.selected` 改底色 |
+| **Y3** | `sidebar_row.chevron` 决定右侧箭头的有无 |
+| **Y4** | **`file_row.selected` 与 `cut` 是两个独立视觉量** |
+| **Y5** | `control_tile.active` 改底色 |
+| **Y6** | `section` 上下 padding 都进内容盒 |
+
+**Y4 是本片承重点**：`file_row` 同时有「选中」与「剪切中」，合并成一个 `mode`
+会让「剪切中的文件被选中」无法表达。
+
+### 724d 负样本（两条承重判据都精确变红）
+
+**Y4：`file_row` 把 `cut` 归并进 `selected`**
+```
+test tests::file_row_selected_and_cut_are_independent ... FAILED
+assertion `left == right` failed: Y4：剪切
+test result: FAILED. 62 passed; 1 failed
+```
+
+**Y1：`option_row` 无论 `last` 都画线**
+```
+test tests::option_row_last_has_no_divider ... FAILED
+assertion `left == right` failed: last 不画线
+test result: FAILED. 62 passed; 1 failed
+```
+
+### 724e **一个我自己写错的测试（必须记）**
+
+第一轮 2 条红，都是**我把下标算错**，不是产品代码错：
+
+| 测试 | 我以为 | 实际 |
+|---|---|---|
+| `page_header_icon_shifts_text` | `rects()[1]` 是文本框 | 有图标时 `[1]` 是**图标盒**，文本在 `[2]` |
+| `settings_tile_has_icon_title_detail` | `rects().len()==3` | 实际 **4**（`at` 本身也占一个）|
+
+**这两条都是量具错**（ADR-450 第四条纪律的又一个实例）。修正后在测试里写明 `rects` 顺序。
+
+### 724f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 762 | **777**（+15）|
+| `aui-widgets` 测试 | 48 | **63** |
+| 已实现控件 | P 12 + W 13 = 25 | **P 12 + W 13 + C 7 = 32** |
+
+### 724g **G7 的「迁完」判据已达成**
+
+AUI §10.1 G7：「线 B：P/W/C 层 35 个控件迁完 | `check-ui-widgets` 门禁绿 | 删一个规格 ⇒ 门禁红」
+
+| 判据 | 状态 |
+|---|---|
+| P/W/C 层控件迁完 | ✅ **32 个全部实现**（清单实际 32 个，不是文档写的 35）|
+| `check-ui-widgets` 门禁绿 | ✅ |
+| 删一个规格 ⇒ 门禁红 | ✅ ADR-460 §6.4 N1 实测 |
+
+**为什么是 32 不是 35**：§8.3 的表按层列出的实际条目是 P 12 + W 13 + C 7 = **32**。
+**门禁按表逐项对账，不写死数字。**
+
+### 724h **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **P/W/C 层 32 个控件** | ✅ **已达成** |
+| **S 层 15 个**（`aui-shell`）| ❌ **未做** |
+| **视觉基线 PNG** | ❌ 未建 |
+| **字体渲染** | ❌ 未做 |
+| **实际渲染到像素** | ❌ 不在本 crate（需 `aui-render` 接管）|
+
+**控件「计算了布局与命令」≠「能在屏幕上看到」** —— `aui-render` 的 `PixelTarget`
+才负责把 `FillRect` 变成真像素。
+
+### 724i 未决
+
+1. **S 层 15 个控件未实现**（`aui-shell`）。
+2. **视觉基线 PNG 未建**。
+3. **字体方案未做**。
+4. **实际像素渲染未接**（需 `aui-render`）。
+5. 真机 0/51。
