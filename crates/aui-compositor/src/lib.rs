@@ -1179,4 +1179,39 @@ mod tests {
         assert!(matches!(c.preview_scaled(w, &mut dst2, 2, 2), Err(PreviewError::Closed)));
     }
 
+
+    // ---- **ADR-547：被遮挡窗口的预览也是对的（G9）** ----
+
+    /// **被遮挡的窗口，预览取的是它自己的帧。**
+    ///
+    /// ## 它咬什么
+    ///
+    /// 如果预览也走合成路径，那么被遮挡的窗口只能拿到**被遮住之后的那部分**
+    /// —— Dock 里就会出现一个缺角的预览图。
+    ///
+    /// **本片验的就是「它取的是自己的帧，不受遮挡影响」。**
+    #[test]
+    fn occluded_window_preview_is_its_own_frame() {
+        static BOTTOM: [u32; 4] = [0xAAAA_AAAA; 4];
+        static TOP: [u32; 4] = [0xBBBB_BBBB; 4];
+        let mut c = Compositor::new(0xFF00_0000);
+        // 两个完全重叠的 2×2 窗口：0 在下，1 在上
+        let lo = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        let hi = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        assert!(c.commit(lo, Surface { pixels: &BOTTOM, stride: 2, opaque: true }));
+        assert!(c.commit(hi, Surface { pixels: &TOP, stride: 2, opaque: true }));
+
+        // **底下那个被完全遮住了** —— 但它的预览还应该是它自己的像素
+        let lo_prev = c.preview(lo).unwrap();
+        assert_eq!(lo_prev.pixels[0], 0xAAAA_AAAA, "被遮挡窗口的预览应是它自己的帧");
+
+        let hi_prev = c.preview(hi).unwrap();
+        assert_eq!(hi_prev.pixels[0], 0xBBBB_BBBB);
+
+        // 且缩放预览也不应混入上层
+        let mut dst = [0u32; 4];
+        assert!(c.preview_scaled(lo, &mut dst, 2, 2).is_ok());
+        assert_eq!(dst[0], 0xAAAA_AAAA, "缩放预览也不能混入上层");
+    }
+
 }
