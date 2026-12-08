@@ -97,6 +97,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-input@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aui-input",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-render@0.1.0",
       "externalReferences": [
         {
@@ -1625,7 +1644,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:e37b23a5-e2e2-5466-87c4-ebb9f6ee47ae",
+  "serialNumber": "urn:uuid:87db0331-3284-5a47-b128-7e070e626c10",
   "specVersion": "1.6",
   "version": 1
 }

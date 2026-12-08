@@ -2,7 +2,7 @@
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
   "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 33,
+  "workspace_packages": 34,
   "external_packages": 48,
   "packages": [
     {
@@ -39,6 +39,13 @@
       "license": "",
       "source": "workspace",
       "description": "AuroraUI host backend: memory target to RGB8 and P6 PPM preview. std only, preview and tests."
+    },
+    {
+      "name": "aui-input",
+      "version": "0.0.0",
+      "license": "",
+      "source": "workspace",
+      "description": ""
     },
     {
       "name": "aui-render",

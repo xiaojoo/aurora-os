@@ -36568,3 +36568,104 @@ test result: FAILED. 28 passed; 2 failed
 2. **QMP 像素对账未做**。
 3. **无双缓冲**。
 4. 真机 0/51。
+
+## 734. `aui-input` —— 按窗口的焦点与指针抓取（ADR-473，2026-12-08）
+
+### 734a **三步搜索的结果（与预期不同）**
+
+按 AGENTS 纪律先搜，结果是：
+
+| 项 | 实测 |
+|---|---|
+| `SYS_INPUT_READ/POLL/GRAB/RELEASE` | ✅ **全部已实现**（`user.rs:6201-6204`）|
+| `t_input_events` ktest | ✅ 已存在（I1–I4）|
+| `Event` 编码 | ✅ 16 字节已实现 |
+
+**所以「56–59 真实实现」这一条已经不是欠账。**
+
+**但 `sys_input_grab`（`user.rs:7442`）是全局键盘捕获，不区分窗口：**
+```rust
+fn sys_input_grab(_frame: &TrapFrame) -> u64 {
+    #[cfg(feature = "ps2-kbd")]
+    crate::input::kbd::set_ui_capture(true);
+    0
+}
+```
+
+**G5 要的三条都是按窗口的，那是合成器/客户端层的职责。**
+
+### 734b 三个状态必须分开
+
+| 状态 | 含义 | 为什么不能合并 |
+|---|---|---|
+| `focus` | 键盘去哪 | 与指针无关 |
+| `pointer_grab` | 拖动锁定 | **抬起前不能变** |
+| `hot` | 指针在哪 | 每次移动都变 |
+
+**把它们合并成一个 `current` 是最容易犯的错** —— 那会让「拖到窗口外」断开。
+
+### 734c 15 条测试
+
+| 判据 | 测试 | 验什么 |
+|---|---|---|
+| **F1** | **`f1_click_goes_only_to_hit_window`** / `f1b` | **点 A 只让 A 收到** |
+| **F2** | **`f2_click_on_empty_goes_nowhere`** / `f2b` | **点空白 ⇒ 无人收到** |
+| **F3** | **`f3_drag_outside_still_returns_to_origin`** | **拖出/拖到别人上，抬起仍回 A** |
+| **F4** | `f4_release_after_button_up` / `f4b` / `f4c` | 抬起后释放抓取 |
+| **F5** | `f5_key_goes_only_to_focus` / `f5b` / `f5c` | 键盘只去焦点 |
+
+### 734d 负样本（两条承重判据都精确变红）
+
+**M1：按下时去 `hot` 而不是 `hit`**
+```
+test tests::f1_click_goes_only_to_hit_window ... FAILED
+assertion `left == right` failed: **F1：只能给命中的那个**
+test result: FAILED. 12 passed; 3 failed
+```
+
+**M2：移动时不看抓取**
+```
+test tests::f3_drag_outside_still_returns_to_origin ... FAILED
+assertion `left == right` failed: **F3：拖出后仍去 A**
+test result: FAILED. 14 passed; 1 failed
+```
+
+### 734e 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 898 | **913**（+15）|
+| workspace 成员 | 33 | **34** |
+| **按窗口的输入路由** | ❌ 无 crate | **✅ 15 条测试** |
+
+### 734f **G5 三条判据的落地**
+
+| G5 判据 | 状态 |
+|---|---|
+| **点 A 只让 A 收到** | ✅ **F1 实测** |
+| **拖动期间锁定 A** | ✅ **F3 实测** |
+| **点空白 ⇒ 无窗口收到** | ✅ **F2 实测** |
+| **输入延迟实测读数** | ❌ **未做** —— 需 QEMU 注入 + 时钟 |
+
+**四条里三条有判据，第四条需真实设备。**
+
+### 734g **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **按窗口的焦点** | ✅ **已达成** |
+| **按窗口的指针抓取** | ✅ **已达成** |
+| **命中失败不投递** | ✅ 已达成 |
+| **输入延迟实测** | ❌ **未做** |
+| **滚轮** | ❌ **未做** —— `Event` 里没有滚轮类型 |
+| **与 `SYS_INPUT_*` 实际接线** | ❌ **未做** —— 本片只做路由决策 |
+
+**「路由决策对了」≠「真的收到了输入」** —— 后者需接 syscall。
+
+### 734h 未决
+
+1. **输入延迟实测读数未做**。
+2. **滚轮未做** —— `Event` 里没有滚轮类型。
+3. **本片不调 syscall** —— 只做路由决策。
+4. 真机 0/51。
