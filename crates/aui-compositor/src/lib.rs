@@ -36,6 +36,15 @@ pub struct Surface<'a> {
     pub opaque: bool,
 }
 
+/// **ADR-544**：预览取失败的两种原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewError {
+    /// 没有这个窗口（id 越界）。
+    NoSuchWindow,
+    /// 窗口已关闭或从未 commit —— **没有最后一帧**。
+    Closed,
+}
+
 /// 一个窗口。
 #[derive(Clone, Copy)]
 struct Window {
@@ -161,6 +170,61 @@ impl Compositor {
         let r = self.windows[id].rect;
         self.add_damage(r);
         true
+    }
+
+
+    // ---- **ADR-544：预览（G9）**
+    //
+    // 文档 737 行的 G9 判据：「**最小化后预览仍显示最后一帧**；
+    // 被遮挡窗口预览正确」；负样本是「**关闭窗口后预览句柄失效 ⇒ 返回错误而不是野指针**」。
+    //
+    // ## 为什么要有它
+    //
+    // Dock 预览与 Alt-Tab 都需要「拿到某窗口的最后一帧」。
+    // 而**最小化（`visible = false`）不能把那一帧扒掉** —— 否则 Dock 里就变成空白。
+    //
+    // ## 两个状态必须分开
+    //
+    // | 状态 | `visible` | `surface` | 预览 |
+    // |---|---|---|---|
+    // | 正常 | true | Some | 有 |
+    // | **最小化** | **false** | **Some**（保留）| **有** |
+    // | 关闭 | — | None | **错误** |
+    //
+    // **关键：最小化不清 `surface`。** 只有 `close_window` 才清。
+
+    /// **拿到一个窗口的最后一帧**（Dock 预览用）。
+    ///
+    /// 最小化的窗口**仍然能拿到** —— `visible` 不影响它。
+    /// 只有已关闭或未 commit 的窗口返 `Err`。
+    pub fn preview(&self, id: usize) -> Result<Surface<'_>, PreviewError> {
+        if id >= self.n {
+            return Err(PreviewError::NoSuchWindow);
+        }
+        match self.windows[id].surface {
+            Some(s) => Ok(s),
+            // **不返回野指针。** 没有就明确报错。
+            None => Err(PreviewError::Closed),
+        }
+    }
+
+    /// **关闭窗口**：清掉 `surface`，之后 `preview` 返 `Err(Closed)`。
+    ///
+    /// 这是 G9 负样本的正面：「关闭后预览句柄失效 ⇒ **返回错误而不是野指针**」。
+    pub fn close_window(&mut self, id: usize) -> bool {
+        if id >= self.n {
+            return false;
+        }
+        let r = self.windows[id].rect;
+        self.windows[id].surface = None;
+        self.windows[id].visible = false;
+        self.add_damage(r);
+        true
+    }
+
+    /// 窗口是否仍存在（按 `surface` 有没有判）。
+    pub fn is_alive(&self, id: usize) -> bool {
+        id < self.n && self.windows[id].surface.is_some()
     }
 
     /// 当前脏区列表。
@@ -927,6 +991,54 @@ mod tests {
     /// **ADR-536**：测试用的坐标与矩形构造。
     fn pt(x: u16, y: u16) -> Point {
         Point { x: Px(x), y: Px(y) }
+    }
+
+
+    // ---- **ADR-544：预览（G9）** ----
+
+    /// **最小化后预览仍显示最后一帧**（G9 主判据）。
+    ///
+    /// 这一条验的是**两个状态分开**：`visible` 与 `surface` 不是同一件事。
+    #[test]
+    fn minimize_keeps_preview() {
+        let mut c = Compositor::new(0xFF00_0000);
+        static PX: [u32; 16] = [0u32; 16];
+        let w = c.add_window(rect(0, 0, 4, 4)).unwrap();
+        let s = Surface { pixels: &PX, stride: 4, opaque: true };
+        assert!(c.commit(w, s));
+        // 正常时能拿到
+        assert!(c.preview(w).is_ok());
+        // **最小化** —— 预览必须仍在
+        assert!(c.set_visible(w, false));
+        assert!(c.preview(w).is_ok(), "最小化不能扒掉预览");
+        // 恢复也应该正常
+        assert!(c.set_visible(w, true));
+        assert!(c.preview(w).is_ok());
+    }
+
+    /// **关闭窗口后预览返错误，不是野指针**（G9 负样本）。
+    #[test]
+    fn close_invalidates_preview() {
+        let mut c = Compositor::new(0xFF00_0000);
+        static PX: [u32; 16] = [0u32; 16];
+        let w = c.add_window(rect(0, 0, 4, 4)).unwrap();
+        let s = Surface { pixels: &PX, stride: 4, opaque: true };
+        assert!(c.commit(w, s));
+        assert!(c.is_alive(w));
+        assert!(c.close_window(w));
+        // **关闭后：预览必须报错**
+        assert!(matches!(c.preview(w), Err(PreviewError::Closed)));
+        assert!(!c.is_alive(w));
+        // 越界 id 与「已关闭」是两个不同的错
+        assert!(matches!(c.preview(999), Err(PreviewError::NoSuchWindow)));
+    }
+
+    /// **从未 commit 的窗口也不能预览**。
+    #[test]
+    fn uncommitted_window_has_no_preview() {
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(0, 0, 4, 4)).unwrap();
+        assert!(matches!(c.preview(w), Err(PreviewError::Closed)));
     }
 
 }
