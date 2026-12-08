@@ -66,38 +66,6 @@ pub struct ComposeStats {
     pub damage_consumed: u32,
 }
 
-/// **ADR-536**：指针抓取状态。
-///
-/// 三态而不是 `Option<usize>`：**「没按下」与「按在空白上」是两件不同的事**。
-///
-/// | 态 | 含义 | 移动时返回 |
-/// |---|---|---|
-/// | `None` | 没按下 | `None` |
-/// | `Empty` | 按在空白上 | `None`（**不重新命中测试**）|
-/// | `Window(id)` | 按在窗口 id 上 | `Some(id)` |
-///
-/// **为什么 `Empty` 不能归入 `None`**：否则「按下在空白、拖到窗口上、抬起」
-/// 会把抬起算成那个窗口的点击 —— 那不是用户做的事。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Grab {
-    /// 没按下。
-    None,
-    /// 按在空白上。
-    Empty,
-    /// 按在窗口上。
-    Window(usize),
-}
-
-impl Grab {
-    /// 抓取到的窗口（没有就 `None`）。
-    pub fn window(self) -> Option<usize> {
-        match self {
-            Grab::Window(id) => Some(id),
-            _ => None,
-        }
-    }
-}
-
 /// 合成器。
 pub struct Compositor {
     windows: [Window; MAX_WINDOWS],
@@ -108,8 +76,6 @@ pub struct Compositor {
     damage_n: usize,
     /// 脏区表溢出过（已合并为包围盒）。
     damage_overflow: bool,
-    /// **ADR-536**：当前指针抓取状态。
-    grab: Grab,
 }
 
 impl Compositor {
@@ -122,7 +88,6 @@ impl Compositor {
             damage: [Rect { origin: Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO }; MAX_DAMAGE],
             damage_n: 0,
             damage_overflow: false,
-            grab: Grab::None,
         }
     }
 
@@ -328,58 +293,6 @@ impl Compositor {
         None
     }
 
-
-    // ---- **ADR-536：指针抓取**（AUI §5 输入分发、§10.1 G5）
-    //
-    // 文档 733 行的 G5 判据：「点 A 只让 A 收到；**拖动期间锁定 A**；
-    // 抓取中切走 ⇒ **抬起仍回 A**」。
-    //
-    // ## 为什么要有它
-    //
-    // 没有抓取时，拖动一个滑块到窗口外，后续移动会被 `hit_test`
-    // 分给**鼠标下面那个窗口** —— 于是滑块跟丢了。那是用户能感觉到的 bug。
-    //
-    // ## 语义
-    //
-    // | 时机 | 行为 |
-    // |---|---|
-    // | 按下 | 记下命中的窗口（可以是 `None` —— 点空白）|
-    // | 移动 | 有抓取就回抓取窗口，**不重新 `hit_test`** |
-    // | 抬起 | 回抓取窗口，然后**清抓取** |
-    //
-    // **点空白也要记**：否则「按下在空白、拖到窗口上、抬起」会把抬起
-    // 算成那个窗口的点击 —— 那不是用户做的事。
-
-    /// **按下**：记下命中的窗口（点空白记 `None`）。
-    ///
-    /// 返回命中的窗口 —— 调用方用它决定把点击交给谁。
-    pub fn pointer_down(&mut self, p: Point) -> Option<usize> {
-        let hit = self.hit_test(p);
-        self.grab = match hit {
-            Some(id) => Grab::Window(id),
-            None => Grab::Empty,
-        };
-        hit
-    }
-
-    /// **移动**：有抓取就回抓取窗口，不重新命中测试。
-    pub fn pointer_move(&self, _p: Point) -> Option<usize> {
-        self.grab.window()
-    }
-
-    /// **抬起**：回抓取窗口，然后清抓取。
-    ///
-    /// **注意顺序**：先取结果再清，否则抬起事件会丢。
-    pub fn pointer_up(&mut self, _p: Point) -> Option<usize> {
-        let r = self.grab.window();
-        self.grab = Grab::None;
-        r
-    }
-
-    /// 当前抓取状态（给用例与调试）。
-    pub fn grab(&self) -> Grab {
-        self.grab
-    }
 
     /// 上层窗口越高（z 序越大）。
     pub fn raise(&mut self, id: usize) -> bool {
@@ -1014,73 +927,6 @@ mod tests {
     /// **ADR-536**：测试用的坐标与矩形构造。
     fn pt(x: u16, y: u16) -> Point {
         Point { x: Px(x), y: Px(y) }
-    }
-
-    // ---- **ADR-536：指针抓取**（AUI §10.1 G5）----
-
-    /// **G5 判据一：点 A 只让 A 收到。**
-    #[test]
-    fn click_only_reaches_hit_window() {
-        let mut c = Compositor::new(0xFF00_0000);
-        let a = c.add_window(rect(0, 0, 100, 100)).unwrap();
-        let b = c.add_window(rect(200, 0, 100, 100)).unwrap();
-        // 点 A
-        assert_eq!(c.pointer_down(pt(50, 50)), Some(a));
-        assert_eq!(c.pointer_up(pt(50, 50)), Some(a));
-        // 点 B
-        assert_eq!(c.pointer_down(pt(250, 50)), Some(b));
-        assert_eq!(c.pointer_up(pt(250, 50)), Some(b));
-    }
-
-    /// **G5 判据二：拖动期间锁定 A。**
-    ///
-    /// 实测意图：按下在 A，拖到 B 上面，**移动仍回 A** ——
-    /// 否则拖一个滑块到另一个窗口上就会跟丢。
-    #[test]
-    fn drag_locks_to_pressed_window() {
-        let mut c = Compositor::new(0xFF00_0000);
-        let a = c.add_window(rect(0, 0, 100, 100)).unwrap();
-        let _b = c.add_window(rect(200, 0, 100, 100)).unwrap();
-        assert_eq!(c.pointer_down(pt(50, 50)), Some(a));
-        // 拖到 B 的区域——依然回 A
-        assert_eq!(c.pointer_move(pt(250, 50)), Some(a), "拖动期间应锁定 A");
-        // 拖到窗口外——依然回 A
-        assert_eq!(c.pointer_move(pt(500, 500)), Some(a), "拖到窗口外仍回 A");
-        assert_eq!(c.pointer_up(pt(500, 500)), Some(a), "抬起仍回 A");
-    }
-
-    /// **G5 判据三：抓取中切走 ⇒ 抬起仍回 A。**
-    ///
-    /// 这一条与上一条的区别：上一条抬起在窗口外，这一条抬起在**另一个窗口上**。
-    #[test]
-    fn release_on_other_window_still_returns_a() {
-        let mut c = Compositor::new(0xFF00_0000);
-        let a = c.add_window(rect(0, 0, 100, 100)).unwrap();
-        let b = c.add_window(rect(200, 0, 100, 100)).unwrap();
-        assert_eq!(c.pointer_down(pt(50, 50)), Some(a));
-        assert_eq!(c.pointer_move(pt(250, 50)), Some(a));
-        // 抬起在 B 上——**依然回 A**，不是 B
-        assert_eq!(c.pointer_up(pt(250, 50)), Some(a), "抬起应回 A 而不是 B");
-        // 抬起后抓取清掉：再移动就不回 A 了
-        assert_eq!(c.grab(), Grab::None);
-        assert_eq!(c.pointer_move(pt(250, 50)), None);
-        // 而新的一次按下在 B 上——回 B
-        assert_eq!(c.pointer_down(pt(250, 50)), Some(b));
-        let _ = b;
-    }
-
-    /// **点空白也要记抓取**（否则「按下在空白、抬起在窗口」会变成点击）。
-    #[test]
-    fn press_on_empty_does_not_become_click_on_window() {
-        let mut c = Compositor::new(0xFF00_0000);
-        let _a = c.add_window(rect(0, 0, 100, 100)).unwrap();
-        // 按在空白上
-        assert_eq!(c.pointer_down(pt(500, 500)), None);
-        assert_eq!(c.grab(), Grab::Empty);
-        // 拖到窗口上——**依然不回窗口**
-        assert_eq!(c.pointer_move(pt(50, 50)), None, "按在空白上时拖到窗口不应回窗口");
-        // 抬起在窗口上——**依然 None**
-        assert_eq!(c.pointer_up(pt(50, 50)), None, "抬起不应变成窗口点击");
     }
 
 }
