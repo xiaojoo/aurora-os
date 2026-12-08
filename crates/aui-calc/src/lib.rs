@@ -230,6 +230,59 @@ pub fn draw(at: Rect, c: &Calc, bg: u32, fg: u32, key_bg: u32) -> Rendered {
 
 // --------------------------------------------------------------------------- 真正渲染到像素（ADR-475）
 
+
+/// **ADR-540：把坐标命中到具体按键。**
+///
+/// ## 为什么要有它
+///
+/// `draw` 已经把按键格画在固定位置（`inner.origin` 偏移 `(0, 48)`，
+/// 3 列 3 行，每格 64×64）。**但没有任何东西把点击坐标变成按键。**
+///
+/// 于是用例只能验「点击能拿到坐标」，不能验「点按键真的算数」。
+///
+/// ## 与 `draw` 同一块布局
+///
+/// **它必须与 `draw` 用同一组常量** —— 两处各算的代价是「改一处忘一处」，
+/// 那正是 ADR-521 两套换行实现漂移的同一个病因。
+pub fn key_at(at: Rect, p: aui_core::Point) -> Option<CalcMsg> {
+    let inner = card(at, aui_core::Padding::all(Px(8)));
+    let kw = 64u16;
+    let kh = 64u16;
+    let mut row = 0u16;
+    while row < 3 {
+        let mut col = 0u16;
+        while col < KEY_COLS {
+            let x0 = inner.origin.x.0 + kw * col;
+            let y0 = inner.origin.y.0 + 48 + kh * row;
+            if p.x.0 >= x0 && p.x.0 < x0 + kw && p.y.0 >= y0 && p.y.0 < y0 + kh {
+                return key_msg(row, col);
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    None
+}
+
+/// **ADR-540**：格子（行, 列）→ 按键消息。
+///
+/// 布局（3×3）：
+///
+/// ```text
+/// 1 2 3
+/// 4 5 6
+/// 7 8 9
+/// ```
+///
+/// 这与 `draw` 画的格子数量一致（它只画 3×3）。
+fn key_msg(row: u16, col: u16) -> Option<CalcMsg> {
+    let idx = row * KEY_COLS + col;
+    if idx < 9 {
+        return Some(CalcMsg::Digit((idx + 1) as u8));
+    }
+    None
+}
+
 /// 一组颜色。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Colors {
@@ -374,6 +427,13 @@ fn fill_rect<T: aui_core::PixelTarget>(t: &mut T, r: Rect, rgba: u32, spans: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aui_core::Point;
+
+    /// **ADR-540**：测试用的矩形构造。
+    fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect { origin: Point { x: Px(x), y: Px(y) }, w: Px(w), h: Px(h) }
+    }
+
 
     // ---- A1（承重）：四则运算对
 
@@ -747,6 +807,44 @@ mod tests {
         let st = render(&mut t, win(), &Calc::new(), C);
         assert!(st.spans > 0);
         assert!(st.digits > 0);
+    }
+
+
+    // ---- **ADR-540：坐标 → 按键命中** ----
+
+    /// **九个格子各命中对应的数字。**
+    #[test]
+    fn key_at_hits_nine_cells_in_order() {
+        let win = rect(0, 0, WIN_W, WIN_H);
+        let ix = 8u16;
+        let iy = 8u16;
+        let mut expected = 1u8;
+        let mut row = 0u16;
+        while row < 3 {
+            let mut col = 0u16;
+            while col < 3 {
+                let cx = ix + 64 * col + 32;
+                let cy = iy + 48 + 64 * row + 32;
+                let got = key_at(win, Point { x: Px(cx), y: Px(cy) });
+                assert_eq!(
+                    got,
+                    Some(CalcMsg::Digit(expected)),
+                    "格子({},{}) 中心应命中数字 {}",
+                    row, col, expected
+                );
+                expected += 1;
+                col += 1;
+            }
+            row += 1;
+        }
+    }
+
+    /// **点在空白上 ⇒ 不命中任何按键。**
+    #[test]
+    fn key_at_returns_none_outside_grid() {
+        let win = rect(0, 0, WIN_W, WIN_H);
+        assert_eq!(key_at(win, Point { x: Px(50), y: Px(20) }), None, "记录行不应命中按键");
+        assert_eq!(key_at(win, Point { x: Px(500), y: Px(500) }), None);
     }
 
 }
