@@ -423,17 +423,6 @@ pub const MAX_FRAME_REGIONS: usize = 16;
 /// **ADR-585**：把一份 `Rendered` 的矩形序列**展平成 View 节点**。
 ///
 /// **返回写入的节点数。** 它可能小于 `out.len()`。
-/// **ADR-586**：取第 `i` 个矩形对应的颜色**（没有则为 0）**。
-///
-/// **为什么要它**：`Rendered` 的 `rects` 与 `cmds` 是两个平行数组，
-/// 但**下标不一定一一对应**（一个矩形可能没有命令）。
-/// 所以这里只能「尽力而为」：取下标相同的那个命令。
-fn cmd_rgba(r: &Rendered, i: usize) -> u32 {
-    match r.cmds().get(i) {
-        Some(aui_core::DrawCmd::FillRect { rgba, .. }) => *rgba,
-        _ => 0,
-    }
-}
 
 pub fn rendered_to_nodes(r: &Rendered, out: &mut [aui_core::ViewNode]) -> usize {
     let rects = r.rects();
@@ -448,7 +437,8 @@ pub fn rendered_to_nodes(r: &Rendered, out: &mut [aui_core::ViewNode]) -> usize 
         // （按键格高亮）**检测不到** —— 那是一个真缺陷。
         //
         // 现在把颜色也压进去（取哈希，因为 u64 装不下五个字段）。
-        let rgba = cmd_rgba(r, i);
+        // **ADR-587：用 `fill_rgba_of` 代替按下标猜颜色**
+        let rgba = r.fill_rgba_of(i).unwrap_or(0);
         let payload = (q.origin.x.0 as u64)
             | ((q.origin.y.0 as u64) << 16)
             | ((q.w.0 as u64) << 32)
@@ -553,8 +543,8 @@ pub fn draw(at: Rect, c: &Calc, bg: u32, fg: u32, key_bg: u32) -> Rendered {
     let mut out = Rendered::empty();
     // 背景卡片
     let inner = card(at, aui_core::Padding::all(Px(8)));
-    out.push_rect(inner);
-    out.push_cmd(aui_core::DrawCmd::FillRect { rect: inner, rgba: bg });
+    // **ADR-587：用 `push_rect_with_fill` —— 它把矩形与命令**显式**对应起来**
+    out.push_rect_with_fill(inner, bg);
     // 显示行（顶部 48px）
     let disp = Rect { origin: inner.origin, w: inner.w, h: Px(48) };
     let r = label(disp, Px(40));
@@ -582,11 +572,15 @@ pub fn draw(at: Rect, c: &Calc, bg: u32, fg: u32, key_bg: u32) -> Rendered {
                 let cur_digit = (c.current() % 10) as u16;
                 let hot = idx == cur_digit;
                 let r = aui_widgets::icon_tile(cell, Px(24), hot, key_bg, fg);
-                for x2 in r.rects() {
-                    out.push_rect(*x2);
-                }
-                for cmd in r.cmds() {
-                    out.push_cmd(*cmd);
+                // **ADR-587：逐矩形拿它自己的颜色**
+                //
+                // 实测（ADR-586）：把 `rects` 与 `cmds` 分开 push 会让两个数组
+                // 的下标无法对应 —— 于是按键格高亮的颜色漏掉。
+                let mut k = 0usize;
+                while k < r.rects().len() {
+                    let rgba = r.fill_rgba_of(k).unwrap_or(key_bg);
+                    out.push_rect_with_fill(r.rects()[k], rgba);
+                    k += 1;
                 }
             }
             col += 1;

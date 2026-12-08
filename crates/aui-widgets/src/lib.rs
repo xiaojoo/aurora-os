@@ -33,6 +33,11 @@ pub struct Rendered {
     rect_len: usize,
     cmds: [DrawCmd; MAX_CMDS],
     cmd_len: usize,
+    /// **ADR-587：每个矩形对应哪条命令**（`usize::MAX` = 没有）。
+    ///
+    /// **为什么需要它**：实测（ADR-586）发现 `rects` 与 `cmds` 是**两个独立数组**，
+    /// 各自 `push`，**下标没有对应关系**。而按下标取颜色会取错。
+    rect_cmd: [usize; MAX_CMDS],
 }
 
 /// 单个控件产出的命令上限。
@@ -50,6 +55,7 @@ impl Rendered {
             rect_len: 0,
             cmds: [DrawCmd::FillRect { rect: Rect { origin: aui_core::Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO }, rgba: 0 }; MAX_CMDS],
             cmd_len: 0,
+            rect_cmd: [usize::MAX; MAX_CMDS],
         }
     }
 
@@ -66,6 +72,45 @@ impl Rendered {
         if self.cmd_len < MAX_CMDS {
             self.cmds[self.cmd_len] = c;
             self.cmd_len += 1;
+        }
+    }
+
+    /// **ADR-587：记一个矩形，并指定它对应哪条命令**。
+    ///
+    /// **这是正确的写法** —— `push_rect` + `push_cmd` 分开调会让
+    /// 两个数组的下标无法对应。
+    ///
+    /// ## 三种情形
+    ///
+    /// | 情形 | 记录 |
+    /// |---|---|
+    /// | 矩形有填色 | `rect_cmd[i] = 命令下标` |
+    /// | 矩形没有命令 | `rect_cmd[i] = usize::MAX` |
+    /// | 已满 | 不记 |
+    pub fn push_rect_with_fill(&mut self, r: Rect, rgba: u32) {
+        if self.rect_len >= MAX_CMDS || self.cmd_len >= MAX_CMDS {
+            return;
+        }
+        let ci = self.cmd_len;
+        self.rects[self.rect_len] = r;
+        self.rect_cmd[self.rect_len] = ci;
+        self.rect_len += 1;
+        self.cmds[ci] = DrawCmd::FillRect { rect: r, rgba };
+        self.cmd_len += 1;
+    }
+
+    /// **ADR-587：第 `i` 个矩形对应的颜色**（没有命令时为 `None`）。
+    ///
+    /// **它代替了 ADR-586 的 `cmd_rgba(r, i)`** —— 那个假设下标相同，
+    /// 而实测证明不是。
+    pub fn fill_rgba_of(&self, i: usize) -> Option<u32> {
+        let ci = *self.rect_cmd.get(i)?;
+        if ci == usize::MAX {
+            return None;
+        }
+        match self.cmds.get(ci)? {
+            DrawCmd::FillRect { rgba, .. } => Some(*rgba),
+            _ => None,
         }
     }
 
@@ -193,8 +238,8 @@ pub fn row_icon(at: Rect, box_size: Px) -> Rect {
 /// 输出**瓷砖底**与**图标框**两个矩形；选中时底色不同。
 pub fn icon_tile(at: Rect, icon: Px, selected: bool, base: u32, sel: u32) -> Rendered {
     let mut r = Rendered::empty();
-    r.push_rect(at);
-    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if selected { sel } else { base } });
+    // **ADR-587：用 `push_rect_with_fill` —— 否则 `fill_rgba_of` 拿不到颜色**
+    r.push_rect_with_fill(at, if selected { sel } else { base });
     let ib = Rect {
         origin: aui_core::Point { x: at.origin.x.add(Px(8)), y: at.origin.y.add(Px(8)) },
         w: icon,
