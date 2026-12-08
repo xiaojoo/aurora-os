@@ -2452,6 +2452,36 @@ mod tests {
         assert_eq!(removed_count(ViewTree::new(&a), ViewTree::new(&b)), 1, "删了一项应报 1");
     }
 
+    /// **ADR-643：无 key 节点的删除 —— 按位置判。**
+    ///
+    /// **实测（ADR-642）：上两个测试只覆盖了「有 key」那一条路。**
+    /// 而 `removed_count` 有两条：无 key 按位置、有 key 去新树找。
+    #[test]
+    fn removed_count_counts_positional_removal_when_no_keys() {
+        let a = [
+            ViewNode { kind: NodeKind::Rect, payload: 1, first_child: 0, child_count: 0, key: 0 },
+            ViewNode { kind: NodeKind::Rect, payload: 2, first_child: 0, child_count: 0, key: 0 },
+            ViewNode { kind: NodeKind::Rect, payload: 3, first_child: 0, child_count: 0, key: 0 },
+        ];
+        let b = [
+            ViewNode { kind: NodeKind::Rect, payload: 1, first_child: 0, child_count: 0, key: 0 },
+        ];
+        assert_eq!(removed_count(ViewTree::new(&a), ViewTree::new(&b)), 2);
+    }
+
+    /// **ADR-643：有 key 与无 key 混合时，两条路径各算各的。**
+    #[test]
+    fn removed_count_handles_mixed_keyed_and_positional() {
+        let a = [
+            ViewNode { kind: NodeKind::Rect, payload: 1, first_child: 0, child_count: 0, key: 0 },
+            ViewNode { kind: NodeKind::Rect, payload: 2, first_child: 0, child_count: 0, key: 7 },
+        ];
+        let b = [
+            ViewNode { kind: NodeKind::Rect, payload: 1, first_child: 0, child_count: 0, key: 0 },
+            ViewNode { kind: NodeKind::Rect, payload: 9, first_child: 0, child_count: 0, key: 8 },
+        ];
+        assert_eq!(removed_count(ViewTree::new(&a), ViewTree::new(&b)), 1);
+    }
     /// **没删任何东西 ⇒ removed_count 为 0**。
     #[test]
     fn nothing_removed_counts_zero() {
