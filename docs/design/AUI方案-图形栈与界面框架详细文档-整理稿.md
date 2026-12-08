@@ -72,11 +72,17 @@
 | 键盘 | PS/2 i8042 + IRQ1,字符环;set_ui_capture / take_ui_key | input/kbd.rs |
 | 鼠标 | PS/2 第二口 + IRQ12,3字节包;pos/buttons/take_click/take_moved;无滚轮、无 IntelliMouse 扩展包 | input/mouse.rs |
 | **已实现的显示号** | **44 SYS_FB_TEXT、45 SYS_FB_CLEAR** | user.rs:5487/5489 |
+| **G0.5–G0.7 硬前置（全部已实现）** | 88 SURFACE_CREATE、89 DESTROY、90 HANDLE_SEND、91 RECV、92 EVENT_CREATE、93 EVENT_WAIT、94–97 DISPLAY_* | user.rs:1112/1149/分派臂（【ADR-555 更正】旧注释写的「未实现」已过期）|
 | **输入四号（已全部实现）** | 56 SYS_INPUT_READ、57 POLL、58 GRAB、59 RELEASE | user.rs:6201-6204（【ADR-533 更正】旧表写的「全部 → nosys()」已过期）|
 | 用户态内存/线程/时间 | 64/65 MMAP/MUNMAP、66 MPROTECT、15/84 线程、32 CLOCK_UPTIME、85 PIPE2、14 ASPACE_MAP | user.rs |
 | syscall 总数 | 85 个 pub const SYS_* | user.rs 实测 |
 
 > **更正（两次）**：早期草案把 56–59 列为「用户态可用」；随后又改成「实测四条全是 nosys()」。**【ADR-533】第二次也过期了**——实测：四条全部已实现（user.rs:6201-6204）。这是本仓库第四次「文档说未做、实测已做」。**引用任何「未做」之前必须 grep 一遍**。
+>
+> **【ADR-555】第五次**：88–97 十个号在 `user.rs` 里注释一律写着「未实现」，
+> 而实测：`sys_surface_create`、`sys_handle_send`、`sys_event_create` 等**全都有真实分派臂**，
+> 且 `t_syscall_abi_arms` 里写明「88/89 在 `framebuffer` 档已实现」、「92/93 在 `handles` 档已实现」。
+> **这是本仓库第五次「文档写着没实现、代码已实现」** —— 而且它直接误导了 ADR-553/554 的判断。
 
 ### 1.2 内核侧没有的
 

@@ -412,25 +412,25 @@ pub fn abi_word() -> u64 {
 // 每遍都要重跑全量门禁。一次定下来，后面每片只填实现、不动号表。
 //
 // 号段取 88 起：87（`fcntl`）是当前最大号；78/79 已被 ADR-263 明确作废、不复用。
-/// 88（ADR-352 提案）：`surface_create(w, h, format)` → 表面句柄。**未实现**。
+/// 88（ADR-352）：`surface_create(w, h, format)` → 表面句柄。**已实现**（`framebuffer` 档）。
 pub const SYS_SURFACE_CREATE: u64 = 88;
-/// 89（ADR-352 提案）：`surface_destroy(h)`。**未实现**。
+/// 89（ADR-352）：`surface_destroy(h)`。**已实现**（`framebuffer` 档）。
 pub const SYS_SURFACE_DESTROY: u64 = 89;
-/// 90（ADR-353 提案）：`handle_send(channel, handle)` —— 对齐 SCM_RIGHTS。**未实现**。
+/// 90（ADR-353）：`handle_send(channel, handle)` —— 对齐 SCM_RIGHTS。**已实现**（`handles`+`pipe` 档）。
 pub const SYS_HANDLE_SEND: u64 = 90;
-/// 91（ADR-353 提案）：`handle_recv(channel, &out)`。**未实现**。
+/// 91（ADR-353）：`handle_recv(channel, &out)`。**已实现**（`handles`+`pipe` 档）。
 pub const SYS_HANDLE_RECV: u64 = 91;
-/// 92（ADR-354 提案）：`event_create(init)` → 事件句柄（对齐 eventfd）。**未实现**。
+/// 92（ADR-354）：`event_create(init)` → 事件句柄（对齐 eventfd）。**已实现**（`handles` 档）。
 pub const SYS_EVENT_CREATE: u64 = 92;
-/// 93（ADR-354 提案）：`event_wait(h, timeout_ms)`。**未实现**。
+/// 93（ADR-354）：`event_wait(h, timeout_ms)`。**已实现**（`handles` 档）。
 pub const SYS_EVENT_WAIT: u64 = 93;
-/// 94（ADR-355 提案）：`display_info(buf)` → 写入 DisplayInfoV1。**未实现**。
+/// 94（ADR-355）：`display_info(buf)` → 写入 DisplayInfoV1。**已实现**（`framebuffer` 档）。
 pub const SYS_DISPLAY_INFO: u64 = 94;
-/// 95（ADR-355 提案）：`display_present(surface, rect)` —— 只有持显示权限的进程可调。**未实现**。
+/// 95（ADR-355）：`display_present(surface, rect)` —— 只有持显示权限的进程可调。**已实现**（`framebuffer` 档）。
 pub const SYS_DISPLAY_PRESENT: u64 = 95;
-/// 96（ADR-355 提案）：`display_acquire()` —— 合成器独占显示，fbcon 停写。**未实现**。
+/// 96（ADR-355）：`display_acquire()` —— 合成器独占显示，fbcon 停写。**已实现**（`framebuffer` 档）。
 pub const SYS_DISPLAY_ACQUIRE: u64 = 96;
-/// 97（ADR-355 提案）：`display_release()` —— 归还显示，fbcon 接管。**未实现**。
+/// 97（ADR-355）：`display_release()` —— 归还显示，fbcon 接管。**已实现**（`framebuffer` 档）。
 pub const SYS_DISPLAY_RELEASE: u64 = 97;
 
 pub const SYS_NOT_A_NUMBER: u64 = 99;
