@@ -49,6 +49,127 @@ impl Route {
     }
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-553：修饰键状态机**（AUI §5 键盘焦点遍历）
+//
+// ## 为什么要有它
+//
+// Alt-Tab 需要知道「Alt 是不是按着」。而键盘事件只给出「哪个键按下/抬起」，
+// **不给「现在哪些修饰键按着」** —— 那是一个需要累积的状态。
+//
+// ## 为什么放在 `aui-input` 而不是内核
+//
+// 内核的 `kbd.rs` 负责「扫描码 → ASCII」。而「Alt 按着时 Tab 是切换」
+// 是**UI 语义**，不是硬件语义。放在内核里会让内核知道窗口管理的事。
+
+/// **ADR-553**：一个键的物理标识。
+///
+/// **不用 ASCII** —— Alt 根本没有 ASCII 码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// 左或右 Alt。
+    Alt,
+    /// Tab。
+    Tab,
+    /// Esc。
+    Esc,
+    /// 其它键（本片不关心）。
+    Other,
+}
+
+/// **ADR-553**：一次键盘动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    /// 按下。
+    Down,
+    /// 抬起。
+    Up,
+}
+
+/// **ADR-553**：Alt-Tab 要做的事。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabCmd {
+    /// 本次按键与 Alt-Tab 无关。
+    None,
+    /// **Alt 按下** → 打开切换器。
+    Open,
+    /// **Alt 按着时 Tab 按下** → 往后移一个。
+    Advance,
+    /// **Alt 抬起** → 结束并提层。
+    Close,
+}
+
+/// **ADR-553**：修饰键状态机。
+///
+/// ## 它只记一件事
+///
+/// 「**Alt 现在是不是按着**」。
+///
+/// ## 三个容易写错的地方
+///
+/// | 容易错 | 后果 |
+/// |---|---|
+/// | 不记 Alt 的抬起 | 下次按 Tab 会被当成切换 |
+/// | 把 Tab 的抬起也算 Advance | 一次按 Tab 跳两个 |
+/// | 忽略 Esc | 无法取消切换 |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Modifiers {
+    alt_down: bool,
+}
+
+impl Modifiers {
+    /// 新状态（无任何修饰键）。
+    pub const fn new() -> Self {
+        Self { alt_down: false }
+    }
+
+    /// Alt 是否按着。
+    pub const fn alt_down(&self) -> bool {
+        self.alt_down
+    }
+
+    /// **吃一个键盘动作，返 Alt-Tab 要做的事。**
+    ///
+    /// **它同时更新自己的状态** —— 调用方不用再管 `alt_down`。
+    pub fn feed(&mut self, k: Key, a: KeyAction) -> TabCmd {
+        match (k, a) {
+            // **Alt 按下 → 打开**。重复按不重开（状态机那边已经幂等）。
+            (Key::Alt, KeyAction::Down) => {
+                let was = self.alt_down;
+                self.alt_down = true;
+                if was { TabCmd::None } else { TabCmd::Open }
+            }
+            // **Alt 抬起 → 结束**。没按过就不结束。
+            (Key::Alt, KeyAction::Up) => {
+                let was = self.alt_down;
+                self.alt_down = false;
+                if was { TabCmd::Close } else { TabCmd::None }
+            }
+            // **Tab 按下且 Alt 按着 → 往后移**。
+            //
+            // **Tab 抬起不算** —— 否则一次按键跳两个。
+            (Key::Tab, KeyAction::Down) => {
+                if self.alt_down { TabCmd::Advance } else { TabCmd::None }
+            }
+            (Key::Tab, KeyAction::Up) => TabCmd::None,
+            // **Esc → 取消**（返 `None`，调用方自己取消）。
+            (Key::Esc, KeyAction::Down) => TabCmd::None,
+            _ => TabCmd::None,
+        }
+    }
+
+    /// 强制复位（例如窗口失去焦点时，Alt 抬起消息可能永远不来）。
+    pub fn reset(&mut self) {
+        self.alt_down = false;
+    }
+}
+
+impl Default for Modifiers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 输入路由器。
 ///
 /// ## 状态机
@@ -350,4 +471,64 @@ mod tests {
         assert_eq!(Route::To(7).id(), Some(7));
         assert_eq!(Route::Nowhere.id(), None);
     }
+
+    // ---- **ADR-553：修饰键状态机** ----
+
+    /// **完整的 Alt-Tab 序列**：Alt↓ Tab↓ Tab↓ Alt↑。
+    #[test]
+    fn alt_tab_sequence() {
+        let mut m = Modifiers::new();
+        assert_eq!(m.feed(Key::Alt, KeyAction::Down), TabCmd::Open);
+        assert_eq!(m.feed(Key::Tab, KeyAction::Down), TabCmd::Advance);
+        // **Tab 抬起不算** —— 否则一次按键跳两个
+        assert_eq!(m.feed(Key::Tab, KeyAction::Up), TabCmd::None);
+        assert_eq!(m.feed(Key::Tab, KeyAction::Down), TabCmd::Advance);
+        assert_eq!(m.feed(Key::Alt, KeyAction::Up), TabCmd::Close);
+    }
+
+    /// **单独按 Tab 不算切换**。
+    #[test]
+    fn tab_without_alt_is_nothing() {
+        let mut m = Modifiers::new();
+        assert_eq!(m.feed(Key::Tab, KeyAction::Down), TabCmd::None);
+        assert_eq!(m.feed(Key::Tab, KeyAction::Up), TabCmd::None);
+        assert!(!m.alt_down());
+    }
+
+    /// **Alt 抬起后再按 Tab 不能再切换**（否则 Alt —— 漏抬起就会卡住）。
+    #[test]
+    fn tab_after_alt_up_is_nothing() {
+        let mut m = Modifiers::new();
+        m.feed(Key::Alt, KeyAction::Down);
+        m.feed(Key::Alt, KeyAction::Up);
+        assert!(!m.alt_down());
+        assert_eq!(m.feed(Key::Tab, KeyAction::Down), TabCmd::None, "Alt 抬起后 Tab 不能再切换");
+    }
+
+    /// **重复 Alt 按下不重开**（长按会产生多次按下消息）。
+    #[test]
+    fn repeated_alt_down_does_not_reopen() {
+        let mut m = Modifiers::new();
+        assert_eq!(m.feed(Key::Alt, KeyAction::Down), TabCmd::Open);
+        assert_eq!(m.feed(Key::Alt, KeyAction::Down), TabCmd::None, "重复 Alt 不能重开");
+    }
+
+    /// **没按过 Alt 就抬起不结束**。
+    #[test]
+    fn alt_up_without_down_is_nothing() {
+        let mut m = Modifiers::new();
+        assert_eq!(m.feed(Key::Alt, KeyAction::Up), TabCmd::None);
+    }
+
+    /// **`reset` 能把卡住的 Alt 清掉**（焦点丢失时抬起消息不来）。
+    #[test]
+    fn reset_clears_stuck_alt() {
+        let mut m = Modifiers::new();
+        m.feed(Key::Alt, KeyAction::Down);
+        assert!(m.alt_down());
+        m.reset();
+        assert!(!m.alt_down(), "reset 应清掉 Alt");
+        assert_eq!(m.feed(Key::Tab, KeyAction::Down), TabCmd::None);
+    }
+
 }
