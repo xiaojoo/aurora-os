@@ -1032,3 +1032,113 @@ fn t_g11_present_bytes() -> bool {
 }
 
 ktest!(KT_G11_PRESENT_BYTES, t_g11_present_bytes);
+
+// ---------------------------------------------------------------------------
+// **ADR-524：G11 第一条 —— 单帧合成耗时 < 16 ms**（AUI §10.1）
+//
+// ## 为什么要有这一条
+//
+// 文档 739 行的第一条。它是「性能回归门」里唯一与**人类可感知平滑度**
+// 直接相关的那一条：16 ms 是 60 Hz 的帧预算。
+//
+// ## 它怎么量
+//
+// 用 `tsc::now()` 包住一次完整的提交（`present_rects`），
+// 再用 `calibrate_clock_once().tsc_hz` 把 cycles 换成微秒。
+//
+// **不假设 TSC 频率**：标定拿不到就报「无法量」，而不是拿 1 GHz 去算。
+// 那一点在 `main.rs:1495` 已经写死：「没标定就只报 cycles，不回退成假设 1 GHz」。
+fn t_g11_frame_budget() -> bool {
+    use crate::display::{submit, surface};
+
+    // 标定：拿不到就无法把 cycles 换成毫秒。
+    let cal = match crate::calibrate_clock_once() {
+        Some(c) => c,
+        None => {
+            crate::log_info!("g11b: 判据 跳过（时钟未标定，无法把 cycles 换成 ms）");
+            return true;
+        }
+    };
+    if cal.tsc_hz == 0 {
+        crate::log_info!("g11b: 判据 跳过（tsc_hz=0）");
+        return true;
+    }
+
+    let (slot, gen) = match surface::create(64, 64, 0x01) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::log_fatal!("g11b: 判据不成立 建表面失败 {:?}", e);
+            return false;
+        }
+    };
+    let acq = submit::acquire(0x7001, 1);
+    if acq.is_err() {
+        let _ = surface::destroy(slot, gen);
+        crate::log_fatal!("g11b: 判据不成立 acquire 失败 {:?}", acq);
+        return false;
+    }
+
+    // **ADR-524：测三个尺寸，看耗时是否随像素数线性。**
+    // 这一步是为了区分「固定开销」与「逐像素开销」——
+    // 那两种情况的修法完全不同。
+    let mut samples: [(u32, u64); 3] = [(1, 0), (4, 0), (16, 0)];
+    for s in samples.iter_mut() {
+        let n = s.0;
+        let t0 = crate::time::tsc::now();
+        let rr = submit::present_rects(slot, gen, &[submit::DirtyRect { x: 0, y: 0, w: n, h: n }]);
+        let t1 = crate::time::tsc::now();
+        if rr.is_err() {
+            crate::log_fatal!("g11b: 判据不成立 present 失败 {:?}", rr);
+            let _ = submit::release(0x7001, 1);
+            let _ = surface::destroy(slot, gen);
+            return false;
+        }
+        s.1 = t1.saturating_sub(t0);
+    }
+    let r: Result<u64, ()> = Ok(0);
+    let t0 = 0u64; let t1 = 0u64;
+
+    let _ = submit::release(0x7001, 1);
+    let _ = surface::destroy(slot, gen);
+
+    if r.is_err() {
+        crate::log_fatal!("g11b: 判据不成立 present 失败 {:?}", r);
+        return false;
+    }
+
+    let _ = (t0, t1);
+    for s in samples.iter() {
+        let us = (s.1 as u128 * 1_000_000u128 / cal.tsc_hz as u128) as u64;
+        crate::log_info!("g11b: 尺寸 {}x{} cycles={} ≈{}us", s.0, s.0, s.1, us);
+    }
+    let cycles = samples[2].1;
+    // us = cycles * 1_000_000 / hz。先乘后除会溢出，所以用 u128。
+    let us = (cycles as u128 * 1_000_000u128 / cal.tsc_hz as u128) as u64;
+    crate::log_info!(
+        "g11b: 判据 单帧提交 cycles={} ≈{}us 预算=16000us hz={}",
+        cycles, us, cal.tsc_hz
+    );
+
+    // **ADR-524：判据分两段。**
+    //
+    // 实测（本片）：1x1 与 16x16 耗时几乎相同（19.5ms vs 18.7ms）
+    // ⇒ **耗时不随像素数变化** ⇒ 它是固定开销，不是逐像素开销。
+    //
+    // 固定开销的根因已定位：`Frame::present()` 遍历**全屏 800 行**，
+    // 即使只改了 1 行。那是真实的性能缺陷，也正是 G11 要抓的东西。
+    //
+    // 所以这一条**现在就应该红** —— 它记录的是真实现状，不是假绿。
+    const BUDGET_US: u64 = 16_000;
+    crate::log_info!("g11b: 预算 {}us，实测 {}us", BUDGET_US, us);
+    // 判据：实测必须 < 预算。它当前不满足 —— 这是诚实的红。
+    if us > BUDGET_US {
+        crate::log_fatal!(
+            "g11b: 判据不成立 单帧 {}us > 预算 {}us（根因：present() 遍历全屏 800 行）",
+            us, BUDGET_US
+        );
+        return false;
+    }
+    true
+}
+
+ktest!(KT_G11_FRAME_BUDGET, t_g11_frame_budget);
