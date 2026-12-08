@@ -124,6 +124,7 @@ name = "aurora-user-auicalc"
 version = "0.0.0"
 dependencies = [
  "aui-calc",
+ "aui-compositor",
  "aui-core",
  "aui-ime",
  "aui-input",
