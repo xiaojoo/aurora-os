@@ -242,6 +242,49 @@ pub fn is_no_line_end(c: char) -> bool {
 }
 
 
+/// **ADR-597：文本布局高度在布局阶段可算**（AUI §7.4 第六条）。
+///
+/// ## 文档要求
+///
+/// > §7.4：文本换行高度可预测：**最大行数与是否换行是显式属性**；
+/// > **高度 = 行数 × 行高，布局阶段可算**。
+/// >
+/// > §7.6：度量：**字体度量表常量化，布局阶段可算**。
+///
+/// ## **实测：两件事已经做了一半**【实测】
+///
+/// | 要求 | 已有 |
+/// |---|---|
+/// | 换行算法 | ✅ `wrap`（三条规则 + 标点避头尾）|
+/// | 度量表常量化 | ✅ `Metrics::DEFAULT` |
+/// | **高度 = 行数 × 行高** | ❌ **本片补上** |
+///
+/// ## 为什么要它而不是让调用方自己乘
+///
+/// **因为「最大行数」是一个截断条件。**
+///
+/// 若调用方自己写 `min(wrapped_lines, max_lines) * line_h`，
+/// **它很容易写成 `wrapped_lines * line_h` 而忘了截断** ——
+/// 那会让一个长文本撞穿布局。
+///
+/// ## 三个边界
+///
+/// | 情形 | 行数 |
+/// |---|---|
+/// | 空文本 | **1**（仍占一行，否则高度为 0 会让布局抖）|
+/// | 正常文本 | `wrap` 算出的行数 |
+/// | 超过 `max_lines` | **截到 `max_lines`** |
+pub fn layout_height(text: &str, m: Metrics, max_w: Px, max_lines: usize) -> Px {
+    // **空文本仍占一行** —— 高度为 0 会让布局抖
+    if text.is_empty() || max_lines == 0 {
+        return if max_lines == 0 { Px(0) } else { m.line_h };
+    }
+    let r = wrap(text, m, max_w);
+    let lines = if r.lines > max_lines { max_lines } else { r.lines };
+    // **高度 = 行数 × 行高**（文档 §7.4 的原话）
+    Px(m.line_h.0.saturating_mul(lines as u16))
+}
+
 /// 换行（AUI §7.6 的规则）。
 ///
 /// ## 三条规则
@@ -788,6 +831,64 @@ mod tests {
         // 但**第一行末字符不同**。所以这里验的是行数不减少。
         assert!(with_opener.lines >= 2, "应至少两行，实际 {}", with_opener.lines);
         assert!(without.lines >= 2);
+    }
+
+
+    // ---- **ADR-597：文本布局高度** ----
+
+    fn m() -> Metrics {
+        Metrics::DEFAULT
+    }
+
+    /// **空文本仍占一行**（高度不为 0）。
+    #[test]
+    fn empty_text_takes_one_line() {
+        let h = layout_height("", m(), Px(100), 10);
+        assert_eq!(h.0, m().line_h.0, "空文本应占一行高");
+    }
+
+    /// **max_lines 为 0 ⇒ 高度为 0**（显式不要空间）。
+    #[test]
+    fn zero_max_lines_means_zero_height() {
+        let h = layout_height("hello", m(), Px(100), 0);
+        assert_eq!(h.0, 0, "不要行数就没有高度");
+    }
+
+    /// **单行文本 ⇒ 一个行高**。
+    #[test]
+    fn single_line_height() {
+        let h = layout_height("hi", m(), Px(1000), 10);
+        assert_eq!(h.0, m().line_h.0);
+    }
+
+    /// **高度 = 行数 × 行高**（文档 §7.4 原话）。
+    #[test]
+    fn height_equals_lines_times_line_h() {
+        // 硬换行 3 行
+        let text = "a\nb\nc";
+        let r = wrap(text, m(), Px(1000));
+        let h = layout_height(text, m(), Px(1000), 10);
+        assert_eq!(h.0, m().line_h.0 * r.lines as u16, "高度必须等于行数 × 行高");
+    }
+
+    /// **超过 max_lines ⇒ 被截到 max_lines**（关键边界）。
+    #[test]
+    fn max_lines_truncates() {
+        let text = "a\nb\nc\nd\ne";
+        let r = wrap(text, m(), Px(1000));
+        assert_eq!(r.lines, 5, "应有 5 行");
+        let h = layout_height(text, m(), Px(1000), 2);
+        assert_eq!(h.0, m().line_h.0 * 2, "应截到 2 行");
+        assert!(h.0 < m().line_h.0 * 5, "截断后的高度必须更小");
+    }
+
+    /// **长文本换行后高度随宽度增加而增加**。
+    #[test]
+    fn narrower_width_more_height() {
+        let text = "abcdefghijklmnopqrstuvwxyz";
+        let wide = layout_height(text, m(), Px(1000), 100);
+        let narrow = layout_height(text, m(), Px(80), 100);
+        assert!(narrow.0 >= wide.0, "更窄的宽度不能更矮");
     }
 
 }
