@@ -1284,4 +1284,49 @@ mod tests {
         );
     }
 
+
+    // ---- **ADR-603：`wrap` 与 `for_each_line` 的真实差异** ----
+
+    /// **两套实现在西文单词上确实不一致**【实测】
+    ///
+    /// **ADR-522 说的「两套」就是这两个函数** —— 本测试把它们的差异钉住。
+    ///
+    /// **为什么要写一个「预期不一致」的测试**：
+    /// **它是一个已知缺陷的快照。** 等下一片合并成功后，
+    /// **它会红 —— 提醒你把它改成「两套必须一致」。**
+    #[test]
+    fn for_each_line_differs_from_wrap_on_words() {
+        let m = Metrics::DEFAULT;
+        // **实测：wrap=4 for_each_line=3**
+        let text = "aaa bbb ccc ddd";
+        let w = Px(60);
+        let r = wrap(text, m, w);
+        let n = for_each_line(text, m, w, |_, _, _| {});
+        assert_eq!(r.lines, 4, "wrap 实测为 4 行");
+        assert_eq!(n, 3, "for_each_line 实测为 3 行");
+        assert_ne!(r.lines, n, "两套当前确实不一致 —— 这是 ADR-522 的账");
+    }
+
+    /// **在纯 CJK 上两套一致**（那说明差异来自西文分支）。
+    #[test]
+    fn for_each_line_matches_wrap_on_cjk() {
+        let m = Metrics::DEFAULT;
+        for (text, w) in [("中文字", 32u16), ("你好，世界", 32), ("一二三四五", 48)] {
+            let r = wrap(text, m, Px(w));
+            let n = for_each_line(text, m, Px(w), |_, _, _| {});
+            assert_eq!(n, r.lines, "\"{}\" 宽 {} 下 CJK 两套应一致", text, w);
+        }
+    }
+
+    /// **在硬换行上两套一致**。
+    #[test]
+    fn for_each_line_matches_wrap_on_newlines() {
+        let m = Metrics::DEFAULT;
+        for text in ["a\nb", "a\nb\nc", "a\nb\nc\nd"] {
+            let r = wrap(text, m, Px(1000));
+            let n = for_each_line(text, m, Px(1000), |_, _, _| {});
+            assert_eq!(n, r.lines, "\"{}\" 上硬换行应一致", text);
+        }
+    }
+
 }
