@@ -1884,4 +1884,43 @@ mod tests {
         assert!(buf.iter().all(|&p| p == 0), "无变化不应写入像素");
     }
 
+
+    #[test]
+    fn bench_compose_ms_is_measured_with_a_real_clock() {
+        let area = Rect {
+            origin: Point { x: Px(0), y: Px(0) },
+            w: Px(240),
+            h: Px(320),
+        };
+        let mut c0 = Calc::new();
+        let _ = handle(&mut c0, CalcMsg::Digit(7));
+        let old = draw(area, &Calc::new(), 0xFF20_2020, 0xFFE0_E0E0, 0xFF40_4040);
+        let new = draw(area, &c0, 0xFF20_2020, 0xFFE0_E0E0, 0xFF40_4040);
+
+        let mut px = vec![0u32; 240 * 320];
+        let mut w = [aui_core::WidgetNode::default(); 32];
+        let mut o = [aui_render::RenderObject::default(); 32];
+        let mut on = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 32];
+        let mut nn = on;
+        let mut d = [aui_core::Diff::Same; 32];
+
+        let mut best_ns = u128::MAX;
+        let mut i = 0;
+        while i < 20 {
+            let mut target = aui_render::MemoryTarget::new(&mut px, 240, 320, 240);
+            let t0 = std::time::Instant::now();
+            let f = calc_frame_3t(&old, &new, &mut w, &mut o, &mut on, &mut nn, &mut d, &mut target);
+            let ns = t0.elapsed().as_nanos();
+            assert!(f.is_some(), "two frames differ -> must have frame");
+            if ns < best_ns { best_ns = ns; }
+            i += 1;
+        }
+        let ms = (best_ns / 1_000_000) as u32;
+        println!(
+            "G11#1 compose_ms={} ({} ns, min of 20, host Windows)",
+            ms, best_ns
+        );
+        assert!(best_ns > 0, "clock must produce nonzero");
+    }
 }
