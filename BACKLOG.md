@@ -38086,3 +38086,78 @@ if let Some(v) = crate::user::read_at(mapped_va as u64 + kx * 4) {   // ← **y 
 3. **无键盘输入**。
 4. **`t_mm_huge_2m` 既有失败**。
 5. 真机 0/51。
+
+## 751. 截图全黑的原因定位 —— 以及一个被实测推翻的推测（ADR-491，2026-12-08）
+
+### 751a 定位链
+
+1. `present_rects` 用 `f.put_raw()`，`db=false` 时走 `write_pixel` **直写硬件**
+   （`frame.rs:304-313`）。这条路径是对的。
+2. 日志实测：`frame: ramfb 不可用（NoDevice(BadCount)）⇒ 继续用 Limine 的帧缓冲`。
+3. **根因**：`tools/aurora.py:5471` 的 QEMU 命令行里**没有 `-device ramfb`**；
+   而 QEMU 本身**支持**（`name "ramfb", bus System, desc "ram framebuffer standalone device"`）。
+
+**没有 ramfb 时，`screendump` 拍的是 QEMU 自己的 vga.vram，
+而 Limine 的 GOP 缓冲是另一块内存 ⇒ 截图永远全黑。**
+这正是 ADR-358 记过的同一个问题；ADR-364 修了代码，却没开设备。
+
+### 751b **一条被自己推翻的推测**
+
+加上 `-device ramfb` 后实测：`判定=NOBOOT qemu_rc=-1 用时=200.0s`。
+我当时推测「`-display none` 与 `-device ramfb` 不兼容」。
+
+**直接用 QEMU 跑一次（不带内核镜像）**：
+```
+qemu-system-x86_64 -display none -device ramfb -machine q35 -m 128 -serial null -monitor none -S
+→ still running after 3s => ramfb + display none OK（stderr 为空）
+```
+
+**`-display none` 与 `-device ramfb` 完全不冲突。那个推测是错的。**
+
+### 751c **NOBOOT 的真正形状**
+
+`build/run-22541.log` 只有 **3098 字节**，末尾是：
+```
+BdsDxe: starting Boot0001 ...
+Limine: Loading...
+```
+**内核根本没启动。** 卡在 Limine 加载阶段。
+所以是 ramfb 存在时 Limine 走了另一条显示路径并卡住 —— **具体机制本片未查清，不猜**。
+
+### 751d 下一片可以试的方向
+
+1. **`-device ramfb` + `-vga none`**：去掉原有 VGA，看 Limine 是不是因为同时有两个显示设备而卡住。
+2. **用 QMP `screendump` 的 `device` 参数**指定拍哪个显示设备（不改启动链）。
+3. **接受现状并在文档里写清**：帧缓冲对账需要一个能被 `screendump` 拍到的显示后端。
+
+### 751e 读数
+
+```
+判定=FAIL qemu_rc=35  （handles,framebuffer）—— 唯一 FAIL 是既有的 t_mm_huge_2m
+判定=PASS qemu_rc=33  （handles）
+check: 42/42
+加 -device ramfb 后：判定=NOBOOT qemu_rc=-1（Limine 卡住）
+```
+
+### 751f **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **截图全黑的根因（ramfb 未开）** | ✅ **已定位【实测】** |
+| **QEMU 支持 ramfb** | ✅ 已实测 |
+| **`-display none` 与 ramfb 不兼容** | ❌ **已被本片推翻【实测】** |
+| **加 ramfb 后 Limine 卡住的机制** | ❌ **未查清** |
+| **像素真正上屏并被截到** | ❌ **未达成** |
+| **产品层像素链路** | ✅ 通（ADR-490）|
+
+**「产品对了」与「工具能看到它」是两回事。**
+**本片最重要的一步不是定位，而是用一次独立实验把自己刚写下的推测推翻了。**
+
+### 751g 未决
+
+1. **加 ramfb 后 Limine 卡住的机制未查清**。
+2. **截图全黑未修**。
+3. **D2 既存对账也全黑** —— 同一个原因。
+4. **计算器界面未画**。
+5. **`t_mm_huge_2m` 既有失败**。
+6. 真机 0/51。
