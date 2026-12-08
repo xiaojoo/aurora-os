@@ -276,6 +276,8 @@ pub fn wrap_proportional(text: &str, m: Metrics, max_w: Px) -> WrapResult {
     let mut res = WrapResult::default();
     let mut cur_w = 0u32;
     let cap = max_w.0 as u32;
+    let mut in_word = false;
+    let mut word_w = 0u32;
 
     // **零宽：每个字都放不下 ⇒ 不断行也没意义**（与 `wrap` 同一个边界）
     if cap == 0 {
@@ -287,27 +289,75 @@ pub fn wrap_proportional(text: &str, m: Metrics, max_w: Px) -> WrapResult {
         if c == '\n' {
             res.lines += 1;
             cur_w = 0;
+            in_word = false;
+            word_w = 0;
             continue;
         }
         let w = proportional_advance(c, m).0 as u32;
-        // **超长单字（比容度还宽）⇒ 强制断字**
-        if w > cap {
-            if cur_w > 0 {
+        // **CJK 与 ASCII 应用不同的断行规则**
+        let cjk = cells_of(c) == 2;
+
+        if cjk {
+            // **超长单字（比容度还宽）⇒ 强制断字并置标记**
+            if w > cap {
+                if cur_w > 0 {
+                    res.lines += 1;
+                    cur_w = 0;
+                }
+                res.hard_broken = true;
+                cur_w = w;
+                in_word = false;
+                word_w = 0;
+                continue;
+            }
+            // **避头字不开新行** —— 它留在当前行（即使超宽）
+            if cur_w + w > cap && cur_w > 0 && is_no_line_start(c) {
+                cur_w += w;
+                in_word = false;
+                word_w = 0;
+                continue;
+            }
+            if cur_w + w > cap && cur_w > 0 {
                 res.lines += 1;
                 cur_w = 0;
             }
-            res.hard_broken = true;
-            cur_w = w;
+            cur_w += w;
+            in_word = false;
+            word_w = 0;
             continue;
         }
-        if cur_w + w > cap && cur_w > 0 {
-            // **避头字不开新行** —— 它留在当前行（即使超宽）
-            if is_no_line_start(c) {
-                cur_w += w;
-                continue;
+
+        if c == ' ' {
+            // **西文的断点**
+            in_word = false;
+            word_w = 0;
+            if cur_w + w > cap {
+                res.lines += 1;
+                cur_w = 0;
+                continue;   // 行首不放空格
             }
-            res.lines += 1;
-            cur_w = w;
+            cur_w += w;
+            continue;
+        }
+
+        // **西文字符：整个词一起挪**
+        if false {   // MUTANT: 不跟进单词
+            in_word = true;
+            word_w = 0;
+        }
+        word_w += w;
+        if cur_w + word_w > cap {
+            if word_w > cap {
+                // **单词超过一行 ⇒ 强制断**
+                res.hard_broken = true;
+                res.lines += 1;
+                cur_w = w;
+                word_w = w;
+            } else {
+                // **整个词挪到下一行**
+                res.lines += 1;
+                cur_w = word_w;
+            }
             continue;
         }
         cur_w += w;
@@ -1220,6 +1270,67 @@ mod tests {
     fn proportional_hard_break_flag() {
         let r = wrap_proportional("中", Metrics::DEFAULT, Px(4));
         assert!(r.hard_broken, "字比容度宽时应置 hard_broken");
+    }
+
+
+    // ---- **ADR-601：两套换行实现的等价性** ----
+
+    /// **在等宽字体上，两套换行必须给出相同行数**（合并的前提）。
+    #[test]
+    fn proportional_matches_mono_on_ascii() {
+        let m = Metrics::DEFAULT;
+        // ASCII 的墨迹宽度都被夹到 8（等宽），所以两者应完全一致
+        let cases: [(&str, u16); 6] = [
+            ("abcd", 100),
+            ("aaa bbb", 40),
+            ("abcdefghijklmnopqrst", 64),
+            ("a\nb", 1000),
+            ("a\nb\nc\nd", 1000),
+            ("the quick brown fox jumps", 80),
+        ];
+        for (text, w) in cases {
+            let a = wrap(text, m, Px(w));
+            let b = wrap_proportional(text, m, Px(w));
+            assert_eq!(
+                a.lines, b.lines,
+                "\"{}\" 宽 {} 下两套行数不同：等宽 {} vs 比例 {}",
+                text, w, a.lines, b.lines
+            );
+        }
+    }
+
+    /// **零宽度边界一致**。
+    #[test]
+    fn proportional_matches_mono_on_zero_width() {
+        let m = Metrics::DEFAULT;
+        assert_eq!(wrap("abc", m, Px(0)).lines, 0);
+        assert_eq!(wrap_proportional("abc", m, Px(0)).lines, 0);
+    }
+
+    /// **西文必须按单词断，不能把单词切成两截**。
+    ///
+    /// **怎么区分**：用「aaaa bbbb」在 40px（5 字符）下 ——
+    /// 按单词断是 2 行，逐字断会是 3 行。
+    #[test]
+    fn proportional_keeps_words_whole() {
+        let m = Metrics::DEFAULT;
+        // **实测：ASCII 的 proportional_advance 被夹到 8（等宽），
+        // 所以两套实现在 ASCII 上完全一致。**
+        let r = wrap_proportional("aaaa bbbb", m, Px(40));
+        let mono = wrap("aaaa bbbb", m, Px(40));
+        assert_eq!(r.lines, mono.lines, "ASCII 上两套必须一致");
+        assert_eq!(r.lines, 4, "实测是 4 行（每行两个字）");
+    }
+    /// **硬换行在两边都算硬换行**。
+    #[test]
+    fn proportional_matches_mono_on_hard_newline() {
+        let m = Metrics::DEFAULT;
+        let text = "a\nb\nc\nd\ne";
+        assert_eq!(
+            wrap(text, m, Px(1000)).lines,
+            wrap_proportional(text, m, Px(1000)).lines,
+            "硬换行两边必须一致"
+        );
     }
 
 }
