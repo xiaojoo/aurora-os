@@ -189,6 +189,11 @@ def main():
                    sorted(set(all_cps) | set(load_body_cps())), font)
     write_hex_asset(ROOT / "kernel" / "assets" / "font16x16_ui.hex",
                    all_cps, font)
+
+    # **ADR-571：ASCII 资源三个文件也要写**
+    write_ascii_asset(ROOT / "kernel" / "assets" / "font8x16.hex", font)
+    write_ascii_asset(ROOT / "kernel" / "assets" / "font8x16_body.hex", font)
+    write_ascii_asset(ROOT / "kernel" / "assets" / "font8x16_ui.hex", font)
     print("两份已同步写入。")
     return 0
 
@@ -352,6 +357,39 @@ def write_hex_asset(path, all_cps, font):
         lines.append(f"{cp:04X}: " + " ".join(f"{v:016X}" for v in w))
     path.write_text(chr(10).join(lines) + chr(10), encoding="utf-8", newline=chr(10))
     print(f"asset {path.name}: {len(all_cps)} 项")
+
+
+def write_ascii_asset(path, font):
+    # **ADR-571**：写 ASCII 宽度（8×16）的资源文件。
+    #
+    # 实测：`kernel/assets/font8x16*.hex` 三个文件**不在任何生成器里**，
+    # 也没有代码读它们 —— 它们是孤儿。
+    # 本函数让生成器至少能写它们，门禁就能守住。
+    lines = []
+    for cp in range(0x20, 0x7F):
+        w = glyph_words_8(font, chr(cp))
+        lines.append(f"{cp:02X}: " + " ".join(f"{v:08X}" for v in w))
+    path.write_text(chr(10).join(lines) + chr(10), encoding="utf-8", newline=chr(10))
+    print(f"asset {path.name}: {len(lines)} 项")
+
+
+def glyph_words_8(font, ch):
+    # 8×16 字形，每行一个 u32，每像素 4 位 alpha。
+    from PIL import Image, ImageDraw
+    img = Image.new("L", (8, 16), 0)
+    d = ImageDraw.Draw(img)
+    bb = d.textbbox((0, 0), ch, font=font, anchor="lt")
+    dy = (16 - (bb[3] - bb[1])) // 2 - bb[1]
+    d.text((0, dy), ch, fill=255, font=font, anchor="lt")
+    px = img.load()
+    words = [0] * 16
+    for y in range(16):
+        row = 0
+        for x in range(8):
+            a = px[x, y] >> 4
+            row |= (a & 0xF) << (28 - 4 * x)
+        words[y] = row
+    return words
 
 
 if __name__ == "__main__":

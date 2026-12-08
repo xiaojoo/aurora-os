@@ -10599,6 +10599,36 @@ def check_glyph_assets() -> list[str]:
     return bad
 
 
+def check_asset_orphans() -> list[str]:
+    """**ADR-571**：反向门禁 —— 每个资源文件都必须在生成器的写入列表里。
+
+    为什么要它：ADR-570 删掉了 `font16x16.hex` —— 它是 ADR-566 删代码表后
+    的孤儿。而**当时的门禁只比对已登记的对**，发现不了新孤儿。
+
+    判据：`kernel/assets/*.hex` 里每个文件，必须出现在
+    `tools/gen_wide_glyphs.py` 的 `write_hex_asset(` 调用里。
+
+    **一个不被写入的资源文件，就是一份不会被更新的旧数据。**
+    """
+    bad: list[str] = []
+    assets = ROOT / "kernel" / "assets"
+    gen = ROOT / "tools" / "gen_wide_glyphs.py"
+    if not assets.exists():
+        return ["缺 kernel/assets"]
+    if not gen.exists():
+        return ["缺 tools/gen_wide_glyphs.py"]
+    g = gen.read_text(encoding="utf-8", errors="replace")
+
+    for f in sorted(assets.glob("*.hex")):
+        # 生成器里必须有它的文件名
+        if f.name not in g:
+            bad.append(
+                f"kernel/assets/{f.name}（{f.stat().st_size} 字节）不在生成器的写入列表里"
+                " —— 它是孤儿：删掉，或在 tools/gen_wide_glyphs.py 里写它。"
+            )
+    return bad
+
+
 def check_ui_widgets() -> list[str]:
     """**ADR-460**：AUI 控件规格与清单双向对账（G7 前置）。
 
@@ -10865,6 +10895,8 @@ def do_check(elf: Path | None) -> int:
         "check-glyph-coverage": lambda: check_glyph_coverage(),
         # **ADR-569**：字形资源文件与代码表一致。
         "check-glyph-assets": lambda: check_glyph_assets(),
+        # **ADR-571**：反向门禁 —— 资源文件必须在生成器写入列表里。
+        "check-asset-orphans": lambda: check_asset_orphans(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),
