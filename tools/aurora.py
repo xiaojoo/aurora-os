@@ -10629,6 +10629,75 @@ def check_asset_orphans() -> list[str]:
     return bad
 
 
+def check_a11y_coverage() -> list[str]:
+    """**ADR-576**：控件无障碍角色覆盖率（AUI §7.9 第 624 行）。
+
+    为什么要它：ADR-575 定义了 `A11y`，**但没有一个控件用它**。
+    那正是 ADR-566 批评过的死代码形态。
+
+    三条判据：
+
+    1. 文档 §8.3 清单里的每个控件，`aui-widgets` 里必须有对应项；
+    2. `ALL_WIDGETS` 里的每个名字，文档清单里也心须有（**双向**）；
+    3. 两边数量相等。
+    """
+    bad: list[str] = []
+    design = ROOT / "docs" / "design" / "AUI方案-图形栈与界面框架详细文档-整理稿.md"
+    src = ROOT / "crates" / "aui-widgets" / "src" / "lib.rs"
+    if not design.is_file():
+        return [f"缺 {design.relative_to(ROOT)}"]
+    if not src.is_file():
+        return ["缺 crates/aui-widgets/src/lib.rs"]
+
+    text = design.read_text(encoding="utf-8", errors="replace")
+    i = text.find("### 8.3")
+    j = text.find("### 8.4")
+    if i < 0 or j <= i:
+        return ["找不到 §8.3 控件清单（门禁的输入没了）"]
+
+    # 从清单表抽控件名（第 2 列）
+    doc_names: list[str] = []
+    for line in text[i:j].split(chr(10)):
+        if not line.startswith("|"):
+            continue
+        cells = line.split("|")
+        if len(cells) < 4:
+            continue
+        col2 = cells[2].strip()
+        if not col2 or "---" in col2 or col2 == "控件" or "theme.slint" in col2 or "17 个" in col2:
+            continue
+        doc_names.extend(col2.split())
+
+    # 从实现侧抽 ALL_WIDGETS
+    code = src.read_text(encoding="utf-8", errors="replace")
+    k = code.find("pub const ALL_WIDGETS")
+    if k < 0:
+        return ["实现侧找不到 ALL_WIDGETS"]
+    # **ADR-576：从第一个 `= [` 之后开始抽。**
+    #
+    # 实测：声明行是 `pub const ALL_WIDGETS: [&'static str; 47] = [`，
+    # 直接抽字符串会把第一项 `"label"` 与声明连在一起而漏掉。
+    eq = code.find("= [", k)
+    if eq < 0:
+        return ["ALL_WIDGETS 找不到 `= [`"]
+    body = code[eq + 3:]
+    m = body.find("];")
+    if m < 0:
+        return ["ALL_WIDGETS 找不到结尾 `];`"]
+    import re as _re
+    impl_names = _re.findall(chr(34) + "([^" + chr(34) + "]+)" + chr(34), body[:m])
+
+    only_doc = [n for n in doc_names if n not in impl_names]
+    only_impl = [n for n in impl_names if n not in doc_names]
+    if only_doc:
+        bad.append(f"文档 §8.3 有但实现没有：{only_doc[:6]}")
+    if only_impl:
+        bad.append(f"实现有但文档 §8.3 没有：{only_impl[:6]}")
+    if len(doc_names) != len(impl_names):
+        bad.append(f"数量不等：文档 {len(doc_names)} / 实现 {len(impl_names)}")
+    return bad
+
+
 def check_ui_widgets() -> list[str]:
     """**ADR-460**：AUI 控件规格与清单双向对账（G7 前置）。
 
@@ -10897,6 +10966,8 @@ def do_check(elf: Path | None) -> int:
         "check-glyph-assets": lambda: check_glyph_assets(),
         # **ADR-571**：反向门禁 —— 资源文件必须在生成器写入列表里。
         "check-asset-orphans": lambda: check_asset_orphans(),
+        # **ADR-576**：控件无障碍角色覆盖率。
+        "check-a11y-coverage": lambda: check_a11y_coverage(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),

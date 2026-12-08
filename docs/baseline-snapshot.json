@@ -1,7 +1,7 @@
 {
   "checks": {
-    "count": 45,
-    "names_sha256": "9095a614ab938551bd3549e8de398dc77509d8fb065d37e9a6f1526310c94138"
+    "count": 46,
+    "names_sha256": "417d0ba820df96275acbb0c62f2eef8765a64b748313fbdd01de98214be68042"
   },
   "doc_scope": [
     "docs/BASELINE.md"
@@ -19,7 +19,7 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-08T18:19:09.623303+00:00",
+  "generated_at": "2026-12-08T18:22:32.147637+00:00",
   "host_tests": {
     "by_crate": {
       "aui-app": 11,
@@ -32,7 +32,7 @@
       "aui-render": 28,
       "aui-shell": 32,
       "aui-text": 36,
-      "aui-widgets": 69,
+      "aui-widgets": 74,
       "aurora-shell-core": 25,
       "aurora-user-runtime": 20,
       "host-aurorafs": 188,
@@ -44,10 +44,10 @@
       "host-svc-unit": 49,
       "host-tcp": 132
     },
-    "count": 1071,
+    "count": 1076,
     "ignored": 0,
     "minimum": 300,
-    "names_sha256": "1df64dc1b52c49dd22f1c503c9863fc129557845c5d4a3e8fc1fe652dbd6bda3"
+    "names_sha256": "4b670133f393b4a332cd7aa12fb98879a33156ff777491e9164f50d7ebfed1a8"
   },
   "miri": {
     "nightly": "nightly",
@@ -76,7 +76,7 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "100777b54be5dbf84eea7046a6d663aa59b73294",
+  "source_commit": "ff61bee61b5c8c5c14a83d56595a1ad6dcaed1b8",
   "toolchain": {
     "cargo": "1.99.1"
   },

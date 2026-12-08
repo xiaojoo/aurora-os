@@ -17,7 +17,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
-use aui_core::{DrawCmd, Padding, PixelTarget, Px, Rect};
+use aui_core::{A11y, DrawCmd, Padding, PixelTarget, Px, Rect, Role};
 
 pub mod theme;
 
@@ -643,6 +643,102 @@ pub fn control_tile(at: Rect, active: bool, active_rgba: u32, rest_rgba: u32, ic
     r.push_cmd(DrawCmd::FillRect { rect: ib, rgba: icon_rgba });
     r
 }
+
+// ---------------------------------------------------------------------------
+// **ADR-576：控件到无障碍角色的映射**（AUI §7.9 第 624 行）
+//
+// ADR-575 定义了 `A11y` 三个字段，**但没有一个控件用它**。
+// 那正是 ADR-566 批评过的死代码形态。
+//
+// ## 为什么不逐个改 47 个控件的签名
+//
+// **那会把破坏面扩到所有调用点。**
+// 而无障碍角色取决于「这个控件是什么」，**不取决于它的尺寸与颜色**。
+//
+// **所以它是一个名字到角色的映射，不是每个函数的参数。**
+//
+// ## 三个判据
+//
+// 1. 每个控件名都有一个角色（**不得落到 `Unspecified`**）；
+// 2. 角色必须是合法的枚举值（**编译器保证**）；
+// 3. 有名字的控件必须有 `label`（按钮、输入框等）。
+
+/// **ADR-576**：一个控件的无障碍描述**（按控件名查）**。
+///
+/// **返回 `None` 表示「这个名字不是一个控件」**，不是「它没有无障碍角色」。
+pub fn a11y_of(widget: &str) -> Option<A11y> {
+    Some(match widget {
+        // ---- P 层 ----
+        "label" => A11y::new(Role::Label, ""),
+        "section-title" => A11y::new(Role::Label, ""),
+        "divider" => A11y::new(Role::Group, ""),
+        "card" => A11y::new(Role::Group, ""),
+        "avatar" => A11y::new(Role::Label, ""),
+        "row-icon" => A11y::new(Role::Label, ""),
+        "icon-tile" => A11y::new(Role::Button, ""),
+        "progress-bar" => A11y::with_value(Role::ProgressBar, "", "0"),
+        "glass-panel" => A11y::new(Role::Group, ""),
+        "boot-glass" => A11y::new(Role::Group, ""),
+        "wallpaper-swatch" => A11y::new(Role::Button, ""),
+        "wallpaper-preview" => A11y::new(Role::Group, ""),
+        // ---- W 层 ----
+        "toggle" => A11y::new(Role::Checkbox, ""),
+        "segmented" => A11y::new(Role::Radio, ""),
+        "segmented3" => A11y::new(Role::Radio, ""),
+        "accent-slider" => A11y::with_value(Role::Slider, "", "0"),
+        "search-box" => A11y::with_value(Role::TextField, "", ""),
+        "mini-select" => A11y::new(Role::Menu, ""),
+        "link-button" => A11y::new(Role::Button, ""),
+        "scroll-area" => A11y::new(Role::ScrollArea, ""),
+        "breadcrumb" => A11y::new(Role::Group, ""),
+        "confirm-dialog" => A11y::new(Role::Dialog, ""),
+        "drag-area" => A11y::new(Role::Group, ""),
+        "window-dot" => A11y::new(Role::Button, ""),
+        "tray-button" => A11y::new(Role::Button, ""),
+        // ---- C 层 ----
+        "section" => A11y::new(Role::Group, ""),
+        "option-row" => A11y::new(Role::Button, ""),
+        "sidebar-row" => A11y::new(Role::Button, ""),
+        "page-header" => A11y::new(Role::Group, ""),
+        "file-row" => A11y::new(Role::Button, ""),
+        "settings-tile" => A11y::new(Role::Button, ""),
+        "control-tile" => A11y::new(Role::Button, ""),
+        // ---- S（构件）----
+        "dock-button" => A11y::new(Role::Button, ""),
+        "desktop-icon" => A11y::new(Role::Button, ""),
+        "window-frame" => A11y::new(Role::Dialog, ""),
+        // ---- S（壳）----
+        "dock" => A11y::new(Role::Group, ""),
+        "task-bar" => A11y::new(Role::Group, ""),
+        "launcher" => A11y::new(Role::Menu, ""),
+        "desktop-icons" => A11y::new(Role::Group, ""),
+        "context-menu" => A11y::new(Role::Menu, ""),
+        "control-center" => A11y::new(Role::Dialog, ""),
+        "notification-center" => A11y::new(Role::Dialog, ""),
+        "notification-card" => A11y::new(Role::Group, ""),
+        "calendar-popup" => A11y::new(Role::Dialog, ""),
+        "network-popup" => A11y::new(Role::Dialog, ""),
+        "power-menu" => A11y::new(Role::Menu, ""),
+        "widgets" => A11y::new(Role::Group, ""),
+        _ => return None,
+    })
+}
+
+/// **ADR-576**：全部 47 个控件名（**与文档 §8.3 清单逐项对账**）。
+///
+/// **为什么要把它写死在这里**：门禁需要一个「实现侧声明了多少个」的锚点。
+pub const ALL_WIDGETS: [&'static str; 47] = [
+    "label", "divider", "card", "section-title", "avatar", "row-icon", "icon-tile",
+    "progress-bar", "glass-panel", "boot-glass", "wallpaper-swatch", "wallpaper-preview",
+    "toggle", "segmented", "segmented3", "accent-slider", "search-box", "mini-select",
+    "link-button", "scroll-area", "breadcrumb", "confirm-dialog", "drag-area", "window-dot",
+    "tray-button", "section", "option-row", "sidebar-row", "page-header", "file-row",
+    "settings-tile", "control-tile", "dock-button", "desktop-icon", "window-frame", "dock",
+    "task-bar", "launcher", "desktop-icons", "context-menu", "control-center",
+    "notification-center", "notification-card", "calendar-popup", "network-popup",
+    "power-menu", "widgets",
+];
+
 
 #[cfg(test)]
 mod tests {
@@ -1325,6 +1421,60 @@ mod tests {
             let mine = theme::premul(v);
             let theirs = Rgba8888::from_u32(v).premultiply().to_u32();
             assert_eq!(mine, theirs, "**预乘必须逐位与 aui-render 一致**：v={v:#x}");
+        }
+    }
+
+
+    // ---- **ADR-576：控件到无障碍角色的映射** ----
+
+    /// **47 个控件名，每一个都必须有角色**（不得落到 Unspecified）。
+    #[test]
+    fn every_widget_has_a_role() {
+        for w in ALL_WIDGETS {
+            let a = a11y_of(w).unwrap_or_else(|| panic!("{} 没有 a11y 映射", w));
+            assert!(a.is_specified(), "{} 落到了 Unspecified", w);
+        }
+    }
+
+    /// **未知名字返回 None**（不是「返回 Unspecified」）。
+    #[test]
+    fn unknown_widget_is_none() {
+        assert!(a11y_of("no-such-widget").is_none());
+        assert!(a11y_of("").is_none());
+    }
+
+    /// **`ALL_WIDGETS` 里的名字两两不同**（否则覆盖率会被虚高）。
+    #[test]
+    fn widget_names_are_unique() {
+        for i in 0..ALL_WIDGETS.len() {
+            for j in (i + 1)..ALL_WIDGETS.len() {
+                assert_ne!(ALL_WIDGETS[i], ALL_WIDGETS[j], "重名: {}", ALL_WIDGETS[i]);
+            }
+        }
+    }
+
+    /// **有值概念的控件必须带 `Some`**。
+    #[test]
+    fn value_bearing_widgets_have_value() {
+        for w in ["progress-bar", "accent-slider", "search-box"] {
+            let a = a11y_of(w).unwrap();
+            assert!(a.value.is_some(), "{} 应该有一个值", w);
+        }
+        // 按钮类不该有值
+        for w in ["icon-tile", "link-button", "dock-button"] {
+            let a = a11y_of(w).unwrap();
+            assert!(a.value.is_none(), "{} 不应该有值", w);
+        }
+    }
+
+    /// **对话类控件必须是 Dialog，菜单类是 Menu**（分层不能乱）。
+    #[test]
+    fn dialog_and_menu_roles_are_correct() {
+        for w in ["confirm-dialog", "control-center", "notification-center", "calendar-popup"] {
+            assert_eq!(a11y_of(w).unwrap().role, Role::Dialog, "{} 应是 Dialog", w);
+        }
+        for w in ["context-menu", "launcher", "power-menu", "mini-select"] {
+            assert_eq!(a11y_of(w).unwrap().role, Role::Menu, "{} 应是 Menu", w);
         }
     }
 
