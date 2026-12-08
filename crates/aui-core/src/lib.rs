@@ -62,6 +62,172 @@ pub struct Point {
     pub y: Px,
 }
 
+// --------------------------------------------------------------------------- 主题与令牌（ADR-559）
+
+/// **ADR-559：一套颜色令牌**（AUI §7.8）。
+///
+/// ## 为什么要令牌化
+///
+/// 文档 615 行：「**控件不得写字面量**」。
+/// 而本仓库现在到处是 `0xFF202020` 这种字面量 ——
+/// **改一个主题色就要改十几个文件。**
+///
+/// ## 它只是容器
+///
+/// **本片不改造任何现有控件** —— 那是另一个工程。
+/// 本片只把令牌**定义出来、可验、可缩放**。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    /// 窗口底。
+    pub bg: u32,
+    /// 前景（文字）。
+    pub fg: u32,
+    /// 次要文字。
+    pub fg_dim: u32,
+    /// 控件底。
+    pub surface: u32,
+    /// 强调色。
+    pub accent: u32,
+    /// 边框。
+    pub border: u32,
+}
+
+impl Palette {
+    /// **暗色**（文档 617 行要求的两套之一）。
+    pub const DARK: Palette = Palette {
+        bg: 0xFF20_2020,
+        fg: 0xFFE0_E0E0,
+        fg_dim: 0xFF90_9090,
+        surface: 0xFF40_4040,
+        accent: 0xFF10_3060,
+        border: 0xFF60_6060,
+    };
+
+    /// **亮色**。
+    pub const LIGHT: Palette = Palette {
+        bg: 0xFFF5_F5F5,
+        fg: 0xFF1A_1A1A,
+        fg_dim: 0xFF70_7070,
+        surface: 0xFFE8_E8E8,
+        accent: 0xFF1A_66CC,
+        border: 0xFFC0_C0C0,
+    };
+}
+
+/// **ADR-559：一套尺寸令牌**（文档 616 行：尺寸也走令牌）。
+///
+/// **这些是「未缩放」的基准值** —— 真正用的时候要经 `Theme::scaled`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sizes {
+    /// 基础间距（四的倍数，布局惯例）。
+    pub space: u16,
+    /// 圆角半径。
+    pub radius: u16,
+    /// 正文字号。
+    pub font: u16,
+    /// 行高。
+    pub line_h: u16,
+    /// 边框粗。
+    pub border_w: u16,
+}
+
+impl Sizes {
+    /// 默认基准尺寸。
+    pub const BASE: Sizes = Sizes { space: 8, radius: 4, font: 14, line_h: 20, border_w: 1 };
+}
+
+/// **ADR-559：主题**。
+///
+/// ## 三件事它都得管
+///
+/// | 文档行 | 要求 | 本结构体 |
+/// |---|---|---|
+/// | 615 | 颜色/间距/圆角/字号/阴影/动画时长 | `palette` + `sizes` + `shadow` + `anim_ms` |
+/// | 616 | 尺寸也走令牌 + **整体缩放系数** | `scale_pct` |
+/// | 617 | 暗/亮两套 + 毛玻璃强度 + 减少透明度 | `palette` + `blur` + `reduce_alpha` |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Theme {
+    /// 颜色令牌。
+    pub palette: Palette,
+    /// 尺寸令牌（基准值）。
+    pub sizes: Sizes,
+    /// **整体缩放系数**，百分比。`100` = 不缩放。
+    pub scale_pct: u16,
+    /// 阴影模糊半径（`0` = 无阴影）。
+    pub shadow: u16,
+    /// 动画时长（毫秒）。**悬停延迟应从这里取**。
+    pub anim_ms: u16,
+    /// 毛玻璃强度（`0..=100`，`0` = 关）。
+    pub blur: u8,
+    /// **减少透明度开关**（无障碍设置）。
+    pub reduce_alpha: bool,
+}
+
+impl Theme {
+    /// **默认主题**：暗色、基准尺寸、不缩放、无阴影、无毛玻璃。
+    pub const DEFAULT: Theme = Theme {
+        palette: Palette::DARK,
+        sizes: Sizes::BASE,
+        scale_pct: 100,
+        shadow: 0,
+        anim_ms: 150,
+        blur: 0,
+        reduce_alpha: false,
+    };
+
+    /// 亮色主题。
+    pub const LIGHT: Theme = Theme { palette: Palette::LIGHT, ..Theme::DEFAULT };
+
+    /// **按 `scale_pct` 缩放一个尺寸令牌。**
+    ///
+    /// **四舍五入到最近的整数** —— 用 `+50` 后除以而不是直接除，
+    /// 避开「10 在 105% 下变 10」那种不对称。
+    ///
+    /// **且最小为 1** —— 一个字号缩到 0 就没了。
+    pub const fn scaled(&self, v: u16) -> u16 {
+        let n = v as u32 * self.scale_pct as u32 + 50;
+        let d = n / 100;
+        if d < 1 { 1 } else if d > u16::MAX as u32 { u16::MAX } else { d as u16 }
+    }
+
+    /// 基础间距（已缩放）。
+    pub const fn space(&self) -> Px {
+        Px(self.scaled(self.sizes.space))
+    }
+
+    /// 圆角（已缩放）。
+    pub const fn radius(&self) -> Px {
+        Px(self.scaled(self.sizes.radius))
+    }
+
+    /// 字号（已缩放）。
+    pub const fn font(&self) -> Px {
+        Px(self.scaled(self.sizes.font))
+    }
+
+    /// 行高（已缩放）。
+    pub const fn line_h(&self) -> Px {
+        Px(self.scaled(self.sizes.line_h))
+    }
+
+    /// 边框粗（已缩放）。
+    pub const fn border_w(&self) -> Px {
+        Px(self.scaled(self.sizes.border_w))
+    }
+
+    /// **悬停延迟**（毫秒）。
+    ///
+    /// **文档 615 行要求动画时长走令牌** —— 所以悬停延迟不该在调用处写死。
+    pub const fn hover_delay_ms(&self) -> u64 {
+        self.anim_ms as u64
+    }
+
+    /// 是否允许半透明。
+    pub const fn allows_alpha(&self) -> bool {
+        !self.reduce_alpha
+    }
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -751,4 +917,82 @@ mod tests {
         assert_eq!(cmds[0], DrawCmd::FillRect { rect: rect(4, 4), rgba: 0xff00_0000 });
         assert_eq!(cmds.len(), 2);
     }
+
+    // ---- **ADR-559：主题与令牌** ----
+
+    /// **默认主题不缩放 ⇒ 尺寸令牌原样返回**。
+    #[test]
+    fn theme_default_does_not_scale() {
+        let t = Theme::DEFAULT;
+        assert_eq!(t.scaled(8), 8);
+        assert_eq!(t.scaled(14), 14);
+        assert_eq!(t.space().0, 8);
+        assert_eq!(t.font().0, 14);
+        assert_eq!(t.line_h().0, 20);
+        assert_eq!(t.radius().0, 4);
+        assert_eq!(t.border_w().0, 1);
+    }
+
+    /// **整体缩放：200% ⇒ 全部翻倍**。
+    #[test]
+    fn theme_scale_200() {
+        let t = Theme { scale_pct: 200, ..Theme::DEFAULT };
+        assert_eq!(t.space().0, 16);
+        assert_eq!(t.font().0, 28);
+        assert_eq!(t.line_h().0, 40);
+        assert_eq!(t.radius().0, 8);
+        assert_eq!(t.border_w().0, 2);
+    }
+
+    /// **四舍五入**：105% 下 10 → 11（不是 10）。
+    #[test]
+    fn theme_scale_rounds() {
+        let t = Theme { scale_pct: 105, ..Theme::DEFAULT };
+        // 10 * 105 = 1050 + 50 = 1100 / 100 = 11
+        assert_eq!(t.scaled(10), 11, "105% 下 10 应进位到 11");
+        // 14 * 105 = 1470 + 50 = 1520 / 100 = 15
+        assert_eq!(t.scaled(14), 15);
+        // 4 * 105 = 420 + 50 = 470 / 100 = 4
+        assert_eq!(t.scaled(4), 4);
+    }
+
+    /// **缩到 0 时最小为 1**（一个字号缩到 0 就没了）。
+    #[test]
+    fn theme_scale_never_zero() {
+        let t = Theme { scale_pct: 1, ..Theme::DEFAULT };
+        assert_eq!(t.scaled(1), 1, "最小应是 1");
+        assert_eq!(t.scaled(0), 1, "即使基准是 0 也返 1");
+    }
+
+    /// **暗/亮两套颜色不同**（文档 617）。
+    #[test]
+    fn theme_has_two_palettes() {
+        assert_ne!(Palette::DARK.bg, Palette::LIGHT.bg, "两套底色不能相同");
+        assert_ne!(Palette::DARK.fg, Palette::LIGHT.fg);
+        // 暗色的底应比前景暗（按亮度粗算）
+        let dark_bg = Palette::DARK.bg & 0xFF;
+        let dark_fg = Palette::DARK.fg & 0xFF;
+        assert!(dark_bg < dark_fg, "暗色主题底应比前景暗");
+        // 亮色相反
+        let light_bg = Palette::LIGHT.bg & 0xFF;
+        let light_fg = Palette::LIGHT.fg & 0xFF;
+        assert!(light_bg > light_fg, "亮色主题底应比前景亮");
+    }
+
+    /// **`hover_delay_ms` 来自 `anim_ms`**（文档 615：动画时长走令牌）。
+    #[test]
+    fn theme_hover_delay_from_token() {
+        assert_eq!(Theme::DEFAULT.hover_delay_ms(), 150);
+        let t = Theme { anim_ms: 500, ..Theme::DEFAULT };
+        assert_eq!(t.hover_delay_ms(), 500, "悬停延迟应跟 anim_ms 走");
+    }
+
+    /// **`reduce_alpha` 关掉半透明**（文档 617）。
+    #[test]
+    fn theme_reduce_alpha_switch() {
+        assert!(Theme::DEFAULT.allows_alpha());
+        let t = Theme { reduce_alpha: true, ..Theme::DEFAULT };
+        assert!(!t.allows_alpha(), "开了 reduce_alpha 就不允许半透明");
+    }
+
 }
