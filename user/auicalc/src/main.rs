@@ -139,6 +139,46 @@ struct RouterCell(core::cell::UnsafeCell<aui_input::Router>);
 // SAFETY: 单线程；ring3 不开线程，且 `_start` 里顺序访问。
 unsafe impl Sync for RouterCell {}
 
+/// **ADR-630：三棵树的缓冲。**
+///
+/// **为什么放静态量而不是栈上**：
+/// 实测（ADR-629）：32 个节点的五个缓冲合计 **4128 字节**，
+/// 而 `_start` 的用户栈只有 4 页（16 KiB）—— 直接把程序撞穿（槽全 0）。
+///
+/// **为什么放 `.data` 而不是 `.slots`**：ADR-480 实测过 ——
+/// 放 `.slots` 会把 `SLOTS` 挤到后面，而内核只认 `.slots` 的第一个。
+struct ThreeTreeBufs(core::cell::UnsafeCell<ThreeTreeBufsInner>);
+struct ThreeTreeBufsInner {
+    widgets: [aui_core::WidgetNode; 32],
+    objects: [aui_render::RenderObject; 32],
+    old_nodes: [aui_core::ViewNode; 32],
+    new_nodes: [aui_core::ViewNode; 32],
+    diffs: [aui_core::Diff; 32],
+    prev: aui_widgets::Rendered,
+    init: bool,
+}
+// SAFETY: 单线程；ring3 不开线程，且 `_start` 里顺序访问。
+unsafe impl Sync for ThreeTreeBufs {}
+
+#[used]
+static THREE_TREE: ThreeTreeBufs = ThreeTreeBufs(core::cell::UnsafeCell::new(
+    ThreeTreeBufsInner {
+        // **`default()` 不是 `const fn`，而这些类型都是 POD**
+        // —— 零初始化就是合法的默认值。
+        // SAFETY: `WidgetNode` 只含 `NodeKind`/`u64`/`Rect`/`bool`/`u32`，全零合法。
+        widgets: unsafe { core::mem::zeroed() },
+        // SAFETY: `RenderObject` 只含 `Rect`/`u32`/`bool`，全零合法。
+        objects: unsafe { core::mem::zeroed() },
+        old_nodes: [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 32],
+        new_nodes: [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 32],
+        diffs: [aui_core::Diff::Same; 32],
+        prev: aui_widgets::Rendered::empty(),
+        init: false,
+    },
+));
+
 #[used]
 #[link_section = ".slots"]
 static SLOTS: Slots = Slots {
@@ -432,6 +472,12 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         // **ADR-506**：记下最后一次鼠标点击的坐标。
         let mut click_xy: Option<(i32, i32)> = None;
         let mut spins = 0u32;
+        // **ADR-630：缓冲在静态量里，不占栈。**
+        let tt = unsafe { &mut *THREE_TREE.0.get() };
+        if !tt.init {
+            tt.prev = aui_calc::draw(area2, &calc2, 0xFF20_2020, 0xFFE0_E0E0, 0xFF40_4040);
+            tt.init = true;
+        }
         // **ADR-546**：本应用只有一个窗口。
         const WIN_ID: usize = 0;
         // **ADR-502**：上限必须小到能在用例窗口内退出。
@@ -504,15 +550,25 @@ pub extern "C" fn _start(_arg: u64) -> ! {
 
 
         // 处理过事件就用新状态重画一遍（让屏上看得到变化）。
+        // **ADR-630：三棵树增量重绘 —— 它第一次跑在真用户程序里。**
         if handled > 0 {
             let slice2 = unsafe { core::slice::from_raw_parts_mut(base, 240 * 320) };
             let mut t2 = aui_render::MemoryTarget::new(slice2, 240, 320, 240);
-            let _ = aui_calc::render(&mut t2, area2, &calc2, aui_calc::Colors {
-                bg: 0xFF20_2020,
-                fg: 0xFFE0_E0E0,
-                key_bg: 0xFF40_4040,
-                accent: 0xFF10_3060,
-            });
+            let new_r = aui_calc::draw(area2, &calc2, 0xFF20_2020, 0xFFE0_E0E0, 0xFF40_4040);
+            let f3 = aui_calc::calc_frame_3t(
+                &tt.prev, &new_r,
+                &mut tt.widgets, &mut tt.objects,
+                &mut tt.old_nodes, &mut tt.new_nodes, &mut tt.diffs,
+                &mut t2,
+            );
+            if let Some(f) = f3 {
+                // 证据：对比了多少节点、重建了多少对象。
+                SLOTS.acquire.store(
+                    (f.compared as u64) << 32 | (f.objects_rebuilt as u64),
+                    Ordering::Relaxed,
+                );
+            }
+            tt.prev = new_r;
         }        // **回读两个锚点**（写完再读，验「写进去了」）
 
         // **ADR-487：写完后加屏障再读。**
