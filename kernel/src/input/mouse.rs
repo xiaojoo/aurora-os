@@ -129,6 +129,29 @@ pub fn decode(p0: u8, p1: u8, p2: u8) -> Option<(i32, i32, u8)> {
     Some((dx, -dy_raw, p0 & 0x07))
 }
 
+/// **ADR-511**：**IntelliMouse 扩展包的 4 字节解码**（纯函数，可测）。
+///
+/// ## 为什么要有它
+///
+/// 文档（AUI §7.3、§7.5）要求滚轮，而 PS/2 鼠标的**默认 3 字节包里没有滚轮**。
+/// 滚轮只在 IntelliMouse 扩展包（4 字节）里，需要先向设备发
+/// `0xF3 0xC8 0xF3 0x64 0xF3 0x50` 序列把它切过去。
+///
+/// **本片只做解码那一半**：切换序列要动 `enable`，而那一段
+/// 要在 QEMU 上验（本片未验）。
+///
+/// ## 第四字节的符号
+///
+/// 它是**有符号 8 位**（-8..=7），不是无符号。这一点很容易错：
+/// 把 `0xFF`当成 `255` 会让「向上滚一格」变成「向上滚二百五十五格」。
+pub fn decode4(p0: u8, p1: u8, p2: u8, p3: u8) -> Option<(i32, i32, u8, i32)> {
+    let (dx, dy, btns) = decode(p0, p1, p2)?;
+    // 第四字节：低 4 位是滚轮增量，高 4 位是第 4/第 5 按键。
+    // 这里只取滚轮（与文档一致：当前只需要滚轮）。
+    let wheel = ((p3 & 0x0F) as i8) << 4 >> 4;
+    Some((dx, dy, btns, wheel as i32))
+}
+
 // 指针点阵尺寸（与 fbcon::draw_pointer 的 ARROW 10×16 保持一致）。
 // S15：指针限制在**全身进屏**的范围内，不再半截在右/下边 ⇒ 不再留一条 1px 垂直残影。
 const PTR_W: u32 = 10;
@@ -333,5 +356,50 @@ pub fn enable(m: &crate::acpi::Madt, w: u32, h: u32) -> Result<EnableInfo, Mouse
             crate::irq::release(crate::mm::MOD_BOOT, slot).map_err(MouseError::Irq)?;
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- **ADR-511：IntelliMouse 扩展包的滚轮符号** ----
+
+    /// 正向滚轮（1..=7）。
+    #[test]
+    fn wheel_positive() {
+        // p0 = 0x08（同步位），无位移，无按键；p3 低 4 位 = 1
+        let r = decode4(0x08, 0, 0, 0x01).expect("合法包");
+        assert_eq!(r.3, 1, "滚轮应为 +1");
+    }
+
+    /// **负向滚轮（-8..=-1）—— 这一格是量具的试金石。**
+    ///
+    /// 把第四字节当无符号读会得到 15 而不是 -1；
+    /// 那会让「向上滚一格」变成「向上滚十五格」。
+    #[test]
+    fn wheel_negative() {
+        let r = decode4(0x08, 0, 0, 0x0F).expect("合法包");
+        assert_eq!(r.3, -1, "滚轮应为 -1，不是 15");
+    }
+
+    /// 滚轮为 0 时不应误报。
+    #[test]
+    fn wheel_zero() {
+        let r = decode4(0x08, 0, 0, 0x00).expect("合法包");
+        assert_eq!(r.3, 0);
+    }
+
+    /// 同步位不对时仍然拒绝 —— 4 字节版不能把这个约束弄丢。
+    #[test]
+    fn decode4_rejects_bad_sync() {
+        assert!(decode4(0x00, 0, 0, 0x01).is_none());
+    }
+
+    /// 既有 3 字节解码的基本目标不变（回归保护）。
+    #[test]
+    fn decode3_still_works() {
+        let r = decode(0x08, 5, 3).expect("合法包");
+        assert_eq!((r.0, r.1, r.2), (5, -3, 0));
     }
 }
