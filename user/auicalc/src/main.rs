@@ -39,6 +39,8 @@ const SYS_DISPLAY_PRESENT: u64 = 95;
 const SYS_DISPLAY_ACQUIRE: u64 = 96;
 /// 放开显示持有权。
 const SYS_DISPLAY_RELEASE: u64 = 97;
+/// 销毁表面（89）。**ADR-487：程序退出前必须自己销毁它。**
+const SYS_SURFACE_DESTROY: u64 = 89;
 /// 退出。
 const SYS_EXIT: u64 = 3;
 
@@ -248,6 +250,12 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         }
         // **回读两个锚点**（写完再读，验「写进去了」）
 
+        // **ADR-487：写完后加屏障再读。**
+        //
+        // 实测：内核侧读同一地址得 56 个红像素（完全正确），
+        // 而用户态自己回读只数到 30 —— **写入是对的，回读读到了陈旧值**。
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
         let a = unsafe { base.add(2 * 64 + 2).read_volatile() };
         let b = unsafe { base.add(2 * 64 + 12).read_volatile() };
         SLOTS.px_a.store(a as u64, Ordering::Relaxed);
@@ -266,21 +274,28 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     let ok = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *const DirtyRect as u64, 1, 0) };
     SLOTS.present.store(ok, Ordering::Relaxed);
     SLOTS.release.store(25, Ordering::Relaxed);  // PRESENT 返回之后
-    // **ADR-480 诊断**：PRESENT 返 0 时，把映射区的前几个像素再读一遍，
-    // 确认「表面里真的有像素」而不是「写到了别处」。
-    if (va as i64) > 0 {
-        let base = va as *const u32;
-        let c0 = unsafe { base.add(0).read_volatile() };
-        let c1 = unsafe { base.add(64 * 32).read_volatile() };
-        SLOTS.px_a.store(c0 as u64, Ordering::Relaxed);
-        SLOTS.px_b.store(c1 as u64, Ordering::Relaxed);
-    }
+    // **ADR-487：这里原来有一段 ADR-480 的诊断，它把 `px_a`/`px_b` **覆盖成了别的位置**：
+    //
+    //     let c1 = base.add(64 * 32).read_volatile();   // y=32 行 = 底色区
+    //     SLOTS.px_b.store(c1 as u64, ...);
+    //
+    // **那正是 W3 读到 0xff202020 的原因 —— 不是写入错了，是我自己的诊断把正确值盖了。**
+    // 内核侧读同一行得 56 个红像素，已经证明写入是对的。
+    let _ = &va;
 
     // ---- 6) RELEASE
     let rel = unsafe { sys0(SYS_DISPLAY_RELEASE) };
     SLOTS.release.store(30, Ordering::Relaxed);
     let _ = rel;
 
+    // ---- 6.5) **销毁表面**（ADR-487）
+    //
+    // 实测：不销毁就报「用例收尾不变量破坏：之后仍有 1 个句柄没关」，
+    // 而那个句柄就是这张表面。它持有 4 页物理内存，不销毁就泄漏。
+    //
+    // **必须在退出前调**：程序退出后，它的句柄已经无效，内核侧再 resolve 也拿不到。
+    let _ = unsafe { sys1(SYS_SURFACE_DESTROY, surf) };
+    SLOTS.release.store(35, Ordering::Relaxed);
     // ---- 7) 完成标志
     SLOTS.done.store(1, Ordering::Relaxed);
 

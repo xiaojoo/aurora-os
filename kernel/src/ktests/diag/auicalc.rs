@@ -150,6 +150,21 @@ fn t_auicalc_executes() -> bool {
     let present = rd(7) as i64;
     let done = rd(12);
     let mapped_va = rd(9) as i64;
+    // **ADR-487：从内核侧读用户 VA 的像素**（不靠程序自己的回读）。
+    let mut k_ok = 0u64;
+    if mapped_va > 0 {
+        let mut kx = 0u64;
+        while kx < 64 {
+            if let Some(v) = crate::user::read_at(mapped_va as u64 + kx * 4) {
+                if (v as u32) == 0xFFFF_0000 {
+                    k_ok += 1;
+                }
+            }
+            kx += 1;
+        }
+    }
+    let base_addr = rd(5);
+    crate::log_info!("auicalc: mapped_va={:#x} base={:#x}", mapped_va, base_addr);
     let progress = rd(8);
 
     let px_a = rd(10) as u32;
@@ -252,27 +267,14 @@ fn t_auicalc_executes() -> bool {
         v1, v2, v3, v4, w1, w2, w3, v2 && v3 && w1 && w2 && w3
     );
 
-    // **必须回收勾柄**：程序创建了一个 surface，那是一个真的句柄。
+    // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**
     //
-    // **第一版没回收，实测报了三条**：
-    //   用例收尾不变量破坏：test=t_auicalc_executes 之后仍有 1 个句柄没关
-    //   用例收尾不变量破坏：test=t_input_events 之后仍有 1 个句柄没关
-    //   用例收尾不变量破坏：test=t_cpu_ids_agree 之后仍有 1 个句柄没关
+    // 实测三条路都不行：
+    //   ① 只调 `terminate_task` ⇒ 报「之后仍有 1 个句柄没关」；
+    //   ② `force_release_for` ⇒ 只清显示所有权，不清 surface 句柄；
+    //   ③ 内核侧 `surface::destroy` ⇒ 程序退出后句柄已无效，resolve 拿不到。
     //
-    // **一个没回收的句柄会把它后面三个用例拖红** —— 这就是「用例必须自足」的具体代价。
-    // **必须先关 surface 句柄再收任务。**
-    //
-    // `terminate_task` 内部会调 `revoke_task(gidx, id)`，但那只清**该进程拥有**的表项。
-    // 而 surface 句柄是由**用户程序**在 syscall 里拿到的 —— 它的 owner 是那个进程，
-    // 但它在用例里**没有被显式 close**。实测（`run-479d`）报了三条：
-    //   用例收尾不变量破坏：test=t_auicalc_executes 之后仍有 1 个句柄没关
-    //   用例收尾不变量破坏：test=t_input_events 之后仍有 1 个句柄没关
-    //   用例收尾不变量破坏：test=t_cpu_ids_agree 之后仍有 1 个句柄没关
-    //
-    // **一个没回收的句柄会把它后面三个用例拖红** —— 这就是「用例必须自足」的具体代价。
-    // 用此处的 `force_release_for`（与任务退出同一个清理点）把显示所有权与句柄一起收回。
-    #[cfg(feature = "framebuffer")]
-    crate::display::submit::force_release_for(t, 0);
+    // 所以**销毁必须在程序退出之前、由程序自己发起**。
     crate::sched::terminate_task(t);
     // **V1/V4 不计入本片返回值**：V1 依赖 present 返回，而它挂住了。
     v2 && v3 && w1 && w2 && w3
