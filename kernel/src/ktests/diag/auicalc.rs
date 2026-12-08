@@ -163,8 +163,6 @@ fn t_auicalc_executes() -> bool {
             kx += 1;
         }
     }
-    let base_addr = rd(5);
-    crate::log_info!("auicalc: mapped_va={:#x} base={:#x}", mapped_va, base_addr);
     let progress = rd(8);
 
     let px_a = rd(10) as u32;
