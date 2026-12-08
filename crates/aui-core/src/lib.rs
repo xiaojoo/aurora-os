@@ -534,6 +534,11 @@ pub struct ViewNode {
     pub first_child: usize,
     /// 子节点个数。
     pub child_count: usize,
+    /// **ADR-580：稳定标识**（`0` = 无 key，回退到按位置比）。
+    ///
+    /// **为什么需要它**：没有 key 时，在列表顶部插一项
+    /// 会把**后面每一项都报成 `Changed`** —— 差异比对退化成全量重绘。
+    pub key: u32,
 }
 
 /// **ADR-579**：一棵视图树**（扁平存储，根在下标 0）**。
@@ -618,6 +623,156 @@ pub fn diff(old: ViewTree, new: ViewTree, out: &mut [Diff]) -> usize {
         i += 1;
     }
     cap
+}
+
+/// **ADR-580**：按 key 对齐的差异比对**（推荐用它替代 `diff`）**。
+///
+/// ## 它与 `diff` 的区别
+///
+/// | 情形 | `diff`（按位置）| **`diff_keyed`** |
+/// |---|---|---|
+/// | 两边都没 key | 按位置比 | **退化为 `diff`** |
+/// | 有 key 且能对上 | 按位置比（会误报）| **按 key 对齐** |
+/// | key 不在对方 | 按位置比（会误报）| **`Added` / `Removed`** |
+///
+/// ## 一个真实的例子
+///
+/// ```text
+/// 旧: [A(k=1) B(k=2) C(k=3)]
+/// 新: [X(k=9) A(k=1) B(k=2) C(k=3)]      // 顶部插一项
+/// ```
+///
+/// **`diff` 会报：Replaced Replaced Replaced Added**（四个都变）
+/// **`diff_keyed` 会报：Added Same Same Same**（只新增一个）
+///
+/// ## 实现的局限
+///
+/// **它是 O(n²) 的** —— 每个新节点都要扫一遍旧树找 key。
+/// 对 UI 列表（常在数十到数百项）足够；**但它不是通用的差异算法**。
+///
+/// **它不处理移位** —— 若一个 key 从位置 5 挪到位置 0，
+/// 它会报 `Removed` + `Added`（而不是 `Moved`）。**那是有意的**：
+/// 移位在 UI 上通常等于重建，而且少一种 `Diff` 变体就少一处要处理。
+pub fn diff_keyed(old: ViewTree, new: ViewTree, out: &mut [Diff]) -> usize {
+    // **先看有没有 key** —— 全没有就退化到按位置
+    let mut any_key = false;
+    let mut i = 0usize;
+    while i < old.len() {
+        if let Some(n) = old.node(i) {
+            if n.key != 0 {
+                any_key = true;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if !any_key {
+        let mut j = 0usize;
+        while j < new.len() {
+            if let Some(n) = new.node(j) {
+                if n.key != 0 {
+                    any_key = true;
+                    break;
+                }
+            }
+            j += 1;
+        }
+    }
+    if !any_key {
+        return diff(old, new, out);
+    }
+
+    // **按 key 对齐**：新树每个节点去旧树里找同 key
+    let cap = if out.len() < new.len() { out.len() } else { new.len() };
+    let mut k = 0usize;
+    while k < cap {
+        let nw = match new.node(k) {
+            Some(n) => n,
+            None => break,
+        };
+        // 无 key 的节点 → 只能按位置比
+        if nw.key == 0 {
+            out[k] = match old.node(k) {
+                Some(o) => {
+                    if o.kind != nw.kind {
+                        Diff::Replaced
+                    } else if o.payload != nw.payload {
+                        Diff::Changed
+                    } else {
+                        Diff::Same
+                    }
+                }
+                None => Diff::Added,
+            };
+            k += 1;
+            continue;
+        }
+        // 有 key → 去旧树里找
+        let mut found: Option<&ViewNode> = None;
+        let mut m = 0usize;
+        while m < old.len() {
+            if let Some(o) = old.node(m) {
+                if o.key == nw.key {
+                    found = Some(o);
+                    break;
+                }
+            }
+            m += 1;
+        }
+        out[k] = match found {
+            Some(o) => {
+                if o.kind != nw.kind {
+                    Diff::Replaced
+                } else if o.payload != nw.payload {
+                    Diff::Changed
+                } else {
+                    Diff::Same
+                }
+            }
+            None => Diff::Added,
+        };
+        k += 1;
+    }
+    cap
+}
+
+/// **ADR-580**：旧树里有、新树里找不到的 key 数**（即 `Removed` 的个数）。
+///
+/// **为什么要单独一个函数**：`diff_keyed` 的输出下标对齐**新树**，
+/// 所以被删除的旧节点在 `out` 里**没有位置**。它们必须单独数。
+pub fn removed_count(old: ViewTree, new: ViewTree) -> usize {
+    let mut gone = 0usize;
+    let mut i = 0usize;
+    while i < old.len() {
+        let o = match old.node(i) {
+            Some(n) => n,
+            None => break,
+        };
+        if o.key == 0 {
+            // 无 key 的节点：只能按位置判
+            if new.node(i).is_none() {
+                gone += 1;
+            }
+        } else {
+            // 有 key：去新树里找
+            let mut hit = false;
+            let mut j = 0usize;
+            while j < new.len() {
+                if let Some(n) = new.node(j) {
+                    if n.key == o.key {
+                        hit = true;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if !hit {
+                gone += 1;
+            }
+        }
+        i += 1;
+    }
+    gone
 }
 
 /// 矩形（左上角 + 尺寸）。
@@ -1550,7 +1705,11 @@ mod tests {
     // ---- **ADR-579：三棵树之第一棵 + 差异比对** ----
 
     fn n(kind: NodeKind, payload: u64) -> ViewNode {
-        ViewNode { kind, payload, first_child: 0, child_count: 0 }
+        ViewNode { kind, payload, first_child: 0, child_count: 0, key: 0 }
+    }
+
+    fn nk(kind: NodeKind, payload: u64, key: u32) -> ViewNode {
+        ViewNode { kind, payload, first_child: 0, child_count: 0, key }
     }
 
     /// **内容与类型都相同 ⇒ Same（不重绘）**。
@@ -1626,6 +1785,84 @@ mod tests {
         let mut out = [Diff::Removed; 2];
         let k = diff(ViewTree::new(&[]), ViewTree::new(&[]), &mut out);
         assert_eq!(k, 0);
+    }
+
+
+    // ---- **ADR-580：按 key 对齐的差异比对** ----
+
+    /// **顶部插一项 ⇒ 只有一个 Added，其余全 Same**（本片存在的理由）。
+    #[test]
+    fn insert_at_top_only_adds_one() {
+        let a = [nk(NodeKind::Text, 1, 1), nk(NodeKind::Text, 2, 2), nk(NodeKind::Text, 3, 3)];
+        let b = [nk(NodeKind::Text, 9, 9), nk(NodeKind::Text, 1, 1), nk(NodeKind::Text, 2, 2), nk(NodeKind::Text, 3, 3)];
+        let mut out = [Diff::Removed; 4];
+        let k = diff_keyed(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        assert_eq!(k, 4);
+        assert_eq!(out[0], Diff::Added, "顶部新项应是 Added");
+        assert_eq!(out[1], Diff::Same, "原来的第一项不该变");
+        assert_eq!(out[2], Diff::Same);
+        assert_eq!(out[3], Diff::Same);
+    }
+
+    /// **同一测试用位置比对会误报** —— 证明 key 真的有用。
+    #[test]
+    fn position_diff_misreports_the_same_case() {
+        let a = [nk(NodeKind::Text, 1, 1), nk(NodeKind::Text, 2, 2), nk(NodeKind::Text, 3, 3)];
+        let b = [nk(NodeKind::Text, 9, 9), nk(NodeKind::Text, 1, 1), nk(NodeKind::Text, 2, 2), nk(NodeKind::Text, 3, 3)];
+        let mut out = [Diff::Same; 4];
+        diff(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        // 按位置：全部错位
+        assert_eq!(out[0], Diff::Changed, "位置比对会把第 0 项报成 Changed");
+        assert_eq!(out[1], Diff::Changed);
+        assert_eq!(out[2], Diff::Changed);
+    }
+
+    /// **全无 key ⇒ 退化为位置比对**（不能因为加了 key 就破坏旧行为）。
+    #[test]
+    fn no_keys_falls_back_to_position() {
+        let a = [n(NodeKind::Text, 1), n(NodeKind::Text, 2)];
+        let b = [n(NodeKind::Text, 1), n(NodeKind::Text, 9)];
+        let mut k_out = [Diff::Removed; 2];
+        let mut p_out = [Diff::Removed; 2];
+        diff_keyed(ViewTree::new(&a), ViewTree::new(&b), &mut k_out);
+        diff(ViewTree::new(&a), ViewTree::new(&b), &mut p_out);
+        assert_eq!(k_out, p_out, "无 key 时两者必须一致");
+    }
+
+    /// **key 相同但内容变了 ⇒ Changed**。
+    #[test]
+    fn same_key_content_change_is_changed() {
+        let a = [nk(NodeKind::Text, 1, 7)];
+        let b = [nk(NodeKind::Text, 99, 7)];
+        let mut out = [Diff::Same; 1];
+        diff_keyed(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        assert_eq!(out[0], Diff::Changed);
+    }
+
+    /// **key 相同但类型变了 ⇒ Replaced**。
+    #[test]
+    fn same_key_kind_change_is_replaced() {
+        let a = [nk(NodeKind::Text, 1, 7)];
+        let b = [nk(NodeKind::Icon, 1, 7)];
+        let mut out = [Diff::Same; 1];
+        diff_keyed(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        assert_eq!(out[0], Diff::Replaced);
+    }
+
+    /// **删掉中间一项 ⇒ removed_count 为 1**（因为 out 里没有它的位置）。
+    #[test]
+    fn removed_count_counts_deleted() {
+        let a = [nk(NodeKind::Text, 1, 1), nk(NodeKind::Text, 2, 2), nk(NodeKind::Text, 3, 3)];
+        let b = [nk(NodeKind::Text, 1, 1), nk(NodeKind::Text, 3, 3)];
+        assert_eq!(removed_count(ViewTree::new(&a), ViewTree::new(&b)), 1, "删了一项应报 1");
+    }
+
+    /// **没删任何东西 ⇒ removed_count 为 0**。
+    #[test]
+    fn nothing_removed_counts_zero() {
+        let a = [nk(NodeKind::Text, 1, 1)];
+        let b = [nk(NodeKind::Text, 1, 1), nk(NodeKind::Text, 2, 2)];
+        assert_eq!(removed_count(ViewTree::new(&a), ViewTree::new(&b)), 0);
     }
 
 }
