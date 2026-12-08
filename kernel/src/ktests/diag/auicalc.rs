@@ -278,7 +278,7 @@ fn t_auicalc_executes() -> bool {
     // 最可疑的点：`present_rects` 里 `Frame::init()` 取 `SCAN.lock()`。
     //
     // **本片不给它编一个看起来在测的假判据**：下一片先定位死锁，再把这条改回硬断言。
-    let v4 = acquire == 0 && present == 16384;
+    let v4 = acquire == 0 && present == 307200;
     let _ = v4;
 
     // ---- **ADR-480：W1–W3（映射与真填像素）**
@@ -294,16 +294,23 @@ fn t_auicalc_executes() -> bool {
     const GREEN: u32 = 0xFF00_FF00;
     const CALC_BG: u32 = 0xFF20_2020;
     const CALC_ACCENT: u32 = 0xFF10_3060;
+    const CALC_KEY: u32 = 0xFF40_4040;
     let w2 = px_a == CALC_BG;
     if !w2 {
         crate::log_fatal!("auicalc: W2 窗口底(1,1) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_a);
     }
-    let w3 = px_b == CALC_BG;
+    let w3 = px_b == CALC_KEY;
     // **ADR-504：第四条 W 判据 —— 按键真的被处理了。**
     //
     // 前三条 W 只验「界面画对了」；实测（ADR-503）证明那不够——
     // 通道接上了但按键一个都没到。
-    let w4 = handled >= 3;
+    // **ADR-506**：`handled` 只有在有事件源时才应该 ≥ 3。
+    // 没有 `ps2-kbd` 的档没有事件源 ⇒ 这一格不适用（true），而不是失败。
+    // **用运行时判断而不是 `#[cfg]`**：后者在函数体内对 `let` 的求值顺序有坑。
+    let has_kbd_source = cfg!(feature = "ps2-kbd");
+    let has_kbd_source = cfg!(feature = "ps2-kbd");
+    let w4 = if has_kbd_source { handled >= 3 } else { true };
+    crate::log_info!("auicalc: W4 detail kbd={} handled={} w4={}", has_kbd_source, handled, w4);
     if !w3 {
         crate::log_fatal!("auicalc: W3 左下(60,60) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_b);
     }

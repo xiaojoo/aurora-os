@@ -211,7 +211,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     // ---- 2) 创建表面（64x64，XRGB8888 = 0）
     // **ADR-479**：format 白名单是 `0x01`(Xrgb8888) / `0x02`(Argb8888)（`surface.rs:59-65`）。
     // 第一版我传了 `0`，实测拿到 `-1`（`E_INVALID`）—— **拒得对**，是我传错了。
-    let surf = unsafe { sys4(SYS_SURFACE_CREATE, 64, 64, 0x01, 0) };
+    let surf = unsafe { sys4(SYS_SURFACE_CREATE, 240, 320, 0x01, 0) };
     SLOTS.surface.store(surf, Ordering::Relaxed);
 
     // ---- 3) **先试一次未 ACQUIRE 的 PRESENT** —— 应得 E_DENIED
@@ -220,7 +220,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     // 实测（`run-22375`）：程序写 `prog=10`（已过 ACQUIRE）就再没往下走，
     // **卡在 PRESENT 里**。而 PRESENT 要用 `copy_from_user` 读栈上的 `r`。
     // 把它放到 `.slots` 同一个数据段，就不依赖栈的布局了。
-    unsafe { RECT.0.get().write_volatile(DirtyRect { w: 64, h: 64, x: 0, y: 0 }) };
+    unsafe { RECT.0.get().write_volatile(DirtyRect { w: 240, h: 320, x: 0, y: 0 }) };
     let r = unsafe { RECT.0.get().read_volatile() };
     let early = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *const DirtyRect as u64, 1, 0) };
     SLOTS.present_early.store(early, Ordering::Relaxed);
@@ -251,12 +251,12 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         let calc = aui_calc::Calc::new();
         let area = aui_core::Rect {
             origin: aui_core::Point { x: aui_core::Px(0), y: aui_core::Px(0) },
-            w: aui_core::Px(64),
-            h: aui_core::Px(64),
+            w: aui_core::Px(240),
+            h: aui_core::Px(320),
         };
         // 把映射区当作 `&mut [u32]` 交给 MemoryTarget。
-        let slice = unsafe { core::slice::from_raw_parts_mut(base, 64 * 64) };
-        let mut target = aui_render::MemoryTarget::new(slice, 64, 64, 64);
+        let slice = unsafe { core::slice::from_raw_parts_mut(base, 240 * 320) };
+        let mut target = aui_render::MemoryTarget::new(slice, 240, 320, 240);
         let stats = aui_calc::render(
             &mut target,
             area,
@@ -270,8 +270,8 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         );
         // **ADR-502：存真实界面的两个像素**，而不是统计值。
         let _ = stats;
-        let a = unsafe { base.add(1 * 64 + 1).read_volatile() };
-        let b = unsafe { base.add(60 * 64 + 60).read_volatile() };
+        let a = unsafe { base.add(1 * 240 + 1).read_volatile() };
+        let b = unsafe { base.add(88 * 240 + 40).read_volatile() };
         SLOTS.px_a.store(a as u64, Ordering::Relaxed);
         SLOTS.px_b.store(b as u64, Ordering::Relaxed);
         let _ = (0xFF20_2020u32, 0xFFFF_0000u32, 0xFF00_FF00u32);
@@ -298,13 +298,15 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         let base2 = va as *mut u32;
         let area2 = aui_core::Rect {
             origin: aui_core::Point { x: aui_core::Px(0), y: aui_core::Px(0) },
-            w: aui_core::Px(64),
-            h: aui_core::Px(64),
+            w: aui_core::Px(240),
+            h: aui_core::Px(320),
         };
         let _ = unsafe { sys0(SYS_INPUT_GRAB) };
         let mut calc2 = aui_calc::Calc::new();
         let mut handled = 0u64;
         let mut ev = [0u8; 16];
+        // **ADR-506**：记下最后一次鼠标点击的坐标。
+        let mut click_xy: Option<(i32, i32)> = None;
         let mut spins = 0u32;
         // **ADR-502**：上限必须小到能在用例窗口内退出。
         // 实测：200_000 次会把程序卡死（`prog=0 done=0x0`）。
@@ -323,6 +325,12 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             }
             spins = 0;
             // kind == 1 是键盘；a[0] 是字符。
+            if ev[0] == 3 {
+                // kind == 3 是鼠标点击；a/b 是 x/y（i32）。
+                let x = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
+                let y = i32::from_le_bytes([ev[8], ev[9], ev[10], ev[11]]);
+                click_xy = Some((x, y));
+            }
             if ev[0] == 1 {
                 let ch = ev[4];
                 let msg = match ch {
@@ -344,10 +352,35 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         }
         let _ = unsafe { sys0(SYS_INPUT_RELEASE) };
         SLOTS.handled.store(handled, Ordering::Relaxed);
+        // **ADR-506：鼠标点击 → 按键格 → 计算器。**
+        //
+        // 布局来自 `aui_calc::render`：内区从 (8,8) 起，
+        // 显示行高 48，按键格 64x64、三列三行。
+        // 所以按键格的左上角 = (8 + 64*col, 8 + 48 + 64*row)。
+        let mut clicks = 0u64;
+        if let Some((cx, cy)) = click_xy {
+            let (ix, iy) = (cx as i64 - 8, cy as i64 - 48 - 8);
+            if ix >= 0 && iy >= 0 {
+                let col = (ix / 64) as u32;
+                let row = (iy / 64) as u32;
+                if col < 3 && row < 3 {
+                    // 键盘布局：第 0 行 = 7/8/9，第 1 行 = 4/5/6，第 2 行 = 1/2/3。
+                    let digit = 9 - (row * 3 + col);
+                    let m = aui_calc::CalcMsg::Digit(digit as u8);
+                    if aui_calc::handle(&mut calc2, m) {
+                        clicks += 1;
+                    }
+                }
+            }
+        }
+        // **ADR-506**：`clicks` 不要覆盖 `px_b`（那是按键格像素的被测物）。
+        SLOTS.release.store(50 + clicks, Ordering::Relaxed);
+
+
         // 处理过事件就用新状态重画一遍（让屏上看得到变化）。
         if handled > 0 {
-            let slice2 = unsafe { core::slice::from_raw_parts_mut(base, 64 * 64) };
-            let mut t2 = aui_render::MemoryTarget::new(slice2, 64, 64, 64);
+            let slice2 = unsafe { core::slice::from_raw_parts_mut(base, 240 * 320) };
+            let mut t2 = aui_render::MemoryTarget::new(slice2, 240, 320, 240);
             let _ = aui_calc::render(&mut t2, area2, &calc2, aui_calc::Colors {
                 bg: 0xFF20_2020,
                 fg: 0xFFE0_E0E0,
