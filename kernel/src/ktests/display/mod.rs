@@ -1434,3 +1434,90 @@ fn t_input_grab_scancode_chain() -> bool {
 
 #[cfg(feature = "ps2-kbd")]
 ktest!(KT_INPUT_GRAB_SCANCODE_CHAIN, t_input_grab_scancode_chain);
+
+// ---------------------------------------------------------------------------
+// **ADR-565：字形表的可渲染性**（AUI §7.6）
+//
+// ## 为什么要有它
+//
+// ADR-560–564 把字形表从 848 扩到 3788，但**没有一条判据验「它们能查到」**。
+//
+// 而且实测：`char_cells` 对所有非 ASCII 一律返 2 ——
+// **它不检查字符是否真的在表里**。所以表外的字会被当成双宽、
+// 然后画成 tofu（缺字框）。
+//
+// ## 三条判据
+//
+// 1. **表是升序的** —— 二分查找的前提；
+// 2. **每个码点都能查到对应的字形**（下标一致）；
+// 3. **全 0 字形不能超过 1%** —— 全 0 等于没画。
+#[cfg(feature = "framebuffer")]
+fn t_glyph_table_renderable() -> bool {
+    use crate::display::fbcon;
+
+    // ① 表升序
+    let cps = fbcon::wide_ui_cp_table();
+    let mut sorted = true;
+    let mut i = 1usize;
+    while i < cps.len() {
+        if cps[i] <= cps[i - 1] {
+            sorted = false;
+            break;
+        }
+        i += 1;
+    }
+    if !sorted {
+        crate::log_fatal!("glyphtab: 字形表不是升序（第 {} 项）", i);
+        return false;
+    }
+
+    // ② 逐项能查到
+    let mut bad_lookup = 0u32;
+    let mut j = 0usize;
+    while j < cps.len() {
+        if fbcon::wide_ui_index(cps[j]) != Some(j) {
+            bad_lookup += 1;
+        }
+        j += 1;
+    }
+    if bad_lookup != 0 {
+        crate::log_fatal!("glyphtab: {} 个码点查不到自己的字形", bad_lookup);
+        return false;
+    }
+
+    // ③ 全 0 字形不超 1%
+    let mut empty = 0u32;
+    let mut k = 0usize;
+    while k < cps.len() {
+        let g = fbcon::wide_ui_glyph(k);
+        let mut any = false;
+        let mut m = 0usize;
+        while m < 16 {
+            if g[m] != 0 {
+                any = true;
+                break;
+            }
+            m += 1;
+        }
+        if !any {
+            empty += 1;
+        }
+        k += 1;
+    }
+    let limit = (cps.len() as u32) / 100 + 1;
+    if empty > limit {
+        crate::log_fatal!("glyphtab: {} 个字形全为空（上限 {}）", empty, limit);
+        return false;
+    }
+
+    crate::log_info!(
+        "glyphtab: 判据 升序=true 查得到=true 项数={} 空字形={} 上限={} ⇒ true",
+        cps.len(),
+        empty,
+        limit
+    );
+    true
+}
+
+#[cfg(feature = "framebuffer")]
+ktest!(KT_GLYPH_TABLE_RENDERABLE, t_glyph_table_renderable);

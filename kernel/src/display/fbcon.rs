@@ -6271,6 +6271,27 @@ const FONT_WIDE: [[u32; 32]; 571] = [
     [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00018000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,],
 ];
 
+/// **ADR-565：把宽字形表暴露给用例**（只读）。
+///
+/// **为什么要有它**：ADR-560–564 把表从 848 扩到 3788，
+/// 但没有一条判据验「它们能查到」。
+#[cfg(feature = "framebuffer")]
+pub fn wide_ui_cp_table() -> &'static [u32] {
+    &WIDE_UI_CP
+}
+
+/// **ADR-565**：一个码点在宽字形表里的下标。
+#[cfg(feature = "framebuffer")]
+pub fn wide_ui_index(cp: u32) -> Option<usize> {
+    WIDE_UI_CP.binary_search(&cp).ok()
+}
+
+/// **ADR-565**：第 `i` 项的宽字形（16 行）。
+#[cfg(feature = "framebuffer")]
+pub fn wide_ui_glyph(i: usize) -> [u64; 16] {
+    FONT_UI_WIDE[i]
+}
+
 /// 这个字符在 `WIDE_CP` 里的下标。
 fn wide_idx(ch: char) -> Option<usize> {
     WIDE_CP.binary_search(&(ch as u32)).ok()
