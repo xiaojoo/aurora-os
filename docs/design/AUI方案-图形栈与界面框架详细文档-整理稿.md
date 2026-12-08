@@ -754,7 +754,7 @@ trait PixelTarget {
 | G6 | 线 B:aui-core + aui-render + aui-host,宿主 cargo test 全绿 | 绘制命令断言 + 宿主 PNG 与截图像素对账 | 改一个令牌值 ⇒ 命令变 ⇒ 红;改权重 ⇒ 宽度断言红 | G0 |
 | G7 | 线 B:P/W/C/S 层 **47 个控件**迁完 | `ALL_WIDGETS` 47 个名字；`check-ui-widgets` 门禁绿 | 删一个规格 ⇒ 门禁红 | G6 |
 | G8 | 线 B:壳 + 第一个应用(计算器)跑在 Aurora 上 | QMP 截图与宿主同一场景对账 | 少注册一个协议消息 ⇒ 应用起不来 | G5、G7 |
-| G9 | Dock 预览 / Alt-Tab / 最小化 | 最小化后预览仍显示最后一帧;被遮挡窗口预览正确 | 关闭窗口后预览句柄失效 ⇒ 返回错误而不是野指针 | G8 |
+| G9 | Dock 预览 / Alt-Tab / 最小化 | **三项都实现且有测试**：`preview`+`dock_preview_rect`；`AltTab`+`finish_alttab`（ADR-552）；`set_visible(id,false)`+`minimize_keeps_preview` | ✅ `close_invalidates_preview` 已实测返错不是野指针 | G8 |
 | G10 | 其余应用逐个迁移;files/settings 最后 | 每个应用:宿主与 Aurora 同一场景对账 | 同上 | G8 |
 | G11 | 性能回归门 | 单帧合成耗时 < 16 ms;present 搬运字节 < 整帧 1/10;空闲时每秒写入字节数 ≈ 0 | 故意改回整帧搬 ⇒ 前两条同时红;故意每 tick 全量扫 ⇒ 第三条红 | G4、G8 |
 

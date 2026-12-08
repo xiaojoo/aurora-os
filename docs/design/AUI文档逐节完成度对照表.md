@@ -241,7 +241,7 @@
 | G6 线 B 三个 crate | ✅ | **aui-core 105 + aui-render 60 + aui-host 26 = 191 个测试全绿** |
 | G7 47 个控件 | ✅ | **`ALL_WIDGETS` 47 个名字**；`check-ui-widgets` 绿 |
 | G8 算法器跑在 Aurora 上 | ⚠ **部分** | `t_auicalc_container -> ok`；但**三棵树未跑**（ADR-631）|
-| G9 Dock 预览 / Alt-Tab | ⚠ **部分** | `dock_preview_rect` 已实现；**Alt-Tab 未接** |
+| G9 Dock 预览 / Alt-Tab / 最小化 | ✅ **三项全实现** | `AltTab`+`finish_alttab`（ADR-552，4 个接线测试）；`set_visible`+`minimize_keeps_preview`；`close_invalidates_preview` 负样本 |
 | G10 其余应用迁移 | ❌ **未开展** | 需 host-ui（⛔ 本机不可完成）|
 | G11 性能回归门 | ⚠ **三条有读数** | #1 0.0064 ms（ADR-633）、#2 1%（ADR-596）、#3 0 B/s（ADR-634）|
 
