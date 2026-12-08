@@ -3054,3 +3054,58 @@ fn t_xhci_enable_slot() -> bool {
 
 #[cfg(all(feature = "handles", feature = "xhci-slot"))]
 ktest!(KT_XHCI_ENABLE_SLOT, t_xhci_enable_slot);
+
+// ---------------------------------------------------------------------------
+// **ADR-512**：IntelliMouse 扩展包的 4 字节解码 —— **滚轮符号判据**。
+//
+// ## 为什么证据必须在这里
+//
+// `mouse::decode4` 是纯函数，而 `mouse.rs` 里的 `mod tests` **没有任何门禁执行**：
+// `aurora-kernel` 是 `[[bin]]`，`cargo test -p aurora-kernel` 报 duplicate。
+// **写在 `mod tests` 里的东西是给人读的文档，不是机器证据。**
+// 所以证据放在 ktest 里 —— 那才会进 `aurora.py test` 的判定表。
+//
+// ## 它咬什么
+//
+// 第四字节是**有符号 8 位**。把它当无符号读会让 `0x0F` 变成 15 而不是 -1：
+// 「向上滚一格」变成「向上滚十五格」。判据逐格核符号。
+//
+// ## 放在文件末尾而不是中间
+//
+// ADR-511 两次把本文件的结构弄坏，都是因为**插到中间**（`#[cfg]` 属性与它修饰的函数被拆开）。
+// 追加到末尾没有这个风险：不碰任何既有语法单元。
+fn t_mouse_wheel_decode() -> bool {
+    use crate::input::mouse::{decode, decode4};
+
+    // ① 正向：滚轮 = +1
+    let p = decode4(0x08, 0, 0, 0x01);
+    // ② **负向（试金石）**：0x0F 应读作 -1，不是 15
+    let n = decode4(0x08, 0, 0, 0x0F);
+    // ③ 零：不误报
+    let z = decode4(0x08, 0, 0, 0x00);
+    // ④ 同步位不对仍拒绝 —— 4 字节版不能把这个约束弄丢
+    let bad = decode4(0x00, 0, 0, 0x01).is_none();
+    // ⑤ 3 字节版回归保护：它不能被 4 字节版弄坏
+    let d3 = decode(0x08, 5, 3);
+
+    let ok = matches!(p, Some((0, 0, 0, 1)))
+        && matches!(n, Some((0, 0, 0, -1)))
+        && matches!(z, Some((0, 0, 0, 0)))
+        && bad
+        && matches!(d3, Some((5, -3, 0)));
+
+    if !ok {
+        crate::log_fatal!(
+            "mouse: 判据不成立 滚轮解码 p={:?} n={:?} z={:?} bad={} d3={:?}",
+            p, n, z, bad, d3
+        );
+    } else {
+        crate::log_info!(
+            "mouse: 判据 滚轮解码 p={:?} n={:?} z={:?} bad={} d3={:?}",
+            p, n, z, bad, d3
+        );
+    }
+    ok
+}
+
+ktest!(KT_MOUSE_WHEEL_DECODE, t_mouse_wheel_decode);
