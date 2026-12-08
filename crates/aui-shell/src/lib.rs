@@ -147,6 +147,104 @@ pub fn dock(at: Rect, active_bits: u8, active_rgba: u32, rest_rgba: u32) -> Rend
     r
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-554：Dock 悬停预览定位**（AUI §3.8 / §10.1 G9）
+//
+// 文档 344 行：「壳客户端请求 `get_window_preview(window_id, max_w, max_h)`，
+// 合成器返回一块缩放后的只读表面」。
+//
+// 合成器侧的 `preview_scaled`（ADR-545）已有。**壳侧还差两件事**：
+//
+// 1. **鼠标在哪个 Dock 项上**（命中）；
+// 2. **预览框该放在哪**（定位）。
+//
+// ## 为什么定位要单独一个函数
+//
+// 预览框必须**水平居中于对应项、垂直贴在 Dock 上方**，
+// 而且**不能越出屏幕左右边界**（最左与最右两个项会出界）。
+//
+// 那三条都是纯几何，**不需要磁盘、不需要合成器** —— 好测。
+
+/// **ADR-554**：鼠标在 Dock 的第几个项上（不在 Dock 上返 `None`）。
+pub fn dock_hit(at: Rect, p: aui_core::Point) -> Option<usize> {
+    // **先判是不是在 Dock 矩形内** —— 否则下面的除法会把 Dock 外的点算成某个项。
+    if p.x.0 < at.origin.x.0 || p.y.0 < at.origin.y.0 {
+        return None;
+    }
+    if p.x.0 >= at.origin.x.add(at.w).0 || p.y.0 >= at.origin.y.add(at.h).0 {
+        return None;
+    }
+    let n = DOCK_ITEMS as u16;
+    if n == 0 || at.w.0 == 0 {
+        return None;
+    }
+    // **与 `dock` 同一个切法**：`slot = at.w / n`，最后一项拿剩下的。
+    let slot = at.w.0 / n;
+    if slot == 0 {
+        return None;
+    }
+    let rel = p.x.0 - at.origin.x.0;
+    let idx = (rel / slot) as usize;
+    // **最后一项向右延伸** —— 与 `dock` 的 `if i == n - 1` 分支一致。
+    if idx >= DOCK_ITEMS {
+        return Some(DOCK_ITEMS - 1);
+    }
+    Some(idx)
+}
+
+/// **ADR-554**：Dock 项的矩形（与 `dock` 画的那个一致）。
+pub fn dock_item_rect(at: Rect, idx: usize) -> Option<Rect> {
+    if idx >= DOCK_ITEMS {
+        return None;
+    }
+    let n = DOCK_ITEMS as u16;
+    let slot = Px(at.w.0 / n);
+    let i = idx as u16;
+    let x = at.origin.x.add(Px(slot.0 * i));
+    let w = if i == n - 1 { at.w.sub(Px(slot.0 * (n - 1))) } else { slot };
+    Some(Rect { origin: aui_core::Point { x, y: at.origin.y }, w, h: at.h })
+}
+
+/// **ADR-554**：预览框的位置（水平居中于项、垂直贴在 Dock 上方）。
+///
+/// ## 三个约束
+///
+/// | 约束 | 为什么 |
+/// |---|---|
+/// | 水平居中于项 | 否则预览看起来不属于那个项 |
+/// | 垂直贴在 Dock 上方 | 否则遮住 Dock 本身 |
+/// | **不越出 `screen_w` 左右边界** | 否则最左/最右两个项的预览会被裁掉 |
+///
+/// **越界时是平移而不是截断** —— 截断会让预览图变形。
+pub fn dock_preview_rect(
+    at: Rect,
+    idx: usize,
+    pw: Px,
+    ph: Px,
+    screen_w: u16,
+) -> Option<Rect> {
+    let item = dock_item_rect(at, idx)?;
+    // 项的中心
+    let cx = item.origin.x.0 as u32 + item.w.0 as u32 / 2;
+    // 先按居中算
+    let mut x = cx as i32 - pw.0 as i32 / 2;
+    // **平移回屏幕内**（平移，不截断）
+    if x < 0 {
+        x = 0;
+    }
+    let max_x = screen_w as i32 - pw.0 as i32;
+    if max_x >= 0 && x > max_x {
+        x = max_x;
+    }
+    // 垂直：贴在 Dock 上方
+    let y = item.origin.y.0 as i32 - ph.0 as i32;
+    Some(Rect {
+        origin: aui_core::Point { x: Px(x as u16), y: Px(y.max(0) as u16) },
+        w: pw,
+        h: ph,
+    })
+}
+
 /// `task_bar`：顶部任务栏。
 ///
 /// **S2：`active` 与 `focused` 是两个独立量**。
@@ -391,6 +489,12 @@ pub fn widgets(at: Rect, permille: u16, bg: u32, fill_rgba: u32) -> Rendered {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aui_core::Point;
+
+    /// **ADR-554**：带 origin 的矩形（现有 `rect` 只接 w/h）。
+    fn dock_rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
+        Rect { origin: Point { x: Px(x), y: Px(y) }, w: Px(w), h: Px(h) }
+    }
 
     fn rect(w: u16, h: u16) -> Rect {
         Rect { origin: aui_core::Point { x: Px::ZERO, y: Px::ZERO }, w: Px(w), h: Px(h) }
@@ -632,4 +736,82 @@ mod tests {
         let r = control_center(rect(300, 200), 6, 0, 0x11);
         assert_eq!(r.rects().len(), 1, "列为 0 时不除零");
     }
+
+    // ---- **ADR-554：Dock 悬停预览定位** ----
+
+    /// **五个项各命中自己的中心**。
+    #[test]
+    fn dock_hit_five_items() {
+        let d = dock_rect(0, 700, 500, 100);   // 5 项，每项 100 宽
+        let mut i = 0u16;
+        while i < 5 {
+            let cx = 100 * i + 50;
+            assert_eq!(dock_hit(d, Point { x: Px(cx), y: Px(750) }), Some(i as usize), "项 {}的中心应命中", i);
+            i += 1;
+        }
+    }
+
+    /// **Dock 外不命中**。
+    #[test]
+    fn dock_hit_outside_is_none() {
+        let d = dock_rect(0, 700, 500, 100);
+        // 上方
+        assert_eq!(dock_hit(d, Point { x: Px(50), y: Px(699) }), None);
+        // 下方
+        assert_eq!(dock_hit(d, Point { x: Px(50), y: Px(800) }), None);
+        // 右方
+        assert_eq!(dock_hit(d, Point { x: Px(500), y: Px(750) }), None);
+    }
+
+    /// **最后一项向右延伸**（与 `dock` 的 `if i == n-1` 分支一致）。
+    #[test]
+    fn dock_last_item_extends() {
+        // 503 宽 / 5 = 100 每项，最后一项拿 103
+        let d = dock_rect(0, 700, 503, 100);
+        assert_eq!(dock_hit(d, Point { x: Px(501), y: Px(750) }), Some(4), "最后一项应延伸到 503");
+        let last = dock_item_rect(d, 4).unwrap();
+        assert_eq!(last.w.0, 103, "最后一项宽度应是剩下的");
+    }
+
+    /// **预览框水平居中于项、垂直贴在 Dock 上方**。
+    #[test]
+    fn dock_preview_centered_above() {
+        let d = dock_rect(0, 700, 500, 100);
+        // 第 2 项中心在 x=250，预览 160 宽 ⇒ x = 250 - 80 = 170
+        let p = dock_preview_rect(d, 2, Px(160), Px(120), 1280).unwrap();
+        assert_eq!(p.origin.x.0, 170);
+        assert_eq!(p.w.0, 160);
+        assert_eq!(p.h.0, 120);
+        // 垂直：700 - 120 = 580
+        assert_eq!(p.origin.y.0, 580, "预览应贴在 Dock 上方");
+    }
+
+    /// **最左项的预览不能越出左边界**（平移，不截断）。
+    #[test]
+    fn dock_preview_clamps_left_edge() {
+        let d = dock_rect(0, 700, 500, 100);
+        // 第 0 项中心 x=50，预览 160 宽 ⇒ 居中会到 -30，应平移到 0
+        let p = dock_preview_rect(d, 0, Px(160), Px(120), 1280).unwrap();
+        assert_eq!(p.origin.x.0, 0, "不能越出左边界");
+        assert_eq!(p.w.0, 160, "宽度不能变（平移而非截断）");
+    }
+
+    /// **最右项的预览不能越出右边界**。
+    #[test]
+    fn dock_preview_clamps_right_edge() {
+        let d = dock_rect(0, 700, 500, 100);
+        // 第 4 项中心 x=450，预览 160 宽 ⇒ 居中 370，+160=530 > 500 ⇒ 应平移到 340
+        let p = dock_preview_rect(d, 4, Px(160), Px(120), 500).unwrap();
+        assert_eq!(p.origin.x.0, 340, "不能越出右边界");
+        assert_eq!(p.origin.x.0 + p.w.0, 500, "右边沿应恰好贴边");
+    }
+
+    /// **越界项返 None**。
+    #[test]
+    fn dock_item_rect_bounds() {
+        let d = dock_rect(0, 700, 500, 100);
+        assert_eq!(dock_item_rect(d, 5), None);
+        assert_eq!(dock_preview_rect(d, 5, Px(160), Px(120), 1280), None);
+    }
+
 }
