@@ -775,6 +775,80 @@ pub fn removed_count(old: ViewTree, new: ViewTree) -> usize {
     gone
 }
 
+/// 网格容器：`Grid`（AUI 文档 §7.4 第四个容器）。
+///
+/// ## 文档要求
+///
+/// > `Grid`：伸拉分配规则**写死、可测**。
+///
+/// **「写死」是本函数的全部意义** —— 不做自动行高、不做内容感知、
+/// 不做跳行合并（`span`）。**每个格子的尺寸只由容器尺寸与行列数决定。**
+///
+/// ## 分配规则（三条，都写死）
+///
+/// 1. **列宽等分**：`col_w = (avail.w - pad.horizontal()) / cols`；
+/// 2. **行高等分**：`row_h = (avail.h - pad.vertical()) / rows`；
+/// 3. **余数给最后一列 / 最后一行** —— 与 `main_shares` 同一个惯例，
+///    **不丢像素**。
+///
+/// ## 孩子不够时怎么办
+///
+/// **只布置实际存在的孩子。** 不为空格子生成矩形 ——
+/// 那会让调用方以为「这里有东西」。
+///
+/// ## 为什么不接 `Cross`
+///
+/// **网格里每个格子已经是它的全部空间，没有「交叉轴」可对齐。**
+/// 孩子要在格子内居中，那是**孩子自己**的属性，不是容器的。
+pub fn layout_grid(
+    avail: Rect,
+    pad: Padding,
+    children: &[Child],
+    cols: u16,
+    rows: u16,
+) -> Result<Placement, LayoutError> {
+    if children.len() > MAX_CHILDREN {
+        return Err(LayoutError::TooManyChildren);
+    }
+    // **行列数必须 ≥ 1** —— 否则除零
+    if cols == 0 || rows == 0 {
+        return Err(LayoutError::ZeroTracks);
+    }
+    let inner_w = avail.w.sub(pad.horizontal()).0;
+    let inner_h = avail.h.sub(pad.vertical()).0;
+    let cw = inner_w / cols;
+    let ch = inner_h / rows;
+    // **余数给最后一列 / 最后一行**
+    let cw_last = cw + inner_w % cols;
+    let ch_last = ch + inner_h % rows;
+    let mut p = Placement::empty();
+    let mut i = 0usize;
+    while i < children.len() {
+        let idx = i as u16;
+        let col = idx % cols;
+        let row = idx / cols;
+        // **超出行数的孩子不布置** —— 它们没有位置
+        if row >= rows {
+            break;
+        }
+        let w = if col + 1 == cols { cw_last } else { cw };
+        let h = if row + 1 == rows { ch_last } else { ch };
+        if let Some(slot) = p.rects.get_mut(i) {
+            *slot = Rect {
+                origin: Point {
+                    x: avail.origin.x.add(pad.left).add(Px(col * cw)),
+                    y: avail.origin.y.add(pad.top).add(Px(row * ch)),
+                },
+                w: Px(w),
+                h: Px(h),
+            };
+            p.len = i + 1;
+        }
+        i += 1;
+    }
+    Ok(p)
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -846,6 +920,11 @@ pub enum LayoutError {
     ZeroWeight,
     /// 子元素数量超过上限。
     TooManyChildren,
+    /// **ADR-589：网格的行数或列数为 0**。
+    ///
+    /// **为什么单独一个变体**：它与 `ZeroWeight` 不是一回事 ——
+    /// 前者是「容器形状不成立」，后者是「孩子声明不完整」。
+    ZeroTracks,
 }
 
 /// 单个子元素在 Row/Column 里的声明。
@@ -1863,6 +1942,107 @@ mod tests {
         let a = [nk(NodeKind::Text, 1, 1)];
         let b = [nk(NodeKind::Text, 1, 1), nk(NodeKind::Text, 2, 2)];
         assert_eq!(removed_count(ViewTree::new(&a), ViewTree::new(&b)), 0);
+    }
+
+
+    // ---- **ADR-589：网格容器** ----
+
+    fn gch() -> Child {
+        Child::default()
+    }
+
+    /// **2x2 网格：四个格子等分**。
+    #[test]
+    fn grid_2x2_splits_evenly() {
+        let avail = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(100) };
+        let kids = [gch(), gch(), gch(), gch()];
+        let p = layout_grid(avail, Padding::all(Px(0)), &kids, 2, 2).unwrap();
+        assert_eq!(p.len, 4);
+        // 第一格 (0,0) 50x50
+        assert_eq!(p.rects[0].origin.x.0, 0);
+        assert_eq!(p.rects[0].origin.y.0, 0);
+        assert_eq!(p.rects[0].w.0, 50);
+        assert_eq!(p.rects[0].h.0, 50);
+        // 第二格 (50,0)
+        assert_eq!(p.rects[1].origin.x.0, 50);
+        assert_eq!(p.rects[1].origin.y.0, 0);
+        // 第三格 (0,50)
+        assert_eq!(p.rects[2].origin.x.0, 0);
+        assert_eq!(p.rects[2].origin.y.0, 50);
+    }
+
+    /// **余数给最后一列 / 最后一行**（不丢像素）。
+    #[test]
+    fn grid_remainder_goes_to_last_track() {
+        let avail = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(101), h: Px(103) };
+        let kids = [gch(), gch(), gch(), gch()];
+        let p = layout_grid(avail, Padding::all(Px(0)), &kids, 2, 2).unwrap();
+        // 101/2 = 50，余 1 → 最后一列 51
+        assert_eq!(p.rects[0].w.0, 50);
+        assert_eq!(p.rects[1].w.0, 51, "最后一列应吃掉余数");
+        // 103/2 = 51，余 1 → 最后一行 52
+        assert_eq!(p.rects[0].h.0, 51);
+        assert_eq!(p.rects[2].h.0, 52, "最后一行应吃掉余数");
+    }
+
+    /// **内边距被减去，且只减一次**（§7.4 最后一条约束）。
+    #[test]
+    fn grid_padding_applied_once() {
+        let avail = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(100) };
+        let kids = [gch(), gch()];
+        let p = layout_grid(avail, Padding::all(Px(10)), &kids, 2, 1).unwrap();
+        // 内容区 80x80，两列各 40
+        assert_eq!(p.rects[0].origin.x.0, 10, "应偏移内边距");
+        assert_eq!(p.rects[0].origin.y.0, 10);
+        assert_eq!(p.rects[0].w.0, 40);
+        assert_eq!(p.rects[0].h.0, 80);
+    }
+
+    /// **孩子少于格子 ⇒ 只布置实际存在的**。
+    #[test]
+    fn grid_fewer_children_than_cells() {
+        let avail = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(100) };
+        let kids = [gch(), gch()];
+        let p = layout_grid(avail, Padding::all(Px(0)), &kids, 2, 2).unwrap();
+        assert_eq!(p.len, 2, "只有两个孩子就只布两个");
+    }
+
+    /// **孩子多于格子 ⇒ 超出的不布置**。
+    #[test]
+    fn grid_extra_children_are_dropped() {
+        let avail = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(100) };
+        let kids = [gch(), gch(), gch(), gch(), gch(), gch()];
+        let p = layout_grid(avail, Padding::all(Px(0)), &kids, 2, 2).unwrap();
+        assert_eq!(p.len, 4, "2x2 只放 4 个");
+    }
+
+    /// **行或列数为 0 ⇒ 报错，不是除零**。
+    #[test]
+    fn grid_zero_tracks_is_error() {
+        let avail = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(100), h: Px(100) };
+        let kids = [gch()];
+        assert_eq!(
+            layout_grid(avail, Padding::all(Px(0)), &kids, 0, 2),
+            Err(LayoutError::ZeroTracks)
+        );
+        assert_eq!(
+            layout_grid(avail, Padding::all(Px(0)), &kids, 2, 0),
+            Err(LayoutError::ZeroTracks)
+        );
+    }
+
+    /// **3 列布局：列序是 0,1,2 然后换行**。
+    #[test]
+    fn grid_three_columns_wraps() {
+        let avail = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(90), h: Px(60) };
+        let kids = [gch(), gch(), gch(), gch()];
+        let p = layout_grid(avail, Padding::all(Px(0)), &kids, 3, 2).unwrap();
+        // 3 列各 30 宽；第 4 个孩子在第 2 行第 1 列
+        assert_eq!(p.rects[0].origin.x.0, 0);
+        assert_eq!(p.rects[1].origin.x.0, 30);
+        assert_eq!(p.rects[2].origin.x.0, 60);
+        assert_eq!(p.rects[3].origin.x.0, 0, "第 4 个换行回第 0 列");
+        assert_eq!(p.rects[3].origin.y.0, 30, "第 4 个在第 2 行");
     }
 
 }
