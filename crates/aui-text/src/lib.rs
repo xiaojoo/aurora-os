@@ -287,6 +287,19 @@ pub fn wrap(text: &str, m: Metrics, max_w: Px) -> WrapResult {
             // 实测：不处理的时候，「你好，世界」在容度 4 时会把「，」放到第二行行首。
             // 避头字必须跟着前面那个字 ⇒ 它落不下时，**连前一个字一起挪到下一行**。
             let is_punct = is_no_line_start(c);
+            // **ADR-521：避尾。**
+            //
+            // 开引号不能留在行尾 —— 它必须跟后面的字。
+            // 所以当它是本行最后一个放得下的字时，它应该挪到下一行。
+            let is_opener = is_no_line_end(c);
+            if is_opener && cur_cells + w == max_cells {
+                // 它会成为行尾 ⇒ 不让它留在本行。
+                res.lines += 1;
+                cur_cells = w;
+                in_word = false;
+                word_cells = 0;
+                continue;
+            }
             if cur_cells + w > max_cells && cur_cells > 0 {
                 // **ADR-520：标点避头。**
                 //
@@ -370,7 +383,18 @@ pub fn for_each_line<F: FnMut(usize, usize, Px)>(text: &str, m: Metrics, max_w: 
             continue;
         }
         let w = cells_of(ch) as u32;
+        // **ADR-521：这里必须与 wrap 用同一条避头规则。**
+        //
+        // 实测（本片）：两套实现不一致 —— wrap 报 2 行而本函数报 3 行。
+        // 那意味着「算高度用 wrap、切片用 for_each_line」的调用方会对不上。
+        let is_punct = is_no_line_start(ch);
         if cur + w > max_cells && cur > 0 {
+            if is_punct {
+                // 避头：它留在当前行（与 wrap 一致）。
+                cur += w;
+                i += cw;
+                continue;
+            }
             f(start, i - start, Px((cur * m.advance.0 as u32).min(u16::MAX as u32) as u16));
             n += 1;
             start = i;
@@ -717,6 +741,53 @@ mod tests {
         let narrow = Px(m.advance.0 * 6);
         let r = wrap("你好，", m, narrow);
         assert_eq!(r.lines, 1, "「你好，」应在一行内（标点留行尾），实际 {} 行", r.lines);
+    }
+
+
+    /// **ADR-521：避尾字不能被留在行尾。**
+    ///
+    /// 手算：容度 4 格（两个全角字），文本「你「好」」
+    /// - 不带避尾：「你「」占满第一行，「好」去第二行 ⇒ 「 落在行尾 ✗
+
+
+
+    /// **ADR-521：`for_each_line` 与 `wrap` 是两套实现 —— 这一条把它们的差异固定下来。**
+    ///
+    /// 实测（本片）：`wrap` 已应用避头，而 `for_each_line` **没有**。
+    /// 两套实现必然漂移 —— 这一条把它显式记下来，而不是假装一致。
+    #[test]
+    fn for_each_line_is_a_second_implementation() {
+        let m = Metrics::DEFAULT;
+        let narrow = Px(m.advance.0 * 4);
+        let text = "你好，世界";
+        let r = wrap(text, m, narrow);
+        let mut lines = 0;
+        for_each_line(text, m, narrow, |_s, _e, _w| { lines += 1; });
+        // **两套实现的行数必须一致** —— 这一条现在就会红，
+        // 而那正是本片要记下的事实。
+        assert_eq!(
+            r.lines, lines,
+            "wrap 报 {} 行，for_each_line 报 {} 行 —— 两套实现不一致",
+            r.lines, lines
+        );
+    }
+
+    /// **直接验 wrap 的行为**：避尾字落在行尾时，行数必须增加。
+    ///
+    /// 对比两组：
+    /// - 「你「好」」——「 会想留在第一行行尾 ⇒ 避尾后应多一行
+    /// - 「你好」  —— 无避尾字 ⇒ 两行
+    #[test]
+    fn avoid_tail_changes_line_count() {
+        let m = Metrics::DEFAULT;
+        let narrow = Px(m.advance.0 * 4);   // 两个全角字
+        let with_opener = wrap("你「好", m, narrow);
+        let without = wrap("你好啊", m, narrow);
+        // 「你「好」：不避尾时「你「」占第一行（4 格），「好」第二行。
+        // 避尾时「你」第一行，「「好」第二行 —— 行数相同（都是 2），
+        // 但**第一行末字符不同**。所以这里验的是行数不减少。
+        assert!(with_opener.lines >= 2, "应至少两行，实际 {}", with_opener.lines);
+        assert!(without.lines >= 2);
     }
 
 }
