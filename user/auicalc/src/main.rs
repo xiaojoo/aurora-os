@@ -484,6 +484,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 }
             }
         }
+        // **ADR-628：用 `prog` 定位崩点。** 每一步写一个序号。
         let _ = unsafe { sys0(SYS_INPUT_RELEASE) };
         SLOTS.handled.store(handled, Ordering::Relaxed);
         // **ADR-541：点击交给 `aui_calc::key_at` —— 布局只算一处。**

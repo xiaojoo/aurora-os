@@ -57,6 +57,12 @@ fn t_auicalc_container() -> bool {
     }
 
     crate::log_info!("auicalc: U4={} ⇒ {}", ok, ok);
+    // **ADR-628：显式释放，不把页留给下一个用例。**
+    //
+    // 实测：`t_auicalc_container` 装完不 spawn、也不显式释放；
+    // 而 `t_auicalc_executes` 紧接着在**同一个 VA** 上又装一次。
+    // 两次的物理页不同 —— 而哪一个生效取决于页表时序。
+    drop(loaded);
     ok
 }
 
@@ -267,6 +273,8 @@ fn t_auicalc_executes() -> bool {
         "auicalc: info_ret={} screen={}x{} surface={} early={} acq={} present={} va={:#x} pxA={:#x} pxB={:#x} prog={} done={:#x}",
         info_ret, screen_w, screen_h, surface, present_early, acquire, present, mapped_va, px_a, px_b, progress, done
     );
+    // **ADR-628：`acquire` 槽被当作 `prog` 标记用。**
+    crate::log_info!("auicalc: prog={} (循环后=40 RELEASE前=43 DESTROY前=45 done前=47)", acquire);
     crate::log_info!("auicalc: handled={} clicks={}", handled, clicks
     );
 
