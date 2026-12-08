@@ -58,19 +58,20 @@ SECTIONS {
     *(.rdata)
   } :rodata
 
-  /* **ADR-617：`.slots` 从 0x100080000 挪到 0x100100000。**
+  /* **ADR-617/618：`.slots` 从 0x100080000 挪到 0x1000C0000。**
    *
-   * 实测：`.rodata` 从 0x100040000 起，而 `.slots` 在 0x100080000 ——
-   * 两者相距 256 KiB。加完三棵树（ADR-606/607/608）后 `.rodata` 超过了它，
-   * 于是 `section .rodata virtual address range overlaps with .slots`。
+   * 实测：`rodata` 实际 **0x7b750（505 KiB）**，从 0x100040000 起
+   * ⇒ 终点 0x1000bb750。
    *
-   * 这正是 ADR-501 那条注释预言的：「下次再涨过它会再报一次」。
-   * 现在给它 768 KiB（0x100040000 → 0x100100000）。
+   * 而 `mm::USER_MMAP_BASE = 0x100100000` —— **动态分配区起点**，
+   * 固定段落在那里会被 `ImageInDynamicRegion` 拒绝。
+   * **上一版放在 0x100100000 —— 正好撞在边界上，两个用例 FAIL。**
+   *
+   * 现在 0x1000C0000：距 rodata 终点约 275 KiB，距动态区 256 KiB。
    *
    * 为什么可以安全挪：内核测试靠 **program header** 定位 `.slots`，
-   * 不写死地址（`kernel/src/ktests/diag/auicalc.rs:39`）。
-   * 而 `pic` 重定位让两段相距不再受 ±2 GiB 限制。 */
-  . = 0x100100000;
+   * 不写死地址（`kernel/src/ktests/diag/auicalc.rs:39`）。 */
+  . = 0x1000C0000;
   .slots ALIGN(4K) : {
     KEEP(*(.slots .slots.*))
   } :data
