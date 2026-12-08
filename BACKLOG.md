@@ -38404,3 +38404,90 @@ check: 42/42
 3. **计算器界面未画**。
 4. **`t_mm_huge_2m` 既有失败**。
 5. 真机 0/51。
+
+## 755. **内核确实写进了 `0x80000000`** —— 用真实运行取证（ADR-496，2026-12-08）
+
+### 755a 前人没做过的一步
+
+之前所有关于 `0x80000000` 的读数都是**OVMF 空闲时**的（全 0）。
+那不能证明任何事 —— **空闲时本来就没人写**。
+
+本片改成**在内核跑着的时候读**：启动 aurora.py run（带 QMP）→ 等串口出现「图案就绪」
+（实测 4 秒）→ 用 HMP `xp` 读 `0x80000000`。
+
+```
+pattern ready at 4 s
+  vram+0x0:    80000000: 0x0000ff00 0x0000ff00 0x0000ff00 0x0000ff00
+  vram+0x1000: 80001000: 0x00000000 0x00000000 0x00000000 0x00000000
+  vram+0x2800: 80002800: 0x0000ff00 0x0000ff00 0x0000ff00 0x0000ff00
+  vram+0x5000: 80005000: 0x0000ff00 0x0000ff00 0x0000ff00 0x0000ff00
+```
+
+**`0x0000ff00` = 纯绿。内核确实把像素写进了 `0x80000000`。**
+
+| 之前的读数 | 能证明什么 |
+|---|---|
+| OVMF 空闲时 `xp 0x80000000` 全 0 | **什么都不能证明** |
+| **内核跑着时 `xp 0x80000000` = `0x0000ff00`** | **内核写入确实到达该地址** |
+
+**ADR-493 的结论因此得到确认：写入对，地址对，是 `screendump` 不看那块。**
+
+### 755b **ramfb 还是走不通**
+
+用受支持的逃生口 `AURORA_QEMU_EXTRA` 加 ramfb：
+```
++ QEMU 附加参数: -device ramfb
+判定=NOBOOT qemu_rc=-1 用时=200.0s
+```
+加 `-boot order=c` 也一样。
+
+### 755c **真正的形状：不是 Limine 卡住，是找不到启动盘**【实测】
+
+用 QMP 在卡住时看串口尾部：
+```
+[control] serial=1825B  tail: Shell>
+[+ramfb]  serial=795B   tail: BdsDxe: No bootable option or device was found.
+```
+
+**`BdsDxe: No bootable option or device was found` —— OVMF 根本没找到启动设备。**
+
+**所以不是「ramfb 让 Limine 卡住」，而是「ramfb 让 OVMF 找不到启动盘」。**
+两者的差别很大：前者要查 Limine，后者要查 QEMU 的设备枚举。
+
+### 755d 下一片可以试的方向
+
+1. **用 `-device ramfb` 时显式给出磁盘接线**（`-drive if=none,id=d0,...` + `-device ide-hd,drive=d0`）。
+2. **把 `-device ramfb` 放到 `-drive` 之前**，看顺序是否影响设备枚举。
+3. **用 `-device VGA` 的线性 framebuffer**（不靠 ramfb）。
+4. **用 VNC 截图**（`-vnc :N` + 客户端，不依赖 `screendump`）。
+
+### 755e 读数
+
+```
+check: 42/42
+判定=FAIL qemu_rc=35  （handles,framebuffer）—— 唯一 FAIL 是既有的 t_mm_huge_2m
+判定=PASS qemu_rc=33  （handles）
+auicalc: V1=true V2=true V3=true V4=true W1=true W2=true W3=true ⇒ true
+```
+
+### 755f **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **内核写入确实到达 `0x80000000`** | ✅ **已实测（真实运行中 `xp`）** |
+| **写入值正确（`0x0000ff00` 纯绿）** | ✅ **已实测** |
+| **`screendump` 不看那块** | ✅ **ADR-493 结论得到确认** |
+| **加 ramfb 后的真实形状** | ✅ **已澄清：OVMF 找不到启动盘** |
+| **截图全黑** | ❌ **未修** |
+| **像素真正上屏并被截到** | ❌ **未达成** |
+
+**本片把两件事都往前推了一步：**
+**写入端彻底排除了；ramfb 的失败原因从「Limine」改成了「OVMF 找不到启动盘」。**
+
+### 755g 未决
+
+1. **加 ramfb 后 OVMF 找不到启动盘的机制未查清**。
+2. **截图全黑未修**。
+3. **计算器界面未画**。
+4. **`t_mm_huge_2m` 既有失败**。
+5. 真机 0/51。
