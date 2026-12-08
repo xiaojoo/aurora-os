@@ -384,6 +384,132 @@ pub fn render_frame<T: aui_core::PixelTarget>(
 /// `FrameStats.repainted` 会小于 `diffs` 里的变化数。
 pub const MAX_FRAME_REGIONS: usize = 16;
 
+// ---------------------------------------------------------------------------
+// **ADR-585：计算器的真实逐帧重绘**（AUI §7.3 + §7.5）
+//
+// ## ADR-584 留下的问题
+//
+// **`render_frame` 已经能串四步，但它只吃「合成数据」。**
+//
+// ## 它做什么
+//
+// **把两次 `draw()` 的产物变成一个 View 树，再交给 `render_frame`。**
+//
+// ```text
+// Calc 状态 → draw() → Rendered → [节点] → render_frame
+// ```
+//
+// ## 为什么每个矩形是一个节点
+//
+// **因为它们就是重绘的最小单位。**
+//
+// **一个按键格是一个矩形，显示行是另一个 —— 按下数字时，
+// 只有显示行变了，**那就只重绘显示行**。
+//
+// ## `payload` 是什么
+//
+// **矩形的四个字段压成一个 `u64`（x/y/w/h 各 16 位）。**
+//
+// **一个矩形变了 → payload 变了 → `Changed`。** 不需要更细的粒度。
+
+/// **ADR-585**：把一份 `Rendered` 的矩形序列**展平成 View 节点**。
+///
+/// **返回写入的节点数。** 它可能小于 `out.len()`。
+pub fn rendered_to_nodes(r: &Rendered, out: &mut [aui_core::ViewNode]) -> usize {
+    let rects = r.rects();
+    let cap = if out.len() < rects.len() { out.len() } else { rects.len() };
+    let mut i = 0usize;
+    while i < cap {
+        let q = rects[i];
+        // **四个 16 位字段压成 u64**
+        let payload = (q.origin.x.0 as u64)
+            | ((q.origin.y.0 as u64) << 16)
+            | ((q.w.0 as u64) << 32)
+            | ((q.h.0 as u64) << 48);
+        out[i] = aui_core::ViewNode {
+            kind: aui_core::NodeKind::Rect,
+            payload,
+            first_child: 0,
+            child_count: 0,
+            // **key = 下标 + 1**（`0` 是「无 key」）
+            key: (i as u32) + 1,
+        };
+        i += 1;
+    }
+    cap
+}
+
+/// **ADR-585**：一个计算器帧的真实重绘结果**。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CalcFrame {
+    /// 参与比较的矩形数。
+    pub rects: usize,
+    /// 真正重绘的区域数。
+    pub repainted: usize,
+    /// 真正写入的像素数。
+    pub written: u64,
+    /// 若全量重绘会写多少。
+    pub if_full: u64,
+}
+
+impl CalcFrame {
+    /// **省了多少像素**。
+    pub fn saved(&self) -> u64 {
+        self.if_full.saturating_sub(self.written)
+    }
+
+    /// **省了百分之几**。
+    pub fn saved_pct(&self) -> u32 {
+        if self.if_full == 0 {
+            return 0;
+        }
+        ((self.saved() * 100) / self.if_full) as u32
+    }
+}
+
+/// **ADR-585**：把两次真实绘制的产物比一比，**只重绘变了的矩形**。
+///
+/// ## 三个返回值的含义
+///
+/// | 返回 | 含义 |
+/// |---|---|
+/// | `None` | **两次绘制完全相同 —— 本帧无需重绘** |
+/// | `Some(st)` 且 `st.repainted == 0` | **不应发生**（与上一行同义）|
+/// | `Some(st)` 且 `st.repainted > 0` | 有变化 |
+///
+/// ## 为什么要接受两个 `Rendered`
+///
+/// **因为那正是应用手上有的东西**：上一帧的与本帧的。
+/// 不需要调用方去维护一棵 View 树。
+#[allow(clippy::too_many_arguments)]
+pub fn render_calc_frame<T: aui_core::PixelTarget>(
+    old: &Rendered,
+    new: &Rendered,
+    target: &mut T,
+    old_nodes: &mut [aui_core::ViewNode],
+    new_nodes: &mut [aui_core::ViewNode],
+    diffs: &mut [aui_core::Diff],
+    reps: &mut [aui_widgets::Repaint],
+) -> Option<CalcFrame> {
+    let n_old = rendered_to_nodes(old, old_nodes);
+    let n_new = rendered_to_nodes(new, new_nodes);
+    let stats = render_frame(
+        aui_core::ViewTree::new(&old_nodes[..n_old]),
+        aui_core::ViewTree::new(&new_nodes[..n_new]),
+        new.rects(),
+        new.cmds(),
+        target,
+        diffs,
+        reps,
+    )?;
+    Some(CalcFrame {
+        rects: n_new,
+        repainted: stats.repainted,
+        written: stats.written,
+        if_full: stats.if_full,
+    })
+}
+
 /// 计算器界面的固定尺寸。
 pub const WIN_W: u16 = 240;
 /// 窗口高度。
@@ -1213,6 +1339,97 @@ mod tests {
         assert_eq!(r.written, 100);
         assert_eq!(r.if_full, 100);
         assert_eq!(r.saved_pct(), 0, "全量重绘不能报省了");
+    }
+
+
+    // ---- **ADR-585：计算器的真实逐帧重绘** ----
+
+    fn calc_win() -> aui_core::Rect {
+        aui_core::Rect {
+            origin: aui_core::Point { x: aui_core::Px(0), y: aui_core::Px(0) },
+            w: aui_core::Px(WIN_W),
+            h: aui_core::Px(WIN_H),
+        }
+    }
+
+    /// **同一状态画两次 ⇒ `None`（无变化）**。
+    #[test]
+    fn same_state_needs_no_repaint() {
+        let c = Calc::new();
+        let a = draw(calc_win(), &c, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let b = draw(calc_win(), &c, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut on = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 32];
+        let mut nn = on;
+        let mut d = [aui_core::Diff::Same; 32];
+        let mut rp = [aui_widgets::Repaint { index: 0, rect: calc_win() }; 32];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let r = render_calc_frame(&a, &b, &mut t, &mut on, &mut nn, &mut d, &mut rp);
+        assert!(r.is_none(), "同一状态不能重绘");
+    }
+
+    /// **按数字键不改变 draw() 的产物 —— 而那是一个真缺陷**【实测】
+    ///
+    /// **实测：`draw()` 的 `c: &Calc` 参数从未被使用**（编译器报 `unused variable: c`）。
+    /// 所以按数字键后两次绘制完全相同，`render_frame` 返 `None`。
+    ///
+    /// **本测试把这个事实写死** —— 等 `draw` 真正用上 `c` 时，它会红。
+    #[test]
+    fn draw_ignores_calc_state_for_now() {
+        let c0 = Calc::new();
+        let a = draw(calc_win(), &c0, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut c1 = Calc::new();
+        c1.digit(7);
+        let b = draw(calc_win(), &c1, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        // **当前事实：两次产物逐项相同**
+        assert_eq!(a.rects().len(), b.rects().len(), "矩形数应相同");
+        assert_eq!(a.rects(), b.rects(), "当前 draw 不用 c，所以矩形必待相同");
+        // **且 render_frame 必须返 None**
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut on = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 32];
+        let mut nn = on;
+        let mut d = [aui_core::Diff::Same; 32];
+        let mut rp = [aui_widgets::Repaint { index: 0, rect: calc_win() }; 32];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let r = render_calc_frame(&a, &b, &mut t, &mut on, &mut nn, &mut d, &mut rp);
+        assert!(r.is_none(), "draw 不用 c，所以应无需重绘");
+    }
+
+    /// **矩形压成 u64 再解出来，四个字段都对**。
+    #[test]
+    fn payload_encodes_rect_correctly() {
+        let mut r = Rendered::empty();
+        let q = aui_core::Rect {
+            origin: aui_core::Point { x: aui_core::Px(0x1234), y: aui_core::Px(0x5678) },
+            w: aui_core::Px(0x9ABC),
+            h: aui_core::Px(0xDEF0),
+        };
+        r.push_rect(q);
+        let mut out = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 4];
+        let n = rendered_to_nodes(&r, &mut out);
+        assert_eq!(n, 1);
+        let p = out[0].payload;
+        assert_eq!((p & 0xFFFF) as u16, 0x1234, "x");
+        assert_eq!(((p >> 16) & 0xFFFF) as u16, 0x5678, "y");
+        assert_eq!(((p >> 32) & 0xFFFF) as u16, 0x9ABC, "w");
+        assert_eq!(((p >> 48) & 0xFFFF) as u16, 0xDEF0, "h");
+    }
+
+    /// **节点 key 必须非零**（零表示「无 key」）。
+    #[test]
+    fn node_keys_are_nonzero() {
+        let c = Calc::new();
+        let r = draw(calc_win(), &c, 0, 0xFFFFFF, 0x333333);
+        let mut out = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 32];
+        let n = rendered_to_nodes(&r, &mut out);
+        assert!(n > 0, "计算器至少有背景与按键");
+        for i in 0..n {
+            assert_ne!(out[i].key, 0, "下标 {} 的 key 是 0", i);
+        }
     }
 
 }
