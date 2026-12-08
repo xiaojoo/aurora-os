@@ -481,13 +481,14 @@ fn stage_mouse() {
     };
     match crate::mouse::enable(&m, fb.width as u32, fb.height as u32) {
         Ok(i) => crate::log_info!(
-            "mouse: 已开 IRQ={} 命令字节=0x{:02X}->0x{:02X} 设备ACK=0x{:02X} 屏幕={}x{}",
+            "mouse: 已开 IRQ={} 命令字节=0x{:02X}->0x{:02X} 设备ACK=0x{:02X} 屏幕={}x{} 设备ID=0x{:02X}",
             crate::mouse::MOUSE_IRQ,
             i.cmd_before,
             i.cmd_after,
             i.dev_ack,
             fb.width,
-            fb.height
+            fb.height,
+            i.dev_id
         ),
         Err(e) => crate::log_warn!("mouse: 开启失败 —— {:?}", e),
     }

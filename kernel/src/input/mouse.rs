@@ -49,6 +49,8 @@ pub struct EnableInfo {
     pub cmd_before: u8,
     pub cmd_after: u8,
     pub dev_ack: u8,
+    /// **ADR-513**：切换后读到的设备 ID（0x03 = 3字节，0x04 = 4字节）。
+    pub dev_id: u8,
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -62,8 +64,13 @@ static BTNS: AtomicU8 = AtomicU8::new(0);
 /// 位置变过就置位；画面侧取走并清零。
 static MOVED: AtomicBool = AtomicBool::new(false);
 
-// 3 字节包的攒包状态。只在 ISR 里读写（同一 IRQ 不嵌套）⇒ 单所有者。
-static PKT: [AtomicU8; 3] = [const { AtomicU8::new(0) }; 3];
+// 攒包状态。只在 ISR 里读写（同一 IRQ 不嵌套）⇒ 单所有者。
+//
+// **ADR-513**：缓冲区扩到 4 字节，但**包长由 `PKT_LEN` 决定**
+// —— 3 字节（普通 PS/2）与 4 字节（IntelliMouse 扩展）共用同一个缓冲区。
+static PKT: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
+/// 当前包长：3 或 4。默认 3（没切过去的设备）。
+static PKT_LEN: AtomicUsize = AtomicUsize::new(3);
 static PKT_IDX: AtomicUsize = AtomicUsize::new(0);
 static BAD_SYNC: AtomicUsize = AtomicUsize::new(0);
 static PACKETS: AtomicUsize = AtomicUsize::new(0);
@@ -92,6 +99,40 @@ fn aux_cmd(v: u8, spins: usize) -> Result<u8, MouseError> {
         drained += 1;
     }
     xfer(KBD_DATA, v, spins).map_err(|_| MouseError::WriteDenied(v))
+}
+
+/// **ADR-513**：发 `0xF2`（读设备 ID）并取**第二个字节**。
+///
+/// ## 为什么不能用 `aux_cmd`
+///
+/// 实测（本片）：`aux_cmd(0xF2, …)` 返回 **0xFA**（ACK）。
+/// 而设备 ID 是**紧随 ACK 之后的那个字节**。
+/// 只取第一个字节会把 ACK 当成 ID，于是永远得不到 0x03/0x04。
+///
+/// 返回 `None` 表示超时。
+fn aux_read_id(spins: usize) -> Option<u8> {
+    // 发 0xD4 → 0xF2
+    for _ in 0..spins {
+        if in8(KBD_CMD) & STS_IBF == 0 {
+            out8(KBD_CMD, CMD_WRITE_AUX);
+            break;
+        }
+    }
+    let mut drained = 0;
+    while drained < 2 && in8(KBD_CMD) & STS_OBF != 0 {
+        let _ = in8(KBD_DATA);
+        drained += 1;
+    }
+    if xfer(KBD_DATA, 0xF2, spins).is_err() {
+        return None;
+    }
+    // 第一个字节已由 xfer 读走（应是 ACK 0xFA）；再读一个就是 ID。
+    for _ in 0..spins {
+        if in8(KBD_CMD) & STS_OBF != 0 {
+            return Some(in8(KBD_DATA));
+        }
+    }
+    None
 }
 
 fn xfer(port: u16, v: u8, spins: usize) -> Result<u8, MouseError> {
@@ -183,7 +224,9 @@ pub fn isr() -> bool {
     let b = in8(KBD_DATA);
     let idx = PKT_IDX.load(Ordering::Relaxed);
     PKT[idx].store(b, Ordering::Relaxed);
-    let next = (idx + 1) % 3;
+    // **ADR-513**：包长由 `PKT_LEN` 决定，不是写死的 3。
+    let len = PKT_LEN.load(Ordering::Relaxed);
+    let next = (idx + 1) % len;
     PKT_IDX.store(next, Ordering::Relaxed);
     if next != 0 {
         return true;
@@ -192,7 +235,13 @@ pub fn isr() -> bool {
     let p0 = PKT[0].load(Ordering::Relaxed);
     let p1 = PKT[1].load(Ordering::Relaxed);
     let p2 = PKT[2].load(Ordering::Relaxed);
-    let Some((dx, dy, btns)) = decode(p0, p1, p2) else {
+    // **ADR-513**：4 字节模式下走 `decode4`，否则走 3 字节 `decode`。
+    let decoded = if len == 4 {
+        decode4(p0, p1, p2, PKT[3].load(Ordering::Relaxed)).map(|(x, y, b, _w)| (x, y, b))
+    } else {
+        decode(p0, p1, p2)
+    };
+    let Some((dx, dy, btns)) = decoded else {
         BAD_SYNC.fetch_add(1, Ordering::Relaxed);
         return true;
     };
@@ -280,6 +329,53 @@ pub fn stats() -> (usize, usize, usize, usize) {
     )
 }
 
+/// **ADR-513**：把鼠标切到 **IntelliMouse 扩展包**（4 字节），返回切换后读到的设备 ID。
+///
+/// ## 序列与为什么是这三对
+///
+/// `0xF3 <采样率>` 是「设采样率」。鼠标把**特定的三个采样率序列**
+/// 当成一个手势，看到它就自己升级包长：
+///
+/// ```text
+/// 0xF3 0xC8   (200)  → 读 ID 应得 0x03
+/// 0xF3 0x64   (100)
+/// 0xF3 0x50   (80)   → 读 ID 应得 0x04
+/// ```
+///
+/// ## 为什么要读 ID 而不是直接假设成功
+///
+/// 实测经验（ADR-495 fw_cfg、ADR-310 MCFG）：**「我发了就算它收到了」是错的**。
+/// 设备可以不认识这个手势（老鼠标、非标准固件），那时它仍然发 3 字节包。
+/// 若我们自己把 `PKT_LEN` 改成 4，就会**永远错一位**—— 那比不切更坏。
+///
+/// 所以只有读到 ID = 4 才把 `PKT_LEN` 改成 4。
+fn switch_to_intellimouse() -> u8 {
+    // 0xF3 0xC8；然后读 ID（应得 0x03）
+    if aux_cmd(0xF3, 20000).is_err() {
+        return 0;
+    }
+    if aux_cmd(0xC8, 20000).is_err() {
+        return 0;
+    }
+    let id_after_c8 = aux_read_id(20000).unwrap_or(0);
+    if id_after_c8 != 0x03 {
+        // 设备不认这个手势 ⇒ 保持 3 字节，**不猜**。
+        return id_after_c8;
+    }
+    // 0xF3 0x64，0xF3 0x50；再读 ID（应得 0x04）
+    for v in [0x64u8, 0x50] {
+        if aux_cmd(0xF3, 20000).is_err() || aux_cmd(v, 20000).is_err() {
+            return 0;
+        }
+    }
+    let id_final = aux_read_id(20000).unwrap_or(0);
+    if id_final == 0x04 {
+        PKT_LEN.store(4, Ordering::Release);
+        PKT_IDX.store(0, Ordering::Relaxed);
+    }
+    id_final
+}
+
 /// 开鼠标：认领 IRQ12 → 路由 IOAPIC → 改命令字节（开 aux 口与 aux 中断）→ 让鼠标开始上报。
 pub fn enable(m: &crate::acpi::Madt, w: u32, h: u32) -> Result<EnableInfo, MouseError> {
     use crate::arch::x86_64::cpu;
@@ -335,6 +431,9 @@ pub fn enable(m: &crate::acpi::Madt, w: u32, h: u32) -> Result<EnableInfo, Mouse
         }
         // 0xF6：恢复默认；0xF4：开始上报。**设备**的 ACK 才是判据；
         // 控制器对 0xD4 本身回不回 ACK 是实现相关的（本机 QEMU 实测不回 ⇒ 不等它）。
+        // **ADR-513**：先试切 IntelliMouse 扩展包。
+        // 失败不是错误 —— 老鼠标本来就不认这个手势，那时继续用 3 字节包。
+        let dev_id = switch_to_intellimouse();
         let a1 = aux_cmd(MOUSE_SET_DEFAULTS, 20000)?;
         let a2 = aux_cmd(MOUSE_ENABLE_REPORTING, 20000)?;
         if a1 != ACK {
@@ -347,6 +446,7 @@ pub fn enable(m: &crate::acpi::Madt, w: u32, h: u32) -> Result<EnableInfo, Mouse
             cmd_before,
             cmd_after,
             dev_ack: a2,
+            dev_id,
         })
     })();
     match r {
