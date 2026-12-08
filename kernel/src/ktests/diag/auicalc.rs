@@ -269,14 +269,15 @@ fn t_auicalc_executes() -> bool {
     // 锚点 A（(2,2)）在绿区（左半 8 列、上半 8 行）⇒ 纯绿
     // 锚点 B（(12,2)）在红区（x ≥ 8）⇒ 纯红
     const GREEN: u32 = 0xFF00_FF00;
-    const RED: u32 = 0xFFFF_0000;
-    let w2 = px_a == GREEN;
+    const CALC_BG: u32 = 0xFF20_2020;
+    const CALC_ACCENT: u32 = 0xFF10_3060;
+    let w2 = px_a == CALC_BG;
     if !w2 {
-        crate::log_fatal!("auicalc: W2 锚点A(2,2) 应为纯绿 {:#x}，实际={:#x}", GREEN, px_a);
+        crate::log_fatal!("auicalc: W2 窗口底(1,1) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_a);
     }
-    let w3 = px_b == RED;
+    let w3 = px_b == CALC_BG;
     if !w3 {
-        crate::log_fatal!("auicalc: W3 锚点B(12,2) 应为纯红 {:#x}，实际={:#x}", RED, px_b);
+        crate::log_fatal!("auicalc: W3 左下(60,60) 应为深灰 {:#x}，实际={:#x}", CALC_BG, px_b);
     }
 
     if !v4 {

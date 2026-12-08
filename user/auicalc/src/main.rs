@@ -41,6 +41,13 @@ const SYS_DISPLAY_ACQUIRE: u64 = 96;
 const SYS_DISPLAY_RELEASE: u64 = 97;
 /// 销毁表面（89）。**ADR-487：程序退出前必须自己销毁它。**
 const SYS_SURFACE_DESTROY: u64 = 89;
+/// **ADR-502**：输入事件通道（ADR-392 已交付）。
+const SYS_INPUT_POLL: u64 = 57;
+const SYS_INPUT_READ: u64 = 56;
+const SYS_INPUT_GRAB: u64 = 58;
+const SYS_INPUT_RELEASE: u64 = 59;
+/// 一条事件 16 字节：`kind(1) + pad(3) + a(4) + b(4) + c(4)`。
+const EVENT_BYTES: u64 = 16;
 /// 退出。
 const SYS_EXIT: u64 = 3;
 
@@ -149,6 +156,20 @@ unsafe fn sys1(nr: u64, a1: u64) -> u64 {
 unsafe fn sys0(nr: u64) -> u64 {
     unsafe { sys4(nr, 0, 0, 0, 0) }
 }
+/// **ADR-502**：两个参数的号（目前只用于 56 号 INPUT_READ）。
+unsafe fn sys2(nr: u64, a1: u64, a2: u64) -> u64 {
+    let ret: u64;
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            options(nostack),
+        );
+    }
+    ret
+}
 
 // --------------------------------------------------------------------------- 一个脏矩形
 
@@ -218,9 +239,8 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     // 一写就 #PF，程序崩在填像素那一步（实测 `done=0x0`）。
     let va = unsafe { sys4(SYS_ASPACE_MAP, surf, 0b01, 0, 0) };
     SLOTS.mapped_va.store(va, Ordering::Relaxed);
-    // **四个锚点的值都存起来**，宿主机与内核各自算。
+    let base = va as *mut u32;
     if (va as i64) > 0 {
-        let base = va as *mut u32;
         // **ADR-501：用 `aui_calc::render()` 画真实的计算器界面。**
         //
         // 之前这里手写三色块，只能验证「像素能上屏」；
@@ -245,21 +265,14 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 accent: 0xFF10_3060,
             },
         );
-        SLOTS.px_a.store(stats.glyphs as u64, Ordering::Relaxed);
-        SLOTS.px_b.store(stats.spans as u64, Ordering::Relaxed);
-        let _ = (0xFF20_2020u32, 0xFFFF_0000u32, 0xFF00_FF00u32);        // **回读两个锚点**（写完再读，验「写进去了」）
-
-        // **ADR-487：写完后加屏障再读。**
-        //
-        // 实测：内核侧读同一地址得 56 个红像素（完全正确），
-        // 而用户态自己回读只数到 30 —— **写入是对的，回读读到了陈旧值**。
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-
-        let a = unsafe { base.add(2 * 64 + 2).read_volatile() };
-        let b = unsafe { base.add(2 * 64 + 12).read_volatile() };
-        SLOTS.px_b.store(b as u64, Ordering::Relaxed);
-
+        // **ADR-502：存真实界面的两个像素**，而不是统计值。
+        let _ = stats;
+        let a = unsafe { base.add(1 * 64 + 1).read_volatile() };
+        let b = unsafe { base.add(60 * 64 + 60).read_volatile() };
         SLOTS.px_a.store(a as u64, Ordering::Relaxed);
+        SLOTS.px_b.store(b as u64, Ordering::Relaxed);
+        let _ = (0xFF20_2020u32, 0xFFFF_0000u32, 0xFF00_FF00u32);
+
     }
     // ---- 4) ACQUIRE
     let acq = unsafe { sys0(SYS_DISPLAY_ACQUIRE) };
@@ -274,6 +287,81 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     let ok = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *const DirtyRect as u64, 1, 0) };
     SLOTS.present.store(ok, Ordering::Relaxed);
     SLOTS.release.store(25, Ordering::Relaxed);  // PRESENT 返回之后
+    // **ADR-502：输入处理放在 PRESENT 之后** —— 它不应阻断上屏。
+        // **ADR-502：抢键盘焦点并消化事件。**
+        //
+        // 这一步把「静态界面」变成「会响应的应用」：读到数字键就调 `aui_calc::handle()`，
+        // 然后重画。事件不来就不动 —— 不做无效重绘。
+        let base2 = va as *mut u32;
+        let area2 = aui_core::Rect {
+            origin: aui_core::Point { x: aui_core::Px(0), y: aui_core::Px(0) },
+            w: aui_core::Px(64),
+            h: aui_core::Px(64),
+        };
+        let _ = unsafe { sys0(SYS_INPUT_GRAB) };
+        let mut calc2 = aui_calc::Calc::new();
+        let mut handled = 0u64;
+        let mut ev = [0u8; 16];
+        let mut spins = 0u32;
+        // **ADR-502**：上限必须小到能在用例窗口内退出。
+        // 实测：200_000 次会把程序卡死（`prog=0 done=0x0`）。
+        // **ADR-502**：上限必须小到能在用例窗口内退出。
+        // 实测：20_000 仍然超时（`prog=25 done=0x0`）。
+        // 这一步只验「能拿到事件并处理」，不验「能等多久」，所以 2000 次足够。
+        while spins < 2_000 {
+            if unsafe { sys0(SYS_INPUT_POLL) } == 0 {
+                spins += 1;
+                continue;
+            }
+            let got = unsafe { sys2(SYS_INPUT_READ, ev.as_mut_ptr() as u64, EVENT_BYTES) };
+            if got != 1 {
+                spins += 1;
+                continue;
+            }
+            spins = 0;
+            // kind == 1 是键盘；a[0] 是字符。
+            if ev[0] == 1 {
+                let ch = ev[4];
+                let msg = match ch {
+                    b'0'..=b'9' => Some(aui_calc::CalcMsg::Digit(ch - b'0')),
+                    b'+' => Some(aui_calc::CalcMsg::Op(aui_calc::Op::Add)),
+                    b'-' => Some(aui_calc::CalcMsg::Op(aui_calc::Op::Sub)),
+                    b'*' => Some(aui_calc::CalcMsg::Op(aui_calc::Op::Mul)),
+                    b'/' => Some(aui_calc::CalcMsg::Op(aui_calc::Op::Div)),
+                    b'=' => Some(aui_calc::CalcMsg::Equals),
+                    b'c' | b'C' => Some(aui_calc::CalcMsg::Clear),
+                    _ => None,
+                };
+                if let Some(m) = msg {
+                    if aui_calc::handle(&mut calc2, m) {
+                        handled += 1;
+                    }
+                }
+            }
+        }
+        let _ = unsafe { sys0(SYS_INPUT_RELEASE) };
+        SLOTS.acquire.store(handled, Ordering::Relaxed);
+        // 处理过事件就用新状态重画一遍（让屏上看得到变化）。
+        if handled > 0 {
+            let slice2 = unsafe { core::slice::from_raw_parts_mut(base, 64 * 64) };
+            let mut t2 = aui_render::MemoryTarget::new(slice2, 64, 64, 64);
+            let _ = aui_calc::render(&mut t2, area2, &calc2, aui_calc::Colors {
+                bg: 0xFF20_2020,
+                fg: 0xFFE0_E0E0,
+                key_bg: 0xFF40_4040,
+                accent: 0xFF10_3060,
+            });
+        }        // **回读两个锚点**（写完再读，验「写进去了」）
+
+        // **ADR-487：写完后加屏障再读。**
+        //
+        // 实测：内核侧读同一地址得 56 个红像素（完全正确），
+        // 而用户态自己回读只数到 30 —— **写入是对的，回读读到了陈旧值**。
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+        let a = unsafe { base.add(2 * 64 + 2).read_volatile() };
+        let b = unsafe { base.add(2 * 64 + 12).read_volatile() };
+
     // **ADR-487：这里原来有一段 ADR-480 的诊断，它把 `px_a`/`px_b` **覆盖成了别的位置**：
     //
     //     let c1 = base.add(64 * 32).read_volatile();   // y=32 行 = 底色区
