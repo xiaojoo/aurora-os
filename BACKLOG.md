@@ -35967,3 +35967,125 @@ test result: FAILED. 23 passed; 2 failed
 3. **视觉基线 PNG 未建**。
 4. **新 crate 漏登记时基线门禁不报警** —— 本片实测到的真实缺口。
 5. 真机 0/51。
+
+## 728. `aui-app` —— 事件循环与窗口协议客户端（ADR-467，2026-12-08）
+
+### 728a 欠的是什么
+
+ADR-466 §6.8 未决 1：`| **`aui-app`（事件循环）** | ❌ **未建** |`
+
+**实测**：`aui-app` crate **不存在**。但 syscall 层全都存在：
+
+| syscall | 状态 |
+|---|---|
+| `SYS_INPUT_READ` / `SYS_INPUT_POLL` | ✅ |
+| `SYS_EVENT_WAIT` / `SYS_EVENT_CREATE` | ✅ |
+| `SYS_DISPLAY_*` / `SYS_SURFACE_*` / `SYS_HANDLE_*` | ✅ |
+
+**缺的就是那个把它们组织成循环的东西。**
+
+### 728b **AUI §3.2 四条硬约束**（本片承重）
+
+文档明写这是「本方案最容易踩坑的地方」，并举了**三次实测事故**：
+
+| 事故 | 根因 | 读数 |
+|---|---|---|
+| §305 S9h | 主循环里同步 spawn | 响应 16 s → 0.03 s |
+| §312 S9o | 每 tick 整帧搬 4 MB | 点击卡顿 |
+| S6u | 每次扫完 8 KiB 环 | 鼠标移动卡顿 |
+
+**四条硬约束**：单线程不阻塞、**输入优先**、**脏区驱动**、不依赖立刻唤醒。
+
+### 728c 交付
+
+`crates/aui-app`：
+
+- **协议消息形状**：`ClientMsg`（CreateWindow/Attach/Damage/Commit/SetState）、`ServerMsg`（Configure/FrameDone/Input/FocusIn/FocusOut）、`InputEvent`、`WinState`
+- **`Loop::tick()`** —— 把四条约束做成代码形状
+- **`InputSource` trait** —— 让判据可以直接喂事件
+
+**只定义形状，不实现传输** —— 传输需要共享内存与句柄，那是 `SYS_*` 层的事。
+
+### 728d 承重判据（11 条测试）
+
+| 判据 | 测什么 |
+|---|---|
+| **E1** | **1 次合成后，10 次 tick 一次都不调 `present`** |
+| **E2** | **有输入就不合成，下一 tick 才合成** |
+| **E3** | 脏 + 无输入 ⇒ 恰好一次 |
+| **E4** | 合成后必须清脏 |
+
+### 728e 负样本（两条承重判据都精确变红）
+
+**M1：去掉「无脏区就不写」的闸门**
+```
+test tests::e1_no_dirty_never_presents ... FAILED
+test result: FAILED. 10 passed; 1 failed
+```
+
+**M2：去掉「输入优先」的推迟**
+```
+test tests::e2_input_defers_presentation ... FAILED
+test tests::e2b_after_input_consumed_next_tick_presents ... FAILED
+test tests::tick_passes_through_multiple_inputs_in_one_poll ... FAILED
+test result: FAILED. 8 passed; 3 failed
+```
+
+**M1 对应 §3.2 第 3 条（脏区驱动），M2 对应第 2 条（输入优先）。**
+**两条都直接对应 §3.2 那三次实测事故。**
+
+### 728f **一个静默失败（必须记）**
+
+我第一次跑 `crates.toml` 登记脚本时，它输出 `already` —— **我以为已经登记了**。
+
+实际上只有**一行注释**提到 `aui-app`：
+```
+$ Select-String -Path docs\architecture\crates.toml -Pattern 'aui-app'
+53: # **本 crate 不定义回调** —— 事件由 `aui-app` 的事件循环接，
+```
+
+**脚本的判断是 `if "aui-app" not in s` —— 它匹配到了那行注释。**
+
+**这是「子串匹配当成了登记存在」**（ADR-450 第四条纪律的又一个实例）。
+修正后改成匹配 `crate.aui-app = "aui-app"`。
+
+### 728g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 816 | **827**（+11）|
+| workspace 成员 | 30 | **31** |
+| **`aui-app`** | ❌ 无 crate | **✅ 11 条测试** |
+
+### 728h **§3.2 四条硬约束的落地情况**
+
+| 约束 | 状态 |
+|---|---|
+| 单线程 + 不阻塞 | ✅ `tick()` 不做任何等待 |
+| **输入优先** | ✅ **E2 实测** |
+| **脏区驱动** | ✅ **E1 实测** |
+| 不依赖立刻唤醒 | ✅ `tick()` 由调用方驱动 |
+
+**四条都有判据，而不是写成注释。**
+
+### 728i **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **事件循环（四条约束）** | ✅ **已达成** |
+| **协议消息形状** | ✅ 已定义 |
+| **消息传输** | ❌ **未实现** |
+| **合成器本身** | ❌ **未建** |
+| **字体渲染** | ❌ 未做 |
+| **视觉基线 PNG** | ❌ 未建 |
+
+**「循环形状对了」≠「能跑起来」** —— 还需消息传输与合成器。
+
+### 728j 未决
+
+1. **消息传输未实现**。
+2. **合成器本身未建** —— 本片只做客户端循环。
+3. **字体渲染未做**。
+4. **视觉基线 PNG 未建**。
+5. 真机 0/51。

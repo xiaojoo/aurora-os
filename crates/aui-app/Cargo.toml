@@ -1,0 +1,15 @@
+[package]
+name = "aui-app"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aui-core = { path = "../aui-core" }
+aui-shell = { path = "../aui-shell" }
+
+[lints]
+workspace = true

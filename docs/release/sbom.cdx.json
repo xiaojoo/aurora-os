@@ -21,6 +21,25 @@
       "version": "0.5.2"
     },
     {
+      "bom-ref": "pkg:generic/aui-app@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aui-app",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-core@0.1.0",
       "externalReferences": [
         {
@@ -1568,7 +1587,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:2ac719c2-7b14-5498-9b89-ab200066952d",
+  "serialNumber": "urn:uuid:dd178c49-7c49-5cbc-a02a-212a511f25f5",
   "specVersion": "1.6",
   "version": 1
 }

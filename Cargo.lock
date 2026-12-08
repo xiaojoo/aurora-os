@@ -13,6 +13,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aui-app"
+version = "0.0.0"
+dependencies = [
+ "aui-core",
+ "aui-shell",
+]
+
+[[package]]
 name = "aui-core"
 version = "0.1.0"
 
