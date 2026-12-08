@@ -3137,6 +3137,9 @@ fn t_mouse_packet_len_probe() -> bool {
 
     // 推导出来的实际包长（0 = 还没数据）。
     let actual_len = if packets == 0 { 0 } else { bytes / packets };
+    // **ADR-515**：有数据时，实际包长必须与注册包长一致。
+    // 这一条把「切换序列到底生效了没有」变成了机器可查的事。
+    let len_matches = packets == 0 || actual_len == pkt_len;
 
     crate::log_info!(
         "mouse: 判据 包长探针 packets={} bytes={} 实际包长={} 注册包长={} idx={} bad={} clicks={} （packets=0 表示本轮无鼠标活动，不是故障）",
@@ -3147,6 +3150,13 @@ fn t_mouse_packet_len_probe() -> bool {
         crate::log_fatal!(
             "mouse: 判据不成立 字节数 {} 不能被包数 {} 整除（不应存在半个包）",
             bytes, packets
+        );
+        return false;
+    }
+    if !len_matches {
+        crate::log_fatal!(
+            "mouse: 判据不成立 实际包长 {} 与注册包长 {} 不一致",
+            actual_len, pkt_len
         );
         return false;
     }
