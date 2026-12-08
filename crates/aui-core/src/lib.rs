@@ -361,6 +361,123 @@ impl Anim {
     }
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-575：无障碍数据结构**（AUI §7.9 第 624 行）
+//
+// 文档原文：「无障碍：每个控件有 **role/label/value**
+// （**只做数据结构，首期不接读屏**）」。
+//
+// ## 为什么现在就要定义
+//
+// **因为它影响控件的接口形状。** 如果等到接读屏时才加，
+// 47 个已有控件的签名都要改。**现在定义是零破坏的。**
+
+/// **ADR-575**：一个控件的无障碍角色**（文档 624 行的 `role`）。
+///
+/// **为什么是枚举而不是字符串**：字符串会拼错（`buton`），而枚举不会。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// 普通按钮。
+    Button,
+    /// 文本输入框。
+    TextField,
+    /// 静态文本。
+    Label,
+    /// 复选框。
+    Checkbox,
+    /// 单选框。
+    Radio,
+    /// 列表。
+    List,
+    /// 弹出菜单。
+    Menu,
+    /// 对话框。
+    Dialog,
+    /// 滚动区。
+    ScrollArea,
+    /// 进度条。
+    ProgressBar,
+    /// 滑杆。
+    Slider,
+    /// 分组容器。
+    Group,
+    /// **未标注** —— 它不是「没有角色」，而是「**还没标注**」。
+    ///
+    /// **两者要分开**：前者是一个合法状态，后者是一个**待办**。
+    Unspecified,
+}
+
+impl Role {
+    /// 它是否被标注了（**供门禁统计「还差多少」**）。
+    pub const fn is_specified(&self) -> bool {
+        !matches!(self, Role::Unspecified)
+    }
+
+    /// 稳定名字（**本片不用，但定义出来以免下一片又要改枚举**）。
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Role::Button => "button",
+            Role::TextField => "textfield",
+            Role::Label => "label",
+            Role::Checkbox => "checkbox",
+            Role::Radio => "radio",
+            Role::List => "list",
+            Role::Menu => "menu",
+            Role::Dialog => "dialog",
+            Role::ScrollArea => "scrollarea",
+            Role::ProgressBar => "progressbar",
+            Role::Slider => "slider",
+            Role::Group => "group",
+            Role::Unspecified => "unspecified",
+        }
+    }
+}
+
+/// **ADR-575**：一个控件的无障碍描述**（文档 624 行的三个字段）。
+///
+/// | 字段 | 回答 |
+/// |---|---|
+/// | `role` | **这是什么东西** |
+/// | `label` | **它叫什么** |
+/// | `value` | **它现在是什么值** |
+///
+/// **`value` 为 `None` 与为 `Some("")` 是两回事**：
+/// 前者是「这个控件没有值这个概念」，后者是「有值，但它是空的」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct A11y {
+    /// 它是什么。
+    pub role: Role,
+    /// 它叫什么（**空字串 = 没有名字**）。
+    pub label: &'static str,
+    /// 它现在是什么值（`None` = 不适用）。
+    pub value: Option<&'static str>,
+}
+
+impl A11y {
+    /// 一个标注了角色与名字、没有值的控件。
+    pub const fn new(role: Role, label: &'static str) -> Self {
+        Self { role, label, value: None }
+    }
+
+    /// 一个带值的控件（输入框 / 滑杆）。
+    pub const fn with_value(role: Role, label: &'static str, value: &'static str) -> Self {
+        Self { role, label, value: Some(value) }
+    }
+
+    /// **还没标注的控件**（它不是错误，是待办）。
+    pub const UNSPECIFIED: A11y = A11y { role: Role::Unspecified, label: "", value: None };
+
+    /// 是否已标注（**门禁靠它统计覆盖率**）。
+    pub const fn is_specified(&self) -> bool {
+        self.role.is_specified()
+    }
+
+    /// 是否有名字。
+    pub const fn has_label(&self) -> bool {
+        !self.label.is_empty()
+    }
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -1215,6 +1332,76 @@ mod tests {
         // 时钟回拨到 1000（早于起始）
         assert!(!a.is_running(1000), "回拨不能下溢成真");
         assert_eq!(a.progress(1000), 0, "回拨时进度应为 0");
+    }
+
+
+    // ---- **ADR-575：无障碍数据结构** ----
+
+    /// **未标注与已标注必须能分开**。
+    #[test]
+    fn unspecified_is_distinguishable() {
+        assert!(!A11y::UNSPECIFIED.is_specified(), "UNSPECIFIED 不能算已标注");
+        assert!(!Role::Unspecified.is_specified());
+        let b = A11y::new(Role::Button, "确定");
+        assert!(b.is_specified(), "Button 必须算已标注");
+    }
+
+    /// **三个字段各自独立**。
+    #[test]
+    fn three_fields_are_independent() {
+        let b = A11y::new(Role::Button, "确定");
+        assert_eq!(b.role, Role::Button);
+        assert_eq!(b.label, "确定");
+        assert_eq!(b.value, None, "按钮没有值");
+
+        let t = A11y::with_value(Role::TextField, "用户名", "alice");
+        assert_eq!(t.role, Role::TextField);
+        assert_eq!(t.label, "用户名");
+        assert_eq!(t.value, Some("alice"));
+    }
+
+    /// **`value = None` 与 `value = Some("")` 是两回事**。
+    #[test]
+    fn none_value_differs_from_empty_value() {
+        let button = A11y::new(Role::Button, "确定");
+        let empty_input = A11y::with_value(Role::TextField, "搜索", "");
+        assert_eq!(button.value, None, "按钮：没有值这个概念");
+        assert_eq!(empty_input.value, Some(""), "空输入框：有值，但它是空的");
+        assert_ne!(button.value, empty_input.value);
+    }
+
+    /// **空名字与没名字是同一件事**（`has_label` 判空串）。
+    #[test]
+    fn empty_label_means_no_label() {
+        assert!(!A11y::UNSPECIFIED.has_label());
+        assert!(!A11y::new(Role::Button, "").has_label());
+        assert!(A11y::new(Role::Button, "确定").has_label());
+    }
+
+    /// **每个角色的名字都非空且互不相同**。
+    #[test]
+    fn role_names_are_unique_and_nonempty() {
+        let all = [
+            Role::Button, Role::TextField, Role::Label, Role::Checkbox,
+            Role::Radio, Role::List, Role::Menu, Role::Dialog,
+            Role::ScrollArea, Role::ProgressBar, Role::Slider, Role::Group,
+            Role::Unspecified,
+        ];
+        for r in all {
+            assert!(!r.name().is_empty(), "{:?} 的名字不能为空", r);
+        }
+        // 两两不同
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(all[i].name(), all[j].name(), "{:?} 与 {:?} 名字撞了", all[i], all[j]);
+            }
+        }
+    }
+
+    /// **`Unspecified` 的名字必须显式可辨** —— 不能是空串。
+    #[test]
+    fn unspecified_has_explicit_name() {
+        assert_eq!(Role::Unspecified.name(), "unspecified");
     }
 
 }
