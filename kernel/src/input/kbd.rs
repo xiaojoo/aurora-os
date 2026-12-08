@@ -120,6 +120,32 @@ static UI_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(
 static CAPTURE: AtomicBool = AtomicBool::new(false);
 
 /// 开/关"Esc、Enter 归 UI"。只切**归属**，不改解码，也不动账目。
+/// **ADR-534**：当前是否处于「UI 捕获」态。
+///
+/// 它与 `set_ui_capture` 同一个原子量 —— 用例靠它验「GRAB/RELEASE 一个来回后回到原状」。
+#[inline]
+pub fn capturing() -> bool {
+    CAPTURE.load(Ordering::Relaxed)
+}
+
+/// **ADR-534：将 `CAPTURE` 判断抽成可测的纯函数。**
+///
+/// ## 为什么要抽
+///
+/// 实测（ADR-533）：56–59 四条都已实现，**但没有任何用例覆盖 58/59**。
+///
+/// 困难在于：`CAPTURE` 判断只在 `kbd_isr` 里生效，而 `kbd_isr` 从**端口**读字节，
+/// 没有注入入口；而 `inject_char` **绕过**这个判断（它直接写环）。
+///
+/// 所以把判断抽成纯函数：输入（当前是否捕获, 字符），
+/// 输出（是否归 UI）。**ISR 调它，用例也调它 —— 同一个函数。**
+///
+/// 这与 ADR-372 的教训一致：「同一个函数」不等于「同一个结论」，
+/// 但**不同一个函数**则必定会漂移。
+#[inline]
+pub fn capture_claims(capturing: bool, c: u8) -> bool {
+    capturing && (c == 0x1B || c == 0x0D)
+}
 pub fn set_ui_capture(on: bool) {
     CAPTURE.store(on, Ordering::Relaxed);
 }
@@ -271,7 +297,8 @@ pub fn kbd_isr() -> bool {
             // S6q：Ctrl 按着就把字母压成控制码（Ctrl+C = 0x03）。账目不变：
             // 这个字节仍然只落进"入环"这一格，只是入环的**值**是控制码。
             let c = apply_ctrl(CTRL.load(Ordering::Relaxed), c);
-            if CAPTURE.load(Ordering::Relaxed) && (c == 0x1B || c == 0x0D) {
+            // **ADR-534**：走抽出来的纯函数（用例与 ISR 同一个判定）。
+            if capture_claims(CAPTURE.load(Ordering::Relaxed), c) {
                 // 模态捕获：Esc / Enter 交给 UI，**不进环**。账目仍记在"吞掉"（没变成字符）。
                 UI_KEY.store(c, Ordering::Release);
                 SWALLOWED.fetch_add(1, Ordering::Relaxed);

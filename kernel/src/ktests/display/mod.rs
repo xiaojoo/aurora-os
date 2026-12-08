@@ -1329,3 +1329,54 @@ fn t_heapprobe_heap() -> bool {
 }
 
 ktest!(KT_HEAPPROBE_HEAP, t_heapprobe_heap);
+
+// ---------------------------------------------------------------------------
+// **ADR-534：58/59 GRAB/RELEASE 的语义判据**（AUI §10.1 G5）
+//
+// ## 为什么要有它
+//
+// ADR-533 发现 56–59 四条都已实现，**但全仓库没有任何用例覆盖 58/59**。
+//
+// 困难：`CAPTURE` 判断只在 `kbd_isr` 里生效，而 `kbd_isr` 从端口读；
+// `inject_char` 又**绕过**这个判断。
+//
+// 所以把判断抽成 `kbd::capture_claims(capturing, c)`：**ISR 调它，本用例也调它**。
+fn t_input_grab_semantics() -> bool {
+    use crate::input::kbd;
+
+    // ---- 判据 A：未捕获时 Esc/Enter 不归 UI
+    let a = !kbd::capture_claims(false, 0x1B) && !kbd::capture_claims(false, 0x0D);
+
+    // ---- 判据 B：捕获时 Esc/Enter 归 UI
+    let b = kbd::capture_claims(true, 0x1B) && kbd::capture_claims(true, 0x0D);
+
+    // ---- 判据 C：捕获时**普通字符不归 UI**（否则整个键盘被独占）
+    let c = !kbd::capture_claims(true, b'a') && !kbd::capture_claims(true, b' ');
+
+    // ---- 判据 D：**GRAB/RELEASE 一个来回后回到原状**
+    // 这一条验的是 `set_ui_capture` 本身。
+    kbd::set_ui_capture(true);
+    let grabbed = kbd::capture_claims(kbd::capturing(), 0x1B);
+    kbd::set_ui_capture(false);
+    let released = kbd::capture_claims(kbd::capturing(), 0x1B);
+    let d = grabbed && !released;
+
+    // ---- 判据 E：**两次 GRAB 是 no-op**（ADR-392 已知局限，这里把它固定下来）
+    kbd::set_ui_capture(true);
+    kbd::set_ui_capture(true);
+    let twice = kbd::capturing();
+    kbd::set_ui_capture(false);
+    let e = twice && !kbd::capturing();
+
+    crate::log_info!(
+        "grab: 判据 A={} B={} C={} D={} E={}",
+        a, b, c, d, e
+    );
+    if !(a && b && c && d && e) {
+        crate::log_fatal!("grab: 判据不成立 A={} B={} C={} D={} E={}", a, b, c, d, e);
+        return false;
+    }
+    true
+}
+
+ktest!(KT_INPUT_GRAB_SEMANTICS, t_input_grab_semantics);
