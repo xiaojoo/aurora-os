@@ -147,6 +147,17 @@ unsafe impl Sync for RouterCell {}
 ///
 /// **为什么放 `.data` 而不是 `.slots`**：ADR-480 实测过 ——
 /// 放 `.slots` 会把 `SLOTS` 挤到后面，而内核只认 `.slots` 的第一个。
+/// **ADR-654：合成器放静态量，不放栈上。**
+///
+/// **为什么**：`_start` 的用户栈只有 4 页（16 KiB）。
+/// 而 `Compositor` 含 `[Window; 16]` + `[Rect; 32]` —— 直接放栈上会把程序撞穿
+/// （ADR-629 实测：32 节点缓冲 = 4128 字节就已经撞穿过）。
+struct CompBuf(core::cell::UnsafeCell<aui_compositor::Compositor>);
+
+// SAFETY: 单线程；ring3 不开线程，且 `_start` 里顺序访问。
+unsafe impl Sync for CompBuf {}
+
+static COMP: CompBuf = CompBuf(core::cell::UnsafeCell::new(aui_compositor::Compositor::new(0xFF20_2020)));
 struct ThreeTreeBufs(core::cell::UnsafeCell<ThreeTreeBufsInner>);
 struct ThreeTreeBufsInner {
     widgets: [aui_core::WidgetNode; 32],
@@ -352,6 +363,21 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 accent: 0xFF10_3060,
             },
         );
+        // **ADR-654：用静态合成器接一次 —— AUI §3.2。**
+        let mut composed = 0u32;
+        // SAFETY: 单线程，且这段代码只跑一次。
+        let comp = unsafe { &mut *COMP.0.get() };
+        if let Some(win) = comp.add_window(area) {
+            let surf = aui_compositor::Surface {
+                pixels: unsafe { core::slice::from_raw_parts(base, 240 * 320) },
+                stride: 240,
+                opaque: true,
+            };
+            if comp.commit(win, surf) {
+                composed = comp.damage().len() as u32;
+            }
+        }
+        let _ = composed;
         // **ADR-518：在计算器界面上叠一个拼音候选框。**
         //
         // 为什么叠在这里而不是另开一个应用：
