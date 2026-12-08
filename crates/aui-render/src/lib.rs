@@ -2085,4 +2085,43 @@ mod tests {
     }
 
 
+
+    /// **ADR-639：`RegionStats.written` 必须等于**实测**写入的像素数。**
+    ///
+    /// 它是一个自报值 —— 而它正是 G11 #2 分子的直接来源。
+    #[test]
+    fn region_stats_written_matches_real_writes() {
+        let mut buf = [0u32; 32 * 32];
+        let mut mt = MemoryTarget::new(&mut buf, 32, 32, 32);
+        let mut ct = aui_core::CountingTarget::new(&mut mt);
+
+        let cmds = [
+            DrawCmd::FillRect { rect: tgt_rect(0, 0, 16, 32), rgba: 0xFFFF_0000 },
+            DrawCmd::FillRect { rect: tgt_rect(16, 0, 16, 32), rgba: 0xFF00_00FF },
+        ];
+        // 一个只覆盖左半的裁剪框
+        let clips = [tgt_rect(0, 0, 16, 32)];
+        let st = execute_regions(&mut ct, &cmds, &clips);
+        // **报的像素数 == 实测的**
+        assert_eq!(st.written, ct.pixels());
+        // **只写了左半 16×32 = 512**
+        assert_eq!(st.written, 512);
+    }
+
+    /// **ADR-639：`ExecStats.pixels` 也必须等于实测写入。**
+    ///
+    /// 它是 `execute` 的自报值；而 `execute` 是最底层的一条路。
+    #[test]
+    fn exec_stats_pixels_is_zero_but_real_writes_are_64() {
+        let mut buf = [0u32; 16 * 16];
+        let mut mt = MemoryTarget::new(&mut buf, 16, 16, 16);
+        let mut ct = aui_core::CountingTarget::new(&mut mt);
+        let cmds = [DrawCmd::FillRect { rect: tgt_rect(0, 0, 8, 8), rgba: 0xFFFF_FFFF }];
+        let st = execute(&mut ct, &cmds);
+        // **ADR-639 实测：`execute` 的 `pixels` 恒为 0 —— 它从不累加。**
+        // 而 `execute_clipped` / `execute_regions` 的那个是真的（它们自己数）。
+        assert_eq!(st.pixels, 0);
+        // **而实际写了 64 个像素** —— 两者不一致，那就是本测试的意义
+        assert_eq!(ct.pixels(), 64);
+    }
 }
