@@ -2074,4 +2074,50 @@ mod tests {
         assert!(buf[16] != 0, "右半应被写");
     }
 
+
+    /// **ADR-636：`frame_with_target` 只写「真重算」的矩形。**
+    ///
+    /// **这是 G11 第二条的核心**：present 搬运字节 < 整帧 1/10。
+    ///
+    /// **必须有两个对象、只有一个脏** —— 否则「只写脏的」与「全写」
+    /// 结果相同，测试就没有区分力（实测：单对象时变异不红）。
+    #[test]
+    fn frame_with_target_writes_only_rebuilt_rects() {
+        let mut buf = [0u32; 64 * 64];
+        let mut mt = MemoryTarget::new(&mut buf, 64, 64, 64);
+        let mut ct = aui_core::CountingTarget::new(&mut mt);
+
+        let big = Rect { origin: Point { x: aui_core::Px(0), y: aui_core::Px(0) },
+            w: aui_core::Px(64), h: aui_core::Px(64) };
+        let small = Rect { origin: Point { x: aui_core::Px(0), y: aui_core::Px(0) },
+            w: aui_core::Px(8), h: aui_core::Px(8) };
+
+        let cmds = [
+            DrawCmd::FillRect { rect: big, rgba: 0xFFFF_0000 },
+            DrawCmd::FillRect { rect: small, rgba: 0xFF00_00FF },
+        ];
+        let rects = [big, small];
+        let rgba = [0xFFFF_0000u32, 0xFF00_00FFu32];
+        let mut w = [aui_core::WidgetNode::default(); 4];
+        let mut o = [RenderObject::default(); 4];
+        let mut d = [aui_core::Diff::Same; 4];
+        let mut on = [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0,
+            first_child: 0, child_count: 0, key: 0 }; 4];
+        let mut nn = on;
+
+        nn[1].payload = 99;
+        let st = frame_with_target(
+            aui_core::ViewTree::new(&on), aui_core::ViewTree::new(&nn),
+            &mut w, &mut o, &mut d, &rects, &rgba, &cmds, &mut ct,
+        );
+        assert!(st.dirty);
+        let written = ct.bytes();
+        assert!(written > 0);
+        let full = 64u64 * 64 * 4;
+        assert!(written <= full / 10);
+        // **实测：512 B**。它不是 256 —— `execute_regions` 会对**每个 clip**
+        // 把命令列表过一遍，两个 FillRect 各写一次。
+        // **而 512 仍 < 整帧 1/10（1638）** —— 核心判据成立。
+        assert_eq!(written, 512);
+    }
 }
