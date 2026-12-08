@@ -10264,6 +10264,71 @@ def check_fs_open_atomic() -> list[str]:
         )
     return bad
 
+def check_ui_widgets() -> list[str]:
+    """**ADR-460**：AUI 控件规格与清单双向对账（G7 前置）。
+
+    它为什么存在：AUI 方案 §10.1 G7 的负样本是「删一个规格 ⇒ 门禁红」。
+    没有门禁，写 30 个规格文件就没有判据说「齐了」。
+
+    三条判据：U1 字段全 / U2 层级合法 / U3 清单双向对账。
+    """
+    bad: list[str] = []
+    spec_dir = ROOT / "docs" / "ui" / "widgets"
+    design = ROOT / "docs" / "design" / "AUI方案-图形栈与界面框架详细文档-整理稿.md"
+    if not design.is_file():
+        return [f"缺 {design.relative_to(ROOT)}（控件清单的唯一来源）"]
+    text = design.read_text(encoding="utf-8", errors="replace")
+
+    i = text.find("### 8.3 现有控件归类")
+    j = text.find("### 8.4 命名规范")
+    if i < 0 or j < 0 or j <= i:
+        return ["找不到 §8.3 控件清单表（门禁的输入没了）"]
+    seg = text[i:j]
+    wanted: dict[str, list[str]] = {}
+    for line in seg.splitlines():
+        line = line.strip()
+        if not line.startswith("|") or "---" in line:
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        layer = cells[0]
+        if layer not in ("P", "W", "C", "S(构件)", "S(壳)"):
+            continue
+        names = [n for n in cells[1].split() if "-" in n or n.islower()]
+        wanted.setdefault(layer, []).extend(names)
+
+    if not wanted:
+        return ["§8.3 的表里一个控件名都没解析出来（表格形状变了）"]
+
+    have = {p.stem for p in spec_dir.glob("*.md")} if spec_dir.is_dir() else set()
+    for layer, names in wanted.items():
+        for n in names:
+            if n not in have:
+                bad.append(f"清单 {layer} 里的 {n!r} 没有规格文件 docs/ui/widgets/{n}.md")
+
+    REQUIRED = [
+        "层级", "职责", "属性(in)", "状态(内部)", "回调(out)",
+        "令牌", "布局契约", "交互", "动画", "无障碍", "视觉基线", "测试",
+    ]
+    # **五层都合法**（AUI §8.1）：P 原语 / W 控件 / C 组件 / S 壳与构件。
+    # 第一版只写了 W/C/S，结果 12 个 P 层规格全被误报 ——
+    # **门禁报错也要先核它自己对不对**（ADR-450 第四条纪律）。
+    VALID_LAYERS = ("P", "W", "C", "S")
+    for p in (sorted(spec_dir.glob("*.md")) if spec_dir.is_dir() else []):
+        body = p.read_text(encoding="utf-8", errors="replace")
+        for f in REQUIRED:
+            if f not in body:
+                bad.append(f"{p.relative_to(ROOT)}：缺字段「{f}」（模板 §8.2）")
+        m = re.search(r"^\s*层级\s*[:：]\s*(\S+)", body, re.M)
+        if not m:
+            continue
+        lv = m.group(1).strip("*` ")
+        if lv not in VALID_LAYERS:
+            bad.append(f"{p.relative_to(ROOT)}：层级={lv!r} 非法（只允许 W / C / S）")
+    return bad
+
+
 def check_baseline_packages() -> list[str]:
     """**ADR-437**：`PACKAGES` 与 workspace 成员双向对账。
 
@@ -10459,6 +10524,8 @@ def do_check(elf: Path | None) -> int:
         "check-ktest-anchors": lambda: check_ktest_anchors(),
                 # **ADR-437**：`PACKAGES` 与 workspace 成员双向对账。
         # 三次漏统（ADR-390/435/436）的共同原因是「新增包时忘了加」。
+                # **ADR-460**：AUI 控件规格与清单双向对账（G7 前置）。
+        "check-ui-widgets": lambda: check_ui_widgets(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),
