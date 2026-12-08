@@ -113,6 +113,13 @@ version = "0.0.0"
 [[package]]
 name = "aurora-user-auicalc"
 version = "0.0.0"
+dependencies = [
+ "aui-calc",
+ "aui-core",
+ "aui-render",
+ "aui-text",
+ "aui-widgets",
+]
 
 [[package]]
 name = "aurora-user-echoargs"
