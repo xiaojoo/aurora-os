@@ -10731,6 +10731,60 @@ def check_rect_cmd_pairing() -> list[str]:
     return bad
 
 
+def check_survey_counts() -> list[str]:
+    """**ADR-610**：对照表的汇总数字必须与表格自身一致**。
+
+    为什么要它：ADR-605 建了对照表，而汇总数字是**手写的** ——
+    实测手写 17/6/4/16，脚本数出 20/5/3/17，**差了 3**。
+
+    判据：从表格行里数出 ✅/⚠/❌/— 的个数，
+    **与汇总区写的数字逐个对账**。
+
+    **它不判断状态是对的** —— 只判「汇总与明细不矛盾」。
+    那不是偷懒：**「明细是对的」需要人，而「汇总等于明细」是机器可以算的**。
+    """
+    bad: list[str] = []
+    p = ROOT / "docs" / "design" / "AUI文档逐节完成度对照表.md"
+    if not p.is_file():
+        return []   # 对照表不存在不是错
+    text = p.read_text(encoding="utf-8", errors="replace")
+
+    # **第一步：从表格行数出真实个数**
+    marks = {"✅": 0, "⚠": 0, "❌": 0, "—": 0}
+    for ln in text.split(chr(10)):
+        if not ln.startswith("|"):
+            continue
+        cells = [c.strip() for c in ln.split("|")]
+        if len(cells) < 4:
+            continue
+        st = cells[2]
+        if st in marks:
+            marks[st] += 1
+
+    # **第二步：从汇总区读写着的数字**
+    declared = {}
+    for ln in text.split(chr(10)):
+        for mk in marks:
+            key = "标 " + mk + " 的节"
+            if ln.startswith("|") and key in ln:
+                # **取最后一个整数**
+                nums = [t for t in ln.replace("*", " ").split() if t.isdigit()]
+                if nums:
+                    declared[mk] = int(nums[-1])
+
+    # **第三步：对账**
+    for mk, n in marks.items():
+        if mk not in declared:
+            bad.append(f"汇总区缺「标 {mk} 的节」这一行（实数 {n}）")
+            continue
+        if declared[mk] != n:
+            bad.append(
+                f"标 {mk} 的节：汇总写 {declared[mk]}，表格实数 {n}"
+                " —— 改汇总或改明细，两者必须一致。"
+            )
+    return bad
+
+
 def check_ui_widgets() -> list[str]:
     """**ADR-460**：AUI 控件规格与清单双向对账（G7 前置）。
 
@@ -11003,6 +11057,8 @@ def do_check(elf: Path | None) -> int:
         "check-a11y-coverage": lambda: check_a11y_coverage(),
         # **ADR-588**：矩形与命令成对记录（只减不增）。
         "check-rect-cmd-pairing": lambda: check_rect_cmd_pairing(),
+        # **ADR-610**：对照表汇总数字与明细对账。
+        "check-survey-counts": lambda: check_survey_counts(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),
