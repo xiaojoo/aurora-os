@@ -478,6 +478,148 @@ impl A11y {
     }
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-579：三棵树 —— 第一棵与差异比对**（AUI §7.3）
+//
+// 文档 548–554 行：
+//
+// | 树 | 谁拥有 | 何时重建 |
+// |---|---|---|
+// | 视图描述（View）| 应用代码 | 状态变化时重新生成 |
+// | 组件树（Widget）| aui-core | 与 View 做差异比对，**只更新变化节点** |
+// | 渲染对象 | aui-render | 仅在布局/样式脏时重算 |
+//
+// ## 本片做第一棵树 + 差异比对
+//
+// **为什么先做它**：它是另两棵的输入。没有 View 就没有“跟谁比”。
+//
+// ## 为什么差异比对要按位置 + 类型
+//
+// **两个节点是否「同一个节点」取决于两件事：**
+//
+// | 依据 | 为什么 |
+// |---|---|
+// | **位置（同一个父下的第 i 个子节点）** | 否则无法知道谁对应谁 |
+// | **类型（`kind`）** | 位置相同但类型变了 = 整个子树重建 |
+//
+// **只看位置不看类型**会让「按钮变标签」被当成「同一个按钮改了文字」——
+// 那在大多数情况下对，**但当两个类型的子节点结构不同时会出错**。
+
+/// **ADR-579**：一个节点的类型（用于差异比对）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    /// 分组容器（不自己画，只包子节点）。
+    Group,
+    /// 文本。
+    Text,
+    /// 矩形（底色 / 边框）。
+    Rect,
+    /// 图标。
+    Icon,
+    /// 图片。
+    Image,
+}
+
+/// **ADR-579**：一个视图节点**（第一棵树）**。
+///
+/// **它是不可变的** —— 应用每次状态变化都**重新生成一棵**，
+/// 然后与旧树比对。这是文档 552 行「状态变化时重新生成」的含义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewNode {
+    /// 节点类型（**差异比对的第二个依据**）。
+    pub kind: NodeKind,
+    /// 内容标识（**用于判「同一个节点内容变了没」**）。
+    pub payload: u64,
+    /// 子节点范围（在扁平数组里的起点）。
+    pub first_child: usize,
+    /// 子节点个数。
+    pub child_count: usize,
+}
+
+/// **ADR-579**：一棵视图树**（扁平存储，根在下标 0）**。
+///
+/// ## 为什么是扁平数组而不是 `Box`/递归
+///
+/// **`no_std` 下没有堆分配的保证**，而且每帧重建一棵树用堆会碎片化。
+/// **扁平数组 + 预分配缓冲**是这个仓库的已有惯例（与 `Rendered` 同形）。
+#[derive(Clone, Copy, Debug)]
+pub struct ViewTree<'a> {
+    nodes: &'a [ViewNode],
+}
+
+impl<'a> ViewTree<'a> {
+    /// 从一个节点切片建一棵树。
+    pub const fn new(nodes: &'a [ViewNode]) -> Self {
+        Self { nodes }
+    }
+
+    /// 节点总数。
+    pub const fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// 是否为空。
+    pub const fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// 取下标 `i` 的节点。
+    pub fn node(&self, i: usize) -> Option<&ViewNode> {
+        self.nodes.get(i)
+    }
+}
+
+/// **ADR-579**：差异比对的一条结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Diff {
+    /// 两边都有、类型与内容都相同 —— **不需重绘**。
+    Same,
+    /// 两边都有、类型相同但**内容变了** —— 只重绘这一个。
+    Changed,
+    /// 新树有、旧树没有 —— **新建**。
+    Added,
+    /// 旧树有、新树没有 —— **删除**。
+    Removed,
+    /// 位置相同但**类型不同** —— **整个子树重建**。
+    Replaced,
+}
+
+/// **ADR-579**：比对两棵树，输出每个位置的差异。
+///
+/// ## 三个判据
+///
+/// | 情形 | 结果 |
+/// |---|---|
+/// | 类型相同 + 内容相同 | `Same` |
+/// | 类型相同 + 内容不同 | `Changed` |
+/// | 类型不同 | `Replaced`（**不是 `Changed`**）|
+///
+/// **第三条是本函数存在的理由**：把「类型变了」当成「内容变了」
+/// 会让子节点树结构错位。
+pub fn diff(old: ViewTree, new: ViewTree, out: &mut [Diff]) -> usize {
+    let n = if old.len() > new.len() { old.len() } else { new.len() };
+    let cap = if out.len() < n { out.len() } else { n };
+    let mut i = 0usize;
+    while i < cap {
+        out[i] = match (old.node(i), new.node(i)) {
+            (Some(o), Some(nw)) => {
+                if o.kind != nw.kind {
+                    Diff::Replaced
+                } else if o.payload != nw.payload {
+                    Diff::Changed
+                } else {
+                    Diff::Same
+                }
+            }
+            (None, Some(_)) => Diff::Added,
+            (Some(_), None) => Diff::Removed,
+            (None, None) => Diff::Same,
+        };
+        i += 1;
+    }
+    cap
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -1402,6 +1544,88 @@ mod tests {
     #[test]
     fn unspecified_has_explicit_name() {
         assert_eq!(Role::Unspecified.name(), "unspecified");
+    }
+
+
+    // ---- **ADR-579：三棵树之第一棵 + 差异比对** ----
+
+    fn n(kind: NodeKind, payload: u64) -> ViewNode {
+        ViewNode { kind, payload, first_child: 0, child_count: 0 }
+    }
+
+    /// **内容与类型都相同 ⇒ Same（不重绘）**。
+    #[test]
+    fn identical_trees_are_all_same() {
+        let a = [n(NodeKind::Text, 1), n(NodeKind::Rect, 2)];
+        let b = [n(NodeKind::Text, 1), n(NodeKind::Rect, 2)];
+        let mut out = [Diff::Removed; 2];
+        let k = diff(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        assert_eq!(k, 2);
+        assert_eq!(out, [Diff::Same, Diff::Same], "完全相同不能报变化");
+    }
+
+    /// **类型相同、内容变了 ⇒ Changed**。
+    #[test]
+    fn content_change_is_changed() {
+        let a = [n(NodeKind::Text, 1)];
+        let b = [n(NodeKind::Text, 9)];
+        let mut out = [Diff::Same; 1];
+        diff(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        assert_eq!(out[0], Diff::Changed);
+    }
+
+    /// **类型变了 ⇒ Replaced（不是 Changed）** —— 这是本函数存在的理由。
+    #[test]
+    fn kind_change_is_replaced() {
+        let a = [n(NodeKind::Text, 1)];
+        let b = [n(NodeKind::Icon, 1)];
+        let mut out = [Diff::Same; 1];
+        diff(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        assert_eq!(out[0], Diff::Replaced, "类型变了必须报 Replaced");
+        assert_ne!(out[0], Diff::Changed, "不能降级成 Changed");
+    }
+
+    /// **新树更长 ⇒ 多出来的位置是 Added**。
+    #[test]
+    fn longer_new_tree_adds() {
+        let a = [n(NodeKind::Text, 1)];
+        let b = [n(NodeKind::Text, 1), n(NodeKind::Rect, 2)];
+        let mut out = [Diff::Same; 2];
+        let k = diff(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        assert_eq!(k, 2, "应按较长的那棵算");
+        assert_eq!(out[0], Diff::Same);
+        assert_eq!(out[1], Diff::Added);
+    }
+
+    /// **旧树更长 ⇒ 多出来的位置是 Removed**。
+    #[test]
+    fn shorter_new_tree_removes() {
+        let a = [n(NodeKind::Text, 1), n(NodeKind::Rect, 2)];
+        let b = [n(NodeKind::Text, 1)];
+        let mut out = [Diff::Same; 2];
+        let k = diff(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        assert_eq!(k, 2);
+        assert_eq!(out[0], Diff::Same);
+        assert_eq!(out[1], Diff::Removed);
+    }
+
+    /// **输出缓冲区小于树 ⇒ 只写满，不越界**。
+    #[test]
+    fn small_buffer_is_not_overrun() {
+        let a = [n(NodeKind::Text, 1), n(NodeKind::Rect, 2), n(NodeKind::Icon, 3)];
+        let b = [n(NodeKind::Text, 1), n(NodeKind::Rect, 2), n(NodeKind::Icon, 3)];
+        let mut out = [Diff::Removed; 1];   // 只有 1 个槽
+        let k = diff(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        assert_eq!(k, 1, "应返回实际写入数");
+        assert_eq!(out[0], Diff::Same);
+    }
+
+    /// **空树与空树 ⇒ 0 条差异**。
+    #[test]
+    fn empty_trees_produce_nothing() {
+        let mut out = [Diff::Removed; 2];
+        let k = diff(ViewTree::new(&[]), ViewTree::new(&[]), &mut out);
+        assert_eq!(k, 0);
     }
 
 }
