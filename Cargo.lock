@@ -53,6 +53,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aui-ime"
+version = "0.0.0"
+dependencies = [
+ "aui-core",
+]
+
+[[package]]
 name = "aui-input"
 version = "0.0.0"
 dependencies = [

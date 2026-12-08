@@ -77,6 +77,7 @@ crate.aui-input = "aui-input"
 # **ADR-474**：G8 的第一个应用（计算器）。
 # 逻辑是纯函数（不碰像素）；绘制用已有控件，**不新造控件**。
 # 协议消息用穷举 match：**少一个分支就编译不过**（G8 负样本）。
+crate.aui-ime = "aui-ime"
 crate.aui-calc = "aui-calc"
 crate.aurora-user-auicalc = "aurora-user-auicalc"
 # **ADR-477**：第一个 ring3 的 AUI 应用（计算器）。
@@ -203,5 +204,6 @@ license.pending.aui-app = "ADR-009b 未定：AUI 应用框架（事件循环）�
 license.pending.aui-text = "ADR-009b 未定：AUI 文本（字形与排版），许可证随 AUI 线一起定（ADR-468）"
 license.pending.aui-compositor = "ADR-009b 未定：AUI 合成器（G4），许可证随 AUI 线一起定（ADR-471）"
 license.pending.aui-input = "ADR-009b 未定：AUI 输入路由（G5），许可证随 AUI 线一起定（ADR-473）"
+license.pending.aui-ime = "ADR-009b 未定：AUI 拼音输入法，许可证随 AUI 线一起定（ADR-516）"
 license.pending.aui-calc = "ADR-009b 未定：AUI 示范应用（计算器），许可证随 AUI 线一起定（ADR-474）"
 license.pending.aurora-user-auicalc = "ADR-009b 未定：AUI 示范应用的 ring3 产物，许可证随 AUI 线一起定（ADR-477）"

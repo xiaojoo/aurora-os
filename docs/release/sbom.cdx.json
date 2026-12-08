@@ -116,6 +116,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-ime@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aui-ime",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-input@0.0.0",
       "externalReferences": [
         {
@@ -1682,7 +1701,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:427fadc2-ba4b-5bdc-9bb9-7f4499745c77",
+  "serialNumber": "urn:uuid:0687737a-9826-5915-a040-a12b6be66bed",
   "specVersion": "1.6",
   "version": 1
 }
