@@ -58,7 +58,19 @@ SECTIONS {
     *(.rdata)
   } :rodata
 
-  . = 0x100080000;
+  /* **ADR-617：`.slots` 从 0x100080000 挪到 0x100100000。**
+   *
+   * 实测：`.rodata` 从 0x100040000 起，而 `.slots` 在 0x100080000 ——
+   * 两者相距 256 KiB。加完三棵树（ADR-606/607/608）后 `.rodata` 超过了它，
+   * 于是 `section .rodata virtual address range overlaps with .slots`。
+   *
+   * 这正是 ADR-501 那条注释预言的：「下次再涨过它会再报一次」。
+   * 现在给它 768 KiB（0x100040000 → 0x100100000）。
+   *
+   * 为什么可以安全挪：内核测试靠 **program header** 定位 `.slots`，
+   * 不写死地址（`kernel/src/ktests/diag/auicalc.rs:39`）。
+   * 而 `pic` 重定位让两段相距不再受 ±2 GiB 限制。 */
+  . = 0x100100000;
   .slots ALIGN(4K) : {
     KEEP(*(.slots .slots.*))
   } :data
