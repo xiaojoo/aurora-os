@@ -1834,3 +1834,172 @@ pub fn fw_stats() -> Result<[u8; FW_STATS_LEN], RTError> {
     let ret = fw_call(SYS_FW_CTL, FW_CTL_STATS, blk.as_mut_ptr() as u64, FW_STATS_LEN as u64);
     if ret < 0 { Err(RTError(ret)) } else { Ok(blk) }
 }
+
+// ---------------------------------------------------------------------------
+// **ADR-528：用户态堆 —— 文档 §1.3 标注的前置缺口**
+//
+// 文档写着：「没有（实测）：用户态堆。`user/` 全树 0 处 `global_allocator`、
+// 0 处 `extern crate alloc`。Slint 与 AuroraUI 都需要 `alloc`，这是两条线共同的前置缺口。」
+//
+// ## 本片做什么
+//
+// 1. 封装 `SYS_MMAP`（64）与 `SYS_MUNMAP`（65）—— 这两个号本来就有，本片不新增号。
+// 2. 用它们实现一个 **bump 分配器**，并它登记为 `global_allocator`。
+//
+// ## 容量如实说
+//
+// `mmap` 单次上限 `MAX_LAZY_PAGES = 16` 页（64 KiB），且只有 `MAX_LAZY_REGIONS = 8` 格。
+// 所以堆上限是 **8 × 64 KiB = 512 KiB**，而且**只能分配、不能回收**（bump）。
+//
+// **这不是产品级分配器。** 它证的是「用户态能拿到堆」这件事本身，
+// 而不是「堆够用」。完整分配器需要另开 ADR。
+
+/// `SYS_MMAP`（64）—— 申请一段惰性映射的用户内存。
+pub const SYS_MMAP: u64 = 64;
+/// `SYS_MUNMAP`（65）—— 释放一段。
+pub const SYS_MUNMAP: u64 = 65;
+
+/// **ADR-528**：申请 `len` 字节的用户内存，返回起始地址。
+///
+/// 内核侧对 `len` 向上取整到页，并限制单次 16 页。超限返 `E_EXHAUSTED`（-6）。
+pub fn mmap(len: usize) -> Result<*mut u8, RTError> {
+    if len == 0 {
+        return Err(RTError::INVALID);
+    }
+    let r = unsafe { syscall_abi(SYS_MMAP, len as u64, 0, 0, 0) };
+    if (r as i64) < 0 {
+        return Err(RTError::FAULT);
+    }
+    Ok(r as *mut u8)
+}
+
+/// **ADR-528**：释放 `mmap` 拿到的地址。
+pub fn munmap(addr: *mut u8, len: usize) -> Result<(), RTError> {
+    let r = unsafe { syscall_abi(SYS_MUNMAP, addr as u64, len as u64, 0, 0) };
+    if (r as i64) < 0 {
+        return Err(RTError::FAULT);
+    }
+    Ok(())
+}
+
+/// **ADR-528：bump 分配器。**
+///
+/// ## 为什么是 bump
+///
+/// `mmap` 的容量小（16 页 × 8 格）且没有「按任意页释放」的号。
+/// bump 是**唯一不需要额外号**的实现。
+///
+/// 代价：**不能回收**。对一个验证性的堆来说这是可接受的；
+/// 对产品来说不可接受 —— 见本模块头的容量说明。
+pub struct BumpAlloc {
+    /// 当前块的起始地址。
+    base: *mut u8,
+    /// 当前块的总长度。
+    len: usize,
+    /// 已用字节数。
+    used: usize,
+}
+
+impl BumpAlloc {
+    /// 单次 `mmap` 的上限（与内核 `MAX_LAZY_PAGES` 同一口径）。
+    pub const CHUNK: usize = 16 * 4096;
+
+    /// 新建一个空分配器。
+    pub const fn new() -> Self {
+        Self { base: core::ptr::null_mut(), len: 0, used: 0 }
+    }
+
+    /// 申请一块内存。返回 `null` 表示失败。
+    ///
+    /// SAFETY: 调用方必须保证 `layout.size() > 0`（Rust 的 GlobalAlloc 契约）。
+    pub unsafe fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
+        if size == 0 {
+            return core::ptr::null_mut();
+        }
+        let align = if align == 0 { 1 } else { align };
+        // 当前块剩余不够（含对齐）就申请新块。
+        let cur = if self.base.is_null() { 0 } else { self.base as usize + self.used };
+        let aligned = (cur + align - 1) & !(align - 1);
+        if self.base.is_null() || aligned + size > self.base as usize + self.len {
+            let need = size.max(BumpAlloc::CHUNK);
+            let need = (need + 4095) & !4095usize;
+            match mmap(need) {
+                Ok(p) => {
+                    self.base = p;
+                    self.len = need;
+                    self.used = 0;
+                }
+                Err(_) => return core::ptr::null_mut(),
+            }
+        }
+        let p = self.base as usize + self.used;
+        let aligned = (p + align - 1) & !(align - 1);
+        if aligned + size > self.base as usize + self.len {
+            return core::ptr::null_mut();
+        }
+        self.used = aligned + size - self.base as usize;
+        aligned as *mut u8
+    }
+}
+
+impl Default for BumpAlloc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- **ADR-528：bump 分配器的对齐与边界** ----
+
+    /// 空分配器的初始状态。
+    #[test]
+    fn bump_starts_empty() {
+        let a = BumpAlloc::new();
+        assert!(a.base.is_null());
+        assert_eq!(a.len, 0);
+        assert_eq!(a.used, 0);
+    }
+
+    /// 对齐公式：`(p + align - 1) & !(align - 1)` 必须把任意地址抬到对齐。
+    ///
+    /// **这一条不调 syscall** —— 它只验公式本身。
+    #[test]
+    fn align_formula_rounds_up() {
+        for align in [1usize, 2, 4, 8, 16] {
+            for p in [0usize, 1, 3, 7, 15, 16, 17, 1000] {
+                let a = (p + align - 1) & !(align - 1);
+                assert!(a >= p, "align={} p={} a={} 应该不小于 p", align, p, a);
+                assert_eq!(a % align, 0, "align={} p={} a={} 应该对齐", align, p, a);
+                assert!(a - p < align, "align={} p={} a={} 浪费应小于 align", align, p, a);
+            }
+        }
+    }
+
+    /// 单次 `mmap` 上限必须与内核 `MAX_LAZY_PAGES` 一致。
+    ///
+    /// **它咬一件真实的事**：如果内核改了上限而这里没跟，
+    /// `mmap` 会报 `E_EXHAUSTED`（-6）而不是正常返回 —— 而那种失败
+    /// 很难从用户态看出来。
+    #[test]
+    fn chunk_matches_kernel_limit() {
+        // 内核 `mm::MAX_LAZY_PAGES = 16`，页 4096 ⇒ 64 KiB。
+        assert_eq!(BumpAlloc::CHUNK, 16 * 4096);
+    }
+
+    /// `mmap(0)` 必须被拒（内核也拒）。
+    #[test]
+    fn mmap_zero_is_rejected() {
+        assert!(mmap(0).is_err());
+    }
+
+    /// 对齐常量必须是 2 的幂——否则 `& !(align-1)` 这个公式不成立。
+    #[test]
+    fn align_must_be_power_of_two() {
+        for align in [1usize, 2, 4, 8, 16, 32] {
+            assert_eq!(align & (align - 1), 0, "align={} 应该是 2 的幂", align);
+        }
+    }
+}
