@@ -2124,4 +2124,30 @@ mod tests {
         // **而实际写了 64 个像素** —— 两者不一致，那就是本测试的意义
         assert_eq!(ct.pixels(), 64);
     }
+
+    /// **ADR-640：`RebuildStats` 的不变式 —— `considered == skipped + rebuilt`。**
+    ///
+    /// **为什么要它**：`objects_rebuilt` 直接进 G11 判据，
+    /// 而它是 `RebuildStats.rebuilt` 拄过去的。若那三个数不自洽，
+    /// 判据的分子就不可信。
+    #[test]
+    fn rebuild_stats_satisfies_considered_eq_skipped_plus_rebuilt() {
+        let mut objects = [RenderObject::default(); 4];
+        let mut widgets = [aui_core::WidgetNode::default(); 4];
+        // 两个脏、两个不脏
+        widgets[1].dirty = true;
+        widgets[3].dirty = true;
+        let rects = [tgt_rect(0, 0, 4, 4); 4];
+        let rgba = [0xFFFF_FFFFu32; 4];
+        let s = rebuild_objects(&mut objects, &widgets, &rects, &rgba);
+        assert_eq!(s.considered, 4);
+        assert_eq!(s.skipped, 2);
+        assert_eq!(s.rebuilt, 2);
+        assert_eq!(s.considered, s.skipped + s.rebuilt);
+        // **且 `objects[i].rebuilt` 必须与统计一致**
+        assert!(!objects[0].rebuilt);
+        assert!(objects[1].rebuilt);
+        assert!(!objects[2].rebuilt);
+        assert!(objects[3].rebuilt);
+    }
 }
