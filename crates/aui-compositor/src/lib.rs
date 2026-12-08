@@ -49,6 +49,108 @@ pub enum PreviewError {
     BadTarget,
 }
 
+// ---------------------------------------------------------------------------
+// **ADR-549：Alt-Tab 切换器**（AUI §10.1 G9）
+//
+// 文档 19 行写着：「Dock 悬停预览、**Alt-Tab**、最小化动画在「每窗口独立缓冲」
+// 的架构下是**缩放合成**」。
+//
+// 而 G9（第 737 行）把 Alt-Tab 列为里程碑一项。
+//
+// ## 它是什么
+//
+// 按住 Alt 时弹出一个存活窗口的缩略图列表，Tab 在其中移动，
+// 松开 Alt 时当前选中的窗口被提到顶层。
+//
+// ## 本片只做状态机
+//
+// **它不负责画。** 画一个缩略图列表是 `aui-widgets` 的事，
+// 而「选中谁、怎么循环、松开时提谁」是状态机的事。
+// **两件事分开，才能各自测。**
+
+/// **ADR-549**：Alt-Tab 切换器的状态机。
+///
+/// ## 三个状态
+///
+/// | 状态 | 含义 |
+/// |---|---|
+/// | 未激活 | Alt 没按下 |
+/// | 激活中（选中 i）| Alt 按着，当前选中第 i 个 |
+///
+/// ## 为什么要有它
+///
+/// 「按住 Alt → Tab → Tab → 松开」这个序列如果把状态散在调用方，
+/// 每个调用方都要重写一遍。而且**松开时要知道“刚刚选中谁”** ——
+/// 那不是一个单独的事件能回答的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AltTab {
+    /// 当前是否激活（Alt 按着）。
+    active: bool,
+    /// 当前选中的序号（对 `live_windows` 写入的那个列表）。
+    sel: usize,
+}
+
+impl AltTab {
+    /// 新切换器（未激活）。
+    pub const fn new() -> Self {
+        Self { active: false, sel: 0 }
+    }
+
+    /// 是否激活。
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// 当前选中序号。
+    pub const fn selected(&self) -> usize {
+        self.sel
+    }
+
+    /// **Alt 按下**：激活并选中第 0 个。
+    ///
+    /// **已激活时再按 Alt 是 no-op** —— 否则连续按会把选中归零。
+    pub fn open(&mut self, n: usize) {
+        if self.active || n == 0 {
+            return;
+        }
+        self.active = true;
+        self.sel = 0;
+    }
+
+    /// **Tab**：选中往后移一个（循环）。
+    ///
+    /// `n` 是当前存活窗口数。**不激活时调它是 no-op**。
+    pub fn advance(&mut self, n: usize) {
+        if !self.active || n == 0 {
+            return;
+        }
+        self.sel = (self.sel + 1) % n;
+    }
+
+    /// **Alt 松开**：返回选中的序号，并退出激活。
+    ///
+    /// **未激活时返 `None`** —— 调用方据此判断「这不是一次切换」。
+    pub fn close(&mut self) -> Option<usize> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        Some(self.sel)
+    }
+
+    /// 强制取消（例如窗口在切换中被关掉）。**不返回选中项**。
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.sel = 0;
+    }
+}
+
+impl Default for AltTab {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 一个窗口。
 #[derive(Clone, Copy)]
 struct Window {
@@ -284,6 +386,35 @@ impl Compositor {
         self.windows[id].visible = false;
         self.add_damage(r);
         true
+    }
+
+
+    /// **一个窗口的矩形**（不存在或已关闭返 `None`）。
+    ///
+    /// **ADR-548**：Alt-Tab 切换器要遍历存活窗口。
+    /// 它不能直接读内部数组 —— 而且那个数组里有「已关闭但占槽」的项。
+    pub fn window_rect(&self, id: usize) -> Option<Rect> {
+        if !self.is_alive(id) {
+            return None;
+        }
+        Some(self.windows[id].rect)
+    }
+
+    /// **遍历所有存活窗口的 id**，按 z 序从下到上。
+    ///
+    /// 调用方提供 `dst`，**不分配** —— 本包 `no_std` 无堆。
+    /// 返回写入了几个；`dst` 不够时只写能装下的前几个。
+    pub fn live_windows(&self, dst: &mut [usize]) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < self.n && n < dst.len() {
+            if self.windows[i].surface.is_some() {
+                dst[n] = i;
+                n += 1;
+            }
+            i += 1;
+        }
+        n
     }
 
     /// 窗口是否仍存在（按 `surface` 有没有判）。
@@ -1212,6 +1343,110 @@ mod tests {
         let mut dst = [0u32; 4];
         assert!(c.preview_scaled(lo, &mut dst, 2, 2).is_ok());
         assert_eq!(dst[0], 0xAAAA_AAAA, "缩放预览也不能混入上层");
+    }
+
+
+    // ---- **ADR-549：Alt-Tab 切换器** ----
+
+    /// **循环选择**：3 个窗口，Tab 三次应回到 0。
+    #[test]
+    fn alttab_cycles_through_windows() {
+        let mut a = AltTab::new();
+        a.open(3);
+        assert!(a.is_active());
+        assert_eq!(a.selected(), 0);
+        a.advance(3);
+        assert_eq!(a.selected(), 1);
+        a.advance(3);
+        assert_eq!(a.selected(), 2);
+        a.advance(3);
+        assert_eq!(a.selected(), 0, "Tab 应该循环");
+    }
+
+    /// **松开返回选中项，并退出激活**。
+    #[test]
+    fn alttab_close_returns_selection() {
+        let mut a = AltTab::new();
+        a.open(3);
+        a.advance(3);
+        assert_eq!(a.close(), Some(1));
+        assert!(!a.is_active());
+        // **未激活时再 close 是 None** —— 调用方据此判「不是切换」
+        assert_eq!(a.close(), None);
+    }
+
+    /// **未激活时 advance 是 no-op**（否则单独按 Tab 会改选中）。
+    #[test]
+    fn alttab_advance_ignored_when_inactive() {
+        let mut a = AltTab::new();
+        a.advance(3);
+        assert_eq!(a.selected(), 0);
+        assert!(!a.is_active());
+    }
+
+    /// **重复 open 不把选中归零**（Alt 长按会产生多次按下消息）。
+    #[test]
+    fn alttab_open_is_idempotent() {
+        let mut a = AltTab::new();
+        a.open(3);
+        a.advance(3);
+        // 此时选中 1；再来一次 open 不能把它归零
+        a.open(3);
+        assert_eq!(a.selected(), 1, "重复 open 不应归零");
+    }
+
+    /// **空列表不激活**。
+    #[test]
+    fn alttab_empty_does_not_activate() {
+        let mut a = AltTab::new();
+        a.open(0);
+        assert!(!a.is_active());
+        assert_eq!(a.close(), None);
+    }
+
+    // ---- **ADR-548：窗口访问器** ----
+
+    /// **`live_windows` 只返存活窗口，且从下到上**。
+    #[test]
+    fn live_windows_skips_closed() {
+        static PX: [u32; 4] = [1, 2, 3, 4];
+        let mut c = Compositor::new(0xFF00_0000);
+        let a = c.add_window(rect(0, 0, 2, 2)).unwrap();
+        let b = c.add_window(rect(10, 0, 2, 2)).unwrap();
+        let d = c.add_window(rect(20, 0, 2, 2)).unwrap();
+        assert!(c.commit(a, Surface { pixels: &PX, stride: 2, opaque: true }));
+        assert!(c.commit(b, Surface { pixels: &PX, stride: 2, opaque: true }));
+        assert!(c.commit(d, Surface { pixels: &PX, stride: 2, opaque: true }));
+
+        let mut buf = [0usize; 8];
+        assert_eq!(c.live_windows(&mut buf), 3);
+        assert_eq!(&buf[..3], &[a, b, d]);
+
+        // 关一个中间的
+        assert!(c.close_window(b));
+        assert_eq!(c.live_windows(&mut buf), 2);
+        assert_eq!(&buf[..2], &[a, d], "已关闭的不能出现");
+
+        // **dst 不够时只写能装下的**
+        let mut small = [0usize; 1];
+        assert_eq!(c.live_windows(&mut small), 1);
+    }
+
+    /// **`window_rect` 对已关闭窗口返 None**。
+    #[test]
+    fn window_rect_none_when_closed() {
+        static PX: [u32; 4] = [1, 2, 3, 4];
+        let mut c = Compositor::new(0xFF00_0000);
+        let w = c.add_window(rect(5, 7, 2, 2)).unwrap();
+        // 未 commit 时也不算存活
+        assert_eq!(c.window_rect(w), None);
+        assert!(c.commit(w, Surface { pixels: &PX, stride: 2, opaque: true }));
+        let r = c.window_rect(w).unwrap();
+        assert_eq!(r.origin.x.0, 5);
+        assert_eq!(r.origin.y.0, 7);
+        assert!(c.close_window(w));
+        assert_eq!(c.window_rect(w), None);
+        assert_eq!(c.window_rect(999), None);
     }
 
 }
