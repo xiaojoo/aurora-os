@@ -243,6 +243,241 @@ pub fn wallpaper_preview(at: Rect, c1: u32, c2: u32) -> Rendered {
     r
 }
 
+
+// --------------------------------------------------------------------------- W 层（控件）
+
+/// `toggle`：开关。
+///
+/// `checked` 两态底色不同（**X1**），圆形指示器靠左/右。
+pub fn toggle(at: Rect, checked: bool, on_rgba: u32, off_rgba: u32, knob_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if checked { on_rgba } else { off_rgba } });
+    let d = at.h;
+    let knob_x = if checked {
+        at.origin.x.add(at.w).sub(d)
+    } else {
+        at.origin.x
+    };
+    let knob = Rect { origin: aui_core::Point { x: knob_x, y: at.origin.y }, w: d, h: d };
+    r.push_rect(knob);
+    r.push_cmd(DrawCmd::FillRect { rect: knob, rgba: knob_rgba });
+    r
+}
+
+/// `segmented`：两段切换。
+///
+/// `left_selected` 决定哪一半高亮（**X2**）。
+pub fn segmented(at: Rect, left_selected: bool, sel_rgba: u32, rest_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    let half = Px(at.w.0 / 2);
+    let l = Rect { origin: at.origin, w: half, h: at.h };
+    let rt = Rect { origin: aui_core::Point { x: at.origin.x.add(half), y: at.origin.y }, w: at.w.sub(half), h: at.h };
+    r.push_cmd(DrawCmd::FillRect { rect: l, rgba: if left_selected { sel_rgba } else { rest_rgba } });
+    r.push_cmd(DrawCmd::FillRect { rect: rt, rgba: if left_selected { rest_rgba } else { sel_rgba } });
+    r
+}
+
+/// `segmented3`：三段切换。
+///
+/// `current` 是 0/1/2；超出范围被钳到 0。**X3**：三段各自高亮不同。
+pub fn segmented3(at: Rect, current: u8, sel_rgba: u32, rest_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    let cur = if current > 2 { 0 } else { current };
+    let w3 = at.w.0 / 3;
+    let mut i = 0u16;
+    while i < 3 {
+        let x = at.origin.x.add(Px(w3 * i));
+        let w = if i == 2 { at.w.sub(Px(w3 * 2)) } else { Px(w3) };
+        let seg = Rect { origin: aui_core::Point { x, y: at.origin.y }, w, h: at.h };
+        r.push_cmd(DrawCmd::FillRect { rect: seg, rgba: if i == cur as u16 { sel_rgba } else { rest_rgba } });
+        i += 1;
+    }
+    r
+}
+
+/// `accent_slider`：强调色滑杆。
+///
+/// `permille` 是 0..=1000 的千分数。**为什么不用 `f32`**：
+/// 本 crate 是 `no_std`，目标可能没启 FPU。与 `progress_bar` 同形。
+///
+/// **X4**：0 / 500 / 1000 三个位置都要测。
+pub fn accent_slider(at: Rect, permille: u16, track: u32, fill: u32, knob_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: track });
+    let p = if permille > 1000 { 1000 } else { permille };
+    let w = Px(((at.w.0 as u32 * p as u32) / 1000) as u16);
+    if w.0 > 0 {
+        let f = Rect { origin: at.origin, w, h: at.h };
+        r.push_cmd(DrawCmd::FillRect { rect: f, rgba: fill });
+    }
+    // 滑块在当前位置
+    let kh = Px(at.h.0.saturating_mul(2));
+    let kx = at.origin.x.add(w).sub(Px(at.h.0 / 2));
+    let knob = Rect { origin: aui_core::Point { x: kx, y: at.origin.y.sub(Px(at.h.0 / 2)) }, w: kh, h: kh };
+    r.push_rect(knob);
+    r.push_cmd(DrawCmd::FillRect { rect: knob, rgba: knob_rgba });
+    r
+}
+
+/// `search_box`：搜索框。
+///
+/// 输出底框与左侧放大镜位置；文本由字体引擎画。
+pub fn search_box(at: Rect, field_bg: u32, icon_size: Px, icon_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: field_bg });
+    let icon = Rect {
+        origin: aui_core::Point { x: at.origin.x.add(Px(8)), y: at.origin.y.add(Px((at.h.0.saturating_sub(icon_size.0)) / 2)) },
+        w: icon_size,
+        h: icon_size,
+    };
+    r.push_rect(icon);
+    r.push_cmd(DrawCmd::FillRect { rect: icon, rgba: icon_rgba });
+    r
+}
+
+/// `mini_select`：小型下拉选择。
+///
+/// 本函数只算**当前选项的文本行盒**与**展开时的列表框**；
+/// 选项数由 `n_options` 给（不传数组，因为 `no_std` 下不带 `Vec`）。
+pub fn mini_select(at: Rect, n_options: usize, open: bool, row_h: Px, bg: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: bg });
+    if open && n_options > 0 {
+        let h = Px((row_h.0 as u32 * n_options as u32).min(u16::MAX as u32) as u16);
+        let list = Rect { origin: aui_core::Point { x: at.origin.x, y: at.origin.y.add(at.h) }, w: at.w, h };
+        r.push_rect(list);
+        r.push_cmd(DrawCmd::FillRect { rect: list, rgba: bg });
+    }
+    r
+}
+
+/// `link_button`：文字链接按钮。
+///
+/// `primary` 决定底色；`stub` 为占位态（不发命令）。
+pub fn link_button(at: Rect, primary: bool, stub: bool, primary_rgba: u32, plain_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    if !stub {
+        r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if primary { primary_rgba } else { plain_rgba } });
+    }
+    r
+}
+
+/// `scroll_area`：可滚动区域。
+///
+/// 返回**内容盒**（减 padding）与**滚动条盒**（需要时）。
+pub fn scroll_area(at: Rect, pad: Padding, show_scrollbar: bool, bar: Px, bar_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    let content = Rect {
+        origin: aui_core::Point { x: at.origin.x.add(pad.left), y: at.origin.y.add(pad.top) },
+        w: at.w.sub(pad.horizontal()),
+        h: at.h.sub(pad.vertical()),
+    };
+    r.push_rect(content);
+    if show_scrollbar {
+        let sb = Rect { origin: aui_core::Point { x: at.origin.x.add(at.w).sub(bar), y: at.origin.y }, w: bar, h: at.h };
+        r.push_rect(sb);
+        r.push_cmd(DrawCmd::FillRect { rect: sb, rgba: bar_rgba });
+    }
+    r
+}
+
+/// `breadcrumb`：面包屑。
+///
+/// 两段文本的行盒 + 一个分隔符位置。
+pub fn breadcrumb(at: Rect, sep: Px, sep_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    let w = Px(at.w.0 / 2);
+    let a = Rect { origin: at.origin, w, h: at.h };
+    let b = Rect { origin: aui_core::Point { x: at.origin.x.add(w), y: at.origin.y }, w: at.w.sub(w), h: at.h };
+    r.push_rect(a);
+    r.push_rect(b);
+    let s = Rect { origin: aui_core::Point { x: at.origin.x.add(w).sub(sep), y: at.origin.y }, w: sep, h: at.h };
+    r.push_cmd(DrawCmd::FillRect { rect: s, rgba: sep_rgba });
+    r
+}
+
+/// `confirm_dialog`：确认对话框。
+///
+/// **X5**：`danger` 改变主按钮配色。`open=false` 时不发任何命令。
+pub fn confirm_dialog(at: Rect, open: bool, danger: bool, ok_rgba: u32, danger_rgba: u32, scrim_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    if !open {
+        return r;
+    }
+    r.push_rect(at);
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: scrim_rgba });
+    // 底面板（居中偏下）
+    let panel = Rect {
+        origin: aui_core::Point { x: at.origin.x.add(Px(at.w.0 / 6)), y: at.origin.y.add(Px(at.h.0 / 4)) },
+        w: Px(at.w.0 * 2 / 3),
+        h: Px(at.h.0 / 2),
+    };
+    r.push_rect(panel);
+    // 主按钮（右下）
+    let btn = Rect {
+        origin: aui_core::Point { x: panel.origin.x.add(panel.w).sub(Px(72)), y: panel.origin.y.add(panel.h).sub(Px(32)) },
+        w: Px(64),
+        h: Px(24),
+    };
+    r.push_rect(btn);
+    r.push_cmd(DrawCmd::FillRect { rect: btn, rgba: if danger { danger_rgba } else { ok_rgba } });
+    r
+}
+
+/// `drag_area`：拖拽区域。
+///
+/// 只给布局盒；拖拽事件由 `aui-app` 的事件循环接。
+pub fn drag_area(at: Rect) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    r
+}
+
+/// `window_dot`：窗口按钮（关/最小化/最大化）。
+///
+/// `kind`：0 = 关，1 = 最小化，2 = 最大化。**X6**：三种颜色不同。
+pub const DOT_CLOSE: u8 = 0;
+/// 最小化。
+pub const DOT_MIN: u8 = 1;
+/// 最大化。
+pub const DOT_MAX: u8 = 2;
+
+/// 生成一个窗口按钮。
+pub fn window_dot(at: Rect, kind: u8, close_rgba: u32, min_rgba: u32, max_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    let c = match kind {
+        DOT_MIN => min_rgba,
+        DOT_MAX => max_rgba,
+        _ => close_rgba,
+    };
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: c });
+    r
+}
+
+/// `tray_button`：托盘按钮。
+///
+/// `badge` 在右上角加一个小点；`active` 改底色。
+pub fn tray_button(at: Rect, active: bool, badge: bool, active_rgba: u32, rest_rgba: u32, badge_rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect(at);
+    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: if active { active_rgba } else { rest_rgba } });
+    if badge {
+        let d = Px(6);
+        let b = Rect { origin: aui_core::Point { x: at.origin.x.add(at.w).sub(d), y: at.origin.y }, w: d, h: d };
+        r.push_rect(b);
+        r.push_cmd(DrawCmd::FillRect { rect: b, rgba: badge_rgba });
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,4 +697,230 @@ mod tests {
         };
         assert_eq!(last.origin.x.add(last.w), Px(101), "末条带右边界到达容器尾");
     }
+
+    // ================= W 层（ADR-462）=================
+
+    // ---- X1：toggle 两态底色不同
+
+    #[test]
+    fn toggle_on_off_differ() {
+        let on = toggle(rect(40, 20), true, 0xAAAA, 0xBBBB, 0xCCCC);
+        let off = toggle(rect(40, 20), false, 0xAAAA, 0xBBBB, 0xCCCC);
+        let a = match on.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        let b = match off.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_ne!(a, b, "X1：开/关底色必须不同");
+    }
+
+    #[test]
+    fn toggle_knob_moves() {
+        let on = toggle(rect(40, 20), true, 1, 2, 3);
+        let off = toggle(rect(40, 20), false, 1, 2, 3);
+        let a = on.rects()[1].origin.x;
+        let b = off.rects()[1].origin.x;
+        assert!(a.0 > b.0, "开时滑块在右");
+    }
+
+    // ---- X2：segmented 左/右高亮区域不同
+
+    #[test]
+    fn segmented_left_right_differ() {
+        let l = segmented(rect(100, 20), true, 0xAA, 0xBB);
+        let rt = segmented(rect(100, 20), false, 0xAA, 0xBB);
+        let a = match l.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        let b = match rt.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_eq!(a, 0xAA, "左选中时左半是 sel");
+        assert_eq!(b, 0xBB, "右选中时左半是 rest");
+    }
+
+    #[test]
+    fn segmented_two_halves_cover_width() {
+        let r = segmented(rect(101, 20), true, 1, 2);
+        assert_eq!(r.cmds().len(), 2);
+        let a = match r.cmds()[0] { DrawCmd::FillRect { rect, .. } => rect, _ => panic!() };
+        let b = match r.cmds()[1] { DrawCmd::FillRect { rect, .. } => rect, _ => panic!() };
+        assert_eq!(a.origin.x.add(a.w), b.origin.x, "两段必须相接");
+        assert_eq!(b.origin.x.add(b.w), Px(101), "末段到边");
+    }
+
+    // ---- X3：segmented3 三段各自高亮
+
+    #[test]
+    fn segmented3_highlights_each_segment() {
+        let a = segmented3(rect(90, 20), 0, 0xAA, 0xBB);
+        let b = segmented3(rect(90, 20), 1, 0xAA, 0xBB);
+        let c = segmented3(rect(90, 20), 2, 0xAA, 0xBB);
+        let pick = |r: &Rendered, i: usize| match r.cmds()[i] {
+            DrawCmd::FillRect { rgba, .. } => rgba,
+            _ => panic!(),
+        };
+        assert_eq!(pick(&a, 0), 0xAA, "current=0 时第 0 段高亮");
+        assert_eq!(pick(&b, 1), 0xAA, "current=1 时第 1 段高亮");
+        assert_eq!(pick(&c, 2), 0xAA, "current=2 时第 2 段高亮");
+    }
+
+    #[test]
+    fn segmented3_three_segments_cover_width() {
+        let r = segmented3(rect(91, 20), 0, 1, 2);
+        assert_eq!(r.cmds().len(), 3);
+        let last = match r.cmds()[2] { DrawCmd::FillRect { rect, .. } => rect, _ => panic!() };
+        assert_eq!(last.origin.x.add(last.w), Px(91), "末段到边");
+    }
+
+    #[test]
+    fn segmented3_clamps_out_of_range() {
+        let r = segmented3(rect(90, 20), 9, 0xAA, 0xBB);
+        let first = match r.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_eq!(first, 0xAA, "越界钳到 0");
+    }
+
+    // ---- X4：accent_slider 三个位置
+
+    #[test]
+    fn accent_slider_zero_has_no_fill() {
+        let r = accent_slider(rect(200, 8), 0, 1, 2, 3);
+        // 轨道 + 滑块（没有填充）
+        assert_eq!(r.cmds().len(), 2, "0 位置：轨道 + 滑块");
+    }
+
+    #[test]
+    fn accent_slider_half_fill_width() {
+        let r = accent_slider(rect(200, 8), 500, 1, 2, 3);
+        let f = match r.cmds()[1] { DrawCmd::FillRect { rect, .. } => rect, _ => panic!() };
+        assert_eq!(f.w, Px(100), "200 的 50% = 100");
+    }
+
+    #[test]
+    fn accent_slider_full_fill_width() {
+        let r = accent_slider(rect(200, 8), 1000, 1, 2, 3);
+        let f = match r.cmds()[1] { DrawCmd::FillRect { rect, .. } => rect, _ => panic!() };
+        assert_eq!(f.w, Px(200));
+    }
+
+    // ---- search_box / mini_select / link_button
+
+    #[test]
+    fn search_box_has_bg_and_icon() {
+        let r = search_box(rect(120, 24), 0xB0, Px(12), 0x1C);
+        assert_eq!(r.cmds().len(), 2, "底框 + 图标");
+        assert_eq!(r.rects()[1].w, Px(12));
+    }
+
+    #[test]
+    fn mini_select_closed_has_no_list() {
+        let r = mini_select(rect(80, 20), 5, false, Px(18), 0xAB);
+        assert_eq!(r.cmds().len(), 1, "未展开只有主框");
+    }
+
+    #[test]
+    fn mini_select_open_adds_list() {
+        let r = mini_select(rect(80, 20), 5, true, Px(18), 0xAB);
+        assert_eq!(r.cmds().len(), 2, "展开多一个列表框");
+        assert_eq!(r.rects()[1].h, Px(90), "5 行 x 18px");
+    }
+
+    #[test]
+    fn link_button_primary_differs() {
+        let p = link_button(rect(60, 20), true, false, 0xAA, 0xBB);
+        let q = link_button(rect(60, 20), false, false, 0xAA, 0xBB);
+        let a = match p.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        let b = match q.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn link_button_stub_emits_nothing() {
+        let r = link_button(rect(60, 20), true, true, 0xAA, 0xBB);
+        assert_eq!(r.cmds().len(), 0, "stub 不发命令");
+    }
+
+    // ---- scroll_area
+
+    #[test]
+    fn scroll_area_insets_and_bar() {
+        let r = scroll_area(rect(100, 50), Padding::all(Px(4)), true, Px(6), 0x9);
+        assert_eq!(r.rects()[0].w, Px(92), "100 - 4 - 4");
+        assert_eq!(r.cmds().len(), 1, "滚动条一条");
+    }
+
+    #[test]
+    fn scroll_area_without_bar() {
+        let r = scroll_area(rect(100, 50), Padding::all(Px(4)), false, Px(6), 0x9);
+        assert_eq!(r.cmds().len(), 0);
+    }
+
+    // ---- breadcrumb
+
+    #[test]
+    fn breadcrumb_two_halves_and_sep() {
+        let r = breadcrumb(rect(100, 20), Px(4), 0x5);
+        assert_eq!(r.rects().len(), 2, "两段文本盒");
+        assert_eq!(r.cmds().len(), 1, "一个分隔符");
+    }
+
+    // ---- X5：confirm_dialog danger 改配色
+
+    #[test]
+    fn confirm_dialog_danger_changes_button() {
+        let a = confirm_dialog(rect(400, 300), true, false, 0xA, 0xD, 0x5);
+        let b = confirm_dialog(rect(400, 300), true, true, 0xA, 0xD, 0x5);
+        let x = match a.cmds().last().unwrap() { DrawCmd::FillRect { rgba, .. } => *rgba, _ => panic!() };
+        let y = match b.cmds().last().unwrap() { DrawCmd::FillRect { rgba, .. } => *rgba, _ => panic!() };
+        assert_ne!(x, y, "X5：danger 必须改主按钮配色");
+    }
+
+    #[test]
+    fn confirm_dialog_closed_emits_nothing() {
+        let r = confirm_dialog(rect(400, 300), false, false, 1, 2, 3);
+        assert_eq!(r.cmds().len(), 0, "未打开不发命令");
+    }
+
+    // ---- drag_area
+
+    #[test]
+    fn drag_area_has_box() {
+        let r = drag_area(rect(50, 50));
+        assert_eq!(r.rects().len(), 1);
+        assert_eq!(r.cmds().len(), 0, "拖拽区不画底");
+    }
+
+    // ---- X6：window_dot 三种 kind 三种颜色
+
+    #[test]
+    fn window_dot_three_kinds_differ() {
+        let a = window_dot(rect(12, 12), DOT_CLOSE, 0xC, 0x1, 0x2);
+        let b = window_dot(rect(12, 12), DOT_MIN, 0xC, 0x1, 0x2);
+        let c = window_dot(rect(12, 12), DOT_MAX, 0xC, 0x1, 0x2);
+        let pick = |r: &Rendered| match r.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_eq!(pick(&a), 0xC);
+        assert_eq!(pick(&b), 0x1);
+        assert_eq!(pick(&c), 0x2);
+        assert_ne!(pick(&a), pick(&b));
+        assert_ne!(pick(&b), pick(&c));
+    }
+
+    #[test]
+    fn window_dot_unknown_falls_back_to_close() {
+        let r = window_dot(rect(12, 12), 99, 0xC, 0x1, 0x2);
+        let v = match r.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_eq!(v, 0xC, "未知 kind 回退到关");
+    }
+
+    // ---- tray_button
+
+    #[test]
+    fn tray_button_active_changes_bg() {
+        let a = tray_button(rect(32, 32), true, false, 0xAA, 0xBB, 0xC);
+        let b = tray_button(rect(32, 32), false, false, 0xAA, 0xBB, 0xC);
+        let x = match a.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        let y = match b.cmds()[0] { DrawCmd::FillRect { rgba, .. } => rgba, _ => panic!() };
+        assert_ne!(x, y);
+    }
+
+    #[test]
+    fn tray_button_badge_adds_dot() {
+        let a = tray_button(rect(32, 32), false, true, 0xAA, 0xBB, 0xC);
+        let b = tray_button(rect(32, 32), false, false, 0xAA, 0xBB, 0xC);
+        assert_eq!(a.cmds().len(), b.cmds().len() + 1, "徽标多一个点");
+    }
+
 }

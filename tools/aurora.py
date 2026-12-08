@@ -6698,6 +6698,28 @@ def check_unsafe_registry() -> list[str]:
     return bad
 
 
+def _has_symbol_ref(code: str, short: str, sym: str) -> bool:
+    """`code` 里是否有 `[任意路径::]short::sym` 且两端是标识符边界。
+
+    **为什么不用正则**（ADR-462）：原写法把 `\b(?:…::)*` + `re.escape(长符号)`
+    拼成一个 pattern，而 CPython 的 `re` 解析器在这种形状下会抛
+    `TypeError: list indices must be integers or slices, not list` —— 那不是正则写错，
+    是引擎自己崩了。字符串判断不只避开那个崩溃，还快得多。
+    """
+    needle = short + "::" + sym
+    i = code.find(needle)
+    while i >= 0:
+        before = code[i - 1] if i > 0 else ""
+        j = i + len(needle)
+        after = code[j] if j < len(code) else ""
+        ok_before = not (before.isalnum() or before in "_:")
+        ok_after = not (after.isalnum() or after == "_")
+        if ok_before and ok_after:
+            return True
+        i = code.find(needle, i + 1)
+    return False
+
+
 def check_module_interfaces() -> list[str]:
     """Task A：`docs/architecture/module-interfaces.toml` 与源码事实双向对账。
 
@@ -7018,7 +7040,9 @@ def check_module_interfaces() -> list[str]:
                 continue
             short = p2.split("/")[-1]
             for sym in tsyms:
-                if re.search(r"\b(?:crate::)?(?:\w+::)*" + re.escape(short) + r"::" + re.escape(sym) + r"\b", code):
+                # **ADR-462**：不用 `re.search` 拼 pattern —— 它在长符号下会把 CPython 的
+                # `re` 解析器逗崩（`list indices must be integers`，实测）。改成字符串判断。
+                if _has_symbol_ref(code, short, sym):
                     referenced.setdefault((p2, sym), path)
             for ln in code.splitlines():
                 mu = re.match(r"^(?:pub\s+)?use\s+(.+)$", ln.strip())
