@@ -45,6 +45,8 @@ struct Slots {
     heap: AtomicU64,
     used: AtomicU64,
     done: AtomicU64,
+    max_pages: AtomicU64,
+    probe_rounds: AtomicU64,
 }
 
 #[used]
@@ -55,6 +57,8 @@ static SLOTS: Slots = Slots {
     heap: AtomicU64::new(0),
     used: AtomicU64::new(0),
     done: AtomicU64::new(0),
+    max_pages: AtomicU64::new(0),
+    probe_rounds: AtomicU64::new(0),
 };
 
 // ---- **ADR-529：登记一个真的 `global_allocator`** ----
@@ -103,6 +107,39 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     // **② 真的申请一块堆。**
     let heap = rt::mmap(rt::BumpAlloc::CHUNK).unwrap_or(core::ptr::null_mut());
     SLOTS.heap.store(heap as u64, Ordering::Relaxed);
+
+    // **②b ADR-532：二分探测 `mmap` 的真实上限。**
+    //
+    // 实测（ADR-531）：64 KiB（16 页）可用，256 KiB（64 页）不可用。
+    // 但那两个数之间**哪里是边界不知道** —— 本片用二分把它测出来。
+    //
+    // 边界只能是 1..=64 页（内核 `MAX_LAZY_PAGES = 64`）。
+    // 每次探一个值：成功就记下它，失败就往小走。
+    let mut lo = 1u64;
+    let mut hi = 64u64;
+    let mut best = 0u64;
+    // 二分：最多 6 次（log2 64）。
+    let mut rounds = 0;
+    while lo <= hi && rounds < 8 {
+        let mid = (lo + hi) / 2;
+        let len = (mid * 4096) as usize;
+        match rt::mmap(len) {
+            Ok(p) => {
+                best = mid;
+                let _ = rt::munmap(p, len);
+                lo = mid + 1;
+            }
+            Err(_) => {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+        rounds += 1;
+    }
+    SLOTS.max_pages.store(best, Ordering::Relaxed);
+    SLOTS.probe_rounds.store(rounds as u64, Ordering::Relaxed);
 
     // **③ 真的 `Vec::push`** —— 这一步会走 `global_allocator`。
     let mut v: MiniVec<u64> = MiniVec::new();

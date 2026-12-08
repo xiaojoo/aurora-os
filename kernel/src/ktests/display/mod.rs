@@ -1299,10 +1299,15 @@ fn t_heapprobe_heap() -> bool {
     let heap = rd(1);
     let used = rd(2);
     let done = rd(3);
+    let max_pages = rd(4);
+    let rounds = rd(5);
     crate::log_info!(
-        "heapprobe: magic={:#x} heap={:#x} used={} done={}",
-        magic, heap, used, done
+        "heapprobe: magic={:#x} heap={:#x} used={} done={} max_pages={} rounds={}",
+        magic, heap, used, done, max_pages, rounds
     );
+    // **ADR-532：二分探测的结果必须自洽** —— 它不能超过内核声称的 64 页。
+    crate::log_info!("heapprobe: mmap 真实上限={} 页 = {} KiB（探了 {} 轮）",
+        max_pages, max_pages * 4, rounds);
 
     if magic != 0x4845_4150 {
         crate::log_fatal!("heapprobe: 判据不成立 魔数={:#x}（期望 0x48454150）", magic);
