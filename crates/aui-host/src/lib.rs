@@ -234,6 +234,71 @@ pub fn present_calculator<P: aui_compositor::Presenter>(
     PresentCalcOutcome { render: stats, present: out }
 }
 
+
+// ---------------------------------------------------------------------------
+// **ADR-539：让真实调用方驱动 `aui-input::Router`**
+//
+// ## 为什么要有它
+//
+// ADR-537/538 的结论是：`aui-input::Router` 能力完整（含键盘焦点），
+// **但它没有任何真实调用方** —— 只有自己的测试在调它。
+//
+// 本片把「命中测试 → 路由」这条链接起来：
+//
+// ```text
+// Pointer 坐标 → Compositor::hit_test → Router::on_button/on_pointer_move → Route → 目标窗口
+// ```
+//
+// ## 一个必须说清楚的分层
+//
+// **`Router` 由调用方持有，不被 `Compositor` 持有。**
+//
+// 理由：合成器只知道「哪个点在哪个窗口里」，
+// 而**输入路由还要知道键盘焦点、抓取状态、hot 窗口** ——
+// 那些不是合成器的职责（AUI §5 把它列为「输入分发」，独立一项）。
+//
+// 所以这里不给 `Compositor` 加字段，而是给调用方一个**把两者接起来的函数**。
+
+/// **ADR-539**：把一次指针事件路由到目标窗口。
+///
+/// ## 它把两层接起来
+///
+/// | 层 | 职责 |
+/// |---|---|
+/// | `aui_compositor::Compositor` | 命中测试（哪个点在哪个窗口里）|
+/// | `aui_input::Router` | 路由（抓取 / 焦点 / 抬起回哪）|
+///
+/// **调用方每次只得到一个结果** —— 它不用知道命中测试与路由是两步。
+pub fn route_pointer(
+    comp: &aui_compositor::Compositor,
+    router: &mut aui_input::Router,
+    at: aui_core::Point,
+    action: PointerAction,
+) -> aui_input::Route {
+    // **先命中测试**（合成器的职责）。
+    let hit = comp.hit_test(at);
+    // **再路由**（Router 的职责）。
+    //
+    // 注意：`on_pointer_move` 要的是命中结果，而它自己会忽略它（有抓取时）。
+    // 两个函数都接 `Option<usize>`，所以这里不做任何转换 —— 转换就是漂移的开端。
+    match action {
+        PointerAction::Move => router.on_pointer_move(hit),
+        PointerAction::Down => router.on_button(hit, true),
+        PointerAction::Up => router.on_button(hit, false),
+    }
+}
+
+/// **ADR-539**：一次指针动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerAction {
+    /// 移动。
+    Move,
+    /// 按下。
+    Down,
+    /// 抬起。
+    Up,
+}
+
 /// `present_calculator` 的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PresentCalcOutcome {
@@ -422,7 +487,6 @@ mod tests {
         assert_eq!(&big[..6], &[0x11, 0x22, 0x33, 0x11, 0x22, 0x33], "前两个像素是真的");
         assert_eq!(&big[6..], &[0u8; 18], "其余全是黑，一个字节都不许是垃圾");
     }
-}
 
     // ================= ADR-476：Presenter 实现 =================
 
@@ -518,4 +582,76 @@ mod tests {
         assert_eq!(p.calls, 0);
         assert!(p.rects.is_empty());
     }
+    /// **ADR-539**：测试用的坐标构造。
+    fn pt(x: u16, y: u16) -> Point {
+        Point { x: Px(x), y: Px(y) }
+    }
 
+    // ---- **ADR-539：命中测试 → 路由 的完整链** ----
+
+    /// **点 A 只让 A 收到**（G5 第一条）。
+    #[test]
+    fn route_click_reaches_only_hit_window() {
+        let mut comp = aui_compositor::Compositor::new(0xFF00_0000);
+        let a = comp.add_window(rect(0, 0, 100, 100)).unwrap();
+        let b = comp.add_window(rect(200, 0, 100, 100)).unwrap();
+        let mut r = aui_input::Router::new();
+
+        assert_eq!(route_pointer(&comp, &mut r, pt(50, 50), PointerAction::Down).id(), Some(a));
+        assert_eq!(route_pointer(&comp, &mut r, pt(50, 50), PointerAction::Up).id(), Some(a));
+        assert_eq!(route_pointer(&comp, &mut r, pt(250, 50), PointerAction::Down).id(), Some(b));
+        assert_eq!(route_pointer(&comp, &mut r, pt(250, 50), PointerAction::Up).id(), Some(b));
+    }
+
+    /// **拖动期间锁定 A，抬起仍回 A**（G5 后两条）。
+    ///
+    /// 这一条验的是**两层接起来之后**的行为 —— 单独验 `Router`
+    /// 或单独验 `Compositor` 都看不到。
+    #[test]
+    fn route_drag_locks_and_release_returns_to_origin() {
+        let mut comp = aui_compositor::Compositor::new(0xFF00_0000);
+        let a = comp.add_window(rect(0, 0, 100, 100)).unwrap();
+        let b = comp.add_window(rect(200, 0, 100, 100)).unwrap();
+        let mut r = aui_input::Router::new();
+
+        // 在 A 上按下
+        assert_eq!(route_pointer(&comp, &mut r, pt(50, 50), PointerAction::Down).id(), Some(a));
+        // 拖到 B 上——依然回 A（锁定）
+        assert_eq!(
+            route_pointer(&comp, &mut r, pt(250, 50), PointerAction::Move).id(),
+            Some(a),
+            "拖到 B 上应仍回 A"
+        );
+        // 拖到窗口外——依然回 A
+        assert_eq!(route_pointer(&comp, &mut r, pt(500, 500), PointerAction::Move).id(), Some(a));
+        // 抬起在空白上——仍回 A
+        assert_eq!(
+            route_pointer(&comp, &mut r, pt(500, 500), PointerAction::Up).id(),
+            Some(a),
+            "抬起应回 A"
+        );
+        // 抬起后抓取已清：再移动回命中结果
+        assert_eq!(route_pointer(&comp, &mut r, pt(250, 50), PointerAction::Move).id(), Some(b));
+        let _ = b;
+    }
+
+    /// **按在空白上不能变成窗口点击** —— 这是 ADR-537 修的那个真 bug
+    /// 在**完整链**上的回归测试。
+    #[test]
+    fn route_press_on_empty_then_release_on_window_stays_nowhere() {
+        let mut comp = aui_compositor::Compositor::new(0xFF00_0000);
+        let _a = comp.add_window(rect(0, 0, 100, 100)).unwrap();
+        let mut r = aui_input::Router::new();
+
+        // 按在空白上
+        assert_eq!(route_pointer(&comp, &mut r, pt(500, 500), PointerAction::Down), aui_input::Route::Nowhere);
+        // 拖到窗口上
+        let _ = route_pointer(&comp, &mut r, pt(50, 50), PointerAction::Move);
+        // 抬起在窗口上 —— **仍然 Nowhere**
+        assert_eq!(
+            route_pointer(&comp, &mut r, pt(50, 50), PointerAction::Up),
+            aui_input::Route::Nowhere,
+            "按在空白上时抬起不能变成窗口点击"
+        );
+    }
+}

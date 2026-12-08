@@ -49,6 +49,7 @@ dependencies = [
  "aui-calc",
  "aui-compositor",
  "aui-core",
+ "aui-input",
  "aui-render",
 ]
 
