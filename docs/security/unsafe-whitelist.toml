@@ -85,6 +85,18 @@ U5 = 1
 U1 = 6
 U4 = 3
 U5 = 25
+[modules."user/heapprobe"]
+# **ADR-529**：用户态堆的端到端探针。
+# U1 两处 = `unsafe impl Sync` 与 `unsafe impl GlobalAlloc` 的声明（都是类型级契约，不触硬件）。
+# U5 七处 = `&mut *ALLOC.0.get()`、`a.alloc`、`GlobalAlloc::alloc(&GLOBAL)`、
+#   `ptr::write/read` 四次（MiniVec 的增长与写入）。
+# 指针来源：`mmap` 返回的用户堆；地址范围：用户态低半区；
+# 对齐：`Layout` 给出的 align；并发：ring3 单线程，分配器不重入。
+U1 = 1
+U2 = 1
+U4 = 3
+U5 = 4
+
 [modules."user/sseprobe"]
 # ADR-393：U1 七处 = int 0x80 一次 + movq/movdqu 六次。
 # **ADR-407 收紧**：原来还登记了 U5 1 处（说是 movdqu 的栈数组指针），
@@ -284,7 +296,7 @@ U2 = 10
 #   sys4 一次 int 0x80 + sys1/sys0 各一次内联 asm + _start 里两次 sys1；
 #   九处 U5 = info.as_mut_ptr() 与 &r as *const DirtyRect）。
 # 对账：848+14=862、U1 151+5=156、U5 188+9=197。
-total = 895
+total = 904
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -292,14 +304,14 @@ total = 895
 # 对账：783+1=784、U6 44+1=45。
 # 2026-12-07 ADR-406：+user/mlprobe U1 3、U5 1（int 0x80 与两处自跳转）。
 # 对账：833+4=837、U1 148+3=151、U5 188+1=189。
-U1 = 158
+U1 = 159
 # 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
 # 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
 # 对账：832+1=833、U2 198+1=199。
-U2 = 216
+U2 = 217
 U3 = 13
-U4 = 242
-U5 = 215
+U4 = 245
+U5 = 219
 U6 = 51
 
 [modules."arch/hooks"]
@@ -593,3 +605,8 @@ U5 = 7
 reason = "ADR-477：第一个 ring3 的 AUI 应用（计算器）。五处 unsafe 全是 int 0x80 与参数指针。 指针来源：本进程栈与 .slots 段。 地址范围：用户态低半区。 对齐：自然对齐。 生命周期：调用期间。 并发规则：单线程。 上下文约束：ring3。 由谁保证不变量：内核 syscall 分派表。"
 scope = "user/auicalc/src/main.rs: sys4 / sys1 / sys0 / _start / panic"
 expires = "永久：程序的用途就是进 ring3 并上屏"
+[crate.aurora-user-heapprobe]
+reason = "ADR-529：用户态堆的端到端探针。九处 unsafe 全是分配器的类型级契约与堆指针读写。 指针来源：`mmap` 返回的用户堆。 地址范围：用户态低半区。 对齐：`Layout` 给出的 align。 生命周期：程序全生命。 并发规则：ring3 单线程，分配器不重入。 上下文约束：ring3。 由谁保证不变量：`GlobalAlloc` 契约 + 单线程。"
+scope = "user/heapprobe/src/main.rs: Heap / AllocCell / alloc / dealloc / MiniVec::push"
+expires = "永久：程序的用途就是证明用户态堆可用"
+

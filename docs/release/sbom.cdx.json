@@ -363,6 +363,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aurora-user-heapprobe@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aurora-user-heapprobe",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-user-hello@0.0.0",
       "externalReferences": [
         {
@@ -1701,7 +1720,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:0687737a-9826-5915-a040-a12b6be66bed",
+  "serialNumber": "urn:uuid:38d25589-17b2-5de2-9b63-82d61379116f",
   "specVersion": "1.6",
   "version": 1
 }

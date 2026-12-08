@@ -80,6 +80,9 @@ crate.aui-input = "aui-input"
 crate.aui-ime = "aui-ime"
 crate.aui-calc = "aui-calc"
 crate.aurora-user-auicalc = "aurora-user-auicalc"
+# **ADR-529**：用户态堆的端到端探针。登记 `global_allocator`、
+# 真的 `mmap`、真的 `MiniVec::push`。与其它 `aurora-user-*` 同形，不进宿主 `cargo test`。
+crate.aurora-user-heapprobe = "aurora-user-heapprobe"
 # **ADR-477**：第一个 ring3 的 AUI 应用（计算器）。
 # 与其它 `aurora-user-*` 同形：用另一个链接脚本，不进宿主 `cargo test`。
 
@@ -140,6 +143,7 @@ crate.aurora-user-syncprobe = "aurora-user-syncprobe"
 
 license.pending.aurora-user-syncprobe = "同上：S2 用户态同步验收探针（ADR-263），许可证随内核一起定"
 license.pending.aurora-user-sseprobe = "同上：WP-6 用户态 SSE 上下文探针（ADR-393），许可证随内核一起定"
+license.pending.aurora-user-heapprobe = "同上：用户态堆探针（ADR-529），许可证随内核一起定"
 license.pending.aurora-user-mlprobe = "同上：WP-6 L0 量化 MLP 推理探针（ADR-406），许可证随内核一起定"
 
 # S2（ADR-276）：PATH 独立 ELF 与完整 argv 的产品被测物。

@@ -1,0 +1,25 @@
+[package]
+name = "aurora-user-heapprobe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# **ADR-529**：用户态堆的端到端探针。
+# 它登记 `global_allocator`、真的调 `mmap`、真的 `Vec::push`，
+# 然后把两个读数打到串口。
+
+[[bin]]
+name = "heapprobe"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aurora-user-runtime = { path = "../runtime" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

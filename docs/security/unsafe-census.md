@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 895 处。U1 158 · U2 216 · U3 13 · U4 242 · U5 215 · U6 51
+总计 904 处。U1 159 · U2 217 · U3 13 · U4 245 · U5 219 · U6 51
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
@@ -481,6 +481,20 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 | U6 | 650 | `unsafe { let buf = &mut *dst; buf[fed..fed + chunk.len()].copy_from_slice(chunk);` |
 | U6 | 660 | `let head = unsafe { (*dst).as_ptr() }; (w, unsafe { core::slice::from_raw_parts(head, size) }) }` |
 | U6 | 661 | `(w, unsafe { core::slice::from_raw_parts(head, size) }) } Err(e) => {` |
+
+### user/heapprobe
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 72 | `unsafe impl Sync for AllocCell {}` |
+| U1 | 76 | `unsafe impl core::alloc::GlobalAlloc for Heap {` |
+| U4 | 77 | `unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {` |
+| U4 | 79 | `let a = unsafe { &mut *ALLOC.0.get() };` |
+| U5 | 80 | `unsafe { a.alloc(layout.size(), layout.align()) }` |
+| U4 | 83 | `unsafe fn dealloc(&self, _ptr: *mut u8, _layout: core::alloc::Layout) ` |
+| U5 | 150 | `let np = unsafe { core::alloc::GlobalAlloc::alloc(&GLOBAL, layout) } a` |
+| U5 | 157 | `unsafe { core::ptr::write(np.add(i), core::ptr::read(self.ptr.add(i)))` |
+| U5 | 164 | `unsafe { core::ptr::write(self.ptr.add(self.len), v) };` |
 
 ### user/sseprobe
 

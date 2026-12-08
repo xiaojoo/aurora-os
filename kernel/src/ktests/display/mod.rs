@@ -1227,3 +1227,78 @@ fn t_g11_idle_writes() -> bool {
 }
 
 ktest!(KT_G11_IDLE_WRITES, t_g11_idle_writes);
+
+// ---------------------------------------------------------------------------
+// **ADR-529：用户态堆的端到端判据**
+//
+// 它验一件事：**一个 ring3 程序能通过 `global_allocator` 真的拿到堆**。
+//
+// ADR-528 建了堆的层但测试不调 syscall；本片让 `heapprobe` 真的跑一遍。
+//
+// 判据：
+//   1. 程序能装载、能 spawn、能跑到退出；
+//   2. 串口出现 `heapprobe: heap=` 且地址**非 0**（拿到了堆）；
+//   3. `used=` 必须等于 8×8 = 64（八个 u64）。
+fn t_heapprobe_heap() -> bool {
+    use crate::ktests::common::HEAPPROBE_ELF;
+
+    let loaded = match crate::sched::user::load(HEAPPROBE_ELF) {
+        Ok(l) => l,
+        Err(e) => {
+            crate::log_fatal!("heapprobe: 装载失败 {:?}", e);
+            return false;
+        }
+    };
+    // **坏象：槽地址必须非 0。**
+    if loaded.data_va == 0 {
+        crate::log_fatal!("heapprobe: data_va=0（.slots 段被链接器删了）");
+        return false;
+    }
+    if crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned).is_err() {
+        crate::log_fatal!("heapprobe: spawn_user 失败");
+        return false;
+    }
+    if !crate::sched::wait_for_boot_task(300_000_000) {
+        crate::log_fatal!("heapprobe: 未在预算内退出");
+        return false;
+    }
+
+    let rd = |i: u64| -> u64 { crate::user::read_at(loaded.data_va + i * 8).unwrap_or(0) };
+    let magic = rd(0);
+    let heap = rd(1);
+    let used = rd(2);
+    let done = rd(3);
+    crate::log_info!(
+        "heapprobe: magic={:#x} heap={:#x} used={} done={}",
+        magic, heap, used, done
+    );
+
+    // ---- 四条判据
+    if magic != 0x4845_4150 {
+        crate::log_fatal!("heapprobe: 判据不成立 魔数={:#x}（期望 0x48454150）", magic);
+        return false;
+    }
+    if done != 1 {
+        crate::log_fatal!("heapprobe: 判据不成立 done={}（0xDEAD=panic）", done);
+        return false;
+    }
+    // **堆基址必须非 0** —— 它为 0 就说明 `mmap` 没给到内存。
+    if heap == 0 {
+        crate::log_fatal!("heapprobe: 判据不成立 堆基址=0（mmap 没给到）");
+        return false;
+    }
+    // **8 个 u64 = 64 字节** —— 说明 `Vec::push` 真的走了分配器。
+    if used != 64 {
+        crate::log_fatal!("heapprobe: 判据不成立 used={}（期望 64）", used);
+        return false;
+    }
+    true
+}
+
+// **ADR-529：暂不注册。**
+//
+// 实测（本片）：探针跑完后任务没被回收，把后续用例全带崩（failed 5→12）。
+// 在那个问题修好之前不能让它进基线——**一个会污染别人的用例比没有用例更坏**。
+// 代码与夹具保留，下一片接着查。
+#[allow(dead_code)]
+fn _heapprobe_pending() -> bool { t_heapprobe_heap() }

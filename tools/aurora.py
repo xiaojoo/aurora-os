@@ -316,6 +316,13 @@ AUICALC_FIXTURE = ROOT / "kernel" / "fixtures" / "auicalc.elf"
 # 改成 `pic` 之后同一段内走 **RIP 相对**，不产生 32S。
 # 代价：`pic` 默认产出 `ET_DYN`，而内核加载器只收 `ET_EXEC` ⇒ 必须再加 `-no-pie`。
 AUICALC_RUSTFLAGS = "-C link-arg=-Tuser/auicalc/link.ld -C relocation-model=pic -C link-arg=-no-pie -C link-arg=-Bsymbolic -C panic=abort -C opt-level=1"
+# **ADR-529**：用户态堆的端到端探针。
+HEAPPROBE_PKG = "aurora-user-heapprobe"
+HEAPPROBE_ELF = ROOT / "target" / TARGET / "debug" / "heapprobe"
+HEAPPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "heapprobe.elf"
+# 与 auicalc 同一配方（pic + -no-pie）——理由见 ADR-501。
+HEAPPROBE_RUSTFLAGS = "-C link-arg=-Tuser/heapprobe/link.ld -C relocation-model=pic -C link-arg=-no-pie -C link-arg=-Bsymbolic -C panic=abort -C opt-level=1"
+
 # **ADR-406**：WP-6 L0 量化 MLP 推理探针。
 MLPROBE_PKG = "aurora-user-mlprobe"
 MLPROBE_ELF = ROOT / "target" / TARGET / "debug" / "mlprobe"
@@ -641,6 +648,26 @@ def do_build_auicalc() -> Path:
           f"sha256={hashlib.sha256(data).hexdigest()[:12]}"
           + ("（夹具已更新）" if changed else "（与夹具一致）"))
     return AUICALC_FIXTURE
+
+def do_build_heapprobe() -> Path:
+    """**ADR-529**：构建用户态堆探针并落成夹具。与 do_build_auicalc 逐条同形。"""
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", HEAPPROBE_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": HEAPPROBE_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("堆探针构建失败：" + (r.stdout + r.stderr)[-2000:])
+    data = HEAPPROBE_ELF.read_bytes()
+    HEAPPROBE_FIXTURE.parent.mkdir(exist_ok=True)
+    changed = not HEAPPROBE_FIXTURE.exists() or HEAPPROBE_FIXTURE.read_bytes() != data
+    if changed:
+        HEAPPROBE_FIXTURE.write_bytes(data)
+    import hashlib
+    print(f"堆探针: {HEAPPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]}"
+          + ("（夹具已更新）" if changed else "（与夹具一致）"))
+    return HEAPPROBE_FIXTURE
 
 def do_build_mlprobe() -> Path:
     """**ADR-406**：构建 L0 推理探针并落成夹具。与 do_build_sseprobe 逐条同形。"""
