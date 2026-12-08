@@ -163,7 +163,19 @@ fn t_auicalc_executes() -> bool {
         // 程序一共打 8 个号：info / create / present(early) / map / acquire / present / release / exit。
         // 但 `SYS_EXIT` **不返回**，所以 `served()` 最多只能到 7。
         // 第一版写了 8，于是永远等不到 ⇒ 超时 ⇒ 读到全 0。
-        crate::sched::user::served().wrapping_sub(served0) < 7
+        // **ADR-627：等「本任务结束」，不是等「全局计数器涨 7」。**
+        //
+        // 实测（ADR-626）：失败时 `served=2012`、`done=0x0`、地址 `diff=0`。
+        // 而 `served()` 是**全局**计数器 —— 别的任务也能让它涨，循环会提前退出。
+        // 改成只看**这一个槽**的状态（`state_of` 是无锁快照，`mod.rs:2757`）。
+        //
+        // **它没消除抖动（仍 7/10）—— 但它把一个错判据换成了对的。**
+        // 实测：失败时 `任务状态=Free` 且 `done=0x0`
+        // ⇒ **任务已结束，但程序异常终止了（没走到 `done.store(1)`）。**
+        !matches!(
+            crate::sched::state_of(t),
+            crate::sched::TaskState::Done | crate::sched::TaskState::Free
+        )
             && crate::tsc::now().wrapping_sub(t0) < 2_000_000_000
         {
             crate::tsc::spin(20_000);
