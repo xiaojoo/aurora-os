@@ -563,10 +563,17 @@ pub fn execute<T: PixelTarget>(target: &mut T, cmds: &[DrawCmd]) -> ExecStats {
                 let x1 = x0.add(rect.w);
                 let y_end = rect.origin.y.add(rect.h);
                 let mut y = rect.origin.y.0;
+                let mut rows = 0u64;
                 while y < y_end.0 {
                     target.fill_span(y, x0.0, x1.0, rgba);
+                    rows += 1;
                     y += 1;
                 }
+                // **ADR-648：累加 `pixels` —— 它之前恒为 0。**
+                // 实测（ADR-639）：`execute` 只累加 `rects` 与 `blits_skipped`，
+                // 而 `pixels` 永远是 `default()` 的 0。
+                // **它与 `execute_clipped` / `execute_regions` 的同名字段口径必须一致**。
+                stats.pixels = stats.pixels.saturating_add(rows.saturating_mul((x1.0 - x0.0) as u64));
                 stats.rects = stats.rects.saturating_add(1);
             }
             DrawCmd::Blit { .. } => {
@@ -2112,7 +2119,7 @@ mod tests {
     ///
     /// 它是 `execute` 的自报值；而 `execute` 是最底层的一条路。
     #[test]
-    fn exec_stats_pixels_is_zero_but_real_writes_are_64() {
+    fn exec_stats_pixels_matches_real_writes() {
         let mut buf = [0u32; 16 * 16];
         let mut mt = MemoryTarget::new(&mut buf, 16, 16, 16);
         let mut ct = aui_core::CountingTarget::new(&mut mt);
@@ -2120,7 +2127,8 @@ mod tests {
         let st = execute(&mut ct, &cmds);
         // **ADR-639 实测：`execute` 的 `pixels` 恒为 0 —— 它从不累加。**
         // 而 `execute_clipped` / `execute_regions` 的那个是真的（它们自己数）。
-        assert_eq!(st.pixels, 0);
+        // **ADR-648：它现在不再恒为 0**
+        assert_eq!(st.pixels, 64);
         // **而实际写了 64 个像素** —— 两者不一致，那就是本测试的意义
         assert_eq!(ct.pixels(), 64);
     }
