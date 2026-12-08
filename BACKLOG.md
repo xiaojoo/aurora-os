@@ -36089,3 +36089,104 @@ $ Select-String -Path docs\architecture\crates.toml -Pattern 'aui-app'
 3. **字体渲染未做**。
 4. **视觉基线 PNG 未建**。
 5. 真机 0/51。
+
+## 729. `aui-text` —— 字形与排版（ADR-468，2026-12-08）
+
+### 729a 欠的是什么
+
+ADR-467 §6.7：`| **字体渲染** | ❌ 未做 |`
+
+### 729b **字形不是本片造的（实测发现）**
+
+| 项 | 实测 |
+|---|---|
+| `kernel/src/display/fbcon.rs` | **三套位图**：`FONT_ASCII: [[u16;32];95]`、`FONT_UI/BODY`、`FONT_*_WIDE: [[u64;16];848]` |
+| `CELL_W / CELL_H` | **8 / 19** |
+| `kernel/assets/font8x16*.hex` / `font16x16*.hex` | 6 个文件（95 + 848 行）|
+
+**这是本仓库反复踩过的坑**（ADR-418/439/445 三次「没先搜就下判断」）。
+**本片先搜了 `kernel/src` 与 `kernel/assets`，字形就在那里。**
+
+### 729c 交付
+
+`crates/aui-text`（依赖 `aui-core`）：
+
+| 项 | 内容 |
+|---|---|
+| `ascii_rows(c)` | 取 ASCII 字形的**原始 `u16` 行**（复用内核资产）|
+| `cells_of(c)` | **CJK=2 / ASCII=1**（T2 的唯一来源）|
+| `measure(text, m)` | 宽 = 最长行 cells × 字宽；高 = 行数 × 行高 |
+| `wrap(text, m, max_w)` | **CJK 任意断 / 西文按空格 / `\n` 硬换行** |
+| `for_each_line(...)` | 逐行遍历，给需要切片的调用方 |
+| `Metrics::DEFAULT` | `advance=8, line_h=19` —— **与 `fbcon::CELL_W/H` 对齐** |
+
+### 729d 承重判据（22 条测试）
+
+| 判据 | 测什么 |
+|---|---|
+| **T1** | 宽 = 字符数 × 字宽；取最长行 |
+| **T2** | **CJK = 2 × ASCII** |
+| **T3** | 不超宽时不断行 |
+| **T4** | **任何行都不超 `max_w`** |
+| **T5** | `\n` 硬换行 |
+
+### 729e 负样本（两条承重判据都精确变红）
+
+**M1：CJK 当成半角**
+```
+test tests::t2_cjk_is_double_width ... FAILED
+test tests::t2b_cjk_measure_is_double ... FAILED
+assertion `left == right` failed: **T2：CJK 必须是 2**
+test result: FAILED. 20 passed; 2 failed
+```
+
+**M2：`for_each_line` 从不换行**
+```
+test tests::t4_no_line_exceeds_max_width ... FAILED
+test tests::t4c_for_each_line_respects_limits ... FAILED
+test result: FAILED. 20 passed; 2 failed
+```
+
+### 729f **一个我自己写错的测试**
+
+`t2b` 第一版写成：
+```rust
+let (w1, _) = measure("ab", M);      // 2 个 ASCII = 16px
+let (w2, _) = measure("中文", M);    // 2 个 CJK   = 32px
+assert_eq!(w2.0, w1.0, "两个 CJK = 四个 ASCII 宽");  // 自相矛盾
+```
+
+**断言说「两个 CJK = 四个 ASCII」，但取的是 `ab`（两个 ASCII）。**
+**数据是对的（CJK 确实是 2），是测试写错了。**
+修正后同时比 `abcd` 与 `中文`，**并加一条 `assert_ne!` 守住两者不同**。
+
+### 729g 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 827 | **849**（+22）|
+| workspace 成员 | 31 | **32** |
+| **字体渲染** | ❌ 无 crate | **✅ 22 条测试** |
+
+### 729h **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **字形数据接入** | ✅ **95 个 ASCII** |
+| **度量（宽/行高）** | ✅ **常量化，布局可算** |
+| **换行（CJK/西文/`\n`）** | ✅ **已实现** |
+| **宽字符（848 个）字形** | ❌ **未接** —— 只接了 ASCII |
+| **字形→像素渲染** | ❌ **未做** —— 本 crate 只算布局 |
+| **输入法（拼音候选框）** | ❌ **未做** —— AUI §7.6 已裁决必须有 |
+| **标点避头尾** | ❌ 未做 |
+
+**「字形数据在手 + 排版算对」≠「能在屏幕上看到字」** —— 字形→像素还需一层。
+
+### 729i 未决
+
+1. **宽字符（848 个）字形未接** —— 本片只接 ASCII。
+2. **字形→像素渲染未做** —— 需在 `aui-render` 加一层。
+3. **输入法（拼音候选框）未做** —— AUI §7.6 已裁决必须有。
+4. **标点避头尾未做**。
+5. 真机 0/51。

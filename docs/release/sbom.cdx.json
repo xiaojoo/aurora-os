@@ -116,6 +116,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-text@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aui-text",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-widgets@0.0.0",
       "externalReferences": [
         {
@@ -1587,7 +1606,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:dd178c49-7c49-5cbc-a02a-212a511f25f5",
+  "serialNumber": "urn:uuid:8d267d77-e6cc-5a66-8307-d921d9491764",
   "specVersion": "1.6",
   "version": 1
 }

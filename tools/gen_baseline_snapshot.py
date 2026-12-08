@@ -28,7 +28,7 @@ BASELINE_DOC = ROOT / "docs" / "BASELINE.md"
 # 一直在 `cargo test -p host-ssh` 里跑，但**从没进过基线统计** ——
 # 那是与 ADR-390（`aurora-shell-core`）**同一形状**的漏。补上。
 PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs", "host-pvclock",
-            "host-svc-unit", "aui-core", "aui-render", "aui-host", "aui-widgets", "aui-shell", "aui-app", "aurora-shell-core", "host-ssh",
+            "host-svc-unit", "aui-core", "aui-render", "aui-host", "aui-widgets", "aui-shell", "aui-app", "aui-text", "aurora-shell-core", "host-ssh",
 
             "aurora-user-runtime")
 
