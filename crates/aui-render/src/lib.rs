@@ -371,10 +371,10 @@ pub fn draw_text<T: PixelTarget>(
             continue;
         }
         let cells = aui_text::cells_of(ch) as u16;
-        let rows = match aui_text::ascii_rows(ch) {
+        let rows = match aui_text::glyph_rows(ch) {
             Some(r) => r,
             None => {
-                // 无字形（CJK / 不可显示）：只推进笔位
+                // 无字形（表外字符）：只推进笔位
                 stats.missing += 1;
                 pen_x = pen_x.add(Px(m.advance.0 * cells));
                 continue;
@@ -382,57 +382,68 @@ pub fn draw_text<T: PixelTarget>(
         };
         stats.glyphs += 1;
 
-        // 逐行画：把连续同色像素合成一段
-        let h = m.glyph_h.min(32) as u16;
-        let gy_end = pen_y.0.saturating_add(h);
-        let mut gy = pen_y.0;
+        // **ADR-470**：16 行 4-bit 灰度字形，垂直居中（`top_off`）
+        let gw = rows.width() as u16;
+        let h = rows.height().min(m.glyph_h) as u16;
+        let gy0 = pen_y.0.saturating_add(m.top_off as u16);
+        let gy_end = gy0.saturating_add(h);
+        let mut gy = gy0;
         let mut row_idx = 0usize;
-        while gy < gy_end && row_idx < rows.len() {
-            let mask = rows[row_idx];
-            draw_mask_row(target, gy, pen_x.0, mask, m.advance.0, style, &mut stats);
+        while gy < gy_end {
+            draw_alpha_row(target, gy, pen_x.0, &rows, row_idx, gw, style, &mut stats);
             gy += 1;
             row_idx += 1;
         }
 
+        // 宽字符的字形本身就是 16px，不再乘 cells
         pen_x = pen_x.add(Px(m.advance.0 * cells));
     }
     stats
 }
 
-/// 画一行位掩码。
+/// 画一行 4-bit 灰度字形。
 ///
-/// **期望位数 = `advance`**（半角 8 位）。位从高位往低位对应从左往右。
-fn draw_mask_row<T: PixelTarget>(
+/// ## 与 `blend_over` 同一个混合式
+///
+/// `a` 是 0..=15 的覆盖率；展开到 0..=255 后按预乘 src-over 混合：
+///
+/// ```text
+/// out = src + dst * (255 - a) / 255
+/// ```
+///
+/// **字形颜色已预乘**（`TextStyle::fg` 的契约），所以只需再乘一次覆盖率。
+fn draw_alpha_row<T: PixelTarget>(
     target: &mut T,
     y: u16,
     x0: u16,
-    mask: u16,
-    advance: u16,
+    rows: &aui_text::GlyphRows,
+    row: usize,
+    gw: u16,
     style: TextStyle,
     stats: &mut DrawTextStats,
 ) {
-    let n = advance.min(16);
-    // **最高位在左**：`bit_index = n - 1 - i`
+    // 先把这一行的颜色算出来，再把连续同色的合成一段
     let mut i = 0u16;
     let mut run_start: Option<u16> = None;
     let mut run_color = 0u32;
-    while i <= n {
-        let bit = if i < n {
-            let shift = n - 1 - i;
-            (mask >> shift) & 1 == 1
+    while i <= gw {
+        let color = if i < gw {
+            let a4 = rows.alpha(row, i as u8) as u32;
+            if a4 == 0 {
+                style.bg
+            } else if a4 >= 15 {
+                Some(style.fg)
+            } else {
+                // **中间值**：按覆盖率混合到当前背景上
+                let a = (a4 * 255 / 15) as u32;
+                let bg = style.bg.unwrap_or(0);
+                Some(mix_premul(style.fg, bg, a))
+            }
         } else {
-            false
-        };
-        // 该位的颜色：有墨 ⇒ fg；无墨且有 bg ⇒ bg；否则不写
-        let color = if bit {
-            Some(style.fg)
-        } else {
-            style.bg
+            None
         };
         match (run_start, color) {
-            (Some(s), Some(c)) if c == run_color => {
-                let _ = s;
-            }
+            (Some(_), Some(c)) if c == run_color => {}
             (Some(s), other) => {
                 target.fill_span(y, x0 + s, x0 + i, run_color);
                 stats.spans += 1;
@@ -449,13 +460,29 @@ fn draw_mask_row<T: PixelTarget>(
         }
         i += 1;
     }
-    // **末尾那一段必须补写**：循环在 `i == n` 结束时，
-    // 如果该位颜色仍与当前段相同，那一段**从未进入 `other` 分支**。
-    // 实测：空格 + bg 时整行都是 bg，于是一段都没写。
     if let Some(s) = run_start {
-        target.fill_span(y, x0 + s, x0 + n, run_color);
+        target.fill_span(y, x0 + s, x0 + gw, run_color);
         stats.spans += 1;
     }
+}
+
+/// 按覆盖率 `a`（0..=255）把**预乘** `src` 混到**预乘** `dst` 上。
+///
+/// 与 [`blend_over`] 同一个公式，但覆盖率是额外乘的一层。
+pub fn mix_premul(src: u32, dst: u32, a: u32) -> u32 {
+    if a == 0 {
+        return dst;
+    }
+    if a >= 255 {
+        return src;
+    }
+    let inv = 255 - a;
+    let ch = |shift: u32| -> u32 {
+        let s = ((src >> shift) & 0xff) * a / 255;
+        let d = ((dst >> shift) & 0xff) * inv / 255;
+        (s + d).min(255)
+    };
+    (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
 /// **ADR-465**：图像表 —— 把 `DrawCmd::Blit` 的 `image: u32` 索引映到真实位图。
@@ -1005,15 +1032,70 @@ mod tests {
         assert!(buf.iter().all(|&p| p == 0), "G5b：完全在界外时不写");
     }
 
-    /// 无字形的字符只推进笔位。
+    /// **ADR-470**：中文现在**有字形**，且真的被画出来。
     #[test]
-    fn missing_glyph_advances_pen() {
+    fn cjk_glyph_is_drawn() {
         let mut buf = [0u32; 32 * 32];
         let mut t = MemoryTarget::new(&mut buf, 32, 32, 32);
         let stats = draw_text(&mut t, "中", aui_core::Point { x: Px(0), y: Px(0) }, TextStyle::fg(0xFF_FF_FF_FF));
-        assert_eq!(stats.glyphs, 0, "中文尚无字形");
+        assert_eq!(stats.glyphs, 1, "**中文必须有字形**");
+        assert_eq!(stats.missing, 0, "不能再算 missing");
+        assert!(stats.spans > 0, "必须真的写了扫描线");
+        let ink = buf.iter().filter(|&&p| p != 0).count();
+        assert!(ink > 0, "目标上必须出现像素");
+    }
+
+    #[test]
+    fn unknown_glyph_advances_pen() {
+        // 表外字符（私用区）仍只推进笔位
+        let mut buf = [0u32; 32 * 32];
+        let mut t = MemoryTarget::new(&mut buf, 32, 32, 32);
+        let stats = draw_text(&mut t, "", aui_core::Point { x: Px(0), y: Px(0) }, TextStyle::fg(0xFF_FF_FF_FF));
+        assert_eq!(stats.glyphs, 0, "私用区无字形");
         assert_eq!(stats.missing, 1);
         assert_eq!(stats.spans, 0);
+    }
+
+
+    /// **H2b（承重）**：中文字形**真的占 16 像素宽**（不只是「有像素」）。
+    ///
+    /// 为什么需要这一条：`cjk_glyph_is_drawn` 只验「有没有像素」。
+    /// 把宽字符当 8px 画（只画前一半）**它照样绿** —— 本条填上那个空格。
+    #[test]
+    fn h2b_wide_glyph_uses_16_px() {
+        // 把中文字画在一个足够宽的目标上
+        let mut buf = [0u32; 32 * 32];
+        let mut t = MemoryTarget::new(&mut buf, 32, 32, 32);
+        draw_text(&mut t, "中", aui_core::Point { x: Px(0), y: Px(0) }, TextStyle::fg(0xFF_FF_FF_FF));
+
+        // 找最右侧的墨像素 x 坐标
+        let mut max_x = 0i32;
+        for y in 0..32usize {
+            for x in 0..32usize {
+                if buf[y * 32 + x] != 0 && (x as i32) > max_x {
+                    max_x = x as i32;
+                }
+            }
+        }
+        assert!(max_x >= 8, "**H2b：中文墨迹必须超过 8px（否则被当窄字符裁剪）**，实际 max_x={}", max_x);
+    }
+    /// **H3（承重）**：4-bit 中间值真的混合。
+    #[test]
+    fn h3_antialiasing_mixes_midtones() {
+        // 黑字画在白底上：抗锯齿会产生**中间灰**
+        let mut buf = [0xFF_FF_FF_FFu32; 16 * 32];
+        let mut t = MemoryTarget::new(&mut buf, 16, 32, 16);
+        let st = TextStyle::with_bg(0x00_00_00_FF, 0xFF_FF_FF_FF);
+        draw_text(&mut t, "中", aui_core::Point { x: Px(0), y: Px(0) }, st);
+
+        let mut mid = 0;
+        for &p in buf.iter() {
+            let r = (p >> 24) & 0xff;
+            if r > 10 && r < 245 {
+                mid += 1;
+            }
+        }
+        assert!(mid > 0, "**H3：抗锯齿必须产生中间灰**，实际={}", mid);
     }
 
     #[test]

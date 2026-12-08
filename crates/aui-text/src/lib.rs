@@ -14,7 +14,7 @@
 
 use aui_core::Px;
 
-mod font_ascii;
+mod font_ui;
 
 /// 一个字形。
 ///
@@ -42,11 +42,17 @@ pub struct Metrics {
     pub line_h: Px,
     /// 字形高（像素）。
     pub glyph_h: u8,
+    /// 字形在行内的顶部偏移（垂直居中）。
+    pub top_off: u8,
 }
 
 impl Metrics {
-    /// 与 `fbcon` 对齐：`CELL_W = 8`，`CELL_H = 19`。
-    pub const DEFAULT: Metrics = Metrics { advance: Px(8), line_h: Px(19), glyph_h: 32 };
+    /// 与 `fbcon` 对齐：`CELL_W = 8`，`CELL_H = 19`，字形 16 行。
+    ///
+    /// **ADR-470**：`glyph_h` 从 32 改为 **16** —— 内核实际用的是 `FONT_UI`/`FONT_UI_WIDE`
+    /// 两张 **16 行** 表，而不是 32 行的 `FONT_ASCII`。
+    /// `top_off` 是垂直居中的偏移：`(19 - 16) / 2 = 1`（`fbcon.rs:3977`）。
+    pub const DEFAULT: Metrics = Metrics { advance: Px(8), line_h: Px(19), glyph_h: 16, top_off: 1 };
 
     /// 全角字符进位宽。
     pub const fn wide_advance(&self) -> Px {
@@ -66,20 +72,70 @@ pub const ASCII_FIRST: u8 = 0x20;
 pub const ASCII_LAST: u8 = 0x7E;
 
 /// 取一个 ASCII 字符的字形；超出可显示范围返回 `None`。
-/// 取一个 ASCII 字符的**原始字形行**（`u16` 位掩码，32 行）。
+/// 一个字符的字形行。
 ///
-/// ## 为什么返回 `u16` 而不是 `Glyph`
+/// **两种宽度对应两张表**（ADR-470）：
 ///
-/// 字形数据是 `[[u16; 32]; 95]`。要变成 `&[u32]` 要么在运行时分配
-///（`no_std` 不行），要么再生成一份 `u32` 常量表（又一份重复数据，
-/// 而且两份会漂）。**所以返回原始行，由渲染方自己看位。**
-pub fn ascii_rows(c: char) -> Option<&'static [u16; 32]> {
-    let b = c as u32;
-    if b < ASCII_FIRST as u32 || b > ASCII_LAST as u32 {
-        return None;
+/// | 变体 | 来源 | 宽 | 每行类型 |
+/// |---|---|---|---|
+/// | `Narrow` | `FONT_UI` | 8 | `u32`，每像素 4 位 |
+/// | `Wide` | `FONT_UI_WIDE` | 16 | `u64`，每像素 4 位 |
+///
+/// **位在高位**：窄 `(row >> (28 - 4*c)) & 0xF`，宽 `(row >> (60 - 4*c)) & 0xF`。
+#[derive(Clone, Copy, Debug)]
+pub enum GlyphRows {
+    /// 8 像素宽（16 行）。
+    Narrow(&'static [u32; 16]),
+    /// 16 像素宽（16 行）。
+    Wide(&'static [u64; 16]),
+}
+
+impl GlyphRows {
+    /// 字形宽度（像素）。
+    pub const fn width(&self) -> u8 {
+        match self {
+            GlyphRows::Narrow(_) => 8,
+            GlyphRows::Wide(_) => 16,
+        }
     }
-    let idx = (b - ASCII_FIRST as u32) as usize;
-    font_ascii::FONT_ASCII.get(idx)
+
+    /// 行数（**两种都是 16**）。
+    pub const fn height(&self) -> u8 {
+        16
+    }
+
+    /// 取一行里第 `c` 个像素的 **4 位 alpha**（0..=15）。
+    pub fn alpha(&self, row: usize, c: u8) -> u8 {
+        if row >= 16 || c >= self.width() {
+            return 0;
+        }
+        match self {
+            GlyphRows::Narrow(rows) => ((rows[row] >> (28 - 4 * c)) & 0xF) as u8,
+            GlyphRows::Wide(rows) => ((rows[row] >> (60 - 4 * c)) & 0xF) as u8,
+        }
+    }
+}
+
+/// 取一个字符的字形行；不在表里返回 `None`。
+///
+/// ## 查找顺序
+///
+/// 1. 可显示 ASCII（0x20..=0x7E）⇒ `FONT_UI`（窄）；
+/// 2. 其余⇒ 在 `WIDE_UI_CP`（升序）里**二分查找**⇒ `FONT_UI_WIDE`（宽）。
+///
+/// **为什么用二分查找**：`WIDE_UI_CP` 是升序的（848 项），
+/// 线性查找每字 848 次比较，而字形查找在滚动时每帧跑千次。
+pub fn glyph_rows(c: char) -> Option<GlyphRows> {
+    let k = c as u32;
+    if k < 0x80 {
+        if !(ASCII_FIRST as u32..=ASCII_LAST as u32).contains(&k) {
+            return None;
+        }
+        let idx = (k - ASCII_FIRST as u32) as usize;
+        return font_ui::FONT_UI.get(idx).map(GlyphRows::Narrow);
+    }
+    let idx = font_ui::WIDE_UI_CP.binary_search(&k).ok()?;
+    font_ui::FONT_UI_WIDE.get(idx).map(GlyphRows::Wide)
 }
 
 /// 按字符取它占几个半角字宽（AUI §7.6「CJK 全角」）。
@@ -88,22 +144,19 @@ pub fn ascii_rows(c: char) -> Option<&'static [u16; 32]> {
 ///
 /// **T2**：CJK 字符宽度 = 2 x ASCII 字宽。本函数是那条判据的唯一来源。
 pub fn cells_of(c: char) -> u8 {
-    let b = c as u32;
-    // ASCII 与 Latin-1 补充都是半角
-    if b < 0x1100 {
+    let k = c as u32;
+    if k < 0x80 {
         return 1;
     }
-    // **全角区**：中日韩、全角标点、CJK 符号与广播区
-    // 这三段是主流实现（wcwidth）的共同子集；本片不做完整 wcwidth。
-    if (0x1100..=0x115F).contains(&b) ||
-        (0x2E80..=0xA4CF).contains(&b) ||
-        (0xAC00..=0xD7A3).contains(&b) ||
-        (0xF900..=0xFAFF).contains(&b) ||
-        (0xFE30..=0xFE4F).contains(&b) ||
-        (0xFF00..=0xFF60).contains(&b) ||
-        (0xFFE0..=0xFFE6).contains(&b) ||
-        (0x20000..=0x3FFFD).contains(&b)
-    {
+    // **ADR-470：以字形表为准** —— 在 `WIDE_UI_CP` 里的字符有 16px 宽字形，
+    // 其余没有字形。**不能用「非 ASCII 就是 2」**（那会让一个无字形的
+    // 字符占两格但一个像素都不画，布局与实际不符）。
+    if font_ui::WIDE_UI_CP.binary_search(&k).is_ok() {
+        return 2;
+    }
+    // 广播区：没字形但仍占两格（它们本来就是全角）。
+    // 这一段与 `fbcon::char_cells` 的「非 ASCII 就是 2」对齐。
+    if k >= 0x1100 {
         return 2;
     }
     1
@@ -345,11 +398,15 @@ mod tests {
     }
 
     #[test]
-    fn t2c_halfwidth_katakana_is_narrow() {
-        // U+FF61..U+FF9F 是半角片假名；本片把 FF00..=FF60 归全角，
-        // 所以 FF61 不在全角区 ⇒ 半角。**这是有意的边界**。
-        assert_eq!(cells_of('\u{FF61}'), 1);
-        assert_eq!(cells_of('\u{FF01}'), 2, "全角感叹号在 FF00..=FF60");
+    fn t2c_non_ascii_is_two_cells() {
+        // **ADR-470：与 `fbcon::char_cells` 对齐** —— 非 ASCII 一律 2 格。
+        //
+        // 旧版把半角片假名（U+FF61）当作 1 格。但内核实际用的
+        // `char_cells` 写的是「非 ASCII 一律 2 格」，而宽字符字形表里
+        // 没有半角片假名 —— 两边必须一致，否则布局与实画对不上。
+        assert_eq!(cells_of('\u{FF61}'), 2);
+        assert_eq!(cells_of('\u{FF01}'), 2);
+        assert_eq!(cells_of('A'), 1, "只有 ASCII 是 1 格");
     }
 
     // ---- T3：不超宽时不断行
@@ -432,27 +489,8 @@ mod tests {
 
     // ---- 字形数据
 
-    #[test]
-    fn ascii_rows_covers_printable_range() {
-        for b in 0x20u8..=0x7E {
-            let c = b as char;
-            assert!(ascii_rows(c).is_some(), "字符 {c:?} 必须有字形");
-        }
-        assert!(ascii_rows('\u{1}').is_none(), "不可显示字符没有字形");
-        assert!(ascii_rows('中').is_none(), "CJK 不在 ASCII 表里");
-    }
 
-    #[test]
-    fn ascii_space_is_blank() {
-        let rows = ascii_rows(' ').unwrap();
-        assert!(rows.iter().all(|&r| r == 0), "空格必须全空");
-    }
 
-    #[test]
-    fn ascii_exclamation_is_not_blank() {
-        let rows = ascii_rows('!').unwrap();
-        assert!(rows.iter().any(|&r| r != 0), "'!' 必须有墨");
-    }
 
     // ---- 度量
 
@@ -472,4 +510,103 @@ mod tests {
         let r = wrap("abc", M, Px(0));
         assert_eq!(r.lines, 0, "宽度为 0 时不做任何事");
     }
+
+    // ---- ADR-470：16 行灰度 + 宽字符
+
+    /// **H1（承重）**：中文字符真的有字形。
+    #[test]
+    fn h1_cjk_has_glyph() {
+        let g = glyph_rows('中');
+        assert!(g.is_some(), "**H1：中字必须有字形**");
+        let g = g.unwrap();
+        assert_eq!(g.width(), 16, "宽字符宽 16px");
+        assert_eq!(g.height(), 16, "宽字符高 16 行");
+    }
+
+    /// **H2（承重）**：中文宽 16px、ASCII 宽 8px。
+    #[test]
+    fn h2_wide_and_narrow_widths() {
+        let a = glyph_rows('A').unwrap();
+        let z = glyph_rows('中').unwrap();
+        assert_eq!(a.width(), 8, "**H2：ASCII 宽 8px**");
+        assert_eq!(z.width(), 16, "**H2：中文宽 16px**");
+        assert_eq!(z.width(), a.width() * 2, "宽字符恰好一倍");
+    }
+
+    /// **H4**：两套字形同高。
+    #[test]
+    fn h4_both_sets_are_16_rows() {
+        assert_eq!(glyph_rows('A').unwrap().height(), 16);
+        assert_eq!(glyph_rows('中').unwrap().height(), 16);
+        assert_eq!(Metrics::DEFAULT.glyph_h, 16, "度量也必须是 16");
+    }
+
+    #[test]
+    fn glyph_alpha_is_4bit() {
+        // 4-bit 灰度：alpha 值必须在 0..=15
+        let g = glyph_rows('A').unwrap();
+        for r in 0..16usize {
+            for c in 0..g.width() {
+                assert!(g.alpha(r, c) <= 15, "alpha 必须 <= 15");
+            }
+        }
+    }
+
+    #[test]
+    fn glyph_has_antialiasing() {
+        // 抗锯齿意味着存在**中间值**（0 < a < 15）。
+        // 如果全是 0 或 15，那就是 1-bit，与 ADR-470 的实测矛盾。
+        let mut mid = 0;
+        for ch in ['A', 'g', '中', '文'] {
+            let g = glyph_rows(ch).unwrap();
+            for r in 0..16usize {
+                for c in 0..g.width() {
+                    let a = g.alpha(r, c);
+                    if a > 0 && a < 15 {
+                        mid += 1;
+                    }
+                }
+            }
+        }
+        assert!(mid > 0, "**H3：必须存在中间 alpha 值（抗锯齿）**");
+    }
+
+    #[test]
+    fn space_is_blank() {
+        let g = glyph_rows(' ').unwrap();
+        for r in 0..16usize {
+            for c in 0..8u8 {
+                assert_eq!(g.alpha(r, c), 0, "空格必须全透明");
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_coverage() {
+        for b in 0x20u8..=0x7E {
+            assert!(glyph_rows(b as char).is_some(), "{b:#x} 必须有字形");
+        }
+        assert!(glyph_rows('\u{1}').is_none(), "不可显示字符没字形");
+    }
+
+    #[test]
+    fn cjk_cells_is_two() {
+        assert_eq!(cells_of('中'), 2);
+        assert_eq!(cells_of('A'), 1);
+        assert_eq!(cells_of(' '), 1);
+    }
+
+    #[test]
+    fn cjk_measure_matches_wide_glyph() {
+        // 一个中文字应占 16px，与它的字形宽度一致
+        let (w, _) = measure("中", M);
+        assert_eq!(w, Px(16));
+        assert_eq!(glyph_rows('中').unwrap().width() as u16, 16);
+    }
+
+    #[test]
+    fn top_off_is_one() {
+        assert_eq!(Metrics::DEFAULT.top_off, 1, "(19 - 16) / 2 = 1");
+    }
+
 }
