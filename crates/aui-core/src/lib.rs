@@ -1093,6 +1093,67 @@ impl FrameBudget {
     }
 }
 
+/// **ADR-595**：G11 第三条判据的阈值**（空闲时每秒写入字节数）**。
+///
+/// ## 文档写的是「≈ 0」，而「≈」必须被量化才能判
+///
+/// **实测：文档 745 行只写了「≈ 0」，没给数。**
+///
+/// **所以本片把它定为一个数，并说明为什么是这个数。**
+///
+/// ## 为什么是 64 字节/秒
+///
+/// **一个 1280×800×4 的整帧是 4 000 000 字节。**
+///
+/// | 写入量 | 相当于 |
+/// |---|---|
+/// | 4 MB/s | 满帧 60fps（最坏）|
+/// | 400 KB/s | 满帧 6fps |
+/// | **64 B/s** | **约一分钟一帧** |
+///
+/// **64 字节 = 16 个 `u32` 像素。** 那是「几乎什么都没写」的量级，
+/// 而不是「写得很少」。
+///
+/// **它不是 0 —— 因为光标、时钟、通知小点都会真的写东西。**
+/// **但它足够小，小到「每 tick 全量扫」必定超过它。**
+pub const G11_IDLE_BYTES_PER_SEC_MAX: u64 = 64;
+
+/// **ADR-595**：一段空闲期的写入量读数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleBudget {
+    /// **空闲持续了多少毫秒**（调用方传入）。
+    ///
+    /// **为什么要它**：「每秒写入字节数」是一个**速率**，
+    /// 而只有写入量是算不出速率的。
+    pub idle_ms: u32,
+    /// 这段空闲期内真正写入的字节数。
+    pub bytes_written: u64,
+}
+
+impl IdleBudget {
+    /// **折算到每秒的写入字节数**。
+    ///
+    /// **空闲时长为 0 时返 `None`** —— 没有时长就无法说速率，
+    /// **而一个看不出对错的判据不能给一个数。**
+    pub const fn bytes_per_sec(&self) -> Option<u64> {
+        if self.idle_ms == 0 {
+            return None;
+        }
+        // **先乘 1000 再除** —— 保留整数精度（与 `Px::mul_div` 同一个惯例）
+        Some(self.bytes_written.saturating_mul(1000) / self.idle_ms as u64)
+    }
+
+    /// **第三条：空闲每秒写入 ≤ 64 字节**。
+    ///
+    /// **无法计算时返 `false`**（失败关闭）。
+    pub const fn idle_ok(&self) -> bool {
+        match self.bytes_per_sec() {
+            Some(b) => b <= G11_IDLE_BYTES_PER_SEC_MAX,
+            None => false,
+        }
+    }
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -2499,6 +2560,67 @@ mod tests {
     fn frame_ms_max_is_16() {
         assert_eq!(G11_FRAME_MS_MAX, 16, "文档 §10.1 G11 写的是 16 ms");
         assert_eq!(G11_PRESENT_DIVISOR, 10, "文档写的是整帧的 1/10");
+    }
+
+
+    // ---- **ADR-595：G11 第三条判据（空闲写入）** ----
+
+    /// **速率折算正确**。
+    #[test]
+    fn idle_bytes_per_sec_is_correct() {
+        // 1 秒内写 100 字节 ⇒ 100 B/s
+        let b = IdleBudget { idle_ms: 1000, bytes_written: 100 };
+        assert_eq!(b.bytes_per_sec(), Some(100));
+        // 500ms 内写 50 字节 ⇒ 100 B/s
+        let c = IdleBudget { idle_ms: 500, bytes_written: 50 };
+        assert_eq!(c.bytes_per_sec(), Some(100));
+    }
+
+    /// **64 B/s 是边界：等于过，超过不过**。
+    #[test]
+    fn idle_boundary_at_64() {
+        // 恰好 64 B/s
+        let ok = IdleBudget { idle_ms: 1000, bytes_written: 64 };
+        assert_eq!(ok.bytes_per_sec(), Some(64));
+        assert!(ok.idle_ok(), "64 B/s 应通过（≤）");
+        // 65 B/s
+        let bad = IdleBudget { idle_ms: 1000, bytes_written: 65 };
+        assert!(!bad.idle_ok(), "65 B/s 应不通过");
+    }
+
+    /// **空闲时长为 0 ⇒ 无法计算 ⇒ 失败关闭**。
+    #[test]
+    fn zero_idle_ms_fails_closed() {
+        let b = IdleBudget { idle_ms: 0, bytes_written: 0 };
+        assert_eq!(b.bytes_per_sec(), None, "没有时长就没有速率");
+        assert!(!b.idle_ok(), "无法计算时必须失败关闭");
+    }
+
+    /// **「每 tick 全量扫」必须红**（文档 745 行的负样本）。
+    #[test]
+    fn full_scan_every_tick_fails() {
+        // 假设 tick 60Hz，每 tick 扫一遍整帧 4 MB
+        let full_frame: u64 = 1280 * 800 * 4;
+        let b = IdleBudget { idle_ms: 1000, bytes_written: full_frame };
+        assert!(!b.idle_ok(), "每 tick 全量扫必须不通过");
+        // 即使只扫 1/100 也远超
+        let c = IdleBudget { idle_ms: 1000, bytes_written: full_frame / 100 };
+        assert!(!c.idle_ok(), "扫 1/100 整帧（40KB/s）也必须不通过");
+    }
+
+    /// **零写入 ⇒ 0 B/s ⇒ 通过**。
+    #[test]
+    fn zero_writes_passes() {
+        let b = IdleBudget { idle_ms: 5000, bytes_written: 0 };
+        assert_eq!(b.bytes_per_sec(), Some(0));
+        assert!(b.idle_ok(), "完全不写应通过");
+    }
+
+    /// **常数与文档量级对得上**（16 个 u32 像素）。
+    #[test]
+    fn idle_constant_is_16_pixels() {
+        assert_eq!(G11_IDLE_BYTES_PER_SEC_MAX, 64);
+        assert_eq!(G11_IDLE_BYTES_PER_SEC_MAX / 4, 16, "64 字节 = 16 个 u32 像素");
     }
 
 }
