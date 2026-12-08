@@ -2994,4 +2994,31 @@ mod tests {
         assert!(b.idle_ok());
         assert_eq!(b.bytes_per_sec(), Some(0));
     }
+
+    /// **ADR-642：`diff_keyed` 的返回值也有可独立算出的正确值。**
+    ///
+    /// **它有两条路径**：
+    ///   ① 两边都无 key ⇒ 退化到 `diff` ⇒ `min(max(old,new), buf)`
+    ///   ② 有 key      ⇒ 按 key 对齐 ⇒ `min(new.len, buf)`
+    #[test]
+    fn diff_keyed_no_keys_returns_min_of_max_like_diff() {
+        let a = [ViewNode { kind: NodeKind::Rect, payload: 1, first_child: 0, child_count: 0, key: 0 }; 3];
+        let b = [ViewNode { kind: NodeKind::Rect, payload: 1, first_child: 0, child_count: 0, key: 0 }; 5];
+        let mut out = [Diff::Same; 8];
+        let n = diff_keyed(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        // **① 无 key ⇒ 与 diff 一致**
+        assert_eq!(n, 3usize.max(5).min(8));
+    }
+
+    #[test]
+    fn diff_keyed_with_keys_returns_min_of_new_len() {
+        let a = [ViewNode { kind: NodeKind::Rect, payload: 1, first_child: 0, child_count: 0, key: 1 }; 5];
+        let b = [ViewNode { kind: NodeKind::Rect, payload: 1, first_child: 0, child_count: 0, key: 1 }; 2];
+        let mut out = [Diff::Same; 8];
+        let n = diff_keyed(ViewTree::new(&a), ViewTree::new(&b), &mut out);
+        // **② 有 key ⇒ min(new.len, buf) = min(2, 8) = 2**
+        assert_eq!(n, 2);
+        // **且它不是 min(max(5,2),8) = 5** —— 两条路径确实不同
+        assert_ne!(n, 5);
+    }
 }
