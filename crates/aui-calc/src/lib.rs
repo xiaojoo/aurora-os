@@ -577,7 +577,7 @@ pub struct ThreeTreeFrame {
 ///
 /// **两次绘制的矩形数不同时，`rects` 只能取交集。**
 /// **多出来的节点拿不到矩形，拿默认值。**
-pub fn calc_frame_3t(
+pub fn calc_frame_3t<T: aui_core::PixelTarget>(
     old: &Rendered,
     new: &Rendered,
     widgets: &mut [aui_core::WidgetNode],
@@ -585,6 +585,7 @@ pub fn calc_frame_3t(
     old_nodes: &mut [aui_core::ViewNode],
     new_nodes: &mut [aui_core::ViewNode],
     diffs: &mut [aui_core::Diff],
+    target: &mut T,
 ) -> Option<ThreeTreeFrame> {
     let n_old = rendered_to_nodes(old, old_nodes);
     let n_new = rendered_to_nodes(new, new_nodes);
@@ -597,7 +598,8 @@ pub fn calc_frame_3t(
         rgba_buf[i] = new.fill_rgba_of(i).unwrap_or(0);
         i += 1;
     }
-    let st = aui_render::frame(
+    // **ADR-613：用 `frame_with_target` —— 三棵树 + 真提交**
+    let st = aui_render::frame_with_target(
         aui_core::ViewTree::new(&old_nodes[..n_old]),
         aui_core::ViewTree::new(&new_nodes[..n_new]),
         widgets,
@@ -605,6 +607,8 @@ pub fn calc_frame_3t(
         diffs,
         rects,
         &rgba_buf[..rn],
+        new.cmds(),
+        target,
     );
     // **本帧无变化 ⇒ 返 None**（与 `render_frame` 同一个约定）
     if !st.dirty {
@@ -1754,7 +1758,10 @@ mod tests {
         let mut on = fresh_nodes();
         let mut nn = fresh_nodes();
         let mut diffs = [aui_core::Diff::Same; 32];
-        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs);
+        // **ADR-613：新增 target 参数**
+        let mut _buf = [0u32; 240 * 320];
+        let mut _t = aui_render::MemoryTarget::new(&mut _buf, WIN_W, WIN_H, WIN_W as usize);
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs, &mut _t);
         assert!(r.is_none(), "无变化时不应有帧");
     }
 
@@ -1771,7 +1778,10 @@ mod tests {
         let mut on = fresh_nodes();
         let mut nn = fresh_nodes();
         let mut diffs = [aui_core::Diff::Same; 32];
-        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs)
+        // **ADR-613：新增 target 参数**
+        let mut _buf = [0u32; 240 * 320];
+        let mut _t = aui_render::MemoryTarget::new(&mut _buf, WIN_W, WIN_H, WIN_W as usize);
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs, &mut _t)
             .expect("按了键应有帧");
         assert!(r.dirty);
         assert!(r.compared > 0, "第一步应比较了节点");
@@ -1792,7 +1802,10 @@ mod tests {
         let mut on = fresh_nodes();
         let mut nn = fresh_nodes();
         let mut diffs = [aui_core::Diff::Same; 32];
-        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs).unwrap();
+        // **ADR-613：新增 target 参数**
+        let mut _buf = [0u32; 240 * 320];
+        let mut _t = aui_render::MemoryTarget::new(&mut _buf, WIN_W, WIN_H, WIN_W as usize);
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs, &mut _t).unwrap();
         assert!(
             r.objects_rebuilt < r.compared,
             "重算 {} 不应等于全部 {}",
@@ -1813,11 +1826,62 @@ mod tests {
         let mut on = fresh_nodes();
         let mut nn = fresh_nodes();
         let mut diffs = [aui_core::Diff::Same; 32];
-        let r1 = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs);
+        // **ADR-613：新增 target 参数**
+        let mut _buf = [0u32; 240 * 320];
+        let mut _t = aui_render::MemoryTarget::new(&mut _buf, WIN_W, WIN_H, WIN_W as usize);
+        let r1 = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs, &mut _t);
         assert!(r1.is_some());
         // **第二帧：两边都是 b**
-        let r2 = calc_frame_3t(&b, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs);
+        // **ADR-613：新增 target 参数**
+        let mut _buf = [0u32; 240 * 320];
+        let mut _t = aui_render::MemoryTarget::new(&mut _buf, WIN_W, WIN_H, WIN_W as usize);
+        let r2 = calc_frame_3t(&b, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs, &mut _t);
         assert!(r2.is_none(), "第二帧没变，不应有帧");
+    }
+
+
+    /// **ADR-613：三棵树现在真的写像素了**。
+    ///
+    /// **它跑的是 `frame_with_target`，所以有变化时应真的改了 `target`。**
+    #[test]
+    fn three_tree_really_writes_pixels() {
+        let c0 = Calc::new();
+        let a = draw(calc_win(), &c0, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut c1 = Calc::new();
+        c1.digit(7);
+        let b = draw(calc_win(), &c1, 0x00_000000, 0x00_FFFFFF, 0x00_333333);
+        let mut widgets = [aui_core::WidgetNode::default(); 32];
+        let mut objects = [aui_render::RenderObject::default(); 32];
+        let mut on = fresh_nodes();
+        let mut nn = fresh_nodes();
+        let mut diffs = [aui_core::Diff::Same; 32];
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs, &mut t)
+            .expect("按了键应有帧");
+        assert!(r.dirty);
+        assert!(
+            buf.iter().any(|&p| p != 0),
+            "有变化时必须真的写了像素"
+        );
+    }
+
+    /// **无变化时一个像素都不写**。
+    #[test]
+    fn three_tree_no_change_writes_nothing() {
+        let c = Calc::new();
+        let a = draw(calc_win(), &c, 0, 0xFFFFFF, 0x333333);
+        let b = draw(calc_win(), &c, 0, 0xFFFFFF, 0x333333);
+        let mut widgets = [aui_core::WidgetNode::default(); 32];
+        let mut objects = [aui_render::RenderObject::default(); 32];
+        let mut on = fresh_nodes();
+        let mut nn = fresh_nodes();
+        let mut diffs = [aui_core::Diff::Same; 32];
+        let mut buf = [0u32; (WIN_W as usize) * (WIN_H as usize)];
+        let mut t = aui_render::MemoryTarget::new(&mut buf, WIN_W, WIN_H, WIN_W as usize);
+        let r = calc_frame_3t(&a, &b, &mut widgets, &mut objects, &mut on, &mut nn, &mut diffs, &mut t);
+        assert!(r.is_none(), "无变化不应有帧");
+        assert!(buf.iter().all(|&p| p == 0), "无变化不应写入像素");
     }
 
 }
