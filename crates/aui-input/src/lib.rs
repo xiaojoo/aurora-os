@@ -207,6 +207,8 @@ pub enum Gesture {
     RightClick,
     /// **滚轮**（`up = true` 向上）。
     Wheel { up: bool },
+    /// **ADR-574：拖动**（移动超过阈值后发一次）。
+    Drag,
 }
 
 /// **ADR-573**：手势识别器。
@@ -235,6 +237,12 @@ pub struct Gestures {
     dbl_ms: u64,
     /// 双击位置容差（像素）。
     dbl_slop: i32,
+    /// **ADR-574**：拖动阈值（像素）。移动超过它才算拖动。
+    drag_slop: i32,
+    /// **ADR-574**：按下时的位置（`None` = 没按下）。
+    press_pos: Option<(i32, i32)>,
+    /// **ADR-574**：已经算拖动了吗。
+    dragging: bool,
 }
 
 impl Gestures {
@@ -243,12 +251,28 @@ impl Gestures {
     /// **为什么是 500ms**：主流桌面都在 400–500 区间。
     /// **为什么是 4px**：手持点击的抖动常在 1–3 px。
     pub const fn new() -> Self {
-        Self { last_ms: u64::MAX, last_pos: (0, 0), dbl_ms: 500, dbl_slop: 4 }
+        Self {
+            last_ms: u64::MAX,
+            last_pos: (0, 0),
+            dbl_ms: 500,
+            dbl_slop: 4,
+            drag_slop: 5,
+            press_pos: None,
+            dragging: false,
+        }
     }
 
     /// 自定义阈值。
     pub const fn with(dbl_ms: u64, dbl_slop: i32) -> Self {
-        Self { last_ms: u64::MAX, last_pos: (0, 0), dbl_ms, dbl_slop }
+        Self {
+            last_ms: u64::MAX,
+            last_pos: (0, 0),
+            dbl_ms,
+            dbl_slop,
+            drag_slop: 5,
+            press_pos: None,
+            dragging: false,
+        }
     }
 
     /// **按下**：返回识别出的手势。
@@ -274,6 +298,78 @@ impl Gestures {
                 }
             }
         }
+    }
+
+    /// **ADR-574：按下**（记住位置，供拖动判定用）。
+    ///
+    /// **它不返回手势** —— 按下本身不是一个手势，抬起时才知道是单击还是拖动。
+    pub fn begin(&mut self, pos: (i32, i32)) {
+        self.press_pos = Some(pos);
+        self.dragging = false;
+    }
+
+    /// **ADR-574：按下后的移动**。
+    ///
+    /// ## 三个回答
+    ///
+    /// | 情形 | 返回 |
+    /// |---|---|
+    /// | 没按下 | `Gesture::None` |
+    /// | 移动 ≤ 阈值 | `Gesture::None`（**还是点击**）|
+    /// | 移动 > 阈值 | `Gesture::Drag`（**第一次超阈值时只发一次**）|
+    ///
+    /// ## 为什么只发一次
+    ///
+    /// **拖动是一个持续状态，不是一串事件。**
+    /// 每次移动都发 `Drag` 会让调用方分不清「开始拖」与「拖中」。
+    pub fn moved(&mut self, pos: (i32, i32)) -> Gesture {
+        let start = match self.press_pos {
+            Some(p) => p,
+            None => return Gesture::None,
+        };
+        // 已经在拖了 → 不重发
+        if self.dragging {
+            return Gesture::None;
+        }
+        let dx = (pos.0 - start.0).abs();
+        let dy = (pos.1 - start.1).abs();
+        // **用欧几得距离的平方比较**：避开开方，也避开溢出
+        let slop = self.drag_slop as i64;
+        if (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64) > slop * slop {
+            self.dragging = true;
+            return Gesture::Drag;
+        }
+        Gesture::None
+    }
+
+    /// **ADR-574：抬起**（结束拖动或确认点击）。
+    ///
+    /// **返回 `Click` 只当下位置仍在阈值内** ——
+    /// 否则一次拖动的抬起会被当成单击。
+    pub fn end(&mut self, pos: (i32, i32)) -> Gesture {
+        let start = match self.press_pos {
+            Some(p) => p,
+            None => return Gesture::None,
+        };
+        let was_dragging = self.dragging;
+        self.press_pos = None;
+        self.dragging = false;
+        if was_dragging {
+            return Gesture::None;
+        }
+        let dx = (pos.0 - start.0).abs();
+        let dy = (pos.1 - start.1).abs();
+        let slop = self.drag_slop as i64;
+        if (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64) > slop * slop {
+            // 没超阈值时不发 Drag，但抬起时已超 → 也不算点击
+            return Gesture::None;
+        }
+        Gesture::Click
+    }
+
+    /// 当前是否处于拖动态（**供 611 行的「拖动中禁用动画」用**）。
+    pub const fn is_dragging(&self) -> bool {
+        self.dragging
     }
 
     /// **滚轮**：`delta` 负数向上、正数向下。
@@ -926,6 +1022,79 @@ mod tests {
         g.press(1000, (50, 50), Button::Left);
         g.reset();
         assert_eq!(g.press(1050, (50, 50), Button::Left), Gesture::Click, "reset 后不能算双击");
+    }
+
+
+    // ---- **ADR-574：拖动阈值** ----
+
+    /// **小移动不算拖动 —— 抬起仍是点击**。
+    #[test]
+    fn small_move_is_still_click() {
+        let mut g = Gestures::new();
+        g.begin((50, 50));
+        // 移 3px（在 5px 阈值内）
+        assert_eq!(g.moved((53, 50)), Gesture::None, "小移动不能算拖动");
+        assert!(!g.is_dragging());
+        assert_eq!(g.end((53, 50)), Gesture::Click, "抬起应仍是点击");
+    }
+
+    /// **超阈值只发一次 Drag**。
+    #[test]
+    fn drag_fires_once() {
+        let mut g = Gestures::new();
+        g.begin((50, 50));
+        assert_eq!(g.moved((100, 50)), Gesture::Drag, "超阈值应发 Drag");
+        assert!(g.is_dragging());
+        // **再移动不重发**
+        assert_eq!(g.moved((150, 50)), Gesture::None, "拖中不重发");
+        assert_eq!(g.moved((200, 200)), Gesture::None);
+    }
+
+    /// **拖动后的抬起不是点击**。
+    #[test]
+    fn drag_end_is_not_click() {
+        let mut g = Gestures::new();
+        g.begin((50, 50));
+        assert_eq!(g.moved((100, 50)), Gesture::Drag);
+        assert_eq!(g.end((100, 50)), Gesture::None, "拖动后抬起不能算点击");
+        assert!(!g.is_dragging(), "抬起后应退出拖动态");
+    }
+
+    /// **没按下时移动/抬起都是 None**。
+    #[test]
+    fn move_without_press_is_none() {
+        let mut g = Gestures::new();
+        assert_eq!(g.moved((100, 100)), Gesture::None);
+        assert_eq!(g.end((100, 100)), Gesture::None);
+        assert!(!g.is_dragging());
+    }
+
+    /// **对角线上的超阈值也要算**（用平方比较的意义）。
+    #[test]
+    fn diagonal_drag_counts() {
+        let mut g = Gestures::new();
+        g.begin((0, 0));
+        // (4,4) 的距离是 5.66 > 5，应算拖动
+        assert_eq!(g.moved((4, 4)), Gesture::Drag, "(4,4) 距离 5.66 应超阈值");
+    }
+
+    /// **刚好在阈值上不算拖动**（严格大于才算）。
+    #[test]
+    fn exactly_at_slop_is_not_drag() {
+        let mut g = Gestures::new();
+        g.begin((0, 0));
+        // (5,0) 距离恰好 5，不 > 5
+        assert_eq!(g.moved((5, 0)), Gesture::None, "恰好在阈值上不算拖动");
+        assert_eq!(g.end((5, 0)), Gesture::Click);
+    }
+
+    /// **抬起时才超阈值 → 也不算点击**（否则一次拖动会被当成单击）。
+    #[test]
+    fn end_far_away_is_not_click() {
+        let mut g = Gestures::new();
+        g.begin((50, 50));
+        // 中间没有 moved，直接在远处抬起
+        assert_eq!(g.end((200, 200)), Gesture::None, "远处抬起不能算点击");
     }
 
 }
