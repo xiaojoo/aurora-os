@@ -528,6 +528,43 @@ pub fn render_calc_frame<T: aui_core::PixelTarget>(
     })
 }
 
+/// **ADR-593：计算器按键格的**唯一**布局源。
+///
+/// ## 为什么要有它【实测】
+///
+/// **ADR-592 实测发现同一套格子在三处各算一遍：**
+///
+/// | 位置 | 用什么 |
+/// |---|---|
+/// | `draw`（显示）| 手写 64x64 → 改成 `layout_grid` |
+/// | `key_at`（命中）| 手写 64x64 → 改成 `layout_grid` |
+/// | 测试 | 手写 64x64 → 改成 `layout_grid` |
+///
+/// **三处都改成 `layout_grid` 了，但每处各自重复了一遍参数。**
+/// **只要参数写错一处，它们就会再次漂开。**
+///
+/// ## 为什么返回 `Placement` 而不是 `[Rect; 9]`
+///
+/// **`layout_grid` 的输出就是 `Placement`，中间不再转一手。**
+/// 多一层转换就多一处可以写错。
+fn key_cells(at: Rect) -> Option<aui_core::Placement> {
+    let inner = card(at, aui_core::Padding::all(Px(8)));
+    let grid_area = Rect {
+        origin: aui_core::Point { x: inner.origin.x, y: inner.origin.y.add(Px(48)) },
+        w: inner.w,
+        h: inner.h.sub(Px(48)),
+    };
+    let kids = [aui_core::Child::default(); 9];
+    aui_core::layout_grid(
+        grid_area,
+        aui_core::Padding::all(Px(0)),
+        &kids,
+        KEY_COLS,
+        3,
+    )
+    .ok()
+}
+
 /// 计算器界面的固定尺寸。
 pub const WIN_W: u16 = 240;
 /// 窗口高度。
@@ -558,21 +595,9 @@ pub fn draw(at: Rect, c: &Calc, bg: u32, fg: u32, key_bg: u32) -> Rendered {
     // 实测（ADR-589）：`layout_grid` 的三条分配规则已写死并有测试，
     // 而这里的双重循环是**第二套网格实现** —— 两套并存迟早漂开。
     // **网格区 = 显示行以下的区域**
-    let grid_area = Rect {
-        origin: aui_core::Point { x: inner.origin.x, y: inner.origin.y.add(Px(48)) },
-        w: inner.w,
-        h: inner.h.sub(Px(48)),
-    };
-    // **只给前 9 个格子孩子声明**（3x3），每个占一格
-    let kids = [aui_core::Child::default(); 9];
-    let cells = aui_core::layout_grid(
-        grid_area,
-        aui_core::Padding::all(Px(0)),
-        &kids,
-        KEY_COLS,
-        3,
-    );
-    if let Ok(pl) = cells {
+    // **ADR-593：格子布局只有一个来源** —— `key_cells`
+    let cells = key_cells(at);
+    if let Some(pl) = cells {
         let mut idx = 0usize;
         while idx < pl.len() {
             // **用 `get()` 访问器 —— `rects` 是私有字段**
@@ -623,22 +648,8 @@ pub fn key_at(at: Rect, p: aui_core::Point) -> Option<CalcMsg> {
     //
     // 实测：`draw` 已改用 `layout_grid`（格宽 74/76、格高 85/86），
     // 而这里仍是手写的 64x64 —— **两套布局会让点击位置与显示位置对不上**。
-    let grid_area = Rect {
-        origin: aui_core::Point { x: inner.origin.x, y: inner.origin.y.add(Px(48)) },
-        w: inner.w,
-        h: inner.h.sub(Px(48)),
-    };
-    let kids = [aui_core::Child::default(); 9];
-    let pl = match aui_core::layout_grid(
-        grid_area,
-        aui_core::Padding::all(Px(0)),
-        &kids,
-        KEY_COLS,
-        3,
-    ) {
-        Ok(x) => x,
-        Err(_) => return None,
-    };
+    // **ADR-593：同一个来源**
+    let pl = key_cells(at)?;
     let mut idx = 0usize;
     while idx < pl.len() {
         let c = match pl.get(idx) {
@@ -1218,16 +1229,8 @@ mod tests {
         // **ADR-592：命中测试必须用与 `draw` / `key_at` **同一套**布局。**
         //
         // 实测：之前这里写死了 `64`，而 `layout_grid` 算出的是 74/76。
-        let inner = card(win, aui_core::Padding::all(Px(8)));
-        let grid_area = Rect {
-            origin: aui_core::Point { x: inner.origin.x, y: inner.origin.y.add(Px(48)) },
-            w: inner.w,
-            h: inner.h.sub(Px(48)),
-        };
-        let kids = [aui_core::Child::default(); 9];
-        let pl = aui_core::layout_grid(
-            grid_area, aui_core::Padding::all(Px(0)), &kids, KEY_COLS, 3
-        ).unwrap();
+        // **ADR-593：测试也用同一个来源**
+        let pl = key_cells(win).expect("应能算出格子");
         // **ADR-541：第 0 行是 9/8/7。**
         let mut expected = 9u8;
         let mut row = 0u16;
