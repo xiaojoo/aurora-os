@@ -268,6 +268,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aurora-user-auicalc@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "NOASSERTION"
+          }
+        }
+      ],
+      "name": "aurora-user-auicalc",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-user-echoargs@0.0.0",
       "externalReferences": [
         {
@@ -1663,7 +1682,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:da117881-2172-5aae-8b65-557fb757a6e1",
+  "serialNumber": "urn:uuid:427fadc2-ba4b-5bdc-9bb9-7f4499745c77",
   "specVersion": "1.6",
   "version": 1
 }

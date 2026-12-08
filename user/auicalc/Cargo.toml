@@ -1,0 +1,12 @@
+[package]
+name = "aurora-user-auicalc"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "auicalc"
+path = "src/main.rs"
+
+[lints]
+workspace = true

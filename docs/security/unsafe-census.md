@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 848 处。U1 151 · U2 206 · U3 13 · U4 239 · U5 188 · U6 51
+总计 862 处。U1 156 · U2 206 · U3 13 · U4 239 · U5 197 · U6 51
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
@@ -39,6 +39,27 @@ ADR-179：句柄槽数组从 `.bss` 改为运行时分配。四处的指针来�
 |---|---|---|
 | U2 | 969 | `unsafe { &mut *core::ptr::addr_of_mut!(BUF) }` （ADR-403 提交静态区）|
 
+
+### user/auicalc
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 101 | `core::arch::asm!("int 0x80", ...)`（`sys4`）|
+| U1 | 117 | `unsafe { sys4(...) }`（`sys1`）|
+| U1 | 122 | `unsafe { sys4(...) }`（`sys0`）|
+| U1 | 180 | `unsafe { sys1(SYS_EXIT, 0) }`（`_start` 正常退出）|
+| U1 | 191 | `unsafe { sys1(SYS_EXIT, 1) }`（`panic`）|
+| U5 | 144 | `info.as_mut_ptr() as u64`（本进程栈，`DisplayInfoV1` 32 字节）|
+| U5 | 161 | `&r as *const DirtyRect as u64`（本进程栈，16 字节）|
+| U5 | 169 | 同上（ACQUIRE 后再提交）|
+| U5 | 156 | `sys4(SYS_SURFACE_CREATE, 64, 64, 0, 0)`（无指针，仅数值参数）|
+| U5 | 165 | `sys0(SYS_DISPLAY_ACQUIRE)`（无指针）|
+| U5 | 173 | `sys0(SYS_DISPLAY_RELEASE)`（无指针）|
+| U5 | 180 | 退出调用的指针展开 |
+| U5 | 191 | panic 退出调用的指针展开 |
+| U5 | 98 | `unsafe fn sys4` 的声明行 |
+| U5 | 116 | `unsafe fn sys1` 的声明行 |
+| U5 | 121 | `unsafe fn sys0` 的声明行 |
 
 ### user/mlprobe
 

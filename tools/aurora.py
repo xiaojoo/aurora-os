@@ -303,6 +303,12 @@ SSEPROBE_BASE_B = "0x1000d0000"
 SSEPROBE_RUSTFLAGS = f"-C link-arg=-Tuser/sseprobe/link.ld -C link-arg=--defsym=SSEPROBE_BASE={SSEPROBE_BASE_A} -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
 SSEPROBE_RUSTFLAGS_B = f"-C link-arg=-Tuser/sseprobe/link.ld -C link-arg=--defsym=SSEPROBE_BASE={SSEPROBE_BASE_B} -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
 SSEPROBE_FIXTURE_B = ROOT / "kernel" / "fixtures" / "sseprobeb.elf"
+
+# **ADR-477**：第一个 ring3 的 AUI 应用（计算器）。构建纪律与 sseprobe 逐条相同。
+AUICALC_PKG = "aurora-user-auicalc"
+AUICALC_ELF = ROOT / "target" / TARGET / "debug" / "auicalc"
+AUICALC_FIXTURE = ROOT / "kernel" / "fixtures" / "auicalc.elf"
+AUICALC_RUSTFLAGS = "-C link-arg=-Tuser/auicalc/link.ld -C relocation-model=static -C panic=abort -C opt-level=1"
 # **ADR-406**：WP-6 L0 量化 MLP 推理探针。
 MLPROBE_PKG = "aurora-user-mlprobe"
 MLPROBE_ELF = ROOT / "target" / TARGET / "debug" / "mlprobe"
@@ -604,6 +610,30 @@ def do_build_sseprobe() -> Path:
           f"sha256={hashlib.sha256(data_b).hexdigest()[:12]} {'(夹具已更新)' if changed_b else '(与夹具一致)'}")
     return SSEPROBE_FIXTURE
 
+
+def do_build_auicalc() -> Path:
+    """**ADR-477**：构建第一个 ring3 的 AUI 应用。
+
+    构建纪律与 `do_build_sseprobe` 逐条相同：另一个链接脚本、
+    另一组 RUSTFLAGS、产物落到 `kernel/fixtures/`。
+    """
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", AUICALC_PKG],
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": AUICALC_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("计算器程序构建失败：" + (r.stdout + r.stderr)[-2000:])
+    data = AUICALC_ELF.read_bytes()
+    AUICALC_FIXTURE.parent.mkdir(exist_ok=True)
+    changed = not AUICALC_FIXTURE.exists() or AUICALC_FIXTURE.read_bytes() != data
+    if changed:
+        AUICALC_FIXTURE.write_bytes(data)
+    import hashlib
+    print(f"计算器程序: {AUICALC_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]}"
+          + ("（夹具已更新）" if changed else "（与夹具一致）"))
+    return AUICALC_FIXTURE
 
 def do_build_mlprobe() -> Path:
     """**ADR-406**：构建 L0 推理探针并落成夹具。与 do_build_sseprobe 逐条同形。"""

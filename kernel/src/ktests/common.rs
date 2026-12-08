@@ -29,6 +29,9 @@ pub(crate) static MLPROBE_ELF: &[u8] = include_bytes!("../../fixtures/mlprobe.el
 /// **ADR-407**：第二份（基址不同）。两个实例要同时在世。
 #[cfg(feature = "handles")]
 pub(crate) static MLPROBE_ELF_B: &[u8] = include_bytes!("../../fixtures/mlprobeb.elf");
+
+/// **ADR-477**：第一个 ring3 的 AUI 应用（计算器）。
+pub(crate) static AUICALC_ELF: &[u8] = include_bytes!("../../fixtures/auicalc.elf");
 /// 第三个用户产物（S5c）：串口 shell。与前两个同一条构建纪律，**不进签名链**。
 /// 只在 `handles` 档嵌入：控制台句柄要经 `grant_console` 授予，默认档没有这条路。
 #[cfg(feature = "handles")]

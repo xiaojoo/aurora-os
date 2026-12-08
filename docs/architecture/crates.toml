@@ -78,6 +78,9 @@ crate.aui-input = "aui-input"
 # 逻辑是纯函数（不碰像素）；绘制用已有控件，**不新造控件**。
 # 协议消息用穷举 match：**少一个分支就编译不过**（G8 负样本）。
 crate.aui-calc = "aui-calc"
+crate.aurora-user-auicalc = "aurora-user-auicalc"
+# **ADR-477**：第一个 ring3 的 AUI 应用（计算器）。
+# 与其它 `aurora-user-*` 同形：用另一个链接脚本，不进宿主 `cargo test`。
 
 # AUI 线 B 的第二片：渲染侧最小实现（预乘 RGBA8888 / 整数 src-over / 内存目标 / 命令执行）。
 # **唯一依赖 aui-core**；不做字体、抗锯齿、PNG、窗口后端。`DrawCmd::Blit` 本片只计数并跳过。
@@ -201,3 +204,4 @@ license.pending.aui-text = "ADR-009b 未定：AUI 文本（字形与排版），
 license.pending.aui-compositor = "ADR-009b 未定：AUI 合成器（G4），许可证随 AUI 线一起定（ADR-471）"
 license.pending.aui-input = "ADR-009b 未定：AUI 输入路由（G5），许可证随 AUI 线一起定（ADR-473）"
 license.pending.aui-calc = "ADR-009b 未定：AUI 示范应用（计算器），许可证随 AUI 线一起定（ADR-474）"
+license.pending.aurora-user-auicalc = "ADR-009b 未定：AUI 示范应用的 ring3 产物，许可证随 AUI 线一起定（ADR-477）"

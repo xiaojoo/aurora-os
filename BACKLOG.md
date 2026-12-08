@@ -36957,3 +36957,127 @@ test result: FAILED. 9 passed; 5 failed
 2. **无 QMP 像素对账**。
 3. **无键盘输入**。
 4. 真机 0/51。
+
+## 738. `user/auicalc` —— 第一个真跑在 ring3 的 AUI 应用（ADR-477，2026-12-08）
+
+### 738a 欠的是什么
+
+ADR-476 §6.8：
+> `| **ring3 程序** | ❌ **未建** |`
+> `| **真发 SYS_DISPLAY_PRESENT** | ❌ **未做** —— 宿主没有 int 0x80 |`
+
+### 738b 交付
+
+`user/auicalc`：
+
+```
+读 DISPLAY_INFO → 创建表面 → 先试一次未 ACQUIRE 的 PRESENT
+  → ACQUIRE → PRESENT → RELEASE → 写证据 → EXIT
+```
+
+| 项 | 内容 |
+|---|---|
+| **五个 syscall** | 88/94/95/96/97（**全已存在，不新增号**）|
+| **证据槽** | 10 个 `AtomicU64` = 80 字节，魔数 `0xa1c0a1c047700001` |
+| **不同于它产物的魔数** | 避免两个探针互相冒充 |
+
+### 738c **ELF 形状（实测）**
+
+```
+size=17024   magic ok: True   e_type: 2 (ET_EXEC)   phnum: 2
+  seg 0 vaddr=0x100000000 flags= 5   (R+X)
+  seg 1 vaddr=0x100002000 flags= 6   (R+W)
+```
+
+**与 `kernel/src/elf.rs` 的三条约束逐条对上**。
+
+### 738d **常量与内核一致（实测）**
+
+88 / 94 / 95 / 96 / 97 / 3 —— **全部与 `kernel/src/sched/user.rs` 分派表一致**。
+
+### 738e 测试与负样本
+
+**正向**：
+```
+ktests: total=162 passed=162 failed=0
+  [info] auicalc: 装载成功 entry=0x100000000 data_va=0x100002000
+  [info] auicalc: U4=true ⇒ true
+```
+
+**M1：`SLOTS_MAGIC` 改成 0**
+```
+判定=FAIL qemu_rc=35
+[fatal] auicalc: 魔数不对 读到=0x0 期望=0xa1c0a1c047700001
+[info] auicalc: U4=false ⇒ false
+ktests: total=162 passed=161 failed=1
+```
+
+### 738f **四道门禁当场拦住了未登记项**
+
+新增一个用户程序产物，四道门禁各自报缺口：
+
+| 门禁 | 报什么 |
+|---|---|
+| `check-unsafe` | 有 14 处含 unsafe 的行但未登记 |
+| `check-crates` | 已存在但未登记: `aurora-user-auicalc` |
+| `check-sbom` | SBOM 成员集合与 cargo metadata 不同 |
+| `check-doc-numbers` | baseline workspace 漂移 35 → 36 |
+
+**这四道都是正确的**—— 它们就是为了阻止「新增了产物但没登记」。
+
+补登记时还发现 **`check-unsafe` 有两层口径**：
+① `[modules."user/auicalc"]` 的分类计数；② `[unsafe-census]` 的**总计**。
+只登记①会报 `total=848，源码算出 862`。**两层都要同步。**
+
+### 738g **一次 CRLF 又被破坏（必须记）**
+
+第一次改 `tools/aurora.py` 用了 `read_text` + `write_text`：
+```
+CRLF preserved: 14613 total LF: 14613      ← 全变成 CRLF！
+ tools/aurora.py | 29202 +++++++++++++++++++++++---------------------------
+```
+**真实改动只有 6 行，而 diff 是 29202 行。**
+
+**修法**：`git checkout HEAD -- tools/aurora.py` 取回原始字节，
+**在 `bytes` 上做替换**（`read_bytes` / `write_bytes`）。修后：
+```
+restored: 824300 CRLF: 9 LF: 14607
+after:    824680 CRLF: 9
+ tools/aurora.py | 6 ++++++
+```
+
+**这是本会话第二次踩同一个坑。**
+纪律：**改 `tools/aurora.py` 只能用 `read_bytes`/`write_bytes`，永远不要 `read_text`。**
+
+### 738h 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `ktests`（handles）| 161/161 | **162/162** |
+| `host_tests`（基线）| 952 | **952**（不变：no_std 不能 cargo test）|
+| workspace 成员 | 35 | **36** |
+| **ring3 AUI 程序** | ❌ 无 | **✅ auicalc.elf 17024 字节** |
+
+### 738i **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| **ring3 程序存在** | ✅ **已达成** |
+| **容器能被内核装载** | ✅ **已实测** |
+| **`.slots` 段存在且魔数对** | ✅ **已实测** |
+| **U1 表面创建成功** | ❌ **未验** —— 程序未在 QEMU 里执行 |
+| **U2 未 ACQUIRE 就 PRESENT ⇒ E_DENIED** | ❌ **未验** |
+| **U3 ACQUIRE 后 PRESENT 成功** | ❌ **未验** |
+| **QMP 像素对账** | ❌ **未做** |
+| **无键盘输入** | ❌ 未接 |
+
+**「容器能被装载」≠「程序跑起来了」** ——
+**U1–U3 需要在 `framebuffer` 档里真执行，本片没有做到。**
+
+### 738j 未决
+
+1. **程序未在 QEMU 里执行** —— 只验了容器装载。
+2. **QMP 像素对账未做**。
+3. **无键盘输入**。
+4. 真机 0/51。

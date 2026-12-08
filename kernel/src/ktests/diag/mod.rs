@@ -6,6 +6,8 @@
 mod crash;
 /// ADR-392：G5 输入事件族的编码判据。
 mod input_event;
+/// **ADR-477**：第一个 ring3 的 AUI 应用（计算器）。
+mod auicalc;
 /// ADR-393：用户态 SSE 上下文端到端。
 #[cfg(feature = "handles")]
 mod user_sse;
