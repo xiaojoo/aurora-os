@@ -262,9 +262,8 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     // ---- 5) ACQUIRE 后再 PRESENT —— 应成功
     SLOTS.release.store(15, Ordering::Relaxed);  // 进入 PRESENT 之前
     let ok = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *const DirtyRect as u64, 1, 0) };
-    SLOTS.release.store(25, Ordering::Relaxed);  // PRESENT 返回之后
     SLOTS.present.store(ok, Ordering::Relaxed);
-    SLOTS.release.store(20, Ordering::Relaxed);
+    SLOTS.release.store(25, Ordering::Relaxed);  // PRESENT 返回之后
     // **ADR-480 诊断**：PRESENT 返 0 时，把映射区的前几个像素再读一遍，
     // 确认「表面里真的有像素」而不是「写到了别处」。
     if (va as i64) > 0 {
