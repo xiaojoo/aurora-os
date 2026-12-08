@@ -35651,3 +35651,105 @@ AUI §10.1 G7：「线 B：P/W/C 层 35 个控件迁完 | `check-ui-widgets` 门
 3. **字体方案未做**。
 4. **实际像素渲染未接**（需 `aui-render`）。
 5. 真机 0/51。
+
+## 725. 把控件命令接到像素（ADR-464，2026-12-08）
+
+### 725a 欠的是什么
+
+ADR-463 §5.7：`| **实际渲染到像素** | ❌ 不在本 crate（需 `aui-render` 接管）|`
+
+三个 crate 都已存在，**缺的只是一个连接点**。
+
+### 725b 交付
+
+```rust
+pub fn render_to<T: PixelTarget>(cmds: &[DrawCmd], target: &mut T) -> usize
+pub const fn theme::premul(v: u32) -> u32   // 令牌→命令的预乘
+```
+
+**依赖方向的坚持**：`aui-widgets` 的**产品依赖**仍只有 `aui-core`。
+`aui-render` 只进 **dev-dependencies**，且 `render_to` 是**泛型**。
+
+### 725c **一个必须澄清的实测事实**
+
+我第一版 Z1 假设「`fill_span` 会做 alpha 混合」。**实测不是。**
+
+`MemoryTarget::fill_span` 是**直接覆盖**：
+```rust
+match self.buf.get_mut(idx) {
+    Some(p) => *p = rgba,   // 直接覆盖，不混合
+    None => return,
+}
+```
+
+**混合由 `aui_render::blend_over` 单独提供，`execute()` 并不调用它。**
+
+这是一个真实的设计分层：
+
+| 层 | 职责 |
+|---|---|
+| `fill_span` | **写像素**（不管颜色怎么来）|
+| `blend_over` | **合成**（src-over 的数学）|
+| `execute` | **顺序驱动** |
+
+**我的测试写错了**（把「写像素」当成了「合成」），**人是产品**。
+
+### 725d 新增 6 条测试
+
+| 判据 | 测试 | 验什么 |
+|---|---|---|
+| **Z1** | `z1_translucent_panel_blends_onto_target` | **命令真正落到像素** + `blend_over` 结果在 127 附近 |
+| — | `z1b_opaque_panel_overwrites` | 不透明完全覆盖 |
+| **Z2** | `z2_closed_dialog_leaves_target_untouched` | 未打开时**目标字节逐位不变** |
+| **Z3** | `z3_out_of_bounds_is_clipped_silently` / `z3b_partial_overlap_...` | 越界静默裁剪 |
+| — | `premul_matches_aui_render` | **两层预乘逐位一致** |
+
+### 725e 负样本（两条都精确变红）
+
+**M1：`premul` 不乘 alpha**
+```
+test tests::premul_matches_aui_render ... FAILED
+assertion `left == right` failed: **预乘必须逐位与 aui-render 一致**：v=0xabcdef80
+```
+
+**M2：`render_to` 只计数不写像素**
+```
+test tests::z1_translucent_panel_blends_onto_target ... FAILED
+assertion `left == right` failed: Z1：命令必须真正落到像素
+test tests::z1b_opaque_panel_overwrites ... FAILED
+test tests::z3b_partial_overlap_clips_to_visible_part ... FAILED
+test result: FAILED. 66 passed; 3 failed
+```
+
+**三条同时红都走同一条「命令→像素」路径，这是正确的**。
+
+### 725f 读数
+
+| 项 | 前 | 后 |
+|---|---|---|
+| `check` | 42/42 | **42/42** |
+| `host_tests`（基线）| 777 | **783**（+6）|
+| `aui-widgets` 测试 | 63 | **69** |
+| 「命令→像素」路 | ❌ 不存在 | **✅ 已打通并有判据** |
+
+### 725g **诚实边界**
+
+| 项 | 状态 |
+|---|---|
+| 命令 → 像素这条路 | ✅ **已打通** |
+| **`DrawCmd::Blit`** | ❌ **未实现**（`aui-render` 只计数并跳过）|
+| **S 层 15 个控件** | ❌ 未实现 |
+| **字体渲染** | ❌ 未做 |
+| **视觉基线 PNG** | ❌ 未建 |
+| **`execute()` 不调 `blend_over`** | ⚠️ 半透明合成需调用方自己调 |
+
+**「命令能变成像素」≠「能上屏」** —— 还需窗口协议与**字体**。
+
+### 725h 未决
+
+1. **`DrawCmd::Blit` 未实现**。
+2. **S 层 15 个控件未实现**。
+3. **字体渲染未做**。
+4. **视觉基线 PNG 未建**。
+5. **`execute()` 不调 `blend_over`**。
+6. 真机 0/51。

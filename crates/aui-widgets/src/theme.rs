@@ -73,3 +73,34 @@ pub mod metric {
     /// `radius-window`：窗口圆角。
     pub const RADIUS_WINDOW: u16 = 12;
 }
+
+/// **ADR-464**：把 `#RRGGBB` / `#RRGGBBAA` 字面预乘成 `DrawCmd` 要的 u32。
+///
+/// ## 为什么预乘要在这里而不在 `aui-render`
+///
+/// 预乘是「令牌 → 命令」的一部分（令牌写的是未预乘的 `#RRGGBBAA`），
+/// 不是「命令 → 像素」的一部分。放错地方会让两层各自
+/// 假设对方已经做了——然后两次乘以 alpha。
+///
+/// ## 算法
+///
+/// 与 `aui_render::Rgba8888::premultiply` **逐位相同**：`c * a / 255`（舍入到最近，
+/// 用 `+127` 再 `/255`）。不同的取整会让同一个颜色在两层之间差 1，
+/// 而那种差在像素对账里看不出来。
+pub const fn premul(v: u32) -> u32 {
+    let a = (v & 0xff) as u32;
+    if a == 255 {
+        return v;
+    }
+    if a == 0 {
+        return 0;
+    }
+    let r = ((v >> 24) & 0xff) * a;
+    let g = ((v >> 16) & 0xff) * a;
+    let b = ((v >> 8) & 0xff) * a;
+    // +127 再 /255 = 四舍五入（与 `aui-render` 一致）
+    let r = (r + 127) / 255;
+    let g = (g + 127) / 255;
+    let b = (b + 127) / 255;
+    (r << 24) | (g << 16) | (b << 8) | a
+}

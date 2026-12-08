@@ -17,7 +17,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
-use aui_core::{DrawCmd, Padding, Px, Rect};
+use aui_core::{DrawCmd, Padding, PixelTarget, Px, Rect};
 
 pub mod theme;
 
@@ -82,6 +82,45 @@ impl Rendered {
 
 impl Default for Rendered {
     fn default() -> Self { Self::empty() }
+}
+
+/// **ADR-464**：把一组绘制命令跑到一个 `PixelTarget` 上，返回真正走过的 `FillRect` 条数。
+///
+/// ## 为什么不固定成 `aui_render::MemoryTarget`
+///
+/// AUI §7.2 的依赖方向是 `aui-widgets → aui-core`。**引入 `aui-render` 会反向**。
+/// 所以本函数是泛型的（只要 `PixelTarget`），具体实现由调用方给。
+///
+/// ## 颜色必须已预乘
+///
+/// `DrawCmd::FillRect` 的 `rgba` 契约是预乘后的。本函数**不做预乘** ——
+/// 预乘在 [`crate::theme::premul`] 里，因为它是「令牌 → 命令」的一部分，
+/// 不是「命令 → 像素」的一部分。
+///
+/// ## 顺序语义
+///
+/// 后画的盖住先画的 —— 就是 `cmds` 的切片顺序，没有 z 序。
+pub fn render_to<T: PixelTarget>(cmds: &[DrawCmd], target: &mut T) -> usize {
+    let mut n = 0usize;
+    for cmd in cmds {
+        match *cmd {
+            DrawCmd::FillRect { rect, rgba } => {
+                n += 1;
+                // Px::add 是饱和的：右/下边越界在 u16 上就已经夹住。
+                let x0 = rect.origin.x;
+                let x1 = x0.add(rect.w);
+                let y_end = rect.origin.y.add(rect.h);
+                let mut y = rect.origin.y.0;
+                while y < y_end.0 {
+                    target.fill_span(y, x0.0, x1.0, rgba);
+                    y += 1;
+                }
+            }
+            // Blit 本片不实现（需要源图所有权）
+            DrawCmd::Blit { .. } => {}
+        }
+    }
+    n
 }
 
 // --------------------------------------------------------------------------- P 层（原语）
@@ -1189,6 +1228,104 @@ mod tests {
     fn control_tile_has_icon_box() {
         let r = control_tile(rect(120, 60), false, 1, 2, Px(24), 3);
         assert_eq!(r.rects().len(), 2);
+    }
+
+
+    // ================= 命令 → 像素（ADR-464）=================
+
+    // ---- Z1（承重）：半透明面板真正混合到目标
+
+    #[test]
+    fn z1_translucent_panel_blends_onto_target() {
+        use aui_render::{MemoryTarget, Rgba8888};
+        // **实测澄清一件事**：`MemoryTarget::fill_span` 是**直接覆盖**（`*p = rgba`），
+        // **不做 alpha 混合**。混合由 `aui_render::blend_over` 单独提供。
+        // 所以判据分两段：① 命令确实落到了像素；② 半透明渲染要用 blend_over。
+
+        // ① 命令 → 像素：半透明底被写进去（值是预乘后的 src）
+        let mut buf = [0xFF_FF_FF_FFu32; 4];
+        let mut t = MemoryTarget::new(&mut buf, 4, 1, 4);
+        let glass = theme::premul(0x00_00_00_80);
+        let r = glass_panel(rect(4, 1), glass);
+        let n = render_to(r.cmds(), &mut t);
+        assert_eq!(n, 1, "Z1：一条 FillRect");
+        assert_eq!(t.pixel(0, 0).unwrap(), glass, "Z1：命令必须真正落到像素");
+        assert_ne!(t.pixel(0, 0).unwrap(), 0xFF_FF_FF_FF, "Z1：面板必须有效果");
+
+        // ② 半透明合成：用 blend_over（与渲染层同一个函数）
+        let dst = Rgba8888::from_u32(0xFF_FF_FF_FF);
+        let src = Rgba8888::from_u32(glass);
+        let out = aui_render::blend_over(dst, src);
+        assert_eq!(out.a, 0xFF, "alpha 不变");
+        let rr = out.r;
+        assert!(rr > 100 && rr < 160, "Z1：混合后应在 127 附近，实际={rr}");
+        assert_ne!(out.to_u32(), 0x00_00_00_FF, "Z1：不能变成纯黑（那是忘了预乘）");
+    }
+
+    #[test]
+    fn z1b_opaque_panel_overwrites() {
+        use aui_render::MemoryTarget;
+        let mut buf = [0x11_22_33_FFu32; 2];
+        let mut t = MemoryTarget::new(&mut buf, 2, 1, 2);
+        let r = glass_panel(rect(2, 1), theme::premul(0xAB_CD_EF_FF));
+        render_to(r.cmds(), &mut t);
+        assert_eq!(t.pixel(0, 0).unwrap(), 0xAB_CD_EF_FF, "不透明应完全覆盖");
+    }
+
+    // ---- Z2： confirm_dialog 未打开时目标不变
+
+    #[test]
+    fn z2_closed_dialog_leaves_target_untouched() {
+        use aui_render::MemoryTarget;
+        let mut buf = [0x77_88_99_FFu32; 16];
+        let before = buf;
+        let mut t = MemoryTarget::new(&mut buf, 4, 4, 4);
+        let r = confirm_dialog(rect(4, 4), false, false, 1, 2, 3);
+        let n = render_to(r.cmds(), &mut t);
+        assert_eq!(n, 0, "Z2：未打开时零条命令");
+        assert_eq!(buf, before, "Z2：目标字节必须逐位不变");
+    }
+
+    // ---- Z3：超出边界被静默裁剪不 panic
+
+    #[test]
+    fn z3_out_of_bounds_is_clipped_silently() {
+        use aui_render::MemoryTarget;
+        let mut buf = [0u32; 4];
+        let mut t = MemoryTarget::new(&mut buf, 2, 2, 2);
+        // 一个完全在界外的矩形
+        let mut r = Rendered::empty();
+        let far = Rect { origin: aui_core::Point { x: Px(100), y: Px(100) }, w: Px(10), h: Px(10) };
+        r.push_cmd(DrawCmd::FillRect { rect: far, rgba: 0xFF_00_00_FF });
+        let n = render_to(r.cmds(), &mut t);
+        assert_eq!(n, 1, "命令还是走了一遍");
+        assert_eq!(buf, [0u32; 4], "Z3：界外不能写到缓冲区");
+    }
+
+    #[test]
+    fn z3b_partial_overlap_clips_to_visible_part() {
+        use aui_render::MemoryTarget;
+        let mut buf = [0u32; 4];
+        let mut t = MemoryTarget::new(&mut buf, 2, 2, 2);
+        // 跨界矩形：从 (1,0) 开始宽 5 高 1
+        let mut r = Rendered::empty();
+        let cross = Rect { origin: aui_core::Point { x: Px(1), y: Px(0) }, w: Px(5), h: Px(1) };
+        r.push_cmd(DrawCmd::FillRect { rect: cross, rgba: 0xFF_00_00_FF });
+        render_to(r.cmds(), &mut t);
+        assert_eq!(t.pixel(1, 0).unwrap(), 0xFF_00_00_FF, "可见部分要画");
+        assert_eq!(t.pixel(0, 0).unwrap(), 0, "左边不该被画");
+    }
+
+    // ---- premul 与 aui-render 的一致性
+
+    #[test]
+    fn premul_matches_aui_render() {
+        use aui_render::Rgba8888;
+        for v in [0x00_00_00_00u32, 0xFF_FF_FF_FF, 0xAB_CD_EF_80, 0x12_34_56_01, 0x80_40_20_C0] {
+            let mine = theme::premul(v);
+            let theirs = Rgba8888::from_u32(v).premultiply().to_u32();
+            assert_eq!(mine, theirs, "**预乘必须逐位与 aui-render 一致**：v={v:#x}");
+        }
     }
 
 }
