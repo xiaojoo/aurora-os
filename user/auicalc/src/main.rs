@@ -124,6 +124,10 @@ struct Slots {
     comp_new: AtomicU64,
     /// **ADR-665：关闭窗口后 (60,60) 的像素。**
     comp_closed: AtomicU64,
+    /// **ADR-667：真屏 (0,0) 的像素。**
+    screen_bg: AtomicU64,
+    /// **ADR-667：真屏 (40,40) 的像素 —— 应为红窗口的颜色。**
+    screen_red: AtomicU64,
     slots_addr: AtomicU64,
 }
 
@@ -262,6 +266,8 @@ static SLOTS: Slots = Slots {
     comp_old: AtomicU64::new(0),
     comp_new: AtomicU64::new(0),
     comp_closed: AtomicU64::new(0),
+    screen_bg: AtomicU64::new(0),
+    screen_red: AtomicU64::new(0),
     slots_addr: AtomicU64::new(0),
 };
 
@@ -547,6 +553,28 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 }
                 let px_closed = unsafe { cptr.add(60 * 64 + 60).read_volatile() };
                 SLOTS.comp_closed.store(px_closed as u64, Ordering::Relaxed);
+
+                // **ADR-667：合成到**真屏** —— §3.2 唯一剩下的实现缺口。**
+                //
+                // 前面六次合成都到 `COMP_PX`（独立缓冲）。而 `target` 指向的
+                // 就是 `base` —— **映射到屏幕的那块内存**。所以对 `target` 合成就是真屏合成。
+                //
+                // **它会覆盖 `render()` 的输出** —— 而那正是合成的语义：
+                // 先用背景色填脏区，再把窗口自下而上贴上去。
+                //
+                // 此时的窗口状态：w1 = 计算器（全屏）、w2 = 红（已挪到 28,28..60,60）、w3 = 已关。
+                // **实测：直接 `composite` 什么都不写** —— 因为前面六次
+                // 合成都已 `clear_damage()`，此时 `damage_n == 0`。
+                // 而脏区驱动是故意的（§3.2 硬约束③），**不能去掉**。
+                //
+                // 所以真屏合成必须**先声明整屏脏区**。
+                comp.add_damage(area);
+                let _ = comp.composite(&mut target);
+                // **从 `base` 直读两个像素** —— `target` 持有 `slice` 借用，用裸指针读。
+                let screen_bg = unsafe { base.read_volatile() };
+                let screen_red = unsafe { base.add(40 * 240 + 40).read_volatile() };
+                SLOTS.screen_bg.store(screen_bg as u64, Ordering::Relaxed);
+                SLOTS.screen_red.store(screen_red as u64, Ordering::Relaxed);
             }
         }
         // **ADR-518：在计算器界面上叠一个拼音候选框。**
