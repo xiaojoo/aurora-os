@@ -212,6 +212,14 @@ fn t_proc_reap_syscall() -> bool {
     cleaned &= proc::job_destroy(job).is_ok();
     let _ = handle::close(hj, owner);
 
+    // **ADR-686：必须等 reaper 真的回收。**
+    //
+    // 实测（ADR-685）：本用例之后 cpu0 仍有 1 个未登记的可运行任务（#2），
+    // 而它**占着后面用例要装的 VA** ⇒ `t_sdkdemo` 报「目标 VA 已被登记」。
+    //
+    // 根因：`proc_discard` 只清「**还没起过线程**」的进程（proc.rs:431 的注释），
+    // 而本用例用 `make_proc_with_thread` 起了真线程 ⇒ discard 拒绝 ⇒ 必须走 reaper。
+    let _ = crate::ktests::common::drain_reap();
     let ok = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9 && cleaned;
     crate::log_info!(
         "preap: 判据={} 还在跑拒={} 退出码={} 额度回={} 页回基线={} 句柄已关={} 副本世代失效={} 只读拒={} Job拒={} 证人={} 清理={} (fd表占页={} fd归还{}→{} 基线={} 回收后={})",
