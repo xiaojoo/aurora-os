@@ -114,6 +114,10 @@ struct Slots {
     comp_blit: AtomicU64,
     /// **ADR-662：重叠区 (16,16) 的像素 —— 验上层盖下层。**
     comp_over: AtomicU64,
+    /// **ADR-663：裁剪后 (60,60) 的像素。**
+    comp_clip: AtomicU64,
+    /// **ADR-663：边界 (63,63) 的像素。**
+    comp_edge: AtomicU64,
     slots_addr: AtomicU64,
 }
 
@@ -183,6 +187,12 @@ struct CompBufRed(core::cell::UnsafeCell<[u32; 32 * 32]>);
 // SAFETY: 单线程。
 unsafe impl Sync for CompBufRed {}
 static COMP_RED: CompBufRed = CompBufRed(core::cell::UnsafeCell::new([0u32; 32 * 32]));
+
+/// **ADR-663：第三个窗口的纯绿表面（32×32）。**
+struct CompBufGrn(core::cell::UnsafeCell<[u32; 32 * 32]>);
+// SAFETY: 单线程。
+unsafe impl Sync for CompBufGrn {}
+static COMP_GRN: CompBufGrn = CompBufGrn(core::cell::UnsafeCell::new([0u32; 32 * 32]));
 struct ThreeTreeBufs(core::cell::UnsafeCell<ThreeTreeBufsInner>);
 struct ThreeTreeBufsInner {
     widgets: [aui_core::WidgetNode; 32],
@@ -241,6 +251,8 @@ static SLOTS: Slots = Slots {
     comp_wins: AtomicU64::new(0),
     comp_blit: AtomicU64::new(0),
     comp_over: AtomicU64::new(0),
+    comp_clip: AtomicU64::new(0),
+    comp_edge: AtomicU64::new(0),
     slots_addr: AtomicU64::new(0),
 };
 
@@ -455,6 +467,35 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                         let _ = comp.composite(&mut ct);
                     }
                 }
+                // **ADR-663：裁剪 —— 窗口部分在屏外时不得越界。**
+                //
+                // 第三个窗口在 (60,60) 32×32 —— **右下角超出 64×64 缓冲**。
+                // 它覆盖 (60,60)..(92,92)，而目标只有 64×64 ⇒ 裁掉右下角。
+                //
+                // **它不应 panic**，且 (60,60) 应被写为纯绿、(63,63) 也应被写。
+                let green = unsafe { &mut *COMP_GRN.0.get() };
+                for i in 0..(32 * 32) { green[i] = 0xFF00_FF00; }
+                let corner = aui_core::Rect {
+                    origin: aui_core::Point { x: aui_core::Px(60), y: aui_core::Px(60) },
+                    w: aui_core::Px(32),
+                    h: aui_core::Px(32),
+                };
+                if let Some(w3) = comp.add_window(corner) {
+                    let surf3 = aui_compositor::Surface {
+                        pixels: unsafe { core::slice::from_raw_parts(green.as_ptr(), 32 * 32) },
+                        stride: 32,
+                        opaque: true,
+                    };
+                    if comp.commit(w3, surf3) {
+                        let _ = comp.composite(&mut ct);
+                    }
+                }
+                // **(60,60) 应为纯绿（在缓冲内）**
+                let px_clip = unsafe { cptr.add(60 * 64 + 60).read_volatile() };
+                SLOTS.comp_clip.store(px_clip as u64, Ordering::Relaxed);
+                // **(63,63) 也应为纯绿（边界）**
+                let px_edge = unsafe { cptr.add(63 * 64 + 63).read_volatile() };
+                SLOTS.comp_edge.store(px_edge as u64, Ordering::Relaxed);
                 // **(16,16) 被上层盖住 ⇒ 必须是纯红**
                 // **用原始指针读** —— `ct` 持有 `&mut` 借用，直接索引会冲。
                 let px_over = unsafe { cptr.add(16 * 64 + 16).read_volatile() };
