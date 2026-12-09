@@ -11145,13 +11145,32 @@ def check_doc_counts() -> list[str]:
         n = len(re.findall(r"pub const SYS_\w+", u.read_text(encoding="utf-8", errors="replace")))
         checks.append((r"(\d+) \u4e2a pub const SYS_", n, "pub const SYS_* in user.rs"))
     checks.append((r"frame\.rs\uff08\*\*(\d+) \u884c", lines_of("kernel/src/display/frame.rs"), "frame.rs lines"))
-    checks.append((r"fbcon\.rs\uff08\*\*(\d+) \u884c", lines_of("kernel/src/display/fbcon.rs"), "fbcon.rs lines"))
+    checks.append((r"fbcon\.rs[^0-9]{0,12}(\d[\d ]*) \u884c", lines_of("kernel/src/display/fbcon.rs"), "fbcon.rs lines"))
+    def count_tests(rel: str) -> int:
+        f = ROOT / rel
+        if not f.is_file():
+            return -1
+        return f.read_text(encoding="utf-8", errors="replace").count("#[test]")
+    checks.append((r"(\d+) \u4e2a\u5bbf\u4e3b\u6d4b\u8bd5.*?`crates/aui-compositor`", count_tests("crates/aui-compositor/src/lib.rs"), "aui-compositor #[test]"))
+    checks.append((r"ADR-467\uff0c(\d+) \u4e2a\u6d4b\u8bd5", count_tests("crates/aui-app/src/lib.rs"), "aui-app #[test]"))
+    w = ROOT / "crates" / "aui-widgets" / "src" / "lib.rs"
+    if w.is_file():
+        wt = w.read_text(encoding="utf-8", errors="replace")
+        i = wt.find("pub const ALL_WIDGETS")
+        if i >= 0:
+            j = wt.find("];", i)
+            nw = len(re.findall(r"\"[^\"]+\"", wt[i:j]))
+            checks.append((r"\*\*(\d+) \u4e2a\u63a7\u4ef6\*\*", nw, "ALL_WIDGETS len"))
 
     for pat, want, label in checks:
         if want < 0:
             continue
-        for m in re.finditer(pat, dsrc):
-            got = int(m.group(1))
+        hits = list(re.finditer(pat, dsrc))
+        if not hits:
+            bad.append("no match for " + label)
+            continue
+        for m in hits:
+            got = int(m.group(1).replace(" ", ""))
             if got != want:
                 bad.append(f"doc says {label}={got} but source has {want}")
     return bad
