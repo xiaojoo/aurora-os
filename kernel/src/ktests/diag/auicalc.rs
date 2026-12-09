@@ -261,7 +261,11 @@ fn t_auicalc_executes() -> bool {
     // 两者不等 ⇒ 根因是「两边算的不是同一个地址」。
     // **槽位编号必须数对**：`slots_addr` 是第 20 个字段，而槽 0 是 `magic`
     // ⇒ **槽 19**。第一版写了 20，读到的是越界的 0。
-    let prog_slots_addr = rd(19);
+    // **ADR-660：新增两个合成器槽 ⇒ `slots_addr` 从槽 19 挪到槽 21。**
+    let prog_slots_addr = rd(21);
+    // **ADR-660：合成器的两个读数。**
+    let comp_px = rd(19) as u32;
+    let comp_wins = rd(20);
     crate::log_info!(
         "auicalc: 地址对账 prog=&SLOTS={:#x} kernel=data_va={:#x} diff={}",
         prog_slots_addr,
@@ -275,6 +279,21 @@ fn t_auicalc_executes() -> bool {
     );
     // **ADR-628：`acquire` 槽被当作 `prog` 标记用。**
     crate::log_info!("auicalc: prog={} (循环后=40 RELEASE前=43 DESTROY前=45 done前=47)", acquire);
+    // **ADR-660：合成器的读数 —— 它之前一条判据都没有。**
+    //
+    // 背景色是 `Compositor::new(0xFF20_2020)`，所以合成出来的第 0 个像素
+    // **必须等于 0xFF20_2020** —— 那是一个可独立算出的正确值。
+    crate::log_info!(
+        "auicalc: 合成第0像素={:#x}（期望 0xff202020）合成窗口数={}",
+        comp_px, comp_wins
+    );
+    let w8 = comp_px == 0xFF20_2020;
+    if !w8 {
+        crate::log_fatal!(
+            "auicalc: 合成第0像素={:#x} 应为 0xff202020 —— 合成器没真写",
+            comp_px
+        );
+    }
     crate::log_info!("auicalc: handled={} clicks={}", handled, clicks
     );
 
@@ -411,8 +430,8 @@ fn t_auicalc_executes() -> bool {
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w6 && w7
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w6 && w7
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**

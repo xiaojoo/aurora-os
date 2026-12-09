@@ -104,6 +104,12 @@ struct Slots {
     /// 用途：与内核算出的 `loaded.data_va` 对账。
     /// 这是四个假设被否定后剩下的唯一直接实验。
     /// **放在末尾** —— 不改既有字段的偏移。
+    /// **ADR-660：合成器真写了多少个像素。**
+    ///
+    /// 实测（ADR-654）：合成器已接、已跑完，但**没有任何 W 判据验它**。
+    comp_px: AtomicU64,
+    /// **ADR-660：合成窗口数。**
+    comp_wins: AtomicU64,
     slots_addr: AtomicU64,
 }
 
@@ -158,6 +164,15 @@ struct CompBuf(core::cell::UnsafeCell<aui_compositor::Compositor>);
 unsafe impl Sync for CompBuf {}
 
 static COMP: CompBuf = CompBuf(core::cell::UnsafeCell::new(aui_compositor::Compositor::new(0xFF20_2020)));
+
+/// **ADR-660：合成用的像素缓冲 —— 必须放静态量。**
+///
+/// 实测（ADR-655）：`[0u32; 64*64]` 是 16 KiB —— 刚好等于整个用户栈。
+/// 放栈上就把程序撞穿（`served` 从 2014 掉到 3）。**
+struct CompBufPx(core::cell::UnsafeCell<[u32; 64 * 64]>);
+// SAFETY: 单线程。
+unsafe impl Sync for CompBufPx {}
+static COMP_PX: CompBufPx = CompBufPx(core::cell::UnsafeCell::new([0u32; 64 * 64]));
 struct ThreeTreeBufs(core::cell::UnsafeCell<ThreeTreeBufsInner>);
 struct ThreeTreeBufsInner {
     widgets: [aui_core::WidgetNode; 32],
@@ -212,6 +227,8 @@ static SLOTS: Slots = Slots {
     ime_sel: AtomicU64::new(0),
     ime_glyphs: AtomicU64::new(0),
     ime_ink: AtomicU64::new(0),
+    comp_px: AtomicU64::new(0),
+    comp_wins: AtomicU64::new(0),
     slots_addr: AtomicU64::new(0),
 };
 
@@ -378,6 +395,29 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             }
         }
         let _ = composed;
+        // **ADR-660：让合成器真合成一次，并把读数存进两个新槽。**
+        //
+        // **为什么合成到独立缓冲**：直接合成到屏幕会把刚画好的计算器
+        // 覆盖掉（背景色先填一遍）。独立缓冲才能对账。
+        //
+        // **背景色是 `Compositor::new(0xFF20_2020)`，所以合成出来的第 0 个像素
+        // 必须等于 0xFF20_2020 —— 那是一个可独立算出的正确值。**
+        let comp = unsafe { &mut *COMP.0.get() };
+        if let Some(win) = comp.add_window(area) {
+            let surf = aui_compositor::Surface {
+                pixels: unsafe { core::slice::from_raw_parts(base, 240 * 320) },
+                stride: 240,
+                opaque: true,
+            };
+            if comp.commit(win, surf) {
+                // SAFETY: 单线程，且只跑一次。
+                let cbuf = unsafe { &mut *COMP_PX.0.get() };
+                let mut ct = aui_render::MemoryTarget::new(cbuf, 64, 64, 64);
+                let cs = comp.composite(&mut ct);
+                SLOTS.comp_px.store(cbuf[0] as u64, Ordering::Relaxed);
+                SLOTS.comp_wins.store(cs.windows as u64, Ordering::Relaxed);
+            }
+        }
         // **ADR-518：在计算器界面上叠一个拼音候选框。**
         //
         // 为什么叠在这里而不是另开一个应用：
