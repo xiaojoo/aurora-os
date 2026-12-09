@@ -11120,6 +11120,42 @@ def check_host_ui_inventory() -> list[str]:
     return bad
 
 
+def check_doc_counts() -> list[str]:
+    """ADR-694: doc line/const counts must equal their machine source.
+
+    ADR-693 found four stale counts (85 vs 95 SYS_*, 356 vs 577 frame.rs lines,
+    5086 vs 11186 fbcon.rs lines, and a font path that no longer exists). All
+    three numeric ones are one wc/grep away from truth.
+    """
+    bad: list[str] = []
+    d = ROOT / "docs" / "design" / "AUI方案-图形栈与界面框架详细文档-整理稿.md"
+    if not d.is_file():
+        return []
+    dsrc = d.read_text(encoding="utf-8", errors="replace")
+
+    def lines_of(rel: str) -> int:
+        f = ROOT / rel
+        if not f.is_file():
+            return -1
+        return len(f.read_text(encoding="utf-8", errors="replace").splitlines())
+
+    checks = []
+    u = ROOT / "kernel" / "src" / "sched" / "user.rs"
+    if u.is_file():
+        n = len(re.findall(r"pub const SYS_\w+", u.read_text(encoding="utf-8", errors="replace")))
+        checks.append((r"(\d+) \u4e2a pub const SYS_", n, "pub const SYS_* in user.rs"))
+    checks.append((r"frame\.rs\uff08\*\*(\d+) \u884c", lines_of("kernel/src/display/frame.rs"), "frame.rs lines"))
+    checks.append((r"fbcon\.rs\uff08\*\*(\d+) \u884c", lines_of("kernel/src/display/fbcon.rs"), "fbcon.rs lines"))
+
+    for pat, want, label in checks:
+        if want < 0:
+            continue
+        for m in re.finditer(pat, dsrc):
+            got = int(m.group(1))
+            if got != want:
+                bad.append(f"doc says {label}={got} but source has {want}")
+    return bad
+
 def check_doc_w_rows() -> list[str]:
     """ADR-691: the target doc W-table must list exactly the W judgements that exist.
 
@@ -11252,6 +11288,8 @@ def do_check(elf: Path | None) -> int:
         "check-lints-wired": lambda: check_lints_wired(),
         # **ADR-670**: fixture must match the build product.
         # **ADR-691**: doc W-table must match the kernel W judgements.
+        # **ADR-694**: doc line/const counts must match their machine source.
+        "check-doc-counts": lambda: check_doc_counts(),
         "check-doc-w-rows": lambda: check_doc_w_rows(),
         "check-assembly-fresh": lambda: check_assembly_fresh(),
         "check-unsafe": lambda: check_unsafe_registry(),

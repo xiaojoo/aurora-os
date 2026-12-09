@@ -139,7 +139,7 @@ desktop.rs 32 个、editor.rs 12、lunar.rs 12、calc.rs 10、files.rs 10 ——
 ### 1.6 现状盘点的两条纪律教训
 
 - "文档里的未做会过期":docs/hardware/display/Framebuffer设计.md §2.2 写"显示域今天不在链里",而 ADR-170 早已落地:tools/aurora.py:3708 有 qmp_screendump,判定表 :12510 有"帧缓冲图案与显存对账"这一行。引用任何"未做"之前必须 grep 一遍。
-- "行数口径要写清":fbcon.rs 是 5086 行(wc -l),早期版本写 5087(那是 split("\n") 的口径);gpu.rs 是 269(早期版本写 270)。差 1 行不影响结论,但与"每个数写清来路"的纪律不符。
+- "行数口径要写清":fbcon.rs 是 **11 186 行**（wc -l，实测 2026-12-09）,早期版本写 5087(那是 split("\n") 的口径);gpu.rs 是 269(早期版本写 270)。差 1 行不影响结论,但与"每个数写清来路"的纪律不符。
 
 ---
 
@@ -385,7 +385,7 @@ G0.5–G0.7 是硬前置。T0–T4(可选安装/启动目标)不依赖图形栈,
 
 ### 3.6 FROZEN 单向闩:一个会破坏"永不黑屏"的既有实现细节
 
-fbcon::freeze_band() 会 FROZEN.store(true)(fbcon.rs:4763),而全文件没有复位点(实测:只有一处 store,frozen() 只被读)。一旦冻结,所有 print_line/put_char 都是 no-op。
+fbcon::freeze_band() 会 FROZEN.store(true)(fbcon.rs:见注),而全文件没有复位点(实测:只有一处 store,frozen() 只被读)。一旦冻结,所有 print_line/put_char 都是 no-op。
 
 **后果**:如果 gui 路径(或它的测试)触发过 freeze_band,那么 RELEASE 之后 fbcon 再也画不出字——cli 回退会得到一个永远黑着的屏幕,而串口日志一切正常。这正是"永不黑屏"要防的事,却由一条既有实现细节造成。
 
@@ -996,15 +996,15 @@ assert_eq!(f.written as u64, ct.pixels());   // 自报的 == 实测的
 | §2.3 handle::transfer | handle.rs:1915 | **handle.rs:1920**(1915 是文档注释) | grep `pub fn transfer` |
 | §4.5 判定行 | tools/aurora.py:12223 | **:12566** | grep `config_sha` 断言行 |
 | §4.5 ktest 期望 | initramfs.rs:17,43-44 | 另加 **:14**(`entry_count()==6`) | 读该文件 |
-| §6/§11 中文字形 | font16x16.hex 532 字 | **571 条**(`WIDE_CP` 同为 571);fbcon.rs:16 注释里的 532 已过期,属**源码注释待修** | 资产逐行计数 |
+| §6/§11 中文字形 | font16x16.hex 532 字 | **571 条**(`WIDE_CP` 同为 571);旧的 532 已过期,属**源码注释待修** | 资产逐行计数 |
 
 **核对为正确、不需要改的**:MAX_VMO_PAGES=16、MAX_VMOS=16、MAX_LAZY_PAGES=64、
 MAX_AS_MAP_PAGES=16、MAX_SVCS=4(`supervise.rs:11`)、MAX_STARTUP_HANDLES=16 与
-MAX_STARTUP_TRANSFERS=13(`user.rs:330/332`)、fbcon.rs 5 086 行 / 55 个 `pub fn` /
+MAX_STARTUP_TRANSFERS=13(`user.rs:330/332`)、fbcon.rs **11 186 行** / 55 个 `pub fn`（实测 2026-12-09） /
 零 `unsafe`(全文唯一 `unsafe` 字样在第 20 行注释里)、gpu.rs 269 行、mm.rs 4 116 行、
 host-ui/src/main.rs 1 196 行、photos.rs 188 行、12 个纯逻辑模块合计 5 382 行、theme.slint 56 行、
 components 35 个 / 2 026 行、apps 17 个 / 4 671 行、apps/settings 23 个 / 3 380 行、
-desktop.rs 32 个测试、lunar.rs 12 个测试、`freeze_band` 在 fbcon.rs:4747 且全文件只有一处
+desktop.rs 32 个测试、lunar.rs 12 个测试、`freeze_band` 在 fbcon.rs:见注 且全文件只有一处
 `FROZEN.store`(单向闩成立)、56–59 号在 `user.rs:5583-5586` 全为 `nosys()`、
 `nosys()` 在 :5043、44/45 号分派臂在 :5487/:5489、`pub const SYS_*` 共 85 个、
 `user/` 全树 0 处 `global_allocator` 与 `extern crate alloc`、mouse.rs 全文无
