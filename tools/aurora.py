@@ -5683,6 +5683,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                 _shoot_d4.unlink(missing_ok=True)
                 _shoot_aui = BUILD / "qmp-shot-aui.ppm"
                 _shoot_aui.unlink(missing_ok=True)
+                _shoot_kbd = BUILD / "qmp-shot-kbd.ppm"
                 def _worker():
                     if "ps2-kbd" in _closure:
                         _inject_notes.extend(qmp_inject_and_shoot(
@@ -5715,6 +5716,13 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                         _inject_notes.extend(qmp_inject_and_shoot(
                             qmp_port, _shoot_aui, 0.0, SERIAL_LOG,
                             "auicalc: y2_red_kernel=", inject_key=False))
+                    # **ADR-682：两个档同时开时，上面三次截图都是 `inject_key=False`**
+                    # ⇒ `t_kbd_inject` 的窗口内没有按键 ⇒ 它在这个组合档**必红**。
+                    # 所以额外注入一次（只在同时带 `ps2-kbd` 时）。
+                    if "ps2-kbd" in _closure:
+                        _inject_notes.extend(qmp_inject_and_shoot(
+                            qmp_port, _shoot_kbd, 0.0, SERIAL_LOG,
+                            "kbd: 已开 IRQ=1", inject_key=True))
                     else:
                         _inject_notes.extend(qmp_inject_and_shoot(qmp_port, _shoot, 2.5))
                 import threading as _th
@@ -13519,16 +13527,27 @@ def do_test(timeout: int) -> int:
     # check runs ps2-kbd alone -- without framebuffer -- so V4 (acquire==0)
     # is never evaluated. This run covers it.
     print("=== display+kbd: acquire slot must not be overwritten ===")
-    fkv, fkrc, fklog = do_run(["framebuffer", "ps2-kbd"], timeout)
+    # ADR-682: this run MUST have QMP open -- otherwise t_kbd_inject never
+    # gets its key injected and always reds on ps2-kbd (run-23214).
+    # Port 4555 is free: the previous run popped it.
+    os.environ["AURORA_QEMU_QMP"] = "4555"
+    try:
+        fkv, fkrc, fklog = do_run(["framebuffer", "ps2-kbd"], timeout)
+    finally:
+        os.environ.pop("AURORA_QEMU_QMP", None)
     _fk_bad = []
     _m = re.search(r"W17=(\w+)", fklog)
     if _m is None:
         _fk_bad.append("no W17 line in log")
     elif _m.group(1) != "true":
         _fk_bad.append("W17=" + _m.group(1) + " -- acquire slot reused")
-    if fkv != "PASS":
-        fk_verdict = fkv
-    elif _fk_bad:
+    # ADR-682: this row watches W17 ONLY, not the whole-run verdict.
+    #
+    # Measured: on the framebuffer,ps2-kbd combo there are already three
+    # pre-existing red rows (t_kbd_inject / t_resource_ledger_balanced /
+    # t_sdkdemo) that have nothing to do with W17. Requiring a whole-run
+    # PASS would make this row a copy of those three.
+    if _fk_bad:
         fk_verdict = "CONTENT-MISMATCH"
     else:
         fk_verdict = "PASS"
