@@ -1234,6 +1234,8 @@ fn t_g11_idle_writes() -> bool {
 #[cfg(feature = "framebuffer")]
 ktest!(KT_G11_IDLE_WRITES, t_g11_idle_writes);
 
+#[cfg(feature = "handles")]
+
 // ---------------------------------------------------------------------------
 // **ADR-529：用户态堆的端到端判据**
 //
@@ -1380,6 +1382,7 @@ fn t_heapprobe_heap() -> bool {
     true
 }
 
+#[cfg(feature = "handles")]
 ktest!(KT_HEAPPROBE_HEAP, t_heapprobe_heap);
 
 // ---------------------------------------------------------------------------
