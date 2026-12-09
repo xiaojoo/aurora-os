@@ -123,6 +123,7 @@ version = "0.0.0"
 name = "aurora-user-auicalc"
 version = "0.0.0"
 dependencies = [
+ "aui-app",
  "aui-calc",
  "aui-compositor",
  "aui-core",
