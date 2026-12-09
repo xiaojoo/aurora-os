@@ -742,6 +742,12 @@ def _do_build_rest(features: list[str]) -> Path:
     do_build_syncprobe()
     do_build_sdkdemo()
     do_build_s5()
+    # **ADR-669：`auicalc` 必须在这里重建。**
+    #
+    # 实测：`do_build_auicalc()` 定义了但**从未被任何代码调用** ——
+    # 所以 `run` 一直用仓库里那份旧 fixture（1 658 752 字节、20 个槽），
+    # 而内核要读 31 个槽 ⇒ `prog=&SLOTS=0x0`、W8–W14 全假 FAIL。
+    do_build_auicalc()
     elf = kernel_binary(features)
     print(f"内核: {elf}  ({elf.stat().st_size} 字节)")
     return elf
