@@ -1265,10 +1265,20 @@ fn t_heapprobe_heap() -> bool {
     // 而 heapprobe 程序在本机会失败（magic=0x0）⇒ 任务没跑到尾也没人收⇒
     // **每跑一次都留下一个残留任务 #2**，它占着 VA 并让后续用例报
     // 「用例收尾不变量破坏」（ADR-685/686 追的就是这个链条）。
+    // **ADR-713：两个修法合并才完整。**
+    //
+    // 实测（ADR-712）：单独加 `init_boot_task`+`start_workers` 不够 ——
+    // 那时等待循环用的是错判据 `current_id() != 0`，任务还没调度就退出了。
+    // 单独改 `state_of` 也不够 —— default 档里没有任何用户任务在它之前跑过，
+    // boot 任务与 worker 都还没起来，用户任务没人可切。
+    //
+    // 两个都加上才完整 —— 与 `t_auicalc_executes`（auicalc.rs:95-96 + :181）同一形。
+    crate::sched::init_boot_task();
+    crate::sched::start_workers();
     let hp_task = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned) {
         Ok(t) => t,
-        Err(_) => {
-            crate::log_fatal!("heapprobe: spawn_user 失败");
+        Err(e) => {
+            crate::log_fatal!("heapprobe: spawn_user 失败 {:?}", e);
             return false;
         }
     };
@@ -1295,8 +1305,16 @@ fn t_heapprobe_heap() -> bool {
     crate::arch::x86_64::apic::with_interrupts(|| {
         let t0 = crate::tsc::now();
         // 等两个中任一个：它跑完了（current_id 回 0），或超时。
-        while crate::sched::current_id() != 0
-            && crate::tsc::now().wrapping_sub(t0) < 2_000_000_000
+        // **ADR-713：等的是「这一个任务结束」，不是「全局当前任务回 0」。**
+        //
+        // 实测（ADR-712）：旧判据 `current_id() != 0` 在任务**还没被调度**时
+        // 就返回 0 ⇒ 循环立即退出 ⇒ `served` 增量恒为 0。
+        // 而 `t_auicalc_executes` 用的是 `state_of(t)`（auicalc.rs:181-184，ADR-627）——
+        // 它看的是**这一个槽**的状态，所以稳定。
+        while !matches!(
+            crate::sched::state_of(hp_task),
+            crate::sched::TaskState::Done | crate::sched::TaskState::Free
+        ) && crate::tsc::now().wrapping_sub(t0) < 2_000_000_000
         {
             crate::tsc::spin(20_000);
         }
