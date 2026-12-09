@@ -281,7 +281,7 @@ fn t_auicalc_executes() -> bool {
     // ⇒ **槽 19**。第一版写了 20，读到的是越界的 0。
     // **ADR-660：新增两个合成器槽 ⇒ `slots_addr` 从槽 19 挪到槽 21。**
     // **ADR-661：又多一个槽 ⇒ `slots_addr` 挪到槽 22。**
-    let prog_slots_addr = rd(34);
+    let prog_slots_addr = rd(35);
     let comp_blit = rd(21) as u32;
     let comp_over = rd(22) as u32;
     let comp_clip = rd(23) as u32;
@@ -295,6 +295,7 @@ fn t_auicalc_executes() -> bool {
     let loop_presented = rd(31);
     let loop_deferred = rd(32);
     let loop_fired = rd(33);
+    let tree3_stats = rd(34);
     // **ADR-660：合成器的两个读数。**
     let comp_px = rd(19) as u32;
     let comp_wins = rd(20);
@@ -385,6 +386,7 @@ fn t_auicalc_executes() -> bool {
     let has_disp_early = cfg!(feature = "framebuffer");
     let mut w15 = true;
     let mut w16 = true;
+    let w17 = acquire >= 0 && acquire < (1i64 << 32);
     if has_disp_early {
         crate::log_info!(
             "auicalc: loop tick1 inputs={} deferred={} tr1.presented={} fired*10+tr2.presented={}",
@@ -399,6 +401,24 @@ fn t_auicalc_executes() -> bool {
         } else {
             loop_inputs == 0 && loop_deferred == 0 && loop_presented == 1 && loop_fired == 10
         };
+    // **ADR-681：W17 —— `acquire` 槽不再被三棵树统计覆盖。**
+    //
+    // 实测（ADR-680）：`acquire` 槽被 ADR-630 复用成 `compared<<32 | rebuilt`，
+    // 于是 `ps2-kbd` 档的 V4（要求 `acquire==0`）必然红（实测 `acq=0x1000000002`）。
+    //
+    // 现在统计进 `tree3_stats`，**`acquire` 只能是 0 或负码**。
+    crate::log_info!(
+        "auicalc: tree3_stats={:#x} acquire={}",
+        tree3_stats, acquire
+    );
+    // **判据本身：`acquire` 必须是非负小数（不能带高 32 位）。**
+
+    if !w17 {
+        crate::log_fatal!(
+            "auicalc: acquire={} 带了高 32 位 —— 槽被复用了",
+            acquire
+        );
+    }
         w16 = if cfg!(feature = "ps2-kbd") { loop_inputs == 3 } else { loop_inputs == 0 };
         if !w15 {
             crate::log_fatal!(
@@ -592,8 +612,8 @@ fn t_auicalc_executes() -> bool {
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} W9={} W10={} W11={} W12={} W13={} W14={} W15={} W16={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w9 && w10 && w11 && w12 && w13 && w14 && w15 && w16 && w6 && w7
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} W9={} W10={} W11={} W12={} W13={} W14={} W15={} W16={} W17={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16, w17, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w9 && w10 && w11 && w12 && w13 && w14 && w15 && w16 && w17 && w6 && w7
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**

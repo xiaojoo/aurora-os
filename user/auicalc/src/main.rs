@@ -133,6 +133,11 @@ struct Slots {
     loop_presented: AtomicU64,
     loop_deferred: AtomicU64,
     loop_fired: AtomicU64,
+    /// **ADR-681：三棵树对比统计 —— 从 `acquire` 槽分出来。**
+    ///
+    /// 实测（ADR-680）：`acquire` 槽被 ADR-630 复用成这个，于是 `ps2-kbd`
+    /// 档的 `V4`（要求 `acquire==0`）必然红。**
+    tree3_stats: AtomicU64,
     slots_addr: AtomicU64,
 }
 
@@ -277,6 +282,7 @@ static SLOTS: Slots = Slots {
     loop_presented: AtomicU64::new(0),
     loop_deferred: AtomicU64::new(0),
     loop_fired: AtomicU64::new(0),
+    tree3_stats: AtomicU64::new(0),
     slots_addr: AtomicU64::new(0),
 };
 
@@ -900,7 +906,8 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             );
             if let Some(f) = f3 {
                 // 证据：对比了多少节点、重建了多少对象。
-                SLOTS.acquire.store(
+                // **ADR-681：写新槽 `tree3_stats`，不再覆盖 `acquire`。**
+                SLOTS.tree3_stats.store(
                     (f.compared as u64) << 32 | (f.objects_rebuilt as u64),
                     Ordering::Relaxed,
                 );
