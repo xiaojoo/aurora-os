@@ -6568,7 +6568,7 @@ def workspace_members() -> list[Path] | None:
     if _MEMBERS_CACHE is not None:
         return _MEMBERS_CACHE
     out = subprocess.run([str(CARGO), "metadata", "--format-version", "1", "--no-deps"],
-                         capture_output=True, text=True, env=env())
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env())
     if out.returncode != 0:
         return None
     import json
@@ -6788,7 +6788,7 @@ def check_unsafe_registry() -> list[str]:
         for ln in raw.splitlines()
         if ln.strip().startswith("[crate.")
     }
-    out = subprocess.run([str(CARGO), "metadata", "--format-version", "1", "--no-deps"], capture_output=True, text=True, env=env())
+    out = subprocess.run([str(CARGO), "metadata", "--format-version", "1", "--no-deps"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env())
     if out.returncode != 0:
         return ["cargo metadata 失败，无法确定包与源文件归属"]
     import json
@@ -8000,7 +8000,7 @@ def check_crates_listed() -> list[str]:
     if not reg.exists():
         return ["缺 docs/architecture/crates.toml"]
     listed = {ln.split("=")[1].strip().strip('"') for ln in reg.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("crate.")}
-    out = subprocess.run([str(CARGO), "metadata", "--format-version", "1", "--no-deps"], capture_output=True, text=True, env=env())
+    out = subprocess.run([str(CARGO), "metadata", "--format-version", "1", "--no-deps"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env())
     if out.returncode != 0:
         return ["cargo metadata 失败"]
     import json
