@@ -11120,6 +11120,31 @@ def check_host_ui_inventory() -> list[str]:
     return bad
 
 
+def check_doc_w_rows() -> list[str]:
+    """ADR-691: the target doc W-table must list exactly the W judgements that exist.
+
+    Why: the doc said "six judgements" for three ADRs after W14-W17 were added.
+    A hand-written count goes stale the next片 and still looks like a fact.
+    """
+    bad: list[str] = []
+    k = ROOT / "kernel" / "src" / "ktests" / "diag" / "auicalc.rs"
+    d = ROOT / "docs" / "design" / "AUI方案-图形栈与界面框架详细文档-整理稿.md"
+    if not k.is_file() or not d.is_file():
+        return []
+    ksrc = k.read_text(encoding="utf-8", errors="replace")
+    kws = {int(m) for m in re.findall(r"let (?:mut )?w(\d+)", ksrc)}
+    dsrc = d.read_text(encoding="utf-8", errors="replace")
+    drows = {int(m) for m in re.findall(r"\| \*\*W(\d+)\*\* \|", dsrc)}
+    if not kws:
+        return ["kernel auicalc.rs: no let wN found"]
+    missing = sorted(kws - drows)
+    extra = sorted(drows - kws)
+    if missing:
+        bad.append(f"doc missing W rows for: {missing}")
+    if extra:
+        bad.append(f"doc lists W rows that do not exist in kernel: {extra}")
+    return bad
+
 def check_assembly_fresh() -> list[str]:
     """ADR-670 / ADR-671: every built fixture must equal its build product.
 
@@ -11216,6 +11241,8 @@ def do_check(elf: Path | None) -> int:
     gates = {
         "check-lints-wired": lambda: check_lints_wired(),
         # **ADR-670**: fixture must match the build product.
+        # **ADR-691**: doc W-table must match the kernel W judgements.
+        "check-doc-w-rows": lambda: check_doc_w_rows(),
         "check-assembly-fresh": lambda: check_assembly_fresh(),
         "check-unsafe": lambda: check_unsafe_registry(),
         "check-crates": lambda: check_crates_listed(),
