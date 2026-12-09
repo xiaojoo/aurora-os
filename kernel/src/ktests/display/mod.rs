@@ -1259,10 +1259,19 @@ fn t_heapprobe_heap() -> bool {
         crate::log_fatal!("heapprobe: data_va=0（.slots 段被链接器删了）");
         return false;
     }
-    if crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned).is_err() {
-        crate::log_fatal!("heapprobe: spawn_user 失败");
-        return false;
-    }
+    // **ADR-689：保存任务句柄 —— 否则无法收尾。**
+    //
+    // 实测：原来这里写 `.is_err()`，任务句柄被丢掉。
+    // 而 heapprobe 程序在本机会失败（magic=0x0）⇒ 任务没跑到尾也没人收⇒
+    // **每跑一次都留下一个残留任务 #2**，它占着 VA 并让后续用例报
+    // 「用例收尾不变量破坏」（ADR-685/686 追的就是这个链条）。
+    let hp_task = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned) {
+        Ok(t) => t,
+        Err(_) => {
+            crate::log_fatal!("heapprobe: spawn_user 失败");
+            return false;
+        }
+    };
 
     // 计时器门（与 `auicalc` 同一形）。
     let timer_was_running = crate::arch::x86_64::apic::timer_running();
@@ -1317,20 +1326,39 @@ fn t_heapprobe_heap() -> bool {
 
     if magic != 0x4845_4150 {
         crate::log_fatal!("heapprobe: 判据不成立 魔数={:#x}（期望 0x48454150）", magic);
+            let _ = crate::sched::terminate_task(hp_task);
+            crate::sched::yield_now();
+            let _ = crate::ktests::common::drain_reap();
         return false;
     }
     if done != 1 {
         crate::log_fatal!("heapprobe: 判据不成立 done={}（0xDEAD=panic）", done);
+            let _ = crate::sched::terminate_task(hp_task);
+            crate::sched::yield_now();
+            let _ = crate::ktests::common::drain_reap();
         return false;
     }
     if heap == 0 {
         crate::log_fatal!("heapprobe: 判据不成立 堆基址=0（mmap 没给到）");
+            let _ = crate::sched::terminate_task(hp_task);
+            crate::sched::yield_now();
+            let _ = crate::ktests::common::drain_reap();
         return false;
     }
     if used != 64 {
         crate::log_fatal!("heapprobe: 判据不成立 used={}（期望 64）", used);
+        let _ = crate::sched::terminate_task(hp_task);
+        crate::sched::yield_now();
+        let _ = crate::ktests::common::drain_reap();
         return false;
     }
+    // **ADR-689：收尾必须在读完所有槽之后。**
+    //
+    // 与 `t_sdkdemo` 同一条纪律（sdkdemo.rs:97 写明）：任务一被 reap，
+    // 它名下的页就还给分配器，后面那些 `rd()` 就全部 `NotMapped`。
+    let _ = crate::sched::terminate_task(hp_task);
+    crate::sched::yield_now();
+    let _ = crate::ktests::common::drain_reap();
     true
 }
 
