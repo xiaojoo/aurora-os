@@ -11143,6 +11143,16 @@ def check_doc_w_rows() -> list[str]:
         bad.append(f"doc missing W rows for: {missing}")
     if extra:
         bad.append(f"doc lists W rows that do not exist in kernel: {extra}")
+    # **ADR-692：「N 条判据」那个文字也必须对得上。**
+    #
+    # 实测：ADR-690 修完行之后，第 325 行仍写着「六条判据全绿」 —— 而实际是 17 条。
+    # 行对不对得上与数字对不对得上是两件事。
+    n_kw = len(kws)
+    for m in re.finditer(r"\*\*(\d+)\*\*条判据", dsrc):
+        if int(m.group(1)) != n_kw:
+            bad.append(
+                f"doc says {m.group(1)} judgements but kernel has {n_kw}"
+            )
     return bad
 
 def check_assembly_fresh() -> list[str]:
