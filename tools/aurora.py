@@ -11257,6 +11257,16 @@ def check_doc_w_rows() -> list[str]:
     # 实测：ADR-690 修完行之后，第 325 行仍写着「六条判据全绿」 —— 而实际是 17 条。
     # 行对不对得上与数字对不对得上是两件事。
     n_kw = len(kws)
+    # **ADR-706：对照表里也有同一个数字 —— 它已经错了两次。**
+    s = ROOT / "docs" / "design" / "AUI文档逐节完成度对照表.md"
+    if s.is_file():
+        ssrc = re.sub(r"~~.*?~~", "", s.read_text(encoding="utf-8", errors="replace"))
+        for m in re.finditer(r"\*\*(\d+)\*\*条判据", ssrc):
+            if int(m.group(1)) != n_kw:
+                bad.append(f"对照表说 {m.group(1)} 条判据，而内核有 {n_kw}")
+        for m in re.finditer(r"(W\d+)–(W\d+) (一|二|三|四|五|六|七|八|九|十|百)+(一|二|三|四|五|六|七|八|九|十|百)*条", ssrc):
+            if m.group(2) != "W" + str(n_kw):
+                bad.append(f"对照表写 {m.group(1)}–{m.group(2)} 而内核有 W1–W{n_kw}")
     for m in re.finditer(r"\*\*(\d+)\*\*条判据", dsrc):
         if int(m.group(1)) != n_kw:
             bad.append(
