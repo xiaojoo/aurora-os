@@ -122,6 +122,8 @@ struct Slots {
     comp_old: AtomicU64,
     /// **ADR-664：移动后新位置 (28,28) 的像素。**
     comp_new: AtomicU64,
+    /// **ADR-665：关闭窗口后 (60,60) 的像素。**
+    comp_closed: AtomicU64,
     slots_addr: AtomicU64,
 }
 
@@ -259,6 +261,7 @@ static SLOTS: Slots = Slots {
     comp_edge: AtomicU64::new(0),
     comp_old: AtomicU64::new(0),
     comp_new: AtomicU64::new(0),
+    comp_closed: AtomicU64::new(0),
     slots_addr: AtomicU64::new(0),
 };
 
@@ -481,6 +484,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 // 它覆盖 (60,60)..(92,92)，而目标只有 64×64 ⇒ 裁掉右下角。
                 //
                 // **它不应 panic**，且 (60,60) 应被写为纯绿、(63,63) 也应被写。
+                let mut grn_id: usize = usize::MAX;
                 let green = unsafe { &mut *COMP_GRN.0.get() };
                 for i in 0..(32 * 32) { green[i] = 0xFF00_FF00; }
                 let corner = aui_core::Rect {
@@ -489,6 +493,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                     h: aui_core::Px(32),
                 };
                 if let Some(w3) = comp.add_window(corner) {
+                    grn_id = w3;
                     let surf3 = aui_compositor::Surface {
                         pixels: unsafe { core::slice::from_raw_parts(green.as_ptr(), 32 * 32) },
                         stride: 32,
@@ -530,6 +535,18 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 let px_new = unsafe { cptr.add(28 * 64 + 28).read_volatile() };
                 SLOTS.comp_old.store(px_old as u64, Ordering::Relaxed);
                 SLOTS.comp_new.store(px_new as u64, Ordering::Relaxed);
+                // **ADR-665：W13 —— 关闭窗口后那块还回下层。**
+                //
+                // `close_window` 把 `surface=None`、`visible=false`，并 `add_damage(rect)`。
+                // 若不重绘 ⇒ 关了的窗口还在屏上（比残影更坏）。
+                //
+                // **关掉绿窗口 w3**（它在 (60,60)），那块应还回按键格色
+                // 0xFF40_4040 —— 因为 (60,60) 落在第一个按键格 (8,56)..(72,120) 内。
+                if grn_id != usize::MAX && comp.close_window(grn_id) {
+                    let _ = comp.composite(&mut ct);
+                }
+                let px_closed = unsafe { cptr.add(60 * 64 + 60).read_volatile() };
+                SLOTS.comp_closed.store(px_closed as u64, Ordering::Relaxed);
             }
         }
         // **ADR-518：在计算器界面上叠一个拼音候选框。**
