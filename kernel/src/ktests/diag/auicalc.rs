@@ -195,20 +195,13 @@ fn t_auicalc_executes() -> bool {
     let _ = t;
 
     // ---- 读七个槽
-    // **ADR-673：读之前先打一次任务状态。**
+    // **ADR-674：用不打日志的分类计数器代替 `log_info!`。**
     //
-    // 实测（ADR-672）：W1–W14 有 1/6 的失败率，失败时**所有槽**
-    // 读成 0（包括 `prog=&SLOTS`），而 `served`/`done` 两跑完全相同。
-    //
-    // **那只能是「读那页读不到」**。而两个候选：
-    //   ① 读时任务已 `Free`（reap 抢先，页已回收）
-    //   ② 读时任务是 `Done`（页还在，但页表/CR3 问题）
-    //
-    // **一行状态就能分开它们。**
-    crate::log_info!(
-        "auicalc: 读前 state={:?} slots_va={:#x}",
-        crate::sched::state_of(t), loaded.data_va
-    );
+    // ADR-673 实测：加上 `log_info!` 后 16/16 全绿 —— **观察者效应**。
+    // 而计数器不改时序，仍能分开两个假设：
+    //   ① 增量为 0 ⇒ `read_at` **成功了**，但读到 0（内存内容问题）
+    //   ② 增量非 0 ⇒ **页表问题**（被拒了）
+    let rej0 = crate::sched::user::read_at_refused_by_kind();
     let rd = |i: u64| -> u64 { crate::user::read_at(loaded.data_va + i * 8).unwrap_or(0) };
     let info_ret = rd(1);
     let screen_w = rd(2);
@@ -219,9 +212,16 @@ fn t_auicalc_executes() -> bool {
     let present = rd(7) as i64;
     let done = rd(12);
     let mapped_va = rd(9) as i64;
+    // **读完之后对比计数器增量**
+    let rej1 = crate::sched::user::read_at_refused_by_kind();
+    let rej_nm = rej1.1 - rej0.1;   // NotMapped
+    let rej_ns = rej1.2 - rej0.2;   // NotSharedWithUser
+    let rej_nu = rej1.0 - rej0.0;   // NotUserRange
+    let rd_total = rej_nm + rej_ns + rej_nu;
+    let rd_ok = rd_total == 0;
     crate::log_info!(
-        "auicalc: 读后 state={:?} info_ret={}",
-        crate::sched::state_of(t), info_ret
+        "auicalc: 探针 拒绝为零={} NotMapped+={} NotShared+={} NotUser+={}",
+        rd_ok, rej_nm, rej_ns, rej_nu
     );
     // **ADR-490：从内核侧读用户 VA 的 y=2 整行**，并**逐个 x 打印**。
     //
