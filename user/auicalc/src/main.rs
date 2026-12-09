@@ -112,6 +112,8 @@ struct Slots {
     comp_wins: AtomicU64,
     /// **ADR-661：合成缓冲在 (40,88) 的像素 —— 验窗口内容被 blit。**
     comp_blit: AtomicU64,
+    /// **ADR-662：重叠区 (16,16) 的像素 —— 验上层盖下层。**
+    comp_over: AtomicU64,
     slots_addr: AtomicU64,
 }
 
@@ -175,6 +177,12 @@ struct CompBufPx(core::cell::UnsafeCell<[u32; 64 * 64]>);
 // SAFETY: 单线程。
 unsafe impl Sync for CompBufPx {}
 static COMP_PX: CompBufPx = CompBufPx(core::cell::UnsafeCell::new([0u32; 64 * 64]));
+
+/// **ADR-662：上层窗口的纯红表面（32×32）。**
+struct CompBufRed(core::cell::UnsafeCell<[u32; 32 * 32]>);
+// SAFETY: 单线程。
+unsafe impl Sync for CompBufRed {}
+static COMP_RED: CompBufRed = CompBufRed(core::cell::UnsafeCell::new([0u32; 32 * 32]));
 struct ThreeTreeBufs(core::cell::UnsafeCell<ThreeTreeBufsInner>);
 struct ThreeTreeBufsInner {
     widgets: [aui_core::WidgetNode; 32],
@@ -232,6 +240,7 @@ static SLOTS: Slots = Slots {
     comp_px: AtomicU64::new(0),
     comp_wins: AtomicU64::new(0),
     comp_blit: AtomicU64::new(0),
+    comp_over: AtomicU64::new(0),
     slots_addr: AtomicU64::new(0),
 };
 
@@ -415,12 +424,43 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             if comp.commit(win, surf) {
                 // SAFETY: 单线程，且只跑一次。
                 let cbuf = unsafe { &mut *COMP_PX.0.get() };
+                let cptr: *mut u32 = cbuf.as_mut_ptr();
                 let mut ct = aui_render::MemoryTarget::new(cbuf, 64, 64, 64);
                 let cs = comp.composite(&mut ct);
-                SLOTS.comp_px.store(cbuf[0] as u64, Ordering::Relaxed);
+                let px0 = unsafe { cptr.read_volatile() };
+                SLOTS.comp_px.store(px0 as u64, Ordering::Relaxed);
                 SLOTS.comp_wins.store(cs.windows as u64, Ordering::Relaxed);
                 // **ADR-661：窗口内容真的被 blit 上去了吗。**
-                SLOTS.comp_blit.store(cbuf[40 * 64 + 40] as u64, Ordering::Relaxed);
+                // **ADR-662：两窗口重叠 —— 合成器的核心语义。**
+                //
+                // 自下而上贴（id 小的在下），所以**上层的像素必须盖住下层**。
+                // 上一片只验了单窗口（W9），没验重叠。
+                //
+                // **第二个窗口用纯红**（它自己的表面，不是计算器）。
+                // 它盖在 (0,0) → (32,32)，所以 (16,16) 必须是纯红。
+                let red = unsafe { &mut *COMP_RED.0.get() };
+                for i in 0..(32 * 32) { red[i] = 0xFFFF_0000; }
+                let over = aui_core::Rect {
+                    origin: aui_core::Point { x: aui_core::Px(0), y: aui_core::Px(0) },
+                    w: aui_core::Px(32),
+                    h: aui_core::Px(32),
+                };
+                if let Some(w2) = comp.add_window(over) {
+                    let surf2 = aui_compositor::Surface {
+                        pixels: unsafe { core::slice::from_raw_parts(red.as_ptr(), 32 * 32) },
+                        stride: 32,
+                        opaque: true,
+                    };
+                    if comp.commit(w2, surf2) {
+                        let _ = comp.composite(&mut ct);
+                    }
+                }
+                // **(16,16) 被上层盖住 ⇒ 必须是纯红**
+                // **用原始指针读** —— `ct` 持有 `&mut` 借用，直接索引会冲。
+                let px_over = unsafe { cptr.add(16 * 64 + 16).read_volatile() };
+                SLOTS.comp_over.store(px_over as u64, Ordering::Relaxed);
+                let px_blit = unsafe { cptr.add(40 * 64 + 40).read_volatile() };
+                SLOTS.comp_blit.store(px_blit as u64, Ordering::Relaxed);
             }
         }
         // **ADR-518：在计算器界面上叠一个拼音候选框。**
