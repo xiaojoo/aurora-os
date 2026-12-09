@@ -342,6 +342,35 @@ struct DirtyRect {
 // --------------------------------------------------------------------------- 入口
 
 /// 入口。`_arg` 是内核传进来的参数（本片不用）。
+// **ADR-677：一个「一次性」输入源 —— 让 W15 验「有输入 ⇒ 推迟合成」。**
+//
+// ADR-676 用 `NoInput` 只能验「无输入 ⇒ 合成一次」。而那只是循环的一半。
+// **另一半是「有输入时先不合成」—— 那正是 §3.2 硬约束②的理由。**
+/// 第一次 `poll` 返回 1 个按键事件，之后永远返回 0。
+pub struct OneShotInput {
+    /// 是否还没发过那个事件。
+    pending: bool,
+}
+
+impl OneShotInput {
+    /// 新输入源（挂一个事件）。
+    pub const fn new() -> Self {
+        Self { pending: true }
+    }
+}
+
+impl aui_app::InputSource for OneShotInput {
+    fn poll(&mut self, out: &mut [aui_app::InputEvent]) -> usize {
+        if !self.pending || out.is_empty() {
+            return 0;
+        }
+        // 一次按键：编号 1 = 计算器第一个按键格。
+        out[0] = aui_app::InputEvent::Button { code: 1, pressed: true };
+        self.pending = false;
+        1
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start(_arg: u64) -> ! {
     // **ADR-626：第一件事就把 `&SLOTS` 存下来。**
@@ -592,18 +621,25 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 //
                 // 本档没有 `ps2-kbd`/`ps2-mouse` 事件源 ⇒ 用 `NoInput`。
                 // 而 `dirty=true`（初始）⇒ **本 tick 应该真的合成一次**。
+                // **ADR-677：两次 tick —— 验循环的**两半**。**
+                //
+                // 第一次：有 1 个输入 ⇒ **推迟合成**（`deferred=1, presented=0`）
+                // 第二次：无输入 且仍脏 ⇒ **合成一次**（`presented=1, fired=1`）
+                //
+                // **而两次都不应报错 —— 这就是 §3.2 硬约束②的完整形状。**
                 let mut lp = aui_app::Loop::new();
-                let mut ni = aui_app::NoInput;
-                // `InputEvent` 没有 `Default` ⇒ 用一个具体变体填初值。
+                let mut src = OneShotInput::new();
                 let mut evbuf = [aui_app::InputEvent::Button { code: 0, pressed: false }; 4];
                 let mut fired = 0u32;
-                let tr = lp.tick(&mut ni, &mut evbuf, || { fired += 1; });
-                // **三个读数**：输入数、是否合成、是否推迟
-                SLOTS.loop_inputs.store(tr.inputs as u64, Ordering::Relaxed);
-                SLOTS.loop_presented.store(tr.presented as u64, Ordering::Relaxed);
-                SLOTS.loop_deferred.store(tr.deferred as u64, Ordering::Relaxed);
-                SLOTS.loop_fired.store(fired as u64, Ordering::Relaxed);
-            }
+                // 第一次：有输入
+                let tr1 = lp.tick(&mut src, &mut evbuf, || { fired += 1; });
+                // 第二次：无输入（事件已被取走）
+                let tr2 = lp.tick(&mut src, &mut evbuf, || { fired += 1; });
+                SLOTS.loop_inputs.store(tr1.inputs as u64, Ordering::Relaxed);
+                SLOTS.loop_deferred.store(tr1.deferred as u64, Ordering::Relaxed);
+                SLOTS.loop_presented.store(tr2.presented as u64, Ordering::Relaxed);
+                // **第一次不得合成** —— 存临时值到可见的槽
+                SLOTS.loop_fired.store((fired as u64) * 10 + tr1.presented as u64, Ordering::Relaxed);            }
         }
         // **ADR-518：在计算器界面上叠一个拼音候选框。**
         //

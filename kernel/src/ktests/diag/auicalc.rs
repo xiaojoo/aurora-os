@@ -381,13 +381,14 @@ fn t_auicalc_executes() -> bool {
     // 本片把它接进 `auicalc`：无事件源（`NoInput`）+ 初始 `dirty=true`
     // ⇒ **应该合成一次**（`presented=1`、`fired=1`）且**不应推迟**（`deferred=0`）。
     crate::log_info!(
-        "auicalc: loop tick inputs={} presented={} deferred={} fired={}",
-        loop_inputs, loop_presented, loop_deferred, loop_fired
+        "auicalc: loop tick1 inputs={} deferred={} tick2 presented={} fired*10+tr1.presented={}",
+        loop_inputs, loop_deferred, loop_presented, loop_fired
     );
-    let w15 = loop_inputs == 0 && loop_presented == 1 && loop_deferred == 0 && loop_fired == 1;
+    // **ADR-677：现在是两次 tick —— 验循环的**两半**。**
+    let w15 = loop_inputs == 1 && loop_deferred == 1 && loop_presented == 1 && loop_fired == 10;
     if !w15 {
         crate::log_fatal!(
-            "auicalc: loop tick 形状不对 inputs={} presented={} deferred={} fired={} —— 应为 0/1/0/1",
+            "auicalc: loop tick 形状不对 inputs={} deferred={} presented={} fired={} —— 应为 1/1/1/10",
             loop_inputs, loop_presented, loop_deferred, loop_fired
         );
     }
