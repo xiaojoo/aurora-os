@@ -741,6 +741,8 @@ def _do_build_rest(features: list[str]) -> Path:
     do_build_echoargs()
     do_build_syncprobe()
     do_build_sdkdemo()
+    # **ADR-671：`heapprobe` 也从未被调用。**
+    do_build_heapprobe()
     do_build_s5()
     # **ADR-669：`auicalc` 必须在这里重建。**
     #
@@ -11105,28 +11107,50 @@ def check_host_ui_inventory() -> list[str]:
 
 
 def check_assembly_fresh() -> list[str]:
-    """ADR-670: fixture must match build product byte for byte."""
-    """
-    ADR-669: do_build_auicalc() was defined but never called, so run used
-    the stale fixture (1 658 752 vs 1 767 568 bytes). The failure shape is
-    not a crash: the kernel cannot read the slots, so every W gate falsely FAILs.
-    
-    That is indistinguishable from a flake at first glance -- one whole ADR
-    misjudged it as flake. This gate makes that misjudgement impossible.
+    """ADR-670 / ADR-671: every built fixture must equal its build product.
+
+    ADR-669: do_build_auicalc() was defined but never called, so run used the
+    stale fixture (1 658 752 vs 1 767 568 bytes). The failure shape is not a
+    crash -- the kernel cannot read the slots, so every W gate falsely FAILs.
+    That is indistinguishable from a flake; one whole ADR misjudged it.
+
+    This gate covers every (ELF, FIXTURE) pair the build declares, so the same
+    silent drift cannot happen to any of them.
     """
     bad: list[str] = []
-    fx = ROOT / "kernel" / "fixtures" / "auicalc.elf"
-    tg = ROOT / "target" / TARGET / "debug" / "auicalc"
-    if not fx.is_file():
-        return ["auicalc.elf fixture missing"]
-    if not tg.is_file():
-        return []  # not built yet -- not an error
-    if fx.read_bytes() != tg.read_bytes():
-        a = fx.stat().st_size
-        b = tg.stat().st_size
-        bad.append(
-            f"auicalc.elf: fixture {a} bytes, build product {b} bytes -- stale fixture; run `python tools/aurora.py build`"
-        )
+    pairs = [
+        ("probe.elf", PROBE_ELF, PROBE_FIXTURE),
+        # **ADR-671**: A/B 双产物 —— `_ELF` 路径最终是 B 版，要对 `_FIXTURE_B`**
+        ("sseprobeb.elf", SSEPROBE_ELF, SSEPROBE_FIXTURE_B),
+        ("auicalc.elf", AUICALC_ELF, AUICALC_FIXTURE),
+        ("heapprobe.elf", HEAPPROBE_ELF, HEAPPROBE_FIXTURE),
+        ("mlprobeb.elf", MLPROBE_ELF, MLPROBE_FIXTURE_B),
+        ("shell.elf", SHELL_ELF, SHELL_FIXTURE),
+        ("notify.elf", NOTIFY_ELF, NOTIFY_FIXTURE),
+        ("fileprobe.elf", FILEPROBE_ELF, FILEPROBE_FIXTURE),
+        ("execprobe.elf", EXECPROBE_ELF, EXECPROBE_FIXTURE),
+        ("echoargs.elf", ECHOARGS_ELF, ECHOARGS_FIXTURE),
+        ("syncprobe.elf", SYNCPROBE_ELF, SYNCPROBE_FIXTURE),
+        ("sdkdemo.elf", SDKDEMO_ELF, SDKDEMO_FIXTURE),
+        ("init.elf", S5_INIT_ELF, S5_INIT_FIXTURE),
+        ("svcprobe.elf", S5_SVC_ELF, S5_SVC_FIXTURE),
+        ("pipeprobe.elf", S5_PIPE_ELF, S5_PIPE_FIXTURE),
+    ]
+    for name, tg, fx in pairs:
+        if not fx.is_file():
+            bad.append(f"{name}: fixture missing")
+            continue
+        if not tg.is_file():
+            # Not built yet -- not an error. A gate that reds on a clean
+            # tree is a gate people switch off.
+            continue
+        if fx.read_bytes() != tg.read_bytes():
+            a = fx.stat().st_size
+            b = tg.stat().st_size
+            bad.append(
+                f"{name}: fixture {a} bytes, build product {b} bytes"
+                + " -- stale; run `python tools/aurora.py build`"
+            )
     return bad
 
 
