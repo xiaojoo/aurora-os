@@ -281,7 +281,7 @@ fn t_auicalc_executes() -> bool {
     // ⇒ **槽 19**。第一版写了 20，读到的是越界的 0。
     // **ADR-660：新增两个合成器槽 ⇒ `slots_addr` 从槽 19 挪到槽 21。**
     // **ADR-661：又多一个槽 ⇒ `slots_addr` 挪到槽 22。**
-    let prog_slots_addr = rd(30);
+    let prog_slots_addr = rd(34);
     let comp_blit = rd(21) as u32;
     let comp_over = rd(22) as u32;
     let comp_clip = rd(23) as u32;
@@ -291,6 +291,10 @@ fn t_auicalc_executes() -> bool {
     let comp_closed = rd(27) as u32;
     let screen_bg = rd(28) as u32;
     let screen_red = rd(29) as u32;
+    let loop_inputs = rd(30);
+    let loop_presented = rd(31);
+    let loop_deferred = rd(32);
+    let loop_fired = rd(33);
     // **ADR-660：合成器的两个读数。**
     let comp_px = rd(19) as u32;
     let comp_wins = rd(20);
@@ -371,6 +375,22 @@ fn t_auicalc_executes() -> bool {
         "auicalc: 真屏(0,0)={:#x}（期望 0xff202020）真屏(40,40)={:#x}（期望 0xffff0000）",
         screen_bg, screen_red
     );
+    // **ADR-676：W15 —— 事件循环的 tick 真跑了一次。**
+    //
+    // `aui-app` 的 `Loop::tick` 已实现四条硬约束，但全仓无人依赖它。
+    // 本片把它接进 `auicalc`：无事件源（`NoInput`）+ 初始 `dirty=true`
+    // ⇒ **应该合成一次**（`presented=1`、`fired=1`）且**不应推迟**（`deferred=0`）。
+    crate::log_info!(
+        "auicalc: loop tick inputs={} presented={} deferred={} fired={}",
+        loop_inputs, loop_presented, loop_deferred, loop_fired
+    );
+    let w15 = loop_inputs == 0 && loop_presented == 1 && loop_deferred == 0 && loop_fired == 1;
+    if !w15 {
+        crate::log_fatal!(
+            "auicalc: loop tick 形状不对 inputs={} presented={} deferred={} fired={} —— 应为 0/1/0/1",
+            loop_inputs, loop_presented, loop_deferred, loop_fired
+        );
+    }
     let w14 = screen_bg == 0xFF20_2020 && screen_red == 0xFFFF_0000;
     if !w14 {
         crate::log_fatal!(
@@ -556,8 +576,8 @@ fn t_auicalc_executes() -> bool {
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} W9={} W10={} W11={} W12={} W13={} W14={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w9 && w10 && w11 && w12 && w13 && w14 && w6 && w7
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} W9={} W10={} W11={} W12={} W13={} W14={} W15={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w9 && w10 && w11 && w12 && w13 && w14 && w15 && w6 && w7
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**

@@ -18,6 +18,9 @@ aui-render = { path = "../../crates/aui-render" }
 # **ADR-653**：接合成器 —— AUI §3.2 的实质缺口。
 # 它是 no_std，只依赖 aui-core + aui-render，两个本包都已有。
 aui-compositor = { path = "../../crates/aui-compositor" }
+# **ADR-676：接事件循环 —— `aui-app` 的 `Loop::tick` 已实现输入优先与脏区驱动。
+# 它是 no_std，只依赖 aui-core + aui-shell（两者都是 no_std）。
+aui-app = { path = "../../crates/aui-app" }
 aui-text = { path = "../../crates/aui-text" }
 aui-widgets = { path = "../../crates/aui-widgets" }
 # **ADR-546**：真实输入路由（G5）。no_std，指针抓取已在 ADR-537 修好。

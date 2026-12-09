@@ -128,6 +128,11 @@ struct Slots {
     screen_bg: AtomicU64,
     /// **ADR-667：真屏 (40,40) 的像素 —— 应为红窗口的颜色。**
     screen_red: AtomicU64,
+    /// **ADR-676：事件循环 tick 的四个读数。**
+    loop_inputs: AtomicU64,
+    loop_presented: AtomicU64,
+    loop_deferred: AtomicU64,
+    loop_fired: AtomicU64,
     slots_addr: AtomicU64,
 }
 
@@ -268,6 +273,10 @@ static SLOTS: Slots = Slots {
     comp_closed: AtomicU64::new(0),
     screen_bg: AtomicU64::new(0),
     screen_red: AtomicU64::new(0),
+    loop_inputs: AtomicU64::new(0),
+    loop_presented: AtomicU64::new(0),
+    loop_deferred: AtomicU64::new(0),
+    loop_fired: AtomicU64::new(0),
     slots_addr: AtomicU64::new(0),
 };
 
@@ -575,6 +584,25 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 let screen_red = unsafe { base.add(40 * 240 + 40).read_volatile() };
                 SLOTS.screen_bg.store(screen_bg as u64, Ordering::Relaxed);
                 SLOTS.screen_red.store(screen_red as u64, Ordering::Relaxed);
+
+                // **ADR-676：接事件循环 —— §3.2 的最后一块。**
+                //
+                // `aui-app` 的 `Loop::tick` 已实现四条硬约束（11 个测试），
+                // **但全仓没有任何 crate 依赖它**。这一步就是把那根线接上。
+                //
+                // 本档没有 `ps2-kbd`/`ps2-mouse` 事件源 ⇒ 用 `NoInput`。
+                // 而 `dirty=true`（初始）⇒ **本 tick 应该真的合成一次**。
+                let mut lp = aui_app::Loop::new();
+                let mut ni = aui_app::NoInput;
+                // `InputEvent` 没有 `Default` ⇒ 用一个具体变体填初值。
+                let mut evbuf = [aui_app::InputEvent::Button { code: 0, pressed: false }; 4];
+                let mut fired = 0u32;
+                let tr = lp.tick(&mut ni, &mut evbuf, || { fired += 1; });
+                // **三个读数**：输入数、是否合成、是否推迟
+                SLOTS.loop_inputs.store(tr.inputs as u64, Ordering::Relaxed);
+                SLOTS.loop_presented.store(tr.presented as u64, Ordering::Relaxed);
+                SLOTS.loop_deferred.store(tr.deferred as u64, Ordering::Relaxed);
+                SLOTS.loop_fired.store(fired as u64, Ordering::Relaxed);
             }
         }
         // **ADR-518：在计算器界面上叠一个拼音候选框。**
