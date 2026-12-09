@@ -11104,6 +11104,32 @@ def check_host_ui_inventory() -> list[str]:
     return bad
 
 
+def check_assembly_fresh() -> list[str]:
+    """ADR-670: fixture must match build product byte for byte."""
+    """
+    ADR-669: do_build_auicalc() was defined but never called, so run used
+    the stale fixture (1 658 752 vs 1 767 568 bytes). The failure shape is
+    not a crash: the kernel cannot read the slots, so every W gate falsely FAILs.
+    
+    That is indistinguishable from a flake at first glance -- one whole ADR
+    misjudged it as flake. This gate makes that misjudgement impossible.
+    """
+    bad: list[str] = []
+    fx = ROOT / "kernel" / "fixtures" / "auicalc.elf"
+    tg = ROOT / "target" / TARGET / "debug" / "auicalc"
+    if not fx.is_file():
+        return ["auicalc.elf fixture missing"]
+    if not tg.is_file():
+        return []  # not built yet -- not an error
+    if fx.read_bytes() != tg.read_bytes():
+        a = fx.stat().st_size
+        b = tg.stat().st_size
+        bad.append(
+            f"auicalc.elf: fixture {a} bytes, build product {b} bytes -- stale fixture; run `python tools/aurora.py build`"
+        )
+    return bad
+
+
 def check_aurorafs_format() -> list[str]:
     proc = subprocess.run([sys.executable, str(ROOT / "tools" / "aurorafs_verify.py"), "--self-test"],
                           cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
@@ -11151,6 +11177,8 @@ def check_sbom_formats() -> list[str]:
 def do_check(elf: Path | None) -> int:
     gates = {
         "check-lints-wired": lambda: check_lints_wired(),
+        # **ADR-670**: fixture must match the build product.
+        "check-assembly-fresh": lambda: check_assembly_fresh(),
         "check-unsafe": lambda: check_unsafe_registry(),
         "check-crates": lambda: check_crates_listed(),
         "check-module-interfaces": lambda: check_module_interfaces(),
