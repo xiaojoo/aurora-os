@@ -176,7 +176,7 @@ def do_build_capture(features: list[str]) -> Path:
         args += ["--features", ",".join(sorted(capture_features))]
     r = subprocess.run(
         args,
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": CAPTURE_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -265,7 +265,7 @@ USER_RUSTFLAGS = "-C link-arg=-Tuser/hello/link.ld -C relocation-model=static -C
 def do_build_user() -> Path:
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", USER_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": USER_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -411,7 +411,7 @@ def do_build_fileprobe() -> Path:
     """FS-03 D：构建 ring3 文件探针并落成夹具。与 do_build_probe 逐条同形。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", FILEPROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": FILEPROBE_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -431,7 +431,7 @@ def do_build_sdkdemo() -> Path:
     """D4（ADR-154）：构建应用 SDK 样板并落成夹具。与 do_build_execprobe 逐条同形。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", SDKDEMO_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": SDKDEMO_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -458,7 +458,7 @@ def do_build_s5() -> None:
     for pkg, binary, elf, fixture, flags, label in artifacts:
         r = subprocess.run(
             [str(CARGO), "build", "--target", TARGET, "-p", pkg, "--bin", binary],
-            capture_output=True, text=True, cwd=str(ROOT),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
             env={**env(), "RUSTFLAGS": flags},
         )
         if r.returncode != 0:
@@ -476,7 +476,7 @@ def do_build_execprobe() -> Path:
     """A2（ADR-130）：构建外部命令探针并落成夹具。与 do_build_fileprobe 逐条同形。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", EXECPROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": EXECPROBE_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -496,7 +496,7 @@ def do_build_echoargs() -> Path:
     """S2（ADR-276）：构建参数探针并落成夹具。与 do_build_execprobe 逐条同形。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", ECHOARGS_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": ECHOARGS_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -515,7 +515,7 @@ def do_build_syncprobe() -> Path:
     """S2（ADR-263/275）：构建用户态同步探针并落成夹具。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", SYNCPROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": SYNCPROBE_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -534,7 +534,7 @@ def do_build_shell() -> Path:
     """S5c：构建串口 shell 并落成夹具。与 do_build_probe 逐条同形（含"只在字节真变了才覆写"）。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", SHELL_PKG, "--bin", "shell"],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": SHELL_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -554,7 +554,7 @@ def do_build_notify() -> Path:
     """ADR-259：构建独立 ring3 通知 broker 并落成夹具。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", NOTIFY_PKG, "--bin", "notify"],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": NOTIFY_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -573,7 +573,7 @@ def do_build_notify() -> Path:
 def do_build_probe() -> Path:
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", PROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": PROBE_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -595,7 +595,7 @@ def do_build_sseprobe() -> Path:
     """**ADR-393**：构建用户态 SSE 探针并落成夹具。与 do_build_probe 逐条同形。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", SSEPROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": SSEPROBE_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -611,7 +611,7 @@ def do_build_sseprobe() -> Path:
     # ---- 第二份（基址不同）
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", SSEPROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": SSEPROBE_RUSTFLAGS_B},
     )
     if r.returncode != 0:
@@ -633,7 +633,7 @@ def do_build_auicalc() -> Path:
     """
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", AUICALC_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": AUICALC_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -653,7 +653,7 @@ def do_build_heapprobe() -> Path:
     """**ADR-529**：构建用户态堆探针并落成夹具。与 do_build_auicalc 逐条同形。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", HEAPPROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": HEAPPROBE_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -673,7 +673,7 @@ def do_build_mlprobe() -> Path:
     """**ADR-406**：构建 L0 推理探针并落成夹具。与 do_build_sseprobe 逐条同形。"""
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", MLPROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": MLPROBE_RUSTFLAGS},
     )
     if r.returncode != 0:
@@ -689,7 +689,7 @@ def do_build_mlprobe() -> Path:
     # ---- 第二份（基址不同）
     r = subprocess.run(
         [str(CARGO), "build", "--target", TARGET, "-p", MLPROBE_PKG],
-        capture_output=True, text=True, cwd=str(ROOT),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
         env={**env(), "RUSTFLAGS": MLPROBE_RUSTFLAGS_B},
     )
     if r.returncode != 0:
@@ -1208,7 +1208,7 @@ def make_nvme_fat() -> list[str]:
     NVME_IMG.unlink(missing_ok=True)
     # 1) 1 MiB 的 FAT32 卷（脚本自己读回复算）
     r = subprocess.run([sys.executable, str(FAT_RW_SCRIPT), str(NVME_IMG)],
-                       cwd=str(ROOT), capture_output=True, text=True)
+                       cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         return ["make_fat32_rw.py 造不出 NVMe 卷（它自己的读回复算没通过）"]
     # 2) 扩到 64 MiB，前 1 MiB 原样保留
@@ -5664,7 +5664,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         rc = r.returncode
     elif qmp_port:
         with subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True, env=env()) as proc:
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env()) as proc:
             # 显示/输入的第二台仪器：内核还在跑的时候注入按键 + 截屏。
             # 只在 `framebuffer` / `ps2-kbd` 档里做；其它档一个字符都不变。
             _shoot = BUILD / "qmp-shot.ppm"
@@ -5769,7 +5769,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # QMP 分支一直是对的（`proc.kill()` + `proc.communicate()`），
         # 普通分支少了后面那一步。`communicate()` 在 kill 之后会等子进程真的退出。
         proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, env=env())
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env())
         try:
             out_b, err_b = proc.communicate(timeout=timeout)
             rc = proc.returncode
@@ -7412,7 +7412,7 @@ def check_interface_change() -> list[str]:
 
     # 接口变更必须带 ADR（工作树门禁）。
     out = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=ROOT,
-                         capture_output=True, text=True, env=env())
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env())
     if out.returncode != 0:
         bad.append("git status 失败：接口变更检查无法执行")
         return bad
@@ -7704,7 +7704,7 @@ def check_nofloat_exempt(elf: Path) -> list[str]:
                 continue
             exempt[fn] = cap
 
-    r = subprocess.run([str(objdump), "-d", str(elf)], capture_output=True, text=True, env=env())
+    r = subprocess.run([str(objdump), "-d", str(elf)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env())
     out = r.stdout
     # 自证量具能看见东西（与 check_nofloat 同一条纪律）。
     body = [ln for ln in out.splitlines() if ln.strip() and not ln.lstrip().startswith(("-", ".", "H:", "In"))]
@@ -8923,13 +8923,13 @@ def check_pkg_manifest() -> list[str]:
         # 此时清单不存在就生成期望清单（与 esp_image 常量同源），存在就只校验 JSON 形状。
         json_path = ROOT / "docs" / "pkg" / "manifest.json"
         r = subprocess.run([sys.executable, str(script), "expect",
-                            "--out", str(json_path)], capture_output=True, text=True,
+                            "--out", str(json_path)], capture_output=True, text=True, encoding="utf-8", errors="replace",
                            env=env(), cwd=ROOT)
         if r.returncode != 0:
             return [f"expect 生成失败：{r.stdout} {r.stderr}"]
         return []
     r = subprocess.run([sys.executable, str(script), "verify",
-                        "--img", str(img)], capture_output=True, text=True,
+                        "--img", str(img)], capture_output=True, text=True, encoding="utf-8", errors="replace",
                        env=env(), cwd=ROOT)
     if r.returncode != 0:
         return [f"verify 失败：{r.stdout} {r.stderr}"]
@@ -9199,7 +9199,7 @@ def do_release(timeout: int) -> int:
     print("    内核 ELF sha256 =", h1)
 
     print("=== 2) 清掉内核产物再建一次（同一台机、同一份源码、同一个 target 目录）===")
-    r = subprocess.run([str(CARGO), "clean", "-p", "aurora-kernel"], capture_output=True, text=True,
+    r = subprocess.run([str(CARGO), "clean", "-p", "aurora-kernel"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                        cwd=str(ROOT), env=env())
     if r.returncode != 0:
         print("[FAIL] cargo clean 失败：", (r.stdout + r.stderr)[-400:])
