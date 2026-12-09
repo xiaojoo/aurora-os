@@ -5721,8 +5721,14 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                     # 所以额外注入一次（只在同时带 `ps2-kbd` 时）。
                     if "ps2-kbd" in _closure:
                         _inject_notes.extend(qmp_inject_and_shoot(
+                            # ADR-684: the anchor must be the line just BEFORE
+                            # t_kbd_inject starts -- that is "fb: pattern ready".
+                            # Measured (run-23217): injecting at "kbd: IRQ=1"
+                            # (line 52) is far too early; the ring is already
+                            # drained by t_ps2_kbd_decode by the time the
+                            # t_kbd_inject window opens (after line 1152).
                             qmp_port, _shoot_kbd, 0.0, SERIAL_LOG,
-                            "kbd: 已开 IRQ=1", inject_key=True))
+                            "fb: 图案就绪", inject_key=True))
                     else:
                         _inject_notes.extend(qmp_inject_and_shoot(qmp_port, _shoot, 2.5))
                 import threading as _th
