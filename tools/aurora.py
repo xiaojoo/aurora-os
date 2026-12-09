@@ -7944,6 +7944,14 @@ def check_capacity_baseline() -> list[str]:
         if nm not in extra_found:
             extra_found[nm] = (int(m.group(2)), "")
 
+    # **ADR-698: both collectors empty must go red.**
+    #
+    # ADR-697 measured: checking only found is not enough -- any_pat fills
+    # extra_found, and the two collectors are separate. Either being empty
+    # does not prove the scan failed, but BOTH empty does.
+    if not found and not extra_found:
+        return ["容量源码侧一个常量都没扫到 —— scan_roots 或两条正则都失效，双向对账只剩一半"]
+
     for name, want in declared.items():
         got = found.get(name) or extra_found.get(name)
         if got is None:
