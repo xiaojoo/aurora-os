@@ -110,6 +110,8 @@ struct Slots {
     comp_px: AtomicU64,
     /// **ADR-660：合成窗口数。**
     comp_wins: AtomicU64,
+    /// **ADR-661：合成缓冲在 (40,88) 的像素 —— 验窗口内容被 blit。**
+    comp_blit: AtomicU64,
     slots_addr: AtomicU64,
 }
 
@@ -229,6 +231,7 @@ static SLOTS: Slots = Slots {
     ime_ink: AtomicU64::new(0),
     comp_px: AtomicU64::new(0),
     comp_wins: AtomicU64::new(0),
+    comp_blit: AtomicU64::new(0),
     slots_addr: AtomicU64::new(0),
 };
 
@@ -416,6 +419,8 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 let cs = comp.composite(&mut ct);
                 SLOTS.comp_px.store(cbuf[0] as u64, Ordering::Relaxed);
                 SLOTS.comp_wins.store(cs.windows as u64, Ordering::Relaxed);
+                // **ADR-661：窗口内容真的被 blit 上去了吗。**
+                SLOTS.comp_blit.store(cbuf[40 * 64 + 40] as u64, Ordering::Relaxed);
             }
         }
         // **ADR-518：在计算器界面上叠一个拼音候选框。**

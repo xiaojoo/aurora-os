@@ -262,7 +262,9 @@ fn t_auicalc_executes() -> bool {
     // **槽位编号必须数对**：`slots_addr` 是第 20 个字段，而槽 0 是 `magic`
     // ⇒ **槽 19**。第一版写了 20，读到的是越界的 0。
     // **ADR-660：新增两个合成器槽 ⇒ `slots_addr` 从槽 19 挪到槽 21。**
-    let prog_slots_addr = rd(21);
+    // **ADR-661：又多一个槽 ⇒ `slots_addr` 挪到槽 22。**
+    let prog_slots_addr = rd(22);
+    let comp_blit = rd(21) as u32;
     // **ADR-660：合成器的两个读数。**
     let comp_px = rd(19) as u32;
     let comp_wins = rd(20);
@@ -287,6 +289,21 @@ fn t_auicalc_executes() -> bool {
         "auicalc: 合成第0像素={:#x}（期望 0xff202020）合成窗口数={}",
         comp_px, comp_wins
     );
+    // **ADR-661：W9 —— 窗口内容真的被 blit 上去了吗。**
+    //
+    // W8 只验背景色。而 `commit` 进去的表面就是 `render()` 画的真界面
+    // （W2/W3 已证它对）。所以合成出来的 (40,40) **必须也是显示行色**。
+    crate::log_info!(
+        "auicalc: 合成缓冲(40,40)={:#x}（期望 0xff103060）",
+        comp_blit
+    );
+    let w9 = comp_blit == 0xFF10_3060;
+    if !w9 {
+        crate::log_fatal!(
+            "auicalc: 合成缓冲(40,40)={:#x} 应为显示行色 0xff103060",
+            comp_blit
+        );
+    }
     let w8 = comp_px == 0xFF20_2020;
     if !w8 {
         crate::log_fatal!(
@@ -430,8 +447,8 @@ fn t_auicalc_executes() -> bool {
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w6 && w7
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} W9={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, w9, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w9 && w6 && w7
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**
