@@ -11200,6 +11200,11 @@ def check_doc_counts() -> list[str]:
         return f.read_text(encoding="utf-8", errors="replace").count("#[test]")
     checks.append((r"(\d+) \u4e2a\u5bbf\u4e3b\u6d4b\u8bd5.*?`crates/aui-compositor`", count_tests("crates/aui-compositor/src/lib.rs"), "aui-compositor #[test]"))
     checks.append((r"ADR-467\uff0c(\d+) \u4e2a\u6d4b\u8bd5", count_tests("crates/aui-app/src/lib.rs"), "aui-app #[test]"))
+    # **ADR-703：文档里的 slint 与 gpu.rs 行数也纳入。**
+    checks.append((r"gpu\.rs\((\d+)行", lines_of("kernel/src/display/gpu.rs"), "gpu.rs lines"))
+    checks.append((r"theme\.slint \| (\d+) 行", lines_of("crates/host-ui/ui/theme/theme.slint"), "theme.slint lines"))
+    checks.append((r"main\.slint \| (\d[\d ]*?) 行", lines_of("crates/host-ui/ui/main.slint"), "main.slint lines"))
+
     w = ROOT / "crates" / "aui-widgets" / "src" / "lib.rs"
     if w.is_file():
         wt = w.read_text(encoding="utf-8", errors="replace")

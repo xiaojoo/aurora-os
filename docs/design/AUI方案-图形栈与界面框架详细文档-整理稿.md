@@ -992,7 +992,7 @@ assert_eq!(f.written as u64, ct.pixels());   // 自报的 == 实测的
 | §1.1 像素写入 | frame.rs 342 行 | **356 行**,16 个 `pub fn` | `wc -l kernel/src/display/frame.rs` |
 | §1.4 .slint 合计 | 95 个 / 13 788 行 | **95 个 / 13 693 行** | `ui/**/*.slint` 递归 wc |
 | §1.4 壳层 | 12 个 / 1 611 行(+ boot/ 6 个 / 633 行) | **18 个 / 2 238 行**;仓库**没有** `ui/boot/` | `ui/shell/**/*.slint` |
-| §1.4 main.slint | 1 323 行 | **1 322 行** | `wc -l` |
+| §1.4 main.slint | ~~1 323~~ 行 | **1 322 行** | `wc -l` |
 | §2.3 handle::transfer | handle.rs:1915 | **handle.rs:1920**(1915 是文档注释) | grep `pub fn transfer` |
 | §4.5 判定行 | tools/aurora.py:12223 | **:12566** | grep `config_sha` 断言行 |
 | §4.5 ktest 期望 | initramfs.rs:17,43-44 | 另加 **:14**(`entry_count()==6`) | 读该文件 |
