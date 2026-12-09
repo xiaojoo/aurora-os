@@ -1,7 +1,7 @@
 {
   "files": {
-    "argon2_stubs.c": "bd805e97dba947ec313121648c121b35bbc818f44921a9c7e405abe55e459b80",
     "ar_chunked.py": "66bf4e6a155efb78c80bbdef0b1ce57e1e1ca69f40a20478dd4803215c433000",
+    "argon2_stubs.c": "bd805e97dba947ec313121648c121b35bbc818f44921a9c7e405abe55e459b80",
     "aurora-musl-clang": "8e6b1def884cde7b37cc76d1dcf54c35633c4888c5c2379e7f6d03441c160033",
     "aurora.ld": "9478d568c80653e35834371f842306a0439f0412ae393500be60c4e4b8c72004",
     "build.sh": "784d5f8419aa56acf9c83284b6c18c18506eb7f458467e7221080513b751d7d8",
@@ -11,15 +11,15 @@
     "configure_busybox.py": "fd5d710889d911d22c4e5f48a050baf674ecaa06577ad726fad97c13d3d10fbb",
     "gen_login.c": "32067ac8e0e5101c9e29d545721635a02b4d0544997ef7a69ff415dd3822cdcd",
     "hello_musl_aurora.c": "d7948d534bb0a8d8cf3fdc9848f91c2f9ae827c472b67f59341f86b088759045",
+    "licenses/Argon2-20171227-LICENSE": "bc966792a7c90df9a3102f47917792cb481e80f0e6a3e45edf9ad144f2ed2215",
+    "licenses/busybox-1.36.1-LICENSE": "bbfc9843646d483c334664f651c208b9839626891d8f17604db2146962f43548",
+    "licenses/llvm-17.0.2-NDK-NOTICE": "f96f763beb66a7ba7a667647fc64c0226ace875e590c831fdd9579ec1c1d91e1",
+    "licenses/musl-1.2.5-COPYRIGHT": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af",
     "login.c": "c6c01e6a583d39ae2b247bb998f92702f6d8f9a8c92589a12c02d2c02cbded65",
     "pipe_io.c": "aa45129a2e72f8a040fb48db45aec2ba48b4961ce18b2d8bdb9e530e62cc2906",
     "port_musl.py": "b79df69e0caf9f42b8024f8a8f1efa360f2657a025a305d4301f1351436af9ba",
     "prepare_busybox.py": "d3254c4913c7dd3018abb35c629c4022c67d592b358f9c32b887d463fd10ff3c",
-    "verify_elf.py": "95ad40039f9a8bd3569151c074d38e43e2f9cb627760e6b7b2800593be8e02ec",
-    "licenses/Argon2-20171227-LICENSE": "bc966792a7c90df9a3102f47917792cb481e80f0e6a3e45edf9ad144f2ed2215",
-    "licenses/busybox-1.36.1-LICENSE": "bbfc9843646d483c334664f651c208b9839626891d8f17604db2146962f43548",
-    "licenses/llvm-17.0.2-NDK-NOTICE": "f96f763beb66a7ba7a667647fc64c0226ace875e590c831fdd9579ec1c1d91e1",
-    "licenses/musl-1.2.5-COPYRIGHT": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+    "verify_elf.py": "dda2c82aa2d5da677cae8e852fb40e35f9cabedf05af24369f4dd75fe9c978ac"
   },
   "fixtures": {
     "busybox.elf": "474d686d5ed555ae823d749d3128ecb8dc7aef315233124bce7c69236b43f44e",

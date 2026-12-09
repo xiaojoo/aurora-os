@@ -245,7 +245,7 @@ def audit(path: Path, profile: str, objdump: Path, link_map: Path | None = None)
         check("has_int80_opcode", bool(raw_int80_offsets), raw_int80_offsets)
 
     command = [str(objdump), "-d", "--no-show-raw-insn", str(path)]
-    completed = subprocess.run(command, check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    completed = subprocess.run(command, check=False, text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     result["objdump"] = {
         "command": command,
         "returncode": completed.returncode,

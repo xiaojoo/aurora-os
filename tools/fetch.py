@@ -101,7 +101,7 @@ def main() -> int:
             # 净效果是倒退。只保留总时长上限。
             cmd = ["curl", "-sS", "--fail", "--max-time", "900",
                    "-r", f"{from_}-{e}", "-o", str(tmp), a.url]
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
             if r.returncode != 0:
                 tmp.unlink(missing_ok=True)
                 return i, 0, f"请求失败 rc={r.returncode} {r.stderr.strip()[:80]}"
