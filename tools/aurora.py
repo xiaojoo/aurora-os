@@ -13513,6 +13513,29 @@ def do_test(timeout: int) -> int:
     if isinstance(_ppm, tuple):
         print(f"    显存 {_ppm[0]}x{_ppm[1]}，四个采样点与整行由宿主机独立算")
 
+    # ADR-682: display + keyboard together -- that combo was never run,
+    # and ADR-630 slot reuse (acquire overwritten by tree3 stats) hid there.
+    #
+    # check runs ps2-kbd alone -- without framebuffer -- so V4 (acquire==0)
+    # is never evaluated. This run covers it.
+    print("=== display+kbd: acquire slot must not be overwritten ===")
+    fkv, fkrc, fklog = do_run(["framebuffer", "ps2-kbd"], timeout)
+    _fk_bad = []
+    _m = re.search(r"W17=(\w+)", fklog)
+    if _m is None:
+        _fk_bad.append("no W17 line in log")
+    elif _m.group(1) != "true":
+        _fk_bad.append("W17=" + _m.group(1) + " -- acquire slot reused")
+    if fkv != "PASS":
+        fk_verdict = fkv
+    elif _fk_bad:
+        fk_verdict = "CONTENT-MISMATCH"
+    else:
+        fk_verdict = "PASS"
+    for x in _fk_bad:
+        print("    recon: ", x)
+    print(f"    verdict={fk_verdict}")
+
     print("=== 输入：QMP 注入 'a'，内核从真实 PS/2 端口收 ===")
     _kbd_port = 4556
     os.environ["AURORA_QEMU_QMP"] = str(_kbd_port)
@@ -14825,6 +14848,8 @@ def do_test(timeout: int) -> int:
         # 的 PPM 里**独立算同一份几何**再取样——两边各自算，不是互相抄。
         # 这一行正面回答 AHE-04 记的缺口（显示域以前只有内核自报）。
         ("帧缓冲图案与显存对账", fb_verdict, fbrc, "PASS", 33),
+        # **ADR-682**：显示+键盘同时开 —— `acquire` 槽复用的盲区。
+        ("显示+键盘同时开（W17）", fk_verdict, fkrc, "PASS", 33),
         # ADR-172：NVMe 上挂真卷。这一行证的是**文件系统层**，
         # 与 `t_nvme_all` 的设备层三格是不同层的证据（两层各自能独立红）。
         ("NVMe 卷上读出文件与宿主机对账", nvf_verdict, nvfrc, "PASS", 33),
@@ -15010,6 +15035,7 @@ def do_test(timeout: int) -> int:
         "投递三层由控制器事件数到": dllog,
         "virtio 写落盘与宿主机对账": vvilog,
 "帧缓冲图案与显存对账": fblog,
+        "显示+键盘同时开（W17）": fklog,
 "NVMe 卷上读出文件与宿主机对账": nvflog,
         "virtio-blk 原子RMW与宿主对账": rmwvlog,
         "NVMe 原子RMW与宿主对账": rmwnlog,
