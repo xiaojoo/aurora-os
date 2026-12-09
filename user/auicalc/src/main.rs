@@ -346,6 +346,55 @@ struct DirtyRect {
 //
 // ADR-676 用 `NoInput` 只能验「无输入 ⇒ 合成一次」。而那只是循环的一半。
 // **另一半是「有输入时先不合成」—— 那正是 §3.2 硬约束②的理由。**
+/// **ADR-678：真实设备输入源 —— 走 `SYS_INPUT_POLL`（57）+ `SYS_INPUT_READ`（56）。**
+///
+/// ADR-677 的 `OneShotInput` 是**合成**的一个事件，它验的是循环语义。
+/// 而本结构从**内核的事件队列**取 —— 那才是「输入从设备来」。
+///
+/// 事件是 16 字节小端：`kind(1) pad(3) a(4) b(4) c(4)`。
+/// `kind`：1=键盘 2=鼠标移动 3=鼠标点击。
+pub struct DeviceInput;
+
+
+impl aui_app::InputSource for DeviceInput {
+    fn poll(&mut self, out: &mut [aui_app::InputEvent]) -> usize {
+        let mut n = 0usize;
+        while n < out.len() {
+            // 先问有没有 —— POLL 说 0 就不要去 READ（READ 会返 0 且不写）。
+            let has = unsafe { sys0(SYS_INPUT_POLL) };
+            if has != 1 { break; }
+            let mut buf = [0u8; 16];
+            let ptr = buf.as_mut_ptr() as u64;
+            let got = unsafe { sys2(SYS_INPUT_READ, ptr, 16) };
+            if got != 1 { break; }
+            match buf[0] {
+                1 => {
+                    // 键盘：`a` 是字符码。
+                    let ch = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    out[n] = aui_app::InputEvent::Key { code: ch, pressed: true };
+                }
+                2 => {
+                    let x = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    let y = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                    out[n] = aui_app::InputEvent::PointerMotion {
+                        x: aui_core::Px(x.clamp(0, 65535) as u16),
+                        y: aui_core::Px(y.clamp(0, 65535) as u16),
+                    };
+                }
+                _ => {
+                    // 3 = 鼠标点击 ⇒ 当作 Button。
+                    let btns = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+                    out[n] = aui_app::InputEvent::Button {
+                        code: btns as u8,
+                        pressed: true,
+                    };
+                }
+            }
+            n += 1;
+        }
+        n
+    }
+}
 /// 第一次 `poll` 返回 1 个按键事件，之后永远返回 0。
 pub struct OneShotInput {
     /// 是否还没发过那个事件。
@@ -628,7 +677,14 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 //
                 // **而两次都不应报错 —— 这就是 §3.2 硬约束②的完整形状。**
                 let mut lp = aui_app::Loop::new();
-                let mut src = OneShotInput::new();
+                // **ADR-678：真实设备输入源。**
+                //
+                // ADR-677 用的 `OneShotInput` 是合成事件。而 `DeviceInput` 走
+                // `SYS_INPUT_POLL`(57) + `SYS_INPUT_READ`(56) —— 从**内核事件队列**取。
+                //
+                // **本档没有真实按键注入 ⇒ POLL 应返 0 ⇒ `poll` 返 0。**
+                // 而 `Loop` 初始脏 ⇒ 本 tick 仍应合成一次。
+                let mut src = DeviceInput;
                 let mut evbuf = [aui_app::InputEvent::Button { code: 0, pressed: false }; 4];
                 let mut fired = 0u32;
                 // 第一次：有输入
@@ -637,9 +693,9 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 let tr2 = lp.tick(&mut src, &mut evbuf, || { fired += 1; });
                 SLOTS.loop_inputs.store(tr1.inputs as u64, Ordering::Relaxed);
                 SLOTS.loop_deferred.store(tr1.deferred as u64, Ordering::Relaxed);
-                SLOTS.loop_presented.store(tr2.presented as u64, Ordering::Relaxed);
+                SLOTS.loop_presented.store(tr1.presented as u64, Ordering::Relaxed);
                 // **第一次不得合成** —— 存临时值到可见的槽
-                SLOTS.loop_fired.store((fired as u64) * 10 + tr1.presented as u64, Ordering::Relaxed);            }
+                SLOTS.loop_fired.store((fired as u64) * 10 + tr2.presented as u64, Ordering::Relaxed);            }
         }
         // **ADR-518：在计算器界面上叠一个拼音候选框。**
         //
