@@ -118,6 +118,10 @@ struct Slots {
     comp_clip: AtomicU64,
     /// **ADR-663：边界 (63,63) 的像素。**
     comp_edge: AtomicU64,
+    /// **ADR-664：移动后旧位置 (60,60) 的像素。**
+    comp_old: AtomicU64,
+    /// **ADR-664：移动后新位置 (28,28) 的像素。**
+    comp_new: AtomicU64,
     slots_addr: AtomicU64,
 }
 
@@ -253,6 +257,8 @@ static SLOTS: Slots = Slots {
     comp_over: AtomicU64::new(0),
     comp_clip: AtomicU64::new(0),
     comp_edge: AtomicU64::new(0),
+    comp_old: AtomicU64::new(0),
+    comp_new: AtomicU64::new(0),
     slots_addr: AtomicU64::new(0),
 };
 
@@ -450,6 +456,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 //
                 // **第二个窗口用纯红**（它自己的表面，不是计算器）。
                 // 它盖在 (0,0) → (32,32)，所以 (16,16) 必须是纯红。
+                let mut over_id: usize = usize::MAX;
                 let red = unsafe { &mut *COMP_RED.0.get() };
                 for i in 0..(32 * 32) { red[i] = 0xFFFF_0000; }
                 let over = aui_core::Rect {
@@ -458,6 +465,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                     h: aui_core::Px(32),
                 };
                 if let Some(w2) = comp.add_window(over) {
+                    over_id = w2;
                     let surf2 = aui_compositor::Surface {
                         pixels: unsafe { core::slice::from_raw_parts(red.as_ptr(), 32 * 32) },
                         stride: 32,
@@ -502,6 +510,26 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 SLOTS.comp_over.store(px_over as u64, Ordering::Relaxed);
                 let px_blit = unsafe { cptr.add(40 * 64 + 40).read_volatile() };
                 SLOTS.comp_blit.store(px_blit as u64, Ordering::Relaxed);
+                // **ADR-664：W12 —— 移动窗口后旧位置不留残影。**
+                //
+                // **必须放在所有其他读数之后** —— 移动会改变缓冲内容。
+                // 实测：它曾经在 W9/W10/W11 之前，把那三条污染成 false。
+                //
+                // **红窗口 w2 从 (0,0) 挪到 (28,28)**：
+                //   旧位 (0,0) 应变回计算器背景 0xFF20_2020
+                //   新位 (28,28) 应为纯红 0xFFFF_0000
+                let moved = aui_core::Rect {
+                    origin: aui_core::Point { x: aui_core::Px(28), y: aui_core::Px(28) },
+                    w: aui_core::Px(32),
+                    h: aui_core::Px(32),
+                };
+                if over_id != usize::MAX && comp.move_window(over_id, moved) {
+                    let _ = comp.composite(&mut ct);
+                }
+                let px_old = unsafe { cptr.add(0 * 64 + 0).read_volatile() };
+                let px_new = unsafe { cptr.add(28 * 64 + 28).read_volatile() };
+                SLOTS.comp_old.store(px_old as u64, Ordering::Relaxed);
+                SLOTS.comp_new.store(px_new as u64, Ordering::Relaxed);
             }
         }
         // **ADR-518：在计算器界面上叠一个拼音候选框。**

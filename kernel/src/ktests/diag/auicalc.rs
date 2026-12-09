@@ -263,11 +263,13 @@ fn t_auicalc_executes() -> bool {
     // ⇒ **槽 19**。第一版写了 20，读到的是越界的 0。
     // **ADR-660：新增两个合成器槽 ⇒ `slots_addr` 从槽 19 挪到槽 21。**
     // **ADR-661：又多一个槽 ⇒ `slots_addr` 挪到槽 22。**
-    let prog_slots_addr = rd(25);
+    let prog_slots_addr = rd(27);
     let comp_blit = rd(21) as u32;
     let comp_over = rd(22) as u32;
     let comp_clip = rd(23) as u32;
     let comp_edge = rd(24) as u32;
+    let comp_old = rd(25) as u32;
+    let comp_new = rd(26) as u32;
     // **ADR-660：合成器的两个读数。**
     let comp_px = rd(19) as u32;
     let comp_wins = rd(20);
@@ -316,6 +318,24 @@ fn t_auicalc_executes() -> bool {
         "auicalc: 裁剪(60,60)={:#x}（期望 0xff00ff00）边界(63,63)={:#x}",
         comp_clip, comp_edge
     );
+    // **ADR-664：W12 —— 移动窗口后旧位置不留残影。**
+    //
+    // `move_window` 把旧位置与新位置都加进脏区。
+    // 若旧位置不进 ⇒ 移走后那块留残影（用户能直接看到）。
+    //
+    // **旧位置 (60,60) 应变回按键格色 0xFF40_4040**（下层是计算器）
+    // **新位置 (28,28) 应为纯绿 0xFF00_FF00**
+    crate::log_info!(
+        "auicalc: 移动后旧位(0,0)={:#x}（期望 0xff202020）新位(28,28)={:#x}（期望 0xffff0000）",
+        comp_old, comp_new
+    );
+    let w12 = comp_old == 0xFF20_2020 && comp_new == 0xFFFF_0000;
+    if !w12 {
+        crate::log_fatal!(
+            "auicalc: 移动后旧位={:#x}新位={:#x} —— 应为 0xff202020 / 0xffff0000，旧位不对就是残影",
+            comp_old, comp_new
+        );
+    }
     let w11 = comp_clip == 0xFF00_FF00 && comp_edge == 0xFF00_FF00;
     if !w11 {
         crate::log_fatal!(
@@ -480,8 +500,8 @@ fn t_auicalc_executes() -> bool {
     }
 
     crate::log_info!(
-        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} W9={} W10={} W11={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w9 && w10 && w11 && w6 && w7
+        "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} W9={} W10={} W11={} W12={} ⇒ {}",
+        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w9 && w10 && w11 && w12 && w6 && w7
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**
