@@ -195,6 +195,20 @@ fn t_auicalc_executes() -> bool {
     let _ = t;
 
     // ---- 读七个槽
+    // **ADR-673：读之前先打一次任务状态。**
+    //
+    // 实测（ADR-672）：W1–W14 有 1/6 的失败率，失败时**所有槽**
+    // 读成 0（包括 `prog=&SLOTS`），而 `served`/`done` 两跑完全相同。
+    //
+    // **那只能是「读那页读不到」**。而两个候选：
+    //   ① 读时任务已 `Free`（reap 抢先，页已回收）
+    //   ② 读时任务是 `Done`（页还在，但页表/CR3 问题）
+    //
+    // **一行状态就能分开它们。**
+    crate::log_info!(
+        "auicalc: 读前 state={:?} slots_va={:#x}",
+        crate::sched::state_of(t), loaded.data_va
+    );
     let rd = |i: u64| -> u64 { crate::user::read_at(loaded.data_va + i * 8).unwrap_or(0) };
     let info_ret = rd(1);
     let screen_w = rd(2);
@@ -205,6 +219,10 @@ fn t_auicalc_executes() -> bool {
     let present = rd(7) as i64;
     let done = rd(12);
     let mapped_va = rd(9) as i64;
+    crate::log_info!(
+        "auicalc: 读后 state={:?} info_ret={}",
+        crate::sched::state_of(t), info_ret
+    );
     // **ADR-490：从内核侧读用户 VA 的 y=2 整行**，并**逐个 x 打印**。
     //
     // **上一片的探针有一个错**：它读的是 `mapped_va + kx*4`，那是 **y=0 行**，
