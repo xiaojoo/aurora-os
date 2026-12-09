@@ -10820,6 +10820,7 @@ def check_survey_counts() -> list[str]:
         if st in marks:
             marks[st] += 1
 
+    # **ADR-696：一行表格都没数到时必须报红。**    #    # 实测（ADR-695）：一道门禁「匹配不到任何东西」与「全部通过」    # 在输出上完全一样。本门禁也会：若对照表里一行都没数到，    # 且汇总区也写 0，那就是一个假绿。    total_rows = sum(marks.values())    if total_rows == 0:        return ["对照表里一行状态都没数到 —— 表格结构变了，本门禁咬不到任何东西"]
     # **第二步：从汇总区读写着的数字**
     declared = {}
     for ln in text.split(chr(10)):
