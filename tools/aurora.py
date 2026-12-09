@@ -11131,6 +11131,42 @@ def check_host_ui_inventory() -> list[str]:
     return bad
 
 
+def check_subprocess_encoding() -> list[str]:
+    """ADR-702: every text-mode subprocess must pin encoding=utf-8.
+
+    ADR-699/700/701: subprocess.run(text=True) decodes using the PARENT
+    PYTHONIOENCODING, not the child env. Without PYTHONIOENCODING=utf-8 on a
+    GBK console the stdout comes back empty, json.loads(None) raises, and the
+    gate CRASHES instead of going red. That failure is invisible whenever the
+    console happens to have the variable set.
+    """
+    import ast as _ast
+    bad: list[str] = []
+    roots = [ROOT / "tools"]
+    files = [f for r in roots if r.is_dir() for f in r.rglob("*.py")]
+    calls = 0
+    for f in files:
+        try:
+            tree = _ast.parse(f.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        for node in _ast.walk(tree):
+            if not isinstance(node, _ast.Call):
+                continue
+            fn = node.func
+            name = getattr(fn, "attr", None) or getattr(fn, "id", None)
+            if name not in ("run", "Popen", "check_output", "check_call", "call"):
+                continue
+            kw = {k.arg for k in node.keywords if k.arg}
+            if "text" not in kw and "universal_newlines" not in kw:
+                continue
+            calls += 1
+            if "encoding" not in kw:
+                bad.append(f"{f.relative_to(ROOT)}:{node.lineno}: text=True without encoding=")
+    if calls == 0:
+        return ["no text-mode subprocess call found under tools/ -- this gate cannot bite"]
+    return bad
+
 def check_doc_counts() -> list[str]:
     """ADR-694: doc line/const counts must equal their machine source.
 
@@ -11319,6 +11355,8 @@ def do_check(elf: Path | None) -> int:
         # **ADR-670**: fixture must match the build product.
         # **ADR-691**: doc W-table must match the kernel W judgements.
         # **ADR-694**: doc line/const counts must match their machine source.
+        # **ADR-702**: text-mode subprocess must pin encoding=utf-8.
+        "check-subprocess-encoding": lambda: check_subprocess_encoding(),
         "check-doc-counts": lambda: check_doc_counts(),
         "check-doc-w-rows": lambda: check_doc_w_rows(),
         "check-assembly-fresh": lambda: check_assembly_fresh(),
