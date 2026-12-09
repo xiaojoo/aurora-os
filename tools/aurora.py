@@ -11179,6 +11179,8 @@ def check_doc_counts() -> list[str]:
     if not d.is_file():
         return []
     dsrc = d.read_text(encoding="utf-8", errors="replace")
+    # **ADR-704：先剥掉删除线内容 —— 核对表的「原稿 X」不是声明值。**
+    dsrc = re.sub(r"~~.*?~~", "", dsrc)
 
     def lines_of(rel: str) -> int:
         f = ROOT / rel
@@ -11203,7 +11205,7 @@ def check_doc_counts() -> list[str]:
     # **ADR-703：文档里的 slint 与 gpu.rs 行数也纳入。**
     checks.append((r"gpu\.rs\((\d+)行", lines_of("kernel/src/display/gpu.rs"), "gpu.rs lines"))
     checks.append((r"theme\.slint \| (\d+) 行", lines_of("crates/host-ui/ui/theme/theme.slint"), "theme.slint lines"))
-    checks.append((r"main\.slint \| (\d[\d ]*?) 行", lines_of("crates/host-ui/ui/main.slint"), "main.slint lines"))
+    checks.append((r"main\.slint[^\n]*?(?:\*\*)?(\d[\d ]*?)(?:\*\*)? 行", lines_of("crates/host-ui/ui/main.slint"), "main.slint lines"))
 
     w = ROOT / "crates" / "aui-widgets" / "src" / "lib.rs"
     if w.is_file():
