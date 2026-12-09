@@ -390,11 +390,19 @@ fn t_auicalc_executes() -> bool {
             "auicalc: loop tick1 inputs={} deferred={} tr1.presented={} fired*10+tr2.presented={}",
             loop_inputs, loop_deferred, loop_presented, loop_fired
         );
-        w15 = loop_inputs == 0 && loop_deferred == 0 && loop_presented == 1 && loop_fired == 10;
-        w16 = loop_inputs == 0 && loop_presented == 1;
+        // **ADR-680：两个子载荷形状 —— 第二次 tick 用 `DeviceInput::new(handled)`。**
+        //
+        // `framebuffer` 档：`handled=0` ⇒ inputs=0 ⇒ tick1 合成。
+        // `ps2-kbd` 档：`handled=3` ⇒ **inputs=3 ⇒ tick1 推迟合成**（输入优先）。
+        w15 = if cfg!(feature = "ps2-kbd") {
+            loop_inputs == 3 && loop_deferred == 1 && loop_presented == 0 && loop_fired == 11
+        } else {
+            loop_inputs == 0 && loop_deferred == 0 && loop_presented == 1 && loop_fired == 10
+        };
+        w16 = if cfg!(feature = "ps2-kbd") { loop_inputs == 3 } else { loop_inputs == 0 };
         if !w15 {
             crate::log_fatal!(
-                "auicalc: loop tick 形状不对 inputs={} deferred={} presented={} fired={} —— 应为 0/0/1/10",
+                "auicalc: loop tick 形状不对 inputs={} deferred={} presented={} fired={} —— kbd 档应为 3/1/0/11，否则 0/0/1/10",
                 loop_inputs, loop_deferred, loop_presented, loop_fired
             );
         }

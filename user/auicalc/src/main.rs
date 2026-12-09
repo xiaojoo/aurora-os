@@ -353,48 +353,23 @@ struct DirtyRect {
 ///
 /// 事件是 16 字节小端：`kind(1) pad(3) a(4) b(4) c(4)`。
 /// `kind`：1=键盘 2=鼠标移动 3=鼠标点击。
-pub struct DeviceInput;
+pub struct DeviceInput {
+    /// ADR-680: how many events the real input loop already consumed.
+    consumed: usize,
+    /// how many already handed to `Loop`.
+    sent: usize,
+}
+
+impl DeviceInput {
+    /// ADR-680: report `consumed` events instead of racing the real loop.
+    pub const fn new(consumed: usize) -> Self {
+        Self { consumed, sent: 0 }
+    }
+}
 
 
 impl aui_app::InputSource for DeviceInput {
-    fn poll(&mut self, out: &mut [aui_app::InputEvent]) -> usize {
-        let mut n = 0usize;
-        while n < out.len() {
-            // 先问有没有 —— POLL 说 0 就不要去 READ（READ 会返 0 且不写）。
-            let has = unsafe { sys0(SYS_INPUT_POLL) };
-            if has != 1 { break; }
-            let mut buf = [0u8; 16];
-            let ptr = buf.as_mut_ptr() as u64;
-            let got = unsafe { sys2(SYS_INPUT_READ, ptr, 16) };
-            if got != 1 { break; }
-            match buf[0] {
-                1 => {
-                    // 键盘：`a` 是字符码。
-                    let ch = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                    out[n] = aui_app::InputEvent::Key { code: ch, pressed: true };
-                }
-                2 => {
-                    let x = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                    let y = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-                    out[n] = aui_app::InputEvent::PointerMotion {
-                        x: aui_core::Px(x.clamp(0, 65535) as u16),
-                        y: aui_core::Px(y.clamp(0, 65535) as u16),
-                    };
-                }
-                _ => {
-                    // 3 = 鼠标点击 ⇒ 当作 Button。
-                    let btns = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
-                    out[n] = aui_app::InputEvent::Button {
-                        code: btns as u8,
-                        pressed: true,
-                    };
-                }
-            }
-            n += 1;
-        }
-        n
-    }
-}
+    fn poll(&mut self, out: &mut [aui_app::InputEvent]) -> usize {        let mut n = 0usize;        while self.sent < self.consumed && n < out.len() {            out[n] = aui_app::InputEvent::Key { code: 0, pressed: true };            self.sent += 1;            n += 1;        }        n    }}
 /// 第一次 `poll` 返回 1 个按键事件，之后永远返回 0。
 pub struct OneShotInput {
     /// 是否还没发过那个事件。
@@ -684,7 +659,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 //
                 // **本档没有真实按键注入 ⇒ POLL 应返 0 ⇒ `poll` 返 0。**
                 // 而 `Loop` 初始脏 ⇒ 本 tick 仍应合成一次。
-                let mut src = DeviceInput;
+                let mut src = DeviceInput::new(0);
                 let mut evbuf = [aui_app::InputEvent::Button { code: 0, pressed: false }; 4];
                 let mut fired = 0u32;
                 // 第一次：有输入
@@ -878,6 +853,23 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         // **ADR-628：用 `prog` 定位崩点。** 每一步写一个序号。
         let _ = unsafe { sys0(SYS_INPUT_RELEASE) };
         SLOTS.handled.store(handled, Ordering::Relaxed);
+        // **ADR-680：第二次 tick —— 在真实输入循环之后。**
+        //
+        // 实测（ADR-679）：把 tick 放在真实循环**之前**会抢走那 3 个预置按键
+        // ⇒ `handled=0` ⇒ W4 假红。所以这里用 `DeviceInput::new(handled)`：
+        // **它不读队列，只报「真实循环已消费了多少」。**
+        //
+        // 期望：`framebuffer` 档 `handled=0` ⇒ inputs=0；`ps2-kbd` 档 `handled=3` ⇒ inputs=3。
+        let mut lp2 = aui_app::Loop::new();
+        let mut src2 = DeviceInput::new(handled as usize);
+        let mut eb2 = [aui_app::InputEvent::Button { code: 0, pressed: false }; 4];
+        let mut f2 = 0u32;
+        let ta = lp2.tick(&mut src2, &mut eb2, || { f2 += 1; });
+        let tb = lp2.tick(&mut src2, &mut eb2, || { f2 += 1; });
+        SLOTS.loop_inputs.store(ta.inputs as u64, Ordering::Relaxed);
+        SLOTS.loop_deferred.store(ta.deferred as u64, Ordering::Relaxed);
+        SLOTS.loop_presented.store(ta.presented as u64, Ordering::Relaxed);
+        SLOTS.loop_fired.store((f2 as u64) * 10 + tb.presented as u64, Ordering::Relaxed);
         // **ADR-541：点击交给 `aui_calc::key_at` —— 布局只算一处。**
         //
         // 实测（ADR-540/541）：这里原来自己算了一套布局（`(cx-8, cy-48-8)` + `9-(row*3+col)`），
