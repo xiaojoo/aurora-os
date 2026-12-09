@@ -66,8 +66,8 @@
 |---|---|---|
 | 帧缓冲映射 | memmap 的 Framebuffer 物理段走 hw::MmioRegion(PageFlags::DEVICE,UC-、不缓存、不可执行、不给用户态) | display/frame.rs:5-6 |
 | 双缓冲 | enable_double_buffer() + present();行级脏标记只搬改过的行 | frame.rs:115/128 |
-| 像素写入 | put / put_raw / put_mix(alpha 15级) / fill / get | frame.rs(356 行，16 个 pub fn) |
-| 文本控制台 | Term:字符网格8×19、标题栏、标签页、菜单、设置面板、指针、WinRect/hit_test/win_hit | display/fbcon.rs(5086行,55个pub fn,0处unsafe) |
+| 像素写入 | put / put_raw / put_mix(alpha 15级) / fill / get | frame.rs（**577 行**，16 个 pub fn；实测 2026-12-09） |
+| 文本控制台 | Term:字符网格8×19、标题栏、标签页、菜单、设置面板、指针、WinRect/hit_test/win_hit | display/fbcon.rs（**11 186 行**，55 个 pub fn；实测 2026-12-09）(pub fn,0处unsafe) |
 | 图形设备层 | ModeInfo、GpuKind::from_ids、Bochs/QEMU 寄存器常量 | display/gpu.rs(269行,ADR-239) |
 | 键盘 | PS/2 i8042 + IRQ1,字符环;set_ui_capture / take_ui_key | input/kbd.rs |
 | 鼠标 | PS/2 第二口 + IRQ12,3字节包;pos/buttons/take_click/take_moved;无滚轮、无 IntelliMouse 扩展包 | input/mouse.rs |
@@ -75,7 +75,7 @@
 | **G0.5–G0.7 硬前置（全部已实现）** | 88 SURFACE_CREATE、89 DESTROY、90 HANDLE_SEND、91 RECV、92 EVENT_CREATE、93 EVENT_WAIT、94–97 DISPLAY_* | user.rs:1112/1149/分派臂（【ADR-555 更正】旧注释写的「未实现」已过期）|
 | **输入四号（已全部实现）** | 56 SYS_INPUT_READ、57 POLL、58 GRAB、59 RELEASE | user.rs:6201-6204（【ADR-533 更正】旧表写的「全部 → nosys()」已过期）|
 | 用户态内存/线程/时间 | 64/65 MMAP/MUNMAP、66 MPROTECT、15/84 线程、32 CLOCK_UPTIME、85 PIPE2、14 ASPACE_MAP | user.rs |
-| syscall 总数 | 85 个 pub const SYS_* | user.rs 实测 |
+| syscall 总数 | **95 个 pub const SYS_***（实测 2026-12-09）| user.rs |
 
 > **更正（两次）**：早期草案把 56–59 列为「用户态可用」；随后又改成「实测四条全是 nosys()」。**【ADR-533】第二次也过期了**——实测：四条全部已实现（user.rs:6201-6204）。这是本仓库第四次「文档说未做、实测已做」。**引用任何「未做」之前必须 grep 一遍**。
 >
@@ -579,7 +579,7 @@ kind: KeyDown / KeyUp / Text / PointerMove / PointerDown / PointerUp / Scroll
 
 **A2 的容量硬约束**:SYS_MMAP 单区间上限 64 页 = 256 KiB(mm.rs:2753),1280×800×4 要 1000 页,放不下。所以 A2 只能:(a) 用 256×192×4 = 192 KiB——这是首期唯一能塞进 mmap 的像样尺寸;(b) 或等 §3.2(即前述 §2.2)的表面对象落地。
 
-**中文字形**:kernel/assets/font16x16.hex 实测 **571** 条（`WIDE_CP` 亦为 571 条；fbcon.rs:16 注释里写的 532 已过期，属源码注释待修），font8x16.hex 覆盖 95 个 ASCII。【核对注：原稿写 532，与资产实测 571 不符，已改】这是一份现成的、可复算的位图基线,A1/A2 的中文字形可以先与它逐字比对。
+**中文字形**：位图资产已重构为**正文与界面各一套**（`kernel/assets/font16x16_body.hex` 3 788 行、`font16x16_ui.hex` 3 777 行；ADR-570），与代码里的表由 `check-glyph-assets` 守着一致。**旧的 `font16x16.hex` 571 条已不存在**。
 
 **停止与完成条件**:停止:A0 或 A1 失败 ⇒ 线 A 终止,不影响线 B。完成:A1–A4 全绿,A5 有读数;随后以"线 A 只作验证与对照,线 B 为长期路线"结案(**已裁决:同意此建议**)。
 
