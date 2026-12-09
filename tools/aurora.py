@@ -1070,7 +1070,7 @@ FAT_DEEP_EXPECT = (34336768, "188439830af785f747c4ba12c9c48c19470f5e406c502b0c5a
 # ADR-111 的可写卷：同样按「现算 + 指纹」登记。它只给 `fs-rw` 档用；两块只读真卷与
 # 多级真卷永不以可写方式挂载——它们的 sha256 就是判据。
 FAT_RW_SCRIPT = ROOT / "tools" / "make_fat32_rw.py"
-FAT_RW_EXPECT = (1082368, "a7409aefacd2d30b679009d3b56cc3312e8866e1cdb21e8a57eedac78e734657")
+FAT_RW_EXPECT = (1082368, "23f1105cd5f304d053cc9da7aa87e85ed5ed77a75999775126f132fc4ff2b0f0")
 # L3-C② 的内存夹具卷：11,264 字节，由 `tools/make_fat32_mem.py` 现算（这块卷**不在仓库里**——
 # `.gitignore` 的 `*.img` 把它挡了，而能被配方重新算出来的东西本来就该不进仓库）。
 # 指纹登记在这里，构建前先跑配方脚本：对不上就是"配方与镜像分家"，红在编译之前，
@@ -11322,6 +11322,71 @@ def check_assembly_fresh() -> list[str]:
     return bad
 
 
+def check_rw_manifest() -> list[str]:
+    """**ADR-717**：可写卷的三方对账 —— 清单 ↔ 夹具 ↔ 卷指纹。
+
+    ## 为什么要有这一格（2026-12-09 实测）
+
+    `6eb5840`（12-03 15:41）把清单与夹具同时落成 7,656 字节 —— **一致，但会一起过期**。
+    `a1ee7a0`（ADR-671，12-09 15:06）把 15 组夹具刷成产物（echoargs 7 656 → 742 272，
+    97 倍），**却没动清单** ⇒ `make_fat32_rw.py` 的清单核对当场拒绝，
+    `ensure_fat_rw()` 与 `make_nvme_fat()` 双双返回红，fs-rw / nvme / A3 三处停摆。
+
+    盲区是同一个：清单只与**夹具文件**对账，从不与产物对账。所以 `a1ee7a0` 之前
+    是「过期夹具带着过期清单一起变绿」（可写卷里装的是旧 ECHO.ELF），
+    之后是「造不出卷」。而 `check-assembly-fresh` 只比「夹具 vs 产物」，
+    `check-pkg-manifest` 管的是另一份 `docs/pkg/manifest.json`（hello.elf 那个包）——
+    **没有一道门禁把这三点串起来。**
+
+    ## 三条判据
+
+    1. 清单那条命令的 `path` 必须是 `/w/ECHO.ELF`（换路径就是换被测物）；
+    2. 清单的 `bytes` / `elf_sha256` 必须等于 `kernel/fixtures/echoargs.elf` 的长度与 sha256；
+    3. 用当前夹具**现算**一遍卷，`FAT_RW_EXPECT` 的（长度, sha256）必须对得上。
+
+    第 3 条真跑配方（1 MiB，秒级），所以它咬的是「改了夹具或清单却忘了重钉卷指纹」。
+    """
+    import json
+
+    bad: list[str] = []
+    manifest = ROOT / "docs" / "pkg" / "commands.json"
+    if not manifest.is_file():
+        return [f"缺 {manifest.relative_to(ROOT)}（清单不在位，这道门禁会空转）"]
+    try:
+        cmd = json.loads(manifest.read_text(encoding="utf-8"))["commands"][0]
+    except (ValueError, KeyError, IndexError) as exc:
+        return [f"{manifest.relative_to(ROOT)} 解析不出 commands[0]：{exc}"]
+    if cmd.get("path") != "/w/ECHO.ELF":
+        bad.append(f"清单 path = {cmd.get('path')!r}，期望 '/w/ECHO.ELF'（被测物换了）")
+    if not ECHOARGS_FIXTURE.is_file():
+        bad.append(f"缺 {ECHOARGS_FIXTURE.relative_to(ROOT)}（先跑 python tools/aurora.py build）")
+        return bad
+    data = ECHOARGS_FIXTURE.read_bytes()
+    got = hashlib.sha256(data).hexdigest()
+    if cmd.get("bytes") != len(data) or cmd.get("elf_sha256") != got:
+        bad.append(
+            f"清单与夹具分家：清单 {cmd.get('bytes')} 字节 {str(cmd.get('elf_sha256'))[:12]}，"
+            f"夹具 {len(data)} 字节 {got[:12]}（重钉 docs/pkg/commands.json）"
+        )
+    with tempfile.TemporaryDirectory() as directory:
+        out = Path(directory) / "fat32-rw.img"
+        proc = subprocess.run([sys.executable, str(FAT_RW_SCRIPT), str(out)], cwd=str(ROOT),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            bad.append("make_fat32_rw.py 退出非零：" + (proc.stdout + proc.stderr).strip()[-300:])
+            return bad
+        volume = out.read_bytes()
+    size, sha = FAT_RW_EXPECT
+    vsha = hashlib.sha256(volume).hexdigest()
+    if len(volume) != size or vsha != sha:
+        bad.append(
+            f"卷指纹与 FAT_RW_EXPECT 分家：现算 {len(volume)} 字节 {vsha[:12]}，"
+            f"登记 {size} 字节 {sha[:12]}"
+            "（配方或夹具改了 ⇒ 重钉 tools/aurora.py 的 FAT_RW_EXPECT）"
+        )
+    return bad
+
+
 def check_aurorafs_format() -> list[str]:
     proc = subprocess.run([sys.executable, str(ROOT / "tools" / "aurorafs_verify.py"), "--self-test"],
                           cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
@@ -11377,6 +11442,8 @@ def do_check(elf: Path | None) -> int:
         "check-doc-counts": lambda: check_doc_counts(),
         "check-doc-w-rows": lambda: check_doc_w_rows(),
         "check-assembly-fresh": lambda: check_assembly_fresh(),
+        # **ADR-717**：可写卷的三方对账（清单 ↔ 夹具 ↔ 卷指纹）。
+        "check-rw-manifest": lambda: check_rw_manifest(),
         "check-unsafe": lambda: check_unsafe_registry(),
         "check-crates": lambda: check_crates_listed(),
         "check-module-interfaces": lambda: check_module_interfaces(),
