@@ -39015,3 +39015,27 @@ P2 改 `FAT_RW_EXPECT` 首位 → `NO-FIXTURE(-3)`；还原后 `aurorafs` 档回
 **读数**：`check 55/55`、六档 `build` rc=0、S6 6/6、链#2 72/125 符合。
 本轮改了 `tools/aurora.py`（+84/−16）、`kernel/src/filesystem/aurorafs.rs`（+9/−0）、
 新增 ADR-718 / ADR-719。**完整链的同 ELF 基线仍未建立**（链#2 就是新基线，但它有 53 条不符合待归因）。
+
+
+### §负样本没咬：泄漏注入点不在判据窗口（实测 2026-12-10，ADR-720）
+
+**链#2 里 `泄漏注入被检出: PASS(33) 期望 FAIL(35)`** —— 53 条不符合里唯一"该咬的守卫没咬"的一行。
+
+**复现（改动前）**：`run --features fault-resource-leak` 打出
+`[warn] fault-resource-leak: 已按设计泄漏 1 帧，台账必须抓到`，而
+`t_resource_ledger_balanced -> ok`、ktests **107/107** ⇒ PASS(33)。
+
+**根因**：这条用例验的是 ①账内自洽 `Σlive == Σalloc − Σfree`、②**本用例窗口内** MOD_TEST live 不涨
+（ADR-688 的差分）、③堆台账帧数==映射页数、④无 unknown/violation。
+注入在**启动路径**（`main.rs`）：alloc 与 live 同时 +1 ⇒ ①照旧自洽；发生在窗口之外 ⇒ ②差分看不见。
+**"注入了"与"抓到了"之间没有因果。**
+
+**修法**：注入挪进 `ktests/driver/resource.rs` 的用例窗口（`leak_one_frame_in_window()`，
+在取完 `test_live` 基线之后调用），判定式加 `injected`（注入没做成也算红）；`main.rs` 留路标。
+**没改 ADR-688 的差分语义。**
+
+**读数**：注入档 `t_resource_ledger_balanced -> failed` → `verdict: FAIL`、rc=35（106/107）；
+默认档 `-> ok`、107/106、唯一红格仍是 `t_elf_load_run`；`check 55/55`；两档构建 rc=0。
+**反向控制成立**：同一份代码只差 `--features`，一个红一个绿。
+
+**没做**：整链未重跑（这一行之外其它族不受影响，但新基线没重建）；ADR-718 §6 的族级归因仍在。

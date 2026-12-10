@@ -1045,19 +1045,9 @@ fn stage_fault_injections() {
         exit::finish(exit::Code::Failed);
     }
 
-    // ---- 故障注入（§12.3 R19 的"每道门禁都要有负样本"）：故意泄漏一帧给测试模块，
-    // 台账必须把它报出来。如果 t_resource_ledger_balanced 照样绿，说明泄漏检测是假的。
-    #[cfg(feature = "fault-resource-leak")]
-    {
-        // 这里不能用 unwrap/expect（§2.5 的 lint 门禁），所以把"注入没做成"写成分支
-        if let Ok(leak) = mm::phys_alloc(0, mm::MOD_TEST) {
-            core::mem::forget(leak);
-            crate::log_warn!("fault-resource-leak: 已按设计泄漏 1 帧，台账必须抓到");
-        } else {
-            crate::log_fatal!("fault-resource-leak: 分配失败，注入没有发生（这条构建就没意义了）");
-            exit::finish(exit::Code::BootInvalid);
-        }
-    }
+    // ---- 故障注入 `fault-resource-leak` **不在这里**：负样本必须落在判据的窗口里，
+    // 所以它挪进了 `ktests/driver/resource.rs` 的 `t_resource_ledger_balanced`（ADR-720）。
+    // 放在启动路径时，台账照样自洽、用例差分也看不见它 —— 负样本从未真的咬过。
 }
 
 /// 存储认领、启动循环保护与上一次崩溃的读回。
