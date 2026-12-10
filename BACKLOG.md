@@ -39485,3 +39485,19 @@ HEAD `8beba7b`、树干净。对照链#4（92/33）：**+10 转绿，无新红�
 `t_l0_l1_mlp` 5→9 跑红（`drain_reap_for` 1 秒上限被算成判据失败）。已更正：收尾照做、只打日志，
 不入判据；更正后注入档仍 `FAIL(35)`、默认档 108/108。链#6 里 `fat32-probe,handles,fault-handle-proc-count`
 仍 HANG（run-23977）⇒ 那条挂死另有原因，与 mlp 无关。
+
+**A/B 判别（2026-12-11，决定性）**：
+
+| 组合 | mlp 之后 |
+|---|---|
+| `fat32-probe,handles`（**无注入**） | `t_l0_l1_mlp -> ok` → `reap: 窗口内没看到回收 released=133→133 窗口内 tick 166→166` → **停住** |
+| `fat32-probe,handles,fault-handle-proc-count` | `t_l0_l1_mlp -> failed` → 停住 |
+
+⇒ **HANG 与注入无关**：无注入也挂。是 **`fat32-probe,handles` 组合本身**的问题——
+mlp 之后的下一条在 `drain_reap` 窗口里等不到回收（警告那行就是 `drain_reap_for` 打的），随即静默停。
+`S1句柄进程计数不筛选必须红` 的 `CONTENT-MISMATCH(-1)` **搭了这个便车**，不是负样本失效；
+`fault-handle-proc-count` 单独档（handles,fault-…）是干净 `FAIL(35)`（ADR-732 已验）。
+
+**下一轮**：在 `fat32-probe,handles` 组合上定位"mlp 之后下一条"（仍是 `t_lazy_as_owner`）为什么在
+`drain_reap` 窗口等到 tick 不动（`tick 166→166`：**tick 本身停了**，不是回收慢）。
+tick 停 = 时钟/中断在该上下文停了——这比"残留任务"更根本，12 个 HANG 很可能同因。
