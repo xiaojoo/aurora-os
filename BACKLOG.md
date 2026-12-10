@@ -39297,3 +39297,16 @@ GREEN normal：
 `handles` 档实测上移 **24** 页后该格转真：
 `修復計數=+2 区間外仍殺=true 取指仍殺=true`。但该档仍有 **`退出回基线=false`、`持页=false`** 两格红
 （3/3 复现）——与本修法无关的第二层，留给下一轮（先看这两格在别的档里是否为真，以区分"档内噪声"与"真漏"）。
+
+**第二层打点（ADR-727 续二）**：加一行 `demand-zero(P5b)` 拆开 `back` 的六个合取（不改原行格式）。
+`handles` 档读数：
+
+```
+mapped1=true mapped2=true res1=true res2=true regions=2 reg0=2 ledger=true viol=false
+```
+
+**`drop(r2)` 之后 base1/base2 仍映射、仍保留** ⇒ `back=false` 与 `holds_one=false` 同源。
+`regions==reg0`、`ledger=true` ⇒ 槽数与台账都自洽，**不是记账错**。
+最可疑：`LazyHandle::drop → lazy_release` 只解映射 `filled` 位标过的页 ——
+若 `demand_zero_try` 填页后**没把 `filled` 记上**，页就永远留着（映射 + 帧 + 保留）。
+下一轮第一步：读 `demand_zero_try` 的填充路径，核对 `r.filled |= 1 << i` 是否在**每一条**成功填充分支上。

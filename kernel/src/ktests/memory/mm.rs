@@ -1564,6 +1564,13 @@ fn t_demand_zero() -> bool {
         && mm::lazy_region_count() == reg0
         && t.sum_live == t.sum_alloc - t.sum_free
         && !t.violation;
+    // **ADR-727 第二层打点**：`back` 是六个合取，红了要能分开看（不改原行格式）。
+    crate::log_info!(
+        "demand-zero(P5b): mapped1={} mapped2={} res1={} res2={} regions={} reg0={} ledger={} viol={}",
+        mm::is_mapped(base1), mm::is_mapped(base2), mm::is_reserved(base1),
+        mm::is_reserved(base2), mm::lazy_region_count(), reg0,
+        t.sum_live == t.sum_alloc - t.sum_free, t.violation
+    );
     crate::log_info!(
         "demand-zero(P5): 修复计数=+{} 首读全0={} 区间外仍杀={} copy不修={} 取指仍杀={} 竞争填充={} 输家还帧={} 独占账回0={} 退出回基线={} 就位={} 发令={} 回执={} 持页={} ack={}",
         mm::demand_zero_count() - dz0,
