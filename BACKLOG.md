@@ -39501,3 +39501,23 @@ mlp 之后的下一条在 `drain_reap` 窗口里等不到回收（警告那行�
 **下一轮**：在 `fat32-probe,handles` 组合上定位"mlp 之后下一条"（仍是 `t_lazy_as_owner`）为什么在
 `drain_reap` 窗口等到 tick 不动（`tick 166→166`：**tick 本身停了**，不是回收慢）。
 tick 停 = 时钟/中断在该上下文停了——这比"残留任务"更根本，12 个 HANG 很可能同因。
+
+**tick 为什么停（本会话最后一刀，方向已钉）**：`drain_reap_for` 里
+
+```rust
+if !timer_was_running {
+    apic::timer_start().ok();   // ← 失败被吞（AGENTS：关键路径禁止吞错）
+}
+```
+
+`窗口内 tick 166→166` = 窗口里**一个 tick 都没到**：要么 `timer_start()` 失败被 `.ok()` 吞，
+要么 `timer_running()` 判真而 RTE 实际已屏蔽。IF 虽被 `with_interrupts` 置起，**时钟不走时一切
+"按 tick/有界等待"都是无限等待**；`drain_reap_for` 用 TSC 兜底返回 false，而紧随的
+`t_lazy_as_owner` 在同样的无时钟环境里静默停死。
+
+**下一轮三行仪器（不改判据）**：
+1. `timer_start()` 的 Result 打出来（去掉 `.ok()`）；
+2. `drain_reap_for` 窗口前后各打一次 `timer_running()`；
+3. 在 `t_lazy_as_owner` 的 `init_boot_task/start_workers` 前后各打一次 `ticks_of(0)` 与 IF 状态。
+若确认是"timer 没起"，修法是让**启动失败可见并回退到"用 TSC 计时的等待"**，而不是让失败静默成挂死。
+12 个 HANG 很可能都是这一条的变体（"等 tick"在不同的等待点上永远等不到）。
