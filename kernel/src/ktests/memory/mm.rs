@@ -1580,6 +1580,11 @@ fn t_demand_zero() -> bool {
         mm::lazy_find(base2)
     );
     crate::log_info!(
+        "demand-zero(P5d): span1={:?} span2={:?}",
+        mm::reserved_span(base1),
+        mm::reserved_span(base2)
+    );
+    crate::log_info!(
         "demand-zero(P5): 修复计数=+{} 首读全0={} 区间外仍杀={} copy不修={} 取指仍杀={} 竞争填充={} 输家还帧={} 独占账回0={} 退出回基线={} 就位={} 发令={} 回执={} 持页={} ack={}",
         mm::demand_zero_count() - dz0,
         first_zero && filled_1,

@@ -656,6 +656,13 @@ fn reserved_end(va: u64) -> u64 {
     reserved_range(va).map_or(0, |r| r.1)
 }
 
+/// **ADR-729 打点**：`va` 落在哪条保留里（`(base, end)`）——判据要能说"谁登记了它"。
+/// 只读查询；ktests 用（不产生新的环内边）。
+pub(crate) fn reserved_span(va: u64) -> Option<(u64, u64)> {
+    let _g = vmm();
+    reserved_range(va)
+}
+
 /// 归还一段 VA 保留。**只有当整条保留里一页都没有映射了才真的放手**。
 ///
 /// 这条检查不是洁癖：今天保留与映射大多是 1:1，但"保留 5 页只映射 4 页"
