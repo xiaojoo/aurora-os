@@ -1926,7 +1926,21 @@ pub fn current_effective_flags(va: u64) -> Option<EffectiveFlags> {
     }
     // SAFETY: 只读 CR3（ring0 特权读），不写状态、不取锁；原语只动 rax，不碰栈与标志。
     let root = unsafe { aspace_cr3_read() };
-    effective_flags_in(root, va)
+    let f = effective_flags_in(root, va);
+    // **ADR-725 打点（打点整体在 mm 内部 ⇒ 零新增环内引用）**：
+    // 用户页「读不到」时把当时的地址空间身份打出来 —— 这样才能分清是
+    // 「读的一刻不在 boot AS」还是「boot AS 里那页没了」。只打前 8 次。
+    if f.is_none() && va >= USER_VA_BASE {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 {
+            crate::log_info!(
+                "mm: 用户页无映射 va={:#x} aslot={:?} cr3={:#x}（第 {} 次）",
+                va, as_slot_of_cr3(root), root, n
+            );
+        }
+    }
+    f
 }
 
 /// 按**槽号**读另一张 AS 里某个 VA 的生效位（P5c-3：15/16 号要校验 entry 可执行、
