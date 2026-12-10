@@ -3237,6 +3237,12 @@ pub fn lazy_new(pages: usize, owner: ModuleId) -> Option<LazyHandle> {
             // 它才是这段 VA 将来真正会被访问时所在的地址空间。
             let as_slot = current_as_slot().unwrap_or(u16::MAX);
             *r = LazyRegion { used: true, base: va.0, pages: pages as u16, filled: 0, owner, as_slot, frames: [0; MAX_LAZY_PAGES] };
+            // **ADR-729 打点**：>=16 页的区间只可能是用户程序 mmap 建的 —— 建出来就记一笔，
+            // 好和后面"残留区间"的基址对上号（零环内边）。
+            if pages >= 16 {
+                crate::log_info!("lazy_new: base={:#x} pages={} as_slot={:?} slot={}",
+                    va.0, pages, as_slot, i);
+            }
             return Some(LazyHandle { slot: i as u16 });
         }
     }

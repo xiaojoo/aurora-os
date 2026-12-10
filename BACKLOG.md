@@ -39363,3 +39363,19 @@ P5d: span1 = (0x100102000, 0x100106000)   span2 = (0x100106000, 0x100108000)
 **下一轮唯一目标**：找出**谁建了这条 16 页惰性区间**（`handles` 档、先于 demand-zero 的用例；
 嫌疑是某处 `mmap(16 页)`），以及它的保留为什么被回收而表项没摘 ——
 `reserved_span` / `lazy_find` 两个只读查询已就位（`mm::reserved_span`，ktest 用，零环内边）。
+
+**创建者定位（ADR-729 续）**：在 `lazy_new` 里对 `pages>=16` 打建日志，`handles` 档一跑即点名：
+
+```
+[test] 0x0000047a t_ahci_claim -> ok
+[info] 0x0000047b lazy_new: base=0x100102000 pages=16 as_slot=65535 slot=0   ← 16 页区间的诞生
+[info] 0x0000047c..0x47f lazy_new: base=0x100112000 pages=32/48/56/60/62/63/64 slot=1
+[test] 0x00000488 t_heapprobe_heap -> ok                                     ← 建它的用例
+```
+
+**⇒ 那条 16 页惰性区间是 `t_heapprobe_heap` 的初始堆**；后面同一基址上页数一路涨是它的堆增长序列。
+它在用例**报 ok 之后仍留在表里**（`used`），而 VA 已被回收重发。
+
+**下一轮唯一目标**：查 `t_heapprobe_heap` 收场/进程退出时这条区间为什么没被 `lazy_release`
+（它在不在任务的 owned 集合里？退出路径走的是哪一条？`revoke_task` 只管句柄表）。
+判据仍是现成的：同一条 VA 上 `lazy_find` 与 `reserved_span` 的前后快照。
