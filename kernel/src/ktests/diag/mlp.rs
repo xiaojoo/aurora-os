@@ -132,7 +132,13 @@ fn t_l0_l1_mlp() -> bool {
     let n3 = got_b == REF_OUT2;
     // N4：两实例各跑 3 轮，每轮相同
     let n4 = a_det == 1 && b_det == 1 && a_r == 3 && b_r == 3;
-    let ok = n1 && n2 && n3 && n4;
+    // **ADR-732**：判据之后必须把两个实例收干净 —— 失败时它们可能仍 Runnable，
+    // 留下可运行任务会把下一条用例（t_lazy_as_owner 等空闲）拖死（实测 HANG 链）。
+    let _ = crate::sched::terminate_task(ta);
+    let _ = crate::sched::terminate_task(tb);
+    let drained = crate::ktests::common::drain_reap_for(ta)
+        && crate::ktests::common::drain_reap_for(tb);
+    let ok = n1 && n2 && n3 && n4 && drained;
     crate::log_info!(
         "mlp-l0l1: N1 都跑完={} | N2 A={:?} 期望{:?} ⇒ {} | N3 B={:?} 期望{:?} ⇒ {} | N4 各{} 轮稳定 A={} B={} ⇒ {}",
         n1, got_a, REF_OUT1, n2, got_b, REF_OUT2, n3, a_r, a_det, b_det, ok

@@ -39472,3 +39472,11 @@ HEAD `8beba7b`、树干净。对照链#4（92/33）：**+10 转绿，无新红�
 与 ADR-685/686/687 的残留任务同族。**修法方向**：让注入"干净地红"（mlp 的配额判据在计数偏大时
 直接返回 false 前把自家 worker 收干净），或让等待有空闲超时并在超时后报 HANG 而非静默。
 下一轮二选一，优先前者（不动等待原语）。
+
+### §mlp 判据后收干净两个实例（ADR-732，实测 2026-12-11）
+
+缺口：`t_l0_l1_mlp` 只在 spawn 早退分支收尾，**正常判定路径不 terminate 两个实例** ⇒ N1 失败时
+留下 Runnable 任务，下一条（`t_lazy_as_owner`）等空闲被拖死（静默 HANG）。
+修法：`ok` 之前 `terminate_task(ta/tb) + drain_reap_for ×2`，`drained` 并入判据。
+**读数**：`--features handles,fault-handle-proc-count` → `verdict: FAIL / qemu-exit=35`（此前 300s HANG）。
+未做：其余 11 个 HANG 是否同级联未核；mlp 非注入档的 5 跑红未查。
