@@ -6752,7 +6752,15 @@ pub enum LoadError {
     /// 段不是从页边界开始。支持它要做"半个页属于这个段、另半个属于那个段"的处理，
     /// 而本版本没有那种处理；明确拒绝而不是悄悄把整页都给出去（那多给了权限）。
     SegmentNotPageAligned { va: u64 },
-    /// 目标 VA 已经被登记或被映射：两个容器不能抢同一段地址
+    /// 目标 VA 落在一条**已登记的保留**里（ADR-721：与「已映射」分开报）。
+    ///
+    /// 这是「顺序决定红绿」那一族的实际形状：前一个容器还没放手，后一个就来要同一段。
+    VaReserved { va: u64, res_base: u64, res_end: u64 },
+    /// 目标 VA 在**当前地址空间**里已经映射、且没有覆盖它的保留（防御分支）。
+    ///
+    /// `map` 直铺不登记保留时才会走到；它说明有人绕过 `reserve_va_at` 铺了页。
+    VaMapped { va: u64 },
+    /// 目标 VA 不能登记（参数不成立 / 保留表满 / 分配器未就绪）。
     VaTaken { va: u64 },
     /// `elf::parse` 已经保证 `offset + filesz <= 文件长度`，所以取不到这段切片
     /// **只可能是解析器与加载器对同一份字节的判断不一致**。那种不一致必须报出来，
@@ -6819,8 +6827,12 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
             // 零长度段（`memsz == 0`）不需要映射，也不该登记一段空保留
             continue;
         }
-        if !mm::reserve_va_at(seg.vaddr, pages as usize) {
-            return Err(LoadError::VaTaken { va: seg.vaddr });
+        match mm::reserve_va_at_checked(seg.vaddr, pages as usize) {
+            Ok(()) => {}
+            Err(mm::VaDenied::Reserved { va, res_base, res_end }) =>
+                return Err(LoadError::VaReserved { va, res_base, res_end }),
+            Err(mm::VaDenied::Mapped { va }) => return Err(LoadError::VaMapped { va }),
+            Err(_) => return Err(LoadError::VaTaken { va: seg.vaddr }),
         }
         // ADR-098：这一段是从**全局**表里占的，关会话时得有人放手 ⇒ 记账。
         let _ = note_va_current(seg.vaddr);
@@ -6892,7 +6904,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
     // ADR-098：栈那两页（guard + 数据）也是全局保留，一起记上。
     let _ = note_va_current(swin.0);
     if mm::is_mapped(swin.0) {
-        return Err(LoadError::VaTaken { va: swin.0 });
+        return Err(LoadError::VaMapped { va: swin.0 });
     }
     let stack_va = swin.0 + mm::PAGE as u64;
     let sf = mm::phys_alloc(0, MOD_USER).map_err(LoadError::Mm)?;
@@ -7263,6 +7275,8 @@ pub fn debug_load(e: LoadError) -> [u8; 96] {
         LoadError::SegmentOutsideWindow { .. } => "SegmentOutsideWindow",
         LoadError::ImageInDynamicRegion { .. } => "ImageInDynamicRegion",
         LoadError::SegmentNotPageAligned { .. } => "SegmentNotPageAligned",
+        LoadError::VaReserved { .. } => "VaReserved",
+        LoadError::VaMapped { .. } => "VaMapped",
         LoadError::VaTaken { .. } => "VaTaken",
         LoadError::FileSliceGone { .. } => "FileSliceGone",
         LoadError::Elf(_) => "Elf(<detail>)",
@@ -7286,7 +7300,9 @@ pub fn describe_load(e: LoadError) -> &'static str {
         LoadError::SegmentOutsideWindow { .. } => "段不在加载器的用户窗口里",
         LoadError::ImageInDynamicRegion { .. } => "固定段落在了动态分配区里（分区规则拒绝）",
         LoadError::SegmentNotPageAligned { .. } => "段不是从页边界开始",
-        LoadError::VaTaken { .. } => "目标 VA 已被登记或已映射",
+        LoadError::VaReserved { .. } => "目标 VA 落在已登记的保留里（前一个容器还没放手）",
+        LoadError::VaMapped { .. } => "目标 VA 已在当前地址空间映射，但没有保留覆盖它",
+        LoadError::VaTaken { .. } => "目标 VA 不能登记（参数不成立 / 保留表满 / 未就绪）",
         LoadError::FileSliceGone { .. } => "解析器与加载器对文件长度的判断不一致",
     }
 }

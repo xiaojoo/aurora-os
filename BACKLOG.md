@@ -39039,3 +39039,62 @@ P2 改 `FAT_RW_EXPECT` 首位 → `NO-FIXTURE(-3)`；还原后 `aurorafs` 档回
 **反向控制成立**：同一份代码只差 `--features`，一个红一个绿。
 
 **没做**：整链未重跑（这一行之外其它族不受影响，但新基线没重建）；ADR-718 §6 的族级归因仍在。
+
+
+### §把 VaTaken 拆开：第一跑就点出真因（实测 2026-12-10，ADR-721）
+
+ADR-718 §5 的欠账：`reserve_va_at` 把「已登记」与「已映射」合成一个 bool，只能靠 warn 反推，
+而那串 warn 已被 ADR-718 证成正常噪声。
+
+**落地**：`mm::VaDenied{Reserved{va,res_base,res_end}, Mapped, Invalid, NotReady, Full}`
++ `reserve_va_at_checked()`（`reserve_va_at` 保留为包装，既有调用方不动）；
+`reserved_end` 重构成 `reserved_range() -> Option<(base,end)>`（扫描逻辑只剩一份）；
+`LoadError::VaTaken` 拆成 `VaReserved` / `VaMapped` / `VaTaken`（兜底），短名与人话同步。
+
+**第一跑读数（最重要）**：默认档那条既有失败的失败行从"目标 VA 已被登记或已映射"变成
+**"目标 VA 落在已登记的保留里（前一个容器还没放手）"** ⇒ 是 **`VaReserved`**。
+**并纠正 ADR-718 §1 的一句推理**：「第二块没有 warn ⇒ 那次 release_va 成功了」——
+"没有 warn"只证明没被拒绝，不证明发生过 drop；**保留仍在 ⇒ 第二块的 `Mapping` 从未 drop**
+（持有它的 `Loaded`/`OwnedSet` 没收）。根因从"回收路径拒绝"收窄到"谁持有第二个 Mapping"。
+
+**新用例 `t_va_denied_reasons`**（memory/mm.rs 三格：同基址再要 ⇒ Reserved 且区间对 / 未对齐 ⇒ Invalid /
+放掉后可再要）：`va-denied: Reserved=true Invalid=true 放掉=true 再要=true ⇒ true`；
+ktests 107 → **108**，唯一红格仍是 `t_elf_load_run`。
+**变异**：`Reserved` 误报成 `Mapped` ⇒ `Reserved=false` ⇒ 用例红；按字节还原（sha 核对）后复绿。
+**`Mapped` 没有构造样本**：`map()` 直铺不登记、`release_va` 在页映射时拒绝 ⇒ 只能由分配器错误制造。
+
+**接口与棘轮**：`check-module-interfaces` 抓到两条 public_api 漏登记与
+`sched->memory 261 > 259`。补两条登记 + **棘轮 259 → 261**（在 TOML 里写明"登记过的一次增长、
+没有删掉任何既有站点"；ADR-044 §51 明确拒绝只登记上界）。`check-interface-change` 要求 ADR 同批 ⇒
+本 ADR 与实现同批。
+
+**读数**：`check 55/55`；默认档 108/107（唯一红 `t_elf_load_run`，已指名 VaReserved）。
+**没做**：auicalc 的第二个 Mapping 为什么没人 drop；`Mapped` 的样本；整链重跑（新基线未建）。
+
+
+### §t_elf_load_run 结在 auicalc 用例不收场（实测 2026-12-10，ADR-722）
+
+**默认档第一次 108/108、PASS(33)**（连跑两次一致）。`t_elf_load_run` 那条挂了一整天的红没了。
+
+**链条**：`t_auicalc_executes` 的等待循环等到 `Done | Free` 就退出，而 **`Done` 还没被 reaper 收**
+⇒ `owned.n > 0`，14 条映射（2+9+2 段 + 栈）仍挂在任务名下 ⇒ 容器 VA 保留不放。
+**无显示档（默认档走的就是它）根本没有 `terminate_task`**；显示档调了但不等 `drain_reap_for`。
+紧随的 `t_elf_load_run` 来要同一段 ⇒ `VaReserved`（ADR-721 的仪器指名的）。
+`MAX_OWNED=24`、14<24 ⇒ 不是容量溢出；`terminate_task`/`release_owned` 本身没错，**只是这条用例从没走到**。
+
+**修法**：`retire_task(t)` = `terminate_task` + `drain_reap_for` + 日志，两个返回点并入判定
+（收不了场就是红）。与 `elf.rs` 收尾同形。
+
+**读数**：
+```
+默认档 ×2：收尾 保留=12 owned=0 drained=true / t_elf_load_run -> ok / 108/108 / PASS(33)
+fs-rw   ：收尾 保留=22 owned=0 drained=true / elf_load ok / 206/205/1
+          唯一红格 t_lazy_as_owner —— 既有间歇（12-08 run-22792…22804、链#2 run-23459/23473 都红过；
+          run-23252/23383 绿），不是本片引入
+check   ：55/55
+```
+**顺带修好**：fs-rw 从 205/203（2 红）→ 206/205（1 红）：`t_heapprobe_heap` / `t_user_sse` 的
+`VaTaken` 与 elf_load 同因，一起好了。
+
+**没做**：`t_lazy_as_owner` 间歇、nvme 档 auicalc 的 `done=0`（另一族）、framebuffer 档未验、
+整链未重跑（新基线未建）、13 个 HANG 未归因。

@@ -618,8 +618,8 @@ pub fn region_count() -> usize {
 // 会把同一段 VA 各自当成空闲发出去（双重记账）。现场与实测见 §6.3 的 VA 保留那一节。
 // 保留区间现在由 `Mapping::drop` 按**包含**关系放手（见 `release_va_locked`）。
 
-/// `va` 落在某条保留里时返回该保留的末（不含），否则 0
-fn reserved_end(va: u64) -> u64 {
+/// `va` 落在某条保留里时返回 `(base, end)`；ADR-721 起两因要分开报。
+fn reserved_range(va: u64) -> Option<(u64, u64)> {
     let st = s();
     // **与 `release_va_locked` 同一套位图批扫**（ADR-207）。
     //
@@ -644,11 +644,16 @@ fn reserved_end(va: u64) -> u64 {
             let i = w * 64 + b;
             let r = &va_res_slice()[i];
             if va >= r.base && va < r.base + r.len {
-                return r.base + r.len;
+                return Some((r.base, r.base + r.len));
             }
         }
     }
-    0
+    None
+}
+
+/// `va` 落在某条保留里时返回该保留的末（不含），否则 0
+fn reserved_end(va: u64) -> u64 {
+    reserved_range(va).map_or(0, |r| r.1)
 }
 
 /// 归还一段 VA 保留。**只有当整条保留里一页都没有映射了才真的放手**。
@@ -963,25 +968,53 @@ fn alloc_va_range_in(start: u64, top: u64, pages: usize) -> Option<VirtAddr> {
 /// 两道检查都不可省：①不与任何已登记区间重叠；②区间内一页都没映射。
 /// 只留②的话会走到 `map` 的 `AlreadyMapped`，那仍然是失败，但已经装好的前几页
 /// 要回滚第二遍——把"拒绝"放在登记这一步，回滚就只有没登记的那几种情况。
-pub fn reserve_va_at(base: u64, pages: usize) -> bool {
+/// **ADR-721**：`reserve_va_at` 的失败原因 ——「已登记」与「已映射」必须分开报。
+///
+/// 之前两个条件合成一个 `false`，串口只能说"已被登记或已映射"，ADR-715/716 只能靠
+/// warn 行反推 —— 而那行 warn 本身是多块 drop 的正常形状（ADR-718）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VaDenied {
+    /// 区间落在一条已登记的保留里。
+    Reserved { va: u64, res_base: u64, res_end: u64 },
+    /// 某一页已映射、且没有覆盖它的保留（防御分支：`map` 直铺不登记时才会走到）。
+    Mapped { va: u64 },
+    /// 参数不成立（零长度 / 未对齐 / 溢出）。
+    Invalid,
+    /// 保留表或分配器还没起来。
+    NotReady,
+    /// 保留表满了。
+    Full,
+}
+
+pub(crate) fn reserve_va_at_checked(base: u64, pages: usize) -> Result<(), VaDenied> {
     if pages == 0 || (base % PAGE as u64) != 0 {
-        return false;
+        return Err(VaDenied::Invalid);
     }
     let _g = vmm();
     if !s().ready.load(Ordering::Relaxed) {
-        return false;
+        return Err(VaDenied::NotReady);
     }
     let want = pages as u64 * PAGE as u64;
     if VirtAddr::new(base).is_none() || base.checked_add(want).is_none() {
-        return false;
+        return Err(VaDenied::Invalid);
     }
     for k in 0..pages {
         let va = base + (k as u64) * PAGE as u64;
-        if reserved_end(va) != 0 || is_mapped(va) {
-            return false;
+        if let Some((res_base, res_end)) = reserved_range(va) {
+            return Err(VaDenied::Reserved { va, res_base, res_end });
+        }
+        if is_mapped(va) {
+            return Err(VaDenied::Mapped { va });
         }
     }
-    register_va(base, want)
+    if !register_va(base, want) {
+        return Err(VaDenied::Full);
+    }
+    Ok(())
+}
+
+pub fn reserve_va_at(base: u64, pages: usize) -> bool {
+    reserve_va_at_checked(base, pages).is_ok()
 }
 
 /// 在 VMM 锁里跑一段。**为什么要把锁交给调用方而不是塞进某个具体操作里**：

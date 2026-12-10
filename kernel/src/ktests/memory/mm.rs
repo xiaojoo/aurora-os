@@ -3526,3 +3526,37 @@ fn t_mm_phys_cover() -> bool {
 }
 #[cfg(feature = "handles")]
 ktest!(KT_MM_PHYS_COVER, t_mm_phys_cover);
+
+
+/// **ADR-721**：`reserve_va_at` 的两因必须分得开 ——「已登记」与「已映射」各报各的。
+///
+/// 三格：①先占一段再在同一基址要一次 ⇒ 必须报 `Reserved` 且带回保留区间；
+/// ②未对齐基址 ⇒ 必须报 `Invalid`；③放掉之后同一基址必须能再要（证明不是「永远拒绝」）。
+fn t_va_denied_reasons() -> bool {
+    let Some(v) = mm::alloc_va_range(2) else {
+        crate::log_fatal!("va-denied: alloc_va_range(2) 失败，用例前提不成立");
+        return false;
+    };
+    let span = 2 * mm::PAGE as u64;
+    let reserved_ok = matches!(
+        mm::reserve_va_at_checked(v.0, 1),
+        Err(mm::VaDenied::Reserved { res_base, res_end, .. })
+            if res_base == v.0 && res_end == v.0 + span
+    );
+    let invalid_ok = matches!(
+        mm::reserve_va_at_checked(v.0 + 1, 1),
+        Err(mm::VaDenied::Invalid)
+    );
+    let released = mm::release_va(v.0);
+    let again = mm::reserve_va_at(v.0, 1);
+    if again {
+        let _ = mm::release_va(v.0);
+    }
+    let ok = reserved_ok && invalid_ok && released && again;
+    crate::log_info!(
+        "va-denied: Reserved={} Invalid={} 放掉={} 再要={} ⇒ {}",
+        reserved_ok, invalid_ok, released, again, ok
+    );
+    ok
+}
+ktest!(KT_VA_DENIED, t_va_denied_reasons);

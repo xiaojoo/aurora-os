@@ -13,6 +13,24 @@
 
 use crate::ktest;
 
+/// **ADR-722**：本用例收场必须把任务名下的映射真的放掉。
+///
+/// 等待循环等的只是 `Done | Free`：`Done` 还没被 reaper 收，`owned` 里那 14 条映射
+/// （含 auicalc 段 1 的第二块）仍挂在任务名下，容器的 VA 保留也还在。
+/// 下一个 `load`（默认档就是 `t_elf_load_run`）立刻来要同一段 ⇒ `VaReserved` ——
+/// 红绿因此由链接顺序决定（ADR-718 §4 那类判据）。
+fn retire_task(t: usize) -> bool {
+    let _ = crate::sched::terminate_task(t);
+    let drained = crate::ktests::common::drain_reap_for(t);
+    crate::log_info!(
+        "auicalc: 收尾 保留={} owned={} drained={}",
+        crate::mm::reservation_count(),
+        crate::sched::owned_of(t),
+        drained
+    );
+    drained
+}
+
 /// ## 证什么
 ///
 /// 实测三件事：
@@ -502,7 +520,9 @@ fn t_auicalc_executes() -> bool {
             crate::log_fatal!("auicalc: 无 framebuffer 时应全返 E_NOSYS(-18)，surface={} early={}", surface, present_early);
         }
         crate::log_info!("auicalc: V1={} V2={}（无显示档）⇒ {}", v1, v2, v1 && v2);
-        return v1 && v2;
+        // **ADR-722**：先收干净再返回（见 `retire_task` 的注释）。
+        let retired = retire_task(t);
+        return v1 && v2 && retired;
     }
     // ---- V2：U1 表面创建成功
     let v2 = surface > 0;
@@ -624,9 +644,11 @@ fn t_auicalc_executes() -> bool {
     //   ③ 内核侧 `surface::destroy` ⇒ 程序退出后句柄已无效，resolve 拿不到。
     //
     // 所以**销毁必须在程序退出之前、由程序自己发起**。
-    crate::sched::terminate_task(t);
+    // **ADR-722**：终止之后还要等回收（`drain_reap_for` 保证 `owned` 真的归零，
+    // 否则容器的 VA 保留留给下一个 `load`）。
+    let retired = retire_task(t);
     // **V1/V4 不计入本片返回值**：V1 依赖 present 返回，而它挂住了。
-    v2 && v3 && w1 && w2 && w3
+    v2 && v3 && w1 && w2 && w3 && retired
 }
 ktest!(KT_AUICALC, t_auicalc_container);
 
