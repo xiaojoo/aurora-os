@@ -39379,3 +39379,19 @@ P5d: span1 = (0x100102000, 0x100106000)   span2 = (0x100106000, 0x100108000)
 **下一轮唯一目标**：查 `t_heapprobe_heap` 收场/进程退出时这条区间为什么没被 `lazy_release`
 （它在不在任务的 owned 集合里？退出路径走的是哪一条？`revoke_task` 只管句柄表）。
 判据仍是现成的：同一条 VA 上 `lazy_find` 与 `reserved_span` 的前后快照。
+
+**退出路径不调 `lazy_release`（结构性的，ADR-729 结论）**：
+
+- `sys_mmap`：`lazy_new` 之后 **`core::mem::forget(h)`** —— 注释写明"柄交给表持有、活到 munmap"；
+- 全仓**唯一**释放路径是 `sys_munmap → lazy_free_at`（grep 只有这一处）；
+- **进程退出/`revoke_task` 都不碰惰性区间**（revoke 只清句柄表）。
+
+⇒ **"mmap 了但没 munmap 就退出"的区间永远留在表里**（16 页的 heapprobe 初始堆正是如此：
+它是进程的堆，活着不 munmap，退出没人替它收；VA 被回收重发后就成了别人头上的残留区间）。
+这不是某个用例的收场疏忽，是**内核缺口**：惰性区间没有"随进程退出"的释放路径。
+
+**两条修法（下一轮二选一）**：
+① 内核：给惰性区间记**进程/task 归属**，退出路径统一 `lazy_release`（`as_slot`/`owner` 都太粗，
+要新记一个 task id 或在 `set_aspace` 时绑定）；
+② 产品：heapprobe 退出前 munmap 自己的堆（最小改动，但**内核缺口仍在**，别的程序照样能漏）。
+倾向 ①：这是"进程生命周期"该有的语义；②只能让这两条用例转绿。
