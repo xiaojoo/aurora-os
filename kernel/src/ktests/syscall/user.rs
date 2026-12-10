@@ -2034,6 +2034,8 @@ ktest!(KT_SOCKET_REFCOUNT, t_socket_refcount);
 /// 5. 收场干净。
 #[cfg(feature = "handles")]
 fn t_lazy_as_owner() -> bool {
+    // **ADR-734**：入口即打 —— 验证它到底有没有被跑批器调到（挂死点在 mlp 之后）。
+    crate::log_info!("lazyas: enter");
     use crate::mm;
     let mut ok = true;
     crate::sched::init_boot_task();

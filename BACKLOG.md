@@ -39535,3 +39535,15 @@ if let Err(e) = apic::timer_start() { log_warn!("reap: timer_start 失败 …") 
 ③ timer 起不来（无失败日志）。**挂死点精确定位在：mlp 的 drain 警告之后、下一条用例第一行输出之前。**
 下一轮：在 `t_lazy_as_owner` 的**第一行之前**插打点（函数入口即打），看它是否根本没被调；
 若没被调，问题在 **ktest 跑批器**（`testing/ktest.rs` 的调度/收尾），不在用例。
+
+**ADR-734：挂死不在用例里，在跑批器（决定性）**：
+
+在 `t_lazy_as_owner` 第一行加 `log_info!("lazyas: enter")`，跑 `fat32-probe,handles`：
+**`enter` 一次都没打**；串口尾部是 `[test] t_l0_l1_mlp -> ok` **之后**的
+`reap: 窗口内没看到回收 released=133→133 tick 165→165`（这条来自**跑批器的用例间收尾 drain**，
+不是 mlp 的——mlp 先返回才打 `[test]`），然后串口再无输出。
+
+⇒ **12 个 HANG 的形状是同一个：跑批器在"上一条 `[test]` 打完、下一条入口之前"停住。**
+不是任何用例内部的问题；此前三假设（mlp 残留/注入/timer 失败）全否与此一致。
+**下一轮唯一入口**：`kernel/src/testing/ktest.rs` 的跑批循环——`[test]` 行是谁打的、之后到
+下一个 `run()` 之间做了什么（drain? 切栈? 等 AP?），在那里加"before next"日志即可当场定位。
