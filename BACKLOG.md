@@ -39253,3 +39253,19 @@ auicalc: 未跑到尾 done=0x0
 程序 `done=1` 后不自退、有界自旋等 `done=2`；用例读完槽再写 2 放行（用 `done` 槽本身当握手，
 不动结构体）。快照时任务 Running、程序不打 syscall ⇒ reaper 不收、页一定在，也不碰 ADR-483 的 VMM 争用。
 **两批共 12/12 全绿**（108/108、diff=0）⇒ 按事前边界记"已修"；nvme 等其它档的同一族红（ADR-624/626）未动。
+
+### §整链#4（ADR-724/726 之后的新基线）：125 行 / 符合 92 / 不符合 33（实测 2026-12-11）
+
+HEAD `9a6b8d1`、树干净。对照链#3（85/40）：
+
+- **`t_auicalc_executes` 13 跑红 → 0**（ADR-726 的握手读槽在全部档生效，名字从跨跑红格里消失）；
+- **`正向` CONTENT-MISMATCH → 符合**（ADR-724 的 map_hole 对账改成运行时 PA）；
+- **无新红格族**：33 条全部落在 #3 已有的族里；HANG 12→13（+1）。
+- 两条形态变化：`A3换代码字节⇒16号拒启` FAIL(35)→**EXCEPTION(39)**；`S1句柄dup配额拒绝不得泄漏` 以 **39** 出现在红里。
+
+**剩余跨跑红格**：`t_demand_zero` 13（handles/elf×4 与 S2/A2/S5 产品档，最大一块）、`t_tcp_syscall` 6、
+`t_signal_roundtrip` 6、`t_negative_probe_must_fail` 5、`t_fat32` 5、`t_l0_l1_mlp` 4、`t_gpt` 4、
+`t_user_sse` 3、`t_fat32_cursor_disks` 3、`t_lazy_as_owner` 3（残留 16 页区间，已记未修）、
+`t_heapprobe_heap` 3、`t_handle_is_live` 2；HANG 13 跑。
+
+**下一族的候选**（按大小）：`t_demand_zero`（13）→ 13 个 HANG → `t_negative_probe_must_fail`（5，负样本没咬比正向红更危险）。
