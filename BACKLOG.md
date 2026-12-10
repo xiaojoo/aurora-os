@@ -39310,3 +39310,10 @@ mapped1=true mapped2=true res1=true res2=true regions=2 reg0=2 ledger=true viol=
 最可疑：`LazyHandle::drop → lazy_release` 只解映射 `filled` 位标过的页 ——
 若 `demand_zero_try` 填页后**没把 `filled` 记上**，页就永远留着（映射 + 帧 + 保留）。
 下一轮第一步：读 `demand_zero_try` 的填充路径，核对 `r.filled |= 1 << i` 是否在**每一条**成功填充分支上。
+
+**更正（filled 位嫌疑不成立）**：`demand_zero_try` 的填充成功路径上确实有 `r.filled |= 1 << idx;`，
+且输家分支 `Err(AlreadyMapped)` 的 `frames` 已随 `map` 的 `Err` 路径 Drop 归还（与注释一致）。
+⇒ `lazy_release` 该解的页它都该解。所以 `drop(r2)` 之后 `mapped1/2` 仍 true 只剩两种：
+① base1/base2 的映射不是惰性区间建的；② `r2` 释放的槽不是盖住它俩的那一条。
+**下一步唯一动作**：在 `back` 之前打 `phys_of_in(root, base1/base2)` 与 `lazy_find(base1/base2)`，
+看"谁还盖着"。这是本族线索最干净的一步，一位一位排。
