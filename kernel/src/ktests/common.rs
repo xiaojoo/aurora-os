@@ -137,7 +137,10 @@ pub(crate) fn drain_reap_for(g: usize) -> bool {
         if crate::clock::current().is_none() {
             crate::calibrate_clock_once();
         }
-        apic::timer_start().ok();
+        // **ADR-733**：失败不许静默。起不来就直接说出来，并退到 TSC 兜底（本窗口本来就按 TSC 计）。
+        if let Err(e) = apic::timer_start() {
+            crate::log_warn!("reap: timer_start 失败 {:?} —— 窗口退到 TSC 等待（tick 不会走）", e);
+        }
     }
     let mut hit = false;
     apic::with_interrupts(|| {

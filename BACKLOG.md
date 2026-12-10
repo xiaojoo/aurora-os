@@ -39521,3 +39521,17 @@ if !timer_was_running {
 3. 在 `t_lazy_as_owner` 的 `init_boot_task/start_workers` 前后各打一次 `ticks_of(0)` 与 IF 状态。
 若确认是"timer 没起"，修法是让**启动失败可见并回退到"用 TSC 计时的等待"**，而不是让失败静默成挂死。
 12 个 HANG 很可能都是这一条的变体（"等 tick"在不同的等待点上永远等不到）。
+
+**ADR-733：`timer_start()` 不再吞错（保留）；并因此否掉"timer 起不来"假设**：
+
+```rust
+if let Err(e) = apic::timer_start() { log_warn!("reap: timer_start 失败 …") }
+```
+实跑 `fat32-probe,handles`：**没有一条失败日志** ⇒ timer 起得来。
+且 `tick` 在三处窗口都不动（`0x1d7 11→11`、`0x1f0 11→11`、`0x29f 167→167`，含 mlp 之前）
+⇒ **"tick 不动"是常态**（drain 按 TSC 走，timer 只在窗口里起停），不是挂死因。
+
+**三个假设至此全被否**：① mlp 残留（drained=true 也挂）；② 注入（无注入也挂）；
+③ timer 起不来（无失败日志）。**挂死点精确定位在：mlp 的 drain 警告之后、下一条用例第一行输出之前。**
+下一轮：在 `t_lazy_as_owner` 的**第一行之前**插打点（函数入口即打），看它是否根本没被调；
+若没被调，问题在 **ktest 跑批器**（`testing/ktest.rs` 的调度/收尾），不在用例。
