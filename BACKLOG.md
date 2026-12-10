@@ -39440,3 +39440,10 @@ HEAD `8beba7b`、树干净。对照链#4（92/33）：**+10 转绿，无新红�
 真正的"负样本没咬"是判定表里三条 CONTENT-MISMATCH（期望 FAIL、证人判不一致）：
 `S1句柄进程计数不筛选必须红`、`通知端点世代不校验必须红`、`FAT32④段内字节改了必须红`。
 下一轮先查这三条，12 个 HANG 随后。
+
+**三条 CONTENT-MISMATCH 就是 HANG 族（合并）**：它们判定表里都是 `CONTENT-MISMATCH(-1)`，
+`-1 = 挂死`；链#5 的 12 个 HANG 跑里 `fat32-probe,handles,fault-handle-proc-count`（S1句柄进程计数）与
+`block-notify,fault-notify-skip-gen`（通知端点世代）**都在列**。
+⇒ 不是"负样本没咬"，是**注入把内核挂住了**：本应干净地判 FAIL(35)，结果 HANG，证人只好判不一致。
+**下一轮直接按 HANG 族查**（12 跑）：先看挂死点（串口最后一行 + 是否 boot-ok 之后停），
+优先 `fault-handle-proc-count`（最小注入：多计一次进程计数）。
