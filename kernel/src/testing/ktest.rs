@@ -76,6 +76,8 @@ pub fn run_all(checkpoint: fn(&'static str) -> bool) -> Summary {
     let mut passed = 0usize;
     let mut failed = 0usize;
     for t in tests {
+        // **ADR-735**：无条件打 —— 与 `[test]` 配对，区分「跑批器停住」与「用例内部停住」。
+        serial::line("ktest", format_args!("next {}", t.name));
         #[cfg(feature = "ktest-trace")]
         serial::line("ktest", format_args!("start {}", t.name));
         let ok = (t.run)();

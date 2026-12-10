@@ -39547,3 +39547,23 @@ if let Err(e) = apic::timer_start() { log_warn!("reap: timer_start 失败 …") 
 不是任何用例内部的问题；此前三假设（mlp 残留/注入/timer 失败）全否与此一致。
 **下一轮唯一入口**：`kernel/src/testing/ktest.rs` 的跑批循环——`[test]` 行是谁打的、之后到
 下一个 `run()` 之间做了什么（drain? 切栈? 等 AP?），在那里加"before next"日志即可当场定位。
+
+**ADR-735：跑批器 `next` 行揭穿"下一条"——真正挂住的是 `t_user_sse`**：
+
+`ktest.rs` 的循环体加无条件 `ktest: next <名字>`。`fat32-probe,handles` 实跑：
+
+```
+[test] t_l0_l1_mlp -> ok
+[ktest] next t_user_sse
+[warn] reap: 窗口内没看到回收 released=133→133 窗口内 tick 166→166
+（再没有 [test] t_user_sse）
+```
+
+⇒ **挂住的是 `t_user_sse`**（在它自己的 drain 警告之后、回报 `[test]` 之前）。
+此前用 `aurora.py ktests` 列表推"下一条是 t_lazy_as_owner"是**错的**：那份列表来自**另一份构建**
+（特性组合改了链接顺序），**只有跑批器的 `next` 行可信**——这条记进 AGENTS 级的教训：
+**"下一条是谁"必须读运行日志，不能读静态列表。**
+
+**下一轮**：读 `t_user_sse` 在 drain 之后的第一个动作（它 spawn 探针 → drain → 然后什么），
+12 个 HANG 的其余各条也按 `next` 行重新点名（此前"共享同一根因"的假设很可能也要修正：
+可能不是跑批器停，而是**不同的用例各自停在各自的 drain 之后**）。
