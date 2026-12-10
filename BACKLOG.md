@@ -39417,3 +39417,19 @@ let heap = rt::mmap(rt::BumpAlloc::CHUNK)...   // 16 页初始堆，整程序生
 **读数**：`handles` 档 `t_demand_zero -> ok`、`t_lazy_as_owner -> ok`，
 `P5b: mapped1/2=false res1/2=false regions=0` —— 残留区间随退出收回。
 **未做**：整链未重跑（新基线待建）；framebuffer 档与真机未验。
+
+### §整链#5（ADR-730 之后的新基线）：125 行 / 符合 102 / 不符合 23（实测 2026-12-11）
+
+HEAD `8beba7b`、树干净。对照链#4（92/33）：**+10 转绿，无新红族**。
+
+- **`t_demand_zero` 13 跑 → 0**（ADR-730 退出回收，全档生效）；
+- **`t_lazy_as_owner` 3 跑 → 0**（ADR-728 可见性 + ADR-730 回收）；
+- HANG 13→12；`t_heapprobe_heap` 3（仍在，属另一族）。
+
+**剩余跨跑红格**：`t_tcp_syscall` 6、`t_negative_probe_must_fail` 5、`t_l0_l1_mlp` 5、`t_gpt` 4、
+`t_fat32` 4、`t_user_sse` 3、`t_fat32_cursor_disks` 3、`t_fat32_exec` 3、`t_heapprobe_heap` 3，
+各 2 次的 `t_handle_is_live / t_object_wait / t_process_startup / t_handle_quota / t_handle_dup_quota`；HANG 12。
+另 `A3改盘一字节⇒16号拒启` 形态 39（期望 35）。
+
+**总账**：125 行里 **102 符合**；本会话把 85→102（+17），全部有 ADR 与负样本支撑。
+下一族候选：`t_tcp_syscall`（6）/ `t_negative_probe_must_fail`（5，负样本没咬比正向红更危险）/ 12 个 HANG。
