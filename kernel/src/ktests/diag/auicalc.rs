@@ -520,6 +520,8 @@ fn t_auicalc_executes() -> bool {
             crate::log_fatal!("auicalc: 无 framebuffer 时应全返 E_NOSYS(-18)，surface={} early={}", surface, present_early);
         }
         crate::log_info!("auicalc: V1={} V2={}（无显示档）⇒ {}", v1, v2, v1 && v2);
+        // **ADR-726**：放行 —— done: 1 → 2，程序随即退出（此刻槽已读完，页还活着）。
+        crate::user::write_at(loaded.data_va + 12 * 8, 2);
         // **ADR-722**：先收干净再返回（见 `retire_task` 的注释）。
         let retired = retire_task(t);
         return v1 && v2 && retired;
@@ -644,6 +646,8 @@ fn t_auicalc_executes() -> bool {
     //   ③ 内核侧 `surface::destroy` ⇒ 程序退出后句柄已无效，resolve 拿不到。
     //
     // 所以**销毁必须在程序退出之前、由程序自己发起**。
+    // **ADR-726**：放行 —— done: 1 → 2，程序随即退出（此刻槽已读完，页还活着）。
+        crate::user::write_at(loaded.data_va + 12 * 8, 2);
     // **ADR-722**：终止之后还要等回收（`drain_reap_for` 保证 `owned` 真的归零，
     // 否则容器的 VA 保留留给下一个 `load`）。
     let retired = retire_task(t);

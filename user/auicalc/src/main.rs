@@ -961,6 +961,15 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     // ---- 7) 完成标志
     SLOTS.done.store(1, Ordering::Relaxed);
 
+    // **ADR-726**：先不自退 —— 测试要在容器还活着时快照那组槽（读在回收之后是那族红的真因）。
+    // 约定：done == 1 = "已到尾、等放行"；测试读完把它改写成 2 放行。
+    // 有界自旋防呆（约数秒）：测试不在场时也绝不把机器挂死。
+    let mut guard: u64 = 0;
+    while SLOTS.done.load(Ordering::Relaxed) == 1 && guard < 400_000_000 {
+        core::hint::spin_loop();
+        guard += 1;
+    }
+
     // ---- 8) 退出
     unsafe { sys1(SYS_EXIT, 0) };
     loop {
