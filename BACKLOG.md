@@ -39337,3 +39337,14 @@ VA 被回收重发，表项仍 `used`。两条后果：新区间与旧区间同�
 
 **下一轮唯一目标**：把"惰性区间归属 AS 取哪个来源"的口径定下来（ADR-193 的设计点），
 让 `lazy_free_at` 在 munmap 路径一定能找到自己那条；两条用例会一起转绿。
+
+**AS 口径定案（ADR-728）**：惰性区间的**记录与查找同源** —— 都取调用方任务登记的 AS
+（`current_as_slot()`）。`lazy_new` 本来就这么记；`lazy_find` 从 `as_slot_of_cr3(our_cr3())`
+改成同一来源（内核上下文里两者不同，这正是 munmap 路径 `lazy_free_at` 找不到自己那条的根）。
+
+**实测**：`handles` 档 `t_lazy_as_owner` **-> ok（2/2）** —— 该族（3 跑）转绿。
+**但 `t_demand_zero` 第二层不变**（`mapped1/2=true`、`res1/2=true`，2/2 复现）：
+它的页与保留**不是**靠 `lazy_find` 摘除的那条路径留下的 —— 与惰性区间释放是**两个缺陷**，
+此前的"合并"结论**只对了一半**（`find1/2` 命中同一条残留区间是真的，但那不是 mapped/res 的来源）。
+下一轮：在 `demo-zero` 里沿 `res1=true` 走 `is_reserved(base1)` 的登记来源（谁 register_va 了它），
+以及 `phys_of_in` 的物理帧归属（谁在台账里持有）。

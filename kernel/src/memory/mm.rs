@@ -3400,7 +3400,12 @@ pub fn lazy_find(va: u64) -> Option<(u16, u64, usize)> {
     }
     let _g = vmm();
     // **按当前 AS 过滤**（ADR-193）：否则同名 VA 会命中别人的区间。
-    let cur_as = as_slot_of_cr3(our_cr3()).unwrap_or(u16::MAX);
+    // **ADR-728：AS 来源与 `lazy_new` 对齐**。`lazy_new` 记的是调用方任务登记的 AS
+    // （`current_as_slot()`，ADR-193 的实测教训：内核上下文里 `our_cr3()` 是内核表），
+    // 而这里原来取 `as_slot_of_cr3(our_cr3())` ⇒ 内核上下文里两者不同 ⇒ munmap 路径的
+    // `lazy_free_at` 找不到自己那条 ⇒ 释放了 VA 却没摘表项（残留 16 页区间，实测）。
+    // 两侧同源之后，查得到才算数；`lazy_find_as` 留给判据显式带号。
+    let cur_as = current_as_slot().unwrap_or(u16::MAX);
     for (i, r) in lazy_items().items.iter().enumerate() {
         if r.used && r.as_slot == cur_as && va >= r.base && va < r.base + r.pages as u64 * PAGE as u64 {
             return Some((i as u16, r.base, r.pages as usize));
