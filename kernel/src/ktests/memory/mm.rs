@@ -1425,16 +1425,27 @@ fn t_demand_zero() -> bool {
             return false;
         }
     };
-    let bad = match r4.base() {
+    let mut bad = match r4.base() {
         Some(b) => b + 2 * mm::PAGE as u64,
         None => {
             crate::log_fatal!("demand-zero: R4 读不回基址");
             return false;
         }
     };
-    if mm::is_mapped(bad) {
-        crate::log_fatal!("demand-zero: 前提失效，bad={:#x} 已被映射", bad);
+    // **ADR-727**：只查 `is_mapped` 不够 —— 别的用例（mmap）建的惰性区间可能盖住尾后那几页，
+    // 那样"区间外"的缺页会被 demand-zero 服务（实测红：修复计数 +3、区间外仍杀=false）。
+    // 上移到第一个「既未映射、也不在任何惰性区间里」的页；语义不变（仍然是区间外的未映射地址）。
+    let mut shift = 0u64;
+    while (mm::is_mapped(bad) || mm::lazy_find(bad).is_some()) && shift < 1024 {
+        bad += mm::PAGE as u64;
+        shift += 1;
+    }
+    if mm::is_mapped(bad) || mm::lazy_find(bad).is_some() {
+        crate::log_fatal!("demand-zero: 前提失效，bad={:#x} 1024 页内都不可用", bad);
         return false;
+    }
+    if shift != 0 {
+        crate::log_info!("demand-zero: 区间外探针上移 {} 页（前几页被别人的区间占）", shift);
     }
     let blob2 = dz_blob(bad, res_va);
     let code2_frame = match mm::phys_of(code2) {
