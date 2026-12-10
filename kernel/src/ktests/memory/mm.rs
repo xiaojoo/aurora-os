@@ -624,8 +624,8 @@ fn t_map_hole() -> bool {
     let rej_zero = mm::map_hole(pa, 0).err() == Some(mm::MmError::InvalidAddress);
     // 四个子条件分开打（ADR-178）：只打合成值，红了还是不知道是哪一项。
     crate::log_info!(
-        "map_hole(P4): 单属性={} 拒覆盖={} 拒usable={} 往返={} (a已登记={} b已放手={} c叶已清={} d未映射={}) leaf={:#x}",
-        single, rej_cov, rej_usable, roundtrip, rt_a, rt_b, rt_c, rt_d, leaf);
+        "map_hole(P4): 单属性={} 拒覆盖={} 拒usable={} 往返={} (a已登记={} b已放手={} c叶已清={} d未映射={}) pa={:#x} leaf={:#x}",
+        single, rej_cov, rej_usable, roundtrip, rt_a, rt_b, rt_c, rt_d, pa, leaf);
     single && rej_cov && rej_usable && roundtrip && rej_zero && leaf != 0
 }
 ktest!(KT_MAP_HOLE, t_map_hole);

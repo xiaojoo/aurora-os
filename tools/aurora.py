@@ -9914,7 +9914,9 @@ MAP_HOLE_P4_RE = re.compile(
     # 正则没跟着改 ⇒ 整条见证行被读成「用例没跑到」，
     # 而内核那一跑其实全线（实测 run-10729: 87/87 PASS）。所以括号那段是可选的。
     r"map_hole\(P4\): 单属性=(?P<single>true|false) 拒覆盖=(?P<cov>true|false) 拒usable=(?P<us>true|false) "
-    r"往返=(?P<rt>true|false)(?: \([^)]*\))? leaf=(?P<leaf>0x[0-9a-f]+)")
+    # **ADR-724**：ADR-454 起 PA 是运行时挑的，宿主不能再写死 IOAPIC 地址；
+    # 见证行带上 `pa=`，宿主用它核对「叶子地址 == 挑的 pa」并把属性位独立重算。
+    r"往返=(?P<rt>true|false)(?: \([^)]*\))? pa=(?P<pa>0x[0-9a-f]+) leaf=(?P<leaf>0x[0-9a-f]+)")
 SPLIT_OOM_P4_RE = re.compile(
     r"split OOM\(P4\): err=(?P<err>\w+) 原样=(?P<intact>true|false) 回基线=(?P<back>true|false)")
 
@@ -9943,10 +9945,24 @@ def check_map_hole_p4(log: str) -> list[str]:
     for g in ("single", "cov", "us", "rt"):
         if m.group(g) != "true":
             bad.append(f"map_hole(P4) {g}={m.group(g)}")
-    # 宿主机独立重算：IOAPIC pa | P | W | PCD(UC-) | NX，与内核读回的叶子原始值对账
-    want = 0xFEC00000 | 0x1 | 0x2 | 0x10 | (1 << 63)
-    if int(m.group("leaf"), 16) != want:
-        bad.append(f"leaf={m.group('leaf')} 宿主机重算={want:#x}（UC- 属性位）")
+    # **ADR-724**：ADR-454 之后 PA 由 `pick_map_hole_pa` 运行时挑，宿主**不能**写死 IOAPIC 地址。
+    # 改成三段独立对账：
+    #   ① 属性位独立重算（P | W | PCD(UC-) + NX）——宿主不看内核报的属性，自己算；
+    #   ② 叶子里编码的地址位必须等于见证行的 `pa`（内核自洽）；
+    #   ③ `pa` 必须非零且页对齐。
+    leaf = int(m.group("leaf"), 16)
+    pa = int(m.group("pa"), 16)
+    want_attrs = 0x1 | 0x2 | 0x10
+    if (leaf & 0xFFF) != want_attrs or (leaf >> 63) & 1 != 1:
+        bad.append(
+            f"leaf={m.group('leaf')} 属性位不对：期望 P|W|PCD(UC-)|NX，实得低 12 位={(leaf & 0xFFF):#x} NX={(leaf >> 63) & 1}"
+        )
+    if leaf & 0x000F_FFFF_FFFF_F000 != pa:
+        bad.append(
+            f"leaf 的地址位={(leaf & 0x000F_FFFF_FFFF_F000):#x} ≠ 见证行 pa={pa:#x}"
+        )
+    if pa == 0 or pa % 0x1000 != 0:
+        bad.append(f"pa={pa:#x} 为零或未页对齐")
     return bad
 
 

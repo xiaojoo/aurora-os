@@ -39120,3 +39120,27 @@ check   ：55/55
 
 **处置**：实验已**按字节回退**（树回到 HEAD，不留半成品）。修它要先定「惰性区间归属 AS
 应取哪个来源」的口径（会影响 `lazy_find` / `lazy_free_at` / munmap 三处），属单独一轮。
+
+
+### §整链#3（新基线）与 map_hole 对账过期（实测 2026-12-10，ADR-724）
+
+**整链#3**（HEAD `ed9f5be`，树干净）：**125 行 / 符合 85 / 不符合 40**（链#2 是 72/53）。
+**转绿 13 条，最大一件是 `t_elf_load_run` 从 13 跑红降到 0**（auicalc 收场修复在全部档生效）；
+`t_heapprobe_heap` 6→0。
+
+**剩余跨跑红格**：`t_auicalc_executes` 13、`t_demand_zero` 13、`t_tcp_syscall` 6、
+`t_signal_roundtrip` 6、`t_negative_probe_must_fail` 5、`t_fat32` 5、`t_gpt` 4、
+`t_l0_l1_mlp` 3、`t_user_sse` 3、`t_fat32_cursor_disks` 3、`t_fat32_exec` 3、`t_lazy_as_owner` 3，
+另 **12 个 HANG 跑**。
+
+**「正向」那一格**：内核 `PASS(rc=33)` 却判 `CONTENT-MISMATCH` —— 宿主
+`check_map_hole_p4` 把 IOAPIC `0xfec00000` 写死，而 ADR-454 之后内核
+`pick_map_hole_pa(2)` 运行时挑（实测挑到 `0x20000000`）。**量具过期，不是内核错。**
+
+**修法**：内核见证行加 `pa=`；宿主改成三段独立对账（属性位独立重算 P|W|PCD|NX /
+叶地址==pa / pa 非零页对齐）。**六组负样本**：正确行绿；少 PCD、少 NX、地址≠pa、
+未对齐、旧格式（无 pa）五组各自红。真跑 `run-23633` 对账无异议；默认档 108/108 PASS；
+`check 55/55`。
+
+**诚实边界**：PA 选择的合法性**不再由宿主独立判断**（靠内核「拒覆盖/拒usable」两格），
+宿主那半边只证"属性位对、地址自洽、对齐"——这是 ADR-454 的直接后果。整链未重跑。
