@@ -331,6 +331,8 @@ public_api = [
   "mm::reserve_va_at",
   "mm::reserve_va_at_checked",
   "mm::VaDenied",
+  "mm::lazy_new_tagged",
+  "mm::lazy_release_task",
   "mm::shootdown_self",
   "mm::take_over",
   "mm::total_frames",
@@ -1461,7 +1463,8 @@ known_scc = [
   "capability->network" = 6
   "capability->storage" = 40
   "capability->sync" = 7
-  "sched->arch" = 543
+  # ADR-730: current_of(self_slot()) in sys_mmap => measured 546.
+  "sched->arch" = 546
   "sched->boot" = 1
   "sched->capability" = 228
   "sched->diagnostics" = 11
@@ -1470,7 +1473,9 @@ known_scc = [
   # ADR-721：+2（`mm::reserve_va_at_checked` 与 `mm::VaDenied` 在 sched/user 的产品路径上）。
   # 这是**登记过的一次增长**：不给原因类型就保不住"已登记 vs 已映射"这条诊断，
   # 而原因类型只有让 sched 命名它才传得出去。没有删掉任何既有站点。
-  "sched->memory" = 261
+  # ADR-730: +1 (mm::lazy_release_task at two exit sites).
+  # ADR-730: mmap tags region + two exit-site calls => measured 263.
+  "sched->memory" = 263
   "sched->network" = 151
   "sched->storage" = 119
   "sched->sync" = 36

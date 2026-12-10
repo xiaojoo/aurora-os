@@ -632,7 +632,9 @@ fn sys_mmap(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if frame.rdx != 0 {
         return E_NOT_SUPPORTED;
     }
-    let Some(h) = mm::lazy_new(pages, crate::vmo::MOD_VMO) else {
+    // **ADR-730**：记下归属任务 —— 退出时由 `lazy_release_task` 收回。
+    let task_gi = crate::sched::current_of(crate::arch::x86_64::cpu::self_slot()) as u32;
+    let Some(h) = mm::lazy_new_tagged(pages, crate::vmo::MOD_VMO, task_gi) else {
         return E_EXHAUSTED;
     };
     let Some(base) = h.base() else {

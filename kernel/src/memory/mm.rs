@@ -3122,12 +3122,15 @@ struct LazyRegion {
     ///
     /// `NO_ASPACE` = 内核 AS（或还没绑定）。
     as_slot: u16,
+    /// **ADR-730**：这条区间属于哪个任务（全局序号；0 = 无归属）。
+    /// mmap 建的区间在任务退出时由 `lazy_release_task` 收回。
+    task: u32,
     /// 已填充页的物理基（帧 0 永不可分配 ⇒ 0 可作"无帧"哨兵）。
     frames: [u64; MAX_LAZY_PAGES],
 }
 
 const LAZY_EMPTY: LazyRegion =
-    LazyRegion { used: false, base: 0, pages: 0, filled: 0, owner: ModuleId(0), as_slot: u16::MAX /* = NO_ASPACE，断言在 sched 侧 */, frames: [0; MAX_LAZY_PAGES] };
+    LazyRegion { used: false, base: 0, pages: 0, filled: 0, owner: ModuleId(0), as_slot: u16::MAX /* = NO_ASPACE，断言在 sched 侧 */, task: 0, frames: [0; MAX_LAZY_PAGES] };
 
 #[derive(Clone, Copy)]
 struct LazyTable {
@@ -3218,6 +3221,11 @@ impl Drop for LazyHandle {
 /// 不留无主保留）。上下文 KERNEL，取 VMM。
 #[must_use = "惰性区间柄丢弃即归还，随手丢弃等于区间不存在"]
 pub fn lazy_new(pages: usize, owner: ModuleId) -> Option<LazyHandle> {
+    lazy_new_tagged(pages, owner, 0)
+}
+
+/// **ADR-730**：带任务归属的版本 —— mmap 用它，退出路径才能按任务收。
+pub(crate) fn lazy_new_tagged(pages: usize, owner: ModuleId, task: u32) -> Option<LazyHandle> {
     if pages == 0 || pages > MAX_LAZY_PAGES || !is_ready() {
         return None;
     }
@@ -3236,7 +3244,7 @@ pub fn lazy_new(pages: usize, owner: ModuleId) -> Option<LazyHandle> {
             // 正确做法：取**调用方任务登记的 AS**（`set_aspace` 那一格），
             // 它才是这段 VA 将来真正会被访问时所在的地址空间。
             let as_slot = current_as_slot().unwrap_or(u16::MAX);
-            *r = LazyRegion { used: true, base: va.0, pages: pages as u16, filled: 0, owner, as_slot, frames: [0; MAX_LAZY_PAGES] };
+            *r = LazyRegion { used: true, base: va.0, pages: pages as u16, filled: 0, owner, as_slot, task, frames: [0; MAX_LAZY_PAGES] };
             // **ADR-729 打点**：>=16 页的区间只可能是用户程序 mmap 建的 —— 建出来就记一笔，
             // 好和后面"残留区间"的基址对上号（零环内边）。
             if pages >= 16 {
@@ -3442,6 +3450,23 @@ pub fn lazy_free_at(va: u64) -> bool {
 /// 归还一个区间（决策 2）。编排：VMM 内快照并清槽 → 放锁 → 逐页 unmap（内含
 /// shootdown）+ phys_free（解映射在归还之前，ADR-023）→ release_va 放手整段保留。
 /// **不得持有任何锁调用**（handle drop 发生在 release_owned 放掉 RUNQ 之后，§136/ADR-027）。
+/// **ADR-730**：释放某个任务名下的全部惰性区间（退出路径用）。返回释放条数。
+pub(crate) fn lazy_release_task(tag: u32) -> usize {
+    let mut n = 0usize;
+    for i in 0..MAX_LAZY_REGIONS {
+        let hit = {
+            let _g = vmm();
+            let r = &lazy_items().items[i];
+            r.used && r.task == tag
+        };
+        if hit {
+            lazy_release(i as u16);
+            n += 1;
+        }
+    }
+    n
+}
+
 fn lazy_release(slot: u16) {
     let snap = {
         let _g = vmm();

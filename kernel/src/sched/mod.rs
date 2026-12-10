@@ -523,6 +523,8 @@ pub fn terminate_task(task: usize) -> bool {
         // 放在放掉 RUNQ 之后：revoke_task 取 HANDLE(35)、其 VMO 归还在锁外取 VMM(20)。
         #[cfg(feature = "handles")]
         crate::handle::revoke_task(task, dead_id);
+        // ADR-730: same for exit/kill path.
+        let _ = mm::lazy_release_task(task as u32);
         // ADR-362 §6 未决 2：**任务退出时清显示所有权**。
         // 不接这一步的话，一次客户端崩溃就把屏幕永久锁死 —— 后续谁 ACQUIRE 都回 Busy，
         // 表现是"起不来像卡住"。放在 revoke_task 旁边：同一个"任务确实没了"的时刻。
@@ -821,6 +823,8 @@ pub fn reap(cpu: usize) -> usize {
             // 它的内核栈与用户页都已经不会再被踩（设计 §7）。只读文件对象不持有页框，账只记在手柄表里。
             #[cfg(feature = "handles")]
             crate::handle::revoke_task(gi, _id);
+            // ADR-730: release lazy regions owned by this task (no munmap needed).
+            let _ = mm::lazy_release_task(gi as u32);
             // ADR-362 §6 未决 2：清显示所有权（与上面 `revoke_task` 同一时刻、同一理由）。
             // **ADR-346 WP-1a**：归还这个任务的 XSAVE 区。
             //

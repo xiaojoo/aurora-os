@@ -39409,3 +39409,11 @@ let heap = rt::mmap(rt::BumpAlloc::CHUNK)...   // 16 页初始堆，整程序生
 
 ⇒ 修法只能落在内核（①）：给惰性区间记逐进程归属、退出统一释放。
 产品侧 munmap 只能让这两条用例转绿，且与"堆活到进程结束"的设计相冲突，不采纳。
+
+### §惰性区间随任务退出释放（ADR-730，实测 2026-12-11）
+
+`LazyRegion` 加 `task` 归属；`sys_mmap` 记 `current_of(self_slot())`；新增 `mm::lazy_release_task`；
+两处 `revoke_task` 旁调用；棘轮 `sched->memory` 261→262（+1）。
+**读数**：`handles` 档 `t_demand_zero -> ok`、`t_lazy_as_owner -> ok`，
+`P5b: mapped1/2=false res1/2=false regions=0` —— 残留区间随退出收回。
+**未做**：整链未重跑（新基线待建）；framebuffer 档与真机未验。
