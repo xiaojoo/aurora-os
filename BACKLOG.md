@@ -39447,3 +39447,16 @@ HEAD `8beba7b`、树干净。对照链#4（92/33）：**+10 转绿，无新红�
 ⇒ 不是"负样本没咬"，是**注入把内核挂住了**：本应干净地判 FAIL(35)，结果 HANG，证人只好判不一致。
 **下一轮直接按 HANG 族查**（12 跑）：先看挂死点（串口最后一行 + 是否 boot-ok 之后停），
 优先 `fault-handle-proc-count`（最小注入：多计一次进程计数）。
+
+**fault-handle-proc-count 挂死点定位（ADR-731 前奏）**：
+
+- **注入语义**（`handle.rs:1122`）：`owned_by_proc` 里 `cfg!(feature="fault-handle-proc-count") || e.owner_proc == proc`
+  —— **计数不再按进程过滤**，所有 used 槽都算"本进程的" ⇒ 配额数学整体偏大。
+- **现场**（链#5 `run-23845`，`fat32-probe,handles,fault-handle-proc-count`）：
+  串口最后三行是 `mlp-l0l1: N1..N4 失败` → `t_l0_l1_mlp -> failed`，**之后再无任何输出** ⇒
+  **下一个 ktest 在打第一行之前就停住了**（不是 mlp 本身挂，是它后面的那条静默挂住）。
+- 所以挂死点 = **`t_l0_l1_mlp` 之后的那条 ktest**；两边同受"计数不分进程"影响（配额类判据/分配循环）。
+
+**下一轮**：在 `handles` 构建上跑 `aurora.py ktests` 取链接顺序，找到 `t_l0_l1_mlp` 的下一条，
+读它的第一个动作（很可能是一个"拿满配额再等释放"的循环，在计数被放大后永远等不到）。
+`t_l0_l1_mlp` 自身的 5 跑红也由同一注入解释（N1..N4 是精确计数判据）。
