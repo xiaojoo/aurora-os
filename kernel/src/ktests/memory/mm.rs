@@ -1571,6 +1571,14 @@ fn t_demand_zero() -> bool {
         mm::is_reserved(base2), mm::lazy_region_count(), reg0,
         t.sum_live == t.sum_alloc - t.sum_free, t.violation
     );
+    // **ADR-727 第三层打点**：谁还盖着 base1/base2？phys 给出映射到哪，lazy_find 给出槽。
+    crate::log_info!(
+        "demand-zero(P5c): phys1={:?} phys2={:?} find1={:?} find2={:?}",
+        mm::phys_of_in(mm::our_cr3(), base1),
+        mm::phys_of_in(mm::our_cr3(), base2),
+        mm::lazy_find(base1),
+        mm::lazy_find(base2)
+    );
     crate::log_info!(
         "demand-zero(P5): 修复计数=+{} 首读全0={} 区间外仍杀={} copy不修={} 取指仍杀={} 竞争填充={} 输家还帧={} 独占账回0={} 退出回基线={} 就位={} 发令={} 回执={} 持页={} ack={}",
         mm::demand_zero_count() - dz0,

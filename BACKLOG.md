@@ -39317,3 +39317,23 @@ mapped1=true mapped2=true res1=true res2=true regions=2 reg0=2 ledger=true viol=
 ① base1/base2 的映射不是惰性区间建的；② `r2` 释放的槽不是盖住它俩的那一条。
 **下一步唯一动作**：在 `back` 之前打 `phys_of_in(root, base1/base2)` 与 `lazy_find(base1/base2)`，
 看"谁还盖着"。这是本族线索最干净的一步，一位一位排。
+
+**第三层打点（ADR-727 续三）——两个用例的红合并成一个缺陷**：`P5c` 读数：
+
+```
+phys1=Some(2600960) phys2=Some(2580480)
+find1=Some((0, 4296024064, 16))   find2=Some((0, 4296024064, 16))
+```
+
+`base1/base2` 都落在**同一条 slot 0、16 页、基址 0x100102000** 的区间里 ——
+**就是 `t_lazy_as_owner` 抓到的那条残留区间**（其 VA 已被回收却又发给了新用例）。
+⇒ `mapped1/2=true`（旧区间占着这些 VA 的映射）与 `res1/2=true` 全是它。
+**`t_demand_zero` 第二层（13 跑）与 `t_lazy_as_owner`（3 跑）是同一个缺陷。**
+
+**根因链**（合并后）：某条 16 页 mmap 的惰性区间在释放时没被摘除（嫌疑：`lazy_free_at` 用
+`lazy_find` 按 `our_cr3()` 过滤，而 `lazy_new` 记的是 `current_as_slot()` —— 内核上下文里两者不同），
+VA 被回收重发，表项仍 `used`。两条后果：新区间与旧区间同址（lazy_as_owner 红）、
+新用例的 VA 落在旧区间里被 demand-zero"服务"或判成仍映射（demand_zero 第二层红）。
+
+**下一轮唯一目标**：把"惰性区间归属 AS 取哪个来源"的口径定下来（ADR-193 的设计点），
+让 `lazy_free_at` 在 munmap 路径一定能找到自己那条；两条用例会一起转绿。
