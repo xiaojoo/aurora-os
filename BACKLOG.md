@@ -38922,3 +38922,96 @@ false 里 178 份是 12-08 14:52–21:44 的**非 nvme** 跑到序号 22771 为�
 
 **未做**：完整 `test` 矩阵未跑（夹具与卷指纹都变了，历史同 ELF 读数全部作废）；
 `H1` 为什么在 nvme 档 3/3 断、12-09 起在非 nvme 不犯未查；VA 未解映射（ADR-716 第 4 页）未查。
+
+
+### §CI 与本地门禁的覆盖面差（实测 2026-12-09，ADR-717 附记）
+
+**触发**：推送后 GitHub 通知里四条 `s1-engineering-gates` 红（#30…#33）。
+
+**读数**：
+
+| 项 | 实测 |
+|---|---|
+| #30…#33 | 全是 **12-05** 的跑；四个都是**同一个作业**失败：`kernel-check` 的 `cargo check --locked -p aurora-kernel --target x86_64-unknown-none`（exit 1） |
+| `miri` 的 `cancelled` | 是后续 push 把它挤掉的，**不是它自己失败** |
+| 当前 HEAD `290c664` 的 #34 | `host-tests` ✓、`mutation` ✓、**`kernel-check` ✓**；`miri` + 6 个 `fuzz` 仍在跑 |
+| 本机复跑 CI 那一步 | `cargo check --locked -p aurora-kernel --target x86_64-unknown-none` → **rc=0**（第二台仪器） |
+| #33 的完整日志 | **取不到**：`/actions/jobs/{id}/logs` 返回 403 `Must have admin rights to Repository` ⇒ 无凭据时只能到作业/步骤粒度 |
+
+**为什么这批红躺了 4 天没人看见**：`origin/main..HEAD` 曾积压 **389 个提交** ——
+12-05→12-09 的全部工作从未进过 CI，本地 `check` / `ktests` 是唯一证人。
+
+**覆盖面差**（脚本数出来的，量法见下）：
+
+| 项 | 本地 | CI（`.github/workflows/s1.yml`） |
+|---|---|---|
+| 静态门禁 | **55 道** | 按名字出现 **0** 道；跑到的门禁本体 **1** 道（`check-doc-numbers` = `gen_baseline_snapshot.py --check`） |
+| `aurora.py` 子命令 | check / test / ktests / bench / release | **五个都没跑** |
+| 基线宿主测试 | 21 个包 / **1241** 个测试 | 真跑 `cargo test` 的只有 **6** 个包 / **541** 个 = **43.6%**；**700** 个从未在 CI 执行（aui-core 105、aui-widgets 89、aui-text 64、aui-calc 63、aui-render 60、aui-compositor 53…） |
+| Miri | 本机 nightly 跑过 | 同样只有那 6 个包 |
+| fuzz | 六目标各 600 秒 | **6 个目标各 600 秒 —— 与基线一致 ✓** |
+| QEMU 判定表 / ktests | 有 | **0 次**（CI 里没有 QEMU 作业） |
+
+**这条比「CI 红了」更重要**：**CI 绿不等于本地门禁绿** —— 55 道里 CI 只执行其中 1 道的本体。
+所以「推上去 CI 过了」这句话当前**不能**当证据用；反过来，CI 也**没机会**抓到本轮那种
+「清单 ↔ 夹具 ↔ 卷指纹」分家，因为造卷与跑盘全在 `aurora.py` 里，而 CI 不调它。
+
+**量法**（可复现）：从 `tools/aurora.py` 的 `do_check` 正则取门禁名；从 `s1.yml` 取
+`-p <包>` 与脚本调用；从 `docs/baseline-snapshot.json` 的 `host_tests.by_crate` 取每包测试数。
+
+**重开条件**：要么给 workflow 加一步 `python tools/aurora.py check`（并把 21 个基线包的
+`cargo test` 补齐），要么加一道门禁机器断言「workflow 必须包含 `aurora.py check` 与全部基线包」
+并配负样本。本轮没做 —— 改 CI 会立刻对那 389 个提交的历史负责，得单独一轮跑。
+
+**补一条实测（2026-12-10）**：run #34 收工是 **cancelled**，不是失败。
+`miri` 作业 15:46:49Z 起跑、21:47:05Z 被终止 —— **正好 6 小时**，撞的是 GitHub 作业硬超时；
+被终止的步骤就是 `MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test`（6 个包挤在一个作业里）。
+**所以「CI 绿」当前是拿不到的**：只要 miri 还这样跑，每次 push 的结论都会是 cancelled。
+修法是把 miri 切成 per-package matrix（6 个作业各带自己的时限）—— 这属于改 CI，单独一轮。
+
+
+
+### §整链#2 与守卫 B：两个量具级判定值（实测 2026-12-10，ADR-718 / ADR-719）
+
+**链#1 断在第 98 个判定**（不是变红，是进程退出）：`cargo build --features aurorafs` 编不过。
+根因是特性图：`vfs_ro` 挂 `fs-ro`，而 `aurorafs = ["dep:host-aurorafs"]` 不含它；
+两个产品档经 `fs-open→fs-ro` 都能编，**只有链里 S6 那六行用的裸档坏**（引用来自 ADR-431 的
+写后失效 + ADR-433 恢复的 `cached_read` 分支，12-08 起两天）。
+没人看见的三条原因：`check-kernel-build` 只编默认档 / 链此前跑不到这一行 / 链遇构建失败是 `sys.exit`。
+
+**修法**：`aurorafs.rs` 9 行纯新增 0 删除，按 `fs-ro` 门控 + 无缓存档退回直读。
+**没改特性图**（`aurorafs = [..., "fs-ro"]` 会改变那六行正在验的东西，且 ADR-298 踩过 metadata 坑）。
+六档构建全 rc=0；S6 六行 6/6 符合（准出 `PASS(33)` + 五类 `BOOT-INVALID(37)`）。
+
+**守卫 A 原型实测不可行**：`[features]` 188 条、被门控模块 60 个、有门控的文件 27 个，
+判出 2 条疑似违规——**两条都是误报**（引用都在项级 `#[cfg]` 里）。
+在一份"六档全编得过"的树上报 2 条红的门禁会被关掉，比没有更坏。
+`do_test` 有 **88 个不同特性组合**，本机全编 1.5–3 小时 ⇒ 落点只能是 CI matrix，
+或本机只编"历史坏过的档"。**两条都没做。**
+
+**守卫 B 落地**（使用者裁决：新增量具级值，不复用 `FAIL(35)`）：
+`NO-BUILD(rc=-2)` = 内核/用户程序/镜像没编出来；`NO-FIXTURE(rc=-3)` = 夹具造不出/指纹不符/注入不成立。
+只转准备阶段（`ensure_image` + 15 个夹具点），操作类前置闸保持终止；
+**连续 3 档没准备好仍停链**；判定表代码一行没改（返回文本带合成 `[fatal]`，现成成因路径直接打）。
+
+**负样本与路径证明**：N1 期望值写 `NO-BUILD`、N2 rc 撞车、N3 契约注释缺行 —— 三条各指名变红、还原复绿。
+P1 真插一行编译错 → 两次 `NO-BUILD(-2)` 且链继续，第三次熔断 `SystemExit`；
+P2 改 `FAT_RW_EXPECT` 首位 → `NO-FIXTURE(-3)`；还原后 `aurorafs` 档回 `PASS(33)`。
+
+**量具自己错了两次**（都记下来）：① N1 第一次没咬 —— 判据里 `index("def do_test(")`
+**匹配到了门禁自己代码里的那行字符串**，扫的是自己；② P2 第一次是**空操作变异**
+（`"…b0f0"` 去两字符再补 `0"` 得到同一个串），看起来像新路径没生效。
+第二次起脚本必须先断言"变异后字节确实不同"。
+
+**整链#2（S6 修复后第一次跑完整）**：`build/a3-matrix.log`，125 行 —— **符合 72、不符合 53**，rc=1。
+**53 不是 53 个故障**：判定表要求 `(判定值, rc)` 双对，而 **rc 是档级的**，
+同档一条用例红就把该档所有"期望 PASS(33)"的行一起带红（两行 `PASS(rc=35)` 是直接证据）。
+按每跑串口真正的 `[FAIL]` 归并只有这些：`t_auicalc_executes` 18（18/18 同形：`done=0`+读用户页被拒+`SLOTS=0x0`）、
+`t_elf_load_run` 13（11 跑只红它，含正向 107/106）、`t_demand_zero` 13、`t_user_sse` 8、
+`t_heapprobe_heap` 6、`t_tcp_syscall` 6、`t_fat32` 5、`t_negative_probe_must_fail` 5、`t_gpt` 4，
+另有 **13 个 HANG 跑**。非连带的真问题三条：**`泄漏注入被检出` 拿到 `PASS(33)`（该咬的守卫没咬）**、
+13 个 HANG、`帧缓冲图案与显存对账` 与 `变体用时偏离` 两条 CONTENT-MISMATCH。
+
+**读数**：`check 55/55`、六档 `build` rc=0、S6 6/6、链#2 72/125 符合。
+本轮改了 `tools/aurora.py`（+84/−16）、`kernel/src/filesystem/aurorafs.rs`（+9/−0）、
+新增 ADR-718 / ADR-719。**完整链的同 ELF 基线仍未建立**（链#2 就是新基线，但它有 53 条不符合待归因）。

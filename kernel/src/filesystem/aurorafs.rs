@@ -82,6 +82,7 @@ impl Store for BlockStore<'_> {
         // 漏一个就是「写完读到旧数据」：实测 `t_aurorafs_store` 的
         // 「对象」与「副本/scrub」两格就是这么红的。
         let result = self.disk.write_sectors(self.lba(slot), bytes);
+        #[cfg(feature = "fs-ro")]
         crate::filesystem::vfs_ro::cache_invalidate();
         result
     }
@@ -109,6 +110,7 @@ impl RecordStore for BlockStore<'_> {
     fn write_record_slot(&self, slot: Slot, bytes: &[u8; host_aurorafs::SLOT_BYTES]) -> Result<(), Self::Error> {
         // **ADR-431**：同 `write_slot`，写后失效。
         let result = self.disk.write_sectors(self.record_lba(slot), bytes);
+        #[cfg(feature = "fs-ro")]
         crate::filesystem::vfs_ro::cache_invalidate();
         result
     }
@@ -133,6 +135,12 @@ impl BlockData for BlockStore<'_> {
         //
         // 恢复这一分支后，「直读 vs 缓存」才真的可区分，
         // 而副本比较与 scrub 已经走 `direct()`（ADR-433），不会被缓存污染。
+        //
+        // 裸 `aurorafs` 档（链里 S6 那六行用的就是它）没有 `fs-ro`，也就没有缓存可绕，
+        // 只能退回直读 —— 那正是 ADR-431 回退后的行为。
+        #[cfg(not(feature = "fs-ro"))]
+        return self.disk.read_sectors(lba, bytes);
+        #[cfg(feature = "fs-ro")]
         for (index, chunk) in bytes.chunks_mut(SECTOR_BYTES).enumerate() {
             let mut sector = [0u8; SECTOR_BYTES];
             crate::filesystem::vfs_ro::cached_read(self.disk, self.slot_a, lba + index as u64, &mut sector)
@@ -149,6 +157,7 @@ impl BlockData for BlockStore<'_> {
         // 否则「写完立刻读」会拿到旧数据 —— 那是缓存引入的**新**危险，
         // 不是原有行为。判据 W1 专门验它。
         let result = self.disk.write_sectors(lba, bytes);
+        #[cfg(feature = "fs-ro")]
         crate::filesystem::vfs_ro::cache_invalidate();
         result
     }

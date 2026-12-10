@@ -14,6 +14,8 @@
     超时且串口有 boot-ok            -> HANG（判失败，但原因不同）
     超时且串口无 boot-ok            -> NOBOOT
     QEMU 自己起不来（无退出码且日志空）-> NOEMU
+    内核/用户程序/镜像没编出来      -> NO-BUILD(rc=-2)（ADR-719，量具级）
+    夹具盘造不出来或注入不成立    -> NO-FIXTURE(rc=-3)（ADR-719，量具级）
 """
 
 from __future__ import annotations
@@ -5351,6 +5353,38 @@ def validate_capture(path: Path, log: str = "") -> tuple[list[str], dict[str, in
     return errors, facts
 
 
+
+# **ADR-719 守卫 B**：「这一档没准备好」与「这一行判据红」是两件事。
+#
+# 之前 `do_run` 的准备阶段（构建、造夹具盘、宿主机侧注入）一路 `sys.exit`，
+# 所以任何一个档编不过，症状都是「整条链没跑完」而不是「那一档坏了」——
+# 实测：裸 `aurorafs` 档从 12-08 起编不过，四天里没有任何证人点名过它。
+#
+# 两个新量具级判定值（与既有的 NOBOOT / NOEMU / CONTENT-MISMATCH 同族，都不是内核打出来的）：
+#   NO-BUILD(-2)    内核/用户程序/镜像没编出来
+#   NO-FIXTURE(-3)  夹具盘造不出来、指纹不符、或宿主机侧注入不成立
+# 分开是因为修法不同：一个是编译器，一个是配方。
+NO_PREP_RC = {"NO-BUILD": -2, "NO-FIXTURE": -3}
+PREP_VALUES = tuple(NO_PREP_RC)
+
+# 连续三档没准备好 ⇒ 不是某一档的事，是环境不可用 —— 那种情况仍然停链。
+_PREP_STREAK: list[str] = []
+
+
+def _prep_verdict(kind: str, msg: str) -> tuple[str, int, str]:
+    """把一次准备失败变成一行判定。
+
+    返回的串口文本里带一条 `[fatal]` 行，这样判定表现成的「成因」路径会原样把
+    编译器/配方的尾部打出来，不必改判定表。
+    """
+    _PREP_STREAK.append(kind)
+    if len(_PREP_STREAK) >= 3:
+        sys.exit("连续三档没准备好（" + " / ".join(_PREP_STREAK)
+                 + "）⇒ 这是环境不可用，不是某一档的问题；链停在这里")
+    print(f"   这一档没准备好：{kind}")
+    return kind, NO_PREP_RC[kind], f"[fatal] 这一档没准备好（{kind}）：{msg}"
+
+
 def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False, trace_events: str | None = None) -> tuple[str, int, str]:
     # 声明放在函数头：挂死取证要**这一跑的跑号**（读 RUN_SEQ），
     # 而 Python 要求 `global` 早于同一作用域里对这个名字的任何使用。
@@ -5394,7 +5428,11 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     if host_fault in UPDATE_HOST_FAULTS:
         global UPDATE_DIRTY
         UPDATE_DIRTY = True
-    ensure_image(features)
+    try:
+        ensure_image(features)
+    except SystemExit as e:
+        # **ADR-719**：没编出来 ⇒ 记一行 NO-BUILD，让链继续跑完剩下的档。
+        return _prep_verdict("NO-BUILD", str(e.code))
     if SCRATCH_FEATURES & set(features):
         # 第二块盘每次重造：写方向那条判据（写完前后的哈希必须不同）要求目标区
         # 开局是已知的空状态。之前这一步只在 do_test 里做，单跑 `run --features ahci-scratch`
@@ -5402,17 +5440,17 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # "改了=false"）。夹具该跟着"要挂这块盘"这件事走，而不是跟着哪个子命令走。
         bad = make_scratch()
         if bad:
-            sys.exit("scratch 盘造不出来：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "scratch 盘造不出来：" + " / ".join(bad))
     if VBLK_FEATURES & set(features):
         # 同一条规矩：夹具跟着"要挂这块盘"走。virtio 盘的内容不重要（f① 只取证），
         # 但**容量**重要 —— 宿主机知道这块文件多大，内核读到的 `容量扇区=` 必须等于它。
         bad = make_vblk()
         if bad:
-            sys.exit("virtio 盘造不出来：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "virtio 盘造不出来：" + " / ".join(bad))
     if VBLK2_FEATURES & set(features):
         bad = make_vblk2()
         if bad:
-            sys.exit("第二块 virtio 盘造不出来：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "第二块 virtio 盘造不出来：" + " / ".join(bad))
     if NVME_FEATURES & set(features):
         # 同一条规矩：夹具跟着「要挂这块盘」走。NVMe 的**容量**也要对账
         # （宿主机知道文件多大，内核 Identify Namespace 读到的 NSZE × LBA 必须等于它）。
@@ -5420,24 +5458,24 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # 纯图案版留给将来的 `nvme-pattern` 档。
         bad = make_nvme_fat() if "nvme" in set(features) else make_nvme_pattern()
         if bad:
-            sys.exit("NVMe 盘造不出来：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "NVMe 盘造不出来：" + " / ".join(bad))
     if FAT_FEATURES & set(features):
         # L3-C①：两块只读 FAT32 卷。夹具跟着"要挂这两块盘"走（与前两块的规矩同一条），
         # 而且这里**必须**在解压之前先核指纹：内核那一批写死的期望数全是照着这两个字节串量的。
         bad = make_fat_volumes()
         if bad:
-            sys.exit("FAT32 夹具不成立：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "FAT32 夹具不成立：" + " / ".join(bad))
         # L3-C④：宿主机侧注入必须在**核完指纹之后**改盘——顺序反了就是拿改过的字节去核
         # pristine 的指纹，那条闸会把注入本身当成"夹具坏了"，而真正的注入点永远走不到。
         if host_fault:
             bad = apply_fat_host_fault(host_fault)
             if bad:
-                sys.exit("FAT32 宿主机侧注入不成立：" + " / ".join(bad))
+                return _prep_verdict("NO-FIXTURE", "FAT32 宿主机侧注入不成立：" + " / ".join(bad))
     if FS_RW_FEATURES & enabled:
         # 写方向：可写卷每次现算（它会被写坏），先核指纹再挂盘。
         bad = ensure_fat_deep() + ensure_fat_rw()
         if bad:
-            sys.exit("FS 可写卷夹具不成立：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "FS 可写卷夹具不成立：" + " / ".join(bad))
     if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & enabled:
         # ADR-109：`fs-open` 的挂载根换成了多级真卷（口 5）。A3 的两档（a3-exec/a3-shell）
         # 都依赖 fs-open（22 号的模块门），所以它们的卷也必须每跑重算——否则会拿到上一次
@@ -5445,46 +5483,48 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # 卷A 上根本没有多级路径、跨簇目录与子目录 LFN，挂在那里等于"用例写着三级路径、盘上没有"。
         bad = ensure_fat_deep()
         if bad:
-            sys.exit("FS-03 多级真卷夹具不成立：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "FS-03 多级真卷夹具不成立：" + " / ".join(bad))
         if host_fault and host_fault in DEEP_HOST_FAULTS:
             # 注入必须在**核完指纹之后**改盘：反了就是把改过的字节拿去核 pristine 指纹，
             # 那条闸会把注入本身读成"夹具坏了"，而真正的注入点永远走不到（§80d 同一条）。
             bad = apply_fat_host_fault(host_fault)
             if bad:
-                sys.exit("多级真卷宿主机侧注入不成立：" + " / ".join(bad))
+                return _prep_verdict("NO-FIXTURE", "多级真卷宿主机侧注入不成立：" + " / ".join(bad))
         elif host_fault and host_fault not in FAT_HOST_FAULTS and host_fault not in INITRD_HOST_FAULTS:
             sys.exit(f"{host_fault} 改的是 FAT 卷，与 `fs-open` 挂的多级真卷无关"
                      "（要注入 FAT 卷得同时带 fat32-probe，别挂一块没人读的盘）")
     if S5_FEATURES <= enabled or S5_STRESS_FEATURES <= enabled:
         bad = ensure_fat_s5()
         if bad:
-            sys.exit("S5 产品卷夹具不成立：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "S5 产品卷夹具不成立：" + " / ".join(bad))
     if AURORA_FEATURES & enabled:
         bad = ensure_aurorafs_image()
         if bad:
-            sys.exit("AuroraFS 产品卷夹具不成立：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "AuroraFS 产品卷夹具不成立：" + " / ".join(bad))
     if GPT_FEATURES & set(features):
         # 与 scratch/virtio/FAT 同一条规矩：夹具跟着"要挂这块盘"走，每跑重造并核指纹。
         bad = make_gpt_fixture()
         if bad:
-            sys.exit("GPT 夹具盘不成立：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "GPT 夹具盘不成立：" + " / ".join(bad))
         # 注入必须在**核完指纹之后**改盘（与 FAT 那条顺序同一理由）。
         if host_fault in GPT_HOST_FAULTS:
             bad = apply_gpt_host_fault(host_fault)
             if bad:
-                sys.exit("GPT 宿主机侧注入不成立：" + " / ".join(bad))
+                return _prep_verdict("NO-FIXTURE", "GPT 宿主机侧注入不成立：" + " / ".join(bad))
     # 改包注入（W4 S3）：包在引导镜像的裸 LBA 上，所以它跟着 ensure_image 走、与挂盘特性无关。
     # 必须在镜像造好之后改，且**不重算任何校验**——拒因要来自签名/形状检查本身。
     if host_fault in PKG_HOST_FAULTS:
         bad = apply_pkg_host_fault(host_fault)
         if bad:
-            sys.exit("改包宿主机侧注入不成立：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "改包宿主机侧注入不成立：" + " / ".join(bad))
     if host_fault in UPDATE_HOST_FAULTS:
         bad = apply_update_host_fault(host_fault)
         if bad:
-            sys.exit("更新记录宿主机侧注入不成立：" + " / ".join(bad))
+            return _prep_verdict("NO-FIXTURE", "更新记录宿主机侧注入不成立：" + " / ".join(bad))
     if KDUMP_FEATURES & set(features):
         ensure_capture_disk()
+    # 准备阶段全过了 —— 熔断计数归零（否则三条不相干的 NO-* 会凑成「环境坏了」）。
+    _PREP_STREAK.clear()
     SERIAL_LOG.unlink(missing_ok=True)
     code, tpl = ovmf_files()
     # vars 每次从模板重拷：上一次运行写入的 NVRAM 启动项不该影响本次判定（可复现）
@@ -9483,6 +9523,34 @@ def check_verdict_contract() -> list[str]:
         got = (int(codes[name], 16) << 1) | 1
         if got != expect:
             bad.append(f"Code::{name} 算出 qemu_exit={got}，本脚本判定表期望 {expect}")
+    # **ADR-719 守卫 B**：准备阶段（构建 / 造夹具盘 / 宿主机侧注入）失败现在记成一行
+    # 量具级判定（NO-BUILD / NO-FIXTURE）而不是 `sys.exit` 掐断整链。
+    # 下面三条守的是**这条新路径自己别被写歪**。
+    self_src = (ROOT / "tools" / "aurora.py").read_text(encoding="utf-8")
+    head = self_src[:self_src.index('"""', self_src.index('"""') + 3) + 3]
+
+    # 1) 两个新值必须写在文件头的判定契约注释里（只加常量不加文档，下一个人不知道 rc=-2 是什么）
+    for value, code in NO_PREP_RC.items():
+        if f"{value}(rc={code})" not in head:
+            bad.append(f"契约注释里缺 {value}(rc={code}) 这一行")
+
+    # 2) 判定表不许把「这一档没准备好」写成期望值 —— 那等于期待环境坏掉
+    # 注意不能写 index("def do_test(")：本函数自己就含这个字符串，会把自己当成 do_test。
+    d0 = self_src.index("\ndef do_test(timeout: int) -> int:")
+    r0 = self_src.index("    rows = [", d0)
+    r1 = self_src.index("    ]\n", r0)
+    rows_block = self_src[r0:r1]
+    for value in PREP_VALUES:
+        if f'"{value}"' in rows_block:
+            bad.append(f"判定表把 {value} 当成了期望值 —— 准备失败不是判据")
+
+    # 3) rc 不许与既有判定值撞车（33/35/37/39 由内核端口算出，-1 是 HANG）
+    taken = set(want.values()) | {-1}
+    for value, code in NO_PREP_RC.items():
+        if code in taken:
+            bad.append(f"{value} 的 rc={code} 与既有判定值撞车")
+        taken.add(code)
+
     return bad
 
 
