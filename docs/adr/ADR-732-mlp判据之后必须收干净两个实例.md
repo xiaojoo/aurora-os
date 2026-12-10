@@ -11,11 +11,13 @@
 
 ## 2 修法
 在 `let ok = ...` 之前补 elf.rs/resource.rs 的现成形状：终止两个实例 + 各自 `drain_reap_for`，
-并把 `drained` 并入判据（收不干净就是红，不该让下一条撞上才暴露）。
+**但不把 `drained` 并入判据**（初版并入了，整链实测 mlp 5→9 跑红——`drain_reap_for` 有 1 秒上限，
+「收不干净」被算成「判据失败」，那是量具自己的账；已更正为只打日志）。
 
 ## 3 读数【实测】
 ```
 --features handles,fault-handle-proc-count → verdict: FAIL, qemu-exit=35（此前 300s HANG）
+默认档 → 108/108（mlp 不受影响）
 ```
 这正是该注入档的期望：**注入应当干净地红，而不是把内核挂住**。
 

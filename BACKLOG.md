@@ -39480,3 +39480,8 @@ HEAD `8beba7b`、树干净。对照链#4（92/33）：**+10 转绿，无新红�
 修法：`ok` 之前 `terminate_task(ta/tb) + drain_reap_for ×2`，`drained` 并入判据。
 **读数**：`--features handles,fault-handle-proc-count` → `verdict: FAIL / qemu-exit=35`（此前 300s HANG）。
 未做：其余 11 个 HANG 是否同级联未核；mlp 非注入档的 5 跑红未查。
+
+**整链#6（ADR-732 初版）回归：96/29（#5：102/23）。** 根因是把 `drained` 并进 mlp 判据 ⇒
+`t_l0_l1_mlp` 5→9 跑红（`drain_reap_for` 1 秒上限被算成判据失败）。已更正：收尾照做、只打日志，
+不入判据；更正后注入档仍 `FAIL(35)`、默认档 108/108。链#6 里 `fat32-probe,handles,fault-handle-proc-count`
+仍 HANG（run-23977）⇒ 那条挂死另有原因，与 mlp 无关。
