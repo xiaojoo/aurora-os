@@ -445,54 +445,74 @@ fn t_auicalc_executes() -> bool {
             );
         }
     }
-    let w14 = screen_bg == 0xFF20_2020 && screen_red == 0xFFFF_0000;
-    if !w14 {
-        crate::log_fatal!(
-            "auicalc: 真屏(0,0)={:#x} (40,40)={:#x} —— 应为 0xff202020 / 0xffff0000，合成没到屏上",
-            screen_bg, screen_red
-        );
-    }
-    let w13 = comp_closed == 0xFF40_4040;
-    if !w13 {
-        crate::log_fatal!(
-            "auicalc: 关闭窗口后(60,60)={:#x} 应为按键格色 0xff404040 —— 关了的窗口还在屏上",
-            comp_closed
-        );
-    }
-    let w12 = comp_old == 0xFF20_2020 && comp_new == 0xFFFF_0000;
-    if !w12 {
-        crate::log_fatal!(
-            "auicalc: 移动后旧位={:#x}新位={:#x} —— 应为 0xff202020 / 0xffff0000，旧位不对就是残影",
-            comp_old, comp_new
-        );
-    }
-    let w11 = comp_clip == 0xFF00_FF00 && comp_edge == 0xFF00_FF00;
-    if !w11 {
-        crate::log_fatal!(
-            "auicalc: 裁剪(60,60)={:#x} 边界(63,63)={:#x} —— 两者都应为纯绿 0xff00ff00",
-            comp_clip, comp_edge
-        );
-    }
-    let w10 = comp_over == 0xFFFF_0000;
-    if !w10 {
-        crate::log_fatal!(
-            "auicalc: 重叠区(16,16)={:#x} 应为纯红 0xffff0000 —— 上层没盖住下层",
-            comp_over
-        );
-    }
-    let w9 = comp_blit == 0xFF10_3060;
-    if !w9 {
-        crate::log_fatal!(
-            "auicalc: 合成缓冲(40,40)={:#x} 应为显示行色 0xff103060",
-            comp_blit
-        );
-    }
-    let w8 = comp_px == 0xFF20_2020;
-    if !w8 {
-        crate::log_fatal!(
-            "auicalc: 合成第0像素={:#x} 应为 0xff202020 —— 合成器没真写",
-            comp_px
-        );
+    // **ADR-750：W8-W14 是显示域判据，无显示档不求值 —— 与 W15/W16 同一条分流。**
+    //
+    // ADR-678 在这段上面写着「而这与 W8-W14 同一个道理：它们都是显示域的判据。
+    // 所以用 cfg! 分流，而不是在无显示档里去求值」，**但代码只对 W15/W16 做了**，
+    // W8-W14 照旧求值、照旧 log_fatal。
+    //
+    // 【实测后果】has_display=false 的构建里 t_auicalc_executes 必然打 7 条 [fatal]
+    // （合成缓冲/重叠区/裁剪/残影/关窗/真屏/首像素 全 0x0），而判定值仍是 -> ok ——
+    // 24,575 跑里有 306 跑是「块内打了 fatal、用例判 ok」。那不是「显示对了」，
+    // 是判据在无显示档里根本没生效（返回式里只有 v1/v2/retired）。
+    // 判据不生效比判据变红更坏：它在链里表现为绿。
+    let mut w8 = true;
+    let mut w9 = true;
+    let mut w10 = true;
+    let mut w11 = true;
+    let mut w12 = true;
+    let mut w13 = true;
+    let mut w14 = true;
+    if has_disp_early {
+        w14 = screen_bg == 0xFF20_2020 && screen_red == 0xFFFF_0000;
+        if !w14 {
+            crate::log_fatal!(
+                "auicalc: 真屏(0,0)={:#x} (40,40)={:#x} —— 应为 0xff202020 / 0xffff0000，合成没到屏上",
+                screen_bg, screen_red
+            );
+        }
+        w13 = comp_closed == 0xFF40_4040;
+        if !w13 {
+            crate::log_fatal!(
+                "auicalc: 关闭窗口后(60,60)={:#x} 应为按键格色 0xff404040 —— 关了的窗口还在屏上",
+                comp_closed
+            );
+        }
+        w12 = comp_old == 0xFF20_2020 && comp_new == 0xFFFF_0000;
+        if !w12 {
+            crate::log_fatal!(
+                "auicalc: 移动后旧位={:#x}新位={:#x} —— 应为 0xff202020 / 0xffff0000，旧位不对就是残影",
+                comp_old, comp_new
+            );
+        }
+        w11 = comp_clip == 0xFF00_FF00 && comp_edge == 0xFF00_FF00;
+        if !w11 {
+            crate::log_fatal!(
+                "auicalc: 裁剪(60,60)={:#x} 边界(63,63)={:#x} —— 两者都应为纯绿 0xff00ff00",
+                comp_clip, comp_edge
+            );
+        }
+        w10 = comp_over == 0xFFFF_0000;
+        if !w10 {
+            crate::log_fatal!(
+                "auicalc: 重叠区(16,16)={:#x} 应为纯红 0xffff0000 —— 上层没盖住下层",
+                comp_over
+            );
+        }
+        w9 = comp_blit == 0xFF10_3060;
+        if !w9 {
+            crate::log_fatal!(
+                "auicalc: 合成缓冲(40,40)={:#x} 应为显示行色 0xff103060",
+                comp_blit
+            );
+        }
+        w8 = comp_px == 0xFF20_2020;
+        if !w8 {
+            crate::log_fatal!(
+                "auicalc: 合成第0像素={:#x} 应为 0xff202020 —— 合成器没真写",
+                comp_px
+            );
+        }
     }
     crate::log_info!("auicalc: handled={} clicks={}", handled, clicks
     );
@@ -652,7 +672,7 @@ fn t_auicalc_executes() -> bool {
     // 否则容器的 VA 保留留给下一个 `load`）。
     let retired = retire_task(t);
     // **V1/V4 不计入本片返回值**：V1 依赖 present 返回，而它挂住了。
-    v2 && v3 && w1 && w2 && w3 && retired
+    v2 && v3 && w1 && w2 && w3 && w8 && w9 && w10 && w11 && w12 && w13 && w14 && retired
 }
 ktest!(KT_AUICALC, t_auicalc_container);
 
