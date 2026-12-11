@@ -6810,6 +6810,8 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
     }
     let p = elf::parse(bytes).map_err(LoadError::Elf)?;
     let (image_lo, image_hi, image_pages) = check_image_span(&p)?;
+    // **ADR-739**：load 四步边界打点。
+    crate::log_info!("load: parse+span ok");
     let mut data_va = 0u64;
     // 装出来的每一段都由**要运行它的任务**持有（`spawn_user` 再加一条内核栈）。
     // 之前这里 `forget`，于是 exec/exit 循环会把 `MAX_VA_RESERVATIONS` 吃光，
@@ -6829,6 +6831,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
             // 零长度段（`memsz == 0`）不需要映射，也不该登记一段空保留
             continue;
         }
+        crate::log_info!("load: 段 {:#x} reserve 前", seg.vaddr);
         match mm::reserve_va_at_checked(seg.vaddr, pages as usize) {
             Ok(()) => {}
             Err(mm::VaDenied::Reserved { va, res_base, res_end }) =>

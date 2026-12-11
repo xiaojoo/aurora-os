@@ -39621,3 +39621,17 @@ user-sse: V2 load B 前
 第五假设（tsc 不前进）仍开着，但更像**锁等待**（不吃 tick）。
 下一轮：在 `load` 内四步（elf::parse → check_image_span → reserve_va_at_checked → 逐块 map）之间
 各打一行；或直接读 VMM 锁的等待实现（若它忙等且不检查 IF/时钟，那就是这条挂死的形状）。
+
+**load(B) 卡在映射阶段（ADR-739）**：
+
+```
+user-sse: V2 load B 前
+load: parse+span ok
+load: 段 0x1000d0000 reserve 前
+load: 段 0x1000d2000 reserve 前
+（无输出）
+```
+
+⇒ 两段的 **VA 保留都过了**；卡在**映射阶段**（`while k < pages` 的 `mm::map` / `owned.push`）
+或其后栈段。`mm::map` 内部取 VMM  `set_leaf` → `tlb_invalidate`；下一步在 map 调用前后各一行，
+并把 `pages/k/order` 打出来——若卡在第一块，就是 `set_leaf`/`tlb_invalidate` 或 VMM 锁本身。
