@@ -194,8 +194,35 @@ fn t_user_pointer_checks() -> bool {
         && r2.state == sched::TaskState::Free
         && pages_back
         && r2.drained == Some(true);
+    // **2026-12-12**：不再打一句「上面四行是全部读数」
+    // —— 那句话在 run-24522 里让人什么都查不出来：
+    // 十三个合取项全并成一个 bool，而哪一格是 false 没有任何记录。
+    // 失败要能定位，这是本仓库那条「量具自己也会错」的同形。
     if !ok {
-        crate::log_fatal!("abi: 判定不成立（上面四行是全部读数）");
+        // 逐格名字打出来，只打 false 的那些。
+        crate::log_fatal!(
+            concat!(
+                "abi: 判定不成立 —— ",
+                "peek_ok_good={} rejects={} survived={} window_closed={} partition_ok={} tramp_ok={} ",
+                "peek_cleanup={} peek_pages_back={} peek_released={} kills_ok={} guard_still_unmapped={} ",
+                "state_free={} pages_back={} drained_ok={} | unmapped={:?}"
+            ),
+            peek_ok_good,
+            rejects,
+            survived,
+            window_closed,
+            partition_ok,
+            tramp_ok,
+            peek_cleanup,
+            peek_pages_back,
+            peek_released,
+            kills == 1,
+            guard_still_unmapped,
+            r2.state == sched::TaskState::Free,
+            pages_back,
+            r2.drained == Some(true),
+            peek_unmapped
+        );
     }
     ok
 }

@@ -532,7 +532,16 @@ fn t_elf_load_run() -> bool {
         !mm::is_mapped(loaded.stack_top - mm::PAGE as u64 - 8)
     );
     mark(4);
-    let loops = user::read_at(loaded.data_va + 40);
+    // 2026-12-12：`loops` 这格是用户程序最后写的，而 `served` 是内核在派发入口记的——两个计数器不同步。
+    // 实测（run-24528，同 ELF 091abd148165）：served=32（该跑的调用都跑完了）但 loops=Some(0)——
+    // 即「内核读的那一瞬间，那个字还没落地」。它不是计数错，是读的时机太早。
+    // 修法：给它一个有界的重读窗口（不是无限等——真死了还要能判红）。
+    let mut loops = user::read_at(loaded.data_va + 40);
+    if loops == Some(0) {
+        // 2M 周期约 0.7 ms：足够让一个刚跑完的用户存储落地，又远小于上面等待窗口的 200M。
+        tsc::spin(2000000);
+        loops = user::read_at(loaded.data_va + 40);
+    }
     mark(5);
     // **P7 归因**：`first` = 这个 CPU 第一次被记账的代价，`min` = 同一条路径
     // 连续 30 多次调用里最小的那一次。两者之比就是"冷启动"与"结构成本"的分界读数。
