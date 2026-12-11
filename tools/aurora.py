@@ -6000,6 +6000,12 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         kernel_rc_used = True
     else:
         kernel_rc_used = False
+    # **2026-12-12**：把「这一跑的 rc 是谁给的」变成**可查的字段**，而不只是一个死变量。
+    #
+    # 实测（`build/a3-matrix.log` 时代）：`kernel_rc_used` 算出来了、也打了日志，但**没有任何判据读它**。
+    # 后果不是「判错」，是「看不见」：内核报 33、QEMU 超时被杀时，这一跑看起来与干净收场一模一样。
+    # 与 ADR-305 的 `PxCI=0` 二义性、ADR-310 的 `end_bus` 从未被读同形：**算了但没人读**。
+    rc_source = "kernel" if kernel_rc_used else "qemu"
     if rc == 33:
         verdict = "PASS"
     elif rc in (35, 37, 39):
@@ -6083,7 +6089,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     else:
         tag = " 警告：无 image-info.txt，无法确认启动的是哪个产物"
     _elapsed = time.time() - t0
-    print(f"判定={verdict} qemu_rc={rc} 用时={_elapsed:.1f}s{tag}")
+    print(f"判定={verdict} qemu_rc={rc} rc来源={rc_source} 用时={_elapsed:.1f}s{tag}")
     # **用时入库**（BACKLOG §473 / 裁决 C）：每次跑都记，不只 HANG 那次。
     #
     # 为什么：§472 发现 HANG 的用时恰好等于预算，而正常只有 6 秒——
@@ -6094,7 +6100,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         _elf = kv.get('elf_sha256', '?')[:12] if fp.exists() else '?'
         with RUN_TIMES.open('a', encoding='utf-8', newline='') as _f:
             _f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\t"
-                     f"{_variant}\t{verdict}\t{_elapsed:.2f}\t{_elf}\n")
+                     f"{_variant}\t{verdict}\t{_elapsed:.2f}\t{_elf}\t{rc_source}\n")
     except OSError as _e:
         # 记不下来不该让判定红：它是量具的旁路，不是判据。
         print(f"   用时入库失败（不影响判定）：{_e!r}")
