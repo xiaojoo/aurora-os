@@ -39672,3 +39672,13 @@ PMM 假设也退场（`phys_alloc 后` 已打）。
 **下一轮**：把 `mm::map` 的探针窗口从 `0x1000d..0x1000e` 改成 `flags.user`（或加
 `0x100100000..0x100200000`），看这一段是否停在 `set_leaf`/`effective_flags`/tlb——
 三选一，一行可判。
+
+**ADR-743：卡在 `tlb_invalidate(0x100103000)` 或其后的链校验**
+
+```
+map: user 链校验前 / user set_leaf 前 0x100103000 / user tlb 前 0x100103000 →（无输出）
+```
+（`0x1000d2000` 的同一组三行全过——同为 flags.user，差别只剩地址所在表与 A 已可被任意 CPU 调度）
+⇒ 卡在 `tlb_invalidate` 用户分支（若它含 shootdown 等回执）或紧随的 `effective_flags` 链校验。
+**下一轮**：在 `tlb_invalidate` 内前后各一行（尤其它的 shootdown 调用点），以及链校验循环体内一行。
+若 shootdown 在等某颗 CPU 回执 ⇒ 查那颗 CPU 的 IF/临界区（这会是六个假设之后第七个、也是最深的一个）。

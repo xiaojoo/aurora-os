@@ -1631,6 +1631,12 @@ pub fn map(va: VirtAddr, frames: OwnedFrames, flags: PageFlags) -> Result<Mappin
     for k in 0..frames.count() {
         let a = va.0 + (k as u64) * PAGE as u64;
         let p = frames.base().0 + (k as u64) * PAGE as u64;
+        if flags.user {
+        crate::log_info!("map: user 链校验前");
+    }
+    if flags.user {
+            crate::log_info!("map: user set_leaf 前 {:#x}", a);
+        }
         if let Err(e) = set_leaf(a, p | flags.bits(), false, flags.user) {
             // 回滚已建立的部分，不留半截映射
             for j in 0..k {
@@ -1640,6 +1646,9 @@ pub fn map(va: VirtAddr, frames: OwnedFrames, flags: PageFlags) -> Result<Mappin
         }
         if a >= 0x1000_d0000 && a < 0x1000_e0000 {
             crate::log_info!("map: set_leaf ok {:#x}", a);
+        }
+        if flags.user {
+            crate::log_info!("map: user tlb 前 {:#x}", a);
         }
         tlb_invalidate(a);
         if a >= 0x1000_d0000 && a < 0x1000_e0000 {
