@@ -6126,23 +6126,33 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_PROC_ENUM => sys_proc_enum(frame),
         #[cfg(feature = "handles")]
         SYS_PROC_STAT => sys_proc_stat(frame),
-        // ---- 48–61：**已声明未实现**（ADR-165 决策 4 预留，ADR-176 给它们诚实的错误码）
+        // ---- 48–61 与 72–77：**逐族核对现状**（2026-12-12 重写；上一版整段已过期 20+ 个 ADR）
         //
-        // 这 14 个号今天只有常量、没有实现。此前它们落到 `_ =>` 回 `-1 EINVAL`，
-        // 而 `-1` 的语义是"参数形状不对"——用户程序会被引导去检查一个没写错的参数，
-        // **归因方向完全相反**。现在它们各有显式臂，回 `-18 ENOSYS`，
-        // 并把次数记进 `NOSYS_NR`（与 `UNKNOWN_NR` 分开，理由见那两个 static 的注释）。
+        // 上一版这里写"这 14 个号今天只有常量、没有实现"——**那句话已经不对了**，
+        // 而且它害过人：有人据此判断"56–59 input 还是空壳"，实际早就实现了。
+        // 逐族现状（`check-syscall-abi-arms` 只对账"有没有臂"，不证臂里干的对不对）：
         //
-        // **为什么不加 `#[cfg]` 门控**（这是刻意的，不是漏写）：
-        // 48–61 属于 network / input / audio 三族，今天三族都不存在。若给这些臂挂上
-        // `#[cfg(feature = "network")]` 之类的门，那么在**别的 feature 组合下这些臂会消失**，
-        // 于是「声明的号必有臂」这条门禁（`check-syscall-abi-arms` 规则 3，ADR-176 决策 5）
-        // 又会在那个组合下漏掉同一批号——门禁会随构建配置时绿时红，而它的红会被读成
-        // "这次改动坏了"。这些臂必须**无条件存在**：它们声明的正是"这个号在、功能不在"。
+        //   48–55  socket 族  ✅ **有真实现**（`handles` 档）：SYS_SOCK_CREATE/BIND/LISTEN/
+        //                      CONNECT/ACCEPT/SEND/RECV/CLOSE 各有真 handler；
+        //                      无 `handles` 时落 `nosys()`（这是"档位不支持"，不是"没写"）。
+        //   56–59  input 族   ✅ **有真实现，且无 `#[cfg]` 门控**：sys_input_read/poll/grab/release。
+        //                      依赖 `ps2-kbd`/`ps2-mouse` 才有事件源；没源时 read 回 0（无事件），
+        //                      不是错误——判据见 ADR-392 的 I1–I4。
+        //   60–61  audio 族   ❌ **仍是 `nosys()`**：等 ADR-163 的 HDA。
+        //   72–77  fd 族      ✅ 有真实现（`handles` 档）：install/lookup/close/list/read/write。
         //
-        // 落地的分片：socket 族等 ADR-166 的 network 模块、输入族等 ADR-162 的 USB HID、
-        // 音频族等 ADR-163 的 HDA。实现落地时把对应那一行换成真 handler，
-        // 并按 ADR-176「验收」重写 `t_syscall_abi_arms` 里那一格（**不许直接删**）。
+        // **为什么 `nosys()` 必须是 `-18 ENOSYS` 而不是 `-1 EINVAL`**（ADR-176）：
+        // `-1` 的语义是"参数形状不对"，会把用户程序引去检查一个没写错的参数——
+        // **归因方向完全相反**。现在 `nosys()` 记进 `NOSYS_NR`（与 `UNKNOWN_NR` 分开）。
+        //
+        // **为什么 60/61 的臂不挂 `#[cfg(feature = "audio")]`**（这是刻意的，不是漏写）：
+        // 挂了之后，在**别的 feature 组合下这个臂会消失**，于是「声明的号必有臂」
+        // （`check-syscall-abi-arms` 规则 3，ADR-176 决策 5）会在那个组合下漏掉同一批号——
+        // 门禁随构建配置时绿时红，而它的红会被读成"这次改动坏了"。
+        // 这些臂必须**无条件存在**：它们声明的正是"这个号在、功能不在"。
+        //
+        // 落地时把对应那一行换成真 handler，并按 ADR-176「验收」重写
+        // `t_syscall_abi_arms` 里那一格（**不许直接删**）。
         #[cfg(feature = "handles")]
         SYS_FD_INSTALL => sys_fd_install(frame),
         #[cfg(not(feature = "handles"))]
