@@ -39581,3 +39581,17 @@ let la = user::load(SSEPROBE_ELF);                               // ← 之后�
 **下一轮两行仪器**（不改判据）：在 `load(SSEPROBE_ELF)` 前后各打一行、在 `drain_reap` 返回处打
 `state_of(t1)/owned_of(t1)`。若 `state` 仍是 Runnable ⇒ 卡在"没人收它"；若 `load` 前一行打了、
 后一行没打 ⇒ 卡在 VMM 锁，查谁持有（`with_vmm_lock` 的调用点 + 遗留任务是否死在锁内）。
+
+**t_user_sse 卡点再收窄（ADR-736）：VMM 锁假设被否**
+
+```
+user-sse: V2 load 前 t1 state=Free owned=0
+user-sse: V2 load 后 ok（没卡在 VMM 锁）
+（仍无 [test] t_user_sse）
+```
+
+⇒ V1 其实收干净（`released` 不动是另一个计数口径）；`load` **没卡**。
+**卡点在 `load` 之后：`spawn_user`（alloc_va_range/phys_alloc/拿槽）或随后的 with_interrupts 等待段。**
+四个假设至此全否：mlp 残留 / 注入 / timer 失败 / VMM 锁。
+下一轮：在 `spawn_user` 前后各打一行（它内部三步：alloc_va_range → phys_alloc → 找 Free 槽）；
+若 spawn 也过，则卡在等待段（`tsc` 有界，若卡说明 `tsc::now` 本身不前进——第五个假设）。

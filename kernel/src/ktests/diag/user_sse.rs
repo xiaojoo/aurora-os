@@ -104,10 +104,14 @@ fn t_user_sse() -> bool {
     // 所以这里改成：**同时起两个，再一起等**。
     let ma: u64 = 0xAAAA_0000_1111_2222;
     let mb: u64 = 0xBBBB_0000_3333_4444;
+    // **ADR-736**：V1 未回收时 V2 的 load 可能卡在 VMM 锁 —— 前后各打一行。
+    crate::log_info!("user-sse: V2 load 前 t1 state={:?} owned={}",
+        crate::sched::state_of(t1), crate::sched::owned_of(t1));
     let la = match crate::sched::user::load(SSEPROBE_ELF) {
         Ok(l) => l,
         Err(_) => return false,
     };
+    crate::log_info!("user-sse: V2 load 后 ok（没卡在 VMM 锁）");
     let ba = la.data_va;
     let ta = match crate::sched::spawn_user(la.entry, la.stack_top, ma, la.owned) {
         Ok(t) => t,
