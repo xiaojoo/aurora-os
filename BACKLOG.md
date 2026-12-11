@@ -39845,3 +39845,29 @@ AuroraFS、通知 broker、按键注入、低权限凭据、S1句柄进程计数
 **auicalc 的"首试失败-重试"行为**值得单独记账：它让 46+ 份链内日志出现 fatal 行却多数最终通过——
 下一个开这类事故时应先读测试的重试结构，别把打印当判定。
 
+
+**工具链事故与恢复（2026-12-11，`.tools` 被 `git worktree remove --force` 穿透联接清空）**
+
+**事故**：为做父提交对照实验建了 `H:/aurora-os-parent` worktree；worktree 缺 `.tools`，我建了
+`mklink /J H:\aurora-os-parent\.tools H:\aurora-os\.tools` 联接。实验结束后 `git worktree remove --force`
+**沿联接递归删除**，把主树 `.tools`（rustup/cargo/qemu/limine 全部，约数百 MB）清空。
+`git worktree remove` 在 Windows 上不识别 junctions 为边界——**worktree 里绝不能放指向别处的联接**。
+
+**恢复清单（全部按 `tools/versions.toml` 的钉子重建，逐项验证过）**：
+- rustup：`static.rust-lang.org/.../rustup-init.exe`（12.8MB）→
+  `RUSTUP_HOME=.tools/rustup CARGO_HOME=.tools/cargo rustup-init -y --no-modify-path --profile minimal
+  --default-toolchain 1.99.1 -c llvm-tools`；再 `rustup target add x86_64-unknown-none --toolchain 1.99.1`。
+  **验证**：`cargo -vV` = 1.99.1；重建后四个用户 ELF 的 sha 与夹具逐字一致（`d23a904c00a5` 等）⇒ 工具链身份正确。
+- QEMU：`qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe`（206,615,928B，sha512 按 versions.toml）。
+  单流太慢（30 分钟 24MB）；10 路 range 无校验会截断（合并 135MB、sha512 不符）。
+  可用做法：12 路 range **逐块尺寸校验 + 续传重试**，合并后 sha512 对账——脚本在 `build/fetch_qemu2.sh`（未跟踪）。
+  装法：`qemu-setup.exe /S /D=H:\aurora-os\.tools\qemu`（NSIS 静默，/D 放最后、不带引号）。
+- limine：`git clone --depth 1 --branch v11.4.1-binary https://github.com/limine-bootloader/limine.git`，
+  该标签**根目录就有 `BOOTX64.EFI`**（不在 bin/ 下）；复制到 `.tools/limine-bin/`。
+- 配方脚本 `.tools/env.sh`、`fetch_qemu.sh` 的原本存档在 `build/s4-archive/aurora-os-main/.tools/`。
+
+**环境相关的一个坑（同日早些时候记过一半）**：本会话的 Bash shell 不 source `.tools/env.sh` 时，
+PATH 无 `rustc`；`check` 的 `check-doc-numbers` 会因宿主构建脚本 "program not found" 红。
+恢复后 `.tools/cargo/bin` 是 **rustup shim**（旧布局是实拷贝），shim 需要 `RUSTUP_HOME`——
+`env.sh`/`aurora.py` 都提供；**裸 shell 里跑宿主 cargo 必须 source env.sh**。
+
