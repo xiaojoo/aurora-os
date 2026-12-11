@@ -71,6 +71,24 @@ fn t_l0_l1_mlp() -> bool {
         return false;
     };
     crate::log_info!("mlp: B spawned base={:#x} t={}", base_b, tb);
+    // **2026-12-12**：把「谁把 A 标成 Free」钉下来。
+    //
+    // 已经夹到一句调用：两行快照之间只有 `wait_for_task(tb, …)`，而失败跑里 A 从
+    // `Runnable/runs=0/mapped=true` 变成 `Free/runs=0/mapped=false`。
+    // `reap` 只回收 `st ∈ {Free,Done}` 的槽 ⇒ **先有人把它标 Free，页才被撤**。
+    //
+    // 这里打的是**任务 id**（`NEXT_ID` 单调发号，回绕前不会撞上新住户），不是槽号 ——
+    // 槽号会被复用，而 id 不会。有了它，下一次红就能回答「A 的槽是被回收了还是被复用了」。
+    //
+    // 三条都可能：① `terminate_task` 被别人调到；② `kill_current`（它自己故障退出）；
+    // ③ 槽被下一次 `spawn_user` 复用（那会换一个新 id）。
+    crate::log_info!(
+        "mlp: A 身份 t={} id={} state={:?} runs={}",
+        ta,
+        crate::sched::id_of(ta),
+        crate::sched::state_of(ta),
+        crate::sched::runs_of(ta)
+    );
     // **2026-12-12**：加两个**关键点**的状态快照 —— 失败现场已经证明 `runs_a=0`（A 一次都没被调度过），
     // 但不知道它是在**哪一段**变成 0 的。这两行把区间切成三段：
     //

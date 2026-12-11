@@ -40424,3 +40424,57 @@ persist-arm: snd_wnd=0 in_flight_raw=0 armed=None tmr=(0,0,0) uptime=None
 与 `mlp: A 就位` 的 `t={}` 对账 —— 谁撤的、撤的是不是 A，一眼可判。
 那是**内核热路径加日志**，按 ADR-749 的教训（热路径串口是放大器）必须先证明它不改时序，
 所以不在本轮硬塞。
+
+
+**12-12 第十一批：`heapprobe` 与 `mlprobe` 是**同一个形状** —— spawn 了、`runs=0`、槽已 `Free`**
+
+`heapprobe` 的新诊断在失败现场打出来了（`run-24733`）：
+
+```
+[info] heapprobe: 内核侧 entry=0x100000000 data_va=0x100080000 served0=70 served=87 state=Free runs=0 timer=true
+[fatal] heapprobe: 判据不成立 魔数=0x0（期望 0x48454150）
+```
+
+### 41 个「新格式」跑的分组
+
+| 读数 | 跑数 |
+|---|---|
+| `state=Free runs=1`（PASS） | 23 |
+| `state=Free runs=2`（PASS） | 15 |
+| **`state=Free runs=0`（FAIL）** | **3** |
+
+**分界干净得不像话**：`runs=0` 的**全部**失败，`runs>=1` 的**全部**通过。没有例外。
+
+### 两族是同一个形状
+
+| 用例 | 失败读数 |
+|---|---|
+| `mlprobe` | `state_a=Free runs_a=0 mapped_a=false` |
+| `heapprobe` | `state=Free runs=0` |
+
+**两族的共同点**：任务被 `spawn` 了、**一次都没被调度**（`runs=0`）、槽已经是 `Free`。
+
+这比「两个独立缺陷」有用得多：**它是一条共性**，处置可以一起做。
+
+### 与 `reap` 的判据对上
+
+`reap` 只回收 `st ∈ {Free, Done}` 且 `owned.n > 0` 的槽。
+所以顺序必然是：**先有人把任务标 `Free`（或 `Done`）⇒ `reap` 才撤它名下的页**。
+而 `runs=0` 说明**这个任务从未被 `pick_next` 选中过**。
+
+⇒ 问题在「**spawn 之后、第一次调度之前，槽被标成 Free**」这一段。
+
+### 候选（按「谁能标 Free」穷举，仍未判）
+
+能把槽标 `Free` 的只有三处：`terminate_task`（标 Free）、`kill_current`（标 Done）、`reap`（归化成 Free）。
+
+1. **`terminate_task` 被别的路径调到**（`main.rs` 三处、`notify_broker` 两处）—— 但那几处都要有句柄/会话，
+   而 `mlp`/`heapprobe` 的用例上下文里没有；
+2. **`kill_current` 自己退出** —— 但它要先进用户态，与 `runs=0` 矛盾；
+3. **槽被下一次 `spawn` 复用** —— 但 `mlp` 两行快照之间没有 spawn，`heapprobe` 也没有；
+4. **`finish_sweep`/用例边界的收尾把上一个用例留下的槽归化了** —— 而新 spawn 的槽恰好落在同一个下标上。
+   **这条与「`runs` 是槽的字段、不是任务的字段」直接相关**：`runs` 在 `spawn` 时被清 0（`mod.rs:852`），
+   若槽在下标层面被复用而某个路径读的是**旧下标**，就会读到 `runs=0`。
+
+**四条都没有读数支撑。** 下一步要打的是「标 Free 的那一瞬是谁干的」——
+那需要在 `terminate_task`/`kill_current`/`reap` 三处各加一行（**热路径**），按 ADR-749 的教训不硬塞。
