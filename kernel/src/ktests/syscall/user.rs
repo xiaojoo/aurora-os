@@ -3169,6 +3169,18 @@ ktest!(KT_TCP_SOCKET, t_tcp_socket);
 #[cfg(feature = "handles")]
 fn t_tcp_syscall() -> bool {
     use crate::network::{socket, tcp, tcp_conn};
+    // **2026-12-12**：K2 的前置是 `tmr::add_after_ms` 能登记成功，而它要 `now_us()`；
+    // `now_us()` 在**时钟没标定时回 `None`**（`clock::uptime_micros` 的注释：
+    // "锚点没记 / 频率没标定 ⇒ None，绝不回退成默认值"）。
+    //
+    // 实测（run-24552）：`persist-arm: snd_wnd=0 in_flight_raw=0 armed=None tmr=(0,0,0) uptime=None`
+    // —— 三个前置分量全对，**只有 uptime 是 None**。而这一档（fs-open）此前没人标定过时钟。
+    //
+    // 这与 ADR-748 那条「用例必须自足」同形：**用例假设别人已经标定过时钟**。
+    // 修法与其它 13 处同源（`elf.rs:1048`、`sync.rs:346`）：进门先标定。
+    if crate::clock::current().is_none() {
+        crate::calibrate_clock_once();
+    }
     let mut ok = true;
     let Some(owner) = crate::sched::current_identity() else {
         crate::log_fatal!("tcpsys: 无身份");
@@ -3403,7 +3415,20 @@ fn t_tcp_syscall() -> bool {
         let dispatched = socket::dispatch_timer(crate::time::timer::Kind::TcpPersist, ps as u64);
         let after = socket::persist_stats();
         let k3 = dispatched && after.0 > before.0;
+        // 2026-12-12 (K2 intermittent): tcp_arm_persist_timer 的前置是 needs_probe(in_flight)，
+        // 即 snd_wnd == 0 && in_flight == 0。in_flight = snd_nxt - cc.snd_una。
+        // 实测 run-24548: una=0x10000303 snd_nxt=0x10000303 (相等) 但 K2=false;
+        // 通过的 run-24543/24544 同样相等 ⇒ 差值不是分界，真正变的是 win.snd_wnd。
+        // 不猜结论：把前置的三个分量各自打出来，下一次红就能定位。
+        let (w_snd, infl) = {
+            let di = socket::tcp_info(ps, pg);
+            (socket::tcp_snd_wnd(ps, pg).unwrap_or(0xffff),
+             di.map(|i| i.snd_nxt.wrapping_sub(i.cc_snd_una)).unwrap_or(0xffff_ffff))
+        };
         let armed = socket::tcp_arm_persist_timer(ps);
+        let tstats = crate::time::timer::stats();
+        crate::log_info!("persist-arm: snd_wnd={} in_flight_raw={} armed={:?} tmr={:?} uptime={:?}",
+            w_snd, infl, armed, tstats, crate::time::clock::uptime_micros());
         // **K4**：窗口非 0 时不登记（先把窗口恢复）
         let ack_up = tcp::Segment { src_port: 9996, dst_port: 46013, seq: 402, ack: iss_p.wrapping_add(1),
             flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
