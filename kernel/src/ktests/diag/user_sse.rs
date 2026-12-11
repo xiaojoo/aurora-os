@@ -129,6 +129,7 @@ fn t_user_sse() -> bool {
         }
     };
     let bb = lb.data_va;
+    crate::log_info!("user-sse: V2 spawn B 前（load B 已返回）");
     let tb = match crate::sched::spawn_user(lb.entry, lb.stack_top, mb, lb.owned) {
         Ok(t) => t,
         Err(_) => {

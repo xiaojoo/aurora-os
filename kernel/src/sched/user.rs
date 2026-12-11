@@ -6923,6 +6923,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
     let m = mm::map(VirtAddr(stack_va), sf, PageFlags::USER_RW).map_err(LoadError::Mm)?;
     owned.push(m).map_err(LoadError::Mm)?;
 
+    crate::log_info!("load: 返回前（栈 map 已过）");
     Ok(Loaded {
         entry: p.entry,
         data_va,

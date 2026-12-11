@@ -39704,3 +39704,15 @@ compiler_fence(SeqCst);
 - 本轮日志出现**多条 `tlb: 出 0x100103000`**（0x20e57/0x20e59/0x20e5b/0x20f19）——
   同一栈 VA 被反复 map，说明流程并非完全静止：**它可能在"重试/多实例"的路上**，
   而不是卡在一个点。这点与"卡死"假设本身冲突，需要下一次带 `k`/`pages` 的打点确认。
+
+**ADR-746（关键）：`load(B)` 完整返回，卡点在 `spawn_user(B)` 或等待段**
+
+```
+tlb: 出 0x100103000 → load: 返回前（栈 map 已过）→ user-sse: V2 spawn B 前（load B 已返回）→（停）
+```
+
+⇒ 整个 `load` 走通了。卡点在 **`spawn_user(lb.entry, …, lb.owned)`（B 的 spawn）** 或紧随的等待段。
+`spawn A` 成功、`spawn B` 是同一函数的第二次调用，**唯一环境差仍是「A 已 Runnable」**。
+**下一轮一行**：`let tb = match …` 之后插「spawn B 后」；不打 ⇒ 卡在 spawn B 内部（下一个二分：
+`alloc_va_range(USER_STACK_VA_PAGES)` / `phys_alloc(kstack)` / 找 Free 槽 三步）；
+打了 ⇒ 卡在等待段（第七假设 TSC 不前进回到桌面）。
