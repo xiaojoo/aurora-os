@@ -40231,3 +40231,56 @@ persist-arm: snd_wnd=0 in_flight_raw=0 armed=None tmr=(0,0,0) uptime=None
 （这两个提交不碰 `kernel/src` / `Cargo.toml` / 工具链，所以本该如此；但**证据是解析出来的，不是推断的**。）
 
 **下次仍应冻结**：这次只是恰好两个提交都是纯文档。
+
+
+**12-12 新发现（未归因）：`negative-probe` 第 4 遍在 `elf::rejects` 闭包里发生 ring0 页错误**
+
+`build/a5-matrix.log` 的 `启动循环三次后进安全模式` 那一行读数是 `SEQ-BROKEN(rc=39)`，期望 `FAIL(rc=35)`。
+四遍读数本身**完全正确**：
+
+```
+四遍读数 连续失败=[0, 1, 2, 3] 模式=['Normal', 'Normal', 'Normal', 'Safe'] 判定=['FAIL','FAIL','FAIL','EXCEPTION']
+```
+
+前 3 遍都按设计 `FAIL(35)`，第 4 遍进了 Safe 却报 `EXCEPTION(39)`。看 `run-24592.log`：
+
+```
+[test] 0x00000238 t_task_exit -> ok
+[ktest] 0x00000239 next t_user_roundtrip
+[kill] 0x0000023c unexpected #PF rip=0x100103000 cr2=0x100103000 err=0x15 cpu_cpl=3   ← 预期的用户态 guard 踩踏
+[info] 0x0000023d user: good frame=… cr2=0x100103000
+[fatal] 0x0000023e unexpected #PF rip=0xffffffff8000ba36 cr2=0x0 err=0x0 cpu_cpl=0   ← 内核态！
+```
+
+`cr2=0x0 err=0x0` ⇒ **内核在读地址 0**（不是用户态传进来的坏指针）。
+
+**符号化**（`build/sym.py` + 本机 ELF）：
+
+```
+0xffffffff8000ba36 = elf::rejects::{closure} + 0x76（sym 0xffffffff8000b9c0, size 0x257）
+```
+
+即 `t_elf_container` 的负样本闭包 `with_elf_copy(|v| { mutate(v); elf::parse(v) })` 里面。
+
+### 它有多罕见（这才是要点）
+
+扫 `build/` 全部 4000+ 份 `run-*.log`，**这个精确签名只出现 1 次**（就是 `run-24592`）。
+⇒ **不是稳定复现的缺陷**，也不是本轮改动引入的（本轮改的是 `syscall.rs`/`elf.rs` 的**日志与读取时机**，
+`rejects` 闭包一个字没动）。
+
+### 候选成因（**都是候选，没判**）
+
+1. `mutate` 的某一条写越界，把相邻静态量踩成 0，随后 `elf::parse` 从空切片读；
+2. `with_elf_copy` 的 `UnsafeCell` 借用边界（注释里写着「每次借用都被限制在一次调用的函数体内」）
+   在第 4 遍（Safe 模式，前面已跑过 3 遍负样本）这种**重复进入**的形状下被破坏；
+3. Safe 模式与前面几遍的环境差异（状态区读不到 ⇒ 某些初始化被跳过）。
+
+**三条都没有读数支撑**，所以只记候选。
+
+### 为什么值得单独记
+
+这是本轮唯一一次**内核态**页错误（`cpu_cpl=0`）。此前记录的所有 `unexpected #PF` 都是 `cpu_cpl=3`
+（用户态，预期行为）。**内核态 cr2=0 是另一类**——它意味着「内核自己解引用了一个空指针」，
+而不是「用户递了坏地址」。这类缺陷一旦稳定复现就是 L4。
+
+**未做**：没有二分（无法稳定复现，一次一跑没有对照）；没有读 `rejects` 闭包的全部 22 条负样本看哪一条越界。
