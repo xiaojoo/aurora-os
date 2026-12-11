@@ -39787,3 +39787,28 @@ ADR-748 的修复第一次让 `fat32-probe,handles` 套件跑过第 51 条，尾
 **欠账**：独立会话二分 ADR-749（锚点已备：`build/sym.py`、`build/patch_kstack_probe.py` 与
 `build/revert_kstack_probe.py`，均未跟踪）；在 125 行整链上用更多样本量收集尾段读数。
 
+
+**ADR-749 处理（2026-12-11）：热路径串口诊断行是两族新红的放大器；已在主树剥除**
+
+**归属实验（先证不是 ADR-748 引入）**：父提交 `1440db3` 的 detached worktree、同变体
+`fat32-probe,handles,fault-handle-is-live-gen` 复跑 = **EXCEPTION(39)**（`shootdown 超时 va=0xffff800030882000`
++ auicalc 显示失败）。⇒ 链6（96/29，树里 `tlb: 进`/`ktest next` 各 0 次、shootdown/DF 各 0 次）之后、
+ADR-733…747 这一串**热路径串口诊断**（`tlb_invalidate` 进/出、`mm::map` 用户五行、`load` 八行）进树后，
+两族（DF、shootdown 超时）才出现。
+
+**因果实验（单一变量）**：同 worktree 把这 15 行换成 no-op（保留语句与花括号），同变体连跑 =
+**FAIL(35) × 2 同 ELF `c4461ac7c2a9`**，`t_handle_is_live -> failed` 在场、**无 shootdown、无 DF**。
+机制：`tlb_invalidate` 在**持 VMM(20) 锁**时打两行串口 ⇒ 锁持有期被串口吞吐放大；
+其它核在 IF=0 的 VMM 自旋里收不到 shootdown IPI ⇒ 20,000,000 周期上界到期 ⇒ L4；同一条时序放大
+也被 DF 族借用。**量具改了被测物**——这正是"串口行本身是成本"那条纪律的又一例。
+
+**处置**：主树剥除 15 行（`kernel/src/memory/mm.rs` 7 行、`kernel/src/sched/user.rs` 8 行），
+低量诊断保留：`ktest: next`（每用例 1 行）、`user-sse`/`wait:` 标记（仅 t_user_sse 内）、`lazyas: enter`、
+`reap: timer_start 失败` 警告（行为可见性，ADR-733）。
+**门禁**：探针链 `fat32-probe,handles` **3/3 PASS** 同 ELF `6c8ffcec0783`（22–23s，剥除前 33s）；
+`check 55/55`。
+
+**未定（chain9 才读得到）**：链8 的 5 处 DF（6 个不同 rip）与 6 处 shootdown 是否**全部**由这 15 行造成。
+auicalc 显示失败与该无关——链6 的树里已有 46 处同类，是旧账；链8/链6 的 42/29 行身份 diff（19 新红/6 转绿）
+里也含它。chain9 的读数将给出剥除后的行身份表。
+

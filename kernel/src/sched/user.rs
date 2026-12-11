@@ -6811,7 +6811,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
     let p = elf::parse(bytes).map_err(LoadError::Elf)?;
     let (image_lo, image_hi, image_pages) = check_image_span(&p)?;
     // **ADR-739**：load 四步边界打点。
-    crate::log_info!("load: parse+span ok");
+    let _ = ();
     let mut data_va = 0u64;
     // 装出来的每一段都由**要运行它的任务**持有（`spawn_user` 再加一条内核栈）。
     // 之前这里 `forget`，于是 exec/exit 循环会把 `MAX_VA_RESERVATIONS` 吃光，
@@ -6831,7 +6831,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
             // 零长度段（`memsz == 0`）不需要映射，也不该登记一段空保留
             continue;
         }
-        crate::log_info!("load: 段 {:#x} reserve 前", seg.vaddr);
+        let _ = seg.vaddr;
         match mm::reserve_va_at_checked(seg.vaddr, pages as usize) {
             Ok(()) => {}
             Err(mm::VaDenied::Reserved { va, res_base, res_end }) =>
@@ -6858,7 +6858,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
         // popcount 量级的几块（5 页 = 4+1 两块），仍然远好于"一页一块"。
         // 效果实测：夹具原来 5 页 ⇒ 5 条映射，现在 ⇒ 4 条（`kt` 那行 `released` 是证人）。
         let mut k = 0u64;
-        crate::log_info!("load: map va={:#x} k={} pages={}", seg.vaddr, k, pages);
+        let _ = (seg.vaddr, k, pages);
         while k < pages {
             // **ADR-370**：块大小必须同时受两个上限约束 ——
             // ① 物理分配器能拿到的 2 的幂（`(pages-k).ilog2()`）；
@@ -6906,7 +6906,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
     // 用户栈：**动态区**里取 2 页，低那一页永不映射当 guard（与 `init()` 同一条形状）。
     // 它和镜像分属两段，所以"动态分配把镜像的位置吃掉"这类事在结构上不会发生
     // （见 `mm::USER_MMAP_BASE`——这一刀就是 M4-3 那次 `VaTaken` 换来的）。
-    crate::log_info!("load: 栈 alloc_va 前");
+    let _ = ();
     let swin = mm::alloc_user_va_range(2).ok_or(mm::MmError::OutOfMemory).map_err(LoadError::Mm)?;
     // ADR-098：栈那两页（guard + 数据）也是全局保留，一起记上。
     let _ = note_va_current(swin.0);
@@ -6914,16 +6914,16 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
         return Err(LoadError::VaMapped { va: swin.0 });
     }
     let stack_va = swin.0 + mm::PAGE as u64;
-    crate::log_info!("load: 栈 phys_alloc 前");
+    let _ = ();
     let sf = mm::phys_alloc(0, MOD_USER).map_err(LoadError::Mm)?;
-    crate::log_info!("load: 栈 phys_alloc 后");
+    let _ = ();
     // SAFETY: 同 `init()` 里那条——HHDM 别名、恰好一页、还没有别的主人
     unsafe { core::ptr::write_volatile(sf.base().via_hhdm().0 as *mut u64, 0) };
-    crate::log_info!("load: 栈 map 前 va={:#x}", stack_va);
+    let _ = stack_va;
     let m = mm::map(VirtAddr(stack_va), sf, PageFlags::USER_RW).map_err(LoadError::Mm)?;
     owned.push(m).map_err(LoadError::Mm)?;
 
-    crate::log_info!("load: 返回前（栈 map 已过）");
+    let _ = ();
     Ok(Loaded {
         entry: p.entry,
         data_va,
