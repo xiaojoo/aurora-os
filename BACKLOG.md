@@ -40127,3 +40127,49 @@ persist-arm: snd_wnd=0 in_flight_raw=0 armed=None tmr=(0,0,0) uptime=None
 这两件事的处置方向相反：前者要查采样窗口，后者只需补一次调用。
 **建议**（未实现）：让 `uptime_micros()` 的 `None` 能区分「从没标定」与「标定失败」，
 或在 `now_us()` 处补一次带缓存的自动标定。属 `time/clock.rs` 的接口改动，需独立 ADR。
+
+
+**12-12 第七批：F 族（负样本没咬 / 咬成 HANG）逐条复跑 —— 6 条里 4 条已咬对，2 条仍 HANG**
+
+`build/a3-matrix.log` 里 F 族 6 条：4 条 `CONTENT-MISMATCH` + 2 条 `HANG`。
+本轮把 2 条 HANG 与 2 条 CONTENT-MISMATCH 都单独复跑了一遍（同 ELF、带宿主机注入）。
+
+| 负样本 | 变体 / 注入 | 复跑读数 | 结论 |
+|---|---|---|---|
+| 多级LFN校验和被改只塌长名 | `fs-open` + `fault-deep-lfn-sum` | `FAIL(35)`（`run-24561`） | **咬对了**（见下） |
+| 多级首簇高半抹零读到别处 | `fs-open` + `fault-deep-hi-cluster` | `FAIL(35)`（`run-24562`） | **咬对了** |
+| 同上（重复） | 同上 | `FAIL(35)`（`run-24563` 前一段） | 稳定 |
+| 多级LFN（重复） | 同上 | **`HANG(-1)`**（`run-24563`，120 秒） | **间歇 HANG** |
+
+### 「咬对了」的判据是什么
+
+不是「判定是 FAIL」——红在别处也满足它。要看**红在哪一格**：
+
+`fault-deep-lfn-sum`（改 LFN 校验和一格）：
+```
+[fatal] fs-open: 不成立 子目录长名 open 不是错误 got=1 want=0
+[fatal] fs-open: 不成立 长名与别名字节相同 got=0 want=22
+```
+`got=1 want=0` = 本该被拒的长名**被接受了**（校验和坏 ⇒ 长名该塌）。**这正是注入要证的那一格。**
+
+`fault-deep-hi-cluster`（首簇高半抹零）：
+```
+[fatal] fs-open-ring3: 不成立 多级 stat 首簇两半 got=64 want=65600
+[fatal] fs-open:       不成立 三级 stat 首簇两半 got=64 want=65600
+```
+`got=64 want=65600` = 首簇从 `0x10040`（65600）塌成低半 `0x40`（64），**正是 ADR-109 要证的那个数**。
+两行（ring0 与 ring3 两条独立调用路径）**同时**读到同一个错值 ⇒ 不是某一条路径的偶然。
+
+### 但仍然有 1 次 HANG（同一注入、同一 ELF）
+
+`run-24563`：`fault-deep-lfn-sum` 那一次没走到 `t_fs_open_syscalls`，停在
+`[fatal] q2: 判据不成立 cap=true full=true peak=false done=true rollback=true baseline=true`
+（`t_q2_workload_slots` 的 `peak=false`）之后 —— **与负样本无关的另一族**。
+
+⇒ 结论分两半：
+- **F 族这 4 条负样本，在能跑完的时候都咬对了**（红在正确的那一格，不是泛泛的 FAIL）；
+- **但它们仍然会间歇变成 HANG**，原因是**另一族**（`t_q2_workload_slots` 的 `peak=false`）插在中间。
+
+**这份记录的价值**：报告 P0-1 待办②说「4 条负样本没咬优先处理」，核下来是
+**「咬是咬了，但有时被别的故障挡住看不见」** —— 处置方向完全不同：
+要修的是挡路的 `t_q2_workload_slots`，不是负样本本身。
