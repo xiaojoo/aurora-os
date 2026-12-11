@@ -5953,9 +5953,26 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 每一跑都留档（P3a 之后补的量具缺口）：矩阵原来只在内存里留着各行的串口原文，
     # 于是"某一行红了"事后无法归因——只能重跑，而重跑往往就绿了（实测两次）。
     # 留档之后，红那一跑的用例名与 fatal 原文都在，不需要靠复现率去猜。
+
     RUN_SEQ += 1
     keep = BUILD / f"run-{RUN_SEQ:03d}.log"
     keep.write_text(log, encoding="utf-8")
+    # **ADR-749 的一条欠账（2026-12-12 补）**：每一跑都要知道**它跑的是哪份 ELF**。
+    #
+    # 崩溃现场行里有 rip/rsp/rbp/cr2，而它们只在**同一份 ELF** 上可复核；
+    # 没有这个字段，“按 rip 查函数”就只能猜（ADR-749 就是这么卡住的）。
+    # 写在**旁边一个 .sha256 小文件**，不往串口里插（串口字节数是另一把尺子的读数，
+    # 不该被这件事改动）。
+    _elf = next((ROOT / "target" / TARGET / k / "aurora-kernel"
+                 for k in ("debug", "release")
+                 if (ROOT / "target" / TARGET / k / "aurora-kernel").exists()), None)
+    if _elf is not None:
+        try:
+            (BUILD / f"run-{RUN_SEQ:03d}.sha256").write_text(
+                f"{hashlib.sha256(_elf.read_bytes()).hexdigest()}  {_elf.name}\n",
+                encoding="utf-8")
+        except OSError:
+            pass   # 留档失败不该把一跑的判定回车带掉
     print(f"   串口留档: {keep.name}")
     # §480：**先看内核自己写的退出码，再看 QEMU 进程的退出码。**
     #
