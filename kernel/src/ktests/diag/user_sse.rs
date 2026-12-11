@@ -113,10 +113,12 @@ fn t_user_sse() -> bool {
     };
     crate::log_info!("user-sse: V2 load 后 ok（没卡在 VMM 锁）");
     let ba = la.data_va;
+    crate::log_info!("user-sse: V2 spawn A 前");
     let ta = match crate::sched::spawn_user(la.entry, la.stack_top, ma, la.owned) {
         Ok(t) => t,
         Err(_) => return false,
     };
+    crate::log_info!("user-sse: V2 spawn A 后");
     let lb = match crate::sched::user::load(SSEPROBE_ELF_B) {
         Ok(l) => l,
         Err(_) => {

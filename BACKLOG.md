@@ -39595,3 +39595,16 @@ user-sse: V2 load 后 ok（没卡在 VMM 锁）
 四个假设至此全否：mlp 残留 / 注入 / timer 失败 / VMM 锁。
 下一轮：在 `spawn_user` 前后各打一行（它内部三步：alloc_va_range → phys_alloc → 找 Free 槽）；
 若 spawn 也过，则卡在等待段（`tsc` 有界，若卡说明 `tsc::now` 本身不前进——第五个假设）。
+
+**t_user_sse 卡点再进（ADR-737）：spawn_user 也过，卡在 `load(SSEPROBE_ELF_B)`
+
+```
+user-sse: V2 load 后 ok
+user-sse: V2 spawn A 前
+user-sse: V2 spawn A 后
+（无输出）
+```
+
+⇒ `spawn_user` 三步全过；卡点在**第二实例的 `load(B)` 或其 `Err` 分支的清理**（terminate+yield+drain）。
+下一轮在 `Err(_) =>` 分支入口打一行；若打了 ⇒ 卡在清理段里（很可能又是 drain/yield 在某种
+"tsc 不前进/IF 状态"下等的死循环——第五假设仍在桌面上）。
