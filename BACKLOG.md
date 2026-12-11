@@ -39871,3 +39871,39 @@ PATH 无 `rustc`；`check` 的 `check-doc-numbers` 会因宿主构建脚本 "pro
 恢复后 `.tools/cargo/bin` 是 **rustup shim**（旧布局是实拷贝），shim 需要 `RUSTUP_HOME`——
 `env.sh`/`aurora.py` 都提供；**裸 shell 里跑宿主 cargo 必须 source env.sh**。
 
+
+**ADR-750 落地（2026-12-11）：`t_auicalc_executes` 的 7 条 fatal 曾被判定成 PASS**
+
+**问题**：`has_display=false` 的构建里该用例必然打 7 条 `[fatal]`（合成缓冲/重叠区/裁剪/残影/关窗/真屏/首像素全 0x0），
+判定值仍是 `-> ok`。全 `build/` 24,575 跑里 **306 跑**是「块内打了 fatal、用例判 ok」，且**只有这一个用例**如此。
+
+**根因（代码，不是量具）**：
+- `auicalc.rs` 里 ADR-678 的注释写着「而这与 W8–W14 同一个道理……用 `cfg!` 分流」——**但代码只对 W15/W16 做了**；
+- W8–W14 在无显示档里照旧求值、照旧 `log_fatal!`（读到的全是 0x0）；
+- 返回式 `v2 && v3 && w1 && w2 && w3 && retired` —— W8–W14 一条都不在里面。
+
+`log_fatal!` = `serial::line("fatal", …)`（`diag/serial.rs:587`），不 panic 不返回。
+所以这不是「显示其实是对的」，是**判据在无显示档里根本没生效**——它在链里表现为绿。
+
+**修法**：W8–W14 挪进 `if has_disp_early { … }`（与 W15/W16 同一条分流），默认 `true`，并入返回值。
+
+| 变体 | elf | 结果 | auicalc fatal |
+|---|---|---|---|
+| 默认档 | `83fb0fe9bb1b` | ktests **108/108**、`verdict: PASS`、qemu_rc=33 | **0**（修前 7） |
+| `framebuffer` | `f72735734d8b` | ktests **176/176**、qemu_rc=33 | **0** |
+| `check` | — | **55/55** | — |
+
+**负样本（变异证红 + 还原复绿）**：`w14` 期望值 `0xFF20_2020` → `0xFF20_2021`，`framebuffer` 档 ⇒
+`[fatal] 真屏(0,0)=0xff202020 … 合成没到屏上` + `t_auicalc_executes -> failed` + `verdict: FAIL`(35)；
+还原后同变体 PASS、elf 回到 `f72735734d8b` 逐字一致。
+
+**同一轮的另一刀**：`e59d262` 把 ADR-749 留下的 15 处 `let _ = …` 与 2 个空 `if` 块按字节精确删掉
+（mm.rs 是 mixed CRLF：4542 CRLF + 12 bare LF；user.rs 是 LF 入库 / CRLF 落盘；整文件归一会让 diff 显示几千行）。
+
+**仍未做**：其它用例有没有同形——按「块内 fatal + 判 ok」扫了 24,575 跑，**只有 `t_auicalc_executes` 命中**；
+但这只是日志层面的扫描，**`log_fatal` 不进判据这个结构仍在**（1343 处调用点，没有门禁咬它）。
+建议加第 56 道门禁：同跑里出现 `[fatal]` 而判定值为 PASS(33) ⇒ 红，负样本现成。
+
+**工具链事故后遗症（同源）**：QEMU 本轮重新安装才让 `run` 可用；`check` 必须带 `RUSTUP_HOME`/`CARGO_HOME`，
+否则 `check-module-interfaces` 报「环内边站点数 +1」、`check-doc-numbers` 抛 num-traits 栈回溯 ——
+**这两条红是环境不是代码**（干净 HEAD + 正确环境 = 0 条问题，已复算）。
