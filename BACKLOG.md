@@ -39729,3 +39729,61 @@ V2 spawn B 前 → V2 spawn B 后 →（停）
 A/B 此刻都在跑（各自做读写），**这是整条链上第一次有"并发 syscall 与 read_at 争 VMM"的现场**。
 **下一轮**：等待段内 `read_at` 前后各一行（含 TSC 两次读数）——若前打后不打且 TSC 两次不同 ⇒ 锁；
 若 TSC 两次相同 ⇒ 第七假设。**一行可判，这是整条线的最后一个读数。**
+
+**ADR-748（12 个 HANG 的根因收口）：超时唤醒只买到一次轮转决策；`t_user_sse` 必须自己起 timer**
+
+ADR-747 预登记的最后一组读数（run-24094/24096/24097，同链 `fat32-probe,handles`，无注入）：
+
+```
+wait: t0=63254396547 … timer=false ticks=168/495/495/495
+wait: t1=63254861916 A 等前 ticks=168/495/495/495     ← TSC 在走（差 465,369 cycles）⇒ 否掉第七假设
+wake: 超时消费 gidx=0 woke=true now=… cpu=2/3 fail=0  ← AP 按 deadline 消费超时、唤醒投递成功
+ipirq: cpu=0 recv=486                                  ← resched IPI 送达 CPU0
+ptrace: cpu=0 过闸 me=2                                ← CPU0 正跑探针 A（gidx=2）
+ptrace: 换人 me=2 next=3 cpu=0                         ← 轮转按 prev+1 选了探针 B（gidx=3），不是 gidx=0
+（120s 静默，t2 从未打印）
+```
+
+**机制**：`wait_for_task` 的阻塞路径靠 `task_wake_tick` 消费 deadline；它只跑在抢占点（要 tick/resched IPI）
+与 idle。CPU0 的 PIT timer 在进本用例时是停的（`timer=false`，CPU0 tick 停在 168 而 AP 已 495），
+`block_current` 之后 CPU0 被换成 ring3 探针（自旋 80M 次后**永不退出**，ADR-407 的设计），
+于是**一次超时唤醒只买来一次调度决策**——而 `pick_next` 是纯轮转（prev+1），这次决策被另一个
+Runnable 探针拿走；没有 tick ⇒ 没有第二次机会 ⇒ boot 任务 Runnable 到永久。逐分支取证见 ADR-748
+仪器（`WAKE_TRACE` + `ptrace` 四出口，已撤，脚本在 build/）。
+
+**修法（用例自足）**：`t_user_sse` 自己起 timer（进入状态为停才起、退出恢复），wrapper 覆盖所有提前返回。
+这正是它注释里写的前提（"自旋**会被时钟抢占**"）——历史通过靠继承 timer 状态，特性组合一换顺序就挂死。
+`timer_start` 失败 ⇒ `log_fatal` + 判据不成立（不静默假装）。
+
+**验证（终态代码，仪器全撤，同 ELF `c30857ad4e95`）**：`fat32-probe,handles` 链 **3/3 PASS**
+（run-24104/24105/24106，33–34s，套件 175 条全部 `-> ok`，退出 33）；修复前同链 5 跑 5 挂（51 条处停）。
+`t_user_sse -> ok` 首次出现于 run-24098（51→98 条）。默认变体同终态 **PASS**（run-24107，elf `2303166eea3f`，18.3s）。
+
+**内核侧弱点（欠账，需裁决后才可动）**：`wake_task` 成功的承诺只到 "Runnable + 立牌 + IPI"，
+而"被唤醒的任务真能拿到 CPU"依赖**后续**抢占点；`pick_next` 没有唤醒偏好，`wake_task` 注释里
+"一发 IPI 让它**立刻**看牌"实际只是"多轮转一步"。CPU 停表时这个差距就是永久饿死。
+候选修法（per-CPU wake hint / pick_next 优先被唤醒者）属**调度选择语义**，按 AGENTS 硬约束 1 与
+"要改 ADR 已定语义先停"——记录在此，等裁决；今天不实现。
+另一条如实记：V1 的 `wait_for_task(t1)` 在上述环境里能返回，**未单独验明原因**（推测与其他等待者的
+唤醒 IPI 提供了额外轮转步）——不写成结论。
+
+**ADR-749（新开族，未归因）：`handles` 变体尾段（t_syncprobe 起）的间歇双故障**
+
+ADR-748 的修复第一次让 `fat32-probe,handles` 套件跑过第 51 条，尾部（52–175 条）**在该变体近期的链上
+从未被执行过**（`a3-matrix.log` 里 `t_syncprobe` 出现 0 次；旧日志 run-19756/57/58 里它曾是 `-> ok`，
+⇒ 尾段是回归或长期未覆盖，不是新写的代码）。目前在此变体见到两族，均间歇、未归因：
+
+1. **`vector=8` DF**（run-24098/24100，仪器树上）：rip=`time::timer::on_tick+0x14`（sym.py 反查），
+   被中断的 ring0 上下文 rsp/rbp 落在内核栈窗口 `0xffff800030806xxx` 内；DF 的 cr2 恒等于 rsp−16。
+   同轮 `va:` 警告给过一条线索：`保留 0xffff800030806000(+12288B) 第 2 页仍已映射，不放手`——
+   kstack 的保留被**拆成多条映射**，第二条晚 drop 时整条保留被放手，而某个上下文仍以该窗口为栈。
+   两个候选：① 栈溢出进 guard 页（#PF 在溢出的栈上无法压帧 ⇒ DF，本仓库有同形历史）；
+   ② 保留在任务仍在 CPU 上时被 reap 放手（用后即弃的栈）。未判。
+2. **`L4 mm: shootdown 超时 va=0x100086000 还差 1 个回执`**（run-24103，仪器树上）——
+   与 ADR-740 时代列过的 shootdown 假设同形。
+3. 终态（仪器全撤）3/3 PASS（run-24104/05/06）——**样本太小，不能宣称尾段干净**；仪器本身
+   （ISR/热路径上的串口行）会改时序，三跑里没有尾巴故障不足以排除。
+
+**欠账**：独立会话二分 ADR-749（锚点已备：`build/sym.py`、`build/patch_kstack_probe.py` 与
+`build/revert_kstack_probe.py`，均未跟踪）；在 125 行整链上用更多样本量收集尾段读数。
+

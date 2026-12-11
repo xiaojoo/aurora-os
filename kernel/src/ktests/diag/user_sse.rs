@@ -67,7 +67,29 @@ fn slot(base: u64, off: u64, name: &str) -> Option<u64> {
     }
 }
 
+/// **ADR-748**：用例自足——V2 的前提是「探针自旋会被时钟抢占」，但本链进入本用例时
+/// CPU0 的 timer 是停的（`tick 168→168`）。历史通过靠继承的 timer 状态；特性组合一换
+/// 顺序，`wait_for_task` 的超时唤醒只买到**一次**轮转决策（被 A→B 花掉），没有下一次
+/// tick 把 boot 任务轮回来 ⇒ 12 个 HANG 行。这里自己起 timer，退出时按进入状态恢复。
 fn t_user_sse() -> bool {
+    let timer_was_running = crate::arch::x86_64::apic::timer_running();
+    if !timer_was_running {
+        if crate::clock::current().is_none() {
+            crate::calibrate_clock_once();
+        }
+        if let Err(e) = crate::arch::x86_64::apic::timer_start() {
+            crate::log_fatal!("user-sse: timer_start 失败 {:?} —— 判据前提（时钟抢占）不成立", e);
+            return false;
+        }
+    }
+    let ok = t_user_sse_body();
+    if !timer_was_running {
+        crate::arch::x86_64::apic::timer_stop().ok();
+    }
+    ok
+}
+
+fn t_user_sse_body() -> bool {
     // ---- 先确认 FPU 可用（否则这条判据没有意义）
     if !crate::arch::x86_64::fpu::available() {
         crate::log_fatal!("sseprobe: FPU 不可用，判据不成立（不是 sseprobe 的错）");
@@ -138,15 +160,28 @@ fn t_user_sse() -> bool {
         }
     };
     crate::log_info!("user-sse: V2 spawn B 后");
+    // ADR-747：等待段 t0..t6。TSC 两次读数可判「锁 vs TSC 不走」。
+    crate::log_info!("wait: t0={} 进等待段 timer={} ticks={}/{}/{}/{}",
+        crate::tsc::now(), crate::arch::x86_64::apic::timer_running(),
+        crate::sched::ticks_of(0), crate::sched::ticks_of(1),
+        crate::sched::ticks_of(2), crate::sched::ticks_of(3));
     // 两个一起等：给足窗口让它们真的交替。
     let _ = crate::apic::with_interrupts(|| {
+        crate::log_info!("wait: t1={} A 等前 ticks={}/{}/{}/{}", crate::tsc::now(),
+            crate::sched::ticks_of(0), crate::sched::ticks_of(1),
+            crate::sched::ticks_of(2), crate::sched::ticks_of(3));
         crate::sched::wait_for_task(ta, crate::clock::window_cycles(128))
     });
+    crate::log_info!("wait: t2={} A 等后", crate::tsc::now());
     let _ = crate::apic::with_interrupts(|| {
+        crate::log_info!("wait: t3={} B 等前", crate::tsc::now());
         crate::sched::wait_for_task(tb, crate::clock::window_cycles(128))
     });
+    crate::log_info!("wait: t4={} B 等后", crate::tsc::now());
 
+    crate::log_info!("wait: t5={} read 前", crate::tsc::now());
     let Some(done_a) = slot(ba, OFF_DONE, "doneA") else { return false };
+    crate::log_info!("wait: t6={} read 后", crate::tsc::now());
     let Some(ok_a) = slot(ba, OFF_OK, "okA") else { return false };
     let Some(after_a) = slot(ba, OFF_AFTER, "afterA") else { return false };
     let Some(spins_a) = slot(ba, OFF_SPINS, "spinsA") else { return false };
