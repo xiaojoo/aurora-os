@@ -731,6 +731,33 @@ static REAP_RETIRED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 /// 其中「回收时状态是 `Done`」的次数（= 可能是还没跑完的）。
 static REAP_RETIRED_DONE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// **2026-12-12**：`reap` 撤掉的槽里，有多少是**一次都没被调度过**的（`runs == 0`）。
+///
+/// 为什么要有这个数：`mlprobe` 与 `heapprobe` 两族的失败读数都是
+/// 「任务被 spawn 了、`runs=0`、槽已 `Free`」—— 而 `reap` 只回收 `st ∈ {Free, Done}` 的槽，
+/// 所以顺序必然是「先有人把它标 Free/Done，`reap` 才撤页」。
+///
+/// **这个计数器不回答「谁标的」**，只回答「被撤掉的里面有多少是没跑过的」。
+/// 前者要在热路径打日志（ADR-749 的教训：热路径串口会把 shootdown 超时放大），
+/// 后者只是一个 `fetch_add`，不动时序。
+static REAP_RETIRED_NEVER_RAN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 读「`reap` 撤掉的槽里 `runs == 0` 的条数」。
+pub fn reap_retired_never_ran() -> u32 {
+    REAP_RETIRED_NEVER_RAN.load(Ordering::Relaxed)
+}
+
+/// **2026-12-12**：`reap` 因为「袋是空的」而跳过的次数。
+///
+/// 这条与 `REAP_RETIRED_NEVER_RAN` 是一对：若前者恒 0 而后者也恒 0，
+/// 说明 `reap` **既没收过没跑过的槽、也没因为没袋而跳过** —— 那么「页是谁撤的」就另有其人。
+static REAP_SKIPPED_NO_BAG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 读「`reap` 因袋空而跳过的次数」。
+pub fn reap_skipped_no_bag() -> u32 {
+    REAP_SKIPPED_NO_BAG.load(Ordering::Relaxed)
+}
+
 /// 读 `reap` 的三个观测计数（ADR-232）：(被 cur 挡住, 回收总数, 其中 Done)。
 pub fn reap_observations() -> (u32, u32, u32) {
     (
@@ -803,6 +830,7 @@ pub fn reap(cpu: usize) -> usize {
                 continue;
             }
             if !has_bag {
+                REAP_SKIPPED_NO_BAG.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if gi == cur {
@@ -815,6 +843,14 @@ pub fn reap(cpu: usize) -> usize {
             REAP_RETIRED.fetch_add(1, Ordering::Relaxed);
             if st == TaskState::Done {
                 REAP_RETIRED_DONE.fetch_add(1, Ordering::Relaxed);
+            }
+            // **2026-12-12**：再分一格 —— 收的是**一次都没被调度过**的吗（`runs == 0`）。
+            //
+            // `mlprobe` / `heapprobe` 两族的失败读数都是「spawn 了、`runs=0`、槽已 Free」，
+            // 而这条路径正是「先被标 Free/Done ⇒ `reap` 撤页」的第二半。
+            // 只有计数、不打日志：热路径加串口会把时序改掉（ADR-749 的教训）。
+            if runs_of(gi) == 0 {
+                REAP_RETIRED_NEVER_RAN.fetch_add(1, Ordering::Relaxed);
             }
             // **ADR-234 观测**：只 store，不再取锁。
             REAP_LAST_GI.store(gi as u32, Ordering::Relaxed);

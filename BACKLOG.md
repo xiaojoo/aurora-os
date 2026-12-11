@@ -40478,3 +40478,126 @@ persist-arm: snd_wnd=0 in_flight_raw=0 armed=None tmr=(0,0,0) uptime=None
 
 **四条都没有读数支撑。** 下一步要打的是「标 Free 的那一瞬是谁干的」——
 那需要在 `terminate_task`/`kill_current`/`reap` 三处各加一行（**热路径**），按 ADR-749 的教训不硬塞。
+
+
+**12-12 第十二批：`reapNeverRan` 计数器落地，第一次失败现场读到 `0` —— 说明**不是 `reap` 收的**
+
+加了一个**只计数、不打日志**的观测（热路径加串口会改时序，ADR-749 的教训）：
+
+```rust
+static REAP_RETIRED_NEVER_RAN: AtomicU32;
+// 在 reap() 真要收一个槽时：
+if runs_of(gi) == 0 { REAP_RETIRED_NEVER_RAN.fetch_add(1, Relaxed); }
+```
+
+并把它打进 `heapprobe` 的诊断行（`reapNeverRan={}`）。
+
+### 第一次失败现场（`run-24745`，8 跑 1 红）
+
+```
+[info] mlp: A 就位 base=0x1000e2000 state=Runnable runs=0 mapped=true
+[info] mlp: 等 B 之后 A state=Free    runs=0 mapped=false
+[fatal] mlprobe: A 槽读不到 … state_a=Free runs_a=0 mapped_a=false state_b=Free
+[info] heapprobe: 内核侧 … state=Free runs=1 timer=true reapNeverRan=0
+```
+
+**`reapNeverRan=0`**：到 `heapprobe` 那一刻，`reap` **一次都没收过 `runs==0` 的槽**。
+
+### 这条读数排除了什么
+
+`reap` 是「标 Free/Done 之后撤页」的第二半。既然**计数器是 0**，而 A 的页**确实被撤了**
+（`mapped_a=false`），那只有两种：
+
+1. **A 的页不是 `reap` 撤的** —— 有别的路径在解映射（`lazy_release_task`？`aspace_destroy`？）；
+2. **计数器本身没被走到** —— 但 `reap` 里那段是无条件的（在 `if !has_bag { continue }` 之后），
+   而 A 的 `owned` 里至少有一条映射（`mapped_a=true` 那一瞬），所以 `has_bag` 应当为真。
+
+**第 1 条现在最可疑**：`reap` 之外还有谁能撤掉任务名下的页。
+
+### 诚实边界
+
+- 这一跑里 `heapprobe` 是**通过**的（`runs=1`），所以 `reapNeverRan=0` 是**那一刻**的读数，
+  不是整跑的最终值；
+- `mlprobe` 的失败发生在 `heapprobe` **之前**，所以它那一刻的 `reapNeverRan` **没有被记录**。
+  要拿到它，得在 `mlprobe` 的失败分支里也打一次。
+
+**下一步**：在 `mlprobe` 的 `A 槽读不到` 分支里也打 `reap_retired_never_ran()` —— 那是**失败路径**，
+不是热路径，可以打。
+
+
+**12-12 第十三批：两跑失败现场都读到 `reapNeverRan=0` —— **`reap` 不是撤页的那一方**
+
+把计数器打进两条失败路径之后再跑 8 次，2 红（`run-24751` / `run-24754`），**两跑读数一致**：
+
+```
+[info] mlp: A 就位 base=0x1000e2000 state=Runnable runs=0 mapped=true
+[info] mlp: 等 B 之后 A state=Free    runs=1 mapped=true          ← 这一跑 A 跑过了（runs=1）
+[fatal] heapprobe: 判据不成立 魔数=0x0
+[info] heapprobe: 内核侧 … state=Free runs=0 timer=true reapNeverRan=0
+```
+
+### `reapNeverRan=0` 的含义
+
+`reap` 是「先被标 Free/Done ⇒ 撤页」的**第二半**。计数器在整个进程生命周期里都是 0 ⇒
+**`reap` 一次都没收过 `runs==0` 的槽**。
+
+而 `heapprobe` 的槽确实是 `Free` 且 `runs=0` ⇒ 两种：
+
+1. **它名下的页不是 `reap` 撤的** —— 有别的路径在解映射；
+2. **它压根没有页要撤**（`owned.n == 0`）—— 那 `reap` 会 `continue`（`if !has_bag`），计数器自然不涨。
+
+**第 2 条现在最可疑**，而且它解释得通整条链：
+
+- `spawn_user` 把 `owned`（容器段的 `Mapping`）搬进任务槽；
+- 若**在第一次调度之前**有个路径把 `owned` 清空（或搬走），`reap` 就「没东西可撤」⇒ 计数器 0；
+- 而页照样被那条路径自己撤掉了 ⇒ `mapped=false`。
+
+### 一条必须说清的局限
+
+这两跑里 `mlprobe` **没有失败**（`runs=1`，A 真跑过），失败的是 `heapprobe`。
+所以**这一批没有拿到 `mlprobe` 的 `reapNeverRan` 现场**——它的失败是间歇的，8 跑没撞到。
+
+**不能把 `heapprobe` 的读数直接套到 `mlprobe` 上**：两族的共性（`runs=0` + `Free`）是上一批证明的，
+但「谁撤的页」这一条还没有在 `mlprobe` 上验过。
+
+### 下一步
+
+`reap` 里那条 `if !has_bag { continue; }` 之前加一格计数（`REAP_SKIPPED_NO_BAG`），
+再在两条失败路径里一起打。**这条仍是计数、不是日志**，不动时序。
+
+
+**12-12 第十四批：`reapNoBag` 每跑 **2024~2277** —— `reap` 大量跳过「袋空」的槽**
+
+第二个计数器（`reap` 因 `!has_bag` 跳过）落地后，8 跑全 PASS，读数：
+
+| 跑 | `reapNeverRan` | `reapNoBag` |
+|---|---|---|
+| 24756 | 0 | **2024** |
+| 24758 | 0 | **2277** |
+| 其余 6 跑 | 0 | **2024** |
+
+### 这两个数合起来说明什么
+
+- `reapNeverRan = 0`：`reap` **一次都没收过 `runs==0` 的槽**；
+- `reapNoBag ≈ 2024`：`reap` 每跑**跳过两千多次**「袋是空的」槽。
+
+`reap` 的判据是 `st ∈ {Free,Done}` **且** `owned.n > 0`。跳过两千多次说明：
+**绝大多数 `Free` 槽的 `owned` 是空的** —— 它们在**被 `reap` 看到之前**就已经没有映射了。
+
+⇒ 那么「页是谁撤的」这个问题有了方向：**在 `reap` 之前**，有另一条路径把任务名下的映射放掉了。
+而 `mlprobe`/`heapprobe` 的失败读数（`runs=0` + `Free` + `mapped=false`）正是这条路径的产物。
+
+### 候选（仍未判）
+
+1. `lazy_release_task`（`reap` 里也调它，但可能在别处先被调到）；
+2. `OwnedSet::drop` / `release_owned`（`terminate_task` 之后放锁时调）；
+3. `aspace_destroy`（销毁子 AS 时整表撤）。
+
+**三条都能让 `owned.n` 变 0 而页消失。** 要分辨，得在**这三处各加一格计数**——
+仍是计数不是日志，不动时序。
+
+### 一个诚实的边界
+
+这 8 跑**全 PASS**，所以 `reapNoBag=2024` 是**成功路径**的读数。
+失败路径上它是不是同样大、`reapNeverRan` 是不是同样 0 —— **只在上一批的 2 跑里看过（都是 0 / 未打）**。
+要确认，得等下一次红。
