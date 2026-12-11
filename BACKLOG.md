@@ -39635,3 +39635,16 @@ load: 段 0x1000d2000 reserve 前
 ⇒ 两段的 **VA 保留都过了**；卡在**映射阶段**（`while k < pages` 的 `mm::map` / `owned.push`）
 或其后栈段。`mm::map` 内部取 VMM  `set_leaf` → `tlb_invalidate`；下一步在 map 调用前后各一行，
 并把 `pages/k/order` 打出来——若卡在第一块，就是 `set_leaf`/`tlb_invalidate` 或 VMM 锁本身。
+
+**load(B) 卡在第二段首块 map（ADR-740，最后一层）**：
+
+```
+load: 段 0x1000d0000 reserve 前 → load: map va=0x1000d0000 k=0 pages=1   （这段过了）
+load: 段 0x1000d2000 reserve 前 → load: map va=0x1000d2000 k=0 pages=1   （然后停）
+```
+
+⇒ 卡在**第二段首块的 `mm::map`（或其后的 `owned.push`）**。与第一段的差别：RX vs RW、
+以及**此刻 A 已 Runnable**。`mm::map` 内唯一能"无限等"的是 **shootdown/IPI 回执**
+（跨核失效在等每个 CPU 应答）——A 活着之后，这条路径第一次有了"别的 CPU 可能不回"的机会。
+**下一轮**：在 `set_leaf` 与 `tlb_invalidate`/shootdown 之间打点；若卡在 shootdown，查
+`shootdown_inner` 的等待是否无界、被等的 CPU 是谁（AP 的 idle/worker 是否在 IF=0 的长临界区里）。

@@ -6858,6 +6858,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
         // popcount 量级的几块（5 页 = 4+1 两块），仍然远好于"一页一块"。
         // 效果实测：夹具原来 5 页 ⇒ 5 条映射，现在 ⇒ 4 条（`kt` 那行 `released` 是证人）。
         let mut k = 0u64;
+        crate::log_info!("load: map va={:#x} k={} pages={}", seg.vaddr, k, pages);
         while k < pages {
             // **ADR-370**：块大小必须同时受两个上限约束 ——
             // ① 物理分配器能拿到的 2 的幂（`(pages-k).ilog2()`）；
