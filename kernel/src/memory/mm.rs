@@ -1638,7 +1638,13 @@ pub fn map(va: VirtAddr, frames: OwnedFrames, flags: PageFlags) -> Result<Mappin
             }
             return Err(e);
         }
+        if a >= 0x1000_d0000 && a < 0x1000_e0000 {
+            crate::log_info!("map: set_leaf ok {:#x}", a);
+        }
         tlb_invalidate(a);
+        if a >= 0x1000_d0000 && a < 0x1000_e0000 {
+            crate::log_info!("map: tlb ok {:#x}", a);
+        }
     }
     // **装完必须验"生效的位"**：`PageFlags` 是意图，可达与否由整条链相与决定。
     // 不做这一步的话，上级表项漏了 U/S=1 会被报成"映射成功"，

@@ -39648,3 +39648,14 @@ load: 段 0x1000d2000 reserve 前 → load: map va=0x1000d2000 k=0 pages=1   （
 （跨核失效在等每个 CPU 应答）——A 活着之后，这条路径第一次有了"别的 CPU 可能不回"的机会。
 **下一轮**：在 `set_leaf` 与 `tlb_invalidate`/shootdown 之间打点；若卡在 shootdown，查
 `shootdown_inner` 的等待是否无界、被等的 CPU 是谁（AP 的 idle/worker 是否在 IF=0 的长临界区里）。
+
+**ADR-741：`mm::map` 完整返回，shootdown 也否；卡点在 map 之后（栈段）**
+
+```
+map: set_leaf ok 0x1000d2000 → map: tlb ok 0x1000d2000 →（无输出）
+```
+
+⇒ `map` 的 set_leaf 与 tlb 都过（shootdown/IPI 假设被否）。卡点在 map 返回之后：
+`owned.push(m)`（不阻塞）或**栈段三步**（`alloc_user_va_range → phys_alloc(MOD_USER) → 内核栈 mm::map`）。
+**下一轮**：栈段三步各一行；若卡在 `phys_alloc` ⇒ 查 PMM 锁持有者（此刻 A 已 Runnable 是唯一环境差）。
+五假设至此全否（mlp 残留/注入/timer/VMM 锁/shootdown），每次都靠一行读数推进——这就是正确的方法节奏。
