@@ -40380,3 +40380,47 @@ persist-arm: snd_wnd=0 in_flight_raw=0 armed=None tmr=(0,0,0) uptime=None
 `heapprobe` 的 447 次失败里，**289 次是 `entry=0x100000120`**（12-08 22:38 → 12-09 15:07 那一段的旧夹具），
 而 **`entry=0x100000000` 之后仍有 155 次失败**（12-09 15:07 → 12-12 03:24，最近 24h 内 28 次）。
 ⇒ 「`heapprobe` 一族是老夹具遗留」这个说法**只对一部分成立**，新夹具下它仍然一半一半地红。
+
+
+**12-12 第十批：`mlprobe` 的失败被夹到**一个函数调用**里 —— A 在 `wait_for_task(tb)` 期间从 `Runnable` 变 `Free`，且 `runs` 仍是 0**
+
+在 `spawn B 之后` 与 `等 B 之后` 各插一行快照，把区间切成三段。10 跑 3 红，**三红的形状完全一致**：
+
+```
+[info] mlp: A 就位 base=0x1000e2000 state=Runnable runs=0 mapped=true      ← spawn 完，正常
+[info] mlp: 等 B 之后 A state=Free    runs=0 mapped=false                 ← 变 Free 且页已回收
+[fatal] mlprobe: A 槽读不到（base=0x1000e2000）state_a=Free runs_a=0 mapped_a=false state_b=Free
+```
+
+对照那 7 个 PASS 跑：
+
+```
+[info] mlp: A 就位 … state=Runnable runs=0 mapped=true
+[info] mlp: 等 B 之后 A state=Free    runs=1 mapped=true                 ← runs=1（真跑过），页还在
+```
+
+### 这条读数把区间夹死了
+
+两行之间**只有一句代码**：`crate::sched::wait_for_task(tb, window_cycles(256))`。
+⇒ A 是在**等 B 的那段时间里**被置 `Free` 并且**被回收了页**的，而它**一次都没被调度过**（`runs=0`）。
+
+### 三条候选（按 `reap` 的判据收窄，仍未判）
+
+`reap` 只回收 `st ∈ {Free, Done}` **且** `owned.n > 0` 的槽（`kernel/src/sched/mod.rs` 的 `reap()`）。
+所以顺序必须是「**先有人把 A 标成 Free/Done，`reap` 才可能撤它的页**」。
+
+1. **A 的槽被 B 的 spawn 复用** —— 但两行快照之间没有 spawn；且 `state_a=Free` 与 `state_b=Free` 同时成立，
+   说明**两个槽都空了**。若是复用，至少会有一个是 `Runnable`。**这条最可疑**：`state_b=Free` 说明 B 也跑完了，
+   所以 A 可能是**在 B 跑完之后的某个抢占点**被别的路径回收的，而不是被 B 踩掉；
+2. **`wait_for_task` 内部把 A 当成可回收的** —— 需要读它的实现；
+3. **A 的 `SYS_EXIT` 早于第一次 `runs` 计数** —— 即 A 进了用户态但 `runs` 没加上（计数器口径问题）。
+   这条能解释 `runs=0` 而 `state=Free`，但解释不了 `mapped=false`：页是被 `reap` 撤的，而 `reap` 要求先 Free。
+
+**三条都没有读数支撑，按纪律只记候选。**
+
+### 下一步（一行可判，本轮不做）
+
+在 `reap()` 里对「刚撤掉的那个槽」打一行（含 `id`、`runs`、`release_depth`），
+与 `mlp: A 就位` 的 `t={}` 对账 —— 谁撤的、撤的是不是 A，一眼可判。
+那是**内核热路径加日志**，按 ADR-749 的教训（热路径串口是放大器）必须先证明它不改时序，
+所以不在本轮硬塞。

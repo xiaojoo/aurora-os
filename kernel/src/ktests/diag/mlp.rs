@@ -71,6 +71,22 @@ fn t_l0_l1_mlp() -> bool {
         return false;
     };
     crate::log_info!("mlp: B spawned base={:#x} t={}", base_b, tb);
+    // **2026-12-12**：加两个**关键点**的状态快照 —— 失败现场已经证明 `runs_a=0`（A 一次都没被调度过），
+    // 但不知道它是在**哪一段**变成 0 的。这两行把区间切成三段：
+    //
+    //   spawn A 之后 → spawn B 之后 → 等 B 之后 → 等 A 之后
+    //
+    // 若第一行 `runs=0 state=Runnable`、第二行仍是 `Runnable`、第三行变 `Free` ⇒ **等 B 的那一段里被回收**；
+    // 若第一行就已经 `Free` ⇒ **spawn B 的那一次把它踩掉了**（两次 `load` 抢同一段 VA 的经典形状）。
+    //
+    // 只打状态与换入次数（两个 u64），不加任何新仪器 —— 这两条路径本来就要打日志。
+    crate::log_info!(
+        "mlp: A 就位 base={:#x} state={:?} runs={} mapped={}",
+        base_a,
+        crate::sched::state_of(ta),
+        crate::sched::runs_of(ta),
+        crate::mm::is_mapped(base_a)
+    );
     // **只等 B**（它后 spawn），再轮询 A 的 done 槽。
     //
     // 第一版两个都 `wait_for_task`，实测 HANG（run-22193）：
@@ -81,6 +97,12 @@ fn t_l0_l1_mlp() -> bool {
         crate::sched::wait_for_task(tb, crate::clock::window_cycles(256))
     });
     crate::log_info!("mlp: B 等完了");
+    crate::log_info!(
+        "mlp: 等 B 之后 A state={:?} runs={} mapped={}",
+        crate::sched::state_of(ta),
+        crate::sched::runs_of(ta),
+        crate::mm::is_mapped(base_a)
+    );
     // 再给 A 一个小窗口（它可能还在收尾）
     let _ = crate::apic::with_interrupts(|| {
         crate::sched::wait_for_task(ta, crate::clock::window_cycles(64))
