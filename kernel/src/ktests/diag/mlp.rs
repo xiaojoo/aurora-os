@@ -95,7 +95,21 @@ fn t_l0_l1_mlp() -> bool {
         slot(base_a, OFF_ROUNDS),
         slot(base_a, OFF_DONE),
     ) else {
-        crate::log_fatal!("mlprobe: A 槽读不到（base={:#x}）", base_a);
+        // **2026-12-12**：这一格在整链里间歇红（a5 里 6 行不符合都指向它）。
+        //
+        // 光说「读不到」不够：`read_at` 读不到有**两种**成因，处置方向相反 ——
+        //   ① 页还在，但那一刻不在这个 AS 里（`current_effective_flags` 走 CR3）；
+        //   ② 页已经被回收（任务 `Free` 之后 `reap` 撤了它名下的页）。
+        // 所以把三个已经算得出来的数一起打：任务状态、被换上来过几次、那一页还在不在。
+        // （与 ADR-305 的 `PxCI=0`、ADR-310 的 `end_bus`、`do_run` 的 `kernel_rc_used` 同形。）
+        crate::log_fatal!(
+            "mlprobe: A 槽读不到（base={:#x}）state_a={:?} runs_a={} mapped_a={} state_b={:?}",
+            base_a,
+            crate::sched::state_of(ta),
+            crate::sched::runs_of(ta),
+            crate::mm::is_mapped(base_a),
+            crate::sched::state_of(tb)
+        );
         let _ = crate::sched::terminate_task(ta);
         let _ = crate::sched::terminate_task(tb);
         let _ = crate::ktests::common::drain_reap_for(ta);

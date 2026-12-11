@@ -1324,9 +1324,25 @@ fn t_heapprobe_heap() -> bool {
         crate::tsc::spin(2_000_000);
         let _ = crate::sched::wait_for_boot_task(300_000_000);
     });
+    // **2026-12-12**：这一行只打了 entry/data_va/served，**没打「任务到底跑没跑」**。
+    //
+    // 实测（扫 `build/` 全部 905 跑）：`magic=0x0` **447 跑**、`magic!=0` **458 跑** ——
+    // 一半一半的真竞态。而失败那 447 跑里，**419 跑 `served` 根本没增**（用户程序一次 syscall 都没发）。
+    //
+    // 而 `SLOTS.magic` 是用户程序的**第一句话**（`user/heapprobe/src/main.rs:105`，在 `rt::mmap` 之前）。
+    // 所以 `magic=0` 不是「mmap 失败」，而是**那个任务根本没跑到第一句**。
+    //
+    // 下面把三个已经算出来、却从未被打出的数一起打：任务状态、被换上来过几次、时钟在不在。
+    // （与 ADR-305 的 `PxCI=0`、ADR-310 的 `end_bus`、`do_run` 的 `kernel_rc_used` 同形：**算了但没人读**。）
     crate::log_info!(
-        "heapprobe: 内核侧 entry={:#x} data_va={:#x} served0={} served={}",
-        loaded.entry, loaded.data_va, served0, crate::sched::user::served()
+        "heapprobe: 内核侧 entry={:#x} data_va={:#x} served0={} served={} state={:?} runs={} timer={}",
+        loaded.entry,
+        loaded.data_va,
+        served0,
+        crate::sched::user::served(),
+        crate::sched::state_of(hp_task),
+        crate::sched::runs_of(hp_task),
+        crate::arch::x86_64::apic::timer_running()
     );
 
     let rd = |i: u64| -> u64 { crate::user::read_at(loaded.data_va + i * 8).unwrap_or(0) };
