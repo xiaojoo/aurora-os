@@ -23,7 +23,7 @@
 ## 2. 功能与 ABI
 
 - [ ] REQ-201 BusyBox 核心 applets、HTTP 服务、C/Rust hello 均通过。
-  evidence: build/s7h-matrix.log
+  evidence: docs/release/evidence/REQ-201-401-matrix.md
 - [ ] REQ-202 ABI 1–77 文档评审完成，废弃/兼容策略明确。
   evidence: blocked-external: ABI 评审会未召开
 - [ ] REQ-203 KASLR、栈保护、W^X、SMEP/SMAP 默认开启并有证据。
@@ -47,7 +47,7 @@
 ## 4. 文件系统与更新
 
 - [ ] REQ-401 AuroraFS COW、校验、双 metadata、快照、副本/scrub 完成。
-  evidence: build/s7h-matrix.log
+  evidence: docs/release/evidence/REQ-201-401-matrix.md
 - [ ] REQ-402 ≥100,000 次断电注入，位翻转检测率 100%。
   evidence: blocked-external: 断电注入台未提供
 - [ ] REQ-403 1,000 次 A/B 更新中断，每次均可启动。

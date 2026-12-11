@@ -1,0 +1,44 @@
+# 判定矩阵证据（REQ-201 / REQ-401 未达成）
+
+状态：**未达成**。本文件是这两条的**可复算入口**，不是通过证据。
+它存在的原因是：原先两行 evidence 都指向 `build/s7h-matrix.log`，而 `build/` 被
+`.gitignore:3` 挡着、**git 里 0 个文件** —— 那份"证据"在任何一次新检出上都不存在，
+只有本机恰好留着它时才显得绿。门禁 `check-release-evidence` 第 5 条现在会咬这一点。
+
+## 怎么复算
+
+```
+# 125 行整链（需要冻结树 + 专用机时；本机要 source .tools/env.sh）
+python tools/aurora.py test
+
+# 单档探针（快，但只覆盖该档自己的判定行）
+python tools/aurora.py run --features fat32-probe,handles
+```
+
+产物是 `build/run-<序号>.log` 与整链的判定表汇总。**这些产物本身不进版本库**
+（`.gitignore` 的 `/build/`），所以引用"某一跑的日志"做证据，等于引用一个不存在的东西；
+要让证据可复核，必须写**命令 + 当时的读数 + 日期**，由复核者自己跑出来对账。
+
+## 当前读数（**不是通过**）
+
+| 项 | 读数 | 来源 |
+|---|---|---|
+| 判定表行数 | **125** | `tools/aurora.py` 的 `do_test` 的 `rows` 块 |
+| 最近一次完整整链 | **96 符合 / 29 不符合** | 本机 `build/a3-matrix.log`（未跟踪） |
+| 静态门禁 | **55/55** | `python tools/aurora.py check` |
+
+**29 条不符合里就包含这两条要的东西**：`S5 init服务监督与Pipe产品闭环`、
+`AuroraFS /aurora只读产品闭环` 都在不符合列。所以这两条**不能勾**，也不该指向任何"看起来通过"的日志。
+
+## REQ-201 还缺什么
+
+BusyBox core applets / HTTP 服务 / C 与 Rust hello 的整链通过。当前默认档 108/108 与
+`fat32-probe,handles` 档 175/175 是**单档**读数，不等于整链；整链上 `S5 init服务监督与Pipe产品闭环`
+与 `A3 shell执行argv` 仍是红。
+
+## REQ-401 还缺什么
+
+AuroraFS 的 COW / 校验 / 双 metadata / 快照 / 副本与 scrub。**已交付的部分有判据**
+（ADR-281/292/293/294/295/340…），但 `/aurora` 只读产品闭环那一行在整链上仍是 FAIL(35)；
+页缓存、并发挂载、多级目录、truncate/rename/unlink 的内核入口仍未接
+（见 `docs/KNOWN-LIMITATIONS.md` §4.1，注意该节有些措辞已过期，以 ADR-402/403/430 为准）。
