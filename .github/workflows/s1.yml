@@ -18,7 +18,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-      - run: cargo test --locked -p host-initramfs -p host-tcp -p host-fw -p host-svc -p host-aurorafs -p host-pvclock
+      # **2026-12-11**：原来只跑 6 个包，而 gen_baseline_snapshot.py 的 PACKAGES 登记了 21 个、
+      # 共 1241 条宿主测试。少跑的那 15 个包（aui-* 十个、aurora-shell-core、host-ssh、
+      # aurora-user-runtime、host-svc-unit）在 CI 上一次都没跑过——它们只在 --check 里被数名字。
+      # 实测（本机同一条命令）：21 包 / 1241 passed / 0 failed / 0 ignored。
+      - run: >
+          cargo test --locked
+          -p host-initramfs -p host-tcp -p host-fw -p host-svc -p host-aurorafs -p host-pvclock
+          -p host-svc-unit -p aui-core -p aui-render -p aui-host -p aui-widgets -p aui-shell
+          -p aui-app -p aui-text -p aui-compositor -p aui-input -p aui-calc -p aui-ime
+          -p aurora-shell-core -p host-ssh -p aurora-user-runtime
       - run: python tools/gen_baseline_snapshot.py --check
 
   mutation:
@@ -79,3 +88,22 @@ jobs:
           python-version: "3.12"
       - run: cargo check --locked -p aurora-kernel --target x86_64-unknown-none
       - run: python -m py_compile tools/aurora.py tools/gen_baseline_snapshot.py
+      # **2026-12-11**：本来只跑 cargo check + py_compile。加一条静态门禁：
+      # 56 道门禁里只有 2 道（check-nofloat / check-nofloat-exempt）需要内核镜像，
+      # 它们读不到镜像时会如实报"未提供内核镜像路径"——所以下面把它们排除在"真红"之外。
+      # 其余 54 道之前一次都没在 CI 上跑过；跑一次才知道哪些在 Linux 上会因路径/行尾/编码差异红。
+      - name: static gates (mirrorless; nofloat will report missing image on purpose)
+        shell: bash
+        run: |
+          set +e
+          python tools/aurora.py check > gates.log 2>&1
+          rc=$?
+          set -e
+          grep -E '^\[( ok |FAIL)\]' gates.log || true
+          # 内核镜像不存在 ⇒ check-nofloat/check-nofloat-exempt 必红（设计如此），
+          # 所以这一步只查"除它们之外有没有真红"。
+          if grep -E '^\[FAIL\]' gates.log | grep -vq 'check-nofloat'; then
+            echo '::error::有除 nofloat 之外的门禁变红（见 gates.log）'
+            exit 1
+          fi
+          echo '静态门禁：除 nofloat 外全绿'
