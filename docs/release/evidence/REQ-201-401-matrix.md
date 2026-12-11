@@ -24,7 +24,8 @@ python tools/aurora.py run --features fat32-probe,handles
 | 项 | 读数 | 来源 |
 |---|---|---|
 | 判定表行数 | **125** | `tools/aurora.py` 的 `do_test` 的 `rows` 块 |
-| 最近一次完整整链 | **96 符合 / 29 不符合** | 本机 `build/a3-matrix.log`（未跟踪） |
+| 最近一次完整整链 | **108 符合 / 17 不符合** | `build/a5-matrix.log`（2026-12-12 03:25，head `a49512c`，51 分钟，未跟踪） |
+| 上一次（对照） | 96 符合 / 29 不符合 | `build/a3-matrix.log`（2026-12-11 04:19，head `26c5f1b`） |
 | 静态门禁 | **55/55** | `python tools/aurora.py check` |
 
 ## 29 条不符合的逐族分类（脚本分类，不是人读）
