@@ -2442,6 +2442,14 @@ fn t_q2_workload_slots() -> bool {
     if clock::current().is_none() {
         crate::calibrate_clock_once();
     }
+    // **2026-12-12**：标定失败时 `q2_sample` 会退化成「7 轮立刻返回」⇒ 峰值同活=0 ⇒ peak=false。
+    // 那是**量具不成立**，不是被测代码的问题。实测 run-24563：calibration refused 之后紧跟着
+    // `q2(P3): ... 峰值同活=0 ... ours峰值=7` —— ours=7（线程真在）而 live=0（采样没走）。
+    // 两个数互相矛盾，正是「采样一轮都没真正等到 tick」的签名。明说这一格不成立。
+    if clock::current().is_none() {
+        crate::log_fatal!("q2: 时钟标定不成立（calibrate 被拒）⇒ 采样量具失效，本行不判被测代码");
+        return false;
+    }
     let tick_in = apic::ticks();
     let probe = apic::wait_ticks(tick_in, 2, clock::window_cycles(2));
     let was_running = probe.ticks >= 2;
