@@ -119,9 +119,11 @@ fn t_user_sse() -> bool {
         Err(_) => return false,
     };
     crate::log_info!("user-sse: V2 spawn A 后");
+    crate::log_info!("user-sse: V2 load B 前");
     let lb = match crate::sched::user::load(SSEPROBE_ELF_B) {
         Ok(l) => l,
         Err(_) => {
+            crate::log_info!("user-sse: V2 load B Err，进清理");
             crate::log_fatal!("sseprobe: 第二个实例装载失败（VA 冲突？）");
             return false;
         }

@@ -39608,3 +39608,16 @@ user-sse: V2 spawn A 后
 ⇒ `spawn_user` 三步全过；卡点在**第二实例的 `load(B)` 或其 `Err` 分支的清理**（terminate+yield+drain）。
 下一轮在 `Err(_) =>` 分支入口打一行；若打了 ⇒ 卡在清理段里（很可能又是 drain/yield 在某种
 "tsc 不前进/IF 状态"下等的死循环——第五假设仍在桌面上）。
+
+**t_user_sse 卡点在 `load(B)` 内部（ADR-738，决定性）**：
+
+```
+user-sse: V2 load B 前
+（"V2 load B Err，进清理" 从未打印）
+```
+
+⇒ **卡在 `load(SSEPROBE_ELF_B)` 内部**，不是 Err 清理。与 `load(A)` 的唯一环境差别：
+**A 已 spawn（Runnable/Running）**。`load` 内可无限等处只剩取锁（VMM / phys_alloc）；
+第五假设（tsc 不前进）仍开着，但更像**锁等待**（不吃 tick）。
+下一轮：在 `load` 内四步（elf::parse → check_image_span → reserve_va_at_checked → 逐块 map）之间
+各打一行；或直接读 VMM 锁的等待实现（若它忙等且不检查 IF/时钟，那就是这条挂死的形状）。
