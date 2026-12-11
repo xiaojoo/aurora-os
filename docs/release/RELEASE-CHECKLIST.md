@@ -5,7 +5,10 @@
 - 每条必须是 `- [ ]` 或 `- [x]` 开头，紧跟 `REQ-<区块><两位>` 编号；
 - 每条下面必须有且只有一行 `  evidence: <path>[, <path>...]` 或 `  evidence: blocked-external: <原因>`；
 - `[x]` 的每条 evidence 路径**必须真实存在**且非空；`blocked-external` 的条目**不许**打勾；
-- 未打勾且未标 `blocked-external` 的条目必须写明 `pending: <还缺什么>`。
+- **（第 5 条，2026-12-12 起由机器强制）** 未打勾且未标 `blocked-external` 的条目**必须**写明
+  `  pending: <还缺什么>`；gate 会**指名**没写的那几条。
+  **为什么要这一条**：前 4 条只保证「证据路径存在」，于是「文件在」被当成「结论达成」——
+  实测 6 条条目有真实路径却没有 pending，读者看不出它们其实一条都没达成。
 
 模拟、单跑或未验证项不得冒充验收。**这一页没有一条 `[x]` 是对的**——它记录的是 v1.0 尚未达成。
 
@@ -15,8 +18,10 @@
   evidence: blocked-external: 第二台独立构建机未提供
 - [ ] REQ-102 SPDX 2.3 与 CycloneDX 1.6 SBOM 生成并校验。
   evidence: docs/release/sbom.spdx.json, docs/release/sbom.cdx.json
+  pending: SBOM 两份已生成并纳入新鲜度门禁，但**没有独立第三方复核**；结论（v1.0 的 SBOM 已验收）未达成。
 - [ ] REQ-103 依赖、许可证与源码摘要清单齐备。
   evidence: docs/release/sbom.json, tools/s5/source-manifest.json
+  pending: 依赖/许可证/源码摘要清单在位，缺**许可证人工复核**与**清单与构建产物的字节级绑定**。
 - [ ] REQ-104 镜像、更新清单与签名验证工具可用。
   evidence: blocked-external: 生产钥匙未提供（ADR-080 未决 1）
 
@@ -24,6 +29,7 @@
 
 - [ ] REQ-201 BusyBox 核心 applets、HTTP 服务、C/Rust hello 均通过。
   evidence: docs/release/evidence/REQ-201-401-matrix.md
+  pending: 见 docs/release/evidence/REQ-201-401-matrix.md：整链 125 行里 `S5 init服务监督与Pipe产品闭环` 仍是 FAIL(35)，BusyBox/HTTP/hello 的单档读数不等于整链。
 - [ ] REQ-202 ABI 1–77 文档评审完成，废弃/兼容策略明确。
   evidence: blocked-external: ABI 评审会未召开
 - [ ] REQ-203 KASLR、栈保护、W^X、SMEP/SMAP 默认开启并有证据。
@@ -39,6 +45,7 @@
   evidence: blocked-external: 200 次整链未执行（需冻结树与专用机时）
 - [ ] REQ-303 五组性能指标相对基线回归不超过 5%。
   evidence: docs/testing/baselines
+  pending: docs/testing/baselines 下有 91 份 p3p4 原始读数，但**五组指标与 v1.0 基线的 5% 回归比较没有跑过**（ADR-284 的比较器只在本机合成样本上验过）。
 - [ ] REQ-304 1% 丢包/50 ms RTT 吞吐达到 Linux 的 ≥60%。
   evidence: blocked-external: 对照 Linux 的测试床未提供
 - [ ] REQ-305 SYN flood 下仍可服务。
@@ -48,6 +55,7 @@
 
 - [ ] REQ-401 AuroraFS COW、校验、双 metadata、快照、副本/scrub 完成。
   evidence: docs/release/evidence/REQ-201-401-matrix.md
+  pending: 见 docs/release/evidence/REQ-201-401-matrix.md：`AuroraFS /aurora只读产品闭环` 仍是 FAIL(35)；且提交点在 close（POSIX「write 返回即持久」不成立）。
 - [ ] REQ-402 ≥100,000 次断电注入，位翻转检测率 100%。
   evidence: blocked-external: 断电注入台未提供
 - [ ] REQ-403 1,000 次 A/B 更新中断，每次均可启动。
@@ -74,6 +82,7 @@
   evidence: blocked-external: 签名钥匙未提供
 - [ ] REQ-603 LTS 分支/标签、≥2 年安全修复承诺与两版弃用政策正式生效。
   evidence: docs/release/LTS-POLICY.md
+  pending: LTS-POLICY.md 自己标着「草案，未生效」；**0 个 tag、无 release 分支**。门禁只查文件存在，不查它是否生效——所以这条必须靠 pending 行说清楚。
 - [ ] REQ-604 回补优先级、回归测试与支持渠道公布。
   evidence: blocked-external: 支持渠道未配置
 

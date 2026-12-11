@@ -9583,6 +9583,8 @@ def check_release_evidence() -> list[str]:
     items: dict[str, tuple[bool, int]] = {}
     # 每条收集到的 evidence 行：编号 -> (行号, 文本)
     evidence: dict[str, list[tuple[int, str]]] = {}
+    # 存在的 pending 行：未打勾且未 blocked-external 的条目必须说清还缺什么
+    pending: dict[str, int] = {}
     current: str | None = None
     for i, ln in enumerate(lines, 1):
         m = item_re.match(ln)
@@ -9597,6 +9599,9 @@ def check_release_evidence() -> list[str]:
         stripped = ln.strip()
         if current and stripped.startswith("evidence:"):
             evidence[current].append((i, stripped[len("evidence:"):].strip()))
+            continue
+        if current and stripped.startswith("pending:"):
+            pending[current] = i
             continue
         # 新标题或别的列表项都结束当前条目
         if ln.startswith("## ") or (ln.startswith("- ") and not m):
@@ -9631,6 +9636,21 @@ def check_release_evidence() -> list[str]:
                 bad.append(f"{req} 的 evidence 指向不存在的路径 `{rel}`（第 {ev_line} 行）")
             elif target.is_file() and target.stat().st_size == 0:
                 bad.append(f"{req} 的 evidence `{rel}` 是空文件")
+
+    # 文件头写的第 5 条（「未打勾且未标 blocked-external 的条目必须写明 pending」）
+    # 之前没有任何代码实现它 —— 清单自己写着这一条，而门禁不查，
+    # 于是「pending」成了一句没人守的承诺。实测：6 条有真实路径 evidence 的未打勾条目全都没写 pending。
+    # 这一条让「还差什么」变成机器可查。
+    for req, (checked, line_no) in sorted(items.items()):
+        rows = evidence.get(req, [])
+        if not rows or not rows[0][1]:
+            continue
+        text = rows[0][1]
+        if checked or text.startswith("blocked-external:"):
+            continue
+        if req not in pending:
+            bad.append(f"{req}（第 {line_no} 行）未打勾、未标 blocked-external，"
+                       f"却没写 `pending:` —— 没人知道还差什么")
     return bad
 
 def check_verdict_contract() -> list[str]:
