@@ -40091,3 +40091,39 @@ ELF 摘要从 `091abd148165` 变成 `2a766254f958` 是正常的（源码改了�
 改判定值要同步改文件头契约与 `check-verdict-contract`，属独立切片。
 
 `check` 全程 **56/56**（本轮最终没有代码改动落地到 `aurora.py`）。
+
+
+**12-12 第六批：K2 间歇红查清 —— 用例假设别人标定过时钟（与 ADR-748 同形，已修）**
+
+`t_tcp_syscall` 的 K2（零窗口持续定时器能登记）在 `fs-open` 档**连续 5 跑全红**。逐步收紧后：
+
+```
+persist-arm: snd_wnd=0 in_flight_raw=0 armed=None tmr=(0,0,0) uptime=None
+```
+
+三个前置分量全对，**只有 `uptime=None`**。链条：`tcp_arm_persist_timer` → `tmr::add_after_ms` →
+`now_us()` → `clock::uptime_micros()`，而它**在时钟没标定时回 `None`**
+（注释原文：「锚点没记 / 频率没标定 ⇒ None，绝不回退成默认值」）。
+
+**根因**：`fs-open` 档里没有用例标定过时钟，`t_tcp_syscall` **假设别人标过**。
+与 ADR-748 的「用例必须自足」**完全同形**（那次假设继承了 timer 状态）。
+
+**修法**（与仓库 13 处同源：`elf.rs:1048`、`sync.rs:346`）：进门 `if clock::current().is_none() { calibrate_clock_once(); }`。
+
+**读数**：修前 5 跑 5 红；修后 5 跑 3 PASS / 1 FAIL / 1 QEMU-EXIT。**K2 在所有跑里都是 true**（`armed=Some(0) tmr=(1,0,0) uptime=Some(...)`）⇒ 这一族关掉了。
+
+**同时露出两条新的（都不是 K2，都没追）**：
+
+1. `run-24554`：`clock: calibration refused: Some(NoSamples)` + `exit: 第三次装载失败 —— 目标 VA 落在已登记的保留里`。
+   **已知欠账**：ADR-718/722 与 BACKLOG「§t_elf_load_run」记的就是这条（`VaReserved`），不是本轮引入。
+2. `run-24556`：QEMU 直接崩，`qemu_rc=3221225477`（= `0xC0000005` 访问违例），停在 `t_preempt_round_robin` 之前。
+   **新形态**：以前的失败都是 33/35/-1，从没出现过 Windows 访问违例。
+   **记录，不追** —— 宿主侧崩溃，本机没有可直接归因的证据。
+
+### 一条纪律（本轮第三次撞见同一形状）
+
+`calibrate_clock_once` 有 **14 个调用点**，全靠用例自觉。而 `NoSamples` 会在
+**PIT 被上一档停掉 / 采样窗口不干净**时出现，于是「标定失败」与「时钟本来没标」在日志里长得一样。
+这两件事的处置方向相反：前者要查采样窗口，后者只需补一次调用。
+**建议**（未实现）：让 `uptime_micros()` 的 `None` 能区分「从没标定」与「标定失败」，
+或在 `now_us()` 处补一次带缓存的自动标定。属 `time/clock.rs` 的接口改动，需独立 ADR。
