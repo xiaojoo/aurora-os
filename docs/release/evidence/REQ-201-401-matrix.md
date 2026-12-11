@@ -27,6 +27,21 @@ python tools/aurora.py run --features fat32-probe,handles
 | 最近一次完整整链 | **96 符合 / 29 不符合** | 本机 `build/a3-matrix.log`（未跟踪） |
 | 静态门禁 | **55/55** | `python tools/aurora.py check` |
 
+## 29 条不符合的逐族分类（脚本分类，不是人读）
+
+来源 `build/a3-matrix.log`（12-11 04:19）。按 期望值 × 实际值 分五族：
+
+| 族 | 条数 | 形态 | 处置方向 |
+|---|---|---|---|
+| A | 5 | HANG，期望 PASS | 用跑批器 next 行点名，不用静态列表 |
+| B | 3 | CONTENT-MISMATCH，期望 PASS | 核外对账不过，先查量具 |
+| C | 14 | FAIL(35)，期望 PASS | 真红，成因在串口里 |
+| D | 1 | PASS(rc=35)，期望 PASS(rc=33) | 判定值对、退出码不对 |
+| F | 6 | 负样本没咬（4 CONTENT-MISMATCH + 2 HANG） | 该红的没红对，比正向红更危险 |
+
+这份分类不说明今天 HEAD 的读数：它是 12-11 那一跑。整链必须重跑才算数；
+它的用途是「重跑时知道该盯哪 29 条」。
+
 **29 条不符合里就包含这两条要的东西**：`S5 init服务监督与Pipe产品闭环`、
 `AuroraFS /aurora只读产品闭环` 都在不符合列。所以这两条**不能勾**，也不该指向任何"看起来通过"的日志。
 
