@@ -240,7 +240,7 @@
 | G5 输入 56–59 | ✅ | 四个号实测存在（`user.rs:56–59`）|
 | G6 线 B 三个 crate | ✅ | **aui-core 105 + aui-render 60 + aui-host 26 = 191 个测试全绿** |
 | G7 47 个控件 | ✅ | **`ALL_WIDGETS` 47 个名字**；`check-ui-widgets` 绿 |
-| G8 算法器跑在 Aurora 上 | ⚠ **部分** | `t_auicalc_container -> ok`；但**三棵树未跑**（ADR-631）|
+| G8 算法器跑在 Aurora 上 | ⚠ **部分**（含一条新读数） | `t_auicalc_container -> ok`；**三棵树未跑**（ADR-631）。2026-12-12 补：`--features framebuffer` 档 **176/176 PASS**（run-24520，ELF `1ddea3915166`，20.5s），W8–W14 七格**逐格 期望=实际**（合成第0像素 `ff202020`／合成缓冲 `ff103060`／重叠区 `ffff0000`／裁剪 `ff00ff00`／移动后旧位 `ff202020` 新位 `ffff0000`／关窗后 `ff404040`／真屏两格），**`[fatal]` 0 条**。但这只证明**合成器真跑过且判据生效**，不证明三棵树 —— 所以状态仍是 ⚠ |
 | G9 Dock 预览 / Alt-Tab / 最小化 | ✅ **三项全实现** | `AltTab`+`finish_alttab`（ADR-552，4 个接线测试）；`set_visible`+`minimize_keeps_preview`；`close_invalidates_preview` 负样本 |
 | G10 其余应用迁移 | ❌ **未开展** | 需 host-ui（⛔ 本机不可完成）|
 | G11 性能回归门 | ⚠ **三条有读数** | #1 0.0064 ms（ADR-633）、#2 1%（ADR-596）、#3 0 B/s（ADR-634）|
