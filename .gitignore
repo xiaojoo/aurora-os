@@ -30,6 +30,10 @@ serial.log
 # 不进仓库（要重取用 .tools/fetch_qemu.sh；文档里引用的是版本号+文件路径，不是这些副本）
 /.tools/qemu-src/
 /.tools/*.parts/
+# 2026-12-11：实际落盘的是 part.0 ... part.11（上面那条 *.parts/ 只匹配目录），
+# 拦不住就会让十三个碎片每次都在 git status 里冒头。
+/.tools/part.*
+/.tools/limine-release/
 /.tools/qemu-merged.exe
 
 # 编辑器本机状态
