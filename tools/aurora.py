@@ -16,6 +16,7 @@
     QEMU 自己起不来（无退出码且日志空）-> NOEMU
     内核/用户程序/镜像没编出来      -> NO-BUILD(rc=-2)（ADR-719，量具级）
     夹具盘造不出来或注入不成立    -> NO-FIXTURE(rc=-3)（ADR-719，量具级）
+    33 但某个判 ok 的 ktest 块内打过 [fatal] -> FATAL-IN-PASS（判据没生效，ADR-750 后续）
 """
 
 from __future__ import annotations
@@ -2419,6 +2420,129 @@ def ktest_named(log: str, name: str) -> str:
     """
     m = re.search(r"\[(?:test|FAIL)\] 0x[0-9a-f]+ " + re.escape(name) + r" -> (ok|failed)", log)
     return m.group(1) if m else ""
+
+
+def fatal_in_passing_ktests(log: str) -> list[tuple[str, int]]:
+    """**第 56 道门禁的数据面**：判 ok 的 ktest 块里，不许出现过 [fatal]。
+
+    ## 为什么要这一条（2026-12-11 实测）
+
+    t_auicalc_executes 在无显示档里打了 **7 条 [fatal]**（合成缓冲/重叠区/裁剪/残影/关窗/
+    真屏/首像素 全 0x0），而同一跑判定是 "-> ok"、整档 "verdict: PASS"。
+    全 build/ **24,575 跑里有 306 跑**是这样的，而且**只有这一个用例**。
+
+    根因不是"重试"——跑批器就是 "for t in tests"，没有重试（ADR-735 的 next 行可证）。
+    真因是判据没进返回值：log_fatal! 只是 serial::line("fatal", …)
+    （kernel/src/diag/serial.rs），**不 panic 不返回**，于是"打了红字"与"判了绿"可以同时成立。
+
+    log_fatal! 在内核里有 1343 处调用点。**"判据通过了"与"判据没生效"在日志上一模一样**，
+    除非有人把这两者绑起来——这就是这一条要做的事。ADR-750 修掉了 auicalc 那一个用例，
+    但**结构还在**：下一个写判据的人照样可以 "if !w { log_fatal!(…) }" 然后不把 w 并进返回式。
+
+    ## 判据（三条，都可机器查）
+
+    1. "[ktest] … next <name>" 开一个块，"[test] … <name> -> ok" / "[FAIL] … -> failed" 关它；
+    2. 块内出现以 [fatal] **开头**的行 ⇒ 记一次（要求行首，是为了不把
+       "[info] … 日志尾 #5: [fatal] …" 这种**回显**当成真 fatal——实测踩过一次）；
+    3. 只在块以 "-> ok" 收尾时报告。块以 "-> failed" 收尾时那条 fatal 与判定**是一致的**，
+       不算"判据不生效"（否则每个真红的用例都会被这条再罚一次）。
+
+    返回 [(用例名, fatal 条数), …]，按名字排序（同一次跑里读两遍结果必须一样）。
+    """
+    next_re = re.compile(r"\[ktest\]\s+0x[0-9a-f]+\s+next\s+(\S+)")
+    done_re = re.compile(r"\[(?:test|FAIL)\]\s+0x[0-9a-f]+\s+(\S+)\s+->\s+(ok|failed)")
+    hits: dict[str, int] = {}
+    cur: str | None = None
+    fatals = 0
+    for ln in log.splitlines():
+        m = next_re.search(ln)
+        if m:
+            cur, fatals = m.group(1), 0
+            continue
+        if ln.startswith("[fatal]"):
+            if cur is not None:
+                fatals += 1
+            continue
+        m2 = done_re.search(ln)
+        if m2:
+            name, res = m2.group(1), m2.group(2)
+            if res == "ok" and fatals:
+                hits[name] = hits.get(name, 0) + fatals
+            cur, fatals = None, 0
+    return sorted(hits.items())
+
+
+def check_fatal_in_pass() -> list[str]:
+    """第 56 道门禁（ADR-750 后续）：**判据不生效**要能被机器咬住，而不是靠人读串口。
+
+    ## 它咬什么
+
+    数据面：fatal_in_passing_ktests（do_run 在 verdict == "PASS" 时调；
+    一旦命中就把判定改成 FATAL-IN-PASS，矩阵那一行自然变成"不符合"）。
+
+    本函数守的是**那条新路径自己别被写歪**——四道：
+
+    1. tools/aurora.py 里必须真有 "verdict = \"FATAL-IN-PASS\"" 这个赋值
+       （只加助手不加接线 = 助手永远不被调用，门禁绿着但什么也没咬）；
+    2. 文件头判定契约注释里必须有它（下一个人读串口看到 FATAL-IN-PASS 得知道是什么）；
+    3. **助手自己必须会咬**：合成样例各喂一遍（块内 fatal + ok ⇒ 1 条；
+       块内 fatal + failed ⇒ 0 条；块外 fatal + ok ⇒ 0 条；[info] 回显 ⇒ 0 条）。
+       这一条是关键——这道门禁的价值全在助手身上，助手写成恒返回空就全是假绿。
+    """
+    src = (ROOT / "tools" / "aurora.py").read_text(encoding="utf-8")
+    bad: list[str] = []
+    # **量具的坑（ADR-719 N1 同形，本轮又踩了一次）**：本函数的 docstring 里就写着
+    # `verdict = "FATAL-IN-PASS"` 这几个字。直接扫全文 ⇒ 判据匹配到**自己**，
+    # 接线断了它也照样绿。所以只扫 `do_run` 的函数体。
+    # 实测：第一版扫全文，把接线改成 `FATAL-IN-PASS-NOOP` 后门禁**仍然绿**。
+    # **同一个坑的第二层**：`src.index("def do_run(")` 会命中**本函数注释里**那一串字
+    # （实测：第一次修完仍然绿，因为注释比真函数早）。必须用行首锚定的正则找真定义。
+    _m = re.search(r"^def do_run\(", src, re.M)
+    if _m is None:
+        return ["tools/aurora.py 里找不到 do_run 的定义（本门禁会空转）"]
+    _i = _m.start()
+    _j = src.find("\ndef ", _i)
+    wiring = src[_i:_j if _j > 0 else len(src)]
+    if 'verdict = "FATAL-IN-PASS"' not in wiring:
+        bad.append("do_run 里没有 FATAL-IN-PASS 的赋值"
+                   "（助手在，但没有接线 ⇒ 它永远不被调用）")
+    head = src[:src.index('"""', src.index('"""') + 3) + 3]
+    if "FATAL-IN-PASS" not in head:
+        bad.append("文件头的判定契约注释里没有 FATAL-IN-PASS（判出新值时得让读串口的人查得到）")
+    pos = ("[ktest] 0x1 next t_x\n"
+           "[fatal] 0x2 t_x: 这里炸了\n"
+           "[test] 0x3 t_x -> ok\n")
+    if fatal_in_passing_ktests(pos) != [("t_x", 1)]:
+        bad.append("fatal_in_passing_ktests 对「块内 fatal + ok」没有报出来"
+                   "（判据不生效这件事它咬不住 ⇒ 整道门禁是假绿）")
+    neg_failed = ("[ktest] 0x1 next t_x\n"
+                  "[fatal] 0x2 t_x: 这里炸了\n"
+                  "[FAIL] 0x3 t_x -> failed\n")
+    if fatal_in_passing_ktests(neg_failed):
+        bad.append("fatal_in_passing_ktests 把「块内 fatal 且判 failed」也报了出来"
+                   "（那条 fatal 与判定是一致的，不该重复罚）")
+    neg_outside = ("[fatal] 0x0 boot 阶段就炸了\n"
+                   "[ktest] 0x1 next t_x\n"
+                   "[test] 0x3 t_x -> ok\n")
+    if fatal_in_passing_ktests(neg_outside):
+        bad.append("fatal_in_passing_ktests 把「块外 fatal」算进了用例的账"
+                   "（boot 阶段/前一条用例的 fatal 不属于这一条）")
+    # 两大块之间夹一条 fatal：属于前一条的尾巴，不该算到后一条头上。
+    between = ("[ktest] 0x1 next t_a\n"
+               "[test] 0x2 t_a -> ok\n"
+               "[fatal] 0x3 块与块之间的\n"
+               "[ktest] 0x4 next t_b\n"
+               "[test] 0x5 t_b -> ok\n")
+    if fatal_in_passing_ktests(between):
+        bad.append("fatal_in_passing_ktests 把「两大块之间」的 fatal 算到了下一条用例头上"
+                   "（\"next\" 必须重置计数，否则上一条的尾巴会污染下一条）")
+    echo = ("[ktest] 0x1 next t_x\n"
+            "[info] 0x2 日志尾 #5: [fatal] 0x3 上一条的现场\n"
+            "[test] 0x4 t_x -> ok\n")
+    if fatal_in_passing_ktests(echo):
+        bad.append("fatal_in_passing_ktests 把 [info] 回显里的 [fatal] 当成真 fatal"
+                   "（要求行首 [fatal] 就是为了这个）")
+    return bad
 
 
 def ktest_row(log: str, name: str, want: str = "ok") -> list[str]:
@@ -5873,6 +5997,18 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         sr = stall_report(log, time.time() - t0, timeout)
         print("   " + sr.replace("\n", "\n   "))
         (BUILD / f"run-{RUN_SEQ:03d}.stall.txt").write_text(sr, encoding="utf-8")
+    if verdict == "PASS":
+        # **ADR-750 后续（第 56 道门禁）**：判 ok 的用例块里出现过 [fatal] ⇒ 判据没生效。
+        #
+        # 这条比"用例红了"更该被咬：红了至少还有人看；而 log_fatal! 只打串口不返回，
+        # 于是"打了红字"与"判了绿"可以同时成立（t_auicalc_executes 就那样躺了 306 跑）。
+        # 独立一级，不并成 CONTENT-MISMATCH：那一个说的是"核外对不上"，这一个说的是
+        # "核内判据没进返回值"——成因在两边，混起来就分不清该去查谁。
+        fat = fatal_in_passing_ktests(log)
+        if fat:
+            verdict = "FATAL-IN-PASS"
+            for name, n in fat:
+                print(f"    判据不生效: {name} 块内有 {n} 条 [fatal]，却判了 ok")
     if verdict == "PASS":
         # 内核自报 PASS 之后还有一关：块内容必须与宿主机上的镜像对得上
         bad = check_disk_content(log)
@@ -11597,6 +11733,9 @@ def do_check(elf: Path | None) -> int:
         "check-service-budget": lambda: check_service_budget(),
         # **ADR-412**：远程管理面的会话必须经过认证。
         "check-remote-admin-auth": lambda: check_remote_admin_auth(),
+        # **ADR-750 后续（第 56 道）**：判 ok 的用例块里有 [fatal] ⇒ \u5224\u636e\u6ca1\u751f\u6548\u3002
+        # \u5b83\u5b88\u7684\u662f\u300c\u5224\u636e\u901a\u8fc7\u300d\u4e0e\u300c\u5224\u636e\u6ca1\u751f\u6548\u300d\u5728\u65e5\u5fd7\u4e0a\u4e00\u6a21\u4e00\u6837\u7684\u90a3\u4e00\u7c7b\u7f3a\u9677\u3002
+        "check-fatal-in-pass": lambda: check_fatal_in_pass(),
     }
     rc = 0
     for name, fn in gates.items():
