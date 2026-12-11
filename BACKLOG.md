@@ -39716,3 +39716,16 @@ tlb: 出 0x100103000 → load: 返回前（栈 map 已过）→ user-sse: V2 spa
 **下一轮一行**：`let tb = match …` 之后插「spawn B 后」；不打 ⇒ 卡在 spawn B 内部（下一个二分：
 `alloc_va_range(USER_STACK_VA_PAGES)` / `phys_alloc(kstack)` / 找 Free 槽 三步）；
 打了 ⇒ 卡在等待段（第七假设 TSC 不前进回到桌面）。
+
+**ADR-747（最终收敛）：两个 spawn 都返回；卡在最后的等待段，嫌疑=`read_at` 阻塞在 VMM**
+
+```
+V2 spawn B 前 → V2 spawn B 后 →（停）
+```
+
+⇒ `spawn_user(A/B)` 都成功；卡点在**两者之后的 `with_interrupts` 等待段**（等两个探针的 done/魔数）。
+该段"按 TSC 有界"却停住 ⇒ 两种：① TSC 不走（第七假设）；② **循环体内的一次 `read_at` 阻塞**——
+而 ADR-483 的原文就是"`read_at` 取 VMM 锁，与用户任务的 syscall 互相等"。
+A/B 此刻都在跑（各自做读写），**这是整条链上第一次有"并发 syscall 与 read_at 争 VMM"的现场**。
+**下一轮**：等待段内 `read_at` 前后各一行（含 TSC 两次读数）——若前打后不打且 TSC 两次不同 ⇒ 锁；
+若 TSC 两次相同 ⇒ 第七假设。**一行可判，这是整条线的最后一个读数。**

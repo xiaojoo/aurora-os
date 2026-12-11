@@ -137,6 +137,7 @@ fn t_user_sse() -> bool {
             return false;
         }
     };
+    crate::log_info!("user-sse: V2 spawn B 后");
     // 两个一起等：给足窗口让它们真的交替。
     let _ = crate::apic::with_interrupts(|| {
         crate::sched::wait_for_task(ta, crate::clock::window_cycles(128))
