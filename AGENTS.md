@@ -24,7 +24,7 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 `build` / `image` / `run` / `test` / `bench` / `check` / `ktests` / `release`。
 不要凭印象编命令或参数；不确定就跑 `--help`。
 
-- `check`：**55 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
+- `check`：**56 道静态门禁**（lints-wired、unsafe、crates、module-interfaces、vector-table、interface-change、driver-ctx、state-window、virtio-pattern、
   fat32-ports、net-pattern、sha-primitives、sig-anchor、pkg-manifest、sbom、matrix-wiring、verdict、**syscall-abi-arms**、
   **capacity-baseline**、**ktest-anchors**、**doc-numbers**、**aurorafs-format**、**perf-compare**、**sbom-formats**、nofloat）。
   `check-syscall-abi-arms` 是 2026-11-21 加的，**三条判据**：①用户态 `syscall_abi(SYS_X)` 的每个名字，内核分派表里必须有同名臂；
@@ -35,7 +35,7 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
   判定值契约：PASS=33、FAIL=35、BOOT-INVALID=37、EXCEPTION=39、HANG=-1，
   另有量具级的 CONTENT-MISMATCH / SEQ-BROKEN。
 - `bench`：四把尺子（P1 切换 / P2 MMIO 与 DMA / P3 故障恢复 / P4 串口量对照），
-  原始输出自动入库 `docs/testing/baselines/<UTC>-p3p4.txt`（已有 67 份）。
+  原始输出自动入库 `docs/testing/baselines/<UTC>-p3p4.txt`（已有 91 份）。
 - `run --features X --host-fault Y`：宿主机侧注入（改盘不改构建），见 BACKLOG §80。
 
 本机控制台是 GBK：跑任何 Python 入口都要带 `PYTHONIOENCODING=utf-8 PYTHONUTF8=1`，
