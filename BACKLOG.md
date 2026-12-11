@@ -39907,3 +39907,53 @@ PATH 无 `rustc`；`check` 的 `check-doc-numbers` 会因宿主构建脚本 "pro
 **工具链事故后遗症（同源）**：QEMU 本轮重新安装才让 `run` 可用；`check` 必须带 `RUSTUP_HOME`/`CARGO_HOME`，
 否则 `check-module-interfaces` 报「环内边站点数 +1」、`check-doc-numbers` 抛 num-traits 栈回溯 ——
 **这两条红是环境不是代码**（干净 HEAD + 正确环境 = 0 条问题，已复算）。
+
+
+**第 56 道门禁落地（2026-12-12）：`check-fatal-in-pass` —— 上面那条建议做掉了**
+
+上一段最后写着「建议加第 56 道门禁：同跑里出现 `[fatal]` 而判定值为 PASS(33) ⇒ 红，负样本现成」。
+本轮做掉了，**但不是按原来那句话做**——原话是「同跑里出现 `[fatal]`」，那个口径会误伤：
+`build/` 里有 `unexpected vec` / `unexpected #PF` / `用例收尾不变量破坏` 这类 fatal 出现在**用例块之外**
+（boot 阶段或上一条用例的尾巴），拿整跑去判会把它们算到不相干的用例头上。
+
+**实际判据（三条）**：① `[ktest] 0x… next <name>` 开块、`[test]`/`[FAIL] … -> ok|failed` 收块；
+② **块内**出现**行首**为 `[fatal]` 的行计数（行首是为了不把 `[info] … 日志尾: [fatal] …` 的回显当真）；
+③ 只在块以 `-> ok` 收尾时报告（判 failed 时那条 fatal 与判定一致，不该重复罚）。
+
+**判定值**：新加 `FATAL-IN-PASS`（与 CONTENT-MISMATCH 同族——都是「核内判据没生效」，成因不在 ktest 的返回值里）。
+
+**端到端负样本（真跑 QEMU）**：往 `t_auicalc_executes` 注入一条无条件 `log_fatal!`（复现原 bug 的形状）⇒
+```
+  判据不生效: t_auicalc_executes 块内有 1 条 [fatal]，却判了 ok
+  判定=FATAL-IN-PASS qemu_rc=33 用时=9.5s 启动产物=normal/elf abd1ca04c579
+```
+删除注入后同变体回到 `PASS`，ELF `83fb0fe9bb1b`（与注入前逐字一致）。
+
+**门禁自己错了两次，都要记**（ADR-719 N1 同形，本轮又踩）：
+1. 第一版扫全文找自己的接线 ⇒ **匹配到 docstring 里那串字**；把接线改成 `FATAL-IN-PASS-NOOP` 后门禁**仍然绿**。
+2. 第一版用 `src.index("def do_run(")` 定位函数体 ⇒ **命中本函数注释里的那串字**（注释比真函数早），仍然假绿。
+   改成行首锚定的正则 `^def do_run\(` 才对。
+
+**变异证红（四条，逐条指名，全部还原复绿）**：接线改坏 / 助手恒返回空 / 头注释删掉 / 块间 fatal 算到下一条。
+
+**读数**：`check` **55 → 56/56**；`docs/BASELINE.md` 的 `checks` 标记与 `docs/baseline-snapshot.json`
+已按 `gen_baseline_snapshot.py --write` 重算（`tests=1241 fuzz=6 checks=56`）。
+
+**仍未做**：1343 处 `log_fatal!` 调用点没有逐条审。这道门禁只拦得住「块内 fatal + 判 ok」这一种形状；
+真正的防线是写判据时就把变量并进返回值（已写进 AGENTS 的建议条目）。
+
+---
+
+**同轮的其它刀（2026-12-12，逐条见各提交说明）**
+
+- **`check-doc-numbers` 的假红**：环境缺 `RUSTUP_HOME`/`CARGO_HOME` 时子进程抛 `program not found`，
+  门禁把它当「基线数字不一致」报。已改成给子进程补 `env()`，并区分 `ENV-MISSING` 与真漂移。
+  负样本：`CARGO` 指向不存在的路径 ⇒ 报 `ENV-MISSING … 这不是基线漂移`。
+- **CI 覆盖面**：`host-tests` 从 6 个包扩到 **21 个**（本机实测 1241 passed / 0 failed）；
+  `kernel-check` 加一条跑 `python tools/aurora.py check` 的步骤（排除需要内核镜像的 `check-nofloat*`）。
+  **「在 GitHub 上真跑一次」仍未验证**——本机无法验证 Actions 环境，这一条不能写成已完成。
+- **三处文档过期（都是「照印象抄」的）**：`AGENTS.md` 的 27→55 门禁 / 119→125 判定行 / ADR 307→732；
+  `KNOWN-LIMITATIONS` §4.1 与 §4.2 按代码重写（§4.1 三项偏离已解→移入 §5.3；§4.2 的
+  「cc/sack 未接线」已过期，真缺口是每连接重传队列）；`crates/host-tcp/src/lib.rs` 头注释四句全过期。
+- **`user.rs:6129` 那段注释**：写着「48–61 这 14 个号只有常量、没有实现」——**早已不成立**，
+  它是「56–59 input 还是空壳」这个错误判断的来源。已改成逐族清单（只有 60/61 audio 是 `nosys()`）。
