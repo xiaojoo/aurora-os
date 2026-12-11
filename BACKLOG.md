@@ -39567,3 +39567,17 @@ if let Err(e) = apic::timer_start() { log_warn!("reap: timer_start 失败 …") 
 **下一轮**：读 `t_user_sse` 在 drain 之后的第一个动作（它 spawn 探针 → drain → 然后什么），
 12 个 HANG 的其余各条也按 `next` 行重新点名（此前"共享同一根因"的假设很可能也要修正：
 可能不是跑批器停，而是**不同的用例各自停在各自的 drain 之后**）。
+
+**t_user_sse 的卡点收窄（ADR-735 续）**：源码位置 `diag/user_sse.rs`：
+
+```rust
+let _ = terminate_task(t1); yield_now(); let _ = drain_reap();   // ← 0x2d3 警告在这
+let la = user::load(SSEPROBE_ELF);                               // ← 之后无任何输出
+```
+
+`released` 不动 ⇒ **V1 的任务没被回收**；随后 V2 的第一步 `load()` 要取 **VMM 锁**。
+最可疑：遗留任务/资源让某把锁始终被占，`load` 在取锁处无限自旋（不吃 tick，与 `tick 166→166` 吻合）。
+
+**下一轮两行仪器**（不改判据）：在 `load(SSEPROBE_ELF)` 前后各打一行、在 `drain_reap` 返回处打
+`state_of(t1)/owned_of(t1)`。若 `state` 仍是 Runnable ⇒ 卡在"没人收它"；若 `load` 前一行打了、
+后一行没打 ⇒ 卡在 VMM 锁，查谁持有（`with_vmm_lock` 的调用点 + 遗留任务是否死在锁内）。
