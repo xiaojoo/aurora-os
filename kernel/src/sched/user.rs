@@ -6906,6 +6906,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
     // 用户栈：**动态区**里取 2 页，低那一页永不映射当 guard（与 `init()` 同一条形状）。
     // 它和镜像分属两段，所以"动态分配把镜像的位置吃掉"这类事在结构上不会发生
     // （见 `mm::USER_MMAP_BASE`——这一刀就是 M4-3 那次 `VaTaken` 换来的）。
+    crate::log_info!("load: 栈 alloc_va 前");
     let swin = mm::alloc_user_va_range(2).ok_or(mm::MmError::OutOfMemory).map_err(LoadError::Mm)?;
     // ADR-098：栈那两页（guard + 数据）也是全局保留，一起记上。
     let _ = note_va_current(swin.0);
@@ -6913,9 +6914,12 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
         return Err(LoadError::VaMapped { va: swin.0 });
     }
     let stack_va = swin.0 + mm::PAGE as u64;
+    crate::log_info!("load: 栈 phys_alloc 前");
     let sf = mm::phys_alloc(0, MOD_USER).map_err(LoadError::Mm)?;
+    crate::log_info!("load: 栈 phys_alloc 后");
     // SAFETY: 同 `init()` 里那条——HHDM 别名、恰好一页、还没有别的主人
     unsafe { core::ptr::write_volatile(sf.base().via_hhdm().0 as *mut u64, 0) };
+    crate::log_info!("load: 栈 map 前 va={:#x}", stack_va);
     let m = mm::map(VirtAddr(stack_va), sf, PageFlags::USER_RW).map_err(LoadError::Mm)?;
     owned.push(m).map_err(LoadError::Mm)?;
 

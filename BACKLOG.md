@@ -39659,3 +39659,16 @@ map: set_leaf ok 0x1000d2000 → map: tlb ok 0x1000d2000 →（无输出）
 `owned.push(m)`（不阻塞）或**栈段三步**（`alloc_user_va_range → phys_alloc(MOD_USER) → 内核栈 mm::map`）。
 **下一轮**：栈段三步各一行；若卡在 `phys_alloc` ⇒ 查 PMM 锁持有者（此刻 A 已 Runnable 是唯一环境差）。
 五假设至此全否（mlp 残留/注入/timer/VMM 锁/shootdown），每次都靠一行读数推进——这就是正确的方法节奏。
+
+**ADR-742：卡在用户栈的 map（`flags.user`）—— 0x100103000**
+
+```
+load: 栈 phys_alloc 后 → load: 栈 map 前 va=0x100103000 →（无输出）
+```
+
+⇒ 挂在**用户栈的 `mm::map`**。与已通过的两段 map 的差别：**`flags.user=true`**
+（`set_leaf` 要建/放宽上级表；`map` 末尾还有 `effective_flags` 整链校验）。
+PMM 假设也退场（`phys_alloc 后` 已打）。
+**下一轮**：把 `mm::map` 的探针窗口从 `0x1000d..0x1000e` 改成 `flags.user`（或加
+`0x100100000..0x100200000`），看这一段是否停在 `set_leaf`/`effective_flags`/tlb——
+三选一，一行可判。
