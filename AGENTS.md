@@ -6,7 +6,7 @@ Limine 引导，主要在 QEMU（q35 / ich9-ahci / OVMF）中验证。
 
 ## 权威资料与优先级
 
-`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **732**（733–749 只存在于 BACKLOG 与 commit message，**无 ADR 正文**），含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
+`docs/Aurora OS 开发手册（企业级）V1.2.md`；`docs/adr/`（编号到 **749**（733–747 仍只有 BACKLOG 段落，748/749/750 已补正文），含补记；历史缺号不等于缺失交付，份数不要按最大编号计算）；
 `BACKLOG.md`（逐轮实测与欠账的唯一来源）；`docs/architecture/crates.toml`、`module-interfaces.toml`、`module-dependencies.md` 与 `lock-order.md`；
 `docs/security/unsafe-whitelist.toml`。
 
