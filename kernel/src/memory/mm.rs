@@ -1631,12 +1631,6 @@ pub fn map(va: VirtAddr, frames: OwnedFrames, flags: PageFlags) -> Result<Mappin
     for k in 0..frames.count() {
         let a = va.0 + (k as u64) * PAGE as u64;
         let p = frames.base().0 + (k as u64) * PAGE as u64;
-        if flags.user {
-        let _ = ();
-    }
-    if flags.user {
-            let _ = a;
-        }
         if let Err(e) = set_leaf(a, p | flags.bits(), false, flags.user) {
             // 回滚已建立的部分，不留半截映射
             for j in 0..k {
@@ -1644,16 +1638,7 @@ pub fn map(va: VirtAddr, frames: OwnedFrames, flags: PageFlags) -> Result<Mappin
             }
             return Err(e);
         }
-        if a >= 0x1000_d0000 && a < 0x1000_e0000 {
-            let _ = a;
-        }
-        if flags.user {
-            let _ = a;
-        }
         tlb_invalidate(a);
-        if a >= 0x1000_d0000 && a < 0x1000_e0000 {
-            let _ = a;
-        }
     }
     // **装完必须验"生效的位"**：`PageFlags` 是意图，可达与否由整条链相与决定。
     // 不做这一步的话，上级表项漏了 U/S=1 会被报成"映射成功"，
@@ -1862,13 +1847,10 @@ pub fn shootdown_stats() -> ShootdownStats {
 
 /// 单核 TLB 失效。多核时这条只清本 CPU，别的 CPU 由 `shootdown_others` 通知（§6.6）。
 fn tlb_invalidate(va: u64) {
-    let _ = va;
-
     // SAFETY: invlpg 只作用于本 CPU 的 TLB，不访存
     unsafe { core::arch::asm!("invlpg [{}]", in(reg) va, options(nomem)) };
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
-
-    let _ = va;}
+}
 
 fn clear_leaf(va: VirtAddr) {
     // SAFETY: 只走已存在的表
