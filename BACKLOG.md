@@ -40601,3 +40601,55 @@ if runs_of(gi) == 0 { REAP_RETIRED_NEVER_RAN.fetch_add(1, Relaxed); }
 这 8 跑**全 PASS**，所以 `reapNoBag=2024` 是**成功路径**的读数。
 失败路径上它是不是同样大、`reapNeverRan` 是不是同样 0 —— **只在上一批的 2 跑里看过（都是 0 / 未打）**。
 要确认，得等下一次红。
+
+
+**12-12 第十五批（自我纠正）：上一批的 `reapNeverRan=0` 是**我自己的量具放错了位置**
+
+上一批我记：「`reapNeverRan=0` ⇒ `reap` 一次都没收过 `runs==0` 的槽 ⇒ 页不是 `reap` 撤的」。
+**这个结论错了，而且错在量具。**
+
+### 错在哪
+
+我把计数器放在了 `if !has_bag { continue; }` **之后**：
+
+```rust
+if !has_bag { REAP_SKIPPED_NO_BAG.fetch_add(1); continue; }   // ← 这里就 continue 了
+REAP_RETIRED.fetch_add(1);                                    // ← 计数器原本在这之后
+if runs_of(gi) == 0 { REAP_RETIRED_NEVER_RAN.fetch_add(1); }  // ← 永远到不了
+```
+
+⇒ 「**没跑过且袋空**」的槽只进 `reapNoBag`，永远到不了 `reapNeverRan` ⇒ 后者恒为 0。
+而那个 0 被我读成了「`reap` 没收过没跑过的槽」。
+
+**两个数同时成立本身就是矛盾**：`reapNoBag ≈ 2024` 说明每跑有两千多次「Free 且袋空」，
+而 `reapNeverRan = 0` 说明其中没有一次是「没跑过」的 —— 那等于说这两千多个空槽**全都跑过**，
+可整个套件根本没有两千次用户任务。**这个矛盾当时没被我抓住。**
+
+### 修正后（计数器挪到 `!has_bag` **之前**）
+
+```
+[fatal] mlprobe: A 槽读不到 … state_a=Free runs_a=0 mapped_a=false state_b=Free reapNeverRan=1982 reapNoBag=2024
+[info] heapprobe: 内核侧 … state=Free runs=0 timer=true reapNeverRan=2478 reapNoBag=2530
+```
+
+**`reapNeverRan` 不是 0，而是 1982 / 2478** —— 与 `reapNoBag` 同量级。
+⇒ **`reap` 确实在收「一次都没被调度过」的槽**，而且量大。
+
+### 这推翻了什么、确立了什么
+
+| 上一批的结论 | 现在 |
+|---|---|
+| 「`reap` 不是撤页的那一方」 | **错**。`reap` 收的里面就有大量 `runs==0` 的槽 |
+| 「页在 `reap` 之前就被别人撤了」 | **不成立**（至少不是全部） |
+
+**确立的**：`reap` 是「`runs==0` 的槽被回收」的**主要路径之一**。所以问题回到「**谁先把它标成 Free/Done**」——
+`reap` 只是第二半，它照章办事。
+
+### 为什么这一条值得单独记
+
+这是本会话里**第一次**由我自己的量具错导致一个结论被推翻（前几次都是别人/旧文档错）。
+它同时验证了本仓库那条纪律的必要性：**「量具自己也会错，而且错了看起来像被测物坏了」**。
+上一批如果直接去改 `lazy_release_task`/`aspace_destroy`，就是**照着一个假读数改代码**。
+
+**教训（可机器查的那一条）**：计数器/探针的**位置**决定它的**含义**。
+把它放在一个 `continue` 之后，等于把一类样本从统计里删掉，而读数看上去只是「这一类没有」。

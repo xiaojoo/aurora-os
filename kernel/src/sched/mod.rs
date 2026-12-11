@@ -829,6 +829,15 @@ pub fn reap(cpu: usize) -> usize {
                 REAP_SIGNAL[cpu].mark();
                 continue;
             }
+            // **2026-12-12（修正一次自己的量具错）**：这一格必须在 `!has_bag` 之**前**。
+            //
+            // 第一版把它放在了 `!has_bag { continue }` **之后** ⇒ 「没跑过**且**袋空」的槽只进 `reapNoBag`，
+            // 永远到不了这一格 ⇒ 读数恒为 0，而那个 0 被读成「`reap` 没收过没跑过的槽」。
+            // 实测：`reapNoBag ≈ 2024`、`reapNeverRan = 0` —— 两个数同时成立，本身就是矛盾。
+            // 这是本仓库那条「量具自己也会错」的又一次：计数器的**位置**改变了它的含义。
+            if runs_of(gi) == 0 {
+                REAP_RETIRED_NEVER_RAN.fetch_add(1, Ordering::Relaxed);
+            }
             if !has_bag {
                 REAP_SKIPPED_NO_BAG.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -843,14 +852,6 @@ pub fn reap(cpu: usize) -> usize {
             REAP_RETIRED.fetch_add(1, Ordering::Relaxed);
             if st == TaskState::Done {
                 REAP_RETIRED_DONE.fetch_add(1, Ordering::Relaxed);
-            }
-            // **2026-12-12**：再分一格 —— 收的是**一次都没被调度过**的吗（`runs == 0`）。
-            //
-            // `mlprobe` / `heapprobe` 两族的失败读数都是「spawn 了、`runs=0`、槽已 Free」，
-            // 而这条路径正是「先被标 Free/Done ⇒ `reap` 撤页」的第二半。
-            // 只有计数、不打日志：热路径加串口会把时序改掉（ADR-749 的教训）。
-            if runs_of(gi) == 0 {
-                REAP_RETIRED_NEVER_RAN.fetch_add(1, Ordering::Relaxed);
             }
             // **ADR-234 观测**：只 store，不再取锁。
             REAP_LAST_GI.store(gi as u32, Ordering::Relaxed);
