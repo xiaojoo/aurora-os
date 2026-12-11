@@ -1862,10 +1862,13 @@ pub fn shootdown_stats() -> ShootdownStats {
 
 /// 单核 TLB 失效。多核时这条只清本 CPU，别的 CPU 由 `shootdown_others` 通知（§6.6）。
 fn tlb_invalidate(va: u64) {
+    crate::log_info!("tlb: 进 {:#x}", va);
+
     // SAFETY: invlpg 只作用于本 CPU 的 TLB，不访存
     unsafe { core::arch::asm!("invlpg [{}]", in(reg) va, options(nomem)) };
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
-}
+
+    crate::log_info!("tlb: 出 {:#x}", va);}
 
 fn clear_leaf(va: VirtAddr) {
     // SAFETY: 只走已存在的表

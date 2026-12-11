@@ -39682,3 +39682,17 @@ map: user 链校验前 / user set_leaf 前 0x100103000 / user tlb 前 0x10010300
 ⇒ 卡在 `tlb_invalidate` 用户分支（若它含 shootdown 等回执）或紧随的 `effective_flags` 链校验。
 **下一轮**：在 `tlb_invalidate` 内前后各一行（尤其它的 shootdown 调用点），以及链校验循环体内一行。
 若 shootdown 在等某颗 CPU 回执 ⇒ 查那颗 CPU 的 IF/临界区（这会是六个假设之后第七个、也是最深的一个）。
+
+**ADR-744：tlb_invalidate 只是一条 invlpg，完整返回；挂点在之后的沉默区**
+
+函数体原文就只有：
+```rust
+unsafe { asm!("invlpg [{}]", in(reg) va) };
+compiler_fence(SeqCst);
+```
+实跑：`user tlb 前 0x100103000 → tlb: 进 → tlb: 出` ⇒ **tlb 无 shootdown、无等待、完整返回**。
+⇒ 挂点在之后的**未插桩沉默区**：user 链校验 → `owned.push` → `load` 返回 →
+`t_user_sse` 的 `spawn B` → 等待段。
+**下一轮两个标记**：① `load` 返回前（`Ok(Loaded` 处）一行；② `spawn_user(lb…)` 之后一行。
+打出①未打出② ⇒ 卡在 spawn B；打出② ⇒ 卡在等待段（那一段按 TSC 有界——
+若卡，第七假设"TSC 不前进"重新上桌，与最早 `tick 166→166` 的观察遥相呼应）。
