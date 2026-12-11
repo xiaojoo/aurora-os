@@ -30,6 +30,7 @@ import re
 import socket
 import struct
 import hashlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11253,14 +11254,47 @@ def check_baseline_packages() -> list[str]:
 
 
 def check_doc_numbers() -> list[str]:
+    """ADR-694 / ADR-719：docs/BASELINE.md 的数字必须与机器源一致。
+
+    ## 为什么这里要区分"环境缺失"与"数字漂移"（2026-12-12）
+
+    这个门禁原来是 subprocess.run([sys.executable, script, "--check"]) —— **继承当前环境**。
+    而 gen_baseline_snapshot.py 要找 cargo（--check 会列 21 包的全部测试名）：
+    裸 shell 里没有 RUSTUP_HOME / CARGO_HOME 时，它抛的是
+
+        Error { kind: Io(Error { kind: NotFound, message: "program not found" }) }
+
+    也就是说：**环境没配好，门禁报出来的形状是「基线数字不一致」**。
+    本机实测撞过一次（跑 check 时红的是 check-doc-numbers，真相是 cargo shim 找不到 rustup）。
+
+    修法两条：
+
+    1. **给子进程补 env()**（与 sh() 同一条纪律）：本仓库自带工具链，位置是已知的，
+       不该要求调用者先 source .tools/env.sh 才能跑门禁；
+    2. **区分两种失败**：跑不起来（找不到 cargo）⇒ 报 ENV-MISSING，明说"这不是基线漂移"；
+       跑起来但数字不符 ⇒ 才报漂移。混在一起会让人去改文档数字，而真相是环境。
+    """
     script = ROOT / "tools" / "gen_baseline_snapshot.py"
     if not script.is_file():
         return ["缺 tools/gen_baseline_snapshot.py（工程化数字基线生成器）"]
+    cargo = CARGO
+    if not cargo.is_file():
+        found = shutil.which("cargo")
+        if not found:
+            return [f"ENV-MISSING：找不到 cargo（{cargo} 不存在，PATH 里也没有）。"
+                    "这道门禁要靠它列 21 包的测试名 ⇒ **这不是基线漂移**；"
+                    "先 source .tools/env.sh 或设 AURORA_CARGO"]
+        cargo = Path(found)
     proc = subprocess.run([sys.executable, str(script), "--check"], cwd=str(ROOT),
-                          text=True, encoding="utf-8", errors="replace",
+                          text=True, encoding="utf-8", errors="replace", env=env(),
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if proc.returncode != 0:
-        return [(proc.stdout + proc.stderr).strip() or "baseline 门禁非零退出"]
+        blob = (proc.stdout + proc.stderr).strip()
+        if "找不到 cargo" in blob or "program not found" in blob:
+            return ["ENV-MISSING：基线生成器跑不起来（"
+                    + (blob.splitlines()[-1][:160] if blob else "无输出")
+                    + "） ⇒ **这不是基线漂移**；先 source .tools/env.sh 或设 AURORA_CARGO"]
+        return [blob or "baseline 门禁非零退出"]
     return []
 
 def check_host_ui_inventory() -> list[str]:
