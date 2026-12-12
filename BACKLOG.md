@@ -41037,3 +41037,18 @@ ADR-753 未决里已写清：packetdrill 仍是证据 blocker，队列落地 ≠
 负样本已回退为正确代码；同 ELF `8cf788f2d33e` 再跑 4 次全 PASS；`check` 56/56。
 
 边界：这只覆盖 heapprobe 子族；mlprobe 子族的负样本仍未成立（前几次尝试均未能精确证红），P0-4 整体仍保持 open，直到两族都有负样本。
+
+
+**12-12：mlprobe 握手负样本证红（3/3 FAIL，精确复现 `state=Free runs=0 mapped=false`）——P0-4 两族正负证据齐，可关**
+
+按 ADR-751 §5 把放行挪到读槽之前（write_at(done,2) + 两次 yield 后再 rd）：同 ELF `636b8efc5dbc` **3/3 FAIL**，
+失败现场 `读槽前 A state=Runnable runs=404 mapped=true` → `A 槽读不到 state_a=Free runs_a=0 mapped_a=false`，
+逐字复现原始竞态签名。与 heapprobe 的负样本（8572695）同形。
+
+负样本已回退；恢复过程中曾误删 `slot` 闭包导致 NO-BUILD，已补回。正确代码同 ELF `8cf788f2d33e` **4/4 PASS**；`check` 56/56。
+
+**P0-4 结论**：两族（mlprobe / heapprobe）现在都有
+①正向强证据（mlprobe 15/15 + 本轮 4/4；heapprobe 8/8 + 4/4）与
+②精确负样本（各 3/3 FAIL，签名逐字复现原始缺陷）。
+按 AGENTS「每条新规则配能变红的负样本」，P0-4 的验收条件满足，**可从待办中关闭**。
+报告附录 D 与排期表需同步更新。
