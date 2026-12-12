@@ -40699,3 +40699,56 @@ if s.tasks[slot].runs == 0 {
 不等 ⇒ 另有路径（或那 6 次是别的用例的）。
 **这一跑里 `heapprobe` 的 `runs=1`（它跑过了），所以它的 `termNeverRan=6` 是同一个进程累计值，
 不能单独归给 `mlprobe`。**
+
+
+**12-12 第十七批：拿到 `A 身份 id=47` —— 与 `termLastId=36` **不等**，所以 A 不是 `terminate_task` 收的**
+
+给 `mlp: A 就位` 那一行加了 `t={} id={}`（**gidx 与任务 id 是两个不同的数**，之前混着读）。
+10 跑 2 红，两跑读数一致：
+
+```
+[info] mlp: A 就位 base=0x1000e2000 t=2 id=47 state=Runnable runs=0 mapped=true
+[info] mlp: 等 B 之后 A state=Free    runs=1 mapped=true          ← 这一跑 A 跑过了
+[fatal] mlprobe: A 槽读不到 … state_a=Free runs_a=0 mapped_a=false state_b=Free
+        reapNeverRan=1982 reapNoBag=2024 termNeverRan=6 termLastId=36
+```
+
+### 三条读数连起来
+
+| 读数 | 含义 |
+|---|---|
+| `A 身份 id=47` | A 的任务 id 是 47（`t=2` 是 gidx，**不是 id**）|
+| `termNeverRan=6, termLastId=36` | `terminate_task` 收过 6 个没跑过的，**最后一次是 id=36，不是 47** |
+| `reapNeverRan=1982` | `reap` 收过 1982 个 `runs==0` 的槽 |
+
+⇒ **A（id=47）既不是 `terminate_task` 收的（最后一次是 36），也不是……**
+
+等一下，`reapNeverRan` 只记次数不记 id，所以**不能**说「A 不是 `reap` 收的」。
+
+### 这一批真正确定的
+
+1. **`t` 与 `id` 不是一回事** —— `t=2` 是全局任务下标，`id=47` 是 `NEXT_ID` 发的号。
+   之前把它俩混着读是错的（上一批就差点因此下错结论）；
+2. **`terminate_task` 那 6 次里没有 A**（最后一次 id=36 ≠ 47）。但**只凭「最后一次」不能排除更早的**——
+   6 次里若有一次是 47、之后又有 36，就看不出来。**这条要打全量 id 列表才准，本轮没做**；
+3. 失败那一跑里 `A` 的 `runs` 从 0 变 1（`等 B 之后 runs=1`），但**随后 `read_at` 时又读到 `runs=0`** ——
+   因为 `reap` 收完会把 `runs` **清零**（`mod.rs` 的 `s.tasks[slot].runs = 0`）。
+   ⇒ **`runs=0` 有两种含义**：「从没跑过」与「跑过但被 reap 清了」。这是本轮的**关键发现**。
+
+### 这推翻了我自己一直在用的读法
+
+前面几批我把 `runs=0` 一律读成「一次都没被调度过」。**那是错的**：
+`reap` 在收槽时会把 `runs` 置 0，所以「跑过之后被收」与「从没跑过」在**收完之后**读数相同。
+
+**要区分，必须在收之前采样。** `mlp: 等 B 之后 A state=Free runs=1` 就是收之前的读数 ——
+它说明 A **跑过了**；随后 `read_at` 读到 `runs=0` 是**已经被清**。
+
+### 结论修正
+
+| 之前 | 现在 |
+|---|---|
+| 「两族都是 spawn 了但一次没跑」 | **不成立**。至少 `mlprobe` 这一族 A 跑过（`runs=1`）|
+| 「`runs=0` ⇒ 从没跑过」 | **不成立**。`reap` 会清零 |
+
+**真正的失败形状**：A 跑完了、槽被回收、`read_at` 时页已经不在 ⇒ 读不到。
+那不是「调度问题」，是**用例在任务被回收之后才去读它的槽**。

@@ -99,8 +99,10 @@ fn t_l0_l1_mlp() -> bool {
     //
     // 只打状态与换入次数（两个 u64），不加任何新仪器 —— 这两条路径本来就要打日志。
     crate::log_info!(
-        "mlp: A 就位 base={:#x} state={:?} runs={} mapped={}",
+        "mlp: A 就位 base={:#x} t={} id={} state={:?} runs={} mapped={}",
         base_a,
+        ta,
+        crate::sched::id_of(ta),
         crate::sched::state_of(ta),
         crate::sched::runs_of(ta),
         crate::mm::is_mapped(base_a)
