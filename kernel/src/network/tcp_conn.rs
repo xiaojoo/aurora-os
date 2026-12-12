@@ -78,28 +78,12 @@ impl State {
 /// 未确认段的记录（ADR-203）。
 ///
 /// `armed = false` 表示「没有待重传的段」。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RetxState {
-    /// 这一段起始序号。
-    pub seq: u32,
-    /// 这一段载荷长度（重传时原样再发）。
-    pub len: u16,
-    /// 标志位（重传时原样带）。
-    pub flags: u8,
-    /// 已经重传了几次（第一次发送时是 0）。
-    pub tries: u8,
-    /// 当前退避间隔（µs）。每次重传翻倍，上限 `RETX_MAX_BACKOFF_US`。
-    pub backoff_us: u32,
-    /// 有没有待重传的段。
-    pub armed: bool,
-}
+/// 未确认段队列（ADR-753）。N=12 段/连接 ≈ Linux tcp_wmem 默认 16 KiB / MSS。
+/// 每段带 pid（载荷池槽位）；载荷本体在 socket.rs 共享池，不进 ConnState
+/// （ConnState 是 Copy 且 ×256 socket，塞 17 KiB 会变成 4 MiB）。
+pub const RETX_QUEUE_DEPTH: usize = 12;
+pub type RetxQ = host_tcp::retx::RetxQueue<RETX_QUEUE_DEPTH>;
 
-impl RetxState {
-    /// 空的（没有待重传）。
-    pub const EMPTY: Self = Self {
-        seq: 0, len: 0, flags: 0, tries: 0, backoff_us: 0, armed: false,
-    };
-}
 
 /// 首次重传间隔（ADR-203 补记）：**1 s**（RFC 6298 §2.1 初值与 (2.4) 下限）。
 ///
@@ -150,7 +134,9 @@ pub struct ConnState {
     ///
     /// 今天只有一条：记「最近发出、尚未被确认的那一段」。真实 TCP 有队列，
     /// 连续发两段时第一段的记录会被第二段覆盖 —— **这是真实的能力缺失**，已记进未决 1。
-    pub retx: RetxState,
+    pub retx: RetxQ,
+    pub retx_pid: u16,
+    pub backoff_us: u32,
     /// **ADR-376**：拥塞控制（NewReno，RFC 5681 + RFC 6582）。
     ///
     /// 它决定「还能发多少」：`flight < cwnd()` 才允许再发。今天没有这道闸 ——
@@ -324,7 +310,9 @@ impl ConnState {
             rcv_nxt: 0,
             iss,
             rcv_wnd: 8192,
-            retx: RetxState::EMPTY,
+            retx: RetxQ::new(),
+            retx_pid: 0,
+            backoff_us: RETX_BASE_US,
             // SYN 会占一个序号，所以握手完成后的 snd_una 是 iss+1。
             cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
             sack: host_tcp::sack::SackRx::new(0),
@@ -348,7 +336,9 @@ impl ConnState {
             rcv_nxt: 0,
             iss,
             rcv_wnd: 8192,
-            retx: RetxState::EMPTY,
+            retx: RetxQ::new(),
+            retx_pid: 0,
+            backoff_us: RETX_BASE_US,
             cc: host_tcp::cc::NewReno::new(TCP_MSS, iss.wrapping_add(1)),
             sack: host_tcp::sack::SackRx::new(0),
             scoreboard: host_tcp::sack::Scoreboard::new(iss.wrapping_add(1)),
@@ -751,68 +741,38 @@ impl ConnState {
     ///
     /// 重传要**原样再发一次**（同样的 seq、同样的载荷、同样的标志）。
     /// 所以必须记住长度与标志 —— 只记序号不够，因为重发时不知道该发多少字节。
-    pub fn arm_retx(&mut self, seq: u32, len: u16, flags: u8) {
-        self.retx = RetxState {
-            seq,
-            len,
-            flags,
-            tries: 0,
-            backoff_us: RETX_BASE_US,
-            armed: true,
-        };
+    /// 发出数据段后登记重传（ADR-203 / ADR-753）：每连接队列，满则拒。
+    pub fn arm_retx(&mut self, seq: u32, len: u16, flags: u8) -> bool {
+        let now = crate::network::isn_source::now_us().unwrap_or(0);
+        let pid = self.retx_pid;
+        let ok = self.retx.push(seq, len as u32, flags, now, pid).is_ok();
+        if ok { self.retx_pid = self.retx_pid.wrapping_add(1) % RETX_QUEUE_DEPTH as u16; }
+        ok
     }
 
-    /// **收到对该段的确认 ⇒ 取消重传**（ADR-203）。
-    ///
-    /// 判据：`ack >= seq + len`（对端确认了这一段的所有字节）。
-    /// 返回**是否真的取消了一条**（`false` = 本来就没有 / ack 还不够）。
-    ///
-    /// ## 为什么用 `>=` 而不是 `==`
-    ///
-    /// 真实 TCP 的 ACK 可以累积确认（一个 ACK 确认多个段）。今天只发一段，
-    /// 所以 `==` 也对；但用 `>=` 是**更安全的写法** —— 它不会因为对端回了个
-    /// 更大的 ack（比如重复确认）而漏掉取消。
+    /// 收到 ACK：队列的累积/部分确认（ADR-753）。
     pub fn ack_retx(&mut self, ack: u32) -> bool {
-        if !self.retx.armed {
-            return false;
-        }
-        let end = self.retx.seq.wrapping_add(self.retx.len as u32);
-        // 序号回绕安全的「ack >= end」判断
-        if ack.wrapping_sub(end) < 0x8000_0000 {
-            self.retx = RetxState::EMPTY;
-            true
-        } else {
-            false
+        let now = crate::network::isn_source::now_us().unwrap_or(0);
+        self.retx.on_ack(ack, self.snd_nxt, now).advanced
+    }
+
+    /// 超时：只重传最老段；RTO 退避由 Rto 唯一真源。
+    pub fn on_retx_timeout(&mut self) -> Option<Reply> {
+        match self.retx.on_timeout() {
+            host_tcp::retx::Timeout::Resend(s) => {
+                self.rto.on_timeout();
+                self.backoff_us = self.rto.rto_us();
+                Some(Reply::plain(s.seq, self.rcv_nxt, s.flags, self.rcv_wnd, s.len as u16))
+            }
+            _ => None,
         }
     }
 
-    /// **该重传了**：检查次数上限，翻倍退避，返回要重发的段（ADR-203）。
-    ///
-    /// 返回 `None` = **放弃**（超过 `RETX_MAX_TRIES`），调用方应当判连接死亡。
-    ///
-    /// ## 这里不动 `snd_nxt`
-    ///
-    /// 重传**不推进**序号 —— 发的是同一段数据。
-    /// 这是重传与正常发送最关键的差别，也是最容易写错的地方。
-    pub fn on_retx_timeout(&mut self) -> Option<Reply> {
-        if !self.retx.armed {
-            return None;
-        }
-        if self.retx.tries >= RETX_MAX_TRIES {
-            // 放弃：连接判死
-            self.retx = RetxState::EMPTY;
-            return None;
-        }
-        self.retx.tries += 1;
-        // **ADR-410**：退避走 `Rto::on_timeout`（RFC 6298 §5.5），不再手写翻倍。
-        //
-        // 第一版是 `backoff_us.saturating_mul(2).min(RETX_MAX_BACKOFF_US)`：
-        // 数值与 `Rto::adr203()` 当前一致，但那是**两份实现恰好相等**。
-        // 现在 `Rto` 是唯一真源，`backoff_us` 从它镜像。
-        self.rto.on_timeout();
-        self.retx.backoff_us = self.rto.rto_us();
-        Some(Reply::plain(self.retx.seq, self.rcv_nxt, self.retx.flags, self.rcv_wnd, self.retx.len))
-    }
+    /// 判据用访问器（兼容旧 retx.armed/seq/tries/backoff_us 字段）。
+    pub fn retx_armed(&self) -> bool { !self.retx.is_empty() }
+    pub fn retx_seq(&self) -> u32 { self.retx.oldest().map(|s| s.seq).unwrap_or(0) }
+    pub fn retx_tries(&self) -> u8 { self.retx.oldest().map(|s| s.tries).unwrap_or(0) }
+    pub fn retx_backoff_us(&self) -> u32 { self.backoff_us }
 
     /// **ADR-414**：现在最多能发多少字节。
     ///
@@ -872,12 +832,4 @@ impl ConnState {
         lim.saturating_sub(self.in_flight())
     }
 
-    /// 当前应当等多长时间（µs）再重传。`0` = 没有待重传。
-    pub fn retx_backoff_us(&self) -> u32 {
-        if self.retx.armed {
-            self.retx.backoff_us
-        } else {
-            0
-        }
-    }
 }

@@ -40971,3 +40971,25 @@ W8–W14 七格逐格 期望=实际、`[fatal]` 0 条。状态仍是 ⚠ 是因�
 **为什么停在这里**：内核接线要同时改 ConnState（Copy ×256）、6 处 ktest、RTO 样本、载荷池与容量登记，任一步单独提交都会让树不编译；按 AGENTS「每一步都能独立通过门禁」，先提交可独立通过的纯函数层，产品接线另开一片并整批验证。
 
 ADR-753 未决里已写清：packetdrill 仍是证据 blocker，队列落地 ≠ REQ-501 达成。
+
+
+**12-12：按裁决完成 P1-4 内核产品接线（N=12 + 主流配额形态载荷池），check 56/56 + 新判据全绿**
+
+承接裁决 N=12 / 载荷按主流，ADR-753 落地（此前纯函数层已提交 7ed60f1）：
+
+- `kernel/src/network/tcp_conn.rs`：`RetxState`（单段）→ `RetxQueue<12>`（host-tcp 现成算法）；
+  `arm_retx` 入队并分配 pid、`ack_retx` 走累积/部分确认裁剪、`on_retx_timeout` 只重传最老段；
+  `Rto` 仍是退避唯一真源，`backoff_us` 只作镜像；新增 `retx_armed/seq/tries/backoff_us` 访问器；
+- `kernel/src/network/socket.rs`：全局 1460 B `RETX_BUF` → 192 槽静态载荷池（16 活跃连接 × 12 段 × 1460 ≈ 274 KiB），
+  每段按 pid 索引，`retx_buf_store_at` / `tcp_last_retx_pid` 新接口；重传按段 pid 取回载荷（不再互相覆盖）；
+- `kernel/src/sched/user.rs`：send 成功后按连接当前 pid 存载荷；
+- `kernel/src/ktests/syscall/user.rs`：旧 6 格判据改用访问器 + 部分 ACK/放弃语义按新队列修正；
+  新增 `t_tcp_retx_queue`：两段同时在途、只重传最老段、部分 ACK 裁剪三段判据；
+- `docs/architecture/module-interfaces.toml`：登记两个新接口、环内边 network->sync 6→5（合并锁）；
+  `network->time` 不新增（经既有 `isn_source::now_us`）；ADR-753 §6 记录该接口变更。
+
+**读数**：check **56/56**；host-tcp **133/133**；`handles` 档 run-24820 **PASS(33)**，
+  `t_tcp_retx -> ok`、`t_retx_payload -> ok`、`t_tcp_retx_queue -> ok`；内核 cargo build 通过。
+  之前 4 跑批里唯一一次 FAIL 是 `t_heapprobe_heap`（P0-4 已知未修，与本片无关），TCP 三判据 4/4 跑全绿。
+
+**未决**：packetdrill 仍 blocked-external（REQ-501 未勾）；队列落地 ≠ REQ-501 达成；真机 0/51。

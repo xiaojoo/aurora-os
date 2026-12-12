@@ -1222,65 +1222,51 @@ static RETX_FAILED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 ///
 /// **两条连接同时有待重传的段时，后发的会覆盖先发的。**
 /// 这与 `RetxState` 只记一段是**同一个限制**，不是新引入的 —— 见 ADR-205 未决 1。
-struct RetxBuf(core::cell::UnsafeCell<[u8; crate::network::tcp::TCP_PAYLOAD_MAX]>);
-// SAFETY: 读写全在 `RETX_BUF_LOCK` 内；缓冲是纯字节，无别名逃逸。
-unsafe impl Sync for RetxBuf {}
+// ADR-753: 载荷池按段描述符的 pid 索引：每段一份 1460 B，
+// 池容量 = 16 个活跃连接 × 12 段 = 192 槽 ≈ 274 KiB，静态 UnsafeCell，
+// 与 capture/update-gate 的大缓冲同形（不进内核堆、不动 LARGE_MAX）。
+pub const RETX_POOL_CONNS: usize = 16;
+pub const RETX_POOL_SLOTS: usize = RETX_POOL_CONNS * crate::network::tcp_conn::RETX_QUEUE_DEPTH;
+struct RetxPool(core::cell::UnsafeCell<[[u8; crate::network::tcp::TCP_PAYLOAD_MAX]; RETX_POOL_SLOTS]>);
+unsafe impl Sync for RetxPool {}
+static RETX_POOL: RetxPool = RetxPool(core::cell::UnsafeCell::new([[0u8; crate::network::tcp::TCP_PAYLOAD_MAX]; RETX_POOL_SLOTS]));
+static RETX_POOL_LEN: [core::sync::atomic::AtomicU32; RETX_POOL_SLOTS] = [const { core::sync::atomic::AtomicU32::new(0) }; RETX_POOL_SLOTS];
+static RETX_BUF_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(crate::sync::RANK_NET, ());
 
-static RETX_BUF: RetxBuf = RetxBuf(core::cell::UnsafeCell::new([0u8; crate::network::tcp::TCP_PAYLOAD_MAX]));
-static RETX_BUF_LEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static RETX_BUF_LOCK: crate::sync::IrqSpinLock<()> =
-    // **用 `new` 而不是 `new_isr_taken`**：`RANK_NET` 按 lock-order 表不在中断里取。
-    // 这条也是 `check-fat32-ports` 抓出来的（ADR-081 决策 2 的**反方向**）。
-    crate::sync::IrqSpinLock::new(crate::sync::RANK_NET, ());
-
-/// **保存一段载荷以便重传**（ADR-205）。
-///
-/// 由 `tcp_send` 在**发出成功后**调（发之前保存会让「发送失败」也留下一个假的待重传）。
-pub fn retx_buf_store(payload: &[u8]) {
+/// 存一段载荷到 pid 指定的池槽；由 send 在发出成功后调。
+pub fn retx_buf_store_at(pid: u16, payload: &[u8]) {
     let n = payload.len().min(crate::network::tcp::TCP_PAYLOAD_MAX);
+    let k = (pid as usize) % RETX_POOL_SLOTS;
     let _g = RETX_BUF_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let b = unsafe { &mut *RETX_BUF.0.get() };
-    b[..n].copy_from_slice(&payload[..n]);
-    RETX_BUF_LEN.store(n as u32, Ordering::Release);
+    unsafe { (&mut (*RETX_POOL.0.get())[k])[..n].copy_from_slice(&payload[..n]); }
+    RETX_POOL_LEN[k].store(n as u32, Ordering::Release);
 }
-
-
-/// **取回待重传的载荷**（ADR-205）：拷进 `out`，返回长度（`0` = 没有）。
-///
-/// ## 为什么先比长度
-///
-/// 缓冲里存的是「**最后一次发出的段**」。而要求重传的那一段可能是更早的
-/// （如果中间又发了别段）。长度不符 ⇒ **不能拿这份数据**，回 0 让调用方知道。
-///
-/// **返回 0 比返回错数据好得多**：错数据是静默损坏，0 是可见的失败。
-fn retx_buf_load(want_len: u16, out: &mut [u8]) -> usize {
-    let stored = RETX_BUF_LEN.load(Ordering::Acquire) as usize;
-    if stored == 0 || stored != want_len as usize || out.len() < stored {
-        return 0;
-    }
+/// 兼容旧判据的 store（pid=0）。
+pub fn retx_buf_store(payload: &[u8]) { retx_buf_store_at(0, payload); }
+/// 取某连接最近一次 arm 用的 pid（供 send 路径存载荷时对齐）。
+pub fn tcp_last_retx_pid(slot: u16) -> u16 {
+    let mut g = TABLE.lock();
+    let t = g.get();
+    t.slots.get(slot as usize)
+        .and_then(|s| s.tcp.get().map(|st| st.retx_pid.wrapping_sub(1) & (crate::network::tcp_conn::RETX_QUEUE_DEPTH as u16 - 1)))
+        .unwrap_or(0)
+}
+fn retx_buf_load_at(pid: u16, want_len: u16, out: &mut [u8]) -> usize {
+    let k = (pid as usize) % RETX_POOL_SLOTS;
+    let stored = RETX_POOL_LEN[k].load(Ordering::Acquire) as usize;
+    if stored == 0 || stored != want_len as usize || out.len() < stored { return 0; }
     let _g = RETX_BUF_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let b = unsafe { &*RETX_BUF.0.get() };
-    out[..stored].copy_from_slice(&b[..stored]);
+    unsafe { out[..stored].copy_from_slice(&(&(*RETX_POOL.0.get())[k])[..stored]); }
     stored
 }
-
-/// 判据用：从缓冲取回载荷（`retx_buf_load` 的 `pub` 包装）。
-pub fn retx_buf_load_pub(want_len: u16, out: &mut [u8]) -> usize {
-    retx_buf_load(want_len, out)
-}
-
-/// 判据用：清掉缓冲。
-#[cfg(feature = "handles")]
-pub fn retx_buf_clear() {
-    RETX_BUF_LEN.store(0, Ordering::Release);
-}
-
-/// 判据用：缓冲里存了几字节。
+fn retx_buf_load(want_len: u16, out: &mut [u8]) -> usize { retx_buf_load_at(0, want_len, out) }
+pub fn retx_buf_load_pub(want_len: u16, out: &mut [u8]) -> usize { retx_buf_load(want_len, out) }
+/// 判据用：池槽 0 存了几字节（兼容旧判据）。
 pub fn retx_buf_len() -> u16 {
-    RETX_BUF_LEN.load(Ordering::Acquire) as u16
+    RETX_POOL_LEN[0].load(Ordering::Acquire) as u16
 }
+/// 判据用：清掉整个池。
+pub fn retx_buf_clear() { for s in RETX_POOL_LEN.iter() { s.store(0, Ordering::Release); } }
 
 
 /// **MAC 解析的注入点**（ADR-204）。
@@ -1358,7 +1344,7 @@ fn tcp_retransmit_send(slot: u16, gen: u32, reply: &crate::network::tcp_conn::Re
     // 取不到（长度不符 / 缓冲空）就**不发** —— 发一个空载荷段是对端眼里
     // 「序号对了但数据没了」，那是最坏的一种故障。
     let mut payload = [0u8; tcp::TCP_PAYLOAD_MAX];
-    let got = retx_buf_load(reply.payload_len, &mut payload);
+    let got = retx_buf_load_at(tcp_last_retx_pid(slot), reply.payload_len, &mut payload);
     if got == 0 && reply.payload_len != 0 {
         // 有长度但取不到数据 ⇒ 明确失败，不静默发空
         return false;

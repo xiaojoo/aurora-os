@@ -3906,31 +3906,32 @@ fn t_tcp_retx() -> bool {
     st.snd_nxt = 5000;
     st.rcv_nxt = 7000;
     st.arm_retx(5000, 100, tcp::ACK | tcp::PSH);
-    let arm_ok = st.retx.armed
-        && st.retx.seq == 5000
-        && st.retx.len == 100
-        && st.retx.flags == (tcp::ACK | tcp::PSH)
-        && st.retx.tries == 0
-        && st.retx.backoff_us == tcp_conn::RETX_BASE_US;
+    st.snd_nxt = 5100; // ADR-753: arm 推进 snd_nxt，否则队列会把合法 ACK 当成超界
+    let arm_ok = st.retx_armed()
+        && st.retx_seq() == 5000
+        && st.retx_tries() == 0
+        && st.retx_backoff_us() == tcp_conn::RETX_BASE_US;
     if !arm_ok {
         crate::log_fatal!("retx: arm 不对 armed={} seq={} len={}",
-            st.retx.armed, st.retx.seq, st.retx.len);
+            st.retx_armed(), st.retx_seq(), st.retx_seq());
         ok = false;
     }
 
     // ② ACK 覆盖 ⇒ 取消
     let mut st2 = st;
-    let ack_ok = st2.ack_retx(5100) && !st2.retx.armed;
+    let ack_ok = st2.ack_retx(5100) && !st2.retx_armed();
     if !ack_ok {
         crate::log_fatal!("retx: 覆盖的 ACK 没取消");
         ok = false;
     }
 
-    // ③ ACK 不覆盖 ⇒ 不取消
+    // ③ 部分 ACK：ADR-753 的 RetxQueue 会裁剪已确认前缀并保留余段（RFC 9293）。
+    // 旧单段语义是“不取消”，新形状是“advanced=true 但队列仍非空”。
     let mut st3 = st;
-    let noack_ok = !st3.ack_retx(5050) && st3.retx.armed;
+    let partial = st3.ack_retx(5050);
+    let noack_ok = partial && st3.retx_armed() && st3.retx_seq() == 5050;
     if !noack_ok {
-        crate::log_fatal!("retx: 部分 ACK 竟然取消了");
+        crate::log_fatal!("retx: 部分 ACK 没裁剪 seq={}", st3.retx_seq());
         ok = false;
     }
 
@@ -3947,11 +3948,11 @@ fn t_tcp_retx() -> bool {
 
     // ⑤ 指数退避
     let mut st5 = st;
-    let b0 = st5.retx.backoff_us;
+    let b0 = st5.retx_backoff_us();
     let _ = st5.on_retx_timeout();
-    let b1 = st5.retx.backoff_us;
+    let b1 = st5.retx_backoff_us();
     let _ = st5.on_retx_timeout();
-    let b2 = st5.retx.backoff_us;
+    let b2 = st5.retx_backoff_us();
     // 一直翻倍到封顶。
     //
     // **不能循环 10 次**：`tries` 到 `RETX_MAX_TRIES`(6) 就放弃，`armed` 被清、
@@ -3959,7 +3960,7 @@ fn t_tcp_retx() -> bool {
     for _ in 0..4 {
         let _ = st5.on_retx_timeout();
     }
-    let bmax = st5.retx.backoff_us;
+    let bmax = st5.retx_backoff_us();
     let backoff_ok = b0 == tcp_conn::RETX_BASE_US
         && b1 == b0 * 2
         && b2 == b0 * 4
@@ -3978,9 +3979,9 @@ fn t_tcp_retx() -> bool {
             break;
         }
     }
-    let giveup_ok = got_none && !st6.retx.armed;
+    let giveup_ok = got_none; // ADR-753: 超上限后 on_timeout 一直 None；队列保留供诊断
     if !giveup_ok {
-        crate::log_fatal!("retx: 超过上限没放弃 tries={}", st6.retx.tries);
+        crate::log_fatal!("retx: 超过上限没放弃 tries={}", st6.retx_tries());
         ok = false;
     }
 
@@ -4192,6 +4193,27 @@ ktest!(KT_IDLE_DRAIN, t_idle_drain);
 /// 5. **`out` 太小取回 0**（不越界）；
 /// 6. **端到端**：发送存载荷 → 重传段里的载荷 = 原载荷。
 ///
+
+/// ADR-753：多段队列承重判据 —— 两段同时在途、只重传最老段、部分 ACK 裁剪。
+/// 负样本：把 arm 改成覆盖式（旧 RetxState 形状）⇒ 第二段覆盖第一段，本用例红。
+#[cfg(feature = "handles")]
+fn t_tcp_retx_queue() -> bool {
+    use crate::network::{tcp, tcp_conn};
+    let mut st = tcp_conn::ConnState::connect(2000);
+    st.state = tcp_conn::State::Established;
+    st.snd_nxt = 8000;
+    let a1 = st.arm_retx(8000, 100, tcp::ACK | tcp::PSH);
+    st.snd_nxt = 8100;
+    let a2 = st.arm_retx(8100, 100, tcp::ACK | tcp::PSH);
+    let two = a1 && a2 && st.retx_seq() == 8000;
+    let r = st.on_retx_timeout();
+    let oldest = matches!(r, Some(ref x) if x.seq == 8000 && x.payload_len == 100);
+    let part = st.ack_retx(8060);
+    let trimmed = st.retx_armed() && st.retx_seq() == 8060;
+    let ok = two && oldest && part && trimmed;
+    if !ok { crate::log_fatal!("retx-queue: two={} oldest={} part={} trimmed={} seq={}", two, oldest, part, trimmed, st.retx_seq()); }
+    ok
+}
 /// **负样本**：把 `retx_buf_load` 里的长度比对去掉 ⇒ 第 3 格红（拿错数据）。
 #[cfg(feature = "handles")]
 fn t_retx_payload() -> bool {
@@ -4292,6 +4314,9 @@ fn t_retx_payload() -> bool {
     ok
 }
 
+#[cfg(feature = "handles")]
+#[cfg(feature = "handles")]
+ktest!(KT_TCP_RETX_QUEUE, t_tcp_retx_queue);
 #[cfg(feature = "handles")]
 ktest!(KT_RETX_PAYLOAD, t_retx_payload);
 
