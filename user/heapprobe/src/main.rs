@@ -153,6 +153,13 @@ pub extern "C" fn _start(_arg: u64) -> ! {
 
     // **④ 标完成并退。**
     SLOTS.done.store(1, Ordering::Relaxed);
+    // ADR-751/726: wait for the kernel test to release us after it has read the slots.
+    // Bounded spin (test absent => self-exit), no syscall while spinning.
+    let mut guard: u64 = 0;
+    while SLOTS.done.load(Ordering::Relaxed) == 1 && guard < 400_000_000 {
+        core::hint::spin_loop();
+        guard += 1;
+    }
     rt::exit(0);
 }
 

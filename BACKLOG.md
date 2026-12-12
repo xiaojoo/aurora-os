@@ -41008,3 +41008,19 @@ ADR-753 未决里已写清：packetdrill 仍是证据 blocker，队列落地 ≠
 该变体整档 FAIL 是 `t_q2_workload_slots`（已知另一族），与本片无关。
 
 **未决**：POSIX「write 返回即持久」仍不成立（设计如此，显式 fsync 供需要时提前提交）；真机 0/51。
+
+
+**12-12：按 ADR-751/726 给 heapprobe 加握手，handles 档 8/8 PASS；负样本未证红，按纪律保持 open**
+
+根因（本会话已多次确认）：探针 done=1 后自退变 Done，reaper 在 ktest 读 `.slots` 前 release_owned 撤页。失败签名 `state=Free runs=0 served 已增 magic=0x0`（served 增说明程序跑了，页被撤）。与 ADR-726 auicalc 同形。
+
+改动：
+- `user/heapprobe/src/main.rs`：`done.store(1)` 后有界自旋等 `done==2`（guard 400M，测试缺席超时自退，不打 syscall）；
+- `kernel/src/ktests/display/mod.rs`：六个槽读完之后、`terminate_task` 之前 `write_at(data_va + 3*8, 2)` 放行（slot 3 = OFF_DONE）；
+- 重建 `kernel/fixtures/heapprobe.elf`。
+
+读数：handles 档同 ELF `8cf788f2d33e` **8/8 PASS**，读槽前签名从 `state=Free runs=0` 变成 `state=Runnable runs=32`（任务自旋、页保持映射）；`check` 56/56。
+
+负样本：去掉放行写入后重建跑 3 次仍全 PASS（guard 400M 本身就覆盖读槽窗口），**没能精确证红**——与 mlprobe 那次的负样本困境同形。按 AGENTS「每条新规则配能变红的负样本」，这一点不满足，**P0-4 的 heapprobe 子族仍保持 open，不宣称已修**。
+
+要真正证红需要新注入手段（让 guard 恰好在读槽前到期 / 在 reap 与 read 之间插确定抢占点），另开切片。

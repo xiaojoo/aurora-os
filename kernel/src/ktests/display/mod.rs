@@ -1392,10 +1392,11 @@ fn t_heapprobe_heap() -> bool {
         let _ = crate::ktests::common::drain_reap();
         return false;
     }
-    // **ADR-689：收尾必须在读完所有槽之后。**
-    //
-    // 与 `t_sdkdemo` 同一条纪律（sdkdemo.rs:97 写明）：任务一被 reap，
-    // 它名下的页就还给分配器，后面那些 `rd()` 就全部 `NotMapped`。
+    // ADR-751/726: release the probe AFTER all six slots are read.
+    // The user program spins on done==1 until we write done==2 here;
+    // while it spins it stays Running so the reaper keeps its pages mapped.
+    crate::user::write_at(loaded.data_va + 3 * 8, 2); // slot 3 = OFF_DONE
+    // ADR-689: terminate/drain still happens after all reads.
     let _ = crate::sched::terminate_task(hp_task);
     crate::sched::yield_now();
     let _ = crate::ktests::common::drain_reap();
