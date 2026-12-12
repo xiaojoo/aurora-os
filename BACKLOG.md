@@ -40653,3 +40653,49 @@ if runs_of(gi) == 0 { REAP_RETIRED_NEVER_RAN.fetch_add(1); }  // ← 永远到�
 
 **教训（可机器查的那一条）**：计数器/探针的**位置**决定它的**含义**。
 把它放在一个 `continue` 之后，等于把一类样本从统计里删掉，而读数看上去只是「这一类没有」。
+
+
+**12-12 第十六批：`terminate_task` 把 `runs==0` 的任务标 Free **6 次**，最后一次 id=36 —— 而 A 的 id 不是 36**
+
+在 `terminate_task` 里加了两个观测（**不是热路径**：它只在收工/杀任务时调，不在 tick 上）：
+
+```rust
+if s.tasks[slot].runs == 0 {
+    TERM_NEVER_RAN.fetch_add(1, Relaxed);
+    TERM_NEVER_RAN_LAST_ID.store(s.tasks[slot].id, Relaxed);
+}
+```
+
+### 失败现场（`run-24774`）
+
+```
+[info] mlp: A 就位 base=0x1000e2000 state=Runnable runs=0 mapped=true
+[info] mlp: 等 B 之后 A state=Free    runs=0 mapped=false
+[fatal] mlprobe: … state_a=Free runs_a=0 mapped_a=false state_b=Free
+        reapNeverRan=1982 reapNoBag=2024 termNeverRan=6 termLastId=36
+```
+
+### 三个数连起来读
+
+| 读数 | 含义 |
+|---|---|
+| `termNeverRan = 6` | `terminate_task` 把 6 个「没跑过」的任务标成了 Free |
+| `termLastId = 36` | 其中最后一次的任务 id 是 36 |
+| **A 的 id** | `mlp: A spawned … t=2` ⇒ 那条日志里 **`t` 是全局下标不是 id**；要拿 id 得看 `mlp: A 身份` 那一行 |
+
+**这里我差点又读错**：`mlp: A spawned base=… t=2` 里的 `t` 是 **gidx（全局任务下标）**，
+而 `termLastId` 是 **`NEXT_ID` 发的任务 id**。两者不是一回事。
+本轮加的 `mlp: A 身份 t=… id=…` 那一行就是为了分开它们 —— **下一跑要拿它来对账**。
+
+### 现在能确定与不能确定的
+
+**能确定**：`terminate_task` 确实会把 `runs==0` 的任务标 Free（6 次），所以它不是「只被用例显式调用」。
+
+**不能确定**：这 6 次里有没有 A。要回答，必须把 `A 身份 id=` 与 `termLastId` 放在同一跑里比。
+
+### 下一步（一行可判）
+
+把 `term_never_ran().1`（最后 id）与 `mlp: A 身份 … id=` 对账：相等 ⇒ **A 是被 `terminate_task` 收的**；
+不等 ⇒ 另有路径（或那 6 次是别的用例的）。
+**这一跑里 `heapprobe` 的 `runs=1`（它跑过了），所以它的 `termNeverRan=6` 是同一个进程累计值，
+不能单独归给 `mlprobe`。**

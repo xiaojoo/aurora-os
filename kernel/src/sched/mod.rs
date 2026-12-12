@@ -461,6 +461,13 @@ pub fn terminate_task(task: usize) -> bool {
             TaskState::Blocked(tok) => Some(tok),
             _ => None,
         };
+        // **2026-12-12**：记下「被标 Free 的这一刻它还没跑过吗」。
+        //
+        // `reap` 只是第二半；这里是第一半。两个数同时成立才能回答「谁先标的」。
+        if s.tasks[slot].runs == 0 {
+            TERM_NEVER_RAN.fetch_add(1, Ordering::Relaxed);
+            TERM_NEVER_RAN_LAST_ID.store(s.tasks[slot].id, Ordering::Relaxed);
+        }
         s.tasks[slot].state = TaskState::Free;
         s.tasks[slot].frame = 0;
         // 常驻身份跟着槽位走，所以释放时必须清掉：否则下一个复用这条槽的任务
@@ -756,6 +763,27 @@ static REAP_SKIPPED_NO_BAG: core::sync::atomic::AtomicU32 = core::sync::atomic::
 /// 读「`reap` 因袋空而跳过的次数」。
 pub fn reap_skipped_no_bag() -> u32 {
     REAP_SKIPPED_NO_BAG.load(Ordering::Relaxed)
+}
+
+/// **2026-12-12**：`terminate_task` 把 `runs == 0` 的任务标成 `Free` 的次数，以及最后一次的**任务 id**。
+///
+/// 为什么需要它：`reap` 只是「标 Free/Done ⇒ 撤页」的**第二半**（本轮已用 `reapNeverRan` 证明
+/// 它确实在收 `runs==0` 的槽）。所以现在要问的是**第一半**：谁把它标成 `Free` 的。
+///
+/// 能标 `Free` 的只有 `terminate_task` 这一处（`kill_current` 标的是 `Done`）。
+/// 所以这里记两个数就够：次数 + 最后一次的 `id`（`NEXT_ID` 单调，回绕前不会撞）。
+///
+/// **不是热路径**：`terminate_task` 只在收工/杀任务时调，不在 tick 上。
+static TERM_NEVER_RAN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// 最后一次被 `terminate_task` 标 Free 的 `runs==0` 任务的 id（0 = 还没有过）。
+static TERM_NEVER_RAN_LAST_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 读 `(次数, 最后一次的任务 id)`。
+pub fn term_never_ran() -> (u32, u32) {
+    (
+        TERM_NEVER_RAN.load(Ordering::Relaxed),
+        TERM_NEVER_RAN_LAST_ID.load(Ordering::Relaxed),
+    )
 }
 
 /// 读 `reap` 的三个观测计数（ADR-232）：(被 cur 挡住, 回收总数, 其中 Done)。

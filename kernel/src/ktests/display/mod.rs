@@ -1335,7 +1335,7 @@ fn t_heapprobe_heap() -> bool {
     // 下面把三个已经算出来、却从未被打出的数一起打：任务状态、被换上来过几次、时钟在不在。
     // （与 ADR-305 的 `PxCI=0`、ADR-310 的 `end_bus`、`do_run` 的 `kernel_rc_used` 同形：**算了但没人读**。）
     crate::log_info!(
-        "heapprobe: 内核侧 entry={:#x} data_va={:#x} served0={} served={} state={:?} runs={} timer={} reapNeverRan={} reapNoBag={}",
+        "heapprobe: 内核侧 entry={:#x} data_va={:#x} served0={} served={} state={:?} runs={} timer={} reapNeverRan={} reapNoBag={} termNeverRan={} termLastId={}",
         loaded.entry,
         loaded.data_va,
         served0,
@@ -1344,7 +1344,9 @@ fn t_heapprobe_heap() -> bool {
         crate::sched::runs_of(hp_task),
         crate::arch::x86_64::apic::timer_running(),
         crate::sched::reap_retired_never_ran(),
-        crate::sched::reap_skipped_no_bag()
+        crate::sched::reap_skipped_no_bag(),
+        crate::sched::term_never_ran().0,
+        crate::sched::term_never_ran().1
     );
 
     let rd = |i: u64| -> u64 { crate::user::read_at(loaded.data_va + i * 8).unwrap_or(0) };

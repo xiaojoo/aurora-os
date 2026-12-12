@@ -143,14 +143,16 @@ fn t_l0_l1_mlp() -> bool {
         // 所以把三个已经算得出来的数一起打：任务状态、被换上来过几次、那一页还在不在。
         // （与 ADR-305 的 `PxCI=0`、ADR-310 的 `end_bus`、`do_run` 的 `kernel_rc_used` 同形。）
         crate::log_fatal!(
-            "mlprobe: A 槽读不到（base={:#x}）state_a={:?} runs_a={} mapped_a={} state_b={:?} reapNeverRan={} reapNoBag={}",
+            "mlprobe: A 槽读不到（base={:#x}）state_a={:?} runs_a={} mapped_a={} state_b={:?} reapNeverRan={} reapNoBag={} termNeverRan={} termLastId={}",
             base_a,
             crate::sched::state_of(ta),
             crate::sched::runs_of(ta),
             crate::mm::is_mapped(base_a),
             crate::sched::state_of(tb),
             crate::sched::reap_retired_never_ran(),
-            crate::sched::reap_skipped_no_bag()
+            crate::sched::reap_skipped_no_bag(),
+            crate::sched::term_never_ran().0,
+            crate::sched::term_never_ran().1
         );
         let _ = crate::sched::terminate_task(ta);
         let _ = crate::sched::terminate_task(tb);
