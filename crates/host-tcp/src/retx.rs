@@ -14,7 +14,7 @@ pub const MAX_TRIES: u8 = 6; // 与 ADR-203 的 RETX_MAX_TRIES 同值，接入�
 pub enum PushError { Full }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Seg { pub seq: u32, pub len: u32, pub flags: u8, pub sent_us: u64, pub tries: u8 }
+pub struct Seg { pub seq: u32, pub len: u32, pub flags: u8, pub sent_us: u64, pub tries: u8, pub pid: u16 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Timeout {
@@ -36,13 +36,14 @@ pub struct AckResult {
     pub acked_segs: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetxQueue<const N: usize> {
     q: [Seg; N],
     head: usize,
     len: usize,
 }
 
-const EMPTY: Seg = Seg { seq: 0, len: 0, flags: 0, sent_us: 0, tries: 0 };
+const EMPTY: Seg = Seg { seq: 0, len: 0, flags: 0, sent_us: 0, tries: 0, pid: 0 };
 
 impl<const N: usize> RetxQueue<N> {
     pub const fn new() -> Self { RetxQueue { q: [EMPTY; N], head: 0, len: 0 } }
@@ -54,10 +55,10 @@ impl<const N: usize> RetxQueue<N> {
     /// 最老未确认段的 seq（= snd_una 的上界提示）；空队列 None。
     pub fn oldest(&self) -> Option<Seg> { if self.len == 0 { None } else { Some(*self.at(0)) } }
 
-    pub fn push(&mut self, seq: u32, len: u32, flags: u8, now_us: u64) -> Result<(), PushError> {
+    pub fn push(&mut self, seq: u32, len: u32, flags: u8, now_us: u64, pid: u16) -> Result<(), PushError> {
         if self.len == N { return Err(PushError::Full); }
         let k = (self.head + self.len) % N;
-        self.q[k] = Seg { seq, len, flags, sent_us: now_us, tries: 0 };
+        self.q[k] = Seg { seq, len, flags, sent_us: now_us, tries: 0, pid };
         self.len += 1;
         Ok(())
     }

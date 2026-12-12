@@ -40950,3 +40950,24 @@ W8–W14 七格逐格 期望=实际、`[fatal]` 0 条。状态仍是 ⚠ 是因�
 **结论**：正向强证据（15/15）、负样本未成立 ⇒ **P0-4 保持 open**。要真正关闭需要新的注入手段（让 guard 恰好在读槽前到期，或在 reap 与 read_at 之间插确定抢占点），另开切片。ADR-751 §5/§7 已据实改写。
 
 **根因定位的结论不变**：正常路径页还在、失败路径页被 reap 撤；握手把「页还在」钉死了。
+
+
+**12-12：按裁决 N=12 + 主流配额形态，P1-4 当前只完成纯函数层准备；内核产品接线未做（明确留待下一片）**
+
+使用者裁决：N=12、载荷池「按主流来」。写 ADR-753（docs/adr/ADR-753-发送侧重传队列接产品.md）：
+
+- N=12 段/连接（≈ Linux tcp_wmem 默认 16 KiB / MSS 1460 ≈ 11–12 段）；
+- 主流形状 = 每连接一条未确认队列 + 每连接一个 RTO + 载荷按每 socket 配额；
+- 本仓折中：共享静态载荷池按活跃连接分配（16 个连接 × 12 段 × 1460 ≈ 274 KiB），**不**给 256 socket 各预分配 16 KiB（那是把已否决的 374 KiB 换个数字重来）；不动 MAX_SOCKETS / LARGE_MAX / 锁序。
+
+**已做（纯函数层，编译/测试全绿）**：
+- `crates/host-tcp/src/retx.rs`：`Seg` 增加 `pid`（载荷池槽位），`push(..., pid)` 按段记录；`RetxQueue` 派生 Clone/Copy/Debug/Eq；
+- `crates/host-tcp/src/tests.rs`：所有 push 调用补第 5 参；新增 `retx_queue_keeps_payload_id_per_segment`（部分 ACK 后 pid 不串位）；
+- host-tcp **133/133 通过**，内核 `cargo build` 通过。
+
+**未做（内核产品接线）**：`ConnState.retx` 仍是单段 `RetxState`；socket.rs 仍是全局 RETX_BUF；ktest 判据未改；capacity-baseline 未登记。
+过程中的两次内核侧尝试都因编译错误回退（`git checkout`），当前工作树只有 host-tcp 两文件改动，构建全绿。
+
+**为什么停在这里**：内核接线要同时改 ConnState（Copy ×256）、6 处 ktest、RTO 样本、载荷池与容量登记，任一步单独提交都会让树不编译；按 AGENTS「每一步都能独立通过门禁」，先提交可独立通过的纯函数层，产品接线另开一片并整批验证。
+
+ADR-753 未决里已写清：packetdrill 仍是证据 blocker，队列落地 ≠ REQ-501 达成。

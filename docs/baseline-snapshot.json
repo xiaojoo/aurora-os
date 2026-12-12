@@ -42,12 +42,12 @@
       "host-ssh": 46,
       "host-svc": 68,
       "host-svc-unit": 49,
-      "host-tcp": 132
+      "host-tcp": 133
     },
-    "count": 1241,
+    "count": 1242,
     "ignored": 0,
     "minimum": 300,
-    "names_sha256": "310a9e0143b4a6a86d3684190aba4f7f8598db69c6b789f59617beb64e8b8b02"
+    "names_sha256": "33322ecdbd8d1a3f371acac75fb18221d1f6217a8f414d50095fb2a88530f077"
   },
   "miri": {
     "nightly": "nightly",

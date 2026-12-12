@@ -60,16 +60,26 @@ fn rto_converges_on_constant_rtt() {
 
 // ------------------------------------------------------------ retx
 #[test]
+fn retx_queue_keeps_payload_id_per_segment() {
+    let mut q = RetxQueue::<3>::new();
+    q.push(100, 10, 0, 0, 7).unwrap();
+    q.push(200, 20, 0, 0, 8).unwrap();
+    assert_eq!(q.oldest().unwrap().pid, 7);
+    let r = q.on_ack(110, 220, 0);
+    assert!(r.advanced);
+    assert_eq!(q.oldest().unwrap().pid, 8);
+}
+#[test]
 fn retx_full_queue_is_refused_not_dropped() {
     let mut q = RetxQueue::<4>::new();
-    for i in 0..4 { q.push(1000 + i * 100, 100, 0x10, 0).unwrap(); }
-    assert_eq!(q.push(0, 1, 0, 0), Err(PushError::Full));
+    for i in 0..4 { q.push(1000 + i * 100, 100, 0x10, 0, 0).unwrap(); }
+    assert_eq!(q.push(0, 1, 0, 0, 0), Err(PushError::Full));
     assert_eq!(q.len(), 4);
 }
 #[test]
 fn retx_cumulative_ack_and_partial_ack() {
     let mut q = RetxQueue::<4>::new();
-    for i in 0..4u32 { q.push(1000 + i * 100, 100, 0x10, (i * 10) as u64).unwrap(); }
+    for i in 0..4u32 { q.push(1000 + i * 100, 100, 0x10, (i * 10) as u64, 0).unwrap(); }
     let r = q.on_ack(1100, 1400, 50);
     assert_eq!((r.advanced, r.rtt_sample_us, r.acked_segs), (true, Some(50), 1));
     let r = q.on_ack(1250, 1400, 60);
@@ -80,11 +90,11 @@ fn retx_cumulative_ack_and_partial_ack() {
 #[test]
 fn retx_wraparound() {
     let mut q = RetxQueue::<4>::new();
-    q.push(0xFFFF_FFF0, 0x20, 0, 0).unwrap();
+    q.push(0xFFFF_FFF0, 0x20, 0, 0, 0).unwrap();
     let r = q.on_ack(0x10, 0x10, 5);
     assert_eq!((r.advanced, r.rtt_sample_us, r.acked_segs), (true, Some(5), 1));
     let mut q = RetxQueue::<4>::new();
-    q.push(0xFFFF_FFF0, 0x20, 0, 0).unwrap();
+    q.push(0xFFFF_FFF0, 0x20, 0, 0, 0).unwrap();
     let r = q.on_ack(0xFFFF_FFF8, 0x10, 5);
     assert!(r.advanced && r.rtt_sample_us.is_none());
     let s = q.oldest().unwrap();
@@ -93,11 +103,11 @@ fn retx_wraparound() {
 #[test]
 fn retx_gives_up_after_max_tries_and_karn_filters() {
     let mut q = RetxQueue::<2>::new();
-    q.push(1, 10, 0, 0).unwrap();
+    q.push(1, 10, 0, 0, 0).unwrap();
     for _ in 0..MAX_TRIES { assert!(matches!(q.on_timeout(), Timeout::Resend(_))); }
     assert_eq!(q.on_timeout(), Timeout::GiveUp);
     let mut q = RetxQueue::<2>::new();
-    q.push(1, 10, 0, 0).unwrap();
+    q.push(1, 10, 0, 0, 0).unwrap();
     let _ = q.on_timeout();
     let r = q.on_ack(11, 11, 99);
     assert_eq!((r.rtt_sample_us, r.acked_segs), (None, 1)); // Karn：重传过的段不产样本
@@ -105,7 +115,7 @@ fn retx_gives_up_after_max_tries_and_karn_filters() {
 #[test]
 fn retx_rejects_ack_above_snd_nxt() {
     let mut q = RetxQueue::<2>::new();
-    q.push(1000, 100, 0x10, 0).unwrap();
+    q.push(1000, 100, 0x10, 0, 0).unwrap();
     let r = q.on_ack(2000, 1100, 50);
     assert!(!r.advanced && r.acked_segs == 0 && q.len() == 1);
     let r = q.on_ack(1100, 1100, 50);
