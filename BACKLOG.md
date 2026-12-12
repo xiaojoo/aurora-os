@@ -40803,3 +40803,31 @@ if s.tasks[slot].runs == 0 {
 `mlprobe` 的结构是「等 B → 等 A → 读槽 → terminate」，要改成「读槽 → terminate」需要确认
 **两个实例都已完成**（否则读到半成品）。这需要一条新的判据（`done` 槽轮询而不是 `wait_for_task`）。
 属独立切片，且必须配负样本。**记录，下一轮做。**
+
+
+**12-12 一次没有落地的错误修法（记录，防止下一个人重踩）：`with_interrupts` 是**开** IF，不是关 IF**
+
+上一轮我在准备「把 `mlprobe` 读槽包进关中断窗口」的修法时，把 `with_interrupts` 当成了 IF=0 窗口。
+读 `kernel/src/arch/x86_64/apic.rs:741` 的事实是反的：
+
+```rust
+pub fn with_interrupts<T>(f: impl FnOnce() -> T) -> T {
+    // 首次进入：CPU_IF[slot]=true; asm!("sti")   ← 开中断
+    let r = f();
+    // 退出：asm!("cli"); CPU_IF[slot]=false      ← 再关回去
+}
+```
+
+⇒ 它只在 `f()` 这段时间**打开**中断（让 `wait_for_task` 里用户任务能被调度），退出时关回去。
+把它当成「关中断保护读槽」会把修法做反 —— **包进去反而让 reap 更容易在读槽期间跑**。
+
+**这次错误没有落地任何代码**：那一轮 wrap 脚本执行失败，工作树保持干净（`00fc471`）。
+记录它是因为：如果下一轮要修 `mlprobe`/`heapprobe` 的读槽竞态，**不能用 `with_interrupts` 当保护**。
+
+真正可用的两条路：
+1. 照 `sdkdemo.rs:97` 的做法 —— **收尾（`terminate_task`+`drain_reap`）必须在读完所有槽之后**，
+   且等待方式改成「轮询 done 槽」而不是 `wait_for_task`（后者让任务在 waite 返回后到读槽前被 reap）；
+2. 若一定要关中断保护，用 `arch::x86_64::apic::cli()` / `sti()` 显式配对（见 apic.rs:720 的 `disable`），
+   但那要重新论证锁序与窗口，属独立切片。
+
+**状态**：`mlprobe`/`heapprobe` 两族仍未修（P0-4 未关闭）。本条只是纠正一个概念错误，不含任何代码改动。
