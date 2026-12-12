@@ -168,6 +168,9 @@ fn t_l0_l1_mlp() -> bool {
             crate::sched::term_never_ran().0,
             crate::sched::term_never_ran().1
         );
+        // ADR-751: release both probes before terminating, else they spin on done==1.
+        crate::user::write_at(base_a + OFF_DONE, 2);
+        crate::user::write_at(base_b + OFF_DONE, 2);
         let _ = crate::sched::terminate_task(ta);
         let _ = crate::sched::terminate_task(tb);
         let _ = crate::ktests::common::drain_reap_for(ta);
@@ -182,6 +185,9 @@ fn t_l0_l1_mlp() -> bool {
         slot(base_b, OFF_DONE),
     ) else {
         crate::log_fatal!("mlprobe: B 槽读不到（base={:#x}）", base_b);
+        // ADR-751: release both probes before terminating, else they spin on done==1.
+        crate::user::write_at(base_a + OFF_DONE, 2);
+        crate::user::write_at(base_b + OFF_DONE, 2);
         let _ = crate::sched::terminate_task(ta);
         let _ = crate::sched::terminate_task(tb);
         let _ = crate::ktests::common::drain_reap_for(ta);
