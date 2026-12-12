@@ -432,6 +432,9 @@ pub const SYS_DISPLAY_PRESENT: u64 = 95;
 pub const SYS_DISPLAY_ACQUIRE: u64 = 96;
 /// 97（ADR-355）：`display_release()` —— 归还显示，fbcon 接管。**已实现**（`framebuffer` 档）。
 pub const SYS_DISPLAY_RELEASE: u64 = 97;
+/// 98 (ADR-752): fsync(handle) commits the Aurora write buffer immediately.
+/// Does not release the write slot; close still commits/releases.
+pub const SYS_FSYNC: u64 = 98;
 
 pub const SYS_NOT_A_NUMBER: u64 = 99;
 /// 任务自己结束（§10.2 的 ABI：号在 rax）。
@@ -842,6 +845,22 @@ fn sys_fs_unlink(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 }
 
 /// 80：按路径追加到根目录下已存在文件。单次 ≤512 B，先拷后锁。
+
+/// 98: fsync(handle) - commit Aurora write buffer immediately (ADR-752).
+/// Only Aurora writable file handles; others return E_INVALID.
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+#[inline(never)]
+fn sys_fsync(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let h = crate::capability::handle::Handle(frame.rdi);
+    let Some(wslot) = crate::capability::handle::aurora_wslot_of(h, owner) else { return E_INVALID };
+    crate::filesystem::aurorafs::fsync_write_buffer(wslot);
+    0
+}
+#[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
+#[inline(never)]
+fn sys_fsync(_frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 { E_NOSYS }
+
 #[cfg(all(feature = "handles", feature = "fs-open", feature = "fs-rw"))]
 fn sys_file_append(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let plen = frame.rsi as usize;
@@ -6233,6 +6252,10 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_FILE_APPEND => sys_file_append(frame),
         #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "fs-rw")))]
         SYS_FILE_APPEND => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+        SYS_FSYNC => sys_fsync(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
+        SYS_FSYNC => nosys(),
         // ---- 81/82：最小防火墙（ADR-267）。未开 `fw` 档回 E_NOSYS（ADR-176：号在、功能不在）。
         #[cfg(feature = "fw")]
         SYS_FW_LOAD => sys_fw_load(frame),

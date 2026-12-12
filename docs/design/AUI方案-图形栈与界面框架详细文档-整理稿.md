@@ -75,7 +75,7 @@
 | **G0.5–G0.7 硬前置（全部已实现）** | 88 SURFACE_CREATE、89 DESTROY、90 HANDLE_SEND、91 RECV、92 EVENT_CREATE、93 EVENT_WAIT、94–97 DISPLAY_* | user.rs:1112/1149/分派臂（【ADR-555 更正】旧注释写的「未实现」已过期）|
 | **输入四号（已全部实现）** | 56 SYS_INPUT_READ、57 POLL、58 GRAB、59 RELEASE | user.rs:6201-6204（【ADR-533 更正】旧表写的「全部 → nosys()」已过期）|
 | 用户态内存/线程/时间 | 64/65 MMAP/MUNMAP、66 MPROTECT、15/84 线程、32 CLOCK_UPTIME、85 PIPE2、14 ASPACE_MAP | user.rs |
-| syscall 总数 | **95 个 pub const SYS_***（实测 2026-12-09）| user.rs |
+| syscall 总数 | **96 个 pub const SYS_***（ADR-752 新增 fsync@98；实测 2026-12-12）| user.rs |
 
 > **更正（两次）**：早期草案把 56–59 列为「用户态可用」；随后又改成「实测四条全是 nosys()」。**【ADR-533】第二次也过期了**——实测：四条全部已实现（user.rs:6201-6204）。这是本仓库第四次「文档说未做、实测已做」。**引用任何「未做」之前必须 grep 一遍**。
 >

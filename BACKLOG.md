@@ -40993,3 +40993,18 @@ ADR-753 未决里已写清：packetdrill 仍是证据 blocker，队列落地 ≠
   之前 4 跑批里唯一一次 FAIL 是 `t_heapprobe_heap`（P0-4 已知未修，与本片无关），TCP 三判据 4/4 跑全绿。
 
 **未决**：packetdrill 仍 blocked-external（REQ-501 未勾）；队列落地 ≠ REQ-501 达成；真机 0/51。
+
+
+**12-12：按裁决完成 P1-3 fsync@98（ADR-752），check 56/56 + 新判据 ok**
+
+使用者裁决「新增 fsync 建议号 98」。落地：
+- `kernel/src/sched/user.rs`：新增 `SYS_FSYNC=98` + `sys_fsync`（只作用 Aurora 可写句柄，其它 E_INVALID），feature 门为 handles+fs-open+**aurorafs-rw**（第一次误用 fs-rw 档，实测 fs=-18 E_NOSYS 后纠正）；
+- `kernel/src/capability/handle.rs`：新增 `aurora_wslot_of`（只读取写槽，不释放）；
+- `kernel/src/filesystem/aurorafs.rs`：`commit_write_buffer` 拆成 `commit_write_buffer_ex(wslot, release)`；close 仍 commit+release，`fsync_write_buffer` 只 commit 不释放槽（**实测第二次 write 曾回 -4 E_DENIED 的根因就是旧实现无条件 release，已修**）；
+- `kernel/src/ktests/storage/aurorafs.rs`：新增 `t_aurorafs_fsync`（write A → fsync → write B → close → 重开读 A+B）；负样本=去掉 fsync 提交/让 fsync 释放槽 ⇒ w2=-4 或读回只剩 A，必须红；
+- `docs/design/AUI…整理稿.md` 的 `pub const SYS_*` 95→96；`module-interfaces.toml` 环内边按实测更新（sched->arch 552 / capability 230 / storage 121）；ADR-752 §接口变更登记同步。
+
+**读数**：check **56/56**；handles 档 PASS(33)；aurorafs-rw,fs-open,handles 档 `t_aurorafs_fsync -> ok`（日志 `w1=32 fs=0 w2=32 n=64 ok=true`）、`t_aurorafs_user_write -> ok`（close 提交语义未变，32→64→100/200/5000 字节逐条通过）；内核 build 通过。
+该变体整档 FAIL 是 `t_q2_workload_slots`（已知另一族），与本片无关。
+
+**未决**：POSIX「write 返回即持久」仍不成立（设计如此，显式 fsync 供需要时提前提交）；真机 0/51。

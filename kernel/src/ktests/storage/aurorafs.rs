@@ -1450,6 +1450,45 @@ fn t_aurorafs_user_write() -> bool {
 #[cfg(feature = "aurorafs-rw")]
 ktest!(KT_AURORAFS_USER_WRITE, t_aurorafs_user_write);
 
+
+/// ADR-752: fsync(h) commits the Aurora write buffer immediately without releasing the slot.
+/// Sequence: open-for-write, write A, fsync, write B, close, reopen, read A+B.
+/// If fsync released the slot, write B would start a new buffer and only B would survive.
+#[cfg(feature = "aurorafs-rw")]
+fn t_aurorafs_fsync() -> bool {
+    if crate::sched::current_identity().is_none() { crate::sched::init_boot_task(); }
+    if crate::sched::current_identity().is_none() { return false; }
+    let Some(va) = crate::mm::alloc_user_va_range(1) else { return false; };
+    let Ok(frames) = crate::mm::phys_alloc(0, crate::mm::MOD_TEST) else { return false; };
+    let Ok(flags) = crate::mm::PageFlags::new(true, false, true) else { return false; };
+    let Ok(_map) = crate::mm::map(va, frames, flags) else { return false; };
+    let mut fr = crate::ktests::common::frame0();
+    const PATH: &[u8] = b"/aurora/FSYNC.TXT";
+    const OFF: usize = 512;
+    let mut a = [0u8; 32]; let mut b = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 { a[i] = b'a' + (i % 26) as u8; b[i] = b'A' + (i % 26) as u8; i += 1; }
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let h = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
+    crate::ktests::common::put_user(va.0, OFF, &a);
+    let w1 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h, va.0 + OFF as u64, 32);
+    let fs = crate::ktests::common::call(&mut fr, crate::user::SYS_FSYNC, h, 0, 0);
+    crate::ktests::common::put_user(va.0, OFF, &b);
+    let w2 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h, va.0 + OFF as u64, 32);
+    let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h, 0, 0);
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let hr = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let n = if (hr as i64) > 0 { crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hr, va.0 + OFF as u64, 64) } else { 0 };
+    let mut got = [0u8; 64];
+    let read_ok = crate::ktests::common::get_user(va.0, OFF, &mut got);
+    if (hr as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hr, 0, 0); }
+    let mut want = [0u8; 64]; want[..32].copy_from_slice(&a); want[32..].copy_from_slice(&b);
+    let ok = (h as i64) > 0 && w1 == 32 && fs == 0 && w2 == 32 && n == 64 && read_ok && got == want;
+    crate::log_info!("aurorafs-fsync: w1={} fs={} w2={} n={} ok={}", w1, fs, w2, n, ok);
+    ok
+}
+#[cfg(feature = "aurorafs-rw")]
+ktest!(KT_AURORAFS_FSYNC, t_aurorafs_fsync);
 /// **ADR-429**：写缓冲按路径独占 —— 并发写隔离。
 ///
 /// ## 为什么这条判据必须存在

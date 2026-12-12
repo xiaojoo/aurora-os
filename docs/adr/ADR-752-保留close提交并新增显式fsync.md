@@ -46,3 +46,10 @@
 - 错误码取值、Aurora 文件句柄的识别方式、fsync 对并发写槽的语义（单线程 shell 场景不构成问题，但多任务要写明确）；
 - 错误码沿用 ADR-106/118 既有号位，不新增错误码。
 - 真机 0/51；packetdrill 与生产钥匙仍是 blocked-external。
+
+## 接口变更登记（实施时同步）
+
+- `capability/handle.rs` 新增 `pub fn aurora_wslot_of`（只读取 AuroraFile 写槽，fsync 用）；
+- `sched/user.rs` 新增 `SYS_FSYNC=98` 分派臂（feature 门控）；
+- `module-interfaces.toml` 环内边按实测收紧/更新：sched->arch 546→552、sched->capability 228→230、sched->storage 119→121；
+- AUI 设计文档 SYS_* 计数 95→96（fsync@98）。

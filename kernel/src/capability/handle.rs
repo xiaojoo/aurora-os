@@ -2099,6 +2099,15 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
 
 /// 从被 `take` 出来的 `obj` 里取 Aurora 写槽号（`close` 用）。
 #[cfg(feature = "aurorafs-rw")]
+
+/// ADR-752：把 Aurora 可写文件句柄的写槽号交给 fsync（只读，不释放）。
+/// 与 `take_aurora_wslot` 同一匹配面，但 fsync 之后槽仍归句柄、close 还要再用它提交/释放。
+#[cfg(feature = "aurorafs-rw")]
+pub fn aurora_wslot_of(h: Handle, owner: (usize, u32)) -> Option<u8> {
+    let (obj, _) = resolve(h, owner, RIGHT_WRITE).ok()?;
+    take_aurora_wslot(&Some(obj))
+}
+#[cfg(feature = "aurorafs-rw")]
 fn take_aurora_wslot(obj: &Option<ObjRef>) -> Option<u8> {
     match obj {
         Some(ObjRef::AuroraFile { write_slot: Some(s), .. }) => Some(*s),

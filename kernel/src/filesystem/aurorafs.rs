@@ -1074,7 +1074,7 @@ fn commit_scratch() -> &'static mut [u8] {
 /// **失败不重试、不静默**：数据已经取出来了，失败就释放槽并记日志 ——
 /// 调用方（`close`）拿不到返回值，静默重试只会让问题更难查。
 #[cfg(feature = "aurorafs-rw")]
-pub fn commit_write_buffer(wslot: u8) {
+pub fn commit_write_buffer_ex(wslot: u8, release: bool) {
     use super::aurorafs_writebuf;
     // **ADR-403**：提交缓冲必须能装下**整条链**。
     //
@@ -1087,13 +1087,13 @@ pub fn commit_write_buffer(wslot: u8) {
     let (len, path_len) = match aurorafs_writebuf::peek(wslot, &mut buf[..], &mut path) {
         Ok(v) => v,
         Err(aurorafs_writebuf::BufError::Empty) => {
-            // 打开后一个字节都没写：合法，直接释放槽。
-            let _ = aurorafs_writebuf::release(wslot);
+            // 打开后一个字节都没写：合法；close 时释放，fsync 时保留槽。
+            if release { let _ = aurorafs_writebuf::release(wslot); }
             return;
         }
         Err(e) => {
             crate::log_warn!("aurora-write: peek 失败 {:?} slot={}", e, wslot);
-            let _ = aurorafs_writebuf::release(wslot);
+            if release { let _ = aurorafs_writebuf::release(wslot); }
             return;
         }
     };
@@ -1129,8 +1129,16 @@ pub fn commit_write_buffer(wslot: u8) {
             }
         ),
     }
-    let _ = aurorafs_writebuf::release(wslot);
+    if release { let _ = aurorafs_writebuf::release(wslot); }
 }
+
+/// ADR-752: fsync commits but keeps the write slot alive for later appends.
+#[cfg(feature = "aurorafs-rw")]
+pub fn fsync_write_buffer(wslot: u8) { commit_write_buffer_ex(wslot, false); }
+
+/// ADR-336: close commits and releases the slot (legacy behavior).
+#[cfg(feature = "aurorafs-rw")]
+pub fn commit_write_buffer(wslot: u8) { commit_write_buffer_ex(wslot, true); }
 
 /// ADR-336：为写句柄占一个缓冲槽（`handle::begin_write` 调）。
 ///
