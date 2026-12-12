@@ -41092,3 +41092,36 @@ ADR-753 未决里已写清：packetdrill 仍是证据 blocker，队列落地 ≠
 **结论与边界**：握手范式用「用户态有界自旋等放行」在 `handles` 正向成立（8/8 + 本轮多次 PASS），但它会在 fault 档把用户任务留成不可回收态、撞 120s 超时；单纯改 guard 长度在「正向要够长 / fault 要够短」之间无解。这是设计层面的张力，不是把常数调一调能过的。**四条负样本 HANG 保持 open**，下一步需裁决方向：①握手改到内核侧（不靠用户自旋）；②fault 档显式关闭握手；③给这些行单独设更长的超时。三者都改语义/日志契约，按 AGENTS 必须先问，不在本会话自行动手。
 
 方法论收获（第二次验证）：上一轮我写「未归因」是**没做单变量 A/B 就下的结论**。这次只换一个文件（用户程序）就定位了。凡「a5 绿 a6 红」必须先做最小 A/B，不能拿「fixture 指纹不一致所以 A/B 做不了」当借口——worktree 不行就在同一棵树里换文件重建。
+
+**12-13 内核侧握手落地（ADR-754，方向①，使用者已裁决）：三条负样本 HANG 归位，第四条是另一种停住、单独记开放**
+
+按使用者裁决「①握手改到内核侧（不靠用户自旋）」实现：`Task::held` 保持位 + `spawn_user_held`
+（建槽同一次持锁里置位，SMP 无抢跑窗口）+ `release_task` / `held_of` / `reap_held_skipped`；
+`reap` 见 `held` 跳过（其余判据不动）；`terminate_task` 只在"从外面收槽"时清位（**自退出不清** ——
+第一版无条件清，探针一 `EXIT` 就把保持位废掉，实测 `held=true` → 读槽前 `held=false`）。
+两个用户程序里的 `while done==1 && guard<400M` 自旋**删除**，回到 `done=1` 后直接 `SYS_EXIT`；
+两族用例改用 `spawn_user_held`，`write_at(...,2)` 放行写入删除，收场统一成
+`release_task` + `terminate_task` + `drain_reap_for`。
+
+读数（详见 ADR-754 §4）：
+- gates **56/56**（首轮 3 红已逐条修：unsafe 计数、`sched->memory` 棘轮 263→264、缺 ADR）；
+- `handles` 档**同 ELF `4e28008f1e11` 7/7 PASS(33)，20.0–20.1s**；mlp 现场
+  `state=Free runs=1 mapped=true held_a=true held_b=true reapHeld=2`、`N1..N4 全 true`、
+  `drained=true`；heapprobe 同样在 `held=true` 下 `done=1` 且 ok；
+- 负样本 `fault-handshake-no-hold`（只灌空保持位）：`held=false` → 读槽前
+  `state=Free runs=0 mapped=false` → `A 槽读不到` → `failed`，**21.2s 收场不 HANG**，
+  签名与原缺陷逐字一致；
+- 四条负样本行复跑：覆盖未确认 **FAIL(35) 20.5s**、P7 授错主人 **FAIL(35) 12.6s**、
+  A3 包读不到 **PASS(33) 26.1s**（三条都与链的期望一致，HANG 消失）。
+
+**第四条（S1 `fault-handle-proc-count`）仍 120s 停住，但不是自旋、也不是保持位**：
+停住现场 `build/run-25046.stall.txt` = 「跑过用例 5 条；最后一条 `t_l0_l1_mlp -> failed`；
+串口最后一行 `next t_watchdog`」；mlp 现场 `等 B 之后 A state=Runnable runs=0`、`reapHeld=0`，
+前一条用例的 `reap` 窗口 `tick 0→0` —— **这条最小 ELF 里定时器还没起来，用户代码一次都没被调度**，
+与 a5 那轮「失败跑用户代码根本没被调度」同形。同特征集加 `fault-handshake-no-hold` 三次都
+20.6s 收场，但那个 ELF 的用例顺序不同（`t_l0_l1_mlp` 在时钟用例之后）。
+⇒ 这是 ktest 表顺序 / 定时器前置条件那条独立缺陷，**保持 open，不在本片宣称修好**；
+下一步先查「mlp 排在 `t_timer` 之前时该不该自足（像 `t_watchdog` 那样先 `timer_start`）」。
+
+方法论（第三次）：**HANG 行必须读 `*.stall.txt`**，它一句话给出"跑过几条、停在哪条、有没有退出行"。
+这次靠它把"四条都是自旋"拆成"三条自旋 + 一条顺序/定时器"，比只读串口尾部省两轮。

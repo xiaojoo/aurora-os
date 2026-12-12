@@ -436,6 +436,12 @@ public_api = [
   "sched::runs_of",
   "sched::spawn_user",
   "sched::spawn_user_parked",
+  # ADR-754：内核侧握手（保持位）。用例在探针退出后读 `.slots`，由内核决定何时收页。
+  "sched::spawn_user_held",
+  "sched::hold_task",
+  "sched::release_task",
+  "sched::held_of",
+  "sched::reap_held_skipped",
   "sched::terminate_task",
   "sched::task_proc_id",
   "sched::thread_live",
@@ -1475,7 +1481,8 @@ known_scc = [
   # 而原因类型只有让 sched 命名它才传得出去。没有删掉任何既有站点。
   # ADR-730: +1 (mm::lazy_release_task at two exit sites).
   # ADR-730: mmap tags region + two exit-site calls => measured 263.
-  "sched->memory" = 263
+  # ADR-754: +1 (`spawn_user_held` 的签名里 `mm::MmError` 那一行；保持位本身不碰 memory)。
+  "sched->memory" = 264
   "sched->network" = 151
   "sched->storage" = 121
   "sched->sync" = 36

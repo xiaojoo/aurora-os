@@ -1277,7 +1277,9 @@ fn t_heapprobe_heap() -> bool {
     // 两个都加上才完整 —— 与 `t_auicalc_executes`（auicalc.rs:95-96 + :181）同一形。
     crate::sched::init_boot_task();
     crate::sched::start_workers();
-    let hp_task = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned) {
+    // **ADR-754**：发布即保持。用户程序写完全部槽就 `exit`，不再自旋等放行；
+    // "页先别撤"由内核侧保持位负责（`spawn_user_held` 在 spawn 的同一次持锁里置位）。
+    let hp_task = match crate::sched::spawn_user_held(loaded.entry, loaded.stack_top, 0, loaded.owned) {
         Ok(t) => t,
         Err(e) => {
             crate::log_fatal!("heapprobe: spawn_user 失败 {:?}", e);
@@ -1335,7 +1337,7 @@ fn t_heapprobe_heap() -> bool {
     // 下面把三个已经算出来、却从未被打出的数一起打：任务状态、被换上来过几次、时钟在不在。
     // （与 ADR-305 的 `PxCI=0`、ADR-310 的 `end_bus`、`do_run` 的 `kernel_rc_used` 同形：**算了但没人读**。）
     crate::log_info!(
-        "heapprobe: 内核侧 entry={:#x} data_va={:#x} served0={} served={} state={:?} runs={} timer={} reapNeverRan={} reapNoBag={} termNeverRan={} termLastId={}",
+        "heapprobe: 内核侧 entry={:#x} data_va={:#x} served0={} served={} state={:?} runs={} timer={} held={} reapHeld={} reapNeverRan={} reapNoBag={} termNeverRan={} termLastId={}",
         loaded.entry,
         loaded.data_va,
         served0,
@@ -1343,6 +1345,8 @@ fn t_heapprobe_heap() -> bool {
         crate::sched::state_of(hp_task),
         crate::sched::runs_of(hp_task),
         crate::arch::x86_64::apic::timer_running(),
+        crate::sched::held_of(hp_task),
+        crate::sched::reap_held_skipped(),
         crate::sched::reap_retired_never_ran(),
         crate::sched::reap_skipped_no_bag(),
         crate::sched::term_never_ran().0,
@@ -1392,11 +1396,9 @@ fn t_heapprobe_heap() -> bool {
         let _ = crate::ktests::common::drain_reap();
         return false;
     }
-    // ADR-751/726: release the probe AFTER all six slots are read.
-    // The user program spins on done==1 until we write done==2 here;
-    // while it spins it stays Running so the reaper keeps its pages mapped.
-    crate::user::write_at(loaded.data_va + 3 * 8, 2); // slot 3 = OFF_DONE
-    // ADR-689: terminate/drain still happens after all reads.
+    // ADR-754: 先放保持位（探针 `exit` 之后槽已是 `Free`，`terminate_task` 对它返回 false，
+    // 只有 `release_task` 能把位放掉），再走既有的 terminate/drain（ADR-689）。
+    let _ = crate::sched::release_task(hp_task);
     let _ = crate::sched::terminate_task(hp_task);
     crate::sched::yield_now();
     let _ = crate::ktests::common::drain_reap();

@@ -134,6 +134,22 @@ pub struct Task {
     ///
     /// 首次换入后由 `preempt_point` 保存现场时清掉（那一刻起它有了真实中断帧）。
     pub never_ran: bool,
+    /// **内核侧握手的「保持」**（ADR-754）。
+    ///
+    /// 为真时 `reap` **不许收这一格**，即使它已经 `Done`/`Free` 且袋里还有映射：
+    /// 用例要在探针退出之后读它的 `.slots`，而读槽是几行普通内核代码，没法把「用户态
+    /// 别退出」这件事做对。ADR-751 用「用户侧有界自旋」实现同一目的，代价是
+    /// fault 档里那个自旋撞 120s 超时（四条负样本全 HANG）；本字段把等待移到内核：
+    /// 谁保持、保持到什么时候，全由用例（内核侧）决定，用户程序写完全部槽就正常退出。
+    ///
+    /// 为什么不复用 `release_depth`：那个字段的语义是「有一笔释放正在飞行中」，
+    /// `terminate_task` 看到它会置 `termination_pending` 并返回 false，保持方还得
+    /// 替它把终止补完；两种语义混在一个字段里会做出「谁欠谁一次终止」的糊涂账。
+    /// 也不复用 `resident`：那是常驻名单，`reap` 根本不看它（ADR-061/726 已否决）。
+    ///
+    /// 释放点只有两个：用例显式 `release_task`，或 `terminate_task` 收槽时清掉
+    /// （抛下不放的用例最多让这一格多活一条用例，不会把槽永久钉死）。
+    pub held: bool,
     /// 所属进程槽号（`proc::NO_PROC` = 无进程/内核任务）。W3 P3（ADR-073）。
     /// 收工出口据此置 signal + 减线程计数；收尾判据据此判"用例造的进程线程必须清零"。
     pub proc_id: u16,
@@ -429,6 +445,62 @@ fn exit_code_recorded(task: usize) -> Option<u32> {
     (v & 0x8000_0000 != 0).then(|| v & !0x8000_0000)
 }
 
+/// 内核侧握手：**保持**这一格不被 `reap` 收（ADR-754）。
+///
+/// 语义只有一句：置位期间，`reap` 即使看到 `Done`/`Free` **且袋里有映射**也不收它。
+/// 它不改变可调度性（`Done` 仍然不可调度），不改变 `terminate_task` 的语义，
+/// 也不改变谁拥有那些页——页的主人还是这个任务，只是"什么时候还"被推到了放行之后。
+///
+/// 为什么这是一个内核侧动作而不是用户侧：用户程序没有任何办法证明"我已经写完了、
+/// 但请你先别收我"；它能做的只有自旋（ADR-751，fault 档撞 120s 超时）或睡眠
+/// （本仓没有 sleep 号，且新号要裁决）。而用例本来就在内核里，知道什么时候读完了。
+pub fn hold_task(task: usize) -> bool {
+    if task >= MAX_TASKS_TOTAL {
+        return false;
+    }
+    let cpu = cpu_of(task);
+    let mut s = rq(cpu);
+    let slot = slot_of(task);
+    if s.tasks[slot].state == TaskState::Free {
+        return false;
+    }
+    s.tasks[slot].held = true;
+    true
+}
+
+/// 放掉保持位（ADR-754）。返回它之前是否真的保持着。
+///
+/// **放行不等于立刻收**：这里只清位 + 立回收牌，真正的解映射仍发生在下一个
+/// 抢占点的 `reap` 里（ADR-027 的既有契约：释放必须发生在"本 CPU 上跑的不是它"之后）。
+pub fn release_task(task: usize) -> bool {
+    if task >= MAX_TASKS_TOTAL {
+        return false;
+    }
+    let cpu = cpu_of(task);
+    let was = {
+        let mut s = rq(cpu);
+        let slot = slot_of(task);
+        let was = s.tasks[slot].held;
+        s.tasks[slot].held = false;
+        was
+    };
+    if was {
+        REAP_SIGNAL[cpu].mark();
+        mark_need(cpu);
+    }
+    was
+}
+
+/// 这个任务当前是否被保持（ADR-754）。给用例与日志用的只读查询。
+pub fn held_of(task: usize) -> bool {
+    if task >= MAX_TASKS_TOTAL {
+        return false;
+    }
+    let cpu = cpu_of(task);
+    let s = rq(cpu);
+    s.tasks[slot_of(task)].held
+}
+
 pub fn terminate_task(task: usize) -> bool {
     if task >= MAX_TASKS_TOTAL {
         return false;
@@ -473,6 +545,15 @@ pub fn terminate_task(task: usize) -> bool {
         // 常驻身份跟着槽位走，所以释放时必须清掉：否则下一个复用这条槽的任务
         // 会白白拿到豁免（ADR-061 未决 1 那条 ABA 的同一家族）。
         s.tasks[slot].resident = false;
+        // 保持位的放行点（ADR-754）：**从外面收槽**（用例读完槽之后的 `terminate_task`）。
+        // **自退出不算**——`exit_current`（`SYS_EXIT` 的内核侧）也走这条函数：它只标
+        // `Free`、把释放推迟到 `reap`。若在这里无条件清保持位，保持位会被探针自己的
+        // `exit` 当场废掉（实测：`A spawned held=true` → 退出后 `held=false` → `reap` 收走）。
+        // 所以只在"它不是本 CPU 的当前任务"时清；自退出时留着，`reap` 会跳过，
+        // 直到用例收场或显式 `release_task`。
+        if s.current != task {
+            s.tasks[slot].held = false;
+        }
         // 进程归属同理（W3 P3，ADR-073）：留着的话，复用这条槽的任务收工时会把
         // **别人的**进程线程计数减一次——那个进程就永远等不到结局。
         let dead_proc = s.tasks[slot].proc_id;
@@ -765,6 +846,18 @@ pub fn reap_skipped_no_bag() -> u32 {
     REAP_SKIPPED_NO_BAG.load(Ordering::Relaxed)
 }
 
+/// **2026-12-13（ADR-754）**：`reap` 因为保持位（`held`）而跳过一格 `Done`/`Free` 的次数。
+///
+/// 这个数存在的理由与 `reap_skipped_no_bag` 一样：**让"闸真的咬住了"可查**。
+/// 只跑绿不够——保持位若从头到尾没被 `reap` 看见过，那它可能只是"没人来收"，
+/// 而不是"被挡住了"。负样本档里它必然大于 0，正向档里也应该大于 0。
+static REAP_HELD_SKIPPED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 读「`reap` 因保持位跳过的次数」。
+pub fn reap_held_skipped() -> u32 {
+    REAP_HELD_SKIPPED.load(Ordering::Relaxed)
+}
+
 /// **2026-12-12**：`terminate_task` 把 `runs == 0` 的任务标成 `Free` 的次数，以及最后一次的**任务 id**。
 ///
 /// 为什么需要它：`reap` 只是「标 Free/Done ⇒ 撤页」的**第二半**（本轮已用 `reapNeverRan` 证明
@@ -834,7 +927,7 @@ pub fn reap(cpu: usize) -> usize {
             // ADR-233 为了读 `owned` 又取了一次 `rq(cpu)`，结果偶发消失（0/20）。
             // ADR-232 已证明「无锁 fetch_add 不干扰」—— 差别就在「有没有取锁」。
             // 所以这里把 `owned` 的遍历并进**本来就要取的那次锁**，不多取一次。
-            let (st, has_bag, _id, has_c, release_depth) = {
+            let (st, has_bag, _id, has_c, release_depth, held) = {
                 let s = rq(cpu);
                 let st = s.tasks[slot].state;
                 let n0 = s.tasks[slot].owned.n;
@@ -848,13 +941,20 @@ pub fn reap(cpu: usize) -> usize {
                 // Done 的判定带 `|| st == Done` 是因为"被杀但映射为空"也要归化成 Free，
                 // 否则槽位永远停在 Done —— 那正是 M4-1 撞过的"队列被占满"的形状。
                 (st, s.tasks[slot].owned.n > 0 || st == TaskState::Done, s.tasks[slot].id, has_c,
-                 s.tasks[slot].release_depth())
+                 s.tasks[slot].release_depth(), s.tasks[slot].held)
             };
             if st != TaskState::Free && st != TaskState::Done {
                 continue;
             }
             if release_depth != 0 {
                 REAP_SIGNAL[cpu].mark();
+                continue;
+            }
+            // **ADR-754**：内核侧握手的保持位。用例要在探针退出之后读 `.slots`，
+            // 而页一旦被这一格收走就再也读不到。保持位是**唯一**挡这里的闸——
+            // 它挡的只是"收"，不是"调度"；放行由 `release_task`/`terminate_task` 做。
+            if held {
+                REAP_HELD_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             // **2026-12-12（修正一次自己的量具错）**：这一格必须在 `!has_bag` 之**前**。
@@ -940,6 +1040,7 @@ const EMPTY_TASK: Task = Task {
     xsave_pages: 0,
     resident: false,
     never_ran: false,
+    held: false,
     proc_id: crate::proc::NO_PROC,
     as_slot: NO_ASPACE,
     #[cfg(feature = "handles")]
@@ -1628,6 +1729,7 @@ pub fn init_boot_task() {
         xsave_pages: 0,
         resident: true, // 每 CPU 的启动/空闲上下文：设计上不退出（名单见 Task::resident）
         never_ran: false, // 启动上下文已经在跑，不是首次
+        held: false,
         proc_id: crate::proc::NO_PROC,
         as_slot: NO_ASPACE,
         #[cfg(feature = "handles")]
@@ -1666,6 +1768,7 @@ pub fn init_idle_task(stack_lo: u64, stack_hi: u64, guarded: bool) {
         xsave_pages: 0,
         resident: true, // 每 CPU 的启动/空闲上下文：设计上不退出（名单见 Task::resident）
         never_ran: false, // 启动上下文已经在跑，不是首次
+        held: false,
         proc_id: crate::proc::NO_PROC,
         as_slot: NO_ASPACE,
         #[cfg(feature = "handles")]
@@ -1925,6 +2028,7 @@ pub fn init_idle() -> bool {
         xsave_pages: 0,
         resident: true, // 兜底 idle 永不退出（ADR-051）：它是"没人可换"时的最后一格
         never_ran: true, // §481：首次运行必须开窗（合成帧 rflags=0x2）
+        held: false,
         proc_id: crate::proc::NO_PROC,
         as_slot: NO_ASPACE,
         #[cfg(feature = "handles")]
@@ -2066,6 +2170,7 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
         // 「中断帧把 IF 装回来」那一步 ⇒ 自旋等门的任务（`q2_worker`）会带 IF=0 自旋，
         // tick 进不来 ⇒ `need` 不置位 ⇒ 永不换人 ⇒ 整机停摆（实测 120s HANG）。
         never_ran: true,
+        held: false,
         proc_id: crate::proc::NO_PROC,
         as_slot: NO_ASPACE,
         #[cfg(feature = "handles")]
@@ -2090,16 +2195,36 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
 /// 也就是子线程第一条用户指令看到的第一个参数（ADR-075 决策 5）。
 /// **既有调用点全部传 0** ⇒ 行为逐字不变（`t_elf_load_run` 那一族本来就不看 rdi）。
 pub fn spawn_user(entry_rip: u64, user_stack_top: u64, arg: u64, res: OwnedSet) -> Result<usize, mm::MmError> {
-    spawn_user_inner(entry_rip, user_stack_top, arg, res, false)
+    spawn_user_inner(entry_rip, user_stack_top, arg, res, false, false)
+}
+
+/// 同 [`spawn_user`]，但**发布时即处于「保持」态**（ADR-754）。
+///
+/// 保持位在**建槽的同一次持锁里**置上，所以不存在「先 Runnable 发布、再补一个
+/// `hold_task`」的抢跑窗口：SMP 上那个窗口里任务可能已经跑完、退出、被另一核的
+/// `reap` 收掉——那就把保持做成了赛跑。
+///
+/// 谁来放：用例读完 `.slots` 之后 `terminate_task`（它清保持位并按既有路径回收），
+/// 或者显式 `release_task` 再交给 `reap`。用户程序**完全不知道**这件事存在。
+pub fn spawn_user_held(entry_rip: u64, user_stack_top: u64, arg: u64, res: OwnedSet) -> Result<usize, mm::MmError> {
+    #[cfg(feature = "fault-handshake-no-hold")]
+    {
+        // 负样本（ADR-754 §5）：**保持位灌成空转**，其余一字不改。
+        return spawn_user_inner(entry_rip, user_stack_top, arg, res, false, false);
+    }
+    #[cfg(not(feature = "fault-handshake-no-hold"))]
+    {
+        spawn_user_inner(entry_rip, user_stack_top, arg, res, false, true)
+    }
 }
 
 /// 同 [`spawn_user`]，但发布时即处于 start-token 停住态（ADR-275）。
 /// `thread_create` 先补完 AS/Proc 所有权再由 16/84 号显式放行；Runnable 发布会留下 SMP 抢跑窗口。
 pub fn spawn_user_parked(entry_rip: u64, user_stack_top: u64, arg: u64, res: OwnedSet) -> Result<usize, mm::MmError> {
-    spawn_user_inner(entry_rip, user_stack_top, arg, res, true)
+    spawn_user_inner(entry_rip, user_stack_top, arg, res, true, false)
 }
 
-fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: OwnedSet, parked: bool) -> Result<usize, mm::MmError> {
+fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: OwnedSet, parked: bool, held: bool) -> Result<usize, mm::MmError> {
     let cpu = crate::arch::x86_64::cpu::self_slot();
     let win = mm::alloc_va_range(USER_STACK_VA_PAGES).ok_or(mm::MmError::OutOfMemory)?;
     let map_lo = win.0 + mm::PAGE as u64;
@@ -2172,6 +2297,7 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
         xsave_pages,
         resident: false, // 用户任务永远不进常驻名单：收尾判据对它本来就点名（ADR-050）
         never_ran: false, // 用户任务走 `user` 那条分支强制开窗，不靠这个标记
+        held,
         proc_id: crate::proc::NO_PROC,
         as_slot: NO_ASPACE,
         #[cfg(feature = "handles")]

@@ -40,6 +40,17 @@ fn unpack(lo: u64, hi: u64) -> [i32; 4] {
     ]
 }
 
+/// **ADR-754 收场**：先放保持位，再终止/等回收。
+///
+/// 两步都要：探针 `SYS_EXIT` 之后槽已经是 `Free`，此时 `terminate_task` 直接返回 false
+/// （"没东西可终止"），**只有 `release_task` 能把保持位放掉**；反过来，探针若还活着
+/// （fault 档没被调度），`terminate_task` 负责把它从队列里收干净。两步都做，收场才既
+/// 不把槽钉死在 `Free + held`，也不留一个可运行任务拖死下一条用例。
+fn retire(t: usize) {
+    let _ = crate::sched::release_task(t);
+    let _ = crate::sched::terminate_task(t);
+}
+
 /// 跑一个实例，返回 `(data_va, task)`。
 fn spawn_one(elf: &[u8], arg: u64) -> Option<(u64, usize)> {
     let loaded = match crate::sched::user::load(elf) {
@@ -50,7 +61,10 @@ fn spawn_one(elf: &[u8], arg: u64) -> Option<(u64, usize)> {
         }
     };
     let base = loaded.data_va;
-    let t = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, arg, loaded.owned) {
+    // **ADR-754**：发布即保持。用户程序写完全部槽就正常 `exit`，**不再自旋等放行**
+    // （ADR-751 那条路在 fault 档把任务留成 120s HANG）。保持位在 spawn 的同一次
+    // 持锁里置上，SMP 上也不存在"先跑完再补保持"的抢跑窗口。
+    let t = match crate::sched::spawn_user_held(loaded.entry, loaded.stack_top, arg, loaded.owned) {
         Ok(t) => t,
         Err(e) => {
             crate::log_fatal!("mlprobe: spawn_user 失败 {:?}", e);
@@ -64,9 +78,9 @@ fn t_l0_l1_mlp() -> bool {
     // ---- L1：两份容器**同时在世**，各带不同 arg
     crate::log_info!("mlp: 准备 spawn A");
     let Some((base_a, ta)) = spawn_one(MLPROBE_ELF, 1) else { return false };
-    crate::log_info!("mlp: A spawned base={:#x} t={}", base_a, ta);
+    crate::log_info!("mlp: A spawned base={:#x} t={} held={}", base_a, ta, crate::sched::held_of(ta));
     let Some((base_b, tb)) = spawn_one(MLPROBE_ELF_B, 2) else {
-        let _ = crate::sched::terminate_task(ta);
+        retire(ta);
         let _ = crate::ktests::common::drain_reap_for(ta);
         return false;
     };
@@ -129,17 +143,28 @@ fn t_l0_l1_mlp() -> bool {
     });
 
     crate::log_info!("mlp: 两个都等完了");
+    // **ADR-754**：这是一个**确定的抢占点**，专门用来让负样本非偶然地红。
+    //
+    // 正常档：两格都持着保持位，`reap` 会扫到它们并跳过（`reapHeld` 记账），页还在。
+    // 负样本档（`fault-handshake-no-hold`）：保持位从来没置上 ⇒ 这两格 `Done` + 有袋，
+    // `reap` 在这一次 yield 里就把页撤了 ⇒ 下面的读槽必失败。
+    //
+    // 没有这一步的话，"负样本红不红"取决于 tick 恰好落在哪，那又是一次靠概率的取证。
+    crate::sched::yield_now();
     // **2026-12-12**：这一行是读槽之前的最后一次快照。
     //
     // **为什么要加**：`reap` 收槽时会把 `runs` 清零（`s.tasks[slot].runs = 0`），
     // 所以后面读到的 `runs=0` 有**两种**含义：「从没跑过」与「跑过但被清了」。
     // 要区分就必须在**收之前**采样——上面 `等 B 之后` 那一行就是那个采样。
     crate::log_info!(
-        "mlp: 读槽前 A state={:?} runs={} mapped={} done_gi={}",
+        "mlp: 读槽前 A state={:?} runs={} mapped={} done_gi={} held_a={} held_b={} reapHeld={}",
         crate::sched::state_of(ta),
         crate::sched::runs_of(ta),
         crate::mm::is_mapped(base_a),
-        crate::sched::id_of(ta)
+        crate::sched::id_of(ta),
+        crate::sched::held_of(ta),
+        crate::sched::held_of(tb),
+        crate::sched::reap_held_skipped()
     );
     let slot = |base: u64, off: u64| crate::user::read_at(base + off);
     let (Some(a_lo), Some(a_hi), Some(a_det), Some(a_r), Some(a_done)) = (
@@ -168,11 +193,9 @@ fn t_l0_l1_mlp() -> bool {
             crate::sched::term_never_ran().0,
             crate::sched::term_never_ran().1
         );
-        // ADR-751: release both probes before terminating, else they spin on done==1.
-        crate::user::write_at(base_a + OFF_DONE, 2);
-        crate::user::write_at(base_b + OFF_DONE, 2);
-        let _ = crate::sched::terminate_task(ta);
-        let _ = crate::sched::terminate_task(tb);
+        // ADR-754 收场：`retire` 先放保持位再终止（见 `retire` 的注释）。
+        retire(ta);
+        retire(tb);
         let _ = crate::ktests::common::drain_reap_for(ta);
         let _ = crate::ktests::common::drain_reap_for(tb);
         return false;
@@ -185,23 +208,20 @@ fn t_l0_l1_mlp() -> bool {
         slot(base_b, OFF_DONE),
     ) else {
         crate::log_fatal!("mlprobe: B 槽读不到（base={:#x}）", base_b);
-        // ADR-751: release both probes before terminating, else they spin on done==1.
-        crate::user::write_at(base_a + OFF_DONE, 2);
-        crate::user::write_at(base_b + OFF_DONE, 2);
-        let _ = crate::sched::terminate_task(ta);
-        let _ = crate::sched::terminate_task(tb);
+        // ADR-754 收场：`retire` 先放保持位再终止（见 `retire` 的注释）。
+        retire(ta);
+        retire(tb);
         let _ = crate::ktests::common::drain_reap_for(ta);
         let _ = crate::ktests::common::drain_reap_for(tb);
         return false;
     };
-    // **ADR-751**：放行——两实例的槽都读完之后、 terminate 之前，
-    // 把用户程序的 done 从 1 改写为 2（它正在有界自旋等这一刻）。
-    // 此时任务仍是 Running，reaper 不收它，页一定还在。
-    crate::user::write_at(base_a + OFF_DONE, 2);
-    crate::user::write_at(base_b + OFF_DONE, 2);
+    // **ADR-754**：读槽之前**不需要放行**——保持位挡的是 `reap`，不是用户程序；
+    // 用户程序早在 `done.store(1)` 之后就走 `SYS_EXIT` 退出了。
+    // **ADR-751 的两行 `write_at(...,2)` 已删除**：那是给 400M 自旋发的放行信号，
+    // 自旋本身已从用户程序里删掉，再写 2 只会让 `N1（done==1）` 读不到。
     // 收尾在读槽之后
-    let _ = crate::sched::terminate_task(ta);
-    let _ = crate::sched::terminate_task(tb);
+    retire(ta);
+    retire(tb);
     let _ = crate::ktests::common::drain_reap_for(ta);
     let _ = crate::ktests::common::drain_reap_for(tb);
 
@@ -217,8 +237,8 @@ fn t_l0_l1_mlp() -> bool {
     let n4 = a_det == 1 && b_det == 1 && a_r == 3 && b_r == 3;
     // **ADR-732**：判据之后必须把两个实例收干净 —— 失败时它们可能仍 Runnable，
     // 留下可运行任务会把下一条用例（t_lazy_as_owner 等空闲）拖死（实测 HANG 链）。
-    let _ = crate::sched::terminate_task(ta);
-    let _ = crate::sched::terminate_task(tb);
+    retire(ta);
+    retire(tb);
     // **ADR-732 更正**：收尾必须做，但**不进判据**——`drain_reap_for` 有 1 秒上限，
     // 并进 ok 会让「收不干净」变成「mlp 判据失败」（整链实测 5→9 跑红，那是量具自己的账）。
     let drained = crate::ktests::common::drain_reap_for(ta)

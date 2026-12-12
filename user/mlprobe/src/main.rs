@@ -162,14 +162,12 @@ pub extern "C" fn _start(arg: u64) -> ! {
     // 实测（run-22196）：用 0 号时 `done` 槽写成了 1（探针跑完），
     // 但任务状态仍是 `Runnable` —— 0 号落进 `nosys()` 兜底，
     // 探针进了 `loop { spin_loop() }` 永远不退。
-    // **ADR-751**：先不自退 —— 测试要在容器还活着时读 `.slots`。
-    // 约定：done == 1 = 已到尾等放行；测试读完改写为 2 放行。
-    // 有界自旋（约数秒）：测试不在场时也绝不挂死。
-    let mut guard: u64 = 0;
-    while SLOTS.done.load(Ordering::Relaxed) == 1 && guard < 400_000_000 {
-        core::hint::spin_loop();
-        guard += 1;
-    }
+    //
+    // **ADR-754**：这里**不再自旋等放行**。ADR-751 的 `while done==1 && guard<400M`
+    // 在 fault 档里把任务留成不可回收态、撞 120s 超时（四条负样本全 HANG），
+    // 缩短 guard 又让正向读不到 B 槽 —— 那条路是设计张力，不是常数问题。
+    // 现在"页先别撤"由内核侧的保持位（`spawn_user_held` / `reap`）负责，
+    // 用户程序写完全部槽就正常退出，不需要知道有没有人在读。
     // SAFETY: 3 号（exit）不返回。
     unsafe { sys1(3, 0) };
     loop {
