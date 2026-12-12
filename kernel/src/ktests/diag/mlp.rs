@@ -21,6 +21,28 @@
 use crate::ktest;
 use crate::ktests::common::{MLPROBE_ELF, MLPROBE_ELF_B};
 
+/// **用例自足（T0.1 顺序暴露）**：保证 APIC 定时器在本用例之前已经跑起来。
+///
+/// 为什么 mlp 需要它：本用例要 `spawn` 两个用户任务并把 CPU 让出去，而**换人靠 tick/让位**。
+/// ktest 表顺序由链接器决定，`fault-handle-proc-count` 档里本用例排第 5 条、
+/// 排在 `t_timer`/`t_watchdog` 之前（`run-25046` 实测前一条用例的 `reap` 窗口 `tick 0→0`）：
+/// 没有 tick，两个探针一次都不会被调度（`runs=0`、槽全 0），mlp 必红，
+/// 紧接着的 `t_watchdog` 还会停住 120s。与 `t_watchdog` 同一条写法：
+/// 已经跑着就一个字都不动，只在"没跑"时补上。
+fn ensure_timer_running() {
+    use crate::arch::x86_64::apic;
+    if apic::timer_running() {
+        return;
+    }
+    let Some(s) = crate::bus::acpi::summary() else { return };
+    let Some(m) = s.madt else { return };
+    if apic::get_or_init(&m).is_err() {
+        crate::log_fatal!("mlp: APIC 起不来（定时器补不上，用户任务不会被调度）");
+        return;
+    }
+    apic::timer_start().ok();
+}
+
 /// 槽偏移（与 `user/mlprobe/src/main.rs` 的 `OFF_*` 一一对应）。
 const OFF_OUT: u64 = 8;
 const OFF_DET: u64 = 40;
@@ -76,7 +98,13 @@ fn spawn_one(elf: &[u8], arg: u64) -> Option<(u64, usize)> {
 
 fn t_l0_l1_mlp() -> bool {
     // ---- L1：两份容器**同时在世**，各带不同 arg
-    crate::log_info!("mlp: 准备 spawn A");
+    // 先补"能换人"的前提（见 `ensure_timer_running` 的注释）：本用例可能排在时钟用例之前。
+    ensure_timer_running();
+    crate::log_info!(
+        "mlp: 准备 spawn A（timer={} tick={}）",
+        crate::arch::x86_64::apic::timer_running(),
+        crate::arch::x86_64::apic::ticks()
+    );
     let Some((base_a, ta)) = spawn_one(MLPROBE_ELF, 1) else { return false };
     crate::log_info!("mlp: A spawned base={:#x} t={} held={}", base_a, ta, crate::sched::held_of(ta));
     let Some((base_b, tb)) = spawn_one(MLPROBE_ELF_B, 2) else {

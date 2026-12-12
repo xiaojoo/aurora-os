@@ -41125,3 +41125,33 @@ ADR-753 未决里已写清：packetdrill 仍是证据 blocker，队列落地 ≠
 
 方法论（第三次）：**HANG 行必须读 `*.stall.txt`**，它一句话给出"跑过几条、停在哪条、有没有退出行"。
 这次靠它把"四条都是自旋"拆成"三条自旋 + 一条顺序/定时器"，比只读串口尾部省两轮。
+
+
+**12-13 续：S1 那条查清并修掉 —— 不是自旋也不是保持位，是「mlp 排在时钟用例之前」；按 T0.1 自足补前提**
+
+上一段把 S1（`fault-handle-proc-count`）记成"另一种停住、保持 open"。接着查完了，结论与修法如下。
+
+**根因（实测，`build/run-25046.stall.txt` + 串口）**：那条 ELF 把 `t_l0_l1_mlp` 排在第 5 条，
+在 `t_timer`/`t_watchdog` 之前；前一条用例的 `reap` 窗口读到 `tick 0→0`，mlp 现场
+`A state=Runnable runs=0 mapped=true`、`reapHeld=0` —— **APIC 定时器还没起，没有 tick 就没有换人，
+两个探针一次都不会被调度**，于是 mlp 必红，紧接的 `t_watchdog` 再停住 120s。
+反证：同一特征集加 `fault-handshake-no-hold` 时 ELF 顺序不同（mlp 在时钟用例之后），三次都 20.6s 收场。
+
+**修法**：`t_l0_l1_mlp` 进来先 `ensure_timer_running()`（与 `t_watchdog` 同一条既有范式
+"用例自足，T0.1 顺序暴露"）：`timer_running()` 为真就一个字都不动；否则
+`acpi::summary().madt` → `apic::get_or_init` → `timer_start()`。正常档里定时器早就在跑
+（`handles` 档 mlp 之前 `tick 4→36`），所以这是一次空操作，只有"没 tick"的构建才补前提。
+日志同时加了 `timer/tick` 两个读数，下次这条形状再出现不用再挖。
+
+读数：
+- `fat32-probe,handles,fault-handle-proc-count` **2/2 FAIL(35)，20.8s**：`t_l0_l1_mlp -> ok`
+  （`A runs=1`、N1–N4 全 true、`held_a/held_b=true`、`reapHeld=2`）、`t_watchdog` 判据通过、
+  `t_handle_quota -> failed`（负样本本该红的那格）；
+- `handles` **2/2 PASS(33)，20.0s**（新 ELF `415fb75b54e5`）；
+- 负样本 `handles,fault-handshake-no-hold` 仍 `state=Free runs=0 mapped=false` → `A 槽读不到` → failed；
+- gates **56/56**。
+
+⇒ **四条负样本行至此全部归位**：覆盖 FAIL(35) / P7 FAIL(35) / A3 PASS(33) / S1 FAIL(35)，
+没有一条 HANG。ADR-754 §4 的表与 §7.1 已同步。
+方法论（第四次）：**"共用时恰好等于预算" + "没跑完"要先怀疑用例前置条件，不要先怀疑被测代码**——
+这条是 `stall.txt` 里"跑过几条 / 停在哪条"直接给出的，比看串口尾部快两轮。
