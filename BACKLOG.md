@@ -40929,3 +40929,24 @@ W8–W14 七格逐格 期望=实际、`[fatal]` 0 条。状态仍是 ⚠ 是因�
 - **P1-4 TCP 重传队列**：**队列算法已存在**（host-tcp `RetxQueue<const N>`，宿主 23/23），缺口是未接产品，不要重写。要裁决的是容量形态（ADR-205 曾拒 374 KiB 全量预分配）。packetdrill 是证据 blocker 而非代码 blocker，队列落地 ≠ REQ-501 达成。
 
 **状态**：等使用者裁决，未动代码、未新增 syscall 号、未改锁序、未起草新 ADR。三项都需新 ADR（编号 >=751）后才动代码。
+
+
+**12-12 P0-4 按裁决落地（ADR-751 握手范式）：正向 15/15 mlprobe ok，但负样本证红未成立，P0-4 保持 open**
+
+使用者裁决「照此移植」后实施 ADR-751 握手范式，只改 mlprobe（heapprobe 按 ADR-751 §6 单独判定，未动）：
+
+- `user/mlprobe/src/main.rs`：`done.store(1)` 后不自退，有界自旋等 `done==2`（guard 400M，计时缺席也不挂死）；
+- `kernel/src/ktests/diag/mlp.rs`：两实例槽都读完、`terminate_task` 之前 `write_at(base+OFF_DONE, 2)` 放行；收尾仍 terminate+drain（ADR-732）；
+- 重建夹具 `mlprobe.elf` / `mlprobeb.elf`（sha 从旧值变成 `C865AD13F17F4237` / `6E8D8C54C54D7208`）。
+
+**正向取证**：按握手信号「等 B 之后 A state=Runnable runs=323 mapped=true」筛出 15 跑（run-24734…24812），
+`t_l0_l1_mlp` **15/15 ok、0 红**；同一批里 heapprobe 也未红。12 跑批中曾有一次 HANG，但发生在 `t_user_sse`（与本修法无关的已知抖动），两个被测用例自己是绿的。
+
+**负样本两条都未成立（如实记，按纪律不能宣称已修）**：
+①只去掉 `write_at(...,2)` 放行 → handles 档仍 PASS（guard 本身也是保护）；
+②把 guard 改成 0（立即 exit）→ 得到 `t_sdkdemo` 处 HANG（120s），不是 mlprobe 的精确红，故障传播到别的用例。
+两条都已回退，代码恢复到正向终态；`check` 56/56。
+
+**结论**：正向强证据（15/15）、负样本未成立 ⇒ **P0-4 保持 open**。要真正关闭需要新的注入手段（让 guard 恰好在读槽前到期，或在 reap 与 read_at 之间插确定抢占点），另开切片。ADR-751 §5/§7 已据实改写。
+
+**根因定位的结论不变**：正常路径页还在、失败路径页被 reap 撤；握手把「页还在」钉死了。

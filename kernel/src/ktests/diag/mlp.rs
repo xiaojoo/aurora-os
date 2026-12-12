@@ -188,6 +188,11 @@ fn t_l0_l1_mlp() -> bool {
         let _ = crate::ktests::common::drain_reap_for(tb);
         return false;
     };
+    // **ADR-751**：放行——两实例的槽都读完之后、 terminate 之前，
+    // 把用户程序的 done 从 1 改写为 2（它正在有界自旋等这一刻）。
+    // 此时任务仍是 Running，reaper 不收它，页一定还在。
+    crate::user::write_at(base_a + OFF_DONE, 2);
+    crate::user::write_at(base_b + OFF_DONE, 2);
     // 收尾在读槽之后
     let _ = crate::sched::terminate_task(ta);
     let _ = crate::sched::terminate_task(tb);
