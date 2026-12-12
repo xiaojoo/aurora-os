@@ -129,6 +129,18 @@ fn t_l0_l1_mlp() -> bool {
     });
 
     crate::log_info!("mlp: 两个都等完了");
+    // **2026-12-12**：这一行是读槽之前的最后一次快照。
+    //
+    // **为什么要加**：`reap` 收槽时会把 `runs` 清零（`s.tasks[slot].runs = 0`），
+    // 所以后面读到的 `runs=0` 有**两种**含义：「从没跑过」与「跑过但被清了」。
+    // 要区分就必须在**收之前**采样——上面 `等 B 之后` 那一行就是那个采样。
+    crate::log_info!(
+        "mlp: 读槽前 A state={:?} runs={} mapped={} done_gi={}",
+        crate::sched::state_of(ta),
+        crate::sched::runs_of(ta),
+        crate::mm::is_mapped(base_a),
+        crate::sched::id_of(ta)
+    );
     let slot = |base: u64, off: u64| crate::user::read_at(base + off);
     let (Some(a_lo), Some(a_hi), Some(a_det), Some(a_r), Some(a_done)) = (
         slot(base_a, OFF_OUT),
