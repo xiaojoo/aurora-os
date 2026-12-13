@@ -41412,3 +41412,80 @@ ADR 候选（能让任意对齐 VA 都可大页映射，而非靠用例挑候选
 不擅自改产品代码、也不靠给用例加 cache_clear 凑绿（那会掩盖真实一致性 bug）。
 挂载用例的 损坏原子/seek原子 两格同红，疑与同一读路径相关，一并待裁决。
 改的是诊断（已还原），无代码改动；AOCI 管辖的 memory/mm.rs 未触。
+---
+
+## 2026-12-13 AuroraFS /aurora 只读产品闭环：隔离复现收口（ADR-757 提议，待裁决）
+
+承上一条「待辨」，执行选项①：三轮临时诊断跑（均已还原，跟踪工作区零 diff），
+把分歧从「缓存 vs 端口」钉死为**缓存卷键缺盘身份**，并分离出 mount 用例的第二个独立 facet。
+
+**观察跑 run-25840**（elf b58d2f33059e；诊断：打 port/data_lba，payload_lba 缓存读 vs direct() 直读）：
+`port=2 data_lba=24 root_lba=4 gen=8`；LBA25 cached16=[0,1,…,15] vs direct16=[0;16]；
+LBA33 direct16=[65,…,80]。**data_lba=24 是 mount 用例的合成值**（ktests/storage/aurorafs.rs:791），
+真 mkfs 值是 32（crates/host-aurorafs/examples/mkfs.rs:133）——产品 open 从 manifest 到 inode
+读的都是缓存里的合成元数据；端口解析无辜（port=2 与工具接线一致）。
+
+**干预跑 run-25841**（elf 8ada5e5dc0be；product open 前 cache_clear）：
+data_lba=32，缓存读=直读=字母，**product 十格全真 ⇒ true**；mount 仍红。
+
+**干预跑 run-25843**（elf d9cc19a25323；mount 裸注入后 cache_invalidate）：
+**mount 十一格全真 ⇒ true**（损坏原子/seek原子转真）；product 签名不变仍红。
+
+**还原跑 run-25842**（elf 74747c6e8695）：失败签名与诊断前 run-25839 逐格一致；check 56/56。
+
+**归因（两个独立 facet + 一个传播）**：
+1. product 红 = 页缓存命中判据 (vol,lba) 不带盘身份：AuroraFS 适配层传 vol=slot_a=0
+   （aurorafs.rs:146/329），是格式常量；mount 合成 TestDisk 与产品 mkfs 镜像在 LBA 4/5/10/11
+   重叠，24 槽 LRU 保留合成扇区，产品 open+read 整链命中（合成头 gen=8 恰配真 superblock、
+   CRC 是斜坡的）⇒ 元数据格全绿、内容格全红。违反 ADR-218 决策 1 自己的纪律。
+2. mount 损坏原子/seek原子红 = 裸注入（borrow_mut，ktests aurorafs.rs:959/975）绕过
+   BlockStore、不触发 cache_invalidate，缓存健康副本掩盖损坏。root漂移格破坏 LBA1
+   （superblock 走 read_slot 直读不经缓存）故仍绿。属测试注入建模问题，与 facet 1 独立
+   （run-25841/25843 各证其一，互不修复对方）。
+3. store ⇒ false = 纯传播：聚合器折入 mount_ok/product_ok（ktests aurorafs.rs:1225-1233）
+   但打印行不含这两项，造成「打印格全真却总判 false」。store 自身无独立失败。
+
+**老账由来**【推断，未二分】：ADR-433（2026-12-08）恢复缓存分支，验收变体是
+handles,aurorafs-rw；aurorafs-rw 不蕴含 aurorafs-ro（kernel/Cargo.toml:107），
+mount/product 用例在那次验收里没编译。产品线自此确定性红。ADR-431 草案原本用
+self.vol（每卷字段），ADR-433 恢复时落成 self.slot_a，卷身份在这一步丢失。
+
+**交付**：ADR-757 提议（docs/adr/ADR-757-AuroraFS缓存卷键带盘身份.md）——
+卷键改 disk_key() 派生指纹并域隔离（不得读盘，ADR-221 锁序教训）、ktest 带外注入必须失效、
+聚合器打印 mount/product；三条负样本 + 宿主机第二仪器。**产品代码未改，待裁决。**
+
+**没做的**：ADR-757 实现；整链复跑（本片只跑 fs-open,aurorafs-ro 单行四次）；
+Mem-to-Mem 实例级隔离（备选 A）；真机。AOCI 管辖的 memory/mm.rs 未触。
+串口留档：build/aurora-diag-observe.log、aurora-diag-intervene.log、
+aurora-diag-mountinv.log、aurora-diag-reverted.log（build/ 被 gitignore，引数以本条为准）。
+---
+
+## 2026-12-13 ADR-757 裁决采纳并实施：AuroraFS 缓存卷键带盘身份（整链进行中）
+
+裁决：决策 1/2/3 全部采纳，备选一（Block trait 每实例 nonce）保留未决。
+实现落点与全部读数记在 ADR-757 §实测结果，这里只记台账要点。
+
+**改动**（三个源文件，numstat 4/1 + 24/4 + 71/4，无新增 ktest! 登记）：
+- `vfs_ro.rs`：抽出 `disk_tag`（FAT 侧字节等价），新增 `aurora_cache_vol = 域常量 ^ disk_tag`（不读盘，ADR-221）。
+- `filesystem/aurorafs.rs`：`read_data` 缓存分支卷键 `slot_a` → `aurora_cache_vol(disk)`。
+- `ktests/storage/aurorafs.rs`：mount 三格 5 处裸注入后 `cache_invalidate()`；store 判定行 cfg 双臂补打 `挂载={}/产品={}`；pagecache 增「盘隔离」格（跨盘不串 + 同盘命中守卫）。
+
+**读数**（`fs-open,aurorafs-ro` 档）：
+- 正向 run-25845（elf 53072316fc4d）：行 **PASS(33)**，product data_lba=32 十格全真、mount 十一格全真、store 显式 挂载=true 产品=true、盘隔离=true。还原后重建 sha 逐字节一致。
+- N1 run-25846（卷键还原 slot_a）：**盘隔离=false 精确红，product 仍绿**——注入失效后 product 行对卷键失去区分力（ADR-432 同形第三次应验），区分力必须由专格承担；ADR 验收节已按实测修正。
+- N2 run-25847（去注入失效）：mount 损坏原子/seek原子 红（run-25839 签名），product 仍绿（卷键隔离独立生效的证据：基线状态下该条件 product 是红的）。
+- N3 run-25848（卷键不确定化）：盘隔离=false（同盘命中守卫抓住永-miss 空洞绿）。
+- `check 56/56`；default、bare `aurorafs`、`handles,aurorafs-rw` 三档编译通过；rw 档 aurorafs 判据全绿。
+
+**新暴露的两笔账（均非本片引入，已实测归因）**：
+1. run-25844 首跑 EXCEPTION(39)：`t_syncprobe` 处 timer tick 入口双故障（rip=on_tick+0x14，栈底溢出形），发生在任何改动代码执行之前；同 ELF 复跑即 PASS ⇒ 抖动已清除，不归因。syncprobe 栈预算与 tick 的竞争值得另案留意。
+2. **`handles,aurorafs-rw` 档 `t_q2_workload_slots` 确定性红**（`回滚不成立 va22->23(差 1)`）：同 ELF 两跑同红（run-25849/25850），stash 本片改动后 **HEAD 基线同红**（run-25851，elf a43992417750）⇒ 既有老账；该档不在判定表内，无人看守。**未修，待另立一条。** 链里 broker 老账行签名（`回滚不成立 f92170->92169(差 -1) va22->23(差 1)`）与它同形——`va22->23(差 1)` 同一族，另案一并查。
+
+**整链**：126 行判定表 **121 符合 / 5 不符合**（build/matrix-757.log，MATRIX-EXIT=1）。
+**`AuroraFS /aurora只读产品闭环: PASS(rc=33) 期望 PASS(rc=33) -> 符合`**——12-11 的 7 条老账
+本片清掉 1 条（NVMe RMW 已由 57e7850 清，余 5 条）。5 条红行全部老账原样、零新增：
+帧缓冲图案（CONTENT-MISMATCH）/ 用户通知broker（FAIL35，签名与 §239 逐字相同）/
+按键注入（FAIL35）/ 变体用时偏离中位数（CONTENT-MISMATCH，S5 行 120s HANG 与宿主负载会拉偏它）/
+S5 init服务监督（HANG 120.1s，预算楔家族）。按既有实践老账原样记录，不在本片重跑清除。
+stash 纪律：带 tag（adr757-baseline）push/apply/drop 指定 entry；他人两条旧 stash 未动。
+apply 把两个 LF 文件工作区翻成 CRLF，numstat 量级不变、重建 sha 与正向跑逐字节一致（行尾不进 ELF），git 过滤器正常。AOCI 管辖的 memory/mm.rs 未触。

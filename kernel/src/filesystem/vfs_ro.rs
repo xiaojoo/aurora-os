@@ -731,15 +731,35 @@ fn volume_fingerprint(disk: &dyn Block, bpb: &Bpb) -> u64 {
 }
 
 fn dentry_vol_id(disk: &dyn Block, bpb: &Bpb) -> u64 {
-    let k = match disk.disk_key() {
+    let k = disk_tag(disk);
+    // 混进簇几何：不同卷的 BPB 几乎一定不同
+    k ^ ((bpb.cluster_bytes as u64) << 8) ^ u64::from(bpb.clusters)
+}
+
+/// **ADR-757**：`disk_key` 的设备 tag（不含卷几何）。
+///
+/// 取值形状是既有的（`dentry_vol_id` 原样搬来）：Ahci/Virtio/Nvme 带口号，
+/// Mem/Unknown 固定。改它会动 FAT 指纹的值域。
+fn disk_tag(disk: &dyn Block) -> u64 {
+    match disk.disk_key() {
         DiskKey::Ahci(p) => 0x1000_0000u64 | u64::from(p),
         DiskKey::Virtio(p) => 0x2000_0000u64 | u64::from(p),
         DiskKey::Nvme(p) => 0x3000_0000u64 | u64::from(p),
         DiskKey::Mem => 0x4000_0000u64,
         DiskKey::Unknown => 0x5000_0000u64,
-    };
-    // 混进簇几何：不同卷的 BPB 几乎一定不同
-    k ^ ((bpb.cluster_bytes as u64) << 8) ^ u64::from(bpb.clusters)
+    }
+}
+
+/// **ADR-757**：AuroraFS 读缓存的卷键 = 设备 tag ^ 域常量。
+///
+/// `slot_a` 是格式常量（每块盘都是 0），拿它当 `cached_read` 的 `vol`
+/// 会让合成盘与产品盘在 `(vol, lba)` 上串——run-25840 实测：产品 open
+/// 整链命中挂载用例残留的合成扇区（data_lba 24≠32、斜坡≠字母、CRC 自洽）。
+/// 域常量把值域与 FAT 的 `volume_fingerprint`（FNV 乘加链）隔开；
+/// 指纹不读盘（ADR-221：读盘算指纹撞过 AHCI XFER 锁序）。
+pub(crate) fn aurora_cache_vol(disk: &dyn Block) -> u64 {
+    const AURORA_DOMAIN: u64 = 0x4155_524F_5F56_4F4C; // "AURO_VOL"
+    AURORA_DOMAIN ^ disk_tag(disk)
 }
 
 fn dentry_name_hash(name: &[u8]) -> u32 {

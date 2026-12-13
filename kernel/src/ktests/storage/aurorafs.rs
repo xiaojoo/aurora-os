@@ -957,6 +957,9 @@ fn t_aurorafs_mount() -> bool {
         Ok(aurorafs::AuroraOpened::File { mut cursor, .. }) => {
             let start = 25 * SECTOR_BYTES;
             disk.bytes.borrow_mut()[start] ^= 1;
+            // ADR-757：裸注入绕过 BlockStore，必须自己失效缓存——产品写路径自带失效，
+            // 带外注入要建模它，否则缓存里的健康副本会掩盖损坏（run-25839 实测红）。
+            crate::filesystem::vfs_ro::cache_invalidate();
             let rejected = loop {
                 match cursor.read_chunk(&disk, &mut readback) {
                     Ok(0) => break false,
@@ -965,6 +968,7 @@ fn t_aurorafs_mount() -> bool {
                 }
             };
             disk.bytes.borrow_mut()[start] = payload[0];
+            crate::filesystem::vfs_ro::cache_invalidate();
             rejected && cursor.position == 512
         }
         _ => false,
@@ -973,8 +977,10 @@ fn t_aurorafs_mount() -> bool {
         Ok(aurorafs::AuroraOpened::File { mut cursor, .. }) => {
             let offset = 26 * SECTOR_BYTES + 700 - SECTOR_BYTES;
             disk.bytes.borrow_mut()[offset] = 1;
+            crate::filesystem::vfs_ro::cache_invalidate(); // ADR-757：裸注入后失效
             let rejected = cursor.seek(&disk, 600).is_err() && cursor.position == 0;
             disk.bytes.borrow_mut()[offset] = 0;
+            crate::filesystem::vfs_ro::cache_invalidate(); // ADR-757：裸复原后失效
             rejected && cursor.seek(&disk, 600).is_ok() && cursor.position == 600
         }
         _ => false,
@@ -995,6 +1001,7 @@ fn t_aurorafs_mount() -> bool {
         Ok(aurorafs::AuroraOpened::File { mut cursor, .. }) => {
             disk.bytes.borrow_mut()[25 * SECTOR_BYTES] = payload[0];
             disk.bytes.borrow_mut()[SECTOR_BYTES] = 0;
+            crate::filesystem::vfs_ro::cache_invalidate(); // ADR-757：裸注入后失效
             loop {
                 match cursor.read_chunk(&disk, &mut readback) {
                     Ok(0) => break false,
@@ -1215,6 +1222,14 @@ fn t_aurorafs_store() -> bool {
     let ok = ok && mount_ok;
     #[cfg(feature = "aurorafs-ro")]
     let ok = ok && product_ok;
+    // ADR-757：聚合器必须打印被折进总判据的每一项——run-25839 实测
+    // 「打印格全真却总判 false」的隐藏传播排查代价。
+    #[cfg(feature = "aurorafs-ro")]
+    crate::log_info!(
+        "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} scrub={} 快照={} B树={} 挂载={} 产品={} ⇒ {}",
+        published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, scrub_ok, snapshot_ok, btree_ok, mount_ok, product_ok, ok
+    );
+    #[cfg(not(feature = "aurorafs-ro"))]
     crate::log_info!(
         "aurorafs-store: 发布={} flush={} 选择={} 失败不伪提交={} 事务={} 数据={} 对象={} 写回={} 副本={} scrub={} 快照={} B树={} ⇒ {}",
         published_ok, flush_after_publish, selected_ok, failure_ok, transaction_ok, data_ok, object_ok, writeback_ok, replica_ok, scrub_ok, snapshot_ok, btree_ok, ok
@@ -1629,11 +1644,63 @@ fn t_aurorafs_page_cache() -> bool {
     let mut back = [0u8; SECTOR_BYTES];
     let read_back = vfs_ro::cached_read(&disk, 7, 1, &mut back).is_ok();
     let w1 = wrote && read_back && back == fresh;
-    let all = r1 && r2 && r3 && w1;
-    crate::log_info!("aurorafs-pagecache: R1={} R2={} R3={} W1={} hits={}->{} ⇒ {}",
-        r1, r2, r3, w1, h0, h1, all);
+    // **盘隔离（ADR-757 承重）**：两块 `disk_key` 不同的盘、同一 LBA、不同内容，
+    // 经 `BlockStore::read_data`（缓存路径）读不得串。
+    // 负样本：卷键还原为 `slot_a`（格式常量，两盘同值）⇒ 本格红。
+    // 同盘复读必须命中 ⇒ 防「指纹让缓存永 miss」的空洞绿。
+    struct KeyedDisk {
+        bytes: core::cell::RefCell<[u8; SECTOR_BYTES * 8]>,
+        key: DiskKey,
+    }
+    impl Block for KeyedDisk {
+        fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), BlockError> {
+            if dst.is_empty() || dst.len() % SECTOR_BYTES != 0 {
+                return Err(BlockError::Refused);
+            }
+            let start = lba as usize * SECTOR_BYTES;
+            let end = start + dst.len();
+            let b = self.bytes.borrow();
+            let src = b.get(start..end).ok_or(BlockError::Refused)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), BlockError> {
+            if src.is_empty() || src.len() % SECTOR_BYTES != 0 {
+                return Err(BlockError::Refused);
+            }
+            let start = lba as usize * SECTOR_BYTES;
+            let end = start + src.len();
+            let mut b = self.bytes.borrow_mut();
+            let dst = b.get_mut(start..end).ok_or(BlockError::Refused)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        fn ensure_readable(&self) -> Result<(), BlockError> { Ok(()) }
+        fn flush(&self) -> Result<(), BlockError> { Ok(()) }
+        fn disk_key(&self) -> DiskKey { self.key }
+    }
+    vfs_ro::cache_clear();
+    let keyed_a = KeyedDisk { bytes: core::cell::RefCell::new([0xAAu8; SECTOR_BYTES * 8]), key: DiskKey::Ahci(7) };
+    let keyed_b = KeyedDisk { bytes: core::cell::RefCell::new([0xBBu8; SECTOR_BYTES * 8]), key: DiskKey::Ahci(9) };
+    let store_a = BlockStore::new(&keyed_a, 0, 1, 2, 3).expect("store_a");
+    let store_b = BlockStore::new(&keyed_b, 0, 1, 2, 3).expect("store_b");
+    let mut buf_a = [0u8; SECTOR_BYTES];
+    let mut buf_b = [0u8; SECTOR_BYTES];
+    let isolated = store_a.read_data(5, &mut buf_a).is_ok()
+        && store_b.read_data(5, &mut buf_b).is_ok()
+        && buf_a == [0xAAu8; SECTOR_BYTES]
+        && buf_b == [0xBBu8; SECTOR_BYTES];
+    let hits_before = vfs_ro::cache_stats().0;
+    let mut buf_a2 = [0u8; SECTOR_BYTES];
+    let same_disk_hit = store_a.read_data(5, &mut buf_a2).is_ok()
+        && buf_a2 == buf_a
+        && vfs_ro::cache_stats().0 > hits_before;
+    let disk_iso = isolated && same_disk_hit;
+    let all = r1 && r2 && r3 && w1 && disk_iso;
+    crate::log_info!("aurorafs-pagecache: R1={} R2={} R3={} W1={} 盘隔离={} hits={}->{} ⇒ {}",
+        r1, r2, r3, w1, disk_iso, h0, h1, all);
     if !all {
-        crate::log_fatal!("aurorafs-pagecache: 页缓存接线不对 R1={} R2={} R3={} W1={}", r1, r2, r3, w1);
+        crate::log_fatal!("aurorafs-pagecache: 页缓存接线不对 R1={} R2={} R3={} W1={} 盘隔离={}", r1, r2, r3, w1, disk_iso);
         ok = false;
     }
     ok
