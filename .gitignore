@@ -54,3 +54,8 @@ __pycache__/
 .mcp.json.backup.*
 .codex/config.toml
 .codex/config.toml.backup.*
+
+# 编辑前的 .bak-* 本机备份（agent 改文件前留的副本，从不进库）
+*.bak-*
+# 便携工具链的下载/安装完成标记
+/.tools/*.done
