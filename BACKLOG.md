@@ -41381,3 +41381,34 @@ H2/H3/H3b/H4 判据不变。
 ADR 候选（能让任意对齐 VA 都可大页映射，而非靠用例挑候选），本片未动 mm 语义、未立 ADR；
 其余 6 条老账行不在本片；ADR-756 §5 前两条仍开着。改的是 `ktests/memory/mm.rs`（用例），
 非 AOCI 管辖的 `memory/mm.rs` ⇒ 第 10 条不触发，索引未更新（无候选）。
+---
+
+## 2026-12-13 AuroraFS /aurora 只读产品闭环：归因记录（未修，待裁决）
+
+承「继续」指令查第二条老账。**只诊断、未改产品代码**（诊断日志已还原，工作区净）。
+
+**实证读数**（`fs-open,aurorafs-ro` 档，产品用例加临时诊断）：
+`aurorafs-diag: pos=600 read_ok=false first16=[0,1,2,…,15] want16=[65,66,…,80]`。
+即产品路径**完整读完 600 字节、无 Err 无早 EOF**，但拿到的是**斜坡 `[0,1,2,…]`**，
+而非夹具应有的字母 `['A','B','C',…]`。stat/seek/dup/close/写拒绝全 true（元数据路径对），
+读/尾/并发/seek冲突/readdir 全 false（凡涉数据内容者皆错）。
+
+**夹具本身是对的**：`tools/aurorafs_image_verify.py:76` 权威判据
+`expected = bytes([ord("A")+(i%26) for i in range(600)])`，`check-aurorafs-format`
+门禁绿 ⇒ 盘上 AURORA.TXT 确为字母。故**不是用例期望错，是内核产品读路径拿错了数据**。
+
+**路径对比**：`open_node_product`（fs_open.rs:285）与直读 `aurorafs::open`（aurorafs.rs:434）
+**调用同一个 open**，cursor.data_lba 同取 inode.data_lba。挂载用例用合成 `TestDisk`
+直读正确（直读seek=true）；产品用例用 `AhciDisk{port}` 走 vfs_ro 页缓存 ⇒ 斜坡。
+分歧锁定在 **AhciDisk + vfs_ro 缓存层 / automount 端口解析**，而非 open/cursor 构造。
+
+**待辨（下一步隔离复现）**：斜坡来源是 ① vfs_ro 页缓存对该 data_lba+1 返回了早序用例
+写入的 stale 斜坡（i%251），还是 ② automount 把 /aurora 解到了错误端口/世代读到别的卷。
+判别法：产品用例里同时打 cursor.data_lba/port，并对 payload_lba 各做一次缓存读与
+`store.direct()` 直读对比——若直读对、缓存读错 ⇒ 缓存一致性 bug；若两者都错 ⇒ 端口/LBA 解析 bug。
+
+**为何停在这里**：无论 ① 还是 ②，修点都在 vfs_ro 缓存一致性或 automount 语义上，
+属 ADR 管辖的产品语义（AGENTS「不改已实测语义/要改 ADR 已定语义停下来问」）。
+不擅自改产品代码、也不靠给用例加 cache_clear 凑绿（那会掩盖真实一致性 bug）。
+挂载用例的 损坏原子/seek原子 两格同红，疑与同一读路径相关，一并待裁决。
+改的是诊断（已还原），无代码改动；AOCI 管辖的 memory/mm.rs 未触。
