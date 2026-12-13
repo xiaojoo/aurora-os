@@ -3974,6 +3974,8 @@ def qmp_inject_and_shoot(
     # 已经把整屏清成黑底 ⇒ 截到全黑。锚点本身就是「图案就绪」，
     # 再等只会把证人等掉。
     shoot_settle_s: float = 0.0,
+    # **ADR-758 K1' 握手放行**：截图完成后注入放行键（仅 inject_key=False 时生效）。
+    release_after_shoot: bool = False,
 ) -> list[str]:
     """等就绪锚点或固定延迟后注入 `KBD_INJECT_CHAR`，再等 1 秒截屏。
 
@@ -4006,6 +4008,19 @@ def qmp_inject_and_shoot(
             out.append("截屏失败：" + err)
         else:
             out.append("截屏 " + shoot_path.name)
+            # **ADR-758 K1'**：screendump 已在 QEMU 内完成像素捕获，此刻才注入放行键——
+            # 内核在「D2 绿块就绪」锚点后等 make 码 0x1E，收到才 RELEASE/清黑。
+            # 注入严格后于截图 ⇒「清屏不早于截图」是因果序，不是时间预算。
+            if release_after_shoot:
+                err = qmp_input_key(port, [KBD_INJECT_CHAR], True)
+                if err:
+                    out.append("放行键注入失败（按下）：" + err)
+                time.sleep(0.05)
+                err = qmp_input_key(port, [KBD_INJECT_CHAR], False)
+                if err:
+                    out.append("放行键注入失败（抬起）：" + err)
+                else:
+                    out.append("放行键 " + repr(KBD_INJECT_CHAR) + " 已注入")
         return out
     err = qmp_input_key(port, [KBD_INJECT_CHAR], True)
     if err:
@@ -4500,20 +4515,22 @@ def check_display_d4(ppm: tuple[int, int, bytes] | str) -> list[str]:
     return bad
 
 def check_auicalc_anchors(ppm: tuple[int, int, bytes] | str) -> list[str]:
-    """**ADR-501**：G8 的宿主机侧对账 —— 验证**真实的计算器界面**。
+    """**ADR-758（替代 ADR-501 的死锚点）**：G8 宿主机侧对账 —— W14 合成终态上屏。
 
-    ## 两边各自算
+    ## 为什么不再验「计算器界面」
 
-    程序用 `aui_calc::render()` 把界面写进 64x64 表面。
-    这里**不读程序的槽**，而是按界面布局自己算采样点。
+    ADR-501 时代程序把 64x64 计算器 UI 呈现上屏；ADR-654/660/667 演进后，
+    UI 画在 240x320 表面里，六次合成的最后一次（W14）**合成到屏幕映射表面**：
+    先铺背景灰（把 UI 覆盖掉），再贴红窗，然后才有唯一一次 present。
+    **现行设计里计算器 UI 从未上屏**——旧锚点（蓝显示行/数字）锚定的是
+    ADR-667 落地那天起就不存在的状态（run-25984 逐像素证实：0/48 蓝、0 墨迹）。
 
-    ## 界面形状（`aui_calc::render` 的布局）
+    ## 现在的判据对象：present→scanout 链路
 
-    | 区域 | 颜色 |
-    |---|---|
-    | 窗口底 | 深灰 `(32,32,32)` |
-    | 显示行（顶部内区）| 蓝 `(16,48,96)` |
-    | 数字 | 白 `(224,224,224)` |
+    W14 终态（设计常量独立算出，不读内核日志）：
+    - 表面区 (0,0)-(239,319)：背景灰 `(32,32,32)`；关窗块还回下层也是灰；
+    - 红窗 (28,28)-(59,59)：纯红 `(255,0,0)`（32x32 窗口挪到 (28,28) 后的位置）；
+    - 表面区之外：纯黑（present 只搬 240x320，屏幕其余部分没人画过）。
 
     返回对账失败项（空 = 全对）。
     """
@@ -4521,39 +4538,33 @@ def check_auicalc_anchors(ppm: tuple[int, int, bytes] | str) -> list[str]:
     if isinstance(ppm, str):
         return ["screendump 取不到：" + ppm]
     w, h, px = ppm
-    if w < 64 or h < 64:
-        return [f"截屏几何 {w}x{h} 太小"]
+    if w < 320 or h < 400:
+        return [f"截屏几何 {w}x{h} 小于表面区 240x320 加余量"]
 
     def at(x: int, y: int) -> tuple[int, int, int]:
         i = (y * w + x) * 3
         return (px[i], px[i + 1], px[i + 2])
 
     BG = (32, 32, 32)
-    ACCENT = (16, 48, 96)
+    RED = (255, 0, 0)
+    BLACK = (0, 0, 0)
     want = [
-        ("窗口底(1,1)深灰", 1, 1, BG),
-        ("显示行(10,10)蓝", 10, 10, ACCENT),
-        ("显示行(40,10)蓝", 40, 10, ACCENT),
+        ("表面底(1,1)灰", 1, 1, BG),
+        ("表面底(200,300)灰", 200, 300, BG),
+        ("关窗块(60,60)灰", 60, 60, BG),
+        ("红窗(40,40)红", 40, 40, RED),
+        ("表面外(300,100)黑", 300, 100, BLACK),
+        ("表面外(640,600)黑", 640, 600, BLACK),
     ]
     for name, x, y, exp in want:
         got = at(x, y)
         if got != exp:
-            bad.append(f"{name} 像素 ({x},{y}) 是 {got}，期望 {exp}")
+            bad.append(f"G8 {name} 像素 ({x},{y}) 是 {got}，期望 {exp}")
 
-    # **结构判据**：蓝色显示行必须是一条连续的横带。
-    row_blue = sum(1 for x in range(8, 56) if at(x, 10) == ACCENT)
-    if row_blue < 40:
-        bad.append(f"显示行 y=10 只有 {row_blue}/48 个蓝像素，期望 >=40")
-
-    # 数字必须真的出现：显示行里要有浅色像素（文字墨迹）。
-    ink = 0
-    for y in range(0, 40):
-        for x in range(8, 56):
-            r, g, b = at(x, y)
-            if r > 180 and g > 180 and b > 180:
-                ink += 1
-    if ink < 3:
-        bad.append(f"显示行里只有 {ink} 个浅色像素，数字没画出来")
+    # **结构判据**：红窗必须是整块 32x32 纯红（只查单点会被局部碰巧蒙混）。
+    red = sum(1 for y in range(28, 60) for x in range(28, 60) if at(x, y) == RED)
+    if red < 1000:
+        bad.append(f"G8 红窗 (28..59)² 只有 {red}/1024 个纯红像素，期望 >=1000")
 
     return bad
 
@@ -5854,15 +5865,22 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                         _inject_notes.extend(qmp_inject_and_shoot(
                             qmp_port, _shoot, 2.5, SERIAL_LOG, "kbd: 已开 IRQ=1"))
                     elif "framebuffer" in _closure:
-                        # **ADR-364**：显示对账等"图案就绪"锚点，不用固定延迟。
+                        # **ADR-364**：显示对账等就绪锚点，不用固定延迟。
                         #
                         # 原来这里走 `qmp_inject_and_shoot(qmp_port, _shoot, 2.5)` ——
                         # 2.5 秒时内核还没跑到 `t_fb_pattern`（实测约 10 秒），
                         # 截到的是"还没画"的黑屏，于是 `check_fb_pattern` 恒红。
                         # ADR-358 把那个红误判成"OVMF GOP 缓冲 ≠ vga.vram 地址不同"，
                         # 而实测 `-vga std` 下两者**是同一块** `0x80000000`。
+                        #
+                        # **ADR-758 T2/K1'**：第一张图改锚「D2 绿块就绪」并握手放行——
+                        # 图案锚点时刻绿块还没 present（它在下一个用例里），D2 判据
+                        # 曾靠 2.5s 重截的漂移画面碰运气。现在内核打锚点后**等这张图
+                        # 拍完的放行键**才清屏，截图严格先于清屏。「fb: 图案就绪」原行
+                        # 保留，仍是 ADR-684 组合档注入的锚点。
                         _inject_notes.extend(qmp_inject_and_shoot(
-                            qmp_port, _shoot, 0.0, SERIAL_LOG, "fb: 图案就绪", inject_key=False))
+                            qmp_port, _shoot, 0.0, SERIAL_LOG, "fb: D2 绿块就绪",
+                            inject_key=False, release_after_shoot=True))
                         # **ADR-368**：D4 的像素证据要**第二张**图。
                         #
                         # 第一张拍的是 `t_fb_pattern` 的三色条（D2 的仪器）；
@@ -5894,8 +5912,11 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                             # t_kbd_inject window opens (after line 1152).
                             qmp_port, _shoot_kbd, 0.0, SERIAL_LOG,
                             "fb: 图案就绪", inject_key=True))
-                    else:
-                        _inject_notes.extend(qmp_inject_and_shoot(qmp_port, _shoot, 2.5))
+                    # **ADR-758 T1**：这里原有 `else: qmp_inject_and_shoot(qmp_port, _shoot, 2.5)`
+                    # ——ADR-364 之前的旧机制残留。它在三张锚点图拍完后再以固定延迟重截
+                    # **同一个 qmp-shot.ppm**（还顺手注入一个无人消费的 'a'），把第一张
+                    # 证据图覆盖成漂移画面（run-25881/25984 注记自证同文件拍两次）。
+                    # framebuffer-only 档的证据全部来自上面的锚点截图，此分支只毁证。
                 import threading as _th
                 _inject_thread = _th.Thread(target=_worker, name="qmp-inject", daemon=True)
                 _inject_thread.start()

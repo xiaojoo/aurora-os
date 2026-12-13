@@ -868,6 +868,44 @@ fn t_display_submit_live() -> bool {
     let moved = submit::fill_surface_and_present(slot, gen, 0x00_FF_00);
     let d2_kernel = matches!(moved, Ok(n) if n > 0);
 
+    // ---- ADR-758 K1'：D2 绿块握手窗口 ----
+    //
+    // 宿主机第一张图必须拍到「图案+绿块」共存；任何固定保持都是时序赌注
+    // （「不要睡，要同步」）。因果序：内核打锚点 → 宿主机截图 → 宿主机注入
+    // 'a' → 内核读到 make 码 0x1E 放行 → 才走 RELEASE/清黑。
+    // ps2-kbd 档不等：该档驱动认领 IRQ1，裸轮询会与驱动抢扫描码，
+    // 放行键还会污染 t_kbd_inject 的按键账目。
+    if cfg!(feature = "ps2-kbd") {
+        crate::log_info!("fb: D2 绿块就绪（ps2 档不等待，直接放行）");
+    } else {
+        // 排空控制器残留字节，防启动遗留冒充放行（有界：最多 16 次）。
+        let mut drained = 0u32;
+        while drained < 16 && crate::bus::hw::inb(0x64) & 1 != 0 {
+            let _ = crate::bus::hw::inb(0x60);
+            drained += 1;
+        }
+        crate::log_info!("fb: D2 绿块就绪（宿主机截图后注入放行）");
+        // window_cycles(500) = ~500 个 tick 的周期上界，不依赖时钟标定；TSC 恒可用。
+        let deadline = crate::clock::window_cycles(500);
+        let t0 = crate::time::tsc::now();
+        let mut by_key = false;
+        loop {
+            if crate::bus::hw::inb(0x64) & 1 != 0 && crate::bus::hw::inb(0x60) == 0x1E {
+                by_key = true;
+                break;
+            }
+            if crate::time::tsc::now().wrapping_sub(t0) >= deadline {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        crate::log_info!(
+            "fb: D2 放行 方式={} 周期={} 排空={}",
+            if by_key { "key" } else { "timeout" },
+            crate::time::tsc::now().wrapping_sub(t0), drained
+        );
+    }
+
     // ---- D6：单次 PRESENT 搬的字节数 < 整帧 1/10
     // 表面 64x64 = 4096 像素 x 4 B = 16384 B；整帧 1280x800x4 = 4 096 000 B。
     // 1/10 整帧 = 409 600 B，16384 远小于它 ⇒ 判据成立。
