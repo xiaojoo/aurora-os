@@ -1697,15 +1697,31 @@ pub fn owned_of(i: usize) -> usize {
     unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].owned.count() }
 }
 
-/// 某个任务当前的续跑点（全局下标）。None = 这个槽位没登记过任务。
+/// 某个任务当前的续跑点（全局下标）。**None = 读不到帧**：槽位下标越界、
+/// 槽位已 `Free`、或 `frame` 这一格是 0（启动上下文就从来没存过帧）。
 /// `pub` 的唯一额外理由是 M4-1 的用例：`iretq` 那五个字段没有类型系统保护，
 /// 用例要在**换入之前**把内存里的真值读回来对着看（见 main.rs 的 `user: ... frame=`）。
+///
+/// **2026-12-13（ADR-756）**：这里原先无条件 `Some(frame)`，于是"槽位刚被回收"
+/// 与"有帧"在类型上不可分：`terminate_task` 把 `frame` 清零（:544）之后，
+/// 用例拿到的 `Some(0)` 就是一个**合法解包、非法解引用**的地址，`read_volatile`
+/// 当场 `#PF cr2=0x0 err=0x0 cpu_cpl=0`。全量日志里这个签名 14 次、寄存器脚印
+/// 逐字相同（`rax=0x0 rbx=0x3`），全部落在"被杀的任务帧"这一格上。
+/// 同一个判据 `frame_rflags_of` 早已自己补了 `f == 0 ⇒ None`，现在把它提到契约层：
+/// **0 不是帧地址**，谁要读帧都必须先过这一关。
 pub fn task_frame(task: usize) -> Option<u64> {
     if task >= MAX_TASKS_TOTAL {
         return None;
     }
     // SAFETY: 只读快照，理由同 `current_of`
-    Some(unsafe { (*RQ[cpu_of(task)].data.get()).tasks[slot_of(task)].frame })
+    let (state, frame) = unsafe {
+        let t = &(*RQ[cpu_of(task)].data.get()).tasks[slot_of(task)];
+        (t.state, t.frame)
+    };
+    if state == TaskState::Free || frame == 0 {
+        return None;
+    }
+    Some(frame)
 }
 
 /// 把当前上下文登记为任务 0（启动上下文）。

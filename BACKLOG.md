@@ -41253,3 +41253,43 @@ gates **56/56**。ADR-726 的 §3 已在正文里标为被 ADR-755 取代（§1/
 **四条负样本行**：本轮依旧是 PASS/FAIL 各自归位（`S1句柄活性配额` PASS、`S1句柄进程计数不筛选` FAIL、
 `FAT32读出的镜像装上并跑通` PASS、`P7 句柄ring3读自己镜像` PASS、`FS-03` 两条 PASS）。
 设计内的 2 条 HANG（`IF 归任务就挂死`、`irq-sticky-pxis`）也都判符合。
+
+
+---
+
+## 2026-12-13 内核态 `#PF cr2=0x0` 归因：`task_frame` 把 0 当帧（ADR-756）
+
+**上一条（ADR-755 后整链）里那句"符号 = `sched::user::sys_vmo_write+0x276`"是错的，这里更正。**
+全量 § 统计：`build/run-*.log` 里 `unexpected #PF … cr2=0x0 err=0x0 cpu_cpl=0` 共 **14 次**，
+`19710 19711 21151 22072 22579 22588 22645 22715 23780 24187 24212 24592 25341 25368`。
+那 12 个 `rip` 各不相同，是因为链里每行都用各自的特性集构建 ELF，我却拿**当前**的
+`aurora-kernel` 去符号化——名字不成立，不能用。真正的同源证据是**寄存器脚印**：
+14/14 逐字相同 `cr2=0x0 rax=0x0 rbx=0x3 pf_stale_hits=0`。
+
+**根因（实测）**：`t_user_roundtrip` 在 `apic::with_interrupts(|| sched::spawn_user(...))`
+里建两条用户任务，那个窗口里 IF 是开的 ⇒ 新任务可以被 tick 立刻换上去；`bad` 从数据页取指
+⇒ 立刻 `#PF(err=0x15)` ⇒ 被杀 ⇒ `terminate_task` 把 `frame = 0`（`sched/mod.rs:544`）。
+用例"换入之前读帧"那段排在 `apic::timer_start()` 之后，于是读到的是**清零后的 0**；
+而 `task_frame()` 当时无条件 `Some(frame)`，0 被当合法帧地址递出去 ⇒ `read_volatile(0)`
+⇒ 内核态 `#PF cr2=0x0` ⇒ `[fatal]` + `dump_frame` ⇒ 整跑 `EXCEPTION(39)`。
+`rax=0x0`（那个帧地址）、`rbx=0x3`（`("bad", bad)` 那一格）、`pf_stale_hits=0`
+（**不是**探针劫持）三格逐格对上 ⇒ 上一段列的候选 ①`PF_RESUME` 劫持、②`rsp0` 残留 均排除。
+
+**修法（两层）**：`sched::task_frame` 的 `None` 从"下标越界"扩成"**读不到帧**"
+（`state == Free || frame == 0` ⇒ `None`；`frame_rflags_of` 早就自己这么绕了一次，这次提到契约层）；
+`t_user_roundtrip` 的读帧挪到 `timer_start()` 之前，万一来不及就 `log_warn` 降级、不解引用，
+并新增判据 `bad_frame_gone = task_frame(bad).is_none()` 进 `killed` 的合取。
+
+**读数**：`s2-initrd` **PASS(33) 22.0s**（`run-25370`）、`s2-initrd` **PASS(33) 34.2s**（`run-25371`）、
+`handles` **PASS(33) 20.1s**（`run-25372`），三档 `t_user_roundtrip -> ok`、
+`killed=true bad_state=Free runs=0 bad_frame_gone=true`，两帧都是 `cr2=0x0`（spawn 原值）；
+S1 负样本 `fat32-probe,handles,fault-handle-proc-count` **FAIL(35) 22.1s**（`run-25374`），
+红的仍是 `t_handle_quota -> failed`，口径未变。门禁 **56/56**。
+
+**修前/修后同一行**：`run-25368` 是 `user: good frame=… cr2=0x100103000`（已经被换入过的帧），
+`run-25370` 是 `cr2=0x0` —— 这段"换入之前"以前一直在换入之后跑，注释是对的、位置是错的。
+
+**未决**：① 这条契约变更**没有构建开关负样本**（没有 `fault-frame-keep-zero` 那一类特性，
+也没在 125 行表里加行），证人是 `bad_frame_gone=true` 四档，与 ADR-754 拿
+`fault-handshake-no-hold` 钉保持位那一套不对等；② 12 条历史现场只逐字核对了 5 条的上下文，
+其余靠寄存器脚印；③ `spawn` 窗口里新任务能被立刻换上是既有行为，本轮没动语义。

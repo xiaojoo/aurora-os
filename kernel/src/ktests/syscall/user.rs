@@ -126,20 +126,27 @@ fn t_user_roundtrip() -> bool {
         }
     };
     let bad_top = sched::kstack_top_of(bad);
-    // §199：收尾按原样放回（与 t_handle_reap 同一律）。本用例需要表走，所以照样开；
-    // 旧写法无条件 stop，把表停给了后面所有用例（第二终端的前置条件，BACKLOG §198/§199）。
-    let tick_in = apic::ticks();
-    let timer_was_running =
-        apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2)).ticks >= 2;
-    apic::timer_start().ok();
     // **换入之前**把两条用户任务的异常帧逐格读回来。这条打印不是装饰：
     // iretq 的字段没有类型系统保护，"写进去的值"与"CPU 读到的值"之间唯一的证人就是它。
     //（M4-1 第一次红的现场是 #GP(0x18)——那是"SS 选择子的 RPL 不是 3"的号码，
     // 而 `udata_sel()` 明明写的是 0x1b，所以必须看真内存里那一格是什么。）
+    //
+    // **2026-12-13（ADR-756）**：这段原先排在 `timer_start()` 之后。表一起，
+    // 从 `spawn_user` 里出来的两条新任务就立刻可被 tick 换入——只要那一次抢占落在
+    // "起表"与"读帧"之间，两条任务就先跑完（`bad` 从数据页取指 ⇒ #PF ⇒ kill ⇒
+    // `terminate_task` 把 `frame` 清零），读帧拿到 `Some(0)`，`read_volatile(0)` 就是
+    // `#PF cr2=0x0 err=0x0 cpu_cpl=0`。现场顺序（`[kill] …` → `user: good frame=…` →
+    // `[fatal]`）正是它。读帧本来就该在**任何换入之前**，所以把这段挪到起表之前：
+    // 这既是修竞态，也是让注释里那句"换入之前"第一次真的成立。
     for (name, gi) in [("good", utask), ("bad", bad)] {
         let Some(f) = sched::task_frame(gi) else {
-            crate::log_fatal!("user: {name} 任务没有帧地址");
-            return false;
+            // **ADR-756**：这一格可以是 None —— `spawn_user` 是在 `with_interrupts` 里做的，
+            // 那个窗口里 tick 就能把它换上去；`bad` 从数据页取指立刻 #PF，被杀之后
+            // `terminate_task` 把 `frame` 清零。此时"换入前的证词"已经不存在了。
+            // 处理是**降级这一行读数**，不是判红也不是把它当帧读：
+            // 把罕见竞态翻成偶发红、或者翻成内核 fatal（原先 `Some(0)` 干的），两种都不是修法。
+            crate::log_warn!("user: {name} 帧已回收（任务在 spawn 窗口里被换入过），跳过这张帧");
+            continue;
         };
         // SAFETY: f 是 spawn_user 刚写好的 23 格帧，落在它自己那条已映射的内核栈区间内
         //（`t_percpu_queues` 那条判据已经验过栈边界），这里只读不改。
@@ -158,6 +165,12 @@ fn t_user_roundtrip() -> bool {
             w[0], w[1], w[2], w[3], w[4], w[5]
         );
     }
+    // §199：收尾按原样放回（与 t_handle_reap 同一律）。本用例需要表走，所以照样开；
+    // 旧写法无条件 stop，把表停给了后面所有用例（第二终端的前置条件，BACKLOG §198/§199）。
+    let tick_in = apic::ticks();
+    let timer_was_running =
+        apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2)).ticks >= 2;
+    apic::timer_start().ok();
     // 两段窗口：先让好的那个跑完三次调用，再让坏的那个故障。
     // 分开是因为 kill 会把任务标 Done，同一个窗口里两个都要不到时间片就会互相干扰读数。
     for (i, focus) in [utask, bad].iter().enumerate() {
@@ -230,19 +243,26 @@ fn t_user_roundtrip() -> bool {
     // "被杀之后资源真的回账"不在这里判——手写镜像的 owned 只有它自己的内核栈；
     // 那条判据在 `KT_USER_POINTER` 第四档（有容器资源可还）。见 ADR-028、BACKLOG ⑫。
     let not_runnable = !matches!(sched::state_of(bad), sched::TaskState::Runnable | sched::TaskState::Running);
+    // **契约证人（ADR-756）**：被杀的任务槽被回收后 `frame` 是 0，`task_frame`
+    // 必须说"读不到"，而不是把 0 当帧地址递出去（那个 `Some(0)` 就是本条用例
+    // 之前在 1/65 跑次里把内核打成 `#PF cr2=0x0` 的地方）。`bad` 已经死透，
+    // 所以这一格今天必为 true；它红的那天就是契约被改回去了。
+    let bad_frame_gone = sched::task_frame(bad).is_none();
     let killed = user::kills() == 1
         && not_runnable
+        && bad_frame_gone
         && sched::runs_of(bad) <= 1
         // 落脚页存在且是"内核拥有、对用户开放、不可写"的一页：kill 的出口要跳的就是它
         && user::trampoline() == user::TRAMPOLINE_VA
         && mm::effective_flags(user::TRAMPOLINE_VA)
             .is_some_and(|e| e.user && e.executable && !e.writable);
     crate::log_info!(
-        "user: killed={} kills={} bad_state={:?} runs={} 落脚页用户可达={}",
+        "user: killed={} kills={} bad_state={:?} runs={} bad_frame_gone={} 落脚页用户可达={}",
         killed,
         user::kills(),
         sched::state_of(bad),
         sched::runs_of(bad),
+        bad_frame_gone,
         mm::effective_flags(user::TRAMPOLINE_VA).is_some_and(|e| e.user)
     );
     // P3a-2：把自己造的容器收干净。`utask` 跑完三次调用之后就在 ring3 里自旋，
