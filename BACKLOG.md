@@ -41339,3 +41339,45 @@ S1 负样本 `fat32-probe,handles,fault-handle-proc-count` **FAIL(35) 22.1s**（
 
 **没做的**：ADR-756 §5 另外两条（其余 9 条历史现场逐字核对、`spawn` 窗口语义）未动；
 7 条老账行不在本片处理。`mm.rs` 未改 ⇒ AOCI 第 10 条不触发，索引未更新（无候选）。
+---
+
+## 2026-12-13 修 `t_mm_huge_2m` 顺序依赖假红（NVMe 原子RMW 行转绿）
+
+**根因（诊断日志实证，非推测）**：`alloc_va_range` 只保证「窗口内无 4 KiB 叶子映射」，
+不保证「PMD 级无残留页表」。早序用例 map 过又 unmap 的 4 KiB 页会留一张**空页表**挂在
+PMD 上（`unmap` 清 PTE 但不回收中间页表，是既有且正确的缓存行为）；`is_mapped` 走到
+PTE 非 present 报「空闲」，而 `map_huge_2m` 在 PMD 级撞 present 表项 ⇒ `AlreadyMapped`。
+诊断读数：`va=0xffff8000304d0000 aligned=0x…30600000 map=Err(AlreadyMapped)`；
+`handles` 档早序（serial 0x4f3）该处 pristine ⇒ 绿，`fs-rw,nvme` 档晚序（0x3643）⇒ 红。
+原用例只保留 2 MiB 又向上取整，取整后还可能越窗——双重顺序依赖。
+
+**改了什么**（仅 `kernel/src/ktests/memory/mm.rs` 一个文件，用例侧，mm 语义一字未动）：
+H1 改为保留 16 MiB（4096 页）空闲窗口，对窗内每个 2 MiB 对齐候选试映、取第一个成功者；
+单页 n=1 在 k=0 失败时装零页、不改状态，故逐个试安全；全部失败则 frames 自然 drop 归还。
+H2/H3/H3b/H4 判据不变。
+
+**读数前后**：
+
+| 档 | 修前 | 修后 |
+|---|---|---|
+| `fs-rw,nvme` | H1=false FAIL(35)（run-25599/25698/25700） | **H1=true…H4=true PASS(33) 28.5s**（run-25703 / 终验 fcf79bb5bccb） |
+| `handles` | PASS(33) | PASS(33)（无回归） |
+
+宿主整扇区对账 `check_driver_rmw('nvme')=[]`、`ktest_row('t_nvme_rmw')=[]`；门禁 **56/56**。
+
+**整链 r4（`build/chain-mm-huge-r4.txt`）：126 行 119 符合 / 7 不符合。**
+- `NVMe 原子RMW与宿主对账: PASS → 符合`（本片目标行转绿）。
+- `A3长名与cd/pwd` 链里 EXCEPTION(39)（早期 #DF，serial 0xae）：`a3-ls-deep=["a3-shell"]=["fs-open"]`
+  **不含 handles**，本片改动在该档根本不存在；同特性单跑 **PASS(33) 20.5s**（elf 360a500caf2b）
+  ⇒ 环境抖动，记「不归因」。
+- 余 6 条为 12-11 老账原样：帧缓冲图案 / 用户通知broker / 按键注入 / 变体用时 / S5闭环 / AuroraFS闭环。
+
+**环境事故**：rustc ICE（增量目录 WinError32 共享违例）本轮多次复发；每次清
+`target/x86_64-unknown-none/debug/incremental`（可再生）后构建即正常，r4 整链零 ICE。
+行尾自查：编辑工具把本文件 272 行 LF 翻成 CRLF，已以 HEAD 为底仅替换 H1 块重建，
+终值 `git diff --numstat` 27/17、零行尾翻动、零空行夹带。
+
+**没做的 / 下一步**：mm 侧「`map_huge_2m` 遇全空中间页表时回收并替换」是一条独立的
+ADR 候选（能让任意对齐 VA 都可大页映射，而非靠用例挑候选），本片未动 mm 语义、未立 ADR；
+其余 6 条老账行不在本片；ADR-756 §5 前两条仍开着。改的是 `ktests/memory/mm.rs`（用例），
+非 AOCI 管辖的 `memory/mm.rs` ⇒ 第 10 条不触发，索引未更新（无候选）。

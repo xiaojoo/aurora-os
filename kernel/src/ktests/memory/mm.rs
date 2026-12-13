@@ -3366,28 +3366,38 @@ fn t_mm_huge_2m() -> bool {
     //
     // 用 HHDM 之外的一段 VA。`alloc_va_range` 给 4 KiB 粒度，这里手工取 2 MiB 对齐的地址。
     // 物理侧用 `phys_alloc(order=9)` 拿 2 MiB 连续帧（512 个 4 KiB 页）。
+    //
+    // **为什么保留 16 MiB 并在窗口内逐个 2 MiB 候选试映**：`alloc_va_range` 只保证
+    // 「没有 4 KiB 叶子映射」，不保证「PMD 级没有残留页表」。早序用例 map 过又 unmap 的
+    // 4 KiB 页会留下一张**空页表**挂在 PMD 上（`unmap` 清 PTE 但不回收中间页表，这是
+    // 既有且正确的缓存行为）；`is_mapped` 走到 PTE 非 present 报「空闲」，可 `map_huge_2m`
+    // 在 PMD 级撞上 present 表项 ⇒ `AlreadyMapped`。实测 `fs-rw,nvme` 档晚序运行里第一个
+    // 对齐候选 `0x…30600000` 正是这种残留空表（`handles` 档早序运行该处 pristine ⇒ 绿），
+    // 造成顺序依赖的假红。保留一段足够大的空闲窗口、对其中每个 2 MiB 对齐候选试映、
+    // 取第一个成功者，即与运行顺序/VA 布局无关地证到「存在可大页映射的对齐 VA」这一契约。
+    // 试映失败不改状态（单页 n=1 在 k=0 失败时装了零页），故逐个试是安全的。
     let mut h1 = false;
     let mut mapped_va = 0u64;
-    if let Some(va) = mm::alloc_va_range(512) {
-        let aligned_va = (va.0 + HUGE - 1) & !(HUGE - 1);
+    if let Some(va) = mm::alloc_va_range(4096) {
         if let Ok(frames) = mm::phys_alloc(9, mm::MOD_TEST) {
             let pa = frames.base();
-            core::mem::forget(frames);
-            let r = mm::map_huge_2m(
-                mm::VirtAddr(aligned_va),
-                pa,
-                HUGE,
-                mm::PageFlags::RW,
-            );
-            if let Ok(n) = r {
-                mapped_va = aligned_va;
-                // 写读一个值，证明映射可用
-                // SAFETY: 刚建立的大页映射
-                unsafe { core::ptr::write_volatile(aligned_va as *mut u64, 0x4855_4745u64) };
-                // SAFETY: 同上
-                let got = unsafe { core::ptr::read_volatile(aligned_va as *mut u64) };
-                h1 = n == 1 && got == 0x4855_4745;
+            let win_end = va.0 + 4096 * 4096;
+            let mut cand = (va.0 + HUGE - 1) & !(HUGE - 1);
+            while cand + HUGE <= win_end {
+                if let Ok(n) = mm::map_huge_2m(mm::VirtAddr(cand), pa, HUGE, mm::PageFlags::RW) {
+                    mapped_va = cand;
+                    core::mem::forget(frames);
+                    // 写读一个值，证明映射可用
+                    // SAFETY: 刚建立的大页映射
+                    unsafe { core::ptr::write_volatile(cand as *mut u64, 0x4855_4745u64) };
+                    // SAFETY: 同上
+                    let got = unsafe { core::ptr::read_volatile(cand as *mut u64) };
+                    h1 = n == 1 && got == 0x4855_4745;
+                    break;
+                }
+                cand += HUGE;
             }
+            // 若所有候选都失败，frames 在此自然 drop 归还（不 forget），不留泄漏。
         }
     }
     // **H4**：已有 4 KiB 叶子的 VA 上建大页 ⇒ HugeConflict
