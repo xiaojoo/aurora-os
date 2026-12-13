@@ -14194,6 +14194,15 @@ def do_test(timeout: int) -> int:
     hdupv, hduprc, hduplog = do_run(["fat32-probe", "handles", "fault-handle-dup-quota"], timeout)
     hdup_verdict = "FAIL" if hdupv == "FAIL" and ktest_named(hduplog, "t_handle_dup_quota") == "failed" else "CONTENT-MISMATCH"
 
+    # ADR-756 §5 补记：契约层负样本。`fault-frame-keep-zero` 把 `task_frame` 灌回
+    # "下标在界内就无条件 Some(frame)"的旧行为 ⇒ 被杀槽的 0 被当帧递出去，
+    # `t_user_roundtrip` 的契约证人 `bad_frame_gone` 必为 false ⇒ 该行必须红。
+    # 红得精确才算数：既要是 t_user_roundtrip 自己 failed，也要串口里真有 bad_frame_gone=false。
+    print("=== ADR-756 负样本：task_frame 把 0 当帧必须红 ===")
+    IMAGE.unlink(missing_ok=True)
+    fzv, fzrc, fzlog = do_run(["handles", "fault-frame-keep-zero"], timeout)
+    fz_verdict = "FAIL" if fzv == "FAIL" and ktest_named(fzlog, "t_user_roundtrip") == "failed" and "bad_frame_gone=false" in fzlog else "CONTENT-MISMATCH"
+
     print("=== S1 CSPRNG：固定块向量由宿主独立复算 ===")
     IMAGE.unlink(missing_ok=True)
     crv, crrc, crlog = do_run([], timeout)
@@ -15416,6 +15425,9 @@ def do_test(timeout: int) -> int:
         ("S1句柄撤销不筛owner必须红", hrevoke_verdict, hrevokerc, "FAIL", 35),
         ("S1句柄转移绕过配额必须红", htransfer_verdict, htransferrc, "FAIL", 35),
         ("S1句柄dup配额拒绝不得泄漏", hdup_verdict, hduprc, "FAIL", 35),
+        # ADR-756 §5 补记：契约证人 bad_frame_gone 的构建开关负样本。
+        # 与上面 S1 那七行同一律：红必须红在点名的用例上，且串口带 bad_frame_gone=false。
+        ("ADR-756零帧当帧必须红", fz_verdict, fzrc, "FAIL", 35),
         ("S1 CSPRNG块向量与宿主对账", cr_verdict, crrc, "PASS", 33),
         ("S1 CSPRNG零熵必须拒产", cn_verdict, cnrc, "PASS", 33),
         ("S1 CSPRNG重入必须升L4", crr_verdict, crrrc, "EXCEPTION", 39),
@@ -15600,6 +15612,7 @@ def do_test(timeout: int) -> int:
         "S1句柄撤销不筛owner必须红": hrevokelog,
         "S1句柄转移绕过配额必须红": htransferlog,
         "S1句柄dup配额拒绝不得泄漏": hduplog,
+        "ADR-756零帧当帧必须红": fzlog,
         "S1 CSPRNG块向量与宿主对账": crlog,
         "S1 CSPRNG零熵必须拒产": cnlog,
         "S1 CSPRNG重入必须升L4": crrlog,

@@ -41293,3 +41293,49 @@ S1 负样本 `fat32-probe,handles,fault-handle-proc-count` **FAIL(35) 22.1s**（
 也没在 125 行表里加行），证人是 `bad_frame_gone=true` 四档，与 ADR-754 拿
 `fault-handshake-no-hold` 钉保持位那一套不对等；② 12 条历史现场只逐字核对了 5 条的上下文，
 其余靠寄存器脚印；③ `spawn` 窗口里新任务能被立刻换上是既有行为，本轮没动语义。
+---
+
+## 2026-12-13 ADR-756 §5 短板补齐：`fault-frame-keep-zero` 负样本接线（判定表 125→126 行）
+
+**改了什么**（四个文件，显式文件名提交）：
+
+- `kernel/Cargo.toml`：新增 `fault-frame-keep-zero = []`（与 `fault-handshake-no-hold` 同形：
+  `#[cfg]` 不是 `cfg!`，正常构建里整段不存在，产物逐字节不变）；
+- `kernel/src/sched/mod.rs::task_frame`：负样本特性下灌回旧行为——下标在界内就无条件
+  `Some(frame)`，`Free`/0 也当帧递出去；默认分支一字未动；
+- `tools/aurora.py`：`do_test` 新增一跑（`handles,fault-frame-keep-zero`）+ 判定表新增一行
+  `ADR-756零帧当帧必须红` + logs 一条。红得精确才算数：`t_user_roundtrip -> failed`
+  **且**串口带 `bad_frame_gone=false`，否则报 CONTENT-MISMATCH；
+- `AGENTS.md`：判定表行数 125→126。
+
+**A/B 读数**（同一棵树，只差特性）：
+
+| 档 | 结果 | 用时 | 契约证人 |
+|---|---|---|---|
+| `handles,fault-frame-keep-zero`（`run-25555`） | **FAIL(35)** | 19.4s | `killed=false kills=1 bad_state=Free runs=0 bad_frame_gone=false` |
+| `handles`（`run-25556`） | **PASS(33)** | 19.4s | `killed=true … bad_frame_gone=true` |
+
+负样本档的两张"换入前"帧读数仍是 spawn 原值（`cr2=0x0`），串口无 `[fatal]` ⇒
+这一红是**契约证人红**，不是 `read_volatile(0)` 崩溃重演。门禁 **56/56**
+（`build/check-756-neg.txt`）。行尾自查：编辑工具把 `aurora.py` 里 9 行既有 CRLF 翻成 LF，
+已按 HEAD 逐行还原，`git diff --numstat` 终值 13/0（零行尾翻动）。
+
+**整链（126 行，`build/chain-756neg-r3.txt`）：118 符合 / 8 不符合。**
+
+- 新行 `ADR-756零帧当帧必须红: FAIL(rc=35) 期望 FAIL(rc=35) -> 符合`。
+- 7 条是 12-11 老账原样（帧缓冲图案 / 变体用时 / NVMe 原子RMW / 用户通知broker /
+  按键注入 / S5 init服务监督 / AuroraFS /aurora只读），行名与 `chain-755` 那轮逐字相同；
+  broker 行成因仍是 §239 已知抖动签名（`回滚不成立 f92170->92169(差 -1)`）。
+- 1 条新面孔：`覆盖未确认通知必须红` 链里 HANG(rc=-1)。**同 ELF 单跑清除**：
+  `run-25697` FAIL(35) 19.4s、`t_block_notify_core -> failed`，ELF `45ad118d5eea…`
+  与链里那一跑逐字相同 ⇒ 记"环境形状 / 不归因"。
+
+**环境事故（记给后来跑链的人）**：前两轮整链都死在同一处——`fault-no-smap` 档 rustc ICE
+（`Error writing pre-lto-bitcode file … 另一个程序正在使用此文件`，WinError 32 共享违例），
+连续 NO-BUILD 触发环境停链；当时无残留 cargo/rustc 进程，疑为外部文件锁（Defender/索引器）
+咬住增量会话目录。**处置**：清空 `target/x86_64-unknown-none/debug/incremental`
+（95.65 GB，可再生缓存，非源码），第三轮整链零 ICE 跑完。ICE 根因本片不归因，
+只记形状与有效处置。H 盘可用空间本轮 6.5 GB → 204.7 GB（回收站被清 + 本次缓存清理）。
+
+**没做的**：ADR-756 §5 另外两条（其余 9 条历史现场逐字核对、`spawn` 窗口语义）未动；
+7 条老账行不在本片处理。`mm.rs` 未改 ⇒ AOCI 第 10 条不触发，索引未更新（无候选）。

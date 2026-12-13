@@ -427,6 +427,12 @@ fault-wait-race = []
 # `reap` 收掉两格、读槽必失败，精确复现 `state=Free runs=0 mapped=false`。
 # 正常构建里整段不存在（`#[cfg]` 不是 `cfg!`，产物逐字节不变）。
 fault-handshake-no-hold = []
+# **ADR-756 负样本**：把 `task_frame` 的契约灌回旧行为——下标在界内就无条件
+# `Some(frame)`，`Free`/`frame == 0` 也当合法帧递出去。其余一字不改 ⇒
+# `t_user_roundtrip` 的契约证人 `bad_frame_gone` 必为 false（被杀槽的 0 被当帧），
+# 精确复现 `killed=false … bad_frame_gone=false`。正常构建里整段不存在
+# （`#[cfg]` 不是 `cfg!`，产物逐字节不变）。
+fault-frame-keep-zero = []
 
 
 # 负样本（M5-c③）：写命令不置 DW0 的 W 位（真驱动最容易犯的方向错）。

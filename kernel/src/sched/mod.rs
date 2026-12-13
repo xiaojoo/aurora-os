@@ -1718,10 +1718,21 @@ pub fn task_frame(task: usize) -> Option<u64> {
         let t = &(*RQ[cpu_of(task)].data.get()).tasks[slot_of(task)];
         (t.state, t.frame)
     };
-    if state == TaskState::Free || frame == 0 {
-        return None;
+    #[cfg(feature = "fault-frame-keep-zero")]
+    {
+        // 负样本（ADR-756 §5 补记）：**契约灌回旧行为**——下标在界内就无条件
+        // `Some(frame)`，`Free`/0 也当合法帧递出去，其余一字不改。
+        // 证人是 `t_user_roundtrip` 的 `bad_frame_gone`：被杀槽的 0 被当帧 ⇒ 必 false。
+        let _ = state;
+        Some(frame)
     }
-    Some(frame)
+    #[cfg(not(feature = "fault-frame-keep-zero"))]
+    {
+        if state == TaskState::Free || frame == 0 {
+            return None;
+        }
+        Some(frame)
+    }
 }
 
 /// 把当前上下文登记为任务 0（启动上下文）。

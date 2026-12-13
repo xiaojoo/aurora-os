@@ -100,5 +100,22 @@ if state == TaskState::Free || frame == 0 { return None; }
   `task_frame` 的注释。要让它"能证红"得加一个 `fault-frame-keep-zero` 之类的特性，
   再在 `tools/aurora.py` 的 125 行表里加一行——本轮没做，记在 BACKLOG 里当未决。
   这与 ADR-754 拿 `fault-handshake-no-hold` 钉保持位那一套**不对等**，是已知的短板。
+  **（2026-12-13 已补齐，见 §6 补记；判定表因此 125→126 行。）**
 - 门禁 `python tools/aurora.py check` **56/56**（含 `check-ktest-frame-baseline`、
   `check-fatal-in-pass`）。
+
+## 6 补记（2026-12-13）：构建开关负样本已补，§5 第三条短板关闭
+
+- 特性 `fault-frame-keep-zero`（`kernel/Cargo.toml`，与 `fault-handshake-no-hold` 同形：
+  `#[cfg]` 不是 `cfg!`，正常构建里整段不存在）。特性下 `task_frame` 灌回
+  "下标在界内就无条件 `Some(frame)`"的旧行为，其余一字不改。
+- 判定表新增行 `ADR-756零帧当帧必须红`（125→126 行）：`handles,fault-frame-keep-zero`
+  期望 FAIL(35)，且必须 `t_user_roundtrip -> failed` **加**串口 `bad_frame_gone=false`
+  两格同时成立，否则报 CONTENT-MISMATCH。
+- 读数：负样本 `run-25555` **FAIL(35) 19.4s**（`killed=false kills=1 bad_state=Free
+  runs=0 bad_frame_gone=false`，两张换入前帧仍是 spawn 原值、无 `[fatal]` ——
+  红在契约证人，不是崩溃重演）；正向 `handles` `run-25556` **PASS(33) 19.4s**
+  （`bad_frame_gone=true`）。门禁 56/56；整链 126 行 **118 符合 / 8 不符合**
+  （新行符合；1 条 HANG 由同 ELF 单跑清除记"不归因"，7 条为 12-11 老账原样），
+  详见 BACKLOG 同日段与 `build/chain-756neg-r3.txt`。
+- §5 前两条（其余 9 条历史现场逐字核对、`spawn` 窗口语义）仍开着，本片未动。
