@@ -20,10 +20,17 @@ use crate::ktest;
 /// 下一个 `load`（默认档就是 `t_elf_load_run`）立刻来要同一段 ⇒ `VaReserved` ——
 /// 红绿因此由链接顺序决定（ADR-718 §4 那类判据）。
 fn retire_task(t: usize) -> bool {
+    // **ADR-755**：先放保持位，再终止/等回收 —— 与 `diag/mlp.rs::retire` 同一个两步。
+    //
+    // 两步都要：程序 `SYS_EXIT` 之后槽已经是 `Free`，`terminate_task` 直接返回 false
+    // （"没东西可终止"），**只有 `release_task` 能把保持位放掉**；反过来，程序若还活着
+    // （没被调度到 / 中途崩了），`terminate_task` 负责把它从队列里收干净。
+    let released = crate::sched::release_task(t);
     let _ = crate::sched::terminate_task(t);
     let drained = crate::ktests::common::drain_reap_for(t);
     crate::log_info!(
-        "auicalc: 收尾 保留={} owned={} drained={}",
+        "auicalc: 收尾 放行={} 保留={} owned={} drained={}",
+        released,
         crate::mm::reservation_count(),
         crate::sched::owned_of(t),
         drained
@@ -150,13 +157,15 @@ fn t_auicalc_executes() -> bool {
     let injected_clicks = 0usize;
     crate::log_info!("auicalc: 预置点击={}个", injected_clicks);
 
-    let t = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned) {
+    let t = match crate::sched::spawn_user_held(loaded.entry, loaded.stack_top, 0, loaded.owned) {
         Ok(t) => t,
         Err(e) => {
-            crate::log_fatal!("auicalc: spawn_user 失败 {:?}", e);
+            crate::log_fatal!("auicalc: spawn_user_held 失败 {:?}", e);
             return false;
         }
     };
+    // **ADR-755**：发布即保持，程序写完全部槽就正常 `exit`（ADR-726 的 400M 自旋删了）。
+    crate::log_info!("auicalc: spawned t={} held={}", t, crate::sched::held_of(t));
 
     // **计时器门**（与 `elf.rs:436-452` 同一形）
     let timer_was_running = crate::arch::x86_64::apic::timer_running();
@@ -540,8 +549,7 @@ fn t_auicalc_executes() -> bool {
             crate::log_fatal!("auicalc: 无 framebuffer 时应全返 E_NOSYS(-18)，surface={} early={}", surface, present_early);
         }
         crate::log_info!("auicalc: V1={} V2={}（无显示档）⇒ {}", v1, v2, v1 && v2);
-        // **ADR-726**：放行 —— done: 1 → 2，程序随即退出（此刻槽已读完，页还活着）。
-        crate::user::write_at(loaded.data_va + 12 * 8, 2);
+        // **ADR-755**：不再往 `done` 槽写 2 放行 —— 保持位由 `retire_task` 的内核侧放行收掉。
         // **ADR-722**：先收干净再返回（见 `retire_task` 的注释）。
         let retired = retire_task(t);
         return v1 && v2 && retired;
@@ -666,8 +674,7 @@ fn t_auicalc_executes() -> bool {
     //   ③ 内核侧 `surface::destroy` ⇒ 程序退出后句柄已无效，resolve 拿不到。
     //
     // 所以**销毁必须在程序退出之前、由程序自己发起**。
-    // **ADR-726**：放行 —— done: 1 → 2，程序随即退出（此刻槽已读完，页还活着）。
-        crate::user::write_at(loaded.data_va + 12 * 8, 2);
+    // **ADR-755**：保持位由内核侧放行（`retire_task`），程序不再自旋等 2。
     // **ADR-722**：终止之后还要等回收（`drain_reap_for` 保证 `owned` 真的归零，
     // 否则容器的 VA 保留留给下一个 `load`）。
     let retired = retire_task(t);

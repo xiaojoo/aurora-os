@@ -41193,3 +41193,32 @@ A 族（5 条 HANG）与 F 族（6 条负样本没咬）**在本轮为 0**。整
 
 **方法论记账**：整链第一次跑死在 `virtio-blk`（后台进程被宿主掐掉，日志只剩 `QEMU 接线` 一行）。
 第二次改用 `Start-Process` 脱离调用 shell 才跑完 —— **长跑必须脱离工具会话，否则读数会被截在半截**。
+
+**12-13 auicalc 也改内核侧握手（ADR-755）：全仓最后一处用户侧自旋没了**
+
+来路：ADR-754 落地后全仓还剩一处"用户程序自旋等用例放行"——auicalc（ADR-726）。
+这一片把它换成与 mlprobe 同一个形状：`spawn_user_held` 发布即保持、程序 `done=1` 后**直接退出**、
+用例读完槽 `release_task` + `terminate_task` + `drain_reap_for`。
+
+**读数**：
+
+| 档 | 结果 | 用时 | auicalc 面的读数 |
+|---|---|---|---|
+| `handles` | PASS(33) ×3 | 19.3–19.4s | `held=true`、`done=0x1`、`放行=true owned=0 drained=true` |
+| `framebuffer` | PASS(33) ×2 | 20.6–20.8s | `V1..W17 全 true`、`present=307200` |
+| `framebuffer,ps2-kbd` | FAIL(35) | 49.8s | 红的是 `t_kbd_inject`；auicalc `W1..W17 全 true` |
+
+`framebuffer` 那两跑是关键：显示域 17 条判据在保持位下全 true ⇒ 换握手没动到上屏/合成路径。
+
+**两件"不是这一片造成的"要说清**（都用 stash 做了单变量 A/B）：
+
+1. `ps2-kbd` 档 auicalc `done=0x0`、`prog=25`：ADR-626 那族老问题，**修前修后逐字相同**
+   （`run-25116` 修前 / `run-25224` 修后）。唯一差别是保持位让用例在程序死后仍读得到槽 ——
+   修前全 0，修后能读到 `prog=25`，把"死在哪一步"钉下来。
+2. `t_kbd_inject` 今天在本机恒红（`窗口内没收到按键`，stats 前后不动）：stash 掉本片改动重跑，
+   `ps2-kbd` 94.8s、`framebuffer,ps2-kbd` 50.5s，红的都是同一句 ⇒ 宿主 QMP 注入那一侧。
+   **顺带一个量具事实**：`t_kbd_inject` 的窗口是 200M 轮自旋，收不到键时本身值约 90s（TCG）。
+   我一开始把"ps2-kbd 从 22s 变 110s"当成自己的回归查了两轮，真相是这条窗口在烧时间 ——
+   下次先看"是不是某个有界窗口跑满了"，再看被测代码。
+
+gates **56/56**。ADR-726 的 §3 已在正文里标为被 ADR-755 取代（§1/§2/§4 仍有效）。
