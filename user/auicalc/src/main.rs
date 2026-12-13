@@ -894,7 +894,10 @@ pub extern "C" fn _start(_arg: u64) -> ! {
 
         // 处理过事件就用新状态重画一遍（让屏上看得到变化）。
         // **ADR-630：三棵树增量重绘 —— 它第一次跑在真用户程序里。**
-        if handled > 0 {
+        // **ADR-759：重绘必须与回读同在 va>0 守卫内**——无显示档 va=-1，
+        // from_raw_parts_mut(base) 的首个像素写会回绕到近零地址必崩
+        // （run-26122 实测：fill_span+0x55，cr2=0x14303=(-1+(86*240+33)*4) 回绕）。
+        if handled > 0 && (va as i64) > 0 {
             let slice2 = unsafe { core::slice::from_raw_parts_mut(base, 240 * 320) };
             let mut t2 = aui_render::MemoryTarget::new(slice2, 240, 320, 240);
             let new_r = aui_calc::draw(area2, &calc2, 0xFF20_2020, 0xFFE0_E0E0, 0xFF40_4040);

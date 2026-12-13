@@ -41563,3 +41563,43 @@ ADR-684 组合档仍用它）；T2 第一张图改锚新行（图案+绿块共�
    0xc249af6234cd9410、宿主机同偏移算出 0xcb61c2becc9645c4，被报两次且哈希不同」。
    该行变体不含 display/aurorafs，本片改动不可达；记不归因，形状变化留档。
 AOCI 管辖文件未触。
+---
+
+## 2026-12-14 ADR-759 采纳并实施：auicalc 无显示档重绘补 va>0 守卫（整链进行中）
+
+承「继续 auicalc 无显示档那条」。**按键注入行的定性修正 + 根因修复**，全部读数在 ADR-759 §实测结果。
+
+**根因**【实测，符号化+地址对账双证】：`user/auicalc/src/main.rs:897` 的 `if handled > 0` 重绘块
+**没有 va>0 守卫**——无显示档 va=-1，`from_raw_parts_mut(base)` 首个像素写回绕到近零地址：
+kill 行 `rip=0x100003d35 cr2=0x14303 err=0x6`，rip=llvm-nm 符号化 `MemoryTarget::fill_span+0x55`，
+cr2=0x14303 恰为 `(-1+(86*240+33)*4) mod 2^64`（'5','+','3' 把显示值 0→8 的第一块 diff 像素 (33,86)）。
+ADR-504 预置按键（ps2-kbd cfg）保证 handled=3 ⇒ 重绘必执行 ⇒ **ps2-kbd 单档必崩**；
+framebuffer 档 va>0 不崩、无 ps2 无显示档 handled=0 跳过不崩。ADR-620 同族 bug 在写侧重演
+（ADR-630 重绘是其后新增代码漏了守卫）。此前按 12-12 台账记「done=0x0 抖动家族」——定性错误，已修正。
+
+**改动**：main.rs 一行守卫（+3 行注释，4/1；全 CRLF 家族，Edit LF 锚点不匹配 ⇒ 字节级替换零翻动）。
+夹具自动重建（ADR-669）：auicalc.elf sha `e2b7bdc92aa7`→`883213c94007`，include_bytes 嵌入，
+不在签名链/卷内，无三件套。
+
+**读数**：
+- ps2-kbd 单跑 run-26123（elf 4dd9ae00b98a）**PASS(33)**：done=0x1、prog=35 全程、V1=true V2=true、
+  行内容判据 `kbd: 判据 收到=97` 在。
+- framebuffer run-26124/26126（0cf1cb47a1fb）PASS，W1-W17 全真、四项宿主机对账全 OK、握手方式=key；
+  组合 run-26125（84d157a91e13）PASS——夹具变更零回归。
+- 变异 run-26127（去守卫，1fc609d71c5f）FAIL(35)，kill 签名与基线**逐字节相同**（rip/cr2/err/prog=25/done=0x0）。
+  还原重建 sha 与正向逐字节一致。check 56/56。
+
+**量具坑（新记）**：组合档跑会 unlink d4/aui 图并重拍 qmp-shot.ppm——跨跑核对 PPM 会误判假红
+（本片踩到一次 D2 五点黑的假象）；fb 单跑后立即存档 build/auicalc759-fb-{shot1,d4,aui}.ppm 复核全 OK。
+**PPM 对账必须与产生它的跑紧邻同进程**，跨跑先存档。
+
+**整链**：126 行原始 **122 符合 / 4 不符合**（build/matrix-759.log，MATRIX-EXIT=1）。
+**`按键注入与输入通路对账: PASS(rc=33) -> 符合`**——本条老账清除；帧缓冲行仍符合（ADR-758 无回归）。
+新红 `S1句柄dup配额拒绝不得泄漏`（EXCEPTION39，run-26171）：**t_syncprobe 入口双故障第二次发生**
+（与 run-25844 同签名：vector=8、cr2=rsp-0x10、rsp 同在 0x3046xxxx、rsp0=0x0），
+同 ELF `0748d28928cc` 单跑 run-26260 **FAIL(35)=该行期望判定**（syncprobe 判据=true、
+t_handle_dup_quota 按设计 failed）⇒ 同 ELF 清除，记「抖动已清除，不归因」；清除后 **123 符合 / 3 不符合**。
+余 3 条既有账：broker（§239 签名逐字同）/ 变体用时（派生 perf）/ S5 init（状态区 lba=0 哈希不符，
+**两个哈希值与上一链逐字相同**：0xc249af6234cd9410 vs 0xcb61c2becc9645c4，确定性而非随机）。
+**syncprobe 双故障已两链两档复发**（ADR-757 片 run-25844 + 本片 run-26171，均在 next t_syncprobe），
+栈预算与 tick 的竞争值得另立一条。AOCI 管辖文件未触。
