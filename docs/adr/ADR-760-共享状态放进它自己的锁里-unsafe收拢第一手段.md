@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十六片（含一片宿主补齐）
+### 2.1 已落地的二十七片（含一片宿主补齐）
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -1071,6 +1071,63 @@ miri 下各跑一遍（3 个影子 crate 里它最依赖 miri，见 §5）。
 (2) retag write of type u64`，其余 7 条仍然全绿——**只有那条"不 join 写线程"的用例抓得住它**，
 这与第七片 `Once` 的负样本是同一个道理：没有那条用例，`Relaxed` 在本机 x86 上照样全绿。
 
+**第二十七片 `boot/limine` 15 → 9：把"指针数组"变成类型，顺带推翻片 22 的一条判断**
+
+这一片的起点是**第二十二片自己写在 census 里的一句话**。当时剩下的 11 处 U2 里，
+有三处形状完全一样（modules 表、cpus 表各一处，加上更早的 framebuffer 一处）：
+
+```rust
+let p = unsafe { base.add(i).read() };   // 取第 i 个指针
+if p.is_null() { continue; }
+let f = unsafe { &*p };                  // 再解引用
+```
+
+片 22 的结论是："它们能合成 1 处（`from_raw_parts` 整表借成切片），但那样 `&*p` 会变成
+循环里的 `as_ref()`——处数不变，只是换了位置。**没有收益就不动**。"
+
+**这个判断只对了一半。** 对单个消费者来说确实收不动：把两行 unsafe 挪进一个函数，
+函数内还是两行。但三个消费者共用同一个**类型**时，情况不一样了——`unsafe` 从"每个消费者
+各写一遍"变成"类型内部写一次"：
+
+```rust
+struct PtrArray<T> { base: *const *const T, len: usize }
+
+fn new(base: *const *const T, len: usize) -> Self   // 安全函数：只存值，不解引用
+fn get(&self, i: usize) -> Option<&'static T>       // 唯一一处 unsafe
+fn iter(&self) -> impl Iterator<Item = &'static T>  // 安全
+```
+
+三处消费者（modules 2 处 + cpus 2 处 + framebuffers 1 处 = 5 处）变成 0 处，
+加上类型自身 1 处，**净 −4**。片 22 错在把"处数不变"当成了"结构不变"。
+
+`new` 是安全函数这一点顺带解决了另一件事：**空 `base` 直接退化成空数组**。
+于是"响应里指针是 NULL"在消费者那边表现为"没有元素"，而不是一次 `null.add(i)`。
+这一个决定替掉了三处 `is_null()` 早退，以及 `read_mp` 里那句"上一步已排除空指针"的注释
+——**取消一个必须靠注释维持的分支，比消掉一行 unsafe 更值**。
+
+另外两处：
+
+- `bootloader_name` 的逐字节读 + `from_raw_parts` 收进 `read_printable_bytes`（2 → 1 处块）。
+  它的三条边界（空指针、读满未见 NUL、遇到不可打印字节）在同一个 `unsafe` 块里一次交代完。
+- `release_mp_cpu` 的两个不安全块合成一个（3 → 2）。写 `extra_argument` 与用 release 语义
+  发布入口是同一件事的两半，拆成两块只是多一个声明点。
+
+**两处不动，各有硬理由**：
+
+- `path_is_initrd` **不能**并进 `read_printable_bytes`：那条路径要允许非 ASCII 字节经过
+  （limine.conf 的路径前缀可以是中文），而 `read_printable_bytes` 只收可打印 ASCII。
+  看着是同一个形状，语义不等价——**"看着像"是最容易搞错的一类合并**。
+- `mmap` 那两张表（`read_initrd` 的包含判定、`framebuffer_memmap`）动不了：类型是
+  `&[*const MemmapEntry]`，经 `BootInfo::mmap_entries` 交给 `mm`，而 `mm` 是禁改区。
+  `PtrArray` 因此不是"全部指针数组的替代品"，只是"能改的那三张表的替代品"。
+
+`release_mp_cpu` 的声明也留着：签名收 `*mut MpInfo` 是在**表达前提**（调用方必须来自 MP
+响应的 `cpus` 数组）。改收 `u64` 能让这处声明消失，但前提也从签名里消失了——
+而 `Mp::cpu_ptrs` 存整数**正是为了避免**"看起来像个合法引用"的错觉。不能一手做一手拆。
+
+读数：**738 → 732**（U2 190 → 186、U3 4 → 2），`boot/limine` 15 → 9。
+内核 src 417 → 411（产品 358 → 352）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1547,6 +1604,32 @@ ids=[0, 1, 2, 3]` 说明 `MP_SNAP` 存进了 `Once`；默认档的 `t_ap_boot_ab
 - `crates.toml` 与 `gen_baseline_snapshot.py` 的 `PACKAGES` 都登记了新 crate；
   `docs/BASELINE.md` 的 `host_tests` 1259 → 1267，`baseline-snapshot.json` 重生成
   （tests=1267 fuzz=6 checks=56）。
+
+**第二十七片（738 → 732）：六档，因为三张表的分工不同**
+
+`PtrArray` 触到的三条路在启动的不同阶段各走一次，没有任何一档能把三条都覆盖：
+
+| 档 | 结果 | ELF | 覆盖的是哪条路 |
+| --- | --- | --- | --- |
+| 默认 | 108/108 | `878191b3861e` | `read_mp`：`limine: mp present cpus=4 ... ids=[0, 1, 2, 3]` |
+| `--features handles` | 166/166 | `4af6ace2afc3` | ktest 面最宽的一组 |
+| `--features fs-open` | 198/198 | `c1fca0836211` | FAT32 多级路径 |
+| `--features s2-initrd` | 198/198 | `28e32b816285` | **modules 表**：`init_size=161592 init_sha=b6be0747323c43ea` |
+| `--features kdump` | 109/109 | `2b0ec02a9d36` | 崩溃路径 |
+| `--features framebuffer` | 177/177 | `59f766d1466b` | **framebuffers 表**：`fb: 几何 宽=1280 高=800 步长=5120 bpp=3` |
+
+三条实证值得单列，因为它们分别盯住 `PtrArray` 的一个前提：
+
+- `ids=[0, 1, 2, 3]` 与 `all_goto_null=true`：`read_mp` 改完之后，"数组里有空指针"这件事
+  变成了 `seen != count` 的**计数对账**，而不再是逐个 `is_null()` 分支。四个 LAPIC id 全部
+  读出来、且 `all_goto_null` 仍为 true，说明计数对账与原来的分支等价。
+- `init_sha=b6be0747323c43ea` 与第二十五、二十六片**一字不差**：`path_is_initrd` 一个字没改
+  （它是本片唯一"看着像但不能合"的那处），modules 表换 `PtrArray` 之后读到的还是同一份包。
+- `fb: 几何 宽=1280 高=800 步长=5120 bpp=3`：`framebuffers` 表从 `(*base).as_ref()` 换成
+  `fbs.get(0)` 之后几何不变。这一处原来有两个分支（`is_null()` 早退 + `as_ref()` 的 `None`），
+  现在只剩 `get(0)` 的 `None`——**两条失败路合成一条，而结果没变**。
+
+对账：**738 → 732**、U2 190 → 186、U3 4 → 2。内核 src 417 → 411（产品 358 → 352）。
 
 ## 6 迁移与回滚
 

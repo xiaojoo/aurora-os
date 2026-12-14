@@ -351,7 +351,12 @@ U2 = 10
 # （2 → 0，整段删除）、`ktests/security/sign` 的 `PKG_BUF`（2 → 0，整段删除）、
 # `ktests/syscall/elf` 的 `ELF_BUF`（2 → 0，整段删除）。
 # 净 −6：744-6=738、U2 189+1=190、U4 114-8+1=107。
-total = 738
+# 2026-12-14 ADR-760 第二十七片：`boot/limine` 15 → 9。三张"指针数组"表
+# （modules / cpus / framebuffers）收进 `PtrArray<T>`；`bootloader_name` 的
+# 逐字节读 + `from_raw_parts` 收进 `read_printable_bytes`；`release_mp_cpu`
+# 的两个不安全块合成一个（声明那处不动）。
+# 净 −6：738-6=732、U2 190-4=186、U3 4-2=2。
+total = 732
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -367,8 +372,8 @@ U1 = 151
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
-U2 = 190
-U3 = 4
+U2 = 186
+U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
 # 第十九片：driver/ahci 4 → 0（见上）。
@@ -421,10 +426,22 @@ U4 = 9
 [modules."boot/limine"]
 # ADR-760 第二十二片：19 → 11。`response<T>()`（1 处 unsafe fn 声明 + 3 个调用点）
 # 与 `memmap_slice()`（1 处 + 2 个调用点）改成安全函数，framebuffer 两处并一处。
-# 剩下 11 处都是"limine 协议给的裸指针数组 + 逐条解引用"：
-# modules/cpus/memmap 三张表的遍历、两处 NUL 结尾串的逐字节读、release_mp_cpu。
-U2 = 11
-U3 = 4
+#
+# ADR-760 第二十七片：11 → 7（U2）、4 → 2（U3）。剩 9 处各有不可合并的理由：
+#   166  `path_is_initrd` 逐字节读——**不能**并进 `read_printable_bytes`：那条路径要允许
+#        非 ASCII 字节经过（limine.conf 的路径前缀可以是中文），改成只收 ASCII 就不等价了。
+#   217  `read_initrd` 里 memmap 条目的 `&*e`——`mmap` 的类型是 `&[*const MemmapEntry]`，
+#        由 `BootInfo::mmap_entries` 交给 `mm`（禁改区），这张表动不了形状。
+#   311  `response<T>()` 的唯一入口，已经是最小。
+#   347  `PtrArray::get` 里那一次解引用，三张表共用。
+#   369  `read_printable_bytes` 的读 + 造切片，同一个块。
+#   552  `release_mp_cpu` 的 `unsafe fn` 声明：签名收 `*mut MpInfo` 是在**表达前提**，
+#        改收 `u64` 会让前提从签名里消失（`Mp::cpu_ptrs` 存整数正是为了避免那个错觉）。
+#   557  `release_mp_cpu` 的写后发布，两块合一。
+#   638  `memmap_slice` 的 `from_raw_parts`，已是最小。
+#   740  `framebuffer_memmap` 里 memmap 条目的 `&*e`，同 217 的理由。
+U2 = 7
+U3 = 2
 
 # ADR-760 第六片：摘要与表登记表进 `Once<T>`（启动期写一次、之后只读），
 # 两处 `UnsafeCell` 包装 + 两处 `unsafe impl Sync` + 那个手写的 `SUMMARY: AtomicU64`

@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 738 处。U1 151 · U2 190 · U3 4 · U4 107 · U5 235 · U6 51
+总计 732 处。U1 151 · U2 186 · U3 2 · U4 107 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -143,19 +143,29 @@
 > 净 −6：744−6=738；U4 114−8+1=107、U2 189+1=190。
 > 留一处没迁：`ktests/storage/fs` 的 `ELF_DISK`（1 处 U4）。`t_fat32_exec` 是一整个大函数，
 > 迁 `Scratch` 要把后半段连同嵌套闭包整体包进去，改动面与收益不成比例。
+>
+> **2026-12-14（ADR-760）第二十七片：`boot/limine` 的"指针数组"收进 `PtrArray<T>`**：
+> 这一片收的是**第二十二片自己留下的那句话**。当时 census 写着三处（203/206/512）形状一样、
+> "能合成 1 处，但那样 `&*p` 会变成循环里的 `as_ref()`——处数不变，只是换了位置。
+> 没有收益就不动"。**这个判断只对了一半**：单个消费者确实没收益，但把
+> "取第 i 个指针 + 解引用"收进一个**类型**之后，modules/cpus/framebuffers 三个消费者
+> 共用同一次 `unsafe`，于是净 −4 而不是 0。
+> 另外两处：`bootloader_name` 的逐字节读 + `from_raw_parts` 收进 `read_printable_bytes`（−1）；
+> `release_mp_cpu` 的两个不安全块合成一个（−1，声明那处不动）。
+> 净 −6：738−6=732；U2 190−4=186、U3 4−2=2。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 151 |
-| U2 | 页表、物理内存与 MMIO | 190 |
-| U3 | DMA 与设备共享内存 | 4 |
+| U2 | 页表、物理内存与 MMIO | 186 |
+| U3 | DMA 与设备共享内存 | 2 |
 | U4 | 并发共享状态与 UnsafeCell | 107 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：417 处（产品路径 358 + ktests 59）。
-> 这份分解与上表对得上：738 − 321（`user/*`）− 59（`ktests`）= 358。
+> 仅 `kernel/src` 的口径要另算：411 处（产品路径 352 + ktests 59）。
+> 这份分解与上表对得上：732 − 321（`user/*`）− 59（`ktests`）= 352。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -404,38 +414,47 @@ static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe
 
 ### boot/limine
 
-15 处（第二十二片，23 → 15）。分两类：
+9 处（第二十七片，15 → 9）。分三类：
 
-**① 只剩一条契约的出口（11 处 U2）**——都是"协议给的裸指针数组 + 逐条解引用"：
+**① 每张表一次（4 处 U2）**——"协议给的裸指针数组 + 逐条解引用"原来在三个消费者里
+各写一遍（modules 2 处、cpus 2 处、framebuffers 1 处），现在收进 `PtrArray<T>`：
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U2 | 166 | `let b = unsafe { path.add(n).read_volatile() };`（`path_is_initrd` 的逐字节读） |
-| U2 | 203 | `let p = unsafe { base.add(i).read() };`（modules 表的第 i 个指针） |
-| U2 | 206 | `let f = unsafe { &*p };`（同上，转引用） |
-| U2 | 221 | `let e = unsafe { &*e };`（memmap 条目，投影 `read_initrd` 的包含判定） |
-| U2 | 315 | `unsafe { p.load(Ordering::Relaxed).cast_const().as_ref() }`（`response` 内部唯一一处） |
-| U2 | 512 | `let info = unsafe { resp.cpus.add(i).read() };`（cpus 表） |
-| U2 | 568 | `unsafe { core::slice::from_raw_parts(base, n) }`（`memmap_slice` 内部唯一一处） |
-| U2 | 593 | `let byte = unsafe { p.add(n).read_volatile() };`（bootloader 名字的逐字节读） |
-| U2 | 603 | `core::str::from_utf8(unsafe { core::slice::from_raw_parts(p, n) })`（同上，转 `&str`） |
-| U2 | 658 | `let Some(f) = (unsafe { (*base).as_ref() })`（framebuffer 数组第 0 条） |
-| U2 | 693 | `let Some(e) = (unsafe { e.as_ref() })`（memmap 条目，`framebuffer_memmap` 的那条） |
+| U2 | 311 | `unsafe { p.load(Ordering::Relaxed).cast_const().as_ref() }`（`response` 内部唯一一处）|
+| U2 | 347 | `unsafe { (*self.base.add(i)).as_ref() }`（`PtrArray::get`，三张表共用）|
+| U2 | 369 | `unsafe { while n < max { let b = p.add(n).read_volatile(); ... } }`（`read_printable_bytes`）|
+| U2 | 638 | `unsafe { core::slice::from_raw_parts(base, n) }`（`memmap_slice` 内部唯一一处）|
 
-`response`（315）与 `memmap_slice`（568）现在是**各自唯一的 unsafe**，外面的
-`get()` 不再写 `unsafe`——这一片买到的正是这个：同一个契约不再散在七个地方。
+`PtrArray::new` 是**安全函数**——它只存 `base`/`len`，不解引用。空 `base` 直接退化成
+空数组，于是"响应里指针是 NULL"在消费者那边表现为"没有元素"，而不是一次 `null.add(i)`。
+这一个决定同时替掉了 `modules`/`framebuffers` 两处 `is_null()` 早退和 `read_mp` 里
+那句"上一步已排除空指针"的注释。
 
-**② 启动期交接协议（4 处 U3）**——`release_mp_cpu` 的声明 + 两处内部，加 `read_mp`
-里的 `&*info`。这几处不能收：写 `extra_argument` 用 `write_volatile` 是为了让它
-一定落在发布之前（编译器不能把它和下面的原子写对调），而 `goto_address` 在协议里
-是 `u64` 字段、必须借成 `AtomicU64` 才有 release 语义。**这两条都是"顺序"，
-不是"指针有效"**，所以它们留在这里，并由 `# Safety` 写明调用方义务。
+**② memmap 那两张表动不了（2 处 U2）**——`mmap` 的类型是 `&[*const MemmapEntry]`，
+经 `BootInfo::mmap_entries` 交给 `mm`（禁改区），所以 `read_initrd` 与 `framebuffer_memmap`
+里各留一处 `&*e`：
 
-剩下这 11 处里，有三处（203/206 与 512）形状一样：`ptr.add(i).read()` + `&*p`。
-它们能合成 1 处（`from_raw_parts` 整表借成切片），但那样 `&*p` 会变成循环里的
-`as_ref()`——处数不变，只是换了位置。**没有收益就不动**，这是本 ADR 反复强调的
-"别为了数字改形状"。
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U2 | 217 | `let e = unsafe { &*e };`（`read_initrd` 的包含判定）|
+| U2 | 740 | `let Some(e) = (unsafe { e.as_ref() }) else { continue };`（`framebuffer_memmap`）|
 
+**③ 一条不能合、一条不能改（1 处 U2 + 2 处 U3）**：
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U2 | 166 | `let b = unsafe { path.add(n).read_volatile() };`（`path_is_initrd` 的逐字节读）|
+| U3 | 552 | `pub unsafe fn release_mp_cpu(p: *mut MpInfo, ...)`（声明）|
+| U3 | 557 | 写 `extra_argument` + 用 release 语义发布入口（两块合一）|
+
+- `path_is_initrd` **不能**并进 `read_printable_bytes`：那条路径要允许非 ASCII 字节经过
+  （limine.conf 的路径前缀可以是中文），改成只收 ASCII 就不再等价。这是本片唯一一处
+  "看着像同一个形状，实际不能合"的地方。
+- `release_mp_cpu` 的签名收 `*mut MpInfo` 是在**表达前提**：调用方必须来自 MP 响应的
+  `cpus` 数组。改成收 `u64` 能让声明那处消失，但前提也就从签名里消失了——
+  而 `Mp::cpu_ptrs` 存整数**正是为了避免**"看起来像个合法引用"的错觉，不能一手做一手拆。
+  内部两个块合成一个是纯收益：写字段与发布是同一件事的两半，拆成两块只是多一个声明点。
 ### bus/acpi
 
 | 类别 | 行 | 形状 |

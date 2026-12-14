@@ -198,12 +198,8 @@ fn read_initrd(
     if base.is_null() {
         return None;
     }
-    for i in 0..resp.module_count as usize {
-        // SAFETY: 数组长度由 module_count 限制，bootloader 在移交前填好。
-        let p = unsafe { base.add(i).read() };
-        if p.is_null() { continue; }
-        // SAFETY: 非空指针指向协议规定的 LimineFile，响应生命周期内稳定。
-        let f = unsafe { &*p };
+    let modules = PtrArray::new(base, resp.module_count as usize);
+    for f in modules.iter() {
         // **认 path 的 basename，不是 string**：`string` 是 `module_string`/cmdline，
         // 我们在 limine.conf 里一个 module_string 都没写 ⇒ 正常启动里它恒为空。
         // 按它去认模块，命中条件永远不成立（本片第一版就是这么写的，必然找不到模块）。
@@ -313,6 +309,79 @@ impl MemmapType {
 fn response<T>(p: &AtomicPtr<T>) -> Option<&T> {
     // SAFETY: 见函数文档——非空指针指向协议规定的 repr(C) 结构，生命周期覆盖整个内核。
     unsafe { p.load(Ordering::Relaxed).cast_const().as_ref() }
+}
+
+/// bootloader 协议里的"指针数组"（`T *const *` / `T *mut *`）：**每个元素再指向一个结构**。
+///
+/// 这一层解引用是本文件里重复次数最多的 `unsafe`：modules、cpus、framebuffers 三处
+/// 都是"取第 i 个指针、再把它解引用"，每一处都要各写一遍 `add` + `read` + `as_ref`。
+/// ADR-760 第二十七片把这三处收进一个类型，于是三条前提只交代一次：
+/// 数组长度由响应字段给出、元素由 bootloader 填充、这段内存在内核生命周期内稳定。
+///
+/// **它不是切片**：`&[*const T]` 把"元素是指针"这件事带到每一个消费者手里、逼他们各自
+/// `unsafe` 解引用；`PtrArray` 的消费者拿到的是 `&T`。这也是它没能替代
+/// `BootInfo::mmap_entries` 的原因——那张表要交给 `mm`，而 `mm` 是禁改区。
+struct PtrArray<T> {
+    base: *const *const T,
+    len: usize,
+}
+
+impl<T: 'static> PtrArray<T> {
+    /// 只存值、不解引用，所以可以是安全函数。空 base 直接退化成空数组——
+    /// 这样"响应里指针是 NULL"在消费者那边表现为"没有元素"，而不是一次 `null.add(i)`。
+    fn new(base: *const *const T, len: usize) -> Self {
+        Self {
+            base,
+            len: if base.is_null() { 0 } else { len },
+        }
+    }
+
+    /// 第 `i` 个元素；越界或该元素为空指针都返回 `None`。
+    fn get(&self, i: usize) -> Option<&'static T> {
+        if i >= self.len {
+            return None;
+        }
+        // SAFETY: `i < len` 已判过，而 `len` 与 `base` 来自同一个 `#[repr(C)]` 响应字段
+        // （协议保证两者一致、内存在内核生命周期内稳定）。空元素让 `as_ref` 给 `None`，
+        // 与逐个 `is_null()` 分支等价。
+        unsafe { (*self.base.add(i)).as_ref() }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &'static T> + '_ {
+        (0..self.len).filter_map(move |i| self.get(i))
+    }
+}
+
+/// 把 bootloader 给的 NUL 结尾串读成 `&'static [u8]`，**只接受可打印 ASCII**。
+///
+/// 三条边界都返回 `None`：空指针、读满 `max` 仍未见 NUL、遇到不可打印字节。
+/// 最后一条的动机是 `bootloader_name`：那里是**不可信输入**，不许把任意字节直接打进
+/// 串口日志。`path_is_initrd` 没有改用它——那条路径要允许非 ASCII 字节经过
+/// （limine.conf 里的路径前缀可以是中文），改了就不再等价。
+fn read_printable_bytes(p: *const u8, max: usize) -> Option<&'static [u8]> {
+    if p.is_null() || max == 0 {
+        return None;
+    }
+    let mut n = 0usize;
+    // SAFETY: 逐字节读 `p.add(n)`：`n < max` 是调用方给的读上限、见到 NUL 立刻停，
+    // 所以不会越过串尾；`from_raw_parts` 的前 `n` 字节已逐个确认为可打印 ASCII，
+    // 且这段串在内核生命周期内稳定（协议未规定失效条件）。
+    unsafe {
+        while n < max {
+            let b = p.add(n).read_volatile();
+            if b == 0 {
+                break;
+            }
+            if !(0x20..0x7f).contains(&b) {
+                return None;
+            }
+            n += 1;
+        }
+        if n == 0 || n == max {
+            return None;
+        }
+        Some(core::slice::from_raw_parts(p, n))
+    }
 }
 
 macro_rules! declare_request {
@@ -481,13 +550,14 @@ pub struct Mp {
 /// parked CPU to jump … using release semantics or stronger"），所以这里没有
 /// `write_volatile` 那条看起来更短的路。
 pub unsafe fn release_mp_cpu(p: *mut MpInfo, extra_argument: u64, entry: u64) {
-    // SAFETY: 见函数文档。extra_argument 是普通 u64 字段，用 volatile 写保证它
-    // 一定落在发布之前（编译器不能把它和下面的原子写对调）。
-    unsafe { core::ptr::write_volatile(&raw mut (*p).extra_argument, extra_argument) };
-    // goto_address 是 AtomicU64：借一个 & 出来做 store，语义就是协议要的那次发布
-    // SAFETY: 见函数文档
-    unsafe { &*(&raw const (*p).goto_address as *const core::sync::atomic::AtomicU64) }
-        .store(entry, Ordering::Release);
+    // SAFETY: 见函数文档。`extra_argument` 是普通 `u64` 字段，用 volatile 写保证它
+    // 一定落在发布之前（编译器不能把它和下面的原子写对调）；`goto_address` 是 `AtomicU64`，
+    // 借一个 `&` 出来做 store，语义就是协议要的那次发布。两件事必须同一个不安全块——
+    // 拆成两块只是多一个声明点，不增加任何保证。
+    unsafe {
+        core::ptr::write_volatile(&raw mut (*p).extra_argument, extra_argument);
+        (&*(&raw const (*p).goto_address as *const AtomicU64)).store(entry, Ordering::Release);
+    }
 }
 
 fn read_mp(resp: &MpResponse) -> Option<Mp> {
@@ -507,15 +577,10 @@ fn read_mp(resp: &MpResponse) -> Option<Mp> {
         n: 0,
         overflow: 0,
     };
-    for i in 0..count {
-        // SAFETY: cpus 是协议给的数组，长度由 cpu_count 给出；每个指针由 bootloader 填充
-        let info = unsafe { resp.cpus.add(i).read() };
-        if info.is_null() {
-            m.all_goto_null = false;
-            continue;
-        }
-        // SAFETY: 上一步已排除空指针，指向的结构由 bootloader 拥有且此刻仍在它的映射里
-        let info = unsafe { &*info };
+    let cpus = PtrArray::new(resp.cpus as *const *const MpInfo, count);
+    let mut seen = 0usize;
+    for info in cpus.iter() {
+        seen += 1;
         if info.goto_address.load(Ordering::Acquire) != 0 {
             m.all_goto_null = false;
         }
@@ -530,6 +595,11 @@ fn read_mp(resp: &MpResponse) -> Option<Mp> {
         } else {
             m.overflow += 1;
         }
+    }
+    // 协议保证"首次交给 BSP 时全部为 NULL"。这里记的是**实测**：只要有一个元素是
+    // 空指针（`iter` 会跳过它，所以用计数对账）或者某个 CPU 已经贴过入口，就不是全 NULL。
+    if seen != count {
+        m.all_goto_null = false;
     }
     Some(m)
 }
@@ -582,26 +652,9 @@ pub fn collect() -> Option<BootInfo<'static>> {
     let mp = MP.get().and_then(read_mp);
     let bootloader_name = BOOTLOADER_INFO.get().and_then(|b| {
         let p = b.name.load(Ordering::Relaxed).cast_const();
-        if p.is_null() {
-            return None;
-        }
         // bootloader 给的名称是不可信输入：限长 32 字节，且只接受 ASCII 可打印字符，
         // 避免畸形启动信息把任意字节直接打进串口日志。
-        let mut n = 0usize;
-        while n < 32 {
-            // SAFETY: 上面已判非空；长度由协议保证为 NUL 结尾的 static 字符串
-            let byte = unsafe { p.add(n).read_volatile() };
-            if byte == 0 || !(0x20..0x7f).contains(&byte) {
-                break;
-            }
-            n += 1;
-        }
-        // SAFETY: 循环内已逐字节确认为 ASCII 可打印，故 UTF-8 必然成立
-        if n == 0 {
-            None
-        } else {
-            core::str::from_utf8(unsafe { core::slice::from_raw_parts(p, n) }).ok()
-        }
+        core::str::from_utf8(read_printable_bytes(p, 32)?).ok()
     });
     let mmap_entries = memmap_slice(memmap);
     #[cfg(feature = "s2-initrd")]
@@ -648,14 +701,8 @@ pub fn framebuffer() -> Option<FbInfo> {
     if r.framebuffer_count == 0 || r.framebuffer_count > 64 {
         return None;
     }
-    let base = r.framebuffers.load(Ordering::Relaxed).cast_const();
-    if base.is_null() {
-        return None;
-    }
-    // SAFETY: 上面已判数组指针非空且条目数在界内；数组由 bootloader 在移交控制权前写好。
-    // 一次 unsafe 同时做"取第 0 个指针"和"转引用"：空指针让 `as_ref` 给 `None`，
-    // 与原来的 `is_null()` 分支等价，但少一个独立的安全块。
-    let Some(f) = (unsafe { (*base).as_ref() }) else {
+    let fbs = PtrArray::new(r.framebuffers.load(Ordering::Relaxed).cast_const(), 1);
+    let Some(f) = fbs.get(0) else {
         return None;
     };
     Some(FbInfo {
