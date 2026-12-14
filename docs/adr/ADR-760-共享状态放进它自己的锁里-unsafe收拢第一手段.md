@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十片
+### 2.1 已落地的十一片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -335,6 +335,65 @@ attribute，`forbid(unsafe_code)` **连宏内部的 `allow` 都不吃**——于
 读数：`display/frame` **15 → 7**（剩 7 处全是 MMIO `volatile`），全 workspace
 **856 → 848**、U2 **218 → 210**、内核 src 口径 **591 → 583**。
 
+**第十一片 `bus/hw` 拆出 `MmioWindow`，`display/frame` 7 → 0 并进 `[forbid]`**
+
+第十片收掉 frame 的 8 处 `static mut` 之后，剩 7 处全是 MMIO `volatile`，看上去"只能等
+方案 2 的 `Mmio<T>`"。但真正的问题不是"MMIO 没有安全抽象"——`bus/hw.rs` 里的
+`MmioRegion` 早就有（`read8/16/32` 判对齐与区间，`write_slice` 判长度）。问题是 frame
+**拿不到它**：
+
+- `MmioRegion` 内含 `mm::MmioMapping`，有 `impl Drop`（drop 即解映射）；
+- `Frame::init` 被调 8 处，而 `MmioRegion::map` 每次要建约 1000 个页表项（18 ms），
+  所以窗口必须缓存（ADR-526）；
+- 缓存一个 `MmioRegion` 就得让它"drop 时不真的 drop"，ADR-526 的做法是
+  `mem::forget(region)` 然后**只缓存 base/len 两个 `u64`**——安全抽象正是在这一步丢的：
+  剩下的代码只能自己算地址、自己写 `unsafe`。
+
+第十一片把"检查 + volatile"从 `MmioRegion` 里提出一层：
+
+```rust
+pub struct MmioWindow { base: u64, len: usize }   // Copy，无 Drop
+impl MmioRegion { pub fn view(&self) -> MmioWindow }
+```
+
+`MmioWindow` 是"只有基址与长度的视图"，访问器全在它身上；存活契约写在类型文档里
+（"`base..base+len` 必须在整个存活期保持映射"），**唯一的安全构造路径是
+`MmioRegion::view()`**。
+
+"只映射一次"这件事落成了 `hw::framebuffer_window(pa, len)`：`static FRAMEBUFFER: Once<MmioWindow>`
++ `mem::forget(region)`。**这一句的位置是两次踩坑换来的**：
+
+1. 第一版把缓存写成 `static MAPPED: IrqSpinLock<Option<MmioWindow>>`（rank `RANK_VMM`），
+   放在 frame 里。`fbcon-live` 档当场红：
+   `L4 sync: 锁序违规，外层 rank=20(VMM) 本次 rank=20(VMM)`。
+   `Frame::init` 会在已持有同 rank 锁的上下文里被调——**"加锁"这件事本身就有 rank 代价**，
+   而这份缓存本来就不需要锁（启动期写一次、之后只读）。
+2. 第二版改成 `static MAPPED: Once<MmioWindow>`，`check-module-interfaces` 立刻红：
+   `display.dependencies 不符：源码多 ['once']`，且 `once.forbidden_dependencies`
+   里明写着 `display`——**display 不许依赖 once**。所以缓存的**位置**搬到了
+   `bus/hw.rs`（`pci` 本来就依赖 `once`），frame 只调 `hw::framebuffer_window()`。
+
+两次都不是代码写错，是**层间约束**在起作用：一次是锁序，一次是模块边。它们比"编译通过"
+更值钱——如果没有这两道闸，`fbcon-live` 会在真机上以"莫名重启"的形式暴露第 1 条。
+
+六个标量方法（`read8/16/32`、`write8/16/32`）由 `mmio_scalar!` 一个宏展开：
+**宏体就是这六个方法唯一的 unsafe 来源**，展开多少次都只有那两行要审。为什么不写泛型：
+`read_volatile` / `write_volatile` 没有泛型版本，用 trait 分派得写六个 `unsafe fn`，
+审计面从 2 处变 6 处——这一片的目标是缩小审计面，不是缩小行数。
+
+新增 `write_each(off, n, f)`：源是 `AtomicU32` 数组（第十片的 `BACK`），原子类型不能当
+普通内存块 `copy_nonoverlapping`，只能逐字 `f(i)` 取出来写。与 `write_slice` 同口径：
+**要么整段写，要么一个都不写**。
+
+读数：`bus/hw` U2 **7 → 4**、`display/frame` **7 → 0**（整个文件进 `[forbid]`），
+全 workspace **848 → 838**、U2 **210 → 200**、内核 src 口径 **583 → 573**。
+
+**这一片暴露一个门禁缺口（记下来，没修）**：`display` 段的 `unsafe_scope` 是 `[]`，
+但 `display/ramfb`（U2 1）与 `display/submit`（U2 2）确实还有 3 处——门禁只抓
+"登记了但源码没有"（虚报），不抓"源码有但没登记"（漏报）。今天它不影响任何判据
+（`check-unsafe` 的全量对账是双向的），但 `module-interfaces.toml` 的 `unsafe_scope`
+目前是**单向**的：不能当"这个模块还剩几处"来读。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -452,6 +511,21 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   宿主 `sendkey` 注入通路的既有问题，与本片无关，未开 ADR。
   对账：**856 → 848**、U2 218 → 210、内核 src 口径 591 → 583。
 
+- **第十一片（`MmioWindow` + frame 清零）**：`cargo check` 三档都过——默认档
+  （验证 `bus/hw.rs`）、`--features fbcon-live`（验证 frame，含新加的 `forbid`）、
+  `--features handles`（ktest 宏那条线）。
+  `aurora.unsafe_census()` ⇒ **838**；`display/frame` 从 `unsafe_sites()` 里消失；
+  `bus/hw` 剩 10（4 处 U2 + 6 处 U1 端口 I/O）。
+  实测四档：默认 `run` ⇒ **108/108、PASS**（`build/run-26285.log`）；
+  `run --features fbcon-live` ⇒ **181/182**（`build/run-26286.log`），
+  唯一 FAIL 仍是 `t_kbd_inject`（宿主 `sendkey` 注入通路的既有问题，第十片已单独立证）；
+  `run --features handles` ⇒ **166/166、PASS**（`build/run-26287.log`）；
+  `aurora.py check` ⇒ **56/56、rc=0**（`build/check-window-20261214b.log`）。
+  对账：**848 → 838**、U2 210 → 200、内核 src 口径 583 → 573。
+  负样本三条：`check-interface-change`（`module-interfaces.toml` 有改动但工作树没有 ADR
+  改动 ⇒ 红，补本节后复绿）、`display.dependencies`（源码多 `once` ⇒ 红，缓存搬进 `hw`
+  后复绿）、`check-doc-counts`（frame.rs 529 → 513 行 ⇒ 红，改文档后复绿）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -479,8 +553,12 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
    要么只能靠 Kani/真机，这件事下一片再定。
    `Once<T>` 自身还缺两件：`get_or_init(closure)`（当前调用点都是启动期一次性写，用不上）与
    `Drop`（全是 `static`，掩盖了"泛化到栈上会泄漏 `T`"这件事）；两者都还没做，也还没被需要。
-3. **MMIO 类型化（`Mmio<T>`）、字节结构 `FromBytes`、`arch/instructions.rs` 集中包装**：
-   都还没做，各自需要独立 ADR/切片；`memory/mm` 的 105 处要等这些前置。
+3. **MMIO 类型化**：第十一片落地了它的**底座** `MmioWindow`（带检查的窗口视图，
+   六个标量方法 + 两个批量写）。还缺的是"寄存器位域"那层——`ReadWrite<u32, AhciPortReg::Register>`
+   这种按寄存器拆类型、自带保留位检查的写法，要等第一个真需要它的驱动（`driver/ahci` 现在
+   走的是 `MmioRegion::read32` + 自己的 `const` 偏移，够用但没类型保护）。
+   字节结构 `FromBytes`、`arch/instructions.rs` 集中包装都还没做，各自要独立切片；
+   `memory/mm` 的 105 处要等这些前置。
 4. **`check-unsafe` 现在有三层**：双向精确对账（增一处也红）、`[forbid]` 清单、`[deny]` 清单
    （后两者都核"文件存在 + 属性在位 + 普查为 0"）。还缺的是**自动化**："某模块在普查里降到 0
    时自动把它加进清单"目前靠人记，漏了不会有人发现（门禁只保证"加了的不许回来"，

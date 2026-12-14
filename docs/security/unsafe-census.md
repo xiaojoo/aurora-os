@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 848 处。U1 159 · U2 210 · U3 13 · U4 180 · U5 235 · U6 51
+总计 838 处。U1 159 · U2 200 · U3 13 · U4 180 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -20,14 +20,14 @@
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
-| U2 | 页表、物理内存与 MMIO | 210 |
+| U2 | 页表、物理内存与 MMIO | 200 |
 | U3 | DMA 与设备共享内存 | 13 |
 | U4 | 并发共享状态与 UnsafeCell | 180 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：583 处（产品路径 520 + ktests 63）。两个数不是一回事，
+> 仅 `kernel/src` 的口径要另算：573 处（产品路径 510 + ktests 63）。两个数不是一回事，
 > 历史上 531 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"。
 
 ### capability/handle
@@ -223,15 +223,26 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U2 | 58 | `Ok(unsafe { core::ptr::read_volatile((self.base() + off as u64) as *const u8) }) } ` |
-| U2 | 63 | `Ok(unsafe { core::ptr::read_volatile((self.base() + off as u64) as *const u16) }) } ` |
-| U2 | 68 | `Ok(unsafe { core::ptr::read_volatile((self.base() + off as u64) as *const u32) }) } ` |
-| U2 | 74 | `unsafe { core::ptr::write_volatile((self.base() + off as u64) as *mut u16, v) }; Ok(()) }` |
-| U2 | 81 | `unsafe { core::ptr::write_volatile((self.base() + off as u64) as *mut u8, v) }; Ok(()) }` |
-| U2 | 88 | `unsafe { core::ptr::write_volatile((self.base() + off as u64) as *mut u32, v) }; Ok(()) }` |
-| U2 | 103 | `unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), (self.base() + off as u64) as *mut u32, src.len()); }` |
-| U1 | 116 | `unsafe { core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags))` |
-| U1 | 124 | `unsafe { core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags))` |
+| U2 | 44 | `Ok(unsafe { core::ptr::read_volatile((self.base + off as u64) as *const $t) })` —— `mmio_scalar!` 宏体 |
+| U2 | 51 | `unsafe { core::ptr::write_volatile((self.base + off as u64) as *mut $t, v) }` —— 同一个宏体 |
+| U2 | 92 | `unsafe { core::ptr::copy_nonoverlapping(...) }` —— `write_slice`，整行 memcpy |
+| U2 | 109 | `unsafe { let dst = ...; for i in 0..n { write_volatile(...) } }` —— `write_each`，逐像素写 |
+| U1 | 189 | `out dx, al`（端口 I/O） |
+| U1 | 198 | `in al, dx` |
+| U1 | 207 | `out dx, ax` |
+| U1 | 216 | `in ax, dx` |
+| U1 | 224 | `out dx, eax` |
+| U1 | 232 | `in eax, dx` |
+
+**ADR-760 第十一片：U2 7 → 4。** 原来 `read8/16/32`、`write8/16/32` 六个方法各带一个
+`unsafe`（六份一模一样的指针换算），现在折进 `mmio_scalar!` 一个宏——**宏体只有十行，
+它是这六个方法唯一的 unsafe 来源**，展开多少次都只有这一处需要审。
+
+为什么不写泛型：`read_volatile` / `write_volatile` 没有泛型版本，用 trait 分派得写
+六个 `unsafe fn`，审计面反而从 2 处变成 6 处。宏在这里是"少一处要用眼睛看的地方"。
+
+新增 `write_each` 是给帧缓冲一行用的：源是 `AtomicU32` 数组，不能当内存块
+`copy_nonoverlapping`（原子类型不是普通内存），只能逐字取出来写。
 
 ### bus/pci
 
@@ -267,30 +278,17 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 | U1 | 30 | `unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags)) }` |
 | U1 | 37 | `unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) };` |
 
-### display/frame
+**display/frame（ADR-760 第十片 15 → 7，第十一片 7 → 0，已进 `[forbid]`）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U2 | 313 | `write_volatile(.. as *mut u8, v)` —— `write_u8`，写显存 |
-| U2 | 319 | `write_volatile(.. as *mut u16, v)` —— `write_u16` |
-| U2 | 325 | `write_volatile(.. as *mut u32, v)` —— `write_u32` |
-| U2 | 331 | `read_volatile(.. as *const u8)` —— `read_u8` |
-| U2 | 336 | `read_volatile(.. as *const u16)` —— `read_u16` |
-| U2 | 341 | `read_volatile(.. as *const u32)` —— `read_u32` |
-| U2 | 353 | `write_volatile(dst.add(i), ..)` —— `write_row`，把一行逐像素搬到显存 |
+原来的 15 处分两段走的：8 处是 `static mut BACK / ROW_DIRTY / DIRTY_LO / DIRTY_HI` 的读写
+（第十片改成 `AtomicU32 / AtomicBool / AtomicUsize`，Relaxed 在 x86 上就是普通 `mov`），
+剩 7 处是 MMIO 的 `volatile` 读写（第十一片全部改走 `crate::hw::MmioWindow`）。
 
-**ADR-760 第十片：15 → 7。** 原来的 8 处是 `static mut BACK / ROW_DIRTY / DIRTY_LO / DIRTY_HI`
-的读写，改成 `AtomicU32` / `AtomicBool` / `AtomicUsize`（`Relaxed`）后全部消失——
-x86 上 Relaxed 的 load/store 就是普通 `mov`，**逐像素绘制不会因为"安全化"变慢**
-（这是这里不用 `IrqSpinLock` 的唯一理由：滚动一屏是 100 万次写，逐次 `cli` + CAS 会直接毁掉
-ADR-525 的 0.285 ms/帧）。
+值得记的是**第十片为什么不用 `IrqSpinLock`**：逐像素绘制路径一次滚动是百万次写，
+逐次 `cli` + CAS 会毁掉 ADR-525 的 0.285 ms/帧；而这里允许撕裂一帧、只不允许数据竞争，
+所以原子类型（而不是锁）才是对的形状。
 
-剩下的 7 处全是 MMIO 的 `volatile` 读写——那是真硬件访问，不是共享状态，
-属 ADR-760 方案 2（`Mmio<T>` 类型化）的范畴，本片不碰。
-
-本片顺带修了一个从 ADR-525 起就存在的真 bug：`mark_row` 原本在函数体第一行调
-`Self::mark_row(y)`（调自己，不是 `ROW_DIRTY[y] = true`），只要 `db == true` 且画一个像素
-就会无限递归。启动图案与像素对账用例都不开双缓冲，所以判据一直没碰到它。
+第十一片之后本文件 0 处，`#![forbid(unsafe_code)]` 在位。
 
 ### driver/xhci
 

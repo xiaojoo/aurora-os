@@ -313,7 +313,10 @@ U2 = 10
 # 2026-12-14 ADR-760 第十片：`display/frame` 的四个 `static mut`
 # （BACK/ROW_DIRTY/DIRTY_LO/DIRTY_HI）改成原子类型，8 处清零，15 → 7。
 # 净 −8：856-8=848、U2 218-8=210。剩下的 7 处是 MMIO volatile。
-total = 848
+# 2026-12-14 ADR-760 第十一片：`bus/hw` 拆出 `MmioWindow`（六个标量 accessor 折进
+# 一个宏、外加 `write_each`），U2 7 → 4；`display/frame` 的 7 处全部改走窗口，归 0 并进
+# `[forbid]`。净 −10：848-10=838、U2 210-7=203。
+total = 838
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -327,7 +330,7 @@ U1 = 159
 # 对账：832+1=833、U2 198+1=199。
 # 2026-12-14 ADR-760 第六片：`Once<T>` 自带 2 处 `MaybeUninit` 访问（归 U2：
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
-U2 = 210
+U2 = 200
 U3 = 13
 U4 = 180
 U5 = 235
@@ -364,7 +367,9 @@ U2 = 1
 
 [modules."bus/hw"]
 U1 = 6
-U2 = 7
+# ADR-760 第十一片：六个标量 accessor 折进 `mmio_scalar!` 宏（宏体一份 read/write），
+# 加上 `write_each`，U2 从 7 收到 4。`MmioWindow` 是这些访问唯一的安全出口。
+U2 = 4
 
 # ADR-760 第六片：ECAM 与设备表进 `Once<T>`，U4 7 → 0。剩下的 3 处是
 # `cfg_read32`/`cfg_write32`/`dev_cfg_read32` 的 volatile 访问（U2，MMIO 本体）。
@@ -376,12 +381,6 @@ U6 = 2
 
 [modules."diag/serial"]
 U1 = 3
-
-[modules."display/frame"]
-# ADR-760 第十片：`static mut BACK / ROW_DIRTY / DIRTY_LO / DIRTY_HI` 改成
-# `AtomicU32 / AtomicBool / AtomicUsize`（Relaxed，x86 上就是 mov），8 处清零；
-# 剩下 7 处全是 MMIO 的 volatile 读写（write_u8/u16/u32、read_u8/u16/u32、write_row）。
-U2 = 7
 
 [modules."driver/ahci"]
 U4 = 9
@@ -665,6 +664,8 @@ files = [
   "kernel/src/filesystem/vfs_ro.rs",
   "kernel/src/time/timer.rs",
   "kernel/src/network/socket.rs",
+  # ADR-760 第十一片：第十片收完 MMIO 之后本文件 0 处，属性是"不许长回来"的闸。
+  "kernel/src/display/frame.rs",
 ]
 
 # **为什么还有一个 `[deny]` 档**：`block_io.rs` 里有一条 `crate::ktest!` 注册，宏展开的

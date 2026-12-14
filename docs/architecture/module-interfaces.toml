@@ -890,6 +890,10 @@ public_api = [
   "pci::info",
   "pci::init",
   "hw::MmioRegion",
+  # ADR-760 第十一片：帧缓冲缓存的是「可切的视图」而不是 region 本身；
+  # 窗口的"只映射一次"也在 hw 里（display 不许依赖 once，pci 可以）。
+  "hw::MmioWindow",
+  "hw::framebuffer_window",
 ]
 allowed_callers = ["arch", "diagnostics", "display", "driver", "input", "integration", "sched"]
 # ADR-760 第六片：ECAM / 设备表 / ACPI 摘要 / 表登记表改用 `crate::once::Once`。

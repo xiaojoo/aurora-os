@@ -66,7 +66,7 @@
 |---|---|---|
 | 帧缓冲映射 | memmap 的 Framebuffer 物理段走 hw::MmioRegion(PageFlags::DEVICE,UC-、不缓存、不可执行、不给用户态) | display/frame.rs:5-6 |
 | 双缓冲 | enable_double_buffer() + present();行级脏标记只搬改过的行 | frame.rs:115/128 |
-| 像素写入 | put / put_raw / put_mix(alpha 15级) / fill / get | frame.rs（**574 行**，16 个 pub fn；实测 2026-12-14） |
+| 像素写入 | put / put_raw / put_mix(alpha 15级) / fill / get | frame.rs（**513 行**，16 个 pub fn；实测 2026-12-14） |
 | 文本控制台 | Term:字符网格8×19、标题栏、标签页、菜单、设置面板、指针、WinRect/hit_test/win_hit | display/fbcon.rs（**11 186 行**，55 个 pub fn；实测 2026-12-09）(pub fn,0处unsafe) |
 | 图形设备层 | ModeInfo、GpuKind::from_ids、Bochs/QEMU 寄存器常量 | display/gpu.rs(269行,ADR-239) |
 | 键盘 | PS/2 i8042 + IRQ1,字符环;set_ui_capture / take_ui_key | input/kbd.rs |
