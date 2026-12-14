@@ -261,6 +261,44 @@ fn t_df_stack_overflow_verdict() -> bool {
 }
 ktest!(KT_DF_STACK_OVERFLOW, t_df_stack_overflow_verdict);
 
+/// 内核栈踩穿必须由 `#DF` 判据点名 guard 页（退出码 39）。只在注入构建里存在。
+///
+/// 递归把启动栈吃穿：每层 4 KiB 局部数组，`#[inline(never)]` + 递归返回值一起阻止
+/// 尾调用与折叠。探测循环先踩到 guard 页，CPU 在 guard 里压 `#PF` 帧再失败 ⇒ 升级成
+/// `#DF`，走 `df_verdict` 那条判据，串口应出现
+/// `kernel stack overflow ... guard=... 漂移=...`。
+///
+/// 这条用例是**故意让机器停机的**：`serial::line("fatal", ...)` 那个出口只有在
+/// 致命路径上才会执行，而任何在通过的用例里打 `[fatal]` 的写法都会被第 56 道门禁
+/// （check-fatal-in-pass）判红 ⇒ 只能做成"预期停机"的负样本档。
+#[cfg(feature = "fault-stack-overflow")]
+fn t_stack_overflow_must_escalate() -> bool {
+    crate::log_warn!("fault-stack-overflow: 这条用例按设计把启动栈踩穿（预期停机 39）");
+    let sink = eat_stack(24);
+    crate::log_fatal!("fault-stack-overflow: 竟然没踩穿（sink={}）—— 注入失效", sink);
+    false
+}
+
+/// 每层 4 KiB，并且真的把每一页写一遍：探测循环之外还有这个 loop，
+/// 防止 LLVM 把只读几个字节的数组折成几个标量、把 4 KiB 的帧消掉。
+#[cfg(feature = "fault-stack-overflow")]
+#[inline(never)]
+fn eat_stack(n: u32) -> u64 {
+    let mut buf = [0u8; 4096];
+    let mut i = 0usize;
+    while i < buf.len() {
+        buf[i] = (i as u8) ^ (n as u8);
+        i += 1;
+    }
+    let head = core::hint::black_box(&buf)[0] as u64;
+    if n == 0 {
+        return head;
+    }
+    head.wrapping_add(eat_stack(n - 1))
+}
+#[cfg(feature = "fault-stack-overflow")]
+ktest!(KT_STACK_OVERFLOW, t_stack_overflow_must_escalate);
+
 /// AP 有没有真的被释放，并且各自把**本地**定时器跑起来了。
 ///
 /// 三条判据都要成立，缺一不可：

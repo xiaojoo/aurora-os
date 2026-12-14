@@ -193,6 +193,11 @@ quiet-ahci = []
 # 故障注入（手册 §12.1 L5 / §9.2）：制造一次真实的重复释放。
 # L4 升级必须生效，否则该构建会以 35 而不是 39 收场。
 fault-double-free = []
+# 故障注入（ADR-760 片 44）：递归把内核栈踩穿，验证 #DF 的溢出判据能把
+# `kernel stack overflow ... guard=... 漂移=...` 打出来（预期停机 39）。
+# 这是唯一能让 `serial::line("fatal", ...)` 那个出口被执行的形状 —— 通过的用例里
+# 打 `[fatal]` 会被第 56 道门禁判红，所以只能做成"预期停机"的负样本。
+fault-stack-overflow = []
 # 故障注入（P1c / ADR-063）：共享帧 frame_put 到 0 之后再 put 一次，验证 refcnt 的
 # DoubleFree 判定升 L4。与 fault-double-free 同构，但走的是 frame_put 这条共享路径。
 fault-put-double-free = []

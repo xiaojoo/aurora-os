@@ -3372,6 +3372,93 @@ L12 已有的 `PAGE`，值相同、站点为 0，棘轮不用动。这也是这�
 `dispatch` 里多的一次 `df_verdict` 调用与它的返回值，帧上限再抬 16 字节（实测，未逐个归因）。
 新增用例不含任何 `unsafe`，`ktests/sched` 的计数不动。
 
+### 片 45：`fault-stack-overflow` —— 让 `[fatal]` 那个出口第一次被执行（686 → 686）
+
+片 44 收尾时留了一条明账：`df_verdict` 有用例了，但 `serial::line("fatal", ...)` 这个**出口本身**
+从未被任何一次运行执行过。原因不是缺用例，而是形状冲突 —— 通过的用例里一旦打出 `[fatal]`，
+第 56 道门禁 `check-fatal-in-pass` 就把整档判红。所以这件事只能做成"预期停机"的负样本档：
+一条新特性、一次真注入、一行新矩阵。
+
+#### 一、注入形状：让它真的踩穿，而不是"看起来会踩穿"
+
+`kernel/src/ktests/sched/sched.rs` 新增两样东西，都在 `#[cfg(feature = "fault-stack-overflow")]` 下：
+
+- `eat_stack(n)`：`#[inline(never)]`，每层 `[0u8; 4096]`，**把 4096 字节真写一遍**
+  （循环写满 + `black_box`），返回 `head.wrapping_add(eat_stack(n - 1))` 让递归不能变成尾调用。
+- `t_stack_overflow_must_escalate()`：先 `log_warn!` 声明"这条用例按设计要停机"，再 `eat_stack(24)`；
+  万一真返回了，`log_fatal!("竟然没踩穿")` 并 `false` —— 注入失效必须红，不能静默通过。
+
+两个"看起来对、其实不成立"的写法被排除：只写 `buf[0]` 会被 LLVM 折成标量、把 4 KiB 帧消掉；
+`#[inline(never)]` 但返回 `()` 的递归会被 LLVM 改成循环，栈一点都不长。启动栈 16 页
+（`pages=16`，数据区 64 KiB），24 层 × 约 4.1 KiB ≈ 99 KiB，必然踩穿。
+
+#### 二、这次走的是"情况 A"，不是片 44 推论里的 B
+
+片 44 区分过两种形状：A 是压栈直接踩进 guard（`#PF` 帧压不进去 → 升级 `#DF`）；B 是 `#PF`
+帧压成功了、桩保存寄存器时再踩穿。这次是 A：`sub rsp, 4096` 之后探测的第一条写指令就落在
+guard 里，rsp 已经在 guard 内，硬件压帧失败。所以它验的是主判据那一条 —— "`#DF` 时 `CR2`
+已指向 guard 页、`rsp` 也在 guard 内"，而不是需要复原首帧的 B 路径。
+
+#### 三、矩阵接线（以及门禁第二次咬人）
+
+`tools/aurora.py` 的 `cmd_test` 里加三处：一块注入、`rows` 一行、`logs` 一条。
+
+- 注入：`ksv, ksrc, kslog = do_run(["fault-stack-overflow"], timeout)`，判定
+  `ks_ok = ksv == "EXCEPTION" and "kernel stack overflow" in kslog and "guard=" in kslog and "漂移=" in kslog`。
+- 行：`("内核栈踩穿点名guard页", ksv if ks_ok else "CONTENT-MISMATCH", ksrc, "EXCEPTION", 39)`。
+  红了但没点名 ⇒ `CONTENT-MISMATCH`，这样"停机停错了"和"停机停对了但没说清为什么"分得开。
+- `logs`：`"内核栈踩穿点名guard页": kslog` —— `check_matrix_wiring` 要求每行各拿自己那一跑的日志。
+
+门禁咬的地方值得记一笔：`ks_ok` 最初写成括号折行，第一行是 `ksv == "EXCEPTION"`，而
+`check_matrix_wiring` 的赋值正则 `^\s*(\w+...)\s*=\s*(.*)$` 把 `==` 前面的那个 `=` 当成了赋值，
+报"`ksv` 接住 `do_run` 之后又被别的语句覆盖"。判定写法改成一行后即 ok。门禁本身没错 ——
+它抓的是"判定变量被别人重算"，只是 `==` 和 `=` 在正则眼里同形；改判定写法比改门禁划算。
+
+#### 四、实测读数
+
+`aurora.py run --features fault-stack-overflow --timeout 240`，`判定=EXCEPTION qemu_rc=39`，
+ELF 摘要 `41ce30aa06c8`，串口 `build/run-26569.log`：
+
+```
+[ktest] next t_stack_overflow_must_escalate
+[warn] fault-stack-overflow: 这条用例按设计把启动栈踩穿（预期停机 39）
+[fatal] kernel stack overflow rip=0xffffffff8008ea90 err=0x0 cr2=0xffff80002041cb78         rsp=0xffff80002041cb80 栈=0xffff80002041d000..0xffff80002042d000         guard=0xffff80002041c000 漂移=1152
+[exit] qemu-exit=39
+```
+
+`cr2 = 0x...41cb78` 落在 `guard=[0x...41c000..0x...41d000)` 内，`rsp = 0x...41cb80` 也在里面，
+`漂移 = lo - rsp = 0x480 = 1152` —— 与判据、与日志三处自洽。cr2 比 rsp 低 8，是探测写
+（`sub rsp,4096` 之后那条 `mov`）落在 `rsp` 下方一个槽位造成的，不是异常。
+
+三档回归：默认 109/109、handles 167/167、framebuffer 178/178，水位 29,952 / 29,952 / 29,968，
+与片 44 逐字相同（新特性不在三档里，`cfg` 掉以后产物字节不变）。
+
+#### 五、这次注入顺带暴露的：4 KiB 异常栈装不下这条致命路径
+
+`kernel stack overflow` 那行打出来之后，串口上紧接着还有第二个 `#DF`：
+
+```
+[fatal] unexpected #DF rip=0xffffffff8005d690 err=0x0 cr2=0xffff80002042dff8         rsp=0xffff80002042e000 栈=0xffff80002041d000..0xffff80002042d000         guard=0xffff80002041c000 漂移=0
+```
+
+`rsp=0x...42e000` 正是启动日志里异常栈的底（`exstack bsp: guard=0x...42d000
+stack=[0x...42e000..0x...42f000)`，1 页 4 KiB），而 `cr2=0x...42dff8` 落在异常栈自己的 guard 里。
+也就是说：`#DF` 的处理路径（打两遍 `[cpu]` 诊断 + 崩溃记录）自己把 4 KiB 的异常栈踩穿了，
+嵌套出第二个 `#DF`。结果仍然对（关键那行已打出、rc=39、`qemu-exit=39`），但这条路径
+**本来不该有第二跳**；真正要命的话，丢掉的是 `crash:` 摘要（这次也确实没写进盘，不过那是
+另一条既有的锁序告警：`Io(Denied("外层锁 rank 高于 XFER`))。
+
+两个候选修法都没做，因为都会碰到既有契约，等裁决：
+1. 异常栈从 1 页加到 4 页（4 → 16 KiB），与任务栈同款 guard 语义 —— 会改启动日志
+   `exstack bsp: stack=[...)` 的区间，属日志契约；
+2. 把致命路径里重复打两遍的 `[cpu]` 块去掉一半 —— 会改致命现场的行数，也属日志契约。
+
+#### 六、账
+
+686 → 686。新增的用例与注入函数不含 `unsafe`，`ktests/sched` 计数不动；`kernel/Cargo.toml`
+多一条空特性 `fault-stack-overflow = []`；`tools/aurora.py` 多一块注入、一行 `rows`、一条 `logs`。
+三档水位不变（29,952 / 29,952 / 29,968），说明这条注入完全没有进入产品路径的栈上限。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -3580,3 +3667,7 @@ L12 已有的 `PAGE`，值相同、站点为 0，棘轮不用动。这也是这�
    要硬保证就得加第 57 道静态门禁 `check-stack-probe`（扫 ELF：禁止单条
    `sub rsp, imm > PAGE`、禁止 `sub rsp, reg`），代价是 `AGENTS.md` /
    `CONTRIBUTING.md` / `README.md` 里的"56 道"要改成 57。
+7. **异常栈只有 1 页（4 KiB），装不下 `#DF` 的致命路径**：片 45 的注入实测，`kernel stack
+   overflow` 打出来之后又嵌套了一个 `#DF`（`cr2` 落在异常栈自己的 guard 里），见 §5 片 45
+   第五节。两条候选：加到 4 页（改 `exstack bsp: stack=[...)` 的区间）或把致命路径里重复
+   两遍的 `[cpu]` 块裁掉一半（改致命现场的行数）。两条都碰日志契约，等裁决。

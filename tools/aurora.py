@@ -13987,6 +13987,14 @@ def do_test(timeout: int) -> int:
     nv, nrc, nlog = do_run(["negative-probe"], timeout)
     neg_ok = nv == "FAIL"
     print()
+    # 片 44 全链：只验判据不够 —— `serial::line("fatal", ...)` 那个出口只在致命路径上
+    # 执行。期望 EXCEPTION(39)，并且那一条日志必须带 guard= 与 漂移=（点名 guard 页、
+    # 给出越界量）；停机了却说不清为什么，等于判据没生效。
+    print("=== 栈溢出注入（--features fault-stack-overflow，踩穿 guard 页必须点名）===")
+    IMAGE.unlink(missing_ok=True)
+    ksv, ksrc, kslog = do_run(["fault-stack-overflow"], timeout)
+    # 一行写完：`ks_ok = (...)` 那种折行会让门禁把 `ksv == "EXCEPTION"` 误读成赋值。
+    ks_ok = ksv == "EXCEPTION" and "kernel stack overflow" in kslog and "guard=" in kslog and "漂移=" in kslog
     print("=== L4 注入（--features fault-double-free，重复释放必须停机）===")
     IMAGE.unlink(missing_ok=True)
     dv, drc, dlog = do_run(["fault-double-free"], timeout)
@@ -15461,6 +15469,8 @@ def do_test(timeout: int) -> int:
         # P1c / ADR-063：共享帧多 put 的 DoubleFree 升 L4（走 frame_put，与上一行的 phys_free 成对）
         ("共享帧多put升L4", pdv if pd_ok else "CONTENT-MISMATCH", pdrc, "EXCEPTION", 39),
         ("L4 堆分配失败", ov, orc, "EXCEPTION", 39),
+        # 片 44：栈踩穿必须点名 guard 页。红了但没点名 ⇒ CONTENT-MISMATCH（两种成因分得开）
+        ("内核栈踩穿点名guard页", ksv if ks_ok else "CONTENT-MISMATCH", ksrc, "EXCEPTION", 39),
         ("泄漏注入被检出", lv, lrc, "FAIL", 35),
         # 守卫拒绝之后容器路径必然走 handle_alloc_error（ADR-018 的稳定版唯一去向），
         # 所以这条构建的正确期望是 39 而不是 35：违规被**当场停机**，比继续跑完用例更好。
@@ -15698,6 +15708,7 @@ def do_test(timeout: int) -> int:
     # 一眼能核对的形状，串口文本只是它的证据附件
     logs = {
         "正向": log, "负样本": nlog, "L4 重复释放": dlog, "共享帧多put升L4": pdlog, "L4 堆分配失败": olog,
+        "内核栈踩穿点名guard页": kslog,
         "泄漏注入被检出": llog, "中断内分配被挡下": alog, "锁重入被抓住": rlog,
         "SMAP 没开成不启动": slog2, "IF 归任务就挂死": flog,
         "shootdown 收不齐回执升 L4": slog, "resched IPI失败计数会咬": rilog, "块内容对账抓得出错标签": clog,
