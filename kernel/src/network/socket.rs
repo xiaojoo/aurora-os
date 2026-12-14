@@ -1227,18 +1227,20 @@ static RETX_FAILED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 // 与 capture/update-gate 的大缓冲同形（不进内核堆、不动 LARGE_MAX）。
 pub const RETX_POOL_CONNS: usize = 16;
 pub const RETX_POOL_SLOTS: usize = RETX_POOL_CONNS * crate::network::tcp_conn::RETX_QUEUE_DEPTH;
-struct RetxPool(core::cell::UnsafeCell<[[u8; crate::network::tcp::TCP_PAYLOAD_MAX]; RETX_POOL_SLOTS]>);
-unsafe impl Sync for RetxPool {}
-static RETX_POOL: RetxPool = RetxPool(core::cell::UnsafeCell::new([[0u8; crate::network::tcp::TCP_PAYLOAD_MAX]; RETX_POOL_SLOTS]));
+/// 池本体（ADR-760 第五片）：载荷数组**放进锁里**，不拿 `RETX_POOL` 就碰不到它。
+///
+/// 改前是 `struct RetxPool(UnsafeCell<...>)` + `unsafe impl Sync` + 旁边一把
+/// `RETX_BUF_LOCK: IrqSpinLock<()>`，「访问必须在锁内」只写在注释里。锁、等级
+/// （`RANK_NET=36`）、关中断行为都没变，变的只是"数据归谁"。
+static RETX_POOL: crate::sync::IrqSpinLock<[[u8; crate::network::tcp::TCP_PAYLOAD_MAX]; RETX_POOL_SLOTS]> = crate::sync::IrqSpinLock::new(crate::sync::RANK_NET, [[0u8; crate::network::tcp::TCP_PAYLOAD_MAX]; RETX_POOL_SLOTS]);
 static RETX_POOL_LEN: [core::sync::atomic::AtomicU32; RETX_POOL_SLOTS] = [const { core::sync::atomic::AtomicU32::new(0) }; RETX_POOL_SLOTS];
-static RETX_BUF_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(crate::sync::RANK_NET, ());
 
 /// 存一段载荷到 pid 指定的池槽；由 send 在发出成功后调。
 pub fn retx_buf_store_at(pid: u16, payload: &[u8]) {
     let n = payload.len().min(crate::network::tcp::TCP_PAYLOAD_MAX);
     let k = (pid as usize) % RETX_POOL_SLOTS;
-    let _g = RETX_BUF_LOCK.lock();
-    unsafe { (&mut (*RETX_POOL.0.get())[k])[..n].copy_from_slice(&payload[..n]); }
+    let mut g = RETX_POOL.lock();
+    (&mut g.get()[k])[..n].copy_from_slice(&payload[..n]);
     RETX_POOL_LEN[k].store(n as u32, Ordering::Release);
 }
 /// 兼容旧判据的 store（pid=0）。
@@ -1255,8 +1257,8 @@ fn retx_buf_load_at(pid: u16, want_len: u16, out: &mut [u8]) -> usize {
     let k = (pid as usize) % RETX_POOL_SLOTS;
     let stored = RETX_POOL_LEN[k].load(Ordering::Acquire) as usize;
     if stored == 0 || stored != want_len as usize || out.len() < stored { return 0; }
-    let _g = RETX_BUF_LOCK.lock();
-    unsafe { out[..stored].copy_from_slice(&(&(*RETX_POOL.0.get())[k])[..stored]); }
+    let mut g = RETX_POOL.lock();
+    out[..stored].copy_from_slice(&g.get()[k][..stored]);
     stored
 }
 fn retx_buf_load(want_len: u16, out: &mut [u8]) -> usize { retx_buf_load_at(0, want_len, out) }

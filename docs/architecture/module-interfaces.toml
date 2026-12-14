@@ -769,7 +769,10 @@ context = ["KERNEL"]
 error_classes = ["A", "C"]
 resource_ownership = "无自有资源：协议层只处理字节，收发由 driver 域的网卡驱动持有。"
 error_policy = "NetError 具名返回；每一处切片先验长度（线上/盘上的数不能直接当界用）。"
-unsafe_scope = []
+# 2026-12-14（ADR-760 第五片）：此前这里登记的是 `[]`，属**漏登记**（本域 status 还是
+# "目标设计"，所以没人对过账）。实测两块：ARP 缓存表（无锁 `UnsafeCell` + 原子哨兵）与
+# socket 的 TCP 状态包装。重传载荷池那 3 处已随第五片清零，故只剩这些。
+unsafe_scope = ["network/arp_table:U4", "network/socket:U2,U4"]
 [modules."driver"]
 module_id = "driver"
 owner = "driver"

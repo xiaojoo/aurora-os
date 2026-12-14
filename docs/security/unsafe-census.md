@@ -5,20 +5,21 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 873 处。U1 159 · U2 217 · U3 13 · U4 198 · U5 235 · U6 51
+总计 870 处。U1 159 · U2 217 · U3 13 · U4 195 · U5 235 · U6 51
 
-> **2026-12-14（ADR-760）四刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
+> **2026-12-14（ADR-760）五刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
 > `time/timer` 14 → **0**（定时器表与下半部队列进锁，保持 `new_isr_taken` + `RANK_TIMER`）·
-> `filesystem/block_io` 14 → **0**（两个批量池合并进 `IrqSpinLock<BlockQueues>`，仍是同一把 `RANK_BLOCK`）。
-> 对账：933−2−30−14−14=873、U4 258−2−30−14−14=198。
+> `filesystem/block_io` 14 → **0**（两个批量池合并进 `IrqSpinLock<BlockQueues>`，仍是同一把 `RANK_BLOCK`）·
+> `network/socket` 6 → **3**（重传载荷池 `RETX_POOL` 进 `IrqSpinLock<[...; 192]>`，`RANK_NET` 不变）。
+> 对账：933−2−30−14−14−3=870、U4 258−2−30−14−14−3=195。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 217 |
 | U3 | DMA 与设备共享内存 | 13 |
-| U4 | 并发共享状态与 UnsafeCell | 198 |
+| U4 | 并发共享状态与 UnsafeCell | 195 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
@@ -648,14 +649,21 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 145 | `unsafe impl Sync for SocketTcp {}` （TCP 状态的静态包装）|
-| U2 | 1065 | `unsafe { core::mem::transmute(p as usize) }` （`mac_of` 的函数指针还原）|
-| U4 | 152 | `unsafe { *self.0.get() }` （`SocketTcp::get`，表锁内）|
-| U4 | 158 | `unsafe { f(&mut *self.0.get()) }` （`SocketTcp::with`，表锁内）|
+| U4 | 147 | `unsafe impl Sync for SocketTcp {}` （TCP 状态的静态包装）|
+| U2 | 1295 | `unsafe { core::mem::transmute(p as usize) }` （`mac_of` 的函数指针还原）|
+| U4 | 156 | `unsafe { *self.0.get() }` （`SocketTcp::get`，表锁内）|
+| U4 | 161 | `unsafe { f(&mut *self.0.get()) }` （`SocketTcp::with`，表锁内）|
 
-ADR-199：`Socket` 存 `ConnState` 需要一个可变入口，而 `Socket` 本身在
+**ADR-760 第五片已收掉的 3 处**：重传载荷池原来是 `struct RetxPool(UnsafeCell<[[u8; 1460]; 192]>)`
++ `unsafe impl Sync` + 旁边一把 `RETX_BUF_LOCK: IrqSpinLock<()>`（274 KiB，全部访问都在锁内）。
+改成 `static RETX_POOL: IrqSpinLock<[[u8; 1460]; 192]>` 后，`retx_buf_store_at` / `retx_buf_load_at`
+走 `guard.get()`，`RANK_NET=36` 与关中断行为一字未改。
+
+剩下的 3 处是 ADR-199 的形状：`Socket` 存 `ConnState` 需要一个可变入口，而 `Socket` 本身在
 `IrqSpinLock<SocketTable>` 里。三处指针都指向 `SocketTcp` 自己的 `UnsafeCell`，
 读写全在 `TABLE`（`RANK_NET=36`）内，`ConnState` 是纯 `Copy` 数值，无别名逃逸。
+**为什么没跟着一起消**：它的入口签名是 `&self`（`s.tcp.get()` 从 `&Socket` 上取），
+要消掉得先把 `get`/`with` 改成 `&mut self` 并改所有调用点——那是 API 形状变更，得单独一片。
 
 ### network/arp_table
 

@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的两片
+### 2.1 已落地的五片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -115,6 +115,33 @@ body(g.get())
 - 教训记下：形状是"多个静态量共用一把锁"时，正确解是**把它们并成一个结构进同一把锁**，
   而不是一人一把锁。这决定了这一片是 14 处全消、且没有引入任何新的锁序风险。
 - 对账：`total 887 → 873`、`U4 212 → 198`。
+
+**第五片 `network/socket` 的重传载荷池（U4 6 → 3）**
+
+- `RETX_POOL` 是 ADR-753 的 274 KiB 载荷池（`[[u8; 1460]; 192]`，16 连接 × 12 段），
+  形状与前四片完全同款：`struct RetxPool(UnsafeCell<...>)` + `unsafe impl Sync` +
+  旁边一把 `RETX_BUF_LOCK: IrqSpinLock<()>`。所有访问（存、取）本来就在这把锁里。
+- 改成 `static RETX_POOL: IrqSpinLock<[[u8; TCP_PAYLOAD_MAX]; RETX_POOL_SLOTS]>`，
+  `RANK_NET=36` 不变；连"大数组放静态 .bss"这一点也没变（`IrqSpinLock<T>` 是纯结构体，
+  非堆分配）。`RETX_POOL_LEN` 那组 `AtomicU32` 本来就在锁外，保持不动。
+- 这一片没有新东西可学，价值在于**验证第四片的判据能复用**：只要"锁已在、数据在锁外"，
+  无论载荷是 8 字节的记账还是 274 KiB 的缓冲，收敛方式完全一样。
+- 对账：`total 873 → 870`、`U4 198 → 195`。
+
+**同一模块里没跟着消的 3 处，以及为什么**
+
+`SocketTcp`（`UnsafeCell<Option<ConnState>>` + `Sync` + `get`/`with`）的 SAFETY 说"读写都在
+`TABLE` 锁内"，而 `TABLE` 确实已经是 `IrqSpinLock<SocketTable>`——看上去该零成本消掉。
+但它的入口签名是 `&self`：`s.tcp.get()` 从一个 `&Socket` 上取，而 `&Socket` 常常来自
+`g.get()` 的共享借用链。要消掉必须把 `get`/`with` 改成 `&mut self` 并改全部调用点，
+这是 **API 形状变更**（和 `driver/mod::mmio_of` 同一类），不是迁移。留作单独一片。
+
+**顺带修掉的一处漏登记**
+
+`module-interfaces.toml` 的 `network` 段原本写着 `unsafe_scope = []`——因为本域 `status`
+还是"目标设计"，从没对过账。实测是 `network/arp_table:U4`（6）与 `network/socket:U2,U4`（4），
+已按事实补登记。这说明 `check-module-interfaces` 只抓"登记了但源码算不出来"（虚报），
+**抓不到漏登记**——反向对账还得靠 `check-unsafe` 的模块数与 census 表逐段比。
 
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
@@ -164,6 +191,14 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
 - **负样本（本片已实测一次，非构造）**：第一次跑 `check` 时 `check-module-interfaces` 当场红——
   `storage.unsafe_scope: filesystem/block_notify 的重算里没有 U4（登记虚报）`。
   这正是"漏改一处登记"的负样本，证明对账不是空转。
+- **负样本二（第五片实测，比上面那条更阴）**：`network/socket` 改成
+  `IrqSpinLock<[[u8; …]; 192]>` 时，我把 `static` 的定义折成了两行
+  （类型一行、`IrqSpinLock::new(...)` 一行），`check-module-interfaces` 立刻红：
+  `环内边 network->sync 站点数 6 > 登记 5（ADR-044 棘轮：环内引用只许减不许增）`。
+  原因：那个棘轮**按行计**（`site_n` 每匹配一行算一个站点），多折一行就多一个站点。
+  修法不是放宽登记，而是**合并回一行**——棘轮在这里起到了它该起的作用。
+  教训：`network`↔`sync` 在同一个强连通分量里，**在这个域里改任何一行带 `sync::` 的代码
+  都要顺手数行**，排版会直接变成门禁读数。
 - **ktests（本片已实测，不是"编译通过"就算）**：
   - `run --features block-notify` ⇒ `判定=PASS`，`ktests: total=171 passed=171 failed=0`，
     串口 `build/run-26262.log`；该模块五条用例逐条 `-> ok`：
@@ -179,6 +214,15 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
     `check-pkg-manifest` 双双红。修法是 `git checkout -- kernel/fixtures` 后用**默认环境**
     重建（关增量的产物与仓库基线不是同一种字节）。这条已写进本 ADR，因为它是这一片真实踩的坑，
     与"夹具必须与当前工具链产物逐字节一致"是同一件事的两面。
+- **五片合计的读数（2026-12-14 收口）**：
+  - `aurora.py check` → **56/56、rc=0**（`build/check-retxpool2-20261214.log`）；
+  - `run --features handles` → `判定=PASS`、`ktests: total=166 passed=166 failed=0`，
+    串口 `build/run-26268.log`；重传池三条用例逐条 ok：
+    `t_tcp_retx` / `t_retx_payload` / `t_tcp_retx_queue`（`t_retx_payload` 的第 3 格就是
+    "长度不符必须拿不到数据"的负样本，正好覆盖本次改造的存/取两侧）；
+  - `run`（默认档）→ `判定=PASS`、`ktests: total=108 passed=108 failed=0`（`build/run-26269.log`）；
+  - 口径：全 workspace unsafe **933 → 870**、U4 **258 → 195**（五片合计 −63 / −63，
+    其中 U4 占全部降幅）。
 
 ## 6 迁移与回滚
 
@@ -188,9 +232,18 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
 
 ## 7 未决
 
-1. **首批剩余模块未做**：`filesystem/vfs_ro`（30）、`filesystem/block_io`（14）、
-   `driver/mod`（17）、`time/timer`（14）、`bus/acpi`（6）、`bus/pci`（4）、`irq/mod`（9）、
-   `display/frame`（15）——按"每个模块一个切片、每片跑 check + 该模块 ktests"推进。
+1. **首批剩余模块**：`filesystem/vfs_ro`（0，已清）、`time/timer`（0，已清）、
+   `filesystem/block_io`（0，已清）、`filesystem/block_notify`（0，已清）之后，
+   实测**"锁已在、数据在锁外"这一类已经用尽**。剩下的都是有别的形状：
+   - `driver/mod`（U4 17）：`DriverCtx::mmio_of` 返回抹平生命周期的 `&'a MmioEntry`，
+     锁一加引用就出不来 ⇒ 需要返回快照，属 API 形状变更；
+   - `irq/mod`（9）：SAFETY 明写"读表方 `dispatch` 在 ISR 里只读函数指针并原子自增"，
+     强行加锁会与任务上下文的 request/revoke 互等；
+   - `network/arp_table`（6）、`security/cred`（7）：**当前完全无锁**（"单核初期内核、
+     调用点都在内核串行上下文"），改它们等于给无锁表加锁并新增锁序风险，是决策不是迁移；
+   - `display/frame`（15）：`static mut` + volatile 双缓冲，形状不同；
+   - `bus/pci`（7）、`bus/acpi`（6）：等 `Once<T>`（第 2 条）。
+   也就是说：**下一片必须先有 `Once<T>` 或先做一次 API 形状决策，纯机械的没有了。**
 2. **`Once<T>` / `PerCpu<T>` 两个抽象还没有**：它们要新写，且应放进 host crate 让既有 miri job
    直接检查（本片只解决了"有锁"的那一类）。
 3. **MMIO 类型化（`Mmio<T>`）、字节结构 `FromBytes`、`arch/instructions.rs` 集中包装**：
