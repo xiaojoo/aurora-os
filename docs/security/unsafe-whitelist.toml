@@ -216,9 +216,6 @@ U4 = 2
 # 这里留一行记录而不是空白，是为了让下一个人搜 `network/socket` 时看到一个终点，
 # 而不是以为"漏登记了"。
 
-[modules."driver/xhci"]
-U4 = 3
-
 [modules."capability/handle"]
 U2 = 10
 # ADR-179：句柄槽数组从 .bss 改为运行时分配（phys_alloc_above + 清零循环 +
@@ -316,7 +313,9 @@ U2 = 10
 # 2026-12-14 ADR-760 第十五片：driver/nvme 的 `inner` 从"锁旁边的 UnsafeCell"搬进
 # `OpenSpinLock<IoPair>`，5 处（U4 4 + U2 1）一次清零，文件加 forbid。
 # 净 −5：816-5=811、U2 200-1=199、U4 167-4=163。
-total = 811
+# 2026-12-14 ADR-760 第十六片：driver/xhci 的 `StateCell` + `STATE_LOCK<()>` 合成
+# `IrqSpinLock<Option<State>>`，3 处清零，文件加 forbid。净 −3：811-3=808、U4 163-3=160。
+total = 808
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -332,7 +331,7 @@ U1 = 159
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 U2 = 199
 U3 = 4
-U4 = 163
+U4 = 160
 U5 = 235
 U6 = 51
 
@@ -666,6 +665,8 @@ files = [
   "kernel/src/driver/virtio.rs",
   # ADR-760 第十五片：`inner` 搬进 `OpenSpinLock` 之后 0 处（原来 4 处 U4 + 1 处 U2）。
   "kernel/src/driver/nvme.rs",
+  # ADR-760 第十六片：`StateCell` + `STATE_LOCK<()>` 合成 `IrqSpinLock<Option<State>>`。
+  "kernel/src/driver/xhci.rs",
 ]
 
 # **为什么还有一个 `[deny]` 档**：`block_io.rs` 里有一条 `crate::ktest!` 注册，宏展开的

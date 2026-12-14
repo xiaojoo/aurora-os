@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 811 处。U1 159 · U2 199 · U3 4 · U4 163 · U5 235 · U6 51
+总计 808 处。U1 159 · U2 199 · U3 4 · U4 160 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -39,18 +39,24 @@
 > 一起消失，"碰 `inner` 必须先拿这把锁"进了类型。5 处（U4 4 + U2 1）全清，
 > 文件加 `#![forbid(unsafe_code)]`。
 > 对账：816−5=811；U2 200−1=199；U4 167−4=163。
+>
+> **2026-12-14（ADR-760）第十六刀：`driver/xhci` 清零**：`StateCell(UnsafeCell<Option<State>>)`
+> + `unsafe impl Sync` + 一把 `STATE_LOCK: IrqSpinLock<()>` 在旁边守着，两处访问各写一个
+> `unsafe { &mut *STATE.0.get() }`。合成 `static STATE: IrqSpinLock<Option<State>>` 之后，
+> `g.get()` 直接就是那个 `&mut`，`RANK_GROW` 与 `new_isr_taken` 全部不变。
+> 文件加 `#![forbid(unsafe_code)]`。对账：811−3=808；U4 163−3=160。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 199 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 163 |
+| U4 | 并发共享状态与 UnsafeCell | 160 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：546 处（产品路径 483 + ktests 63）。两个数不是一回事，
+> 仅 `kernel/src` 的口径要另算：543 处（产品路径 480 + ktests 63）。两个数不是一回事，
 > 历史上 531 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"。
 
 ### capability/handle
@@ -313,17 +319,16 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 
 第十一片之后本文件 0 处，`#![forbid(unsafe_code)]` 在位。
 
-### driver/xhci
+**driver/xhci —— 已清零（第十六刀）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 942 | `unsafe impl Sync for StateCell {}` （运行期状态静态量）|
-| U4 | 982 | `unsafe { &mut *STATE.0.get() }` （`bring_up`，持 STATE_LOCK）|
-| U4 | 1152 | `unsafe { &mut *STATE.0.get() }` （`enable_slot`，持 STATE_LOCK）|
+`StateCell(UnsafeCell<Option<State>>)` + `unsafe impl Sync` + 一把独立的
+`STATE_LOCK: IrqSpinLock<()>` —— §1 里那 37 个「包装 + 旁边一把锁」的标准形状。
+两处访问（`bring_up`、`enable_slot`）各写一个 `unsafe { &mut *STATE.0.get() }`，
+保证全在注释里。合成 `IrqSpinLock<Option<State>>` 后 `g.get()` 就是那个 `&mut`。
 
-ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`，
-三处指针都指向 `STATE` 这个静态量，生命周期整个内核，
-访问都在 `STATE_LOCK`（`RANK_GROW=4`）内。载荷全为 Copy 句柄与整数。
+锁等级 `RANK_GROW(4)` 与 `new_isr_taken` 一个字没动 —— 那两条注释记着 ADR-213 的实测
+（第一版用 `RANK_BLOCK(37)`，而 `bring_up` 在持锁时调 `alloc_dma` 取 VMM(20) ⇒
+`L4 sync: 锁序违规，外层 rank=37 本次 rank=20` ⇒ 整机 39）。
 ### driver/ahci
 
 `RING` 已改 `Once<Ring>`（第十三片）；剩 4 处全是 `ARM: UnsafeCell<Option<IrqHandle>>`——它要 `disarm` 把值置回 `None`、且 `irq_handle()` 在 ISR 里读，`Once` 的「写一次、之后只读」契约装不下「会清空」的槽。

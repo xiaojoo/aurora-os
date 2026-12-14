@@ -850,7 +850,7 @@ context = ["KERNEL"]
 error_classes = ["A", "B", "C"]
 resource_ownership = "驱动模块身份、MMIO/DMA 能力句柄表、槽位与 generation、授权与撤销状态、驱动资源统计；kdump 专用 AHCI 口与常驻 DMA 环由 capture 编排独占。"
 error_policy = "Denied/WrongContext/ResourceExhausted/MappingError；越权/世代不匹配 → 拒绝并记事件。"
-unsafe_scope = ["driver/mod:U4", "driver/ahci:U4", "driver/xhci:U4"]  # ADR-760 十四：virtio 清零（DEVS/NET_DEV 进 Once），/mod 的 U3 已清零
+unsafe_scope = ["driver/mod:U4", "driver/ahci:U4"]  # ADR-760 十四：virtio 清零（DEVS/NET_DEV 进 Once），/mod 的 U3 已清零
 test_targets = ["t_driver_ctx", "t_ahci_lock_rank_guard", "t_virtio_async", "t_virtio_lock_rank_guard", "t_virtio_quarantine", "t_ahci_async", "t_ahci_async_write", "t_ahci_async_quarantine", "t_ahci_async_poisoned_reap", "t_ahci_async_cross_port_release", "t_ahci_checked_async_wrap", "t_nvme_async", "t_nvme_checked_async_wrap", "t_nvme_multi", "t_nvme_drain_recover", "t_nvme_submit_ownership", "t_nvme_sync_submit_ownership", "t_ahci_submit_ownership", "t_virtio_rmw", "t_nvme_rmw"]
 status = "部分落地"
 

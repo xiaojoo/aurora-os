@@ -20,6 +20,10 @@
 //! TRB 是**设备读写的 DMA 内存**。按 `driver/mod.rs` 的纪律，不把它当
 //! `&[u8]` 切片直接读写 —— 这里只构造/解析**自己的字节缓冲**，
 //! 真正放进 DMA 环时走 `DmaHandle` 的 volatile 访问器。
+//!
+//! **ADR-760 第十六片**：本文件没有 `unsafe` 了 —— 设备状态从"`UnsafeCell` + 旁边一把锁"
+//! 变成 `IrqSpinLock<Option<State>>`，"碰状态必须先拿锁"进了类型。
+#![forbid(unsafe_code)]
 
 /// TRB 大小（xHCI spec §4.11）：16 字节 = 4 个 32 位 DWORD。
 pub const TRB_BYTES: usize = 16;
@@ -934,12 +938,10 @@ struct State {
     seg_trbs: usize,
 }
 
-struct StateCell(core::cell::UnsafeCell<Option<State>>);
-// SAFETY: 读写全在 `STATE_LOCK` 内；`State` 只含 Copy 句柄与整数。
-unsafe impl Sync for StateCell {}
-
-static STATE: StateCell = StateCell(core::cell::UnsafeCell::new(None));
-static STATE_LOCK: crate::sync::IrqSpinLock<()> =
+/// **ADR-760 第十六片**：原来是 `StateCell(UnsafeCell<Option<State>>)` + `unsafe impl Sync`
+/// + 一把 `STATE_LOCK: IrqSpinLock<()>` 在旁边守着，两处访问各写一个
+/// `unsafe { &mut *STATE.0.get() }`。现在数据本身在锁里，`g.get()` 就是那个 `&mut`。
+static STATE: crate::sync::IrqSpinLock<Option<State>> =
     // **必须比 `RANK_VMM(20)` 浅**（ADR-213 实测撞过）：
     //
     // 第一版用 `RANK_BLOCK(37)`，而 `bring_up` 在持本锁时调 `alloc_dma`
@@ -949,7 +951,7 @@ static STATE_LOCK: crate::sync::IrqSpinLock<()> =
     // 所以它在锁序里必须**在 VMM 之上**（rank 更小）。
     // 取 `RANK_GROW(4)`：比 TIMER(6)/RUNQ(8)/HEAP(10)/VMM(20) 都浅，
     // 而它内部确实会走到那些锁。
-    crate::sync::IrqSpinLock::new_isr_taken(crate::sync::RANK_GROW, ());
+    crate::sync::IrqSpinLock::new_isr_taken(crate::sync::RANK_GROW, None);
 
 /// 一次命令的失败原因（ADR-213）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -986,9 +988,8 @@ pub struct SlotReading {
 ///
 /// 幂等：已初始化就直接回读数。
 pub fn bring_up(dev: &crate::bus::pci::Dev) -> Result<RunReading, RunError> {
-    let _g = STATE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let slot = unsafe { &mut *STATE.0.get() };
+    let mut g = STATE.lock();
+    let slot = g.get();
     if let Some(st) = slot.as_ref() {
         let _ = st;
         // 已初始化：返回当前读数（幂等）。
@@ -1207,9 +1208,8 @@ pub fn build_cmd_trb(
 /// `trb.cycle != consumer_cycle` —— 而命令环的生产者是 `== producer_cycle`。
 /// **方向相反是 xHCI 最容易搞混的地方。**
 pub fn enable_slot() -> Result<SlotReading, CmdError> {
-    let _g = STATE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let Some(st) = (unsafe { &mut *STATE.0.get() }).as_mut() else {
+    let mut g = STATE.lock();
+    let Some(st) = g.get().as_mut() else {
         return Err(CmdError::NotReady);
     };
     // ---- 1) 写 Enable Slot TRB 到命令环

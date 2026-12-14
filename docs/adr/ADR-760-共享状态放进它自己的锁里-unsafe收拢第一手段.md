@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十五片
+### 2.1 已落地的十六片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -572,6 +572,47 @@ Ok(body(inner, io))
 
 读数：**816 → 811**（U2 200 → 199、U4 167 → 163）、内核 src 口径 551 → 546。
 
+**第十六片 `driver/xhci` 清零（3 → 0）：§1 里那 37 个的标准形状，一次最干净的合体**
+
+这一处是 §1 统计里「`UnsafeCell` 包装 + 另一把锁」的教科书样本：
+
+```rust
+struct StateCell(UnsafeCell<Option<State>>);
+unsafe impl Sync for StateCell {}
+static STATE: StateCell = StateCell(UnsafeCell::new(None));
+static STATE_LOCK: IrqSpinLock<()> = IrqSpinLock::new_isr_taken(RANK_GROW, ());
+// 两处访问，各写一遍：
+let _g = STATE_LOCK.lock();
+let slot = unsafe { &mut *STATE.0.get() };
+```
+
+改完只有两行：
+
+```rust
+static STATE: IrqSpinLock<Option<State>> = IrqSpinLock::new_isr_taken(RANK_GROW, None);
+let mut g = STATE.lock();
+let slot = g.get();
+```
+
+`IrqSpinLock<T>` 的 `new_isr_taken` 本来就是 `const fn`，所以「数据进锁」这一步在
+`static` 上不需要任何额外机制——这是它能一片收完的原因。整片 diff 13 行。
+
+**锁序那两条注释一个字没动**，因为它们记的是实测事故：第一版用 `RANK_BLOCK(37)`，
+而 `bring_up` 在持锁时调 `alloc_dma`（取 `RANK_VMM(20)`）⇒
+`L4 sync: 锁序违规，外层 rank=37 本次 rank=20` ⇒ 整机 39。这一片只改「谁拥有数据」，
+不改 rank、不改 `new_isr_taken`。
+
+顺带一个操作细节：`xhci.rs` 的行尾是**混合的**（198 行 CRLF、其余 LF，历史编辑留下的）。
+直接整体读写会翻动 1300 行。这一片用了一个自适应替换：先按 LF 匹配，不中再按 CRLF 匹配，
+各自按原样写回——最终 diff 是 9 加 13 减，没有行尾噪声。以后在这个仓库里改文件，
+**先探行尾再落笔**是必须的（第十四片在 `virtio.rs` 上就是因为没做这步白跑了一遍五档）。
+
+3 处清完（1 处 `unsafe impl Sync` + 2 处 `&mut *STATE.0.get()`）。文件加
+`#![forbid(unsafe_code)]`（`driver` 下第三个）。
+
+读数：**811 → 808**（U4 163 → 160）、内核 src 口径 546 → 543。
+`driver` 现在只剩 `driver/mod` 的 17 处——两座无锁 `TABLE`/`REGISTRY`，属决策（§7 第 1 条）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -729,6 +770,18 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   （`run-26305.log`，唯一 FAIL 是既有的 `t_kbd_inject`，elf `81b34687ecfe`）、
   `aurora.py check` **56/56、rc=0**（`build/check-nvme-20261214.log`）。一条负样本见 §2.1。
   对账：**816 → 811**、U2 200 → 199、U4 167 → 163。
+- **第十六片（xhci 清零）**：**`--features xhci` 108/108**（`run-26306.log`，elf
+  `a073fe7013f9`，`t_xhci_init` 真跑到，直接走 `bring_up` 的 `STATE` 路径）、
+  **`xhci-slot` 108/108**（`run-26307.log`，elf `f2a47245ee13`）、默认 **108/108**
+  （`run-26308.log`，elf `6db17034a834`）、`handles` **166/166**（`run-26309.log`，elf
+  `1b4b7274ea2a`）、`fbcon-live` **181/182**（`run-26310.log`，唯一 FAIL 是既有的
+  `t_kbd_inject`，elf `f38b9b57648c`）、`aurora.py check` **56/56、rc=0**
+  （`build/check-xhci-20261214.log`）。对账：**811 → 808**、U4 163 → 160。
+
+  与第十五片正好相反的一条对照：`nvme.rs` 只在 `--features nvme` 下编译，改它默认 ELF
+  不变；**`xhci.rs` 默认档也编译**，默认 ELF 从 `6966f25eddf2` 变成了 `6db17034a834`。
+  所以"改动隔离"这件事要按模块逐个确认，不能一概而论——判据是 `display/mod.rs` 那种
+  `#[cfg(feature = ...)] mod x;` 在不在。
 
   一条可当对照的实测：非 `nvme` 三档的 **ELF sha 与第十四片完全相同**
   （`6966f25eddf2` / `b33f0755f1e8` / `81b34687ecfe`）——`nvme.rs` 只在 `--features nvme`
