@@ -6111,6 +6111,27 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         tag = " 警告：无 image-info.txt，无法确认启动的是哪个产物"
     _elapsed = time.time() - t0
     print(f"判定={verdict} qemu_rc={rc} rc来源={rc_source} 用时={_elapsed:.1f}s{tag}")
+    # **崩溃现场留存**（2026-12-14）：非 PASS 时把这一跑的 ELF 与串口日志拷成
+    # `build/crash-<sha12>.elf` 与 `.log`。
+    #
+    # 为什么值得加：追片 29 那次 `#DF` 时，`537045a8469c` 那份现场被后续重编译覆盖，
+    # 结果「12 跑才复现一次」的崩溃再也追不回去——符号化要高精度地址就得读那一份的
+    # `.symtab`，而它只在当次二进制里。判红时把现场留下来，比再跑几十次便宜得多。
+    if verdict != "PASS":
+        try:
+            import hashlib as _h
+            _src = kernel_path(features)
+            if _src.exists():
+                _bytes = _src.read_bytes()
+                _sha = _h.sha256(_bytes).hexdigest()[:12]
+                _elf_dst = BUILD / f"crash-{_sha}.elf"
+                if not _elf_dst.exists():
+                    _elf_dst.write_bytes(_bytes)
+                (BUILD / f"crash-{_sha}.log").write_text(log, encoding="utf-8")
+                print(f"   崩溃现场已留存：{_elf_dst.name} 与 crash-{_sha}.log")
+        except OSError as _e:
+            # 留不下现场不该改变判定：它是量具的旁路，不是判据。
+            print(f"   现场留存失败（不影响判定）：{_e!r}")
     # **用时入库**（BACKLOG §473 / 裁决 C）：每次跑都记，不只 HANG 那次。
     #
     # 为什么：§472 发现 HANG 的用时恰好等于预算，而正常只有 6 秒——
