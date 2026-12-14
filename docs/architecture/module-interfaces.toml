@@ -608,6 +608,38 @@ status = "已落地"
 # 为什么不并进 `sync`：本类型**不是同步原语**——它不给内存序、不做排他，
 # 只给"每 CPU 一份 + cache line 隔离"的布局。把它放进 `sync` 会让 `arch -> sync`
 # 的环内站点数上涨（`percpu` 被 `arch/x86_64/smp` 用），而 ADR-044 的棘轮只许减。
+# ADR-760 第二十六片：`Scratch<T>`（大块一次性借用缓冲）。
+#
+# 与 `once`/`percpu` 同一个位置：只依赖 `core`、不在任何环里，所以 `integration -> scratch`
+# 与 `testing -> scratch` 都是环外单向边——这也是它必须独立成顶层模块而不是并进 `sync` 的理由
+# （同 ADR-760 第七片对 `once` 的处理：`sync` 在环内，把新类型塞进去会让环内站点数上涨）。
+#
+# 它收口的是 `UnsafeCell` + `unsafe impl Sync` 那一族：三块 32 KiB ~ 101 KiB 的静态缓冲
+# 各自写一遍同样的形状，"只有一个访问者"只能靠 grep 核。`Scratch::with` 把它变成类型。
+#
+# 不是同步原语：不关中断、不自旋、不参与 `RANK_*` 锁序，占用即返回 `None`。
+[modules."scratch"]
+module_id = "scratch"
+owner = "integration"
+layer = "core"
+source_modules = ["scratch"]
+public_api = ["scratch::Scratch"]
+allowed_callers = ["integration"]  # ADR-760 二十六：main 的 BOOT_PKG_BUF、update_gate 的 TUF_REGION；ktests 不计入（见注释）
+dependencies = []
+forbidden_dependencies = ["storage", "display", "input", "sched", "network", "sync"]
+known_violations = []
+context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP"]
+error_classes = ["A"]
+resource_ownership = "无自有资源：只持有一个 `T` 的值与一个 `AtomicBool`；不分配、不映射、不注册。"
+error_policy = "占用时 `with` 返回 `None`，由调用方决定（启动期 fatal / 用例返回失败），库不 panic、不自旋。"
+unsafe_scope = ["scratch:U2,U4"]
+test_targets = []  # 宿主侧用例待补（`crates/host-scratch`，miri 跑）
+# 注：`ktests/syscall/elf` 与 `ktests/security/sign` 也 `use crate::scratch::Scratch`，
+# 但 `check_module_interfaces` 的依赖扫描不把 `ktests/*` 的 `use` 计入逻辑模块依赖
+# （与 `ktests` 里同样写 `use crate::once` / `use crate::percpu` 的处理一致），
+# 所以 `testing.dependencies` 与这里的 `allowed_callers` 都不含它。
+status = "已落地"
+
 [modules."percpu"]
 module_id = "percpu"
 owner = "arch"
@@ -1476,14 +1508,14 @@ public_api = [
   "update_gate::verify_tuf_chain",
 ]
 allowed_callers = []
-dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "irq", "memory", "once", "pci", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]
+dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "irq", "memory", "once", "pci", "scratch", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]
 forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL"]
 error_classes = ["A", "D"]
 resource_ownership = "内核入口、启动编排、阶段日志、最终判定与退出码；capture 预留区、停机交接、第二内核入口与开发签名更新闸门。"
 error_policy = "必需项失败 → BootInvalid(37)；异常 → L4(39)；用例失败 → FAIL(35)；kdump capture 资源未就绪 → BootInvalid(37)。"
-unsafe_scope = ["main:U2,U4", "capture:U1,U2,U4", "update_gate:U4"]  # ADR-760 十二：补 update_gate
+unsafe_scope = ["main:U2", "capture:U1,U2,U4"]  # 二十六：main 的 U4 清零、update_gate 清零
 test_targets = []
 status = "部分落地"
 

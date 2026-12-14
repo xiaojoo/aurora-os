@@ -15,6 +15,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use crate::once::Once;
+use crate::scratch::Scratch;
 
 #[global_allocator]
 static GLOBAL: heap::AuroraGlobal = heap::AuroraGlobal;
@@ -49,6 +50,7 @@ mod percpu;
 #[cfg(feature = "block-notify")]
 pub(crate) mod notify_broker;
 mod resource;
+mod scratch;
 mod sched;
 mod security;
 mod sync;
@@ -1090,18 +1092,14 @@ fn stage_storage_guard_crash() {
 }
 
 /// 签名包的缓冲（`sign::PKG_BYTES` = 57,856 字节）比分配器上限（2048）大两个数量级，
-/// 理由与 `ktests/sign.rs` 的 `PkgScratch`、`ktests/elf.rs` 的 `ElfScratch` 同一条：
-/// 按外部输入大小去分配，第一次就走 `handle_alloc_error` ⇒ 整机 39（ADR-018/026）。
+/// 理由与 `ktests/security/sign.rs` 的 `PkgScratch`、`ktests/syscall/elf.rs` 的 `ElfScratch`
+/// 同一条：按外部输入大小去分配，第一次就走 `handle_alloc_error` ⇒ 整机 39（ADR-018/026）。
 /// **产品路径自己一份**，不复用用例那份——那份是 `sig-check` 门控的，正常构建里根本不存在。
-struct BootPkgCell(UnsafeCell<[u8; sign::PKG_BYTES]>);
-// SAFETY: 指针来源 = 本 static 自己的 UnsafeCell，不是外部传进来的地址；
-//         地址范围 = 这一个数组，可变借用只在 `stage_signature_check` 一次调用内活着、不外泄；
-//         对齐 = [u8; N] 对齐 1，任何切片访问都合法；生命周期 = 整个内核（static，永不释放）；
-//         并发规则 = **单一访问者**：全内核只有 `stage_signature_check` 引用它，而启动编排只调一次；
-//         上下文约束 = BOOT，且调用点在 AP 释放之前（`smp::bringup` 在 ktests/mm.rs 里，晚于本阶段）；
-//         不变量由"启动编排的顺序 + 只此一处引用"保证，两者都能用 grep 与 after_switch 的顺序核。
-unsafe impl Sync for BootPkgCell {}
-static BOOT_PKG_BUF: BootPkgCell = BootPkgCell(UnsafeCell::new([0u8; sign::PKG_BYTES]));
+///
+/// ADR-760 第二十六片：原来是 `BootPkgCell(UnsafeCell<..>)` + `unsafe impl Sync` + 使用点
+/// 一句"单一访问者、借用不出本次调用"。那句话是约定；`Scratch` 把它变成运行时强制
+/// （`with` 独占、借用活在闭包里、第二次进入返回 `None`）。
+static BOOT_PKG_BUF: Scratch<[u8; sign::PKG_BYTES]> = Scratch::new([0u8; sign::PKG_BYTES]);
 
 /// 覆盖名字段的定长拷贝（`publish_cover` 要的是数组，不是切片）。
 fn path_field_of(pkg: &[u8]) -> [u8; sign::PATH_BYTES] {
@@ -1149,77 +1147,85 @@ fn stage_signature_check() {
             return;
         }
     };
-    // SAFETY: 见 BootPkgCell —— 单一访问者、启动编排只调一次、借用不出本次调用
-    let buf = unsafe { &mut *BOOT_PKG_BUF.0.get() };
-    let mut off = 0usize;
-    let mut reads = 0usize;
-    while off < sign::PKG_BYTES {
-        let n = CHUNK.min(sign::PKG_BYTES - off);
-        let lba = sign::PKG_START_LBA + (off / sign::SECTOR_BYTES) as u64;
-        if let Err(e) = ahci::read_bytes(port, lba, &mut buf[off..off + n]) {
-            publish_unknown();
-            #[cfg(not(feature = "aurorafs"))]
-            crate::log_warn!(
-                "sign-boot: 读包失败 lba={} 长={} 第{}次 {:?} ⇒ 覆盖未知（读不到包按拒启）",
-                lba, n, reads, e
-            );
-            #[cfg(feature = "aurorafs")]
-            {
+    // ADR-760 第二十六片：读包与验签整段进 `with`。闭包里的 `return;` 与原来的
+    // `return` 等价——闭包是函数体的最后一段，提前返回闭包就是提前结束函数。
+    let Some(()) = BOOT_PKG_BUF.with(|buf| {
+        let mut off = 0usize;
+        let mut reads = 0usize;
+        while off < sign::PKG_BYTES {
+            let n = CHUNK.min(sign::PKG_BYTES - off);
+            let lba = sign::PKG_START_LBA + (off / sign::SECTOR_BYTES) as u64;
+            if let Err(e) = ahci::read_bytes(port, lba, &mut buf[off..off + n]) {
+                publish_unknown();
+                #[cfg(not(feature = "aurorafs"))]
                 crate::log_warn!(
-                    "sign-boot: 读包失败 lba={} 长={} 第{}次 {:?} ⇒ 覆盖未知 拒启=true（读不到包按拒启）",
+                    "sign-boot: 读包失败 lba={} 长={} 第{}次 {:?} ⇒ 覆盖未知（读不到包按拒启）",
                     lba, n, reads, e
                 );
-                update_gate::reject("package-read");
+                #[cfg(feature = "aurorafs")]
+                {
+                    crate::log_warn!(
+                        "sign-boot: 读包失败 lba={} 长={} 第{}次 {:?} ⇒ 覆盖未知 拒启=true（读不到包按拒启）",
+                        lba, n, reads, e
+                    );
+                    update_gate::reject("package-read");
+                }
+                return;
             }
-            return;
+            off += n;
+            reads += 1;
         }
-        off += n;
-        reads += 1;
-    }
-    match sign::check_package(buf, &sign::PK_ANCHOR) {
-        Ok(n) => {
-            // S2（ADR-115）：把"已验证记录"发布给 16 号。16 不再重读这一包：
-            // 签名在这里对**同一块盘上的字节**验过，之后只读记录比文件（ADR-115 补记三）。
-            let pay_digest = sign::digest(&buf[sign::PAY_OFF..sign::PAY_OFF + n]);
-                        // ADR-317：TUF 四角色链。新特性隔离，不改已验过的 aurorafs 拒启路径。TUF \u56db\u89d2\u8272\u94fe\u3002\u65b0\u7279\u6027\u9694\u79bb\uff0c\u4e0d\u6539\u5df2\u9a8c\u8fc7\u7684 aurorafs \u62d2\u542f\u8def\u5f84\u3002
-            #[cfg(feature = "tuf-chain-gate")]
-            if let Err(error) = update_gate::verify_tuf_chain([0; 4]) {
-                crate::log_fatal!("tuf-gate: error={:?}", error);
-                update_gate::reject("tuf-chain");
+        match sign::check_package(buf, &sign::PK_ANCHOR) {
+            Ok(n) => {
+                // S2（ADR-115）：把"已验证记录"发布给 16 号。16 不再重读这一包：
+                // 签名在这里对**同一块盘上的字节**验过，之后只读记录比文件（ADR-115 补记三）。
+                let pay_digest = sign::digest(&buf[sign::PAY_OFF..sign::PAY_OFF + n]);
+                            // ADR-317：TUF 四角色链。新特性隔离，不改已验过的 aurorafs 拒启路径。TUF \u56db\u89d2\u8272\u94fe\u3002\u65b0\u7279\u6027\u9694\u79bb\uff0c\u4e0d\u6539\u5df2\u9a8c\u8fc7\u7684 aurorafs \u62d2\u542f\u8def\u5f84\u3002
+                #[cfg(feature = "tuf-chain-gate")]
+                if let Err(error) = update_gate::verify_tuf_chain([0; 4]) {
+                    crate::log_fatal!("tuf-gate: error={:?}", error);
+                    update_gate::reject("tuf-chain");
+                }
+                #[cfg(feature = "aurorafs")]
+                if let Err(error) = update_gate::verify_boot(&pay_digest) {
+                    crate::log_fatal!("update-gate: error={:?}", error);
+                    update_gate::reject("candidate");
+                }
+                sign::publish_cover(sign::COVER_VERIFIED, &path_field_of(buf), n, &pay_digest);
+                crate::log_info!(
+                    "sign-boot: 验签通过 载荷字节={} 读盘次数={} 包字节={} 起始LBA={} 拒启=false",
+                    n, reads, sign::PKG_BYTES, sign::PKG_START_LBA
+                )
             }
-            #[cfg(feature = "aurorafs")]
-            if let Err(error) = update_gate::verify_boot(&pay_digest) {
-                crate::log_fatal!("update-gate: error={:?}", error);
-                update_gate::reject("candidate");
-            }
-            sign::publish_cover(sign::COVER_VERIFIED, &path_field_of(buf), n, &pay_digest);
-            crate::log_info!(
-                "sign-boot: 验签通过 载荷字节={} 读盘次数={} 包字节={} 起始LBA={} 拒启=false",
-                n, reads, sign::PKG_BYTES, sign::PKG_START_LBA
-            )
-        }
-        Err(e) => {
-            // 包形坏但名字读得出来 ⇒ 记成 Invalid：16 号对这个名字 fail-closed。
-            if sign::covered_path(buf).is_some() {
-                sign::publish_cover(sign::COVER_INVALID, &path_field_of(buf), 0, &[0u8; sign::DIGEST_BYTES]);
-            }
-            #[cfg(not(feature = "aurorafs"))]
-            crate::log_warn!(
-                "sign-boot: 验签被拒 理由={} 附带={} 读盘次数={} 包字节={} 起始LBA={} 拒启=false（ADR-080：只检测不拒启）",
-                sign::reason(e), sign::reason_arg(e), reads, sign::PKG_BYTES, sign::PKG_START_LBA
-            );
-            #[cfg(feature = "aurorafs")]
-            {
+            Err(e) => {
+                // 包形坏但名字读得出来 ⇒ 记成 Invalid：16 号对这个名字 fail-closed。
+                if sign::covered_path(buf).is_some() {
+                    sign::publish_cover(sign::COVER_INVALID, &path_field_of(buf), 0, &[0u8; sign::DIGEST_BYTES]);
+                }
+                #[cfg(not(feature = "aurorafs"))]
                 crate::log_warn!(
-                    "sign-boot: 验签被拒 理由={} 附带={} 读盘次数={} 包字节={} 起始LBA={} 拒启=true（ADR-303：开发拒启）",
+                    "sign-boot: 验签被拒 理由={} 附带={} 读盘次数={} 包字节={} 起始LBA={} 拒启=false（ADR-080：只检测不拒启）",
                     sign::reason(e), sign::reason_arg(e), reads, sign::PKG_BYTES, sign::PKG_START_LBA
                 );
-                update_gate::reject("package-signature");
+                #[cfg(feature = "aurorafs")]
+                {
+                    crate::log_warn!(
+                        "sign-boot: 验签被拒 理由={} 附带={} 读盘次数={} 包字节={} 起始LBA={} 拒启=true（ADR-303：开发拒启）",
+                        sign::reason(e), sign::reason_arg(e), reads, sign::PKG_BYTES, sign::PKG_START_LBA
+                    );
+                    update_gate::reject("package-signature");
+                }
             }
         }
-    }
+    }) else {
+        // 启动期单线程里出现"已被占用"只可能是同一段被调了两次，按 bug 处理。
+        publish_unknown();
+        crate::log_fatal!("sign-boot: 签名包缓冲被重入（BOOT_PKG_BUF）");
+        // 用 `boot_invalid` 而不是 `update_gate::reject`：后者在 `sig-check` 档下被 cfg 掉了，
+        // 而这个分支必须在**所有**编出 `stage_signature_check` 的档里都能 diverge。
+        exit::boot_invalid("sign package scratch reentered");
+    };
 }
-
 /// Stage4：跑 .ktests、报 P1–P5/P4 读数并交付退出码。
 /// 用例收尾的账（ADR-050 / ADR-061 / W1 收尾 B2）。
 /// 两类残留**分开点名**，因为成因与处置不同：

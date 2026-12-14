@@ -3,7 +3,8 @@
 use crate::{ahci, sign};
 use crate::ktests::common::{HELLO_ELF};
 use crate::ktest;
-use core::cell::UnsafeCell;
+#[cfg(feature = "sig-check")]
+use crate::scratch::Scratch;
 
 /// M9-a①：SHA-256 的现场。判据五格（**对不对**由宿主机的 `hashlib` 判，见矩阵第 25 行；
 /// 这一格只判内核自己知道的那些形状）：
@@ -101,13 +102,9 @@ ktest!(KT_SHA256, t_sha256);
 /// 签名包的缓冲（57,856 字节 = 56.5 KiB）比分配器上限大两个数量级，理由与 `ELF_SCRATCH`
 /// 同一条：按外部输入大小 `to_vec()` 第一次分配就走 `handle_alloc_error`，整机构成 39。
 #[cfg(feature = "sig-check")]
-struct PkgScratch(UnsafeCell<[u8; sign::PKG_BYTES]>);
-#[cfg(feature = "sig-check")]
-// SAFETY: 只在 `sig-check` 变体的这一条用例里用，调用点在关中断窗口内，
-//         可变借用只在这一次调用内活着（不外泄 `&'static mut`），不同时存在两份
-unsafe impl Sync for PkgScratch {}
-#[cfg(feature = "sig-check")]
-static PKG_BUF: PkgScratch = PkgScratch(UnsafeCell::new([0u8; sign::PKG_BYTES]));
+/// ADR-760 第二十六片：原来是 `PkgScratch(UnsafeCell<..>)` + `unsafe impl Sync` +
+/// 一句"借用只在这一次调用内活着"。换成 `Scratch` 之后由 `with` 的独占保证。
+static PKG_BUF: Scratch<[u8; sign::PKG_BYTES]> = Scratch::new([0u8; sign::PKG_BYTES]);
 
 /// M9-a②：盘上那份签名包的读取与验证。判据七格：
 /// 1 从固定 LBA 分块读满一整包（`sign::PKG_BYTES` 个字节一次不少，读失败就直接红）
@@ -130,110 +127,116 @@ fn t_sig_package() -> bool {
             return false;
         }
     };
-    // SAFETY: 见 `PkgScratch` —— 单一持有者、关中断窗口内的用例上下文、借用不出本次调用
-    let buf = unsafe { &mut *PKG_BUF.0.get() };
-    let mut off = 0usize;
-    let mut reads = 0usize;
-    while off < sign::PKG_BYTES {
-        let n = CHUNK.min(sign::PKG_BYTES - off);
-        let lba = sign::PKG_START_LBA + (off / sign::SECTOR_BYTES) as u64;
-        if let Err(e) = ahci::read_bytes(port, lba, &mut buf[off..off + n]) {
-            crate::log_fatal!("pkg: 第 {} 次分块读失败 lba={} 长={} {:?}", reads, lba, n, e);
-            return false;
-        }
-        off += n;
-        reads += 1;
-    }
-    let load_ok = off == sign::PKG_BYTES;
-    let accepted = sign::check_package(buf, &sign::PK_ANCHOR);
-    let (hdr_ok, verify_ok, pay_len) = match accepted {
-        Ok(n) => (true, true, n),
-        Err(e) => {
-            let h = !matches!(e, sign::PkgError::BadLen(_) | sign::PkgError::PayloadTooLong(_));
-            crate::log_fatal!("pkg: 真包被拒 理由={} 附带={}", sign::reason(e), sign::reason_arg(e));
-            (h, false, 0)
-        }
-    };
-    // 载荷 vs 内核手上那份夹具：两条来源必须给同一个数
-    let payload_same = pay_len == HELLO_ELF.len()
-        && sign::digest(&buf[sign::PAY_OFF..sign::PAY_OFF + pay_len])
-            == sign::digest(HELLO_ELF);
-    crate::log_info!(
-        "pkg: 取证 读满={} 次 字节={} 头自洽={} 验签={} 载荷长={}/{} 载荷同={} 锚点={:#010x}",
-        reads,
-        off,
-        hdr_ok,
-        verify_ok,
-        pay_len,
-        HELLO_ELF.len(),
-        payload_same,
-        u32::from_be_bytes([
-            sign::PK_ANCHOR[0],
-            sign::PK_ANCHOR[1],
-            sign::PK_ANCHOR[2],
-            sign::PK_ANCHOR[3]
-        ])
-    );
-    // 十二种篡改：改一个字节 → 必须被拒 → 打回理由 → 还原。还原是必须的，
-    // 否则下一格测的就不是"那一种篡改"而是前一种的残留（用例自己污染现场，与 ㊻ 同形）
-    let mut rejected = 0usize;
-    for (i, t) in sign::TAMPERS.iter().enumerate() {
-        buf[t.at] ^= t.mask;
-        let r = match sign::check_package(buf, &sign::PK_ANCHOR) {
-            Err(e) => {
-                rejected += 1;
-                (sign::reason(e), sign::reason_arg(e))
+    // ADR-760 第二十六片：读包、十二条篡改与判据整段进 `with`。闭包返回 bool，
+    // 里面所有 `return false` 变成"闭包返回 false"，语义与原来逐字相同。
+    let Some(ok) = PKG_BUF.with(|buf| -> bool {
+        let mut off = 0usize;
+        let mut reads = 0usize;
+        while off < sign::PKG_BYTES {
+            let n = CHUNK.min(sign::PKG_BYTES - off);
+            let lba = sign::PKG_START_LBA + (off / sign::SECTOR_BYTES) as u64;
+            if let Err(e) = ahci::read_bytes(port, lba, &mut buf[off..off + n]) {
+                crate::log_fatal!("pkg: 第 {} 次分块读失败 lba={} 长={} {:?}", reads, lba, n, e);
+                return false;
             }
-            Ok(_) => ("ACCEPTED", 0u32),
+            off += n;
+            reads += 1;
+        }
+        let load_ok = off == sign::PKG_BYTES;
+        let accepted = sign::check_package(buf, &sign::PK_ANCHOR);
+        let (hdr_ok, verify_ok, pay_len) = match accepted {
+            Ok(n) => (true, true, n),
+            Err(e) => {
+                let h = !matches!(e, sign::PkgError::BadLen(_) | sign::PkgError::PayloadTooLong(_));
+                crate::log_fatal!("pkg: 真包被拒 理由={} 附带={}", sign::reason(e), sign::reason_arg(e));
+                (h, false, 0)
+            }
         };
-        buf[t.at] ^= t.mask;
+        // 载荷 vs 内核手上那份夹具：两条来源必须给同一个数
+        let payload_same = pay_len == HELLO_ELF.len()
+            && sign::digest(&buf[sign::PAY_OFF..sign::PAY_OFF + pay_len])
+                == sign::digest(HELLO_ELF);
         crate::log_info!(
-            "pkg: 篡改 {} 位置={} 掩码={:#04x} 目的={} 理由={} 附带={}",
-            i,
-            t.at,
-            t.mask,
-            t.why,
-            r.0,
-            r.1
+            "pkg: 取证 读满={} 次 字节={} 头自洽={} 验签={} 载荷长={}/{} 载荷同={} 锚点={:#010x}",
+            reads,
+            off,
+            hdr_ok,
+            verify_ok,
+            pay_len,
+            HELLO_ELF.len(),
+            payload_same,
+            u32::from_be_bytes([
+                sign::PK_ANCHOR[0],
+                sign::PK_ANCHOR[1],
+                sign::PK_ANCHOR[2],
+                sign::PK_ANCHOR[3]
+            ])
         );
-    }
-    let tamper_ok = rejected == sign::TAMPERS.len();
-    // 大包读完之后引导盘那条路仍然完好
-    let mut head = [0u8; 512];
-    let ahci_still_ok = ahci::read_bytes(port, 1, &mut head).is_ok() && &head[0..8] == b"EFI PART";
-    let covered = sign::covered_path(buf).and_then(|p| core::str::from_utf8(p).ok());
-    let path_ok = covered == Some("/HELLO.ELF");
-    crate::log_info!(
-        "pkg: 判据 读满={} 头自洽={} 验签={} 载荷同={} 篡改全拒={}/{} AHCI照常={} 覆盖={:?}",
-        load_ok,
-        hdr_ok,
-        verify_ok,
-        payload_same,
-        rejected,
-        sign::TAMPERS.len(),
-        ahci_still_ok,
-        covered
-    );
-    // 启动阶段发布的覆盖记录：名字、载荷长、摘要都要对上内核手上那份夹具。
-    let cov = sign::cover();
-    let cov_name = sign::path_in_field(&cov.path_field);
-    let cov_digest_same = cov.pay_digest == sign::digest(HELLO_ELF);
-    let cover_ok = cov.state == sign::COVER_VERIFIED
-        && cov_name == Some(&b"/HELLO.ELF"[..])
-        && cov.pay_len == HELLO_ELF.len()
-        && cov_digest_same;
-    crate::log_info!(
-        "pkg: 覆盖记录 状态={} 名={:?} 载荷长={}/{} 摘要同={}",
-        cov.state,
-        cov_name.and_then(|p| core::str::from_utf8(p).ok()),
-        cov.pay_len,
-        HELLO_ELF.len(),
-        cov_digest_same
-    );
-    let ok = load_ok && hdr_ok && verify_ok && payload_same && tamper_ok && ahci_still_ok && path_ok && cover_ok;
-    if !ok {
-        crate::log_fatal!("pkg: 签名包判据不成立（上面的取证、十二条篡改与判据行是全部读数）");
-    }
+        // 十二种篡改：改一个字节 → 必须被拒 → 打回理由 → 还原。还原是必须的，
+        // 否则下一格测的就不是"那一种篡改"而是前一种的残留（用例自己污染现场，与 ㊻ 同形）
+        let mut rejected = 0usize;
+        for (i, t) in sign::TAMPERS.iter().enumerate() {
+            buf[t.at] ^= t.mask;
+            let r = match sign::check_package(buf, &sign::PK_ANCHOR) {
+                Err(e) => {
+                    rejected += 1;
+                    (sign::reason(e), sign::reason_arg(e))
+                }
+                Ok(_) => ("ACCEPTED", 0u32),
+            };
+            buf[t.at] ^= t.mask;
+            crate::log_info!(
+                "pkg: 篡改 {} 位置={} 掩码={:#04x} 目的={} 理由={} 附带={}",
+                i,
+                t.at,
+                t.mask,
+                t.why,
+                r.0,
+                r.1
+            );
+        }
+        let tamper_ok = rejected == sign::TAMPERS.len();
+        // 大包读完之后引导盘那条路仍然完好
+        let mut head = [0u8; 512];
+        let ahci_still_ok = ahci::read_bytes(port, 1, &mut head).is_ok() && &head[0..8] == b"EFI PART";
+        let covered = sign::covered_path(buf).and_then(|p| core::str::from_utf8(p).ok());
+        let path_ok = covered == Some("/HELLO.ELF");
+        crate::log_info!(
+            "pkg: 判据 读满={} 头自洽={} 验签={} 载荷同={} 篡改全拒={}/{} AHCI照常={} 覆盖={:?}",
+            load_ok,
+            hdr_ok,
+            verify_ok,
+            payload_same,
+            rejected,
+            sign::TAMPERS.len(),
+            ahci_still_ok,
+            covered
+        );
+        // 启动阶段发布的覆盖记录：名字、载荷长、摘要都要对上内核手上那份夹具。
+        let cov = sign::cover();
+        let cov_name = sign::path_in_field(&cov.path_field);
+        let cov_digest_same = cov.pay_digest == sign::digest(HELLO_ELF);
+        let cover_ok = cov.state == sign::COVER_VERIFIED
+            && cov_name == Some(&b"/HELLO.ELF"[..])
+            && cov.pay_len == HELLO_ELF.len()
+            && cov_digest_same;
+        crate::log_info!(
+            "pkg: 覆盖记录 状态={} 名={:?} 载荷长={}/{} 摘要同={}",
+            cov.state,
+            cov_name.and_then(|p| core::str::from_utf8(p).ok()),
+            cov.pay_len,
+            HELLO_ELF.len(),
+            cov_digest_same
+        );
+        let ok = load_ok && hdr_ok && verify_ok && payload_same && tamper_ok && ahci_still_ok && path_ok && cover_ok;
+        if !ok {
+            crate::log_fatal!("pkg: 签名包判据不成立（上面的取证、十二条篡改与判据行是全部读数）");
+        }
+        ok
+    }) else {
+        crate::log_fatal!("pkg: 签名包缓冲被重入（PKG_BUF）");
+        return false;
+    };
     ok
 }
 #[cfg(feature = "sig-check")]

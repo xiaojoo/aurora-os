@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十五片
+### 2.1 已落地的二十六片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -980,6 +980,77 @@ ROOT.get()
 读数：**749 → 744**（U2 191 → 189、U4 117 → 114），`memory/heap` 7 → 5、`main` 7 → 2。
 内核 src 428 → 423（产品 365 → 360）。
 
+**第二十六片 `Scratch<T>`：不是所有静态量都该进锁，但"只借一会儿"这件事应该有个类型**
+
+前二十五片处理的都是"数据与它的锁是同一个值"。这一片处理的是反面：三块缓冲区
+**既不能进锁、也不该进锁**——101 KiB（TUF 链区 198 扇区）、113 扇区（签名包）、32 KiB（ktest ELF）。
+它们远超 `LARGE_MAX = 2048`，也远超 16 KiB 内核栈，只能放静态区；而它们的使用方式是
+"启动期整段读进来、用完就走"，没有第二个读者，加锁只是给一个不存在的问题付代价。
+
+原来的三份写法一字不差地重复了四遍（`main` 的 `BootPkgCell`、`update_gate` 的 `TufRegionCell`、
+`ktests/security/sign` 的 `PkgScratch`、`ktests/syscall/elf` 的 `ElfScratch`）：
+
+```rust
+struct X(UnsafeCell<[u8; N]>);
+// SAFETY: 只有一个访问者；借用不出本次调用
+unsafe impl Sync for X {}
+static BUF: X = X(UnsafeCell::new([0u8; N]));
+```
+
+三处 unsafe（`impl Sync` + `UnsafeCell::get` 那次 `&mut *`，加上调用点的 `unsafe` 块），
+而"只有一个访问者"这句话**只有 grep 能核**。第二十四片对 `static mut` 的那条判断在这里同样成立：
+一段注释表达不了"同一时刻至多一个借用者"。
+
+新建顶层模块 `kernel/src/scratch.rs`：
+
+```rust
+pub struct Scratch<T> { busy: AtomicBool, buf: UnsafeCell<T> }
+pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R>
+```
+
+`with` 先 CAS 把 `busy` 从 `false` 翻成 `true`（`Acquire`），成功才给出 `&mut T`；闭包返回后
+`Release` 复位。CAS 失败返回 `None`，**不自旋**。四条不变量由类型和 `compare_exchange` 表达：
+`with` 是唯一访问路径 · 借用活不过闭包 · 同刻至多一个 `&mut T` · 占用必返回 `None`。
+
+三条设计判断：
+
+- **`T: Send` 而不是 `T: Send + Sync`**。`Scratch` 永远只把 `&mut T` 交给一个人，从不共享 `&T`，
+  所以元素只需要能跨线程搬。这条约束是实质的：带裸指针的 `T` 过不了。
+- **`None` 而不自旋**。占用时的正确动作取决于调用方——启动期是 bug（fatal），ktest 是这条用例
+  自己失效（返回 false），库猜不出来。这也让它**可以在 ISR 里被调**：只会返回 `None`，不会死锁。
+- **它不是锁**。不关中断、不抢 `RANK_*`、不制造顺序依赖。所以 `with` 的闭包里可以取锁、可以读盘
+  ——`update_gate` 的 TUF 区在那次借用里读 25 次盘（`ahci::read_bytes`），
+  而 `ahci` 内部要拿 `RANK_BLOCK_DRIVER`。如果 `Scratch` 是一把锁，这里就是一个新的锁序约束；
+  它不是一个锁，所以这里什么也没有发生。
+
+四处迁移，每处的接口缝都不一样：
+
+- `main` 的 `BOOT_PKG_BUF`：`stage_signature_check` 从"取 `&mut`"改成整段包进 `with`，
+  读包 + 验签 + 十二条判据全在闭包里。缓冲被重入时 `log_fatal!` + `exit::boot_invalid`。
+  **这里踩了一个 cfg 坑**：原本想用 `update_gate::reject` 收尾，但那个模块在 `sig-check` 档下
+  被 cfg 掉了，于是 `else` 分支不 diverge、`let...else` 编译失败。改用 `exit::boot_invalid`
+  才对——**一个必须在所有 feature 组合下都存在的分支，不能依赖只在某一档存在的符号**。
+- `update_gate` 的 `TUF_REGION`：`verify_tuf_chain` 缩成"取 port + `with(|region| verify_region(..))`"，
+  把原来 45 行原地逻辑抽成 `fn verify_region(port, region, floors)`。`TufError` 新增 `Busy` 变体
+  ——"缓冲被占用"在这一层是一个真实错误，而不是 `Option` 能表达的东西。
+- `ktests/security/sign` 的 `PKG_BUF`：这一处最能看出闭包的代价。原来十二条篡改各写一个
+  `return false`，进闭包后全部变成"闭包返回 false"，外层 `let Some(ok) = ... else { ... }` 再接一次。
+  **`return` 不能穿透闭包**——这是 `with` 形状的真实成本，不是可以绕过的小事。
+- `ktests/syscall/elf` 的 `ELF_BUF`：`with_elf_copy` 本来返回 `Option<R>`，"缓冲不够"与"已被占用"
+  在 `Option` 上合成一条路，调用方一个字没改。这是唯一一处迁移后**签名完全不变**的。
+
+**没迁的一处**：`ktests/storage/fs` 的 `ELF_DISK`（1 处 U4）。`t_fat32_exec` 是一整个大函数，
+迁 `Scratch` 要把后半段连同嵌套闭包整体包进去，改动面与收益不成比例。**记在这里是为了让下一个人
+知道它被看过，而不是漏了。**
+
+一处**不做**的加固：外部评估建议在 `validate_free` 加一条 `p % cls == 0`（挡住"释放时传错 size、
+槽位被放进错的大小类"）。这条挡的是违反 `GlobalAlloc` 契约的调用方 UB，既不减少 unsafe 数量，
+也不属于本 ADR 的形状问题，记为未决（见 §7）。
+
+读数：**744 → 738**（U2 189 → 190、U4 114 → 107），`main` 的 U4 2 → 0、`update_gate` 2 → 0、
+`ktests/security/sign` 2 → 0、`ktests/syscall/elf` 2 → 0，`scratch` 自身 2 处（U2 1 + U4 1）。
+内核 src 423 → 417（产品 360 → 358；ktests 63 → 59）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1407,6 +1478,34 @@ ids=[0, 1, 2, 3]` 说明 `MP_SNAP` 存进了 `Once`；默认档的 `t_ap_boot_ab
 
 对账：**749 → 744**、U2 191 → 189、U4 117 → 114。内核 src 428 → 423（产品 365 → 360）。
 
+**第二十六片（744 → 738）：档位从五档加到七档，因为两处新代码在 feature 后面**
+
+`Scratch` 本身是纯类型，任何档都会编进去；但两处迁移的现场是门控的：
+`t_sig_package` 只在 `sig-check` 下存在，TUF 区读盘只在 `tuf-chain-gate` 下走。
+这两档必须单列，否则"编译通过"会被误当成"跑过了"。
+
+| 档 | 结果 | ELF | 覆盖的是哪条路 |
+| --- | --- | --- | --- |
+| 默认 | 108/108 | `a620a89680a3` | `t_elf_load_run`（`ELF_BUF` 的真实借用）+ 无签名的启动路径 |
+| `--features handles` | 166/166 | `37b8badef5c1` | ktest 面最宽的一组 |
+| `--features fs-open` | 198/198 | `b44ccdd1d48e` | FAT32 多级路径 |
+| `--features s2-initrd` | 198/198 | `b4ef96a66f5f` | `limine: mp present cpus=4` |
+| `--features kdump` | 109/109 | `b97cfb9176ce` | 崩溃路径 |
+| `--features sig-check` | 110/110 | `8b412f081ea3` | **`t_sig_package`：十二条篡改全在 `PKG_BUF.with` 闭包里** |
+| `--features tuf-chain-gate` | 108/108 | `1ca1044de128` | **`verify_region`：在 `with` 的闭包里读 25 次盘** |
+
+`sig-check` 档最值得看的是它**没有变化**：那条用例原来靠 `unsafe { &mut *PKG_BUF.0.get() }`
+拿缓冲，现在靠 `with`，十二条篡改与十二条判据的措辞一字未改，结果仍是 `passed`。
+`tuf-chain-gate` 档同理——`verify_tuf_chain` 的 `TufError::Busy` 分支没被触发过，
+因为"同一时刻只有一个借用者"这条现在由 CAS 保证，而不是由调用顺序保证。
+
+七个产品 ELF 全部与上一片不同，这是预期的：`Scratch` 是第一次进入编译单元的
+静态值来源，`update_gate` 与两份 ktest 的源码文本也进了 debug info。夹具侧一个字节没动
+——`check-rw-manifest` / `check-pkg-manifest` 两道核的就是那 16 个 ELF 的 sha，
+它们与其余 54 道一起在改动后全绿。
+
+对账：**744 → 738**、U2 189 → 190、U4 114 → 107。内核 src 423 → 417（产品 360 → 358）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -1414,6 +1513,15 @@ ids=[0, 1, 2, 3]` 说明 `MP_SNAP` 存进了 `Once`；默认档的 `t_ap_boot_ab
 不涉及盘上格式、不涉及 ABI。
 
 ## 7 未决
+
+0. **`validate_free` 要不要加 `p % cls == 0`（第二十六片带来的外部建议，暂不做）**：
+   槽位是按大小类对齐切出来的，如果 `dealloc` 的调用方传错了 `size`，槽位会被放进错的大小类，
+   而现有的范围检查（`[base, bump)`）查不出这件事。加上取模检查能当场拦进 L4。
+   **不做的理由**：它挡的是违反 `GlobalAlloc` 契约的调用方 UB——`dealloc` 的签名已经把
+   "`layout` 必须与 `alloc` 时相同"写进契约，再验一次是把编译器该管的事搬到运行时；
+   而且它一处 unsafe 都不减，与本 ADR 的形状无关。如果以后出现真实的"传错 size"故障，
+   这条会重新变成"值"，那时再加。
+
 
 1. **剩下那些模块的形状已经枚举完，且都不属于"机械迁移"**：
    - ~~`driver/mod`（U4 17）：`DriverCtx::mmio_of` 返回抹平生命周期的 `&'a MmioEntry`，

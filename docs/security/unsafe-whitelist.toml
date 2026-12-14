@@ -207,9 +207,6 @@ U4 = 6
 # 远超内核栈（4 页 = 16,384）与 LARGE_MAX = 2048，只能放静态区 + UnsafeCell。
 # 与 main.rs 的 BOOT_PKG_BUF 同一手法：单一访问者、启动编排只调一次、
 # 借用不出本次调用、调用点在 AP 释放之前。这 2 处就是那个 static 与它的解引用。
-[modules."update_gate"]
-U4 = 2
-
 # ADR-760 第五片把 `RETX_POOL` 收进 `IrqSpinLock`（6 → 3）；第九片的第九刀把 `SocketTcp`
 # 从 `UnsafeCell` 换成 `Cell`、把 `MAC_OF` 从 `AtomicU64` + `transmute` 换成 `Once<fn(..)>`，
 # 最后 3 处清零 ⇒ **本模块整段删除**，文件头加 `#![forbid(unsafe_code)]`。
@@ -349,7 +346,12 @@ U2 = 10
 # `GlobalAlloc::dealloc`（"声明 + 调用块"这一对一起消失，7 → 5）；`main` 的 `MP_SNAP`
 # 收进 `Once<limine::Mp>`（7 → 2）。
 # 净 −5：749-5=744、U2 191-2=189、U4 117-3=114。
-total = 744
+# 2026-12-14 ADR-760 第二十六片：`kernel/src/scratch.rs` 落地（`Scratch<T>`，自身 2 处），
+# 四处静态缓冲迁移过去：`main` 的 `BOOT_PKG_BUF`（2 → 0）、`update_gate` 的 `TUF_REGION`
+# （2 → 0，整段删除）、`ktests/security/sign` 的 `PKG_BUF`（2 → 0，整段删除）、
+# `ktests/syscall/elf` 的 `ELF_BUF`（2 → 0，整段删除）。
+# 净 −6：744-6=738、U2 189+1=190、U4 114-8+1=107。
+total = 738
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -365,14 +367,14 @@ U1 = 151
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
-U2 = 189
+U2 = 190
 U3 = 4
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
 # 第十九片：driver/ahci 4 → 0（见上）。
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
-U4 = 114
+U4 = 107
 U5 = 235
 U6 = 51
 
@@ -399,6 +401,14 @@ U1 = 5
 U1 = 1
 U2 = 2
 U4 = 4
+
+# ADR-760 第二十六片新增：`Scratch<T>`（大块一次性借用缓冲）。
+# 2 处 = `unsafe impl Sync`（U4）+ `with` 里那次 `&mut *buf.get()`（U2）。
+# 它不是一个同步原语而是一个"独占借用"：不自旋、不关中断、不参与锁序，
+# 所以 `with` 的闭包里可以取锁、读盘（TUF 区读 25 次盘就是这么跑的）。
+[modules."scratch"]
+U2 = 1
+U4 = 1
 
 [modules."percpu"]
 U2 = 2
@@ -486,15 +496,9 @@ U6 = 25
 U1 = 3
 U6 = 3
 
-[modules."ktests/security/sign"]
-U4 = 2
-
 [modules."ktests/storage/fs"]
 U4 = 1
 U6 = 3
-
-[modules."ktests/syscall/elf"]
-U4 = 2
 
 [modules."ktests/syscall/user"]
 U6 = 1
@@ -504,8 +508,9 @@ U6 = 1
 # 剩下 2 处只能挪不能消：`capture::enter_capture` 的调用、s2-initrd 的 `from_raw_parts`。
 # 注意 `main.rs` 是 crate 根，`#![forbid(unsafe_code)]` 会禁掉整个内核，所以这个模块
 # 没有编译器那一层闸，只有 check-unsafe 的计数棘轮。
+# 第二十六片：`BOOT_PKG_BUF` 的 2 处（`BootPkgCell` + `unsafe impl Sync`）进 `Scratch`，
+# U4 清零；剩下这 2 处 U2 一个都没动（它们本来就是"只能挪不能消"）。
 U2 = 2
-U4 = 2
 
 # ADR-247：每 CPU 独占 capture 栈与快照；旧栈现场只在跳转前复制，NMI 只写自身槽。
 [modules."capture"]

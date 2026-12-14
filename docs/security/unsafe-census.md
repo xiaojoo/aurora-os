@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 744 处。U1 151 · U2 189 · U3 4 · U4 114 · U5 235 · U6 51
+总计 738 处。U1 151 · U2 190 · U3 4 · U4 107 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -125,19 +125,37 @@
 > "`unsafe fn` 声明 + 调用块的 `unsafe`"这一对并进 `dealloc` 之后一起消失（7 → 5）。
 > `main` 的 `MP_SNAP` 3 处收进 `Once<limine::Mp>`（7 → 2）。
 > 净 −5：749−5=744；U2 191−2=189、U4 117−3=114。
+>
+> **2026-12-14（ADR-760）第二十六片：`Scratch<T>` 落地，四处静态缓冲迁过去**：
+> 这一片不是"数据进锁"，恰恰相反——它处理的是**数据不能进锁、也不该进锁**的那一类：
+> 101 KiB（TUF 区）/ 113 扇区（签名包）/ 32 KiB（ktest ELF）三块缓冲区，
+> 都远超 `LARGE_MAX = 2048`，也远超 16 KiB 内核栈，只能放静态区。
+> 原来的写法一律是 `struct X(UnsafeCell<..>) + unsafe impl Sync` + 一句注释说
+> "只有一个访问者 / 借用不出本次调用"。新建 `kernel/src/scratch.rs` 把这个形状固定成
+> 一个类型：`Scratch<T>` 内部只有 `AtomicBool busy` + `UnsafeCell<T>`，
+> 对外唯一入口 `with(|&mut T| -> R) -> Option<R>`——CAS 拿到独占才给 `&mut`，
+> 借用活不过闭包，占用时返回 `None` 而不是自旋。
+> **它不是锁**：不关中断、不自旋、不参与锁序，所以 `with` 的闭包里取锁、读盘
+> （TUF 区读 25 次盘）都不破坏 `RANK_*`。
+> 迁移四处：`main` 的 `BOOT_PKG_BUF` 2 → **0**、`update_gate` 的 `TUF_REGION` 2 → **0**、
+> `ktests/security/sign` 的 `PKG_BUF` 2 → **0**、`ktests/syscall/elf` 的 `ELF_BUF` 2 → **0**；
+> `Scratch` 自身 2 处（`unsafe impl Sync` U4 + `with` 里 `&mut *` U2）。
+> 净 −6：744−6=738；U4 114−8+1=107、U2 189+1=190。
+> 留一处没迁：`ktests/storage/fs` 的 `ELF_DISK`（1 处 U4）。`t_fat32_exec` 是一整个大函数，
+> 迁 `Scratch` 要把后半段连同嵌套闭包整体包进去，改动面与收益不成比例。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 151 |
-| U2 | 页表、物理内存与 MMIO | 189 |
+| U2 | 页表、物理内存与 MMIO | 190 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 114 |
+| U4 | 并发共享状态与 UnsafeCell | 107 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：423 处（产品路径 360 + ktests 63）。
-> 这份分解与上表对得上：744 − 321（`user/*`）− 63（`ktests`）= 360。
+> 仅 `kernel/src` 的口径要另算：417 处（产品路径 358 + ktests 59）。
+> 这份分解与上表对得上：738 − 321（`user/*`）− 59（`ktests`）= 358。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -266,6 +284,44 @@ hlt 还没执行"的窗口（`sti` 后紧跟 `hlt` 有一个一代 CPU 的既有
 | U1 | 91 | `unsafe { core::arch::asm!("rdmsr", in("ecx") msr, lateout("eax") lo, lateout("edx") hi, options(nomem, preserv` |
 | U1 | 101 | `unsafe { core::arch::asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nome` |
 | U1 | 114 | `unsafe { let mut v: u64; core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, preserves_flags));` |
+
+### scratch
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U4 | 45 | `unsafe impl<T: Send> Sync for Scratch<T> {}` |
+| U2 | 67 | `let r = f(unsafe { &mut *self.buf.get() });` （`with` 里 CAS 成功后的那次独占借用）|
+
+**这个模块就是 `UnsafeCell` + `unsafe impl Sync` 那一族的收口。** ADR-760 之前，
+每一块"放静态区、只借一会儿"的缓冲都自己写一遍：一个 `struct X(UnsafeCell<[u8; N]>)`、
+一句 `unsafe impl Sync`、一行 `unsafe { &mut *X.0.get() }`、再加一段注释说明
+"只有一个访问者""借用不出本次调用"。三份这样的代码长在三个文件里，
+"只有一次访问"这句话只有 grep 能核。
+
+`Scratch<T>` 把它固定成一个类型：
+
+```rust
+pub struct Scratch<T> { busy: AtomicBool, buf: UnsafeCell<T> }
+pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R>
+```
+
+三条设计判断：
+
+- **`T: Send` 而不是 `T: Send + Sync`**。`Scratch` 永远只把 `&mut T` 给一个人，
+  从不共享 `&T`，所以元素只需要能跨线程搬，不需要能并发读。
+- **`None` 而不自旋**。占用时的正确动作取决于调用方（启动期是 bug → fatal，
+  ktest 是这条用例自己失效 → 返回 false），库里猜不出来。
+- **不是锁**。不关中断、不抢 `RANK_*`、不制造顺序依赖。`update_gate` 的 25 次读盘
+  就发生在 `with` 的闭包里。万一在 ISR 里被调，它只会返回 `None`，不会死锁。
+
+四条不变量（比原来那三份注释加起来还少一条）：
+`with` 是唯一访问路径 · 借用活不过闭包 · 同刻至多一个 `&mut T` · 占用必返回 `None`。
+它们都由类型与 `compare_exchange` 表达，不再由注释表达。
+
+不是免费：`T: Send` 是这个类型的实质约束（`limine::Mp` 那种全标量结构天然满足，
+带裸指针的就不行），而且闭包里不能 `return`——要提前退出只能让闭包返回一个值。
+后者在 `t_sig_package` 里体现得最明显：原来十二条篡改各写一个 `return false`，
+现在全部变成"闭包返回 false"。
 
 ### percpu
 
@@ -615,13 +671,14 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 | U6 | 1766 | `unsafe { core::ptr::write_volatile(win.0 as *mut u64, 0x5a5a_5a5a_5a5a_5a5a) }; let written = unsafe { core::p` |
 | U6 | 1767 | `let written = unsafe { core::ptr::read_volatile(win.0 as *const u64) }; drop(m); let after = mm::shootdown_sta` |
 
-### ktests/security/sign
+**ktests/security/sign（已清零，保留为终点记录）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 108 | `unsafe impl Sync for PkgScratch {} #[cfg(feature = "sig-check")] static PKG_BUF: PkgScratch = PkgScratch(Unsaf` |
-| U4 | 134 | `let buf = unsafe { &mut *PKG_BUF.0.get() }; let mut off = 0usize; let mut reads = 0usize;` |
-
+原 2 处 U4 = `PkgScratch` 的 `unsafe impl Sync` + `t_sig_package` 里那次
+`&mut *PKG_BUF.0.get()`。第二十六片换成 `Scratch<[u8; sign::PKG_BYTES]>`，
+读包 + 十二条篡改 + 判据整段进 `with` 闭包，闭包返回 `bool`，里面原来的
+`return false` 变成"闭包返回 false"。缓冲被重入时 `with` 给 `None`，
+用例自己报 `log_fatal!` 并返回 `false`（原来这种情况是直接被 `unsafe` 越过、
+读到一个正被另一半改着的缓冲区）。
 ### ktests/storage/fs
 
 | 类别 | 行 | 形状 |
@@ -699,13 +756,12 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 |---|---|---|
 | U6 | 630 | `unsafe { core::ptr::write_volatile(kva as *mut u64, MAGIC); let got = core::ptr::read_volatile(kva as *const u64); ...` |
 
-### ktests/syscall/elf
+**ktests/syscall/elf（已清零，保留为终点记录）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 21 | `unsafe impl Sync for ElfScratch {} static ELF_BUF: ElfScratch = ElfScratch(UnsafeCell::new([0u8; ELF_SCRATCH])` |
-| U4 | 34 | `let buf = unsafe { &mut *ELF_BUF.0.get() }; buf[..n].copy_from_slice(HELLO_ELF); Some(f(&mut buf[..n]))` |
-
+原 2 处 U4 = `ElfScratch` 的 `unsafe impl Sync` + `with_elf_copy` 里那次
+`&mut *ELF_BUF.0.get()`。第二十六片换成 `Scratch<[u8; ELF_SCRATCH]>`，
+`with_elf_copy` 的两条失败路（缓冲不够 / 已被占用）在 `Option` 上合成一条，
+返回类型 `Option<R>` 与原来完全一致，调用方一个字没改。
 ### ktests/syscall/user
 
 | 类别 | 行 | 形状 |
@@ -722,11 +778,19 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 剩 2 处：`capture::enter_capture` 的调用、s2-initrd 的 `from_raw_parts`。两者都只能挪不能消
 （挪进 `capture`/`limine` 总数不变）。
 
+**ADR-760 第二十六片**：`BOOT_PKG_BUF` 的 2 处（`BootPkgCell` 包装 +
+`unsafe impl Sync`）换成 `Scratch<[u8; sign::PKG_BYTES]>`，U4 清零。
+`stage_signature_check` 从"取 `&mut`"改成整段包进 `BOOT_PKG_BUF.with(|buf| ...)`，
+读包 + 验签 + 十二条判据全在闭包里；`with` 返回 `None`（缓冲被重入）时
+`log_fatal!` + `exit::boot_invalid`。这里没有用 `update_gate::reject`，
+因为后者在 `sig-check` 档下被 cfg 掉了，而这个 `else` 分支必须在**所有**能编出
+`stage_signature_check` 的档里都能 diverge。
+
 **这个模块是全 ADR 唯一一个"降到 0 也锁不住"的**：`main.rs` 是 crate 根，
 在这里写 `#![forbid(unsafe_code)]` 会禁掉整个内核 crate。所以它降下来之后，
 拦着它长回来的只有 check-unsafe 的模块计数棘轮，没有编译器那一层。
-| U4 | 1088 | `unsafe impl Sync for BootPkgCell {} static BOOT_PKG_BUF: BootPkgCell = BootPkgCell(UnsafeCell::new([0u8; sign::PKG_BYTES]));` |
-| U4 | 1138 | `let buf = unsafe { &mut *BOOT_PKG_BUF.0.get() }; let mut off = 0usize; let mut reads = 0usize;` |
+| U2 | 207 | `unsafe { capture::enter_capture(&site, frame) }` （崩溃入口，只能挪不能消）|
+| U2 | 679 | `unsafe { core::slice::from_raw_parts(va as *const u8, size) }` （s2-initrd 模块响应，同上）|
 ### memory/heap
 
 5 处。**ADR-760 第二十五片**：原来的 7 处里有 2 处是纯粹的搬家成本——
@@ -829,20 +893,14 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 | U2 | 340 | `let atom = unsafe { &*(pa as *const core::sync::atomic::AtomicU64) };` |
 
 
-### update_gate
+**update_gate（已清零，保留为终点记录——它不再是 `[modules]` 条目，所以不占 `###`）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 93 | `unsafe impl Sync for TufRegionCell {}` （ADR-340：TUF 链区 198 扇区 = 101,376 字节的静态缓冲）|
-| U4 | 109 | `unsafe { &mut *TUF_REGION.0.get() }` （`verify_tuf_chain` 读盘前取唯一可变借用）|
-
-**为什么这里必须是 `UnsafeCell` 而不是栈数组**：198 扇区 = 101,376 字节，
-远超 `LARGE_MAX = 2048`，也远超内核栈（`STACK_PAGES = 4` = 16,384）。
-按容量开栈数组会把栈打穿 —— 那条纪律在 AGENTS.md 里写着（"栈数组不许跟容量走"），
-`main.rs` 的 `BOOT_PKG_BUF`（113 扇区）是同一手法的先例。
-
-**不变量**：单一访问者（只有 `verify_tuf_chain` 用）、启动编排只调一次、
-借用不出本次调用、调用点在 AP 释放之前。这四条都能用 grep 与 after_switch 顺序核。
+原 2 处 U4 = `unsafe impl Sync for TufRegionCell {}` + `verify_tuf_chain` 里那次
+`&mut *TUF_REGION.0.get()`。ADR-760 第二十六片把它换成
+`static TUF_REGION: Scratch<[u8; TUF_REGION_BYTES]>`，`verify_tuf_chain` 缩成
+"取 port + `TUF_REGION.with(|region| verify_region(port, region, floors))`"。
+"198 扇区不能上栈"这条理由一字未变（`LARGE_MAX = 2048`、内核栈 16 KiB），
+变的只是"谁保证同一时刻只有一个借用者"——从注释与 grep 变成 `Scratch::with` 的 CAS。
 
 **network/socket（已清零，保留为终点记录——它不再是 `[modules]` 条目，所以不占 `###`）**
 

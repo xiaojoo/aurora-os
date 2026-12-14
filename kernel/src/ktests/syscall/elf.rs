@@ -4,8 +4,8 @@ use crate::arch::x86_64::{apic, cpu, trap};
 use crate::{acpi, arch, elf, heap, mm, sched, tsc, user};
 use crate::ktests::common::{HELLO_ELF, P7_CALLS};
 use crate::ktest;
+use crate::scratch::Scratch;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 
 /// 用例的可变副本缓冲。**这里不能用 `Vec`**：本内核的分配器上限是
 /// `heap::LARGE_MAX = 2048` 字节（`t_heap_rejects_oversize` 验的就是这条），
@@ -15,11 +15,9 @@ use core::cell::UnsafeCell;
 /// 这条不是测试的小修补，它是 M4-2 的一条硬约束：**加载器不许按段大小分配内存**，
 /// 只能从文件缓冲区流式取字节（已记 BACKLOG）。
 const ELF_SCRATCH: usize = 32 * 1024;
-struct ElfScratch(UnsafeCell<[u8; ELF_SCRATCH]>);
-// SAFETY: 只在 ktest 自己的上下文里用，调用点在关中断窗口内，且每次借用都被
-// `with_elf_copy` 限制在一次调用的函数体内——不同时存在两份可变引用。
-unsafe impl Sync for ElfScratch {}
-static ELF_BUF: ElfScratch = ElfScratch(UnsafeCell::new([0u8; ELF_SCRATCH]));
+/// ADR-760 第二十六片：原来是 `ElfScratch(UnsafeCell<..>)` + `unsafe impl Sync` +
+/// 一句"不同时存在两份可变引用"。换成 `Scratch` 之后那句约定由 `with` 的独占保证。
+static ELF_BUF: Scratch<[u8; ELF_SCRATCH]> = Scratch::new([0u8; ELF_SCRATCH]);
 
 /// 把夹具拷进静态缓冲，交出一个**只在这次调用内活着**的可变切片。
 /// 返回 `None` = 缓冲不够大。那是一种"用例自己失效"的状态，必须逐条算失败，
@@ -29,11 +27,12 @@ fn with_elf_copy<R>(f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
     if n > ELF_SCRATCH {
         return None;
     }
-    // SAFETY: 见 ElfScratch——单一持有者、关中断窗口内的用例上下文，
-    // 且返回的切片在本次调用内就失效（不外泄 `&'static mut`）
-    let buf = unsafe { &mut *ELF_BUF.0.get() };
-    buf[..n].copy_from_slice(HELLO_ELF);
-    Some(f(&mut buf[..n]))
+    // `with` 的返回值就是 `Option<R>`，与原来的签名一致；`None` 两义合并成一种
+    // （缓冲不够大 / 已被占用），调用方本来就把它当"这条用例自己失效"。
+    ELF_BUF.with(|buf| {
+        buf[..n].copy_from_slice(HELLO_ELF);
+        f(&mut buf[..n])
+    })
 }
 
 fn put16(v: &mut [u8], at: usize, x: u16) {

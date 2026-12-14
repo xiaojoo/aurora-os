@@ -1,4 +1,5 @@
 use crate::driver::ahci::{self, AhciError};
+use crate::scratch::Scratch;
 use host_aurorafs::update::{verify_boot_candidate, BootGateError, Machine, RecordError};
 #[cfg(feature = "tuf-chain-gate")]
 use host_aurorafs::tuf::{
@@ -77,22 +78,21 @@ pub enum TufError {
     Io(AhciError),
     Sector(SectorError),
     Chain(ChainError),
+    /// 链区缓冲已被占用。启动期单线程路径上只可能是同一段被调了两次（ADR-760 第二十六片）。
+    Busy,
 }
 
 /// 一次读盘用的缓冲。
 ///
-/// **为什么是 `static` + `UnsafeCell` 而不是栈数组**：101,376 字节远超 `LARGE_MAX = 2048`，
+/// **为什么是 `static` 而不是栈数组**：101,376 字节远超 `LARGE_MAX = 2048`，
 /// 也超过内核栈（4 页 = 16,384）。按容量开栈数组会把栈打穿 ——
 /// 那条纪律在 AGENTS.md 里写着，`BOOT_PKG_BUF` 是同一手法的先例。
+///
+/// ADR-760 第二十六片：原来是 `TufRegionCell(UnsafeCell<..>)` + `unsafe impl Sync`；
+/// 换成 `Scratch` 之后"单一访问者"从注释变成运行时强制，而且读盘那 25 次循环是在
+/// `with` 的闭包里跑的 —— `Scratch` 不是锁，所以那条路径不需要在锁序表里新增任何边。
 #[cfg(feature = "tuf-chain-gate")]
-struct TufRegionCell(core::cell::UnsafeCell<[u8; TUF_REGION_BYTES]>);
-// SAFETY: 单一访问者 —— 只有 `verify_tuf_chain` 用，启动编排只调一次，
-// 借用不出本次调用；调用点在 AP 释放之前（`smp::bringup` 晚于本阶段）。
-// 不变量由"启动编排的顺序 + 只此一处引用"保证，两者都能用 grep 与 after_switch 顺序核。
-#[cfg(feature = "tuf-chain-gate")]
-unsafe impl Sync for TufRegionCell {}
-#[cfg(feature = "tuf-chain-gate")]
-static TUF_REGION: TufRegionCell = TufRegionCell(core::cell::UnsafeCell::new([0u8; TUF_REGION_BYTES]));
+static TUF_REGION: Scratch<[u8; TUF_REGION_BYTES]> = Scratch::new([0u8; TUF_REGION_BYTES]);
 
 /// 读 198 扇区、解出四层链 + 授权表 + 吊销表，然后**逐层真实验签**。
 ///
@@ -101,13 +101,25 @@ static TUF_REGION: TufRegionCell = TufRegionCell(core::cell::UnsafeCell::new([0u
 /// 不存在「读到几层算几层」这种部分可信。
 #[cfg(feature = "tuf-chain-gate")]
 pub fn verify_tuf_chain(floors: [u64; 4]) -> Result<Verified, TufError> {
+    let port = ahci::boot_port().map_err(TufError::Io)?;
+    let Some(r) = TUF_REGION.with(|region| verify_region(port, region, floors)) else {
+        return Err(TufError::Busy);
+    };
+    r
+}
+
+/// 链区的读盘与验签。**只从 [`verify_tuf_chain`] 的 `with` 闭包里调**，所以它拿到的
+/// `&mut` 一定是独占的；这也让"区缓冲只有一个访问者"从约定变成调用结构。
+#[cfg(feature = "tuf-chain-gate")]
+fn verify_region(
+    port: u8,
+    region: &mut [u8; TUF_REGION_BYTES],
+    floors: [u64; 4],
+) -> Result<Verified, TufError> {
     use host_aurorafs::tuf::{
         ChainBytes, LAYER_SECTORS, SECTOR_BYTES, TUF_REGION_TOTAL_SECTORS,
         TRANSITION_OFFSET_SECTORS,
     };
-    let port = ahci::boot_port().map_err(TufError::Io)?;
-    // SAFETY: 见 TufRegionCell —— 单一访问者、启动编排只调一次、借用不出本次调用
-    let region = unsafe { &mut *TUF_REGION.0.get() };
     // 分块读：`read_bytes` 一次最多读 CHUNK，198 扇区要分 25 次。
     const CHUNK: usize = 4096;
     let mut off = 0usize;
