@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 675 处。U1 146 · U2 162 · U3 2 · U4 90 · U5 224 · U6 51
+总计 671 处。U1 146 · U2 162 · U3 2 · U4 77 · U5 233 · U6 51
 
 > **2026-12-15（ADR-760 第四十六片）：`boot/limine` 9 → 7（U2 7 → 5），总计 686 → 684。**
 > 收的是 memmap 那两张表：`read_initrd` 的包含判定与 `framebuffer_memmap` 原来各留一处
@@ -243,22 +243,65 @@ ADR-179：句柄槽数组从 `.bss` 改为运行时分配。四处的指针来�
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U1 | 101 | `core::arch::asm!("int 0x80", ...)`（`sys4`）|
-| U1 | 117 | `unsafe { sys4(...) }`（`sys1`）|
-| U1 | 122 | `unsafe { sys4(...) }`（`sys0`）|
-| U1 | 180 | `unsafe { sys1(SYS_EXIT, 0) }`（`_start` 正常退出）|
-| U1 | 191 | `unsafe { sys1(SYS_EXIT, 1) }`（`panic`）|
-| U5 | 144 | `info.as_mut_ptr() as u64`（本进程栈，`DisplayInfoV1` 32 字节）|
-| U5 | 161 | `&r as *const DirtyRect as u64`（本进程栈，16 字节）|
-| U5 | 169 | 同上（ACQUIRE 后再提交）|
-| U5 | 156 | `sys4(SYS_SURFACE_CREATE, 64, 64, 0, 0)`（无指针，仅数值参数）|
-| U5 | 165 | `sys0(SYS_DISPLAY_ACQUIRE)`（无指针）|
-| U5 | 173 | `sys0(SYS_DISPLAY_RELEASE)`（无指针）|
-| U5 | 180 | 退出调用的指针展开 |
-| U5 | 191 | panic 退出调用的指针展开 |
-| U5 | 98 | `unsafe fn sys4` 的声明行 |
-| U5 | 116 | `unsafe fn sys1` 的声明行 |
-| U5 | 121 | `unsafe fn sys0` 的声明行 |
+| U4 | 160 | `unsafe impl<T> Sync for SingleThreaded<T> {}  impl<T> SingleThreaded<T> {` |
+| U4 | 171 | `unsafe fn get(&self) -> &mut T { // SAFETY: 由调用方保证（见上）；"只有一个执行流"这一条由上面的 `Sync` 实现承担。 unsafe { &mut *self.0.get() }` |
+| U4 | 173 | `unsafe { &mut *self.0.get() } } }` |
+| U5 | 247 | `widgets: unsafe { core::mem::zeroed() }, // SAFETY: `RenderObject` 只含 `Rect`/`u32`/`bool`，全零合法。 objects: unsafe { core` |
+| U5 | 249 | `objects: unsafe { core::mem::zeroed() }, old_nodes: [aui_core::ViewNode { kind: aui_core::NodeKind::Rect, payload: 0, ` |
+| U1 | 307 | `unsafe fn sys4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 { let ret: u64; // SAFETY: 只有内核能处理这条中断；号走 rax、参数走 r` |
+| U1 | 310 | `unsafe { core::arch::asm!( "int 0x80",` |
+| U1 | 325 | `unsafe fn sys1(nr: u64, a1: u64) -> u64 { unsafe { sys4(nr, a1, 0, 0, 0) } }` |
+| U5 | 326 | `unsafe { sys4(nr, a1, 0, 0, 0) } }` |
+| U1 | 330 | `unsafe fn sys0(nr: u64) -> u64 { unsafe { sys4(nr, 0, 0, 0, 0) } }` |
+| U5 | 331 | `unsafe { sys4(nr, 0, 0, 0, 0) } } /// **ADR-502**：两个参数的号（目前只用于 56 号 INPUT_READ）。` |
+| U1 | 334 | `unsafe fn sys2(nr: u64, a1: u64, a2: u64) -> u64 { let ret: u64; unsafe {` |
+| U1 | 336 | `unsafe { core::arch::asm!( "int 0x80",` |
+| U5 | 427 | `let n = unsafe { sys1(SYS_DISPLAY_INFO, info.as_mut_ptr() as u64) }; SLOTS.info_ret.store(n, Ordering::Relaxed); // **` |
+| U5 | 445 | `let surf = unsafe { sys4(SYS_SURFACE_CREATE, 240, 320, 0x01, 0) }; SLOTS.surface.store(surf, Ordering::Relaxed);` |
+| U5 | 454 | `unsafe { core::ptr::write_volatile(RECT.get(), DirtyRect { w: 240, h: 320, x: 0, y: 0 }) }; let r = unsafe { core::ptr` |
+| U5 | 455 | `let r = unsafe { core::ptr::read_volatile(RECT.get()) }; let early = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *c` |
+| U5 | 456 | `let early = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *const DirtyRect as u64, 1, 0) }; SLOTS.present_early.store` |
+| U5 | 474 | `let va = unsafe { sys4(SYS_ASPACE_MAP, surf, 0b01, 0, 0) }; SLOTS.mapped_va.store(va, Ordering::Relaxed); let base = v` |
+| U5 | 489 | `let slice = unsafe { core::slice::from_raw_parts_mut(base, 240 * 320) }; let mut target = aui_render::MemoryTarget::ne` |
+| U5 | 505 | `let comp = unsafe { COMP.get() }; if let Some(win) = comp.add_window(area) { let surf = aui_compositor::Surface {` |
+| U5 | 508 | `pixels: unsafe { core::slice::from_raw_parts(base, 240 * 320) }, stride: 240, opaque: true,` |
+| U5 | 524 | `let comp = unsafe { COMP.get() }; if let Some(win) = comp.add_window(area) { let surf = aui_compositor::Surface {` |
+| U5 | 527 | `pixels: unsafe { core::slice::from_raw_parts(base, 240 * 320) }, stride: 240, opaque: true,` |
+| U5 | 533 | `let cbuf = unsafe { COMP_PX.get() }; let cptr: *mut u32 = cbuf.as_mut_ptr(); let mut ct = aui_render::MemoryTarget::ne` |
+| U5 | 537 | `let px0 = unsafe { cptr.read_volatile() }; SLOTS.comp_px.store(px0 as u64, Ordering::Relaxed); SLOTS.comp_wins.store(c` |
+| U5 | 549 | `let red = unsafe { COMP_RED.get() }; for i in 0..(32 * 32) { red[i] = 0xFFFF_0000; } let over = aui_core::Rect {` |
+| U5 | 559 | `pixels: unsafe { core::slice::from_raw_parts(red.as_ptr(), 32 * 32) }, stride: 32, opaque: true,` |
+| U5 | 574 | `let green = unsafe { COMP_GRN.get() }; for i in 0..(32 * 32) { green[i] = 0xFF00_FF00; } let corner = aui_core::Rect {` |
+| U5 | 584 | `pixels: unsafe { core::slice::from_raw_parts(green.as_ptr(), 32 * 32) }, stride: 32, opaque: true,` |
+| U5 | 593 | `let px_clip = unsafe { cptr.add(60 * 64 + 60).read_volatile() }; SLOTS.comp_clip.store(px_clip as u64, Ordering::Relax` |
+| U5 | 596 | `let px_edge = unsafe { cptr.add(63 * 64 + 63).read_volatile() }; SLOTS.comp_edge.store(px_edge as u64, Ordering::Relax` |
+| U5 | 600 | `let px_over = unsafe { cptr.add(16 * 64 + 16).read_volatile() }; SLOTS.comp_over.store(px_over as u64, Ordering::Relax` |
+| U5 | 602 | `let px_blit = unsafe { cptr.add(40 * 64 + 40).read_volatile() }; SLOTS.comp_blit.store(px_blit as u64, Ordering::Relax` |
+| U5 | 620 | `let px_old = unsafe { cptr.add(0 * 64 + 0).read_volatile() }; let px_new = unsafe { cptr.add(28 * 64 + 28).read_volati` |
+| U5 | 621 | `let px_new = unsafe { cptr.add(28 * 64 + 28).read_volatile() }; SLOTS.comp_old.store(px_old as u64, Ordering::Relaxed)` |
+| U5 | 634 | `let px_closed = unsafe { cptr.add(60 * 64 + 60).read_volatile() }; SLOTS.comp_closed.store(px_closed as u64, Ordering:` |
+| U5 | 654 | `let screen_bg = unsafe { base.read_volatile() }; let screen_red = unsafe { base.add(40 * 240 + 40).read_volatile() }; ` |
+| U5 | 655 | `let screen_red = unsafe { base.add(40 * 240 + 40).read_volatile() }; SLOTS.screen_bg.store(screen_bg as u64, Ordering:` |
+| U5 | 752 | `let v = unsafe { base.add((box_y as usize + yy) * 240 + xx).read_volatile() }; if v != 0xFF2A_2A2A && v != 0xFF10_3060` |
+| U5 | 767 | `let c = unsafe { base.add((box_y as usize + 4) * 240 + cell_w + 4).read_volatile() }; SLOTS.ime_box.store(c as u64, Or` |
+| U5 | 770 | `let d = unsafe { base.add((box_y as usize + 4) * 240 + 4).read_volatile() }; SLOTS.ime_sel.store(d as u64, Ordering::R` |
+| U5 | 775 | `let a = unsafe { base.add(1 * 240 + 1).read_volatile() }; let b = unsafe { base.add(88 * 240 + 40).read_volatile() }; ` |
+| U5 | 776 | `let b = unsafe { base.add(88 * 240 + 40).read_volatile() }; SLOTS.px_a.store(a as u64, Ordering::Relaxed); SLOTS.px_b.` |
+| U5 | 783 | `let acq = unsafe { sys0(SYS_DISPLAY_ACQUIRE) }; SLOTS.acquire.store(acq, Ordering::Relaxed);` |
+| U5 | 792 | `let ok = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *const DirtyRect as u64, 1, 0) }; SLOTS.present.store(ok, Orde` |
+| U5 | 806 | `let _ = unsafe { sys0(SYS_INPUT_GRAB) }; let mut calc2 = aui_calc::Calc::new(); let mut handled = 0u64;` |
+| U5 | 814 | `let tt = unsafe { THREE_TREE.get() }; if !tt.init { tt.prev = aui_calc::draw(area2, &calc2, 0xFF20_2020, 0xFFE0_E0E0, ` |
+| U5 | 827 | `if unsafe { sys0(SYS_INPUT_POLL) } == 0 { spins += 1; continue;` |
+| U5 | 831 | `let got = unsafe { sys2(SYS_INPUT_READ, ev.as_mut_ptr() as u64, EVENT_BYTES) }; if got != 1 { spins += 1;` |
+| U5 | 845 | `let router = unsafe { ROUTER.get() }; let down = router.on_button(Some(WIN_ID), true); let up = router.on_button(Some(` |
+| U5 | 872 | `let _ = unsafe { sys0(SYS_INPUT_RELEASE) }; SLOTS.handled.store(handled, Ordering::Relaxed); // **ADR-680：第二次 tick —— ` |
+| U5 | 913 | `let slice2 = unsafe { core::slice::from_raw_parts_mut(base, 240 * 320) }; let mut t2 = aui_render::MemoryTarget::new(s` |
+| U5 | 947 | `let a = unsafe { base.add(2 * 64 + 2).read_volatile() }; let b = unsafe { base.add(2 * 64 + 12).read_volatile() }; SLO` |
+| U5 | 948 | `let b = unsafe { base.add(2 * 64 + 12).read_volatile() }; SLOTS.px_a.store(a as u64, Ordering::Relaxed); SLOTS.px_b.st` |
+| U5 | 963 | `let rel = unsafe { sys0(SYS_DISPLAY_RELEASE) }; SLOTS.release.store(30, Ordering::Relaxed); let _ = rel;` |
+| U5 | 973 | `let _ = unsafe { sys1(SYS_SURFACE_DESTROY, surf) }; SLOTS.release.store(35, Ordering::Relaxed); // **ADR-503**：处理过的事件数` |
+| U5 | 987 | `unsafe { sys1(SYS_EXIT, 0) }; loop { core::hint::spin_loop();` |
+| U5 | 998 | `unsafe { sys1(SYS_EXIT, 1) }; loop { core::hint::spin_loop();` |
 
 ### user/mlprobe
 

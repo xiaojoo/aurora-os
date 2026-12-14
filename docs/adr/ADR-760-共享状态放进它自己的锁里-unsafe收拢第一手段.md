@@ -3639,6 +3639,39 @@ U1 那 7 处是三支 `mov {}, rsp` 探针、`int VEC_RESCHED`、`hlt` 这一类
 - `user/runtime` 被 echo 链进去，`echoargs.elf` 从 742,272 长到 742,384（`b4fa3749…`），按 ADR-717 的三点对账重钉：`docs/pkg/commands.json`（`bytes` + `elf_sha256`）、`FAT_RW_EXPECT`（卷长 1,082,368 不变，sha → `1c8015e9…`）。
 - 账：`user/runtime` U1 8 → 9、U5 76 → 66；总计 684 → 675（U1 145 → 146、U5 234 → 224）。`unsafe-census.md` 的 `### user/runtime` 逐处表按新行号重排。56 道门禁全 `ok`。
 
+### 片 48：`auicalc` 的七个静态宿主收成一个 `SingleThreaded<T>`（675 → 671）
+
+#### 一、形状：七份一模一样的论证
+
+`user/auicalc/src/main.rs` 里七个缓冲（脏矩形、输入路由、合成器、64×64 合成缓冲、两个 32×32 表面、三棵树）各写一遍
+`struct XCell(UnsafeCell<T>)` + `unsafe impl Sync for XCell {}` + `// SAFETY: 单线程…`，合计 7 处 impl + 9 处 `&mut *X.0.get()`。
+
+它们必须放静态量（`_start` 的用户栈只有 16 KiB，ADR-480/629/654/655 各有撞穿实测），而 `static` 要求 `Sync`；
+`Sync` 唯一的依据就是同一句话："ring3 不开线程，程序只有 `_start` 一个执行流"。七份论证里没有一份说了别的事。
+
+#### 二、改法：一个类型、一句论证
+
+`struct SingleThreaded<T>(UnsafeCell<T>)` + 一个 `unsafe impl<T> Sync` + 一个 `unsafe fn get(&self) -> &mut T`；
+七个类型变成别名（`type RectCell = SingleThreaded<DirtyRect>` 等），九个取用点从 `unsafe { &mut *X.0.get() }` 变成 `unsafe { X.get() }`。
+
+`get` 仍是 `unsafe fn`：它返回 `&mut`，而"别把上一次取到的引用留到下一次取用之后"这条在函数体内查不了，只能由调用点写 `unsafe` 担。
+没有降成 safe —— 附记一那条纪律（safe fn 不能承载查不了的后置条件）。
+
+#### 三、一处形状变化：`RECT` 的 volatile 读写
+
+原来 `RECT.0.get()` 直接是 `*mut DirtyRect`，`.write_volatile/.read_volatile` 是裸指针方法；现在 `get()` 给 `&mut DirtyRect`，
+这两行改成 `core::ptr::write_volatile(RECT.get(), …)` / `core::ptr::read_volatile(RECT.get())`。语义不变（volatile 访问 + ADR-480 的静态位置）。
+
+#### 四、账
+
+U4 16 → 3（七个 impl 收成一个，九个取用点换了类别）；U5 41 → 50 是同一批块从"裸解引用"变成"调用块"，不是新增 unsafe。
+`user/auicalc` 63 → 59，总计 675 → 671（U4 90 → 77、U5 224 → 233）。
+
+#### 五、验证
+
+默认 109/109、handles 167/167；`t_auicalc_container`、`t_auicalc_executes` 逐条 ok（这两条在每一档都编进来——`diag/mod.rs` 里没有 cfg，所以默认档就是端到端）；
+水位 29,952 / 29,952 与上一片相同；56 道门禁全 ok。`kernel/fixtures/auicalc.elf` 随构建刷新。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点

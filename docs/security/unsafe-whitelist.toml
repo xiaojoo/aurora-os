@@ -82,9 +82,11 @@ U5 = 1
 # **ADR-479**：U1 四处 = sys4 里一次 int 0x80 + sys1/sys0 各一次内联 asm 块 + panic 里一次 sys1。
 # **ADR-479**：U5 十处 = `info.as_mut_ptr()` 与 `&r as *const DirtyRect` 两次（它们在 sys4 调用点的展开）。
 # 指针来源：本进程栈与 `.slots`；地址范围：用户态低半区；对齐：自然对齐。
+# **ADR-760 第四十八片**：七个 `UnsafeCell` 宿主收成一个 `SingleThreaded<T>`（U4 16 → 3），
+# 取用点从 `&mut *X.0.get()` 改成 `X.get()`；U5 41 → 50 是同一个块换了类别，不是新增 unsafe。
 U1 = 6
-U4 = 16
-U5 = 41
+U4 = 3
+U5 = 50
 [modules."user/heapprobe"]
 # **ADR-529**：用户态堆的端到端探针。
 # U1 两处 = `unsafe impl Sync` 与 `unsafe impl GlobalAlloc` 的声明（都是类型级契约，不触硬件）。
@@ -391,7 +393,7 @@ U2 = 10
 # `&[*const MemmapEntry]`，由禁改区 `mm` 定死"。但形状动不了不等于解引用动不了——
 # `PtrArray::new(slice.as_ptr(), slice.len())` 只存值不解引用，把"元素是指针、
 # 长度由响应给出、内存在内核生命周期内稳定"收进第二十七片那个类型即可。
-total = 675
+total = 671
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -452,8 +454,8 @@ U3 = 2
 # 第十九片：driver/ahci 4 → 0（见上）。
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
-U4 = 90
-U5 = 224
+U4 = 77
+U5 = 233
 U6 = 51
 
 [modules."arch/x86_64/apic"]

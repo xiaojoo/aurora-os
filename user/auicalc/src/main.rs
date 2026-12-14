@@ -143,13 +143,39 @@ struct Slots {
 
 /// **`#[used]` 是必须的**：没它链接器会因「没人读」把整个 `.slots` 段删掉，
 /// 内核拿到 `data_va = 0`。这是 ADR-393 实测踩过的坑。
-/// **ADR-480**：脏矩形的静态宿主（不放栈上）。
+/// **ADR-480 / 546 / 630 / 654 / 660 / 662 / 663 的共同形状**：单线程程序里的静态缓冲。
 ///
-/// `UnsafeCell` 是必需的：它要被 `_start` 写、被 `sys4` 的参数读，
-/// 而 `static` 默认不可变。这里单线程、写完再读，没有并发。
-struct RectCell(core::cell::UnsafeCell<DirtyRect>);
-// SAFETY: 单线程（ring3 不开线程），写在读之前，没有并发访问。
-unsafe impl Sync for RectCell {}
+/// 原来七个类型各写一遍 `UnsafeCell` + `unsafe impl Sync`，安全论证也各抄一遍；
+/// ADR-760 片 48 收成一个类型，那条论证只留在这里。
+///
+/// **为什么必须放静态量**：`_start` 的用户栈只有 4 页（16 KiB），而这些缓冲合计远超栈
+/// （ADR-480/629/654/655 各有撞穿实测）。
+///
+/// **`Sync` 凭什么成立**：ring3 不开线程，整个程序只有 `_start` 一个执行流，
+/// 所有取用都在它的顺次代码里。
+struct SingleThreaded<T>(core::cell::UnsafeCell<T>);
+
+// SAFETY: 单线程（ring3 不开线程，程序只有 `_start` 一个执行流）；取用一律经 `get`，
+// 每个 `&mut` 只在调用点那一段里活着。
+unsafe impl<T> Sync for SingleThreaded<T> {}
+
+impl<T> SingleThreaded<T> {
+    const fn new(v: T) -> Self {
+        Self(core::cell::UnsafeCell::new(v))
+    }
+
+    /// 取这块缓冲的 `&mut`。
+    ///
+    /// # Safety
+    /// 调用方保证上一次取到的引用已经不再使用（本程序里就是"不留到下一次取用之后"）。
+    unsafe fn get(&self) -> &mut T {
+        // SAFETY: 由调用方保证（见上）；"只有一个执行流"这一条由上面的 `Sync` 实现承担。
+        unsafe { &mut *self.0.get() }
+    }
+}
+
+/// **ADR-480**：脏矩形的静态宿主（不放栈上）。
+type RectCell = SingleThreaded<DirtyRect>;
 
 // **ADR-480：必须放 `.data`，不能放 `.slots`。**
 //
@@ -157,7 +183,7 @@ unsafe impl Sync for RectCell {}
 // `data_va` 指向 `RECT` 而不是魔数槽 —— 内核读到 `0x0`，判据报「魔数不对」。
 // 链接脚本把同一段里的 static 连续排，而内核只认 `.slots` 的第一个。
 #[used]
-static RECT: RectCell = RectCell(core::cell::UnsafeCell::new(DirtyRect { w: 0, h: 0, x: 0, y: 0 }));
+static RECT: RectCell = SingleThreaded::new(DirtyRect { w: 0, h: 0, x: 0, y: 0 });
 /// **ADR-546：输入路由器。**
 ///
 /// **为什么放静态量而不是栈上**：`_start` 的用户栈只有 4 页（16 KiB），
@@ -166,12 +192,10 @@ static RECT: RectCell = RectCell(core::cell::UnsafeCell::new(DirtyRect { w: 0, h
 /// **为什么放 `.data` 而不是 `.slots`**：ADR-480 实测过 —— 放 `.slots` 会把 `SLOTS` 挤到后面，
 /// 内核只认 `.slots` 的第一个。
 #[used]
-static ROUTER: RouterCell = RouterCell(core::cell::UnsafeCell::new(aui_input::Router::new()));
+static ROUTER: RouterCell = SingleThreaded::new(aui_input::Router::new());
 
-/// **ADR-546**：单线程宿主（ring3 不开线程）。
-struct RouterCell(core::cell::UnsafeCell<aui_input::Router>);
-// SAFETY: 单线程；ring3 不开线程，且 `_start` 里顺序访问。
-unsafe impl Sync for RouterCell {}
+/// **ADR-546**：输入路由器的静态宿主（单线程，理由见 [`SingleThreaded`]）。
+type RouterCell = SingleThreaded<aui_input::Router>;
 
 /// **ADR-630：三棵树的缓冲。**
 ///
@@ -186,34 +210,25 @@ unsafe impl Sync for RouterCell {}
 /// **为什么**：`_start` 的用户栈只有 4 页（16 KiB）。
 /// 而 `Compositor` 含 `[Window; 16]` + `[Rect; 32]` —— 直接放栈上会把程序撞穿
 /// （ADR-629 实测：32 节点缓冲 = 4128 字节就已经撞穿过）。
-struct CompBuf(core::cell::UnsafeCell<aui_compositor::Compositor>);
+type CompBuf = SingleThreaded<aui_compositor::Compositor>;
 
-// SAFETY: 单线程；ring3 不开线程，且 `_start` 里顺序访问。
-unsafe impl Sync for CompBuf {}
-
-static COMP: CompBuf = CompBuf(core::cell::UnsafeCell::new(aui_compositor::Compositor::new(0xFF20_2020)));
+static COMP: CompBuf = SingleThreaded::new(aui_compositor::Compositor::new(0xFF20_2020));
 
 /// **ADR-660：合成用的像素缓冲 —— 必须放静态量。**
 ///
 /// 实测（ADR-655）：`[0u32; 64*64]` 是 16 KiB —— 刚好等于整个用户栈。
 /// 放栈上就把程序撞穿（`served` 从 2014 掉到 3）。**
-struct CompBufPx(core::cell::UnsafeCell<[u32; 64 * 64]>);
-// SAFETY: 单线程。
-unsafe impl Sync for CompBufPx {}
-static COMP_PX: CompBufPx = CompBufPx(core::cell::UnsafeCell::new([0u32; 64 * 64]));
+type CompBufPx = SingleThreaded<[u32; 64 * 64]>;
+static COMP_PX: CompBufPx = SingleThreaded::new([0u32; 64 * 64]);
 
 /// **ADR-662：上层窗口的纯红表面（32×32）。**
-struct CompBufRed(core::cell::UnsafeCell<[u32; 32 * 32]>);
-// SAFETY: 单线程。
-unsafe impl Sync for CompBufRed {}
-static COMP_RED: CompBufRed = CompBufRed(core::cell::UnsafeCell::new([0u32; 32 * 32]));
+type CompBufRed = SingleThreaded<[u32; 32 * 32]>;
+static COMP_RED: CompBufRed = SingleThreaded::new([0u32; 32 * 32]);
 
 /// **ADR-663：第三个窗口的纯绿表面（32×32）。**
-struct CompBufGrn(core::cell::UnsafeCell<[u32; 32 * 32]>);
-// SAFETY: 单线程。
-unsafe impl Sync for CompBufGrn {}
-static COMP_GRN: CompBufGrn = CompBufGrn(core::cell::UnsafeCell::new([0u32; 32 * 32]));
-struct ThreeTreeBufs(core::cell::UnsafeCell<ThreeTreeBufsInner>);
+type CompBufGrn = SingleThreaded<[u32; 32 * 32]>;
+static COMP_GRN: CompBufGrn = SingleThreaded::new([0u32; 32 * 32]);
+type ThreeTreeBufs = SingleThreaded<ThreeTreeBufsInner>;
 struct ThreeTreeBufsInner {
     widgets: [aui_core::WidgetNode; 32],
     objects: [aui_render::RenderObject; 32],
@@ -223,11 +238,8 @@ struct ThreeTreeBufsInner {
     prev: aui_widgets::Rendered,
     init: bool,
 }
-// SAFETY: 单线程；ring3 不开线程，且 `_start` 里顺序访问。
-unsafe impl Sync for ThreeTreeBufs {}
-
 #[used]
-static THREE_TREE: ThreeTreeBufs = ThreeTreeBufs(core::cell::UnsafeCell::new(
+static THREE_TREE: ThreeTreeBufs = SingleThreaded::new(
     ThreeTreeBufsInner {
         // **`default()` 不是 `const fn`，而这些类型都是 POD**
         // —— 零初始化就是合法的默认值。
@@ -243,7 +255,7 @@ static THREE_TREE: ThreeTreeBufs = ThreeTreeBufs(core::cell::UnsafeCell::new(
         prev: aui_widgets::Rendered::empty(),
         init: false,
     },
-));
+);
 
 #[used]
 #[link_section = ".slots"]
@@ -439,8 +451,8 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     // 实测（`run-22375`）：程序写 `prog=10`（已过 ACQUIRE）就再没往下走，
     // **卡在 PRESENT 里**。而 PRESENT 要用 `copy_from_user` 读栈上的 `r`。
     // 把它放到 `.slots` 同一个数据段，就不依赖栈的布局了。
-    unsafe { RECT.0.get().write_volatile(DirtyRect { w: 240, h: 320, x: 0, y: 0 }) };
-    let r = unsafe { RECT.0.get().read_volatile() };
+    unsafe { core::ptr::write_volatile(RECT.get(), DirtyRect { w: 240, h: 320, x: 0, y: 0 }) };
+    let r = unsafe { core::ptr::read_volatile(RECT.get()) };
     let early = unsafe { sys4(SYS_DISPLAY_PRESENT, surf, &r as *const DirtyRect as u64, 1, 0) };
     SLOTS.present_early.store(early, Ordering::Relaxed);
 
@@ -490,7 +502,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         // **ADR-654：用静态合成器接一次 —— AUI §3.2。**
         let mut composed = 0u32;
         // SAFETY: 单线程，且这段代码只跑一次。
-        let comp = unsafe { &mut *COMP.0.get() };
+        let comp = unsafe { COMP.get() };
         if let Some(win) = comp.add_window(area) {
             let surf = aui_compositor::Surface {
                 pixels: unsafe { core::slice::from_raw_parts(base, 240 * 320) },
@@ -509,7 +521,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         //
         // **背景色是 `Compositor::new(0xFF20_2020)`，所以合成出来的第 0 个像素
         // 必须等于 0xFF20_2020 —— 那是一个可独立算出的正确值。**
-        let comp = unsafe { &mut *COMP.0.get() };
+        let comp = unsafe { COMP.get() };
         if let Some(win) = comp.add_window(area) {
             let surf = aui_compositor::Surface {
                 pixels: unsafe { core::slice::from_raw_parts(base, 240 * 320) },
@@ -518,7 +530,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             };
             if comp.commit(win, surf) {
                 // SAFETY: 单线程，且只跑一次。
-                let cbuf = unsafe { &mut *COMP_PX.0.get() };
+                let cbuf = unsafe { COMP_PX.get() };
                 let cptr: *mut u32 = cbuf.as_mut_ptr();
                 let mut ct = aui_render::MemoryTarget::new(cbuf, 64, 64, 64);
                 let cs = comp.composite(&mut ct);
@@ -534,7 +546,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 // **第二个窗口用纯红**（它自己的表面，不是计算器）。
                 // 它盖在 (0,0) → (32,32)，所以 (16,16) 必须是纯红。
                 let mut over_id: usize = usize::MAX;
-                let red = unsafe { &mut *COMP_RED.0.get() };
+                let red = unsafe { COMP_RED.get() };
                 for i in 0..(32 * 32) { red[i] = 0xFFFF_0000; }
                 let over = aui_core::Rect {
                     origin: aui_core::Point { x: aui_core::Px(0), y: aui_core::Px(0) },
@@ -559,7 +571,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 //
                 // **它不应 panic**，且 (60,60) 应被写为纯绿、(63,63) 也应被写。
                 let mut grn_id: usize = usize::MAX;
-                let green = unsafe { &mut *COMP_GRN.0.get() };
+                let green = unsafe { COMP_GRN.get() };
                 for i in 0..(32 * 32) { green[i] = 0xFF00_FF00; }
                 let corner = aui_core::Rect {
                     origin: aui_core::Point { x: aui_core::Px(60), y: aui_core::Px(60) },
@@ -799,7 +811,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
         let mut click_xy: Option<(i32, i32)> = None;
         let mut spins = 0u32;
         // **ADR-630：缓冲在静态量里，不占栈。**
-        let tt = unsafe { &mut *THREE_TREE.0.get() };
+        let tt = unsafe { THREE_TREE.get() };
         if !tt.init {
             tt.prev = aui_calc::draw(area2, &calc2, 0xFF20_2020, 0xFFE0_E0E0, 0xFF40_4040);
             tt.init = true;
@@ -830,7 +842,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
             if ev[0] == 3 {
                 let x = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
                 let y = i32::from_le_bytes([ev[8], ev[9], ev[10], ev[11]]);
-                let router = unsafe { &mut *ROUTER.0.get() };
+                let router = unsafe { ROUTER.get() };
                 let down = router.on_button(Some(WIN_ID), true);
                 let up = router.on_button(Some(WIN_ID), false);
                 if down.id() == Some(WIN_ID) && up.id() == Some(WIN_ID) {
