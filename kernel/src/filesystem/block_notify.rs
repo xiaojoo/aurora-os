@@ -100,24 +100,22 @@ const EMPTY_STATE: State = State {
     stale: 0,
 };
 
-struct Cell(core::cell::UnsafeCell<State>);
-// SAFETY: 所有访问都在 NOTIFY_LOCK 内；载荷为 Copy 数值，闭包不借出状态引用。
-unsafe impl Sync for Cell {}
-
-static STATE: Cell = Cell(core::cell::UnsafeCell::new(EMPTY_STATE));
-static NOTIFY_LOCK: IrqSpinLock<()> = IrqSpinLock::new(RANK_NOTIFY, ());
+/// 账本与它的锁**同体**：不拿 `RANK_NOTIFY` 就碰不到这些槽位，编译器替注释把关。
+///
+/// 改前是 `static STATE: Cell(UnsafeCell<State>)` + `static NOTIFY_LOCK: IrqSpinLock<()>`，
+/// 「访问都在 NOTIFY_LOCK 内」只写在注释里 ⇒ 每次访问一处 `unsafe`，外加一个 `unsafe impl Sync`。
+/// 等级、关中断行为、锁内独占的全部语义都没变，变的只是"数据归谁"。
+static STATE: IrqSpinLock<State> = IrqSpinLock::new(RANK_NOTIFY, EMPTY_STATE);
 
 fn with_state<R>(body: impl FnOnce(&mut State) -> R) -> Result<R, NotifyError> {
     if crate::arch::x86_64::apic::in_isr() {
         return Err(NotifyError::WrongContext);
     }
     #[cfg(not(feature = "fault-notify-lock-rank"))]
-    let _guard = NOTIFY_LOCK.lock_checked().ok_or(NotifyError::Locked)?;
+    let mut guard = STATE.lock_checked().ok_or(NotifyError::Locked)?;
     #[cfg(feature = "fault-notify-lock-rank")]
-    let _guard = NOTIFY_LOCK.lock();
-    // SAFETY: 锁内独占，载荷全为 Copy，返回后不借出引用。
-    let state = unsafe { &mut *STATE.0.get() };
-    Ok(body(state))
+    let mut guard = STATE.lock();
+    Ok(body(guard.get()))
 }
 
 fn same_endpoint(a: NotifyEndpoint, b: NotifyEndpoint) -> bool {

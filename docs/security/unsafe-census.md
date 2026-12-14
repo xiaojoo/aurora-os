@@ -5,19 +5,24 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 933 处。U1 159 · U2 217 · U3 13 · U4 258 · U5 235 · U6 51
+总计 931 处。U1 159 · U2 217 · U3 13 · U4 256 · U5 235 · U6 51
+
+> **2026-12-14（本片）**：`filesystem/block_notify` 从 2 处降到 **0 处** —— 账本 `State` 直接放进
+> `IrqSpinLock<State>`（`RANK_NOTIFY` 不变），`unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
+> 该模块此后在主文件里没有 unsafe，可作为方案 1 的样板。对账：933−2=931、U4 258−2=256。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
-| U1 | 架构入口与特殊寄存器 | 127 |
-| U2 | 页表、物理内存与 MMIO | 193 |
+| U1 | 架构入口与特殊寄存器 | 159 |
+| U2 | 页表、物理内存与 MMIO | 217 |
 | U3 | DMA 与设备共享内存 | 13 |
-| U4 | 并发共享状态与 UnsafeCell | 239 |
-| U5 | 用户指针与地址空间访问 | 187 |
-总计 784 处。U1 125 · U2 185 · U3 13 · U4 237 · U5 179 · U6 45
-| U1 | 架构入口与特殊寄存器 | 124 |
-| U5 | 用户指针与地址空间访问 | 179 |
-| U6 | 诊断路径的有限现场读取 | 45 |
+| U4 | 并发共享状态与 UnsafeCell | 256 |
+| U5 | 用户指针与地址空间访问 | 235 |
+| U6 | 诊断路径的有限现场读取 | 51 |
+
+> **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
+> 仅 `kernel/src` 的口径要另算：595 处（产品路径 532 + ktests 63）。两个数不是一回事，
+> 历史上 531 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"。
 
 ### capability/handle
 
@@ -671,13 +676,6 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 | U2 | 306 | `unsafe { core::ptr::copy((pa + hhdm) as *const u8, dst.as_mut_ptr().add(done), k) }; done += k; }` |
 | U2 | 340 | `let atom = unsafe { &*(pa as *const core::sync::atomic::AtomicU64) };` |
 
-
-### filesystem/block_notify
-
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 105 | `unsafe impl Sync for Cell {}` |
-| U4 | 119 | `let state = unsafe { &mut *STATE.0.get() };` |
 
 ### update_gate
 

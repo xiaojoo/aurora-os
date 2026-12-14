@@ -1,0 +1,170 @@
+# ADR-760：**把共享状态放进它自己的锁里** —— unsafe 收拢的第一手段，与分期边界
+
+状态：**已采纳**（2026-12-14；`check 56/56`，首片 `filesystem/block_notify` U4 2 → 0）
+关联：AGENTS 硬约束 1（不重写 mm/sched/trap）、`docs/security/unsafe-whitelist.toml`、
+`docs/security/unsafe-census.md`、`docs/architecture/module-interfaces.toml`、ADR-259（通知账本）。
+
+> 写作纪律：每条结论标「实测」。数字全部由 `tools/aurora.py` 的 `unsafe_sites()` 重算得到
+> （与 `check-unsafe` 同一套规则），不是手数。
+
+## 1 背景：三套口径先分清
+
+同一天里"unsafe 有多少处"有四个数在流传，它们**不是一回事**（实测）：
+
+| 口径 | 数 | 来源 |
+|---|---|---|
+| 全 workspace（38 个包，含 `user/*`） | **933**（本片后 931） | `unsafe_census()` 求和，`check-unsafe` 用它 |
+| 仅 `kernel/src`（门禁同规则） | **595** = 产品路径 532 + `ktests` 63 | 同一函数按 `path` 前缀过滤 |
+| 仅 `kernel/src`（纯文本 `unsafe` 声明） | **591** | 行级正则，含注释外的四种形状 |
+| 历史中间态 | 531 / 784 | ADR-175（530→531）、ADR-310 那一轮 |
+
+**所以"内核约 591 处"与"普查文档登记 933"都对，只是量的不是同一件事。**
+`unsafe-census.md` 文件头此前同时写着 933 与 784（一段坏掉的旧表，缺 U6、两个总计），
+本片一并修掉，并写明口径。
+
+### 1.1 分布（实测，产品路径 532）
+
+| 模块前缀 | 处数 | | 单文件 top | 处数 |
+|---|---|---|---|---|
+| memory | 118 | | `memory/mm` | 105 |
+| arch | 69 | | `filesystem/vfs_ro` | 30 |
+| sched | 61 | | `sched/mod` | 30 |
+| driver | 51 | | `sched/user` | 28 |
+| filesystem | 51 | | `arch/x86_64/trap` | 27 |
+| bus | 30 | | `driver/mod` | 26 |
+| capture | 25 | | `capture` | 25 |
+| boot | 23 | | `boot/limine` | 23 |
+| display | 18 | | `arch/x86_64/smp` | 17 |
+
+### 1.2 真正的病：同一形状重复几百次
+
+`kernel/src` 里 **55 个 `unsafe impl Sync`**（产品路径），逐个看过去几乎都是同一个模板：
+
+```rust
+struct XxxCell(core::cell::UnsafeCell<T>);
+unsafe impl Sync for XxxCell {}
+static XXX: XxxCell = XxxCell(core::cell::UnsafeCell::new(INIT));
+static XXX_LOCK: IrqSpinLock<()> = IrqSpinLock::new(RANK_XXX, ());
+// 每次访问：let _g = XXX_LOCK.lock(); let t = unsafe { &mut *XXX.0.get() };
+```
+
+实测清单（前若干）：`arch/hooks.rs:55`、`arch/x86_64/apic.rs:298`、`smp.rs:47/560/729`、
+`trap.rs:229/635/1293`、`bus/acpi.rs:251/1351`、`bus/pci.rs:51/58`、`capture.rs:26/40/49/56`、
+`driver/ahci.rs:459/1017`、`driver/mod.rs:137/663`、`driver/nvme.rs:212`、`driver/virtio.rs:592/1390`、
+`driver/xhci.rs:939`、`filesystem/block_io.rs:433` ……
+
+**问题不是"这些地方非得 unsafe"，而是"这块数据必须在持锁时访问"这条规则只写在注释里。**
+编译器看不见它，于是每读一次就要一次 `unsafe`，每个包装类型还要一个 `unsafe impl Sync`。
+`unsafe-census.md` 里大量条目的 justification 就是一句"访问都在 `RANK_xx` 锁内"——
+那句话本来该由类型系统保证。
+
+## 2 决策
+
+**采用"数据放进锁里"作为 unsafe 收拢的第一手段**：`IrqSpinLock<T>` / `OpenSpinLock<T>`
+已经支持 `const fn new(rank, v)` 与 `IrqGuard::get() -> &mut T`（`sync/mod.rs:761/618`，实测），
+所以迁移是这个形状：
+
+```rust
+static STATE: IrqSpinLock<State> = IrqSpinLock::new(RANK_NOTIFY, EMPTY_STATE);
+let mut g = STATE.lock_checked().ok_or(NotifyError::Locked)?;
+body(g.get())
+```
+
+锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
+变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
+
+### 2.1 本片已落地的样板：`filesystem/block_notify`
+
+- 改前：`Cell(UnsafeCell<State>)` + `unsafe impl Sync` + `static STATE` +
+  `static NOTIFY_LOCK: IrqSpinLock<()>` + 一处 `unsafe { &mut *STATE.0.get() }`（U4 = 2）。
+- 改后：`static STATE: IrqSpinLock<State>`，`with_state` 拿 `guard.get()`，**零 unsafe**。
+- 对账：`total 933 → 931`、`U4 258 → 256`；`unsafe-whitelist.toml` 的该模块段删除；
+  `module-interfaces.toml` 的 `unsafe_scope` 改成 `[]`；`unsafe-census.md` 汇总行与章节同步。
+- 语义不变的正向证据：该模块 5 条 ktest（`t_block_notify_core/wire/partial/page/ring3`）
+  与整链 `check` 同批跑（见 §5）。
+
+### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
+
+| 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
+|---|---|---|
+| 启动期写一次、之后只读（Limine 响应、ACPI 引用、PCI ECAM、钩子表） | `Once<T>`（内部留 1 处 unsafe） | 之后每次读都关中断取锁，代价与语义都不对 |
+| 每 CPU 一份（sched/smp/apic 状态） | `PerCpu<T>` / `cpu_local!` | 一把锁会把并行读变成串行 |
+| 崩溃现场、capture 内核（故意不拿锁） | 保留，归 U6 | 拿锁就可能死锁在崩溃路径上 |
+
+### 2.3 边界：这一系列不许碰的三块
+
+AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
+
+- `memory/mm`（105 处）、`sched/*`（61 处）、`arch/x86_64/trap`（27 处）**不在首批**，
+  要动先单独开 ADR 并逐批跑完整 ktests + 判定矩阵；
+- 首批范围限 `filesystem` / `driver` / `bus` / `irq` / `time` / `network` / `display`，
+  这些都是"锁已经在了、只是数据没放进去"的机械迁移，不改任何调度或页表语义。
+
+## 3 备选方案
+
+- **只做 `#![forbid(unsafe_code)]` 的模块级加锁**：不选为第一步。它只能挡住"新增"，
+  存量 532 处一处也不会少；应当作为**每个模块清零之后的收尾动作**。
+- **直接上 `zerocopy`/`bytemuck` 处理字节结构**：本片不选。引入第一个解析依赖前要先裁
+  "TCB 内依赖要双人评审 + vendoring"（ADR-033 的先例），属独立决策。
+- **先改 `memory/mm`（最大头）**：不选。它同时撞硬约束 1 与页表语义，风险和收益不匹配；
+  先把"机械可迁移"的 200 余处收掉，再谈 mm。
+- **只改文档不改代码**（把"访问都在锁内"写成更强的话）：不选。那正是现状的问题。
+
+## 4 影响
+
+- **正面**：这一类模块的 unsafe 会成片消失，且消失的是**规则本来就不该由人记**的那部分；
+  `unsafe impl Sync` 这个"我得自己保证线程安全"的断言随数据入锁一起消失。
+- **代价**：`IrqSpinLock<T>` 的 `T` 必须是 `Send`；大对象（如 101 KB 的 TUF 区）放进锁里
+  会让 `static` 尺寸不变但**首次构造走 const**，要确认 `EMPTY` 常量确实 `const` 可构造。
+- **对 `check-unsafe` 的影响**：每次迁移都要同步 `unsafe-whitelist.toml`（模块段 + `total` +
+  类别合计）、`unsafe-census.md`（汇总行 + `###` 章节）、`module-interfaces.toml`
+  （`unsafe_scope`）。**漏一处就红**，这是好事。
+- **对接口门禁的影响**：改 `module-interfaces.toml` 会触发 `check-interface-change`
+  要求"先有 ADR"——本文件就是那条 ADR 的依据。
+
+## 5 验收与负样本
+
+- **正向**：`python tools/aurora.py check` → **56/56，rc=0**
+  （`build/check-notify2-20261214.log`），含 `check-unsafe`（双向对账）、
+  `check-module-interfaces`、`check-interface-change`。
+- **编译**：`cargo check -p aurora-kernel --target x86_64-unknown-none` 通过（仅既有 warning）。
+- **负样本（本片已实测一次，非构造）**：第一次跑 `check` 时 `check-module-interfaces` 当场红——
+  `storage.unsafe_scope: filesystem/block_notify 的重算里没有 U4（登记虚报）`。
+  这正是"漏改一处登记"的负样本，证明对账不是空转。
+- **ktests（本片已实测，不是"编译通过"就算）**：
+  - `run --features block-notify` ⇒ `判定=PASS`，`ktests: total=171 passed=171 failed=0`，
+    串口 `build/run-26262.log`；该模块五条用例逐条 `-> ok`：
+    `t_block_notify_core` / `t_block_notify_page` / `t_block_notify_wire` /
+    `t_block_notify_ring3` / `t_block_notify_partial`。
+  - 默认档 `run` ⇒ `判定=PASS`，`ktests: total=108 passed=108 failed=0`（`build/run-26261.log`）。
+  - **一次构建失败要记下来**：首次跑 `block-notify` 档时 rustc 在写 `pre-lto.bc` 时报
+    `另一个程序正在使用此文件 (os error 32)` ⇒ `NO-BUILD`。**不是代码问题**，
+    是 incremental 目录被并发占用；`CARGO_INCREMENTAL=0` 重跑即过（19.3s）。
+    下一个人遇到"ICE / NO-BUILD"先看这句，别去改代码。
+  - **反过来，`CARGO_INCREMENTAL=0` 不能拿来跑正式 `build`**：本片试过一次，
+    16 个用户态夹具的 ELF 当场全变（debug info 里带增量信息）⇒ `check-rw-manifest` /
+    `check-pkg-manifest` 双双红。修法是 `git checkout -- kernel/fixtures` 后用**默认环境**
+    重建（关增量的产物与仓库基线不是同一种字节）。这条已写进本 ADR，因为它是这一片真实踩的坑，
+    与"夹具必须与当前工具链产物逐字节一致"是同一件事的两面。
+
+## 6 迁移与回滚
+
+迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
+`unsafe { &mut *X.0.get() }` → `guard.get()`。回滚 = `git revert` 单个切片，
+不涉及盘上格式、不涉及 ABI。
+
+## 7 未决
+
+1. **首批剩余模块未做**：`filesystem/vfs_ro`（30）、`filesystem/block_io`（14）、
+   `driver/mod`（17）、`time/timer`（14）、`bus/acpi`（6）、`bus/pci`（4）、`irq/mod`（9）、
+   `display/frame`（15）——按"每个模块一个切片、每片跑 check + 该模块 ktests"推进。
+2. **`Once<T>` / `PerCpu<T>` 两个抽象还没有**：它们要新写，且应放进 host crate 让既有 miri job
+   直接检查（本片只解决了"有锁"的那一类）。
+3. **MMIO 类型化（`Mmio<T>`）、字节结构 `FromBytes`、`arch/instructions.rs` 集中包装**：
+   都还没做，各自需要独立 ADR/切片；`memory/mm` 的 105 处要等这些前置。
+4. **`check-unsafe` 还没有"只许减少"的棘轮**：现在是双向精确对账（增一处也红），
+   但**降下来之后没有机制防止回涨**——因为精确对账本身就防了回涨，这一点已成立；
+   真正缺的是"模块清零后自动加 `#![forbid(unsafe_code)]`"的收尾脚本。
+5. **591（文本口径）与 595（门禁口径）差 4**：原因是 4 个 `extern` 声明在文本正则里
+   与门禁的 `UNSITE` 归类不同，未逐个对齐；不影响任何判据，但两套数字并存容易误读，
+   下一个人要么统一口径，要么在文档里固定写明两套。
