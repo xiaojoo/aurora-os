@@ -1,0 +1,22 @@
+[package]
+name = "host-percpu"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+# ADR-760 第二十片：`PerCpu<T, N>` 的宿主测试台。
+#
+# 与 `host-once` 同一个形状：`src/lib.rs` 用 `#[path]` 直接引入 `kernel/src/percpu.rs`，
+# 不做第二份实现，所以 miri 检查的就是内核里正在跑的那段代码。
+#
+# 与 `Once` 的差别在**能验什么**：`Once` 的语义是内存序，宿主能完全验；
+# `PerCpu` 的语义是布局——"每槽一条 cache line、槽之间互不相干"，
+# 这一半能验（地址差、无伪共享），另一半"你碰的是自己那份"验不了
+# （内核里没有 per-CPU 段，"当前 CPU"是 arch 概念，宿主没有）。
+# 所以本 crate 的用例只覆盖布局与并发不别名，不假装能验交接协议。
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

@@ -326,7 +326,12 @@ U2 = 10
 # 改成一个 `AtomicU64` 的打包/解包（gen|slot|vector，0 作 None 哨兵）。4 处清零之后
 # `driver/mod.rs` 顶部的 `#![forbid(unsafe_code)]` 才加得上（它管整棵 driver 树）。
 # 净 −4：782-4=778、U4 134-4=130。
-total = 778
+# 2026-12-14 ADR-760 第二十片：`PerCpu<T, N>` 落地，`arch/x86_64/smp` 的两个静态量收进去——
+# `AP_ARGS`（3 处：UnsafeCell 数组 + unsafe impl Sync）进 `PerCpu<ApBoot, MAX_CPUS>`，
+# `AP_ROLE`（3 处：UnsafeCell<Option<fn()>> + unsafe impl Sync）进 `AtomicUsize`（0 作 None）。
+# 抽象自身 +3（`percpu` 的 Sync/try_get/set），故净 −3。
+# 净 −3：778-3=775、U2 199+4=203、U4 130-7=123。
+total = 775
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -340,12 +345,15 @@ U1 = 159
 # 对账：832+1=833、U2 198+1=199。
 # 2026-12-14 ADR-760 第六片：`Once<T>` 自带 2 处 `MaybeUninit` 访问（归 U2：
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
-U2 = 199
+# 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
+# `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
+U2 = 203
 U3 = 4
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
 # 第十九片：driver/ahci 4 → 0（见上）。
-U4 = 130
+# 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
+U4 = 123
 U5 = 235
 U6 = 51
 
@@ -361,8 +369,16 @@ U4 = 3
 U1 = 5
 
 [modules."arch/x86_64/smp"]
+# ADR-760 第二十片：17 → 11（AP_ARGS 3 处进 `PerCpu`、AP_ROLE 3 处进 `AtomicUsize`）。
+# 剩下的：5 处 asm（hlt/cli，方案 3 的活）、`RACE` 4 处（故意 volatile 制造竞争，不动）、
+# `ap_entry_gate` 读符号 1 处、`release_mp_cpu` 调用 1 处（extern fn，无法消）。
 U1 = 5
-U4 = 12
+U2 = 2
+U4 = 4
+
+[modules."percpu"]
+U2 = 2
+U4 = 1
 
 [modules."arch/x86_64/trap"]
 U1 = 18

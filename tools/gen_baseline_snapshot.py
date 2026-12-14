@@ -32,6 +32,8 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             # ADR-760 第七片：`kernel/src/once.rs` 的宿主影子。**必须登记在这里**——
             # 只写进 `cargo test -p` 的命令行而不进 PACKAGES，就是上面注释里那种"跑了但没进基线"的漏。
             "host-once",
+            # ADR-760 第二十片：`kernel/src/percpu.rs` 的宿主影子（9 条用例）。
+            "host-percpu",
 
             "aurora-user-runtime")
 

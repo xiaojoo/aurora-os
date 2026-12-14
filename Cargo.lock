@@ -438,6 +438,10 @@ name = "host-once"
 version = "0.1.0"
 
 [[package]]
+name = "host-percpu"
+version = "0.1.0"
+
+[[package]]
 name = "host-pvclock"
 version = "0.1.0"
 

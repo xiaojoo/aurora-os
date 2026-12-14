@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十九片
+### 2.1 已落地的二十片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -758,12 +758,51 @@ static ARM: ArmCell = ArmCell(UnsafeCell::new(None));
 
 读数：**782 → 778**（U4 134 → 130）。`driver` 整棵树 0 处。
 
+**第二十片 `PerCpu<T, N>` 落地，`arch/x86_64/smp` 17 → 11**
+
+§2.2 的表格里"每 CPU 一份"一直写着"还没写"。这一片补上，并且是先写类型、再改一个真实调用点。
+
+`PerCpu<T, N>` 的形状很窄：一个 `[Slot<T>; N]`，`Slot` 是 `#[repr(C, align(64))]` 的
+`UnsafeCell<MaybeUninit<T>>`，对外只有 `get(cpu)`、`try_get(cpu)`、`set(cpu, v)`、
+`slot_ptr(cpu)`、`cpus()` 五个方法。它**不是同步原语**：不给内存序、不做排他，
+跨 CPU 的可见性仍由交接协议自己那一次 release/acquire 负责（`AP_ARGS` 是
+`limine::release_mp_cpu` 的 release 语义）。
+
+为什么不用 `[UnsafeCell<T>; N]`：`UnsafeCell` 不是 `Copy`（标准库故意），
+`const fn` 里的数组重复表达式需要元素可复制。所以里面装 `MaybeUninit<T>`，
+`new` 先用 `[const { ..uninit.. }; N]` 搭骨架、再用 const 循环逐槽写 `init`——
+`get` 里的一次 `assume_init_ref` 由"唯一构造路径是 `new`"兜住。
+
+宿主可验的那一半写进了 `crates/host-percpu`（`#[path]` 引内核那一份，9 条用例），
+miri 干净。**验不了的那一半也写清楚了**：`get(cpu)` 里的 `cpu` 是不是"当前 CPU"——
+内核里没有 per-CPU 段，"当前 CPU"是 arch 概念，宿主没有对应物。这条只能靠调用点自律。
+把它写明，比让它继续藏在注释里强。
+
+`AP_ARGS` 是这一片的目标：
+
+```rust
+// 之前
+struct ApBootCell(UnsafeCell<ApBoot>);
+unsafe impl Sync for ApBootCell {}
+static AP_ARGS: [ApBootCell; MAX_CPUS] = [const { ApBootCell(UnsafeCell::new(..)) }; MAX_CPUS];
+// 之后
+static AP_ARGS: PerCpu<ApBoot, { cpu::MAX_CPUS }> = PerCpu::new(ApBoot { .. });
+```
+
+同一个文件里还有 `AP_ROLE`，它不是每 CPU 一份，但形状相同（`UnsafeCell` + `unsafe impl Sync`
++ 注释论证不重叠）。它是"可重写的单槽句柄"，`Once` 装不下（要能抹掉）、也不该配锁
+（AP 在热路径里读）。它只有一个函数指针那么大，于是照第十九片 `ARM` 的招式：
+一个 `AtomicUsize`，`0` 作 `None`，写 `Release` / 读 `Acquire`。
+
+读数：**778 → 775**（U2 199 → 203、U4 130 → 123），`arch/x86_64/smp` 17 → 11。
+净减只有 3——因为抽象自身占了 3 处（`Sync` impl、`try_get`、`set`）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
 |---|---|---|
 | 启动期写一次、之后只读（Limine 响应、ACPI 引用、PCI ECAM、钩子表） | `Once<T>`（内部 3 处 unsafe，**已落地**：第六片） | 之后每次读都关中断取锁，代价与语义都不对 |
-| 每 CPU 一份（sched/smp/apic 状态） | `PerCpu<T>` / `cpu_local!`（**还没写**） | 一把锁会把并行读变成串行 |
+| 每 CPU 一份（sched/smp/apic 状态） | `PerCpu<T, N>`（内部 3 处 unsafe，**已落地**：第二十片） | 一把锁会把并行读变成串行 |
 | 崩溃现场、capture 内核（故意不拿锁） | 保留，归 U6 | 拿锁就可能死锁在崩溃路径上 |
 
 ### 2.3 边界：这一系列不许碰的三块
@@ -1001,6 +1040,44 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
 
 对账：**782 → 778**、U4 134 → 130。内核 src 461 → 457（产品 398 → 394）。
 
+**第二十片 `PerCpu<T, N>`（778 → 775）：抽象 + 一个真实调用点**
+
+这一片的证据分两层，因为"能验的"和"验不了的"被明确切开了。
+
+宿主（`crates/host-percpu`，`cargo test` 9/9、miri 9/9）：
+
+- **布局**：`size_of::<PerCpu<u8, 8>>() == 512`，相邻槽偏移是 64 的整数倍；
+- **互不干扰**：`set` 只动自己那个槽；`Trio { a, b, c }` 整体覆盖不会"新 a 配旧 b"；
+- **并发**：8 线程各写各槽、一个读者反复读槽 0 而其余线程写 1..3，miri 无 race。
+
+两条负样本（本片实测，不是构造）：
+
+1. 把 `#[repr(C, align(64))]` 从 `Slot` 上去掉 → `slots_are_cache_line_separated` 当场红：
+   `slot 1 的偏移是 1，不是 64 的整数倍`。
+2. 把 `set` 里的 `self.slots[cpu]` 改成 `self.slots[0]` → `set_touches_only_its_own_slot` 红：
+   `left: 57005, right: 0`（`0xdead` 写到了槽 0）。
+
+内核（四档）：
+
+| 档 | 结果 | ELF |
+| --- | --- | --- |
+| 默认 | 108/108 | `3e58d67f38ff` |
+| `--features handles` | 166/166 | `8f8b95e99b79` |
+| `--features irq-affinity-probe` | 109/109 | `02f535839937` |
+| `--features fbcon-live` | 181/182 | `fd7da53cb0b3` |
+
+`fbcon-live` 的唯一 FAIL 仍是 `t_kbd_inject`，与第十八、十九片同一条。
+默认档里 `t_ap_boot_abi -> ok`——那条用例用 `size_of`/`offset_of` 把 `ApBoot` 的三字段布局
+钉住，说明换了容器之后 asm 侧的偏移没变；`smp: ap_stages=[2,2,2,0]` 说明三个 AP 都起来了，
+读到的 `ApBoot` 是完整的三份。
+
+一条过程事实，比这一片任何一行代码都值得记：负样本二做完之后 `Copy-Item` 把源码恢复回去，
+`cargo test` **仍然 4 条红**。原因是 `Copy-Item` 保留原 mtime，cargo 认为源码没变，
+跑的是注入 bug 的旧二进制。`(Get-Item p).LastWriteTime = Get-Date` 之后才重编全绿。
+**验证工具本身也会骗人**：恢复文件之后要确认"跑的是新代码"，不能只看"文件内容对了"。
+
+对账：**778 → 775**、U2 199 → 203、U4 130 → 123。内核 src 457 → 454（产品 394 → 391）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -1028,11 +1105,13 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
    归方案 2 的 `Mmio<T>`，见下面第 3 条）、**`driver/*` 整棵树**（第十八片 `mod` 17 → 0、
    第十九片 `ahci` 4 → 0；`driver/mod.rs` 上有 `#![forbid(unsafe_code)]`，管五个文件，
    新增子模块自动被管——这是本 ADR 唯一一处"子树级"清零）。
-2. **`Once<T>` 已落地并有并发证据（第七片），但 `PerCpu<T>` 还没有**：`arch/x86_64/smp`（12）
-   与 sched/apic 的每 CPU 状态等它。`Once<T>` 的并发语义现在由 `crates/host-once` 的七条用例
-   在 miri 下守着（含一条能抓住 `Relaxed` 发布的读者自旋用例，见 §2.1）。`PerCpu<T>` 搬不进
-   宿主——它要读 `cpu_slot`，那是内核态概念——所以它要么写成可注入"当前 CPU 编号"的纯类型，
-   要么只能靠 Kani/真机，这件事下一片再定。
+2. **`Once<T>`（第七片）与 `PerCpu<T>`（第二十片）都已落地**：`arch/x86_64/smp` 的
+   `AP_ARGS` 已经换过去（17 → 11）。两者的宿主证据分别是 `crates/host-once` 的七条与
+   `crates/host-percpu` 的九条，都在 miri 下跑。`PerCpu<T>` 当初卡在"搬不进宿主"——
+   它要读 `cpu_slot`，那是内核态概念——最后选的就是"可注入当前 CPU 编号"那条路：
+   `cpu` 由调用方给，类型本身不知道"当前 CPU"，于是它能被宿主完整引用。
+   **代价写明了**：`get(cpu)` 里"这个 cpu 是不是当前 CPU"验不了，只能靠调用点自律。
+   下一步能用它的地方：`arch/x86_64/apic` 的每 CPU 状态；sched 的每 CPU 运行队列在禁改区。
    `Once<T>` 自身还缺两件：`get_or_init(closure)`（当前调用点都是启动期一次性写，用不上）与
    `Drop`（全是 `static`，掩盖了"泛化到栈上会泄漏 `T`"这件事）；两者都还没做，也还没被需要。
 3. **MMIO 类型化**：第十一片落地了它的**底座** `MmioWindow`（带检查的窗口视图，

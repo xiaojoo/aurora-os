@@ -24,6 +24,10 @@ crate.host-svc = "host-svc"
 # 在 miri 下当场报 UB（retag read of `MaybeUninit<u64>` 与写并发）。
 crate.host-once = "host-once"
 
+# ADR-760 第二十片：`kernel/src/percpu.rs`（`PerCpu<T, N>`）的宿主影子。
+# 与 `host-once` 同一个形状：`#[path]` 引内核那一份，9 条用例在 miri 下跑。
+crate.host-percpu = "host-percpu"
+
 # ADR-347：服务单元文件的解析层（Unit/parse_unit/next_delay/ParseErr/Restart 与容量常量）。
 # 从 host-svc 拆出**不是分层审美**：加 needs/mem_mib/cpu_pct 之后 parse_unit 的 .rodata 把
 # user/init（. = 0x100000000）的 R_X86_64_32S 撑爆（实测 4294987952）。拆开后同一份代码能链上。

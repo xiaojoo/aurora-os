@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 778 处。U1 159 · U2 199 · U3 4 · U4 130 · U5 235 · U6 51
+总计 775 处。U1 159 · U2 203 · U3 4 · U4 123 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -73,19 +73,28 @@
 > 管整棵模块树，之前加不上就是因为这 4 处。现在加上了，`mod/ahci/virtio/nvme/xhci`
 > 五个文件一起被这条属性守着。
 > 对账：782−4=778；U4 134−4=130。
+>
+> **2026-12-14（ADR-760）第二十刀：`PerCpu<T, N>` 落地，`arch/x86_64/smp` 17 → 11**：
+> 这个文件里有两个同形的静态量——`AP_ARGS: [ApBootCell; MAX_CPUS]`（`UnsafeCell` 数组 +
+> `unsafe impl Sync`）和 `AP_ROLE: RoleCell(UnsafeCell<Option<fn()>>)`。前者是教科书级的
+> **每 CPU 一份**（BSP 写"别人的槽"、AP 读"自己的槽"，两者不重叠），后者是**单点写、
+> 相位期间只读**的可重写句柄。前者进新类型 `PerCpu<ApBoot, MAX_CPUS>`，后者进
+> `AtomicUsize`（`0` 作 `None` 哨兵，与第十九片 `ARM` 同一招式）。
+> 抽象自身 +3（`percpu` 的 `Sync` impl、`try_get`、`set`），故净 −3。
+> 对账：778−3=775；U2 199+4=203、U4 130−7=123。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
-| U2 | 页表、物理内存与 MMIO | 199 |
+| U2 | 页表、物理内存与 MMIO | 203 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 130 |
+| U4 | 并发共享状态与 UnsafeCell | 123 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：457 处（产品路径 394 + ktests 63）。
-> 这份分解与上表对得上：778 − 321（`user/*`）− 63（`ktests`）= 394。
+> 仅 `kernel/src` 的口径要另算：454 处（产品路径 391 + ktests 63）。
+> 这份分解与上表对得上：775 − 321（`user/*`）− 63（`ktests`）= 391。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -187,27 +196,53 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 | U1 | 101 | `unsafe { core::arch::asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nome` |
 | U1 | 114 | `unsafe { let mut v: u64; core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, preserves_flags));` |
 
+### percpu
+
+3 处（第二十刀新增的抽象）。三处都在类型自己的实现里：
+
+```rust
+unsafe impl<T: Send, const N: usize> Sync for PerCpu<T, N> {}   // ①
+// try_get 里：(*self.slots[cpu].v.get()).assume_init_ref()     // ②
+// set 里：    *self.slots[cpu].v.get() = MaybeUninit::new(v)    // ③
+```
+
+这三处不是"还没收掉的债"，是**收债的成本**：它们替掉了 `smp` 的 6 处，而且从此
+所有"每 CPU 一份"的静态量都只要写安全代码。①的理由是"不同槽可以被不同线程同时访问"
+（`T: Send`：槽里的值会在 CPU 之间交接），②③的理由是"同一槽同一时刻只有一个 CPU"。
+后一条类型系统表达不了（`cpu` 是调用方给的），所以它写在类型文档里，并明确说
+**这是本类型验不了的那一半**——`crates/host-percpu` 的 9 条用例 + miri 只覆盖前一半
+（布局、无伪共享、并发不别名）。
+
 ### arch/x86_64/smp
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 47 | `unsafe impl Sync for ApBootCell {} static AP_ARGS: [ApBootCell; cpu::MAX_CPUS] = [const { ApBootCell(UnsafeCel` |
-| U4 | 53 | `let a = unsafe { &*AP_ARGS[slot].0.get() }; (a.stack_top, a.slot, a.expect_lapic) }` |
-| U1 | 198 | `unsafe { ap_entry_gate[0] } } ` |
-| U4 | 278 | `unsafe { *AP_ARGS[slot].0.get() = ApBoot { stack_top: top, slot: slot as u64, expect_lapic: lapic_id as u64 };` |
-| U4 | 284 | `unsafe { limine::release_mp_cpu(mp.cpu_ptrs[i] as *mut limine::MpInfo, AP_ARGS[slot].0.get() as u64, ap_entry_` |
-| U1 | 469 | `unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }; } // 10) 停机：先关窗口（立牌 + `cli`）再关定时器，之后不再碰任何共享状态。` |
-| U1 | 477 | `unsafe { core::arch::asm!("cli", options(nomem, nostack)) }; AP_STAGE[slot].store(3, Ordering::Release); halt_` |
-| U1 | 485 | `unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }; } }` |
-| U1 | 530 | `unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }; } }` |
-| U4 | 556 | `unsafe impl Sync for RaceCell {} static RACE: RaceCell = RaceCell(UnsafeCell::new(0)); ` |
-| U4 | 632 | `unsafe { let p = RACE.0.get(); let v = core::ptr::read_volatile(p);` |
-| U4 | 725 | `unsafe impl Sync for RoleCell {} static AP_ROLE: RoleCell = RoleCell(core::cell::UnsafeCell::new(None)); ` |
-| U4 | 737 | `unsafe { *AP_ROLE.0.get() = Some(role) }; for &s in &aps[..n] { ENTERED[s].store(0, Ordering::Relaxed);` |
-| U4 | 759 | `unsafe { *AP_ROLE.0.get() = None }; if !ack_ok { return Err(ack_fail(PHASE_WAIT_WAKE, RaceError::AckTimeout));` |
-| U4 | 769 | `let role = unsafe { *AP_ROLE.0.get() }; if let Some(f) = role { f();` |
-| U4 | 849 | `unsafe { core::ptr::write_volatile(RACE.0.get(), 0) }; PHASE.store(phase, Ordering::Release); // 1) 等所有 AP 声称"` |
-| U4 | 867 | `let observed = unsafe { core::ptr::read_volatile(RACE.0.get()) }; let expected = (aps.len() as u64 + 1) * RACE` |
+17 → 11（第二十刀）。两个静态量，两种形状，各用各的：
+
+```rust
+static AP_ARGS: [ApBootCell; MAX_CPUS] = ...;      // UnsafeCell 数组 + unsafe impl Sync
+struct ApBootCell(UnsafeCell<ApBoot>);
+static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe impl Sync
+```
+
+`AP_ARGS` 是**每 CPU 一份**：BSP 在释放某个 AP 之前写它那个槽，AP 起来后读自己的槽。
+换成 `PerCpu<ApBoot, MAX_CPUS>` 之后，布局（每槽一条 cache line）、索引检查、
+"每槽同一时刻一个 CPU"这三件事都由类型管，读写各一行安全代码：
+`AP_ARGS.set(slot, ApBoot { .. })` / `AP_ARGS.get(cpu::self_slot())`。
+需要把地址交给 `limine::release_mp_cpu` 的地方用 `slot_ptr`（它只算地址，解引用仍在协议实现里）。
+
+`AP_ROLE` 是**可重写的单槽句柄**：每个相位开始时装一个 `fn()`，相位期间所有 AP 读，
+收齐回执后清掉。这个形状 `Once` 装不下（要能抹掉），也不该配锁（AP 在热路径里读）。
+它只有一个函数指针那么大，所以和 `ARM` 一样退化成**一个原子字**：
+`AtomicUsize`，`0` 作 `None`（`fn` 指针不可能是 0），写 `Release`、读 `Acquire`。
+剩下的一处 unsafe 是 `usize` → `fn()` 的转换。
+
+剩下 11 处各有各的理由，都不在这一片的射程里：
+
+| 形状 | 处数 | 为什么不改 |
+| --- | --- | --- |
+| `asm!("hlt"/"cli"/"cli hlt")` | 5 | 方案 3 的活（`arch/instructions.rs`），不在这一片 |
+| `RACE` 的 volatile 读/写/清 | 4 | **故意**用 volatile 制造丢数，改原子会破坏用例语义 |
+| `ap_entry_gate` 读汇编符号 | 1 | 方案 3：包成 `fn ap_entry_addr()` 之后调用处就没了，但它本来就只此一处 |
+| `limine::release_mp_cpu` | 1 | extern fn，无法消；能消的是它的实参（已改成 `slot_ptr`） |
 
 ### arch/x86_64/trap
 

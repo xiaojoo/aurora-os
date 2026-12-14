@@ -22,6 +22,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::percpu::PerCpu;
 use crate::{clock, limine, mm, sync, tsc};
 use crate::arch::x86_64::{apic, cpu, trap};
 
@@ -34,23 +35,24 @@ pub const MOD_STACK_AP: mm::ModuleId = mm::ModuleId(14);
 /// 布局由 `ap_entry` 里的偏移决定，所以这里必须是 `#[repr(C)]` 的三个 u64；
 /// `t_ap_boot_abi` 用 `size_of`/`offset_of` 的等式把这条钉住，改字段顺序会当场红。
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ApBoot {
     pub stack_top: u64,
     pub slot: u64,
     pub expect_lapic: u64,
 }
 
-#[repr(C, align(64))]
-struct ApBootCell(UnsafeCell<ApBoot>);
-// SAFETY: 每个槽位只由 BSP 在**释放该 CPU 之前**写一次，之后本 CPU 只读。
-// 释放动作本身是协议要求的 release 语义原子写，所以 AP 读到的必然是完整的三份。
-unsafe impl Sync for ApBootCell {}
-static AP_ARGS: [ApBootCell; cpu::MAX_CPUS] =
-    [const { ApBootCell(UnsafeCell::new(ApBoot { stack_top: 0, slot: 0, expect_lapic: 0 })) }; cpu::MAX_CPUS];
+// 每 CPU 一份的三元组。原来是 `[ApBootCell; MAX_CPUS]`（`UnsafeCell` 数组 +
+// `unsafe impl Sync`），ADR-760 第二十片换成 `PerCpu<ApBoot, MAX_CPUS>`：
+// 布局、cache line 隔离、"每槽同一时刻一个 CPU"这三件事由类型管，
+// 读写各是一行安全代码。跨 CPU 的可见性仍由 `release_mp_cpu` 的 release 语义负责
+// （`PerCpu` 不给内存序，见 `percpu` 模块文档）。
+static AP_ARGS: PerCpu<ApBoot, { cpu::MAX_CPUS }> =
+    PerCpu::new(ApBoot { stack_top: 0, slot: 0, expect_lapic: 0 });
 
 pub fn ap_boot_layout(slot: usize) -> (u64, u64, u64) {
-    // SAFETY: 只读自己的槽位；本函数在释放之后调用也安全（值不再变）
-    let a = unsafe { &*AP_ARGS[slot].0.get() };
+    // 只读自己的槽位；本函数在释放之后调用也安全（值不再变）。
+    let a = AP_ARGS.get(slot);
     (a.stack_top, a.slot, a.expect_lapic)
 }
 
@@ -274,15 +276,13 @@ pub fn bringup() -> Result<(), BringupError> {
             continue;
         };
         // 1) 先初始化 AP 要观察的数据（协议原文的顺序要求：extra_argument 必须在发布入口之前写好）
-        // SAFETY: 本槽位此刻只有 BSP 在写，目标 CPU 还没被释放
-        unsafe {
-            *AP_ARGS[slot].0.get() = ApBoot { stack_top: top, slot: slot as u64, expect_lapic: lapic_id as u64 };
-        }
+        // 本槽位此刻只有 BSP 在写，目标 CPU 还没被释放。
+        AP_ARGS.set(slot, ApBoot { stack_top: top, slot: slot as u64, expect_lapic: lapic_id as u64 });
         // 2) 写进协议结构并**用 release 语义发布入口**
         // SAFETY: cpu_ptrs[i] 由 bootloader 填充并指向 mp_info；该结构住在可回收内存，
         // 而 ADR-019 规定此刻**不回收**，所以这块内存的主人还是 bootloader 给我们的那份。
         unsafe {
-            limine::release_mp_cpu(mp.cpu_ptrs[i] as *mut limine::MpInfo, AP_ARGS[slot].0.get() as u64, ap_entry_addr());
+            limine::release_mp_cpu(mp.cpu_ptrs[i] as *mut limine::MpInfo, AP_ARGS.slot_ptr(slot) as u64, ap_entry_addr());
         }
         released += 1;
     }
@@ -722,12 +722,14 @@ pub fn contention_round() -> Result<RaceOutcome, RaceError> {
 // 而它本来就是**测试**逻辑，放 ktests 里既合层次又不计产品依赖边（ADR-043）。
 // arch 只负责它真正知道的事：哪些 AP 活着、怎么编组、怎么收回执。
 
-/// 角色函数表：调用方在启动相位前装一次，相位期间只读。
-struct RoleCell(core::cell::UnsafeCell<Option<fn()>>);
-// SAFETY: 由 BSP 在发布相位**之前**写入，AP 只在相位期间读；相位收齐回执后 BSP 才可能再写。
-// 与 `hooks::HooksCell`/`sync::OpsCell` 同一论证形状（单点写、发布后只读）。
-unsafe impl Sync for RoleCell {}
-static AP_ROLE: RoleCell = RoleCell(core::cell::UnsafeCell::new(None));
+/// 角色函数：调用方在发布相位前装一次，相位期间只读，收齐回执后清掉。
+///
+/// 原来是 `RoleCell(UnsafeCell<Option<fn()>>)` + `unsafe impl Sync`，靠一段注释论证
+/// "BSP 写、AP 读，两者不重叠"。ADR-760 第二十片改成 `AtomicUsize`：
+/// **可见性由 Release/Acquire 保证**（不再是"论证出来的"），`0` 表示"没有角色"
+/// （`fn` 指针不可能是 0）。剩下的一处 unsafe 是 `usize` → `fn()` 的转换，
+/// 与第十九片 `ARM` 同一个形状：能装进一个机器字的句柄，就用一个原子字装。
+static AP_ROLE: AtomicUsize = AtomicUsize::new(0);
 
 /// 让所有在线 AP 各跑一遍 `role`，BSP **不跑**（BSP 通常是生产者/观察者）。
 /// 返回本相位新增的 ack 超时数；AP 起不来/取不到名单/回执超期都回 Err，不静默。
@@ -737,8 +739,8 @@ pub fn run_ap_role(role: fn(), bsp_role: fn()) -> Result<u64, RaceError> {
     if n == 0 {
         return Err(RaceError::NoApOnline);
     }
-    // SAFETY: 见 RoleCell；此刻还没有发布相位，没有 AP 在读它。
-    unsafe { *AP_ROLE.0.get() = Some(role) };
+    // 此刻还没有发布相位，没有 AP 在读它；Release 保证读到的人看到完整的地址。
+    AP_ROLE.store(role as usize, Ordering::Release);
     for &s in &aps[..n] {
         ENTERED[s].store(0, Ordering::Relaxed);
         DONE[s].store(0, Ordering::Relaxed);
@@ -759,8 +761,8 @@ pub fn run_ap_role(role: fn(), bsp_role: fn()) -> Result<u64, RaceError> {
         }
     }
     PHASE.store(PHASE_OFF, Ordering::Release);
-    // SAFETY: 相位已收回 OFF 且回执收齐（或超时），此刻没有 AP 再读它。
-    unsafe { *AP_ROLE.0.get() = None };
+    // 相位已收回 OFF 且回执收齐（或超时），此刻没有 AP 再读它。
+    AP_ROLE.store(0, Ordering::Release);
     if !ack_ok {
         return Err(ack_fail(PHASE_WAIT_WAKE, RaceError::AckTimeout));
     }
@@ -769,9 +771,12 @@ pub fn run_ap_role(role: fn(), bsp_role: fn()) -> Result<u64, RaceError> {
 
 /// AP 侧在相位里要跑的角色（由 `run_ap_role` 的调用方提供）。
 fn run_ap_role_body() {
-    // SAFETY: 见 RoleCell；相位期间只读，且调用方保证已装入 Some。
-    let role = unsafe { *AP_ROLE.0.get() };
-    if let Some(f) = role {
+    let a = AP_ROLE.load(Ordering::Acquire);
+    if a != 0 {
+        // SAFETY: 非 0 意味着 BSP 在发布相位**之前**装入了一个真实 `fn()` 的地址
+        // （`role as usize`），相位期间不再改写；`fn` 指针与 `usize` 同宽，
+        // 这条转换在本仓库的 ABI 下成立（x86-64 内核态，无函数多版本）。
+        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(a) };
         f();
     }
 }

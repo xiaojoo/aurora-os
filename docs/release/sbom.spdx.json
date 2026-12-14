@@ -7,7 +7,7 @@
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "urn:aurora:spdx:12539b6e084b3517820b69d29f5486162fe1acf9b3ff44437b03ff4e43793da9",
+  "documentNamespace": "urn:aurora:spdx:5e055249b5a06a74d73fde943969801f2aeb828ed27cf20e21ba87acfa8c3a42",
   "name": "Aurora OS SBOM",
   "packages": [
     {
@@ -558,6 +558,16 @@
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
       "name": "host-once",
+      "versionInfo": "0.1.0"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-host-percpu",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "workspace",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "name": "host-percpu",
       "versionInfo": "0.1.0"
     },
     {
