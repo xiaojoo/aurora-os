@@ -1481,6 +1481,23 @@ fn verdict_and_exit(s: ktest::Summary) -> ! {
         "idle hlt: bsp={} ap={:?}（自报数；判据在 t_percpu_queues）",
         sched::idle_hlt_count(cpu::BSP_SLOT),
         [smp::ap_worker_hlt(1), smp::ap_worker_hlt(2), smp::ap_worker_hlt(3)]);
+    // 任务栈水位（ADR-760 第三十六片）：`STACK_USED_*` 从第三十片起就一直在
+    // `reap_slot` 里采，但 `stack_watermarks()` 从来没有调用者 —— 数据在采、没人看。
+    // 这一行让"产品栈最深到过多少"从黑箱变成读数。`max` 是**历史最深绝对值**，
+    // 不是百分比：`stack: task=` 那行只在超过 75% 时才打，所以低于阈值的真实峰值
+    // 一直读不到。五个量都是 Relaxed，读数可能不是同一瞬间的快照；这是末日读数，
+    // 值本身不需要一致。
+    {
+        let (last, max, max_id, full, samples) = sched::stack_watermarks();
+        crate::log_info!(
+            "stack: 任务栈水位 样本={} 最深={} 最深任务={} 全满次数={} 最近={}",
+            samples,
+            max,
+            max_id,
+            full,
+            last
+        );
+    }
     let c = mm::counters();
     crate::log_info!(
         "mm counters: map_calls={} mapped_pages={} unmapped_pages={} page_table_pages={} early_pool={} as_pt_live={} cr3_writes={}",
