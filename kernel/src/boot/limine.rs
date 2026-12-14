@@ -132,8 +132,8 @@ impl ModuleRequest {
         }
     }
     fn get(&self) -> Option<&ModuleResponse> {
-        // SAFETY: 见 response()；请求已由 bootloader 填充。
-        unsafe { response(&self.response) }
+        // 请求已由 bootloader 填充；安全性论证在 response()。
+        response(&self.response)
     }
 }
 
@@ -310,8 +310,8 @@ impl MemmapType {
 /// 且响应一旦提供即在内核生命周期内稳定（协议未规定失效条件）。
 /// 空指针返回 `None`，不做任何解引用。
 #[inline]
-unsafe fn response<T>(p: &AtomicPtr<T>) -> Option<&T> {
-    // SAFETY: 由本函数的调用约定保证（见函数文档）
+fn response<T>(p: &AtomicPtr<T>) -> Option<&T> {
+    // SAFETY: 见函数文档——非空指针指向协议规定的 repr(C) 结构，生命周期覆盖整个内核。
     unsafe { p.load(Ordering::Relaxed).cast_const().as_ref() }
 }
 
@@ -332,8 +332,8 @@ macro_rules! declare_request {
                 }
             }
             fn get(&self) -> Option<&$ty> {
-                // SAFETY: 见 response() —— 仅在本请求已被 bootloader 填充时才有非空指针
-                unsafe { response(&self.response) }
+                // 只有在本请求已被 bootloader 填充之后才会有非空指针；安全性论证在 response()。
+                response(&self.response)
             }
         }
     };
@@ -433,8 +433,8 @@ impl MpRequest {
         }
     }
     fn get(&self) -> Option<&MpResponse> {
-        // SAFETY: 见 response() —— 仅在本请求已被 bootloader 填充时才有非空指针
-        unsafe { response(&self.response) }
+        // 仅在本请求已被 bootloader 填充时才有非空指针；安全性论证在 response()。
+        response(&self.response)
     }
 }
 
@@ -555,10 +555,17 @@ pub struct BootInfo<'a> {
 ///
 /// SAFETY: `entries` 与 `entry_count` 均来自 bootloader 的 memmap 响应，
 /// 二者一致性由协议保证；本函数不额外推算长度。
-unsafe fn memmap_slice(resp: &MemmapResponse) -> &[*const MemmapEntry] {
+fn memmap_slice(resp: &MemmapResponse) -> &[*const MemmapEntry] {
     let base = resp.entries.load(Ordering::Relaxed).cast_const();
-    // SAFETY: 见函数文档
-    unsafe { core::slice::from_raw_parts(base, resp.entry_count as usize) }
+    let n = resp.entry_count as usize;
+    // 原来这两条前提由调用方各自把关（`collect` 与 `framebuffer_memmap` 都判过
+    // `entry_count == 0 || entry_count > 4096`）。改成本函数的兜底之后结果一模一样，
+    // 但"协议没兑现"这条路径从 UB 变成空切片——安全函数不能有"调用方负责"的前提。
+    if base.is_null() || n == 0 || n > 4096 {
+        return &[];
+    }
+    // SAFETY: 见函数文档；`n` 已落在 1..=4096 内。
+    unsafe { core::slice::from_raw_parts(base, n) }
 }
 
 pub fn collect() -> Option<BootInfo<'static>> {
@@ -596,8 +603,7 @@ pub fn collect() -> Option<BootInfo<'static>> {
             core::str::from_utf8(unsafe { core::slice::from_raw_parts(p, n) }).ok()
         }
     });
-    // SAFETY: 见 memmap_slice
-    let mmap_entries = unsafe { memmap_slice(memmap) };
+    let mmap_entries = memmap_slice(memmap);
     #[cfg(feature = "s2-initrd")]
     let initrd = MODULE.get().and_then(|r| read_initrd(r, hhdm.offset, mmap_entries));
     Some(BootInfo {
@@ -646,13 +652,12 @@ pub fn framebuffer() -> Option<FbInfo> {
     if base.is_null() {
         return None;
     }
-    // SAFETY: 上面已判数组指针非空且条目数在界内；数组由 bootloader 在移交控制权前写好
-    let fb: *const Framebuffer = unsafe { *base };
-    if fb.is_null() {
+    // SAFETY: 上面已判数组指针非空且条目数在界内；数组由 bootloader 在移交控制权前写好。
+    // 一次 unsafe 同时做"取第 0 个指针"和"转引用"：空指针让 `as_ref` 给 `None`，
+    // 与原来的 `is_null()` 分支等价，但少一个独立的安全块。
+    let Some(f) = (unsafe { (*base).as_ref() }) else {
         return None;
-    }
-    // SAFETY: 上一条已判非空；它指向协议规定的 repr(C) 结构，响应一经提供在内核生命周期内稳定
-    let f = unsafe { &*fb };
+    };
     Some(FbInfo {
         count: r.framebuffer_count,
         limine_address: f.address.load(Ordering::Relaxed) as u64,
@@ -682,8 +687,7 @@ pub fn framebuffer_memmap() -> Option<(u64, u64)> {
     if m.entry_count == 0 || m.entry_count > 4096 {
         return None;
     }
-    // SAFETY: 与 collect() 同一前置（条目数已判在界内），指向协议规定的条目指针数组
-    let entries = unsafe { memmap_slice(m) };
+    let entries = memmap_slice(m);
     for e in entries {
         // SAFETY: 条目指针由 bootloader 提供；collect() 已经在按同样方式读这张表
         let Some(e) = (unsafe { e.as_ref() }) else { continue };

@@ -335,8 +335,11 @@ U2 = 10
 # `apic` 的 `STATE_COPY` 收进 `Once<State>`（连带删掉 `AtomicU64` 存在性哨兵）。
 # apic 9 → 2（剩 2 处 MMIO volatile）、smp 11 → 7（4 处 asm 换成调用）、
 # instructions 自身 4 处。净 −7。
-# 净 −7：775-7=768、U1 159-4=155、U4 123-3=120。
-total = 768
+# 2026-12-14 ADR-760 第二十二片：`boot/limine` 的 `response<T>()` 与 `memmap_slice()`
+# 从 `unsafe fn` 改成安全函数（前提是 bootloader 协议，不是调用方义务），
+# 六个调用点各去掉一个 `unsafe` 块；framebuffer 的两处并成一处。
+# 净 −8：768-8=760、U2 203-8=195。
+total = 760
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -352,7 +355,7 @@ U1 = 155
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
-U2 = 203
+U2 = 195
 U3 = 4
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -399,7 +402,11 @@ U1 = 18
 U4 = 9
 
 [modules."boot/limine"]
-U2 = 19
+# ADR-760 第二十二片：19 → 11。`response<T>()`（1 处 unsafe fn 声明 + 3 个调用点）
+# 与 `memmap_slice()`（1 处 + 2 个调用点）改成安全函数，framebuffer 两处并一处。
+# 剩下 11 处都是"limine 协议给的裸指针数组 + 逐条解引用"：
+# modules/cpus/memmap 三张表的遍历、两处 NUL 结尾串的逐字节读、release_mp_cpu。
+U2 = 11
 U3 = 4
 
 # ADR-760 第六片：摘要与表登记表进 `Once<T>`（启动期写一次、之后只读），

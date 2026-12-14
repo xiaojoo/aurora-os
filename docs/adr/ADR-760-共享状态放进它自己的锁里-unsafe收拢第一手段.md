@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十一片
+### 2.1 已落地的二十二片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -848,6 +848,35 @@ static STATE_COPY: Once<State> = Once::new();
 读数：**775 → 768**（U1 159 → 155、U4 123 → 120），`apic` 9 → 2、`smp` 11 → 7、
 `instructions` 新 4。内核 src 454 → 447（产品 391 → 384）。
 
+**第二十二片 `boot/limine` 的 `unsafe fn` 改回安全函数，19 → 11**
+
+这一片换的是另一类形状，前二十一片一处没碰过：**`unsafe fn` 本身**。
+
+`response<T>()` 与 `memmap_slice()` 的 `# Safety` 段写的是什么？"指针由 bootloader
+在移交控制权之前写入……响应一旦提供即在内核生命周期内稳定"。
+
+读两遍就能看出来：**那不是调用方的义务**。调用方是 `MMAP.get()` / `MP.get()`，
+它们手里只有一个 `&AtomicPtr<T>`，拿不出任何额外信息来"满足"这条前提——它们能做
+的只有把同一句注释抄一遍，然后写一个 `unsafe` 块。六个调用点，六份抄写。
+
+所以改法很直接：把契约写进函数体一次，`fn` 前面的 `unsafe` 去掉，六个调用点
+回到纯安全代码。**判据没有变**：函数体里那一处 `p.load(..).cast_const().as_ref()`
+仍然依赖"非空即指向协议结构"，只是这句话现在只在一处出现。
+
+顺手还修了一个更实际的问题。`memmap_slice` 作为 `unsafe fn` 时，"base 非空、
+条目数在界内"这两条前提由两个调用点各自把关（`collect` 判 `entry_count == 0 ||
+> 4096`，`framebuffer_memmap` 又判一遍）。这在 `unsafe fn` 的形状下是**正确的**
+——前提归调用方。但改安全函数之后，前提必须回到函数体里，于是那两条检查被
+搬了进去。结果一模一样（调用方仍然各自判一次，判据是它自己的错误分支），
+但"协议没兑现"这条路径从 UB 变成了空切片。
+
+这是**安全函数与 `unsafe fn` 的真实差别**，比"调用点少一个词"重要得多：
+`unsafe fn` 允许把检查留在外面，安全函数强迫把它收进来。收进来的代价是
+函数体多两行，收益是**任何未来的调用方都不会漏判**。
+
+读数：**768 → 760**（U2 203 → 195），`boot/limine` 19 → 11（另 4 处 U3 未动）。
+内核 src 447 → 439（产品 384 → 376）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1157,6 +1186,46 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
 
 对账：**775 → 768**、U1 159 → 155、U4 123 → 120。内核 src 454 → 447（产品 391 → 384）。
 `apic` 9 → 2、`smp` 11 → 7、`instructions` 0 → 4（新增）。
+
+**第二十二片 `boot/limine`（768 → 760）：改的是启动路径，所以档位要挑**
+
+`boot/limine` 的每一行都在"内核还没起来"的时候跑。编译通过在这里几乎没有说服力
+——`response()` 和 `memmap_slice()` 要是返回值错了，串口上只会少几行日志，或者整个
+系统不进 ktest。所以四档的选择是按**那条路径在哪个 feature 下才会被执行**来的：
+
+| 档 | 结果 | ELF | 覆盖的是哪条路 |
+| --- | --- | --- | --- |
+| 默认 | 108/108 | `ec40a74841aa` | `memmap_slice`（memmap 表）、`response`（所有请求项）、`read_mp` 的 cpus 表 |
+| `--features handles` | 166/166 | `8250bf559f45` | 同上，KTEST 面最大 |
+| `--features fbcon-live` | 181/182 | `0fb528e3676c` | `framebuffer()` 的两处并一处 |
+| `--features s2-initrd` | 198/198 | `909be0fe16a2` | `read_initrd` 的 modules 表 + `path_is_initrd` |
+
+默认档有三条读数直接对着改动：
+
+```
+limine: negotiated base revision = 5
+memmap entries = 39
+bootloader = Limine
+limine: mp present cpus=4 bsp_lapic=0 x2apic=false all_goto_null=true ids=[0, 1, 2, 3]
+```
+
+- `memmap entries = 39` —— `memmap_slice` 返回的 slice 长度非 0 且与协议一致。
+  这是本片最该盯的一行：函数里新加的 `n == 0 → 空切片` 兜底如果判错，这里会是 0。
+- `bootloader = Limine` —— `collect()` 里那段"限 32 字节 + 只认 ASCII 可打印"的
+  扫描仍然读到非空字符串。它走的就是 `response<T>()` 的返回值。
+- `mp present cpus=4 … all_goto_null=true` —— `read_mp` 的 cpus 表读全了 4 个 CPU，
+  且每个 `goto_address` 都是 0（本片没动那两处，但要确认没被 `memmap_slice` 的
+  改动带坏——它们共用 `collect()` 的返回值）。
+
+`fbcon-live` 的 `fb: 几何 宽=1280 高=800 步长=5120 bpp=3` 说明 `(*base).as_ref()`
+那一次解引用拿到的 `Framebuffer` 字段全对；`s2-initrd` 的
+`root=ro entries=6 init_size=161592 init_sha=b6be0747323c43ea` 说明 modules 表遍历
+与 basename 判定都没变（`init_sha` 与上一片一字不差）。
+
+`fbcon-live` 的唯一 FAIL 仍是 `t_kbd_inject`，与第十八～二十一片同一条。
+
+对账：**768 → 760**、U2 203 → 195。内核 src 447 → 439（产品 384 → 376）。
+`boot/limine` 19 → 11（U3 那 4 处未动）。
 
 ## 6 迁移与回滚
 

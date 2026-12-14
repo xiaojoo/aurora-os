@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 768 处。U1 155 · U2 203 · U3 4 · U4 120 · U5 235 · U6 51
+总计 760 处。U1 155 · U2 195 · U3 4 · U4 120 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -93,19 +93,30 @@
 > 一次屏幕内看得完。
 > `apic` 9 → 2、`smp` 11 → 7、`instructions` 自身 4，净 −7。
 > 对账：775−7=768；U1 159−4=155、U4 123−3=120。
+>
+> **2026-12-14（ADR-760）第二十二片：`boot/limine` 的两个 `unsafe fn` 改回安全函数**：
+> `response<T>()` 与 `memmap_slice()` 原来都写着 `unsafe`，但它们的 `# Safety` 段
+> 说的是**同一条 bootloader 契约**（"响应在移交控制权前写入、之后在内核生命周期内稳定"）。
+> 那不是调用方的义务——调用方（`get()`）拿不出任何额外信息来满足它，只是把同一句话
+> 抄了六遍。改法：把契约写进函数体一次，六个调用点回到纯安全代码。
+> 同片还发现 `memmap_slice` 有个更实际的问题：它作为 `unsafe fn` 时，
+> "base 非空、条目数在界内"这两条前提散在两个调用点各判一遍；改安全函数后
+> 兜底收进函数体（结果不变，但"协议没兑现"从 UB 变成空切片）。
+> 19 → 11（另 4 处 U3 未动），净 −8。
+> 对账：768−8=760；U2 203−8=195。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 155 |
-| U2 | 页表、物理内存与 MMIO | 203 |
+| U2 | 页表、物理内存与 MMIO | 195 |
 | U3 | DMA 与设备共享内存 | 4 |
 | U4 | 并发共享状态与 UnsafeCell | 120 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：447 处（产品路径 384 + ktests 63）。
-> 这份分解与上表对得上：768 − 321（`user/*`）− 63（`ktests`）= 384。
+> 仅 `kernel/src` 的口径要另算：439 处（产品路径 376 + ktests 63）。
+> 这份分解与上表对得上：760 − 321（`user/*`）− 63（`ktests`）= 376。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -312,31 +323,38 @@ static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe
 
 ### boot/limine
 
+15 处（第二十二片，23 → 15）。分两类：
+
+**① 只剩一条契约的出口（11 处 U2）**——都是"协议给的裸指针数组 + 逐条解引用"：
+
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U2 | 136 | `unsafe { response(&self.response) } } }` |
-| U2 | 166 | `let b = unsafe { path.add(n).read_volatile() }; if b == 0 { break; } buf[n] = b;` |
-| U2 | 203 | `let p = unsafe { base.add(i).read() }; if p.is_null() { continue; } // SAFETY: 非空指针指向协议规定的 LimineFile，响应生命周期内稳定。` |
-| U2 | 206 | `let f = unsafe { &*p }; // **认 path 的 basename，不是 string**：`string` 是 `module_string`/cmdline， // 我们在 limine.conf 里一个 module_string ` |
-| U2 | 221 | `let e = unsafe { &*e }; e.kind == 6 && phys >= e.base && end <= e.base.checked_add(e.length).unwrap_or(u64::MAX) });` |
-| U2 | 313 | `unsafe fn response<T>(p: &AtomicPtr<T>) -> Option<&T> { // SAFETY: 由本函数的调用约定保证（见函数文档） unsafe { p.load(Ordering::Relaxed).cast_const(` |
-| U2 | 315 | `unsafe { p.load(Ordering::Relaxed).cast_const().as_ref() } }` |
-| U2 | 336 | `unsafe { response(&self.response) } } }` |
-| U2 | 437 | `unsafe { response(&self.response) } } }` |
-| U3 | 483 | `pub unsafe fn release_mp_cpu(p: *mut MpInfo, extra_argument: u64, entry: u64) { // SAFETY: 见函数文档。extra_argument 是普通 u64 字段，用 volatil` |
-| U3 | 486 | `unsafe { core::ptr::write_volatile(&raw mut (*p).extra_argument, extra_argument) }; // goto_address 是 AtomicU64：借一个 & 出来做 store，语义就是` |
-| U3 | 489 | `unsafe { &*(&raw const (*p).goto_address as *const core::sync::atomic::AtomicU64) } .store(entry, Ordering::Release); }` |
-| U2 | 512 | `let info = unsafe { resp.cpus.add(i).read() }; if info.is_null() { m.all_goto_null = false;` |
-| U3 | 518 | `let info = unsafe { &*info }; if info.goto_address.load(Ordering::Acquire) != 0 { m.all_goto_null = false;` |
-| U2 | 558 | `unsafe fn memmap_slice(resp: &MemmapResponse) -> &[*const MemmapEntry] { let base = resp.entries.load(Ordering::Relaxed).cast_const(` |
-| U2 | 561 | `unsafe { core::slice::from_raw_parts(base, resp.entry_count as usize) } }` |
-| U2 | 586 | `let byte = unsafe { p.add(n).read_volatile() }; if byte == 0 \|\| !(0x20..0x7f).contains(&byte) { break;` |
-| U2 | 596 | `core::str::from_utf8(unsafe { core::slice::from_raw_parts(p, n) }).ok() } });` |
-| U2 | 600 | `let mmap_entries = unsafe { memmap_slice(memmap) }; #[cfg(feature = "s2-initrd")] let initrd = MODULE.get().and_then(\|r\| read_initrd` |
-| U2 | 650 | `let fb: *const Framebuffer = unsafe { *base }; if fb.is_null() { return None;` |
-| U2 | 655 | `let f = unsafe { &*fb }; Some(FbInfo { count: r.framebuffer_count,` |
-| U2 | 686 | `let entries = unsafe { memmap_slice(m) }; for e in entries { // SAFETY: 条目指针由 bootloader 提供；collect() 已经在按同样方式读这张表` |
-| U2 | 689 | `let Some(e) = (unsafe { e.as_ref() }) else { continue }; if MemmapType::from_raw(e.kind) == MemmapType::Framebuffer { return Some((e` |
+| U2 | 166 | `let b = unsafe { path.add(n).read_volatile() };`（`path_is_initrd` 的逐字节读） |
+| U2 | 203 | `let p = unsafe { base.add(i).read() };`（modules 表的第 i 个指针） |
+| U2 | 206 | `let f = unsafe { &*p };`（同上，转引用） |
+| U2 | 221 | `let e = unsafe { &*e };`（memmap 条目，投影 `read_initrd` 的包含判定） |
+| U2 | 315 | `unsafe { p.load(Ordering::Relaxed).cast_const().as_ref() }`（`response` 内部唯一一处） |
+| U2 | 512 | `let info = unsafe { resp.cpus.add(i).read() };`（cpus 表） |
+| U2 | 568 | `unsafe { core::slice::from_raw_parts(base, n) }`（`memmap_slice` 内部唯一一处） |
+| U2 | 593 | `let byte = unsafe { p.add(n).read_volatile() };`（bootloader 名字的逐字节读） |
+| U2 | 603 | `core::str::from_utf8(unsafe { core::slice::from_raw_parts(p, n) })`（同上，转 `&str`） |
+| U2 | 658 | `let Some(f) = (unsafe { (*base).as_ref() })`（framebuffer 数组第 0 条） |
+| U2 | 693 | `let Some(e) = (unsafe { e.as_ref() })`（memmap 条目，`framebuffer_memmap` 的那条） |
+
+`response`（315）与 `memmap_slice`（568）现在是**各自唯一的 unsafe**，外面的
+`get()` 不再写 `unsafe`——这一片买到的正是这个：同一个契约不再散在七个地方。
+
+**② 启动期交接协议（4 处 U3）**——`release_mp_cpu` 的声明 + 两处内部，加 `read_mp`
+里的 `&*info`。这几处不能收：写 `extra_argument` 用 `write_volatile` 是为了让它
+一定落在发布之前（编译器不能把它和下面的原子写对调），而 `goto_address` 在协议里
+是 `u64` 字段、必须借成 `AtomicU64` 才有 release 语义。**这两条都是"顺序"，
+不是"指针有效"**，所以它们留在这里，并由 `# Safety` 写明调用方义务。
+
+剩下这 11 处里，有三处（203/206 与 512）形状一样：`ptr.add(i).read()` + `&*p`。
+它们能合成 1 处（`from_raw_parts` 整表借成切片），但那样 `&*p` 会变成循环里的
+`as_ref()`——处数不变，只是换了位置。**没有收益就不动**，这是本 ADR 反复强调的
+"别为了数字改形状"。
+
 ### bus/acpi
 
 | 类别 | 行 | 形状 |
