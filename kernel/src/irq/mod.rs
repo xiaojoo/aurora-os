@@ -20,10 +20,15 @@
 //! "写进设备 → 设备读回来同数 → 设备真发一发 → 内核数到那个向量"。
 //! 位数算错不会报错，只会一个中断都不来，所以判据必须是"计数在涨"，而不是"没报错"。
 
+// 第十七片（ADR-760）：这一行是本文件最后一处 unsafe 删掉之后加的。
+// 它把以后又写回来一个 unsafe 这件事从评审问题变成编译错误 —— 本文件已经没有任何
+// 需要证明的指针操作：表在锁里，计数是原子，handler 是 fn 指针。
+#![forbid(unsafe_code)]
+
 use crate::arch::x86_64::apic;
 use crate::mm::ModuleId;
 use crate::arch::x86_64::trap;
-use core::cell::UnsafeCell;
+use crate::sync::{IrqSpinLock, RANK_IRQ};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// 可分配的向量区间：`0x20` 是定时器（`apic` 里已经编程过），`0x30` 往上没有桩。
@@ -62,9 +67,8 @@ struct Entry {
     /// 移动它必须由 `set_affinity` 走，因为它一改，`message()` 算出来的地址就得重编程到设备，
     /// 两边不是同一份就会变成"内核以为投给 1 号 CPU、设备还在往 0 号投"。
     dest: u8,
-    calls: AtomicUsize,
-    hits: AtomicUsize,
 }
+// 计数原来在 `Entry` 里（两个 `AtomicUsize`），搬出来成两个平行数组的理由见 `CALLS`。
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrqError {
@@ -103,11 +107,29 @@ impl Table {
     }
 }
 
-struct TableCell(UnsafeCell<Table>);
-// SAFETY: 与 `driver.rs::TABLE` 同一条理由——写表只发生在 BSP 的驱动初始化与 ktest 序列里，
-// 中断上下文在建/撤门口就被 `WrongContext` 挡住；读表方（`dispatch`）只读函数指针并做原子自增。
-unsafe impl Sync for TableCell {}
-static TABLE: TableCell = TableCell(UnsafeCell::new(Table::empty()));
+/// 认领表本体。**数据和它的锁是同一个值**（ADR-760 第十七片）：不拿锁就碰不到表，
+/// 于是"访问必须在 `RANK_IRQ` 锁内"这句话从注释变成了类型。
+///
+/// 为什么这把锁可以在 ISR 里取、而 `driver.rs::TABLE` 那种"无锁 + 建/撤门口挡 ISR"不行：
+/// 判据不是"谁写"，而是**读方在哪里**。`dispatch` 跑在中断上下文，它必须在
+/// 任何持锁任务被打断的情况下都能拿到表；而 `IrqSpinLock::lock()` 会先关中断，
+/// 所以本 CPU 一旦持锁就不会再进 `dispatch` —— 自死锁不可能发生。
+/// 跨 CPU 那边是正常竞争，临界区只有几十条指令（读/写一格 + 原子），没有等待链。
+static TABLE: IrqSpinLock<Table> = IrqSpinLock::new_isr_taken(RANK_IRQ, Table::empty());
+/// **按槽的计数，与 `Table` 平行**。
+///
+/// 为什么不在 `Entry` 里：`dispatch` 要在**不持表锁**的前提下给"这一发到过"记账。
+/// 若计数还在 `Entry` 里，`dispatch` 就必须在调用 handler 期间一直持锁（`Entry` 的引用
+/// 借用自 `Table`），而那会把"处理函数里调 `request`/`release`"变成自死锁 ——
+/// 今天没有 handler 这么干，但那是注释级的约束，不是类型。
+/// 拆成独立原子数组之后，`dispatch` 的锁只包住"复制一个函数指针"这半步，
+/// handler 在锁外跑，语义与原来的无锁实现逐条相同。
+///
+/// 代价是"表里的格子"和"计数"不再原子地一起消失：`release` 之后这两格可能留着一个旧数。
+/// 所以 `release` 与 `request` 都必须把它们清零，否则新主人的计数会从旧值往上加 ——
+/// `t_irq_*` 里"撤销再认领，计数从 0 起"就靠这两句。
+static CALLS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+static HITS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 /// 落进这张表之外的那几发（向量没有主人）。它是"分配与编程两边不一致"的证人。
 static UNCLAIMED: AtomicUsize = AtomicUsize::new(0);
 /// 被派发到本模块的外部中断总数（含区间外的）
@@ -134,8 +156,8 @@ pub fn request(owner: ModuleId, handler: fn() -> bool) -> Result<Handle, IrqErro
     if apic::in_isr() {
         return Err(IrqError::WrongContext);
     }
-    // SAFETY: 见 TableCell，写者只有 BSP 的任务上下文
-    let t = unsafe { &mut *TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     let Some(slot) = t.slots.iter().position(|e| e.is_none()) else {
         return Err(IrqError::Exhausted);
     };
@@ -147,9 +169,10 @@ pub fn request(owner: ModuleId, handler: fn() -> bool) -> Result<Handle, IrqErro
         handler,
         vector,
         dest: apic::state().map_or(0, |st| st.id as u8),
-        calls: AtomicUsize::new(0),
-        hits: AtomicUsize::new(0),
     });
+    // 复用这一格：计数从 0 起（对应原来"整格 Entry 被换掉"的语义）。
+    CALLS[slot].store(0, Ordering::Relaxed);
+    HITS[slot].store(0, Ordering::Relaxed);
     Ok(Handle { slot: slot as u16, gen, vector })
 }
 
@@ -159,8 +182,8 @@ pub fn release(owner: ModuleId, h: Handle) -> Result<(), IrqError> {
     if apic::in_isr() {
         return Err(IrqError::WrongContext);
     }
-    // SAFETY: 见 TableCell
-    let t = unsafe { &mut *TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     let i = h.slot as usize;
     if i >= SLOTS {
         return Err(IrqError::NoSuchHandle(h.slot));
@@ -175,6 +198,9 @@ pub fn release(owner: ModuleId, h: Handle) -> Result<(), IrqError> {
         return Err(IrqError::NotOwner { slot: h.slot, owner: e.owner });
     }
     t.slots[i] = None;
+    // 跟 `request` 那一对对称：格子空了，计数也回到 0，否则下一个主人会从旧数接着涨。
+    CALLS[i].store(0, Ordering::Relaxed);
+    HITS[i].store(0, Ordering::Relaxed);
     Ok(())
 }
 
@@ -183,10 +209,9 @@ pub fn release(owner: ModuleId, h: Handle) -> Result<(), IrqError> {
 pub fn message(h: Handle, owner: ModuleId) -> Result<Msg, IrqError> {
     let Some(st) = apic::state() else { return Err(IrqError::NoApic) };
     let vector = checked(h, owner)?;
-    // SAFETY: 见 TableCell；只读
-    // SAFETY: 见 TableCell；只读
     let dest = {
-        let t = unsafe { &*TABLE.0.get() };
+        let mut g = TABLE.lock();
+        let t = g.get();
         t.slots[usize::from(vector) - VEC_FIRST].as_ref().map_or(st.id as u8, |e| e.dest)
     };
     Ok(Msg { addr_lo: MSI_ADDR_BASE | (u32::from(dest) << 12), addr_hi: 0, data: u32::from(vector) })
@@ -208,12 +233,14 @@ pub fn set_affinity(h: Handle, owner: ModuleId, lapic_id: u8) -> Result<Msg, Irq
     if !crate::arch::x86_64::cpu::is_online(slot) {
         return Err(IrqError::Offline(slot));
     }
-    // SAFETY: 见 TableCell；写者只有 BSP 的任务上下文
-    let t = unsafe { &mut *TABLE.0.get() };
-    let e = t.slots[usize::from(vector) - VEC_FIRST]
-        .as_mut()
-        .ok_or(IrqError::NoSuchHandle(h.slot))?;
-    e.dest = lapic_id;
+    {
+        let mut g = TABLE.lock();
+        let t = g.get();
+        let e = t.slots[usize::from(vector) - VEC_FIRST]
+            .as_mut()
+            .ok_or(IrqError::NoSuchHandle(h.slot))?;
+        e.dest = lapic_id;
+    }
     MOVES.fetch_add(1, Ordering::Relaxed);
     Ok(Msg { addr_lo: MSI_ADDR_BASE | (u32::from(lapic_id) << 12), addr_hi: 0, data: u32::from(vector) })
 }
@@ -221,8 +248,8 @@ pub fn set_affinity(h: Handle, owner: ModuleId, lapic_id: u8) -> Result<Msg, Irq
 /// 这颗中断现在的目的地（本地 APIC id）。
 pub fn dest(h: Handle, owner: ModuleId) -> Result<u8, IrqError> {
     let vector = checked(h, owner)?;
-    // SAFETY: 见 TableCell；只读原子以外的字段
-    let t = unsafe { &*TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     t.slots[usize::from(vector) - VEC_FIRST]
         .as_ref()
         .map(|e| e.dest)
@@ -237,21 +264,19 @@ pub fn moves() -> usize {
 /// 这颗中断的两次计数：`(到过处理函数手里的发数, 它认领了的发数)`
 pub fn counts(h: Handle, owner: ModuleId) -> Result<(usize, usize), IrqError> {
     let vector = checked(h, owner)?;
-    // SAFETY: 见 TableCell；只读原子
-    let t = unsafe { &*TABLE.0.get() };
-    let e = t.slots[usize::from(vector) - VEC_FIRST].as_ref();
-    Ok((
-        e.map_or(0, |x| x.calls.load(Ordering::Relaxed)),
-        e.map_or(0, |x| x.hits.load(Ordering::Relaxed)),
-    ))
+    // 不取表锁：`checked` 已经证明这一格存在过，而计数本身就是原子的。
+    // 与原来 `e.map_or(0, |x| ...)` 的竞态形状相同（撤销与读之间没有额外的保证），
+    // 区别只是这里读到的是"这一格的钱"，不是"某个 Entry 的钱"。
+    let i = usize::from(vector) - VEC_FIRST;
+    Ok((CALLS[i].load(Ordering::Relaxed), HITS[i].load(Ordering::Relaxed)))
 }
 
 /// 句柄的三关检查：这一格存在吗、世代号对吗、主人对吗。`owner` 由调用方（`DriverCtx`）带进来，
 /// 因为句柄本身只是两个数——把主人塞进句柄就等于把钥匙和门锁做成同一件东西，
 /// 跨世代复用那一关（`StaleHandle`）就没法单独证了。
 fn checked(h: Handle, owner: ModuleId) -> Result<u8, IrqError> {
-    // SAFETY: 见 TableCell
-    let t = unsafe { &*TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     let i = h.slot as usize;
     if i >= SLOTS {
         return Err(IrqError::NoSuchHandle(h.slot));
@@ -284,23 +309,24 @@ pub fn dispatch(vector: usize) -> bool {
     // 先记"到过哪台 CPU"再决定归属：目的地写错的那一发也是真到过，
     // 把它按"没到"数就正好丢掉了 M5-g③ 要抓的那个形状。
     PER_CPU[crate::arch::x86_64::cpu::self_slot()].fetch_add(1, Ordering::Relaxed);
-    // SAFETY: 见 TableCell。这里只读函数指针并做原子自增：不分配、不睡、不碰句柄表以外的写
-    let ran = unsafe {
-        let t = &*TABLE.0.get();
-        match t.slots[vector - VEC_FIRST].as_ref() {
-            Some(e) => {
-                let mine = (e.handler)();
-                e.calls.fetch_add(1, Ordering::Relaxed);
-                if mine {
-                    e.hits.fetch_add(1, Ordering::Relaxed);
-                }
-                Some(mine)
-            }
-            None => None,
-        }
+    // 锁只包住"复制一个函数指针"这半步。**handler 必须在锁外调用**：
+    // 处理函数里如果调 `request`/`release`（撤销自己或补一发），持锁调用就是自死锁，
+    // 而 `IrqSpinLock` 不可重入 —— 那会当场升 L4，不是"阻塞一下"。
+    // 计数在锁外做，理由见 `CALLS`。
+    let handler = {
+        let mut g = TABLE.lock();
+        g.get().slots[vector - VEC_FIRST].as_ref().map(|e| e.handler)
     };
-    match ran {
-        Some(mine) => mine,
+    match handler {
+        Some(f) => {
+            let mine = f();
+            let i = vector - VEC_FIRST;
+            CALLS[i].fetch_add(1, Ordering::Relaxed);
+            if mine {
+                HITS[i].fetch_add(1, Ordering::Relaxed);
+            }
+            mine
+        }
         None => {
             UNCLAIMED.fetch_add(1, Ordering::Relaxed);
             false

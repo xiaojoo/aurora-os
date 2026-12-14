@@ -555,10 +555,12 @@ public_api = [
   "sync::stats",
   "sync::IrqGuard",
   "sync::RANK_HANDLE",
+  "sync::RANK_IRQ",  # ADR-760 十七：irq/dispatch 在 ISR 里取锁，需要最内层等级
 ]
 allowed_callers = [
   "storage",
-  "driver","arch", "capability", "integration", "memory", "resource", "sched", "network", "time", "security", "display"]
+  "driver","arch", "capability", "integration", "memory", "resource", "sched", "network", "time", "security", "display",
+  "irq"]  # ADR-760 十七：irq::TABLE 进 IrqSpinLock
 dependencies = ["arch", "diagnostics", "time"]
 forbidden_dependencies = []
 known_violations = []
@@ -933,14 +935,15 @@ public_api = [
   "irq::set_affinity",
 ]
 allowed_callers = ["arch", "diagnostics", "driver", "input", "integration"]
-dependencies = ["arch", "memory"]
+dependencies = ["arch", "memory", "sync"]
 forbidden_dependencies = []
 known_violations = []
 context = ["KERNEL", "IRQ_OFF", "ISR_TOP"]
 error_classes = ["A", "C"]
 resource_ownership = "向量认领表、所有者、目的 CPU、消息编程与完成计数；顶半只记账不越权。"
 error_policy = "NoSuchHandle/StaleHandle/Denied；未认领中断 → 计数后 EOI。"
-unsafe_scope = ["irq/mod:U4"]
+# ADR-760 第十七片：整表进 `IrqSpinLock<Table>`（`RANK_IRQ=70`），9 处清零。
+unsafe_scope = []
 test_targets = ["t_irq_ahci", "t_irq_probe", "t_irq_affinity"]
 status = "部分落地"
 
@@ -1488,6 +1491,7 @@ known_scc = [
 "driver->pci" = 35
 "driver->time" = 19
 "irq->arch" = 29
+"irq->sync" = 1
 "irq->memory" = 1
 "memory->arch" = 61
 "memory->boot" = 8

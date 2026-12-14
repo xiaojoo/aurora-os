@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十六片
+### 2.1 已落地的十七片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -613,6 +613,57 @@ let slot = g.get();
 读数：**811 → 808**（U4 163 → 160）、内核 src 口径 546 → 543。
 `driver` 现在只剩 `driver/mod` 的 17 处——两座无锁 `TABLE`/`REGISTRY`，属决策（§7 第 1 条）。
 
+**第十七片 `irq/mod` 清零（9 → 0）：第一张"ISR 里也要读"的表，锁第一次伸进中断上下文**
+
+前十六片收的全是**任务上下文**的静态量。这一张不一样：`dispatch` 跑在中断上下文，
+它必须能在"任何持锁任务被打断"的情况下拿到表。所以 `driver.rs::TABLE` 那句理由
+（"写表只在 BSP 初始化，中断上下文在门口被 `WrongContext` 挡住"）在这里**不成立**——
+挡住的是 `request`/`release`，挡不住 `dispatch` 的读。
+
+原形状与第十六片同源：
+
+```rust
+struct TableCell(UnsafeCell<Table>);
+unsafe impl Sync for TableCell {}
+static TABLE: TableCell = TableCell(UnsafeCell::new(Table::empty()));
+// 8 处访问，每处一个 unsafe
+let t = unsafe { &mut *TABLE.0.get() };
+```
+
+改成 `static TABLE: IrqSpinLock<Table> = IrqSpinLock::new_isr_taken(RANK_IRQ, Table::empty());`
+之后 9 处（1 处 `unsafe impl Sync` + 8 处引用）一次清零。但"换个类型"不够，三处要多想一步：
+
+**① 新等级 `RANK_IRQ = 70`，必须比所有锁都大。** 判据是 `rank <= 外层 ⇒ 违规`。
+ISR 可以打断持任何锁的任务，所以"ISR 里能取的锁"必须比**所有**可能在开中断状态下被持有的锁更大——
+包括 `RANK_TEST(60)`。写 60 或 50 都会在"ktest 持 TEST 锁时来一发中断"这条路上报违规。
+反过来，本锁临界区只有"读/写一格表"，不调用任何会取别的锁的函数，所以放最深处不产生
+"持 70 去取别人"的路径。这条新等级同时改了 `docs/architecture/lock-order.md` 与
+`sync::lock_name` 的诊断名表。
+
+**② `dispatch` 的锁只包住"复制一个函数指针"。** `fn() -> bool` 是 `Copy`，所以可以
+`let handler = { let mut g = TABLE.lock(); g.get().slots[i].as_ref().map(|e| e.handler) };`
+——guard 在这一行的分号处就 drop 了，handler 在锁外调用。
+这不是优化，是**正确性**：`IrqSpinLock` 不可重入，处理函数里若调 `request`/`release`
+（撤销自己、或补一发），持锁调用就是自死锁，而且当场升 L4——不是"阻塞一下"。
+
+**③ 计数从 `Entry` 搬进 `CALLS`/`HITS` 两个平行原子数组。** 这是 ② 的直接后果：
+计数若还在 `Entry` 里，`dispatch` 就必须在调用 handler 期间一直持锁（`Entry` 的引用借用自
+`Table`，锁一放引用就没了）。搬出来之后 `dispatch` 的临界区是"复制一个指针"，
+handler 与两次 `fetch_add` 全在锁外。
+
+代价是一条新的不变式：**"格子"和"计数"不再原子地一起消失**。所以 `release` 与 `request`
+都必须把这两格清零，否则下一个主人会从上一个主人的计数往上加。
+这条不变式今天只写在注释里（`CALLS` 的 doc），没有类型保证——如果以后要变硬，
+形状是 `struct Slot { entry: Option<Entry>, calls: AtomicUsize, hits: AtomicUsize }`
+（计数进锁、但 `dispatch` 仍需在锁外调 handler，所以计数得先取出来，又回到 ③）。
+
+读数：**808 → 799**（U4 160 → 151）。文件加 `#![forbid(unsafe_code)]`（`[forbid]` 第 9 个）。
+
+> 口径订正：这一片同时发现 `unsafe-census.md` 里"内核 src 543（产品 480 + ktests 63）"
+> 的分项与包级读数对不上——799 − 321（user）− 63（ktests）= 415，不是 480。
+> 差 56 是历史中间态留下的。按"能对上包级读数"的方式重算：内核 src 478（415 + 63）。
+> 这就是第十二片"双向对账"想防的那类偏差：**分项加起来不等于总数时，通常两个都不可信**。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -777,6 +828,16 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   `1b4b7274ea2a`）、`fbcon-live` **181/182**（`run-26310.log`，唯一 FAIL 是既有的
   `t_kbd_inject`，elf `f38b9b57648c`）、`aurora.py check` **56/56、rc=0**
   （`build/check-xhci-20261214.log`）。对账：**811 → 808**、U4 163 → 160。
+- **第十七片（irq/mod 清零）**：**`--features irq-affinity-probe` 109/109**（`run-26314.log`，
+  elf `c6a0a2a6e9cd`，本片判据档——`set_affinity`/`dest`/`message` 三处改写的重活都真跑到）、
+  默认 **108/108**（`run-26311.log`，elf `e32660e29797`，`t_irq_ahci`/`t_irq_probe`/
+  `t_irq_affinity` 都在这档）、`handles` **166/166**（`run-26312.log`，elf `c35a6f98bf03`）、
+  `fbcon-live` **181/182**（`run-26313.log`，唯一 FAIL 是既有的 `t_kbd_inject`，
+  elf `291f3c8e8634`）、`aurora.py check` **56/56、rc=0**。
+  这一片**没有负样本**：它改的是"数据归谁"，不是判据；`IrqSpinLock` 的正确性由前十六片累积的
+  `t_lock_*` 覆盖。真正的风险（ISR 里取锁 ⇒ 锁序违规）由 `RANK_IRQ=70` 的推导消掉，
+  若推导错，默认档的 `t_irq_*` 会在第一发中断上就报 `L4 sync: 锁序违规`。
+  对账：**808 → 799**、U4 160 → 151。
 
   与第十五片正好相反的一条对照：`nvme.rs` 只在 `--features nvme` 下编译，改它默认 ELF
   不变；**`xhci.rs` 默认档也编译**，默认 ELF 从 `6966f25eddf2` 变成了 `6db17034a834`。
@@ -804,14 +865,17 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
 1. **剩下那些模块的形状已经枚举完，且都不属于"机械迁移"**：
    - `driver/mod`（U4 17）：`DriverCtx::mmio_of` 返回抹平生命周期的 `&'a MmioEntry`，
      锁一加引用就出不来 ⇒ 需要返回快照，属 API 形状变更；
-   - `irq/mod`（9）：SAFETY 明写"读表方 `dispatch` 在 ISR 里只读函数指针并原子自增"，
-     强行加锁会与任务上下文的 request/revoke 互等；
+   - ~~`irq/mod`（9）：SAFETY 明写"读表方 `dispatch` 在 ISR 里只读函数指针并原子自增"，
+     强行加锁会与任务上下文的 request/revoke 互等~~ —— **第十七片推翻了这条判断**。
+     它不是"不能加锁"，而是"当时的锁形状不允许在锁内调 handler"。把计数搬出 `Entry`、
+     锁内只复制一个 `fn` 指针，ISR 取锁就没有任何互等面。**这条经验可以复用**：
+     判断一张表能不能进锁，看的不是"读方在哪个上下文"，而是"临界区里会不会调到别人的代码"。
    - `network/arp_table`（6）、`security/cred`（7）：**当前完全无锁**（"单核初期内核、
      调用点都在内核串行上下文"），改它们等于给无锁表加锁并新增锁序风险，是决策不是迁移；
 
    - `sched/mod`、`memory/mm`、`arch/trap`：硬约束 1 禁改。
    已清的：`filesystem/*`（四块全 0）、`time/timer`、`network/socket`（U4 0，整文件 forbid）、
-   `bus/acpi`（U4 0）、`bus/pci`（U4 0）、`display/frame`（15 → 7，剩 7 处 MMIO volatile，
+    `bus/acpi`（U4 0）、`bus/pci`（U4 0）、`irq/mod`（第十七片，9 → 0）、`display/frame`（15 → 7，剩 7 处 MMIO volatile，
    归方案 2 的 `Mmio<T>`，见下面第 3 条）。
 2. **`Once<T>` 已落地并有并发证据（第七片），但 `PerCpu<T>` 还没有**：`arch/x86_64/smp`（12）
    与 sched/apic 的每 CPU 状态等它。`Once<T>` 的并发语义现在由 `crates/host-once` 的七条用例

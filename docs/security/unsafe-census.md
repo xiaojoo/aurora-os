@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 808 处。U1 159 · U2 199 · U3 4 · U4 160 · U5 235 · U6 51
+总计 799 处。U1 159 · U2 199 · U3 4 · U4 151 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -45,19 +45,28 @@
 > `unsafe { &mut *STATE.0.get() }`。合成 `static STATE: IrqSpinLock<Option<State>>` 之后，
 > `g.get()` 直接就是那个 `&mut`，`RANK_GROW` 与 `new_isr_taken` 全部不变。
 > 文件加 `#![forbid(unsafe_code)]`。对账：811−3=808；U4 163−3=160。
+>
+> **2026-12-14（ADR-760）第十七刀：`irq/mod` 清零 —— 第一张"ISR 里也要读"的表**：
+> 前十六刀收的都是任务上下文里的静态量；这张不一样：`dispatch` 跑在中断上下文，
+> 它必须能在"任何持锁任务被打断"的情况下拿到表。所以 `TableCell(UnsafeCell<Table>)`
+> + `unsafe impl Sync` 不能照抄 `driver.rs` 那种"建/撤门口挡 ISR"的理由，
+> 只能真的换成锁：`static TABLE: IrqSpinLock<Table>`，新等级 `RANK_IRQ = 70`（最内层）。
+> 9 处一次清零，文件加 `#![forbid(unsafe_code)]`。对账：808−9=799；U4 160−9=151。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 199 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 160 |
+| U4 | 并发共享状态与 UnsafeCell | 151 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：543 处（产品路径 480 + ktests 63）。两个数不是一回事，
-> 历史上 531 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"。
+> 仅 `kernel/src` 的口径要另算：478 处（产品路径 415 + ktests 63）。
+> 这份分解与上表对得上：799 − 321（`user/*`）− 63（`ktests`）= 415。
+> 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
+> 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
 ### capability/handle
 
@@ -375,19 +384,24 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 | U2 | 29 | `let p = unsafe { core::ptr::addr_of!(ROOT_PORT).read_volatile() }; if p == 0 { PORT } else { p } }` |
 | U2 | 36 | `unsafe { core::ptr::addr_of_mut!(ROOT_PORT).write_volatile(p) } } pub const OPEN_READ_ONLY: u64 = 0;` |
 
-### irq/mod
+**irq/mod —— 已清零（第十七刀）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 109 | `unsafe impl Sync for TableCell {} static TABLE: TableCell = TableCell(UnsafeCell::new(Table::empty())); /// 落进` |
-| U4 | 138 | `let t = unsafe { &mut *TABLE.0.get() }; let Some(slot) = t.slots.iter().position(\|e\| e.is_none()) else { ret` |
-| U4 | 163 | `let t = unsafe { &mut *TABLE.0.get() }; let i = h.slot as usize; if i >= SLOTS {` |
-| U4 | 189 | `let t = unsafe { &*TABLE.0.get() }; t.slots[usize::from(vector) - VEC_FIRST].as_ref().map_or(st.id as u8, \|e\` |
-| U4 | 212 | `let t = unsafe { &mut *TABLE.0.get() }; let e = t.slots[usize::from(vector) - VEC_FIRST] .as_mut()` |
-| U4 | 225 | `let t = unsafe { &*TABLE.0.get() }; t.slots[usize::from(vector) - VEC_FIRST] .as_ref()` |
-| U4 | 241 | `let t = unsafe { &*TABLE.0.get() }; let e = t.slots[usize::from(vector) - VEC_FIRST].as_ref(); Ok((` |
-| U4 | 254 | `let t = unsafe { &*TABLE.0.get() }; let i = h.slot as usize; if i >= SLOTS {` |
-| U4 | 288 | `let ran = unsafe { let t = &*TABLE.0.get(); match t.slots[vector - VEC_FIRST].as_ref() {` |
+9 处全是同一个形状：`TableCell(UnsafeCell<Table>)` + `unsafe impl Sync` + 8 个
+`unsafe { &*TABLE.0.get() }` / `&mut *TABLE.0.get()`。改成 `IrqSpinLock<Table>` 之后
+`g.get()` 就是那个引用，一个 `unsafe` 都不剩。
+
+三处比"换个类型"要多想一步：
+
+1. **`RANK_IRQ = 70` 是新的最内层**。`dispatch` 在 ISR 里取锁，而 ISR 可以打断任何持锁的任务；
+   判据是 `rank <= 外层 ⇒ 违规`，所以"ISR 里能取的锁"必须比所有可能在开中断状态下被持有的锁都大。
+   放 60（`RANK_TEST`）之前会漏：任务持 `TEST` 时来一发中断就报违规。
+2. **`dispatch` 的锁只包住"复制一个函数指针"**。`fn() -> bool` 是 `Copy`，取出 guard 之后
+   在锁外调用 —— 处理函数里若调 `request`/`release` 就是自死锁（`IrqSpinLock` 不可重入，
+   当场升 L4，不是"阻塞一下"）。
+3. **计数从 `Entry` 搬进 `CALLS`/`HITS` 两个平行数组**。这是上面第 2 条的直接后果：
+   计数若还在 `Entry` 里，`dispatch` 就必须在调用 handler 期间一直持锁（`Entry` 的引用
+   借用自 `Table`）。代价是"格子"和"计数"不再原子地一起消失，所以 `release` 与 `request`
+   都要把这两格清零 —— 否则新主人的计数会从旧值往上加。
 
 ### ktests/boot/acpi
 

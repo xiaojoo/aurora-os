@@ -33,6 +33,7 @@
 | `RANK_FW` | 42 | 防火墙规则表（`network/fw.rs` 的 `FW`：已验证程序、启用开关、世代号，ADR-267） | （叶子：只执行已验证字节码 ≤128 步并读写定长状态） | **ADR-267（2026-11-27）**：取锁点 ①`filter`/`filter_icmp6_frame`（`socket::deliver_frame` 内；`enqueue` 的 NET(36) 在本锁放掉之后才取）②81/82 号（`copy_from_user`/`current_cred` 都在取本锁之前完成；`copy_to_user` 在放锁之后）。不取任何锁、不分配、不打日志、不 yield。**等级 42 是合入时顺延的**（防火墙包原选 41，与 RANK_RAND 冲突），待裁决 R29。**未实跑**：无重入/反向嵌套负样本 | 否 |
 | `RANK_ACPI` | 50 | ACPI 解析结果静态量 | （叶子，目前只在启动期单独使用） | 解析路径不分配物理帧 | 否 |
 | `RANK_TEST` | 60 | 无（跨核竞争用例的自旋占位） | （叶子，**故意**是叶子） | `smp::contention_round`；临界区里只有一次 volatile 读改写 + 一段 `tsc::spin`；`KT_AHCI_LOCK_RANK_GUARD` 也借它制造外层 rank=60，验证 AHCI 在 XFER 前拒绝 | 否 |
+| `RANK_IRQ` | 70 | 中断认领表（`irq/mod.rs` 的 `TABLE`：15 格槽 + 世代号 + 目的 CPU） | （叶子：只读/写一格槽，不取任何别的锁） | **ADR-760 第十七片（2026-12-14）**：`dispatch` 在**中断上下文**里取它，而 ISR 可以打断任何持锁任务 ⇒ 判据 `rank <= 外层 ⇒ 违规` 要求它比**所有**可能在开中断状态下被持有的锁都大（含 `RANK_TEST(60)`）。反过来它的临界区只有"读/写一格 + 复制函数指针"，不调任何会取别的锁的函数，所以放最深处不产生"持 70 去取别人"。`dispatch` 调用 handler 与两次 `fetch_add` **都在锁外**（计数已搬进 `CALLS`/`HITS`），因为 `IrqSpinLock` 不可重入。 | **是**（`new_isr_taken`；`dispatch` 里取） |
 
 ADR-255：`XFER` 的 `OpenSpinLock` 在 CAS/rank/深度发布与 Drop 元数据回收时使用短暂
 IF=0 窗口；设备等待期间仍允许中断。per-CPU 持锁深度非 0 时 `preempt_point` 不换出，
