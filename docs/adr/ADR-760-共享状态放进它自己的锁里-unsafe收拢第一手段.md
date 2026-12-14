@@ -3288,10 +3288,26 @@ kernel stack overflow rip=... err=... cr2=... rsp=... 栈=... .. ... guard=... �
 * **产品路径最大静态帧恰好 4096**（`sched::user::load_into`），不超过一页。
 * `sub rsp, reg` 形式的动态帧 **0 条**（Rust 没有 VLA，这里确认没有别的手写降栈）。
 
-⇒ "一次性跳过 guard 页"在当前构建里不可能发生，`.cargo/config.toml` 不需要写
-`-C probe-stack=inline`。这条挂了三片的疑可以结了。它的意义不在现在，而在
-**将来**：真出现大于一页的帧时，探测循环会先踩到 guard 页，上面那套判据才有机会
-开口；没有探测，栈会直接跳进邻居映射里静默改数据，判据再准也看不见。
+⇒ "一次性跳过 guard 页"在当前构建里不可能发生。这条挂了三片的疑可以结了。它的
+意义不在现在，而在**将来**：真出现大于一页的帧时，探测循环会先踩到 guard 页，上面
+那套判据才有机会开口；没有探测，栈会直接跳进邻居映射里静默改数据，判据再准也看不见。
+
+**试过用配置钉，钉不上。** 在 `.cargo/config.toml` 里加 `"-C", "probe-stack=inline"`
+之后 cargo 直接失败：
+
+```
+error: unknown codegen option: `probe-stack`
+```
+
+查 `rustc 1.99.1` 的 `-C help`，与栈相关的只剩 `-C no-stack-check`（标着 removed），
+`-Z help` 里也没有 stack 项。也就是说这个 toolchain **没有可配的探测开关**：探测是
+编译器的固定行为，不以"默认值"的形式暴露出来，所以既钉不住、也不会被谁改掉默认值
+悄悄关掉。配置已撤回，重编后 ELF 摘要回到 `eadfe2d5`（与三档 PASS 那次逐字节相同）。
+
+于是这条保证只剩两层：**本节这份二进制实测**，以及（可选）一道静态门禁。门禁的形状
+与 Linux `objtool` 的 stack validation 同族：扫 ELF，禁止单条 `sub rsp, imm > PAGE`、
+禁止 `sub rsp, reg`。代价是 `AGENTS.md` / `CONTRIBUTING.md` / `README.md` 里"56 道
+门禁"要一起改成 57 —— 那是一条已登记的事实，先不擅自改，记进 `## 7 未决` 第 6 条。
 
 #### 四、不做：从情况 B 复原第一次故障的 rip/rsp
 
@@ -3518,3 +3534,10 @@ L12 已有的 `PAGE`，值相同、站点为 0，棘轮不用动。这也是这�
 5. **591（文本口径）与 595（门禁口径）差 4**：原因是 4 个 `extern` 声明在文本正则里
    与门禁的 `UNSITE` 归类不同，未逐个对齐；不影响任何判据，但两套数字并存容易误读，
    下一个人要么统一口径，要么在文档里固定写明两套。
+6. **stack probe 的硬保证没有入口**：`rustc 1.99.1` 已移除 `-C probe-stack`
+   （`-C help` 里只剩 `-C no-stack-check` 且标着 removed；写进 `.cargo/config.toml`
+   直接 `unknown codegen option: probe-stack`，配置已撤回）。今天只有"实测二进制里
+   有逐页探测循环"这一层证据，**没有配置能把默认值钉住**——好在也没有默认值可被改。
+   要硬保证就得加第 57 道静态门禁 `check-stack-probe`（扫 ELF：禁止单条
+   `sub rsp, imm > PAGE`、禁止 `sub rsp, reg`），代价是 `AGENTS.md` /
+   `CONTRIBUTING.md` / `README.md` 里的"56 道"要改成 57。
