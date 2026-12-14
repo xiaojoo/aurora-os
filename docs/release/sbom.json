@@ -15,210 +15,210 @@
     {
       "name": "aui-app",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aui-calc",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aui-compositor",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aui-core",
       "version": "0.1.0",
-      "license": "MIT OR Apache-2.0",
+      "license": "MIT",
       "source": "workspace",
       "description": "AuroraUI core: length types, geometry, layout and draw commands. No backend, no render."
     },
     {
       "name": "aui-host",
       "version": "0.1.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": "AuroraUI host backend: memory target to RGB8 and P6 PPM preview. std only, preview and tests."
     },
     {
       "name": "aui-ime",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aui-input",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aui-render",
       "version": "0.1.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": "AuroraUI render: premultiplied RGBA8888, software memory target, draw-command execution."
     },
     {
       "name": "aui-shell",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aui-text",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aui-widgets",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-capture",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-kernel",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-shell-core",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-auicalc",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-echoargs",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-execprobe",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-fileprobe",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-heapprobe",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-hello",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-init",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-mlprobe",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-pipeprobe",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-probe",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-runtime",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-sdkdemo",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-shell",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-sseprobe",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-svcprobe",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "aurora-user-syncprobe",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
@@ -365,56 +365,56 @@
     {
       "name": "host-aurorafs",
       "version": "0.1.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "host-fw",
       "version": "0.1.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "host-initramfs",
       "version": "0.1.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "host-pvclock",
       "version": "0.1.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "host-ssh",
       "version": "0.0.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "host-svc",
       "version": "0.1.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
     {
       "name": "host-svc-unit",
       "version": "0.1.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": "Aurora OS 服务单元文件解析层（从 host-svc 拆出，见 ADR-347）"
     },
     {
       "name": "host-tcp",
       "version": "0.1.0",
-      "license": "",
+      "license": "MIT",
       "source": "workspace",
       "description": ""
     },
@@ -633,5 +633,15 @@
       "sha256": "12eef862b730526c5b224607a2c72d4d20c331ab415440556662107cc0fa6ad4",
       "license_file": "licenses/Argon2-20171227-LICENSE"
     }
-  ]
+  ],
+  "kernel_elf_sha256": "133a8f3ae3506690b7ebb8056bae954139aaae0657c36a79d126b93426afb8a9",
+  "image_sha256": "fa708f0e95f088cffafc8e812becfbdbf5dd9dc42e3cbe6689c6bca2ff2d0a20",
+  "image_file_digests": {
+    "/EFI/": "e3b0c44298fc1c14",
+    "/EFI/BOOT/": "e3b0c44298fc1c14",
+    "/EFI/BOOT/BOOTX64.EFI": "333f7a69379b1f47",
+    "/boot/": "e3b0c44298fc1c14",
+    "/boot/aurora.bin": "133a8f3ae3506690",
+    "/limine.conf": "0ce7cb84e25a171b"
+  }
 }

@@ -39,7 +39,7 @@ python tools/aurora.py test             # 126 行判定表整链（约 15–25 �
 | `crates/` | 宿主机侧纯函数库与第二仪器（host-tcp、host-aurorafs、aui-* 等） |
 | `user/` | 用户态程序（shell、auicalc、探针、musl/BusyBox 夹具源） |
 | `tools/` | 构建/运行/判定入口 `aurora.py` 与配套量具 |
-| `docs/` | 架构手册、ADR（725 份，索引见 `docs/adr/INDEX.md`）、已知限制、发布清单 |
+| `docs/` | 架构手册、ADR（726 份，索引见 `docs/adr/INDEX.md`）、已知限制、发布清单 |
 | `BACKLOG.md` | 追加式工程台账（只追加、不改他人段落） |
 | `AGENTS.md` | 工程纪律权威文本（人读版见 `CONTRIBUTING.md`） |
 
@@ -54,9 +54,12 @@ python tools/aurora.py test             # 126 行判定表整链（约 15–25 �
 
 ## 许可证
 
-**GPL-2.0-only**，与 Linux 内核相同的许可模型（含"正常系统调用不构成衍生作品"注记），
-全文见 [`LICENSE`](LICENSE)。用户态夹具（BusyBox 派生 applet、musl 链接程序等）保留各自上游许可证；
-逐包清单见 `docs/release/sbom.json`。双许可（MIT OR Apache-2.0）依赖在与 GPL-2.0 组合时按 MIT 分支取用。
+**MIT**，全文见 [`LICENSE`](LICENSE)。工作区全部 38 个成员（内核、宿主 crate、用户态程序、
+AUI 各库）在各自 `Cargo.toml` 里统一声明 `license = "MIT"`。
+
+随仓库分发的第三方产物保留各自上游许可证（BusyBox 派生物 GPL-2.0、musl MIT、
+Limine BSD-2-Clause），逐包清单见 `docs/release/sbom.json`。重新分发前请按各上游许可证
+履行义务——MIT 不会把 BusyBox 二进制变成 MIT。
 
 ## 安全
 

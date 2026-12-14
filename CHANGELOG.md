@@ -10,7 +10,8 @@
 ## [Unreleased]
 
 ### Added
-- 许可证：GPL-2.0-only（Linux 内核同款许可模型，含 syscall 注记），`LICENSE`。
+- 许可证：**MIT**，工作区全部 38 个成员统一 `license = "MIT"`（`LICENSE` + 各 `Cargo.toml`）；
+  第三方产物（BusyBox 派生物 GPL-2.0 / musl / Limine）保留上游许可证，见 `LICENSE` 与 SBOM。
 - 仓库基础文件：`README.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、`CODEOWNERS`。
 - ADR 索引表 `docs/adr/INDEX.md`（由 `tools/gen_adr_index.py` 机械生成，含状态列）。
 - 显式 `fsync`（syscall 98，ADR-752）：write 后可主动提交，close 仍提交并释放写槽。

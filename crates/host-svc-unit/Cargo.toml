@@ -1,6 +1,7 @@
 [package]
 name = "host-svc-unit"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 publish = false
 description = "Aurora OS 服务单元文件解析层（从 host-svc 拆出，见 ADR-347）"

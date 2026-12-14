@@ -39,6 +39,7 @@
 
 ## 许可
 
-贡献即表示同意以 **GPL-2.0-only**（见 [`LICENSE`](LICENSE)）发布你的贡献。
-引入第三方代码必须确认与 GPL-2.0 兼容（双许可 MIT/Apache-2.0 取 MIT 分支），
-并更新 `docs/release/sbom.json`（用生成器，不手改）。
+贡献即表示同意以 **MIT**（见 [`LICENSE`](LICENSE)）发布你的贡献。
+引入第三方代码先确认许可证，再更新 `docs/architecture/crates.toml` 的白名单
+（`license.allow[]`）并用生成器重算 `docs/release/sbom.json`——`check-sbom` 会指名不在白名单里的包。
+**注意**：随仓库分发的 BusyBox 派生产物是 GPL-2.0，项目的 MIT 许可不覆盖它们。

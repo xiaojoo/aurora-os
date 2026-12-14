@@ -7,7 +7,7 @@
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "urn:aurora:spdx:38d2558917b26de21b6382d61379116f245c2f0ad8be7b645c07ce4870271a2f",
+  "documentNamespace": "urn:aurora:spdx:10da86ce0e4d4028083cd510f51df94d2994e32c1257e53f3def6906423d4b77",
   "name": "Aurora OS SBOM",
   "packages": [
     {
@@ -26,7 +26,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-app",
       "versionInfo": "0.0.0"
     },
@@ -36,7 +36,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-calc",
       "versionInfo": "0.0.0"
     },
@@ -46,7 +46,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-compositor",
       "versionInfo": "0.0.0"
     },
@@ -56,7 +56,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT",
       "name": "aui-core",
       "versionInfo": "0.1.0"
     },
@@ -66,7 +66,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-host",
       "versionInfo": "0.1.0"
     },
@@ -76,7 +76,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-ime",
       "versionInfo": "0.0.0"
     },
@@ -86,7 +86,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-input",
       "versionInfo": "0.0.0"
     },
@@ -96,7 +96,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-render",
       "versionInfo": "0.1.0"
     },
@@ -106,7 +106,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-shell",
       "versionInfo": "0.0.0"
     },
@@ -116,7 +116,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-text",
       "versionInfo": "0.0.0"
     },
@@ -126,7 +126,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aui-widgets",
       "versionInfo": "0.0.0"
     },
@@ -136,7 +136,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-capture",
       "versionInfo": "0.0.0"
     },
@@ -146,7 +146,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-kernel",
       "versionInfo": "0.0.0"
     },
@@ -156,7 +156,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-shell-core",
       "versionInfo": "0.0.0"
     },
@@ -166,7 +166,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-auicalc",
       "versionInfo": "0.0.0"
     },
@@ -176,7 +176,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-echoargs",
       "versionInfo": "0.0.0"
     },
@@ -186,7 +186,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-execprobe",
       "versionInfo": "0.0.0"
     },
@@ -196,7 +196,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-fileprobe",
       "versionInfo": "0.0.0"
     },
@@ -206,7 +206,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-heapprobe",
       "versionInfo": "0.0.0"
     },
@@ -216,7 +216,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-hello",
       "versionInfo": "0.0.0"
     },
@@ -226,7 +226,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-init",
       "versionInfo": "0.0.0"
     },
@@ -236,7 +236,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-mlprobe",
       "versionInfo": "0.0.0"
     },
@@ -246,7 +246,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-pipeprobe",
       "versionInfo": "0.0.0"
     },
@@ -256,7 +256,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-probe",
       "versionInfo": "0.0.0"
     },
@@ -266,7 +266,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-runtime",
       "versionInfo": "0.0.0"
     },
@@ -276,7 +276,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-sdkdemo",
       "versionInfo": "0.0.0"
     },
@@ -286,7 +286,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-shell",
       "versionInfo": "0.0.0"
     },
@@ -296,7 +296,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-sseprobe",
       "versionInfo": "0.0.0"
     },
@@ -306,7 +306,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-svcprobe",
       "versionInfo": "0.0.0"
     },
@@ -316,7 +316,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "aurora-user-syncprobe",
       "versionInfo": "0.0.0"
     },
@@ -526,7 +526,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "host-aurorafs",
       "versionInfo": "0.1.0"
     },
@@ -536,7 +536,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "host-fw",
       "versionInfo": "0.1.0"
     },
@@ -546,7 +546,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "host-initramfs",
       "versionInfo": "0.1.0"
     },
@@ -556,7 +556,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "host-pvclock",
       "versionInfo": "0.1.0"
     },
@@ -566,7 +566,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "host-ssh",
       "versionInfo": "0.0.0"
     },
@@ -576,7 +576,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "host-svc",
       "versionInfo": "0.1.0"
     },
@@ -586,7 +586,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "host-svc-unit",
       "versionInfo": "0.1.0"
     },
@@ -596,7 +596,7 @@
       "downloadLocation": "workspace",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
-      "licenseDeclared": "NOASSERTION",
+      "licenseDeclared": "MIT",
       "name": "host-tcp",
       "versionInfo": "0.1.0"
     },
