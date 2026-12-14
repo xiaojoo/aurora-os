@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十一片
+### 2.1 已落地的十二片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -394,6 +394,44 @@ impl MmioRegion { pub fn view(&self) -> MmioWindow }
 （`check-unsafe` 的全量对账是双向的），但 `module-interfaces.toml` 的 `unsafe_scope`
 目前是**单向**的：不能当"这个模块还剩几处"来读。
 
+**第十二片 `unsafe_scope` 从单向改成双向（工具片，不动内核）**
+
+第十一片末尾发现一个缺口：`display.unsafe_scope` 是 `[]`，而 `display/ramfb` 与
+`display/submit` 各有 U2。门禁只查"登记了但源码没有"（虚报），**不查反方向**。
+把整张表按双向口径重算，20 个逻辑模块里 **10 条漏登记**：
+
+| 模块 | 路径 | 漏的类别 |
+|---|---|---|
+| arch | arch/x86_64/fpu | U1, U2 |
+| display | display/ramfb | U2 |
+| display | display/submit | U2 |
+| driver | driver/nvme | U2（U4 已登记） |
+| driver | driver/xhci | U4 |
+| storage | filesystem/aurorafs | U2 |
+| storage | filesystem/fs_open | U2 |
+| storage | filesystem/initramfs | U2 |
+| security | security/cred | U4 |
+| integration | update_gate | U4 |
+
+**没有一条是"多登记"**——这张表整体是**低估**的，不是高估。这和综述里那些
+"某模块零 unsafe"的说法对得上：它们就是按这张表读出来的。
+
+**这类门禁形状本身值得记**：单向对账（"登记的必须存在"）看起来在防虚报，实际上等于
+允许无限漏报；而漏报的表现不是红，是**数字变小**——一个只朝"好看"方向出错的度量。
+第十一片之前没人发现，正是因为少报不会让任何判据失败。
+
+口径：对本逻辑模块的每个 `source_module`，重算出的 `(路径, 类别)` 集合必须与
+`unsafe_scope` 里该路径的类别集合**精确相等**。`source_modules` 的 `x` 按 `x` 或
+`x/mod` 解析（与 `resolve()` 同一口径）。
+
+两条负样本（实测）：
+- 删掉 `display/ramfb:U2` ⇒ `display.unsafe_scope: display/ramfb 与重算不符（漏登记 U2）`；
+- 给 `bus/hw` 塞一个不存在的 `U6` ⇒ `pci.unsafe_scope: bus/hw 的重算里没有 U6（登记虚报）`
+  与 `pci.unsafe_scope: bus/hw 与重算不符（多登记 U6）`——旧的单向校验与新的双向校验
+  各报一条，说明前者没有被后者取代。
+
+这一片没有改任何内核源码，unsafe 计数不变（**838**）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -526,6 +564,10 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   改动 ⇒ 红，补本节后复绿）、`display.dependencies`（源码多 `once` ⇒ 红，缓存搬进 `hw`
   后复绿）、`check-doc-counts`（frame.rs 529 → 513 行 ⇒ 红，改文档后复绿）。
 
+- **第十二片（双向 unsafe_scope）**：`check-module-interfaces` 单测通过（10 条补齐后）；
+  `check-interface-change` 因 `module-interfaces.toml` 有改动而要求同轮 ADR 改动，
+  本节即依据。两条负样本见 §2.1。unsafe 计数不变（838）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -560,9 +602,11 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
    字节结构 `FromBytes`、`arch/instructions.rs` 集中包装都还没做，各自要独立切片；
    `memory/mm` 的 105 处要等这些前置。
 4. **`check-unsafe` 现在有三层**：双向精确对账（增一处也红）、`[forbid]` 清单、`[deny]` 清单
-   （后两者都核"文件存在 + 属性在位 + 普查为 0"）。还缺的是**自动化**："某模块在普查里降到 0
-   时自动把它加进清单"目前靠人记，漏了不会有人发现（门禁只保证"加了的不许回来"，
-   不保证"清了的必须加"）。
+   （后两者都核"文件存在 + 属性在位 + 普查为 0"）。第十二片把
+   `module-interfaces.toml` 的 `unsafe_scope` 也改成了双向（原来只抓虚报、不抓漏报）。
+   还缺的是**自动化**："某文件在普查里降到 0 时自动把它加进 `[forbid]`"目前靠人记，
+   漏了不会有人发现（门禁只保证"加了的不许回来"，不保证"清了的必须加"）。
+   这条与第十二片是同一个病：**门禁只朝一个方向严**。
    另外 `[deny]` 那档只覆盖了 `block_io` 一个文件，原因是 `crate::ktest!` 的 `link_section`；
    如果以后有更多带 ktest 注册的文件清零，它们都会落进 `[deny]`，这是可接受的——
    但要记住它比 `forbid` 少一层"连 allow 都不吃"的保证，审计时不要当成同一种。

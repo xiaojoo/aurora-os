@@ -7510,6 +7510,40 @@ def check_module_interfaces() -> list[str]:
                 elif census.get((path, c), 0) <= 0:
                     bad.append(f"{mid}.unsafe_scope: {path} 的重算里没有 {c}（登记虚报）")
 
+    # **ADR-760 第十二片：`unsafe_scope` 从单向改成双向。**
+    #
+    # 原来只抓"登记了但源码没有"（虚报），不抓"源码有但没登记"（漏报）。实测：20 个
+    # 逻辑模块里有 10 条漏登记（display 段甚至是 `[]`，而 display/ramfb 与 display/submit
+    # 各有 U2）。后果不是判据变红，而是**这张表被当成"这个模块还剩几处"来读时会读错**——
+    # 综述里"display 零 unsafe"的说法就是这么来的。
+    #
+    # 双向的口径：对本逻辑模块的每个 source_module，重算出的 (路径, 类别) 集合必须与
+    # `unsafe_scope` 里该路径的类别集合**精确相等**。`source_modules` 里的 `x` 按
+    # 目录/文件两种写法解析（`x` 或 `x/mod`），与上面 `resolve()` 同一口径。
+    for mid, m in mods.items():
+        want: dict[str, set[str]] = {}
+        for sm in m.get("source_modules", []):
+            key = resolve(sm) or sm
+            for (path, cls), n in census.items():
+                if path == key and n > 0:
+                    want.setdefault(path, set()).add(cls)
+        got: dict[str, set[str]] = {}
+        for entry in m.get("unsafe_scope", []):
+            if ":" not in entry:
+                continue
+            path, cls = entry.split(":", 1)
+            got.setdefault(path, set()).update(cls.split(","))
+        for path in sorted(set(want) | set(got)):
+            w = want.get(path, set())
+            g = got.get(path, set())
+            if w != g:
+                bits = []
+                if w - g:
+                    bits.append("漏登记 " + ",".join(sorted(w - g)))
+                if g - w:
+                    bits.append("多登记 " + ",".join(sorted(g - w)))
+                bad.append(f"{mid}.unsafe_scope: {path} 与重算不符（{'；'.join(bits)}）")
+
     all_text = "\n".join(texts.values())
     fns = set(re.findall(r"\bfn (t_[a-z0-9_]+)\s*\(", all_text))
     for mid, m in mods.items():
