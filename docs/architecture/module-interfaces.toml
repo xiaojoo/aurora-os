@@ -52,7 +52,7 @@ layer = "arch"
 source_modules = [
   "arch", "arch/x86_64", "arch/x86_64/apic", "arch/x86_64/cpu", "arch/hooks",
   "arch/x86_64/cpuid", "arch/x86_64/pvclock", "arch/x86_64/smp", "arch/x86_64/trap"
-, "arch/x86_64/fpu", "arch/x86_64/instructions"]
+, "arch/x86_64/fpu"]
 public_api = [
   "apic::ApicError",
   "apic::TimerError",
@@ -182,23 +182,18 @@ public_api = [
   "pvclock::verify_after_switch",
   "x86_64::trap",
   "x86_64::smp",
-  "x86_64::instructions",
-  "instructions::cli",
-  "instructions::cli_hlt",
-  "instructions::hlt",
-  "instructions::sti",
 ]
 allowed_callers = [
   "diagnostics", "driver", "input", "integration", "irq", "memory", "sched", "storage", "sync", "time", "security"
 ]
-dependencies = ["boot", "diagnostics", "irq", "memory", "once", "pci", "percpu", "sync", "time"]  # 第二十一片：apic 的 STATE_COPY 用 Once
+dependencies = ["boot", "diagnostics", "instructions", "irq", "memory", "once", "pci", "percpu", "sync", "time"]  # 第二十一片：apic 的 STATE_COPY 用 Once；二十八：instructions 挪到 crate 根
 forbidden_dependencies = ["sched"]
 known_violations = []
 context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP", "USER_ENTRY", "PANIC"]
 error_classes = ["A", "C", "D"]
 resource_ownership = "CPU 特性快照、GDT/IDT/TSS、LAPIC/IOAPIC、每 CPU 槽位与上线状态、KVM pvclock 共享页及选择后的 Monotonic 时钟源基线、TrapFrame 与上下文布局。"
 error_policy = "非法向量/未映射 → 明确错误；必需 CPU 特性缺失 → BootInvalid(37)；致命异常 → L4(39)。"
-unsafe_scope = ["arch/x86_64/fpu:U1,U2", "arch/x86_64/instructions:U1", "arch/x86_64/apic:U2", "arch/x86_64/cpu:U1", "arch/x86_64/smp:U1,U2,U4", "arch/x86_64/trap:U1,U4"]  # ADR-760 十二：补 fpu（fxsave/fxrstor 的 asm + 对齐缓冲）
+unsafe_scope = ["arch/x86_64/fpu:U1,U2", "arch/x86_64/apic:U2", "arch/x86_64/cpu:U1", "arch/x86_64/smp:U1,U2,U4", "arch/x86_64/trap:U1,U4"]  # ADR-760 十二：补 fpu（fxsave/fxrstor 的 asm + 对齐缓冲）
 test_targets = ["t_cpu_ids_agree", "t_ap_released_and_ticking", "t_ap_boot_abi", "t_exception_stack_guard", "t_tlb_shootdown", "t_percpu_queues", "t_if_belongs_to_cpu", "t_if_patch_both_branches", "t_cross_cpu_lock_contention", "t_pic_still_masked", "t_pvclock_synthetic"]
 status = "部分落地"
 
@@ -566,7 +561,7 @@ allowed_callers = [
   "storage",
   "driver","arch", "capability", "integration", "memory", "resource", "sched", "network", "time", "security", "display",
   "irq"]  # ADR-760 十七：irq::TABLE 进 IrqSpinLock
-dependencies = ["arch", "diagnostics", "time"]
+dependencies = ["arch", "diagnostics", "instructions", "time"]  # 第二十八片：open/close_window_raw 调 instructions::sti/cli
 forbidden_dependencies = []
 known_violations = []
 context = ["KERNEL", "IRQ_OFF", "ISR_TOP"]
@@ -656,6 +651,37 @@ resource_ownership = "无自有资源：只持有 N 份 `T` 的值；不分配�
 error_policy = "越界 `get`/`set` panic（越界是程序错误）；`try_get` 回 `None`。"
 unsafe_scope = ["percpu:U2,U4"]
 test_targets = []  # 宿主侧用例在 `crates/host-percpu`（miri 跑），不进内核判据表
+status = "已落地"
+
+# ADR-760 第二十一片新增、第二十八片从 `arch/x86_64/` 挪到 crate 根。
+#
+# 为什么不能留在 `arch` 下：`sync` 是全项目最底层的模块之一，它的自旋窗口需要裸
+# `sti`/`cli`，而 `sync -> arch` 是**环内边**（`known_scc` 第一项），每加一处站点就撞
+# ADR-044 的棘轮。本模块只依赖 `core`、不在任何环里，所以 `sync -> instructions`
+# 是环外单向边。归属上它仍是机器层（`owner = "arch"`），只是层序必须能垫在 `sync` 之下。
+#
+# 收口的是"确定不动内存"的三条指令（外加把前两条合成一次的 `cli_hlt`）。
+# `invlpg`/`mov cr3`/`wrmsr` 不进来：它们能造成内存模型层面的后果（TLB 不一致、SMEP 被关），
+# 留在原处当 `unsafe fn`。
+#
+# 一处形状接近但不能用它的地方：`sync::save_and_cli` 要"读 EFLAGS 再清 IF"在**一次**
+# `asm!` 里完成，拆成 `save_flags() + cli()` 会留下一个"保存的是哪一刻的标志"的疑点。
+[modules."instructions"]
+module_id = "instructions"
+owner = "arch"
+layer = "core"
+source_modules = ["instructions"]
+public_api = ["instructions::cli", "instructions::cli_hlt", "instructions::hlt", "instructions::sti"]
+allowed_callers = ["arch", "integration", "sync"]
+dependencies = []
+forbidden_dependencies = ["storage", "display", "input", "sched", "network", "sync", "memory", "driver", "diagnostics", "time", "boot"]
+known_violations = []
+context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP"]
+error_classes = ["A"]
+resource_ownership = "无自有资源：不分配、不映射、不注册，也不读写任何内存。"
+error_policy = "无失败路径：四条都是无条件执行的单指令（`cli_hlt` 是两条）。"
+unsafe_scope = ["instructions:U1"]
+test_targets = []
 status = "已落地"
 
 # S6a（ADR-083）：显示子系统。第一片只有帧缓冲窗口，没有字体、没有 fbcon。
@@ -1508,7 +1534,7 @@ public_api = [
   "update_gate::verify_tuf_chain",
 ]
 allowed_callers = []
-dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "irq", "memory", "once", "pci", "scratch", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]
+dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "instructions", "irq", "memory", "once", "pci", "scratch", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]
 forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL"]

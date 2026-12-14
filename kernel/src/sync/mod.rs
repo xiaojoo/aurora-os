@@ -28,6 +28,8 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
+use crate::instructions;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LockRank(pub u8);
 
@@ -664,6 +666,9 @@ impl<T: Send> Drop for IrqGuard<'_, T> {
 #[inline]
 fn save_and_cli() -> u64 {
     let f: u64;
+    // 这里**不能**换成 `save_flags() + instructions::cli()`：那会在"读到旧值"与"清 IF"
+    // 之间留一个插入点；虽然中断服务程序会恢复 EFLAGS，但"保存的是哪一刻的标志"
+    // 就不再能一眼看出。读旧值与清 IF 必须同在一次 `asm!` 里。
     // 没有 `options(may_unwind)`：本内核 panic=abort（ADR-005），不存在穿过 asm 的展开，
     // 而且这个选项在本工具链上是 unstable。
     // SAFETY: pushfq 把 EFLAGS 压栈再 pop 进寄存器，只读写 [rsp] 这 8 字节，不改栈指针
@@ -678,21 +683,23 @@ fn save_and_cli() -> u64 {
     f
 }
 
-/// ADR-081 决策 3：自旋等锁期间开窗用的裸 `sti`/`cli`。
+/// ADR-081 决策 3：自旋等锁期间开窗用的 `sti`/`cli`。
 /// **不碰 per-CPU 的 IF 牌**（与 `save_and_cli` 同一姿态）：走 apic 会新增 sync→arch 环内站点、
-/// 撞 ADR-044 棘轮。代价见 ADR-081 决策 3——换人时 `if_patch` 按牌覆盖，所以牌与硬件的不一致
+/// 撞 ADR-044 棘轮；改调 `crate::instructions` 则是**环外**单向边——第二十八片把它从
+/// `arch/x86_64/` 挪到 crate 根，正是为了让本模块能用上它而不再自带 `asm!`。
+/// 代价见 ADR-081 决策 3——换人时 `if_patch` 按牌覆盖，所以牌与硬件的不一致
 /// 是瞬态且自愈的；把 `sti` 放在**每轮自旋开头**就能在被换回来（牌=0）后重新开窗。
 #[inline]
 fn open_window_raw() {
-    // SAFETY: 只改 EFLAGS 的 IF 位，不访存、不动栈指针；调用方保证此刻**未持任何 rank>=6 的锁**
-    //         （ADR-081 决策 1 的条件 2），所以中断里取 TIMER(6)/RUNQ(8) 不构成锁序违规。
-    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+    // 调用方保证此刻**未持任何 rank>=6 的锁**（ADR-081 决策 1 的条件 2），
+    // 所以中断里取 TIMER(6)/RUNQ(8) 不构成锁序违规。
+    instructions::sti();
 }
 
 #[inline]
 fn close_window_raw() {
-    // SAFETY: 同上，只改 IF 位。CAS 成功后立刻调它，回到"持锁者永不 IF=1"的不变量。
-    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    // 同上。CAS 成功后立刻调它，回到"持锁者永不 IF=1"的不变量。
+    instructions::cli();
 }
 
 #[inline]

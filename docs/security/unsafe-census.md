@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 732 处。U1 151 · U2 186 · U3 2 · U4 107 · U5 235 · U6 51
+总计 730 处。U1 149 · U2 186 · U3 2 · U4 107 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -153,10 +153,19 @@
 > 另外两处：`bootloader_name` 的逐字节读 + `from_raw_parts` 收进 `read_printable_bytes`（−1）；
 > `release_mp_cpu` 的两个不安全块合成一个（−1，声明那处不动）。
 > 净 −6：738−6=732；U2 190−4=186、U3 4−2=2。
+>
+> **2026-12-14（ADR-760）第二十八刀：`instructions` 下沉到 crate 根**：
+> `kernel/src/arch/x86_64/instructions.rs` → `kernel/src/instructions.rs`。四处 `pub fn` 一字未改，
+> 改的是**位置**：`sync` 的自旋窗口要裸 `sti`/`cli`，而 `sync -> arch` 是环内边，加站点就撞棘轮；
+> 本模块只依赖 `core`，所以 `sync -> instructions` 是环外单向边。
+> `sync/mod` 的 `open_window_raw`/`close_window_raw` 两处 `asm!` 换成 `instructions::sti()`/`cli()`。
+> **`save_and_cli` 的 `pushfq; pop; cli` 保留**：它要"读旧 EFLAGS 再清 IF"在**一次** `asm!` 里完成，
+> 拆成 `save_flags() + cli()` 会在中间留一个"保存的是哪一刻的标志"的插入点。
+> 净 −2：732−2=730；U1 151−2=149。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
-| U1 | 架构入口与特殊寄存器 | 151 |
+| U1 | 架构入口与特殊寄存器 | 149 |
 | U2 | 页表、物理内存与 MMIO | 186 |
 | U3 | DMA 与设备共享内存 | 2 |
 | U4 | 并发共享状态与 UnsafeCell | 107 |
@@ -164,8 +173,8 @@
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：411 处（产品路径 352 + ktests 59）。
-> 这份分解与上表对得上：732 − 321（`user/*`）− 59（`ktests`）= 352。
+> 仅 `kernel/src` 的口径要另算：409 处（产品路径 350 + ktests 59）。
+> 这份分解与上表对得上：730 − 321（`user/*`）− 59（`ktests`）= 350。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -247,15 +256,16 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 当第三条路是"**没装时有一份默认实现**"时，`DEFAULTS` 比分流到 `Option` 便宜得多——
 后者要改每个调用点，而且会让"未装 `sched`"从一份可用的桩退化成一条 `unwrap`。
 
-### arch/x86_64/instructions
+### instructions
 
-4 处（第二十一片新增）。全文件就是四条 `pub fn`，一条指令一个：
+4 处（第二十一片新增，第二十八片从 `arch/x86_64/instructions.rs` 挪到 crate 根）。
+全文件就是四条 `pub fn`，一条指令一个：
 
 ```rust
-pub fn cli()      { unsafe { asm!("cli",  options(nomem, nostack)) } }   // ①
-pub fn sti()      { unsafe { asm!("sti",  options(nomem, nostack)) } }   // ②
-pub fn hlt()      { unsafe { asm!("hlt",  options(nomem, nostack)) } }   // ③
-pub fn cli_hlt()  { unsafe { asm!("cli", "hlt", options(nomem, nostack)) } }  // ④
+pub fn cli()      { unsafe { asm!("cli",  options(nomem, nostack)) } }   // 57  ①
+pub fn sti()      { unsafe { asm!("sti",  options(nomem, nostack)) } }   // 67  ②
+pub fn hlt()      { unsafe { asm!("hlt",  options(nomem, nostack)) } }   // 77  ③
+pub fn cli_hlt()  { unsafe { asm!("cli", "hlt", options(nomem, nostack)) } }  // 87  ④
 ```
 
 **为什么这三条是"安全函数"而不是 `unsafe fn`**：它们都只动 `EFLAGS.IF` 或让出 CPU，
@@ -268,9 +278,20 @@ pub fn cli_hlt()  { unsafe { asm!("cli", "hlt", options(nomem, nostack)) } }  //
 hlt 还没执行"的窗口（`sti` 后紧跟 `hlt` 有一个一代 CPU 的既有语义在兜底，
 但用手写顺序表达不如用一条函数名表达）。
 
+**为什么要挪出 `arch/x86_64/`**：`sync` 是全项目最底层的模块之一，它自旋窗口里的
+`open_window_raw`/`close_window_raw` 需要裸 `sti`/`cli`，而 `sync -> arch` 是**环内边**
+（`known_scc` 第一项），每加一处站点就撞 ADR-044 的棘轮。于是最底层模块只好自己写
+`asm!`——"这三条指令不该让人写 unsafe"这条结论对它整个不适用。本模块不依赖任何东西，
+所以 `sync -> instructions` 是环外单向边。归属上它仍是机器层（`owner = "arch"`），
+只是层序上必须能垫在 `sync` 之下。
+
+**一处形状接近但不能用它**：`sync::save_and_cli` 要"读 EFLAGS 再清 IF"在**一次** `asm!` 里完成，
+拆开就会留下"保存的是哪一刻的标志"的疑点。那里保留自己的 `pushfq; pop; cli`。
+
 **没有收进来的**：`invlpg`、CR 寄存器、MSR、`xsetbv`——它们改的是全局状态
 （页表缓存、控制寄存器、型号寄存器），"什么时候调、参数对不对"决定正确性，
 继续留 `unsafe fn`，并且继续留在 `arch/x86_64/cpu.rs`、`memory/mm.rs`、`fpu.rs` 里。
+
 
 ### arch/x86_64/apic
 
@@ -1048,18 +1069,24 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 209 | `unsafe impl Sync for OpsCell {}` （`WAIT_OPS` 的静态包装，本文件第 224/229 行是它在读/写）|
-| U4 | 224 | `unsafe { *WAIT_OPS.0.get() = o; }` |
-| U4 | 229 | `unsafe { &*WAIT_OPS.0.get() }` |
-| U4 | 576 | `unsafe { &mut *self.lock.data.get() }` （`OpenGuard::get`）|
-| U4 | 596 | `unsafe impl<T: Send> Sync for IrqSpinLock<T> {}` （`UnsafeCell` 由 `locked` 门禁）|
-| U4 | 599 | `unsafe impl<T: Send> Sync for OpenSpinLock<T> {}` |
-| U4 | 622 | `unsafe { &mut *self.lock.data.get() }` （`IrqGuard::get`）|
-| U4 | 633 | `unsafe { self.lock.locked.store(0, Ordering::Release) }` （`IrqGuard::drop` 解锁）|
-| U1 | 644 | `unsafe { core::arch::asm!("pushfq", …) }` （存 RFLAGS）|
-| U1 | 663 | `unsafe { core::arch::asm!("sti", …) }` |
-| U1 | 669 | `unsafe { core::arch::asm!("cli", …) }` |
-| U1 | 675 | `unsafe { core::arch::asm!("push {r}", "popfq", …) }` |
+| U4 | 237 | `unsafe impl Sync for OpsCell {}` （`WAIT_OPS` 的静态包装，本文件第 252/257 行是它在读/写）|
+| U4 | 252 | `unsafe { *WAIT_OPS.0.get() = o; }` |
+| U4 | 257 | `unsafe { &*WAIT_OPS.0.get() }` |
+| U4 | 604 | `unsafe { &mut *self.lock.data.get() }` （`OpenGuard::get`）|
+| U4 | 624 | `unsafe impl<T: Send> Sync for IrqSpinLock<T> {}` （`UnsafeCell` 由 `locked` 门禁）|
+| U4 | 627 | `unsafe impl<T: Send> Sync for OpenSpinLock<T> {}` |
+| U4 | 650 | `unsafe { &mut *self.lock.data.get() }` （`IrqGuard::get`）|
+| U4 | 661 | `unsafe { self.lock.locked.store(0, Ordering::Release) }` （`IrqGuard::drop` 解锁）|
+| U1 | 675 | `unsafe { core::arch::asm!("pushfq", "pop {r}", "cli") }` （`save_and_cli`：存 RFLAGS 并清 IF，一个 `asm!` 块）|
+| U1 | 708 | `unsafe { core::arch::asm!("push {r}", "popfq") }` （`restore_flags`）|
+
+第二十八片之前这里是 12 处：`open_window_raw` 的 `asm!("sti")` 与 `close_window_raw` 的
+`asm!("cli")` 各占一处。它们现在调 `crate::instructions::sti()`/`cli()`——`instructions`
+不在任何环里，所以这条边可以加。剩下两处 U1 **不能**这样换：
+
+* `save_and_cli`（675）要"读 EFLAGS 再清 IF"在**一次** `asm!` 里完成，拆成
+  `save_flags() + cli()` 会在两者之间留一个插入点，"保存的是哪一刻的标志"就不再能一眼看出；
+* `restore_flags`（708）是 `push; popfq` 一次写回整份 EFLAGS，本来就是一次原子恢复。
 
 **ADR-760 第六片最初把 `Once<T>` 写进本文件，那是错的**：`check-module-interfaces`
 立刻红——`环内新边 pci->sync（站点 5）未登记棘轮`。`pci` 与 `sync` 本来就在同一个
@@ -1067,6 +1094,9 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 ADR-044 的棘轮不许。**修法不是放宽棘轮**，而是把 `Once` 独立成顶层模块 `crate::once`：
 它只依赖 `core`、不在任何环里，`pci -> once` 是一条环外单向边。这条弯路留着，
 因为"往 `sync` 里加一个原语"看起来天经地义，而在这个仓库里会直接撞门禁。
+`instructions` 的第二十八片是**同一个道理的第二次应用**：类型/函数往哪个模块放，
+在这一仓库里首先由"它能不能垫在需要它的那个环内模块之下"决定，而不是由"它属于哪一层"决定。
+
 
 ### once
 

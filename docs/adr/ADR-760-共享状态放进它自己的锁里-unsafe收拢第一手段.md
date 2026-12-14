@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十七片（含一片宿主补齐）
+### 2.1 已落地的二十八片（含一片宿主补齐）
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -1128,6 +1128,79 @@ fn iter(&self) -> impl Iterator<Item = &'static T>  // 安全
 读数：**738 → 732**（U2 190 → 186、U3 4 → 2），`boot/limine` 15 → 9。
 内核 src 417 → 411（产品 358 → 352）。
 
+
+**第二十八片 `instructions` 下沉到 crate 根：sync 12 → 10，把"指令"从"架构层"里拆出来**
+
+这一片不是消数，是解结。
+
+第二十一片把 `cli`/`sti`/`hlt` 包成安全函数时，放在 `arch/x86_64/instructions.rs`，
+理由直白得不需要解释：它描述的是机器指令，机器层就是 `arch`。但那个位置留下一个结：
+
+```text
+sync 的 open_window_raw / close_window_raw 需要裸 sti / cli
+        ↓ 但
+sync -> arch 是环内边（known_scc 第一项）
+        ↓ 所以
+加一处站点就撞 ADR-044 的棘轮
+        ↓ 于是
+全项目最底层的模块之一只好自己写 asm!("sti")
+        ↓ 结果
+"这三条指令不该让人写 unsafe"这条结论，对最需要它的那个模块整个不适用。
+```
+
+`sync/mod.rs` 里那句注释（"走 apic 会新增 sync→arch 环内站点、撞 ADR-044 棘轮"）
+其实已经把这个结写在纸面上了，只是当时的结论是"那就别走，自己写 asm 吧"。
+
+**修法是把位置换掉，不是把内容换掉。** `instructions` 只依赖 `core`——没有 `arch`、
+没有 `sync`、没有任何模块。一个什么都不依赖的模块，在任何环里都不可能是使环成立的那条边。
+所以：
+
+```text
+kernel/src/arch/x86_64/instructions.rs  →  kernel/src/instructions.rs
+```
+
+四个 `pub fn` 一字未改；`arch` 的 `apic`/`smp` 与 `integration` 的 `capture` 只是把
+`use crate::arch::x86_64::instructions` 换成 `use crate::instructions`。真正变化的只有一条边：
+
+```text
+改前：sync --(环内, 不允许加)--> arch
+改后：sync --(环外, 可以加)--> instructions
+```
+
+于是 `open_window_raw` / `close_window_raw` 两处 `asm!` 变成：
+
+```rust
+fn open_window_raw()  { instructions::sti(); }
+fn close_window_raw() { instructions::cli(); }
+```
+
+**剩两处 U1 明确不动，各有一条不能换的理由**：
+
+- `save_and_cli` 要"读 EFLAGS 再清 IF"在**一次** `asm!` 里完成（`pushfq; pop {r}; cli`）。
+  拆成 `save_flags() + cli()` 能在语法上做到，但会在两者之间留一个插入点：
+  中断服务程序会恢复 EFLAGS，所以**功能上**没问题，可"我们保存的是哪一刻的标志"
+  就不再能一眼看出。这不是性能或正确性问题，是**可读性换来的一个不必付的代价**。
+- `restore_flags` 是 `push {r}; popfq`——一次写回整份 EFLAGS，本来就是一次原子恢复，
+  没有可以拆出去的指令。
+
+所以这一片的账是 −2，不是 −3。
+
+**这一片在 census 上有一种容易被忽略的形状**：`instructions` 的 4 处 U1 从
+`arch/x86_64/instructions` 挪到 `instructions`，**总数一点没变**。如果只看 total，
+这片像是白干。但收益不在数字上：
+
+1. `sync` 从 12 降到 10，而 `sync` 是**唯一一个"自己的实现需要裸指令"的底层模块**——
+   它降下来之后，凡是以后想在自己自旋窗口里开中断的模块，都不必再写 `asm!`。
+2. 解掉一条结构性锁：以后 `sched` 或 `irq` 若出现同类需求（自旋窗口的 `sti`），
+   直接调 `instructions` 就行，不必每次重新论证"能不能碰 `arch`"。
+3. 层序判断从此多一条可复用的公式：**"它属于哪一层"和"它能不能垫在谁之下"是两个问题，
+   后者优先。** 这与第六片 `Once` 从 `sync` 里搬出来、第二十片 `PerCpu` 不进 `sync`
+   是同一条判断的第三次应用——只不过前两次是"别往环里塞新类型"，这次是"把已有的东西
+   从环里挪出去"。
+
+读数：**732 → 730**（U1 151 → 149），`sync/mod` 12 → 10、`instructions` 4（换名，总数不变）。
+内核 src 411 → 409（产品 352 → 350）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1630,6 +1703,36 @@ ids=[0, 1, 2, 3]` 说明 `MP_SNAP` 存进了 `Once`；默认档的 `t_ap_boot_ab
   现在只剩 `get(0)` 的 `None`——**两条失败路合成一条，而结果没变**。
 
 对账：**738 → 732**、U2 190 → 186、U3 4 → 2。内核 src 417 → 411（产品 358 → 352）。
+
+**第二十八片（732 → 730）：三档，且要说清这三档证明了什么**
+
+`sync` 那两处 `asm!` 不是同一时刻被调用的：
+
+* `close_window_raw` 在每次 `OpenSpinLock` 的 CAS 成功之后都走——**每次开锁一条**，
+  默认档跑一遍就经过上百次；
+* `open_window_raw` 只在**真正发生自旋**（竞争或被抢占）时才走。它在单 BSP 的启动路径上
+  未必触发，所以"三档全 PASS"**不能**说明这条指令被走通过。
+
+这一点必须写清楚，因为本片改的是**同一条指令的同一个 `asm!`**——`instructions::sti()`
+体内就是 `asm!("sti", options(nomem, nostack))`，与改前的字节完全一致（编译后指令序列相同）。
+所以严格的结论是：
+
+> 这三档证明的是"挪位置没有改变行为、没有引入新的编译期/链接期问题"，
+> **不是**"`open_window_raw` 那条路被覆盖到了"。后者需要一次真实的锁竞争，
+> 现有的 ktest 面里没有专门构造它的用例。
+
+| 档 | 结果 | ELF | 覆盖的是哪条路 |
+| --- | --- | --- | --- |
+| 默认 | 108/108 | `443879e9bb81` | `close_window_raw`（每次开锁）+ 启动全路径 |
+| `--features handles` | 166/166 | `9a23eefc287d` | ktest 面最宽的一组，含大量短临界区 |
+| `--features framebuffer` | 177/177 | `1938c57c9908` | 显示路径：`fb: 几何 宽=1280 高=800 步长=5120 bpp=3` 与片 27 一致 |
+
+三条 ELF 摘要与第二十七片**都不同**（`878191b3861e` / `4af6ace2afc3` / `59f766d1466b`），
+这一点是预期的：`instructions` 换了模块路径，符号名与 debug info 跟着变，
+即使生成的机器指令序列一模一样。`check-rw-manifest` 与 `check-pkg-manifest` 全绿，
+说明**夹具 ELF 没有变**——变的只是内核自身。
+
+对账：**732 → 730**、U1 151 → 149。内核 src 411 → 409（产品 352 → 350）。
 
 ## 6 迁移与回滚
 

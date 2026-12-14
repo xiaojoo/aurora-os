@@ -40,6 +40,7 @@ mod display;
 mod driver;
 mod filesystem;
 mod input;
+mod instructions;
 mod irq;
 mod ktests;
 mod memory;

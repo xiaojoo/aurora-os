@@ -11,7 +11,8 @@ use aurora_capture::{
     CPU_SOURCE, CPU_SS, CPU_TSC, CPU_VALID, CPU_VECTOR,
 };
 
-use crate::arch::x86_64::{cpu, instructions, trap};
+use crate::arch::x86_64::{cpu, trap};
+use crate::instructions;
 use crate::diag::{crash, serial};
 
 const CAPTURE_STACK_BYTES: usize = 16 * 1024;

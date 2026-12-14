@@ -18,7 +18,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::acpi::Madt;
-use crate::arch::x86_64::instructions;
+use crate::instructions;
 use crate::once::Once;
 use crate::mm::{self, ModuleId};
 

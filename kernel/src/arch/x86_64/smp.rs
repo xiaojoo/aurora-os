@@ -24,7 +24,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::percpu::PerCpu;
 use crate::{clock, limine, mm, sync, tsc};
-use crate::arch::x86_64::{apic, cpu, instructions, trap};
+use crate::arch::x86_64::{apic, cpu, trap};
+use crate::instructions;
 
 /// AP 的入口栈：4 页 + 1 页 guard（与任务栈同一条 §6.4 规则）
 const AP_STACK_PAGES: usize = 4;
