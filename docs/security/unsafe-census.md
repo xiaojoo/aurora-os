@@ -5,8 +5,16 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 686 处。U1 145 · U2 164 · U3 2 · U4 90 · U5 234 · U6 51
+总计 684 处。U1 145 · U2 162 · U3 2 · U4 90 · U5 234 · U6 51
 
+> **2026-12-15（ADR-760 第四十六片）：`boot/limine` 9 → 7（U2 7 → 5），总计 686 → 684。**
+> 收的是 memmap 那两张表：`read_initrd` 的包含判定与 `framebuffer_memmap` 原来各留一处
+> `unsafe { &*e }` / `e.as_ref()`，理由写的是"`mmap` 的类型是 `&[*const MemmapEntry]`，
+> 由禁改区 `mm` 定死"。但**形状动不了不等于解引用动不了**：`PtrArray::new(slice.as_ptr(),
+> slice.len())` 只存值不解引用，把"元素是指针、长度由响应给出、内存在内核生命周期内稳定"
+> 这条前提收进第二十七片已有的那个类型。两处 SAFETY 说明各归一处，两处 unsafe 消失。
+> 对账：686−2=684、U2 164−2=162。
+>
 > **2026-12-15（ADR-760 第四十一片）：`sched/user` 28 → 19（U4 8 → 0、U5 6 → 5），总计 708 → 699。**
 > 两簇都是"同一个形状在本文件里又写了一遍"：`PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`
 > 迁进 `Once<UserProg>`（1 处 `unsafe impl Sync` + 3 处解 cell），本文件私有的
@@ -478,7 +486,7 @@ race().store(v + 1, Ordering::Relaxed);
 
 ### boot/limine
 
-9 处（第二十七片，15 → 9）。分三类：
+7 处（第二十七片 15 → 9，第四十六片 9 → 7）。分两类：
 
 **① 每张表一次（4 处 U2）**——"协议给的裸指针数组 + 逐条解引用"原来在三个消费者里
 各写一遍（modules 2 处、cpus 2 处、framebuffers 1 处），现在收进 `PtrArray<T>`：
@@ -490,21 +498,18 @@ race().store(v + 1, Ordering::Relaxed);
 | U2 | 369 | `unsafe { while n < max { let b = p.add(n).read_volatile(); ... } }`（`read_printable_bytes`）|
 | U2 | 638 | `unsafe { core::slice::from_raw_parts(base, n) }`（`memmap_slice` 内部唯一一处）|
 
+第四十六片把 memmap 那两张表也收进了同一个类型：`read_initrd` 的包含判定与
+`framebuffer_memmap` 各有一处 `&*e`，原来理由是"`&[*const MemmapEntry]` 这个形状由禁改区
+`mm` 定死"，但**形状动不了不等于解引用动不了**——`PtrArray::new(slice.as_ptr(), slice.len())`
+只存值不解引用，两处 `unsafe` 于是消失。代价是 memmap 条目也按 `'static` 借出（与另外三张表
+同一条前提：协议未规定失效条件）。
+
 `PtrArray::new` 是**安全函数**——它只存 `base`/`len`，不解引用。空 `base` 直接退化成
 空数组，于是"响应里指针是 NULL"在消费者那边表现为"没有元素"，而不是一次 `null.add(i)`。
 这一个决定同时替掉了 `modules`/`framebuffers` 两处 `is_null()` 早退和 `read_mp` 里
 那句"上一步已排除空指针"的注释。
 
-**② memmap 那两张表动不了（2 处 U2）**——`mmap` 的类型是 `&[*const MemmapEntry]`，
-经 `BootInfo::mmap_entries` 交给 `mm`（禁改区），所以 `read_initrd` 与 `framebuffer_memmap`
-里各留一处 `&*e`：
-
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U2 | 217 | `let e = unsafe { &*e };`（`read_initrd` 的包含判定）|
-| U2 | 740 | `let Some(e) = (unsafe { e.as_ref() }) else { continue };`（`framebuffer_memmap`）|
-
-**③ 一条不能合、一条不能改（1 处 U2 + 2 处 U3）**：
+**② 一条不能合、一条不能改（1 处 U2 + 2 处 U3）**：
 
 | 类别 | 行 | 形状 |
 |---|---|---|

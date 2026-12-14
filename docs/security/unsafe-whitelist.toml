@@ -385,7 +385,13 @@ U2 = 10
 # **丢更新的来源是"没有读改写"，不是"没有原子量"**：`fetch_add` 才丢不了，
 # `load` + 隔一段自旋 + `store` 照样两个 CPU 读到同一个旧值。用例的 `unlocked_lost > 0`
 # 就是这条的判据，跑起来会当场证伪（三档 PASS 即证据）。
-total = 686
+# 2026-12-15 ADR-760 第四十六片：`boot/limine` U2 7 → 5，total 686 → 684、U2 164 → 162。
+# 收的是 memmap 那两张表（`read_initrd` 的包含判定、`framebuffer_memmap`）：
+# 两处各留一个 `unsafe { &*e }` / `e.as_ref()`，理由写的是"`mmap` 的类型是
+# `&[*const MemmapEntry]`，由禁改区 `mm` 定死"。但形状动不了不等于解引用动不了——
+# `PtrArray::new(slice.as_ptr(), slice.len())` 只存值不解引用，把"元素是指针、
+# 长度由响应给出、内存在内核生命周期内稳定"收进第二十七片那个类型即可。
+total = 684
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -439,7 +445,7 @@ U1 = 145
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
-U2 = 164
+U2 = 162
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -506,11 +512,12 @@ U4 = 9
 # ADR-760 第二十二片：19 → 11。`response<T>()`（1 处 unsafe fn 声明 + 3 个调用点）
 # 与 `memmap_slice()`（1 处 + 2 个调用点）改成安全函数，framebuffer 两处并一处。
 #
-# ADR-760 第二十七片：11 → 7（U2）、4 → 2（U3）。剩 9 处各有不可合并的理由：
+# ADR-760 第二十七片：11 → 7（U2）、4 → 2（U3）。
+# ADR-760 第四十六片：7 → 5（U2）。memmap 那两张表也收进 `PtrArray`：形状由禁改区
+# `mm` 定死说的是 `&[*const MemmapEntry]` 这个类型，不是"必须逐条 `&*e`"。
+# 剩 7 处各有不可合并的理由：
 #   166  `path_is_initrd` 逐字节读——**不能**并进 `read_printable_bytes`：那条路径要允许
 #        非 ASCII 字节经过（limine.conf 的路径前缀可以是中文），改成只收 ASCII 就不等价了。
-#   217  `read_initrd` 里 memmap 条目的 `&*e`——`mmap` 的类型是 `&[*const MemmapEntry]`，
-#        由 `BootInfo::mmap_entries` 交给 `mm`（禁改区），这张表动不了形状。
 #   311  `response<T>()` 的唯一入口，已经是最小。
 #   347  `PtrArray::get` 里那一次解引用，三张表共用。
 #   369  `read_printable_bytes` 的读 + 造切片，同一个块。
@@ -518,8 +525,7 @@ U4 = 9
 #        改收 `u64` 会让前提从签名里消失（`Mp::cpu_ptrs` 存整数正是为了避免那个错觉）。
 #   557  `release_mp_cpu` 的写后发布，两块合一。
 #   638  `memmap_slice` 的 `from_raw_parts`，已是最小。
-#   740  `framebuffer_memmap` 里 memmap 条目的 `&*e`，同 217 的理由。
-U2 = 7
+U2 = 5
 U3 = 2
 
 # ADR-760 第六片：摘要与表登记表进 `Once<T>`（启动期写一次、之后只读），

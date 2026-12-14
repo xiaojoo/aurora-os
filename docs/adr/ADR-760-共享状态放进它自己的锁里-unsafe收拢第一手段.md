@@ -3537,6 +3537,66 @@ warn、返回 `Err(StoreError::SkippedIst)`，**不推进** `STAGE_DUMPSITE_ENTE
 三档回归 109/109、167/167、178/178，水位 29,952 / 29,952 / 29,968，与片 45b 逐字相同；
 ktests 用例数与 `arch/x86_64/trap` 的 unsafe 计数都不动（新增的是 `StoreError` 一个变体与一条早退）。
 
+### 片 46：`boot/limine` 的 memmap 两张表收进 `PtrArray`（686 → 684）
+
+先把这 9 处普查了一遍，逐条问"有没有主流写法能收"。结论是**只有两张 memmap 表能收**，
+其余 7 处是"契约本身"，收不动也不该收。
+
+#### 一、9 → 7：能收的那两处
+
+`read_initrd` 的包含判定（`unsafe { &*e }`）与 `framebuffer_memmap`（`e.as_ref()`）原来各有
+一处解引用，第二十七片的记录里给的理由是"`mmap` 的类型是 `&[*const MemmapEntry]`，经
+`BootInfo::mmap_entries` 交给 `mm`（禁改区），这张表动不了形状"。
+
+这条理由只对了一半：**形状动不了，不等于解引用动不了**。禁改区定死的是"交给 `mm` 的必须是
+`&[*const MemmapEntry]`"，不是"每个消费者都得自己 `unsafe` 一次"。第二十七片那个
+`PtrArray<T>` 就是为这个形状写的，它只存 `base`/`len`、不解引用，构造是安全函数：
+
+```rust
+let contained = PtrArray::new(mmap.as_ptr(), mmap.len()).iter().any(|e| { ... });
+for e in PtrArray::new(entries.as_ptr(), entries.len()).iter() { ... }
+```
+
+两条前提（元素是指针、长度由响应给出、内存在内核生命周期内稳定）从此只在那一个类型里交代一次，
+两处 SAFETY 说明各归一处，两处 `unsafe` 消失。
+
+#### 二、剩下 7 处为什么不改
+
+| 处 | 形状 | 为什么不收 |
+|---|---|---|
+| 166 | `path.add(n).read_volatile()` | **不能**并进 `read_printable_bytes`：那条路径要允许非 ASCII（limine.conf 的路径前缀可以是中文），只收 ASCII 就不等价 |
+| 311 | `response<T>()` 的 `as_ref` | 每个响应访问的**唯一**入口，已经是最小 |
+| 347 | `PtrArray::get` 的 `(*base.add(i)).as_ref` | 五张表共用，就是上面那条"只交代一次"的落点 |
+| 369 | `read_printable_bytes` 的读 + 造切片 | 同一个块，拆开只是多一个声明点 |
+| 552/557 | `release_mp_cpu` 的 `unsafe fn` 与"写字段 + release 发布" | 签名收 `*mut MpInfo` 是在**表达前提**；改收 `u64` 能让声明消失，但前提也从签名里消失了（而 `Mp::cpu_ptrs` 存整数正是为了避免"看起来像合法引用"的错觉） |
+| 638 | `memmap_slice` 的 `from_raw_parts` | 边界（非空、1..=4096）已经判在同一个函数里，已是最小 |
+
+换句话说：这一片之后，`boot/limine` 里每一处 `unsafe` 都是**加载器边界本身**，
+而不是"同一个前提被五个消费者各写一遍"。
+
+#### 三、验证
+
+四档都跑（新增一档 `s2-initrd`，因为 `read_initrd` 只在它里面编进来）：
+
+| 档 | 用例 | 判定 | ELF |
+|---|---|---|---|
+| 默认 | 109/109 | PASS(33) | `47f3bec2fd6a` |
+| handles | 167/167 | PASS(33) | `a47a1ba3e6b9` |
+| framebuffer | 178/178 | PASS(33) | `16d2dbf9e348` |
+| s2-initrd | 199/199 | PASS(33) | `e8be0e84d340` |
+
+- 默认/handles/fb 的 `memmap entries = 39` 与上片逐字相同，帧缓冲档的
+  `frame: 地址 memmap基址=0x80000000 ...` 照常。
+- `s2-initrd` 档动了 `read_initrd`：`s2-initrd: root=ro entries=6 init_size=161592
+  init_sha=b6be0747323c43ea ... ⇒ true` —— 模块是按新路径找到的（找不到就 `None`，
+  那行不会出现）。
+- 水位 29,952 / 29,952 / 29,968、s2-initrd 31,456，全部与上一片逐字相同。
+
+#### 四、账
+
+686 → 684，`U2 164 → 162`；`boot/limine` 9 → 7（U2 5 · U3 2）。两份账
+（`unsafe-census.md` 与 `unsafe-whitelist.toml`）同步，`check-unsafe` 双向对账通过。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点

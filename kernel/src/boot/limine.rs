@@ -212,9 +212,9 @@ fn read_initrd(
         }
         let phys = addr - hhdm;
         let end = phys.checked_add(f.size)?;
-        let contained = mmap.iter().any(|&e| {
-            // SAFETY: mmap 条目来自 memmap 响应，数量与指针一致性由协议保证。
-            let e = unsafe { &*e };
+        // 走 `PtrArray` 而不是逐个 `unsafe { &*e }`：这张表与 modules/cpus/framebuffers
+        // 是同一个形状（"指针数组 + 长度由响应给出"），四条前提只需要在那一个类型里交代。
+        let contained = PtrArray::new(mmap.as_ptr(), mmap.len()).iter().any(|e| {
             e.kind == 6 && phys >= e.base && end <= e.base.checked_add(e.length).unwrap_or(u64::MAX)
         });
         if !contained { return None; }
@@ -735,9 +735,9 @@ pub fn framebuffer_memmap() -> Option<(u64, u64)> {
         return None;
     }
     let entries = memmap_slice(m);
-    for e in entries {
-        // SAFETY: 条目指针由 bootloader 提供；collect() 已经在按同样方式读这张表
-        let Some(e) = (unsafe { e.as_ref() }) else { continue };
+    // 同 `read_initrd`：这张表也是"指针数组 + 长度由响应给出"，收进 `PtrArray` 之后
+    // 这里不再需要一处 `e.as_ref()` 的 SAFETY 说明。
+    for e in PtrArray::new(entries.as_ptr(), entries.len()).iter() {
         if MemmapType::from_raw(e.kind) == MemmapType::Framebuffer {
             return Some((e.base, e.length));
         }
