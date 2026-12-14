@@ -367,7 +367,10 @@ U2 = 10
 # （旧名字保留，调用点一字未改）。理由同第二十八片：`arch -> pci`/`arch -> diagnostics`
 # 都是环内边，端口 I/O 搬不进 `arch`；`port` 只依赖 `core`，`bus -> port` 与
 # `diagnostics -> port` 都是环外单向边。净 −3：730-3=727、U1 149-3=146。
-total = 735
+total = 732
+# 2026-12-15 ADR-760 第三十七片：sync/mod U4 8 → 5，total 735 → 732。
+# 对账：735-3=732、U4 107-3=104。
+#
 # 2026-12-15 ADR-760 第三十四片（**第四次记账上升**）：memory/mm U1 6 → 8，total 733 → 735。
 # 给启动栈配 guard page 必须换栈，换栈就得写 rsp 与 CR3 —— 没有安全封装可用（这一刻还没有
 # 可调度的任务，`sched` 的换栈路径依赖它自己那套 Task 结构）。两处都是单指令级、无外部指针。
@@ -402,7 +405,7 @@ U3 = 2
 # 第十九片：driver/ahci 4 → 0（见上）。
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
-U4 = 107
+U4 = 104
 U5 = 235
 U6 = 51
 
@@ -671,8 +674,13 @@ U1 = 2
 # ADR-760 第二十八片：U1 4 → 2。`open_window_raw`/`close_window_raw` 的裸 `sti`/`cli`
 # 改调 `crate::instructions`（环外单向边）；`save_and_cli` 的 `pushfq/pop/cli` 与
 # `restore_flags` 的 `push/popfq` 保留——它们各自要在一个 `asm!` 里完成两件事。
+# ADR-760 第三十七片：U4 8 → 5。`WAIT_OPS` 的 `OpsCell(UnsafeCell<WaitOps>)` +
+# `unsafe impl Sync` + 两处 `&* / &mut *` 共 3 处，迁到 `crate::once::Once<WaitOps>`。
+# 它与 `bus/pci` 的 ECAM、`bus/acpi` 的摘要同形（启动期写一次、之后只读），
+# 那两处第六片就迁了，这张表是漏的。剩 5 处：两把锁各一个 `unsafe impl Sync`
+# （本质需要）+ 两个 `get_mut` 形态 + `OpenSpinLock::drop` 里那次 store。
 U1 = 2
-U4 = 8
+U4 = 5
 
 # ADR-760 第六片新增：`Once<T>`（启动期写一次、之后无锁读）。
 # 3 处 = `unsafe impl Sync`（U4）+ `assume_init_ref`（U2）+ `MaybeUninit::write`（U2）。

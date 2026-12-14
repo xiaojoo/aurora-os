@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 735 处。U1 151 · U2 189 · U3 2 · U4 107 · U5 235 · U6 51
+总计 732 处。U1 151 · U2 189 · U3 2 · U4 104 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -191,7 +191,7 @@
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
 > 仅 `kernel/src` 的口径要另算：408 处（产品路径 349 + ktests 59）。
-> 这份分解与上表对得上：735 − 321（`user/*`）− 59（`ktests`）= 355。
+> 这份分解与上表对得上：732 − 321（`user/*`）− 59（`ktests`）= 352。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -1159,16 +1159,13 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 237 | `unsafe impl Sync for OpsCell {}` （`WAIT_OPS` 的静态包装，本文件第 252/257 行是它在读/写）|
-| U4 | 252 | `unsafe { *WAIT_OPS.0.get() = o; }` |
-| U4 | 257 | `unsafe { &*WAIT_OPS.0.get() }` |
-| U4 | 604 | `unsafe { &mut *self.lock.data.get() }` （`OpenGuard::get`）|
-| U4 | 624 | `unsafe impl<T: Send> Sync for IrqSpinLock<T> {}` （`UnsafeCell` 由 `locked` 门禁）|
-| U4 | 627 | `unsafe impl<T: Send> Sync for OpenSpinLock<T> {}` |
-| U4 | 650 | `unsafe { &mut *self.lock.data.get() }` （`IrqGuard::get`）|
-| U4 | 661 | `unsafe { self.lock.locked.store(0, Ordering::Release) }` （`IrqGuard::drop` 解锁）|
-| U1 | 675 | `unsafe { core::arch::asm!("pushfq", "pop {r}", "cli") }` （`save_and_cli`：存 RFLAGS 并清 IF，一个 `asm!` 块）|
-| U1 | 708 | `unsafe { core::arch::asm!("push {r}", "popfq") }` （`restore_flags`）|
+| U4 | 614 | `unsafe { &mut *self.lock.data.get() } } }` |
+| U4 | 634 | `unsafe impl<T: Send> Sync for IrqSpinLock<T> {} /// SAFETY: 与 `IrqSpinLock` 同一理由 —— `locked` 是原子量；`data` 只在 `OpenGuar…` |
+| U4 | 637 | `unsafe impl<T: Send> Sync for OpenSpinLock<T> {}` |
+| U4 | 660 | `unsafe { &mut *self.lock.data.get() } } }` |
+| U4 | 671 | `unsafe { self.lock.locked.store(0, Ordering::Release) }; restore_flags(self.flags); }` |
+| U1 | 685 | `unsafe { core::arch::asm!( "pushfq",` |
+| U1 | 718 | `unsafe { core::arch::asm!("push {r}", "popfq", r = in(reg) f) }; }` |
 
 第二十八片之前这里是 12 处：`open_window_raw` 的 `asm!("sti")` 与 `close_window_raw` 的
 `asm!("cli")` 各占一处。它们现在调 `crate::instructions::sti()`/`cli()`——`instructions`

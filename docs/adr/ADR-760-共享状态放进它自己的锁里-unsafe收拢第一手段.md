@@ -2464,6 +2464,105 @@ stack: 任务栈水位 样本={} 最深={} 最深任务={} 全满次数={} 最�
 - 水位只覆盖**被回收的任务**。常驻任务（idle、启动上下文）的栈不会被 `reap_slot` 扫到，
   所以它们不在 `最深` 里。启动上下文那条栈由 `stack: case=` 单独覆盖。
 
+### 第三十七片：`WAIT_OPS` 是漏掉的那一张（735 → 732）
+
+栈那条线收官之后回到收拢主线。第一刀挑了 `sync/mod` —— 它是所有锁的家，
+10 处 unsafe 在自己的地盘上算多的。
+
+#### 一、分诊
+
+| 处 | 是什么 | 能消吗 |
+|---|---|---|
+| U1 × 2 | `save_and_cli` 的 `pushfq/pop/cli`、`restore_flags` 的 `push/popfq` | **不能**。各自要在一个 `asm!` 里完成两件事，拆开就是两条指令之间的窗口 |
+| U4 × 2 | `unsafe impl Sync for IrqSpinLock/OpenSpinLock` | **不能**。这是"`locked` 是原子量、`data` 只在持锁时碰"这一论证的唯一表达处 |
+| U4 × 3 | `WAIT_OPS` 的 `OpsCell` + 两处 `&*`/`&mut *` | **能** ← 这一片 |
+| U4 × 3 | 两把锁的 `get_mut` 形态 + `OpenSpinLock::drop` 的 store | 需要重设计 API，不在本片 |
+
+#### 二、`WAIT_OPS` 与 `Once<T>` 是同一个形态
+
+`wait_ops` 是六个函数指针：`current` / `block` / `wake` / `yield_now` / `timer_add` /
+`timer_del`。它由 `sched::install_wait_ops` 在 `after_switch` 开头装一次，
+之后被 `sync` 内部各处读 —— **启动期写一次、之后只读**，一秒都不差。
+
+这正是第六片给 `bus/pci` 的 ECAM、`bus/acpi` 的摘要建 `Once<T>` 时说的那句话：
+给这种数据配 `IrqSpinLock` 等于**每次读都关中断取锁**，代价与语义都不对。
+那两处第六片就迁了，**这一张表漏了** —— 它留在 `OpsCell(UnsafeCell<WaitOps>)` +
+`unsafe impl Sync` + 两处裸 `get()` 的形态里，一直没被扫到。
+原因大概是它住在 `sync` 自己家里：迁移的时候是按"哪些模块的静态量需要 `Once`"扫的，
+`sync` 作为提供方不在被扫的名单上。
+
+#### 三、改法与行为等价
+
+```rust
+// 之前
+struct OpsCell(UnsafeCell<WaitOps>);
+unsafe impl Sync for OpsCell {}
+static WAIT_OPS: OpsCell = OpsCell(UnsafeCell::new(WaitOps { /* 默认桩 */ }));
+pub fn install_wait_ops(o: WaitOps) { unsafe { *WAIT_OPS.0.get() = o; } }
+fn wait_ops() -> &'static WaitOps { unsafe { &*WAIT_OPS.0.get() } }
+
+// 之后
+static DEFAULT_WAIT_OPS: WaitOps = WaitOps { /* 同一份默认桩，一字未改 */ };
+static WAIT_OPS: crate::once::Once<WaitOps> = crate::once::Once::new();
+pub fn install_wait_ops(o: WaitOps) {
+    if WAIT_OPS.init(o).is_err() { crate::log_fatal!("wait ops 被装了第二次"); }
+}
+fn wait_ops() -> &'static WaitOps { WAIT_OPS.get().unwrap_or(&DEFAULT_WAIT_OPS) }
+```
+
+两点值得写下来：
+
+1. **`DEFAULT_WAIT_OPS` 是必须的**，不是顺手。`Once::get()` 返回 `Option<&T>`，
+   而 `wait_ops()` 的签名是 `&'static WaitOps`（几十个调用点都直接 `(wait_ops().block)(...)`）。
+   要么改所有调用点去处理 `None`，要么留一份"安装前的默认桩"。
+   后者的语义与原来的 `static` 初值**完全一致**（原初值就是这几个 `no_*` 函数），
+   所以行为一格没动 —— 三档水位读数与迁移前逐字节相同，就是这条的证据。
+2. **重复安装从静默变成显式**。原来 `*WAIT_OPS.0.get() = o` 第二次会直接覆盖；
+   现在 `init` 返回 `Err(v)` 就 `log_fatal!`。这不是新约束 —— 启动编排本来就只装一次，
+   只是"错了会静默"变成"错了会喊"。与第二十五片 `mp_store` 那次同一条理由。
+
+#### 四、`sync -> once` 不成环
+
+`Once<T>` 之所以独立成顶层模块而不是留在 `sync`，是因为 `pci -> sync` 是环内边
+（`pci` 与 `sync` 同在 `baseline.known_scc` 的第一个分量）。那反过来 ——
+**`sync -> once` 呢？**
+
+`once` 的 `dependencies = []`，只依赖 `core`，不在任何 SCC 里。所以 `sync -> once`
+是一条**环外单向边**，不触发 ADR-044 的棘轮。门禁第一次跑报的是登记不全
+（`sync.dependencies 不符：源码多 ['once']`、`once.allowed_callers 不符：源码多 ['sync']`），
+补齐两处登记即过，**没有出现任何"环内边站点数"的报错** —— 这与第六片
+`pci -> sync` 被当场拒绝形成对照，说明"独立模块"那个决定在这里又兑现了一次。
+
+一处可以记下的不对称：`once.owner = "sync"`（它是 `sync` 名下的一节），
+而今 `sync` 又依赖 `once`。登记字段上的"归属"与依赖图上的"方向"不是一回事，
+今天两者不冲突（`owner` 只影响文档分组），但若将来有人拿 `owner` 去推依赖，
+会推出一个环。
+
+#### 五、记账
+
+| 口径 | 前 | 后 |
+|---|---|---|
+| total | 735 | **732** |
+| U4 | 107 | **104** |
+| `sync/mod` | 10（U1 2 · U4 8） | **7（U1 2 · U4 5）** |
+
+对账：`735 - 3 = 732`、`U4 107 - 3 = 104`。登记表两处、census 汇总两行、
+`sync/mod` 逐行表按当前文件重生（7 行）。
+
+三档全过：108/108、166/166、177/177。**任务栈水位与迁移前逐字节相同**
+（8,968 / 14,352 / 14,416），说明这 3 处在运行时确实没有可观察的行为。
+
+#### 六、`sync/mod` 剩下的 5 处为什么不继续动
+
+- 两个 `unsafe impl Sync`：这是"原子量管状态、`UnsafeCell` 管数据"这一设计的
+  唯一落点。想消掉它只能换掉整个锁的实现（比如用 `AtomicPtr` 指向堆上的盒），
+  那是拿安全性换计数，方向反了。
+- 两个 `get_mut` 形态 + `drop` 里那次 `store`：都要求调用方已经持有独占，
+  签名上没有能力表达"我持有锁"，所以只能 unsafe。要消掉得让 `guard` 类型带上
+  生命周期并把数据访问全部走它 —— 那是 API 重设计，不是收拢。
+
+**门禁 56 ok / 0 FAIL。**
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点

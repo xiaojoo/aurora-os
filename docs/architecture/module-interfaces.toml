@@ -568,7 +568,7 @@ allowed_callers = [
   "storage",
   "driver","arch", "capability", "integration", "memory", "resource", "sched", "network", "time", "security", "display",
   "irq"]  # ADR-760 十七：irq::TABLE 进 IrqSpinLock
-dependencies = ["arch", "diagnostics", "instructions", "time"]  # 第二十八片：open/close_window_raw 调 instructions::sti/cli
+dependencies = ["arch", "diagnostics", "instructions", "time", "once"]  # 第二十八片：instructions；三十七：WAIT_OPS 进 Once
 forbidden_dependencies = []
 known_violations = []
 context = ["KERNEL", "IRQ_OFF", "ISR_TOP"]
@@ -592,7 +592,7 @@ owner = "sync"
 layer = "core"
 source_modules = ["once"]
 public_api = ["once::Once"]
-allowed_callers = ["pci", "network", "driver", "arch", "storage", "integration"]  # ADR-760 十三：ahci 的 RING 进 Once；二十五：main 的 MP_SNAP
+allowed_callers = ["pci", "network", "driver", "arch", "storage", "integration", "sync"]  # ADR-760 十三：ahci 的 RING 进 Once；二十五：main 的 MP_SNAP；三十七：sync 的 WAIT_OPS
 dependencies = []
 forbidden_dependencies = ["storage", "display", "input", "sched", "network"]
 known_violations = []

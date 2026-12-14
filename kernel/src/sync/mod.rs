@@ -231,30 +231,40 @@ pub struct WaitOps {
     pub timer_del: fn(usize, WaitToken) -> bool,
 }
 
-struct OpsCell(core::cell::UnsafeCell<WaitOps>);
-// SAFETY: 表在启动期单核、关中断安装一次，之后只读；默认桩保证安装前调用也安全。
-// 与 `hooks::HooksCell` 同一论证形状（ADR-040）。
-unsafe impl Sync for OpsCell {}
 fn no_current() -> usize { usize::MAX }
 fn no_block(_: usize, _: WaitToken) -> bool { false }
 fn no_wake(_: usize, _: WaitToken) -> bool { false }
 fn no_yield() {}
 fn no_timer_add(_: usize, _: WaitToken, _: u64) -> bool { false }
 fn no_timer_del(_: usize, _: WaitToken) -> bool { false }
-static WAIT_OPS: OpsCell = OpsCell(core::cell::UnsafeCell::new(WaitOps {
+
+/// 安装之前读到的就是这一份：每个函数都"什么也不做 / 报失败"。
+/// 与安装后的表**同型**，所以调用点不需要分支 —— 这正是原来 `OpsCell` 初值的语义，
+/// 换 `Once` 之后原样保留，行为一格没动。
+static DEFAULT_WAIT_OPS: WaitOps = WaitOps {
     current: no_current, block: no_block, wake: no_wake, yield_now: no_yield,
     timer_add: no_timer_add, timer_del: no_timer_del,
-}));
+};
+
+/// `WaitOps` 六个字段全是函数指针（`Copy`），所以 `Send + Sync` 直接成立。
+///
+/// **ADR-760 第三十七片**：原来是 `OpsCell(UnsafeCell<WaitOps>)` + `unsafe impl Sync`
+/// + 两处 `unsafe { &* / &mut * }`，共 3 处。它和 `bus/pci` 的 ECAM、`bus/acpi` 的摘要
+/// 是同一形态（启动期写一次、之后只读），那两处早在第六片就迁到 `Once<T>` 了，
+/// 这一张表是**漏掉的**。
+static WAIT_OPS: crate::once::Once<WaitOps> = crate::once::Once::new();
 
 /// 启动期安装一次（由 sched 调）。
 pub fn install_wait_ops(o: WaitOps) {
-    // SAFETY: 见 OpsCell；调用点固定在 after_switch 开头，早于 AP 与定时器。
-    unsafe { *WAIT_OPS.0.get() = o; }
+    if WAIT_OPS.init(o).is_err() {
+        // 重复安装说明启动编排变了。原来会静默覆盖，现在变成显式报错 ——
+        // 与 `mp_store` 那次同一条理由：这类事实值得看见。
+        crate::log_fatal!("wait ops 被装了第二次");
+    }
 }
 
 fn wait_ops() -> &'static WaitOps {
-    // SAFETY: 见 OpsCell；装表后只读。
-    unsafe { &*WAIT_OPS.0.get() }
+    WAIT_OPS.get().unwrap_or(&DEFAULT_WAIT_OPS)
 }
 
 const NO_NEXT: u16 = u16::MAX;
