@@ -109,7 +109,7 @@ pub fn stack_watermarks() -> (usize, usize, u32, usize, usize) {
 /// 且此刻没有任何别人持有它。
 fn stack_fill(lo: u64, hi: u64) {
     let n = (hi - lo) as usize;
-    // SAFETY: 见上面的调用前提 —— 本文件只有 `spawn_inner` 一处调用它。
+    // SAFETY: 见上面的调用前提 —— 本文件只有 `spawn_inner` 与 `spawn_user_inner` 两处调用它。
     unsafe { core::ptr::write_bytes(lo as *mut u8, STACK_SENTINEL, n) };
 }
 
