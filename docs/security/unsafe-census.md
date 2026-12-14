@@ -5,21 +5,22 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 870 处。U1 159 · U2 217 · U3 13 · U4 195 · U5 235 · U6 51
+总计 860 处。U1 159 · U2 219 · U3 13 · U4 183 · U5 235 · U6 51
 
-> **2026-12-14（ADR-760）五刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
+> **2026-12-14（ADR-760）六刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
 > `time/timer` 14 → **0**（定时器表与下半部队列进锁，保持 `new_isr_taken` + `RANK_TIMER`）·
 > `filesystem/block_io` 14 → **0**（两个批量池合并进 `IrqSpinLock<BlockQueues>`，仍是同一把 `RANK_BLOCK`）·
-> `network/socket` 6 → **3**（重传载荷池 `RETX_POOL` 进 `IrqSpinLock<[...; 192]>`，`RANK_NET` 不变）。
-> 对账：933−2−30−14−14−3=870、U4 258−2−30−14−14−3=195。
+> `network/socket` 6 → **3**（重传载荷池 `RETX_POOL` 进 `IrqSpinLock<[...; 192]>`，`RANK_NET` 不变）·
+> `bus/acpi` U4 6 → **0**、`bus/pci` U4 7 → **0**（两块"启动期写一次、之后只读"进新的 `Once<T>`）。
+> 对账：933−63=870，再 −10=860；U4 258−63=195，再 −12=183；`Once<T>` 自身带 3 处（U4 1 + U2 2）。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
-| U2 | 页表、物理内存与 MMIO | 217 |
+| U2 | 页表、物理内存与 MMIO | 219 |
 | U3 | DMA 与设备共享内存 | 13 |
-| U4 | 并发共享状态与 UnsafeCell | 195 |
+| U4 | 并发共享状态与 UnsafeCell | 183 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
@@ -206,13 +207,15 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 188 | `unsafe impl Sync for SumCellSync {} static SUM_CELL: SumCellSync = SumCellSync(UnsafeCell::new(SumCell { inner` |
-| U4 | 194 | `unsafe { (*SUM_CELL.0.get()).inner = Some(s) }; SUMMARY.store(1, Ordering::Release); }` |
-| U4 | 203 | `unsafe { (*SUM_CELL.0.get()).inner } } ` |
-| U2 | 255 | `*o = unsafe { core::ptr::read_volatile((va as usize + i) as *const u8) }; } Ok(())` |
-| U4 | 427 | `unsafe { (*REFS.0.get())[i] = refs[i] }; } for r in refs.iter().flatten() {` |
-| U4 | 621 | `unsafe impl Sync for RefsCell {} static REFS: RefsCell = RefsCell(UnsafeCell::new([None; MAX_TABLES])); ` |
-| U4 | 630 | `unsafe { (*REFS.0.get())[i] } } ` |
+| U2 | 310 | `*o = unsafe { core::ptr::read_volatile((va as usize + i) as *const u8) }; } Ok(())` |
+
+**ADR-760 第六片已收掉的 6 处 U4**：`SumCellSync(UnsafeCell<SumCell>)` + `unsafe impl Sync`
++ 一个手写的 `SUMMARY: AtomicU64` ready 哨兵（写一次、读一次），以及
+`RefsCell(UnsafeCell<[Option<TableRef>; MAX_TABLES]>)` + `unsafe impl Sync`
+（init 里逐个下标写、`table(i)` 按下标读）。现在分别是
+`static SUMMARY: Once<Summary>` 与 `#[repr(C, align(64))] AlignedRefs(Once<[...]>)`：
+哨兵由 `Once` 自己带，登记表**整份** `init` 一次（`refs` 是 `Copy`，init 后的遍历用副本）。
+剩下这一处是读表字节的 volatile——它是硬件访问（U2），不是并发状态。
 
 ### bus/hw
 
@@ -232,16 +235,20 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 51 | `unsafe impl Sync for TableCell {} static TABLE: TableCell = TableCell(UnsafeCell::new(None)); ` |
-| U4 | 58 | `unsafe impl Sync for EcamCell {} static ECAM: EcamCell = EcamCell(UnsafeCell::new(None)); ` |
-| U4 | 66 | `unsafe { (*ECAM.0.get()).as_ref().map(\|r\| r.base()) } } ` |
-| U2 | 78 | `unsafe { core::ptr::read_volatile((va + o) as *const u32) } } None => {` |
-| U2 | 97 | `unsafe { core::ptr::write_volatile((va + o) as *mut u32, v) } } None => {` |
-| U4 | 108 | `unsafe { (*TABLE.0.get()).as_ref().map(\|(i, _)\| *i) } } ` |
-| U4 | 113 | `unsafe { (*TABLE.0.get()) .as_ref()` |
-| U4 | 168 | `unsafe { *ECAM.0.get() = Some(r) }; backend = Backend::Ecam; crate::log_info!("pci: ECAM pa={:#x} va={:#x} spa` |
-| U4 | 203 | `unsafe { *TABLE.0.get() = Some((info, out)) }; info }` |
-| U2 | 214 | `unsafe { core::ptr::read_volatile((va + o) as *const u32) } } None => 0,` |
+| U2 | 76 | `unsafe { core::ptr::read_volatile((va + o) as *const u32) } } None => {` |
+| U2 | 95 | `unsafe { core::ptr::write_volatile((va + o) as *mut u32, v) } } None => {` |
+| U2 | 212 | `unsafe { core::ptr::read_volatile((va + o) as *const u32) } } None => 0,` |
+
+**ADR-760 第六片已收掉的 7 处 U4**：`TableCell(UnsafeCell<Option<(Info, [Dev; MAX_DEVICES])>>)`
+与 `EcamCell(UnsafeCell<Option<MmioRegion>>)` 各带一个 `unsafe impl Sync`，
+加上 `ecam_va` / `info` / `dev` 的三次解引用与两处 `*X.0.get() = Some(...)` 赋值。
+现在 `static TABLE: Once<(Info, [Dev; MAX_DEVICES])>`、`static ECAM: Once<MmioRegion>`，
+`init` 用 `Once::init`（重复初始化会回 `Err(v)` 并打一条 warn，不静默丢弃），
+读侧一次 Acquire、不关中断。剩下 3 处都是 volatile 配置读写（U2）。
+
+**为什么这两个模块适合 `Once` 而不是 `IrqSpinLock`**：读侧要出现在 probe、syscall 与日志里，
+给它配锁等于每次读都 `cli` + 自旋；而写侧在单核启动期、任何并发读者出现之前，一次写完后
+永不改写。这正是 `Once` 的形状——**发布一次，之后无锁读**。
 
 ### diag/crash
 
@@ -772,16 +779,39 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 134 | `unsafe impl Sync for OpsCell {} fn no_current() -> usize { usize::MAX } fn no_block(_: usize, _: WaitToken) ->` |
-| U4 | 149 | `unsafe { *WAIT_OPS.0.get() = o; } } ` |
-| U4 | 154 | `unsafe { &*WAIT_OPS.0.get() } } ` |
-| U4 | 375 | `unsafe impl<T: Send> Sync for IrqSpinLock<T> {}  #[must_use = "丢弃守卫会立即释放锁，等于什么都没锁（§7.1 R16）"]` |
-| U4 | 397 | `unsafe { &mut *self.lock.data.get() } } }` |
-| U4 | 408 | `unsafe { self.lock.locked.store(0, Ordering::Release) }; restore_flags(self.flags); }` |
-| U1 | 419 | `unsafe { core::arch::asm!( "pushfq",` |
-| U1 | 438 | `unsafe { core::arch::asm!("sti", options(nomem, nostack)) }; } ` |
-| U1 | 444 | `unsafe { core::arch::asm!("cli", options(nomem, nostack)) }; } ` |
-| U1 | 450 | `unsafe { core::arch::asm!("push {r}", "popfq", r = in(reg) f) }; } ` |
+| U4 | 209 | `unsafe impl Sync for OpsCell {}` （`WAIT_OPS` 的静态包装，本文件第 224/229 行是它在读/写）|
+| U4 | 224 | `unsafe { *WAIT_OPS.0.get() = o; }` |
+| U4 | 229 | `unsafe { &*WAIT_OPS.0.get() }` |
+| U4 | 576 | `unsafe { &mut *self.lock.data.get() }` （`OpenGuard::get`）|
+| U4 | 596 | `unsafe impl<T: Send> Sync for IrqSpinLock<T> {}` （`UnsafeCell` 由 `locked` 门禁）|
+| U4 | 599 | `unsafe impl<T: Send> Sync for OpenSpinLock<T> {}` |
+| U4 | 622 | `unsafe { &mut *self.lock.data.get() }` （`IrqGuard::get`）|
+| U4 | 633 | `unsafe { self.lock.locked.store(0, Ordering::Release) }` （`IrqGuard::drop` 解锁）|
+| U1 | 644 | `unsafe { core::arch::asm!("pushfq", …) }` （存 RFLAGS）|
+| U1 | 663 | `unsafe { core::arch::asm!("sti", …) }` |
+| U1 | 669 | `unsafe { core::arch::asm!("cli", …) }` |
+| U1 | 675 | `unsafe { core::arch::asm!("push {r}", "popfq", …) }` |
+
+**ADR-760 第六片最初把 `Once<T>` 写进本文件，那是错的**：`check-module-interfaces`
+立刻红——`环内新边 pci->sync（站点 5）未登记棘轮`。`pci` 与 `sync` 本来就在同一个
+强连通分量里（`baseline.known_scc` 的第一项），所以 `pci` 用 `sync::Once` 等于给环加一条边，
+ADR-044 的棘轮不许。**修法不是放宽棘轮**，而是把 `Once` 独立成顶层模块 `crate::once`：
+它只依赖 `core`、不在任何环里，`pci -> once` 是一条环外单向边。这条弯路留着，
+因为"往 `sync` 里加一个原语"看起来天经地义，而在这个仓库里会直接撞门禁。
+
+### once
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U4 | 55 | `unsafe impl<T: Send + Sync> Sync for Once<T> {}` （发布/读取的语义由 `state` 的 Acquire/Release 表达）|
+| U2 | 71 | `Some(unsafe { (*self.v.get()).assume_init_ref() })` （`get`：读到 `ONCE_READY` 之后构造 `&T`）|
+| U2 | 99 | `unsafe { (*self.v.get()).write(v) }` （`init`：CAS 抢到 `EMPTY→BUSY` 之后写入）|
+
+**为什么这 3 处值得单独立一个模块**：`bus/acpi` 与 `bus/pci` 原有 13 处
+`UnsafeCell` + `unsafe impl Sync`，每处都要人肉证明"这里真的没有并发写"；
+`Once` 把这条证明**做一次**，之后四个静态量都只是 `Once::new()` / `init` / `get`。
+审计范围从"四张表各自交代"缩成"一个类型交代一次"——这是 ADR-760 反复强调的口径：
+数字只是副产品，缩小审计面才是目标。
 
 ### testing/ktest
 

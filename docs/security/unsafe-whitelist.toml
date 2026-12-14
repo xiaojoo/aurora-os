@@ -306,7 +306,9 @@ U2 = 10
 # 2026-12-14 ADR-760 第五片：`network/socket` 的重传载荷池 `RETX_POOL` 从
 # `UnsafeCell` + `RETX_BUF_LOCK<()>` 改成 `IrqSpinLock<[[u8; TCP_PAYLOAD_MAX]; 192]>`，
 # 3 处清零（Sync 保证、存、取），socket 6 → 3。对账：873-3=870、U4 198-3=195。
-total = 870
+# 2026-12-14 ADR-760 第六片：新增 `Once<T>` 抽象（自身 +3：U4 1、U2 2），
+# 用它把 `bus/acpi` U4 6→0、`bus/pci` U4 7→0。净 −10：870-10=860、U4 195-12=183、U2 217+2=219。
+total = 860
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -318,9 +320,11 @@ U1 = 159
 # 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
 # 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
 # 对账：832+1=833、U2 198+1=199。
-U2 = 217
+# 2026-12-14 ADR-760 第六片：`Once<T>` 自带 2 处 `MaybeUninit` 访问（归 U2：
+# 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
+U2 = 219
 U3 = 13
-U4 = 195
+U4 = 183
 U5 = 235
 U6 = 51
 
@@ -347,17 +351,20 @@ U4 = 9
 U2 = 19
 U3 = 4
 
+# ADR-760 第六片：摘要与表登记表进 `Once<T>`（启动期写一次、之后只读），
+# 两处 `UnsafeCell` 包装 + 两处 `unsafe impl Sync` + 那个手写的 `SUMMARY: AtomicU64`
+# 哨兵全部消失。U4 6 → 0；剩下 1 处是读表的 volatile（U2，本来就属硬件访问）。
 [modules."bus/acpi"]
 U2 = 1
-U4 = 6
 
 [modules."bus/hw"]
 U1 = 6
 U2 = 7
 
+# ADR-760 第六片：ECAM 与设备表进 `Once<T>`，U4 7 → 0。剩下的 3 处是
+# `cfg_read32`/`cfg_write32`/`dev_cfg_read32` 的 volatile 访问（U2，MMIO 本体）。
 [modules."bus/pci"]
 U2 = 3
-U4 = 7
 
 [modules."diag/crash"]
 U6 = 2
@@ -534,9 +541,20 @@ U4 = 7
 # 启动期单线程 init_from_hw 调用，熵池状态由 RANK_RAND(41) 串行化。
 U1 = 2
 
+# ADR-760 第六片：`Once<T>` 没有留在本模块——见 `[modules."once"]` 的说明
+# （留在 `sync` 会让 `pci->sync` 成为环内新边，撞 ADR-044 棘轮）。
+# 本模块的 8 处 U4 一处没变：锁自己的 `UnsafeCell` 与两处守卫取值是这类抽象的固有成本。
 [modules."sync/mod"]
 U1 = 4
 U4 = 8
+
+# ADR-760 第六片新增：`Once<T>`（启动期写一次、之后无锁读）。
+# 3 处 = `unsafe impl Sync`（U4）+ `assume_init_ref`（U2）+ `MaybeUninit::write`（U2）。
+# 用它换掉了 `bus/acpi` 与 `bus/pci` 的 13 处散落断言：**用有单一判据的 3 处
+# 换掉每处都要人肉论证的 13 处**，审计范围从"四处表各自证明"缩成"一个类型证明一次"。
+[modules."once"]
+U2 = 2
+U4 = 1
 
 [modules."testing/ktest"]
 U6 = 1

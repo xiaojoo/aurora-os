@@ -46,24 +46,22 @@ pub struct Info {
     pub absent: usize,
 }
 
-struct TableCell(UnsafeCell<Option<(Info, [Dev; MAX_DEVICES])>>);
-// SAFETY: 只有 BSP 在启动序列里写一次（IF=0），之后全部只读
-unsafe impl Sync for TableCell {}
-static TABLE: TableCell = TableCell(UnsafeCell::new(None));
+/// 枚举结果（`Info` + 设备数组）：**启动期写一次、之后只读**（ADR-760 第六片）。
+///
+/// 改前是 `TableCell(UnsafeCell<Option<...>>)` + `unsafe impl Sync`，
+/// "只有 BSP 在启动序列里写一次（IF=0），之后全部只读"这条前提只写在注释里。
+/// 现在它在 `Once` 的类型里：没有 `init` 就没有写，`get` 一次 Acquire 读、不关中断。
+static TABLE: crate::once::Once<(Info, [Dev; MAX_DEVICES])> = crate::once::Once::new();
 
 /// ECAM 区域与内核同寿命（它是设施，不是某次申请的资源），所以这份 `MmioRegion`
 /// 建好后不再被任何人 drop。
-struct EcamCell(UnsafeCell<Option<MmioRegion>>);
-// SAFETY: 同 TABLE
-unsafe impl Sync for EcamCell {}
-static ECAM: EcamCell = EcamCell(UnsafeCell::new(None));
+static ECAM: crate::once::Once<MmioRegion> = crate::once::Once::new();
 
 const CAM_ADDR: u16 = 0x0CF8;
 const CAM_DATA: u16 = 0x0CFC;
 
 fn ecam_va() -> Option<u64> {
-    // SAFETY: 见 EcamCell
-    unsafe { (*ECAM.0.get()).as_ref().map(|r| r.base()) }
+    ECAM.get().map(|r| r.base())
 }
 
 /// 读一个配置 DWORD。不存在的 BDF 读到 0xFFFF_FFFF 是**架构行为**，不是故障：
@@ -104,18 +102,14 @@ fn cfg_write32(bus: u32, dev: u32, func: u32, reg: u32, v: u32) {
 }
 
 pub fn info() -> Option<Info> {
-    // SAFETY: 见 TABLE
-    unsafe { (*TABLE.0.get()).as_ref().map(|(i, _)| *i) }
+    TABLE.get().map(|(i, _)| *i)
 }
 
 pub fn dev(i: usize) -> Option<Dev> {
-    // SAFETY: 见 TABLE
-    unsafe {
-        (*TABLE.0.get())
-            .as_ref()
-            .and_then(|(_, d)| d.get(i).copied())
-            .filter(|x| x.vendor != 0)
-    }
+    TABLE
+        .get()
+        .and_then(|(_, d)| d.get(i).copied())
+        .filter(|x| x.vendor != 0)
 }
 
 /// 扫一条总线，命中就写进 `out[*next]` 并把游标往前推。
@@ -163,9 +157,12 @@ pub fn init(mcfg_base: Option<u64>, mcfg_bus_start: u16, mcfg_bus_end: u16) -> I
         match MmioRegion::map(pa & !0xFFF, len) {
             Ok(r) => {
                 let va = r.base();
-                // SAFETY: 见 EcamCell
-                // 放进静态里就再也不取出来：它没有被 drop 的路径
-                unsafe { *ECAM.0.get() = Some(r) };
+                // 放进 `Once` 就再也不取出来：它没有被 drop 的路径。
+                // 若已有 ECAM（只可能是重复 init），新的 `r` 由这里返回的 Err 带回来并 drop，
+                // 只解除本次新映射，旧的那份仍在——所以这条分支是安全的。
+                if ECAM.init(r).is_err() {
+                    crate::log_warn!("pci: ECAM 已初始化，忽略第二次映射");
+                }
                 backend = Backend::Ecam;
                 crate::log_info!("pci: ECAM pa={:#x} va={:#x} span={} MiB", pa, va, span);
             }
@@ -199,8 +196,9 @@ pub fn init(mcfg_base: Option<u64>, mcfg_bus_start: u16, mcfg_bus_end: u16) -> I
 
     let n = next;
     let info = Info { backend, va: ecam_va().unwrap_or(0), n, truncated: n >= MAX_DEVICES, absent };
-    // SAFETY: 见 TABLE
-    unsafe { *TABLE.0.get() = Some((info, out)) };
+    if TABLE.init((info, out)).is_err() {
+        crate::log_warn!("pci: 设备表已初始化，第二次枚举结果未覆盖");
+    }
     info
 }
 

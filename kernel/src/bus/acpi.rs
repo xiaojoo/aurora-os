@@ -239,31 +239,23 @@ pub struct Summary {
 
 // 解析结果放静态量：ktest 只读，不重复解析（解析本身要碰固件给的内存，跑两次
 // 会得到两次同样的结论却花两倍的风险）。
-static SUMMARY: AtomicU64 = AtomicU64::new(0); // 仅作 ready 的存在性哨兵，正体在 SUM_CELL
+//
+// ADR-760 第六片：改前是 `SumCellSync(UnsafeCell<SumCell>)` + `unsafe impl Sync`，
+// 外加一个 `SUMMARY: AtomicU64` 当 ready 哨兵——那是**手写的两态发布**，两处得同时维护。
+// 现在哨兵由 `Once` 自己带（内部一次 Acquire 读），`SUMMARY` 这个名字退化成"槽"本身。
+static SUMMARY: crate::once::Once<Summary> = crate::once::Once::new();
 static UNMAPPED_READS: AtomicUsize = AtomicUsize::new(0);
-
-#[derive(Clone, Copy)]
-struct SumCell {
-    inner: Option<Summary>,
-}
-struct SumCellSync(UnsafeCell<SumCell>);
-// SAFETY: 与 mm::State 同一条前提——单核 + IF=0 阶段写入一次、之后只读。
-unsafe impl Sync for SumCellSync {}
-static SUM_CELL: SumCellSync = SumCellSync(UnsafeCell::new(SumCell { inner: None }));
 
 #[inline]
 fn sum_set(s: Summary) {
-    // SAFETY: 见 SumCellSync——单核启动阶段，写入发生在任何并发读者出现之前。
-    unsafe { (*SUM_CELL.0.get()).inner = Some(s) };
-    SUMMARY.store(1, Ordering::Release);
+    // 已就绪说明 init 被调了两次（只可能是用例误用）：保留第一次的结果。
+    if SUMMARY.init(s).is_err() {
+        crate::log_warn!("acpi: 摘要已初始化，第二次解析结果未覆盖");
+    }
 }
 
 pub fn summary() -> Option<Summary> {
-    if SUMMARY.load(Ordering::Acquire) == 0 {
-        return None;
-    }
-    // SAFETY: 上面已确认 ready 标志置位，此后本文件不再写 SUM_CELL
-    unsafe { (*SUM_CELL.0.get()).inner }
+    SUMMARY.get().copied()
 }
 
 pub fn unmapped_reads() -> usize {
@@ -485,9 +477,10 @@ pub fn init(rsdp_va: u64) -> Result<Summary, AcpiError> {
     s.tables = n;
     // 把整份登记表留在静态量里（见 REFS 的注释）：之后只有 Summary 的派生字段被
     // init 消化，但用例需要逐张复核签名与校验和。
-    for i in 0..n {
-        // SAFETY: 见 RefsCell——此刻仍是单核启动阶段，写完后本文件不再写
-        unsafe { (*REFS.0.get())[i] = refs[i] };
+    // ADR-760 第六片：整份构造一次交出去，不再逐个下标写（`refs` 是 Copy，下面的
+    // 遍历用的是同一份值的副本）。
+    if REFS.0.init(refs).is_err() {
+        crate::log_warn!("acpi: 表登记表已初始化，第二次解析结果未覆盖");
     }
     for r in refs.iter().flatten() {
         if !r.checksum_zero {
@@ -1346,18 +1339,18 @@ fn parse_mcfg(t: &TableRef) -> Result<(u64, u16, u16), AcpiError> {
 /// "固件给了 20 张表、我只认得 4 张"的情况下把签名列出来——只留派生字段就说不清
 /// 剩下那 16 张是什么。
 #[repr(C, align(64))]
-struct RefsCell(UnsafeCell<[Option<TableRef>; MAX_TABLES]>);
-// SAFETY: 与 mm::State 同一条前提（单核 + IF=0，init 一次、之后只读）
-unsafe impl Sync for RefsCell {}
-static REFS: RefsCell = RefsCell(UnsafeCell::new([None; MAX_TABLES]));
+struct AlignedRefs(crate::once::Once<[Option<TableRef>; MAX_TABLES]>);
+// ADR-760 第六片：`Once` 自带发布/读取的语义，这里不再需要 `UnsafeCell` + `Sync` 断言；
+// 外面那层 `AlignedRefs` 只为保留原来的 64 字节对齐（静态量用它避免跨缓存行）。
+static REFS: AlignedRefs = AlignedRefs(crate::once::Once::new());
 
 pub fn table(i: usize) -> Option<TableRef> {
     let n = summary().map(|s| s.tables).unwrap_or(0);
     if i >= n {
         return None;
     }
-    // SAFETY: 见 RefsCell；n 由已置位的 Summary 给出，读的是 init 期间写满的槽位
-    unsafe { (*REFS.0.get())[i] }
+    // n 由已发布的 Summary 给出，读的是 init 期间整份写好的槽位
+    REFS.0.get().and_then(|t| t[i])
 }
 
 /// 4 字节签名按大端打包成 u32：日志里 `APIC` 打成 `0x41504943`，肉眼可对照规范。

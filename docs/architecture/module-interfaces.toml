@@ -570,6 +570,31 @@ unsafe_scope = ["sync/mod:U1,U4"]
 test_targets = ["t_lock_reentry_must_escalate", "t_open_lock_defer"]
 status = "部分落地"
 
+# ADR-760 第六片：`Once<T>`（启动期写一次、之后无锁读）。
+#
+# **为什么单独成模块而不是并进 `sync`**：`pci` 与 `sync` 已经在同一个强连通分量里
+# （见 `baseline.known_scc` 的第一项），`pci` 一旦用 `sync::Once`，`pci->sync` 就是
+# 一条**环内新边**，被 ADR-044 的棘轮当场拒绝（实测红过一次）。
+# 本模块只依赖 `core`、不在任何环里，所以 `pci -> once` 是环外单向边——
+# 这与 `display` 段"宁可另立模块也不把 `pci->memory` 顶上去"是同一条判断。
+[modules."once"]
+module_id = "once"
+owner = "sync"
+layer = "core"
+source_modules = ["once"]
+public_api = ["once::Once"]
+allowed_callers = ["pci"]
+dependencies = []
+forbidden_dependencies = ["storage", "display", "input", "sched", "network"]
+known_violations = []
+context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP"]
+error_classes = ["A"]
+resource_ownership = "无自有资源：只持有一个 `T` 的值与一个三态原子；不分配、不映射、不注册。"
+error_policy = "重复 `init` 返回 `Err(v)` 把值还给调用方，不静默丢弃、不 panic。"
+unsafe_scope = ["once:U2,U4"]
+test_targets = []
+status = "已落地"
+
 # S6a（ADR-083）：显示子系统。第一片只有帧缓冲窗口，没有字体、没有 fbcon。
 # 为什么不并进 pci：frame 不是 PCI 设备（它拿的是 Limine memmap 里那段物理区间），
 # 挂进 pci 会让那条边多出 pci->boot，并把 pci->memory 的引用棘轮从 9 顶到 12（棘轮只许减）。
@@ -867,14 +892,18 @@ public_api = [
   "hw::MmioRegion",
 ]
 allowed_callers = ["arch", "diagnostics", "display", "driver", "input", "integration", "sched"]
-dependencies = ["memory"]
+# ADR-760 第六片：ECAM / 设备表 / ACPI 摘要 / 表登记表改用 `crate::once::Once`。
+dependencies = ["memory", "once"]
 forbidden_dependencies = ["storage"]
 known_violations = []
 context = ["BOOT", "KERNEL"]
 error_classes = ["A", "B"]
 resource_ownership = "PCI 枚举快照、BDF、BAR 描述、能力结构解析结果、总线访问后端；ACPI 固定表快照。"
 error_policy = "非法 BDF/越界 → None/Err；枚举只描述设备，不猜设备类型。"
-unsafe_scope = ["bus/pci:U2,U4", "bus/acpi:U2,U4", "bus/hw:U1,U2"]
+# 2026-12-14（ADR-760 第六片）：`bus/pci` 与 `bus/acpi` 的 U4 已清零——ECAM、设备表、
+# ACPI 摘要与表登记表都进了 `sync::Once<T>`（启动期写一次、之后无锁读）。
+# 剩下的是 MMIO 本体的 volatile 访问（U2）与端口 asm（U1）。
+unsafe_scope = ["bus/pci:U2", "bus/acpi:U2", "bus/hw:U1,U2"]
 test_targets = ["t_pci_config", "t_irq_probe", "t_acpi_tables_and_checksums", "t_acpi_madt_shape", "t_acpi_fadt_and_mcfg", "t_acpi_fadt_offsets", "t_acpi_mcfg_segments", "t_mp_agrees_with_madt", "t_madt_offsets_synthetic", "t_apic_handoff_state", "t_rsdp_signature_at_virtual_addr"]
 status = "部分落地"
 

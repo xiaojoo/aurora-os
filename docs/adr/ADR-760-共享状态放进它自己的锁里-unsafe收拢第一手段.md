@@ -143,12 +143,64 @@ body(g.get())
 已按事实补登记。这说明 `check-module-interfaces` 只抓"登记了但源码算不出来"（虚报），
 **抓不到漏登记**——反向对账还得靠 `check-unsafe` 的模块数与 census 表逐段比。
 
+**第六片 `sync::Once<T>` + `bus/acpi` + `bus/pci`（新抽象，U4 13 → 0，抽象自身 +3）**
+
+这一片和前面五片性质不同：不是"把数据放进已有的锁"，而是**先写一个抽象再迁**。
+`bus/acpi` 的摘要（`SumCellSync` + 一个手写的 `SUMMARY: AtomicU64` 哨兵）与表登记表
+（`RefsCell`），`bus/pci` 的 ECAM（`EcamCell`）与设备表（`TableCell`），四块都是
+**启动期写一次、之后只读**。给它们配 `IrqSpinLock` 是错的：读侧出现在 probe、syscall、
+日志里，每次读都 `cli` + 自旋，代价与语义都不对。
+
+`Once<T>` 的形状：
+
+```text
+state: AtomicU8       // 0 空 → 1 正在写 → 2 就绪
+v:     UnsafeCell<MaybeUninit<T>>
+```
+
+- `init(v)`：CAS `EMPTY→BUSY` 抢唯一写者 → `write` → `Release` 置 `READY`。
+  **已就绪返回 `Err(v)`**，不静默丢弃——"重复初始化"在启动编排里是值得看见的事实
+  （与 `driver::register` 回 `false` 同律）。若别人正在写，自旋等它落地再回 `Err`。
+- `get()`：一次 `Acquire` 读，`READY` 才构造 `&T`。**无锁、不关中断**，
+  所以可以出现在 ISR 里（这与 `irq/mod` 那种"ISR 无锁读"不冲突：那里是无锁读写同一张表，
+  这里是无锁读 + 单次发布）。
+- 不实现 `Drop`、永不重置：`T` 随 static 活到关机。给了个 `#[cfg(ktests)] reset_for_test`
+  供用例之间清槽。
+
+**它第一次被写进了 `sync/mod.rs`，然后被门禁打回**：`check-module-interfaces` 报
+`环内新边 pci->sync（站点 5）未登记棘轮`——`pci` 与 `sync` 本来就在同一个强连通分量里
+（`baseline.known_scc` 的第一项），所以 `pci` 用 `sync::Once` 等于给这个环加一条边，
+而 ADR-044 的棘轮写着"环内引用只许减不许增"。
+
+修法有两條，选的是第二条：
+1. 放开棘轮，登记 `"pci->sync" = 5`。**不选**：那条棘轮是"消环进度"的唯一守门人，
+   为一个 90 行的类型破例，下一次就会为别的破例。`display` 段早就写过同样的判断
+   （"挂进 pci 会让那条边多出 pci->boot，并把 pci->memory 的棘轮从 9 顶到 12"）。
+2. `Once` 独立成顶层模块 `crate::once`：只依赖 `core`、不在任何环里，
+   `pci -> once` 是**环外单向边**（门禁明写"环外的一条向边不套棘轮"）。
+
+落地：
+- `bus/acpi`：`static SUMMARY: Once<Summary>`（那个 `AtomicU64` 哨兵整个删掉，哨兵由
+  `Once` 自己带）；`#[repr(C, align(64))] AlignedRefs(Once<[Option<TableRef>; MAX_TABLES]>)`
+  ——外层包装只为保住原来的 64 字节对齐。登记表改成**整份** `init(refs)`（`refs` 是 `Copy`，
+  之后遍历用副本），不再逐个下标写。
+- `bus/pci`：`static TABLE: Once<(Info, [Dev; MAX_DEVICES])>`、`static ECAM: Once<MmioRegion>`。
+  读侧 `TABLE.get().map(|(i, _)| *i)` 与 `ECAM.get().map(|r| r.base())`，零 unsafe。
+  这里有一个必须写下来的细节：`MmioRegion` **drop 即解映射**，所以重复 `init` 时
+  `Once` 归还的 `Err(r)` 会被 drop——那只解除**本次新建**的映射，旧的那份仍在，安全。
+  已按此在代码里加了注释与 `log_warn`，因为下一个人很容易以为"Err 丢掉就没事"。
+- 对账：`total 870 → 860`、`U4 195 → 183`、`U2 217 → 219`。
+  **计数上升的 3 处是有意的**：`Once` 自身 1 处 `Sync` 断言 + 2 处 `MaybeUninit` 访问
+  （census 把它们归 U2，因为形状是"从指针写/取一个已确定地址的对象"）。
+  用 3 处**有单一判据**的 unsafe 换掉 13 处**每处都要人肉论证**的 unsafe，这是净收益，
+  也正是 ADR-760 开头那句"目标不是数字本身，而是缩小审计范围"。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
 |---|---|---|
-| 启动期写一次、之后只读（Limine 响应、ACPI 引用、PCI ECAM、钩子表） | `Once<T>`（内部留 1 处 unsafe） | 之后每次读都关中断取锁，代价与语义都不对 |
-| 每 CPU 一份（sched/smp/apic 状态） | `PerCpu<T>` / `cpu_local!` | 一把锁会把并行读变成串行 |
+| 启动期写一次、之后只读（Limine 响应、ACPI 引用、PCI ECAM、钩子表） | `Once<T>`（内部 3 处 unsafe，**已落地**：第六片） | 之后每次读都关中断取锁，代价与语义都不对 |
+| 每 CPU 一份（sched/smp/apic 状态） | `PerCpu<T>` / `cpu_local!`（**还没写**） | 一把锁会把并行读变成串行 |
 | 崩溃现场、capture 内核（故意不拿锁） | 保留，归 U6 | 拿锁就可能死锁在崩溃路径上 |
 
 ### 2.3 边界：这一系列不许碰的三块
@@ -214,15 +266,20 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
     `check-pkg-manifest` 双双红。修法是 `git checkout -- kernel/fixtures` 后用**默认环境**
     重建（关增量的产物与仓库基线不是同一种字节）。这条已写进本 ADR，因为它是这一片真实踩的坑，
     与"夹具必须与当前工具链产物逐字节一致"是同一件事的两面。
-- **五片合计的读数（2026-12-14 收口）**：
-  - `aurora.py check` → **56/56、rc=0**（`build/check-retxpool2-20261214.log`）；
+- **六片合计的读数（2026-12-14 收口）**：
+  - `aurora.py check` → **56/56、rc=0**（`build/check-once2-20261214.log`；第一次跑时
+    `check-module-interfaces` 红在"环内新边 pci->sync"，见下面第六片那条弯路）；
   - `run --features handles` → `判定=PASS`、`ktests: total=166 passed=166 failed=0`，
-    串口 `build/run-26268.log`；重传池三条用例逐条 ok：
-    `t_tcp_retx` / `t_retx_payload` / `t_tcp_retx_queue`（`t_retx_payload` 的第 3 格就是
-    "长度不符必须拿不到数据"的负样本，正好覆盖本次改造的存/取两侧）；
-  - `run`（默认档）→ `判定=PASS`、`ktests: total=108 passed=108 failed=0`（`build/run-26269.log`）；
-  - 口径：全 workspace unsafe **933 → 870**、U4 **258 → 195**（五片合计 −63 / −63，
-    其中 U4 占全部降幅）。
+    串口 `build/run-26272.log`；`t_pci_config` 与五条 `t_acpi_*` 全 ok
+    （这一片改的正是它们读的那四个静态量）；第五片的重传池三条也仍在其中；
+  - `run`（默认档）→ `判定=PASS`、`ktests: total=108 passed=108 failed=0`（`build/run-26273.log`）；
+  - 口径：全 workspace unsafe **933 → 860**、U4 **258 → 183**、U2 **217 → 219**
+    （六片合计 −73 / −75 / +2）。U2 的 +2 是 `Once` 自己的 `MaybeUninit` 存取，见第六片。
+
+- **负样本三（第六片，与结构有关而不是计数）**：新原语放进 `sync` 看起来天经地义，
+  但 `pci` 与 `sync` 同在一个 SCC，`pci -> sync` 直接撞 ADR-044 棘轮。修法是**把原语搬到
+  环外**（`crate::once`），不是放宽棘轮。这条已写进 `once.rs` 的文件头——
+  下一个人想"顺手放进 sync"时会先看到它。
 
 ## 6 迁移与回滚
 
@@ -232,9 +289,7 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
 
 ## 7 未决
 
-1. **首批剩余模块**：`filesystem/vfs_ro`（0，已清）、`time/timer`（0，已清）、
-   `filesystem/block_io`（0，已清）、`filesystem/block_notify`（0，已清）之后，
-   实测**"锁已在、数据在锁外"这一类已经用尽**。剩下的都是有别的形状：
+1. **剩下那些模块的形状已经枚举完，且都不属于"机械迁移"**：
    - `driver/mod`（U4 17）：`DriverCtx::mmio_of` 返回抹平生命周期的 `&'a MmioEntry`，
      锁一加引用就出不来 ⇒ 需要返回快照，属 API 形状变更；
    - `irq/mod`（9）：SAFETY 明写"读表方 `dispatch` 在 ISR 里只读函数指针并原子自增"，
@@ -242,10 +297,13 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
    - `network/arp_table`（6）、`security/cred`（7）：**当前完全无锁**（"单核初期内核、
      调用点都在内核串行上下文"），改它们等于给无锁表加锁并新增锁序风险，是决策不是迁移；
    - `display/frame`（15）：`static mut` + volatile 双缓冲，形状不同；
-   - `bus/pci`（7）、`bus/acpi`（6）：等 `Once<T>`（第 2 条）。
-   也就是说：**下一片必须先有 `Once<T>` 或先做一次 API 形状决策，纯机械的没有了。**
-2. **`Once<T>` / `PerCpu<T>` 两个抽象还没有**：它们要新写，且应放进 host crate 让既有 miri job
-   直接检查（本片只解决了"有锁"的那一类）。
+   - `sched/mod`、`memory/mm`、`arch/trap`：硬约束 1 禁改。
+   已清的：`filesystem/*`（四块全 0）、`time/timer`、`network/socket`（U4 只剩 `SocketTcp` 3）、
+   `bus/acpi`（U4 0）、`bus/pci`（U4 0）。
+2. **`Once<T>` 已落地，但 `PerCpu<T>` 还没有**：`arch/x86_64/smp`（12）与 sched/apic 的
+   每 CPU 状态等它。`Once<T>` 目前只有行为覆盖（`t_pci_*` / `t_acpi_*` 读的都是发布后的值），
+   **还没有并发负样本**：要真验"C* 与 2/3"的发布语义，得把它搬进 host crate 让既有 miri job 跑，
+   而它现在依赖 `crate::sync` 的 `cpu_slot` 之外什么也不依赖——搬起来不难，属下一片。
 3. **MMIO 类型化（`Mmio<T>`）、字节结构 `FromBytes`、`arch/instructions.rs` 集中包装**：
    都还没做，各自需要独立 ADR/切片；`memory/mm` 的 105 处要等这些前置。
 4. **`check-unsafe` 还没有"只许减少"的棘轮**：现在是双向精确对账（增一处也红），
