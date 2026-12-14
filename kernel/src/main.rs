@@ -1423,6 +1423,20 @@ fn run_ktests_and_finish() -> ! {
             && sw.vmos == 0 && sw.handles == 0
     });
     crate::log_info!("ktests: total={} passed={} failed={} table_invalid={}", s.total, s.passed, s.failed, s.table_invalid);
+    verdict_and_exit(s)
+}
+
+/// `ktest::run_all` 返回之后的全部收尾：读数、判定、交付退出码。
+///
+/// **为什么单独一个函数**（ADR-760 第三十五片）：第三十四片量到用例链的深栈是
+/// 42 KB，而这条函数的帧独占 12,376 字节（三个 `sub rsp, 4096` 的 stack probe +
+/// 88）。那 12 KB 里绝大多数是判定段的局部量（`apic::counts()` 的 `irq` 数组、
+/// 各 `*_stats()` 的返回结构、几十个 `format_args!` 实参），它们在跑用例时一个都
+/// 还没用上，**却整段压在用例头顶**。拆开之后用例链只承担前半段的帧。
+///
+/// 拆出来的这一半照样可以很深 —— 但它跑在 `run_all` **返回之后**，不再叠在用例
+/// 的深栈上，所以对「用例会不会踩穿」没有贡献。
+fn verdict_and_exit(s: ktest::Summary) -> ! {
     // §9.6 的账本：开机到现在看过几次心跳、报过几次、处置过几次。处置次数今天必须是 0，
     // 它变成非 0 的那一天就是"把核摘线"真的实现了的那一天（在那之前它只是个计数器）。
     let (wd_samples, wd_windows, wd_events, wd_mask, wd_actions) = watchdog::stats();

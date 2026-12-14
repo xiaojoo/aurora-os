@@ -1535,6 +1535,7 @@ layer = "integration"
 source_modules = ["testing/ktest", "ktests", "ktests/common"]
 public_api = [
   "ktest::KTest",
+  "ktest::Summary",
   "ktest::run_all",
 ]
 allowed_callers = ["integration"]
