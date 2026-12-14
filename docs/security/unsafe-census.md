@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 775 处。U1 159 · U2 203 · U3 4 · U4 123 · U5 235 · U6 51
+总计 768 处。U1 155 · U2 203 · U3 4 · U4 120 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -82,19 +82,30 @@
 > `AtomicUsize`（`0` 作 `None` 哨兵，与第十九片 `ARM` 同一招式）。
 > 抽象自身 +3（`percpu` 的 `Sync` impl、`try_get`、`set`），故净 −3。
 > 对账：778−3=775；U2 199+4=203、U4 130−7=123。
+>
+> **2026-12-14（ADR-760）第二十一片：`cli`/`sti`/`hlt` 收进 `arch/x86_64/instructions`**：
+> 三条指令各包一次安全函数，`apic` 与 `smp` 的 8 处 asm 全部变成普通调用。
+> 同片把 `apic` 的 `STATE_COPY`（`UnsafeCell<Option<State>>` + `unsafe impl Sync`
+> + 一个 `AtomicU64` 存在性哨兵）换成 `Once<State>`——"写一次""之后只读"
+> "初始化了没有"本来是一件事，不该由三个东西分别表达。
+> 这一片的产物不是"少了几处"，而是**这 8 处从此只在这一个文件里被审计**：
+> `instructions.rs` 没有状态、没有锁、没有指针，`nomem, nostack` 三条都在
+> 一次屏幕内看得完。
+> `apic` 9 → 2、`smp` 11 → 7、`instructions` 自身 4，净 −7。
+> 对账：775−7=768；U1 159−4=155、U4 123−3=120。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
-| U1 | 架构入口与特殊寄存器 | 159 |
+| U1 | 架构入口与特殊寄存器 | 155 |
 | U2 | 页表、物理内存与 MMIO | 203 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 123 |
+| U4 | 并发共享状态与 UnsafeCell | 120 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：454 处（产品路径 391 + ktests 63）。
-> 这份分解与上表对得上：775 − 321（`user/*`）− 63（`ktests`）= 391。
+> 仅 `kernel/src` 的口径要另算：447 处（产品路径 384 + ktests 63）。
+> 这份分解与上表对得上：768 − 321（`user/*`）− 63（`ktests`）= 384。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -172,19 +183,43 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 | U4 | 83 | `unsafe { *HOOKS.0.get() = h; } } ` |
 | U4 | 88 | `unsafe { &*HOOKS.0.get() } }` |
 
+### arch/x86_64/instructions
+
+4 处（第二十一片新增）。全文件就是四条 `pub fn`，一条指令一个：
+
+```rust
+pub fn cli()      { unsafe { asm!("cli",  options(nomem, nostack)) } }   // ①
+pub fn sti()      { unsafe { asm!("sti",  options(nomem, nostack)) } }   // ②
+pub fn hlt()      { unsafe { asm!("hlt",  options(nomem, nostack)) } }   // ③
+pub fn cli_hlt()  { unsafe { asm!("cli", "hlt", options(nomem, nostack)) } }  // ④
+```
+
+**为什么这三条是"安全函数"而不是 `unsafe fn`**：它们都只动 `EFLAGS.IF` 或让出 CPU，
+不读写调用方的内存、不改栈、不需要任何指针前提。危险的从来不是"执行 cli"，
+而是"在错误的地方执行 cli"——那是调用方的时序契约（比如"持锁期间不能开中断"），
+类型签名管不了，写成 `unsafe fn` 只会把 8 个调用点各染一个 `unsafe`，
+一处都保护不到。
+
+④ `cli_hlt` 是 ①③ 的原子组合：单写成 `cli(); hlt();` 会留一个"中断被打开、
+hlt 还没执行"的窗口（`sti` 后紧跟 `hlt` 有一个一代 CPU 的既有语义在兜底，
+但用手写顺序表达不如用一条函数名表达）。
+
+**没有收进来的**：`invlpg`、CR 寄存器、MSR、`xsetbv`——它们改的是全局状态
+（页表缓存、控制寄存器、型号寄存器），"什么时候调、参数对不对"决定正确性，
+继续留 `unsafe fn`，并且继续留在 `arch/x86_64/cpu.rs`、`memory/mm.rs`、`fpu.rs` 里。
+
 ### arch/x86_64/apic
+
+2 处（第二十一片，9 → 2）。剩下的都是 MMIO：
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 280 | `unsafe { *STATE_COPY.0.get() } } else { None` |
-| U4 | 288 | `unsafe impl Sync for StateCell {} static STATE_COPY: StateCell = StateCell(core::cell::UnsafeCell::new(None));` |
-| U2 | 295 | `unsafe { core::ptr::read_volatile((base + off) as *const u32) } } ` |
-| U2 | 301 | `unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) }; } ` |
-| U4 | 401 | `unsafe { *STATE_COPY.0.get() = Some(s) }; STATE.store(1, Ordering::Release); Ok(s)` |
-| U1 | 685 | `unsafe { core::arch::asm!("sti", options(nomem, nostack)) }; } ` |
-| U1 | 691 | `unsafe { core::arch::asm!("cli", options(nomem, nostack)) }; if slot < crate::arch::x86_64::cpu::MAX_CPUS { CP` |
-| U1 | 717 | `unsafe { core::arch::asm!("sti", options(nomem, nostack)) }; } let r = f();` |
-| U1 | 722 | `unsafe { core::arch::asm!("cli", options(nomem, nostack)) }; CPU_IF[slot].store(false, Ordering::Release); }` |
+| U2 | 303 | `unsafe { core::ptr::read_volatile((base + off) as *const u32) } } ` |
+| U2 | 309 | `unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) }; } ` |
+
+这两处等的不是本片，是方案 2 的 `Mmio<T>`——而且它得是 **arch 自己的**一层，
+不能借 `bus/hw` 的 `MmioWindow`：`bus` 依赖 `arch`（端口 I/O、APIC 都在 arch 侧），
+反着来就是环。
 
 ### arch/x86_64/cpu
 
@@ -215,7 +250,7 @@ unsafe impl<T: Send, const N: usize> Sync for PerCpu<T, N> {}   // ①
 
 ### arch/x86_64/smp
 
-17 → 11（第二十刀）。两个静态量，两种形状，各用各的：
+17 → 11（第二十刀）→ 7（第二十一片）。两个静态量，两种形状，各用各的：
 
 ```rust
 static AP_ARGS: [ApBootCell; MAX_CPUS] = ...;      // UnsafeCell 数组 + unsafe impl Sync
@@ -235,14 +270,17 @@ static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe
 `AtomicUsize`，`0` 作 `None`（`fn` 指针不可能是 0），写 `Release`、读 `Acquire`。
 剩下的一处 unsafe 是 `usize` → `fn()` 的转换。
 
-剩下 11 处各有各的理由，都不在这一片的射程里：
+剩下 7 处各有各的理由：
 
 | 形状 | 处数 | 为什么不改 |
 | --- | --- | --- |
-| `asm!("hlt"/"cli"/"cli hlt")` | 5 | 方案 3 的活（`arch/instructions.rs`），不在这一片 |
-| `RACE` 的 volatile 读/写/清 | 4 | **故意**用 volatile 制造丢数，改原子会破坏用例语义 |
+| `RACE` 的 `unsafe impl Sync` + 读/写/清 volatile | 4 | **故意**用 volatile 制造丢数，改原子会破坏用例语义 |
 | `ap_entry_gate` 读汇编符号 | 1 | 方案 3：包成 `fn ap_entry_addr()` 之后调用处就没了，但它本来就只此一处 |
 | `limine::release_mp_cpu` | 1 | extern fn，无法消；能消的是它的实参（已改成 `slot_ptr`） |
+| `transmute::<usize, fn()>`（`AP_ROLE` 读回） | 1 | 方案 3 第 4 条：改成存编号再查 const 表，要动相位协议，单独一片 |
+
+`asm!("hlt"/"cli"/"cli hlt")` 那 4 处已清零（第二十一片），调用点现在是
+`instructions::hlt()` / `instructions::cli()` / `instructions::cli_hlt()`。
 
 ### arch/x86_64/trap
 

@@ -18,6 +18,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::acpi::Madt;
+use crate::arch::x86_64::instructions;
+use crate::once::Once;
 use crate::mm::{self, ModuleId};
 
 pub const MOD_APIC: ModuleId = ModuleId(11);
@@ -104,7 +106,7 @@ pub struct State {
     pub timer_rte: u8,
 }
 
-static STATE: AtomicU64 = AtomicU64::new(0); // 0 = 未初始化，只当存在性哨兵
+
 static LAPIC_VA: AtomicU64 = AtomicU64::new(0);
 static IOAPIC_VA: AtomicU64 = AtomicU64::new(0);
 
@@ -281,22 +283,18 @@ pub fn cpu_ticks_all() -> [usize; crate::arch::x86_64::cpu::MAX_CPUS] {
 }
 
 pub fn is_initialized() -> bool {
-    STATE.load(Ordering::Acquire) != 0
+    STATE_COPY.is_ready()
 }
 
 pub fn state() -> Option<State> {
-    if is_initialized() {
-        // SAFETY: 见 StateCell——init 只在启动期单核跑一次，之后本函数只读
-        unsafe { *STATE_COPY.0.get() }
-    } else {
-        None
-    }
+    STATE_COPY.get().copied()
 }
 
-struct StateCell(core::cell::UnsafeCell<Option<State>>);
-// SAFETY: 单核 + IF=0 的启动阶段写入一次，之后只读（与 mm::State 同一条前提）
-unsafe impl Sync for StateCell {}
-static STATE_COPY: StateCell = StateCell(core::cell::UnsafeCell::new(None));
+/// ADR-760 第二十一片：原来是 `StateCell(UnsafeCell<Option<State>>)` + `unsafe impl Sync`
+/// + 一个 `AtomicU64` 存在性哨兵。三样东西一起换成 `Once<State>`：
+/// "写一次"由 `Once` 的 CAS 保证，"之后只读"由 Release/Acquire 保证，
+/// "初始化了没有"就是 `is_ready()`——不再需要第二个东西来表达同一件事。
+static STATE_COPY: Once<State> = Once::new();
 
 #[inline]
 fn mmio_read32(base: u64, off: u64) -> u32 {
@@ -407,9 +405,9 @@ pub fn init(m: &Madt) -> Result<State, ApicError> {
         timer_gsi: gsi,
         timer_rte: rte,
     };
-    // SAFETY: 见 STATE_COPY
-    unsafe { *STATE_COPY.0.get() = Some(s) };
-    STATE.store(1, Ordering::Release);
+    // `Once` 的唯一写者语义：重复 `init` 会拿回 Err（保留第一次那份），
+    // 与 `get_or_init` 的守卫一致——`init` 本来就只该被调一次。
+    let _ = STATE_COPY.init(s);
     Ok(s)
 }
 
@@ -710,14 +708,12 @@ pub fn open_cpu_window(slot: usize) {
     if slot < crate::arch::x86_64::cpu::MAX_CPUS {
         CPU_IF[slot].store(true, Ordering::Release);
     }
-    // SAFETY: sti 只置 EFLAGS.IF，不访问内存、不动栈
-    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+    instructions::sti();
 }
 
 /// AP 停机时把窗口关回去（立牌 + `cli`），与 `open_cpu_window` 成对。
 pub fn close_cpu_window(slot: usize) {
-    // SAFETY: cli 只清 EFLAGS.IF
-    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    instructions::cli();
     if slot < crate::arch::x86_64::cpu::MAX_CPUS {
         CPU_IF[slot].store(false, Ordering::Release);
     }
@@ -742,13 +738,11 @@ pub fn with_interrupts<T>(f: impl FnOnce() -> T) -> T {
     let slot = crate::arch::x86_64::cpu::self_slot();
     if IF_DEPTH[slot].fetch_add(1, Ordering::AcqRel) == 0 {
         CPU_IF[slot].store(true, Ordering::Release);
-        // SAFETY: sti 只置 EFLAGS.IF，不访问内存、不动栈
-        unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+        instructions::sti();
     }
     let r = f();
     if IF_DEPTH[slot].fetch_sub(1, Ordering::AcqRel) == 1 {
-        // SAFETY: cli 只清 EFLAGS.IF，同上
-        unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+        instructions::cli();
         CPU_IF[slot].store(false, Ordering::Release);
     }
     r

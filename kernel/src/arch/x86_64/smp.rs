@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::percpu::PerCpu;
 use crate::{clock, limine, mm, sync, tsc};
-use crate::arch::x86_64::{apic, cpu, trap};
+use crate::arch::x86_64::{apic, cpu, instructions, trap};
 
 /// AP 的入口栈：4 页 + 1 页 guard（与任务栈同一条 §6.4 规则）
 const AP_STACK_PAGES: usize = 4;
@@ -470,7 +470,7 @@ pub extern "C" fn aurora_ap_main(slot: u64, expect_lapic: u64) -> ! {
             DONE[slot].store(p, Ordering::Release);
         }
         // SAFETY: hlt 等到下一个中断（本 CPU 的 tick）为止
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+        instructions::hlt();
     }
     // 10) 停机：先关窗口（立牌 + `cli`）再关定时器，之后不再碰任何共享状态。
     // 顺序是"关牌在前"：换人时读的是牌，牌还写着开而 IF 已经关了，就会出现
@@ -478,7 +478,7 @@ pub extern "C" fn aurora_ap_main(slot: u64, expect_lapic: u64) -> ! {
     apic::close_cpu_window(slot);
     apic::ap_timer_stop();
     // SAFETY: cli 只清 EFLAGS.IF
-    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    instructions::cli();
     AP_STAGE[slot].store(3, Ordering::Release);
     halt_forever()
 }
@@ -486,7 +486,7 @@ pub extern "C" fn aurora_ap_main(slot: u64, expect_lapic: u64) -> ! {
 fn halt_forever() -> ! {
     loop {
         // SAFETY: cli+hlt 是停机惯用法；asm! 没有输出，LLVM 不会把它当纯表达式删掉
-        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+        instructions::cli_hlt();
     }
 }
 
@@ -531,7 +531,7 @@ fn ap_worker() -> ! {
             AP_WORKER_HLT[slot].fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: hlt 停到下一个中断；窗口已开，本地 tick（~10ms）与 resched IPI 都能叫醒。
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+        instructions::hlt();
     }
 }
 

@@ -13,6 +13,11 @@ pub mod cpuid;
 /// 与 `CR4.OSXSAVE`、`XCR0` 一起只描述这台机器的寄存器；
 /// 换人点在哪、什么时候调是 `sched` 的事。这条边界与 `apic`/`cpu` 同一形状。
 pub mod fpu;
+/// ADR-760 第二十一片：`cli`/`sti`/`hlt` 的安全包装。
+///
+/// 它们不访问内存，属于"指令本身安全、什么时候调才不安全"那一类；
+/// 把这些收进来之后，调用点不再写 `unsafe`。
+pub mod instructions;
 #[cfg(feature = "pvclock-probe")]
 pub mod pvclock;
 pub mod smp;

@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十片
+### 2.1 已落地的二十一片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -797,6 +797,57 @@ static AP_ARGS: PerCpu<ApBoot, { cpu::MAX_CPUS }> = PerCpu::new(ApBoot { .. });
 读数：**778 → 775**（U2 199 → 203、U4 130 → 123），`arch/x86_64/smp` 17 → 11。
 净减只有 3——因为抽象自身占了 3 处（`Sync` impl、`try_get`、`set`）。
 
+**第二十一片 指令包成安全函数，`apic` 9 → 2、`smp` 11 → 7**
+
+方案 3 的第一条在这里落地：新建 `arch/x86_64/instructions.rs`，四件事——
+
+```rust
+pub fn cli()     { unsafe { asm!("cli",  options(nomem, nostack)) } }
+pub fn sti()     { unsafe { asm!("sti",  options(nomem, nostack)) } }
+pub fn hlt()     { unsafe { asm!("hlt",  options(nomem, nostack)) } }
+pub fn cli_hlt() { unsafe { asm!("cli", "hlt", options(nomem, nostack)) } }
+```
+
+**为什么不写成 `unsafe fn`**，这是这一片唯一值得争的决定。直觉是"特权指令当然 unsafe"，
+但 `unsafe fn` 的含义是"调用方必须满足本函数写在 `# Safety` 里的前提"。
+这三条指令的前提是什么？不读不写调用方内存、不动栈、不碰任何指针——它们没有任何
+**内存安全**前提。真正危险的是"在错误的地方 `cli`"（例如持锁期间把中断打开，
+或者关中断的时间超出预算），那是**时序契约**，不是内存契约；`unsafe fn` 一点也
+防不住它，只会让 8 个调用点各带一个 `unsafe` 块，让评审在多看 8 处的同时
+对 `unsafe` 这个词更麻木。
+
+这是本 ADR 第一次**把 unsafe 的数量往上加**（新文件 4 处）换掉 8 处，
+净减只有 4。但它买到的东西不是数字：**这 8 处从此只在一个 40 行的文件里被审计**，
+而那个文件没有状态、没有锁、没有指针。方案 5 说的"缩小审计范围"，这一片是第一个
+真正兑现它的——不是靠减少处数，是靠把同一种指令收进唯一来源。
+
+`cli_hlt` 单独一条而不是让调用点写两行：`cli(); hlt();` 和 `cli; hlt` 在语义上一样，
+但前者多一个"两条指令之间可以插入什么"的问题。函数名把"关中断然后停"变成一件事。
+
+**没有收进来的**：`invlpg`（改页表缓存）、CR 寄存器、MSR、`xsetbv`——它们改全局状态，
+"何时调、参数对不对"决定正确性，继续留 `unsafe fn`，继续留在各自的文件里。
+
+同片还做了一件形状完全不同的事：`apic` 的 `STATE_COPY`。原来是三样东西——
+`UnsafeCell<Option<State>>`、`unsafe impl Sync`、一个 `AtomicU64` 当"初始化了没有"的哨兵：
+
+```rust
+// 之前
+struct StateCell(UnsafeCell<Option<State>>);
+unsafe impl Sync for StateCell {}
+static STATE_COPY: StateCell = StateCell(UnsafeCell::new(None));
+static STATE: AtomicU64 = AtomicU64::new(0);   // 0 = 未初始化
+// 之后
+static STATE_COPY: Once<State> = Once::new();
+```
+
+三样东西说的是同一件事"写一次、之后只读、能问出写没写"。`Once` 内部已经有
+`EMPTY/BUSY/READY` 三态原子，那个额外的 `AtomicU64` 是在 `Once` 之外又实现了一遍
+`is_ready`——**这是本 ADR 反复出现的病的一个变体**：不是"数据在锁外面"，
+而是"同一个事实有两个来源"。两个来源迟早会不一致，而且不一致时没有任何断言会红。
+
+读数：**775 → 768**（U1 159 → 155、U4 123 → 120），`apic` 9 → 2、`smp` 11 → 7、
+`instructions` 新 4。内核 src 454 → 447（产品 391 → 384）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1078,6 +1129,35 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
 
 对账：**778 → 775**、U2 199 → 203、U4 130 → 123。内核 src 457 → 454（产品 394 → 391）。
 
+**第二十一片 `instructions` + `Once<State>`（775 → 768）：这一片的证据要能证明"换了写法没换行为"**
+
+这一片没有任何新类型，全是"等价的另一种写法"——所以判据不是"新抽象对不对"，
+而是"换掉之后，同一批用例的结论有没有变"。
+
+| 档 | 结果 | ELF | 为什么跑它 |
+| --- | --- | --- | --- |
+| 默认 | 108/108 | `9f1e11878d00` | `smp` 的 `hlt`/`cli` 在 AP 引导路径上 |
+| `--features handles` | 166/166 | `e81751027e4a` | 覆盖面最大的一档 |
+| `--features irq-affinity-probe` | 109/109 | `e64324fc5881` | `apic` 的 `sti`/`cli` 就是这片改的 |
+| `--features fbcon-live` | 181/182 | `0b83edba1fcc` | 唯一的 FAIL 是 `t_kbd_inject`，与第十八～二十片同一条 |
+
+三条要看的读数，都在默认档：
+
+- `t_ap_boot_abi -> ok`——`PerCpu` 装 `ApBoot` 的布局没变（本片没碰它，但 `smp` 改了 4 行，要确认没顺手碰坏）；
+- `smp: ap_stages=[2, 2, 2, 0]`——三个 AP 都起来了。这个数字是 `apic::open_cpu_window` /
+  `close_cpu_window` 的调用点走的路径，也就是说 `instructions::sti()` / `cli()`
+  在**真实的 AP 上下文**里跑过，不只是被编译过；
+- `t_if_belongs_to_cpu -> ok`——这条判据专门查"`CPU_IF` 记录的中断开关状态和真实
+  `EFLAGS.IF` 是否一致"。`CPU_IF` 是 `apic` 里跟着 `sti`/`cli` 一起更新的平行数组，
+  改动最可能在这里错位（比如开了中断却忘了置 `CPU_IF[slot]`）。
+
+`fbcon-live` 的 `t_kbd_inject` 依旧是既有问题（宿主 `sendkey` 注入通路收不到按键），
+本片既没有让它变好也没有让它变坏：FAIL 的位置、`stats` 九元组、`窗口内没收到按键`
+的措辞与前几片一字不差。
+
+对账：**775 → 768**、U1 159 → 155、U4 123 → 120。内核 src 454 → 447（产品 391 → 384）。
+`apic` 9 → 2、`smp` 11 → 7、`instructions` 0 → 4（新增）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -1112,6 +1192,10 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
    `cpu` 由调用方给，类型本身不知道"当前 CPU"，于是它能被宿主完整引用。
    **代价写明了**：`get(cpu)` 里"这个 cpu 是不是当前 CPU"验不了，只能靠调用点自律。
    下一步能用它的地方：`arch/x86_64/apic` 的每 CPU 状态；sched 的每 CPU 运行队列在禁改区。
+   第二十一片又给 `Once<T>` 添了一个调用点：`arch/x86_64/apic` 的 `STATE_COPY`
+   （`UnsafeCell<Option<State>>` + `unsafe impl Sync` + `AtomicU64` 哨兵 → 一个 `Once<State>`）。
+   那个哨兵是这条经验的第三个例证：**"同一个事实有两个来源"比"数据在锁外面"更难发现**，
+   因为两边单独看都对，只有它们不一致时才有问题，而没有断言会红。
    `Once<T>` 自身还缺两件：`get_or_init(closure)`（当前调用点都是启动期一次性写，用不上）与
    `Drop`（全是 `static`，掩盖了"泛化到栈上会泄漏 `T`"这件事）；两者都还没做，也还没被需要。
 3. **MMIO 类型化**：第十一片落地了它的**底座** `MmioWindow`（带检查的窗口视图，
