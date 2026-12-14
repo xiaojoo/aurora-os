@@ -13994,7 +13994,8 @@ def do_test(timeout: int) -> int:
     IMAGE.unlink(missing_ok=True)
     ksv, ksrc, kslog = do_run(["fault-stack-overflow"], timeout)
     # 一行写完：`ks_ok = (...)` 那种折行会让门禁把 `ksv == "EXCEPTION"` 误读成赋值。
-    ks_ok = ksv == "EXCEPTION" and "kernel stack overflow" in kslog and "guard=" in kslog and "漂移=" in kslog
+    # 「不该有第二跳」也进判据：片 45 就是靠这条从「嵌套了一个 #DF」变成「一跳就收」。
+    ks_ok = ksv == "EXCEPTION" and "kernel stack overflow" in kslog and "guard=" in kslog and "漂移=" in kslog and "unexpected #DF" not in kslog
     print("=== L4 注入（--features fault-double-free，重复释放必须停机）===")
     IMAGE.unlink(missing_ok=True)
     dv, drc, dlog = do_run(["fault-double-free"], timeout)

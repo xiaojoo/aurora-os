@@ -173,6 +173,10 @@ pub enum StoreError {
     /// version 超过 u32（这一格复用 V1 的 28 字节正文，只有 u32 槽位）——
     /// **显式拒绝，不静默截断**
     VersionTooLarge,
+    /// 现场**故意**没落盘：`#DF`（向量 8）是唯一挂在 IST1 上的向量，而那条栈只有 1 页
+    /// 4 KiB，落盘这条路（块设备 DMA）实测要 2 KiB 以上 —— 在它上面写盘会把自己踩穿，
+    /// 嵌套出第二个 `#DF`，两跳都只剩串口。参见 ADR-760 片 45。
+    SkippedIst,
 }
 
 fn g32(buf: &[u8; SLOT_BYTES], off: usize) -> u32 {

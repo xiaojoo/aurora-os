@@ -41615,3 +41615,10 @@ t_handle_dup_quota 按设计 failed）⇒ 同 ELF 清除，记「抖动已清除
 即卡在 V1 的 `load`/`wait_for_task`）。同一份 ELF `31132d8e283b` 连跑三次全 PASS
 （run-26449/26451/26452），三档水位逐字节相同。与 ADR-735/736 记的"`t_user_sse` 卡在
 VMM 锁"同族；本片未触及 `load`/VMM 锁。真要治，入口是"谁持有 VMM 锁没放"。
+
+**ADR-760 片 45c**：`#DF`（向量 8）从今天起**不写盘** —— 它跑在 4 KiB 的 IST1 上，
+`crash::dump_site` 那条落盘路（块设备 DMA）实测 2 KiB+，在它上面写盘会把自己踩穿，
+嵌套出第二个 `#DF`（片 45 实测，rip 对回 `DriverCtx::dma_do`）。现在只打一行
+`crash: #DF 现场不落盘…` 并返回 `StoreError::SkippedIst`，证据留串口 + 无锁现场表。
+代价：`#DF` 没有盘上记录。补回来的三条路（IST 加到 16 KiB / 切专用崩溃栈要动汇编 /
+保留内存延后落盘 = M7）都还没做，见 ADR-760 §7 未决第 7 条。

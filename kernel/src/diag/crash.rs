@@ -1,5 +1,10 @@
 //! §9.7 的落点：崩溃现场在停机前**尽力落盘**，下次启动读回来报出去。
 //!
+//! 唯一的例外是 `#DF`（向量 8）：它是唯一挂在 IST1 上的向量，那条栈只有 1 页 4 KiB，
+//! 而落盘这条路（块设备 DMA）实测要 2 KiB 以上 —— 在它上面写盘会把自己踩穿，嵌套出
+//! 第二个 `#DF`，两跳都只剩串口。所以 `#DF` 只打印、不碰盘，证据留给串口那一行与无锁
+//! 现场表（ADR-760 片 45 实测）。
+//!
 //! 手册要的是两段式（先进跨重启保留的内存，存储就绪后再持久化）。第一段今天做不了：
 //! 预留内存是否真的跨重启保留，QEMU 上量不出来（§9.7 自己就写了这句），所以这里落的是
 //! "落盘 + 下次启动读回"这一半，内存那一半排在 M7 的硬件矩阵里。载体是 ADR-031 的状态区，
@@ -28,6 +33,9 @@ pub const NO_VECTOR: u8 = 0;
 const KERNEL_HALF: u64 = 0xffff_8000_0000_0000;
 /// §9.2 的级别：能落到这条路径上的都是 L4
 const LEVEL_L4: u32 = 4;
+/// 双重故障的向量号。`trap` 的 `idt_gate` 那侧写着"`v == 8` ⇒ IST1"，两边是同一件事的
+/// 两半：这个数出现在这里，意思是"这条现场跑在 4 KiB 的异常栈上"。
+const DF_VECTOR: u32 = 8;
 
 /// 本次启动是否已经落过崩溃摘要。出口在 `exit::finish` 那一颗**唯一的收口**上：
 /// L4 的调用点会随模块增加（`mm::free_violation`、`heap` 的两处、以后更多），逐点手工挂
@@ -158,6 +166,16 @@ fn wedge_before_disk_write() {
 /// 落一条崩溃摘要。返回写到的槽与 `seq`，判据要用它们。
 /// `cpu` 收 `usize`（槽位的原生形状）而落盘是 u32：槽位数远小于 2^32，收窄放在这一处。
 pub fn dump_site(site: Site, cpu: usize) -> Result<(u8, u64), state_store::StoreError> {
+    // `#DF` 不落盘：见文件头那段。**旗子先立**——`exit::finish` 会调 `ensure_dumped`，
+    // 不立它就会拿着"没有现场"再走一趟 `dump`，把这里省下来的栈又原样花掉。
+    // 也不推进 `STAGE_DUMPSITE_ENTER`：那一格的意思是"进了写盘那一段"，我们没进。
+    if site.vector == DF_VECTOR {
+        DUMPED.store(true, Ordering::Relaxed);
+        crate::log_warn!(
+            "crash: #DF 现场不落盘（IST 栈 4 KiB，块 I/O 路径实测 2 KiB+），只留串口这一行与无锁现场表"
+        );
+        return Err(state_store::StoreError::SkippedIst);
+    }
     // 进度点**不带 site**：现场那五格从此只有**一个写者**——致命入口
     //（`main.rs::exit_fatal_from_exception`，它在任何串口写之前就把向量/错误码/rip/rsp/cr2 写进去了）。
     // 这里原来再写一遍 `Some(site)`，在真路径上是重复（同一个现场写两次），而 `dump_site` 的

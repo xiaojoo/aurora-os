@@ -3495,6 +3495,48 @@ DMA → 取 `driver::Table` 锁），而且这条路最后还被锁序拒了
 （这条路径不在任何通过用例的执行路径上）。686 → 686，`arch/x86_64/trap` 的站点数不变
 （删掉的是一个调用，不是 `unsafe`）。
 
+#### 八、补记：`#DF` 不落盘（片 45c）
+
+裁决"继续"之后做的是选项 1 的替代形态 —— **不在 IST 上做块 I/O**。落点选在
+`crash::dump_site` 入口：`site.vector == 8`（`DF_VECTOR`）就立起 `DUMPED` 旗、打一行
+warn、返回 `Err(StoreError::SkippedIst)`，**不推进** `STAGE_DUMPSITE_ENTER`。
+
+三个细节值得写下来：
+
+- **旗子先立**。`exit::finish(ExceptionFatal)` 会走 `ensure_dumped`；不先立旗，它就拿
+  `vector = 0` 再跑一趟完整 `dump`，把这里省下来的栈原样花掉 —— 等于没改。
+- **`#DF` 是唯一挂在 IST1 上的向量**（`trap` 侧 `v == 8 ⇒ ist 1`，NMI 走 IST2）。把判据
+  放进"落盘"这个动作里，而不是放进出口：判据与它保护的动作在同一个函数，以后谁改这条路径
+  都绕不开它。
+- **不推进 stage=2**。那一格的定义是"进了 `dump_site`，在走栈、取日志环、写盘之前"，
+  我们没进那一段。表里留下来的是 stage=1（致命入口，带向量 8 / rip / cr2 / rsp）与
+  stage=4（出口），中间两格本来就是"没走"。
+
+主流对照：Linux 的 `exc_double_fault` 只打印 + `die()`，pstore/ramoops 落的是**保留内存**，
+不是块设备 —— 我们的"保留内存跨重启"那一半在 M7（ADR-079 也记了 QEMU 量不出来）。所以这一步
+的净效果是明确的取舍：**`#DF` 放弃盘上那条记录**，换取"一跳收 + 两处证据"（串口一行 +
+无锁现场表）。
+
+实测（`build/run-26577.log`，ELF `e6e35d7f72fc`）：
+
+```
+[fatal] kernel stack overflow rip=0xffffffff8008ebc0 cr2=0xffff80002041cb78 rsp=0xffff80002041cb80 ... 漂移=1152
+[cpu] vec=8 ... / [cpu] cr2=... / [cpu] rsp0=...          ← 一组，三行
+[warn] crash: #DF 现场不落盘（IST 栈 4 KiB，块 I/O 路径实测 2 KiB+），只留串口这一行与无锁现场表
+[exit] qemu-exit=39
+```
+
+第二跳 `unexpected #DF` 消失，停机形状回到"一跳一出口"。而且这条判据已经**进了矩阵**：
+`内核栈踩穿点名guard页` 那一行现在多一条 `"unexpected #DF" not in kslog` ——
+片 45 的发现从此是被断言盯着的，不是被记着的。
+
+代价与残余（都写进 `## 7 未决` 第 7 条）：`#DF` 的 `crash:` 摘要与日志尾从此不落盘；
+要把它补回来只有三条路 —— IST 加到 16 KiB（改启动日志区间）、切专用崩溃栈（动汇编，
+禁改区）、保留内存延后落盘（M7）。
+
+三档回归 109/109、167/167、178/178，水位 29,952 / 29,952 / 29,968，与片 45b 逐字相同；
+ktests 用例数与 `arch/x86_64/trap` 的 unsafe 计数都不动（新增的是 `StoreError` 一个变体与一条早退）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -3703,10 +3745,11 @@ DMA → 取 `driver::Table` 锁），而且这条路最后还被锁序拒了
    要硬保证就得加第 57 道静态门禁 `check-stack-probe`（扫 ELF：禁止单条
    `sub rsp, imm > PAGE`、禁止 `sub rsp, reg`），代价是 `AGENTS.md` /
    `CONTRIBUTING.md` / `README.md` 里的"56 道"要改成 57。
-7. **异常栈只有 1 页（4 KiB），装不下 `#DF` 的致命路径**：片 45 的注入实测，`kernel stack
-   overflow` 打出来之后又嵌套了一个 `#DF`（`cr2` 落在异常栈自己的 guard 里），见 §5 片 45
-   第五节。选项 2（去掉重复的 `[cpu]` 块）已做，**没有消掉嵌套** —— 反汇编把那一跳的 rip
-   对回 `DriverCtx::dma_do → IrqSpinLock<driver::Table>::lock`，吃栈的是崩溃记录写盘，
-   而且这条路最后被锁序拒了（白跑）。剩下的选项：把异常栈加到 4 页（16 KiB，改
-   `exstack bsp: stack=[...)` 的区间），或者让 `crash::dump_site` 不在 IST 上做块 I/O
-   （主流形状：致命路径只打印 + 停机，落盘留给下次启动）。两条都碰既有契约，等裁决。
+7. **异常栈只有 1 页（4 KiB），`#DF` 的致命路径装不下**：片 45 的注入实测嵌套了第二个
+   `#DF`（`cr2` 落在异常栈自己的 guard 里）。片 45b 去掉重复的 `[cpu]` 块**没消掉嵌套**
+   （反汇编把那一跳对回 `DriverCtx::dma_do → IrqSpinLock<driver::Table>::lock`，吃栈的是
+   崩溃记录写盘，且最后被锁序拒了）；片 45c 让 `#DF` **不落盘**之后，嵌套消失、判据进矩阵。
+   **残余**：`#DF` 从此没有盘上记录（串口 + 无锁现场表仍在）。补回来的三条路：IST 加到
+   16 KiB（改 `exstack bsp: stack=[...)` 的区间）、切专用崩溃栈（动汇编，禁改区）、
+   保留内存延后落盘（M7）。另一条同族未查：NMI 走 IST2，如果它那一路被判致命，
+   同样会在小栈上落盘 —— 今天没有用例走到那里。
