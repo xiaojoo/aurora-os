@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 684 处。U1 145 · U2 162 · U3 2 · U4 90 · U5 234 · U6 51
+总计 675 处。U1 146 · U2 162 · U3 2 · U4 90 · U5 224 · U6 51
 
 > **2026-12-15（ADR-760 第四十六片）：`boot/limine` 9 → 7（U2 7 → 5），总计 686 → 684。**
 > 收的是 memmap 那两张表：`read_initrd` 的包含判定与 `framebuffer_memmap` 原来各留一处
@@ -1325,77 +1325,81 @@ ADR-044 的棘轮不许。**修法不是放宽棘轮**，而是把 `Once` 独立
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U1 | 289 | `unsafe fn syscall_abi(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 { let ret: i64; // SAFETY: 只有内核能处理这条` |
-| U1 | 295 | `unsafe { core::arch::asm!( "int 0x80",` |
-| U5 | 318 | `let ret = unsafe { syscall_abi(SYS_PING, 0, 0, 0, 0) }; if ret < 0 { // 1 号今天的分派不会回负数（user.rs:1803）；真出现说明 ABI ` |
-| U5 | 334 | `let _ = unsafe { syscall_abi(SYS_EXIT, code, 0, 0, 0) }; loop { core::hint::spin_loop();` |
-| U5 | 346 | `let ret = unsafe { syscall_abi(SYS_ABI_INFO, 0, 0, 0, 0) }; ret as u64 }` |
-| U5 | 357 | `let ret = unsafe { syscall_abi(SYS_HANDLE_CLOSE, h, 0, 0, 0) }; ret_zero(ret) }` |
-| U5 | 365 | `let ret = unsafe { syscall_abi(SYS_HANDLE_DUP, h, rights as u64, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
-| U5 | 390 | `let ret = unsafe { syscall_abi(SYS_FILE_READ, h, buf.as_mut_ptr() as u64, buf.len() as u64, 0) }; ret_len(ret)` |
-| U5 | 408 | `let ret = unsafe { syscall_abi(SYS_FILE_OPEN, path.as_ptr() as u64, path.len() as u64, flags, 0) }; if ret < 0` |
-| U1 | 442 | `pub unsafe fn handle_of_role(si_va: u64, role: u32) -> Option<Handle> { let base = si_va as *const u8; // SAFE` |
-| U5 | 445 | `let magic = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_MAGIC) as *const u32) }; if magic != SI_MAGIC {` |
-| U5 | 449 | `let n = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_NHANDLES) as *const u32) } as usize; let n = if n >` |
-| U5 | 452 | `let d = unsafe { base.add(SI_OFF_HANDLES + i * SI_DESC_BYTES) }; let r = unsafe { core::ptr::read_unaligned(d.` |
-| U5 | 453 | `let r = unsafe { core::ptr::read_unaligned(d.add(SI_DESC_ROLE) as *const u32) }; if r == role { return Some(un` |
-| U5 | 455 | `return Some(unsafe { core::ptr::read_unaligned(d.add(SI_DESC_HANDLE) as *const u64) }); } }` |
-| U1 | 467 | `pub unsafe fn args_at(si_va: u64) -> Option<&'static [u8]> { let base = si_va as *const u8; // SAFETY: 见上；头 24` |
-| U5 | 470 | `let magic = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_MAGIC) as *const u32) }; if magic != SI_MAGIC {` |
-| U5 | 474 | `let off = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_ARGS_OFF) as *const u32) } as usize; let len = un` |
-| U5 | 475 | `let len = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_ARGS_LEN) as *const u32) } as usize; if off == 0 ` |
-| U5 | 480 | `Some(unsafe { core::slice::from_raw_parts(base.add(off) as *const u8, len) }) } ` |
-| U5 | 494 | `let ret = unsafe { syscall_abi(SYS_VMO_CREATE, pages as u64, 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
-| U5 | 509 | `let ret = unsafe { syscall_abi(SYS_VMO_WRITE, h, off, buf.as_ptr() as u64, buf.len() as u64) }; if ret < 0 { E` |
-| U5 | 522 | `let ret = unsafe { syscall_abi(SYS_ASPACE_MAP, vmo, flags, proc, va) }; if ret < 0 { Err(RTError(ret))` |
-| U5 | 585 | `let ret = unsafe { syscall_abi( SYS_PROC_ENUM,` |
-| U5 | 625 | `let ret = unsafe { syscall_abi(SYS_PROC_STAT, proc, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };` |
-| U5 | 671 | `let ret = unsafe { syscall_abi(SYS_FILE_SEEK, h, offset as u64, whence.0 as u64, 0) }; if ret < 0 { Err(RTErro` |
-| U5 | 712 | `let ret = unsafe { syscall_abi(SYS_FILE_STAT, h, rec.bytes.as_mut_ptr() as u64, rec.bytes.len() as u64, 0) };` |
-| U5 | 732 | `let ret = unsafe { syscall_abi(SYS_DIR_READ, h, buf.as_mut_ptr() as u64, buf.len() as u64, 0) }; ret_len(ret) ` |
-| U5 | 871 | `let ret = unsafe { syscall_abi(SYS_CONSOLE_WRITE, h, buf.as_ptr() as u64, buf.len() as u64, 0) }; ret_len(ret)` |
-| U5 | 888 | `let ret = unsafe { syscall_abi(SYS_CONSOLE_READ, h, buf.as_mut_ptr() as u64, buf.len() as u64, 0) }; ret_len(r` |
-| U5 | 900 | `let ret = unsafe { syscall_abi(SYS_PROCESS_CREATE, job, 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
-| U5 | 917 | `let ret = unsafe { syscall_abi(SYS_THREAD_CREATE, proc_h, entry, stack_top, arg) }; if ret < 0 { Err(RTError(r` |
-| U5 | 934 | `let ret = unsafe { syscall_abi(SYS_PROCESS_START, proc_h, thread, si_vmo, si_va) }; ret_zero(ret) }` |
-| U5 | 970 | `let ret = unsafe { syscall_abi(SYS_PROCESS_WAIT, proc_h, timeout_ms, 0, 0) }; decode_wait(ret) }` |
-| U5 | 979 | `let ret = unsafe { syscall_abi(SYS_PROCESS_KILL, proc_h, 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
-| U5 | 992 | `let ret = unsafe { syscall_abi(SYS_PROC_KILL_BY_PID, u64::from(pid), 0, 0, 0) }; if ret < 0 { Err(RTError(ret)` |
-| U5 | 1011 | `let ret = unsafe { syscall_abi(SYS_LOG_READ, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) };` |
-| U5 | 1032 | `let ret = unsafe { syscall_abi(SYS_PCI_ENUM, buf.as_mut_ptr() as u64, cursor, 0, buf.len() as u64) };` |
-| U5 | 1046 | `let ret = unsafe { syscall_abi(SYS_CLOCK_UPTIME, 0, 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
-| U5 | 1071 | `let ret = unsafe { syscall_abi(SYS_OBJECT_WAIT, h, signals, timeout_ms, 0) }; decode_wait(ret) }` |
-| U1 | 1114 | `pub unsafe fn find_console(si_va: u64) -> Option<Handle> {` |
-| U5 | 1116 | `unsafe { find_role(si_va, ROLE_LOG) }` |
-| U1 | 1124 | `pub unsafe fn find_role(si_va: u64, wanted_role: u32) -> Option<Handle> {` |
-| U5 | 1127 | `let magic = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_MAGIC) as *const u32) };` |
-| U5 | 1131 | `let n = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_NHANDLES) as *const u32) } as usize;` |
-| U5 | 1134 | `let d = unsafe { base.add(SI_OFF_HANDLES + i * SI_DESC_BYTES) };` |
-| U5 | 1135 | `let role = unsafe { core::ptr::read_unaligned(d.add(SI_DESC_ROLE) as *const u32) };` |
-| U5 | 1137 | `return Some(unsafe { core::ptr::read_unaligned(d.add(SI_DESC_HANDLE) as *const u64) });` |
-| U5 | 1158 | `let ret = unsafe { syscall_abi( SYS_DNS_RESOLVE,` |
-| U5 | 1192 | `let ret = unsafe { syscall_abi(SYS_FILE_WRITE, h, buf.as_ptr() as u64, buf.len() as u64, 0) } as i64;` |
-| U5 | 1215 | `let ret = unsafe { syscall_abi(SYS_SYSINFO, blk.as_mut_ptr() as u64, blk.len() as u64, 0, 0) } as i64;` |
-| U5 | 1235 | `let ret = unsafe { syscall_abi( SYS_FB_TEXT,` |
-| U5 | 1254 | `let ret = unsafe { syscall_abi(SYS_FB_CLEAR, 0, 0, 0, 0) } as i64; ret > 0 }` |
-| U5 | 1270 | `let ret = unsafe { syscall_abi( SYS_PART_ENUM,` |
-| U5 | 1290 | `let ret = unsafe { syscall_abi(SYS_PART_INFO, blk.as_mut_ptr() as u64, u64::from(port), 0, 0) } as i64;` |
-| U5 | 1322 | `let ret = unsafe { syscall_abi(SYS_CRED_SELF, blk.as_mut_ptr() as u64, 0, 0, 0) } as i64; if ret < 0 { Err(RTE` |
-| U5 | 1332 | `let ret = unsafe { syscall_abi(SYS_CRED_LIST, u64::from(cursor), buf.len() as u64, 0, buf.as_mut_ptr() as u64)` |
-| U5 | 1344 | `let ret = unsafe { syscall_abi(SYS_CRED_ALLOWS, u64::from(cap), 0, 0, 0) } as i64; if ret < 0 { Err(RTError(re` |
-| U5 | 1352 | `let ret = unsafe { syscall_abi(SYS_CRED_STATS, blk.as_mut_ptr() as u64, 0, 0, 0) } as i64; if ret < 0 { Err(RT` |
-| U5 | 1365 | `let ret = unsafe { syscall_abi(SYS_NET_ARP_LEN, 0, 0, 0, 0) } as i64; if ret < 0 { Err(RTError(ret)) } else { ` |
-| U5 | 1375 | `let ret = unsafe { syscall_abi(SYS_NET_ARP_ENUM, u64::from(cursor), buf.len() as u64, buf.len() as u64, buf.as` |
-| U5 | 1388 | `let ret = unsafe { syscall_abi(SYS_NET_SEND, frame.as_ptr() as u64, frame.len() as u64, 0, 0) }; if ret == 0 {` |
-| U5 | 1398 | `let ret = unsafe { syscall_abi(SYS_NET_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ms, 0) }; Ok(r` |
-| U5 | 1407 | `let ret = unsafe { syscall_abi(SYS_NET_INFO, blk.as_mut_ptr() as u64, 0, 0, 0) } as i64; if ret < 0 { Err(RTEr` |
-| U5 | 1492 | `let ret = unsafe { syscall_abi(SYS_FS_CREATE, path.as_ptr() as u64, path.len() as u64, 0, 0) };` |
-| U5 | 1499 | `let ret = unsafe { syscall_abi(SYS_FS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0, 0) };` |
-| U5 | 1511 | `let ret = unsafe { syscall_abi(SYS_FILE_APPEND, path.as_ptr() as u64, path.len() as u64, buf.len() as u64, buf.as_ptr() as u64) };` |
-| U5 | 1016 | `let ret = unsafe { syscall_abi(SYS_PROC_REAP, proc_h, 0, 0, 0) };` |
-| U5 | 955 | `let ret = unsafe { syscall_abi(SYS_THREAD_START, thread, arg, 0, 0) };` |
-| U5 | 1678 | `unsafe { syscall_abi(nr, a1, a2, a3, 0) }` |
-| U5 | 1097 | `let ret = unsafe { syscall_abi(SYS_FD_LOOKUP, u64::from(fd), 0, 0, 0) };` |
+| U1 | 321 | `unsafe fn syscall_abi(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 { let ret: i64; // SAFETY: 只有内核能处理这条中断；号走 ra` |
+| U1 | 327 | `unsafe { core::arch::asm!( "int 0x80",` |
+| U5 | 350 | `let ret = unsafe { syscall_abi(SYS_PING, 0, 0, 0, 0) }; if ret < 0 { // 1 号今天的分派不会回负数（user.rs:1803）；真出现说明 ABI 漂了，回 0 让` |
+| U5 | 366 | `let _ = unsafe { syscall_abi(SYS_EXIT, code, 0, 0, 0) }; loop { core::hint::spin_loop();` |
+| U5 | 378 | `let ret = unsafe { syscall_abi(SYS_ABI_INFO, 0, 0, 0, 0) }; ret as u64 }` |
+| U5 | 389 | `let ret = unsafe { syscall_abi(SYS_HANDLE_CLOSE, h, 0, 0, 0) }; ret_zero(ret) }` |
+| U5 | 397 | `let ret = unsafe { syscall_abi(SYS_HANDLE_DUP, h, rights as u64, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 422 | `let ret = unsafe { syscall_abi(SYS_FILE_READ, h, buf.as_mut_ptr() as u64, buf.len() as u64, 0) }; ret_len(ret) }` |
+| U5 | 440 | `let ret = unsafe { syscall_abi(SYS_FILE_OPEN, path.as_ptr() as u64, path.len() as u64, flags, 0) }; if ret < 0 { Err(R` |
+| U1 | 480 | `unsafe fn si_page(si_va: u64) -> &'static [u8] { // SAFETY: 见上；长度固定一页，与内核映射的长度一致（ADR-130 决策 1）。 unsafe { core::slice::` |
+| U5 | 482 | `unsafe { core::slice::from_raw_parts(si_va as *const u8, SI_PAGE_BYTES) } }` |
+| U1 | 522 | `pub unsafe fn handle_of_role(si_va: u64, role: u32) -> Option<Handle> { // SAFETY: 由调用方保证（见上）；si_lookup 之后全是带界的安全切片读。 ` |
+| U5 | 524 | `si_lookup(unsafe { si_page(si_va) }, role) }` |
+| U1 | 533 | `pub unsafe fn args_at(si_va: u64) -> Option<&'static [u8]> { // SAFETY: 同 `handle_of_role`——那一页由内核映射好且只读。 let page = u` |
+| U5 | 535 | `let page = unsafe { si_page(si_va) }; if si_word(page, SI_OFF_MAGIC)? != SI_MAGIC { return None;` |
+| U5 | 559 | `let ret = unsafe { syscall_abi(SYS_VMO_CREATE, pages as u64, 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 574 | `let ret = unsafe { syscall_abi(SYS_VMO_WRITE, h, off, buf.as_ptr() as u64, buf.len() as u64) }; if ret < 0 { Err(RTErr` |
+| U5 | 587 | `let ret = unsafe { syscall_abi(SYS_ASPACE_MAP, vmo, flags, proc, va) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 650 | `let ret = unsafe { syscall_abi( SYS_PROC_ENUM,` |
+| U5 | 690 | `let ret = unsafe { syscall_abi(SYS_PROC_STAT, proc, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };` |
+| U5 | 736 | `let ret = unsafe { syscall_abi(SYS_FILE_SEEK, h, offset as u64, whence.0 as u64, 0) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 777 | `let ret = unsafe { syscall_abi(SYS_FILE_STAT, h, rec.bytes.as_mut_ptr() as u64, rec.bytes.len() as u64, 0) };` |
+| U5 | 797 | `let ret = unsafe { syscall_abi(SYS_DIR_READ, h, buf.as_mut_ptr() as u64, buf.len() as u64, 0) }; ret_len(ret) }` |
+| U5 | 955 | `let ret = unsafe { syscall_abi(SYS_CONSOLE_WRITE, h, buf.as_ptr() as u64, buf.len() as u64, 0) }; ret_len(ret) }` |
+| U5 | 972 | `let ret = unsafe { syscall_abi(SYS_CONSOLE_READ, h, buf.as_mut_ptr() as u64, buf.len() as u64, 0) }; ret_len(ret) }` |
+| U5 | 984 | `let ret = unsafe { syscall_abi(SYS_PROCESS_CREATE, job, 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 1001 | `let ret = unsafe { syscall_abi(SYS_THREAD_CREATE, proc_h, entry, stack_top, arg) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 1010 | `let ret = unsafe { syscall_abi(SYS_THREAD_START, thread, arg, 0, 0) }; ret_zero(ret) }` |
+| U5 | 1025 | `let ret = unsafe { syscall_abi(SYS_PROCESS_START, proc_h, thread, si_vmo, si_va) }; ret_zero(ret) }` |
+| U5 | 1061 | `let ret = unsafe { syscall_abi(SYS_PROCESS_WAIT, proc_h, timeout_ms, 0, 0) }; decode_wait(ret) }` |
+| U5 | 1070 | `let ret = unsafe { syscall_abi(SYS_PROCESS_KILL, proc_h, 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 1083 | `let ret = unsafe { syscall_abi(SYS_PROC_KILL_BY_PID, u64::from(pid), 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 1103 | `let ret = unsafe { syscall_abi(SYS_PROC_REAP, proc_h, 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 1116 | `let ret = unsafe { syscall_abi(SYS_SIGACTION, u64::from(signo), h, 0, 0) }; if ret < 0 { Err(RTError(ret)) } else { Ok` |
+| U1 | 1124 | `pub unsafe fn sigaction_addr(signo: u32, handler: u64) -> Result<u64, RTError> { if signo == 0 \|\| signo > 32 { retur` |
+| U5 | 1127 | `let ret = unsafe { syscall_abi(SYS_SIGACTION, u64::from(signo), handler, 0, 0) }; if ret < 0 { Err(RTError(ret)) } els` |
+| U5 | 1134 | `let ret = unsafe { syscall_abi(SYS_SIGRETURN, 0, 0, 0, 0) }; ret_zero(ret) }` |
+| U5 | 1141 | `let ret = unsafe { syscall_abi(SYS_FD_LOOKUP, u64::from(fd), 0, 0, 0) }; if ret < 0 { Err(RTError(ret)) } else { Ok(re` |
+| U5 | 1148 | `let ret = unsafe { syscall_abi(SYS_FD_CLOSE, u64::from(fd), 0, 0, 0) }; ret_zero(ret) }` |
+| U5 | 1156 | `let ret = unsafe { syscall_abi(SYS_FD_READ, u64::from(fd), buf.as_mut_ptr() as u64, buf.len() as u64, 0) }; ret_len(re` |
+| U5 | 1164 | `let ret = unsafe { syscall_abi(SYS_FD_WRITE, u64::from(fd), buf.as_ptr() as u64, buf.len() as u64, 0) }; ret_len(ret) ` |
+| U5 | 1173 | `let ret = unsafe { syscall_abi(SYS_PIPE2, u64::from(flags), fds.as_mut_ptr() as u64, 0, 0) }; ret_zero(ret)?; Ok(fds)` |
+| U5 | 1181 | `let ret = unsafe { syscall_abi(SYS_DUP2, u64::from(oldfd), u64::from(newfd), 0, 0) }; if ret < 0 { Err(RTError(ret)) }` |
+| U5 | 1188 | `let ret = unsafe { syscall_abi(SYS_FCNTL, u64::from(fd), u64::from(cmd), u64::from(arg), 0) }; if ret < 0 { Err(RTErro` |
+| U5 | 1203 | `let ret = unsafe { syscall_abi(SYS_LOG_READ, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) };` |
+| U5 | 1224 | `let ret = unsafe { syscall_abi(SYS_PCI_ENUM, buf.as_mut_ptr() as u64, cursor, 0, buf.len() as u64) };` |
+| U5 | 1238 | `let ret = unsafe { syscall_abi(SYS_CLOCK_UPTIME, 0, 0, 0, 0) }; if ret < 0 { Err(RTError(ret))` |
+| U5 | 1263 | `let ret = unsafe { syscall_abi(SYS_OBJECT_WAIT, h, signals, timeout_ms, 0) }; decode_wait(ret) }` |
+| U1 | 1306 | `pub unsafe fn find_console(si_va: u64) -> Option<Handle> { // SAFETY: 契约与 find_role 相同；角色号是 ROLE_LOG。 unsafe { find_ro` |
+| U5 | 1308 | `unsafe { find_role(si_va, ROLE_LOG) } }` |
+| U1 | 1316 | `pub unsafe fn find_role(si_va: u64, wanted_role: u32) -> Option<Handle> { // SAFETY: 由调用方保证（见上）；与 `handle_of_role` 是同一` |
+| U5 | 1318 | `si_lookup(unsafe { si_page(si_va) }, wanted_role) }` |
+| U5 | 1341 | `let ret = unsafe { syscall_abi( SYS_DNS_RESOLVE,` |
+| U5 | 1375 | `let ret = unsafe { syscall_abi(SYS_FILE_WRITE, h, buf.as_ptr() as u64, buf.len() as u64, 0) } as i64;` |
+| U5 | 1398 | `let ret = unsafe { syscall_abi(SYS_SYSINFO, blk.as_mut_ptr() as u64, blk.len() as u64, 0, 0) } as i64;` |
+| U5 | 1418 | `let ret = unsafe { syscall_abi( SYS_FB_TEXT,` |
+| U5 | 1437 | `let ret = unsafe { syscall_abi(SYS_FB_CLEAR, 0, 0, 0, 0) } as i64; ret > 0 }` |
+| U5 | 1453 | `let ret = unsafe { syscall_abi( SYS_PART_ENUM,` |
+| U5 | 1473 | `let ret = unsafe { syscall_abi(SYS_PART_INFO, blk.as_mut_ptr() as u64, u64::from(port), 0, 0) } as i64;` |
+| U5 | 1505 | `let ret = unsafe { syscall_abi(SYS_CRED_SELF, blk.as_mut_ptr() as u64, 0, 0, 0) } as i64; if ret < 0 { Err(RTError(ret` |
+| U5 | 1515 | `let ret = unsafe { syscall_abi(SYS_CRED_LIST, u64::from(cursor), buf.len() as u64, 0, buf.as_mut_ptr() as u64) };` |
+| U5 | 1527 | `let ret = unsafe { syscall_abi(SYS_CRED_ALLOWS, u64::from(cap), 0, 0, 0) } as i64; if ret < 0 { Err(RTError(ret)) } el` |
+| U5 | 1535 | `let ret = unsafe { syscall_abi(SYS_CRED_STATS, blk.as_mut_ptr() as u64, 0, 0, 0) } as i64; if ret < 0 { Err(RTError(re` |
+| U5 | 1548 | `let ret = unsafe { syscall_abi(SYS_NET_ARP_LEN, 0, 0, 0, 0) } as i64; if ret < 0 { Err(RTError(ret)) } else { Ok(ret a` |
+| U5 | 1558 | `let ret = unsafe { syscall_abi(SYS_NET_ARP_ENUM, u64::from(cursor), buf.len() as u64, buf.len() as u64, buf.as_mut_ptr` |
+| U5 | 1571 | `let ret = unsafe { syscall_abi(SYS_NET_SEND, frame.as_ptr() as u64, frame.len() as u64, 0, 0) }; if ret == 0 { Ok(()) ` |
+| U5 | 1581 | `let ret = unsafe { syscall_abi(SYS_NET_RECV, buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ms, 0) }; Ok(ret as us` |
+| U5 | 1590 | `let ret = unsafe { syscall_abi(SYS_NET_INFO, blk.as_mut_ptr() as u64, 0, 0, 0) } as i64; if ret < 0 { Err(RTError(ret)` |
+| U5 | 1668 | `let ret = unsafe { syscall_abi(SYS_FS_CREATE, path.as_ptr() as u64, path.len() as u64, 0, 0) }; if ret < 0 { Err(RTErr` |
+| U5 | 1675 | `let ret = unsafe { syscall_abi(SYS_FS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0, 0) }; if ret < 0 { Err(RTErr` |
+| U5 | 1686 | `let ret = unsafe { syscall_abi(SYS_FILE_APPEND, path.as_ptr() as u64, path.len() as u64, data.as_ptr() as u64, data.le` |
+| U5 | 1832 | `unsafe { syscall_abi(nr, a1, a2, a3, 0) } }` |
+| U5 | 1888 | `let r = unsafe { syscall_abi(SYS_MMAP, len as u64, 0, 0, 0) }; if (r as i64) < 0 { return Err(RTError::FAULT);` |
+| U5 | 1897 | `let r = unsafe { syscall_abi(SYS_MUNMAP, addr as u64, len as u64, 0, 0) }; if (r as i64) < 0 { return Err(RTError::FAU` |
+| U1 | 1951 | `pub unsafe fn alloc(&mut self, size: usize, align: usize) -> *mut u8 { if size == 0 { return core::ptr::null_mut();` |
 
 ### user/runtime/exec
 

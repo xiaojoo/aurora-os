@@ -391,7 +391,7 @@ U2 = 10
 # `&[*const MemmapEntry]`，由禁改区 `mm` 定死"。但形状动不了不等于解引用动不了——
 # `PtrArray::new(slice.as_ptr(), slice.len())` 只存值不解引用，把"元素是指针、
 # 长度由响应给出、内存在内核生命周期内稳定"收进第二十七片那个类型即可。
-total = 684
+total = 675
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -437,7 +437,7 @@ total = 684
 # 对账：783+1=784、U6 44+1=45。
 # 2026-12-07 ADR-406：+user/mlprobe U1 3、U5 1（int 0x80 与两处自跳转）。
 # 对账：833+4=837、U1 148+3=151、U5 188+1=189。
-U1 = 145
+U1 = 146
 # 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
 # 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
 # 对账：832+1=833、U2 198+1=199。
@@ -453,7 +453,7 @@ U3 = 2
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
 U4 = 90
-U5 = 234
+U5 = 224
 U6 = 51
 
 [modules."arch/x86_64/apic"]
@@ -789,8 +789,9 @@ U5 = 6
 
 [modules."user/runtime"]
 # ADR-270：proc_reap（83 号）的 syscall 调用块 +1。
-U1 = 8
-U5 = 76
+# ADR-760 第四十七片：SI 页读者收成 si_page 一处解引用（U1 8 → 9），15 个 read_unaligned 归零（U5 76 → 66）。
+U1 = 9
+U5 = 66
 # ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。
 # ADR-270：proc_reap（83 号）的 syscall 调用块 +1。
 # ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。

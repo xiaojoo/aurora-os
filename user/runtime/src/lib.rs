@@ -466,28 +466,62 @@ pub const RIGHT_DUP: u32 = 1 << 3;
 pub const RIGHT_TRANSFER: u32 = 1 << 4;
 pub const RIGHT_CREATE: u32 = 1 << 5;
 
+/// SI 页的长度：内核给 StartupInfo 映射的是整整一页（ADR-130 决策 1），读取一律以这一页为界。
+const SI_PAGE_BYTES: usize = 4096;
+
+/// 把内核给的 StartupInfo 页地址变成整页字节切片。
+///
+/// 本文件里**唯一**一处解引用 SI 页的地方（ADR-760 片 47）：`handle_of_role`、`args_at`、
+/// `find_role` 三个读者都从这里拿切片，之后全是带界的安全读，不再各自 `read_unaligned`。
+///
+/// # Safety
+/// `si_va` 必须是内核映射好的那一页（`process_start` 校验过 user+只读，user.rs:722），
+/// 且在本引用存续期间不被解映射。
+unsafe fn si_page(si_va: u64) -> &'static [u8] {
+    // SAFETY: 见上；长度固定一页，与内核映射的长度一致（ADR-130 决策 1）。
+    unsafe { core::slice::from_raw_parts(si_va as *const u8, SI_PAGE_BYTES) }
+}
+
+/// 在 SI 页里取一个 4 字节小端字；越界回 `None`。
+///
+/// 取字从 `read_unaligned` 换成切片 + `from_le_bytes`：描述的 16 字节记录本来就对不齐，
+/// 字节切片没有对齐要求，正好也不需要 unsafe。
+fn si_word(page: &[u8], off: usize) -> Option<u32> {
+    let b = page.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// 在 SI 页里按角色号找句柄——`handle_of_role` 与 `find_role` 的共同实现。
+///
+/// `nhandles` 一律夹到 [`MAX_STARTUP_HANDLES`]：两个旧入口原来一个写死 16、一个用常量，
+/// 值相同，合到一起后只留常量这一种说法。
+fn si_lookup(page: &[u8], role: u32) -> Option<Handle> {
+    if si_word(page, SI_OFF_MAGIC)? != SI_MAGIC {
+        return None;
+    }
+    let n = (si_word(page, SI_OFF_NHANDLES)? as usize).min(MAX_STARTUP_HANDLES);
+    for i in 0..n {
+        let d = SI_OFF_HANDLES + i * SI_DESC_BYTES;
+        if si_word(page, d + SI_DESC_ROLE)? != role {
+            continue;
+        }
+        let h = d + SI_DESC_HANDLE;
+        let b = page.get(h..h + 8)?;
+        return Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]));
+    }
+    None
+}
+
 /// 从 SI 页的描述表按**角色号**取句柄（A2：stdin/stdout/stderr 走这里，不再认 ROLE_LOG）。
 ///
 /// # Safety
 /// `si_va` 必须是内核映射好的那一页（`process_start` 校验过 user+只读），且在读取期间
 /// 不被解映射。与 [`find_console`] 同一条契约。
 pub unsafe fn handle_of_role(si_va: u64, role: u32) -> Option<Handle> {
-    let base = si_va as *const u8;
-    // SAFETY: 见上；头 24 字节与描述表都在那一页内。
-    let magic = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_MAGIC) as *const u32) };
-    if magic != SI_MAGIC {
-        return None;
-    }
-    let n = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_NHANDLES) as *const u32) } as usize;
-    let n = if n > 16 { 16 } else { n };
-    for i in 0..n {
-        let d = unsafe { base.add(SI_OFF_HANDLES + i * SI_DESC_BYTES) };
-        let r = unsafe { core::ptr::read_unaligned(d.add(SI_DESC_ROLE) as *const u32) };
-        if r == role {
-            return Some(unsafe { core::ptr::read_unaligned(d.add(SI_DESC_HANDLE) as *const u64) });
-        }
-    }
-    None
+    // SAFETY: 由调用方保证（见上）；si_lookup 之后全是带界的安全切片读。
+    si_lookup(unsafe { si_page(si_va) }, role)
 }
 
 /// 读 SI 页的 **argv 区**（ADR-130：`SI_OFF_ARGS_OFF/LEN` 赋义后的那一块）。
@@ -497,19 +531,18 @@ pub unsafe fn handle_of_role(si_va: u64, role: u32) -> Option<Handle> {
 /// 同 [`handle_of_role`]：那一页由内核校验，argv 区已被内核 process_start 校验
 /// "在页内且不与句柄表重叠"（ADR-130 决策 2），本函数不再二次判界。
 pub unsafe fn args_at(si_va: u64) -> Option<&'static [u8]> {
-    let base = si_va as *const u8;
-    // SAFETY: 见上；头 24 字节都在那一页内。
-    let magic = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_MAGIC) as *const u32) };
-    if magic != SI_MAGIC {
+    // SAFETY: 同 `handle_of_role`——那一页由内核映射好且只读。
+    let page = unsafe { si_page(si_va) };
+    if si_word(page, SI_OFF_MAGIC)? != SI_MAGIC {
         return None;
     }
-    let off = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_ARGS_OFF) as *const u32) } as usize;
-    let len = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_ARGS_LEN) as *const u32) } as usize;
+    let off = si_word(page, SI_OFF_ARGS_OFF)? as usize;
+    let len = si_word(page, SI_OFF_ARGS_LEN)? as usize;
     if off == 0 || len == 0 {
         return None;
     }
-    // SAFETY: 界内性已由内核校验（ADR-130 决策 2）；这里只按内核背书过的范围切片。
-    Some(unsafe { core::slice::from_raw_parts(base.add(off) as *const u8, len) })
+    // 界内性已由内核校验（ADR-130 决策 2），这里再按页长夹一次，越界回 None 而不是越读。
+    page.get(off..off.checked_add(len)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1281,22 +1314,8 @@ pub unsafe fn find_console(si_va: u64) -> Option<Handle> {
 /// `si_va` 必须是内核映射好的那一页（`process_start` 校验过 user+只读），
 /// 且在本函数读取期间不被解映射。
 pub unsafe fn find_role(si_va: u64, wanted_role: u32) -> Option<Handle> {
-    let base = si_va as *const u8;
-    // SAFETY: 只读头部与描述表，范围由 nhandles 上界夹在一页内。
-    let magic = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_MAGIC) as *const u32) };
-    if magic != SI_MAGIC {
-        return None;
-    }
-    let n = unsafe { core::ptr::read_unaligned(base.add(SI_OFF_NHANDLES) as *const u32) } as usize;
-    let n = if n > MAX_STARTUP_HANDLES { MAX_STARTUP_HANDLES } else { n };
-    for i in 0..n {
-        let d = unsafe { base.add(SI_OFF_HANDLES + i * SI_DESC_BYTES) };
-        let role = unsafe { core::ptr::read_unaligned(d.add(SI_DESC_ROLE) as *const u32) };
-        if role == wanted_role {
-            return Some(unsafe { core::ptr::read_unaligned(d.add(SI_DESC_HANDLE) as *const u64) });
-        }
-    }
-    None
+    // SAFETY: 由调用方保证（见上）；与 `handle_of_role` 是同一实现（ADR-760 片 47 合并）。
+    si_lookup(unsafe { si_page(si_va) }, wanted_role)
 }
 
 /// 33/34/35（ADR-143）：网卡三原语（帧收发 + 读数包）。

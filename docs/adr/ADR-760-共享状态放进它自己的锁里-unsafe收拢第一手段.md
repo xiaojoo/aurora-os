@@ -3597,6 +3597,48 @@ for e in PtrArray::new(entries.as_ptr(), entries.len()).iter() { ... }
 686 → 684，`U2 164 → 162`；`boot/limine` 9 → 7（U2 5 · U3 2）。两份账
 （`unsafe-census.md` 与 `unsafe-whitelist.toml`）同步，`check-unsafe` 双向对账通过。
 
+### 片 47：`sched/mod` 的 18 处结构性 unsafe 与 `user/runtime` 的 SI 页读者（684 → 675）
+
+两件事：把 `sched/mod` 的 35 处逐点判完（**一行没改**），再收 `user/runtime` 里唯一可收的那一簇。
+
+#### 一、`sched/mod` 35 处：U4 那 18 处全是结构性的
+
+| 组 | 处数 | 行 | 为什么不改 |
+|---|---|---|---|
+| `QueueCell` 三件套 | 3 | 1362 `impl Sync`、1383 `Deref`、1390 `DerefMut` | `IrqSpinLock<()>` 保写权、`UnsafeCell<RunQueue>` 保"跨核弱读不取锁"。换成 `IrqSpinLock<RunQueue>` 就没有弱读了——下面 14 处诊断读得全去等锁 |
+| 跨 CPU 弱读 | 14 | 1607 / 1966 / 1986 / 3235 / 3244 / 3261 / 3273 / 3306 / 3318 / 3367 / 3410 / 3421 / 3434 / 3442 | 每处只读一个 `Copy` 字段（`u32`/`u64`/`bool`），是 ADR-047 写明的弱读；读的时候写者可能正持锁 |
+| `IdleStackCell` | 1 | 2107 `impl Sync` | 每 CPU 一块静态栈，`init_idle` 在跑 |
+
+U1 那 7 处是三支 `mov {}, rsp` 探针、`int VEC_RESCHED`、`hlt` 这一类裸指令；U2 那 10 处是栈填充/扫描（必须写字节）、合成帧写入（帧还没有类型的时候写 `u64`）、`read_volatile` 取 rflags。两者都没有"主流且不降保证"的收法。
+
+**被否的三种改法**（都不要重试）：
+
+1. 14 处弱读收成一个返回 `&'static RunQueue` 的访问器——把"单字段弱读"升级成"整结构引用与写者 `&mut` 并存"，是更强的 UB 声明，拿更弱的保证换计数；
+2. 用 `IrqSpinLock::try_lock` 取快照——诊断读恰恰发生在"别人（可能就是本 CPU 的 ISR）正在持锁"时，`try_lock` 会在最需要它的那一刻失败；
+3. 字段全改原子量——属主侧就得跟着全原子化，热路径变慢，换来的只是计数。
+
+#### 二、`init_idle_task` 不是死代码（BACKLOG 那条记错了）
+
+`BACKLOG.md` 有一条"**死代码待清**：`init_idle_task()` 全仓零调用者"。核查后**不成立**：它挂在 `SchedHooks` 表上（`sched/mod.rs:3744` 装表、`arch/hooks.rs:25` 是字段、`hooks.rs:102` 是默认桩），真正的调用点是 `arch/x86_64/smp.rs:427` 的 AP 启动第 5 步——**函数指针调用**，所以 `grep 'init_idle_task('` 搜不到。删了它，AP 就不登记空闲上下文，那条 CPU 永远不换人。`git log -S` 显示装表与调用都是 ADR-161 时期就在的，不是后来接上的。
+
+#### 三、`user/runtime`：SI 页读者 15 → 1
+
+`handle_of_role`、`args_at`、`find_role` 原来各自 `read_unaligned` 逐字段读 StartupInfo 页（5 + 4 + 6 = 15 处），而且前两个是同一段代码的两个副本（一个把 `nhandles` 夹到字面量 16、一个夹到 `MAX_STARTUP_HANDLES`，值相同）。
+
+改法：一处 `unsafe fn si_page(si_va) -> &'static [u8]` 拿整页切片，之后全走 `si_word`（`page.get(off..off+4)?` + `u32::from_le_bytes`）与 `si_lookup`（两个入口的共同实现）。字节切片没有对齐要求，原来"描述记录 16 字节对不齐、只能 `read_unaligned`"这条理由随之消失；越界从"靠内核背书"变成"切片自己回 `None`"。
+
+契约没动：三个 `pub unsafe fn` 的签名与 `# Safety` 一字不改——"`si_va` 是内核映射好的那一页"仍由调用方担保。
+
+#### 四、没改的那 61 处 `unsafe { syscall_abi(…) }`
+
+`syscall_abi` 是 `unsafe fn`（`int 0x80` 传输层），每个系统调用一个 safe 封装，封装里那个 `unsafe` 块各自带着本地事实（"`buf` 是真实切片派生的指针"）。**没有收**：唯一能收的写法是把它降成 safe 或加一层 safe 包装，而包装层拿到的是 5 个 `u64`，查不了"指针必须指向本任务可访问的用户内存"——那样这条前提就变成没人担的空话。rustix/libc 也是这个形状：传输层 unsafe、类型层 safe。
+
+#### 五、验证与账
+
+- 四档：默认 109/109、handles 167/167、fb 178/178、s2-initrd 199/199，全 `PASS(33)`；水位 29,952 / 29,952 / 29,968 / 31,456，与上一片逐字相同。
+- `user/runtime` 被 echo 链进去，`echoargs.elf` 从 742,272 长到 742,384（`b4fa3749…`），按 ADR-717 的三点对账重钉：`docs/pkg/commands.json`（`bytes` + `elf_sha256`）、`FAT_RW_EXPECT`（卷长 1,082,368 不变，sha → `1c8015e9…`）。
+- 账：`user/runtime` U1 8 → 9、U5 76 → 66；总计 684 → 675（U1 145 → 146、U5 234 → 224）。`unsafe-census.md` 的 `### user/runtime` 逐处表按新行号重排。56 道门禁全 `ok`。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点

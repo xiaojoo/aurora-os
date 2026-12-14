@@ -1074,7 +1074,7 @@ FAT_DEEP_EXPECT = (34336768, "188439830af785f747c4ba12c9c48c19470f5e406c502b0c5a
 # ADR-111 的可写卷：同样按「现算 + 指纹」登记。它只给 `fs-rw` 档用；两块只读真卷与
 # 多级真卷永不以可写方式挂载——它们的 sha256 就是判据。
 FAT_RW_SCRIPT = ROOT / "tools" / "make_fat32_rw.py"
-FAT_RW_EXPECT = (1082368, "23f1105cd5f304d053cc9da7aa87e85ed5ed77a75999775126f132fc4ff2b0f0")
+FAT_RW_EXPECT = (1082368, "1c8015e9237b3443a8d7fca2ca8f7239cc1f95424cf7a3f510ae7d67a3f39c7a")
 # L3-C② 的内存夹具卷：11,264 字节，由 `tools/make_fat32_mem.py` 现算（这块卷**不在仓库里**——
 # `.gitignore` 的 `*.img` 把它挡了，而能被配方重新算出来的东西本来就该不进仓库）。
 # 指纹登记在这里，构建前先跑配方脚本：对不上就是"配方与镜像分家"，红在编译之前，
