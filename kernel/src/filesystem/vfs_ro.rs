@@ -18,6 +18,7 @@
 //!
 //! FS-03 增补：`ReadCursor`/`DirCursor` 自带 `Bpb`，读写/枚举不再借用 `Volume`。句柄表因此
 //! 可以存值、放锁后再做盘 I/O；`seek` 从首簇重建簇号，越出 EOF 明确回 `BadOffset`。
+#![forbid(unsafe_code)]
 
 use crate::filesystem::vfs::DiskKey;
 use crate::filesystem::fat32::{

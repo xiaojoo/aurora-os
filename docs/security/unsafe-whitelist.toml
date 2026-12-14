@@ -640,3 +640,21 @@ reason = "ADR-529：用户态堆的端到端探针。九处 unsafe 全是分配�
 scope = "user/heapprobe/src/main.rs: Heap / AllocCell / alloc / dealloc / MiniVec::push"
 expires = "永久：程序的用途就是证明用户态堆可用"
 
+
+
+# **ADR-760 第八片：文件级清零后的第二道闸（编译器级）**
+#
+# 上面那些条目是"账"：有 unsafe 就登记，登记了就得算得出来。它挡住"悄悄加"，
+# 但挡不住"加了顺手补登一行"——那时约束仍然只有文档。`[forbid]` 换了个机制：
+# 清单里的文件必须有 `#![forbid(unsafe_code)]`，写进去了补登记也没用，
+# **属性会让编译先失败**（`forbid` 连模块内的 `allow` 都不吃，比 `deny` 硬）。
+#
+# 进清单的条件：该文件已在普查里清零（不是"打算清"）。
+# 出清单的条件：只能先删属性——但那会让 check-unsafe 红，所以退出是被看见的动作。
+[forbid]
+files = [
+  "kernel/src/filesystem/block_notify.rs",
+  "kernel/src/filesystem/vfs_ro.rs",
+  "kernel/src/filesystem/block_io.rs",
+  "kernel/src/time/timer.rs",
+]

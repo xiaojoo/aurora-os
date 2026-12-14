@@ -7089,6 +7089,39 @@ def check_unsafe_registry() -> list[str]:
         extra = sorted(heads - want_heads)
         if missing or extra:
             bad.append(f"unsafe-census.md 的逐处章节与 [modules] 不符：缺 {missing}，多 {extra}")
+
+    # **ADR-760 第八片：文件级清零的编译器闸**。
+    #
+    # 上面两层都是"账要对得上"：有 unsafe 就登记，登记了就得算得出来。这挡住"悄悄加",
+    # 但挡不住"加了顺手补登记一行"——那时规则仍然只活在文档里。这一层不同：
+    # 清单里的文件必须写 `#![forbid(unsafe_code)]`，写进去了补登记也没用，
+    # 属性会让编译先失败。`forbid` 连模块内部的 `allow(unsafe_code)` 都不吃，
+    # 比 `deny` 硬，这是选它的唯一理由。
+    #
+    # 进清单的条件只有一个：该文件已在普查里清零（不是"打算清"）。退出清单＝删属性，
+    # 门禁会红——这样"清零"才不会在下一轮被静默撤回。
+    forbid = doc.get("forbid")
+    if forbid is not None:
+        forbid_files = forbid.get("files") if isinstance(forbid, dict) else None
+        if not isinstance(forbid_files, list) or not forbid_files:
+            bad.append("[forbid] 段存在但 files 不是非空列表：这一层会静默空转")
+        else:
+            per_file: dict[str, int] = {}
+            for site in unsafe_sites():
+                key = site["path"].replace("\\", "/")
+                per_file[key] = per_file.get(key, 0) + 1
+            for rel in forbid_files:
+                target = ROOT / rel
+                if not target.is_file():
+                    bad.append(f"[forbid] 登记了不存在的文件：{rel}")
+                    continue
+                if "#![forbid(unsafe_code)]" not in target.read_text(encoding="utf-8"):
+                    bad.append(f"{rel} 在 [forbid] 清单里，但文件里没有 #![forbid(unsafe_code)]"
+                               "（删了属性就得同时从清单删，否则这一层名存实亡）")
+                count = per_file.get(rel, 0)
+                if count:
+                    bad.append(f"{rel} 在 [forbid] 清单里，但普查算出 {count} 处 unsafe"
+                               "（两者不可能同时成立：编译会失败，清单也得先撤）")
     return bad
 
 

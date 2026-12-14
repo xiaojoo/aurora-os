@@ -1,4 +1,5 @@
 //! ADR-259：用户完成通知账本。只存定长 Copy 记录，不碰 VMO、Proc 或 DMA 租约。
+#![forbid(unsafe_code)]
 
 use crate::filesystem::vfs::BlockError;
 use crate::sync::{IrqSpinLock, RANK_NOTIFY};

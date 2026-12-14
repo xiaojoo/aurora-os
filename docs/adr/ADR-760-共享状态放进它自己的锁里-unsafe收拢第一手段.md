@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的六片
+### 2.1 已落地的八片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -233,6 +233,32 @@ error: Undefined Behavior: Data race detected between (1) retag write on thread
 修法是显式 `MIRI_SYSROOT=H:/aurora-os/target/miri-sysroot` 先 setup 再 test，
 不要删别人的全局缓存。
 
+**第八片（不是迁移，是给"清零"装上编译器闸）四个文件加 `#![forbid(unsafe_code)]`**
+
+`block_notify` / `vfs_ro` / `block_io` / `time/timer` 四个文件已被前几片清到 0。但"清到 0"
+本身不防回涨：精确对账挡住"悄悄加"，挡不住"加了顺手在白名单补一行"。这一片把规则从文档
+搬进编译器。
+
+- 四个文件各加 `#![forbid(unsafe_code)]`。**位置有讲究**：inner attribute 必须在 `//!` 文档块
+  之后、第一个 item 之前。插在文件第一行会打断文档注释，插太晚则不是 inner attribute。
+- `unsafe-whitelist.toml` 新增 `[forbid] files = [...]` 清单；`check_unsafe_registry` 多核三件事：
+  文件必须存在、必须含那个属性、该文件在普查里必须是 0 处（三者任一不成立就红）。
+- 为什么用 `forbid` 而不是 `deny`：`forbid` **连模块内部的 `allow(unsafe_code)` 都不吃**。
+  清零的文件里如果有人想局部破例，`deny` 会被 `allow` 顶掉，`forbid` 不会。
+- 只登记这四个，不是全库 464 个零 unsafe 文件：清单的意义是"这里曾经有过、现在被清干净了"。
+  给天生无 unsafe 的文件加属性是另一件事（覆盖面可以扩，但那时它证明的是别的命题）。
+
+三个负样本，都实测：
+
+1. 删掉 `timer.rs` 的 `#![forbid(unsafe_code)]`（清单不动）⇒
+   `kernel/src/time/timer.rs 在 [forbid] 清单里，但文件里没有 #![forbid(unsafe_code)]`；
+2. 往同一个文件（属性在）追加 `fn probe(){ let _ = unsafe { core::ptr::read(1 as *const u8) }; }`
+   ⇒ `cargo check` **rc=101**，`error: usage of an `unsafe` block`。这是"编译器真的挡住"的唯一证据；
+3. 四个文件加完属性后 `cargo check -p aurora-kernel --target x86_64-unknown-none` 通过
+   （说明它们确实是干净的，不是靠放宽 lint 过的）。
+
+unsafe 计数不变（860 / U4 183）：属性不改变普查口径，改的是"以后还能不能回来"。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -330,6 +356,10 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   顺手改掉一处会反复咬人的口径：`BASELINE.md` 原来把 6 个包名写死在正文里（实际 21 个），
   现在写成"以 `PACKAGES` 为唯一来源"，并明说加包要同时改三处。
 
+- **第八片（forbid 闸）**：`aurora.py check` **56/56、rc=0**（`build/check-forbid-20261214.log`）；
+  三个负样本见 §2.1（删属性 ⇒ 门禁红；塞 `unsafe {}` ⇒ `cargo rc=101`）；
+  `cargo check` 通过说明四个文件确实是干净的。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -358,9 +388,12 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
    `Drop`（全是 `static`，掩盖了"泛化到栈上会泄漏 `T`"这件事）；两者都还没做，也还没被需要。
 3. **MMIO 类型化（`Mmio<T>`）、字节结构 `FromBytes`、`arch/instructions.rs` 集中包装**：
    都还没做，各自需要独立 ADR/切片；`memory/mm` 的 105 处要等这些前置。
-4. **`check-unsafe` 还没有"只许减少"的棘轮**：现在是双向精确对账（增一处也红），
-   但**降下来之后没有机制防止回涨**——因为精确对账本身就防了回涨，这一点已成立；
-   真正缺的是"模块清零后自动加 `#![forbid(unsafe_code)]`"的收尾脚本。
+4. **`check-unsafe` 现在有两层**：第一层是双向精确对账（增一处也红），第二层是第八片的
+   `[forbid]` 清单（清单里的文件必须有 `#![forbid(unsafe_code)]` 且普查为 0，删属性也红）。
+   还缺的是**自动化**："某模块在普查里降到 0 时自动把它加进清单"目前靠人记，
+   漏了不会有人发现（门禁只保证"加了的不许回来"，不保证"清了的必须加"）。
+   要不要写这个收尾脚本，取决于是否还会有更多文件清零——现在只剩 `network/socket` 的
+   `SocketTcp`（3）和几个禁改区，短期内没有第二个候选，所以先不做。
 5. **591（文本口径）与 595（门禁口径）差 4**：原因是 4 个 `extern` 声明在文本正则里
    与门禁的 `UNSITE` 归类不同，未逐个对齐；不影响任何判据，但两套数字并存容易误读，
    下一个人要么统一口径，要么在文档里固定写明两套。
