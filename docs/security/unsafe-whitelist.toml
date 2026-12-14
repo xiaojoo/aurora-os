@@ -367,7 +367,14 @@ U2 = 10
 # （旧名字保留，调用点一字未改）。理由同第二十八片：`arch -> pci`/`arch -> diagnostics`
 # 都是环内边，端口 I/O 搬不进 `arch`；`port` 只依赖 `core`，`bus -> port` 与
 # `diagnostics -> port` 都是环外单向边。净 −3：730-3=727、U1 149-3=146。
-total = 727
+total = 729
+# 2026-12-14 ADR-760 第三十片（**唯一一次记账上升**）：sched/mod U2 8 → 10，total 727 → 729。
+# 这两处是**临时量测代码**，不是产品逻辑：`spawn_inner` 把整段栈页填 0xA5 哨兵、
+# `release_owned_checked` 在撤映射之前扫出「最深用到第几字节」。为什么值得破一次只减不增：
+# `--features framebuffer` 三跑一崩的 `#DF(8)` 只能从 `cr2` 反推出「最后一次踩穿了多少」，
+# 回答不了「`STACK_PAGES = 4` 平时够不够」。有了这个读数，下一步无论是压链峰值还是定栈页数，
+# 都不用再靠崩一次去猜。**`STACK_PAGES` 定稿后这 2 处连同哨兵一起删**（欠账已记入 ADR-760 §7）。
+# 对账：727+2=729、U2 186+2=188。
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -383,7 +390,7 @@ U1 = 146
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
-U2 = 186
+U2 = 188
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -590,7 +597,9 @@ U4 = 2
 
 [modules."sched/mod"]
 U1 = 4
-U2 = 8
+# U2 8 → 10（ADR-760 第三十片）：`stack_fill` 的 `write_bytes` 与 `stack_used` 的
+# `from_raw_parts` 各一处。**临时量测代码**，`STACK_PAGES` 定稿后删除。
+U2 = 10
 U4 = 18
 
 [modules."sched/proc"]

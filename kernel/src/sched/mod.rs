@@ -61,6 +61,66 @@ const STACK_PAGES: usize = 4;
 pub const USER_KSTACK_PAGES: usize = 8;
 #[cfg(not(feature = "fs-open"))]
 pub const USER_KSTACK_PAGES: usize = STACK_PAGES;
+/// 栈水位哨兵（ADR-760 §7 第 −1 条的量测手段）。
+///
+/// `spawn_inner` 把整段栈页填成这个字节；任务结束、映射**还没撤**之前，从低往高找第一个
+/// 不等于它的字节 —— `栈顶 − 那个地址` 就是这条栈历史上最深的一次用量。
+/// 填只在建栈那一刻、扫只在撤栈那一刻，任务运行期间一个字节都不碰。
+///
+/// 为什么要它：`#DF` 的 `cr2` 只能反推出「最后一次踩穿了多少」，看不出一条栈平时用了几成。
+/// 而 `STACK_PAGES = 4` 到底够不够，只能靠这个读数回答。
+const STACK_SENTINEL: u8 = 0xA5;
+
+/// 最近一次量到的栈用量（字节）。
+static STACK_USED_LAST: AtomicUsize = AtomicUsize::new(0);
+/// 迄今最高的一次栈用量，以及它属于哪个任务。
+static STACK_USED_MAX: AtomicUsize = AtomicUsize::new(0);
+static STACK_USED_MAX_ID: AtomicU32 = AtomicU32::new(0);
+/// 被量到「整段全被写过」的次数 —— **栈满就是溢出**，崩不崩只看下面还有没有洞。
+static STACK_USED_FULL: AtomicUsize = AtomicUsize::new(0);
+static STACK_USED_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+
+/// `(最近, 最高, 最高那次的任务 id, 全满次数, 样本数)`。
+pub fn stack_watermarks() -> (usize, usize, u32, usize, usize) {
+    (
+        STACK_USED_LAST.load(Ordering::Relaxed),
+        STACK_USED_MAX.load(Ordering::Relaxed),
+        STACK_USED_MAX_ID.load(Ordering::Relaxed),
+        STACK_USED_FULL.load(Ordering::Relaxed),
+        STACK_USED_SAMPLES.load(Ordering::Relaxed),
+    )
+}
+
+/// 把一段刚映射的栈页填满哨兵。长度取 `hi - lo`，与 `stack_used` 同一个口径
+/// （`spawn_inner` 传的是刚算好的 `map_lo` 与 `stack_hi`，不另算一遍页数）。
+///
+/// 这是**临时量测代码**（ADR-760 §7 第 −1 条），不是产品路径的类型。所以不为它造一个
+/// 承载不变量的新类型，只把「唯一调用点在 `spawn_inner`、紧接 `mm::map` 之后」写在文档里，
+/// 并与 `stack_used` 一起在 `STACK_PAGES` 定稿后删除。
+///
+/// # 调用前提（由 `spawn_inner` 保证）
+/// `lo` 是刚 `alloc_va_range` + `mm::map` 出来的这段栈的起点，`STACK_PAGES` 页全部可写，
+/// 且此刻没有任何别人持有它。
+fn stack_fill(lo: u64, hi: u64) {
+    let n = (hi - lo) as usize;
+    // SAFETY: 见上面的调用前提 —— 本文件只有 `spawn_inner` 一处调用它。
+    unsafe { core::ptr::write_bytes(lo as *mut u8, STACK_SENTINEL, n) };
+}
+
+/// 这条栈历史上最深的一次用量（字节）；整段没被碰过返回 0。
+///
+/// # 调用前提（由 `release_owned_checked` 保证）
+/// `[lo, hi)` 是这个**已经结束**的任务独占的栈，映射尚未撤（句柄还在 `bag` 里）。
+fn stack_used(lo: u64, hi: u64) -> usize {
+    let n = (hi - lo) as usize;
+    // SAFETY: 见上面的调用前提 —— 本文件只有 `release_owned_checked` 一处调用它。
+    let s = unsafe { core::slice::from_raw_parts(lo as *const u8, n) };
+    match s.iter().position(|&b| b != STACK_SENTINEL) {
+        Some(i) => n - i,
+        None => 0,
+    }
+}
+
 /// 用户任务内核栈的 VA 跨度（含栈底 guard 页）。
 const USER_STACK_VA_PAGES: usize = USER_KSTACK_PAGES + 1;
 /// +1 = 栈底 guard 页（永不映射）
@@ -783,6 +843,39 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
     // 因为 `Mapping::drop` 要拿 VMM 锁、可能等 shootdown 回执——
     // 拿着队列去等一把跨 CPU 的锁，等于把两条不变量绑在一起（ADR-048 决策 3）。
     // 退页额度账也在这里（已放 RUNQ）：drop 之后 AS 可能已被销毁，就找不到 Job 了。
+    // 量测：栈还在（映射句柄在 `bag` 里，还没 drop），先读一次水位（ADR-760 §7 第 −1 条）。
+    // 这一读必须放在下面那个 `drop(bag)` 之前 —— 撤了映射就读到别人的内存了。
+    {
+        let (lo, hi, tid) = {
+            let s = rq(cpu);
+            let t = &s.tasks[slot];
+            (t.kstack_lo, t.kstack_hi, t.id)
+        };
+        if lo != 0 && hi > lo {
+            // SAFETY: lo..hi 是这个已结束任务独占的栈；它已不在任何 CPU 上跑，
+            //         映射句柄此刻在 `bag` 里、尚未 drop，所以这段 VA 仍然映射着。
+            let used = stack_used(lo, hi);
+            let cap = (hi - lo) as usize;
+            STACK_USED_LAST.store(used, Ordering::Relaxed);
+            STACK_USED_SAMPLES.fetch_add(1, Ordering::Relaxed);
+            if used >= cap {
+                STACK_USED_FULL.fetch_add(1, Ordering::Relaxed);
+            }
+            if used > STACK_USED_MAX.fetch_max(used, Ordering::Relaxed) {
+                STACK_USED_MAX_ID.store(tid, Ordering::Relaxed);
+            }
+            // 只在用掉七成以上时打一行：串口吞吐本身是要盯的量（同 `SPAWN_TRACE` 的理由）。
+            if used * 4 >= cap * 3 {
+                crate::log_info!(
+                    "stack: task={} used={}/{} ({}%)",
+                    tid,
+                    used,
+                    cap,
+                    used * 100 / cap
+                );
+            }
+        }
+    }
     for it in bag.items.iter().take(bag.n) {
         if let Some(it) = it {
             refund_asmap(it);
@@ -2119,6 +2212,10 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
     let mut owned = OwnedSet::new();
     owned.push(m)?;
     let stack_hi = win.0 + (STACK_VA_PAGES as u64) * mm::PAGE as u64;
+    // 量测：先把整段栈填成哨兵（ADR-760 §7 第 −1 条）。**必须在写首次运行的异常帧之前**，
+    // 否则那一帧会被当成「用过」的足迹，每条栈都凭空多报 184 字节。
+    // SAFETY: [map_lo, stack_hi) 是刚 map 出来、由 `owned` 独占的这段栈，尚无第二个引用。
+    stack_fill(map_lo, stack_hi);
 
     strace("spawn: S4 前 rq");
     let mut s = rq(cpu);
