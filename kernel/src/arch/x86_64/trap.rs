@@ -239,6 +239,22 @@ static TABLES: [TablesSlot; crate::arch::x86_64::cpu::MAX_CPUS] = [const {
     }))
 }; crate::arch::x86_64::cpu::MAX_CPUS];
 
+/// 第 `slot` 个 CPU 的 GDT/TSS/IDT（只读）。
+///
+/// **契约**：只有该槽位的主人**写**（见 `TablesSlot` 的 SAFETY）；读可以跨槽 ——
+/// 判据里的 `tss_offsets` / `gdt_entry` 就是读别人的槽，那是观测，不是写。
+fn tables(slot: usize) -> &'static Tables {
+    // SAFETY: 见 `TablesSlot`；`slot` 由各调用点在入口处查过 `< MAX_CPUS`。
+    unsafe { &*TABLES[slot].0.get() }
+}
+
+/// 同 `tables`，要写的时候用。**不要把返回值存起来跨过一次中断**：
+/// 本槽位的写只在"本 CPU、IF=0"的窗口里合法。
+fn tables_mut(slot: usize) -> &'static mut Tables {
+    // SAFETY: 见 `tables`。
+    unsafe { &mut *TABLES[slot].0.get() }
+}
+
 /// 每个 CPU 的 #DF 栈区间。四张表都用原子量存：BSP 要在 `cpu::is_ready(slot)` 之后
 /// 读 AP 自己写进去的数，用非原子的字段就得再造一把锁，而这里没有任何需要一起看的字段。
 /// guard==0 表示这个槽位还没换上带 guard page 的栈（仍在用 .bss 那一页）。
@@ -316,6 +332,28 @@ extern "C" {
     fn flush_segments(code_sel: u64, data_sel: u16);
 }
 
+/// 第 `v` 个向量的桩地址。`isr_table` 是链接期数组（`global_asm!` 里的标号），读它必须
+/// `unsafe` —— 下面这三行是**全文件唯一**读这几个符号的地方。
+///
+/// 原来 `init_cpu_tables` 的循环里按 `cfg` 分叉写了 5 处 `unsafe { isr_table[v] }`，
+/// 每一处都得自己论证"下标落在 `0..IDT_ENTRIES`"。收进函数后论证只有一份。
+fn isr_addr(v: usize) -> u64 {
+    // SAFETY: `v` 由调用方限制在 `0..IDT_ENTRIES`（`init_cpu_tables` 的循环与
+    // `handler_count_distinct` 的 `0..32` 都满足）。
+    unsafe { isr_table[v] }
+}
+
+fn shootdown_gate_addr() -> u64 {
+    // SAFETY: 长度 1 的链接期数组，下标 0 恒有效。
+    unsafe { isr_shootdown_gate[0] }
+}
+
+#[cfg(feature = "kdump")]
+fn nmi_gate_addr() -> u64 {
+    // SAFETY: 同上。
+    unsafe { isr_nmi_gate[0] }
+}
+
 /// `isr_stub_shootdown` 的 Rust 侧入口。真正的 flush 在 `mm::shootdown_self`，
 /// 这里只是一层不加任何逻辑的转发：转发层写薄，才看得出"这条路径上没有锁"。
 #[no_mangle]
@@ -342,8 +380,8 @@ const fn vectors_with_error_code() -> [bool; IDT_ENTRIES] {
 /// 建立**本 CPU** 的 GDT/TSS/IDT。BSP 在 kmain 早期调用，AP 在 ap_main 第一步调用。
 /// 每个槽位只由它自己的 CPU 写（见 TablesSlot 的 SAFETY 注释）。
 pub fn init_cpu_tables(slot: usize) {
-    // SAFETY: 见 TablesSlot 注释——本 CPU 的 IF=0 阶段，且只写自己那一槽。
-    let t = unsafe { &mut *TABLES[slot].0.get() };
+    // 本 CPU 的 IF=0 阶段，且只写自己那一槽（见 `TablesSlot` 的 SAFETY）。
+    let t = tables_mut(slot);
 
     t.gdt[0] = 0;
     t.gdt[1] = seg(0x9a, true, 0, 0); // code64, P=1, DPL0, S=1
@@ -392,18 +430,14 @@ pub fn init_cpu_tables(slot: usize) {
         // 所以不再需要特例——特例少一处，"哪个向量的现场是真的"这件事就少一处要记的规矩。
         #[cfg(feature = "kdump")]
         let handler = if v == VEC_SHOOTDOWN {
-            unsafe { isr_shootdown_gate[0] }
+            shootdown_gate_addr()
         } else if v == 2 {
-            unsafe { isr_nmi_gate[0] }
+            nmi_gate_addr()
         } else {
-            unsafe { isr_table[v] }
+            isr_addr(v)
         };
         #[cfg(not(feature = "kdump"))]
-        let handler = if v == VEC_SHOOTDOWN {
-            unsafe { isr_shootdown_gate[0] }
-        } else {
-            unsafe { isr_table[v] }
-        };
+        let handler = if v == VEC_SHOOTDOWN { shootdown_gate_addr() } else { isr_addr(v) };
         let ist = if v == 8 { 1 } else { 0 };
         #[cfg(feature = "kdump")]
         let ist = if v == 2 { 2 } else { ist };
@@ -461,8 +495,8 @@ pub fn install_exception_stack(slot: usize) -> Result<ExStackInfo, crate::mm::Mm
     EX_STACK_TOP[slot].store(top, Ordering::Relaxed);
     // guard 最后发布：读到它非 0 就意味着其余三个数也已经写好（Release/Acquire 配对）
     EX_GUARD[slot].store(guard_va, Ordering::Release);
-    // SAFETY: 见 TablesSlot——本 CPU 写自己那一槽的 TSS，此刻本 CPU IF=0
-    let t = unsafe { &mut *TABLES[slot].0.get() };
+    // 本 CPU 写自己那一槽的 TSS，此刻本 CPU IF=0（见 `TablesSlot`）
+    let t = tables_mut(slot);
     // SAFETY: packed 字段，见 `Tss` 注释；偏移由 `tss_offsets` 复核
     unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), top) };
     Ok(ExStackInfo { guard_va, stack_lo, stack_hi, top })
@@ -1156,8 +1190,8 @@ pub fn set_rsp0(slot: usize, va: u64) {
     if slot >= crate::arch::x86_64::cpu::MAX_CPUS {
         return;
     }
-    // SAFETY: 见 TablesSlot——本 CPU 写自己那一槽的 TSS
-    let t = unsafe { &mut *TABLES[slot].0.get() };
+    // 本 CPU 写自己那一槽的 TSS（见 `TablesSlot`）
+    let t = tables_mut(slot);
     // SAFETY: packed 字段必须按不可对齐的方式写（见 `Tss` 的注释：这个字段落在
     // 偏移 4，而 `u64` 的自然对齐是 8，引用与直接赋值都不允许）
     unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.rsp0), va) };
@@ -1165,10 +1199,8 @@ pub fn set_rsp0(slot: usize, va: u64) {
     // **一个写入点喂两个消费者**，所以"rsp0 与快路径不同源"这种错法在结构上不会出现；
     // 判据仍然交叉核对（`fast_area_of` vs `tss_offsets`），因为"同一个函数写"不等于"同一个值"。
     if slot < crate::arch::x86_64::cpu::MAX_CPUS {
-        // SAFETY: 本 CPU 写自己那一格
-        unsafe {
-            (*FAST_AREAS[slot].0.get()).kstack_top = va;
-        }
+        // 本 CPU 写自己那一格
+        fast_area_mut(slot).kstack_top = va;
     }
 }
 
@@ -1191,8 +1223,8 @@ pub fn gdt_entry(slot: usize, i: usize) -> Option<u64> {
     if slot >= crate::arch::x86_64::cpu::MAX_CPUS || i >= GDT_QWORDS {
         return None;
     }
-    // SAFETY: 只读，且读的是自己那一槽
-    Some(unsafe { (*TABLES[slot].0.get()).gdt[i] })
+    // 只读；读哪一槽由 `slot` 指名（判据会读别人的槽，那是观测）
+    Some(tables(slot).gdt[i])
 }
 
 /// `bench-pf-load` 注入的确定性负载：20 万次不依赖内存的加法/或运算。
@@ -1363,6 +1395,18 @@ static FAST_AREAS: [FastSlotCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const {
     }))
 }; crate::arch::x86_64::cpu::MAX_CPUS];
 
+/// 第 `slot` 个 CPU 的快路径区（只读）。
+fn fast_area(slot: usize) -> &'static FastArea {
+    // SAFETY: 见 `FastSlotCell`；`slot` 由调用点查过 `< MAX_CPUS`。
+    unsafe { &*FAST_AREAS[slot].0.get() }
+}
+
+/// 同 `fast_area`，写的时候用（写窗口同 `tables_mut`）。
+fn fast_area_mut(slot: usize) -> &'static mut FastArea {
+    // SAFETY: 见 `fast_area`。
+    unsafe { &mut *FAST_AREAS[slot].0.get() }
+}
+
 static FAST_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// 装机时读回的 EFER/STAR/LSTAR 值，供用例核对"写了并且生效了"。
 static FAST_READBACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -1376,8 +1420,8 @@ pub fn fast_area_of(slot: usize) -> Option<(u64, u64)> {
     if slot >= crate::arch::x86_64::cpu::MAX_CPUS {
         return None;
     }
-    // SAFETY: 只读本 CPU 那一格的快照；跨槽读只是观测（同 `rsp0_of`）
-    let a = unsafe { &*FAST_AREAS[slot].0.get() };
+    // 只读那一格的快照；跨槽读只是观测（同 `rsp0_of`）
+    let a = fast_area(slot);
     Some((a.kstack_top, a.slot))
 }
 
@@ -1415,10 +1459,8 @@ pub fn install_fastpath(slot: usize) -> bool {
     crate::arch::x86_64::cpu::wrmsr(crate::arch::x86_64::cpu::MSR_GS_BASE, 0);
     let area = FAST_AREAS[slot].0.get() as u64;
     let gs_seen = crate::arch::x86_64::cpu::wrmsr(crate::arch::x86_64::cpu::MSR_KERNEL_GS_BASE, area);
-    // SAFETY: 本 CPU 写自己那一格
-    unsafe {
-        (*FAST_AREAS[slot].0.get()).slot = slot as u64;
-    }
+    // 本 CPU 写自己那一格
+    fast_area_mut(slot).slot = slot as u64;
     let (s_seen, l_seen) = (crate::arch::x86_64::cpu::rdmsr(crate::arch::x86_64::cpu::MSR_STAR), crate::arch::x86_64::cpu::rdmsr(crate::arch::x86_64::cpu::MSR_LSTAR));
     FAST_READBACK[0].store(efer, Ordering::Relaxed);
     FAST_READBACK[1].store(s_seen, Ordering::Relaxed);
@@ -1867,7 +1909,7 @@ isr_nmi_gate:
 pub fn handler_count_distinct() -> usize {
     let mut seen = [0u64; 32];
     for i in 0..32 {
-        seen[i] = unsafe { isr_table[i] };
+        seen[i] = isr_addr(i);
     }
     let mut n = 0;
     for i in 0..32 {

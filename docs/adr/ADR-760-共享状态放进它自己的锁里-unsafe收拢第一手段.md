@@ -2992,6 +2992,117 @@ U4 104 → 96、U5 235 → 234。U2 与 U1 一处没动：剩下的是真正的�
 `ucopy_to` 的 STAC/CLAC 窗口）、HHDM 别名读写与段装载，它们不是"被重复手写"，而是这条路径
 本身就在搬地址。
 
+### 第四十二片：per-CPU 槽的访问器 —— 把"这是哪个槽"的论证收进函数（699 → 690）
+
+这一片的入口本来在 `capture`：那个文件有 **4 个** `unsafe impl Sync`（`SnapshotCell` /
+`CaptureStack` / `RegionCell` / `BootInfoCell`），看上去和第二十六片的 `Scratch`、第四十一片的
+`PROG` 是同一类"包装类型 + 一个 Sync"，摘掉就是 −4。逐点普查之后否掉了，理由写在下面第一节；
+真正做成的，是同一批 static 上**另一种**重复：**每次访问都重写一遍"`slot`/`cpu` 是谁、
+为什么它是合法的"**。这一片不改任何数据结构、不改任何运行期行为，只把那份论证从 11 个调用点
+搬进 7 个私有函数。
+
+#### 一、为什么不能把 capture 的四个 `Sync` 换成 `Once`/`PerCpu`
+
+三条独立的硬约束，任何一条都足以否掉：
+
+1. **ABI 钉死了布局。** `SNAPSHOTS` 与 `REGIONS` 的**物理地址**被写进
+   `CaptureBootInfo.snapshots_phys` / `regions_phys` 交给第二内核，那边按
+   `[CaptureCpu; N]` / `[CaptureRegion; N]` **直接在 offset 0 上解释**。`Once<T>` 前面带一个
+   `AtomicU8` 头，换成它等于把数组整体挪后一字节 —— 破 ABI，不是重构。
+2. **`PerCpu::new` 要求 `T: Copy`。** `CaptureStack` 是 16 KiB 的 `UnsafeCell<[u8; N]>`，
+   `Tables` 里也有大数组，两者都不 `Copy`，构造期这一关就过不去。
+3. **`PerCpu` 明确拒绝 `get_mut`。** 第二十片的原文：「只提供整体覆盖而不提供 `get_mut`：
+   后者会把 `&mut T` 交出去，两个 CPU 同时拿到同一个槽的 `&mut` 就是 UB」。而 `TABLES` /
+   `FAST_AREAS` / `SNAPSHOTS` 全都是**在槽里就地把字段一个个填**的场景，需要的恰恰是这个
+   `get_mut`。
+
+于是换刀口：**锁和布局都不动，动"怎么拿到它"**。这仍然是本 ADR 的主线——把
+"我知道我在干什么"从调用点收进类型/函数，只不过这一片收的不是 `Sync`，是**槽位归属**。
+
+#### 二、`arch/x86_64/trap`：27 → 21
+
+`TABLES`/`FAST_AREAS` 是 `[const { TablesSlot(UnsafeCell::new(..)) }; MAX_CPUS]` 这种
+"用 inline const 重复一个非 `Copy` 值"的构造（这个手法本身值得留着），代价是**每次访问都要
+自己解一层 `UnsafeCell`**：`(*TABLES[slot].0.get())` 在文件里出现 5 次，
+`(*FAST_AREAS[slot].0.get())` 5 次。每一处的 SAFETY 都只能写"见 `TablesSlot`"——
+一条注释在 10 个地方被抄了 10 遍，就等于**没有一处真的论证过**。
+
+改成四个私有访问器：
+
+```rust
+fn tables(slot: usize) -> &'static Tables          // 读：判据可跨槽观测
+fn tables_mut(slot: usize) -> &'static mut Tables  // 写：只在本 CPU、IF=0 的窗口里
+fn fast_area(slot: usize) -> &'static FastArea
+fn fast_area_mut(slot: usize) -> &'static mut FastArea
+```
+
+两个设计选择值得记下来：
+
+* **`_mut` 返回 `&'static mut` 而不是闭包。** 第二十六片的 `Scratch::with` 用闭包，是因为
+  那里"借用不能带出去"要靠**运行时独占**（CAS）来保证，闭包是那个保证的载体。这里不一样：
+  独占由"只有槽主人写自己的槽"这条**约定**给出，编译器管不了，闭包也就多不出任何保证——
+  只会把 `init_cpu_tables` 那 80 行（`addr_of_mut!(t.tss)`、`t.df_stack.as_ptr()`、
+  两次 `write_unaligned`、`t.idt[v] = idt_gate(..)`、`size_of_val(&t.gdt)` 全在同一个 `t` 上）
+  整体再缩进一层。文档里写死"不要把返回值存起来跨过一次中断"，和 `PerCpu::get` 同级。
+* **`tables()` 允许跨槽读。** `tss_offsets` / `gdt_entry` 是判据，本来就按 `slot` 去读
+  **别人**的槽；把"读"也锁成"只能读自己的"会逼着判据再造一条后门。契约因此写成
+  "只有主人**写**"，而不是"只有主人碰"。
+
+**`isr` 那五个更值。** `init_cpu_tables` 的建表循环里，`handler` 的选择被 `cfg` 分叉成两段，
+两段里各有一份 `unsafe { isr_shootdown_gate[0] }` 和 `unsafe { isr_table[v] }`，`kdump` 那支
+还多一个 `unsafe { isr_nmi_gate[0] }` —— 同一句"下标落在 `0..IDT_ENTRIES`"的论证写了 5 遍，
+`handler_count_distinct` 里又写第 6 遍。收成 `isr_addr(v)` / `shootdown_gate_addr()` /
+`nmi_gate_addr()`（后者仍带 `#[cfg(feature = "kdump")]`），**全文件读这三个链接期符号的
+`unsafe` 只剩 3 处**，论证只有一份。
+
+**有一处没能省，值得单独记：`tss_offsets` 的 L126。** 那行原本是
+`unsafe { let base = addr_of_mut!((*TABLES[slot].0.get()).tss) as *const u8; ... }`，
+看起来是 5 处裸解引用之一。但它的 `unsafe` 里还有三次 `read_unaligned` —— 换掉取址方式之后
+`unsafe` 还得留着给那三次读用，**站点数不变**。这就是"按形状数出来的 5 处"和"真正能减的处数"
+之间的差：`unsafe` 块的边界不等于可消点的边界。最终 `TABLES` 侧只减了 2 处，不是 3 处。
+
+#### 三、`capture`：26 → 23
+
+`SNAPSHOTS` / `REGIONS` / `BOOT_INFO` 三个 static 补 `snap_words(cpu)` / `regions_mut()` /
+`boot_info()` / `boot_info_mut()`。收益来自两处很不一样的形状：
+
+* **`init` 里那个 40 行的 `unsafe {}` 整块消失。** 它同时包着 `let regions = &mut *REGIONS
+  .0.get();` 和 `let boot = &mut *BOOT_INFO.0.get();` 两件事，于是**任何一处要加一行，都得
+  在那个大块里加**。两个访问器进来之后，块里再没有一条需要 `unsafe` 的语句，整个块被拆掉
+  （连带 4 个空格的缩进），40 行代码回到普通缩进层级。
+* **`STACKS[cpu]` 那句是纯粹的账簿错误。** 原文是
+  `let stack = unsafe { &*core::ptr::addr_of!(STACKS[cpu]) };`，然后**只取了一个字段的地址**
+  去算栈顶。`UnsafeCell::get` 本身就是安全操作，`&STACKS[cpu].bytes` 也是安全的——
+  这句 `unsafe` 一直在为"取字段"付账，一分钱的解引用都没有。改成 `stack_top_of(cpu)` 之后
+  **连访问器都不用加**（里面没有一条 `unsafe`），站点直接 −1。写在这里是因为它不容易被
+  下一次普查看见：形状上是"取静态数组元素的地址"，和真正的裸指针解引用长得一模一样。
+
+#### 四、记账、门禁与读数
+
+`arch/x86_64/trap` 27 → **21**（U1 18 → 12，U4 9 不动），`capture` 26 → **23**
+（U2 11 → 10，U4 10 → 8），total 699 → **690**，U1 151 → 145、U2 165 → 164、U4 96 → 94，
+U3/U5/U6 一处没动。新增的 7 个访问器里，`stack_top_of` 是零 `unsafe`，其余 6 个各 1 处。
+
+**门禁咬了一次，咬在"汇总有两份"上。** 改完 `total` 与各模块的格子，`check-unsafe` 报
+`U1=151，源码算出 145`：登记表里除了 `[modules."*"]` 的逐格，还有一段
+`[unsafe-census]` 存着**全局分类汇总**（`total` / `U1`..`U6`），而它离 `[modules]` 段有一千多行。
+只改 `total` 而漏改那三行，门禁能看见。这不是麻烦，恰恰是"两份汇总必然分家"的那条老经验：
+**同一个数存两处，就得两处一起改，否则第二处会先烂在没人的地方。**
+
+三档读数与上一片**逐字节相同**（默认 154 / 29,920 · handles 309 / 29,920 ·
+framebuffer 320 / 29,936，`无读数` 各 1 条），门禁 56 ok / 0 FAIL。这一片从头到尾没有一行
+执行语义变化——`init_cpu_tables` 写的还是同一批字节，`enter_capture` 算出的还是同一个栈顶。
+**读数不动在这里是正面证据**，不是"改了没用"。
+
+#### 五、还剩下什么（需要裁决）
+
+`PerCpu<T, N>` 目前的接口是 `get` / `try_get` / `set` / `slot_ptr`，第二十片拒绝 `get_mut` 的
+理由（会交出 `&mut T`）是对的，但这一片已经证明：**同样的 `&mut` 在"只有主人写"这条约定下
+是可以安全交出去的**——`tables_mut` 就是这么写的。若给 `PerCpu` 加一个 `with_mut(slot, f)`
+闭包版（不返回 `&mut`、不破坏它现有的任何保证），`TABLES`（6 处）、`FAST_AREAS`（4 处）、
+`SNAPSHOTS`（3 处）可以并进来，预计再 −10 左右，而且能把这七个私有访问器收敛成一个。
+代价是**改第二十片已定的接口语义**，按本仓库纪律要先裁决，所以这一片没有动它。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点

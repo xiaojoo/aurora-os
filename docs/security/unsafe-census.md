@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 699 处。U1 151 · U2 165 · U3 2 · U4 96 · U5 234 · U6 51
+总计 690 处。U1 145 · U2 164 · U3 2 · U4 94 · U5 234 · U6 51
 
 > **2026-12-15（ADR-760 第四十一片）：`sched/user` 28 → 19（U4 8 → 0、U5 6 → 5），总计 708 → 699。**
 > 两簇都是"同一个形状在本文件里又写了一遍"：`PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`
@@ -442,32 +442,27 @@ static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe
 | 类别 | 行 | 形状 |
 |---|---|---|
 | U4 | 126 | `unsafe { let base = core::ptr::addr_of_mut!((*TABLES[slot].0.get()).tss) as *const u8; Some((` |
-| U1 | 197 | `unsafe { core::arch::asm!("int {}", const VEC_RESCHED) }; }` |
-| U4 | 229 | `unsafe impl Sync for TablesSlot {} static TABLES: [TablesSlot; crate::arch::x86_64::cpu::MAX_CPUS] = [const {` |
-| U1 | 346 | `let t = unsafe { &mut *TABLES[slot].0.get() }; t.gdt[0] = 0;` |
-| U1 | 376 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), ist1) }; #[cfg(feature = "kdump")] {` |
-| U1 | 381 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[1]), nmi_top) }; }` |
-| U1 | 395 | `unsafe { isr_shootdown_gate[0] } } else if v == 2 { unsafe { isr_nmi_gate[0] }` |
-| U1 | 397 | `unsafe { isr_nmi_gate[0] } } else { unsafe { isr_table[v] }` |
-| U1 | 399 | `unsafe { isr_table[v] } }; #[cfg(not(feature = "kdump"))]` |
-| U1 | 403 | `unsafe { isr_shootdown_gate[0] } } else { unsafe { isr_table[v] }` |
-| U1 | 405 | `unsafe { isr_table[v] } }; let ist = if v == 8 { 1 } else { 0 };` |
-| U1 | 430 | `unsafe { core::arch::asm!("lgdt [{}]", in(reg) &gdtr); flush_segments(SEL_CODE, SEL_DATA);` |
-| U1 | 465 | `let t = unsafe { &mut *TABLES[slot].0.get() }; // SAFETY: packed 字段，见 `Tss` 注释；偏移由 `tss_offsets` 复核 unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), top) };` |
-| U1 | 467 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), top) }; Ok(ExStackInfo { guard_va, stack_lo, stack_hi, top }) }` |
-| U4 | 672 | `unsafe impl Sync for StatsTable {} static STATS: StatsTable = StatsTable(core::cell::UnsafeCell::new([const { new_row() }; crate::arch::x86_64::cpu::MAX_CPUS]));` |
-| U4 | 685 | `unsafe { &(*STATS.0.get())[slot] } }` |
-| U4 | 1160 | `let t = unsafe { &mut *TABLES[slot].0.get() }; // SAFETY: packed 字段必须按不可对齐的方式写（见 `Tss` 的注释：这个字段落在 // 偏移 4，而 `u64` 的自然对齐是 8，引用与直接赋值都不允许）` |
-| U1 | 1163 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.rsp0), va) }; // 同一个值发布给快路径：`SYSCALL` 不查 TSS，硬件不给它换栈。 // **一个写入点喂两个消费者**，所以"rsp0 与快路径不同源"这种错法在结构上不会出现；` |
-| U4 | 1169 | `unsafe { (*FAST_AREAS[slot].0.get()).kstack_top = va; }` |
-| U1 | 1195 | `Some(unsafe { (*TABLES[slot].0.get()).gdt[i] }) }` |
-| U1 | 1211 | `pub unsafe extern "C" fn aurora_trap_entry(frame: &mut TrapFrame) { // P3/P5 的下界读数（新边界见 `isr_common` 出口那段的注释：不含异常桩的寄存器保存）。 // 取完就存进本 CPU 的行，致命出口那条路径要从这里回看。` |
-| U1 | 1277 | `unsafe { core::arch::asm!("call pf_probe", in("rdi") addr, lateout("rax") ret, options(preserves_flags)); }` |
-| U1 | 1309 | `unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }; } }` |
-| U4 | 1353 | `unsafe impl Sync for FastSlotCell {} static FAST_AREAS: [FastSlotCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { FastSlotCell(core::cell::UnsafeCell::new(FastArea {` |
-| U4 | 1380 | `let a = unsafe { &*FAST_AREAS[slot].0.get() }; Some((a.kstack_top, a.slot)) }` |
-| U4 | 1419 | `unsafe { (*FAST_AREAS[slot].0.get()).slot = slot as u64; }` |
-| U1 | 1870 | `seen[i] = unsafe { isr_table[i] }; } let mut n = 0;` |
+| U1 | 197 | `unsafe { core::arch::asm!("int {}", const VEC_RESCHED) }; } ` |
+| U4 | 229 | `unsafe impl Sync for TablesSlot {}  static TABLES: [TablesSlot; crate::arch::x86_64::cpu::MAX_CPUS] = [const {` |
+| U4 | 248 | `unsafe { &*TABLES[slot].0.get() } } ` |
+| U4 | 255 | `unsafe { &mut *TABLES[slot].0.get() } } ` |
+| U1 | 343 | `unsafe { isr_table[v] } } ` |
+| U1 | 348 | `unsafe { isr_shootdown_gate[0] } } ` |
+| U1 | 354 | `unsafe { isr_nmi_gate[0] } } ` |
+| U1 | 414 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), ist1) }; #[cfg(feature = "kdump")] {` |
+| U1 | 419 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[1]), nmi_top) }; } ` |
+| U1 | 464 | `unsafe { core::arch::asm!("lgdt [{}]", in(reg) &gdtr); flush_segments(SEL_CODE, SEL_DATA);` |
+| U1 | 501 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), top) }; Ok(ExStackInfo { guard_va, stack_lo, stack_hi, top }) }` |
+| U4 | 706 | `unsafe impl Sync for StatsTable {} static STATS: StatsTable = StatsTable(core::cell::UnsafeCell::new([const { new_row() }; crate::arch::x86_64::cpu::MAX_CPUS])); ` |
+| U4 | 719 | `unsafe { &(*STATS.0.get())[slot] } } ` |
+| U1 | 1197 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.rsp0), va) }; // 同一个值发布给快路径：`SYSCALL` 不查 TSS，硬件不给它换栈。 // **一个写入点喂两个消费者**，所以"rsp0 与快路径不同源"这种错法在结构上不会出现；` |
+| U1 | 1243 | `pub unsafe extern "C" fn aurora_trap_entry(frame: &mut TrapFrame) { // P3/P5 的下界读数（新边界见 `isr_common` 出口那段的注释：不含异常桩的寄存器保存）。 // 取完就存进本 CPU 的行，致命出口那条路径要从这里回看。` |
+| U1 | 1309 | `unsafe { core::arch::asm!("call pf_probe", in("rdi") addr, lateout("rax") ret, options(preserves_flags)); }` |
+| U1 | 1341 | `unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }; } }` |
+| U4 | 1385 | `unsafe impl Sync for FastSlotCell {} static FAST_AREAS: [FastSlotCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { FastSlotCell(core::cell::UnsafeCell::new(FastArea {` |
+| U4 | 1401 | `unsafe { &*FAST_AREAS[slot].0.get() } } ` |
+| U4 | 1407 | `unsafe { &mut *FAST_AREAS[slot].0.get() } } ` |
+
 
 ### boot/limine
 
@@ -1458,7 +1453,12 @@ ADR-044 的棘轮不许。**修法不是放宽棘轮**，而是把 `Once` 独立
 ### capture
 
 ADR-247 主内核捕获交接与共享 ABI：U1 5（`unsafe extern "C"` 的三个入口声明、`mov rsp` 取旧栈；
-原来的 4 处 `cli`/`cli_hlt` 已换 `instructions::`，见第二十三刀）、U2 11、U4 10。
+原来的 4 处 `cli`/`cli_hlt` 已换 `instructions::`，见第二十三刀）、U2 10、U4 8。
+第四十二片：`SNAPSHOTS`/`REGIONS`/`BOOT_INFO` 三个 static 各补 `snap_words`/`regions_mut`/
+`boot_info`/`boot_info_mut` 访问器（4 处），替掉 7 处调用点的裸解引用；`STACKS[cpu]` 那句
+`unsafe { &*addr_of!(STACKS[cpu]) }` 整个消失 —— 它只为拿 `bytes` 字段的地址，`UnsafeCell::get`
+本就安全，这句 unsafe 一直在为"取字段"付账。26 → 23。ABI 一个字节没动（`snapshots_phys`/
+`regions_phys` 仍指向 offset 0 的定长数组，与第二内核的解释方式一致）。
 原文：U1 9（CLI/RSP/RBP、栈切换与第二内核跳转），U2 11（8 MiB 固定 capture 区、HHDM 拷贝、静态物理地址翻译），U4 10（每 CPU UnsafeCell 栈/快照与 BootInfo 单写者）。所有 AP 停车前只写自身槽；旧栈 `Site`/`TrapFrame` 在切栈后复制，捕获终点不返回。
 
 ### capture/ahci

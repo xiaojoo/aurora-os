@@ -8,7 +8,7 @@ use aurora_capture::{
     CPU_CR2, CPU_CR3, CPU_CR4, CPU_CS, CPU_ERR, CPU_RAX, CPU_RBP, CPU_RBX,
     CPU_RCX, CPU_RDI, CPU_RDX, CPU_RFLAGS, CPU_RIP, CPU_RSI, CPU_RSP, CPU_R8,
     CPU_R9, CPU_R10, CPU_R11, CPU_R12, CPU_R13, CPU_R14, CPU_R15,
-    CPU_SOURCE, CPU_SS, CPU_TSC, CPU_VALID, CPU_VECTOR,
+    CPU_SOURCE, CPU_SS, CPU_TSC, CPU_VALID, CPU_VECTOR, CPU_WORDS,
 };
 
 use crate::arch::x86_64::{cpu, trap};
@@ -27,6 +27,16 @@ struct SnapshotCell(UnsafeCell<[CaptureCpu; CAPTURE_MAX_CPUS]>);
 unsafe impl Sync for SnapshotCell {}
 
 static SNAPSHOTS: SnapshotCell = SnapshotCell(UnsafeCell::new([CaptureCpu::empty(); CAPTURE_MAX_CPUS]));
+
+/// 第 `cpu` 个快照的 `words`（可写）。**只有该 CPU 自己调**：`SnapshotCell` 的 SAFETY
+/// 就挂在"每个 CPU 只写自己那一格"上，两个写者写同一格是数据竞争。
+///
+/// 不包成 `with_*` 闭包：两处调用点都是"进函数就取、按 `CPU_*` 偏移填 20 多格、填完就丢"，
+/// 闭包会把这 20 多行整体再缩进一层，读起来更差。
+fn snap_words(cpu: usize) -> &'static mut [u64; CPU_WORDS] {
+    // SAFETY: 见上；`cpu` 在调用点已 `% CAPTURE_MAX_CPUS`。
+    unsafe { &mut (*SNAPSHOTS.0.get())[cpu].words }
+}
 static ENTERED: [AtomicBool; CAPTURE_MAX_CPUS] = [const { AtomicBool::new(false) }; CAPTURE_MAX_CPUS];
 static PARKED: [AtomicBool; CAPTURE_MAX_CPUS] = [const { AtomicBool::new(false) }; CAPTURE_MAX_CPUS];
 static LEADER: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -44,6 +54,16 @@ static STACKS: [CaptureStack; CAPTURE_MAX_CPUS] = [const {
     CaptureStack { bytes: UnsafeCell::new([0; CAPTURE_STACK_BYTES]) }
 }; CAPTURE_MAX_CPUS];
 
+/// 第 `cpu` 条 capture 栈的栈顶（16 字节对齐）。
+///
+/// **不需要 `unsafe`**：只算地址、不解引用。原来那句
+/// `unsafe { &*core::ptr::addr_of!(STACKS[cpu]) }` 只是为了拿到 `bytes` 的地址，
+/// 而 `UnsafeCell::get` 本身就是安全操作 —— 那句 unsafe 一直在为"取字段"付账。
+fn stack_top_of(cpu: usize) -> u64 {
+    let base = STACKS[cpu].bytes.get() as *const u8 as u64;
+    (base + CAPTURE_STACK_BYTES as u64) & !0xf
+}
+
 #[repr(C, align(64))]
 struct RegionCell(UnsafeCell<[CaptureRegion; CAPTURE_MAX_REGIONS]>);
 // SAFETY: init 在启动期单核写入，捕获路径只读。
@@ -51,6 +71,12 @@ unsafe impl Sync for RegionCell {}
 static REGIONS: RegionCell = RegionCell(UnsafeCell::new(
     [CaptureRegion { base: 0, length: 0, kind: 0 }; CAPTURE_MAX_REGIONS],
 ));
+
+/// 第 `i` 个内存区间。**只在启动期单核填一次**（见 `RegionCell` 的 SAFETY）。
+fn regions_mut() -> &'static mut [CaptureRegion; CAPTURE_MAX_REGIONS] {
+    // SAFETY: `init` 在启动期单核调用，返回的 `&mut` 不跨函数保存。
+    unsafe { &mut *REGIONS.0.get() }
+}
 
 struct BootInfoCell(UnsafeCell<CaptureBootInfo>);
 // SAFETY: init 在启动期单核写入，leader 在停 AP 后更新并读取。
@@ -81,6 +107,18 @@ static BOOT_INFO: BootInfoCell = BootInfoCell(UnsafeCell::new(CaptureBootInfo {
     capture_lba: 0,
     capture_sectors: 0,
 }));
+
+/// 交给第二内核的那份启动信息（只读）。
+fn boot_info() -> &'static CaptureBootInfo {
+    // SAFETY: 见 `BootInfoCell`；调用点都在"启动期单核"或"AP 已全部停车"之后。
+    unsafe { &*BOOT_INFO.0.get() }
+}
+
+/// 同 `boot_info`，写的时候用（`init_io` 与 leader 收尾各一处）。
+fn boot_info_mut() -> &'static mut CaptureBootInfo {
+    // SAFETY: 见 `boot_info`。
+    unsafe { &mut *BOOT_INFO.0.get() }
+}
 
 core::arch::global_asm!(
     r#"
@@ -147,65 +185,63 @@ pub fn init() -> Result<(), crate::mm::MmError> {
     let payload_checksum = checksum(payload);
 
     let mut region_count = 0usize;
-    // SAFETY: REGIONS/BOOT_INFO 是 static，init 在启动期单核调用，之后只读。
-    unsafe {
-        let regions = &mut *REGIONS.0.get();
-        for i in 0..crate::mm::region_count() {
-            if region_count == CAPTURE_MAX_REGIONS {
-                break;
-            }
-            let r = crate::mm::region(i).ok_or(crate::mm::MmError::InvalidAddress)?;
-            if r.length == 0 {
-                continue;
-            }
-            regions[region_count] = CaptureRegion { base: r.base, length: r.length, kind: r.kind as u64 };
-            region_count += 1;
+// SAFETY: REGIONS/BOOT_INFO 是 static，init 在启动期单核调用，之后只读。
+    let regions = regions_mut();
+    for i in 0..crate::mm::region_count() {
+        if region_count == CAPTURE_MAX_REGIONS {
+            break;
         }
-        if region_count == 0 {
-            return Err(crate::mm::MmError::InvalidAddress);
+        let r = crate::mm::region(i).ok_or(crate::mm::MmError::InvalidAddress)?;
+        if r.length == 0 {
+            continue;
         }
-        let boot = &mut *BOOT_INFO.0.get();
-        *boot = CaptureBootInfo {
-            magic: CAPTURE_MAGIC,
-            version: CAPTURE_VERSION,
-            size: core::mem::size_of::<CaptureBootInfo>() as u32,
-            checksum: 0,
-            hhdm_offset: hhdm,
-            main_image_phys: crate::mm::image_phys_base().ok_or(crate::mm::MmError::InvalidAddress)?,
-            main_image_bytes: crate::mm::image_phys_end().ok_or(crate::mm::MmError::InvalidAddress)?.saturating_sub(crate::mm::image_phys_base().ok_or(crate::mm::MmError::InvalidAddress)?),
-            capture_phys: phys,
-            capture_bytes: CAPTURE_PHYS_BYTES as u64,
-            capture_payload_bytes: payload.len() as u32,
-            capture_payload_checksum: payload_checksum,
-            snapshots_phys: static_phys(core::ptr::addr_of!(SNAPSHOTS) as u64)?,
-            snapshots_len: core::mem::size_of_val(&SNAPSHOTS) as u32,
-            regions_phys: static_phys(core::ptr::addr_of!(REGIONS) as u64)?,
-            regions_len: region_count as u32,
-            ahci_mmio_phys: 0,
-            ahci_port: 0,
-            ahci_dma_phys: phys + CAPTURE_DMA_OFFSET as u64,
-            ahci_dma_bytes: CAPTURE_DMA_BYTES as u32,
-            serial_port: 0x3f8,
-            online_cpus: cpu::registered() as u32,
-            parked_cpus: 0,
-            capture_lba: CAPTURE_LBA,
-            capture_sectors: CAPTURE_SECTORS,
-        };
+        regions[region_count] = CaptureRegion { base: r.base, length: r.length, kind: r.kind as u64 };
+        region_count += 1;
     }
+    if region_count == 0 {
+        return Err(crate::mm::MmError::InvalidAddress);
+    }
+    let boot = boot_info_mut();
+    *boot = CaptureBootInfo {
+        magic: CAPTURE_MAGIC,
+        version: CAPTURE_VERSION,
+        size: core::mem::size_of::<CaptureBootInfo>() as u32,
+        checksum: 0,
+        hhdm_offset: hhdm,
+        main_image_phys: crate::mm::image_phys_base().ok_or(crate::mm::MmError::InvalidAddress)?,
+        main_image_bytes: crate::mm::image_phys_end().ok_or(crate::mm::MmError::InvalidAddress)?.saturating_sub(crate::mm::image_phys_base().ok_or(crate::mm::MmError::InvalidAddress)?),
+        capture_phys: phys,
+        capture_bytes: CAPTURE_PHYS_BYTES as u64,
+        capture_payload_bytes: payload.len() as u32,
+        capture_payload_checksum: payload_checksum,
+        snapshots_phys: static_phys(core::ptr::addr_of!(SNAPSHOTS) as u64)?,
+        snapshots_len: core::mem::size_of_val(&SNAPSHOTS) as u32,
+        regions_phys: static_phys(core::ptr::addr_of!(REGIONS) as u64)?,
+        regions_len: region_count as u32,
+        ahci_mmio_phys: 0,
+        ahci_port: 0,
+        ahci_dma_phys: phys + CAPTURE_DMA_OFFSET as u64,
+        ahci_dma_bytes: CAPTURE_DMA_BYTES as u32,
+        serial_port: 0x3f8,
+        online_cpus: cpu::registered() as u32,
+        parked_cpus: 0,
+        capture_lba: CAPTURE_LBA,
+        capture_sectors: CAPTURE_SECTORS,
+    };
     crate::log_info!("kdump: capture reserved phys={:#x} bytes={} payload={}", phys, CAPTURE_PHYS_BYTES, payload.len());
     Ok(())
 }
 
 pub fn init_io() -> Result<(), crate::driver::ahci::AhciError> {
     const CAPTURE_PORT: u8 = 1;
-    let (dma_phys, dma_bytes) = unsafe {
-        let boot = &*BOOT_INFO.0.get();
+    let (dma_phys, dma_bytes) = {
+        let boot = boot_info();
         (boot.ahci_dma_phys, boot.ahci_dma_bytes as usize)
     };
     match crate::driver::ahci::prepare_capture(CAPTURE_PORT, dma_phys, dma_bytes) {
         Ok(io) => {
-            unsafe {
-                let boot = &mut *BOOT_INFO.0.get();
+            {
+                let boot = boot_info_mut();
                 boot.ahci_mmio_phys = io.abar;
                 boot.ahci_port = u32::from(io.port);
                 boot.ahci_dma_phys = io.dma_phys;
@@ -234,9 +270,7 @@ pub unsafe extern "C" fn enter_capture(site: *const crash::Site, frame: *const t
     // SAFETY: 调用方处于 ring0 致命出口；cli 不访存，随后切到本 CPU 独占的 static capture 栈。
     instructions::cli();
     let cpu = cpu::self_slot() % CAPTURE_MAX_CPUS;
-    let stack = unsafe { &*core::ptr::addr_of!(STACKS[cpu]) };
-    let stack_top = stack.bytes.get().cast::<u8>()
-        .wrapping_add(CAPTURE_STACK_BYTES) as u64 & !0xf;
+    let stack_top = stack_top_of(cpu);
     let old_rsp: u64;
     let old_rbp: u64;
     // SAFETY: 只读当前 RSP/RBP，用于快照；不据此解引用。
@@ -257,7 +291,7 @@ pub unsafe extern "C" fn aurora_capture_main(
     old_rbp: u64,
 ) -> ! {
     ENTERED[cpu].store(true, Ordering::Release);
-    let words = unsafe { &mut (*SNAPSHOTS.0.get())[cpu].words };
+    let words = snap_words(cpu);
     words.fill(0);
     words[CPU_VALID] = 1;
     words[CPU_RSP] = old_rsp;
@@ -301,7 +335,7 @@ pub unsafe extern "C" fn aurora_capture_main(
     if leader {
         let parked = park_aps(cpu);
         let online = cpu::registered().max(1);
-        let boot = unsafe { &mut *BOOT_INFO.0.get() };
+        let boot = boot_info_mut();
         boot.online_cpus = online as u32;
         boot.parked_cpus = parked;
         boot.checksum = boot.canonical_checksum();
@@ -377,7 +411,7 @@ fn park_aps(leader: usize) -> u32 {
 #[no_mangle]
 pub extern "C" fn aurora_capture_nmi(regs: *const [u64; 20]) -> ! {
     let cpu = cpu::self_slot() % CAPTURE_MAX_CPUS;
-    let words = unsafe { &mut (*SNAPSHOTS.0.get())[cpu].words };
+    let words = snap_words(cpu);
     // SAFETY: regs 指向 NMI IST2 栈上的 15 个 GPR 与 CPU 压入的 SS/RSP/RFLAGS/CS/RIP。
     let regs = unsafe { &*regs };
     words.fill(0);
