@@ -120,6 +120,11 @@ capability 的产品路径也已接通（`handles` 档 init 授 Job+Console，22
 - **夹具**：`kernel/fixtures/fat32-mem.img` 被 `.gitignore` 挡着，由 `tools/make_fat32_mem.py` 现算，
   不要 force-add。两块 FAT32 真卷的配方是仓库里的 `.img.zz`，本机**没有 mtools**。单文件替换已有
   `tools/patch_fat32_file.py`（P7 用它把 hello.elf 换进两卷，写后复验）；整卷 mformat 仍卡着（78h-6 / 80f-1）。
+- **`kernel/fixtures/*.elf` 反过来：是装配体，必须入库。** 14 个被 `kernel/src/ktests/common.rs` 等
+  用 `include_bytes!` 编进内核，其余 8 个由 `tools/make_fat32_s5.py` / `make_fat32_rw.py` 打进 FAT32 卷；
+  sha256 进清单与签名链（ADR-669/670/671）。改用户态源码后要 `aurora.py build` 重建并**同提交**——
+  ADR-542 的欠账就是"重建了但提交时漏了夹具"。不许手改字节、不许出库、不许 LFS 懒加载：
+  `check-assembly-fresh`（ADR-670/671）逐字节比对 15 组 fixture 与当前工具链产物，缺位或不符都红。
 - 提交按 **explicit 文件名** stage，不要 `git add -A`；未跟踪的架构规范 V1.0 不是本轮产物，别顺手带上。
 
 ## 当前进度快照（2026-11-28，HEAD 见 `git log -1`）
