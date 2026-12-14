@@ -41603,3 +41603,9 @@ t_handle_dup_quota 按设计 failed）⇒ 同 ELF 清除，记「抖动已清除
 **两个哈希值与上一链逐字相同**：0xc249af6234cd9410 vs 0xcb61c2becc9645c4，确定性而非随机）。
 **syncprobe 双故障已两链两档复发**（ADR-757 片 run-25844 + 本片 run-26171，均在 next t_syncprobe），
 栈预算与 tick 的竞争值得另立一条。AOCI 管辖文件未触。
+
+**死代码待清（ADR-760 第四十片顺带发现）**：`kernel/src/sched/mod.rs` 的 `init_idle_task()`
+全仓零调用者（`init_idle()` 才是活的，且只写 slot ≥ 1）。本片没删，因为它与"`Task::filled`
+跟着栈走"这个主题无关，且将来 AP 启动路径若要"用现成栈登记一个 idle"可能捡起来。
+真要删：连同它在 `Task` 字面量里那一份 `filled: false` 一起删，顺带核一遍 `guarded: false`
+那条注释是否只服务于它。

@@ -5,8 +5,16 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 709 处。U1 151 · U2 166 · U3 2 · U4 104 · U5 235 · U6 51
+总计 708 处。U1 151 · U2 165 · U3 2 · U4 104 · U5 235 · U6 51
 
+> **2026-12-15（ADR-760 第四十片）：`sched/mod` U2 11 → 10，总计 709 → 708。**
+> 删掉的是 `stack_case_mark` 里那段 64 字节基线探针（`from_raw_parts` + `all(|b| b == 0xA5)`）。
+> 探针的判据本身不成立：内存内容只能证明「填过」，证明不了「没填过」 —— 碰巧全是 0xA5 的
+> 旧数据会被当成有基线（读出一个假的最深值），被踩穿到底的栈会被当成没基线（正好漏掉最严重的
+> 那一次）。换成 `Task::filled` 字段后两个方向都成立；且该字段在 `init_boot_task` 整体覆盖
+> slot 0 时被显式带过来，所以 78 处用例结束都不再清掉这条栈的历史（片 39 那次 29,920 → 17,080
+> 的回退正是它造成的）。对账：709−1=708、U2 166−1=165。
+>
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
 > `time/timer` 14 → **0**（定时器表与下半部队列进锁，保持 `new_isr_taken` + `RANK_TIMER`）·
@@ -1045,41 +1053,40 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 | 类别 | 行 | 形状 |
 |---|---|---|
 | U1 | 119 | `unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)); }` |
-| U2 | 129 | `let has_baseline = unsafe { let head = core::slice::from_raw_parts(lo as *const u8, 64); head.iter().all(\|&b\| b == …` |
 | U1 | 162 | `unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)); }` |
 | U1 | 182 | `unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)); }` |
-| U2 | 231 | `unsafe { core::ptr::write_bytes(lo as *mut u8, STACK_SENTINEL, n) }; }` |
-| U2 | 241 | `let s = unsafe { core::slice::from_raw_parts(lo as *const u8, n) }; match s.iter().position(\|&b\| b != STACK_SENTINE…` |
-| U4 | 1310 | `unsafe impl Sync for QueueCell {} static RQ: [QueueCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { QueueCell { l…` |
-| U4 | 1331 | `unsafe { &*self.cell.data.get() } } }` |
-| U4 | 1338 | `unsafe { &mut *self.cell.data.get() } } }` |
-| U4 | 1555 | `unsafe { (*RQ[cpu].data.get()).current } }` |
-| U1 | 1834 | `unsafe { core::arch::asm!("int {}", const crate::arch::x86_64::trap::VEC_RESCHED) }; }` |
-| U2 | 1904 | `Some(unsafe { core::ptr::read_volatile((f as usize + RFLAGS_OFF) as *const u64) }) }` |
-| U4 | 1914 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].owned.count() } }` |
-| U4 | 1934 | `let (state, frame) = unsafe { let t = &(*RQ[cpu_of(task)].data.get()).tasks[slot_of(task)]; (t.state, t.frame)` |
-| U4 | 2047 | `unsafe impl Sync for IdleStackCell {} static IDLE_STACKS: [IdleStackCell; crate::arch::x86_64::cpu::MAX_CPUS] = [cons…` |
-| U1 | 2101 | `unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }; } }` |
-| U2 | 2259 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let gi = gidx(cpu, slot);` |
-| U2 | 2402 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } s.entries[slot] = Some(entry);` |
-| U2 | 2510 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);` |
-| U4 | 3172 | `Some(unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].cpu() }) }` |
-| U4 | 3181 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.stack_lo == 0 { return None;` |
-| U4 | 3198 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.kstack_hi == 0 { return None;` |
-| U4 | 3210 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].state } }` |
-| U2 | 3232 | `unsafe { core::ptr::write_volatile((f as usize + 10 * 8) as *mut u64, arg) }; true }` |
-| U4 | 3243 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].user } }` |
-| U4 | 3255 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].resident } }` |
-| U4 | 3304 | `let s = unsafe { (*RQ[cpu].data.get()).tasks[slot_of(gi)].as_slot }; if s == NO_ASPACE { None` |
-| U4 | 3347 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].as_slot } }` |
-| U4 | 3358 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].id } }` |
-| U4 | 3371 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].proc_id } }` |
-| U4 | 3379 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].runs } }` |
-| U2 | 3418 | `pub unsafe fn preempt_point(frame: u64, cpu: usize) { // 不跑调度器的 CPU 直接把标志倒掉再返回。今天 AP 的中断根本不经过这里 // （`isr_stub_cpu_tim…` |
-| U2 | 3575 | `unsafe { mm::aspace_switch(target, cpu, next_as_slot) }; // 换出去的那次中断不会经过异常桩出口，所以在这里替它记账（见 trap::p3_record_irq） trap::…` |
-| U1 | 3599 | `unsafe { p1_extra_flush(frame) }; crate::tsc::spin(20_000); }` |
-| U1 | 3671 | `unsafe { context_load(resume, if_open as u64) } }` |
-| U2 | 3707 | `unsafe { preempt_point(frame, cpu) } }` |
+| U2 | 280 | `unsafe { core::ptr::write_bytes(lo as *mut u8, STACK_SENTINEL, n) }; }` |
+| U2 | 290 | `let s = unsafe { core::slice::from_raw_parts(lo as *const u8, n) }; match s.iter().position(\|&b\| b != STACK_SENTINEL) { Some(i) => n - i,` |
+| U4 | 1362 | `unsafe impl Sync for QueueCell {} static RQ: [QueueCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { QueueCell { lock: crate::sync::IrqSpinLock::new_isr_taken(crate::sync::RANK_RUNQ, ()), data: core::cell::UnsafeCell::new(EMPTY_QUEUE) }` |
+| U4 | 1383 | `unsafe { &*self.cell.data.get() } } }` |
+| U4 | 1390 | `unsafe { &mut *self.cell.data.get() } } }` |
+| U4 | 1607 | `unsafe { (*RQ[cpu].data.get()).current } }` |
+| U1 | 1886 | `unsafe { core::arch::asm!("int {}", const crate::arch::x86_64::trap::VEC_RESCHED) }; }` |
+| U2 | 1956 | `Some(unsafe { core::ptr::read_volatile((f as usize + RFLAGS_OFF) as *const u64) }) }` |
+| U4 | 1966 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].owned.count() } }` |
+| U4 | 1986 | `let (state, frame) = unsafe { let t = &(*RQ[cpu_of(task)].data.get()).tasks[slot_of(task)]; (t.state, t.frame)` |
+| U4 | 2107 | `unsafe impl Sync for IdleStackCell {} static IDLE_STACKS: [IdleStackCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { IdleStackCell(core::cell::UnsafeCell::new(IdleStack([0; IDLE_STACK_BYTES]))) };` |
+| U1 | 2161 | `unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }; } }` |
+| U2 | 2319 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let gi = gidx(cpu, slot);` |
+| U2 | 2463 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } s.entries[slot] = Some(entry);` |
+| U2 | 2572 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);` |
+| U4 | 3235 | `Some(unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].cpu() }) }` |
+| U4 | 3244 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.stack_lo == 0 { return None;` |
+| U4 | 3261 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.kstack_hi == 0 { return None;` |
+| U4 | 3273 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].state } }` |
+| U2 | 3295 | `unsafe { core::ptr::write_volatile((f as usize + 10 * 8) as *mut u64, arg) }; true }` |
+| U4 | 3306 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].user } }` |
+| U4 | 3318 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].resident } }` |
+| U4 | 3367 | `let s = unsafe { (*RQ[cpu].data.get()).tasks[slot_of(gi)].as_slot }; if s == NO_ASPACE { None` |
+| U4 | 3410 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].as_slot } }` |
+| U4 | 3421 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].id } }` |
+| U4 | 3434 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].proc_id } }` |
+| U4 | 3442 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].runs } }` |
+| U2 | 3481 | `pub unsafe fn preempt_point(frame: u64, cpu: usize) { // 不跑调度器的 CPU 直接把标志倒掉再返回。今天 AP 的中断根本不经过这里 // （`isr_stub_cpu_timer` 是独立快路径），这条判断是给"把 AP 接进调度"留的` |
+| U2 | 3638 | `unsafe { mm::aspace_switch(target, cpu, next_as_slot) }; // 换出去的那次中断不会经过异常桩出口，所以在这里替它记账（见 trap::p3_record_irq） trap::p3_record_irq(cpu, crate::tsc::now().wrapping_sub(trap::entry_tsc_of(cpu)));` |
+| U1 | 3662 | `unsafe { p1_extra_flush(frame) }; crate::tsc::spin(20_000); }` |
+| U1 | 3734 | `unsafe { context_load(resume, if_open as u64) } }` |
+| U2 | 3770 | `unsafe { preempt_point(frame, cpu) } }` |
 
 ### sched/proc
 

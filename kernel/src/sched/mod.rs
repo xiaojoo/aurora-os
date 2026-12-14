@@ -106,13 +106,13 @@ static STACK_USED_SAMPLES: AtomicUsize = AtomicUsize::new(0);
 pub fn stack_case_mark(cpu: usize) -> Option<(usize, usize)> {
     let me = current_of(cpu);
     let mslot = slot_of(me);
-    let (lo, hi, tid) = {
+    let (lo, hi, tid, filled) = {
         let s = rq(cpu);
         let t = &s.tasks[mslot];
         if t.kstack_lo == 0 || t.kstack_hi <= t.kstack_lo {
             return None;
         }
-        (t.kstack_lo, t.kstack_hi, t.id)
+        (t.kstack_lo, t.kstack_hi, t.id, t.filled)
     };
     let rsp: u64;
     // SAFETY: 只把栈指针读进通用寄存器，不访存、不改控制流、不动标志位
@@ -120,21 +120,20 @@ pub fn stack_case_mark(cpu: usize) -> Option<(usize, usize)> {
         core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
     }
     const GAP: u64 = 512;
-    // 这条栈有没有基线？**没有就先建，并且这一次报不出数** —— 判据是低端那 64 字节
-    // 是否还是哨兵。没有它，`stack_used` 会在 `lo` 处撞到旧数据，`used == cap`，
-    // 报出一个漂亮的 100%（片 30 就是这样把 boot 任务栈读成"全满"的）。
-    // 只读 64 字节而不是整页：这一读要尽可能便宜，而且 64 字节全是 0xA5 已经是
-    // "被填过"的强证据（随机旧数据满足的概率是 2^-512）。
-    // SAFETY: 读的是本任务栈的最低 64 字节，范围已由 `kstack_lo/hi` 界定且页已映射
-    let has_baseline = unsafe {
-        let head = core::slice::from_raw_parts(lo as *const u8, 64);
-        head.iter().all(|&b| b == STACK_SENTINEL)
-    };
+    // 这条栈有没有基线？**没有就先建，并且这一次报不出数。**
+    // 判据是 `Task::filled`，不是"读低端 64 字节看是不是 0xA5"（片 30 的权宜做法）。
+    // 片 30 那个探针在第四十片被换掉：内存内容只能证明"填过"，证明不了"没填过"——
+    // 一段碰巧全是 0xA5 的旧数据会被误判，被踩穿到底的栈又会被误判成"没基线"，
+    // 从而漏掉最严重的那一次。字段两个方向都成立。
     if rsp <= lo + GAP {
         return None;
     }
-    if !has_baseline {
+    if !filled {
         stack_fill(lo, rsp - GAP);
+        {
+            let mut s = rq(cpu);
+            s.tasks[mslot].filled = true;
+        }
         return None;
     }
     let used = stack_used(lo, hi);
@@ -239,15 +238,15 @@ fn fold_watermark(tid: u32, used: usize, cap: usize) {
 /// 每个 CPU 的 idle —— 永远不在样本里。本函数只量本 CPU 的当前任务，返回
 /// `(已覆盖, 未覆盖)`：`未覆盖` 是其余仍牵着栈的槽位（今天就是每个 CPU 的 idle）。
 ///
-/// **为什么这里不需要探基线**：当前任务如果是启动上下文，它的基线由 108 次
-/// `stack_case_mark` 建过；如果是刚 spawn 的任务，`spawn_inner` 在 `mm::map` 之后
-/// 立刻整段填过。两种情况都不存在"没填过"的可能，所以直接读不会读出 100% 假象。
-/// 其余槽位则相反 —— idle 栈从不填哨兵，量出来要么 0 要么旧数据，所以**不量、只报**。
+/// 覆盖判据是 `Task::filled`：填过的才量，没填过的计入"未覆盖"。
+/// 启动上下文由 108 次 `stack_case_mark` 建过基线、并在每次 `init_boot_task` 里
+/// 被显式带过来（第四十片）；刚 spawn 的任务在 `mm::map` 之后立刻整段填过。
+/// idle 栈从不填哨兵 —— 量出来要么 0 要么旧数据，所以**不量、只报**。
 pub fn stack_sample_resident(cpu: usize) -> (usize, usize) {
     let me = current_of(cpu);
     let mslot = slot_of(me);
     let mut uncovered = 0usize;
-    let (lo, hi, tid) = {
+    let (lo, hi, tid, filled) = {
         let s = rq(cpu);
         let t = &s.tasks[mslot];
         for (i, x) in s.tasks.iter().enumerate() {
@@ -255,9 +254,9 @@ pub fn stack_sample_resident(cpu: usize) -> (usize, usize) {
                 uncovered += 1;
             }
         }
-        (t.kstack_lo, t.kstack_hi, t.id)
+        (t.kstack_lo, t.kstack_hi, t.id, t.filled)
     };
-    if lo == 0 || hi <= lo {
+    if lo == 0 || hi <= lo || !filled {
         return (0, uncovered);
     }
     let used = stack_used(lo, hi);
@@ -343,6 +342,15 @@ pub struct Task {
     pub stack_lo: u64,
     pub stack_hi: u64,
     pub guarded: bool,
+    /// 这条栈填过哨兵没有（ADR-760 第四十片）。
+    ///
+    /// 以前这件事靠"读低端 64 字节看是不是 0xA5"来猜（片 30 的权宜）：内存内容只能
+    /// 证明"填过"，证明不了"没填过" —— 一段碰巧全是 0xA5 的旧数据会被误判，而一段
+    /// 被踩穿到底的栈会被误判成"没基线"、从而漏掉最严重的那一次。字段两个方向都成立。
+    ///
+    /// **关于这条栈的历史，必须跟着栈走，不能跟着"重新登记"走**：`init_boot_task`
+    /// 被 78 处用例调用，每次都整体覆盖 slot 0，所以它显式把这一格带过来。
+    pub filled: bool,
     pub state: TaskState,
     /// 是不是用户态任务（决定换入时要不要装 rsp0，也决定故障该杀还是该停机）。
     pub user: bool,
@@ -1294,6 +1302,7 @@ const EMPTY_TASK: Task = Task {
     stack_lo: 0,
     stack_hi: 0,
     guarded: false,
+    filled: false,
     state: TaskState::Free,
     user: false,
     xsave_pa: 0,
@@ -2000,6 +2009,12 @@ pub fn init_boot_task() {
     let (lo, hi) = mm::boot_stack_range();
     let cpu = crate::arch::x86_64::cpu::self_slot();
     let mut s = rq(cpu);
+    // **这一格要带过来**（ADR-760 第四十片）。本函数被 78 处用例调用 —— 每条要换人的
+    // 用例结束都把启动上下文重新登记一遍 —— 而下面那个字面量是**整体覆盖**。
+    // 于是"关于这条栈的历史"（今天就是 `filled`）会被清回初值：16 条用例因此把基线
+    // 标志清掉，水位读数从 29,920 掉回 17,080，且掉得毫无征兆。
+    // 栈还是同一条栈（`boot_stack_range` 在第三十四片换栈之后就是常量），历史必须跟过来。
+    let filled = s.tasks[0].filled;
     s.tasks[0] = Task {
         id: 0,
         frame: 0,
@@ -2012,6 +2027,7 @@ pub fn init_boot_task() {
         // 没换成功时（分配失败退回 `.bss`）仍然是 false —— 这个字段要如实反映现场，
         // 不能因为"设计上应该有几页保护"就写死 true。
         guarded: mm::boot_stack_guarded(),
+        filled,
         state: TaskState::Running,
         user: false,
         xsave_pa: 0,
@@ -2051,6 +2067,7 @@ pub fn init_idle_task(stack_lo: u64, stack_hi: u64, guarded: bool) {
         stack_lo,
         stack_hi,
         guarded,
+        filled: false, // AP 的 idle 栈不填哨兵：量不出来就报"未覆盖"，不假装
         state: TaskState::Running,
         user: false,
         xsave_pa: 0,
@@ -2311,6 +2328,7 @@ pub fn init_idle() -> bool {
         stack_lo: lo,
         stack_hi: hi,
         guarded: false, // .bss 数组，与启动栈同理：上一格属于同一个静态量
+        filled: false, // 同上：这条栈也没有哨兵基线
         state: TaskState::Runnable,
         user: false,
         xsave_pa: 0,
@@ -2454,6 +2472,7 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
         stack_lo: map_lo,
         stack_hi,
         guarded: true,
+        filled: true, // 上面 `stack_fill(map_lo, stack_hi)` 刚填过
         state: TaskState::Runnable,
         user: false,
         xsave_pa: 0,
@@ -2587,6 +2606,7 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
         stack_lo: 0,
         stack_hi: 0,
         guarded: true,
+        filled: true, // 上面 `stack_fill(map_lo, kstack_hi)` 刚填过
         state,
         user: true,
         xsave_pa,
