@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十三片
+### 2.1 已落地的十四片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -483,6 +483,45 @@ u32 要 4）。区别只是这段内存来自 `dma_alloc` 而不是 `mmio_map`�
 读数：**838 → 824**（−9 U3、−5 U4）、U3 13 → 4、U4 180 → 175、内核 src 口径 573 → 559。
 `driver/mod` 的 17 处全是 `TABLE`/`REGISTRY` 两座无锁 `UnsafeCell`（属决策，见 §7 第 1 条）。
 
+**第十四片 `driver/virtio` 清零（8 → 0），`driver` 下第一个进 `[forbid]` 的文件**
+
+第十三片收完 DMA 之后，`driver` 里下一个形状最熟的是 virtio：`DEVS: [DevCell; 4]` 与
+`NET_DEV: NetCell`，都是 `UnsafeCell<Option<T>>` + `unsafe impl Sync` + 一处读一处写。
+和 `ahci::RING`（第十三片）是同一族，连注释都是一个模子：**"槽在 bind 后不再换 `Bound`"**、
+**"只有 BSP 在驱动路径上取用"**——两句都不是在描述"怎么让它安全"，而是在描述 `Once` 的契约。
+
+写成 `Once` 之后，两个文件里最省事的一点是数组也能直接 const 初始化：
+`static DEVS: [Once<Bound>; 4] = [const { Once::new() }; 4];`（`Once::new()` 是 `const fn`）。
+不用为"静态数组里放 `Once`"再写一个 `Lazy` 包装。
+
+**一处只能标"推断"的行为差别**：原来的 `*DEVS[slot].0.get() = Some(bound)` 在槽已占时
+会**覆盖**旧值（drop 旧的 `Bound`）；`Once::init` 在槽已占时把新的还回来、我们 drop 新的
+（旧的留着）。表里始终只有一份，但"留哪一份"反了。这条差别不可观测的前提是
+`bind()` 不会被对同一槽调两次——`bind_all()` 从 `dev_count()` 之后开始编号，且
+`bind_net()` 开头有 `NET_DEV.get().is_some()` 的幂等检查。也就是说这个前提**成立但靠的是
+调用方的自律，不是类型**。要把它变成硬的，`StrictOnce` 更合适；这里先记账。
+
+文件本身在清零后加了 `#![forbid(unsafe_code)]`（`driver` 下第一个），两条负样本实测：
+- 删掉属性但留在 `[forbid]` 清单里 ⇒ `check-unsafe` 报
+  "在 `[forbid]` 清单里，但文件里没有 `#![forbid(unsafe_code)]`"；
+- 塞一行 `const _NEG: usize = unsafe { 1 };` ⇒ `cargo check` 报
+  `error: usage of an unsafe block`、rc=101。
+
+**这一片暴露了验证方法本身的一个盲区，比代码改动更重要**：我先按惯例跑了
+默认 / `handles` / `fbcon-live` 三档，全绿；但默认档的日志里**一个 virtio 字样都没有**
+——`t_virtio_*` 是在 `--features virtio-blk` 下才注册的，`bind_net()` 也只在
+`--features virtio-net` 下被调。也就是说：**三档默认组合对 virtio 是瞎的，改了等于没验**。
+补跑 `virtio-blk`（115/115，`t_virtio_io`/`t_virtio_async`/`t_virtio_block`/`t_virtio_probe`
+四条都真跑到了，`vblk: 判据 多扇区读=true 写读回=true`）与 `virtio-net`
+（114/114，`net: 判据 enable读回=1 队列深=256 …` 两帧哈希不同）之后才算验过。
+
+规矩就此定下（写进本 ADR，后续切片照办）：**改哪个模块，就跑那个模块的 feature 档**，
+默认三档只证明"没把别处弄坏"。这条对 `driver/*` 尤其要紧——`ahci`/`nvme`/`xhci`/`virtio`
+各有自己的门，默认档里它们全是"没设备、早退"。
+
+读数：**824 → 816**（U4 175 → 167）、内核 src 口径 559 → 551。
+`driver` 现在剩 29 处（`/mod` 17、`ahci` 4、`nvme` 5 = U4 4 + U2 1、`xhci` 3、`virtio` 0）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -626,6 +665,18 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   `allowed_callers` 与 `dependencies` 后复绿，这就是 §2.1 里那条新边的门禁依据。
   `t_driver_ctx` 红过一次（`run-26288.log`，107/108）：DMA 越界从 `Denied` 变成了
   `Access(OutOfRange)`，见 §2.1 第二个坑。对账：**838 → 824**、U3 13 → 4、U4 180 → 175。
+- **第十四片（virtio 清零）**：默认 **108/108**（`run-26299.log`，elf `6966f25eddf2`）、
+  `handles` **166/166**（`run-26300.log`，elf `b33f0755f1e8`）、`fbcon-live` **181/182**
+  （`run-26301.log`，唯一 FAIL 是既有的 `t_kbd_inject`，elf `81b34687ecfe`）、
+  **`virtio-blk` 115/115**（`run-26297.log`，elf `fc6aba8a0466`，本片真正的判据档）、
+  **`virtio-net` 114/114**（`run-26298.log`，elf `fa21b8a9db47`）、
+  `aurora.py check` **56/56、rc=0**（`build/check-virtio3-20261214.log`）。
+  两条负样本见 §2.1。对账：**824 → 816**、U4 175 → 167。
+
+  补一条过程事实：这一片第一次跑完五档时 `virtio.rs` 还停在 LF（原文件是 CRLF），
+  `git diff --numstat` 显示整文件 1852 行翻动。改回 CRLF 后内核 ELF 从 `cc36f40d69dd`
+  变成 `6966f25eddf2`——**行尾进得了二进制**（debug info 里带源文件），所以五个 sha
+  全部重跑了一遍。上面写的是 CRLF 版的读数。
 
 ## 6 迁移与回滚
 

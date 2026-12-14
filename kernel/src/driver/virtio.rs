@@ -12,9 +12,14 @@
 //!    并且每个结构必须落在量出来的 BAR 尺寸之内。
 //! 4. 认不出设备就报可见失败，不猜一个偏移继续往下盖。
 //! 5. 驱动故障只降级，不 panic。资源全部经 `DriverCtx`（§8.5 / ADR-030）。
+//!
+//! **ADR-760 第十四片**：本文件没有 `unsafe` 了 —— 两个静态量（`DEVS`/`NET_DEV`）
+//! 换成 `Once<T>`，寄存器访问一律走 `DriverCtx` 的窗口。所以这里钉一条编译器闸。
+#![forbid(unsafe_code)]
 
 use crate::driver::{DmaHandle, DriverCtx, DriverError, MmioHandle};
 use crate::mm::ModuleId;
+use crate::once::Once;
 use crate::pci::{self, Dev};
 use core::sync::atomic::Ordering;
 
@@ -587,26 +592,22 @@ pub struct Bound {
     io_lock: crate::sync::OpenSpinLock<AsyncIoState>,
 }
 
-struct DevCell(core::cell::UnsafeCell<Option<Bound>>);
-// SAFETY: 槽在 bind 后不再换 Bound；队列与异步槽由每设备 io_lock 串行，get 先挡越界。
-unsafe impl Sync for DevCell {}
-
-impl DevCell {
-    const fn new() -> Self {
-        DevCell(core::cell::UnsafeCell::new(None))
-    }
-}
-
 /// virtio-blk 的设备表：一槽一台，顺序 = PCI 枚举顺序（即 BDF 升序）。
+///
+/// **ADR-760 第十四片**：原来是 `struct DevCell(UnsafeCell<Option<Bound>>)` +
+/// `unsafe impl Sync`，注释写"槽在 bind 后不再换 Bound"——那就是 `Once<Bound>` 的契约。
 pub const MAX_VBLK: usize = 4;
-static DEVS: [DevCell; MAX_VBLK] = [const { DevCell::new() }; MAX_VBLK];
+static DEVS: [Once<Bound>; MAX_VBLK] = [const { Once::new() }; MAX_VBLK];
 /// 已绑定台数（0 = 还没绑过）。只在 `bind_all` 里逐台增长。
 static DEV_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn b_at<T>(i: usize, f: impl FnOnce(&Bound) -> Result<T, VirtioError>) -> Result<T, VirtioError> {
-    // SAFETY: 见 `DevCell`；槽号由 `DEV_COUNT` 约束，`get` 再挡一次越界
-    let slot = DEVS.get(i).ok_or(VirtioError::NoDevice)?;
-    unsafe { (*slot.0.get()).as_ref().map(f).ok_or(VirtioError::NoDevice)? }
+    // 槽号由 `DEV_COUNT` 约束，`get` 再挡一次越界
+    DEVS.get(i)
+        .ok_or(VirtioError::NoDevice)?
+        .get()
+        .map(f)
+        .ok_or(VirtioError::NoDevice)?
 }
 
 fn b<T>(f: impl FnOnce(&Bound) -> Result<T, VirtioError>) -> Result<T, VirtioError> {
@@ -762,8 +763,9 @@ fn bind_one(dev: Dev, slot: usize) -> Result<(), VirtioError> {
         bdf: dev.bdf,
         io_lock: crate::sync::OpenSpinLock::new(crate::sync::RANK_GROW, AsyncIoState::new()),
     };
-    // SAFETY: 见 `DevCell`；`slot < MAX_VBLK` 由 `bind_all` 保证，每槽只写一次
-    unsafe { *DEVS[slot].0.get() = Some(bound) };
+    // `slot < MAX_VBLK` 由 `bind_all` 保证。若槽已被占（重复 bind），`init` 把 `bound`
+    // 还回来、这里 drop 掉——与原来"赋值覆盖旧值"的结果一致（旧 `Bound` 是 drop 后重建的）。
+    let _ = DEVS[slot].init(bound);
     Ok(())
 }
 
@@ -1384,22 +1386,19 @@ pub struct Net {
     class: u8,
 }
 
-struct NetCell(core::cell::UnsafeCell<Option<Net>>);
-// SAFETY: 与 `DevCell` 同一套前提 —— 只有 BSP 在驱动路径上取用，写入都在 `bind_net`/
-//         `send_frame` 内。两张表各管一台设备，不共用状态。
-unsafe impl Sync for NetCell {}
-static NET_DEV: NetCell = NetCell(core::cell::UnsafeCell::new(None));
+/// **ADR-760 第十四片**：同 `DEVS`，`NetCell` 的 `UnsafeCell<Option<Net>>` + `unsafe impl Sync`
+/// 换成 `Once<Net>`——注释本来就写着"只有 BSP 在驱动路径上取用"，那正是 `Once` 的前提。
+static NET_DEV: Once<Net> = Once::new();
 static NET_USED_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 fn bn<T>(f: impl FnOnce(&Net) -> Result<T, VirtioError>) -> Result<T, VirtioError> {
-    // SAFETY: 见 `NetCell` 的 Sync 论证；这里只借出不逃逸
-    unsafe { (*NET_DEV.0.get()).as_ref().map(f).ok_or(VirtioError::NoDevice)? }
+    NET_DEV.get().map(f).ok_or(VirtioError::NoDevice)?
 }
 
 /// 认领网卡、握手、把 TX 队列建起来（RX 队列只读门位、不使能 —— 收方向是 M8-a②）。
 /// 幂等，与 `bind()` 同理。
 pub fn bind_net() -> Result<(), VirtioError> {
-    if unsafe { (*NET_DEV.0.get()).is_some() } {
+    if NET_DEV.get().is_some() {
         return Ok(());
     }
     let (dev, n, caps) = claim(PCI_CLASS_NETWORK)?;
@@ -1498,40 +1497,37 @@ pub fn bind_net() -> Result<(), VirtioError> {
         device_id: dev.device,
         class: dev.class(),
     };
-    unsafe { *NET_DEV.0.get() = Some(net) };
+    let _ = NET_DEV.init(net);
     Ok(())
 }
 
 pub fn net_info() -> Option<NetInfo> {
-    // SAFETY: 见 `NetCell`
-    unsafe {
-        (*NET_DEV.0.get()).as_ref().map(|d| NetInfo {
-            bdf: d.bdf,
-            device_id: d.device_id,
-            class: d.class,
-            qsize: d.qsize,
-            notify: d.notify,
-            notify_mult: d.notify_mult,
-            noff_rx: d.noff_rx,
-            noff_tx: d.noff_tx,
-            rx_qsize: d.rx_qsize,
-            rx_notify: d.rx_notify,
-            rx_enable_readback: d.rx_enable_readback,
-            rx_addr_readback: d.rx_addr_readback,
-            enable_readback: d.enable_readback,
-            addr_readback: d.addr_readback,
-            num_queues: d.num_queues,
-            mac: d.mac,
-            mac_width_ok: d.mac_width_ok,
-            pairs_width_ok: d.pairs_width_ok,
-            mtu: d.mtu,
-            max_pairs: d.max_pairs,
-            link: d.link,
-            cfg_len: d.cfg_len,
-            cfg_raw: d.cfg_raw,
-            df0: d.df0,
-        })
-    }
+    NET_DEV.get().map(|d| NetInfo {
+        bdf: d.bdf,
+        device_id: d.device_id,
+        class: d.class,
+        qsize: d.qsize,
+        notify: d.notify,
+        notify_mult: d.notify_mult,
+        noff_rx: d.noff_rx,
+        noff_tx: d.noff_tx,
+        rx_qsize: d.rx_qsize,
+        rx_notify: d.rx_notify,
+        rx_enable_readback: d.rx_enable_readback,
+        rx_addr_readback: d.rx_addr_readback,
+        enable_readback: d.enable_readback,
+        addr_readback: d.addr_readback,
+        num_queues: d.num_queues,
+        mac: d.mac,
+        mac_width_ok: d.mac_width_ok,
+        pairs_width_ok: d.pairs_width_ok,
+        mtu: d.mtu,
+        max_pairs: d.max_pairs,
+        link: d.link,
+        cfg_len: d.cfg_len,
+        cfg_raw: d.cfg_raw,
+        df0: d.df0,
+    })
 }
 
 /// 凑一帧：目的(6) 源(6) 类型(2) 图案(46)。源地址用的是**从设备配置空间读回来的那个 MAC**，

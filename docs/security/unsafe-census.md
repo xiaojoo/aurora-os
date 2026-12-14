@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 824 处。U1 159 · U2 200 · U3 4 · U4 175 · U5 235 · U6 51
+总计 816 处。U1 159 · U2 200 · U3 4 · U4 167 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -24,18 +24,25 @@
 > 三件事自此只有 `bus/hw` 一份实现）· `driver/ahci` U4 9 → **4**（`RING` 从
 > `UnsafeCell<Option<Ring>>` + `unsafe impl Sync` 换成 `Once<Ring>`；剩 4 处全是 `ARM`）。
 > 对账：838−9−5=824；U3 13−9=4；U4 180−5=175。
+>
+> **2026-12-14（ADR-760）第十四刀：`driver/virtio` 清零**：`DEVS: [DevCell; 4]` 与
+> `NET_DEV: NetCell`（都是 `UnsafeCell<Option<T>>` + `unsafe impl Sync`）换成
+> `[Once<Bound>; 4]` 与 `Once<Net>`——注释原本写的就是"槽在 bind 后不再换 `Bound`"、
+> "只有 BSP 在驱动路径上取用"，两句都是 `Once` 的契约。文件加
+> `#![forbid(unsafe_code)]`（`driver` 下第一个）。
+> 对账：824−8=816；U4 175−8=167。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 200 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 175 |
+| U4 | 并发共享状态与 UnsafeCell | 167 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：559 处（产品路径 496 + ktests 63）。两个数不是一回事，
+> 仅 `kernel/src` 的口径要另算：551 处（产品路径 488 + ktests 63）。两个数不是一回事，
 > 历史上 531 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"。
 
 ### capability/handle
@@ -353,19 +360,11 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 | U4 | 389 | `if unsafe { (*STATE.0.get()).is_some() } {` |
 | U4 | 598 | `unsafe { *STATE.0.get() = Some(device) };` |
 
-### driver/virtio
+**driver/virtio —— 已清零（第十四刀）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 459 | `unsafe impl Sync for DevCell {}  impl DevCell {` |
-| U4 | 476 | `unsafe { (*slot.0.get()).as_ref().map(f).ok_or(VirtioError::NoDevice)? } } ` |
-| U4 | 633 | `unsafe { *DEVS[slot].0.get() = Some(bound) }; Ok(()) }` |
-| U4 | 928 | `unsafe impl Sync for NetCell {} static NET_DEV: NetCell = NetCell(core::cell::UnsafeCell::new(None)); static N` |
-| U4 | 934 | `unsafe { (*NET_DEV.0.get()).as_ref().map(f).ok_or(VirtioError::NoDevice)? } } ` |
-| U4 | 940 | `if unsafe { (*NET_DEV.0.get()).is_some() } { return Ok(()); }` |
-| U4 | 1039 | `unsafe { *NET_DEV.0.get() = Some(net) }; Ok(()) }` |
-| U4 | 1045 | `unsafe { (*NET_DEV.0.get()).as_ref().map(\|d\| NetInfo { bdf: d.bdf,` |
-
+`DEVS: [DevCell; 4]` 与 `NET_DEV: NetCell` 都是 `UnsafeCell<Option<T>>` + `unsafe impl Sync`；
+原注释的两句理由（"槽在 bind 后不再换 `Bound`"、"只有 BSP 在驱动路径上取用"）就是
+`Once<T>` 的契约，8 处一次收干净。文件已加 `#![forbid(unsafe_code)]`。
 ### filesystem/fs_open
 
 | 类别 | 行 | 形状 |
