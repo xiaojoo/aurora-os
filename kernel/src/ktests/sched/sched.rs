@@ -198,6 +198,69 @@ fn t_task_stack_guard() -> bool {
 }
 ktest!(KT_TASK_STACK_GUARD, t_task_stack_guard);
 
+/// `#DF` 的溢出判据（ADR-760 片 44）：打表 + 与**旧判据**对比 + 帧布局。
+///
+/// 为什么不"真踩穿一次"：真踩穿就得停机；而"CR2 陈旧"那一格根本造不出来 —— 它要求
+/// 先发生过一次与栈无关的 #PF 并被恢复掉，CR2 才会停在别处。那一格恰好是本片改判据
+/// 的理由：旧判据只看 `rsp`，在那里会误报。
+///
+/// 帧布局那几条不是凑数：`isr_common` 按固定顺序压栈，`TrapFrame` 的字段顺序就是它的
+/// 镜像。改了字段顺序而没改桩，判据就会读到错位的 `cr2`/`rsp`，症状是"溢出认不出来"。
+fn t_df_stack_overflow_verdict() -> bool {
+    let cpu = cpu::self_slot();
+    let (lo, hi) = trap::kstack_range_of(cpu);
+    if lo == 0 {
+        crate::log_fatal!("df-verdict: 本槽位还没发布栈底，这条用例必须排在第一次换人之后");
+        return false;
+    }
+    let guard = lo - mm::PAGE as u64;
+    // 旧判据原样（片 33 的形状），只用来做对照
+    let old_verdict = |ring3: bool, lo: u64, rsp: u64| !ring3 && lo != 0 && rsp < lo;
+
+    // ① 情况 B：帧压在 guard 里，CR2 就是那一格
+    let b = trap::df_verdict(false, lo, lo - 8, lo - 8);
+    // ② CR2 陈旧：rsp 越界了，但 CR2 停在别处 —— 新旧判据在这一格必须分道
+    let stale = trap::df_verdict(false, lo, 0x4000_0000, lo - 8);
+    let stale_old = old_verdict(false, lo, lo - 8);
+    // ③ guard 命中但 rsp 没越界（只是踩了 guard 页，帧没漂出去）
+    let hit_no_drift = trap::df_verdict(false, lo, lo - 1, lo + 64);
+    // ④ ring3：rsp 天然低于内核栈底
+    let ring3 = trap::df_verdict(true, lo, lo - 8, lo - 8);
+    // ⑤ 栈底未知
+    let unknown = trap::df_verdict(false, 0, 0, 0);
+    // ⑥ 边界：guard 左闭（cr2 == guard 命中），lo 右开（cr2 == lo 不命中）
+    let left = trap::df_verdict(false, lo, guard, lo - 8);
+    let right = trap::df_verdict(false, lo, lo, lo - 8);
+
+    // 帧布局：字段偏移是桩与 Rust 之间的 ABI
+    let layout = trap::TRAP_FRAME_BYTES == 23 * 8
+        && core::mem::offset_of!(trap::TrapFrame, cr2) == 0
+        && core::mem::offset_of!(trap::TrapFrame, vector) == 16 * 8
+        && core::mem::offset_of!(trap::TrapFrame, rip) == 18 * 8
+        && core::mem::offset_of!(trap::TrapFrame, cs) == 19 * 8
+        && core::mem::offset_of!(trap::TrapFrame, rsp) == 21 * 8;
+
+    let ok = b.overflow
+        && b.guard == guard
+        && !stale.overflow
+        && stale_old
+        && !hit_no_drift.overflow
+        && !ring3.overflow
+        && !unknown.overflow
+        && unknown.guard == 0
+        && left.overflow
+        && !right.overflow
+        && layout;
+    crate::log_info!(
+        "df-verdict: 情况B={} 旧判据={} CR2陈旧新={} CR2陈旧旧={} guard命中未越界={} ring3={} 未发布={} 左边界={} 右边界={} 布局={} lo={:#x} guard={:#x} hi={:#x}",
+        b.overflow, old_verdict(false, lo, lo - 8), stale.overflow, stale_old,
+        hit_no_drift.overflow, ring3.overflow, unknown.overflow, left.overflow, right.overflow,
+        layout, lo, guard, hi
+    );
+    ok
+}
+ktest!(KT_DF_STACK_OVERFLOW, t_df_stack_overflow_verdict);
+
 /// AP 有没有真的被释放，并且各自把**本地**定时器跑起来了。
 ///
 /// 三条判据都要成立，缺一不可：

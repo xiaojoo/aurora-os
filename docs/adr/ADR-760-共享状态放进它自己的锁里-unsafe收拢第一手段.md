@@ -3323,7 +3323,43 @@ error: unknown codegen option: `probe-stack`
    一贯的"用主流方式"，这里不发明新机制。真要做，前提是先有一条 ktest 锁住桩的
    压栈布局，否则以后改桩会静默失效。
 
-#### 五、账
+#### 五、验证：判据打表、帧布局、新旧对照
+
+判据抽成了纯函数 `trap::df_verdict(ring3, lo, cr2, rsp) -> DfVerdict { guard, guard_hit, overflow }`
+—— 抽出来只为一件事：**能打表**。真踩穿一次就得停机；而"CR2 陈旧"那一格根本造不出来
+（要先有一次与栈无关的 #PF 并被恢复，CR2 才会停在别处）。
+
+用例 `t_df_stack_overflow_verdict`（`ktests/sched/sched.rs`）打六格 + 一组布局常量，
+三档读数逐字一致：
+
+```
+df-verdict: 情况B=true 旧判据=true CR2陈旧新=false CR2陈旧旧=true guard命中未越界=false
+            ring3=false 未发布=false 左边界=true 右边界=false 布局=true
+            lo=0xffff80002041d000 guard=0xffff80002041c000 hi=0xffff80002042d000
+```
+
+| 格 | 输入 | 期望 | 说明 |
+|---|---|---|---|
+| ① 情况 B | `cr2=rsp=lo-8` | 真 / 旧也真 | 真踩穿，两套判据一致 |
+| ② CR2 陈旧 | `cr2=0x4000_0000`, `rsp=lo-8` | **假 / 旧真** | 本片改判据的唯一理由，运行时能看到两者分道 |
+| ③ guard 命中但没漂 | `cr2=lo-1`, `rsp=lo+64` | 假 | 只踩了 guard 页，帧没越界 |
+| ④ ring3 | `cr2=rsp=lo-8`，`ring3=true` | 假 | 用户栈天然低于内核栈底 |
+| ⑤ 栈底未发布 | 全 0 | 假且 `guard=0` | "不知道"不是"没踩" |
+| ⑥ 边界 | `cr2=guard` / `cr2=lo` | 真 / 假 | 左闭右开 |
+
+`lo`/`guard` 那两个数与启动日志 `boot stack: 数据区=[0xffff80002041d000..) guard=[0xffff80002041c000..)`
+逐位相同 —— 判据读的那条栈就是它自己脚下这条。
+
+**帧布局**一并钉住（`TRAP_FRAME_BYTES == 184`、`cr2@0`、`vector@128`、`rip@144`、
+`cs@152`、`rsp@168`）：`isr_common` 按固定顺序压栈，`TrapFrame` 的字段顺序就是它的镜像。
+改字段顺序而没改桩，判据会读到错位的 `cr2`/`rsp`，症状是"溢出认不出来"——这条断言让
+那种改动当场变红。
+
+**仍然没覆盖的**：那个 `serial::line("fatal", ...)` 出口本身。任何在通过的用例里打
+`[fatal]` 的写法都会被第 56 道门禁（`check-fatal-in-pass`）判红，所以"打印这一行"的
+端到端验证只能用"预期停机"的负样本档来做，那是另一件事。
+
+#### 六、账
 
 686 → 686。`arch/x86_64/trap` 仍是 U1 12 / U4 9，`[unsafe-census]` 两份汇总都不动；
 第一版判据写的是 `crate::mm::PAGE`，被 `check-module-interfaces` 当场咬住
@@ -3332,6 +3368,9 @@ L12 已有的 `PAGE`，值相同、站点为 0，棘轮不用动。这也是这�
 它管的是"依赖形状"，不是"改动看起来有多小"；
 `unsafe-census.md` 里 `### arch/x86_64/trap` 的 21 行行号跟着这次插入刷新了一遍
 （那张表的行号本来就已经落后源码 6~16 行，这次一并对齐）。
+三档水位 29,952 / 29,952 / 29,968（上一轮 29,936 / 29,936 / 29,952）：各 +16，来自
+`dispatch` 里多的一次 `df_verdict` 调用与它的返回值，帧上限再抬 16 字节（实测，未逐个归因）。
+新增用例不含任何 `unsafe`，`ktests/sched` 的计数不动。
 
 ## 6 迁移与回滚
 

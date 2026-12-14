@@ -1049,6 +1049,33 @@ pub enum Action {
     Fatal,
 }
 
+/// `#DF` 的溢出判定结果。`guard` 一起返回是因为日志要打它，调用方不必再算一遍。
+pub struct DfVerdict {
+    /// 栈底下面那一页的起点；0 = 这个槽位还没发布栈底（"不知道"，不是"没踩"）
+    pub guard: u64,
+    /// CR2 落在 guard 页里
+    pub guard_hit: bool,
+    /// 最终判定：是否判成内核栈溢出
+    pub overflow: bool,
+}
+
+/// `#DF` 的溢出判据（ADR-760 片 44）。抽成纯函数只为一件事：**让它能被 ktest 打表**——
+/// 真踩穿一次就得停机；而"CR2 陈旧"那一格根本造不出来，它要求先发生过一次与栈无关
+/// 的 #PF 并被恢复掉。那一格恰好是本片改判据的理由：旧判据在那里会误报。
+///
+/// 三条各自挡一类误判：
+/// * `!ring3`：ring3→ring0 换栈之前出事时 `rsp` 是用户栈，天然低于内核栈底；
+/// * `guard_hit`：CR2 指得出**踩到了哪**。SDM 写明 #PF 投递中再出一次 #PF 会覆盖
+///   CR2（升级成 #DF 也照样），所以这里读到的一定是最后碰到的那个地址；
+/// * `rsp < lo`：**CR2 是粘滞的** —— 它只跟着 #PF 走，#DF 由 GDT/IDT 损坏、#GP 升级
+///   等别的原因引起时不会被更新，可能还留着很久以前一次用户态 guard #PF 的地址。
+///   只看 `guard_hit` 会把这类故障误报成溢出。
+pub fn df_verdict(ring3: bool, lo: u64, cr2: u64, rsp: u64) -> DfVerdict {
+    let guard = if lo == 0 { 0 } else { lo.wrapping_sub(PAGE as u64) };
+    let guard_hit = guard != 0 && cr2 >= guard && cr2 < lo;
+    DfVerdict { guard, guard_hit, overflow: !ring3 && guard_hit && rsp < lo }
+}
+
 /// 异常分发。本切片还没有"用户态 → 内核的故障隔离矩阵"那么细，
 /// 但有一条已经必须先立起来：**从 ring3 来的异常不许停机**。
 /// 没有这条的话，一个用户程序的野指针就是整台机器（§1.1 的立项理由）。
@@ -1151,11 +1178,8 @@ pub fn dispatch(frame: &mut TrapFrame) -> Action {
         let cpu = crate::arch::x86_64::cpu::self_slot();
         let (lo, hi) = kstack_range_of(cpu);
         let ring3 = from_user(frame);
-        // guard = 栈底下面那一页的起点。0 = 这个槽位还没换过人：那是"不知道"，
-        // 不是"没踩"，所以 guard_hit 要求它非 0。
-        let guard = if lo == 0 { 0 } else { lo.wrapping_sub(PAGE as u64) };
-        let guard_hit = guard != 0 && frame.cr2 >= guard && frame.cr2 < lo;
-        let overflow = !ring3 && guard_hit && frame.rsp < lo;
+        let v = df_verdict(ring3, lo, frame.cr2, frame.rsp);
+        let overflow = v.overflow;
         // **只留一条日志调用**：`arch -> diagnostics` 是一条有棘轮的环内边，
         // 为了让两种判定各自一行而多写一次 `serial::line`，就要在
         // module-interfaces 上多认 3 个站点 —— 判定分成两句话，不值得拿
@@ -1163,7 +1187,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> Action {
         serial::line("fatal", format_args!(
             "{} rip={:#x} err={:#x} cr2={:#x} rsp={:#x} 栈={:#x}..{:#x} guard={:#x} 漂移={}",
             if overflow { "kernel stack overflow" } else { "unexpected #DF" },
-            frame.rip, frame.error_code, frame.cr2, frame.rsp, lo, hi, guard,
+            frame.rip, frame.error_code, frame.cr2, frame.rsp, lo, hi, v.guard,
             // `漂移` = rsp 比栈底低多少，**不是**踩穿深度：真正踩到哪要看 cr2。
             if overflow { lo.wrapping_sub(frame.rsp) } else { 0 }));
     } else {
