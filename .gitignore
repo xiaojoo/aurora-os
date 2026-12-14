@@ -59,3 +59,8 @@ __pycache__/
 *.bak-*
 # 便携工具链的下载/安装完成标记
 /.tools/*.done
+
+# 本机 agent 状态与协作文件（使用者决定不入库：COORD.md 见其文件头）
+/.claude/
+/.qoder/
+/COORD.md
