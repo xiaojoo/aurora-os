@@ -1864,19 +1864,44 @@ ids=[0, 1, 2, 3]` 说明 `MP_SNAP` 存进了 `Once`；默认档的 `t_ap_boot_ab
 
 ## 7 未决
 
--1. **`--features framebuffer` 第一跑的 double fault（第二十九片发现，未修）**：
-   同一份 ELF（`537045a8469c`）三跑里一跑 `vec=8`，`rip` 符号化为
-   `time::timer::on_tick + 0x12`（函数序言），`cr2 = rsp - 8`、`err=0x0`（页不存在），
-   `cr2` 距 `rsp0` 还有 58,216 字节——**栈的中间一页不可用**，不是越过栈底。
-   本片改的是端口 I/O 的实现位置，`on_tick` 里没有端口 I/O；但代码布局确实变了
-   （`hw`/`serial` 各多一层 `#[inline]` 薄壳，模块路径也变了），所以"本片暴露"与
-   "本片引入"在现有证据下都排除不掉。
-   要查的是：**中断上下文里内核栈缺页为什么没被兜住**（`pf_stale_hits=0`，
-   说明不是 stale TLB）。它的严重性高于本 ADR 任何一处收拢——崩溃现场什么都没留下
-   （`crash: 摘要写不进盘 Io(Ctx(WrongContext))`），只剩串口那两行。
-   定位方法已经现成：把 `rip` 拿 ELF 的 `.symtab` 查一遍（这次查到的是
-   `_RNvNtNtCs96WKxW2rpAP_13aurora_kernel4time5timer7on_tick`）。
-   复现方式：连跑 `--features framebuffer`，本片三跑里命中一次。
+-1. **内核任务栈（`STACK_PAGES = 4` 页）装不下 `SYS_PROCESS_START` 那条链**
+   （第二十九片发现，未修，涉及禁改区）：
+
+   `--features framebuffer` 三跑一崩，`vec=8`。把 `rip` 对同一份 ELF 的 `.symtab` 查出来是
+   `time::timer::on_tick + 0x12`（函数序言），`cr2 = rsp - 8`、`err=0x0`、`pf_stale_hits=0`。
+   崩溃日志给的几个数拼起来就够了：
+
+   * `rsp0 = 0xffff8000_30858ff0` ⇒ 该任务 `stack_hi = 0x...859000`，
+     `win.0 = stack_hi - 5*4096 = 0x...854000`（`spawn_inner`：`map_lo = win.0 + PAGE`，
+     第一页留 guard；`STACK_VA_PAGES = STACK_PAGES + 1`）；
+   * 栈页 = `[0x...855000, 0x...859000)` = **16 KiB**（4 页）；guard = `[0x...854000, 0x...855000)`；
+   * `cr2 = 0xffff8000_3084ac88` 比 guard 起点还低 `0x9378`（37,752 字节，约 9.2 页）。
+
+   也就是**这条栈被用掉了 `0x859000 − 0x84ac88 = 0xE378` = 58,232 字节 = 14.2 页**，
+   而它只有 4 页。越过的九页多是别的任务栈（已映射、可写）⇒ **静默写坏**；
+   再往下撞到未映射页才 fault，而 PF 在一条已经坏掉的 `rsp` 上二次压栈 ⇒ `#DF(8)`。
+   `QEMU_MEM=512M`、HHDM 只覆盖到 `0xffff8000_20000000`，所以 `0x...84ac88` 不是 HHDM 别名，
+   而是 `alloc_va_range` 的内核 VA 区（起点 = `align_up(hhdm + max_phys)`）。
+
+   **是哪条链**：`t_syncprobe` 的 `sync_worker`（`sched::spawn`，4 页栈）里调
+   `syscall_dispatch(SYS_PROCESS_START)`，那条链走 ELF 加载。同族的读数早就写在
+   `sched/mod.rs:49-52` 上：`fs-open` 档 ring3 打 `sys_file_open` 那条链用到 **16,760 字节**，
+   已越过 4 页（16,384）——当时的修法是把 **ring3 陷入用的栈**（`USER_KSTACK_PAGES`）提到 8 页，
+   **内核任务栈 `STACK_PAGES` 一个字没动**，注释明写"不能整体改成 8：
+   会让 `t_q2_workload_slots` 的回基线从相等变成少一格（BACKLOG §335 实测）"。
+
+   所以这不是"偶发崩溃"，而是**一条一直在溢出、只是没每次都撞到洞的栈**：
+   `--features framebuffer` 的 VA 布局让它这次撞上了。默认档与 handles 档那两跑
+   很可能同样溢出了 58 KiB，只是写坏的那几页没人在用——**这一点比崩溃本身更值得担心**。
+
+   **为什么本片不修**：涉及 `sched`（栈页数）与 `mm`（VA 分配），都在硬约束 1 的禁改区；
+   而"把 `STACK_PAGES` 改成 8"这条路已被 `t_q2_workload_slots` 的实测堵住。
+   真正该做的是把那几帧的峰值压回去（`sched/mod.rs` 注释自己写着"记为欠账"），
+   那是独立一片的量。
+
+   **复现与量测建议**：连跑 `--features framebuffer`（本片三跑一崩）；
+   量峰值别靠崩——给 `spawn_inner` 的栈页填一个哨兵字节、任务结束时扫"最后被改写的偏移"，
+   这样每个档都能读到这条栈用到了多少。现在这个数字只能从 `#DF` 的 `cr2` 反推。
 
 0. **`validate_free` 要不要加 `p % cls == 0`（第二十六片带来的外部建议，暂不做）**：
    槽位是按大小类对齐切出来的，如果 `dealloc` 的调用方传错了 `size`，槽位会被放进错的大小类，
