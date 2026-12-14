@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十六片
+### 2.1 已落地的二十六片（含一片宿主补齐）
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -1051,6 +1051,26 @@ pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R>
 `ktests/security/sign` 2 → 0、`ktests/syscall/elf` 2 → 0，`scratch` 自身 2 处（U2 1 + U4 1）。
 内核 src 423 → 417（产品 360 → 358；ktests 63 → 59）。
 
+**宿主证据（同片补齐，不改任何计数）**：新建 `crates/host-scratch`，与 `host-once`/`host-percpu`
+同一个形状——`#[path]` 直接引 `kernel/src/scratch.rs`，不写第二份实现，8 条用例在宿主与
+miri 下各跑一遍（3 个影子 crate 里它最依赖 miri，见 §5）。
+
+两件事是这次补测才看清的：
+
+- **重入是本类型唯一的实质断言**，而它在单线程启动路径上永远不会被触发。
+  `nested_with_returns_none_and_outer_write_survives` 用它来区分"类型"和"注释"：
+  改前那种 `UnsafeCell` 写法在这里会安静地给出第二份 `&mut T`，没有任何东西会红。
+- **`panic` 之后 `busy` 停在 `true`**。`with` 里刻意没有 drop guard，理由写在内核注释里
+  （`panic = "abort"`，进程直接结束）。宿主是 unwind，于是这个状态看得见——
+  `panic_leaves_it_busy_after_unwind` 把它钉成一条**事实记录**而不是期望。
+  这条用例的价值不在断言，而在它让"要不要加 drop guard"这个问题以后有一个可执行的起点。
+
+**负样本有实测抓错能力**：把 `with` 里 CAS 的 `Acquire` 改成 `Relaxed`（`store` 的 `Release` 不动），
+`reader_sees_payload_written_by_another_thread` 在 miri 下当场报
+`Undefined Behavior: Data race detected between (1) non-atomic write on thread ... and
+(2) retag write of type u64`，其余 7 条仍然全绿——**只有那条"不 join 写线程"的用例抓得住它**，
+这与第七片 `Once` 的负样本是同一个道理：没有那条用例，`Relaxed` 在本机 x86 上照样全绿。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1505,6 +1525,28 @@ ids=[0, 1, 2, 3]` 说明 `MP_SNAP` 存进了 `Once`；默认档的 `t_ap_boot_ab
 它们与其余 54 道一起在改动后全绿。
 
 对账：**744 → 738**、U2 189 → 190、U4 114 → 107。内核 src 423 → 417（产品 360 → 358）。
+
+**第二十六片的宿主证据：`crates/host-scratch` 的 8 条，两个 runner 各一遍**
+
+这一片没有新增内核判据，新增的是**宿主侧**证据——所以它不进 ktest 表，进 `cargo test` 与 miri：
+
+| runner | 结果 | 说明 |
+| --- | --- | --- |
+| `cargo test -p host-scratch` | 8/8 | 宿主真线程，覆盖重入、并发不重叠、交接可见性 |
+| `cargo +nightly miri test -p host-scratch` | 8/8（1.86s） | `-Zmiri-strict-provenance`，与 `host-once` 同参数 |
+
+**负样本一次**：把 `kernel/src/scratch.rs` 里 CAS 的 `Acquire` 改成 `Relaxed`（`store` 的
+`Release` 保持不动），miri 报 `Data race detected between (1) non-atomic write on thread
+`unnamed-16` and (2) retag write of type `u64` on thread
+`reader_sees_payload_written_by_another_thread``，其余 7 条仍全绿。改回后 8/8 恢复。
+
+**顺带修了两处既有漏**（都是"跑了但没进基线"这一形状，与 ADR-390/ADR-435 同型）：
+
+- `host-percpu` 的 9 条用例一直在跑，但从没进 `.github/workflows/s1.yml` 的两条命令行
+  （`cargo test` 那组与 `miri` 那组）。补上。
+- `crates.toml` 与 `gen_baseline_snapshot.py` 的 `PACKAGES` 都登记了新 crate；
+  `docs/BASELINE.md` 的 `host_tests` 1259 → 1267，`baseline-snapshot.json` 重生成
+  （tests=1267 fuzz=6 checks=56）。
 
 ## 6 迁移与回滚
 

@@ -633,7 +633,7 @@ error_classes = ["A"]
 resource_ownership = "无自有资源：只持有一个 `T` 的值与一个 `AtomicBool`；不分配、不映射、不注册。"
 error_policy = "占用时 `with` 返回 `None`，由调用方决定（启动期 fatal / 用例返回失败），库不 panic、不自旋。"
 unsafe_scope = ["scratch:U2,U4"]
-test_targets = []  # 宿主侧用例待补（`crates/host-scratch`，miri 跑）
+test_targets = []  # 宿主侧 8 条用例在 `crates/host-scratch`（miri 跑），不进内核判据表
 # 注：`ktests/syscall/elf` 与 `ktests/security/sign` 也 `use crate::scratch::Scratch`，
 # 但 `check_module_interfaces` 的依赖扫描不把 `ktests/*` 的 `use` 计入逻辑模块依赖
 # （与 `ktests` 里同样写 `use crate::once` / `use crate::percpu` 的处理一致），

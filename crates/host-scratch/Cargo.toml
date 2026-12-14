@@ -1,0 +1,21 @@
+[package]
+name = "host-scratch"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+# ADR-760 第二十六片：`Scratch<T>` 的宿主测试台。
+#
+# 与 `host-once` / `host-percpu` 同一个形状：`src/lib.rs` 用 `#[path]` 直接引入
+# `kernel/src/scratch.rs`，不做第二份实现，所以 miri 检查的就是内核里正在跑的那段代码。
+#
+# 这个 crate 比前两个更依赖 miri：`Once` 的错法是"发布了看不到"（本机 x86 常常照样过），
+# `PerCpu` 的错法是"布局没隔开"（能靠地址断言抓），而 `Scratch` 的错法是
+# "两个线程各拿一份 `&mut T`"——那在单线程与 x86 的强内存模型下都不会暴露，
+# 只有 miri 的弱内存模型 + 别名检查会当场报。
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

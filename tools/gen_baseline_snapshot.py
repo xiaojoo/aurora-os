@@ -34,6 +34,8 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             "host-once",
             # ADR-760 第二十片：`kernel/src/percpu.rs` 的宿主影子（9 条用例）。
             "host-percpu",
+            # ADR-760 第二十六片：`kernel/src/scratch.rs` 的宿主影子（8 条用例）。
+            "host-scratch",
 
             "aurora-user-runtime")
 

@@ -28,6 +28,14 @@ crate.host-once = "host-once"
 # 与 `host-once` 同一个形状：`#[path]` 引内核那一份，9 条用例在 miri 下跑。
 crate.host-percpu = "host-percpu"
 
+# ADR-760 第二十六片：`kernel/src/scratch.rs`（`Scratch<T>`）的宿主影子。
+# 三个影子 crate 里它最依赖 miri：`Once` 的错法是"发布了看不到"，`PerCpu` 的错法是
+# "布局没隔开"，而 `Scratch` 的错法是"两个线程各拿一份 `&mut T`"——在单线程与
+# x86 强内存模型下都不会暴露。8 条用例，其中两条有实测抓错能力：
+# 把 CAS 的 `Acquire` 写成 `Relaxed`，`reader_sees_payload_written_by_another_thread`
+# 在 miri 下当场报 data race（non-atomic write vs retag write of `u64`）。
+crate.host-scratch = "host-scratch"
+
 # ADR-347：服务单元文件的解析层（Unit/parse_unit/next_delay/ParseErr/Restart 与容量常量）。
 # 从 host-svc 拆出**不是分层审美**：加 needs/mem_mib/cpu_pct 之后 parse_unit 的 .rodata 把
 # user/init（. = 0x100000000）的 R_X86_64_32S 撑爆（实测 4294987952）。拆开后同一份代码能链上。
