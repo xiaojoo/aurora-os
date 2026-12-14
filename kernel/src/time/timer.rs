@@ -109,23 +109,15 @@ struct Table {
     refused: u32,
 }
 
-struct TableCell(core::cell::UnsafeCell<Table>);
-// SAFETY: 表读写全在 `TABLE_LOCK` 内；载荷全为 Copy 数值，无别名逃逸。
-unsafe impl Sync for TableCell {}
-
-static TABLE: TableCell = TableCell(core::cell::UnsafeCell::new(Table {
-    slots: [SLOT_EMPTY; MAX_TIMERS],
-    added: 0,
-    fired: 0,
-    refused: 0,
-}));
-
-/// 定时器表的锁。**叶子锁**：临界区里只读写那 128 条 `Slot`。
-static TABLE_LOCK: crate::sync::IrqSpinLock<()> =
-    // **必须 `new_isr_taken`**（ADR-081 决策 2）：`RANK_TIMER(6)` 按约定在中断上下文里取。
-    // 标成「从不在中断里取」会让等它时开窗 —— 而等它的可能正是中断，那就自死锁。
-    // 这是 `check-fat32-ports` 抓出来的，不是我看出来的。
-    crate::sync::IrqSpinLock::new_isr_taken(crate::sync::RANK_TIMER, ());
+/// 定时器表与它的锁**同体**（ADR-760）：不拿 `RANK_TIMER(6)` 就碰不到这 128 条 `Slot`。
+///
+/// **必须 `new_isr_taken`**（ADR-081 决策 2）：`RANK_TIMER(6)` 按约定在中断上下文里取。
+/// 标成「从不在中断里取」会让等它时开窗 —— 而等它的可能正是中断，那就自死锁。
+/// 这是 `check-fat32-ports` 抓出来的，不是我看出来的。
+static TABLE: crate::sync::IrqSpinLock<Table> = crate::sync::IrqSpinLock::new_isr_taken(
+    crate::sync::RANK_TIMER,
+    Table { slots: [SLOT_EMPTY; MAX_TIMERS], added: 0, fired: 0, refused: 0 },
+);
 
 /// **登记一个定时器**（ADR-201）。
 ///
@@ -133,9 +125,8 @@ static TABLE_LOCK: crate::sync::IrqSpinLock<()> =
 ///
 /// 返回槽号；表满回 `None`（**不静默丢弃**，调用方必须处理）。
 pub fn add(kind: Kind, token: u64, deadline_us: u64) -> Option<u16> {
-    let _g = TABLE_LOCK.lock();
-    // SAFETY: 持锁期间独占；载荷全为 Copy。
-    let t = unsafe { &mut *TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     let idx = t.slots.iter().position(|s| !s.used);
     match idx {
         Some(i) => {
@@ -159,9 +150,8 @@ pub fn add(kind: Kind, token: u64, deadline_us: u64) -> Option<u16> {
 /// TCP 的重传定时器在收到 ACK 时**必须**取消。否则那个定时器到点后会触发一次
 /// 多余的重传 —— 而「多发一个重复段」在 TCP 里是真实故障（对端要回重复 ACK）。
 pub fn cancel(slot: u16) -> bool {
-    let _g = TABLE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     match t.slots.get_mut(slot as usize) {
         Some(s) if s.used => {
             *s = SLOT_EMPTY;
@@ -178,9 +168,8 @@ pub fn cancel(slot: u16) -> bool {
 /// 同一条定时器在 `expire` 取走之前可能被 `advance` 多次扫到（心跳每毫秒一次）。
 /// 没有 `expired` 位，计数会虚高 —— 而「虚高」在判据里就是假绿。
 pub fn advance(now_us: u64) -> usize {
-    let _g = TABLE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     let mut n = 0usize;
     for s in t.slots.iter_mut() {
         if s.used && !s.expired && now_us >= s.deadline_us {
@@ -197,9 +186,8 @@ pub fn advance(now_us: u64) -> usize {
 /// 取走之后槽就空了 —— **调用方必须处理**，没有「稍后再取」。
 /// 这样「到点但没人管」不会静默堆积（那会让表慢慢耗尽）。
 pub fn expire(out: &mut [Token]) -> usize {
-    let _g = TABLE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     let mut n = 0usize;
     for s in t.slots.iter_mut() {
         if n >= out.len() {
@@ -221,25 +209,22 @@ pub fn expire(out: &mut [Token]) -> usize {
 
 /// 还活着几条（判据用）。
 pub fn pending() -> usize {
-    let _g = TABLE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     t.slots.iter().filter(|s| s.used).count()
 }
 
 /// `(登记, 到期, 拒收)` 累计计数（判据用）。
 pub fn stats() -> (u32, u32, u32) {
-    let _g = TABLE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     (t.added, t.fired, t.refused)
 }
 
 /// 清空（判据用；也供「子系统整体重置」时清）。
 pub fn clear() {
-    let _g = TABLE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     for s in t.slots.iter_mut() {
         *s = SLOT_EMPTY;
     }
@@ -291,32 +276,22 @@ struct Bottom {
     dropped: u32,
 }
 
-struct BottomCell(core::cell::UnsafeCell<Bottom>);
-// SAFETY: 读写全在 `BOTTOM_LOCK` 内；载荷全为 Copy。
-unsafe impl Sync for BottomCell {}
-
-static BOTTOM: BottomCell = BottomCell(core::cell::UnsafeCell::new(Bottom {
-    items: [BottomItem { kind: Kind::Generic, token: 0 }; MAX_BOTTOM],
-    head: 0,
-    tail: 0,
-    dropped: 0,
-}));
-
-/// 下半部队列的锁。**叶子锁**，`new_isr_taken`（ISR 里会调 `post`）。
-static BOTTOM_LOCK: crate::sync::IrqSpinLock<()> =
-    crate::sync::IrqSpinLock::new_isr_taken(crate::sync::RANK_TIMER, ());
+/// 下半部队列与它的锁**同体**（ADR-760）：`new_isr_taken`（ISR 里会调 `post`），等级不变。
+static BOTTOM: crate::sync::IrqSpinLock<Bottom> = crate::sync::IrqSpinLock::new_isr_taken(
+    crate::sync::RANK_TIMER,
+    Bottom { items: [BottomItem { kind: Kind::Generic, token: 0 }; MAX_BOTTOM], head: 0, tail: 0, dropped: 0 },
+);
 
 /// **在中断上下文里投递一个工作项**（ADR-202）。
 ///
 /// 这是「中断里只做最少的事」那个原则的落点：中断里只把「要做什么」记下来，
 /// 真正的处理留给安全上下文。
 ///
-/// **必须能在 ISR 里调**：不分配、不打印、不取除 `BOTTOM_LOCK` 以外的锁。
+/// **必须能在 ISR 里调**：不分配、不打印、不取除 `BOTTOM` 那把锁以外的锁。
 /// 返回是否成功入队（满了回 `false` 并计数）。
 pub fn post(kind: Kind, token: u64) -> bool {
-    let _g = BOTTOM_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let b = unsafe { &mut *BOTTOM.0.get() };
+    let mut g = BOTTOM.lock();
+    let b = g.get();
     let next = (b.tail + 1) % MAX_BOTTOM;
     if next == b.head {
         // 满
@@ -333,9 +308,8 @@ pub fn post(kind: Kind, token: u64) -> bool {
 /// 返回取走几条。`dropped` 由 `bottom_dropped()` 单独查 —— **不合并进返回值**，
 /// 因为「取走了 3 条」和「另外还漏了 2 条」是两件不同的事。
 pub fn drain(out: &mut [BottomItem]) -> usize {
-    let _g = BOTTOM_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let b = unsafe { &mut *BOTTOM.0.get() };
+    let mut g = BOTTOM.lock();
+    let b = g.get();
     let mut n = 0usize;
     while b.head != b.tail && n < out.len() {
         out[n] = b.items[b.head];
@@ -347,25 +321,22 @@ pub fn drain(out: &mut [BottomItem]) -> usize {
 
 /// 下半部还排着几条（判据用）。
 pub fn bottom_pending() -> usize {
-    let _g = BOTTOM_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let b = unsafe { &*BOTTOM.0.get() };
+    let mut g = BOTTOM.lock();
+    let b = g.get();
     (b.tail + MAX_BOTTOM - b.head) % MAX_BOTTOM
 }
 
 /// 累计丢弃了几条（ADR-202：**必须可查**，不能静默）。
 pub fn bottom_dropped() -> u32 {
-    let _g = BOTTOM_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let b = unsafe { &*BOTTOM.0.get() };
+    let mut g = BOTTOM.lock();
+    let b = g.get();
     b.dropped
 }
 
 /// 清空下半部（判据用）。
 pub fn bottom_clear() {
-    let _g = BOTTOM_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let b = unsafe { &mut *BOTTOM.0.get() };
+    let mut g = BOTTOM.lock();
+    let b = g.get();
     b.head = 0;
     b.tail = 0;
     b.dropped = 0;
@@ -382,7 +353,7 @@ pub fn bottom_clear() {
 ///
 /// ## 为什么这里可以直接调 `advance`
 ///
-/// `advance` 只取 `TABLE_LOCK`（`RANK_TIMER`，`new_isr_taken`），不分配、不打印。
+/// `advance` 只取 `TABLE` 那把锁（`RANK_TIMER`，`new_isr_taken`），不分配、不打印。
 /// **这依赖那条 rank 声明是对的** —— 而 `check-fat32-ports` 就在查这件事。
 ///
 /// 返回本次投递了几条（不含丢弃的）。

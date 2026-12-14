@@ -1,6 +1,6 @@
 # ADR-760：**把共享状态放进它自己的锁里** —— unsafe 收拢的第一手段，与分期边界
 
-状态：**已采纳**（2026-12-14；`check 56/56`；两片已落地：`block_notify` U4 2 → 0、`vfs_ro` U4 30 → 0）
+状态：**已采纳**（2026-12-14；`check 56/56`；三片已落地：`block_notify` 2→0、`vfs_ro` 30→0、`time/timer` 14→0）
 关联：AGENTS 硬约束 1（不重写 mm/sched/trap）、`docs/security/unsafe-whitelist.toml`、
 `docs/security/unsafe-census.md`、`docs/architecture/module-interfaces.toml`、ADR-259（通知账本）。
 
@@ -94,6 +94,16 @@ body(g.get())
   只是现在由 `IrqGuard` 的 rank 检查守，不是靠注释。
 - 对账：`total 931 → 901`、`U4 256 → 226`；`unsafe-census.md` 与 `unsafe-whitelist.toml`
   的该模块段删除；`module-interfaces.toml` 的 `storage.unsafe_scope` 保持 `[]` 并加注。
+
+**第三片 `time/timer`（U4 14 → 0）**
+
+- 两个包装（`TableCell` / `BottomCell`）+ 两把只"守"不"装"的锁（`TABLE_LOCK` / `BOTTOM_LOCK`）
+  合并成 `static TABLE: IrqSpinLock<Table>` / `static BOTTOM: IrqSpinLock<Bottom>`。
+- **这一片有个不能弄错的细节**：这两把锁原来是 `IrqSpinLock::new_isr_taken(RANK_TIMER, ())`，
+  不是 `new(...)`。ADR-081 决策 2 写明 `RANK_TIMER(6)` 会在中断上下文里取，标成"从不在中断里取"
+  会在等锁时开窗口，而等它的可能正是中断 ⇒ 自死锁。合并时**必须保留 `new_isr_taken`**，
+  本片照原样保留了，并在 static 上方把原因重新写了一遍。
+- 对账：`total 901 → 887`、`U4 226 → 212`。
 
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 

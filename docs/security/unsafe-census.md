@@ -5,21 +5,22 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 901 处。U1 159 · U2 217 · U3 13 · U4 226 · U5 235 · U6 51
+总计 887 处。U1 159 · U2 217 · U3 13 · U4 212 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760 第一片）**：`filesystem/block_notify` 从 2 处降到 **0 处** —— 账本 `State`
 > 直接放进 `IrqSpinLock<State>`（`RANK_NOTIFY` 不变），`unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
-> **同片第二刀**：`filesystem/vfs_ro` 从 30 处降到 **0 处** —— dentry / inode / superblock / 页缓存
-> 四张表各自放进 `IrqSpinLock<{DentryTable,InodeTable,SbTable,PageCache}>`，四把锁原本就在
-> （`DENTRY_LOCK`/`INODE_LOCK`/`SB_LOCK`/`CACHE_LOCK`），等级与关中断一字未动。
-> 对账：933−2=931 → 931−30=901、U4 258−2−30=226。
+> **第二刀**：`filesystem/vfs_ro` 从 30 处降到 **0 处** —— dentry / inode / superblock / 页缓存
+> 四张表各自放进 `IrqSpinLock<{DentryTable,InodeTable,SbTable,PageCache}>`，四把锁原本就在。
+> **第三刀**：`time/timer` 从 14 处降到 **0 处** —— 定时器表与下半部队列分别放进
+> `IrqSpinLock<{Table,Bottom}>`，两把锁都保持 `new_isr_taken` + `RANK_TIMER(6)`（ADR-081 的硬要求）。
+> 对账：933−2−30−14=887、U4 258−2−30−14=212。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 217 |
 | U3 | DMA 与设备共享内存 | 13 |
-| U4 | 并发共享状态与 UnsafeCell | 226 |
+| U4 | 并发共享状态与 UnsafeCell | 212 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
@@ -812,22 +813,6 @@ ADR-199：`Socket` 存 `ConnState` 需要一个可变入口，而 `Socket` 本�
 | U6 | 61 | `let tests = unsafe { core::slice::from_raw_parts(start as *const KTest, bytes / size) };  let mut passed = 0us` |
 
 
-### time/timer
-
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 96 | `unsafe impl Sync for TableCell {}` （定时器表的静态包装）|
-| U4 | 101 | `unsafe { &mut *TABLE.0.get() }` （`add`，持 TABLE_LOCK）|
-| U4 | 128 | `unsafe { &mut *TABLE.0.get() }` （`cancel`）|
-| U4 | 147 | `unsafe { &mut *TABLE.0.get() }` （`advance`）|
-| U4 | 168 | `unsafe { &mut *TABLE.0.get() }` （`expire`）|
-| U4 | 190 | `unsafe { &*TABLE.0.get() }` （`pending`）|
-| U4 | 198 | `unsafe { &*TABLE.0.get() }` （`stats`）|
-| U4 | 209 | `unsafe { &mut *TABLE.0.get() }` （`clear`）|
-
-ADR-201：定时器的 128 条 `Slot` 进 `.bss`，八处指针都指向 `TABLE` 这个静态量，
-生命周期整个内核，访问都在 `TABLE_LOCK`（`RANK_TIMER=6`，`new_isr_taken`）内。
-载荷全为 `Copy` 数值，无别名逃逸。
 ### time/tsc
 
 | 类别 | 行 | 形状 |
