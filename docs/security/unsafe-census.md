@@ -5,22 +5,20 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 887 处。U1 159 · U2 217 · U3 13 · U4 212 · U5 235 · U6 51
+总计 873 处。U1 159 · U2 217 · U3 13 · U4 198 · U5 235 · U6 51
 
-> **2026-12-14（ADR-760 第一片）**：`filesystem/block_notify` 从 2 处降到 **0 处** —— 账本 `State`
-> 直接放进 `IrqSpinLock<State>`（`RANK_NOTIFY` 不变），`unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
-> **第二刀**：`filesystem/vfs_ro` 从 30 处降到 **0 处** —— dentry / inode / superblock / 页缓存
-> 四张表各自放进 `IrqSpinLock<{DentryTable,InodeTable,SbTable,PageCache}>`，四把锁原本就在。
-> **第三刀**：`time/timer` 从 14 处降到 **0 处** —— 定时器表与下半部队列分别放进
-> `IrqSpinLock<{Table,Bottom}>`，两把锁都保持 `new_isr_taken` + `RANK_TIMER(6)`（ADR-081 的硬要求）。
-> 对账：933−2−30−14=887、U4 258−2−30−14=212。
+> **2026-12-14（ADR-760）四刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
+> `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
+> `time/timer` 14 → **0**（定时器表与下半部队列进锁，保持 `new_isr_taken` + `RANK_TIMER`）·
+> `filesystem/block_io` 14 → **0**（两个批量池合并进 `IrqSpinLock<BlockQueues>`，仍是同一把 `RANK_BLOCK`）。
+> 对账：933−2−30−14−14=873、U4 258−2−30−14−14=198。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 217 |
 | U3 | DMA 与设备共享内存 | 13 |
-| U4 | 并发共享状态与 UnsafeCell | 212 |
+| U4 | 并发共享状态与 UnsafeCell | 198 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
@@ -79,35 +77,6 @@ ADR-179：句柄槽数组从 `.bss` 改为运行时分配。四处的指针来�
 | U1 | 143 | `core::arch::asm!("2: jmp 2b", ...)` （panic）|
 | U1 | 149 | 同上 |
 
-### filesystem/block_io
-
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 291 | `unsafe impl Sync for QueueCell {}` （请求队列静态量）|
-| U4 | 312 | `unsafe { &mut *QUEUE.0.get() }` （`submit`）|
-| U4 | 330 | `unsafe { (*QUEUE.0.get()).len }` （`pending`）|
-| U4 | 340 | `unsafe { &*QUEUE.0.get() }` （`queue_stats`）|
-| U4 | 351 | `unsafe { &mut *QUEUE.0.get() }` （`queue_clear`）|
-| U4 | 400 | `unsafe { &mut *QUEUE.0.get() }` （`drain` 取快照）|
-| U4 | 340 | `unsafe { &mut *QUEUE.0.get() }` （ADR-259 `with_queue`，持 `QUEUE_LOCK`，闭包不借出引用）|
-
-ADR-214：请求队列的 32 条 `Request` 进 `.bss`，六处指针都指向 `QUEUE`，
-生命周期整个内核，访问都在 `QUEUE_LOCK`（`RANK_BLOCK=37`）内。
-载荷全为 Copy 数值。
-
-ADR-251：新增按目标批量池，共 7 处 U4。指针指向 `DISK_QUEUE` 静态量，32 槽、
-生命周期整个内核；访问复用既有 `QUEUE_LOCK`（`RANK_BLOCK=37`），载荷全为 Copy，
-设备 I/O 在锁外。ADR-259 第 9 条删除了旧回调池与上下文回调池，原 16 处 U4 一并移除。
-
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 718 | `unsafe impl Sync for KeyedQueueCell {}` |
-| U4 | 729 | `unsafe { &mut *DISK_QUEUE.0.get() }`（submit_for） |
-| U4 | 748 | `unsafe { &*DISK_QUEUE.0.get() }`（pending_for） |
-| U4 | 756 | `unsafe { &*DISK_QUEUE.0.get() }`（disk_queue_stats） |
-| U4 | 764 | `unsafe { &mut *DISK_QUEUE.0.get() }`（queue_clear_for） |
-| U4 | 780 | `unsafe { &mut *DISK_QUEUE.0.get() }`（disk_queue_clear） |
-| U4 | 794 | `unsafe { &mut *DISK_QUEUE.0.get() }`（drain_for 提取） |
 ### ktests/storage/vfs_ro
 
 | 类别 | 行 | 形状 |

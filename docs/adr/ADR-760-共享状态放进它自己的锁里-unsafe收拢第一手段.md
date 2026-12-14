@@ -1,6 +1,6 @@
 # ADR-760：**把共享状态放进它自己的锁里** —— unsafe 收拢的第一手段，与分期边界
 
-状态：**已采纳**（2026-12-14；`check 56/56`；三片已落地：`block_notify` 2→0、`vfs_ro` 30→0、`time/timer` 14→0）
+状态：**已采纳**（2026-12-14；`check 56/56`；四片已落地：`block_notify` 2→0、`vfs_ro` 30→0、`time/timer` 14→0、`block_io` 14→0，全 workspace 933 → 873）
 关联：AGENTS 硬约束 1（不重写 mm/sched/trap）、`docs/security/unsafe-whitelist.toml`、
 `docs/security/unsafe-census.md`、`docs/architecture/module-interfaces.toml`、ADR-259（通知账本）。
 
@@ -104,6 +104,17 @@ body(g.get())
   会在等锁时开窗口，而等它的可能正是中断 ⇒ 自死锁。合并时**必须保留 `new_isr_taken`**，
   本片照原样保留了，并在 static 上方把原因重新写了一遍。
 - 对账：`total 901 → 887`、`U4 226 → 212`。
+
+**第四片 `filesystem/block_io`（U4 14 → 0）**
+
+- 两个包装（`QueueCell` / `KeyedQueueCell`）**本来就共用同一把 `QUEUE_LOCK`**（`RANK_BLOCK`）。
+- 这里做了一个与前三片不同的选择：**不拆成两把锁**，而是把两个池并进一个结构
+  `BlockQueues { q: Queue, k: KeyedQueue }`，`static QUEUES: IrqSpinLock<BlockQueues>`。
+  理由：拆成两把同 rank 的锁，会让"某处同时看两池"变成**同级嵌套**——那正是锁序自检该报的形状；
+  合并成一个结构则锁粒度与语义**一个字都没改**，只是数据从 `UnsafeCell` 挪进了锁里。
+- 教训记下：形状是"多个静态量共用一把锁"时，正确解是**把它们并成一个结构进同一把锁**，
+  而不是一人一把锁。这决定了这一片是 14 处全消、且没有引入任何新的锁序风险。
+- 对账：`total 887 → 873`、`U4 212 → 198`。
 
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 

@@ -428,11 +428,7 @@ struct Queue {
     async_late: u32,
 }
 
-struct QueueCell(core::cell::UnsafeCell<Queue>);
-// SAFETY: 读写全在 `QUEUE_LOCK` 内；载荷全为 Copy。
-unsafe impl Sync for QueueCell {}
-
-static QUEUE: QueueCell = QueueCell(core::cell::UnsafeCell::new(Queue {
+const QUEUE_EMPTY: Queue = Queue {
     items: [Request { lba: 0, sectors: 0, token: 0, seq: 0 }; QUEUE_MAX],
     len: 0,
     seq: 0,
@@ -449,17 +445,29 @@ static QUEUE: QueueCell = QueueCell(core::cell::UnsafeCell::new(Queue {
     async_duplicates: 0,
     async_timeouts: 0,
     async_late: 0,
-}));
+};
 
-/// 队列的锁。**叶子锁**：临界区里只读写那 32 条 `Request`。
-static QUEUE_LOCK: crate::sync::IrqSpinLock<()> =
-    crate::sync::IrqSpinLock::new(crate::sync::RANK_BLOCK, ());
+/// 两个批量池**共用同一把锁**（ADR-760 第四片）。
+///
+/// 为什么合并成一个结构而不是各配一把锁：它们原本就共用 `QUEUE_LOCK`（`RANK_BLOCK`）。
+/// 拆成两把同 rank 的锁会让"某处同时看两池"变成同级嵌套 —— 那是锁序自检该报的形状；
+/// 而保持一把锁则**锁粒度与语义一个字都没变**，只是数据从 `UnsafeCell` 挪进了锁里。
+struct BlockQueues {
+    /// 未分目标的提交队列（ADR-214）。
+    q: Queue,
+    /// 按目标分池的批量队列（ADR-251）。
+    k: KeyedQueue,
+}
+
+const BLOCK_QUEUES_EMPTY: BlockQueues = BlockQueues { q: QUEUE_EMPTY, k: KeyedQueue::new() };
+
+/// 两个队列与它们的锁**同体**：不拿 `RANK_BLOCK` 就碰不到任何一条 `Request`。
+static QUEUES: crate::sync::IrqSpinLock<BlockQueues> =
+    crate::sync::IrqSpinLock::new(crate::sync::RANK_BLOCK, BLOCK_QUEUES_EMPTY);
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占；Queue 载荷全为 Copy，闭包返回后不借出队列引用。
-    let q = unsafe { &mut *QUEUE.0.get() };
-    f(q)
+    let mut g = QUEUES.lock();
+    f(&mut g.get().q)
 }
 
 static ASYNC_DRIVER_GATE: crate::sync::IrqSpinLock<()> =
@@ -477,9 +485,8 @@ pub fn submit(lba: u64, sectors: u32, token: u64) -> bool {
     if sectors == 0 {
         return false;
     }
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let q = unsafe { &mut *QUEUE.0.get() };
+    let mut g = QUEUES.lock();
+    let q = &mut g.get().q;
     if q.len >= QUEUE_MAX {
         q.refused += 1;
         return false;
@@ -493,16 +500,14 @@ pub fn submit(lba: u64, sectors: u32, token: u64) -> bool {
 
 /// 队列里排着几条（判据用）。
 pub fn pending() -> usize {
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    unsafe { (*QUEUE.0.get()).len }
+    let mut g = QUEUES.lock();
+    g.get().q.len
 }
 
 /// `(提交, 执行, 拒收)` 累计（判据用）。
 pub fn queue_stats() -> (u32, u32, u32) {
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let q = unsafe { &*QUEUE.0.get() };
+    let mut g = QUEUES.lock();
+    let q = &g.get().q;
     (q.submitted, q.drained, q.refused)
 }
 
@@ -512,9 +517,8 @@ pub fn queue_clear() {
         return;
     }
     let _driver = ASYNC_DRIVER_GATE.lock();
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let q = unsafe { &mut *QUEUE.0.get() };
+    let mut g = QUEUES.lock();
+    let q = &mut g.get().q;
     q.len = 0;
     q.seq = 0;
     q.submitted = 0;
@@ -606,9 +610,8 @@ crate::ktest!(KT_BLOCK_MERGE_OVERFLOW, t_block_merge_overflow);
 pub fn drain(disk: &dyn Block, budget: &Budget<'_>) -> DrainReport {
     let mut items = [Request { lba: 0, sectors: 0, token: 0, seq: 0 }; QUEUE_MAX];
     let len = {
-        let _g = QUEUE_LOCK.lock();
-        // SAFETY: 持锁期间独占。
-        let q = unsafe { &mut *QUEUE.0.get() };
+        let mut g = QUEUES.lock();
+        let q = &mut g.get().q;
         let n = q.len;
         items[..n].copy_from_slice(&q.items[..n]);
         q.len = 0;
@@ -686,20 +689,13 @@ impl KeyedQueue {
     }
 }
 
-struct KeyedQueueCell(core::cell::UnsafeCell<KeyedQueue>);
-// SAFETY: 读写全在既有 QUEUE_LOCK 内；载荷全为 Copy。
-unsafe impl Sync for KeyedQueueCell {}
-
-static DISK_QUEUE: KeyedQueueCell = KeyedQueueCell(core::cell::UnsafeCell::new(KeyedQueue::new()));
-
 /// 按目标提交一条批量请求；只入队，不碰设备（ADR-251）。
 pub fn submit_for(target: TargetId, lba: u64, sectors: u32, token: u64) -> bool {
     if sectors == 0 {
         return false;
     }
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let q = unsafe { &mut *DISK_QUEUE.0.get() };
+    let mut g = QUEUES.lock();
+    let q = &mut g.get().k;
     if q.len >= QUEUE_MAX {
         q.refused += 1;
         return false;
@@ -716,25 +712,22 @@ pub fn submit_for(target: TargetId, lba: u64, sectors: u32, token: u64) -> bool 
 
 /// 该目标仍在队列里、尚未被 drain 摘出的请求数；不包含正在执行的快照。
 pub fn pending_for(target: TargetId) -> usize {
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let q = unsafe { &*DISK_QUEUE.0.get() };
+    let mut g = QUEUES.lock();
+    let q = &g.get().k;
     q.items[..q.len].iter().filter(|r| r.target == target).count()
 }
 
 /// 新批量池的 `(提交, drain调用次数, 拒收)` 累计；drained 含空调用。
 pub fn disk_queue_stats() -> (u32, u32, u32) {
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let q = unsafe { &*DISK_QUEUE.0.get() };
+    let mut g = QUEUES.lock();
+    let q = &g.get().k;
     (q.submitted, q.drained, q.refused)
 }
 
 /// 清掉该目标尚未摘出的请求，其他目标原样保留；不清累计统计。
 pub fn queue_clear_for(target: TargetId) {
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let q = unsafe { &mut *DISK_QUEUE.0.get() };
+    let mut g = QUEUES.lock();
+    let q = &mut g.get().k;
     let mut out = 0usize;
     for i in 0..q.len {
         let item = q.items[i];
@@ -748,9 +741,8 @@ pub fn queue_clear_for(target: TargetId) {
 
 /// 清空新批量池与累计统计（判据用）。
 pub fn disk_queue_clear() {
-    let _g = QUEUE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let q = unsafe { &mut *DISK_QUEUE.0.get() };
+    let mut g = QUEUES.lock();
+    let q = &mut g.get().k;
     q.len = 0;
     q.seq = 0;
     q.submitted = 0;
@@ -762,9 +754,8 @@ pub fn disk_queue_clear() {
 pub fn drain_for(target: TargetId, disk: &dyn Block, budget: &Budget<'_>) -> DrainReport {
     let mut items = [EMPTY_REQUEST; QUEUE_MAX];
     let len = {
-        let _g = QUEUE_LOCK.lock();
-        // SAFETY: 持锁期间独占。
-        let q = unsafe { &mut *DISK_QUEUE.0.get() };
+        let mut g = QUEUES.lock();
+        let q = &mut g.get().k;
         let mut taken = 0usize;
         let mut kept = 0usize;
         for i in 0..q.len {
