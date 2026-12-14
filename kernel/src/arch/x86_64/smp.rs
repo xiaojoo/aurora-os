@@ -19,7 +19,6 @@
 //! * bootloader 可回收区还没回收（ADR-019）：AP 已经换到我们自己的带 guard 栈上跑，
 //!   但它最初是被 bootloader 的停车代码唤醒的，回收要等确认那些代码不再被执行。
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::percpu::PerCpu;
@@ -551,15 +550,24 @@ pub fn ap_worker_hlt(cpu: usize) -> u64 {
 /// "两个 CPU 的 tick 数应当接近"这件事可以当判据用；不严格相等，用例只按 ±50% 收。
 pub const AP_TIMER_PERIOD_US: u64 = 10_000;
 
-/// 竞争用例的共享数据。**故意用非原子的读改写**：
-/// 无锁那一轮要量的正是"丢了几个增量"。换成原子量就丢不了，那把尺子当场失效。
+/// 竞争用例的共享数据。**故意用"取—磨—写"而不是 `fetch_add`**：无锁那一轮要量的正是
+/// "两个 CPU 都读到同一个旧值、各自写回 +1"造成的丢失更新。
+///
+/// 为什么是 `Relaxed` 原子量而不是 `UnsafeCell` + `volatile`（ADR-760 第四十三片）：
+/// 后者在 Rust/C++ 的内存模型下就是**数据竞争**，而数据竞争是 UB —— 一件"只有靠 UB 才能
+/// 观测到现象"的仪器，随时可能被优化器按 UB 处理掉，而它给出的数看起来还很正常。
+/// `Relaxed` 的 `load` / `store` 一样做不到"读改写原子"，一样会丢更新，但每一次访问都有定义。
+/// **丢更新来自"没有 RMW"，不来自"没有原子量"**；所以别把它改成 `fetch_add` ——
+/// 那会把尺子本身弄坏（无锁那一轮会一个都不丢，`unlocked_lost > 0` 立刻变假）。
 #[repr(C, align(64))]
-struct RaceCell(UnsafeCell<u64>);
-// SAFETY: 互斥由被测的那把锁提供。无锁那一轮是**故意制造的**数据竞争，
-// 它只存在于用例的临界区、只在 PHASE_RACE_* 期间被访问，用途是证明那把锁确实在挡东西。
-// 这不是产品路径，别把它当成"这里可以没有锁"的依据。
-unsafe impl Sync for RaceCell {}
-static RACE: RaceCell = RaceCell(UnsafeCell::new(0));
+struct RaceCell(AtomicU64);
+static RACE: RaceCell = RaceCell(AtomicU64::new(0));
+
+/// `RACE` 的原子视图。**这个函数里没有 `unsafe`**：`&'static AtomicU64` 是安全值，
+/// 内部可变性由原子类型自己提供 —— 这正是它比 `UnsafeCell` 省事的地方。
+fn race() -> &'static AtomicU64 {
+    &RACE.0
+}
 
 /// 被测的锁。等级用最内层的 `RANK_TEST`：临界区里只有一次读改写和一段自旋，
 /// 不调分配器、不碰页表、不打日志，所以它不可能嵌套任何别的锁。
@@ -632,15 +640,13 @@ fn run_race_round() {
 
 #[inline(never)]
 fn bump() {
-    // SAFETY: 见 RaceCell。本函数的全部意义就是"读和写之间可能被别人插一脚"，
-    // 所以必须 volatile：优化器把 read/write 折成一次 add 就没有丢数可数了。
-    unsafe {
-        let p = RACE.0.get();
-        let v = core::ptr::read_volatile(p);
-        // 持有时间撑到别人一定会等：tsc::spin 是 #[inline(never)] 的实函数，不会被删。
-        tsc::spin(RACE_GAP);
-        core::ptr::write_volatile(p, v + 1);
-    }
+    // 一次 `load` + 一次 `store`，中间隔着 `tsc::spin`（`#[inline(never)]` 的实函数，
+    // 优化器看不进去，也就不可能把这两步并成一次加法）。本函数的全部意义就是
+    // "读和写之间可能被别人插一脚"。
+    let p = race();
+    let v = p.load(Ordering::Relaxed);
+    tsc::spin(RACE_GAP);
+    p.store(v + 1, Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -854,9 +860,9 @@ pub fn print_round() -> Result<PrintOutcome, RaceError> {
 
 /// 推进一个相位并收回结果，返回"丢掉的增量数"。
 fn run_phase(phase: usize, aps: &[usize]) -> Result<u64, RaceError> {
-    // SAFETY: 见 RaceCell——相位边界处由 BSP 单点清零，此刻没有任何 CPU 在临界区里
+    // 相位边界处由 BSP 单点清零，此刻没有任何 CPU 在临界区里
     // （上一相位已经收齐回执，下一相位还没发布）。
-    unsafe { core::ptr::write_volatile(RACE.0.get(), 0) };
+    race().store(0, Ordering::Relaxed);
     PHASE.store(phase, Ordering::Release);
     // 1) 等所有 AP 声称"已进入本相位"（它们会立刻开始跑，与 BSP 重叠）
     for &s in aps {
@@ -873,8 +879,8 @@ fn run_phase(phase: usize, aps: &[usize]) -> Result<u64, RaceError> {
         }
     }
     PHASE.store(PHASE_OFF, Ordering::Release);
-    // SAFETY: 所有参与者都已交回回执，本 CPU 现在是唯一的写者
-    let observed = unsafe { core::ptr::read_volatile(RACE.0.get()) };
+    // 所有参与者都已交回回执，本 CPU 现在是唯一的读者
+    let observed = race().load(Ordering::Relaxed);
     let expected = (aps.len() as u64 + 1) * RACE_ROUNDS;
     // 少的那一部分就是被并发覆盖掉的更新
     Ok(expected.saturating_sub(observed))

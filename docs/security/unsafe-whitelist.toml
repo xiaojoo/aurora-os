@@ -378,7 +378,14 @@ U2 = 10
 #   capture 26 → 23：`SNAPSHOTS`/`REGIONS`/`BOOT_INFO` 补 `snap_words`/`regions_mut`/
 #     `boot_info`/`boot_info_mut`；`STACKS[cpu]` 那句 `unsafe { &*addr_of!(...) }` 直接消失
 #     ——它只为取字段地址，`UnsafeCell::get` 本来就安全，那句 unsafe 一直在为"取字段"付账。
-total = 690
+# 2026-12-15 ADR-760 第四十三片：`arch/x86_64/smp` U4 4 → 0，total 690 → 686、U4 94 → 90。
+# 只有一处改动，但它把"故意制造数据竞争"从 UB 改成有定义：竞争用例的 `RACE`
+# 原来是 `UnsafeCell<u64>` + `unsafe impl Sync` + `volatile` 读/写/清，
+# 现在是 `#[repr(align(64))] struct RaceCell(AtomicU64)` + `load`/`store(Relaxed)`。
+# **丢更新的来源是"没有读改写"，不是"没有原子量"**：`fetch_add` 才丢不了，
+# `load` + 隔一段自旋 + `store` 照样两个 CPU 读到同一个旧值。用例的 `unlocked_lost > 0`
+# 就是这条的判据，跑起来会当场证伪（三档 PASS 即证据）。
+total = 686
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -439,7 +446,7 @@ U3 = 2
 # 第十九片：driver/ahci 4 → 0（见上）。
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
-U4 = 94
+U4 = 90
 U5 = 234
 U6 = 51
 
@@ -464,11 +471,13 @@ U1 = 5
 
 [modules."arch/x86_64/smp"]
 # ADR-760 第二十片：17 → 11（AP_ARGS 3 处进 `PerCpu`、AP_ROLE 3 处进 `AtomicUsize`）。
-# 剩下的：5 处 asm（hlt/cli，方案 3 的活）、`RACE` 4 处（故意 volatile 制造竞争，不动）、
-# `ap_entry_gate` 读符号 1 处、`release_mp_cpu` 调用 1 处（extern fn，无法消）。
+# 第四十三片：7 → 3 —— `RACE` 的 4 处（`unsafe impl Sync` + 写 0 + 读 + 清）换成
+# `Relaxed` 原子量的 `load`/`store` + 一个零 unsafe 的 `race()` 访问器。丢更新来自
+# "没有 RMW"，不来自"没有原子量"：`load`/`store` 一样丢，但不再是数据竞争（UB）。
+# 剩下的：`ap_entry_gate` 读符号 1 处（U1）、`release_mp_cpu` 调用 1 处（U2，extern fn）、
+# `transmute::<usize, fn()>` 1 处（U2，第二十片已把写侧做成 `AtomicUsize`，读侧要动相位协议）。
 U1 = 1
 U2 = 2
-U4 = 4
 
 # ADR-760 第二十六片新增：`Scratch<T>`（大块一次性借用缓冲）。
 # 2 处 = `unsafe impl Sync`（U4）+ `with` 里那次 `&mut *buf.get()`（U2）。

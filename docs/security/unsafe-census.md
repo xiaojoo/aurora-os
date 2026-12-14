@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 690 处。U1 145 · U2 164 · U3 2 · U4 94 · U5 234 · U6 51
+总计 686 处。U1 145 · U2 164 · U3 2 · U4 90 · U5 234 · U6 51
 
 > **2026-12-15（ADR-760 第四十一片）：`sched/user` 28 → 19（U4 8 → 0、U5 6 → 5），总计 708 → 699。**
 > 两簇都是"同一个形状在本文件里又写了一遍"：`PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`
@@ -405,37 +405,49 @@ unsafe impl<T: Send, const N: usize> Sync for PerCpu<T, N> {}   // ①
 
 ### arch/x86_64/smp
 
-17 → 11（第二十刀）→ 7（第二十一片）。两个静态量，两种形状，各用各的：
+17 → 11（第二十刀）→ 7（第二十一片）→ **3**（第四十三片）。三个静态量，三种形状：
 
 ```rust
-static AP_ARGS: [ApBootCell; MAX_CPUS] = ...;      // UnsafeCell 数组 + unsafe impl Sync
-struct ApBootCell(UnsafeCell<ApBoot>);
-static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe impl Sync
+static AP_ARGS: PerCpu<ApBoot, MAX_CPUS>;   // 每 CPU 一份：BSP 写它那槽，AP 起来读自己的
+static AP_ROLE: AtomicUsize;                // 可重写的单槽句柄：Release 写、Acquire 读，0 = None
+static RACE: RaceCell;                      // 竞争用例的计数器：Relaxed 的 load + store
 ```
 
-`AP_ARGS` 是**每 CPU 一份**：BSP 在释放某个 AP 之前写它那个槽，AP 起来后读自己的槽。
-换成 `PerCpu<ApBoot, MAX_CPUS>` 之后，布局（每槽一条 cache line）、索引检查、
-"每槽同一时刻一个 CPU"这三件事都由类型管，读写各一行安全代码：
-`AP_ARGS.set(slot, ApBoot { .. })` / `AP_ARGS.get(cpu::self_slot())`。
-需要把地址交给 `limine::release_mp_cpu` 的地方用 `slot_ptr`（它只算地址，解引用仍在协议实现里）。
+`AP_ARGS` 是**每 CPU 一份**：布局（每槽一条 cache line）、索引检查、"每槽同一时刻一个 CPU"
+这三件事都由 `PerCpu` 管，读写各一行安全代码：`AP_ARGS.set(slot, ..)` / `AP_ARGS.get(cpu::self_slot())`。
+要把地址交给 `limine::release_mp_cpu` 的地方用 `slot_ptr`（只算地址，解引用仍在协议实现里）。
 
-`AP_ROLE` 是**可重写的单槽句柄**：每个相位开始时装一个 `fn()`，相位期间所有 AP 读，
-收齐回执后清掉。这个形状 `Once` 装不下（要能抹掉），也不该配锁（AP 在热路径里读）。
-它只有一个函数指针那么大，所以和 `ARM` 一样退化成**一个原子字**：
-`AtomicUsize`，`0` 作 `None`（`fn` 指针不可能是 0），写 `Release`、读 `Acquire`。
-剩下的一处 unsafe 是 `usize` → `fn()` 的转换。
+`AP_ROLE` 是**可重写的单槽句柄**：每个相位开始时装一个 `fn()`，相位期间所有 AP 读，收齐回执后
+清掉。`Once` 装不下（要能抹掉），也不该配锁（AP 在热路径里读）。它只有一个函数指针那么大，
+所以退化成**一个原子字**：`AtomicUsize`，`0` 作 `None`，写 `Release`、读 `Acquire`。
 
-剩下 7 处各有各的理由：
+`RACE` 是**故意要丢更新的计数器**（第四十三片）。原来是 `UnsafeCell<u64>` + `unsafe impl Sync`
++ `volatile` 读/写/清，4 处 unsafe。现在是一个 `#[repr(align(64))] struct RaceCell(AtomicU64)`：
+
+```rust
+fn race() -> &'static AtomicU64 { &RACE.0 }     // 零 unsafe：内部可变性由原子类型自己提供
+let v = race().load(Ordering::Relaxed);
+tsc::spin(RACE_GAP);
+race().store(v + 1, Ordering::Relaxed);
+```
+
+**为什么原子量也照样丢**：丢更新来自"没有读改写"，不来自"没有原子量"。`fetch_add` 才丢不了；
+一次 `load` + 一段自旋 + 一次 `store`，两个 CPU 照样读到同一个旧值、各自写回同一个新值。
+为什么必须换：`UnsafeCell` + `volatile` 在 Rust/C++ 的内存模型下就是**数据竞争**，而数据竞争
+是 UB —— 一件"只有靠 UB 才能观测到现象"的仪器，随时可能被优化器按 UB 处理掉，而它给出的数
+看起来还很正常。用例的 `unlocked_lost > 0` 是这条的判据：真换成 `fetch_add`，它立刻变假。
+
+剩下 3 处各有各的理由：
 
 | 形状 | 处数 | 为什么不改 |
 | --- | --- | --- |
-| `RACE` 的 `unsafe impl Sync` + 读/写/清 volatile | 4 | **故意**用 volatile 制造丢数，改原子会破坏用例语义 |
-| `ap_entry_gate` 读汇编符号 | 1 | 方案 3：包成 `fn ap_entry_addr()` 之后调用处就没了，但它本来就只此一处 |
+| `ap_entry_gate` 读汇编符号 | 1 | 只此一处；改成 `fn ap_entry as usize` 能消掉它，但要推翻本文件"不依赖 fn 指针表示"那条注释，属单独裁决 |
 | `limine::release_mp_cpu` | 1 | extern fn，无法消；能消的是它的实参（已改成 `slot_ptr`） |
-| `transmute::<usize, fn()>`（`AP_ROLE` 读回） | 1 | 方案 3 第 4 条：改成存编号再查 const 表，要动相位协议，单独一片 |
+| `transmute::<usize, fn()>`（`AP_ROLE` 读回） | 1 | 第二十片已把写侧做成 `AtomicUsize`；读侧要动相位协议才能消，单独一片 |
 
 `asm!("hlt"/"cli"/"cli hlt")` 那 4 处已清零（第二十一片），调用点现在是
 `instructions::hlt()` / `instructions::cli()` / `instructions::cli_hlt()`。
+
 
 ### arch/x86_64/trap
 
