@@ -3459,6 +3459,42 @@ stack=[0x...42e000..0x...42f000)`，1 页 4 KiB），而 `cr2=0x...42dff8` 落�
 多一条空特性 `fault-stack-overflow = []`；`tools/aurora.py` 多一块注入、一行 `rows`、一条 `logs`。
 三档水位不变（29,952 / 29,952 / 29,968），说明这条注入完全没有进入产品路径的栈上限。
 
+#### 七、补记：先去掉重复的那一半（片 45b）
+
+裁决是"先做 2"：把致命路径上重复打两遍的 `[cpu]` 块去掉一半。改动只有一处 ——
+`dispatch` 里 `#DF` 分支末尾那句 `dump_frame(frame)` 删掉，现场改由**致命出口**
+（`main::exit_fatal_from_exception`）打一次。理由是分工：`dispatch` 只判定、只打那一条
+`[fatal]`；打现场归出口。这也让 P3 的"终止路径延迟"回到文档写的样子 ——
+`p3_record_fatal` 在出口里位于 `dump_frame` 之前，测的确实是"判定到可以停机"，不含打现场。
+
+实测（`41ce30aa` → `20984f0e5e4f`，串口 `build/run-26573.log`）：每跳致命只留一组三行
+`[cpu]`，顺序与内容不变。
+
+**但嵌套没消掉。** 关键那行打出、一组 `[cpu]` 打完，仍然来了第二个 `#DF`：
+
+```
+[fatal] unexpected #DF rip=0xffffffff8005d6b0 cr2=0xffff80002042dff8 rsp=0xffff80002042e000
+```
+
+把这个 rip 拿反汇编对回去（`build/crash-20984f0e5e4f.elf`）：
+
+```
+ffffffff8005d6b0: callq 0xffffffff80002e10 <IrqSpinLock<driver::Table>::lock>
+函数: DriverCtx::dma_do<...closure...>
+```
+
+吃穿 4 KiB 异常栈的不是诊断打印，是**崩溃记录写盘**那条路（`crash::dump_site` → 块设备
+DMA → 取 `driver::Table` 锁），而且这条路最后还被锁序拒了
+（`Io(Denied("外层锁 rank 高于 XFER"))`）—— 在 4 KiB 的 IST 栈上跑一趟注定失败的写盘，
+这就是第二跳的全部来源。去掉一半诊断只是把入水点挪了几百字节，够不着。
+
+结论：**选项 2 单独不成立**。它把冗余去掉了（该做），嵌套还得靠选项 1（异常栈加到 4 页）
+或者把写盘从 IST 路径上挪走。见 `## 7 未决` 第 7 条。
+
+三档回归：109/109、167/167、178/178，水位 29,952 / 29,952 / 29,968，与改前逐字相同
+（这条路径不在任何通过用例的执行路径上）。686 → 686，`arch/x86_64/trap` 的站点数不变
+（删掉的是一个调用，不是 `unsafe`）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -3669,5 +3705,8 @@ stack=[0x...42e000..0x...42f000)`，1 页 4 KiB），而 `cr2=0x...42dff8` 落�
    `CONTRIBUTING.md` / `README.md` 里的"56 道"要改成 57。
 7. **异常栈只有 1 页（4 KiB），装不下 `#DF` 的致命路径**：片 45 的注入实测，`kernel stack
    overflow` 打出来之后又嵌套了一个 `#DF`（`cr2` 落在异常栈自己的 guard 里），见 §5 片 45
-   第五节。两条候选：加到 4 页（改 `exstack bsp: stack=[...)` 的区间）或把致命路径里重复
-   两遍的 `[cpu]` 块裁掉一半（改致命现场的行数）。两条都碰日志契约，等裁决。
+   第五节。选项 2（去掉重复的 `[cpu]` 块）已做，**没有消掉嵌套** —— 反汇编把那一跳的 rip
+   对回 `DriverCtx::dma_do → IrqSpinLock<driver::Table>::lock`，吃栈的是崩溃记录写盘，
+   而且这条路最后被锁序拒了（白跑）。剩下的选项：把异常栈加到 4 页（16 KiB，改
+   `exstack bsp: stack=[...)` 的区间），或者让 `crash::dump_site` 不在 IST 上做块 I/O
+   （主流形状：致命路径只打印 + 停机，落盘留给下次启动）。两条都碰既有契约，等裁决。

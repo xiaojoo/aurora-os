@@ -1197,7 +1197,11 @@ pub fn dispatch(frame: &mut TrapFrame) -> Action {
         // 上面那行日志已经留下了现场；这里不停机，改走"杀任务"。
         return Action::Kill;
     }
-    dump_frame(frame);
+    // 现场只由**致命出口**打一次（`main::exit_fatal_from_exception` 里那条 `dump_frame`）。
+    // 这里再打一遍的代价不是"多占几行日志"：片 45 实测，两遍 `[cpu]` 块（各三行、
+    // 各带一次 `format_args`）把这条路径在 4 KiB 异常栈上推深一大截 —— 栈溢出的致命
+    // 路径还没走到崩溃记录就先把自己踩穿了，嵌套出第二个 `#DF`。
+    // 分工也顺：`dispatch` 只判定、只打那一条 `[fatal]`；打现场归出口。
     Action::Fatal
 }
 
