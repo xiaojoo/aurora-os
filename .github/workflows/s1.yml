@@ -27,7 +27,7 @@ jobs:
           -p host-initramfs -p host-tcp -p host-fw -p host-svc -p host-aurorafs -p host-pvclock
           -p host-svc-unit -p aui-core -p aui-render -p aui-host -p aui-widgets -p aui-shell
           -p aui-app -p aui-text -p aui-compositor -p aui-input -p aui-calc -p aui-ime
-          -p aurora-shell-core -p host-ssh -p aurora-user-runtime
+          -p aurora-shell-core -p host-ssh -p aurora-user-runtime -p host-once
       - run: python tools/gen_baseline_snapshot.py --check
 
   mutation:
@@ -59,7 +59,7 @@ jobs:
         with:
           workspaces: ". -> target"
       - run: cargo +nightly miri setup
-      - run: MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test -p host-initramfs -p host-tcp -p host-fw -p host-svc -p host-aurorafs -p host-pvclock
+      - run: MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test -p host-initramfs -p host-tcp -p host-fw -p host-svc -p host-aurorafs -p host-pvclock -p host-once
 
   fuzz:
     runs-on: ubuntu-latest

@@ -1,0 +1,18 @@
+[package]
+name = "host-once"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+# ADR-760 第六片：`Once<T>` 的宿主测试台。
+#
+# **这里没有第二份实现**：`src/lib.rs` 用 `#[path]` 直接引入 `kernel/src/once.rs`
+# 那一份源码，所以 miri 检查的就是内核里正在跑的那段代码。这与 `host-tcp`
+# （内核依赖它）方向相反——`Once` 的真身在核心里，本 crate 只做宿主侧的并发验证，
+# 不参与内核构建，也不被内核依赖。
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

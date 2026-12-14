@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的五片
+### 2.1 已落地的六片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -195,6 +195,44 @@ v:     UnsafeCell<MaybeUninit<T>>
   用 3 处**有单一判据**的 unsafe 换掉 13 处**每处都要人肉论证**的 unsafe，这是净收益，
   也正是 ADR-760 开头那句"目标不是数字本身，而是缩小审计范围"。
 
+**第七片（不是迁移，是给第六片的 `Once<T>` 补并发证据）`crates/host-once`**
+
+第六片落地时 `Once` 只有行为覆盖（`t_pci_*` / `t_acpi_*` 读的是发布后的值），
+一句"内存序正确"没有任何机器证据。这一片把它搬到宿主上让 miri 跑。
+
+- **不另写一份实现**：`crates/host-once/src/lib.rs` 用
+  `#[path = "../../../kernel/src/once.rs"] pub mod once_impl;` 引**同一个源文件**。
+  两份实现会漂移，这里不存在第二份。代价是这个 crate 的依赖面必须极窄——
+  `once.rs` 只 `use core::…`，所以搬得动；未来若它开始引 `crate::sync`，这条搬法就断了，
+  届时要么拆依赖、要么放弃宿主验证，**不能**改成"复制一份再同步"。
+- 七条用例：`empty_then_init_then_get`、`second_init_returns_value_unchanged`、
+  `failed_inits_leave_slot_usable`、`published_value_is_complete`（32×u64 大结构防半写）、
+  `concurrent_init_has_exactly_one_winner`（16 线程 `Barrier` 同抢）、
+  `concurrent_reads_all_see_published_value`、`reader_in_spin_sees_complete_value`。
+- `cargo test -p host-once` 7/7；`cargo +nightly miri test -p host-once` 7/7
+  （`MIRIFLAGS=-Zmiri-strict-provenance`）。
+
+**这一片真正的收获是那条负样本，不是"miri 全绿"**。第一次把
+`self.state.store(ONCE_READY, Ordering::Release)` 改成 `Relaxed`，miri **仍然 6/6 全绿**。
+原因：那六条里凡是要读 `get()` 的，读者之前都 `join` 过写线程，而 `join` 本身就是一次
+happens-before，会把 `v` 的写一起带过来——**用例测的是 join，不是发布序**。
+补了 `reader_in_spin_sees_complete_value`（读者先 `Barrier` 汇合、然后在 `get()` 上自旋，
+写者错开一点再 `init`，两边不 join 直接靠 `state` 同步）后再跑同一个 `Relaxed` 版本：
+
+```text
+error: Undefined Behavior: Data race detected between (1) retag write on thread
+`reader_in_spin_sees_complete_value` and (2) retag read of type
+`std::mem::MaybeUninit<u64>` on thread `unnamed-2`
+```
+
+这才是证据：发布序一旦写弱，读者会看到"就绪"而读不到值。恢复 `Release` 后 7/7 复绿。
+教训写在这里，因为"miri 通过"这句话本身不值钱——**没有配套的负样本，就不知道它到底测住了什么**。
+
+本地跑 miri 的一个坑：`cargo miri setup` 在默认缓存目录报
+`concurrent sysroot build with different settings`（目录里已有一份不同 settings 的 sysroot）。
+修法是显式 `MIRI_SYSROOT=H:/aurora-os/target/miri-sysroot` 先 setup 再 test，
+不要删别人的全局缓存。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -281,6 +319,17 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   环外**（`crate::once`），不是放宽棘轮。这条已写进 `once.rs` 的文件头——
   下一个人想"顺手放进 sync"时会先看到它。
 
+- **第七片（宿主 miri）**：`cargo test -p host-once` **7/7**；
+  `cargo +nightly miri test -p host-once` **7/7**（`-Zmiri-strict-provenance`，用时 6.8s）。
+  负样本：`Release → Relaxed` 后 `reader_in_spin_sees_complete_value` 报
+  `Undefined Behavior: Data race …`（原文见 §2.1），恢复后复绿。
+  unsafe 计数**不变**（860 / U4 183）：这一片没有动内核源码，只加了宿主侧的证据。
+  登记面同步：`Cargo.toml` members（38 → 39）、`docs/architecture/crates.toml`、
+  `s1.yml` 的 `cargo test` 行与 miri 行、`gen_baseline_snapshot.py` 的 `PACKAGES`、
+  `docs/BASELINE.md`（host_tests 1242 → 1249）、`baseline-snapshot.json` 重写。
+  顺手改掉一处会反复咬人的口径：`BASELINE.md` 原来把 6 个包名写死在正文里（实际 21 个），
+  现在写成"以 `PACKAGES` 为唯一来源"，并明说加包要同时改三处。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -300,10 +349,13 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
    - `sched/mod`、`memory/mm`、`arch/trap`：硬约束 1 禁改。
    已清的：`filesystem/*`（四块全 0）、`time/timer`、`network/socket`（U4 只剩 `SocketTcp` 3）、
    `bus/acpi`（U4 0）、`bus/pci`（U4 0）。
-2. **`Once<T>` 已落地，但 `PerCpu<T>` 还没有**：`arch/x86_64/smp`（12）与 sched/apic 的
-   每 CPU 状态等它。`Once<T>` 目前只有行为覆盖（`t_pci_*` / `t_acpi_*` 读的都是发布后的值），
-   **还没有并发负样本**：要真验"C* 与 2/3"的发布语义，得把它搬进 host crate 让既有 miri job 跑，
-   而它现在依赖 `crate::sync` 的 `cpu_slot` 之外什么也不依赖——搬起来不难，属下一片。
+2. **`Once<T>` 已落地并有并发证据（第七片），但 `PerCpu<T>` 还没有**：`arch/x86_64/smp`（12）
+   与 sched/apic 的每 CPU 状态等它。`Once<T>` 的并发语义现在由 `crates/host-once` 的七条用例
+   在 miri 下守着（含一条能抓住 `Relaxed` 发布的读者自旋用例，见 §2.1）。`PerCpu<T>` 搬不进
+   宿主——它要读 `cpu_slot`，那是内核态概念——所以它要么写成可注入"当前 CPU 编号"的纯类型，
+   要么只能靠 Kani/真机，这件事下一片再定。
+   `Once<T>` 自身还缺两件：`get_or_init(closure)`（当前调用点都是启动期一次性写，用不上）与
+   `Drop`（全是 `static`，掩盖了"泛化到栈上会泄漏 `T`"这件事）；两者都还没做，也还没被需要。
 3. **MMIO 类型化（`Mmio<T>`）、字节结构 `FromBytes`、`arch/instructions.rs` 集中包装**：
    都还没做，各自需要独立 ADR/切片；`memory/mm` 的 105 处要等这些前置。
 4. **`check-unsafe` 还没有"只许减少"的棘轮**：现在是双向精确对账（增一处也红），

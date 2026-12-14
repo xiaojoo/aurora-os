@@ -29,6 +29,9 @@ BASELINE_DOC = ROOT / "docs" / "BASELINE.md"
 # 那是与 ADR-390（`aurora-shell-core`）**同一形状**的漏。补上。
 PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs", "host-pvclock",
             "host-svc-unit", "aui-core", "aui-render", "aui-host", "aui-widgets", "aui-shell", "aui-app", "aui-text", "aui-compositor", "aui-input", "aui-calc", "aui-ime", "aurora-shell-core", "host-ssh",
+            # ADR-760 第七片：`kernel/src/once.rs` 的宿主影子。**必须登记在这里**——
+            # 只写进 `cargo test -p` 的命令行而不进 PACKAGES，就是上面注释里那种"跑了但没进基线"的漏。
+            "host-once",
 
             "aurora-user-runtime")
 

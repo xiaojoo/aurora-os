@@ -2,7 +2,7 @@
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
   "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 38,
+  "workspace_packages": 39,
   "external_packages": 48,
   "packages": [
     {
@@ -384,6 +384,13 @@
       "description": ""
     },
     {
+      "name": "host-once",
+      "version": "0.1.0",
+      "license": "MIT",
+      "source": "workspace",
+      "description": ""
+    },
+    {
       "name": "host-pvclock",
       "version": "0.1.0",
       "license": "MIT",
@@ -634,14 +641,14 @@
       "license_file": "licenses/Argon2-20171227-LICENSE"
     }
   ],
-  "kernel_elf_sha256": "133a8f3ae3506690b7ebb8056bae954139aaae0657c36a79d126b93426afb8a9",
-  "image_sha256": "fa708f0e95f088cffafc8e812becfbdbf5dd9dc42e3cbe6689c6bca2ff2d0a20",
+  "kernel_elf_sha256": "d3b4f02f260fa3bb5f58eba5fc6a69697a248bf77cb4a068927f162ecc01a4ad",
+  "image_sha256": "e723dda251e555be6a25b53d1255998c38ed08a0bdbe9e30e32ac23b5e2793d4",
   "image_file_digests": {
     "/EFI/": "e3b0c44298fc1c14",
     "/EFI/BOOT/": "e3b0c44298fc1c14",
     "/EFI/BOOT/BOOTX64.EFI": "333f7a69379b1f47",
     "/boot/": "e3b0c44298fc1c14",
-    "/boot/aurora.bin": "133a8f3ae3506690",
+    "/boot/aurora.bin": "d3b4f02f260fa3bb",
     "/limine.conf": "0ce7cb84e25a171b"
   }
 }

@@ -1028,6 +1028,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/host-once@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "host-once",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:generic/host-pvclock@0.1.0",
       "externalReferences": [
         {
@@ -1720,7 +1739,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:10da86ce-0e4d-5028-883c-d510f51df94d",
+  "serialNumber": "urn:uuid:12539b6e-084b-5517-820b-69d29f548616",
   "specVersion": "1.6",
   "version": 1
 }

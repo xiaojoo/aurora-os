@@ -17,6 +17,13 @@ crate.host-tcp = "host-tcp"
 crate.host-fw = "host-fw"
 crate.host-svc = "host-svc"
 
+# ADR-760 第七片：`kernel/src/once.rs` 的宿主侧影子 crate。
+# 目标是**同一个文件**在宿主上跑 miri，不另写一份实现：`src/lib.rs` 用 `#[path]`
+# 指向 `kernel/src/once.rs`，所以这里不存在"两份能漂移的 Once"。
+# 并发用例的抓错能力有实测：把发布写成 `Relaxed`，`reader_in_spin_sees_complete_value`
+# 在 miri 下当场报 UB（retag read of `MaybeUninit<u64>` 与写并发）。
+crate.host-once = "host-once"
+
 # ADR-347：服务单元文件的解析层（Unit/parse_unit/next_delay/ParseErr/Restart 与容量常量）。
 # 从 host-svc 拆出**不是分层审美**：加 needs/mem_mib/cpu_pct 之后 parse_unit 的 .rodata 把
 # user/init（. = 0x100000000）的 R_X86_64_32S 撑爆（实测 4294987952）。拆开后同一份代码能链上。
