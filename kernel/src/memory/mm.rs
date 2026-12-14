@@ -1433,13 +1433,57 @@ fn new_table_frame_in(as_slot: Option<u16>) -> Option<u64> {
     Some(phys)
 }
 
+/// 一个**已经走到的叶子表项**的句柄。
+///
+/// 为什么需要它（ADR-760 第三十八片）：`walk_leaf_in` 返回 `*mut u64`，于是每个
+/// 调用点都要再补一条 `unsafe { *e }`。那一条除了「这个指针有效」表达不了任何东西 ——
+/// 而「有效」正是 `walk_leaf_in` 一路走完四级链**已经证明过**的事。
+/// 把证明搬进类型，调用点就只剩 `get` / `set` 这两个安全方法。
+///
+/// 为什么**没有生命周期参数**：它指向的是一张页表页里的槽位，不是 Rust 对象；
+/// 存活期由「持 VMM 锁」保证，而这件事没法用生命周期表达。所以它仍然写在
+/// `walk_leaf_in` 的 SAFETY 里，而不是假装类型能管住它。
+pub struct Leaf {
+    p: *mut u64,
+}
+
+impl Leaf {
+    /// 读整个表项（含 flags）。
+    #[inline]
+    pub fn get(&self) -> u64 {
+        // SAFETY: `p` 由 `walk_leaf_in` 走完四级链得到，指向一份已存在的页表页内、
+        //         按 `idx` 定位的表项；持 VMM 锁期间这张表不会被换掉。
+        unsafe { *self.p }
+    }
+
+    /// 写整个表项（含 flags）。
+    #[inline]
+    pub fn set(&mut self, v: u64) {
+        // SAFETY: 同 `get`。
+        unsafe { *self.p = v }
+    }
+
+    /// 按位改：`f` 拿到当前值、返回新值。COW 与权限位那些 `cur | X` 都走这里。
+    #[inline]
+    pub fn update(&mut self, f: impl FnOnce(u64) -> u64) {
+        let v = f(self.get());
+        self.set(v);
+    }
+
+    /// 是否已映射（`P_PRESENT`）。判据里出现得最多，单独给一个。
+    #[inline]
+    pub fn present(&self) -> bool {
+        self.get() & P_PRESENT != 0
+    }
+}
+
 /// 沿 VA 走到叶子表项。**唯一**的页表遍历入口，避免多处各写一遍而错法不同。
 /// `user` 必须**逐级传下去**：Intel 的规则是逐级相与，任一上级 U/S=0 就让用户叶子失效，
 /// 而后果不是报错而是"映射成功、ring3 一取指就 #PF"（M4-1 的 `err=0x15`）。
 /// 对已存在的上级表项**或**进 P_USER 是安全的：内核自己的叶子都带 U/S=0，相与之后仍只有内核可达
 /// ——这条不是推测，`t_user_roundtrip` 用 `effective_flags` 复量了一个内核页。
 /// SAFETY: 调用方保证 `va` 是规范地址，且 pml4/hhdm 已初始化。
-unsafe fn walk_leaf(va: u64, create: bool, huge: bool, user: bool) -> Option<*mut u64> {
+unsafe fn walk_leaf(va: u64, create: bool, huge: bool, user: bool) -> Option<Leaf> {
     // SAFETY: 同 walk_leaf_in；根取内核那份 PML4，所以既有调用点的语义逐字不变（ADR-074 决策 3）
     unsafe { walk_leaf_in(s().pml4_phys, None, va, create, huge, user) }
 }
@@ -1455,7 +1499,7 @@ unsafe fn walk_leaf_in(
     create: bool,
     huge: bool,
     user: bool,
-) -> Option<*mut u64> {
+) -> Option<Leaf> {
     let hhdm = s().hhdm;
     let mut table = (root + hhdm) as *mut Page;
     let stop: u8 = if huge { 1 } else { 0 };
@@ -1463,18 +1507,16 @@ unsafe fn walk_leaf_in(
     let share = if user { P_USER } else { 0 };
     loop {
         // SAFETY: 调用方保证 table 是有效页表页、va 是规范地址
-        let entry = unsafe { &mut (*table).0[idx(va, level)] as *mut u64 };
+        let mut entry = Leaf { p: unsafe { &mut (*table).0[idx(va, level)] as *mut u64 } };
         if level == stop {
             return Some(entry);
         }
-        // SAFETY: 同上
-        let cur = unsafe { *entry };
+        let cur = entry.get();
         if cur & P_PRESENT == 0 {
             if !create {
                 return None;
             }
-            // SAFETY: 同上
-            unsafe { *entry = new_table_frame_in(as_slot)? | P_PRESENT | P_WRITE | share };
+            entry.set(new_table_frame_in(as_slot)? | P_PRESENT | P_WRITE | share);
         } else if cur & P_HUGE != 0 {
             // 还要继续下钻，但这一级已经是 2 MiB 大页：**拒绝**。
             // 继续走会把那块数据帧当成下一级页表，页表项就写进了数据里；
@@ -1484,10 +1526,10 @@ unsafe fn walk_leaf_in(
             return None;
         } else if user {
             // 上级已经存在：用户叶子需要它也对 ring3 开放（见函数头的论证）
-            unsafe { *entry = cur | P_USER };
+            entry.set(cur | P_USER);
         }
         // SAFETY: 表项里的物理地址经 HHDM 可达
-        table = unsafe { ((*entry & ADDR_MASK) + hhdm) as *mut Page };
+        table = ((entry.get() & ADDR_MASK) + hhdm) as *mut Page;
         level -= 1;
     }
 }
@@ -1508,13 +1550,11 @@ fn set_leaf_in(
     user: bool,
 ) -> Result<(), MmError> {
     // SAFETY: va 由调用方保证规范，root 是调用方给的有效 PML4，持 VMM
-    let e = unsafe { walk_leaf_in(root, as_slot, va, true, huge, user).ok_or(MmError::OutOfMemory)? };
-    // SAFETY: 上一步返回的是有效表项指针
-    if unsafe { *e } & P_PRESENT != 0 {
+    let mut e = unsafe { walk_leaf_in(root, as_slot, va, true, huge, user).ok_or(MmError::OutOfMemory)? };
+    if e.present() {
         return Err(MmError::AlreadyMapped);
     }
-    // SAFETY: 同上
-    unsafe { *e = value };
+    e.set(value);
     Ok(())
 }
 
@@ -1854,9 +1894,8 @@ fn tlb_invalidate(va: u64) {
 
 fn clear_leaf(va: VirtAddr) {
     // SAFETY: 只走已存在的表
-    if let Some(e) = unsafe { walk_leaf(va.0, false, false, false) } {
-        // SAFETY: walk_leaf 只返回有效表项
-        unsafe { *e = 0 };
+    if let Some(mut e) = unsafe { walk_leaf(va.0, false, false, false) } {
+        e.set(0);
         tlb_invalidate(va.0);
     }
 }
@@ -2719,8 +2758,7 @@ pub fn aspace_leaf_slot(slot: u16, va: VirtAddr) -> Option<u64> {
     }
     // SAFETY: 根是表里核对过的有效 PML4，va 规范，持 VMM，create=false 只走已存在的表
     let leaf = unsafe { walk_leaf_in(e.pml4, None, va.0, false, false, false)? };
-    // SAFETY: 上一行返回的是有效表项指针
-    let v = unsafe { *leaf };
+    let v = leaf.get();
     if v & P_PRESENT == 0 { None } else { Some(v) }
 }
 
@@ -2799,8 +2837,7 @@ impl Drop for AspaceMapping {
                 for k in 0..n {
                     let a = self.va.0 + (k as u64) * PAGE as u64;
                     // SAFETY: root 刚核对过（或就是内核根），这段叶子是本结构铺的，持 VMM
-                    if let Some(leaf) = unsafe { walk_leaf_in(self.root, None, a, false, false, false) } {
-                        // SAFETY: 上一行返回的是有效表项指针
+                    if let Some(mut leaf) = unsafe { walk_leaf_in(self.root, None, a, false, false, false) } {
                         //
                         // ADR-177 切片 2：**清叶子之前先读它现在指向哪个帧**。
                         // 原来这里只清叶子、归还时按 `self.frames`（构造时记的帧号）put。
@@ -2810,11 +2847,11 @@ impl Drop for AspaceMapping {
                         // 而新帧永远没人归还（静默漏帧）。
                         // 读**叶子实际指向的那一帧**让两边账自然守恒：
                         // COW 负责 put 旧帧，这里负责 put 新帧。
-                        let actual = unsafe { *leaf };
+                        let actual = leaf.get();
                         if actual & P_PRESENT != 0 {
                             out[k] = (actual & ADDR_MASK) / PAGE as u64;
                         }
-                        unsafe { *leaf = 0 };
+                        leaf.set(0);
                         tlb_invalidate(a);
                         // 清完叶子才等回执，回执收齐之前不还帧（ADR-023/072）。
                         // 非内核 AS 只通知跑过它的 CPU；内核 AS 的改动仍全广播。
@@ -2956,9 +2993,8 @@ impl Drop for HugeMapping {
                 for k in 0..self.huge_pages {
                     let a = self.va.0 + (k as u64) * HUGE;
                     // SAFETY: root validated, va canonical, VMM held
-                    if let Some(leaf) = unsafe { walk_leaf_in(self.root, None, a, false, false, false) } {
-                        // SAFETY: valid entry pointer
-                        unsafe { *leaf = 0 };
+                    if let Some(mut leaf) = unsafe { walk_leaf_in(self.root, None, a, false, false, false) } {
+                        leaf.set(0);
                         tlb_invalidate(a);
                     }
                 }
@@ -3007,8 +3043,7 @@ pub fn aspace_map_huge(
         let a = va.0 + (k as u64) * HUGE;
         // SAFETY: root validated, va canonical and 2MiB aligned, VMM held
         if let Some(leaf) = unsafe { walk_leaf_in(root, None, a, false, false, false) } {
-            // SAFETY: valid entry pointer
-            if unsafe { *leaf } & P_PRESENT != 0 {
+            if leaf.present() {
                 return Err(MmError::AlreadyMapped);
             }
         }
@@ -3023,9 +3058,8 @@ pub fn aspace_map_huge(
             for j in 0..done {
                 let b = va.0 + (j as u64) * HUGE;
                 // SAFETY: same as above
-                if let Some(leaf) = unsafe { walk_leaf_in(root, None, b, false, false, false) } {
-                    // SAFETY: valid entry pointer
-                    unsafe { *leaf = 0 };
+                if let Some(mut leaf) = unsafe { walk_leaf_in(root, None, b, false, false, false) } {
+                    leaf.set(0);
                     tlb_invalidate(b);
                 }
             }
@@ -3073,8 +3107,7 @@ fn map_shared(
         let a = va.0 + (k as u64) * PAGE as u64;
         // SAFETY: root 是调用方核对过的有效 PML4，va 规范且页对齐，持 VMM
         if let Some(leaf) = unsafe { walk_leaf_in(root, None, a, false, false, false) } {
-            // SAFETY: 上一行返回的是有效表项指针
-            if unsafe { *leaf } & P_PRESENT != 0 {
+            if leaf.present() {
                 return Err(MmError::AlreadyMapped);
             }
         }
@@ -3092,9 +3125,8 @@ fn map_shared(
             for j in 0..=k {
                 let b = va.0 + (j as u64) * PAGE as u64;
                 // SAFETY: 同上；j == k 那一页可能没写成，清它是幂等空操作
-                if let Some(leaf) = unsafe { walk_leaf_in(root, None, b, false, false, false) } {
-                    // SAFETY: 有效表项指针
-                    unsafe { *leaf = 0 };
+                if let Some(mut leaf) = unsafe { walk_leaf_in(root, None, b, false, false, false) } {
+                    leaf.set(0);
                     tlb_invalidate(b);
                 }
             }
@@ -3371,21 +3403,18 @@ pub fn lazy_protect(base: u64, writable: bool) -> usize {
         }
         let va = base + i as u64 * PAGE as u64;
         // SAFETY: root 是当前 PML4；va 页对齐；持 VMM；不建表
-        let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else {
+        let Some(mut leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else {
             continue;
         };
-        // SAFETY: 有效表项指针
-        unsafe {
-            let v = *leaf;
-            if v & P_PRESENT == 0 {
-                continue;
-            }
-            *leaf = if writable {
-                (v | P_WRITE) & !P_COW
-            } else {
-                (v & !P_WRITE) | P_COW
-            };
+        let v = leaf.get();
+        if v & P_PRESENT == 0 {
+            continue;
         }
+        leaf.set(if writable {
+            (v | P_WRITE) & !P_COW
+        } else {
+            (v & !P_WRITE) | P_COW
+        });
         tlb_invalidate(va);
         n += 1;
     }
@@ -3404,8 +3433,7 @@ pub fn lazy_leaf_writable(va: u64) -> Option<bool> {
     }
     // SAFETY: root 是当前 PML4；va 页对齐；持 VMM；不建表
     let leaf = unsafe { walk_leaf_in(root, None, va & !(PAGE as u64 - 1), false, false, true) }?;
-    // SAFETY: 有效表项指针
-    let v = unsafe { *leaf };
+    let v = leaf.get();
     if v & P_PRESENT == 0 {
         return None;
     }
@@ -3619,17 +3647,14 @@ pub fn mark_cow(va: VirtAddr) -> bool {
         return false;
     }
     // SAFETY: root 是本 CPU 当前 PML4；va 页对齐；持 VMM；不建表（create=false）
-    let Some(leaf) = (unsafe { walk_leaf_in(root, None, va.0, false, false, true) }) else {
+    let Some(mut leaf) = (unsafe { walk_leaf_in(root, None, va.0, false, false, true) }) else {
         return false;
     };
-    // SAFETY: walk_leaf_in 返回的是有效表项指针
-    unsafe {
-        let v = *leaf;
-        if v & P_PRESENT == 0 {
-            return false;
-        }
-        *leaf = (v & !P_WRITE) | P_COW;
+    let v = leaf.get();
+    if v & P_PRESENT == 0 {
+        return false;
     }
+    leaf.set((v & !P_WRITE) | P_COW);
     tlb_invalidate(va.0);
     true
 }
@@ -3662,8 +3687,7 @@ pub fn cow_try(cr2: u64) -> bool {
         let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else {
             return false;
         };
-        // SAFETY: 有效表项指针
-        let v = unsafe { *leaf };
+        let v = leaf.get();
         if v & P_PRESENT == 0 {
             return false; // 不存在 ⇒ 不是 COW 的活（demand-zero 或该杀）
         }
@@ -3686,15 +3710,12 @@ pub fn cow_try(cr2: u64) -> bool {
     if exclusive {
         let _g = vmm();
         // SAFETY: 重新取叶子（第一段的指针已随锁释放失效）
-        if let Some(leaf) = unsafe { walk_leaf_in(root, None, va, false, false, true) } {
-            // SAFETY: 有效表项指针
-            unsafe {
-                let v = *leaf;
-                if v & P_PRESENT != 0 && v & P_COW != 0 && (v & ADDR_MASK) / PAGE as u64 == frame {
-                    *leaf = (v | P_WRITE) & !P_COW;
-                    tlb_invalidate(va);
-                    COW_EXCLUSIVE.fetch_add(1, Ordering::Relaxed);
-                }
+        if let Some(mut leaf) = unsafe { walk_leaf_in(root, None, va, false, false, true) } {
+            let v = leaf.get();
+            if v & P_PRESENT != 0 && v & P_COW != 0 && (v & ADDR_MASK) / PAGE as u64 == frame {
+                leaf.set((v | P_WRITE) & !P_COW);
+                tlb_invalidate(va);
+                COW_EXCLUSIVE.fetch_add(1, Ordering::Relaxed);
             }
         }
         // 页表项在锁间隙被别人改了（并发 COW）⇒ 当作已处理，重执行即可
@@ -3766,17 +3787,14 @@ pub fn mark_cow_in(root: u64, va: u64) -> bool {
     }
     let _g = vmm();
     // SAFETY: root 由调用方给出（须是有效 PML4）；va 页对齐；持 VMM；不建表
-    let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else {
+    let Some(mut leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else {
         return false;
     };
-    // SAFETY: 有效表项指针
-    unsafe {
-        let v = *leaf;
-        if v & P_PRESENT == 0 {
-            return false;
-        }
-        *leaf = (v & !P_WRITE) | P_COW;
+    let v = leaf.get();
+    if v & P_PRESENT == 0 {
+        return false;
     }
+    leaf.set((v & !P_WRITE) | P_COW);
     tlb_invalidate(va);
     true
 }
@@ -3790,8 +3808,7 @@ pub fn aspace_leaf_frame(root: u64, va: u64) -> Option<u64> {
     let _g = vmm();
     // SAFETY: root 由调用方给出；va 页对齐；持 VMM；不建表
     let leaf = unsafe { walk_leaf_in(root, None, va, false, false, true) }?;
-    // SAFETY: 有效表项指针
-    let v = unsafe { *leaf };
+    let v = leaf.get();
     if v & P_PRESENT == 0 {
         return None;
     }
@@ -3818,8 +3835,7 @@ pub fn cow_try_for_root(root: u64, va_hint: u64) -> bool {
         let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else {
             return false;
         };
-        // SAFETY: 有效表项指针
-        let v = unsafe { *leaf };
+        let v = leaf.get();
         if v & P_PRESENT == 0 || v & P_COW == 0 {
             return false;
         }
@@ -3835,15 +3851,12 @@ pub fn cow_try_for_root(root: u64, va_hint: u64) -> bool {
     if exclusive {
         let _g = vmm();
         // SAFETY: 重新取叶子；持 VMM
-        if let Some(leaf) = unsafe { walk_leaf_in(root, None, va, false, false, true) } {
-            // SAFETY: 有效表项指针
-            unsafe {
-                let v = *leaf;
-                if v & P_PRESENT != 0 && v & P_COW != 0 && (v & ADDR_MASK) / PAGE as u64 == frame {
-                    *leaf = (v | P_WRITE) & !P_COW;
-                    tlb_invalidate(va);
-                    COW_EXCLUSIVE.fetch_add(1, Ordering::Relaxed);
-                }
+        if let Some(mut leaf) = unsafe { walk_leaf_in(root, None, va, false, false, true) } {
+            let v = leaf.get();
+            if v & P_PRESENT != 0 && v & P_COW != 0 && (v & ADDR_MASK) / PAGE as u64 == frame {
+                leaf.set((v | P_WRITE) & !P_COW);
+                tlb_invalidate(va);
+                COW_EXCLUSIVE.fetch_add(1, Ordering::Relaxed);
             }
         }
         return true;
@@ -3864,17 +3877,13 @@ pub fn cow_try_for_root(root: u64, va_hint: u64) -> bool {
     {
         let _g = vmm();
         // SAFETY: root 有效；va 页对齐；持 VMM
-        let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else {
+        let Some(mut leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else {
             COW_FAILED.fetch_add(1, Ordering::Relaxed);
             let _ = phys_free(PhysAddr(np), 0, crate::vmo::MOD_VMO);
             return false;
         };
-        // SAFETY: 有效表项指针
-        unsafe {
-            let v = *leaf;
-            *leaf = (v & !ADDR_MASK) | (np | P_WRITE) ;
-            *leaf &= !P_COW;
-        }
+        let v = leaf.get();
+        leaf.set(((v & !ADDR_MASK) | (np | P_WRITE)) & !P_COW);
         tlb_invalidate(va);
     }
     if let Err(e) = frame_put(frame) {

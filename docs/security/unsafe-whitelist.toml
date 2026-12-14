@@ -367,7 +367,14 @@ U2 = 10
 # （旧名字保留，调用点一字未改）。理由同第二十八片：`arch -> pci`/`arch -> diagnostics`
 # 都是环内边，端口 I/O 搬不进 `arch`；`port` 只依赖 `core`，`bus -> port` 与
 # `diagnostics -> port` 都是环外单向边。净 −3：730-3=727、U1 149-3=146。
-total = 732
+total = 709
+# 2026-12-15 ADR-760 第三十八片：memory/mm U2 90 → 67，total 732 → 709。
+# 做法是给「已经走到的叶子表项」一个类型 `Leaf`（`get`/`set`/`update`/`present`），
+# 把「这个指针有效」这条证明从 19 个调用点收进类型定义。原来每个调用点都要
+# `walk_leaf_in(...)` + `unsafe { *e }` 两条，现在只剩前一条。
+# 新增的 4 处全在 `Leaf` 内部：`get`/`set` 各一条解引用、`present` 复用 `get`、
+# `walk_leaf_in` 里构造 `Leaf` 一条取址。19+13-4 与实测对得上（107-84=23）。
+# 对账：732-23=709、U2 189-23=166。
 # 2026-12-15 ADR-760 第三十七片：sync/mod U4 8 → 5，total 735 → 732。
 # 对账：735-3=732、U4 107-3=104。
 #
@@ -398,7 +405,7 @@ U1 = 151
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
-U2 = 189
+U2 = 166
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -597,7 +604,11 @@ U2 = 5
 # 本函数刚建好的映射，不来自外部输入。
 [modules."memory/mm"]
 U1 = 8
-U2 = 90
+# ADR-760 第三十八片：90 → 67。见 `[crate.aurora-kernel]` 的 total 注释。
+# 剩下 67 处的分布：`map_shared` / `aspace_map_huge` / `take_over` / `frame_put` 这些
+# **自己就在搬物理地址**的地方仍是主体；`cow_try_for_root` 7 → 2（换叶子那几条合并成
+# 一次 `leaf.set`），`walk_leaf_in` 6 → 1，`set_leaf_in` 3 → 0，`clear_leaf` 2 → 1。
+U2 = 67
 U4 = 9
 
 [modules."memory/vmo"]

@@ -2563,6 +2563,116 @@ fn wait_ops() -> &'static WaitOps { WAIT_OPS.get().unwrap_or(&DEFAULT_WAIT_OPS) 
 
 **门禁 56 ok / 0 FAIL。**
 
+### 第三十八片：`memory/mm` 的页表链簇 —— 给「已经走到的叶子」一个类型（107 → 84）
+
+`memory/mm` 是全仓 unsafe 最密的一块（107 处，占总数的 14.6%），但它的形状和前三十七片
+遇到的全都不一样：**没有一张表、没有一把锁、没有一个大静态量**。107 处摊在约 50 个函数上，
+最大单点只有 7 处。ADR-760 的四种分流（`Once` / `PerCpu` / `Scratch` / 故意无锁）
+在这里一个都用不上 —— 因为这里的问题是**每个函数都在自己搬物理地址**。
+
+#### 一、先做哪一簇
+
+按「能不能用一条统一入口收掉」筛，只有两个候选：
+
+| 簇 | 处数 | 有没有统一入口 |
+|---|---|---|
+| 页表链（`walk_leaf_in` / `set_leaf_in` / `clear_leaf` / 叶子读写） | 19 个调用点 + 13 内部 | **有**：全部经过 `walk_leaf` / `walk_leaf_in` |
+| COW（`cow_try_for_root` 7 + `cow_try` 5 + `split_huge` 4 + `mark_cow` 2 + `mark_cow_in` 2） | 20 | 没有：五条路径各写各的 |
+
+先做页表链。它有一个**单点证明**：所有叶子访问都从 `walk_leaf_in` 出来，只要在那里把
+「这个指针有效」证明一次，下游就不必各证一次。
+
+#### 二、那 32 处到底在证什么
+
+读源码后，19 个调用点的形态高度一致：
+
+```rust
+let leaf = unsafe { walk_leaf_in(root, None, va, false, false, true) }?;
+// SAFETY: 有效表项指针
+let v = unsafe { *leaf };                       // ← 这一条在证什么？
+```
+
+`walk_leaf_in` 一路走完 PML4 → PDPT → PD → PT 四级链，每一步都验证过表项存在、
+物理地址经 HHDM 可达、`idx(va, level)` 落在 512 项之内。**它返回时，那个指针一定有效。**
+于是外面这条 `unsafe { *leaf }` 的 SAFETY 注释永远只能写同一句话 ——「上一行返回的是
+有效表项指针」。**一条只能重复别人的证明的 unsafe，就是该被收进类型的 unsafe。**
+
+#### 三、`Leaf`：把证明搬进类型，代价 4 处
+
+```rust
+pub struct Leaf { p: *mut u64 }
+
+impl Leaf {
+    pub fn get(&self) -> u64            { unsafe { *self.p } }
+    pub fn set(&mut self, v: u64)       { unsafe { *self.p = v } }
+    pub fn update(&mut self, f: impl FnOnce(u64) -> u64) { let v = f(self.get()); self.set(v); }
+    pub fn present(&self) -> bool       { self.get() & P_PRESENT != 0 }
+}
+```
+
+`walk_leaf_in` 的返回类型从 `Option<*mut u64>` 改成 `Option<Leaf>`，内部把
+`&mut (*table).0[idx(va, level)] as *mut u64` 那一处取址包成 `Leaf { p: ... }`。
+**十九个调用点从此只写一条 `unsafe`（调 `walk_leaf_in`），读、写、判 `P_PRESENT`
+全是安全方法。**
+
+**为什么没有生命周期参数。** 最先想写 `Leaf<'a> { p: *mut u64, _m: PhantomData<&'a mut u64> }`，
+但 `walk_leaf_in` 的签名里没有任何 `&'a` 参数可以推出 `'a` —— 它拿的是 `root: u64` 和一个
+虚拟地址。硬要加就得把页表本身变成 Rust 对象（`&'a mut Page`），那是重写整个 mm。
+所以这个类型的诚实写法是**不带生命周期**：它指向的是一张页表页里的槽位，不是 Rust 对象，
+存活期由「持 VMM 锁」保证 —— 而这件事**没法用类型表达**，只能留在 `walk_leaf_in`
+的 SAFETY 里。**类型能管住"这个指针是怎么来的"，管不住"你什么时候还持有锁"。**
+
+#### 四、`walk_leaf_in` 为什么仍然是 `unsafe fn`
+
+这一条决定了收益上限。它有三个前提：`root` 是有效 PML4、`va` 是规范地址、**调用方持 VMM 锁**。
+前两个可以用 `debug_assert` 表达，第三个不行 —— 它要求调用方**已经**持锁，而 Rust 的类型系统
+没有能力表达「我持有这把锁」。把它改成安全函数，等于让「忘了持锁」变成静默竞态。
+
+于是划一条线：**能搬进类型的是「指针有效」，搬不进去的是「你持锁」。** 前者从 19 个调用点
+收进 4 处，后者保留在 19 个 `unsafe { walk_leaf_in(...) }` 上。这就是为什么 107 只降到 84
+而不是 80 以下 —— **剩下的每一条都还在证「持锁」这件事。**
+
+#### 五、合并写的几处
+
+有几处原来是「读一次、判、写一次」，写两次：
+
+```rust
+let v = *leaf;
+*leaf = (v & !ADDR_MASK) | (np | P_WRITE);
+*leaf &= !P_COW;                       // 第二次写
+```
+
+现在合并成一次 `leaf.set(((v & !ADDR_MASK) | (np | P_WRITE)) & !P_COW)`。
+**等价性靠的是中间没有别的东西读它** —— 两次写之间只有 `tlb_invalidate` 之外的空操作，
+而 `tlb_invalidate` 不读表项值。`cow_try_for_root` 的 7 → 2 就是这么来的。
+
+#### 六、记账
+
+| 口径 | 前 | 后 |
+|---|---|---|
+| total | 732 | **709** |
+| U2 | 189 | **166** |
+| `memory/mm` | 107（U1 8 · U2 90 · U4 9） | **84（U1 8 · U2 67 · U4 9）** |
+
+对账：`732 - 23 = 709`、`U2 189 - 23 = 166`。分解：19 个调用点各 −1 = −19；
+`walk_leaf_in` 6 → 1 = −5；`walk_leaf` 2 → 1 = −1；`set_leaf_in` 3 → 0 = −3；
+`clear_leaf` 2 → 1 = −1；新增 `Leaf::get` / `Leaf::set` = +2；净 −23。
+
+三档全过：108/108、166/166、177/177。**任务栈水位与迁移前逐字节相同**
+（8,968 / 14,352 / 14,416），`t_task_exit` 仍是 29,920/65,536。页表这条路径每一次
+映射与撤销都在用例覆盖内，水位一字不差说明 `Leaf` 的 `#[inline]` 确实被内联成了
+和原来一样的单条 `mov`。
+
+#### 七、下一刀
+
+`memory/mm` 还剩 84 处，主体是 `map_shared`（4）、`aspace_map_huge`（4）、`take_over`（5）、
+`frame_put`（3）这些**自己就在搬物理地址**的地方。它们的共同点是「从 `PhysAddr` 拿一个
+HHDM 别名，然后按页读写」—— 这与 COW 簇的 20 处是同一个形状。
+
+下一刀应该给「HHDM 别名」也做一个类型（`Hhdm<T>` 或 `Paddr` 的新方法），
+把 `(pa + hhdm) as *mut T` 这个动作收成一处。它和 `Leaf` 是同一律：
+**地址运算本身不是 unsafe，把算出来的数当指针才是。**
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
