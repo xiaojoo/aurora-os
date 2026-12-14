@@ -18,6 +18,12 @@ pub struct KTest {
 #[macro_export]
 macro_rules! ktest {
     ($static_name:ident, $fn_name:ident) => {
+        // `#[link_section]` 是 **unsafe attribute**，所以它会触发 `unsafe_code` lint。
+        // 这里显式 allow 一行，是为了让"注册用例"这件事不被算成模块使用了 unsafe：
+        // 清零文件（如 `filesystem/block_io`）用 `#![deny(unsafe_code)]` 守着，
+        // 没有这一行时连注册都会红。**注意**：`#![forbid(unsafe_code)]` 不吃这一行
+        // （forbid 比 allow 硬），所以带 `crate::ktest!` 的文件只能用 `deny`。
+        #[allow(unsafe_code)]
         #[used]
         #[link_section = ".ktests"]
         static $static_name: $crate::ktest::KTest = $crate::ktest::KTest {
@@ -31,6 +37,8 @@ macro_rules! ktest {
 #[macro_export]
 macro_rules! ktest_late {
     ($static_name:ident, $fn_name:ident) => {
+        // 同 `ktest!`：`link_section` 是 unsafe attribute，注册不等于用 unsafe。
+        #[allow(unsafe_code)]
         #[used]
         #[link_section = ".ktests_late"]
         static $static_name: $crate::ktest::KTest = $crate::ktest::KTest {

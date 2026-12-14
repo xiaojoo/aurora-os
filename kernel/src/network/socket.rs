@@ -12,10 +12,13 @@
 //! 两者的量级差三个数量级：fd 表是**每进程** 64–1024 格（× 32768 进程），
 //! socket 表是**全系统** 256 格。后者 256 × ~48 B = 12 KiB，放 `.bss` 不推高布局
 //! （ADR-179 那条纪律的阈值是「容量 × 元素 > 几十 KiB」）。
+#![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::network::udp::{self, UdpEndpoint, UDP_PAYLOAD_MAX};
+use crate::once::Once;
 /// **ADR-427**：定时器子系统的短别名。
 ///
 /// 直接写全路径会让每行都算一个 `network->time` 引用站点，
@@ -140,25 +143,33 @@ const DG_EMPTY: Datagram = Datagram {
 /// socket 的 TCP 状态（ADR-199）。
 ///
 /// `None` = 不是 stream socket；`Some` = 有一个连接状态。
-pub struct SocketTcp(core::cell::UnsafeCell<Option<crate::network::tcp_conn::ConnState>>);
-
-// SAFETY: 所有读写都在 `TABLE`（`RANK_NET=36`）内，锁提供互斥；
-// `ConnState` 是纯 `Copy` 数值，无别名逃逸。
-unsafe impl Sync for SocketTcp {}
+///
+/// ## 为什么是 `Cell` 而不是 `UnsafeCell`（ADR-760 第九片）
+///
+/// `ConnState` 是 `#[derive(Clone, Copy)]` 的纯数值，所以在**持 `TABLE` 锁**的前提下
+/// "读副本 → 改副本 → 写回"与"拿 `&mut` 原地改"得到的最终状态完全相同：锁内不存在
+/// 第二个访问者，写回不会覆盖别人的修改。换成 `Cell` 之后，`unsafe impl Sync` 与两处
+/// `UnsafeCell::get` 一起消失——互斥仍由 `TABLE`（`RANK_NET=36`）提供，但
+/// "这块内存只能这样改"不再是只写在注释里的约定。
+///
+/// `Cell` 是 `!Sync`，这里能成立是因为 `SocketTable` 只被放进
+/// `IrqSpinLock<SocketTable>`：`Sync` 由锁给，元素只需要 `Send`。
+pub struct SocketTcp(core::cell::Cell<Option<crate::network::tcp_conn::ConnState>>);
 
 impl SocketTcp {
     const fn new() -> Self {
-        Self(core::cell::UnsafeCell::new(None))
+        Self(core::cell::Cell::new(None))
     }
     /// 读快照（表锁内调）。
     fn get(&self) -> Option<crate::network::tcp_conn::ConnState> {
-        // SAFETY: 调用方持 `TABLE` 锁。
-        unsafe { *self.0.get() }
+        self.0.get()
     }
-    /// 可变访问（表锁内调）。
+    /// 读-改-写（表锁内调）。
     fn with<R>(&self, f: impl FnOnce(&mut Option<crate::network::tcp_conn::ConnState>) -> R) -> R {
-        // SAFETY: 调用方持 `TABLE` 锁。
-        unsafe { f(&mut *self.0.get()) }
+        let mut v = self.0.get();
+        let r = f(&mut v);
+        self.0.set(v);
+        r
     }
 }
 
@@ -189,10 +200,8 @@ pub struct Socket {
     peer: SockAddr,
     /// **TCP 连接状态**（ADR-199）：`Some` = 这是一个 stream socket。
     ///
-    /// ## 为什么用 `UnsafeCell` 包一层
-    ///
-    /// `Socket` 存在 `IrqSpinLock<SocketTable>` 里，而 `ConnState` 要**可变**
-    /// （`on_segment` 收 `&mut`）。表锁已经保证互斥，所以这里只需要绕过 `&self`。
+    /// `ConnState` 要**可变**（`on_segment` 收 `&mut`），而 `Socket` 是从 `&self` 上取的，
+    /// 所以用 `Cell` 做"读副本—改—写回"（ADR-760 第九片；理由见 `SocketTcp` 的文档）。
     ///
     /// **锁序**：`ConnState` 的读写全在 `TABLE`（`RANK_NET=36`）内，不取别的锁。
     tcp: SocketTcp,
@@ -1277,22 +1286,24 @@ pub fn retx_buf_clear() { for s in RETX_POOL_LEN.iter() { s.store(0, Ordering::R
 /// 而 `network` 不能依赖 `sched`（那会造出一个新的强连通分量）。
 ///
 /// 与 `install_proc_of` / `install_as_of_task` 同一个模式 —— 这是本仓库第四次用它。
-static MAC_OF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MAC_OF: Once<fn([u8; 4]) -> Option<[u8; 6]>> = Once::new();
 
-/// 装 MAC 解析函数（启动期调一次）。
-pub fn install_mac_of(f: fn([u8; 4]) -> Option<[u8; 6]>) {
-    MAC_OF.store(f as usize as u64, Ordering::Release);
+/// 装 MAC 解析函数（启动期调一次）。回 `false` = 已经装过（不覆盖）。
+///
+/// **ADR-760 第九片**：改前这里存的是 `usize`（`AtomicU64` 里塞函数指针地址），读回来
+/// 要 `transmute` 一次——那一步的 SAFETY 全部压在一句"这个整数真的是那个 `fn`"上。
+/// `Once<fn(..)>` 把它变成类型：`fn` 指针本身就是 `Copy` 值，存进去、取出来是同一个类型，
+/// 没有整数中转，也就没有可写错的地方。发布语义与原来的 `Release` 写 / `Acquire` 读
+/// 逐点一致（`Once::init` 写 `Release`、`Once::get` 读 `Acquire`）。
+pub fn install_mac_of(f: fn([u8; 4]) -> Option<[u8; 6]>) -> bool {
+    MAC_OF.init(f).is_ok()
 }
 
 fn mac_of(ip: [u8; 4]) -> Option<[u8; 6]> {
-    let p = MAC_OF.load(Ordering::Acquire);
-    if p == 0 {
-        return None;
+    match MAC_OF.get() {
+        Some(f) => f(ip),
+        None => None,
     }
-    // SAFETY: 指针由 `install_mac_of` 写入，来源是 `fn` 指针（长度/对齐/生命周期
-    // 都由 Rust 类型系统保证）；只读一次，调用期间不变。
-    let f: fn([u8; 4]) -> Option<[u8; 6]> = unsafe { core::mem::transmute(p as usize) };
-    f(ip)
 }
 
 
@@ -1377,7 +1388,7 @@ fn tcp_retransmit_send(slot: u16, gen: u32, reply: &crate::network::tcp_conn::Re
 
 /// 注入点装上没有（判据用）。
 pub fn mac_of_installed() -> bool {
-    MAC_OF.load(Ordering::Acquire) != 0
+    MAC_OF.is_ready()
 }
 
 /// **判据专用**：把注入点清空，用来验证「未装时回 `None`」。
@@ -1385,7 +1396,9 @@ pub fn mac_of_installed() -> bool {
 /// **不暴露给产品路径**：产品路径永远不该「拆掉」注入点。
 #[cfg(feature = "handles")]
 pub fn install_mac_of_unset_for_test() {
-    MAC_OF.store(0, Ordering::Release);
+    // `Once` 没有"运行期撤回"——这正是它比 `AtomicU64` 安全的地方。判据要造出
+    // "未装"状态，所以给了一个同样只在判据档编译的口子（产品档没有这个函数）。
+    MAC_OF.reset_for_test();
 }
 
 /// 判据用：探一下 `mac_of` 的行为（不触发副作用）。

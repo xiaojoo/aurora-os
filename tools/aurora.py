@@ -7100,28 +7100,38 @@ def check_unsafe_registry() -> list[str]:
     #
     # 进清单的条件只有一个：该文件已在普查里清零（不是"打算清"）。退出清单＝删属性，
     # 门禁会红——这样"清零"才不会在下一轮被静默撤回。
-    forbid = doc.get("forbid")
-    if forbid is not None:
-        forbid_files = forbid.get("files") if isinstance(forbid, dict) else None
-        if not isinstance(forbid_files, list) or not forbid_files:
-            bad.append("[forbid] 段存在但 files 不是非空列表：这一层会静默空转")
-        else:
-            per_file: dict[str, int] = {}
-            for site in unsafe_sites():
-                key = site["path"].replace("\\", "/")
-                per_file[key] = per_file.get(key, 0) + 1
-            for rel in forbid_files:
-                target = ROOT / rel
-                if not target.is_file():
-                    bad.append(f"[forbid] 登记了不存在的文件：{rel}")
-                    continue
-                if "#![forbid(unsafe_code)]" not in target.read_text(encoding="utf-8"):
-                    bad.append(f"{rel} 在 [forbid] 清单里，但文件里没有 #![forbid(unsafe_code)]"
-                               "（删了属性就得同时从清单删，否则这一层名存实亡）")
-                count = per_file.get(rel, 0)
-                if count:
-                    bad.append(f"{rel} 在 [forbid] 清单里，但普查算出 {count} 处 unsafe"
-                               "（两者不可能同时成立：编译会失败，清单也得先撤）")
+    # 两个清单，强度不同：
+    #   [forbid] → `#![forbid(unsafe_code)]`，连模块内部的 `allow` 都不吃（最硬）
+    #   [deny]   → `#![deny(unsafe_code)]`，可被显式 `allow` 覆盖（给 ktest 注册那类
+    #              "宏展开里有 unsafe attribute"的文件留的唯一口子）
+    # 为什么要有 [deny] 这一档：`crate::ktest!` 展开的 `#[link_section]` 是 unsafe
+    # attribute，`forbid` 会让注册本身编译失败（实测：`--features handles` 红）——
+    # 这不是"文件里有 unsafe"，所以不能因为它把整个文件从清单里踢掉。
+    per_file: dict[str, int] = {}
+    for site in unsafe_sites():
+        key = site["path"].replace("\\", "/")
+        per_file[key] = per_file.get(key, 0) + 1
+    for section, attr in (("forbid", "#![forbid(unsafe_code)]"),
+                          ("deny", "#![deny(unsafe_code)]")):
+        listed = doc.get(section)
+        if listed is None:
+            continue
+        files_of_section = listed.get("files") if isinstance(listed, dict) else None
+        if not isinstance(files_of_section, list) or not files_of_section:
+            bad.append(f"[{section}] 段存在但 files 不是非空列表：这一层会静默空转")
+            continue
+        for rel in files_of_section:
+            target = ROOT / rel
+            if not target.is_file():
+                bad.append(f"[{section}] 登记了不存在的文件：{rel}")
+                continue
+            if attr not in target.read_text(encoding="utf-8"):
+                bad.append(f"{rel} 在 [{section}] 清单里，但文件里没有 {attr}"
+                           "（删了属性就得同时从清单删，否则这一层名存实亡）")
+            count = per_file.get(rel, 0)
+            if count:
+                bad.append(f"{rel} 在 [{section}] 清单里，但普查算出 {count} 处 unsafe"
+                           "（两者不可能同时成立：编译会失败，清单也得先撤）")
     return bad
 
 

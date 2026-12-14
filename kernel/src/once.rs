@@ -102,7 +102,11 @@ impl<T> Once<T> {
     ///
     /// 这里故意不做 `drop_in_place`：`T` 随 static 活着，本类型没有析构语义。
     /// 打回空之后旧值仍在原地，下一次 `init` 会覆盖它。
-    #[cfg(feature = "ktests")]
+    // **ADR-760 第九片**：原来是 `#[cfg(feature = "ktests")]`，而 kernel 的 features 里
+    // 根本没有 `ktests`（只有 `handles` 这些判据档）——也就是说它从来没被编译过，
+    // 是个静默死代码。改成判据档的真名，产品档依旧不存在这个函数：
+    // "运行期把已发布的值撤回"只能在测试里发生。
+    #[cfg(feature = "handles")]
     pub fn reset_for_test(&self) {
         self.state.store(ONCE_EMPTY, Ordering::Release);
     }

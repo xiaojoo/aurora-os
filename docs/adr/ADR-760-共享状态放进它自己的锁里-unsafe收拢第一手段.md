@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的八片
+### 2.1 已落地的九片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -259,6 +259,53 @@ error: Undefined Behavior: Data race detected between (1) retag write on thread
 
 unsafe 计数不变（860 / U4 183）：属性不改变普查口径，改的是"以后还能不能回来"。
 
+**第九片 `network/socket` U4 3 + U2 1 → 0，整个文件进 `[forbid]`**
+
+这是第五片留下的最后 4 处。两条路都**不是**"把 `&self` 改成 `&mut self`"——那条路要动
+全部调用点，而且"表锁在保护它"这件事仍然只写在注释里。
+
+- `SocketTcp(UnsafeCell<Option<ConnState>>)` → `SocketTcp(Cell<Option<ConnState>>)`。
+  `ConnState` 是 `#[derive(Clone, Copy)]` 的纯数值，所以在**持 `TABLE` 锁**的前提下
+  "读副本 → 改副本 → 写回"与"`&mut` 原地改"得到的最终状态完全相同（锁内没有第二个访问者）。
+  `Cell` 是 `!Sync`，但 `SocketTable` 只被放进 `IrqSpinLock<SocketTable>`——`Sync` 由锁给，
+  元素只需要 `Send`——所以 `unsafe impl Sync for SocketTcp` 直接删掉即可。
+  这是本系列第一次用"不安全的东西**换一种**安全容器"而不是"把数据放进锁"。
+- `MAC_OF`：原来是 `AtomicU64` 存函数指针地址、读回 `transmute` 成 `fn`。换成
+  `Once<fn([u8; 4]) -> Option<[u8; 6]>>`，`fn` 指针本身就是 `Copy` 值，没有整数中转。
+  `install_mac_of` 回 `bool`（重复安装回 `false`，与 `driver::register` 同律）。
+- 顺带修一个静默死代码：`once::reset_for_test` 的 cfg 写的是 `feature = "ktests"`，
+  而 kernel 的 features 里**从来没有** `ktests`（判据档叫 `handles`）——那个函数一次都没被
+  编译过。改成 `feature = "handles"` 后，判据才真能造出"未装"状态。
+
+**这一片踩到了一个第八片漏掉的坑，必须记下来**：给 `block_io.rs` 加的
+`#![forbid(unsafe_code)]` 在 `--features handles` 下**编译失败**——
+
+```text
+error: usage of the unsafe `link_section` attribute
+   --> kernel\src\testing\ktest.rs:22:11
+    ::: kernel\src\filesystem\block_io.rs:604:1
+604 | crate::ktest!(KT_BLOCK_MERGE_OVERFLOW, t_block_merge_overflow);
+```
+
+原因：`crate::ktest!` 展开出 `#[link_section = ".ktests"]`，而 `link_section` 是 unsafe
+attribute，`forbid(unsafe_code)` **连宏内部的 `allow` 都不吃**——于是"注册一条用例"被算成
+"这个文件用了 unsafe"。默认档看不出来，因为默认档不展开 ktest 表。
+
+修法不是撤掉属性，而是分成两档：
+
+- `ktest!` / `ktest_late!` 的 static 上各加一行 `#[allow(unsafe_code)]`，
+  把"注册"与"使用 unsafe"分开（注释写在宏里，下一个人改宏时会看到）；
+- `block_io.rs` 退一档用 `#![deny(unsafe_code)]`——`deny` 能被上面那行 `allow` 覆盖；
+- 白名单拆成 `[forbid]` 与 `[deny]` 两段，`check_unsafe_registry` 两段都校验
+  （文件存在、属性在位、普查为 0）；
+- 强度差别只有一句：`forbid` 不能被 `allow` 覆盖，`deny` 能。对"挡住新增真实 unsafe"，
+  两者一样——绕 `deny` 必须显式写 `#[allow(unsafe_code)]`，那是个能被 grep 到的动作。
+
+**第八片当时只跑了默认档的 `cargo check` 与 `check` 56/56，没跑 handles 档**，所以
+"四个文件都能 forbid"这个结论在判据档是不成立的。这是"只验一条路径"的典型代价，
+补跑后修正，并把他写成下面的规则：**任何加文件级 lint 属性的切片，必须同时跑默认档与
+至少一个 ktest 档的编译**（`--features handles` 是最小的那个）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -360,6 +407,12 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   三个负样本见 §2.1（删属性 ⇒ 门禁红；塞 `unsafe {}` ⇒ `cargo rc=101`）；
   `cargo check` 通过说明四个文件确实是干净的。
 
+- **第九片（socket 清零）**：`cargo check` 默认档与 `--features handles` 都过；
+  `aurora.py run` 默认 ⇒ **108/108、PASS**（`build/run-26276.log`）；
+  `run --features handles` ⇒ **166/166、PASS**（`build/run-26275.log`）；
+  `check` 56/56、rc=0（`build/check-socket-20261214.log`）。
+  对账：**860 → 856**、U4 183 → 180、U2 219 → 218、内核 src 口径 595 → 591。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -388,12 +441,13 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
    `Drop`（全是 `static`，掩盖了"泛化到栈上会泄漏 `T`"这件事）；两者都还没做，也还没被需要。
 3. **MMIO 类型化（`Mmio<T>`）、字节结构 `FromBytes`、`arch/instructions.rs` 集中包装**：
    都还没做，各自需要独立 ADR/切片；`memory/mm` 的 105 处要等这些前置。
-4. **`check-unsafe` 现在有两层**：第一层是双向精确对账（增一处也红），第二层是第八片的
-   `[forbid]` 清单（清单里的文件必须有 `#![forbid(unsafe_code)]` 且普查为 0，删属性也红）。
-   还缺的是**自动化**："某模块在普查里降到 0 时自动把它加进清单"目前靠人记，
-   漏了不会有人发现（门禁只保证"加了的不许回来"，不保证"清了的必须加"）。
-   要不要写这个收尾脚本，取决于是否还会有更多文件清零——现在只剩 `network/socket` 的
-   `SocketTcp`（3）和几个禁改区，短期内没有第二个候选，所以先不做。
+4. **`check-unsafe` 现在有三层**：双向精确对账（增一处也红）、`[forbid]` 清单、`[deny]` 清单
+   （后两者都核"文件存在 + 属性在位 + 普查为 0"）。还缺的是**自动化**："某模块在普查里降到 0
+   时自动把它加进清单"目前靠人记，漏了不会有人发现（门禁只保证"加了的不许回来"，
+   不保证"清了的必须加"）。
+   另外 `[deny]` 那档只覆盖了 `block_io` 一个文件，原因是 `crate::ktest!` 的 `link_section`；
+   如果以后有更多带 ktest 注册的文件清零，它们都会落进 `[deny]`，这是可接受的——
+   但要记住它比 `forbid` 少一层"连 allow 都不吃"的保证，审计时不要当成同一种。
 5. **591（文本口径）与 595（门禁口径）差 4**：原因是 4 个 `extern` 声明在文本正则里
    与门禁的 `UNSITE` 归类不同，未逐个对齐；不影响任何判据，但两套数字并存容易误读，
    下一个人要么统一口径，要么在文档里固定写明两套。

@@ -5,27 +5,29 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 860 处。U1 159 · U2 219 · U3 13 · U4 183 · U5 235 · U6 51
+总计 856 处。U1 159 · U2 218 · U3 13 · U4 180 · U5 235 · U6 51
 
-> **2026-12-14（ADR-760）六刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
+> **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
 > `time/timer` 14 → **0**（定时器表与下半部队列进锁，保持 `new_isr_taken` + `RANK_TIMER`）·
 > `filesystem/block_io` 14 → **0**（两个批量池合并进 `IrqSpinLock<BlockQueues>`，仍是同一把 `RANK_BLOCK`）·
-> `network/socket` 6 → **3**（重传载荷池 `RETX_POOL` 进 `IrqSpinLock<[...; 192]>`，`RANK_NET` 不变）·
+> `network/socket` 6 → **0**（重传池进 `IrqSpinLock<[...; 192]>`；再把 `SocketTcp` 的 `UnsafeCell`
+> 换成 `Cell`、`MAC_OF` 的 `AtomicU64`+`transmute` 换成 `Once<fn(..)>`，这就是第九片）·
 > `bus/acpi` U4 6 → **0**、`bus/pci` U4 7 → **0**（两块"启动期写一次、之后只读"进新的 `Once<T>`）。
-> 对账：933−63=870，再 −10=860；U4 258−63=195，再 −12=183；`Once<T>` 自身带 3 处（U4 1 + U2 2）。
+> 对账：933−63=870，再 −10=860，再 −4=856；U4 258−63=195，再 −12=183，再 −3=180；
+> U2 219−1=218；`Once<T>` 自身带 3 处（U4 1 + U2 2）。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
-| U2 | 页表、物理内存与 MMIO | 219 |
+| U2 | 页表、物理内存与 MMIO | 218 |
 | U3 | DMA 与设备共享内存 | 13 |
-| U4 | 并发共享状态与 UnsafeCell | 183 |
+| U4 | 并发共享状态与 UnsafeCell | 180 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：595 处（产品路径 532 + ktests 63）。两个数不是一回事，
+> 仅 `kernel/src` 的口径要另算：591 处（产品路径 528 + ktests 63）。两个数不是一回事，
 > 历史上 531 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"。
 
 ### capability/handle
@@ -652,25 +654,25 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 **不变量**：单一访问者（只有 `verify_tuf_chain` 用）、启动编排只调一次、
 借用不出本次调用、调用点在 AP 释放之前。这四条都能用 grep 与 after_switch 顺序核。
 
-### network/socket
+**network/socket（已清零，保留为终点记录——它不再是 `[modules]` 条目，所以不占 `###`）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 147 | `unsafe impl Sync for SocketTcp {}` （TCP 状态的静态包装）|
-| U2 | 1295 | `unsafe { core::mem::transmute(p as usize) }` （`mac_of` 的函数指针还原）|
-| U4 | 156 | `unsafe { *self.0.get() }` （`SocketTcp::get`，表锁内）|
-| U4 | 161 | `unsafe { f(&mut *self.0.get()) }` （`SocketTcp::with`，表锁内）|
-
-**ADR-760 第五片已收掉的 3 处**：重传载荷池原来是 `struct RetxPool(UnsafeCell<[[u8; 1460]; 192]>)`
+**ADR-760 第五片收掉 3 处**：重传载荷池原来是 `struct RetxPool(UnsafeCell<[[u8; 1460]; 192]>)`
 + `unsafe impl Sync` + 旁边一把 `RETX_BUF_LOCK: IrqSpinLock<()>`（274 KiB，全部访问都在锁内）。
 改成 `static RETX_POOL: IrqSpinLock<[[u8; 1460]; 192]>` 后，`retx_buf_store_at` / `retx_buf_load_at`
 走 `guard.get()`，`RANK_NET=36` 与关中断行为一字未改。
 
-剩下的 3 处是 ADR-199 的形状：`Socket` 存 `ConnState` 需要一个可变入口，而 `Socket` 本身在
-`IrqSpinLock<SocketTable>` 里。三处指针都指向 `SocketTcp` 自己的 `UnsafeCell`，
-读写全在 `TABLE`（`RANK_NET=36`）内，`ConnState` 是纯 `Copy` 数值，无别名逃逸。
-**为什么没跟着一起消**：它的入口签名是 `&self`（`s.tcp.get()` 从 `&Socket` 上取），
-要消掉得先把 `get`/`with` 改成 `&mut self` 并改所有调用点——那是 API 形状变更，得单独一片。
+**ADR-760 第九片收掉最后 4 处**（`unsafe impl Sync for SocketTcp`、`SocketTcp::get`/`with` 的两处
+`UnsafeCell::get`、`mac_of` 的 `transmute`）。两条路都**不是**"改成 `&mut self`"——
+那条路要动全部调用点，而且把"表锁在保护它"这件事仍然留在注释里：
+
+- `SocketTcp`：`ConnState` 是 `#[derive(Clone, Copy)]` 的纯数值，所以在持 `TABLE` 锁的前提下
+  "读副本 → 改副本 → 写回"与"`&mut` 原地改"结果相同。换成 `core::cell::Cell` 后三处一起消失。
+  `Cell` 是 `!Sync`，但 `SocketTable` 只被放进 `IrqSpinLock<SocketTable>`（`Sync` 由锁给，
+  元素只需 `Send`），所以 `unsafe impl Sync` 直接删掉即可。
+- `MAC_OF`：原来是 `AtomicU64` 存函数指针地址、读回来 `transmute` 成 `fn`。换成
+  `Once<fn([u8; 4]) -> Option<[u8; 6]>>` 后没有整数中转——`fn` 指针本身就是 `Copy` 值。
+  `install_mac_of` 改回 `bool`（重复安装回 `false`），判据档用 `Once::reset_for_test`
+  造"未装"状态。
 
 ### network/arp_table
 

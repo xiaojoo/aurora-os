@@ -583,7 +583,7 @@ owner = "sync"
 layer = "core"
 source_modules = ["once"]
 public_api = ["once::Once"]
-allowed_callers = ["pci"]
+allowed_callers = ["pci", "network"]
 dependencies = []
 forbidden_dependencies = ["storage", "display", "input", "sched", "network"]
 known_violations = []
@@ -784,7 +784,7 @@ allowed_callers = ["driver", "capability", "sched", "integration"]
 # 登记表写的是「现在是什么」，不是「打算变成什么」——计划属 ADR，事实属这里。
 # ADR-171：协议拆成 7 个文件后 `network` **不再依赖 driver**
 # （`fnv1a64` 换成自带的 `eth::frame_hash`）⇒ 出环。
-dependencies = ["sync", "driver", "time", "security"]
+dependencies = ["sync", "driver", "time", "security", "once"]
 forbidden_dependencies = ["storage", "display", "input"]
 known_violations = []
 test_targets = []
@@ -797,7 +797,7 @@ error_policy = "NetError 具名返回；每一处切片先验长度（线上/盘
 # 2026-12-14（ADR-760 第五片）：此前这里登记的是 `[]`，属**漏登记**（本域 status 还是
 # "目标设计"，所以没人对过账）。实测两块：ARP 缓存表（无锁 `UnsafeCell` + 原子哨兵）与
 # socket 的 TCP 状态包装。重传载荷池那 3 处已随第五片清零，故只剩这些。
-unsafe_scope = ["network/arp_table:U4", "network/socket:U2,U4"]
+unsafe_scope = ["network/arp_table:U4"]  # 2026-12-14（ADR-760 第九片）：socket 清零（SocketTcp 进 Cell、MAC_OF 进 Once）
 [modules."driver"]
 module_id = "driver"
 owner = "driver"

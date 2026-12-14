@@ -15,7 +15,11 @@
 //! 时钟由 `Budget` 注入（用户裁决 2026-11-16：**用 tick，不用 TSC**；本仓库多处记过
 //! QEMU 下 TSC 不稳）。`block_io` 不依赖 `sched`：调用方把"读 tick 的函数"放进 `Budget`，
 //! 全不设死线时（`deadline == u64::MAX`）这个函数一次都不会被调。
-#![forbid(unsafe_code)]
+// 这里是 `deny` 而不是 `forbid`：本文件有一条 `crate::ktest!` 注册，宏展开的
+// `#[link_section]` 是 unsafe attribute，而 `forbid(unsafe_code)` 连宏内部的 `allow`
+// 都不吃（实测：`--features handles` 编译失败在 ktest 注册那一行）。
+// `deny` 仍会让任何新增的真实 unsafe 报错，只是多了一条"显式 allow 才能破例"的口子。
+#![deny(unsafe_code)]
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
