@@ -427,28 +427,32 @@ static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe
 | 类别 | 行 | 形状 |
 |---|---|---|
 | U4 | 126 | `unsafe { let base = core::ptr::addr_of_mut!((*TABLES[slot].0.get()).tss) as *const u8; Some((` |
-| U4 | 221 | `unsafe impl Sync for TablesSlot {}  static TABLES: [TablesSlot; crate::arch::x86_64::cpu::MAX_CPUS] = [const {` |
-| U1 | 297 | `let t = unsafe { &mut *TABLES[slot].0.get() };  t.gdt[0] = 0;` |
-| U1 | 327 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), ist1) };  let has_err = vectors_wit` |
-| U1 | 339 | `unsafe { isr_shootdown_gate[0] } } else { unsafe { isr_table[v] }` |
-| U1 | 341 | `unsafe { isr_table[v] } }; t.idt[v] = idt_gate(` |
-| U1 | 360 | `unsafe { core::arch::asm!("lgdt [{}]", in(reg) &gdtr); flush_segments(SEL_CODE, SEL_DATA);` |
-| U1 | 395 | `let t = unsafe { &mut *TABLES[slot].0.get() }; // SAFETY: packed 字段，见 `Tss` 注释；偏移由 `tss_offsets` 复核 unsafe { c` |
-| U1 | 397 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), top) }; Ok(ExStackInfo { guard_va, ` |
-| U4 | 602 | `unsafe impl Sync for StatsTable {} static STATS: StatsTable = StatsTable(core::cell::UnsafeCell::new([const { ` |
-| U4 | 615 | `unsafe { &(*STATS.0.get())[slot] } } ` |
-| U4 | 1052 | `let t = unsafe { &mut *TABLES[slot].0.get() }; // SAFETY: packed 字段必须按不可对齐的方式写（见 `Tss` 的注释：这个字段落在 // 偏移 4，而 `u` |
-| U1 | 1055 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.rsp0), va) }; // 同一个值发布给快路径：`SYSCALL` 不查 TSS` |
-| U4 | 1061 | `unsafe { (*FAST_AREAS[slot].0.get()).kstack_top = va; }` |
-| U1 | 1087 | `Some(unsafe { (*TABLES[slot].0.get()).gdt[i] }) } ` |
-| U1 | 1103 | `pub unsafe extern "C" fn aurora_trap_entry(frame: &mut TrapFrame) { // P3/P5 的下界读数（新边界见 `isr_common` 出口那段的注释：不` |
-| U1 | 1149 | `unsafe { core::arch::asm!("call pf_probe", in("rdi") addr, lateout("rax") ret, options(preserves_flags)); }` |
-| U1 | 1181 | `unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }; } }` |
-| U4 | 1225 | `unsafe impl Sync for FastSlotCell {} static FAST_AREAS: [FastSlotCell; crate::arch::x86_64::cpu::MAX_CPUS] = [` |
-| U4 | 1252 | `let a = unsafe { &*FAST_AREAS[slot].0.get() }; Some((a.kstack_top, a.slot)) }` |
-| U4 | 1291 | `unsafe { (*FAST_AREAS[slot].0.get()).slot = slot as u64; }` |
-| U1 | 1722 | `seen[i] = unsafe { isr_table[i] }; } let mut n = 0;` |
-| U1 | 197 | `unsafe { core::arch::asm!("int {}", const VEC_RESCHED) }; } ` |
+| U1 | 197 | `unsafe { core::arch::asm!("int {}", const VEC_RESCHED) }; }` |
+| U4 | 229 | `unsafe impl Sync for TablesSlot {} static TABLES: [TablesSlot; crate::arch::x86_64::cpu::MAX_CPUS] = [const {` |
+| U1 | 346 | `let t = unsafe { &mut *TABLES[slot].0.get() }; t.gdt[0] = 0;` |
+| U1 | 376 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), ist1) }; #[cfg(feature = "kdump")] {` |
+| U1 | 381 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[1]), nmi_top) }; }` |
+| U1 | 395 | `unsafe { isr_shootdown_gate[0] } } else if v == 2 { unsafe { isr_nmi_gate[0] }` |
+| U1 | 397 | `unsafe { isr_nmi_gate[0] } } else { unsafe { isr_table[v] }` |
+| U1 | 399 | `unsafe { isr_table[v] } }; #[cfg(not(feature = "kdump"))]` |
+| U1 | 403 | `unsafe { isr_shootdown_gate[0] } } else { unsafe { isr_table[v] }` |
+| U1 | 405 | `unsafe { isr_table[v] } }; let ist = if v == 8 { 1 } else { 0 };` |
+| U1 | 430 | `unsafe { core::arch::asm!("lgdt [{}]", in(reg) &gdtr); flush_segments(SEL_CODE, SEL_DATA);` |
+| U1 | 465 | `let t = unsafe { &mut *TABLES[slot].0.get() }; // SAFETY: packed 字段，见 `Tss` 注释；偏移由 `tss_offsets` 复核 unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), top) };` |
+| U1 | 467 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), top) }; Ok(ExStackInfo { guard_va, stack_lo, stack_hi, top }) }` |
+| U4 | 672 | `unsafe impl Sync for StatsTable {} static STATS: StatsTable = StatsTable(core::cell::UnsafeCell::new([const { new_row() }; crate::arch::x86_64::cpu::MAX_CPUS]));` |
+| U4 | 685 | `unsafe { &(*STATS.0.get())[slot] } }` |
+| U4 | 1160 | `let t = unsafe { &mut *TABLES[slot].0.get() }; // SAFETY: packed 字段必须按不可对齐的方式写（见 `Tss` 的注释：这个字段落在 // 偏移 4，而 `u64` 的自然对齐是 8，引用与直接赋值都不允许）` |
+| U1 | 1163 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.rsp0), va) }; // 同一个值发布给快路径：`SYSCALL` 不查 TSS，硬件不给它换栈。 // **一个写入点喂两个消费者**，所以"rsp0 与快路径不同源"这种错法在结构上不会出现；` |
+| U4 | 1169 | `unsafe { (*FAST_AREAS[slot].0.get()).kstack_top = va; }` |
+| U1 | 1195 | `Some(unsafe { (*TABLES[slot].0.get()).gdt[i] }) }` |
+| U1 | 1211 | `pub unsafe extern "C" fn aurora_trap_entry(frame: &mut TrapFrame) { // P3/P5 的下界读数（新边界见 `isr_common` 出口那段的注释：不含异常桩的寄存器保存）。 // 取完就存进本 CPU 的行，致命出口那条路径要从这里回看。` |
+| U1 | 1277 | `unsafe { core::arch::asm!("call pf_probe", in("rdi") addr, lateout("rax") ret, options(preserves_flags)); }` |
+| U1 | 1309 | `unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }; } }` |
+| U4 | 1353 | `unsafe impl Sync for FastSlotCell {} static FAST_AREAS: [FastSlotCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { FastSlotCell(core::cell::UnsafeCell::new(FastArea {` |
+| U4 | 1380 | `let a = unsafe { &*FAST_AREAS[slot].0.get() }; Some((a.kstack_top, a.slot)) }` |
+| U4 | 1419 | `unsafe { (*FAST_AREAS[slot].0.get()).slot = slot as u64; }` |
+| U1 | 1870 | `seen[i] = unsafe { isr_table[i] }; } let mut n = 0;` |
 
 ### boot/limine
 

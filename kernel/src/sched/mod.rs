@@ -106,13 +106,13 @@ static STACK_USED_SAMPLES: AtomicUsize = AtomicUsize::new(0);
 pub fn stack_case_mark(cpu: usize) -> Option<(usize, usize)> {
     let me = current_of(cpu);
     let mslot = slot_of(me);
-    let (lo, hi) = {
+    let (lo, hi, tid) = {
         let s = rq(cpu);
         let t = &s.tasks[mslot];
         if t.kstack_lo == 0 || t.kstack_hi <= t.kstack_lo {
             return None;
         }
-        (t.kstack_lo, t.kstack_hi)
+        (t.kstack_lo, t.kstack_hi, t.id)
     };
     let rsp: u64;
     // SAFETY: 只把栈指针读进通用寄存器，不访存、不改控制流、不动标志位
@@ -138,6 +138,7 @@ pub fn stack_case_mark(cpu: usize) -> Option<(usize, usize)> {
         return None;
     }
     let used = stack_used(lo, hi);
+    fold_watermark(tid, used, (hi - lo) as usize);
     stack_fill(lo, rsp - GAP);
     Some((used, (hi - lo) as usize))
 }
@@ -213,6 +214,55 @@ pub fn stack_watermarks() -> (usize, usize, u32, usize, usize) {
         STACK_USED_FULL.load(Ordering::Relaxed),
         STACK_USED_SAMPLES.load(Ordering::Relaxed),
     )
+}
+
+/// 把一次读数并进水位（ADR-760 第三十九片）。
+///
+/// 两处共用：`reap_slot`（已结束的任务）与 `stack_case_mark`（逐用例的启动上下文）。
+/// **口径只能有一份。** 第三十六片那行读数只覆盖"被回收的任务"，于是 `最深=8968`
+/// 把启动上下文自己的 29,920 整个漏掉 —— 少报 3.3 倍，而读的人只会得出"栈很宽裕"。
+/// 数字由一个函数写，才不会有第二套定义。
+fn fold_watermark(tid: u32, used: usize, cap: usize) {
+    STACK_USED_LAST.store(used, Ordering::Relaxed);
+    STACK_USED_SAMPLES.fetch_add(1, Ordering::Relaxed);
+    if used >= cap {
+        STACK_USED_FULL.fetch_add(1, Ordering::Relaxed);
+    }
+    if used > STACK_USED_MAX.fetch_max(used, Ordering::Relaxed) {
+        STACK_USED_MAX_ID.store(tid, Ordering::Relaxed);
+    }
+}
+
+/// 末日读数之前，把**仍在场**的那条栈也量一次（ADR-760 第三十九片）。
+///
+/// `reap_slot` 只在任务结束那一刻采一次，于是从没结束过的任务 —— 启动上下文、
+/// 每个 CPU 的 idle —— 永远不在样本里。本函数只量本 CPU 的当前任务，返回
+/// `(已覆盖, 未覆盖)`：`未覆盖` 是其余仍牵着栈的槽位（今天就是每个 CPU 的 idle）。
+///
+/// **为什么这里不需要探基线**：当前任务如果是启动上下文，它的基线由 108 次
+/// `stack_case_mark` 建过；如果是刚 spawn 的任务，`spawn_inner` 在 `mm::map` 之后
+/// 立刻整段填过。两种情况都不存在"没填过"的可能，所以直接读不会读出 100% 假象。
+/// 其余槽位则相反 —— idle 栈从不填哨兵，量出来要么 0 要么旧数据，所以**不量、只报**。
+pub fn stack_sample_resident(cpu: usize) -> (usize, usize) {
+    let me = current_of(cpu);
+    let mslot = slot_of(me);
+    let mut uncovered = 0usize;
+    let (lo, hi, tid) = {
+        let s = rq(cpu);
+        let t = &s.tasks[mslot];
+        for (i, x) in s.tasks.iter().enumerate() {
+            if i != mslot && x.kstack_lo != 0 && x.kstack_hi > x.kstack_lo {
+                uncovered += 1;
+            }
+        }
+        (t.kstack_lo, t.kstack_hi, t.id)
+    };
+    if lo == 0 || hi <= lo {
+        return (0, uncovered);
+    }
+    let used = stack_used(lo, hi);
+    fold_watermark(tid, used, (hi - lo) as usize);
+    (1, uncovered)
 }
 
 /// 把一段刚映射的栈页填满哨兵。长度取 `hi - lo`，与 `stack_used` 同一个口径
@@ -980,14 +1030,7 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
             //         映射句柄此刻在 `bag` 里、尚未 drop，所以这段 VA 仍然映射着。
             let used = stack_used(lo, hi);
             let cap = (hi - lo) as usize;
-            STACK_USED_LAST.store(used, Ordering::Relaxed);
-            STACK_USED_SAMPLES.fetch_add(1, Ordering::Relaxed);
-            if used >= cap {
-                STACK_USED_FULL.fetch_add(1, Ordering::Relaxed);
-            }
-            if used > STACK_USED_MAX.fetch_max(used, Ordering::Relaxed) {
-                STACK_USED_MAX_ID.store(tid, Ordering::Relaxed);
-            }
+            fold_watermark(tid, used, cap);
             // 只在用掉七成以上时打一行：串口吞吐本身是要盯的量（同 `SPAWN_TRACE` 的理由）。
             if used * 4 >= cap * 3 {
                 crate::log_info!(

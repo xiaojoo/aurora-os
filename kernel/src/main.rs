@@ -1385,8 +1385,11 @@ fn run_ktests_and_finish() -> ! {
         // sweep 自己要走很深的一段（它扫调度器、进程表、Job 表），排在它后面就等于
         // 把 sweep 的栈也算进这条用例。读到的数还要顺手把空档重填哨兵，于是下一个
         // 用例读到的才是它**自己**的深度，而不是从建栈那一刻起的累计。
-        if let Some((used, cap)) = crate::sched::stack_case_mark(cpu::self_slot()) {
-            crate::log_info!("stack: case={} used={}/{}", name, used, cap);
+        match crate::sched::stack_case_mark(cpu::self_slot()) {
+            Some((used, cap)) => crate::log_info!("stack: case={} used={}/{}", name, used, cap),
+            // 没读到也必须说一声（ADR-760 第三十九片）：静默漏几条，读的人只会以为
+            // 那几条用例都很浅。
+            None => crate::log_info!("stack: case={} 无读数", name),
         }
         let sw = finish_sweep();
         if sw.blocked != 0 {
@@ -1488,14 +1491,17 @@ fn verdict_and_exit(s: ktest::Summary) -> ! {
     // 一直读不到。五个量都是 Relaxed，读数可能不是同一瞬间的快照；这是末日读数，
     // 值本身不需要一致。
     {
+        let (covered, uncovered) = sched::stack_sample_resident(cpu::BSP_SLOT);
         let (last, max, max_id, full, samples) = sched::stack_watermarks();
         crate::log_info!(
-            "stack: 任务栈水位 样本={} 最深={} 最深任务={} 全满次数={} 最近={}",
+            "stack: 任务栈水位 观测={} 最深={} 最深任务={} 全满次数={} 最近={} 常驻覆盖={} 未覆盖={}",
             samples,
             max,
             max_id,
             full,
-            last
+            last,
+            covered,
+            uncovered
         );
     }
     let c = mm::counters();
