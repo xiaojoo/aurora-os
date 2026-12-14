@@ -43,20 +43,26 @@ pub const NO_ASPACE: u16 = 0xFFFF;
 const _: () = assert!(MAX_TASKS <= crate::mm::MAX_TASKS_SUPPORTED);
 /// 全系统可登记的任务数（跨所有 CPU）。用例读 `WORK[i]` / `state_of(i)` 时用的是这个空间里的全局下标。
 pub const MAX_TASKS_TOTAL: usize = MAX_TASKS * crate::arch::x86_64::cpu::MAX_CPUS;
-const STACK_PAGES: usize = 4;
+/// 内核任务栈页数。**8 页（32 KiB）不是拍的**：ADR-760 第三十一片用栈水位哨兵量到
+/// 4 页栈的峰值是 15,032 字节（91.7%，余量 1,352 字节），而 `--features framebuffer`
+/// 那次 `#DF(8)` 正是踩穿这条余量。32 KiB 给到约两倍余量，三档实测最深不到 75%。
+const STACK_PAGES: usize = 8;
 /// 用户任务的**内核栈**页数（ring3 → ring0 陷入时用那条）。
 ///
-/// 与 `STACK_PAGES` 分开是有实测依据的：`fs-open` 档的 ring3 打 22 号那条链
+/// 与 `STACK_PAGES` 分开是历史遗留：`fs-open` 档的 ring3 打 22 号那条链
 /// （trap 帧 → `syscall_dispatch` → `sys_file_open` → `fs_open::open` →
-/// `vfs_ro::lookup`）用到 **16,760 字节**，越过 4 页（16,384）——形状是
-/// 「挂载读回 3 个扇区之后，在 `lookup` 的序言里 `#DF(8)` 死循环」。
+/// `vfs_ro::lookup`）曾实测用到 **16,760 字节**，越过当时的 4 页（16,384）——
+/// 形状是「挂载读回 3 个扇区之后，在 `lookup` 的序言里 `#DF(8)` 死循环」。
+/// 当时的修法只把这一条提到 8 页，并写下「不能把 `STACK_PAGES` 整体改成 8」。
 ///
-/// **不能把 `STACK_PAGES` 整体改成 8**：那是内核任务的栈，改了会让
-/// `t_q2_workload_slots` 的「回基线」从相等变成少一格（BACKLOG §335 实测）。
-/// 所以作用域只到「ring3 陷入用的那条栈」。
+/// **那条限制在 2026-12-14 被实测作废了**（ADR-760 第三十一片）：栈水位哨兵量到
+/// 4 页栈的真实峰值是 handles 档 **15,032 / 16,384 = 91.7%**，余量只剩 1,352 字节
+/// ——这才是 `--features framebuffer` 三跑一崩的土壤。而把 `STACK_PAGES` 提到 8 之后，
+/// `t_q2_workload_slots` 的回基线仍然成立（`free105620->105620 va21->21`），
+/// BACKLOG §335 那条「改 8 会少一格」没有再现。
 ///
-/// 真该修的是那条链的峰值（把 VFS 那几帧压回去），页数只是先把产品路径跑通
-/// —— 记为欠账，见 BACKLOG §335 的欠账 ①。
+/// 现在两者都是 8 页；`cfg` 结构保留，是为了将来 `STACK_PAGES` 若回落时
+/// ring3 那条链仍有自己的余量。
 #[cfg(feature = "fs-open")]
 pub const USER_KSTACK_PAGES: usize = 8;
 #[cfg(not(feature = "fs-open"))]
@@ -2356,6 +2362,9 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
     let m = mm::map(VirtAddr(map_lo), frames, PageFlags::RW)?;
     res.push(m)?;
     let kstack_hi = win.0 + (USER_STACK_VA_PAGES as u64) * mm::PAGE as u64;
+    // 量测：与 `spawn_inner` 同一处、同一理由 —— 用户任务的内核栈也要先填哨兵，
+    // 否则 ring3 那条链的水位永远读不到（第二条件下 `used` 会被旧内容顶成 cap）。
+    stack_fill(map_lo, kstack_hi);
 
     let mut s = rq(cpu);
     // **ADR-244：与 `spawn_inner` 同一条判据**（Free **且** 袋已空）。
