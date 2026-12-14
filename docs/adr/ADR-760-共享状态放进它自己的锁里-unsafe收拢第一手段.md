@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的九片
+### 2.1 已落地的十片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -306,6 +306,35 @@ attribute，`forbid(unsafe_code)` **连宏内部的 `allow` 都不吃**——于
 补跑后修正，并把他写成下面的规则：**任何加文件级 lint 属性的切片，必须同时跑默认档与
 至少一个 ktest 档的编译**（`--features handles` 是最小的那个）。
 
+**第十片 `display/frame` U2 15 → 7：这一片不是"把数据放进锁里"，是"不用锁"**
+
+`frame` 里有四个 `static mut`：`BACK`（双缓冲整屏像素，`[u32; BACK_MAX]`）、
+`ROW_DIRTY`（逐行脏位）、`DIRTY_LO` / `DIRTY_HI`（脏行区间）。它们**不能**进 `IrqSpinLock`：
+
+- 写入是**逐像素**的。滚动一屏是百万次 `put`，每次 `cli` + CAS + `sti` 会把 ADR-525 标的
+  0.285 ms/帧直接毁掉；
+- 它们也不需要锁——每像素只被一个核写，读的一方（`present`）读的是上一帧，
+  语义允许撕裂一帧，**不允许的是数据竞争**（那是 UB，与"画面撕了"不是一回事）。
+
+所以改成原子类型，一律 `Relaxed`：x86 上 `Relaxed` load/store 就是普通 `mov`，
+无栅栏、无 `lock` 前缀，编译器既不合并也不重排它。`BACK: [AtomicU32; BACK_MAX]`
+用 `[const { AtomicU32::new(0) }; BACK_MAX]` 初始化——`AtomicU32` 不是 `Copy`，
+常量重复初始化是 `static` 里造这种数组的唯一写法。
+
+`present` 的 32bpp 快路径原本 `copy_nonoverlapping` 一次搬一行，原子类型不能这么搬，
+改成 `write_row` 里逐像素 `write_volatile`。这一处**是变慢了**（每像素一次调用 vs 一次 memcpy），
+但目标本来就是 MMIO 显存写，`volatile` 分散写与 memcpy 的差距有限；`t_fb_pattern`
+（采样 4 处全对、离屏标志真）与 `t_fbcon_clear_covers_screen` 都过。
+
+**顺手修了一个真 bug**：`mark_row` 自 ADR-525（commit `23715f3`）起，函数体第一行是
+`Self::mark_row(y)`——调用自己，而不是 `ROW_DIRTY[y] = true`。只要 `db == true`
+（开双缓冲）画下第一个像素就无限递归爆栈。启动图案与像素对账用例都不开双缓冲，
+所以这个判据一直没碰到它；活终端一开双缓冲就炸。现在改成
+`ROW_DIRTY[y].store(true, Relaxed)`，脏行区间用 `fetch_min` / `fetch_max` 无锁更新。
+
+读数：`display/frame` **15 → 7**（剩 7 处全是 MMIO `volatile`），全 workspace
+**856 → 848**、U2 **218 → 210**、内核 src 口径 **591 → 583**。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -413,6 +442,16 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   `check` 56/56、rc=0（`build/check-socket-20261214.log`）。
   对账：**860 → 856**、U4 183 → 180、U2 219 → 218、内核 src 口径 595 → 591。
 
+- **第十片（display/frame 原子化）**：`cargo check` 默认档与 `--features handles` 都过
+  （`frame` 只在 `framebuffer` 档编译，所以默认档 ELF sha 不变是正常的，不是假绿）；
+  默认 `run` ⇒ **108/108、PASS**（`build/run-26279.log`）；
+  `run --features handles` ⇒ **166/166、PASS**（`build/run-26280.log`）；
+  `run --features fbcon-live` ⇒ **181/182**（`build/run-26277.log`），
+  唯一 FAIL 是 `t_kbd_inject`（"窗口内没收到按键"，stats 前后不变），
+  同样用例在 `--features ps2-kbd` 档单独跑也 HANG（`build/run-26278.log`，等满 120 s）——
+  宿主 `sendkey` 注入通路的既有问题，与本片无关，未开 ADR。
+  对账：**856 → 848**、U2 218 → 210、内核 src 口径 591 → 583。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -428,10 +467,11 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
      强行加锁会与任务上下文的 request/revoke 互等；
    - `network/arp_table`（6）、`security/cred`（7）：**当前完全无锁**（"单核初期内核、
      调用点都在内核串行上下文"），改它们等于给无锁表加锁并新增锁序风险，是决策不是迁移；
-   - `display/frame`（15）：`static mut` + volatile 双缓冲，形状不同；
+
    - `sched/mod`、`memory/mm`、`arch/trap`：硬约束 1 禁改。
-   已清的：`filesystem/*`（四块全 0）、`time/timer`、`network/socket`（U4 只剩 `SocketTcp` 3）、
-   `bus/acpi`（U4 0）、`bus/pci`（U4 0）。
+   已清的：`filesystem/*`（四块全 0）、`time/timer`、`network/socket`（U4 0，整文件 forbid）、
+   `bus/acpi`（U4 0）、`bus/pci`（U4 0）、`display/frame`（15 → 7，剩 7 处 MMIO volatile，
+   归方案 2 的 `Mmio<T>`，见下面第 3 条）。
 2. **`Once<T>` 已落地并有并发证据（第七片），但 `PerCpu<T>` 还没有**：`arch/x86_64/smp`（12）
    与 sched/apic 的每 CPU 状态等它。`Once<T>` 的并发语义现在由 `crates/host-once` 的七条用例
    在 miri 下守着（含一条能抓住 `Relaxed` 发布的读者自旋用例，见 §2.1）。`PerCpu<T>` 搬不进

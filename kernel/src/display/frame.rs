@@ -15,6 +15,8 @@
 
 use alloc::vec::Vec;
 
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
 use crate::hw::{self, MmioRegion};
 use crate::limine::{self, FbInfo};
 
@@ -83,17 +85,17 @@ pub struct Frame {
 /// 绘制只发生在 park 主循环体（不在 IRQ 上下文），故无并发写；present 与绘制同循环串行。
 /// SAFETY: 以 `static mut` 存放是为了 4MB 级 BSS 且不进堆（堆上限 2048）；所有访问集中在
 /// 本文件 put/put_raw/get/present/enable，调用方保证同一时刻只有一个活终端在画。
-static mut BACK: [u32; BACK_MAX] = [0; BACK_MAX];
+static BACK: [AtomicU32; BACK_MAX] = [const { AtomicU32::new(0) }; BACK_MAX];
 const BACK_MAX: usize = 1280 * 800;
 /// S9o：行级脏标记。present 只搬**改过的行**，不再整帧 4MB——QEMU 软件 MMIO 下整帧搬
 /// 是点击卡顿的主因（每 tick 全帧 copy）。指针/输入行只脏十几行，开销降一个量级。
-static mut ROW_DIRTY: [bool; 800] = [false; 800];
+static ROW_DIRTY: [AtomicBool; 800] = [const { AtomicBool::new(false) }; 800];
 /// **ADR-525：脏行范围 —— `present()` 只扫这一段。**
 ///
 /// 实测（ADR-524）：旧版 `present()` 遍历全屏 800 行，即使只改 1 行也要 18.7 ms。
 /// 现在只扫 `[DIRTY_LO, DIRTY_HI]`。两个都是 `usize::MAX` 表示没有脏行。
-static mut DIRTY_LO: usize = usize::MAX;
-static mut DIRTY_HI: usize = 0;
+static DIRTY_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static DIRTY_HI: AtomicUsize = AtomicUsize::new(0);
 
 /// 我们自己拥有的扫描缓冲（ADR-364）。`None` = 没成功，退回 Limine 给的那块。
 ///
@@ -228,12 +230,10 @@ impl Frame {
         }
         self.db = true;
         self.dirty.set(true);
-        unsafe {
-            ROW_DIRTY.iter_mut().for_each(|d| *d = true);
-            // **ADR-525**：全屏标脏 ⇒ 范围也要是全屏。
-            DIRTY_LO = 0;
-            DIRTY_HI = 799;
-        }
+        ROW_DIRTY.iter().for_each(|d| d.store(true, Ordering::Relaxed));
+        // **ADR-525**：全屏标脏 ⇒ 范围也要是全屏。
+        DIRTY_LO.store(0, Ordering::Relaxed);
+        DIRTY_HI.store(799, Ordering::Relaxed);
         true
     }
 
@@ -252,56 +252,51 @@ impl Frame {
         // 现在只走 `[lo, hi]`。它是一个**包住**区间 ——
         // 不是精确集合，但对「指针 + 少数几行」这种形状足够了，
         // 而且**不可能漏行**。
-        let (lo, hi) = unsafe { (DIRTY_LO, DIRTY_HI) };
+        let (lo, hi) = (DIRTY_LO.load(Ordering::Relaxed), DIRTY_HI.load(Ordering::Relaxed));
         if lo == usize::MAX {
             self.dirty.set(false);
             return;
         }
         let mut y = lo;
         while y <= hi && y < self.info.height as usize {
-            unsafe {
-                if ROW_DIRTY[y] {
-                    let row = &BACK[y * w..(y + 1) * w];
-                    if self.info.bpp == 32 {
-                        // 快路径：整行一次搬（32bpp 的像素值就是 `u32`，与 BACK 同宽）。
-                        Self::write_row(self.base, y * self.info.pitch as usize, row, self.region_len);
-                    } else {
-                        // 24/16bpp：逐像素写。**必须分档**——`write_slice` 会把 32 位字
-                        // 写进窄像素的显存，每行错位且不报错（比拒绝更
-                        // 糟）。
-                        // 慢一个量级，但这两档在真机上罕见，正确性优先。
-                        let bytes_pp = u64::from(self.info.bpp / 8);
-                        let base = y as u64 * self.info.pitch;
-                        for (x, &px) in row.iter().enumerate() {
-                            let _ = self.write_pixel((base + x as u64 * bytes_pp) as usize, px);
-                        }
+            if ROW_DIRTY[y].load(Ordering::Relaxed) {
+                let row = &BACK[y * w..(y + 1) * w];
+                if self.info.bpp == 32 {
+                    // 快路径：整行一次搬（32bpp 的像素值就是 `u32`，与 BACK 同宽）。
+                    Self::write_row(self.base, y * self.info.pitch as usize, row, self.region_len);
+                } else {
+                    // 24/16bpp：逐像素写。**必须分档**——`write_slice` 会把 32 位字
+                    // 写进窄像素的显存，每行错位且不报错（比拒绝更
+                    // 糟）。
+                    // 慢一个量级，但这两档在真机上罕见，正确性优先。
+                    let bytes_pp = u64::from(self.info.bpp / 8);
+                    let base = y as u64 * self.info.pitch;
+                    for (x, px) in row.iter().enumerate() {
+                        let _ = self.write_pixel((base + x as u64 * bytes_pp) as usize,
+                                                 px.load(Ordering::Relaxed));
                     }
-                    ROW_DIRTY[y] = false;
                 }
+                ROW_DIRTY[y].store(false, Ordering::Relaxed);
             }
             y += 1;
         }
-        unsafe {
-            DIRTY_LO = usize::MAX;
-            DIRTY_HI = 0;
-        }
+        DIRTY_LO.store(usize::MAX, Ordering::Relaxed);
+        DIRTY_HI.store(0, Ordering::Relaxed);
         self.dirty.set(false);
     }
     /// **ADR-525**：标一行为脏，并扩展脏行范围。
     #[inline]
     fn mark_row(y: usize) {
-        unsafe {
-            if y >= 800 {
-                return;
-            }
-            Self::mark_row(y);
-            if y < DIRTY_LO {
-                DIRTY_LO = y;
-            }
-            if y > DIRTY_HI {
-                DIRTY_HI = y;
-            }
+        if y >= 800 {
+            return;
         }
+        // **修一个从 ADR-525 起就存在的真 bug**：这里原本是 `Self::mark_row(y)`——
+        // 调自己，不是 `ROW_DIRTY[y] = true`。它只会在 `db == true` 的路径上被执行
+        // （启动图案与像素对账用例都不开双缓冲），所以之前的判据一直没碰到它；
+        // 活终端一开双缓冲画第一个像素就会无限递归。改成真正的标脏。
+        ROW_DIRTY[y].store(true, Ordering::Relaxed);
+        DIRTY_LO.fetch_min(y, Ordering::Relaxed);
+        DIRTY_HI.fetch_max(y, Ordering::Relaxed);
     }
     /// **ADR-526**：把一行写到显存基址的给定偏移。
     ///
@@ -345,7 +340,10 @@ impl Frame {
         if off % 4 != 0 || off + 4 > len { return Err(FrameError::Map(crate::bus::hw::HwError::OutOfRange)); }
         Ok(unsafe { core::ptr::read_volatile((base + off as u64) as *const u32) })
     }
-    fn write_row(base: u64, off: usize, src: &[u32], region_len: usize) {
+    /// **ADR-760 第十片**：源从 `&[u32]` 变成 `&[AtomicU32]`——原子类型不能当普通内存块
+    /// `copy_nonoverlapping`，所以改成逐像素 `write_volatile`。对 MMIO 而言两者本质相同
+    /// （都不是 DMA，QEMU 下每次写都是一次退出），函数名与快路径分支保持不变。
+    fn write_row(base: u64, off: usize, src: &[AtomicU32], region_len: usize) {
         let bytes = src.len() * 4;
         if off % 4 != 0 || off + bytes > region_len {
             return;
@@ -353,7 +351,10 @@ impl Frame {
         // SAFETY: `off + bytes <= region_len` 已在上面检过，
         // 而 `region_len` 来自建区时向上取整的整页映射。
         unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), (base + off as u64) as *mut u32, src.len());
+            let dst = (base + off as u64) as *mut u32;
+            for (i, px) in src.iter().enumerate() {
+                core::ptr::write_volatile(dst.add(i), px.load(Ordering::Relaxed));
+            }
         }
     }
     #[inline]
@@ -421,10 +422,8 @@ impl Frame {
         // 内核自测全绿，而宿主机从 QMP 拍到的四个采样点全是黑的（ADR-358）。
         let off = (y * self.info.pitch + x * u64::from(self.info.bpp / 8)) as usize;
         if self.db {
-            unsafe {
-                BACK[self.back_idx(x, y)] = self.pack(rgb);
-                Self::mark_row(y as usize);
-            }
+            BACK[self.back_idx(x, y)].store(self.pack(rgb), Ordering::Relaxed);
+            Self::mark_row(y as usize);
             self.dirty.set(true);
             return Ok(());
         }
@@ -439,10 +438,8 @@ impl Frame {
             return Err(FrameError::OutOfBounds { x, y, width: self.info.width, height: self.info.height });
         }
         if self.db {
-            unsafe {
-                BACK[self.back_idx(x, y)] = packed;
-                Self::mark_row(y as usize);
-            }
+            BACK[self.back_idx(x, y)].store(packed, Ordering::Relaxed);
+            Self::mark_row(y as usize);
             self.dirty.set(true);
             return Ok(());
         }
@@ -502,7 +499,7 @@ impl Frame {
         // 内核自测全绿，而宿主机从 QMP 拍到的四个采样点全是黑的（ADR-358）。
         let off = (y * self.info.pitch + x * u64::from(self.info.bpp / 8)) as usize;
         if self.db {
-            return Ok(unsafe { BACK[self.back_idx(x, y)] });
+            return Ok(BACK[self.back_idx(x, y)].load(Ordering::Relaxed));
         }
         Self::read_u32(self.base, off, self.region_len)
     }

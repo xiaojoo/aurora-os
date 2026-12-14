@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 856 处。U1 159 · U2 218 · U3 13 · U4 180 · U5 235 · U6 51
+总计 848 处。U1 159 · U2 210 · U3 13 · U4 180 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -20,14 +20,14 @@
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
-| U2 | 页表、物理内存与 MMIO | 218 |
+| U2 | 页表、物理内存与 MMIO | 210 |
 | U3 | DMA 与设备共享内存 | 13 |
 | U4 | 并发共享状态与 UnsafeCell | 180 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：591 处（产品路径 528 + ktests 63）。两个数不是一回事，
+> 仅 `kernel/src` 的口径要另算：583 处（产品路径 520 + ktests 63）。两个数不是一回事，
 > 历史上 531 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"。
 
 ### capability/handle
@@ -271,12 +271,26 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U2 | 122 | `unsafe { ROW_DIRTY.iter_mut().for_each(\|d\| *d = true) }; true }` |
-| U2 | 134 | `unsafe { if ROW_DIRTY[y] { let row = &BACK[y * w..(y + 1) * w];` |
-| U2 | 218 | `unsafe { BACK[self.back_idx(x, y)] = self.pack(rgb); ROW_DIRTY[y as usize] = true;` |
-| U2 | 236 | `unsafe { BACK[self.back_idx(x, y)] = packed; ROW_DIRTY[y as usize] = true;` |
-| U2 | 295 | `return Ok(unsafe { BACK[self.back_idx(x, y)] }); } self.region.read32(off).map_err(FrameError::Map)` |
+| U2 | 313 | `write_volatile(.. as *mut u8, v)` —— `write_u8`，写显存 |
+| U2 | 319 | `write_volatile(.. as *mut u16, v)` —— `write_u16` |
+| U2 | 325 | `write_volatile(.. as *mut u32, v)` —— `write_u32` |
+| U2 | 331 | `read_volatile(.. as *const u8)` —— `read_u8` |
+| U2 | 336 | `read_volatile(.. as *const u16)` —— `read_u16` |
+| U2 | 341 | `read_volatile(.. as *const u32)` —— `read_u32` |
+| U2 | 353 | `write_volatile(dst.add(i), ..)` —— `write_row`，把一行逐像素搬到显存 |
 
+**ADR-760 第十片：15 → 7。** 原来的 8 处是 `static mut BACK / ROW_DIRTY / DIRTY_LO / DIRTY_HI`
+的读写，改成 `AtomicU32` / `AtomicBool` / `AtomicUsize`（`Relaxed`）后全部消失——
+x86 上 Relaxed 的 load/store 就是普通 `mov`，**逐像素绘制不会因为"安全化"变慢**
+（这是这里不用 `IrqSpinLock` 的唯一理由：滚动一屏是 100 万次写，逐次 `cli` + CAS 会直接毁掉
+ADR-525 的 0.285 ms/帧）。
+
+剩下的 7 处全是 MMIO 的 `volatile` 读写——那是真硬件访问，不是共享状态，
+属 ADR-760 方案 2（`Mmio<T>` 类型化）的范畴，本片不碰。
+
+本片顺带修了一个从 ADR-525 起就存在的真 bug：`mark_row` 原本在函数体第一行调
+`Self::mark_row(y)`（调自己，不是 `ROW_DIRTY[y] = true`），只要 `db == true` 且画一个像素
+就会无限递归。启动图案与像素对账用例都不开双缓冲，所以判据一直没碰到它。
 
 ### driver/xhci
 
