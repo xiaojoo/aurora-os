@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 838 处。U1 159 · U2 200 · U3 13 · U4 180 · U5 235 · U6 51
+总计 824 处。U1 159 · U2 200 · U3 4 · U4 175 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -16,18 +16,26 @@
 > `bus/acpi` U4 6 → **0**、`bus/pci` U4 7 → **0**（两块"启动期写一次、之后只读"进新的 `Once<T>`）。
 > 对账：933−63=870，再 −10=860，再 −4=856；U4 258−63=195，再 −12=183，再 −3=180；
 > U2 219−1=218；`Once<T>` 自身带 3 处（U4 1 + U2 2）。
+>
+> **2026-12-14（ADR-760）第十三刀：DMA 访问走窗口、`ahci::RING` 进 `Once`**：
+> `driver/mod` 的 U3 9 → **0**（`dma_read8/16/32`、`dma_write8/16/32`、`dma_copy_in`、`dma_fill`、
+> `dma_copy_out` 原来是「`at()` 算裸地址 + 各自 `read_volatile`/`write_volatile`」，现在
+> `DmaEntry` 多一个 `win: MmioWindow` 字段、九个访问器只调 `e.win.*`——对齐、越界、volatile
+> 三件事自此只有 `bus/hw` 一份实现）· `driver/ahci` U4 9 → **4**（`RING` 从
+> `UnsafeCell<Option<Ring>>` + `unsafe impl Sync` 换成 `Once<Ring>`；剩 4 处全是 `ARM`）。
+> 对账：838−9−5=824；U3 13−9=4；U4 180−5=175。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 200 |
-| U3 | DMA 与设备共享内存 | 13 |
-| U4 | 并发共享状态与 UnsafeCell | 180 |
+| U3 | DMA 与设备共享内存 | 4 |
+| U4 | 并发共享状态与 UnsafeCell | 175 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：573 处（产品路径 510 + ktests 63）。两个数不是一回事，
+> 仅 `kernel/src` 的口径要另算：559 处（产品路径 496 + ktests 63）。两个数不是一回事，
 > 历史上 531 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"。
 
 ### capability/handle
@@ -303,41 +311,37 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 访问都在 `STATE_LOCK`（`RANK_GROW=4`）内。载荷全为 Copy 句柄与整数。
 ### driver/ahci
 
+`RING` 已改 `Once<Ring>`（第十三片）；剩 4 处全是 `ARM: UnsafeCell<Option<IrqHandle>>`——它要 `disarm` 把值置回 `None`、且 `irq_handle()` 在 ISR 里读，`Once` 的「写一次、之后只读」契约装不下「会清空」的槽。
+
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 307 | `unsafe impl Sync for RingCell {} static RING: RingCell = RingCell(UnsafeCell::new(None)); ` |
-| U4 | 464 | `unsafe { (*RING.0.get()).as_ref().map(\|r\| r.info) } } ` |
-| U4 | 471 | `unsafe { (*RING.0.get()).as_ref().map(\|r\| (r.ctx, r.mmio)).ok_or(AhciError::NotClaimed) } } ` |
-| U4 | 477 | `unsafe { (*RING.0.get()).as_ref().map(\|r\| (r.ctx, r.dma)).ok_or(AhciError::NotClaimed) } } ` |
-| U4 | 666 | `unsafe impl Sync for ArmCell {} static ARM: ArmCell = ArmCell(UnsafeCell::new(None)); ` |
-| U4 | 726 | `unsafe { *ARM.0.get() = Some(h) }; Ok(h.vector) }` |
-| U4 | 790 | `unsafe { *ARM.0.get() } } ` |
-| U4 | 807 | `unsafe { *ARM.0.get() = None }; } ` |
-| U4 | 1102 | `unsafe { *RING.0.get() = Some(Ring { ctx, mmio, dma, info }) }; fill(0, 0xEE, RING_PAGES * mm::PAGE)?; Ok(info` |
-
+| U4 | 1017 | `unsafe impl Sync for ArmCell {} static ARM: ArmCell = ArmCell(UnsafeCell::new(None));` |
+| U4 | 1077 | `unsafe { *ARM.0.get() = Some(h) }; Ok(h.vector) }` |
+| U4 | 1141 | `unsafe { *ARM.0.get() } }` |
+| U4 | 1158 | `unsafe { *ARM.0.get() = None }; }` |
 ### driver/mod
 
+句柄表 `TABLE` 与注册表 `REGISTRY` 两座 `UnsafeCell`，**都没有锁**：注释理由是「只在 BSP 的驱动初始化与 ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡住」。加锁会引入新的锁序（`TABLE` 被 `dma_of`/`mmio_of`/`take` 反复进出），属**决策**不是迁移。DMA 的 9 处 U3 已在第十三片进 `MmioWindow`，不再在此列。
+
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 137 | `unsafe impl Sync for TableCell {} static TABLE: TableCell = TableCell(UnsafeCell::new(Table::empty())); ` |
-| U4 | 204 | `let t = unsafe { &mut *TABLE.0.get() }; let slot = t.free_mmio_slot().ok_or(DriverError::ResourceExhausted)?; ` |
-| U4 | 217 | `let e = unsafe { &*TABLE.0.get() }.mmio[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?; check_m(e, h.sl` |
-| U4 | 266 | `match unsafe { &mut *TABLE.0.get() }.mmio[i].take() { Some(_) => Ok(()), None => Err(DriverError::NoSuchHandle` |
-| U4 | 307 | `let t = unsafe { &mut *TABLE.0.get() }; let slot = t.free_dma_slot().ok_or(DriverError::ResourceExhausted)?; l` |
-| U4 | 320 | `let e = unsafe { &*TABLE.0.get() }.dma[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?; check_d(e, h.slo` |
-| U3 | 348 | `Ok(unsafe { core::ptr::read_volatile(at as *const u8) }) } ` |
-| U3 | 357 | `Ok(unsafe { core::ptr::read_volatile(at as *const u32) }) } ` |
-| U3 | 368 | `Ok(unsafe { core::ptr::read_volatile(at as *const u16) }) } ` |
-| U3 | 374 | `Ok(unsafe { core::ptr::write_volatile(at as *mut u8, v) }) } ` |
-| U3 | 384 | `Ok(unsafe { core::ptr::write_volatile(at as *mut u16, v) }) } ` |
-| U3 | 393 | `Ok(unsafe { core::ptr::write_volatile(at as *mut u32, v) }) } ` |
-| U3 | 407 | `unsafe { core::ptr::write_volatile(at as *mut u8, *b) }; } Ok(())` |
-| U3 | 415 | `Ok(unsafe { core::ptr::write_bytes(at as *mut u8, pat, n) }) } ` |
-| U3 | 424 | `*o = unsafe { core::ptr::read_volatile((at + i as u64) as *const u8) }; } Ok(())` |
-| U4 | 437 | `match unsafe { &mut *TABLE.0.get() }.dma[i].take() { Some(_) => Ok(()), None => Err(DriverError::NoSuchHandle(` |
-| U4 | 502 | `let t = unsafe { &*TABLE.0.get() }; (t.mmio.iter().filter(\|e\| e.is_some()).count(), t.dma.iter().filter(\|e\` |
-| U4 | 534 | `unsafe { &*TABLE.0.get() }.mmio[usize::from(slot)].as_ref().map(\|e\| e.gen) } ` |
-
+| U4 | 142 | `unsafe impl Sync for TableCell {} static TABLE: TableCell = TableCell(UnsafeCell::new(Table::empty()));` |
+| U4 | 209 | `let t = unsafe { &mut *TABLE.0.get() }; let slot = t.free_mmio_slot().ok_or(DriverError::ResourceExhausted)?; let gen = t.fresh_gen();` |
+| U4 | 222 | `let e = unsafe { &*TABLE.0.get() }.mmio[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?; check_m(e, h.slot, h.gen, owner)?; Ok(e)` |
+| U4 | 271 | `match unsafe { &mut *TABLE.0.get() }.mmio[i].take() { Some(_) => Ok(()), None => Err(DriverError::NoSuchHandle(h.slot)),` |
+| U4 | 316 | `let t = unsafe { &mut *TABLE.0.get() }; let slot = t.free_dma_slot().ok_or(DriverError::ResourceExhausted)?; let gen = t.fresh_gen();` |
+| U4 | 335 | `let t = unsafe { &mut *TABLE.0.get() }; let slot = t.free_dma_slot().ok_or(DriverError::ResourceExhausted)?; let gen = t.fresh_gen();` |
+| U4 | 348 | `let e = unsafe { &*TABLE.0.get() }.dma[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?; check_d(e, h.slot, h.gen, owner)?; Ok(e)` |
+| U4 | 451 | `match unsafe { &mut *TABLE.0.get() }.dma[i].take() { Some(_) => Ok(()), None => Err(DriverError::NoSuchHandle(h.slot)),` |
+| U4 | 516 | `let t = unsafe { &*TABLE.0.get() }; (t.mmio.iter().filter(\|e\| e.is_some()).count(), t.dma.iter().filter(\|e\| e.is_some()).count()) }` |
+| U4 | 548 | `unsafe { &*TABLE.0.get() }.mmio[usize::from(slot)].as_ref().map(\|e\| e.gen) }` |
+| U4 | 654 | `unsafe impl Sync for RegistryCell {}  static REGISTRY: RegistryCell = RegistryCell(core::cell::UnsafeCell::new(Registry {` |
+| U4 | 664 | `let r = unsafe { &mut *REGISTRY.0.get() }; if r.n >= MAX_DRIVERS { return false;` |
+| U4 | 676 | `unsafe { (*REGISTRY.0.get()).n } }` |
+| U4 | 682 | `let r = unsafe { &*REGISTRY.0.get() }; r.entries.get(i).and_then(\|e\| e.as_ref()).map(\|e\| e.name) }` |
+| U4 | 689 | `let r = unsafe { &mut *REGISTRY.0.get() }; for e in r.entries.iter_mut() { *e = None;` |
+| U4 | 706 | `let r = unsafe { &*REGISTRY.0.get() }; for e in r.entries.iter().flatten() { if !e.rule.matches(dev) {` |
+| U4 | 828 | `let r = unsafe { &*REGISTRY.0.get() }; r.entries .iter()` |
 ### driver/nvme
 
 | 类别 | 行 | 形状 |

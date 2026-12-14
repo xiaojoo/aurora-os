@@ -19,7 +19,7 @@
 //! `request_irq` 已在 M5-g② 兑现（调用者是 AHCI），所以它出现在下面而不是这里。
 
 use crate::arch::x86_64::apic;
-use crate::hw::{self, HwError, MmioRegion};
+use crate::hw::{self, HwError, MmioRegion, MmioWindow};
 use crate::irq;
 use crate::mm::{self, Mapping, ModuleId, PageFlags, PAGE, phys_alloc};
 use crate::pci::Dev;
@@ -99,7 +99,12 @@ struct MmioEntry {
 struct DmaEntry {
     gen: u32,
     owner: ModuleId,
+    /// 只作**存活**用：drop 就解映射、还页框。读写一律走 `win`。
     map: Mapping,
+    /// **ADR-760 第十三片**：`map.virt()` 的类型化视图。原来 9 个访问器各写一遍
+    /// "算地址 + `read_volatile`/`write_volatile`"，边界检查在 `at()` 里、volatile 在
+    /// 每个访问器里；现在对齐、越界、volatile 全在 `MmioWindow`（`bus/hw.rs`）。
+    win: MmioWindow,
     bus: u64,
     len: usize,
 }
@@ -311,7 +316,7 @@ impl DriverCtx {
         let t = unsafe { &mut *TABLE.0.get() };
         let slot = t.free_dma_slot().ok_or(DriverError::ResourceExhausted)?;
         let gen = t.fresh_gen();
-        t.dma[slot] = Some(DmaEntry { gen, owner: self.owner, map, bus, len });
+        t.dma[slot] = Some(DmaEntry { gen, owner: self.owner, win: MmioWindow::of_mapped(map.virt().0, len), map, bus, len });
         Ok(DmaHandle { slot: slot as u16, gen })
     }
 
@@ -330,7 +335,7 @@ impl DriverCtx {
         let t = unsafe { &mut *TABLE.0.get() };
         let slot = t.free_dma_slot().ok_or(DriverError::ResourceExhausted)?;
         let gen = t.fresh_gen();
-        t.dma[slot] = Some(DmaEntry { gen, owner: self.owner, map, bus: phys, len });
+        t.dma[slot] = Some(DmaEntry { gen, owner: self.owner, win: MmioWindow::of_mapped(map.virt().0, len), map, bus: phys, len });
         Ok(DmaHandle { slot: slot as u16, gen })
     }
 
@@ -354,66 +359,55 @@ impl DriverCtx {
         Ok(Self::dma_of(h, self.owner)?.len)
     }
 
-    /// 偏移窗口检查集中在这一个函数里（每个访问器各写一份就会有某一份漏写）
+    /// 偏移窗口检查曾经在这里（`at()` 返回裸地址，9 个访问器各自 volatile）。
+    /// 第十三片起它随访问器一起进了 `MmioWindow`：对齐与越界在那里只有一份实现。
+    /// 这里保留一个薄壳给"只想验一下偏移"的调用方。
     fn at(e: &DmaEntry, off: usize, w: usize) -> Result<u64, DriverError> {
         let n = usize::try_from(w).map_err(|_| DriverError::Denied("长度溢出"))?;
         if off.checked_add(n).ok_or(DriverError::Denied("偏移溢出"))? > e.len {
             return Err(DriverError::Denied("偏移落在缓冲区外"));
         }
-        Ok(e.map.virt().0 + off as u64)
+        Ok(e.win.base() + off as u64)
     }
 
     pub fn dma_read8(&self, h: DmaHandle, off: usize) -> Result<u8, DriverError> {
         let e = Self::dma_of(h, self.owner)?;
-        let at = Self::at(e, off, 1)?;
-        // SAFETY: `at` 由 `at()` 保证在 `[virt, virt+len)` 内；这块是 PCD（UC）内存，
-        // 必须 volatile 访问，否则会把设备写进来的新值读成缓存里的旧值
-        Ok(unsafe { core::ptr::read_volatile(at as *const u8) })
+        // `at()` 仍在前：越界要报 `Denied`（原实现的错误变体），
+        // 窗口的 `OutOfRange` 只在绕过 `at()` 的路径上才可能出现。
+        Self::at(e, off, 1)?;
+        e.win.read8(off).map_err(DriverError::Access)
     }
 
     pub fn dma_read32(&self, h: DmaHandle, off: usize) -> Result<u32, DriverError> {
-        if off % 4 != 0 {
-            return Err(DriverError::Access(HwError::NotAligned));
-        }
         let e = Self::dma_of(h, self.owner)?;
-        let at = Self::at(e, off, 4)?;
-        Ok(unsafe { core::ptr::read_volatile(at as *const u32) })
+        Self::at(e, off, 4)?;
+        e.win.read32(off).map_err(DriverError::Access)
     }
 
     pub fn dma_read16(&self, h: DmaHandle, off: usize) -> Result<u16, DriverError> {
-        if off % 2 != 0 {
-            return Err(DriverError::Access(HwError::NotAligned));
-        }
+        // PCIe 描述符环里一半的字段是 u16：没有 16 位读就只能拆成两次字节访问
+        // （那会把一次读拆成"两次之间被设备改写"的窗口）。
         let e = Self::dma_of(h, self.owner)?;
-        let at = Self::at(e, off, 2)?;
-        // SAFETY: 同上，加上"偏移已验 2 字节对齐"；PCIe 配置/描述符环里一半的字段是 u16，
-        //        没有这一条就只能拆成两次字节访问（那会把一次拆成两次之间被设备改写的窗口）。
-        Ok(unsafe { core::ptr::read_volatile(at as *const u16) })
+        Self::at(e, off, 2)?;
+        e.win.read16(off).map_err(DriverError::Access)
     }
 
     pub fn dma_write8(&self, h: DmaHandle, off: usize, v: u8) -> Result<(), DriverError> {
         let e = Self::dma_of(h, self.owner)?;
-        let at = Self::at(e, off, 1)?;
-        Ok(unsafe { core::ptr::write_volatile(at as *mut u8, v) })
+        Self::at(e, off, 1)?;
+        e.win.write8(off, v).map_err(DriverError::Access)
     }
 
     pub fn dma_write16(&self, h: DmaHandle, off: usize, v: u16) -> Result<(), DriverError> {
-        if off % 2 != 0 {
-            return Err(DriverError::Access(HwError::NotAligned));
-        }
         let e = Self::dma_of(h, self.owner)?;
-        let at = Self::at(e, off, 2)?;
-        // SAFETY: 同 `dma_read16`
-        Ok(unsafe { core::ptr::write_volatile(at as *mut u16, v) })
+        Self::at(e, off, 2)?;
+        e.win.write16(off, v).map_err(DriverError::Access)
     }
 
     pub fn dma_write32(&self, h: DmaHandle, off: usize, v: u32) -> Result<(), DriverError> {
-        if off % 4 != 0 {
-            return Err(DriverError::Access(HwError::NotAligned));
-        }
         let e = Self::dma_of(h, self.owner)?;
-        let at = Self::at(e, off, 4)?;
-        Ok(unsafe { core::ptr::write_volatile(at as *mut u32, v) })
+        Self::at(e, off, 4)?;
+        e.win.write32(off, v).map_err(DriverError::Access)
     }
 
     /// 填一段。设备缓冲区不交出切片，所以填内容只能走这里。
@@ -422,29 +416,33 @@ impl DriverCtx {
     /// 而且中间的字节写失败时缓冲里留下的是"半张图"，看不出来）。
     pub fn dma_copy_in(&self, h: DmaHandle, off: usize, src: &[u8]) -> Result<(), DriverError> {
         let e = Self::dma_of(h, self.owner)?;
+        // **先整段验一次**：原来 `at()` 在循环外，越界时一个字节都不写；
+        // 逐字节写会把"要么整段、要么不写"退化成"写到越界处为止"（半张图）。
         Self::at(e, off, src.len())?;
         for (i, b) in src.iter().enumerate() {
-            let at = e.map.virt().0 + off as u64 + i as u64;
-            // SAFETY: 上面的 `at()` 已经保证 `[off, off+len)` 整段落在缓冲区里，
-            //        所以这里的逐字节写不可能越出那块 PCD 区间
-            unsafe { core::ptr::write_volatile(at as *mut u8, *b) };
+            e.win.write8(off + i, *b).map_err(DriverError::Access)?;
         }
         Ok(())
     }
 
     pub fn dma_fill(&self, h: DmaHandle, off: usize, pat: u8, n: usize) -> Result<(), DriverError> {
         let e = Self::dma_of(h, self.owner)?;
-        let at = Self::at(e, off, n)?;
-        Ok(unsafe { core::ptr::write_bytes(at as *mut u8, pat, n) })
+        // 同 `dma_copy_in`：整段先验，越界一个字节都不写。
+        Self::at(e, off, n)?;
+        for i in 0..n {
+            e.win.write8(off + i, pat).map_err(DriverError::Access)?;
+        }
+        Ok(())
     }
 
     /// 读回一段到调用方给的普通切片：这一刻起内容归调用方，而设备随时可写的那块内存
     /// 本身不逃逸出这张表。
     pub fn dma_copy_out(&self, h: DmaHandle, off: usize, out: &mut [u8]) -> Result<(), DriverError> {
         let e = Self::dma_of(h, self.owner)?;
-        let at = Self::at(e, off, out.len())?;
+        // 读侧同样整段先验：越界时调用方的 `out` 保持原样（半个结果比失败更难查）。
+        Self::at(e, off, out.len())?;
         for (i, o) in out.iter_mut().enumerate() {
-            *o = unsafe { core::ptr::read_volatile((at + i as u64) as *const u8) };
+            *o = e.win.read8(off + i).map_err(DriverError::Access)?;
         }
         Ok(())
     }

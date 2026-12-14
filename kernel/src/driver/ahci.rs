@@ -26,6 +26,7 @@ use crate::acpi::Madt;
 use crate::arch::x86_64::apic;
 use crate::driver::{DmaHandle, DriverCtx, DriverError, IrqHandle, MmioHandle};
 use crate::irq::Msg;
+use crate::once::Once;
 use crate::mm::{self, ModuleId};
 use crate::pci;
 use crate::tsc;
@@ -446,7 +447,7 @@ pub struct Xfer {
 
 /// 驱动从 `DriverCtx` 拿到的三样东西：令牌、寄存器窗口句柄、DMA 缓冲句柄。
 /// 全部**没有指针、没有映射对象**——资源本体留在句柄表里（§8.5），
-/// 这份结构被 drop 也不会解映射，因为句柄是复制出去的整数（见 `RingCell` 那条注释）。
+/// 这份结构被 drop 也不会解映射，因为句柄是复制出去的整数。
 struct Ring {
     ctx: DriverCtx,
     mmio: MmioHandle,
@@ -454,10 +455,12 @@ struct Ring {
     info: Info,
 }
 
-struct RingCell(UnsafeCell<Option<Ring>>);
-// SAFETY: 只有 BSP 在 ktest 序列里写一次，之后只读（与 `pci::TABLE` 同一条理由）
-unsafe impl Sync for RingCell {}
-static RING: RingCell = RingCell(UnsafeCell::new(None));
+/// **ADR-760 第十三片**：从 `UnsafeCell<Option<Ring>>` + `unsafe impl Sync` 换成 `Once<Ring>`。
+///
+/// 原来的形状是"只有 BSP 写一次、之后并发只读"——那正是 `Once<T>` 的契约，只是当时
+/// （ADR-760 第六片之前）没有这个原语，只好用 `UnsafeCell` 加一句注释来表达。
+/// `Ring` 的四个字段全是 Copy 值，所以 `Once<Ring>` 的 `T: Send` 直接成立。
+static RING: Once<Ring> = Once::new();
 
 // ------------------------------------------------------------------ §8.2 的生命周期
 //
@@ -811,21 +814,18 @@ pub fn set_op_override(op: u8) {
 }
 
 pub fn info() -> Option<Info> {
-    // SAFETY: 见 RingCell
-    unsafe { (*RING.0.get()).as_ref().map(|r| r.info) }
+    RING.get().map(|r| r.info)
 }
 
 /// 寄存器窗口经句柄表访问。返回的是 `(令牌, 句柄)` 两个 Copy 值——
 /// 驱动侧从这里 onward 拿不到指针，也拿不到能解引用的映射对象。
 fn mmio_ref() -> Result<(DriverCtx, MmioHandle), AhciError> {
-    // SAFETY: 见 RingCell。`RING` 只在 `init` 里写过一次，此后并发只读
-    unsafe { (*RING.0.get()).as_ref().map(|r| (r.ctx, r.mmio)).ok_or(AhciError::NotClaimed) }
+    RING.get().map(|r| (r.ctx, r.mmio)).ok_or(AhciError::NotClaimed)
 }
 
 /// DMA 缓冲同理：句柄 + 总线地址。总线地址是整数，只用来填描述符。
 fn dma_ref() -> Result<(DriverCtx, DmaHandle), AhciError> {
-    // SAFETY: 见 RingCell
-    unsafe { (*RING.0.get()).as_ref().map(|r| (r.ctx, r.dma)).ok_or(AhciError::NotClaimed) }
+    RING.get().map(|r| (r.ctx, r.dma)).ok_or(AhciError::NotClaimed)
 }
 
 /// 环形结构基址（总线地址）。两张基址表与 PRDT 都从它算偏移。
@@ -1449,8 +1449,9 @@ pub fn init() -> Result<Info, AhciError> {
         reads_ff,
         ring_pa: pa,
     };
-    // SAFETY: 见 RingCell
-    unsafe { *RING.0.get() = Some(Ring { ctx, mmio, dma, info }) };
+    // 幂等由本函数开头的 `info()` 检查兜住；`Once::init` 本身也只能写一次
+    // （并发时保留先到的那份，BSP 单核不会撞）。
+    let _ = RING.init(Ring { ctx, mmio, dma, info });
     fill(0, 0xEE, RING_PAGES * mm::PAGE)?;
     Ok(info)
 }

@@ -26,7 +26,7 @@ scope = "arch/x86_64/trap.rs(asm+描述符+CR2) · serial.rs(端口) · limine.r
 # M4-2 之后这条 scope 已经**不再完整**（sched/sync/apic/mm/cpu/smp/user/tsc 也都有 unsafe），
 # 而门禁是按包计数的，所以这行写漏不会让检查失败——那正是它该被写全的理由。
 # 逐包拆分之前，先把"这个包里 unsafe 集中在哪几类"说明白，而不是留一份 M1 时代的清单。
-scope_actual = "asm 全局符号与异常桩(trap/sched/cpu) · 描述符表与 CR4/CR3(trap/cpu/mm) · 端口与 MMIO(serial/apic) · 页表遍历(mm) · per-CPU 静态区的裸指针读写(sched/sync/resource/smp/user/cpu) · 内联 asm 的取指/STAC-CLAC(user) · ktest 里的现场读回(main 与 ktests/*) · arch↔sched 回调表(hooks) · 句柄表里那一段连续物理内存的 volatile 字节/双字访问与 `UnsafeCell` 表(driver) · 驱动静态区取句柄(ahci，只剩 5 处，全部是拿句柄不是拿指针) · **ADR-179 新增 4 处 U2**：`capability/handle` 的句柄槽数组从 .bss 改为运行时分配（`SlotArray::allocate` 的 `phys_alloc_above` + 清零循环 + `as_slice`/`as_mut_slice` 的 `from_raw_parts{,_mut}`），指针来源是 MOD_BOOT 的连续帧、长度 MAX_HANDLES、生命周期整个内核、访问都在 RANK_HANDLE(35) 锁内 · 崩溃现场的有界栈走(crash：两处 read_volatile，每处都先过「8 字节对齐 + 内核半区 + 已映射」三关，读回来的值只进记录、不解引用、不参与控制流)"
+scope_actual = "asm 全局符号与异常桩(trap/sched/cpu) · 描述符表与 CR4/CR3(trap/cpu/mm) · 端口与 MMIO(serial/apic) · 页表遍历(mm) · per-CPU 静态区的裸指针读写(sched/sync/resource/smp/user/cpu) · 内联 asm 的取指/STAC-CLAC(user) · ktest 里的现场读回(main 与 ktests/*) · arch↔sched 回调表(hooks) · 句柄表与驱动注册表两座 `UnsafeCell`(driver：`TABLE`/`REGISTRY`，DMA 的 volatile 访问已在 ADR-760 第十三片收进 `MmioWindow`) · 驱动静态区取句柄(ahci，只剩 4 处，全是 `ARM` 的 `UnsafeCell<Option<IrqHandle>>`——`disarm` 要置回 None，`Once` 不适用) · **ADR-179 新增 4 处 U2**：`capability/handle` 的句柄槽数组从 .bss 改为运行时分配（`SlotArray::allocate` 的 `phys_alloc_above` + 清零循环 + `as_slice`/`as_mut_slice` 的 `from_raw_parts{,_mut}`），指针来源是 MOD_BOOT 的连续帧、长度 MAX_HANDLES、生命周期整个内核、访问都在 RANK_HANDLE(35) 锁内 · 崩溃现场的有界栈走(crash：两处 read_volatile，每处都先过「8 字节对齐 + 内核半区 + 已映射」三关，读回来的值只进记录、不解引用、不参与控制流)"
 expires = "M2：按 §2.5 拆出 aurora-arch / aurora-hw / aurora-mm-core 后，本条改为逐 crate 登记"
 
 # ADR-247：独立 capture 内核。所有指针都来自固定 ABI、HHDM 或自家 static；只允许 leader 在 AP 停车后访问。
@@ -316,7 +316,10 @@ U2 = 10
 # 2026-12-14 ADR-760 第十一片：`bus/hw` 拆出 `MmioWindow`（六个标量 accessor 折进
 # 一个宏、外加 `write_each`），U2 7 → 4；`display/frame` 的 7 处全部改走窗口，归 0 并进
 # `[forbid]`。净 −10：848-10=838、U2 210-7=203。
-total = 838
+# 2026-12-14 ADR-760 第十三片：driver/mod 的 9 处 U3（DMA 的 volatile 读写）全部改走
+# `MmioWindow`、driver/ahci 的 `RING` 改 `Once<Ring>`（−5 U4）。净 −14：838-14=824、
+# U3 13-9=4、U4 180-5=175。
+total = 824
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -331,8 +334,8 @@ U1 = 159
 # 2026-12-14 ADR-760 第六片：`Once<T>` 自带 2 处 `MaybeUninit` 访问（归 U2：
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 U2 = 200
-U3 = 13
-U4 = 180
+U3 = 4
+U4 = 175
 U5 = 235
 U6 = 51
 
@@ -383,10 +386,9 @@ U6 = 2
 U1 = 3
 
 [modules."driver/ahci"]
-U4 = 9
+U4 = 4
 
 [modules."driver/mod"]
-U3 = 9
 U4 = 17
 
 [modules."driver/virtio"]

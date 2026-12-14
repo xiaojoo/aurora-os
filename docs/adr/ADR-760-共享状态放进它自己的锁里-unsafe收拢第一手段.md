@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十二片
+### 2.1 已落地的十三片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -432,6 +432,57 @@ impl MmioRegion { pub fn view(&self) -> MmioWindow }
 
 这一片没有改任何内核源码，unsafe 计数不变（**838**）。
 
+**第十三片 DMA 的 volatile 访问改走 `MmioWindow`，`ahci::RING` 进 `Once`**
+
+`driver/mod` 的 26 处里，9 处是 U3：`dma_read8/16/32`、`dma_write8/16/32`、`dma_copy_in`、
+`dma_fill`、`dma_copy_out`。它们的形状和 `bus/hw` 第十一片刚收好的 `MmioWindow` **完全同构**
+——「偏移检查 → 裸地址 → `read_volatile`/`write_volatile`」，连对齐规则都一样（u16 要 2、
+u32 要 4）。区别只是这段内存来自 `dma_alloc` 而不是 `mmio_map`。
+
+所以不是"再造一个抽象"，是**把已有的那个接上去**：
+
+- `bus/hw` 加 `pub(crate) fn MmioWindow::of_mapped(base, len)`，`MmioRegion::view()` 改成调它
+  ——一个构造点，两条来源（MMIO 映射 / DMA 映射）共用同一份实现；
+- `DmaEntry` 加一个 `win: MmioWindow` 字段，`map` 退成纯"存活"角色（drop 解映射、还页框）；
+- 9 个访问器各自那 3 到 6 行（算地址、查对齐、`unsafe {}`）全部换成一行 `e.win.*(off)`。
+  `at()` 留成薄壳：它还在做"整段窗口检查"，只是不再返回裸地址。
+
+**差点漏掉的语义退化（本片唯一的坑）**：`dma_copy_in` / `dma_fill` / `dma_copy_out` 原来是
+**循环外**调一次 `at(e, off, len)`——越界时一个字节都不写、`out` 保持原样。第一版改写把
+`at()` 删了、逐字节调 `write8`（`write8` 自己会查），于是"要么整段、要么不写"退化成
+"写到越界处为止"：一次半张图、一次半个描述符环。函数签名没变、返回的 `Err` 也没变，
+**没有任何测试会红**。修法是把 `at()` 调用加回循环前面——检查变成两次（一次整段、一次
+逐字节），但只有这样才能保住原来那条原子性。
+
+**第二个坑是测试抓到的，不是我想到的**：第一版把 `at()` 从 6 个标量访问器里也删了，
+越界于是报 `DriverError::Access(HwError::OutOfRange)` 而不是原来的
+`DriverError::Denied("偏移落在缓冲区外")`。函数签名没变、返回值都是 `Err`，
+连"拒绝"这件事本身也还在——**但错误变体是契约**：`t_driver_ctx` 的
+`dma_oob = matches!(ctx.dma_read8(d, dma_len), Err(DriverError::Denied(_)))`
+当场红了一条（`run-26288.log`，107/108）。修法同前：`at()` 留在每个访问器最前面，
+窗口只负责 volatile 那一下。
+
+这两处合起来说明一件事：**"换个抽象、行为不变"里的"行为"包含错误变体与失败时的
+副作用范围，而这两样都不写在签名里**。`t_driver_ctx` 的两条断言（越界是 `Denied`、
+`dma_fill` 越界一个字节都不写）恰好各守一头。
+
+`driver/ahci` 的 9 处里 5 处是 `RING: UnsafeCell<Option<Ring>>` + `unsafe impl Sync` +
+三个 `(*RING.0.get()).as_ref()` + 一处赋值。注释写的是"只有 BSP 在 ktest 序列里写一次，
+之后并发只读"——**这正是 `Once<T>` 的契约**，只是第六片之前没有这个原语。`Ring` 的四个
+字段（`DriverCtx`/`MmioHandle`/`DmaHandle`/`Info`）全是 Copy 值，`Once<Ring>: Sync` 自动成立。
+
+剩下 4 处是 `ARM: UnsafeCell<Option<IrqHandle>>`，**没动**：`disarm` 要把值置回 `None`、
+`irq_handle()` 在 ISR 里读，`Once` 的"写一次、之后只读"装不下"会清空"的槽。要收它得先有
+`OnceLock` 那类带 `take` 的类型（未决 §7 第 2 条）。
+
+层间约束这一片只碰了一次：`driver -> once` 是**新边**（`once.allowed_callers` 补 `driver`、
+`driver.dependencies` 补 `once`）。`once.dependencies` 是空的，所以不进 SCC、不触发环内棘轮
+——和第十一片 `display` 那次不同（那次 `once.forbidden_dependencies` 明写 `display`，
+只能把缓存搬到 `bus/hw`）。
+
+读数：**838 → 824**（−9 U3、−5 U4）、U3 13 → 4、U4 180 → 175、内核 src 口径 573 → 559。
+`driver/mod` 的 17 处全是 `TABLE`/`REGISTRY` 两座无锁 `UnsafeCell`（属决策，见 §7 第 1 条）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -567,6 +618,14 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
 - **第十二片（双向 unsafe_scope）**：`check-module-interfaces` 单测通过（10 条补齐后）；
   `check-interface-change` 因 `module-interfaces.toml` 有改动而要求同轮 ADR 改动，
   本节即依据。两条负样本见 §2.1。unsafe 计数不变（838）。
+- **第十三片（DMA 走窗口 + `RING` 进 `Once`）**：默认档 **108/108**（`run-26289.log`，
+  elf `581a3b444bc4`）、`handles` **166/166**（`run-26290.log`，elf `7ba0b7722c4b`）、
+  `fbcon-live` **181/182**（`run-26291.log`，唯一 FAIL 是既有的 `t_kbd_inject`，
+  elf `40d98d82af11`）、`aurora.py check` **56/56、rc=0**（`build/check-driver-20261214.log`）。
+  `check-module-interfaces` 报过一次 `driver.dependencies 不符：源码多 ['once']` —— 补
+  `allowed_callers` 与 `dependencies` 后复绿，这就是 §2.1 里那条新边的门禁依据。
+  `t_driver_ctx` 红过一次（`run-26288.log`，107/108）：DMA 越界从 `Denied` 变成了
+  `Access(OutOfRange)`，见 §2.1 第二个坑。对账：**838 → 824**、U3 13 → 4、U4 180 → 175。
 
 ## 6 迁移与回滚
 

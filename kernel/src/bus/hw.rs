@@ -56,6 +56,16 @@ macro_rules! mmio_scalar {
 }
 
 impl MmioWindow {
+    /// 把一段**已经在页表里**的区间包成窗口：`base..base+len` 可直接按字节访问。
+    ///
+    /// 只在 crate 内使用，两个调用点都由持有映射的类型保证契约：
+    /// `MmioRegion::view()`（`MmioMapping` 在手）与 `driver::DmaEntry`（`Mapping` 在手）。
+    /// **它不验证 `base` 是有效映射**——`u64` 在这里没有类型可依，验证是不可能的；
+    /// 这个类型保证的是**读写不越出 `len`**，不是"地址是对的"。
+    pub(crate) fn of_mapped(base: u64, len: usize) -> Self {
+        Self { base, len }
+    }
+
     pub fn base(&self) -> u64 {
         self.base
     }
@@ -177,7 +187,7 @@ impl MmioRegion {
     /// 取得本区间的一个**可缓存视图**。映射的存活仍由 `self` 决定：
     /// 要让视图活得比 region 久，调用方必须 `mem::forget(self)`（帧缓冲就是这么做）。
     pub fn view(&self) -> MmioWindow {
-        MmioWindow { base: self.base(), len: self.len }
+        MmioWindow::of_mapped(self.base(), self.len)
     }
 
     pub fn read8(&self, off: usize) -> Result<u8, HwError> {
