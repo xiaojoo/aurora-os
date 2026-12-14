@@ -5585,11 +5585,16 @@ pub struct UserProg {
     pub entry: u64,
 }
 
-static PROG: AtomicU64 = AtomicU64::new(0); // 非 0 = 已建好；结构本身放下面那个 cell
-struct ProgCell(core::cell::UnsafeCell<Option<UserProg>>);
-// SAFETY: `init` 只在启动期由 BSP 调一次（与 apic::StateCell 同一条前提），之后只读
-unsafe impl Sync for ProgCell {}
-static PROG_PTR: ProgCell = ProgCell(core::cell::UnsafeCell::new(None));
+/// 脚手架镜像只建一次（ADR-760 第四十一片）。
+///
+/// 原来这里是 `AtomicU64` 标志 + `ProgCell(UnsafeCell<Option<UserProg>>)`：
+/// 一句 `unsafe impl Sync` 加一手 `(*cell.get()).as_ref()`，安全性靠"只在启动期
+/// 单核写一次"这句约定。`Once<T>` 说的是同一件事，但"只有一个写者"由 CAS 保证，
+/// 而不是由注释保证。
+///
+/// 不需要像 ahci 的 `Ring` 那样退回"只快照几个 Copy 字段"：`UserProg` 是五个 `u64`，
+/// `Send + Sync` 自动成立。
+static PROG: crate::once::Once<UserProg> = crate::once::Once::new();
 
 static SYSCALLS_SERVED: AtomicU64 = AtomicU64::new(0);
 static UNKNOWN_NR: AtomicU64 = AtomicU64::new(0);
@@ -5858,9 +5863,8 @@ fn blob(store: u64) -> [u8; 66] {
 /// 而直写路径不需要 SMAP 窗口，于是"内核构造用户内存"与"内核事后读用户内存"分成两条路。
 /// 两条理由与实测现场：§10.7 的 HHDM 那一行、ADR-026 决策一。
 pub fn init() -> Result<&'static UserProg, mm::MmError> {
-    if PROG.load(Ordering::Acquire) != 0 {
-        // SAFETY: 见 ProgCell
-        return Ok(unsafe { (*PROG_PTR.0.get()).as_ref().unwrap() });
+    if let Some(p) = PROG.get() {
+        return Ok(p);
     }
     // 先有落脚页，再建用户任务：`init` 建的镜像不再是 kill 的前提，但它自己也要有
     // 一条"故障时往哪儿跳"的路（顺序在这里没有特例——两条入口做同一件事）。
@@ -5912,17 +5916,22 @@ pub fn init() -> Result<&'static UserProg, mm::MmError> {
         stack_top,
         entry: code_va + CODE_OFF,
     };
-    // SAFETY: 见 ProgCell
-    unsafe {
-        *PROG_PTR.0.get() = Some(p);
-        PROG.store(1, Ordering::Release);
-    }
+    // 入口已经 `get()` 到 None，而本函数只在启动期单核路径上被调 —— 所以这里没有
+    // 第二个写者，`init` 必然成功。
+    //
+    // **为什么用 `debug_assert` 而不是 `log_fatal!` + `exit::boot_invalid`**：
+    // `sched -> diagnostics` 是 ADR-044 棘轮上的**环内边**（只许减不许增，当前登记 11 站），
+    // 而这条边只为一支不可达的分支加站点不划算。`panic = "abort"` 下 panic 走本 crate 的
+    // panic 处理器，同样打一行 `fatal:` 并以 39 退出——停机语义一样，边不涨。
+    // 三档 ktest 跑的是 debug 构建，所以"真有人开第二条初始化路径"会被当场咬住。
+    let published = PROG.init(p);
+    debug_assert!(published.is_ok(), "用户镜像被初始化了第二次");
     // guard 页必须真的没映射，否则"栈溢出"会变成"写到别人的页上"
     if mm::is_mapped(stack_guard) {
         return Err(mm::MmError::AlreadyMapped);
     }
-    // SAFETY: 上面已置 Some
-    Ok(unsafe { (*PROG_PTR.0.get()).as_ref().unwrap() })
+    // 上一行要么自己发布成功、要么别人先发布了 —— 两条路都保证槽里有值。
+    Ok(PROG.get().expect("init 刚返回，槽里必然有值"))
 }
 
 /// 读用户页里的一个槽。**这条路径就是 §10.3 的最小版本**：
@@ -5967,11 +5976,7 @@ pub fn probe_slot_without_window(off: u64) -> Option<u64> {
 }
 
 pub fn prog() -> Option<&'static UserProg> {
-    if PROG.load(Ordering::Acquire) == 0 {
-        return None;
-    }
-    // SAFETY: 见 ProgCell
-    unsafe { (*PROG_PTR.0.get()).as_ref() }
+    PROG.get()
 }
 
 /// `int 0x80` 的内核侧。只读寄存器、不读用户内存 —— M4-1 的参数都在寄存器里，
@@ -6508,10 +6513,23 @@ pub const COPY_MAX: usize = 4096;
 
 /// 内核侧的定长暂存。**只在 `with_vmm_lock` 里面碰**，所以跨 CPU 的串行化由那把锁给出；
 /// 不用 `Vec` 的理由同 `COPY_MAX`。
-struct Scratch(core::cell::UnsafeCell<[u8; COPY_MAX]>);
-// SAFETY: 唯一的读写路径是 `copy_into_scratch`，它整段在 VMM 锁里跑（见该函数）
-unsafe impl Sync for Scratch {}
-static SCRATCH: Scratch = Scratch(core::cell::UnsafeCell::new([0u8; COPY_MAX]));
+///
+/// 以前这是本文件私有的一份 `UnsafeCell<[u8; COPY_MAX]>` + `unsafe impl Sync`，与
+/// `main` 的 `BOOT_PKG_BUF`、`update_gate` 的 `TUF_REGION`、ktest 的两份夹具缓冲是
+/// 同一个形状的第五遍写法。ADR-760 第二十六片把它收进 `crate::scratch::Scratch`，
+/// 本文件是最后一个迁过来的（第四十一片）：`&mut` 只能从 `with` 的闭包里拿到，
+/// "借用不出本次调用"从注释变成编译器检查。
+static SCRATCH: crate::scratch::Scratch<[u8; COPY_MAX]> =
+    crate::scratch::Scratch::new([0u8; COPY_MAX]);
+
+/// 取那块暂存。**被占用只可能是重入** —— 三个调用点整段都在 `with_vmm_lock` 里，
+/// 跨 CPU 已由那把锁串行化，剩下唯一可能是本文件自己重入了自己。这种情况不该编一个
+/// `PtrError` 返回（那一档叫"用户传错了"，这里叫"内核写错了"），直接停机。
+fn with_scratch<R>(f: impl FnOnce(&mut [u8; COPY_MAX]) -> R) -> R {
+    // 不用 `log_fatal!` + `exit::finish`：见 `init` 里那段——`sched -> diagnostics` 是
+    // ADR-044 棘轮上的环内边，只许减不许增。panic 在本 crate 里同样以 39 停机。
+    SCRATCH.with(f).expect("COPY_MAX 暂存被重入")
+}
 
 /// 逐页校验 `[va, va+len)` 能不能被内核访问。三点不显然：
 /// 判据用 `mm::effective_flags`（整条链相与之后的生效位）而不是 `is_mapped`（ADR-026 的教训）；
@@ -6664,22 +6682,23 @@ pub fn poke_pattern_into(va: u64, len: usize) -> Result<usize, PtrError> {
     }
     mm::with_vmm_lock(|| {
         validate_range(va, len as u64, true)?;
-        let buf = unsafe { &mut *SCRATCH.0.get() };
-        for (j, b) in buf[..len].iter_mut().enumerate() {
-            *b = poke_pattern(j);
-        }
-        let mut done = 0usize;
-        while done < len {
-            let at = va + done as u64;
-            let room = (mm::PAGE as u64 - at % mm::PAGE as u64) as usize;
-            let want = room.min(len - done);
-            let got = unsafe { ucopy_to(at as *mut u8, buf.as_ptr().add(done), want) };
-            done += got;
-            if got < want {
-                break;
+        with_scratch(|buf| -> Result<usize, PtrError> {
+            for (j, b) in buf[..len].iter_mut().enumerate() {
+                *b = poke_pattern(j);
             }
-        }
-        Ok(done)
+            let mut done = 0usize;
+            while done < len {
+                let at = va + done as u64;
+                let room = (mm::PAGE as u64 - at % mm::PAGE as u64) as usize;
+                let want = room.min(len - done);
+                let got = unsafe { ucopy_to(at as *mut u8, buf.as_ptr().add(done), want) };
+                done += got;
+                if got < want {
+                    break;
+                }
+            }
+            Ok(done)
+        })
     })
 }
 
@@ -6700,33 +6719,33 @@ pub fn fnv1a_over_pattern(len: usize, f: impl Fn(usize) -> u8) -> u64 {
 /// 以及用例自己拿同一份期望值算一遍作**第二台仪器**（拷贝是不是逐字节准确，
 /// 只看返回值是看不出来的）。
 ///
-/// SAFETY: 那块静态只在**这一次持锁期内**被取用（`&mut` 是在锁*里面*造的，
-/// 不是造好再进锁）——否则另一个 CPU 可能在指针活着的时候写完同一块内存，
-/// 那才是真正的别名问题。
+/// 那块静态只在**这一次持锁期内**被取用（`&mut` 由 `with_scratch` 在锁*里面*借出，
+/// 不是借好再进锁）；现在这条约束由 `Scratch::with` 强制执行，不再只是注释。
 pub fn copy_into_scratch(va: u64, len: usize) -> Result<(usize, u64), PtrError> {
     if len > COPY_MAX {
         return Err(PtrError::TooLong);
     }
     mm::with_vmm_lock(|| {
         validate_range(va, len as u64, false)?;
-        let buf = unsafe { &mut *SCRATCH.0.get() };
-        let mut done = 0usize;
-        while done < len {
-            let at = va + done as u64;
-            let room = (mm::PAGE as u64 - at % mm::PAGE as u64) as usize;
-            let want = room.min(len - done);
-            let got = unsafe { ucopy_from(buf.as_mut_ptr().add(done), at as *const u8, want) };
-            done += got;
-            if got < want {
-                break;
+        with_scratch(|buf| -> Result<(usize, u64), PtrError> {
+            let mut done = 0usize;
+            while done < len {
+                let at = va + done as u64;
+                let room = (mm::PAGE as u64 - at % mm::PAGE as u64) as usize;
+                let want = room.min(len - done);
+                let got = unsafe { ucopy_from(buf.as_mut_ptr().add(done), at as *const u8, want) };
+                done += got;
+                if got < want {
+                    break;
+                }
             }
-        }
-        let mut sum: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in buf[..done].iter() {
-            sum ^= *b as u64;
-            sum = sum.wrapping_mul(0x100_0000_01b3);
-        }
-        Ok((done, sum))
+            let mut sum: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in buf[..done].iter() {
+                sum ^= *b as u64;
+                sum = sum.wrapping_mul(0x100_0000_01b3);
+            }
+            Ok((done, sum))
+        })
     })
 }
 
@@ -6735,10 +6754,7 @@ pub fn copy_into_scratch(va: u64, len: usize) -> Result<(usize, u64), PtrError> 
 /// 与 `trap::probe_page_fault` 同地位、同约束：**只有用例调它**。见 §10.3.1 与 BACKLOG ⑰。
 pub fn probe_copy_from(va: u64, len: usize) -> usize {
     let len = len.min(COPY_MAX);
-    mm::with_vmm_lock(|| {
-        let buf = unsafe { &mut *SCRATCH.0.get() };
-        unsafe { ucopy_from(buf.as_mut_ptr(), va as *const u8, len) }
-    })
+    mm::with_vmm_lock(|| with_scratch(|buf| unsafe { ucopy_from(buf.as_mut_ptr(), va as *const u8, len) }))
 }
 
 /// 从用户内存读一个 `u64`：**校验 → 持 VMM 锁 → 开 SMAP 窗口 → 读 → 立刻关窗口**。

@@ -41609,3 +41609,9 @@ t_handle_dup_quota 按设计 failed）⇒ 同 ELF 清除，记「抖动已清除
 跟着栈走"这个主题无关，且将来 AP 启动路径若要"用现成栈登记一个 idle"可能捡起来。
 真要删：连同它在 `Task` 字面量里那一份 `filled: false` 一起删，顺带核一遍 `guarded: false`
 那条注释是否只服务于它。
+
+**ADR-760 第四十一片实测一条抖动数据点**：handles 档 4 跑 **1 次 HANG**（run-26448）——
+日志停在 `[ktest] next t_user_sse` 之后一行都没有（连 `user-sse: V2 load 前` 都没到，
+即卡在 V1 的 `load`/`wait_for_task`）。同一份 ELF `31132d8e283b` 连跑三次全 PASS
+（run-26449/26451/26452），三档水位逐字节相同。与 ADR-735/736 记的"`t_user_sse` 卡在
+VMM 锁"同族；本片未触及 `load`/VMM 锁。真要治，入口是"谁持有 VMM 锁没放"。

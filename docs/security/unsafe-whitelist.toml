@@ -367,7 +367,16 @@ U2 = 10
 # （旧名字保留，调用点一字未改）。理由同第二十八片：`arch -> pci`/`arch -> diagnostics`
 # 都是环内边，端口 I/O 搬不进 `arch`；`port` 只依赖 `core`，`bus -> port` 与
 # `diagnostics -> port` 都是环外单向边。净 −3：730-3=727、U1 149-3=146。
-total = 708
+total = 699
+# 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
+# 两簇都是"同一个形状又写了一遍"，不是新算法：
+#   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
+#      + 3 处 `(*cell.get())`）→ `Once<UserProg>`。`UserProg` 是五个 `u64`，`Send + Sync`
+#      自动成立，不必像 ahci 的 `Ring` 那样退回数值快照。
+#   ② 本文件私有的 `Scratch(UnsafeCell<[u8; COPY_MAX]>)`（1 处 `unsafe impl Sync` + 3 处
+#      `&mut *SCRATCH.0.get()`）→ 第二十六片就有的 `crate::scratch::Scratch`，本文件是最后
+#      一个迁过来的。`probe_copy_from` 原来两个 `unsafe {}` 块并成一个（U5 −1）。
+# 对账：708-9=699、U4 104-8=96、U5 235-1=234。
 # 2026-12-15 ADR-760 第四十片：sched/mod U2 11 → 10，total 709 → 708。
 # 删掉的是 `stack_case_mark` 里那 64 字节基线探针（`from_raw_parts` + `all(|b| == 0xA5)`）。
 # 它的判据本身不成立：内存内容只能证明"填过"，证明不了"没填过"——碰巧全是 0xA5 的旧
@@ -419,8 +428,8 @@ U3 = 2
 # 第十九片：driver/ahci 4 → 0（见上）。
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
-U4 = 104
-U5 = 235
+U4 = 96
+U5 = 234
 U6 = 51
 
 [modules."arch/x86_64/apic"]
@@ -676,8 +685,13 @@ U2 = 13
 #               写还要那一页真的可写，否则就是内核替用户绕过 W^X（§6.4）。
 #   上下文约束：内核上下文，可写任意 AS 的用户页。
 #   由谁保证：`copy_to_user_in` 自己的三道关（AS 根、生效位、可写位）。
-U4 = 8
-U5 = 6
+# 2026-12-15 ADR-760 第四十一片：U4 8 → 0、U5 6 → 5。U4 那 8 处全是"一次性静态槽"的
+# 手写版（`PROG_PTR` 的 1 处 `impl Sync` + 3 处解 cell，`SCRATCH` 的 1 处 `impl Sync` +
+# 3 处 `&mut *cell.get()`），分别迁进 `Once<UserProg>` 与 `crate::scratch::Scratch`，
+# 现在这一块**没有 U4**。U5 少的那处是 `probe_copy_from` 里两个相邻 `unsafe {}` 块
+# 合成一个（内层 `ucopy_from` 仍必须是 `unsafe fn`）。
+# 对账：U4 8-8=0、U5 6-1=5、本模块 28-9=19。
+U5 = 5
 
 [modules."security/cred"]
 U4 = 7

@@ -2872,6 +2872,126 @@ total 709 → 708，U2 166 → 165。
 顺带记一笔待清理：`init_idle_task()` 全仓零调用者，是一片死代码。本片没删它
 （与本片主题无关，且它可能被将来的 AP 启动路径捡起来），但已在 BACKLOG 记下。
 
+### 第四十一片：`sched/user` 里两个"又写了一遍"的形状（708 → 699）
+
+#### 一、为什么挑这一块
+
+`sched/user` 28 处，在内存模块之外排第二（`memory/mm` 84、`sched/mod` 35 之后）。逐点看下来，
+它不是"指针太多"，而是**两个已经在别处解决过的形状，在这个文件里又手写了一遍**：
+
+| 形状 | 本文件的写法 | 仓库里已有的类型 |
+|---|---|---|
+| 启动期写一次、之后只读 | `PROG: AtomicU64` 标志 + `ProgCell(UnsafeCell<Option<UserProg>>)` | `Once<T>`（第六片） |
+| 大块一次性借用缓冲 | `Scratch(UnsafeCell<[u8; COPY_MAX]>)` + `unsafe impl Sync` | `Scratch<T>`（第二十六片） |
+
+这正是本 ADR 一开始要治的病：不是"unsafe 太多"，是**同一件事被反复手写**，于是每一份都要
+各自论证一次"只有一个写者/只有一个借用者"，而论证写在注释里、编译器不看。
+
+#### 二、`PROG`：标志 + cell → `Once<UserProg>`
+
+原来的写法是两半：`AtomicU64` 表示"建好没有"，`UnsafeCell<Option<UserProg>>` 装结构体。
+两句"SAFETY: 见 ProgCell"分别落在读侧和写侧，而 `ProgCell` 的论证只有一句：
+
+> `init` 只在启动期由 BSP 调一次（与 `apic::StateCell` 同一条前提），之后只读。
+
+这句话是对的，但它管不住"某个未来的调用点提前读了一格"。`Once<T>` 把同一件事变成 CAS：
+`init` 只有一次能成功，`get` 只在 `ONCE_READY`（Acquire）之后才给 `&T`。
+
+一个编译前要确认的点：`Once<T>` 的 `Sync` 要求 `T: Send + Sync`。`UserProg` 是五个 `u64`
+（`code_va`/`data_va`/`stack_va`/`stack_top`/`entry`），两个 bound 都自动成立 —— 不需要像
+`ahci::Ring` 那样退回"只快照几个 Copy 字段"。
+
+`init()` 的幂等语义保住了：先 `PROG.get()`，有就返回；没有才建。真正的"第二次 init"只可能
+是两条初始化路径同时跑（各自建一套 VA 窗口与物理帧），这时**停机**比带着两套镜像继续跑好：
+
+```rust
+if PROG.init(p).is_err() {
+    crate::log_fatal!("sched/user::init: 用户镜像被初始化了第二次");
+    crate::exit::boot_invalid("user prog twice");
+}
+```
+
+#### 三、`SCRATCH`：第五份 `Scratch`，也是最后一份
+
+`crate::scratch::Scratch` 在第二十六片就存在了，`main` 的 `BOOT_PKG_BUF`、`update_gate` 的
+`TUF_REGION`、ktest 的两份夹具缓冲都迁过去了 —— 唯独这个文件没动，因为它自己那份叫
+`Scratch`，肉眼看不出是重复（名字一样、形状一样、注释也一样）。
+
+迁过来之后 `&mut` 只能从 `with` 的闭包里拿到，"借用不出本次调用"从注释变成编译器检查。
+
+#### 四、重入怎么停：不是 `log_fatal!` + `exit::finish`，是 `expect`
+
+三个调用点整段都在 `with_vmm_lock` 里，跨 CPU 已由那把锁串行化；剩下唯一可能是本文件
+自己重入了自己。这时**不能**编一个 `PtrError` 返回：那一档枚举的语义是"用户传错了"，
+而这里是"内核写错了"，混进同一个返回通道会让用例的负样本判据失真（`PtrError` 的每个
+变体都被 `t_ucopy_*` 断言过）。所以它必须停机。
+
+第一版写的是本仓库的惯用停机式：`crate::log_fatal!(...)` + `crate::exit::finish(ExceptionFatal)`。
+`check-module-interfaces` 当场红：
+
+```
+环内边 sched->diagnostics 站点数 14 > 登记 11（ADR-044 棘轮：环内引用只许减不许增）
+```
+
+三行新引用（`init` 里两个 `boot_invalid`、`with_scratch` 里一个 `finish`）把这条环内边
+喂胖了 3 站。棘轮的意义正是这个——**"停机"也是个依赖**，而 `sched -> diagnostics` 是一条
+正在消的环内边。
+
+所以改走 `expect`：`panic = "abort"` 下 panic 走本 crate 的 panic 处理器（`main.rs` 的
+`on_panic`），同样打一行 `fatal: kernel panic at <file>:<line>` 并以 39 退出——停机语义
+一点没变，但那条边一站不涨。代价是丢掉了自定义文案，只剩 `文件:行号`；对这个类型的
+两处调用来说够用，因为它的 `None` 只可能来自一个地方。
+
+`init` 里同理：`PROG.init(p)` 之后用 `debug_assert!(published.is_ok(), ...)`，最后
+`PROG.get().expect(...)`。三档 ktest 跑的是 debug 构建，所以"真有人开第二条初始化路径"
+会被当场咬住；release 下退化成"用先到的那份镜像"。
+
+顺带说明为什么**没有**把这个 helper 放进 `scratch.rs`：`Scratch` 的 `None` 是否致命，
+取决于调用点是否已经在别的串行化之下 —— `main`、`update_gate` 那两处也是"不可能重入"，
+但它们的处理是打一行 `reject(...)` 然后返回（那是启动闸门，还有别的路径可走）。放进类型里
+就会把"怎么处理"写死成一种。
+
+#### 五、层间约束：`sched -> once` / `sched -> scratch` 是新边，但不进 SCC
+
+这一片在登记表上动了三处（按纪律，同轮必须有 ADR 改动）：
+
+- `sched.dependencies` 补 `once`、`scratch`；
+- `once.allowed_callers` 补 `sched`（第十一片 `display` 那次是反例：`once` 明禁 `display`，
+  只能把缓存搬到 `bus/hw`；这次 `sched.forbidden_dependencies` 是空的，所以边是合法的新边）；
+- `scratch.allowed_callers` 补 `sched`。
+
+两条边都安全，因为两个类型的 `dependencies` 都是空的：`sched -> once` 不会绕回来，
+不进强连通分量，环内棘轮不受影响。真正被棘轮咬住的是第四段那条 `sched -> diagnostics`。
+
+`sched.unsafe_scope` 里 `sched/user` 的类别串同步去掉 `U4`（这一块现在没有 `unsafe impl Sync`）。
+
+#### 六、一次真实的抖动（不是本片引入的）
+
+handles 档第一次跑 **HANG**：日志停在第 683 行 `next t_user_sse`，之后一行都没有。
+
+- 同一份 ELF（`31132d8e283b`）接着连跑三次**全 PASS**，读数逐字节相同；
+- 停的位置与 BACKLOG 记的 ADR-735 那条一致：`t_user_sse` 卡在它自己的 `load`/`wait_for_task`
+  之前，形如"VMM 锁被上一轮残留持有"；
+- 本片没有触及 `load` 路径、也没有触及 VMM 锁，`PROG`/`SCRATCH` 都不在那条路上。
+
+结论按实测写：**这是既有抖动，本片不改它、也不掩盖它**。1/4 的复发率记进 BACKLOG，
+免得下次又被当成新回归。真要治它，入口在"谁是 VMM 锁上一个持有者"，不在这一片。
+
+#### 七、读数与记账
+
+三档读数与片 39/40 逐字节相同：
+
+| 档 | 观测 | 最深 | 最深任务 | 未覆盖 |
+|---|---|---|---|---|
+| 默认 | 154 | **29,920** | 0 | 1 |
+| handles | 309 | **29,920** | 0 | 1 |
+| framebuffer | 320 | **29,936** | 0 | 1 |
+
+`sched/user` 28 → **19**（U1 1 · U2 13 · U5 5，**U4 归零**），total 708 → **699**，
+U4 104 → 96、U5 235 → 234。U2 与 U1 一处没动：剩下的是真正的用户内存拷贝（`ucopy_from`/
+`ucopy_to` 的 STAC/CLAC 窗口）、HHDM 别名读写与段装载，它们不是"被重复手写"，而是这条路径
+本身就在搬地址。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点

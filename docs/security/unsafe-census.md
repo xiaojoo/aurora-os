@@ -5,8 +5,15 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 708 处。U1 151 · U2 165 · U3 2 · U4 104 · U5 235 · U6 51
+总计 699 处。U1 151 · U2 165 · U3 2 · U4 96 · U5 234 · U6 51
 
+> **2026-12-15（ADR-760 第四十一片）：`sched/user` 28 → 19（U4 8 → 0、U5 6 → 5），总计 708 → 699。**
+> 两簇都是"同一个形状在本文件里又写了一遍"：`PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`
+> 迁进 `Once<UserProg>`（1 处 `unsafe impl Sync` + 3 处解 cell），本文件私有的
+> `Scratch(UnsafeCell<[u8; COPY_MAX]>)` 迁进第二十六片就有的 `crate::scratch::Scratch`
+> （1 处 `unsafe impl Sync` + 3 处 `&mut *cell.get()`）。`probe_copy_from` 里两个相邻
+> `unsafe {}` 块并成一个，U5 −1。对账：708−9=699、U4 104−8=96、U5 235−1=234。
+>
 > **2026-12-15（ADR-760 第四十片）：`sched/mod` U2 11 → 10，总计 709 → 708。**
 > 删掉的是 `stack_case_mark` 里那段 64 字节基线探针（`from_raw_parts` + `all(|b| b == 0xA5)`）。
 > 探针的判据本身不成立：内存内容只能证明「填过」，证明不了「没填过」 —— 碰巧全是 0xA5 的
@@ -1100,32 +1107,25 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U2 | 923 | `let got = unsafe { core::slice::from_raw_parts(phys.via_hhdm().0 as *const u8, take) }; if got != &want[..take` |
-| U4 | 2769 | `unsafe impl Sync for ProgCell {} static PROG_PTR: ProgCell = ProgCell(core::cell::UnsafeCell::new(None)); ` |
-| U2 | 2860 | `unsafe { core::ptr::write_bytes(f.base().via_hhdm().0 as *mut u8, 0, mm::PAGE); core::ptr::write_volatile(` |
-| U4 | 2950 | `return Ok(unsafe { (*PROG_PTR.0.get()).as_ref().unwrap() }); } // 先有落脚页，再建用户任务：`init` 建的镜像不再是 kill 的前提，但它自己也要有` |
-| U2 | 2974 | `unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), cf.base().via_hhdm().0 as *mut u8, bytes.len()); // 三个` |
-| U4 | 3003 | `unsafe { *PROG_PTR.0.get() = Some(p); PROG.store(1, Ordering::Release);` |
-| U4 | 3012 | `Ok(unsafe { (*PROG_PTR.0.get()).as_ref().unwrap() }) } ` |
-| U4 | 3061 | `unsafe { (*PROG_PTR.0.get()).as_ref() } } ` |
-| U4 | 3353 | `unsafe impl Sync for Scratch {} static SCRATCH: Scratch = Scratch(core::cell::UnsafeCell::new([0u8; COPY_MAX])` |
-| U5 | 3399 | `let got = unsafe { ucopy_from(dst.as_mut_ptr().add(done), at as *const u8, want) }; done += got; if got < want` |
-| U5 | 3426 | `let got = unsafe { ucopy_to(at as *mut u8, src.as_ptr().add(done), want) }; done += got; if got < want {` |
-| U2 | 3480 | `unsafe { let kva = mm::PhysAddr(pa + (at % pg)).via_hhdm(); core::ptr::write_volatile(kva.0 as *mut u8, src[do` |
-| U4 | 3507 | `let buf = unsafe { &mut *SCRATCH.0.get() }; for (j, b) in buf[..len].iter_mut().enumerate() { *b = poke_patter` |
-| U5 | 3516 | `let got = unsafe { ucopy_to(at as *mut u8, buf.as_ptr().add(done), want) }; done += got; if got < want {` |
-| U4 | 3552 | `let buf = unsafe { &mut *SCRATCH.0.get() }; let mut done = 0usize; while done < len {` |
-| U5 | 3558 | `let got = unsafe { ucopy_from(buf.as_mut_ptr().add(done), at as *const u8, want) }; done += got; if got < want` |
-| U5 | 3579 | `let buf = unsafe { &mut *SCRATCH.0.get() }; unsafe { ucopy_from(buf.as_mut_ptr(), va as *const u8, len) } })` |
-| U5 | 3580 | `unsafe { ucopy_from(buf.as_mut_ptr(), va as *const u8, len) } }) }` |
-| U1 | 3606 | `unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) f, options(nomem, preserves_flags)) }; f & (1 << 18) !=` |
-| U2 | 3733 | `unsafe { core::ptr::write_bytes(fill as *mut u8, 0, mm::PAGE) }; if copy > 0 { let at = seg.offset + page_in_s` |
-| U2 | 3741 | `unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), fill as *mut u8, copy) }; } }` |
-| U2 | 3765 | `unsafe { core::ptr::write_volatile(sf.base().via_hhdm().0 as *mut u64, 0) }; let m = mm::map(VirtAddr(stack_va` |
-| U2 | 3838 | `unsafe { core::ptr::write_bytes(fill as *mut u8, 0, mm::PAGE) }; if copy > 0 { let at = seg.offset + page_in_s` |
-| U2 | 3845 | `unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), fill as *mut u8, copy) }; } // `aspace_map_slot` 收的是**帧号` |
-| U2 | 3879 | `unsafe { core::ptr::write_bytes(stack_frames.base().via_hhdm().0 as *mut u8, 0, 8 * mm::PAGE) }; let mut pas: ` |
-| U2 | 3986 | `let b = unsafe { let kva = mm::PhysAddr(pa + (at % pg)).via_hhdm(); core::ptr::read_volatile(kva.0 as *const u` |
+| U2 | 980 | `let raw = unsafe { core::slice::from_raw_parts(frame as *const _ as *const u8, frame_bytes as usize) };` |
+| U2 | 1056 | `unsafe { &*(buf.as_ptr() as *const crate::arch::x86_64::trap::TrapFrame) }; frame.r15 = saved.r15; frame.r14 = saved.r14;` |
+| U2 | 2319 | `let got = unsafe { core::slice::from_raw_parts(phys.via_hhdm().0 as *const u8, take) }; if got != &want[..take] { let mut k = 0usize;` |
+| U2 | 5778 | `unsafe { core::ptr::write_bytes(f.base().via_hhdm().0 as *mut u8, 0, mm::PAGE); core::ptr::write_volatile(` |
+| U2 | 5891 | `unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), cf.base().via_hhdm().0 as *mut u8, bytes.len()); // 三个槽先填"没写过"的哨兵，用例才能区分"用户真写了"与"页本来就是 0"` |
+| U5 | 6582 | `let got = unsafe { ucopy_from(dst.as_mut_ptr().add(done), at as *const u8, want) }; done += got; if got < want {` |
+| U5 | 6609 | `let got = unsafe { ucopy_to(at as *mut u8, src.as_ptr().add(done), want) }; done += got; if got < want {` |
+| U2 | 6663 | `unsafe { let kva = mm::PhysAddr(pa + (at % pg)).via_hhdm(); core::ptr::write_volatile(kva.0 as *mut u8, src[done]);` |
+| U5 | 6699 | `let got = unsafe { ucopy_to(at as *mut u8, buf.as_ptr().add(done), want) }; done += got; if got < want {` |
+| U5 | 6741 | `let got = unsafe { ucopy_from(buf.as_mut_ptr().add(done), at as *const u8, want) }; done += got; if got < want {` |
+| U5 | 6762 | `mm::with_vmm_lock(\|\| with_scratch(\|buf\| unsafe { ucopy_from(buf.as_mut_ptr(), va as *const u8, len) })) }` |
+| U1 | 6787 | `unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) f, options(nomem, preserves_flags)) }; f & (1 << 18) != 0 }` |
+| U2 | 6936 | `unsafe { core::ptr::write_bytes(fill as *mut u8, 0, mm::PAGE) }; if copy > 0 { let at = seg.offset + page_in_seg * mm::PAGE as u64;` |
+| U2 | 6944 | `unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), fill as *mut u8, copy) }; } }` |
+| U2 | 6968 | `unsafe { core::ptr::write_volatile(sf.base().via_hhdm().0 as *mut u64, 0) }; let m = mm::map(VirtAddr(stack_va), sf, PageFlags::USER_RW).map_err(LoadError::Mm)?; owned.push(m).map_err(LoadError::Mm)?;` |
+| U2 | 7051 | `unsafe { core::ptr::write_bytes(fill as *mut u8, 0, mm::PAGE) }; if copy > 0 { let at = seg.offset + page_in_seg * mm::PAGE as u64;` |
+| U2 | 7058 | `unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), fill as *mut u8, copy) }; } // `aspace_map_slot` 收的是**帧号**不是物理地址（它自己乘 PAGE，见 mm.rs 的` |
+| U2 | 7092 | `unsafe { core::ptr::write_bytes(stack_frames.base().via_hhdm().0 as *mut u8, 0, 8 * mm::PAGE) }; let mut pas: [u64; 8] = [0; 8]; for j in 0..7u64 {` |
+| U2 | 7199 | `let b = unsafe { let kva = mm::PhysAddr(pa + (at % pg)).via_hhdm(); core::ptr::read_volatile(kva.0 as *const u8)` |
 
 ### security/cred
 

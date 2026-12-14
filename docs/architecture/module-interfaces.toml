@@ -527,6 +527,11 @@ allowed_callers = ["integration", "storage"]
 dependencies = [
   "arch", "boot", "capability", "diagnostics", "display", "driver", "input", "memory", "pci",
   "security", "storage", "sync", "time", "network",
+  # ADR-760 第四十一片：`sched/user` 的两处手写槽换成现成类型 ——
+  # `PROG`（AtomicU64 标志 + UnsafeCell<Option<UserProg>>）→ `once::Once<UserProg>`；
+  # 本文件私有的 `Scratch(UnsafeCell<[u8; COPY_MAX]>)` → `scratch::Scratch`。
+  # 两者 `dependencies` 都是空的，所以这两条边不进 SCC、不触发环内棘轮。
+  "once", "scratch",
 ]
 forbidden_dependencies = []
 known_violations = []
@@ -534,7 +539,7 @@ context = ["KERNEL", "IRQ_OFF", "ISR_TOP"]
 error_classes = ["A", "B", "D"]
 resource_ownership = "任务槽位、每 CPU 运行队列、当前任务与 CPU 归属、任务状态、任务拥有的映射集合、退出与待回收状态；进程与 Job 记录（定长表、僵尸期保留到被收走）。"
 error_policy = "创建失败 → MmError；非法槽位 → false/None；退出与延迟回收不返回业务错误，账目不平 → FAIL/L4。"
-unsafe_scope = ["sched/mod:U1,U2,U4", "sched/proc:U4", "sched/user:U1,U2,U4,U5"]
+unsafe_scope = ["sched/mod:U1,U2,U4", "sched/proc:U4", "sched/user:U1,U2,U5"]
 test_targets = ["t_preempt_round_robin", "t_task_stack_guard", "t_task_exit", "t_user_roundtrip", "t_elf_container", "t_elf_load_run", "t_user_pointer_checks", "t_copy_user", "t_syscall_fastpath", "t_proc_job_wait", "t_q2_workload_slots"]
 status = "部分落地"
 
@@ -592,7 +597,7 @@ owner = "sync"
 layer = "core"
 source_modules = ["once"]
 public_api = ["once::Once"]
-allowed_callers = ["pci", "network", "driver", "arch", "storage", "integration", "sync"]  # ADR-760 十三：ahci 的 RING 进 Once；二十五：main 的 MP_SNAP；三十七：sync 的 WAIT_OPS
+allowed_callers = ["pci", "network", "driver", "arch", "storage", "integration", "sync", "sched"]  # ADR-760 十三：ahci 的 RING 进 Once；二十五：main 的 MP_SNAP；三十七：sync 的 WAIT_OPS；四十一：sched/user 的 PROG
 dependencies = []
 forbidden_dependencies = ["storage", "display", "input", "sched", "network"]
 known_violations = []
@@ -626,7 +631,7 @@ owner = "integration"
 layer = "core"
 source_modules = ["scratch"]
 public_api = ["scratch::Scratch"]
-allowed_callers = ["integration"]  # ADR-760 二十六：main 的 BOOT_PKG_BUF、update_gate 的 TUF_REGION；ktests 不计入（见注释）
+allowed_callers = ["integration", "sched"]  # ADR-760 二十六：main 的 BOOT_PKG_BUF、update_gate 的 TUF_REGION；四十一：sched/user 的 COPY_MAX 暂存；ktests 不计入（见注释）
 dependencies = []
 forbidden_dependencies = ["storage", "display", "input", "sched", "network", "sync"]
 known_violations = []
