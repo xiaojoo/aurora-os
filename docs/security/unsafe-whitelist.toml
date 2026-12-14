@@ -322,7 +322,11 @@ U2 = 10
 # 2026-12-14 ADR-760 第十八片：driver/mod 的 `TABLE` 与 `REGISTRY` 两座
 # `UnsafeCell` 合成 `IrqSpinLock`（新等级 `RANK_DRIVER_TABLE=45`），17 处清零。
 # 净 −17：799-17=782、U4 151-17=134。
-total = 782
+# 2026-12-14 ADR-760 第十九片：driver/ahci 的 `ARM`（4 处，`UnsafeCell<Option<IrqHandle>>`）
+# 改成一个 `AtomicU64` 的打包/解包（gen|slot|vector，0 作 None 哨兵）。4 处清零之后
+# `driver/mod.rs` 顶部的 `#![forbid(unsafe_code)]` 才加得上（它管整棵 driver 树）。
+# 净 −4：782-4=778、U4 134-4=130。
+total = 778
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -340,7 +344,8 @@ U2 = 199
 U3 = 4
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
-U4 = 134
+# 第十九片：driver/ahci 4 → 0（见上）。
+U4 = 130
 U5 = 235
 U6 = 51
 
@@ -389,9 +394,6 @@ U6 = 2
 
 [modules."diag/serial"]
 U1 = 3
-
-[modules."driver/ahci"]
-U4 = 4
 
 [modules."filesystem/aurorafs"]
 # **ADR-403**：提交用的静态操作区 `commit_scratch()`。
@@ -674,6 +676,9 @@ files = [
   # 这一条的分量比前几条重：被收掉的是"ISR 里也要读的那张表"——
   # 它证明了锁本身能在中断上下文里取，而不只是任务上下文。
   "kernel/src/irq/mod.rs",
+  # ADR-760 第十九片：`ARM` 收进 `AtomicU64` 之后，这条属性覆盖**整棵 driver 树**
+  # （mod/ahci/virtio/nvme/xhci 五文件全 0）。第十八片时它加不上，就是因为子模块还有 4 处。
+  "kernel/src/driver/mod.rs",
 ]
 
 # **为什么还有一个 `[deny]` 档**：`block_io.rs` 里有一条 `crate::ktest!` 注册，宏展开的

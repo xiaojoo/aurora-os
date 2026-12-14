@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 782 处。U1 159 · U2 199 · U3 4 · U4 134 · U5 235 · U6 51
+总计 778 处。U1 159 · U2 199 · U3 4 · U4 130 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -62,19 +62,30 @@
 > **这一片没能加 `#![forbid(unsafe_code)]`**：`mod.rs` 上的 inner attribute 管着整个
 > `driver` 模块树，会把 `ahci.rs` 那 4 处 `ARM` 一起判死（实测 4+2 条错）。属性要等 ahci 清零。
 > 对账：799−17=782；U4 151−17=134。
+>
+> **2026-12-14（ADR-760）第十九刀：`driver/ahci` 清零 —— `driver` 整棵树进 forbid**：
+> `ARM: ArmCell(UnsafeCell<Option<IrqHandle>>)` + `unsafe impl Sync`，`arm_irq` 写、
+> `irq_handle` 读（含顶半）、`disarm_irq_for_test` 置回 `None`。
+> 句柄只有三个整数，所以整件事退化成**一个 `AtomicU64` 的打包/解包**
+> （`[63:32] gen | [31:8] slot | [7:0] vector`，`0` 作 `None` 哨兵——世代号从 1 起永不为 0）。
+> 顶半读它不再需要锁、不需要 rank，也不会与写方互等。4 处清零。
+> **更重要的是它解掉了第十八片那个死结**：`driver/mod.rs` 的 `#![forbid(unsafe_code)]`
+> 管整棵模块树，之前加不上就是因为这 4 处。现在加上了，`mod/ahci/virtio/nvme/xhci`
+> 五个文件一起被这条属性守着。
+> 对账：782−4=778；U4 134−4=130。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 199 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 134 |
+| U4 | 并发共享状态与 UnsafeCell | 130 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：461 处（产品路径 398 + ktests 63）。
-> 这份分解与上表对得上：782 − 321（`user/*`）− 63（`ktests`）= 398。
+> 仅 `kernel/src` 的口径要另算：457 处（产品路径 394 + ktests 63）。
+> 这份分解与上表对得上：778 − 321（`user/*`）− 63（`ktests`）= 394。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -348,16 +359,27 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 锁等级 `RANK_GROW(4)` 与 `new_isr_taken` 一个字没动 —— 那两条注释记着 ADR-213 的实测
 （第一版用 `RANK_BLOCK(37)`，而 `bring_up` 在持锁时调 `alloc_dma` 取 VMM(20) ⇒
 `L4 sync: 锁序违规，外层 rank=37 本次 rank=20` ⇒ 整机 39）。
-### driver/ahci
+**driver/ahci —— 已清零（第十九刀）**
 
-`RING` 已改 `Once<Ring>`（第十三片）；剩 4 处全是 `ARM: UnsafeCell<Option<IrqHandle>>`——它要 `disarm` 把值置回 `None`、且 `irq_handle()` 在 ISR 里读，`Once` 的「写一次、之后只读」契约装不下「会清空」的槽。
+4 处全是同一个东西：`ARM: ArmCell(UnsafeCell<Option<IrqHandle>>)` + `unsafe impl Sync`。
+其中一处是 `arm_irq` 里的 `*ARM.0.get() = Some(h)`，一处是 `irq_handle()` 的读
+（**顶半也走这条**），一处是 `disarm_irq_for_test` 的置 `None`。
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 1017 | `unsafe impl Sync for ArmCell {} static ARM: ArmCell = ArmCell(UnsafeCell::new(None));` |
-| U4 | 1077 | `unsafe { *ARM.0.get() = Some(h) }; Ok(h.vector) }` |
-| U4 | 1141 | `unsafe { *ARM.0.get() } }` |
-| U4 | 1158 | `unsafe { *ARM.0.get() = None }; }` |
+这个形状 `Once` 装不下（`disarm` 要把值抹掉），但它也不需要锁：
+`IrqHandle` 只有三个整数，整件事退化成**一个 `AtomicU64` 的打包/解包**：
+
+```
+[63:32] gen | [31:8] slot | [7:0] vector
+```
+
+`0` 作 `None` 的哨兵，依据是 `irq::Table::fresh_gen` 从 1 起、永不为 0
+（`if g + 1 == 0 { 1 }`）。写用 `Release`、读用 `Acquire`——顶半读到的必须是一整份句柄，
+不能是"新 slot 配旧 gen"那种半新半旧。
+
+**这一片真正解掉的是第十八片那个死结**：`driver/mod.rs` 的 `#![forbid(unsafe_code)]`
+管整棵模块树，之前加不上就是因为这 4 处；现在加上了，`mod/ahci/virtio/nvme/xhci`
+五个文件一起被守着。这也是这一系列里**第一个"整棵子树"级的 forbid**，前十八片全是单文件。
+
 **driver/mod —— 已清零（第十八刀）**
 
 两座 `UnsafeCell`，都没锁，都写了 `unsafe impl Sync`，理由都是「只在 BSP 的驱动初始化与

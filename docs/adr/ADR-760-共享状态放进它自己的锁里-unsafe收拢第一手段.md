@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十八片
+### 2.1 已落地的十九片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -718,6 +718,46 @@ for e in buf[..n].iter().flatten() { ... (e.probe)(dev) ... }
 读数：**799 → 782**（U4 151 → 134）。`driver` 只剩 `ahci` 的 4 处 `ARM`
 （`UnsafeCell<Option<IrqHandle>>`，要 `disarm` 置回 `None`，`Once` 装不下）。
 
+**第十九片 `driver/ahci` 清零（4 → 0）：一个整数句柄，`AtomicU64` 就够了**
+
+```rust
+struct ArmCell(UnsafeCell<Option<IrqHandle>>);
+// SAFETY: 只有 BSP 在 ktest 序列里写（arm_irq），读方是任务上下文与顶半——
+// 顶半只读句柄里的向量号，而写发生在没有中断可来之前（enable 位还没置上）
+unsafe impl Sync for ArmCell {}
+static ARM: ArmCell = ArmCell(UnsafeCell::new(None));
+```
+
+这个形状 `Once` 装不下：`disarm_irq_for_test` 要把值**抹掉**，而 `Once` 的契约是"写一次、
+之后只读"。按 §2.2 的分流表它该归哪一类？哪一类都不归——它不需要锁，也不需要 `Once`。
+
+`IrqHandle` 只有三个整数（`slot: u16`、`gen: u32`、`vector: u8`），所以整件事可以退化成
+**一个 `AtomicU64` 的打包/解包**：
+
+```
+[63:32] gen | [31:8] slot | [7:0] vector
+```
+
+`0` 作 `None` 的哨兵，依据是 `irq::Table::fresh_gen` 从 1 起、永不为 0
+（`if g + 1 == 0 { 1 }`）——这条前提原本只是那张表的一个实现细节，现在被这里依赖了，
+所以两处注释互相指了一下。写用 `Release`、读用 `Acquire`：顶半读到的必须是一整份句柄，
+不能是"新 slot 配旧 gen"那种半新半旧。
+
+**这一片真正解掉的是第十八片那个死结。** `driver/mod.rs` 的 `#![forbid(unsafe_code)]`
+管整棵模块树，第十八片时加不上就是因为这 4 处。现在加上了：
+
+```rust
+// 第十九片：这条属性管的是整个 driver 模块树，不是这一个文件。
+// 第十八片时它加不上——ahci.rs 还有 4 处 ARM。
+#![forbid(unsafe_code)]
+```
+
+`mod/ahci/virtio/nvme/xhci` 五个文件一起被这条属性守着。这是 ADR-760 里
+**第一个"整棵子树"级的 forbid**，前十八片全是单文件——这条属性放在 `mod.rs` 上
+比放在五个叶子文件上多一层保证：**新增一个 `driver/xxx.rs` 子模块，它自动被管住**。
+
+读数：**782 → 778**（U4 134 → 130）。`driver` 整棵树 0 处。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -920,6 +960,47 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   变成 `6966f25eddf2`——**行尾进得了二进制**（debug info 里带源文件），所以五个 sha
   全部重跑了一遍。上面写的是 CRLF 版的读数。
 
+**第十九片 `driver/ahci` 清零（4 → 0）：`forbid` 从"加不上"变成"管整棵树"**
+
+4 处 `ARM` 改成一个 `AtomicU64` 的打包/解包（形状见 §2.1）。这一片真正要验的不是那三行
+位段运算，是**第十八片那句"加不上"的注释终于可以换成属性本身**：
+
+```rust
+#![forbid(unsafe_code)]   // 在 driver/mod.rs 上，管 mod/ahci/virtio/nvme/xhci
+```
+
+加之前先单独试过：只把 `ahci.rs` 的 4 处清零、不碰 `mod.rs`，`driver` 树就是干净的；
+但**属性的价值不在"今天干净"，在"明天不会脏"**。所以这一片的验收标准是
+"在 `mod.rs` 上加 `forbid` 后八档全绿"，而不是"census 少了 4"。
+
+八档实测（`driver` 五文件全 0、`forbid` 在位）：
+
+| 档 | 结果 | ELF |
+| --- | --- | --- |
+| 默认 | 108/108 | `b2b6a0fbbcf1` |
+| `--features handles` | 166/166 | `7ec3d0f23ab0` |
+| `--features ahci-scratch` | 117/117 | `bd44f6f1d051` |
+| `--features irq-affinity-probe` | 109/109 | `116524b575a1` |
+| `--features fbcon-live` | 181/182 | `42c91974198f` |
+| `--features virtio-blk` | 115/115 | `a14385685fe0` |
+| `--features nvme` | 115/115 | `54d72a0414f3` |
+| `--features xhci` | 108/108 | `598b63325723` |
+
+`fbcon-live` 的唯一 FAIL 仍是 `t_kbd_inject`（宿主 `sendkey` 注入通路的既有问题，无 ADR），
+与第十八片同一条，不是这一片引入的。
+
+**为什么默认档的 ELF 也变了**（`03c6f7ab9aa5` → `b2b6a0fbbcf1`）：`ahci.rs` 是默认档
+就编译的文件，`forbid` 属性本身不生成代码，但源码文本进了 debug info。这和第十四片
+"行尾进得了二进制"是同一条机理——**判"改动隔离"要看 `#[cfg(feature)] mod x;` 在不在，
+不能看改动大小**。
+
+一条值得记的结构差异：`forbid` 放在 `mod.rs` 上，与放在五个叶子上，今天的效果一样，
+**明天的效果不一样**。新增 `driver/foo.rs` 时，前者自动被管住，后者默认没人管。
+这是 §3 方案 5（分 crate + 服务层 `forbid`）在本仓的第一个预演——
+它证明"属性放在模块根上"这件事本身就能当棘轮用。
+
+对账：**782 → 778**、U4 134 → 130。内核 src 461 → 457（产品 398 → 394）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -944,7 +1025,9 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
    - `sched/mod`、`memory/mm`、`arch/trap`：硬约束 1 禁改。
    已清的：`filesystem/*`（四块全 0）、`time/timer`、`network/socket`（U4 0，整文件 forbid）、
     `bus/acpi`（U4 0）、`bus/pci`（U4 0）、`irq/mod`（第十七片，9 → 0）、`display/frame`（15 → 7，剩 7 处 MMIO volatile，
-   归方案 2 的 `Mmio<T>`，见下面第 3 条）。
+   归方案 2 的 `Mmio<T>`，见下面第 3 条）、**`driver/*` 整棵树**（第十八片 `mod` 17 → 0、
+   第十九片 `ahci` 4 → 0；`driver/mod.rs` 上有 `#![forbid(unsafe_code)]`，管五个文件，
+   新增子模块自动被管——这是本 ADR 唯一一处"子树级"清零）。
 2. **`Once<T>` 已落地并有并发证据（第七片），但 `PerCpu<T>` 还没有**：`arch/x86_64/smp`（12）
    与 sched/apic 的每 CPU 状态等它。`Once<T>` 的并发语义现在由 `crates/host-once` 的七条用例
    在 miri 下守着（含一条能抓住 `Relaxed` 发布的读者自旋用例，见 §2.1）。`PerCpu<T>` 搬不进

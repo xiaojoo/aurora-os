@@ -18,11 +18,11 @@
 //! 一起长——先把没人调的签名摆在这里，就是把手册的目录当成实现（BACKLOG 记着）。
 //! `request_irq` 已在 M5-g② 兑现（调用者是 AHCI），所以它出现在下面而不是这里。
 
-// 第十八片（ADR-760）：本文件已一处 unsafe 都没有，但**这里不能加
-// `#![forbid(unsafe_code)]`** —— `mod.rs` 上的 inner attribute 作用于**整个模块树**，
-// 会把 `driver/ahci.rs` 那 4 处 `ARM` 一起判死（实测：加上之后 cargo check 直接报
-// 4 条 `usage of an unsafe block` + 2 条 `implementation of an unsafe trait`）。
-// 等 ahci 的 `ARM` 也清零，这条属性才能加，而且要加在 ahci 清完之后。
+// 第十九片（ADR-760）：这条属性管的是**整个 `driver` 模块树**，不是这一个文件。
+// 第十八片时它加不上——`ahci.rs` 还有 4 处 `ARM`（实测 4 条 `usage of an unsafe block`
+// + 2 条 `implementation of an unsafe trait`）。把 `ARM` 改成一个 `AtomicU64`
+// 打包/解包之后，`driver/` 下四个实现文件（mod/ahci/virtio/nvme/xhci）全为 0。
+#![forbid(unsafe_code)]
 
 use crate::arch::x86_64::apic;
 use crate::hw::{self, HwError, MmioRegion, MmioWindow};

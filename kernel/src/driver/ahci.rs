@@ -19,7 +19,6 @@
 //! `drivers/ata/ahci.h`、**本机 QEMU 11.1.0 的 `hw/ide/ahci.c`**（就是我要驱动的那台设备）。
 //! 三处不一致的地方在 ADR-029 里逐条记了以谁为准、为什么。
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::acpi::Madt;
@@ -1011,11 +1010,33 @@ pub fn irq_gates() -> Result<(u32, u32, u32), AhciError> {
 /// 为什么单独一格而不塞进 `Ring`：`Ring` 的不变量是"`init` 里写一次、之后只读"，
 /// 而中断接入是**另一件事的前置**（要有 APIC 状态），它发生的时刻比 `init` 晚、
 /// 次数也比 `init` 少（幂等）。把两者做成一格，就会有人为了在 `init` 里接中断而放宽那条不变量。
-struct ArmCell(UnsafeCell<Option<IrqHandle>>);
-// SAFETY: 只有 BSP 在 ktest 序列里写（`arm_irq`），读方是任务上下文与顶半——
-// 顶半只读句柄里的向量号，而写发生在没有中断可来之前（enable 位还没置上）。
-unsafe impl Sync for ArmCell {}
-static ARM: ArmCell = ArmCell(UnsafeCell::new(None));
+/// **ADR-760 第十九片**：原来是 `ArmCell(UnsafeCell<Option<IrqHandle>>)` + `unsafe impl Sync`。
+///
+/// 句柄只有三个整数（`slot: u16`、`gen: u32`、`vector: u8`），所以整件事可以退化成
+/// **一个 `AtomicU64` 的打包/解包**——读方（任务上下文与顶半）不再取锁、不需要 rank，
+/// 也不会与 `arm_irq`/`disarm_irq_for_test` 产生任何形式的互等。
+///
+/// 哨兵用 `0`：世代号由 `irq::Table::fresh_gen` 发，从 1 起、永不为 0，所以"整字为 0"
+/// 与"没有句柄"是一一对应的。这条前提写在 `fresh_gen` 的实现里（`if g + 1 == 0 { 1 }`）。
+///
+/// 位段：`[63:32] gen | [31:8] slot | [7:0] vector`。`slot` 只用到低 16 位，
+/// 中间那 8 位恒 0 —— 留着是为了解包时不必区分 `slot` 的实际宽度。
+static ARM: AtomicU64 = AtomicU64::new(0);
+
+fn pack(h: IrqHandle) -> u64 {
+    (u64::from(h.gen) << 32) | (u64::from(h.slot) << 8) | u64::from(h.vector)
+}
+
+fn unpack(v: u64) -> Option<IrqHandle> {
+    if v == 0 {
+        return None;
+    }
+    Some(IrqHandle {
+        gen: (v >> 32) as u32,
+        slot: ((v >> 8) & 0xFFFF) as u16,
+        vector: (v & 0xFF) as u8,
+    })
+}
 
 /// 把这颗控制器的完成通知接到中断上。**四步一步不许少，也不许改顺序**：
 /// ① 先把前置要齐（APIC 状态：消息目的地是 BSP 的 LAPIC id，没有它就算不出那三个 DWORD）；
@@ -1073,8 +1094,9 @@ pub fn arm_irq(m: &Madt) -> Result<u8, AhciError> {
         ghc | REG_GHC_IE, ghc_back, (ghc_back >> 1) & 1, num, ie | 1, ie_back, ie_back & 1,
         r32(port_off(num, P_IS))?
     );
-    // SAFETY: 见 ArmCell；此刻 enable 位刚置上，之前没有中断可来，所以没有并发写者
-    unsafe { *ARM.0.get() = Some(h) };
+    // `Release`：发布的是"这个句柄已经完整写进那个字"，读方用 `Acquire` 配它。
+    // 顶半只读 `vector`，但它读到的必须是一整份句柄，不能是半旧半新。
+    ARM.store(pack(h), Ordering::Release);
     Ok(h.vector)
 }
 
@@ -1137,8 +1159,7 @@ pub fn affinity_dest() -> Option<u8> {
 /// 此后所有命令都走寄存器读数那本账 —— 那个"照旧"会被 `poll_hits`/`race_hits` 数出来，
 /// 不靠注释声明。
 pub fn irq_handle() -> Option<IrqHandle> {
-    // SAFETY: 见 ArmCell
-    unsafe { *ARM.0.get() }
+    unpack(ARM.load(Ordering::Acquire))
 }
 
 /// 那颗向量的编号。用例拿它去对 `apic::counts()` 里按线号索引的那一格。
@@ -1154,8 +1175,7 @@ pub fn disarm_irq_for_test() {
             let _ = ctx.release_irq(h);
         }
     }
-    // SAFETY: 见 ArmCell
-    unsafe { *ARM.0.get() = None };
+    ARM.store(0, Ordering::Release);
 }
 
 /// 这颗控制器的 MSI 结构在哪：`(设备, 块偏移)`。没认领过就没有，返回 `NotClaimed`。
