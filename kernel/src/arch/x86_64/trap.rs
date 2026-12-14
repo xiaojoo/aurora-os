@@ -241,8 +241,14 @@ static TABLES: [TablesSlot; crate::arch::x86_64::cpu::MAX_CPUS] = [const {
 
 /// 第 `slot` 个 CPU 的 GDT/TSS/IDT（只读）。
 ///
-/// **契约**：只有该槽位的主人**写**（见 `TablesSlot` 的 SAFETY）；读可以跨槽 ——
-/// 判据里的 `tss_offsets` / `gdt_entry` 就是读别人的槽，那是观测，不是写。
+/// **契约**：只有该槽位的主人**写**（见 `TablesSlot` 的 SAFETY）。
+///
+/// 读：判据（`tss_offsets` / `gdt_entry`）按 `slot` 指名，但今天的调用图里它们读的
+/// **就是调用方自己那一槽**（`BSP_SLOT` 或 `self_slot()`），所以不存在跨 CPU 并发。
+/// 以后若真要读**别人**的槽，要清楚这**不是"观测"而是非原子的读与写并发**：
+/// `Tables` 里的字段是普通 `u64`/`u16`，TSS 布局由硬件钉死、做不成原子量，
+/// 所以这一族跨槽读只能按 Linux `READ_ONCE` 那类"声明接受的 data race"处理，
+/// 不能当成合法读。写侧始终是"只有主人写"这条硬约定。
 fn tables(slot: usize) -> &'static Tables {
     // SAFETY: 见 `TablesSlot`；`slot` 由各调用点在入口处查过 `< MAX_CPUS`。
     unsafe { &*TABLES[slot].0.get() }
@@ -250,6 +256,12 @@ fn tables(slot: usize) -> &'static Tables {
 
 /// 同 `tables`，要写的时候用。**不要把返回值存起来跨过一次中断**：
 /// 本槽位的写只在"本 CPU、IF=0"的窗口里合法。
+///
+/// 这里**刻意不加** `debug_assert_eq!(slot, cpu::self_slot())`：最早那次调用是 AP 在
+/// `init_cpu_tables` 里建自己的表，`self_slot()` 靠"槽位已登记 + LAPIC 页已映射"两件事，
+/// 那一刻它们刚成立；断言一旦误判，就把"机器能起来"变成"机器起不来"，而这条路径没有
+/// 第二个见证者。所以归属约定写在文档里，由调用点承担——这是本 ADR 附记一那条规则的
+/// 一个具体例子。
 fn tables_mut(slot: usize) -> &'static mut Tables {
     // SAFETY: 见 `tables`。
     unsafe { &mut *TABLES[slot].0.get() }
@@ -338,8 +350,10 @@ extern "C" {
 /// 原来 `init_cpu_tables` 的循环里按 `cfg` 分叉写了 5 处 `unsafe { isr_table[v] }`，
 /// 每一处都得自己论证"下标落在 `0..IDT_ENTRIES`"。收进函数后论证只有一份。
 fn isr_addr(v: usize) -> u64 {
-    // SAFETY: `v` 由调用方限制在 `0..IDT_ENTRIES`（`init_cpu_tables` 的循环与
-    // `handler_count_distinct` 的 `0..32` 都满足）。
+    // 先查下标：越界读是 UB，而这里"越界"只可能是建表循环写错。
+    // 停在这里比装一条空门好——空门要等到那个向量真的触发才发现。
+    assert!(v < IDT_ENTRIES, "isr_addr: 向量号越界（IDT_ENTRIES 是编译期常量）");
+    // SAFETY: 下标已查过，落在 `isr_table` 的长度内；只读符号，不写入。
     unsafe { isr_table[v] }
 }
 
@@ -1187,6 +1201,9 @@ pub fn from_user(frame: &TrapFrame) -> bool {
 /// 判据仍交叉核对（`fast_area_of` vs `tss_offsets`）。
 /// **写之前本 CPU 的 IF 必须是 0**，否则一次中断可能读到改了一半的 rsp0。
 pub fn set_rsp0(slot: usize, va: u64) {
+    // 唯一一条加得起归属断言的地方：上下文切换一定跑在槽主人身上，`self_slot()` 此刻
+    // 一定可靠。装错槽的后果是"别的 CPU 进 ring0 时压到我们的栈上"，静默且难查。
+    debug_assert_eq!(slot, crate::arch::x86_64::cpu::self_slot(), "set_rsp0 只能改自己那一槽");
     if slot >= crate::arch::x86_64::cpu::MAX_CPUS {
         return;
     }
@@ -1223,7 +1240,7 @@ pub fn gdt_entry(slot: usize, i: usize) -> Option<u64> {
     if slot >= crate::arch::x86_64::cpu::MAX_CPUS || i >= GDT_QWORDS {
         return None;
     }
-    // 只读；读哪一槽由 `slot` 指名（判据会读别人的槽，那是观测）
+    // 只读；读哪一槽由 `slot` 指名（判据只读自己那一槽，跨槽读的性质见 `tables`）
     Some(tables(slot).gdt[i])
 }
 
@@ -1396,6 +1413,9 @@ static FAST_AREAS: [FastSlotCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const {
 }; crate::arch::x86_64::cpu::MAX_CPUS];
 
 /// 第 `slot` 个 CPU 的快路径区（只读）。
+///
+/// 跨槽读的性质同 `tables`：今天是"读自己那一槽"，真要读别人的槽就是一次被声明接受的
+/// data race（`FastArea` 里也是普通 `u64`），不是合法读。
 fn fast_area(slot: usize) -> &'static FastArea {
     // SAFETY: 见 `FastSlotCell`；`slot` 由调用点查过 `< MAX_CPUS`。
     unsafe { &*FAST_AREAS[slot].0.get() }

@@ -33,6 +33,10 @@ static SNAPSHOTS: SnapshotCell = SnapshotCell(UnsafeCell::new([CaptureCpu::empty
 ///
 /// 不包成 `with_*` 闭包：两处调用点都是"进函数就取、按 `CPU_*` 偏移填 20 多格、填完就丢"，
 /// 闭包会把这 20 多行整体再缩进一层，读起来更差。
+///
+/// 传参必须是 `self_slot() % CAPTURE_MAX_CPUS`。这里**不做断言**：本函数在捕获与 NMI
+/// 路径上，断言失败会把"现场抓不到"升级成"机器在抓现场的时候直接死"，而那段代码的意义
+/// 恰恰是"死也要留下现场"。归属靠调用点的这一行表达式，不靠运行时检查。
 fn snap_words(cpu: usize) -> &'static mut [u64; CPU_WORDS] {
     // SAFETY: 见上；`cpu` 在调用点已 `% CAPTURE_MAX_CPUS`。
     unsafe { &mut (*SNAPSHOTS.0.get())[cpu].words }
@@ -109,6 +113,11 @@ static BOOT_INFO: BootInfoCell = BootInfoCell(UnsafeCell::new(CaptureBootInfo {
 }));
 
 /// 交给第二内核的那份启动信息（只读）。
+///
+/// 注意 `&'static` 的含义：它在模型上永不过期，所以只要还有一个 `boot_info()` 的引用活着，
+/// 任何一次 `boot_info_mut()` 的写都算"写到被冻结的内存上"。今天的调用图里两者从不同时
+/// 存在（读在启动期与打印路径，写在单核 `init_io` 与停车后的 leader 收尾），但这**靠时序**
+/// 而不是靠类型。
 fn boot_info() -> &'static CaptureBootInfo {
     // SAFETY: 见 `BootInfoCell`；调用点都在"启动期单核"或"AP 已全部停车"之后。
     unsafe { &*BOOT_INFO.0.get() }
