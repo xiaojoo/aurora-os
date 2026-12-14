@@ -6,7 +6,16 @@ pub type Entry = host_initramfs::Entry;
 pub type EntryKind = host_initramfs::EntryKind;
 pub type InitramfsError = host_initramfs::InitramfsError;
 
-static mut ROOT: Option<Initramfs<'static>> = None;
+use crate::once::Once;
+
+/// ADR-760 第二十三片：原来是 `static mut ROOT: Option<Initramfs<'static>>`，
+/// 写一次要一个 `unsafe`、读一次又一个。换成 `Once` 之后"写一次"由 CAS 保证、
+/// "之后只读"由 Release/Acquire 保证，两处都不再需要 `unsafe`。
+///
+/// **重复挂载保留第一次**（`Once::init` 的唯一写者语义）：与 `apic` 的
+/// `STATE_COPY` 同一条。本函数在启动阶段只被 `stage_initrd` 调一次，所以
+/// 这条语义变化在实际路径上不可观测——但它写在这里，而不是留给下一个人猜。
+static ROOT: Once<Initramfs<'static>> = Once::new();
 
 /// 启动期单写者挂载；此后只读。
 ///
@@ -16,14 +25,12 @@ static mut ROOT: Option<Initramfs<'static>> = None;
 /// 记过的坑，不在这里再开一个。
 pub fn mount_module(image: &'static [u8]) -> Result<(), InitramfsError> {
     let fs = Initramfs::mount(image)?;
-    // SAFETY: 只在 after_switch 的启动阶段调用一次，先于任何用户/ktest 读取；
-    // 之后整个内核生命周期内只读。
-    unsafe { ROOT = Some(fs) };
+    // 只在 after_switch 的启动阶段调用一次，先于任何用户/ktest 读取。
+    let _ = ROOT.init(fs);
     Ok(())
 }
 
 /// 已挂载的只读根。`None` = 还没挂（`s2-initrd` 档里那是 BOOT-INVALID 的前兆）。
 pub fn root() -> Option<&'static Initramfs<'static>> {
-    // SAFETY: 挂载完成后只读；写者只有 `mount_module`，且先于所有并发读者。
-    unsafe { ROOT.as_ref() }
+    ROOT.get()
 }

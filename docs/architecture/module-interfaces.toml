@@ -590,7 +590,7 @@ owner = "sync"
 layer = "core"
 source_modules = ["once"]
 public_api = ["once::Once"]
-allowed_callers = ["pci", "network", "driver", "arch"]  # ADR-760 十三：ahci 的 RING 进 Once
+allowed_callers = ["pci", "network", "driver", "arch", "storage"]  # ADR-760 十三：ahci 的 RING 进 Once
 dependencies = []
 forbidden_dependencies = ["storage", "display", "input", "sched", "network"]
 known_violations = []
@@ -1043,14 +1043,14 @@ public_api = [
 ]
 allowed_callers = ["capability", "integration", "sched"]
 dependencies = [
-  "arch", "sync", "driver", "sched"]
+  "arch", "sync", "driver", "sched", "once"]  # 第二十三片：initramfs 的只读根用 Once
 forbidden_dependencies = []
 known_violations = []
 context = ["KERNEL", "IRQ_OFF", "ISR_TOP"]
 error_classes = ["A", "B", "D"]
 resource_ownership = "AHCI/virtio-blk/NVMe 设备路径、块读写请求、FAT32 只读解析与薄 VFS；GPT 只读解析（ADR-078，gpt-probe 档）自成一格，不挂载文件系统、不存分区名单表。"
 error_policy = "BlockError/FsError/GptError 分层；设备超时/离线 → 错误 + 重试/隔离；读失败不许读成 0；GPT 每道闸各一个点名变体，BlockError 原样透传不吞不改名。"
-unsafe_scope = ["filesystem/aurorafs:U2", "filesystem/fs_open:U2", "filesystem/initramfs:U2"]  # ADR-760 十二：补三条漏登记（aurorafs 的写盘缓冲、fs_open 的 FAT 扇区副本、initramfs 的镜像切分）；block_notify/vfs_ro 已清零
+unsafe_scope = ["filesystem/aurorafs:U2", "filesystem/fs_open:U2"]  # ADR-760 十二：补三条漏登记（aurorafs 的写盘缓冲、fs_open 的 FAT 扇区副本、initramfs 的镜像切分）；block_notify/vfs_ro 已清零
 test_targets = ["t_block_notify_core", "t_block_notify_wire", "t_block_notify_partial", "t_block_notify_page", "t_block_notify_ring3", "t_initramfs_core", "t_initramfs_corrupt", "t_ahci_claim", "t_ahci_disk", "t_ahci_high_lba", "t_ahci_write", "t_ahci_recovery", "t_fat32", "t_fat32_mem", "t_fat32_exec", "t_fat16", "t_gpt", "t_vfs_ro", "t_vfs_ro_fat32", "t_vfs_ro_lfn", "t_vfs_ro_esp", "t_block_io_budget", "t_block_merge_overflow", "t_fs_open_node_lifecycle", "t_fs_open_node_grant_failure", "t_fs_open_node_syscall", "t_block_per_disk_queue", "t_block_checked_async_wrap", "t_virtio_probe", "t_virtio_io", "t_virtio_block", "t_virtio_two", "t_net_tx", "t_net_rx"]
 status = "部分落地"
 

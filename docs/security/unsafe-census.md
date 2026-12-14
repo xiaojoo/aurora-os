@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 760 处。U1 155 · U2 195 · U3 4 · U4 120 · U5 235 · U6 51
+总计 754 处。U1 151 · U2 193 · U3 4 · U4 120 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -104,19 +104,27 @@
 > 兜底收进函数体（结果不变，但"协议没兑现"从 UB 变成空切片）。
 > 19 → 11（另 4 处 U3 未动），净 −8。
 > 对账：768−8=760；U2 203−8=195。
+>
+> **2026-12-14（ADR-760）第二十三片：崩溃路径也能用 `instructions`，`initramfs` 清零**：
+> 两件事形状不同，合在一片是因为都只有个位数。
+> 一是 `capture` 的 4 处 `cli`/`cli_hlt` 换成 `instructions::` 调用。原来它们留在原处
+> 的理由是"崩溃路径故意无锁"——但那条理由管的是 `UnsafeCell` 与锁，不是指令：
+> 调一条不碰内存的指令在崩溃上下文里没有任何额外约束，和任务上下文里一模一样。
+> 二是 `filesystem/initramfs` 的 `static mut ROOT` 进 `Once`，整段登记删除。
+> 对账：760−6=754；U1 155−4=151、U2 195−2=193。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
-| U1 | 架构入口与特殊寄存器 | 155 |
-| U2 | 页表、物理内存与 MMIO | 195 |
+| U1 | 架构入口与特殊寄存器 | 151 |
+| U2 | 页表、物理内存与 MMIO | 193 |
 | U3 | DMA 与设备共享内存 | 4 |
 | U4 | 并发共享状态与 UnsafeCell | 120 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：439 处（产品路径 376 + ktests 63）。
-> 这份分解与上表对得上：760 − 321（`user/*`）− 63（`ktests`）= 376。
+> 仅 `kernel/src` 的口径要另算：433 处（产品路径 370 + ktests 63）。
+> 这份分解与上表对得上：754 − 321（`user/*`）− 63（`ktests`）= 370。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -1240,7 +1248,9 @@ ADR-044 的棘轮不许。**修法不是放宽棘轮**，而是把 `Once` 独立
 
 ### capture
 
-ADR-247 主内核捕获交接与共享 ABI：U1 9（CLI/RSP/RBP、栈切换与第二内核跳转），U2 11（8 MiB 固定 capture 区、HHDM 拷贝、静态物理地址翻译），U4 10（每 CPU UnsafeCell 栈/快照与 BootInfo 单写者）。所有 AP 停车前只写自身槽；旧栈 `Site`/`TrapFrame` 在切栈后复制，捕获终点不返回。
+ADR-247 主内核捕获交接与共享 ABI：U1 5（`unsafe extern "C"` 的三个入口声明、`mov rsp` 取旧栈；
+原来的 4 处 `cli`/`cli_hlt` 已换 `instructions::`，见第二十三刀）、U2 11、U4 10。
+原文：U1 9（CLI/RSP/RBP、栈切换与第二内核跳转），U2 11（8 MiB 固定 capture 区、HHDM 拷贝、静态物理地址翻译），U4 10（每 CPU UnsafeCell 栈/快照与 BootInfo 单写者）。所有 AP 停车前只写自身槽；旧栈 `Site`/`TrapFrame` 在切栈后复制，捕获终点不返回。
 
 ### capture/ahci
 
@@ -1306,9 +1316,9 @@ U1 1：启动期安装的 `extern "C"` 函数指针经 `transmute` 取出；U2 2
 | U1 | 97 | RIP 相对取得自家 `aurora_pipe_handler` 地址 |
 | U5 | 99 | 以有效用户态 handler 地址调用 `sigaction_addr(13, handler)` |
 
-### filesystem/initramfs
+**filesystem/initramfs —— 已清零（第二十三刀）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U2 | 21 | `unsafe { ROOT = Some(fs) }; Ok(()) }` |
-| U2 | 28 | `unsafe { ROOT.as_ref() } }` |
+`static mut ROOT: Option<Initramfs<'static>>` → `static ROOT: Once<Initramfs<'static>>`。
+两处 unsafe（写一次、借一次）一起消失。ADR-337 原本在这里写着"没有锁、没有并发窗口"——
+那是一句**论证**，`Once` 把它变成了一个**类型**。重复挂载现在保留第一次而不是覆盖，
+这条语义变化写进了源代码的注释（实际路径上 `stage_initrd` 只调一次）。 |

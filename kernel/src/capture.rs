@@ -11,7 +11,7 @@ use aurora_capture::{
     CPU_SOURCE, CPU_SS, CPU_TSC, CPU_VALID, CPU_VECTOR,
 };
 
-use crate::arch::x86_64::{cpu, trap};
+use crate::arch::x86_64::{cpu, instructions, trap};
 use crate::diag::{crash, serial};
 
 const CAPTURE_STACK_BYTES: usize = 16 * 1024;
@@ -231,7 +231,7 @@ pub fn init_io() -> Result<(), crate::driver::ahci::AhciError> {
 
 pub unsafe extern "C" fn enter_capture(site: *const crash::Site, frame: *const trap::TrapFrame) -> ! {
     // SAFETY: 调用方处于 ring0 致命出口；cli 不访存，随后切到本 CPU 独占的 static capture 栈。
-    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    instructions::cli();
     let cpu = cpu::self_slot() % CAPTURE_MAX_CPUS;
     let stack = unsafe { &*core::ptr::addr_of!(STACKS[cpu]) };
     let stack_top = stack.bytes.get().cast::<u8>()
@@ -311,7 +311,7 @@ pub unsafe extern "C" fn aurora_capture_main(
             serial::out8(0xf4, 0x13);
             loop {
                 // SAFETY: AP 未全部停车或 capture 盘未就绪时禁止进入第二内核。
-                unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+                instructions::cli_hlt();
             }
         }
         let boot_ptr = core::ptr::addr_of!(*boot);
@@ -333,7 +333,7 @@ pub unsafe extern "C" fn aurora_capture_main(
     }
     loop {
         // SAFETY: 捕获路径的终点；cli+hlt 不访存，NMI 停车桩仍可进入。
-        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+        instructions::cli_hlt();
     }
 }
 
@@ -409,6 +409,6 @@ pub extern "C" fn aurora_capture_nmi(regs: *const [u64; 20]) -> ! {
     PARKED[cpu].store(true, Ordering::Release);
     loop {
         // SAFETY: NMI 捕获桩永久停车，不返回普通 ISR。
-        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+        instructions::cli_hlt();
     }
 }

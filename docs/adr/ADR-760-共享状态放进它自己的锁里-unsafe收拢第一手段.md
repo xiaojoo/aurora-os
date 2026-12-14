@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十二片
+### 2.1 已落地的二十三片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -877,6 +877,43 @@ static STATE_COPY: Once<State> = Once::new();
 读数：**768 → 760**（U2 203 → 195），`boot/limine` 19 → 11（另 4 处 U3 未动）。
 内核 src 447 → 439（产品 384 → 376）。
 
+**第二十三片 崩溃路径也能用 `instructions`，`initramfs` 清零**
+
+两件不相干的事合在一片，因为它们都只有个位数，而且各自都是一条**判断的修正**。
+
+第一件：`capture` 的 4 处 `cli`/`cli_hlt`。第二十一片建 `instructions` 时我把它们
+留在了原处，理由是"崩溃路径故意无锁"。**那条理由管错了对象**——"故意无锁"说的是
+`UnsafeCell` 与锁的关系（崩溃现场不能拿锁，否则可能死锁在自己刚崩的地方），
+而调一条 `cli`/`hlt` 不拿锁、不分配、不调用任何别人的代码。它在崩溃上下文里
+和任务上下文里是同一件事：关中断、停机。所以它们该和第二十一片那 8 处一样被收掉。
+
+这条值得记的原因是**它不是我漏了，是我当初给了一个听起来对的理由**。
+"某个模块是特殊上下文"这种判断，如果不落到具体的约束（能不能拿锁？能不能分配？
+能不能碰别人的内存？），就会变成一句能套在任何地方的话。
+
+第二件：`filesystem/initramfs` 的 `static mut ROOT`。
+
+```rust
+// 之前
+static mut ROOT: Option<Initramfs<'static>> = None;
+unsafe { ROOT = Some(fs) };   // 写
+unsafe { ROOT.as_ref() }      // 读
+// 之后
+static ROOT: Once<Initramfs<'static>> = Once::new();
+let _ = ROOT.init(fs);
+ROOT.get()
+```
+
+`static mut` 是 Rust 2024 里最该消失的东西：它连"这块内存有人同时在读"这件事
+都不能表达。ADR-337 在那边写着"没有锁、没有并发窗口、只写一次"——那是一句**论证**，
+`Once` 把它变成了一个**类型**。
+
+语义上有一处变化，写进了源码注释：重复挂载现在保留第一次而不是覆盖。实际路径上
+`stage_initrd` 只调一次，所以不可观测；但"不可观测"不等于"可以不说"。
+
+读数：**760 → 754**（U1 155 → 151、U2 195 → 193），`filesystem/initramfs` 2 → 0
+（整段登记删除）、`capture` 30 → 26。内核 src 439 → 433（产品 376 → 370）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1226,6 +1263,37 @@ limine: mp present cpus=4 bsp_lapic=0 x2apic=false all_goto_null=true ids=[0, 1,
 
 对账：**768 → 760**、U2 203 → 195。内核 src 447 → 439（产品 384 → 376）。
 `boot/limine` 19 → 11（U3 那 4 处未动）。
+
+**第二十三片（760 → 754）：两个改动各在一个 feature 后面**
+
+`capture` 只在 `kdump` 下编，`initramfs` 的挂载只在 `s2-initrd` 下有镜像可挂。
+默认档这两条路都不会被执行，所以四档是按 feature 挑的，不是按覆盖面挑的：
+
+| 档 | 结果 | ELF | 覆盖的是哪条路 |
+| --- | --- | --- | --- |
+| 默认 | 108/108 | `c9a180fcb6b5` | 两处都不在这条路上（对照组） |
+| `--features kdump` | 109/109 | `d8da397434f9` | `capture` 的 4 处 `cli`/`cli_hlt` |
+| `--features s2-initrd` | 198/198 | `517cb01789d1` | `initramfs` 的 `Once` 挂载与 `root()` |
+| `--features handles` | 166/166 | `8ba7603f2243` | ktest 面最大 |
+
+`kdump` 档的三条读数：
+
+```
+kdump: capture reserved phys=0x1a000000 bytes=8388608 payload=82000
+kdump: capture AHCI ready abar=0x81084000 port=1 dma=0x1a7c0000 bytes=262144
+t_ahci_capture_quarantine -> ok
+```
+
+第一条说明 `capture::init` 走完了 `static_phys` + `map_capture` + HHDM 拷贝；
+第二条说明第二内核起来了、找到了 AHCI；第三条说明捕获路径的隔离判据仍然成立。
+`enter_capture` 与 `aurora_capture_main` 里那 4 处 `cli` 都是在这条路上执行的
+——**如果 `instructions::cli()` 与原来的 `asm!("cli")` 有任何差别，这里会是 park 超时
+或者三核不同步，不会是"少一条日志"**。
+
+`s2-initrd` 档的 `root=ro entries=6 init_size=161592 init_sha=b6be0747323c43ea`
+说明 `ROOT.get()` 拿到的还是同一份镜像（sha 与第二十二片一字不差）。
+
+对账：**760 → 754**、U1 155 → 151、U2 195 → 193。内核 src 439 → 433（产品 376 → 370）。
 
 ## 6 迁移与回滚
 
