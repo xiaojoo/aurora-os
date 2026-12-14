@@ -59,6 +59,7 @@ impl LockRank {
             40 => "LEDGER",
             41 => "RAND",
             42 => "FW",
+            45 => "DRV_TABLE",
             50 => "ACPI",
             60 => "TEST",
             70 => "IRQ",
@@ -131,6 +132,16 @@ pub const RANK_RAND: LockRank = LockRank(41);
 /// **不在中断上下文取** ⇒ `IrqSpinLock::new`（lock-order.md 末列"否"）。
 pub const RANK_FW: LockRank = LockRank(42);
 pub const RANK_ACPI: LockRank = LockRank(50);
+/// 等级 45：**驱动资源表与驱动注册表**（`driver::TABLE` / `driver::REGISTRY`），ADR-760 第十八片。
+///
+/// 两张表都是**叶子**：锁内只读/写一格表项，不调任何会取别的锁的函数。
+/// 所以同用一个等级是安全的——它们从不互相嵌套（`probe_device` 先把表项快照到栈上再出锁调 probe，
+/// 见该文件；`alloc_mmio` 的 `MmioRegion::map` 也在取锁之前完成）。
+///
+/// 为什么 45：它要能被"已经持着块层/驱动锁"的路径调用。`RANK_BLOCK(37)`、`RANK_DENTRY(38)`、
+/// `RANK_NOTIFY(39)` 都在它之上；而 `RANK_ACPI(50)` 是启动期一次性解析，不与它嵌套。
+/// 若把它放在 37 以下，`ahci::transfer` 持 `RANK_BLOCK` 时调 `dma_write*` 就会当场报锁序违规。
+pub const RANK_DRIVER_TABLE: LockRank = LockRank(45);
 /// 跨核竞争用例专用（`smp::CONTENTION_LOCK`）。排在最内层是因为它**不嵌套任何东西**：
 /// 临界区里只有一次原子读改写，不调分配器、不碰页表、不打日志。
 /// 给它一个独立的等级而不是复用 40/50，是为了让"测试锁混进了真实嵌套链"这种错误

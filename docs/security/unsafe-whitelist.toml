@@ -319,7 +319,10 @@ U2 = 10
 # `IrqSpinLock<Table>`（新等级 `RANK_IRQ=70`），9 处清零，文件加 forbid。
 # 计数从 `Entry` 里搬出来成 `CALLS`/`HITS` 两个平行原子数组，理由见该文件 `CALLS` 的注释。
 # 净 −9：808-9=799、U4 160-9=151。
-total = 799
+# 2026-12-14 ADR-760 第十八片：driver/mod 的 `TABLE` 与 `REGISTRY` 两座
+# `UnsafeCell` 合成 `IrqSpinLock`（新等级 `RANK_DRIVER_TABLE=45`），17 处清零。
+# 净 −17：799-17=782、U4 151-17=134。
+total = 782
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -336,7 +339,8 @@ U1 = 159
 U2 = 199
 U3 = 4
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
-U4 = 151
+# 第十八片：driver/mod 17 → 0（见上）。
+U4 = 134
 U5 = 235
 U6 = 51
 
@@ -388,9 +392,6 @@ U1 = 3
 
 [modules."driver/ahci"]
 U4 = 4
-
-[modules."driver/mod"]
-U4 = 17
 
 [modules."filesystem/aurorafs"]
 # **ADR-403**：提交用的静态操作区 `commit_scratch()`。

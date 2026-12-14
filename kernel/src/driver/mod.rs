@@ -18,12 +18,18 @@
 //! 一起长——先把没人调的签名摆在这里，就是把手册的目录当成实现（BACKLOG 记着）。
 //! `request_irq` 已在 M5-g② 兑现（调用者是 AHCI），所以它出现在下面而不是这里。
 
+// 第十八片（ADR-760）：本文件已一处 unsafe 都没有，但**这里不能加
+// `#![forbid(unsafe_code)]`** —— `mod.rs` 上的 inner attribute 作用于**整个模块树**，
+// 会把 `driver/ahci.rs` 那 4 处 `ARM` 一起判死（实测：加上之后 cargo check 直接报
+// 4 条 `usage of an unsafe block` + 2 条 `implementation of an unsafe trait`）。
+// 等 ahci 的 `ARM` 也清零，这条属性才能加，而且要加在 ahci 清完之后。
+
 use crate::arch::x86_64::apic;
 use crate::hw::{self, HwError, MmioRegion, MmioWindow};
 use crate::irq;
 use crate::mm::{self, Mapping, ModuleId, PageFlags, PAGE, phys_alloc};
 use crate::pci::Dev;
-use core::cell::UnsafeCell;
+use crate::sync::{IrqSpinLock, RANK_DRIVER_TABLE};
 
 /// MMIO 句柄槽数。
 ///
@@ -136,11 +142,14 @@ impl Table {
     }
 }
 
-struct TableCell(UnsafeCell<Table>);
-// SAFETY: 与 `pci::TABLE`、`ahci::RING` 同一条理由——这张表只在 BSP 的驱动初始化与
-// ktest 序列里写；中断上下文在建表/撤表门口就被 `WrongContext` 挡住，所以没有并发写者。
-unsafe impl Sync for TableCell {}
-static TABLE: TableCell = TableCell(UnsafeCell::new(Table::empty()));
+/// 驱动资源表本体。**数据和它的锁是同一个值**（ADR-760 第十八片）：不拿锁就碰不到表。
+///
+/// 原注释的理由是"只在 BSP 驱动初始化与 ktest 序列里写，没有并发写者"——那句对**写**成立，
+/// 对**读**不成立：`dma_read8` 这类访问器会在驱动自己的中断处理里被调，那时 BSP 完全可能
+/// 在任务上下文里跑 `alloc_dma`。所以这里要的不是"没有写者"，是"读侧也要排他"。
+///
+/// 用 `new_isr_taken`：访问器可能在 ISR 里取它，于是自旋期间不开中断窗（ADR-081 决策 1 的条件 1）。
+static TABLE: IrqSpinLock<Table> = IrqSpinLock::new_isr_taken(RANK_DRIVER_TABLE, Table::empty());
 
 /// 驱动侧拿到的那个"上下文"。它是**令牌**而不是资源：只带身份（哪个模块、哪台设备）。
 #[derive(Clone, Copy, Debug)]
@@ -205,57 +214,62 @@ impl DriverCtx {
             return Err(DriverError::Denied("命令寄存器没接受 MSE|BME"));
         }
         let region = MmioRegion::map(raw & !0xFFF, bs.size as usize).map_err(DriverError::Access)?;
-        // SAFETY: 见 TableCell
-        let t = unsafe { &mut *TABLE.0.get() };
+        let mut g = TABLE.lock();
+        let t = g.get();
         let slot = t.free_mmio_slot().ok_or(DriverError::ResourceExhausted)?;
         let gen = t.fresh_gen();
         t.mmio[slot] = Some(MmioEntry { gen, owner: self.owner, region, authorized: cmd as u16 });
         Ok(MmioHandle { slot: slot as u16, gen })
     }
 
-    fn mmio_of<'a>(h: MmioHandle, owner: ModuleId) -> Result<&'a MmioEntry, DriverError> {
+    /// 校验句柄并在**锁内**跑 `f`。
+    ///
+    /// 为什么是闭包而不是像原来那样返回 `&MmioEntry`：`MmioRegion` 里有一个 `Mapping`（有 `Drop`），
+    /// 所以它不能 `Copy`，引用一放锁就失效。闭包把"用它的那半步"搬进临界区，
+    /// 而临界区里只有一次 volatile 读/写，没有等待链。
+    fn mmio_do<R>(h: MmioHandle, owner: ModuleId, f: impl FnOnce(&MmioEntry) -> R) -> Result<R, DriverError> {
         let i = usize::from(h.slot);
         if i >= MMIO_SLOTS {
             return Err(DriverError::NoSuchHandle(h.slot));
         }
-        // SAFETY: 见 TableCell。只读路径，世代号与主人两道都对上才给引用
-        let e = unsafe { &*TABLE.0.get() }.mmio[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?;
+        let mut g = TABLE.lock();
+        let e = g.get().mmio[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?;
         check_m(e, h.slot, h.gen, owner)?;
-        Ok(e)
+        Ok(f(e))
     }
 
     /// 句柄背后那块窗口有多大（用例据此确认"越界"那条判据用的偏移确实在窗口外）
     pub fn mmio_len(&self, h: MmioHandle) -> Result<usize, DriverError> {
-        Ok(Self::mmio_of(h, self.owner)?.region.len())
+        Self::mmio_do(h, self.owner, |e| e.region.len())
     }
 
     /// 映射时 `MSE|BME` 读回来的命令寄存器值
     pub fn mmio_authorized(&self, h: MmioHandle) -> Result<u16, DriverError> {
-        Ok(Self::mmio_of(h, self.owner)?.authorized)
+        Self::mmio_do(h, self.owner, |e| e.authorized)
     }
 
     pub fn read32(&self, h: MmioHandle, off: usize) -> Result<u32, DriverError> {
-        Self::mmio_of(h, self.owner)?.region.read32(off).map_err(DriverError::Access)
+        Self::mmio_do(h, self.owner, |e| e.region.read32(off).map_err(DriverError::Access))?
     }
 
     pub fn write32(&self, h: MmioHandle, off: usize, v: u32) -> Result<(), DriverError> {
-        Self::mmio_of(h, self.owner)?.region.write32(off, v).map_err(DriverError::Access)
+        Self::mmio_do(h, self.owner, |e| e.region.write32(off, v).map_err(DriverError::Access))?
     }
 
     pub fn read8(&self, h: MmioHandle, off: usize) -> Result<u8, DriverError> {
-        Self::mmio_of(h, self.owner)?.region.read8(off).map_err(DriverError::Access)
+        Self::mmio_do(h, self.owner, |e| e.region.read8(off).map_err(DriverError::Access))?
     }
 
     pub fn read16(&self, h: MmioHandle, off: usize) -> Result<u16, DriverError> {
-        Self::mmio_of(h, self.owner)?.region.read16(off).map_err(DriverError::Access)
+        Self::mmio_do(h, self.owner, |e| e.region.read16(off).map_err(DriverError::Access))?
     }
 
     pub fn write8(&self, h: MmioHandle, off: usize, v: u8) -> Result<(), DriverError> {
-        Self::mmio_of(h, self.owner)?.region.write8(off, v).map_err(DriverError::Access)
+        Self::mmio_do(h, self.owner, |e| e.region.write8(off, v).map_err(DriverError::Access))?
     }
 
     pub fn write16(&self, h: MmioHandle, off: usize, v: u16) -> Result<(), DriverError> {
-        Self::mmio_of(h, self.owner)?.region.write16(off, v).map_err(DriverError::Access)
+        Self::mmio_do(h, self.owner, |e| e.region.write16(off, v).map_err(DriverError::Access))?
     }
 
     /// 撤销：解映射并放手 VA 保留（都在 `MmioRegion`/`MmioMapping` 的 `Drop` 里）。
@@ -266,9 +280,14 @@ impl DriverCtx {
             return Err(DriverError::NoSuchHandle(h.slot));
         }
         // 先检查再摘走：检查不过的时候表必须一点没动
-        Self::mmio_of(h, self.owner)?;
-        // SAFETY: 见 TableCell
-        match unsafe { &mut *TABLE.0.get() }.mmio[i].take() {
+        Self::mmio_do(h, self.owner, |_| ())?;
+        // 摘出来之后**在锁外** drop：`MmioEntry` 里那个 `Mapping` 的 Drop 会解映射，
+        // 而解映射要取 VMM(20) —— 持着 45 去取 20 就是锁序违规。
+        let taken = {
+            let mut g = TABLE.lock();
+            g.get().mmio[i].take()
+        };
+        match taken {
             Some(_) => Ok(()),
             None => Err(DriverError::NoSuchHandle(h.slot)),
         }
@@ -312,8 +331,8 @@ impl DriverCtx {
                 return Err(DriverError::Access(hw::HwError::Map(e)));
             }
         };
-        // SAFETY: 见 TableCell
-        let t = unsafe { &mut *TABLE.0.get() };
+        let mut g = TABLE.lock();
+        let t = g.get();
         let slot = t.free_dma_slot().ok_or(DriverError::ResourceExhausted)?;
         let gen = t.fresh_gen();
         t.dma[slot] = Some(DmaEntry { gen, owner: self.owner, win: MmioWindow::of_mapped(map.virt().0, len), map, bus, len });
@@ -331,83 +350,93 @@ impl DriverCtx {
             return Err(DriverError::Denied("capture DMA 越过 32 位 ABAR 边界"));
         }
         let map = mm::map_device(phys, pages).map_err(|e| DriverError::Access(HwError::Map(e)))?;
-        // SAFETY: 见表 TableCell；启动期单核 adopt，随后只由 BSP 的 capture 预检读。
-        let t = unsafe { &mut *TABLE.0.get() };
+        let mut g = TABLE.lock();
+        let t = g.get();
         let slot = t.free_dma_slot().ok_or(DriverError::ResourceExhausted)?;
         let gen = t.fresh_gen();
         t.dma[slot] = Some(DmaEntry { gen, owner: self.owner, win: MmioWindow::of_mapped(map.virt().0, len), map, bus: phys, len });
         Ok(DmaHandle { slot: slot as u16, gen })
     }
 
-    fn dma_of<'a>(h: DmaHandle, owner: ModuleId) -> Result<&'a DmaEntry, DriverError> {
+    /// 校验句柄并把**两个 Copy 字段**（窗口视图与长度）复制出来。
+    ///
+    /// DMA 侧不需要闭包：`DmaEntry` 里真正要用的只有 `win`（`MmioWindow`，`Copy`）与 `len`，
+    /// 那个 `Mapping` 只负责 drop 时解映射，从不参与访问。所以锁只包住"校验 + 复制"，
+    /// 之后的 volatile 读写全在锁外——批量填一块 512 字节的缓冲区不该占着表锁。
+    fn dma_do<R>(h: DmaHandle, owner: ModuleId, f: impl FnOnce(&DmaEntry) -> R) -> Result<R, DriverError> {
         let i = usize::from(h.slot);
         if i >= DMA_SLOTS {
             return Err(DriverError::NoSuchHandle(h.slot));
         }
-        // SAFETY: 见 TableCell
-        let e = unsafe { &*TABLE.0.get() }.dma[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?;
+        let mut g = TABLE.lock();
+        let e = g.get().dma[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?;
         check_d(e, h.slot, h.gen, owner)?;
-        Ok(e)
+        Ok(f(e))
+    }
+
+    /// `dma_do` 的常用形态：把访问要用的两个 `Copy` 字段一次取出来。
+    fn dma_win(h: DmaHandle, owner: ModuleId) -> Result<(MmioWindow, usize), DriverError> {
+        Self::dma_do(h, owner, |e| (e.win, e.len))
     }
 
     /// 给描述符用的总线地址。它是个整数：填进 `PxCLB`/PRDT 可以，解引用不行。
     pub fn bus_addr(&self, h: DmaHandle) -> Result<u64, DriverError> {
-        Ok(Self::dma_of(h, self.owner)?.bus)
+        Self::dma_do(h, self.owner, |e| e.bus)
     }
 
     pub fn dma_len(&self, h: DmaHandle) -> Result<usize, DriverError> {
-        Ok(Self::dma_of(h, self.owner)?.len)
+        Self::dma_do(h, self.owner, |e| e.len)
     }
 
     /// 偏移窗口检查曾经在这里（`at()` 返回裸地址，9 个访问器各自 volatile）。
     /// 第十三片起它随访问器一起进了 `MmioWindow`：对齐与越界在那里只有一份实现。
     /// 这里保留一个薄壳给"只想验一下偏移"的调用方。
-    fn at(e: &DmaEntry, off: usize, w: usize) -> Result<u64, DriverError> {
+    fn at(win: MmioWindow, len: usize, off: usize, w: usize) -> Result<u64, DriverError> {
         let n = usize::try_from(w).map_err(|_| DriverError::Denied("长度溢出"))?;
-        if off.checked_add(n).ok_or(DriverError::Denied("偏移溢出"))? > e.len {
+        if off.checked_add(n).ok_or(DriverError::Denied("偏移溢出"))? > len {
             return Err(DriverError::Denied("偏移落在缓冲区外"));
         }
-        Ok(e.win.base() + off as u64)
+        Ok(win.base() + off as u64)
     }
 
     pub fn dma_read8(&self, h: DmaHandle, off: usize) -> Result<u8, DriverError> {
-        let e = Self::dma_of(h, self.owner)?;
+        let (win, len) = Self::dma_win(h, self.owner)?;
         // `at()` 仍在前：越界要报 `Denied`（原实现的错误变体），
         // 窗口的 `OutOfRange` 只在绕过 `at()` 的路径上才可能出现。
-        Self::at(e, off, 1)?;
-        e.win.read8(off).map_err(DriverError::Access)
+        Self::at(win, len, off, 1)?;
+        win.read8(off).map_err(DriverError::Access)
     }
 
     pub fn dma_read32(&self, h: DmaHandle, off: usize) -> Result<u32, DriverError> {
-        let e = Self::dma_of(h, self.owner)?;
-        Self::at(e, off, 4)?;
-        e.win.read32(off).map_err(DriverError::Access)
+        let (win, len) = Self::dma_win(h, self.owner)?;
+        Self::at(win, len, off, 4)?;
+        win.read32(off).map_err(DriverError::Access)
     }
 
     pub fn dma_read16(&self, h: DmaHandle, off: usize) -> Result<u16, DriverError> {
         // PCIe 描述符环里一半的字段是 u16：没有 16 位读就只能拆成两次字节访问
         // （那会把一次读拆成"两次之间被设备改写"的窗口）。
-        let e = Self::dma_of(h, self.owner)?;
-        Self::at(e, off, 2)?;
-        e.win.read16(off).map_err(DriverError::Access)
+        let (win, len) = Self::dma_win(h, self.owner)?;
+        Self::at(win, len, off, 2)?;
+        win.read16(off).map_err(DriverError::Access)
     }
 
     pub fn dma_write8(&self, h: DmaHandle, off: usize, v: u8) -> Result<(), DriverError> {
-        let e = Self::dma_of(h, self.owner)?;
-        Self::at(e, off, 1)?;
-        e.win.write8(off, v).map_err(DriverError::Access)
+        let (win, len) = Self::dma_win(h, self.owner)?;
+        Self::at(win, len, off, 1)?;
+        win.write8(off, v).map_err(DriverError::Access)
     }
 
     pub fn dma_write16(&self, h: DmaHandle, off: usize, v: u16) -> Result<(), DriverError> {
-        let e = Self::dma_of(h, self.owner)?;
-        Self::at(e, off, 2)?;
-        e.win.write16(off, v).map_err(DriverError::Access)
+        let (win, len) = Self::dma_win(h, self.owner)?;
+        Self::at(win, len, off, 2)?;
+        win.write16(off, v).map_err(DriverError::Access)
     }
 
     pub fn dma_write32(&self, h: DmaHandle, off: usize, v: u32) -> Result<(), DriverError> {
-        let e = Self::dma_of(h, self.owner)?;
-        Self::at(e, off, 4)?;
-        e.win.write32(off, v).map_err(DriverError::Access)
+        let (win, len) = Self::dma_win(h, self.owner)?;
+        Self::at(win, len, off, 4)?;
+        win.write32(off, v).map_err(DriverError::Access)
     }
 
     /// 填一段。设备缓冲区不交出切片，所以填内容只能走这里。
@@ -415,22 +444,22 @@ impl DriverCtx {
     /// 没有它，调用方只能用 `dma_write8` 一字节一字节地填（那会把一次越界检查摊成 512 次，
     /// 而且中间的字节写失败时缓冲里留下的是"半张图"，看不出来）。
     pub fn dma_copy_in(&self, h: DmaHandle, off: usize, src: &[u8]) -> Result<(), DriverError> {
-        let e = Self::dma_of(h, self.owner)?;
+        let (win, len) = Self::dma_win(h, self.owner)?;
         // **先整段验一次**：原来 `at()` 在循环外，越界时一个字节都不写；
         // 逐字节写会把"要么整段、要么不写"退化成"写到越界处为止"（半张图）。
-        Self::at(e, off, src.len())?;
+        Self::at(win, len, off, src.len())?;
         for (i, b) in src.iter().enumerate() {
-            e.win.write8(off + i, *b).map_err(DriverError::Access)?;
+            win.write8(off + i, *b).map_err(DriverError::Access)?;
         }
         Ok(())
     }
 
     pub fn dma_fill(&self, h: DmaHandle, off: usize, pat: u8, n: usize) -> Result<(), DriverError> {
-        let e = Self::dma_of(h, self.owner)?;
+        let (win, len) = Self::dma_win(h, self.owner)?;
         // 同 `dma_copy_in`：整段先验，越界一个字节都不写。
-        Self::at(e, off, n)?;
+        Self::at(win, len, off, n)?;
         for i in 0..n {
-            e.win.write8(off + i, pat).map_err(DriverError::Access)?;
+            win.write8(off + i, pat).map_err(DriverError::Access)?;
         }
         Ok(())
     }
@@ -438,11 +467,11 @@ impl DriverCtx {
     /// 读回一段到调用方给的普通切片：这一刻起内容归调用方，而设备随时可写的那块内存
     /// 本身不逃逸出这张表。
     pub fn dma_copy_out(&self, h: DmaHandle, off: usize, out: &mut [u8]) -> Result<(), DriverError> {
-        let e = Self::dma_of(h, self.owner)?;
+        let (win, len) = Self::dma_win(h, self.owner)?;
         // 读侧同样整段先验：越界时调用方的 `out` 保持原样（半个结果比失败更难查）。
-        Self::at(e, off, out.len())?;
+        Self::at(win, len, off, out.len())?;
         for (i, o) in out.iter_mut().enumerate() {
-            *o = e.win.read8(off + i).map_err(DriverError::Access)?;
+            *o = win.read8(off + i).map_err(DriverError::Access)?;
         }
         Ok(())
     }
@@ -453,9 +482,13 @@ impl DriverCtx {
         if i >= DMA_SLOTS {
             return Err(DriverError::NoSuchHandle(h.slot));
         }
-        Self::dma_of(h, self.owner)?;
-        // SAFETY: 见 TableCell
-        match unsafe { &mut *TABLE.0.get() }.dma[i].take() {
+        Self::dma_win(h, self.owner)?;
+        // 同 `release_dma` 的兄弟：`Mapping` 的 Drop 在锁外跑（它要还页框，取 PMM(30)）。
+        let taken = {
+            let mut g = TABLE.lock();
+            g.get().dma[i].take()
+        };
+        match taken {
             Some(_) => Ok(()),
             None => Err(DriverError::NoSuchHandle(h.slot)),
         }
@@ -519,8 +552,8 @@ impl DriverCtx {
 /// 表里当前占着几格 MMIO / DMA。用例用它证明"撤销真的把资源还回来了"，
 /// 而不是只看返回值好不好看。
 pub fn occupancy() -> (usize, usize) {
-    // SAFETY: 见 TableCell，只读
-    let t = unsafe { &*TABLE.0.get() };
+    let mut g = TABLE.lock();
+    let t = g.get();
     (t.mmio.iter().filter(|e| e.is_some()).count(), t.dma.iter().filter(|e| e.is_some()).count())
 }
 
@@ -551,8 +584,8 @@ pub const fn dma_slot(h: DmaHandle) -> u16 {
 /// 用例用它确认"撤销后复用同一格"真的发生了——不然 `StaleHandle` 可能只是因为
 /// 那一格干脆空着，两种情形得分开。
 pub fn mmio_gen_at(slot: u16) -> Option<u32> {
-    // SAFETY: 见 TableCell，只读
-    unsafe { &*TABLE.0.get() }.mmio[usize::from(slot)].as_ref().map(|e| e.gen)
+    let mut g = TABLE.lock();
+    g.get().mmio[usize::from(slot)].as_ref().map(|e| e.gen)
 }
 
 // ---------------------------------------------------------------- 同层成员
@@ -656,19 +689,21 @@ struct Registry {
     n: usize,
 }
 
-struct RegistryCell(core::cell::UnsafeCell<Registry>);
-// SAFETY: 注册只在启动期单核做；probe 链也只跑一次。载荷全为 Copy。
-unsafe impl Sync for RegistryCell {}
-
-static REGISTRY: RegistryCell = RegistryCell(core::cell::UnsafeCell::new(Registry {
-    entries: [None; MAX_DRIVERS],
-    n: 0,
-}));
+/// 驱动注册表本体。**数据和它的锁是同一个值**（ADR-760 第十八片）。
+///
+/// 载荷全为 `Copy`（`DriverEntry` 是 `Clone + Copy`），所以这张表可以是纯叶子：
+/// 锁内只读/写表项，没有任何 `Drop` 要在锁外跑。唯一的坑是 `probe_device`——
+/// 它在锁内调 `probe` 链，而 probe 会调 `alloc_mmio`（取 `TABLE`，**同 rank 45**）。
+/// 同 rank 嵌套当场就是锁序违规，所以 `probe_device` 先把表项快照到栈上再出锁。
+///
+/// 用 `new`（非 `new_isr_taken`）：注册与 probe 链都只在启动期任务上下文跑，从不在 ISR 里取。
+static REGISTRY: IrqSpinLock<Registry> =
+    IrqSpinLock::new(RANK_DRIVER_TABLE, Registry { entries: [None; MAX_DRIVERS], n: 0 });
 
 /// 注册一个驱动。**启动期调用**；表满回 `false`（不静默丢弃）。
 pub fn register(e: DriverEntry) -> bool {
-    // SAFETY: 启动期单核，没有并发访问者。
-    let r = unsafe { &mut *REGISTRY.0.get() };
+    let mut g = REGISTRY.lock();
+    let r = g.get();
     if r.n >= MAX_DRIVERS {
         return false;
     }
@@ -679,21 +714,18 @@ pub fn register(e: DriverEntry) -> bool {
 
 /// 已注册的驱动数（判据用）。
 pub fn registered() -> usize {
-    // SAFETY: 只读快照。
-    unsafe { (*REGISTRY.0.get()).n }
+    REGISTRY.lock().get().n
 }
 
 /// 已注册的驱动名（判据用；越界回 `None`）。
 pub fn driver_name(i: usize) -> Option<&'static str> {
-    // SAFETY: 只读快照。
-    let r = unsafe { &*REGISTRY.0.get() };
-    r.entries.get(i).and_then(|e| e.as_ref()).map(|e| e.name)
+    REGISTRY.lock().get().entries.get(i).and_then(|e| e.as_ref()).map(|e| e.name)
 }
 
 /// 清空注册表（判据用）。
 pub fn registry_clear() {
-    // SAFETY: 启动期单核。
-    let r = unsafe { &mut *REGISTRY.0.get() };
+    let mut g = REGISTRY.lock();
+    let r = g.get();
     for e in r.entries.iter_mut() {
         *e = None;
     }
@@ -709,9 +741,17 @@ pub fn registry_clear() {
 /// - 回 `Claimed` ⇒ **立即返回**（一台设备只归一个驱动）；
 /// - 回 `Failed` ⇒ **也立即返回**（是我的但坏了，不该让下一个驱动再试 —— 那会掩盖错误）。
 pub fn probe_device(dev: &crate::bus::pci::Dev) -> Option<(&'static str, ProbeOutcome)> {
-    // SAFETY: 只读快照。
-    let r = unsafe { &*REGISTRY.0.get() };
-    for e in r.entries.iter().flatten() {
+    // 先把表项快照到栈上再出锁：`(e.probe)(dev)` 会调 `driver::alloc_mmio`，
+    // 而那一步要取 `TABLE` —— 与本表**同 rank(45)**。持锁调用就是同 rank 嵌套 ⇒ 当场 L4。
+    // `DriverEntry` 是 `Copy`，8 个槽整个复制进栈只是一个 8×24 字节的 memcpy。
+    let mut buf: [Option<DriverEntry>; MAX_DRIVERS] = [None; MAX_DRIVERS];
+    let n = {
+        let mut g = REGISTRY.lock();
+        let r = g.get();
+        buf = r.entries;
+        r.n
+    };
+    for e in buf[..n].iter().flatten() {
         if !e.rule.matches(dev) {
             continue;
         }
@@ -831,8 +871,8 @@ pub fn register_builtin() -> usize {
 ///
 /// **不 probe**：只数规则。启动路径不该为了打一行日志去动设备。
 pub fn matching_rules(class: u8, subclass: u8) -> usize {
-    // SAFETY: 只读快照。
-    let r = unsafe { &*REGISTRY.0.get() };
+    let mut g = REGISTRY.lock();
+    let r = g.get();
     r.entries
         .iter()
         .flatten()

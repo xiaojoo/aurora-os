@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十七片
+### 2.1 已落地的十八片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -664,6 +664,60 @@ handler 与两次 `fetch_add` 全在锁外。
 > 差 56 是历史中间态留下的。按"能对上包级读数"的方式重算：内核 src 478（415 + 63）。
 > 这就是第十二片"双向对账"想防的那类偏差：**分项加起来不等于总数时，通常两个都不可信**。
 
+**第十八片 `driver/mod` 清零（17 → 0）：两座"没有锁但声明了 Sync"的表**
+
+`TABLE`（MMIO/DMA 句柄表）与 `REGISTRY`（驱动注册表）是 §1 里最典型的两座：
+
+```rust
+struct TableCell(UnsafeCell<Table>);
+// SAFETY: 只在 BSP 的驱动初始化与 ktest 序列里写；中断上下文在建表/撤表门口被 WrongContext 挡住
+unsafe impl Sync for TableCell {}
+```
+
+**那句 SAFETY 只挡写，不挡读。** `dma_read8`/`dma_read32` 这些访问器会被驱动自己的
+ISR 调用，那时 BSP 完全可能在任务上下文里跑 `alloc_dma`。所以这张表要的不是
+"没有并发写者"，是"读侧也要排他"——原来那句话混了两件事。
+
+但直接换类型不够，三处结构要动：
+
+**① `mmio_of` 不能返回 `&MmioEntry`。** 它的签名是 `fn mmio_of<'a>(...) -> Result<&'a MmioEntry>`
+—— 生命周期抹平到 `'a`，锁一加引用就出不来。而 `MmioRegion` 里有一个 `Mapping`（有 `Drop`），
+所以它不能 `Copy`。改成闭包：
+
+```rust
+fn mmio_do<R>(h: MmioHandle, owner: ModuleId, f: impl FnOnce(&MmioEntry) -> R) -> Result<R, DriverError>
+// 调用侧
+Self::mmio_do(h, self.owner, |e| e.region.read32(off).map_err(DriverError::Access))?
+```
+
+临界区里只有一次 volatile 读写，没有等待链。
+
+**② DMA 侧反过来不需要闭包。** `DmaEntry` 里真正要用的只有 `win`（`MmioWindow`，`Copy`）
+与 `len`；那个 `Mapping` 只负责 drop 时解映射，从不参与访问。所以 `dma_win` 把这两个字段
+复制出来就放锁，之后的 `dma_copy_in` 填 512 字节全在锁外——批量写不该占着表锁。
+
+**③ `probe_device` 必须先快照再出锁。** 它在锁内调 `(e.probe)(dev)`，而 probe 会调
+`alloc_mmio` → 取 `TABLE`。两张表**同 rank(45)**，同 rank 嵌套当场就是锁序违规。
+`DriverEntry` 是 `Copy`，8 个槽整个复制进栈只是一个 memcpy：
+
+```rust
+let mut buf: [Option<DriverEntry>; MAX_DRIVERS] = [None; MAX_DRIVERS];
+let n = { let mut g = REGISTRY.lock(); let r = g.get(); buf = r.entries; r.n };
+for e in buf[..n].iter().flatten() { ... (e.probe)(dev) ... }
+```
+
+`RANK_DRIVER_TABLE = 45` 的取值：它要能被已经持着 `BLOCK(37)`/`DENTRY(38)`/`NOTIFY(39)`
+的路径调用（`ahci::transfer` 持 `RANK_BLOCK` 时调 `dma_write*` 是真实路径）。放在 37 以下
+就会在那条路上报违规。
+
+**这一片没能加 `#![forbid(unsafe_code)]`，原因值得单独记。** `driver/mod.rs` 是模块根，
+它顶部的 inner attribute 作用于**整个 `driver` 模块树**——加上之后 `ahci.rs` 剩下的 4 处
+`ARM` 一起被判死（实测 4 条 `usage of an unsafe block` + 2 条 `implementation of an unsafe trait`）。
+前十七片的 forbid 全加在叶子文件上，从没暴露过这条规则。属性要等 ahci 清零。
+
+读数：**799 → 782**（U4 151 → 134）。`driver` 只剩 `ahci` 的 4 处 `ARM`
+（`UnsafeCell<Option<IrqHandle>>`，要 `disarm` 置回 `None`，`Once` 装不下）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -838,6 +892,18 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   `t_lock_*` 覆盖。真正的风险（ISR 里取锁 ⇒ 锁序违规）由 `RANK_IRQ=70` 的推导消掉，
   若推导错，默认档的 `t_irq_*` 会在第一发中断上就报 `L4 sync: 锁序违规`。
   对账：**808 → 799**、U4 160 → 151。
+- **第十八片（driver/mod 清零）**：这是公共层，所有驱动档都得跑。默认 **108/108**
+  （`run-26315.log`，elf `03c6f7ab9aa5`）、`handles` **166/166**（`run-26316.log`，elf
+  `c56869b8d267`）、`fbcon-live` **181/182**（`run-26317.log`，唯一 FAIL 是既有的
+  `t_kbd_inject`，elf `f15c77434c6b`）、**`virtio-blk` 115/115**（`run-26318.log`，elf
+  `dede6f53714a`）、**`nvme` 115/115**（`run-26319.log`，elf `1234e0724d49`）、
+  **`xhci` 108/108**（`run-26320.log`，elf `e8807fd93822`）、**`ahci-scratch` 117/117**
+  （`run-26321.log`，elf `06f64a2277e5`）、`aurora.py check` **56/56、rc=0**。
+  这一片的负样本不是"写错代码"，是**一次实测的编译错误**：在 `mod.rs` 顶部加
+  `#![forbid(unsafe_code)]` 之后 `cargo check` 直接报 4 条 `usage of an unsafe block`
+  + 2 条 `implementation of an unsafe trait` —— 全部来自子模块 `ahci.rs` 的 4 处 `ARM`。
+  它把"inner attribute 管整棵模块树"这条规则从文档里的一句话变成了当场可见的红。
+  对账：**799 → 782**、U4 151 → 134。
 
   与第十五片正好相反的一条对照：`nvme.rs` 只在 `--features nvme` 下编译，改它默认 ELF
   不变；**`xhci.rs` 默认档也编译**，默认 ELF 从 `6966f25eddf2` 变成了 `6db17034a834`。
@@ -863,8 +929,10 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
 ## 7 未决
 
 1. **剩下那些模块的形状已经枚举完，且都不属于"机械迁移"**：
-   - `driver/mod`（U4 17）：`DriverCtx::mmio_of` 返回抹平生命周期的 `&'a MmioEntry`，
-     锁一加引用就出不来 ⇒ 需要返回快照，属 API 形状变更；
+   - ~~`driver/mod`（U4 17）：`DriverCtx::mmio_of` 返回抹平生命周期的 `&'a MmioEntry`，
+     锁一加引用就出不来 ⇒ 需要返回快照，属 API 形状变更~~ —— **第十八片做掉了**。
+     "返回快照"不用改公开 API：`mmio_do` 是私有闭包入口，公开方法返回的全是标量。
+     真正的成本只有一处：`probe_device` 必须把 8 个 `Copy` 表项快照到栈上再出锁。
    - ~~`irq/mod`（9）：SAFETY 明写"读表方 `dispatch` 在 ISR 里只读函数指针并原子自增"，
      强行加锁会与任务上下文的 request/revoke 互等~~ —— **第十七片推翻了这条判断**。
      它不是"不能加锁"，而是"当时的锁形状不允许在锁内调 handler"。把计数搬出 `Entry`、

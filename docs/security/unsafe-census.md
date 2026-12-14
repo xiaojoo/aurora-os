@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 799 处。U1 159 · U2 199 · U3 4 · U4 151 · U5 235 · U6 51
+总计 782 处。U1 159 · U2 199 · U3 4 · U4 134 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -52,19 +52,29 @@
 > + `unsafe impl Sync` 不能照抄 `driver.rs` 那种"建/撤门口挡 ISR"的理由，
 > 只能真的换成锁：`static TABLE: IrqSpinLock<Table>`，新等级 `RANK_IRQ = 70`（最内层）。
 > 9 处一次清零，文件加 `#![forbid(unsafe_code)]`。对账：808−9=799；U4 160−9=151。
+>
+> **2026-12-14（ADR-760）第十八刀：`driver/mod` 清零 —— 两座"无锁但声明 Sync"的表**：
+> `TABLE`（MMIO/DMA 句柄表）与 `REGISTRY`（驱动注册表）都靠一句"只在 BSP 初始化期写"活着。
+> 那句话对**写**成立，对**读**不成立：`dma_read8` 这类访问器会在驱动自己的中断处理里被调。
+> 合成 `IrqSpinLock`（新等级 `RANK_DRIVER_TABLE=45`）后 17 处清零。
+> 结构上的要点有两个：`mmio_of` 返回 `&MmioEntry` 不能跨锁，改成在锁内跑闭包；
+> `probe_device` 在锁内调 probe 链会撞**同 rank** 的 `TABLE`，改成先快照到栈上再出锁。
+> **这一片没能加 `#![forbid(unsafe_code)]`**：`mod.rs` 上的 inner attribute 管着整个
+> `driver` 模块树，会把 `ahci.rs` 那 4 处 `ARM` 一起判死（实测 4+2 条错）。属性要等 ahci 清零。
+> 对账：799−17=782；U4 151−17=134。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 199 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 151 |
+| U4 | 并发共享状态与 UnsafeCell | 134 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：478 处（产品路径 415 + ktests 63）。
-> 这份分解与上表对得上：799 − 321（`user/*`）− 63（`ktests`）= 415。
+> 仅 `kernel/src` 的口径要另算：461 处（产品路径 398 + ktests 63）。
+> 这份分解与上表对得上：782 − 321（`user/*`）− 63（`ktests`）= 398。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -348,29 +358,32 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 | U4 | 1077 | `unsafe { *ARM.0.get() = Some(h) }; Ok(h.vector) }` |
 | U4 | 1141 | `unsafe { *ARM.0.get() } }` |
 | U4 | 1158 | `unsafe { *ARM.0.get() = None }; }` |
-### driver/mod
+**driver/mod —— 已清零（第十八刀）**
 
-句柄表 `TABLE` 与注册表 `REGISTRY` 两座 `UnsafeCell`，**都没有锁**：注释理由是「只在 BSP 的驱动初始化与 ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡住」。加锁会引入新的锁序（`TABLE` 被 `dma_of`/`mmio_of`/`take` 反复进出），属**决策**不是迁移。DMA 的 9 处 U3 已在第十三片进 `MmioWindow`，不再在此列。
+两座 `UnsafeCell`，都没锁，都写了 `unsafe impl Sync`，理由都是「只在 BSP 的驱动初始化与
+ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡住」。
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 142 | `unsafe impl Sync for TableCell {} static TABLE: TableCell = TableCell(UnsafeCell::new(Table::empty()));` |
-| U4 | 209 | `let t = unsafe { &mut *TABLE.0.get() }; let slot = t.free_mmio_slot().ok_or(DriverError::ResourceExhausted)?; let gen = t.fresh_gen();` |
-| U4 | 222 | `let e = unsafe { &*TABLE.0.get() }.mmio[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?; check_m(e, h.slot, h.gen, owner)?; Ok(e)` |
-| U4 | 271 | `match unsafe { &mut *TABLE.0.get() }.mmio[i].take() { Some(_) => Ok(()), None => Err(DriverError::NoSuchHandle(h.slot)),` |
-| U4 | 316 | `let t = unsafe { &mut *TABLE.0.get() }; let slot = t.free_dma_slot().ok_or(DriverError::ResourceExhausted)?; let gen = t.fresh_gen();` |
-| U4 | 335 | `let t = unsafe { &mut *TABLE.0.get() }; let slot = t.free_dma_slot().ok_or(DriverError::ResourceExhausted)?; let gen = t.fresh_gen();` |
-| U4 | 348 | `let e = unsafe { &*TABLE.0.get() }.dma[i].as_ref().ok_or(DriverError::NoSuchHandle(h.slot))?; check_d(e, h.slot, h.gen, owner)?; Ok(e)` |
-| U4 | 451 | `match unsafe { &mut *TABLE.0.get() }.dma[i].take() { Some(_) => Ok(()), None => Err(DriverError::NoSuchHandle(h.slot)),` |
-| U4 | 516 | `let t = unsafe { &*TABLE.0.get() }; (t.mmio.iter().filter(\|e\| e.is_some()).count(), t.dma.iter().filter(\|e\| e.is_some()).count()) }` |
-| U4 | 548 | `unsafe { &*TABLE.0.get() }.mmio[usize::from(slot)].as_ref().map(\|e\| e.gen) }` |
-| U4 | 654 | `unsafe impl Sync for RegistryCell {}  static REGISTRY: RegistryCell = RegistryCell(core::cell::UnsafeCell::new(Registry {` |
-| U4 | 664 | `let r = unsafe { &mut *REGISTRY.0.get() }; if r.n >= MAX_DRIVERS { return false;` |
-| U4 | 676 | `unsafe { (*REGISTRY.0.get()).n } }` |
-| U4 | 682 | `let r = unsafe { &*REGISTRY.0.get() }; r.entries.get(i).and_then(\|e\| e.as_ref()).map(\|e\| e.name) }` |
-| U4 | 689 | `let r = unsafe { &mut *REGISTRY.0.get() }; for e in r.entries.iter_mut() { *e = None;` |
-| U4 | 706 | `let r = unsafe { &*REGISTRY.0.get() }; for e in r.entries.iter().flatten() { if !e.rule.matches(dev) {` |
-| U4 | 828 | `let r = unsafe { &*REGISTRY.0.get() }; r.entries .iter()` |
+这个理由只挡写，不挡读：`dma_read8`/`dma_read32` 这些访问器会被驱动自己的 ISR 调用，
+那时 BSP 完全可能在任务上下文里跑 `alloc_dma`。所以问题不是"有没有并发写者"，
+而是"读侧要不要排他"——要。
+
+改法三处比"换个类型"要多想一步：
+
+1. **`mmio_of` 不能返回 `&MmioEntry`。** `MmioRegion` 里有一个 `Mapping`（有 `Drop`），
+   所以它不能 `Copy`，引用一放锁就失效。改成 `mmio_do(h, owner, |e| ...)`：
+   校验与"用它的那半步"一起在锁内，而临界区里只有一次 volatile 读写。
+2. **DMA 侧反过来不需要闭包。** 真正要用的只有 `win`（`MmioWindow`，`Copy`）与 `len`，
+   `Mapping` 只负责 drop 时解映射。所以锁只包住"校验 + 复制两个字段"，
+   之后的批量填 512 字节全在锁外。
+3. **`probe_device` 必须先快照再出锁。** 它在锁内调 `probe` 链，而 probe 会调
+   `alloc_mmio` → 取 `TABLE`，与本表**同 rank(45)**。同 rank 嵌套当场就是锁序违规。
+   `DriverEntry` 是 `Copy`，8 个槽整个复制进栈只是一个 memcpy。
+
+**这一片没能加 `#![forbid(unsafe_code)]`，而且原因值得记住**：`driver/mod.rs` 是模块根，
+它顶部的 inner attribute 作用于**整个 `driver` 模块树**，会把 `ahci.rs` 剩下的 4 处
+`ARM` 一起判死（实测：4 条 `usage of an unsafe block` + 2 条 `implementation of an unsafe trait`）。
+所以属性只能等 ahci 清零之后再加。前十七片都是叶子文件，没暴露过这条规则。
+
 **driver/nvme —— 已清零（第十五刀）**
 
 形状与 `virtio`/`ahci` 那一族不同：不是"整块 `Option<State>` 读一次"，而是
