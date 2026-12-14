@@ -1,7 +1,9 @@
 //! 16550 串口收发：启动日志与控制台输入（手册 §4.5）。
 //!
-//! 端口 I/O 属 unsafe；`aurora-kernel` 已整体登记在 `docs/security/unsafe-whitelist.toml`
-//! （垂直切片阶段的临时状态，§2.5 拆 crate 后由 aurora-arch/aurora-hw 承接）。
+//! **本文件没有任何 `unsafe`**（ADR-760 第二十九片起）：端口 I/O 收进 `crate::port`，
+//! 剩下的全是普通寄存器读写与原子操作。`#![forbid(unsafe_code)]` 钉住这一点——
+//! 串口是"其他一切结论都从它读出来"的那条通道，它自己不该有一行让人怀疑的代码。
+#![forbid(unsafe_code)]
 
 use core::fmt;
 use core::fmt::Write;
@@ -17,25 +19,31 @@ const R_LSR: u16 = 5;
 const LSR_DATA: u8 = 0x01;
 const LSR_THRE: u8 = 0x20;
 
+/// 端口 I/O 的实现已收进 `crate::port`（ADR-760 第二十九片），这里保留原名字，
+/// `diag/exit`、`input/kbd`、`bus/acpi` 的调用点一个字不改。
+/// 16-bit 那条的理由随实现搬走了（PM1_CNT 拆成两字节会被设备建模成两次事件），
+/// 现在写在 `crate::port::out16` 上。
+// 实现已收进 `crate::port`（ADR-760 第二十九片）。这里保留原名字做成薄壳而不是
+// `pub use`：`check_module_interfaces` 的 public_api 扫描只认 `pub fn`，不认重导出，
+// 而 `serial::out8/in8/out16` 正是登记在 `diagnostics.public_api` 里的名字。
+
+/// 8 位端口写。实现见 `crate::port::out8`。
 #[inline]
 pub fn out8(port: u16, v: u8) {
-    // SAFETY: `out` 只做端口写，不访问内存、不影响 Rust 可观测状态；端口号由本模块常量给出。
-    unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) }
+    crate::port::out8(port, v)
 }
 
-/// ACPI PM1_CNT 等寄存器要求一次 16-bit I/O，拆成两个字节会被设备建模成两次事件。
+/// 16 位端口写。PM1_CNT 这类寄存器要求一次 16-bit I/O，拆成两个字节会被设备建模成两次事件
+/// ——理由原先写在这里，现在随实现写在 `crate::port::out16` 上。
 #[inline]
 pub fn out16(port: u16, v: u16) {
-    // SAFETY: `out` 只写指定 I/O 端口，不访问内存；调用方负责端口属于已发现的固定寄存器。
-    unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags)) }
+    crate::port::out16(port, v)
 }
 
+/// 8 位端口读。实现见 `crate::port::in8`。
 #[inline]
 pub fn in8(port: u16) -> u8 {
-    let v: u8;
-    // SAFETY: `in` 同上。
-    unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) };
-    v
+    crate::port::in8(port)
 }
 
 /// 串口自检是否通过。**这是本文件存在的核心理由**：如果日志通道其实是哑的，

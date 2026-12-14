@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 730 处。U1 149 · U2 186 · U3 2 · U4 107 · U5 235 · U6 51
+总计 727 处。U1 146 · U2 186 · U3 2 · U4 107 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -161,11 +161,18 @@
 > `sync/mod` 的 `open_window_raw`/`close_window_raw` 两处 `asm!` 换成 `instructions::sti()`/`cli()`。
 > **`save_and_cli` 的 `pushfq; pop; cli` 保留**：它要"读旧 EFLAGS 再清 IF"在**一次** `asm!` 里完成，
 > 拆成 `save_flags() + cli()` 会在中间留一个"保存的是哪一刻的标志"的插入点。
-> 净 −2：732−2=730；U1 151−2=149。
+> 净 −2：732−2=730；U1 149。
+>
+> **2026-12-14（ADR-760）第二十九刀：`crate::port` 落地，`bus/hw` 与 `diag/serial` 的端口 I/O 合一**：
+> 六条 `in`/`out`（8/16/32 位）只留一份实现；`bus/hw` 的 `outb/inb/outw/inw/outl/inl` 与
+> `diag/serial` 的 `out8/in8/out16` 改成 `pub use ... as ...` 的 re-export——**旧名字保留，调用点一个字未改**
+> （`bus/pci`、`driver/fw_cfg`、`diag/exit`、`input/kbd` 全部不动）。
+> `bus/hw` U1 6 → 0（剩 4 处 U2 是 MMIO）、`diag/serial` U1 3 → 0（整段登记删除）、`port` 自身 6 处。
+> 净 −3：730−3=727；U1 149−3=146。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
-| U1 | 架构入口与特殊寄存器 | 149 |
+| U1 | 架构入口与特殊寄存器 | 146 |
 | U2 | 页表、物理内存与 MMIO | 186 |
 | U3 | DMA 与设备共享内存 | 2 |
 | U4 | 并发共享状态与 UnsafeCell | 107 |
@@ -173,8 +180,8 @@
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：409 处（产品路径 350 + ktests 59）。
-> 这份分解与上表对得上：730 − 321（`user/*`）− 59（`ktests`）= 350。
+> 仅 `kernel/src` 的口径要另算：406 处（产品路径 347 + ktests 59）。
+> 这份分解与上表对得上：727 − 321（`user/*`）− 59（`ktests`）= 347。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -496,14 +503,8 @@ static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe
 |---|---|---|
 | U2 | 44 | `Ok(unsafe { core::ptr::read_volatile((self.base + off as u64) as *const $t) })` —— `mmio_scalar!` 宏体 |
 | U2 | 51 | `unsafe { core::ptr::write_volatile((self.base + off as u64) as *mut $t, v) }` —— 同一个宏体 |
-| U2 | 92 | `unsafe { core::ptr::copy_nonoverlapping(...) }` —— `write_slice`，整行 memcpy |
-| U2 | 109 | `unsafe { let dst = ...; for i in 0..n { write_volatile(...) } }` —— `write_each`，逐像素写 |
-| U1 | 189 | `out dx, al`（端口 I/O） |
-| U1 | 198 | `in al, dx` |
-| U1 | 207 | `out dx, ax` |
-| U1 | 216 | `in ax, dx` |
-| U1 | 224 | `out dx, eax` |
-| U1 | 232 | `in eax, dx` |
+| U2 | 103 | `unsafe { core::ptr::copy_nonoverlapping(...) }` —— `write_slice`，整行 memcpy |
+| U2 | 120 | `unsafe { let dst = ...; for i in 0..n { write_volatile(...) } }` —— `write_each`，逐像素写 |
 
 **ADR-760 第十一片：U2 7 → 4。** 原来 `read8/16/32`、`write8/16/32` 六个方法各带一个
 `unsafe`（六份一模一样的指针换算），现在折进 `mmio_scalar!` 一个宏——**宏体只有十行，
@@ -514,6 +515,45 @@ static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe
 
 新增 `write_each` 是给帧缓冲一行用的：源是 `AtomicU32` 数组，不能当内存块
 `copy_nonoverlapping`（原子类型不是普通内存），只能逐字取出来写。
+
+### port
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 43 | `unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) }` （`out8`）|
+| U1 | 54 | `in al, dx`（`in8`）|
+| U1 | 64 | `out dx, ax`（`out16`）|
+| U1 | 74 | `in ax, dx`（`in16`）|
+| U1 | 84 | `out dx, eax`（`out32`）|
+| U1 | 94 | `in eax, dx`（`in32`）|
+
+六处、六个函数，一个位宽一个。它们原来分两处住着：`bus/hw` 的 `outb/inb/outw/inw/outl/inl`
+（U1 6）与 `diag/serial` 的 `out8/out16/in8`（U1 3）——**同一批指令写了两份**，
+而且两份的注释还在解释同一件事。
+
+**为什么包成安全函数**：与 `instructions` 同一条论证，但多一层。这些指令不访问内存、
+不动栈、不改标志位（`options(nomem, nostack, preserves_flags)`）。它们**确实**有副作用
+——写错端口会改设备状态——但那不是 UB，设备状态不在 Rust 的内存模型里。`unsafe`
+在这里保护不了任何东西，它只会让人以为"写了 `unsafe` 就等于审过了端口号"。
+真正的判据只有一条：**端口号是对的**，那只能由调用点的上下文回答。
+
+**为什么不搬进 `arch/x86_64/`**：`arch` 已经依赖 `pci`（`bus/*`，CAM 回退路径）与
+`diagnostics`（`diag/*`），端口 I/O 搬进去就是给环内边加站点。`port` 只依赖 `core`，
+`bus -> port` 与 `diagnostics -> port` 都是环外单向边——与第二十八片同一个判断。
+
+**一个刻意的选择：新模块按位宽命名，旧名字留成薄壳**。`bus/hw` 的历史名字是
+`outb`/`inw`（b/w/l 后缀），`diag/serial` 是 `out8`/`out16`/`in8`；两套名字都有调用者，
+而且都登记在各自的 `public_api` 里。所以两个文件各留一组 `#[inline]` 薄壳转发到 `crate::port`：
+**接口一个字不动，实现只有一份**。
+
+第一版写的是 `pub use crate::port::{...}`，被门禁当场打回：
+`check_module_interfaces` 的 public_api 扫描**只认 `pub fn`，不认重导出**——
+九条 `bus/hw 没有 pub 符号 outb` / `diag/serial 没有 pub 符号 in8` 一次报全。
+这不是门禁的缺陷：登记表要能对应到"这个模块自己声明的接口"，重导出属于另一层事实。
+薄壳是这份登记模型下唯一同时满足"接口不变"与"实现一份"的形状。
+
+顺带记一条测量：`inw` 与 `out16` 目前**没有调用者**，但它们是 `public_api` 的登记项。
+薄壳留着的代价是九行转发，删掉的代价是接口变动——按"本片只搬实现"的边界，留着。
 
 ### bus/pci
 
@@ -541,13 +581,8 @@ static AP_ROLE: RoleCell = RoleCell(UnsafeCell::new(None));   // 同样 + unsafe
 | U6 | 270 | `let next = unsafe { (fp as *const u64).read_volatile() }; // SAFETY: 同上，偏移在同一个已映射的帧内（rbp 指向帧头，+8 不会越出这一页的 //  ` |
 | U6 | 273 | `let ret = unsafe { ((fp + 8) as *const u64).read_volatile() }; // 先记这一帧，再决定要不要往上走：这一层帧的返回地址是有效的，即使它的上一帧 // 的链断` |
 
-### diag/serial
-
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U1 | 23 | `unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) }` |
-| U1 | 30 | `unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags)) }` |
-| U1 | 37 | `unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) };` |
+> 以下段落是**已清零模块**的片段记录（原本挂在 `### diag/serial` 下；该模块于第二十九片清零，
+> 标题随登记一起删除，段落留在这里）。
 
 **display/frame（ADR-760 第十片 15 → 7，第十一片 7 → 0，已进 `[forbid]`）**
 

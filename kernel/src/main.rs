@@ -48,6 +48,7 @@ mod network;
 /// ADR-760 第六片：Once<T> 独立成顶层模块（不进 sync，否则 pci->sync 会加胖 SCC）。
 mod once;
 mod percpu;
+mod port;
 #[cfg(feature = "block-notify")]
 pub(crate) mod notify_broker;
 mod resource;

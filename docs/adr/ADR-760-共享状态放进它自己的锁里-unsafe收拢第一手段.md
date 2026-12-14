@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十八片（含一片宿主补齐）
+### 2.1 已落地的二十九片（含一片宿主补齐）
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -1201,6 +1201,77 @@ fn close_window_raw() { instructions::cli(); }
 读数：**732 → 730**（U1 151 → 149），`sync/mod` 12 → 10、`instructions` 4（换名，总数不变）。
 内核 src 411 → 409（产品 352 → 350）。
 
+
+**第二十九片 `crate::port`：端口 I/O 合一，顺带撞出一条门禁事实**
+
+上一片把 `instructions` 挪到 crate 根之后，同一个形状立刻在别处冒出来：**端口 I/O 写了两份**。
+
+```text
+bus/hw.rs     outb / inb / outw / inw / outl / inl   ← 6 处 asm
+diag/serial.rs out8 / out16 / in8                    ← 3 处 asm
+```
+
+九处 `in`/`out`，两套命名（b/w/l 后缀 vs 位宽），两份互相独立的注释在解释同一件事。
+`bus/hw` 的注释甚至写着"PCI 的 CAM 回退路径要 in/out；除此之外内核只用它访问 isa-debug-exit"
+——而 `diag/serial` 就在旁边用着同样的指令。
+
+**论证与 `instructions` 同源，但多一层。** 这些指令不访问内存、不动栈、不改标志位
+（`options(nomem, nostack, preserves_flags)`）。它们**确实**有副作用：写错端口会改设备状态。
+但那不是 UB——设备状态不在 Rust 的内存模型里。`unsafe` 在这里保护不了任何东西，
+它只会让人以为"写了 `unsafe` 就等于审过了端口号"。真正的判据只有一条：
+**端口号是对的**，那只能由调用点回答。
+
+比 `cli`/`sti` 多出来的那一层是：`sti` 的影响止于本 CPU，端口 I/O 通过芯片组到设备，
+而且**读端口可能清掉设备里的状态**（读 LSR 清错误位、读 data 端口取走一个字节）。
+所以每个读函数都必须是"有来历的一次读"，不存在探一下看看的用法——这条写进了模块文档，
+因为它同样不在签名里。
+
+**为什么还是不能进 `arch`**：`arch` 已依赖 `pci`（CAM 回退）与 `diagnostics`，端口 I/O
+搬进去就是给环内边加站点。`port` 只依赖 `core`，`bus -> port` 与 `diagnostics -> port`
+都是环外单向边。这是上一片那条公式的第二次应用。
+
+**本片真正的新知识在门禁上。**
+
+第一版为了"调用点一个字不改"，把两个文件里的端口函数换成重导出：
+
+```rust
+pub use crate::port::{in16 as inw, in32 as inl, in8 as inb, out16 as outw, out32 as outl, out8 as outb};
+```
+
+编译过了，`check-unsafe` 也过了。然后 `check-module-interfaces` 一次报出九条：
+
+```text
+pci.public_api: bus/hw 没有 pub 符号 inl
+pci.public_api: bus/hw 没有 pub 符号 outl
+...
+diagnostics.public_api: diag/serial 没有 pub 符号 in8
+```
+
+**`public_api` 的扫描只认 `pub fn`，不认 `pub use`。** 这不是门禁的缺陷——
+登记表要对应的是"这个模块自己声明了什么接口"，重导出属于另一层事实。
+但它的后果很具体：想同时做到"接口不变"和"实现只有一份"，`pub use` 不行，只能写薄壳：
+
+```rust
+/// 8 位端口写。实现见 `crate::port::out8`。
+#[inline]
+pub fn outb(port: u16, v: u8) { crate::port::out8(port, v) }
+```
+
+九行转发，零 `unsafe`。**这是本仓库的登记模型逼出来的形状，不是设计偏好**——
+记在这里，因为下次遇到"搬实现但不想动接口"时会先想到 `pub use`，而它会被拒。
+
+顺带一条测量：`hw::inw` 与 `serial::out16` **没有调用者**，但两个名字都在 `public_api` 里。
+按"本片只搬实现"的边界，薄壳留着；删名是接口变动，得单独一片。
+
+**`diag/serial` 因此进了 `[forbid]`。** 它原来 3 处，全在端口函数里；搬走之后 0 处，
+于是 `#![forbid(unsafe_code)]` 加得上。这条的分量不在数量而在位置：串口是
+"其他一切结论都从它读出来"的那条通道，它自己进 forbid 之后，
+**"日志代码里不会有让人怀疑的行"变成编译期事实**，而不再是一句承诺。
+
+读数：**730 → 727**（U1 149 → 146），`bus/hw` U1 6 → 0（剩 4 处 U2 是 MMIO）、
+`diag/serial` 3 → 0（整段登记删除，进 `[forbid]`）、`port` 自身 6 处。
+内核 src 409 → 406（产品 350 → 347）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1734,6 +1805,57 @@ ids=[0, 1, 2, 3]` 说明 `MP_SNAP` 存进了 `Once`；默认档的 `t_ap_boot_ab
 
 对账：**732 → 730**、U1 151 → 149。内核 src 411 → 409（产品 352 → 350）。
 
+**第二十九片（730 → 727）：这一片有一件所有档位共享的证据，以及一次必须记下来的崩溃**
+
+端口 I/O 与前面各片不同：它不是"某条路径上的一个类型"，而是**所有路径都要经过的一层**。
+串口写、PCI 的 CAM 回退、ACPI 的 PM1_CNT、键盘的 0x60/0x64——任何一处端口号或位宽写错，
+最先坏的是日志本身。所以本片有一条**不需要额外用例**的验证：
+
+> 只要有任何一档打印出了 ktest 汇总行，`port::out8` 这条最窄的路就是对的。
+> 如果它写错了，那一档连一行 `ktests: total=` 都到不了。
+
+| 档 | 结果 | 覆盖的是哪些端口消费者 |
+| --- | --- | --- |
+| 默认 | 108/108 | 串口（`out8`/`in8`，全程）+ ACPI（`out16`/PM1_CNT）+ 键盘 |
+| `--features handles` | 166/166 | 同上 + ktest 面最宽的一组 |
+| `--features framebuffer` | 177/177（**第三次才拿到**，见下） | 同上 + 显示路径；`fb: 几何 宽=1280 高=800 步长=5120 bpp=3` 与片 27 一致 |
+
+`bus/pci` 的 CAM 回退（`outl`/`inl`）在 QEMU 上走的是 ECAM 而非 CAM，所以这一档
+**不覆盖**它——与第二十七片 `open_window_raw` 同一类诚实边界：32 位端口那两条只被编译过，
+没有被执行过。
+
+**那次崩溃必须单独写。**
+
+`--features framebuffer` 第一跑 `判定=EXCEPTION qemu_rc=39`，日志末尾是：
+
+```text
+[warn] va: 保留 0x100100000(+8192B) 第 1 页仍已映射，不放手（本次来自 0x100101000）
+[fatal] unexpected vector=8 err=0x0 rip=0xffffffff800c0fb2
+[cpu] vec=8 err=0x0 rip=... cs=0x8 rflags=0x86 rsp=0xffff80003084ac90 ss=0x10
+[cpu] cr2=0xffff80003084ac88 ... rsp0=0xffff800030858ff0 ... pf_stale_hits=0
+```
+
+把 `rip` 对着同一份 ELF 的符号表查出来，落在 **`time::timer::on_tick + 0x12`**——
+函数序言附近，也就是某条 `push` 上。`cr2` 比 `rsp` 小 8，`vec=8` 是 double fault：
+一次取指/入栈缺页在中断上下文里没能补上。`cr2` 与 `rsp0` 之间差 `0xE368`（58,216 字节），
+说明栈的**中间**某一页不可用，而不是越过了栈底。
+
+**这是不是本片引入的？三条证据说不是，但也说不能排除"被本片暴露"**：
+
+1. 崩溃点 `on_tick` 里没有任何端口 I/O——本片改的是 `bus/hw` 与 `diag/serial` 的实现位置，
+   两者都不在定时器路径上。
+2. **同一份 ELF**（`537045a8469c`）随后两跑都是 177/177 PASS（`run-26376`、`run-26377`）。
+   非确定性 ⇒ 不是编译产物里的确定性错误。
+3. 但代码布局确实变了（`port` 让 `hw`/`serial` 各多一层 `#[inline]` 薄壳，模块路径也变了），
+   所以"本片让 `on_tick` 的栈帧位置挪动、把一个既有边界顶破"这条**排除不掉**。
+
+按纪律，这是一条**新观察，不是本片修的**：滚进 §7 未决，需要单独一片去查
+"中断上下文里内核栈缺页为什么没被兜住"。它比本片任何一处收拢都重要——
+`vec=8` 意味着一次崩溃现场什么都没留下（`crash: 摘要写不进盘 Io(Ctx(WrongContext))`）。
+
+对账：**730 → 727**、U1 149 → 146。内核 src 409 → 406（产品 350 → 347）。
+`diag/serial.rs` 进入 `[forbid]` 清单（第 12 项）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -1741,6 +1863,20 @@ ids=[0, 1, 2, 3]` 说明 `MP_SNAP` 存进了 `Once`；默认档的 `t_ap_boot_ab
 不涉及盘上格式、不涉及 ABI。
 
 ## 7 未决
+
+-1. **`--features framebuffer` 第一跑的 double fault（第二十九片发现，未修）**：
+   同一份 ELF（`537045a8469c`）三跑里一跑 `vec=8`，`rip` 符号化为
+   `time::timer::on_tick + 0x12`（函数序言），`cr2 = rsp - 8`、`err=0x0`（页不存在），
+   `cr2` 距 `rsp0` 还有 58,216 字节——**栈的中间一页不可用**，不是越过栈底。
+   本片改的是端口 I/O 的实现位置，`on_tick` 里没有端口 I/O；但代码布局确实变了
+   （`hw`/`serial` 各多一层 `#[inline]` 薄壳，模块路径也变了），所以"本片暴露"与
+   "本片引入"在现有证据下都排除不掉。
+   要查的是：**中断上下文里内核栈缺页为什么没被兜住**（`pf_stale_hits=0`，
+   说明不是 stale TLB）。它的严重性高于本 ADR 任何一处收拢——崩溃现场什么都没留下
+   （`crash: 摘要写不进盘 Io(Ctx(WrongContext))`），只剩串口那两行。
+   定位方法已经现成：把 `rip` 拿 ELF 的 `.symtab` 查一遍（这次查到的是
+   `_RNvNtNtCs96WKxW2rpAP_13aurora_kernel4time5timer7on_tick`）。
+   复现方式：连跑 `--features framebuffer`，本片三跑里命中一次。
 
 0. **`validate_free` 要不要加 `p % cls == 0`（第二十六片带来的外部建议，暂不做）**：
    槽位是按大小类对齐切出来的，如果 `dealloc` 的调用方传错了 `size`，槽位会被放进错的大小类，

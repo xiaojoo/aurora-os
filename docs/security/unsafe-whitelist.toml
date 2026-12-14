@@ -362,7 +362,12 @@ U2 = 10
 # `asm!("sti"/"cli")` 换成函数调用（`save_and_cli` 的 `pushfq/pop/cli` 保留：读旧值与
 # 清 IF 必须同在一次 `asm!` 里）。4 处 U1 只是换模块名，总数不变。
 # 净 −2：732-2=730、U1 151-2=149。
-total = 730
+# 2026-12-14 ADR-760 第二十九片：新增顶层 `port`（`in`/`out` 六条，U1 6），
+# `bus/hw` 的六个端口函数与 `diag/serial` 的三个端口函数改成对它的 re-export
+# （旧名字保留，调用点一字未改）。理由同第二十八片：`arch -> pci`/`arch -> diagnostics`
+# 都是环内边，端口 I/O 搬不进 `arch`；`port` 只依赖 `core`，`bus -> port` 与
+# `diagnostics -> port` 都是环外单向边。净 −3：730-3=727、U1 149-3=146。
+total = 727
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -370,7 +375,7 @@ total = 730
 # 对账：783+1=784、U6 44+1=45。
 # 2026-12-07 ADR-406：+user/mlprobe U1 3、U5 1（int 0x80 与两处自跳转）。
 # 对账：833+4=837、U1 148+3=151、U5 188+1=189。
-U1 = 149
+U1 = 146
 # 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
 # 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
 # 对账：832+1=833、U2 198+1=199。
@@ -428,6 +433,13 @@ U4 = 1
 U2 = 2
 U4 = 1
 
+# ADR-760 第二十九片新增：端口 I/O 六条（`in`/`out` 的 8/16/32 位）。
+# 与 `instructions` 同一判断：这些指令不访问内存、不动栈、不改标志位
+# （`options(nomem, nostack, preserves_flags)`），危险的是"端口号对不对"，
+# 那只能由调用点回答。`bus/hw` 与 `diag/serial` 原来各写一份，现在只有这一份。
+[modules."port"]
+U1 = 6
+
 [modules."arch/x86_64/trap"]
 U1 = 18
 U4 = 9
@@ -459,10 +471,11 @@ U3 = 2
 U2 = 1
 
 [modules."bus/hw"]
-U1 = 6
 # ADR-760 第十一片：六个标量 accessor 折进 `mmio_scalar!` 宏（宏体一份 read/write），
 # 加上 `write_each`，U2 从 7 收到 4。`MmioWindow` 是这些访问唯一的安全出口。
 U2 = 4
+# ADR-760 第二十九片：U1 6（端口 I/O）→ 0，实现搬进 `crate::port`，这里只剩
+# `pub use` 的旧名字（`outb/inw` 那套）。剩下的 4 处 U2 都是 MMIO。
 
 # ADR-760 第六片：ECAM 与设备表进 `Once<T>`，U4 7 → 0。剩下的 3 处是
 # `cfg_read32`/`cfg_write32`/`dev_cfg_read32` 的 volatile 访问（U2，MMIO 本体）。
@@ -471,9 +484,6 @@ U2 = 3
 
 [modules."diag/crash"]
 U6 = 2
-
-[modules."diag/serial"]
-U1 = 3
 
 [modules."filesystem/aurorafs"]
 # **ADR-403**：提交用的静态操作区 `commit_scratch()`。
@@ -765,6 +775,10 @@ files = [
   # 这一条的形状值得记：它**同时需要**"写一次"和"没写的时候也能读"，
   # 后者靠一份 `static DEFAULTS` 而不是把 `Once` 的返回值变 Option —— 调用方一行没改。
   "kernel/src/arch/hooks.rs",
+  # ADR-760 第二十九片：端口 I/O 搬进 `crate::port` 之后 0 处。
+  # 这条的分量在位置上：串口是"其他一切结论都从它读出来"的那条通道，
+  # 它自己进 forbid 之后，"日志代码里不会有让人怀疑的行"成为编译期事实。
+  "kernel/src/diag/serial.rs",
 ]
 
 # **为什么还有一个 `[deny]` 档**：`block_io.rs` 里有一条 `crate::ktest!` 注册，宏展开的

@@ -223,56 +223,47 @@ impl MmioRegion {
 
 // ------------------------------------------------------------------ 端口 I/O
 //
-// PCI 的 CAM 回退路径要 `in/out`；除此之外内核只用它访问 isa-debug-exit（见 exit.rs 的同一写法）。
+// 实现已收进 `crate::port`（ADR-760 第二十九片）：端口 I/O 与 `cli`/`sti` 同类——
+// 不动内存、不动栈、不改标志位，危险的是"端口号对不对"，那只能由调用点回答，
+// 类型签名管不了。而它**不能**搬进 `arch`：`arch -> pci` 已是环内边，加站点就撞棘轮。
+//
+// 这里保留历史名字（`outb/inw` 那套）做成**薄壳**而不是 `pub use`：
+// `check_module_interfaces` 的 public_api 扫描只认 `pub fn`，不认重导出，
+// 而 `bus.public_api` 里登记的正是这些名字（`pci` 的 CAM 回退与 `driver/fw_cfg` 都在用）。
+// 于是"接口一个字不动"与"实现只有一份"这两件事同时成立。
 
-/// 8 位端口写。fw_cfg 的 selector 是 16 位端口、data 是 8 位端口。
+/// 8 位端口写。实现见 `crate::port::out8`。
+#[inline]
 pub fn outb(port: u16, v: u8) {
-    // SAFETY: 端口写不影响内存，调用方负责端口是对的
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags))
-    }
+    crate::port::out8(port, v)
 }
 
-/// 8 位端口读。
+/// 8 位端口读。实现见 `crate::port::in8`。
+#[inline]
 pub fn inb(port: u16) -> u8 {
-    let v: u8;
-    // SAFETY: 同上；端口读没有内存副作用，但不能被优化掉
-    unsafe {
-        core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags))
-    }
-    v
+    crate::port::in8(port)
 }
 
-/// 16 位端口写。
+/// 16 位端口写。实现见 `crate::port::out16`。
+#[inline]
 pub fn outw(port: u16, v: u16) {
-    // SAFETY: 同 outb
-    unsafe {
-        core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags))
-    }
+    crate::port::out16(port, v)
 }
 
-/// 16 位端口读。
+/// 16 位端口读。实现见 `crate::port::in16`。
+#[inline]
 pub fn inw(port: u16) -> u16 {
-    let v: u16;
-    // SAFETY: 同 inb
-    unsafe {
-        core::arch::asm!("in ax, dx", in("dx") port, out("ax") v, options(nomem, nostack, preserves_flags))
-    }
-    v
+    crate::port::in16(port)
 }
 
+/// 32 位端口写（PCI 的 CAM 地址/数据寄存器）。实现见 `crate::port::out32`。
+#[inline]
 pub fn outl(port: u16, v: u32) {
-    // SAFETY: 端口写不影响内存，调用方负责端口是对的
-    unsafe {
-        core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags))
-    }
+    crate::port::out32(port, v)
 }
 
+/// 32 位端口读（PCI 的 CAM 地址/数据寄存器）。实现见 `crate::port::in32`。
+#[inline]
 pub fn inl(port: u16) -> u32 {
-    let v: u32;
-    // SAFETY: 同上；端口读没有内存副作用，但**不能**被优化掉，所以标了 nomem 也留着 volatile 语义
-    unsafe {
-        core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags))
-    }
-    v
+    crate::port::in32(port)
 }
