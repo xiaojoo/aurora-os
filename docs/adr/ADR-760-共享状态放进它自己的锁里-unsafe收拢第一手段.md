@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十三片
+### 2.1 已落地的二十四片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -914,6 +914,31 @@ ROOT.get()
 读数：**760 → 754**（U1 155 → 151、U2 195 → 193），`filesystem/initramfs` 2 → 0
 （整段登记删除）、`capture` 30 → 26。内核 src 439 → 433（产品 376 → 370）。
 
+**第二十四片 两块根本不需要锁的静态量**
+
+这一片没有引入锁，也没有把数据搬进锁——它收掉的是**两处被写成了"需要 unsafe"、
+但根本不存在并发问题**的静态量。放在 `IrqSpinLock` 之后做，是因为它们落在同一个判据的另一侧：
+"这块数据能不能被编译器管住"和"它需不需要一把锁"，是两个问题。
+
+第一处 `arch/hooks`（3 处）：`HooksCell(UnsafeCell<SchedHooks>)` + `unsafe impl Sync` + 读写各一。
+形状是"装一次、之后只读"，但它比典型的 `Once` 多一条要求：
+**装之前也要能返回一份有效表**（`sched()` 返回 `&'static SchedHooks`，不是 `Option`）。
+两条要求合起来是 `Once<SchedHooks>` + 一份 `static DEFAULTS: SchedHooks`（全是空实现），
+`sched()` 写成 `HOOKS.get().unwrap_or(&DEFAULTS)`。**调用方一行没改**，整文件进 `[forbid]`。
+
+值得记的是那第三条路：`Once` 的常规用法是"要么返回 `Option`、要么调用方保证已装"。
+当"没装时有一份可用的默认实现"是真实语义时（这个接缝的一整套 `no_*` 桩就是），
+`DEFAULTS` 比分流到 `Option` 便宜得多——后者要动每个调用点，而且会把"未装 `sched`"
+从一份可用的桩退化成一条 `unwrap`。
+
+第二处 `filesystem/fs_open`（2 处）：`static mut ROOT_PORT: u8` 上的 `read_volatile`/`write_volatile`。
+`volatile` 想说的是"别优化掉"，它同时把"这块内存有人写"变成了一件需要 `unsafe` 的事。
+而这里要的东西只是一个原子字节：`AtomicU8` 的 `load`/`store` 既不会被优化掉，
+也不允许被 `&mut` 别名。`0` 作"没设置"的哨兵照旧。
+
+读数：**754 → 749**（U2 193 → 191、U4 120 → 117），`arch/hooks` 3 → 0、`filesystem/fs_open` 2 → 0。
+内核 src 433 → 428（产品 370 → 365）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1295,6 +1320,28 @@ t_ahci_capture_quarantine -> ok
 
 对账：**760 → 754**、U1 155 → 151、U2 195 → 193。内核 src 439 → 433（产品 376 → 370）。
 
+**第二十四片（754 → 749）：改动在每一次 tick 上**
+
+这一片的两个改动都不藏在某个 feature 后面——`arch/hooks` 是每一次 tick、每一次 syscall、
+每一个抢占点都要过的一张表；`fs_open::port()` 在每次解析 `/` 下的路径时都读。
+所以档位不是按 feature 挑的，而是按"哪些用例真的走这两条路"挑的，另加档确认别处没走坏：
+
+| 档 | 结果 | ELF | 覆盖的是哪条路 |
+| --- | --- | --- | --- |
+| 默认 | 108/108 | `18828baf580e` | `arch/hooks` 的全部字段（tick/syscall/trap 每档都过） |
+| `--features handles` | 166/166 | `89354f367c14` | ktest 面最宽的一组 |
+| `--features fs-open` | 198/198 | `fa57c6b4c044` | `port()`/`set_port()` 的真实挂载与多级路径 |
+| `--features kdump` | 109/109 | `3fbb3290b3ab` | `current_id_snapshot`——崩溃路径专用的那个字段 |
+| `--features s2-initrd` | 198/198 | `15b858ba60d4` | 另一条 `port()` 路径 |
+
+`fs-open` 档的 `readback: clusters=66000 ... 长名='AuroraLongDocument.txt' lfn=2条 校验和=0x8d`
+与 `s2-initrd` 的 `root=ro entries=6 init_size=161592 init_sha=b6be0747323c43ea`
+都和上一片一字不差。`kdump` 档的 `capture reserved`/`capture AHCI ready` 两条照旧，
+说明钩子表在崩溃路径上仍然取得到实现——`Once` 的 `Acquire` 读在那条路上不该有可见差别，
+而"不该有"是靠这五档跑出来的，不是靠读代码读出来的。
+
+对账：**754 → 749**、U2 193 → 191、U4 120 → 117。内核 src 433 → 428（产品 370 → 365）。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点
@@ -1317,7 +1364,8 @@ t_ahci_capture_quarantine -> ok
      调用点都在内核串行上下文"），改它们等于给无锁表加锁并新增锁序风险，是决策不是迁移；
 
    - `sched/mod`、`memory/mm`、`arch/trap`：硬约束 1 禁改。
-   已清的：`filesystem/*`（四块全 0）、`time/timer`、`network/socket`（U4 0，整文件 forbid）、
+   已清的：`filesystem/*`（五块全 0，第五块 `fs_open` 是第二十四片）、`arch/hooks`（第二十四片，
+   3 → 0，整文件 forbid）、`time/timer`、`network/socket`（U4 0，整文件 forbid）、
     `bus/acpi`（U4 0）、`bus/pci`（U4 0）、`irq/mod`（第十七片，9 → 0）、`display/frame`（15 → 7，剩 7 处 MMIO volatile，
    归方案 2 的 `Mmio<T>`，见下面第 3 条）、**`driver/*` 整棵树**（第十八片 `mod` 17 → 0、
    第十九片 `ahci` 4 → 0；`driver/mod.rs` 上有 `#![forbid(unsafe_code)]`，管五个文件，

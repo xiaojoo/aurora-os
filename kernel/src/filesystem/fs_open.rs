@@ -8,6 +8,8 @@
 //! 多级 `lookup`、跨两簇的目录、子目录里的 LFN、以及**首簇高半非零的三级文件**在卷A 上
 //! 一个形状都没有，挂在那里等于"用例里写着三级路径、盘上根本没有"。
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
 use crate::filesystem::vfs::AhciDisk;
 use crate::filesystem::vfs_ro::{self, DirState, Entry, NodeError, ReadOnlyFs, VfsError, VfsNode};
 
@@ -19,21 +21,26 @@ pub const PORT: u8 = 5;
 /// 自带口号，不受它影响。
 ///
 /// **单写者**（boot 期编排一次，此后只读）、单字节、无并发窗口；约定"只允许在任何 VFS
-/// 句柄创建之前调用"（句柄里存的是解析后的口号）。用 volatile 把这件事写清楚，不引原子。
-static mut ROOT_PORT: u8 = 0;
+/// 句柄创建之前调用"（句柄里存的是解析后的口号）。
+///
+/// ADR-760 第二十四片：原来是 `static mut ROOT_PORT: u8` + 两处 volatile 读写。
+/// `volatile` 把"别优化掉"说清楚了，却把"这块内存有人写"说成了一件需要 `unsafe` 的事。
+/// 换成 `AtomicU8` 之后两条约束都在类型里：写走 `store`、读走 `load`，
+/// 而且它再也不能被 `&mut` 别名。
+static ROOT_PORT: AtomicU8 = AtomicU8::new(0);
 
 /// 当前 `/` 的根口号。
 #[must_use]
 pub fn port() -> u8 {
-    // SAFETY: 单字节；唯一写者 `set_port` 在任何用户任务之前跑完，之后整机只读。
-    let p = unsafe { core::ptr::addr_of!(ROOT_PORT).read_volatile() };
+    // 唯一写者 `set_port` 在任何用户任务之前跑完，之后整机只读。
+    let p = ROOT_PORT.load(Ordering::Relaxed);
     if p == 0 { PORT } else { p }
 }
 
 /// 切 `/` 的根（见 [`port`] 的约定）。
 pub fn set_port(p: u8) {
-    // SAFETY: 同上——唯一写者、单字节、跑在任何用户任务之前。
-    unsafe { core::ptr::addr_of_mut!(ROOT_PORT).write_volatile(p) }
+    // 同上——唯一写者、单字节、跑在任何用户任务之前。
+    ROOT_PORT.store(p, Ordering::Relaxed);
 }
 pub const OPEN_READ_ONLY: u64 = 0;
 /// ADR-111 决策 1（2026-11-17 裁决）：写意图。**只在 `fs-rw` 档有意义**——调用方把这类 open

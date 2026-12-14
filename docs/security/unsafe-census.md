@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 754 处。U1 151 · U2 193 · U3 4 · U4 120 · U5 235 · U6 51
+总计 749 处。U1 151 · U2 191 · U3 4 · U4 117 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -112,19 +112,25 @@
 > 调一条不碰内存的指令在崩溃上下文里没有任何额外约束，和任务上下文里一模一样。
 > 二是 `filesystem/initramfs` 的 `static mut ROOT` 进 `Once`，整段登记删除。
 > 对账：760−6=754；U1 155−4=151、U2 195−2=193。
+>
+> **2026-12-14（ADR-760）第二十四片：`hooks` 的 `Once` + `DEFAULTS`，`fs_open` 的 `AtomicU8`**：
+> 两处都不是"数据进锁"，而是两块**根本不需要锁**的静态量被写成了需要 `unsafe` 的样子。
+> `arch/hooks` 的 `HooksCell` 换 `Once<SchedHooks>` + `static DEFAULTS`（3 → 0，文件进 forbid），
+> `filesystem/fs_open` 的 `static mut ROOT_PORT` 换 `AtomicU8`（2 → 0）。
+> 净 −5：754−5=749；U2 193−2=191、U4 120−3=117。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 151 |
-| U2 | 页表、物理内存与 MMIO | 193 |
+| U2 | 页表、物理内存与 MMIO | 191 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 120 |
+| U4 | 并发共享状态与 UnsafeCell | 117 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：433 处（产品路径 370 + ktests 63）。
-> 这份分解与上表对得上：754 − 321（`user/*`）− 63（`ktests`）= 370。
+> 仅 `kernel/src` 的口径要另算：428 处（产品路径 365 + ktests 63）。
+> 这份分解与上表对得上：749 − 321（`user/*`）− 63（`ktests`）= 365。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -194,13 +200,17 @@ ADR-194：`t_block_merge` 的两个 `static mut`。**故意进 `.bss` 而不进�
 ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` 的单核判据路径读写；
 `InvalidateDuringRead` 只在第一次设备读时清缓存，用来证明迟到旧读不会重新填表。
 
-### arch/hooks
+**arch/hooks —— 已清零（第二十四刀）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 42 | `unsafe impl Sync for HooksCell {}  fn no_mark_tick() {}` |
-| U4 | 83 | `unsafe { *HOOKS.0.get() = h; } } ` |
-| U4 | 88 | `unsafe { &*HOOKS.0.get() } }` |
+3 处：`HooksCell(UnsafeCell<SchedHooks>)` + `unsafe impl Sync` + 读/写各一处。
+形状是"**装一次、之后只读**"，但比典型的 `Once` 多一条要求：**装之前也要能返回一份有效表**
+（`sched()` 返回 `&'static SchedHooks`，不是 `Option`）。所以是 `Once<SchedHooks>` 加一份
+`static DEFAULTS: SchedHooks`（全是空实现），`sched()` 写成
+`HOOKS.get().unwrap_or(&DEFAULTS)`。调用方一行没改，整个文件进 `[forbid]`。
+
+**这条值得记的**：`Once` 的标准形状是"要么返回 `Option`、要么调用方保证已装"。
+当第三条路是"**没装时有一份默认实现**"时，`DEFAULTS` 比分流到 `Option` 便宜得多——
+后者要改每个调用点，而且会让"未装 `sched`"从一份可用的桩退化成一条 `unwrap`。
 
 ### arch/x86_64/instructions
 
@@ -511,12 +521,11 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 **锁与它保护的数据分家**——`State { io_lock: OpenSpinLock<AsyncIoState>, inner: InnerState }`，
 `inner` 在锁外，访问靠 `&raw const` + 注释。修法是把 `inner` 搬进锁里
 （`OpenSpinLock<IoPair { inner, io }>`），`Once` 只管启动期那一次发布。
-### filesystem/fs_open
+**filesystem/fs_open —— 已清零（第二十四刀）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U2 | 29 | `let p = unsafe { core::ptr::addr_of!(ROOT_PORT).read_volatile() }; if p == 0 { PORT } else { p } }` |
-| U2 | 36 | `unsafe { core::ptr::addr_of_mut!(ROOT_PORT).write_volatile(p) } } pub const OPEN_READ_ONLY: u64 = 0;` |
+2 处都是 `static mut ROOT_PORT: u8` 上的 volatile 读写。`volatile` 想表达的是"别优化掉"，
+它同时也把"这块内存有人写"变成了一件需要 `unsafe` 的事——而这件事其实只需要一个原子字节：
+`AtomicU8` 的 `load`/`store` 既不会被优化掉，也不允许被 `&mut` 别名。`0` 作"没设置"的哨兵照旧。
 
 **irq/mod —— 已清零（第十七刀）**
 

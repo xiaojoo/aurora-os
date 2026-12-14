@@ -2,7 +2,17 @@
 //!
 //! 方向：arch 只认这张表，sched 在启动期把实现装进来。安装发生在单核、关中断的
 //! 启动早期，之后只读；默认桩保证“安装前被调用”也是安全的。
-use core::cell::UnsafeCell;
+//!
+//! ## ADR-760 第二十四片：为什么这里能 `forbid(unsafe_code)`
+//!
+//! 原来这张表是 `HooksCell(UnsafeCell<SchedHooks>)` + `unsafe impl Sync` + 读写各一处。
+//! 它的真实形状是"**装一次、之后只读**"，而且"没装的时候"要能返回一份有效表——
+//! 两件事正好合起来是 `Once<SchedHooks>` 加上一份 `static DEFAULTS`：
+//! `Once` 管"写一次"，`DEFAULTS` 管"还没写时读什么"。
+//! 于是这个文件里一处 `unsafe` 都不剩，整文件进 forbid。
+#![forbid(unsafe_code)]
+
+use crate::once::Once;
 
 use crate::arch::x86_64::trap::TrapFrame;
 use crate::mm::MmError;
@@ -49,10 +59,6 @@ pub struct SchedHooks {
     pub preempt_point: fn(u64, usize),
 }
 
-struct HooksCell(UnsafeCell<SchedHooks>);
-// SAFETY: install 只在 BSP 启动早期单次调用（AP 未释放、中断未开）；此后只读。
-// 读侧是 `&'static SchedHooks`，字段全是 fn 指针，不存在可变别名。
-unsafe impl Sync for HooksCell {}
 
 fn no_mark_tick() {}
 fn no_mark_need() {}
@@ -85,7 +91,12 @@ fn no_exit_park(_f: &mut crate::arch::x86_64::trap::TrapFrame) {}
 fn no_exit(_: usize) {}
 fn no_preempt(_: u64, _: usize) {}
 
-static HOOKS: HooksCell = HooksCell(UnsafeCell::new(SchedHooks {
+/// 还没 `install` 时读到的那一份：全是空实现。
+///
+/// 它与 `HOOKS` 分开而不是"`Once` 的初始值"，是因为 `Once` 只有 EMPTY/READY 两态，
+/// 装不装都要能拿到 `&'static SchedHooks`。**默认桩是这个接缝的语义核心**：
+/// 未装 `sched` 时每条故障路径的行为与装之前逐字相同（下面几个 `no_*` 的注释）。
+static DEFAULTS: SchedHooks = SchedHooks {
     mark_tick: no_mark_tick,
     mark_need: no_mark_need,
     init_idle_task: no_init_idle,
@@ -102,15 +113,19 @@ static HOOKS: HooksCell = HooksCell(UnsafeCell::new(SchedHooks {
     exit_current: no_exit,
     exit_park: no_exit_park,
     preempt_point: no_preempt,
-}));
+};
+
+static HOOKS: Once<SchedHooks> = Once::new();
 
 /// 启动期安装一次。重复调用是同一组实现，不做断言。
 pub fn install(h: SchedHooks) {
-    // SAFETY: 见 HooksCell；调用点固定在 after_switch 开头，早于 AP 与定时器。
-    unsafe { *HOOKS.0.get() = h; }
+    // 调用点固定在 after_switch 开头，早于 AP 与定时器。
+    // 重复安装保留第一次（`Once` 的唯一写者语义）。原文写着"重复调用是同一组实现，
+    // 不做断言"——所以这条差别在实际路径上不可观测。
+    let _ = HOOKS.init(h);
 }
 
 pub fn sched() -> &'static SchedHooks {
-    // SAFETY: 表在启动期安装、之后只读；默认桩让安装前的调用也可安全返回。
-    unsafe { &*HOOKS.0.get() }
+    // 装了就是装的那份，没装就是默认桩——两条路都不需要 unsafe。
+    HOOKS.get().unwrap_or(&DEFAULTS)
 }

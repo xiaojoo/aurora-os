@@ -341,7 +341,11 @@ U2 = 10
 # 2026-12-14 ADR-760 第二十三片：`filesystem/initramfs` 的 `static mut ROOT` 进 `Once`
 # （2 → 0，整段登记删除），`capture` 的 4 处 `cli`/`cli_hlt` 换成 `instructions::` 调用。
 # 净 −6：760-6=754、U1 155-4=151、U2 195-2=193。
-total = 754
+# 2026-12-14 ADR-760 第二十四片：`arch/hooks` 的 `HooksCell` 换 `Once<SchedHooks>` +
+# `static DEFAULTS`（3 → 0，整段登记删除，文件进 forbid）；`filesystem/fs_open` 的
+# `static mut ROOT_PORT` 换 `AtomicU8`（2 → 0，整段删除）。
+# 净 −5：754-5=749、U2 193-2=191、U4 120-3=117。
+total = 749
 # 2026-12-05 ADR-340：+update_gate U4 2（TUF 链区 198 扇区 = 101,376 字节的静态缓冲，
 # 远超 LARGE_MAX 与内核栈，只能放 static + UnsafeCell；与 main.rs 的 BOOT_PKG_BUF 同一手法）。
 # 对账：802+2=804、U4 237+2=239。
@@ -357,19 +361,16 @@ U1 = 151
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
-U2 = 193
+U2 = 191
 U3 = 4
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
 # 第十九片：driver/ahci 4 → 0（见上）。
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
-U4 = 120
+U4 = 117
 U5 = 235
 U6 = 51
-
-[modules."arch/hooks"]
-U4 = 3
 
 [modules."arch/x86_64/apic"]
 # ADR-760 第二十一片：9 → 2。4 处 asm（sti/cli）换成 `instructions::` 调用，
@@ -455,9 +456,6 @@ U2 = 1
 # ADR-760 第二十三片：`filesystem/initramfs` 已清零（`static mut ROOT` → `Once<Initramfs>`），
 # 整段登记删除。ADR-337 那条"单写者启动期状态"的论证搬进了源代码的 `Once` 文档里，
 # 不再需要在这里重复一遍。
-
-[modules."filesystem/fs_open"]
-U2 = 2
 
 
 # `filesystem/vfs_ro` 于 2026-12-14 清零（ADR-760 第二片）：dentry / inode / superblock / 页缓存
@@ -719,6 +717,10 @@ files = [
   # ADR-760 第十九片：`ARM` 收进 `AtomicU64` 之后，这条属性覆盖**整棵 driver 树**
   # （mod/ahci/virtio/nvme/xhci 五文件全 0）。第十八片时它加不上，就是因为子模块还有 4 处。
   "kernel/src/driver/mod.rs",
+  # ADR-760 第二十四片：`HooksCell` 换 `Once<SchedHooks>` + `static DEFAULTS` 之后 0 处。
+  # 这一条的形状值得记：它**同时需要**"写一次"和"没写的时候也能读"，
+  # 后者靠一份 `static DEFAULTS` 而不是把 `Once` 的返回值变 Option —— 调用方一行没改。
+  "kernel/src/arch/hooks.rs",
 ]
 
 # **为什么还有一个 `[deny]` 档**：`block_io.rs` 里有一条 `crate::ktest!` 注册，宏展开的
