@@ -679,20 +679,14 @@ struct DentryTable {
     misses: u32,
 }
 
-struct DentryCell(core::cell::UnsafeCell<DentryTable>);
-// SAFETY: 表的读写全部在 `DENTRY_LOCK` 内；载荷全为 Copy 数值，无别名逃逸。
-unsafe impl Sync for DentryCell {}
-
-static DENTRY: DentryCell = DentryCell(core::cell::UnsafeCell::new(DentryTable {
-    slots: [DENTRY_EMPTY; DENTRY_MAX],
-    generation: 0,
-    hits: 0,
-    misses: 0,
-}));
-
-/// dentry 表的锁。**叶子锁**：内部不取任何别的锁。
-static DENTRY_LOCK: crate::sync::IrqSpinLock<()> =
-    crate::sync::IrqSpinLock::new(crate::sync::RANK_DENTRY, ());
+/// dentry 表与它的锁**同体**（ADR-760）：不拿 `RANK_DENTRY` 就碰不到这些槽。
+///
+/// 改前是 `DentryCell(UnsafeCell<DentryTable>)` + `unsafe impl Sync` + 旁边一把
+/// `DENTRY_LOCK: IrqSpinLock<()>`，「访问必须在锁内」只写在注释里。等级与关中断不变。
+static DENTRY: crate::sync::IrqSpinLock<DentryTable> = crate::sync::IrqSpinLock::new(
+    crate::sync::RANK_DENTRY,
+    DentryTable { slots: [DENTRY_EMPTY; DENTRY_MAX], generation: 0, hits: 0, misses: 0 },
+);
 
 /// 卷指纹：`(disk_key 的 tag, 簇字节数, 簇数)`。
 ///
@@ -781,9 +775,8 @@ struct DentryHit {
 fn dentry_get(vol: u64, parent_cluster: u32, name: &[u8]) -> Result<DentryHit, u64> {
     let h = dentry_name_hash(name);
     let len = name.len() as u8;
-    let _g = DENTRY_LOCK.lock();
-    // SAFETY: 持锁期间独占；载荷全为 Copy。
-    let t = unsafe { &mut *DENTRY.0.get() };
+    let mut g = DENTRY.lock();
+    let t = g.get();
     for s in t.slots.iter() {
         if s.used && s.vol == vol && s.parent_cluster == parent_cluster && s.name_hash == h && s.name_len == len {
             t.hits += 1;
@@ -801,9 +794,8 @@ fn dentry_get(vol: u64, parent_cluster: u32, name: &[u8]) -> Result<DentryHit, u
 fn dentry_put(vol: u64, parent_cluster: u32, name: &[u8], entry: Entry, generation: u64) -> bool {
     let h = dentry_name_hash(name);
     let len = name.len() as u8;
-    let _g = DENTRY_LOCK.lock();
-    // SAFETY: 持锁期间独占；载荷全为 Copy。
-    let t = unsafe { &mut *DENTRY.0.get() };
+    let mut g = DENTRY.lock();
+    let t = g.get();
     #[cfg(not(feature = "fault-dentry-stale-put"))]
     if t.generation != generation {
         return false;
@@ -827,9 +819,8 @@ fn dentry_put(vol: u64, parent_cluster: u32, name: &[u8], entry: Entry, generati
 
 /// 把已解析的 inode 槽绑到同卷同首簇的 dentry。提示不增加引用，真正引用由 open 路径 iget。
 fn dentry_bind_inode(vol: u64, cluster: u32, inode_slot: u32) {
-    let _g = DENTRY_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *DENTRY.0.get() };
+    let mut g = DENTRY.lock();
+    let t = g.get();
     for s in t.slots.iter_mut() {
         if s.used && s.vol == vol && s.entry.first_cluster == cluster {
             s.inode_slot = inode_slot;
@@ -839,9 +830,8 @@ fn dentry_bind_inode(vol: u64, cluster: u32, inode_slot: u32) {
 
 /// create/unlink 成功后失效整个父目录，覆盖大小写与长短名别名，并阻止旧 miss 回填。
 fn dentry_invalidate_dir(vol: u64, parent_cluster: u32) {
-    let _g = DENTRY_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *DENTRY.0.get() };
+    let mut g = DENTRY.lock();
+    let t = g.get();
     t.generation = t.generation.wrapping_add(1);
     for s in t.slots.iter_mut() {
         if s.used && s.vol == vol && s.parent_cluster == parent_cluster {
@@ -852,17 +842,15 @@ fn dentry_invalidate_dir(vol: u64, parent_cluster: u32) {
 
 /// dentry 缓存统计 `(命中, 未命中, 已用槽)`（ADR-195 的判据用）。
 pub fn dentry_stats() -> (u32, u32, usize) {
-    let _g = DENTRY_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*DENTRY.0.get() };
+    let mut g = DENTRY.lock();
+    let t = g.get();
     (t.hits, t.misses, t.slots.iter().filter(|s| s.used).count())
 }
 
 /// 清空缓存（判据用；也供「卷换过」时清）。
 pub fn dentry_clear() {
-    let _g = DENTRY_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *DENTRY.0.get() };
+    let mut g = DENTRY.lock();
+    let t = g.get();
     for s in t.slots.iter_mut() {
         *s = DENTRY_EMPTY;
     }
@@ -2272,19 +2260,11 @@ struct InodeTable {
     evicted: u32,
 }
 
-struct InodeCell(core::cell::UnsafeCell<InodeTable>);
-// SAFETY: 读写全在 `INODE_LOCK` 内；载荷全为 Copy。
-unsafe impl Sync for InodeCell {}
-
-static INODES: InodeCell = InodeCell(core::cell::UnsafeCell::new(InodeTable {
-    slots: [INODE_EMPTY; INODE_MAX],
-    hits: 0,
-    misses: 0,
-    evicted: 0,
-}));
-
-static INODE_LOCK: crate::sync::IrqSpinLock<()> =
-    crate::sync::IrqSpinLock::new(crate::sync::RANK_DENTRY, ());
+/// inode 表与它的锁**同体**（ADR-760），等级与关中断不变。
+static INODES: crate::sync::IrqSpinLock<InodeTable> = crate::sync::IrqSpinLock::new(
+    crate::sync::RANK_DENTRY,
+    InodeTable { slots: [INODE_EMPTY; INODE_MAX], hits: 0, misses: 0, evicted: 0 },
+);
 
 /// **取一个 inode**（ADR-216）：命中则 `refs += 1`，未命中则新建。
 ///
@@ -2295,9 +2275,8 @@ static INODE_LOCK: crate::sync::IrqSpinLock<()> =
 /// 这是 POSIX 的语义：`iget` 拿到引用，用完 `iput` 还。
 /// 没有引用计数的 inode 表无法安全淘汰（会拔掉别人正在用的项）。
 pub fn inode_get(vol: u64, cluster: u32, size: u32, attr: u8) -> Option<u32> {
-    let _g = INODE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *INODES.0.get() };
+    let mut g = INODES.lock();
+    let t = g.get();
     // 先找命中的
     for (i, s) in t.slots.iter_mut().enumerate() {
         if s.used && s.vol == vol && s.cluster == cluster {
@@ -2330,9 +2309,8 @@ pub fn inode_get(vol: u64, cluster: u32, size: u32, attr: u8) -> Option<u32> {
 
 /// 按 dentry 保存的槽提示取 inode；槽必须仍匹配 `(vol, cluster)`，否则回退 `inode_get`。
 pub(crate) fn inode_get_at(slot: u32, vol: u64, cluster: u32, size: u32, attr: u8) -> Option<u32> {
-    let _g = INODE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *INODES.0.get() };
+    let mut g = INODES.lock();
+    let t = g.get();
     let s = t.slots.get_mut(slot as usize)?;
     if !s.used || s.vol != vol || s.cluster != cluster {
         return None;
@@ -2349,9 +2327,8 @@ pub(crate) fn inode_get_at(slot: u32, vol: u64, cluster: u32, size: u32, attr: u
 /// **`refs` 减到 0 不立即淘汰**：淘汰是 `inode_get` 在表满时做的。
 /// 这样「用完就还」不会让缓存失效（与 dentry 缓存同一条思路）。
 pub fn inode_put(vol: u64, cluster: u32) -> bool {
-    let _g = INODE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *INODES.0.get() };
+    let mut g = INODES.lock();
+    let t = g.get();
     for s in t.slots.iter_mut() {
         if s.used && s.vol == vol && s.cluster == cluster {
             s.refs = s.refs.saturating_sub(1);
@@ -2363,33 +2340,29 @@ pub fn inode_put(vol: u64, cluster: u32) -> bool {
 
 /// 查一个 inode 的当前状态（判据用）。
 pub fn inode_peek(vol: u64, cluster: u32) -> Option<Inode> {
-    let _g = INODE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*INODES.0.get() };
+    let mut g = INODES.lock();
+    let t = g.get();
     t.slots.iter().find(|s| s.used && s.vol == vol && s.cluster == cluster).copied()
 }
 
 /// `(命中, 未命中, 淘汰)` 累计（判据用）。
 pub fn inode_stats() -> (u32, u32, u32) {
-    let _g = INODE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*INODES.0.get() };
+    let mut g = INODES.lock();
+    let t = g.get();
     (t.hits, t.misses, t.evicted)
 }
 
 /// 已用槽数（判据用）。
 pub fn inode_used() -> usize {
-    let _g = INODE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*INODES.0.get() };
+    let mut g = INODES.lock();
+    let t = g.get();
     t.slots.iter().filter(|s| s.used).count()
 }
 
 /// 清空 inode 表（判据用）。
 pub fn inode_clear() {
-    let _g = INODE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *INODES.0.get() };
+    let mut g = INODES.lock();
+    let t = g.get();
     for s in t.slots.iter_mut() {
         *s = INODE_EMPTY;
     }
@@ -2448,27 +2421,19 @@ struct SbTable {
     unmounted: u32,
 }
 
-struct SbCell(core::cell::UnsafeCell<SbTable>);
-// SAFETY: 读写全在 `SB_LOCK` 内；载荷全为 Copy。
-unsafe impl Sync for SbCell {}
-
-static SBS: SbCell = SbCell(core::cell::UnsafeCell::new(SbTable {
-    slots: [SB_EMPTY; SB_MAX],
-    mounted: 0,
-    unmounted: 0,
-}));
-
-static SB_LOCK: crate::sync::IrqSpinLock<()> =
-    crate::sync::IrqSpinLock::new(crate::sync::RANK_DENTRY, ());
+/// superblock 表与它的锁**同体**（ADR-760），等级与关中断不变。
+static SBS: crate::sync::IrqSpinLock<SbTable> = crate::sync::IrqSpinLock::new(
+    crate::sync::RANK_DENTRY,
+    SbTable { slots: [SB_EMPTY; SB_MAX], mounted: 0, unmounted: 0 },
+);
 
 /// **登记一个挂载的卷**（ADR-217）。
 ///
 /// 幂等：同一个 `vol` 再登记会把 `refs` 加一并返回原槽。
 /// 返回 `None` = 表满（**不静默丢弃**）。
 pub fn sb_mount(vol: u64, fat32: bool, cluster_bytes: u32, clusters: u64, total_sectors: u64, readonly: bool) -> Option<u32> {
-    let _g = SB_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *SBS.0.get() };
+    let mut g = SBS.lock();
+    let t = g.get();
     // 已挂载 ⇒ 加引用
     for (i, s) in t.slots.iter_mut().enumerate() {
         if s.used && s.vol == vol {
@@ -2494,9 +2459,8 @@ pub fn sb_mount(vol: u64, fat32: bool, cluster_bytes: u32, clusters: u64, total_
 ///
 /// 返回 `false` = 那个卷本来就没挂载。
 pub fn sb_umount(vol: u64) -> bool {
-    let _g = SB_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *SBS.0.get() };
+    let mut g = SBS.lock();
+    let t = g.get();
     for s in t.slots.iter_mut() {
         if s.used && s.vol == vol {
             s.refs = s.refs.saturating_sub(1);
@@ -2512,9 +2476,8 @@ pub fn sb_umount(vol: u64) -> bool {
 
 /// 查一个卷的超级块（ADR-217）。
 pub fn sb_get(vol: u64) -> Option<Superblock> {
-    let _g = SB_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*SBS.0.get() };
+    let mut g = SBS.lock();
+    let t = g.get();
     t.slots.iter().find(|s| s.used && s.vol == vol).copied()
 }
 
@@ -2530,25 +2493,22 @@ pub fn sb_writable(vol: u64) -> bool {
 
 /// 已挂载的卷数（判据用）。
 pub fn sb_count() -> usize {
-    let _g = SB_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*SBS.0.get() };
+    let mut g = SBS.lock();
+    let t = g.get();
     t.slots.iter().filter(|s| s.used).count()
 }
 
 /// `(挂载次数, 卸载次数)` 累计（判据用）。
 pub fn sb_stats() -> (u32, u32) {
-    let _g = SB_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*SBS.0.get() };
+    let mut g = SBS.lock();
+    let t = g.get();
     (t.mounted, t.unmounted)
 }
 
 /// 清空 superblock 表（判据用）。
 pub fn sb_clear() {
-    let _g = SB_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &mut *SBS.0.get() };
+    let mut g = SBS.lock();
+    let t = g.get();
     for s in t.slots.iter_mut() {
         *s = SB_EMPTY;
     }
@@ -2599,21 +2559,18 @@ struct PageCache {
     generation: u64,
 }
 
-struct PageCacheCell(core::cell::UnsafeCell<PageCache>);
-// SAFETY: 读写全在 `CACHE_LOCK` 内；载荷全为 Copy。
-unsafe impl Sync for PageCacheCell {}
-
-static PAGES: PageCacheCell = PageCacheCell(core::cell::UnsafeCell::new(PageCache {
-    slots: [CACHE_EMPTY; PAGE_CACHE_MAX],
-    clock: 0,
-    hits: 0,
-    misses: 0,
-    evicted: 0,
-    generation: 0,
-}));
-
-static CACHE_LOCK: crate::sync::IrqSpinLock<()> =
-    crate::sync::IrqSpinLock::new(crate::sync::RANK_GROW, ());
+/// 页缓存与它的锁**同体**（ADR-760），等级与关中断不变。
+static PAGES: crate::sync::IrqSpinLock<PageCache> = crate::sync::IrqSpinLock::new(
+    crate::sync::RANK_GROW,
+    PageCache {
+        slots: [CACHE_EMPTY; PAGE_CACHE_MAX],
+        clock: 0,
+        hits: 0,
+        misses: 0,
+        evicted: 0,
+        generation: 0,
+    },
+);
 
 /// **读一个扇区，经页缓存**（ADR-218）。
 ///
@@ -2631,9 +2588,8 @@ pub fn cached_read(disk: &dyn Block, vol: u64, lba: u64, out: &mut [u8; SECTOR_B
     disk.ensure_readable()?;
     // 先查缓存（锁内只查表，不碰设备）
     let generation = {
-        let _g = CACHE_LOCK.lock();
-        // SAFETY: 持锁期间独占。
-        let c = unsafe { &mut *PAGES.0.get() };
+        let mut g = PAGES.lock();
+        let c = g.get();
         c.clock = c.clock.wrapping_add(1);
         let now = c.clock;
         for s in c.slots.iter_mut() {
@@ -2653,9 +2609,8 @@ pub fn cached_read(disk: &dyn Block, vol: u64, lba: u64, out: &mut [u8; SECTOR_B
     *out = buf;
     // 写回缓存
     {
-        let _g = CACHE_LOCK.lock();
-        // SAFETY: 持锁期间独占。
-        let c = unsafe { &mut *PAGES.0.get() };
+        let mut g = PAGES.lock();
+        let c = g.get();
         // 读盘期间发生写入/清表 ⇒ 这次旧字节仍可交付，但不能重新填回缓存。
         if c.generation != generation {
             return Ok(());
@@ -2686,25 +2641,22 @@ pub fn cached_read(disk: &dyn Block, vol: u64, lba: u64, out: &mut [u8; SECTOR_B
 
 /// `(命中, 未命中, 淘汰)` 累计（判据用）。
 pub fn cache_stats() -> (u32, u32, u32) {
-    let _g = CACHE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let c = unsafe { &*PAGES.0.get() };
+    let mut g = PAGES.lock();
+    let c = g.get();
     (c.hits, c.misses, c.evicted)
 }
 
 /// 已用槽数（判据用）。
 pub fn cache_used() -> usize {
-    let _g = CACHE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let c = unsafe { &*PAGES.0.get() };
+    let mut g = PAGES.lock();
+    let c = g.get();
     c.slots.iter().filter(|s| s.valid).count()
 }
 
 /// 失效全部页缓存；写路径与判据共用。不清累计计数。
 pub(crate) fn cache_invalidate() {
-    let _g = CACHE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let c = unsafe { &mut *PAGES.0.get() };
+    let mut g = PAGES.lock();
+    let c = g.get();
     for s in c.slots.iter_mut() {
         *s = CACHE_EMPTY;
     }
@@ -2713,9 +2665,8 @@ pub(crate) fn cache_invalidate() {
 
 /// 清空页缓存（判据用）。
 pub fn cache_clear() {
-    let _g = CACHE_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let c = unsafe { &mut *PAGES.0.get() };
+    let mut g = PAGES.lock();
+    let c = g.get();
     for s in c.slots.iter_mut() {
         *s = CACHE_EMPTY;
     }
@@ -2870,9 +2821,8 @@ pub fn open_node(
 
 /// 按槽号查 superblock（判据用）。
 pub fn sb_slot_of(i: u32) -> Option<Superblock> {
-    let _g = SB_LOCK.lock();
-    // SAFETY: 持锁期间独占。
-    let t = unsafe { &*SBS.0.get() };
+    let mut g = SBS.lock();
+    let t = g.get();
     let idx = i as usize;
     if idx >= SB_MAX {
         return None;

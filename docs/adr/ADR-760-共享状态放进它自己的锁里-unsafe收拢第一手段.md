@@ -1,6 +1,6 @@
 # ADR-760：**把共享状态放进它自己的锁里** —— unsafe 收拢的第一手段，与分期边界
 
-状态：**已采纳**（2026-12-14；`check 56/56`，首片 `filesystem/block_notify` U4 2 → 0）
+状态：**已采纳**（2026-12-14；`check 56/56`；两片已落地：`block_notify` U4 2 → 0、`vfs_ro` U4 30 → 0）
 关联：AGENTS 硬约束 1（不重写 mm/sched/trap）、`docs/security/unsafe-whitelist.toml`、
 `docs/security/unsafe-census.md`、`docs/architecture/module-interfaces.toml`、ADR-259（通知账本）。
 
@@ -73,15 +73,27 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 本片已落地的样板：`filesystem/block_notify`
+### 2.1 已落地的两片
+
+**第一片 `filesystem/block_notify`（U4 2 → 0）**
 
 - 改前：`Cell(UnsafeCell<State>)` + `unsafe impl Sync` + `static STATE` +
   `static NOTIFY_LOCK: IrqSpinLock<()>` + 一处 `unsafe { &mut *STATE.0.get() }`（U4 = 2）。
 - 改后：`static STATE: IrqSpinLock<State>`，`with_state` 拿 `guard.get()`，**零 unsafe**。
-- 对账：`total 933 → 931`、`U4 258 → 256`；`unsafe-whitelist.toml` 的该模块段删除；
-  `module-interfaces.toml` 的 `unsafe_scope` 改成 `[]`；`unsafe-census.md` 汇总行与章节同步。
-- 语义不变的正向证据：该模块 5 条 ktest（`t_block_notify_core/wire/partial/page/ring3`）
-  与整链 `check` 同批跑（见 §5）。
+
+**第二片 `filesystem/vfs_ro`（U4 30 → 0，本系列最大的一块单文件）**
+
+- 四个同型包装一起拆掉：`DentryCell` / `InodeCell` / `SbCell` / `PageCacheCell`，
+  各带一个 `unsafe impl Sync`；四把锁原本就在（`DENTRY_LOCK` / `INODE_LOCK` / `SB_LOCK` /
+  `CACHE_LOCK`），全部是 `IrqSpinLock<()>`，只"守"不"装"。
+- 改法是完全机械的：`static X: IrqSpinLock<Table> = IrqSpinLock::new(RANK, Table{...})`，
+  访问点 `let _g = X_LOCK.lock(); let t = unsafe { &mut *X.0.get() };` →
+  `let mut g = X.lock(); let t = g.get();`。**26 个访问点、4 个 `unsafe impl Sync` 一并对消。**
+- 四个表的等级分工没动：dentry / inode / superblock 同为 `RANK_DENTRY(38)`，
+  页缓存为 `RANK_GROW(4)`——**所以"页缓存不能在 dentry 锁内取"这条锁序纪律原样保留**，
+  只是现在由 `IrqGuard` 的 rank 检查守，不是靠注释。
+- 对账：`total 931 → 901`、`U4 256 → 226`；`unsafe-census.md` 与 `unsafe-whitelist.toml`
+  的该模块段删除；`module-interfaces.toml` 的 `storage.unsafe_scope` 保持 `[]` 并加注。
 
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 

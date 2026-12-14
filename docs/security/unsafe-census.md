@@ -5,18 +5,21 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 931 处。U1 159 · U2 217 · U3 13 · U4 256 · U5 235 · U6 51
+总计 901 处。U1 159 · U2 217 · U3 13 · U4 226 · U5 235 · U6 51
 
-> **2026-12-14（本片）**：`filesystem/block_notify` 从 2 处降到 **0 处** —— 账本 `State` 直接放进
-> `IrqSpinLock<State>`（`RANK_NOTIFY` 不变），`unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
-> 该模块此后在主文件里没有 unsafe，可作为方案 1 的样板。对账：933−2=931、U4 258−2=256。
+> **2026-12-14（ADR-760 第一片）**：`filesystem/block_notify` 从 2 处降到 **0 处** —— 账本 `State`
+> 直接放进 `IrqSpinLock<State>`（`RANK_NOTIFY` 不变），`unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
+> **同片第二刀**：`filesystem/vfs_ro` 从 30 处降到 **0 处** —— dentry / inode / superblock / 页缓存
+> 四张表各自放进 `IrqSpinLock<{DentryTable,InodeTable,SbTable,PageCache}>`，四把锁原本就在
+> （`DENTRY_LOCK`/`INODE_LOCK`/`SB_LOCK`/`CACHE_LOCK`），等级与关中断一字未动。
+> 对账：933−2=931 → 931−30=901、U4 258−2−30=226。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
 | U2 | 页表、物理内存与 MMIO | 217 |
 | U3 | DMA 与设备共享内存 | 13 |
-| U4 | 并发共享状态与 UnsafeCell | 256 |
+| U4 | 并发共享状态与 UnsafeCell | 226 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
@@ -104,27 +107,6 @@ ADR-251：新增按目标批量池，共 7 处 U4。指针指向 `DISK_QUEUE` �
 | U4 | 764 | `unsafe { &mut *DISK_QUEUE.0.get() }`（queue_clear_for） |
 | U4 | 780 | `unsafe { &mut *DISK_QUEUE.0.get() }`（disk_queue_clear） |
 | U4 | 794 | `unsafe { &mut *DISK_QUEUE.0.get() }`（drain_for 提取） |
-### filesystem/vfs_ro
-
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 511 | `unsafe impl Sync for DentryCell {}` （dentry 缓存表的静态量）|
-| U4 | 545 | `unsafe { &mut *DENTRY.0.get() }` （`dentry_get` 持锁期间）|
-| U4 | 566 | `unsafe { &mut *DENTRY.0.get() }` （`dentry_put` 持锁期间）|
-| U4 | 652 | `unsafe { &mut *DENTRY.0.get() }` （`dentry_bind_inode` 持锁期间）|
-| U4 | 664 | `unsafe { &mut *DENTRY.0.get() }` （`dentry_invalidate_dir` 持锁期间）|
-| U4 | 1924 | `unsafe { &mut *INODES.0.get() }` （`inode_get_at` 持锁期间）|
-| U4 | 585 | `unsafe { &*DENTRY.0.get() }` （`dentry_stats` 持锁期间）|
-| U4 | 596 | `unsafe { &mut *DENTRY.0.get() }` （`dentry_clear` 持锁期间）|
-| U4 | 2169 | `unsafe { &mut *PAGES.0.get() }` （ADR-250 `cache_invalidate` 持 `CACHE_LOCK` 清槽并递增代数）|
-
-ADR-195：dentry 缓存的 64 条 `DentrySlot` 进 `.bss`。这些指针都指向 `DENTRY` 这个
-静态量，长度 `DENTRY_MAX`，生命周期整个内核，访问都在 `RANK_DENTRY(38)` 锁内。
-载荷全为 `Copy` 数值（`Entry` 是 `Copy`），无别名逃逸。
-
-ADR-250：`cache_invalidate` 的指针指向 `PAGES` 静态量，24 个 `CachePage` 生命周期整个内核；
-只在 `CACHE_LOCK`（`RANK_GROW=4`）内清槽与递增 `generation`，临界区不碰设备、无别名逃逸。
-
 ### ktests/storage/vfs_ro
 
 | 类别 | 行 | 形状 |
