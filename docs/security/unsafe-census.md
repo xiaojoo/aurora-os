@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 729 处。U1 146 · U2 188 · U3 2 · U4 107 · U5 235 · U6 51
+总计 731 处。U1 147 · U2 189 · U3 2 · U4 107 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -182,8 +182,8 @@
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
-| U1 | 架构入口与特殊寄存器 | 146 |
-| U2 | 页表、物理内存与 MMIO | 188 |
+| U1 | 架构入口与特殊寄存器 | 147 |
+| U2 | 页表、物理内存与 MMIO | 189 |
 | U3 | DMA 与设备共享内存 | 2 |
 | U4 | 并发共享状态与 UnsafeCell | 107 |
 | U5 | 用户指针与地址空间访问 | 235 |
@@ -191,7 +191,7 @@
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
 > 仅 `kernel/src` 的口径要另算：408 处（产品路径 349 + ktests 59）。
-> 这份分解与上表对得上：729 − 321（`user/*`）− 59（`ktests`）= 349。
+> 这份分解与上表对得上：731 − 321（`user/*`）− 59（`ktests`）= 351。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -1022,38 +1022,40 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U2 | 107 | `unsafe { core::ptr::write_bytes(lo as *mut u8, STACK_SENTINEL, n) }; } ` |
-| U2 | 117 | `let s = unsafe { core::slice::from_raw_parts(lo as *const u8, n) }; match s.iter().position(\|&b\| b != STACK_SENTINEL) { Some(i) => n - i,` |
-| U4 | 1186 | `unsafe impl Sync for QueueCell {} static RQ: [QueueCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { QueueCell { lock: crate::sync::IrqSpinLock::new_isr_taken(crate::sync::RANK_RUNQ, ()), data: core::cell::UnsafeCell::new(EMPTY_QUEUE) }` |
-| U4 | 1207 | `unsafe { &*self.cell.data.get() } } }` |
-| U4 | 1214 | `unsafe { &mut *self.cell.data.get() } } }` |
-| U4 | 1431 | `unsafe { (*RQ[cpu].data.get()).current } } ` |
-| U1 | 1710 | `unsafe { core::arch::asm!("int {}", const crate::arch::x86_64::trap::VEC_RESCHED) }; } ` |
-| U2 | 1780 | `Some(unsafe { core::ptr::read_volatile((f as usize + RFLAGS_OFF) as *const u64) }) } ` |
-| U4 | 1790 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].owned.count() } } ` |
-| U4 | 1810 | `let (state, frame) = unsafe { let t = &(*RQ[cpu_of(task)].data.get()).tasks[slot_of(task)]; (t.state, t.frame)` |
-| U4 | 1921 | `unsafe impl Sync for IdleStackCell {} static IDLE_STACKS: [IdleStackCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { IdleStackCell(core::cell::UnsafeCell::new(IdleStack([0; IDLE_STACK_BYTES]))) };` |
-| U1 | 1975 | `unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }; } }` |
-| U2 | 2133 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let gi = gidx(cpu, slot);` |
-| U2 | 2276 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } s.entries[slot] = Some(entry);` |
-| U2 | 2381 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);` |
-| U4 | 3043 | `Some(unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].cpu() }) } ` |
-| U4 | 3052 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.stack_lo == 0 { return None;` |
-| U4 | 3069 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.kstack_hi == 0 { return None;` |
-| U4 | 3081 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].state } } ` |
-| U2 | 3103 | `unsafe { core::ptr::write_volatile((f as usize + 10 * 8) as *mut u64, arg) }; true }` |
-| U4 | 3114 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].user } } ` |
-| U4 | 3126 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].resident } } ` |
-| U4 | 3175 | `let s = unsafe { (*RQ[cpu].data.get()).tasks[slot_of(gi)].as_slot }; if s == NO_ASPACE { None` |
-| U4 | 3218 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].as_slot } } ` |
-| U4 | 3229 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].id } } ` |
-| U4 | 3242 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].proc_id } } ` |
-| U4 | 3250 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].runs } } ` |
-| U2 | 3289 | `pub unsafe fn preempt_point(frame: u64, cpu: usize) { // 不跑调度器的 CPU 直接把标志倒掉再返回。今天 AP 的中断根本不经过这里 // （`isr_stub_cpu_timer` 是独立快路径），这条判断是给"把 AP 接进调度"留的` |
-| U2 | 3440 | `unsafe { mm::aspace_switch(target, cpu, next_as_slot) }; // 换出去的那次中断不会经过异常桩出口，所以在这里替它记账（见 trap::p3_record_irq） trap::p3_record_irq(cpu, crate::tsc::now().wrapping_sub(trap::entry_tsc_of(cpu)));` |
-| U1 | 3464 | `unsafe { p1_extra_flush(frame) }; crate::tsc::spin(20_000); }` |
-| U1 | 3536 | `unsafe { context_load(resume, if_open as u64) } } ` |
-| U2 | 3572 | `unsafe { preempt_point(frame, cpu) } } ` |
+| U1 | 119 | `core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));` |
+| U2 | 129 | `let has_baseline = unsafe { let head = core::slice::from_raw_parts(lo as *const u8, 64); head.iter().all(\|&b\| b == STACK_SENTINEL)` |
+| U2 | 169 | `unsafe { core::ptr::write_bytes(lo as *mut u8, STACK_SENTINEL, n) }; } ` |
+| U2 | 179 | `let s = unsafe { core::slice::from_raw_parts(lo as *const u8, n) }; match s.iter().position(\|&b\| b != STACK_SENTINEL) { Some(i) => n - i,` |
+| U4 | 1248 | `unsafe impl Sync for QueueCell {} static RQ: [QueueCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { QueueCell { lock: crate::sync::IrqSpinLock::new_isr_taken(crate::sync::RANK_RUNQ, ()), data: core::cell::UnsafeCell::new(EMPTY_QUEUE) }` |
+| U4 | 1269 | `unsafe { &*self.cell.data.get() } } }` |
+| U4 | 1276 | `unsafe { &mut *self.cell.data.get() } } }` |
+| U4 | 1493 | `unsafe { (*RQ[cpu].data.get()).current } } ` |
+| U1 | 1772 | `unsafe { core::arch::asm!("int {}", const crate::arch::x86_64::trap::VEC_RESCHED) }; } ` |
+| U2 | 1842 | `Some(unsafe { core::ptr::read_volatile((f as usize + RFLAGS_OFF) as *const u64) }) } ` |
+| U4 | 1852 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].owned.count() } } ` |
+| U4 | 1872 | `let (state, frame) = unsafe { let t = &(*RQ[cpu_of(task)].data.get()).tasks[slot_of(task)]; (t.state, t.frame)` |
+| U4 | 1983 | `unsafe impl Sync for IdleStackCell {} static IDLE_STACKS: [IdleStackCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { IdleStackCell(core::cell::UnsafeCell::new(IdleStack([0; IDLE_STACK_BYTES]))) };` |
+| U1 | 2037 | `unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }; } }` |
+| U2 | 2195 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let gi = gidx(cpu, slot);` |
+| U2 | 2338 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } s.entries[slot] = Some(entry);` |
+| U2 | 2446 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);` |
+| U4 | 3108 | `Some(unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].cpu() }) } ` |
+| U4 | 3117 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.stack_lo == 0 { return None;` |
+| U4 | 3134 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.kstack_hi == 0 { return None;` |
+| U4 | 3146 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].state } } ` |
+| U2 | 3168 | `unsafe { core::ptr::write_volatile((f as usize + 10 * 8) as *mut u64, arg) }; true }` |
+| U4 | 3179 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].user } } ` |
+| U4 | 3191 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].resident } } ` |
+| U4 | 3240 | `let s = unsafe { (*RQ[cpu].data.get()).tasks[slot_of(gi)].as_slot }; if s == NO_ASPACE { None` |
+| U4 | 3283 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].as_slot } } ` |
+| U4 | 3294 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].id } } ` |
+| U4 | 3307 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].proc_id } } ` |
+| U4 | 3315 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].runs } } ` |
+| U2 | 3354 | `pub unsafe fn preempt_point(frame: u64, cpu: usize) { // 不跑调度器的 CPU 直接把标志倒掉再返回。今天 AP 的中断根本不经过这里 // （`isr_stub_cpu_timer` 是独立快路径），这条判断是给"把 AP 接进调度"留的` |
+| U2 | 3505 | `unsafe { mm::aspace_switch(target, cpu, next_as_slot) }; // 换出去的那次中断不会经过异常桩出口，所以在这里替它记账（见 trap::p3_record_irq） trap::p3_record_irq(cpu, crate::tsc::now().wrapping_sub(trap::entry_tsc_of(cpu)));` |
+| U1 | 3529 | `unsafe { p1_extra_flush(frame) }; crate::tsc::spin(20_000); }` |
+| U1 | 3601 | `unsafe { context_load(resume, if_open as u64) } } ` |
+| U2 | 3637 | `unsafe { preempt_point(frame, cpu) } } ` |
 
 ### sched/proc
 

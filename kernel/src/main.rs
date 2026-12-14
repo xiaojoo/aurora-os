@@ -1354,6 +1354,13 @@ fn run_ktests_and_finish() -> ! {
     // 它不是调度器的缺陷，是用例没把自己造的东西收干净——所以判据放在用例边界上，
     // 由这里点名是哪一条用例留下的、在哪个 CPU、首个槽号，而不是让每个用例各自扫一遍。
     let s = ktest::run_all(|name| {
+        // 用例级栈量具（ADR-760 第三十二片）：**必须排在 `finish_sweep` 之前** ——
+        // sweep 自己要走很深的一段（它扫调度器、进程表、Job 表），排在它后面就等于
+        // 把 sweep 的栈也算进这条用例。读到的数还要顺手把空档重填哨兵，于是下一个
+        // 用例读到的才是它**自己**的深度，而不是从建栈那一刻起的累计。
+        if let Some((used, cap)) = crate::sched::stack_case_mark(cpu::self_slot()) {
+            crate::log_info!("stack: case={} used={}/{}", name, used, cap);
+        }
         let sw = finish_sweep();
         if sw.blocked != 0 {
             crate::log_fatal!(

@@ -424,6 +424,7 @@ public_api = [
   "sched::is_user",
   "sched::is_resident",
   "sched::install_wait_ops",
+  "sched::stack_case_mark",
   "sched::idle_of",
   "sched::idle_hlt_count",
   "sched::init_idle",

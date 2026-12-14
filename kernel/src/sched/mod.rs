@@ -86,6 +86,62 @@ static STACK_USED_MAX_ID: AtomicU32 = AtomicU32::new(0);
 static STACK_USED_FULL: AtomicUsize = AtomicUsize::new(0);
 static STACK_USED_SAMPLES: AtomicUsize = AtomicUsize::new(0);
 
+/// 用例级栈量具：读一次"本任务栈最深到哪"，然后把**空档**重填哨兵。
+///
+/// 与建栈那次 `stack_fill` 的分工：那一次回答"这条栈一辈子最重用了几成"，
+/// 这一次回答"**上一个用例**用了几成"。差别是实测逼出来的 —— `t_syncprobe` 报
+/// `used=15032`，可它的函数体只有 45 行、最大局部变量 128 字节；那 15 KB 是它之前
+/// 跑过的某个用例留下的痕迹。任务级读数回答不了"谁吃栈"。
+///
+/// 只填 `[lo, rsp - GAP)`：`rsp` 以上是**正在用**的帧，写它当场就炸（这也是
+/// `STACK_SENTINEL` 那段注释里"运行期间一个字节都不碰"的由来；这条缝只开在
+/// `rsp - GAP` 以下，是确定的空档）。`GAP` 取 512 字节，够本函数自己的帧加调用者余量。
+/// 填完 `stack_used` 会在 `rsp - GAP` 处撞到旧数据，读到的正好是"当前深度 + GAP"，
+/// 也就是**这个用例期间**的最深值。
+///
+/// 返回 `(used, cap)`；栈还没装上（`kstack_lo == 0`）时返回 None。
+///
+/// `cpu` 由调用方给：`sched -> arch` 是一条记账棘轮（只许减不许增），
+/// 为一次自报 CPU 号去碰它不值得 —— 调用方本来就站在 `main`，那条边不受限。
+pub fn stack_case_mark(cpu: usize) -> Option<(usize, usize)> {
+    let me = current_of(cpu);
+    let mslot = slot_of(me);
+    let (lo, hi) = {
+        let s = rq(cpu);
+        let t = &s.tasks[mslot];
+        if t.kstack_lo == 0 || t.kstack_hi <= t.kstack_lo {
+            return None;
+        }
+        (t.kstack_lo, t.kstack_hi)
+    };
+    let rsp: u64;
+    // SAFETY: 只把栈指针读进通用寄存器，不访存、不改控制流、不动标志位
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
+    }
+    const GAP: u64 = 512;
+    // 这条栈有没有基线？**没有就先建，并且这一次报不出数** —— 判据是低端那 64 字节
+    // 是否还是哨兵。没有它，`stack_used` 会在 `lo` 处撞到旧数据，`used == cap`，
+    // 报出一个漂亮的 100%（片 30 就是这样把 boot 任务栈读成"全满"的）。
+    // 只读 64 字节而不是整页：这一读要尽可能便宜，而且 64 字节全是 0xA5 已经是
+    // "被填过"的强证据（随机旧数据满足的概率是 2^-512）。
+    // SAFETY: 读的是本任务栈的最低 64 字节，范围已由 `kstack_lo/hi` 界定且页已映射
+    let has_baseline = unsafe {
+        let head = core::slice::from_raw_parts(lo as *const u8, 64);
+        head.iter().all(|&b| b == STACK_SENTINEL)
+    };
+    if rsp <= lo + GAP {
+        return None;
+    }
+    if !has_baseline {
+        stack_fill(lo, rsp - GAP);
+        return None;
+    }
+    let used = stack_used(lo, hi);
+    stack_fill(lo, rsp - GAP);
+    Some((used, (hi - lo) as usize))
+}
+
 /// `(最近, 最高, 最高那次的任务 id, 全满次数, 样本数)`。
 pub fn stack_watermarks() -> (usize, usize, u32, usize, usize) {
     (
