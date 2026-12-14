@@ -590,7 +590,7 @@ owner = "sync"
 layer = "core"
 source_modules = ["once"]
 public_api = ["once::Once"]
-allowed_callers = ["pci", "network", "driver", "arch", "storage"]  # ADR-760 十三：ahci 的 RING 进 Once
+allowed_callers = ["pci", "network", "driver", "arch", "storage", "integration"]  # ADR-760 十三：ahci 的 RING 进 Once；二十五：main 的 MP_SNAP
 dependencies = []
 forbidden_dependencies = ["storage", "display", "input", "sched", "network"]
 known_violations = []
@@ -1476,7 +1476,7 @@ public_api = [
   "update_gate::verify_tuf_chain",
 ]
 allowed_callers = []
-dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "irq", "memory", "pci", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]
+dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "irq", "memory", "once", "pci", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]
 forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL"]

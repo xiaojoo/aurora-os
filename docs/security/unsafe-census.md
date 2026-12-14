@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 749 处。U1 151 · U2 191 · U3 4 · U4 117 · U5 235 · U6 51
+总计 744 处。U1 151 · U2 189 · U3 4 · U4 114 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -118,19 +118,26 @@
 > `arch/hooks` 的 `HooksCell` 换 `Once<SchedHooks>` + `static DEFAULTS`（3 → 0，文件进 forbid），
 > `filesystem/fs_open` 的 `static mut ROOT_PORT` 换 `AtomicU8`（2 → 0）。
 > 净 −5：754−5=749；U2 193−2=191、U4 120−3=117。
+>
+> **2026-12-14（ADR-760）第二十五片：`dealloc_small` 并进 `dealloc`，`MP_SNAP` 进 `Once`**：
+> 两处都不是"数据进锁"，而是**两个函数/两段声明之间的搬运成本**。
+> `memory/heap` 的 `pub unsafe fn dealloc_small` 唯一调用点就在同一个文件的 `dealloc` 里，
+> "`unsafe fn` 声明 + 调用块的 `unsafe`"这一对并进 `dealloc` 之后一起消失（7 → 5）。
+> `main` 的 `MP_SNAP` 3 处收进 `Once<limine::Mp>`（7 → 2）。
+> 净 −5：749−5=744；U2 191−2=189、U4 117−3=114。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 151 |
-| U2 | 页表、物理内存与 MMIO | 191 |
+| U2 | 页表、物理内存与 MMIO | 189 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 117 |
+| U4 | 并发共享状态与 UnsafeCell | 114 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：428 处（产品路径 365 + ktests 63）。
-> 这份分解与上表对得上：749 − 321（`user/*`）− 63（`ktests`）= 365。
+> 仅 `kernel/src` 的口径要另算：423 处（产品路径 360 + ktests 63）。
+> 这份分解与上表对得上：744 − 321（`user/*`）− 63（`ktests`）= 360。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -707,26 +714,34 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 
 ### main
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 143 | `unsafe impl Sync for MpCell {} static MP_SNAP: MpCell = MpCell(UnsafeCell::new(MpSlot(None)));` |
-| U4 | 149 | `unsafe { (*MP_SNAP.0.get()) = MpSlot(Some(m)) }; }` |
-| U4 | 154 | `unsafe { (*MP_SNAP.0.get()).0 } }` |
-| U2 | 197 | `unsafe { capture::enter_capture(&site, frame) }; } #[cfg(not(feature = "kdump"))]` |
-| U2 | 652 | `let image = unsafe { core::slice::from_raw_parts(va as *const u8, size) }; if let Err(e) = crate::filesystem::initramfs::mount_modul` |
+2 处。**ADR-760 第二十五片**：`MP_SNAP` 的 3 处（`MpCell` 包装 + `unsafe impl Sync` +
+读/写各一）收进 `Once<limine::Mp>`。`Mp` 全部是标量与定长数组——`cpu_ptrs` 特意存成
+`[u64; N]` 而不是指针数组，源码注释写着"存成整数就没有'看起来像个合法引用'的错觉"
+——所以 `Send + Sync` 成立，不需要退成"只快照几个数值字段"。
+
+剩 2 处：`capture::enter_capture` 的调用、s2-initrd 的 `from_raw_parts`。两者都只能挪不能消
+（挪进 `capture`/`limine` 总数不变）。
+
+**这个模块是全 ADR 唯一一个"降到 0 也锁不住"的**：`main.rs` 是 crate 根，
+在这里写 `#![forbid(unsafe_code)]` 会禁掉整个内核 crate。所以它降下来之后，
+拦着它长回来的只有 check-unsafe 的模块计数棘轮，没有编译器那一层。
 | U4 | 1088 | `unsafe impl Sync for BootPkgCell {} static BOOT_PKG_BUF: BootPkgCell = BootPkgCell(UnsafeCell::new([0u8; sign::PKG_BYTES]));` |
 | U4 | 1138 | `let buf = unsafe { &mut *BOOT_PKG_BUF.0.get() }; let mut off = 0usize; let mut reads = 0usize;` |
 ### memory/heap
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U2 | 281 | `st.free[ci] = unsafe { *(p as *const usize) }; st.live_slots[ci] += 1; drop(g);` |
-| U2 | 315 | `pub unsafe fn dealloc_small(ptr: *mut u8, size: usize) -> bool { let Some(ci) = class_of(size) else { return f` |
-| U2 | 328 | `unsafe { *(ptr as *mut usize) = st.free[ci] }; st.free[ci] = p; st.live_slots[ci] = st.live_slots[ci].saturati` |
-| U2 | 374 | `unsafe impl GlobalAlloc for AuroraGlobal { unsafe fn alloc(&self, layout: Layout) -> *mut u8 { // 返回空指针 = 走 ha` |
-| U2 | 375 | `unsafe fn alloc(&self, layout: Layout) -> *mut u8 { // 返回空指针 = 走 handle_alloc_error = L4。这是稳定版接口给的唯一选项， // 不是我` |
-| U2 | 381 | `unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { if ptr.is_null() { return;` |
-| U2 | 386 | `if !unsafe { dealloc_small(ptr, layout.size()) } { crate::log_fatal!("L4: dealloc 参数无法归入任何大小类 size={} ptr={:p}` |
+5 处。**ADR-760 第二十五片**：原来的 7 处里有 2 处是纯粹的搬家成本——
+`pub unsafe fn dealloc_small` 的声明，以及它唯一调用点的 `unsafe` 块。把那个函数并进
+`GlobalAlloc::dealloc` 之后两处一起消失：`dealloc` 本来就要承担同一条契约
+（`ptr` 来自同一次 `alloc`、已无人持有），链表写不需要再多一层证明。
+
+剩下 5 处：`unsafe impl GlobalAlloc` + `alloc`/`dealloc` 两个 `unsafe fn`（trait 签名要求，
+消不掉），自由链表的读（`alloc_small` 命中）与写（`dealloc` 归还）各一（本性需要）。
+
+**合并唯一的结构变化是失败路径**：从"返回 `false` 交给调用方 fatal"变成"就地 fatal"。
+原来每个 `return false` 都顺手 drop 了 guard，现在必须自己保证报错时不持锁——
+窗口检查那一处因此先 `drop(g)`，并把 `base`/`bump` 复制到局部变量再交给日志。
+三条失败原因也拆成了三句（大小类 / ISR 内释放 / 指针越界），原来共用一句会把
+"ISR 里释放"伪装成"大小类不合法"。
 
 ### memory/mm
 

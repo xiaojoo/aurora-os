@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的二十四片
+### 2.1 已落地的二十五片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -939,6 +939,47 @@ ROOT.get()
 读数：**754 → 749**（U2 193 → 191、U4 120 → 117），`arch/hooks` 3 → 0、`filesystem/fs_open` 2 → 0。
 内核 src 433 → 428（产品 370 → 365）。
 
+**第二十五片 两处"函数之间的搬家成本"**
+
+这一片的两处都不在"数据与锁"这条轴上，而是**两个声明之间的空隙**。
+
+第一处 `memory/heap` 的 `pub unsafe fn dealloc_small`。它有 3 处 unsafe：`unsafe fn` 声明、
+内部那次链表写、以及唯一调用点的 `unsafe` 块。它唯一的调用者就在同一个文件里——
+`GlobalAlloc::dealloc` 的最后一行。
+
+抽一个 `FreeList` 类型不解决问题：`push` 无论怎么写都得收一个裸指针，所以它仍然得是
+`unsafe fn`（声明 1 + 内部 1 + 调用 1 = 3，与现在一模一样）。**能减的只有"声明 + 调用"这一对**
+——把逻辑并进 `dealloc`，它本来就要承担同一条契约（`ptr` 来自同一次 `alloc`、已无人持有），
+内部那次链表写不需要再多一层证明。7 → 5。
+
+合并唯一的结构变化在**失败路径**：从"返回 `false` 交给调用方 fatal"变成"就地 fatal"，
+于是每个失败点都要自己保证"报错时不持锁"——原来每个 `return false` 都顺手 drop 了 guard。
+窗口检查那一处因此先 `drop(g)`，并把 `base`/`bump` 复制到局部变量（`st` 是 guard 的借用，
+`drop(g)` 之后就不能再用了）。**这条差别不写在任何签名里**，和第十三片"错误变体与失败时的
+副作用范围都是契约"是同一条纪律。
+
+这里踩到 ADR-044 的棘轮：三条失败原因如果各写一条 `log_fatal!`，
+`memory -> diagnostics` 的环内站点数会从 9 涨到 11。做法是三条路径共用一个同模块内的
+`#[cold] fn fatal_dealloc(reason, ptr, size) -> !`——站点数不变，而每条路径仍然有自己的措辞。
+**顺带修了一句旧错**：以前"ISR 里释放"也被报成"参数无法归入任何大小类"。
+
+第二处 `main` 的 `MP_SNAP`（3 处）。形状是"启动期写一次、之后只读"，本 ADR 第四次遇到；
+但它比前几次多一个前提：`Once<T>` 要求 `T: Send + Sync`。`Mp` 里全是指标量与定长数组，
+`cpu_ptrs` 特意存成 `[u64; N]` 而不是指针数组（源码注释："存成整数就没有'看起来像个
+合法引用'的错觉"），所以 `Send + Sync` 成立，不需要退成"只快照几个数值字段"。7 → 2。
+
+`mp_store` 的唯一调用点是 `if let Some(m) = info.mp` 里的一次，所以 `init().is_err()`
+那条 fatal 分支不可达——它把"第二次写会静默覆盖"变成显式报错，代价为零。
+
+**这一片还确认了一条边界**：`main` 降到 2 之后仍然**不能**写 `#![forbid(unsafe_code)]`。
+`main.rs` 是 crate 根，模块级内部属性在这里会禁掉整个内核 crate。所以它是全 ADR 唯一一个
+"降到 0 也锁不住"的模块——拦着它长回来的只有 check-unsafe 的计数棘轮。剩下那 2 处
+（`enter_capture` 的调用、s2-initrd 的 `from_raw_parts`）也只能挪不能消：挪进
+`capture`/`limine` 只是把它们从 main 搬到别处，总数不变。
+
+读数：**749 → 744**（U2 191 → 189、U4 117 → 114），`memory/heap` 7 → 5、`main` 7 → 2。
+内核 src 428 → 423（产品 365 → 360）。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -1341,6 +1382,30 @@ t_ahci_capture_quarantine -> ok
 而"不该有"是靠这五档跑出来的，不是靠读代码读出来的。
 
 对账：**754 → 749**、U2 193 → 191、U4 120 → 117。内核 src 433 → 428（产品 370 → 365）。
+
+**第二十五片（749 → 744）：两条路都在每一次分配和每一次启动上**
+
+`dealloc` 是所有 `Vec`/`String` 的归还路径，`MP_SNAP` 是 AP 启动的前提。所以这一片不挑档，
+五个档全跑：
+
+| 档 | 结果 | ELF | 覆盖的是哪条路 |
+| --- | --- | --- | --- |
+| 默认 | 108/108 | `901f737dae31` | `dealloc` 的全部调用者 + AP 启动（默认档就起 4 个核） |
+| `--features handles` | 166/166 | `a2d3535a650f` | ktest 面最宽的一组 |
+| `--features fs-open` | 198/198 | `8b543f008276` | FAT32 多级路径上的分配与归还是最密集的 |
+| `--features s2-initrd` | 198/198 | `8d046047818d` | `limine: mp present cpus=4` + initrd 镜像 |
+| `--features kdump` | 109/109 | `029e5206a949` | 崩溃路径 |
+
+`ktests/memory/heap` 的两条用例改成经 `AuroraGlobal.dealloc` 归还，实测输出与上一片逐字一致：
+`heap reuse: reused=true window_used 1024 -> 1024`、
+`heap slots: 120 held, window used=131712 mapped=135168`。第二条尤其值得看——它就是把
+120 个槽位全部归还的那条路，正是新合并进来的代码。
+
+`s2-initrd` 档的 `limine: mp present cpus=4 bsp_lapic=0 x2apic=false all_goto_null=true
+ids=[0, 1, 2, 3]` 说明 `MP_SNAP` 存进了 `Once`；默认档的 `t_ap_boot_abi` 走通说明它读得出来
+（`smp.rs:235` 是 `mp_snapshot()` 的唯一产品调用点）。
+
+对账：**749 → 744**、U2 191 → 189、U4 117 → 114。内核 src 428 → 423（产品 365 → 360）。
 
 ## 6 迁移与回滚
 

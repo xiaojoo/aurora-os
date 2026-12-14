@@ -311,29 +311,6 @@ fn bump_counters(cls: usize) {
     LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
-/// 归还小对象槽位（不合并，进同类自由链表）
-pub unsafe fn dealloc_small(ptr: *mut u8, size: usize) -> bool {
-    let Some(ci) = class_of(size) else { return false };
-    if refuse_if_isr("释放") {
-        return false;
-    }
-    let mut g = HEAP.lock();
-    let st = g.get();
-    let p = ptr as usize;
-    if p < st.base || p >= st.bump {
-        return false;
-    }
-    let cls = CLASSES[ci];
-    // SAFETY: 槽位至少 16 字节，且此后再无人持有该指针（调用方契约）
-    unsafe { *(ptr as *mut usize) = st.free[ci] };
-    st.free[ci] = p;
-    st.live_slots[ci] = st.live_slots[ci].saturating_sub(1);
-    drop(g);
-    LIVE_BYTES.fetch_sub(cls, Ordering::Relaxed);
-    LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
-    DEALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-    true
-}
 
 /// 故障注入（§7.1 R16 / §12.3 R19）：在**同一上下文**里重复获取堆锁。
 ///
@@ -369,6 +346,18 @@ pub fn force_reverse_nesting_for_test() {
     crate::exit::finish(crate::exit::Code::Failed);
 }
 
+/// `dealloc` 的三条失败路径共用一个出口。
+///
+/// **为什么不各写一条 `log_fatal!`**：`memory -> diagnostics` 是环内边（ADR-044 的棘轮），
+/// 站点数只许减不许增。三条路径各写一条会让它从 9 涨到 11；走一个同模块内的 `#[cold]`
+/// 出口，站点数不变，而每条路径仍然有自己的措辞（`reason`）。
+/// 顺带把原来共用的一句拆开了：以前"ISR 里释放"也被报成"参数无法归入任何大小类"。
+#[cold]
+fn fatal_dealloc(reason: &str, ptr: *mut u8, size: usize) -> ! {
+    crate::log_fatal!("L4: dealloc {} size={} ptr={:p}", reason, size, ptr);
+    crate::exit::finish(crate::exit::Code::ExceptionFatal);
+}
+
 pub struct AuroraGlobal;
 
 unsafe impl GlobalAlloc for AuroraGlobal {
@@ -378,14 +367,43 @@ unsafe impl GlobalAlloc for AuroraGlobal {
         try_alloc(layout).unwrap_or(core::ptr::null_mut())
     }
 
+    /// 归还小对象槽位（不合并，进同类自由链表）。
+    ///
+    /// ADR-760 第二十五片：这段逻辑原来是独立的 `pub unsafe fn dealloc_small`，
+    /// 唯一调用点就是这里。那一对"`unsafe fn` 声明 + 调用处的 `unsafe` 块"是纯粹的
+    /// 搬家成本——`dealloc` 本来就要承担同一条契约（ptr 来自同一次 alloc、已无人持有），
+    /// 所以下面那处链表写不需要再多一层证明。
+    ///
+    /// 合并唯一的**结构**变化是失败路径：从"返回 false 交给调用方 fatal"变成"就地 fatal"。
+    /// 原来每个 `return false` 都会顺手 drop 掉 guard，现在必须自己保证"报错时不持锁"
+    /// ——下面窗口检查那一处因此先 `drop(g)` 再把 `base`/`bump` 交给日志。
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if ptr.is_null() {
             return;
         }
-        // SAFETY: 本函数契约由调用方（全局分配器）保证 ptr 来自同一次 alloc
-        if !unsafe { dealloc_small(ptr, layout.size()) } {
-            crate::log_fatal!("L4: dealloc 参数无法归入任何大小类 size={} ptr={:p}", layout.size(), ptr);
-            crate::exit::finish(crate::exit::Code::ExceptionFatal);
+        let size = layout.size();
+        let Some(ci) = class_of(size) else {
+            fatal_dealloc("参数无法归入任何大小类", ptr, size);
+        };
+        if refuse_if_isr("释放") {
+            fatal_dealloc("在中断上下文里被调用", ptr, size);
         }
+        let mut g = HEAP.lock();
+        let st = g.get();
+        let p = ptr as usize;
+        let (base, bump) = (st.base, st.bump);
+        if p < base || p >= bump {
+            drop(g);
+            fatal_dealloc("指针不在堆窗口内", ptr, size);
+        }
+        let cls = CLASSES[ci];
+        // SAFETY: 槽位至少 16 字节；ptr 来自同一次 alloc 且已无人持有（GlobalAlloc::dealloc 契约）
+        unsafe { *(ptr as *mut usize) = st.free[ci] };
+        st.free[ci] = p;
+        st.live_slots[ci] = st.live_slots[ci].saturating_sub(1);
+        drop(g);
+        LIVE_BYTES.fetch_sub(cls, Ordering::Relaxed);
+        LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        DEALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
     }
 }

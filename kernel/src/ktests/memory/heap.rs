@@ -1,5 +1,7 @@
 //! 内核堆分配器与锁重入用例（T0.1 纯搬移）。
 
+use core::alloc::GlobalAlloc;
+
 use crate::{heap, mm};
 use crate::ktest;
 use alloc::vec::Vec;
@@ -41,12 +43,8 @@ fn t_heap_reuses_freed_slot() -> bool {
     };
     // SAFETY: p 是刚分配的 128 字节槽位
     unsafe { core::ptr::write_bytes(p, 0x5a, 100) };
-    // SAFETY: 同一槽位归还
-    unsafe {
-        if !heap::dealloc_small(p, 100) {
-            return false;
-        }
-    }
+    // SAFETY: 同一槽位归还，layout 与上面 alloc 时逐字相同
+    unsafe { heap::AuroraGlobal.dealloc(p, l) };
     let b = heap::try_alloc(l);
     let reused = b == Some(p);
     let bump_after = heap::stats().window_used;
@@ -118,12 +116,11 @@ fn t_heap_slots_are_mapped() -> bool {
     let frontier = heap::frontier_covered();
     // 归还，别把这些槽位留在存活计数里污染后面用例的读数
     for (p, cls) in held {
-        // SAFETY: 每个指针都来自上面那次 try_alloc，大小一致
-        unsafe {
-            if !heap::dealloc_small(p, cls) {
-                return false;
-            }
-        }
+        let Ok(l) = core::alloc::Layout::from_size_align(cls, 8) else {
+            return false;
+        };
+        // SAFETY: 每个指针都来自上面那次 try_alloc，layout 与 L83 逐字相同
+        unsafe { heap::AuroraGlobal.dealloc(p, l) };
     }
     frontier && st.window_mapped >= st.window_used && st.oom_count == oom_before
 }

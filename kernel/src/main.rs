@@ -14,6 +14,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use crate::once::Once;
+
 #[global_allocator]
 static GLOBAL: heap::AuroraGlobal = heap::AuroraGlobal;
 
@@ -139,22 +141,25 @@ pub(crate) static PROBE_ADDR: AtomicU64 = AtomicU64::new(0);
 
 /// 多处理器响应的快照。换页表之后响应结构就在 bootloader 可回收内存里，
 /// 那些帧随时可能被我们自己分配走，所以**必须在切换前拷出来**（与 memmap 同一条理由）。
-#[derive(Clone, Copy)]
-struct MpSlot(Option<limine::Mp>);
-struct MpCell(UnsafeCell<MpSlot>);
-// SAFETY: 单核启动阶段写入一次，之后只读（与 mm::State 同一条前提）
-unsafe impl Sync for MpCell {}
-static MP_SNAP: MpCell = MpCell(UnsafeCell::new(MpSlot(None)));
+///
+/// ADR-760 第二十五片：原来是 `MpCell(UnsafeCell<MpSlot>)` + `unsafe impl Sync` + 读/写各一。
+/// 形状是"启动期写一次、之后只读"，正是 `Once`；`Mp` 全部是标量与定长数组
+/// （`cpu_ptrs` 特意存成 `[u64; N]` 而不是指针数组，见它的注释），所以 `Mp: Send + Sync`
+/// 成立，不需要退成"只快照几个数值字段"。
+static MP_SNAP: Once<limine::Mp> = Once::new();
 
 #[inline]
 fn mp_store(m: limine::Mp) {
-    // SAFETY: 见 MpCell
-    unsafe { (*MP_SNAP.0.get()) = MpSlot(Some(m)) };
+    // 唯一调用点是 kmain 里的 `if let Some(m) = info.mp`，所以这个分支不可达。
+    // 与 `MpCell` 的差别只有一处：原来第二次写会静默覆盖，现在会当场报错。
+    if MP_SNAP.init(m).is_err() {
+        crate::log_fatal!("limine: MP 快照被写了第二次");
+        exit::boot_invalid("mp snapshot written twice");
+    }
 }
 
 pub fn mp_snapshot() -> Option<limine::Mp> {
-    // SAFETY: 写入发生在 kmain 早期、任何用例之前，此后本文件不再写
-    unsafe { (*MP_SNAP.0.get()).0 }
+    MP_SNAP.get().copied()
 }
 
 /// 切换页表前落下来的 RSDP 虚地址（0 表示 bootloader 没给）。
@@ -316,7 +321,7 @@ pub extern "C" fn kmain() -> ! {
     // 因此凡是在切换之后还要用的启动信息，都必须先落到静态量里——`info` 住在旧栈上，
     // 切换后它就是悬垂引用；而 memmap 原始结构位于可回收内存，一旦该帧被分配走也会被复用。
     RSDP_VA.store(info.rsdp.unwrap_or(0), Ordering::Relaxed);
-    // MP 必须在 take_over 之前读并拷出来：见 MpSlot 的注释
+    // MP 必须在 take_over 之前读并拷出来：见 MP_SNAP 的注释
     if let Some(m) = info.mp {
         crate::log_info!(
             "limine: mp present cpus={} bsp_lapic={} x2apic={} all_goto_null={} ids={:?}",
