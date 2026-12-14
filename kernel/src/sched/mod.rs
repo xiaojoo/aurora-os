@@ -1964,9 +1964,11 @@ pub fn init_boot_task() {
         kstack_hi: hi,
         kstack_top: hi - 16,
         stack_lo: lo,
-        // 启动栈是 .bss 里的数组：它的"上一格"属于同一个静态量，不是 guard page
         stack_hi: hi,
-        guarded: false,
+        // 第三十四片之后启动栈换了：第一页不映射，所以"上一格"是**真的 guard page**。
+        // 没换成功时（分配失败退回 `.bss`）仍然是 false —— 这个字段要如实反映现场，
+        // 不能因为"设计上应该有几页保护"就写死 true。
+        guarded: mm::boot_stack_guarded(),
         state: TaskState::Running,
         user: false,
         xsave_pa: 0,

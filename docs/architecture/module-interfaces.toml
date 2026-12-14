@@ -292,7 +292,9 @@ public_api = [
   "mm::alloc_va_page",
   "mm::alloc_va_range",
   "mm::boot_reclaimable_bytes",
+  "mm::boot_stack_guarded",
   "mm::boot_stack_range",
+  "mm::relocate_to_guarded_stack",
   "mm::counters",
   "mm::current_effective_flags",
   "mm::effective_flags",
@@ -1646,7 +1648,7 @@ known_scc = [
   # ADR-730: +1 (mm::lazy_release_task at two exit sites).
   # ADR-730: mmap tags region + two exit-site calls => measured 263.
   # ADR-754: +1 (`spawn_user_held` 的签名里 `mm::MmError` 那一行；保持位本身不碰 memory)。
-  "sched->memory" = 264
+  "sched->memory" = 265
   "sched->network" = 151
   "sched->storage" = 121
   "sched->sync" = 36

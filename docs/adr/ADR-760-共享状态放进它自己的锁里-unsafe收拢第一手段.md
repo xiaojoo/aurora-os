@@ -2114,6 +2114,123 @@ guard page**。踩穿它会静默踩进相邻静态量，而不是触发 `#PF`�
 正解，但它是**改启动路径**、不是机械收拢，需要单独一片。`#DF` 认栈溢出这一片
 只能保证"踩穿之后能认出来"，不能保证"踩穿时立刻停"。
 
+### 第三十四片：给启动栈配 guard page（733 → 735）
+
+第三十三片 §5 第四节留了一条「没做的事」：`boot_stack` 是 `.bss` 里一条
+`[u8; 64 * 1024]`、`guarded: false`，**下面没有 guard page**，踩穿会静默踩进相邻静态量。
+本片把它补上。这也是整条栈线上最后一块「量出来了但没拦住」的缺口。
+
+#### 一、为什么不是在 `take_over` 里换
+
+最省事的做法是改 `take_over` 那句 `stack_top`，让它指向一条新分配、带 guard 的栈。
+**做不到**：那一刻 `st.ready` 还是 false、空闲帧表还没建，`alloc_va_range` 与
+`phys_alloc` 都跑不起来。换栈必须发生在 `mm` 就绪之后。
+
+于是换栈点定在 `after_switch` 里 `stage_memory()` **返回之后**。位置是被两条约束夹出来的：
+
+- 早于 `stage_memory`：`bootstrap_va_res()` 还没跑，`va_res_ptr == 0`，
+  `va_res_slice()` 返回**空切片**，`register_va` 里 `va_res_slice()[w * 64 + b] = ...`
+  当场 `panic_bounds_check` —— 第一次实现就踩了这条，报 `kernel panic at mm.rs:821`。
+  这是本片唯一一次返工，记在这里是因为它解释了「为什么不能更早」。
+- 晚于 `stage_memory`：那时候 `init_allocator` / `bootstrap_va_res` / `handle::init`
+  都已就绪，`alloc_va_range` 与 `phys_alloc(4, MOD_BOOT)` 都能用。
+
+`after_switch` 本身**一个字没改**，只在 `stage_memory();` 后面多一行
+`mm::relocate_to_guarded_stack(after_stack_relocated)`，把后半段编排原样搬进
+`after_stack_relocated`。
+
+#### 二、形状：三层，每层一件事
+
+```
+kmain → take_over → mm_relocate → after_switch
+                                     ├─ install_* 与 stage_memory()
+                                     └─ relocate_to_guarded_stack → after_stack_relocated
+```
+
+`relocate_to_guarded_stack(cont)` 在 `mm` 里，做四件事：
+
+1. `alloc_va_range(17)` —— 17 页 VA：第一页 guard，后 16 页数据。
+2. `phys_alloc(4, MOD_BOOT)` —— 16 连续页 = 64 KiB，与 `.bss` 那条同量。
+3. `map(map_lo, frames, PageFlags::RW)` —— 只映射后 16 页；`core::mem::forget(m)`
+   让这块栈与内核同寿命，不走 `Mapping::drop`。
+4. 记 `BOOT_STACK_LO` / `BOOT_STACK_HI` 两个 `AtomicU64`（**写顺序 hi 后 lo**，
+   与 `trap` 那对 `KSTACK_*` 同一条理由），然后用**既有的** `mm_relocate`
+   换栈尾跳 —— 零新增 asm 骨架，只多两处内联汇编（读 CR3、`call mm_relocate`）。
+
+顺序与 `sched::spawn_inner` 完全一致（那边是全仓唯一的另一处建栈）：
+`alloc_va_range` → `phys_alloc` → `map`，第一页留 guard。
+
+**失败不致命**：`build_guarded_boot_stack` 返回 `None` 就打一行
+`log_warn!("boot stack: 分配失败，继续用 .bss 那条（**没有** guard page）")`，
+然后 `cont(0)` 走原路。启动路径上宁可少一层保护，也不能因为一条加固措施起不来。
+
+#### 三、自证：guard 页真的没映射
+
+换栈那一行日志带两个探针，是本片唯一的直接证据：
+
+```
+boot stack: 换到带 guard 的栈 pages=16 数据区=[0xffff80002041d000..0xffff80002042d000)
+            guard=[0xffff80002041c000..0xffff80002041d000) guard_mapped=false body_mapped=true
+```
+
+- `guard_mapped=false` —— guard 页没进页表。按分页硬件的保证，踩到它必然 `#PF`，
+  所以**不需要真去踩一次**来验证；踩了只会得到一个 `#DF` 现场。
+- `body_mapped=true` —— 反证。只看前者会被「整段都没映射」蒙过去。
+
+`boot_stack_range()` 改成优先读 `BOOT_STACK_LO`，返回的区间**不含 guard 页**
+（`lo` 就是数据区起点）。这一点必须对：`stack_fill(lo, hi)` 会往整个区间写哨兵，
+若 `lo` 落在 guard 页上，量具自己会当场 `#PF`。
+
+`sched::init_boot_task` 的 `guarded: false` 改成 `mm::boot_stack_guarded()` ——
+**如实反映现场**，而不是写死 `true`：分配失败退回 `.bss` 时它必须还是 `false`。
+
+#### 四、读数
+
+三档全过：
+
+| 档 | 用例 | 换栈日志 | 最深用例栈 |
+|---|---|---|---|
+| 默认 | 108/108 | `guard_mapped=false body_mapped=true` | `t_task_exit` 42,208 / 65,536（64.4%） |
+| `handles` | 166/166 | 同上 | — |
+| `framebuffer` | 177/177 | 同上 | — |
+
+**一条意外的对账**：换栈之后 `frame: run_ktests_and_finish 入口 rsp=0xffff800020429ef8
+lo=0xffff80002041d000 差=52984` —— 与换栈前 `.bss` 栈上那个 **52,984 一模一样**。
+第三十三片把它记成「未归因 20,272 字节」。现在它在一条全新的、物理上不相邻的栈上
+**逐字节重演**，说明那 20,272 不是栈上的脏数据残留，而是**确定性的调用链深度**。
+结论从「备查不猜」升级为「已归因为链深，具体持有者仍未定位」。
+
+`t_task_exit` 用例级读数也在新栈上重演：`entry` 32,712 / 到此最深 32,992，
+与旧栈上 32,712 / 32,992 一致 —— 量具是稳的，读数可以跨栈比较。
+
+#### 五、记账（第四次上升）
+
+| 口径 | 前 | 后 |
+|---|---|---|
+| total | 733 | **735** |
+| U1 | 149 | **151** |
+| `memory/mm` | 105（U1 6 · U2 90 · U4 9） | **107（U1 8 · U2 90 · U4 9）** |
+
+新增两处都是 U1：`relocate_to_guarded_stack` 里读 CR3 与 `call mm_relocate` 的
+内联汇编。为什么不能消掉：这一刻还没有可调度的任务，`sched` 的换栈路径依赖它自己
+那套 `Task` 结构；两处都是单指令级、无外部指针、目标地址是本函数刚建的映射。
+
+`sched/mod` 仍是 36 处（`guarded` 那一格改的是表达式，不新增 unsafe）；
+`trap` 27 处未变；`main` 2 处未变。
+
+另两条棘轮：`sched->memory` 264 → 265（`init_boot_task` 多调一次
+`mm::boot_stack_guarded()`）。
+
+#### 六、仍然没做的事
+
+- **`#PF` 没有 IST**。踩 guard 会先在坏栈上压一帧，二次 `#PF` 才转 `#DF`。
+  第三十三片那条 `#DF` 判据能认出来，但报出来的 `rsp` 已经是二次故障滑过之后的。
+  §7 已记：`#PF` 挂 IST 在原理上站不住（IST 栈不能嵌套，而 `#PF` 是唯一会嵌套的异常）。
+- **AP 的栈仍然没有 guard page**（`init_idle_task` 传 `guarded`，但 AP 启动路径没接
+  `alloc_va_range`）。启动栈是本次的靶子，AP 栈留待后续。
+- `t_task_exit` 那 42 KB 的真实持有者仍未定位。本片只保证它**踩穿会被抓住**，
+  没有让它变小。
+
 ## 6 迁移与回滚
 
 迁移是机械的：包装类型 + `unsafe impl Sync` + 独立锁 → `IrqSpinLock<T>`，调用点

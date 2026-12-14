@@ -349,6 +349,9 @@ pub extern "C" fn kmain() -> ! {
 }
 
 /// 页表切换完成后运行在自己的栈上。`_` 是续体参数，留着以便将来传启动句柄。
+///
+/// 本函数本身没动；**换到带 guard page 的启动栈**插在 `stage_memory()` 之后
+/// （ADR-760 第三十四片），理由见那一行上方的注释。
 extern "C" fn after_switch(_: usize) -> ! {
     // ADR-040：先把调度器实现装进 arch 的回调表，早于 AP 释放与任何定时器窗口。
     sched::install_arch_hooks();
@@ -363,6 +366,16 @@ extern "C" fn after_switch(_: usize) -> ! {
     crate::network::socket::install_mac_of(crate::sched::user::mac_for_retx);
     // Task C（V1.0 §14）：启动编排按阶段函数组织；顺序与日志契约不变。
     stage_memory();
+    // **换到带 guard page 的启动栈**（ADR-760 第三十四片）。位置卡在这里是因为
+    // `stage_memory` 里的 `bootstrap_va_res` 才把 VA 保留项数组建起来 —— 早一步
+    // 调 `alloc_va_range` 会撞上 `va_res_slice()` 返回空切片、`register_va` 越界 panic
+    // （第三十四片第一次跑就踩了这条，`mm.rs:821`）。再往前推没有别的可选点：
+    // `take_over` 那一刻 `ready` 还是 false。
+    mm::relocate_to_guarded_stack(after_stack_relocated)
+}
+
+/// 换到带 guard 的启动栈之后：`stage_memory` 之后的全部编排，一字未改。
+extern "C" fn after_stack_relocated(_: usize) -> ! {
     #[cfg(feature = "s2-initrd")]
     stage_initrd();
     stage_rand();

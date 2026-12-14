@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 733 处。U1 149 · U2 189 · U3 2 · U4 107 · U5 235 · U6 51
+总计 735 处。U1 151 · U2 189 · U3 2 · U4 107 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -191,7 +191,7 @@
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
 > 仅 `kernel/src` 的口径要另算：408 处（产品路径 349 + ktests 59）。
-> 这份分解与上表对得上：733 − 321（`user/*`）− 59（`ktests`）= 353。
+> 这份分解与上表对得上：735 − 321（`user/*`）− 59（`ktests`）= 355。
 > 两个数不是一回事，历史上 531 / 543 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"；
 > 543 那一版的分项（480+63）与包级读数差 56，第十七片按"能对上包级读数"的方式重算了一次。
 
@@ -896,75 +896,113 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U4 | 324 | `unsafe impl Sync for StateCell {}  static S: StateCell = StateCell(UnsafeCell::new(State {` |
-| U4 | 355 | `unsafe impl Sync for RegionsCell {}  static REGIONS: RegionsCell = RegionsCell(UnsafeCell::new(` |
-| U4 | 364 | `unsafe { &mut *REGIONS.0.get() } } ` |
-| U4 | 373 | `unsafe { &mut *S.0.get() } } ` |
-| U2 | 817 | `let e = unsafe { &*p }; if n >= MAX_REGIONS { return Err(MmError::Unsupported);` |
-| U2 | 854 | `let img_lo = (unsafe { &raw const __text_start } as u64) & !(PAGE as u64 - 1); let split = align_up(unsafe { &` |
-| U2 | 855 | `let split = align_up(unsafe { &raw const __rodata_end } as u64, PAGE as u64); let data_lo = (unsafe { &raw con` |
-| U2 | 856 | `let data_lo = (unsafe { &raw const __data_start } as u64) & !(PAGE as u64 - 1); let img_hi = align_up(unsafe {` |
-| U2 | 857 | `let img_hi = align_up(unsafe { &raw const __bss_end } as u64, PAGE as u64); let image_phys = exec_region_phys_` |
-| U1 | 894 | `unsafe { core::arch::asm!( "call mm_relocate",` |
-| U2 | 1015 | `unsafe { core::ptr::write_bytes((phys + st.hhdm) as *mut u8, 0, PAGE) }; Some(phys) }` |
-| U2 | 1025 | `unsafe fn walk_leaf(va: u64, create: bool, huge: bool, user: bool) -> Option<*mut u64> { // SAFETY: 同 walk_lea` |
-| U2 | 1027 | `unsafe { walk_leaf_in(s().pml4_phys, None, va, create, huge, user) } } ` |
-| U2 | 1034 | `unsafe fn walk_leaf_in( root: u64, as_slot: Option<u8>,` |
-| U2 | 1049 | `let entry = unsafe { &mut (*table).0[idx(va, level)] as *mut u64 }; if level == stop { return Some(entry);` |
-| U2 | 1054 | `let cur = unsafe { *entry }; if cur & P_PRESENT == 0 { if !create {` |
-| U2 | 1060 | `unsafe { *entry = new_table_frame_in(as_slot)? \| P_PRESENT \| P_WRITE \| share }; } else if cur & P_HUGE != 0` |
-| U2 | 1070 | `unsafe { *entry = cur \| P_USER }; } // SAFETY: 表项里的物理地址经 HHDM 可达` |
-| U2 | 1073 | `table = unsafe { ((*entry & ADDR_MASK) + hhdm) as *mut Page }; level -= 1; }` |
-| U2 | 1094 | `let e = unsafe { walk_leaf_in(root, as_slot, va, true, huge, user).ok_or(MmError::OutOfMemory)? }; // SAFETY: ` |
-| U2 | 1096 | `if unsafe { *e } & P_PRESENT != 0 { return Err(MmError::AlreadyMapped); }` |
-| U2 | 1100 | `unsafe { *e = value }; Ok(()) }` |
-| U2 | 1115 | `unsafe { let mut table = (st.pml4_phys + hhdm) as *const Page; for level in (1u8..=3u8).rev() {` |
-| U1 | 1408 | `unsafe { core::arch::asm!("invlpg [{}]", in(reg) va, options(nomem)) }; core::sync::atomic::compiler_fence(Ord` |
-| U2 | 1414 | `if let Some(e) = unsafe { walk_leaf(va.0, false, false, false) } { // SAFETY: walk_leaf 只返回有效表项 unsafe { *e = ` |
-| U2 | 1416 | `unsafe { *e = 0 }; tlb_invalidate(va.0); }` |
-| U2 | 1442 | `unsafe { let mut table = (s().pml4_phys + hhdm) as *const Page; let mut level = 3u8;` |
-| U1 | 1492 | `let root = unsafe { aspace_cr3_read() }; effective_flags_in(root, va) }` |
-| U2 | 1554 | `unsafe { let mut table = (root + hhdm) as *const Page; let mut level = 3u8;` |
-| U2 | 1609 | `unsafe { let mut table = (root + hhdm) as *const Page; let mut level = 3u8;` |
-| U2 | 1638 | `unsafe { let mut table = (s().pml4_phys + hhdm) as *const Page; let mut level = 3u8;` |
-| U2 | 1675 | `let pd_entry: *mut u64 = unsafe { let mut table = (s().pml4_phys + hhdm) as *mut Page; let e3 = &mut (*table).` |
-| U2 | 1696 | `let old = unsafe { *pd_entry }; if old & P_PRESENT == 0 { return Err(MmError::NotMapped);` |
-| U2 | 1714 | `unsafe { let pt_page = (pt_phys + hhdm) as *mut Page; for k in 0..512u64 {` |
-| U2 | 1723 | `unsafe { *pd_entry = new_pd }; tlb_invalidate(block); shootdown_others(block);` |
-| U4 | 1850 | `unsafe impl Sync for AspaceCell {}  static ASPACES: AspaceCell = AspaceCell(UnsafeCell::new(AspaceTable { item` |
-| U4 | 1866 | `unsafe { &mut *ASPACES.0.get() } } ` |
-| U2 | 1902 | `unsafe { let mine = (e.pml4 + hhdm) as *const Page; let kernel = (s().pml4_phys + hhdm) as *const Page;` |
-| U2 | 1924 | `unsafe { let mine = (e.pml4 + hhdm) as *const Page; Some((0..256).filter(\|&i\| (*mine).0[i] & P_PRESENT != 0)` |
-| U2 | 1958 | `unsafe { let mine = (pml4 + hhdm) as *mut Page; core::ptr::write_bytes(mine as *mut u8, 0, PAGE);` |
-| U2 | 2125 | `let leaf = unsafe { walk_leaf_in(e.pml4, None, va.0, false, false, false)? }; // SAFETY: 上一行返回的是有效表项指针 let v =` |
-| U2 | 2127 | `let v = unsafe { *leaf }; if v & P_PRESENT == 0 { None } else { Some(v) } }` |
-| U2 | 2189 | `if let Some(leaf) = unsafe { walk_leaf_in(self.root, None, a, false, false, false) } { // SAFETY: 上一行返回的是有效表项指` |
-| U2 | 2191 | `unsafe { *leaf = 0 }; tlb_invalidate(a); // 清完叶子才等回执，回执收齐之前不还帧（ADR-023/072）。` |
-| U2 | 2315 | `if let Some(leaf) = unsafe { walk_leaf_in(root, None, a, false, false, false) } { // SAFETY: 上一行返回的是有效表项指针 if ` |
-| U2 | 2317 | `if unsafe { *leaf } & P_PRESENT != 0 { return Err(MmError::AlreadyMapped); }` |
-| U2 | 2335 | `if let Some(leaf) = unsafe { walk_leaf_in(root, None, b, false, false, false) } { // SAFETY: 有效表项指针 unsafe { *` |
-| U2 | 2337 | `unsafe { *leaf = 0 }; tlb_invalidate(b); }` |
-| U1 | 2383 | `pub unsafe fn aspace_switch(pml4: u64, me: usize, as_slot: Option<u8>) -> bool { // SAFETY: 读 CR3 是特权读，调用方在 ri` |
-| U1 | 2385 | `let cur = unsafe { aspace_cr3_read() }; if cur == pml4 { return false;` |
-| U1 | 2390 | `unsafe { aspace_cr3_write(pml4) }; CR3_WRITES.fetch_add(1, Ordering::Relaxed); // ADR-072：登记"这颗 CPU 曾跑过这个 AS"。` |
-| U2 | 2407 | `pub unsafe fn aspace_switch_kernel(me: usize) -> bool { // SAFETY: our_cr3 是启动时建的内核表，前提由 take_over 保证；内核表没有 AS` |
-| U2 | 2409 | `unsafe { aspace_switch(our_cr3(), me, None) } } ` |
-| U4 | 2453 | `unsafe impl Sync for LazyCell {}  static LAZY: LazyCell = LazyCell(UnsafeCell::new(LazyTable { items: [LAZY_EM` |
-| U4 | 2459 | `unsafe { &mut *LAZY.0.get() } } ` |
-| U2 | 2557 | `unsafe { core::ptr::write_bytes((p + s().hhdm) as *mut u8, 0, PAGE) }; // 竞争变体（ADR-067 验收⑥的确定性构造）：把"已查未填 → 分配 ` |
-| U2 | 2738 | `unsafe { let e = &mut *arr.add(f as usize); e.refcnt = AtomicU32::new(if used { 1 } else { 0 });` |
-| U2 | 2773 | `unsafe { (*arr.add(f as usize)).refcnt.load(Ordering::Relaxed) } } ` |
-| U2 | 2781 | `unsafe { (*arr.add(f as usize)).owner } } ` |
-| U2 | 2789 | `unsafe { let e = &mut *arr.add(f as usize); e.refcnt.store(if used { 1 } else { 0 }, Ordering::Relaxed);` |
-| U2 | 2802 | `unsafe { (*arr.add(f as usize)).refcnt.fetch_add(1, Ordering::Relaxed); } } ` |
-| U2 | 2810 | `unsafe { (*arr.add(f as usize)).refcnt.fetch_sub(1, Ordering::Relaxed); } } ` |
-| U2 | 2835 | `unsafe { let e = &mut *arr.add(frame as usize); if e.flags & FI_USED == 0 {` |
-| U2 | 2854 | `unsafe { (*arr.add(frame as usize)).flags & FI_SEALED != 0 } } ` |
-| U2 | 2918 | `unsafe { core::ptr::write_bytes(ptr, 0, cap) }; Ok(KBuf { frames, ptr, len: bytes }) }` |
-| U2 | 2938 | `unsafe { core::slice::from_raw_parts(self.ptr, self.len) } } pub fn as_mut_slice(&mut self) -> &mut [u8] {` |
-| U2 | 2942 | `unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) } } }` |
-| U2 | 3015 | `unsafe { core::ptr::write_volatile((st.hhdm + base + b) as *mut u8, 0xa5) }; } if !ledger_free(owner, 1) {` |
-| U2 | 3063 | `unsafe { core::ptr::write_volatile((st.hhdm + base.0 + b) as *mut u8, 0xa5) }; } if !ledger_free(owner, n) {` |
+| U4 | 392 | `unsafe impl Sync for StateCell {}  static S: StateCell = StateCell(UnsafeCell::new(State {` |
+| U4 | 423 | `unsafe impl Sync for RegionsCell {}  static REGIONS: RegionsCell = RegionsCell(UnsafeCell::new(` |
+| U4 | 432 | `unsafe { &mut *REGIONS.0.get() } }` |
+| U4 | 441 | `unsafe { &mut *S.0.get() } }` |
+| U2 | 476 | `let end_va = unsafe { &__bss_end as *const u8 as u64 }; if end_va < st.img_va_lo { return None;` |
+| U2 | 779 | `unsafe { core::slice::from_raw_parts_mut(p as *mut VaReservation, MAX_VA_RESERVATIONS) } }` |
+| U2 | 803 | `unsafe { let p = va as *mut VaReservation; for i in 0..MAX_VA_RESERVATIONS {` |
+| U2 | 1097 | `let e = unsafe { &*p }; if n >= MAX_REGIONS { return Err(MmError::Unsupported);` |
+| U2 | 1136 | `let img_lo = (unsafe { &raw const __text_start } as u64) & !(PAGE as u64 - 1); let split = align_up(unsafe { &raw con…` |
+| U2 | 1137 | `let split = align_up(unsafe { &raw const __rodata_end } as u64, PAGE as u64); let data_lo = (unsafe { &raw const __da…` |
+| U2 | 1138 | `let data_lo = (unsafe { &raw const __data_start } as u64) & !(PAGE as u64 - 1); let img_hi = align_up(unsafe { &raw c…` |
+| U2 | 1139 | `let img_hi = align_up(unsafe { &raw const __bss_end } as u64, PAGE as u64); // 判据用镜像自己的 VA 跨度：那条区间的长度必须装得下它（见函数文档）。 l…` |
+| U1 | 1178 | `unsafe { core::arch::asm!( "call mm_relocate",` |
+| U2 | 1227 | `let f: fn() -> Option<u16> = unsafe { core::mem::transmute(v as usize) }; f() }` |
+| U4 | 1252 | `let t = unsafe { &*ASPACES.0.get() }; for (i, e) in t.items.iter().enumerate() { if e.used && e.pml4 != 0 && (e.pml4 …` |
+| U2 | 1432 | `unsafe { core::ptr::write_bytes((phys + st.hhdm) as *mut u8, 0, PAGE) }; Some(phys) }` |
+| U2 | 1442 | `unsafe fn walk_leaf(va: u64, create: bool, huge: bool, user: bool) -> Option<*mut u64> { // SAFETY: 同 walk_leaf_in；根取…` |
+| U2 | 1444 | `unsafe { walk_leaf_in(s().pml4_phys, None, va, create, huge, user) } }` |
+| U2 | 1451 | `unsafe fn walk_leaf_in( root: u64, as_slot: Option<u16>,` |
+| U2 | 1466 | `let entry = unsafe { &mut (*table).0[idx(va, level)] as *mut u64 }; if level == stop { return Some(entry);` |
+| U2 | 1471 | `let cur = unsafe { *entry }; if cur & P_PRESENT == 0 { if !create {` |
+| U2 | 1477 | `unsafe { *entry = new_table_frame_in(as_slot)? \| P_PRESENT \| P_WRITE \| share }; } else if cur & P_HUGE != 0 { // 还…` |
+| U2 | 1487 | `unsafe { *entry = cur \| P_USER }; } // SAFETY: 表项里的物理地址经 HHDM 可达` |
+| U2 | 1490 | `table = unsafe { ((*entry & ADDR_MASK) + hhdm) as *mut Page }; level -= 1; }` |
+| U2 | 1511 | `let e = unsafe { walk_leaf_in(root, as_slot, va, true, huge, user).ok_or(MmError::OutOfMemory)? }; // SAFETY: 上一步返回的是…` |
+| U2 | 1513 | `if unsafe { *e } & P_PRESENT != 0 { return Err(MmError::AlreadyMapped); }` |
+| U2 | 1517 | `unsafe { *e = value }; Ok(()) }` |
+| U2 | 1539 | `unsafe { let mut table = (root + hhdm) as *const Page; for level in (1u8..=3u8).rev() {` |
+| U2 | 1558 | `unsafe { let mut table = (st.pml4_phys + hhdm) as *const Page; for level in (1u8..=3u8).rev() {` |
+| U1 | 1851 | `unsafe { core::arch::asm!("invlpg [{}]", in(reg) va, options(nomem)) }; core::sync::atomic::compiler_fence(Ordering::…` |
+| U2 | 1857 | `if let Some(e) = unsafe { walk_leaf(va.0, false, false, false) } { // SAFETY: walk_leaf 只返回有效表项 unsafe { *e = 0 };` |
+| U2 | 1859 | `unsafe { *e = 0 }; tlb_invalidate(va.0); }` |
+| U1 | 1899 | `let cr3 = unsafe { aspace_cr3_read() }; // SAFETY: 目标栈 16 页全部可写、`cont` 声明为 `-> !`；换栈之后不可能 ret 回来 unsafe {` |
+| U1 | 1901 | `unsafe { core::arch::asm!( "call mm_relocate",` |
+| U2 | 1967 | `unsafe { let mut table = (s().pml4_phys + hhdm) as *const Page; let mut level = 3u8;` |
+| U1 | 2017 | `let root = unsafe { aspace_cr3_read() }; let f = effective_flags_in(root, va); // **ADR-725 打点（打点整体在 mm 内部 ⇒ 零新增环内引用）…` |
+| U2 | 2093 | `unsafe { let mut table = (root + hhdm) as *const Page; let mut level = 3u8;` |
+| U2 | 2148 | `unsafe { let mut table = (root + hhdm) as *const Page; let mut level = 3u8;` |
+| U2 | 2177 | `unsafe { let mut table = (s().pml4_phys + hhdm) as *const Page; let mut level = 3u8;` |
+| U2 | 2214 | `let pd_entry: *mut u64 = unsafe { let mut table = (s().pml4_phys + hhdm) as *mut Page; let e3 = &mut (*table).0[idx(b…` |
+| U2 | 2235 | `let old = unsafe { *pd_entry }; if old & P_PRESENT == 0 { return Err(MmError::NotMapped);` |
+| U2 | 2253 | `unsafe { let pt_page = (pt_phys + hhdm) as *mut Page; for k in 0..512u64 {` |
+| U2 | 2262 | `unsafe { *pd_entry = new_pd }; tlb_invalidate(block); shootdown_others(block);` |
+| U4 | 2445 | `unsafe impl Sync for AspaceCell {}  static ASPACES: AspaceCell = AspaceCell(UnsafeCell::new(AspaceTable { items: [AS_…` |
+| U4 | 2461 | `unsafe { &mut *ASPACES.0.get() } }` |
+| U2 | 2497 | `unsafe { let mine = (e.pml4 + hhdm) as *const Page; let kernel = (s().pml4_phys + hhdm) as *const Page;` |
+| U2 | 2519 | `unsafe { let mine = (e.pml4 + hhdm) as *const Page; Some((0..256).filter(\|&i\| (*mine).0[i] & P_PRESENT != 0).count(…` |
+| U2 | 2553 | `unsafe { let mine = (pml4 + hhdm) as *mut Page; core::ptr::write_bytes(mine as *mut u8, 0, PAGE);` |
+| U2 | 2721 | `let leaf = unsafe { walk_leaf_in(e.pml4, None, va.0, false, false, false)? }; // SAFETY: 上一行返回的是有效表项指针 let v = unsafe…` |
+| U2 | 2723 | `let v = unsafe { *leaf }; if v & P_PRESENT == 0 { None } else { Some(v) } }` |
+| U2 | 2802 | `if let Some(leaf) = unsafe { walk_leaf_in(self.root, None, a, false, false, false) } { // SAFETY: 上一行返回的是有效表项指针 //` |
+| U2 | 2813 | `let actual = unsafe { *leaf }; if actual & P_PRESENT != 0 { out[k] = (actual & ADDR_MASK) / PAGE as u64;` |
+| U2 | 2817 | `unsafe { *leaf = 0 }; tlb_invalidate(a); // 清完叶子才等回执，回执收齐之前不还帧（ADR-023/072）。` |
+| U2 | 2959 | `if let Some(leaf) = unsafe { walk_leaf_in(self.root, None, a, false, false, false) } { // SAFETY: valid entry pointer…` |
+| U2 | 2961 | `unsafe { *leaf = 0 }; tlb_invalidate(a); }` |
+| U2 | 3009 | `if let Some(leaf) = unsafe { walk_leaf_in(root, None, a, false, false, false) } { // SAFETY: valid entry pointer if u…` |
+| U2 | 3011 | `if unsafe { *leaf } & P_PRESENT != 0 { return Err(MmError::AlreadyMapped); }` |
+| U2 | 3026 | `if let Some(leaf) = unsafe { walk_leaf_in(root, None, b, false, false, false) } { // SAFETY: valid entry pointer unsa…` |
+| U2 | 3028 | `unsafe { *leaf = 0 }; tlb_invalidate(b); }` |
+| U2 | 3075 | `if let Some(leaf) = unsafe { walk_leaf_in(root, None, a, false, false, false) } { // SAFETY: 上一行返回的是有效表项指针 if unsafe …` |
+| U2 | 3077 | `if unsafe { *leaf } & P_PRESENT != 0 { return Err(MmError::AlreadyMapped); }` |
+| U2 | 3095 | `if let Some(leaf) = unsafe { walk_leaf_in(root, None, b, false, false, false) } { // SAFETY: 有效表项指针 unsafe { *leaf = …` |
+| U2 | 3097 | `unsafe { *leaf = 0 }; tlb_invalidate(b); }` |
+| U1 | 3143 | `pub unsafe fn aspace_switch(pml4: u64, me: usize, as_slot: Option<u16>) -> bool { // SAFETY: 读 CR3 是特权读，调用方在 ring0；原语…` |
+| U1 | 3145 | `let cur = unsafe { aspace_cr3_read() }; if cur == pml4 { return false;` |
+| U1 | 3150 | `unsafe { aspace_cr3_write(pml4) }; CR3_WRITES.fetch_add(1, Ordering::Relaxed); // ADR-072：登记"这颗 CPU 曾跑过这个 AS"。只增不减（换走…` |
+| U2 | 3167 | `pub unsafe fn aspace_switch_kernel(me: usize) -> bool { // SAFETY: our_cr3 是启动时建的内核表，前提由 take_over 保证；内核表没有 AS 槽 unsa…` |
+| U2 | 3169 | `unsafe { aspace_switch(our_cr3(), me, None) } }` |
+| U4 | 3225 | `unsafe impl Sync for LazyCell {}  static LAZY: LazyCell = LazyCell(UnsafeCell::new(LazyTable { items: [LAZY_EMPTY; MA…` |
+| U4 | 3231 | `unsafe { &mut *LAZY.0.get() } }` |
+| U2 | 3374 | `let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else { continue; };` |
+| U2 | 3378 | `unsafe { let v = *leaf; if v & P_PRESENT == 0 {` |
+| U2 | 3406 | `let leaf = unsafe { walk_leaf_in(root, None, va & !(PAGE as u64 - 1), false, false, true) }?; // SAFETY: 有效表项指针 let v…` |
+| U2 | 3408 | `let v = unsafe { *leaf }; if v & P_PRESENT == 0 { return None;` |
+| U2 | 3458 | `unsafe { core::ptr::write_bytes((p + s().hhdm) as *mut u8, 0, PAGE) }; // 竞争变体（ADR-067 验收⑥的确定性构造）：把"已查未填 → 分配 → 装页"的窗…` |
+| U2 | 3622 | `let Some(leaf) = (unsafe { walk_leaf_in(root, None, va.0, false, false, true) }) else { return false; };` |
+| U2 | 3626 | `unsafe { let v = *leaf; if v & P_PRESENT == 0 {` |
+| U2 | 3662 | `let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else { return false; };` |
+| U2 | 3666 | `let v = unsafe { *leaf }; if v & P_PRESENT == 0 { return false; // 不存在 ⇒ 不是 COW 的活（demand-zero 或该杀）` |
+| U2 | 3689 | `if let Some(leaf) = unsafe { walk_leaf_in(root, None, va, false, false, true) } { // SAFETY: 有效表项指针 unsafe {` |
+| U2 | 3691 | `unsafe { let v = *leaf; if v & P_PRESENT != 0 && v & P_COW != 0 && (v & ADDR_MASK) / PAGE as u64 == frame {` |
+| U2 | 3713 | `unsafe { let hhdm = s().hhdm; core::ptr::copy_nonoverlapping((old_pa + hhdm) as *const u8, (np + hhdm) as *mut u8, PA…` |
+| U2 | 3748 | `unsafe { (*arr.add(f as usize)).refcnt.load(Ordering::Relaxed) } }` |
+| U2 | 3769 | `let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else { return false; };` |
+| U2 | 3773 | `unsafe { let v = *leaf; if v & P_PRESENT == 0 {` |
+| U2 | 3792 | `let leaf = unsafe { walk_leaf_in(root, None, va, false, false, true) }?; // SAFETY: 有效表项指针 let v = unsafe { *leaf };` |
+| U2 | 3794 | `let v = unsafe { *leaf }; if v & P_PRESENT == 0 { return None;` |
+| U2 | 3818 | `let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else { return false; };` |
+| U2 | 3822 | `let v = unsafe { *leaf }; if v & P_PRESENT == 0 \|\| v & P_COW == 0 { return false;` |
+| U2 | 3838 | `if let Some(leaf) = unsafe { walk_leaf_in(root, None, va, false, false, true) } { // SAFETY: 有效表项指针 unsafe {` |
+| U2 | 3840 | `unsafe { let v = *leaf; if v & P_PRESENT != 0 && v & P_COW != 0 && (v & ADDR_MASK) / PAGE as u64 == frame {` |
+| U2 | 3858 | `unsafe { let hhdm = s().hhdm; core::ptr::copy_nonoverlapping((old_pa + hhdm) as *const u8, (np + hhdm) as *mut u8, PA…` |
+| U2 | 3867 | `let Some(leaf) = (unsafe { walk_leaf_in(root, None, va, false, false, true) }) else { COW_FAILED.fetch_add(1, Orderin…` |
+| U2 | 3873 | `unsafe { let v = *leaf; *leaf = (v & !ADDR_MASK) \| (np \| P_WRITE) ;` |
+| U2 | 4016 | `unsafe { let e = &mut *arr.add(f as usize); e.refcnt = AtomicU32::new(if used { 1 } else { 0 });` |
+| U2 | 4111 | `unsafe { (*arr.add(f as usize)).refcnt.load(Ordering::Relaxed) } }` |
+| U2 | 4119 | `unsafe { (*arr.add(f as usize)).owner } }` |
+| U2 | 4127 | `unsafe { let e = &mut *arr.add(f as usize); e.refcnt.store(if used { 1 } else { 0 }, Ordering::Relaxed);` |
+| U2 | 4140 | `unsafe { (*arr.add(f as usize)).refcnt.fetch_add(1, Ordering::Relaxed); } }` |
+| U2 | 4148 | `unsafe { (*arr.add(f as usize)).refcnt.fetch_sub(1, Ordering::Relaxed); } }` |
+| U2 | 4173 | `unsafe { let e = &mut *arr.add(frame as usize); if e.flags & FI_USED == 0 {` |
+| U2 | 4192 | `unsafe { (*arr.add(frame as usize)).flags & FI_SEALED != 0 } }` |
+| U2 | 4424 | `unsafe { core::ptr::write_bytes(ptr, 0, cap) }; Ok(KBuf { frames, ptr, len: bytes }) }` |
+| U2 | 4444 | `unsafe { core::slice::from_raw_parts(self.ptr, self.len) } } pub fn as_mut_slice(&mut self) -> &mut [u8] {` |
+| U2 | 4448 | `unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) } } }` |
+| U2 | 4521 | `unsafe { core::ptr::write_volatile((st.hhdm + base + b) as *mut u8, 0xa5) }; } if !ledger_free(owner, 1) {` |
+| U2 | 4569 | `unsafe { core::ptr::write_volatile((st.hhdm + base.0 + b) as *mut u8, 0xa5) }; } if !ledger_free(owner, n) {` |
 
 ### memory/vmo
 
@@ -1022,42 +1060,42 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U1 | 163 | `core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));`（`stack_depth`） |
-| U1 | 183 | `core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));`（`stack_where`） |
-| U1 | 120 | `core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));` |
-| U2 | 129 | `let has_baseline = unsafe { let head = core::slice::from_raw_parts(lo as *const u8, 64); head.iter().all(\|&b\| b == STACK_SENTINEL)` |
-| U2 | 231 | `unsafe { core::ptr::write_bytes(lo as *mut u8, STACK_SENTINEL, n) }; } ` |
-| U2 | 241 | `let s = unsafe { core::slice::from_raw_parts(lo as *const u8, n) }; match s.iter().position(\|&b\| b != STACK_SENTINEL) { Some(i) => n - i,` |
-| U4 | 1310 | `unsafe impl Sync for QueueCell {} static RQ: [QueueCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { QueueCell { lock: crate::sync::IrqSpinLock::new_isr_taken(crate::sync::RANK_RUNQ, ()), data: core::cell::UnsafeCell::new(EMPTY_QUEUE) }` |
+| U1 | 119 | `unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)); }` |
+| U2 | 129 | `let has_baseline = unsafe { let head = core::slice::from_raw_parts(lo as *const u8, 64); head.iter().all(\|&b\| b == …` |
+| U1 | 162 | `unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)); }` |
+| U1 | 182 | `unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)); }` |
+| U2 | 231 | `unsafe { core::ptr::write_bytes(lo as *mut u8, STACK_SENTINEL, n) }; }` |
+| U2 | 241 | `let s = unsafe { core::slice::from_raw_parts(lo as *const u8, n) }; match s.iter().position(\|&b\| b != STACK_SENTINE…` |
+| U4 | 1310 | `unsafe impl Sync for QueueCell {} static RQ: [QueueCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { QueueCell { l…` |
 | U4 | 1331 | `unsafe { &*self.cell.data.get() } } }` |
 | U4 | 1338 | `unsafe { &mut *self.cell.data.get() } } }` |
-| U4 | 1555 | `unsafe { (*RQ[cpu].data.get()).current } } ` |
-| U1 | 1834 | `unsafe { core::arch::asm!("int {}", const crate::arch::x86_64::trap::VEC_RESCHED) }; } ` |
-| U2 | 1904 | `Some(unsafe { core::ptr::read_volatile((f as usize + RFLAGS_OFF) as *const u64) }) } ` |
-| U4 | 1914 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].owned.count() } } ` |
+| U4 | 1555 | `unsafe { (*RQ[cpu].data.get()).current } }` |
+| U1 | 1834 | `unsafe { core::arch::asm!("int {}", const crate::arch::x86_64::trap::VEC_RESCHED) }; }` |
+| U2 | 1904 | `Some(unsafe { core::ptr::read_volatile((f as usize + RFLAGS_OFF) as *const u64) }) }` |
+| U4 | 1914 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].owned.count() } }` |
 | U4 | 1934 | `let (state, frame) = unsafe { let t = &(*RQ[cpu_of(task)].data.get()).tasks[slot_of(task)]; (t.state, t.frame)` |
-| U4 | 2045 | `unsafe impl Sync for IdleStackCell {} static IDLE_STACKS: [IdleStackCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { IdleStackCell(core::cell::UnsafeCell::new(IdleStack([0; IDLE_STACK_BYTES]))) };` |
-| U1 | 2099 | `unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }; } }` |
-| U2 | 2257 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let gi = gidx(cpu, slot);` |
-| U2 | 2400 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } s.entries[slot] = Some(entry);` |
-| U2 | 2508 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);` |
-| U4 | 3170 | `Some(unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].cpu() }) } ` |
-| U4 | 3179 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.stack_lo == 0 { return None;` |
-| U4 | 3196 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.kstack_hi == 0 { return None;` |
-| U4 | 3208 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].state } } ` |
-| U2 | 3230 | `unsafe { core::ptr::write_volatile((f as usize + 10 * 8) as *mut u64, arg) }; true }` |
-| U4 | 3241 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].user } } ` |
-| U4 | 3253 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].resident } } ` |
-| U4 | 3302 | `let s = unsafe { (*RQ[cpu].data.get()).tasks[slot_of(gi)].as_slot }; if s == NO_ASPACE { None` |
-| U4 | 3345 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].as_slot } } ` |
-| U4 | 3356 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].id } } ` |
-| U4 | 3369 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].proc_id } } ` |
-| U4 | 3377 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].runs } } ` |
-| U2 | 3416 | `pub unsafe fn preempt_point(frame: u64, cpu: usize) { // 不跑调度器的 CPU 直接把标志倒掉再返回。今天 AP 的中断根本不经过这里 // （`isr_stub_cpu_timer` 是独立快路径），这条判断是给"把 AP 接进调度"留的` |
-| U2 | 3573 | `unsafe { mm::aspace_switch(target, cpu, next_as_slot) }; // 换出去的那次中断不会经过异常桩出口，所以在这里替它记账（见 trap::p3_record_irq） trap::p3_record_irq(cpu, crate::tsc::now().wrapping_sub(trap::entry_tsc_of(cpu)));` |
-| U1 | 3597 | `unsafe { p1_extra_flush(frame) }; crate::tsc::spin(20_000); }` |
-| U1 | 3669 | `unsafe { context_load(resume, if_open as u64) } } ` |
-| U2 | 3705 | `unsafe { preempt_point(frame, cpu) } } ` |
+| U4 | 2047 | `unsafe impl Sync for IdleStackCell {} static IDLE_STACKS: [IdleStackCell; crate::arch::x86_64::cpu::MAX_CPUS] = [cons…` |
+| U1 | 2101 | `unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }; } }` |
+| U2 | 2259 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let gi = gidx(cpu, slot);` |
+| U2 | 2402 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } s.entries[slot] = Some(entry);` |
+| U2 | 2510 | `unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) }; } let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);` |
+| U4 | 3172 | `Some(unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].cpu() }) }` |
+| U4 | 3181 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.stack_lo == 0 { return None;` |
+| U4 | 3198 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.kstack_hi == 0 { return None;` |
+| U4 | 3210 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].state } }` |
+| U2 | 3232 | `unsafe { core::ptr::write_volatile((f as usize + 10 * 8) as *mut u64, arg) }; true }` |
+| U4 | 3243 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].user } }` |
+| U4 | 3255 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].resident } }` |
+| U4 | 3304 | `let s = unsafe { (*RQ[cpu].data.get()).tasks[slot_of(gi)].as_slot }; if s == NO_ASPACE { None` |
+| U4 | 3347 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].as_slot } }` |
+| U4 | 3358 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].id } }` |
+| U4 | 3371 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].proc_id } }` |
+| U4 | 3379 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].runs } }` |
+| U2 | 3418 | `pub unsafe fn preempt_point(frame: u64, cpu: usize) { // 不跑调度器的 CPU 直接把标志倒掉再返回。今天 AP 的中断根本不经过这里 // （`isr_stub_cpu_tim…` |
+| U2 | 3575 | `unsafe { mm::aspace_switch(target, cpu, next_as_slot) }; // 换出去的那次中断不会经过异常桩出口，所以在这里替它记账（见 trap::p3_record_irq） trap::…` |
+| U1 | 3599 | `unsafe { p1_extra_flush(frame) }; crate::tsc::spin(20_000); }` |
+| U1 | 3671 | `unsafe { context_load(resume, if_open as u64) } }` |
+| U2 | 3707 | `unsafe { preempt_point(frame, cpu) } }` |
 
 ### sched/proc
 

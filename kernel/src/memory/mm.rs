@@ -1861,12 +1861,94 @@ fn clear_leaf(va: VirtAddr) {
     }
 }
 
-/// 启动上下文那条栈的 VA 区间。`sched` 用它登记任务 0 的栈边界，
+/// 启动栈换到带 guard 的栈之后的数据区 `[lo, hi)`；0 = 还没换。
+///
+/// 两个量分开存、判据只用 `lo`：与 `trap` 那对 `KSTACK_LO/HI` 同一条理由 ——
+/// 读到半新半旧最多让判断退化成"不知道"，不会误判成溢出。
+static BOOT_STACK_LO: AtomicU64 = AtomicU64::new(0);
+static BOOT_STACK_HI: AtomicU64 = AtomicU64::new(0);
+
+/// 把执行换到一条**带 guard page** 的启动栈上（ADR-760 第三十四片）。
+///
+/// 为什么需要：`.bss` 里那条 `[u8; 64 * 1024]` 下面没有 guard page，踩穿它会
+/// 静默踩进相邻静态量。而 `t_task_exit` 已经量到 42 KB、余量不到 22 KB
+/// （第三十三片）。换成 `alloc_va_range` + `map` 出来的栈之后第一页不映射，
+/// 踩穿立刻 `#PF`；`#PF` 在坏栈上再压一帧就是 `#DF`，那条判据（第三十三片）
+/// 当场报 `kernel stack overflow`。**两层合起来，溢出从"静默"变成"有名字"。**
+///
+/// 为什么换栈点选在 `after_switch` 而不是 `take_over` 的 `stack_top`：
+/// `take_over` 那一刻 `ready` 还是 false、空闲帧表还没建，`alloc_va_range` 与
+/// `phys_alloc` 都跑不起来；而 `after_switch` 一进来这些就都有了。
+///
+/// 失败时**不换栈**，继续用 `.bss` 那条并打一行 warn：
+/// 启动路径上宁可少一层保护，也不能因为一条加固措施起不来。
+pub fn relocate_to_guarded_stack(cont: extern "C" fn(usize) -> !) -> ! {
+    // 16 页 = 64 KiB，与 `.bss` 那条同量：ktest 实测最深 42 KB，留 22 KB 余量。
+    // 第一页是 guard（不映射），所以整段 VA 要 17 页。
+    const PAGES: usize = 16;
+    if let Some((lo, hi)) = build_guarded_boot_stack(PAGES) {
+        // `guard_mapped` 是本片唯一的自证：guard 页没进页表 ⇒ 踩到它必然 `#PF`，
+        // 这是分页硬件的保证，不需要真去踩一次。`body_mapped` 是反证 ——
+        // 只看前者会被"整段都没映射"蒙过去。
+        crate::log_info!(
+            "boot stack: 换到带 guard 的栈 pages={} 数据区=[{:#x}..{:#x}) guard=[{:#x}..{:#x}) guard_mapped={} body_mapped={}",
+            PAGES, lo, hi, lo - PAGE as u64, lo,
+            is_mapped(lo - PAGE as u64), is_mapped(lo));
+        // 只换 rsp、写回同一个 CR3、尾跳 —— 复用既有的 `mm_relocate`，不新开 asm。
+        // SAFETY: 新栈已映射且由本函数独占；`aspace_cr3_read` 只读控制寄存器
+        let cr3 = unsafe { aspace_cr3_read() };
+        // SAFETY: 目标栈 16 页全部可写、`cont` 声明为 `-> !`；换栈之后不可能 ret 回来
+        unsafe {
+            core::arch::asm!(
+                "call mm_relocate",
+                in("rdi") cr3,
+                in("rsi") hi - 16,
+                in("rdx") cont,
+                in("rcx") 0usize,
+            );
+        }
+        unreachable!()
+    }
+    crate::log_warn!("boot stack: 分配失败，继续用 .bss 那条（**没有** guard page）");
+    cont(0)
+}
+
+/// 建一条 `pages` 页数据 + 1 页 guard 的栈，成功返回 `(数据区 lo, 数据区 hi)`。
+///
+/// 顺序与 `sched::spawn_inner` 完全一致（那边是唯一的另一处建栈）：
+/// `alloc_va_range` → `phys_alloc` → `map`，第一页留作 guard。
+fn build_guarded_boot_stack(pages: usize) -> Option<(u64, u64)> {
+    let va = alloc_va_range(pages + 1)?;
+    let frames = phys_alloc(pages.trailing_zeros() as u8, MOD_BOOT).ok()?;
+    let map_lo = va.0 + PAGE as u64;
+    let m = map(VirtAddr(map_lo), frames, PageFlags::RW).ok()?;
+    // 这块栈与内核同寿命：不能让它走 `Mapping::drop` 把映射撤掉、把页框还回去
+    core::mem::forget(m);
+    let hi = va.0 + (pages as u64 + 1) * PAGE as u64;
+    BOOT_STACK_HI.store(hi, Ordering::Release);
+    BOOT_STACK_LO.store(map_lo, Ordering::Release);
+    Some((map_lo, hi))
+}
+
+/// 启动栈是否已经有 guard page。`sched::init_boot_task` 用它填 `Task::guarded`。
+pub fn boot_stack_guarded() -> bool {
+    BOOT_STACK_LO.load(Ordering::Acquire) != 0
+}
+
+/// 启动上下文那条栈的**数据区** VA 区间。`sched` 用它登记任务 0 的栈边界，
 /// 这样被抢占时能判断"异常帧确实就在这条栈上"。
+///
+/// 换到带 guard 的栈之后（第三十四片），返回的是数据区：guard 页不在里面，
+/// 所以 `stack_fill` 这类按区间写哨兵的调用不会碰到它。
+/// 没换成功时退回 `.bss` 那条 —— 它没有 guard，但那时也没有别的选择。
 pub fn boot_stack_range() -> (u64, u64) {
+    let lo = BOOT_STACK_LO.load(Ordering::Acquire);
+    if lo != 0 {
+        return (lo, BOOT_STACK_HI.load(Ordering::Acquire));
+    }
     let st = s();
-    let lo = core::ptr::addr_of!(st.boot_stack) as u64;
-    (lo, lo + st.boot_stack.len() as u64)
+    let l = core::ptr::addr_of!(st.boot_stack) as u64;
+    (l, l + st.boot_stack.len() as u64)
 }
 
 /// 该 VA 是否已映射（探针必须“确认未映射”，不能猜）。
