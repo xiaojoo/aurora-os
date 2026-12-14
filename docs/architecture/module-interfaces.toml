@@ -158,6 +158,7 @@ public_api = [
   "trap::p_stats_all",
   "trap::probe_page_fault",
   "trap::resched_self",
+  "trap::set_kstack_range",
   "trap::set_rsp0",
   "trap::ucode_sel",
   "trap::udata_sel",
@@ -424,7 +425,10 @@ public_api = [
   "sched::is_user",
   "sched::is_resident",
   "sched::install_wait_ops",
+  "sched::stack_case_low",
   "sched::stack_case_mark",
+  "sched::stack_depth",
+  "sched::stack_where",
   "sched::idle_of",
   "sched::idle_hlt_count",
   "sched::init_idle",
@@ -1588,7 +1592,7 @@ known_scc = [
   "network->sync" = 5
   "network->driver" = 9
 "arch->boot" = 2
-"arch->diagnostics" = 19
+"arch->diagnostics" = 20
 "arch->irq" = 2
 "arch->memory" = 31
 "arch->pci" = 6
@@ -1630,7 +1634,7 @@ known_scc = [
   "capability->storage" = 40
   "capability->sync" = 7
   # ADR-730: current_of(self_slot()) in sys_mmap => measured 546.
-  "sched->arch" = 552
+  "sched->arch" = 553
   "sched->boot" = 1
   "sched->capability" = 230
   "sched->diagnostics" = 11

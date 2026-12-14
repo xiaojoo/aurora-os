@@ -294,10 +294,23 @@ fn t_task_exit() -> bool {
     // 用例自足（T0.1 顺序暴露）：落脚页是**全局设施**，第一次 `user::load` 才建。
     // 它名下的 1 条 VA 保留 + 1 个 MOD_USER 页框会记进第一轮的账里，于是"第一轮是否回账"
     // 取决于本用例是不是第一个装载者。先把它建好，基线才真的是"本用例开始时的账"。
+    // ADR-760 第三十三片：42 KB 深链诊断。每段打一次"此刻离栈底多少字节"，
+    // 相邻两点的差就是这一段吃掉的量。**只读 rsp，不改任何状态**，
+    // 所以它不会像哨兵那样影响被测的东西。
+    let d = |tag: &str| {
+        let c = crate::arch::x86_64::cpu::self_slot();
+        let now = sched::stack_depth(c).unwrap_or(0);
+        let low = sched::stack_case_low(c).unwrap_or(0);
+        let (r, l) = sched::stack_where(c).unwrap_or((0, 0));
+        crate::log_info!("exit: probe {} 现在={} 到此最深={} rsp={:#x} lo={:#x}", tag, now, low, r, l);
+        now
+    };
+    d("entry");
     if user::ensure_trampoline().is_none() {
         crate::log_fatal!("exit: 落脚页建立失败");
         return false;
     }
+    d("tramp");
     let base_res = mm::reservation_count();
     let base_live = resource::live_of(user::MOD_USER);
     let base_released = sched::reap_released();
@@ -324,6 +337,7 @@ fn t_task_exit() -> bool {
         }
     };
     let entry_page = l1.entry;
+    d("load1");
     let t1 = match sched::spawn_user(l1.entry, l1.stack_top, 0, l1.owned) {
         Ok(t) => t,
         Err(e) => {
@@ -331,6 +345,7 @@ fn t_task_exit() -> bool {
             return false;
         }
     };
+    d("spawn1");
     user::clear_counters();
     let run1 = sched::state_of(t1);
     apic::with_interrupts(|| {
@@ -342,12 +357,15 @@ fn t_task_exit() -> bool {
             crate::log_fatal!("exit: 第一轮窗口收不了场");
         }
     });
+    d("wait1");
     // 此刻 current 是启动上下文，所以 terminate 走的是"就地回收"那条分支
     let term1 = sched::terminate_task(t1);
+    d("term1");
     // 旁观者路径（任务已不在 CPU 上）是**就地回收**，不需要等 tick，
     // 所以这里不能要求 drain_reap 命中——它可能本来就已经是零待收了。
     let _ = drain_reap();
     let reload1 = user::load(HELLO_ELF).is_ok();
+    d("reload1");
     crate::log_info!(
         "exit: 一轮(旁观者) 结束前状态={:?} terminate返回={} 装载的映射数回账={} 再装载成功={} reservations={}→{} live={}→{}",
         run1,
@@ -456,6 +474,7 @@ fn t_task_exit() -> bool {
     if !timer_was_running {
         apic::timer_stop().ok();
     }
+    d("end");
     crate::log_info!(
         "exit: 判定 一轮={} 二轮={} 三轮={} 最终 reservations={} live={}",
         one_ok,

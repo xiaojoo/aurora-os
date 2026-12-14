@@ -142,6 +142,68 @@ pub fn stack_case_mark(cpu: usize) -> Option<(usize, usize)> {
     Some((used, (hi - lo) as usize))
 }
 
+/// 当前 `rsp` 距本任务栈底多少字节。
+///
+/// 诊断用（ADR-760 第三十三片）：**不填哨兵、不动任何状态**，只回答"此刻站在多深"。
+/// 与 `stack_case_mark` 的区别是它不重置基线，所以可以在一次调用里连打几个点，
+/// 用相邻两次的差看"这一段吃了多少"。没有独立栈（`kstack_lo == 0`）时返回 None。
+pub fn stack_depth(cpu: usize) -> Option<usize> {
+    let me = current_of(cpu);
+    let mslot = slot_of(me);
+    let lo = {
+        let s = rq(cpu);
+        s.tasks[mslot].kstack_lo
+    };
+    if lo == 0 {
+        return None;
+    }
+    let rsp: u64;
+    // SAFETY: 只把栈指针读进通用寄存器，不访存、不改控制流、不动标志位
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
+    }
+    Some((rsp.wrapping_sub(lo)) as usize)
+}
+
+/// `(rsp, 栈底)` 的原始值。诊断用：当"距栈底多少"这个数看着不可信时，
+/// 只有把两个绝对值都摆出来才能判断"是栈真的走深了"还是"栈底记错了"。
+pub fn stack_where(cpu: usize) -> Option<(u64, u64)> {
+    let me = current_of(cpu);
+    let mslot = slot_of(me);
+    let lo = {
+        let s = rq(cpu);
+        s.tasks[mslot].kstack_lo
+    };
+    if lo == 0 {
+        return None;
+    }
+    let rsp: u64;
+    // SAFETY: 只把栈指针读进通用寄存器，不访存、不改控制流、不动标志位
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
+    }
+    Some((rsp, lo))
+}
+
+/// 到此刻为止**这一轮**踩到的最低点（距栈底字节数）。不重填哨兵。
+///
+/// 与 `stack_depth` 一起用：`depth` 是"现在站在哪"，`low` 是"到现在为止最深到过哪"。
+/// 两者之差就是"刚刚返回的那一段在内部最深又往下挖了多少"——想知道
+/// "哪个调用吃了 42 KB"必须有这个差，因为探针只能打在调用的前后，打不进中间。
+pub fn stack_case_low(cpu: usize) -> Option<usize> {
+    let me = current_of(cpu);
+    let mslot = slot_of(me);
+    let (lo, hi) = {
+        let s = rq(cpu);
+        let t = &s.tasks[mslot];
+        if t.kstack_lo == 0 || t.kstack_hi <= t.kstack_lo {
+            return None;
+        }
+        (t.kstack_lo, t.kstack_hi)
+    };
+    Some(stack_used(lo, hi))
+}
+
 /// `(最近, 最高, 最高那次的任务 id, 全满次数, 样本数)`。
 pub fn stack_watermarks() -> (usize, usize, u32, usize, usize) {
     (
@@ -3448,6 +3510,12 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
             trap::set_rsp0(cpu, top);
             RSP0_WRITES.fetch_add(1, Ordering::Relaxed);
         }
+        // 认栈溢出（ADR-760 第三十三片）：不管换入的是用户任务还是内核任务，
+        // 都把"当前任务的栈区间"发布到 per-CPU 快照上。`#DF` 那条路径不能
+        // 拿 RUNQ 锁（它可能就是在锁里爆的），所以只能在换人这里无锁地摆好。
+        // 位置在锁内：与 `kstack_lo/hi` 的其余写入同源，出了锁就分不清
+        // "这一份属于换入前还是换入后的任务"。
+        trap::set_kstack_range(cpu, s.tasks[nslot].kstack_lo, s.tasks[nslot].kstack_hi);
     }
     // W3 P5b（ADR-075 决策 2）：换入谁的表就与**实际 CR3** 比，相同不写（A2 的"不同才写"）。
     // **不拿 prev 任务的记录来比**：登记（`set_aspace`）只改记录、不改 CR3，所以"当前任务的记录"

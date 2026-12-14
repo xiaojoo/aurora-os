@@ -247,6 +247,43 @@ static EX_LO: [AtomicU64; crate::arch::x86_64::cpu::MAX_CPUS] = [const { AtomicU
 static EX_HI: [AtomicU64; crate::arch::x86_64::cpu::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
 /// 每个 CPU 的 #DF 栈顶（IST1 的值）。0 = 还在用 bss 里那页，没有 guard page。
 static EX_STACK_TOP: [AtomicU64; crate::arch::x86_64::cpu::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
+/// 每个 CPU **当前任务**的内核栈区间 `[lo, hi)`：`#DF` 认栈溢出用。
+///
+/// 为什么另起一份而不是从 RUNQ 取：`#DF` 可能就是在 RUNQ 锁里爆的（一次
+/// 持锁路径上的栈踩穿），那时候再去拿同一把锁就是第二次故障。所以这份快照
+/// 必须在**换人的那一刻**摆好，`#DF` 只做两次原子读。
+///
+/// 为什么用 `AtomicU64` 而不是 `UnsafeCell`：这是 Linux `current->stack` 的形状
+/// ——读的人不需要锁，写的人只有换人点一处。两个量分开存，判据只用 `lo`，
+/// 所以"读到半新半旧"最多让判断退化成"不知道"，不会误判成溢出。
+/// `lo == 0` 表示这个槽位还没换过人（或换入的任务没有独立栈）。
+static KSTACK_LO: [AtomicU64; crate::arch::x86_64::cpu::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
+static KSTACK_HI: [AtomicU64; crate::arch::x86_64::cpu::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
+
+/// 换人时发布"当前任务的内核栈区间"。由 `sched` 的唯一换人点调用。
+///
+/// 写入顺序是 `hi` 后 `lo`：判据只读 `lo`，所以先让 `hi` 到位，
+/// 任何一个读到非零 `lo` 的 `#DF` 都能看到一个配套的 `hi`。
+pub fn set_kstack_range(slot: usize, lo: u64, hi: u64) {
+    if slot >= crate::arch::x86_64::cpu::MAX_CPUS {
+        return;
+    }
+    KSTACK_HI[slot].store(hi, Ordering::Release);
+    KSTACK_LO[slot].store(lo, Ordering::Release);
+}
+
+/// 本 CPU 当前任务的栈区间。`(0, 0)` = 还不知道（判据应跳过，不要当成溢出）。
+pub fn kstack_range_of(slot: usize) -> (u64, u64) {
+    if slot >= crate::arch::x86_64::cpu::MAX_CPUS {
+        return (0, 0);
+    }
+    let lo = KSTACK_LO[slot].load(Ordering::Acquire);
+    if lo == 0 {
+        return (0, 0);
+    }
+    (lo, KSTACK_HI[slot].load(Ordering::Acquire))
+}
+
 /// 本 CPU 的异常栈区间与栈顶，供用例逐项验证。
 #[derive(Clone, Copy, Debug)]
 pub struct ExStackInfo {
@@ -1045,6 +1082,29 @@ pub fn dispatch(frame: &mut TrapFrame) -> Action {
         let ring3 = from_user(frame);
         serial::line(if ring3 { "kill" } else { "fatal" },
             format_args!("unexpected #PF rip={:#x} cr2={:#x} err={:#x} cpu_cpl={}", frame.rip, frame.cr2, frame.error_code, if ring3 { 3 } else { 0 }));
+    } else if frame.vector == 8 {
+        // `#DF` 是唯一"压帧时又出一次事"的向量，所以它到达这里时，
+        // **第一件要回答的事是"是不是栈溢出了"** —— 这是 Linux
+        // `exc_double_fault` 的第一条判断，不是可选项：不判它，串口上只能读到
+        // "unexpected vector=8"，真正的原因（栈踩穿 guard 页）被埋在二次故障里。
+        //
+        // 判据形状照抄 Linux：`!user_mode(regs) && regs->sp < stack_base`。
+        // 为什么必须带 `!user_mode`：ring3→ring0 换栈之前出事时，`frame.rsp`
+        // 是**用户栈**，它天然低于内核栈底，只看 rsp 会把每一次用户态故障
+        // 都误报成内核栈溢出。
+        let cpu = crate::arch::x86_64::cpu::self_slot();
+        let (lo, hi) = kstack_range_of(cpu);
+        let ring3 = from_user(frame);
+        let overflow = !ring3 && lo != 0 && frame.rsp < lo;
+        // **只留一条日志调用**：`arch -> diagnostics` 是一条有棘轮的环内边，
+        // 为了让两种判定各自一行而多写一次 `serial::line`，就要在
+        // module-interfaces 上多认 3 个站点 —— 判定分成两句话，不值得拿
+        // 一条"只许减"的账去换。所以判定在参数里选，出口只有一个。
+        serial::line("fatal", format_args!(
+            "{} rip={:#x} err={:#x} cr2={:#x} rsp={:#x} 栈={:#x}..{:#x} 低于栈底={}",
+            if overflow { "kernel stack overflow" } else { "unexpected #DF" },
+            frame.rip, frame.error_code, frame.cr2, frame.rsp, lo, hi,
+            if overflow { lo.wrapping_sub(frame.rsp) } else { 0 }));
     } else {
         serial::line("fatal", format_args!("unexpected vector={} err={:#x} rip={:#x}", frame.vector, frame.error_code, frame.rip));
     }

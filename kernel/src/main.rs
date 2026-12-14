@@ -1341,6 +1341,17 @@ pub(crate) fn finish_sweep() -> Sweep {
 }
 
 fn run_ktests_and_finish() -> ! {
+    // ADR-760 第三十三片诊断：这条函数自己的帧有多深。
+    // `t_task_exit` 探针的 `entry` 读数是"进入用例时已经在多深"，
+    // 两者相减才知道 42 KB 里有多少是**测试脚手架**、有多少是用例本身。
+    //
+    // 先登记启动上下文：`tasks[0].kstack_lo` 在此之前是 0，量具读不到数。
+    // 这个登记本来就是启动路径欠的一步（今天第一个用到它的用例才补），
+    // 放在这里语义正确：此刻 current 就是启动上下文。
+    crate::sched::init_boot_task();
+    if let Some((r, l)) = crate::sched::stack_where(cpu::self_slot()) {
+        crate::log_info!("frame: run_ktests_and_finish 入口 rsp={:#x} lo={:#x} 差={}", r, l, r.wrapping_sub(l));
+    }
     // ---- Stage4：跑用例并交付判定
     // P3b-2：先给 BSP 登记兜底 idle，再跑用例。有了它，"没有别人可换"不再是
     // "返回 prev 让 Done 任务永远占着 CPU"，而是切到 idle ⇒ reap 收得到那个槽（ADR-051）。
@@ -1353,6 +1364,9 @@ fn run_ktests_and_finish() -> ! {
     // 而残留的 Blocked 内核工人占着等待槽与轮项（ADR-061）。
     // 它不是调度器的缺陷，是用例没把自己造的东西收干净——所以判据放在用例边界上，
     // 由这里点名是哪一条用例留下的、在哪个 CPU、首个槽号，而不是让每个用例各自扫一遍。
+    if let Some((r, l)) = crate::sched::stack_where(cpu::self_slot()) {
+        crate::log_info!("frame: run_all 调用前 rsp={:#x} 差={}", r, r.wrapping_sub(l));
+    }
     let s = ktest::run_all(|name| {
         // 用例级栈量具（ADR-760 第三十二片）：**必须排在 `finish_sweep` 之前** ——
         // sweep 自己要走很深的一段（它扫调度器、进程表、Job 表），排在它后面就等于
