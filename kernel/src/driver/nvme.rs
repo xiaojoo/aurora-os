@@ -17,9 +17,14 @@
 //!    与 QEMU 的声明对账；对不上就是 `BadRegs`，不往下走。
 //!
 //! 不变量：`Σ 完成的命令 == Σ 提交的命令`，且每条命令的 CID 唯一。
+//!
+//! **ADR-760 第十五片**：本文件没有 `unsafe` 了 —— 设备状态从"锁旁边的 `UnsafeCell`"
+//! 搬进 `OpenSpinLock`，`Once` 负责启动期那一次发布。属性是"不许长回来"的闸。
+#![forbid(unsafe_code)]
 
 use crate::driver::{DriverCtx, DmaHandle, DriverError, MmioHandle};
 use crate::mm::ModuleId;
+use crate::once::Once;
 use crate::pci::Dev;
 use crate::sync::{OpenSpinLock, RANK_GROW};
 
@@ -205,12 +210,6 @@ pub struct Reading {
     pub namespaces: u32,
 }
 
-/// 设备的单例状态。NVMe 不像 virtio 有多台，先按单台做（表化留给需要时）。
-struct Cell(core::cell::UnsafeCell<Option<State>>);
-// SAFETY: `init()` 只在启动期单核发布 `Some(State)`；发布后所有设备状态访问都先取
-// `State.io_lock`。ISR 不访问本单元，初始化完成前也不存在并发调用。
-unsafe impl Sync for Cell {}
-
 /// 一个队列的提交/完成游标。
 ///
 /// `phase` 是**整圈翻转的奇偶**（NVMe 与 virtio 最大的差别：virtio 的 `used.idx`
@@ -352,32 +351,32 @@ struct InnerState {
     lba_bytes: usize,
 }
 
-struct State {
-    /// 同步 I/O 与异步入口共用；设备等待有界，期间保持调用方 IF（ADR-255/259）。
-    io_lock: OpenSpinLock<AsyncIoState>,
+/// 锁里装的那一对：设备状态 + 异步槽状态。
+///
+/// **ADR-760 第十五片**：`inner` 原来放在锁**外面**，`with_io` 靠
+/// `let p = &raw const st.inner as *mut InnerState;` 再 `unsafe { &mut *p }` 拿可变视图，
+/// 中间夹一条"此刻持有 `io_lock`"的 SAFETY 注释。那句注释就是全部保证——编译器看不见它。
+/// 搬进锁里之后，"碰 `inner` 必须先拿到这把锁"由类型表达，两处 `unsafe` 一起消失。
+struct IoPair {
     inner: InnerState,
+    io: AsyncIoState,
 }
 
-static STATE: Cell = Cell(core::cell::UnsafeCell::new(None));
+/// 已发布的设备：一把 `OpenSpinLock`，装着一对状态。`Once` 负责"启动期写一次"。
+static STATE: Once<OpenSpinLock<IoPair>> = Once::new();
 
 /// 所有设备状态的唯一访问门。先排 ISR，再按 rank 取锁；非法外层 rank 在 CAS 前拒绝。
 fn with_io<R>(body: impl FnOnce(&mut InnerState, &mut AsyncIoState) -> R) -> Result<R, NvmeError> {
     if DriverCtx::in_isr() {
         return Err(NvmeError::Ctx(DriverError::WrongContext));
     }
-    // SAFETY: `Cell` 只在启动期发布；先取共享视图定位锁，取得锁后才由同一单元的
-    // 原始指针建立 `inner` 的可变视图。不能预先创建重叠的 `&mut State`。
-    let st = unsafe { &*STATE.0.get() }.as_ref().ok_or(NvmeError::NoDevice)?;
-    let inner_ptr = &raw const st.inner as *mut InnerState;
-    let mut io = match st.io_lock.lock_checked() {
-        Some(io) => io,
+    let lock = STATE.get().ok_or(NvmeError::NoDevice)?;
+    let mut g = match lock.lock_checked() {
+        Some(g) => g,
         None => return Err(NvmeError::AsyncBusy),
     };
-    // SAFETY: `inner_ptr` 来自已发布的 `UnsafeCell`（`STATE.0.get()`）；此刻持有其唯一 `io_lock`。
-    let inner = unsafe {
-        &mut *inner_ptr
-    };
-    Ok(body(inner, io.get()))
+    let IoPair { inner, io } = g.get();
+    Ok(body(inner, io))
 }
 
 /// 当前读数（没初始化就是 `None`）。
@@ -416,7 +415,7 @@ fn rd64(ctx: &DriverCtx, h: MmioHandle, off: u64) -> Result<(u32, u32), NvmeErro
 /// 反过来写会让控制器用一个我们不知道深度的队列，而深度错的表现是"命令丢了一半"。
 pub fn init() -> Result<Reading, NvmeError> {
     // SAFETY: 只在启动期单核调用一次
-    if unsafe { (*STATE.0.get()).is_some() } {
+    if STATE.get().is_some() {
         // 幂等：已经初始化过就直接回读数
         return Ok(reading().unwrap_or_else(|| unreachable!("已初始化但没有读数")));
     }
@@ -528,8 +527,8 @@ pub fn init() -> Result<Reading, NvmeError> {
         return Err(NvmeError::ControllerFatal { csts: csts_after });
     }
 
-    let mut device = State {
-        io_lock: OpenSpinLock::new(RANK_GROW, AsyncIoState::new()),
+    let mut device = IoPair {
+        io: AsyncIoState::new(),
         inner: InnerState {
             ctx,
             mmio,
@@ -622,8 +621,8 @@ pub fn init() -> Result<Reading, NvmeError> {
     }
 
     let out = st.reading;
-    // SAFETY: `Cell` 只在启动期单核发布；此后所有访问由 `io_lock` 串行化。
-    unsafe { *STATE.0.get() = Some(device) };
+    // 启动期单核发布：`Once` 只允许写一次，此后所有访问都要先过这把锁。
+    let _ = STATE.init(OpenSpinLock::new(RANK_GROW, device));
     Ok(out)
 }
 

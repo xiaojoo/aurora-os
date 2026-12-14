@@ -5,7 +5,7 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 816 处。U1 159 · U2 200 · U3 4 · U4 167 · U5 235 · U6 51
+总计 811 处。U1 159 · U2 199 · U3 4 · U4 163 · U5 235 · U6 51
 
 > **2026-12-14（ADR-760）七刀**：`filesystem/block_notify` 2 → **0**（账本放进 `IrqSpinLock<State>`）·
 > `filesystem/vfs_ro` 30 → **0**（dentry/inode/superblock/页缓存四表各进锁）·
@@ -31,18 +31,26 @@
 > "只有 BSP 在驱动路径上取用"，两句都是 `Once` 的契约。文件加
 > `#![forbid(unsafe_code)]`（`driver` 下第一个）。
 > 对账：824−8=816；U4 175−8=167。
+>
+> **2026-12-14（ADR-760）第十五刀：`driver/nvme` 清零**：`State { io_lock, inner }` 里
+> `inner` 在锁**外面**，`with_io` 靠 `&raw const st.inner as *mut InnerState` 再
+> `unsafe { &mut *p }` 拿可变视图——保证只是一句 SAFETY 注释。改成
+> `OpenSpinLock<IoPair { inner, io }>` + `static STATE: Once<...>` 之后，两处 `unsafe`
+> 一起消失，"碰 `inner` 必须先拿这把锁"进了类型。5 处（U4 4 + U2 1）全清，
+> 文件加 `#![forbid(unsafe_code)]`。
+> 对账：816−5=811；U2 200−1=199；U4 167−4=163。
 
 | 类别 | 含义 | 处数 |
 |---|---|---|
 | U1 | 架构入口与特殊寄存器 | 159 |
-| U2 | 页表、物理内存与 MMIO | 200 |
+| U2 | 页表、物理内存与 MMIO | 199 |
 | U3 | DMA 与设备共享内存 | 4 |
-| U4 | 并发共享状态与 UnsafeCell | 167 |
+| U4 | 并发共享状态与 UnsafeCell | 163 |
 | U5 | 用户指针与地址空间访问 | 235 |
 | U6 | 诊断路径的有限现场读取 | 51 |
 
 > **口径**：本表是**全部 workspace 成员**（38 个包）的合计，含 `user/*` 用户态程序。
-> 仅 `kernel/src` 的口径要另算：551 处（产品路径 488 + ktests 63）。两个数不是一回事，
+> 仅 `kernel/src` 的口径要另算：546 处（产品路径 483 + ktests 63）。两个数不是一回事，
 > 历史上 531 / 784 都是某一轮的**中间态**，别再拿它们当"内核总数"。
 
 ### capability/handle
@@ -349,22 +357,12 @@ ADR-213：xHCI 的运行期状态（三块 DMA 句柄 + 环游标）进 `.bss`�
 | U4 | 689 | `let r = unsafe { &mut *REGISTRY.0.get() }; for e in r.entries.iter_mut() { *e = None;` |
 | U4 | 706 | `let r = unsafe { &*REGISTRY.0.get() }; for e in r.entries.iter().flatten() { if !e.rule.matches(dev) {` |
 | U4 | 828 | `let r = unsafe { &*REGISTRY.0.get() }; r.entries .iter()` |
-### driver/nvme
+**driver/nvme —— 已清零（第十五刀）**
 
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U4 | 207 | `unsafe impl Sync for Cell {}` |
-| U4 | 349 | `let st = unsafe { &*STATE.0.get() }.as_ref().ok_or(NvmeError::NoDevice)?;` |
-| U2 | 350 | `let inner_ptr = &raw const st.inner as *mut InnerState;` |
-| U4 | 354 | `let inner = unsafe { &mut *inner_ptr };` |
-| U4 | 389 | `if unsafe { (*STATE.0.get()).is_some() } {` |
-| U4 | 598 | `unsafe { *STATE.0.get() = Some(device) };` |
-
-**driver/virtio —— 已清零（第十四刀）**
-
-`DEVS: [DevCell; 4]` 与 `NET_DEV: NetCell` 都是 `UnsafeCell<Option<T>>` + `unsafe impl Sync`；
-原注释的两句理由（"槽在 bind 后不再换 `Bound`"、"只有 BSP 在驱动路径上取用"）就是
-`Once<T>` 的契约，8 处一次收干净。文件已加 `#![forbid(unsafe_code)]`。
+形状与 `virtio`/`ahci` 那一族不同：不是"整块 `Option<State>` 读一次"，而是
+**锁与它保护的数据分家**——`State { io_lock: OpenSpinLock<AsyncIoState>, inner: InnerState }`，
+`inner` 在锁外，访问靠 `&raw const` + 注释。修法是把 `inner` 搬进锁里
+（`OpenSpinLock<IoPair { inner, io }>`），`Once` 只管启动期那一次发布。
 ### filesystem/fs_open
 
 | 类别 | 行 | 形状 |

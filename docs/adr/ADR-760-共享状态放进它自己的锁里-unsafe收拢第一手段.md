@@ -73,7 +73,7 @@ body(g.get())
 锁等级、关中断行为、`lock_checked` 的失败路径、ISR 拒绝规则**全部不变**；
 变的只有"数据归谁"，以及 `unsafe impl Sync` 与 `UnsafeCell::get` 一起消失。
 
-### 2.1 已落地的十四片
+### 2.1 已落地的十五片
 
 **第一片 `filesystem/block_notify`（U4 2 → 0）**
 
@@ -522,6 +522,56 @@ u32 要 4）。区别只是这段内存来自 `dma_alloc` 而不是 `mmio_map`�
 读数：**824 → 816**（U4 175 → 167）、内核 src 口径 559 → 551。
 `driver` 现在剩 29 处（`/mod` 17、`ahci` 4、`nvme` 5 = U4 4 + U2 1、`xhci` 3、`virtio` 0）。
 
+**第十五片 `driver/nvme` 清零（5 → 0）：锁与它保护的数据分家，把数据搬进去**
+
+前面几片收的都是"整块 `Option<T>` 读一次"，`Once` 就够了。nvme 不是：它的形状是
+**锁在旁边守着**——
+
+```rust
+struct State { io_lock: OpenSpinLock<AsyncIoState>, inner: InnerState }   // inner 在锁外
+fn with_io(..) {
+    let st = ...&State...;                        // 共享引用
+    let p = &raw const st.inner as *mut InnerState;   // 绕开借用检查
+    let mut io = st.io_lock.lock_checked()?;      // 拿锁
+    let inner = unsafe { &mut *p };               // 注释:"此刻持有 io_lock"
+    body(inner, io.get())
+}
+```
+
+这段的形状说明了一件 Rust 层面的事：**从 `&State` 拿不到 `&mut st.inner`**（`State` 没有
+内部可变性），所以只能先取裸地址、再靠"我已经持锁了"这句注释把它转回引用。锁把 `inner`
+保护得很好，但**这件事编译器不知道**——它只知道有人在做裸指针解引用。
+
+修法不是加新原语，是**把 `inner` 搬进锁里**：
+
+```rust
+struct IoPair { inner: InnerState, io: AsyncIoState }
+static STATE: Once<OpenSpinLock<IoPair>> = Once::new();
+// with_io:
+let lock = STATE.get().ok_or(NvmeError::NoDevice)?;
+let mut g = lock.lock_checked().ok_or(NvmeError::AsyncBusy)?;
+let IoPair { inner, io } = g.get();     // 两个 &mut 从同一个 guard 里拆出来，借用检查器认
+Ok(body(inner, io))
+```
+
+`Api` 一点没变：闭包仍是 `FnOnce(&mut InnerState, &mut AsyncIoState) -> R`，所有调用点不动。
+锁等级仍是 `RANK_GROW`，`lock_checked()` 的 rank 前置检查照旧（`DriverCtx::in_isr()` 那段
+也留着）。变的是"谁拥有数据"：现在 `inner` 只能从 guard 里出来，**不拿锁就拿不到**。
+
+`init()` 里那一段反而更简单了：`device` 是局部变量，`let mut st = &mut device.inner;`
+仍然直接可用（还没进 `Once`），最后一次 `STATE.init(OpenSpinLock::new(RANK_GROW, device))`
+发布。`State` 这个结构体就只剩一个字段，直接删掉。
+
+5 处一次清完（4 处 U4 + 1 处 U2——那处 U2 就是 `&mut *inner_ptr`，裸指针解引用）。
+文件加 `#![forbid(unsafe_code)]`（`driver` 下第二个）。负样本：塞一行
+`const _NEG: usize = unsafe { 1 };` ⇒ `cargo check` 报 `error: usage of an unsafe block`。
+
+**这一片值得单独记的原因**：它是 ADR-760 里第一个"不是把 `UnsafeCell` 换成锁，而是把
+**散在锁旁边的数据**收进锁"的切片。§1 里说的 37 个静态量里，有一部分就是这种形状
+（`VMM_LOCK`、`PMM_LOCK` 那类 `IrqSpinLock<()>` 也在内），这一片给了可复制的改法。
+
+读数：**816 → 811**（U2 200 → 199、U4 167 → 163）、内核 src 口径 551 → 546。
+
 ### 2.2 三条必须分流的形状（不是所有静态量都适合进锁）
 
 | 访问模式 | 用什么 | 为什么不是 `IrqSpinLock<T>` |
@@ -672,6 +722,18 @@ AGENTS 硬约束 1 写着"不重写 mm/sched/trap"。所以：
   **`virtio-net` 114/114**（`run-26298.log`，elf `fa21b8a9db47`）、
   `aurora.py check` **56/56、rc=0**（`build/check-virtio3-20261214.log`）。
   两条负样本见 §2.1。对账：**824 → 816**、U4 175 → 167。
+- **第十五片（nvme 清零）**：**`--features nvme` 115/115**（`run-26302.log`，elf
+  `de56c643fa17`，本片判据档——`t_nvme_async`/`t_nvme_multi`/`t_nvme_drain_recover` 都真跑到，
+  `with_io` 被反复进出）；默认 **108/108**（`run-26303.log`，elf `6966f25eddf2`）、
+  `handles` **166/166**（`run-26304.log`，elf `b33f0755f1e8`）、`fbcon-live` **181/182**
+  （`run-26305.log`，唯一 FAIL 是既有的 `t_kbd_inject`，elf `81b34687ecfe`）、
+  `aurora.py check` **56/56、rc=0**（`build/check-nvme-20261214.log`）。一条负样本见 §2.1。
+  对账：**816 → 811**、U2 200 → 199、U4 167 → 163。
+
+  一条可当对照的实测：非 `nvme` 三档的 **ELF sha 与第十四片完全相同**
+  （`6966f25eddf2` / `b33f0755f1e8` / `81b34687ecfe`）——`nvme.rs` 只在 `--features nvme`
+  下编译，改它对默认产物零影响。这既是改动隔离性的证据，也说明这一类切片的回归风险
+  只在它自己的档里，`fbcon-live` 那 51 秒其实可以省。
 
   补一条过程事实：这一片第一次跑完五档时 `virtio.rs` 还停在 LF（原文件是 CRLF），
   `git diff --numstat` 显示整文件 1852 行翻动。改回 CRLF 后内核 ELF 从 `cc36f40d69dd`
