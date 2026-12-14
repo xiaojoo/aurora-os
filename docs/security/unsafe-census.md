@@ -456,24 +456,24 @@ race().store(v + 1, Ordering::Relaxed);
 | U4 | 126 | `unsafe { let base = core::ptr::addr_of_mut!((*TABLES[slot].0.get()).tss) as *const u8; Some((` |
 | U1 | 197 | `unsafe { core::arch::asm!("int {}", const VEC_RESCHED) }; } ` |
 | U4 | 229 | `unsafe impl Sync for TablesSlot {}  static TABLES: [TablesSlot; crate::arch::x86_64::cpu::MAX_CPUS] = [const {` |
-| U4 | 248 | `unsafe { &*TABLES[slot].0.get() } } ` |
-| U4 | 255 | `unsafe { &mut *TABLES[slot].0.get() } } ` |
-| U1 | 343 | `unsafe { isr_table[v] } } ` |
-| U1 | 348 | `unsafe { isr_shootdown_gate[0] } } ` |
-| U1 | 354 | `unsafe { isr_nmi_gate[0] } } ` |
-| U1 | 414 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), ist1) }; #[cfg(feature = "kdump")] {` |
-| U1 | 419 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[1]), nmi_top) }; } ` |
-| U1 | 464 | `unsafe { core::arch::asm!("lgdt [{}]", in(reg) &gdtr); flush_segments(SEL_CODE, SEL_DATA);` |
-| U1 | 501 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), top) }; Ok(ExStackInfo { guard_va, stack_lo, stack_hi, top }) }` |
-| U4 | 706 | `unsafe impl Sync for StatsTable {} static STATS: StatsTable = StatsTable(core::cell::UnsafeCell::new([const { new_row() }; crate::arch::x86_64::cpu::MAX_CPUS])); ` |
-| U4 | 719 | `unsafe { &(*STATS.0.get())[slot] } } ` |
-| U1 | 1197 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.rsp0), va) }; // 同一个值发布给快路径：`SYSCALL` 不查 TSS，硬件不给它换栈。 // **一个写入点喂两个消费者**，所以"rsp0 与快路径不同源"这种错法在结构上不会出现；` |
-| U1 | 1243 | `pub unsafe extern "C" fn aurora_trap_entry(frame: &mut TrapFrame) { // P3/P5 的下界读数（新边界见 `isr_common` 出口那段的注释：不含异常桩的寄存器保存）。 // 取完就存进本 CPU 的行，致命出口那条路径要从这里回看。` |
-| U1 | 1309 | `unsafe { core::arch::asm!("call pf_probe", in("rdi") addr, lateout("rax") ret, options(preserves_flags)); }` |
-| U1 | 1341 | `unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }; } }` |
-| U4 | 1385 | `unsafe impl Sync for FastSlotCell {} static FAST_AREAS: [FastSlotCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { FastSlotCell(core::cell::UnsafeCell::new(FastArea {` |
-| U4 | 1401 | `unsafe { &*FAST_AREAS[slot].0.get() } } ` |
-| U4 | 1407 | `unsafe { &mut *FAST_AREAS[slot].0.get() } } ` |
+| U4 | 254 | `unsafe { &*TABLES[slot].0.get() } } ` |
+| U4 | 267 | `unsafe { &mut *TABLES[slot].0.get() } } ` |
+| U1 | 357 | `unsafe { isr_table[v] } } ` |
+| U1 | 362 | `unsafe { isr_shootdown_gate[0] } } ` |
+| U1 | 368 | `unsafe { isr_nmi_gate[0] } } ` |
+| U1 | 428 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), ist1) }; #[cfg(feature = "kdump")] {` |
+| U1 | 433 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[1]), nmi_top) }; } ` |
+| U1 | 478 | `unsafe { core::arch::asm!("lgdt [{}]", in(reg) &gdtr); flush_segments(SEL_CODE, SEL_DATA);` |
+| U1 | 515 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.ist[0]), top) }; Ok(ExStackInfo { guard_va, stack_lo, stack_hi, top }) }` |
+| U4 | 720 | `unsafe impl Sync for StatsTable {} static STATS: StatsTable = StatsTable(core::cell::UnsafeCell::new([const { new_row() }; crate::arch::x86_64::cpu::MAX_CPUS])); ` |
+| U4 | 733 | `unsafe { &(*STATS.0.get())[slot] } } ` |
+| U1 | 1227 | `unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!(t.tss.rsp0), va) }; // 同一个值发布给快路径：`SYSCALL` 不查 TSS，硬件不给它换栈。 // **一个写入点喂两个消费者**，所以"rsp0 与快路径不同源"这种错法在结构上不会出现；` |
+| U1 | 1273 | `pub unsafe extern "C" fn aurora_trap_entry(frame: &mut TrapFrame) { // P3/P5 的下界读数（新边界见 `isr_common` 出口那段的注释：不含异常桩的寄存器保存）。 // 取完就存进本 CPU 的行，致命出口那条路径要从这里回看。` |
+| U1 | 1339 | `unsafe { core::arch::asm!("call pf_probe", in("rdi") addr, lateout("rax") ret, options(preserves_flags)); }` |
+| U1 | 1371 | `unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }; } }` |
+| U4 | 1415 | `unsafe impl Sync for FastSlotCell {} static FAST_AREAS: [FastSlotCell; crate::arch::x86_64::cpu::MAX_CPUS] = [const { FastSlotCell(core::cell::UnsafeCell::new(FastArea {` |
+| U4 | 1434 | `unsafe { &*FAST_AREAS[slot].0.get() } } ` |
+| U4 | 1440 | `unsafe { &mut *FAST_AREAS[slot].0.get() } } ` |
 
 
 ### boot/limine

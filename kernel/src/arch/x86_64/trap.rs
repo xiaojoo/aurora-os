@@ -1136,22 +1136,35 @@ pub fn dispatch(frame: &mut TrapFrame) -> Action {
         // `exc_double_fault` 的第一条判断，不是可选项：不判它，串口上只能读到
         // "unexpected vector=8"，真正的原因（栈踩穿 guard 页）被埋在二次故障里。
         //
-        // 判据形状照抄 Linux：`!user_mode(regs) && regs->sp < stack_base`。
-        // 为什么必须带 `!user_mode`：ring3→ring0 换栈之前出事时，`frame.rsp`
-        // 是**用户栈**，它天然低于内核栈底，只看 rsp 会把每一次用户态故障
-        // 都误报成内核栈溢出。
+        // 判据以 **CR2 落在 guard 页**为主、`rsp < lo` 为辅。前半段同形于 Linux
+        // `exc_double_fault` 里的 `get_stack_guard_info(cr2)`，后半段是多出来的
+        // 一条兜底 —— 理由见下面"CR2 是粘滞的"。
+        //
+        // CR2 比 rsp 强在它**指得出踩到了哪**：SDM 写明 #PF 投递过程中再出一次
+        // #PF 时 CR2 会被新地址覆盖（即使结果升级成 #DF），所以这里读到的就是
+        // 最后碰到的那个地址；而 rsp 只是个"低了多少"的间接量。
+        //
+        // 那为什么还留着 `rsp < lo`：**CR2 是粘滞的**，它只跟着 #PF 走。#DF 由
+        // GDT/IDT 损坏、#GP 升级等别的原因引起时 CR2 不会被更新，可能还留着很久
+        // 以前一次用户态 guard #PF 的地址 —— 只看 CR2 会把这类故障误报成溢出。
+        // 两条同时成立，误报面比任何一条单独用小。
         let cpu = crate::arch::x86_64::cpu::self_slot();
         let (lo, hi) = kstack_range_of(cpu);
         let ring3 = from_user(frame);
-        let overflow = !ring3 && lo != 0 && frame.rsp < lo;
+        // guard = 栈底下面那一页的起点。0 = 这个槽位还没换过人：那是"不知道"，
+        // 不是"没踩"，所以 guard_hit 要求它非 0。
+        let guard = if lo == 0 { 0 } else { lo.wrapping_sub(PAGE as u64) };
+        let guard_hit = guard != 0 && frame.cr2 >= guard && frame.cr2 < lo;
+        let overflow = !ring3 && guard_hit && frame.rsp < lo;
         // **只留一条日志调用**：`arch -> diagnostics` 是一条有棘轮的环内边，
         // 为了让两种判定各自一行而多写一次 `serial::line`，就要在
         // module-interfaces 上多认 3 个站点 —— 判定分成两句话，不值得拿
         // 一条"只许减"的账去换。所以判定在参数里选，出口只有一个。
         serial::line("fatal", format_args!(
-            "{} rip={:#x} err={:#x} cr2={:#x} rsp={:#x} 栈={:#x}..{:#x} 低于栈底={}",
+            "{} rip={:#x} err={:#x} cr2={:#x} rsp={:#x} 栈={:#x}..{:#x} guard={:#x} 漂移={}",
             if overflow { "kernel stack overflow" } else { "unexpected #DF" },
-            frame.rip, frame.error_code, frame.cr2, frame.rsp, lo, hi,
+            frame.rip, frame.error_code, frame.cr2, frame.rsp, lo, hi, guard,
+            // `漂移` = rsp 比栈底低多少，**不是**踩穿深度：真正踩到哪要看 cr2。
             if overflow { lo.wrapping_sub(frame.rsp) } else { 0 }));
     } else {
         serial::line("fatal", format_args!("unexpected vector={} err={:#x} rip={:#x}", frame.vector, frame.error_code, frame.rip));
