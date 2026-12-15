@@ -1178,27 +1178,34 @@ pub(crate) fn reap_host_safe(state: TaskState) -> bool {
     matches!(state, TaskState::Runnable | TaskState::Running)
 }
 
-/// 归还某个槽的 XSAVE 区（**ADR-346 WP-1a**）。
+/// 锁外释放一个已经转走所有权的 XSAVE 区（**ADR-346 WP-1a**）。
 ///
-/// 两条收尸出口共用：`reap`（袋子非空的常规路径）与 `terminate_task`（旁观者终止，
-/// 就地清袋、把这一格挡在 `reap` 的 `has_bag` 闸之外）。此前只在 `reap` 里做，
-/// 于是后者每杀一个任务漏一页（实测：S5 每次 init 重启漏 1 页，`build/run-27000.log`）。
+/// 所有权在 `reap` 的临界区里转走（`xsave_pa` 清零），这里只做 `phys_free`：
+/// PMM 的锁不能在 RUNQ 之内取（与 `revoke_task` 同一理由）。
+fn free_xsave(pa: u64, pages: u16) {
+    crate::arch::x86_64::fpu::free_area(crate::arch::x86_64::fpu::XsaveArea {
+        pa,
+        pages: pages as usize,
+    });
+}
+
+/// 锁内转走某个槽的 XSAVE 区所有权，锁外释放（**ADR-346 WP-1a** 的旁观者终止那一半）。
 ///
-/// 锁内取值并清零：`xsave_pa != 0` 就是「区还活着」的不变量，两条路径靠它互不双还。
-/// 锁外归还：`phys_free` 取 PMM，不得在 RUNQ 之内调（与 `revoke_task` 同一理由）。
+/// `terminate_task` 会先把袋子就地清空并把槽标 `Free` ⇒ 之后的 `reap` 看不到袋子，
+/// 不在这里还就再也还不掉（S5 每次 init 重启漏 1 页，`build/run-27000.log`）。
+/// 取值与清零在同一段临界区：`xsave_pa != 0` 是「区还活着」的唯一凭据，
+/// 它与 `reap` 那条路径互不双还。
 fn release_xsave(cpu: usize, slot: usize) {
-    let (pa, pages) = {
+    let taken = {
         let mut s = rq(cpu);
-        let a = (s.tasks[slot].xsave_pa, s.tasks[slot].xsave_pages);
+        let pa = s.tasks[slot].xsave_pa;
+        let pages = s.tasks[slot].xsave_pages;
         s.tasks[slot].xsave_pa = 0;
         s.tasks[slot].xsave_pages = 0;
-        a
+        if pa != 0 { Some((pa, pages)) } else { None }
     };
-    if pa != 0 {
-        crate::arch::x86_64::fpu::free_area(crate::arch::x86_64::fpu::XsaveArea {
-            pa,
-            pages: pages as usize,
-        });
+    if let Some((pa, pages)) = taken {
+        free_xsave(pa, pages);
     }
 }
 
@@ -1225,8 +1232,8 @@ pub fn reap(cpu: usize) -> usize {
             // ADR-233 为了读 `owned` 又取了一次 `rq(cpu)`，结果偶发消失（0/20）。
             // ADR-232 已证明「无锁 fetch_add 不干扰」—— 差别就在「有没有取锁」。
             // 所以这里把 `owned` 的遍历并进**本来就要取的那次锁**，不多取一次。
-            let (st, has_bag, _id, has_c, release_depth, held) = {
-                let s = rq(cpu);
+            let (st, has_bag, _id, has_c, release_depth, held, xsave) = {
+                let mut s = rq(cpu);
                 let st = s.tasks[slot].state;
                 let n0 = s.tasks[slot].owned.n;
                 let mut has_c = false;
@@ -1238,8 +1245,26 @@ pub fn reap(cpu: usize) -> usize {
                 }
                 // Done 的判定带 `|| st == Done` 是因为"被杀但映射为空"也要归化成 Free，
                 // 否则槽位永远停在 Done —— 那正是 M4-1 撞过的"队列被占满"的形状。
-                (st, s.tasks[slot].owned.n > 0 || st == TaskState::Done, s.tasks[slot].id, has_c,
-                 s.tasks[slot].release_depth(), s.tasks[slot].held)
+                let has_bag = s.tasks[slot].owned.n > 0 || st == TaskState::Done;
+                let id = s.tasks[slot].id;
+                let rd = s.tasks[slot].release_depth();
+                let held = s.tasks[slot].held;
+                // **ADR-346 WP-1a：XSAVE 区的所有权在这一段临界区里一次转走。**
+                //
+                // 只在「这一格确实要收」的三个闸都过了之后取（Done/Free、release_depth==0、
+                // 不是当前栈上的任务、没被保持位挡住）——否则取了又 `continue` 就是漏。
+                // 与槽状态同一把锁：`spawn_*` 要么先拿到锁（那这一格就不是 Free，下面看得到），
+                // 要么后拿到锁（那时 `xsave_pa` 已是 0，它会重新分配）。
+                let mut xsave = None;
+                if (st == TaskState::Free || st == TaskState::Done) && rd == 0 && !held && gi != cur {
+                    let pa = s.tasks[slot].xsave_pa;
+                    if pa != 0 {
+                        xsave = Some((pa, s.tasks[slot].xsave_pages));
+                        s.tasks[slot].xsave_pa = 0;
+                        s.tasks[slot].xsave_pages = 0;
+                    }
+                }
+                (st, has_bag, id, has_c, rd, held, xsave)
             };
             if st != TaskState::Free && st != TaskState::Done {
                 continue;
@@ -1263,6 +1288,15 @@ pub fn reap(cpu: usize) -> usize {
             // 这是本仓库那条「量具自己也会错」的又一次：计数器的**位置**改变了它的含义。
             if runs_of(gi) == 0 {
                 REAP_RETIRED_NEVER_RAN.fetch_add(1, Ordering::Relaxed);
+            }
+            // **ADR-346 WP-1a：XSAVE 区的归还点，位置有两条硬约束。**
+            //
+            // ① 与袋子无关，必须在 `!has_bag` 闸**之前**：`terminate_task` 会先把袋子
+            //    就地清空 ⇒ 落在闸之后就永远走不到，每杀一个任务漏一页
+            //    （S5 每次 init 重启漏 1 页，`build/run-27000.log` 的 `xsave+`/`xsave-` 账 60/32）。
+            // ② 值在上面那段临界区里已经转走（`gi == cur` 的不取），这里只做锁外释放。
+            if let Some((pa, pages)) = xsave {
+                free_xsave(pa, pages);
             }
             if !has_bag {
                 REAP_SKIPPED_NO_BAG.fetch_add(1, Ordering::Relaxed);
@@ -1289,12 +1323,6 @@ pub fn reap(cpu: usize) -> usize {
             // ADR-730: release lazy regions owned by this task (no munmap needed).
             let _ = mm::lazy_release_task(gi as u32);
             // ADR-362 §6 未决 2：清显示所有权（与上面 `revoke_task` 同一时刻、同一理由）。
-            // **ADR-346 WP-1a**：归还这个任务的 XSAVE 区。
-            //
-            // 位置与 `revoke_task`/`force_release_for` 同一时刻：任务确实没了。
-            // 不归还的话每次用户任务进出都漏几页 —— 那是**慢泄漏**，
-            // 单跑看不出来，长链才炸。
-            release_xsave(cpu, slot);
             #[cfg(feature = "framebuffer")]
             crate::display::submit::force_release_for(gi, _id);
             release_owned(cpu, slot);
