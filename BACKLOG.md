@@ -42034,3 +42034,13 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
     Limine v11.4.1-binary sha256 钉住，跑 normal/negative/fault-stack-overflow 三条判定。
   - 云主机无 /dev/kvm 只能 TCG：单跑 PASS 15.5s；整链在 TCG 时序用例红，不作绿判据；
     Linux `check` 53/56（夹具宿主字节差异另账）。待 GitHub run 验证 qemu-smoke。
+## 2026-12-16 阶段 0：qemu-smoke 真绿 + REQ-101 双 runner 对账
+
+- qemu-smoke 在 GitHub KVM 实跑抓出两处真缺陷并修：t_release_host_lifetime 多核抢跑
+  （d710679，REAP_YIELD_HIT 握手）；STAR 用户基值 0x10 → 0x13，AMD SYSRET 的
+  SS.RPL 来自 STAR[49:48]，否则回用户态 SS=0x18（5853818）。
+- run #182：qemu-smoke 三条判定（PASS/FAIL/EXCEPTION）全绿。
+- run #183（488e5c9）：repro-build 两条独立 runner + repro-compare 全绿，内核/镜像/
+  镜像文件清单三个 SHA-256 一致；REQ-101 勾 [x]，证据
+  docs/release/evidence/REQ-101-repro-build.md。
+- 余：整条 QEMU 127 行矩阵进 CI；跨 OS 夹具字节差异；内核 warnings 清零；首个 tag。

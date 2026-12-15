@@ -14,8 +14,8 @@
 
 ## 1. 构建与可复现性
 
-- [ ] REQ-101 两个独立环境构建同源码，内核/镜像/清单 SHA-256 一致。
-  evidence: blocked-external: 第二台独立构建机未提供
+- [x] REQ-101 两个独立环境构建同源码，内核/镜像/清单 SHA-256 一致。
+  evidence: docs/release/evidence/REQ-101-repro-build.md
 - [ ] REQ-102 SPDX 2.3 与 CycloneDX 1.6 SBOM 生成并校验。
   evidence: docs/release/sbom.spdx.json, docs/release/sbom.cdx.json
   pending: SBOM 两份已生成并纳入新鲜度门禁，但**没有独立第三方复核**；结论（v1.0 的 SBOM 已验收）未达成。
