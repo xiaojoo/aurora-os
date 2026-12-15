@@ -118,7 +118,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          set +e
           python3 tools/aurora.py run --accel kvm --timeout 180 | tee normal.log
+          rc_normal=$?
+          set -e
+          echo "--- normal serial tail ---"
+          tail -60 build/run-001.log 2>/dev/null || true
+          test "$rc_normal" -eq 0
           grep -q '判定=PASS' normal.log
           set +e
           python3 tools/aurora.py run --features negative-probe --accel kvm --timeout 180 > negative.log 2>&1
@@ -132,6 +138,17 @@ jobs:
           grep -q '判定=EXCEPTION' overflow.log
           test "$rc_negative" -ne 0
           test "$rc_overflow" -ne 0
+      - name: upload QEMU serial logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-smoke-logs
+          path: |
+            normal.log
+            negative.log
+            overflow.log
+            build/run-*.log
+            build/crash-*
 
   kernel-check:
     runs-on: windows-latest
