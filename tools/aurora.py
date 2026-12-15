@@ -248,15 +248,19 @@ def ensure_capture_disk() -> None:
 
 
 def kernel_binary(features: list[str]) -> Path:
-    if KDUMP_FEATURES & set(features):
+    # 用特性闭包判"这档会不会 include_bytes! 某块生成夹具"：依赖特性也会把
+    # include 带进来（如 fs-rw → fs-open 里的 fat32-mem.img），只看命令行原始
+    # 特性列表会让全新 checkout 在 cargo 阶段才报 No such file or directory。
+    closure = feature_closure(features)
+    if KDUMP_FEATURES & closure:
         do_build_capture(features)
-    if FAT_FEATURES & set(features):
+    if (FAT_FEATURES | {"fs-open"}) & closure:
         # 必须在 cargo 之前：`include_bytes!("../fixtures/fat32-mem.img")` 是编译期读的，
         # 那块文件不在仓库里（配方现算），晚一步就是"构建失败"而不是"夹具不对"。
         bad = ensure_fat32_mem()
         if bad:
             sys.exit("内存夹具卷不成立：" + " / ".join(bad))
-    if FAT16_FEATURES & set(features):
+    if (FAT16_FEATURES | {"esp-probe"}) & closure:
         # 同一条规矩：`include_bytes!("../fixtures/fat16-mem.img")` 是编译期读的，
         # 必须在 cargo 之前现算并核指纹，晚一步就是"构建失败"而不是"夹具不对"。
         bad = ensure_fat16_mem()
@@ -299,7 +303,10 @@ FIXTURE = ROOT / "kernel" / "fixtures" / "hello.elf"
 # 与 .cargo/config.toml 里给内核那组 rustflags **平行**的一份：链接脚本不同，
 # 而 cargo 的 `[target.*]` 段是按 target 生效的，两个包共用同一个 target 时只能靠
 # RUSTFLAGS 覆盖（这是 cargo 的既定优先级，不是本机 hack）。
-USER_RUSTFLAGS = "-C link-arg=-Tuser/hello/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+# `-C strip=symbols`：hello.elf 被只读 FAT32 卷与签名包清单钉死字节；未 strip 时
+# `.strtab` 的 crate disambiguator / 局部符号名随宿主工具链变化，跨 OS CI 构建会
+# 覆盖夹具后让卷里的 HELLO.ELF 与内嵌那份分家。与 S5 夹具同一口径去掉符号表。
+USER_RUSTFLAGS = "-C link-arg=-Tuser/hello/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
 
 
 def do_build_user() -> Path:
@@ -420,7 +427,11 @@ EXECPROBE_RUSTFLAGS = "-C link-arg=-Tuser/execprobe/link.ld -C relocation-model=
 ECHOARGS_PKG = "aurora-user-echoargs"
 ECHOARGS_ELF = ROOT / "target" / TARGET / "debug" / "echoargs"
 ECHOARGS_FIXTURE = ROOT / "kernel" / "fixtures" / "echoargs.elf"
-ECHOARGS_RUSTFLAGS = "-C link-arg=-Tuser/echoargs/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+# `-C strip=symbols`：echoargs 是唯一被 `docs/pkg/commands.json` 与可写卷指纹钉死字节的
+# 用户夹具；未 strip 时 `.strtab` 里的 crate disambiguator 会随宿主工具链变化（Windows /
+# Linux 构建 sha256 不同），让清单、造卷和 NVMe 矩阵在全新 checkout 上分家。与 S5 夹具
+# 同一做法，去掉符号/调试表后产物只由源码与代码段决定，跨 OS 可复现。
+ECHOARGS_RUSTFLAGS = "-C link-arg=-Tuser/echoargs/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
 
 # S2（ADR-263/275）：用户态同步验收探针。
 SYNCPROBE_PKG = "aurora-user-syncprobe"
@@ -1098,8 +1109,8 @@ FAT_IMG = {name: BUILD / f"{name}.img" for name in (set(FAT_PORTS.values()) | se
 # 存成 `.img.zz` 的理由很实际：`.gitignore` 里 `*.img` 挡的是构建产物，裸卷 32/64 MiB 不该进仓库，
 # 而它们**是**源（配方与 mtools 数值记在 BACKLOG 78）。压缩后 40 KB 与 262 KB，几乎全是零与重复图案。
 FAT_EXPECT = {
-    "fat32-small": (33554432, "e415e29b388d92c0228ab041189d9fabcde863341db13a9ad7aecf2789e747e4"),
-    "fat32-wide": (67108864, "e317234fcc7b4d217d09abc5e1d35ae7d2523a65d75664e15e0b0955239ebecd"),
+    "fat32-small": (33554432, "fdb4d8abec7802f5687660e8dae9618567d581b20dba59db844add84815eaaac"),
+    "fat32-wide": (67108864, "fa2f7423f6f2442518777932c38799e80c035adf4c09870dae139e0ded1806bd"),
 }
 # ADR-109 的多级真卷（`fs-open` 的挂载根）：它**不在仓库里**，由 `tools/make_fat32_deep.py` 现算，
 # 所以登记的是"配方 + 现算出来的字节"这一对。指纹先于解析判，同 `FAT_EXPECT` 那条理由：
@@ -1110,7 +1121,7 @@ FAT_DEEP_EXPECT = (34336768, "188439830af785f747c4ba12c9c48c19470f5e406c502b0c5a
 # ADR-111 的可写卷：同样按「现算 + 指纹」登记。它只给 `fs-rw` 档用；两块只读真卷与
 # 多级真卷永不以可写方式挂载——它们的 sha256 就是判据。
 FAT_RW_SCRIPT = ROOT / "tools" / "make_fat32_rw.py"
-FAT_RW_EXPECT = (1082368, "1c8015e9237b3443a8d7fca2ca8f7239cc1f95424cf7a3f510ae7d67a3f39c7a")
+FAT_RW_EXPECT = (1082368, "24691da3a7bb034c287f59445f5bf793a7a7a38dad505eb62290184ec6ae022a")
 # L3-C② 的内存夹具卷：11,264 字节，由 `tools/make_fat32_mem.py` 现算（这块卷**不在仓库里**——
 # `.gitignore` 的 `*.img` 把它挡了，而能被配方重新算出来的东西本来就该不进仓库）。
 # 指纹登记在这里，构建前先跑配方脚本：对不上就是"配方与镜像分家"，红在编译之前，
@@ -15251,7 +15262,7 @@ def do_test(timeout: int) -> int:
     # A3 切片（ADR-131 草案）：**用户态装载器**。execprobe 经 A2 语义被启动后，
     # 自己 open 卷上 HELLO.ELF（22 号）→ 顺序读块按段过滤写 VMO（无 seek）→
     # 14 号映射 → 建栈页 → 构造 SI（ROLE_LOG + console dup）→ 11/15/16/17。
-    # 四格判据：open 成功（hex 非空）、read=0x4388（17288 字节）、
+    # 四格判据：open 成功（hex 非空）、read=0x41A8（16808 字节）、
     # entry=0x100000000（段表解析对）、spawn=0x0（16 号放行）、wait=timeout
     # （hello 写完数据段自旋不 exit，超时是它的已知行为）。
     print("=== A3 用户态装载器：execprobe 执行卷上 HELLO.ELF（--features a3-exec）===")
@@ -15266,7 +15277,7 @@ def do_test(timeout: int) -> int:
     # 弱观测（timeout）分不清"跑起来了没退"与"根本没跑"，这一格把它分开。
     r3_ok = r3v == "PASS" and all((
         "run:HELLO.ELF open=0x" in r3log,
-        "read=0x4388" in r3log,
+        "read=0x41a8" in r3log,
         "entry=0x100000000" in r3log,
         "spawn=0x0" in r3log,
         "wait=exit:0x0" in r3log,

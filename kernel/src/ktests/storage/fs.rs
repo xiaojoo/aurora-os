@@ -969,7 +969,7 @@ fn t_fat32_exec() -> bool {
     let early_ok = matches!(oversized, Err(FsError::ChainEndsEarly { .. }));
 
     // ⑥ 截到最后一条 PT_LOAD 的文件末尾减 1 ⇒ 加载器必须拒。界取"段表自己说的最远字节"
-    //    而不是随便少几个：这份容器的尾部还有 `.symtab/.strtab`（`filesz` 不覆盖它们），
+    //    而不是随便少几个：这份容器删掉符号表后尾部仍有节头表与对齐填充（`filesz` 不覆盖它们），
     //    截 5 个字节谁都发现不了——那一格会绿着不测任何东西（`fault-fat32-tail` 同族的形状）。
     let last_end = prog_d
         .as_ref()

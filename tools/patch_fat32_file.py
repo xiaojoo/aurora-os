@@ -98,11 +98,16 @@ def patch(path: pathlib.Path, name: str, content: bytes) -> None:
         chain = [first]
         have = 1
     elif need < have:
+        released = have - need
         for c in chain[need:]:
             put32(img, fat_off + c * 4, 0)
         put32(img, fat_off + chain[need - 1] * 4, EOC)
         chain = chain[:need]
         have = need
+        # 缩短同样改变了空闲簇账：FSInfo 的 free 计数要跟着加回释放的簇数。
+        fsinfo = u16(img, 48)
+        free_before = u32(img, fsinfo * bps + 488)
+        put32(img, fsinfo * bps + 488, free_before + released)
     elif need > have:
         free = [c for c in range(2, clusters + 2) if fat_get(c) == 0]
         add = need - have

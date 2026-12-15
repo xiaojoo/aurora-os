@@ -12,7 +12,7 @@
 //! ```
 
 use host_scratch::Scratch;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -150,13 +150,31 @@ fn reader_sees_payload_written_by_another_thread() {
     const PAYLOAD: u64 = 0xdead_beef_cafe_1234;
     static S: Scratch<u64> = Scratch::new(0);
     let gate = Arc::new(Barrier::new(2));
+    let writer_inside = Arc::new(AtomicBool::new(false));
+    let reader_saw_busy = Arc::new(AtomicBool::new(false));
     let g = Arc::clone(&gate);
+    let inside = Arc::clone(&writer_inside);
+    let proceed = Arc::clone(&reader_saw_busy);
     let writer = thread::spawn(move || {
         g.wait();
-        S.with(|v| *v = PAYLOAD).expect("写侧首次借用不该被占用");
+        S.with(|v| {
+            inside.store(true, Ordering::Release);
+            // 等读者先确认 busy 拒绝，再写载荷并靠 busy 的 Release 发布。
+            while !proceed.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            *v = PAYLOAD;
+        })
+        .expect("写侧首次借用不该被占用");
     });
 
     gate.wait();
+    // 等写线程真正拿到缓冲：否则读者可能先借到初值 0，把并发顺序当成发布错误。
+    while !writer_inside.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    assert_eq!(S.with(|_| ()), None, "写线程还在闭包里时，读者必须看到 busy");
+    reader_saw_busy.store(true, Ordering::Release);
     loop {
         if let Some(v) = S.with(|v| *v) {
             assert_eq!(v, PAYLOAD, "借到了缓冲却读到半写的值 ⇒ busy 的发布序被写弱了");

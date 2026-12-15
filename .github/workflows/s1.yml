@@ -321,6 +321,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
       - run: cargo check --locked -p aurora-kernel --target x86_64-unknown-none
       - run: python -m py_compile tools/aurora.py tools/gen_baseline_snapshot.py
       # **2026-12-11**：本来只跑 cargo check + py_compile。加一条静态门禁：
@@ -342,3 +345,47 @@ jobs:
             exit 1
           fi
           echo '静态门禁：除 nofloat 外全绿'
+
+  static-gates-linux:
+    # 阶段 0：Linux 上全新 checkout（不先构建用户夹具）跑静态门禁。
+    # Windows 构建的夹具字节与 Linux 重新构建的 .strtab crate disambiguator 不同，
+    # 所以这里刻意在 image/build 之前跑，只验机器可读门禁本身在 Linux 也绿。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: x86_64-unknown-none
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: python -m py_compile tools/aurora.py tools/gen_baseline_snapshot.py
+      - name: static gates (fresh Linux checkout; nofloat needs an image)
+        shell: bash
+        run: |
+          set +e
+          python3 tools/aurora.py check > gates.log 2>&1
+          rc=$?
+          set -e
+          grep -E '^\[( ok |FAIL)\]' gates.log || true
+          if grep -q 'Traceback (most recent call last)' gates.log; then
+            cat gates.log
+            exit 1
+          fi
+          if ! grep -q '^\[FAIL\] check-nofloat$' gates.log || ! grep -q '^\[FAIL\] check-nofloat-exempt$' gates.log; then
+            echo "::error::缺少预期的 nofloat 缺镜像失败（门禁未跑全或脚本异常，rc=$rc，见 gates.log）"
+            exit 1
+          fi
+          if grep -E '^\[FAIL\]' gates.log | grep -vq 'check-nofloat'; then
+            echo '::error::Linux 静态门禁有除 nofloat 之外的真红（见 gates.log）'
+            exit 1
+          fi
+          ok_count=$(grep -c '^\[ ok \]' gates.log || true)
+          if [ "$ok_count" -ne 54 ]; then
+            echo "::error::Linux 静态门禁 ok 数=$ok_count，期望 54（见 gates.log）"
+            exit 1
+          fi
+          echo 'Linux 静态门禁：54 项 ok；仅 nofloat 两项目标缺失镜像'
