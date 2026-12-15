@@ -228,6 +228,8 @@ pub fn launch_args(l: &Loaded, console: Handle, job: Handle, argv: &[&[u8]]) -> 
         let _ = process_kill(proc);
         let _ = wait_exit(proc, 1_000);
         let _ = proc_reap(proc);
+        // 失败路径同样要关：这条路上的句柄也没人接手（与 `wait_and_reap` 同一条口径）。
+        let _ = handle_close(proc);
     }
     r
 }
@@ -255,6 +257,8 @@ pub fn spawn_ref(l: &Loaded, job: Handle, attr: &SpawnAttr<'_>) -> Result<Handle
         let _ = process_kill(proc);
         let _ = wait_exit(proc, 1_000);
         let _ = proc_reap(proc);
+        // 失败路径同样要关：这条路上的句柄也没人接手（与 `wait_and_reap` 同一条口径）。
+        let _ = handle_close(proc);
     }
     r
 }
@@ -340,6 +344,11 @@ pub fn wait_and_reap(proc: Handle, timeout_ms: u64) -> Result<Option<u32>, RTErr
     match wait_exit(proc, timeout_ms)? {
         Some(code) => {
             proc_reap(proc)?;
+            // **收尸之后就把句柄关掉**（2026-12-15，S5 每次重启漏 1 页的根因）。
+            // 回收过的 Proc 只剩"名字"：内核侧对象已经销毁，句柄留着只会让调用方
+            // 各自记得关——实测没人关，于是 `Supervisor::tick` 每次重启丢一个句柄，
+            // 连带它引用的 1 页 VMO（`free_before != free_after` 的 10 帧差）。
+            let _ = handle_close(proc);
             Ok(Some(code))
         }
         None => Ok(None),
@@ -417,6 +426,8 @@ pub fn run_init(path: &[u8], console: Handle, job: Handle, timeout_ms: u64) -> R
             let _ = proc_reap(proc);
         }
     }
+    // 回收完就关句柄（见 `wait_and_reap` 那条注释）。
+    let _ = handle_close(proc);
     r
 }
 
@@ -447,5 +458,7 @@ pub fn run_args(path: &[u8], console: Handle, job: Handle, timeout_ms: u64, argv
             let _ = proc_reap(proc);
         }
     }
+    // 回收完就关句柄（见 `wait_and_reap` 那条注释）。
+    let _ = handle_close(proc);
     r
 }

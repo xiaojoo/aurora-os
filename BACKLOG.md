@@ -41668,3 +41668,21 @@ VMM 锁"同族；本片未触及 `load`/VMM 锁。真要治，入口是"谁持�
   判据侧同轮只做了一件事件：单链单样本不判红，改成**两链复现才判红**
   （`build/perf-prev.json` 记名单）。matrix-49 的三条在 matrix-50 全部复现
   ⇒ 这次的红是复现过的，不是抖动。
+
+### 2026-12-15（S5 的 1 页/重启：`handle_close(proc)` 补完，但**不是它**）
+
+`user/runtime/src/exec.rs` 原先有三条路径 `proc_reap` 之后从不关 Proc 句柄：
+`wait_and_reap`（`Supervisor::tick`/`kill` 都走它）、`run_init`、`run_args`。
+补上 `handle_close(proc)` 后（`Supervisor` 那侧 `svc.proc = 0` 之前也由 `wait_and_reap` 收口），
+重跑 S5 档 `run-26992`：**泄漏一点没变** —— `svc:boot 0…10` 里
+`vmo 32→42`、`free 116927→116917`，`init: done restarts=10 … free_before=116908
+free_after=116898`（差 10）。收尸时探针一次性回落（`vmo=28 free=116944`），与修之前逐字相同。
+
+结论：**1 页/重启不是 init 手里的 Proc 句柄**。`reapprobe2` 的 `bagn` 恒 6（后来 8），
+说明父袋也没有滞留条目；`MOD_VMO` 每重启 +1 更像"每次 spawn 多造一个 VMO 对象"，
+或者收尸释放顺序里有一条路径漏了 `vmo_destroy`。这条仍是 S5 红行的真因，
+下一步按 VMO 的 `live_of(MOD_VMO)` 计数打点（每次 `vmo_create` 记一行 owner），
+而不是继续在句柄层找。
+
+补的四处 `handle_close` 保留：它们本身是对的（收尸完不关句柄就是泄漏），
+只是**不解决**这条量化口径下的 1 页差。
