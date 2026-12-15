@@ -41735,3 +41735,39 @@ svc:boot 0..10   活跃 VMO 对象 = 6,6,6,6,6,1,6,6,6,6,6     建 163 / 消 162
    与 `cow_fault` 里 `core::mem::forget(m)`（`mm.rs:3751`，"归还入口是 unmap 路径"）
    的假设对不上——即"映射持有页"的那一份引用在 AS 销毁时没有对应的一次 `frame_put`。
    这条若成立，是 `memory/mm`（禁改区）里的真缺陷，按纪律要先问再动。
+
+### 2026-12-15（S5 的 1 页/重启：页账实测 —— 每次重启**恰好**漏 1 页，COW 排除）
+
+在 `mm.rs` 的 `fi_set_used`（"变已用"的唯一入口）打 `pa+: <帧号>`，
+在 `fi_final_free` 打 `pg-: <帧号>`（只在 `owner==MOD_VMO` 时打），S5 档重跑
+（`build/run-26994.log` 试 COW 打点、`build/run-26995.log` 是页账）。回放结果：
+
+```
+svc:boot 窗口 -1（引导）: 13 页只分配未归还  = 常驻，正常
+svc:boot 窗口 0..9      : 每个窗口恰好 1 页只分配未归还（帧 560/571/643/719/781/792…）
+COW 复制页（c1/c2 两个 phys_alloc(0, MOD_VMO) 点）：整轮只发生 1 次
+```
+
+两条结论：
+1. **COW 不是这条**：整轮只 1 次 COW 复制，而泄漏是每重启 1 页，数量级对不上。
+2. 泄漏是**每次 spawn 一个 1 页的 MOD_VMO 页**，且它只在 init 自己退出时一次性回来
+   （与先前 `free 116917 → 116944` 的观测一致）。1 页、每次 spawn 一次
+   ⇒ 与 `start_inner` 里 `vmo_create(1)` 的 **SI 页**（`user/runtime/src/exec.rs:283`）
+   特征完全吻合。
+
+**为什么 SI 页回不来（机制假设，待一次定向验证）**：14 号把 SI 页铺进**子 AS**，
+返回的 `AspaceMapping` 通过 `own_current` 记在**调用方（父 init）**的资源袋里
+（`user.rs:1861`）。子进程被收尸时 `aspace_destroy`（`mm.rs:2631`）只归还**页表帧**，
+不遍历用户页；父袋里那份映射要等父自己退出才 Drop。于是父活着 ⇒ 每 spawn 压 1 页。
+先前 `reapprobe2` 里 `bagn` 恒 6 是因为袋数不变（旧的删、新的加），不是没有累积。
+
+定向验证（一行 probe 就够）：在 `aspace_release` 里对 `e.mapped` 打一行，
+或在 `AspaceMapping::drop` 里打 `AsMap drop as_slot/va`，
+看 10 次重启里是否只有 SI 那个 VA 的映射不在子 AS 销毁时被还。
+
+**若假设成立，主流改法**（不是影子槽那种偏门）：
+- 主子系统（Linux/Solaris/Windows）都不给"映射"建 RAII 句柄；页的归宿是**地址空间**，
+  销毁时遍历页表把每页 `frame_put`（Linux 的 `zap_page_range`/`exit_mmap`）。
+  Aurora 的 `aspace_release` 已经是那个位置，只差"遍历用户页"这一步。
+- 但这条动 `memory/mm`（禁改区）与 `AspaceMapping` 的所有权契约（ADR-074/177），
+  按仓库纪律**必须先问**。所以本轮只把证据做实，不改。
