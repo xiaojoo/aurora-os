@@ -41686,3 +41686,27 @@ free_after=116898`（差 10）。收尸时探针一次性回落（`vmo=28 free=1
 
 补的四处 `handle_close` 保留：它们本身是对的（收尸完不关句柄就是泄漏），
 只是**不解决**这条量化口径下的 1 页差。
+
+### 2026-12-15（S5 的 1 页/重启：已把范围收到"VMO 对象"，不是页也不是句柄）
+
+`handle_close(proc)` 补完（提交 `06f40d4`）后读数逐字不变 ⇒ 排除 Proc 句柄。
+再排除两处：
+
+- **不是页泄漏**：`free` 的 −1 与 `vmo` 的 +1 同步走。`vmo_create` 在
+  `memory/vmo.rs:154` 用 `phys_alloc(0, MOD_VMO)` 给自己的表项分配**一页元数据**，
+  `vmo_unref` 到 0 才归还。⇒ 每重启漏的是**一个 VMO 对象（连同它的表项页）**。
+- **不是"映射持有对象引用"**：`vmo_map`（`memory/vmo.rs:417`）只把帧数组拷给
+  `mm::aspace_map`，**不** `vmo_ref`；子进程销毁时 `aspace_destroy` 归还的是页，
+  不需要配一次 `vmo_unref`。⇒ 对象引用只来自句柄。
+
+于是嫌疑收在两个"创建了却没人关句柄"的点：
+`exec.rs:280` 的 `stack_vmo`、`exec.rs:283` 的 `si`。它们在 `own[0..2]`，
+由 `spawn_ref`（`exec.rs:255`）的 `close_owned` 统一关。若某次 `start_inner`
+在失败点之前就已经 `vmo_create` 成功、`close_owned` 却因 `own` 槽位越界没记上，
+对象就漏了——`own` 的长度是 `MAX_STARTUP_HANDLES + 3`，`own.get_mut(1)` 正常，
+所以这条也要用探针验，不能靠读代码定。
+
+**下一步的探针（下次开工第一件事）**：在 `memory/vmo.rs::vmo_create` 成功后打一行
+`vmoprobe: id=<slot> pages=<n> owner=<MOD 号>`，`vmo_unref` 归零时打 `vmofree: id=<slot>`；
+S5 档 10 次重启后，串口里 id 只出现不消失的那一条就是漏点，再用 `id` 反查是谁建的。
+这比在句柄层继续猜省事，也是 Linux 查同类问题的常规手段（对象账 + 分配点）。
