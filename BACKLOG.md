@@ -41771,3 +41771,34 @@ COW 复制页（c1/c2 两个 phys_alloc(0, MOD_VMO) 点）：整轮只发生 1 �
   Aurora 的 `aspace_release` 已经是那个位置，只差"遍历用户页"这一步。
 - 但这条动 `memory/mm`（禁改区）与 `AspaceMapping` 的所有权契约（ADR-074/177），
   按仓库纪律**必须先问**。所以本轮只把证据做实，不改。
+
+### 2026-12-15（按 `aspace_release` 实现了"页归地址空间"，但实测 `zap: freed=0` —— 方向不成立）
+
+按裁决把主流程走了：新增 `aspace_zap_user_pages(root)`（遍历用户半区四级页表，
+present 叶子清掉并 `frame_put`；2 MiB 大页只清项不收帧，帧主是 `HugeMapping`），
+`aspace_release` 改成"先清 AS 表项 → 放锁 → zap → 最后还表页"，
+`AspaceMapping::drop` 改成 `live == false` 时只还 VA 账、不再 put 帧。
+编译通过（`--features a3-shell,fs-rw,pipe` rc=0），S5 档 `run-26996`：
+**`free_before=116908 free_after=116898`，与改之前一字不差。**
+
+再加一行计数（`zap: freed=<n>`）跑 `run-26998`：
+
+```
+zap 调用 56 次，freed 全部 = 0
+```
+
+**决定性读数**：AS 销毁时它的用户半区**一个 present 叶子都没有**——页在
+`aspace_destroy` 之前就已经被 `AspaceMapping` 的 Drop 解映射并归还了。
+所以那条 1 页/重启根本不在这棵被销毁的页表里，"页归地址空间"这一步虽然正确，
+但**不是**这条泄漏的归因。
+
+同一读数也说明：若保留"Drop 在 `live == false` 时不再 put"的改法，
+反而会**多漏**（init 退出时那 27 页正是靠这些 Drop 还的）。
+所以这处改动**整体回退**（`git checkout -- kernel/src/memory/mm.rs`），
+工作树干净，未提交。ADR-074/177 的契约因此保持原样，未改。
+
+**下一步方向（据此修正）**：泄漏页不在子 AS 的页表里 ⇒ 要么落在**父（init）自己的 AS**
+（即每重启在父 AS 里多铺一页，父退出才还），要么压根没映射（纯分配未用）。
+验证只需一处：在 `aspace_zap_user_pages` 那次尝试里改成数**父 AS**（`AS_KERNEL`/init 的槽）
+的 `e.mapped`，或直接在 `user.rs` 的 14 号入口按"目标 AS 是不是调用者自己的"分两桶计数，
+看 10 次重启里哪一桶每次 +1。
