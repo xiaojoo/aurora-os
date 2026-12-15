@@ -916,6 +916,10 @@ static RELEASE_OWNED_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::
 static RELEASE_OWNED_ITEMS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 // 只由 ktest 置位：在袋子搬出槽位后主动换人，确定性检查宿主栈生命周期。
 pub(crate) static REAP_YIELD_PROBE: AtomicBool = AtomicBool::new(false);
+// 只由 ktest 使用：同一次探针已经走到换人点（release_depth 已加、袋已搬出）。
+// 主线程必须等这个信号再 terminate_task(host)，否则会抢在宿主进 release_owned
+// 之前把宿主标 Free（KVM/多核下实测偶发 host-race: resumed=false）。
+pub(crate) static REAP_YIELD_HIT: AtomicBool = AtomicBool::new(false);
 
 
 pub fn release_owned_stats() -> (u64, u64) {
@@ -1025,6 +1029,7 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
         bag.n = released;
     }
     if REAP_YIELD_PROBE.swap(false, Ordering::AcqRel) {
+        REAP_YIELD_HIT.store(true, Ordering::Release);
         yield_now();
     }
     // 把映射从槽位里搬出来再 drop：不能在持有队列句柄的时候逐个 drop，

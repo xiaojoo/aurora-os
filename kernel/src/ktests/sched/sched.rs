@@ -884,6 +884,7 @@ fn t_release_host_lifetime() -> bool {
         apic::timer_start().ok();
     }
     sched::REAP_YIELD_PROBE.store(false, Ordering::Release);
+    sched::REAP_YIELD_HIT.store(false, Ordering::Release);
     HOST_RACE_ENTERED.store(false, Ordering::Release);
     HOST_RACE_RESUMED.store(false, Ordering::Release);
     let f0 = mm::free_frames();
@@ -901,12 +902,15 @@ fn t_release_host_lifetime() -> bool {
     sched::REAP_YIELD_PROBE.store(true, Ordering::Release);
     let entered = apic::with_interrupts(|| {
         let t0 = tsc::now();
-        while !HOST_RACE_ENTERED.load(Ordering::Acquire)
+        // 确定性握手：等宿主真正走到 release_owned 的换人点（release_depth 已加、
+        // 袋子已搬出且即将 yield），再动手杀宿主；只看 HOST_RACE_ENTERED 会抢跑。
+        while !(HOST_RACE_ENTERED.load(Ordering::Acquire)
+            && sched::REAP_YIELD_HIT.load(Ordering::Acquire))
             && tsc::now().wrapping_sub(t0) < 1_000_000_000
         {
             tsc::spin(10_000);
         }
-        HOST_RACE_ENTERED.load(Ordering::Acquire)
+        HOST_RACE_ENTERED.load(Ordering::Acquire) && sched::REAP_YIELD_HIT.load(Ordering::Acquire)
     });
     let host_terminated = entered && sched::terminate_task(host);
     let resumed = apic::with_interrupts(|| {
@@ -919,6 +923,7 @@ fn t_release_host_lifetime() -> bool {
         HOST_RACE_RESUMED.load(Ordering::Acquire)
     });
     sched::REAP_YIELD_PROBE.store(false, Ordering::Release);
+    sched::REAP_YIELD_HIT.store(false, Ordering::Release);
     let _ = sched::terminate_task(host);
     let _ = sched::terminate_task(victim);
     let drained = crate::ktests::common::drain_reap_for(host);
