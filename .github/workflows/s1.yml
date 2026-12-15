@@ -80,6 +80,59 @@ jobs:
       - run: cargo install cargo-fuzz --locked
       - run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600 -timeout=10 -rss_limit_mb=2048 -max_len=4096
 
+  qemu-smoke:
+    # 阶段 0：QEMU 判定链进 Linux CI 的第一格（KVM）。先锁三条判定各自成立：
+    # PASS / FAIL / EXCEPTION 各一条，证明 Linux 适配后的工具链能真实启动并收口。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: x86_64-unknown-none
+          components: llvm-tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: install QEMU/OVMF and enable KVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -e /dev/kvm
+      - name: fetch Limine BOOTX64.EFI (v11.4.1-binary, sha256 pinned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v11.4.1-binary https://github.com/limine-bootloader/limine.git .tools/limine-src
+          mkdir -p .tools/limine-bin
+          cp .tools/limine-src/BOOTX64.EFI .tools/limine-bin/BOOTX64.EFI
+          echo "333f7a69379b1f47e019be215885cdc078b9edd6e9255cbe2f706d6c5ec0ef06  .tools/limine-bin/BOOTX64.EFI" | sha256sum -c -
+      - name: QEMU smoke (PASS / FAIL / EXCEPTION)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/aurora.py run --accel kvm --timeout 180 | tee normal.log
+          grep -q '判定=PASS' normal.log
+          set +e
+          python3 tools/aurora.py run --features negative-probe --accel kvm --timeout 180 > negative.log 2>&1
+          rc_negative=$?
+          python3 tools/aurora.py run --features fault-stack-overflow --accel kvm --timeout 180 > overflow.log 2>&1
+          rc_overflow=$?
+          set -e
+          tail -5 negative.log
+          tail -5 overflow.log
+          grep -q '判定=FAIL' negative.log
+          grep -q '判定=EXCEPTION' overflow.log
+          test "$rc_negative" -ne 0
+          test "$rc_overflow" -ne 0
+
   kernel-check:
     runs-on: windows-latest
     steps:

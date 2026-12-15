@@ -42025,3 +42025,12 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
     `MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test -p host-aurorafs`
     137 passed / 0 failed（188-45-6），墙钟 55m37s（与 12-01 的 44m48s 同量级）。
   - 未修：miri 整 job 仍约 1 小时（9 包串行）；未改 workflow，未缩 btree/lib 的 bit-flip 慢用例。
+
+- 2026-12-16 QEMU 判定链 Linux 适配 + CI qemu-smoke 第一格（阶段 0）
+  - `tools/aurora.py`：工具解析改“内置优先、PATH 兜底”（cargo/qemu/qemu-img/qemu-io/
+    llvm-objcopy/llvm-objdump）；`env()` 仅 `.tools` 存在时覆盖 rustup/cargo home；
+    OVMF 加 4M 文件名；`--accel kvm` 用 `-cpu host`。Windows `check` 56/56、`run` PASS。
+  - `.github/workflows/s1.yml` 加 `qemu-smoke`（ubuntu-latest）：apt qemu/ovmf、KVM udev 规则、
+    Limine v11.4.1-binary sha256 钉住，跑 normal/negative/fault-stack-overflow 三条判定。
+  - 云主机无 /dev/kvm 只能 TCG：单跑 PASS 15.5s；整链在 TCG 时序用例红，不作绿判据；
+    Linux `check` 53/56（夹具宿主字节差异另账）。待 GitHub run 验证 qemu-smoke。

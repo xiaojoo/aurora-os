@@ -50,8 +50,38 @@ if hasattr(sys.stderr, "reconfigure"):
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".tools"
-# Windows 默认沿用仓库内置 cargo；跨环境验证通过 AURORA_CARGO 指向本机 cargo。
-CARGO = Path(os.environ.get("AURORA_CARGO", TOOLS / "cargo" / "bin" / "cargo.exe"))
+# 仓库内置工具优先（Windows 包）；没有内置就用 PATH 上的同名工具（Linux/CI）。
+# 显式覆盖走 AURORA_CARGO / AURORA_QEMU（跨环境验证既有入口）。
+def bundled_tool(rel: str, fallback: str) -> Path:
+    p = TOOLS / rel
+    if p.exists():
+        return p
+    found = shutil.which(fallback)
+    return Path(found) if found else p
+
+
+def qemu_tool(name: str) -> str:
+    exe = name + (".exe" if os.name == "nt" else "")
+    p = TOOLS / "qemu" / exe
+    if p.exists():
+        return str(p)
+    return shutil.which(name) or str(p)
+
+
+def llvm_tool(name: str) -> str | None:
+    exe = name + (".exe" if os.name == "nt" else "")
+    roots = [TOOLS / "rustup" / "toolchains"]
+    home = os.environ.get("RUSTUP_HOME") or str(Path.home() / ".rustup")
+    roots.append(Path(home) / "toolchains")
+    for root in roots:
+        if root.is_dir():
+            for c in sorted(root.glob(f"*/lib/rustlib/*/bin/{exe}")):
+                return str(c)
+    return shutil.which(name)
+
+
+CARGO = Path(os.environ.get("AURORA_CARGO") or str(bundled_tool(
+    "cargo/bin/cargo.exe" if os.name == "nt" else "cargo/bin/cargo", "cargo")))
 TARGET = "x86_64-unknown-none"
 # `AURORA_BUILD` 让并发实测各用一套产物目录（BACKLOG §466）。
 #
@@ -86,8 +116,11 @@ KDUMP_NEGATIVE_LINES = {
     "kdump-busy-port": ("error.a=0x1", "error.b=0x0"),
 }
 
-# Windows 默认沿用仓库内置 QEMU；WSL/KVM 验证通过 AURORA_QEMU 指向本机 qemu-system-x86_64。
-QEMU = Path(os.environ.get("AURORA_QEMU", TOOLS / "qemu" / "qemu-system-x86_64.exe"))
+# Windows 默认沿用仓库内置 QEMU；WSL/KVM 验证通过 AURORA_QEMU 指向本机 qemu-system-x86_64；
+# Linux/CI 没有内置包时回落到 PATH。
+QEMU = Path(os.environ.get("AURORA_QEMU") or str(bundled_tool(
+    "qemu/qemu-system-x86_64.exe" if os.name == "nt" else "qemu/qemu-system-x86_64",
+    "qemu-system-x86_64")))
 
 def kernel_src(name: str, in_tests: bool = False) -> Path:
     """按**模块名**取 `kernel/src` 下的一个源文件，不写死目录层。
@@ -147,8 +180,11 @@ DEBUGEXIT_IOBASE = "0xf4"
 
 def env() -> dict[str, str]:
     e = dict(os.environ)
-    e["RUSTUP_HOME"] = str(TOOLS / "rustup").replace("\\", "/")
-    e["CARGO_HOME"] = str(TOOLS / "cargo").replace("\\", "/")
+    # 内置工具链目录只在仓库真带 .tools 时覆盖；Linux/CI 沿用系统 rustup/cargo 环境
+    if (TOOLS / "rustup").is_dir():
+        e["RUSTUP_HOME"] = str(TOOLS / "rustup").replace("\\", "/")
+    if (TOOLS / "cargo").is_dir():
+        e["CARGO_HOME"] = str(TOOLS / "cargo").replace("\\", "/")
     e["PYTHONUTF8"] = "1"      # 子进程里的 python 也不撞 GBK
     return e
 
@@ -186,12 +222,11 @@ def do_build_capture(features: list[str]) -> Path:
     )
     if r.returncode != 0:
         sys.exit("capture 内核构建失败：" + (r.stdout + r.stderr)[-4000:])
-    objcopy = next((TOOLS / "rustup" / "toolchains").glob(
-        "*/lib/rustlib/*/bin/llvm-objcopy.exe"), None)
+    objcopy = llvm_tool("llvm-objcopy")
     if objcopy is None:
         sys.exit("找不到 llvm-objcopy，无法提取 capture 载荷")
     elf = ROOT / "target" / TARGET / "debug" / "aurora-capture"
-    if sh([str(objcopy), "-O", "binary", "--only-section=.text",
+    if sh([objcopy, "-O", "binary", "--only-section=.text",
            "--only-section=.rodata", "--only-section=.data", str(elf),
            str(CAPTURE_RAW)]) != 0:
         sys.exit("capture 载荷提取失败")
@@ -1177,10 +1212,10 @@ def read_pcap(path: Path) -> tuple[int, list[bytes]]:
 def _make_vblk(path, mib: int, pattern: int, tag: str) -> list[str]:
     """qcow2 + 第 0 扇区打一个图案。大小必须是整数 MiB（容量对账比 `virtual_size / 512`）。"""
     path.unlink(missing_ok=True)
-    if sh([str(TOOLS / "qemu" / "qemu-img.exe"), "create", "-f", "qcow2", str(path), f"{mib}M"]) != 0:
+    if sh([qemu_tool("qemu-img"), "create", "-f", "qcow2", str(path), f"{mib}M"]) != 0:
         return [f"qemu-img 造不出 {tag} 盘"]
     cmd = f"write -P 0x{pattern:02x} 0 512"
-    if sh([str(TOOLS / "qemu" / "qemu-io.exe"), "-f", "qcow2", "-c", cmd, str(path)]) != 0:
+    if sh([qemu_tool("qemu-io"), "-f", "qcow2", "-c", cmd, str(path)]) != 0:
         return [f"qemu-io 写不进 {tag} 盘的图案"]
     return []
 
@@ -1220,7 +1255,7 @@ def make_nvme_fat() -> list[str]:
     if r.returncode != 0:
         return ["make_fat32_rw.py 造不出 NVMe 卷（它自己的读回复算没通过）"]
     # 2) 扩到 64 MiB，前 1 MiB 原样保留
-    if sh([str(TOOLS / "qemu" / "qemu-img.exe"), "resize", "-f", "raw",
+    if sh([qemu_tool("qemu-img"), "resize", "-f", "raw",
            str(NVME_IMG), f"{NVME_MIB}M"]) != 0:
         return ["qemu-img resize 扩不到 64 MiB"]
     return bad
@@ -1258,7 +1293,7 @@ def vblk_virtual_sectors(path: Path | None = None) -> int | None:
     import json
     target = VBLK if path is None else path
     r = subprocess.run(
-        [str(TOOLS / "qemu" / "qemu-img.exe"), "info", "--output=json", str(target)],
+        [qemu_tool("qemu-img"), "info", "--output=json", str(target)],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if r.returncode != 0:
@@ -1279,10 +1314,10 @@ def make_scratch() -> list[str]:
     内核走 AHCI DMA）各自算一遍同一格内容。
     """
     SCRATCH.unlink(missing_ok=True)
-    if sh([str(TOOLS / "qemu" / "qemu-img.exe"), "create", "-f", "qcow2", str(SCRATCH), "130G"]) != 0:
+    if sh([qemu_tool("qemu-img"), "create", "-f", "qcow2", str(SCRATCH), "130G"]) != 0:
         return ["qemu-img 造不出第二块盘"]
     cmd = f"write -P 0x{SCRATCH_PATTERN:02x} {hex(SCRATCH_LBA * 512)} 512"
-    if sh([str(TOOLS / "qemu" / "qemu-io.exe"), "-f", "qcow2", "-c", cmd, str(SCRATCH)]) != 0:
+    if sh([qemu_tool("qemu-io"), "-f", "qcow2", "-c", cmd, str(SCRATCH)]) != 0:
         return ["qemu-io 写不进图案"]
     return []
 
@@ -3714,10 +3749,10 @@ def ovmf_files() -> tuple[Path, Path]:
                 return hits[0]
         return None
 
-    code = find(("edk2-x86_64-code.fd", "OVMF_CODE.fd", "OVMF.fd"))
+    code = find(("edk2-x86_64-code.fd", "OVMF_CODE.fd", "OVMF_CODE_4M.fd", "OVMF.fd"))
     if code is None:
-        sys.exit(f"在 {shares} 下找不到 x86_64 UEFI 固件（edk2-x86_64-code.fd / OVMF_CODE.fd）")
-    tpl = find(("edk2-x86_64-vars.fd", "edk2-i386-vars.fd", "OVMF_VARS.fd"))
+        sys.exit(f"在 {shares} 下找不到 x86_64 UEFI 固件（edk2-x86_64-code.fd / OVMF_CODE*.fd）")
+    tpl = find(("edk2-x86_64-vars.fd", "edk2-i386-vars.fd", "OVMF_VARS.fd", "OVMF_VARS_4M.fd"))
     if tpl is None:
         sys.exit(f"在 {shares} 下找不到 vars 模板（edk2-*-vars.fd / OVMF_VARS.fd）")
     return code, tpl
@@ -5674,7 +5709,9 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     cmd = [
         # ADR-320：`AURORA_MACHINE` 仅供无-ACPI 实测（如 microvm）。
         # 默认仍是 q35，既有判定的启动参数逐字不变。
-        str(QEMU), "-M", os.environ.get("AURORA_MACHINE", "q35"), "-m", QEMU_MEM, "-smp", QEMU_SMP, "-cpu", QEMU_CPU,
+        str(QEMU), "-M", os.environ.get("AURORA_MACHINE", "q35"), "-m", QEMU_MEM, "-smp", QEMU_SMP,
+        # KVM 需要 host CPU 模型（max 是 TCG 模型）；TCG 路径保持原来的 max 不变。
+        "-cpu", "host" if QEMU_ACCEL == "kvm" else QEMU_CPU,
     ]
     # §480：只有显式指定时才加 `-accel`。默认不加 ⇒ 既有判定的启动参数逐字不变。
     if QEMU_ACCEL:
@@ -6725,7 +6762,7 @@ def qemu_io_read(off: int, length: int, path: Path = SCRATCH, fmt: str = "qcow2"
     `fmt` 默认保持 qcow2；NVMe 的真卷是 raw，调用方必须显式说明。
     """
     r = subprocess.run(
-        [str(TOOLS / "qemu" / "qemu-io.exe"), "-f", fmt, "-c", f"read -v {hex(off)} {length}", str(path)],
+        [qemu_tool("qemu-io"), "-f", fmt, "-c", f"read -v {hex(off)} {length}", str(path)],
         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env(),
     )
     out = bytearray()
@@ -8058,10 +8095,7 @@ def check_nofloat_exempt(elf: Path) -> list[str]:
     E4 非豁免函数加 movaps / E5 豁免函数超上界。
     """
     bad: list[str] = []
-    objdump = None
-    for c in (TOOLS / "rustup" / "toolchains").glob("*/lib/rustlib/*/bin/llvm-objdump.exe"):
-        objdump = c
-        break
+    objdump = llvm_tool("llvm-objdump")
     if objdump is None:
         return ["找不到 llvm-objdump（rustup 组件 llvm-tools 未装？）"]
 
@@ -8086,7 +8120,7 @@ def check_nofloat_exempt(elf: Path) -> list[str]:
                 continue
             exempt[fn] = cap
 
-    r = subprocess.run([str(objdump), "-d", str(elf)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env())
+    r = subprocess.run([objdump, "-d", str(elf)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env())
     out = r.stdout
     # 自证量具能看见东西（与 check_nofloat 同一条纪律）。
     body = [ln for ln in out.splitlines() if ln.strip() and not ln.lstrip().startswith(("-", ".", "H:", "In"))]
@@ -16142,13 +16176,13 @@ def main() -> int:
                            choices=["", *sorted(FAT_HOST_FAULTS), *sorted(DEEP_HOST_FAULTS),
                                     *sorted(GPT_HOST_FAULTS), *sorted(PKG_HOST_FAULTS), *sorted(UPDATE_HOST_FAULTS),
                                     *sorted(INITRD_HOST_FAULTS)])
-        # §480：加速器。只给 `run`/`bench` —— 判定链要固定用默认（TCG），
-        # 否则「整链读数」这条历史曲线会被换加速器的那一次打断。
+        # §480：加速器。默认空 = TCG（历史整链读数不变）；显式传 --accel kvm 才切 KVM。
+        # `test` 也接这个开关，CI 的 QEMU 矩阵用 KVM 跑同一条判定链；本地默认仍逐字不变。
         # 收下却不读它就是「看着开了其实没开」那种绿，所以这里**真的接进 do_run**。
         p.add_argument("--accel", default="", choices=["", "tcg", "whpx", "kvm"])
     a = ap.parse_args()
-    # §480：把 `--accel` 落进模块级变量。**只有 `run`/`bench` 有这个参数**，
-    # 其余子命令 `getattr` 拿不到 ⇒ 保持空 ⇒ 不加 `-accel`（与改动前逐字相同）。
+    # §480：把 `--accel` 落进模块级变量。默认空 ⇒ 不加 `-accel`（与改动前逐字相同）；
+    # 显式传入时 run/test/bench 的 do_run 都生效，CI 用 `test --accel kvm` 跑矩阵。
     global QEMU_ACCEL
     QEMU_ACCEL = getattr(a, "accel", "")
     feats = [f for f in a.features.split(",") if f]
