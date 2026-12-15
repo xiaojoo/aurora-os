@@ -41802,3 +41802,41 @@ zap 调用 56 次，freed 全部 = 0
 验证只需一处：在 `aspace_zap_user_pages` 那次尝试里改成数**父 AS**（`AS_KERNEL`/init 的槽）
 的 `e.mapped`，或直接在 `user.rs` 的 14 号入口按"目标 AS 是不是调用者自己的"分两桶计数，
 看 10 次重启里哪一桶每次 +1。
+
+### 2026-12-15（S5 的 1 页/重启定因：`terminate_task` 漏还 XSAVE 区，已修）
+
+前一条留的方向（父 AS vs 未映射）**都不对**。换的思路：既然每次泄漏的帧号都能拿到，
+就直接把"这一页是谁分配的"配对，不再从别的账去推。
+
+三步实测：
+
+1. `vmo_create` 成功分支打 `vmop: slot pages first`，配 `fi_set_used` 的 `pa+` 与
+   `fi_final_free` 的 `pg-`（`run-26999`）。窗口 0..9 未归还帧 = **792..799 连续递增**，
+   **不落在任何 VMO 的 `[first, first+pages)` 区间内** ⇒ 分配者不在 `vmo_create`。
+2. 于是把 `mm.rs` 里所有 `phys_alloc(0, MOD_VMO)` 的调用点列出来：只有两处 COW（已排除，
+   整轮 1 次）⇒ 剩下的 MOD_VMO 使用者只在外围。逐个看，`arch/x86_64/fpu.rs:198`
+   的 `alloc_area()`（每任务 1 页 XSAVE 区）形状完全吻合：每任务一页、连续帧号、不属 VMO。
+3. 打 `xsave+`/`xsave-` 账（`run-27000`）：**60 次分配 / 32 次归还**，未归还列表里
+   792..799 全在，且与 S5 的 10 个窗口一一对应。
+
+**根因**：归还 XSAVE 区只有一处——`reap` 的收尸循环（`sched/mod.rs:1267`）。而
+`terminate_task`（旁观者终止，S5 里就是监督者杀掉不听话的 init 实例）先把槽标 `Free`、
+再就地 `release_owned` 把袋子清空；之后的 `reap` 因 `!has_bag` **永远跳过这一格** ⇒
+XSAVE 区永久漏。这正是 ADR-346 WP-1a 注释里预言的"每次用户任务进出都漏几页"的漏网处：
+那条注释假定"任务确实没了"只有 `reap` 一个出口，实际还有 `terminate_task` 这条。
+
+**改法（主流：所有权在"任务确实没了"那一刻归还，两处同一手法）**：
+
+- `terminate_task` 的"已不在 CPU 上"分支，紧挨 `revoke_task`/`lazy_release_task`
+  补 XSAVE 归还：锁内取值并清零，锁外 `free_area`（`phys_free` 取 PMM，不得在 RUNQ 内调）。
+- `reap` 那处也补清零，建立不变量 **`xsave_pa != 0` ⇔ 区还活着**，两条路径互不双还。
+
+**验证**：
+
+- `run-27001`（带探针）：`free_before=116923` == `free_after=116923`，10 次重启零差异。
+- `run-27002`（删探针后）：同上，串口行完整。
+- 整链 `matrix-51`：**126 符合 / 1 不符合（表 127 行）**，`S5 init服务监督与Pipe产品闭环`
+  → `PASS(rc=33) -> 符合`。唯一红行只剩 `变体用时偏离中位数`（12-09 三条档抬升，属产品裁决）。
+
+**顺带记**：`pa+`/`pg-` 差分里另有 `[689, 703]` 两帧未在 `pg-` 出现，但 `free` 总量守恒，
+说明它们经不经 `fi_final_free` 的路径归还（order>0 或复用），不是泄漏；不追。

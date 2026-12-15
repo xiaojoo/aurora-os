@@ -855,6 +855,12 @@ pub fn terminate_task(task: usize) -> bool {
         crate::handle::revoke_task(task, dead_id);
         // ADR-730: same for exit/kill path.
         let _ = mm::lazy_release_task(task as u32);
+        // **ADR-346 WP-1a 的另一半**：XSAVE 区也在这里归还。
+        //
+        // 这条路径把槽直接标 `Free` 并就地 `release_owned`，袋子当场清空 ⇒ 之后的 `reap`
+        // 会因 `!has_bag` 永远跳过这一格 ⇒ 区再也回不来。实测：init 每次被监督者重启漏
+        // 1 页、帧号逐次连续（`build/run-27000.log`，`xsave+`/`xsave-` 账 60/32）。
+        release_xsave(cpu, slot);
         // ADR-362 §6 未决 2：**任务退出时清显示所有权**。
         // 不接这一步的话，一次客户端崩溃就把屏幕永久锁死 —— 后续谁 ACQUIRE 都回 Busy，
         // 表现是"起不来像卡住"。放在 revoke_task 旁边：同一个"任务确实没了"的时刻。
@@ -1172,6 +1178,30 @@ pub(crate) fn reap_host_safe(state: TaskState) -> bool {
     matches!(state, TaskState::Runnable | TaskState::Running)
 }
 
+/// 归还某个槽的 XSAVE 区（**ADR-346 WP-1a**）。
+///
+/// 两条收尸出口共用：`reap`（袋子非空的常规路径）与 `terminate_task`（旁观者终止，
+/// 就地清袋、把这一格挡在 `reap` 的 `has_bag` 闸之外）。此前只在 `reap` 里做，
+/// 于是后者每杀一个任务漏一页（实测：S5 每次 init 重启漏 1 页，`build/run-27000.log`）。
+///
+/// 锁内取值并清零：`xsave_pa != 0` 就是「区还活着」的不变量，两条路径靠它互不双还。
+/// 锁外归还：`phys_free` 取 PMM，不得在 RUNQ 之内调（与 `revoke_task` 同一理由）。
+fn release_xsave(cpu: usize, slot: usize) {
+    let (pa, pages) = {
+        let mut s = rq(cpu);
+        let a = (s.tasks[slot].xsave_pa, s.tasks[slot].xsave_pages);
+        s.tasks[slot].xsave_pa = 0;
+        s.tasks[slot].xsave_pages = 0;
+        a
+    };
+    if pa != 0 {
+        crate::arch::x86_64::fpu::free_area(crate::arch::x86_64::fpu::XsaveArea {
+            pa,
+            pages: pages as usize,
+        });
+    }
+}
+
 pub fn reap(cpu: usize) -> usize {
     if cpu >= crate::arch::x86_64::cpu::MAX_CPUS {
         return 0;
@@ -1264,18 +1294,7 @@ pub fn reap(cpu: usize) -> usize {
             // 位置与 `revoke_task`/`force_release_for` 同一时刻：任务确实没了。
             // 不归还的话每次用户任务进出都漏几页 —— 那是**慢泄漏**，
             // 单跑看不出来，长链才炸。
-            {
-                let (pa, pages) = {
-                    let s = rq(cpu);
-                    (s.tasks[slot].xsave_pa, s.tasks[slot].xsave_pages)
-                };
-                if pa != 0 {
-                    crate::arch::x86_64::fpu::free_area(crate::arch::x86_64::fpu::XsaveArea {
-                        pa,
-                        pages: pages as usize,
-                    });
-                }
-            }
+            release_xsave(cpu, slot);
             #[cfg(feature = "framebuffer")]
             crate::display::submit::force_release_for(gi, _id);
             release_owned(cpu, slot);
