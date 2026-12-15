@@ -15,7 +15,7 @@
 //!   ② `dev <= 1` —— 40 号真的回答了（允许/拒绝之一，不是未初始化值）
 //!   ③ 自洽 —— `dev` 与 `caps` 的 `CAP_DEV` 位一致（程序自己的检查也同意）
 //!
-//! **`uid == u64::MAX` 是"没有凭据"的哨兵，不是失败**：本用例用 `spawn_user`
+//! **`uid == u64::MAX` 是"没有凭据"的哨兵，不是失败**：本用例用 `spawn_user_held`
 //! 起任务（不经 16 号），这条路径不授凭据。凭据的授予与授权差异由
 //! `a3-cred-guest` 档 + ADR-151 那条判定行覆盖——本用例证的是"SDK 样板能跑通
 //! 调号 + 回传结果"这条链。
@@ -36,17 +36,41 @@ fn t_sdkdemo() -> bool {
         }
     };
     // 起在 ring3。第 3 参 0 = 不要控制台句柄（本用例靠串口判，不靠句柄）。
-    let t = match crate::sched::spawn_user(loaded.entry, loaded.stack_top, 0, loaded.owned) {
+    //
+    // `reapHeld` 是累计计数；这一跑里唯一持着保持位的槽就是这个探针（同跑的 mlp 早已放行），
+    // 所以「读槽时的差值」就是**这一格被 reap 扫到几次**——大于 0 即证明闸真的咬住了。
+    let reap0 = crate::sched::reap_held_skipped();
+    let t = match crate::sched::spawn_user_held(loaded.entry, loaded.stack_top, 0, loaded.owned) {
         Ok(t) => t,
         Err(e) => {
-            crate::log_fatal!("sdkdemo: spawn_user 失败 {:?}", e);
+            crate::log_fatal!("sdkdemo: spawn_user_held 失败 {:?}", e);
             return false;
         }
     };
+    // **ADR-754（2026-12-15）**：发布即保持。
+    //
+    // 保持位是在 `spawn_user_held` 建槽的**同一次持锁**里置上的，所以它第一次被调度之前
+    // 就已经挡在 `reap` 前面——「探针自己 exit → 下一次 tick 把页收走」这条窗口整段关掉。
+    // 实测（`run-27543`，a3-shell,fat32-probe 档）：没有这一步时六个槽读成
+    // `没映射=2 映射在=false`、`aslot=None`，也就是探针早就 exit、页已经被收走；
+    // 近期 2563 跑里撞了 3 次（`run-25616`/`run-26837`/`run-27543`）。
+    if !crate::sched::held_of(t) {
+        crate::log_fatal!("sdkdemo: spawn_user_held 没把保持位置上（ADR-754）");
+        let _ = crate::sched::release_task(t);
+        let _ = crate::sched::terminate_task(t);
+        let _ = drain_reap();
+        return false;
+    }
     // 让它跑完（它自己 exit）。窗口给足：用户态要经时间片轮转才排到。
     let _ = crate::apic::with_interrupts(|| {
         crate::sched::wait_for_task(t, crate::clock::window_cycles(64))
     });
+    // **ADR-754 §3 的确定性抢占点**：探针已经 `exit`（`state=Free`），这里主动让出一次，
+    // 让 `reap` **必然**在这段窗口里扫到这一格——正常档被保持位挡下（下面的 `reapHeld`
+    // 差值 ≥1 就是"闸真咬住"的读数），负样本档（`fault-handshake-no-hold`）页当场被撤、
+    // 六个槽读成「没映射」。没有这一句，"红不红"取决于 tick 恰好落在哪，那又是一次
+    // 靠概率的取证——与 `t_l0_l1_mlp` 同一条纪律。
+    crate::sched::yield_now();
     // **必须显式收尾**：`sdkdemo` 自己 `exit(0)` 只让任务变 `Done`，
     // 而它装载时占的 VA 登记要到任务真正回收才放手。
     // 不收尾就会让**后面**的用例在装载时报
@@ -57,13 +81,29 @@ fn t_sdkdemo() -> bool {
 
     // 判据读**用户态信箱**（`.slots` 段）。
     //
-    // **为什么不读串口**：`spawn_user` 的第 3 参为 0 时这个任务**没有控制台句柄**，
+    // **为什么不读串口**：`spawn_user_held` 的第 3 参为 0 时这个任务**没有控制台句柄**，
     // 它写不了串口（实测 `跑到输出=false`）。而"结果"必须有一条不依赖句柄的路
     // ——hello 用的就是信箱（`user/hello` 的 `OFF_*` 三个槽），本用例沿用同一形状。
     //
     // 槽布局见 `user/sdkdemo/src/main.rs` 的 `SLOTS`：
     //   [0]=魔数 0x53444B31 · [1]=uid · [2]=gid · [3]=caps · [4]=dev · [5]=自洽
     let base = loaded.data_va;
+    // 读槽之前的现场：`held=true` 是「页还归这个槽」的凭据，`reapHeld` 是闸真咬住的计数。
+    // 这一行与 `t_l0_l1_mlp` 的同名快照同形，红了才回答得了「是页没了还是值不对」。
+    crate::log_info!(
+        "sdkdemo: 读槽前 t={} state={:?} runs={} mapped={} held={} reapHeld={}",
+        t,
+        crate::sched::state_of(t),
+        crate::sched::runs_of(t),
+        crate::mm::is_mapped(base),
+        crate::sched::held_of(t),
+        crate::sched::reap_held_skipped()
+    );
+    crate::log_info!(
+        "sdkdemo: 保持期 reapHeld={}→{}（差值即本槽被扫到的次数）",
+        reap0,
+        crate::sched::reap_held_skipped()
+    );
     // **读失败与值不对必须分开报**（ADR-225）：
     //
     // 原来这里是 `read_at(base).unwrap_or(0)` —— 那正是下面 76-81 行注释批评的写法。
@@ -81,6 +121,15 @@ fn t_sdkdemo() -> bool {
             "sdkdemo: 被拒分类 不在用户区={} 没映射={} 不共享={} 不可写={} 太长={} 映射在={}",
             nu, nm, ns, nw, tl, crate::mm::is_mapped(base)
         );
+        // **红了也要收场**：保持位不放掉，这一格就永远不会被 `reap` 收走（ADR-754 的闸
+        // 挡的是"收"，不是"调度"）——下一跑会少一格槽和一整份页，红一次变成红一片。
+        #[cfg(not(feature = "fault-sdkdemo-no-cleanup"))]
+        {
+            let _ = crate::sched::release_task(t);
+            let _ = crate::sched::terminate_task(t);
+            crate::sched::yield_now();
+            let _ = drain_reap();
+        }
         return false;
     }
     // **不再 `unwrap_or` 兜底**（硬约束 6）：读失败必须与「值不对」分开报。
@@ -96,25 +145,30 @@ fn t_sdkdemo() -> bool {
     let consistent = crate::user::read_at(base + 40);
     // **收尾必须在六个槽全读完之后**（BACKLOG §465）。
     //
-    // `terminate_task` 只把任务置 `Done`，而它装载时占的 VA 登记
-    // **要到异步 reaper 在 tick 上真正回收才放手**。原来的顺序是
-    // 「先 terminate、再读六个槽」⇒ 中间一次 tick 就把页还了，
-    // 于是 `base+0`（魔数）读得到、`base+8..40` 全部 `NotMapped`。
+    // 探针自己 `exit` 之后槽已经是 `Free`，页的归属只由 `reap` 决定；`reap` 现在被
+    // 保持位挡着（ADR-754），所以六个读在**保持期内**做完，收场再放行。
     //
-    // 实测（run-8430，a2-exec-bad 档）：五个地址在同一页，而页若没映射
-    // 连 `base+0` 也读不到 ⇒ **不是页表问题，是时间问题**。
+    // 历史（run-8430，a2-exec-bad 档）：「先 terminate、再读六个槽」时中间一次 tick
+    // 就把页还了，于是 `base+0`（魔数）读得到、`base+8..40` 全部 `NotMapped`——
+    // 五个地址在同一页，页若没映射连 `base+0` 也读不到 ⇒ 不是页表问题，是时间问题。
     //
-    // 这与 §366 是同一类：`fs_open.rs` 的注释写过「容器一被 reap，
-    // 它名下的页就还给分配器」，所以它在 `IF=0` 窗口里取快照。
-    // 这里六个读是纯读、无副作用，提前比关中断简单。
+    // 保持位是这条时间问题的**唯一**解法：既不改 `reap` 的其余判据，也不需要关中断
+    // （关中断只能压窗口、压不到零；ADR-754 §2 已经裁决过这个方向）。
     #[cfg(not(feature = "fault-sdkdemo-no-cleanup"))]
     {
+        // **ADR-754 的收场两步**：自退出的槽 `terminate_task` 返回 false（它已经是 `Free`），
+        // **只有 `release_task` 能放掉保持位**；放行之后真正的解映射仍发生在下一个
+        // 抢占点的 `reap` 里（ADR-027 不变）。反过来，探针若还活着，`terminate_task`
+        // 负责把它从队列里收干净——两步都做，槽才不会钉死在 `Free + held`。
+        let _ = crate::sched::release_task(t);
         let _ = crate::sched::terminate_task(t);
         crate::sched::yield_now();
         let _ = drain_reap();
     }
+    // `held` 也必须回到 false：保持位没放掉就是一笔漏账（下一跑这格永远收不掉）。
     let released = !crate::mm::is_reserved(loaded.image_lo)
-        && !crate::mm::is_mapped(loaded.entry);
+        && !crate::mm::is_mapped(loaded.entry)
+        && !crate::sched::held_of(t);
     // 五个槽全读到了，后面的判据才有意义。读不到时它单独红一格。
     let readable = uid.is_some()
         && gid.is_some()

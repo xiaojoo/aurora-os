@@ -41890,3 +41890,50 @@ S5 档 `run-27428.log`：`syncprobe=true`、`f96941->96941`、
 2. "加一道闸让竞态不可能发生"与"在同一把锁里把所有权转走"是两种写法。前者会**改变选址**
    （哪个槽可用），从而改变调度时序——这条 `t_elf_load_run` 的红就是这么来的；
    后者只收敛临界区，不动任何选择逻辑。能用后者就别用前者。
+## 2026-12-15 更正：`t_fat32`「两卷同哈希」不是偶发；真红是 `t_sdkdemo`（已按 ADR-754 修）
+
+**1) 那条偶发不存在——每一条红都来自三条注入行本身。**
+
+把 `build/` 里所有出现 `两卷同哈希=false` 的 `run-*.log`（529 个）逐条与矩阵日志对齐：
+能在矩阵里定位到的 51 条里、**50 条**属于三条宿主机注入行（剩下 1 条是 `run-061`/`matrix-wedge`
+的 `fault-handle-owner`，注入行成型之前的旧账）——
+`fat32-exec,fault-fat32-exec-byte`、`fat32-probe,fault-fat32-cluster-hi`、
+`a3-shell,fat32-probe,fault-a3-file-byte`。注入点是 `fat32-small.img` 的镜像偏移 **537190**
+（= LBA 1049 × 512 + 102），旧值 `0xA7`、新值 `0x5A`（`aurora.py` 的 `FAT_EXEC_BYTE_NEW`）。
+把那 512 字节与真值逐字节比对：**只差这一个字节**。
+
+所以此前「坏块不在 `fat32-small.img` / `fat32-wide.img` / 任何 fixtures 里」的结论只说明了一件事：
+宿主机扫的是**还原之后**的镜像，而红的那一跑读的是**注入之后**的镜像。单跑 55 次零复现同样
+不是观察者效应——单跑从来不注入那一格。三条注入行本来就是「判定级 FAIL(35)」的负样本
+（`aurora.py` 15478 行注释：「同一块卷上的 FAT 用例也会读到那一格，这与第 38 行同形」）。
+
+⇒ `t_fat32` 判据、两块卷、AHCI 读路径都没有缺陷；**没有偶发，也没有那个"坏块"**。
+这条线结案，`kernel/src/ktests/storage/fs.rs` 里的 `ChunkRec` 探针已撤回（未提交）。
+
+**2) `matrix-54` 那条真红是 `t_sdkdemo`（行名 `A3 shell执行argv命令并ps/free读数`）。**
+
+现场（`build/run-27543.log`）：`sdkdemo: 信箱魔数不对 读到=0x0 读成功=false`、
+`被拒分类 … 没映射=2 … 映射在=false`、`mm: 用户页无映射 va=0x100002000 aslot=None`。
+近期 2563 个 `run-*.log` 里这条签名出现 3 次（`run-25616`、`run-26837`、`run-27543`）。
+
+机理：探针写完 `.slots` 就 `SYS_EXIT`，槽变 `Free`；用例 `wait_for_task` 返回后才读六个槽，
+而**下一次 tick 的 `reap` 会在这段窗口里把地址空间还掉** ⇒ 页没了，六格读成「没映射」。
+`reap` 收一个自退出任务的地址空间是对的；错在**用例假设了「页会留到我读完」**。
+
+**改法**（`kernel/src/ktests/security/sdkdemo.rs`，用已有的 ADR-754 契约，不动 `sched`）：
+
+- `spawn_user` → `spawn_user_held`（建槽的同一次持锁里置位）；
+- 读槽前一次 `yield_now()`（ADR-754 §3 确定性抢占点），让 `reap` **必然**扫到这一格；
+- 收场 `release_task` + `terminate_task`（自退出的槽只有 `release_task` 放得掉保持位），
+  再 `yield_now` + `drain_reap`；`released` 判据补 `!held_of(t)`。
+
+读数：正向 `a3-shell,fat32-probe` **5/5 PASS(33)**、30.8–31.2s（`run-sdkrep-1..5`），
+每跑 `读槽前 state=Free runs=1 mapped=true held=true` + `保持期 reapHeld=2→3`
+（差值 1 = 这一格被 `reap` 扫到并跳过）；负样本
+`a3-shell,fat32-probe,fault-handshake-no-hold`（`run-274275`）：
+`spawn_user_held 没把保持位置上（ADR-754）` → `t_sdkdemo -> failed`；
+S3 行复验（`run-274281`）`判定=FAIL(35)` 与 `判=拒 原因=摘要不符` 均不变，同跑 `t_sdkdemo` 通过；
+`check` **56/56**（`build/check-59.log`）；整链 `matrix-55` **126 符合 / 1 不符合（127 行）**，唯一不符合是 `变体用时偏离中位数`（老账）。
+
+**教训**：内容级判据红了，先把两边各自的哈希打出来；但在本仓，先看那一跑**是不是注入行**
+——注入行的红是设计的一部分，把它当偶发追，会追到「镜像里找不到那个字节」这种死胡同。
