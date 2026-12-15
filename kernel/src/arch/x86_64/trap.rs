@@ -1505,9 +1505,13 @@ pub fn install_fastpath(slot: usize) -> bool {
         fn syscall_entry();
     }
     let addr = syscall_entry as usize as u64;
-    // STAR：[47:32]=SYSCALL 的 CS（内核代码 0x08）；[63:48]=SYSRET 的选择子基值（0x10）
-    // ⇒ CS = 0x10+0x10|3 = 0x23（用户代码）、SS = 0x10+0x08|3 = 0x1B（用户数据）
-    let star: u64 = (0x0008u64 << 32) | (0x0010u64 << 48);
+    // STAR：[47:32]=SYSCALL 的 CS（内核代码 0x08）；[63:48]=SYSRET 的选择子基值。
+    // 基值填 **0x13**（GDT 用户代码下标 0x10 带上 RPL3 两位），不是 0x10：
+    // Intel 的 SYSRET 会无条件把 CS/SS 的 RPL 置 3，但 AMD 的 SS.RPL 取自
+    // STAR[49:48]（AMD APM / SYSRET 差异）；基值 0x10 时 AMD 回用户态拿到
+    // SS=0x18 而不是 0x1b（KVM/AMD GitHub runner 实测）。0x13 在两家都得到
+    // CS=0x23、SS=0x1b，Linux 也用带 RPL3 的用户选择子填 STAR。
+    let star: u64 = (0x0008u64 << 32) | (0x0013u64 << 48);
     // SFMASK：TF|IF|DF|RF|AC。关 IF 由这一位给出（这条入口没有中断门替我们关）
     let sfmask: u64 = 0x100 | 0x200 | 0x400 | 0x10000 | 0x40000;
     // EFER.SCE（bit0）不打开的话 `syscall` 就是 #UD；NXE 之类保持原样
