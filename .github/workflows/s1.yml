@@ -150,6 +150,116 @@ jobs:
             build/run-*.log
             build/crash-*
 
+  repro-build:
+    # 阶段 0 / REQ-101：两条独立 runner（各自全新 VM、无缓存）构建同源码，
+    # 上传内核 ELF / 镜像 / 镜像文件清单三个 SHA-256 与 runner 标识，由第三条 job 对账。
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [a, b]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: x86_64-unknown-none
+          components: llvm-tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: fetch Limine BOOTX64.EFI (v11.4.1-binary, sha256 pinned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v11.4.1-binary https://github.com/limine-bootloader/limine.git .tools/limine-src
+          mkdir -p .tools/limine-bin
+          cp .tools/limine-src/BOOTX64.EFI .tools/limine-bin/BOOTX64.EFI
+          echo "333f7a69379b1f47e019be215885cdc078b9edd6e9255cbe2f706d6c5ec0ef06  .tools/limine-bin/BOOTX64.EFI" | sha256sum -c -
+      - name: fresh build (image)
+        shell: bash
+        run: python3 tools/aurora.py image
+      - name: record three sha256 + runner identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, platform, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          import esp_image
+          elf = Path("target/x86_64-unknown-none/debug/aurora-kernel")
+          img = Path("build/aurora.img")
+          def h(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+          data = img.read_bytes()
+          entries = esp_image.read_back(data[esp_image.ESP_START_LBA * esp_image.SECTOR:])
+          manifest = {k: hashlib.sha256(v).hexdigest() for k, v in sorted(entries.items())}
+          manifest_sha = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+          rec = {
+              "runner_name": os.environ.get("RUNNER_NAME", ""),
+              "runner_os": platform.platform(),
+              "kernel_sha256": h(elf),
+              "image_sha256": h(img),
+              "manifest_sha256": manifest_sha,
+              "image_file_digests": manifest,
+          }
+          Path("repro.json").write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          print(json.dumps({k: rec[k] for k in ("runner_name","kernel_sha256","image_sha256","manifest_sha256")}, indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repro-${{ matrix.leg }}
+          path: repro.json
+
+  repro-compare:
+    needs: repro-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: repro-a
+          path: repro-a
+      - uses: actions/download-artifact@v4
+        with:
+          name: repro-b
+          path: repro-b
+      - name: compare independent runners
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          a = json.load(open("repro-a/repro.json"))
+          b = json.load(open("repro-b/repro.json"))
+          print("runner A:", a["runner_name"], "|", a["runner_os"])
+          print("runner B:", b["runner_name"], "|", b["runner_os"])
+          assert a["runner_name"] != b["runner_name"], "两条腿落在同一 runner 上"
+          keys = ("kernel_sha256", "image_sha256", "manifest_sha256")
+          ok = True
+          for k in keys:
+              same = a[k] == b[k]
+              print(f"{k}: {a[k]} vs {b[k]} -> {'MATCH' if same else 'DIFF'}")
+              ok = ok and same
+          if not ok:
+              print("image_file_digests 差异:")
+              ma, mb = a.get("image_file_digests", {}), b.get("image_file_digests", {})
+              for name in sorted(set(ma) | set(mb)):
+                  if ma.get(name) != mb.get(name):
+                      print(" ", name, ma.get(name), mb.get(name))
+              raise SystemExit(1)
+          print("REQ-101 双 runner 可复现构建：三项 SHA-256 全部一致")
+          with open("repro-compare.md", "w", encoding="utf-8") as f:
+              f.write("# REQ-101 独立 runner 可复现构建对账\n\n")
+              f.write(f"- runner A: {a['runner_name']} / {a['runner_os']}\n")
+              f.write(f"- runner B: {b['runner_name']} / {b['runner_os']}\n")
+              f.write(f"- kernel_sha256: {a['kernel_sha256']}\n")
+              f.write(f"- image_sha256: {a['image_sha256']}\n")
+              f.write(f"- manifest_sha256: {a['manifest_sha256']}\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repro-compare
+          path: repro-compare.md
+
   kernel-check:
     runs-on: windows-latest
     steps:
