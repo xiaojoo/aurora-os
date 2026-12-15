@@ -41994,3 +41994,20 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 
 **教训**：换基线口径前后都要拿旧链的「本次最差」复算一遍候选名单（dup-quota 假候选就是这么
 发现的）；「少数派的快速崩溃」混进最低三分之一里会伪装成"快"。
+
+### 2026-12-16 s1 host-tests 在 Linux 上全红：doctest 名字里带路径分隔符（已修）
+
+- 现象：GitHub Actions 上 `s1` 自 12-14 晚（host-percpu 进基线后）起的每一次运行，
+  `host-tests` 都红在第 6 步 `python tools/gen_baseline_snapshot.py --check`
+  （前 5 步——24 包 cargo test——是绿的）；`miri` 则一直跑到 6 h 上限被取消。
+- 定位：云主机上装 1.99.1 克隆仓库复现，报 `baseline host_tests 漂移`：`count=1267`、
+  `by_crate` 逐包相等，只有 `names_sha256` 不同（Windows `02216b…` / Linux `9d90d8…`）。
+  逐包对哈希，只有 `host-percpu` 不同：它用 `#[path]` 引 `kernel/src/percpu.rs`，
+  那份代码里有一条 doctest，`cargo test -- --list` 打出的测试名带源文件路径——
+  Windows 是 `crates\host-percpu\src\..\..\..\kernel\src\percpu.rs - percpu_impl::PerCpu (line 52)`，
+  Linux 是 `crates/host-percpu/src/../../../kernel/src/percpu.rs - ...`。
+- 修：`gen_baseline_snapshot.py` 加 `canonical_test_name()`（`\` → `/`）再拼 `names`；
+  `docs/baseline-snapshot.json` 用 `--write` 重生成（`names_sha256` → `9d90d83c…`）。
+- 验证：Windows `--check` → `baseline ok: tests=1267 fuzz=6 checks=56`；
+  Linux（云主机，1.99.1）打同一补丁 → 同样 `baseline ok`；`aurora.py check` 56/56。
+- 未修：`miri` job 6 h 超时（12-01 时还是 44m48s 成功）——另账。

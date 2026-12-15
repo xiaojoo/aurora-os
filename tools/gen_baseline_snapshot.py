@@ -80,6 +80,18 @@ def run(args: list[str]) -> str:
     return proc.stdout
 
 
+def canonical_test_name(name: str) -> str:
+    """把测试名里 Rustdoc 输出的源文件路径统一成 `/` 分隔。
+
+    `#[path]` 引内核源码的宿主 crate（host-percpu 等）会带出一条 doctest，名字形如
+    `crates/host-percpu/src/../../../kernel/src/percpu.rs - percpu_impl::PerCpu (line 52)`。
+    rustdoc 按宿主分隔符拼路径：Windows 是 `\\`，Linux 是 `/`。名字要进
+    `names_sha256` 与宿主基线比对，不统一就会让同一份源码在 CI（Linux）与本地（Windows）
+    算出两个哈希——host-percpu 进基线后（2026-12-14 晚）s1 的 host-tests 全红就是这个原因。
+    """
+    return name.replace("\\", "/")
+
+
 def sha_names(names: list[str]) -> str:
     return hashlib.sha256("\n".join(sorted(names)).encode("utf-8")).hexdigest()
 
@@ -89,7 +101,7 @@ def host_tests(cargo: str) -> dict:
     names: list[str] = []
     for package in PACKAGES:
         out = run([cargo, "test", "-p", package, "--", "--list"])
-        current = [line[:-6] for line in out.splitlines() if line.endswith(": test")]
+        current = [canonical_test_name(line[:-6]) for line in out.splitlines() if line.endswith(": test")]
         by_crate[package] = len(current)
         names.extend(f"{package}::{name}" for name in current)
     ignored = 0
