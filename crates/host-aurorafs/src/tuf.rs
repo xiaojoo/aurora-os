@@ -1020,7 +1020,12 @@ fn verify_chain_core(
     Ok((verified, root_parts))
 }
 
-#[cfg(test)]
+// miri 下把整组 tuf 用例关掉：它们是纯安全代码（本文件 0 处 unsafe），miri 的
+// 借还/越界检查在这里没有可验的东西；而每条链要派生 512 个 Lamport 公钥格 +
+// 256 位验签，SHA-256 在解释器下一分钟起步（实测 good_chain 一条 ~180 s），
+// 45 条会把 CI 的 miri job 顶到 6 h 上限（12-15 起 s1 的 miri 一直超时）。
+// 与 host-initramfs/host-tcp 的 props 模块同一写法：cfg(all(test, not(miri)))。
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
 

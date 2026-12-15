@@ -42011,3 +42011,17 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 验证：Windows `--check` → `baseline ok: tests=1267 fuzz=6 checks=56`；
   Linux（云主机，1.99.1）打同一补丁 → 同样 `baseline ok`；`aurora.py check` 56/56。
 - 未修：`miri` job 6 h 超时（12-01 时还是 44m48s 成功）——另账。
+
+- 2026-12-16 s1 的 miri 6 h 超时：host-aurorafs 的 tuf/lamport 密码学用例在 miri 下分钟级（已修）
+  - 现象：s1 的 miri job 一直跑到 6h0m0s 被取消；12-01 成功那次整 job 44m48s。
+  - 定位：云主机（nightly 1.102.0 + miri sysroot）逐包实测：其余 8 包合计约 5 分钟；
+    host-aurorafs 是唯一慢源。新增的 `tuf::tests` 45 条（good_chain 单条 196s）与
+    `lamport::tests` 6 条（sign_then_verify 单条 117s）在解释器下分钟级累计；
+    两文件是纯安全代码（该 crate 0 处 unsafe），miri 的 UB 检查对它们没有可验对象。
+  - 修：`tuf.rs` / `lamport.rs` 的 `#[cfg(test)] mod tests` → `#[cfg(all(test, not(miri)))]`，
+    与 host-initramfs/src/tests.rs:121、host-tcp/src/tests.rs:196 的 props 模块同一写法。
+  - 验证：Windows `cargo test -p host-aurorafs` 188 passed；`gen_baseline_snapshot.py --check`
+    Windows/Linux 均 `baseline ok: tests=1267 fuzz=6 checks=56`；云主机
+    `MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test -p host-aurorafs`
+    137 passed / 0 failed（188-45-6），墙钟 55m37s（与 12-01 的 44m48s 同量级）。
+  - 未修：miri 整 job 仍约 1 小时（9 包串行）；未改 workflow，未缩 btree/lib 的 bit-flip 慢用例。

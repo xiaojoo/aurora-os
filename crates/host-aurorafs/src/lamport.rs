@@ -116,7 +116,10 @@ pub fn verify(
     Ok(())
 }
 
-#[cfg(test)]
+// 同 tuf.rs：纯安全代码（本文件 0 处 unsafe），miri 无可验；而 sign_then_verify
+// 一条在 miri 下就是分钟级（512 个 SHA-256 派生公钥 + 256 个验签）。
+// 宿主测试全量覆盖（6/6），miri 下整组不跑。
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
 
