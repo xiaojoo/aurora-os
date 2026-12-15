@@ -5905,8 +5905,12 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                             "auicalc: y2_red_kernel=", inject_key=False))
                     # **ADR-682：两个档同时开时，上面三次截图都是 `inject_key=False`**
                     # ⇒ `t_kbd_inject` 的窗口内没有按键 ⇒ 它在这个组合档**必红**。
-                    # 所以额外注入一次（只在同时带 `ps2-kbd` 时）。
-                    if "ps2-kbd" in _closure:
+                    # 所以额外注入一次 —— **只在同时带 `framebuffer` 时**：这个块的锚点
+                    # `fb: 图案就绪` 只有 framebuffer 档才会打，`ps2-kbd` 单档等它会等满
+                    # 60 s 锚点窗口，`_inject_thread.join(timeout=15)` 于是每跑白烧 15 s
+                    # （2026-12-16 实测：run-23287 内核内总用时 4.1 s、墙钟 22.1 s；
+                    # 12-09 ADR-684 把锚点改成 `fb: 图案就绪` 时漏了这个前提）。
+                    if "ps2-kbd" in _closure and "framebuffer" in _closure:
                         _inject_notes.extend(qmp_inject_and_shoot(
                             # ADR-684: the anchor must be the line just BEFORE
                             # t_kbd_inject starts -- that is "fb: pattern ready".
@@ -6236,6 +6240,16 @@ def check_serial_rx(log: str) -> list[str]:
 
 RUN_TIMES = BUILD / "run-times.tsv"
 
+# **2026-12-16 滚动基线窗口**：基线只看**最近 7 天**的样本（低三分之一中位数不变）。
+#
+# 为什么不再用「全部历史」：低三分之一中位数对**新增的慢样本免疫**——旧快样本
+# 永远占着名额，一次被接受的抬升就成了一条永久的红。实测 12-07 ADR-393 的
+# `t_user_sse`（sseprobe 每实例自旋 80M 次，handles 闭包全档 +≈9.5 s）与 12-09 的
+# AUI/heapprobe 用例把这些档的常态整体抬了 2–4 倍（`handles` 7.2→19.6 s），
+# matrix-55 的三条红全部来自那次抬升。主流做法是滚动窗口：老样本自然退出，
+# 基线跟着当下的常态走。
+PERF_WINDOW_DAYS = 7
+
 
 def run_times_read(since: str | None = None) -> dict[str, list[float]]:
     """读 `build/run-times.tsv`，返回 `{变体: [用时秒, ...]}`。
@@ -6261,6 +6275,28 @@ def run_times_read(since: str | None = None) -> dict[str, list[float]]:
         except ValueError:
             continue
         out.setdefault(parts[1], []).append(secs)
+    return out
+
+
+def run_times_read_verdicts(since: str | None = None) -> dict[str, list[tuple[str, float]]]:
+    """同 `run_times_read`，但把判定一起带出来：`{变体: [(判定, 秒), ...]}`。
+
+    给「基线只取该变体窗口内**多数派判定**的样本」用：少数派的快速崩溃不是快样本。
+    """
+    out: dict[str, list[tuple[str, float]]] = {}
+    if not RUN_TIMES.exists():
+        return out
+    for ln in RUN_TIMES.read_text(encoding="utf-8").splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 4:
+            continue
+        if since is not None and parts[0] < since:
+            continue
+        try:
+            secs = float(parts[3])
+        except ValueError:
+            continue
+        out.setdefault(parts[1], []).append((parts[2], secs))
     return out
 
 
@@ -14491,7 +14527,20 @@ def do_test(timeout: int) -> int:
     # 它红**不代表内核错**，代表这次宿主比该变体的常态慢了 3 倍以上。
     # 只看**本次整链**的样本（`_chain_t0` 在 `do_test` 开头记的）。
     _times = run_times_read(since=_chain_t0)
-    _all_times = run_times_read()
+    # 基线只看最近 `PERF_WINDOW_DAYS` 天的样本（滚动窗口，2026-12-16 起；原因见常量处）。
+    _perf_since = time.strftime('%Y-%m-%dT%H:%M:%SZ',
+                                time.gmtime(time.time() - PERF_WINDOW_DAYS * 86400))
+    # 基线再过滤一层：**只取该变体窗口内多数派判定的样本**。少数派的快速崩溃不是快样本
+    # —— 实测 `fat32-probe,handles,fault-handle-dup-quota` 窗口里 22 个 FAIL(20s 档) 夹着
+    # 6 个 EXCEPTION(2.7s，boot 期偶发 #DF)，最低三分之一中位数被拽到 2.9s ⇒ 21.3/2.9=7.3x
+    # 假候选。判定异常的样本在判定表里另有一行管，不该拿来定用时基线。
+    _all_times: dict[str, list[float]] = {}
+    for _v, _pairs in run_times_read_verdicts(since=_perf_since).items():
+        _cnt: dict[str, int] = {}
+        for _vd, _t in _pairs:
+            _cnt[_vd] = _cnt.get(_vd, 0) + 1
+        _mode = max(_cnt, key=lambda k: _cnt[k])
+        _all_times[_v] = [_t for _vd, _t in _pairs if _vd == _mode]
     _slow: list[str] = []
     _perf_lines: list[str] = []
     # §482：**期望 HANG 的变体不参与这项判定。**
@@ -14518,7 +14567,7 @@ def do_test(timeout: int) -> int:
         if _v in _EXPECT_HANG_VARIANTS:
             _perf_lines.append(f"{_v}: 期望 HANG（设计如此）⇒ 不参与用时偏离判定")
             continue
-        # **基线用全部历史**（样本多才稳），**本次看整链内最差那次**（不摊薄）。
+        # **基线用最近 `PERF_WINDOW_DAYS` 天的样本**（滚动窗口），**本次看整链内最差那次**（不摊薄）。
         _med = perf_median(_all_times, _v)
         _cur = max(_xs)
         if _med is None:
@@ -14553,7 +14602,8 @@ def do_test(timeout: int) -> int:
     perfrc = 33
     perflog = "\n".join(_perf_lines)
     print("=== 变体用时偏离中位数（裁决 C：把「慢」与「死锁」分开）===")
-    print(f"    整链校准：今天这一链比历史基线整体慢 {_cal:.2f}x（{len(_rows)} 个变体取中位数；"
+    print(f"    整链校准：今天这一链比近 {PERF_WINDOW_DAYS} 天基线整体慢 {_cal:.2f}x"
+          f"（{len(_rows)} 个变体取中位数；"
           f"红的条件 = 绝对 >{_SLOW_ABS:.1f}x 且 相对 >{_SLOW_REL:.1f}x 校准值）")
     for _ln in _perf_lines:
         print("    " + _ln)

@@ -41937,3 +41937,60 @@ S3 行复验（`run-274281`）`判定=FAIL(35)` 与 `判=拒 原因=摘要不符
 
 **教训**：内容级判据红了，先把两边各自的哈希打出来；但在本仓，先看那一跑**是不是注入行**
 ——注入行的红是设计的一部分，把它当偶发追，会追到「镜像里找不到那个字节」这种死胡同。
+
+### 2026-12-16 `变体用时偏离中位数` 收尾：`ps2-kbd` 锚点修回 + 7 天滚动基线（+多数派判定过滤）
+
+matrix-55 的唯一红行 `变体用时偏离中位数`（`ps2-kbd` 3.56x、`framebuffer` 3.03x、
+`block-notify,fault-notify-lock-rank` 3.58x 三连红，`fs-rw,virtio-blk` 3.07x 单链候选）
+归成两笔账：量具 bug 修回去，功能带来的常态抬升走显式 rebaseline（混合方案）。
+
+**一、`ps2-kbd` 的 +15 s 是量具 bug（修回去）**
+
+12-09 `e82203f`（ADR-684）把第二处 QMP 注入的锚点从 `kbd: 已开 IRQ=1` 改成
+`fb: 图案就绪`，但那个锚点**只有带 `framebuffer` 的档才会打**。`ps2-kbd` 单档里
+worker 等锚点等满 60 s 窗口，`finally` 的 `_inject_thread.join(timeout=15)`
+每跑白烧 15 s——`run-23287` 内核内总用时 4.1 s、墙钟 22.1 s，日志里根本没有 `fb:` 行。
+
+修法（`tools/aurora.py` 第二处注入）：判据改成
+`"ps2-kbd" in _closure and "framebuffer" in _closure`（ADR-684 的注释写的本来就是组合档）。
+单跑 `run --features ps2-kbd`（带 `AURORA_QEMU_QMP=4556`）：**PASS，用时 8.25 s**
+（`run-274420.log`；修前 22–24 s），`t_kbd_inject -> ok`、`kbd: 判据 收到=97`，
+QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s 等待。
+（不设 `AURORA_QEMU_QMP` 的 `run` 不发注入，`t_kbd_inject` 必红、随后 HANG 在
+`t_preempt_round_robin`——那是 `run-274419.log` 的环境问题：`test` 链里该环境变量恒在。）
+
+**二、其余 2–3 倍是 12-07/12-09 两次功能加入的常态抬升（显式 rebaseline：滚动窗口）**
+
+`134f88a`（ADR-393 `t_user_sse`：sseprobe 每实例自旋 80M 次，handles 闭包全档 ≈+9.5 s）
+与 12-09 的 AUI/heapprobe 把常态抬了 2–4 倍（`handles` 7.2→19.6 s）。旧口径「**全历史**的
+最低三分之一中位数」对新增慢样本免疫——旧快样本永远占着名额，于是这几条红永久成立。
+现在基线只取**最近 7 天**的样本：`PERF_WINDOW_DAYS = 7`，`run_times_read(since=…)`，
+窗口起点 = `now - 7d` 的 UTC 串；打印文案改「近 7 天基线」。
+
+**三、窗口一开就暴露的第二个洞：少数派判定样本不是快样本**
+
+7 天窗口下 `fat32-probe,handles,fault-handle-dup-quota` 变成 7.32x 候选
+（本次 21.3 s / 基线 2.9 s）：窗口里 22 个 FAIL(20 s 档) 夹着 6 个 EXCEPTION(2.65–2.99 s)
+——那 6 个是 boot 期偶发 `unexpected vector=8`（#DF）早崩（`run-23299.log` 等，独立缺陷，另账），
+不是"快"。⇒ 基线再多一层过滤：**只取该变体窗口内多数派判定的样本**
+（新增 `run_times_read_verdicts`：把每条样本的判定一起带出来，按变体取众数）。
+过滤后同 49 个变体 7 天窗口复算：`flagged=[]`、整链校准 1.07x
+（三条旧红档新基线：`ps2-kbd` 22.2 / `framebuffer` 19.1 / `lock-rank` 14.1 /
+`fs-rw,virtio-blk` 29.1 / `normal` 7.7）。
+
+**读数**
+
+- `aurora.py check` **56/56**（`build/check-61.log`）。
+- 整链 `matrix-56`：**123 符合 / 4 不符合（127 行）**。关键行 `变体用时偏离中位数`
+  **PASS(rc=33) -> 符合**（整链校准 1.06x，47 变体；`ps2-kbd` 本次最差 8.3 s / 基线 22.2 s =
+  0.37x，`framebuffer` 1.11x、`lock-rank` 1.01x、`fs-rw,virtio-blk` 1.09x，无偏慢行；
+  `build/perf-prev.json` 被这一链自然清成 `[]`）。
+- 4 条不符合都不是本改动的账：3 条 `NO-BUILD`（`initramfs newc只读…` / `initramfs跳过对齐…` /
+  `FAT16合成卷…`）是 cargo `error while writing ThinLTO key data: 另一个程序正在使用此文件 (os error 32)`
+  （`matrix-56.log` 542008 / 714181 / 1163247）；1 条 `A2越界argv被校验拒` 是已知偶发 HANG
+  （§472，`a2-exec-bad`）。删 `target\x86_64-unknown-none\debug\incremental`（14.12 GB）
+  后逐档单跑复验全对：`initramfs-probe` PASS 7.8 s、`initramfs-probe,fault-initramfs-no-align`
+  FAIL(35) 8.6 s、`fat16-probe` PASS 7.6 s、`a2-exec-bad` PASS 19.0 s（`build/run-recheck-*.log`）。
+
+**教训**：换基线口径前后都要拿旧链的「本次最差」复算一遍候选名单（dup-quota 假候选就是这么
+发现的）；「少数派的快速崩溃」混进最低三分之一里会伪装成"快"。
