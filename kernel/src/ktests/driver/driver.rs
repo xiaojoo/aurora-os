@@ -1,6 +1,8 @@
 //! PCI/AHCI/IRQ/串口与 DriverCtx 用例（T0.1 纯搬移）。
 
-use crate::arch::x86_64::{apic, cpu, smp, trap};
+use crate::arch::x86_64::{apic, smp, trap};
+#[cfg(feature = "irq-affinity-probe")]
+use crate::arch::x86_64::cpu;
 use crate::{acpi, ahci, boot_guard, driver, hw, irq, mm, pci, resource};
 use crate::ktest;
 
@@ -226,7 +228,6 @@ fn t_pci_config() -> bool {
     let mut sizing_ok = false;
     let mut sized_bounds_ok = false;
     let mut cmd_ok = false;
-    let mut abar_size = 0u64;
     if let Some(hba) = pci::first_of_triple(0x01, 0x06, 0x01) {
         let (b, dv, f) = hba.bdf_str();
         let cmd_before = hba.cfg32(0x04);
@@ -249,7 +250,7 @@ fn t_pci_config() -> bool {
         let is_ahci = hba.class() == 0x01 && hba.subclass() == 0x06 && hba.progif() == 0x01;
         let bar5_before = hba.mem_bar(5);
         let sized = hba.size_mem_bar(5);
-        abar_size = sized.size;
+        let abar_size = sized.size;
         restore_ok = sized.restored;
         sizing_ok = is_ahci && sized.size != 0 && bar5_before.is_some();
         // 尺寸不是读来好看的：按它建区间，最后一格必须读得到、越过一格必须被拒
@@ -1938,7 +1939,7 @@ fn t_irq_ahci() -> bool {
     // ⑦ 分账与总账同数。这条不是装饰：只有"谁在服务"那本分账能对上总账，
     //    第 ⑥ 格与亲和性那一跑里的分账读数才许拿去当证据（BACKLOG 73f）。
     let isr_split = ahci::isr_entry_by_cpu();
-    let (race_split, race_max_split) = ahci::race_by_cpu();
+    let (race_split, _race_max_split) = ahci::race_by_cpu();
     let split_ok = isr_split.iter().sum::<usize>() == ahci::isr_entry()
         && race_split.iter().sum::<usize>() == ahci::race_stats().0;
     crate::log_info!(

@@ -1,7 +1,7 @@
 //! APIC 定时器、PIC 屏蔽与时钟标定用例（T0.1 纯搬移）。
 
-use crate::arch::x86_64::{apic, cpu, trap};
-use crate::{acpi, arch, clock};
+use crate::arch::x86_64::{apic, trap};
+use crate::{acpi, clock};
 use crate::{calibrate_clock_once};
 use crate::ktest;
 

@@ -303,7 +303,7 @@ pub fn write_bytes(bytes: &[u8]) -> usize {
 }
 
 /// 控制台写出（指定会话）：串口字节流**一字不差**地写出去，镜像只进这个会话的环。
-pub fn write_bytes_sid(sid: usize, bytes: &[u8]) -> usize {
+pub fn write_bytes_sid(_sid: usize, bytes: &[u8]) -> usize {
     let guard = acquire_line();
     if !guard.held {
         return 0;
@@ -319,7 +319,7 @@ pub fn write_bytes_sid(sid: usize, bytes: &[u8]) -> usize {
     // 只旁挂**真写出去的那一截**（`done`），串口因背压少写的字节不该在画面上假装存在。
     // S6p：进的是**这个会话**的环。
     #[cfg(feature = "framebuffer")]
-    mirror_bytes_sid(sid, &bytes[..done]);
+    mirror_bytes_sid(_sid, &bytes[..done]);
     done
 }
 

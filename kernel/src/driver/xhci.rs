@@ -701,10 +701,8 @@ pub fn run_device(dev: &crate::bus::pci::Dev) -> Result<RunReading, RunError> {
     }
     let usbsts_after_run = ctx.read32(mmio, sts_off).map_err(|_| RunError::Io)?;
     let usbcmd_after_run = ctx.read32(mmio, cmd_off).map_err(|_| RunError::Io)?;
-    // DMA 句柄**故意泄漏**（不 release）：控制器在跑，环必须一直有效。
-    // 这与 NVMe 同一条：设备活着，缓冲就得活着。
-    core::mem::forget(ring);
-    core::mem::forget(dcbaa);
+    // DMA 映射由 DriverCtx 台账持有（DmaHandle 是 Copy POD，无 Drop）；控制器在跑，
+    // 不调用 release_dma，环与 DCBAA 随台账一直有效（与 NVMe 同一条）。
     let _ = DriverError::Io;
     Ok(RunReading {
         cap: cap_read,
@@ -879,9 +877,8 @@ pub fn setup_event_ring(dev: &crate::bus::pci::Dev) -> Result<EventRingReading, 
     ctx.write32(mmio, rt + RT_IMAN, iman | IMAN_IE).map_err(|_| EventRingError::Io)?;
     let iman_after = ctx.read32(mmio, rt + RT_IMAN).map_err(|_| EventRingError::Io)?;
     let erstsz_after = ctx.read32(mmio, rt + RT_ERSTSZ).map_err(|_| EventRingError::Io)?;
-    // DMA 故意泄漏：事件环必须一直有效（与 ADR-211 同一条）。
-    core::mem::forget(seg);
-    core::mem::forget(erst);
+    // DMA 映射由 DriverCtx 台账持有（DmaHandle 是 Copy POD，无 Drop）；事件环与 ERST 表
+    // 不调用 release_dma，随台账一直有效（与 ADR-211 同一条）。
     Ok(EventRingReading {
         rt_offset: rt,
         ring_bus: seg_bus,

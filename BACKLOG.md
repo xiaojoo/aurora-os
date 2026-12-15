@@ -42044,3 +42044,13 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
   镜像文件清单三个 SHA-256 一致；REQ-101 勾 [x]，证据
   docs/release/evidence/REQ-101-repro-build.md。
 - 余：整条 QEMU 127 行矩阵进 CI；跨 OS 夹具字节差异；内核 warnings 清零；首个 tag。
+## 2026-12-16 内核 cargo check 警告清零
+
+- 内核默认档警告 1200 → 0：crate 根 `#![allow(dead_code)]`（多 feature 档按 Linux Rust
+  lint 指南统一放行 1017 条死代码）；host-initramfs/host-tcp 文档补齐；未用导入/变量、
+  废弃 `fetch_update`→`try_update`、多余 unsafe、`mem::forget` Copy 值等逐项清理；
+  8 个 user crate 去掉非根 `[profile.*]`。
+- 同步 unsafe 登记表 total 671→666（U2 162→158、U4 77→76）与 check-fat32-ports 锚点。
+- 验证：cargo check 0 warnings；aurora.py run PASS 8.9s；aurora.py check 56/56 RC=0。
+- 余：user 工作区 test 构建约 637 条警告未清（不在内核目标）；QEMU 127 行矩阵进 CI；
+  首个 tag。

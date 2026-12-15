@@ -3,6 +3,7 @@
 //! 门控条件逐条照搬自重构前的 `ktests/mod.rs`——它决定这一档编译哪些用例，
 //! 改它等于改判定表覆盖的用例集。
 
+#[cfg(feature = "hda")] // 本文件唯一注册项 KT_HDA_A1 在 hda 档
 use crate::ktest;
 
 mod acpi;

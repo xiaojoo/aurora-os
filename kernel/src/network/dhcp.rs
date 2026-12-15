@@ -2,7 +2,7 @@
 
 
 
-use crate::network::eth::{NET_DST, NET_TX_MAX, frame_hash};
+use crate::network::eth::{NET_DST, NET_TX_MAX};
 use crate::network::ipv4::{ip_cksum};
 use crate::network::NetError;
 

@@ -744,12 +744,10 @@ pub fn probe_device(dev: &crate::bus::pci::Dev) -> Option<(&'static str, ProbeOu
     // 先把表项快照到栈上再出锁：`(e.probe)(dev)` 会调 `driver::alloc_mmio`，
     // 而那一步要取 `TABLE` —— 与本表**同 rank(45)**。持锁调用就是同 rank 嵌套 ⇒ 当场 L4。
     // `DriverEntry` 是 `Copy`，8 个槽整个复制进栈只是一个 8×24 字节的 memcpy。
-    let mut buf: [Option<DriverEntry>; MAX_DRIVERS] = [None; MAX_DRIVERS];
-    let n = {
+    let (buf, n) = {
         let mut g = REGISTRY.lock();
         let r = g.get();
-        buf = r.entries;
-        r.n
+        (r.entries, r.n)
     };
     for e in buf[..n].iter().flatten() {
         if !e.rule.matches(dev) {

@@ -393,7 +393,7 @@ U2 = 10
 # `&[*const MemmapEntry]`，由禁改区 `mm` 定死"。但形状动不了不等于解引用动不了——
 # `PtrArray::new(slice.as_ptr(), slice.len())` 只存值不解引用，把"元素是指针、
 # 长度由响应给出、内存在内核生命周期内稳定"收进第二十七片那个类型即可。
-total = 671
+total = 666
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -447,14 +447,14 @@ U1 = 146
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
-U2 = 162
+U2 = 158
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
 # 第十九片：driver/ahci 4 → 0（见上）。
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
-U4 = 77
+U4 = 76
 U5 = 233
 U6 = 51
 
@@ -650,11 +650,13 @@ U2 = 5
 # 本函数刚建好的映射，不来自外部输入。
 [modules."memory/mm"]
 U1 = 8
+# 2026-12-16：`&raw const __text_start/__rodata_end/__data_start/__bss_end` 四处取链接器
+# 符号地址不再需要 unsafe 块（raw borrow 现在是安全操作）⇒ U2 67 → 63。
 # ADR-760 第三十八片：90 → 67。见 `[crate.aurora-kernel]` 的 total 注释。
 # 剩下 67 处的分布：`map_shared` / `aspace_map_huge` / `take_over` / `frame_put` 这些
 # **自己就在搬物理地址**的地方仍是主体；`cow_try_for_root` 7 → 2（换叶子那几条合并成
 # 一次 `leaf.set`），`walk_leaf_in` 6 → 1，`set_leaf_in` 3 → 0，`clear_leaf` 2 → 1。
-U2 = 67
+U2 = 63
 U4 = 9
 
 [modules."memory/vmo"]
@@ -746,7 +748,7 @@ U1 = 2
 # 那两处第六片就迁了，这张表是漏的。剩 5 处：两把锁各一个 `unsafe impl Sync`
 # （本质需要）+ 两个 `get_mut` 形态 + `OpenSpinLock::drop` 里那次 store。
 U1 = 2
-U4 = 5
+U4 = 4
 
 # ADR-760 第六片新增：`Once<T>`（启动期写一次、之后无锁读）。
 # 3 处 = `unsafe impl Sync`（U4）+ `assume_init_ref`（U2）+ `MaybeUninit::write`（U2）。

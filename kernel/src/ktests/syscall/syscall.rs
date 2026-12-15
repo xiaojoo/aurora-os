@@ -1,10 +1,9 @@
 //! syscall 指针校验、copy_user 与快路径用例（T0.1 纯搬移）。
 
-use crate::arch::x86_64::{apic, cpu, trap};
-use crate::{acpi, arch, mm, sched, sync, tsc, user};
+use crate::arch::x86_64::{apic, trap};
+use crate::{acpi, mm, sched, tsc, user};
 use crate::ktests::common::{HELLO_ELF, P7_CALLS, drain_reap};
 use crate::ktest;
-use core::sync::atomic::{Ordering};
 
 /// 一轮实验的读数。`base` = 可写段的页基址（`.slots` 就在那一页的开头），
 /// `stack_top` 用来算**这个任务自己的** guard 页，`state` 是窗口结束、回收等完之后槽位的状态。

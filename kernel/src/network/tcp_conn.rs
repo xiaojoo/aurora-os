@@ -595,7 +595,6 @@ fn handle_data_or_fin(st: &mut ConnState, seg: &Segment<'_>) -> Reaction {
     // **为什么用 `on_ack_with_sack` 而不是 `on_ack`**：`seg.sacked` 已经解出来了（ADR-379），
     // 丢掉它等于白算。
     if seg.is_ack() {
-        use host_tcp::cc::CongestionOps;
         let una = st.cc.snd_una();
         // 合法区间：`una <= ack <= snd_nxt`
         if !host_tcp::seq_lt(st.snd_nxt, seg.ack) && !host_tcp::seq_lt(seg.ack, una) {
@@ -788,7 +787,6 @@ impl ConnState {
     /// **为什么要钳位**：`connect()` 时 `snd_nxt == iss` 而 `snd_una == iss+1`，
     /// 差值是 -1。那是 SYN 占一格的正常形状，不是错误。
     pub fn in_flight(&self) -> u32 {
-        use host_tcp::cc::CongestionOps;
         let una = self.cc.snd_una();
         let d = self.snd_nxt.wrapping_sub(una);
         if d > 0x8000_0000 { 0 } else { d }

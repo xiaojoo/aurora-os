@@ -1133,10 +1133,10 @@ pub fn take_over(info: &limine::BootInfo, cont: extern "C" fn(usize) -> !, arg: 
     //    ExecutableAndModules 项，不能靠 VA - hhdm 反推。
     //    下取整用掩码：`align_up(x)-4096` 对本来已对齐的地址会多退一页，
     //    整张映射就错开一页（表现为切换后无声挂死）。
-    let img_lo = (unsafe { &raw const __text_start } as u64) & !(PAGE as u64 - 1);
-    let split = align_up(unsafe { &raw const __rodata_end } as u64, PAGE as u64);
-    let data_lo = (unsafe { &raw const __data_start } as u64) & !(PAGE as u64 - 1);
-    let img_hi = align_up(unsafe { &raw const __bss_end } as u64, PAGE as u64);
+    let img_lo = ((&raw const __text_start) as u64) & !(PAGE as u64 - 1);
+    let split = align_up((&raw const __rodata_end) as u64, PAGE as u64);
+    let data_lo = ((&raw const __data_start) as u64) & !(PAGE as u64 - 1);
+    let img_hi = align_up((&raw const __bss_end) as u64, PAGE as u64);
     // 判据用镜像自己的 VA 跨度：那条区间的长度必须装得下它（见函数文档）。
     let img_span = img_hi.checked_sub(img_lo).ok_or(MmError::InvalidAddress)?;
     let image_phys = exec_region_phys_base(img_span).ok_or(MmError::InvalidAddress)?;
@@ -4230,7 +4230,6 @@ pub fn phys_free_pages(base_page: u64, n: usize, owner: ModuleId) {
         if let Err(e) = phys_free(pa, 0, owner) {
             // 归还失败是 L4（同页可能被两个所有者持有）——与 OwnedFrames::drop 的处置一致。
             free_violation(e, pa, owner);
-            return;
         }
         k += 1;
     }

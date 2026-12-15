@@ -8,14 +8,34 @@
 //! * `on_timeout`：只重传**最老**的一段（RFC 6298 (5.4)）；`tries` 超限返回 `GiveUp`。
 use crate::{seq_gt, seq_le, seq_lt};
 
+/// 单段最大重传次数；超过即判连接死亡。
 pub const MAX_TRIES: u8 = 6; // 与 ADR-203 的 RETX_MAX_TRIES 同值，接入时须保持一致
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PushError { Full }
+/// `RetxQueue::push` 的失败原因。
+pub enum PushError {
+    /// 队列已满（最多 N 段在途）。
+    Full,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Seg { pub seq: u32, pub len: u32, pub flags: u8, pub sent_us: u64, pub tries: u8, pub pid: u16 }
+/// 一段已发送但未确认的数据记录。
+pub struct Seg {
+    /// 段的起始序号。
+    pub seq: u32,
+    /// 段的字节长度。
+    pub len: u32,
+    /// TCP 标志位。
+    pub flags: u8,
+    /// 首次发送时刻（µs）。
+    pub sent_us: u64,
+    /// 已重传次数（Karn 算法：>0 不产 RTT 样本）。
+    pub tries: u8,
+    /// 所属进程/端口标识（由调用方约定）。
+    pub pid: u16,
+}
 
+/// 重传定时器到点后的动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Timeout {
     /// 没有未确认段。
@@ -26,6 +46,7 @@ pub enum Timeout {
     GiveUp,
 }
 
+/// 一次 ACK 处理的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct AckResult {
     /// 本次 ACK 推进了 `snd_una` 吗。
@@ -37,6 +58,7 @@ pub struct AckResult {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 定长 N 段的环形重传队列。
 pub struct RetxQueue<const N: usize> {
     q: [Seg; N],
     head: usize,
@@ -46,8 +68,11 @@ pub struct RetxQueue<const N: usize> {
 const EMPTY: Seg = Seg { seq: 0, len: 0, flags: 0, sent_us: 0, tries: 0, pid: 0 };
 
 impl<const N: usize> RetxQueue<N> {
+    /// 构造空队列。
     pub const fn new() -> Self { RetxQueue { q: [EMPTY; N], head: 0, len: 0 } }
+    /// 队列中未确认段数。
     pub fn len(&self) -> usize { self.len }
+    /// 队列是否为空。
     pub fn is_empty(&self) -> bool { self.len == 0 }
     fn at(&self, i: usize) -> &Seg { &self.q[(self.head + i) % N] }
     fn at_mut(&mut self, i: usize) -> &mut Seg { let k = (self.head + i) % N; &mut self.q[k] }
@@ -55,6 +80,7 @@ impl<const N: usize> RetxQueue<N> {
     /// 最老未确认段的 seq（= snd_una 的上界提示）；空队列 None。
     pub fn oldest(&self) -> Option<Seg> { if self.len == 0 { None } else { Some(*self.at(0)) } }
 
+    /// 登记一段新发出的数据；队列满返回 `Err(Full)`。
     pub fn push(&mut self, seq: u32, len: u32, flags: u8, now_us: u64, pid: u16) -> Result<(), PushError> {
         if self.len == N { return Err(PushError::Full); }
         let k = (self.head + self.len) % N;

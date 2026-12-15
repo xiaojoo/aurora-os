@@ -17,7 +17,9 @@
 //! - **计数读数**（`proc_count`/`job_count`）也不取锁：用例收尾的扫描（`main.rs::finish_sweep`）
 //!   按 ADR-069 是"只读快照、不拿锁"的，为此两张表的 `used` 都是 `AtomicBool`。
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering, AtomicU64, AtomicUsize};
+#[cfg(feature = "handles")]
+use core::sync::atomic::AtomicU8;
 use crate::mm;
 
 pub const MAX_PROCESSES: usize = 32768;

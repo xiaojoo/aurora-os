@@ -5,7 +5,11 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 671 处。U1 146 · U2 162 · U3 2 · U4 77 · U5 233 · U6 51
+总计 666 处。U1 146 · U2 158 · U3 2 · U4 76 · U5 233 · U6 51
+
+> **2026-12-16（内核警告清零）：** `memory/mm` 4 处 `unsafe { &raw const __text_* }` 去掉冗余 unsafe 块
+> （U2 67 → 63），`sync/mod` `OpenSpinLock::drop` 的原子 store 不再包 unsafe（U4 5 → 4）；
+> 总计 671 → 666。
 
 > **2026-12-15（ADR-760 第四十六片）：`boot/limine` 9 → 7（U2 7 → 5），总计 686 → 684。**
 > 收的是 memmap 那两张表：`read_initrd` 的包含判定与 `framebuffer_memmap` 原来各留一处
@@ -981,10 +985,6 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 | U2 | 779 | `unsafe { core::slice::from_raw_parts_mut(p as *mut VaReservation, MAX_VA_RESERVATIONS) } }` |
 | U2 | 803 | `unsafe { let p = va as *mut VaReservation; for i in 0..MAX_VA_RESERVATIONS {` |
 | U2 | 1097 | `let e = unsafe { &*p }; if n >= MAX_REGIONS { return Err(MmError::Unsupported);` |
-| U2 | 1136 | `let img_lo = (unsafe { &raw const __text_start } as u64) & !(PAGE as u64 - 1); let split = align_up(unsafe { &raw const __rodata_end } as u64, PAGE as u64); let data_lo = (unsafe { &raw const __data_start } as u64) & !(PAGE as u64 - 1);` |
-| U2 | 1137 | `let split = align_up(unsafe { &raw const __rodata_end } as u64, PAGE as u64); let data_lo = (unsafe { &raw const __data_start } as u64) & !(PAGE as u64 - 1); let img_hi = align_up(unsafe { &raw const __bss_end } as u64, PAGE as u64);` |
-| U2 | 1138 | `let data_lo = (unsafe { &raw const __data_start } as u64) & !(PAGE as u64 - 1); let img_hi = align_up(unsafe { &raw const __bss_end } as u64, PAGE as u64); // 判据用镜像自己的 VA 跨度：那条区间的长度必须装得下它（见函数文档）。` |
-| U2 | 1139 | `let img_hi = align_up(unsafe { &raw const __bss_end } as u64, PAGE as u64); // 判据用镜像自己的 VA 跨度：那条区间的长度必须装得下它（见函数文档）。 let img_span = img_hi.checked_sub(img_lo).ok_or(MmError::InvalidAddress)?;` |
 | U1 | 1178 | `unsafe { core::arch::asm!( "call mm_relocate",` |
 | U2 | 1227 | `let f: fn() -> Option<u16> = unsafe { core::mem::transmute(v as usize) }; f() }` |
 | U4 | 1252 | `let t = unsafe { &*ASPACES.0.get() }; for (i, e) in t.items.iter().enumerate() { if e.used && e.pml4 != 0 && (e.pml4 & !(PAGE as u64 - 1)) == root {` |
@@ -1209,7 +1209,6 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 | U4 | 634 | `unsafe impl<T: Send> Sync for IrqSpinLock<T> {} /// SAFETY: 与 `IrqSpinLock` 同一理由 —— `locked` 是原子量；`data` 只在 `OpenGuar…` |
 | U4 | 637 | `unsafe impl<T: Send> Sync for OpenSpinLock<T> {}` |
 | U4 | 660 | `unsafe { &mut *self.lock.data.get() } } }` |
-| U4 | 671 | `unsafe { self.lock.locked.store(0, Ordering::Release) }; restore_flags(self.flags); }` |
 | U1 | 685 | `unsafe { core::arch::asm!( "pushfq",` |
 | U1 | 718 | `unsafe { core::arch::asm!("push {r}", "popfq", r = in(reg) f) }; }` |
 

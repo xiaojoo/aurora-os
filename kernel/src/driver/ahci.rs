@@ -1593,12 +1593,11 @@ fn start_port(num: u8) -> Result<Port, AhciError> {
     // `ST` 还没置起的时候就把旗子立起来，第一条命令就会把上一条的余温当成自己的回执。
     // 认领没成功（`irq` 是 None）就不开：那时候开一位只会攒下没人清的挂起位。
     let claimed = irq_handle().is_some();
-    let mut ie_back = 0u32;
     if claimed {
         let off = port_off(num, P_IE);
         let ie = r32(off)?;
         w32(off, ie | 1)?;
-        ie_back = r32(off)?;
+        let ie_back = r32(off)?;
         crate::log_info!(
             "ahci: 认领 口{} PxIE 写={:#010x} 读回={:#010x} 那一位={} IS残留={:#010x}",
             num, ie | 1, ie_back, (ie_back >> 0) & 1, r32(port_off(num, P_IS))?
@@ -2317,7 +2316,7 @@ pub fn async_submit(num: u8, lease: u32, lba: u64, count: u16, write: bool) -> R
             recover_for_issue(num);
             attempt = issue_transfer_phased(num, lba, count, write);
         }
-        let (issued, pending_error) = match attempt {
+        let (_issued, pending_error) = match attempt {
             Ok(issued) => (issued, None),
             Err(IssueFailure::BeforeIssue(error)) => return Err(error),
             Err(IssueFailure::AfterIssue { error, issued }) => {
@@ -2336,7 +2335,7 @@ pub fn async_submit(num: u8, lease: u32, lba: u64, count: u16, write: bool) -> R
         #[cfg(feature = "fault-ahci-async-wait")]
         {
             st.wait_calls += 1;
-            let _ = wait_settled(issued.ci, issued.d2h, issued.tfd_off);
+            let _ = wait_settled(_issued.ci, _issued.d2h, _issued.tfd_off);
         }
         Ok(local_id)
     })?

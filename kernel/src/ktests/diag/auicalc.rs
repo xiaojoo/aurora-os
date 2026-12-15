@@ -628,7 +628,6 @@ fn t_auicalc_executes() -> bool {
     // 没有 `ps2-kbd` 的档没有事件源 ⇒ 这一格不适用（true），而不是失败。
     // **用运行时判断而不是 `#[cfg]`**：后者在函数体内对 `let` 的求值顺序有坑。
     let has_kbd_source = cfg!(feature = "ps2-kbd");
-    let has_kbd_source = cfg!(feature = "ps2-kbd");
     let w4 = if has_kbd_source { handled >= 3 } else { true };
     // **ADR-508：第五条 W 判据 —— 鼠标点击真的被处理了。**
     //

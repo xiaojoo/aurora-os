@@ -22,6 +22,7 @@
 //! 内核自报「我收到了 'a'」与「宿主机真的按了 'a'」也是两件事。
 //! 第二台仪器在这里不是加分项，是**唯一能证明通路真的通**的东西。
 
+#[cfg(any(feature = "framebuffer", feature = "ps2-kbd", feature = "fbcon-live", feature = "handles"))]
 use crate::ktest;
 
 /// **判据：显示类用例不许把像素留在真实显存里**（2026-12-05，用户第五次反馈）。

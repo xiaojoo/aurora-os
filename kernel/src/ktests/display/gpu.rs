@@ -125,7 +125,7 @@ ktest!(KT_GPU_MODE, t_gpu_mode);
 ///
 /// **负样本（外部）**：把 QEMU 的 `-vga none` 打开 ⇒ 第 1 格红。
 fn t_gpu_probe() -> bool {
-    use crate::display::gpu::{probe_device, probe_first, GpuKind, GpuProbeError};
+    use crate::display::gpu::{probe_device, GpuKind, GpuProbeError};
     let mut ok = true;
 
     // ① 找设备

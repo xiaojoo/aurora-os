@@ -1603,6 +1603,7 @@ pub fn send_raw(frame: &[u8]) -> Result<Frame, VirtioError> {
 // 下面这些 `pub use` 是**对外承诺的路径**（`virtio::NET_FRAME_BYTES` 这类），
 // 判定表与 ktest 的调用点因此一字不改——搬动时改调用点容易连带改日志文本，
 // 而判定表第 32/33 行按 `net: 帧 seq=…` 这类中文锚点匹配，改文本会让判据静默读成零条。
+#[allow(unused_imports)] // 默认档无调用点，net/handle 等特性档经 virtio:: 路径引用（兼容重导出）
 pub use crate::network::proto::{
     ARP_FRAME_BYTES, ARP_HTYPE_ETH, ARP_LEN, ARP_PTYPE_IPV4,
     ARP_REPLY, ARP_REQUEST, ARP_TABLE_MAX, ArpReply,

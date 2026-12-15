@@ -9,6 +9,7 @@
 //! 3. RTO 后 [`Scoreboard::on_timeout`] 清空全部块（RFC 2018 §5：对端可能 renege）。
 use crate::{seq_le, seq_lt};
 
+/// 发端 SACK scoreboard 固定槽位数。
 pub const SB_SLOTS: usize = 16;
 /// 带时间戳选项时最多 3 块，否则 4 块（RFC 2018 §3）。
 pub const MAX_BLOCKS: usize = 4;
@@ -16,7 +17,13 @@ pub const MAX_BLOCKS: usize = 4;
 pub const RX_SLOTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct Block { pub l: u32, pub r: u32 }
+/// SACK 块：半开序号区间 `[l, r)`。
+pub struct Block {
+    /// 左端（含）。
+    pub l: u32,
+    /// 右端（不含）。
+    pub r: u32,
+}
 
 impl Block {
     #[inline] fn contains(&self, o: &Block) -> bool { seq_le(self.l, o.l) && seq_le(o.r, self.r) }
@@ -24,28 +31,42 @@ impl Block {
 
 // ------------------------------------------------------------------ 收端
 #[derive(Clone, Copy, Debug)]
+/// 收端 SACK 状态：乱序块表与最近报告过的块。
 pub struct SackRx {
+    /// 当前期望接收的下一个序号。
     pub rcv_nxt: u32,
     blocks: [Block; RX_SLOTS],
     n: usize,
     /// 最近作为"第一块"报告过的块，新→旧（RFC 2018 §4 第 3 条用它补满选项）。
     recent: [Block; MAX_BLOCKS],
     nrecent: usize,
+    /// 因块表满被拒收的乱序段计数。
     pub dropped_ooo: u32,
 }
 
 /// `on_segment` 的结果：累积 ACK 号 + 要带的 SACK 块（至多 `max_blocks`）。
 #[derive(Clone, Copy, Debug)]
-pub struct AckOut { pub ack: u32, pub blocks: [Block; MAX_BLOCKS], pub nblocks: usize }
+/// 一次收端处理的结果：累积 ACK 号 + 要携带的 SACK 块。
+pub struct AckOut {
+    /// 累积 ACK 号（新的 rcv_nxt）。
+    pub ack: u32,
+    /// 要携带的 SACK 块（前 `nblocks` 项有效）。
+    pub blocks: [Block; MAX_BLOCKS],
+    /// 有效块数。
+    pub nblocks: usize,
+}
 impl AckOut {
+    /// 以切片形式返回有效的 SACK 块。
     pub fn as_slice(&self) -> &[Block] { &self.blocks[..self.nblocks] }
 }
 
 impl SackRx {
+    /// 以当前期望序号构造空的收端状态。
     pub const fn new(rcv_nxt: u32) -> Self {
         SackRx { rcv_nxt, blocks: [Block { l: 0, r: 0 }; RX_SLOTS], n: 0, recent: [Block { l: 0, r: 0 }; MAX_BLOCKS], nrecent: 0, dropped_ooo: 0 }
     }
 
+    /// 处理到达的段，返回 ACK 号与至多 `max_blocks` 个 SACK 块。
     pub fn on_segment(&mut self, seq: u32, len: u32, max_blocks: usize) -> AckOut {
         let maxb = max_blocks.min(MAX_BLOCKS);
         let end = seq.wrapping_add(len);
@@ -131,7 +152,7 @@ impl SackRx {
     fn emit(&self, trig: Option<Block>, maxb: usize) -> AckOut {
         let mut out = AckOut { ack: self.rcv_nxt, blocks: [Block::default(); MAX_BLOCKS], nblocks: 0 };
         if self.n == 0 || maxb == 0 { return out; }
-        let mut push = |o: &mut AckOut, b: Block| -> bool {
+        let push = |o: &mut AckOut, b: Block| -> bool {
             if o.nblocks >= maxb { return false; }
             // 不收录已被已选块包含的子集（RFC 2018 §4 第 3 条）
             for i in 0..o.nblocks { if o.blocks[i].contains(&b) { return true; } }
@@ -162,14 +183,18 @@ pub fn sanitize_blocks(blocks: &[Block], snd_una: u32, snd_nxt: u32, out: &mut [
 }
 
 #[derive(Clone, Copy, Debug)]
+/// 发端 SACK scoreboard。
 pub struct Scoreboard {
+    /// 当前累积确认号。
     pub snd_una: u32,
     blocks: [Block; SB_SLOTS],
     n: usize,
+    /// 槽位溢出丢块的计数。
     pub overflow: u32,
 }
 
 impl Scoreboard {
+    /// 以累积确认号 `snd_una` 构造空 scoreboard。
     pub const fn new(snd_una: u32) -> Self { Scoreboard { snd_una, blocks: [Block { l: 0, r: 0 }; SB_SLOTS], n: 0, overflow: 0 } }
 
     /// 处理一个 ACK：推进 `snd_una`，并入（已 sanitize 的）SACK 块。
@@ -219,6 +244,7 @@ impl Scoreboard {
     /// RTO：清空所有 SACK 信息（RFC 2018 §5）。**去掉这一行的变异必须被测试抓到。**
     pub fn on_timeout(&mut self) { self.n = 0; }
 
+    /// 已被 SACK 覆盖的最高序号（右端）；无块时为 None。
     pub fn highest_sacked(&self) -> Option<u32> {
         let mut hi: Option<u32> = None;
         for b in &self.blocks[..self.n] { hi = Some(match hi { Some(h) if seq_le(b.r, h) => h, _ => b.r }); }
@@ -241,7 +267,9 @@ impl Scoreboard {
         let _ = hi;
         None
     }
+    /// 当前 scoreboard 中的块数。
     pub fn block_count(&self) -> usize { self.n }
+    /// 序号 `s` 是否被某个 SACK 块覆盖。
     pub fn is_sacked(&self, s: u32) -> bool { self.blocks[..self.n].iter().any(|b| seq_le(b.l, s) && seq_lt(s, b.r)) }
 }
 

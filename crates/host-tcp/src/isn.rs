@@ -14,12 +14,25 @@
 //! 固定 secret 变异（两次"启动"同四元组 ISN 相同）被判红。
 use crate::seq_lt;
 
+/// 临时端口区间下界（49152）。
 pub const EPHEM_LO: u16 = 49152;
+/// 临时端口区间上界（65535）。
 pub const EPHEM_HI: u16 = 65535;
+/// 临时端口数量（16384）。
 pub const EPHEM_N: u32 = (EPHEM_HI - EPHEM_LO) as u32 + 1; // 16384
 
 #[derive(Clone, Copy, Debug)]
-pub struct Conn { pub lip: [u8; 4], pub lport: u16, pub rip: [u8; 4], pub rport: u16 }
+/// ISN 计算用的连接四元组。
+pub struct Conn {
+    /// 本地 IPv4 地址。
+    pub lip: [u8; 4],
+    /// 本地端口。
+    pub lport: u16,
+    /// 远端 IPv4 地址。
+    pub rip: [u8; 4],
+    /// 远端端口。
+    pub rport: u16,
+}
 
 /// RFC 6528 §3。`now_us` 为单调微秒；`prf(conn)` 为以启动期 secret 为密钥的 PRF 低 32 位。
 #[inline]

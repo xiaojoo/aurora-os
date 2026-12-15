@@ -1901,7 +1901,7 @@ fn open_lock_ap_terminate() {
 }
 
 fn open_lock_worker() -> ! {
-    let Some(mut guard) = OPEN_LOCK_TEST.lock_checked() else {
+    let Some(guard) = OPEN_LOCK_TEST.lock_checked() else {
         OPEN_LOCK_TERM_ERROR.store(1, Ordering::Release);
         sched::finish_current();
         sched::yield_now();
@@ -2415,7 +2415,7 @@ fn q2_sample(rounds: usize, pids: &[u16; 4]) {
 }
 
 fn t_q2_workload_slots() -> bool {
-    use crate::ktests::common::{drain_reap, drain_reap_for};
+    use crate::ktests::common::drain_reap_for;
     use crate::proc;
     // 用例自足（与 `t_demand_zero` 同一套）：登记启动上下文与 `RUN` 位必须在**任何 spawn/yield 之前**，
     // 理由与症状见 `t_proc_job_wait` 开头那条同型注释（ahci-scratch 与 fault-resched-ipi 两档实测）。

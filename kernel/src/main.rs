@@ -9,9 +9,14 @@
 
 #![no_std]
 #![no_main]
+// 内核同时带百余个 cargo feature 档；默认档只引用其中一条路径，其余档的 API/常量/方法
+// 在本档都是“死代码”。逐项 #[cfg] 或 #[allow] 在这么多组合下不现实，按 Linux 内核对
+// Rust lint 的指南（多配置时 expect 不适用、allow(dead_code) 可接受）在 crate 根统一放行。
+#![allow(dead_code)]
 
 extern crate alloc;
 
+#[cfg(feature = "fault-heap-oom")]
 use alloc::vec::Vec;
 
 use crate::once::Once;
@@ -131,12 +136,12 @@ pub(crate) use time::tsc;
 pub(crate) use testing::ktest;
 
 // T0.1：跨文件引用保持 `crate::HELLO_ELF` / `crate::P7_CALLS` / `crate::drain_reap` 可用。
+#[allow(unused_imports)] // 调用点在 handles 档（capability/handle.rs）；默认档没人引用
 pub(crate) use ktests::common::{HELLO_ELF, P7_CALLS, drain_reap};
 #[cfg(feature = "fat32-probe")]
 pub(crate) use ktests::storage::fs::{FAT_PORT_A, FAT_PORT_B};
 
 use crate::arch::x86_64::{apic, cpu, cpuid, smp, trap};
-use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -162,6 +167,7 @@ fn mp_store(m: limine::Mp) {
     }
 }
 
+/// 返回启动时快照的多处理器信息（换页表前已拷出）；未初始化时为 `None`。
 pub fn mp_snapshot() -> Option<limine::Mp> {
     MP_SNAP.get().copied()
 }

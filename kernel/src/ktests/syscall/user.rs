@@ -1,10 +1,9 @@
 //! 用户态往返与任务退出回收用例（T0.1 纯搬移）。
 
-use crate::arch::x86_64::{apic, cpu, trap};
-use crate::{acpi, arch, mm, resource, sched, sync, tsc, user};
+use crate::arch::x86_64::{apic, trap};
+use crate::{acpi, mm, resource, sched, tsc, user};
 use crate::ktests::common::{HELLO_ELF, P7_CALLS, drain_reap};
 use crate::ktest;
-use core::sync::atomic::{Ordering};
 
 /// M4-1 的用户态闭环：进得去、回得来、参数与返回穿得过去、越界只杀这个任务。
 /// 它从红到绿拆出的五个缺陷（①–⑤）现场在 BACKLOG 的 M4-1 表里。
@@ -324,7 +323,7 @@ fn t_task_exit() -> bool {
     apic::timer_start().ok();
 
     // ---- 一轮 = 装载 → 跑 → 结束（mode 决定谁发起结束）→ 回收 → 检查账目
-    let mut one_ok = true;
+    let mut one_ok;
     let mut two_ok = true;
     let mut three_ok = true;
 

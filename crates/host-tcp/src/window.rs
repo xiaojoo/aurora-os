@@ -17,6 +17,7 @@
 use crate::{seq_le, seq_lt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 对端通告窗口与最近一次窗口更新的坐标。
 pub struct SendWindow {
     /// 对端通告窗口（字节，已按窗口缩放换算；当前无缩放则等于头部 window 字段）。
     pub snd_wnd: u32,
@@ -28,6 +29,7 @@ pub struct SendWindow {
 }
 
 impl SendWindow {
+    /// 以初始对端窗口 `wnd` 构造（尚无窗口更新坐标）。
     pub const fn new(wnd: u32) -> Self {
         SendWindow { snd_wnd: wnd, wl1: 0, wl2: 0 }
     }

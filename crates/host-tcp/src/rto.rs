@@ -10,6 +10,7 @@
 //! * Karn 算法（§3）：**重传过的段不得取 RTT 样本**——由 `retx` 模块在 `tries>0` 时不调用 `on_sample` 保证。
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// RFC 6298 重传定时器状态。
 pub struct Rto {
     srtt_us: u32,
     rttvar_us: u32,
@@ -35,8 +36,11 @@ impl Rto {
     /// 与 `adr203()` 当前同值；保留此名表示“贴近 RFC 6298”，若将来 ADR 再改仓库口径，二者可能分叉。
     pub const fn rfc6298() -> Self { Rto::new(1_000_000, 1_000_000, 60_000_000, 10_000) }
 
+    /// 当前 RTO（µs）。
     pub fn rto_us(&self) -> u32 { self.rto_us }
+    /// 平滑 RTT 估计（µs）；尚无样本时为 None。
     pub fn srtt_us(&self) -> Option<u32> { if self.have_sample { Some(self.srtt_us) } else { None } }
+    /// RTT 偏差估计（µs）；尚无样本时为 None。
     pub fn rttvar_us(&self) -> Option<u32> { if self.have_sample { Some(self.rttvar_us) } else { None } }
 
     fn clamp(&self, v: u64) -> u32 {

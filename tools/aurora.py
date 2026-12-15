@@ -3372,7 +3372,7 @@ def check_wedge_probe() -> list[str]:
         bad.append("drain 又把 wake_task 的失败吞掉了 ⇒ 提前投递的唤醒会被丢弃（§194 的 B1 成因）")
     if "TW_WAKE_MISS.fetch_add" not in sc:
         bad.append("wake 失败不再计数 ⇒ 那条路被走到也看不见（§195 靠它证自救支真的 firing）")
-    if "fn sat_dec(" not in sc or "fetch_update" not in sc:
+    if "fn sat_dec(" not in sc or "try_update" not in sc:  # Rust 1.99: fetch_update 更名 try_update
         bad.append("饱和减不见了 ⇒ ARMED/PENDING 双减会回绕成 u64::MAX，判别表会把计数坏了读成有等待者")
     if "TW_SIGNALLED => {" not in sc:
         bad.append("take 不再处理 SIGNALLED ⇒ 信号已置而调用方自己收走那一支漏减 ARMED/PENDING")

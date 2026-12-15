@@ -13,7 +13,7 @@ use crate::ktest;
 /// | K5 | 带 SACK 时校验和仍正确（覆盖选项区） | 只算到 20 字节 ⇒ 校验和错 ⇒ 红 |
 fn t_tcp_sack_opt() -> bool {
     use crate::network::tcp::{build_segment, TCP_HDR_MIN};
-    use host_tcp::sack::{Block, MAX_BLOCKS};
+    use host_tcp::sack::Block;
 
     let sip = [10, 0, 2, 15];
     let dip = [10, 0, 2, 2];

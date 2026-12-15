@@ -12,13 +12,32 @@
 //! ## 无状态协议的固有代价（不是缺陷，是取舍）
 //! cookie 在 2 个时间片内可重放；丢失 SYN 中的其它选项（时间戳、ECN 等）；`check` 通过后仍须按 RFC 校验 `ack`/`seq` 范围。
 //! 单包伪造成功率 2⁻²⁴≈6×10⁻⁸；洪泛 1e5 pps 时攻击者每秒期望成功≈0.006 个（≈168 s 一个）——**这是算术，不是实测，且我没有 Linux 的对照数据，不声称"与 Linux 同量级"**。
+/// MSS 档位表（2 位编码，对应 cookie 中的 MSS 档）。
 pub const MSS_TABLE: [u16; 4] = [536, 1220, 1440, 1460]; // 档位是设计选择，未经实测
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Decoded { pub mss: u16, pub sack: bool, pub ws: bool }
+/// 从校验通过的 ACK 中解出的 SYN cookie 选项。
+pub struct Decoded {
+    /// 协商的 MSS（字节）。
+    pub mss: u16,
+    /// 对端支持 SACK。
+    pub sack: bool,
+    /// 对端支持窗口缩放。
+    pub ws: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
-pub struct Tuple { pub src: [u8; 4], pub dst: [u8; 4], pub sport: u16, pub dport: u16 }
+/// 连接四元组。
+pub struct Tuple {
+    /// 源 IPv4 地址。
+    pub src: [u8; 4],
+    /// 目的 IPv4 地址。
+    pub dst: [u8; 4],
+    /// 源端口。
+    pub sport: u16,
+    /// 目的端口。
+    pub dport: u16,
+}
 
 /// 选 ≤ `peer_mss` 的最大档；比最小档还小则取最小档（RFC 要求不低于 536 的对端才用此档，调用方可另拒）。
 pub fn mss_index(peer_mss: u16) -> u8 {

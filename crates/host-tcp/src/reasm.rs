@@ -9,8 +9,15 @@
 use crate::{seq_le, seq_lt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Range { pub start: u32, pub end: u32 } // [start, end)
+/// 半开序号区间 `[start, end)`。
+pub struct Range {
+    /// 区间左端（含）。
+    pub start: u32,
+    /// 区间右端（不含）。
+    pub end: u32,
+}
 
+/// 乱序重组收到一段后的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Insert {
     /// 正好是期望序号（含合并后推进）：新的 rcv_nxt。
@@ -27,16 +34,19 @@ pub enum Insert {
 /// 而那个结构是 `Copy` 且被整体拷贝传递的（监听表里的每格都是值语义）。
 /// 它只有 `[Range; SEGS]` + 两个标量，`Copy` 不会隐含分配。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 有界乱序重组区间表；最多 `SEGS` 个区间。
 pub struct Reasm<const SEGS: usize> {
     r: [Range; SEGS],
     n: usize,
     cap: u32,
+    /// 因容量上限被丢弃的区间计数。
     pub dropped: u32,
 }
 
 impl<const SEGS: usize> Reasm<SEGS> {
     /// `cap`：允许缓存的**窗口外**字节上限（即 rcv_nxt 之后最远能容纳多少）。
     pub const fn new(cap: u32) -> Self { Reasm { r: [Range { start: 0, end: 0 }; SEGS], n: 0, cap, dropped: 0 } }
+    /// 当前已缓存的乱序区间（按 start 升序）。
     pub fn ranges(&self) -> &[Range] { &self.r[..self.n] }
 
     fn remove(&mut self, i: usize) { for k in i..self.n - 1 { self.r[k] = self.r[k + 1]; } self.n -= 1; }

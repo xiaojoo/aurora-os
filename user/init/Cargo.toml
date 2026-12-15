@@ -15,9 +15,3 @@ workspace = true
 [dependencies]
 aurora-user-runtime = { path = "../runtime" }
 host-svc = { path = "../../crates/host-svc" }
-
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"

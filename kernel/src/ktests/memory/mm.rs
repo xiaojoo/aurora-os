@@ -3,7 +3,6 @@
 use crate::arch::x86_64::{trap};
 use crate::{mm};
 use crate::ktest;
-use crate::ktests::common::drain_reap;
 
 /// 分配-释放是否真的回到基线（不比对基线就等于没测）
 fn t_alloc_free_returns_frames() -> bool {
@@ -1218,7 +1217,6 @@ fn t_cow_share() -> bool {
         return false;
     }
     // 基线只取自己的计数面（绝对 free/live 会被别的用例的延迟回收污染，同 t_demand_zero）
-    let copied0 = mm::cow_copied();
     let excl0 = mm::cow_exclusive();
     let failed0 = mm::cow_failed();
 
@@ -3189,7 +3187,7 @@ fn t_load_into_child_as() -> bool {
         None => { crate::log_fatal!("load_into: 建子 AS 失败"); return false; }
     };
     let r = crate::user::load_into(aslot, crate::ktests::common::HELLO_ELF);
-    let (ok, segs, pages, entry, data_va, image_lo) = match &r {
+    let (ok, segs, pages, entry, data_va, _) = match &r {
         Ok(l) => {
             let code = mm::aspace_effective_flags(aslot, l.entry);
             let data = mm::aspace_effective_flags(aslot, l.data_va);

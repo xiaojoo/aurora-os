@@ -2821,7 +2821,7 @@ static TW_PENDING_FLOOR: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 /// 那会让判别表把"计数坏了"读成"有等待者"。这里让下溢**不可能**，同时把违例留成可读的数。
 fn sat_dec(c: &core::sync::atomic::AtomicUsize, floor: &core::sync::atomic::AtomicU64) {
     use core::sync::atomic::Ordering as O;
-    if c.fetch_update(O::AcqRel, O::Relaxed, |v| if v == 0 { None } else { Some(v - 1) }).is_err() {
+    if c.try_update(O::AcqRel, O::Relaxed, |v| if v == 0 { None } else { Some(v - 1) }).is_err() {
         floor.fetch_add(1, O::Relaxed);
     }
 }
@@ -3333,7 +3333,7 @@ pub fn set_thread_arg(gidx: usize, arg: u64) -> bool {
         return false;
     }
     let cpu = cpu_of(gidx);
-    let mut s = rq(cpu);
+    let s = rq(cpu);
     let sl = slot_of(gidx);
     if !matches!(s.tasks[sl].state, TaskState::Blocked(_)) || !s.tasks[sl].user {
         return false;

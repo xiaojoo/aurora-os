@@ -11,7 +11,7 @@
 //! 全部为字节单位、纯函数/纯数据、无时钟、无锁。`flight` 由调用方传入（= snd_nxt − snd_una）。
 //! `CongestionOps` 的 trait 对象在 no_std 无分配下用 `&mut dyn`，**不用 Box**。
 //! 初值 IW10（RFC 6928）：**手册说"未在已核验链接中，落地前请自行核对"——我也没有核对**，保持手册口径并在 ADR 标注。
-use crate::{seq_le, seq_lt};
+use crate::seq_lt;
 
 /// ACK 的分类结果，驱动调用方的重传动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,17 +28,22 @@ pub enum AckEvent {
     Stale,
 }
 
+/// 可插拔拥塞控制接口（无分配、纯数据）。
 pub trait CongestionOps {
+    /// 当前拥塞窗口（字节）。
     fn cwnd(&self) -> u32;
+    /// 当前慢启动门限（字节）。
     fn ssthresh(&self) -> u32;
     /// 处理一个到达的 ACK。`ack` 为累积确认号，`snd_nxt` 为当前发送边界。
     fn on_ack(&mut self, ack: u32, snd_nxt: u32) -> AckEvent;
     /// RTO 超时。
     fn on_timeout(&mut self, snd_nxt: u32);
+    /// 是否处于快速恢复阶段。
     fn in_recovery(&self) -> bool;
 }
 
 #[derive(Clone, Copy, Debug)]
+/// NewReno 拥塞控制状态（RFC 5681 / RFC 6582）。
 pub struct NewReno {
     mss: u32,
     cwnd: u32,
@@ -67,7 +72,9 @@ impl NewReno {
     #[inline] fn flight(&self, snd_nxt: u32) -> u32 { snd_nxt.wrapping_sub(self.snd_una) }
     /// RFC 5681 式 (4)：ssthresh = max(FlightSize/2, 2*SMSS)。
     #[inline] fn half_flight(&self, snd_nxt: u32) -> u32 { (self.flight(snd_nxt) / 2).max(2 * self.mss) }
+    /// 当前首个未确认序号。
     pub fn snd_una(&self) -> u32 { self.snd_una }
+    /// 最大段大小（字节）。
     pub fn mss(&self) -> u32 { self.mss }
 
     /// **ADR-421**：改写 `snd_una`。

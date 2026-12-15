@@ -17,8 +17,7 @@
 //!    用例里同时算一次"把一个字节取反后的和"，那个和**必须**不为 0（见
 //!    `checksum_with_byte_flipped` 的注释：这是可证明的，不是碰运气）。
 
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub const MAX_TABLES: usize = 48;
 
@@ -1149,6 +1148,7 @@ fn parse_fadt(t: &TableRef) -> Result<Fadt, AcpiError> {
     read_bytes(t.va, &mut head[..head_len])?;
     let boot_flags = decode_boot_flags(&head[..head_len], t.revision).ok().flatten();
     let hw_reduced = decode_hw_reduced(&head[..head_len], t.revision).ok().flatten();
+    #[allow(unused_mut)] // 默认档不开任何 probe 时，构造后没有二次赋值
     let mut fadt = Fadt {
         revision: t.revision,
         length: t.length,

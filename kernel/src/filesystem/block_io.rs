@@ -214,7 +214,7 @@ pub fn read_at(disk: &dyn Block, lba: u64, dst: &mut [u8], budget: &Budget<'_>) 
                 b.sectors_ok.fetch_add(take as u64, Ordering::Relaxed);
                 done += take;
             }
-            Err(e) if take > 1 => {
+            Err(_) if take > 1 => {
                 // **段读失败时退回逐扇区**（ADR-194 补记）：
                 //
                 // 合并把「第 3 个扇区坏」变成「整段失败」⇒ `sectors_done` 语义变了。
@@ -636,7 +636,7 @@ pub fn drain(disk: &dyn Block, budget: &Budget<'_>) -> DrainReport {
         let mut done = 0u32;
         while done < r.sectors {
             let out = read_at(disk, r.lba + u64::from(done), &mut buf, budget);
-            if let Some(e) = out.error {
+            if out.error.is_some() {
                 sectors_ok += u64::from(done);
                 failed_at = Some(r.token);
                 break;
@@ -788,7 +788,7 @@ pub fn drain_for(target: TargetId, disk: &dyn Block, budget: &Budget<'_>) -> Dra
         let mut done = 0u32;
         while done < r.sectors {
             let out = read_at(disk, r.lba + u64::from(done), &mut [0u8; SECTOR_BYTES], budget);
-            if let Some(e) = out.error {
+            if out.error.is_some() {
                 sectors_ok += u64::from(done);
                 failed_at = Some(r.token);
                 break;

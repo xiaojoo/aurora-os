@@ -10,32 +10,53 @@
 //! ADR-260：cpio newc initramfs 只读挂载对象。无分配、无锁、无 unsafe。
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// initramfs 解析/读取失败的原因。
 pub enum InitramfsError {
+    /// 头魔数不是 `070701`。
     BadMagic,
+    /// 头字段非法（校验字段或 trailer size 非 0）。
     BadHeader,
+    /// 名字长度或 NUL 终止不合法。
     BadName,
+    /// 镜像被截断或偏移溢出。
     Truncated,
+    /// 不支持的条目类型（非文件/目录/符号链接）。
     Unsupported,
+    /// trailer 之后仍有非零字节。
     TrailingData,
+    /// 路径不是以 `/` 开头。
     NotAbsolute,
+    /// 路径含空段、`.` 或 `..`。
     BadPath,
+    /// 路径不存在。
     NotFound,
+    /// 条目不是目录。
     NotDir,
+    /// 对目录调用 open。
     IsDir,
+    /// seek 超出文件长度。
     BadOffset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// cpio 条目类型（只支持文件、目录、符号链接）。
 pub enum EntryKind {
+    /// 普通文件。
     File,
+    /// 目录。
     Dir,
+    /// 符号链接。
     Symlink,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// lookup 返回的条目元数据。
 pub struct Entry {
+    /// 条目类型。
     pub kind: EntryKind,
+    /// 原始 st_mode。
     pub mode: u32,
+    /// 文件字节长度。
     pub size: u32,
 }
 
@@ -49,11 +70,13 @@ struct Record {
     mode: u32,
 }
 
+/// 已挂载的只读 cpio newc 镜像视图。
 pub struct Initramfs<'a> {
     image: &'a [u8],
     entries: usize,
 }
 
+/// 从镜像中打开的文件游标。
 pub struct File<'a> {
     data: &'a [u8],
     position: u32,
@@ -140,6 +163,7 @@ fn valid_path(path: &str) -> Result<&[u8], InitramfsError> {
 }
 
 impl<'a> Initramfs<'a> {
+    /// 解析并校验整份 cpio 镜像。
     pub fn mount(image: &'a [u8]) -> Result<Self, InitramfsError> {
         let mut offset = 0usize;
         let mut entries = 0usize;
@@ -160,10 +184,12 @@ impl<'a> Initramfs<'a> {
         }
     }
 
+    /// 镜像里的条目数量（不含 trailer）。
     pub fn entry_count(&self) -> usize {
         self.entries
     }
 
+    /// 按绝对路径查找条目。
     pub fn lookup(&self, path: &str) -> Result<Entry, InitramfsError> {
         let path = valid_path(path)?;
         if path == b"/" {
@@ -185,9 +211,10 @@ impl<'a> Initramfs<'a> {
         }
     }
 
+    /// 按绝对路径打开普通文件。
     pub fn open(&self, path: &str) -> Result<File<'a>, InitramfsError> {
         match self.lookup(path)? {
-            Entry { kind: EntryKind::File, size, .. } => {
+            Entry { kind: EntryKind::File, .. } => {
                 let path = valid_path(path)?;
                 let wanted = &path[1..];
                 let mut offset = 0usize;
@@ -213,18 +240,22 @@ impl<'a> Initramfs<'a> {
 }
 
 impl<'a> File<'a> {
+    /// 返回文件在镜像中的完整只读切片。
     pub fn as_slice(&self) -> &'a [u8] {
         self.data
     }
 
+    /// 文件总字节长度。
     pub fn size(&self) -> u32 {
         self.data.len() as u32
     }
 
+    /// 当前读游标位置。
     pub fn position(&self) -> u32 {
         self.position
     }
 
+    /// 从当前游标读入 `dst`，返回实际读取字节数。
     pub fn read(&mut self, dst: &mut [u8]) -> usize {
         let left = self.data.len().saturating_sub(self.position as usize);
         let count = dst.len().min(left);
@@ -234,6 +265,7 @@ impl<'a> File<'a> {
         count
     }
 
+    /// 把游标移到 `newpos`（相对文件开头）。
     pub fn seek(&mut self, newpos: u32) -> Result<u32, InitramfsError> {
         if newpos > self.data.len() as u32 {
             return Err(InitramfsError::BadOffset);

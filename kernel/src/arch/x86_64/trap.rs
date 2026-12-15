@@ -1504,7 +1504,7 @@ pub fn install_fastpath(slot: usize) -> bool {
     extern "C" {
         fn syscall_entry();
     }
-    let addr = syscall_entry as usize as u64;
+    let addr = syscall_entry as *const () as usize as u64;
     // STAR：[47:32]=SYSCALL 的 CS（内核代码 0x08）；[63:48]=SYSRET 的选择子基值。
     // 基值填 **0x13**（GDT 用户代码下标 0x10 带上 RPL3 两位），不是 0x10：
     // Intel 的 SYSRET 会无条件把 CS/SS 的 RPL 置 3，但 AMD 的 SS.RPL 取自

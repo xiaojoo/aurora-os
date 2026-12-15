@@ -7549,6 +7549,7 @@ fn take_event() -> Option<crate::input::input_event::Event> {
 /// 为什么不直接 `take_event().is_some()`：那会**消费**事件。
 /// `POLL` 的语义是「看一眼」，不是「取一个」。
 fn peek_event() -> bool {
+    #[allow(unused_mut)] // 默认档两个输入源都没开，any 无二次赋值
     let mut any = false;
     #[cfg(feature = "ps2-kbd")]
     {

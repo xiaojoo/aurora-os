@@ -1,11 +1,10 @@
 //! ELF 容器解析、装载与运行用例（T0.1 纯搬移）。
 
-use crate::arch::x86_64::{apic, cpu, trap};
-use crate::{acpi, arch, elf, heap, mm, sched, tsc, user};
+use crate::arch::x86_64::{apic, trap};
+use crate::{acpi, elf, mm, sched, tsc, user};
 use crate::ktests::common::{HELLO_ELF, P7_CALLS};
 use crate::ktest;
 use crate::scratch::Scratch;
-use alloc::vec::Vec;
 
 /// 用例的可变副本缓冲。**这里不能用 `Vec`**：本内核的分配器上限是
 /// `heap::LARGE_MAX = 2048` 字节（`t_heap_rejects_oversize` 验的就是这条），

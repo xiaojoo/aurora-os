@@ -20,7 +20,7 @@ use crate::ktest;
 /// 但发送路径不查它，行为与接线前完全一样。
 fn t_tcp_cc() -> bool {
     use crate::network::tcp_conn::{ConnState, TCP_MSS};
-    use host_tcp::cc::{AckEvent, CongestionOps, IW_SEGMENTS};
+    use host_tcp::cc::{AckEvent, IW_SEGMENTS};
 
     // ---- W1：握手后的初始窗口
     let iss: u32 = 0x1000;

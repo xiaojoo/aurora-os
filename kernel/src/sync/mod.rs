@@ -667,8 +667,8 @@ impl<T: Send> Drop for IrqGuard<'_, T> {
         // 先还原本 CPU 的锁序栈，再放锁：顺序反了不会出错，但会让人怀疑"释放后还有窗口"
         INNERMOST[self.slot].store(self.prev_rank, Ordering::Relaxed);
         self.lock.held_by.store(UNHELD, Ordering::Relaxed);
-        // SAFETY: 写 0 是解锁的唯一约定入口（本模块不对外暴露 locked）
-        unsafe { self.lock.locked.store(0, Ordering::Release) };
+        // 写 0 是解锁的唯一约定入口（本模块不对外暴露 locked）
+        self.lock.locked.store(0, Ordering::Release);
         restore_flags(self.flags);
     }
 }

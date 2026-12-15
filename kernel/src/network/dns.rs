@@ -3,7 +3,7 @@
 
 
 use crate::network::dhcp::{NET_TYPE_IPV4};
-use crate::network::eth::{NET_TX_MAX, frame_hash};
+use crate::network::eth::NET_TX_MAX;
 use crate::network::ipv4::{ip_cksum};
 use crate::network::NetError;
 

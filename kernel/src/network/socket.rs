@@ -17,7 +17,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::network::udp::{self, UdpEndpoint, UDP_PAYLOAD_MAX};
+use crate::network::udp::{self, UDP_PAYLOAD_MAX};
 use crate::once::Once;
 /// **ADR-427**：定时器子系统的短别名。
 ///
@@ -681,7 +681,7 @@ pub fn tcp_info(slot: u16, gen: u32) -> Option<TcpInfo> {
     }
     let st = s.tcp.get()?;
     Some(TcpInfo { state: st.state, snd_nxt: st.snd_nxt, rcv_nxt: st.rcv_nxt,
-        cc_snd_una: { use host_tcp::cc::CongestionOps; st.cc.snd_una() },
+        cc_snd_una: st.cc.snd_una(),
         rcv_wnd: st.rcv_wnd })
 }
 
@@ -1158,7 +1158,6 @@ pub fn tcp_arm_persist_timer(slot: u16) -> Option<u16> {
 pub fn dispatch_timer(kind: tmr::Kind, token: u64) -> bool {
     match kind {
         tmr::Kind::TcpRetransmit => {
-            let slot = token as u16;
             let Some((s, g, reply)) = tcp_handle_timer(kind, token) else {
                 return false;
             };
@@ -1175,7 +1174,6 @@ pub fn dispatch_timer(kind: tmr::Kind, token: u64) -> bool {
             true
         }
         tmr::Kind::TcpPersist => {
-            let slot = token as u16;
             let Some((s, g, reply)) = tcp_handle_timer(kind, token) else {
                 return false;
             };

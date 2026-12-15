@@ -2,7 +2,7 @@
 
 
 use crate::network::dhcp::{DHCP_GUEST_IP};
-use crate::network::eth::{NET_DST, NET_FRAME_BYTES, NET_TX_MAX, frame_hash};
+use crate::network::eth::{NET_DST, NET_FRAME_BYTES, NET_TX_MAX};
 use crate::network::NetError;
 
 // ---------------------------------------------------------------- B2 第一刀（ADR-139）：ARP

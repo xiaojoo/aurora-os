@@ -4,7 +4,6 @@
 //! 表是定长的：设备数来自外部世界，而堆的单次分配上限是 `heap::LARGE_MAX = 2048` 字节（§7.1），
 //! "按枚举结果开 `Vec`"等于让固件用一个数打死内核。
 
-use core::cell::UnsafeCell;
 
 use crate::hw::{self, MmioRegion};
 
