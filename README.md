@@ -7,8 +7,10 @@ x86-64 单内核操作系统，Rust（`no_std`，工具链 1.99.1）编写，Lim
 
 - 静态门禁 **56 道**（`python tools/aurora.py check`）。
 - 行为判定表 **126 行**（`python tools/aurora.py test`，每行独立构建 + QEMU 跑 + 宿主机第二仪器对账）。
-  最近一次整链（2026-12-14，`build/matrix-759.log`）：原始 122 符合 / 4 不符合；
-  其中 1 条经同 ELF 单跑清除后为 **123 符合 / 3 不符合**。余 3 条为既有老账，逐条归因见 `BACKLOG.md` 尾部。
+  最近一次整链（2026-12-15，`build/matrix-50.log`）：**125 符合 / 2 不符合**。
+  余 2 条：`S5 init服务监督与Pipe`（每次重启留 1 个 VMO 在父进程的 owned 袋里，随 init 退出才回落，
+  根因与下一步见 `docs/外部评估核实与执行记录-20261214.md` § 七）与 `变体用时偏离中位数`
+  （三条变体连续两链稳定偏慢 3.0–3.6x，待逐条归因）。
 - 真机验证 **0/51**（`docs/hardware/bringup.md`，全部"待测"）；发布清单 25 条 REQ 勾选 0 条，
   其中 19 条卡在外部条件（`docs/release/RELEASE-CHECKLIST.md`）。
 - 只在 QEMU（TCG）上验证过；无 KASLR、无栈保护（使用者裁决暂不实施，ADR-314/315）；

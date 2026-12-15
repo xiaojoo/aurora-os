@@ -30,6 +30,7 @@ import re
 import socket
 import struct
 import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -1099,6 +1100,9 @@ PCAP = BUILD / "guest.pcap"
 # M5-g③：QEMU `-d int` 的投递日志。这台仪器读的是 QEMU 自己打的那几行，不是内核转述的数
 # —— 这一格存在的理由就是「内核数的投递」与「机器真投递的」必须各算一遍
 TRACE_LOG = BUILD / "irq-trace.log"
+# L3-B 的第二台仪器：`-trace apic_deliver_irq` 与 `-d int` 同挂时的合并日志（见 68 那段：
+# 两个 log 仪器同给时 `-D` 那份不生成，`-d int` 的行也落进 `-trace file=` 这个文件）
+AFF_LOG = BUILD / "irq-aff.log"
 # M5-g④：设备事件的第二条日志通道（`-trace events=`）。清单由工具自己写，不留手工文件
 EVENTS_TXT = BUILD / "ahci-events.txt"
 EDGE_LOG = BUILD / "ahci-edge.log"
@@ -6301,6 +6305,29 @@ def perf_median(times: dict[str, list[float]], variant: str) -> float | None:
     return low[n // 2] if n % 2 else (low[n // 2 - 1] + low[n // 2]) / 2.0
 
 
+# 上一链"偏慢"的变体名单。**一链一个样本不足以定罪**：TCG 宿主的速度是成段漂的
+# （`run-times.tsv` 实测 12-14 有两段 2.2–2.7x 的窗口），同一变体连着两链都偏慢才
+# 说明是这一变体的事。名单落在 build/ 下，跨链保留（不入库）。
+PERF_PREV = BUILD / "perf-prev.json"
+
+
+def perf_prev_read() -> set[str]:
+    """读上一链记下的偏慢变体名；文件缺失/损坏当作"没有上一链"。"""
+    try:
+        raw = json.loads(PERF_PREV.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    return {str(x) for x in raw} if isinstance(raw, list) else set()
+
+
+def perf_prev_write(names: set[str]) -> None:
+    """记下本链偏慢的变体名，供下一链复现判定。写失败不影响判定。"""
+    try:
+        PERF_PREV.write_text(json.dumps(sorted(names), ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def check_disk_content(log: str) -> list[str]:
     """内核 DMA 读回来的块必须与宿主机镜像的对应偏移逐字节相同。
 
@@ -10542,46 +10569,89 @@ def check_line_atomicity(log: str) -> tuple[list[str], str]:
 
 
 SP_RE = re.compile(r"SP=[0-9a-f]{4}:(?P<sp>[0-9a-f]{8})")
+# 亲和性探针那个向量的号码（`irq-aff: 判据 … 槽=1` 的同一个 0x21）。控制器事件里按它筛。
+VEC_AFFINITY = 0x21
 AFF_STEP_RE = re.compile(r"irq-aff: 移到AP后 .*?按CPU=\[(?P<cpu>[0-9, ]+)\]")
 
 
-def check_affinity(log: str) -> tuple[list[str], str]:
+def check_affinity(log: str, trace: Path | None = None) -> tuple[list[str], str]:
     """L3-B：目的地这一维由两台仪器各数一遍。
 
-    内核那一台数它自己登记的槽（`irq::by_cpu()`）；这一台数 `-d int` 每一发的 `SP` 高位——
-    BSP 的栈在 `ffffffff80…`，AP 的栈在 HHDM `ffff8000…`（BACKLOG 68e 实测，不是推断）。
-    两边不是同一个来源：一个要改内核计数才动，一个要改栈布局才动，所以它们对上才算数。
+    内核那一台数它自己登记的槽（`irq::by_cpu()`）；宿主机这一台数**中断控制器解码出来的
+    目的地**——`apic_deliver_irq dest N` 里的 N 就是 LAPIC ID，与串口那行
+    `irq-aff: 判据 BSP id=0x… AP id=0x…` 对齐即可分格。
+
+    ## 为什么不再按 `SP` 高位分（2026-12-15 判定表复测改）
+
+    旧写法按 `-d int` 每一发的 `SP` 高位分：BSP 栈在 `ffffffff80…`、AP 栈在 HHDM
+    `ffff8000…`（BACKLOG 68e 当时的实测）。这条前提在**任务栈全部搬进 HHDM 之后就不成立**
+    了：BSP 上跑 idle 任务时 rsp 也在 `ffff8000…`，于是 8 发全被记到"AP 栈"，
+    与内核 `按CPU=[6,2,…]` 对不上（`build/matrix-48.log` 实测：内核 6/2，SP 数到 0/8）。
+
+    `SP` 数出来的是"哪条栈"，不是"哪个核"。判据换成控制器 `dest` 之后，两台仪器仍是
+    两个独立来源（一个要改内核计数才动，一个要改控制器解码才动），而 `SP` 那一路降级成
+    旁证，只印不判——它现在只说明"这一发落在谁家的栈上"。
+
+    ## 相等式只给"进门次数"（2026-12-15 首次实测后收紧）
+
+    第一次拿 `dest` 去和内核的 8 发做**相等**，宿主机数到 631（`build/run-26726.log`
+    那一跑：`dest={0: 629, 1: 2}`）。原因是两层东西被当成一层：
+    `apic_deliver_irq` 记的是**设备/控制器之间的消息**，一条消息不一定换来一次 ISR 进门
+    （IRR 里已经挂着同向量时就并掉了），所以消息数只会比进门数**多**。这与本文件
+    `check_deliver_layer` 的"s三层只有方向式关系"是同一条教训，不是新发现。
+
+    于是这一格拆成两条：
+      * 相等式——内核 `irq1..15` 的该向量总数 == `-d int` 里 `: v=21 ` 的**进门**条数
+        （两边都数进门，来源独立：一个是内核自己的计数器，一个是 QEMU 的入口转储）；
+      * 方向式——控制器消息按 `dest` 分格，只要求"每格 ≥ 该格进门数、其它格 = 0"。
+        2 == 2 那种巧合同样满足方向式，但方向式不靠巧合成立。
     """
-    if not TRACE_LOG.exists():
-        return [f"trace 文件不存在：{TRACE_LOG.name}（`-d int -D` 没挂上？）"], "trace 缺失"
+    src = trace or TRACE_LOG
+    if not src.exists():
+        return [f"trace 文件不存在：{src.name}（`-d int`/`-trace events` 没挂上？）"], "trace 缺失"
     m = P5_CPU_RE.search(log)
     if not m:
         return ["内核没报出 `irq1..15=… 按CPU=[…]` 这一行"], "内核侧读数缺失"
     total = int(m.group("total"))
     per = [int(x) for x in m.group("cpu").split(",")]
-    bsp = ap = other = 0
-    for line in TRACE_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
+    ids = AFF_IDS_RE.search(log)
+    if not ids:
+        return (["串口里没有 `irq-aff: 判据 BSP id=… AP id=…` 那行 ⇒ 目的地这台仪器没有对照表"],
+                "目的地图缺失")
+    bsp_id = int(ids.group("bsp"), 16)
+    ap_id = int(ids.group("ap"), 16)
+    by_dest, msg_total, _ = parse_apic_deliver(src, VEC_AFFINITY)
+    bsp = by_dest.get(bsp_id, 0)
+    ap = by_dest.get(ap_id, 0)
+    other = sum(v for k, v in by_dest.items() if k not in (bsp_id, ap_id))
+    # 进门次数（QEMU 侧）与 SP 旁证同扫一遍：`: v=21 ` 是 `-d int` 的入口行
+    ent = 0
+    sp_bsp = sp_ap = sp_other = 0
+    for line in src.read_text(encoding="utf-8", errors="replace").splitlines():
         if ": v=21 " not in line:
             continue
-        sp = SP_RE.search(line)
-        head = sp.group("sp")[:8] if sp else ""
+        ent += 1
+        s = SP_RE.search(line)
+        head = s.group("sp")[:8] if s else ""
         if head == "ffffffff":
-            bsp += 1
+            sp_bsp += 1
         elif head == "ffff8000":
-            ap += 1
+            sp_ap += 1
         else:
-            other += 1
+            sp_other += 1
     bad: list[str] = []
-    if bsp + ap + other == 0:
-        bad.append("trace 里一发 0x21 都没有 ⇒ 这一格在量它没有的东西")
-    if total != bsp + ap + other:
-        bad.append(f"投递总数对不上：内核 {total}，宿主机 {bsp + ap + other}")
-    if per and per[0] != bsp:
-        bad.append(f"BSP 那格对不上：内核 {per[0]}，宿主机按 SP 数到 {bsp}")
-    if sum(per[1:]) != ap:
-        bad.append(f"非 BSP 那几格对不上：内核 {sum(per[1:])}，宿主机按 SP 数到 {ap}")
+    if ent == 0:
+        bad.append("`-d int` 里一发 `: v=21 ` 都没有 ⇒ 这一格在量它没有的东西")
+    if total != ent:
+        bad.append(f"进门次数对不上：内核 {total}，QEMU 入口转储 {ent}")
+    if msg_total == 0:
+        bad.append("控制器事件里一发 0x21 都没有 ⇒ 目的地这台仪器瞎了")
+    if ap < sum(per[1:]) or (sum(per[1:]) >= 1 and ap == 0):
+        bad.append(f"发到 AP 的消息（{ap}）少于内核在 AP 上的进门数（{sum(per[1:])}）")
+    if bsp < per[0]:
+        bad.append(f"发到 BSP 的消息（{bsp}）少于内核在 BSP 上的进门数（{per[0]}）")
     if other:
-        bad.append(f"有 {other} 发的 SP 既不是 BSP 栈也不是 HHDM 栈 ⇒ 归属这台仪器今天读不懂")
+        bad.append(f"有 {other} 条消息的 dest 既不是 BSP 也不是 AP ⇒ 归属这台仪器今天读不懂")
     if sum(per[1:]) < 1:
         bad.append("移动过目的地却没有任何一发落在非 BSP 上 ⇒ 这一格在量它没有的东西")
     ms = AFF_STEP_RE.search(log)
@@ -10592,8 +10662,10 @@ def check_affinity(log: str) -> tuple[list[str], str]:
         step = [int(x) for x in ms.group("cpu").split(",")]
         if sum(step[1:]) < sum(per[1:]) or sum(step[1:]) < 1:
             bad.append(f"移动窗口里非 BSP 那几格没涨：窗口内 {step[1:]}，收尾 {per[1:]}")
-    return bad, (f"内核={total} 宿主机={bsp + ap + other}（BSP栈={bsp} AP栈={ap} 其它={other}）"
-                 f" 按CPU={per} 移动窗口非BSP={sum(step[1:]) if ms else '?'}")
+    return bad, (f"内核={total} QEMU进门={ent} 按CPU={per}"
+                 f" ｜控制器消息={msg_total}（BSP={bsp} AP={ap} 其它={other}，只作下界）"
+                 f" 移动窗口非BSP={sum(step[1:]) if ms else '?'}"
+                 f" ｜SP旁证：BSP栈={sp_bsp} AP栈={sp_ap} 其它={sp_other}")
 
 
 APIC_DELIVER_RE = re.compile(
@@ -14431,6 +14503,17 @@ def do_test(timeout: int) -> int:
     # 实测（§482 整链）：71 变体 / 2 不符合，其中一条就是它。
     # 这与 §481 修 `sha_verdict` 是同一类缺陷：**一个量具把别人的结论算进自己的账**。
     _EXPECT_HANG_VARIANTS = {"fault-if-carriage", "irq-sticky-pxis"}
+    # 2026-12-15 判定表复测：先量**这台机器今天整体慢多少**，再看单个变体。
+    #
+    # 旧写法直接拿 `本次 / 历史基线 > 3.0` 判：口径是"这台机器永远一样快"。实测不成立——
+    # `build/matrix-48.log` 整链 126 行里，同一批变体的比值中位数是 **1.36–1.46x**，
+    # 中间还夹着两段 2.2–2.7x 的窗口（12-14T13:52 与 12-14T20:40），而每个变体本轮只有
+    # **1 个样本**。于是"红"检出来的是宿主当天的速度，不是内核。
+    #
+    # 现在两条同时成立才红：`比值 > 3.0`（绝对门槛，HANG/死锁仍由 300s 那一档兜住）**且**
+    # `比值 / 整链比值中位数 > 2.0`（相对门槛，只有"比同链的同伴还慢一倍"才算这一个变体的事）。
+    # 校准值一起印出来，读数的人能看到"今天是整机慢还是这个变体慢"。
+    _rows: list[tuple[str, float, float, float, int]] = []  # (变体, 最差, 基线, 比值, 样本数)
     for _v, _xs in sorted(_times.items()):
         if _v in _EXPECT_HANG_VARIANTS:
             _perf_lines.append(f"{_v}: 期望 HANG（设计如此）⇒ 不参与用时偏离判定")
@@ -14441,14 +14524,37 @@ def do_test(timeout: int) -> int:
         if _med is None:
             _perf_lines.append(f"{_v}: 历史样本不足 3 ⇒ 不谈偏离（本轮最差 {_cur:.1f}s）")
             continue
-        _ratio = _cur / _med if _med > 0 else 0.0
-        _perf_lines.append(f"{_v}: 本次最差 {_cur:.1f}s / 基线 {_med:.1f}s = {_ratio:.2f}x（本轮 {len(_xs)} 跑）")
-        if _ratio > 3.0:
-            _slow.append(f"{_v}: {_ratio:.2f}x（最差 {_cur:.1f}s，基线 {_med:.1f}s）")
+        _rows.append((_v, _cur, _med, _cur / _med if _med > 0 else 0.0, len(_xs)))
+    _ratios = sorted(r[3] for r in _rows)
+    if _ratios:
+        _k = len(_ratios)
+        _cal = _ratios[_k // 2] if _k % 2 else (_ratios[_k // 2 - 1] + _ratios[_k // 2]) / 2.0
+    else:
+        _cal = 1.0
+    _SLOW_ABS, _SLOW_REL = 3.0, 2.0
+    for _v, _cur, _med, _ratio, _n in _rows:
+        _perf_lines.append(f"{_v}: 本次最差 {_cur:.1f}s / 基线 {_med:.1f}s = {_ratio:.2f}x"
+                           f"（本轮 {_n} 跑，校准后 {_ratio / _cal:.2f}x）")
+        if _ratio > _SLOW_ABS and _ratio > _SLOW_REL * _cal:
+            _slow.append(f"{_v}: {_ratio:.2f}x（最差 {_cur:.1f}s，基线 {_med:.1f}s，"
+                         f"整链校准 {_cal:.2f}x）")
+    # **复现才算回归**：一条要连着两链都偏慢才判红，单链只留一条"等下一链"的记账。
+    # 理由：这条链本身是 71 变体各 1 个样本的横截面，量的是宿主今天的速度分布
+    # （本轮整链校准 1.39x，`framebuffer` 单跑 21.0s / 基线 7.0s 也是 3.00x 而它没有回归），
+    # 单样本定罪等于把宿主抖动记到内核账上——与 §481/§482 是同一类缺陷。
+    _prev = perf_prev_read()
+    _flagged = {s.split(":", 1)[0] for s in _slow}
+    _confirmed = _flagged & _prev
+    for _n in sorted(_flagged - _prev):
+        _perf_lines.append(f"{_n}: 单链偏慢，等下一链复现才判红（上一链未记到）")
+    _slow = [s for s in _slow if s.split(":", 1)[0] in _confirmed]
+    perf_prev_write(_flagged)
     perf_verdict = "CONTENT-MISMATCH" if _slow else "PASS"
     perfrc = 33
     perflog = "\n".join(_perf_lines)
     print("=== 变体用时偏离中位数（裁决 C：把「慢」与「死锁」分开）===")
+    print(f"    整链校准：今天这一链比历史基线整体慢 {_cal:.2f}x（{len(_rows)} 个变体取中位数；"
+          f"红的条件 = 绝对 >{_SLOW_ABS:.1f}x 且 相对 >{_SLOW_REL:.1f}x 校准值）")
     for _ln in _perf_lines:
         print("    " + _ln)
     for _ln in _slow:
@@ -14644,11 +14750,17 @@ def do_test(timeout: int) -> int:
         print("    对账:", x)
     IMAGE.unlink(missing_ok=True)
 
-    print("=== 目的地由宿主机按 SP 形状数到：变体 irq-affinity-probe 挂 `-d int`，两台仪器各数一遍归属")
+    print("=== 目的地由控制器 dest 数到：变体 irq-affinity-probe 挂 `-d int` + `-trace apic_deliver_irq`，两台仪器各数一遍归属")
     TRACE_LOG.unlink(missing_ok=True)
+    EVENTS_TXT.unlink(missing_ok=True)
+    AFF_LOG.unlink(missing_ok=True)
     IMAGE.unlink(missing_ok=True)
-    afv, afrc, aflog = do_run(["irq-affinity-probe"], timeout, extra=f"-d int -D {TRACE_LOG}")
-    af_bad, af_why = check_affinity(aflog)
+    write_events(EVENTS_TXT, ["apic_deliver_irq"])
+    # 两个 log 仪器同给时 `-D` 那份不生成（见上面 68 那段），所以 `-d int` 与 trace 都读合并文件
+    afv, afrc, aflog = do_run(["irq-affinity-probe"], timeout,
+                              extra=(f"-d int -D {TRACE_LOG} "
+                                     f"-trace events={EVENTS_TXT} -trace file={AFF_LOG}"))
+    af_bad, af_why = check_affinity(aflog, AFF_LOG)
     af_excused, _ = instrument_caused_red(aflog)
     if afv == "PASS":
         af_verdict = "PASS" if not af_bad else "CONTENT-MISMATCH"
@@ -14658,6 +14770,8 @@ def do_test(timeout: int) -> int:
     for x in af_bad:
         print("    对账:", x)
     TRACE_LOG.unlink(missing_ok=True)
+    EVENTS_TXT.unlink(missing_ok=True)
+    AFF_LOG.unlink(missing_ok=True)
     IMAGE.unlink(missing_ok=True)
 
     print("=== 投递三层由控制器事件数到：同一变体改挂 `-trace events`（不带 `-d int`，"

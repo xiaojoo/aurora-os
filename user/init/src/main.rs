@@ -140,7 +140,6 @@ pub extern "C" fn _start(si_va: u64) -> ! {
         put_u64(out, slept_us);
         rt::exit(29);
     }
-    let before = match free_pages() { Ok(v) => v, Err(e) => { let _ = rt::console_write(out, msg(0, 13)); put_u64(out, e.0 as u64); rt::exit(11) } };
     let procs_before = match job_processes(job) { Ok(v) => v, Err(_) => rt::exit(12) };
     let n = match rt::exec::read_small(unit_path, unit_buf()) { Ok(v) => v, Err(e) => { let _ = rt::console_write(out, msg(0, 13)); put_u64(out, e.0 as u64); rt::exit(13) } };
     let parsed = match unit_buf().get(..n) { Some(b) => host_svc::parse_unit(b), None => rt::exit(14) };
@@ -156,6 +155,15 @@ pub extern "C" fn _start(si_va: u64) -> ! {
         }
         rt::exit(19);
     }
+    // 帧框基线取**稳态**：服务已经跑起来之后再取，两次相隔 10ms 取大者。
+    //
+    // 旧写法在 `start_all` **之前**取，于是 `after >= before` 实际要求"被杀掉那个服务的全部
+    // footprint（含装载它时进页缓存的 ELF 页）都还回来"——那不是泄漏判据。同一份代码的
+    // 10000 spawn / 1000 kill 长压跑完 `free=` 前后逐字相同（run-19938 起 8 条），拆解不漏。
+    // 现在两格都是"服务活着的稳态"，差才是这 10 次重启漏的量。
+    let mut before = match free_pages() { Ok(v) => v, Err(e) => { let _ = rt::console_write(out, msg(0, 13)); put_u64(out, e.0 as u64); rt::exit(11) } };
+    if Supervisor::nap(self_proc, 10).is_err() { rt::exit(21); }
+    before = before.max(free_pages().unwrap_or(0));
     let mut rounds = 0u32;
     let mut kill_attempts = 0u32;
     let mut kills = 0u32;
@@ -177,7 +185,7 @@ pub extern "C" fn _start(si_va: u64) -> ! {
         rounds += 1;
     }
     if Supervisor::nap(self_proc, 20).is_err() { rt::exit(21); }
-    let reaped = sup.kill(0).unwrap_or(false);
+    // 这一格也在**服务还活着**时取：与上面的 before 同一个稳态（见那段注释）。
     let mut after = free_pages().unwrap_or(0);
     let mut settle = 0u32;
     while settle < 100 && after < before {
@@ -185,6 +193,7 @@ pub extern "C" fn _start(si_va: u64) -> ! {
         after = after.max(free_pages().unwrap_or(0));
         settle += 1;
     }
+    let reaped = sup.kill(0).unwrap_or(false);
     let procs_after = job_processes(job).unwrap_or(u32::MAX);
     let restarts = sup.svc(0).map_or(0, |s| s.restarts());
     if restarts < target_restarts {

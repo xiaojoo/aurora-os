@@ -41624,3 +41624,24 @@ VMM 锁"同族；本片未触及 `load`/VMM 锁。真要治，入口是"谁持�
 保留内存延后落盘 = M7）都还没做，见 ADR-760 §7 未决第 7 条。
 
 - 2026-12-15 **更正（ADR-760 片 47 第二节）**：上面那条"死代码待清：`init_idle_task()` 全仓零调用者"**不成立**。它挂在 `SchedHooks` 表上（`sched/mod.rs:3744` 装表、`arch/hooks.rs:25` 字段、`hooks.rs:102` 默认桩），调用点是 `arch/x86_64/smp.rs:427` 的 AP 启动第 5 步——函数指针调用，`grep 'init_idle_task('` 搜不到，所以被误判成死代码。删掉它 AP 就不登记空闲上下文。`git log -S` 显示装表与调用都是 ADR-161 时期就有的，不是后来接上的；删代码这条路作废。
+
+- 2026-12-15 **ADR-760 阶段 1：判定表三条老账逐条定因（工具/量具侧，未动内核语义）**
+
+  **① `目的地由宿主info按SP数到` → 量具失效，判据已换**（单跑 run-26726 通过，`check_affinity` 复算 8==8）
+  旧判据按 `-d int` 每发的 `SP` 高位分格（BSP `ffffffff80…` / AP `ffff8000…`，BACKLOG 68e 的前提）。任务栈全部搬进 HHDM 之后，BSP 跑 idle 任务时 rsp 也在 `ffff8000…`，于是 8 发全落"AP 栈"，与内核 `按CPU=[6,2]` 对不上 —— `SP` 数的是"哪条栈"，不是"哪个核"。
+  现在两台仪器：**相等式**用进门次数（内核 `irq1..15` 的该向量总数 vs QEMU `-d int` 里 `: v=21 ` 的入口条数，本轮 8 == 8）；**方向式**用控制器 `apic_deliver_irq dest` 分格，只要求"每格 ≥ 该格进门数、其它格 = 0"。
+  **踩坑**：第一次拿 `dest` 去和 8 做相等，宿主机数到 631（dest={0:629,1:2}）。`apic_deliver_irq` 记的是控制器之间的**消息**，IRR 里已挂着同向量时会并掉 —— 一条消息不换一次进门，与 `check_deliver_layer` 的"三层只有方向式关系"同一课。把两层当一层是这次唯一的新错，已写进函数 docstring。
+  调用点改成同挂 `-d int -D build/irq-trace.log -trace events=… -trace file=build/irq-aff.log`，跑完删中间文件。
+
+  **② `变体用时偏离中位数` → 单样本不能定罪，改成"两链复现才红"**（matrix-49 实测：加校准仍未清）
+  matrix-49 整链校准 **1.39x**，仍有三条过线（ps2-kbd 3.55x、block-notify… 3.49x、fs-rw,virtio-blk 3.16x）；同一链里 `framebuffer` 21.0s / 基线 7.0s = 3.00x 而没有任何回归 —— 单链横截面量的是宿主当天的速度段，不是内核。
+  现在：先照 `>3.0x 且 >2.0×整链校准` 筛，再与上一链名单（`build/perf-prev.json`）取交集，**只有连续两链都偏慢才判红**，单链命中的只写一行"等下一链复现"。名单每链覆写。`perf-prev.json` 已播 matrix-49 的三条。
+
+  **③ `S5 init服务监督与Pipe产品闭环` → 实名缺陷：每次重启留 1 个 VMO 在父袋（探针证据）**
+  `s5_ok` 十三条逐条复算 `run-26716`：只有 `free_before == free_after`（11 帧差）与 ` exit=0` 次数（1 < 2）不成立；历史 29 条串口全部 11–12 帧差 ⇒ 该证人从未成立，不是新回归。
+  探针（`proc_reap_inner` 的 `reapprobe:`，**已删**）与 `svc:boot N` 逐条对齐：`0→free=116927 vmo=32`、`1→116926/33` … `10→116917/42`；`aspt/user/kstk/taskstk/heap` 恒定。init 退出被收尸时同一探针打出 `free=116944 vmo=28` —— 一次性回落 14 个（10 次累积 + 最后实例自身 4 个）。
+  结论：VMO 帧在重启期间被**父进程 init 的 `owned` 袋**（`OwnedItem::AsMap`）扣住，随 init 退出批量归还。属"延迟归还"而非永久泄漏，但对长跑服务是无界增长（袋满后 `adopt_asmaps` 直接 `Err(Unsupported)` ⇒ 重启失败）。
+  下一步只需一次跑就能定位是哪一条：探针按 `OwnedItem` 变体给父袋计数并打 handle 表长度 —— 要么漏掉那条的 `as_slot()` 不是子的槽，要么是 SI 页那句 `vmo_map` 的 `Mapping` 句柄（`user/runtime/src/exec.rs:323` 的 `mapped`，`process_start` 收下但没人关）。
+  init 侧同时把 `free_before` 采样挪到 `start_all` 之后（两次 10ms 取大者）、`kill(0)` 挪到 `after` 之后，两格都是"服务活着的稳态"；改完仍 10 帧差（`116908 → 116898`）⇒ 这 10 帧是真缺陷，不是采样相位。
+
+  **矩阵**：matrix-49 的 S5 档撞上 rustc ICE（`query stack during panic`，14 次），连带 `initramfs跳过对齐必须红`（期望 FAIL 拿到 NO-BUILD）与 `A2 argv/std…` 两条非预期红；删 `target\x86_64-unknown-none\debug\incremental` 后重跑 matrix-50。`check` 在新树上是 56/56（build/check-50.log）。
