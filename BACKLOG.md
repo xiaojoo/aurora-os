@@ -41710,3 +41710,28 @@ free_after=116898`（差 10）。收尸时探针一次性回落（`vmo=28 free=1
 `vmoprobe: id=<slot> pages=<n> owner=<MOD 号>`，`vmo_unref` 归零时打 `vmofree: id=<slot>`；
 S5 档 10 次重启后，串口里 id 只出现不消失的那一条就是漏点，再用 `id` 反查是谁建的。
 这比在句柄层继续猜省事，也是 Linux 查同类问题的常规手段（对象账 + 分配点）。
+
+### 2026-12-15（更正上一段：漏的是**页**，不是 VMO 对象；对象账已实测）
+
+在 `memory/vmo.rs` 的 `vmo_create` / `vmo_unref`（归零那支）各打一行 `vmop: +/- <slot>`，
+S5 档重跑（`build/run-26993.log`），用脚本回放对象表：
+
+```
+svc:boot 0..10   活跃 VMO 对象 = 6,6,6,6,6,1,6,6,6,6,6     建 163 / 消 162
+```
+
+⇒ **VMO 对象一个没漏**（表项页也就不漏）。所以 `live_of(MOD_VMO)` 从 32 涨到 42
+数的是**挂在 MOD_VMO 名下的页**，不是对象；上一段"漏的是 VMO 对象"的推断**错了**，此处更正。
+
+于是范围再收一层：每次重启漏的是**一页** `owner=MOD_VMO` 的物理页。今天用 `MOD_VMO`
+做 owner 分配页的地方只有几处：`vmo_create` 的帧（对象账已排除）、`mm.rs:3726` 的
+**COW 复制页**、`fpu.rs:198`、`display/{surface,ramfb}`。重启路径只碰前两者，
+而 COW 复制页正是"子进程写共享段"每跑一次就可能多一页的那条。
+
+下一步（按这个顺序，别再跳）：
+1. 在 `mm.rs:3726` 那句 `phys_alloc(0, MOD_VMO)` 后打 `cowpg: pa=<页号>`，在 `frame_put`
+   归零处打 `cowpg- : pa=<页号>`，同样用 10 次重启的差集看哪一页只出现不消失；
+2. 若确认是 COW 页：查 `aspace_release`（`mm.rs:2649`）只还**页表帧**、不遍历用户页这一点，
+   与 `cow_fault` 里 `core::mem::forget(m)`（`mm.rs:3751`，"归还入口是 unmap 路径"）
+   的假设对不上——即"映射持有页"的那一份引用在 AS 销毁时没有对应的一次 `frame_put`。
+   这条若成立，是 `memory/mm`（禁改区）里的真缺陷，按纪律要先问再动。
