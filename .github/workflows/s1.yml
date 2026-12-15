@@ -150,6 +150,57 @@ jobs:
             build/run-*.log
             build/crash-*
 
+  qemu-matrix:
+    # 阶段 0：完整判定链（127 行）在 GitHub KVM 上跑通。qemu-smoke 先锁住
+    # PASS/FAIL/EXCEPTION 三条判定与 Linux 启动链，这里再跑整条 `aurora.py test`。
+    needs: qemu-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: x86_64-unknown-none
+          components: llvm-tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: install QEMU/OVMF and enable KVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -e /dev/kvm
+      - name: fetch Limine BOOTX64.EFI (v11.4.1-binary, sha256 pinned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v11.4.1-binary https://github.com/limine-bootloader/limine.git .tools/limine-src
+          mkdir -p .tools/limine-bin
+          cp .tools/limine-src/BOOTX64.EFI .tools/limine-bin/BOOTX64.EFI
+          echo "333f7a69379b1f47e019be215885cdc078b9edd6e9255cbe2f706d6c5ec0ef06  .tools/limine-bin/BOOTX64.EFI" | sha256sum -c -
+      - name: QEMU full matrix (127 rows, KVM)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/aurora.py test --accel kvm --timeout 180 2>&1 | tee matrix.log
+      - name: upload matrix logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-matrix-logs
+          path: |
+            matrix.log
+            build/run-*.log
+            build/crash-*
+
   repro-build:
     # 阶段 0 / REQ-101：两条独立 runner（各自全新 VM、无缓存）构建同源码，
     # 上传内核 ELF / 镜像 / 镜像文件清单三个 SHA-256 与 runner 标识，由第三条 job 对账。
