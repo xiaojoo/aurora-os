@@ -1858,12 +1858,21 @@ fn park_until_init_exits(init: Option<usize>) {
         // 窗口给足：一次 `run` 要读卷上 17 KiB（AHCI 逐扇区，遇"发射被吞"还会恢复重发）
         // + shell 侧 5 s 的 17 号等待。8 s 实测不够（0x1e6→0x1ec 就没窗口了），给到 ~30 s。
         if let Some(g) = init {
+            // wait_for_task 的超时靠 tick 推进；前面的用例可能把 BSP 定时器停了，
+            // 定时器不在跑时窗口永不触发，这里自足启停并还原，避免整机永久挂死。
+            let timer_was_running = apic::timer_running();
+            if !timer_was_running {
+                let _ = apic::timer_start();
+            }
             let _ = apic::with_interrupts(|| {
                 let samples = if crate::filesystem::fs_open::port() == 1 {
                     if cfg!(feature = "s5-stress") { 60_000 } else { 15_000 }
                 } else { 1_500 };
                 sched::wait_for_task(g, crate::clock::window_cycles(samples))
             });
+            if !timer_was_running {
+                let _ = apic::timer_stop();
+            }
             crate::log_info!("a3-shell: 会话收工（或窗口到）");
         }
     }

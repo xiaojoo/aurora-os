@@ -62,16 +62,16 @@ fn t_clock_uptime() -> bool {
     let b = read_uptime();
     let monotonic_ok = a >= 0 && b >= a;
 
-    // ---- ② 与 ticks 对账：等 2 个 tick，uptime 增量必须 ≥ 2×tick_period 的微秒。
+    // ---- ② 与 ticks 对账：等 3 个 tick，uptime 增量必须 ≥ 1 个 tick 周期的微秒。
     //     等待需要定时器在跑；`.ktests` 次序由链接器决定，本用例自足于时钟状态
     //     （与 `t_wait_timeout` 同一条纪律：先探，停了才开，用完还原）。
     let was_running = crate::arch::x86_64::apic::timer_running();
     if !was_running {
         crate::arch::x86_64::apic::timer_start().ok();
     }
-    // 测试入口的 IF 是关的，上一段可能把一发 tick 留在 LAPIC IRR 上。先交出这发、
-    // 对齐到 tick 边界，否则“等 2 发”可能从已挂起的一发起算：两发之间只隔相位余量
-    // （实测 6.5 ms < 10 ms 周期，KVM 上 0.2 ms），下界 T 不再成立。
+    // 测试入口的 IF 是关的，LAPIC IRR 上最多挂一发 tick（硬件只保留一个 pending）。
+    // 先排空一次；但排空与 t0 之间仍可能再latch一发，所以下面按 3 发观测：
+    // 第一发即使立即兑现（0 耗时），第 2、3 发之间也必然跨过一个完整 tick 周期。
     let _ = crate::arch::x86_64::apic::wait_ticks(
         crate::arch::x86_64::apic::ticks(),
         1,
@@ -80,25 +80,30 @@ fn t_clock_uptime() -> bool {
     let t0 = read_uptime();
     let w = crate::arch::x86_64::apic::wait_ticks(
         crate::arch::x86_64::apic::ticks(),
-        2,
+        3,
         clock::window_cycles(2),
     );
     let t1 = read_uptime();
     if !was_running {
         crate::arch::x86_64::apic::timer_stop().ok();
     }
-    // **对账口径（ADR-137 修订）**：`wait_ticks(t, 2, ..)` 等的是"计数 ≥ 2"，
-    // 它可能在 tick 边界**中途**开始 ⇒ 实际等待在 [1, 2] 个 tick 周期之间。
-    // 初版把下界写成 2 个整周期（20 ms），在 a3-shell 档实测增量 19023 µs < 20000
-    // ⇒ 红——那是判据的数学错误，不是内核错（§399 的 prockill 同族：跨档才暴露）。
-    // 正确的下界：跨越 2 个 tick 边界**至少跨过 1 个完整周期**；
-    // 上界：≤ 窗口 cycles 换算的微秒（wait_ticks 自带的上界）。
-    // 上界再加 1 个 tick 周期余量：`t1` 在 `wait_ticks` 返回**之后**才读，
-    // 中间的指令可能跨过又一个 tick 边界（实测差 44 µs，正好半个周期以内）。
+    // **对账口径**：观测到 3 发 tick，最多一发是入口前已挂起的（立即兑现），
+    // 其余两发是真实新到的边界 ⇒ 第一发到第三发必然跨过至少 1 个完整周期。
+    // 初版按 2 发 + 下界 2 个周期不成立（中途开始只跨 [1,2] 周期，§399 同族）；
+    // 按 2 发取下界 1 周期又会被入口迟到的一发击穿（实测增量 540~8033 µs < 10 ms）。
+    // 3 发把这两种边界一并覆盖：
+    //   下界 = 1 个 tick 周期；
+    //   上界 = 窗口 cycles + 2 个 tick 周期（窗口 + 最多两段新边界；若第一发是
+    //          pending，则第三发最多落在 t0 + 2T 处）。`t1` 在 wait_ticks 返回后
+    //          才读，再留 +1 µs 吸收读表指令的余量。
     let (lo_us, hi_us) = clock::current().map_or((None, None), |c| {
         (
             clock::micros(c.tick_period_cycles),
-            clock::micros(w.cycles.saturating_add(c.tick_period_cycles)),
+            clock::micros(
+                w.cycles
+                    .saturating_add(c.tick_period_cycles)
+                    .saturating_add(c.tick_period_cycles),
+            ),
         )
     });
     let ticks_ok = match (lo_us, hi_us) {
@@ -108,7 +113,7 @@ fn t_clock_uptime() -> bool {
         _ => false,
     };
     crate::log_info!(
-        "uptime: 2tick 等待={} 增量={}us 区间=[{}..{}]us (窗口={} cycles 轮数={})",
+        "uptime: 3tick 等待={} 增量={}us 区间=[{}..{}]us (窗口={} cycles 轮数={})",
         was_running, t1.saturating_sub(t0),
         lo_us.unwrap_or(0), hi_us.unwrap_or(0), w.cycles, w.rounds
     );

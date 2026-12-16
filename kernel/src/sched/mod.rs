@@ -3603,13 +3603,27 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
         return;
     }
     let nslot = slot_of(next);
-    // 锁内只取下一个任务的归属值（Copy），写 CR3 在放锁之后做
-    let (next_as, next_slot) = {
-        let s = rq(cpu);
-        (s.tasks[nslot].as_pml4, s.tasks[nslot].as_slot)
-    };
-    {
+    // 换入所需的字段全部在同一把 RUNQ 锁里复核并快照，锁外不再回读任务槽。
+    // pick_next 放锁到换入之间，目标可能被另一个 CPU `terminate_task` 掉
+    // （state=Free, frame=0）；旧写法在锁外再读 frame，会以 resume=0 调
+    // context_load，在 if_patch 处写 0xa0 触发内核 #PF。锁内复核后要么提交，
+    // 要么放弃这次换人；提交后 s.current==next，terminate 走 on_cpu_now 延迟回收，
+    // 栈与 XSAVE 区保持有效直到下一次抢占点。
+    let (next_as, next_slot, resume, force_if_open, prev_xsave, next_xsave) = {
         let mut s = rq(cpu);
+        if s.tasks[nslot].state != TaskState::Runnable
+            || s.tasks[nslot].frame == 0
+            || s.tasks[nslot].cpu() != cpu
+        {
+            FLAGS[cpu].need.store(false, Ordering::Relaxed);
+            return;
+        }
+        let next_as = s.tasks[nslot].as_pml4;
+        let next_slot = s.tasks[nslot].as_slot;
+        let resume = s.tasks[nslot].frame;
+        let force_if_open = s.tasks[nslot].user || s.tasks[nslot].never_ran;
+        let next_xsave = (s.tasks[nslot].xsave_pa, s.tasks[nslot].xsave_pages, s.tasks[nslot].user);
+        let prev_xsave = (s.tasks[mslot].xsave_pa, s.tasks[mslot].xsave_pages, s.tasks[mslot].user);
         // 只有 Running 才降级成 Runnable。**不能**把 Done 又改回 Runnable：
         // 收工后的任务还在自己最后那段 spin 循环里，而它是带 IF=1 跑上来的，
         // 于是"标记完成 → 被时钟抢占 → 又被复活"会永远循环，
@@ -3640,7 +3654,8 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
         // 位置在锁内：与 `kstack_lo/hi` 的其余写入同源，出了锁就分不清
         // "这一份属于换入前还是换入后的任务"。
         trap::set_kstack_range(cpu, s.tasks[nslot].kstack_lo, s.tasks[nslot].kstack_hi);
-    }
+        (next_as, next_slot, resume, force_if_open, prev_xsave, next_xsave)
+    };
     // W3 P5b（ADR-075 决策 2）：换入谁的表就与**实际 CR3** 比，相同不写（A2 的"不同才写"）。
     // **不拿 prev 任务的记录来比**：登记（`set_aspace`）只改记录、不改 CR3，所以"当前任务的记录"
     // 与实际 CR3 可以不一致；按记录比会漏写，实测后果是工人跑在内核表上读它自己 AS 的 VA
@@ -3668,10 +3683,7 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
     // 仍然只对**用户任务**做：内核任务不碰 FPU（`user == false` 时 `xsave_pa == 0`）。
     if crate::arch::x86_64::fpu::available() {
         // 换出前：若 prev 是用户任务且有区 ⇒ 保存。
-        let (prev_pa, prev_pages, prev_user) = {
-            let s = rq(cpu);
-            (s.tasks[mslot].xsave_pa, s.tasks[mslot].xsave_pages, s.tasks[mslot].user)
-        };
+        let (prev_pa, prev_pages, prev_user) = prev_xsave;
         if prev_user && prev_pa != 0 {
             crate::arch::x86_64::fpu::save(crate::arch::x86_64::fpu::XsaveArea {
                 pa: prev_pa,
@@ -3679,10 +3691,7 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
             });
         }
         // 换入前：若 next 是用户任务且有区 ⇒ 恢复。
-        let (next_pa, next_pages, next_user) = {
-            let s = rq(cpu);
-            (s.tasks[nslot].xsave_pa, s.tasks[nslot].xsave_pages, s.tasks[nslot].user)
-        };
+        let (next_pa, next_pages, next_user) = next_xsave;
         if next_user && next_pa != 0 {
             crate::arch::x86_64::fpu::restore(crate::arch::x86_64::fpu::XsaveArea {
                 pa: next_pa,
@@ -3706,7 +3715,7 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
         let sw = FLAGS[cpu].switches.load(Ordering::Relaxed) - 1;
         crate::log_info!(
             "sw#{} cpu{} {}->{} me_frame={:#x} next_frame={:#x} st=[{:?},{:?},{:?}] need_rs={} ticks={}",
-            sw, cpu, me, next, frame, s.tasks[nslot].frame,
+            sw, cpu, me, next, frame, resume,
             s.tasks[0].state, s.tasks[1].state, s.tasks[2].state,
             FLAGS[cpu].need.load(Ordering::Relaxed), FLAGS[cpu].ticks.load(Ordering::Relaxed)
         );
@@ -3765,9 +3774,11 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
     // 这不是「负样本坏了」，而是**它证的东西变了**：它原来证「窗口规则必要」，
     // 现在只证「`never_ran` 分支也能救」。两条都关掉，才回到原来证的那一条。
     #[cfg(not(feature = "fault-if-carriage"))]
-    if rq(cpu).tasks[nslot].user || rq(cpu).tasks[nslot].never_ran {
+    if force_if_open {
         if_open = true;
     }
+    #[cfg(feature = "fault-if-carriage")]
+    let _ = force_if_open;
     IF_LOADS[usize::from(if_open)].fetch_add(1, Ordering::Relaxed);
     // §220 **零串口换入探针**：run-701 实测 BSP 在 ring3 关中断自旋（IF=0 HLT=0 RIP 用户半区、
     // LAPIC IRR=32 已锁存）⇒ 要回答"换入它时牌是几"。只写静态量、串口零加行。
@@ -3788,7 +3799,6 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
     // P1 的 SUM/MIN/MAX 三张表**今天仍是全局一份**。这在本段是成立的，因为
     // `runs_sched` 只有 BSP 为真——AP 跑调度之后，"两个核的切换成本"会被合成一个 min，
     // 那把尺子的含义就变了（与 P3/P5 同一件事，一起 per-CPU 化，见任务 #11 的第 2 步）。
-    let resume = rq(cpu).tasks[nslot].frame;
     // SAFETY: resume 由 spawn 合成或上一次抢占时保存，落在该任务自己的栈上
     unsafe { context_load(resume, if_open as u64) }
 }

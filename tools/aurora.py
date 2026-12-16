@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 # Windows 控制台默认 GBK：中文能编码，但 ✓/✗/→ 这类字符会抛 UnicodeEncodeError 直接崩掉
@@ -171,8 +172,11 @@ QEMU_SMP = "4"
 # 取值：""（默认，TCG）/ "tcg" / "whpx" / "kvm"（仅显式跨环境验证）。
 QEMU_ACCEL = ""
 QEMU_MEM = os.environ.get("AURORA_MEM", "512M")
-# 第 30 行的窗口按"每秒几万条 raise"的量级定，不是按一次观测值定（BACKLOG 71）
-STORM_TIMEOUT = 6
+# 第 30 行的窗口按"每秒几万条 raise"的量级定，不是按一次观测值定（BACKLOG 71）。
+# 窗口是**上限**：TCG 下先要等内核跑到 t_irq_ahci（Linux 链接序里它在 100 个用例之后，
+# 6s 到不了就 raise=0 假红），因此给足 60s；到注入点后由 `_StormStop` 数到 2×下限即停，
+# 日志量仍被钉在下限附近的量级，不会放任 180s 的 7.4 GiB。
+STORM_TIMEOUT = 60
 STORM_FLOOR = 10_000
 QEMU_CPU = "max"
 DEBUGEXIT_IOBASE = "0xf4"
@@ -5571,7 +5575,7 @@ def _prep_verdict(kind: str, msg: str) -> tuple[str, int, str]:
     return kind, NO_PREP_RC[kind], f"[fatal] 这一档没准备好（{kind}）：{msg}"
 
 
-def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False, trace_events: str | None = None, accel: str | None = None) -> tuple[str, int, str]:
+def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False, trace_events: str | None = None, accel: str | None = None, early_stop: Callable[[], bool] | None = None) -> tuple[str, int, str]:
     use_accel = QEMU_ACCEL if accel is None else accel
     # 声明放在函数头：挂死取证要**这一跑的跑号**（读 RUN_SEQ），
     # 而 Python 要求 `global` 早于同一作用域里对这个名字的任何使用。
@@ -6015,14 +6019,30 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # 普通分支少了后面那一步。`communicate()` 在 kill 之后会等子进程真的退出。
         proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env())
-        try:
-            out_b, err_b = proc.communicate(timeout=timeout)
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            # 等它真死：句柄释放就发生在这一刻。
-            out_b, err_b = proc.communicate()
+        if early_stop is None:
+            try:
+                out_b, err_b = proc.communicate(timeout=timeout)
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                # 等它真死：句柄释放就发生在这一刻。
+                out_b, err_b = proc.communicate()
+                rc = -1
+        else:
+            # 证据够了就提前停：预算仍是上限，避免风暴日志把磁盘写满。
+            deadline = time.time() + timeout
             rc = -1
+            while True:
+                try:
+                    out_b, err_b = proc.communicate(timeout=0.25)
+                    rc = proc.returncode
+                    break
+                except subprocess.TimeoutExpired:
+                    if early_stop() or time.time() >= deadline:
+                        proc.kill()
+                        out_b, err_b = proc.communicate()
+                        rc = -1
+                        break
         # 与 `subprocess.run(capture_output=True)` 的返回形状对齐，
         # 后面那段 `r.stdout` / `r.stderr` 的读取一字不改。
         r = subprocess.CompletedProcess(cmd, rc, out_b, err_b)
@@ -10579,6 +10599,45 @@ def check_edge_absorption(ser: str, trc: Path, src: Path) -> tuple[list[str], st
                  f"{'，差额落在使能关着的窗口' if t['边沿'] >= t['投递'] else '，投递反超：已红'}）｜ {why}")
 
 
+class _StormStop:
+    """风暴跑的早停判据：增量读 trace 文件，数到 `floor` 条 `ahci_irq_raise` 就停。
+
+    只用于界住日志量；最终判定仍由 `check_storm` 对整份文件重新解析，不拿这个计数当判据。
+    """
+
+    def __init__(self, path: Path, floor: int) -> None:
+        self.path = path
+        self.floor = floor
+        self.pos = 0
+        self.pending = b""
+        self.raises = 0
+
+    def reached(self) -> bool:
+        if self.raises >= self.floor:
+            return True
+        if not self.path.exists():
+            return False
+        try:
+            with self.path.open("rb") as f:
+                f.seek(self.pos)
+                data = f.read()
+        except OSError:
+            return False
+        self.pos += len(data)
+        buf = self.pending + data
+        lines = buf.split(b"\n")
+        self.pending = lines.pop()
+        for raw in lines:
+            line = raw.decode("utf-8", errors="replace").rstrip("\r")
+            line = _TRACE_PREFIX_RE.sub("", line, count=1)
+            m = _EVENT_RE.match(line)
+            if m and m.group(1) == "ahci_irq_raise":
+                self.raises += 1
+                if self.raises >= self.floor:
+                    return True
+        return False
+
+
 def check_storm(trc: Path, floor: int) -> tuple[list[str], str]:
     """M5-g④ 第 30 行：故意不清 `PxIS` 之后，每一次清全局 `IS` 都成了新边沿 ⇒ 风暴。
 
@@ -14820,7 +14879,7 @@ def do_test(timeout: int) -> int:
         print("    对账:", x)
     EDGE_LOG.unlink(missing_ok=True)
 
-    print("=== 不清源就风暴：变体 irq-sticky-pxis，6 秒有界窗口（实测 180 秒会写出 7.4 GiB 日志）===")
+    print(f"=== 不清源就风暴：变体 irq-sticky-pxis，{STORM_TIMEOUT} 秒有界窗口；到 2×下限即停（实测 180 秒会写出 7.4 GiB 日志）===")
     EVENTS_TXT.unlink(missing_ok=True)
     STORM_LOG.unlink(missing_ok=True)
     TRACE_LOG.unlink(missing_ok=True)
@@ -14830,9 +14889,11 @@ def do_test(timeout: int) -> int:
     stv, stlog = "HANG", ""
     st_verdict, st_bad, st_why = "HANG", [], "跳过"
     if STORM_TIMEOUT > 0:
+        _stop = _StormStop(STORM_LOG, STORM_FLOOR * 2)
         stv, strc, stlog = do_run(["irq-sticky-pxis"], STORM_TIMEOUT,
                                   extra=(f"-d int,trace:ahci_check_irq,trace:ahci_irq_raise "
-                                         f"-D {STORM_LOG}"), accel="tcg")
+                                         f"-D {STORM_LOG}"), accel="tcg",
+                                  early_stop=_stop.reached)
         st_bad, st_why = check_storm(STORM_LOG, STORM_FLOOR)
         if stv == "HANG":
             st_verdict = "HANG" if not st_bad else "CONTENT-MISMATCH"

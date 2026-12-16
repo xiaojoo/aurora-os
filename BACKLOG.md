@@ -42085,3 +42085,22 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 验证：收编后 main 树哈希不变（9257b9f8…），代码与已验证版本逐字节一致；
   六条分支顶均为 main 祖先（merge-base --is-ancestor 全真）。
 - 处置：push main 后删除远端 6 条分支，只保留 main；本地历史分支/worktree 不受影响。
+
+## 2026-12-17 ADR-761 落地：CI 矩阵偶发四处根因修复（阶段 0 收口前置）
+
+- 背景：run `49880326370`（`f7708ee`，内核树同 `c7e2116`）qemu-matrix **26/127 不符合**，与
+  ADR-761（run `49843691693` 的 11 条）同族根因，在另一颗 KVM 宿主上复发面更大
+  （`t_clock_uptime` 相位竞态击中 34 跑）。应用 12-16 已采纳的 ADR-761 完整改动集
+  （此前为双机对齐暂存于 stash，本次 pop 落地）。
+- 四处修复：① `sched/preempt_point` 单锁内复核 `Runnable && frame!=0 && cpu==this` 并快照换入字段
+  （修 8 个 `#PF cr2=0xa0`：锁外回读已被 `terminate_task` 回收的槽）；② `main/park_until_init_exits`
+  定时器自足启停（修 a3-shell 收工挂死）；③ `ktests/uptime` 改 3 发观测、下界 1 完整周期
+  （修 IRR 最多挂 1 发致 `wait_ticks(2)` 增量被相位余量击穿）；④ `aurora.py` `STORM_TIMEOUT` 6→60
+  + `do_run early_stop` + `_StormStop` 数 trace 到 2×`STORM_FLOOR` 早停（修 TCG 风暴行 `raise=0` 假红）。
+  配套 ADR-761、INDEX、module-interfaces（+`apic::timer_running`）。
+- 本地验证：`aurora.py check` 56/56 RC=0（含 check-kernel-build）；默认档 TCG `run` PASS 7.2s、
+  ktests 109/109。风暴/a3 档须走 test harness 专用路径（早停/自动探针），plain `run` 非其判定口径
+  （a3 plain run 实测 ktests 199/199 全过后停在 shell 交互段，属预期）。
+- 文档：执行记录 §二十三（ADR-761 根因修复，12-16）+ §二十四（阶段完成度审计，12-17），
+  文末追加冲突按时间序解决；夹具 .elf 为本地重建产物，已还原不入库。
+- 待：推送触发 CI qemu-matrix 复跑，期望 127/127；全绿后入档证据并实创 `v0.1.0-alpha` tag 收口阶段 0。

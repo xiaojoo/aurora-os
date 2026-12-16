@@ -80,6 +80,7 @@ public_api = [
   "apic::tick_delta_max_cycles",
   "apic::tick_delta_sum",
   "apic::ticks",
+  "apic::timer_running",
   "apic::timer_start",
   "apic::timer_stop",
   "apic::wait_ticks",
