@@ -12223,9 +12223,7 @@ def check_ktest_drained_predicate() -> list[str]:
         "memory/mm.rs": ("3 处（t_aspace_create_switch_destroy / t_handle_transfer / "
                          "t_vmo_syscalls 的收场）；当前稳定通过，未逐项验证是否该换 drain_reap_for", 3),
         "storage/fs_open.rs": ("2 处（fileprobe 收场 + import）；当前稳定通过，未逐项验证", 2),
-        "syscall/sync.rs": ("2 处（t_syncprobe 之前的等待辅助 + import）；当前稳定通过，未逐项验证", 2),
-        "syscall/elf.rs": ("1 处（import 行，t_probe_ring3 已改用 drain_reap_for）；"
-                          "import 待清理", 1),
+        "syscall/sync.rs": ("1 处（t_syncprobe 之前的等待辅助）；当前稳定通过，未逐项验证", 1),
     }
     seen: dict[str, int] = {}
     for path in sorted(kt.rglob("*.rs")):
