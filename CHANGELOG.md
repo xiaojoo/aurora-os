@@ -3,11 +3,10 @@
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-**当前没有任何已发布版本（0 个 tag）。** 首个计划标签为 `v0.1.0-alpha`，
-退出条件见 `docs/外部评估核实与执行记录-20261214.md` 的路线图表。
+首个发布标签为 `v0.1.0-alpha`（2026-12-16，阶段 0 出口；下面 `[v0.1.0-alpha]` 即该版本）。
 逐轮施工细节与全部读数在 `BACKLOG.md`（追加式台账）与 `docs/adr/`，本文件只记里程碑级变化。
 
-## [Unreleased]
+## [v0.1.0-alpha] - 2026-12-16
 
 ### Added
 - 许可证：**MIT**，工作区全部 38 个成员统一 `license = "MIT"`（`LICENSE` + 各 `Cargo.toml`）；
