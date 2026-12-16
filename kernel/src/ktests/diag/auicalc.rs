@@ -119,7 +119,6 @@ fn t_auicalc_executes() -> bool {
     // 临时诊断（KVM all-zero）：装载后立即核对魔数/页表/自写哨兵。
     let scratch_va = loaded.data_va + 18 * 8;
     let pre_magic = crate::user::read_at(loaded.data_va).unwrap_or(0);
-    crate::user::write_at(scratch_va, 0xDEAD_BEEF_CAFE_1234);
     let pre_scratch = crate::user::read_at(scratch_va).unwrap_or(0);
     let pre_leaf = crate::mm::leaf_value(loaded.data_va).unwrap_or(0);
     let pre_frame = crate::mm::aspace_leaf_frame(crate::mm::our_cr3(), loaded.data_va & !0xfff);
