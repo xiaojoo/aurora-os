@@ -116,16 +116,8 @@ fn t_auicalc_executes() -> bool {
         crate::log_fatal!("auicalc: data_va=0，无法读证据槽");
         return false;
     }
-    // 临时诊断（KVM all-zero）：装载后立即核对魔数/页表/自写哨兵。
+    // 临时诊断（KVM all-zero）：只保留 post 读数，看是否复现旧失败。
     let scratch_va = loaded.data_va + 18 * 8;
-    let pre_magic = crate::user::read_at(loaded.data_va).unwrap_or(0);
-    let pre_scratch = crate::user::read_at(scratch_va).unwrap_or(0);
-    let pre_leaf = crate::mm::leaf_value(loaded.data_va).unwrap_or(0);
-    let pre_frame = crate::mm::aspace_leaf_frame(crate::mm::our_cr3(), loaded.data_va & !0xfff);
-    crate::log_info!(
-        "auicalc-diag: pre magic={:#x} scratch={:#x} leaf={:#x} frame={:?} cr3={:#x}",
-        pre_magic, pre_scratch, pre_leaf, pre_frame, crate::mm::our_cr3()
-    );
 
     crate::sched::init_boot_task();
     crate::sched::start_workers();
