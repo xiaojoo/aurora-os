@@ -10484,6 +10484,9 @@ STORM_EVENTS = ["ahci_check_irq", "ahci_irq_raise"]
 _EVENT_RE = re.compile(r"^(ahci_\w+) ahci\([0-9a-f]+\)(?:\[(\d)\])?: (.*)$")
 _TRANS_RE = re.compile(r"(0x[0-9a-f]+)\s*-->\s*(0x[0-9a-f]+)")
 _INT21_RE = re.compile(r": v=21 e=")
+# QEMU 的 log trace 后端（Debian/Ubuntu 的 `+ds` 构建默认用它）在每条事件前加
+# `pid@epoch.event:`，simple 后端没有前缀。解析前统一剥掉，两种构建才看同一套行。
+_TRACE_PREFIX_RE = re.compile(r"^\d+@[0-9]+(?:\.[0-9]+)?:")
 # 事件行里 PxIS 的 W1C 是"清源"这件事在设备侧的唯一可见形状
 _W1C_RE = re.compile(r"ahci_port_write .*\[reg:PxIS\]")
 
@@ -10514,7 +10517,8 @@ def parse_ahci_trace(path: Path, cap: int = 6_000_000) -> dict[str, int]:
             if out["行数"] > cap:
                 out["截断"] = 1
                 break
-            m = _EVENT_RE.match(line.rstrip("\n"))
+            line = _TRACE_PREFIX_RE.sub("", line.rstrip("\n"), count=1)
+            m = _EVENT_RE.match(line)
             if m:
                 name, rest = m.group(1), m.group(3)
                 if name == "ahci_check_irq":
@@ -10532,7 +10536,7 @@ def parse_ahci_trace(path: Path, cap: int = 6_000_000) -> dict[str, int]:
                     out["trigger"] += 1
                 elif name == "ahci_cmd_done":
                     out["cmd_done"] += 1
-                if _W1C_RE.match(line.rstrip("\n")):
+                if _W1C_RE.match(line):
                     out["pxis_w1c"] += 1
             elif _INT21_RE.search(line):
                 out["投递"] += 1
@@ -11508,7 +11512,7 @@ def check_baseline_packages() -> list[str]:
         if not ct.is_file():
             return (False, "")
         t = ct.read_text(encoding="utf-8")
-        mm = re.search('^name\s*=\s*"([^"]+)"', t, re.M)
+        mm = re.search(r'^name\s*=\s*"([^"]+)"', t, re.M)
         if not mm:
             return (False, "")
         name = mm.group(1)

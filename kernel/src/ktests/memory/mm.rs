@@ -1746,18 +1746,37 @@ fn t_aspace_map_vmo() -> bool {
         && sd2.acks[ap1] == sd1.acks[ap1] + 1
         && sd2.requests == sd1.requests + 1
         && (0..cpu::MAX_CPUS).all(|c| c == ap1 || c == me || sd2.acks[c] == sd1.acks[c]);
+    // ⑥d ABA：旧映射晚于自己的 AS 销毁，而新 AS 复用同一槽与同一 PML4 帧时，
+    // 旧 Drop 不能把新 AS 里的叶子当成自己的清掉（S5 千次 spawn 的 DoubleFree 根因）。
+    // 世代号不一致就必须走 live=false 分支，只还自己原来那几帧的参考。
+    let slot2 = a2.slot();
+    let va3 = mm::VirtAddr(0x1_0000_2000);
+    let old_m = match vmo::vmo_map(id, &a2, va3, flags) {
+        Ok(m) => m,
+        Err(e) => { crate::log_fatal!("asmap: ABA 旧映射失败 {:?}", e); return false; }
+    };
+    drop(a2);
+    let a3 = match mm::aspace_new() {
+        Some(h) => h,
+        None => { crate::log_fatal!("asmap: AS3 建不起来"); return false; }
+    };
+    let aba_slot = a3.slot() == slot2;
+    let new_m = vmo::vmo_map(id, &a3, va3, flags);
+    drop(old_m);
+    let aba_ok = aba_slot && new_m.is_ok() && mm::aspace_leaf(&a3, va3).is_some();
+    drop(new_m);
+    drop(a3);
     // ⑧ 表页与帧都回基线（非内核 AS 按需建的下级表页记 MOD_AS_PT，销毁时归还）
     drop(a1);
-    drop(a2);
     vmo::vmo_unref(id);
     let f1 = mm::free_frames();
     let base_ok = f1 == f0 && mm::aspace_count() == 0 && vmo::vmo_count() == 0;
     crate::log_info!(
-        "asmap(P5c-2): 双AS={} 同树拒={} W^X={} 高半区拒={} 叶同帧={} 互不影响={} 按槽铺={} 死槽拒={} 丢掉后没了={} 收窄=(reg{} ack{}) 基线=(free{}->{} as{} vmo{})",
-        both_ok, tree_ok, wx_ok, hi_ok, leaf_ok, indep_ok, slot_ok, dead_ok, slot_gone, reg.is_some(),
+        "asmap(P5c-2): 双AS={} 同树拒={} W^X={} 高半区拒={} 叶同帧={} 互不影响={} 按槽铺={} 死槽拒={} 丢掉后没了={} ABA={} 收窄=(reg{} ack{}) 基线=(free{}->{} as{} vmo{})",
+        both_ok, tree_ok, wx_ok, hi_ok, leaf_ok, indep_ok, slot_ok, dead_ok, slot_gone, aba_ok, reg.is_some(),
         sd2.acks[ap1] - sd1.acks[ap1], f0, f1, mm::aspace_count(), vmo::vmo_count());
     let ok = both_ok && tree_ok && wx_ok && hi_ok && leaf_ok && indep_ok
-        && slot_ok && dead_ok && slot_gone && narrowed_ok && base_ok;
+        && slot_ok && dead_ok && slot_gone && aba_ok && narrowed_ok && base_ok;
     if !ok {
         crate::log_fatal!(
             "asmap: 判据不成立 双AS={} 同树={} wx={} 高半区={} 叶={} 独立={} 按槽铺={} 死槽拒={} 丢后没={} 收窄={} 基线={}",

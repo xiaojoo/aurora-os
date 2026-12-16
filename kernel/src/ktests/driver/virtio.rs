@@ -461,7 +461,11 @@ fn t_virtio_async() -> bool {
     let target = TargetId(0x5600_0000);
     let before = virtio::async_stats(0).unwrap_or((0, 0, 0, 0, 0, 0));
     fn wait_claim(disk: &VirtioDisk, target: TargetId) -> Option<block_io::LeaseClaim> {
-        for _ in 0..10_000 {
+        // 时间死线而不是固定轮询次数：KVM 下客机很快，固定 10k 次会在宿主
+        // I/O 线程完成请求之前就放弃，租约槽随后一直占着（AsyncBusy 级联）。
+        let t0 = crate::tsc::now();
+        let budget = crate::clock::window_cycles(100);
+        loop {
             if let Some(c) = block_io::async_take_completion(target) {
                 return Some(c);
             }
@@ -470,8 +474,11 @@ fn t_virtio_async() -> bool {
                     return Some(c);
                 }
             }
+            if crate::tsc::now().wrapping_sub(t0) >= budget {
+                return None;
+            }
+            crate::tsc::spin(1_000);
         }
-        None
     }
 
     let read_id = match block_io::async_submit(&disk, target, 0, 1, false, 201, None) {
@@ -492,13 +499,28 @@ fn t_virtio_async() -> bool {
     let small_id1 = virtio::async_submit(0, 1, 1, 1, false).is_ok();
     let mut one = [IoCompletion { local_id: 0, sectors_done: 0, error: None }; 1];
     let mut small_ok = small0 && small1 && small_id0 && small_id1;
-    for _ in 0..10_000 {
-        if disk.reap(&mut one) > 0 { break; }
+    let budget = crate::clock::window_cycles(100);
+    let t0 = crate::tsc::now();
+    loop {
+        if disk.reap(&mut one) > 0 {
+            break;
+        }
+        if crate::tsc::now().wrapping_sub(t0) >= budget {
+            break;
+        }
+        crate::tsc::spin(1_000);
     }
     small_ok &= one[0].sectors_done == 1 && one[0].error.is_none();
     one[0].local_id = 0;
-    for _ in 0..10_000 {
-        if disk.reap(&mut one) > 0 { break; }
+    let t0 = crate::tsc::now();
+    loop {
+        if disk.reap(&mut one) > 0 {
+            break;
+        }
+        if crate::tsc::now().wrapping_sub(t0) >= budget {
+            break;
+        }
+        crate::tsc::spin(1_000);
     }
     small_ok &= one[0].local_id != 0 && one[0].sectors_done == 1 && one[0].error.is_none();
     let _ = virtio::async_release(0, 0);
@@ -575,9 +597,16 @@ fn t_virtio_async_long() -> bool {
     let held = virtio::async_release(0, lease).is_err();
     let mut done = [virtio::VirtioIoCompletion { local_id: 0, sectors_done: 0, error: None }; 1];
     let mut count = 0;
-    for _ in 0..10_000 {
+    let t0 = crate::tsc::now();
+    let budget = crate::clock::window_cycles(100);
+    loop {
         count = virtio::async_reap(0, &mut done);
-        if count != 0 { break; }
+        if count != 0 {
+            break;
+        }
+        if crate::tsc::now().wrapping_sub(t0) >= budget {
+            break;
+        }
         crate::tsc::spin(1_000);
     }
     let write_ok = count == 1 && done[0].sectors_done == SECTORS && done[0].error.is_none();
@@ -616,9 +645,16 @@ fn t_virtio_submit_ownership() -> bool {
     crate::tsc::spin(10_000_000);
     let mut done = [virtio::VirtioIoCompletion { local_id: 0, sectors_done: 0, error: None }; 1];
     let mut count = 0;
-    for _ in 0..10_000 {
+    let t0 = crate::tsc::now();
+    let budget = crate::clock::window_cycles(100);
+    loop {
         count = virtio::async_reap(0, &mut done);
-        if count != 0 { break; }
+        if count != 0 {
+            break;
+        }
+        if crate::tsc::now().wrapping_sub(t0) >= budget {
+            break;
+        }
         crate::tsc::spin(1_000);
     }
     let want_error = cfg!(feature = "fault-virtio-submit-ctx")

@@ -69,6 +69,14 @@ fn t_clock_uptime() -> bool {
     if !was_running {
         crate::arch::x86_64::apic::timer_start().ok();
     }
+    // 测试入口的 IF 是关的，上一段可能把一发 tick 留在 LAPIC IRR 上。先交出这发、
+    // 对齐到 tick 边界，否则“等 2 发”可能从已挂起的一发起算：两发之间只隔相位余量
+    // （实测 6.5 ms < 10 ms 周期，KVM 上 0.2 ms），下界 T 不再成立。
+    let _ = crate::arch::x86_64::apic::wait_ticks(
+        crate::arch::x86_64::apic::ticks(),
+        1,
+        clock::window_cycles(2),
+    );
     let t0 = read_uptime();
     let w = crate::arch::x86_64::apic::wait_ticks(
         crate::arch::x86_64::apic::ticks(),

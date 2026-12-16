@@ -2775,6 +2775,9 @@ pub fn aspace_leaf(space: &AspaceHandle, va: VirtAddr) -> Option<u64> {
 pub struct AspaceMapping {
     /// `None` = 内核那份 AS（今天所有任务共用它，见 `aspace_map_self`）。
     as_slot: Option<u16>,
+    /// 铺映射那一刻槽的世代号。槽被销毁并复用后，即使新 AS 的 PML4 恰好
+    /// 拿到同一物理帧，也不能把旧映射的 Drop 认到新 AS 的叶子上（ABA）。
+    as_gen: u32,
     root: u64,
     va: VirtAddr,
     pages: usize,
@@ -2826,7 +2829,7 @@ impl Drop for AspaceMapping {
                 None => true,
                 Some(slot) => {
                     let e = &aspaces().items[usize::from(slot)];
-                    e.used && e.pml4 == self.root
+                    e.used && e.gen == self.as_gen && e.pml4 == self.root
                 }
             };
             if live {
@@ -2908,7 +2911,8 @@ pub fn aspace_map(
         return Err(MmError::NoSuchAspace);
     }
     let root = e.pml4;
-    map_shared(root, Some(space.slot), frames, va, flags, owner)
+    let gen = e.gen;
+    map_shared(root, Some(space.slot), gen, frames, va, flags, owner)
 }
 
 /// 铺进**内核那份 AS** 的用户半区（ADR-074 决策 4 的 P4b 形状）。
@@ -2922,7 +2926,7 @@ pub fn aspace_map_self(
     flags: PageFlags,
     owner: ModuleId,
 ) -> Result<AspaceMapping, MmError> {
-    map_shared(s().pml4_phys, None, frames, va, flags, owner)
+    map_shared(s().pml4_phys, None, 0, frames, va, flags, owner)
 }
 
 /// 按**槽号**铺映射（ADR-075 决策 6：14 号的 `rdx`=AS 句柄那条路）。
@@ -2944,7 +2948,7 @@ pub fn aspace_map_slot(
     if !e.used {
         return Err(MmError::NoSuchAspace);
     }
-    map_shared(e.pml4, Some(slot), frames, va, flags, owner)
+    map_shared(e.pml4, Some(slot), e.gen, frames, va, flags, owner)
 }
 
 /// **ADR-447：大页映射的独立所有权句柄。**
@@ -2961,6 +2965,7 @@ pub fn aspace_map_slot(
 /// 所以只需记「基帧号 + 大页个数」，**不需要 512 个帧号**。
 pub struct HugeMapping {
     as_slot: Option<u16>,
+    as_gen: u32,
     root: u64,
     va: VirtAddr,
     /// 基帧号（必然 512 对齐）。
@@ -2985,7 +2990,7 @@ impl Drop for HugeMapping {
                 None => true,
                 Some(slot) => {
                     let e = &aspaces().items[usize::from(slot)];
-                    e.used && e.pml4 == self.root
+                    e.used && e.gen == self.as_gen && e.pml4 == self.root
                 }
             };
             if live {
@@ -3039,6 +3044,7 @@ pub fn aspace_map_huge(
         return Err(MmError::NoSuchAspace);
     }
     let root = e.pml4;
+    let gen = e.gen;
     for k in 0..huge_pages {
         let a = va.0 + (k as u64) * HUGE;
         // SAFETY: root validated, va canonical and 2MiB aligned, VMM held
@@ -3076,12 +3082,13 @@ pub fn aspace_map_huge(
     }
     MAP_CALLS.fetch_add(1, Ordering::Relaxed);
     MAPPED_PAGES.fetch_add(huge_pages * 512, Ordering::Relaxed);
-    Ok(HugeMapping { as_slot: Some(space.slot), root, va, base_frame, huge_pages, owner })
+    Ok(HugeMapping { as_slot: Some(space.slot), as_gen: gen, root, va, base_frame, huge_pages, owner })
 }
 /// 两个入口共用的铺设体。调用方已持 VMM 并核对过根。
 fn map_shared(
     root: u64,
     as_slot: Option<u16>,
+    as_gen: u32,
     frames: &[u64],
     va: VirtAddr,
     flags: PageFlags,
@@ -3149,7 +3156,7 @@ fn map_shared(
             }
         }
     }
-    let mut out = AspaceMapping { as_slot, root, va, pages: n, frames: [0; MAX_AS_MAP_PAGES], owner };
+    let mut out = AspaceMapping { as_slot, as_gen, root, va, pages: n, frames: [0; MAX_AS_MAP_PAGES], owner };
     out.frames[..n].copy_from_slice(&got[..n]);
     Ok(out)
 }

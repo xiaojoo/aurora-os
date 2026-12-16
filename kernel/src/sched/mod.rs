@@ -489,7 +489,7 @@ pub enum OwnedItem {
 
 pub struct OwnedSet {
     items: [Option<OwnedItem>; MAX_OWNED],
-    n: usize,
+    n: AtomicUsize,
 }
 
 impl OwnedSet {
@@ -500,7 +500,7 @@ impl OwnedSet {
         const EMPTY: Option<OwnedItem> = None;
         Self {
             items: [EMPTY; MAX_OWNED],
-            n: 0,
+            n: AtomicUsize::new(0),
         }
     }
 
@@ -521,7 +521,8 @@ impl OwnedSet {
     }
 
     fn push_item(&mut self, it: OwnedItem) -> Result<(), mm::MmError> {
-        if self.n >= MAX_OWNED {
+        let n = self.n.load(Ordering::Relaxed);
+        if n >= MAX_OWNED {
             // 满了就把刚交来的项就地丢弃：`Map` 走 `Mapping::drop` 解映射并归还页框、
             // `Lazy` 走 `LazyHandle::drop` 归还整段区间、`AsMap` 走 `AspaceMapping::drop`
             // 清叶子并还帧参考——所以这里没有泄漏——调用方拿到 `Err` 会停下这条装载路径。
@@ -530,13 +531,13 @@ impl OwnedSet {
             drop(it);
             return Err(mm::MmError::Unsupported);
         }
-        self.items[self.n] = Some(it);
-        self.n += 1;
+        self.items[n] = Some(it);
+        self.n.store(n + 1, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn count(&self) -> usize {
-        self.n
+        self.n.load(Ordering::Relaxed)
     }
 
     /// 把整袋挂到**当前任务**名下，返回挂进去的条数。
@@ -564,11 +565,12 @@ impl OwnedSet {
     /// 显式 drop，竞态按构造消失。**只搬出，不改其余项的释放语义**：swap-remove 把末项
     /// 补进空位，`release_owned` 逐项 drop、不依赖顺序。找不到回 `None`（调用方据此红）。
     pub fn take_map_at(&mut self, va: u64) -> Option<mm::Mapping> {
-        let idx = (0..self.n)
+        let n = self.n.load(Ordering::Relaxed);
+        let idx = (0..n)
             .find(|&i| matches!(&self.items[i], Some(OwnedItem::Map(m)) if m.virt().0 == va))?;
         let it = self.items[idx].take()?;
-        self.n -= 1;
-        self.items[idx] = self.items[self.n].take();
+        self.n.store(n - 1, Ordering::Relaxed);
+        self.items[idx] = self.items[n - 1].take();
         match it {
             OwnedItem::Map(m) => Some(m),
             _ => None,
@@ -805,7 +807,7 @@ pub fn terminate_task(task: usize) -> bool {
         s.tasks[slot].as_slot = NO_ASPACE;
         s.tasks[slot].as_pml4 = 0;
         s.entries[slot] = None;
-        (slot, s.current == task, s.tasks[slot].owned.n > 0, was_blocked, s.tasks[slot].id, dead_proc)
+        (slot, s.current == task, s.tasks[slot].owned.count() > 0, was_blocked, s.tasks[slot].id, dead_proc)
     };
     // **被杀的线程也要给它的进程记一笔收工**（P5c-3 修的一条 P3 遗留洞）：
     // 这条路径不走 `finish_current`/`kill_current`，只清 `proc_id` 的话进程的 `threads`
@@ -985,7 +987,7 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
     #[cfg(feature = "unmap-trace")]
     {
         let s0 = rq(cpu);
-        let n0 = s0.tasks[slot].owned.n;
+        let n0 = s0.tasks[slot].owned.count();
         let mut hit = false;
         for i in 0..n0.min(MAX_OWNED) {
             if let Some(OwnedItem::Map(m)) = s0.tasks[slot].owned.items[i].as_ref() {
@@ -1017,7 +1019,7 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
                 return;
             }
         }
-        let n = core::mem::take(&mut s.tasks[slot].owned.n);
+        let n = s.tasks[slot].owned.n.swap(0, Ordering::Relaxed);
 
         for i in 0..n.min(MAX_OWNED) {
             if let Some(m) = s.tasks[slot].owned.items[i].take() {
@@ -1028,7 +1030,7 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
         // `bag.n` 也要填：它不是"装饰字段"，`OwnedSet::push` 用它当下标，
         // 而且第一版这里就是靠 `bag.n` 来数释放了几条 —— 而我从没往 bag.n 里加过，
         // 于是 `reap_released()` 恒为 0（现场：页确实被解映射了，计数却说什么都没发生）。
-        bag.n = released;
+        bag.n.store(released, Ordering::Relaxed);
     }
     // 只认**当前正在执行回收的宿主任务**：槽位参数是"被收的那个任务的槽"，
     // 不是宿主自己。看谁在执行，才能保证探针命中的是宿主栈上的这笔释放。
@@ -1067,7 +1069,7 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
             }
         }
     }
-    for it in bag.items.iter().take(bag.n) {
+    for it in bag.items.iter().take(bag.count()) {
         if let Some(it) = it {
             refund_asmap(it);
         }
@@ -1245,7 +1247,7 @@ pub fn reap(cpu: usize) -> usize {
             let (st, has_bag, _id, has_c, release_depth, held, xsave) = {
                 let mut s = rq(cpu);
                 let st = s.tasks[slot].state;
-                let n0 = s.tasks[slot].owned.n;
+                let n0 = s.tasks[slot].owned.count();
                 let mut has_c = false;
                 for k in 0..n0.min(MAX_OWNED) {
                     if let Some(OwnedItem::Map(m)) = s.tasks[slot].owned.items[k].as_ref() {
@@ -1255,7 +1257,7 @@ pub fn reap(cpu: usize) -> usize {
                 }
                 // Done 的判定带 `|| st == Done` 是因为"被杀但映射为空"也要归化成 Free，
                 // 否则槽位永远停在 Done —— 那正是 M4-1 撞过的"队列被占满"的形状。
-                let has_bag = s.tasks[slot].owned.n > 0 || st == TaskState::Done;
+                let has_bag = s.tasks[slot].owned.count() > 0 || st == TaskState::Done;
                 let id = s.tasks[slot].id;
                 let rd = s.tasks[slot].release_depth();
                 let held = s.tasks[slot].held;
@@ -2357,7 +2359,7 @@ pub fn init_idle() -> bool {
     // 不用 slot 0：那是启动/空闲上下文的位置，`init_boot_task`/`init_idle_task` 会重写它。
     // **ADR-244：同一条判据**（Free 且袋已空）。空闲上下文的 `Task` 字面量同样整体覆盖槽位。
     let Some(slot) = (1..MAX_TASKS)
-        .find(|&i| s.tasks[i].state == TaskState::Free && s.tasks[i].owned.n == 0)
+        .find(|&i| s.tasks[i].state == TaskState::Free && s.tasks[i].owned.count() == 0)
     else {
         return false;
     };
@@ -2489,7 +2491,7 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
                 return false;
             }
             // 袋不空 ⇒ 还没被回收，不能用（用了就是覆盖 = 漏掉它的映射）
-            if st.owned.n > 0 {
+            if st.owned.count() > 0 {
                 skipped += 1;
                 return false;
             }
@@ -2609,7 +2611,7 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
     // **ADR-244：与 `spawn_inner` 同一条判据**（Free **且** 袋已空）。
     // 用户任务也一样：覆盖一个「Free 但袋还满」的槽，会遗弃它名下的容器段映射与整条内核栈。
     let slot = (0..MAX_TASKS)
-        .find(|&i| s.tasks[i].state == TaskState::Free && s.tasks[i].owned.n == 0)
+        .find(|&i| s.tasks[i].state == TaskState::Free && s.tasks[i].owned.count() == 0)
         .ok_or(mm::MmError::Unsupported)?;
     let f = (kstack_hi - trap::TRAP_FRAME_BYTES as u64) as usize;
     let mut frame = [0u64; 23];
@@ -2941,7 +2943,7 @@ fn task_wake_tick() -> bool {
     }
     // 还有 armed 的等待者 ⇒ 调用方（idle）不能 hlt 睡死：停表时没有中断会来叫它，
     // 而时限要靠这里检查。返回 true 让 idle 改成有界自旋（上限就是那个时限）。
-    TASK_WAITERS.iter().any(|w| w.state.load(O::Acquire) == TW_ARMED)
+    (TASK_WAITERS.iter().any(|w| w.state.load(O::Acquire) == TW_ARMED))
 }
 
 /// 登记一个等待槽。返回 (槽号, token)；槽满返回 None（调用方必须处理，不静默降级）。
@@ -3074,7 +3076,7 @@ pub fn adopt_asmaps(parent: usize, child: usize, as_slot: u16) -> Result<usize, 
             let it = s.tasks[psl].owned.items[i].take();
             let cn = s.tasks[csl].owned.count();
             s.tasks[csl].owned.items[cn] = it;
-            s.tasks[csl].owned.n = cn + 1;
+            s.tasks[csl].owned.n.store(cn + 1, Ordering::Relaxed);
             moved += 1;
         } else if s.tasks[psl].owned.items[i].is_some() {
             // 压缩创建者那一侧的空洞，保持 items[0..n] 紧排（`count()` 与它的不变量）
@@ -3082,7 +3084,7 @@ pub fn adopt_asmaps(parent: usize, child: usize, as_slot: u16) -> Result<usize, 
             w += 1;
         }
     }
-    s.tasks[psl].owned.n = w;
+    s.tasks[psl].owned.n.store(w, Ordering::Relaxed);
     Ok(moved)
 }
 
@@ -3112,7 +3114,7 @@ pub fn discard_asmaps(parent: usize, as_slot: u16) -> usize {
                 w += 1;
             }
         }
-        s.tasks[psl].owned.n = w;
+        s.tasks[psl].owned.n.store(w, Ordering::Relaxed);
         n
     };
     drop(bag);
