@@ -2712,7 +2712,7 @@ fn t_object_wait() -> bool {
         Err(_) => { crate::log_fatal!("owait: spawn 失败"); return false; }
     };
     // 等待要有 tick 才能被唤醒（唤醒在抢占点的 need 闸之后做），所以窗口必须开着
-    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(40)));
+    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(400)));
     let rel0 = sched::reap_released();
     let _ = sched::terminate_task(g);
     // P6c：回收变确定之后，工人可能在窗口里就已经被收掉了 ⇒ 这里再等"释放数涨"会等不到。

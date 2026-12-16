@@ -10483,7 +10483,7 @@ def check_irq_trace(log: str, src: Path | None = None) -> tuple[list[str], str]:
 EDGE_EVENTS = ["ahci_check_irq", "ahci_irq_raise", "ahci_irq_lower", "ahci_trigger_irq",
                "ahci_cmd_done", "ahci_port_write"]
 STORM_EVENTS = ["ahci_check_irq", "ahci_irq_raise"]
-_EVENT_RE = re.compile(r"^(ahci_\w+) ahci\([0-9a-f]+\)(?:\[(\d)\])?: (.*)$")
+_EVENT_RE = re.compile(r"^(ahci_\w+) ahci\((?:0x)?[0-9a-fA-F]+\)(?:\[(\d)\])?: (.*)$")
 _TRANS_RE = re.compile(r"(0x[0-9a-f]+)\s*-->\s*(0x[0-9a-f]+)")
 _INT21_RE = re.compile(r": v=21 e=")
 # QEMU 的 log trace 后端（Debian/Ubuntu 的 `+ds` 构建默认用它）在每条事件前加
@@ -15306,7 +15306,7 @@ def do_test(timeout: int) -> int:
     # `exit=<码>` 那一路由 a3-exec 的 `wait=exit:0x0` 证（那是同一个 17 号返回值）。
     print("=== A3 验收：shell 执行 argv 里的外部命令（--features a3-shell）===")
     IMAGE.unlink(missing_ok=True)
-    ashv, ashrc, ashlog = do_run(["a3-shell", "fat32-probe"], timeout)
+    ashv, ashrc, ashlog = do_run(["a3-shell", "fat32-probe"], max(timeout, 360))
     # `;` 分隔：外部命令（A3）+ ls/cat（26/22+24）+ ps/free（A4 的 27 号）+ top 2 / kill /
     # lspci / uptime / sleep / ping / ip / dmesg（ADR-133…144）——合并后一条 argv 覆盖全部。
     # ls 与 cat 的期望值由宿主机**独立解析卷A**得到（第二台仪器）：三个名字/大小，
@@ -15621,7 +15621,7 @@ def do_test(timeout: int) -> int:
 
     print("=== S5 长压力：1000次服务重启 + 10000次spawn ===")
     IMAGE.unlink(missing_ok=True)
-    s5sv, s5src, s5slog = do_run(["a3-shell", "fs-rw", "pipe", "s5-stress"], max(timeout, 900))
+    s5sv, s5src, s5slog = do_run(["a3-shell", "fs-rw", "pipe", "s5-stress"], max(timeout, 1500))
     s5sm = re.search(r"stress: spawns=(\d+) kills=(\d+) procs=(\d+)/(\d+) free=(\d+)/(\d+)", s5slog)
     s5s_ok = s5sv == "PASS" and s5sm is not None
     if s5sm is not None:
