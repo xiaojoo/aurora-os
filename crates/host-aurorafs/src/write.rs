@@ -183,9 +183,9 @@ where
 // 且它的 `BlockStore` 绑死了 `AhciDisk`。把执行逻辑放进 crate 里，
 // 宿主测试与内核共用同一份代码 —— 这是 ADR-266 对 TCP 用过的同一招。
 
-use crate::data::{encode_header, encode_header_for_len};
+use crate::data::encode_header_for_len;
 use crate::btree::{BTree, NodeAllocator};
-use crate::{crc32c, SLOT_BYTES, Store};
+use crate::{SLOT_BYTES, Store};
 
 /// **ADR-386**：把载荷按扇区逐块写，最后一块补零。
 ///
@@ -270,7 +270,7 @@ pub fn execute<S, A>(
     txn: &mut crate::TransactionSelection,
     req: &WriteRequest<'_>,
     mut lookup: impl FnMut(&[u8]) -> Option<InodeRecord>,
-    generation: u64,
+    _generation: u64,
     // 本次写入之后分配器的状态（由调用方从 `CowAllocator` 取出）。
     //
     // **为什么不在执行者内部维护**：`CowAllocator<BLOCKS>` 的块数是个编译期常量，
@@ -618,7 +618,7 @@ where
     // 第一版把调用方的 `generation` 覆写进 `record.generation`，于是发布被拒（`Publish`）——
     // 因为 `publish_data_object_transaction` 要求「数据头世代 == record 世代 == root_generation」，
     // 而数据头是由 `stage_data_object` 用 record 的世代写的。两边都取 record，才自洽。
-    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let record = allocator.record_for_publish().unwrap_or(alloc_record);
     let _ = generation;
     let next = crate::Superblock {
         feature_flags: txn.root.superblock.feature_flags,
@@ -767,7 +767,7 @@ where
     };
     let manifest_payload = crate::namespace::encode_manifest(&manifest)
         .map_err(|_| ExecError::ManifestWrite)?;
-    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let record = allocator.record_for_publish().unwrap_or(alloc_record);
     let _ = generation;
     let next = crate::Superblock {
         feature_flags: txn.root.superblock.feature_flags,
@@ -872,7 +872,7 @@ where
     };
     let manifest_payload = crate::namespace::encode_manifest(&manifest)
         .map_err(|_| ExecError::ManifestWrite)?;
-    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let record = allocator.record_for_publish().unwrap_or(alloc_record);
     let _ = generation;
     let next = crate::Superblock {
         feature_flags: txn.root.superblock.feature_flags,
@@ -915,7 +915,6 @@ mod exec_tests {
         writes: RefCell<[u64; 16]>,
         n_writes: RefCell<usize>,
         flushes: RefCell<usize>,
-        fail_at: Option<usize>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -929,7 +928,6 @@ mod exec_tests {
                 writes: RefCell::new([u64::MAX; 16]),
                 n_writes: RefCell::new(0),
                 flushes: RefCell::new(0),
-                fail_at: None,
             }
         }
     }
@@ -1127,7 +1125,7 @@ mod exec_tests {
         let hdr_slot = disk.slots.borrow()[out.data_lba as usize % 16];
         let hdr = decode_header(&hdr_slot).expect("数据头可解码");
         assert_eq!(hdr.payload_bytes as usize, payload.len());
-        assert_eq!(hdr.payload_crc32c, crc32c(payload));
+        assert_eq!(hdr.payload_crc32c, crate::crc32c(payload));
         // **数据头的 generation 是 `root_generation`，不是传入的事务 `generation`**（ADR-331）。
         // `open` 的校验就是 `header.generation != root_generation ⇒ Aurora`，两者必须同源。
         // 这里传的 `record_with(5)` 的 generation 是 1（`SeqAlloc` 没实现 `record_for_publish`），
@@ -1618,6 +1616,7 @@ mod exec_tests {
 
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 

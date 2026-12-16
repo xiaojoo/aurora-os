@@ -1458,7 +1458,7 @@ ktest!(KT_AHCI_ASYNC, t_ahci_async);
 #[cfg(feature = "ahci-scratch")]
 fn t_ahci_checked_async_wrap() -> bool {
     use crate::filesystem::block_io;
-    use crate::filesystem::vfs::{AhciDisk, Block};
+    use crate::filesystem::vfs::AhciDisk;
     if ahci::init().is_err() {
         return false;
     }
@@ -2424,9 +2424,9 @@ fn t_ps2_kbd_decode() -> bool {
     let ext_break_ok =
         e5a && c5a == Code::ExtPrefix && e5b && c5b == Code::ExtTail && !e5c && c5c == Code::ExtTail;
     // #58：方向键走 UI 旁路（`E0 48/50` ⇒ `Ui(0x80/0x81)`），**不进字符环**。
-    let (a1e, a1) = kbd::step(false, 0xE0);
+    let (a1e, _a1) = kbd::step(false, 0xE0);
     let (a1x, a1c) = kbd::step(a1e, 0x48);
-    let (a2e, a2) = kbd::step(false, 0xE0);
+    let (a2e, _a2) = kbd::step(false, 0xE0);
     let (a2x, a2c) = kbd::step(a2e, 0x50);
     let arrow_ok = a1e && !a1x && a1c == Code::Ui(0x80) && a2e && !a2x && a2c == Code::Ui(0x81);
     let (_, c6) = kbd::step(false, 0x1C);

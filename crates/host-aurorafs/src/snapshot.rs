@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn duplicate_full_and_unknown_ids_are_rejected() {
-        let mut allocator = CowAllocator::<8>::new();
+        let allocator = CowAllocator::<8>::new();
         let mut table = SnapshotTable::<1>::new();
         must(table.capture(1, &allocator));
         assert_eq!(table.capture(1, &allocator), Err(SnapshotError::Duplicate));

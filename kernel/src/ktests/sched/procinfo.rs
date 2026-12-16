@@ -428,7 +428,7 @@ fn t_proc_fd_table() -> bool {
     let g1 = proc::proc_gen(p1).unwrap_or(0);
     let Ok(p2) = proc::proc_create(job) else {
         crate::log_fatal!("procfd: 第二个 proc_create 失败");
-        proc::proc_reap(p1);
+        let _ = proc::proc_reap(p1);
         return false;
     };
     let g2 = proc::proc_gen(p2).unwrap_or(0);
@@ -597,7 +597,7 @@ fn t_fd_table_grow() -> bool {
         installed, first_beyond, true, rebuilt_ok, ok
     );
 
-    proc::proc_discard(p);
+    let _ = proc::proc_discard(p);
     let _ = proc::job_destroy(job);
     ok
 }

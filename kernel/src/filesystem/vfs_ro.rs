@@ -1156,7 +1156,7 @@ pub fn open(disk: &dyn Block, bpb: &Bpb, e: &Entry) -> Result<ReadCursor, VfsErr
     FAT_INODE_OPS.open_file(disk, bpb, e)
 }
 
-fn open_disk(disk: &dyn Block, bpb: &Bpb, e: &Entry) -> Result<ReadCursor, VfsError> {
+fn open_disk(_disk: &dyn Block, bpb: &Bpb, e: &Entry) -> Result<ReadCursor, VfsError> {
     if e.is_dir() {
         return Err(VfsError::IsDir);
     }

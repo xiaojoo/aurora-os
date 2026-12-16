@@ -1,4 +1,9 @@
+//! AuroraFS 纯逻辑层：分配器记录、B 树、命名空间、快照与更新链/事务验证。
+//!
+//! //! 本 crate 是内核与宿主工具共享的内部 `no_std` 实现，不是对外发布的 SDK 库；
+//! 公开项按实现直接暴露给同仓库调用者，因此在这里关闭 `missing_docs`（其余 lint 不变）。
 #![no_std]
+#![allow(missing_docs)]
 
 pub mod alloc;
 pub mod btree;

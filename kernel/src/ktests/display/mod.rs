@@ -133,7 +133,7 @@ fn t_fb_pattern() -> bool {
     use crate::display::frame::{Frame, FrameError};
 
     // 用例自足（AGENTS.md）：`.ktests` 顺序由链接器决定，不假设别人已经 init 过。
-    let mut f = match Frame::init() {
+    let f = match Frame::init() {
         Ok(f) => f,
         Err(FrameError::NotProvided) => {
             crate::log_fatal!("fb: 判据不成立 没有帧缓冲（启动信息没给）");
@@ -481,7 +481,7 @@ ktest!(KT_FBCON_CLEAR, t_fbcon_clear_covers_screen);
 /// * 把 `gen` 比较删掉 ⇒ ⑥ 红（旧句柄复活）。
 #[cfg(all(feature = "framebuffer", feature = "handles"))]
 fn t_surface_object() -> bool {
-    use crate::display::surface::{self, Format, SurfError};
+    use crate::display::surface::{self, SurfError};
 
     // ---- ① 正向 + 手算几何
     let free0 = crate::memory::mm::free_frames();
@@ -1684,7 +1684,7 @@ fn t_glyph_reaches_screen() -> bool {
     let (ox, oy) = t.origin();
 
     // **在第 0 行第 0 列画字**，然后数墨迹像素
-    let mut count_ink = |ch: Option<char>| -> u64 {
+    let count_ink = |ch: Option<char>| -> u64 {
         // 先清一块区域（用底色填）
         let mut y = 0u64;
         while y < 16 {

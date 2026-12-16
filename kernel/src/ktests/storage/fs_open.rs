@@ -71,7 +71,7 @@ fn t_fs_open_syscalls() -> bool {
         return false;
     }
     sched::init_boot_task();
-    let Some(ident) = sched::current_identity() else {
+    let Some(_ident) = sched::current_identity() else {
         crate::log_fatal!("fs-open: 没有当前任务身份");
         return false;
     };
@@ -789,7 +789,7 @@ fn t_fs_open_ring3() -> bool {
         }
     }
     let mut rounds = 0u64;
-    let mut in_window = true;
+    let in_window;
     let mut box_ = [0u64; FP_CELLS];
     // §486 插桩：记录窗口前后的「本 CPU 换人次」与「tick 次」，用来分三种成因：
     // ① tick 没进来（ticks 不涨）；② tick 进了但没换到探针（ticks 涨、switches 不涨）；
@@ -1131,7 +1131,6 @@ fn t_fs_open_node_lifecycle() -> bool {
         let (sb, inode, vol) = vfs_ro::node_consistent(&node);
         sb && inode && vol
     };
-    let disk = AhciDisk { port };
     let bpb = cursor.bpb();
     let mut independent_vol = 0x1000_0000u64 | u64::from(port);
     independent_vol ^= ((bpb.cluster_bytes as u64) << 8) ^ bpb.clusters;

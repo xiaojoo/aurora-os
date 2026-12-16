@@ -1,9 +1,13 @@
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
+#[cfg(feature = "kvm-pvclock-probe")]
+use core::sync::atomic::AtomicU64;
 
+#[cfg(feature = "kvm-pvclock-probe")]
 use host_pvclock::{
     clocksource_baseline_ns, select_clocksource, uptime_us_since_baseline, ClockSource,
-    ClocksourceEvidence, PvclockError, Reading, TSC_STABLE,
+    ClocksourceEvidence, TSC_STABLE,
 };
+use host_pvclock::{PvclockError, Reading};
 
 #[repr(C, align(4096))]
 pub struct PvclockPage {

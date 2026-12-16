@@ -11076,7 +11076,7 @@ fn input_text(_sid: usize, tail: &[u8], cols: u64) -> (alloc::string::String, u6
 /// 为什么值得单开一条路：整窗重画是 23 行 × 80 格 × 512 像素 ≈ 94 万次 UC 设备写，
 /// 每敲一个键就做一次的话，那几十毫秒里指针/光标是被擦掉的（实测 8 帧里能抓到丢帧）。
 /// 返回 `(光标列, 行)`。
-pub fn redraw_input(term: &Term, f: &Frame, max_lines: usize, sid: usize, ch: Chrome) -> (u64, u64) {
+pub fn redraw_input(term: &Term, f: &Frame, max_lines: usize, sid: usize, _ch: Chrome) -> (u64, u64) {
     // 标签条已经画在正文视口之外（`BAR_H`）⇒ 正文永远从第 0 行起。
     let top = 0u64;
     let rows = max_lines.saturating_sub(top as usize);

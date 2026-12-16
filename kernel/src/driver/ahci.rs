@@ -1819,14 +1819,14 @@ pub(crate) fn rmw_last() -> (usize, u8, u64, usize, u64) {
 #[cfg(feature = "fs-rw")]
 pub fn read_modify_write(num: u8, lba: u64, offset: usize, src: &[u8]) -> Result<Xfer, AhciError> {
     RMW_CALLS.fetch_add(1, Ordering::Relaxed);
-    const sector_bytes: usize = SECTOR as usize;
-    if src.is_empty() || offset >= sector_bytes || src.len() > sector_bytes - offset {
+    const SECTOR_BYTES: usize = SECTOR as usize;
+    if src.is_empty() || offset >= SECTOR_BYTES || src.len() > SECTOR_BYTES - offset {
         return Err(AhciError::Denied("RMW 区间不在单个扇区内"));
     }
     with_transfer_state(num, |st| {
         sync_slot_ready(num, st)?;
         RMW_LOCKED.fetch_add(1, Ordering::Relaxed);
-        let mut sector = [0u8; sector_bytes];
+        let mut sector = [0u8; SECTOR_BYTES];
         transfer_locked(num, lba, 1, false, st)?;
         copy_out(0, &mut sector)?;
         sector[offset..offset + src.len()].copy_from_slice(src);

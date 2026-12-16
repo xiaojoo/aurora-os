@@ -827,7 +827,7 @@ fn t_probe_ring3() -> bool {
     // **先把 A 收干净再装 B**：探针是 `ET_EXEC` 固定基址（0x100080000），
     // 两个实例不能同时占那段 VA（实测第二份 load 直接"目标 VA 已被登记或已映射"）。
     // A 的实验格上面已经读走，所以这里收掉它不影响判据。
-    let rel_a = sched::reap_released();
+    let _rel_a = sched::reap_released();
     let _ = sched::terminate_task(t);
     let drained_a = crate::ktests::common::drain_reap_for(t);
     let loaded2 = match user::load(PROBE_ELF) {
@@ -957,7 +957,7 @@ fn t_probe_ring3() -> bool {
     // 负样本就是把 `adopt_asmaps` 那一句去掉 ⇒ 本格回到旧行为 ⇒ 红。
     let kills0 = user::kills();
     let runs_before = sched::runs_of(cg);
-    let rel_p = sched::reap_released();
+    let _rel_p = sched::reap_released();
     let _ = sched::terminate_task(t2);
     let drained_p = crate::ktests::common::drain_reap_for(t2);
     // 给子进程一个真会跑起来的机会：它停在 `jmp .`，只要代码页还在就该继续被调度
@@ -980,7 +980,7 @@ fn t_probe_ring3() -> bool {
         && sched::runs_of(cg) > runs_before;
     let parent_first_ok = drained_p && code_still && child_alive && user::kills() == kills0;
     // 收场：子进程还活着，这里显式收掉它，然后 reap → 销毁进程与 Job
-    let rel0 = sched::reap_released();
+    let _rel0 = sched::reap_released();
     if cg != usize::MAX {
         let _ = sched::terminate_task(cg);
     }
@@ -1036,7 +1036,7 @@ crate::ktest!(KT_PROBE_RING3, t_probe_ring3);
 fn t_two_containers() -> bool {
     mark(20);
     ELF_PROBE[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    use crate::ktests::common::{HELLO_ELF, PROBE_ELF, drained_or_free};
+    use crate::ktests::common::{HELLO_ELF, PROBE_ELF};
     use crate::arch::x86_64::apic;
     let Some(s) = acpi::summary() else { return false };
     let Some(m) = s.madt else { return false };

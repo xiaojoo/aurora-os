@@ -596,7 +596,7 @@ fn t_virtio_async_long() -> bool {
     let submitted = virtio::async_submit(0, lease, LBA, SECTORS, true);
     let held = virtio::async_release(0, lease).is_err();
     let mut done = [virtio::VirtioIoCompletion { local_id: 0, sectors_done: 0, error: None }; 1];
-    let mut count = 0;
+    let mut count;
     let t0 = crate::tsc::now();
     let budget = crate::clock::window_cycles(100);
     loop {
@@ -644,7 +644,7 @@ fn t_virtio_submit_ownership() -> bool {
     let held = virtio::async_release(0, lease).is_err();
     crate::tsc::spin(10_000_000);
     let mut done = [virtio::VirtioIoCompletion { local_id: 0, sectors_done: 0, error: None }; 1];
-    let mut count = 0;
+    let mut count;
     let t0 = crate::tsc::now();
     let budget = crate::clock::window_cycles(100);
     loop {

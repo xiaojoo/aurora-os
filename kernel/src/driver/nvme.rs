@@ -600,7 +600,7 @@ pub fn init() -> Result<Reading, NvmeError> {
     }
     // FLBAS/LBAF：偏移 26 是 FLBAS，低 4 位是当前 format 的下标；
     // 每个 format 的 LBADS 在偏移 128 + 4*i 的 bit 16..23。
-    let (flbas, lbads) = if ns_read_ok {
+    let (_, lbads) = if ns_read_ok {
         let f = ns[26] & 0x0F;
         (f, ns[128 + 4 * f as usize + 2])
     } else {
@@ -1088,15 +1088,17 @@ pub fn async_submit(lease: u32, lba: u64, sectors: u32, write: bool) -> Result<u
             return Err(NvmeError::IoQueueNotReady);
         }
         let local_id = io.slots[index].local_id;
-        let (cid, mut pending_error) = match submit_io(st, lba, write, slot_data_off(index)) {
+        let (cid, pending_error) = match submit_io(st, lba, write, slot_data_off(index)) {
             Ok(cid) => (cid, None),
             Err(IssueFailure::BeforeDoorbell(error)) => return Err(error),
             Err(IssueFailure::AfterDoorbell { cid, error }) => (cid, Some(error)),
         };
         #[cfg(feature = "fault-nvme-submit-ctx")]
-        if SUBMIT_CTX.swap(false, core::sync::atomic::Ordering::AcqRel) {
-            pending_error = Some(NvmeError::Ctx(DriverError::Io));
-        }
+        let pending_error = if SUBMIT_CTX.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            Some(NvmeError::Ctx(DriverError::Io))
+        } else {
+            pending_error
+        };
         io.slots[index].state = AsyncSlotState::InFlight;
         io.slots[index].cid = cid;
         io.slots[index].submit_error = pending_error;

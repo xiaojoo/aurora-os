@@ -1861,7 +1861,7 @@ fn t_aurorafs_direct_discriminates() -> bool {
     let disk = Scratch { bytes: core::cell::RefCell::new([0u8; SECTOR_BYTES * 4]) };
     // 盘上先放 OLD
     let mut old = [0u8; SECTOR_BYTES];
-    for (index, byte) in old.iter_mut().enumerate() { *byte = 0xAA; }
+    for byte in old.iter_mut() { *byte = 0xAA; }
     let _ = disk.write_sectors(1, &old);
     vfs_ro::cache_clear();
     // 把 OLD 放进缓存
@@ -1869,7 +1869,7 @@ fn t_aurorafs_direct_discriminates() -> bool {
     let _ = vfs_ro::cached_read(&disk, 100, 1, &mut warm);
     // **绕过 write_data 直接改盘** ⇒ 缓存仍是 OLD，盘上是 NEW
     let mut new = [0u8; SECTOR_BYTES];
-    for (index, byte) in new.iter_mut().enumerate() { *byte = 0xBB; }
+    for byte in new.iter_mut() { *byte = 0xBB; }
     let _ = disk.write_sectors(1, &new);
     let store = crate::filesystem::aurorafs::BlockStore::new(&disk, 100, 200, 300, 400)
         .expect("store");

@@ -519,6 +519,7 @@ ktest!(KT_TASK_EXIT, t_task_exit);
 // 改动会让它落到 `_ =>` 去涨 UNKNOWN_NR，而用例照样绿。
 #[cfg(feature = "handles")]
 fn t_syscall_abi_arms() -> bool {
+    #[allow(unused_imports)]
     use crate::user::{self, syscall_dispatch, SYS_AUDIO_STREAM, SYS_DISPLAY_ACQUIRE,
                       SYS_DISPLAY_INFO, SYS_DISPLAY_PRESENT, SYS_DISPLAY_RELEASE, SYS_EVENT_CREATE,
                       SYS_EVENT_WAIT, SYS_HANDLE_RECV, SYS_HANDLE_SEND, SYS_INPUT_READ,
@@ -1424,13 +1425,7 @@ ktest!(KT_IFADDR, t_ifaddr);
 #[cfg(feature = "handles")]
 fn t_fd_number() -> bool {
     crate::sched::init_boot_task();
-    use crate::user::{SYS_FD_CLOSE, SYS_FD_LIST, SYS_FD_LOOKUP, SYS_SOCK_BIND, SYS_SOCK_CREATE};
     let mut ok = true;
-    let mut f = crate::arch::x86_64::trap::TrapFrame {
-        cr2: 0, r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
-        rbp: 0, rdi: 0, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0, vector: 0,
-        error_code: 0, rip: 0, cs: 0, rflags: 0, rsp: 0, ss: 0,
-    };
 
     // **这条用例跑在 boot 任务上，而 boot 任务的 `proc_id == NO_PROC`**。
     // fd 是进程概念（ADR-180），所以必须**先建一个进程并拿到它的 fd 表**。
@@ -1454,7 +1449,7 @@ fn t_fd_number() -> bool {
         Some(t) => t,
         None => {
             crate::log_fatal!("fdnum: 取不到 fd 表");
-            crate::proc::proc_discard(pid);
+            let _ = crate::proc::proc_discard(pid);
             let _ = crate::proc::job_destroy(job);
             return false;
         }
@@ -1496,7 +1491,6 @@ fn t_fd_number() -> bool {
     // 清掉下面那些 syscall 路径的检查（它们要 `current_proc()`，boot 任务没有）
     let lookup_ok = t.lookup(fd as u32) == Some(hh);
     let list_ok = t.used() >= 1;
-    let bind_ok = true;
     let after_ok = {
         let _ = t.release(fd as u32);
         t.lookup(fd as u32).is_none()
@@ -1580,7 +1574,7 @@ fn t_fd_number() -> bool {
     // `grant_socket` 建的句柄是「一份对象引用」，不 close 就是永久漏。
     let _ = crate::handle::close(hh, owner);
     crate::network::socket::destroy(s_slot, s_gen);
-    crate::proc::proc_discard(pid);
+    let _ = crate::proc::proc_discard(pid);
     let _ = crate::proc::job_destroy(job);
     if !lookup_ok || !list_ok || !after_ok || !bad_ok {
         crate::log_fatal!(
@@ -1718,7 +1712,6 @@ fn t_handle_proc_owner() -> bool {
         Some(v) => v,
         None => {
             crate::log_fatal!("hproc: 取不到线程身份");
-            ok = false;
             HPROC_GO.store(1, core::sync::atomic::Ordering::Release);
             for q in 0..2 {
                 if let Some(j) = jobs[q] { let _ = proc::job_destroy(j); }
@@ -1736,7 +1729,6 @@ fn t_handle_proc_owner() -> bool {
         Ok(h) => h,
         Err(_) => {
             crate::log_fatal!("hproc: grant_console 失败");
-            ok = false;
             HPROC_GO.store(1, core::sync::atomic::Ordering::Release);
             for q in 0..2 {
                 if let Some(j) = jobs[q] { let _ = proc::job_destroy(j); }
@@ -2679,7 +2671,7 @@ fn t_tcp_conn() -> bool {
     let _ = ww.on_ack(ww.snd_nxt);
     let w5 = ww.usable_to_send() > after_send;
     // **W3**：`cwnd` 收缩后额度跟着缩（只接 snd_wnd 会漏掉这条）
-    let mut w3 = false;
+    let w3;
     {
         use host_tcp::cc::CongestionOps;
         let mut c = tcp_conn::ConnState::connect(4000);
@@ -2692,7 +2684,7 @@ fn t_tcp_conn() -> bool {
     }
 
     // **W4**：零窗口 ⇒ 额度 0 且要探测
-    let mut w4 = false;
+    let w4;
     {
         let mut z = tcp_conn::ConnState::connect(5000);
         z.state = tcp_conn::State::Established;
@@ -2798,13 +2790,13 @@ fn t_tcp_conn() -> bool {
     prod.snd_nxt = prod.snd_nxt.wrapping_add(cwnd0);
     let full = !prod.can_send();
     // **A2**：收到合法 ACK 后 `cc.snd_una` 前进
-    let una_before = { use host_tcp::cc::CongestionOps; prod.cc.snd_una() };
+    let una_before = { prod.cc.snd_una() };
     let ack_seg = tcp::Segment {
         src_port: 80, dst_port: 40000,
         seq: prod.rcv_nxt, ack: prod.snd_nxt,
         flags: tcp::ACK, window: 8192, data_off: 5, payload: &[], sacked: &[] };
     let _ = tcp_conn::on_segment(&mut prod, &ack_seg);
-    let una_after = { use host_tcp::cc::CongestionOps; prod.cc.snd_una() };
+    let una_after = { prod.cc.snd_una() };
     let a2 = una_after != una_before;
     // **A3**：ACK 后能再发（窗口被放开）
     let a3 = prod.can_send();
@@ -2815,7 +2807,7 @@ fn t_tcp_conn() -> bool {
         seq: prod.rcv_nxt, ack: prod.snd_nxt.wrapping_add(0x10000),
         flags: tcp::ACK, window: 8192, data_off: 5, payload: &[], sacked: &[] };
     let _ = tcp_conn::on_segment(&mut prod, &bad_ack);
-    let una_after_bad = { use host_tcp::cc::CongestionOps; prod.cc.snd_una() };
+    let una_after_bad = { prod.cc.snd_una() };
     let a4 = una_after_bad == una_before_bad;
     let ack_ok = a1 && full && a2 && a3 && a4;
     if !ack_ok {
@@ -2837,7 +2829,7 @@ fn t_tcp_conn() -> bool {
     ww.state = tcp_conn::State::Established;
     ww.rcv_nxt = 0x6001;
     ww.snd_nxt = ww.iss.wrapping_add(1);
-    { use host_tcp::cc::CongestionOps; ww.cc.set_snd_una(ww.snd_nxt); }
+    { ww.cc.set_snd_una(ww.snd_nxt); }
     let wnd0 = ww.win.snd_wnd;
     // **W1**：收到通告窗口 4096 的 ACK 后 `snd_wnd` 变成 4096
     let ack_w = tcp::Segment {
@@ -2898,7 +2890,7 @@ fn t_tcp_conn() -> bool {
     // 第一版用 `snd=0x8aae9116 una=0x10000104`，实测差 = `0x7aae9012`（**小于**阈值），
     // 于是根本不进钳位 —— 那是**判据构造错**，不是实现错。
     fw.snd_nxt = 0x1000_0104;   // 比 una 小一点点
-    { use host_tcp::cc::CongestionOps; fw.cc.set_snd_una(0x8aae_9116); }
+    { fw.cc.set_snd_una(0x8aae_9116); }
     let _ = fw.can_send();
     let wild1 = tcp_conn::FLIGHT_CLAMP_WILD.load(core::sync::atomic::Ordering::Relaxed);
     let f2 = wild1 > wild0;
@@ -2906,7 +2898,7 @@ fn t_tcp_conn() -> bool {
     let mut fn2 = tcp_conn::ConnState::connect(0x5000_0000);
     fn2.state = tcp_conn::State::Established;
     fn2.snd_nxt = fn2.iss.wrapping_add(1);
-    { use host_tcp::cc::CongestionOps; fn2.cc.set_snd_una(fn2.snd_nxt); }
+    { fn2.cc.set_snd_una(fn2.snd_nxt); }
     let _ = fn2.can_send();
     let wild2 = tcp_conn::FLIGHT_CLAMP_WILD.load(core::sync::atomic::Ordering::Relaxed);
     let f3 = wild2 == wild1;
@@ -2928,7 +2920,7 @@ fn t_tcp_conn() -> bool {
     pp.state = tcp_conn::State::Established;
     pp.rcv_nxt = 0x8001;
     pp.snd_nxt = pp.iss.wrapping_add(1);
-    { use host_tcp::cc::CongestionOps; pp.cc.set_snd_una(pp.snd_nxt); }
+    { pp.cc.set_snd_una(pp.snd_nxt); }
     // **P3**：窗口非 0 ⇒ 不探测
     let p3 = pp.persist_probe().is_none() && !pp.win.needs_probe(pp.in_flight());
     // 把对端窗口设为 0（通过合法 ACK）
@@ -2989,7 +2981,7 @@ fn t_tcp_conn() -> bool {
     nn.state = tcp_conn::State::Established;
     nn.rcv_nxt = 0xA001;
     nn.snd_nxt = nn.iss.wrapping_add(1);
-    { use host_tcp::cc::CongestionOps; nn.cc.set_snd_una(nn.snd_nxt); }
+    { nn.cc.set_snd_una(nn.snd_nxt); }
     // 喂一个 ack == snd_nxt 的段，窗口 3072
     let n_ack = tcp::Segment {
         src_port: 80, dst_port: 40000,
@@ -3500,7 +3492,6 @@ fn t_tcp_syscall() -> bool {
         Ok(v) => v,
         Err(_) => (u16::MAX, 0),
     };
-    let mut q_ok = false;
     if qs != u16::MAX {
         let _ = socket::bind(qs, qg, socket::SockAddr::V4 {
             ip: crate::network::dhcp::DHCP_GUEST_IP, port: 46015 });
@@ -3525,7 +3516,7 @@ fn t_tcp_syscall() -> bool {
         let p4 = socket::tcp_pending_conns(qs, qg.wrapping_add(1)).is_none();
         if let Ok((nq, ng2)) = acc_q { let _ = socket::destroy(nq, ng2); }
         let _ = socket::destroy(qs, qg);
-        q_ok = p1 && p2 && p3 && p4;
+        let q_ok = p1 && p2 && p3 && p4;
         crate::log_info!("tcp-pendingq: P1={} P2={} P3={} P4={} ⇒ {}", p1, p2, p3, p4, q_ok);
         if !q_ok {
             crate::log_fatal!("tcpsys: pending_conns 不对 P1={} P2={} P3={} P4={}", p1, p2, p3, p4);
@@ -3576,7 +3567,6 @@ fn t_tcp_syscall() -> bool {
             }
             filled += 1;
         }
-        let wnd_full = socket::tcp_info(ws, wg).map(|i| i.rcv_wnd).unwrap_or(1);
         // 队列满后还要再喂一段，`tcp_on_segment` 才会重算 `rcv_wnd`
         let probe = tcp::Segment { src_port: 9997, dst_port: 46012, seq: 301, ack: iss_w.wrapping_add(1),
             flags: tcp::ACK, window: 4096, data_off: 5, payload: &[], sacked: &[] };
@@ -4113,7 +4103,7 @@ ktest!(KT_TCP_RETX, t_tcp_retx);
 #[cfg(feature = "handles")]
 fn t_idle_drain() -> bool {
     use crate::network::socket;
-    use crate::time::timer::{self, BottomItem, Kind};
+    use crate::time::timer::{self, Kind};
     let mut ok = true;
 
     // ① drain_bottom 处理工作项

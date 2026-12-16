@@ -1,11 +1,16 @@
 //! FAT32 只读解析、内存卷与从盘装载用例（T0.1 纯搬移）。
 
-use crate::arch::x86_64::{apic};
+use crate::ahci;
 #[cfg(feature = "fat32-exec")]
-use crate::handle;
-use crate::{acpi, ahci, elf, filesystem, heap, mm, sched, sign, tsc, user};
-use crate::ktests::common::{HELLO_ELF, P7_CALLS};
+use crate::arch::x86_64::apic;
+#[cfg(feature = "fat32-exec")]
+use crate::{acpi, elf, mm, sched, tsc, user};
+use crate::filesystem;
+use crate::ktests::common::HELLO_ELF;
+#[cfg(feature = "fat32-exec")]
+use crate::ktests::common::P7_CALLS;
 use crate::ktest;
+#[cfg(feature = "fat32-exec")]
 use core::cell::UnsafeCell;
 
 #[cfg(feature = "fat32-probe")]

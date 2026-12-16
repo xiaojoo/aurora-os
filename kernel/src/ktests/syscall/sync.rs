@@ -6,7 +6,7 @@ use crate::ktests::common::SYNCPROBE_ELF;
 use crate::ktest;
 use crate::user::{
     self, ABI_MAJOR, ABI_MINOR, KIND_PROC, SI_DESC_BYTES, SI_DESC_HANDLE,
-    SI_DESC_KIND, SI_DESC_ROLE, SI_MAGIC, SI_OFF_HANDLES, SI_OFF_NHANDLES, SYS_PROCESS_CREATE,
+    SI_DESC_KIND, SI_DESC_ROLE, SI_MAGIC, SI_OFF_HANDLES, SYS_PROCESS_CREATE,
     SYS_PROCESS_START, SYS_PROC_REAP, SYS_THREAD_CREATE, syscall_dispatch,
 };
 use crate::{mm, proc, sched, vmo};
@@ -45,7 +45,6 @@ fn sync_waiter() -> ! {
 }
 
 fn sync_worker() -> ! {
-    use core::sync::atomic::Ordering::Relaxed;
     let Some(owner) = sched::current_identity() else {
         put(10, 1);
         sched::finish_current();
@@ -348,7 +347,6 @@ fn peek_u64_in(aslot: u16, va: u64) -> Option<u64> {
 
 fn t_syncprobe() -> bool {
     use crate::arch::x86_64::apic;
-    use crate::ktests::common::drained_or_free;
     sched::init_boot_task();
     sched::start_workers();
     if crate::user::init().is_err() {
@@ -368,7 +366,7 @@ fn t_syncprobe() -> bool {
     for a in SYNC_RESULT.iter() { a.store(0, core::sync::atomic::Ordering::Relaxed); }
     let g = match sched::spawn(sync_worker) { Ok(g) => g, Err(_) => return false };
     let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(1_000)));
-    let rel0 = sched::reap_released();
+    let _rel0 = sched::reap_released();
     let _ = sched::terminate_task(g);
     let drained = crate::ktests::common::drain_reap_for(g);
     if !was_running { apic::timer_stop().ok(); }

@@ -100,7 +100,7 @@ fn t_user_sse_body() -> bool {
     let m1: u64 = 0x1111_2222_3333_4444;
     let Some((base1, t1)) = run_one(m1) else { return false };
     let Some(done1) = slot(base1, OFF_DONE, "done1") else { return false };
-    let Some(mid1) = slot(base1, OFF_MID, "mid1") else { return false };
+    let Some(_mid1) = slot(base1, OFF_MID, "mid1") else { return false };
     let Some(ok1) = slot(base1, OFF_OK, "ok1") else { return false };
     let Some(after1) = slot(base1, OFF_AFTER, "after1") else { return false };
     let Some(spins1) = slot(base1, OFF_SPINS, "spins1") else { return false };

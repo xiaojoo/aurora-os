@@ -1901,7 +1901,7 @@ fn t_handle_kinds() -> bool {
     let (pp0, _) = proc::proc_residual();
     let as0 = mm::aspace_count();
     let ls0 = sync::stats();
-    let R = handle::RIGHT_READ | handle::RIGHT_DUP;
+    let rights = handle::RIGHT_READ | handle::RIGHT_DUP;
 
     // ①② Job：带 CREATE 与不带 CREATE 是两格，拒绝必须记在 denied 而不是 no_such
     let job = match proc::job_create(None, 4, 64) {
@@ -1909,12 +1909,12 @@ fn t_handle_kinds() -> bool {
         Err(e) => { crate::log_fatal!("hkind: job_create {:?}", e); return false; }
     };
     let jgen = proc::job_gen(job).unwrap_or(0);
-    let hj = match handle::grant_job(owner, job, jgen, R | handle::RIGHT_CREATE) {
+    let hj = match handle::grant_job(owner, job, jgen, rights | handle::RIGHT_CREATE) {
         Ok(h) => h,
         Err(e) => { crate::log_fatal!("hkind: grant_job {:?}", e); return false; }
     };
     let d0 = handle::counters().denied;
-    let hj_plain = handle::grant_job(owner, job, jgen, R);
+    let hj_plain = handle::grant_job(owner, job, jgen, rights);
     let create_ok = handle::has(hj, owner, handle::RIGHT_CREATE)
         && match hj_plain {
             Ok(h) => {
@@ -1932,7 +1932,7 @@ fn t_handle_kinds() -> bool {
         Err(e) => { crate::log_fatal!("hkind: proc_create {:?}", e); return false; }
     };
     let pgen = proc::proc_gen(p).unwrap_or(0);
-    let hp = match handle::grant_proc(owner, p, pgen, R) {
+    let hp = match handle::grant_proc(owner, p, pgen, rights) {
         Ok(h) => h,
         Err(e) => { crate::log_fatal!("hkind: grant_proc {:?}", e); return false; }
     };
@@ -1946,7 +1946,7 @@ fn t_handle_kinds() -> bool {
         None => { crate::log_fatal!("hkind: aspace_new 建不起来"); return false; }
     };
     let slot_a = a.slot();
-    let ha = match handle::grant_aspace(owner, slot_a, R) {
+    let ha = match handle::grant_aspace(owner, slot_a, rights) {
         Ok(h) => h,
         Err(e) => { crate::log_fatal!("hkind: grant_aspace {:?}", e); return false; }
     };
@@ -1956,7 +1956,7 @@ fn t_handle_kinds() -> bool {
         Ok(v) => (v, proc::job_gen(v).unwrap_or(0)),
         Err(e) => { crate::log_fatal!("hkind: job_create(2) {:?}", e); return false; }
     };
-    let hj2 = match handle::grant_job(owner, j2, g2, R) {
+    let hj2 = match handle::grant_job(owner, j2, g2, rights) {
         Ok(h) => h,
         Err(e) => { crate::log_fatal!("hkind: grant_job(2) {:?}", e); return false; }
     };
@@ -1996,7 +1996,7 @@ fn t_handle_kinds() -> bool {
         Err(_) => { crate::log_fatal!("hkind: spawn 失败"); return false; }
     };
     let th_id = crate::sched::id_of(gi);
-    let ht = match handle::grant_thread(owner, gi, th_id, R) {
+    let ht = match handle::grant_thread(owner, gi, th_id, rights) {
         Ok(h) => h,
         Err(e) => { crate::log_fatal!("hkind: grant_thread {:?}", e); return false; }
     };
@@ -2241,7 +2241,7 @@ fn proc_sys_worker() -> ! {
     use crate::handle::{self, Handle, RIGHT_CREATE, RIGHT_DUP, RIGHT_READ, RIGHT_TRANSFER};
     use crate::sched;
     use crate::user::{
-        self, E_DENIED, E_INVALID, ROLE_JOB, ROLE_SELF_ASPACE, ROLE_SELF_PROC, ROLE_SELF_THREAD,
+        self, ROLE_JOB, ROLE_SELF_ASPACE, ROLE_SELF_PROC, ROLE_SELF_THREAD,
         SI_DESC_BYTES, SI_DESC_HANDLE, SI_DESC_KIND, SI_DESC_ROLE, SI_MAGIC, SI_OFF_HANDLES,
         SI_OFF_NHANDLES, SYS_ASPACE_MAP, SYS_PROCESS_CREATE, SYS_PROCESS_KILL, SYS_PROCESS_START,
         SYS_THREAD_CREATE, syscall_dispatch,
@@ -2450,7 +2450,6 @@ fn proc_sys_worker() -> ! {
 fn t_process_startup() -> bool {
     use crate::{handle, proc, sched, vmo};
     use crate::arch::x86_64::{apic, cpu};
-    use crate::ktests::common::drain_reap;
     sched::init_boot_task();
     sched::start_workers();
     if crate::clock::current().is_none() { crate::calibrate_clock_once(); }
@@ -2572,7 +2571,7 @@ fn wait_sys_exit_thread() -> ! {
 #[cfg(feature = "handles")]
 fn wait_sys_worker() -> ! {
     use crate::arch::x86_64::trap::TrapFrame;
-    use crate::handle::{self, Handle, RIGHT_READ};
+    use crate::handle::{self, RIGHT_READ};
     use crate::sched;
     use crate::user::{
         self, E_DENIED, E_INVALID, SYS_OBJECT_WAIT, SYS_PROCESS_WAIT, WAIT_TERMINATED, syscall_dispatch,
@@ -3359,7 +3358,7 @@ ktest!(KT_LOAD_INTO_CHILD_AS, t_load_into_child_as);
 fn t_mm_huge_2m() -> bool {
     use crate::memory::mm;
     const HUGE: u64 = 2 * 1024 * 1024;
-    let mut ok = true;
+    let ok;
     // **H2**：VA 未对齐 ⇒ InvalidAddress
     let h2 = mm::map_huge_2m(mm::VirtAddr(0x1000), mm::PhysAddr(0), HUGE, mm::PageFlags::RW)
         == Err(mm::MmError::InvalidAddress);
@@ -3444,7 +3443,7 @@ ktest!(KT_MM_HUGE_2M, t_mm_huge_2m);
 fn t_mm_huge_mapping() -> bool {
     use crate::memory::mm;
     const HUGE: u64 = 2 * 1024 * 1024;
-    let mut ok = true;
+    let ok;
     // **G1（地基）**：phys_alloc(9) 基址必 2 MiB 对齐
     let mut g1 = false;
     let mut base = 0u64;
@@ -3554,7 +3553,7 @@ ktest!(KT_MM_HUGE_MAPPING, t_mm_huge_mapping);
 #[cfg(feature = "handles")]
 fn t_mm_phys_cover() -> bool {
     use crate::memory::mm;
-    let mut ok = true;
+    let ok;
     // **K3**：MIN 常量值未变
     let k3 = mm::max_phys_cover_min() == 4 * 1024 * 1024 * 1024;
     // **K1**：max_phys 来自探测，且 > 0

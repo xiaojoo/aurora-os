@@ -115,7 +115,7 @@ pub fn create(nonblock: bool) -> Result<PipeId, PipeError> {
 }
 
 pub fn abort(id: PipeId) {
-    let mut g = INNER.lock();
+    let g = INNER.lock();
     if let Some(s) = STATE.get(id.slot as usize).filter(|s| s.matches(id)) {
         s.readers.store(0, Ordering::Release);
         s.writers.store(0, Ordering::Release);
@@ -137,7 +137,7 @@ pub fn live(id: PipeId, end: End) -> bool {
 }
 
 pub fn retain(id: PipeId, end: End) -> bool {
-    let mut g = INNER.lock();
+    let g = INNER.lock();
     let Some(s) = STATE.get(id.slot as usize).filter(|s| s.matches(id)) else { return false };
     let n = match end {
         End::Read => s.readers.load(Ordering::Relaxed),
@@ -153,7 +153,7 @@ pub fn retain(id: PipeId, end: End) -> bool {
 }
 
 pub fn release(id: PipeId, end: End) -> bool {
-    let mut g = INNER.lock();
+    let g = INNER.lock();
     let Some(s) = STATE.get(id.slot as usize).filter(|s| s.matches(id)) else { return false };
     let (n, last) = match end {
         End::Read => {
@@ -191,7 +191,7 @@ pub fn write_ready(id: PipeId) -> bool {
 }
 
 pub fn is_nonblock(id: PipeId) -> Result<bool, PipeError> {
-    let mut g = INNER.lock();
+    let g = INNER.lock();
     let s = STATE.get(id.slot as usize).filter(|s| s.matches(id)).ok_or(PipeError::NoSuch)?;
     let value = s.nonblock.load(Ordering::Acquire);
     let _ = g;
@@ -199,7 +199,7 @@ pub fn is_nonblock(id: PipeId) -> Result<bool, PipeError> {
 }
 
 pub fn set_nonblock(id: PipeId, on: bool) -> Result<(), PipeError> {
-    let mut g = INNER.lock();
+    let g = INNER.lock();
     let s = STATE.get(id.slot as usize).filter(|s| s.matches(id)).ok_or(PipeError::NoSuch)?;
     s.nonblock.store(on, Ordering::Release);
     let _ = g;
@@ -278,7 +278,7 @@ pub fn stats() -> (u64, u64, u64, u64, usize) {
 }
 
 pub fn reset_all() {
-    let mut g = INNER.lock();
+    let g = INNER.lock();
     for s in &STATE {
         s.readers.store(0, Ordering::Release);
         s.writers.store(0, Ordering::Release);

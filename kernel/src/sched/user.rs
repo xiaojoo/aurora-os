@@ -611,7 +611,7 @@ pub(crate) fn handle_err(e: crate::capability::handle::HErr) -> u64 {
 /// 它是「够用一轮接缝」的容量，不是产品容量——要扩得另开 ADR。
 #[cfg(feature = "handles")]
 fn sys_mmap(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
-    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let Some(_owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let len = frame.rdi;
     if len == 0 {
         return E_INVALID;
@@ -1814,7 +1814,7 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
     // 页额度与资源袋按**块**走：先算总页数（额度记账用），再逐块登记。
     let total_pages: usize = blocks.iter().map(|b| b.pages()).sum();
-    let mut m = match blocks.pop() {
+    let m = match blocks.pop() {
         Some(m) => m,
         None => {
             if va_reserved {
@@ -3143,7 +3143,7 @@ fn sys_net_recv(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let ms = frame.rdx;
     if ms > 60_000 { return E_INVALID; }
     match crate::virtio::receive(ms) {
-        Ok((data, n, uidx, ulen, uid)) => {
+        Ok((data, n, ..)) => {
             let n = n.min(cap).min(data.len());
             // RFC 826 的被动学习（ADR-146）：原帧里是 ARP 就按 sender 学进内核表。
             // 这是"用户态发帧、内核学表"的那一半：用户态不用上报，`ip neigh` 就有内容。
@@ -3635,7 +3635,7 @@ fn sys_fd_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 /// **不静默降级成 Console**：那会把文件内容写到串口上。
 #[cfg(feature = "handles")]
 fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
-    use crate::capability::handle::{Handle, ObjRef, RIGHT_READ, RIGHT_WRITE};
+    use crate::capability::handle::{ObjRef, RIGHT_READ, RIGHT_WRITE};
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let Some((pid, gen)) = current_proc() else { return E_BAD_HANDLE };
     // 惰性 stdio：第一次 IO 时 0/1/2 可能还没建（ADR-187）
@@ -3977,10 +3977,10 @@ fn sys_fd_close(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         return crate::network::socket::E_BAD_FD;
     };
     match t.release(frame.rdi as u32) {
-        Some(h) => {
+        Some(_h) => {
             #[cfg(feature = "pipe")]
-            if let Ok((crate::capability::handle::ObjRef::Pipe { .. }, _)) = crate::capability::handle::resolve(h, owner, 0) {
-                let _ = crate::capability::handle::close(h, owner);
+            if let Ok((crate::capability::handle::ObjRef::Pipe { .. }, _)) = crate::capability::handle::resolve(_h, owner, 0) {
+                let _ = crate::capability::handle::close(_h, owner);
             }
             0
         }
@@ -4823,7 +4823,7 @@ pub fn set_active_session(sid: u8) {
 
 #[cfg(feature = "handles")]
 fn sys_console_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
-    use crate::capability::handle::{self, Handle, ObjRef, RIGHT_READ, RIGHT_WRITE};
+    use crate::capability::handle::{self, Handle, RIGHT_READ, RIGHT_WRITE};
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let need = if write { RIGHT_WRITE } else { RIGHT_READ };
     let sid = match handle::resolve(Handle(frame.rdi), owner, need) {
@@ -5297,7 +5297,7 @@ fn sys_file_seek(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if !stat.is_file() {
         return E_NOT_SUPPORTED;
     }
-    let mut ticket = match crate::capability::handle::begin_read(h, owner) {
+    let ticket = match crate::capability::handle::begin_read(h, owner) {
         Ok(t) => t,
         Err(e) => return handle_err(e),
     };

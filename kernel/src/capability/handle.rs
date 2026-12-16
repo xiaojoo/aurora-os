@@ -2062,6 +2062,8 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
         t.c.closes += 1;
         (obj, node)
     };
+    #[cfg(not(feature = "fs-open"))]
+    let _ = node;
     if let Some(ObjRef::Vmo { slot }) = obj {
         crate::vmo::vmo_unref(crate::vmo::VmoId::from_slot(slot));
     }
@@ -2701,6 +2703,7 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
     }
 
     // 只有 `aurorafs-rw` 档才会走到这里（Vfs 早 return 了，Aurora 也在上面 return）。
+    #[cfg(feature = "aurorafs-rw")]
     Err(HErr::Denied)
 }
 

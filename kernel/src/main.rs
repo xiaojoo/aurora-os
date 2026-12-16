@@ -1152,8 +1152,11 @@ fn stage_signature_check() {
             crate::log_warn!("sign-boot: 按注入跳过读包 ⇒ 覆盖未知 拒启=true（fault-pkg-read）");
             update_gate::reject("package-read");
         }
+        #[cfg(not(feature = "aurorafs"))]
         return;
     }
+    #[cfg(not(feature = "fault-pkg-read"))]
+    {
     let port = match ahci::boot_port() {
         Ok(p) => p,
         Err(e) => {
@@ -1165,6 +1168,7 @@ fn stage_signature_check() {
                 crate::log_warn!("sign-boot: 找不到引导口 {:?} ⇒ 覆盖未知 拒启=true（读不到包按拒启）", e);
                 update_gate::reject("package-read");
             }
+            #[cfg(not(feature = "aurorafs"))]
             return;
         }
     };
@@ -1191,6 +1195,7 @@ fn stage_signature_check() {
                     );
                     update_gate::reject("package-read");
                 }
+                #[cfg(not(feature = "aurorafs"))]
                 return;
             }
             off += n;
@@ -1246,6 +1251,7 @@ fn stage_signature_check() {
         // 而这个分支必须在**所有**编出 `stage_signature_check` 的档里都能 diverge。
         exit::boot_invalid("sign package scratch reentered");
     };
+    }
 }
 /// Stage4：跑 .ktests、报 P1–P5/P4 读数并交付退出码。
 /// 用例收尾的账（ADR-050 / ADR-061 / W1 收尾 B2）。
@@ -1617,8 +1623,6 @@ fn verdict_and_exit(s: ktest::Summary) -> ! {
     #[cfg(not(feature = "a2-exec"))]
     let init_task = stage_init_user(0);
     #[cfg(feature = "a2-exec")]
-    let init_task: Option<usize> = None;
-    #[cfg(feature = "a2-exec")]
     {
         stage_a2_exec();
         SESSION_TASK[0].store(0, core::sync::atomic::Ordering::Relaxed);
@@ -1928,7 +1932,7 @@ fn stage_a2_exec() {
         SI_DESC_ROLE, SI_OFF_ARGS_LEN, SI_OFF_ARGS_OFF, SI_OFF_HANDLES, ROLE_JOB,
         ROLE_STDERR, ROLE_STDIN, ROLE_STDOUT, E_INVALID,
     };
-    use crate::{mm, proc, vmo};
+    use crate::{proc, vmo};
 
     // a3-exec 档：**产品路径认领 AHCI**——22 号的 fs_open::open 自 mount 固定卷，
     // 但卷必须先被驱动 probe 过（此前只有 fs/fs-open 的 ktest 做这一步，产品路径没有；
@@ -1974,7 +1978,6 @@ fn stage_a2_exec() {
             Err(e) => { crate::log_warn!("a2-exec: console {} 授予失败 {:?}", i, e); return; }
         }
     }
-    let console = consoles[1];
     // Job 句柄（CREATE）：process_create 的门票（与 init-user 同款）。
     let job = match proc::job_create(None, if cfg!(feature = "pipe") { 1024 } else { 2 }, if cfg!(feature = "pipe") { 4096 } else { 64 }) {
         Ok(v) => v,

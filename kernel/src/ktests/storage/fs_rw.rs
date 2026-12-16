@@ -1,10 +1,9 @@
 //! ADR-111：可写卷（口 4）上的判据——写进去的字节真的落了盘，没写的地方没动；
 //! 第二格把 23 号经 `syscall_dispatch` 跑一遍。
 
-use crate::arch::x86_64::trap::TrapFrame;
 use crate::filesystem::fs_rw;
 use crate::filesystem::vfs::AhciDisk;
-use crate::filesystem::vfs_ro::{self, ReadOnlyFs, VfsError};
+use crate::filesystem::vfs_ro::{self, ReadOnlyFs};
 use crate::handle::{self, Handle, RIGHT_READ, RIGHT_WRITE};
 use crate::{ahci, ktest, mm, sched, user};
 use crate::ktests::common::{call, frame0, get_user, put_user};

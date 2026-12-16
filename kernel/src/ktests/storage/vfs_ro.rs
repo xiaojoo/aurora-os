@@ -1722,7 +1722,7 @@ fn t_block_async_core() -> bool {
         let _ = block_io::async_release(&disk, &mut c);
     }
 
-    let wrong_claim = match block_io::async_submit(&disk, target, 0, 1, false, 84, None) {
+    let _wrong_claim = match block_io::async_submit(&disk, target, 0, 1, false, 84, None) {
         Ok(id) => id,
         Err(_) => return false,
     };
@@ -2365,7 +2365,7 @@ fn t_block_queue() -> bool {
         }
     }
     let overflow = block_io::submit(999, 1, 999);
-    let (sub, _dr, refused) = block_io::queue_stats();
+    let (_sub, _dr, refused) = block_io::queue_stats();
     let full_ok = filled == block_io::QUEUE_MAX && !overflow && refused >= 1;
     if !full_ok {
         crate::log_fatal!("queue: 满队列行为不对 filled={} refused={}", filled, refused);
@@ -2639,7 +2639,7 @@ fn t_inode() -> bool {
     }
 
     // ⑦ 统计
-    let (hits, misses, evicted) = vfs_ro::inode_stats();
+    let (_hits, _misses, evicted) = vfs_ro::inode_stats();
     let stats_ok = hits_early >= 1 && misses_early >= 1 && evicted >= 1;
     if !stats_ok {
         crate::log_fatal!("inode: 统计不对 hits_early={} misses_early={} evicted={}", hits_early, misses_early, evicted);

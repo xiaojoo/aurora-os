@@ -349,7 +349,7 @@ pub fn info_bytes(out: &mut [u8; DISPLAY_INFO_BYTES]) -> Option<usize> {
     let f = Frame::init().ok()?;
     let (w, h, pitch) = f.geom();
     let mut o = 0usize;
-    let mut put_u32 = |v: u32, buf: &mut [u8; DISPLAY_INFO_BYTES], off: &mut usize| {
+    let put_u32 = |v: u32, buf: &mut [u8; DISPLAY_INFO_BYTES], off: &mut usize| {
         let b = v.to_le_bytes();
         let mut k = 0usize;
         while k < 4 {
@@ -360,7 +360,7 @@ pub fn info_bytes(out: &mut [u8; DISPLAY_INFO_BYTES]) -> Option<usize> {
         }
         *off += 4;
     };
-    let mut put_u16 = |v: u16, buf: &mut [u8; DISPLAY_INFO_BYTES], off: &mut usize| {
+    let put_u16 = |v: u16, buf: &mut [u8; DISPLAY_INFO_BYTES], off: &mut usize| {
         let b = v.to_le_bytes();
         let mut k = 0usize;
         while k < 2 {

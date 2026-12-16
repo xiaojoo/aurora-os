@@ -142,15 +142,16 @@ impl BlockData for BlockStore<'_> {
         return self.disk.read_sectors(lba, bytes);
         // **ADR-757**：卷键带盘身份——`slot_a` 是格式常量，会让不同盘在缓存里串。
         #[cfg(feature = "fs-ro")]
-        let vol = crate::filesystem::vfs_ro::aurora_cache_vol(self.disk);
-        #[cfg(feature = "fs-ro")]
-        for (index, chunk) in bytes.chunks_mut(SECTOR_BYTES).enumerate() {
-            let mut sector = [0u8; SECTOR_BYTES];
-            crate::filesystem::vfs_ro::cached_read(self.disk, vol, lba + index as u64, &mut sector)
-                .map_err(Self::Error::from)?;
-            chunk.copy_from_slice(&sector[..chunk.len()]);
+        {
+            let vol = crate::filesystem::vfs_ro::aurora_cache_vol(self.disk);
+            for (index, chunk) in bytes.chunks_mut(SECTOR_BYTES).enumerate() {
+                let mut sector = [0u8; SECTOR_BYTES];
+                crate::filesystem::vfs_ro::cached_read(self.disk, vol, lba + index as u64, &mut sector)
+                    .map_err(Self::Error::from)?;
+                chunk.copy_from_slice(&sector[..chunk.len()]);
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Self::Error> {

@@ -1,4 +1,8 @@
+//! KVM pvclock 合成原子页解析与时钟源选择纯逻辑层（内部 `no_std` 共享 crate）。
+//!
+//! //! 不对外发布，公开项按共享实现直接暴露；因此关闭 `missing_docs`（其余 lint 不变）。
 #![no_std]
+#![allow(missing_docs)]
 
 pub const PAGE_BYTES: usize = 32;
 pub const TSC_STABLE: u8 = 1 << 0;

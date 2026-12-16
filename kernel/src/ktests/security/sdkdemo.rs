@@ -185,10 +185,6 @@ fn t_sdkdemo() -> bool {
     // ② 40 号真回答了（dev 只能是 0 或 1）。**读不到时这一格不参与**——
     //    它已经由 `readable` 那一格报了，强行判假会让成因说谎。
     let g2 = dev.is_none_or(|d| d <= 1);
-    // ③ 自洽：`dev` 必须与 caps 的 CAP_DEV 位一致
-    let expect_dev = caps.is_some_and(|c| {
-        (c & u64::from(crate::cred::CAP_DEV)) == u64::from(crate::cred::CAP_DEV)
-    });
     // `consistent`：1=自洽、0=不自洽、2=回读失败（写没生效）。
     // **三种分开报**：把 2 说成"不自洽"会把"写失败"伪装成"程序逻辑错"。
     let g3 = consistent == Some(1);

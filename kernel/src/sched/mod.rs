@@ -1597,7 +1597,7 @@ pub fn current_identity() -> Option<(usize, u32)> {
     let cpu = crate::arch::x86_64::cpu::self_slot();
     let gi = current_of(cpu);
     let slot = slot_of(gi);
-    let mut s = rq(cpu);
+    let s = rq(cpu);
     let t = &s.tasks[slot];
     if t.state == TaskState::Free {
         None
@@ -1646,7 +1646,7 @@ pub fn identity_of(gidx: usize) -> Option<(usize, u32)> {
     }
     let cpu = cpu_of(gidx);
     let slot = slot_of(gidx);
-    let mut s = rq(cpu);
+    let s = rq(cpu);
     let t = &s.tasks[slot];
     if t.state == TaskState::Free {
         None
@@ -1767,7 +1767,7 @@ pub fn request_resched(cpu: usize) -> bool {
     if cpu >= crate::arch::x86_64::cpu::MAX_CPUS || !crate::arch::x86_64::cpu::is_online(cpu) {
         return false;
     }
-    let Some(id) = crate::arch::x86_64::cpu::lapic_id_of(cpu) else { return false };
+    let Some(_id) = crate::arch::x86_64::cpu::lapic_id_of(cpu) else { return false };
     // 注入（欠账⑦ / ADR-062）：健康 QEMU 上 IPI 从不失败，resched_ipi_fail() 恒 0、没人能
     // 证明它会咬。这条构建在**记账点**强制走 Err 分支（与真失败同一条处置：计数 + 返回 false），
     // 验证计数真的涨、且失败不丢唤醒。注入放这里而不是 send_ipi_to：那里是 apic.rs，
@@ -1775,7 +1775,7 @@ pub fn request_resched(cpu: usize) -> bool {
     #[cfg(feature = "fault-resched-ipi")]
     let sent: Result<(), crate::arch::x86_64::apic::ApicError> = Err(crate::arch::x86_64::apic::ApicError::MapFailed);
     #[cfg(not(feature = "fault-resched-ipi"))]
-    let sent = crate::arch::x86_64::apic::send_ipi_to(id, trap::VEC_RESCHED_IPI as u32);
+    let sent = crate::arch::x86_64::apic::send_ipi_to(_id, trap::VEC_RESCHED_IPI as u32);
     match sent {
         Ok(()) => true,
         Err(_) => { RESCHED_IPI_FAIL.fetch_add(1, Ordering::Relaxed); false }
@@ -3735,7 +3735,7 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
     #[cfg(not(feature = "fault-if-carriage"))]
     let mut if_open = crate::arch::x86_64::apic::interrupts_enabled(cpu);
     #[cfg(feature = "fault-if-carriage")]
-    let mut if_open = frame_if_bit(next).unwrap_or(false);
+    let if_open = frame_if_bit(next).unwrap_or(false);
     // **换入用户任务时强制开窗**（#51 实测的修法）。ADR-021 的规矩是"IF 由本 CPU 的窗口
     // 决定"，那对**内核**任务成立：它们被换下时留下的是中断帧，恢复时 `iretq` 会把 IF 装回来。
     // **用户任务没有这个过程**：抢占发生在中断门里（硬件已清 IF），而换进 ring3 之后既没有人

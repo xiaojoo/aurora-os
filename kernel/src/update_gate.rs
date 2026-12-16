@@ -1,4 +1,5 @@
 use crate::driver::ahci::{self, AhciError};
+#[cfg(feature = "tuf-chain-gate")]
 use crate::scratch::Scratch;
 use host_aurorafs::update::{verify_boot_candidate, BootGateError, Machine, RecordError};
 #[cfg(feature = "tuf-chain-gate")]

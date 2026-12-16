@@ -4,7 +4,6 @@
 //! 第 1 格要求 `ISN_STRONG` 增量 > 0——若 `rand` 没播种（QEMU 无 rdrand/rdseed），本组判据**整体报"跳过：未播种"而不是绿**。
 use crate::ktest_late;
 use crate::network::{isn_source, socket, tcp, tcp_conn};
-use crate::ktest;
 use core::sync::atomic::Ordering;
 
 fn seeded() -> bool { isn_source::is_ready() }

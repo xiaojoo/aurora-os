@@ -23,7 +23,7 @@
 //!
 //! 不做 epoll 级多路等待（首期用轮询 + 有界退避）、不做超时精度保证、不做信号语义。
 
-use crate::sync::{IrqSpinLock, LockRank, RANK_HANDLE};
+use crate::sync::{IrqSpinLock, LockRank};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// 事件对象数上限。ADR-354 §2.6：10 窗口 x 2 缓冲 + 壳 + 合成器 + 余量。
