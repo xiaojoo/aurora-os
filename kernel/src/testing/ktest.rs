@@ -83,7 +83,8 @@ pub fn run_all(checkpoint: fn(&'static str) -> bool) -> Summary {
 
     let mut passed = 0usize;
     let mut failed = 0usize;
-    for t in tests {
+    let is_late = |t: &KTest| t.name == "t_auicalc_container" || t.name == "t_auicalc_executes";
+    let mut run_one = |t: &KTest| {
         // **ADR-735**：无条件打 —— 与 `[test]` 配对，区分「跑批器停住」与「用例内部停住」。
         serial::line("ktest", format_args!("next {}", t.name));
         #[cfg(feature = "ktest-trace")]
@@ -98,6 +99,12 @@ pub fn run_all(checkpoint: fn(&'static str) -> bool) -> Summary {
         if !checkpoint(t.name) {
             failed += 1;
         }
+    };
+    for t in tests.iter().filter(|t| !is_late(t)) {
+        run_one(t);
+    }
+    for t in tests.iter().filter(|t| is_late(t)) {
+        run_one(t);
     }
     Summary { total: tests.len(), passed, failed, table_invalid: false }
 }
