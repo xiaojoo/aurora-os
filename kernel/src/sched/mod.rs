@@ -2943,7 +2943,7 @@ fn task_wake_tick() -> bool {
     }
     // 还有 armed 的等待者 ⇒ 调用方（idle）不能 hlt 睡死：停表时没有中断会来叫它，
     // 而时限要靠这里检查。返回 true 让 idle 改成有界自旋（上限就是那个时限）。
-    (TASK_WAITERS.iter().any(|w| w.state.load(O::Acquire) == TW_ARMED))
+    TASK_WAITERS.iter().any(|w| w.state.load(O::Acquire) == TW_ARMED)
 }
 
 /// 登记一个等待槽。返回 (槽号, token)；槽满返回 None（调用方必须处理，不静默降级）。

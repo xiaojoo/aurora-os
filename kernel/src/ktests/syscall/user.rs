@@ -102,7 +102,7 @@ fn t_user_roundtrip() -> bool {
     // `OwnedSet::new()` 不是占位：手写镜像那三页是**测试脚手架**，两个任务共用同一套页，
     // 所以它们不属于任何一个任务（属于谁就该在谁结束时释放）。容器那条路径
     // （`t_elf_load_run`）才是"一次装载一份资源"，那份资源交给任务持有。
-    let utask = match apic::with_interrupts(|| sched::spawn_user(entry, stop, 0, sched::OwnedSet::new())) {
+    let utask = match sched::spawn_user(entry, stop, 0, sched::OwnedSet::new()) {
         Ok(t) => t,
         Err(e) => {
             crate::log_fatal!("user: spawn_user 失败 {:?}", e);
@@ -117,7 +117,7 @@ fn t_user_roundtrip() -> bool {
     // 所以取指必然 #PF(err=0x15) —— 判据不依赖"我猜这条指令的第二个字节会解码成什么"。
     // （之前写成 `entry + 1`，实测那条字节串 `C7 C0 01 00 00 00` = `mov eax,1` 是**合法**
     // 指令，任务照常跑完三次调用，`kills` 读出 0：判据抓不到任何东西。）
-    let bad = match apic::with_interrupts(|| sched::spawn_user(prog.data_va, stop, 0, sched::OwnedSet::new())) {
+    let bad = match sched::spawn_user(prog.data_va, stop, 0, sched::OwnedSet::new()) {
         Ok(t) => t,
         Err(e) => {
             crate::log_fatal!("user: 第二条（从数据页取指）任务建不起来 {:?}", e);
@@ -170,24 +170,23 @@ fn t_user_roundtrip() -> bool {
     if !timer_was_running {
         apic::timer_start().ok();
     }
-    // 两段窗口：先让好的那个跑完三次调用，再让坏的那个故障。
-    // 分开是因为 kill 会把任务标 Done，同一个窗口里两个都要不到时间片就会互相干扰读数。
-    for (i, focus) in [utask, bad].iter().enumerate() {
-        let _ = focus;
-        apic::with_interrupts(|| {
-            let t0 = tsc::now();
-            while tsc::now() - t0 < 120_000_000 && user::served() < 3 + (i as u64 * 0) {
-                if i == 1 && user::kills() >= 1 {
-                    break;
-                }
-                tsc::spin(20_000);
-            }
-            let back = sched::wait_for_boot_task(300_000_000);
-            if !back {
-                crate::log_fatal!("user: 窗口收不了场（启动上下文没回到 CPU）");
-            }
-        });
-    }
+    // 一个窗口等两件事都发生：好的那个跑完三次调用，坏的那个在取指 #PF 里被杀。
+    // 两条任务都已 Runnable，由 tick 轮转；条件分开判、窗口共用，谁先谁后都能收场。
+    let deadline = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(5);
+    apic::with_interrupts(|| {
+        let t0 = tsc::now();
+        while (user::served() < 3 || user::kills() < 1)
+            && tsc::now().wrapping_sub(t0) < deadline
+        {
+            tsc::spin(20_000);
+        }
+        // 让最后一次 iretq/被杀任务的收尾在窗口内落稳，再确认启动上下文已回到 CPU。
+        tsc::spin(2_000_000);
+        let back = sched::wait_for_boot_task(deadline);
+        if !back {
+            crate::log_fatal!("user: 窗口收不了场（启动上下文没回到 CPU）");
+        }
+    });
     if !timer_was_running {
         apic::timer_stop().ok();
     }
@@ -269,6 +268,7 @@ fn t_user_roundtrip() -> bool {
     // 都会被它变成整机静默（§111/§114a：两次挂死同一地址 RIP=0x100102040）。
     // 放在所有读数之后：上面那些判据还要读它的状态与 runs。
     let _ = sched::terminate_task(utask);
+    let _ = sched::terminate_task(bad);
     ping_ok && add_ok && unk_ok && smap_blocks && killed && user::unknown_nr() >= 1
         && stale_hits == 0 && probes_clean && tss_ok
 }
