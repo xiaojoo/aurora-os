@@ -112,8 +112,12 @@ static BRINGUP_DONE: AtomicBool = AtomicBool::new(false);
 /// 6.76e9 周期 ≈ 2.8 s），原来的固定 200M（≈60 ms）会把正常 AP 判成回执超时。
 /// 超时只计数、不死等：等待方必须能区分"还没到"和"永远不到"。
 pub fn ap_deadline_cycles() -> u64 {
-    crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10)
+    let hz = TSC_HZ.load(Ordering::Relaxed);
+    let hz = if hz == 0 { 2_000_000_000 } else { hz };
+    hz.saturating_mul(10)
 }
+
+static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 
 pub fn released_count() -> usize {
     RELEASED.load(Ordering::Relaxed)
@@ -259,6 +263,7 @@ pub fn bringup() -> Result<(), BringupError> {
     let Some(hz) = clock::hz() else {
         return Err(BringupError::ClockNotCalibrated);
     };
+    TSC_HZ.store(hz, Ordering::Relaxed);
     if mp.ptr_count == 0 {
         return Err(BringupError::NoMpResponse);
     }
@@ -401,7 +406,10 @@ pub extern "C" fn aurora_ap_main(slot: u64, expect_lapic: u64) -> ! {
     cpu::mark_online(slot);
     // 4) 本地定时器：先按 TSC 标定计数率，再按周期模式装载
     let hz = match clock::hz() {
-        Some(v) => v,
+        Some(v) => {
+            TSC_HZ.store(v, Ordering::Relaxed);
+            v
+        }
         None => {
             AP_TIMER_FAILED.fetch_add(1, Ordering::Relaxed);
             cpu::mark_ready(slot);

@@ -243,7 +243,7 @@ pub fn read_at(disk: &dyn Block, lba: u64, dst: &mut [u8], budget: &Budget<'_>) 
     Outcome { sectors_done: n, error: None }
 }
 
-const ASYNC_WRAP_WAIT_CYCLES: u64 = 1_000_000_000;
+const ASYNC_WRAP_WAIT_POLLS: u32 = 65_536;
 
 fn wait_async_segment(
     disk: &dyn AsyncBlock,
@@ -253,7 +253,7 @@ fn wait_async_segment(
     budget: &Budget<'_>,
 ) -> Outcome {
     let bounded = budget.deadline != u64::MAX;
-    let mut started = 0u64;
+    let mut polls = 0u32;
     loop {
         let now = if bounded { (budget.clock)() } else { u64::MAX };
         let _ = async_poll_at(disk, now);
@@ -268,9 +268,8 @@ fn wait_async_segment(
             if bounded && (budget.clock)() >= budget.deadline {
                 return Outcome { sectors_done: 0, error: Some(BlockError::NotSettled) };
             }
-            if started == 0 {
-                started = crate::tsc::now();
-            } else if crate::tsc::now().wrapping_sub(started) >= ASYNC_WRAP_WAIT_CYCLES {
+            polls += 1;
+            if !bounded && polls >= ASYNC_WRAP_WAIT_POLLS {
                 return Outcome { sectors_done: 0, error: Some(BlockError::NotSettled) };
             }
             for _ in 0..64 {

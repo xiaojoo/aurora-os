@@ -64,7 +64,7 @@ struct Slots {
     start_rejected: u64,
     /// 父进程读完结果后写 1 放行；写完结果就退出会让子地址空间随线程释放，
     /// 父进程再按 AS 读只能看到空页（t_syncprobe 偶发读不到数据的根因）。
-    release: u64,
+    release: AtomicU64,
 }
 
 #[link_section = ".slots"]
@@ -78,7 +78,7 @@ static SLOTS: Slots = Slots {
     event_timeout: 0,
     done: 0,
     start_rejected: 0,
-    release: 0,
+    release: AtomicU64::new(0),
 };
 
 extern "C" fn worker(_proc: u64) -> ! {
@@ -202,9 +202,7 @@ pub extern "C" fn _start(si_va: u64) -> ! {
     // 等父进程读完九个结果槽再退出：线程退出会释放它名下的地址空间映射。
     let mut spins = 0u32;
     loop {
-        let released = unsafe {
-            core::ptr::read_volatile((core::ptr::addr_of!(SLOTS) as *const u64).add(9))
-        };
+        let released = SLOTS.release.load(Ordering::Acquire);
         if released != 0 || spins >= 20_000 {
             break;
         }
