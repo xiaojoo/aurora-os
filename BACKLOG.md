@@ -42072,3 +42072,16 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
   同 run kernel-check/static-gates-linux/host-tests/mutation/repro-* 绿；完整 qemu-matrix 见主分支 CI。
 - 清理：最终分支从 main 干净切出，只含 fpu 修复/测试、t_user_roundtrip 收尾修复与 sched 一处警告；
   不保留 diag/auicalc.rs 的 pre/post/HHDM unsafe/slot18 sentinel 与 ktest.rs 重排（实验分支另存）。
+
+## 2026-12-17 分支收编：远端只保留 main（实验分支 -s ours 存档）
+
+- 背景：XSAVE 越界根因修复入 main（14aa9fb9/88ff6d2f）后，远端仍留诊断期 6 条分支。
+- 收编方式：
+  - `fix/xsave-area-size` 已是 main 祖先（14aa9fb9），无需动作；
+  - `exp/userfix-only`（fc90b456）经 range-diff 核对 user.rs 补丁与 88ff6d2f 逐行一致，`-s ours` 收编；
+  - diag 四分支为一条链（postonly ⊃ late-nopre ⊃ late-auicalc ⊃ kvm-auicalc），
+    以链顶 `diag/postonly` 做 `-s ours` 合并即覆盖四条；临时诊断代码按 2026-12-16 决议
+    不入主线，实验提交经合并父链在 main 历史中可达、留档可溯。
+- 验证：收编后 main 树哈希不变（9257b9f8…），代码与已验证版本逐字节一致；
+  六条分支顶均为 main 祖先（merge-base --is-ancestor 全真）。
+- 处置：push main 后删除远端 6 条分支，只保留 main；本地历史分支/worktree 不受影响。
