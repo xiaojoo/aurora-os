@@ -202,12 +202,10 @@ pub fn probe_with(hz: Option<u64>, mut read_register: impl FnMut(u8) -> u8) -> R
     let max_cycles = hz / 2;
     let first = read_snapshot_with(max_cycles, &mut read_register)?;
     let started = tsc::now();
-    let mut second = first;
     let mut advanced = false;
     while tsc::now().wrapping_sub(started) < hz * 2 {
         if let Ok(value) = read_snapshot_with(max_cycles, &mut read_register) {
-            second = value;
-            if seconds_advanced(first.wall_time.second, second.wall_time.second) {
+            if seconds_advanced(first.wall_time.second, value.wall_time.second) {
                 advanced = true;
                 break;
             }

@@ -123,7 +123,9 @@ pub fn abort(id: PipeId) {
         s.write_ready.store(false, Ordering::Release);
         s.used.store(false, Ordering::Release);
     }
-    let _ = g;
+    drop(g);
+    wake_readers();
+    wake_writers();
 }
 
 pub fn live(id: PipeId, end: End) -> bool {
@@ -172,8 +174,12 @@ pub fn release(id: PipeId, end: End) -> bool {
     let _ = n;
     let free = last && s.readers.load(Ordering::Relaxed) == 0 && s.writers.load(Ordering::Relaxed) == 0;
     if free { s.used.store(false, Ordering::Release); }
-    let _ = g;
-    if free { true } else { last }
+    drop(g);
+    match end {
+        End::Read => wake_writers(),
+        End::Write => wake_readers(),
+    }
+    if free { wake_readers(); wake_writers(); true } else { last }
 }
 
 pub fn read_ready(id: PipeId) -> bool {
@@ -222,6 +228,7 @@ pub fn read(id: PipeId, end: End, dst: &mut [u8]) -> Result<ReadOutcome, PipeErr
     drop(g);
     READS.fetch_add(1, Ordering::Relaxed);
     WRITE_WAKES.fetch_add(1, Ordering::Relaxed);
+    wake_writers();
     Ok(ReadOutcome::Data(n))
 }
 
@@ -247,6 +254,7 @@ pub fn write(id: PipeId, end: End, src: &[u8]) -> Result<WriteOutcome, PipeError
     drop(g);
     WRITES.fetch_add(1, Ordering::Relaxed);
     READ_WAKES.fetch_add(1, Ordering::Relaxed);
+    wake_readers();
     Ok(WriteOutcome::Written(src.len()))
 }
 

@@ -480,15 +480,18 @@ fn t_elf_load_run() -> bool {
     // 正确的形状：窗口内只做"让任务跑起来 + 看内核自己的计数器"，关掉之后才碰用户页。
     apic::with_interrupts(|| {
         let t0 = tsc::now();
+        // 共享 KVM 宿主可能把 vCPU 暂停数秒（run #187 实测 6.76e9 周期 ≈ 2.8 s）；
+        // 10 秒按已标定频率折算，不再用固定 200M 周期（≈60 ms）。
+        let deadline = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10);
         // `served` 是内核 .data 里的原子量，读它不需要 SMAP 窗口
-        while user::served() < P7_CALLS && tsc::now().wrapping_sub(t0) < 200_000_000 {
+        while user::served() < P7_CALLS && tsc::now().wrapping_sub(t0) < deadline {
             rounds += 1;
             tsc::spin(20_000);
         }
         // 程序在第三次调用之后还要读一次 .rodata 再写第四个槽，给一小段落地时间；
         // 它写完就停在 `hlt`，所以下面 `wait_for_boot_task` 一定会把 CPU 还回来。
         tsc::spin(2_000_000);
-        if !sched::wait_for_boot_task(300_000_000) {
+        if !sched::wait_for_boot_task(deadline) {
             crate::log_fatal!("elfload: 窗口收不了场（启动上下文没回到 CPU）");
         }
     });
@@ -1080,21 +1083,26 @@ fn t_two_containers() -> bool {
         Ok(t) => t,
         Err(e) => { crate::log_fatal!("2box: probe spawn {:?}", e); return false; }
     };
-    let tick_in = apic::ticks();
-    let probe = apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2));
-    let was_running = probe.ticks >= 2;
+    let was_running = apic::timer_running();
     if !was_running { apic::timer_start().ok(); }
-    // 窗口内**只给时间**，不读用户页：`read_at` 要开 AC，而开着 AC 的那几行里不许有中断
-    // （SMAP，与 t_elf_load_run/t_probe_ring3 同一条纪律）。两个程序都很短（各几个 syscall），
-    // 200M 周期（≈60 ms）足够它们跑完写下完成标记。
-    apic::with_interrupts(|| {
-        let t0 = tsc::now();
-        while tsc::now().wrapping_sub(t0) < 200_000_000 {
-            if sched::runs_of(th) >= 2 && sched::runs_of(tp) >= 2 { break; }
-            tsc::spin(20_000);
+    let hello_magic: u64 = 0xa5a5_5a5a_1234_5678;
+    // 窗口内只给时间，不读用户页：`read_at` 要开 AC，而开着 AC 的那几行里不许有中断
+    // （SMAP，与 t_elf_load_run/t_probe_ring3 同一条纪律）。每次开窗一小段让时钟
+    // 抢占把两个用户任务换上去；窗口外轮询用户页上的完成证据，而不是靠固定 60 ms
+    // 盲等或 `runs` 计数（共享 KVM 的 vCPU 停顿可达数秒，固定窗口会误判没跑）。
+    let budget = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10);
+    let t0 = tsc::now();
+    let mut saw_hello = false;
+    let mut saw_probe = false;
+    while tsc::now().wrapping_sub(t0) < budget && !(saw_hello && saw_probe) {
+        if user::read_at(lh.data_va) == Some(hello_magic) {
+            saw_hello = true;
         }
-        tsc::spin(2_000_000);
-    });
+        if user::read_at(lp.data_va + 48).unwrap_or(0) != 0 {
+            saw_probe = true;
+        }
+        apic::with_interrupts(|| tsc::spin(20_000));
+    }
     if !was_running { apic::timer_stop().ok(); }
     // 窗口外才读槽。**hello 的 OFF_FLAG=48 是"内核写、程序读"的命令位，不是完成标记**
     // （第一版把它当完成标记，恒 false）；hello 跑过并写下的证据是它的 payload 槽
@@ -1104,7 +1112,6 @@ fn t_two_containers() -> bool {
     // 各读各的：两个魔数不同，且都等于自己那份容器写下的值 ⇒ 谁也没盖掉谁
     let mh = user::read_at(lh.data_va).unwrap_or(0);
     let mp = user::read_at(lp.data_va).unwrap_or(0);
-    let hello_magic: u64 = 0xa5a5_5a5a_1234_5678;
     let own_ok = mh == hello_magic && mp == PROBE_MAGIC && mh != mp;
     // ⑦ 的替换判据（旧欠账 79g-3 原文要求"各自名下的映射条数相加等于总条数"）。
     // **落地时的口径要说清**：每项映射恰好归属一个任务，所以"相加等于总数"由构造即成立，

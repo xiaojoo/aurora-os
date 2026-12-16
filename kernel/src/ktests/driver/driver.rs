@@ -1862,10 +1862,8 @@ fn t_irq_ahci() -> bool {
         // 旗子得有人来取：本地中断窗口要 IF=1，而 tick 是把被挂住的上下文往前推的那只手
         // §199：收尾按原样放回（与 t_handle_reap 同一律）。本用例需要表走，所以照样开；
         // 旧写法无条件 stop，把表停给了后面所有用例（第二终端的前置条件，BACKLOG §198/§199）。
-        let tick_in = apic::ticks();
-        let timer_was_running =
-            apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2)).ticks >= 2;
-        let timer = apic::timer_start().is_ok();
+        let timer_was_running = apic::timer_running();
+        let timer = timer_was_running || apic::timer_start().is_ok();
         let mut buf = [0u8; 512];
         let r = apic::with_interrupts(|| ahci::read_bytes(num, 1, &mut buf));
         if !timer_was_running {
@@ -2003,10 +2001,8 @@ fn t_irq_affinity() -> bool {
         ahci::irq_counters_reset();
         // §199：收尾按原样放回（与 t_handle_reap 同一律）。本用例需要表走，所以照样开；
         // 旧写法无条件 stop，把表停给了后面所有用例（第二终端的前置条件，BACKLOG §198/§199）。
-        let tick_in = apic::ticks();
-        let timer_was_running =
-            apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2)).ticks >= 2;
-        let timer = apic::timer_start().is_ok();
+        let timer_was_running = apic::timer_running();
+        let timer = timer_was_running || apic::timer_start().is_ok();
         let mut buf = [0u8; 512];
         let r = apic::with_interrupts(|| ahci::read_bytes(num, 1, &mut buf));
         if !timer_was_running {

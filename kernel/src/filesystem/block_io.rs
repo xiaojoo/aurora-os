@@ -243,6 +243,8 @@ pub fn read_at(disk: &dyn Block, lba: u64, dst: &mut [u8], budget: &Budget<'_>) 
     Outcome { sectors_done: n, error: None }
 }
 
+const ASYNC_WRAP_WAIT_CYCLES: u64 = 1_000_000_000;
+
 fn wait_async_segment(
     disk: &dyn AsyncBlock,
     request: RequestId,
@@ -250,22 +252,27 @@ fn wait_async_segment(
     dst: &mut [u8],
     budget: &Budget<'_>,
 ) -> Outcome {
-    let mut polls = 0u32;
+    let bounded = budget.deadline != u64::MAX;
+    let mut started = 0u64;
     loop {
-        let now = if budget.deadline == u64::MAX { u64::MAX } else { (budget.clock)() };
+        let now = if bounded { (budget.clock)() } else { u64::MAX };
         let _ = async_poll_at(disk, now);
         #[cfg(not(feature = "fault-block-wrap-take-any"))]
         let claim = async_take_completion_request(request);
         #[cfg(feature = "fault-block-wrap-take-any")]
         let claim = async_take_completion(request.target);
         let Some(mut claim) = claim else {
-            polls += 1;
-            #[cfg(not(feature = "fault-block-wrap-no-bound"))]
-            if polls >= 2 {
+            if budget.cancel.load(Ordering::Relaxed) {
+                return Outcome { sectors_done: 0, error: Some(BlockError::Refused) };
+            }
+            if bounded && (budget.clock)() >= budget.deadline {
                 return Outcome { sectors_done: 0, error: Some(BlockError::NotSettled) };
             }
-            #[cfg(feature = "fault-block-wrap-no-bound")]
-            let _ = polls;
+            if started == 0 {
+                started = crate::tsc::now();
+            } else if crate::tsc::now().wrapping_sub(started) >= ASYNC_WRAP_WAIT_CYCLES {
+                return Outcome { sectors_done: 0, error: Some(BlockError::NotSettled) };
+            }
             for _ in 0..64 {
                 core::hint::spin_loop();
             }

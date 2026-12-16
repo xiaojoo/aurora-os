@@ -464,7 +464,7 @@ fn t_net_udp() -> bool {
         }
     }
     // ---- 等 reply。
-    let (buf2, n2, uidx2, ulen2, uid2) = match virtio::receive(5000) {
+    let (buf2, n2, _uidx2, _ulen2, uid2) = match virtio::receive(5000) {
         Ok(v) => v,
         Err(e) => {
             crate::log_fatal!("udp: DNS reply 等不到 {:?}", e);
@@ -482,27 +482,43 @@ fn t_net_udp() -> bool {
     let icmp0 = ip0 + 20;
     let inner_ip = icmp0 + 8;
     let inner_udp = inner_ip + 20;
-    let icmp_type = buf2[icmp0];
-    let icmp_code = buf2[icmp0 + 1];
-    let inner_ok = buf2.len() >= inner_udp + 8
-        && buf2[inner_ip + 12..inner_ip + 16] == virtio::DHCP_GUEST_IP   // 原源 IP = 我们
-        && buf2[inner_ip + 16..inner_ip + 20] == virtio::NET_DNS_IP      // 原目标 = DNS
-        && u16::from(buf2[inner_udp + 2]) * 256 + u16::from(buf2[inner_udp + 3]) == 53;  // 原 dst 端口 = 53
+    let icmp_type = buf2.get(icmp0).copied().unwrap_or(0);
+    let icmp_code = buf2.get(icmp0 + 1).copied().unwrap_or(0);
+    let inner_ok = n2 >= inner_udp + 8
+        && buf2.get(inner_ip + 12..inner_ip + 16) == Some(&virtio::DHCP_GUEST_IP)
+        && buf2.get(inner_ip + 16..inner_ip + 20) == Some(&virtio::NET_DNS_IP)
+        && buf2.get(inner_udp + 2..inner_udp + 4) == Some(&53u16.to_be_bytes());
+    // slirp 的回话有两种形状，取决于 QEMU/slirp 版本：旧版把 DNS 判离线，回
+    // ICMP Destination Unreachable（内嵌原 UDP 头）；新版真去解析，回 UDP/53 的
+    // DNS 应答（txid 原样带回）。两条都证明"往返到的是我们发的那个包"，按内容判，
+    // 不按特定 QEMU 版本判。
+    let ip_ihl = if ip0 == 0 { 20usize } else {
+        usize::from(buf2.get(ip0).copied().unwrap_or(0) & 0x0F) * 4
+    };
+    let ip_proto = buf2.get(ip0 + 9).copied().unwrap_or(0);
+    let udp0 = ip0 + ip_ihl.max(20);
+    let dns0 = udp0 + 8;
+    let dns_ok = ip_proto == 17 && n2 >= dns0 + 12
+        && buf2.get(ip0 + 12..ip0 + 16) == Some(&virtio::NET_DNS_IP)
+        && buf2.get(ip0 + 16..ip0 + 20) == Some(&virtio::DHCP_GUEST_IP)
+        && buf2.get(udp0..udp0 + 2) == Some(&virtio::DNS_CLIENT_PORT.to_be_bytes())
+        && buf2.get(udp0 + 2..udp0 + 4) == Some(&virtio::DNS_QUERY_PORT.to_be_bytes())
+        && buf2.get(dns0..dns0 + 2) == Some(&txid.to_be_bytes());
+    let icmp_ok = ip_proto == 1 && icmp_type == 3 && inner_ok;
     crate::log_info!(
-        "udp: 收 ICMP type={} code={} 内嵌原包可对账={} 长={} used.id={} 前16={:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x}",
-        icmp_type, icmp_code, inner_ok, n2, uid2,
+        "udp: 收 回话 proto={} ICMP type={} code={} DNS={} 内嵌原包可对账={} 长={} used.id={} 前16={:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x} {:#04x}",
+        ip_proto, icmp_type, icmp_code, dns_ok, inner_ok, n2, uid2,
         buf2[0], buf2[1], buf2[2], buf2[3], buf2[4], buf2[5], buf2[6], buf2[7],
         buf2[8], buf2[9], buf2[10], buf2[11], buf2[12], buf2[13], buf2[14], buf2[15]
     );
-    let unreachable_ok = icmp_type == 3 && icmp_code == 1;  // host unreachable? code 以实测为准先打出来
     crate::log_info!(
-        "udp: 判据 ARP往返={} 发出=true 收到ICMP={type_ok} 内嵌对账={inner_ok} 缓冲对={id_ok}",
+        "udp: 判据 ARP往返={} 发出=true 收到回话={type_ok} 内嵌对账={inner_ok} 缓冲对={id_ok}",
         arp_ok,
-        type_ok = icmp_type == 3,
+        type_ok = icmp_ok || dns_ok,
         inner_ok = inner_ok,
         id_ok = uid2 == 0,
     );
-    let ok = arp_ok && icmp_type == 3 && inner_ok && uid2 == 0;
+    let ok = arp_ok && (icmp_ok || dns_ok) && uid2 == 0;
     if !ok {
         crate::log_fatal!("udp: UDP 往返判据不成竏（上面两行是全部读数）");
     }

@@ -5571,7 +5571,8 @@ def _prep_verdict(kind: str, msg: str) -> tuple[str, int, str]:
     return kind, NO_PREP_RC[kind], f"[fatal] 这一档没准备好（{kind}）：{msg}"
 
 
-def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False, trace_events: str | None = None) -> tuple[str, int, str]:
+def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False, trace_events: str | None = None, accel: str | None = None) -> tuple[str, int, str]:
+    use_accel = QEMU_ACCEL if accel is None else accel
     # 声明放在函数头：挂死取证要**这一跑的跑号**（读 RUN_SEQ），
     # 而 Python 要求 `global` 早于同一作用域里对这个名字的任何使用。
     global RUN_SEQ
@@ -5722,11 +5723,11 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # 默认仍是 q35，既有判定的启动参数逐字不变。
         str(QEMU), "-M", os.environ.get("AURORA_MACHINE", "q35"), "-m", QEMU_MEM, "-smp", QEMU_SMP,
         # KVM 需要 host CPU 模型（max 是 TCG 模型）；TCG 路径保持原来的 max 不变。
-        "-cpu", "host" if QEMU_ACCEL == "kvm" else QEMU_CPU,
+        "-cpu", "host" if use_accel == "kvm" else QEMU_CPU,
     ]
     # §480：只有显式指定时才加 `-accel`。默认不加 ⇒ 既有判定的启动参数逐字不变。
-    if QEMU_ACCEL:
-        cmd += ["-accel", QEMU_ACCEL]
+    if use_accel:
+        cmd += ["-accel", use_accel]
     cmd += [
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
         "-drive", f"if=pflash,format=raw,file={vars_run}",
@@ -14770,11 +14771,14 @@ def do_test(timeout: int) -> int:
     IMAGE.unlink(missing_ok=True)
 
     print("=== 中断投递由宿主机数到：跑正常构建挂 `-d int`，把 QEMU 的投递日志与内核两本账对起来 ===")
+    # 这几行依赖 QEMU 用户态的设备/APIC 事件（-d int / apic_deliver_irq / ahci_irq_raise）。
+    # KVM 的 LAPIC 在核内，实测 -d int 与 apic_deliver_irq 都是 0 条（见 DELIVER_LOG 注释），
+    # 所以这些取证行显式走 TCG，与整条矩阵用 --accel kvm 跑功能用例互不干扰。
     # 这一格是 M5-g② 那三处内核侧计数的第二台仪器：`apic` 的 16 格证明「我处理过」，
     # 证明不了「机器真投过」，更证明不了「投给了 BSP」（那本账是全局的）。三个数各来一遍。
     TRACE_LOG.unlink(missing_ok=True)
     IMAGE.unlink(missing_ok=True)
-    itv, itrc, itlog = do_run([], timeout, extra=f"-d int -D {TRACE_LOG}")
+    itv, itrc, itlog = do_run([], timeout, extra=f"-d int -D {TRACE_LOG}", accel="tcg")
     it_bad, it_why = check_irq_trace(itlog)
     # 与第 22/24/27 行同一形状：内核自己没绿就照报它的判定级，红了才分得清是内核的事还是对账的事。
     # 唯一的例外是仪器自己造成的那一条链（`instrument_caused_red`），放行时必须在读数里点名，
@@ -14798,7 +14802,8 @@ def do_test(timeout: int) -> int:
     IMAGE.unlink(missing_ok=True)
     write_events(EVENTS_TXT, EDGE_EVENTS)
     eav, earc, erglog = do_run([], timeout, extra=(f"-d int -D {TRACE_LOG} "
-                                                   f"-trace events={EVENTS_TXT} -trace file={EDGE_LOG}"))
+                                                   f"-trace events={EVENTS_TXT} -trace file={EDGE_LOG}"),
+                                  accel="tcg")
     ea_bad, ea_why = check_edge_absorption(erglog, EDGE_LOG, EDGE_LOG)
     ea_excused, _ = instrument_caused_red(erglog)
     if eav == "PASS":
@@ -14822,7 +14827,7 @@ def do_test(timeout: int) -> int:
     if STORM_TIMEOUT > 0:
         stv, strc, stlog = do_run(["irq-sticky-pxis"], STORM_TIMEOUT,
                                   extra=(f"-d int -D {TRACE_LOG} -trace events={EVENTS_TXT} "
-                                         f"-trace file={STORM_LOG}"))
+                                         f"-trace file={STORM_LOG}"), accel="tcg")
         st_bad, st_why = check_storm(STORM_LOG, STORM_FLOOR)
         if stv == "HANG":
             st_verdict = "HANG" if not st_bad else "CONTENT-MISMATCH"
@@ -14854,7 +14859,8 @@ def do_test(timeout: int) -> int:
     # 两个 log 仪器同给时 `-D` 那份不生成（见上面 68 那段），所以 `-d int` 与 trace 都读合并文件
     afv, afrc, aflog = do_run(["irq-affinity-probe"], timeout,
                               extra=(f"-d int -D {TRACE_LOG} "
-                                     f"-trace events={EVENTS_TXT} -trace file={AFF_LOG}"))
+                                     f"-trace events={EVENTS_TXT} -trace file={AFF_LOG}"),
+                              accel="tcg")
     af_bad, af_why = check_affinity(aflog, AFF_LOG)
     af_excused, _ = instrument_caused_red(aflog)
     if afv == "PASS":
@@ -14876,7 +14882,8 @@ def do_test(timeout: int) -> int:
     IMAGE.unlink(missing_ok=True)
     write_events(EVENTS_TXT, DELIVER_EVENTS)
     dlv, dlrc, dllog = do_run(["irq-affinity-probe"], timeout,
-                              extra=f"-trace events={EVENTS_TXT} -trace file={DELIVER_LOG}")
+                              extra=f"-trace events={EVENTS_TXT} -trace file={DELIVER_LOG}",
+                              accel="tcg")
     dl_bad, dl_why = check_deliver_layer(dllog)
     # 同一跑、同一份 trace 再切两段窗口，把"窗口内取到 ≤ 窗口内投出"与设备侧超速一起判掉
     tw_bad, tw_why = check_timer_window(dllog, DELIVER_LOG)

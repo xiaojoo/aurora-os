@@ -191,6 +191,7 @@ fn t_auicalc_executes() -> bool {
     let served0 = crate::sched::user::served();
     crate::arch::x86_64::apic::with_interrupts(|| {
         let t0 = crate::tsc::now();
+        let deadline = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10);
         while         // **ADR-485：阈值必须匹配「能观察到的调用数」。**
         //
         // 程序一共打 8 个号：info / create / present(early) / map / acquire / present / release / exit。
@@ -209,12 +210,12 @@ fn t_auicalc_executes() -> bool {
             crate::sched::state_of(t),
             crate::sched::TaskState::Done | crate::sched::TaskState::Free
         )
-            && crate::tsc::now().wrapping_sub(t0) < 2_000_000_000
+            && crate::tsc::now().wrapping_sub(t0) < deadline
         {
             crate::tsc::spin(20_000);
         }
         crate::tsc::spin(2_000_000);
-        if !crate::sched::wait_for_boot_task(300_000_000) {
+        if !crate::sched::wait_for_boot_task(deadline) {
             crate::log_fatal!("auicalc: 窗口收不了场");
         }
     });

@@ -915,7 +915,9 @@ pub fn release_stale() -> u64 {
 static RELEASE_OWNED_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static RELEASE_OWNED_ITEMS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 // 只由 ktest 置位：在袋子搬出槽位后主动换人，确定性检查宿主栈生命周期。
-pub(crate) static REAP_YIELD_PROBE: AtomicBool = AtomicBool::new(false);
+// 存的是目标任务的全局下标 + 1（0 = 关闭）。只认这个任务自己的回收：全局 bool
+// 会被同一窗口里别的任务（如宿主杀 victim 时就地回收）消费掉，HIT 提前置位。
+pub(crate) static REAP_YIELD_PROBE: AtomicUsize = AtomicUsize::new(0);
 // 只由 ktest 使用：同一次探针已经走到换人点（release_depth 已加、袋已搬出）。
 // 主线程必须等这个信号再 terminate_task(host)，否则会抢在宿主进 release_owned
 // 之前把宿主标 Free（KVM/多核下实测偶发 host-race: resumed=false）。
@@ -1028,7 +1030,10 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
         // 于是 `reap_released()` 恒为 0（现场：页确实被解映射了，计数却说什么都没发生）。
         bag.n = released;
     }
-    if REAP_YIELD_PROBE.swap(false, Ordering::AcqRel) {
+    // 只认**当前正在执行回收的宿主任务**：槽位参数是"被收的那个任务的槽"，
+    // 不是宿主自己。看谁在执行，才能保证探针命中的是宿主栈上的这笔释放。
+    let probe_target = current_of(cpu) + 1;
+    if REAP_YIELD_PROBE.compare_exchange(probe_target, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         REAP_YIELD_HIT.store(true, Ordering::Release);
         yield_now();
     }

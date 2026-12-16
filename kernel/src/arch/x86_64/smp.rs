@@ -107,10 +107,13 @@ static READY_TIMEOUT: AtomicUsize = AtomicUsize::new(0);
 static ACK_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 static BRINGUP_DONE: AtomicBool = AtomicBool::new(false);
 
-/// 释放一个 AP 之后等它自报到家的上限（周期）。本机 tsc≈3.33 GHz 时约 60 ms，
-/// 而 AP 从 `goto_address` 到 `mark_ready` 之间只有建表 + 一次 2 ms 的标定窗。
+/// 等 AP 进入/完成相位的上限（周期），按已标定的 TSC 频率折算成 10 秒；未标定时
+/// 退回 2 GHz 的保守值。共享 KVM 宿主会让 vCPU 暂停数秒（run #187 实测单次停顿
+/// 6.76e9 周期 ≈ 2.8 s），原来的固定 200M（≈60 ms）会把正常 AP 判成回执超时。
 /// 超时只计数、不死等：等待方必须能区分"还没到"和"永远不到"。
-const AP_DEADLINE_CYCLES: u64 = 200_000_000;
+pub fn ap_deadline_cycles() -> u64 {
+    crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10)
+}
 
 pub fn released_count() -> usize {
     RELEASED.load(Ordering::Relaxed)
@@ -293,7 +296,7 @@ pub fn bringup() -> Result<(), BringupError> {
         if !cpu::is_registered(slot) {
             continue;
         }
-        if !wait_until(|| cpu::is_ready(slot), AP_DEADLINE_CYCLES) {
+        if !wait_until(|| cpu::is_ready(slot), ap_deadline_cycles()) {
             READY_TIMEOUT.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -340,7 +343,7 @@ pub fn stop_aps() {
             continue;
         }
         // 等这个 CPU 报告"我已经把定时器关掉、IF 关掉"，然后立刻把它移出在线名单
-        let ok = wait_until(|| AP_STAGE[s].load(Ordering::Acquire) >= 3, AP_DEADLINE_CYCLES);
+        let ok = wait_until(|| AP_STAGE[s].load(Ordering::Acquire) >= 3, ap_deadline_cycles());
         if !ok {
             STUCK_ONLINE.fetch_add(1, Ordering::Relaxed);
         }
@@ -444,7 +447,7 @@ pub extern "C" fn aurora_ap_main(slot: u64, expect_lapic: u64) -> ! {
     // 8) 确认自己的定时器真的在走。**有界**，且这一段绝不能 hlt：
     // hlt 之后叫得醒它的正是还没确认能用的那个定时器。
     let t0 = tsc::now();
-    while apic::cpu_ticks(slot) == 0 && tsc::now().wrapping_sub(t0) < AP_DEADLINE_CYCLES {
+    while apic::cpu_ticks(slot) == 0 && tsc::now().wrapping_sub(t0) < ap_deadline_cycles() {
         core::hint::spin_loop();
     }
     if apic::cpu_ticks(slot) == 0 {
@@ -755,7 +758,7 @@ pub fn run_ap_role(role: fn(), bsp_role: fn()) -> Result<u64, RaceError> {
     let ack0 = ACK_TIMEOUTS.load(Ordering::Relaxed);
     PHASE.store(PHASE_WAIT_WAKE, Ordering::Release);
     for &s in &aps[..n] {
-        if !wait_until(|| ENTERED[s].load(Ordering::Acquire) == PHASE_WAIT_WAKE, AP_DEADLINE_CYCLES) {
+        if !wait_until(|| ENTERED[s].load(Ordering::Acquire) == PHASE_WAIT_WAKE, ap_deadline_cycles()) {
             return Err(ack_fail(PHASE_WAIT_WAKE, RaceError::AckTimeout));
         }
     }
@@ -763,7 +766,7 @@ pub fn run_ap_role(role: fn(), bsp_role: fn()) -> Result<u64, RaceError> {
     bsp_role();
     let mut ack_ok = true;
     for &s in &aps[..n] {
-        if !wait_until(|| DONE[s].load(Ordering::Acquire) == PHASE_WAIT_WAKE, AP_DEADLINE_CYCLES) {
+        if !wait_until(|| DONE[s].load(Ordering::Acquire) == PHASE_WAIT_WAKE, ap_deadline_cycles()) {
             ack_ok = false;
         }
     }
@@ -829,7 +832,7 @@ pub fn print_round() -> Result<PrintOutcome, RaceError> {
     let base = crate::serial::line_stats();
     PHASE.store(PHASE_PRINT_LINES, Ordering::Release);
     for &s in &aps[..n] {
-        if !wait_until(|| ENTERED[s].load(Ordering::Acquire) == PHASE_PRINT_LINES, AP_DEADLINE_CYCLES) {
+        if !wait_until(|| ENTERED[s].load(Ordering::Acquire) == PHASE_PRINT_LINES, ap_deadline_cycles()) {
             return Err(ack_fail(PHASE_PRINT_LINES, RaceError::AckTimeout));
         }
     }
@@ -837,7 +840,7 @@ pub fn print_round() -> Result<PrintOutcome, RaceError> {
     PRINT_GO.store(PHASE_PRINT_LINES, Ordering::Release);
     run_race_round();
     for &s in &aps[..n] {
-        if !wait_until(|| DONE[s].load(Ordering::Acquire) == PHASE_PRINT_LINES, AP_DEADLINE_CYCLES) {
+        if !wait_until(|| DONE[s].load(Ordering::Acquire) == PHASE_PRINT_LINES, ap_deadline_cycles()) {
             return Err(ack_fail(PHASE_PRINT_LINES, RaceError::AckTimeout));
         }
     }
@@ -866,7 +869,7 @@ fn run_phase(phase: usize, aps: &[usize]) -> Result<u64, RaceError> {
     PHASE.store(phase, Ordering::Release);
     // 1) 等所有 AP 声称"已进入本相位"（它们会立刻开始跑，与 BSP 重叠）
     for &s in aps {
-        if !wait_until(|| ENTERED[s].load(Ordering::Acquire) == phase, AP_DEADLINE_CYCLES) {
+        if !wait_until(|| ENTERED[s].load(Ordering::Acquire) == phase, ap_deadline_cycles()) {
             return Err(ack_fail(phase, RaceError::AckTimeout));
         }
     }
@@ -874,7 +877,7 @@ fn run_phase(phase: usize, aps: &[usize]) -> Result<u64, RaceError> {
     run_race_round();
     // 3) 等所有 AP 干完——此刻才读数，否则读到的是一半
     for &s in aps {
-        if !wait_until(|| DONE[s].load(Ordering::Acquire) == phase, AP_DEADLINE_CYCLES) {
+        if !wait_until(|| DONE[s].load(Ordering::Acquire) == phase, ap_deadline_cycles()) {
             return Err(ack_fail(phase, RaceError::AckTimeout));
         }
     }

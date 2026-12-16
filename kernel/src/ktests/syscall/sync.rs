@@ -292,21 +292,24 @@ fn sync_worker() -> ! {
     if started {
         sched::yield_now();
         let t0 = crate::tsc::now();
-        while user::read_at_in(aslot, data_va + 56) != Some(4)
+        while peek_u64_in(aslot, data_va + 56) != Some(4)
             && crate::tsc::now().wrapping_sub(t0) < crate::clock::window_cycles(500)
         {
-            crate::tsc::spin(20_000);
+            crate::arch::x86_64::apic::with_interrupts(|| crate::tsc::spin(20_000));
         }
         let base = data_va;
-        put(2, user::read_at_in(aslot, base).unwrap_or(u64::MAX));
-        put(3, user::read_at_in(aslot, base + 8).unwrap_or(u64::MAX));
-        put(4, user::read_at_in(aslot, base + 16).unwrap_or(u64::MAX));
-        put(5, user::read_at_in(aslot, base + 24).unwrap_or(u64::MAX));
-        put(6, user::read_at_in(aslot, base + 32).unwrap_or(u64::MAX));
-        put(7, user::read_at_in(aslot, base + 48).unwrap_or(u64::MAX));
-        put(12, user::read_at_in(aslot, base + 40).unwrap_or(u64::MAX));
-        put(14, user::read_at_in(aslot, base + 56).unwrap_or(u64::MAX));
-        put(15, user::read_at_in(aslot, base + 64).unwrap_or(u64::MAX));
+        put(2, peek_u64_in(aslot, base).unwrap_or(u64::MAX));
+        put(3, peek_u64_in(aslot, base + 8).unwrap_or(u64::MAX));
+        put(4, peek_u64_in(aslot, base + 16).unwrap_or(u64::MAX));
+        put(5, peek_u64_in(aslot, base + 24).unwrap_or(u64::MAX));
+        put(6, peek_u64_in(aslot, base + 32).unwrap_or(u64::MAX));
+        put(7, peek_u64_in(aslot, base + 48).unwrap_or(u64::MAX));
+        put(12, peek_u64_in(aslot, base + 40).unwrap_or(u64::MAX));
+        put(14, peek_u64_in(aslot, base + 56).unwrap_or(u64::MAX));
+        put(15, peek_u64_in(aslot, base + 64).unwrap_or(u64::MAX));
+        // 读完再把 release 槽写 1，子程序才退出。否则子进程趁父进程轮询时先
+        // 收工，线程名下的用户映射被释放，父进程后续按 AS 读全是"没映射"。
+        let _ = user::copy_to_user_in(aslot, base + 72, &1u64.to_le_bytes());
         let _ = crate::arch::x86_64::apic::with_interrupts(|| {
             sched::wait_for_task(waiter, crate::clock::window_cycles(6_000))
         });
@@ -332,6 +335,15 @@ fn sync_worker() -> ! {
     sched::finish_current();
     sched::yield_now();
     loop { crate::tsc::spin(1000); }
+}
+
+fn peek_u64_in(aslot: u16, va: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    if user::copy_from_user_in(aslot, va, &mut b).ok() == Some(8) {
+        Some(u64::from_le_bytes(b))
+    } else {
+        None
+    }
 }
 
 fn t_syncprobe() -> bool {

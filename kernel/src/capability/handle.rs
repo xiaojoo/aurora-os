@@ -3562,10 +3562,10 @@ mod tests {
         // （实测：96 个用例边界只有 2 次翻转，open→masked 恰好发生在本用例，之后一路 masked 到
         // t_sleep_until；而 t_sleep_until 靠探测自愈，偶尔失效就是第二终端的前置条件）。
         // 本用例**需要**表走（drain_reap 靠 tick），所以照样开；只是收尾时还原来时的样子。
-        let tick_in = crate::apic::ticks();
-        let probe = crate::apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2));
-        let timer_was_running = probe.ticks >= 2;
-        crate::apic::timer_start().ok();
+        let timer_was_running = crate::apic::timer_running();
+        if !timer_was_running {
+            crate::apic::timer_start().ok();
+        }
         crate::apic::with_interrupts(|| {
             let t0 = crate::tsc::now();
             while crate::user::served() < crate::P7_CALLS

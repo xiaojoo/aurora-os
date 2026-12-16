@@ -65,9 +65,7 @@ fn t_clock_uptime() -> bool {
     // ---- ② 与 ticks 对账：等 2 个 tick，uptime 增量必须 ≥ 2×tick_period 的微秒。
     //     等待需要定时器在跑；`.ktests` 次序由链接器决定，本用例自足于时钟状态
     //     （与 `t_wait_timeout` 同一条纪律：先探，停了才开，用完还原）。
-    let tick_in = crate::arch::x86_64::apic::ticks();
-    let probe = crate::arch::x86_64::apic::wait_ticks(tick_in, 2, clock::window_cycles(2));
-    let was_running = probe.ticks >= 2;
+    let was_running = crate::arch::x86_64::apic::timer_running();
     if !was_running {
         crate::arch::x86_64::apic::timer_start().ok();
     }

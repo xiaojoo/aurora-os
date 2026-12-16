@@ -166,10 +166,10 @@ fn t_user_roundtrip() -> bool {
     }
     // §199：收尾按原样放回（与 t_handle_reap 同一律）。本用例需要表走，所以照样开；
     // 旧写法无条件 stop，把表停给了后面所有用例（第二终端的前置条件，BACKLOG §198/§199）。
-    let tick_in = apic::ticks();
-    let timer_was_running =
-        apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2)).ticks >= 2;
-    apic::timer_start().ok();
+    let timer_was_running = apic::timer_running();
+    if !timer_was_running {
+        apic::timer_start().ok();
+    }
     // 两段窗口：先让好的那个跑完三次调用，再让坏的那个故障。
     // 分开是因为 kill 会把任务标 Done，同一个窗口里两个都要不到时间片就会互相干扰读数。
     for (i, focus) in [utask, bad].iter().enumerate() {
@@ -317,10 +317,10 @@ fn t_task_exit() -> bool {
     sched::start_workers();
     // §199：收尾按原样放回（与 t_handle_reap 同一律）。本用例需要表走，所以照样开；
     // 旧写法无条件 stop，把表停给了后面所有用例（第二终端的前置条件，BACKLOG §198/§199）。
-    let tick_in = apic::ticks();
-    let timer_was_running =
-        apic::wait_ticks(tick_in, 2, crate::clock::window_cycles(2)).ticks >= 2;
-    apic::timer_start().ok();
+    let timer_was_running = apic::timer_running();
+    if !timer_was_running {
+        apic::timer_start().ok();
+    }
 
     // ---- 一轮 = 装载 → 跑 → 结束（mode 决定谁发起结束）→ 回收 → 检查账目
     let mut one_ok;

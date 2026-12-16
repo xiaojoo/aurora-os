@@ -781,10 +781,7 @@ fn t_fs_open_ring3() -> bool {
         crate::log_fatal!("fs-open-ring3: 跑之前信箱不是空的（槽基址读错了？）");
         return false;
     }
-    let tick_in = crate::arch::x86_64::apic::ticks();
-    let probe = crate::arch::x86_64::apic::wait_ticks(
-        tick_in, 2, crate::clock::window_cycles(2));
-    let timer_was_running = probe.ticks >= 2;
+    let timer_was_running = crate::arch::x86_64::apic::timer_running();
     if !timer_was_running {
         // 失败要看得见：`Err` 与「起来了但 tick 不进来」在日志里必须分得开。
         if let Err(e) = crate::arch::x86_64::apic::timer_start() {

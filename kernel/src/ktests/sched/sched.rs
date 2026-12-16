@@ -54,8 +54,7 @@ fn yield_partner() -> ! {
 fn t_preempt_round_robin() -> bool {
     // §199：收尾按原样放回。**入口**记一次状态，只守卫**最后一个** stop；
     // 中间那些 stop 是被测语义本身（故意停表的窗口），一个都不动。
-    let timer_was_running =
-        apic::wait_ticks(apic::ticks(), 2, crate::clock::window_cycles(2)).ticks >= 2;
+    let timer_was_running = apic::timer_running();
     let Some(s) = acpi::summary() else { return false };
     let Some(m) = s.madt else { return false };
     if apic::get_or_init(&m).is_err() {
@@ -449,8 +448,7 @@ ktest!(KT_CPU_IDS, t_cpu_ids_agree);
 fn t_if_belongs_to_cpu() -> bool {
     // §199：收尾按原样放回。**入口**记一次状态，只守卫**最后一个** stop；
     // 中间那些 stop 是被测语义本身（故意停表的窗口），一个都不动。
-    let timer_was_running =
-        apic::wait_ticks(apic::ticks(), 2, crate::clock::window_cycles(2)).ticks >= 2;
+    let timer_was_running = apic::timer_running();
     let Some(s) = acpi::summary() else { return false };
     let Some(m) = s.madt else { return false };
     if apic::get_or_init(&m).is_err() {
@@ -560,9 +558,9 @@ fn t_if_window_nested() -> bool {
     let prior = apic::interrupts_enabled(slot);
     apic::close_cpu_window(slot);
     // 用例自足：tick 靠表驱动，而 `.ktests` 顺序由链接器定，前面的用例可能把表停了
-    // （与 `t_sleep_until` 同一形状）。这个 probe 自己开窗关窗，落在前提之后，不影响判据。
-    let probe = apic::wait_ticks(apic::ticks(), 2, clock::window_cycles(2));
-    let running_on_entry = probe.ticks >= 2;
+    // （与 `t_sleep_until` 同一形状）。直接读 RTE 屏蔽位，不用开窗探测——KVM 宿主
+    // 停顿会让按 TSC 计的探测窗在 2 个 tick 到来前就过期，误判成"表没走"。
+    let running_on_entry = apic::timer_running();
     if !running_on_entry {
         apic::timer_start().ok();
     }
@@ -877,13 +875,11 @@ fn t_release_host_lifetime() -> bool {
     if clock::current().is_none() {
         crate::calibrate_clock_once();
     }
-    let tick_in = apic::ticks();
-    let probe = apic::wait_ticks(tick_in, 2, clock::window_cycles(2));
-    let was_running = probe.ticks >= 2;
+    let was_running = apic::timer_running();
     if !was_running {
         apic::timer_start().ok();
     }
-    sched::REAP_YIELD_PROBE.store(false, Ordering::Release);
+    sched::REAP_YIELD_PROBE.store(0, Ordering::Release);
     sched::REAP_YIELD_HIT.store(false, Ordering::Release);
     HOST_RACE_ENTERED.store(false, Ordering::Release);
     HOST_RACE_RESUMED.store(false, Ordering::Release);
@@ -899,7 +895,7 @@ fn t_release_host_lifetime() -> bool {
         Err(e) => { crate::log_fatal!("host-race: host spawn {:?}", e); return false; }
     };
     HOST_RACE_VICTIM.store(victim, Ordering::Release);
-    sched::REAP_YIELD_PROBE.store(true, Ordering::Release);
+    sched::REAP_YIELD_PROBE.store(host + 1, Ordering::Release);
     let entered = apic::with_interrupts(|| {
         let t0 = tsc::now();
         // 确定性握手：等宿主真正走到 release_owned 的换人点（release_depth 已加、
@@ -922,7 +918,7 @@ fn t_release_host_lifetime() -> bool {
         }
         HOST_RACE_RESUMED.load(Ordering::Acquire)
     });
-    sched::REAP_YIELD_PROBE.store(false, Ordering::Release);
+    sched::REAP_YIELD_PROBE.store(0, Ordering::Release);
     sched::REAP_YIELD_HIT.store(false, Ordering::Release);
     let _ = sched::terminate_task(host);
     let _ = sched::terminate_task(victim);
@@ -1762,9 +1758,7 @@ fn t_kill_blocked_cleans_registrations() -> bool {
     let bsp = cpu::BSP_SLOT;
     // 用例自足于时钟状态（与 t_wait_timeout 同一理由：链接顺序可能让前面的用例停过表）。
     // 收尾要靠在跑的用例被 tick 换回来，表停了那一步就永远等不到。
-    let tick_in = apic::ticks();
-    let probe = apic::wait_ticks(tick_in, 2, clock::window_cycles(2));
-    let was_running = probe.ticks >= 2;
+    let was_running = apic::timer_running();
     if !was_running {
         apic::timer_start().ok();
     }
@@ -2556,9 +2550,7 @@ fn t_q2_workload_slots() -> bool {
         crate::log_fatal!("q2: 时钟标定不成立（calibrate 被拒）⇒ 采样量具失效，本行不判被测代码");
         return false;
     }
-    let tick_in = apic::ticks();
-    let probe = apic::wait_ticks(tick_in, 2, clock::window_cycles(2));
-    let was_running = probe.ticks >= 2;
+    let was_running = apic::timer_running();
     if !was_running {
         apic::timer_start().ok();
     }
