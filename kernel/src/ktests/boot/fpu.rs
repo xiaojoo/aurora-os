@@ -11,6 +11,7 @@ use crate::ktest;
 /// | F1 | `fpu::init()` 成功，且 `size_bytes()` 来自 CPUID（非 0） | 硬编码 2688 ⇒ 与 CPUID 不符 |
 /// | F2 | `xcr0_valid()` 来自 CPUID，包含 bit0（x87）与 bit1（SSE） | 硬编码 0x7 ⇒ 在不支持的机器上多启用 |
 /// | F3 | `alloc_area()` 给的区页对齐、页数匹配 `size_bytes()` | 少分配 ⇒ XSAVE 写越界 |
+/// | F6 | `size_bytes()` 等于启用 XCR0 后 CPUID.(0Dh,0).EBX，且分配页覆盖它 | 在写 XCR0 前查 EBX ⇒ 带 AVX/AMX 的机器只分 1 页 |
 /// | F4 | `save` 后改寄存器、`restore` 能读回**原值** | 不 `XRSTOR` ⇒ 读回改后的值 |
 /// | F5 | 两个区互不干扰（A 存、B 存、A 恢复 ⇒ A 的值） | 共用一块 ⇒ A 读到 B 的值 |
 ///
@@ -52,6 +53,12 @@ fn t_fpu_context() -> bool {
     let f3 = a.pa % page == 0 && b.pa % page == 0
         && a.pages == want_pages && b.pages == want_pages
         && a.pa != b.pa;
+    // ---- F6：实际启用 XCR0 下的 CPUID 大小 == size_bytes()，且分配区覆盖整块状态
+    let l0d_now = core::arch::x86_64::__cpuid_count(0x0D, 0);
+    let cpuid_size = l0d_now.ebx as usize;
+    let f6 = cpuid_size > 0 && size as usize == cpuid_size
+        && a.pages * crate::memory::mm::PAGE >= cpuid_size
+        && b.pages * crate::memory::mm::PAGE >= cpuid_size;
 
     // ---- F4/F5：真的存、真的恢复、两块互不干扰
     //
@@ -89,13 +96,13 @@ fn t_fpu_context() -> bool {
     fpu::free_area(a);
     fpu::free_area(b);
 
-    let ok = f1 && f2 && f3 && f4 && f5;
+    let ok = f1 && f2 && f3 && f6 && f4 && f5;
     crate::log_info!(
-        "fpu: F1 init={} 可用={} 区字节={} F2 XCR0合法={:#x} 当前={:#x} F3 页对齐={} 页数={} F4 存恢={}({:#x}) F5 隔离={}({:#x}) ⇒ {}",
-        inited, avail, size, xcr0, fpu::xcr0_current(), f3, a.pages, f4, got_a, f5, got_b, ok
+        "fpu: F1 init={} 可用={} 区字节={} F2 XCR0合法={:#x} 当前={:#x} F3 页对齐={} 页数={} F6 大小匹配={} CPUID字节={} F4 存恢={}({:#x}) F5 隔离={}({:#x}) ⇒ {}",
+        inited, avail, size, xcr0, fpu::xcr0_current(), f3, a.pages, f6, cpuid_size, f4, got_a, f5, got_b, ok
     );
     if !ok {
-        crate::log_fatal!("fpu: 判据不成立（F1/F2/F3/F4/F5 之一失败）");
+        crate::log_fatal!("fpu: 判据不成立（F1/F2/F3/F6/F4/F5 之一失败）");
     }
     ok
 }

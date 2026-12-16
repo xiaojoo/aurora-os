@@ -111,23 +111,9 @@ pub fn init() -> Result<(), FpuError> {
         return if AVAILABLE.load(Ordering::Acquire) { Ok(()) } else { Err(FpuError::NoXsave) };
     }
     let l1 = core::arch::x86_64::__cpuid(1);
-    // CPUID.1:ECX.XSAVE = bit 26；OSXSAVE = bit 27。
+    // CPUID.1:ECX.XSAVE = bit 26。
     if l1.ecx & (1 << 26) == 0 {
         return Err(FpuError::NoXsave);
-    }
-    if l1.ecx & (1 << 27) == 0 {
-        // 有 XSAVE 但 OS 还没开 —— 我们正是那个 OS，所以先开再查。
-        // 开 OSXSAVE 之后 CPUID 才会报出真实的 XCR0 合法位集。
-    }
-    // CPUID.(EAX=0Dh, ECX=0)：EAX = XCR0 合法位集；EBX = 当前 XCR0 下启用组件的总字节数。
-    let l0d = core::arch::x86_64::__cpuid_count(0x0D, 0);
-    let valid = (u64::from(l0d.edx) << 32) | u64::from(l0d.eax);
-    if valid == 0 {
-        return Err(FpuError::BadSize);
-    }
-    let size = l0d.ebx;
-    if size == 0 || size as usize > MAX_XSAVE_PAGES * crate::memory::mm::PAGE {
-        return Err(FpuError::BadSize);
     }
     // **先清 `CR0.EM`（bit2）与 `CR0.TS`（bit3）** —— 否则任何 SSE 指令都 #UD/#NM。
     //
@@ -147,22 +133,27 @@ pub fn init() -> Result<(), FpuError> {
         cr0 &= !((1 << 2) | (1 << 3));
         core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack, preserves_flags));
     }
-    // 设 CR4.OSXSAVE（bit 18）。**必须先开它，`XSETBV` 才不 #GP**。
-    // SAFETY: 只改 CR4 的一位；OSXSAVE 是"OS 支持 XSAVE 指令"的开关，
-    // 开它不影响任何既有语义（不开的时候 XSAVE 是 #UD）。
+    // 设 CR4.OSXSAVE（bit 18）。**必须先开它，`XSETBV` 才不 #GP**；
+    // 也必须在查 CPUID.(0Dh,0) 之前开：`EBX` 报的是**当前已启用 XCR0** 的状态区大小，
+    // 固件通常只开了 x87/SSE（576 字节），带着 AVX/AMX 的合法位集去写 XCR0 后
+    // 实际状态会超过这个数；先查再写会把分配大小钉死在 576 字节，`XSAVE` 越界写坏相邻页。
+    // SAFETY: 只改 CR4 的三位；OSFXSR/OSXMMEXCPT/OSXSAVE 是"OS 支持 FXSAVE/XSAVE"的开关，
+    // 开它不影响任何既有语义（不开的时候 SSE/XSAVE 是 #UD）。
     unsafe {
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        // **三个位一起开**（少一个 SSE 指令就会 #UD）：
-        //   bit9  `OSFXSR`     = OS 支持 FXSAVE/FXRSTOR（SSE 指令的前提）
-        //   bit10 `OSXMMEXCPT` = OS 支持 #XF（未屏蔽的 SSE 异常）
-        //   bit18 `OSXSAVE`    = OS 支持 XSAVE/XRSTOR
-        //
-        // 只开 OSXSAVE 时 `movq xmm0, r64` 仍然 #UD —— 实测：加上 CLTS 也没用，
-        // 因为缺的是 OSFXSR 而不是 TS。`XSAVE` 指令本身只查 OSXSAVE，
-        // 所以「XSAVE 能用」和「SSE 能用」是**两个条件**，ADR-346 只写了前一个。
         cr4 |= (1 << 9) | (1 << 10) | (1 << 18);
         core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    let l1_enabled = core::arch::x86_64::__cpuid(1);
+    if l1_enabled.ecx & (1 << 27) == 0 {
+        return Err(FpuError::NoOsxsave);
+    }
+    // CPUID.(EAX=0Dh, ECX=0)：EAX/EDX = XCR0 合法位集。
+    let l0d = core::arch::x86_64::__cpuid_count(0x0D, 0);
+    let valid = (u64::from(l0d.edx) << 32) | u64::from(l0d.eax);
+    if valid == 0 {
+        return Err(FpuError::BadSize);
     }
     // 写 XCR0 = 合法位集（**不是**硬编码 0x7/0xE7）。
     // SAFETY: 写的是 CPUID 刚报的合法位集，不包含未实现的组件。
@@ -170,6 +161,14 @@ pub fn init() -> Result<(), FpuError> {
         let lo = valid as u32;
         let hi = (valid >> 32) as u32;
         core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
+    }
+    // **XCR0 写完后再查一次 `EBX`**：这时它报的才是**启用全部合法组件后**
+    // XSAVE/XRSTOR 实际会写的字节数（SDM Vol.1 §13.4：EBX 随当前 XCR0 变化）。
+    // CPUID 自身是串行化指令，放在 XSETBV 之后足以观察到新的 XCR0。
+    let l0d_enabled = core::arch::x86_64::__cpuid_count(0x0D, 0);
+    let size = l0d_enabled.ebx;
+    if size == 0 || size as usize > MAX_XSAVE_PAGES * crate::memory::mm::PAGE {
+        return Err(FpuError::BadSize);
     }
     // **`CLTS`**：清 `CR0.TS` 的专用指令。上面已经清过一次 CR0.TS，
     // 但 `#NM` 之后硬件可能把它重新置位（惰性切换的经典用法），
