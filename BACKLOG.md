@@ -42054,3 +42054,21 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 验证：cargo check 0 warnings；aurora.py run PASS 8.9s；aurora.py check 56/56 RC=0。
 - 余：user 工作区 test 构建约 637 条警告未清（不在内核目标）；QEMU 127 行矩阵进 CI；
   首个 tag。
+
+## 2026-12-16 KVM `t_auicalc_executes` 槽全 0 根因与修复（阶段 0）
+
+- 定因：失败五份 KVM 日志中 `fpu: 可用 区字节=576 XCR0合法=0x602e7/0x600e7`；
+  通过的三份是 `0x7/0xe7`。`fpu::init()` 原先在开 `CR4.OSXSAVE`、写 `XCR0` **之前**查
+  `CPUID.(0Dh,0).EBX`，拿到的是固件当前 XCR0（x87+SSE）的 576 字节；随后把 XCR0 写成全部合法位，
+  AMX 主机（bit17/18）实际状态为 11008 字节，`alloc_area()` 只分 1 页，XSAVE 越界 6912 字节
+  覆盖紧邻物理页（auicalc 数据页前 576 字节被 XMM/legacy 区零覆盖）⇒ 2011 次 syscall 全跑完但槽全 0。
+  诊断改动/代码布局只改变物理帧分配位置，所以出现观察者效应；无 AMX 主机 <4096 一页够用一直绿。
+- 修：`kernel/src/arch/x86_64/fpu.rs` 按 SDM 次序先清 CR0 EM/TS、开 CR4 OSFXSR/OSXMMEXCPT/OSXSAVE
+  （并复核 CPUID.1.OSXSAVE）、读合法位集写 XCR0，**再查 `CPUID.(0Dh,0).EBX`** 作为 `size_bytes()`；
+  `kernel/src/ktests/boot/fpu.rs` 新增 F6：`size_bytes()==CPUID EBX` 且分配页覆盖该大小。
+- 验证：本地 Windows TCG（XCR0=0x21f、size=2696、F6=true）run PASS 8.2s / ktests 109/109；
+  GitHub KVM run 49775403046（`fix/xsave-area-size` @14aa9fb）qemu-smoke 落在 AMX 主机
+  （XCR0=0x602e7）：`区字节=11008`、`页数=3`、F6=true、`t_auicalc_executes -> ok`、109/109；
+  同 run kernel-check/static-gates-linux/host-tests/mutation/repro-* 绿；完整 qemu-matrix 见主分支 CI。
+- 清理：最终分支从 main 干净切出，只含 fpu 修复/测试、t_user_roundtrip 收尾修复与 sched 一处警告；
+  不保留 diag/auicalc.rs 的 pre/post/HHDM unsafe/slot18 sentinel 与 ktest.rs 重排（实验分支另存）。
