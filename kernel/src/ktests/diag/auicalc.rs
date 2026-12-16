@@ -116,6 +116,17 @@ fn t_auicalc_executes() -> bool {
         crate::log_fatal!("auicalc: data_va=0，无法读证据槽");
         return false;
     }
+    // 临时诊断（KVM all-zero）：装载后立即核对魔数/页表/自写哨兵。
+    let scratch_va = loaded.data_va + 18 * 8;
+    let pre_magic = crate::user::read_at(loaded.data_va).unwrap_or(0);
+    crate::user::write_at(scratch_va, 0xDEAD_BEEF_CAFE_1234);
+    let pre_scratch = crate::user::read_at(scratch_va).unwrap_or(0);
+    let pre_leaf = crate::mm::leaf_value(loaded.data_va).unwrap_or(0);
+    let pre_frame = crate::mm::aspace_leaf_frame(crate::mm::our_cr3(), loaded.data_va & !0xfff);
+    crate::log_info!(
+        "auicalc-diag: pre magic={:#x} scratch={:#x} leaf={:#x} frame={:?} cr3={:#x}",
+        pre_magic, pre_scratch, pre_leaf, pre_frame, crate::mm::our_cr3()
+    );
 
     crate::sched::init_boot_task();
     crate::sched::start_workers();
@@ -219,6 +230,28 @@ fn t_auicalc_executes() -> bool {
             crate::log_fatal!("auicalc: 窗口收不了场");
         }
     });
+    // 临时诊断（KVM all-zero）：正常路径读 vs 页表帧经 HHDM 直读 vs 页表项变化。
+    let post_magic = crate::user::read_at(loaded.data_va).unwrap_or(0);
+    let post_scratch = crate::user::read_at(scratch_va).unwrap_or(0);
+    let post_done = crate::user::read_at(loaded.data_va + 12 * 8).unwrap_or(0);
+    let post_leaf = crate::mm::leaf_value(loaded.data_va).unwrap_or(0);
+    let post_frame = crate::mm::aspace_leaf_frame(crate::mm::our_cr3(), loaded.data_va & !0xfff);
+    let (mut phys_magic, mut phys_scratch, mut phys_done) = (0u64, 0u64, 0u64);
+    if let Some(fr) = post_frame {
+        // SAFETY: 帧号来自当前内核根页表；HHDM 覆盖全部物理内存，按页内偏移读 8 字节。
+        unsafe {
+            let base = (crate::mm::hhdm() + fr * 4096) as *const u64;
+            phys_magic = core::ptr::read_volatile(base);
+            phys_scratch = core::ptr::read_volatile((base as *const u8).add(18 * 8) as *const u64);
+            phys_done = core::ptr::read_volatile((base as *const u8).add(12 * 8) as *const u64);
+        }
+    }
+    crate::log_info!(
+        "auicalc-diag: post magic={:#x} scratch={:#x} done={:#x} leaf={:#x} frame={:?} cr3={:#x} phys_magic={:#x} phys_scratch={:#x} phys_done={:#x} state={:?} runs={} held={} owned={}",
+        post_magic, post_scratch, post_done, post_leaf, post_frame, crate::mm::our_cr3(),
+        phys_magic, phys_scratch, phys_done, crate::sched::state_of(t), crate::sched::runs_of(t),
+        crate::sched::held_of(t), crate::sched::owned_of(t)
+    );
     crate::log_info!("auicalc: served0={} served={}", served0, crate::sched::user::served());
     let _ = t;
 
