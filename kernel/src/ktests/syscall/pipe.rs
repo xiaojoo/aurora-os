@@ -99,13 +99,16 @@ static WAKE_SLOT: AtomicU8 = AtomicU8::new(0);
 static WAKE_GEN: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "pipe")]
 static WAKE_DONE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "pipe")]
+static WAKE_ARMED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "pipe")]
 fn pipe_wake_worker() -> ! {
     let id = pipe::PipeId { slot: WAKE_SLOT.load(Ordering::Acquire), gen: WAKE_GEN.load(Ordering::Acquire) };
-    let tick = crate::clock::current().map_or_else(crate::clock::max_tick_period_cycles, |c| c.tick_period_cycles);
+    WAKE_ARMED.store(true, Ordering::Release);
     let condition = crate::sync::wait_queue(8).is_some_and(|q| {
-        q.wait_while_until(8, || pipe::read_ready(id), crate::tsc::now().wrapping_add(tick * 100))
+        q.wait_while_until(8, || pipe::read_ready(id),
+            crate::tsc::now().wrapping_add(crate::clock::window_cycles(1_000)))
             == Ok(crate::sync::WaitOutcome::Condition)
     });
     WAKE_DONE.store(condition, Ordering::Release);
@@ -121,12 +124,21 @@ pub fn t_pipe_wake() -> bool {
     WAKE_SLOT.store(id.slot, Ordering::Release);
     WAKE_GEN.store(id.gen, Ordering::Release);
     WAKE_DONE.store(false, Ordering::Release);
+    WAKE_ARMED.store(false, Ordering::Release);
     let worker = match crate::sched::spawn(pipe_wake_worker) { Ok(v) => v, Err(_) => return false };
-    let mut yielded = 0u32;
-    while yielded < 10 { crate::sched::yield_now(); yielded += 1; }
+    let mut spins = 0u32;
+    while !WAKE_ARMED.load(Ordering::Acquire) && spins < 1_000_000 {
+        crate::sched::yield_now();
+        spins += 1;
+    }
     let wrote = pipe::write(id, End::Write, &[0x5a]) == Ok(WriteOutcome::Written(1));
-    let tick = crate::clock::current().map_or_else(crate::clock::max_tick_period_cycles, |c| c.tick_period_cycles);
-    let _ = crate::sched::wait_for_task(worker, tick * 200);
+    let _ = crate::sched::wait_for_task(worker, crate::clock::window_cycles(1_000));
+    if !matches!(crate::sched::state_of(worker),
+        crate::sched::TaskState::Done | crate::sched::TaskState::Free)
+    {
+        let _ = crate::sched::terminate_task(worker);
+    }
+    let _ = crate::ktests::common::drain_reap_for(worker);
     let done = WAKE_DONE.load(Ordering::Acquire);
     let mut b = [0u8; 1];
     let read = pipe::read(id, End::Read, &mut b) == Ok(ReadOutcome::Data(1)) && b[0] == 0x5a;

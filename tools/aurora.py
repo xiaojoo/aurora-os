@@ -5915,8 +5915,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                 _shoot_kbd = BUILD / "qmp-shot-kbd.ppm"
                 def _worker():
                     if "ps2-kbd" in _closure:
+                        # 单档没有 framebuffer 的「图案就绪」锚点；直接锚在本用例入口行，
+                        # 避免按键在 t_ps2_kbd_decode 排空字符环之前就被送进去。
                         _inject_notes.extend(qmp_inject_and_shoot(
-                            qmp_port, _shoot, 2.5, SERIAL_LOG, "kbd: 已开 IRQ=1"))
+                            qmp_port, _shoot, 2.5, SERIAL_LOG, "next t_kbd_inject"))
                     elif "framebuffer" in _closure:
                         # **ADR-364**：显示对账等就绪锚点，不用固定延迟。
                         #
@@ -14805,9 +14807,10 @@ def do_test(timeout: int) -> int:
     TRACE_LOG.unlink(missing_ok=True)
     IMAGE.unlink(missing_ok=True)
     write_events(EVENTS_TXT, EDGE_EVENTS)
-    eav, earc, erglog = do_run([], timeout, extra=(f"-d int -D {TRACE_LOG} "
-                                                   f"-trace events={EVENTS_TXT} -trace file={EDGE_LOG}"),
-                                  accel="tcg")
+    eav, earc, erglog = do_run([], timeout, extra=(f"-d int,trace:ahci_check_irq,trace:ahci_irq_raise,"
+                                                   f"trace:ahci_irq_lower,trace:ahci_trigger_irq,"
+                                                   f"trace:ahci_cmd_done,trace:ahci_port_write "
+                                                   f"-D {EDGE_LOG}"), accel="tcg")
     ea_bad, ea_why = check_edge_absorption(erglog, EDGE_LOG, EDGE_LOG)
     ea_excused, _ = instrument_caused_red(erglog)
     if eav == "PASS":
@@ -14830,8 +14833,8 @@ def do_test(timeout: int) -> int:
     st_verdict, st_bad, st_why = "HANG", [], "跳过"
     if STORM_TIMEOUT > 0:
         stv, strc, stlog = do_run(["irq-sticky-pxis"], STORM_TIMEOUT,
-                                  extra=(f"-d int -D {TRACE_LOG} -trace events={EVENTS_TXT} "
-                                         f"-trace file={STORM_LOG}"), accel="tcg")
+                                  extra=(f"-d int,trace:ahci_check_irq,trace:ahci_irq_raise "
+                                         f"-D {STORM_LOG}"), accel="tcg")
         st_bad, st_why = check_storm(STORM_LOG, STORM_FLOOR)
         if stv == "HANG":
             st_verdict = "HANG" if not st_bad else "CONTENT-MISMATCH"
@@ -14862,8 +14865,7 @@ def do_test(timeout: int) -> int:
     write_events(EVENTS_TXT, ["apic_deliver_irq"])
     # 两个 log 仪器同给时 `-D` 那份不生成（见上面 68 那段），所以 `-d int` 与 trace 都读合并文件
     afv, afrc, aflog = do_run(["irq-affinity-probe"], timeout,
-                              extra=(f"-d int -D {TRACE_LOG} "
-                                     f"-trace events={EVENTS_TXT} -trace file={AFF_LOG}"),
+                              extra=(f"-d int,trace:apic_deliver_irq -D {AFF_LOG}"),
                               accel="tcg")
     af_bad, af_why = check_affinity(aflog, AFF_LOG)
     af_excused, _ = instrument_caused_red(aflog)

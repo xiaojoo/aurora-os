@@ -356,6 +356,9 @@ fn t_syncprobe() -> bool {
         return false;
     }
     if crate::clock::current().is_none() { crate::calibrate_clock_once(); }
+    // 取基线前先收口本核已退役但尚未 reap 的槽：旧的 XSAVE 区/地址空间映射页
+    // 会在随后开抢断的窗口里被顺带回收，让本用例的 free_frames 出现“凭空多出”的假漂移。
+    let _ = sched::reap(crate::arch::x86_64::cpu::self_slot());
     let h0 = handle::live();
     let v0 = vmo::vmo_count();
     let f0 = mm::free_frames();

@@ -2114,7 +2114,8 @@ fn stage_a2_exec() {
     }
     // 等收工（sched::wait_for_proc 直回退出码，与 17 号同一实体）。execprobe 会 exit(7)。
     let _ = apic::timer_start();
-    let code = apic::with_interrupts(|| sched::wait_for_proc(pid, crate::clock::window_cycles(32)));
+    // 等收工走事件唤醒，预算只在失败路径生效；共享宿主停顿可到数秒，给足 10s 标称窗口。
+    let code = apic::with_interrupts(|| sched::wait_for_proc(pid, crate::clock::window_cycles(1_000)));
     // 双锚点第二锚：串口里必须有 execprobe 自己打出的 argv 行（stdout 来自**继承句柄**）。
     // 期望的退出码按档：a2-exec 是探针自己的判定码 7；a3-exec 走完装载器全链后正常收尾（0）。
     let want = if cfg!(feature = "a3-exec") { Some(0u32) } else { Some(7u32) };

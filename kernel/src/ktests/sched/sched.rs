@@ -357,8 +357,19 @@ fn t_ap_released_and_ticking() -> bool {
     let (exstack_failed, lapic_failed) = smp::ap_failures();
     // ISR 深度必须每个 CPU 都回到 0。残留的深度会让那个 CPU 上**每一次**堆分配
     // 都被 `refuse_if_isr` 拒掉（L3），现场是"只有那个核的用例红"，极难归因。
-    let depth_stuck: usize =
+    // 单次采样可能恰好落在 AP 的定时器 ISR 里，那不是 stuck：在有界窗口内等它退出，
+    // 持续不归零才判红。
+    let mut depth_stuck: usize =
         (0..cpu::MAX_CPUS).filter(|&s| cpu::is_registered(s) && apic::isr_depth(s) != 0).count();
+    if depth_stuck != 0 {
+        let t0 = tsc::now();
+        let budget = crate::clock::window_cycles(100);
+        while depth_stuck != 0 && tsc::now().wrapping_sub(t0) < budget {
+            core::hint::spin_loop();
+            depth_stuck =
+                (0..cpu::MAX_CPUS).filter(|&s| cpu::is_registered(s) && apic::isr_depth(s) != 0).count();
+        }
+    }
     crate::log_info!(
         "smp: mp_cpus={} expected_ap={} released={} refused={} online_ap={} timer_failed={} id_mismatch={} ready_timeout={} isr_depth_stuck={}",
         mp.cpu_count, expected, released, refused, online_aps, smp::ap_timer_failures(),
