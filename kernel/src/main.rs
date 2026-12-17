@@ -1896,16 +1896,18 @@ fn park_until_init_exits(init: Option<usize>) {
                 } else { 1_500 };
                 let deadline_cycles = crate::clock::window_cycles(samples);
                 let start_cycles = crate::tsc::now();
-                let mut spins: u64 = 0;
+                // 修复⑥（2026-12-18）：这里原先还带 `spins >= 10_000_000` 兜底——错。
+                // 轮询每轮是一次 `yield_now`（int 0xF0 ⇒ 抢占点 ⇒ pick_next 扫任务表），
+                // 一颗 2.7 GHz KVM 宿主上实测 ~2~6 µs/轮 ⇒ 10^7 轮只够烧 20~60 s，
+                // 比 tick 窗口中段先到：50112456064 的 s5-stress 只到 `svc:boot 125`
+                // 就被这句 break 掉（68.1 s 收工、缺 `stress: spawns=` 行）⇒ 又成
+                // CONTENT-MISMATCH。窗口本身就是 cycles 给的上界（tsc 单调），
+                // 不再另设轮数闸；丢唤醒也仍在窗口内退出（同 4f78768 前语义）。
                 loop {
                     if sched::state_of(g) == sched::TaskState::Done {
                         break;
                     }
                     if crate::tsc::now().wrapping_sub(start_cycles) >= deadline_cycles {
-                        break;
-                    }
-                    spins += 1;
-                    if spins >= 10_000_000 {
                         break;
                     }
                     sched::yield_now();

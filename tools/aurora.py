@@ -15669,7 +15669,12 @@ def do_test(timeout: int) -> int:
     s5_ok &= "pipe: 写=true 满=true 读=true 样=true 回写=true 回读=true 尾=true 零=true EOF=true EPIPE=true 引用=true 世代=true 旧世代拒=true stdio保留=true 末live=0 ⇒ true" in s5log
     s5_ok &= "hello from real musl 1.2.5 via Aurora int 0x80" in s5log
     s5_ok &= len(re.findall(r"(?m)^PIPE\r?$", s5log)) >= 2
-    s5_ok &= "busybox-ok" in s5log and re.search(r"(?m)^12\r?$", s5log) is not None
+    # 2026-12-18 修复⑧：串口里用户行会被内核 `[info]` 日志插进来粘连（50112456064
+    # run-126 实测整行是 `12[info] 0x00001857 fd: release ...`）。按 S2 PATH 那处既有
+    # 口径取 "[" 之前的用户文本再判：仍要求该行的用户输出**恰为** "12"。
+    s5_ok &= "busybox-ok" in s5log and any(
+        ln.replace("\r", "").split("[", 1)[0] == "12" for ln in s5log.splitlines()
+    )
     s5_ok &= "login: ready phase=0" in s5log and "login: ready phase=1" in s5log
     s5_ok &= "login: ok=1 bad=1" in s5log
     s5_ok &= s5log.count(" exit=0") >= 2

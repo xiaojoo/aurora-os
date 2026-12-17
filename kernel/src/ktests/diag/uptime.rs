@@ -70,52 +70,81 @@ fn t_clock_uptime() -> bool {
         crate::arch::x86_64::apic::timer_start().ok();
     }
     // 测试入口的 IF 是关的，LAPIC IRR 上最多挂一发 tick（硬件只保留一个 pending）。
-    // 先排空一次；但排空与 t0 之间仍可能再latch一发，所以下面按 3 发观测：
+    // 先排空一次；但排空与 t0 之间仍可能再 latch 一发，所以按 3 发观测：
     // 第一发即使立即兑现（0 耗时），第 2、3 发之间也必然跨过一个完整 tick 周期。
-    let _ = crate::arch::x86_64::apic::wait_ticks(
-        crate::arch::x86_64::apic::ticks(),
-        1,
-        clock::window_cycles(2),
-    );
-    let t0 = read_uptime();
-    let w = crate::arch::x86_64::apic::wait_ticks(
-        crate::arch::x86_64::apic::ticks(),
-        3,
-        clock::window_cycles(2),
-    );
-    let t1 = read_uptime();
+    //
+    // 修复⑦（2026-12-18）：上面这条只在「tick 按 10 ms 均匀到」时成立。重载宿主上
+    // KVM 会把漏掉的 PIT tick 成簇补发（reinject）——50112456064 一颗宿主上 13 行
+    // 同一形状红：3 发 tick 只用 0.07~9.8 ms 就到齐（`3tick 增量=67..9834us`，
+    // 窗口 < 1 个周期）。成簇窗口的增量本来就可能 < 1 个周期：是取样撞上补发簇，
+    // 不是 32 号算错。判据与区间不松：**成簇窗口不作数**（窗口 cycles < 1 个 tick
+    // 周期 ⇒ 排空重采），至多 6 次；采到非成簇窗口（跨了 ≥1 周期）仍对不上就照旧
+    // 判红。恒 42 的变异（增量=0）永远采不到对少 ⇒ 仍红。
+    let tp_cycles = clock::current().map_or(0, |c| c.tick_period_cycles);
+    let mut ticks_ok = false;
+    let mut tries = 0u32;
+    let mut last_inc: i64 = 0;
+    let mut last_lo_us: Option<u64> = None;
+    let mut last_hi_us: Option<u64> = None;
+    let mut last_cycles: u64 = 0;
+    let mut last_rounds: u64 = 0;
+    while tries < 6 {
+        tries += 1;
+        let _ = crate::arch::x86_64::apic::wait_ticks(
+            crate::arch::x86_64::apic::ticks(),
+            1,
+            clock::window_cycles(2),
+        );
+        let t0 = read_uptime();
+        let w = crate::arch::x86_64::apic::wait_ticks(
+            crate::arch::x86_64::apic::ticks(),
+            3,
+            clock::window_cycles(2),
+        );
+        let t1 = read_uptime();
+        // **对账口径**：观测到 3 发 tick，最多一发是入口前已挂起的（立即兑现），
+        // 其余两发是真实新到的边界 ⇒ 第一发到第三发必然跨过至少 1 个完整周期。
+        // 初版按 2 发 + 下界 2 个周期不成立（中途开始只跨 [1,2] 周期，§399 同族）；
+        // 按 2 发取下界 1 周期又会被入口迟到的一发击穿（实测增量 540~8033 µs < 10 ms）。
+        // 3 发把这两种边界一并覆盖：
+        //   下界 = 1 个 tick 周期；
+        //   上界 = 窗口 cycles + 2 个 tick 周期（窗口 + 最多两段新边界；若第一发是
+        //          pending，则第三发最多落在 t0 + 2T 处）。`t1` 在 wait_ticks 返回后
+        //          才读，再留 +1 µs 吸收读表指令的余量。
+        let (lo_us, hi_us) = clock::current().map_or((None, None), |c| {
+            (
+                clock::micros(c.tick_period_cycles),
+                clock::micros(
+                    w.cycles
+                        .saturating_add(c.tick_period_cycles)
+                        .saturating_add(c.tick_period_cycles),
+                ),
+            )
+        });
+        last_cycles = w.cycles;
+        last_rounds = w.rounds;
+        last_lo_us = lo_us;
+        last_hi_us = hi_us;
+        let inc = if t1 >= t0 { t1 - t0 } else { -1 };
+        last_inc = inc;
+        if let (Some(lo), Some(hi)) = (lo_us, hi_us) {
+            if t1 >= t0 && inc >= lo as i64 && inc <= hi as i64 + 1 {
+                ticks_ok = true;
+                break;
+            }
+        }
+        // 非成簇窗口仍对不上 ⇒ 照旧判红，不重采。
+        if w.cycles >= tp_cycles {
+            break;
+        }
+    }
     if !was_running {
         crate::arch::x86_64::apic::timer_stop().ok();
     }
-    // **对账口径**：观测到 3 发 tick，最多一发是入口前已挂起的（立即兑现），
-    // 其余两发是真实新到的边界 ⇒ 第一发到第三发必然跨过至少 1 个完整周期。
-    // 初版按 2 发 + 下界 2 个周期不成立（中途开始只跨 [1,2] 周期，§399 同族）；
-    // 按 2 发取下界 1 周期又会被入口迟到的一发击穿（实测增量 540~8033 µs < 10 ms）。
-    // 3 发把这两种边界一并覆盖：
-    //   下界 = 1 个 tick 周期；
-    //   上界 = 窗口 cycles + 2 个 tick 周期（窗口 + 最多两段新边界；若第一发是
-    //          pending，则第三发最多落在 t0 + 2T 处）。`t1` 在 wait_ticks 返回后
-    //          才读，再留 +1 µs 吸收读表指令的余量。
-    let (lo_us, hi_us) = clock::current().map_or((None, None), |c| {
-        (
-            clock::micros(c.tick_period_cycles),
-            clock::micros(
-                w.cycles
-                    .saturating_add(c.tick_period_cycles)
-                    .saturating_add(c.tick_period_cycles),
-            ),
-        )
-    });
-    let ticks_ok = match (lo_us, hi_us) {
-        (Some(lo), Some(hi)) => {
-            t1 >= t0 && t1 - t0 >= lo as i64 && t1 - t0 <= hi as i64 + 1
-        }
-        _ => false,
-    };
     crate::log_info!(
         "uptime: 3tick 等待={} 增量={}us 区间=[{}..{}]us (窗口={} cycles 轮数={})",
-        was_running, t1.saturating_sub(t0),
-        lo_us.unwrap_or(0), hi_us.unwrap_or(0), w.cycles, w.rounds
+        was_running, last_inc,
+        last_lo_us.unwrap_or(0), last_hi_us.unwrap_or(0), last_cycles, last_rounds
     );
 
     // ---- ③ 理性上界：本用例起跑时刻用 TSC 直接量，uptime(现在) − uptime(那时)
