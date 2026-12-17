@@ -1704,6 +1704,15 @@ fn park_until_init_exits(init: Option<usize>) {
     #[cfg(feature = "resident-init")]
     {
         let Some(first) = init else { return };
+        // ADR-761 同族（2026-12-17）：resident 常驻期同样要定时器自足。前面停表用例可能把
+        // BSP 定时器关了；ring3 自旋任务（如 shell run 起的 HELLO，flag=0 永不自退）在无 tick
+        // 时独占 CPU，wait_for_task 的窗口 deadline 靠 task_wake_tick（仅 tick/idle 驱动）永不
+        // 推进 ⇒ park 死等、整机 HANG。这里若表停则启表，常驻期保持 tick（终端刷新/键鼠本就
+        // 需要），收工 return 前还原。默认/handles 档无 resident-init，整段不存在 ⇒ 产物逐字节不变。
+        let timer_was_running = apic::timer_running();
+        if !timer_was_running {
+            let _ = apic::timer_start();
+        }
         let mut gidx: Option<usize> = Some(first);
         #[cfg(feature = "block-notify")]
         let mut notify = {
@@ -1792,6 +1801,9 @@ fn park_until_init_exits(init: Option<usize>) {
                         crate::log_info!("notify-resident: broker 停止={:?}", broker.stop());
                     }
                     crate::log_info!("resident-init: init 已收工 ⇒ 系统停机");
+                    if !timer_was_running {
+                        let _ = apic::timer_stop();
+                    }
                     return;
                 }
             }
