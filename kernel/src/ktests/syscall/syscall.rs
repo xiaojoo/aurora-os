@@ -284,15 +284,22 @@ fn t_copy_user() -> bool {
     // 逐位相同 ⇒ 红了也说不出是谁的错）。这一格是程序最后写的那格，所以等它本身就等于
     // 等前面几格都落定；等不到就照原样失败，并把等了几轮打出来。
     let e_toolong_wait: u64 = (-(3i64)) as u64;
-    let mut settle_reads = 0u32;
     let t_settle = tsc::now();
-    while user::read_at(base + user::ABI_SLOT_BUF_ERR) != Some(e_toolong_wait) && settle_reads < 200_000 {
-        settle_reads += 1;
-        if tsc::now().wrapping_sub(t_settle) > 200_000_000 {
-            break;
+    // settle 等待必须**开中断**：用户任务要抢到 CPU 才能把 `-3` 写回 buf_err。
+    // 原来是裸自旋（IF 关），任务一直 Runnable 却跑不了 ⇒ 等满 200M 预算仍读到
+    // `buf_err=Some(0)`（run 49900909643 run-036 实测）。判据本身不放宽：仍等 `-3`，
+    // 等不到照原样失败。
+    let settle_reads = apic::with_interrupts(|| {
+        let mut reads = 0u32;
+        while user::read_at(base + user::ABI_SLOT_BUF_ERR) != Some(e_toolong_wait) && reads < 200_000 {
+            reads += 1;
+            if tsc::now().wrapping_sub(t_settle) > 200_000_000 {
+                break;
+            }
+            tsc::spin(20_000);
         }
-        tsc::spin(20_000);
-    }
+        reads
+    });
     // 四格读数（页此刻还映射着、任务还活着，所以这里读得到；回收之后就读不到了）
     let self_back = user::read_at(base + user::ABI_SLOT_SELF_VA);
     let buf_ok = user::read_at(base + user::ABI_SLOT_BUF_OK);
