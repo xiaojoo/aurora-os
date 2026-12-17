@@ -25,6 +25,16 @@ fn t_timer_ticks_recur() -> bool {
         crate::log_fatal!("timer test: 打不开定时器中断");
         return false;
     }
+    // 第一段窗口开工前先排空一次（修复⑤，2026-12-18）：ktests 阶段 IF 多为关，
+    // PIT 在 LAPIC 的 IRR 里挂着的那一发，其投递事件（apic_deliver_irq）落在 mk0 之前，
+    // 被取走却要等这里开 IF ⇒ 窗口内「取到」算它、「投出」不算 ⇒ 宿主机会读到
+    // 「第一段 取到 2 > 投出 1」（50014673018 及 3eb3157 三跑连红，串口第一段 cycles
+    // 只有 0.4~0.7 个周期，正是 pending 即刻入账的形状）。f6124ed 之前那发 wait_ticks
+    // 探针顺带排空了它；改成 timer_running() 之后排空丢了。
+    // 先开一个短窗口把 pending 取走，再从新的 ticks() 起算、下 mk0——与第二段窗口前的
+    // 「排空」同一律：窗口里那两发就都是窗口内新投的。
+    let drain_base = apic::ticks();
+    let _ = apic::wait_ticks(drain_base, 1, clock::window_cycles(1));
     let before = apic::counts();
     let c0 = apic::ticks();
     // 用例自足（T0.1 顺序暴露）：P5 的逐桶账是**全局累计**的，前面的用例可能留下一个
