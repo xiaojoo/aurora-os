@@ -42128,3 +42128,20 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 双机：本地与云主机均 reset/ff 到 `4f78768`，远端仅 main、0 tag。LF 规范（修前误以 CRLF 整文件
   改写，已 amend force-push 回 LF，diff 仅 12 行）。
 - 待：CI run `50014673018`（4f78768）KVM 复跑验证 resident-init HANG 族是否转绿；syncprobe 另立。
+
+## 2026-12-17 A3 shell 收工等待改有界轮询（3eb3157，ADR-761 修复③，深层修复获授权）
+
+- 背景：resident-init 定时器自足（4f78768）除 S5 init persistent 后，好宿主复跑仍高频挂
+  A3 shell HANG（c6e5435 双 dispatch：50054126801=124/3、50054109701=122/5，A3 shell 近三好宿主全现）。
+- 根因（矩阵日志「串口最后一行」实测）：A3 shell 行停在 `verdict: PASS` 后 360.1s。挂死在
+  verdict 之后的 a3-shell 收工块（main.rs:1867，cfg a3-shell；A3 行无 resident-init 走此块）。
+  该块 `wait_for_task(g,window)` 的截止唤醒在 KVM 下偶发丢失（§194/195 唤醒先于阻塞投递），
+  shell 仍阻塞 `wait_for_proc(HELLO)`（HELLO 永不自退）时永不返回 ⇒ 整机 HANG。
+- 修法：阻塞 `wait_for_task` 改有界轮询——`yield_now()` 让出后重读 `state_of(g)==Done` +
+  `clock::uptime_micros()` 截止（port1 60s/s5-stress 120s/其余 8s）+ 1e7 自旋兜底。丢唤醒亦窗口内退出。
+  仅 cfg a3-shell 测试档，产品唤醒原语不动；默认/handles 整段不存在 ⇒ 产物逐字节不变。+26/-4。
+- 本地验证：`aurora.py check` 56/56 RC=0；`run --features a3-shell,fat32-probe --accel tcg` PASS 43.5s
+  （elf d05065c8）。夹具重建噪声已 git checkout 还原，提交仅 main.rs。KVM 竞态本地复现不到，CI KVM 验证。
+- 冲绿：push 3eb3157（run 50084418164）+ dispatch 50084470351/50084450026 三宿主同撞。
+- 待：三 run 矩阵结果入档；若仍偶发（投递三层/低权限凭据等同族 KVM 竞态）继续撞宿主取单跑全绿，
+  再实创 v0.1.0-alpha tag 收口阶段 0；syncprobe 双故障另立。
