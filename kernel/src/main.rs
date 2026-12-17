@@ -1877,10 +1877,32 @@ fn park_until_init_exits(init: Option<usize>) {
                 let _ = apic::timer_start();
             }
             let _ = apic::with_interrupts(|| {
-                let samples = if crate::filesystem::fs_open::port() == 1 {
-                    if cfg!(feature = "s5-stress") { 60_000 } else { 15_000 }
-                } else { 1_500 };
-                sched::wait_for_task(g, crate::clock::window_cycles(samples))
+                // A3 验收档收工等待（ADR-761 修复③）：原 wait_for_task 的截止唤醒在
+                // KVM 下偶发丢失（§194/195「唤醒先于阻塞投递」竞态）；一旦丢失且 shell
+                // 仍阻塞在 wait_for_proc(HELLO)，阻塞等待永不返回 ⇒ 整机挂到 harness 360s
+                // （串口停在 verdict: PASS 之后）。改为有界轮询：每轮让出后重读任务状态
+                // 与单调时钟，丢唤醒也能在窗口内退出。仅 a3-shell 测试档生效，不改产品
+                // 调度唤醒原语；默认/handles 档整段不存在，产物逐字节不变。
+                let budget_us: u64 = if crate::filesystem::fs_open::port() == 1 {
+                    if cfg!(feature = "s5-stress") { 120_000_000 } else { 60_000_000 }
+                } else { 8_000_000 };
+                let start_us = clock::uptime_micros().unwrap_or(0);
+                let mut spins: u64 = 0;
+                loop {
+                    if sched::state_of(g) == sched::TaskState::Done {
+                        break;
+                    }
+                    if let Some(now) = clock::uptime_micros() {
+                        if now.saturating_sub(start_us) >= budget_us {
+                            break;
+                        }
+                    }
+                    spins += 1;
+                    if spins >= 10_000_000 {
+                        break;
+                    }
+                    sched::yield_now();
+                }
             });
             if !timer_was_running {
                 let _ = apic::timer_stop();
