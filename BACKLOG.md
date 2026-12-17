@@ -42162,3 +42162,21 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
   （normal/elf 5ff7b7bb9a36，ktests 编入默认档随 time.rs 变）；irq-affinity-probe -trace 单跑
   deliver_bad=[]、window_bad=[]（第一段 2/2，cycles=60452189）。
 - 待：推送修复并 CI 冲绿；绿则实创 v0.1.0-alpha tag 收口阶段 0。host-percpu percpu.rs:178 偶发另记。
+
+## 2026-12-18 81770e2 run 50112456064：111/16 定因（修复⑥⑦⑧）
+
+- 50112456064（push @81770e2，02:32 结束）=111 符合 / 16 不符。修复④⑤目标行全绿：投递三层 2/2、
+  A3 shell 62.5s PASS、低权限凭据 PASS、S5 init 内核对账其余全过。
+- 定因③：修复④残留的 `spins >= 10_000_000` 轮闸——yield_now 轮询 ~2~6µs/轮，20~60s 先到；s5-stress
+  68.1s 就被 break（svc:boot 只到 125、缺 stress: spawns=）。旧 wait_for_task 阻塞版无此闸。
+- 定因④：13 行 t_clock_uptime 判据 false：重载宿主 KVM PIT reinject 成簇补发（3 发 tick 0.07~9.8ms 到齐，
+  增量 67~9834us < 1 周期）；另 t_user_roundtrip（state=Free 时 task_frame 读到 Some）、t_vmo_syscalls
+  （waited=false）各 1 行，同属宿主调度窗口。
+- 定因⑤：S5 init 行 `^12$` 找不到——串口 `12[info] ... fd: release ...` 粘连（同 S2 PATH 处理过的形状）。
+- 修复⑥ main.rs：删 spins 轮闸，轮询只受 cycles 截止约束（推翻 §二十八「1e7 兜底保留」）。
+- 修复⑦ ktests/diag/uptime.rs：成簇窗口（w.cycles < tick_period_cycles）不作数、排空重采至多 6 次；
+  非成簇仍按 [1 周期, 窗口+2 周期+1µs] 判红；恒 42 变异仍红；日志格式不变。
+- 修复⑧ tools/aurora.py：S5 init 的 `12` 判据按 "[" 前用户文本比（仍恰为 12）。
+- 本地：check 56/56 RC=0；默认 run PASS 8.3s（109/109）；handles TCG PASS 19.2s（167/167，t_clock_uptime
+  增量 20836us 判 true）；a3-shell,fat32-probe TCG PASS 62.5s；s5-stress 档编译通过。
+- 待：推送修复⑥⑦⑧ 并等 CI 全绿（127/127）→ 实创 v0.1.0-alpha tag 收口阶段 0。
