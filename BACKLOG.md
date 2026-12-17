@@ -42145,3 +42145,20 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 冲绿：push 3eb3157（run 50084418164）+ dispatch 50084470351/50084450026 三宿主同撞。
 - 待：三 run 矩阵结果入档；若仍偶发（投递三层/低权限凭据等同族 KVM 竞态）继续撞宿主取单跑全绿，
   再实创 v0.1.0-alpha tag 收口阶段 0；syncprobe 双故障另立。
+## 2026-12-18 3eb3157 三 run 定因 + 修复④⑤（a3-shell 预算回旧窗口量级；timer 第一段窗口前排空 pending）
+
+- 3eb3157 四跑：50084418164＝111/16（坏宿主）；50084470351＝122/5；50084450026＝119/8（另 host-percpu
+  `one_reader_while_others_write` 测试偶发）；50084786762 @5492f5d＝118/9。A3 shell HANG 不再出现（~67s 正常退回）。
+- 三跑共同红 4 行（CONTENT-MISMATCH）：投递三层 / A3 shell / 低权限凭据 / S5 长压力。
+  定因①：修复③写死的 60s/120s/8s 预算截断——KVM 正常收工 a3-shell 65.4s、a3-cred-guest 70.2s、
+  s5-stress 1008~1046s；串口实证 run-115 停 lspci 半行、run-117 停 sleep 1100（缺 denied: 2048）、
+  run-127 svc:boot 只到 515/1000（缺 stress: spawns=）。
+  定因②：投递三层首窗口未排空 pending PIT tick（三跑都是 第一段 取到2 投出1，cycles 0.3~0.7 周期）；
+  f6124ed 前首发 wait_ticks 探针顺带排空，改 timer_running() 后丢；第二段前有排空故从不红。
+- 修复④ main.rs：a3-shell 收工预算回旧 samples（15_000/60_000/1_500→window_cycles），tsc::now() 截止，
+  uptime_micros 依赖去除；轮询/1e7 兜底保留，仍防丢唤醒 HANG。仅 cfg a3-shell。
+- 修复⑤ ktests/diag/time.rs：mk0 前 `wait_ticks(drain_base,1,window_cycles(1))` 排空（同第二段规矩）。
+- 本地：check 56/56 RC=0；a3-shell,fat32-probe TCG PASS 62.5s（c17d2f81ebda）；默认 run PASS 8.3s
+  （normal/elf 5ff7b7bb9a36，ktests 编入默认档随 time.rs 变）；irq-affinity-probe -trace 单跑
+  deliver_bad=[]、window_bad=[]（第一段 2/2，cycles=60452189）。
+- 待：推送修复并 CI 冲绿；绿则实创 v0.1.0-alpha tag 收口阶段 0。host-percpu percpu.rs:178 偶发另记。
