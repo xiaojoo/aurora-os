@@ -1883,19 +1883,26 @@ fn park_until_init_exits(init: Option<usize>) {
                 // （串口停在 verdict: PASS 之后）。改为有界轮询：每轮让出后重读任务状态
                 // 与单调时钟，丢唤醒也能在窗口内退出。仅 a3-shell 测试档生效，不改产品
                 // 调度唤醒原语；默认/handles 档整段不存在，产物逐字节不变。
-                let budget_us: u64 = if crate::filesystem::fs_open::port() == 1 {
-                    if cfg!(feature = "s5-stress") { 120_000_000 } else { 60_000_000 }
-                } else { 8_000_000 };
-                let start_us = clock::uptime_micros().unwrap_or(0);
+                //
+                // 修复④（2026-12-18）：预算必须回到修复③之前 `wait_for_task(g, window_cycles(samples))`
+                // 的窗口量级。修复③ 写死的 60 s / 120 s / 8 s 比旧窗口小一到两个数量级：
+                // KVM 上 a3-shell 收工本来就要 65~70 s（50014673018: a3-shell 65.4 s、
+                // a3-cred-guest 70.2 s），s5-stress 1008~1046 s；轮询到点先退 ⇒ argv 后半截
+                // 没跑、串口缺行，三行全成 CONTENT-MISMATCH（50084470351/50084450026/50084786762）。
+                // 窗口按旧 samples 原样换算成 cycles，用 `tsc::now()` 比截止（不依赖
+                // uptime_micros 是否已标定）；丢唤醒仍在窗口内退出，语义与 4f78768 前一致。
+                let samples: u64 = if crate::filesystem::fs_open::port() == 1 {
+                    if cfg!(feature = "s5-stress") { 60_000 } else { 15_000 }
+                } else { 1_500 };
+                let deadline_cycles = crate::clock::window_cycles(samples);
+                let start_cycles = crate::tsc::now();
                 let mut spins: u64 = 0;
                 loop {
                     if sched::state_of(g) == sched::TaskState::Done {
                         break;
                     }
-                    if let Some(now) = clock::uptime_micros() {
-                        if now.saturating_sub(start_us) >= budget_us {
-                            break;
-                        }
+                    if crate::tsc::now().wrapping_sub(start_cycles) >= deadline_cycles {
+                        break;
                     }
                     spins += 1;
                     if spins >= 10_000_000 {
