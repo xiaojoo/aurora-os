@@ -42104,3 +42104,27 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 文档：执行记录 §二十三（ADR-761 根因修复，12-16）+ §二十四（阶段完成度审计，12-17），
   文末追加冲突按时间序解决；夹具 .elf 为本地重建产物，已还原不入库。
 - 待：推送触发 CI qemu-matrix 复跑，期望 127/127；全绿后入档证据并实创 `v0.1.0-alpha` tag 收口阶段 0。
+
+## 2026-12-17 resident-init park 定时器自足补齐（4f78768，冲单跑全绿·深层修复获授权）
+
+- 裁决：使用者明确「仍要单跑全绿」，并授权深层修复（含禁改区调度唤醒语义同族）。四跑汇总
+  （122/5、124/3 好宿主；110/17、108/19 坏宿主）证明纯重跑撞不出绿：好宿主必挂 A3 shell HANG
+  + S5 init 两条 persistent。
+- 根因（CI run-115 串口 + 源码实测）：`user/hello` 在 flag=0（shell `run /HELLO.ELF` 不写
+  FLAG_EXIT）时进无限 `jmp 2b` 自旋、**永不自退**；所谓 5s 超时是 shell 侧 `wait_for_proc` 的
+  deadline。前面停表用例关掉 BSP 周期定时器后，ring3 自旋的 HELLO 虽 IF=1 却无 tick 抢占 ⇒
+  独占 CPU；`wait_for_task`/`wait_for_proc` 的 deadline 靠 `task_wake_tick`（仅 tick/idle 驱动）
+  永不推进 ⇒ `park_until_init_exits`（resident-init，无限轮询）死等、整机 HANG。
+- 修法：ADR-761 修复②的定时器自足此前只落在 a3-shell 块（main.rs:1855），resident-init 循环
+  （main.rs:1703）漏掉。本次在 resident-init park 入口 `timer_running()` 若停则 `timer_start()`、
+  收工 return 前还原（镜像 a3-shell 既有姿态）。+12 行；默认/handles 档无 resident-init，整段
+  不存在 ⇒ 产物逐字节不变。
+- 本地验证：`aurora.py check` 56/56 RC=0（含 check-assembly-fresh）；默认档 TCG PASS 7.1s
+  （normal/elf sha 57ef6758，与修前逐字节同）；`run --features resident-init,a3-shell,fat32-probe`
+  PASS 39.3s。本地 TCG 13/13 全 PASS、WHPX NOBOOT、云主机无 /dev/kvm ⇒ KVM 时序竞态本地复现不到，
+  唯一验证场为 CI KVM。
+- 另：`t_syncprobe` 已自带定时器自足（sync.rs:365 was_running），其挂因属「syncprobe 双故障待另立」
+  的同步原语竞态，非停表族，本修法不覆盖；需另立深层修复。
+- 双机：本地与云主机均 reset/ff 到 `4f78768`，远端仅 main、0 tag。LF 规范（修前误以 CRLF 整文件
+  改写，已 amend force-push 回 LF，diff 仅 12 行）。
+- 待：CI run `50014673018`（4f78768）KVM 复跑验证 resident-init HANG 族是否转绿；syncprobe 另立。
