@@ -42263,3 +42263,13 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 补记（run 50288747314 进行中）：host-tests 红＝host-percpu one_reader_while_others_write「读者一次都没跑到」
   （percpu.rs:178，§二十八同款调度偶发）。修复㉔ percpu.rs：放写线程前先 yield 等 SEEN>0（有界 10s），
   原判据不变；本地 9/9、单用例重复 10 次 0 失败。单独提交推送冲全绿；50288747314 的 matrix 仍对账修复⑲-㉓。
+
+## 2026-12-18 9306608 run 50291987981：127/127 全绿，阶段 0 收口
+
+- 50291987981（push @9306608）16 job 全 success；qemu-matrix（job 155125366951）127 符合 / 0 不符合
+  （.scratch/ci-50291987981-matrix.log 逐行统计）。矩阵约 70 分钟（12:09→13:19 UTC）。
+- 修复⑲-㉓ 目标 5 行全绿：higen 负样本 FAIL35=符合、网卡第一帧 PASS33、split OOM PASS33、FS-03 PASS33、
+  S5 init PASS33。修复㉔ host-tests 转绿（上一 run 50288747314 的 percpu 读者调度偶发已消）；miri 亦绿。
+- 收口：在全绿提交 9306608 上创建并推送 v0.1.0-alpha tag——阶段 0（127 行判定链 GitHub KVM 跑通）完成。
+- 边界：单轮全绿证据；时序类修复长期稳定性待多轮观察，不宣称偶发根因永久关闭。M7/三云/200 次整链等
+  blocked-external 仍未验证。
