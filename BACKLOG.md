@@ -42300,3 +42300,13 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 本地：check 56/56；run-274652 serial-atomic PASS（账干净=true）；run-274653 virtio-two PASS（msix=true）；
   run-274654 默认 PASS。streak 重置 0；待试跑 #1 收齐后在新 commit 起试跑 #2（20 次）。
 - 未验证：修复在 CI KVM 负载下的效果（以试跑 #2 为准）；试跑 #1 其余 18 shard 仍在跑。
+
+## 2026-12-18 试跑 #1 失败清单 interim（§三十七）：5 红 / ≥5 模式，不应扩量
+
+- 试跑 #1（50306980414 @77db082）6/20 已收，5 红 shard（2/7/8/9/10），≥5 个不同 ktest 失败模式。
+- 已修㉕㉖（virtio msix / serial atomic，时序窗）。其余：
+  ③abi `t_user_pointer_checks` 三 shard 逐字一致 `unmapped=Some(0)`（未映射 peek 读到 0 非 E_FAULT）
+    ——语义性竞态，被更重负载暴露（内核同 9306608），不能抬预算修，需单独深查；本轮不做猜测修改。
+  ④host-race entered=false ⑤owait 超时=false ⑦reap 窗口 tick 太少——时序窗类；⑥FAT32③负样本 HANG。
+- 决策依据：前 6 shard 即 5 红、含语义竞态 ⇒ 远未达连续 200 全绿稳定度，**不扩量**。偶发清零需逐测试根因循环。
+- 待使用者裁决下一步；试跑 #1 剩余 14 shard 跑完补完整统计。未验证：㉕㉖CI 效果、③-⑦根因、完整统计。
