@@ -42310,3 +42310,11 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
   ④host-race entered=false ⑤owait 超时=false ⑦reap 窗口 tick 太少——时序窗类；⑥FAT32③负样本 HANG。
 - 决策依据：前 6 shard 即 5 红、含语义竞态 ⇒ 远未达连续 200 全绿稳定度，**不扩量**。偶发清零需逐测试根因循环。
 - 待使用者裁决下一步；试跑 #1 剩余 14 shard 跑完补完整统计。未验证：㉕㉖CI 效果、③-⑦根因、完整统计。
+
+### §三十八 根因修复㉗：abi unmapped peek 竞态（2026-12-18，用户裁决「先啃 abi」）
+- 根因：量具快门按早了。bad_ptrs=2 证明内核两次拒绝都对；unmapped=Some(0) 是槽初值——用户程序在第 35 次 peek 服务后才 store，run_one 只等 served>=calls 就收场，重负载下读到初值。三 shard 逐字一致。
+- 修法：run_one 增 wait_slot，served 达标后收场前 bounded 等该槽非 0（写回见证，10s 预算），超时只打现场不吞错、判据仍读真实值。只改 ktest，fixture 不变。
+- 负样本证红：SYS_PEEK 坏指针返回值临时改 0 → run-274656 等待超时但判据照样红（rejects=false，108/109）→ 还原 run-274657 复绿 109/109、ELF sha 一致。证明等待不掩盖真 bug。
+- 读数：run-274655/274657 PASS、run-274656 精确红、check 56/56。详见执行记录 §三十八。
+- 过程坑：run 与 check 并行抢 incremental 锁 → rustc ICE os error 32；清 incremental 单独重跑即绿。build 类不并行。
+- 试跑#1 已收 10 shard＝8 红（含新增 shard3/4/5），不扩量；abi 修复后触发试跑#2 验证，其余偶发逐测试根因。

@@ -25,3 +25,9 @@
   超时=2 取锁=94<96，run-072）；其余 18 shard 仍在跑。定因与修复㉕㉖见执行记录 §三十六。
 - **试跑 #2（计划）**：修复批 commit 上 count=20、max_parallel=10；待试跑 #1 收齐统计后触发。
   全绿则与使用者确认扩量到 200。
+## 试跑 #1 进展与修复㉗（2026-12-18）
+
+- campaign `50306980414`@`77db082`（count=20, parallel=10）仍在跑；已收 10 shard：1✓ 6✓，2/3/4/5/7/8/9/10 红（8/10）。
+- 已修：㉕ virtio msix、㉖ serial atomic（commit 2ab0120）；㉗ abi unmapped peek 竞态（量具等待写回见证，负样本证红，本批提交）。
+- 待修偶发：host-race entered=false / owait 超时=false / reap 窗口 tick / FAT32③ 负样本 HANG / 新增 shard3/4/5 模式（待收齐定因）。
+- **试跑 #2**：修复㉗ 上 HEAD 后触发 count=20，验证 abi 是否清零并暴露剩余模式。全绿前不扩量 200。

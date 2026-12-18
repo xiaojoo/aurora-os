@@ -26,7 +26,16 @@ struct Round {
 /// `expect_end` 必须显式给：`drain_reap` 等的是"`reap_released()` 真的涨"，而任务还活着时
 /// 没有任何槽登记待回收 —— 那时它只会白等一个 120M 周期的窗口再返回 false，
 /// 读数就成了"回收没发生"，而真实原因是"等待条件不成立"。这一课在 `KT_TASK_EXIT` 上付过学费。
-fn run_one(flag: u64, calls: u64, tag: &str, expect_end: bool) -> Option<Round> {
+///
+/// `wait_slot`（修复㉗，§三十八）：`served >= calls` **只证明内核服务完了最后一次 syscall**，
+/// 不证明用户程序已经把返回值写回槽位——用户程序在 syscall 返回之后才执行 `SLOTS.xxx.store`
+/// （`user/hello/src/main.rs` 的 FLAG_PEEK 段：第 35 次 peek 服务完 → sysret → 才 store 第 72 格）。
+/// 重负载下宿主把用户任务换下、或 tick 恰好在这中间收场，量具就会读到槽位的**初值 0**，
+/// 把"还没写回"读成"被测语义回了 0"（grind 试跑 #1 三个 shard 逐字一致的 `unmapped=Some(0)`，
+/// 而 `bad_ptrs=2` 证明内核两次拒绝都对——是快门按早了，与下面 drained/state 那条教训同形）。
+/// 给 `Some(off)` 时，收场前 bounded 等那一格变成非 0（写回的见证）；超时只打现场行、不吞错，
+/// 判据仍读真实值——若被测语义真回了 0，等待超时后判据照样红（负样本证过，见 §三十八）。
+fn run_one(flag: u64, calls: u64, tag: &str, expect_end: bool, wait_slot: Option<u64>) -> Option<Round> {
     // 用例自足（T0.1 顺序暴露）：释放可能在 `drain_reap` 的窗口开始**之前**就完成
     //（任务不在 CPU 上时 terminate 走就地回收），那时窗口里看不到增量。基线取本动作之前。
     let released0 = sched::reap_released();
@@ -52,6 +61,23 @@ fn run_one(flag: u64, calls: u64, tag: &str, expect_end: bool) -> Option<Round> 
         let t0 = tsc::now();
         while user::served() < calls && tsc::now().wrapping_sub(t0) < 200_000_000 {
             tsc::spin(20_000);
+        }
+        // 修复㉗：served 达标后、收场前，等用户程序把指定槽写回（非 0 = 写回见证）。
+        // 开中断自旋，tick 会把用户任务换上来跑完那次 store。预算按已标定频率折算 10 秒
+        // （未标定退 2GHz，与 smp::ap_deadline_cycles 同形）——重负载宿主单次暂停可达数秒。
+        if let Some(off) = wait_slot {
+            let t1 = tsc::now();
+            let budget = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10);
+            while user::read_at(base + off) == Some(0) && tsc::now().wrapping_sub(t1) < budget {
+                tsc::spin(20_000);
+            }
+            if user::read_at(base + off) == Some(0) {
+                crate::log_fatal!(
+                    "abi {tag}: 槽位写回等待超时 off={} served={} 值仍为 0（量具现场：用户程序没写回，或被测语义真回了 0——判据仍读真实值）",
+                    off,
+                    user::served()
+                );
+            }
         }
         // 被杀那一档不打 `SYS_EXIT`：任务停在内核给的落脚页里等换出，
         // 所以这里只能靠 tick，再由 `wait_for_boot_task` 把 CPU 还给启动上下文。
@@ -93,7 +119,7 @@ fn t_user_pointer_checks() -> bool {
 
     // ---- (1)(2)(3)：三档指针实验。这一档不把任务结束掉，收尾由下面的旁观者路径做
     let peek_calls = P7_CALLS + 3;
-    let r1 = match run_one(user::FLAG_PEEK, peek_calls, "peek", false) {
+    let r1 = match run_one(user::FLAG_PEEK, peek_calls, "peek", false, Some(user::ABI_SLOT_PEEK_UNMAPPED)) {
         Some(v) => v,
         None => {
             apic::timer_stop().ok();
@@ -150,7 +176,7 @@ fn t_user_pointer_checks() -> bool {
     let peek_released = sched::reap_released() > rel_before;
 
     // ---- (4) 从 ring3 越界写自己的 guard 页：会被杀，所以要等回收
-    let r2 = match run_one(user::FLAG_GUARD_STORE, P7_CALLS, "guard", true) {
+    let r2 = match run_one(user::FLAG_GUARD_STORE, P7_CALLS, "guard", true, None) {
         Some(v) => v,
         None => {
             apic::timer_stop().ok();
