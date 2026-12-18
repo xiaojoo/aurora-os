@@ -42260,3 +42260,6 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
   PASS 7.3s（run-274646，host-race 正常，115/115）；handles PASS 19.3s（run-274647，167/167）；负样本 higen 仍正确
   FAIL rc=35 20.1s（run-274648，t_handle_is_live failed，176/177）。
 - 待：推送修复⑲-㉓并等 CI 127/127 → 实创 v0.1.0-alpha tag 收口阶段 0。
+- 补记（run 50288747314 进行中）：host-tests 红＝host-percpu one_reader_while_others_write「读者一次都没跑到」
+  （percpu.rs:178，§二十八同款调度偶发）。修复㉔ percpu.rs：放写线程前先 yield 等 SEEN>0（有界 10s），
+  原判据不变；本地 9/9、单用例重复 10 次 0 失败。单独提交推送冲全绿；50288747314 的 matrix 仍对账修复⑲-㉓。

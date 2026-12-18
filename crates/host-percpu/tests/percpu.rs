@@ -161,6 +161,16 @@ fn one_reader_while_others_write() {
         })
     };
 
+    // 修复㉔（2026-12-18，run 50288747314）：负载 CI 宿主上写线程的 rounds() 次 set 很短，
+    // 读者线程可能从 spawn 到 stop 一次都没被调度（实测「读者一次都没跑到」，§二十八同款偶发）。
+    // 在放写线程之前先让位等读者真正读到一次（有界 10s；读者循环条件是 stop==0，宿主活着
+    // 就必然被调度），既消掉调度偶发，又把「读者已在跑、写线程随后并发写」的重叠见证坐实。
+    let t0 = std::time::Instant::now();
+    while SEEN.load(Ordering::Relaxed) == 0
+        && t0.elapsed() < std::time::Duration::from_secs(10)
+    {
+        thread::yield_now();
+    }
     let mut hs = Vec::new();
     for i in 1..4usize {
         let p = p.clone();
