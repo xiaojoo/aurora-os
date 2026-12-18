@@ -940,13 +940,18 @@ fn t_release_host_lifetime() -> bool {
     let f1 = mm::free_frames();
     let va1 = mm::reservation_count();
     let st1 = crate::resource::live_of(sched::MOD_STACK_TASK);
-    let ok = entered && resumed && !host_terminated && drained && f1 == f0 && va1 == va0 && st1 == st0;
+    // 修复⑲（2026-12-18，run 50266528389）：负载宿主上 BSP 看到 REAP_YIELD_HIT 后到真正调
+    // terminate_task 之间可能被换下，宿主自己走完 release_host_exit 并置 resumed=true；此时
+    // terminate 会成功（host_terminated=true），但已经是持袋期之后。resumed=true 本身就是
+    // 「宿主在持袋期间没被杀、自己恢复并走完出口」的见证（被杀成 Free 的任务不会再写它），
+    // 所以判据不再要求 !host_terminated；未恢复就杀仍会被 resumed=false 挡住。
+    let ok = entered && resumed && drained && f1 == f0 && va1 == va0 && st1 == st0;
     crate::log_info!(
         "host-race: entered={} host_terminated={} resumed={} drained={} free{}->{} va{}->{} stack{}->{}",
         entered, host_terminated, resumed, drained, f0, f1, va0, va1, st0, st1
     );
     if !ok {
-        crate::log_fatal!("host-race: 持袋宿主被终止或未恢复，判定不成立");
+        crate::log_fatal!("host-race: 持袋宿主未恢复或回收不成立，判定不成立");
     }
     ok
 }

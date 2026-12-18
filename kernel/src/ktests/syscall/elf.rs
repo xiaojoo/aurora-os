@@ -495,9 +495,6 @@ fn t_elf_load_run() -> bool {
             crate::log_fatal!("elfload: 窗口收不了场（启动上下文没回到 CPU）");
         }
     });
-    if !timer_was_running {
-        apic::timer_stop().ok();
-    }
     let magic = user::read_at(loaded.data_va);
     // 偏移 8/16/24/32 是夹具的约定（`user/hello` 的 `OFF_*`）。它们不是内核读出来的，
     // 但**魔数在偏移 0 到位**证明了这一页就是那个结构、且程序的写入落在这里；
@@ -538,10 +535,23 @@ fn t_elf_load_run() -> bool {
     // 即「内核读的那一瞬间，那个字还没落地」。它不是计数错，是读的时机太早。
     // 修法：给它一个有界的重读窗口（不是无限等——真死了还要能判红）。
     let mut loops = user::read_at(loaded.data_va + 40);
-    if loops == Some(0) {
-        // 2M 周期约 0.7 ms：足够让一个刚跑完的用户存储落地，又远小于上面等待窗口的 200M。
-        tsc::spin(2000000);
+    let mut settle = 0u32;
+    // 修复⑳（2026-12-18，run 50266528389）：`served` 在最后一次 syscall 入口就 +1，而用户态
+    // 的 `SLOTS.loops.store(28)` 要等 iretq 回 ring3 才执行；负载宿主上恰在最后一次 syscall
+    // 返回后被 tick 换走，旧写法只关中断空转 2M 周期（≈0.7ms，短于 tick 周期），等不到落笔。
+    // 改为开中断等满调度窗口：timer 仍开着，tick 会把用户任务换上来写槽，再换回启动上下文。
+    while loops == Some(0) && settle < 8 {
+        apic::with_interrupts(|| {
+            let t0 = tsc::now();
+            while tsc::now().wrapping_sub(t0) < crate::clock::window_cycles(2) {
+                tsc::spin(20_000);
+            }
+        });
         loops = user::read_at(loaded.data_va + 40);
+        settle += 1;
+    }
+    if !timer_was_running {
+        apic::timer_stop().ok();
     }
     mark(5);
     // **P7 归因**：`first` = 这个 CPU 第一次被记账的代价，`min` = 同一条路径

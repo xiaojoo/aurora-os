@@ -365,7 +365,11 @@ fn t_syncprobe() -> bool {
     if !was_running { apic::timer_start().ok(); }
     for a in SYNC_RESULT.iter() { a.store(0, core::sync::atomic::Ordering::Relaxed); }
     let g = match sched::spawn(sync_worker) { Ok(g) => g, Err(_) => return false };
-    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(1_000)));
+    // 修复㉑（2026-12-18，run 50266528389）：负载宿主上 tick 间隔可被拉长到秒级，用户同步
+    // 夹具的 sleep_ms（依赖 tick）会把整条 worker 链拖过 30s 的旧上限，外层先超时杀掉 worker
+    // ⇒ waited=false 而 r[0..] 已齐全。上限抬到 3000（按最坏 tick 周期折算约 89s），仍在
+    // 单跑 180s 宿主超时之内；判据其余不变。
+    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(3_000)));
     let _rel0 = sched::reap_released();
     let _ = sched::terminate_task(g);
     let drained = crate::ktests::common::drain_reap_for(g);

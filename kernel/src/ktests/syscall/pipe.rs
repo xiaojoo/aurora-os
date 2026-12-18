@@ -101,16 +101,29 @@ static WAKE_GEN: AtomicU32 = AtomicU32::new(0);
 static WAKE_DONE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "pipe")]
 static WAKE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "pipe")]
+static WAKE_CODE: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(feature = "pipe")]
 fn pipe_wake_worker() -> ! {
     let id = pipe::PipeId { slot: WAKE_SLOT.load(Ordering::Acquire), gen: WAKE_GEN.load(Ordering::Acquire) };
     WAKE_ARMED.store(true, Ordering::Release);
-    let condition = crate::sync::wait_queue(8).is_some_and(|q| {
-        q.wait_while_until(8, || pipe::read_ready(id),
-            crate::tsc::now().wrapping_add(crate::clock::window_cycles(1_000)))
-            == Ok(crate::sync::WaitOutcome::Condition)
-    });
+    // 修复㉒：worker 的时限缩到 500（外层 1000），保证它先于外层收场；同时把等待结局记下来，
+    // 万一再红能分辨是槽满/未安装/超时，而不是只看一个 false。
+    let condition = match crate::sync::wait_queue(8) {
+        None => { WAKE_CODE.store(2, Ordering::Release); false }
+        Some(q) => {
+            let r = q.wait_while_until(8, || pipe::read_ready(id),
+                crate::tsc::now().wrapping_add(crate::clock::window_cycles(500)));
+            WAKE_CODE.store(match r {
+                Ok(crate::sync::WaitOutcome::Condition) => 1,
+                Ok(crate::sync::WaitOutcome::TimedOut) => 3,
+                Err(crate::sync::WaitError::NoCapacity) => 4,
+                Err(crate::sync::WaitError::NotInstalled) => 5,
+            }, Ordering::Release);
+            r == Ok(crate::sync::WaitOutcome::Condition)
+        }
+    };
     WAKE_DONE.store(condition, Ordering::Release);
     crate::sched::finish_current();
     crate::sched::yield_now();
@@ -119,27 +132,59 @@ fn pipe_wake_worker() -> ! {
 
 #[cfg(feature = "pipe")]
 pub fn t_pipe_wake() -> bool {
+    use crate::arch::x86_64::apic;
     crate::sched::init_boot_task();
     let id = match pipe::create(false) { Ok(v) => v, Err(_) => return false };
+    let was_running = apic::timer_running();
+    if !was_running {
+        if crate::clock::current().is_none() { crate::calibrate_clock_once(); }
+        apic::timer_start().ok();
+    }
     WAKE_SLOT.store(id.slot, Ordering::Release);
     WAKE_GEN.store(id.gen, Ordering::Release);
     WAKE_DONE.store(false, Ordering::Release);
     WAKE_ARMED.store(false, Ordering::Release);
-    let worker = match crate::sched::spawn(pipe_wake_worker) { Ok(v) => v, Err(_) => return false };
+    WAKE_CODE.store(0, Ordering::Release);
+    let worker = match crate::sched::spawn(pipe_wake_worker) {
+        Ok(v) => v,
+        Err(_) => {
+            if !was_running { apic::timer_stop().ok(); }
+            let _ = pipe::release(id, End::Read);
+            let _ = pipe::release(id, End::Write);
+            return false;
+        }
+    };
     let mut spins = 0u32;
     while !WAKE_ARMED.load(Ordering::Acquire) && spins < 1_000_000 {
         crate::sched::yield_now();
         spins += 1;
     }
     let wrote = pipe::write(id, End::Write, &[0x5a]) == Ok(WriteOutcome::Written(1));
-    let _ = crate::sched::wait_for_task(worker, crate::clock::window_cycles(1_000));
+    // 修复㉒（2026-12-18，run 50266528389）：旧写法在启动上下文中裸调 wait_for_task（不开
+    // 中断窗口）且与 worker 自身 1000 周期上限同刻度；负载宿主上两者同时到点，外层先
+    // terminate 掉还没写 WAKE_DONE 的 worker ⇒ 条件唤醒=false，且把阻塞任务留在队里。
+    // 改为开中断轮询 WAKE_DONE / worker 收工（tick 让 worker 跑完条件等待），worker 自身
+    // 时限缩到 500，保证它先于外层 1000 收场；不再阻塞启动任务。
+    let t0 = crate::tsc::now();
+    while !WAKE_DONE.load(Ordering::Acquire)
+        && !matches!(crate::sched::state_of(worker),
+            crate::sched::TaskState::Done | crate::sched::TaskState::Free)
+        && crate::tsc::now().wrapping_sub(t0) < crate::clock::window_cycles(1_000)
+    {
+        apic::with_interrupts(|| crate::tsc::spin(20_000));
+    }
     if !matches!(crate::sched::state_of(worker),
         crate::sched::TaskState::Done | crate::sched::TaskState::Free)
     {
         let _ = crate::sched::terminate_task(worker);
     }
     let _ = crate::ktests::common::drain_reap_for(worker);
+    if !was_running { apic::timer_stop().ok(); }
     let done = WAKE_DONE.load(Ordering::Acquire);
+    if !done {
+        crate::log_warn!("pipe-wake-diag: code={} state={:?} spins={}",
+            WAKE_CODE.load(Ordering::Acquire), crate::sched::state_of(worker), spins);
+    }
     let mut b = [0u8; 1];
     let read = pipe::read(id, End::Read, &mut b) == Ok(ReadOutcome::Data(1)) && b[0] == 0x5a;
     let _ = pipe::release(id, End::Read);

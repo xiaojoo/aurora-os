@@ -42235,3 +42235,28 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 本地 TCG：check 56/56 RC=0；默认 PASS 8.7s（run-274635，109/109）；handles PASS 19.2s（run-274636：
   增量=24274us 区间=[10000..44233]us 窗口=77166973 cycles，判据=true，t_clock_uptime ok，167/167）。
 - 待：推送修复⑱并等 CI 127/127 → 实创 v0.1.0-alpha tag 收口阶段 0。
+
+## 2026-12-18 dc93d96 run 50266528389：122/5 定因（修复⑲⑳㉑㉒㉓）
+
+- 50266528389（push @dc93d96）=122 符合 / 5 不符；artifact qemu-matrix-logs 已核对 run-020/039/065/105/126。上一轮 3 个
+  t_clock_uptime 红行全消。5 个新红全为负载宿主上的时序窗 / 单跑预算，不是功能回归。
+- 定因⑮（网卡第一帧 FAIL35，run-065）：t_release_host_lifetime host_terminated=true resumed=true；BSP 看到 REAP_YIELD_HIT
+  后被换下，宿主自己走完 release_host_exit 并置 resumed，随后 terminate 成功。resumed 已是持袋期未杀的见证，旧
+  !host_terminated 假红。修复⑲ sched.rs：ok 去掉 !host_terminated，保留 entered && resumed && drained 与基线。
+- 定因⑯（split OOM FAIL35，run-020）：t_elf_load_run served=32 loops=Some(0)；served 在 syscall 入口 +1，用户态写 loops
+  要等 iretq，旧补读是关中断/timer 停后的固定 2M 自旋（≈0.7ms<tick）。修复⑳ elf.rs：timer_stop 移到 loops 结算后；
+  loops==Some(0) 时最多 8 轮开中断等待 window_cycles(2) + 重读，仍按原判据判红。
+- 定因⑰（FS-03 FAIL35，run-105）：t_syncprobe 的 waited=false（raw 16 项/base_ok 全符）；外层 wait_for_task 1000
+  周期≈30s 在负载宿主（整段 ktests 71s vs 29s）先到点杀 worker。修复㉑ sync.rs：外层上限 1000→3000（≈89s）。
+- 定因⑱（S5 init FAIL35，run-126）：t_pipe_wake 写=true 条件唤醒=false 读回=true，随后 9 条 blocked task 残留；旧 main
+  裸调 wait_for_task（不开中断）与 worker 1000 周期同刻到点，外层 terminate 掉未写 WAKE_DONE 的 worker。修复㉒
+  pipe.rs：确保 timer；worker 时限 500 并记 WAKE_CODE；main 改有界开中断轮询 WAKE_DONE/Done|Free（1000），超时才
+  terminate+drain；失败打 pipe-wake-diag，成功日志/判据不变。
+- 定因⑲（S1句柄世代不校验必须红 CONTENT-MISMATCH(rc=-1)）：实为 HANG——artifact run-039.log 用时 180.1s（预算恰好
+  180s），141 条全 ok 后停在 next t_syncprobe，尚未跑到 t_handle_is_live（0x5dd）；run-040 是 close-used 负样本正常。
+  修复㉓ s1.yml：qemu-matrix 单跑 --timeout 180→300，job timeout-minutes 180→240。
+- 本地 TCG：check 56/56 RC=0；split PASS 7.2s（run-274643，loops=Some(28)，109/109）；fs-open PASS 22.6s（run-274644，
+  syncprobe 判据=true，199/199）；a3-shell,fs-rw,pipe PASS 40.1s（run-274645，pipe-wake true，212/212）；virtio-net
+  PASS 7.3s（run-274646，host-race 正常，115/115）；handles PASS 19.3s（run-274647，167/167）；负样本 higen 仍正确
+  FAIL rc=35 20.1s（run-274648，t_handle_is_live failed，176/177）。
+- 待：推送修复⑲-㉓并等 CI 127/127 → 实创 v0.1.0-alpha tag 收口阶段 0。
