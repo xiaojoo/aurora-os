@@ -776,7 +776,8 @@ fn t_virtio_two() -> bool {
     let rb = virtio::read_block_at(1, 1, &mut back).is_ok() && back == src;
     let wr_ok = wrote && rb;
     // MSI-X 必须按槽走：对第 1 台编队列表、真读、收得到（§372 的"MSI-X 只对第 0 台"在此关掉）。
-    let msix_ok = match virtio::msix_probe_at(1) {
+    let probe = virtio::msix_probe_at(1);
+    let msix_ok = match &probe {
         // `calls > 0` 是前提：0==0 会让"根本没投递"看起来像"收到并认领了"。
         Ok(p) => p.calls > 0
             && p.claims == p.calls
@@ -785,6 +786,16 @@ fn t_virtio_two() -> bool {
             && p.qvector_back == p.entry as u16,
         Err(_) => false,
     };
+    // 失败时把探针现场打全（修复㉕同批）：只打 msix=false 时，下一次偶发无法自归因。
+    if !msix_ok {
+        match &probe {
+            Ok(p) => crate::log_info!(
+                "vblk2-msix-diag: 到过={} 认领={} 旗子={} 读盘={} 交队列读回={:#x} 条目={} 等了={} 轮",
+                p.calls, p.claims, p.flag_seen, p.content_ok, p.qvector_back, p.entry, p.waited
+            ),
+            Err(e) => crate::log_info!("vblk2-msix-diag: 探针没跑起来 {:?}", e),
+        }
+    }
     crate::log_info!(
         "vblk2: 判据 台数={} bdf0={} bdf1={} 容量0={} 容量1={} 图案对={} 写读回={} 队列={} msix={}",
         n,

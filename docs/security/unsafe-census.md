@@ -5,7 +5,14 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 666 处。U1 146 · U2 158 · U3 2 · U4 76 · U5 233 · U6 51
+总计 667 处。U1 147 · U2 158 · U3 2 · U4 76 · U5 233 · U6 51
+
+> **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
+> 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
+> 收进环外叶模块的理由与第二十八片 `sync -> instructions` 相同：`diagnostics`（串口行锁）与
+> `driver`（virtio MSI-X 旗子等待）的有界等待要周期读数，而 `diagnostics/driver -> time/arch`
+> 是 ADR-044 棘轮钉死的环内边，直接调 `time::tsc` 首版实测撞红（35>32、5>3、59>56、21>19）。
+> 对账：666+1=667、U1 146+1=147。
 
 > **2026-12-16（内核警告清零）：** `memory/mm` 4 处 `unsafe { &raw const __text_* }` 去掉冗余 unsafe 块
 > （U2 67 → 63），`sync/mod` `OpenSpinLock::drop` 的原子 store 不再包 unsafe（U4 5 → 4）；
@@ -345,15 +352,24 @@ ADR-250 新增的 512 字节 `IMG` 同样只在 `t_cache_invalidate_inflight` �
 
 ### instructions
 
-4 处（第二十一片新增，第二十八片从 `arch/x86_64/instructions.rs` 挪到 crate 根）。
-全文件就是四条 `pub fn`，一条指令一个：
+5 处（第二十一片新增，第二十八片从 `arch/x86_64/instructions.rs` 挪到 crate 根；
+2026-12-18 修复㉕㉖新增 `rdtsc`，ADR-079 补记六）。
+全文件就是五条 `pub fn`，一条指令一个：
 
 ```rust
 pub fn cli()      { unsafe { asm!("cli",  options(nomem, nostack)) } }   // 57  ①
 pub fn sti()      { unsafe { asm!("sti",  options(nomem, nostack)) } }   // 67  ②
 pub fn hlt()      { unsafe { asm!("hlt",  options(nomem, nostack)) } }   // 77  ③
 pub fn cli_hlt()  { unsafe { asm!("cli", "hlt", options(nomem, nostack)) } }  // 87  ④
+pub fn rdtsc()    { unsafe { asm!("rdtsc", lateout("eax") lo, lateout("edx") hi, options(nomem, preserves_flags)) } }  // ⑤
 ```
+
+⑤ `rdtsc` 只读时间戳计数器：不访问内存、不改条件码、不动栈。`nomem` + `preserves_flags`，
+**不**标 `readonly`/`pure`——TSC 每次读都不同，标了 LLVM 会把两次读数合并（理由全文见
+`time/tsc.rs` 头注，两处实现刻意同形）。它不序列化，调用方只把它用在有界等待的周期读数
+（`diag/serial.rs` 行锁、`driver/virtio.rs` MSI-X 旗子），不拿它当严格序量具。
+收进本模块的理由与㉘片相同：`diagnostics/driver -> time/arch` 是 ADR-044 棘轮钉死的
+环内边，直接调 `time::tsc` 首版实测撞红；本模块只依赖 `core`，是环外单向边。
 
 **为什么这三条是"安全函数"而不是 `unsafe fn`**：它们都只动 `EFLAGS.IF` 或让出 CPU，
 不读写调用方的内存、不改栈、不需要任何指针前提。危险的从来不是"执行 cli"，

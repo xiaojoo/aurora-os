@@ -393,7 +393,10 @@ U2 = 10
 # `&[*const MemmapEntry]`，由禁改区 `mm` 定死"。但形状动不了不等于解引用动不了——
 # `PtrArray::new(slice.as_ptr(), slice.len())` 只存值不解引用，把"元素是指针、
 # 长度由响应给出、内存在内核生命周期内稳定"收进第二十七片那个类型即可。
-total = 666
+# 2026-12-18 修复㉕㉖（ADR-079 补记六）：+instructions U1 4 → 5（rdtsc，只读时间戳计数器，
+# nomem + preserves_flags）。diagnostics/driver 的有界等待要周期读数，走环外叶模块
+# 不撞 ADR-044 棘轮（首版直调 time::tsc 实测撞红）。对账：666+1=667、U1 146+1=147。
+total = 667
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -439,7 +442,8 @@ total = 666
 # 对账：783+1=784、U6 44+1=45。
 # 2026-12-07 ADR-406：+user/mlprobe U1 3、U5 1（int 0x80 与两处自跳转）。
 # 对账：833+4=837、U1 148+3=151、U5 188+1=189。
-U1 = 146
+# 2026-12-18 修复㉕㉖（ADR-079 补记六）：+instructions U1（rdtsc）。对账：146+1=147。
+U1 = 147
 # 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
 # 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
 # 对账：832+1=833、U2 198+1=199。
@@ -467,12 +471,17 @@ U2 = 2
 
 [modules."instructions"]
 # ADR-760 第二十一片新增，第二十八片从 `arch/x86_64/` 挪到 crate 根：
-# 三条"不碰内存"的指令各包一次。这 4 处是**唯一来源**——调用点从此不写 unsafe，
+# "不碰内存"的指令各包一次。这些是**唯一来源**——调用点从此不写 unsafe，
 # 而且这个文件可以被 miri/评审用一分钟看完（它没有状态、没有锁、没有指针）。
 # 挪位置不是洁癖：`sync` 是最底层模块之一，它自旋窗口的 `sti`/`cli` 调不了 `arch`
 # （`arch` 依赖 `sync`，成环），只能自己写 `asm!`。本模块不依赖任何东西（只有 `core`），
 # 所以 `sync -> instructions` 是环外单向边。
-U1 = 4
+# 2026-12-18 修复㉕㉖（ADR-079 补记六）：4 → 5，新增 `rdtsc`（只读时间戳计数器，
+# `nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
+# 指针来源/地址范围/对齐/生命周期：无——不访问内存。并发：无共享状态。
+# 上下文：任意（与 cli/sti 不同，rdtsc 不改 IF）。不变量由调用点保证：
+# 只把它用在有界等待的周期读数，不拿它当严格序量具（序列化边界见 time/tsc.rs 头注）。
+U1 = 5
 
 [modules."arch/x86_64/cpu"]
 U1 = 5

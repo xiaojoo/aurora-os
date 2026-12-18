@@ -1,4 +1,5 @@
-//! 三条"不碰内存"的指令：`cli` / `sti` / `hlt`（ADR-760 第二十一片）。
+//! 四条"不碰内存"的指令：`cli` / `sti` / `hlt` / `rdtsc`（ADR-760 第二十一片；
+//! `rdtsc` 为 2026-12-18 修复㉕㉖新增，见 ADR-079 补记六）。
 //!
 //! ## 为什么把它们包成**安全函数**
 //!
@@ -85,4 +86,41 @@ pub fn hlt() {
 pub fn cli_hlt() {
     // SAFETY: 两条指令都不访问内存、不动栈；它们之间不存在 Rust 层面的插入点。
     unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+}
+
+/// 读时间戳计数器（`rdtsc`）。修复㉕㉖（ADR-079 补记六）新增。
+///
+/// ## 为什么在这里，而不是让调用方去调 `time::tsc::now()`
+///
+/// `diagnostics`（串口行锁）与 `driver`（virtio MSI-X 旗子等待）都需要一个
+/// **周期计数**来做有界等待，但 `diagnostics -> time` / `driver -> time` /
+/// `-> arch` 都是 ADR-044 棘轮钉死的**环内边**——每加一处站点就红。
+/// 本模块不依赖任何东西（只有 `core`）、不在任何环里，所以
+/// `diagnostics -> instructions` / `driver -> instructions` 是环外单向边，
+/// 与第二十八片 `sync -> instructions` 是同一条判断。
+///
+/// ## 与 `time::tsc::now()` 的关系
+///
+/// 指令语义完全相同（`nomem` + `preserves_flags`，**不**标 `readonly`/`pure`——
+/// TSC 每次读都不同，标了 LLVM 会把两次读数合并；理由全文见 `time/tsc.rs`）。
+/// `time::tsc` 仍是**量具**（阶段打点、P 系列）的唯一来源；本函数只服务
+/// "环内模块要一个不新增环内站点的周期读数"这一种调用点。两处实现刻意同形，
+/// 改一处要同步另一处（`check` 的 unsafe 白名单两边都登记）。
+///
+/// **不序列化**：`rdtsc` 不是 load/store 序列化指令，乱序窗口见 `time/tsc.rs`
+/// 头注。调用方只把它用在"两侧有 IO 或自旋循环"的边界上，不拿它当严格序的量具。
+#[inline]
+pub fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: rdtsc 只读时间戳计数器，不访问内存、不改条件码，也不需要栈。
+    unsafe {
+        core::arch::asm!(
+            "rdtsc",
+            lateout("eax") lo,
+            lateout("edx") hi,
+            options(nomem, preserves_flags)
+        );
+    }
+    ((hi as u64) << 32) | lo as u64
 }

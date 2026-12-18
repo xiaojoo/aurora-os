@@ -1700,11 +1700,19 @@ pub struct MsixProbe {
     pub claims: usize,
     pub content_ok: bool,
     pub flag_seen: bool,
-    /// 读完之后为那一发旗子等了多久（自旋轮数）。0 = 立刻看到；上限是 200,000 轮。
+    /// 读完之后为那一发旗子等了多久（自旋轮数）。0 = 立刻看到；等待上限是
+    /// `MSIX_WAIT_CYCLES`（20e9 TSC 周期，2GHz 保守折算 ≈10 秒）。修复㉕：
+    /// 旧固定 200,000 轮在共享 KVM 宿主暂停 vCPU 数秒时把正常中断判成"没到"
+    /// （grind 试跑 #1 shard9 run-110 `t_virtio_two` msix=false 即此形；
+    /// run #187 实测单次停顿 ≈2.8s）。见 ADR-079 补记六。
     pub waited: u32,
 }
 
 static MSIX_FLAG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// MSI-X 旗子等待上限（TSC 周期）：20e9 按 2GHz 保守折算 ≈10 秒。修复㉕，
+/// 理由与取值见 `MsixProbe::waited` 的文档与 ADR-079 补记六。
+const MSIX_WAIT_CYCLES: u64 = 20_000_000_000;
 
 /// 顶半：只立旗与记一笔，**不**在里头发命令，也不在里头发结论——
 /// 认领与否由 `used.idx` 的读数决定（AHCI 那格的递归教训在这里同一形状适用）。
@@ -1816,9 +1824,16 @@ pub fn msix_probe_at(i: usize) -> Result<MsixProbe, VirtioError> {
         let mut buf = [0u8; 512];
         let r = crate::arch::x86_64::apic::with_interrupts(|| read_block_at(i, 0, &mut buf));
         let mut waited = 0u32;
-        while !MSIX_FLAG.load(Ordering::Acquire) && waited < 200_000 {
+        // 修复㉕：等待上限从固定 200k 轮改为 20e9 TSC 周期（2GHz 保守折算 ≈10 秒，
+        // 与 smp::ap_deadline_cycles 的未标定退路同值）。宿主把 QEMU 的 vCPU 线程换下时，
+        // 中断投递会迟到数秒；轮数计数保留作现场读数。周期读数走环外叶模块
+        // instructions::rdtsc——driver -> time/arch 是 ADR-044 棘轮钉死的环内边（ADR-079 补记六）。
+        let t0 = crate::instructions::rdtsc();
+        while !MSIX_FLAG.load(Ordering::Acquire)
+            && crate::instructions::rdtsc().wrapping_sub(t0) < MSIX_WAIT_CYCLES
+        {
             core::hint::spin_loop();
-            waited += 1;
+            waited = waited.saturating_add(1);
         }
         let (c1, k1) = ctx.irq_counts(h).map_err(VirtioError::Ctx)?;
 

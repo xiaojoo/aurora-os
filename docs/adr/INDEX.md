@@ -736,5 +736,5 @@
 | 759 | ADR-759：auicalc 重绘路径补上 va>0 守卫——ADR-620 原则在写侧的漏网补全 | 已采纳（2026-12-14；依据=把 ADR-620 已裁决的守卫原则应用到 ADR-630 新增代码漏掉的位置，不新增语义；证据 run-26021/26122/25883 与符号化，实测读数见 §实测结果） | [ADR-759-auicalc重绘补va守卫.md](ADR-759-auicalc重绘补va守卫.md) |
 | 760 | ADR-760：把共享状态放进它自己的锁里 —— unsafe 收拢的第一手段，与分期边界 | 已采纳（2026-12-14；`check 56/56`，首片 `filesystem/block_notify` U4 2 → 0） | [ADR-760-共享状态放进它自己的锁里-unsafe收拢第一手段.md](ADR-760-共享状态放进它自己的锁里-unsafe收拢第一手段.md) |
 | 761 | ADR-761：抢占换人先快照后放锁；CI 矩阵三处偶发按主流判据收口 | 已采纳（2026-12-16；CI run 49843691693 取证；本地默认档 PASS、风暴跑 raise=26293） | [ADR-761-抢占换人快照与CI矩阵偶发收口.md](ADR-761-抢占换人快照与CI矩阵偶发收口.md) |
-| 762 | ADR-762：syzkaller 上线路线 —— 描述文件、执行器与 QEMU 驱动分期 | 草案（2026-12-18，阶段 1 开工；P0-P3 全部未实现） | [ADR-762-syzkaller上线路线草案.md](ADR-762-syzkaller上线路线草案.md) |
-| 763 | ADR-763：Linux ABI 子集 —— 复刻 Linux syscall 语义，目标未修改静态二进制 | 方向已裁决（2026-12-18 使用者选定复刻 Linux 语义；L0-L4 实施计划草案，代码未实现） | [ADR-763-LinuxABI子集复刻Linux语义.md](ADR-763-LinuxABI子集复刻Linux语义.md) |
+| 762 | ADR-762：syzkaller 上线路线 —— 描述文件、执行器与 QEMU 驱动分期 | 已起草（2026-12-18，阶段 1 开工；P0-P3 全部未实现） | [ADR-762-syzkaller上线路线草案.md](ADR-762-syzkaller上线路线草案.md) |
+| 763 | ADR-763：Linux ABI 子集 —— 复刻 Linux syscall 语义，目标未修改静态二进制 | 已采纳（方向裁决 2026-12-18 使用者选定复刻 Linux 语义；L0-L4 实施计划草案，代码未实现） | [ADR-763-LinuxABI子集复刻Linux语义.md](ADR-763-LinuxABI子集复刻Linux语义.md) |

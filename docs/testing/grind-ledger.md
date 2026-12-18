@@ -15,8 +15,13 @@
 | 日期 | run id | commit | 次数 | 结果 | streak（截至本行） | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 2026-12-18 | 50291987981 | 9306608 | 1 | 127/127 | 1 | 阶段 0 收口跑（§三十四），计入 streak 起点 |
+| 2026-12-18 | 50306980414（shard9/10） | 77db082 | 0 | 2 红 | 0 | 试跑 #1：shard9 `t_virtio_two` msix=false、shard10 `t_serial_atomic` 超时=2；任何红即重置（§三十六，修复㉕㉖） |
 
 ## campaign 记录
 
-- **试跑 #1（计划）**：grind workflow_dispatch，count=20，max_parallel=10，
-  commit=待定（本文件同批提交）。结果待登记。
+- **试跑 #1（进行中）**：grind workflow_dispatch，count=20，max_parallel=10，
+  commit=`77db082`，campaign run=`50306980414`（2026-12-18T13:39:34Z 触发）。
+  已收：shard9 红（`t_virtio_two` msix=false，run-110）、shard10 红（`t_serial_atomic`
+  超时=2 取锁=94<96，run-072）；其余 18 shard 仍在跑。定因与修复㉕㉖见执行记录 §三十六。
+- **试跑 #2（计划）**：修复批 commit 上 count=20、max_parallel=10；待试跑 #1 收齐统计后触发。
+  全绿则与使用者确认扩量到 200。

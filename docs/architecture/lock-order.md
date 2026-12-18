@@ -244,7 +244,9 @@ A 等 B 的回执，B 等 A 放锁 ⇒ 互等到 SHOOTDOWN_DEADLINE_CYCLES（≈
 - 等待循环本身（`mm.rs:1341-1360`）**零锁**：只有 `SD_*` 原子、`is_online`（原子 load）、
   `rdtsc`、`spin_loop`；它**持着 VMM(20)** 且因此 IF=0，上界 `SHOOTDOWN_DEADLINE_CYCLES`。
 - 处理方 `shootdown_self` 无锁（本页"处理方不得取任何锁"那条规则的对象）。
-- 超时出口：`acquire_line` 的行锁**有界**（`LINE_WAIT_MAX = 2_000_000` 次自旋后照样打并计 `TIMEOUTS`）；
+- 超时出口：`acquire_line` 的行锁**有界**（等待上限 `LINE_WAIT_CYCLES = 20e9` TSC 周期，
+  2GHz 保守折算 ≈10 秒，周期读数走环外叶模块 `instructions::rdtsc`；到期照样打并计 `TIMEOUTS`。
+  2026-12-18 修复㉖前为固定 `LINE_WAIT_MAX = 2_000_000` 次自旋，grind 试跑 #1 shard10 证其在共享 KVM 宿主下假红，见 ADR-079 补记六）；
   每字节 UART 等待**有界**（`1_000_000` 次后丢字节）；`serial::recent_tail` 的环是**原子数组、没有锁**；
   `ahci.rs` **零 `.lock()`**，完成等待按 `clock::hz()`、`start_port` 走 `wait_ms`（TSC 有界）、
   `recover` 有 `RETRY_BUDGET`；连 `IrqSpinLock::lock` 自己都有 `LOCK_WATCHDOG_CYCLES` 兜底升 L4。

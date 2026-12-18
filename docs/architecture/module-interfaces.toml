@@ -712,15 +712,15 @@ module_id = "instructions"
 owner = "arch"
 layer = "core"
 source_modules = ["instructions"]
-public_api = ["instructions::cli", "instructions::cli_hlt", "instructions::hlt", "instructions::sti"]
-allowed_callers = ["arch", "integration", "sync"]
+public_api = ["instructions::cli", "instructions::cli_hlt", "instructions::hlt", "instructions::rdtsc", "instructions::sti"]
+allowed_callers = ["arch", "diagnostics", "driver", "integration", "sync"]  # 2026-12-18 修复㉕㉖：diagnostics/driver 的有界等待要周期读数，走环外叶模块不撞 ADR-044 棘轮（ADR-079 补记六）
 dependencies = []
 forbidden_dependencies = ["storage", "display", "input", "sched", "network", "sync", "memory", "driver", "diagnostics", "time", "boot"]
 known_violations = []
 context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP"]
 error_classes = ["A"]
 resource_ownership = "无自有资源：不分配、不映射、不注册，也不读写任何内存。"
-error_policy = "无失败路径：四条都是无条件执行的单指令（`cli_hlt` 是两条）。"
+error_policy = "无失败路径：五条都是无条件执行的单指令（`cli_hlt` 是两条；`rdtsc` 只读计数器）。"
 unsafe_scope = ["instructions:U1"]
 test_targets = []
 status = "已落地"
@@ -973,7 +973,7 @@ public_api = [
 ]
 allowed_callers = ["diagnostics", "integration", "sched", "storage", "network", "display"]
 dependencies = [
-  "sync","arch", "boot", "irq", "memory", "network", "pci", "time", "once"]
+  "sync","arch", "boot", "instructions", "irq", "memory", "network", "pci", "time", "once"]  # 2026-12-18 修复㉕：msix 旗子等待的周期读数走环外叶模块（ADR-079 补记六）
 forbidden_dependencies = ["storage"]
 known_violations = []
 context = ["KERNEL"]
@@ -1219,7 +1219,7 @@ public_api = [
   "state_store::MAX_FRAMES",
 ]
 allowed_callers = ["arch", "boot", "display", "input", "integration", "memory", "sched", "sync", "testing", "time"]
-dependencies = ["arch", "driver", "irq", "memory", "pci", "port", "time"]  # 二十九：端口 I/O
+dependencies = ["arch", "driver", "instructions", "irq", "memory", "pci", "port", "time"]  # 二十九：端口 I/O；2026-12-18 修复㉖：行锁等待的周期读数走环外叶模块（ADR-079 补记六）
 forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP", "PANIC"]

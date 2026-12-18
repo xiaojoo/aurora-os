@@ -42285,3 +42285,18 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - ADR-762 syzkaller 路线草案（P0-P3 未实现）；ADR-763 Linux ABI 方向已裁决（L0-L4 计划，代码未实现）；
   INDEX 登记。check 56/56 RC=0。
 - 待：grind 试跑 #1（20 次）→ 统计偶发率 → 全绿确认扩量 200 / 有红定因修复重跑。
+
+## 2026-12-18 试跑 #1 红行定因 + 修复㉕㉖（§三十六）
+
+- grind 试跑 #1（50306980414 @77db082）shard9 `t_virtio_two` msix=false（run-110：旗子等待固定 200k 轮）、
+  shard10 `t_serial_atomic` 超时=2 取锁=94<96（run-072：行锁固定 2M 自旋）。均共享 KVM 宿主暂停 vCPU 数秒
+  （run #187 同形 ≈2.8s）的负载时序窗假红。
+- 修复㉕：virtio msix 旗子等待 → MSIX_WAIT_CYCLES=20e9 TSC 周期；t_virtio_two 补 vblk2-msix-diag 失败现场行。
+- 修复㉖：串口行锁等待 → LINE_WAIT_CYCLES=20e9 TSC 周期；ADR-079 语义不变（补记六），lock-order.md 同步。
+- 首版直调 time::tsc/smp 撞 ADR-044 棘轮（四条环内边站点数上涨）⇒ 改走环外叶模块 instructions::rdtsc
+  （ADR-760 二十八片同形）；module-interfaces/unsafe-whitelist(U1 4→5, total 666→667)/unsafe-census 同步登记。
+- ADR-762/763 状态词不在 check-interface-change 取值域 ⇒ 77db082 的 s1 check 会红；本批改「已起草」/
+  「已采纳（方向裁决；代码未实现）」。教训：新增 ADR 后必须重跑 check 再提交。
+- 本地：check 56/56；run-274652 serial-atomic PASS（账干净=true）；run-274653 virtio-two PASS（msix=true）；
+  run-274654 默认 PASS。streak 重置 0；待试跑 #1 收齐后在新 commit 起试跑 #2（20 次）。
+- 未验证：修复在 CI KVM 负载下的效果（以试跑 #2 为准）；试跑 #1 其余 18 shard 仍在跑。

@@ -470,7 +470,16 @@ static TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 /// L4 出口那条路：停机前说的话一行都不能丢，所以不再排队。
 static HALTING: AtomicBool = AtomicBool::new(false);
 
-const LINE_WAIT_MAX: u32 = 2_000_000;
+/// 行锁等待上限（TSC 周期）。修复㉖（grind 试跑 #1 shard10，run-072）：旧固定
+/// `LINE_WAIT_MAX = 2_000_000` 次自旋是 ~60ms 量级，而共享 KVM 宿主会把持有者
+/// vCPU 暂停数秒（smp.rs 记 run #187 实测单次停顿 ≈2.8s）——正常持有者被宿主换下，
+/// 等待方把超时账记成 `timeouts=2`、`取锁=94<96`，`t_serial_atomic` 假红。
+/// 20e9 周期按 2GHz 保守折算 ≈10 秒（与 `smp::ap_deadline_cycles` 的未标定退路同值），
+/// 不依赖已标定频率——早期启动单核时 CAS 直接成功，根本走不到等待。
+/// 周期读数走环外叶模块 `instructions::rdtsc`：`diagnostics -> time/arch` 是
+/// ADR-044 棘轮钉死的环内边，新增站点会红（ADR-079 补记六）。
+/// 等待仍然**有界**、超时仍照样打并计 `TIMEOUTS`（ADR-079 的语义不变，变的只是预算）。
+const LINE_WAIT_CYCLES: u64 = 20_000_000_000;
 
 struct LineGuard {
     held: bool,
@@ -492,7 +501,8 @@ fn acquire_line() -> LineGuard {
         LineGuard { held: false }
     } else {
         CONTENDED.fetch_add(1, Ordering::Relaxed);
-        for _ in 0..LINE_WAIT_MAX {
+        let t0 = crate::instructions::rdtsc();
+        while crate::instructions::rdtsc().wrapping_sub(t0) < LINE_WAIT_CYCLES {
             if OWNER.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 HOLDS.fetch_add(1, Ordering::Relaxed);
                 return LineGuard { held: true };
