@@ -42199,3 +42199,23 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 本地 TCG：check 56/56；handles PASS 19.8s；s2-path PASS 22.2s（命中 Free 路径）；fat32-exec PASS 20.6s
   （q2 ok va19->19）；a3-ls-deep PASS 21.7s（owait 信号涨 超时不涨）；a3-shell,fs-rw,pipe PASS 38.4s。
 - 待：推送修复⑨⑩⑪⑫并等 CI 127/127 → 实创 v0.1.0-alpha tag 收口阶段 0。
+
+
+## 2026-12-18 ebfecb0 run 50233754452：122/5 定因（修复⑬⑭⑮⑯⑰）
+
+- 50233754452（push @ebfecb0）=122 符合 / 5 不符；artifact 17206645345 已核对 run-021/074/126/127/128。修复⑨-⑫ 目标行全部转绿。
+- 定因⑩（demand-zero四路 FAIL35，run-021）：① t_user_roundtrip 里 served() 在 3 号 syscall 入口 +1，用户态写槽在 iretq 后；
+  固定 2M 自旋短于 tick，读回 0xDEADBEEF；② demand-zero(P5) 输家还帧=0：race-demand-zero 注入窗 20k 圈≈1ms 在负载 CI 太短。
+  修复⑬ ktests/syscall/user.rs：窗口条件并入 read_slot(SLOT_UNKNOWN)==Some(E_INVALID)；修复⑮ memory/mm.rs：注入窗抬到 2_000_000 圈。
+- 定因⑪（投递三层 FAIL35，run-074 irq-affinity-probe）：t_cross_cpu_lock_contention unlocked_lost=0 wait_events=3874——
+  AP 报到后各自开跑，无统一起跑牌；修复⑭ smp.rs 新增 RACE_GO 牌（有界自旋，不增 arch->time 站点），run_phase 收齐 ENTERED 后放行。
+- 定因⑫（S5 init run-126 / AuroraFS run-128 FAIL35）：t_fs_open_ring3 1.6e9 cycles≈640ms 被抢占吃穿（rounds=485/1244，
+  served=34 回收=true 但 in_window=false）；修复⑯ fs_open.rs 窗口抬到 8e9 cycles≈3.2s，DONE 仍硬判据。
+- 定因⑬（S5长压力 CONTENT-MISMATCH33，run-127）：8068/10000 NOOP 后 shell 打 (timeout)，无 stress 行；shell stress 等待
+  900_000ms 到点；修复⑰ shell registry.rs 抬到 1_800_000ms、aurora.py 宿主超时 max(timeout,1500)→max(timeout,2100)，
+  重建 kernel/fixtures/shell.elf（及 initramfs-product.cpio）。
+- 本地 TCG：check 56/56 RC=0；race-demand-zero PASS 12.2s（run-274631：slots[2]=E_INVALID，输家还帧=3，unlocked_lost=7088，
+  wait_events=1056，109/109）；irq-affinity-probe PASS 7.4s（run-274632：unlocked_lost=10212 wait_events=3518）；
+  fs-open,aurorafs-ro PASS 36.4s（run-274633：t_fs_open_ring3 ok）；a3-shell,fs-rw,pipe PASS 39.7s（run-274634：212/212）；
+  build a3-shell,fs-rw,pipe,s5-stress 编译通过。
+- 待：推送修复⑬-⑰并等 CI 127/127 → 实创 v0.1.0-alpha tag 收口阶段 0。

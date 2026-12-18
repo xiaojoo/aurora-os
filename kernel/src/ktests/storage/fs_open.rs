@@ -818,7 +818,11 @@ fn t_fs_open_ring3() -> bool {
         // ~150 字节取证日志（115200 8N1 ≈ 13 ms/行），任何让 `.ktests` 布局变一点、多打
         // 两行的构建都会把它顶红（ADR-131 补记第三轮实测；A4 加 procinfo 用例后复现，1/1）。
         // 放宽到 1.6×10^9（≈640 ms）给探针留出串口预算，其它判据一个不动。
-        while crate::tsc::now().wrapping_sub(t0) < 1_600_000_000 {
+        // 修复⑯（2026-12-18，run-126/128）：负载 CI 上启动上下文被抢占，640 ms
+        // 仍可能在探针写完 DONE 之前到点（随后第二段窗口里探针才跑完，日志见
+        // served=34/回收=true 但 in_window=false）。再放宽到 8×10^9（≈3.2 s），
+        // 哨兵仍是硬判据；DONE 到了循环立刻返回，不拖慢正常跑次。
+        while crate::tsc::now().wrapping_sub(t0) < 8_000_000_000 {
             rounds += 1;
             if slot(data, fp::DONE) == fp::DONE_VAL {
                 return;

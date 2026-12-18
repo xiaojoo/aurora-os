@@ -598,7 +598,11 @@ fn cmd_run(c: &Ctx) -> bool {
         argv_bufs.get(i).and_then(|row| row.get(..argv_lens.get(i).copied().unwrap_or(0))).unwrap_or(&[])
     });
     let result = if path == b"/INIT.ELF" || is_stress_path(path) {
-        rt::exec::run_init(path, c.h, job, if is_stress_path(path) { 900_000 } else { 60_000 })
+        // 修复⑰（2026-12-18，run-127）：长压力在负载 CI 上 900 s 只跑到
+        // 8068/10000 spawn（宿主机约慢 17%），shell 先打印 (timeout) 把
+        // 行判成 CONTENT-MISMATCH。把压力档等待上界抬到 1800 s；产物仍由
+        // stress: spawns=10000 kills=1000 那行硬对账，不靠超时放水分。
+        rt::exec::run_init(path, c.h, job, if is_stress_path(path) { 1_800_000 } else { 60_000 })
     } else {
         rt::exec::run_args(path, c.h, job, 5_000, argv.get(..argc).unwrap_or(&[]))
     };

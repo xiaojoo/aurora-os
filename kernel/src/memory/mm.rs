@@ -3533,7 +3533,10 @@ pub fn demand_zero_try(cr2: u64) -> bool {
     // 让四路竞争者重叠；默认构建不睡，重叠与否由 TCG 现实时序决定。
     // 用定圈 pause 而不是 `tsc::spin`：后者会给环内 memory->time 加引用站点（棘轮只许降）。
     #[cfg(feature = "race-demand-zero")]
-    for _ in 0..20_000 {
+    for _ in 0..2_000_000 {
+        // 修复⑮（2026-12-18，run-021）：20_000 圈 pause 在负载 CI 上约 1 ms，
+        // 后到的 vCPU 仍可能错过窗口（实测 输家还帧=0）。抬到 2_000_000 圈给
+        // 宿主机调度留出数十毫秒重叠窗；只在这个测试变体里生效。
         core::hint::spin_loop();
     }
     let m = match map(VirtAddr(va), frames, PageFlags::USER_RW) {

@@ -15688,7 +15688,10 @@ def do_test(timeout: int) -> int:
 
     print("=== S5 长压力：1000次服务重启 + 10000次spawn ===")
     IMAGE.unlink(missing_ok=True)
-    s5sv, s5src, s5slog = do_run(["a3-shell", "fs-rw", "pipe", "s5-stress"], max(timeout, 1500))
+    # 修复⑰（2026-12-18，run-127）：shell 侧压力等待已抬到 1800 s（原先
+    # 900 s 在负载 CI 上只跑到 8068/10000）；宿主机超时相应抬到 2100 s，
+    # 保证先看到壳自己打印的 (timeout) 或 stress 见证行，而不是被外部杀掉。
+    s5sv, s5src, s5slog = do_run(["a3-shell", "fs-rw", "pipe", "s5-stress"], max(timeout, 2100))
     s5sm = re.search(r"stress: spawns=(\d+) kills=(\d+) procs=(\d+)/(\d+) free=(\d+)/(\d+)", s5slog)
     s5s_ok = s5sv == "PASS" and s5sm is not None
     if s5sm is not None:

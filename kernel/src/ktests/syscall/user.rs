@@ -175,7 +175,13 @@ fn t_user_roundtrip() -> bool {
     let deadline = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(5);
     apic::with_interrupts(|| {
         let t0 = tsc::now();
-        while (user::served() < 3 || user::kills() < 1)
+        // 修复⑬（2026-12-18，run-021）：`served()` 在 3 号 syscall 入口就 +1，而用户态
+        // `mov [SLOT_UNKNOWN], rax` 要等 iretq 回 ring3 才执行。CI 宿主机上若恰在这之后
+        // 被 tick 换走，旧的固定 2M 自旋（<1ms，短于 tick 周期）撑不到它回来写槽，
+        // 读到的还是初值 0xDEADBEEF。把「槽里已是 E_INVALID」并入窗口条件，中断开着
+        // 等它落笔；超时仍由 deadline 兜底，判据一格不放宽。
+        while (user::served() < 3 || user::kills() < 1
+            || user::read_slot(user::SLOT_UNKNOWN) != Some(user::E_INVALID))
             && tsc::now().wrapping_sub(t0) < deadline
         {
             tsc::spin(20_000);

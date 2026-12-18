@@ -74,6 +74,13 @@ static PHASE: AtomicUsize = AtomicUsize::new(PHASE_OFF);
 /// 每个 CPU「已进入本相位」与「已干完本相位」的回执，值就是相位号。
 static ENTERED: [AtomicUsize; cpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; cpu::MAX_CPUS];
 static DONE: [AtomicUsize; cpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; cpu::MAX_CPUS];
+/// 竞争相位（无锁/加锁）的统一起跑牌（修复⑭，2026-12-18）：AP 报到后在这里等 BSP
+/// 收齐所有 ENTERED 再放行，避免各自按 tick 醒来先后错开、整段 loop 互不重叠
+/// （run-074 实测 unlocked_lost=0）。协议与 PRINT_GO 相同，只作用于 PHASE_RACE_*。
+static RACE_GO: AtomicUsize = AtomicUsize::new(0);
+/// 等 RACE_GO 的有界自旋圈数（与 PRINT_GO_MAX 同量级；正常路径微秒级放行，
+/// BSP 超时/故障时也能自己退出，不挂死 AP）。
+const RACE_GO_MAX: u64 = 20_000_000;
 /// AP 的自检阶段：0=还没起来，1=本地定时器没走通，2=已进入等待，3=已停机。
 static AP_STAGE: [AtomicUsize; cpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; cpu::MAX_CPUS];
 /// AP 本地定时器的标定初值（把"周期是估出来的"这件事留个读数）。
@@ -637,6 +644,16 @@ fn run_race_round() {
         return;
     }
     let locked = phase == PHASE_RACE_LOCKED;
+    if phase == PHASE_RACE_UNLOCKED || locked {
+        // 修复⑭：与其它 CPU 在 GO 牌前对齐（有界，BSP 没放牌也不会挂死）。
+        // 旧形状是 AP 报到完立刻开跑，各自按本地 tick 相位差几十毫秒，
+        // 负载 CI 上可能整段 RACE_ROUNDS 都错开 ⇒ unlocked_lost=0 假红。
+        let mut spins = 0u64;
+        while RACE_GO.load(Ordering::Acquire) != phase && spins < RACE_GO_MAX {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+    }
     let mut n = 0u64;
     while n < RACE_ROUNDS {
         if locked {
@@ -874,13 +891,16 @@ fn run_phase(phase: usize, aps: &[usize]) -> Result<u64, RaceError> {
     // 相位边界处由 BSP 单点清零，此刻没有任何 CPU 在临界区里
     // （上一相位已经收齐回执，下一相位还没发布）。
     race().store(0, Ordering::Relaxed);
+    RACE_GO.store(0, Ordering::Release);
     PHASE.store(phase, Ordering::Release);
-    // 1) 等所有 AP 声称"已进入本相位"（它们会立刻开始跑，与 BSP 重叠）
+    // 1) 等所有 AP 声称"已进入本相位"（它们在 GO 牌前等，不再各跑各的）
     for &s in aps {
         if !wait_until(|| ENTERED[s].load(Ordering::Acquire) == phase, ap_deadline_cycles()) {
             return Err(ack_fail(phase, RaceError::AckTimeout));
         }
     }
+    // 修复⑭：所有 CPU 到齐后再一起开跑，保证读—磨—写窗口真的重叠
+    RACE_GO.store(phase, Ordering::Release);
     // 2) BSP 跑自己那一份
     run_race_round();
     // 3) 等所有 AP 干完——此刻才读数，否则读到的是一半
