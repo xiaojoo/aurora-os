@@ -859,6 +859,12 @@ ktest!(KT_REAP_HOST_GUARD, t_reap_host_guard);
 static HOST_RACE_VICTIM: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HOST_RACE_ENTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static HOST_RACE_RESUMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// 修复㉘（§三十九）：spawn 返回之后 BSP 才写 VICTIM 与 REAP_YIELD_PROBE，而宿主任务
+/// 随时可能被另一颗 CPU 捡走先跑——它若在 PROBE 写入**之前**走到 `release_owned` 的
+/// compare_exchange，probe 还是 0 ⇒ CAS 失败 ⇒ REAP_YIELD_HIT 永不置位 ⇒ BSP 的
+/// `entered` 等待超时后读成 false（实测 shard8 run-036：`entered=false resumed=true`，
+/// 宿主其实跑完了全程）。GO 是这道栅栏：BSP 写完两份状态再放行，宿主先等 GO。
+static HOST_RACE_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn host_race_victim() -> ! {
     loop {
@@ -868,6 +874,11 @@ fn host_race_victim() -> ! {
 }
 
 fn host_race_host() -> ! {
+    // 先等 BSP 把 VICTIM 与 REAP_YIELD_PROBE 都写进去（Acquire 与 BSP 的 Release 配对）。
+    // 每次 yield 一下，BSP 同一颗 CPU 上才有机会把 GO 置起来。
+    while !HOST_RACE_GO.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
     let victim = HOST_RACE_VICTIM.load(Ordering::Acquire);
     HOST_RACE_ENTERED.store(true, Ordering::Release);
     let _ = sched::terminate_task(victim);
@@ -894,6 +905,7 @@ fn t_release_host_lifetime() -> bool {
     sched::REAP_YIELD_HIT.store(false, Ordering::Release);
     HOST_RACE_ENTERED.store(false, Ordering::Release);
     HOST_RACE_RESUMED.store(false, Ordering::Release);
+    HOST_RACE_GO.store(false, Ordering::Release);
     let f0 = mm::free_frames();
     let va0 = mm::reservation_count();
     let st0 = crate::resource::live_of(sched::MOD_STACK_TASK);
@@ -907,13 +919,18 @@ fn t_release_host_lifetime() -> bool {
     };
     HOST_RACE_VICTIM.store(victim, Ordering::Release);
     sched::REAP_YIELD_PROBE.store(host + 1, Ordering::Release);
+    HOST_RACE_GO.store(true, Ordering::Release);
     let entered = apic::with_interrupts(|| {
         let t0 = tsc::now();
         // 确定性握手：等宿主真正走到 release_owned 的换人点（release_depth 已加、
         // 袋子已搬出且即将 yield），再动手杀宿主；只看 HOST_RACE_ENTERED 会抢跑。
+        // 修复㉘：预算 1e9 周期（2.6GHz 下 ~0.4 s）在重负载宿主上不够——同批 shard8
+        // run-036 的标定行记录过 max=10,764,376,688 cycles（~4 s 无 tick）。改成
+        // window_cycles(400)（≈3.2e10 周期，2.6GHz 下 ~12 s）；成功路径由事件唤醒，不增加耗时。
+        let budget = clock::window_cycles(400);
         while !(HOST_RACE_ENTERED.load(Ordering::Acquire)
             && sched::REAP_YIELD_HIT.load(Ordering::Acquire))
-            && tsc::now().wrapping_sub(t0) < 1_000_000_000
+            && tsc::now().wrapping_sub(t0) < budget
         {
             tsc::spin(10_000);
         }
@@ -922,8 +939,9 @@ fn t_release_host_lifetime() -> bool {
     let host_terminated = entered && sched::terminate_task(host);
     let resumed = apic::with_interrupts(|| {
         let t0 = tsc::now();
+        let budget = clock::window_cycles(400);
         while !HOST_RACE_RESUMED.load(Ordering::Acquire)
-            && tsc::now().wrapping_sub(t0) < 1_000_000_000
+            && tsc::now().wrapping_sub(t0) < budget
         {
             tsc::spin(10_000);
         }

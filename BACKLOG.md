@@ -42318,3 +42318,9 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 读数：run-274655/274657 PASS、run-274656 精确红、check 56/56。详见执行记录 §三十八。
 - 过程坑：run 与 check 并行抢 incremental 锁 → rustc ICE os error 32；清 incremental 单独重跑即绿。build 类不并行。
 - 试跑#1 已收 10 shard＝8 红（含新增 shard3/4/5），不扩量；abi 修复后触发试跑#2 验证，其余偶发逐测试根因。
+
+### §三十九 根因修复㉘㉙：host-race probe 竞态 + owait 超时计数口径（2026-12-18，用户指令「先啃 host-race / owait」）
+- ㉘ host-race：entered=false 而 resumed=true ⇒ 宿主跑完了但 BSP 没看到 HIT。根因：spawn(host) 之后才写 VICTIM/PROBE，另一颗 CPU 先跑宿主会走到 release_owned 的 CAS 而 probe 还是 0 ⇒ HIT 永不置位。修法：HOST_RACE_GO 栅栏（BSP 写完再放行，宿主先等 GO）+ 等待预算 1e9 → window_cycles(400)。负样本：去 RESUMED.store → resumed=false 红（run-274660）→ 还原绿。
+- ㉙ owait：`timeouts+0` 但 ret=0。根因：TW_TIMEOUTS 只在 drain 到期时记；wait_for_proc 的期限早退（登记前/阻塞前已到点）返回 None 不记 ⇒ 宿主停顿把 20ms 吃穿就假红（253 份日志 +1，仅 shard7 两次 +0）。修法：TW_PROC 的超时记账挪到 wait_for_proc 三条期限出口；drain 过期分支对 TW_PROC 不记。负样本：去三处记账 → 同签名红（run-274661）→ 还原 167/167 绿（run-274663）。
+- 读数：默认档 109/109（f4387f522ced）、handles 167/167（b98972b06cc0）、check 56/56。详见执行记录 §三十九。
+- 未验证：CI KVM 负载下效果；㉘ 原生竞态本地 TCG 不可复现。

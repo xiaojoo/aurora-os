@@ -2927,7 +2927,16 @@ fn task_wake_tick() -> bool {
             // 超时那条路 observed 必须是 0。写在 CAS 之后：只有真消费了才动这个槽的字段，
             // 免得把 0 写进一个已被 take 释放、甚至已被别人重新登记的槽。
             w.observed.store(0, O::Relaxed);
-            TW_TIMEOUTS.fetch_add(1, O::Relaxed);
+            // 修复㉙（§三十九）：**TW_PROC 的超时不在 drain 里记**，改由 `wait_for_proc`
+            // 在返回 None 那一刻记一次。原实现只在这里记：drain 到期叫醒记一次；但
+            // `wait_for_proc` 还有两条合法的期限早退（期限在登记前 / 登记后阻塞前就已过
+            // ——宿主停顿或 tick 抢占都把 20ms 吃穿），那两支返回 None 却不涨计数 ⇒
+            // `t_object_wait` 的「timeouts+1」假红（shard7 run-036 / run-122 两次逐字一致
+            // `ret0 timeouts+0`）。TW_TASK 仍在这里记：`wait_for_task` 的 false 分不清
+            // 超时与槽满/阻塞失败，没有调用方侧的统一出口。
+            if w.kind.load(O::Relaxed) != TW_PROC {
+                TW_TIMEOUTS.fetch_add(1, O::Relaxed);
+            }
         }
         sat_dec(&TASK_ARMED, &TW_ARMED_FLOOR);
         let gidx = w.waiter.load(O::Relaxed) as usize;
@@ -3000,11 +3009,15 @@ pub fn wait_for_proc(proc_id: u16, deadline_cycles: u64) -> Option<u32> {
     let start = crate::tsc::now();
     let deadline = start.wrapping_add(deadline_cycles);
     let me = current_id();
+    // 修复㉙：TW_TIMEOUTS 的「一次超时 = 一次计数」在这里收口（三条期限到期出口各记一次，
+    // drain 那一侧对 TW_PROC 不再记）。定义：等待以**期限到期**收场（返回 None）的次数；
+    // 槽满（TW_FULL 另有账）与 block_current 失败不算。
     loop {
         if crate::proc::proc_is_terminated(proc_id) {
             return Some(crate::proc::proc_exit_code(proc_id));
         }
         if crate::tsc::now().wrapping_sub(start) >= deadline_cycles {
+            TW_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let Some((slot, token)) = task_wait_register(TW_PROC, u32::from(proc_id), me, deadline) else {
@@ -3012,6 +3025,7 @@ pub fn wait_for_proc(proc_id: u16, deadline_cycles: u64) -> Option<u32> {
         };
         if crate::tsc::now().wrapping_sub(start) >= deadline_cycles {
             let _ = task_wait_take(slot);
+            TW_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         if crate::proc::proc_is_terminated(proc_id) {
@@ -3030,6 +3044,7 @@ pub fn wait_for_proc(proc_id: u16, deadline_cycles: u64) -> Option<u32> {
             return Some(crate::proc::proc_exit_code(proc_id));
         }
         if crate::tsc::now().wrapping_sub(start) >= deadline_cycles {
+            TW_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
             return None;
         }
     }

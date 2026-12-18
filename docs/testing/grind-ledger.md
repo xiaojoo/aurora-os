@@ -31,3 +31,5 @@
 - 已修：㉕ virtio msix、㉖ serial atomic（commit 2ab0120）；㉗ abi unmapped peek 竞态（量具等待写回见证，负样本证红，本批提交）。
 - 待修偶发：host-race entered=false / owait 超时=false / reap 窗口 tick / FAT32③ 负样本 HANG / 新增 shard3/4/5 模式（待收齐定因）。
 - **试跑 #2**：修复㉗ 上 HEAD 后触发 count=20，验证 abi 是否清零并暴露剩余模式。全绿前不扩量 200。
+
+- **修复㉘㉙（2026-12-18，本批提交）**：host-race probe 栅栏 + 预算（window_cycles(400)）；owait TW_TIMEOUTS 记账收口到 wait_for_proc。两者均带负样本证红、本地默认 109/109 + handles 167/167 复绿、check 56/56。待试跑 #3 在 CI 验证；全绿前不扩量 200。
