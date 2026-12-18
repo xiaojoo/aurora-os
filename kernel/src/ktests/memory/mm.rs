@@ -2552,8 +2552,14 @@ fn wait_sys_exit_thread() -> ! {
     // 等到等待者真的阻塞（上限硬：发令丢了也不能永远占着槽）
     let w = WAIT_WATCHER.load(core::sync::atomic::Ordering::Acquire);
     if w != u64::MAX {
+        // 修复⑫（2026-12-18）：宿主停顿会一次性吃掉几秒的 TSC。50131094721 的
+        // run-121（A3 长名行）里 timer ISR 记录到 max=7416535673 cycles（~2.86 s 无 tick），
+        // W 的 2000 ms 等待先到点、T 还没跑完 ⇒ 信号 0->0、超时 0->1 ⇒ 判据假红。
+        // 预算改用 window_cycles(400)（≈3.2e10 cycles，2.6 GHz 下 12 s 量级），
+        // W 的 ① 时限抬到 10 s；外层被测任务窗口同步抬到 window_cycles(1200)，
+        // 成功路径仍由事件唤醒，耗时不变。
         let t0 = crate::tsc::now();
-        while crate::tsc::now().wrapping_sub(t0) < 400_000_000 {
+        while crate::tsc::now().wrapping_sub(t0) < crate::clock::window_cycles(400) {
             if matches!(crate::sched::state_of(w as usize), crate::sched::TaskState::Blocked(_)) {
                 break;
             }
@@ -2606,11 +2612,12 @@ fn wait_sys_worker() -> ! {
     put(0, st0.0);
     put(1, st0.1);
     put(2, st0.2);
-    // ① 真阻塞等 T 收工（时限给足：2000 ms，远大于 T 那 5M 周期）
+    // ① 真阻塞等 T 收工（时限给足：10 s，远大于 T 的观察窗口；见 wait_sys_exit_thread
+    // 修复⑫：共享宿主可能停顿数秒，2000 ms 曾在 run-50131094721 被一次 ~2.86 s 停顿吃穿）
     f.rax = SYS_OBJECT_WAIT;
     f.rdi = hp1.0;
     f.rsi = WAIT_TERMINATED;
-    f.rdx = 2000;
+    f.rdx = 10_000;
     f.r10 = 0;
     syscall_dispatch(&mut f);
     put(3, f.rax);
@@ -2711,7 +2718,9 @@ fn t_object_wait() -> bool {
         Err(_) => { crate::log_fatal!("owait: spawn 失败"); return false; }
     };
     // 等待要有 tick 才能被唤醒（唤醒在抢占点的 need 闸之后做），所以窗口必须开着
-    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(400)));
+    // 修复⑫：工人内部 ① 的时限已抬到 10 s，主窗口同步抬到 window_cycles(1200)
+    //（8 GHz 上限假设下 12 s，2.6 GHz 实测宿主上 ~37 s），保证外层不会先收走工人。
+    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(1200)));
     let rel0 = sched::reap_released();
     let _ = sched::terminate_task(g);
     // P6c：回收变确定之后，工人可能在窗口里就已经被收掉了 ⇒ 这里再等"释放数涨"会等不到。

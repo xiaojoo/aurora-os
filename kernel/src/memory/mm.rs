@@ -656,6 +656,38 @@ fn reserved_end(va: u64) -> u64 {
     reserved_range(va).map_or(0, |r| r.1)
 }
 
+/// `[va, va+want)` 与任一已登记保留相交时，返回所有相交保留里最靠后的末（不含），否则 0。
+///
+/// **只看起点不够**（修复⑪，2026-12-18）：若候选窗的起点恰在某条保留之前、窗尾跨进
+/// 保留里，旧 `alloc_va_range_in` 只查 `reserved_end(va)==0` 且逐页 `is_mapped`（保留内
+/// 未映射页不算 busy）就放行，造出两条重叠保留。随后 drop 时 `release_va_locked`
+/// 按位图第一条包含它的保留认账，另一条永无归还机会 ⇒ 计数永久 +1。
+/// 50131094721 P7（run-102）的 `t_q2_workload_slots va23->24` 正是此形：先有 16 MiB
+/// 保留（`t_mm_huge_2m` 试探窗，基址前恰剩一页空洞），再有一个 9 页任务栈从空洞起
+/// 跨进保留，drop 时被认成 16 MiB 那条（第 335 页仍已映射，不放手）⇒ 小保留泄漏。
+fn overlap_reserved_end(va: u64, want: u64) -> u64 {
+    let st = s();
+    let Some(end) = va.checked_add(want) else { return 0 };
+    let mut skip = 0u64;
+    for w in 0..VA_BITMAP_WORDS {
+        let word = st.va_used[w];
+        if word == 0 {
+            continue;
+        }
+        for b in 0..64usize {
+            if word >> b & 1 == 0 {
+                continue;
+            }
+            let r = &va_res_slice()[w * 64 + b];
+            let r_end = r.base.saturating_add(r.len);
+            if va < r_end && r.base < end && r_end > skip {
+                skip = r_end;
+            }
+        }
+    }
+    skip
+}
+
 /// **ADR-729 打点**：`va` 落在哪条保留里（`(base, end)`）——判据要能说"谁登记了它"。
 /// 只读查询；ktests 用（不产生新的环内边）。
 pub(crate) fn reserved_span(va: u64) -> Option<(u64, u64)> {
@@ -948,6 +980,12 @@ fn alloc_va_range_in(start: u64, top: u64, pages: usize) -> Option<VirtAddr> {
         let end = reserved_end(va);
         if end != 0 {
             va = end;
+            continue;
+        }
+        // 起点不在保留里还不够：窗尾也可能跨进一条后面才开始的保留（修复⑪）。
+        let hit_end = overlap_reserved_end(va, want);
+        if hit_end != 0 {
+            va = hit_end;
             continue;
         }
         let mut busy = false;

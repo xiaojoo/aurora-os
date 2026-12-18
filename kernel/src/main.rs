@@ -1903,8 +1903,18 @@ fn park_until_init_exits(init: Option<usize>) {
                 // 就被这句 break 掉（68.1 s 收工、缺 `stress: spawns=` 行）⇒ 又成
                 // CONTENT-MISMATCH。窗口本身就是 cycles 给的上界（tsc 单调），
                 // 不再另设轮数闸；丢唤醒也仍在窗口内退出（同 4f78768 前语义）。
+                // 修复⑨（2026-12-18）：收工态可能是 Done，也可能已被 reap 回收成 Free。
+                // 50131094721 的三行 HANG（S2 PATH、S5 init、S5 stress）都是：shell 已退出、
+                // 串口已经打完 `verdict: PASS` 与回收边最后一条 `va: 保留 ... 不放手`，
+                // 但 shell 槽已在主循环再次观察前被 reap 标成 Free；这里只认 Done ⇒
+                // 空转到 window 上界（samples=1500/15000/60000 ⇒ 数十分钟），先被 harness
+                // 180s/1500s 杀掉。`stage_init_user` 的 wait_for_task 同样接受 Free
+                //（S4b-2 日志里 `状态=Free 等待收工=true`），这里与它对齐。
                 loop {
-                    if sched::state_of(g) == sched::TaskState::Done {
+                    if matches!(
+                        sched::state_of(g),
+                        sched::TaskState::Done | sched::TaskState::Free
+                    ) {
                         break;
                     }
                     if crate::tsc::now().wrapping_sub(start_cycles) >= deadline_cycles {

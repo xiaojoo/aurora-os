@@ -42180,3 +42180,22 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 本地：check 56/56 RC=0；默认 run PASS 8.3s（109/109）；handles TCG PASS 19.2s（167/167，t_clock_uptime
   增量 20836us 判 true）；a3-shell,fat32-probe TCG PASS 62.5s；s5-stress 档编译通过。
 - 待：推送修复⑥⑦⑧ 并等 CI 全绿（127/127）→ 实创 v0.1.0-alpha tag 收口阶段 0。
+
+
+## 2026-12-18 bbf03b7 run 50131094721：121/6 定因（修复⑨⑩⑪⑫）
+
+- 50131094721（push @bbf03b7）=121 符合 / 6 不符；artifact 17163590337 已核对 run-066/067/102/116/121/126/127。
+- 定因⑥（3 HANG：S2 PATH、S5 init、S5 stress）：a3-shell 收工轮询只认 TaskState::Done，shell 已退出被 reap 成
+  Free（run-116 S4b-2 状态=Free 等待收工=true）⇒ 空转到 window 上界被 harness 杀；串口都停在 verdict PASS/exit=0
+  后的 `va: 保留 ... 不放手`。修复⑨ main.rs：收工条件改 matches!(Done | Free)。
+- 定因⑦（签名包 PASS(rc=-1)）：s2-path 复用 spv/sprc 覆盖了 sig-check 的 sprc（两次 sig-check 都 PASS rc=33）；
+  修复⑩ aurora.py：s2-path 改用 s2pv/s2prc。
+- 定因⑧（P7 FAIL rc=35）：alloc_va_range_in 只查起点 reserved_end，9 页栈窗从 16MiB 保留（t_mm_huge_2m 试探窗）
+  前一页空洞起跨进保留；drop 时 release_va_locked 认成 16MiB 那条（第 335 页仍映射）⇒ 小保留泄漏 va23->24。
+  修复⑪ memory/mm.rs：overlap_reserved_end() 整窗相交检查，命中跳到最远相交末。
+- 定因⑨（A3 长名 FAIL rc=35）：run-121 timer ISR max=7416535673 cycles（~2.86s 停顿）吃穿 t_object_wait 2000ms
+  时限，信号 0->0 超时 0->1 ⇒ 阻塞=false 假红。修复⑫ ktests/memory/mm.rs：T 观察窗 window_cycles(400)、① 时限
+  10_000ms、外层窗口 window_cycles(1200)。
+- 本地 TCG：check 56/56；handles PASS 19.8s；s2-path PASS 22.2s（命中 Free 路径）；fat32-exec PASS 20.6s
+  （q2 ok va19->19）；a3-ls-deep PASS 21.7s（owait 信号涨 超时不涨）；a3-shell,fs-rw,pipe PASS 38.4s。
+- 待：推送修复⑨⑩⑪⑫并等 CI 127/127 → 实创 v0.1.0-alpha tag 收口阶段 0。

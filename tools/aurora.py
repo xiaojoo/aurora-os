@@ -15465,7 +15465,10 @@ def do_test(timeout: int) -> int:
     # S2（ADR-276）：PATH 命中独立 ELF，并把 argv[0..] 逐字交给子进程。
     print("=== S2 PATH/独立ELF/完整argv（--features s2-path）===")
     IMAGE.unlink(missing_ok=True)
-    spv, sprc, s2pathlog = do_run(["s2-path"], timeout)
+    # **不复用 `spv`/`sprc`**：它们是上面 sig-check 那格的变量，签名包行在末尾才取值；
+    # 50131094721 里 S2 PATH HANG 把 `sprc` 覆盖成 -1，连带让「签名包两份实现同答案」
+    # 显示 PASS(rc=-1)（实际两次 sig-check 都是 qemu_rc=33）。用独立名切断串账。
+    s2pv, s2prc, s2pathlog = do_run(["s2-path"], timeout)
     # **按行序判定，不按一整段连续文本**（2026-12-03 实测）。
     #
     # 旧写法要求五行在净化后的串里**紧挨着**。但 shell 打 run: /w/ECHO.ELF 时不带换行，
@@ -15480,9 +15483,9 @@ def do_test(timeout: int) -> int:
         _sp_txt = "" if _ln.startswith("[") else _ln.split("[", 1)[0]
         if _sp_pos < len(_sp_seq) and _sp_seq[_sp_pos] in _sp_txt:
             _sp_pos += 1
-    sp_ok = spv == "PASS" and _sp_pos == len(_sp_seq)
-    sp_verdict = "CONTENT-MISMATCH" if (spv == "PASS" and not sp_ok) else spv
-    sp_row_rc = 33 if sp_ok else sprc
+    sp_ok = s2pv == "PASS" and _sp_pos == len(_sp_seq)
+    sp_verdict = "CONTENT-MISMATCH" if (s2pv == "PASS" and not sp_ok) else s2pv
+    sp_row_rc = 33 if sp_ok else s2prc
     # ADR-151：低权限凭据档——同一份 argv、同一份资源，只因凭据不同而结果不同。
     # **不 unlink 镜像**：强制重建会让 AHCI/fs-open 的若干用例进入不同的盘状态
     # （实测：unlink 后 102/108，复用镜像后 108/108）。让 `ensure_image` 自己决定。
