@@ -90,11 +90,27 @@ fn t_clock_uptime() -> bool {
     let mut last_rounds: u64 = 0;
     while tries < 6 {
         tries += 1;
-        let _ = crate::arch::x86_64::apic::wait_ticks(
-            crate::arch::x86_64::apic::ticks(),
-            1,
-            clock::window_cycles(2),
-        );
+        // 修复⑱（2026-12-18，run 50253542817）：KVM 在长日志/关中断段后会把积压的 PIT
+        // tick 连续重放；只采 6 组样本时整段都可能落在重放簇里（run-031/032/109：3 发
+        // 只用 68~114 µs，6 次重采全撞上）。先等到连续 tp_cycles/2（半个 tick 周期）
+        // 没有新 tick，把积压排空；正常节拍下相邻 tick 间隔 ≈ 1 周期，必然会出现这段
+        // 静默。然后再采 3 发 tick 的窗口；若仍落在簇内（窗口 < 1 周期）照旧重试。
+        let _ = crate::arch::x86_64::apic::with_interrupts(|| {
+            let start = crate::tsc::now();
+            let mut last_n = crate::arch::x86_64::apic::ticks();
+            let mut last_t = start;
+            while crate::tsc::now().wrapping_sub(start) < clock::window_cycles(4) {
+                crate::tsc::spin(20_000);
+                let now = crate::tsc::now();
+                let cur = crate::arch::x86_64::apic::ticks();
+                if cur != last_n {
+                    last_n = cur;
+                    last_t = now;
+                } else if now.wrapping_sub(last_t) >= tp_cycles / 2 {
+                    break;
+                }
+            }
+        });
         let t0 = read_uptime();
         let w = crate::arch::x86_64::apic::wait_ticks(
             crate::arch::x86_64::apic::ticks(),

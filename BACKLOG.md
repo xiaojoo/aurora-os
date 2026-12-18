@@ -42219,3 +42219,19 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
   fs-open,aurorafs-ro PASS 36.4s（run-274633：t_fs_open_ring3 ok）；a3-shell,fs-rw,pipe PASS 39.7s（run-274634：212/212）；
   build a3-shell,fs-rw,pipe,s5-stress 编译通过。
 - 待：推送修复⑬-⑰并等 CI 127/127 → 实创 v0.1.0-alpha tag 收口阶段 0。
+
+
+## 2026-12-18 f823d16 run 50253542817：124/3 定因（修复⑱）
+
+- 50253542817（push @f823d16）=124 符合 / 3 不符；artifact 17212445908 已核对。修复⑬-⑰ 目标 5 行全绿：
+  demand-zero四路 PASS、投递三层 PASS、S5 init PASS、S5 长压力 PASS（run-127 有 stress: spawns=10000 kills=1000
+  procs=2/2 free=116988/116988）、AuroraFS PASS。
+- 定因⑭（3 行全是 t_clock_uptime 假红：帧缓冲图案与显存对账 FAIL35/run-031、显示+键盘同时开 W17 PASS35/run-032、
+  文件族 create/unlink 生命周期 FAIL35/run-109）：三次都是长日志/关中断测试后 KVM 重放积压 PIT tick；末次采样
+  窗口 181k~308k cycles 远小于 tick_period≈27M，增量 68~114us；修复⑦ 的 6 次重采（18 发 tick）整段落在重放簇内。
+- 修复⑱ ktests/diag/uptime.rs：每轮采样前先开中断静默排空——轮询 ticks()，tick 一变就重置计时，直到连续
+  tp_cycles/2（≈5ms）无新 tick 才采 3 发窗口；排空受 window_cycles(4)（≈120ms）上界约束；窗口<1 周期仍重试，
+  非成簇仍对不上照旧判红，判据/区间/日志不变。
+- 本地 TCG：check 56/56 RC=0；默认 PASS 8.7s（run-274635，109/109）；handles PASS 19.2s（run-274636：
+  增量=24274us 区间=[10000..44233]us 窗口=77166973 cycles，判据=true，t_clock_uptime ok，167/167）。
+- 待：推送修复⑱并等 CI 127/127 → 实创 v0.1.0-alpha tag 收口阶段 0。
