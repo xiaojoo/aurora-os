@@ -42273,3 +42273,15 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - 收口：在全绿提交 9306608 上创建并推送 v0.1.0-alpha tag——阶段 0（127 行判定链 GitHub KVM 跑通）完成。
 - 边界：单轮全绿证据；时序类修复长期稳定性待多轮观察，不宣称偶发根因永久关闭。M7/三云/200 次整链等
   blocked-external 仍未验证。
+
+## 2026-12-18 阶段 1/2 开工（三项裁决落地）
+
+- 使用者裁决：①200 次连跑先试跑 20 次再扩量；②Linux ABI＝复刻 Linux syscall 语义（未修改静态二进制）；
+  ③漏洞渠道＝GitHub 私密漏洞报告。
+- grind.yml 新增（dispatch count/max_parallel，每 shard 完整 127 行 KVM 链，同 s1 参数）；连绿台账
+  docs/testing/grind-ledger.md，streak 起点=50291987981（127/127 @9306608）。
+- PVR 已启用并读回 enabled:true（API 实测）；SECURITY.md 改「渠道已启用、单人运营、无 SLA」，
+  备份联系人/自动回执仍未配置。
+- ADR-762 syzkaller 路线草案（P0-P3 未实现）；ADR-763 Linux ABI 方向已裁决（L0-L4 计划，代码未实现）；
+  INDEX 登记。check 56/56 RC=0。
+- 待：grind 试跑 #1（20 次）→ 统计偶发率 → 全绿确认扩量 200 / 有红定因修复重跑。

@@ -1,0 +1,118 @@
+name: grind-consecutive-matrix
+
+# 阶段 1（v0.5.0-beta）退出条件之一：判定表 127/127 连续 200 次（REQ-302）。
+# 每个 shard = 一次完整 `aurora.py test`（127 行，KVM，单跑预算 300s，与 s1.yml
+# 的 qemu-matrix 完全同参）。shard 之间互相独立、各自全新 runner —— 「连续」的
+# 口径是**按完成顺序的全绿 streak**，任何 shard 红即重置计数（台账见
+# docs/testing/grind-ledger.md，由维护者在每次 campaign 后登记）。
+# 2026-12-18 使用者裁决：先试跑 20 次统计偶发率，再决定扩量到 200。
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "本次 campaign 的连跑次数（1-200）"
+        default: "20"
+      max_parallel:
+        description: "并发上限（1-20；公开仓库标准 runner 免费并发约 20）"
+        default: "10"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.mk.outputs.shards }}
+      parallel: ${{ steps.mk.outputs.parallel }}
+    steps:
+      - id: mk
+        shell: bash
+        env:
+          COUNT: ${{ github.event.inputs.count }}
+          PARALLEL: ${{ github.event.inputs.max_parallel }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          n = int(os.environ["COUNT"])
+          p = int(os.environ["PARALLEL"])
+          if not (1 <= n <= 200):
+              sys.exit(f"count={n} 超出 1..200")
+          if not (1 <= p <= 20):
+              sys.exit(f"max_parallel={p} 超出 1..20")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("shards=" + json.dumps(list(range(1, n + 1))) + "\n")
+              f.write(f"parallel={p}\n")
+          print(f"campaign: {n} 次连跑，并发 {p}")
+          PY
+
+  grind:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: x86_64-unknown-none
+          components: llvm-tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: install QEMU/OVMF and enable KVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -e /dev/kvm
+      - name: fetch Limine BOOTX64.EFI (v11.4.1-binary, sha256 pinned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v11.4.1-binary https://github.com/limine-bootloader/limine.git .tools/limine-src
+          mkdir -p .tools/limine-bin
+          cp .tools/limine-src/BOOTX64.EFI .tools/limine-bin/BOOTX64.EFI
+          echo "333f7a69379b1f47e019be215885cdc078b9edd6e9255cbe2f706d6c5ec0ef06  .tools/limine-bin/BOOTX64.EFI" | sha256sum -c -
+      - name: QEMU full matrix (127 rows, KVM) — shard ${{ matrix.shard }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/aurora.py test --accel kvm --timeout 300 2>&1 | tee matrix.log
+      - name: upload shard logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grind-logs-${{ matrix.shard }}
+          path: |
+            matrix.log
+            build/run-*.log
+            build/crash-*
+
+  campaign-verdict:
+    # 任何 shard 红 ⇒ 本 campaign 红 ⇒ 连绿 streak 重置（台账口径）。
+    needs: grind
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: summarize
+        shell: bash
+        run: |
+          echo "grind result: ${{ needs.grind.result }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "${{ needs.grind.result }}" != "success" ]; then
+            echo "本 campaign 存在红 shard：连绿计数重置，逐 shard 定因后修复再跑。" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "本 campaign 全绿。把次数登记进 docs/testing/grind-ledger.md。" | tee -a "$GITHUB_STEP_SUMMARY"
