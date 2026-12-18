@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import calendar
 import fnmatch
+import gc
 import os
 import pathlib
 import re
@@ -3838,6 +3839,10 @@ def ensure_image(features: list[str]) -> None:
         fresh = False
     if not fresh:
         do_image(features)
+        # 实测（2026-12-19 本地 WSL grind OOM）：do_image 每次重造镜像留下约 300 MiB
+        # 不可达环状垃圾，自动 GC 迟迟不收；5 路 do_test 各涨到 4.4 GiB 把 24 GiB 的
+        # WSL 撑到 OOM。这里显式收一次：实测 RSS 984 MB → 76 MB，压低后稳定在 ~25 MB。
+        gc.collect()
         PKG_DIRTY = False
         UPDATE_DIRTY = False
 

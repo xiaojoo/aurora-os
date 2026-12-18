@@ -42324,3 +42324,7 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - ㉙ owait：`timeouts+0` 但 ret=0。根因：TW_TIMEOUTS 只在 drain 到期时记；wait_for_proc 的期限早退（登记前/阻塞前已到点）返回 None 不记 ⇒ 宿主停顿把 20ms 吃穿就假红（253 份日志 +1，仅 shard7 两次 +0）。修法：TW_PROC 的超时记账挪到 wait_for_proc 三条期限出口；drain 过期分支对 TW_PROC 不记。负样本：去三处记账 → 同签名红（run-274661）→ 还原 167/167 绿（run-274663）。
 - 读数：默认档 109/109（f4387f522ced）、handles 167/167（b98972b06cc0）、check 56/56。详见执行记录 §三十九。
 - 未验证：CI KVM 负载下效果；㉘ 原生竞态本地 TCG 不可复现。
+
+### §四十 本地 grind OOM 定因与修复 + 试跑#2/#3 进展（2026-12-19）
+- 本地 20×grind（WSL2 KVM，5 workers）02:34 被 OOM 杀死，0 shard 完成：5 个 `aurora.py test` 各涨到 ~4.4GB。根因：`do_test` 每次换变体触发 `do_image` 重造镜像留下 ~300MiB 环状垃圾，自动 GC 不收（`do_run` 同变体不涨）。修法：`ensure_image` 在 `do_image` 后 `gc.collect()`；实测 7 变体连续重建 RSS 稳定 61MB（修前每变体 +300MB），check 56/56。已重启本地 grind，结果未出。
+- CI：试跑#2@8f881a6 3 红取消（`t_nvme_multi` 单次回收=false、`t_virtio_two` msix=false）；试跑#3@81b07b3 进行中（已收 2 绿 2 红：shard3 `t_virtio_two` msix=false、shard4 红待定因）；s1@81b07b3 qemu-matrix 全绿，台账 streak=1。
