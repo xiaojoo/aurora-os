@@ -2472,7 +2472,10 @@ fn t_process_startup() -> bool {
     if !was_running { apic::timer_start().ok(); }
     for a in PROC_SYS.iter() { a.store(0, core::sync::atomic::Ordering::Relaxed); }
     let g = match sched::spawn(proc_sys_worker) { Ok(v) => v, Err(_) => { crate::log_fatal!("psys: spawn 失败"); return false; } };
-    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(16)));
+    // 试跑#3 s2/s17 `等=false`：16 个窗（8GHz 假设下 ≈0.5 s@2.6GHz）被 10 路并发宿主的
+    // vCPU 停顿吃穿，而工人结果与收场全齐。单次等待给足 window_cycles(1200)（实测档 ~37 s），
+    // 正常路径仍由收工事件唤醒，耗时不变。
+    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(1200)));
     let rel0 = sched::reap_released();
     let _ = sched::terminate_task(g);
     let drained = crate::ktests::common::drained_or_free(rel0, g);
@@ -2545,6 +2548,12 @@ static WAIT_SYS: [core::sync::atomic::AtomicU64; 16] =
 /// 就把顺序钉死了：W 一定已阻塞 ⇒ 唤醒只能来自收工出口那条发布边 ⇒ M37 仍然咬得到。
 #[cfg(feature = "handles")]
 static WAIT_WATCHER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+/// 试跑#3 s20：① 号 syscall 从进入到返回的周期数。用来区分两类「信号不涨」：
+/// 合法快路径（T 在武装后、阻塞前的检查窗里收工 ⇒ µs 级返回）与丢唤醒（等到 10 s 期限
+/// 才被 drain 叫醒、然后看见已终止并返回正确码 ⇒ 计数仍是 信号+0/超时+0）。
+/// 阈值取 8 s（① 的时限是 10 s）；宿主停顿已实测到 ~2.86 s，不会把快路径误杀。
+#[cfg(feature = "handles")]
+static WAIT_CALL_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// T：只 spin 一段就收工。它的 `finish_current` 会置进程 signal 并发布等待者。
 #[cfg(feature = "handles")]
@@ -2619,7 +2628,12 @@ fn wait_sys_worker() -> ! {
     f.rsi = WAIT_TERMINATED;
     f.rdx = 10_000;
     f.r10 = 0;
+    let call_t0 = crate::tsc::now();
     syscall_dispatch(&mut f);
+    WAIT_CALL_CYCLES.store(
+        crate::tsc::now().wrapping_sub(call_t0),
+        core::sync::atomic::Ordering::Release,
+    );
     put(3, f.rax);
     let st1 = sched::task_wait_stats();
     put(4, st1.0);
@@ -2720,7 +2734,9 @@ fn t_object_wait() -> bool {
     // 等待要有 tick 才能被唤醒（唤醒在抢占点的 need 闸之后做），所以窗口必须开着
     // 修复⑫：工人内部 ① 的时限已抬到 10 s，主窗口同步抬到 window_cycles(1200)
     //（8 GHz 上限假设下 12 s，2.6 GHz 实测宿主上 ~37 s），保证外层不会先收走工人。
-    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(1200)));
+    // 试跑#3 s9/s16 `收场=(等false …)`：1200 窗也被一次更长的宿主停顿吃穿（run 墙钟 +40 s），
+    // 结果字段全齐。单次等待抬到 window_cycles(3000)（~96 s，仍在 run timeout 300 内）。
+    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(3000)));
     let rel0 = sched::reap_released();
     let _ = sched::terminate_task(g);
     // P6c：回收变确定之后，工人可能在窗口里就已经被收掉了 ⇒ 这里再等"释放数涨"会等不到。
@@ -2739,9 +2755,18 @@ fn t_object_wait() -> bool {
         return false;
     }
     let want = (crate::user::WAIT_TERMINATED << 32) | r[8];
-    // 被信号唤醒（不是超时）：registered 与 signaled 都要涨，timeouts 在这一段不许涨
+    // 被信号唤醒（不是超时）：registered 与 signaled 都要涨，timeouts 在这一段不许涨。
+    // 试跑#3 s20 `阻塞=false`：`醒来已终止1`、返回值正确、超时计数不涨，但 `wait_for_proc`
+    // 在武装后查条件时发现进程已终止，走 `Some(exit_code)` 快路径直接返回 ⇒ 信号不涨。
+    // 快路径同样是合法结果（ADR-077 补记承认过这条路径），判据接受「有信号涨」**或**
+    // 「无信号涨但无超时、返回值正确且醒来已终止」；超时仍以 timeouts 增量为界。
     let woke_by_signal = r[4] > r[0] && r[5] > r[1] && r[6] == r[2];
-    let block_ok = r[3] == want && r[7] == 1 && woke_by_signal;
+    // 快路径只在「确实急着返回」时算数：① 时限 10 s，实测到点才醒的丢唤醒是 10 s 量级；
+    // 合法快路径是 µs 级，留 8 s 阈值给宿主停顿（实测最长 ~2.86 s）。
+    let call_cycles = WAIT_CALL_CYCLES.load(core::sync::atomic::Ordering::Acquire);
+    let fast_limit = crate::clock::hz().map_or(0, |h| h.saturating_mul(8));
+    let woke_by_fast_path = r[5] == r[1] && r[6] == r[2] && call_cycles < fast_limit;
+    let block_ok = r[3] == want && r[7] == 1 && (woke_by_signal || woke_by_fast_path);
     let shell_ok = r[9] == want;
     let timeout_ok = r[10] == 0 && r[11] >= 1;
     let reject_ok = r[12] == crate::user::E_INVALID && r[13] == crate::user::E_INVALID
@@ -2945,8 +2970,10 @@ fn t_vmo_syscalls() -> bool {
         Ok(g) => g,
         Err(e) => { crate::log_fatal!("vmosys: spawn {:?}", e); return false; }
     };
+    // 试跑#3 s13 `建=false`：8 个窗 ≈0.25 s 被宿主停顿吃穿，工人结果已全部写齐。
+    // 与其它单次等待同口径抬到 window_cycles(1200)；正常路径仍按事件唤醒，耗时不变。
     let waited = crate::arch::x86_64::apic::with_interrupts(|| {
-        sched::wait_for_task(g, crate::clock::window_cycles(8))
+        sched::wait_for_task(g, crate::clock::window_cycles(1200))
     });
     let _ = sched::terminate_task(g);
     let drained = crate::ktests::common::drained_or_free(rel0, g);

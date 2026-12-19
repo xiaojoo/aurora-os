@@ -460,17 +460,20 @@ fn t_virtio_async() -> bool {
     let disk = VirtioDisk { index: 0 };
     let target = TargetId(0x5600_0000);
     let before = virtio::async_stats(0).unwrap_or((0, 0, 0, 0, 0, 0));
-    fn wait_claim(disk: &VirtioDisk, target: TargetId) -> Option<block_io::LeaseClaim> {
+    fn wait_claim(disk: &VirtioDisk, request: block_io::RequestId) -> Option<block_io::LeaseClaim> {
         // 时间死线而不是固定轮询次数：KVM 下客机很快，固定 10k 次会在宿主
         // I/O 线程完成请求之前就放弃，租约槽随后一直占着（AsyncBusy 级联）。
+        // 按 **request**（adapter/target/seq）取完成，不按 target 取：双在途那格两笔
+        // 共用同一个 target（0x5600_0000），完成顺序由设备/reaper 决定；旧写法按 target
+        // 取第一笔会在乱序完成时把 c1 发给 id0（试跑#3 s13 `双在途=false`）。
         let t0 = crate::tsc::now();
         let budget = crate::clock::window_cycles(100);
         loop {
-            if let Some(c) = block_io::async_take_completion(target) {
+            if let Some(c) = block_io::async_take_completion_request(request) {
                 return Some(c);
             }
             if block_io::async_poll(disk) > 0 {
-                if let Some(c) = block_io::async_take_completion(target) {
+                if let Some(c) = block_io::async_take_completion_request(request) {
                     return Some(c);
                 }
             }
@@ -485,7 +488,7 @@ fn t_virtio_async() -> bool {
         Ok(id) => id,
         Err(_) => return false,
     };
-    let mut read_claim = wait_claim(&disk, target);
+    let mut read_claim = wait_claim(&disk, read_id);
     let mut data = [0u8; 512];
     let read_ok = read_claim.as_ref().is_some_and(|c| {
         c.request == read_id && c.token == 201 && c.sectors_done == 1 && c.error.is_none()
@@ -526,14 +529,21 @@ fn t_virtio_async() -> bool {
     let _ = virtio::async_release(0, 0);
     let _ = virtio::async_release(0, 1);
 
-    let id0 = block_io::async_submit(&disk, target, 0, 1, false, 202, None).is_ok();
-    let id1 = block_io::async_submit(&disk, target, 1, 1, false, 203, None).is_ok();
+    let req0 = block_io::async_submit(&disk, target, 0, 1, false, 202, None).ok();
+    let req1 = block_io::async_submit(&disk, target, 1, 1, false, 203, None).ok();
     let mut busy = [0u8; 512];
     let sync_busy = matches!(virtio::read_block(0, &mut busy), Err(virtio::VirtioError::AsyncBusy));
-    let mut c0 = wait_claim(&disk, target);
-    let mut c1 = wait_claim(&disk, target);
-    let two_ok = sync_busy && id0 && id1 && c0.as_ref().is_some_and(|c| c.token == 202 && c.error.is_none())
-        && c1.as_ref().is_some_and(|c| c.token == 203 && c.error.is_none());
+    let mut c0 = req0.and_then(|r| wait_claim(&disk, r));
+    let mut c1 = req1.and_then(|r| wait_claim(&disk, r));
+    let c0_ok = match (req0, c0.as_ref()) {
+        (Some(r), Some(c)) => c.request == r && c.token == 202 && c.error.is_none(),
+        _ => false,
+    };
+    let c1_ok = match (req1, c1.as_ref()) {
+        (Some(r), Some(c)) => c.request == r && c.token == 203 && c.error.is_none(),
+        _ => false,
+    };
+    let two_ok = sync_busy && c0_ok && c1_ok;
     if let Some(c) = c0.as_mut() { let _ = block_io::async_release(&disk, c); }
     if let Some(c) = c1.as_mut() { let _ = block_io::async_release(&disk, c); }
 
@@ -541,9 +551,12 @@ fn t_virtio_async() -> bool {
     for (i, b) in src.iter_mut().enumerate() {
         *b = ahci::pattern_byte(12, i as u64);
     }
-    let write_id = block_io::async_submit(&disk, target, 12, 1, true, 204, Some(&src)).is_ok();
-    let mut write_claim = wait_claim(&disk, target);
-    let write_ok = write_id && write_claim.as_ref().is_some_and(|c| c.token == 204 && c.error.is_none());
+    let write_req = block_io::async_submit(&disk, target, 12, 1, true, 204, Some(&src)).ok();
+    let mut write_claim = write_req.and_then(|r| wait_claim(&disk, r));
+    let write_ok = match (write_req, write_claim.as_ref()) {
+        (Some(r), Some(c)) => c.request == r && c.token == 204 && c.error.is_none(),
+        _ => false,
+    };
     if let Some(c) = write_claim.as_mut() { let _ = block_io::async_release(&disk, c); }
     let mut back = [0u8; 512];
     let sync_back = virtio::read_block(12, &mut back).is_ok() && back == src;
@@ -553,7 +566,7 @@ fn t_virtio_async() -> bool {
         Err(_) => return false,
     };
     let _ = block_io::async_poll_at(&disk, 1);
-    let mut late_claim = wait_claim(&disk, target);
+    let mut late_claim = wait_claim(&disk, late_id);
     let late_ok = late_claim.as_ref().is_some_and(|c| {
         c.request == late_id && c.token == 205 && c.sectors_done == 1 && c.error.is_none()
     });

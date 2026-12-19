@@ -1797,10 +1797,11 @@ static SD_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 static SD_ACKS: [AtomicUsize; crate::arch::x86_64::cpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
 static SD_INVLPG: [AtomicUsize; crate::arch::x86_64::cpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
 
-/// 等回执的上界（周期）。本机 ≈6 ms；一次 shootdown 的真实代价见用例读数。
-/// 定这么宽不是为了宽容，而是**目标 CPU 可能正关着中断在一个持锁的临界区里**
-/// （比如它也在建自己的异常栈），那条 IPI 要等它把 IF 恢复回去才被取走。
-const SHOOTDOWN_DEADLINE_CYCLES: u64 = 20_000_000;
+/// 等回执的上界（周期）。原值 `20_000_000`（本机 ≈6 ms）在 10 路并发宿主上被 vCPU
+/// 暂停吃穿（试跑#3 s20 run-058/run-079：`还差 2 个回执` 后直接 L4）。改成与修复㉕/㉖
+/// 同一口径的 20e9 TSC 周期（2GHz 保守折算 ≈10 秒）：目标 CPU 可能正关着中断在一个
+/// 持锁的临界区里，或整颗 vCPU 被宿主换下数秒，那条 IPI 要等它回来才被取走。
+const SHOOTDOWN_DEADLINE_CYCLES: u64 = 20_000_000_000;
 
 /// 处理方（任意 CPU，由 `trap::isr_stub_shootdown` 调进来）。
 ///

@@ -2617,14 +2617,24 @@ fn t_q2_workload_slots() -> bool {
     // 2026-12-04 从 5 GHz 抬到 8 GHz，ADR-036 补记），
     // 而实测 TSC 约 3.19 GHz => 正常余量应当很宽（比值远小于 1）。
     // 若某次跑这个比值接近 1000‰，就说明**那一次宿主确实慢**。
-    let budget = clock::window_cycles(8);
+    // 试跑#3 s12 `done=false`：旧预算 `window_cycles(8)`（640,009,648 周期 ≈0.25 s）
+    // 被一次宿主停顿吃穿（`最差cycles=914543228 预算=640009648 收工=6`）。
+    // 改成**整轮共享**的总预算 window_cycles(1200)（~37 s@2.6GHz）：逐条等待只拿剩余量，
+    // 即使一条真不收工也在总预算内返回 false，不会 7 条各等一遍把 run 拖过 300 s。
+    let budget = clock::window_cycles(1200);
+    let loop_t0 = tsc::now();
     let mut worst_permille = 0u64;
     let mut worst_cycles = 0u64;
     for g in gids.iter().take(ok_n) {
+        let elapsed = tsc::now().wrapping_sub(loop_t0);
+        if elapsed >= budget {
+            break;
+        }
+        let remain = budget - elapsed;
         let t0 = tsc::now();
-        let w = apic::with_interrupts(|| sched::wait_for_task(*g, budget));
+        let w = apic::with_interrupts(|| sched::wait_for_task(*g, remain));
         let spent = tsc::now().wrapping_sub(t0);
-        let pm = if budget > 0 { spent.saturating_mul(1000) / budget } else { 0 };
+        let pm = spent.saturating_mul(1000) / budget;
         if pm > worst_permille {
             worst_permille = pm;
             worst_cycles = spent;

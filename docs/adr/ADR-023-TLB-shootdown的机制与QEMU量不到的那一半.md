@@ -33,7 +33,7 @@ CPU-A 解映射并归还帧 → PMM 把这块帧发给 CPU-B 上的新映射 →
 
 * **即使 `SD_VA` 读出来是 0 也要回执。** 请求方按在线名单数回执，少一个就是它等到看门狗
   到期然后把整件事升成 L4。"我没活儿"和"我没到账"是两件事。
-* **收不齐就停机，不归还。** 上界 `SHOOTDOWN_DEADLINE_CYCLES = 20_000_000`（本机 ≈6 ms）。
+* **收不齐就停机，不归还。** 上界 `SHOOTDOWN_DEADLINE_CYCLES = 20_000_000`（本机 ≈6 ms；2026-12-19 补记改为 20_000_000_000，见文末）。
   定这么宽不是宽容，是因为目标 CPU 可能正**关着中断在一个持锁的临界区里**（例如它也在建
   自己的异常栈），那条 IPI 要等它把 IF 恢复回去才被取走。到期动作是
   `L4 mm: shootdown 超时 …` → EXCEPTION(39)。
@@ -113,3 +113,26 @@ mm: bootloader regions reclaimed = 11764 frames (45 MiB) ; free frames now 12925
 * 单核路径不受影响：`want == 0` 时直接返回，不发 IPI 也不等（用例在 `-smp 1` 下应当仍然绿）。
 * 仍然欠着三条，都挂 BACKLOG：硬件陈旧性没被观测（本 ADR）、PCID 缺席使"少刷一点"这条路
   在本机测不到（M2-c 就记过）、多 CPU 同时解映射的压力样本还没做（今天只有一个请求方）。
+
+## 补记（2026-12-19）：等回执上界 20M → 20e9 TSC 周期（grind 试跑 #3 修复 F）
+
+试跑 #3（campaign `50361646228`@`81b07b3`）的 shard20 两次在 10 路并发宿主上把旧的
+`20_000_000` 周期（≈6–7 ms）吃穿：run-058 `va=0xffff8000304a4000 还差 2 个回执`、
+run-079 `va=0x100004000 还差 2 个回执`，两次都升成 L4，把本应 PASS 的行打成 EXCEPTION(39)、
+把本应 FAIL(35) 的负样本行打成 CONTENT-MISMATCH(39)。根因不是 shootdown 协议而是上界
+只覆盖了正常抖动，没覆盖宿主把目标 vCPU 线程换下数秒的停顿（与修复㉕ `MSIX_WAIT_CYCLES`、
+修复㉖ `LINE_WAIT_CYCLES` 同形）。
+
+**改法**：`kernel/src/memory/mm.rs` 的 `SHOOTDOWN_DEADLINE_CYCLES` 抬到
+`20_000_000_000`（2 GHz 保守折算 ≈10 秒，与 ㉕/㉖ 同口径）。协议、IPI 路径、L4 动作
+与日志前缀一字不动；正常回执仍微秒级，只有真缺回执才等满上界。
+**代价**：真的丢回执时持 VMM(20)+IF=0 的误伤窗口变长到数秒（见 lock-order.md 更新），
+所以 `fault-shootdown-noack` 每个 shard 多等一个上界（本机 run-004 `用时 11.1s`，仍 EXCEPTION 39）。
+
+**证红与边界**（本地 WSL2 KVM，clone `/root/fix/w`，六文件修复态）：
+- 现有负样本 `fault-shootdown-noack`：`run-004` EXCEPTION(39)，日志上界已是
+  `20000000000` 周期，仍有 `L4 mm: shootdown 超时 va=0x100104000 还差 3 个回执`；
+- 新受控负样本：在 `shootdown_self` 里给首次回执加 100,000,000 周期延迟，
+  旧常量 20M + 延迟 ⇒ `run-017` EXCEPTION(39) `上界 20000000 周期 还差 1 个回执`；
+  新常量 20e9 + 同一延迟 ⇒ `run-016` PASS(33) `shootdown: timeouts=0`。
+- 未验证：真机/三云，以及 >10 秒的宿主停顿（不在本地可控范围）。

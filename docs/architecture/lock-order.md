@@ -61,8 +61,8 @@ ADR-252：`VfsNode` 的 inode 引用在 HANDLE 锁内只从对象/cell 摘下，
 ②把 `vmo_unref` 搬进锁内 ⇒ `锁序违规，外层 rank=35 本次 rank=20` 当场 L4（ADR-074 的 C4）。
 **为什么不选第一条（降到 20 以下）**：那要把 HANDLE 写成本文件"持锁期间禁止丢弃 `Mapping`"的
 第二个故意例外（第一个是 HEAP），而 `Mapping::drop` 会等别的 CPU 的 shootdown 回执
-（上界 `SHOOTDOWN_DEADLINE_CYCLES` ≈ 6 ms），那 6 ms 里全局句柄表带着 IF=0 被堵住，
-所有 CPU 的每一次句柄操作都排在后面。
+（上界 `SHOOTDOWN_DEADLINE_CYCLES`；2026-12-19 试跑#3 后为 20e9 周期 ≈ 数秒，旧值 20M ≈ 6 ms），
+那段时间里全局句柄表带着 IF=0 被堵住，所有 CPU 的每一次句柄操作都排在后面。
 
 ## ADR-047 新增的两级：等级空间与单向嵌套（RUNQ 已落地 ADR-048；WAITQ 已落地 ADR-053）
 
@@ -175,7 +175,7 @@ CR3 写就在这个窗口里执行。
     ↓ 它给 B 发了 IPI
 B 在 preempt_point 里要取 VMM ⇒ 自旋期间 IF 一直是 0 ⇒ 取不到那枚 IPI
     ↓
-A 等 B 的回执，B 等 A 放锁 ⇒ 互等到 SHOOTDOWN_DEADLINE_CYCLES（≈6 ms）⇒ L4
+A 等 B 的回执，B 等 A 放锁 ⇒ 互等到 SHOOTDOWN_DEADLINE_CYCLES（现 20e9 周期）⇒ L4
 ```
 
 这就是本页"处理方不得取任何锁"那条的**对偶**：那条管的是 IPI 进门之后，这一条管的是
@@ -225,9 +225,13 @@ A 等 B 的回执，B 等 A 放锁 ⇒ 互等到 SHOOTDOWN_DEADLINE_CYCLES（≈
   令牌属于别的 CPU 时**判不出来**。所以 `trap::isr_stub_shootdown` → `mm::shootdown_self`
   这条路径上只有：一次原子读、一条 `invlpg`、两次原子加、一次 EOI 写。
   同理 `isr_stub_cpu_timer`（AP 本地 tick）也不拿锁。
-- **等回执的上界** `SHOOTDOWN_DEADLINE_CYCLES = 20_000_000`（≈6 ms）与看门狗同理：
-  目标 CPU 可能正关着中断在另一个持锁临界区里，那条 IPI 要等它恢复 IF 才被取走。
-  到期动作是 L4（`L4 mm: shootdown 超时`），因为"收不齐回执就归还帧"= 允许两个主人同一块页。
+- **等回执的上界** `SHOOTDOWN_DEADLINE_CYCLES = 20_000_000_000`（2026-12-19 由
+  `20_000_000`≈6 ms 抬高；2GHz 保守折算 ≈10 秒，与修复㉕/㉖ 的宿主停顿口径一致）与看门狗同理：
+  目标 CPU 可能正关着中断在另一个持锁临界区里，也可能整颗 vCPU 被宿主换下数秒，
+  那条 IPI 要等它恢复 IF 才被取走。试跑#3 s20 run-058/run-079 实测 20M 在 10 路并发宿主上
+  被 `还差 2 个回执` 吃穿而误升 L4；旧值保留在 ADR-023 正文，补记见该 ADR 文末。
+  到期动作仍是 L4（`L4 mm: shootdown 超时`），因为"收不齐回执就归还帧"= 允许两个主人同一块页；
+  正常路径回执仍是微秒级，只有真缺回执才等满这个上界。
 - **多 CPU 并发解映射今天只有一个请求方**（AP 只做映射不做解除映射），所以"VMM 锁串行化
   `SD_VA`"这条论证还没有反例测试，已挂 BACKLOG。
 - **AP 侧的取锁样本只有两类**：`trap::install_exception_stack`（AP 进门时走 VMM/PMM/台账）

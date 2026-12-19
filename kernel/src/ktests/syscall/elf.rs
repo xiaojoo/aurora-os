@@ -1105,7 +1105,12 @@ fn t_two_containers() -> bool {
     let mut saw_hello = false;
     let mut saw_probe = false;
     while tsc::now().wrapping_sub(t0) < budget && !(saw_hello && saw_probe) {
-        if user::read_at(lh.data_va) == Some(hello_magic) {
+        // 试跑#3 s3：hello 的 `_start` 先写 magic（+0）再打 SYS_PING 写 ping 槽（+8）。
+        // 只看 magic 会在被抢占/宿主停顿的间隙早退 ⇒ 退出循环后 `hello_done=false` 假红。
+        // 完成证据必须是 ping 槽非 0（与窗口外最终读数同一格）。
+        if user::read_at(lh.data_va) == Some(hello_magic)
+            && user::read_at(lh.data_va + 8).unwrap_or(0) != 0
+        {
             saw_hello = true;
         }
         if user::read_at(lp.data_va + 48).unwrap_or(0) != 0 {

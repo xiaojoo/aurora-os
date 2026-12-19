@@ -42341,3 +42341,13 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
   - **G. FAT32 fat32-exec HANG 未定因（1）**：s20 run-098 300.2s 贴 300s 预算超时被杀，串口停在 `next t_syncprobe` 后 va 告警、无 `syncprobe:` 行；同变体其他 shard 66s PASS。疑似 tick 停摆/期限唤醒未发生（修复㉑ 已记 tick 可拉长到秒级），待本地复跑定死。
 - 假线索澄清：run-018 的 `shootdown 超时` 每个 shard 都有＝`fault-shootdown-noack` 负样本预期；run-058 的 `vmo 原子=true/false`＝`fault-vmo-atomic-unaligned` 负样本预期红；均不计。
 - 未做：尚未改代码修任何一类、未提交；G 未定死。详见执行记录 §四十一。
+
+### §四十二 试跑#3 六类根因修复 + 负样本（D → F → A/B/C → E，2026-12-19）
+- 按 D → F → A/B/C → E 修完六类（G 未定因未动），全部改动只在 `kernel/src/` 6 文件（`driver/virtio.rs`、`memory/mm.rs`、`ktests/memory/mm.rs`、`ktests/sched/sched.rs`、`ktests/driver/virtio.rs`、`ktests/syscall/elf.rs`），不改锁序/syscall/crate/日志锚点；check 56/56 RC=0。
+- **D** `msix_probe_at` 把读盘+等 `MSIX_FLAG` 放进同一个 `with_interrupts` 闭包（run-002 PASS 19.0s；变异回 IF=0 外等待 run-005 FAIL35 `旗子=false 等了=169008668 轮`）。
+- **F** `SHOOTDOWN_DEADLINE_CYCLES` 20_000_000→20_000_000_000（2GHz 保守≈10s，同㉕/㉖口径；`fault-shootdown-noack` run-004 仍 EXCEPTION39 上界显示 20000000000；受控 100M 延迟：旧常数 run-017 EXCEPTION39 vs 新常数 run-016 PASS 15.9s timeouts=0）。已知代价：真丢回执时 VMM(20)+IF=0 窗口变数秒，lock-order 与 ADR-023 补记已记。
+- **A** psys 16→1200、vmosys 8→1200、owait 外层 1200→3000 窗；q2 每 wait 8 窗改整轮共享 1200 窗（`remain=budget-elapsed`，超预算 break）。四个 worker 不 `finish_current` 的负样本分别在 run-011/012/013/014 FAIL；最终 run-018 handles PASS 33.7s（q2 `收工=7 最差=0‰`）。
+- **B** `t_two_containers` 完成证据加 ping(+8)!=0（run-018 `htrue`；hello ping 初值改 0 重建 fixture → run-008 FAIL35 `hfalse`）。
+- **C** `t_object_wait` 接受 `woke_by_signal || woke_by_fast_path`，但快路径必须 `WAIT_CALL_CYCLES < clock::hz()*8`。**教训**：初版只查 ret/唤醒字段，删 `TW_PROC` 信号发布的负样本 run-009 竟 PASS（W 到 10s 期限被 drain 唤醒，`wait_for_proc` 先看 terminated 走 exit_code 路径，不涨超时计数）——耗时门槛是承重判据，不得删；加门槛后 run-010 FAIL35，正向 run-018 复绿。
+- **E** `wait_claim` 改按 `RequestId` 用 `async_take_completion_request`，c0/c1 核对 `c.request==req`；run-003 virtio-blk PASS 18.2s `双在途=true`；回退按 target 取 + 50M 自旋让双完成同时就绪 → run-007 FAIL35 `双在途=false`。
+- 未做/未验证：G 未修；本地完整 `test` 矩阵、`aurora.py ktests` 未跑；CI KVM 10 路并发负载效果待下一轮试跑；真机/三云未验证；`grind-ledger.md` 未改（无新试跑号）。AOCI 不可用，索引未更新。详见执行记录 §四十二。

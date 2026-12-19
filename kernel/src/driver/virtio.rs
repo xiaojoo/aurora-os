@@ -1817,24 +1817,28 @@ pub fn msix_probe_at(i: usize) -> Result<MsixProbe, VirtioError> {
             .map_err(VirtioError::Ctx)?;
 
         // ⑤ 一次真读盘：投递到过处理函数几次、它认领了几次。
-        //    `with_interrupts` 与读完之后那一段有界等都不许省：AHCI 那一格实测过
-        //    "IF=0 的窗口里中断只能攒着"，而旗子是在**别的 CPU 上被取走**也有可能（74b）。
+        //    `with_interrupts` 必须**覆盖读盘与等待整整两段**：旧写法只包住读盘，等待自旋在外面
+        //    IF=0；轮询 used.idx 先看到完成、而 MSI-X 还挂在 LAPIC IRR 里时，旗子永远进不来
+        //    （试跑#3 s4/s13 `t_virtio_two` `到过=0 认领=0 旗子=false`，满额 20e9 周期超时）。
+        //    旗子也可能是在**别的 CPU 上被取走**（74b），所以窗口里还要有抢占点。
         MSIX_FLAG.store(false, Ordering::Release);
         let (c0, k0) = ctx.irq_counts(h).map_err(VirtioError::Ctx)?;
         let mut buf = [0u8; 512];
-        let r = crate::arch::x86_64::apic::with_interrupts(|| read_block_at(i, 0, &mut buf));
-        let mut waited = 0u32;
-        // 修复㉕：等待上限从固定 200k 轮改为 20e9 TSC 周期（2GHz 保守折算 ≈10 秒，
-        // 与 smp::ap_deadline_cycles 的未标定退路同值）。宿主把 QEMU 的 vCPU 线程换下时，
-        // 中断投递会迟到数秒；轮数计数保留作现场读数。周期读数走环外叶模块
-        // instructions::rdtsc——driver -> time/arch 是 ADR-044 棘轮钉死的环内边（ADR-079 补记六）。
-        let t0 = crate::instructions::rdtsc();
-        while !MSIX_FLAG.load(Ordering::Acquire)
-            && crate::instructions::rdtsc().wrapping_sub(t0) < MSIX_WAIT_CYCLES
-        {
-            core::hint::spin_loop();
-            waited = waited.saturating_add(1);
-        }
+        // 修复㉕ 的上限保留：20e9 TSC 周期（2GHz 保守折算 ≈10 秒，与 smp::ap_deadline_cycles
+        // 的未标定退路同值），宿主把 vCPU 线程换下时中断会迟到数秒；轮数计数保留作现场读数。
+        // 周期读数走环外叶模块 instructions::rdtsc——driver -> time/arch 是 ADR-044 棘轮钉死的边。
+        let (r, waited) = crate::arch::x86_64::apic::with_interrupts(|| {
+            let r = read_block_at(i, 0, &mut buf);
+            let mut waited = 0u32;
+            let t0 = crate::instructions::rdtsc();
+            while !MSIX_FLAG.load(Ordering::Acquire)
+                && crate::instructions::rdtsc().wrapping_sub(t0) < MSIX_WAIT_CYCLES
+            {
+                core::hint::spin_loop();
+                waited = waited.saturating_add(1);
+            }
+            (r, waited)
+        });
         let (c1, k1) = ctx.irq_counts(h).map_err(VirtioError::Ctx)?;
 
         // ⑥ 撤销认领 → 队列改回"不分配向量" → 这条重新遮上（谁开的关谁负责关）
