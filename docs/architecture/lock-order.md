@@ -19,6 +19,7 @@
 | `RANK_EVENT` | 19 | 事件对象表（`capability/event.rs`，ADR-354） | （叶子：create/release 只在锁内改表；count/refs 是原子量，读写不等锁） | **ADR-354（2026-12-06）**：与 `RANK_PIPE(19)` **同 rank、从不互相嵌套** —— 两者都由 `RANK_HANDLE(35)` 之下的句柄操作调用，内部不取任何别的锁。`wait_while_until` 用的 WAITQ(10) 只在 **放锁之后**才取。 | 否 |
 | `RANK_VMM` | 20 | 页表结构与 VA 保留登记表 | PMM(30)、台账(40) | `map`/`alloc_va_range` 内部要新页表页，走 `phys_alloc` | 否 |
 | `RANK_PMM` | 30 | 物理帧位图与 `free_frames` 计数 | 台账(40) | `phys_alloc`/`phys_free` 结束时记账 | 否 |
+| `RANK_HANDLE_TABLE` | 34 | 句柄表指针数组 `PROC_TABLES` 与私有表生命周期（`capability/handle.rs`，ADR-766） | HANDLE(35)（再内层由 HANDLE 的允许集决定） | **ADR-766（2026-12-20）**：只保护 pid→`*IrqSpinLock<Table>` 指针数组、全局聚合读数、`release_proc_table` 摘指针与跨表 `transfer` 占位；普通同进程句柄操作只取自己的 `RANK_HANDLE(35)`。页框分配/归还在 34 之外完成；34 < 35，禁止 35→34。 | 否 |
 | `RANK_HANDLE` | 35 | 用户句柄表（`kernel/src/handle.rs`，`handles` 特性） | 台账(40) | ADR-007 裁决 E（2026-11-07 批准，同日落地）：第一版对象是只读文件、**不持有页框** ⇒ 表锁内只许调台账、不许调 mm；盘 I/O 在锁外（取票/提交两段）。**P5c-1 起再加一条**：对象**活性判定**也在锁外（`resolve` 取完引用放锁，再判 `mm::aspace_live` ⇒ 那一步要取 VMM(20)）。负样本 M19：把判定留在 35 之内 ⇒ `L4 sync: 锁序违规，外层 rank=35 本次 rank=20` ⇒ EXCEPTION(39) | 否 |
 | `RANK_NET` | 36 | socket 表（`network/socket.rs` 的 `TABLE`，ADR-181） | （叶子：队列操作全在本锁内完成） | **ADR-181（2026-11-22）**：socket 表只被 `handle` 层的 socket 句柄操作调用，那些路径已持 `RANK_HANDLE(35)` ⇒ 本锁必须比 35 深。它内部不取任何锁，所以 36 是安全下界。**收包路径今天只从用户态 syscall 侧调**，不从中断里调；若将来接到真收包中断，这一格要改成「是」并重跑 ADR-081 决策 2 的判据 | 否 |
 | `RANK_GROW` | 4 | **块设备传输（`driver/ahci.rs` 的 `XFER`）** | 会等完成中断 => 中断里取 TIMER(6) => 必须低于 6（ADR-222）；AHCI 入口拒绝任何外层 rank>=4 的调用（ADR-248）；ADR-259 起锁内还保护单槽异步租约状态 |

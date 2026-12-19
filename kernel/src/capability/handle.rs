@@ -31,7 +31,7 @@ use crate::filesystem::aurorafs::{
     WRITE_BUFFER_PATH_BYTES as AURORA_PATH_BYTES,
 };
 use crate::filesystem::vfs::{AhciDisk, Block, Partition, PartitionView};
-use crate::sync::{IrqSpinLock, RANK_HANDLE};
+use crate::sync::{IrqGuard, IrqSpinLock, RANK_HANDLE, RANK_HANDLE_TABLE};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// S9g（用户裁决 2026-11-15）：全局句柄表 16→64。16 格时每个活 shell 占 ~6-7 格，
@@ -64,6 +64,15 @@ pub const MAX_HANDLES: usize = 65536;
 /// 谁把它调回 131072 会**编不过**（比门禁更早红）。
 const _: () = assert!(MAX_HANDLES <= (1usize << SLOT_BITS));
 pub const MAX_HANDLES_PER_PROC: usize = 1024;
+/// 每进程私有句柄表的 pid 槽数（与 `sched::MAX_PROCESSES` 对齐，ADR-766）。
+pub const PROC_TABLE_SLOTS: usize = 32768;
+/// 每进程私有表的物理容量。负样本特性档放宽 16 格，让“跳过配额判断”仍能
+/// 真正走到物理分配，从而让 `fault-handle-quota` / `fault-handle-transfer-quota` 证红；
+/// 配额判断仍按 `MAX_HANDLES_PER_PROC`（`reserve_slot` 与跨表 transfer 里）。
+#[cfg(any(feature = "fault-handle-quota", feature = "fault-handle-transfer-quota"))]
+pub const PROC_TABLE_CAP: usize = MAX_HANDLES_PER_PROC + 16;
+#[cfg(not(any(feature = "fault-handle-quota", feature = "fault-handle-transfer-quota")))]
+pub const PROC_TABLE_CAP: usize = MAX_HANDLES_PER_PROC;
 /// 查「这个任务属于哪个进程」的函数指针（ADR-191）。
 ///
 /// ## 为什么是函数指针而不是直接调 `sched`
@@ -394,214 +403,334 @@ const EMPTY_CELL: Cell = Cell {
     node: None,
 };
 
-/// 句柄槽数组：**运行时分配**，不再是 `.bss` 里的定长数组（ADR-179）。
+/// 运行时分配的原始数组视图（ADR-179 / ADR-766）：槽数组、共享游标格、空闲位图共用。
 ///
-/// ## 为什么必须这样
-///
-/// ADR-178 把 `MAX_HANDLES` 提到 131072 时实测撞墙：`Table` 作为 `static` 会占 8 MiB `.bss`，
-/// 把内核镜像布局推到让 `map_device` 的 IOAPIC 映射坏掉（`irt` 从 24 读成 1），
-/// 整机 HANG。**那不是 IOAPIC 的问题，是定长静态数组的问题。**
-///
-/// 形状照抄 ADR-063 的 `bootstrap_frame_info()`（`mm.rs:3165`）：
-/// `phys_alloc` 分连续帧 → `forget` 永不归还 → 存 HHDM 虚地址 → 按下标访问。
-///
-/// ## 为什么用 `Index`/`IndexMut` 而不是改 34 处调用点
-///
-/// 表里有 34 处 `t.slots[i]` / `t.slots.iter()`。让 `SlotArray` 实现 `Index`/`IndexMut`
-/// 并提供 `iter()`，**调用点一行都不用改**——改动面从 34 处收缩到 1 个类型定义，
-/// 这也让「改架构」与「改语义」彻底分开：本次只改「表放在哪」，语义一个字节都没动。
-pub(crate) struct SlotArray {
-    /// 槽数组的 HHDM 虚地址。0 = 还没 bootstrap（访问即 panic，见 `as_slice`）。
+/// 指针来源都是 `mm::alloc_handle_slots` 返回的 MOD_BOOT 连续帧；长度在构造时写入，
+/// 访问都在对应表的 `RANK_HANDLE(35)` 锁内，启动期引导表在单核 IF=0 下写入。
+/// 用泛型收口后，原先 `SlotArray` / `CellArray` / 位图各写一份 `from_raw_parts` 的
+/// unsafe 面收缩到本类型两处。
+pub(crate) struct RawArray<T> {
     base: AtomicU64,
-    /// 容量。bootstrap 之后恒等于 `MAX_HANDLES`；0 = 还没 bootstrap。
     len: AtomicUsize,
+    _marker: core::marker::PhantomData<fn() -> T>,
 }
 
-impl SlotArray {
-    const fn new() -> SlotArray {
-        SlotArray { base: AtomicU64::new(0), len: AtomicUsize::new(0) }
+impl<T> RawArray<T> {
+    const fn new() -> RawArray<T> {
+        RawArray { base: AtomicU64::new(0), len: AtomicUsize::new(0), _marker: core::marker::PhantomData }
     }
 
-    /// 分连续帧并交给这张表（照 `bootstrap_frame_info` 的五步）。
-    ///
-    /// **调用方必须持 HANDLE 锁且还没让任何任务跑**（`main` 的启动期）。
-    /// 返回 `Err` 表示分配失败 ⇒ 上层走 `boot-invalid`（判定 37），
-    /// **绝不允许**「失败就用空表继续跑」（ADR-179 决策 4）。
-    pub fn allocate() -> Result<SlotArray, crate::mm::MmError> {
-        let bytes = MAX_HANDLES * core::mem::size_of::<Entry>();
-        let pages = bytes.div_ceil(crate::mm::PAGE);
-        if pages == 0 {
-            // 容量为 0 的退化情形：给一个未 bootstrap 的数组，访问即 panic。
-            // 不该发生（MAX_HANDLES 是编译期非零常量），但类型上必须有个返回值。
-            return Ok(SlotArray::new());
-        }
-        // 2 的幂：phys_alloc 只收 order。向上取整到 2^order。
-        let order = (usize::BITS - 1 - pages.leading_zeros()) as u8;
-        //
-        // **实测教训（ADR-179）**：直接 `phys_alloc(order)` 会分到**物理 2 MiB**，
-        // 那是 bootloader 实际占用的低端区（`init_allocator` 只按 memmap 的 `usable`
-        // 放开，而 bootloader 区在 memmap 里是 usable 但**内容不是零**）。
-        // 后果：表的 `used` 字段读到垃圾 ⇒ `live()` 数出 184470 个句柄（容量只有 4096）。
-        //
-        // 修法：**自己清零**（下面已经做了）+ **按 order 逐级降级重试**，
-        // 让分配器跳过拿不到大块的位置。清零是关键那一步——不清零就等于
-        // 相信「刚分到的物理页是干净的」，而 bootloader 区恰恰不是。
-        // **从 max_phys 的一半之上分配**（ADR-179 实测的修法）。
-        //
-        // 为什么不能直接 `phys_alloc`：它从 `1<<order` 页开始向上找，而**低端物理内存里
-        // 住着 bootloader 的东西**（Limine 模块、AP 停车点、mp_info）。那块在 memmap 里
-        // 是 `usable`、内容却不是零，要到 `reclaim_bootloader_regions()`（`stop_aps` 之后）
-        // 才真正可用。`stage_memory()` 里调 `handle::init()` 时它还没被回收。
-        //
-        // 实测：分到物理 2 MiB ⇒ 清零后 `live()` 仍数出 184470 个句柄（容量 4096）
-        // ⇒ 表被 bootloader 区的内容覆盖。
-        //
-        // 取 `max_phys / 2` 作起点：那是高半区，bootloader 从不往那里放东西，
-        // 且按 2^order 对齐后仍有足够空间（512 MiB 机器 ⇒ 起点 256 MiB）。
-        // **起点是镜像末尾，不是 max_phys/2**（ADR-179 补记四）：
-        //
-        // `max_phys/2` 在 512 MiB 机器上是 256 MiB，而 `fs-open` 档的镜像
-        // `phys_base` 已经到 353 MiB —— **镜像本身跨过了那条线**，于是向上找
-        // 连续块时撞上镜像 ⇒ `handle::init 引导失败 OutOfMemory`（实测）。
-        //
-        // 镜像末尾一定在镜像之后，也一定在 bootloader 区之上（那个区在镜像之前）。
-        let min_phys = crate::mm::image_phys_end()
-            .unwrap_or_else(|| crate::mm::max_phys() / 2);
-        // **分配走 mm 侧的入口**（ADR-180 的环修正，与 `FdTable` 同一修法）：
-        // `capability -> memory` 的新边让强连通分量涨大，`check-module-interfaces` 会红。
-        // **传实际页数，不传 order**（ADR-179 补记四）：order 会把 5632 页
-        // 取整到 16384 页（64 MiB），在 512 MiB 机器上找不到连续块。
-        let _ = order;
-        let va = crate::mm::alloc_handle_slots(pages, min_phys)?;
-        // 清零：`EMPTY` 是全 0 语义（used=false, gen=0, obj=None），
-        // 但**不能假设刚分到的物理页是干净的**（bootloader 可能留了内容）。
-        // SAFETY: va 指向刚分配的 2^order 个连续帧（>= MAX_HANDLES 个 Entry），
-        // 此刻单核 IF=0 的启动期、无并发；这块内存归 MOD_BOOT 永不归还。
-        unsafe {
-            let p = va as *mut Entry;
-            for i in 0..MAX_HANDLES {
-                core::ptr::write(p.add(i), EMPTY);
-            }
-        }
-        // 清零**必须验证**：bootloader 区的内存不是零，若清零没生效，
-        // `live()` 会数出垃圾（实测 184470）。这一步只在启动期跑一次，
-        // 代价是 4096 次字节读，远小于「带着脏表跑一整个 boot」的代价。
-        let mut dirty = 0usize;
-        // SAFETY: 同上面的清零循环（va 指向刚分配的连续帧）。
-        unsafe {
-            let p = va as *const Entry;
-            for i in 0..MAX_HANDLES {
-                if core::ptr::read(p.add(i)).used {
-                    dirty += 1;
-                }
-            }
-        }
-        crate::log_info!(
-            "handle: slots 引导 base={:#x} len={} pages={} 清零后used={}",
-            va, MAX_HANDLES, pages, dirty);
-        Ok(SlotArray {
-            base: AtomicU64::new(va),
-            len: AtomicUsize::new(MAX_HANDLES),
-        })
+    fn from_parts(base: u64, len: usize) -> RawArray<T> {
+        RawArray { base: AtomicU64::new(base), len: AtomicUsize::new(len), _marker: core::marker::PhantomData }
     }
 
-    /// 取切片。**bootstrap 之前调用会 panic** —— 那是刻意的：
-    /// 启动顺序错了就该立刻炸，而不是在空表上继续跑出随机行为。
     #[inline]
-    fn as_slice(&self) -> &[Entry] {
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_ready(&self) -> bool {
+        self.base.load(Ordering::Acquire) != 0 && self.len.load(Ordering::Acquire) > 0
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
         let base = self.base.load(Ordering::Acquire);
         let len = self.len.load(Ordering::Acquire);
-        assert!(base != 0 && len == MAX_HANDLES, "handle slot array not bootstrapped");
-        // SAFETY: base/len 由 `bootstrap` 一次性写入且此后不变（Release/Acquire 配对）；
-        // 内存是 MOD_BOOT 的连续帧、永不归还，生命周期覆盖整个内核；
-        // 调用方都持 HANDLE 锁（RANK_HANDLE），切片只在锁内用。
-        unsafe { core::slice::from_raw_parts(base as *const Entry, len) }
+        assert!(base != 0 && len > 0, "handle raw array not initialized");
+        // SAFETY: base/len 来自 alloc_handle_slots 的连续帧，构造后不变；
+        // 调用方都持有所在表的 RANK_HANDLE(35) 锁（启动期单核、中断关闭）。
+        unsafe { core::slice::from_raw_parts(base as *const T, len) }
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [Entry] {
+    fn as_mut_slice(&mut self) -> &mut [T] {
         let base = self.base.load(Ordering::Acquire);
         let len = self.len.load(Ordering::Acquire);
-        assert!(base != 0 && len == MAX_HANDLES, "handle slot array not bootstrapped");
-        // SAFETY: 同上；`&mut` 的独占性由调用方持 HANDLE 锁保证。
-        unsafe { core::slice::from_raw_parts_mut(base as *mut Entry, len) }
+        assert!(base != 0 && len > 0, "handle raw array not initialized");
+        // SAFETY: 同上；`&mut self` 由持表锁保证独占。
+        unsafe { core::slice::from_raw_parts_mut(base as *mut T, len) }
     }
 
-    /// 遍历（`Table::live` 与 `find` 用）。
     #[inline]
-    pub fn iter(&self) -> core::slice::Iter<'_, Entry> {
+    fn iter(&self) -> core::slice::Iter<'_, T> {
         self.as_slice().iter()
     }
 
-    /// 可变迭代（ADR-179 补记三）：`fs-open` 档的 `reset_for_test` 要用。
-    ///
-    /// **这个方法是 `fs-open` 档编译失败暴露出来的**：ADR-179 只加了 `iter`，
-    /// 而 `handles` 档从不编译走 `iter_mut` 的那两处，所以缺了半年没人发现。
-    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, Entry> {
+    #[inline]
+    fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
         self.as_mut_slice().iter_mut()
+    }
+
+    #[inline]
+    fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        self.as_mut_slice().get_mut(i)
     }
 }
 
-impl core::ops::Index<usize> for SlotArray {
-    type Output = Entry;
+impl<T> core::ops::Index<usize> for RawArray<T> {
+    type Output = T;
     #[inline]
-    fn index(&self, i: usize) -> &Entry {
+    fn index(&self, i: usize) -> &T {
         &self.as_slice()[i]
     }
 }
 
-impl core::ops::IndexMut<usize> for SlotArray {
+impl<T> core::ops::IndexMut<usize> for RawArray<T> {
     #[inline]
-    fn index_mut(&mut self, i: usize) -> &mut Entry {
+    fn index_mut(&mut self, i: usize) -> &mut T {
         &mut self.as_mut_slice()[i]
     }
 }
 
-impl core::ops::Index<u16> for SlotArray {
-    type Output = Entry;
+impl<T> core::ops::Index<u16> for RawArray<T> {
+    type Output = T;
     #[inline]
-    fn index(&self, i: u16) -> &Entry {
+    fn index(&self, i: u16) -> &T {
         &self.as_slice()[usize::from(i)]
     }
 }
 
-impl core::ops::IndexMut<u16> for SlotArray {
+impl<T> core::ops::IndexMut<u16> for RawArray<T> {
     #[inline]
-    fn index_mut(&mut self, i: u16) -> &mut Entry {
+    fn index_mut(&mut self, i: u16) -> &mut T {
         &mut self.as_mut_slice()[usize::from(i)]
     }
 }
 
+/// 每个表最多 256 个共享游标格：句柄里的 `share` 字段是 `u8`，256 是编码上界
+/// （旧实现 `cells` 有 `MAX_HANDLES/2` 格但返回 `i as u8`，第 256 格起会回绕）。
+const MAX_SHARE: usize = 256;
+
+const fn share_cap(cap: usize) -> usize {
+    let half = cap / 2;
+    if half < MAX_SHARE { half } else { MAX_SHARE }
+}
+
+const fn align_up(n: usize, a: usize) -> usize {
+    (n + a - 1) / a * a
+}
+
+/// 一次连续页分配里的布局（表对象 + 槽数组 + 共享游标格 + 空闲位图）。
+#[derive(Clone, Copy)]
+struct TableLayout {
+    slots_off: usize,
+    cells_off: usize,
+    free_off: usize,
+    total_bytes: usize,
+    pages: usize,
+    cap: usize,
+    share: usize,
+    words: usize,
+}
+
+const fn table_layout(cap: usize) -> TableLayout {
+    let share = share_cap(cap);
+    let slots_off = align_up(core::mem::size_of::<IrqSpinLock<Table>>(), 16);
+    let slots_bytes = cap * core::mem::size_of::<Entry>();
+    let cells_off = align_up(slots_off + slots_bytes, 16);
+    let cells_bytes = share * core::mem::size_of::<Cell>();
+    let free_off = align_up(cells_off + cells_bytes, 16);
+    let words = (cap + 63) / 64;
+    let total_bytes = free_off + words * 8;
+    let pages = (total_bytes + crate::mm::PAGE - 1) / crate::mm::PAGE;
+    TableLayout { slots_off, cells_off, free_off, total_bytes, pages, cap, share, words }
+}
+
 struct Table {
-    slots: SlotArray,
-    cells: [Cell; MAX_SHARE],
+    slots: RawArray<Entry>,
+    cells: RawArray<Cell>,
+    free: RawArray<u64>,
+    cap: usize,
+    share: usize,
+    used: usize,
     c: Counters,
 }
 
 impl Table {
     const fn empty() -> Table {
-        Table { slots: SlotArray::new(), cells: [EMPTY_CELL; MAX_SHARE], c: Counters {
-            grants: 0, closes: 0, stale: 0, not_owner: 0, denied: 0, exhausted: 0, transfers: 0,
-            invalid: 0, no_such: 0, revoked: 0, reads: 0, bytes: 0, live_peak: 0,
-        } }
+        Table {
+            slots: RawArray::new(),
+            cells: RawArray::new(),
+            free: RawArray::new(),
+            cap: 0,
+            share: 0,
+            used: 0,
+            c: Counters {
+                grants: 0, closes: 0, stale: 0, not_owner: 0, denied: 0, exhausted: 0,
+                transfers: 0, invalid: 0, no_such: 0, revoked: 0, reads: 0, bytes: 0,
+                live_peak: 0,
+            },
+        }
     }
 
     fn live(&self) -> u32 {
-        let base = self.slots.base.load(Ordering::Acquire);
-        let len = self.slots.len.load(Ordering::Acquire);
-        let n = self.slots.iter().filter(|e| e.used).count() as u32;
-        // 诊断：base/len/计数一起打，一次定位「计数超容量」是表错了还是内存脏了。
-        // 只在异常时打，正常路径不加串口行（§486 的教训：日志会把自己刷超时）。
-        if n as usize > len {
+        if self.used > self.cap {
             crate::log_fatal!(
-                "handle::live 计数 {} 超过容量 {}（base={:#x} len={}）—— 表或内存有误",
-                n, len, base, len);
+                "handle::live 计数 {} 超过容量 {}（cap={}）—— 表或位图有误",
+                self.used, self.cap, self.cap);
         }
-        n
+        self.used as u32
+    }
+
+    /// 空闲位图首置位（O(words)，通常第一字就命中）；只窥视，不改位图。
+    fn peek_free_slot(&mut self) -> Option<usize> {
+        let cap = self.cap;
+        let bits = self.free.as_mut_slice();
+        for (wi, w) in bits.iter().enumerate() {
+            if *w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                let idx = wi * 64 + bit;
+                if idx < cap {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    fn set_slot_free(&mut self, idx: usize, free: bool) {
+        if idx >= self.cap {
+            return;
+        }
+        let word = idx / 64;
+        let mask = 1u64 << (idx % 64);
+        let bits = self.free.as_mut_slice();
+        if free {
+            bits[word] |= mask;
+        } else {
+            bits[word] &= !mask;
+        }
+    }
+
+    fn mark_used(&mut self, idx: usize) {
+        self.set_slot_free(idx, false);
+        self.used += 1;
+    }
+
+    fn mark_free(&mut self, idx: usize) {
+        self.set_slot_free(idx, true);
+        if self.used > 0 {
+            self.used -= 1;
+        }
+    }
+
+    /// 测试填表后按 `slots[].used` 重建位图与 `used` 计数（只给 ktest 的 `fill_console_slots` 用）。
+    #[cfg(feature = "fat32-probe")]
+    fn rebuild_usage_from_slots(&mut self) {
+        let cap = self.cap;
+        let mut used = 0usize;
+        for i in 0..cap {
+            if self.slots[i].used {
+                self.set_slot_free(i, false);
+                used += 1;
+            } else {
+                self.set_slot_free(i, true);
+            }
+        }
+        self.used = used;
     }
 }
 
-const MAX_SHARE: usize = MAX_HANDLES / 2;
+fn alloc_min_phys() -> u64 {
+    crate::mm::image_phys_end().unwrap_or_else(|| crate::mm::max_phys() / 2)
+}
+
+/// 引导表数组：从连续页建槽/格/位图（不写表对象，因为 `TABLE` 本身是 static）。
+fn alloc_boot_table_block(layout: TableLayout) -> Result<(u64, Table), crate::mm::MmError> {
+    let base = crate::mm::alloc_handle_slots(layout.pages, alloc_min_phys())?;
+    let table = Table {
+        slots: RawArray::from_parts(base + layout.slots_off as u64, layout.cap),
+        cells: RawArray::from_parts(base + layout.cells_off as u64, layout.share),
+        free: RawArray::from_parts(base + layout.free_off as u64, layout.words),
+        cap: layout.cap,
+        share: layout.share,
+        used: 0,
+        c: Counters {
+            grants: 0, closes: 0, stale: 0, not_owner: 0, denied: 0, exhausted: 0,
+            transfers: 0, invalid: 0, no_such: 0, revoked: 0, reads: 0, bytes: 0,
+            live_peak: 0,
+        },
+    };
+    let sp = (base + layout.slots_off as u64) as *mut Entry;
+    let cp = (base + layout.cells_off as u64) as *mut Cell;
+    let fp = (base + layout.free_off as u64) as *mut u64;
+    // SAFETY: base 是 alloc_handle_slots 返回的连续页首地址（页对齐、总长 total_bytes
+    // 在 pages*PAGE 内）；此刻启动期单核 IF=0、无并发。逐项写入 EMPTY/EMPTY_CELL，
+    // 不假设 bootloader 区是零（ADR-179 实测 184470 的教训），位图按 cap 截尾置 1。
+    unsafe {
+        for i in 0..layout.cap {
+            core::ptr::write(sp.add(i), EMPTY);
+        }
+        for i in 0..layout.share {
+            core::ptr::write(cp.add(i), EMPTY_CELL);
+        }
+        for w in 0..layout.words {
+            let last_trim = layout.cap % 64;
+            let bits = if w + 1 == layout.words && last_trim != 0 {
+                (1u64 << last_trim) - 1
+            } else {
+                u64::MAX
+            };
+            core::ptr::write(fp.add(w), bits);
+        }
+    }
+    Ok((base, table))
+}
+
+/// 一张私有表：表对象（`IrqSpinLock<Table>`）放在连续页最开头，释放时基址就是
+/// `tptr as u64`，字节数由 `table_layout(PROC_TABLE_CAP).total_bytes` 重算。
+fn alloc_proc_table_block(cap: usize) -> Result<u64, crate::mm::MmError> {
+    let layout = table_layout(cap);
+    let base = crate::mm::alloc_handle_slots(layout.pages, alloc_min_phys())?;
+    let table = Table {
+        slots: RawArray::from_parts(base + layout.slots_off as u64, layout.cap),
+        cells: RawArray::from_parts(base + layout.cells_off as u64, layout.share),
+        free: RawArray::from_parts(base + layout.free_off as u64, layout.words),
+        cap: layout.cap,
+        share: layout.share,
+        used: 0,
+        c: Counters {
+            grants: 0, closes: 0, stale: 0, not_owner: 0, denied: 0, exhausted: 0,
+            transfers: 0, invalid: 0, no_such: 0, revoked: 0, reads: 0, bytes: 0,
+            live_peak: 0,
+        },
+    };
+    let lock = IrqSpinLock::new(RANK_HANDLE, table);
+    let sp = (base + layout.slots_off as u64) as *mut Entry;
+    let cp = (base + layout.cells_off as u64) as *mut Cell;
+    let fp = (base + layout.free_off as u64) as *mut u64;
+    // SAFETY: 同 alloc_boot_table_block；另外把 IrqSpinLock<Table> 写到 block 首部，
+    // 调用方在安装进 PROC_TABLES 前不会发布该指针；释放时由 release_proc_table 独占。
+    unsafe {
+        for i in 0..layout.cap {
+            core::ptr::write(sp.add(i), EMPTY);
+        }
+        for i in 0..layout.share {
+            core::ptr::write(cp.add(i), EMPTY_CELL);
+        }
+        for w in 0..layout.words {
+            let last_trim = layout.cap % 64;
+            let bits = if w + 1 == layout.words && last_trim != 0 {
+                (1u64 << last_trim) - 1
+            } else {
+                u64::MAX
+            };
+            core::ptr::write(fp.add(w), bits);
+        }
+        core::ptr::write(base as *mut IrqSpinLock<Table>, lock);
+    }
+    Ok(base)
+}
+
+/// 表的 `IrqSpinLock<Table>` 永远位于连续页块首部，页面生命周期由 `PROC_TABLES` 持有。
+fn table_at(ptr: u64) -> &'static IrqSpinLock<Table> {
+    // SAFETY: ptr 来自 alloc_proc_table_block（按页对齐、`IrqSpinLock<Table>` 在 offset 0）；
+    // 仅由本文件的 `PROC_TABLES` 在持 `RANK_HANDLE_TABLE(34)` 或读出非零指针后访问，
+    // 释放前先从数组 swap(0)，因此引用在表页归还前有效。
+    unsafe { &*(ptr as *const IrqSpinLock<Table>) }
+}
 
 /// 占一格共享游标（锁内）。引用数从 1 起；世代 0 留给"从未分配"。
 fn cell_alloc(t: &mut Table, cur: CellCur) -> Option<u8> {
@@ -609,7 +738,8 @@ fn cell_alloc(t: &mut Table, cur: CellCur) -> Option<u8> {
 }
 
 fn cell_alloc_with(t: &mut Table, cur: Option<CellCur>) -> Option<u8> {
-    for i in 0..MAX_SHARE {
+    let cells_len = t.cells.len();
+    for i in 0..cells_len {
         if !t.cells[i].used {
             let mut gen = t.cells[i].gen.wrapping_add(1);
             if gen == 0 {
@@ -1057,6 +1187,11 @@ impl FdTable {
 }
 
 static TABLE: IrqSpinLock<Table> = IrqSpinLock::new(RANK_HANDLE, Table::empty());
+/// pid → 私有表指针（0 = 该 pid 还没有分配，ADR-766）。指针指向连续页块首部的
+/// `IrqSpinLock<Table>`；读写都经 `RANK_HANDLE_TABLE(34)` 或 Acquire 快路径。
+static PROC_TABLES: [AtomicU64; PROC_TABLE_SLOTS] =
+    [const { AtomicU64::new(0) }; PROC_TABLE_SLOTS];
+static PROC_TABLES_LOCK: IrqSpinLock<()> = IrqSpinLock::new(RANK_HANDLE_TABLE, ());
 
 /// 引导句柄槽数组（ADR-179）。**必须在 `mm::init_allocator()` 之后、任何任务跑起来之前**。
 ///
@@ -1077,15 +1212,96 @@ static TABLE: IrqSpinLock<Table> = IrqSpinLock::new(RANK_HANDLE, Table::empty())
 /// 分配失败往上传：`main` 收到 `Err` 走 `boot-invalid`（判定 37）。
 /// **绝不允许**「失败就用空表继续跑」（ADR-179 决策 4）。
 pub fn init() -> Result<(), crate::mm::MmError> {
-    // 第一步：锁外分配。此时只取 PMM(30)，符合锁序。
-    let slots = SlotArray::allocate()?;
-    // 第二步：取 HANDLE 锁，只装基址与长度（两个原子写，不碰 mm）。
+    // 第一步：锁外分配。此时只取 PMM(30)，符合锁序（ADR-179）。
+    // ADR-766：槽、共享游标格、空闲位图一起从连续页来，表对象本身仍是 static `TABLE`。
+    let layout = table_layout(MAX_HANDLES);
+    let (base, table) = alloc_boot_table_block(layout)?;
+    let slots_base = base + layout.slots_off as u64;
+    // 第二步：取 HANDLE 锁，只装基址/长度（不碰 mm）。
     let mut g = TABLE.lock();
     let t = g.get();
-    t.slots = slots;
+    t.slots = table.slots;
+    t.cells = table.cells;
+    t.free = table.free;
+    t.cap = layout.cap;
+    t.share = layout.share;
+    t.used = 0;
+    t.c = table.c;
+    crate::log_info!(
+        "handle: slots 引导 base={:#x} len={} pages={} 清零后used={}",
+        slots_base, MAX_HANDLES, layout.pages, 0);
     Ok(())
 }
 
+fn lookup_proc_table(proc: u16) -> Option<&'static IrqSpinLock<Table>> {
+    if proc == u16::MAX || proc as usize >= PROC_TABLE_SLOTS {
+        return None;
+    }
+    let ptr = PROC_TABLES[proc as usize].load(Ordering::Acquire);
+    if ptr == 0 { None } else { Some(table_at(ptr)) }
+}
+
+/// 懒分配一张 pid 私有表（ADR-766）。分配在 34/35 锁外完成；两线程同时首次
+/// 使用同一 pid 时只有一个指针能装进 `PROC_TABLES`，落败者在锁外归还自己那份页。
+fn ensure_proc_table(proc: u16) -> Result<&'static IrqSpinLock<Table>, HErr> {
+    if proc == u16::MAX || proc as usize >= PROC_TABLE_SLOTS {
+        return Err(HErr::NoSuch);
+    }
+    if let Some(t) = lookup_proc_table(proc) {
+        return Ok(t);
+    }
+    let cap = PROC_TABLE_CAP;
+    let raw = alloc_proc_table_block(cap).map_err(|_| HErr::Exhausted)?;
+    let mut chosen = raw;
+    let mut lost = false;
+    {
+        let _g = PROC_TABLES_LOCK.lock();
+        let cell = &PROC_TABLES[proc as usize];
+        let cur = cell.load(Ordering::Acquire);
+        if cur == 0 {
+            cell.store(raw, Ordering::Release);
+        } else {
+            chosen = cur;
+            lost = true;
+        }
+    }
+    if lost {
+        let layout = table_layout(cap);
+        crate::mm::release_handle_pages(raw, layout.total_bytes);
+    }
+    Ok(table_at(chosen))
+}
+
+fn lock_existing_proc(proc: u16) -> Result<IrqGuard<'static, Table>, HErr> {
+    if proc == u16::MAX {
+        return Ok(TABLE.lock());
+    }
+    match lookup_proc_table(proc) {
+        Some(t) => Ok(t.lock()),
+        None => {
+            let mut g = TABLE.lock();
+            g.get().c.no_such += 1;
+            Err(HErr::NoSuch)
+        }
+    }
+}
+
+fn lock_existing(owner: (usize, u32)) -> Result<IrqGuard<'static, Table>, HErr> {
+    lock_existing_proc(proc_of(owner.0))
+}
+
+/// 授受路径用：目标表不存在时懒分配。查/关路径一律走 `lock_existing`，不为
+/// 不存在的句柄凭空建表。
+fn lock_for_grant(owner: (usize, u32)) -> Result<IrqGuard<'static, Table>, HErr> {
+    let proc = proc_of(owner.0);
+    if proc == u16::MAX {
+        return Ok(TABLE.lock());
+    }
+    match lookup_proc_table(proc) {
+        Some(t) => Ok(t.lock()),
+        None => Ok(ensure_proc_table(proc)?.lock()),
+    }
+}
 
 /// 查表 + 所有校验。计数在这里加，所以每个拒绝都有读数。
 fn check(t: &mut Table, h: Handle, owner: (usize, u32), need: u32) -> Result<usize, HErr> {
@@ -1093,8 +1309,18 @@ fn check(t: &mut Table, h: Handle, owner: (usize, u32), need: u32) -> Result<usi
         t.c.invalid += 1;
         return Err(HErr::Invalid);
     };
+    if slot as usize >= t.cap {
+        t.c.invalid += 1;
+        return Err(HErr::Invalid);
+    }
     let e = &mut t.slots[slot as usize];
     if !e.used {
+        // ADR-766：跨表 transfer 把源槽摘除并 bump 世代后，旧句柄应报 Stale；
+        // close/revoke 不 bump 世代（e.gen == 句柄 gen），重复关仍是 NoSuch。
+        if e.gen != 0 && e.gen != gen {
+            t.c.stale += 1;
+            return Err(HErr::Stale);
+        }
         t.c.no_such += 1;
         return Err(HErr::NoSuch);
     }
@@ -1128,37 +1354,20 @@ fn check(t: &mut Table, h: Handle, owner: (usize, u32), need: u32) -> Result<usi
     Ok(slot as usize)
 }
 
-fn owned_by_proc(t: &Table, proc: u16) -> usize {
-    t.slots.iter().filter(|e| e.used
-        && (cfg!(feature = "fault-handle-proc-count") || e.owner_proc == proc)).count()
-}
-
-fn reserve_slot(t: &mut Table, owner: (usize, u32)) -> Result<(usize, u16, usize), HErr> {
+fn reserve_slot(t: &mut Table, owner: (usize, u32)) -> Result<(usize, u16), HErr> {
     let proc = proc_of(owner.0);
-    let mut free_slot = None;
-    let mut owned = 0usize;
-    let mut live_count = 0usize;
-    for (slot, entry) in t.slots.iter().enumerate() {
-        if entry.used {
-            live_count += 1;
-            if proc != u16::MAX && entry.owner_proc == proc {
-                owned += 1;
-            }
-        } else if free_slot.is_none() {
-            free_slot = Some(slot);
-        }
-    }
-    if proc != u16::MAX && owned >= MAX_HANDLES_PER_PROC
+    // 私有表里所有项都属于同一个 proc ⇒ 配额 = t.used；boot 表（NO_PROC）不受配额限制。
+    if proc != u16::MAX && t.used >= MAX_HANDLES_PER_PROC
         && !cfg!(feature = "fault-handle-quota")
     {
         t.c.exhausted += 1;
         return Err(HErr::Exhausted);
     }
-    let Some(slot) = free_slot else {
+    let Some(slot) = t.peek_free_slot() else {
         t.c.exhausted += 1;
         return Err(HErr::Exhausted);
     };
-    Ok((slot, proc, live_count))
+    Ok((slot, proc))
 }
 
 fn commit_slot(
@@ -1168,9 +1377,9 @@ fn commit_slot(
     proc: u16,
     rights: u32,
     obj: ObjRef,
-    live_count: usize,
 ) -> Handle {
     let next = next_gen(t.slots[slot].gen);
+    t.mark_used(slot);
     t.slots[slot] = Entry {
         gen: next,
         used: true,
@@ -1181,7 +1390,7 @@ fn commit_slot(
         obj: Some(obj),
     };
     t.c.grants += 1;
-    let live = (live_count + 1) as u32;
+    let live = t.live();
     if live > t.c.live_peak {
         t.c.live_peak = live;
     }
@@ -1190,12 +1399,12 @@ fn commit_slot(
 
 /// 占一格并提交（**锁内**）。调用方已经在锁外给对象加好了它该有的那份引用。
 fn insert(t: &mut Table, owner: (usize, u32), rights: u32, obj: ObjRef) -> Result<Handle, HErr> {
-    let (slot, proc, live_count) = reserve_slot(t, owner)?;
-    Ok(commit_slot(t, slot, owner, proc, rights, obj, live_count))
+    let (slot, proc) = reserve_slot(t, owner)?;
+    Ok(commit_slot(t, slot, owner, proc, rights, obj))
 }
 
 pub fn grant_console(owner: (usize, u32), rights: u32, sid: u8) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::Console(sid))
 }
 
@@ -1214,7 +1423,7 @@ pub fn grant_file_at(
     cursor: FileCursor,
     rights: u32,
 ) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::File(FileObj { port, part, cursor, share: None }))
 }
 
@@ -1319,7 +1528,7 @@ pub fn grant_vfs_file(
     vol: u64,
 ) -> Result<Handle, HErr> {
     let vol = vfs_cache_vol(vol, part);
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::VfsFile { port, part, cursor, stat, share: None, vol, node: None })
 }
 
@@ -1332,7 +1541,7 @@ pub fn grant_vfs_dir(
     state: DirState,
     rights: u32,
 ) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::VfsDir { port, part, stat, state, share: None, node: None })
 }
 
@@ -1347,7 +1556,7 @@ pub fn grant_vfs_file_node(
     node: VfsNode,
 ) -> Result<Handle, HErr> {
     let vol = vfs_cache_vol(node.vol, part);
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::VfsFile { port, part, cursor, stat, share: None, vol, node: Some(node) })
 }
 
@@ -1361,7 +1570,7 @@ pub fn grant_vfs_dir_node(
     rights: u32,
     node: VfsNode,
 ) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::VfsDir { port, part, stat, state, share: None, node: Some(node) })
 }
 
@@ -1373,7 +1582,7 @@ pub fn grant_aurora_file(
     stat: AuroraEntry,
     rights: u32,
 ) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     // `write_slot: None` —— 只读打开（`grant_aurora_file` 是读路径的入口）。
     // 写路径的槽号由 `begin_write` 占、由 `close` 释放，见 ADR-336。
     insert(g.get(), owner, rights, ObjRef::AuroraFile { port, cursor, stat, share: None, write_slot: None })
@@ -1387,13 +1596,13 @@ pub fn grant_aurora_dir(
     state: AuroraDirState,
     rights: u32,
 ) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::AuroraDir { port, stat, state, share: None })
 }
 
 #[cfg(feature = "fs-open")]
 pub(crate) fn vfs_node_of(h: Handle, owner: (usize, u32)) -> Option<VfsNode> {
-    let mut g = TABLE.lock();
+    let Ok(mut g) = lock_existing(owner) else { return None; };
     let t = g.get();
     let slot = check(t, h, owner, 0).ok()?;
     match t.slots[slot].obj {
@@ -1424,7 +1633,7 @@ fn read_on_disk<T>(
 #[cfg(feature = "fs-open")]
 pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
     let (slot, gen, port, part, mut cursor, cell) = {
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         let t = g.get();
         let slot = check(t, h, owner, RIGHT_READ)?;
         let e_gen = t.slots[slot].gen;
@@ -1493,7 +1702,7 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
             }
         }
     })?;
-    let mut g = TABLE.lock();
+    let mut g = lock_existing(owner)?;
     let t = g.get();
     if let Some((i, cg)) = cell {
         let c = &mut t.cells[i as usize];
@@ -1574,7 +1783,7 @@ impl HandleStat {
 
 #[cfg(feature = "fs-open")]
 pub fn stat(h: Handle, owner: (usize, u32)) -> Result<HandleStat, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_existing(owner)?;
     let t = g.get();
     let slot = check(t, h, owner, 0)?;
     match t.slots[slot].obj {
@@ -1621,6 +1830,7 @@ impl HandleDirent {
 pub struct DirTicket {
     slot: u16,
     gen: u64,
+    proc: u16,
     port: u8,
     part: Option<Partition>,
     state: HandleDirState,
@@ -1639,17 +1849,18 @@ impl DirTicket {
 
 #[cfg(feature = "fs-open")]
 pub fn begin_dir_read(h: Handle, owner: (usize, u32)) -> Result<DirTicket, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_existing(owner)?;
     let t = g.get();
     let slot = check(t, h, owner, RIGHT_READ)?;
+    let proc = proc_of(owner.0);
     let e = &t.slots[slot];
     match e.obj {
         Some(ObjRef::VfsDir { port, part, state, .. }) => {
-            Ok(DirTicket { slot: slot as u16, gen: e.gen, port, part, state: HandleDirState::Fat(state) })
+            Ok(DirTicket { slot: slot as u16, gen: e.gen, proc, port, part, state: HandleDirState::Fat(state) })
         }
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         Some(ObjRef::AuroraDir { port, state, .. }) => {
-            Ok(DirTicket { slot: slot as u16, gen: e.gen, port, part: None, state: HandleDirState::Aurora(state) })
+            Ok(DirTicket { slot: slot as u16, gen: e.gen, proc, port, part: None, state: HandleDirState::Aurora(state) })
         }
         // 目录读专门把文件对象与别的对象类型分开：readdir 落在文件上不是"越权"，
         // 是类型形状错（用户会拿它重试），必须回 ENOTDIR。
@@ -1679,7 +1890,7 @@ pub fn next_dir_entry(ticket: &mut DirTicket) -> Result<Option<HandleDirent>, HE
 
 #[cfg(feature = "fs-open")]
 pub fn commit_dir_read(ticket: DirTicket) -> Result<(), HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_existing_proc(ticket.proc)?;
     let t = g.get();
     let e = &mut t.slots[ticket.slot as usize];
     if !e.used || e.gen != ticket.gen {
@@ -1714,7 +1925,7 @@ pub fn commit_dir_read(ticket: DirTicket) -> Result<(), HErr> {
 pub fn grant_vmo(owner: (usize, u32), id: crate::vmo::VmoId, rights: u32) -> Result<Handle, HErr> {
     crate::vmo::vmo_ref(id).map_err(|_| HErr::NoSuch)?;
     let r = {
-        let mut g = TABLE.lock();
+        let mut g = lock_for_grant(owner)?;
         insert(g.get(), owner, rights, ObjRef::Vmo { slot: id.slot() })
     };
     if r.is_err() {
@@ -1726,8 +1937,14 @@ pub fn grant_vmo(owner: (usize, u32), id: crate::vmo::VmoId, rights: u32) -> Res
 /// 锁外判完活性之后，把这次拒绝记进台账。
 /// **必须重新取一次 35**：活性判据要取 VMM(20)（proc/mm 的表在它下面），
 /// 所以它只能在放掉句柄锁之后跑；计数还归台账，所以这里做第二次很短的取锁。
-fn note(err: HErr) -> HErr {
-    let mut g = TABLE.lock();
+fn note(owner: (usize, u32), err: HErr) -> HErr {
+    let mut g = match proc_of(owner.0) {
+        p if p == u16::MAX => TABLE.lock(),
+        p => match lookup_proc_table(p) {
+            Some(t) => t.lock(),
+            None => TABLE.lock(),
+        },
+    };
     let t = g.get();
     match err {
         HErr::Invalid => t.c.invalid += 1,
@@ -1753,13 +1970,13 @@ fn note(err: HErr) -> HErr {
 /// 槽位活性与世代判据因此归 `sched` 侧的消费方（c-3 的 11/15/16 在用之前自己核），
 /// 用例把这条分工写成可判的读数，不留成散文。
 pub fn grant_job(owner: (usize, u32), job: u16, gen: u32, rights: u32) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::Job { slot: job, gen })
 }
 
 /// 进程版的 `grant_job`，同样由调用方传 `gen`。
 pub fn grant_proc(owner: (usize, u32), proc_id: u16, gen: u32, rights: u32) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::Proc { slot: proc_id, gen })
 }
 
@@ -1773,7 +1990,7 @@ pub fn grant_proc(owner: (usize, u32), proc_id: u16, gen: u32, rights: u32) -> R
 /// 世代不匹配（进程已被 reap 又复用槽）的句柄不算：`gen` 由调用方从
 /// `proc::proc_gen(pid)` 取当前值传进来，旧的 gen 对不上就跳过（ABA）。
 pub fn find_proc(owner: (usize, u32), pid: u16, gen: u32, need: u32) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_existing(owner)?;
     let t = g.get();
     for (i, e) in t.slots.iter().enumerate() {
         if !e.used
@@ -1796,8 +2013,8 @@ pub fn find_proc(owner: (usize, u32), pid: u16, gen: u32, need: u32) -> Result<H
 
 /// 给一个地址空间发句柄。形状同 `grant_job`，活性判据换成 `mm::aspace_live`。
 pub fn grant_aspace(owner: (usize, u32), slot: u16, rights: u32) -> Result<Handle, HErr> {
-    let Some(gen) = crate::mm::aspace_gen(slot) else { return Err(note(HErr::NoSuch)) };
-    let mut g = TABLE.lock();
+    let Some(gen) = crate::mm::aspace_gen(slot) else { return Err(note(owner, HErr::NoSuch)) };
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::ASpace { slot, gen })
 }
 
@@ -1814,9 +2031,9 @@ pub fn grant_aspace(owner: (usize, u32), slot: u16, rights: u32) -> Result<Handl
 /// 只比槽号会让新 socket 继承旧句柄（与 `Proc`/`Job` 同一条坑）。
 pub fn grant_socket(owner: (usize, u32), slot: u16, gen: u32, rights: u32) -> Result<Handle, HErr> {
     if !crate::network::socket::live(slot, gen) {
-        return Err(note(HErr::NoSuch));
+        return Err(note(owner, HErr::NoSuch));
     }
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::Socket { slot, gen })
 }
 
@@ -1827,9 +2044,9 @@ pub fn grant_socket(owner: (usize, u32), slot: u16, gen: u32, rights: u32) -> Re
 #[cfg(feature = "framebuffer")]
 pub fn grant_surface(owner: (usize, u32), slot: u16, gen: u32, rights: u32) -> Result<Handle, HErr> {
     if crate::display::surface::info(slot, gen).is_none() {
-        return Err(note(HErr::NoSuch));
+        return Err(note(owner, HErr::NoSuch));
     }
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::Surface { slot, gen })
 }
 
@@ -1839,25 +2056,25 @@ pub fn grant_surface(owner: (usize, u32), slot: u16, gen: u32, rights: u32) -> R
 #[cfg(feature = "handles")]
 pub fn grant_event(owner: (usize, u32), id: crate::capability::event::EventId, rights: u32) -> Result<Handle, HErr> {
     if !crate::capability::event::live(id) {
-        return Err(note(HErr::NoSuch));
+        return Err(note(owner, HErr::NoSuch));
     }
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::Event { id })
 }
 
 /// 给 Pipe 的一端发名字（ADR-279）。对象的初始端计数由 `pipe::create` 预留。
 #[cfg(feature = "pipe")]
 pub fn grant_pipe(owner: (usize, u32), id: crate::capability::pipe::PipeId, end: crate::capability::pipe::End, rights: u32) -> Result<Handle, HErr> {
-    if !crate::capability::pipe::live(id, end) { return Err(note(HErr::NoSuch)); }
-    let mut g = TABLE.lock();
+    if !crate::capability::pipe::live(id, end) { return Err(note(owner, HErr::NoSuch)); }
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::Pipe { id, end })
 }
 
 pub fn grant_thread(owner: (usize, u32), gidx: usize, id: u32, rights: u32) -> Result<Handle, HErr> {
     if id == 0 {
-        return Err(note(HErr::NoSuch));
+        return Err(note(owner, HErr::NoSuch));
     }
-    let mut g = TABLE.lock();
+    let mut g = lock_for_grant(owner)?;
     insert(g.get(), owner, rights, ObjRef::Thread { gidx, id })
 }
 
@@ -1880,7 +2097,7 @@ fn obj_live(o: &ObjRef) -> bool {
 /// 三段：锁内校验并复制引用 → 放锁后判活性 → 直接返回。中途失败只在 `note` 里补计数。
 pub fn resolve(h: Handle, owner: (usize, u32), need: u32) -> Result<(ObjRef, u32), HErr> {
     let pair = {
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         let t = g.get();
         let slot = check(t, h, owner, need)?;
         match t.slots[slot].obj {
@@ -1893,7 +2110,7 @@ pub fn resolve(h: Handle, owner: (usize, u32), need: u32) -> Result<(ObjRef, u32
     };
     let Some((obj, rights)) = pair else { return Err(HErr::NoSuch) };
     if !obj_live(&obj) {
-        return Err(note(HErr::NoSuch));
+        return Err(note(owner, HErr::NoSuch));
     }
     Ok((obj, rights))
 }
@@ -1902,21 +2119,21 @@ pub fn resolve(h: Handle, owner: (usize, u32), need: u32) -> Result<(ObjRef, u32
 #[cfg(feature = "pipe")]
 pub fn pin_pipe(h: Handle, owner: (usize, u32), need: u32) -> Result<Handle, HErr> {
     let obj = {
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         let t = g.get();
         let slot = check(t, h, owner, need)?;
         match t.slots[slot].obj {
             Some(o @ ObjRef::Pipe { .. }) => o,
-            Some(_) => return Err(note(HErr::Denied)),
-            None => return Err(note(HErr::NoSuch)),
+            Some(_) => return Err(note(owner, HErr::Denied)),
+            None => return Err(note(owner, HErr::NoSuch)),
         }
     };
     if let ObjRef::Pipe { id, end } = obj {
-        if !crate::capability::pipe::retain(id, end) { return Err(note(HErr::NoSuch)); }
+        if !crate::capability::pipe::retain(id, end) { return Err(note(owner, HErr::NoSuch)); }
     }
     let rights = if matches!(obj, ObjRef::Pipe { .. }) { need } else { 0 };
     let r = {
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         insert(g.get(), owner, rights, obj)
     };
     if r.is_err() {
@@ -1946,7 +2163,7 @@ pub fn has(h: Handle, owner: (usize, u32), need: u32) -> bool {
 /// 世代与 `used` 的活性核对留给 `mm::aspace_map_slot`（`capability -> memory` 已登记，
 /// 但那两把锁的取放次序归 mm 自己，句柄层不在 35 之内取 VMM）。
 pub fn aspace_of(h: Handle, owner: (usize, u32), need: u32) -> Result<u16, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_existing(owner)?;
     let t = g.get();
     let slot = check(t, h, owner, need)?;
     match t.slots[slot].obj {
@@ -1958,67 +2175,389 @@ pub fn aspace_of(h: Handle, owner: (usize, u32), need: u32) -> Result<u16, HErr>
     }
 }
 
-/// 转移一个句柄的**所有权**（P5c-3a，ADR-075 决策 4）：改 `owner` 两格 + bump 世代。
+/// 跨表转移前把一个句柄从共享游标格“摊平”成自带游标/节点的独立对象。
 ///
-/// - 要 `RIGHT_TRANSFER`（16 号位，ADR-073 已占）。
-/// - **发送方的旧句柄当场 `Stale`**：世代号在 `check` 里比不过 ⇒ 这条不需要新计数器，
-///   `counters().stale` 的增量就是证人（D3）。
-/// - 返回的是**新句柄值**——`process_start` 回填 `StartupInfo.handles[].handle` 用的正是它。
-///   这也解释了为什么回填必须在转移之后：句柄值含世代号，转移之前谁也填不出来。
-/// - 表仍是全局 16 格（决策 4）：这里没有"移进新进程的表"，只有名字换了主人。
-pub fn transfer(h: Handle, from: (usize, u32), to: (usize, u32)) -> Result<Handle, HErr> {
-    if from == to {
-        return Err(note(HErr::Invalid));
-    }
-    let mut g = TABLE.lock();
-    let t = g.get();
-    let slot = check(t, h, from, RIGHT_TRANSFER)?;
-    let target_proc = proc_of(to.0);
-    if target_proc != u16::MAX && t.slots[slot].owner_proc != target_proc
-        && owned_by_proc(t, target_proc) >= MAX_HANDLES_PER_PROC
-        && !cfg!(feature = "fault-handle-transfer-quota")
-    {
-        t.c.exhausted += 1;
-        return Err(HErr::Exhausted);
-    }
-    let e = &mut t.slots[slot];
-    let next = next_gen(e.gen);
-    e.gen = next;
-    e.owner_gidx = to.0 as u16;
-    e.owner_id = to.1;
-    e.owner_proc = proc_of(to.0);
-    t.c.transfers += 1;
-    Ok(Handle::pack(slot as u16, next))
-}
-
-/// 回滚一次转移（`process_start` 第③步失败时调，ADR-075 决策 3 的那条"②③任一步失败必须回滚②"）。
-/// 用**新句柄值**定位槽位、核对现在的主人就是 `to`，然后把 owner 改回 `from` 并**再 bump 一次世代**
-/// ⇒ 中间态那个新句柄当场失效。
-///
-/// **返回回滚之后的可用名字**（P5c-3 的 refinement，实测逼出来的）：bump 之后**发送方原来那个
-/// 句柄也一起失效**，如果这里只返回 `()`，那一格就变成"谁都 close 不掉的孤儿"——
-/// 现场是漏一份 VMO 引用与一帧、并把后面 14 格用例的收尾闸全打红。
-/// 交回新名字之后调用方 `close` 它即可回到基线，不需要动用 `revoke_task` 那种大范围撤销。
-pub fn transfer_rollback(new_h: Handle, to: (usize, u32), from: (usize, u32)) -> Result<Handle, HErr> {
-    let mut g = TABLE.lock();
-    let t = g.get();
-    let Some((slot, gen)) = new_h.unpack() else {
-        t.c.invalid += 1;
-        return Err(HErr::Invalid);
-    };
-    let e = &mut t.slots[slot as usize];
-    if !e.used || e.gen != gen || e.owner_gidx as usize != to.0 || e.owner_id != to.1 {
-        // 回滚点已经不在这个状态上（槽被关掉/被别人接走）：不硬来，报 NoSuch 让调用方整段退场
+/// - 文件/Aurora 文件：复制当前游标进对象，`share = None`；即使源表还有别的 dup
+///   句柄共享该格（`refs > 1`），也只是把这条名字拆成独立游标——不会发生节点释放。
+/// - VFS 文件/目录：若格子是唯一引用（`refs == 1`）可安全拆下并保留对象自身的
+///   `node` 所有权；若 `refs > 1` 且带 `node`，拆分需要额外 `inode_get`，当前在
+///   `RANK_HANDLE(35)` 锁内不能取 VFS 锁 ⇒ 返回 `Busy`（失败关闭，不造成双释放）。
+fn flatten_obj_for_transfer(t: &mut Table, old: Entry) -> Result<ObjRef, HErr> {
+    let Some(obj) = old.obj else {
         t.c.no_such += 1;
         return Err(HErr::NoSuch);
+    };
+    match obj {
+        ObjRef::File(mut f) => {
+            if let Some(i) = f.share {
+                let Some(cell) = t.cells.get_mut(i as usize) else {
+                    t.c.no_such += 1;
+                    return Err(HErr::NoSuch);
+                };
+                if !cell.used {
+                    t.c.no_such += 1;
+                    return Err(HErr::NoSuch);
+                }
+                let Some(CellCur::Fat(cur)) = cell.cur else {
+                    t.c.no_such += 1;
+                    return Err(HErr::NoSuch);
+                };
+                f.cursor = cur;
+                f.share = None;
+                let _ = cell_release(t, i);
+            }
+            Ok(ObjRef::File(f))
+        }
+        #[cfg(feature = "fs-open")]
+        ObjRef::VfsFile { port, part, cursor, stat, share, vol, node } => {
+            let mut cursor = cursor;
+            let mut share = share;
+            if let Some(i) = share {
+                let refs = match t.cells.get_mut(i as usize) {
+                    Some(c) if c.used => c.refs,
+                    _ => {
+                        t.c.no_such += 1;
+                        return Err(HErr::NoSuch);
+                    }
+                };
+                if node.is_some() && refs > 1 {
+                    t.c.denied += 1;
+                    return Err(HErr::Busy);
+                }
+                let Some(cell) = t.cells.get_mut(i as usize) else {
+                    t.c.no_such += 1;
+                    return Err(HErr::NoSuch);
+                };
+                match cell.cur {
+                    Some(CellCur::Vfs(c)) => cursor = c,
+                    _ => {
+                        t.c.no_such += 1;
+                        return Err(HErr::NoSuch);
+                    }
+                }
+                share = None;
+                let _ = cell_release(t, i);
+            }
+            Ok(ObjRef::VfsFile { port, part, cursor, stat, share, vol, node })
+        }
+        #[cfg(feature = "fs-open")]
+        ObjRef::VfsDir { port, part, stat, state, share, node } => {
+            let mut share = share;
+            if let Some(i) = share {
+                let refs = match t.cells.get_mut(i as usize) {
+                    Some(c) if c.used => c.refs,
+                    _ => {
+                        t.c.no_such += 1;
+                        return Err(HErr::NoSuch);
+                    }
+                };
+                if node.is_some() && refs > 1 {
+                    t.c.denied += 1;
+                    return Err(HErr::Busy);
+                }
+                share = None;
+                let _ = cell_release(t, i);
+            }
+            Ok(ObjRef::VfsDir { port, part, stat, state, share, node })
+        }
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        ObjRef::AuroraFile { port, cursor, share, rights, write_slot } => {
+            let mut cursor = cursor;
+            let mut share = share;
+            if let Some(i) = share {
+                let Some(cell) = t.cells.get_mut(i as usize) else {
+                    t.c.no_such += 1;
+                    return Err(HErr::NoSuch);
+                };
+                if !cell.used {
+                    t.c.no_such += 1;
+                    return Err(HErr::NoSuch);
+                }
+                match cell.cur {
+                    Some(CellCur::Aurora(c)) => cursor = c,
+                    _ => {
+                        t.c.no_such += 1;
+                        return Err(HErr::NoSuch);
+                    }
+                }
+                share = None;
+                let _ = cell_release(t, i);
+            }
+            Ok(ObjRef::AuroraFile { port, cursor, share, rights, write_slot })
+        }
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        ObjRef::AuroraDir { port, state, share } => {
+            let mut share = share;
+            if let Some(i) = share {
+                let _ = cell_release(t, i);
+                share = None;
+            }
+            Ok(ObjRef::AuroraDir { port, state, share })
+        }
+        other => Ok(other),
     }
-    let next = next_gen(gen);
-    e.gen = next;
-    e.owner_gidx = from.0 as u16;
-    e.owner_id = from.1;
-    e.owner_proc = proc_of(from.0);
-    t.c.transfers += 1;
-    Ok(Handle::pack(slot, next))
+}
+
+const fn proc_owner_id(proc: u16) -> u16 { proc }
+
+/// 转移一个句柄的**所有权**（P5c-3a / ADR-075 / ADR-766）。
+///
+/// - 同表（同进程的两线程或两个 `NO_PROC` 任务）：原位改 owner 两格 + bump 世代，
+///   不碰位图/`used`。
+/// - 跨表：持 `RANK_HANDLE_TABLE(34)` 串行化，目标表先用空闲位图预留一格并 `used+1`，
+///   源表校验/摊平共享游标/摘槽并 bump 源槽世代（旧句柄 `Stale`），最后目标表提交
+///   新槽并分配目标世代。目标配额满 ⇒ `Exhausted` 且源表完全没动。
+pub fn transfer(h: Handle, from: (usize, u32), to: (usize, u32)) -> Result<Handle, HErr> {
+    if from == to {
+        return Err(note(from, HErr::Invalid));
+    }
+    let src_proc = proc_of(from.0);
+    let dst_proc = proc_of(to.0);
+    if src_proc == dst_proc {
+        let mut g = lock_existing(from)?;
+        let t = g.get();
+        let slot = check(t, h, from, RIGHT_TRANSFER)?;
+        let e = &mut t.slots[slot];
+        let next = next_gen(e.gen);
+        e.gen = next;
+        e.owner_gidx = to.0 as u16;
+        e.owner_id = to.1;
+        e.owner_proc = proc_owner_id(dst_proc);
+        t.c.transfers += 1;
+        return Ok(Handle::pack(slot as u16, next));
+    }
+
+    let src_tbl: &'static IrqSpinLock<Table> = if src_proc == u16::MAX {
+        &TABLE
+    } else {
+        match lookup_proc_table(src_proc) {
+            Some(t) => t,
+            None => return Err(note(from, HErr::NoSuch)),
+        }
+    };
+    let dst_tbl: &'static IrqSpinLock<Table> = if dst_proc == u16::MAX {
+        &TABLE
+    } else {
+        ensure_proc_table(dst_proc)?
+    };
+
+    let reg = PROC_TABLES_LOCK.lock();
+    if src_proc != u16::MAX {
+        let cur = PROC_TABLES[src_proc as usize].load(Ordering::Acquire);
+        if cur != src_tbl as *const _ as u64 {
+            drop(reg);
+            return Err(note(from, HErr::NoSuch));
+        }
+    }
+    if dst_proc != u16::MAX {
+        let cur = PROC_TABLES[dst_proc as usize].load(Ordering::Acquire);
+        if cur != dst_tbl as *const _ as u64 {
+            drop(reg);
+            return Err(note(to, HErr::Exhausted));
+        }
+    }
+
+    // 1. 目标表占位：清空闲位、used+1，槽内容保持“未用”；配额不满足时源表未动。
+    let (dst_slot, dst_old_gen) = {
+        let mut tg = dst_tbl.lock();
+        let t = tg.get();
+        if dst_proc != u16::MAX && t.used >= MAX_HANDLES_PER_PROC
+            && !cfg!(feature = "fault-handle-transfer-quota")
+        {
+            t.c.exhausted += 1;
+            return Err(HErr::Exhausted);
+        }
+        let Some(slot) = t.peek_free_slot() else {
+            t.c.exhausted += 1;
+            return Err(HErr::Exhausted);
+        };
+        let old_gen = t.slots[slot].gen;
+        t.mark_used(slot);
+        (slot, old_gen)
+    };
+
+    // 2. 源表校验/摊平/摘除并 bump 源槽世代。失败要把目标占位退掉。
+    let detached = (|| -> Result<(ObjRef, u32), HErr> {
+        let mut sg = src_tbl.lock();
+        let t = sg.get();
+        let slot = check(t, h, from, RIGHT_TRANSFER)?;
+        let old = t.slots[slot];
+        let obj = flatten_obj_for_transfer(t, old)?;
+        let rights = old.rights;
+        let old_gen = old.gen;
+        t.slots[slot].used = false;
+        t.slots[slot].obj = None;
+        t.slots[slot].rights = 0;
+        t.slots[slot].gen = next_gen(old_gen);
+        t.mark_free(slot);
+        Ok((obj, rights))
+    })();
+    let (obj, rights) = match detached {
+        Ok(v) => v,
+        Err(e) => {
+            let mut tg = dst_tbl.lock();
+            tg.get().mark_free(dst_slot);
+            return Err(e);
+        }
+    };
+
+    // 3. 目标表提交占位槽。占位已清空闲位且 used 已 +1，这里只填 Entry。
+    let new_gen = {
+        let mut tg = dst_tbl.lock();
+        let t = tg.get();
+        let next = next_gen(dst_old_gen);
+        t.slots[dst_slot] = Entry {
+            gen: next,
+            used: true,
+            owner_gidx: to.0 as u16,
+            owner_id: to.1,
+            owner_proc: proc_owner_id(dst_proc),
+            rights,
+            obj: Some(obj),
+        };
+        t.c.transfers += 1;
+        let live = t.live();
+        if live > t.c.live_peak {
+            t.c.live_peak = live;
+        }
+        next
+    };
+    drop(reg);
+    Ok(Handle::pack(dst_slot as u16, new_gen))
+}
+
+/// 回滚一次转移（`process_start` 第③步失败时调，ADR-075 决策 3）。
+/// 用新句柄值定位、核对现在的主人就是 `to`，再把 owner 改回 `from` 并再 bump 一次
+/// 世代 ⇒ 中间态新句柄失效，交回可用的新名字。跨表回滚走与 `transfer` 相同的
+/// “目标占位→源摘除→目标提交”三段，锁序仍是 `HANDLE_TABLE(34) → HANDLE(35)`。
+pub fn transfer_rollback(new_h: Handle, to: (usize, u32), from: (usize, u32)) -> Result<Handle, HErr> {
+    let to_proc = proc_of(to.0);
+    let from_proc = proc_of(from.0);
+    if to_proc == from_proc {
+        let mut g = lock_existing(to)?;
+        let t = g.get();
+        let Some((slot, gen)) = new_h.unpack() else {
+            t.c.invalid += 1;
+            return Err(HErr::Invalid);
+        };
+        if slot as usize >= t.cap {
+            t.c.invalid += 1;
+            return Err(HErr::Invalid);
+        }
+        let e = &mut t.slots[slot as usize];
+        if !e.used || e.gen != gen || e.owner_gidx as usize != to.0 || e.owner_id != to.1 {
+            t.c.no_such += 1;
+            return Err(HErr::NoSuch);
+        }
+        let next = next_gen(gen);
+        e.gen = next;
+        e.owner_gidx = from.0 as u16;
+        e.owner_id = from.1;
+        e.owner_proc = proc_owner_id(from_proc);
+        t.c.transfers += 1;
+        return Ok(Handle::pack(slot, next));
+    }
+
+    if new_h.unpack().is_none() {
+        return Err(note(to, HErr::Invalid));
+    }
+    let src_tbl: &'static IrqSpinLock<Table> = if to_proc == u16::MAX {
+        &TABLE
+    } else {
+        match lookup_proc_table(to_proc) {
+            Some(t) => t,
+            None => return Err(note(to, HErr::NoSuch)),
+        }
+    };
+    let dst_tbl: &'static IrqSpinLock<Table> = if from_proc == u16::MAX {
+        &TABLE
+    } else {
+        ensure_proc_table(from_proc)?
+    };
+    let reg = PROC_TABLES_LOCK.lock();
+    if to_proc != u16::MAX {
+        let cur = PROC_TABLES[to_proc as usize].load(Ordering::Acquire);
+        if cur != src_tbl as *const _ as u64 {
+            drop(reg);
+            return Err(note(to, HErr::NoSuch));
+        }
+    }
+    if from_proc != u16::MAX {
+        let cur = PROC_TABLES[from_proc as usize].load(Ordering::Acquire);
+        if cur != dst_tbl as *const _ as u64 {
+            drop(reg);
+            return Err(note(from, HErr::Exhausted));
+        }
+    }
+
+    let (dst_slot, dst_old_gen) = {
+        let mut dg = dst_tbl.lock();
+        let t = dg.get();
+        let Some(slot) = t.peek_free_slot() else {
+            t.c.exhausted += 1;
+            return Err(HErr::Exhausted);
+        };
+        let old_gen = t.slots[slot].gen;
+        t.mark_used(slot);
+        (slot, old_gen)
+    };
+
+    let detached = (|| -> Result<(ObjRef, u32), HErr> {
+        let mut sg = src_tbl.lock();
+        let t = sg.get();
+        let Some((slot, gen)) = new_h.unpack() else {
+            t.c.invalid += 1;
+            return Err(HErr::Invalid);
+        };
+        if slot as usize >= t.cap {
+            t.c.invalid += 1;
+            return Err(HErr::Invalid);
+        }
+        let old = t.slots[slot as usize];
+        if !old.used || old.gen != gen || old.owner_gidx as usize != to.0 || old.owner_id != to.1 {
+            t.c.no_such += 1;
+            return Err(HErr::NoSuch);
+        }
+        let obj = flatten_obj_for_transfer(t, old)?;
+        let rights = old.rights;
+        t.slots[slot as usize].used = false;
+        t.slots[slot as usize].obj = None;
+        t.slots[slot as usize].rights = 0;
+        t.slots[slot as usize].gen = next_gen(gen);
+        t.mark_free(slot as usize);
+        Ok((obj, rights))
+    })();
+    let (obj, rights) = match detached {
+        Ok(v) => v,
+        Err(e) => {
+            let mut dg = dst_tbl.lock();
+            dg.get().mark_free(dst_slot);
+            return Err(e);
+        }
+    };
+
+    let new_gen = {
+        let mut dg = dst_tbl.lock();
+        let t = dg.get();
+        let next = next_gen(dst_old_gen);
+        t.slots[dst_slot] = Entry {
+            gen: next,
+            used: true,
+            owner_gidx: from.0 as u16,
+            owner_id: from.1,
+            owner_proc: proc_owner_id(from_proc),
+            rights,
+            obj: Some(obj),
+        };
+        t.c.transfers += 1;
+        let live = t.live();
+        if live > t.c.live_peak {
+            t.c.live_peak = live;
+        }
+        next
+    };
+    drop(reg);
+    Ok(Handle::pack(dst_slot as u16, new_gen))
 }
 
 /// 每槽独立；1..=GEN_MAX，跳过 0；到顶**回绕到 1**（设计 §9 G：承诺是计数上界，
@@ -2037,7 +2576,7 @@ fn next_gen(prev: u64) -> u64 {
 pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
     // **ADR-336**：Aurora 写句柄关闭时要提交。槽号在锁内取出，提交在锁外做。
     let (obj, node) = {
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         let t = g.get();
         let slot = check(t, h, owner, 0)?;
         let obj = t.slots[slot].obj.take();
@@ -2066,6 +2605,7 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
         let node: Option<()> = None;
         if !cfg!(feature = "fault-handle-close-used") {
             t.slots[slot].used = false;
+            t.mark_free(slot);
         }
         t.slots[slot].rights = 0;
         t.c.closes += 1;
@@ -2138,7 +2678,7 @@ fn take_aurora_wslot(obj: &Option<ObjRef>) -> Option<u8> {
 /// * 其余 kind：引用本来就是"槽号 + 世代"，复制值即共享本体。
 pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HErr> {
     {
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         let t = g.get();
         let source_slot = check(t, h, owner, RIGHT_DUP)?;
         let old = t.slots[source_slot];
@@ -2227,15 +2767,15 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
         if let Some(obj) = shared {
             // 原句柄也改指向共享格子（第一次 dup 时它是 None；之后的 dup 是同一个 i）。
             t.slots[source_slot].obj = Some(obj);
-            let (slot, proc, live_count) = match reserved {
+            let (slot, proc) = match reserved {
                 Some(value) => value,
                 None => reserve_slot(t, owner)?,
             };
-            return Ok(commit_slot(t, slot, owner, proc, new_rights, obj, live_count));
+            return Ok(commit_slot(t, slot, owner, proc, new_rights, obj));
         }
     }
     let obj = {
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         let t = g.get();
         let slot = check(t, h, owner, RIGHT_DUP)?;
         match t.slots[slot].obj {
@@ -2266,7 +2806,7 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
         if !crate::capability::pipe::retain(id, end) { return Err(HErr::NoSuch); }
     }
     let r = {
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         insert(g.get(), owner, new_rights, obj)
     };
     if r.is_err() {
@@ -2296,7 +2836,7 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
 /// 查出句柄背后的 VMO 引用（ADR-074 的 syscall 13/14 用）。**锁内只读表**：
 /// 校验形状/世代/主人/权限之后把 Copy 的槽号带出去，对象本体的操作一律在放锁之后做。
 pub fn vmo_of(h: Handle, owner: (usize, u32), need: u32) -> Result<crate::vmo::VmoId, HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_existing(owner)?;
     let t = g.get();
     let slot = check(t, h, owner, need)?;
     match t.slots[slot].obj {
@@ -2327,6 +2867,7 @@ enum ReadTicketKind {
 pub struct ReadTicket {
     slot: u16,
     gen: u64,
+    proc: u16,
     port: u8,
     part: Option<Partition>,
     /// 共享游标格 `(下标, 世代)`；`None` = 游标在本表项（未 dup 的老形状）。
@@ -2391,7 +2932,8 @@ impl ReadTicket {
 }
 
 pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
-    let mut g = TABLE.lock();
+    let proc = proc_of(owner.0);
+    let mut g = lock_existing(owner)?;
     let t = g.get();
     let slot = check(t, h, owner, RIGHT_READ)?;
     let e_gen = t.slots[slot].gen;
@@ -2412,6 +2954,7 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
             Ok(ReadTicket {
                 slot: slot as u16,
                 gen: e_gen,
+                proc,
                 port: f.port,
                 part: f.part,
                 cell,
@@ -2435,6 +2978,7 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
             Ok(ReadTicket {
                 slot: slot as u16,
                 gen: e_gen,
+                proc,
                 port,
                 part,
                 cell,
@@ -2454,6 +2998,7 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
             Ok(ReadTicket {
                 slot: slot as u16,
                 gen: e_gen,
+                proc,
                 port,
                 part: None,
                 cell,
@@ -2482,7 +3027,7 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
 
 /// 提交。表项必须仍是同一槽、同一世代——否则这次读的成果作废（返回 Stale）。
 pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
-    let mut g = TABLE.lock();
+    let mut g = lock_existing_proc(ticket.proc)?;
     let t = g.get();
     let committed = if let Some((i, cg)) = ticket.cell {
         // 共享格子：只认格子的世代。句柄可以在读盘期间被别的名字关掉——那不影响提交，
@@ -2587,6 +3132,7 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
     // 改法与 `RANK_NET(36)` / `RANK_PIPE(19)` 的老纪律一致：**HANDLE 锁内只读表项，
     // 把要用的信息拷出来，放锁之后再取内层锁**。路径上限 128 字节，拷到栈上即可
     // （不是 `LARGE_MAX` 那种按容量开的缓冲）。
+    let proc = proc_of(owner.0);
     #[cfg(feature = "aurorafs-rw")]
     let mut name = [0u8; AURORA_PATH_BYTES];
     #[cfg(feature = "aurorafs-rw")]
@@ -2601,7 +3147,7 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
     let mut aurora_gen = 0u64;
 
     {
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         let t = g.get();
         let slot = check(t, h, owner, RIGHT_WRITE)?;
         let e_gen = t.slots[slot].gen;
@@ -2623,6 +3169,7 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
                 return Ok(ReadTicket {
                     slot: slot as u16,
                     gen: e_gen,
+                    proc,
                     port,
                     part,
                     cell,
@@ -2688,7 +3235,7 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
         //
         // 回写要**重取一次锁**并复核世代：占槽与回写之间句柄可能已被 close，
         // 世代不符就释放刚占的槽（否则又漏一个）。
-        let mut g = TABLE.lock();
+        let mut g = lock_existing(owner)?;
         let t = g.get();
         // `SlotArray` 只有 `Index`/`IndexMut`，没有 `get()`：先比长度再索引。
         let same = aurora_slot < MAX_HANDLES
@@ -2704,6 +3251,7 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
         return Ok(ReadTicket {
             slot: aurora_slot as u16,
             gen: aurora_gen,
+            proc,
             port,
             part: None,
             cell: None,
@@ -2771,18 +3319,56 @@ pub fn read_with(h: Handle, owner: (usize, u32), disk: &dyn Block, dst: &mut [u8
     Ok(n)
 }
 
-/// ADR-098 诊断：句柄表当前占了几格（容量以 `MAX_HANDLES` 为唯一事实）。
-/// 只读、只取一次表锁；用来把 16 号里的 `-6` 分成"表满"与"表不满"两种——
-/// 这两类的下一步完全不同（前者去查谁没还，后者去查 `transfer` 的权限/世代）。
+/// 全局聚合读数：`HANDLE_TABLE(34)` 下依次锁引导表与各已分配私有表（34→35 合法）。
+/// 普通同进程句柄操作**不**走这里，只取自己表的 `RANK_HANDLE(35)`。
+fn sum_used_locked() -> usize {
+    let mut total = TABLE.lock().get().used;
+    for slot in PROC_TABLES.iter() {
+        let ptr = slot.load(Ordering::Acquire);
+        if ptr != 0 {
+            total += table_at(ptr).lock().get().used;
+        }
+    }
+    total
+}
+
+fn add_counters(a: &mut Counters, b: &Counters) {
+    a.grants = a.grants.saturating_add(b.grants);
+    a.closes = a.closes.saturating_add(b.closes);
+    a.stale = a.stale.saturating_add(b.stale);
+    a.not_owner = a.not_owner.saturating_add(b.not_owner);
+    a.denied = a.denied.saturating_add(b.denied);
+    a.exhausted = a.exhausted.saturating_add(b.exhausted);
+    a.invalid = a.invalid.saturating_add(b.invalid);
+    a.no_such = a.no_such.saturating_add(b.no_such);
+    a.revoked = a.revoked.saturating_add(b.revoked);
+    a.transfers = a.transfers.saturating_add(b.transfers);
+    a.reads = a.reads.saturating_add(b.reads);
+    a.bytes = a.bytes.saturating_add(b.bytes);
+    a.live_peak = a.live_peak.max(b.live_peak);
+}
+
+/// ADR-098 诊断：所有句柄表当前占了几格（引导表 + 各私有表）。
 pub fn used() -> usize {
-    TABLE.lock().get().live() as usize
+    let _reg = PROC_TABLES_LOCK.lock();
+    sum_used_locked()
 }
 
 /// 任务退出撤销（`reap` 调用）：主人的两格都对上的表项全部清掉。
-/// **两段式**（ADR-074 决策 1）：锁内清槽并把 VMO 槽号抄出来，**放锁之后**逐个 `vmo_unref`。
-/// 文件对象仍然不持帧（设计 §7）；VMO 持帧，所以归还这一步必须发生在 HANDLE 锁之外。
-/// 调用点 `sched.rs:343` 也不在 RUNQ 锁内 ⇒ 这条路上没有"拿队列锁等跨 CPU 回执"的形状。
+///
+/// ADR-766：按 `proc_of(gidx)` 选中引导表或该 pid 的私有表；只锁那一张表。
+/// **两段式**（ADR-074 决策 1）：锁内清槽、清位图并抄出 VMO/管线/Pipe 批次，
+/// **放锁之后**才 `vmo_unref`/`pipe::release`/`close_node`（35→20 禁止）。
 pub fn revoke_task(gidx: usize, id: u32) -> usize {
+    let proc = proc_of(gidx);
+    let tbl: &'static IrqSpinLock<Table> = if proc == u16::MAX {
+        &TABLE
+    } else {
+        match lookup_proc_table(proc) {
+            Some(t) => t,
+            None => return 0,
+        }
+    };
     let mut vmos = [0u8; MAX_REVOKE_VMOS];
     let mut nv = 0usize;
     #[cfg(feature = "fs-open")]
@@ -2796,9 +3382,10 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
         let mut batch = [None; 64];
         let mut bn = 0usize;
         {
-            let mut g = TABLE.lock();
+            let mut g = tbl.lock();
             let t = g.get();
-            for i in 0..MAX_HANDLES {
+            let cap = t.cap;
+            for i in 0..cap {
                 if t.slots[i].used && t.slots[i].owner_gidx as usize == gidx
                     && (cfg!(feature = "fault-handle-revoke-owner") || t.slots[i].owner_id == id)
                     && matches!(t.slots[i].obj, Some(ObjRef::Pipe { .. }))
@@ -2808,8 +3395,8 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
                         if let Some(slot) = batch.get_mut(bn) { *slot = Some((id, end)); bn += 1; }
                     }
                     t.slots[i].used = false;
-                    t.slots[i].obj = None;
                     t.slots[i].rights = 0;
+                    t.mark_free(i);
                     pipe_count += 1;
                     if bn == batch.len() { break; }
                 }
@@ -2827,10 +3414,11 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
         }
     }
     let n = {
-        let mut g = TABLE.lock();
+        let mut g = tbl.lock();
         let t = g.get();
+        let cap = t.cap;
         let mut n = 0u32;
-        for i in 0..MAX_HANDLES {
+        for i in 0..cap {
             if t.slots[i].used && t.slots[i].owner_gidx as usize == gidx
                 && (cfg!(feature = "fault-handle-revoke-owner") || t.slots[i].owner_id == id)
             {
@@ -2839,8 +3427,6 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
                     if nv < vmos.len() { vmos[nv] = slot; nv += 1; }
                 }
                 // ADR-354：事件对象在 revoke 上减引用（槽位归零时释放）。
-                // **放在这里而不是 `release_obj_ref`**：后者被 `fs-open` 门控，
-                // 而事件对象不该依赖文件系统特性。
                 if let Some(ObjRef::Event { id }) = obj {
                     let _ = crate::capability::event::release(id);
                 }
@@ -2848,9 +3434,19 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
                 if let Some(obj) = obj {
                     collect_node(&mut nodes, &mut nn, release_obj_ref(t, obj));
                 }
+                #[cfg(not(feature = "fs-open"))]
+                if let Some(obj) = obj {
+                    if let ObjRef::File(FileObj { share, .. }) = obj {
+                        if let Some(i) = share { let _ = cell_release(t, i); }
+                    }
+                    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+                    if let ObjRef::AuroraFile { share, .. } = obj {
+                        if let Some(i) = share { let _ = cell_release(t, i); }
+                    }
+                }
                 t.slots[i].used = false;
-                t.slots[i].obj = None;
                 t.slots[i].rights = 0;
+                t.mark_free(i);
                 n += 1;
             }
         }
@@ -2870,26 +3466,194 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
     { n as usize }
 }
 
+/// 释放一个 pid 的私有句柄表（sched `proc_reap`/`proc_discard` 在 VMM/fd 之后调，ADR-766）。
+///
+/// 先在 `RANK_HANDLE_TABLE(34)` 下把指针 `swap(0)` 摘除，再锁表分批清槽；VMO、
+/// 管线、Pipe 引用与 VfsNode 都放锁后在批量外释放，最后按 `table_layout` 实际字节数
+/// 精确归还连续页。调用方不得持 VMM/HANDLE 锁。
+pub fn release_proc_table(pid: u16) {
+    if pid == u16::MAX || pid as usize >= PROC_TABLE_SLOTS {
+        return;
+    }
+    let raw = {
+        let _reg = PROC_TABLES_LOCK.lock();
+        PROC_TABLES[pid as usize].swap(0, Ordering::AcqRel)
+    };
+    if raw == 0 {
+        return;
+    }
+    let tbl = table_at(raw);
+    loop {
+        let mut vmos = [0u8; MAX_REVOKE_VMOS];
+        let mut nv = 0usize;
+        #[cfg(feature = "fs-open")]
+        let mut nodes = [EMPTY_NODE_REF; crate::filesystem::vfs_ro::INODE_MAX];
+        #[cfg(feature = "fs-open")]
+        let mut nn = 0usize;
+        #[cfg(feature = "pipe")]
+        let mut pipes = [None; 64];
+        #[cfg(feature = "pipe")]
+        let mut np = 0usize;
+        let mut progress = false;
+        {
+            let mut g = tbl.lock();
+            let t = g.get();
+            let cap = t.cap;
+            let mut processed = 0usize;
+            for i in 0..cap {
+                if !t.slots[i].used && t.slots[i].obj.is_none() {
+                    continue;
+                }
+                let obj = t.slots[i].obj.take();
+                t.slots[i].used = false;
+                t.slots[i].rights = 0;
+                progress = true;
+                processed += 1;
+                if let Some(obj) = obj {
+                    if let ObjRef::Vmo { slot } = obj {
+                        if nv < vmos.len() { vmos[nv] = slot; nv += 1; }
+                    }
+                    #[cfg(feature = "pipe")]
+                    if let ObjRef::Pipe { id, end } = obj {
+                        if np < pipes.len() { pipes[np] = Some((id, end)); np += 1; }
+                    }
+                    if let ObjRef::Event { id } = obj {
+                        let _ = crate::capability::event::release(id);
+                    }
+                    #[cfg(feature = "fs-open")]
+                    {
+                        collect_node(&mut nodes, &mut nn, release_obj_ref(t, obj));
+                    }
+                    #[cfg(not(feature = "fs-open"))]
+                    match obj {
+                        ObjRef::File(FileObj { share, .. }) => {
+                            if let Some(i) = share { let _ = cell_release(t, i); }
+                        }
+                        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+                        ObjRef::AuroraFile { share, .. } => {
+                            if let Some(i) = share { let _ = cell_release(t, i); }
+                        }
+                        _ => {}
+                    }
+                }
+                if processed >= 64 { break; }
+            }
+            if processed > 0 {
+                t.used = t.used.saturating_sub(processed);
+            }
+        }
+        #[cfg(feature = "pipe")]
+        for item in pipes.iter().take(np).flatten() {
+            let (id, end) = *item;
+            if crate::capability::pipe::release(id, end) {
+                match end {
+                    crate::capability::pipe::End::Read => crate::capability::pipe::wake_writers(),
+                    crate::capability::pipe::End::Write => crate::capability::pipe::wake_readers(),
+                }
+            }
+        }
+        for slot in vmos.iter().take(nv) {
+            crate::vmo::vmo_unref(crate::vmo::VmoId::from_slot(*slot));
+        }
+        #[cfg(feature = "fs-open")]
+        release_nodes(&nodes, nn);
+        if !progress { break; }
+    }
+    // 清共享游标格（清出可能残留的 VfsNode，锁外归还）后归还整块连续页。
+    #[cfg(feature = "fs-open")]
+    {
+        let mut nodes = [EMPTY_NODE_REF; crate::filesystem::vfs_ro::INODE_MAX];
+        let mut nn = 0usize;
+        {
+            let mut g = tbl.lock();
+            let t = g.get();
+            let n = t.cells.len();
+            for i in 0..n {
+                if let Some(node) = t.cells[i].node.take() {
+                    collect_node(&mut nodes, &mut nn, Some(node));
+                }
+                t.cells[i] = EMPTY_CELL;
+            }
+            t.used = 0;
+        }
+        release_nodes(&nodes, nn);
+    }
+    #[cfg(not(feature = "fs-open"))]
+    {
+        let mut g = tbl.lock();
+        let t = g.get();
+        let n = t.cells.len();
+        for i in 0..n { t.cells[i] = EMPTY_CELL; }
+        t.used = 0;
+    }
+    let layout = table_layout(PROC_TABLE_CAP);
+    crate::mm::release_handle_pages(raw, layout.total_bytes);
+}
+
+/// 诊断用：某 pid 的私有表是否还挂着。
+pub fn proc_table_live_for_test(pid: u16) -> bool {
+    if pid == u16::MAX || pid as usize >= PROC_TABLE_SLOTS {
+        return false;
+    }
+    PROC_TABLES[pid as usize].load(Ordering::Acquire) != 0
+}
+
 pub fn is_live(h: Handle) -> bool {
     let Some((slot, gen)) = h.unpack() else { return false };
-    let mut g = TABLE.lock();
-    let entry = &g.get().slots[slot as usize];
-    entry.used && (cfg!(feature = "fault-handle-is-live-gen") || entry.gen == gen)
+    let _reg = PROC_TABLES_LOCK.lock();
+    let check_one = |tbl: &'static IrqSpinLock<Table>| -> bool {
+        let mut g = tbl.lock();
+        let t = g.get();
+        if slot as usize >= t.cap { return false; }
+        let entry = &t.slots[slot as usize];
+        entry.used && (cfg!(feature = "fault-handle-is-live-gen") || entry.gen == gen)
+    };
+    if check_one(&TABLE) { return true; }
+    for p in PROC_TABLES.iter() {
+        let ptr = p.load(Ordering::Acquire);
+        if ptr != 0 && check_one(table_at(ptr)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn count_for_proc(proc: u16) -> usize {
-    let mut g = TABLE.lock();
-    owned_by_proc(g.get(), proc)
+    if cfg!(feature = "fault-handle-proc-count") {
+        return live();
+    }
+    let _reg = PROC_TABLES_LOCK.lock();
+    if proc == u16::MAX || proc as usize >= PROC_TABLE_SLOTS {
+        let mut g = TABLE.lock();
+        let t = g.get();
+        return t.slots.iter().filter(|e| e.used && e.owner_proc == proc).count();
+    }
+    let ptr = PROC_TABLES[proc as usize].load(Ordering::Acquire);
+    if ptr == 0 { return 0; }
+    // 先把表锁的守卫落成一个显式局部：若直接把它写成尾表达式，临时守卫会在
+    // `_reg`（rank 34）之后才 drop，它的 prev_rank=34 会把 INNERMOST 永久写回 34
+    // ⇒ 下一次取 PMM(30) 报 `外层 rank=34 本次 rank=30`（ADR-766 实测）。
+    let mut g = table_at(ptr).lock();
+    let used = g.get().used;
+    used
 }
 
 pub fn live() -> usize {
-    let mut g = TABLE.lock();
-    g.get().live() as usize
+    let _reg = PROC_TABLES_LOCK.lock();
+    sum_used_locked()
 }
 
 pub fn counters() -> Counters {
-    let mut g = TABLE.lock();
-    g.get().c
+    let _reg = PROC_TABLES_LOCK.lock();
+    let mut total = TABLE.lock().get().c;
+    for p in PROC_TABLES.iter() {
+        let ptr = p.load(Ordering::Acquire);
+        if ptr != 0 {
+            let c = table_at(ptr).lock().get().c;
+            add_counters(&mut total, &c);
+        }
+    }
+    total
 }
 
 #[cfg(feature = "fat32-probe")]
@@ -2897,7 +3661,10 @@ pub fn preset_gen(slot: usize, gen: u64) {
     let obj = {
         let mut g = TABLE.lock();
         let t = g.get();
-        if slot < MAX_HANDLES {
+        if slot < t.cap {
+            if t.slots[slot].used {
+                t.mark_free(slot);
+            }
             t.slots[slot].gen = gen & GEN_MAX;
             t.slots[slot].used = false;
             t.slots[slot].obj.take()
@@ -2931,8 +3698,14 @@ pub fn preset_gen(slot: usize, gen: u64) {
 }
 
 /// 只清槽，不清计数器：分段用例之间要清表，但"这一轮发生过几次拒绝"必须能累计到最后的日志。
+/// ADR-766：引导表与所有已分配私有表都清空并归还私有表页。
 #[cfg(any(feature = "fat32-probe", feature = "fs-open"))]
 pub fn reset_for_test() {
+    for pid in 0..PROC_TABLE_SLOTS {
+        if PROC_TABLES[pid].load(Ordering::Acquire) != 0 {
+            release_proc_table(pid as u16);
+        }
+    }
     let mut vmos = [0u8; MAX_REVOKE_VMOS];
     let mut nv = 0usize;
     #[cfg(feature = "fs-open")]
@@ -2942,7 +3715,8 @@ pub fn reset_for_test() {
     {
         let mut g = TABLE.lock();
         let t = g.get();
-        for i in 0..MAX_HANDLES {
+        let cap = t.cap;
+        for i in 0..cap {
             let obj = t.slots[i].obj.take();
             if let Some(ObjRef::Vmo { slot }) = obj {
                 if nv < vmos.len() { vmos[nv] = slot; nv += 1; }
@@ -2951,15 +3725,34 @@ pub fn reset_for_test() {
             if let Some(obj) = obj {
                 collect_node(&mut nodes, &mut nn, release_obj_ref(t, obj));
             }
+            #[cfg(not(feature = "fs-open"))]
+            if let Some(obj) = obj {
+                if let ObjRef::File(FileObj { share, .. }) = obj {
+                    if let Some(i) = share { let _ = cell_release(t, i); }
+                }
+            }
         }
         for e in t.slots.iter_mut() { *e = EMPTY; }
-        #[cfg(feature = "fs-open")]
-        for i in 0..MAX_SHARE {
+        let cells_len = t.cells.len();
+        for i in 0..cells_len {
+            #[cfg(feature = "fs-open")]
             if let Some(node) = t.cells[i].node.take() {
                 collect_node(&mut nodes, &mut nn, Some(node));
             }
             t.cells[i] = EMPTY_CELL;
         }
+        let cap = t.cap;
+        let words = t.free.len();
+        let bits = t.free.as_mut_slice();
+        for w in 0..words {
+            let last_trim = cap % 64;
+            bits[w] = if w + 1 == words && last_trim != 0 {
+                (1u64 << last_trim) - 1
+            } else {
+                u64::MAX
+            };
+        }
+        t.used = 0;
     }
     #[cfg(feature = "fs-open")]
     release_nodes(&nodes, nn);
@@ -2972,8 +3765,14 @@ pub fn reset_for_test() {
 
 #[cfg(any(feature = "fat32-probe", feature = "fs-open"))]
 pub fn reset_counters_for_test() {
-    let mut g = TABLE.lock();
-    g.get().c = Counters::default();
+    let _reg = PROC_TABLES_LOCK.lock();
+    TABLE.lock().get().c = Counters::default();
+    for p in PROC_TABLES.iter() {
+        let ptr = p.load(Ordering::Acquire);
+        if ptr != 0 {
+            table_at(ptr).lock().get().c = Counters::default();
+        }
+    }
 }
 
 #[cfg(feature = "fat32-probe")]
@@ -3090,6 +3889,7 @@ mod tests {
                     *e = entry;
                 }
             }
+            t.rebuild_usage_from_slots();
         }
         let full_ok = live() == MAX_HANDLES
             && matches!(grant_file(OWNER, 3, cur, RIGHT_READ), Err(HErr::Exhausted))
@@ -3176,18 +3976,19 @@ mod tests {
 
     crate::ktest!(KT_HANDLE_TABLE, t_handle_table);
 
-    fn fill_console_slots(h: Handle, count: usize) -> bool {
-        if h.slot() as usize >= count || count > MAX_HANDLES {
+    fn fill_console_slots(owner: (usize, u32), h: Handle, count: usize) -> bool {
+        let Ok(mut g) = lock_existing(owner) else { return false };
+        let t = g.get();
+        if h.slot() as usize >= count || count > t.cap {
             return false;
         }
-        let mut g = TABLE.lock();
-        let t = g.get();
         let template = t.slots[h.slot() as usize];
         for slot in 0..count {
             if slot != h.slot() as usize {
                 t.slots[slot] = template;
             }
         }
+        t.rebuild_usage_from_slots();
         true
     }
 
@@ -3228,7 +4029,7 @@ mod tests {
         let b = (150usize, 2u32);
         let result = (|| {
             let Some(first) = grant_console(a, RIGHT_READ, 0).ok() else { return false };
-            if !fill_console_slots(first, MAX_HANDLES_PER_PROC) {
+            if !fill_console_slots(a, first, MAX_HANDLES_PER_PROC) {
                 return false;
             }
             let fill_ok = count_for_proc(1) == MAX_HANDLES_PER_PROC;
@@ -3279,7 +4080,7 @@ mod tests {
         let b = (150usize, 2u32);
         let result = (|| {
             let Some(hb) = grant_console(b, RIGHT_READ | RIGHT_TRANSFER, 0).ok() else { return false };
-            let filled = fill_console_slots(hb, MAX_HANDLES_PER_PROC);
+            let filled = fill_console_slots(b, hb, MAX_HANDLES_PER_PROC);
             let ha = grant_console(a, RIGHT_READ | RIGHT_TRANSFER, 0).ok();
             let rejected = ha.is_some_and(|h| matches!(transfer(h, a, b), Err(HErr::Exhausted)));
             let source_live = ha.is_some_and(is_live);
@@ -3303,23 +4104,25 @@ mod tests {
         install_proc_of(|gidx| if gidx < 100 { 1 } else { 2 });
         let owner = (50usize, 1u32);
         let result = (|| {
-            let cells_before = {
-                let mut g = TABLE.lock();
-                g.get().cells.iter().filter(|c| c.used).count()
+            let cells_before = match lock_for_grant(owner) {
+                Ok(mut g) => g.get().cells.iter().filter(|c| c.used).count(),
+                Err(_) => return false,
             };
             let Some(cursor) = fixture() else { return false };
             let Some(console) = grant_console(owner, RIGHT_READ | RIGHT_DUP, 0).ok() else { return false };
-            if !fill_console_slots(console, MAX_HANDLES_PER_PROC - 1) {
+            if !fill_console_slots(owner, console, MAX_HANDLES_PER_PROC - 1) {
                 return false;
             }
             let Some(file) = grant_file(owner, 3, cursor, RIGHT_READ | RIGHT_DUP).ok() else { return false };
             let rejected = matches!(dup(file, owner, RIGHT_READ), Err(HErr::Exhausted));
-            let (unchanged, cells_used) = {
-                let mut g = TABLE.lock();
-                let t = g.get();
-                let unchanged = matches!(t.slots[file.slot() as usize].obj,
-                    Some(ObjRef::File(f)) if f.share.is_none());
-                (unchanged, t.cells.iter().filter(|c| c.used).count())
+            let (unchanged, cells_used) = match lock_existing(owner) {
+                Ok(mut g) => {
+                    let t = g.get();
+                    let unchanged = matches!(t.slots[file.slot() as usize].obj,
+                        Some(ObjRef::File(f)) if f.share.is_none());
+                    (unchanged, t.cells.iter().filter(|c| c.used).count())
+                }
+                Err(_) => return false,
             };
             crate::log_info!(
                 "handle-dup-quota: rejected={} unchanged={} cells_before={} cells_after={}",
@@ -3332,6 +4135,58 @@ mod tests {
         result
     }
     crate::ktest!(KT_HANDLE_DUP_QUOTA, t_handle_dup_quota);
+
+    /// ADR-766：每进程私有句柄表 —— 两个 pid 各有自己的槽号空间（都从 0 起）、
+    /// 交叉访问被拒、关闭互不影响、空闲位图复用槽、释放表后页框归还且别的 pid 仍可用。
+    pub fn t_handle_proc_tables() -> bool {
+        reset_for_test();
+        reset_counters_for_test();
+        let old_proc_of = PROC_OF.load(core::sync::atomic::Ordering::Acquire);
+        install_proc_of(|gidx| if gidx < 100 { 1 } else { 2 });
+        let a = (40usize, 1u32);
+        let b = (140usize, 2u32);
+        let result = (|| {
+            let frames_before = crate::mm::free_frames();
+            // 先把 pid1 的 slot 0 走一遍授受/关闭（gen 1→2），这样两个 pid 的
+            // 首活句柄同槽不同 gen：句柄值不带 proc，同 (slot,gen) 在跨表时本就会
+            // 撞成同一个 u64（ADR-766 API 形状限制），跨表解引用要用不同 gen 才测得到隔离。
+            let Some(warm) = grant_console(a, RIGHT_READ, 0).ok() else { return false };
+            if close(warm, a).is_err() {
+                return false;
+            }
+            let Some(ha) = grant_console(a, RIGHT_READ, 0).ok() else { return false };
+            let Some(hb) = grant_console(b, RIGHT_READ, 0).ok() else { return false };
+            let frames_after = crate::mm::free_frames();
+            let tables_alloc = frames_after < frames_before
+                && proc_table_live_for_test(1) && proc_table_live_for_test(2);
+            let slots_private = ha.slot() == 0 && hb.slot() == 0;
+            let cross = resolve(hb, a, RIGHT_READ).is_err()
+                && resolve(ha, b, RIGHT_READ).is_err();
+            let counts = live() == 2 && count_for_proc(1) == 1 && count_for_proc(2) == 1;
+            let close_ok = close(ha, a).is_ok();
+            let unaffected = !is_live(ha) && resolve(hb, b, RIGHT_READ).is_ok() && live() == 1;
+            let Some(ha2) = grant_console(a, RIGHT_READ, 0).ok() else { return false };
+            let reuse = ha2.slot() == ha.slot() && ha2.gen() > ha.gen();
+            let frames_rel_before = crate::mm::free_frames();
+            release_proc_table(2);
+            let frames_rel_after = crate::mm::free_frames();
+            let released = !proc_table_live_for_test(2) && !is_live(hb)
+                && frames_rel_after > frames_rel_before;
+            let other_ok = proc_table_live_for_test(1)
+                && resolve(ha2, a, RIGHT_READ).is_ok() && live() == 1;
+            crate::log_info!(
+                "handle-proc-tables: alloc={} slots0={} cross={} counts={} close={} unaffected={} \
+                 reuse={} released={} other={} frames={}->{}->{}",
+                tables_alloc, slots_private, cross, counts, close_ok, unaffected,
+                reuse, released, other_ok, frames_before, frames_after, frames_rel_after);
+            tables_alloc && slots_private && cross && counts && close_ok && unaffected
+                && reuse && released && other_ok
+        })();
+        PROC_OF.store(old_proc_of, core::sync::atomic::Ordering::Release);
+        reset_for_test();
+        result
+    }
+    crate::ktest!(KT_HANDLE_PROC_TABLES, t_handle_proc_tables);
 
     #[cfg(feature = "fat32-exec")]
     pub fn t_handle_syscalls() -> bool {

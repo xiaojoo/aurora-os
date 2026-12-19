@@ -5,7 +5,13 @@
 >
 > **2026-11-20（ADR-175 跨 AS 读走物理地址）**：`sched/user` U2 9 → 10（`copy_from_user_in` 里 HHDM 别名的单字节读）。**总数 +1**（530 → 531）。
 
-总计 667 处。U1 147 · U2 158 · U3 2 · U4 76 · U5 233 · U6 51
+> **2026-12-20（ADR-766 句柄表按进程私有化与位图分配）**：`capability/handle` U2 10 → 11，总计 667 → 668（U2 158 → 159）。
+> 新增：引导表连续页清零 1 处、私有表连续页清零+写 `IrqSpinLock<Table>` 1 处、`table_at` 裸引用还原 1 处；
+> 删除旧 `SlotArray::allocate` 清零/校验 2 处；`RawArray<T>` 的 `from_raw_parts{,_mut}` 2 处取代旧 `SlotArray` 同形 2 处。
+> 对账：667 + 1 = 668；指针来源均为 `alloc_handle_slots` 返回的 HHDM 连续帧，私有表在 `release_proc_table` 摘指针并清空后归还，
+> 所有表访问都在 `RANK_HANDLE_TABLE(34)`/`RANK_HANDLE(35)` 的约定下进行。
+
+总计 668 处。U1 147 · U2 159 · U3 2 · U4 76 · U5 233 · U6 51
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -233,15 +239,26 @@
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U2 | 315 | `unsafe {` （`SlotArray::allocate` 的清零循环：`core::ptr::write(p.add(i), EMPTY)`） |
-| U2 | 326 | `unsafe {` （清零后的校验循环：`core::ptr::read(p.add(i)).used`） |
-| U2 | 353 | `unsafe { core::slice::from_raw_parts(base as *const Entry, len) }` |
-| U2 | 362 | `unsafe { core::slice::from_raw_parts_mut(base as *mut Entry, len) }` |
+| U2 | 106 | `unsafe { core::mem::transmute(v as usize) }`（`PROC_OF` 函数指针存取） |
+| U2 | 444 | `unsafe { core::slice::from_raw_parts(base as *const T, len) }`（`RawArray::as_slice`：slots/cells/free） |
+| U2 | 453 | `unsafe { core::slice::from_raw_parts_mut(base as *mut T, len) }`（`RawArray::as_mut_slice`） |
+| U2 | 662 | `unsafe { ... }`（`alloc_boot_table_block`：连续页清零并写 `IrqSpinLock<Table>`） |
+| U2 | 706 | `unsafe { ... }`（`alloc_proc_table_block`：私有表连续页清零并写 `IrqSpinLock<Table>`） |
+| U2 | 732 | `unsafe { &*(ptr as *const IrqSpinLock<Table>) }`（`table_at`：由 34 锁内发布的非零指针还原静态表锁） |
+| U2 | 933 | `unsafe { ... }`（`FdTable::ensure` 清零新页块） |
+| U2 | 953 | `unsafe { core::slice::from_raw_parts(base as *const u64, cap) }`（`FdTable::as_slice`） |
+| U2 | 963 | `unsafe { core::slice::from_raw_parts_mut(base as *mut u64, cap) }`（`FdTable::as_mut_slice`） |
+| U2 | 1043 | `unsafe { ... }`（`FdTable::grow` 拷贝旧表并清尾） |
+| U2 | 1155 | `unsafe { ... }`（`FdTable::from_ptr` 清零新页块） |
 
-ADR-179：句柄槽数组从 `.bss` 改为运行时分配。四处的指针来源都是 `phys_alloc_above`
-分出的 MOD_BOOT 连续帧（永不归还）、长度 `MAX_HANDLES`、生命周期整个内核，
-访问都在 `RANK_HANDLE(35)` 锁内。
-
+ADR-179：句柄槽数组从 `.bss` 改为运行时分配，`FdTable` 五处（933/953/963/1043/1155）的指针来源为 `alloc_fd_table_pages`
+分出的 MOD_BOOT 连续帧（永不归还），长度 `FD_TABLE_INIT`/`cap`，生命周期整个内核，访问在 `RANK_HANDLE(35)` 锁内。
+ADR-766：`RawArray` 两处（444/453）的裸指针来自句柄表页块的槽/共享格/位图三段，长度由表的 `cap` 固定，
+引导表块在启动期分配后永不移动、`Table` 的并发访问由 `RANK_HANDLE(35)` 表锁约束；私有表块在 `ensure_proc_table`
+锁外分配、在 `RANK_HANDLE_TABLE(34)` 锁内安装，访问表本体时取 35；`alloc_boot_table_block`/`alloc_proc_table_block`
+（662/706）只在第一次分配时由单线程（启动或持 34 安装前）调用，清零整块并原地写入 `IrqSpinLock<Table>`，
+指针来源为 `alloc_handle_slots` 返回的 HHDM 连续页；`table_at`（732）只接受 34 锁内读到的非零指针，
+其生命周期由 `release_proc_table` 在 34 锁内 `swap(0)` 后、等待持有 35 的读者退出再归还页块来保证。
 
 ### filesystem/aurorafs
 

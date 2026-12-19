@@ -53,6 +53,7 @@ impl LockRank {
             10 => "HEAP",
             20 => "VMM",
             30 => "PMM",
+            34 => "HANDLE_TABLE",
             35 => "HANDLE",
             36 => "NET",
             37 => "BLOCK",
@@ -95,6 +96,11 @@ pub const RANK_HEAP: LockRank = LockRank(10);
 pub const RANK_RUNQ: LockRank = LockRank(8);
 pub const RANK_VMM: LockRank = LockRank(20);
 pub const RANK_PMM: LockRank = LockRank(30);
+/// 句柄表指针数组与私有表生命周期（`capability/handle.rs`，ADR-766）。
+///
+/// 只保护 `PROC_TABLES` 指针数组、全局聚合读数、释放与跨表迁移；普通句柄操作只取
+/// 所在表的 `RANK_HANDLE(35)`。合法嵌套是 34 → 35；锁内不分配/不归还页框。
+pub const RANK_HANDLE_TABLE: LockRank = LockRank(34);
 /// 用户句柄表（P7）。只读文件对象**不持有页框** ⇒ 表锁内只许调台账(40)、不许调 mm(20)；
 /// 盘 I/O 也不在锁内（AHCI 在关中断下只能走轮询宽限窗）。见 `docs/architecture/lock-order.md`。
 pub const RANK_HANDLE: LockRank = LockRank(35);

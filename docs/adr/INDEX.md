@@ -740,3 +740,4 @@
 | 763 | ADR-763：Linux ABI 子集 —— 复刻 Linux syscall 语义，目标未修改静态二进制 | 已采纳（方向裁决 2026-12-18 使用者选定复刻 Linux 语义；L0-L4 实施计划草案，代码未实现） | [ADR-763-LinuxABI子集复刻Linux语义.md](ADR-763-LinuxABI子集复刻Linux语义.md) |
 | 764 | ADR-764：唤醒偏好 —— 被唤醒的任务优先拿到下一次调度决策 | 已采纳（2026-12-19；framebuffer 单跑 179/179、`t_wake_preempt -> ok`；变异证红 178/179 `先跑者=2`） | [ADR-764-唤醒偏好-被唤醒任务优先拿到下一次调度决策.md](ADR-764-唤醒偏好-被唤醒任务优先拿到下一次调度决策.md) |
 | 765 | ADR-765：virtio-net 收包中断驱动 —— 顶半记待收、下半部投递、轮询兜底 | 已采纳（2026-12-19；virtio-net 117/117、handles,virtio-net 176/176、framebuffer 179/179、check 57/57；三条变异证红） | [ADR-765-virtio-net收包中断驱动.md](ADR-765-virtio-net收包中断驱动.md) |
+| 766 | 句柄表按进程私有化与位图分配（per-proc 私有表 + 空闲位图 O(1) 分配 + 跨表 transfer） | 已采纳（2026-12-20） | [ADR-766](ADR-766-句柄表按进程私有化与位图分配.md) |

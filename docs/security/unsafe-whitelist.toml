@@ -216,12 +216,17 @@ U4 = 6
 # 而不是以为"漏登记了"。
 
 [modules."capability/handle"]
-U2 = 10
+# ADR-179/766：11 处 U2 = transmute 1 + FdTable 5（ensure/as_slice/as_mut_slice/grow/from_ptr）
+# + RawArray as_slice/as_mut_slice 2（替代旧 SlotArray 两处）+ alloc_boot_table_block 1
+# + alloc_proc_table_block 1 + table_at 1。私有表页块由 alloc_handle_slots 分配、release_proc_table
+# 在 34 锁内 swap(0) 后于 35 锁内逐批摘对象、最后在锁外 release_handle_pages 归还（生命周期到归还为止）。
+U2 = 11
 # ADR-179：句柄槽数组从 .bss 改为运行时分配（phys_alloc_above + 清零循环 +
 # as_slice/as_mut_slice 的 from_raw_parts{,_mut}）。指针来源是 MOD_BOOT 的连续帧、
 # 长度 MAX_HANDLES、生命周期整个内核、访问都在 RANK_HANDLE(35) 锁内。
 
 [unsafe-census]
+# 2026-12-20 ADR-766：capability/handle U2 10→11，total 667→668；见 unsafe-census.md。
 # 2026-11-16 A2/A3 切片：+user/runtime（U1 3 / U5 23）；
 # 2026-11-16 A2 接线：shell 的 syscall 底座迁入 runtime ⇒ user/shell 17→4（U1 7→2、U5 10→2）、
 # user/shell/registry 段删除（cmd_ping/abi 改走 safe API，0 处）。数目对账：
@@ -396,7 +401,8 @@ U2 = 10
 # 2026-12-18 修复㉕㉖（ADR-079 补记六）：+instructions U1 4 → 5（rdtsc，只读时间戳计数器，
 # nomem + preserves_flags）。diagnostics/driver 的有界等待要周期读数，走环外叶模块
 # 不撞 ADR-044 棘轮（首版直调 time::tsc 实测撞红）。对账：666+1=667、U1 146+1=147。
-total = 667
+# 2026-12-20 ADR-766：capability/handle U2 10→11；total 667→668、U2 158→159。
+total = 668
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -451,7 +457,7 @@ U1 = 147
 # 都是"从指针取/写一个已确定地址的对象"），故 U2 +2。
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
-U2 = 158
+U2 = 159
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。

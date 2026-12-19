@@ -4399,6 +4399,26 @@ pub fn alloc_fd_table_pages(order: u8, min_phys: u64) -> Result<u64, MmError> {
 /// 成为一条真实边，而 `capability -> memory` 本来就有 ⇒ 两模块进同一个强连通分量，
 /// `check-module-interfaces` 当场红（实测：`环内新边 capability->memory 未登记棘轮`）。
 /// 依赖方向必须是单向的：**`capability` 可以依赖 `memory`，反之不行**。
+/// 精确归还 `alloc_handle_slots` 分配的连续页（ADR-766）。
+///
+/// 与 `release_fd_table` 的差别：fd 表只占一页且按 2^order 取整无害；句柄表按实际
+/// 页数分配（如 `fs-open` 档约 12.5 MiB），必须逐帧还 `bytes.div_ceil(PAGE)` 帧，
+/// 不能向上取整到 2 的幂。调用方不得持 VMM/HANDLE 锁；归还走 PMM(30)。
+pub fn release_handle_pages(base: u64, bytes: usize) {
+    if base == 0 || bytes == 0 {
+        return;
+    }
+    let pages = bytes.div_ceil(PAGE);
+    let phys = base - hhdm();
+    for k in 0..pages {
+        if let Err(e) = frame_put((phys / PAGE as u64) + k as u64) {
+            crate::log_fatal!(
+                "handle: 归还帧 {} 失败 {:?}（base={:#x} pages={}）",
+                (phys / PAGE as u64) + k as u64, e, base, pages);
+        }
+    }
+}
+
 pub fn release_fd_table(base: u64, bytes: usize) {
     if base == 0 {
         return;

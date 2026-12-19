@@ -42484,3 +42484,46 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 未验证：127 行全量 `aurora.py test` 矩阵未跑；其它 feature 组合未逐一重跑；跨核唤醒与 RX/MSI-X 多队列
   未测；真实硬件 0/51、真实掉电/中断风暴/长压未测；本机 TCG 只证明该 QEMU 设备配置。
   优化清单第 5 项（句柄表 per-proc 私有化，需先 ADR）未开始。索引未更新（AOCI MCP 本会话不可用）。
+
+## §五十（2026-12-20）句柄表按进程私有化与位图 O(1) 分配（ADR-766；优化清单第 5 项）
+
+- 决策：ADR-766 落地「真实 pid 惰性分配私有句柄表 + 空闲位图 O(1) 分配 + 跨表 transfer」。
+  `capability/handle.rs` 引入泛型 `RawArray<T>`（slots/cells/free bitmap 共用一次
+  `mm::alloc_handle_slots` 连续页块，块首放 `IrqSpinLock<Table>`）；`NO_PROC`/boot 继续用静态
+  `TABLE`（容量仍 `MAX_HANDLES`），真实 pid 私有表容量 `PROC_TABLE_CAP=1024`，`fault-handle-quota`/
+  `fault-handle-transfer-quota` 档放宽 1040 以保留负样本面；`static PROC_TABLES: [AtomicU64; 32768]`
+  为 256KiB 静态 `.bss` 指针数组。新增 `RANK_HANDLE_TABLE=34`（`sync::RANK_HANDLE_TABLE`）只保护
+  指针数组/全局聚合/回收/跨表 transfer，普通同进程操作只取本表 `RANK_HANDLE(35)`；页框分配与归还都在
+  34/35 之外。`MAX_SHARE=256`（`share_cap(cap)=min(cap/2,256)`，旧 `i as u8` 会回绕）。
+  `release_proc_table(pid)` 由 `sched::proc` 的 `proc_reap_inner`/`proc_discard` 在 fd 表回收后调用，
+  摘指针后分批清槽、锁外归还对象与 `release_handle_pages` 页块。跨表 `transfer` 先目标占位
+  （`peek_free_slot`+`mark_used` 清位/used+1，不写 Entry）再源表摊平摘槽并 bump 源 gen；失败目标
+  `mark_free` 回滚，源表不动。`File`/`AuroraFile` 跨表摊平共享游标并拆格；`VfsFile`/`VfsDir` 在
+  `node.is_some() && refs>1` 时返回 `Busy`（锁内不能取 inode，失败关闭防双释放）。`check` 的 `!used`
+  分支按 `e.gen != 0 && e.gen != gen ⇒ Stale` 保留跨表后旧句柄 Stale、重复 close/revoke NoSuch。
+- 文档/门禁：ADR-766 入 `docs/adr/INDEX.md`；锁序表加 `RANK_HANDLE_TABLE(34)`；
+  `module-interfaces.toml` 增登记新公共符号/用例并同步实测棘轮 `capability->memory` 27→31、
+  `capability->storage` 40→44、`sched->capability` 230→233；`capacity-baseline.toml` 登记
+  `MAX_SHARE=256`；`unsafe-whitelist.toml`/`unsafe-census.md` 更新 `capability/handle` U2 10→11、
+  总计 667→668、U2 158→159（新增引导/私有表块清零 2 处 + `table_at` 1 处，删旧 SlotArray 2 处、
+  RawArray 2 处替代同形）。`check` **57/57 rc=0**（`build/check-adr766-3.log`）。
+- 新用例 `t_handle_proc_tables`（`fat32-probe,handles`）：pid1 先授受/关闭把 slot0 推到 gen2 再与
+  pid2 各授 Console，断言两活句柄 slot 均 0、不同 gen 下跨表 resolve 被拒、`live()==2`、
+  `count_for_proc(1/2)==1`、close pid1 不影响 pid2、重授复用 slot0 且 gen 递增、
+  `release_proc_table(2)` 后 `is_live(hb)==false`/`proc_table_live_for_test(2)==false` 且 free_frames 增加。
+- 读数（本机 Windows + QEMU TCG）：`run --features fat32-probe,handles` PASS **179/179**
+  （`build/run-274817.log`，还原后 `run-274823.log` 同读数）；`run --features fs-open,handles`
+  PASS **200/200**（`build/run-274818.log`）；`run --features handles` PASS **168/168**
+  （`build/run-274824.log`）。
+- 关键修复：`count_for_proc` 曾把 `table_at(ptr).lock().get().used` 写成尾表达式，临时 guard 在局部
+  `_reg`(rank34) 之后 drop，把 prev_rank=34 写回 `INNERMOST`，随后首次 PMM(30) 报
+  `外层 rank=34(HANDLE_TABLE) 本次 rank=30(PMM)`（`run-274811.log`）；改为先绑定 guard 读 used 后通过。
+  另：私有表句柄值不含 proc，两个表首授 slot0/gen1 会同 u64（API 形状限制），新用例用 gen 差区分。
+- 变异证红（`.scratch/mutate_adr766.py` + `.scratch/mutation-adr766.txt`）：M1 退化全局表
+  `run-274819.log` FAIL 35（173/179，6 红含 `t_handle_proc_tables`）；M2 `!used` 不辨 gen
+  `run-274820.log` FAIL 35（178/179，`t_process_startup` `Stale=false`）；M3 不释放私有表
+  `run-274821.log` FAIL 35（168/179，102 红 + 句柄收尾不变量）；M4 锁序 35→34 `run-274822.log`
+  EXCEPTION 39 `L4 sync: 锁序违规，外层 rank=35(HANDLE) 本次 rank=34(HANDLE_TABLE)`；还原后
+  `run-274823.log` 复绿。既有 7 个 `fault-handle-*` 负样本档回归均命中各自用例（`run-274825`…`run-274831`）。
+- 未验证：127 行全量 `aurora.py test` 矩阵未跑；其它 feature 组合未逐一重跑；跨核竞争表锁/回收
+  并发、真实硬件 0/51、长期压力/掉电未验证。本机 TCG 只证明该 QEMU 配置。索引未更新（AOCI MCP 本会话不可用）。

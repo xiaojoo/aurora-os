@@ -23,6 +23,10 @@ use core::sync::atomic::AtomicU8;
 use crate::mm;
 
 pub const MAX_PROCESSES: usize = 32768;
+#[cfg(feature = "handles")]
+const _: () = assert!(crate::capability::handle::PROC_TABLE_SLOTS >= MAX_PROCESSES);
+#[cfg(feature = "handles")]
+const _: () = assert!(NO_PROC == u16::MAX);
 pub const MAX_JOBS: usize = 1024;
 /// Task.proc_id 的"无进程"哨兵。
 pub const NO_PROC: u16 = 0xFFFF;
@@ -426,6 +430,9 @@ fn proc_reap_inner(proc_id: u16, expected_gen: Option<u32>) -> Result<u32, ProcE
         mm::release_fd_table(fd_base, fd_bytes);
         PROC_REAP_FD_RELEASES.fetch_add(1, Ordering::Relaxed);
     }
+    // ADR-766：pid 槽位回收前释放私有句柄表（锁外，页框走 PMM(30)）。
+    #[cfg(feature = "handles")]
+    crate::capability::handle::release_proc_table(proc_id);
     Ok(code)
 }
 
@@ -442,6 +449,9 @@ pub fn proc_discard(proc_id: u16) -> Result<(), ProcError> {
     if fd_base != 0 && fd_bytes != 0 {
         mm::release_fd_table(fd_base, fd_bytes);
     }
+    // ADR-766：启动失败/从未起线程的半成品同样可能已拿到句柄（如 SELF_*），一并释放私有表。
+    #[cfg(feature = "handles")]
+    crate::capability::handle::release_proc_table(proc_id);
     Ok(())
 }
 
