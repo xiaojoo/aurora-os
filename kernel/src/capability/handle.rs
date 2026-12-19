@@ -2261,7 +2261,7 @@ fn flatten_obj_for_transfer(t: &mut Table, old: Entry) -> Result<ObjRef, HErr> {
             Ok(ObjRef::VfsDir { port, part, stat, state, share, node })
         }
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        ObjRef::AuroraFile { port, cursor, share, rights, write_slot } => {
+        ObjRef::AuroraFile { port, cursor, stat, share, write_slot } => {
             let mut cursor = cursor;
             let mut share = share;
             if let Some(i) = share {
@@ -2283,16 +2283,16 @@ fn flatten_obj_for_transfer(t: &mut Table, old: Entry) -> Result<ObjRef, HErr> {
                 share = None;
                 let _ = cell_release(t, i);
             }
-            Ok(ObjRef::AuroraFile { port, cursor, share, rights, write_slot })
+            Ok(ObjRef::AuroraFile { port, cursor, stat, share, write_slot })
         }
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        ObjRef::AuroraDir { port, state, share } => {
+        ObjRef::AuroraDir { port, stat, state, share } => {
             let mut share = share;
             if let Some(i) = share {
                 let _ = cell_release(t, i);
                 share = None;
             }
-            Ok(ObjRef::AuroraDir { port, state, share })
+            Ok(ObjRef::AuroraDir { port, stat, state, share })
         }
         other => Ok(other),
     }

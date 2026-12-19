@@ -42527,3 +42527,13 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
   `run-274823.log` 复绿。既有 7 个 `fault-handle-*` 负样本档回归均命中各自用例（`run-274825`…`run-274831`）。
 - 未验证：127 行全量 `aurora.py test` 矩阵未跑；其它 feature 组合未逐一重跑；跨核竞争表锁/回收
   并发、真实硬件 0/51、长期压力/掉电未验证。本机 TCG 只证明该 QEMU 配置。索引未更新（AOCI MCP 本会话不可用）。
+
+- **补记（2026-12-20）全量矩阵收口**：首跑全量 127 行（`build/test-adr766-full.log`）126/127，
+  唯一 `NO-BUILD` 是 `AuroraFS /aurora只读产品闭环`：`handle.rs::flatten_obj_for_transfer` 的
+  `aurorafs-ro/rw` 分支仍用旧字段 `rights` 且漏写 `stat`（`AuroraFile`/`AuroraDir` 两处），
+  定向测试未覆盖该特性组合。已改回 `stat` 字段；单跑 `fs-open,aurorafs-ro` PASS（23.1s，
+  `build/run-adr766-aurorafs.log`）。二次全量重跑被 Windows ThinLTO 文件占用/rustc ICE 打断
+  （3 个环境性 NO-BUILD），清 incremental 并 `CARGO_INCREMENTAL=0` 后第三次全量矩阵
+  `build/test-adr766-full-3.log`：**127 符合 / 0 不符合、NO-BUILD 0、rc=0**。
+  风险：`变体用时偏离中位数` 本轮 PASS 但 `fault-shootdown-noack` 9.2s/3.1s=2.99x 贴近 3.0x 门槛，
+  受 F 的 20e9 deadline 影响，下一链可能再触发该行。
