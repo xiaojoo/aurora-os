@@ -39,6 +39,12 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// 这是容量裁决（ADR-007 的 16 被用户放宽），si 描述表 MAX_STARTUP_HANDLES 仍 16（ABI 不动）。
 /// 句柄表容量。
 ///
+/// **上界 = 2^SLOT_BITS = 65536**（2026-12-19 更正）：句柄值 `slot:u16 + gen:u48` 是用户
+/// 裁决的 ABI（16+48 填满一个 u64），槽号只有 16 位 ⇒ 能寻址的槽只有 65536 个。
+/// 非 `fs-open` 档原写 131072：第 65536 槽起 `commit_slot` 的 `slot as u16` 截断，
+/// 新句柄会指向截断后的槽 + 别的槽的世代 ⇒ 解引用恒失败。降到 65536 并在下面用
+/// 编译期断言钉死 `MAX_HANDLES <= 1 << SLOT_BITS`；要恢复 131072 得先扩宽槽号位宽（改 ABI）。
+///
 /// **`fs-open` 档要小 8 倍**（ADR-189 补记）：那个档的 `Entry` 内嵌 `VfsFile`
 /// 的 `ReadCursor` + `VfsEntry`。ADR-189 实测时单条 760 字节；ADR-258 的操作表指针
 /// 让 `ReadCursor` 从 120 增至 136 字节，当前句柄槽实测 `len=16384 pages=3200`，即
@@ -53,7 +59,10 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "fs-open")]
 pub const MAX_HANDLES: usize = 16384;
 #[cfg(not(feature = "fs-open"))]
-pub const MAX_HANDLES: usize = 131072;
+pub const MAX_HANDLES: usize = 65536;
+/// 编译期契约：表的每一个 `MAX_HANDLES` 定义都必须装得进 16 位槽号（上界 2^16）。
+/// 谁把它调回 131072 会**编不过**（比门禁更早红）。
+const _: () = assert!(MAX_HANDLES <= (1usize << SLOT_BITS));
 pub const MAX_HANDLES_PER_PROC: usize = 1024;
 /// 查「这个任务属于哪个进程」的函数指针（ADR-191）。
 ///
@@ -3016,7 +3025,7 @@ mod tests {
         // ① 打包形状：48 位世代填满高位；0 / gen 0 / slot 越界 全非法
         //
         // **不能直接用 `MAX_HANDLES`**（ADR-189 补记）：`MAX_HANDLES` 在非 `fs-open`
-        // 档是 131072，`as u16` 截成 0，`0 - 1` 编译期就溢出（实测 `fat32-exec` 档红）。
+        // 档是 65536（2^SLOT_BITS），`as u16` 截成 0，`0 - 1` 编译期就溢出（实测 `fat32-exec` 档红）。
         // 句柄的 slot 字段是 16 位，所以「能装下的最大值」是 `u16::MAX`。
         let slot_max = if MAX_HANDLES > u16::MAX as usize {
             u16::MAX

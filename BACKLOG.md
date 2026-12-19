@@ -42404,3 +42404,17 @@ SYS_PIPE2→SYS_PIPE9 红，还原均绿（.scratch/check-syzkaller-mutation.txt
 自研三方对账 + 变异证红，已写入 ADR-762 补记与 INDEX。
 **未做**：pkg/compiler 语义编译、P1 executor（等 ADR-763 L0–L4）、P2 manager、P3 CI；
 aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线」写成已完成。
+
+## §四十六（2026-12-19）句柄位宽对齐：MAX_HANDLES 131072→65536 + `[handle_slot_width]` 门禁
+
+- 根因：句柄值 `slot:u16 + gen:u48` 是已裁决 ABI，16 位槽号上界 65536；非 `fs-open` 档
+  `MAX_HANDLES = 131072` 从第 65536 槽起 `slot as u16` 截断。降为 **65536**，并加编译期断言
+  `MAX_HANDLES <= 1 << SLOT_BITS`（`kernel/src/capability/handle.rs`）。
+- 门禁：`check-capacity-baseline` 原来只核对第一个匹配（`fs-open` 16384），看不见 131072；
+  新增 `found_all` 全量 cfg 定义核对 + `capacity-baseline.toml` 的 `[handle_slot_width] bits=16`。
+- 读数：`check` **57/57 rc=0**（`build/check-57-handle.log`）；`ktests` 注册 109 条 rc=0
+  （`build/ktests-handle-width.log`）；`cargo clean -p` 后 `cargo build` 5.47s 通过；变异
+  65536→131072 红 1 条、还原绿（`.scratch/mutation-handle-width.txt`）。
+- 未验证：未跑 127 行 QEMU `test` 矩阵；非默认 feature 档运行时读数未跑；`cargo clean -p`
+  删了该包 17.5 GiB 缓存（各 feature 档下次重编变慢）。优化清单第 2–5 项未开始。
+  索引未更新（AOCI MCP 本会话不可用）。

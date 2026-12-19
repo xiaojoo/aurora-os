@@ -152,11 +152,11 @@ cost = "无独立开销（只是契约上界）"
 
 [[const]]
 kernel_const = "MAX_HANDLES"
-value = 16384  # fs-open 档；其它档 131072（见 reason）
+value = 16384  # fs-open 档；其它档 65536（见 reason）
 linux_source = "fs/file.c: sysctl_nr_open = 1048576（全系统）"
-reason = "全局表 vs Linux 每进程 files_struct；131072 = 32768 进程 x 4 个基础句柄的最小可用量（ADR-189 补记：`fs-open` 档的 `Entry` 内嵌 `VfsFile` 的 `ReadCursor`+`VfsEntry`，当时实测单条 760 字节；ADR-258 的操作表指针使 `ReadCursor` 120→136 字节；当前句柄槽实测 `len=16384 pages=3200`，即 800 B/槽。131072 x 800 B = 100 MiB，在 512 MiB 机器上找不到连续块 ⇒ BOOT-INVALID；所以那个档取 16384。门禁只认第一个匹配，所以这里写 16384；其它档仍是 131072。）"
+reason = "全局表 vs Linux 每进程 files_struct（ADR-189 补记：`fs-open` 档的 `Entry` 内嵌 `VfsFile` 的 `ReadCursor`+`VfsEntry`，当时实测单条 760 字节；ADR-258 的操作表指针使 `ReadCursor` 120→136 字节；当前句柄槽实测 `len=16384 pages=3200`，即 800 B/槽。131072 x 800 B = 100 MiB，在 512 MiB 机器上找不到连续块 ⇒ BOOT-INVALID；所以那个档取 16384。门禁只认第一个匹配，所以这里写 16384。**其它档 2026-12-19 从 131072 降到 65536**：句柄值 `slot:u16 + gen:u48` 是已裁决 ABI，16 位槽号最多寻址 65536 槽；原值 131072 第 65536 槽起 `slot as u16` 截断。门禁 `[handle_slot_width]` 现在对 MAX_HANDLES 的每一个 cfg 定义全量核对上界；要恢复 131072 必须先扩宽槽号位宽。）"
 is_tradeoff = true
-cost = "Entry 结构见 handle.rs；131072 格全局表"
+cost = "Entry 结构见 handle.rs；非 fs-open 档 65536 格全局表（2026-12-19 前为 131072）"
 
 # [fs-dirloc] VfsNode 32 B -> 40 B（+8 B/槽）；fs-open 16384 槽 -> +128 KiB，
 # 全表 131072 槽 -> +1 MiB。默认关闭，未实测。
@@ -228,6 +228,19 @@ linux_source = "include/linux/types.h: pid_t = __kernel_pid_t = int（s32，位�
 reason = "目标取 u16：65535 上限 > 32768 且留哨兵余量；取 u32 会让 ProcEntry/AspaceEntry 变大但收益为零"
 affected_files = 9
 affected_sites = 59
+
+# ---------------------------------------------------------------- 句柄槽号位宽
+#
+# 句柄值 = slot:u16 + gen:u48（用户裁决：16+48 填满一个 u64）。16 位槽号 ⇒ 最多
+# 2^16 = 65536 个槽，**MAX_HANDLES 的每一个 cfg 定义**（fs-open 档 16384、其它档
+# 65536）都不得超过它。2026-12-19：非 fs-open 档原写 131072（17 位），第 65536 槽起
+# `slot as u16` 截断 —— 此前门禁只比「第一个匹配」（16384），没看见 131072。
+# 现在 `check-capacity-baseline` 对 `found_all["MAX_HANDLES"]` 逐个查上界。
+
+[handle_slot_width]
+bits = 16
+source = "kernel/src/capability/handle.rs: const SLOT_BITS: u64 = 16;"
+reason = "slot:u16 + gen:u48 是已裁决 ABI；恢复 131072 槽必须先扩宽槽号位宽（那是改 ABI）"
 
 # ---------------------------------------------------------------- 内存自检
 #

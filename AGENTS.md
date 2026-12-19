@@ -188,7 +188,7 @@ packetdrill、生产钥匙、签名发行物、生产拒启、目标机型表）
 
 仍然开着的四个里程碑缺口（2026-11-26 复核）：
 1. **capability 的产品语义**——产品路径已接通，`dup` 共享游标，块设备失败统一 `-7=EIO`。
-   仍开：表是全局表而不是每进程（默认 `MAX_HANDLES=131072`，`fs-open` 档 16384）、
+   仍开：表是全局表而不是每进程（默认 `MAX_HANDLES=65536`（2026-12-19 从 131072 降，16 位槽号上界），`fs-open` 档 16384）、
    `handle` 缺「按句柄值查活性」的 API、`t_handle_table` ⑨ 段只证了 `revoke_task` 的清表
    而没证「只清 OWNER 的」。
 2. **验签不拒启**——`stage_signature_check()` 真调，`拒启=false` 是打出来的；拒启要等
@@ -223,12 +223,12 @@ A3 同一 ELF `cff867b864f2…` **99/100 PASS**，唯一 `t_ap_released_and_tick
 |---|---|---|
 | `MAX_PROCESSES` / `MAX_ADDR_SPACES` | 32768 / 32768 | `capacity: ... ⇒ true` |
 | `MAX_JOBS` | 1024 | 同上 |
-| `MAX_HANDLES` | 默认 **131072**；`fs-open` **16384** | `handle: slots ... len=...` + `irt=24`；fs-open 单槽实测 800 B |
+| `MAX_HANDLES` | 默认 **65536**（2026-12-19 从 131072 降）；`fs-open` **16384** | `handle: slots ... len=...` + `irt=24`；fs-open 单槽实测 800 B |
 | `MAX_TASKS` / `MAX_TASKS_SUPPORTED` | **256** / 256 | 100/100 |
 | `MAX_VA_RESERVATIONS` | **65536** | `map_hole 往返=true` |
 
 **ADR-179 把句柄槽数组从 `.bss` 改成了运行时分配**（`phys_alloc_above` + HHDM），
-所以 131072 不再撑爆镜像布局。
+所以当前 65536 槽（以及此前 131072 槽）不再撑爆镜像布局。
 
 **一条新纪律（两次实测撞出来的）**：**栈数组不许跟容量走。**
 `[0u8; MAX_HANDLES]` 在 131072 时是 128 KiB、`[0usize; MAX_TASKS_TOTAL]` 在 256×8 时是 16 KiB，

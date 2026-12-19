@@ -150,3 +150,22 @@ ADR-007（句柄表 16→用户放宽）、ADR-106（号段与错误码扩展）
    **已知欠账，本轮未动**。
 4. `MAX_CPUS=8` 是否要按 Linux `CONFIG_NR_CPUS=64` 提——涉及 per-CPU 数组全量重算，
    本轮只登记依据，**未改值**。
+
+## 补记（2026-12-19）MAX_HANDLES 默认档 131072 → 65536：位宽前提与全量 cfg 门禁
+
+- 原表写 `MAX_HANDLES = 131072`（32768 进程 × 4 个基础句柄）。但句柄值 `slot:u16 + gen:u48`
+  是已裁决 ABI（16+48 填满一个 u64），16 位槽号只能寻址 **65536** 槽；`commit_slot` 里的
+  `slot as u16` 从第 65536 槽起截断 ⇒ 新句柄指向截断槽 + 别的槽的世代。非 `fs-open` 档现降为
+  **65536**（`fs-open` 仍 16384），`handle.rs` 加编译期契约
+  `const _: () = assert!(MAX_HANDLES <= (1usize << SLOT_BITS));`（调回 131072 会编不过）。
+  要恢复 131072 必须先扩宽槽号位宽（改 ABI）。
+- 门禁缺口：`check-capacity-baseline` 原来只核对常量「第一个匹配」`found`（`fs-open` 的 16384），
+  131072 从未被看见。现在 `found_all` 收集每个 `MAX_HANDLES` cfg 定义，按
+  `capacity-baseline.toml` 新增的 `[handle_slot_width] bits = 16` 对去重后的每个 `(val, where)`
+  查 `val > 2^bits`。
+- 读数：`python tools/aurora.py check` **57/57 rc=0**（`build/check-57-handle.log`）；
+  `python tools/aurora.py ktests` 注册 **109** 条 rc=0（`build/ktests-handle-width.log`）；
+  变异 `65536→131072` 精确红（「MAX_HANDLES=131072（kernel/src/capability/handle.rs）装不进
+  16 位句柄槽号（上界 65536 槽）」），还原 `[]`（`.scratch/mutation-handle-width.txt`）。
+- 原表数值保留为当日裁决；当前值以本条与 `docs/architecture/capacity-baseline.toml` 为准。
+  本轮未跑 127 行 QEMU `test` 矩阵。索引未更新（AOCI MCP 本会话不可用）。

@@ -8305,6 +8305,9 @@ def check_capacity_baseline() -> list[str]:
 
     # ---- ① 收源码里的容量常量
     found: dict[str, tuple[int, str]] = {}
+    # 同一常量可能有多个 cfg 定义（如 MAX_HANDLES 的 fs-open / 非 fs-open 两档）；
+    # `found` 只留第一个给「基线值」核对，`found_all` 收全量给位宽前提核对（2026-12-19）。
+    found_all: dict[str, list[tuple[int, str]]] = {}
     # ## 判据范围：为什么是「MAX_ 前缀」而不是「看起来像容量」
     #
     # 第一版只扫 `pub const MAX_*`，于是 `AS_PT_SLOTS`（每张 AS 的页表页上界，
@@ -8348,6 +8351,7 @@ def check_capacity_baseline() -> list[str]:
                     continue
                 if name not in found:
                     found[name] = (val, str(src.relative_to(ROOT)).replace("\\", "/"), ty)
+                found_all.setdefault(name, []).append((val, str(src.relative_to(ROOT)).replace("\\", "/")))
 
     bad: list[str] = []
 
@@ -8446,6 +8450,27 @@ def check_capacity_baseline() -> list[str]:
                     f"当前槽号是 {cur_bits} 位（上界 {(1 << cur_bits) - 1}），"
                     f"装不下 MAX_ADDR_SPACES={max_as} —— 先做位宽扩容（slot_width.target）"
                 )
+
+    # ---- ③ 句柄槽号位宽：MAX_HANDLES 的**每一个** cfg 定义都必须装得进 16 位槽号
+    #
+    # 2026-12-19：原来只核对 `found`（第一个匹配 = fs-open 的 16384），非 `fs-open` 档的
+    # 131072（17 位）完全没被看见 —— 撞上 `slot:u16 + gen:u48` 的 16 位槽号编码，
+    # 第 65536 槽起 `slot as u16` 截断。现在全量核对 `found_all["MAX_HANDLES"]`。
+    hsw = data.get("handle_slot_width", {})
+    if hsw:
+        bits = hsw.get("bits")
+        if isinstance(bits, int) and bits > 0:
+            limit = 1 << bits
+            seen: set[tuple[int, str]] = set()
+            for val, where in found_all.get("MAX_HANDLES", []):
+                if (val, where) in seen:
+                    continue  # scan_roots 有嵌套目录（kernel/src 与其子目录），同一文件会扫两次
+                seen.add((val, where))
+                if val > limit:
+                    bad.append(
+                        f"MAX_HANDLES={val}（{where}）装不进 {bits} 位句柄槽号（上界 {limit} 槽）"
+                        " —— 先改句柄编码（slot:u16+gen:u48 是已裁决 ABI）"
+                    )
 
     return bad
 
