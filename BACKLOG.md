@@ -42388,3 +42388,19 @@ CI KVM 负载验证（试跑 #4 已取消，待使用者裁决是否再触发）
 **遗留**：dlv 行宿主游标 b/c=None 是修复前就有的本地 PIT latch 出格形状
 （run-092/093/160 同在，framebuffer KVM 跑全 Some；CI 同链绿），与 S1 同族，
 本地该行仍 CONTENT-MISMATCH，深因未归因。索引未更新（AOCI 本会话不可用）。
+
+## §四十五（2026-12-19）ADR-762 P0 落地：syzkaller 描述文件 + 号表生成 + check-syzkaller-desc
+
+新增 tools/syzkaller/aurora.txt（17 个调用：exit/file_read/file_write/file_open/handle_close/
+handle_dup/handle_send/handle_recv/mmap/munmap/mprotect/vmo_create/vmo_write/aspace_map/pipe2/
+dup2/fcntl；号标注写在调用上一行 `# SYS_xxx`）、aurora_numbers.txt + tools/gen_syzkaller_numbers.py
+（user.rs 96 个 SYS_* 升序生成，表头 sha256）、syz_check.py 三方对账门禁、tools/test_syzkaller_desc.py
+11 条负样本；aurora.py 第 57 道门禁 check-syzkaller-desc；BASELINE/baseline-snapshot 同步 57；
+AGENTS 56→57 道。
+读数：check 57/57 rc=0（build/check-57.log）；syz_check OK；自测 11/11；上游 pkg/ast.Parse
+nodes=84 errors=0（本地 .scratch/syzprobe，未进 CI）。变异证红：号表 SYS_EXIT 3→4 红、描述
+SYS_PIPE2→SYS_PIPE9 红，还原均绿（.scratch/check-syzkaller-mutation.txt）。
+差异：上游 syz-check 靠 Linux vmlinux DWARF，对自有 ABI 不适用 ⇒ P0 验收改为 ast.Parse 语法 +
+自研三方对账 + 变异证红，已写入 ADR-762 补记与 INDEX。
+**未做**：pkg/compiler 语义编译、P1 executor（等 ADR-763 L0–L4）、P2 manager、P3 CI；
+aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线」写成已完成。

@@ -1,0 +1,84 @@
+# Aurora OS — syzkaller 描述（ADR-762 P0：最小 ABI 面）
+#
+# 这是 Aurora 自有 ABI 的 syzlang 描述，不是 Linux ABI（Linux ABI 子集见 ADR-763，
+# L0–L4 尚未实现）。语法遵循 syzkaller `docs/syscall_descriptions_syntax.md`。
+#
+# 号表**不写在这里**：每个调用**上一行**的 `# SYS_xxx` 注释是 kernel/src/sched/user.rs
+# 里的常量名（syzlang 的注释不能跟在调用同一个行尾 —— 上游 pkg/ast.Parse 会报
+# "unexpected comment"），数值在同目录 `aurora_numbers.txt`
+# （由 tools/gen_syzkaller_numbers.py 生成，禁止手改）。
+# 对账门禁：`python tools/aurora.py check` 的 `check-syzkaller-desc`
+# （tools/syzkaller/syz_check.py）。
+#
+# 调用约定：rax=号，rdi/rsi/rdx/r10=参数，rax=返回（负值 = -错误码）。
+# P0 覆盖：exit / file_read / file_write / file_open / handle_close / handle_dup /
+# mmap / munmap / mprotect / pipe2 / dup2 / fcntl + 句柄族。
+
+resource handle[int32]: -1
+resource fd[int32]: -1
+
+handle_rights = 1, 2, 4, 8, 16, 32
+open_flags = 0, 1
+mmap_prot = 0, 1, 2, 3
+pipe_flags = 0, 0x800
+fcntl_cmd = 3, 4
+
+# --- 进程与文件面 ---
+
+# SYS_EXIT — exit(code)。永不返回。
+exit(code int32)
+
+# SYS_FILE_READ — file_read(handle, buf, len) -> 字节数（0=EOF）。
+file_read(handle handle, buf ptr[out, array[int8]], count len[buf])
+
+# SYS_FILE_WRITE — file_write(handle, buf, len) -> 字节数（fs-rw / aurorafs-rw 档）。
+file_write(handle handle, buf ptr[in, array[int8]], count len[buf])
+
+# SYS_FILE_OPEN — file_open(path, path_len, flags) -> handle。flags=0 只读，1=写意图（OPEN_WRITE）。
+file_open(path ptr[in, filename], path_len len[path], flags flags[open_flags]) handle
+
+# --- 句柄面 ---
+
+# SYS_HANDLE_CLOSE — handle_close(handle) -> 0。
+handle_close(handle handle)
+
+# SYS_HANDLE_DUP — handle_dup(handle, rights) -> 新句柄。rights 取 handle_rights 位或。
+handle_dup(handle handle, rights flags[handle_rights]) handle
+
+# SYS_HANDLE_SEND — handle_send(channel, handle) -> 0。把 handle 转移到 channel 队列。
+handle_send(channel handle, handle handle)
+
+# SYS_HANDLE_RECV — handle_recv(channel, out) -> 0。队列空回 -E_AGAIN。
+handle_recv(channel handle, out ptr[out, handle])
+
+# --- 内存面 ---
+
+# SYS_MMAP — mmap(len, prot, hint) -> VA。len 为字节数；hint 必须为 0（否则 -E_NOT_SUPPORTED）；
+# prot bit0=可写、bit1=可执行（W+X 被拒）。
+mmap(len intptr[1:65536], prot flags[mmap_prot], hint intptr[0:0])
+
+# SYS_MUNMAP — munmap(va) -> 0（不收长度）。
+munmap(addr intptr)
+
+# SYS_MPROTECT — mprotect(va, len, prot) -> 0（须整段覆盖已有映射）。
+mprotect(addr intptr, len intptr, prot flags[mmap_prot])
+
+# SYS_VMO_CREATE — vmo_create(pages) -> handle。0 < pages <= MAX_VMO_PAGES。
+vmo_create(pages int32[1:16]) handle
+
+# SYS_VMO_WRITE — vmo_write(handle, offset, buf, len) -> 字节数（len <= COPY_MAX）。
+vmo_write(handle handle, offset int64, buf ptr[in, array[int8]], count len[buf])
+
+# SYS_ASPACE_MAP — aspace_map(vmo, flags, aspace) -> VA。flags bit0=可写。
+aspace_map(handle handle, flags int32[0:1], aspace handle)
+
+# --- 管道 / fd 面 ---
+
+# SYS_PIPE2 — pipe2(pipefd, flags) -> 0。flags 只接受 0 或 O_NONBLOCK(0x800)。
+pipe2(pipefd ptr[out, array[fd, 2]], flags flags[pipe_flags])
+
+# SYS_DUP2 — dup2(oldfd, newfd) -> newfd。
+dup2(oldfd fd, newfd fd) fd
+
+# SYS_FCNTL — fcntl(fd, cmd, arg)。cmd: 3=F_GETFL、4=F_SETFL（arg 只接受 O_NONBLOCK）。
+fcntl(fd fd, cmd flags[fcntl_cmd], arg int32)

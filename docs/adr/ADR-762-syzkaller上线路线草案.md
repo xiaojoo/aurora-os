@@ -37,3 +37,36 @@
 - P2：manager 能识别一次**注入的**崩溃（复用既有 fault-* 注入档当负样本）并保存 repro。
 - P3：nightly job 连续 7 天有覆盖增量报告；无覆盖增量视为空转，判红。
 - 本文写作时以上全部**未验证**。
+
+## 补记（2026-12-19）：P0 描述文件已落地；上游 `syz-check` 不适用，改为「上游 `pkg/ast` 语法校验 + 自研三方对账门禁」
+
+- **已落地**（`tools/syzkaller/`）：
+  - `aurora.txt`：**17 个调用**的 syzlang 描述（`exit` / `file_read` / `file_write` / `file_open` /
+    `handle_close` / `handle_dup` / `handle_send` / `handle_recv` / `mmap` / `munmap` /
+    `mprotect` / `vmo_create` / `vmo_write` / `aspace_map` / `pipe2` / `dup2` / `fcntl`），
+    覆盖 P0 最小面 + 句柄族。每个调用**上一行**的 `# SYS_xxx` 注释是 `kernel/src/sched/user.rs`
+    的常量名；号表不手抄。
+  - `aurora_numbers.txt`：由 `tools/gen_syzkaller_numbers.py` 从 `kernel/src/sched/user.rs`
+    生成（96 个 `SYS_*` 常量，按号升序；表头带 user.rs 的 sha256）。
+  - `syz_check.py`：三方对账（号表 ↔ user.rs 常量 ↔ 描述号标注；表头 sha256 新鲜度；
+    调用名/常量不重复；覆盖下限防空转）。只报红不自动改文件。
+  - 第 **57** 道门禁 `check-syzkaller-desc`（`tools/aurora.py`，内含
+    `tools/test_syzkaller_desc.py` 的 **11 条**负样本自测）。
+- **与原文验收的差异（如实写）**：上游 `tools/syz-check`（`check.go`）是拿 Linux vmlinux 的
+  DWARF 比对 `sys/linux/*.txt`，Aurora 是自有 ABI、没有 vmlinux/DWARF，**不适用**。
+  P0 的实际验收口径改为两条：
+  1. 上游 syzkaller `pkg/ast.Parse`（模块缓存
+     `github.com/google/syzkaller@v0.0.0-20261219100018-95ed5931f9c8`，本机 Go 1.27.0 离线）解析
+     `aurora.txt`：**0 errors / 84 nodes**（`.scratch/syzprobe/main.go`；仅本地证据，
+     未进 CI——CI 不依赖 Go/网络）。
+  2. 自研 `syz_check.py` 门禁 + 变异证红（`.scratch/check-syzkaller-mutation.txt`）：
+     号表改一个号（`SYS_EXIT 3→4`）精确红「号表 SYS_EXIT=4 与 user.rs = 3 不一致」，
+     还原即绿；描述标不存在的常量（`SYS_PIPE2→SYS_PIPE9`）精确红，还原即绿。
+     `python tools/aurora.py check` **57/57 rc=0**（`build/check-57.log`）。
+- **语法实测教训**：syzlang **不允许调用行尾跟注释**（上游 `pkg/ast.Parse` 报
+  `unexpected comment`）⇒ 号标注从行尾改成调用上方紧邻注释行 `# SYS_xxx — 说明`，
+  `syz_check.py` 按注释块识别（同一块里多行文字不影响）。
+- **未验证 / 未做**：`pkg/compiler` 语义编译（需把 Aurora 注册成 syzkaller 目标 OS，未做）；
+  `aurora_numbers.txt` 目前**只被门禁消费**、尚未被任何 syzkaller 工具读取；
+  P1 executor、P2 manager、P3 CI 全部未动（P1 默认路径仍等 ADR-763 的 L0–L4，全未实现）。
+  **不得**据此把「syzkaller 上线」写成已完成。

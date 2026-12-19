@@ -12071,6 +12071,18 @@ def check_sbom_formats() -> list[str]:
     return bad
 
 
+def check_syzkaller_desc() -> list[str]:
+    # **ADR-762 P0**：syzlang 描述 ↔ 号表 ↔ kernel/src/sched/user.rs 三方对账。
+    # 自测的负样本先证判据会咬（tools/test_syzkaller_desc.py），再跑真描述。
+    for script in ("tools/test_syzkaller_desc.py", "tools/syzkaller/syz_check.py"):
+        proc = subprocess.run([sys.executable, str(ROOT / script)], cwd=str(ROOT), text=True,
+                              encoding="utf-8", errors="replace",
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if proc.returncode != 0:
+            return [(proc.stdout.strip() or f"{script} 非零退出")]
+    return []
+
+
 def do_check(elf: Path | None) -> int:
     gates = {
         "check-lints-wired": lambda: check_lints_wired(),
@@ -12133,6 +12145,8 @@ def do_check(elf: Path | None) -> int:
         "check-aurorafs-format": lambda: check_aurorafs_format(),
         "check-perf-compare": lambda: check_perf_compare(),
         "check-sbom-formats": lambda: check_sbom_formats(),
+        # **ADR-762 P0**（第 57 道）：syzlang 描述 ↔ 号表 ↔ user.rs 常量三方对账。
+        "check-syzkaller-desc": lambda: check_syzkaller_desc(),
         "check-nofloat": (lambda: check_nofloat(elf)) if elf else (lambda: ["未提供内核镜像路径"]),
         # **ADR-372**：按函数豁免 nofloat。这是 FPU 代码（ADR-346 的 WP-1a）进来的前置闸 ——
         # 没有它，任何一条合理的 `movaps`（搬 XSAVE 区）都会让 check-nofloat 红，
