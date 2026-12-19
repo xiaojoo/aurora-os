@@ -42328,3 +42328,16 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 ### §四十 本地 grind OOM 定因与修复 + 试跑#2/#3 进展（2026-12-19）
 - 本地 20×grind（WSL2 KVM，5 workers）02:34 被 OOM 杀死，0 shard 完成：5 个 `aurora.py test` 各涨到 ~4.4GB。根因：`do_test` 每次换变体触发 `do_image` 重造镜像留下 ~300MiB 环状垃圾，自动 GC 不收（`do_run` 同变体不涨）。修法：`ensure_image` 在 `do_image` 后 `gc.collect()`；实测 7 变体连续重建 RSS 稳定 61MB（修前每变体 +300MB），check 56/56。已重启本地 grind，结果未出。
 - CI：试跑#2@8f881a6 3 红取消（`t_nvme_multi` 单次回收=false、`t_virtio_two` msix=false）；试跑#3@81b07b3 进行中（已收 2 绿 2 红：shard3 `t_virtio_two` msix=false、shard4 红待定因）；s1@81b07b3 qemu-matrix 全绿，台账 streak=1。
+
+### §四十一 试跑#3 10 个失败 job 收齐定因（2026-12-19）
+- 试跑#3 `50361646228@81b07b3`（20 shard，10 并发）最终 12 success / 10 failure：11 绿 shard / 9 红 shard + plan 绿 + campaign-verdict 红（有红 shard）。9 个失败 shard 日志与 artifact 的 `build/run-*.log` 收齐（`.scratch/grind3-fail/`、`.scratch/grind3-artifacts/s*/`）。台账 streak 计 0（任何红重置），仍为 1。
+- 14 红行 ↔ 14 失败 run，7 类根因：
+  - **A. 等待预算过短（6）**：`t_process_startup` 等=false（s2 run-038 / s17 run-105，`window_cycles(16)`≈0.4-0.5s）；`t_q2_workload_slots` done=false（s12 run-112，实锤 `余量 最差=1428‰ cycles=914543228 预算=640009648 收工=6`，`window_cycles(8)`）；`t_vmo_syscalls` 建=false（s13 run-109，r 全合法仅 waited=false，`window_cycles(8)`）；`t_object_wait` 等=false（s9 run-077 / s16 run-112，`window_cycles(1200)`≈37-40s 被宿主停顿吃穿，run 多用 ~40s，r 全齐 r[15]=0）。
+  - **B. t_two_containers 早退竞态（1）**：s3 run-036 `完成=(hfalse ptrue)`；循环见 hello magic 即退，hello 尚在 SYS_PING 前未写 ping(+8) → hello_done=false。
+  - **C. owait 快路径假红（1）**：s20 run-128 `阻塞=false`；ret 正确/醒来已终止=1/信号1->1/超时3->3 ⇒ 走「进程已终止」快路径不走信号计数，`woke_by_signal` 硬要 signaled+1。
+  - **D. 中断窗口缺口（2）**：`t_virtio_two` msix=false（s4/s13 run-110），diag 到过=0/认领=0/旗子=false/读盘=true/满额 20e9；等待循环在 `with_interrupts` 闭包外（IF=0），轮询 used.idx 先于 MSI-X 投递返回后中断挂起不派发。
+  - **E. 按 target 取完成乱序（1）**：`t_virtio_async` 双在途=false（s13 run-035）；同 target 两在途用 `async_take_completion(target)` 取第一个匹配，c0/c1 可能互换；应改按 request 的 `async_take_completion_request`。
+  - **F. SHOOTDOWN 期限 20M cycles 过短（2）**：s20 run-058（负样本行应 FAIL35 变 CONTENT-MISMATCH39：`vmo 原子=true/false` 是负样本预期，真凶是随后 `shootdown 超时 va=0xffff8000304a4000 还差2 base=[0,630,620,620] acks=[16,630,621,620]`）与 run-079（GPT 行 EXCEPTION39，`va=0x100004000 base=[0,378,368,368] acks=[16,378,368,369]`）。
+  - **G. FAT32 fat32-exec HANG 未定因（1）**：s20 run-098 300.2s 贴 300s 预算超时被杀，串口停在 `next t_syncprobe` 后 va 告警、无 `syncprobe:` 行；同变体其他 shard 66s PASS。疑似 tick 停摆/期限唤醒未发生（修复㉑ 已记 tick 可拉长到秒级），待本地复跑定死。
+- 假线索澄清：run-018 的 `shootdown 超时` 每个 shard 都有＝`fault-shootdown-noack` 负样本预期；run-058 的 `vmo 原子=true/false`＝`fault-vmo-atomic-unaligned` 负样本预期红；均不计。
+- 未做：尚未改代码修任何一类、未提交；G 未定死。详见执行记录 §四十一。

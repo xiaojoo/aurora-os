@@ -18,7 +18,7 @@
 | 2026-12-18 | 50306980414（shard9/10） | 77db082 | 0 | 2 红 | 0 | 试跑 #1：shard9 `t_virtio_two` msix=false、shard10 `t_serial_atomic` 超时=2；任何红即重置（§三十六，修复㉕㉖） |
 | 2026-12-18 | 50331568069（shard1/5/8） | 8f881a6 | 0 | 3 红（已取消） | 0 | 试跑 #2：`t_nvme_multi` 单次回收=false（shard5/8）、shard1 3 红含 `t_virtio_two` msix=false；未跑完取消 |
 | 2026-12-18 | 50334030790（s1） | 81b07b3 | 1 | 127/127 | 1 | s1 push run qemu-matrix 全绿（16/16 success），同参同链按口径计入 |
-| 2026-12-19 | 50361646228（shard3/4） | 81b07b3 | 0 | 2 红（进行中） | 0 | 试跑 #3：shard3 `t_virtio_two` msix=false、shard4 红待定因；10 in_progress + 6 queued |
+| 2026-12-19 | 50361646228（全 20 shard） | 81b07b3 | 0 | 11 绿 / 9 红 shard（campaign 12 success / 10 failure） | 0 | 试跑 #3 收齐：9 红 shard = 14 失败 run/14 红行，7 类根因（执行记录 §四十一）；任何红重置，streak 仍为 s1@81b07b3 的 1 |
 
 ## campaign 记录
 
@@ -40,3 +40,5 @@
 - **试跑 #2（已取消）**：campaign `50331568069`@`8f881a6`，count=20 parallel=10；收到 8 shard（5 绿 3 红）后取消，红行：`t_nvme_multi` 单次回收=false（shard5/8）、shard1 3 红（含 `t_virtio_two` msix=false）。根因待定（§四十）。
 - **试跑 #3（进行中）**：campaign `50361646228`@`81b07b3`，count=20 parallel=10；已收 2 绿（含 shard1）2 红（shard3 `t_virtio_two` msix=false、shard4），10 in_progress + 6 queued。验证 ㉘㉙ 的同一批。
 - **本地 grind（WSL2 KVM，2026-12-19 重启）**：5 workers × 20 shard 同参 `--accel kvm --timeout 300`；首跑 02:34 因 `do_image` 每次重建留 ~300MiB 环状垃圾（自动 GC 不收）→ WSL OOM，已修 `ensure_image` 加 `gc.collect()`（RSS 61MB 平稳），已重启，结果未出。
+
+- **试跑 #3（已收齐，2026-12-19）**：campaign `50361646228`@`81b07b3`，count=20 parallel=10；**11 绿 shard（1/5/6/7/8/10/11/14/15/18/19）+ 9 红 shard（2/3/4/9/12/13/16/17/20）**，另 plan 绿、campaign-verdict 红 ⇒ 12 success / 10 failure。9 个失败 job 日志与 artifact `build/run-*.log` 全部收齐（`.scratch/grind3-fail/`、`.scratch/grind3-artifacts/s*/`）。14 条红行 ↔ 14 个失败 run：A 等待预算过短 6（psys×2、q2、vmosys、owait 超时×2）、B t_two_containers 早退 1、C owait 快路径假红 1、D t_virtio_two msix 等待在中断窗口外 2、E t_virtio_async 按 target 取完成 1、F shootdown 20M 期限过紧 2、G fat32-exec t_syncprobe HANG 300s 未定因 1。定因表见执行记录 §四十一；本轮未改代码。按口径任何红重置 ⇒ 本 campaign 计 0，streak 仍 1（s1@81b07b3）。
