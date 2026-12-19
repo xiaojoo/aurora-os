@@ -11202,63 +11202,131 @@ def check_glyph_coverage() -> list[str]:
     return bad
 
 def check_glyph_assets() -> list[str]:
-    """**ADR-569**：字形资源文件与代码里的表必须一致。
+    """**ADR-569 / 2026-12-19 优化清单第 2 项**：字形资源与内核嵌入位图必须一致。
 
-    实测：`kernel/assets/*.hex` 在版本库里，但**没有任何门禁或产品代码读它们**。
-    于是它们静静地与代码脱节：
-
-    | 资源 | 当时项数 | 代码里的表 | 当时项数 |
-    |---|---|---|---|
-    | `font16x16_body.hex` | 848 | `FONT_BODY_WIDE` | 3788 |
-    | `font16x16_ui.hex`   | 848 | `FONT_UI_WIDE`   | 3777 |
-
-    判据：每对的**码点序列必须逐项相等**。
+    位图已从 fbcon.rs 的内联表迁到二进制资产（`kernel/assets/font*.bin`，每字 16 行，
+    宽字 u64 小端 / ASCII u32 小端），由 `include_bytes!` 编入；`.hex` 保留为可读导出。
+    四条判据：
+    1. `.hex` 解析出的 16 行字按小端拼出的字节 == 同名 `.bin` 逐字节；
+    2. 宽字 `.hex` 的码点序列 == 代码 `WIDE_*_CP`（逐项，不只比数量）；ASCII 固定 0x20..0x7E；
+    3. `fbcon.rs` 确实有 `include_bytes!("../../assets/<bin>")`；
+    4. 旧的四个内联位图表常量（`const FONT_UI:` 等）不得复活。
     """
     bad: list[str] = []
-    pairs = [
-        ("kernel/assets/font16x16_body.hex", "const FONT_BODY_WIDE:"),
-        ("kernel/assets/font16x16_ui.hex", "const FONT_UI_WIDE:"),
-    ]
     src = ROOT / "kernel" / "src" / "display" / "fbcon.rs"
     if not src.exists():
         return ["缺 kernel/src/display/fbcon.rs"]
     code = src.read_text(encoding="utf-8", errors="replace")
 
     import re
-    for rel, marker in pairs:
-        p = ROOT / rel
+    # (hex 名, bin 名, 每行字节数, 代码码点常量；None = ASCII 固定 95 项)
+    pairs = [
+        ("font16x16_body.hex", "font16x16_body.bin", 8, "WIDE_BODY_CP"),
+        ("font16x16_ui.hex", "font16x16_ui.bin", 8, "WIDE_UI_CP"),
+        ("font8x16_body.hex", "font8x16_body.bin", 4, None),
+        ("font8x16_ui.hex", "font8x16_ui.bin", 4, None),
+    ]
+    for hexname, binname, rowbytes, cp_const in pairs:
+        p = ROOT / "kernel" / "assets" / hexname
+        bp = ROOT / "kernel" / "assets" / binname
         if not p.exists():
-            bad.append(f"缺 {rel}")
+            bad.append(f"缺 kernel/assets/{hexname}")
             continue
-        # 资源文件的码点
+        if not bp.exists():
+            bad.append(f"缺 kernel/assets/{binname}")
+            continue
         at = p.read_text(encoding="utf-8", errors="replace")
-        a_cps = [int(m.group(1), 16) for m in re.finditer(r"^([0-9A-Fa-f]{2,5}):", at, re.M)]
-        # 代码表的码点：从 marker 往前找最近的 const WIDE_*_CP
-        i = code.find(marker)
-        if i < 0:
-            bad.append(f"{rel}：代码里找不到 {marker}")
+        entries: list[tuple[int, list[int]]] = []
+        line_bad = False
+        for line in at.splitlines():
+            if not line.strip():
+                continue
+            if ":" not in line:
+                bad.append(f"{hexname}: 行格式应为「码点: 16 个十六进制字」：{line[:32]!r}")
+                line_bad = True
+                break
+            cps_s, rest = line.split(":", 1)
+            try:
+                cp = int(cps_s.strip(), 16)
+                words = [int(t, 16) for t in rest.split()]
+            except ValueError:
+                bad.append(f"{hexname}: 无法解析行 {line[:32]!r}")
+                line_bad = True
+                break
+            if len(words) != 16:
+                bad.append(f"{hexname} 码点 0x{cp:X}: 应有 16 行，实得 {len(words)}")
+                line_bad = True
+                continue
+            entries.append((cp, words))
+        if line_bad or not entries:
+            if not line_bad:
+                bad.append(f"{hexname}: 没有任何字形条目")
             continue
-        # 往前找 const WIDE_BODY_CP / WIDE_UI_CP 的声明
-        head = code[:i]
-        ci = max(head.rfind("const WIDE_BODY_CP:"), head.rfind("const WIDE_UI_CP:"))
-        if ci < 0:
-            bad.append(f"{rel}：代码里找不到对应的 WIDE_*_CP")
-            continue
-        cj = code.find("];", ci)
-        c_cps = [int(t, 16) for t in re.findall(r"0x([0-9A-Fa-f]{4,5})", code[ci:cj])]
 
-        if a_cps != c_cps:
-            only_a = [c for c in a_cps if c not in set(c_cps)]
-            only_c = [c for c in c_cps if c not in set(a_cps)]
-            d = ""
-            if only_a:
-                d += f" 仅资源有 {len(only_a)} 个；"
-            if only_c:
-                d += f" 仅代码有 {len(only_c)} 个；"
+        # 1) .hex -> 期望 .bin 字节（小端）
+        exp = bytearray()
+        overflow = False
+        for _, words in entries:
+            for v in words:
+                if v >= (1 << (8 * rowbytes)):
+                    bad.append(f"{hexname}: 行字 0x{v:X} 超出 {rowbytes} 字节")
+                    overflow = True
+                    break
+                exp += v.to_bytes(rowbytes, "little")
+            if overflow:
+                break
+        if not overflow:
+            got = bp.read_bytes()
+            if got != bytes(exp):
+                k = next(
+                    (i for i, (x, y) in enumerate(zip(got, bytes(exp))) if x != y),
+                    min(len(got), len(exp)),
+                )
+                bad.append(
+                    f"kernel/assets/{binname}（{len(got)} 字节）与 {hexname} 导出"
+                    f"（{len(exp)} 字节）不一致，首个差异在字节 {k}"
+                    " —— 用 python tools/gen_wide_glyphs.py --write 同步。"
+                )
+
+        # 2) 码点序列
+        a_cps = [cp for cp, _ in entries]
+        if cp_const is None:
+            if a_cps != list(range(0x20, 0x7F)):
+                bad.append(
+                    f"{hexname}: ASCII 码点应为 0x20..0x7E 共 95 项，实得 {len(a_cps)} 项"
+                )
+        else:
+            i = code.find(f"const {cp_const}:")
+            if i < 0:
+                bad.append(f"{hexname}：代码里找不到 const {cp_const}")
+            else:
+                cj = code.find("];", i)
+                c_cps = [int(t, 16) for t in re.findall(r"0x([0-9A-Fa-f]{4,5})", code[i:cj])]
+                if a_cps != c_cps:
+                    only_a = [c for c in a_cps if c not in set(c_cps)]
+                    only_c = [c for c in c_cps if c not in set(a_cps)]
+                    d = ""
+                    if only_a:
+                        d += f" 仅资源有 {len(only_a)} 个；"
+                    if only_c:
+                        d += f" 仅代码有 {len(only_c)} 个；"
+                    bad.append(
+                        f"{hexname}（{len(a_cps)} 项）与代码表 {cp_const}（{len(c_cps)} 项）不一致"
+                        + d
+                        + " —— 用 python tools/gen_wide_glyphs.py --write 同步。"
+                    )
+
+        # 3) include_bytes!
+        inc = f'include_bytes!("../../assets/{binname}")'
+        if inc not in code:
+            bad.append(f"kernel/src/display/fbcon.rs 没有 {inc}")
+
+    # 4) 内联位图表不得复活
+    for name in ("FONT_UI", "FONT_UI_WIDE", "FONT_BODY", "FONT_BODY_WIDE"):
+        if f"const {name}:" in code:
             bad.append(
-                f"{rel}（{len(a_cps)} 项）与代码表（{len(c_cps)} 项）不一致"
-                + d
-                + " —— 用 python tools/gen_wide_glyphs.py --write 同步。"
+                f"kernel/src/display/fbcon.rs 仍含内联位图表 const {name}:"
+                " —— 位图应只在 .bin 资产里（include_bytes!）"
             )
     return bad
 
@@ -11268,9 +11336,11 @@ def check_asset_orphans() -> list[str]:
 
     为什么要它：ADR-570 删掉了 `font16x16.hex` —— 它是 ADR-566 删代码表后
     的孤儿。而**当时的门禁只比对已登记的对**，发现不了新孤儿。
+    2026-12-19 起资源还包括内核 `include_bytes!` 的 `.bin`：`.bin` 必须由同名 `.hex`
+    的生成路径写出（生成器里出现同名 `.hex`）。
 
-    判据：`kernel/assets/*.hex` 里每个文件，必须出现在
-    `tools/gen_wide_glyphs.py` 的 `write_hex_asset(` 调用里。
+    判据：`kernel/assets/*.hex` 与 `*.bin` 里每个文件，必须出现在
+    `tools/gen_wide_glyphs.py` 的写入列表里。
 
     **一个不被写入的资源文件，就是一份不会被更新的旧数据。**
     """
@@ -11283,12 +11353,12 @@ def check_asset_orphans() -> list[str]:
         return ["缺 tools/gen_wide_glyphs.py"]
     g = gen.read_text(encoding="utf-8", errors="replace")
 
-    for f in sorted(assets.glob("*.hex")):
-        # 生成器里必须有它的文件名
-        if f.name not in g:
+    for f in sorted(list(assets.glob("*.hex")) + list(assets.glob("*.bin"))):
+        key = f.name if f.suffix == ".hex" else f.stem + ".hex"
+        if key not in g:
             bad.append(
                 f"kernel/assets/{f.name}（{f.stat().st_size} 字节）不在生成器的写入列表里"
-                " —— 它是孤儿：删掉，或在 tools/gen_wide_glyphs.py 里写它。"
+                f"（找不到 {key}） —— 它是孤儿：删掉，或在 tools/gen_wide_glyphs.py 里写它。"
             )
     return bad
 

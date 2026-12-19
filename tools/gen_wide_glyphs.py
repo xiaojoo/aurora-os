@@ -10,9 +10,9 @@
 ## 输出格式
 
 与现有 `font_ui.rs` 完全一致：
-- 每个字形 5 个 `u64`（16 行 x 16 位 = 256 位，用 5x64=320 位装）
-- 行 r 的位在 `words[r // 4]` 的 `(r % 4) * 16` 起始位置
-- 高位在前（bit 15 = 最左像素）
+- 内联时代：每个字形 16 行，每行一个 u64（15 位宽内每像素 4 bit alpha）
+- **2026-12-19 起**：位图写入 `kernel/assets/font*.bin`（每行 u64/u32 小端），
+  内核 `fbcon.rs` 用 `include_bytes!` 编入；`.hex` 是同名字节的可读导出
 
 ## 为什么是 16x16
 
@@ -268,13 +268,11 @@ def load_kernel_cps():
 
 
 def write_kernel(all_cps, font, extra):
-    # 写 kernel/src/display/fbcon.rs 的两个表。
+    # 写 kernel/src/display/fbcon.rs 的 WIDE_UI_CP（码点表）。
+    # **2026-12-19 优化清单第 2 项**：位图表已迁成 `kernel/assets/font16x16_ui.bin`，
+    # 由 fbcon.rs `include_bytes!` 编入；这里只更新码点表，不再往 fbcon.rs 写 3788 行位图。
+    # 位图（.hex/.bin）由 write_hex_asset 同步。
     merged = sorted(set(all_cps) | set(extra))
-    rows = []
-    for cp in merged:
-        w = glyph_words(font, chr(cp))
-        rows.append("    [" + ", ".join(f"0x{v:016X}" for v in w) + "],")
-    body = chr(10).join(rows)
     cp_list = ("," + chr(10) + "    ").join(
         ", ".join(f"0x{c:04X}" for c in merged[i:i+10])
         for i in range(0, len(merged), 10))
@@ -283,12 +281,9 @@ def write_kernel(all_cps, font, extra):
     t = src.read_text(encoding="utf-8")
     lines = t.split(chr(10))
     si = next(i for i, l in enumerate(lines) if l.startswith("const WIDE_UI_CP:"))
-    wi = next(i for i, l in enumerate(lines) if l.startswith("const FONT_UI_WIDE:"))
-    ei = next(i for i in range(wi + 1, len(lines)) if lines[i].strip() == "];")
+    ei = next(i for i in range(si + 1, len(lines)) if lines[i].strip() == "];")
     block = (f"const WIDE_UI_CP: [u32; {len(merged)}] = [" + chr(10)
-        + "    " + cp_list + "," + chr(10) + "];" + chr(10) + chr(10)
-        + f"const FONT_UI_WIDE: [[u64; 16]; {len(merged)}] = [" + chr(10)
-        + body + chr(10) + "];" + chr(10))
+        + "    " + cp_list + "," + chr(10) + "];" + chr(10))
     new_lines = lines[:si] + block.split(chr(10)) + lines[ei+1:]
     src.write_text(chr(10).join(new_lines), encoding="utf-8", newline=chr(10))
     print(f"kernel: {len(merged)} 项")
@@ -315,17 +310,9 @@ def load_body_cps():
 
 
 def write_kernel_body(all_cps, font, extra):
-    # **ADR-568**：写 `WIDE_BODY_CP` + `FONT_BODY_WIDE`（正文字号）。
-    #
-    # 为什么要它：ADR-567 实测发现 `put_char` 走的是
-    # `ch_ink` → `WIDE_BODY_CP`（848 项），**而不是** `WIDE_UI_CP`（3788）。
-    # 所以前几轮扩的是界面字号，正文一直只能显示 848 个字。
+    # **ADR-568**：写 `WIDE_BODY_CP`（正文字号码点表）。
+    # 位图表同 write_kernel：已迁到 `kernel/assets/font16x16_body.bin`（include_bytes!）。
     merged = sorted(set(all_cps) | set(extra))
-    rows = []
-    for cp in merged:
-        w = glyph_words(font, chr(cp))
-        rows.append("    [" + ", ".join(f"0x{v:016X}" for v in w) + "],")
-    body = chr(10).join(rows)
     cp_list = ("," + chr(10) + "    ").join(
         ", ".join(f"0x{c:04X}" for c in merged[i:i+10])
         for i in range(0, len(merged), 10))
@@ -334,12 +321,9 @@ def write_kernel_body(all_cps, font, extra):
     t = src.read_text(encoding="utf-8")
     lines = t.split(chr(10))
     si = next(i for i, l in enumerate(lines) if l.startswith("const WIDE_BODY_CP:"))
-    wi = next(i for i, l in enumerate(lines) if l.startswith("const FONT_BODY_WIDE:"))
-    ei = next(i for i in range(wi + 1, len(lines)) if lines[i].strip() == "];")
+    ei = next(i for i in range(si + 1, len(lines)) if lines[i].strip() == "];")
     block = (f"const WIDE_BODY_CP: [u32; {len(merged)}] = [" + chr(10)
-        + "    " + cp_list + "," + chr(10) + "];" + chr(10) + chr(10)
-        + f"const FONT_BODY_WIDE: [[u64; 16]; {len(merged)}] = [" + chr(10)
-        + body + chr(10) + "];" + chr(10))
+        + "    " + cp_list + "," + chr(10) + "];" + chr(10))
     new_lines = lines[:si] + block.split(chr(10)) + lines[ei+1:]
     src.write_text(chr(10).join(new_lines), encoding="utf-8", newline=chr(10))
     print(f"kernel body: {len(merged)} 项")
@@ -347,30 +331,35 @@ def write_kernel_body(all_cps, font, extra):
 
 def write_hex_asset(path, all_cps, font):
     # **ADR-569**：同时写资源文件。
-    #
-    # 实测：`kernel/assets/*.hex` 与代码里的表**不一致**，
-    # 而且**没有任何门禁或产品代码读它们** —— 它们是孤儿数据。
-    # 本片让生成器同时写，再加门禁比对。
+    # **2026-12-19**：再写同名 `.bin`（每字 16 行 × u64 小端），给内核 include_bytes!
+    # 用；`.hex` 是可读导出，`check-glyph-assets` 守两者逐字节一致。
     lines = []
+    blob = bytearray()
     for cp in all_cps:
         w = glyph_words(font, chr(cp))
         lines.append(f"{cp:04X}: " + " ".join(f"{v:016X}" for v in w))
+        for v in w:
+            blob += int(v).to_bytes(8, "little")
     path.write_text(chr(10).join(lines) + chr(10), encoding="utf-8", newline=chr(10))
-    print(f"asset {path.name}: {len(all_cps)} 项")
+    bpath = path.with_suffix(".bin")
+    bpath.write_bytes(bytes(blob))
+    print(f"asset {path.name}: {len(all_cps)} 项；{bpath.name}: {len(blob)} 字节")
 
 
 def write_ascii_asset(path, font):
     # **ADR-571**：写 ASCII 宽度（8×16）的资源文件。
-    #
-    # 实测：`kernel/assets/font8x16*.hex` 三个文件**不在任何生成器里**，
-    # 也没有代码读它们 —— 它们是孤儿。
-    # 本函数让生成器至少能写它们，门禁就能守住。
+    # **2026-12-19**：同时写同名 `.bin`（每字 16 行 × u32 小端），给内核 include_bytes! 用。
     lines = []
+    blob = bytearray()
     for cp in range(0x20, 0x7F):
         w = glyph_words_8(font, chr(cp))
         lines.append(f"{cp:02X}: " + " ".join(f"{v:08X}" for v in w))
+        for v in w:
+            blob += int(v).to_bytes(4, "little")
     path.write_text(chr(10).join(lines) + chr(10), encoding="utf-8", newline=chr(10))
-    print(f"asset {path.name}: {len(lines)} 项")
+    bpath = path.with_suffix(".bin")
+    bpath.write_bytes(bytes(blob))
+    print(f"asset {path.name}: {len(lines)} 项；{bpath.name}: {len(blob)} 字节")
 
 
 def glyph_words_8(font, ch):

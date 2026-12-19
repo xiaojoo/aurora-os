@@ -42413,8 +42413,23 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 门禁：`check-capacity-baseline` 原来只核对第一个匹配（`fs-open` 16384），看不见 131072；
   新增 `found_all` 全量 cfg 定义核对 + `capacity-baseline.toml` 的 `[handle_slot_width] bits=16`。
 - 读数：`check` **57/57 rc=0**（`build/check-57-handle.log`）；`ktests` 注册 109 条 rc=0
-  （`build/ktests-handle-width.log`）；`cargo clean -p` 后 `cargo build` 5.47s 通过；变异
+  （`build/ktests-handle-width.log`）；`cargo clean -p` 后 `cargo build` 5.47s 通过（**补正**：默认档不编译 handle.rs，该次未编译断言；`--features handles` 6.82s / `--features framebuffer` 7.01s 实测通过，见 §四十七）；变异
   65536→131072 红 1 条、还原绿（`.scratch/mutation-handle-width.txt`）。
 - 未验证：未跑 127 行 QEMU `test` 矩阵；非默认 feature 档运行时读数未跑；`cargo clean -p`
   删了该包 17.5 GiB 缓存（各 feature 档下次重编变慢）。优化清单第 2–5 项未开始。
   索引未更新（AOCI MCP 本会话不可用）。
+
+## §四十七（2026-12-19）fbcon.rs 字模抽 .bin 资产（include_bytes!；优化清单第 2 项）
+
+- `fbcon.rs` 2,697,858 B / 11,186 行 → **193,613 B / 3,276 行**：四张内联位图表
+  （FONT_UI/FONT_BODY 95×16×u32、FONT_UI_WIDE 3777×16×u64、FONT_BODY_WIDE 3788×16×u64）迁到
+  `kernel/assets/font{8x16,16x16}_{ui,body}.bin`（小端行），static `include_bytes!` + `from_le_bytes`
+  读取，零 unsafe；逐字节等于旧表。发现 `font8x16_{ui,body}.hex` 原与代码行数据不一致（只 CP 数对），
+  已重写为实际位图导出。
+- `gen_wide_glyphs.py` 同步写 bin 且不再往 fbcon.rs 写位图；`check-glyph-assets` 新判据
+  （hex↔bin 字节、码点、include_bytes!、旧内联 const 不得复活）；`check-asset-orphans` 扩到 *.bin。
+- 读数：check **57/57 rc=0**（build/check-57-glyph.log，同步修 AUI 设计稿 3 处行数）；`--features
+  framebuffer` 构建 7.01s；`run --features framebuffer --accel tcg` **PASS**（run-274798.log，
+  ktests 178/178，t_glyph_* 通过、fbcon 栅格文本行在）；变异四项红/还原绿
+  （.scratch/mutation-glyph-bin.txt）。**未验证**：127 行全矩阵未跑；生成器 --write 未跑（仅语法检查）；
+  真机 0/51；第 3–5 项未开始。索引未更新（AOCI MCP 本会话不可用）。
