@@ -575,3 +575,181 @@ fn t_net_route() -> bool {
 ktest!(KT_NET_ROUTE, t_net_route);
 
 
+/// ADR-765：virtio-net RX 中断 + 下半部 + tap FIFO。
+///
+/// 判据：① `bind_net` 后 MSI-X 真的武装（`armed`）②发 DISCOVER 后在开中断窗口内有界等到
+/// `irq_calls` 增长（顶半部进了）③`timer::bottom_pending() > 0`（顶半部只 post 了下半部）
+/// ④`drain_bottom()` 消费 NetRx 项并搬运/投递帧 ⑤`receive(0)` 从 tap FIFO 取到 DHCP 回话，
+/// 经 `parse_reply` 校验 xid/yiaddr/used_id=0 ⑥无 post 丢弃、无 tap 丢弃。
+#[cfg(feature = "virtio-net")]
+fn t_net_rx_irq() -> bool {
+    use crate::time::timer;
+    if let Err(e) = virtio::bind_net() {
+        crate::log_fatal!("netrx: 绑定/握手失败 {:?}", e);
+        return false;
+    }
+    let i = match virtio::net_info() {
+        Some(v) => v,
+        None => {
+            crate::log_fatal!("netrx: 绑定之后拿不到读数");
+            return false;
+        }
+    };
+    let st0 = virtio::net_rx_stats();
+    let armed = st0.armed;
+    if !armed {
+        crate::log_fatal!("netrx: MSI-X RX 中断未武装（armed=false），拒绝把纯轮询当通过");
+        return false;
+    }
+    timer::bottom_clear();
+    let (frame, _) = virtio::build_dhcp_discover(&i.mac);
+    if let Err(e) = virtio::send_raw(&frame) {
+        crate::log_fatal!("netrx: DISCOVER 发不出去 {:?}", e);
+        return false;
+    }
+    let calls0 = st0.irq_calls;
+    let irq_seen = crate::arch::x86_64::apic::with_interrupts(|| {
+        let t0 = crate::time::tsc::now();
+        while virtio::net_rx_stats().irq_calls == calls0
+            && crate::time::tsc::now().wrapping_sub(t0) < 10_000_000_000
+        {
+            crate::time::tsc::spin(20_000);
+        }
+        virtio::net_rx_stats().irq_calls > calls0
+    });
+    let calls1 = virtio::net_rx_stats().irq_calls;
+    let pending = timer::bottom_pending();
+    let handled = crate::sched::drain_bottom();
+    let st1 = virtio::net_rx_stats();
+    let frames_ok = st1.frames > st0.frames;
+    let (buf, n, used_idx, used_len, used_id) = match virtio::receive(0) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_fatal!(
+                "netrx: drain_bottom 之后 tap FIFO 里取不到帧 {:?} irq={}->{} pending={} handled={} armed={}",
+                e, calls0, calls1, pending, handled, armed
+            );
+            return false;
+        }
+    };
+    let parsed_ok = match virtio::parse_reply(&buf[..n], used_idx, used_len, used_id) {
+        Ok(r) => {
+            r.op == virtio::BOOTREPLY
+                && (r.msg_type == virtio::DHCP_OFFER || r.msg_type == virtio::DHCP_ACK)
+                && r.ethertype == virtio::NET_TYPE_IPV4
+                && r.xid == virtio::DHCP_XID
+                && r.yiaddr == virtio::DHCP_GUEST_IP
+                && r.used_id == 0
+        }
+        Err(e) => {
+            crate::log_fatal!("netrx: 回话解不开（长 {}）{:?}", n, e);
+            false
+        }
+    };
+    let stats_ok = st1.post_drops == st0.post_drops && st1.tap_drops == st0.tap_drops;
+    let ok = armed && irq_seen && pending > 0 && handled > 0 && frames_ok && parsed_ok && stats_ok;
+    let counts = virtio::net_rx_irq_counts().unwrap_or((0, 0));
+    crate::log_info!(
+        "netrx: 判据 armed={} 中断到过={}（{}→{}，向量计数 {} 到/{} 认） pending={} 下半部处理={} 设备帧={}→{} 回话长={} 解得开={} 丢弃 post={} tap={} ⇒ {}",
+        armed, irq_seen, calls0, calls1, counts.0, counts.1, pending, handled,
+        st0.frames, st1.frames, n, parsed_ok, st1.post_drops, st1.tap_drops, ok
+    );
+    if !ok {
+        crate::log_fatal!("netrx: RX 中断路径判据不成立（上面一行是全部读数）");
+    }
+    ok
+}
+#[cfg(feature = "virtio-net")]
+ktest!(KT_NET_RX_IRQ, t_net_rx_irq);
+
+/// ADR-765 + handles：真实中断顶半部只 post；`sched::drain_bottom()` 的下半部消费并
+/// `deliver_frame` 到绑定的 UDP 端口 68，`socket::dequeue()` 能取到 BOOTP payload。
+/// 证明投递发生在非 ISR 的下半部，而非 syscall `poll_once` 或 ISR 内。
+#[cfg(all(feature = "virtio-net", feature = "handles"))]
+fn t_net_rx_bh_deliver() -> bool {
+    use crate::network::socket::{self, SockAddr};
+    use crate::time::timer;
+    if let Err(e) = virtio::bind_net() {
+        crate::log_fatal!("netrxbh: 绑定/握手失败 {:?}", e);
+        return false;
+    }
+    let i = match virtio::net_info() {
+        Some(v) => v,
+        None => {
+            crate::log_fatal!("netrxbh: 绑定之后拿不到读数");
+            return false;
+        }
+    };
+    socket::bootstrap_addrs();
+    let _ = crate::network::ifaddr::addr_add(
+        crate::network::ipv6::IpAddr::V4(crate::network::dhcp::DHCP_GUEST_IP),
+        24,
+        0,
+    );
+    let (slot, gen) = match socket::create(socket::AF_INET, socket::SOCK_DGRAM) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_fatal!("netrxbh: socket create 失败 {:#x}", e);
+            return false;
+        }
+    };
+    let ep = SockAddr::V4 {
+        ip: crate::network::dhcp::DHCP_GUEST_IP,
+        port: virtio::DHCP_CLIENT_PORT,
+    };
+    if let Err(e) = socket::bind(slot, gen, ep) {
+        crate::log_fatal!("netrxbh: bind 端口 68 失败 {:#x}", e);
+        let _ = socket::destroy(slot, gen);
+        return false;
+    }
+    timer::bottom_clear();
+    let st0 = virtio::net_rx_stats();
+    let (frame, _) = virtio::build_dhcp_discover(&i.mac);
+    if let Err(e) = virtio::send_raw(&frame) {
+        crate::log_fatal!("netrxbh: DISCOVER 发不出去 {:?}", e);
+        let _ = socket::destroy(slot, gen);
+        return false;
+    }
+    let calls0 = st0.irq_calls;
+    let irq_seen = crate::arch::x86_64::apic::with_interrupts(|| {
+        let t0 = crate::time::tsc::now();
+        while virtio::net_rx_stats().irq_calls == calls0
+            && crate::time::tsc::now().wrapping_sub(t0) < 10_000_000_000
+        {
+            crate::time::tsc::spin(20_000);
+        }
+        virtio::net_rx_stats().irq_calls > calls0
+    });
+    let pending = timer::bottom_pending();
+    let handled = crate::sched::drain_bottom();
+    let mut buf = [0u8; 2048];
+    let deq = socket::dequeue(slot, gen, &mut buf);
+    let (n, payload_ok) = match deq {
+        Ok((_src, n)) => {
+            let xid_ok = n >= 24 && buf[4..8] == virtio::DHCP_XID.to_be_bytes();
+            let ip_ok = n >= 20 && buf[16..20] == virtio::DHCP_GUEST_IP;
+            (n, n >= 24 && buf[0] == 2 && xid_ok && ip_ok)
+        }
+        Err(e) => {
+            crate::log_fatal!(
+                "netrxbh: 下半部之后 dequeue 失败 {:#x} irq={} pending={} handled={} armed={}",
+                e, irq_seen, pending, handled, st0.armed
+            );
+            (0, false)
+        }
+    };
+    let st1 = virtio::net_rx_stats();
+    let _ = socket::destroy(slot, gen);
+    let ok = irq_seen && pending > 0 && handled > 0 && payload_ok
+        && st0.armed && st1.frames > st0.frames;
+    crate::log_info!(
+        "netrxbh: 判据 中断={} pending={} 下半部处理={} payload长={} payload对={} 设备帧={}→{} armed={} ⇒ {}",
+        irq_seen, pending, handled, n, payload_ok, st0.frames, st1.frames, st0.armed, ok
+    );
+    if !ok {
+        crate::log_fatal!("netrxbh: 下半部投递判据不成立（上面一行是全部读数）");
+    }
+    ok
+}
+#[cfg(all(feature = "virtio-net", feature = "handles"))]
+ktest!(KT_NET_RX_BH_DELIVER, t_net_rx_bh_deliver);

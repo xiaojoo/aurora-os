@@ -571,40 +571,62 @@ pub fn deliver_frame(f: &[u8]) -> u8 {
     0
 }
 
+/// ADR-765：消费网卡 RX 并把 UDP 帧投递给 socket 队列（**只在非 ISR 上下文调**）。
+/// 返回 `(从设备消费的帧数, 投递成功的帧数)`；`max` 有界，避免拖长 syscall/下半部。
+#[cfg(feature = "handles")]
+fn net_rx_service(max: usize) -> (usize, usize) {
+    let mut processed = 0usize;
+    let mut delivered = 0usize;
+    for _ in 0..max {
+        match crate::virtio::rx_poll_raw() {
+            Ok(Some(f)) => {
+                // 保留原始帧副本给 raw receive/ktests，再做协议学习与投递。
+                crate::virtio::rx_push_tap(&f);
+                processed += 1;
+                let _ = crate::virtio::arp_learn_from_frame(&f.data[..f.len]);
+                if deliver_frame(&f.data[..f.len]) != 0 {
+                    delivered += 1;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    (processed, delivered)
+}
+
+/// `timer::Kind::NetRx` 的下半部入口（`handles` 档：搬入 tap 并投递）。
+#[cfg(feature = "handles")]
+fn net_rx_bottom_half() -> bool {
+    let (processed, _) = net_rx_service(8);
+    processed > 0
+}
+
+/// `virtio-net` 非 `handles` 档的下半部入口：只把设备帧搬进 tap FIFO。
+#[cfg(not(feature = "handles"))]
+fn net_rx_bottom_half() -> bool {
+    crate::virtio::rx_drain_tap() > 0
+}
+
 /// 轮询一次网卡，把收到的 UDP 投递到 socket 队列。
 ///
 /// 返回投递成功的帧数。`wait_ms = 0` 表示**不等待**（非阻塞轮询）。
 ///
-/// ## 为什么用轮询而不是中断
+/// ## ADR-765：中断为主，轮询兜底
 ///
-/// virtio 的接收路径今天就是轮询式的（`receive(wait_ms)`）。
-/// 改成中断要动 `RANK_NET` 的「是否在 ISR 取」那一格（`lock-order.md` 写明是「否」），
-/// 那是另一件事——本轮先把「收了能进队列」打通。
+/// RX 中断顶半部只 `post(Kind::NetRx)`；真正的 `rx_poll_raw`/`deliver_frame` 在
+/// 下半部（`dispatch_timer`）或本兜底路径执行。`poll_once` 先服务一次设备，若无帧且
+/// `wait_ms > 0` 再有界等一个 RX 事件后重服务一次；不把 `deliver_frame` 放进 ISR。
 #[cfg(feature = "handles")]
 pub fn poll_once(wait_ms: u64) -> usize {
     bootstrap_addrs();
     if crate::virtio::bind_net().is_err() {
         return 0;
     }
-    let mut delivered = 0usize;
-    // 一次轮询最多处理 8 帧：队列深度是 8，超过没意义，而且拖长 syscall
-    for _ in 0..8 {
-        match crate::virtio::receive(wait_ms) {
-            Ok((data, n, _uidx, _ulen, _uid)) => {
-                if n == 0 {
-                    break;
-                }
-                // 被动学 ARP（与 34 号同一条：原帧是 ARP 就按 sender 学）
-                let _ = crate::virtio::arp_learn_from_frame(&data[..n]);
-                if deliver_frame(&data[..n]) != 0 {
-                    delivered += 1;
-                }
-            }
-            Err(_) => break,
-        }
-        if wait_ms == 0 {
-            // 非阻塞模式下不循环等：一次 receive 已经取了当前可取的帧
-            break;
+    let (processed, mut delivered) = net_rx_service(8);
+    if processed == 0 && wait_ms > 0 {
+        if crate::virtio::rx_wait(wait_ms) {
+            let (_, d2) = net_rx_service(8);
+            delivered += d2;
         }
     }
     delivered
@@ -1185,6 +1207,8 @@ pub fn dispatch_timer(kind: tmr::Kind, token: u64) -> bool {
             }
             true
         }
+        // ADR-765：网卡 RX 下半部（非 ISR 上下文）。
+        tmr::Kind::NetRx => net_rx_bottom_half(),
         // USB / 块层还没消费定时器
         _ => false,
     }

@@ -55,6 +55,8 @@ pub enum Kind {
     UsbTimeout,
     /// 块层请求超时。`token` = 请求号。
     BlockTimeout,
+    /// 网卡 RX 待处理（ADR-765）。`token` 未使用。
+    NetRx,
     /// 通用（判据与其它子系统用）。
     Generic,
 }
@@ -67,6 +69,7 @@ impl Kind {
             Kind::TcpPersist => "tcp-persist",
             Kind::UsbTimeout => "usb",
             Kind::BlockTimeout => "block",
+            Kind::NetRx => "net-rx",
             Kind::Generic => "generic",
         }
     }

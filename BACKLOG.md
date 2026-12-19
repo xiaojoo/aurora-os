@@ -42453,3 +42453,34 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 未验证：127 行全量矩阵未跑；其它 feature 档未逐一重跑；跨核唤醒走同一路径但无专项用例/压测；
   `bench`（P1 切换基准）未重跑（多 4 字零检查代价未量化）；原 t_user_sse 挂死场景未重跑；真机 0/51。
   优化清单第 4/5 项未开始（需先 ADR）。索引未更新（AOCI MCP 本会话不可用）。
+
+
+## §四十九（2026-12-19）virtio-net 收包中断驱动（ADR-765；优化清单第 4 项）
+
+- 决策：ADR-765 落地「顶半只确认并记待收，`deliver_frame` 留在非 ISR 下半部/兜底轮询」。
+  `time::timer::Kind` 增 `NetRx`；`driver/virtio.rs` 顶半 `virtio_net_rx_isr` 只计数 + 置 pending +
+  `timer::post(Kind::NetRx, 0)`；`bind_net` 武装 MSI-X 条目 1 并绑定 RX 队列 0（失败回退纯轮询），
+  RX 改为常驻 posted 单缓冲 + `RX_STATE`（新锁 `RANK_NET_RX(43)`，ISR 不取）保护的 8 格 tap FIFO；
+  `socket` 增 `net_rx_service`/`net_rx_bottom_half`，`dispatch_timer(NetRx)` 在下半部消费并投递，
+  `poll_once` 保留兜底（先服务一次，`wait_ms>0` 无帧再 `rx_wait` 重试）。不改 `RANK_NET(36)` 的 ISR 属性，
+  不新增常驻任务/unsafe/syscall/ABI。锁序表加 `RANK_NET_RX`，模块接口登记 driver 新公共原语并同步
+  `ring_edge_sites`：`driver->sync` 8→9、`driver->time` 19→20、`network->driver` 9→12。
+- 新用例：`t_net_rx_irq`（virtio-net，`KT_NET_RX_IRQ`）断言 armed、中断到过、pending、下半部处理、
+  帧数增长、tap 取到 DHCP 回话；`t_net_rx_bh_deliver`（handles+virtio-net）断言只调 `drain_bottom()`
+  后 `socket::dequeue` 取到 BOOTP payload（证明 `deliver_frame` 非 ISR）。
+- 读数（本机 Windows + QEMU TCG）：`run --features virtio-net` PASS 8.2s（`build/run-274807.log`，
+  ELF `91194c76…`，ktests **117/117**，`netrx: armed=true 中断到过=true（0→1，向量 1 到/1 认） pending=1
+  下半部处理=1 设备帧=5→6 回话长=590 解得开=true 丢弃 post=0 tap=0 ⇒ true`）；
+  `run --features handles,virtio-net` PASS 20.1s（`build/run-274808.log`，ELF `df5fadd352af…`，
+  ktests **176/176**，`netrxbh: 中断=true pending=1 下半部处理=1 payload长=548 payload对=true 设备帧=6→7 armed=true`）；
+  `run --features framebuffer` PASS 33.0s（`build/run-274809.log`，ktests **179/179**）；
+  默认 `run` PASS 8.8s（`build/run-274810.log`）；`check` **57/57 rc=0**（`build/check-adr765-3.log`）。
+- 负样本（变异证红，记录 `.scratch/mutation-adr765.txt`）：A 去掉顶半 `timer::post` → `run-274804.log`
+  FAIL qemu_rc=35，ktests 116/117，`pending=0 下半部处理=0 设备帧=5→5 ⇒ false`；B 强制 `arm_net_rx_irq`
+  返回 None → `run-274805.log` FAIL 116/117，`armed=false` 提前红；C 消费后不重挂缓冲 → `run-274806.log`
+  FAIL 113/117（`t_net_udp`/`t_net_ping`/`t_net_rx_irq`/`t_net_rx` 红）；还原后 `run-274807…274810` 复绿。
+- 插曲：并行 `build`/`check` 时 Windows 增量 pre-lto.bc 文件占用引发 rustc ICE（os error 32），清
+  `incremental/aurora_kernel-*` 串行构建通过，非代码故障。
+- 未验证：127 行全量 `aurora.py test` 矩阵未跑；其它 feature 组合未逐一重跑；跨核唤醒与 RX/MSI-X 多队列
+  未测；真实硬件 0/51、真实掉电/中断风暴/长压未测；本机 TCG 只证明该 QEMU 设备配置。
+  优化清单第 5 项（句柄表 per-proc 私有化，需先 ADR）未开始。索引未更新（AOCI MCP 本会话不可用）。

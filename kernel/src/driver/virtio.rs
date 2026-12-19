@@ -17,10 +17,11 @@
 //! 换成 `Once<T>`，寄存器访问一律走 `DriverCtx` 的窗口。所以这里钉一条编译器闸。
 #![forbid(unsafe_code)]
 
-use crate::driver::{DmaHandle, DriverCtx, DriverError, MmioHandle};
+use crate::driver::{DmaHandle, DriverCtx, DriverError, IrqHandle, MmioHandle};
 use crate::mm::ModuleId;
 use crate::once::Once;
 use crate::pci::{self, Dev};
+use crate::sync::{IrqSpinLock, RANK_NET_RX};
 use core::sync::atomic::Ordering;
 
 pub const MOD_VIRTIO: ModuleId = ModuleId(19);
@@ -1384,6 +1385,7 @@ pub struct Net {
     bdf: u32,
     device_id: u16,
     class: u8,
+    rx_irq: Option<IrqHandle>,
 }
 
 /// **ADR-760 第十四片**：同 `DEVS`，`NetCell` 的 `UnsafeCell<Option<Net>>` + `unsafe impl Sync`
@@ -1463,6 +1465,13 @@ pub fn bind_net() -> Result<(), VirtioError> {
     let rx_notify = notify_addr(noff_rx, notify_cap.offset, notify_cap.notify_mult);
     ctx.write8(mmio, cc + CC_STATUS, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK)
         .map_err(VirtioError::Ctx)?;
+    // ADR-765：先投首个 RX 缓冲，再编程 MSI-X 条目与队列向量（条目从遮到放会触发 QEMU 的
+    // `msix_unmask_vector`）；若 MSI-X 不可用则停在这里，`poll_once`/`receive` 仍能轮询。
+    rx_post(&ctx, rx_dma, rx_bus, rx_qsize, mmio, rx_notify)?;
+    let rx_irq = arm_net_rx_irq(&ctx, mmio, cc);
+    if rx_irq.is_some() {
+        NET_RX_IRQ_ARMED.store(true, Ordering::Release);
+    }
 
     let net = Net {
         ctx,
@@ -1496,6 +1505,7 @@ pub fn bind_net() -> Result<(), VirtioError> {
         bdf: dev.bdf,
         device_id: dev.device,
         class: dev.class(),
+        rx_irq,
     };
     let _ = NET_DEV.init(net);
     Ok(())
@@ -1626,41 +1636,333 @@ pub use crate::network::proto::{
 };
 
 static RX_USED_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static NET_RX_IRQ_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static NET_RX_IRQ_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NET_RX_IRQ_POST_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NET_RX_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NET_RX_TAP_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NET_RX_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RX_TAP_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// 挂一个接收缓冲（头与数据两段都是**设备可写**方向），敲 RX 那扇门，有界等 `used.idx` 前进。
-/// 返回 `(缓冲, 帧长, used.idx, used.len)`。帧长按 `used.len - 头长` 算，
-/// 而 `used.len` 是设备写的数 ⇒ 下界与上界都要验（§10.3 那条：线上的数不能直接当界用）。
-/// 缓冲在等回执之前先填哨兵 `0xEE`：那样"设备没写"与"写了一堆 0"才分得开。
-pub fn receive(wait_ms: u64) -> Result<([u8; RX_MAX_BYTES], usize, u16, u32, u32), VirtioError> {
-    bn(|d| {
-        let c = &d.ctx;
-        let (dma, qsize) = (d.rx_dma, d.rx_qsize as usize);
-        c.dma_fill(dma, O_RDATA, 0xEE, RX_MAX_BYTES).map_err(VirtioError::Ctx)?;
-        put_desc(c, dma, O_RDESC, 0, d.rx_bus + O_RHDR as u64, NET_HDR_BYTES as u32,
-                 DESC_F_NEXT | DESC_F_WRITE, 1)?;
-        put_desc(c, dma, O_RDESC, 1, d.rx_bus + O_RDATA as u64, RX_MAX_BYTES as u32,
-                 DESC_F_WRITE, 0)?;
-        let avail = c.dma_read16(dma, O_RAVAIL + 2).map_err(VirtioError::Ctx)?;
-        let slot = usize::from(avail % qsize as u16) * 2;
-        c.dma_write16(dma, O_RAVAIL + 4 + slot, 0).map_err(VirtioError::Ctx)?;
-        c.dma_write16(dma, O_RAVAIL + 2, avail.wrapping_add(1)).map_err(VirtioError::Ctx)?;
-        c.write16(d.mmio, d.rx_notify, NET_QUEUE_RX).map_err(VirtioError::Ctx)?;
-        let seen = RX_USED_SEEN.load(core::sync::atomic::Ordering::Relaxed) as u16;
-        let got = wait_u16(|| c.dma_read16(dma, O_RUSED + 2), |v| v != seen, wait_ms)
-            .ok_or(VirtioError::UsedTimeout)?;
-        let eslot = usize::from(seen % qsize as u16) * 8;
-        let used_id = c.dma_read32(dma, O_RUSED + 4 + eslot).map_err(VirtioError::Ctx)?;
-        let used_len = c.dma_read32(dma, O_RUSED + 4 + eslot + 4).map_err(VirtioError::Ctx)?;
-        RX_USED_SEEN.store(u32::from(got), core::sync::atomic::Ordering::Relaxed);
-        // 下界：设备写的长度连头都不够，说明它没按我们给的布局写；上界：不许越过我们给的缓冲
-        if used_len <= NET_HDR_BYTES as u32 {
-            return Err(VirtioError::BadLen(used_len as usize));
+/// 一帧接收读数（ADR-765）。字段与旧 `receive` 五元组一一对应。
+#[derive(Clone, Copy)]
+pub struct NetRxFrame {
+    pub data: [u8; RX_MAX_BYTES],
+    pub len: usize,
+    pub used_idx: u16,
+    pub used_len: u32,
+    pub used_id: u32,
+}
+
+const EMPTY_RX_FRAME: NetRxFrame = NetRxFrame {
+    data: [0u8; RX_MAX_BYTES], len: 0, used_idx: 0, used_len: 0, used_id: 0,
+};
+
+/// RX 中断与下半部统计（ADR-765）。
+#[derive(Clone, Copy, Debug)]
+pub struct NetRxStats {
+    pub armed: bool,
+    pub irq_calls: u64,
+    pub frames: u64,
+    pub tap_drops: u64,
+    pub post_drops: u64,
+}
+
+const RX_TAP_CAP: usize = 8;
+
+struct RxTap {
+    slots: [NetRxFrame; RX_TAP_CAP],
+    head: usize,
+    len: usize,
+    drops: u64,
+}
+
+static RX_STATE: IrqSpinLock<RxTap> = IrqSpinLock::new(
+    RANK_NET_RX,
+    RxTap { slots: [EMPTY_RX_FRAME; RX_TAP_CAP], head: 0, len: 0, drops: 0 },
+);
+
+/// 顶半部（ADR-765）：只计数、置待收、把工作推给下半部队列；不取 `RANK_NET`/`RANK_NET_RX`、
+/// 不调 `deliver_frame`、不分配、不打日志。
+fn virtio_net_rx_isr() -> bool {
+    NET_RX_IRQ_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    NET_RX_PENDING.store(true, core::sync::atomic::Ordering::Release);
+    if !crate::time::timer::post(crate::time::timer::Kind::NetRx, 0) {
+        NET_RX_IRQ_POST_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    true
+}
+
+/// 给 RX 队列 0 武装 MSI-X 条目 1（仿 `msix_probe_at` 的既有顺序）。失败返回 None 并让
+/// `bind_net` 回退纯轮询；成功返回的 `IrqHandle` 由 `Net.rx_irq` 持有（不在探测末尾释放）。
+fn arm_net_rx_irq(ctx: &DriverCtx, mmio: MmioHandle, cc: usize) -> Option<IrqHandle> {
+    let dev = ctx.device();
+    let mx = match dev.irq_caps().msix {
+        Some(mx) => mx,
+        None => return None,
+    };
+    if mx.table_size < 2 {
+        return None;
+    }
+    let th = ctx.map_mmio(mx.table_bir).ok()?;
+    let ctrl_off = u32::from(mx.off);
+    let table_off = mx.table_off as usize;
+
+    // ① 全遮：先确认“遮上”这件事设备认。
+    set_fn_mask(&dev, ctrl_off, true);
+    let mut masked_ok = true;
+    for i in 0..mx.table_size as usize {
+        if ctx.write32(th, table_off + i * MSIX_ENTRY_BYTES + 12, MSIX_CTRL_MASK).is_err() {
+            masked_ok = false;
+            break;
         }
-        let n = (used_len as usize - NET_HDR_BYTES).min(RX_MAX_BYTES);
-        let mut out = [0u8; RX_MAX_BYTES];
-        c.dma_copy_out(dma, O_RDATA, &mut out[..n]).map_err(VirtioError::Ctx)?;
-        Ok((out, n, got, used_len, used_id))
+    }
+    if !masked_ok || count_masked(ctx, th, table_off, mx.table_size).ok() != Some(mx.table_size) {
+        let _ = ctx.release_mmio(th);
+        return None;
+    }
+
+    // ② 认领向量，写条目 1，读回核对。
+    let h = match ctx.request_irq(virtio_net_rx_isr) {
+        Ok(h) => h,
+        Err(_) => {
+            let _ = ctx.release_mmio(th);
+            return None;
+        }
+    };
+    let (alo, ahi, data) = match ctx.irq_message(h) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = ctx.release_irq(h);
+            let _ = ctx.release_mmio(th);
+            return None;
+        }
+    };
+    let e = MSIX_QUEUE0;
+    let base = table_off + e * MSIX_ENTRY_BYTES;
+    let write_ok = ctx.write32(th, base, alo).is_ok()
+        && ctx.write32(th, base + 4, ahi).is_ok()
+        && ctx.write32(th, base + 8, data).is_ok()
+        && ctx.write32(th, base + 12, 0).is_ok();
+    let back_ok = write_ok
+        && ctx.read32(th, base).ok() == Some(alo)
+        && ctx.read32(th, base + 4).ok() == Some(ahi)
+        && ctx.read32(th, base + 8).ok() == Some(data)
+        && ctx.read32(th, base + 12).ok().map(|v| v & MSIX_CTRL_MASK == 0).unwrap_or(false);
+    if !back_ok {
+        let _ = ctx.release_irq(h);
+        let _ = ctx.release_mmio(th);
+        return None;
+    }
+
+    // ③ 解除全遮后对条目 1 做一次「遮→放」翻转（QEMU 只在翻转时 unmask 向量）。
+    set_fn_mask(&dev, ctrl_off, false);
+    let unmask_ok = ctx.write32(th, base + 12, MSIX_CTRL_MASK).is_ok()
+        && ctx.write32(th, base + 12, 0).is_ok();
+    if !unmask_ok {
+        let _ = ctx.write32(th, base + 12, MSIX_CTRL_MASK);
+        let _ = set_fn_mask(&dev, ctrl_off, true);
+        let _ = ctx.release_irq(h);
+        let _ = ctx.release_mmio(th);
+        return None;
+    }
+
+    // ④ 选 RX 队列 0，把它的通知向量指向条目 1，读回确认。
+    let q_ok = ctx.write16(mmio, cc + CC_QUEUE_SELECT, NET_QUEUE_RX).is_ok()
+        && ctx.write16(mmio, cc + CC_QUEUE_MSIX, e as u16).is_ok()
+        && ctx.read16(mmio, cc + CC_QUEUE_MSIX).ok() == Some(e as u16);
+    if !q_ok {
+        let _ = ctx.write16(mmio, cc + CC_QUEUE_MSIX, MSIX_NO_VECTOR);
+        let _ = ctx.write32(th, base + 12, MSIX_CTRL_MASK);
+        let _ = set_fn_mask(&dev, ctrl_off, true);
+        let _ = ctx.release_irq(h);
+        let _ = ctx.release_mmio(th);
+        return None;
+    }
+    let _ = ctx.release_mmio(th);
+    Some(h)
+}
+
+/// 填哨兵、重写描述符链并挂到 RX avail ring，再敲 RX 队列门。
+/// 调用方持 `RX_STATE`（或 `bind_net` 初始化阶段）。
+fn rx_post(
+    c: &DriverCtx,
+    dma: DmaHandle,
+    rx_bus: u64,
+    rx_qsize: u16,
+    mmio: MmioHandle,
+    rx_notify: usize,
+) -> Result<(), VirtioError> {
+    let qsize = rx_qsize as usize;
+    if qsize == 0 {
+        return Err(VirtioError::BadQueue(rx_qsize));
+    }
+    c.dma_fill(dma, O_RDATA, 0xEE, RX_MAX_BYTES).map_err(VirtioError::Ctx)?;
+    put_desc(c, dma, O_RDESC, 0, rx_bus + O_RHDR as u64, NET_HDR_BYTES as u32,
+             DESC_F_NEXT | DESC_F_WRITE, 1)?;
+    put_desc(c, dma, O_RDESC, 1, rx_bus + O_RDATA as u64, RX_MAX_BYTES as u32,
+             DESC_F_WRITE, 0)?;
+    let avail = c.dma_read16(dma, O_RAVAIL + 2).map_err(VirtioError::Ctx)?;
+    let slot = usize::from(avail % qsize as u16) * 2;
+    c.dma_write16(dma, O_RAVAIL + 4 + slot, 0).map_err(VirtioError::Ctx)?;
+    c.dma_write16(dma, O_RAVAIL + 2, avail.wrapping_add(1)).map_err(VirtioError::Ctx)?;
+    c.write16(mmio, rx_notify, NET_QUEUE_RX).map_err(VirtioError::Ctx)?;
+    Ok(())
+}
+
+/// 消费一个已完成的 RX 条目并把缓冲重新挂给设备。锁内只做 DMA/MMIO；失败路径不分配。
+fn rx_poll_with(d: &Net) -> Result<Option<NetRxFrame>, VirtioError> {
+    let c = &d.ctx;
+    let _guard = RX_STATE.lock();
+    let qsize = d.rx_qsize as usize;
+    let seen = RX_USED_SEEN.load(core::sync::atomic::Ordering::Relaxed) as u16;
+    let got = c.dma_read16(d.rx_dma, O_RUSED + 2).map_err(VirtioError::Ctx)?;
+    if got == seen {
+        return Ok(None);
+    }
+    let eslot = usize::from(seen % qsize as u16) * 8;
+    let used_id = c.dma_read32(d.rx_dma, O_RUSED + 4 + eslot).map_err(VirtioError::Ctx)?;
+    let used_len = c.dma_read32(d.rx_dma, O_RUSED + 4 + eslot + 4).map_err(VirtioError::Ctx)?;
+    RX_USED_SEEN.store(u32::from(seen.wrapping_add(1)), core::sync::atomic::Ordering::Release);
+    // 下界：设备写的长度连头都不够；上界：不许越过我们给的缓冲。坏长度也先把缓冲重挂回去。
+    if used_len <= NET_HDR_BYTES as u32 {
+        rx_post(c, d.rx_dma, d.rx_bus, d.rx_qsize, d.mmio, d.rx_notify)?;
+        return Err(VirtioError::BadLen(used_len as usize));
+    }
+    let n = (used_len as usize - NET_HDR_BYTES).min(RX_MAX_BYTES);
+    let mut frame = NetRxFrame {
+        data: [0u8; RX_MAX_BYTES], len: n, used_idx: got, used_len, used_id,
+    };
+    c.dma_copy_out(d.rx_dma, O_RDATA, &mut frame.data[..n]).map_err(VirtioError::Ctx)?;
+    rx_post(c, d.rx_dma, d.rx_bus, d.rx_qsize, d.mmio, d.rx_notify)?;
+    NET_RX_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    NET_RX_PENDING.store(false, core::sync::atomic::Ordering::Release);
+    Ok(Some(frame))
+}
+
+/// 取一个设备已写好的接收帧（无则 `Ok(None)`）；消费后立即重挂缓冲。
+pub fn rx_poll_raw() -> Result<Option<NetRxFrame>, VirtioError> {
+    bn(|d| rx_poll_with(d))
+}
+
+/// 把已消费帧放进 8 格 tap FIFO（保留原始帧副本给 `receive`/ktests）；满丢最旧并计数。
+pub fn rx_push_tap(frame: &NetRxFrame) {
+    let mut g = RX_STATE.lock();
+    let t = g.get();
+    if t.len >= RX_TAP_CAP {
+        t.head = (t.head + 1) % RX_TAP_CAP;
+        t.len -= 1;
+        t.drops += 1;
+        NET_RX_TAP_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    let idx = (t.head + t.len) % RX_TAP_CAP;
+    t.slots[idx] = *frame;
+    t.len += 1;
+    RX_TAP_COUNT.store(t.len as u32, core::sync::atomic::Ordering::Release);
+}
+
+fn rx_take_tap() -> Option<NetRxFrame> {
+    let mut g = RX_STATE.lock();
+    let t = g.get();
+    if t.len == 0 {
+        return None;
+    }
+    let f = t.slots[t.head];
+    t.head = (t.head + 1) % RX_TAP_CAP;
+    t.len -= 1;
+    RX_TAP_COUNT.store(t.len as u32, core::sync::atomic::Ordering::Release);
+    Some(f)
+}
+
+/// `virtio-net` 非 `handles` 档的下半部：把设备已消费的帧搬进 tap FIFO。
+pub fn rx_drain_tap() -> usize {
+    let mut n = 0usize;
+    for _ in 0..RX_TAP_CAP {
+        match rx_poll_raw() {
+            Ok(Some(f)) => {
+                rx_push_tap(&f);
+                n += 1;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    n
+}
+
+/// 有界等待一个 RX 事件（tap FIFO 非空或 `used.idx` 前进）；不依赖中断，可在 IF=0 下用。
+pub fn rx_wait(wait_ms: u64) -> bool {
+    if RX_TAP_COUNT.load(core::sync::atomic::Ordering::Acquire) > 0 {
+        return true;
+    }
+    bn(|d| {
+        let seen = RX_USED_SEEN.load(core::sync::atomic::Ordering::Relaxed) as u16;
+        let _ = wait_u16(
+            || {
+                if RX_TAP_COUNT.load(core::sync::atomic::Ordering::Acquire) > 0 {
+                    Ok(seen.wrapping_add(1))
+                } else {
+                    d.ctx.dma_read16(d.rx_dma, O_RUSED + 2)
+                }
+            },
+            |v| v != seen,
+            wait_ms,
+        );
+        Ok(RX_TAP_COUNT.load(core::sync::atomic::Ordering::Acquire) > 0
+            || d.ctx.dma_read16(d.rx_dma, O_RUSED + 2).map(|v| v != seen).unwrap_or(false))
     })
+    .unwrap_or(false)
+}
+
+/// 取一帧接收数据（ADR-765：常驻 posted 单缓冲 + 8 格 tap FIFO + 有界等）。
+/// 返回 `(缓冲, 帧长, used.idx, used.len, used.id)`；`wait_ms == 0` 只做非阻塞尝试。
+pub fn receive(wait_ms: u64) -> Result<([u8; RX_MAX_BYTES], usize, u16, u32, u32), VirtioError> {
+    if let Some(f) = rx_take_tap() {
+        return Ok((f.data, f.len, f.used_idx, f.used_len, f.used_id));
+    }
+    bn(|d| {
+        if let Some(f) = rx_poll_with(d)? {
+            return Ok((f.data, f.len, f.used_idx, f.used_len, f.used_id));
+        }
+        if wait_ms > 0 {
+            let seen = RX_USED_SEEN.load(core::sync::atomic::Ordering::Relaxed) as u16;
+            let _ = wait_u16(
+                || {
+                    if RX_TAP_COUNT.load(core::sync::atomic::Ordering::Acquire) > 0 {
+                        Ok(seen.wrapping_add(1))
+                    } else {
+                        d.ctx.dma_read16(d.rx_dma, O_RUSED + 2)
+                    }
+                },
+                |v| v != seen,
+                wait_ms,
+            );
+            if let Some(f) = rx_take_tap() {
+                return Ok((f.data, f.len, f.used_idx, f.used_len, f.used_id));
+            }
+            if let Some(f) = rx_poll_with(d)? {
+                return Ok((f.data, f.len, f.used_idx, f.used_len, f.used_id));
+            }
+        }
+        Err(VirtioError::UsedTimeout)
+    })
+}
+
+/// RX 中断统计（ADR-765 判据用）。
+pub fn net_rx_stats() -> NetRxStats {
+    NetRxStats {
+        armed: NET_RX_IRQ_ARMED.load(core::sync::atomic::Ordering::Acquire),
+        irq_calls: NET_RX_IRQ_CALLS.load(core::sync::atomic::Ordering::Relaxed),
+        frames: NET_RX_FRAMES.load(core::sync::atomic::Ordering::Relaxed),
+        tap_drops: NET_RX_TAP_DROPS.load(core::sync::atomic::Ordering::Relaxed),
+        post_drops: NET_RX_IRQ_POST_DROPS.load(core::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// 已认领 RX 向量的 `(到过处理函数, 认领)` 计数；未武装/无设备回 None。
+pub fn net_rx_irq_counts() -> Option<(usize, usize)> {
+    let d = NET_DEV.get()?;
+    let h = d.rx_irq?;
+    d.ctx.irq_counts(h).ok()
 }
 
 // ---------------------------------------------------------------------------

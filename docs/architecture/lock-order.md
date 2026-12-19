@@ -31,6 +31,7 @@
 | `RANK_LEDGER` | 40 | `resource::Ledger` 的每模块计数 | （叶子） | 不再获取别的锁 | 否 |
 | `RANK_RAND` | 41 | `security::rand` 的熵池与 ChaCha20 状态 | （叶子） | 持有期间不取任何锁、不分配、不打日志 | 否 |
 | `RANK_FW` | 42 | 防火墙规则表（`network/fw.rs` 的 `FW`：已验证程序、启用开关、世代号，ADR-267） | （叶子：只执行已验证字节码 ≤128 步并读写定长状态） | **ADR-267（2026-11-27）**：取锁点 ①`filter`/`filter_icmp6_frame`（`socket::deliver_frame` 内；`enqueue` 的 NET(36) 在本锁放掉之后才取）②81/82 号（`copy_from_user`/`current_cred` 都在取本锁之前完成；`copy_to_user` 在放锁之后）。不取任何锁、不分配、不打日志、不 yield。**等级 42 是合入时顺延的**（防火墙包原选 41，与 RANK_RAND 冲突），待裁决 R29。**未实跑**：无重入/反向嵌套负样本 | 否 |
+| `RANK_NET_RX` | 43 | virtio-net RX 已消费帧 FIFO 与消费进度（`driver/virtio.rs` 的 `RX_STATE`，ADR-765） | DRIVER_TABLE(45)（临界区内只做 DMA/MMIO 访问） | **ADR-765（2026-12-19）**：只在任务/下半部上下文取（`IrqSpinLock::new`）；顶半部只计数 + `post(TIMER(6))`，不取本锁；临界区不调用 `deliver_frame`、socket 表（`RANK_NET(36)`）或防火墙（`RANK_FW(42)`）。 | 否 |
 | `RANK_DRIVER_TABLE` | 45 | 驱动资源表与注册表（`driver/mod.rs` 的 `TABLE`/`REGISTRY`） | （叶子：锁内只读/写一格表项，任何 `Drop` 与 probe 调用都在锁外） | **ADR-760 第十八片（2026-12-14）**：两张表同 rank 但**从不互相嵌套**——`probe_device` 先把 `DriverEntry` 快照到栈上再出锁（probe 链会调 `alloc_mmio` 取本 rank），`release_*` 把 `Mapping` 摘出来在锁外 drop（解映射取 VMM(20)）。45 的取值理由：它要能被已持 `BLOCK(37)`/`DENTRY(38)`/`NOTIFY(39)` 的路径调用。 | 否（`new`/`new_isr_taken` 各一把：`REGISTRY` 从不进 ISR，`TABLE` 的 `dma_*` 访问器可能进） |
 | `RANK_ACPI` | 50 | ACPI 解析结果静态量 | （叶子，目前只在启动期单独使用） | 解析路径不分配物理帧 | 否 |
 | `RANK_TEST` | 60 | 无（跨核竞争用例的自旋占位） | （叶子，**故意**是叶子） | `smp::contention_round`；临界区里只有一次 volatile 读改写 + 一段 `tsc::spin`；`KT_AHCI_LOCK_RANK_GUARD` 也借它制造外层 rank=60，验证 AHCI 在 XFER 前拒绝 | 否 |

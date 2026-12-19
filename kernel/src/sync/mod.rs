@@ -61,6 +61,7 @@ impl LockRank {
             40 => "LEDGER",
             41 => "RAND",
             42 => "FW",
+            43 => "NET_RX",
             45 => "DRV_TABLE",
             50 => "ACPI",
             60 => "TEST",
@@ -133,6 +134,12 @@ pub const RANK_RAND: LockRank = LockRank(41);
 /// 防火墙包原选 41，与已合入的 `RANK_RAND` 冲突，合入时顺延为 42（R29 已由使用者批准，见 ADR-267）。
 /// **不在中断上下文取** ⇒ `IrqSpinLock::new`（lock-order.md 末列"否"）。
 pub const RANK_FW: LockRank = LockRank(42);
+/// 等级 43：virtio-net RX 已消费帧 FIFO 与消费进度（`driver/virtio.rs` 的 `RX_STATE`，ADR-765）。
+///
+/// 只在任务/下半部上下文取（`IrqSpinLock::new`，ISR 不取），临界区内只访问
+/// `DriverCtx` 的 DMA/MMIO（取 `RANK_DRIVER_TABLE(45)`，43 < 45 合法），
+/// 不调用 `deliver_frame`、socket 表（`RANK_NET(36)`）或防火墙（`RANK_FW(42)`）。
+pub const RANK_NET_RX: LockRank = LockRank(43);
 pub const RANK_ACPI: LockRank = LockRank(50);
 /// 等级 45：**驱动资源表与驱动注册表**（`driver::TABLE` / `driver::REGISTRY`），ADR-760 第十八片。
 ///
