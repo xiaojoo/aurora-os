@@ -42351,3 +42351,28 @@ QMP 注记只有 `注入 'a' 完成` / `截屏 qmp-shot.ppm`，不再有 60 s �
 - **C** `t_object_wait` 接受 `woke_by_signal || woke_by_fast_path`，但快路径必须 `WAIT_CALL_CYCLES < clock::hz()*8`。**教训**：初版只查 ret/唤醒字段，删 `TW_PROC` 信号发布的负样本 run-009 竟 PASS（W 到 10s 期限被 drain 唤醒，`wait_for_proc` 先看 terminated 走 exit_code 路径，不涨超时计数）——耗时门槛是承重判据，不得删；加门槛后 run-010 FAIL35，正向 run-018 复绿。
 - **E** `wait_claim` 改按 `RequestId` 用 `async_take_completion_request`，c0/c1 核对 `c.request==req`；run-003 virtio-blk PASS 18.2s `双在途=true`；回退按 target 取 + 50M 自旋让双完成同时就绪 → run-007 FAIL35 `双在途=false`。
 - 未做/未验证：G 未修；本地完整 `test` 矩阵、`aurora.py ktests` 未跑；CI KVM 10 路并发负载效果待下一轮试跑；真机/三云未验证；`grind-ledger.md` 未改（无新试跑号）。AOCI 不可用，索引未更新。详见执行记录 §四十二。
+
+## §四十三（2026-12-19）修复后本地整链 + 9 红行复验定因
+
+使用者裁决本地验证（CI 试跑 #4 `50475531624`@`d378df7` 已取消，不计台账）。
+WSL2 KVM 完整 `test --accel kvm` 81 分钟跑完：**127 行 118 符合 / 9 不符合**。
+六类修复（§四十二 D/F/A/B/C/E）的目标行全部按预期，含原 F2 红行 GPT 对账与
+未定因 G 行 fat32-exec（本地 PASS）。
+
+9 红行 = 4 签名，单变体同 ELF 复验（`.scratch/recheck_local_reds.py`，
+日志 `.scratch/recheck-reds-win.log`）：
+- **S1 timer again=false（5 行）**：同 ELF `69666d11092b` KVM 复红（第二段 1 tick/320M，
+  ISR 间隔 ~175M cycles ≈55ms，为开机标定 10ms 的 5.5 倍）、**TCG 同 ELF PASS**。
+  定因：本地 WSL2 嵌套 KVM 的 PIT 投递间隔拉长（环境形状，非代码回归）；深因未归因。
+- **S2 irq-aff 无上线 AP（2 行，TCG）**：单跑仍红，但同跑末 `smp: online_ap=3`。
+  定因：`t_irq_affinity`（driver.rs:1988）只查 is_online 不等待，本地 TCG 下 AP
+  bringup 慢于用例开跑（A 同族自足性缺口）。修法候选：有界等 AP 上线。**本轮未修**。
+- **S3 framebuffer G8 锚点（1 行）**：单跑复现（内核 PASS、宿主 auicalc 截图窗区全黑）。
+  疑似 S1 同源（慢 tick 下 UI 未合成出帧），**未归因**；改动未触碰显示路径。
+- **S4 句柄转移配额 HANG（1 行）**：同 ELF `6fce92292477` 单跑 FAIL(35)=期望红，
+  整链 HANG 被同 ELF 单跑清除，按纪律记「不归因」。
+
+**欠账**：S2 等待修复+负样本；S3 证据链定因；S1 嵌套 KVM PIT 深因；六类修复的
+CI KVM 负载验证（试跑 #4 已取消，待使用者裁决是否再触发）；真机/三云未验证。
+量具教训：WSL 里 nohup/setsid 的后台进程随发起 wsl.exe 退出被杀——长测必须由
+常驻会话（PowerShell run_in_background 托 wsl.exe）保活。索引未更新（AOCI 本会话不可用）。
