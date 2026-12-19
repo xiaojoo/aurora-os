@@ -45,3 +45,5 @@
 
 - **试跑 #3（已收齐，2026-12-19）**：campaign `50361646228`@`81b07b3`，count=20 parallel=10；**11 绿 shard（1/5/6/7/8/10/11/14/15/18/19）+ 9 红 shard（2/3/4/9/12/13/16/17/20）**，另 plan 绿、campaign-verdict 红 ⇒ 12 success / 10 failure。9 个失败 job 日志与 artifact `build/run-*.log` 全部收齐（`.scratch/grind3-fail/`、`.scratch/grind3-artifacts/s*/`）。14 条红行 ↔ 14 个失败 run：A 等待预算过短 6（psys×2、q2、vmosys、owait 超时×2）、B t_two_containers 早退 1、C owait 快路径假红 1、D t_virtio_two msix 等待在中断窗口外 2、E t_virtio_async 按 target 取完成 1、F shootdown 20M 期限过紧 2、G fat32-exec t_syncprobe HANG 300s 未定因 1。定因表见执行记录 §四十一；本轮未改代码。按口径任何红重置 ⇒ 本 campaign 计 0，streak 仍 1（s1@81b07b3）。
 - **试跑 #5（已取消）**：campaign `50489238725`@`88e4b12`，count=20 parallel=10（2026-12-19T12:47:47Z 触发，计划验证六类修复 §四十二 D/F/A/B/C/E + S2 §四十四）。使用者指示「先不跑了」后取消（API 读回 completed/cancelled，20 job cancelled + 1 success(plan) + 1 queued），无 shard 完成，不计 streak。
+
+- **试跑 #6（进行中）**：campaign `50489819872`@`d82a1df`（代码=88e4b12），count=20 parallel=10（2026-12-19T12:54:04Z 触发）。验证六类修复（§四十二 D/F/A/B/C/E）+ S2 自足 bringup（§四十四）。watcher：`.scratch/watch-grind6.ps1` → `.scratch/grind6-status.txt`。
