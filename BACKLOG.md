@@ -42376,3 +42376,15 @@ WSL2 KVM 完整 `test --accel kvm` 81 分钟跑完：**127 行 118 符合 / 9 �
 CI KVM 负载验证（试跑 #4 已取消，待使用者裁决是否再触发）；真机/三云未验证。
 量具教训：WSL 里 nohup/setsid 的后台进程随发起 wsl.exe 退出被杀——长测必须由
 常驻会话（PowerShell run_in_background 托 wsl.exe）保活。索引未更新（AOCI 本会话不可用）。
+
+## §四十四（2026-12-19）S2 修复：t_irq_affinity 自足 bringup + 有界等 AP
+
+改动仅 ktests/driver/driver.rs：用例自己调幂等 `smp::bringup()`，再按
+`ap_deadline_cycles()`（10 秒）有界等 online，等待耗时进日志。
+验证（WSL，复刻矩阵两行跑法）：正向 afv PASS+对账 True（run-158）、
+正向 dlv 内核 PASS（run-159）、负样本整文件还原旧写法精确红「没有第二颗上线的 CPU」
+（run-160）、还原复绿（run-161）。Windows check 56/56。
+实测等待仅 ~30–40µs ⇒ S2 根因钉死为用例自足性缺口（此前没人释放 AP），非宿主时序。
+**遗留**：dlv 行宿主游标 b/c=None 是修复前就有的本地 PIT latch 出格形状
+（run-092/093/160 同在，framebuffer KVM 跑全 Some；CI 同链绿），与 S1 同族，
+本地该行仍 CONTENT-MISMATCH，深因未归因。索引未更新（AOCI 本会话不可用）。

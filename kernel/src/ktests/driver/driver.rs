@@ -1969,6 +1969,8 @@ ktest!(KT_IRQ_AHCI, t_irq_ahci);
 /// ① 消息里那条目的地位段与表里说的同一颗 CPU；② 设备**回读**逐字一致（写了不等于收下了）；
 /// ③ 新投递只落在目的地上、BSP 那格一格都不许涨。
 /// 宿主机另外拿 `-d int` 里 `SP` 的高位数一遍 BSP／非 BSP（矩阵第 32 行）——那是独立仪器。
+/// 前提自足：本用例自己 bringup + 有界等 AP 上线（§四十三 S2）。
+/// 变异证红：去掉 bringup/等待恢复"只查不等待" ⇒ 本地 TCG 下 AP 晚到，本用例稳定红。
 #[cfg(feature = "irq-affinity-probe")]
 fn t_irq_affinity() -> bool {
     let Some(h) = ahci::irq_handle() else {
@@ -1983,11 +1985,29 @@ fn t_irq_affinity() -> bool {
         crate::log_fatal!("irq-aff: 本地 APIC 没初始化 ⇒ 连目的地都算不出来");
         return false;
     };
+    // 自足把 AP 拉起来（§四十三 S2）：`.ktests` 顺序由链接器决定，不能假设 t_smp 先跑过。
+    // 旧写法只查 is_online 不等待——本地 TCG 下 AP bringup 慢于本用例开跑，稳定假红
+    // （同一跑末尾 online_ap=3 证明 AP 只是晚到）。bringup 幂等，内部自带 is_ready 有界等待。
+    if let Err(e) = smp::bringup() {
+        crate::log_fatal!("irq-aff: SMP bringup 失败 {:?} ⇒ 没有第二颗核可移目的地", e);
+        return false;
+    }
     // 找一颗**上线**的 AP：目的地写成没上机的核，失败形状是"一个中断都不来"，
-    // 那种故障没有别的尺子会报（§13.1 那条时钟前提之外的第二条跨 CPU 前提）
-    let ap = (1..cpu::MAX_CPUS)
-        .filter(|&s| cpu::is_registered(s) && cpu::is_online(s))
-        .find_map(|s| cpu::lapic_id_of(s).map(|id| (s, id as u8)));
+    // 那种故障没有别的尺子会报（§13.1 那条时钟前提之外的第二条跨 CPU 前提）。
+    // online 在 ready 之前置位（aurora_ap_main），慢宿主上 ready 可能超时但 online 仍会到，
+    // 所以这里再按 ap_deadline_cycles（10 秒）有界等 online，超时才判缺失。
+    let t_wait = crate::tsc::now();
+    let ap = loop {
+        let found = (1..cpu::MAX_CPUS)
+            .filter(|&s| cpu::is_registered(s) && cpu::is_online(s))
+            .find_map(|s| cpu::lapic_id_of(s).map(|id| (s, id as u8)));
+        let waited = crate::tsc::now().wrapping_sub(t_wait);
+        if found.is_some() || waited > smp::ap_deadline_cycles() {
+            crate::log_info!("irq-aff: 等 AP 上线 {} cycles（上限 {}）", waited, smp::ap_deadline_cycles());
+            break found;
+        }
+        core::hint::spin_loop();
+    };
     let Some((ap_slot, ap_id)) = ap else {
         crate::log_fatal!("irq-aff: 没有第二颗上线的 CPU ⇒ 这一格在量它没有的东西");
         return false;
