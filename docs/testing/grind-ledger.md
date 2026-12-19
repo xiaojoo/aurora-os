@@ -20,6 +20,7 @@
 | 2026-12-18 | 50334030790（s1） | 81b07b3 | 1 | 127/127 | 1 | s1 push run qemu-matrix 全绿（16/16 success），同参同链按口径计入 |
 | 2026-12-19 | 50361646228（全 20 shard） | 81b07b3 | 0 | 11 绿 / 9 红 shard（campaign 12 success / 10 failure） | 0 | 试跑 #3 收齐：9 红 shard = 14 失败 run/14 红行，7 类根因（执行记录 §四十一）；任何红重置，streak 仍为 s1@81b07b3 的 1 |
 | 2026-12-19 | 50475531624（已取消） | d378df7 | 0 | 误触发后取消，无 shard 完成 | 0 | 试跑 #4：使用者裁决改本地验证；本地整链 118/127 + 9 红行定因（执行记录 §四十三），不计 CI streak |
+| 2026-12-19 | 50489238725（已取消） | 88e4b12 | 0 | 未跑完，取消 | 0 | 试跑 #5：使用者指示先不跑，取消；无 shard 完成，不计 CI streak |
 
 ## campaign 记录
 
@@ -43,4 +44,4 @@
 - **本地 grind（WSL2 KVM，2026-12-19 重启）**：5 workers × 20 shard 同参 `--accel kvm --timeout 300`；首跑 02:34 因 `do_image` 每次重建留 ~300MiB 环状垃圾（自动 GC 不收）→ WSL OOM，已修 `ensure_image` 加 `gc.collect()`（RSS 61MB 平稳），已重启，结果未出。
 
 - **试跑 #3（已收齐，2026-12-19）**：campaign `50361646228`@`81b07b3`，count=20 parallel=10；**11 绿 shard（1/5/6/7/8/10/11/14/15/18/19）+ 9 红 shard（2/3/4/9/12/13/16/17/20）**，另 plan 绿、campaign-verdict 红 ⇒ 12 success / 10 failure。9 个失败 job 日志与 artifact `build/run-*.log` 全部收齐（`.scratch/grind3-fail/`、`.scratch/grind3-artifacts/s*/`）。14 条红行 ↔ 14 个失败 run：A 等待预算过短 6（psys×2、q2、vmosys、owait 超时×2）、B t_two_containers 早退 1、C owait 快路径假红 1、D t_virtio_two msix 等待在中断窗口外 2、E t_virtio_async 按 target 取完成 1、F shootdown 20M 期限过紧 2、G fat32-exec t_syncprobe HANG 300s 未定因 1。定因表见执行记录 §四十一；本轮未改代码。按口径任何红重置 ⇒ 本 campaign 计 0，streak 仍 1（s1@81b07b3）。
-- **试跑 #5（进行中）**：campaign `50489238725`@`88e4b12`，count=20 parallel=10（2026-12-19T12:47:47Z 触发）。验证六类修复（§四十二 D/F/A/B/C/E）+ S2 自足 bringup（§四十四）。watcher：`.scratch/watch-grind5.ps1` → `.scratch/grind5-status.txt`。
+- **试跑 #5（已取消）**：campaign `50489238725`@`88e4b12`，count=20 parallel=10（2026-12-19T12:47:47Z 触发，计划验证六类修复 §四十二 D/F/A/B/C/E + S2 §四十四）。使用者指示「先不跑了」后取消（API 读回 completed/cancelled，20 job cancelled + 1 success(plan) + 1 queued），无 shard 完成，不计 streak。
