@@ -786,6 +786,7 @@ pub fn terminate_task(task: usize) -> bool {
         }
         s.tasks[slot].state = TaskState::Free;
         s.tasks[slot].frame = 0;
+        wake_clear(&mut s, slot);
         // 常驻身份跟着槽位走，所以释放时必须清掉：否则下一个复用这条槽的任务
         // 会白白拿到豁免（ADR-061 未决 1 那条 ABA 的同一家族）。
         s.tasks[slot].resident = false;
@@ -1342,6 +1343,7 @@ pub fn reap(cpu: usize) -> usize {
             s.tasks[slot].state = TaskState::Free;
             s.tasks[slot].frame = 0;
             s.tasks[slot].runs = 0;
+            wake_clear(&mut s, slot);
             s.entries[slot] = None;
             retired += 1;
         }
@@ -1387,13 +1389,37 @@ struct RunQueue {
     /// 本 CPU 正在跑的任务（全局下标）。每条队列只由自己的 CPU 读写，见模块头第 2 条。
     current: usize,
     entries: [Option<fn() -> !>; MAX_TASKS],
+    /// 唤醒偏好位图（ADR-764）：`wake_task` 把 `Blocked -> Runnable` 的槽位置 1，
+    /// `pick_next` 先在这一位图里按轮转序挑人，挑中即清。只在持有 RUNQ 锁时读写。
+    wake_bits: [u64; WAKE_WORDS],
 }
+
+/// `MAX_TASKS` 必须能被 64 整除（当前 256）；不整除时下面的 const 断言会当场编译失败。
+const WAKE_WORDS: usize = MAX_TASKS.div_ceil(64);
+const _: () = assert!(MAX_TASKS <= WAKE_WORDS * 64);
 
 const EMPTY_QUEUE: RunQueue = RunQueue {
     tasks: [EMPTY_TASK; MAX_TASKS],
     current: 0,
     entries: [None; MAX_TASKS],
+    wake_bits: [0; WAKE_WORDS],
 };
+
+/// 在持 RUNQ 锁时给槽置唤醒位（ADR-764）。
+#[inline]
+fn wake_mark(s: &mut RunQueue, slot: usize) {
+    if slot < MAX_TASKS {
+        s.wake_bits[slot / 64] |= 1u64 << (slot % 64);
+    }
+}
+
+/// 清除槽的唤醒位（任务终止、回收、复用与重新阻塞时调用，避免 ABA）。
+#[inline]
+fn wake_clear(s: &mut RunQueue, slot: usize) {
+    if slot < MAX_TASKS {
+        s.wake_bits[slot / 64] &= !(1u64 << (slot % 64));
+    }
+}
 
 /// `spawn_inner` 的步骤追踪（BACKLOG §470）。
 ///
@@ -1868,6 +1894,7 @@ pub fn block_current(token: crate::sync::WaitToken) -> bool {
         return false;
     }
     s.tasks[sl].state = TaskState::Blocked(token);
+    wake_clear(&mut s, sl);
     true
 }
 
@@ -1895,6 +1922,7 @@ pub fn block_task(gidx: usize, token: crate::sync::WaitToken) -> bool {
         return false;
     }
     s.tasks[sl].state = TaskState::Blocked(token);
+    wake_clear(&mut s, sl);
     true
 }
 
@@ -1913,6 +1941,7 @@ pub fn wake_task(gidx: usize, token: crate::sync::WaitToken) -> bool {
         match s.tasks[sl].state {
             TaskState::Blocked(t) if t == token => {
                 s.tasks[sl].state = TaskState::Runnable;
+                wake_mark(&mut s, sl);
                 true
             }
             _ => false,
@@ -2074,6 +2103,7 @@ pub fn init_boot_task() {
     // 标志清掉，水位读数从 29,920 掉回 17,080，且掉得毫无征兆。
     // 栈还是同一条栈（`boot_stack_range` 在第三十四片换栈之后就是常量），历史必须跟过来。
     let filled = s.tasks[0].filled;
+    wake_clear(&mut s, 0);
     s.tasks[0] = Task {
         id: 0,
         frame: 0,
@@ -2117,6 +2147,7 @@ pub fn init_boot_task() {
 pub fn init_idle_task(stack_lo: u64, stack_hi: u64, guarded: bool) {
     let cpu = crate::arch::x86_64::cpu::self_slot();
     let mut s = rq(cpu);
+    wake_clear(&mut s, 0);
     s.tasks[0] = Task {
         id: 0,
         frame: 0,
@@ -2363,6 +2394,7 @@ pub fn init_idle() -> bool {
     else {
         return false;
     };
+    wake_clear(&mut s, slot);
     let f = (hi - trap::TRAP_FRAME_BYTES as u64) as usize;
     let mut frame = [0u64; 23];
     frame[16] = 0;
@@ -2522,6 +2554,7 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
         unsafe { core::ptr::write_volatile((f + i * 8) as *mut u64, *v) };
     }
     s.entries[slot] = Some(entry);
+    wake_clear(&mut s, slot);
     s.tasks[slot] = Task {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         frame: f as u64,
@@ -2656,6 +2689,7 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
         (0, 0)
     };
     s.entries[slot] = None; // 用户任务没有内核入口函数
+    wake_clear(&mut s, slot);
     s.tasks[slot] = Task {
         id,
         frame: f as u64,
@@ -3521,9 +3555,28 @@ pub fn runs_of(i: usize) -> u64 {
 /// `on_cpu` 那道过滤因此是**双重保险**而不是唯一防线——它同时把"迁移还没做"
 /// 变成一条可检查的不变量（`t_percpu_queues` 就是数这个）。
 fn pick_next(prev: usize, cpu: usize) -> usize {
-    let s = rq(cpu);
+    let mut s = rq(cpu);
     let idle = idle_of(cpu);
     let start = (slot_of(prev) + 1) % MAX_TASKS;
+    // ADR-764：被唤醒的任务优先拿到下一次调度决策。只在位图非空时走这段；
+    // 空位图时与旧轮转逐字同序（P1 的最小扰动）。位图按轮转序扫描，挑中即清，
+    // 所以一次唤醒只买一次优先、多个被唤醒者之间仍按轮转序不饿死；陈旧位
+    // （槽已终止/复用但位还挂着）在这里顺手清掉并跳过。
+    if s.wake_bits.iter().any(|w| *w != 0) {
+        for k in 0..MAX_TASKS {
+            let slot = (start + k) % MAX_TASKS;
+            let word = slot / 64;
+            let bit = 1u64 << (slot % 64);
+            if s.wake_bits[word] & bit == 0 {
+                continue;
+            }
+            s.wake_bits[word] &= !bit;
+            let gi = gidx(cpu, slot);
+            if gi != idle && s.tasks[slot].state == TaskState::Runnable && s.tasks[slot].cpu() == cpu {
+                return gi;
+            }
+        }
+    }
     // 第一遍：**排除 idle** 的轮转。这样只要还有真任务可跑，行为与 P3b-2 之前逐字相同，
     // 既有轮转判据与 P1 的样本形状都不受扰动（ADR-051 影响一节要求的"最小扰动"）。
     for k in 0..MAX_TASKS {

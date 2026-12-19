@@ -42433,3 +42433,23 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
   ktests 178/178，t_glyph_* 通过、fbcon 栅格文本行在）；变异四项红/还原绿
   （.scratch/mutation-glyph-bin.txt）。**未验证**：127 行全矩阵未跑；生成器 --write 未跑（仅语法检查）；
   真机 0/51；第 3–5 项未开始。索引未更新（AOCI MCP 本会话不可用）。
+
+
+## §四十八（2026-12-19）pick_next 唤醒偏好（ADR-764；优化清单第 3 项）
+
+- 决策：ADR-764 裁决 ADR-748 §7 未决 (b)。`RunQueue` 加每 CPU `wake_bits`（4×u64，仍归 RUNQ(8) 锁）；
+  `wake_task` 只在 `Blocked(token)->Runnable` 有效转移置位；`pick_next` 空位图时与旧轮转逐字同序，
+  非空时按轮转序扫描置位槽、消费一位、校验 `!=idle && Runnable && cpu` 后返回；终止/回收/spawn/
+  init/重新阻塞时清位防 ABA。不新增锁、不改锁序、不新增 unsafe、不改 syscall/ABI。
+- 新用例 `t_wake_preempt`（停表、只用 yield_now）：清场后 D=槽2、T=槽3，T 阻塞；收掉 D 后新 spawn
+  竞争者 C=槽2（无唤醒位），只 wake(T) 再让出一次。旧轮转必先选低槽 C；唤醒偏好须先跑 T。
+- 读数：`--features framebuffer` 构建 9.55s；`run --features framebuffer --accel tcg` **PASS** 33.2s
+  （`build/run-274799.log`，ELF `93cb078cb393…`，ktests **179/179**，`T槽=3 C槽=2 先跑者=1`，
+  `t_wake_preempt -> ok`）。变异（`pick_next` 扫描改 `if false &&`）重编 4.15s → **FAIL** qemu_rc=35
+  （`build/run-274800.log`，ELF `738cfd35f16a…`，ktests **178/179**，`先跑者=2`，`t_wake_preempt failed`）；
+  还原代码一致（`.scratch/mutation-wake-preempt.txt`）；还原时 Copy-Item 旧 mtime 曾让 cargo 报 Fresh 跑出变异 ELF，
+  强制重编后 ELF `326201abbfb3…` 复跑 **PASS** 33.3s（`build/run-274801.log`，179/179）；`check` **57/57 rc=0**
+  （`build/check-57-wake.log`）。
+- 未验证：127 行全量矩阵未跑；其它 feature 档未逐一重跑；跨核唤醒走同一路径但无专项用例/压测；
+  `bench`（P1 切换基准）未重跑（多 4 字零检查代价未量化）；原 t_user_sse 挂死场景未重跑；真机 0/51。
+  优化清单第 4/5 项未开始（需先 ADR）。索引未更新（AOCI MCP 本会话不可用）。

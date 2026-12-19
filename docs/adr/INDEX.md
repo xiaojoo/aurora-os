@@ -738,3 +738,4 @@
 | 761 | ADR-761：抢占换人先快照后放锁；CI 矩阵三处偶发按主流判据收口 | 已采纳（2026-12-16；CI run 49843691693 取证；本地默认档 PASS、风暴跑 raise=26293） | [ADR-761-抢占换人快照与CI矩阵偶发收口.md](ADR-761-抢占换人快照与CI矩阵偶发收口.md) |
 | 762 | ADR-762：syzkaller 上线路线 —— 描述文件、执行器与 QEMU 驱动分期 | P0 已落地（2026-12-19：`tools/syzkaller/aurora.txt` 17 调用、号表生成、`check-syzkaller-desc` 第 57 道门禁；P1-P3 未实现） | [ADR-762-syzkaller上线路线草案.md](ADR-762-syzkaller上线路线草案.md) |
 | 763 | ADR-763：Linux ABI 子集 —— 复刻 Linux syscall 语义，目标未修改静态二进制 | 已采纳（方向裁决 2026-12-18 使用者选定复刻 Linux 语义；L0-L4 实施计划草案，代码未实现） | [ADR-763-LinuxABI子集复刻Linux语义.md](ADR-763-LinuxABI子集复刻Linux语义.md) |
+| 764 | ADR-764：唤醒偏好 —— 被唤醒的任务优先拿到下一次调度决策 | 已采纳（2026-12-19；framebuffer 单跑 179/179、`t_wake_preempt -> ok`；变异证红 178/179 `先跑者=2`） | [ADR-764-唤醒偏好-被唤醒任务优先拿到下一次调度决策.md](ADR-764-唤醒偏好-被唤醒任务优先拿到下一次调度决策.md) |

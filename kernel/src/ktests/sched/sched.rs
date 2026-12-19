@@ -1111,6 +1111,135 @@ fn t_block_wake() -> bool {
 }
 ktest!(KT_BLOCK_WAKE, t_block_wake);
 
+// ---- ADR-764：唤醒偏好——被唤醒者优先拿到下一次调度决策 ----
+//
+// 负样本形状：清场后按槽位序摆出「先到的竞争者 C（低槽）→ 后被唤醒的目标 T（高槽）」，
+// 不依赖 tick，只用 `yield_now()` 的同步自陷推进。旧轮转从 prev+1 扫会先选 C（低槽）；
+// 唤醒偏好若生效，`wake_task(T)` 置的位图位让 T 先跑，于是 `WKP_ORDER == 1`。
+// 把 `pick_next` 的唤醒扫描删掉（变异），本用例应确定性红在 `order=2`。
+static WKP_ORDER: AtomicUsize = AtomicUsize::new(0);
+static WKP_STARTED: AtomicUsize = AtomicUsize::new(0);
+static WKP_RESUMED: AtomicUsize = AtomicUsize::new(0);
+const WKP_TOKEN: sync::WaitToken = sync::WaitToken { queue: 0, seq: 0x764 };
+
+fn wkp_dummy() -> ! {
+    sched::finish_current();
+    sched::yield_now();
+    loop {
+        tsc::spin(3_000);
+    }
+}
+
+fn wkp_target() -> ! {
+    WKP_STARTED.store(1, Ordering::Release);
+    if sched::block_current(WKP_TOKEN) {
+        sched::yield_now();
+    }
+    WKP_RESUMED.store(1, Ordering::Release);
+    let _ = WKP_ORDER.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+    sched::finish_current();
+    sched::yield_now();
+    loop {
+        tsc::spin(3_000);
+    }
+}
+
+fn wkp_competitor() -> ! {
+    let _ = WKP_ORDER.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+    sched::finish_current();
+    sched::yield_now();
+    loop {
+        tsc::spin(3_000);
+    }
+}
+
+fn t_wake_preempt() -> bool {
+    if sched::state_of(0) == sched::TaskState::Free {
+        sched::init_boot_task();
+    }
+    let cpu = cpu::self_slot();
+    let me = sched::current_id();
+    if sched::slot_of(me) != 0 || sched::cpu_of(me) != cpu {
+        crate::log_fatal!("wake-preempt(ADR-764): 用例必须在启动上下文(slot0)里跑 me={} slot={}", me, sched::slot_of(me));
+        return false;
+    }
+    // 清场：只留启动上下文与 idle，否则旧任务会插进轮转序里把判据搅浑。
+    let idle = sched::idle_of(cpu);
+    let mut swept = 0usize;
+    for i in 0..sched::MAX_TASKS_TOTAL {
+        if sched::cpu_of(i) != cpu || i == me || i == idle {
+            continue;
+        }
+        if sched::state_of(i) != sched::TaskState::Free {
+            if sched::terminate_task(i) {
+                swept += 1;
+            }
+        }
+    }
+    let _ = sched::reap(cpu);
+    WKP_ORDER.store(0, Ordering::Release);
+    WKP_STARTED.store(0, Ordering::Release);
+    WKP_RESUMED.store(0, Ordering::Release);
+    // ① D 占住最低空槽 A，T 占紧随其后的槽 B（A < B）。
+    let d = match sched::spawn(wkp_dummy) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_fatal!("wake-preempt(ADR-764): D spawn 失败 {:?}", e);
+            return false;
+        }
+    };
+    let w = match sched::spawn(wkp_target) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = sched::terminate_task(d);
+            crate::log_fatal!("wake-preempt(ADR-764): T spawn 失败 {:?}", e);
+            return false;
+        }
+    };
+    if sched::slot_of(d) >= sched::slot_of(w) {
+        let _ = sched::terminate_task(d);
+        let _ = sched::terminate_task(w);
+        crate::log_fatal!("wake-preempt(ADR-764): 槽位序不成立 D={} T={}", sched::slot_of(d), sched::slot_of(w));
+        return false;
+    }
+    // ② 让两次：D 收工并让出 → T 跑起来阻塞并让出 → 回到启动上下文。
+    sched::yield_now();
+    let started = WKP_STARTED.load(Ordering::Acquire) == 1;
+    let blocked = matches!(sched::state_of(w), sched::TaskState::Blocked(t) if t == WKP_TOKEN);
+    // 收掉 D 并把它那一格腾回 Free（A 重新成为最低空槽）。
+    let _ = sched::terminate_task(d);
+    let _ = sched::reap(cpu);
+    // ③ 竞争者 C 以「新 spawn 的 Runnable」身份占 A（没有唤醒位）。
+    let c = match sched::spawn(wkp_competitor) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = sched::terminate_task(w);
+            crate::log_fatal!("wake-preempt(ADR-764): C spawn 失败 {:?}", e);
+            return false;
+        }
+    };
+    let slot_ok = sched::slot_of(c) < sched::slot_of(w) && sched::slot_of(c) > sched::slot_of(me);
+    // ④ 只唤醒 T，然后让出一次：旧轮转先选低槽 C；唤醒偏好应让高槽 T 先跑。
+    let woke = sched::wake_task(w, WKP_TOKEN);
+    sched::yield_now();
+    let mut n = 0usize;
+    while WKP_ORDER.load(Ordering::Acquire) == 0 && n < 8 {
+        sched::yield_now();
+        n += 1;
+    }
+    let order = WKP_ORDER.load(Ordering::Acquire);
+    let resumed = WKP_RESUMED.load(Ordering::Acquire) == 1;
+    let _ = sched::terminate_task(c);
+    let _ = sched::terminate_task(w);
+    let _ = sched::reap(cpu);
+    crate::log_info!(
+        "wake-preempt(ADR-764): 清场={} D槽={} T槽={} C槽={} 槽位序={} T启动={} T阻塞={} 唤醒={} T恢复={} 先跑者={} (1=被唤醒的T 2=竞争者C) 额外让出={}",
+        swept, sched::slot_of(d), sched::slot_of(w), sched::slot_of(c), slot_ok,
+        started, blocked, woke, resumed, order, n);
+    slot_ok && started && blocked && woke && resumed && order == 1
+}
+ktest!(KT_WAKE_PREEMPT, t_wake_preempt);
+
 /// P4b 的生产者/消费者：消费者在条件不成立时阻塞，生产者置位后 wake_one。
 static WQ_FLAG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static WQ_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

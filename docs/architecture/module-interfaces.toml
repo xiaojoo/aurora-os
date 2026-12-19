@@ -541,7 +541,7 @@ error_classes = ["A", "B", "D"]
 resource_ownership = "任务槽位、每 CPU 运行队列、当前任务与 CPU 归属、任务状态、任务拥有的映射集合、退出与待回收状态；进程与 Job 记录（定长表、僵尸期保留到被收走）。"
 error_policy = "创建失败 → MmError；非法槽位 → false/None；退出与延迟回收不返回业务错误，账目不平 → FAIL/L4。"
 unsafe_scope = ["sched/mod:U1,U2,U4", "sched/proc:U4", "sched/user:U1,U2,U5"]
-test_targets = ["t_preempt_round_robin", "t_task_stack_guard", "t_task_exit", "t_user_roundtrip", "t_elf_container", "t_elf_load_run", "t_user_pointer_checks", "t_copy_user", "t_syscall_fastpath", "t_proc_job_wait", "t_q2_workload_slots"]
+test_targets = ["t_preempt_round_robin", "t_task_stack_guard", "t_task_exit", "t_user_roundtrip", "t_elf_container", "t_elf_load_run", "t_user_pointer_checks", "t_copy_user", "t_syscall_fastpath", "t_proc_job_wait", "t_q2_workload_slots", "t_wake_preempt"]
 status = "部分落地"
 
 [modules."sync"]
