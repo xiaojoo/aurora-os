@@ -84,6 +84,13 @@ static CLICK_Y: AtomicI32 = AtomicI32::new(0);
 static CLICK_PENDING: AtomicBool = AtomicBool::new(false);
 static CLICKS: AtomicUsize = AtomicUsize::new(0);
 
+/// ADR-775：右键（bit1）按下沿单独排队。左键队列不带按键类别，混用会让
+/// tab 右键菜单被当成普通点击消费掉；分开存位置与待处理位即可保持旧路径不变。
+static RCLICK_X: AtomicI32 = AtomicI32::new(0);
+static RCLICK_Y: AtomicI32 = AtomicI32::new(0);
+static RCLICK_PENDING: AtomicBool = AtomicBool::new(false);
+static RCLICKS: AtomicUsize = AtomicUsize::new(0);
+
 /// 给**aux 设备**发一条命令：`0xD4`（下一字节写给鼠标）→ 设备命令 → 等设备的 ACK。
 ///
 /// 控制器对 `0xD4` 自己回不回 `0xFA` 是实现相关的（本机 QEMU 实测**不回**，写成"等 ACK"
@@ -268,6 +275,13 @@ pub fn isr() -> bool {
         CLICK_PENDING.store(true, Ordering::Relaxed);
         CLICKS.fetch_add(1, Ordering::Relaxed);
     }
+    // ADR-775：右键（bit1）按下沿同样只记一次，供 tab 右键分屏菜单取用。
+    if btns & 0x02 != 0 && prev & 0x02 == 0 {
+        RCLICK_X.store(nx, Ordering::Relaxed);
+        RCLICK_Y.store(ny, Ordering::Relaxed);
+        RCLICK_PENDING.store(true, Ordering::Release);
+        RCLICKS.fetch_add(1, Ordering::Relaxed);
+    }
     true
 }
 
@@ -315,6 +329,26 @@ pub fn inject_click(x: i32, y: i32) {
 /// **ADR-392**：有没有待取点击（不消费）。
 pub fn has_click() -> bool {
     CLICK_PENDING.load(Ordering::Relaxed)
+}
+
+/// ADR-775：预置一次**右键**按下沿，仅供内核用例/取证脚本走与 ISR 同一取事件路径。
+pub fn inject_right_click(x: i32, y: i32) {
+    RCLICK_X.store(x, Ordering::Relaxed);
+    RCLICK_Y.store(y, Ordering::Relaxed);
+    RCLICK_PENDING.store(true, Ordering::Release);
+    RCLICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 取走一次右键点击（任务上下文用；返回 (x, y)）。
+pub fn has_right_click() -> bool {
+    RCLICK_PENDING.load(Ordering::Acquire)
+}
+
+pub fn take_right_click() -> Option<(i32, i32)> {
+    if !RCLICK_PENDING.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    Some((RCLICK_X.load(Ordering::Relaxed), RCLICK_Y.load(Ordering::Relaxed)))
 }
 
 pub fn take_click() -> Option<(i32, i32)> {

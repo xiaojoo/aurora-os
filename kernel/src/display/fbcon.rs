@@ -1581,6 +1581,39 @@ pub fn tiled_menu_hit(
     Some(((y_px - top) / MENU_ROW_H) as u8)
 }
 
+
+/// ADR-775：tab 右键菜单的矩形（像素锚点 = 本次右键的屏幕坐标）。
+/// 在指针右下方展开；靠近屏幕右边/下边时夹回屏内，保证三行都点得到。
+pub fn ctx_menu_rect(cols: u64, fh_px: u64, ax_px: u64, ay_px: u64, n_rows: u64) -> (u64, u64, u64) {
+    let rows = n_rows.min(MENU_MAX_ROWS);
+    let h = MENU_PAD_T + rows * MENU_ROW_H + MENU_PAD_B;
+    let x = (ax_px / CELL_W).min(cols.saturating_sub(MENU_W + 1)).max(1);
+    let mut y = ay_px.saturating_add(2);
+    if y.saturating_add(h) > fh_px {
+        y = fh_px.saturating_sub(h).max(1);
+    }
+    (x, y, rows)
+}
+
+/// tab 右键菜单的行命中（与 `ctx_menu_rect` 同一份几何）。
+pub fn ctx_menu_hit(
+    cols: u64,
+    fh_px: u64,
+    x_px: u64,
+    y_px: u64,
+    ax_px: u64,
+    ay_px: u64,
+    n_rows: u64,
+) -> Option<u8> {
+    let (mx, y0, rows) = ctx_menu_rect(cols, fh_px, ax_px, ay_px, n_rows);
+    let cx = x_px / CELL_W;
+    let top = y0 + MENU_PAD_T;
+    if cx < mx || cx >= mx + MENU_W || y_px < top || y_px >= top + rows * MENU_ROW_H {
+        return None;
+    }
+    Some(((y_px - top) / MENU_ROW_H) as u8)
+}
+
 /// #58 pass A：窗口按钮的宽度（格）与字形边长（像素）。**所有绘制与命中都从这里取**。
 /// 8×8 四分之一圆的一像素覆盖率（×15）：离线算好，画标签圆角时与条底混合。
 /// **不能用浮点**（`check-nofloat`）：内核里只查这张表。
@@ -1844,6 +1877,243 @@ pub fn tile_rects(
     out
 }
 
+
+// ============================================================ ADR-775：可嵌套分屏树
+/// 最多窗格数（= 会话槽数）。每个叶子窗格持有一组 tab（会话掩码）。
+pub const MAX_PANES: usize = crate::serial::SESSIONS;
+/// 二叉布局树最多结点数：n 个叶子恰有 2n-1 个结点。
+pub const MAX_LAYOUT_NODES: usize = 2 * MAX_PANES - 1;
+pub const LAYOUT_NONE: u8 = 0xFF;
+
+/// 分屏方向：`LeftRight` = 左右并排（竖着切一刀），`TopBottom` = 上下堆叠（横着切一刀）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SplitAxis {
+    LeftRight,
+    TopBottom,
+}
+
+/// 布局树结点：叶结点 `leaf=true` 时 `a` 是窗格号；内部结点 `a`/`b` 是左右孩子的结点下标。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LayoutNode {
+    pub leaf: bool,
+    pub axis: SplitAxis,
+    pub a: u8,
+    pub b: u8,
+}
+
+impl LayoutNode {
+    pub const fn empty() -> Self {
+        Self { leaf: false, axis: SplitAxis::LeftRight, a: LAYOUT_NONE, b: LAYOUT_NONE }
+    }
+    pub const fn pane(id: u8) -> Self {
+        Self { leaf: true, axis: SplitAxis::LeftRight, a: id, b: LAYOUT_NONE }
+    }
+}
+
+/// 嵌套分屏的几何树（固定容量、无堆分配）。绘制前用 [`LayoutTree::layout_rects`] 把每个
+/// 叶子窗格铺到整屏格网；`split_leaf` 只切中右键选中的那个叶子，兄弟子树原样保留，
+/// 因此左右与上下分屏可以同时存在。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LayoutTree {
+    pub nodes: [LayoutNode; MAX_LAYOUT_NODES],
+    pub root: u8,
+    pub used: u8,
+}
+
+impl LayoutTree {
+    pub const fn empty() -> Self {
+        Self { nodes: [LayoutNode::empty(); MAX_LAYOUT_NODES], root: LAYOUT_NONE, used: 0 }
+    }
+
+    pub fn one_pane(pane: u8) -> Self {
+        let mut t = Self::empty();
+        t.nodes[0] = LayoutNode::pane(pane);
+        t.root = 0;
+        t.used = 1;
+        t
+    }
+
+    fn alloc(&mut self, n: LayoutNode) -> Option<u8> {
+        if self.used as usize >= MAX_LAYOUT_NODES {
+            return None;
+        }
+        let idx = self.used;
+        self.nodes[idx as usize] = n;
+        self.used += 1;
+        Some(idx)
+    }
+
+    fn copy_rec(&self, idx: u8, out: &mut Self) -> Option<u8> {
+        if idx == LAYOUT_NONE || idx as usize >= MAX_LAYOUT_NODES {
+            return None;
+        }
+        let n = self.nodes[idx as usize];
+        if n.leaf {
+            out.alloc(LayoutNode::pane(n.a))
+        } else {
+            let a = self.copy_rec(n.a, out)?;
+            let b = self.copy_rec(n.b, out)?;
+            out.alloc(LayoutNode { leaf: false, axis: n.axis, a, b })
+        }
+    }
+
+    /// 把可达结点压紧成一份新树（丢弃 collapse 留下的不可达结点）。
+    pub fn compact(&self) -> Self {
+        let mut out = Self::empty();
+        if self.root != LAYOUT_NONE {
+            if let Some(r) = self.copy_rec(self.root, &mut out) {
+                out.root = r;
+            }
+        }
+        out
+    }
+
+    fn split_rec(&self, idx: u8, pane: u8, new_pane: u8, axis: SplitAxis, out: &mut Self) -> Option<u8> {
+        if idx == LAYOUT_NONE || idx as usize >= MAX_LAYOUT_NODES {
+            return None;
+        }
+        let n = self.nodes[idx as usize];
+        if n.leaf {
+            if n.a == pane {
+                let a = out.alloc(LayoutNode::pane(pane))?;
+                let b = out.alloc(LayoutNode::pane(new_pane))?;
+                out.alloc(LayoutNode { leaf: false, axis, a, b })
+            } else {
+                out.alloc(LayoutNode::pane(n.a))
+            }
+        } else {
+            let a = self.split_rec(n.a, pane, new_pane, axis, out)?;
+            let b = self.split_rec(n.b, pane, new_pane, axis, out)?;
+            out.alloc(LayoutNode { leaf: false, axis: n.axis, a, b })
+        }
+    }
+
+    /// 只把叶子 `pane` 换成 `Split(axis, pane, new_pane)`；其余子树不动。放不下返回 None。
+    pub fn split_leaf(&self, pane: u8, new_pane: u8, axis: SplitAxis) -> Option<Self> {
+        let base = self.compact();
+        if base.root == LAYOUT_NONE {
+            return None;
+        }
+        let mut out = Self::empty();
+        let root = base.split_rec(base.root, pane, new_pane, axis, &mut out)?;
+        out.root = root;
+        Some(out)
+    }
+
+    fn remove_rec(&self, idx: u8, pane: u8, out: &mut Self) -> Option<u8> {
+        if idx == LAYOUT_NONE || idx as usize >= MAX_LAYOUT_NODES {
+            return None;
+        }
+        let n = self.nodes[idx as usize];
+        if n.leaf {
+            if n.a == pane {
+                None
+            } else {
+                out.alloc(LayoutNode::pane(n.a))
+            }
+        } else {
+            let a = self.remove_rec(n.a, pane, out);
+            let b = self.remove_rec(n.b, pane, out);
+            match (a, b) {
+                (Some(a), Some(b)) => out.alloc(LayoutNode { leaf: false, axis: n.axis, a, b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
+    }
+
+    /// 删掉一个叶子窗格，空出来的区域由兄弟子树接管（多窗格折叠）。
+    pub fn remove_pane(&self, pane: u8) -> Self {
+        let mut out = Self::empty();
+        if self.root != LAYOUT_NONE {
+            if let Some(r) = self.remove_rec(self.root, pane, &mut out) {
+                out.root = r;
+            }
+        }
+        out.compact()
+    }
+
+    /// 按从左到右（同层从上到下）的叶子顺序返回窗格号与个数。
+    pub fn leaves(&self) -> ([u8; MAX_PANES], usize) {
+        let mut out = [LAYOUT_NONE; MAX_PANES];
+        let mut n = 0usize;
+        self.collect_leaves(self.root, &mut out, &mut n);
+        (out, n)
+    }
+
+    fn collect_leaves(&self, idx: u8, out: &mut [u8; MAX_PANES], n: &mut usize) {
+        if idx == LAYOUT_NONE || idx as usize >= MAX_LAYOUT_NODES || *n >= MAX_PANES {
+            return;
+        }
+        let node = self.nodes[idx as usize];
+        if node.leaf {
+            out[*n] = node.a;
+            *n += 1;
+        } else {
+            self.collect_leaves(node.a, out, n);
+            self.collect_leaves(node.b, out, n);
+        }
+    }
+
+    pub fn leaf_count(&self) -> usize {
+        self.leaves().1
+    }
+
+    fn place(&self, idx: u8, r: WinRect, out: &mut [Option<WinRect>; crate::serial::SESSIONS], ok: &mut bool) {
+        if idx == LAYOUT_NONE || idx as usize >= MAX_LAYOUT_NODES {
+            *ok = false;
+            return;
+        }
+        let n = self.nodes[idx as usize];
+        if n.leaf {
+            if (n.a as usize) < crate::serial::SESSIONS && r.cols >= 8 && r.rows >= PANE_TAB_ROWS + 1 {
+                out[n.a as usize] = Some(r);
+            } else {
+                *ok = false;
+            }
+            return;
+        }
+        match n.axis {
+            SplitAxis::LeftRight => {
+                let w1 = (r.cols + 1) / 2;
+                let w2 = r.cols.saturating_sub(w1);
+                if w1 < 8 || w2 < 8 {
+                    *ok = false;
+                    return;
+                }
+                self.place(n.a, WinRect { x: r.x, y: r.y, cols: w1, rows: r.rows }, out, ok);
+                self.place(n.b, WinRect { x: r.x + w1, y: r.y, cols: w2, rows: r.rows }, out, ok);
+            }
+            SplitAxis::TopBottom => {
+                let h1 = (r.rows + 1) / 2;
+                let h2 = r.rows.saturating_sub(h1);
+                let min_rows = PANE_TAB_ROWS + 1;
+                if h1 < min_rows || h2 < min_rows {
+                    *ok = false;
+                    return;
+                }
+                self.place(n.a, WinRect { x: r.x, y: r.y, cols: r.cols, rows: h1 }, out, ok);
+                self.place(n.b, WinRect { x: r.x, y: r.y + h1, cols: r.cols, rows: h2 }, out, ok);
+            }
+        }
+    }
+
+    /// 把树铺到 `cols × rows` 的整屏格网。任一窗格放不下时整体返回全 `None`（调用方回退）。
+    pub fn layout_rects(&self, cols: u64, rows: u64) -> [Option<WinRect>; crate::serial::SESSIONS] {
+        let mut out = [None; crate::serial::SESSIONS];
+        if self.root == LAYOUT_NONE || cols == 0 || rows == 0 {
+            return out;
+        }
+        let mut ok = true;
+        self.place(self.root, WinRect { x: 0, y: 0, cols, rows }, &mut out, &mut ok);
+        if !ok {
+            out = [None; crate::serial::SESSIONS];
+        }
+        out
+    }
+}
+
 /// 像素坐标落在哪一个平铺窗格（返回会话槽号）。**整屏像素坐标**：窗格包含自己的
 /// 标签栏与正文（点标签栏也聚焦该窗格）；不在任何窗格里返回 `None`。
 pub fn tile_at(
@@ -1959,6 +2229,78 @@ pub fn tiled_hit(
     } else {
         Hit::Bar
     }
+}
+
+
+/// ADR-775：一个窗格标签条（多 tab + `+`/`∨`）的绘制/命中共用几何。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PaneStripGeom {
+    pub x0: u64,
+    pub y0: u64,
+    pub tab_w: u64,
+    pub plus: u64,
+    pub chev: u64,
+}
+
+/// 计算某窗格标签条的几何：n 个 tab 等宽排布，最大 104 px，总能塞进
+/// `+`(28) + 4 间隙 + 32 间隔 + `∨`(28) 共 64 px 控件区；放不下返回 None。
+pub fn pane_strip_geom(r: WinRect, n_tabs: u64) -> Option<PaneStripGeom> {
+    if n_tabs == 0 {
+        return None;
+    }
+    let x0 = r.x.saturating_mul(CELL_W);
+    let y0 = r.y.saturating_mul(CELL_H);
+    let pw = r.cols.saturating_mul(CELL_W);
+    let controls = 4 + 32 + 28;
+    if pw <= controls + 32 {
+        return None;
+    }
+    let avail = pw - controls;
+    let tab_w = (PANE_TAB_CELLS * CELL_W).min(avail / n_tabs);
+    if tab_w < 48 {
+        return None;
+    }
+    let plus = x0 + n_tabs * tab_w + 4;
+    let chev = plus + 32;
+    if chev + 28 > x0 + pw {
+        return None;
+    }
+    Some(PaneStripGeom { x0, y0, tab_w, plus, chev })
+}
+
+/// 点在某窗格标签条的哪个 tab 上：`(tab 序号, 是否点在关闭 × 上)`。
+pub fn pane_tab_hit(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> Option<(usize, bool)> {
+    let g = pane_strip_geom(r, n_tabs)?;
+    if y_px < g.y0 || y_px >= g.y0 + PANE_BAR_H {
+        return None;
+    }
+    if x_px < g.x0 || x_px >= g.x0 + n_tabs * g.tab_w {
+        return None;
+    }
+    let pos = ((x_px - g.x0) / g.tab_w) as usize;
+    if pos >= n_tabs as usize {
+        return None;
+    }
+    let tx = g.x0 + pos as u64 * g.tab_w;
+    let close = g.tab_w >= 48
+        && x_px >= tx + g.tab_w.saturating_sub(22)
+        && x_px < tx + g.tab_w.saturating_sub(2);
+    Some((pos, close))
+}
+
+/// 点在某窗格标签条的 `+`（0）或 `∨`（1）上。
+pub fn pane_ctrl_hit(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> Option<u8> {
+    let g = pane_strip_geom(r, n_tabs)?;
+    if y_px < g.y0 || y_px >= g.y0 + PANE_BAR_H {
+        return None;
+    }
+    if x_px >= g.plus && x_px < g.plus + 28 {
+        return Some(0);
+    }
+    if x_px >= g.chev && x_px < g.chev + 28 {
+        return Some(1);
+    }
+    None
 }
 
 /// 像素坐标 → 某个窗口内的命中项。最右三格是 `-`/`□`/`×`（与标题栏绘制同一份几何）。
@@ -2334,6 +2676,100 @@ impl Term {
             self.rect_abs(f, cx + 18 - k, cy.saturating_sub(4) + k, 2, 1, TAB_DIM);
             self.rect_abs(f, cx + 8 + k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
             self.rect_abs(f, cx + 18 - k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
+        }
+    }
+
+
+    /// ADR-775：先铺整个窗格标签条的底色（多 tab 时每个 tab 画在它上面）。
+    pub fn paint_pane_bar(&self, f: &Frame, r: WinRect) {
+        let x0 = r.x * CELL_W;
+        let y0 = r.y * CELL_H;
+        let pw = r.cols * CELL_W;
+        if pw > 0 {
+            self.rect_abs(f, x0, y0, pw, PANE_BAR_H, PANE_BAR_BG);
+        }
+    }
+
+    /// ADR-775：画窗格标签条的第 `pos` 个 tab（活动 tab 与正文同色并带顶部圆角，
+    /// 非活动 tab 保持栏底色；宽度由 `pane_strip_geom` 统一算，与命中同源）。
+    pub fn paint_pane_tab_item(
+        &self,
+        f: &Frame,
+        r: WinRect,
+        n_tabs: u64,
+        pos: usize,
+        title: &str,
+        active: bool,
+        focused: bool,
+    ) {
+        let Some(g) = pane_strip_geom(r, n_tabs) else { return };
+        if pos >= n_tabs as usize || g.tab_w < 16 {
+            return;
+        }
+        let x0 = g.x0 + pos as u64 * g.tab_w;
+        let y0 = g.y0;
+        let tw = g.tab_w;
+        if active {
+            self.rounded_top_abs(f, x0, y0, tw, PANE_BAR_H, PANE_TAB_BG, PANE_BAR_BG);
+        }
+        let ink = if active {
+            if focused { PANE_INK } else { PANE_INK_DIM }
+        } else {
+            PANE_INK_DIM
+        };
+        let icon = if active {
+            if focused { PANE_ICON } else { PANE_ICON_DIM }
+        } else {
+            PANE_ICON_DIM
+        };
+        // 终端窗口小图标（11×11 细框 + `>` + 光标横线，在 38px 行内垂直居中）。
+        let ix = x0 + 10;
+        let iy = y0 + (PANE_BAR_H - 11) / 2;
+        self.rect_abs(f, ix, iy, 11, 1, icon);
+        self.rect_abs(f, ix, iy + 10, 11, 1, icon);
+        self.rect_abs(f, ix, iy, 1, 11, icon);
+        self.rect_abs(f, ix + 10, iy, 1, 11, icon);
+        for k in 0..3u64 {
+            let _ = self.put_abs(f, ix + 3 + k, iy + 3 + k, icon);
+            let _ = self.put_abs(f, ix + 3 + k, iy + 7 - k, icon);
+        }
+        self.rect_abs(f, ix + 6, iy + 7, 3, 1, icon);
+        let ty = y0 + (PANE_BAR_H - 16) / 2;
+        let mut cx = x0 + 26;
+        let tbg = if active { PANE_TAB_BG } else { PANE_BAR_BG };
+        for ch in title.chars() {
+            let cw = if (ch as u32) < 0x80 { 8 } else { 16 };
+            if cx + cw + 22 > x0 + tw {
+                break;
+            }
+            self.ch_ink_ui_abs(f, cx, ty, ch, ink, tbg);
+            cx += cw;
+        }
+        if tw >= 48 {
+            self.cross_abs(f, x0 + tw.saturating_sub(20), y0 + (PANE_BAR_H - 9) / 2, 9, ink);
+        }
+    }
+
+    /// ADR-775：多 tab 窗格的 `+` / `∨` 控件（几何来自 `pane_strip_geom`，紧跟最后一个 tab）。
+    pub fn paint_pane_ctrl_geom(&self, f: &Frame, r: WinRect, n_tabs: u64, ctrl: u8) {
+        let Some(g) = pane_strip_geom(r, n_tabs) else { return };
+        let y0 = g.y0;
+        let box_y = y0 + (PANE_BAR_H - 28) / 2;
+        if ctrl == 1 {
+            self.rounded_rect_abs(f, g.plus, box_y, 28, 28, CTRL_HOVER, PANE_BAR_BG, 4);
+        }
+        if ctrl == 2 {
+            self.rounded_rect_abs(f, g.chev, box_y, 28, 28, CTRL_HOVER, PANE_BAR_BG, 4);
+        }
+        let cy = y0 + PANE_BAR_H / 2;
+        self.rect_abs(f, g.plus + 8, cy.saturating_sub(1), 12, 2, TAB_TEXT);
+        self.rect_abs(f, g.plus + 13, cy.saturating_sub(6), 2, 12, TAB_TEXT);
+        self.rect_abs(f, g.plus + 30, box_y + 6, 1, 16, MENU_EDGE);
+        for k in 0..6u64 {
+            self.rect_abs(f, g.chev + 8 + k, cy.saturating_sub(4) + k, 2, 1, TAB_DIM);
+            self.rect_abs(f, g.chev + 18 - k, cy.saturating_sub(4) + k, 2, 1, TAB_DIM);
+            self.rect_abs(f, g.chev + 8 + k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
+            self.rect_abs(f, g.chev + 18 - k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
         }
     }
 
@@ -2893,6 +3329,22 @@ impl Term {
     ) {
         let cols = f.geom().0 / CELL_W;
         let (x, y, n) = tiled_menu_rect(cols, rows.len() as u64, anchor_px, bar_y_px);
+        self.menu_panel_at(f, x, y, n, rows, hover);
+    }
+
+
+    /// ADR-775：tab 右键分屏菜单（放在本次右键的指针锚点处）。
+    pub fn ctx_menu_panel(
+        &self,
+        f: &Frame,
+        rows: &[MenuRow],
+        hover: Option<u8>,
+        ax_px: u64,
+        ay_px: u64,
+    ) {
+        let (fw, fh, _) = f.geom();
+        let cols = fw / CELL_W;
+        let (x, y, n) = ctx_menu_rect(cols, fh, ax_px, ay_px, rows.len() as u64);
         self.menu_panel_at(f, x, y, n, rows, hover);
     }
 

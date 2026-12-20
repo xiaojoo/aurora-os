@@ -2788,6 +2788,22 @@ static CLOSE_REQ: [core::sync::atomic::AtomicBool; crate::serial::SESSIONS] =
 /// 它不落冻结闸门（`freeze_band` 在这条路上根本不会被调用）：冻结契约是为"取一张确定的
 /// 静止画面"服务的，而终端要一直刷新。两个变体因此各自有各自的确定性。
 #[cfg(feature = "fbcon-live")]
+#[derive(Clone, Copy)]
+struct PaneState {
+    /// 该窗格标签条里的会话槽位掩码（bit = 会话槽）。
+    tabs: u8,
+    /// 该窗格当前显示的会话槽位（必须是 tabs 中已置位且活着的槽）。
+    active: u8,
+}
+
+#[cfg(feature = "fbcon-live")]
+impl PaneState {
+    const fn empty() -> Self {
+        Self { tabs: 0, active: 0 }
+    }
+}
+
+#[cfg(feature = "fbcon-live")]
 struct LiveTerm {
     frame: crate::frame::Frame,
     term: crate::fbcon::Term,
@@ -2837,8 +2853,22 @@ struct LiveTerm {
     /// "参考图最显眼的那一条没了"的直接原因。
     #[cfg(feature = "wm")]
     float: bool,
-    /// 多会话平铺分屏方向：false = 左右屏（默认），true = 上下屏。
-    tile_stack: bool,
+    /// ADR-775：每个叶子窗格持有的 tab 掩码与活动会话（按窗格号索引，最多 SESSIONS 个）。
+    panes: [PaneState; crate::serial::SESSIONS],
+    /// ADR-775：可嵌套分屏布局树。`split_on=false`（默认）时为空，走单窗全局标签条。
+    split_tree: crate::fbcon::LayoutTree,
+    /// ADR-775：是否处于右键发起的分屏版面；默认 false（不分屏）。
+    split_on: bool,
+    /// ADR-775：当前聚焦的窗格号（光标、键盘与 `+` 新建 tab 的去向）。
+    focus_pane: u8,
+    /// ADR-775：单 tab 窗格分屏时等新 shell 起来再切出新窗格（目标窗格, 方向）。
+    pending_split: Option<(u8, crate::fbcon::SplitAxis)>,
+    /// ADR-775：tab 右键菜单（左右分屏 / 上下分屏 / 取消分屏）。
+    ctx_open: bool,
+    ctx_tab: u8,
+    ctx_ax: u64,
+    ctx_ay: u64,
+    ctx_hover: Option<u8>,
     /// 上一拍是否处于平铺分屏版面：从分屏退回单正文时要整屏刷底，清掉旧窗格。
     last_tiled: bool,
     /// #58：指针停在哪一个标签上（`None` = 不在标签条目上）。**画与命中共用这一格**。
@@ -2951,7 +2981,16 @@ impl LiveTerm {
             zsig: (u8::MAX, [0; crate::serial::SESSIONS]),
             #[cfg(feature = "wm")]
             float: false,
-            tile_stack: false,
+            panes: [PaneState::empty(); crate::serial::SESSIONS],
+            split_tree: crate::fbcon::LayoutTree::empty(),
+            split_on: false,
+            focus_pane: 0,
+            pending_split: None,
+            ctx_open: false,
+            ctx_tab: 0,
+            ctx_ax: 0,
+            ctx_ay: 0,
+            ctx_hover: None,
             last_tiled: false,
             #[cfg(feature = "wm")]
             desk: (u64::MAX, false, 0),
@@ -2973,17 +3012,9 @@ impl LiveTerm {
             return;
         }
         match act[row as usize] {
-            s @ 0..=1 => {
-                let s = s as usize;
-                crate::user::set_active_session(s as u8);
+            s if (s as usize) < crate::serial::SESSIONS => {
+                self.focus_session(s as usize);
                 crate::log_info!("菜单: 切到会话 {} ⇒ 关", s);
-            }
-            0x10 => {
-                // 多会话平铺分屏方向：左右屏 ⇄ 上下屏（平分视口，余数格前补）。
-                self.tile_stack = !self.tile_stack;
-                self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
-                self.caret_at = None;
-                crate::log_info!("菜单: 分屏方向={} ⇒ 关", if self.tile_stack { "上下" } else { "左右" });
             }
             0x11 => {
                 // **新建**：只发请求，真正的 spawn 在 park 里（单一所有者）。
@@ -3038,7 +3069,7 @@ impl LiveTerm {
         SET_PENDING.store(crate::serial::session_limit() as u8, Ordering::Relaxed);
         SET_CLOSED.store(true, Ordering::Release);
         // 下一拍整窗重画（页面盖掉的正文/标签条全部回来）。
-        self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
+        self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, false);
         self.open_mask = u8::MAX;
         self.caret = None;
         self.ptr = None;
@@ -3105,6 +3136,7 @@ impl LiveTerm {
             if let Some((cx, cy)) = crate::mouse::take_click() {
                 self.settings_click(cx, cy);
             }
+            let _ = crate::mouse::take_right_click();
             if !set_open() {
                 return;
             }
@@ -3217,7 +3249,7 @@ impl LiveTerm {
                 request_spawn();
             }
             // 会话生命周期变化 ⇒ 作废内容签名，下一拍整窗重画（清/显正文）。
-            self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
+            self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, false);
         }
     }
 
@@ -3286,13 +3318,6 @@ impl LiveTerm {
                 pos += 1;
             }
         }
-        rows[n] = MenuRow {
-            label: if self.tile_stack { "分屏: 上下" } else { "分屏: 左右" },
-            hint: "平分视口",
-            dim: false,
-        };
-        act[n] = 0x10;
-        n += 1;
         // "新建 shell"：上限内还有空格就可用；占满就置灰并如实报容量墙。
         let limit = crate::serial::session_limit();
         let free_n = (0..limit).filter(|i| !session_open(*i)).count();
@@ -3448,34 +3473,583 @@ impl LiveTerm {
         (sid, tabs, active, chrome)
     }
 
+    /// ADR-775：统一失效签名，下一拍 `repaint` 整窗重画。
+    fn invalidate(&mut self) {
+        self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, false);
+        self.caret_at = None;
+    }
+
+    /// 当前活着的会话槽位掩码（以任务表为唯一事实来源）。
+    fn open_bits(&self) -> u64 {
+        (0..crate::serial::SESSIONS)
+            .filter(|i| session_open(*i))
+            .fold(0u64, |m, i| m | (1u64 << i))
+    }
+
+    fn first_tab(mask: u8) -> Option<usize> {
+        (0..crate::serial::SESSIONS).find(|i| (mask >> *i) & 1 == 1)
+    }
+
+    fn nth_tab(mask: u8, pos: usize) -> Option<usize> {
+        let mut seen = 0usize;
+        for i in 0..crate::serial::SESSIONS {
+            if (mask >> i) & 1 == 1 {
+                if seen == pos {
+                    return Some(i);
+                }
+                seen += 1;
+            }
+        }
+        None
+    }
+
+    /// 会话标签名按当前打开列表压缩编号（关掉左边那页，右边自动变 会话1）。
+    fn session_label(&self, slot: usize) -> &'static str {
+        const NAMES: [&str; 4] = ["会话1", "会话2", "会话3", "会话4"];
+        let mut pos = 0usize;
+        for i in 0..crate::serial::SESSIONS {
+            if session_open(i) {
+                if i == slot {
+                    return NAMES[pos.min(NAMES.len() - 1)];
+                }
+                pos += 1;
+            }
+        }
+        NAMES[slot.min(NAMES.len() - 1)]
+    }
+
+    fn reset_split_state(&mut self) {
+        self.split_on = false;
+        self.split_tree = crate::fbcon::LayoutTree::empty();
+        self.panes = [PaneState::empty(); crate::serial::SESSIONS];
+        self.focus_pane = 0;
+        self.pending_split = None;
+    }
+
+    fn pane_of(&self, slot: usize) -> Option<u8> {
+        if !self.split_on {
+            return None;
+        }
+        for p in 0..crate::serial::SESSIONS {
+            if (self.panes[p].tabs >> slot) & 1 == 1 {
+                return Some(p as u8);
+            }
+        }
+        None
+    }
+
+    fn pane_is_leaf(&self, p: u8) -> bool {
+        let (leaves, n) = self.split_tree.leaves();
+        (0..n).any(|k| leaves[k] == p)
+    }
+
+    fn free_pane(&self) -> Option<u8> {
+        let (leaves, n) = self.split_tree.leaves();
+        (0..crate::serial::SESSIONS as u8).find(|p| !(0..n).any(|k| leaves[k] == *p))
+    }
+
+    fn geom_ok_tree(&self, tree: &crate::fbcon::LayoutTree) -> bool {
+        if tree.root == crate::fbcon::LAYOUT_NONE {
+            return false;
+        }
+        let (fw, fh, _) = self.frame.geom();
+        let (cols, rows) = (fw / crate::fbcon::CELL_W, fh / crate::fbcon::CELL_H);
+        let rects = tree.layout_rects(cols, rows);
+        let (leaves, n) = tree.leaves();
+        n >= 2 && (0..n).all(|k| {
+            let p = leaves[k] as usize;
+            p < crate::serial::SESSIONS && rects[p].is_some()
+        })
+    }
+
+    /// ADR-775：把窗格分配、焦点与布局树混进内容签名，任何分屏变化都触发整窗重画。
+    fn split_hash(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.split_on as u64);
+        mix(self.focus_pane as u64);
+        for p in 0..crate::serial::SESSIONS {
+            mix(self.panes[p].tabs as u64);
+            mix(self.panes[p].active as u64);
+        }
+        mix(self.split_tree.root as u64);
+        mix(self.split_tree.used as u64);
+        for k in 0..crate::serial::SESSIONS * 2 - 1 {
+            let n = self.split_tree.nodes[k];
+            let axis = match n.axis {
+                crate::fbcon::SplitAxis::LeftRight => 0u64,
+                crate::fbcon::SplitAxis::TopBottom => 1u64,
+            };
+            mix((n.leaf as u64) | ((n.a as u64) << 8) | ((n.b as u64) << 16) | (axis << 24));
+        }
+        h
+    }
+
+    /// 设置页写着「会话上限」，退出/重开/新增会话都从这里对齐窗格分配（ADR-775）：
+    /// 关掉的会话从所有窗格里摘掉，空窗格折叠；新会话按 `pending_split` 或聚焦窗格落位。
+    fn sync_panes(&mut self) {
+        let open = self.open_bits();
+        if !self.split_on {
+            self.split_tree = crate::fbcon::LayoutTree::empty();
+            self.panes = [PaneState::empty(); crate::serial::SESSIONS];
+            self.focus_pane = 0;
+            self.pending_split = None;
+            return;
+        }
+        let mut changed = false;
+        let (leaves, ln) = self.split_tree.leaves();
+        for k in 0..ln {
+            let p = leaves[k] as usize;
+            if p >= crate::serial::SESSIONS {
+                continue;
+            }
+            let live = self.panes[p].tabs & (open as u8);
+            if live != self.panes[p].tabs {
+                self.panes[p].tabs = live;
+                changed = true;
+            }
+            if live == 0 {
+                self.split_tree = self.split_tree.remove_pane(p as u8);
+                self.panes[p] = PaneState::empty();
+                changed = true;
+            } else if (self.panes[p].tabs >> self.panes[p].active) & 1 == 0 {
+                self.panes[p].active = Self::first_tab(self.panes[p].tabs).unwrap_or(0) as u8;
+                changed = true;
+            }
+        }
+        let leaf_n = self.split_tree.leaf_count();
+        if leaf_n == 0 || (leaf_n < 2 && self.pending_split.is_none()) {
+            self.split_on = false;
+            self.split_tree = crate::fbcon::LayoutTree::empty();
+            self.panes = [PaneState::empty(); crate::serial::SESSIONS];
+            self.focus_pane = 0;
+            self.pending_split = None;
+            if !session_open(crate::user::active_session() as usize) {
+                if let Some(sl) = (0..crate::serial::SESSIONS).find(|i| session_open(*i)) {
+                    crate::user::set_active_session(sl as u8);
+                }
+            }
+            if changed {
+                self.invalidate();
+            }
+            return;
+        }
+        let mut assigned = 0u8;
+        for p in 0..crate::serial::SESSIONS {
+            assigned |= self.panes[p].tabs;
+        }
+        let mut rest = (open as u8) & !assigned;
+        if let Some((target, axis)) = self.pending_split {
+            if rest != 0 {
+                let slot = Self::first_tab(rest).unwrap_or(0);
+                if self.pane_is_leaf(target) {
+                    if let Some(q) = self.free_pane() {
+                        if let Some(nt) = self.split_tree.split_leaf(target, q, axis) {
+                            if self.geom_ok_tree(&nt) {
+                                self.panes[q as usize] = PaneState { tabs: 1u8 << slot, active: slot as u8 };
+                                self.split_tree = nt;
+                                self.focus_pane = q;
+                                crate::user::set_active_session(slot as u8);
+                                crate::log_info!(
+                                    "分屏: 新会话 {} 在窗格 {} 的{}侧成窗",
+                                    slot, target,
+                                    if matches!(axis, crate::fbcon::SplitAxis::LeftRight) { "右" } else { "下" }
+                                );
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                rest &= !(1u8 << slot);
+                self.pending_split = None;
+            }
+        }
+        while rest != 0 {
+            let slot = Self::first_tab(rest).unwrap_or(0);
+            rest &= !(1u8 << slot);
+            let (ls, n) = self.split_tree.leaves();
+            let mut target = self.focus_pane as usize;
+            if !(0..n).any(|k| ls[k] as usize == target) {
+                target = ls[0] as usize;
+            }
+            if target < crate::serial::SESSIONS {
+                self.panes[target].tabs |= 1u8 << slot;
+                self.panes[target].active = slot as u8;
+                self.focus_pane = target as u8;
+                crate::user::set_active_session(slot as u8);
+                crate::log_info!("分屏: 新会话 {} 加入窗格 {} 标签条", slot, target);
+                changed = true;
+            }
+        }
+        // 焦点窗格/活动会话自洽：活动会话被关或不在聚焦窗格里时落到该窗格的活动 tab。
+        let mut fp = self.focus_pane as usize;
+        let (ls2, n2) = self.split_tree.leaves();
+        if !(0..n2).any(|k| ls2[k] as usize == fp) && n2 > 0 {
+            fp = ls2[0] as usize;
+            self.focus_pane = fp as u8;
+            changed = true;
+        }
+        if fp < crate::serial::SESSIONS {
+            let want = self.panes[fp].active;
+            if crate::user::active_session() != want && session_open(want as usize) {
+                crate::user::set_active_session(want);
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    /// 聚焦/切换某个会话：先找它所在的窗格（分屏时），并设为该窗格活动 tab。
+    fn focus_session(&mut self, slot: usize) {
+        if !session_open(slot) {
+            return;
+        }
+        crate::user::set_active_session(slot as u8);
+        if self.split_on {
+            if let Some(p) = self.pane_of(slot) {
+                self.panes[p as usize].active = slot as u8;
+                self.focus_pane = p;
+            }
+        }
+        self.invalidate();
+    }
+
+    /// 右键 tab 能否按 `axis` 切分：多 tab 窗格把选中的 tab 切出去成新窗格；
+    /// 单 tab 窗格需要一个可新建的空会话格（新 shell 起来后落入新窗格）。
+    fn can_split_tab(&self, slot: usize, axis: crate::fbcon::SplitAxis) -> bool {
+        if !session_open(slot) {
+            return false;
+        }
+        let open_n = self.open_bits().count_ones() as usize;
+        if !self.split_on {
+            if open_n >= 2 {
+                if let Some(nt) = crate::fbcon::LayoutTree::one_pane(0).split_leaf(0, 1, axis) {
+                    return self.geom_ok_tree(&nt);
+                }
+                return false;
+            }
+            return self.pending_split.is_none()
+                && open_n < crate::serial::session_limit()
+                && open_n < crate::serial::SESSIONS;
+        }
+        let Some(p) = self.pane_of(slot) else { return false };
+        let tabs = self.panes[p as usize].tabs;
+        if tabs.count_ones() >= 2 {
+            let Some(q) = self.free_pane() else { return false };
+            let Some(nt) = self.split_tree.split_leaf(p, q, axis) else { return false };
+            return self.geom_ok_tree(&nt);
+        }
+        self.pending_split.is_none()
+            && open_n < crate::serial::session_limit()
+            && open_n < crate::serial::SESSIONS
+    }
+
+    /// 执行右键分屏（ADR-775）：只切右键选中的那个 tab / 窗格，不改变其他窗格。
+    fn split_tab(&mut self, slot: usize, axis: crate::fbcon::SplitAxis) -> bool {
+        use crate::fbcon::SplitAxis;
+        if !session_open(slot) {
+            return false;
+        }
+        let was_on = self.split_on;
+        if !was_on {
+            let open = self.open_bits() as u8;
+            self.panes = [PaneState::empty(); crate::serial::SESSIONS];
+            self.panes[0] = PaneState { tabs: open, active: crate::user::active_session() };
+            self.split_tree = crate::fbcon::LayoutTree::one_pane(0);
+            self.split_on = true;
+            self.focus_pane = 0;
+        }
+        let Some(p) = self.pane_of(slot) else {
+            if !was_on { self.reset_split_state(); }
+            return false;
+        };
+        let tabs = self.panes[p as usize].tabs;
+        if tabs.count_ones() >= 2 {
+            let Some(q) = self.free_pane() else {
+                if !was_on { self.reset_split_state(); }
+                return false;
+            };
+            let Some(nt) = self.split_tree.split_leaf(p, q, axis) else {
+                if !was_on { self.reset_split_state(); }
+                return false;
+            };
+            if !self.geom_ok_tree(&nt) {
+                crate::log_warn!("分屏: 窗口太小，放不下新窗格 ⇒ 不切");
+                if !was_on { self.reset_split_state(); }
+                return false;
+            }
+            let rest = tabs & !(1u8 << slot);
+            self.panes[p as usize].tabs = rest;
+            if (rest >> self.panes[p as usize].active) & 1 == 0 {
+                self.panes[p as usize].active = Self::first_tab(rest).unwrap_or(0) as u8;
+            }
+            self.panes[q as usize] = PaneState { tabs: 1u8 << slot, active: slot as u8 };
+            self.split_tree = nt;
+            self.focus_pane = q;
+            crate::user::set_active_session(slot as u8);
+            self.invalidate();
+            crate::log_info!(
+                "分屏: 会话 {} 从窗格 {} 切出到窗格 {}（{}）",
+                slot, p, q, if matches!(axis, SplitAxis::LeftRight) { "左右" } else { "上下" }
+            );
+            true
+        } else {
+            let open_n = self.open_bits().count_ones() as usize;
+            if self.pending_split.is_some()
+                || open_n >= crate::serial::session_limit()
+                || open_n >= crate::serial::SESSIONS
+            {
+                if !was_on { self.reset_split_state(); }
+                crate::log_warn!("分屏: 单标签窗格且无空闲会话格 ⇒ 不切");
+                return false;
+            }
+            if !request_spawn() {
+                if !was_on { self.reset_split_state(); }
+                return false;
+            }
+            self.pending_split = Some((p, axis));
+            self.invalidate();
+            crate::log_info!(
+                "分屏: 窗格 {} 单标签，请求新 shell 作{}侧窗格",
+                p, if matches!(axis, SplitAxis::LeftRight) { "右" } else { "下" }
+            );
+            true
+        }
+    }
+
+    /// 取消分屏：所有活会话合并回单窗全局标签条（默认版面）。
+    fn cancel_split(&mut self) {
+        if !self.split_on && self.pending_split.is_none() {
+            crate::log_info!("分屏: 当前未分屏 ⇒ 取消无动作");
+            return;
+        }
+        self.reset_split_state();
+        self.invalidate();
+        crate::log_info!("分屏: 取消分屏 ⇒ 合并为单窗");
+    }
+
+    fn ctx_state(&self, slot: u8) -> ([crate::fbcon::MenuRow; 3], [u8; 3], usize) {
+        use crate::fbcon::{MenuRow, SplitAxis};
+        let can_lr = self.can_split_tab(slot as usize, SplitAxis::LeftRight);
+        let can_tb = self.can_split_tab(slot as usize, SplitAxis::TopBottom);
+        let rows = [
+            MenuRow { label: "左右分屏", hint: "Split Right", dim: !can_lr },
+            MenuRow { label: "上下分屏", hint: "Split Down", dim: !can_tb },
+            MenuRow { label: "取消分屏", hint: "合并", dim: !self.split_on },
+        ];
+        (rows, [0, 1, 2], 3)
+    }
+
+    fn open_ctx(&mut self, slot: u8, ax: u64, ay: u64) {
+        self.menu = false;
+        self.menu_hover = None;
+        self.ctx_open = true;
+        self.ctx_tab = slot;
+        self.ctx_ax = ax;
+        self.ctx_ay = ay;
+        self.ctx_hover = None;
+        self.invalidate();
+        crate::log_info!("右键菜单: tab 会话{} 打开分屏菜单 x={} y={}", slot, ax, ay);
+    }
+
+    fn ctx_run(&mut self, slot: u8, row: u8) {
+        let (rows, _, n) = self.ctx_state(slot);
+        if row as usize >= n || rows[row as usize].dim {
+            crate::log_warn!("右键菜单: 行 {} 置灰/越界 ⇒ 不执行", row);
+            return;
+        }
+        match row {
+            0 => {
+                let _ = self.split_tab(slot as usize, crate::fbcon::SplitAxis::LeftRight);
+            }
+            1 => {
+                let _ = self.split_tab(slot as usize, crate::fbcon::SplitAxis::TopBottom);
+            }
+            2 => self.cancel_split(),
+            _ => {}
+        }
+    }
+
+    /// 屏幕坐标落在哪个 tab 上（全局条或任一窗格标签条；只认 tab 本体，不认 `+`/`∨`/正文）。
+    fn tab_under(&self, x_px: u64, y_px: u64) -> Option<u8> {
+        let (_sid, tabs, active, chrome) = self.layout();
+        if let Some(rects) = self.tiled_rects(tabs, chrome) {
+            for p in 0..crate::serial::SESSIONS {
+                let Some(r) = rects[p] else { continue };
+                let st = self.panes[p];
+                if st.tabs == 0 {
+                    continue;
+                }
+                let n = st.tabs.count_ones() as u64;
+                if let Some((pos, _)) = crate::fbcon::pane_tab_hit(r, n, x_px, y_px) {
+                    if let Some(slot) = Self::nth_tab(st.tabs, pos) {
+                        return Some(slot as u8);
+                    }
+                }
+            }
+            return None;
+        }
+        let cols = self.term.dims().0;
+        let fb_w = self.frame.geom().0;
+        match crate::fbcon::hit_test(cols, tabs, x_px, y_px, chrome, active, self.hover, fb_w) {
+            crate::fbcon::Hit::Tab(i) | crate::fbcon::Hit::TabClose(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// 右键：只对 tab 生效；点别处把已开的菜单收起。返回是否需要整窗重画。
+    fn handle_right_click(&mut self, rx: i32, ry: i32) -> bool {
+        if rx < 0 || ry < 0 {
+            return false;
+        }
+        if let Some(slot) = self.tab_under(rx as u64, ry as u64) {
+            self.open_ctx(slot, rx as u64, ry as u64);
+            return true;
+        }
+        if self.ctx_open {
+            self.ctx_open = false;
+            self.ctx_hover = None;
+            self.invalidate();
+            crate::log_info!("右键菜单: 点在外面 ⇒ 关");
+            return true;
+        }
+        false
+    }
+
+    /// 指针停在哪个窗格的哪枚控件上（ADR-775）：`(窗格号, 0=+ / 1=∨)`。
+    fn pane_ctrl_hover(
+        &self,
+        rects: &[Option<crate::fbcon::WinRect>; crate::serial::SESSIONS],
+        x_px: u64,
+        y_px: u64,
+    ) -> Option<(u8, u8)> {
+        for p in 0..crate::serial::SESSIONS {
+            let Some(r) = rects[p] else { continue };
+            let st = self.panes[p];
+            if st.tabs == 0 {
+                continue;
+            }
+            let n = st.tabs.count_ones() as u64;
+            if let Some(k) = crate::fbcon::pane_ctrl_hit(r, n, x_px, y_px) {
+                return Some((p as u8, k));
+            }
+        }
+        None
+    }
+
+    /// 分屏窗格点击（ADR-775）：`+`（新建 shell 到该窗格）/ `∨`（下拉菜单）/
+    /// tab 本体（切换或关闭）/ 正文（聚焦该窗格）。返回 0=无动作, 1=需要重画, 2=关闭了会话。
+    fn pane_click(
+        &mut self,
+        rects: &[Option<crate::fbcon::WinRect>; crate::serial::SESSIONS],
+        x_px: u64,
+        y_px: u64,
+    ) -> u8 {
+        use crate::fbcon::{CELL_H, CELL_W};
+        for p in 0..crate::serial::SESSIONS {
+            let Some(r) = rects[p] else { continue };
+            let st = self.panes[p];
+            if st.tabs == 0 {
+                continue;
+            }
+            let x0 = r.x * CELL_W;
+            let x1 = (r.x + r.cols) * CELL_W;
+            let y0 = r.y * CELL_H;
+            let y1 = (r.y + r.rows) * CELL_H;
+            if x_px < x0 || x_px >= x1 || y_px < y0 || y_px >= y1 {
+                continue;
+            }
+            let n = st.tabs.count_ones() as u64;
+            if let Some(k) = crate::fbcon::pane_ctrl_hit(r, n, x_px, y_px) {
+                self.focus_pane = p as u8;
+                if session_open(st.active as usize) {
+                    crate::user::set_active_session(st.active);
+                }
+                if k == 0 {
+                    crate::log_info!("分屏: 窗格 {} 点 +", p);
+                    request_spawn();
+                } else {
+                    self.ctx_open = false;
+                    self.ctx_hover = None;
+                    self.menu = true;
+                    self.menu_hover = None;
+                    self.menu_anchor = crate::fbcon::pane_strip_geom(r, n).map(|g| g.chev).unwrap_or(0);
+                    self.menu_anchor_y = y0;
+                    crate::log_info!("分屏: 窗格 {} 打开 ∨ 菜单 锚x={} y={}", p, self.menu_anchor, self.menu_anchor_y);
+                }
+                self.invalidate();
+                return 1;
+            }
+            if let Some((pos, close)) = crate::fbcon::pane_tab_hit(r, n, x_px, y_px) {
+                let Some(slot) = Self::nth_tab(st.tabs, pos) else { return 0 };
+                if close {
+                    crate::log_info!("分屏: 窗格 {} 关闭会话 {} ×", p, slot);
+                    self.close_session(slot);
+                    return 2;
+                }
+                if session_open(slot) {
+                    self.panes[p].active = slot as u8;
+                    self.focus_pane = p as u8;
+                    crate::user::set_active_session(slot as u8);
+                    self.invalidate();
+                    crate::log_info!("分屏: 窗格 {} 切到会话 {} tab", p, slot);
+                    return 1;
+                }
+                return 0;
+            }
+            // 标签栏空白处或正文：聚焦该窗格（活动 tab 不变）。
+            if session_open(st.active as usize)
+                && (self.focus_pane != p as u8 || crate::user::active_session() != st.active)
+            {
+                self.focus_pane = p as u8;
+                crate::user::set_active_session(st.active);
+                self.invalidate();
+                crate::log_info!("分屏: 点击窗格 {} ⇒ 聚焦会话 {}", p, st.active);
+                return 1;
+            }
+            return 0;
+        }
+        0
+    }
+
     /// 分屏时顶部条不再有会话标签（ADR-771），菜单锚点按 `tabs=0` 算；其余版面按原标签数。
     fn bar_anchor_tabs(&self, tabs: u64, chrome: crate::fbcon::Chrome) -> u64 {
         if self.tiled_rects(tabs, chrome).is_some() { 0 } else { tabs }
     }
 
-    /// 平铺分屏几何：非浮窗、普通三态、≥2 个存活会话且每个窗格都能放下时返回矩形表。
+    /// ADR-775：分屏几何只由右键建立的布局树决定（默认 `split_on=false` 返回 None ⇒ 单窗
+    /// 全局标签条，不再因为开了两个会话就自动平铺）。返回值按**窗格号**索引。
     fn tiled_rects(
         &self,
-        tabs: u64,
+        _tabs: u64,
         chrome: crate::fbcon::Chrome,
     ) -> Option<[Option<crate::fbcon::WinRect>; crate::serial::SESSIONS]> {
         #[cfg(feature = "wm")]
         let is_float = self.float;
         #[cfg(not(feature = "wm"))]
         let is_float = false;
-        if is_float || chrome != crate::fbcon::Chrome::Normal || tabs.count_ones() < 2 {
+        if !self.split_on || is_float || chrome != crate::fbcon::Chrome::Normal
+            || self.split_tree.leaf_count() < 2
+        {
             return None;
         }
-        // ADR-772：平铺分屏没有全局顶栏，几何按整屏格网算（原点 (0,0)）。
         let (fw, fh, _) = self.frame.geom();
         let (cols, rows) = (fw / crate::fbcon::CELL_W, fh / crate::fbcon::CELL_H);
-        let rects = crate::fbcon::tile_rects(cols, rows, tabs, self.tile_stack);
-        let ok = (0..crate::serial::SESSIONS)
-            .all(|i| (tabs >> i) & 1 == 0 || rects[i].is_some());
+        let rects = self.split_tree.layout_rects(cols, rows);
+        let (leaves, n) = self.split_tree.leaves();
+        let ok = n >= 2 && (0..n).all(|k| {
+            let p = leaves[k] as usize;
+            p < crate::serial::SESSIONS && rects[p].is_some()
+        });
         if ok { Some(rects) } else { None }
     }
 
-    /// 分屏内容签名：所有存活会话的累计字节/换行数混成一个 u64，任何窗格变化都能触发重画。
+    /// 分屏内容签名：所有存活会话的累计字节/换行数 + 窗格布局树混成一个 u64。
     fn tile_hash(&self, tabs: u64) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for i in 0..crate::serial::SESSIONS {
@@ -3489,37 +4063,50 @@ impl LiveTerm {
                 ^ n.rotate_left(41);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        h ^= self.split_hash();
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
         h
     }
 
-    /// **多会话平铺分屏**（ADR-770/771/772/773）：没有独立全局顶栏；每扇窗格自己的标签栏
-    /// 就直接占屏幕/窗格最顶 38 px（顶行左右并排的标签栏就是整个窗口的第一行），
-    /// 下面紧接该窗格正文。每扇窗格的 `+`/`∨` 紧跟在自己的会话 tab 右边，无窗控三键。
+    /// **可分屏窗格**（ADR-775）：没有独立全局顶栏；每扇窗格自己的标签栏贴顶 38 px，
+    /// 标签栏里可并排多个 tab（VS Code 编辑器组），活动 tab 下方是该窗格正文。
+    /// `+`/`∨` 紧跟在本窗格最后一个 tab 右边；窗格号索引 `rects`。
     fn tiled_frame(
         &mut self,
-        active_sid: usize,
-        tabs: u64,
+        _active_sid: usize,
+        _tabs: u64,
         rects: &[Option<crate::fbcon::WinRect>; crate::serial::SESSIONS],
     ) -> (u64, u64) {
         use crate::fbcon::{Term, BODY_LEFT, CELL_H, CELL_W, PANE_BAR_H, PANE_TAB_ROWS};
-        const NAMES: [&str; 4] = ["会话1", "会话2", "会话3", "会话4"];
         self.term.clear(&self.frame);
         self.tile_vp = None;
         let mut caret = (0u64, 0u64);
-        let mut pos = 0usize;
-        for i in 0..crate::serial::SESSIONS {
-            if (tabs >> i) & 1 == 0 {
+        for p in 0..crate::serial::SESSIONS {
+            let Some(r) = rects[p] else { continue };
+            let st = self.panes[p];
+            if st.tabs == 0 {
                 continue;
             }
-            let Some(r) = rects[i] else { continue };
-            let focused = i == active_sid;
-            let label = NAMES[pos.min(NAMES.len() - 1)];
-            self.term.paint_pane_tab(&self.frame, rects, i, label, focused);
+            let n = st.tabs.count_ones() as u64;
+            let focused = p as u8 == self.focus_pane;
+            let active = st.active as usize;
+            self.term.paint_pane_bar(&self.frame, r);
+            let mut bits = st.tabs;
+            let mut pos = 0usize;
+            while bits != 0 {
+                let slot = Self::first_tab(bits).unwrap_or(0);
+                bits &= !(1u8 << slot);
+                let label = self.session_label(slot);
+                self.term.paint_pane_tab_item(
+                    &self.frame, r, n, pos, label, slot == active, focused,
+                );
+                pos += 1;
+            }
             let ctrl = match self.tile_ctrl {
-                Some((s, k)) if s as usize == i => k + 1,
+                Some((pp, k)) if pp as usize == p => k + 1,
                 _ => 0,
             };
-            self.term.paint_pane_ctrl(&self.frame, rects, i, ctrl);
+            self.term.paint_pane_ctrl_geom(&self.frame, r, n, ctrl);
             let px = r.x * CELL_W;
             let py = r.y * CELL_H;
             let pw = r.cols * CELL_W;
@@ -3527,14 +4114,13 @@ impl LiveTerm {
             let brows = r.rows.saturating_sub(PANE_TAB_ROWS);
             if bcols >= 8 && brows > 0 {
                 if let Some(b) = Term::at_px(&self.frame, px + BODY_LEFT, py + PANE_BAR_H, bcols, brows) {
-                    let (cc, cr) = crate::fbcon::redraw_pane(&b, &self.frame, brows as usize, i);
+                    let (cc, cr) = crate::fbcon::redraw_pane(&b, &self.frame, brows as usize, active);
                     if focused {
                         caret = (cc, cr);
                         self.tile_vp = Some((px + BODY_LEFT, py + PANE_BAR_H, bcols, brows));
                     }
                 }
             }
-            pos += 1;
         }
         self.term.paint_tile_dividers(&self.frame, rects);
         self.paints.0 += 1;
@@ -3571,7 +4157,7 @@ impl LiveTerm {
         // 进签名就等于"每动一下整屏重画一次"——用户实测的闪烁就是这个。
         // 面板开/关改由 `tick` 的局部绘制（`menu_only` / `menu_erase`）负责。
         let thash = self.tile_hash(tabs);
-        let sig = (sid as u8, total, nl as u64, tabs, active, lay, thash, self.tile_stack);
+        let sig = (sid as u8, total, nl as u64, tabs, active, lay, thash, false);
         // S6t：**浮窗里"只改 z 序/桌面"的点击不会动内容签名**，只看 `sig` 的话置顶永远
         // 不生效（实测：点 win0 标题后 base 与 raised 只差 120 个像素=光标与指针，
         // 而点关闭之后差 38610——因为关闭顺带改了内容）。所以把浮窗的脏判定也接进这一格。
@@ -3593,7 +4179,7 @@ impl LiveTerm {
                 && self.sig.3 == tabs
                 && self.sig.5 == lay
                 && self.sig.6 == thash
-                && self.sig.7 == self.tile_stack;
+                && !self.sig.7;
             #[cfg(feature = "wm")]
             let (cc, cr) = if self.float {
                 self.wm_frame()
@@ -3634,6 +4220,10 @@ impl LiveTerm {
                     self.term.menu_panel(&self.frame, tabs, &rows[..nrows], self.menu_hover);
                 }
             }
+            if self.ctx_open {
+                let (rows, _, nrows) = self.ctx_state(self.ctx_tab);
+                self.term.ctx_menu_panel(&self.frame, &rows[..nrows], self.ctx_hover, self.ctx_ax, self.ctx_ay);
+            }
             self.sig = sig;
             // 本拍已经按最新会话位图重画过标签条（整窗/浮窗都会画），
             // 记下它，免得紧随其后的 tick() 再因 open_mask 不一致整条重画一次。
@@ -3663,6 +4253,7 @@ impl LiveTerm {
         for i in 0..crate::serial::SESSIONS {
             self.closed[i] = !session_open(i);
         }
+        self.sync_panes();
     }
 
     fn tick(&mut self) {
@@ -3714,6 +4305,14 @@ impl LiveTerm {
             self.repaint();
             return;
         }
+        // ADR-775：右键 tab 打开分屏菜单（只对 tab 生效；只重画不改布局的其它区域）。
+        #[cfg(feature = "ps2-mouse")]
+        if let Some((rx, ry)) = crate::mouse::take_right_click() {
+            if self.handle_right_click(rx, ry) {
+                self.repaint();
+                return;
+            }
+        }
         // #58：每拍算一次"指针停在哪一个标签上"。
         // **只在有鼠标的档里**：`s6d` 那类无 `ps2-mouse` 的构建没有 `crate::mouse`。
         #[cfg(feature = "ps2-mouse")]
@@ -3722,75 +4321,85 @@ impl LiveTerm {
             let (px, py) = crate::mouse::pos();
             let (_, tabs, active, chrome) = self.layout();
             let fb_w = self.frame.geom().0;
+            let fh = self.frame.geom().1;
             let tiled_hover = self.tiled_rects(tabs, chrome);
             let btabs = self.bar_anchor_tabs(tabs, chrome);
-            let hit = if let Some(rects) = tiled_hover {
-                crate::fbcon::tiled_hit(&rects, px as u64, py as u64)
-            } else {
-                crate::fbcon::hit_test(cols, btabs, px as u64, py as u64, chrome, active, self.hover, fb_w)
-            };
-            let hv = if tiled_hover.is_some() {
-                None
-            } else {
-                match hit {
-                    crate::fbcon::Hit::Tab(i) | crate::fbcon::Hit::TabClose(i) => Some(i),
-                    _ => None,
-                }
-            };
-            if hv != self.hover {
-                let prev = self.hover;
-                self.hover = hv;
-                crate::log_info!("版面: 悬停={:?}", hv);
-                // **只重画离开/进入的那两个标签**：整条重画会让顶部闪一下（用户实测）。
-                // 平铺模式没有全局标签栏，窗格标签由整帧重画负责。
-                if tiled_hover.is_none() {
-                    self.bar_hover(prev, hv);
-                }
-            }
-            // ADR-773：平铺模式按窗格跟踪 `+`/`∨` 悬停；单会话仍是全局条 ctrl_hover。
-            if tiled_hover.is_some() {
-                let thv = tiled_hover
-                    .and_then(|rects| crate::fbcon::tiled_ctrl_at(&rects, px as u64, py as u64))
-                    .map(|(i, k)| (i as u8, k));
-                if thv != self.tile_ctrl {
-                    self.tile_ctrl = thv;
-                    self.bar_only(active);
-                }
-            } else {
-                // S16: ctrl hover change => repaint whole bar with hover bg
-                let cid = crate::fbcon::ctrl_of(hit);
-                if cid != self.ctrl_hover {
-                    self.ctrl_hover = cid;
-                    self.bar_only(active);
-                }
-            }
-            // S17b: x square only when pointer is ON the x
-            let chv = if tiled_hover.is_some() {
-                None
-            } else {
-                match hit { crate::fbcon::Hit::TabClose(i) => Some(i), _ => None }
-            };
-            if chv != self.close_hover {
-                self.close_hover = chv;
-                self.bar_only(active);
-            }
-            // #58：面板开着时，悬停落在面板的哪一行（面板盖住标签条以下，所以分开算）。
-            // **指针动没动**是它与键盘选中的仲裁：动了指针赢，没动就保留键盘那一行。
             let moved = (px, py) != self.last_ptr;
             self.last_ptr = (px, py);
-            if self.menu && moved {
-                let nrows = self.menu_state().2;
-                let mh = if tiled_hover.is_some() {
-                    let tcols = fb_w / crate::fbcon::CELL_W;
-                    crate::fbcon::tiled_menu_hit(tcols, nrows as u64, px as u64, py as u64, self.menu_anchor, self.menu_anchor_y)
+            if self.ctx_open {
+                // 右键菜单模态：只更新菜单行悬停，底下的标签条/正文不局部重画。
+                let nrows = self.ctx_state(self.ctx_tab).2 as u64;
+                let mh = crate::fbcon::ctx_menu_hit(
+                    fb_w / crate::fbcon::CELL_W, fh, px as u64, py as u64,
+                    self.ctx_ax, self.ctx_ay, nrows,
+                );
+                if mh != self.ctx_hover {
+                    self.ptr_erase();
+                    self.ctx_hover = mh;
+                    let (rows, _, n) = self.ctx_state(self.ctx_tab);
+                    self.term.ctx_menu_panel(&self.frame, &rows[..n], mh, self.ctx_ax, self.ctx_ay);
+                    self.ptr = None;
+                }
+            } else {
+                let hit = if tiled_hover.is_some() {
+                    crate::fbcon::Hit::Body
                 } else {
-                    crate::fbcon::menu_hit(cols, btabs, nrows as u64, px as u64, py as u64)
+                    crate::fbcon::hit_test(cols, btabs, px as u64, py as u64, chrome, active, self.hover, fb_w)
                 };
-                if mh != self.menu_hover {
-                    let prev = self.menu_hover;
-                    self.menu_hover = mh;
-                    // **只重画变化的行**（整块重画会让列表随鼠标移动闪）。
-                    self.menu_rows(prev, mh);
+                let hv = if tiled_hover.is_some() {
+                    None
+                } else {
+                    match hit {
+                        crate::fbcon::Hit::Tab(i) | crate::fbcon::Hit::TabClose(i) => Some(i),
+                        _ => None,
+                    }
+                };
+                if hv != self.hover {
+                    let prev = self.hover;
+                    self.hover = hv;
+                    crate::log_info!("版面: 悬停={:?}", hv);
+                    if tiled_hover.is_none() {
+                        self.bar_hover(prev, hv);
+                    }
+                }
+                // ADR-775：分屏模式按窗格跟踪 `+`/`∨` 悬停；单窗仍是全局条 ctrl_hover。
+                if let Some(rects) = tiled_hover {
+                    let thv = self.pane_ctrl_hover(&rects, px as u64, py as u64);
+                    if thv != self.tile_ctrl {
+                        self.tile_ctrl = thv;
+                        self.bar_only(active);
+                    }
+                } else {
+                    let cid = crate::fbcon::ctrl_of(hit);
+                    if cid != self.ctrl_hover {
+                        self.ctrl_hover = cid;
+                        self.bar_only(active);
+                    }
+                }
+                // S17b: x square only when pointer is ON the x
+                let chv = if tiled_hover.is_some() {
+                    None
+                } else {
+                    match hit { crate::fbcon::Hit::TabClose(i) => Some(i), _ => None }
+                };
+                if chv != self.close_hover {
+                    self.close_hover = chv;
+                    self.bar_only(active);
+                }
+                // #58：面板开着时，悬停落在面板的哪一行（面板盖住标签条以下，所以分开算）。
+                if self.menu && moved {
+                    let nrows = self.menu_state().2;
+                    let mh = if tiled_hover.is_some() {
+                        let tcols = fb_w / crate::fbcon::CELL_W;
+                        crate::fbcon::tiled_menu_hit(tcols, nrows as u64, px as u64, py as u64, self.menu_anchor, self.menu_anchor_y)
+                    } else {
+                        crate::fbcon::menu_hit(cols, btabs, nrows as u64, px as u64, py as u64)
+                    };
+                    if mh != self.menu_hover {
+                        let prev = self.menu_hover;
+                        self.menu_hover = mh;
+                        self.menu_rows(prev, mh);
+                    }
                 }
             }
         }
@@ -3861,6 +4470,26 @@ impl LiveTerm {
             // 放在这里而不是只放常驻循环：**等待期也会点**（实测：只在 park 里取，
             // 等待期那几下点击就永远读不到）。
             if let Some((cx, cy)) = crate::mouse::take_click() {
+                // ADR-775：tab 右键菜单开着时，这一击归菜单（点行执行/点外面关）。
+                if self.ctx_open {
+                    let (fw, fh, _) = self.frame.geom();
+                    let row = crate::fbcon::ctx_menu_hit(
+                        fw / crate::fbcon::CELL_W, fh, cx as u64, cy as u64,
+                        self.ctx_ax, self.ctx_ay, 3,
+                    );
+                    let slot = self.ctx_tab;
+                    self.ctx_open = false;
+                    self.ctx_hover = None;
+                    if let Some(r) = row {
+                        crate::log_info!("右键菜单: 点击 x={} y={} 行={}", cx, cy, r);
+                        self.ctx_run(slot, r);
+                    } else {
+                        crate::log_info!("右键菜单: 点在外面 ⇒ 关");
+                    }
+                    self.invalidate();
+                    self.repaint();
+                    return;
+                }
                 // #58：面板开着时这一击归面板——点行执行、点外面只关。
                 // **消费掉就不再往下走**：否则关面板的那一下会顺手点到正文/标签。
                 // 先算标签条层面的命中：面板开着时要用它判断"点在外面"落在了什么上。
@@ -3869,7 +4498,11 @@ impl LiveTerm {
                 let btabs = if tiled_click.is_some() { 0 } else { tabs };
                 let fb_w = self.frame.geom().0;
                 let hit_bar = if let Some(rects) = tiled_click {
-                    crate::fbcon::tiled_hit(&rects, cx as u64, cy as u64)
+                    if matches!(self.pane_ctrl_hover(&rects, cx as u64, cy as u64), Some((_, 1))) {
+                        crate::fbcon::Hit::Layout
+                    } else {
+                        crate::fbcon::Hit::Body
+                    }
                 } else {
                     crate::fbcon::hit_test(
                         self.term.dims().0, btabs, cx as u64, cy as u64, chrome,
@@ -3927,25 +4560,13 @@ impl LiveTerm {
                 let on_win = false;
                 let hit = if on_win { crate::fbcon::Hit::Body } else { hit_bar };
                 crate::log_info!("mouse: 点击 x={} y={} 命中={}", cx, cy, hit.name());
-                // 平铺分屏：点在任意窗格（标题条或正文）上 ⇒ 聚焦该会话；马上重画让焦点条/光标换过去。
-                if !on_win && matches!(hit, crate::fbcon::Hit::Body) {
+                // ADR-775：分屏窗格点击（tab / 关闭 × / 控件 / 正文聚焦）走窗格自己的命中。
+                if !on_win {
                     if let Some(rects) = tiled_click {
-                        if let Some(ci) = crate::fbcon::tile_tab_close(&rects, cx as u64, cy as u64) {
-                            if ci < crate::serial::SESSIONS && !self.closed[ci] {
-                                self.close_session(ci);
-                                self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
-                            }
-                        } else if let Some(i) = crate::fbcon::tile_at(&rects, cx as u64, cy as u64) {
-                            if i < crate::serial::SESSIONS && !self.closed[i]
-                                && crate::user::active_session() as usize != i
-                            {
-                                crate::user::set_active_session(i as u8);
-                                crate::log_info!("分屏: 点击窗格 {} ⇒ 聚焦", i);
-                                self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
-                                self.caret_at = None;
-                                self.repaint();
-                                return;
-                            }
+                        let changed = self.pane_click(&rects, cx as u64, cy as u64);
+                        if changed == 1 {
+                            self.repaint();
+                            return;
                         }
                     }
                 }
@@ -3955,7 +4576,7 @@ impl LiveTerm {
                 //   · `×` 关闭窗口：关掉那个会话，最后一个也关掉才停机（S6q 补记三裁决）。
                 // 三态互斥且都可逆，所以"点错了"能点回来——不可逆的只有关闭。
                 // S6t：这一套动作在**没被窗口收下**的点击上生效（浮窗里点窗口自带另一套动作）。
-                if !on_win {
+                if !on_win && tiled_click.is_none() {
                     match hit {
                         crate::fbcon::Hit::Min => {
                             // 最小化时点标签就能恢复：标签栏一直画着，用户不会被困住。
@@ -4002,27 +4623,7 @@ impl LiveTerm {
                                 let (rows, _, nrows) = self.menu_state();
                                 let open = (0..crate::serial::SESSIONS)
                                     .filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
-                                if let Some(rects) = tiled_click {
-                                    // ADR-773/774：下拉面板锚到这次点中的窗格 `∨` 下方，
-                                    // x 取该 `∨` 左缘、y 取该窗格标签栏顶部（下窗格不能回顶行）。
-                                    let ctrl = crate::fbcon::tiled_ctrl_at(&rects, cx as u64, cy as u64);
-                                    if let Some((pi, _)) = ctrl {
-                                        self.menu_anchor = crate::fbcon::pane_ctrl_left(&rects, pi)
-                                            .map(|(_, chev)| chev)
-                                            .unwrap_or(0);
-                                        self.menu_anchor_y = rects[pi]
-                                            .map(|r| r.y * crate::fbcon::CELL_H)
-                                            .unwrap_or(0);
-                                    } else {
-                                        self.menu_anchor = 0;
-                                        self.menu_anchor_y = 0;
-                                    }
-                                    self.term.menu_panel_tiled(
-                                        &self.frame, &rows[..nrows], None,
-                                        self.menu_anchor, self.menu_anchor_y);
-                                } else {
-                                    self.term.menu_panel(&self.frame, open, &rows[..nrows], None);
-                                }
+                                self.term.menu_panel(&self.frame, open, &rows[..nrows], None);
                             } else {
                                 // 点 ∨ 收起 ⇒ 也要把面板撤掉（否则面板一直留在屏上）。
                                 self.menu_erase();
@@ -4053,7 +4654,7 @@ impl LiveTerm {
                     .fold(0u8, |m, i| m | (1u8 << i));
                 if st_now != self.open_mask && st_now != 0 {
                     ensure_active_open();
-                    self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
+                    self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, false);
                     self.repaint();
                     return;
                 }

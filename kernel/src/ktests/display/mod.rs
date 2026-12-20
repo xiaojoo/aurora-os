@@ -133,6 +133,8 @@ fn t_fb_pattern() -> bool {
     use crate::display::frame::{Frame, FrameError};
 
     // 用例自足（AGENTS.md）：`.ktests` 顺序由链接器决定，不假设别人已经 init 过。
+    // 非 `fbcon-live` 档 `enable_double_buffer` 不调用，`mut` 仅在该档需要。
+    #[cfg_attr(not(feature = "fbcon-live"), allow(unused_mut))]
     let mut f = match Frame::init() {
         Ok(f) => f,
         Err(FrameError::NotProvided) => {
@@ -397,8 +399,10 @@ ktest!(KT_FB_MAP_WC, t_fb_map_wc);
 #[cfg(feature = "framebuffer")]
 fn t_tile_geom() -> bool {
     use crate::fbcon::{
-        pane_ctrl_left, tile_at, tile_rects, tile_tab_close, tiled_ctrl_at, tiled_hit,
-        tiled_menu_hit, tiled_menu_rect, Hit, PANE_TAB_CELLS, PANE_TAB_ROWS,
+        ctx_menu_hit, ctx_menu_rect, pane_ctrl_hit, pane_ctrl_left, pane_strip_geom,
+        pane_tab_hit, tile_at, tile_rects, tile_tab_close, tiled_ctrl_at, tiled_hit,
+        tiled_menu_hit, tiled_menu_rect, Hit, LayoutTree, SplitAxis, WinRect, PANE_TAB_CELLS,
+        PANE_TAB_ROWS,
     };
     let (cols, rows) = (160u64, 42u64); // 1280×800 显示器：160×8 × 42×19
     // 左右 2 等分（TILE_GAP=0，紧贴 + 1px 分隔线）：160/2=80 ⇒ 80/80。
@@ -469,18 +473,117 @@ fn t_tile_geom() -> bool {
     let xb = pane_ctrl_left(&tb, 1).map(|(_, c)| c).unwrap_or(0);
     let menu_y_low = xb != 0 && tiled_menu_rect(160, 5, xb, 399).1 == 441;
     let menu_hit_low = tiled_menu_hit(160, 5, xb, 441 + 4 + 16, xb, 399) == Some(0);
+    // ADR-775：可嵌套分屏树。默认单窗几何不靠它；右键选中一个叶子才切出该叶子。
+    // ① 左右根 + 右叶上下：左右与上下同时存在（左侧全高、右上/右下）。
+    let nested = LayoutTree::one_pane(0)
+        .split_leaf(0, 1, SplitAxis::LeftRight)
+        .and_then(|t| t.split_leaf(1, 2, SplitAxis::TopBottom));
+    let ok_nested = match nested {
+        Some(t) => {
+            let r = t.layout_rects(cols, rows);
+            let (ls, ln) = t.leaves();
+            ls[..ln] == [0, 1, 2]
+                && ln == 3
+                && matches!((r[0], r[1], r[2]),
+                    (Some(a), Some(b), Some(c))
+                    if a.x == 0 && a.y == 0 && a.cols == 80 && a.rows == 42
+                    && b.x == 80 && b.y == 0 && b.cols == 80 && b.rows == 21
+                    && c.x == 80 && c.y == 21 && c.cols == 80 && c.rows == 21)
+        }
+        None => false,
+    };
+    // ② 只切中右键选中的叶子：在嵌套树里再把右下叶(2)左右切成 2|3，
+    //    其余三叶矩形不能动（不是全局翻转，也不是重排整屏）。
+    let ok_selected = match nested.and_then(|t| t.split_leaf(2, 3, SplitAxis::LeftRight)) {
+        Some(t) => {
+            let r = t.layout_rects(cols, rows);
+            let (ls, ln) = t.leaves();
+            ls[..ln] == [0, 1, 2, 3]
+                && ln == 4
+                && matches!((r[0], r[1], r[2], r[3]),
+                    (Some(a), Some(b), Some(c), Some(d))
+                    if a.x == 0 && a.y == 0 && a.cols == 80 && a.rows == 42
+                    && b.x == 80 && b.y == 0 && b.cols == 80 && b.rows == 21
+                    && c.x == 80 && c.y == 21 && c.cols == 40 && c.rows == 21
+                    && d.x == 120 && d.y == 21 && d.cols == 40 && d.rows == 21)
+        }
+        None => false,
+    };
+    // ③ 删除叶子折叠：删掉右上(1)，右侧上下子树塌成单叶(2)，左叶(0)仍全高。
+    let ok_remove = match nested.map(|t| t.remove_pane(1)) {
+        Some(t) => {
+            let r = t.layout_rects(cols, rows);
+            let (ls, ln) = t.leaves();
+            ls[..ln] == [0, 2]
+                && ln == 2
+                && matches!((r[0], r[2]),
+                    (Some(a), Some(b))
+                    if a.x == 0 && a.y == 0 && a.cols == 80 && a.rows == 42
+                    && b.x == 80 && b.y == 0 && b.cols == 80 && b.rows == 42)
+        }
+        None => false,
+    };
+    // ④ 四扇放不下时整体回退（不画一半）。
+    let ok_nested_tiny = nested
+        .map(|t| t.layout_rects(15, rows).iter().all(|r| r.is_none()))
+        .unwrap_or(false);
+    // ⑤ 多 tab 窗格条：2 个 tab 各 104px，+ 在 212、∨ 在 244（相对窗格 x0）。
+    let rr = WinRect { x: 80, y: 0, cols: 80, rows: 21 };
+    let xr = 640u64;
+    let strip2 = pane_strip_geom(rr, 2);
+    let ok_strip = matches!(strip2,
+        Some(g) if g.x0 == xr && g.tab_w == 104 && g.plus == xr + 212 && g.chev == xr + 244);
+    let ok_tabhit = pane_tab_hit(rr, 2, xr + 40, 19) == Some((0, false))
+        && pane_tab_hit(rr, 2, xr + 140, 19) == Some((1, false))
+        && pane_tab_hit(rr, 2, xr + 196, 19) == Some((1, true))
+        && pane_tab_hit(rr, 2, xr + 196, 60).is_none();
+    let ok_ctrls = pane_ctrl_hit(rr, 2, xr + 212 + 14, 19) == Some(0)
+        && pane_ctrl_hit(rr, 2, xr + 244 + 14, 19) == Some(1)
+        && pane_ctrl_hit(rr, 2, xr + 40, 19).is_none();
+    // ⑥ 右键菜单：锚在点击 tab 右侧 2px、下方 2px；右/下越界夹回屏内。
+    let ctxr = ctx_menu_rect(160, 800, 50, 19, 3);
+    let ok_ctx = ctxr == (6, 21, 3)
+        && ctx_menu_hit(160, 800, 120, 41, 50, 19, 3) == Some(0)
+        && ctx_menu_hit(160, 800, 120, 73, 50, 19, 3) == Some(1)
+        && ctx_menu_hit(160, 800, 120, 105, 50, 19, 3) == Some(2)
+        && ctx_menu_hit(160, 800, 20, 41, 50, 19, 3).is_none()
+        && ctx_menu_hit(160, 800, 120, 24, 50, 19, 3).is_none()
+        && ctx_menu_rect(160, 800, 1200, 790, 3) == (129, 696, 3)
+        && ctx_menu_hit(160, 800, 1042, 780, 1200, 790, 3) == Some(2);
+    // ⑦ 右键按下沿队列与左键队列互不消费；取走即清。
+    #[cfg(feature = "ps2-mouse")]
+    let ok_rclick = {
+        use crate::input::mouse::{
+            has_click, has_right_click, inject_click, inject_right_click, take_click,
+            take_right_click,
+        };
+        let _ = take_click();
+        let _ = take_right_click();
+        inject_click(11, 22);
+        inject_right_click(33, 44);
+        let sep = has_right_click() && has_click();
+        let r1 = take_right_click() == Some((33, 44)) && !has_right_click();
+        let l1 = has_click() && take_click() == Some((11, 22));
+        let r2 = take_right_click().is_none();
+        sep && r1 && l1 && r2
+    };
+    #[cfg(not(feature = "ps2-mouse"))]
+    let ok_rclick = true;
     let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
         && hit_l && hit_r && hit_edge_l && hit_edge_r && hit_top
         && tc_l && tc_r && tc_out && tc_body
         && tab_ok && rtab_ok && ctl_plus && ctl_chev && ctl_plus_r && ctl_chev_r
         && ctl_tab && ctl_xclose && ctl_nowin && menu_x && menu_hit
-        && menu_y_low && menu_hit_low;
+        && menu_y_low && menu_hit_low
+        && ok_nested && ok_selected && ok_remove && ok_nested_tiny
+        && ok_strip && ok_tabhit && ok_ctrls && ok_ctx && ok_rclick;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} ⇒ {}",
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 右键菜单={} 右键队列={} ⇒ {}",
         ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_edge_l, hit_edge_r, hit_top,
         tc_l, tc_r, tc_out, tc_body, ctl_plus, ctl_chev, ctl_plus_r, ctl_chev_r,
         tab_ok, rtab_ok, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit,
-        menu_y_low, menu_hit_low, ok
+        menu_y_low, menu_hit_low, ok_nested, ok_selected, ok_remove, ok_nested_tiny,
+        ok_strip, ok_tabhit, ok_ctrls, ok_ctx, ok_rclick, ok
     );
     ok
 }
