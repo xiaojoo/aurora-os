@@ -42593,3 +42593,5 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
   WSL cargo 编译 0 warning。
 - 未验证：推送后 GitHub s1 qemu-smoke/static-gates 实跑结果；grind #7（50606842393@6e80b9d）未完；Windows TCG 下未重跑；
   真机 M7 0/51 与生产钥匙/拒启仍 blocked-external。索引未更新（AOCI MCP 本会话不可用）。
+
+- CI 复验（2026-12-20 推送后）：`cb2ba2e` 的 s1 run **50612765592** `static-gates-linux` **success**、`qemu-smoke` **success**（normal `判定=PASS` rc=33 40.5s ELF `86544fd7f133` ktests 110/110；negative FAIL rc=35、overflow EXCEPTION rc=39 符合），`host-tests`/`kernel-check`/`mutation`/`repro-*` 均 success；`miri`/`fuzz (*)`/`qemu-matrix` 查询时 in_progress。`01f575b` 的 run **50610794056** `static-gates-linux` success（ok_count 55 修正生效），`qemu-smoke` 因不含本修复仍 failure。
