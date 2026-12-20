@@ -903,6 +903,8 @@ fn t_release_host_lifetime() -> bool {
     }
     sched::REAP_YIELD_PROBE.store(0, Ordering::Release);
     sched::REAP_YIELD_HIT.store(false, Ordering::Release);
+    sched::REAP_PROBE_HOST.store(usize::MAX, Ordering::Release);
+    sched::REAP_HOST_EXIT_DONE.store(false, Ordering::Release);
     HOST_RACE_ENTERED.store(false, Ordering::Release);
     HOST_RACE_RESUMED.store(false, Ordering::Release);
     HOST_RACE_GO.store(false, Ordering::Release);
@@ -947,8 +949,10 @@ fn t_release_host_lifetime() -> bool {
         }
         HOST_RACE_RESUMED.load(Ordering::Acquire)
     });
+    let released = sched::REAP_HOST_EXIT_DONE.load(Ordering::Acquire);
     sched::REAP_YIELD_PROBE.store(0, Ordering::Release);
     sched::REAP_YIELD_HIT.store(false, Ordering::Release);
+    sched::REAP_PROBE_HOST.store(usize::MAX, Ordering::Release);
     let _ = sched::terminate_task(host);
     let _ = sched::terminate_task(victim);
     let drained = crate::ktests::common::drain_reap_for(host);
@@ -963,10 +967,20 @@ fn t_release_host_lifetime() -> bool {
     // terminate 会成功（host_terminated=true），但已经是持袋期之后。resumed=true 本身就是
     // 「宿主在持袋期间没被杀、自己恢复并走完出口」的见证（被杀成 Free 的任务不会再写它），
     // 所以判据不再要求 !host_terminated；未恢复就杀仍会被 resumed=false 挡住。
-    let ok = entered && resumed && drained && f1 == f0 && va1 == va0 && st1 == st0;
+    //
+    // 2026-12-20（run 50608482417，KVM 四核确定性复现 host-race resumed=false host_terminated=true）：
+    // resumed 这个见证**本身有时序窗**——宿主在 release_host_exit 把 release_depth 降到 0 之后、
+    // 返回到用例代码写 RESUMED 之前，tick 在 RUNQ 释放那一刻抢占它并换到 BSP；BSP 的
+    // terminate_task(host) 看到 depth==0（pending 也未置位）就直接成功标 Free（frame=0），
+    // 宿主再也不被调度，resumed 永远不置位。这不是持袋期被杀：清理已全部走完（袋已 drop、
+    // kstack 字段已清、depth 归零）。判据改为读 `REAP_HOST_EXIT_DONE`（由 release_host_exit
+    // 在探针宿主的 depth 归零时置位）作为"走完出口"的见证；`resumed` 只留在日志里作参考。
+    // 负样本：去掉 terminate_task 的 release_depth 延迟闸 → 宿主在探针 yield 处（depth=1）被标
+    // Free → 永远到不了 release_host_exit → released=false（且回收泄漏），判红。
+    let ok = entered && released && drained && f1 == f0 && va1 == va0 && st1 == st0;
     crate::log_info!(
-        "host-race: entered={} host_terminated={} resumed={} drained={} free{}->{} va{}->{} stack{}->{}",
-        entered, host_terminated, resumed, drained, f0, f1, va0, va1, st0, st1
+        "host-race: entered={} host_terminated={} resumed={} released={} drained={} free{}->{} va{}->{} stack{}->{}",
+        entered, host_terminated, resumed, released, drained, f0, f1, va0, va1, st0, st1
     );
     if !ok {
         crate::log_fatal!("host-race: 持袋宿主未恢复或回收不成立，判定不成立");

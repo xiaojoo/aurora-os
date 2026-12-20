@@ -933,7 +933,15 @@ pub(crate) static REAP_YIELD_PROBE: AtomicUsize = AtomicUsize::new(0);
 // 主线程必须等这个信号再 terminate_task(host)，否则会抢在宿主进 release_owned
 // 之前把宿主标 Free（KVM/多核下实测偶发 host-race: resumed=false）。
 pub(crate) static REAP_YIELD_HIT: AtomicBool = AtomicBool::new(false);
-
+// 探针命中的宿主下标（只由 ktest 驱动的探针写；`release_host_exit` 用它认出"是哪个宿主"）。
+pub(crate) static REAP_PROBE_HOST: AtomicUsize = AtomicUsize::new(usize::MAX);
+// 探针宿主已经走完 `release_host_exit`（release_depth 归零）的见证。
+// 为什么不能拿用例里的 `HOST_RACE_RESUMED` 当判据：宿主在 `release_host_exit` 把 depth
+// 降到 0 之后、返回到用例代码存 RESUMED 之前，可能被 tick 在抢占点上合法换下
+// （此时 depth 已是 0、pending 未置位），随后 BSP 的 `terminate_task(host)` 会直接
+// 成功把它标成 Free（frame=0，不再被调度）——KVM 四核确定性复现（run 50608482417）。
+// 判据要证的是"持袋期没被杀、清理出口走完"：depth 归零这一刻本身就是见证。
+pub(crate) static REAP_HOST_EXIT_DONE: AtomicBool = AtomicBool::new(false);
 
 pub fn release_owned_stats() -> (u64, u64) {
     (
@@ -956,12 +964,17 @@ fn release_host_enter() -> usize {
 
 fn release_host_exit(host: usize) {
     let cpu = cpu_of(host);
-    let pending = {
+    let (pending, zero) = {
         let mut s = rq(cpu);
         let task = &mut s.tasks[slot_of(host)];
         task.sub_release_depth();
-        task.release_depth() == 0 && task.take_termination_pending()
+        let zero = task.release_depth() == 0;
+        (zero && task.take_termination_pending(), zero)
     };
+    // 持袋期到此结束：先记见证，再兑现待办（兑现里可能把自己标 Free / 置抢占牌）。
+    if zero && host == REAP_PROBE_HOST.load(Ordering::Acquire) {
+        REAP_HOST_EXIT_DONE.store(true, Ordering::Release);
+    }
     if pending {
         let _ = terminate_task(host);
         mark_need(cpu);
@@ -1045,6 +1058,7 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
     // 不是宿主自己。看谁在执行，才能保证探针命中的是宿主栈上的这笔释放。
     let probe_target = current_of(cpu) + 1;
     if REAP_YIELD_PROBE.compare_exchange(probe_target, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        REAP_PROBE_HOST.store(current_of(cpu), Ordering::Release);
         REAP_YIELD_HIT.store(true, Ordering::Release);
         yield_now();
     }

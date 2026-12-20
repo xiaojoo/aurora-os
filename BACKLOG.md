@@ -42559,3 +42559,37 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
   非本轮调度改动引入，未改基线、不宣称本地全绿。
 - 夹具：本提交补纳 `aurora.py` 重建的 14 个 `kernel/fixtures/*.elf`（`0f34a91` 后漏提交）。
 - 未验证：KVM CI 复验待新 campaign；`t_syncprobe` HANG 未在 KVM 逐事件定因；真机/并发/长压/掉电未验证。索引未更新（AOCI MCP 不可用）。
+
+## §五十二（2026-12-20）发版收口三连：syzkaller 行尾哈希 + 发布文案刷新 + notify 用时偏离裁决 C + QEMU 冒烟 host-race 判据窗
+
+- ① `check-syzkaller-desc` 行尾哈希（`418f143`）：`tools/syzkaller/syz_check.py` 与 `tools/gen_syzkaller_numbers.py`
+  先对 `kernel/src/sched/user.rs` 做 CRLF→LF 规范化再算 sha256；`aurora_numbers.txt` 头 `# sha256: b66baf1a…`，96 条；
+  `test_syzkaller_desc.py` 扩至 13 条。Linux CI 实测其余 55 道门禁全 ok（唯二 FAIL 为无 nofloat 镜像）。
+- ② 发布清单/证据页过期文案（`1d4b6ea`）：`docs/release/RELEASE-CHECKLIST.md` 只改 REQ-201/302/303/401/504/603 文案不动勾选；
+  `docs/release/evidence/REQ-201-401-matrix.md` 追加 2026-12-20 补记（126 符合 / 1 不符合，唯一红=变体用时偏离）。
+- ③ `block-notify,fault-notify-panic-fatal` 3.56x 用时 定因（`604968d`）：不是变慢，是该注入档把退出码 3 当内核 fatal
+  （qemu-exit=39，判定 EXCEPTION），触发用例 `t_block_notify_ring3` 在 killer 链表的位置决定本跑 ktest 条数
+  （实测每条 0.109–0.116 s：run-275020 5.2s/47 条、run-275152 18.1s/166 条、run-275290 17.5s/151 条；同链 block-notify
+  全表 19.4s/173 条=0.112 s/条）⇒ 链接顺序漂移，不是性能回归。修法（`tools/aurora.py`）：抽出
+  `perf_skip_reason` / `perf_find_deviations`（`_SLOW_ABS=3.0`、`_SLOW_REL=2.0`、`_EXPECT_HANG_VARIANTS`），
+  裁决 C 对本链判定集合仅为 `{"EXCEPTION"}` 的注入变体跳过并打印理由（混合判定不跳过）；新增 `tools/test_perf_verdict.py`
+  11 例（纯 EXCEPTION 跳过、混合/其他判定不跳过、缺样本不跳过、跳过时慢 PASS 仍红、3.0x 边界、相对阈值、基线不足），
+  `check_perf_compare` 同时跑两套自测（8+11）。变异证红：`if verdicts == {"EXCEPTION"}` 改 `if False and …` → 3 failed，
+  还原复绿。`check` **57/57**（`build/check-perffix-2.log`）。另 `01f575b`：`.github/workflows/s1.yml` static-gates 期望
+  ok_count 54→55（57 门禁 − 2 道 nofloat）。
+- ④ qemu-smoke `t_release_host_lifetime` 在 Linux KVM 确定性红（run 50608482417/50608094430，WSL KVM 本地复现）：
+  现场 `host-race: entered=true host_terminated=true resumed=false drained=true free105353->105353 va22->22 stack24->24`。
+  调试（WSL 副本，`dbg-ring` 内存事件环，不写串口）还原：宿主在探针 yield 处 depth=1 被换下→恢复后走完 `drop(bag)`、
+  清 kstack 字段、`release_host_exit` 把 depth 降到 0、pending=false；在它返回用例代码写 `RESUMED` 之前，tick 于 RUNQ
+  释放处抢占并换到 BSP，BSP 的 `terminate_task(host)` 看到 depth==0 直接成功标 Free（frame=0），宿主不再被调度，
+  `resumed` 永不置位。这是合法终止（清理已全部完成），不是持袋期被杀；判据 `resumed` 本身有时序窗（修复⑲/㉘ 后遗留）。
+  修法：`sched/mod.rs` 加 `REAP_PROBE_HOST`（探针命中的宿主下标）与 `REAP_HOST_EXIT_DONE`（该宿主 `release_host_exit`
+  depth 归零时置位，先记见证再兑现 pending）；`t_release_host_lifetime` 的 ok 改用 `entered && released && drained && 基线`
+  （`resumed` 只留日志），清理探针状态两处补 `REAP_PROBE_HOST=usize::MAX`。读数（WSL KVM 4 核，`--accel kvm` 默认 normal 档）：
+  修后 run-188/189/190/193 **PASS rc=33**（ELF `0563580da49b`，`host-race: entered=true host_terminated=true resumed=false
+  released=true drained=true`，ktests 110/110）；负样本（临时禁用 `REAP_HOST_EXIT_DONE.store`）run-192 **FAIL rc=35**，
+  `released=false`、110/109 failed=1，还原复绿（同 ELF）。另一变异（禁用 `release_depth` 延迟闸）run-191 仍 PASS：
+  本时序下 BSP 的 terminate 发生在 depth 归零之后，该闸未被触发，如实记“未证红”。`check` 57/57（`build/check-hostrace-1.log`），
+  WSL cargo 编译 0 warning。
+- 未验证：推送后 GitHub s1 qemu-smoke/static-gates 实跑结果；grind #7（50606842393@6e80b9d）未完；Windows TCG 下未重跑；
+  真机 M7 0/51 与生产钥匙/拒启仍 blocked-external。索引未更新（AOCI MCP 本会话不可用）。
