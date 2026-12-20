@@ -133,7 +133,7 @@ fn t_fb_pattern() -> bool {
     use crate::display::frame::{Frame, FrameError};
 
     // 用例自足（AGENTS.md）：`.ktests` 顺序由链接器决定，不假设别人已经 init 过。
-    let f = match Frame::init() {
+    let mut f = match Frame::init() {
         Ok(f) => f,
         Err(FrameError::NotProvided) => {
             crate::log_fatal!("fb: 判据不成立 没有帧缓冲（启动信息没给）");

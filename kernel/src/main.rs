@@ -427,6 +427,7 @@ fn stage_fbcon_tail(total: usize, failed: usize, table_invalid: bool) {
     // 被一张测试图案盖掉、并且从此再也不刷新（终端就没法用了）。
     #[cfg(feature = "fbcon-live")]
     {
+        let _ = (total, failed, table_invalid);
         crate::log_info!("fbcon-live: 终端模式 ⇒ 跳过测试图案与冻结闸门（画面交给实时重画）");
     }
     #[cfg(not(feature = "fbcon-live"))]
@@ -560,9 +561,9 @@ fn stage_framebuffer() {
     #[cfg(feature = "fbcon-live")]
     {
         crate::log_info!("frame: 终端模式 ⇒ 不画测试图案（几何与地址仍然照报）");
-        return;
     }
     #[cfg(not(feature = "fbcon-live"))]
+    {
     if let Err(e) = f.draw_test_pattern() {
         crate::log_warn!("frame: 画图案失败 —— {:?}", e);
         return;
@@ -584,8 +585,7 @@ fn stage_framebuffer() {
         pts.len(),
         bad
     );
-
-
+    }
 }
 
 /// Stage2a/2b：页表接管后的内存统计与内核堆。
@@ -1382,6 +1382,12 @@ fn run_ktests_and_finish() -> ! {
     // "返回 prev 让 Done 任务永远占着 CPU"，而是切到 idle ⇒ reap 收得到那个槽（ADR-051）。
     let idle_ok = sched::init_idle();
     crate::log_info!("sched idle: 登记={} 下标={}", idle_ok, sched::idle_of(cpu::BSP_SLOT));
+    #[cfg(feature = "live-iso")]
+    {
+        live_boot();
+    }
+    #[cfg(not(feature = "live-iso"))]
+    {
     // P3a-2 的收尾不变量：**用例跑完时，任何在线 CPU 都不许留下"没登记的"可运行任务，
     // 也不许留下阻塞任务**。豁免只给启动路径显式登记的常驻工人（`finish_sweep` 的注释）。
     // 为什么这条值得当判据：残留的 ring3 自旋任务会让任何"关窗口让出"或"停掉唯一
@@ -1439,6 +1445,30 @@ fn run_ktests_and_finish() -> ! {
     });
     crate::log_info!("ktests: total={} passed={} failed={} table_invalid={}", s.total, s.passed, s.failed, s.table_invalid);
     verdict_and_exit(s)
+    }
+}
+
+/// beta ISO/实机产品档入口：跳过仅供 QEMU 判定矩阵使用的 ktests，直接进入多会话桌面。
+///
+/// 必须与 `live-iso = ["wm", "resident-init"]` 同开：帧缓冲、键鼠与图形终端在
+/// `kmain` 前面的 Stage 已经初始化完毕，本函数只负责起 0/1 号 shell 会话并进入
+/// 常驻重画循环。默认档与既有测试档在 `#[cfg]` 下整段不编译，串口契约不变。
+#[cfg(feature = "live-iso")]
+fn live_boot() -> ! {
+    crate::log_info!("live-iso: beta 产品档：跳过 ktests，直接进入多会话桌面");
+    let init_task = stage_init_user(0);
+    SESSION_TASK[0].store(init_task.unwrap_or(0), Ordering::Relaxed);
+    #[cfg(feature = "multisession")]
+    {
+        let second = stage_init_user(1);
+        SESSION_TASK[1].store(second.unwrap_or(0), Ordering::Relaxed);
+        crate::log_info!("multisession: 第二个会话 任务={:?}", second);
+    }
+    stage_fbcon_tail(0, 0, false);
+    crate::log_info!("live-iso: 会话已启动 主会话={:?} ⇒ 进入常驻桌面", init_task);
+    park_until_init_exits(init_task);
+    crate::log_info!("live-iso: 会话已收工，系统停机");
+    crate::arch::x86_64::trap::halt_forever()
 }
 
 /// `ktest::run_all` 返回之后的全部收尾：读数、判定、交付退出码。
@@ -1864,7 +1894,7 @@ fn park_until_init_exits(init: Option<usize>) {
             }
         }
     }
-    #[cfg(feature = "a3-shell")]
+    #[cfg(all(not(feature = "resident-init"), feature = "a3-shell"))]
     {
         // A3 验收档：shell 跑完 argv 里那条命令就自己 exit，这里等它收工再交付判定。
         // 窗口给足：一次 `run` 要读卷上 17 KiB（AHCI 逐扇区，遇"发射被吞"还会恢复重发）
@@ -3082,7 +3112,7 @@ impl LiveTerm {
     fn bar_hover(&mut self, old: Option<u8>, new: Option<u8>) {
         #[cfg(feature = "ps2-mouse")]
         self.ptr_erase();
-        let (_, tabs, active, _) = self.layout();
+        let (_, _tabs, active, _) = self.layout();
         let open = (0..crate::serial::SESSIONS).filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
         self.term.bar_hover(&self.frame, open, active, old, new, self.unread_mask(active), self.ctrl_hover, self.close_hover);
         // 条刚被重画 ⇒ 指针保存的旧底作废，否则下一次移动把旧像素贴回 `+`/`∨` 上。
@@ -3196,7 +3226,7 @@ impl LiveTerm {
     fn menu_rows(&mut self, old: Option<u8>, new: Option<u8>) {
         #[cfg(feature = "ps2-mouse")]
         self.ptr_erase();
-        let (_, tabs, _, _) = self.layout();
+        let (_, _tabs, _, _) = self.layout();
         let open = (0..crate::serial::SESSIONS).filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
         let (rows, _, nrows) = self.menu_state();
         if let Some(o) = old {
@@ -3360,7 +3390,7 @@ impl LiveTerm {
         let st = (0..crate::serial::SESSIONS).filter(|i| session_open(*i)).fold(0u8, |m, i| m | (1u8 << i));
         if st != self.open_mask {
             self.open_mask = st;
-            let (_, tabs, active, _) = self.layout();
+            let (_, _tabs, active, _) = self.layout();
             self.bar_only(active);
             if self.menu {
                 self.menu_only();

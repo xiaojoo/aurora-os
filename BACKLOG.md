@@ -42630,3 +42630,43 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
   构建改写过的 14 个 `kernel/fixtures/*.elf` 已 `git checkout --` 还原。
 - 未验证：推送后 GitHub s1 `qemu-matrix` / 20 次 grind 复验；本地全量 `aurora.py test` 127 行未重跑；
   真机 0/51、生产钥匙/拒启仍 blocked-external。索引未更新（AOCI MCP 本会话不可用）。
+
+
+## §五十四（2026-12-20）beta ISO 打包：wm 组合编译修复 + live-iso 免 ktests 桌面档
+
+- 需求：打一个 beta ISO 给用户在 VMware Workstation Pro 里启动查看。仓库只有 `build/aurora.img`
+  GPT/FAT16 ESP 镜像链，没有 ISO 生成器；WSL 临时安装 `xorriso 1.5.6`，用 Limine 11.4.1 的
+  `limine-bios-cd.bin` / `limine-uefi-cd.bin` / `limine-bios.sys` / `EFI/BOOT/BOOTX64.EFI`
+  生成 BIOS+UEFI 混合 El Torito ISO。
+- 首次真实编译 `wm` 组合暴露旧欠账：`kernel/src/ktests/display/mod.rs` 的 `t_fb_pattern`
+  在 `fbcon-live` 下调用 `f.enable_double_buffer()` 但 `f` 非 `mut`（E0596，`wm` 档无法编译）；
+  另有 8 条警告（`stage_framebuffer`/`stage_fbcon_tail` 的 fbcon-live 早返回不可达与未用参数、
+  `park_until_init_exits` 的 a3-shell 分支在 resident-init 下不可达、三处未用 `tabs`）。
+  修复：`let mut f`；`fbcon-live` 分支只保留日志、图案体整体放进 `not(fbcon-live)`；
+  `stage_fbcon_tail` 消费参数；`a3-shell` 等待分支改为 `all(not(resident-init), feature=a3-shell)`；
+  三处 `tabs` 改 `_tabs`。`live-iso` 与 `wm,resident-init` 0 warning，默认档 0 warning。
+- 新增 `kernel/Cargo.toml` 特性 `live-iso = ["wm", "resident-init"]`：`live-iso` 档在
+  `run_ktests_and_finish` 中直接调用 `live_boot()`，跳过仅供 QEMU 判定矩阵使用的 ktests，
+  起 0/1 号交互 shell 会话并进入 `park_until_init_exits` 的常驻重绘桌面。
+  默认档与既有测试档由 `#[cfg]` 隔离，构建产物与串口契约不变。这样做是因为 ISO 单独启动时
+  无 AHCI 状态盘，跑 ktests 会在 `t_boot_guard`/`t_state_store` 等磁盘用例失败并 panic；
+  带 AHCI 数据盘虽可跑通大部分用例，但 `t_kbd_inject` 依赖 QEMU 宿主机注入按键，仍会判 FAIL。
+- 打包产物：`build/release/Aurora-OS-beta-20261220.iso`（约 37 MiB，
+  sha256 `bf9af7dbc1fa23b59a4fee1e2eebc12771f47f824c8e7b0e00a43b49343df38c`，卷标 `AuroraOS_BETA`）。
+  ISO 内含 `/EFI/BOOT/BOOTX64.EFI`、`/boot/aurora.bin`（`live-iso` ELF，sha256
+  `6a03d936de0901f6911dda06fb82d372bdb1af968d99f3a8d0ffaf359084511f`）、`/limine.conf`、
+  Limine CD 引导文件。该目录被 `.gitignore` 的 `/build/` 忽略，不入库。
+- 验证（WSL KVM QEMU q35 + OVMF UEFI，**不挂任何磁盘**）：25s 串口读到
+  `live-iso: beta 产品档：跳过 ktests，直接进入多会话桌面`、`aurora@os:~$`、
+  `multisession: 第二个会话 任务=Some(3)`、`live-iso: 会话已启动 主会话=Some(2) ⇒ 进入常驻桌面`，
+  `fbcon-live: 帧=256/512` 持续重绘，无 panic；QMP `screendump` 截图确认 1280x800 画面有
+  会话1/会话2 标签、最小化/最大化/关闭按钮、`aurora@os:~$` 提示符与鼠标指针；QMP `send-key`
+  发送 `h e l p ret` 后串口与截图均出现 `commands: help`，证明 PS/2 键盘→console→shell 通路。
+- Legacy BIOS：QEMU SeaBIOS 下能进 Limine 与内核，但在 `phys_alloc_above: 找不到 order=8
+  连续块` → `boot-invalid: va res bootstrap failed`（1G/2G/4G 均复现），未修复，记已知限制；
+  VMware 虚拟机需选 UEFI 固件。VMware Workstation Pro 本体尚未实跑验证。
+- 门禁：Windows `python tools/aurora.py check` 56/57 ok、0 warning，唯一 FAIL 为
+  `check-assembly-fresh`（Windows `target/x86_64-unknown-none/debug` 既有旧产物与入库夹具大小不一致，
+  本轮未改 `kernel/fixtures/*.elf`；属本机环境既有项）；全量 `aurora.py test` 矩阵本轮未重跑。
+- 未验证：VMware Workstation Pro 内启动/键鼠/显示；真机 M7 0/51、生产钥匙/拒启仍 blocked-external；
+  索引未更新（AOCI MCP 本会话不可用）。
