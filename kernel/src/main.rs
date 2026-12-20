@@ -1880,7 +1880,7 @@ fn park_until_init_exits(init: Option<usize>) {
                             crate::log_info!("新建: 会话 {} 起来了 任务={}", slot, n);
                             // 新会话正文必须整窗重画一次（增量路径会漏掉新横幅）。
                             if let Some(t) = live.as_mut() {
-                                t.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false);
+                                t.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, false);
                             }
                             force_repaint = true;
                         }
@@ -2795,7 +2795,7 @@ struct LiveTerm {
     /// 上百毫秒），而指针与光标每秒要动好几次；只要这一格没变就**不重画正文**。
     /// (会话号, 该会话环里累计字节, 该会话环里的换行数, 标签数, 活动标签)
     /// —— 换行数是"整窗 vs 只画输入行"的分水岭；最后一格是版面（S6t：标签条 ⇄ 浮窗）。
-    sig: (u8, usize, u64, u64, u64, bool),
+    sig: (u8, usize, u64, u64, u64, bool, u64, bool),
     /// 光标（下划线）**现在**画在哪一格；`None` = 现在是灭的一相。
     caret: Option<(u64, u64)>,
     /// 下一相光标该在哪一格（整窗重画时由 `redraw_window` 交回来）。
@@ -2834,6 +2834,10 @@ struct LiveTerm {
     /// "参考图最显眼的那一条没了"的直接原因。
     #[cfg(feature = "wm")]
     float: bool,
+    /// 多会话平铺分屏方向：false = 左右屏（默认），true = 上下屏。
+    tile_stack: bool,
+    /// 上一拍是否处于平铺分屏版面：从分屏退回单正文时要整屏刷底，清掉旧窗格。
+    last_tiled: bool,
     /// #58：指针停在哪一个标签上（`None` = 不在标签条目上）。**画与命中共用这一格**。
     hover: Option<u8>,
     /// #58：`∨` 下拉开着吗、指针停在第几行。
@@ -2894,7 +2898,7 @@ impl LiveTerm {
         frame.present();
         Some(Self {
             frame, term,
-            sig: (u8::MAX, usize::MAX, u64::MAX, 0, 0, false),
+            sig: (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, false),
             caret: None,
             caret_at: None,
             ptr: None,
@@ -2934,6 +2938,8 @@ impl LiveTerm {
             zsig: (u8::MAX, [0; crate::serial::SESSIONS]),
             #[cfg(feature = "wm")]
             float: false,
+            tile_stack: false,
+            last_tiled: false,
             #[cfg(feature = "wm")]
             desk: (u64::MAX, false, 0),
             #[cfg(feature = "wm")]
@@ -2960,15 +2966,11 @@ impl LiveTerm {
                 crate::log_info!("菜单: 切到会话 {} ⇒ 关", s);
             }
             0x10 => {
-                #[cfg(feature = "wm")]
-                {
-                    self.float = !self.float;
-                    self.zsig = (u8::MAX, [0; crate::serial::SESSIONS]);
-                    self.sigw = [(usize::MAX, usize::MAX); crate::serial::SESSIONS];
-                    crate::log_info!("菜单: 浮窗版面={} ⇒ 关", self.float);
-                }
-                #[cfg(not(feature = "wm"))]
-                crate::log_info!("菜单: 本档没有浮窗版面");
+                // 多会话平铺分屏方向：左右屏 ⇄ 上下屏（平分视口，余数格前补）。
+                self.tile_stack = !self.tile_stack;
+                self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
+                self.caret_at = None;
+                crate::log_info!("菜单: 分屏方向={} ⇒ 关", if self.tile_stack { "上下" } else { "左右" });
             }
             0x11 => {
                 // **新建**：只发请求，真正的 spawn 在 park 里（单一所有者）。
@@ -3023,7 +3025,7 @@ impl LiveTerm {
         SET_PENDING.store(crate::serial::session_limit() as u8, Ordering::Relaxed);
         SET_CLOSED.store(true, Ordering::Release);
         // 下一拍整窗重画（页面盖掉的正文/标签条全部回来）。
-        self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false);
+        self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
         self.open_mask = u8::MAX;
         self.caret = None;
         self.ptr = None;
@@ -3194,7 +3196,11 @@ impl LiveTerm {
                 pos += 1;
             }
         }
-        rows[n] = MenuRow { label: "浮窗版面", hint: "", dim: false };
+        rows[n] = MenuRow {
+            label: if self.tile_stack { "分屏: 上下" } else { "分屏: 左右" },
+            hint: "平分视口",
+            dim: false,
+        };
         act[n] = 0x10;
         n += 1;
         // "新建 shell"：上限内还有空格就可用；占满就置灰并如实报容量墙。
@@ -3223,6 +3229,18 @@ impl LiveTerm {
         // S12：先把指针 restore 回来再重画面板——否则指针在条里时，面板重画不覆盖条，残影留着。
         #[cfg(feature = "ps2-mouse")]
         self.ptr_erase();
+        // 平铺分屏：面板盖住的是多个窗格，旧单窗 `redraw_rows_range` 会把别的窗格写花；
+        // 直接按当前分屏整帧重画回离屏 buffer（不 present，交给调用方这一拍统一上屏）。
+        {
+            let (sid, tabs, _, chrome) = self.layout();
+            if let Some(rects) = self.tiled_rects(tabs, chrome) {
+                let (cc, cr) = self.tiled_frame(sid, tabs, &rects);
+                self.caret = None;
+                self.caret_at = if cr != 0 { Some((cc, cr)) } else { None };
+                self.ptr = None;
+                return;
+            }
+        }
         let cols = self.term.dims().0;
         let (_, tabs, _, _) = self.layout();
         let (_, my, n) = crate::fbcon::menu_rect(cols, tabs, self.menu_state().2 as u64);
@@ -3325,6 +3343,89 @@ impl LiveTerm {
         (sid, tabs, active, chrome)
     }
 
+    /// 平铺分屏几何：非浮窗、普通三态、≥2 个存活会话且每个窗格都能放下时返回矩形表。
+    fn tiled_rects(
+        &self,
+        tabs: u64,
+        chrome: crate::fbcon::Chrome,
+    ) -> Option<[Option<crate::fbcon::WinRect>; crate::serial::SESSIONS]> {
+        #[cfg(feature = "wm")]
+        let is_float = self.float;
+        #[cfg(not(feature = "wm"))]
+        let is_float = false;
+        if is_float || chrome != crate::fbcon::Chrome::Normal || tabs.count_ones() < 2 {
+            return None;
+        }
+        let (cols, rows) = self.term.dims();
+        let rects = crate::fbcon::tile_rects(cols, rows, tabs, self.tile_stack);
+        let ok = (0..crate::serial::SESSIONS)
+            .all(|i| (tabs >> i) & 1 == 0 || rects[i].is_some());
+        if ok { Some(rects) } else { None }
+    }
+
+    /// 分屏内容签名：所有存活会话的累计字节/换行数混成一个 u64，任何窗格变化都能触发重画。
+    fn tile_hash(&self, tabs: u64) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for i in 0..crate::serial::SESSIONS {
+            if (tabs >> i) & 1 == 0 {
+                continue;
+            }
+            let t = crate::serial::mirror_total_sid(i) as u64;
+            let n = crate::serial::mirror_newlines_sid(i) as u64;
+            h ^= ((i as u64) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ t.rotate_left(17)
+                ^ n.rotate_left(41);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// **多会话平铺分屏**：清屏后重画顶部标签条，再按等分矩形为每个存活会话画窗格标题与正文。
+    /// 只有聚焦窗格交回光标（已换算成根终端/屏幕绝对格坐标）。
+    fn tiled_frame(
+        &mut self,
+        active_sid: usize,
+        tabs: u64,
+        rects: &[Option<crate::fbcon::WinRect>; crate::serial::SESSIONS],
+    ) -> (u64, u64) {
+        use crate::fbcon::Term;
+        const NAMES: [&str; 4] = ["会话1", "会话2", "会话3", "会话4"];
+        self.term.clear(&self.frame);
+        self.term.tab_bar(
+            &self.frame,
+            tabs,
+            active_sid as u64,
+            self.hover,
+            0,
+            self.ctrl_hover,
+            self.close_hover,
+        );
+        let mut caret = (0u64, 0u64);
+        let mut pos = 0usize;
+        for i in 0..crate::serial::SESSIONS {
+            if (tabs >> i) & 1 == 0 {
+                continue;
+            }
+            let Some(r) = rects[i] else { continue };
+            let focused = i == active_sid;
+            let label = NAMES[pos.min(NAMES.len() - 1)];
+            if let Some(t) = Term::at(&self.frame, r.x, r.y, r.cols, 1) {
+                t.paint_pane_title(&self.frame, label, focused);
+            }
+            if let Some(b) = r.body() {
+                if let Some(t) = Term::at(&self.frame, b.x, b.y, b.cols, b.rows) {
+                    let (cc, cr) = crate::fbcon::redraw_pane(&t, &self.frame, b.rows as usize, i);
+                    if focused {
+                        caret = (b.x + cc, b.y + cr);
+                    }
+                }
+            }
+            pos += 1;
+        }
+        self.paints.0 += 1;
+        caret
+    }
+
     fn repaint(&mut self) {
         self.sync_sessions();
         // 设置页是整屏模态：终端正文/标签条这一拍一个字都不画（画面归页面）。
@@ -3354,7 +3455,8 @@ impl LiveTerm {
         // **悬停、面板选中行、面板开没开都不进签名**：它们只影响标签条那一行 / 面板那一块。
         // 进签名就等于"每动一下整屏重画一次"——用户实测的闪烁就是这个。
         // 面板开/关改由 `tick` 的局部绘制（`menu_only` / `menu_erase`）负责。
-        let sig = (sid as u8, total, nl as u64, tabs, active, lay);
+        let thash = self.tile_hash(tabs);
+        let sig = (sid as u8, total, nl as u64, tabs, active, lay, thash, self.tile_stack);
         // S6t：**浮窗里"只改 z 序/桌面"的点击不会动内容签名**，只看 `sig` 的话置顶永远
         // 不生效（实测：点 win0 标题后 base 与 raised 只差 120 个像素=光标与指针，
         // 而点关闭之后差 38610——因为关闭顺带改了内容）。所以把浮窗的脏判定也接进这一格。
@@ -3366,12 +3468,17 @@ impl LiveTerm {
             // 先把指针的像素还回去（它盖住的那 77 个像素是上一帧的背景）；
             // 整窗重画也会覆盖它，但**输入行那一路只动一行**——行外的指针必须自己擦。
             self.ptr_erase();
+            let tiled_now = self.tiled_rects(tabs, chrome);
             let incremental = !chrome_changed
+                && tiled_now.is_none()
+                && !self.last_tiled
                 && self.sig.0 == sid as u8
                 && self.sig.2 == nl as u64
                 && self.sig.1 != usize::MAX
                 && self.sig.3 == tabs
-                && self.sig.5 == lay;
+                && self.sig.5 == lay
+                && self.sig.6 == thash
+                && self.sig.7 == self.tile_stack;
             #[cfg(feature = "wm")]
             let (cc, cr) = if self.float {
                 self.wm_frame()
@@ -3381,10 +3488,26 @@ impl LiveTerm {
                     self.term.clear(&self.frame);
                     self.desk = (u64::MAX, false, 0);
                 }
-                self.tabbed_frame(incremental, sid, tabs, active, chrome, rows)
+                if let Some(rects) = tiled_now {
+                    self.tiled_frame(sid, tabs, &rects)
+                } else {
+                    // 从平铺分屏退回单正文：旧窗格标题/正文不在单窗重画范围内，先整屏刷底。
+                    if self.last_tiled {
+                        self.term.clear(&self.frame);
+                    }
+                    self.tabbed_frame(incremental, sid, tabs, active, chrome, rows)
+                }
             };
             #[cfg(not(feature = "wm"))]
-            let (cc, cr) = self.tabbed_frame(incremental, sid, tabs, active, chrome, rows);
+            let (cc, cr) = if let Some(rects) = tiled_now {
+                self.tiled_frame(sid, tabs, &rects)
+            } else {
+                if self.last_tiled {
+                    self.term.clear(&self.frame);
+                }
+                self.tabbed_frame(incremental, sid, tabs, active, chrome, rows)
+            };
+            self.last_tiled = tiled_now.is_some();
             if self.menu {
                 let (rows, _, nrows) = self.menu_state();
                 self.term.menu_panel(&self.frame, tabs, &rows[..nrows], self.menu_hover);
@@ -3517,16 +3640,25 @@ impl LiveTerm {
         {
             // **首次观察即视为已读**：开机会话自己的横幅不该变成"未读圆点"
             // （实测：不这么做 tab1 从开机起就有一个 36 像素的点）。
-            let (_, _, active, _) = self.layout();
+            let (_, tabs, active, chrome) = self.layout();
             if !self.seen_init {
                 for i in 0..crate::serial::SESSIONS {
                     self.seen[i] = crate::serial::mirror_total_sid(i);
                 }
                 self.seen_init = true;
             }
-            let a = active as usize;
-            if a < crate::serial::SESSIONS {
-                self.seen[a] = crate::serial::mirror_total_sid(a);
+            if self.tiled_rects(tabs, chrome).is_some() {
+                // 平铺分屏里所有窗格都看得见 ⇒ 不算未读，避免标签条上出现多余的小圆点。
+                for i in 0..crate::serial::SESSIONS {
+                    if (tabs >> i) & 1 == 1 {
+                        self.seen[i] = crate::serial::mirror_total_sid(i);
+                    }
+                }
+            } else {
+                let a = active as usize;
+                if a < crate::serial::SESSIONS {
+                    self.seen[a] = crate::serial::mirror_total_sid(a);
+                }
             }
         }
         let n = FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -3611,6 +3743,23 @@ impl LiveTerm {
                 let on_win = false;
                 let hit = if on_win { crate::fbcon::Hit::Body } else { hit_bar };
                 crate::log_info!("mouse: 点击 x={} y={} 命中={}", cx, cy, hit.name());
+                // 平铺分屏：点在任意窗格（标题条或正文）上 ⇒ 聚焦该会话；马上重画让焦点条/光标换过去。
+                if !on_win && matches!(hit, crate::fbcon::Hit::Body) {
+                    if let Some(rects) = self.tiled_rects(tabs, chrome) {
+                        if let Some(i) = crate::fbcon::tile_at(&rects, cx as u64, cy as u64) {
+                            if i < crate::serial::SESSIONS && !self.closed[i]
+                                && crate::user::active_session() as usize != i
+                            {
+                                crate::user::set_active_session(i as u8);
+                                crate::log_info!("分屏: 点击窗格 {} ⇒ 聚焦", i);
+                                self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
+                                self.caret_at = None;
+                                self.repaint();
+                                return;
+                            }
+                        }
+                    }
+                }
                 // S6q 补记二：三个窗口按钮**有动作了**——但各自的口径要写清楚：
                 //   · `-` 最小化：正文整块收起（只留标签栏），再点一次恢复；
                 //   · `□` 最大化：收起标签栏、正文从第 0 行开始（多一行），再点一次恢复；
@@ -3696,7 +3845,7 @@ impl LiveTerm {
                                     request_spawn();
                                 }
                                 // 会话生命周期变化 ⇒ 作废内容签名，下一拍整窗重画（清/显正文）。
-                                self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false);
+                                self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
                             }
                         }
                         // S6t：标签条上的 `∨` **有动作了**——切换版面（标签条 ⇄ 浮窗）。
@@ -3750,7 +3899,7 @@ impl LiveTerm {
                     .fold(0u8, |m, i| m | (1u8 << i));
                 if st_now != self.open_mask && st_now != 0 {
                     ensure_active_open();
-                    self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false);
+                    self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
                     self.repaint();
                     return;
                 }

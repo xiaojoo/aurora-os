@@ -1719,6 +1719,113 @@ pub enum WinHit {
     None,
 }
 
+/// 多会话平铺分屏：窗格之间留 1 格底色缝（不占窗格面积；分隔靠标题条/底色）。
+pub const TILE_GAP: u64 = 1;
+
+/// **多会话平分视口**的几何（格坐标，正文区原点，不含顶部标签条）。
+///
+/// `open_mask` 的每一位是一个存活会话；`stacked=false` 为**左右屏**（每个会话占一列，
+/// 宽度等分）；`stacked=true` 为**上下屏**（每个会话占一行，高度等分）。余数格从前往后
+/// 各补 1 格；窗格最小要求宽 ≥ 8 格、高 ≥ 2 格（1 行标题 + ≥1 行正文），放不下时返回
+/// 全 `None`，调用方回退到单正文，不硬画半截窗格。
+pub fn tile_rects(
+    cols: u64,
+    rows: u64,
+    open_mask: u64,
+    stacked: bool,
+) -> [Option<WinRect>; crate::serial::SESSIONS] {
+    let mut out = [None; crate::serial::SESSIONS];
+    let n = (0..crate::serial::SESSIONS)
+        .filter(|i| (open_mask >> i) & 1 == 1)
+        .count() as u64;
+    if n == 0 {
+        return out;
+    }
+    if n == 1 {
+        let i = (0..crate::serial::SESSIONS)
+            .find(|i| (open_mask >> i) & 1 == 1)
+            .unwrap_or(0);
+        if cols >= 8 && rows >= 2 {
+            out[i] = Some(WinRect { x: 0, y: 0, cols, rows });
+        }
+        return out;
+    }
+    if stacked {
+        if cols < 8 {
+            return out;
+        }
+        let avail = rows.saturating_sub((n - 1) * TILE_GAP);
+        let base = avail / n;
+        let rem = avail % n;
+        if base == 0 || base + u64::from(rem > 0) < 2 {
+            return out;
+        }
+        let mut y = 0u64;
+        let mut pos = 0u64;
+        for i in 0..crate::serial::SESSIONS {
+            if (open_mask >> i) & 1 == 0 {
+                continue;
+            }
+            let h = base + u64::from(pos < rem);
+            if h < 2 {
+                return [None; crate::serial::SESSIONS];
+            }
+            out[i] = Some(WinRect { x: 0, y, cols, rows: h });
+            y += h + TILE_GAP;
+            pos += 1;
+        }
+    } else {
+        if rows < 2 {
+            return out;
+        }
+        let avail = cols.saturating_sub((n - 1) * TILE_GAP);
+        let base = avail / n;
+        let rem = avail % n;
+        if base < 8 {
+            return out;
+        }
+        let mut x = 0u64;
+        let mut pos = 0u64;
+        for i in 0..crate::serial::SESSIONS {
+            if (open_mask >> i) & 1 == 0 {
+                continue;
+            }
+            let w = base + u64::from(pos < rem);
+            if w < 8 {
+                return [None; crate::serial::SESSIONS];
+            }
+            out[i] = Some(WinRect { x, y: 0, cols: w, rows });
+            x += w + TILE_GAP;
+            pos += 1;
+        }
+    }
+    out
+}
+
+/// 像素坐标落在哪一个平铺窗格（返回会话槽号）。坐标系与 [`Term::at`] 同源：
+/// 正文区左上角是 `(BODY_LEFT, BAR_H + BODY_PAD)`，不是屏幕绝对 `(0,0)`。
+pub fn tile_at(
+    rects: &[Option<WinRect>; crate::serial::SESSIONS],
+    x_px: u64,
+    y_px: u64,
+) -> Option<usize> {
+    let x0 = BODY_LEFT;
+    let y0 = BAR_H + BODY_PAD;
+    if x_px < x0 || y_px < y0 {
+        return None;
+    }
+    let cx = (x_px - x0) / CELL_W;
+    let cy = (y_px - y0) / CELL_H;
+    for (i, r) in rects.iter().enumerate() {
+        if let Some(r) = r {
+            if cx >= r.x && cx < r.x + r.cols && cy >= r.y && cy < r.y + r.rows {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 /// 像素坐标 → 某个窗口内的命中项。最右三格是 `-`/`□`/`×`（与标题栏绘制同一份几何）。
 pub fn win_hit(w: WinRect, x_px: u64, y_px: u64) -> WinHit {
     let cx = x_px / CELL_W;
@@ -1993,6 +2100,16 @@ impl Term {
     /// 画一个**浮动窗口的标题栏**（S6r）：视口应为 `cols × 1` 格的那一行。
     /// 底色分聚焦/不聚焦两档；左起 `>_` 图标，文字从第 3 格起，最右三格 `-`/`□`/`×`。
     pub fn paint_title(&self, f: &Frame, title: &str, focused: bool) {
+        self.paint_title_impl(f, title, focused, true);
+    }
+
+    /// 平铺分屏窗格的标题条：与浮窗标题条同观感，但**不带** `-`/`□`/`×`
+    /// （平铺窗格没有可拖动的浮窗按钮；关闭仍走顶部标签条的 `×`）。
+    pub fn paint_pane_title(&self, f: &Frame, title: &str, focused: bool) {
+        self.paint_title_impl(f, title, focused, false);
+    }
+
+    fn paint_title_impl(&self, f: &Frame, title: &str, focused: bool, buttons: bool) {
         let w = self.cols * CELL_W;
         // 不聚焦的标题栏也要**看得出来是一条标题栏**（用正文色就整条隐形了，第一版实测）。
         let bg = if focused { TAB_ACTIVE_BG } else { 0x00_24_24_24 };
@@ -2011,6 +2128,9 @@ impl Term {
             }
             self.ch_ink(f, c * CELL_W, 0, ch, ink);
             c += cw;
+        }
+        if !buttons {
+            return;
         }
         // #58 pass A：与标签条同一份几何（2 格宽、12 px 字形、2 px 笔画）。
         let lay = BarLayout::of(self.cols);
@@ -2976,21 +3096,11 @@ impl Term {
 pub fn redraw_window(term: &Term, f: &Frame, max_lines: usize, sid: usize,
                      tabs: u64, active: u64, ch: Chrome,
                      hover: Option<u8>, unread: u64, ctrl: u8, chover: Option<u8>) -> (usize, u64, u64) {
-    let n = crate::serial::mirror_len_sid(sid);
-    let wrapped = crate::serial::mirror_wrapped_sid(sid);
-    let mut total = 1usize;
-    for i in 0..n {
-        if crate::serial::mirror_byte_sid(sid, i) == 10 {
-            total += 1;
-        }
-    }
     // 版面（S6t）：**标签栏（可收起）→ 正文自顶向下 → 尾行紧跟正文**。
-    // 旧版把输入行钉在最后一行，是因为内核日志会一直往下写、提示符会被日志粘住；
+    // 旧版把输入行钉在最后一行，是因为内核日志会一直往下写、提示符会被日志粘住；今天
     // 日志退出画面环之后那个理由没了，钉底反而让短会话的提示符悬在屏幕中间。
     // 写满才滚动：`skip = 总行数 - 可用行`。
     // 标签条已经画在正文视口之外（`BAR_H`）⇒ 正文永远从第 0 行起。
-    let top = 0u64;
-    let rows = max_lines.saturating_sub(top as usize);
     if ch.tabs() {
         term.clear_gap(f);
         term.tab_bar(f, tabs, active, hover, unread, ctrl, chover);
@@ -3003,7 +3113,7 @@ pub fn redraw_window(term: &Term, f: &Frame, max_lines: usize, sid: usize,
     }
     if !ch.body() {
         // 最小化：正文整块刷成底色，只留标签栏。输入行也不画（光标由调用方按 caret_at=None 收掉）。
-        for r in top..max_lines as u64 {
+        for r in 0..max_lines as u64 {
             term.print_line(f, r, "");
         }
         return (max_lines, 0, 0);
@@ -3011,10 +3121,34 @@ pub fn redraw_window(term: &Term, f: &Frame, max_lines: usize, sid: usize,
     // S9m：标签条版面下没有活会话（tabs 掩码=0）⇒ 正文清空，不留已死会话旧内容。
     // 只限 ch.tabs()：浮窗版面 paint_win 也传 0 但那是活窗正文，不能清。
     if ch.tabs() && tabs == 0 {
-        for r in top..max_lines as u64 {
+        for r in 0..max_lines as u64 {
             term.print_line(f, r, "");
         }
         return (max_lines, 0, 0);
+    }
+    let (cc, cr) = redraw_body(term, f, max_lines, sid);
+    // 最大化/浮窗时最后补上右上角三个按钮（压在第 0 行正文之上）。
+    if !ch.tabs() && ch.buttons() {
+        term.buttons_only(f);
+    }
+    (max_lines, cc, cr)
+}
+
+/// **平铺分屏窗格**：只画该会话的正文行，不画顶部标签条、不碰 `clear_gap`/窗口按钮，
+/// 坐标全部相对传入的窗格 [`Term`] 视口。返回正文内的 `(光标列, 光标行)`。
+pub fn redraw_pane(term: &Term, f: &Frame, max_lines: usize, sid: usize) -> (u64, u64) {
+    redraw_body(term, f, max_lines, sid)
+}
+
+/// 正文绘制本体（标签条/浮窗/平铺三种版面共用同一份行口径与尾行口径）。
+fn redraw_body(term: &Term, f: &Frame, rows: usize, sid: usize) -> (u64, u64) {
+    let n = crate::serial::mirror_len_sid(sid);
+    let wrapped = crate::serial::mirror_wrapped_sid(sid);
+    let mut total = 1usize;
+    for i in 0..n {
+        if crate::serial::mirror_byte_sid(sid, i) == 10 {
+            total += 1;
+        }
     }
     let skip = total.saturating_sub(rows);
     let mut line = [0u8; LINE_BUF];
@@ -3029,12 +3163,11 @@ pub fn redraw_window(term: &Term, f: &Frame, max_lines: usize, sid: usize,
                 // 合法 UTF-8 直接按字符画；被截断在多字节字符中间时取**合法前缀**
                 // （`valid_up_to`）——只丢掉那半个字，而不是把整行的中文降级成 `?`
                 // （用户截图里那串 `??????` 就是这么来的：200 字节上限切断了长中文行）。
-                let r = top + row as u64;
                 match core::str::from_utf8(&line[..len]) {
-                    Ok(s) => term.print_line(f, r, s),
+                    Ok(s) => term.print_line(f, row as u64, s),
                     Err(e) => {
                         let ok = e.valid_up_to();
-                        term.print_line(f, r, core::str::from_utf8(&line[..ok]).unwrap_or(""))
+                        term.print_line(f, row as u64, core::str::from_utf8(&line[..ok]).unwrap_or(""))
                     }
                 };
                 // 每一行**计入的行**都占一行（`print_line` 对非空串至少画一格，空串也要占，
@@ -3065,20 +3198,16 @@ pub fn redraw_window(term: &Term, f: &Frame, max_lines: usize, sid: usize,
     if rows > 0 {
         let tail_row = row.min(rows - 1);
         let (text, cc) = input_text(sid, &line[..len], term.cols);
-        term.print_line(f, top + tail_row as u64, &text);
+        term.print_line(f, tail_row as u64, &text);
         // 尾行以下没被内容占满的行一律刷空：残影像素会被下一帧读成"那行还在"。
         let mut blank = tail_row + 1;
         while blank < rows {
-            term.print_line(f, top + blank as u64, "");
+            term.print_line(f, blank as u64, "");
             blank += 1;
         }
-        caret = (cc, top + tail_row as u64);
+        caret = (cc, tail_row as u64);
     }
-    // 最大化/浮窗时最后补上右上角三个按钮（压在第 0 行正文之上）。
-    if !ch.tabs() && ch.buttons() {
-        term.buttons_only(f);
-    }
-    (max_lines, caret.0, caret.1)
+    caret
 }
 /// **只重画正文的若干行**（面板收起时用它把被盖住的行铺回来，不整窗重画）。
 pub fn redraw_rows_range(term: &Term, f: &Frame, max_lines: usize, sid: usize,

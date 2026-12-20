@@ -390,6 +390,53 @@ fn t_fb_map_wc() -> bool {
 
 #[cfg(feature = "framebuffer")]
 ktest!(KT_FB_MAP_WC, t_fb_map_wc);
+
+/// 多会话平铺分屏几何（ADR-770）：左右/上下平分、余数格前补、间隙命中落到 None、
+/// 放不下最小窗格时整体回退（全 None）。任何一项不对都红。
+#[cfg(feature = "framebuffer")]
+fn t_tile_geom() -> bool {
+    use crate::fbcon::{tile_at, tile_rects};
+    let (cols, rows) = (159u64, 39u64);
+    // 左右 2 等分：(159-1)/2=79，gap 占第 79 列，第二扇从第 80 列起。
+    let lr = tile_rects(cols, rows, 0b11, false);
+    let ok_lr = matches!((lr[0], lr[1]),
+        (Some(a), Some(b))
+        if a.x == 0 && a.y == 0 && a.cols == 79 && a.rows == 39
+        && b.x == 80 && b.y == 0 && b.cols == 79 && b.rows == 39);
+    // 上下 2 等分：(39-1)/2=19，gap 占第 19 行，第二扇从第 20 行起。
+    let tb = tile_rects(cols, rows, 0b11, true);
+    let ok_tb = matches!((tb[0], tb[1]),
+        (Some(a), Some(b))
+        if a.x == 0 && a.y == 0 && a.cols == 159 && a.rows == 19
+        && b.x == 0 && b.y == 20 && b.cols == 159 && b.rows == 19);
+    // 3 扇左右：159-2=157 ⇒ 53/52/52，x 依次 0/54/107。
+    let tr = tile_rects(cols, rows, 0b111, false);
+    let ok3 = matches!((tr[0], tr[1], tr[2]),
+        (Some(a), Some(b), Some(c))
+        if a.cols == 53 && b.cols == 52 && c.cols == 52
+        && a.x == 0 && b.x == 54 && c.x == 107 && c.x + c.cols == 159);
+    // 4 扇上下：39-3=36 ⇒ 各 9 行，y 依次 0/10/20/30。
+    let four = tile_rects(cols, rows, 0b1111, true);
+    let ok4 = (0..4).all(|i| matches!(four[i], Some(r) if r.rows == 9 && r.y == (i as u64) * 10))
+        && matches!(four[3], Some(r) if r.y + r.rows == 39);
+    // 退化：20 列塞 4 扇，每扇不足 8 格 ⇒ 全 None（调用方回退单正文）。
+    let tiny = tile_rects(20, rows, 0b1111, false);
+    let ok_tiny = tiny.iter().all(|r| r.is_none());
+    // 命中：左/右窗格中心分别为 0/1；底座缝（第 79 列）与顶部条都不是窗格。
+    let hit_l = tile_at(&lr, 6 + 39 * 8, 46 + 19 * 19) == Some(0);
+    let hit_r = tile_at(&lr, 6 + (80 + 39) * 8, 46 + 19 * 19) == Some(1);
+    let hit_gap = tile_at(&lr, 640, 46 + 19 * 19).is_none();
+    let hit_top = tile_at(&lr, 400, 20).is_none();
+    let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny && hit_l && hit_r && hit_gap && hit_top;
+    crate::log_info!(
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 缝={} 顶={} ⇒ {}",
+        ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_gap, hit_top, ok
+    );
+    ok
+}
+
+#[cfg(feature = "framebuffer")]
+ktest!(KT_TILE_GEOM, t_tile_geom);
 #[cfg(feature = "ps2-kbd")]
 ktest!(KT_KBD_INJECT, t_kbd_inject);
 
