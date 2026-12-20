@@ -933,6 +933,10 @@ pub(crate) static REAP_YIELD_PROBE: AtomicUsize = AtomicUsize::new(0);
 // 主线程必须等这个信号再 terminate_task(host)，否则会抢在宿主进 release_owned
 // 之前把宿主标 Free（KVM/多核下实测偶发 host-race: resumed=false）。
 pub(crate) static REAP_YIELD_HIT: AtomicBool = AtomicBool::new(false);
+// 只由 ktest 置位：探针换人后若为 true 就继续让出，直到测试把「槽复用已完成」的门打开。
+// 默认 false（host-race 用例行为不变）；reuse-slot 用例用它避免 BSP 看到 HIT 后还没
+// 来得及 spawn，宿主就被调度回去先清了旧字段。
+pub(crate) static REAP_YIELD_HOLD: AtomicBool = AtomicBool::new(false);
 // 探针命中的宿主下标（只由 ktest 驱动的探针写；`release_host_exit` 用它认出"是哪个宿主"）。
 pub(crate) static REAP_PROBE_HOST: AtomicUsize = AtomicUsize::new(usize::MAX);
 // 探针宿主已经走完 `release_host_exit`（release_depth 归零）的见证。
@@ -1030,6 +1034,14 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
     // `drop(bag)` 仍旧留在锁外——那才是真正可能阻塞的一步，合并取锁不能把它带进来。
     let mut bag = OwnedSet::new();
     let mut released = 0usize;
+    // 栈水位的 (lo, hi, tid) 必须与"取袋"在**同一个临界区**里捕获，而且只有本调用
+    // 真的拿到了袋（released > 0）才有资格扫。否则另一条并发路径（跨核
+    // `terminate_task` 与本核 `reap` 撞同一槽）可以先取走袋并 drop 掉映射，
+    // 本调用随后再读槽里的 kstack_lo/hi 并对已撤映射的栈跑 `stack_used` ⇒ #PF。
+    // cb2ba2e 的 s1 qemu-matrix 在 `virtio-blk 原子RMW与宿主对账` 行撞到过：
+    // rip=release_owned_checked cr2=栈动态 VA err=0（2026-12-20）。
+    let mut stack_sample: Option<(u64, u64, u32)> = None;
+    let taken_id: u32;
     {
         let mut s = rq(cpu);
         // ADR-244：槽被复用了就什么都不做 —— 这个槽现在住的是别人。
@@ -1041,6 +1053,7 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
                 return;
             }
         }
+        taken_id = s.tasks[slot].id;
         let n = s.tasks[slot].owned.n.swap(0, Ordering::Relaxed);
 
         for i in 0..n.min(MAX_OWNED) {
@@ -1053,6 +1066,12 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
         // 而且第一版这里就是靠 `bag.n` 来数释放了几条 —— 而我从没往 bag.n 里加过，
         // 于是 `reap_released()` 恒为 0（现场：页确实被解映射了，计数却说什么都没发生）。
         bag.n.store(released, Ordering::Relaxed);
+        if released > 0 {
+            let t = &s.tasks[slot];
+            if t.kstack_lo != 0 && t.kstack_hi > t.kstack_lo {
+                stack_sample = Some((t.kstack_lo, t.kstack_hi, t.id));
+            }
+        }
     }
     // 只认**当前正在执行回收的宿主任务**：槽位参数是"被收的那个任务的槽"，
     // 不是宿主自己。看谁在执行，才能保证探针命中的是宿主栈上的这笔释放。
@@ -1061,6 +1080,9 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
         REAP_PROBE_HOST.store(current_of(cpu), Ordering::Release);
         REAP_YIELD_HIT.store(true, Ordering::Release);
         yield_now();
+        while REAP_YIELD_HOLD.load(Ordering::Acquire) {
+            yield_now();
+        }
     }
     // 把映射从槽位里搬出来再 drop：不能在持有队列句柄的时候逐个 drop，
     // 因为 `Mapping::drop` 要拿 VMM 锁、可能等 shootdown 回执——
@@ -1068,28 +1090,24 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
     // 退页额度账也在这里（已放 RUNQ）：drop 之后 AS 可能已被销毁，就找不到 Job 了。
     // 量测：栈还在（映射句柄在 `bag` 里，还没 drop），先读一次水位（ADR-760 §7 第 −1 条）。
     // 这一读必须放在下面那个 `drop(bag)` 之前 —— 撤了映射就读到别人的内存了。
-    {
-        let (lo, hi, tid) = {
-            let s = rq(cpu);
-            let t = &s.tasks[slot];
-            (t.kstack_lo, t.kstack_hi, t.id)
-        };
-        if lo != 0 && hi > lo {
-            // SAFETY: lo..hi 是这个已结束任务独占的栈；它已不在任何 CPU 上跑，
-            //         映射句柄此刻在 `bag` 里、尚未 drop，所以这段 VA 仍然映射着。
-            let used = stack_used(lo, hi);
-            let cap = (hi - lo) as usize;
-            fold_watermark(tid, used, cap);
-            // 只在用掉七成以上时打一行：串口吞吐本身是要盯的量（同 `SPAWN_TRACE` 的理由）。
-            if used * 4 >= cap * 3 {
-                crate::log_info!(
-                    "stack: task={} used={}/{} ({}%)",
-                    tid,
-                    used,
-                    cap,
-                    used * 100 / cap
-                );
-            }
+    // 用取袋同一临界区里捕获的栈界：只有本调用真的拿到了袋（released > 0）才会有值，
+    // 此时旧栈映射一定在本调用的 `bag` 里，别的路径既不会替我们 drop、也不能把槽复用
+    // 到覆盖旧栈界（槽复用只会改 `tasks[slot]`，不会动我们手里已搬出的映射）。
+    if let Some((lo, hi, tid)) = stack_sample {
+        // SAFETY: lo..hi 是这段由本地 `bag` 独占持有的旧栈映射；尚未 drop，
+        //         且取袋后没有第二个调用能拿到同一批映射，所以这段 VA 仍有效。
+        let used = stack_used(lo, hi);
+        let cap = (hi - lo) as usize;
+        fold_watermark(tid, used, cap);
+        // 只在用掉七成以上时打一行：串口吞吐本身是要盯的量（同 `SPAWN_TRACE` 的理由）。
+        if used * 4 >= cap * 3 {
+            crate::log_info!(
+                "stack: task={} used={}/{} ({}%)",
+                tid,
+                used,
+                cap,
+                used * 100 / cap
+            );
         }
     }
     for it in bag.items.iter().take(bag.count()) {
@@ -1105,12 +1123,17 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
     RELEASE_OWNED_ITEMS.fetch_add(released as u64, Ordering::Relaxed);
 
     let mut s = rq(cpu);
-    s.tasks[slot].kstack_lo = 0;
-    s.tasks[slot].kstack_hi = 0;
-    s.tasks[slot].kstack_top = 0;
-    s.tasks[slot].stack_lo = 0;
-    s.tasks[slot].stack_hi = 0;
-    s.tasks[slot].guarded = false;
+    // 清字段也必须按取袋时的旧 id 守卫：取袋后槽已满足 spawn 的「Free 且袋空」，
+    // 本调用在 drop(bag) 期间被抢占、别的任务把槽复用掉时，无条件清会把新住户的
+    // 栈界抹掉（连带 preempt_point 的帧在栈上检查与栈水位量具一起坏）。
+    if s.tasks[slot].id == taken_id {
+        s.tasks[slot].kstack_lo = 0;
+        s.tasks[slot].kstack_hi = 0;
+        s.tasks[slot].kstack_top = 0;
+        s.tasks[slot].stack_lo = 0;
+        s.tasks[slot].stack_hi = 0;
+        s.tasks[slot].guarded = false;
+    }
     drop(s);
     release_host_exit(host);
 }

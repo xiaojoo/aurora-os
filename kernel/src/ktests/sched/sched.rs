@@ -4,7 +4,7 @@ use crate::arch::x86_64::{apic, cpu, smp, trap};
 use crate::{acpi, clock, limine, mm, sched, sync, tsc};
 use crate::{mp_snapshot};
 use crate::ktest;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// 工作任务：数自己的圈数，收工时把自己标 Done。
 fn sched_worker() -> ! {
@@ -988,6 +988,157 @@ fn t_release_host_lifetime() -> bool {
     ok
 }
 ktest!(KT_RELEASE_HOST_LIFETIME, t_release_host_lifetime);
+
+/// 修复 cb2ba2e qemu-matrix #PF（2026-12-20）的确定性回归：
+///
+/// `release_owned_checked` 取袋后槽已经是「Free 且袋空」，若此后的 `yield_now`
+/// 让别的任务在同槽 `spawn` 成功，旧实现在锁外重新读 `tasks[slot].kstack_lo/hi`
+/// 再无条件清字段——既会扫错栈，也会把新住户的栈界抹掉（`kstack_top_of` 变 None）。
+/// 这里借既有 `REAP_YIELD_PROBE` 把宿主精确停在「袋已搬出、尚未读栈界/清字段」处，
+/// 由 BSP 在原槽建出新任务，再核对新任务栈界必须原样保留。
+static REUSE_SLOT_VICTIM: AtomicUsize = AtomicUsize::new(usize::MAX);
+static REUSE_SLOT_ENTERED: AtomicBool = AtomicBool::new(false);
+static REUSE_SLOT_RESUMED: AtomicBool = AtomicBool::new(false);
+static REUSE_SLOT_GO: AtomicBool = AtomicBool::new(false);
+
+fn reuse_slot_victim() -> ! {
+    loop {
+        sched::yield_now();
+        tsc::spin(1_000);
+    }
+}
+
+fn reuse_slot_host() -> ! {
+    while !REUSE_SLOT_GO.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+    let victim = REUSE_SLOT_VICTIM.load(Ordering::Acquire);
+    REUSE_SLOT_ENTERED.store(true, Ordering::Release);
+    let _ = sched::terminate_task(victim);
+    REUSE_SLOT_RESUMED.store(true, Ordering::Release);
+    loop {
+        sched::yield_now();
+        tsc::spin(1_000);
+    }
+}
+
+fn reuse_slot_replacement() -> ! {
+    loop {
+        sched::yield_now();
+        tsc::spin(1_000);
+    }
+}
+
+fn t_release_reused_slot_keeps_new_kstack() -> bool {
+    if sched::state_of(0) == sched::TaskState::Free {
+        sched::init_boot_task();
+    }
+    sched::start_workers();
+    if clock::current().is_none() {
+        crate::calibrate_clock_once();
+    }
+    let was_running = apic::timer_running();
+    if !was_running {
+        apic::timer_start().ok();
+    }
+    sched::REAP_YIELD_PROBE.store(0, Ordering::Release);
+    sched::REAP_YIELD_HIT.store(false, Ordering::Release);
+    sched::REAP_PROBE_HOST.store(usize::MAX, Ordering::Release);
+    REUSE_SLOT_ENTERED.store(false, Ordering::Release);
+    REUSE_SLOT_RESUMED.store(false, Ordering::Release);
+    REUSE_SLOT_GO.store(false, Ordering::Release);
+    sched::REAP_YIELD_HOLD.store(false, Ordering::Release);
+    let victim = match sched::spawn(reuse_slot_victim) {
+        Ok(g) => g,
+        Err(e) => {
+            crate::log_fatal!("reuse-slot: victim spawn {:?}", e);
+            return false;
+        }
+    };
+    let host = match sched::spawn(reuse_slot_host) {
+        Ok(g) => g,
+        Err(e) => {
+            crate::log_fatal!("reuse-slot: host spawn {:?}", e);
+            let _ = sched::terminate_task(victim);
+            return false;
+        }
+    };
+    REUSE_SLOT_VICTIM.store(victim, Ordering::Release);
+    sched::REAP_YIELD_PROBE.store(host + 1, Ordering::Release);
+    sched::REAP_YIELD_HOLD.store(true, Ordering::Release);
+    REUSE_SLOT_GO.store(true, Ordering::Release);
+    let hit = apic::with_interrupts(|| {
+        let t0 = tsc::now();
+        let budget = clock::window_cycles(400);
+        while !(REUSE_SLOT_ENTERED.load(Ordering::Acquire)
+            && sched::REAP_YIELD_HIT.load(Ordering::Acquire))
+            && tsc::now().wrapping_sub(t0) < budget
+        {
+            tsc::spin(10_000);
+        }
+        REUSE_SLOT_ENTERED.load(Ordering::Acquire) && sched::REAP_YIELD_HIT.load(Ordering::Acquire)
+    });
+    let mut replacement = None;
+    let mut same_slot = false;
+    let mut top_before = None;
+    if hit {
+        match sched::spawn(reuse_slot_replacement) {
+            Ok(g) => {
+                same_slot = sched::slot_of(g) == sched::slot_of(victim);
+                top_before = sched::kstack_top_of(g);
+                replacement = Some(g);
+            }
+            Err(e) => crate::log_fatal!("reuse-slot: replacement spawn {:?}", e),
+        }
+    }
+    // 门在这里才开：上面的 spawn 已把新住户写进槽，宿主从探针里回来后才会清字段。
+    sched::REAP_YIELD_HOLD.store(false, Ordering::Release);
+    let resumed = if replacement.is_some() {
+        apic::with_interrupts(|| {
+            let t0 = tsc::now();
+            let budget = clock::window_cycles(400);
+            while !REUSE_SLOT_RESUMED.load(Ordering::Acquire)
+                && tsc::now().wrapping_sub(t0) < budget
+            {
+                tsc::spin(10_000);
+            }
+            REUSE_SLOT_RESUMED.load(Ordering::Acquire)
+        })
+    } else {
+        false
+    };
+    // 读数必须在收掉 replacement 之前取：terminate 会把它的 kstack_* 清成 0。
+    let top_after = replacement.and_then(|g| sched::kstack_top_of(g));
+    sched::REAP_YIELD_PROBE.store(0, Ordering::Release);
+    sched::REAP_YIELD_HIT.store(false, Ordering::Release);
+    sched::REAP_PROBE_HOST.store(usize::MAX, Ordering::Release);
+    let _ = sched::terminate_task(host);
+    if let Some(g) = replacement {
+        let _ = sched::terminate_task(g);
+    }
+    let _ = sched::terminate_task(victim);
+    let drained = crate::ktests::common::drain_reap_for(host)
+        && replacement.map(|g| crate::ktests::common::drain_reap_for(g)).unwrap_or(true);
+    if !was_running {
+        apic::timer_stop().ok();
+    }
+    let ok = hit && same_slot && resumed && top_before.is_some() && top_after == top_before && drained;
+    crate::log_info!(
+        "reuse-slot: entered={} hit={} same_slot={} resumed={} top={:?}->{:?} drained={}",
+        REUSE_SLOT_ENTERED.load(Ordering::Acquire),
+        hit,
+        same_slot,
+        resumed,
+        top_before,
+        top_after,
+        drained
+    );
+    if !ok {
+        crate::log_fatal!("reuse-slot: 取袋后同槽复用被旧清理抹掉栈界，或握手/回收不成立");
+    }
+    ok
+}
+ktest!(KT_RELEASE_REUSED_SLOT, t_release_reused_slot_keeps_new_kstack);
 
 /// P3b-2 的搭档：让出一次就收工，用来证明"有真任务时 idle 不许被选中"。
 fn idle_probe_partner() -> ! {

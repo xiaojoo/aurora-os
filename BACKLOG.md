@@ -42595,3 +42595,38 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
   真机 M7 0/51 与生产钥匙/拒启仍 blocked-external。索引未更新（AOCI MCP 本会话不可用）。
 
 - CI 复验（2026-12-20 推送后）：`cb2ba2e` 的 s1 run **50612765592** `static-gates-linux` **success**、`qemu-smoke` **success**（normal `判定=PASS` rc=33 40.5s ELF `86544fd7f133` ktests 110/110；negative FAIL rc=35、overflow EXCEPTION rc=39 符合），`host-tests`/`kernel-check`/`mutation`/`repro-*` 均 success；`miri`/`fuzz (*)`/`qemu-matrix` 查询时 in_progress。`01f575b` 的 run **50610794056** `static-gates-linux` success（ok_count 55 修正生效），`qemu-smoke` 因不含本修复仍 failure。
+
+
+## §五十三（2026-12-20）cb2ba2e qemu-matrix 唯一红行：release_owned_checked 取袋后重读槽位竞态（#PF）
+
+- 现场：`50612765592@cb2ba2e` 的 `qemu-matrix` 唯一不符合行 `virtio-blk 原子RMW与宿主对账`，`EXCEPTION(rc=39)`；
+  crash ELF `build/ci-cb2-matrix-logs/build/crash-a9856a3578a6.{elf,log}`，rip 符号化为
+  `aurora_kernel::sched::release_owned_checked`，cr2 落在 `alloc_va_range` 动态内核栈 VA 且 `err=0`，
+  串口停在 `[ktest] next t_finish_sweep_names_worker` 后 `unexpected #PF`。
+- 根因：`release_owned_checked` 在 `rq(cpu)` 临界区把 `owned.n` 清零并把映射搬到本地 `bag` 后放锁，
+  **锁外重新读取 `tasks[slot].kstack_lo/hi` 再扫 0xA5 栈哨兵**；此时槽已是 Free 且袋空，跨核
+  `terminate_task` / 本核 `reap` / `spawn` 可复用同槽并撤掉旧栈映射，旧调用再扫已撤映射的栈 ⇒
+  `#PF`（err=0）。同时收尾无条件清 `kstack_lo/hi/top/stack_lo/hi/guarded`，若槽已复用还会抹掉新住户的栈界。
+- 修复（`kernel/src/sched/mod.rs`）：在取袋同一个 `rq(cpu)` 临界区内捕获 `taken_id` 与
+  `stack_sample=(lo,hi,tid)`（仅当 `released > 0 && kstack_lo != 0 && kstack_hi > kstack_lo`）；
+  锁外只按样本扫栈，仍在 `drop(bag)` 之前（旧栈映射由本地 `bag` 独占）；收尾清字段前按
+  `s.tasks[slot].id == taken_id` 守卫。新增 `REAP_YIELD_HOLD` 仅测试用门：探针换人后若置位则继续
+  `yield_now` 直到 BSP 完成同槽 `spawn`，默认 false 不影响 host-race 用例。
+- 回归用例（`kernel/src/ktests/sched/sched.rs`）：`t_release_reused_slot_keeps_new_kstack`
+  （`KT_RELEASE_REUSED_SLOT`），借 `REAP_YIELD_PROBE` 把宿主停在取袋后，BSP 在原槽 `spawn` replacement
+  并核对 `slot_of` 相同、`top_before == top_after` 且非 None，日志
+  `reuse-slot: entered=... hit=... same_slot=... resumed=... top=... -> ... drained=...`。
+- 读数（WSL KVM 4 核默认 normal 档）：正向 `run-199` / `run-201` PASS rc=33，ELF `cb2d97922ea8`，
+  ktests **111/111**、0 warning；`reuse-slot: entered=true hit=true same_slot=true resumed=true
+  top=Some(18446603337031475184)->Some(18446603337031475184) drained=true`，
+  `host-race: ... released=true ...`。
+- 变异证红：`.scratch/mutate_guard.py` 把收尾守卫改成 `if true || s.tasks[slot].id == taken_id`
+  （WSL 副本），`run-200` FAIL rc=35，110/111，`reuse-slot: ... top=Some(...)->None`，
+  `[FAIL] t_release_reused_slot_keeps_new_kstack -> failed`；还原后 `run-201` 同 ELF 复绿。
+  （调试期间曾发现用例握手竞态：BSP 见 HIT 后、spawn 前宿主被调度回去先清旧字段，测试假绿；
+  加入 `REAP_YIELD_HOLD` 后负样本精确红。）
+- 门禁：Windows `python tools/aurora.py check` 首跑遇 rustc 1.99.1 incremental ICE（`write.rs:2157`，
+  环境问题，非源码错误）；设 `CARGO_INCREMENTAL=0` 后 **57/57 ok、0 FAIL**（`build/check-local-1219.txt`）；
+  构建改写过的 14 个 `kernel/fixtures/*.elf` 已 `git checkout --` 还原。
+- 未验证：推送后 GitHub s1 `qemu-matrix` / 20 次 grind 复验；本地全量 `aurora.py test` 127 行未重跑；
+  真机 0/51、生产钥匙/拒启仍 blocked-external。索引未更新（AOCI MCP 本会话不可用）。
