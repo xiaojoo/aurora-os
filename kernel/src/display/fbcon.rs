@@ -2403,8 +2403,9 @@ impl Term {
         }
         // 3) `+` 与它右边那个 `∨`：单独成方法，因为 `bar_hover` 也必须能补画它们。
         self.plus_chevron(f, &lay, shown, ctrl);
-        // 4) 装不下 ⇒ 折叠指示（今天到不了）
-        if n_tabs > fit {
+        // 4) 装不下 ⇒ 折叠指示（`n_tabs` 是槽位掩码，必须按存活标签计数再和 `fit` 比；
+        //    旧写法直接拿掩码值比，3 个会话（掩码 0b111=7）就会误画一个折叠叉）
+        if tab_shown(n_tabs) > fit {
             let x = strip_r.saturating_sub(1) * CELL_W + 4;
             for i in 0..5u64 {
                 let _ = self.put_abs(f, x + 3 + i, 12 + i, TAB_TEXT);

@@ -291,10 +291,28 @@ impl Frame {
     /// `MmioWindow::write_each`——对齐、越界、volatile 写全在那边（`bus/hw.rs`）。
     /// 原来本文件自己抄了六份 accessor 加一份行写，现在一处不剩。
     fn write_row(&self, off: usize, src: &[AtomicU32]) {
-        // 越界时整行不写（与原来的 `return` 同口径）。
-        let _ = self
-            .win
-            .write_each(off, src.len(), |i| src[i].load(Ordering::Relaxed));
+        // 行级脏区快路径（32bpp）：先把一行里的原子像素聚合到 1 KiB 小栈缓冲，
+        // 再用 `write_slice()` 整段 memcpy 上屏。旧实现每像素一次 volatile 写，
+        // 在 VMware/QEMU 的帧缓冲上 1280×24 行都要逐像素触发设备访问，拷贝期间
+        // 显示器会扫到半更新的画面（切标签/关设置页时看见的闪烁）。
+        // 分块而不是整行 5 KiB 栈数组：`ROW_BUF` 只占 1 KiB，且保持 `off` 4 字节对齐。
+        const CHUNK: usize = 256;
+        let mut buf = [0u32; CHUNK];
+        let mut done = 0usize;
+        while done < src.len() {
+            let n = (src.len() - done).min(CHUNK);
+            for i in 0..n {
+                buf[i] = src[done + i].load(Ordering::Relaxed);
+            }
+            if self.win.write_slice(off + done * 4, &buf[..n]).is_err() {
+                // 非 4 字节对齐的 pitch 等异常几何：退回原逐像素路径，行为不变。
+                let _ = self
+                    .win
+                    .write_each(off, src.len(), |i| src[i].load(Ordering::Relaxed));
+                return;
+            }
+            done += n;
+        }
     }
     #[inline]
     fn back_idx(&self, x: u64, y: u64) -> usize {

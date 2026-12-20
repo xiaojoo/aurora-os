@@ -42712,3 +42712,20 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 未验证：VMware Workstation Pro 重启新 ISO 后真实局域网 `ping`；DHCP 续租/超时退避、
   中断/多队列、真实 DNS 查询；全量 `aurora.py test` 矩阵与 CI 未在本轮重跑；
   真机 M7 0/51、生产钥匙/拒启仍 blocked-external。索引未更新（AOCI MCP 本会话不可用）。
+
+## §五十六（2026-12-20）实时终端新增会话与关闭设置页闪烁修复（ADR-768）
+
+- 现象：beta live ISO 在 VMware 中新增会话时顶部标签栏跳闪；关闭设置页时整屏闪一下。
+- 根因：`Frame::write_row` 逐像素 volatile 写；新增会话先 `bar_only` 单刷标签条再等周期整窗重画；
+  设置页关闭前先 present 旧页一帧；键盘/鼠标打开设置页同拍仍画终端；`repaint()` 未同步 `open_mask`；
+  另发现 `tab_bar` 折叠指示拿槽位掩码直接和 `fit` 比较，3 个会话误画右上角 5×5 叉。
+- 修复：`frame.rs` 256 像素分块 `write_slice` memcpy + `write_each` 回退；`main.rs` 新增会话
+  `force_repaint` 直接整窗重画、设置页关闭/打开即时切页、`repaint` 同步 `open_mask`；
+  `fbcon.rs` 折叠指示改为 `tab_shown(n_tabs) > fit`；同步 AUI 设计稿行数声明（frame.rs 531、fbcon.rs 3277）。
+- 验证：WSL `build --features live-iso` 0 warning，内核 34,459,040 字节；QMP 自动交互完成
+  “上限 2→4 保存 → 新增会话 3/4 → 再开设置用 × 关闭”，串口日志与截图均符合；
+  像素扫描确认 3/4 会话时右上角折叠叉消失。`check` 为 **56 ok / 1 FAIL**（仅既有环境项
+  `check-assembly-fresh`）。新 beta ISO `build/release/Aurora-OS-beta-20261220.iso`
+  38,434,816 字节，sha256 `37c0547e6a00a53dfe2d40a63e4187acec59520936d79ac54ef049aad804fa50`。
+- 未验证：VMware 内帧序列/目视复测；全量 `test` 矩阵、ktests、Miri、CI 未重跑；AOCI 索引未更新。
+

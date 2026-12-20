@@ -1779,6 +1779,10 @@ fn park_until_init_exits(init: Option<usize>) {
         loop {
             // S6u：一拍 1 窗口（约 16 ms）；内容签名每 8 拍算一次。
             let mut woke = false;
+            // 新建会话成功时下一拍立刻整窗重画：不再先让 tick() 单独
+            // 刷一次标签栏、等最多 7 拍后才重画正文（两段上屏会看见顶部跳/闪）。
+            #[cfg(feature = "fbcon-live")]
+            let mut force_repaint = false;
             match gidx {
                 Some(g) => {
                     woke = apic::with_interrupts(|| {
@@ -1862,6 +1866,7 @@ fn park_until_init_exits(init: Option<usize>) {
                             if let Some(t) = live.as_mut() {
                                 t.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false);
                             }
+                            force_repaint = true;
                         }
                         None => crate::log_warn!("新建: 会话 {} 失败（资源墙）句柄表={}/16", slot, crate::handle::used()),
                     }
@@ -1890,7 +1895,7 @@ fn park_until_init_exits(init: Option<usize>) {
             }
             #[cfg(feature = "fbcon-live")]
             if let Some(t) = live.as_mut() {
-                if crate::main_frames() % 8 == 7 {
+                if force_repaint || crate::main_frames() % 8 == 7 {
                     t.repaint();
                 } else {
                     t.tick();
@@ -3361,6 +3366,11 @@ impl LiveTerm {
                 self.term.menu_panel(&self.frame, tabs, &rows[..nrows], self.menu_hover);
             }
             self.sig = sig;
+            // 本拍已经按最新会话位图重画过标签条（整窗/浮窗都会画），
+            // 记下它，免得紧随其后的 tick() 再因 open_mask 不一致整条重画一次。
+            self.open_mask = (0..crate::serial::SESSIONS)
+                .filter(|i| session_open(*i))
+                .fold(0u8, |m, i| m | (1u8 << i));
             self.last_chrome = chrome;
             // 画过的像素一律作废：光标靠下一相重画，指针靠下面 `ptr_track` 重画。
             self.caret = None;
@@ -3391,7 +3401,13 @@ impl LiveTerm {
         // 设置页模态：只走页面自己的路径；终端内容与光标/悬停全部停摆。
         if set_open() {
             self.settings_tick();
-            self.frame.present();
+            if set_open() {
+                self.frame.present();
+                return;
+            }
+            // 设置页在这一拍刚被关掉（Esc/×/保存/放弃）：不要把旧设置页再 present 一帧，
+            // 立刻整窗重画终端；repaint 末尾的 tick() 会把新画面一次上屏。
+            self.repaint();
             return;
         }
         // 会话开关状态变了 ⇒ **整条标签栏重画**（标签数变了，`+`/`∨` 的位置也跟着变），
@@ -3416,6 +3432,17 @@ impl LiveTerm {
                 // 面板关着：方向键没有别的用主，**当场丢掉**，否则会在下一次开面板时补跳一格。
                 let _ = crate::kbd::take_ui_key();
             }
+        }
+        // 键盘在菜单里选了“设置”：趁还没进入指针/悬停绘制前就切到设置页路径，
+        // 否则同一拍后面的 bar_only/bar_hover 会把终端标签条画到设置页上。
+        if set_open() {
+            self.settings_tick();
+            if set_open() {
+                self.frame.present();
+                return;
+            }
+            self.repaint();
+            return;
         }
         // #58：每拍算一次"指针停在哪一个标签上"。
         // **只在有鼠标的档里**：`s6d` 那类无 `ps2-mouse` 的构建没有 `crate::mouse`。
@@ -3522,6 +3549,11 @@ impl LiveTerm {
                         self.menu_hover = None;
                         self.menu_erase();
                         self.menu_run(r);
+                        // 点“设置”后同一拍就把整页结果上屏，避免旧终端画面再留一拍。
+                        if set_open() {
+                            self.settings_tick();
+                        }
+                        self.frame.present();
                         return;
                     }
                     // `∨` 自己：只负责"关"，不再往下派发（否则同一次点击会关掉又立刻打开，
