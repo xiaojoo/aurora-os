@@ -23,6 +23,8 @@ pub struct CpuFeatures {
     /// SYSCALL/SYSRET（0x8000_0001 EDX bit11）。快路径是**可选特性**：缺失就不装 LSTAR，
     /// 由 `sys_abi_info()` 报 false，程序退回 `int 0x80`（不进 §5.1 的必需项清单）。
     pub syscall: bool,
+    /// 页属性表（CPUID.1:EDX bit16）。它为真才允许用 IA32_PAT 的 PAT5=WC 映射显存。
+    pub pat: bool,
 }
 
 const KVM_SIGNATURE: [u8; 12] = *b"KVMKVMKVM\0\0\0";
@@ -90,6 +92,7 @@ pub fn detect() -> CpuFeatures {
         kvm_clock2: clock.clocksource2,
         kvm_stable_bit: clock.stable_bit,
         syscall: bit(ext.edx, 11),
+        pat: bit(l1.edx, 16),
     }
 }
 

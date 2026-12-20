@@ -42735,3 +42735,11 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 修复：`ensure_active_open()`；`tick()` 看到会话位图变化立即整窗 `repaint()`；点击后若位图非零立即重画、清零则等 park 重建后一次重画；spawn 等待改普通 `wait_for_task` 并删除 `live_wait_and_redraw()`。
 - 验证：WSL `live-iso` 0 warning（内核 34,459,936 字节）；新 ISO 38,436,864 字节 sha256 `99952845f082011d34800195372f41eebf499c6c5f7f395b82f113ee39d489b3`；QMP 关闭四条路径串口/终态正确，`close-rapid-last-*` 无黑帧；`check` 仍仅既有 `check-assembly-fresh` 失败。
 - 未验证：VMware 目视/帧序列；全量 `test`/ktests/Miri/CI；AOCI 索引未更新。
+
+
+## §五十七（2026-12-21）关闭设置页仍闪灰：帧缓冲 PAT5=WC 写合并映射（ADR-769）
+
+- 现象：ADR-768 后用户 VMware 内仍反馈关闭设置页“闪过灰色”。核查 QMP `screendump` 逻辑帧序无灰帧，根因改为物理上屏：VMware SVGA BAR VRAM 以 `PageFlags::DEVICE`（PCD=1，PAT2=UC-）映射，4 MiB 整屏从灰底改深色终端时逐次 UC- 写跨多个扫描周期，扫描端看到半更新帧。
+- 修复：`cpu.rs` 新增 `MSR_IA32_PAT`/`PAT_TABLE_WC=0x0007_0106_0007_0406`/`init_pat()`（CPUID PAT 检查 + 读回一致，BSP 与 AP 各写一次）；`mm.rs` 新增 `PageFlags::MMIO_WC`（PAT5=WC，PWT|PAT=1、PCD=0）与 `mm::map_mmio_mode`，`WC_PAT_READY` 未就绪时退回 UC-；`hw.rs` 帧缓冲窗口走 `map_framebuffer`（复用原 `mm::` 引用行，不增 `pci->memory` 棘轮站点）；`frame.rs` 去掉 1 KiB 分块缓存改为 `write_each` 直写 WC 显存，并在 `present`/直写/读回前加 `fence(SeqCst)`；`main.rs` 启动打印 `pat:` 与 `frame: 缓存模式=WC-写合并`；新增 `t_fb_map_wc` 判据。
+- 验证：WSL `build --features live-iso` 0 warning（内核 34,483,592 字节）；QEMU KVM live-iso 串口 `pat: cpuid=true ... wc_ready=true`、`frame: 缓存模式=WC-写合并 leaf=0x800000008000008b`；QMP 设置关闭连拍：设置页 `8618d1e5` → 过渡已是终端 `8e357245` → 终态 `88f3f0fe`，无整屏灰帧；`run --features framebuffer --accel kvm` 得 `fbmap: ... pte_wc=true pat5_wc=true pat2_uc_minus=true ⇒ true`、`ktests: total=181 passed=181 failed=0`；变异去掉 `P_PAT|P_PWT` 后 `frame: 缓存模式=UC-设备`、`t_fb_map_wc -> failed`（180/181），还原复绿。VMware Workstation Pro 临时测试机（4 vCPU/4 GiB/EFI/e1000）串口实测 `pat: cpuid=true ... wc_ready=true`、`frame: 缓存模式=WC-写合并 leaf=0x80000000f000008b`、`live-iso: 会话已启动 主会话=Some(2)`（取证 `.scratch/vmware-wc-serial.log`）；最终 ISO `build/release/Aurora-OS-beta-20261220.iso` 38,459,392 字节，sha256 `6ff9e00f58ad31f2561ede7c9198c60b9ead6bdce685fb0aaf6aeb0931e4e0dd`（WSL 同内容 `/root/Aurora-OS-beta-20261221.iso`）；WSL `check` **57/57 全绿**。
+- 未验证：VMware 鼠标交互连拍/目视复测（已证 PAT5=WC 在 VMware 实际启用并进入桌面；QMP 交互证据来自 QEMU KVM）；全量 `aurora.py test` 矩阵、Miri、CI 未重跑（`fbcon-live` 单独跑缺宿主机按键注入，改用 `framebuffer` 档验证含新用例的 181 条）；AOCI 索引未更新（AOCI MCP 本会话不可用）。

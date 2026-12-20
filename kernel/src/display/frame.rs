@@ -3,7 +3,8 @@
 //! **为什么自己映射，而不用 Limine 直接给的那个 `address`**：那是 bootloader 在它自己
 //! 页表里建的映射，而本内核在 `mm::take_over` 里换了 CR3 ⇒ 那个地址在我们的页表里不保证存在。
 //! 所以这里取 memmap 里 `MemmapType::Framebuffer` 那段**物理区间**，走 `hw::MmioRegion`
-//! （底下是 `mm::map_mmio`，`PageFlags::DEVICE` ⇒ PCD/UC-，不缓存、不可执行、不给用户态）。
+//! （底下是 `hw::framebuffer_window`：PAT5 就绪时按 `PageFlags::MMIO_WC` 写合并映射，
+//! 否则退回 `PageFlags::DEVICE` ⇒ PCD/UC-；两种都不可执行、不给用户态）。
 //! Limine 给的地址只用来**实测对账**它和 `HHDM + pa` 到底是什么关系——
 //! BACKLOG §229 二里"Limine 已给 framebuffer"这句话在本片之前没有代码兑现，本片要把它证真或证伪。
 //!
@@ -267,6 +268,9 @@ impl Frame {
             }
             y += 1;
         }
+        // 写合并缓冲不是缓存一致内存：显式栅栏把 WC 缓冲冲到显存后，扫描端与随后
+        // `read_vram` 才看到完整帧（x86_64 的 SeqCst fence 编译为 mfence，强于 sfence）。
+        core::sync::atomic::fence(Ordering::SeqCst);
         DIRTY_LO.store(usize::MAX, Ordering::Relaxed);
         DIRTY_HI.store(0, Ordering::Relaxed);
         self.dirty.set(false);
@@ -291,28 +295,15 @@ impl Frame {
     /// `MmioWindow::write_each`——对齐、越界、volatile 写全在那边（`bus/hw.rs`）。
     /// 原来本文件自己抄了六份 accessor 加一份行写，现在一处不剩。
     fn write_row(&self, off: usize, src: &[AtomicU32]) {
-        // 行级脏区快路径（32bpp）：先把一行里的原子像素聚合到 1 KiB 小栈缓冲，
-        // 再用 `write_slice()` 整段 memcpy 上屏。旧实现每像素一次 volatile 写，
-        // 在 VMware/QEMU 的帧缓冲上 1280×24 行都要逐像素触发设备访问，拷贝期间
-        // 显示器会扫到半更新的画面（切标签/关设置页时看见的闪烁）。
-        // 分块而不是整行 5 KiB 栈数组：`ROW_BUF` 只占 1 KiB，且保持 `off` 4 字节对齐。
-        const CHUNK: usize = 256;
-        let mut buf = [0u32; CHUNK];
-        let mut done = 0usize;
-        while done < src.len() {
-            let n = (src.len() - done).min(CHUNK);
-            for i in 0..n {
-                buf[i] = src[done + i].load(Ordering::Relaxed);
-            }
-            if self.win.write_slice(off + done * 4, &buf[..n]).is_err() {
-                // 非 4 字节对齐的 pitch 等异常几何：退回原逐像素路径，行为不变。
-                let _ = self
-                    .win
-                    .write_each(off, src.len(), |i| src[i].load(Ordering::Relaxed));
-                return;
-            }
-            done += n;
-        }
+        // 32bpp 行快路径：整行交给 `MmioWindow::write_each` 做带检查的 volatile 写。
+        // 旧版逐像素写慢，是因为显存是 **UC-**（每次写都直达设备）；现在帧缓冲映射为
+        // **PAT5=WC**（见 `PageFlags::MMIO_WC`），顺序 32 位写会被写合并缓冲拼成整行
+        // 突发写，不再需要先抄到 1 KiB 栈缓冲再 memcpy 的中间层（那层在 4 MB 整屏上
+        // 多走两遍内存，VMware 的 SVGA VRAM 上仍会拖到扫描端看到灰底半更新帧）。
+        // 异常 pitch（非 4 字节对齐）与越界仍由 `write_each` 的检查拒绝，行为与旧版一致。
+        let _ = self
+            .win
+            .write_each(off, src.len(), |i| src[i].load(Ordering::Relaxed));
     }
     #[inline]
     fn back_idx(&self, x: u64, y: u64) -> usize {
@@ -458,6 +449,8 @@ impl Frame {
         if self.db {
             return Ok(BACK[self.back_idx(x, y)].load(Ordering::Relaxed));
         }
+        // WC 映射下读回前先冲写合并缓冲，否则可能读到尚未落显存的旧像素。
+        core::sync::atomic::fence(Ordering::SeqCst);
         self.win.read32(off).map_err(FrameError::Map)
     }
 
@@ -472,6 +465,7 @@ impl Frame {
             return Err(FrameError::OutOfBounds { x, y, width: self.info.width, height: self.info.height });
         }
         let off = (y * self.info.pitch + x * u64::from(self.info.bpp / 8)) as usize;
+        core::sync::atomic::fence(Ordering::SeqCst);
         match self.info.bpp {
             32 => self.win.read32(off).map_err(FrameError::Map),
             24 => {
@@ -514,6 +508,8 @@ impl Frame {
                 self.put(x, y, rgb)?;
             }
         }
+        // 直写模式下（db=false）这里没走 present：把 WC 缓冲冲干净再让宿主/判据读屏。
+        core::sync::atomic::fence(Ordering::SeqCst);
         Ok(())
     }
 

@@ -144,7 +144,7 @@ pub fn framebuffer_window(pa: u64, len: usize) -> Result<MmioWindow, HwError> {
     if let Some(w) = FRAMEBUFFER.get() {
         return Ok(*w);
     }
-    let r = MmioRegion::map(pa, len)?;
+    let r = MmioRegion::map_framebuffer(pa, len)?;
     let w = r.view();
     // 不能让 r drop —— drop 会解除映射。窗口的存活契约由这一句兑现。
     core::mem::forget(r);
@@ -167,11 +167,21 @@ pub struct MmioRegion {
 impl MmioRegion {
     /// 映射 `[pa, pa+len)`。`pa` 必须页对齐（要映射 MMIO  hole 里的东西请自己算整页）。
     pub fn map(pa: u64, len: usize) -> Result<Self, HwError> {
+        Self::map_kind(pa, len, false)
+    }
+
+    /// 帧缓冲专用入口：`write_combine=true` 让底层在 PAT5=WC 就绪时用写合并映射，
+    /// 未就绪自动退回 UC-（见 `mm::map_mmio_mode`）。寄存器 MMIO 仍走 `map`。
+    fn map_framebuffer(pa: u64, len: usize) -> Result<Self, HwError> {
+        Self::map_kind(pa, len, true)
+    }
+
+    fn map_kind(pa: u64, len: usize, write_combine: bool) -> Result<Self, HwError> {
         if len == 0 || (pa % mm::PAGE as u64) != 0 {
             return Err(HwError::NotAligned);
         }
         let pages = (len as u64 + (mm::PAGE as u64 - 1)) / mm::PAGE as u64;
-        let map = mm::map_mmio(pa, pages as usize).map_err(HwError::Map)?;
+        let map = mm::map_mmio_mode(pa, pages as usize, write_combine).map_err(HwError::Map)?;
         Ok(Self { map, len })
     }
 

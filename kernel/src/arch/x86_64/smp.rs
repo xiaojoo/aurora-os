@@ -383,6 +383,9 @@ pub extern "C" fn aurora_ap_main(slot: u64, expect_lapic: u64) -> ! {
     let slot = slot as usize;
     // 1) 本 CPU 的描述符表。IF 还是 0（交接状态），所以建表期间不会有中断看到半初始化状态。
     trap::init_cpu_tables(slot);
+    // 1b) IA32_PAT 是每 CPU 的 MSR：BSP 写了 PAT5=WC 不代表 AP 也是。
+    //     失败（CPUID 无 PAT 或读回不符）不阻止 AP 启动；BSP 的显示主循环是帧缓冲唯一写者。
+    let _ = cpu::init_pat();
     // 2) 本 CPU 的 #DF 栈换成带 guard page 的那一页（§6.4）。
     // 这一步会走 VMM(20)/PMM(30) 锁，而 BSP 此刻也在动页表——正是 BACKLOG 要的
     // "跨核真实竞争"样本之一。失败不打印（BSP 可能正在输出），只记次数。

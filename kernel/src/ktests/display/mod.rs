@@ -354,6 +354,42 @@ fn t_kbd_inject() -> bool {
 
 #[cfg(feature = "framebuffer")]
 ktest!(KT_FB_PATTERN, t_fb_pattern);
+
+/// 帧缓冲映射判据（ADR-769）：PAT 表已写成 PAT5=WC，且帧缓冲窗口的叶子页确实是
+/// PAT5=WC（PWT|PAT=1、PCD=0）；普通设备映射 `PageFlags::DEVICE` 仍为 UC-（PCD=1）。
+/// 这是把“写合并已经真的生效”变成可被变异证红的读数，而不是口头假设。
+#[cfg(feature = "framebuffer")]
+fn t_fb_map_wc() -> bool {
+    use crate::arch::x86_64::cpu;
+    use crate::display::frame::Frame;
+    let f = match Frame::init() {
+        Ok(f) => f,
+        Err(e) => {
+            crate::log_fatal!("fbmap: 判据不成立 Frame::init 失败 {:?}", e);
+            return false;
+        }
+    };
+    let (_, _, _, ours) = f.addrs();
+    let leaf = match crate::mm::leaf_value(ours) {
+        Some(v) => v,
+        None => {
+            crate::log_fatal!("fbmap: 判据不成立 窗口 {:#x} 没有叶子映射", ours);
+            return false;
+        }
+    };
+    let pat = cpu::rdmsr(cpu::MSR_IA32_PAT);
+    let pat5_wc = ((pat >> 40) & 0xff) == 0x01;
+    let pat2_uc_minus = ((pat >> 16) & 0xff) == 0x07;
+    let pte_wc = (leaf & (1 << 3)) != 0 && (leaf & (1 << 7)) != 0 && (leaf & (1 << 4)) == 0;
+    crate::log_info!(
+        "fbmap: leaf={:#x} pte_wc={} pat={:#x} pat5_wc={} pat2_uc_minus={} ⇒ {}",
+        leaf, pte_wc, pat, pat5_wc, pat2_uc_minus, pte_wc && pat5_wc && pat2_uc_minus
+    );
+    pte_wc && pat5_wc && pat2_uc_minus
+}
+
+#[cfg(feature = "framebuffer")]
+ktest!(KT_FB_MAP_WC, t_fb_map_wc);
 #[cfg(feature = "ps2-kbd")]
 ktest!(KT_KBD_INJECT, t_kbd_inject);
 

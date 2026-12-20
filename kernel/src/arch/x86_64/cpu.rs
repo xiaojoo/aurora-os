@@ -82,6 +82,24 @@ pub const MSR_LSTAR: u32 = 0xC000_0082;
 pub const MSR_SFMASK: u32 = 0xC000_0084;
 pub const MSR_GS_BASE: u32 = 0xC000_0100;
 pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+/// IA32_PAT（Intel SDM Vol.4 MSR 0x277）。每 CPU 各一份。
+pub const MSR_IA32_PAT: u32 = 0x0000_0277;
+/// 标准页属性表（与 Linux 同形）：
+/// PAT0=WB, PAT1=WT, PAT2=UC-, PAT3=UC, PAT4=WB, PAT5=WC, PAT6=UC-, PAT7=UC。
+///
+/// **为什么不沿用复位默认值**：复位默认 PAT4..7 重复 `WB/WT/UC-/UC`，PAT5 是 WT 不是 WC；
+/// 要拿 PAT5 做帧缓冲写合并，必须显式写 IA32_PAT 并读回确认。PAT0..3 保持不变，
+/// 现有 `PageFlags::DEVICE`（PAT2=UC-）与普通 WB 页的语义不变。
+pub const PAT_TABLE_WC: u64 = 0x0007_0106_0007_0406;
+
+/// 在本 CPU 上写入标准 PAT 表（PAT5=WC），返回读回是否与期望逐位相等。
+/// 调用方负责只在本核已可执行特权 MSR 指令的 ring0 环境调用；CPUID 无 PAT 时不做任何事。
+pub fn init_pat() -> bool {
+    if !crate::arch::x86_64::cpuid::detect().pat {
+        return false;
+    }
+    wrmsr(MSR_IA32_PAT, PAT_TABLE_WC) == PAT_TABLE_WC
+}
 
 /// 读一个 64 位 MSR。只在 ring0、装机阶段用（`rdmsr` 是特权指令）。
 /// SAFETY: `msr` 必须是已知存在的编号；不存在的编号就是 #GP。

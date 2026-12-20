@@ -34,6 +34,9 @@ const P_USER: u64 = 1 << 2;
 /// 所以设备页只要 PCD=1、PWT=0、PAT=0 就落在 UC- ——对 LAPIC / I/O APIC 的 MMIO 够用。
 const P_PWT: u64 = 1 << 3;
 const P_PCD: u64 = 1 << 4;
+/// 4 KiB 叶子的 PAT 选择位（bit7）。与 `P_HUGE` 同号：大页在 bit7 是页大小，
+/// 4 KiB 叶子在 bit7 才是 PAT；本内核不在大页上设 PAT，故两者不会同时出现。
+const P_PAT: u64 = 1 << 7;
 const P_HUGE: u64 = 1 << 7;
 /// **软件位**：这一页是 COW 页（ADR-177 切片 2）。硬件不解释 bit 9–11，
 /// 由内核自己用。选 bit 9 而不是 AVL 之外的位置：Intel SDM Vol.3A 4.5 明写
@@ -182,10 +185,14 @@ pub struct PageFlags {
     writable: bool,
     executable: bool,
     user: bool,
-    /// 设备/MMIO 页：PCD=1 → 缓存类型 UC-（协议固定的 PAT2）。
+    /// 设备/MMIO 页：PCD=1 → 缓存类型 UC-（PAT2）。
     /// 用它的是 LAPIC(0xFEE00000) 与 I/O APIC(0xFEC00000) 这类**寄存器窗口**：
     /// 缓存了的寄存器读出来是旧值，写可能被合并，表现是"中断偶发丢失"这种最难查的故障。
     device: bool,
+    /// **写合并帧缓冲**：PAT=1、PWT=1、PCD=0 → PAT5=WC。
+    /// 只给线性显存写路径用；绝不能给寄存器窗口用（写延迟合并会改设备语义）。
+    /// PAT5 的 WC 类型由 `cpu::init_pat()` 在每核写 IA32_PAT 明确建立，不靠复位默认值。
+    wc: bool,
 }
 
 impl PageFlags {
@@ -194,20 +201,22 @@ impl PageFlags {
         if writable && executable {
             return Err(MmError::WxViolation);
         }
-        Ok(Self { writable, executable, user, device: false })
+        Ok(Self { writable, executable, user, device: false, wc: false })
     }
-    pub const RX: PageFlags = PageFlags { writable: false, executable: true, user: false, device: false };
-    pub const RW: PageFlags = PageFlags { writable: true, executable: false, user: false, device: false };
+    pub const RX: PageFlags = PageFlags { writable: false, executable: true, user: false, device: false, wc: false };
+    pub const RW: PageFlags = PageFlags { writable: true, executable: false, user: false, device: false, wc: false };
     /// 设备页一律不可执行、不给用户态，且不可缓存
-    pub const DEVICE: PageFlags = PageFlags { writable: true, executable: false, user: false, device: true };
+    pub const DEVICE: PageFlags = PageFlags { writable: true, executable: false, user: false, device: true, wc: false };
+    /// 帧缓冲写合并（PAT5=WC）：只写线性显存，不可执行、不给用户态。
+    pub const MMIO_WC: PageFlags = PageFlags { writable: true, executable: false, user: false, device: false, wc: true };
     // 用户态组合（M4）。W^X 由 new() 强制，这两条就是它存在的理由：
     // 用户代码页永远不可写、用户数据/栈页永远不可执行。
-    pub const USER_RX: PageFlags = PageFlags { writable: false, executable: true, user: true, device: false };
+    pub const USER_RX: PageFlags = PageFlags { writable: false, executable: true, user: true, device: false, wc: false };
     /// 只读且**不可执行**的用户页。第三条是必须的：只有 `USER_RX`/`USER_RW` 时，
     /// 加载器碰到 ELF 的 `r--` 段（`.rodata`）只能二选一——多给 X 或者多给 W，
     /// 两者都比容器要求宽，而"按容器给的最小权限"才是 §6.4 那条承诺的内容。
-    pub const USER_R: PageFlags = PageFlags { writable: false, executable: false, user: true, device: false };
-    pub const USER_RW: PageFlags = PageFlags { writable: true, executable: false, user: true, device: false };
+    pub const USER_R: PageFlags = PageFlags { writable: false, executable: false, user: true, device: false, wc: false };
+    pub const USER_RW: PageFlags = PageFlags { writable: true, executable: false, user: true, device: false, wc: false };
 
     const fn bits(self) -> u64 {
         let mut b = P_PRESENT;
@@ -219,6 +228,10 @@ impl PageFlags {
         }
         if self.device {
             b |= P_PCD;
+        }
+        if self.wc {
+            // WC 的 PAT 索引是 5 = (PAT=1,PCD=0,PWT=1)，见 Intel SDM Vol.3A 表 12-3。
+            b |= P_PAT | P_PWT;
         }
         if !self.executable {
             b |= P_NX;
@@ -904,9 +917,34 @@ impl Drop for MmioMapping {
     }
 }
 
+/// 帧缓冲写合并是否已经由 `cpu::init_pat()` 在本核建立（PAT5=WC）。
+/// `map_mmio_wc` 在未建立时明确拒绝，调用方退回 `map_mmio` 的 UC-，不猜 PAT 表。
+static WC_PAT_READY: AtomicBool = AtomicBool::new(false);
+
+/// 记录 IA32_PAT 是否已经写成标准表（PAT2=UC-、PAT5=WC 且读回一致）。
+pub fn set_pat_wc(ready: bool) {
+    WC_PAT_READY.store(ready, Ordering::Release);
+}
+
 /// 映射一段设备物理地址。VA 走 `alloc_va_range`（所以它进登记表，drop 时放手），
-/// 页标志应当用 `PageFlags::DEVICE`（PCD ⇒ UC-，不可执行、不给用户态）。
+/// 页标志用 `PageFlags::DEVICE`（PCD ⇒ UC-，不可执行、不给用户态）。
 pub fn map_mmio(pa: u64, pages: usize) -> Result<MmioMapping, MmError> {
+    map_mmio_with_flags(pa, pages, PageFlags::DEVICE)
+}
+
+/// 映射一段设备物理地址（或帧缓冲）。`write_combine=true` 且 PAT5=WC 已由
+/// `set_pat_wc(true)` 确认时使用 `PageFlags::MMIO_WC`，否则退回 `PageFlags::DEVICE`
+/// （UC-，设备寄存器与不支持 PAT 的 CPU 都保持原语义）。
+pub fn map_mmio_mode(pa: u64, pages: usize, write_combine: bool) -> Result<MmioMapping, MmError> {
+    let flags = if write_combine && WC_PAT_READY.load(Ordering::Acquire) {
+        PageFlags::MMIO_WC
+    } else {
+        PageFlags::DEVICE
+    };
+    map_mmio_with_flags(pa, pages, flags)
+}
+
+fn map_mmio_with_flags(pa: u64, pages: usize, flags: PageFlags) -> Result<MmioMapping, MmError> {
     if pages == 0 || (pa % PAGE as u64) != 0 {
         return Err(MmError::InvalidAddress);
     }
@@ -918,7 +956,6 @@ pub fn map_mmio(pa: u64, pages: usize) -> Result<MmioMapping, MmError> {
         crate::log_warn!("map_mmio refused: {:#x} lies inside 2 MiB huge page {:#x}", va.0, block);
         return Err(MmError::HugeConflict);
     }
-    let flags = PageFlags::DEVICE;
     {
         let _g = vmm();
         for k in 0..pages {

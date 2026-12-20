@@ -559,6 +559,12 @@ fn stage_framebuffer() {
         "frame: 地址 memmap基址={:#x} 长度={:#x} limine={:#x} 我们的窗口={:#x} limine==HHDM+pa={} limine==我们的窗口={} 在我们页表里映着={}",
         pa, len, lva, ours, is_hhdm, is_ours, is_mapped_here
     );
+    let leaf = mm::leaf_value(ours).unwrap_or(0);
+    let wc_mapped = (leaf & (1 << 3)) != 0 && (leaf & (1 << 7)) != 0 && (leaf & (1 << 4)) == 0;
+    crate::log_info!(
+        "frame: 缓存模式={} leaf={:#x}（帧缓冲 PAT5=WC，其余 MMIO 仍 UC-）",
+        if wc_mapped { "WC-写合并" } else { "UC-设备" }, leaf
+    );
     // `fbcon-live` 是**终端**：不画测试图案。它会在开场被终端清屏覆盖，
     // 但在那之前（ktests 与 init 启动的几秒里）用户看到的就是下面那三条红绿蓝色带
     // —— 用户两次截图都在问这件事（§250/§251）。取样式变体（framebuffer / fbcon-mirror）照旧画。
@@ -777,6 +783,16 @@ fn stage_cpu_protections() {
         );
         exit::finish(exit::Code::BootInvalid);
     }
+
+    // PAT 表每 CPU 一份：BSP 在这里先写标准表并读回；mm 只有在读回一致时才允许帧缓冲 WC 映射。
+    // PAT2 保持 UC-（LAPIC/IOAPIC 等设备寄存器语义不动），PAT5=WC 专供线性显存写合并。
+    let pat_ok = cpu::init_pat();
+    mm::set_pat_wc(pat_ok);
+    let pat_seen = if feat.pat { cpu::rdmsr(cpu::MSR_IA32_PAT) } else { 0 };
+    crate::log_info!(
+        "pat: cpuid={} table={:#x} 读回={:#x} wc_ready={}",
+        feat.pat, cpu::PAT_TABLE_WC, pat_seen, pat_ok
+    );
 
     match trap::install_exception_stack(cpu::BSP_SLOT) {
         Ok(si) => crate::log_info!(
