@@ -78,6 +78,25 @@ def test_sha_stale() -> None:
     assert any("SYS_GAMMA" in b and "不一致" in b for b in bad), bad
 
 
+def test_crlf_lf_equivalence() -> None:
+    """2026-12-20 回归：user.rs 带 text=auto，Windows 检出 CRLF / Linux 检出 LF。
+    sha 必须对 LF 归一化字节取——同一份源码两种行尾要算出同一个号表、同一条 sha，
+    否则号表在生成平台绿、在另一平台必红（Linux CI 自 ADR-762 起每 push 必红的根因）。"""
+    kernel_crlf = KERNEL.replace("\n", "\r\n")
+    assert gen.render(kernel_crlf.encode("utf-8")) == gen.render(KERNEL.encode("utf-8"))
+    bad = syz.check_texts(kernel_crlf, _numbers(KERNEL), DESC, min_consts=1, min_calls=1)
+    assert bad == [], bad
+
+
+def test_sha_stale_crlf() -> None:
+    """负样本：行尾归一化不许把真漂移放过去——CRLF 文本里改一个号仍须红。"""
+    numbers = _numbers(KERNEL)
+    kernel_changed = KERNEL.replace("SYS_GAMMA: u64 = 3", "SYS_GAMMA: u64 = 4").replace("\n", "\r\n")
+    bad = syz.check_texts(kernel_changed, numbers, DESC, min_consts=1, min_calls=1)
+    assert any("sha256 过期" in b for b in bad), bad
+    assert any("SYS_GAMMA" in b and "不一致" in b for b in bad), bad
+
+
 def test_unknown_const_in_desc() -> None:
     desc = DESC + "\n# SYS_NOPE — ghost\ndup2(oldfd handle, newfd handle)\n"
     bad = syz.check_texts(KERNEL, _numbers(KERNEL), desc, min_consts=1, min_calls=1)

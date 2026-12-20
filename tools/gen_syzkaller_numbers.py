@@ -34,7 +34,15 @@ def parse_kernel_consts(text: str) -> dict[str, int]:
 
 
 def render(kernel_bytes: bytes) -> str:
-    """按固定格式渲染号表：头 3 行（来源 + sha256 + 条目数），正文按号升序排。"""
+    """按固定格式渲染号表：头 3 行（来源 + sha256 + 条目数），正文按号升序排。
+
+    **行尾归一化（2026-12-20）**：sha256 必须对 **LF 归一化后的字节**取，不能对工作区
+    原始字节取。`user.rs` 带 `text=auto` 属性，git 在 Windows 检出 CRLF、Linux 检出 LF——
+    同一份源码两个平台字节不同 ⇒ 原始字节 sha 不同 ⇒ 号表在生成平台绿、在另一平台必红
+    （实测 Linux CI `check-syzkaller-desc` 自 ADR-762 落地起每 push 必红）。归一化到 LF
+    （git 索引里的规范形）后，两平台算出同一个 sha。解析同样用归一化字节，保证确定性。
+    """
+    kernel_bytes = kernel_bytes.replace(b"\r\n", b"\n")
     consts = parse_kernel_consts(kernel_bytes.decode("utf-8", errors="replace"))
     if not consts:
         raise SystemExit("kernel/src/sched/user.rs 里没抽到任何 SYS_* 常量（正则/路径坏了）")

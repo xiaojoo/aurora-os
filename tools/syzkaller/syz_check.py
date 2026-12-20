@@ -101,6 +101,9 @@ def check_texts(
     min_calls: int = MIN_CALLS,
 ) -> list[str]:
     bad: list[str] = []
+    # 行尾归一化（2026-12-20）：与 gen_syzkaller_numbers.py 同口径，sha 对 LF 归一化字节取。
+    # user.rs 带 text=auto，Windows 检出 CRLF / Linux 检出 LF，原始字节 sha 两平台不同。
+    kernel_text = kernel_text.replace("\r\n", "\n")
     kernel = parse_kernel(kernel_text)
     if len(kernel) < min_consts:
         bad.append(f"user.rs 只抽出 {len(kernel)} 个 SYS_* 常量（< {min_consts}）—— 正则/路径坏了，门禁在空转")
@@ -166,6 +169,8 @@ def main(argv: list[str]) -> int:
     except OSError as exc:
         print(f"check-syzkaller-desc: 读文件失败：{exc}")
         return 1
+    # 行尾归一化（2026-12-20）：sha 对 LF 归一化字节取，与生成器同口径，跨平台一致。
+    kernel_bytes = kernel_bytes.replace(b"\r\n", b"\n")
     bad = check_texts(
         kernel_bytes.decode("utf-8", errors="replace"),
         numbers_text,
