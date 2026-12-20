@@ -261,8 +261,12 @@ pub extern "C" fn kmain() -> ! {
     // ---- Stage0：串口。先自证能收发，否则后面每条“成功”日志都是假证据
     serial::init();
     if !serial::is_ready() {
-        // 这里已经不可能输出原因了，只能靠独立退出码把“串口是哑的”和其它失败分开
+        // 默认/测试档：串口是判定证据通道，哑了必须用独立退出码拒启。
+        // live-iso 产品档：VMware 默认虚拟机与真机可以没有 COM1，继续走帧缓冲控制台。
+        #[cfg(not(feature = "live-iso"))]
         exit::finish(exit::Code::BootInvalid);
+        #[cfg(feature = "live-iso")]
+        crate::log_warn!("serial: 回环自检失败（无 COM1）⇒ 仅帧缓冲控制台继续启动");
     }
     crate::log_info!("boot-ok: aurora stage0 serial up (com1 0x3f8)");
     #[cfg(feature = "kdump-early-panic")]
@@ -2347,7 +2351,12 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         crate::log_warn!("init-user: 没有 MADT，控制台未授予"); bail!(1246, led, led_n, owner);
     };
     if let Err(e) = serial::enable_rx(&madt) {
-        crate::log_warn!("init-user: 控制台接收初始化失败 {:?}", e); bail!(1249, led, led_n, owner);
+        // live-iso 产品档：没有 COM1 时串口接收本来就不可用，控制台改走 PS/2 键盘；
+        // 不能因此让会话创建失败（否则 init 返 None → 桌面立即停机）。
+        #[cfg(feature = "live-iso")]
+        crate::log_warn!("init-user: 控制台串口接收不可用 {:?} ⇒ 仅键盘输入", e);
+        #[cfg(not(feature = "live-iso"))]
+        { crate::log_warn!("init-user: 控制台接收初始化失败 {:?}", e); bail!(1249, led, led_n, owner); }
     }
     let console = match handle::grant_console(owner, RIGHT_READ | RIGHT_WRITE | RIGHT_DUP | RIGHT_TRANSFER, sid) {
         Ok(h) => h, Err(e) => { crate::log_warn!("init-user: 控制台授予失败 {:?}", e); bail!(1252, led, led_n, owner); }

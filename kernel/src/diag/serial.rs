@@ -309,13 +309,21 @@ pub fn write_bytes_sid(_sid: usize, bytes: &[u8]) -> usize {
         return 0;
     }
     let mut done = 0;
+    let serial_ready = is_ready();
     for &b in bytes {
-        if !putb(b) {
-            break;
+        if serial_ready {
+            if !putb(b) {
+                break;
+            }
+        } else {
+            // 无 COM1（VMware 默认虚拟机、真机无调试串口）不是控制台失败：
+            // 字节仍要进最近日志环，并交给 fbcon 会话镜像；否则 write 返回 0，
+            // live 桌面无正文且 shell 会误判输出失败而退出。
+            ring_push(b);
         }
         done += 1;
     }
-    // S6d：控制台的字节流也进同一个环 ⇒ 画面镜像的是"控制台上真看到的东西"，不只是内核日志。
+    // S6d：控制台的字节流也进同一个环 ⇒ 画面镜像的是“控制台上真看到的东西”，不只是内核日志。
     // 只旁挂**真写出去的那一截**（`done`），串口因背压少写的字节不该在画面上假装存在。
     // S6p：进的是**这个会话**的环。
     #[cfg(feature = "framebuffer")]
