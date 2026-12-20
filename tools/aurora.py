@@ -6445,6 +6445,89 @@ def perf_prev_write(names: set[str]) -> None:
         pass
 
 
+# 裁决 C 的「不参与用时偏离判定」名单（§482 + 2026-12-20）。
+#
+# **期望 HANG**（§482）：被**故意**跑到超时（`fault-if-carriage` 用 `min(timeout, 60)`，
+# 因为 ADR-021 要求它必须挂死）。拿它跟 6.6 s 的正常变体比，得到 9.07x，于是这一行报
+# 「慢」——而那个 60 s 是**设计**，不是慢。
+#
+# **注入档中途 fatal**（2026-12-20 定因）：注入故障在用例表**中途**把内核杀掉（本链判定
+# EXCEPTION），它跑过多少条用例取决于触发用例在 `.ktests` **链接顺序**里排第几
+# （AGENTS：顺序由链接器决定，不是源码顺序）。实测 `block-notify,fault-notify-panic-fatal`：
+# 基线 5.16s（跑了 47 条，0.111 s/条）→ 18.11s（166 条，0.109 s/条）→ 17.53s（151 条，
+# 0.116 s/条）；同链 `block-notify` 全表 173 条 19.4s（0.112 s/条）。**每条用例的耗时
+# 没变**——触发用例 `t_block_notify_ring3` 从链接顺序第 47 位挪到了第 151/166 位。
+# 同类还有 `fault-notify-lock-rank`（14.0s ↔ 4.0s）、`fault-shootdown-noack`（3.6s ↔ 9.7s）。
+# 墙钟量的是"触发用例排第几"，不是性能；与 §482 同一条道理：量具不该把设计算成回归。
+# 代价：这些注入档不承担性能判据——跑完整张表的 PASS/FAIL 档照旧兜底。
+_EXPECT_HANG_VARIANTS = {"fault-if-carriage", "irq-sticky-pxis"}
+
+
+def perf_skip_reason(
+    variant: str, chain_verdicts: dict[str, list[tuple[str, float]]]
+) -> str | None:
+    """裁决 C 的「该变体不参与用时偏离判定」判据；返回打印出来的理由，参与则 None。
+
+    `chain_verdicts` 是 `run_times_read_verdicts(since=_chain_t0)`：本链该变体的
+    `(判定, 秒)` 样本。只有**本链全部样本都是 EXCEPTION** 才排除——若一个平时
+    跑完整张表的变体偶发 EXCEPTION，那是正确性行（期望 PASS）该管的事，不在这里放过。
+    """
+    if variant in _EXPECT_HANG_VARIANTS:
+        return f"{variant}: 期望 HANG（设计如此）⇒ 不参与用时偏离判定"
+    verdicts = {vd for vd, _ in chain_verdicts.get(variant, [])}
+    if verdicts == {"EXCEPTION"}:
+        return (f"{variant}: 注入档中途 fatal（本链判定 EXCEPTION）⇒ 用时=触发用例在"
+                f"链接顺序里的位置，不参与用时偏离判定")
+    return None
+
+
+_SLOW_ABS, _SLOW_REL = 3.0, 2.0
+
+
+def perf_find_deviations(
+    times: dict[str, list[float]],
+    all_times: dict[str, list[float]],
+    chain_verdicts: dict[str, list[tuple[str, float]]],
+) -> tuple[list[tuple[str, float, float, float, int]], list[str], float, list[str]]:
+    """裁决 C 的纯逻辑部分：返回 `(rows, 打印行, 整链校准值, 单链偏慢名单)`。
+
+    - `rows`：`(变体, 本轮最差, 基线, 比值, 本轮样本数)`，参与判定的变体；
+    - 单链偏慢名单的**确认**（连着两链才判红）不在这里，由 `perf_prev_*` 管；
+    - 校准值 = 各变体比值的中位数（双峰/整机慢时把绝对门槛抬高）；
+    - 红的条件：`比值 > _SLOW_ABS`（3.0）**且** `比值 > _SLOW_REL × 校准值`。
+
+    拆出来是为了能单测：拿合成的 `times`/`all_times`/`chain_verdicts` 直接跑，
+    证「注入档中途 fatal 被跳过」且「真正跑完整表的慢 PASS 档照样判红」。"""
+    rows: list[tuple[str, float, float, float, int]] = []
+    lines: list[str] = []
+    for v, xs in sorted(times.items()):
+        why = perf_skip_reason(v, chain_verdicts)
+        if why:
+            lines.append(why)
+            continue
+        # **基线用最近 `PERF_WINDOW_DAYS` 天的样本**（滚动窗口），**本次看整链内最差那次**（不摊薄）。
+        med = perf_median(all_times, v)
+        cur = max(xs)
+        if med is None:
+            lines.append(f"{v}: 历史样本不足 3 ⇒ 不谈偏离（本轮最差 {cur:.1f}s）")
+            continue
+        rows.append((v, cur, med, cur / med if med > 0 else 0.0, len(xs)))
+    ratios = sorted(r[3] for r in rows)
+    if ratios:
+        k = len(ratios)
+        cal = ratios[k // 2] if k % 2 else (ratios[k // 2 - 1] + ratios[k // 2]) / 2.0
+    else:
+        cal = 1.0
+    slow: list[str] = []
+    for v, cur, med, ratio, n in rows:
+        lines.append(f"{v}: 本次最差 {cur:.1f}s / 基线 {med:.1f}s = {ratio:.2f}x"
+                     f"（本轮 {n} 跑，校准后 {ratio / cal:.2f}x）")
+        if ratio > _SLOW_ABS and ratio > _SLOW_REL * cal:
+            slow.append(f"{v}: {ratio:.2f}x（最差 {cur:.1f}s，基线 {med:.1f}s，"
+                        f"整链校准 {cal:.2f}x）")
+    return rows, lines, cal, slow
+
+
 def check_disk_content(log: str) -> list[str]:
     """内核 DMA 读回来的块必须与宿主机镜像的对应偏移逐字节相同。
 
@@ -12137,12 +12220,15 @@ def check_aurorafs_format() -> list[str]:
 
 
 def check_perf_compare() -> list[str]:
-    proc = subprocess.run([sys.executable, str(ROOT / "tools" / "test_perf_compare.py")],
-                          cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if proc.returncode != 0:
-        return [proc.stdout.strip() or "5% 性能比较器自测非零退出"]
-    return []
+    bad: list[str] = []
+    for script, label in (("test_perf_compare.py", "5% 性能比较器自测非零退出"),
+                          ("test_perf_verdict.py", "裁决 C 变体用时偏离自测非零退出")):
+        proc = subprocess.run([sys.executable, str(ROOT / "tools" / script)],
+                              cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if proc.returncode != 0:
+            bad.append(proc.stdout.strip() or label)
+    return bad
 
 
 def check_sbom_formats() -> list[str]:
@@ -14771,15 +14857,6 @@ def do_test(timeout: int) -> int:
         _all_times[_v] = [_t for _vd, _t in _pairs if _vd == _mode]
     _slow: list[str] = []
     _perf_lines: list[str] = []
-    # §482：**期望 HANG 的变体不参与这项判定。**
-    #
-    # 它们被**故意**跑到超时（`fault-if-carriage` 用 `min(timeout, 60)`，
-    # 因为 ADR-021 要求它必须挂死）。拿它跟 6.6 s 的正常变体比，得到 9.07x，
-    # 于是这一行报「慢」——而那个 60 s 是**设计**，不是慢。
-    #
-    # 实测（§482 整链）：71 变体 / 2 不符合，其中一条就是它。
-    # 这与 §481 修 `sha_verdict` 是同一类缺陷：**一个量具把别人的结论算进自己的账**。
-    _EXPECT_HANG_VARIANTS = {"fault-if-carriage", "irq-sticky-pxis"}
     # 2026-12-15 判定表复测：先量**这台机器今天整体慢多少**，再看单个变体。
     #
     # 旧写法直接拿 `本次 / 历史基线 > 3.0` 判：口径是"这台机器永远一样快"。实测不成立——
@@ -14790,31 +14867,11 @@ def do_test(timeout: int) -> int:
     # 现在两条同时成立才红：`比值 > 3.0`（绝对门槛，HANG/死锁仍由 300s 那一档兜住）**且**
     # `比值 / 整链比值中位数 > 2.0`（相对门槛，只有"比同链的同伴还慢一倍"才算这一个变体的事）。
     # 校准值一起印出来，读数的人能看到"今天是整机慢还是这个变体慢"。
-    _rows: list[tuple[str, float, float, float, int]] = []  # (变体, 最差, 基线, 比值, 样本数)
-    for _v, _xs in sorted(_times.items()):
-        if _v in _EXPECT_HANG_VARIANTS:
-            _perf_lines.append(f"{_v}: 期望 HANG（设计如此）⇒ 不参与用时偏离判定")
-            continue
-        # **基线用最近 `PERF_WINDOW_DAYS` 天的样本**（滚动窗口），**本次看整链内最差那次**（不摊薄）。
-        _med = perf_median(_all_times, _v)
-        _cur = max(_xs)
-        if _med is None:
-            _perf_lines.append(f"{_v}: 历史样本不足 3 ⇒ 不谈偏离（本轮最差 {_cur:.1f}s）")
-            continue
-        _rows.append((_v, _cur, _med, _cur / _med if _med > 0 else 0.0, len(_xs)))
-    _ratios = sorted(r[3] for r in _rows)
-    if _ratios:
-        _k = len(_ratios)
-        _cal = _ratios[_k // 2] if _k % 2 else (_ratios[_k // 2 - 1] + _ratios[_k // 2]) / 2.0
-    else:
-        _cal = 1.0
-    _SLOW_ABS, _SLOW_REL = 3.0, 2.0
-    for _v, _cur, _med, _ratio, _n in _rows:
-        _perf_lines.append(f"{_v}: 本次最差 {_cur:.1f}s / 基线 {_med:.1f}s = {_ratio:.2f}x"
-                           f"（本轮 {_n} 跑，校准后 {_ratio / _cal:.2f}x）")
-        if _ratio > _SLOW_ABS and _ratio > _SLOW_REL * _cal:
-            _slow.append(f"{_v}: {_ratio:.2f}x（最差 {_cur:.1f}s，基线 {_med:.1f}s，"
-                         f"整链校准 {_cal:.2f}x）")
+    #
+    # 「不参与」判据（期望 HANG、注入档中途 fatal）与偏离逻辑在 `perf_find_deviations`，
+    # 理由与实测见 `perf_skip_reason` 上方。
+    _chain_vds = run_times_read_verdicts(since=_chain_t0)
+    _rows, _perf_lines, _cal, _slow = perf_find_deviations(_times, _all_times, _chain_vds)
     # **复现才算回归**：一条要连着两链都偏慢才判红，单链只留一条"等下一链"的记账。
     # 理由：这条链本身是 71 变体各 1 个样本的横截面，量的是宿主今天的速度分布
     # （本轮整链校准 1.39x，`framebuffer` 单跑 21.0s / 基线 7.0s 也是 3.00x 而它没有回归），
