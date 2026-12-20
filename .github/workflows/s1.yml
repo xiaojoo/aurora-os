@@ -384,8 +384,10 @@ jobs:
             exit 1
           fi
           ok_count=$(grep -c '^\[ ok \]' gates.log || true)
-          if [ "$ok_count" -ne 54 ]; then
-            echo "::error::Linux 静态门禁 ok 数=$ok_count，期望 54（见 gates.log）"
+          # 57 道里 nofloat 两道在无镜像的 Linux 检出上必然 FAIL ⇒ 期望 55（不是 54：
+          # 57 道被加满后这条期望没跟着改，2026-12-20 实测 ok=55 被它误报红）。
+          if [ "$ok_count" -ne 55 ]; then
+            echo "::error::Linux 静态门禁 ok 数=$ok_count，期望 55（见 gates.log）"
             exit 1
           fi
-          echo 'Linux 静态门禁：54 项 ok；仅 nofloat 两项目标缺失镜像'
+          echo 'Linux 静态门禁：55 项 ok；仅 nofloat 两项目标缺失镜像'
