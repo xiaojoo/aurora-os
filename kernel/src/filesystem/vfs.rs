@@ -284,10 +284,25 @@ pub struct AhciDisk {
     pub port: u8,
 }
 
+/// Live-iso 内嵌只读根：仅 `live-iso` 档存在。口 5 是该档的运行期根
+/// （`fs_open::PORT`），没有 AHCI 盘时由它从 `.rodata` 提供 FAT32 字节。
+#[cfg(feature = "live-iso")]
+pub const LIVE_ROOT_IMG: &[u8] = include_bytes!("../../fixtures/live-root.fat");
+
 impl Block for AhciDisk {
     fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), BlockError> {
         if dst.is_empty() || dst.len() % SECTOR_BYTES != 0 {
             return Err(BlockError::Refused);
+        }
+        #[cfg(feature = "live-iso")]
+        if self.port == 5 {
+            let start = (lba as usize).checked_mul(SECTOR_BYTES).ok_or(BlockError::Refused)?;
+            let end = start.checked_add(dst.len()).ok_or(BlockError::Refused)?;
+            if end > LIVE_ROOT_IMG.len() {
+                return Err(BlockError::Refused);
+            }
+            dst.copy_from_slice(&LIVE_ROOT_IMG[start..end]);
+            return Ok(());
         }
         for (i, chunk) in dst.chunks_mut(SECTOR_BYTES).enumerate() {
             // `Xfer` 里的取证读数（完成状态、内容哈希）在这一层被丢掉：上层要的是字节本身。
@@ -301,6 +316,10 @@ impl Block for AhciDisk {
         if src.is_empty() || src.len() % SECTOR_BYTES != 0 {
             return Err(BlockError::Refused);
         }
+        #[cfg(feature = "live-iso")]
+        if self.port == 5 {
+            return Err(BlockError::Refused);
+        }
         for (i, chunk) in src.chunks(SECTOR_BYTES).enumerate() {
             // 与读同构：取证读数留在驱动里，成因从 `Err` 一路上来。
             ahci::write_bytes(self.port, lba + i as u64, chunk).map_err(block_err)?;
@@ -309,6 +328,10 @@ impl Block for AhciDisk {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
+        #[cfg(feature = "live-iso")]
+        if self.port == 5 {
+            return Ok(());
+        }
         ahci::flush(self.port).map_err(block_err)
     }
 
@@ -321,6 +344,10 @@ impl Block for AhciDisk {
     }
 
     fn ensure_readable(&self) -> Result<(), BlockError> {
+        #[cfg(feature = "live-iso")]
+        if self.port == 5 {
+            return Ok(());
+        }
         if ahci::state(self.port) == ahci::State::Quarantined
             || ahci::async_stats().is_some_and(|s| s.poisoned)
         {
@@ -331,6 +358,10 @@ impl Block for AhciDisk {
     }
 
     fn disk_key(&self) -> DiskKey {
+        #[cfg(feature = "live-iso")]
+        if self.port == 5 {
+            return DiskKey::Mem;
+        }
         DiskKey::Ahci(self.port)
     }
     /// 真驱动可以合并（ADR-194 补记）：128 扇区留足余量。
@@ -339,6 +370,10 @@ impl Block for AhciDisk {
     }
 
     fn as_async(&self) -> Option<&dyn AsyncBlock> {
+        #[cfg(feature = "live-iso")]
+        if self.port == 5 {
+            return None;
+        }
         Some(self)
     }
 }

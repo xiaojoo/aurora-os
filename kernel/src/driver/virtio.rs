@@ -714,16 +714,27 @@ fn notify_addr(noff: u16, cap_offset: u32, mult: u32) -> usize {
     cap_offset as usize + (u64::from(mult) * u64::from(noff)) as usize
 }
 
-fn claim(class: u8) -> Result<(Dev, u8, [Cap; 8]), VirtioError> {
+/// 按厂商/类找一台 PCI 功能；调用方决定要不要读 virtio 能力链。
+fn find(vendor: u16, class: u8) -> Result<Dev, VirtioError> {
     let info = pci::info().ok_or(VirtioError::NoDevice)?;
     let Some(dev) = (0..info.n)
         .filter_map(pci::dev)
-        .find(|d| d.vendor == VENDOR && d.class() == class)
+        .find(|d| d.vendor == vendor && d.class() == class)
     else {
         return Err(VirtioError::NoDevice);
     };
+    Ok(dev)
+}
+
+fn claim(class: u8) -> Result<(Dev, u8, [Cap; 8]), VirtioError> {
+    let dev = find(VENDOR, class)?;
     let (n, caps) = read_caps(&dev)?;
     Ok((dev, n, caps))
+}
+
+/// 供 e1000 后端认领 Intel 网卡：不走 virtio 能力链。
+pub(super) fn claim_intel_net() -> Result<Dev, VirtioError> {
+    find(0x8086, PCI_CLASS_NETWORK)
 }
 
 /// 认领**一台**设备、握手、建环，放进第 `slot` 槽。
@@ -820,7 +831,7 @@ pub fn status_at(i: usize) -> Option<(u16, u64, usize, u32, Option<bool>, u16)> 
 }
 
 /// 有界轮询一个 u16 读数直到它满足条件。TSC 计时，不依赖中断（这条路径可能在 IF=0 下跑）。
-fn wait_u16<F: Fn(u16) -> bool>(read: impl Fn() -> Result<u16, DriverError>, want: F, ms: u64) -> Option<u16> {
+pub(super) fn wait_u16<F: Fn(u16) -> bool>(read: impl Fn() -> Result<u16, DriverError>, want: F, ms: u64) -> Option<u16> {
     let t0 = crate::tsc::now();
     let budget = crate::clock::hz().map_or(ms * 4_000_000, |hz| hz * ms / 1000);
     loop {
@@ -1400,10 +1411,14 @@ fn bn<T>(f: impl FnOnce(&Net) -> Result<T, VirtioError>) -> Result<T, VirtioErro
 /// 认领网卡、握手、把 TX 队列建起来（RX 队列只读门位、不使能 —— 收方向是 M8-a②）。
 /// 幂等，与 `bind()` 同理。
 pub fn bind_net() -> Result<(), VirtioError> {
-    if NET_DEV.get().is_some() {
+    if NET_DEV.get().is_some() || crate::driver::e1000::bound() {
         return Ok(());
     }
-    let (dev, n, caps) = claim(PCI_CLASS_NETWORK)?;
+    let (dev, n, caps) = match claim(PCI_CLASS_NETWORK) {
+        Ok(v) => v,
+        Err(VirtioError::NoDevice) => return crate::driver::e1000::bind(),
+        Err(e) => return Err(e),
+    };
     let common = find_cap(&caps, n, CAP_COMMON_CFG).ok_or(VirtioError::NoCommonCap)?;
     let notify_cap = find_cap(&caps, n, CAP_NOTIFY_CFG).ok_or(VirtioError::NoCommonCap)?;
     let ctx = DriverCtx::for_device(MOD_VIRTIO, dev);
@@ -1512,6 +1527,34 @@ pub fn bind_net() -> Result<(), VirtioError> {
 }
 
 pub fn net_info() -> Option<NetInfo> {
+    if NET_DEV.get().is_none() {
+        return crate::driver::e1000::info().map(|d| NetInfo {
+            bdf: d.bdf,
+            device_id: d.device_id,
+            class: d.class,
+            qsize: 0,
+            notify: 0,
+            notify_mult: 0,
+            noff_rx: 0,
+            noff_tx: 0,
+            rx_qsize: 8,
+            rx_notify: 0,
+            rx_enable_readback: 0,
+            rx_addr_readback: None,
+            enable_readback: 0,
+            addr_readback: None,
+            num_queues: 0,
+            mac: d.mac,
+            mac_width_ok: true,
+            pairs_width_ok: None,
+            mtu: d.mtu,
+            max_pairs: 0,
+            link: d.link,
+            cfg_len: 0,
+            cfg_raw: [0; 16],
+            df0: 0,
+        });
+    }
     NET_DEV.get().map(|d| NetInfo {
         bdf: d.bdf,
         device_id: d.device_id,
@@ -1538,6 +1581,17 @@ pub fn net_info() -> Option<NetInfo> {
         cfg_raw: d.cfg_raw,
         df0: d.df0,
     })
+}
+
+/// 当前网卡的 IPv4 配置 `(本机地址, 网关, 掩码, DNS)`。
+/// virtio-net 沿用既有 QEMU user-net 常量；e1000 返回初始化时 DHCP 拿到的值。
+pub fn net_routes() -> ([u8; 4], [u8; 4], [u8; 4], [u8; 4]) {
+    if NET_DEV.get().is_none() {
+        if let Some(v) = crate::driver::e1000::ip_config() {
+            return v;
+        }
+    }
+    (DHCP_GUEST_IP, NET_GATEWAY_IP, NET_SUBNET_MASK, NET_DNS_IP)
 }
 
 /// 凑一帧：目的(6) 源(6) 类型(2) 图案(46)。源地址用的是**从设备配置空间读回来的那个 MAC**，
@@ -1569,6 +1623,19 @@ pub fn send_raw(frame: &[u8]) -> Result<Frame, VirtioError> {
         return Err(VirtioError::BadLen(frame.len()));
     }
     let hash = crate::ahci::fnv1a64(frame);
+    if NET_DEV.get().is_none() {
+        crate::driver::e1000::send_raw(frame)?;
+        return Ok(Frame {
+            seq: 0,
+            len: frame.len(),
+            hash,
+            avail_idx: 0,
+            used_idx: 0,
+            used_id: 0,
+            used_len: frame.len() as u32,
+            hash_after: hash,
+        });
+    }
     bn(|d| {
         let c = &d.ctx;
         let (mmio, dma, qsize) = (d.mmio, d.dma, d.qsize as usize);
@@ -1630,7 +1697,7 @@ pub use crate::network::proto::{
     OPT_END, OPT_MSG_TYPE, OPT_PAD, OPT_ROUTER,
     OPT_SUBNET_MASK, Reply, arp_learn, arp_learn_from_frame,
     arp_len, arp_lookup, arp_read_from, arp_stats,
-    build_arp_request, build_dhcp_discover, build_dns_query, build_dns_query_name,
+    build_arp_request, build_dhcp_discover, build_dhcp_request, build_dns_query, build_dns_query_name,
     build_icmp_echo_request, is_local_subnet, next_hop, parse_arp_reply,
     parse_dns_reply, parse_icmp_reply, parse_reply,
 };
@@ -1842,6 +1909,11 @@ fn rx_poll_with(d: &Net) -> Result<Option<NetRxFrame>, VirtioError> {
 
 /// 取一个设备已写好的接收帧（无则 `Ok(None)`）；消费后立即重挂缓冲。
 pub fn rx_poll_raw() -> Result<Option<NetRxFrame>, VirtioError> {
+    if NET_DEV.get().is_none() {
+        return crate::driver::e1000::poll_rx_raw().map(|o| {
+            o.map(|(data, len)| NetRxFrame { data, len, used_idx: 0, used_len: len as u32, used_id: 0 })
+        });
+    }
     bn(|d| rx_poll_with(d))
 }
 
@@ -1894,6 +1966,26 @@ pub fn rx_wait(wait_ms: u64) -> bool {
     if RX_TAP_COUNT.load(core::sync::atomic::Ordering::Acquire) > 0 {
         return true;
     }
+    if NET_DEV.get().is_none() {
+        if wait_ms == 0 {
+            return RX_TAP_COUNT.load(core::sync::atomic::Ordering::Acquire) > 0
+                || crate::driver::e1000::rx_ready();
+        }
+        let up = core::cell::Cell::new(false);
+        let _ = wait_u16(
+            || {
+                if RX_TAP_COUNT.load(core::sync::atomic::Ordering::Acquire) > 0
+                    || crate::driver::e1000::rx_ready()
+                {
+                    up.set(true);
+                }
+                Ok(if up.get() { 1 } else { 0 })
+            },
+            |v| v != 0,
+            wait_ms,
+        );
+        return up.get();
+    }
     bn(|d| {
         let seen = RX_USED_SEEN.load(core::sync::atomic::Ordering::Relaxed) as u16;
         let _ = wait_u16(
@@ -1918,6 +2010,9 @@ pub fn rx_wait(wait_ms: u64) -> bool {
 pub fn receive(wait_ms: u64) -> Result<([u8; RX_MAX_BYTES], usize, u16, u32, u32), VirtioError> {
     if let Some(f) = rx_take_tap() {
         return Ok((f.data, f.len, f.used_idx, f.used_len, f.used_id));
+    }
+    if NET_DEV.get().is_none() {
+        return crate::driver::e1000::receive(wait_ms);
     }
     bn(|d| {
         if let Some(f) = rx_poll_with(d)? {
@@ -1949,6 +2044,15 @@ pub fn receive(wait_ms: u64) -> Result<([u8; RX_MAX_BYTES], usize, u16, u32, u32
 
 /// RX 中断统计（ADR-765 判据用）。
 pub fn net_rx_stats() -> NetRxStats {
+    if NET_DEV.get().is_none() {
+        return NetRxStats {
+            armed: false,
+            irq_calls: 0,
+            frames: crate::driver::e1000::rx_frames(),
+            tap_drops: NET_RX_TAP_DROPS.load(core::sync::atomic::Ordering::Relaxed),
+            post_drops: 0,
+        };
+    }
     NetRxStats {
         armed: NET_RX_IRQ_ARMED.load(core::sync::atomic::Ordering::Acquire),
         irq_calls: NET_RX_IRQ_CALLS.load(core::sync::atomic::Ordering::Relaxed),

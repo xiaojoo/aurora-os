@@ -3170,18 +3170,18 @@ fn sys_net_info(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         return E_IO;
     }
     let Some(v) = crate::virtio::net_info() else { return E_BAD_HANDLE };
+    let (ip, gateway, mask, dns) = crate::virtio::net_routes();
     let mut blk = [0u8; 28];
     blk[0..6].copy_from_slice(&v.mac);
-    blk[6..10].copy_from_slice(&crate::virtio::DHCP_GUEST_IP);
-    blk[10..14].copy_from_slice(&crate::virtio::NET_GATEWAY_IP);
-    blk[14..18].copy_from_slice(&crate::virtio::NET_DNS_IP);
+    blk[6..10].copy_from_slice(&ip);
+    blk[10..14].copy_from_slice(&gateway);
+    blk[14..18].copy_from_slice(&dns);
     blk[18..20].copy_from_slice(&v.mtu.to_le_bytes());
     blk[20..22].copy_from_slice(&v.link.to_le_bytes());
     // 22..24 预留（保持 8 字节对齐的读数块）
-    // 24..28：子网掩码（ADR-148）。来路是 QEMU -netdev user,net=10.0.2.0/24 的
-    // 启动参数，与 DHCP_GUEST_IP 同一份"不猜"的来源；DHCP option 1 学到的
-    // 动态掩码以后可以在这里覆盖，但形状与来路必须先有约定。
-    blk[24..28].copy_from_slice(&crate::virtio::NET_SUBNET_MASK);
+    // 24..28：子网掩码（ADR-148）。virtio 路径沿用 QEMU user-net 常量；
+    // e1000 路径用初始化时 DHCP 拿到的掩码（ADR-xxxx 补记）。
+    blk[24..28].copy_from_slice(&mask);
     match copy_to_user(&blk, frame.rdi) {
         Ok(w) => w as u64,
         Err(_) => E_FAULT,

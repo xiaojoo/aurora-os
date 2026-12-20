@@ -1657,7 +1657,9 @@ known_scc = [
   "sched->boot" = 1
   "sched->capability" = 233
   "sched->diagnostics" = 11
-  "sched->driver" = 38
+  # ADR-767 完整版 live-iso：e1000 的 PCI 认领/时间等待/DHCP 构造改经 virtio 同模块辅助，
+  # sched->driver 从 38 收紧到实测 35。
+  "sched->driver" = 35
   "sched->pci" = 3
   # ADR-721：+2（`mm::reserve_va_at_checked` 与 `mm::VaDenied` 在 sched/user 的产品路径上）。
   # 这是**登记过的一次增长**：不给原因类型就保不住"已登记 vs 已映射"这条诊断，

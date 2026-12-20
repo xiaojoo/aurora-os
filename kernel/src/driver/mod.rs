@@ -596,6 +596,8 @@ pub(crate) mod ahci;
 /// ADR-364：QEMU fw_cfg 最小驱动（只做 ramfb 需要的那三件事）。
 pub(crate) mod fw_cfg;
 pub(crate) mod virtio;
+/// Intel 8254x (e1000)：VMware 默认虚拟网卡的轮询收发后端（ADR-xxxx live-iso 完整版）。
+pub(crate) mod e1000;
 /// NVMe（ADR-169）。挂在 `nvme` 特性下：新驱动先按特性落地、判据跑过再谈常开
 /// （AHCI/virtio 都是这个顺序）。
 #[cfg(feature = "nvme")]

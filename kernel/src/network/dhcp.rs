@@ -23,12 +23,18 @@ pub const OPT_MSG_TYPE: u8 = 53;
 pub const OPT_SUBNET_MASK: u8 = 1;
 /// DHCP option 3：路由器列表（取第一个 = 默认网关）。
 pub const OPT_ROUTER: u8 = 3;
+/// DHCP option 54：服务器标识（REQUEST 必须带回 OFFER 的服务器地址）。
+pub const OPT_SERVER_ID: u8 = 54;
+/// DHCP option 6：DNS 服务器列表（取第一个）。
+pub const OPT_DNS: u8 = 6;
+pub const OPT_REQUESTED_IP: u8 = 50;
 pub const OPT_END: u8 = 255;
 pub const OPT_PAD: u8 = 0;
 pub const BOOTREQUEST: u8 = 1;
 pub const BOOTREPLY: u8 = 2;
 pub const DHCP_DISCOVER: u8 = 1;
 pub const DHCP_OFFER: u8 = 2;
+pub const DHCP_REQUEST: u8 = 3;
 pub const DHCP_ACK: u8 = 5;
 
 /// BOOTP：固定段到 236，`magic` 在 236，options 从 240 起
@@ -90,6 +96,52 @@ pub fn build_dhcp_discover(mac: &[u8; 6]) -> ([u8; DHCP_FRAME_BYTES], u64) {
     (f, h)
 }
 
+const BOOTP_REQUEST_OPT_LEN: usize = 16;
+const BOOTP_REQUEST_BYTES: usize = BOOTP_OPT + BOOTP_REQUEST_OPT_LEN;
+/// REQUEST 帧比 DISCOVER 多带 option 50/54，长度固定。
+pub const DHCP_REQUEST_BYTES: usize = BOOTP_OFF + BOOTP_REQUEST_BYTES;
+const _: () = assert!(DHCP_REQUEST_BYTES <= NET_TX_MAX);
+
+/// 由 DISCOVER 改出 DHCP REQUEST：保留事务号、chaddr 与广播目的地址，
+/// 把 option 53 改成 REQUEST，并附上服务器标识与请求地址。
+pub fn build_dhcp_request(
+    mac: &[u8; 6],
+    requested: [u8; 4],
+    server_id: [u8; 4],
+) -> ([u8; DHCP_REQUEST_BYTES], u64) {
+    let (discover, _) = build_dhcp_discover(mac);
+    let mut f = [0u8; DHCP_REQUEST_BYTES];
+    let fixed = BOOTP_OFF + BOOTP_OPT;
+    f[..fixed].copy_from_slice(&discover[..fixed]);
+    let ip_len = 20 + 8 + BOOTP_REQUEST_BYTES;
+    f[16] = (ip_len >> 8) as u8;
+    f[17] = ip_len as u8;
+    let ck = ip_cksum(&f[14..34]);
+    f[24] = (ck >> 8) as u8;
+    f[25] = ck as u8;
+    let ul = 8 + BOOTP_REQUEST_BYTES;
+    f[38] = (ul >> 8) as u8;
+    f[39] = ul as u8;
+    let mut o = BOOTP_OFF + BOOTP_OPT;
+    f[o] = OPT_MSG_TYPE;
+    f[o + 1] = 1;
+    f[o + 2] = DHCP_REQUEST;
+    o += 3;
+    if server_id != [0, 0, 0, 0] {
+        f[o] = OPT_SERVER_ID;
+        f[o + 1] = 4;
+        f[o + 2..o + 6].copy_from_slice(&server_id);
+        o += 6;
+    }
+    f[o] = OPT_REQUESTED_IP;
+    f[o + 1] = 4;
+    f[o + 2..o + 6].copy_from_slice(&requested);
+    o += 6;
+    f[o] = OPT_END;
+    let h = crate::network::eth::frame_hash(&f);
+    (f, h)
+}
+
 /// 收到的那一包（BOOTREPLY）里能拿出来的事实。字段全从**收到的字节**里读，不是我以为的
 #[derive(Clone, Copy, Debug)]
 pub struct Reply {
@@ -104,6 +156,10 @@ pub struct Reply {
     pub subnet_mask: [u8; 4],
     /// option 3 的第一个地址（默认网关）；没给就是 0.0.0.0
     pub router: [u8; 4],
+    /// option 54：服务器标识；没给就是 0.0.0.0
+    pub server_id: [u8; 4],
+    /// option 6 的第一个 DNS 服务器；没给就是 0.0.0.0
+    pub dns: [u8; 4],
     pub used_idx: u16,
     pub used_len: u32,
     /// `used.id`：设备说它写的是我们挂的那一条链（今天只挂得下一条，所以合法值只有 0）
@@ -135,6 +191,8 @@ pub fn parse_reply(buf: &[u8], used_idx: u16, used_len: u32, used_id: u32) -> Re
     let mut msg_type = 0u8;
     let mut subnet_mask = [0u8; 4];
     let mut router = [0u8; 4];
+    let mut server_id = [0u8; 4];
+    let mut dns = [0u8; 4];
     let mut i = opts;
     // 有界走查：`PAD` 是单字节，其余是 `code + len + len 个字节`。
     // 长度说出去就越过这一包末尾时**停下来**，不猜——猜下去就是把畸形输入当合法，
@@ -166,6 +224,12 @@ pub fn parse_reply(buf: &[u8], used_idx: u16, used_len: u32, used_id: u32) -> Re
         if code == OPT_ROUTER && ln >= 4 {
             router = [buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]];
         }
+        if code == OPT_SERVER_ID && ln == 4 {
+            server_id = [buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]];
+        }
+        if code == OPT_DNS && ln >= 4 {
+            dns = [buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]];
+        }
         i += 2 + ln;
     }
     Ok(Reply {
@@ -178,6 +242,8 @@ pub fn parse_reply(buf: &[u8], used_idx: u16, used_len: u32, used_id: u32) -> Re
         yiaddr: [buf[b + 16], buf[b + 17], buf[b + 18], buf[b + 19]],
         subnet_mask,
         router,
+        server_id,
+        dns,
         used_idx,
         used_len,
         used_id,

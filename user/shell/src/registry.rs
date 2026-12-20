@@ -113,6 +113,7 @@ const CMD_PS: [u8; 2] = [b'p', b's'];
 const CMD_FREE: [u8; 4] = [b'f', b'r', b'e', b'e'];
 const CMD_TOP: [u8; 3] = [b't', b'o', b'p'];
 const CMD_LS: [u8; 2] = [b'l', b's'];
+const CMD_LL: [u8; 2] = [b'l', b'l'];
 const CMD_CAT: [u8; 3] = [b'c', b'a', b't'];
 const CMD_CD: [u8; 2] = [b'c', b'd'];
 const CMD_PWD: [u8; 3] = [b'p', b'w', b'd'];
@@ -166,6 +167,8 @@ fn cmd_is(cmd: &[u8], name: &[u8]) -> bool {
 
 fn cmd_help(c: &Ctx) -> bool {
     con_write(c.h, msg(M_HELP));
+    con_write(c.h, msg(M_HELP2));
+    con_write(c.h, msg(M_NL));
     true
 }
 
@@ -1247,13 +1250,13 @@ fn cmd_ip(c: &Ctx) -> bool {
         }
         con_write(c.h, msg(M_SP));
         con_write(c.h, msg(M_IP_MTU));
-        let mtu = u16::from(info.get(18).copied().unwrap_or(0)) * 256
-            + u16::from(info.get(19).copied().unwrap_or(0));
+        let mtu = u16::from(info.get(18).copied().unwrap_or(0))
+            + u16::from(info.get(19).copied().unwrap_or(0)) * 256;
         put_u64(c.h, u64::from(mtu));
         con_write(c.h, msg(M_SP));
         con_write(c.h, msg(M_IP_STATE));
-        let link = u16::from(info.get(20).copied().unwrap_or(0)) * 256
-            + u16::from(info.get(21).copied().unwrap_or(0));
+        let link = u16::from(info.get(20).copied().unwrap_or(0))
+            + u16::from(info.get(21).copied().unwrap_or(0)) * 256;
         if link != 0 { con_write(c.h, msg(M_IP_UP)); } else { con_write(c.h, msg(M_IP_DOWN)); }
         con_write(c.h, msg(M_NL));
         return true;
@@ -2805,7 +2808,7 @@ pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -
     if cmd_is(p.cmd, &CMD_EXPORT) || cmd_is(p.cmd, &CMD_UNSET) {
         return env_cmd(h, si_va, p, st);
     }
-    if streq(p.cmd, &CMD_LS) {
+    if streq(p.cmd, &CMD_LS) || streq(p.cmd, &CMD_LL) {
         return cmd_ls(&c);
     }
     if streq(p.cmd, &CMD_CAT) {

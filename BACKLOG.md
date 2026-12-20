@@ -42670,3 +42670,45 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
   本轮未改 `kernel/fixtures/*.elf`；属本机环境既有项）；全量 `aurora.py test` 矩阵本轮未重跑。
 - 未验证：VMware Workstation Pro 内启动/键鼠/显示；真机 M7 0/51、生产钥匙/拒启仍 blocked-external；
   索引未更新（AOCI MCP 本会话不可用）。
+
+## §五十五（2026-12-20）完整版 beta live ISO：内嵌只读根、e1000 网卡与 shell 补全
+
+- 需求：VMware Workstation Pro 中启动上一版 beta live ISO 后，`help` 只输出截断的
+  `commands: help`，`ls` 报 `ls: / error=-1`，`ll` 报 unknown command，`ping` 返回 `-7`。
+  按“完整版”补齐桌面 shell 常用命令与 VMware 默认 e1000 网卡（ADR-767）。
+- 文件系统：新增 `tools/make_live_root.py` 生成确定性的 `kernel/fixtures/live-root.fat`
+  （17,408 字节，FAT32 8.3 名称，含 `README.TXT`、`WELCOME.TXT`、`HELLO.TXT`、
+  `NOTES.TXT`、`DOCS/GUIDE.TXT`）。`vfs.rs` 的 `AhciDisk` 在 `live-iso` 档实现端口 5
+  从 `LIVE_ROOT_IMG` 内存只读访问、写拒绝、flush 成功、`disk_key=DiskKey::Mem`、
+  `as_async=None`；`live-iso` 特性扩为 `wm + resident-init + fs-open`，`s5_volume=true`，
+  Job 配额放宽到 1024/4096。
+- e1000：新增 `driver/e1000.rs`（`#![forbid(unsafe_code)]`，只经 `DriverCtx` 访问 MMIO/DMA），
+  支持 Intel 0x1000/1001/1004/100E/100F/1026/1027/1028/10D3，8 页 DMA 中放 8 个 TX/RX
+  legacy 描述符与 2 KiB RX 缓冲，轮询收发；初始化执行一次 DHCP DISCOVER/REQUEST 获取
+  IP/掩码/网关/DNS。`network/dhcp.rs` 增加 `build_dhcp_request`、`server_id`/`dns` 解析；
+  `virtio::bind_net` 在无 virtio-net 时回退 e1000，网络入口按 `NET_DEV` 是否绑定分流，
+  新增 `net_routes()` 供 `sys_net_info` 返回真实租约地址。
+- 模块接口收窄：e1000 复用 `virtio.rs` 同模块的 `wait_u16`、`claim_intel_net` 与重导出的
+  DHCP 构造/解析函数，不新增 `driver -> time/pci/network` 跨模块站点；
+  `module-interfaces.toml` 的 `sched->driver` 棘轮按实测由 38 收紧到 35。此前
+  `check-module-interfaces` 报的 `driver->memory/network/pci/time` 超限与
+  `virtio::RX_MAX_BYTES` 漏登记均已消除。
+- shell：`cmd_help` 输出完整 `M_HELP + M_HELP2`；新增 `ll` 并与 `ls` 共用实现；
+  `ip link` 的 `mtu/link` 改按小端读取（原显示 `mtu=56325 state=down`）。
+  WSL 重建 `kernel/fixtures/shell.elf`（161,544 字节，sha256 `3353487e93d8…`）。
+- 验证：WSL `build --features live-iso` 与默认 `build` 均成功且 0 warning
+  （内核分别 34,459,720 / 24,564,904 字节）；QEMU q35 + OVMF + `-device e1000` + user net
+  串口实测 `help` 完整、`ls` 列 5 个根条目、`cat README.TXT`/`cat /README.TXT` 194 字节、
+  `ll`、`cd DOCS; ls; cat GUIDE.TXT`、`ip link`（`mac 52:54:00:12:34:56 mtu=1500 state=up`）、
+  `ip addr`（`10.0.2.15 gw 10.0.2.2 dns 10.0.2.3`）、`ping 10.0.2.2`（`from 10.0.2.2: seq=1`）
+  全部成功。
+- 打包产物：`build/release/Aurora-OS-beta-20261220.iso`，38,436,864 字节，
+  sha256 `fd4fc5281cfb0d6e273bc02bc531cd39ab6ea7a03edceecf6735a9100ed269eb`。
+- 门禁：Windows `CARGO_INCREMENTAL=0 python tools/aurora.py check` 为 **56 ok / 1 FAIL**；
+  `check-module-interfaces`、`check-interface-change`（补 ADR-767）、`check-kernel-build`、
+  `check-syzkaller-desc`（重新生成 `tools/syzkaller/aurora_numbers.txt`）均通过；唯一 FAIL 为
+  既有环境项 `check-assembly-fresh`（Windows 本机 target 与 WSL 重建夹具大小不一致，
+  涉及 shell/probe/auicalc/heapprobe 等多项既有产物）。
+- 未验证：VMware Workstation Pro 重启新 ISO 后真实局域网 `ping`；DHCP 续租/超时退避、
+  中断/多队列、真实 DNS 查询；全量 `aurora.py test` 矩阵与 CI 未在本轮重跑；
+  真机 M7 0/51、生产钥匙/拒启仍 blocked-external。索引未更新（AOCI MCP 本会话不可用）。

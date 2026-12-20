@@ -2285,7 +2285,7 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     };
     // 根 Job 由内核持有，只在这里出示。两个句柄：一个**没有 CREATE**（判据用），一个有。
     #[cfg(feature = "fs-open")]
-    let s5_volume = cfg!(feature = "pipe") || crate::filesystem::fs_open::port() == 1;
+    let s5_volume = cfg!(feature = "pipe") || cfg!(feature = "live-iso") || crate::filesystem::fs_open::port() == 1;
     #[cfg(not(feature = "fs-open"))]
     let s5_volume = cfg!(feature = "pipe");
     let job = match proc::job_create(None, if s5_volume { 1024 } else { 2 }, if s5_volume { 4096 } else { 64 }) { Ok(v) => v, Err(e) => {
