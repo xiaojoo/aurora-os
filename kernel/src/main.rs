@@ -3148,11 +3148,75 @@ impl LiveTerm {
         }
     }
 
+    /// 关闭一个会话：终止任务 → 收尸 → 销毁 Job → 释放 VA（ADR-097/098）。
+    /// 顶部标签的 × 与平铺窗格 tab 条的 × 共用这一份，避免两条路径行为漂移。
+    fn close_session(&mut self, i: usize) {
+        // ADR-097：`×` **只关这个会话**，包括 0 号。停机只剩两条显式路：
+        // shell 里打 `exit`，和标签条右上角那三个按钮里的全局 `×`。
+        // ADR-098：关的同时把这条链走完——读 proc_id（terminate 会清掉它）
+        // → terminate → **proc_reap**（销毁子 AS）→ **release_va**（放手全局
+        // VA 保留）。漏掉后两步的表现就是重开时 `si_va=-6` 与 `创建者袋` 涨。
+        // 重开不在这里做：任务的句柄袋要等 Done 走完才回收，所以归 park。
+        // 原来那支「全部关闭 ⇒ 系统停机」删掉了：有了重开它不该存在。
+        if i < crate::serial::SESSIONS && !self.closed[i] {
+            let g = session_task(i);
+            let pid = crate::sched::task_proc_id(g);
+            // **收尸之前**把 Job 号记下来：`proc_reap` 会把进程记录清空。
+            let job = pid.and_then(crate::proc::job_of);
+            let killed = g != 0 && crate::sched::terminate_task(g);
+            // 视图侧：这一份画面上的标签消失；进程级：记下"用户按的"。
+            self.closed[i] = true;
+            CLOSE_REQ[i].store(true, Ordering::Release);
+            let reaped = match pid {
+                Some(p) => crate::proc::proc_reap(p).is_ok(),
+                None => false,
+            };
+            // 收尸后销毁 Job：不销毁的话每次重开漏一个槽，
+            // 第三四次就 `job_create 失败 TableFull`（实测就是这个退出）。
+            let jd = match job {
+                Some(j) => crate::proc::job_destroy(j).is_ok(),
+                None => false,
+            };
+            let (ok, bad) = crate::user::session_release_va(i as u8);
+            // 这条日志是 UI 侧取证，不是判定表吃的那条；但没有 `handles` 的构建里
+            // 这张表根本不存在（欠账③）。带表那一半的串逐字不变。
+            #[cfg(feature = "handles")]
+            crate::log_info!(
+                "窗口: 关闭会话 {} 终止任务={} 任务={} 收尸={} Job销毁={} VA放手={}/{} 句柄表={}/{}",
+                i, killed, g, reaped, jd, ok, bad,
+                crate::handle::used(), crate::handle::MAX_HANDLES
+            );
+            #[cfg(not(feature = "handles"))]
+            crate::log_info!(
+                "窗口: 关闭会话 {} 终止任务={} 任务={} 收尸={} Job销毁={} VA放手={}/{} 本构建没有句柄表",
+                i, killed, g, reaped, jd, ok, bad
+            );
+            // 条会被重画覆盖 ⇒ 指针旧底作废（否则移动时把旧 × 贴回来）。
+            self.ptr = None;
+            if crate::user::active_session() as usize == i {
+                crate::user::set_active_session(0);
+            }
+            // S9m（用户裁决）：关掉**最后一枚** ⇒ 立刻起一个**全新** shell，
+            // 内容区随 spawn 的 mirror_reset 清空、tab 正常显示 会话1，
+            // 而不是留一条空 bar（用户："删除了重新打开一个全新的"）。
+            if (0..crate::serial::SESSIONS).all(|k| self.closed[k]) {
+                crate::log_info!("窗口: 最后一枚已关 ⇒ 自动新建全新 shell");
+                request_spawn();
+            }
+            // 会话生命周期变化 ⇒ 作废内容签名，下一拍整窗重画（清/显正文）。
+            self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
+        }
+    }
+
     /// 悬停变化：只重画受影响的两个标签（在 fbcon 里按标签矩形裁）。
     fn bar_hover(&mut self, old: Option<u8>, new: Option<u8>) {
         #[cfg(feature = "ps2-mouse")]
         self.ptr_erase();
-        let (_, _tabs, active, _) = self.layout();
+        let (_, tabs, active, chrome) = self.layout();
+        if self.tiled_rects(tabs, chrome).is_some() {
+            self.ptr = None;
+            return;
+        }
         let open = (0..crate::serial::SESSIONS).filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
         self.term.bar_hover(&self.frame, open, active, old, new, self.unread_mask(active), self.ctrl_hover, self.close_hover);
         // 条刚被重画 ⇒ 指针保存的旧底作废，否则下一次移动把旧像素贴回 `+`/`∨` 上。
@@ -3164,7 +3228,17 @@ impl LiveTerm {
     fn bar_only(&mut self, active: u64) {
         #[cfg(feature = "ps2-mouse")]
         self.ptr_erase();
+        let (_, tabs, _, chrome) = self.layout();
         let open = (0..crate::serial::SESSIONS).filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
+        if self.tiled_rects(tabs, chrome).is_some() {
+            self.term.tiled_bar(&self.frame, self.ctrl_hover);
+            self.ptr = None;
+            if self.menu {
+                let (rows, _, nrows) = self.menu_state();
+                self.term.menu_panel(&self.frame, 0, &rows[..nrows], self.menu_hover);
+            }
+            return;
+        }
         self.term.tab_bar(&self.frame, open, active, self.hover, self.unread_mask(active), self.ctrl_hover, self.close_hover);
         self.ptr = None;
         if self.menu {
@@ -3282,8 +3356,8 @@ impl LiveTerm {
     fn menu_rows(&mut self, old: Option<u8>, new: Option<u8>) {
         #[cfg(feature = "ps2-mouse")]
         self.ptr_erase();
-        let (_, _tabs, _, _) = self.layout();
-        let open = (0..crate::serial::SESSIONS).filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
+        let (_, tabs, _, chrome) = self.layout();
+        let open = self.bar_anchor_tabs(tabs, chrome);
         let (rows, _, nrows) = self.menu_state();
         if let Some(o) = old {
             self.term.menu_row(&self.frame, open, &rows[..nrows], o, new);
@@ -3299,7 +3373,8 @@ impl LiveTerm {
     fn menu_only(&mut self) {
         #[cfg(feature = "ps2-mouse")]
         self.ptr_erase();
-        let open = (0..crate::serial::SESSIONS).filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
+        let (_, tabs, _, chrome) = self.layout();
+        let open = self.bar_anchor_tabs(tabs, chrome);
         let (rows, _, nrows) = self.menu_state();
         self.term.menu_panel(&self.frame, open, &rows[..nrows], self.menu_hover);
     }
@@ -3343,6 +3418,11 @@ impl LiveTerm {
         (sid, tabs, active, chrome)
     }
 
+    /// 分屏时顶部条不再有会话标签（ADR-771），菜单锚点按 `tabs=0` 算；其余版面按原标签数。
+    fn bar_anchor_tabs(&self, tabs: u64, chrome: crate::fbcon::Chrome) -> u64 {
+        if self.tiled_rects(tabs, chrome).is_some() { 0 } else { tabs }
+    }
+
     /// 平铺分屏几何：非浮窗、普通三态、≥2 个存活会话且每个窗格都能放下时返回矩形表。
     fn tiled_rects(
         &self,
@@ -3380,8 +3460,8 @@ impl LiveTerm {
         h
     }
 
-    /// **多会话平铺分屏**：清屏后重画顶部标签条，再按等分矩形为每个存活会话画窗格标题与正文。
-    /// 只有聚焦窗格交回光标（已换算成根终端/屏幕绝对格坐标）。
+    /// **多会话平铺分屏**（ADR-770/771）：清屏后画精简顶部条（无会话标签，只留 `+`/`∨`/品牌/窗控），
+    /// 再按等分矩形为每个存活会话画**自带 tab 条**的窗格标题与正文。只有聚焦窗格交回光标。
     fn tiled_frame(
         &mut self,
         active_sid: usize,
@@ -3391,15 +3471,7 @@ impl LiveTerm {
         use crate::fbcon::Term;
         const NAMES: [&str; 4] = ["会话1", "会话2", "会话3", "会话4"];
         self.term.clear(&self.frame);
-        self.term.tab_bar(
-            &self.frame,
-            tabs,
-            active_sid as u64,
-            self.hover,
-            0,
-            self.ctrl_hover,
-            self.close_hover,
-        );
+        self.term.tiled_bar(&self.frame, self.ctrl_hover);
         let mut caret = (0u64, 0u64);
         let mut pos = 0usize;
         for i in 0..crate::serial::SESSIONS {
@@ -3510,7 +3582,8 @@ impl LiveTerm {
             self.last_tiled = tiled_now.is_some();
             if self.menu {
                 let (rows, _, nrows) = self.menu_state();
-                self.term.menu_panel(&self.frame, tabs, &rows[..nrows], self.menu_hover);
+                let mtabs = if self.last_tiled { 0 } else { tabs };
+                self.term.menu_panel(&self.frame, mtabs, &rows[..nrows], self.menu_hover);
             }
             self.sig = sig;
             // 本拍已经按最新会话位图重画过标签条（整窗/浮窗都会画），
@@ -3599,7 +3672,8 @@ impl LiveTerm {
             let (cols, _rows) = self.term.dims();
             let (px, py) = crate::mouse::pos();
             let (_, tabs, active, chrome) = self.layout();
-            let hit = crate::fbcon::hit_test(cols, tabs, px as u64, py as u64, chrome, active, self.hover, self.frame.geom().0);
+            let btabs = self.bar_anchor_tabs(tabs, chrome);
+            let hit = crate::fbcon::hit_test(cols, btabs, px as u64, py as u64, chrome, active, self.hover, self.frame.geom().0);
             let hv = match hit {
                 crate::fbcon::Hit::Tab(i) | crate::fbcon::Hit::TabClose(i) => Some(i),
                 _ => None,
@@ -3628,7 +3702,7 @@ impl LiveTerm {
             let moved = (px, py) != self.last_ptr;
             self.last_ptr = (px, py);
             if self.menu && moved {
-                let mh = crate::fbcon::menu_hit(cols, tabs, self.menu_state().2 as u64, px as u64, py as u64);
+                let mh = crate::fbcon::menu_hit(cols, btabs, self.menu_state().2 as u64, px as u64, py as u64);
                 if mh != self.menu_hover {
                     let prev = self.menu_hover;
                     self.menu_hover = mh;
@@ -3695,12 +3769,14 @@ impl LiveTerm {
                 // **消费掉就不再往下走**：否则关面板的那一下会顺手点到正文/标签。
                 // 先算标签条层面的命中：面板开着时要用它判断"点在外面"落在了什么上。
                 let (_, tabs, _, chrome) = self.layout();
+                let tiled_click = self.tiled_rects(tabs, chrome);
+                let btabs = if tiled_click.is_some() { 0 } else { tabs };
                 let hit_bar = crate::fbcon::hit_test(
-                    self.term.dims().0, tabs, cx as u64, cy as u64, chrome,
+                    self.term.dims().0, btabs, cx as u64, cy as u64, chrome,
                     crate::user::active_session() as u64, self.hover, self.frame.geom().0);
                 if self.menu {
                     let row = crate::fbcon::menu_hit(
-                        self.term.dims().0, tabs, self.menu_state().2 as u64, cx as u64, cy as u64);
+                        self.term.dims().0, btabs, self.menu_state().2 as u64, cx as u64, cy as u64);
                     if let Some(r) = row {
                         self.menu = false;
                         self.menu_hover = None;
@@ -3745,8 +3821,13 @@ impl LiveTerm {
                 crate::log_info!("mouse: 点击 x={} y={} 命中={}", cx, cy, hit.name());
                 // 平铺分屏：点在任意窗格（标题条或正文）上 ⇒ 聚焦该会话；马上重画让焦点条/光标换过去。
                 if !on_win && matches!(hit, crate::fbcon::Hit::Body) {
-                    if let Some(rects) = self.tiled_rects(tabs, chrome) {
-                        if let Some(i) = crate::fbcon::tile_at(&rects, cx as u64, cy as u64) {
+                    if let Some(rects) = tiled_click {
+                        if let Some(ci) = crate::fbcon::tile_tab_close(&rects, cx as u64, cy as u64) {
+                            if ci < crate::serial::SESSIONS && !self.closed[ci] {
+                                self.close_session(ci);
+                                self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
+                            }
+                        } else if let Some(i) = crate::fbcon::tile_at(&rects, cx as u64, cy as u64) {
                             if i < crate::serial::SESSIONS && !self.closed[i]
                                 && crate::user::active_session() as usize != i
                             {
@@ -3791,62 +3872,7 @@ impl LiveTerm {
                         }
                         // S6q 补记三：**每个窗口条目**自己的 `-` 与 `×`。
                         crate::fbcon::Hit::TabClose(i) => {
-                            let i = i as usize;
-                            // ADR-097：`×` **只关这个会话**，包括 0 号。停机只剩两条显式路：
-                            // shell 里打 `exit`，和标签条右上角那三个按钮里的全局 `×`。
-                            // ADR-098：关的同时把这条链走完——读 proc_id（terminate 会清掉它）
-                            // → terminate → **proc_reap**（销毁子 AS）→ **release_va**（放手全局
-                            // VA 保留）。漏掉后两步的表现就是重开时 `si_va=-6` 与 `创建者袋` 涨。
-                            // 重开不在这里做：任务的句柄袋要等 Done 走完才回收，所以归 park。
-                            // 原来那支「全部关闭 ⇒ 系统停机」删掉了：有了重开它不该存在。
-                            if i < crate::serial::SESSIONS && !self.closed[i] {
-                                let g = session_task(i);
-                                let pid = crate::sched::task_proc_id(g);
-                                // **收尸之前**把 Job 号记下来：`proc_reap` 会把进程记录清空。
-                                let job = pid.and_then(crate::proc::job_of);
-                                let killed = g != 0 && crate::sched::terminate_task(g);
-                                // 视图侧：这一份画面上的标签消失；进程级：记下"用户按的"。
-                                self.closed[i] = true;
-                                CLOSE_REQ[i].store(true, Ordering::Release);
-                                let reaped = match pid {
-                                    Some(p) => crate::proc::proc_reap(p).is_ok(),
-                                    None => false,
-                                };
-                                // 收尸后销毁 Job：不销毁的话每次重开漏一个槽，
-                                // 第三四次就 `job_create 失败 TableFull`（实测就是这个退出）。
-                                let jd = match job {
-                                    Some(j) => crate::proc::job_destroy(j).is_ok(),
-                                    None => false,
-                                };
-                                let (ok, bad) = crate::user::session_release_va(i as u8);
-                                // 这条日志是 UI 侧取证，不是判定表吃的那条；但没有 `handles` 的构建里
-                                // 这张表根本不存在（欠账③）。带表那一半的串逐字不变。
-                                #[cfg(feature = "handles")]
-                                crate::log_info!(
-                                    "窗口: 关闭会话 {} 终止任务={} 任务={} 收尸={} Job销毁={} VA放手={}/{} 句柄表={}/{}",
-                                    i, killed, g, reaped, jd, ok, bad,
-                                    crate::handle::used(), crate::handle::MAX_HANDLES
-                                );
-                                #[cfg(not(feature = "handles"))]
-                                crate::log_info!(
-                                    "窗口: 关闭会话 {} 终止任务={} 任务={} 收尸={} Job销毁={} VA放手={}/{} 本构建没有句柄表",
-                                    i, killed, g, reaped, jd, ok, bad
-                                );
-                                // 条会被重画覆盖 ⇒ 指针旧底作废（否则移动时把旧 × 贴回来）。
-                                self.ptr = None;
-                                if crate::user::active_session() as usize == i {
-                                    crate::user::set_active_session(0);
-                                }
-                                // S9m（用户裁决）：关掉**最后一枚** ⇒ 立刻起一个**全新** shell，
-                                // 内容区随 spawn 的 mirror_reset 清空、tab 正常显示 会话1，
-                                // 而不是留一条空 bar（用户："删除了重新打开一个全新的"）。
-                                if (0..crate::serial::SESSIONS).all(|k| self.closed[k]) {
-                                    crate::log_info!("窗口: 最后一枚已关 ⇒ 自动新建全新 shell");
-                                    request_spawn();
-                                }
-                                // 会话生命周期变化 ⇒ 作废内容签名，下一拍整窗重画（清/显正文）。
-                                self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
-                            }
+                            self.close_session(i as usize);
                         }
                         // S6t：标签条上的 `∨` **有动作了**——切换版面（标签条 ⇄ 浮窗）。
                         // 非 `wm` 档没有浮窗可切，只如实报读数，不假装切了。
@@ -3868,7 +3894,8 @@ impl LiveTerm {
                                 let (rows, _, nrows) = self.menu_state();
                                 let open = (0..crate::serial::SESSIONS)
                                     .filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
-                                self.term.menu_panel(&self.frame, open, &rows[..nrows], None);
+                                let mtabs = if tiled_click.is_some() { 0 } else { open };
+                                self.term.menu_panel(&self.frame, mtabs, &rows[..nrows], None);
                             } else {
                                 // 点 ∨ 收起 ⇒ 也要把面板撤掉（否则面板一直留在屏上）。
                                 self.menu_erase();

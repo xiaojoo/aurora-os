@@ -391,11 +391,11 @@ fn t_fb_map_wc() -> bool {
 #[cfg(feature = "framebuffer")]
 ktest!(KT_FB_MAP_WC, t_fb_map_wc);
 
-/// 多会话平铺分屏几何（ADR-770）：左右/上下平分、余数格前补、间隙命中落到 None、
-/// 放不下最小窗格时整体回退（全 None）。任何一项不对都红。
+/// 多会话平铺分屏几何（ADR-770/771）：左右/上下平分、余数格前补、间隙命中落到 None、
+/// 放不下最小窗格时整体回退（全 None）、每窗格 tab 条的关闭 × 命中。任何一项不对都红。
 #[cfg(feature = "framebuffer")]
 fn t_tile_geom() -> bool {
-    use crate::fbcon::{tile_at, tile_rects};
+    use crate::fbcon::{tile_at, tile_rects, tile_tab_close, PANE_TAB_CELLS};
     let (cols, rows) = (159u64, 39u64);
     // 左右 2 等分：(159-1)/2=79，gap 占第 79 列，第二扇从第 80 列起。
     let lr = tile_rects(cols, rows, 0b11, false);
@@ -427,10 +427,19 @@ fn t_tile_geom() -> bool {
     let hit_r = tile_at(&lr, 6 + (80 + 39) * 8, 46 + 19 * 19) == Some(1);
     let hit_gap = tile_at(&lr, 640, 46 + 19 * 19).is_none();
     let hit_top = tile_at(&lr, 400, 20).is_none();
-    let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny && hit_l && hit_r && hit_gap && hit_top;
+    // 窗格 tab 条关闭 ×：标签宽 PANE_TAB_CELLS 格，命中区倒数 22..2 px；缝/顶不命中。
+    let tab_px = PANE_TAB_CELLS * 8;
+    let tc_l = tile_tab_close(&lr, 6 + tab_px - 14, 46 + 9) == Some(0);
+    let tc_r = tile_tab_close(&lr, 6 + 80 * 8 + tab_px - 14, 46 + 9) == Some(1);
+    let tc_gap = tile_tab_close(&lr, 640, 46 + 9).is_none();
+    let tc_top = tile_tab_close(&lr, 6 + tab_px - 14, 20).is_none();
+    let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
+        && hit_l && hit_r && hit_gap && hit_top
+        && tc_l && tc_r && tc_gap && tc_top;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 缝={} 顶={} ⇒ {}",
-        ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_gap, hit_top, ok
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 缝={} 顶={} 关×左={} 右={} 缝={} 顶={} ⇒ {}",
+        ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_gap, hit_top,
+        tc_l, tc_r, tc_gap, tc_top, ok
     );
     ok
 }

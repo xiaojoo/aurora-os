@@ -1196,6 +1196,13 @@ const TAB_INK: u32 = 0x00_F2_F2_F2;
 const TAB_INK_DIM: u32 = 0x00_D8_D8_D8;
 /// 非活动标签的 `>_` 图标：同色降一档（不活动页的图标位不再留空）。
 const TAB_ICON_DIM: u32 = 0x00_6E_7C_90;
+/// 平铺分屏的窗格标签条（ADR-771）：每个窗格自带一条 tab 条，像 VS Code 的分栏标签。
+/// 条底比正文暗，活动窗格的标签更亮一档；标题条高度仍为 1 格（19 px）。
+const PANE_BAR_BG: u32 = 0x00_18_18_18;
+const PANE_TAB_ACTIVE: u32 = 0x00_2D_2D_2D;
+const PANE_TAB_IDLE: u32 = 0x00_22_22_22;
+/// 每个窗格标签的宽度（格）：图标 + 会话名 + 关闭 `×`，窄窗格按窗格宽夹住。
+pub const PANE_TAB_CELLS: u64 = 18;
 
 /// 标签栏的几何。**绘制与命中测试共用这一份**——两处各算一遍，点击就会落在画的地方旁边。
 // ---------------------------------------------------------------- #58：`∨` 下拉
@@ -1826,6 +1833,36 @@ pub fn tile_at(
     None
 }
 
+/// 点是否落在某个平铺窗格标签的关闭 `×` 上（返回会话槽号）。绘制与命中共用
+/// `PANE_TAB_CELLS` / 像素原点 `(BODY_LEFT, BAR_H + BODY_PAD)`；命中区覆盖 9px `×`
+/// 及周围 2px 余量，比“点中端点”好按。
+pub fn tile_tab_close(
+    rects: &[Option<WinRect>; crate::serial::SESSIONS],
+    x_px: u64,
+    y_px: u64,
+) -> Option<usize> {
+    let y0 = BAR_H + BODY_PAD;
+    let x0 = BODY_LEFT;
+    for i in 0..crate::serial::SESSIONS {
+        let Some(r) = rects[i] else { continue };
+        let py = y0 + r.y * CELL_H;
+        if y_px < py || y_px >= py + CELL_H {
+            continue;
+        }
+        let px = x0 + r.x * CELL_W;
+        let tw = (PANE_TAB_CELLS * CELL_W).min(r.cols * CELL_W);
+        if tw < 48 {
+            continue;
+        }
+        let lo = px + tw.saturating_sub(22);
+        let hi = px + tw.saturating_sub(2);
+        if x_px >= lo && x_px < hi {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// 像素坐标 → 某个窗口内的命中项。最右三格是 `-`/`□`/`×`（与标题栏绘制同一份几何）。
 pub fn win_hit(w: WinRect, x_px: u64, y_px: u64) -> WinHit {
     let cx = x_px / CELL_W;
@@ -2103,10 +2140,69 @@ impl Term {
         self.paint_title_impl(f, title, focused, true);
     }
 
-    /// 平铺分屏窗格的标题条：与浮窗标题条同观感，但**不带** `-`/`□`/`×`
-    /// （平铺窗格没有可拖动的浮窗按钮；关闭仍走顶部标签条的 `×`）。
+    /// 平铺分屏窗格自带的 **tab 条**（ADR-771）：整条深色底 + 左对齐的标签块
+    /// （终端图标、会话名、关闭 `×`），活动窗格的标签亮一档；与参考图里的
+    /// VS Code 分栏标签同构。窗格标题高度是 1 格（19 px），这里用 8×16 界面字。
     pub fn paint_pane_title(&self, f: &Frame, title: &str, focused: bool) {
-        self.paint_title_impl(f, title, focused, false);
+        let w = self.cols * CELL_W;
+        if w == 0 || self.rows == 0 {
+            return;
+        }
+        self.rect(f, 0, 0, w, CELL_H, PANE_BAR_BG);
+        let tw = (PANE_TAB_CELLS * CELL_W).min(w);
+        if tw == 0 {
+            return;
+        }
+        let tbg = if focused { PANE_TAB_ACTIVE } else { PANE_TAB_IDLE };
+        // 顶部 4px 圆角，底部与正文相接（圆角覆盖表 CORNER_AA4 是“内部覆盖率”）。
+        let r = 4u64;
+        self.rect(f, 0, r, tw, CELL_H - r, tbg);
+        for dy in 0..r {
+            self.rect(f, r, dy, tw.saturating_sub(2 * r), 1, tbg);
+            for dx in 0..r {
+                let a = CORNER_AA4[dy as usize][dx as usize] as u32;
+                let _ = self.put(f, dx, dy, mix(tbg, PANE_BAR_BG, a));
+                let _ = self.put(f, tw - 1 - dx, dy, mix(tbg, PANE_BAR_BG, a));
+            }
+        }
+        let ink = if focused { TAB_INK } else { TAB_DIM };
+        let icon = if focused { TAB_ICON } else { TAB_ICON_DIM };
+        // 终端小图标 `>_`（10×10，居中在 19px 行内）。
+        for k in 0..5u64 {
+            let _ = self.put(f, 8 + k, 4 + k, icon);
+            let _ = self.put(f, 8 + k, 12 - k, icon);
+        }
+        self.rect(f, 15, 14, 5, 2, icon);
+        // 标题：窄窗格时按标签宽度截断，给关闭 × 留 22px。
+        let mut cx = 25u64;
+        for ch in title.chars() {
+            let cw = if (ch as u32) < 0x80 { 8 } else { 16 };
+            if cx + cw + 22 > tw {
+                break;
+            }
+            self.ch_ink_ui(f, cx, 2, ch, ink, tbg);
+            cx += cw;
+        }
+        // 关闭 `×`：活动/非活动都画（参考图里非活动标签也有 ×）。
+        if tw >= 48 {
+            self.cross(f, tw.saturating_sub(18), 5, 9, ink);
+        }
+    }
+
+    /// 平铺分屏的**顶部条**：没有全局会话标签，只保留 `+` / `∨`、品牌与窗口按钮。
+    /// 菜单锚点走 `tabs=0` 的 `plus_col(0)`，和这里的 `+`/`∨` 坐标同源。
+    pub fn tiled_bar(&self, f: &Frame, ctrl: u8) {
+        if f.geom().1 < BAR_H {
+            return;
+        }
+        self.tab_bar(f, 0, 0, None, 0, ctrl, None);
+        let icon = TAB_ICON;
+        for k in 0..5u64 {
+            let _ = self.put_abs(f, 76 + k, 15 + k, icon);
+            let _ = self.put_abs(f, 76 + k, 25 - k, icon);
+        }
+        self.rect_abs(f, 83, 27, 6, 2, icon);
+        let _ = self.text_ui_abs(f, 96, 12, "Aurora OS", TAB_DIM, TITLE_BG);
     }
 
     fn paint_title_impl(&self, f: &Frame, title: &str, focused: bool, buttons: bool) {
