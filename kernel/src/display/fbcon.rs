@@ -1553,18 +1553,26 @@ pub fn menu_hit(cols: u64, tabs: u64, n_rows: u64, x_px: u64, y_px: u64) -> Opti
     Some(((y_px - top) / MENU_ROW_H) as u8)
 }
 
-/// 平铺分屏（ADR-773）的下拉面板：锚在刚点击的窗格 `∨` 下方（`anchor_px` 为该 `∨`
-/// 的像素左缘），靠右超出屏幕时夹回屏内（绘制与命中同源）。
-pub fn tiled_menu_rect(cols: u64, n_rows: u64, anchor_px: u64) -> (u64, u64, u64) {
+/// 平铺分屏（ADR-773/774）的下拉面板：锚在刚点击的窗格 `∨` 下方（`anchor_px` 为该 `∨`
+/// 的像素左缘，`bar_y_px` 为该窗格标签栏的顶部像素 y），靠右超出屏幕时夹回屏内；
+/// 下窗格必须用自己标签栏的 y，不能再固定回顶行（绘制与命中同源）。
+pub fn tiled_menu_rect(cols: u64, n_rows: u64, anchor_px: u64, bar_y_px: u64) -> (u64, u64, u64) {
     let rows = n_rows.min(MENU_MAX_ROWS);
     let want = anchor_px / CELL_W;
     let x = want.min(cols.saturating_sub(MENU_W)).max(1);
-    (x, PANE_BAR_H + MENU_GAP, rows)
+    (x, bar_y_px + PANE_BAR_H + MENU_GAP, rows)
 }
 
 /// 平铺分屏下拉面板的行命中。
-pub fn tiled_menu_hit(cols: u64, n_rows: u64, x_px: u64, y_px: u64, anchor_px: u64) -> Option<u8> {
-    let (mx, y0, rows) = tiled_menu_rect(cols, n_rows, anchor_px);
+pub fn tiled_menu_hit(
+    cols: u64,
+    n_rows: u64,
+    x_px: u64,
+    y_px: u64,
+    anchor_px: u64,
+    bar_y_px: u64,
+) -> Option<u8> {
+    let (mx, y0, rows) = tiled_menu_rect(cols, n_rows, anchor_px, bar_y_px);
     let cx = x_px / CELL_W;
     let top = y0 + MENU_PAD_T;
     if cx < mx || cx >= mx + MENU_W || y_px < top || y_px >= top + rows * MENU_ROW_H {
@@ -2808,9 +2816,17 @@ impl Term {
     }
 
     /// 平铺分屏（ADR-772）的下拉面板单行重画。
-    pub fn menu_row_tiled(&self, f: &Frame, rows: &[MenuRow], i: u8, hover: Option<u8>, anchor_px: u64) {
+    pub fn menu_row_tiled(
+        &self,
+        f: &Frame,
+        rows: &[MenuRow],
+        i: u8,
+        hover: Option<u8>,
+        anchor_px: u64,
+        bar_y_px: u64,
+    ) {
         let cols = f.geom().0 / CELL_W;
-        let (x, y, n) = tiled_menu_rect(cols, rows.len() as u64, anchor_px);
+        let (x, y, n) = tiled_menu_rect(cols, rows.len() as u64, anchor_px, bar_y_px);
         self.menu_row_at(f, x, y, n, rows, i, hover);
     }
 
@@ -2866,10 +2882,17 @@ impl Term {
         self.menu_panel_at(f, x, y, n, rows, hover);
     }
 
-    /// 平铺分屏（ADR-773）的下拉面板：锚在点击的窗格 `∨` 下方。
-    pub fn menu_panel_tiled(&self, f: &Frame, rows: &[MenuRow], hover: Option<u8>, anchor_px: u64) {
+    /// 平铺分屏（ADR-773/774）的下拉面板：锚在点击的窗格 `∨` 下方（含纵向位置）。
+    pub fn menu_panel_tiled(
+        &self,
+        f: &Frame,
+        rows: &[MenuRow],
+        hover: Option<u8>,
+        anchor_px: u64,
+        bar_y_px: u64,
+    ) {
         let cols = f.geom().0 / CELL_W;
-        let (x, y, n) = tiled_menu_rect(cols, rows.len() as u64, anchor_px);
+        let (x, y, n) = tiled_menu_rect(cols, rows.len() as u64, anchor_px, bar_y_px);
         self.menu_panel_at(f, x, y, n, rows, hover);
     }
 

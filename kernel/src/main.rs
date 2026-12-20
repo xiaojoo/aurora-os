@@ -2850,6 +2850,8 @@ struct LiveTerm {
     tile_ctrl: Option<(u8, u8)>,
     /// ADR-773：平铺下拉面板的像素锚点（打开菜单时点的那个 `∨` 左缘）。
     menu_anchor: u64,
+    /// ADR-774：下拉面板的纵向锚点（打开菜单时那个窗格标签栏的顶像素 y）。
+    menu_anchor_y: u64,
     /// S17b: slot whose tab x is under the pointer (None = not on any x)
     close_hover: Option<u8>,
     menu: bool,
@@ -2915,6 +2917,7 @@ impl LiveTerm {
             ctrl_hover: crate::fbcon::CTRL_NONE,
         tile_ctrl: None,
         menu_anchor: 0,
+        menu_anchor_y: 0,
             close_hover: None,
             menu: false,
             menu_hover: None,
@@ -3248,7 +3251,7 @@ impl LiveTerm {
             self.ptr = None;
             if self.menu {
                 let (rows, _, nrows) = self.menu_state();
-                self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover, self.menu_anchor);
+                self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover, self.menu_anchor, self.menu_anchor_y);
             }
             return;
         }
@@ -3375,7 +3378,7 @@ impl LiveTerm {
         let (rows, _, nrows) = self.menu_state();
         if let Some(o) = old {
             if tiled {
-                self.term.menu_row_tiled(&self.frame, &rows[..nrows], o, new, self.menu_anchor);
+                self.term.menu_row_tiled(&self.frame, &rows[..nrows], o, new, self.menu_anchor, self.menu_anchor_y);
             } else {
                 self.term.menu_row(&self.frame, open, &rows[..nrows], o, new);
             }
@@ -3383,7 +3386,7 @@ impl LiveTerm {
         if let Some(n) = new {
             if Some(n) != old {
                 if tiled {
-                    self.term.menu_row_tiled(&self.frame, &rows[..nrows], n, new, self.menu_anchor);
+                    self.term.menu_row_tiled(&self.frame, &rows[..nrows], n, new, self.menu_anchor, self.menu_anchor_y);
                 } else {
                     self.term.menu_row(&self.frame, open, &rows[..nrows], n, new);
                 }
@@ -3400,7 +3403,7 @@ impl LiveTerm {
         let open = self.bar_anchor_tabs(tabs, chrome);
         let (rows, _, nrows) = self.menu_state();
         if tiled {
-            self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover, self.menu_anchor);
+            self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover, self.menu_anchor, self.menu_anchor_y);
         } else {
             self.term.menu_panel(&self.frame, open, &rows[..nrows], self.menu_hover);
         }
@@ -3626,7 +3629,7 @@ impl LiveTerm {
             if self.menu {
                 let (rows, _, nrows) = self.menu_state();
                 if self.last_tiled {
-                    self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover, self.menu_anchor);
+                    self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover, self.menu_anchor, self.menu_anchor_y);
                 } else {
                     self.term.menu_panel(&self.frame, tabs, &rows[..nrows], self.menu_hover);
                 }
@@ -3779,7 +3782,7 @@ impl LiveTerm {
                 let nrows = self.menu_state().2;
                 let mh = if tiled_hover.is_some() {
                     let tcols = fb_w / crate::fbcon::CELL_W;
-                    crate::fbcon::tiled_menu_hit(tcols, nrows as u64, px as u64, py as u64, self.menu_anchor)
+                    crate::fbcon::tiled_menu_hit(tcols, nrows as u64, px as u64, py as u64, self.menu_anchor, self.menu_anchor_y)
                 } else {
                     crate::fbcon::menu_hit(cols, btabs, nrows as u64, px as u64, py as u64)
                 };
@@ -3876,7 +3879,8 @@ impl LiveTerm {
                     let row = if tiled_click.is_some() {
                         let tcols = fb_w / crate::fbcon::CELL_W;
                         crate::fbcon::tiled_menu_hit(
-                            tcols, self.menu_state().2 as u64, cx as u64, cy as u64, self.menu_anchor)
+                            tcols, self.menu_state().2 as u64, cx as u64, cy as u64,
+                            self.menu_anchor, self.menu_anchor_y)
                     } else {
                         crate::fbcon::menu_hit(
                             self.term.dims().0, btabs, self.menu_state().2 as u64, cx as u64, cy as u64)
@@ -3999,13 +4003,23 @@ impl LiveTerm {
                                 let open = (0..crate::serial::SESSIONS)
                                     .filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
                                 if let Some(rects) = tiled_click {
-                                    // ADR-773：下拉面板锚到这次点中的那个窗格 `∨` 下方。
-                                    self.menu_anchor = crate::fbcon::tiled_ctrl_at(
-                                        &rects, cx as u64, cy as u64)
-                                        .and_then(|(pi, _)| crate::fbcon::pane_ctrl_left(&rects, pi))
-                                        .map(|(_, chev)| chev)
-                                        .unwrap_or(0);
-                                    self.term.menu_panel_tiled(&self.frame, &rows[..nrows], None, self.menu_anchor);
+                                    // ADR-773/774：下拉面板锚到这次点中的窗格 `∨` 下方，
+                                    // x 取该 `∨` 左缘、y 取该窗格标签栏顶部（下窗格不能回顶行）。
+                                    let ctrl = crate::fbcon::tiled_ctrl_at(&rects, cx as u64, cy as u64);
+                                    if let Some((pi, _)) = ctrl {
+                                        self.menu_anchor = crate::fbcon::pane_ctrl_left(&rects, pi)
+                                            .map(|(_, chev)| chev)
+                                            .unwrap_or(0);
+                                        self.menu_anchor_y = rects[pi]
+                                            .map(|r| r.y * crate::fbcon::CELL_H)
+                                            .unwrap_or(0);
+                                    } else {
+                                        self.menu_anchor = 0;
+                                        self.menu_anchor_y = 0;
+                                    }
+                                    self.term.menu_panel_tiled(
+                                        &self.frame, &rows[..nrows], None,
+                                        self.menu_anchor, self.menu_anchor_y);
                                 } else {
                                     self.term.menu_panel(&self.frame, open, &rows[..nrows], None);
                                 }

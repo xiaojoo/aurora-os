@@ -462,18 +462,25 @@ fn t_tile_geom() -> bool {
     let ctl_nowin = tiled_hit(&lr, 1280 - 23, 19) == Hit::Body
         && tiled_hit(&lr, 1280 - 69, 19) == Hit::Body
         && tiled_hit(&lr, 1280 - 115, 19) == Hit::Body;
-    let menu_x = tiled_menu_rect(160, 5, x0).0 == x0 / 8;
-    let menu_hit = tiled_menu_hit(160, 5, x0, 46 + 16, x0) == Some(0);
+    let menu_x = tiled_menu_rect(160, 5, x0, 0).0 == x0 / 8;
+    let menu_hit = tiled_menu_hit(160, 5, x0, 46 + 16, x0, 0) == Some(0);
+    // ADR-774：上下分屏下窗格（y0=399）的菜单必须锚在该窗格标签栏下方
+    // （y=399+38+4=441），不是固定回顶行 y=42；x 仍锚在下窗格 ∨ 左缘。
+    let xb = pane_ctrl_left(&tb, 1).map(|(_, c)| c).unwrap_or(0);
+    let menu_y_low = xb != 0 && tiled_menu_rect(160, 5, xb, 399).1 == 441;
+    let menu_hit_low = tiled_menu_hit(160, 5, xb, 441 + 4 + 16, xb, 399) == Some(0);
     let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
         && hit_l && hit_r && hit_edge_l && hit_edge_r && hit_top
         && tc_l && tc_r && tc_out && tc_body
         && tab_ok && rtab_ok && ctl_plus && ctl_chev && ctl_plus_r && ctl_chev_r
-        && ctl_tab && ctl_xclose && ctl_nowin && menu_x && menu_hit;
+        && ctl_tab && ctl_xclose && ctl_nowin && menu_x && menu_hit
+        && menu_y_low && menu_hit_low;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} ⇒ {}",
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} ⇒ {}",
         ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_edge_l, hit_edge_r, hit_top,
         tc_l, tc_r, tc_out, tc_body, ctl_plus, ctl_chev, ctl_plus_r, ctl_chev_r,
-        tab_ok, rtab_ok, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit, ok
+        tab_ok, rtab_ok, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit,
+        menu_y_low, menu_hit_low, ok
     );
     ok
 }
