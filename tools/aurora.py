@@ -3292,9 +3292,14 @@ def check_wedge_probe() -> list[str]:
     sched_src = kernel_src("sched").read_text(encoding="utf-8")
     idle = sched_src[sched_src.find("fn idle_entry()"):]
     idle = idle[:idle.find("\n}")]
-    guard = idle.find("if task_wake_tick()")
+    call = idle.find("task_wake_tick()")
+    guard_woke = idle.find("if woke {")
+    guard_armed = idle.find("if armed {")
     bump = idle.find("IDLE_HLT[cpu].fetch_add")
-    if guard < 0 or bump < 0 or guard > bump:
+    # grind #6 修复后 task_wake_tick 返回 (armed, woke)，两道闸都在自增前。
+    if (call < 0 or guard_woke < 0 or guard_armed < 0 or bump < 0
+            or not (call < guard_woke < guard_armed < bump)
+            or "yield_now();" not in idle[guard_woke:guard_armed]):
         bad.append("idle_entry 里 task_wake_tick 的闸不在 IDLE_HLT 自增之前 ⇒ wedge 拿 idle_hlt 当判据的前提不成立")
     vs = (ROOT / "tools" / "aurora.py").read_text(encoding="utf-8")
     # 必须按**行首**找定义：本函数自己那行就写着这两个字面量，用 find 会命中门禁自身
@@ -15650,8 +15655,11 @@ def do_test(timeout: int) -> int:
             int(_irm.group(4), 16) == _ird["config_sha"],
         ))
     ir_verdict = "CONTENT-MISMATCH" if (irv == "PASS" and not ir_ok) else irv
-    for x in ([] if ir_ok else ["initrd 对账：内核报的 entries/init_sha/config_sha 与宿主独立解析对不上"]):
-        print("    对账:", x)
+    if not ir_ok:
+        if irv == "PASS":
+            print("    对账: initrd 对账：内核报的 entries/init_sha/config_sha 与宿主独立解析对不上")
+        else:
+            print(f"    对账: 内核判定={irv}（不是 PASS），跳过 initrd 字节对账")
     IMAGE.unlink(missing_ok=True)
     # 负样本①：cpio 首字节改坏 ⇒ 内核必须报 BadMagic 并拒启。
     print("=== S2 initrd 负样本：坏魔数必须拒启 ===")
@@ -15733,8 +15741,11 @@ def do_test(timeout: int) -> int:
         "wait=exit:0x0" in r5log,   # 子进程照常跑完（封存不伤正常执行）
     ))
     r5_verdict = "CONTENT-MISMATCH" if (r5v == "PASS" and not r5_ok) else r5v
-    for x in ([] if r5_ok else ["S4c 证人：判=通过 / seal=denied / 无 seal=ok / spawn=0x0 / wait=exit:0x0 有一格不成立"]):
-        print("    对账:", x)
+    if not r5_ok:
+        if r5v == "PASS":
+            print("    对账: S4c 证人：判=通过 / seal=denied / 无 seal=ok / spawn=0x0 / wait=exit:0x0 有一格不成立")
+        else:
+            print(f"    对账: 内核判定={r5v}（不是 PASS），跳过 S4c 证人对账")
     IMAGE.unlink(missing_ok=True)
 
     # =====================================================================

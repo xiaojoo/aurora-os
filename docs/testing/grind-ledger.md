@@ -21,7 +21,7 @@
 | 2026-12-19 | 50361646228（全 20 shard） | 81b07b3 | 0 | 11 绿 / 9 红 shard（campaign 12 success / 10 failure） | 0 | 试跑 #3 收齐：9 红 shard = 14 失败 run/14 红行，7 类根因（执行记录 §四十一）；任何红重置，streak 仍为 s1@81b07b3 的 1 |
 | 2026-12-19 | 50475531624（已取消） | d378df7 | 0 | 误触发后取消，无 shard 完成 | 0 | 试跑 #4：使用者裁决改本地验证；本地整链 118/127 + 9 红行定因（执行记录 §四十三），不计 CI streak |
 | 2026-12-19 | 50489238725（已取消） | 88e4b12 | 0 | 未跑完，取消 | 0 | 试跑 #5：使用者指示先不跑，取消；无 shard 完成，不计 CI streak |
-| 2026-12-20 | 50489819872（全 20 shard） | d82a1df | 0 | 18 绿 / 3 红 shard（campaign 19 success / 4 failure） | 0 | 试跑 #6 收齐：六类修复目标行 20/20 shard 全对；红 shard 为 shard13 `S2 initrd只读根与/init启动` FAIL(rc=35)、shard17 `A3启动后写段VMO必须拒` FAIL(rc=35)、shard2 `A3用户态装载器执行卷上ELF` HANG(rc=-1)；均与六类改动无关，待另定因；任何红重置 streak=0 |
+| 2026-12-20 | 50489819872（全 20 shard） | d82a1df | 0 | 18 绿 / 3 红 shard（campaign 19 success / 4 failure） | 0 | 试跑 #6 收齐：六类修复目标行 20/20 shard 全对；红 shard 为 shard13 `S2 initrd只读根与/init启动` FAIL(rc=35)、shard17 `A3启动后写段VMO必须拒` FAIL(rc=35)、shard2 `A3用户态装载器执行卷上ELF` HANG(rc=-1)；均与六类改动无关；已定因并修复（执行记录 §五十二），待新 campaign 验证；任何红重置 streak=0 |
 
 ## campaign 记录
 

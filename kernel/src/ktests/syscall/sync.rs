@@ -32,6 +32,30 @@ fn put(i: usize, value: u64) {
     SYNC_RESULT[i].store(value, core::sync::atomic::Ordering::Release);
 }
 
+/// 有界轮询等价于 `wait_for_task` 的 Done/Free 判据：每轮同步自陷让出一次并开中断
+/// 小窗，既让目标/工人能被 tick 或 `task_wake_tick` 推上来，也把截止判据握在调用方
+/// 自己的 TSC 上（不依赖“到期唤醒必定送到/送到后一定有人抢占当前任务”）。
+/// 修复 A3 shell 的 §二十七 同形：grind #6 shard2 的 t_syncprobe 300s HANG 现场
+/// 就停在阻塞等待里，连 `syncprobe:` 汇总行都没打出来。
+fn wait_task_poll(target: usize, deadline_cycles: u64) -> bool {
+    let t0 = crate::tsc::now();
+    loop {
+        if matches!(
+            sched::state_of(target),
+            sched::TaskState::Done | sched::TaskState::Free
+        ) {
+            return true;
+        }
+        if crate::tsc::now().wrapping_sub(t0) >= deadline_cycles {
+            return false;
+        }
+        crate::arch::x86_64::apic::with_interrupts(|| {
+            sched::yield_now();
+            crate::tsc::spin(20_000);
+        });
+    }
+}
+
 fn sync_waiter() -> ! {
     let pid = SYNC_WAIT_PID.load(core::sync::atomic::Ordering::Acquire) as u16;
     SYNC_WAIT_READY.store(true, core::sync::atomic::Ordering::Release);
@@ -309,9 +333,7 @@ fn sync_worker() -> ! {
         // 读完再把 release 槽写 1，子程序才退出。否则子进程趁父进程轮询时先
         // 收工，线程名下的用户映射被释放，父进程后续按 AS 读全是"没映射"。
         let _ = user::copy_to_user_in(aslot, base + 72, &1u64.to_le_bytes());
-        let _ = crate::arch::x86_64::apic::with_interrupts(|| {
-            sched::wait_for_task(waiter, crate::clock::window_cycles(6_000))
-        });
+        let _ = wait_task_poll(waiter, crate::clock::window_cycles(6_000));
         put(0, SYNC_WAIT_RET[0].load(core::sync::atomic::Ordering::Acquire));
         put(1, SYNC_WAIT_RET[1].load(core::sync::atomic::Ordering::Acquire));
         put(13, SYNC_WAIT_RET[2].load(core::sync::atomic::Ordering::Acquire));
@@ -369,7 +391,10 @@ fn t_syncprobe() -> bool {
     // 夹具的 sleep_ms（依赖 tick）会把整条 worker 链拖过 30s 的旧上限，外层先超时杀掉 worker
     // ⇒ waited=false 而 r[0..] 已齐全。上限抬到 3000（按最坏 tick 周期折算约 89s），仍在
     // 单跑 180s 宿主超时之内；判据其余不变。
-    let waited = apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(3_000)));
+    // grind #6（shard2 run-114）：阻塞等法在 KVM 下仍会整段不返回（串口没有汇总行，300s 被
+    // 宿主杀）。改为与 A3 shell 同形的有界轮询：截止判据在调用方自己的 TSC 上，每轮
+    // `yield_now` 顺带跑 `task_wake_tick`，停表/丢唤醒都不会让汇总行永远打不出来。
+    let waited = wait_task_poll(g, crate::clock::window_cycles(3_000));
     let _rel0 = sched::reap_released();
     let _ = sched::terminate_task(g);
     let drained = crate::ktests::common::drain_reap_for(g);

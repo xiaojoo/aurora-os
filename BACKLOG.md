@@ -42537,3 +42537,25 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
   `build/test-adr766-full-3.log`：**127 符合 / 0 不符合、NO-BUILD 0、rc=0**。
   风险：`变体用时偏离中位数` 本轮 PASS 但 `fault-shootdown-noack` 9.2s/3.1s=2.99x 贴近 3.0x 门槛，
   受 F 的 20e9 deadline 影响，下一链可能再触发该行。
+
+## §五十一（2026-12-20）grind #6 三条红行修复：收工发布同临界区 + idle 唤醒让出 + syncprobe 有界轮询
+
+- 现场：grind #6（50489819872@d82a1df）shard13/17 的 `t_reap_premise` 偶发 `状态=Free 名下=1 released 不变 有界让出=false`；
+  shard2 `t_syncprobe` 300s HANG、无 `syncprobe:` 汇总行。两片宿主「对账/证人」文案是 ktest 已 FAIL 后的派生输出。
+- 修复：`sched/mod.rs` 把 `release_task` / `terminate_task` / `finish_current` / `kill_current_code` 的
+  状态（`held=false`、`Free/Done`）、`REAP_SIGNAL.mark()`、`proc_thread_exited` 与 `task_wait_signal`
+  收进同一个 `rq(cpu)` 临界区（后两者为纯原子写，不取锁）；`init_boot_task` 的旧 `Task` 用 `mem::replace`
+  移出 RUNQ 后再 drop，避免持锁析构 `Mapping`（ADR-047 决策 2）。`task_wake_tick` 返回 `(armed, woke)`，
+  `idle_entry` 在 `woke=true` 时 `yield_now()`；`sync.rs` 新增 `wait_task_poll` 把 `sync_worker` 与
+  `t_syncprobe` 外层的阻塞等待改为有界 TSC 轮询（`sync_waiter` 内仍保留 `wait_for_proc` 原语测试）。
+  `tools/aurora.py` 的 wedge 顺序门禁跟进双闸形状，并在底层 run 非 PASS 时跳过 S2/S4c 的误导性字节对账文案。
+- 读数（Windows TCG）：临时负样本 `fault-reap-mark-late`（已还原）令 `t_reap_premise` 精确红
+  `状态=Free 名下=1 released 21 -> 21 有界让出=false`（`build/run-275231.log`，FAIL35）；
+  正样本 `a3-exec,fat32-probe` PASS 20.7s / `s2-initrd` PASS 21.8s（ktests 200/200）/
+  `a3-exec-seal,fat32-probe` PASS 20.7s（211/211）；`check` **57/57**（`build/check-grind6fix-3.log`），
+  删 `yield_now()` 的变异使 `check-fat32-ports` 证红（`build/check-gate-neg-1.log`）。
+  全量 `test` 127 行 **126 符合 / 1 不符合**（`build/test-grind6fix-full-1.log`）：唯一红为既有
+  `变体用时偏离中位数`（`block-notify,fault-notify-panic-fatal` 17.5s/4.9s=3.56x，上一链已 18.1s 单链记账），
+  非本轮调度改动引入，未改基线、不宣称本地全绿。
+- 夹具：本提交补纳 `aurora.py` 重建的 14 个 `kernel/fixtures/*.elf`（`0f34a91` 后漏提交）。
+- 未验证：KVM CI 复验待新 campaign；`t_syncprobe` HANG 未在 KVM 逐事件定因；真机/并发/长压/掉电未验证。索引未更新（AOCI MCP 不可用）。

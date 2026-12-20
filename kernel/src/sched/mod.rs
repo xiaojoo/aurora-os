@@ -726,10 +726,15 @@ pub fn release_task(task: usize) -> bool {
         let slot = slot_of(task);
         let was = s.tasks[slot].held;
         s.tasks[slot].held = false;
+        // 状态（held=false）与本 CPU 的回收牌必须在同一把 RUNQ 里发布：
+        // 先解锁再 mark 的话，timer tick 可能恰好在中间抢占并把当前任务换走，
+        // 它再也不会回来补这一句；本 CPU 就看不到这格已经可收（BACKLOG 144 同形）。
+        if was {
+            REAP_SIGNAL[cpu].mark();
+        }
         was
     };
     if was {
-        REAP_SIGNAL[cpu].mark();
         mark_need(cpu);
     }
     was
@@ -750,7 +755,7 @@ pub fn terminate_task(task: usize) -> bool {
         return false;
     }
     let cpu = cpu_of(task);
-    let (slot, on_cpu_now, has_bag, was_blocked, dead_id, dead_proc) = {
+    let (slot, on_cpu_now, has_bag, was_blocked, dead_id) = {
     let mut s = rq(cpu);
         let slot = slot_of(task);
         if s.tasks[slot].state == TaskState::Free {
@@ -808,26 +813,29 @@ pub fn terminate_task(task: usize) -> bool {
         s.tasks[slot].as_slot = NO_ASPACE;
         s.tasks[slot].as_pml4 = 0;
         s.entries[slot] = None;
-        (slot, s.current == task, s.tasks[slot].owned.count() > 0, was_blocked, s.tasks[slot].id, dead_proc)
+        // **收工发布必须与 state=Free 同处一个临界区**（grind #6：s13 run-118 / s17 run-123
+        // `t_reap_premise` 偶发 `状态=Free 名下=1 released 不变`）。
+        // state=Free 一解锁就对外可见；若此后才置 REAP 牌/发等待信号，timer tick 可以
+        // 在两句之间抢占一个“自己 terminate 自己”的任务：它已不可调度，再也不会回来
+        // 补 mark/信号。REAP 牌进锁；两个 task_wait_signal 与 proc_thread_exited 只做
+        // 原子读写、不取锁（PROC_STATE 是原子表），也必须在同一段里完成，否则等待者
+        // 会看到任务已结束却收不到信号。
+        if dead_proc != crate::proc::NO_PROC {
+            let code = match exit_code_recorded(task) {
+                Some(c) => c,
+                None => 1,
+            };
+            crate::proc::proc_thread_exited(dead_proc, code);
+        }
+        REAP_SIGNAL[cpu].mark();
+        task_wait_signal(TW_TASK, task as u32, 1);
+        if dead_proc != crate::proc::NO_PROC {
+            task_wait_signal(TW_PROC, u32::from(dead_proc), 1);
+        }
+        (slot, s.current == task, s.tasks[slot].owned.count() > 0, was_blocked, s.tasks[slot].id)
     };
-    // **被杀的线程也要给它的进程记一笔收工**（P5c-3 修的一条 P3 遗留洞）：
-    // 这条路径不走 `finish_current`/`kill_current`，只清 `proc_id` 的话进程的 `threads`
-    // 永远减不到 0 ⇒ 那个进程永远 reap/discard 不掉（名额与它名下的 AS 一起漏）。
-    // 退出码：**自记过（3 号 rdi，ADR-130）按自记值**；没记过（被杀/故障终止）仍按
-    // 口径 1 = 非正常，与 `kill_current` 同一口径。放在放掉 RUNQ 之后：
-    // `proc_thread_exited` 今天只动原子量，但这条边不该依赖"它恰好不取锁"。
-    if dead_proc != crate::proc::NO_PROC {
-        let code = match exit_code_recorded(task) {
-            Some(c) => c,
-            None => 1,
-        };
-        crate::proc::proc_thread_exited(dead_proc, code);
-    }
     // P6a：旁观者终止也算收工（这条路径把槽直接标 Free），等待者同样要收到发布
-    task_wait_signal(TW_TASK, task as u32, 1);
-    if dead_proc != crate::proc::NO_PROC {
-        task_wait_signal(TW_PROC, u32::from(dead_proc), 1);
-    }
+    // （已连同 state=Free 在锁内发布，见上面的临界区说明）。
     // P7b（欠账⑥）：阻塞着的任务还占着**两份注册**——等待链上的 waiter 与定时器轮里的项。
     // 只改任务槽的话这两份永久留着：槽会被 spawn 复用，而注册认的是槽下标，
     // 于是等待队列 16 格 / 轮 64 格杀够次数就再也等不了（实测 6 次杀 ⇒ 各漏 6 格）。
@@ -2096,46 +2104,54 @@ pub fn task_frame(task: usize) -> Option<u64> {
 pub fn init_boot_task() {
     let (lo, hi) = mm::boot_stack_range();
     let cpu = crate::arch::x86_64::cpu::self_slot();
-    let mut s = rq(cpu);
-    // **这一格要带过来**（ADR-760 第四十片）。本函数被 78 处用例调用 —— 每条要换人的
-    // 用例结束都把启动上下文重新登记一遍 —— 而下面那个字面量是**整体覆盖**。
-    // 于是"关于这条栈的历史"（今天就是 `filled`）会被清回初值：16 条用例因此把基线
-    // 标志清掉，水位读数从 29,920 掉回 17,080，且掉得毫无征兆。
-    // 栈还是同一条栈（`boot_stack_range` 在第三十四片换栈之后就是常量），历史必须跟过来。
-    let filled = s.tasks[0].filled;
-    wake_clear(&mut s, 0);
-    s.tasks[0] = Task {
-        id: 0,
-        frame: 0,
-        kstack_lo: lo,
-        kstack_hi: hi,
-        kstack_top: hi - 16,
-        stack_lo: lo,
-        stack_hi: hi,
-        // 第三十四片之后启动栈换了：第一页不映射，所以"上一格"是**真的 guard page**。
-        // 没换成功时（分配失败退回 `.bss`）仍然是 false —— 这个字段要如实反映现场，
-        // 不能因为"设计上应该有几页保护"就写死 true。
-        guarded: mm::boot_stack_guarded(),
-        filled,
-        state: TaskState::Running,
-        user: false,
-        xsave_pa: 0,
-        xsave_pages: 0,
-        resident: true, // 每 CPU 的启动/空闲上下文：设计上不退出（名单见 Task::resident）
-        never_ran: false, // 启动上下文已经在跑，不是首次
-        held: false,
-        proc_id: crate::proc::NO_PROC,
-        as_slot: NO_ASPACE,
-        #[cfg(feature = "handles")]
-        cred: None,
-        as_pml4: 0,
-        on_cpu: cpu as u8,
-        runs: 1,
-        left_tsc: 0,
-        // 启动上下文跑在 `.bss` 的静态数组上，没有 `Mapping` 要它持有
-        owned: OwnedSet::new(),
+    // 旧槽里的 owned 袋不能在持 RUNQ 时被整体赋值析构：袋里可能有 `Mapping`，
+    // 其 Drop 要取 VMM 并等 shootdown 回执——ADR-047 决策 2 明令禁止在 RUNQ 内做这一步
+    // （t_syncprobe 入口/各用例重置启动上下文时都会走到这里）。先把旧 Task 换出来，
+    // 放掉 RUNQ 之后再 drop。
+    let old = {
+        let mut s = rq(cpu);
+        // **这一格要带过来**（ADR-760 第四十片）。本函数被 78 处用例调用 —— 每条要换人的
+        // 用例结束都把启动上下文重新登记一遍 —— 而下面那个字面量是**整体覆盖**。
+        // 于是"关于这条栈的历史"（今天就是 `filled`）会被清回初值：16 条用例因此把基线
+        // 标志清掉，水位读数从 29,920 掉回 17,080，且掉得毫无征兆。
+        // 栈还是同一条栈（`boot_stack_range` 在第三十四片换栈之后就是常量），历史必须跟过来。
+        let filled = s.tasks[0].filled;
+        wake_clear(&mut s, 0);
+        let old = core::mem::replace(&mut s.tasks[0], Task {
+            id: 0,
+            frame: 0,
+            kstack_lo: lo,
+            kstack_hi: hi,
+            kstack_top: hi - 16,
+            stack_lo: lo,
+            stack_hi: hi,
+            // 第三十四片之后启动栈换了：第一页不映射，所以"上一格"是**真的 guard page**。
+            // 没换成功时（分配失败退回 `.bss`）仍然是 false —— 这个字段要如实反映现场，
+            // 不能因为"设计上应该有几页保护"就写死 true。
+            guarded: mm::boot_stack_guarded(),
+            filled,
+            state: TaskState::Running,
+            user: false,
+            xsave_pa: 0,
+            xsave_pages: 0,
+            resident: true, // 每 CPU 的启动/空闲上下文：设计上不退出（名单见 Task::resident）
+            never_ran: false, // 启动上下文已经在跑，不是首次
+            held: false,
+            proc_id: crate::proc::NO_PROC,
+            as_slot: NO_ASPACE,
+            #[cfg(feature = "handles")]
+            cred: None,
+            as_pml4: 0,
+            on_cpu: cpu as u8,
+            runs: 1,
+            left_tsc: 0,
+            // 启动上下文跑在 `.bss` 的静态数组上，没有 `Mapping` 要它持有
+            owned: OwnedSet::new(),
+        });
+        s.current = gidx(cpu, 0);
+        old
     };
-    s.current = gidx(cpu, 0);
+    drop(old);
 }
 
 /// 把一个 CPU 的当前上下文登记为它自己队列里的任务 0（AP 的空闲上下文）。
@@ -2230,7 +2246,14 @@ fn idle_entry() -> ! {
         // P6a：有等待者 armed 时**不能 hlt**——用例常常停表跑，没有中断会来叫醒 idle，
         // 而等待时限只在 task_wake_tick 里检查 ⇒ hlt 睡死就是整机挂死（本轮实测 HANG）。
         // 这里改成转一圈再查，上限就是那个等待时限；没有等待者时行为与原来逐字相同。
-        if task_wake_tick() {
+        let (armed, woke) = task_wake_tick();
+        if woke {
+            // 有任务刚被叫成 Runnable：即使停表、没有 tick 来抢占 idle，也必须主动
+            // 走一次调度把 CPU 让给它（grind #6 t_syncprobe HANG 的停表形态）。
+            yield_now();
+            continue;
+        }
+        if armed {
             continue;
         }
         // **下半部**（ADR-204）：有活干就立刻再转一圈，不 `hlt`。
@@ -2924,11 +2947,15 @@ pub fn task_wait_signal(kind: u8, target: u32, observed: u32) {
 
 /// 在 `preempt_point` 的 need 闸之后调：把"已置信号"与"已到期"的等待者真唤醒。
 /// 这里可以取 RUNQ（`wake_task` 内部取），因为被中断的上下文不可能持锁（同 `wheel_tick` 的论证）。
-fn task_wake_tick() -> bool {
+/// 返回 `(还有 armed 等待者, 本轮真的叫醒了某个任务)`。
+/// 第二格给 idle 用：被唤醒的任务已经是 Runnable，停表时没有 tick 来抢占 idle，
+/// idle 必须自己 `yield_now()` 让出去，不能只靠 `continue` 空转（grind #6 的 t_syncprobe
+/// HANG 即 timeout 到期把父任务标 Runnable 后，idle 无人可抢占的形态）。
+fn task_wake_tick() -> (bool, bool) {
     use core::sync::atomic::Ordering as O;
     // 没人武装也没有待唤醒 ⇒ 一次读就返回（这是 idle 与每个抢占点都要走的热路径）
     if TASK_ARMED.load(O::Acquire) == 0 && TASK_WAKE_PENDING.load(O::Acquire) == 0 {
-        return false;
+        return (false, false);
     }
     if TASK_WAKE_PENDING.load(O::Acquire) == 0 {
         // 没有信号也要看超时：超时是时间到了，不是谁发布的
@@ -2941,10 +2968,11 @@ fn task_wake_tick() -> bool {
             }
         }
         if !any {
-            return false;
+            return (false, false);
         }
     }
     let now = crate::tsc::now();
+    let mut woke = false;
     for w in TASK_WAITERS.iter() {
         let st = w.state.load(O::Acquire);
         let expired = st == TW_ARMED && w.deadline.load(O::Relaxed) <= now;
@@ -2977,7 +3005,9 @@ fn task_wake_tick() -> bool {
         let tok = crate::sync::WaitToken { queue: TASK_QID, seq: w.seq.load(O::Relaxed) };
         // wake 失败**不再吞掉**：记一次违例。等待者可能还没 Blocked（登记与 block_current 之间
         // 那段窗口），此时槽已 WOKEN 而没人会再叫醒它 ⇒ 由 wait_slot_already_drained 那一支自救。
-        if !wake_task(gidx, tok) {
+        if wake_task(gidx, tok) {
+            woke = true;
+        } else {
             TW_WAKE_MISS.fetch_add(1, O::Relaxed);
         }
         if st == TW_SIGNALLED {
@@ -2986,7 +3016,7 @@ fn task_wake_tick() -> bool {
     }
     // 还有 armed 的等待者 ⇒ 调用方（idle）不能 hlt 睡死：停表时没有中断会来叫它，
     // 而时限要靠这里检查。返回 true 让 idle 改成有界自旋（上限就是那个时限）。
-    TASK_WAITERS.iter().any(|w| w.state.load(O::Acquire) == TW_ARMED)
+    (TASK_WAITERS.iter().any(|w| w.state.load(O::Acquire) == TW_ARMED), woke)
 }
 
 /// 登记一个等待槽。返回 (槽号, token)；槽满返回 None（调用方必须处理，不静默降级）。
@@ -3286,20 +3316,25 @@ pub fn wait_for_task(target: usize, deadline_cycles: u64) -> bool {
 /// 跨 CPU 读（`state_of`）只是观测快照，不参与决策。
 pub fn finish_current() {
     let me = current_id();
-    // W3 P3：先置结局再摘牌（同 trampoline 那条理由）；proc_id 取走即置回哨兵，边只走一次。
-    let pid = my_rq().tasks[slot_of(me)].proc_id;
+    let cpu = cpu_of(me);
+    let slot = slot_of(me);
+    // 状态、REAP 牌与等待信号必须在同一个 RUNQ 临界区里发布（grind #6）：
+    // 旧写法先解锁置 Done、再锁外 mark/发信号；timer 若在这两句之间抢占，已 Done
+    // 的任务会被换下且永不恢复，mark/信号丢失 ⇒ 等待者永久停住、回收也看不见它。
+    let mut s = rq(cpu);
+    let pid = s.tasks[slot].proc_id;
     if pid != crate::proc::NO_PROC {
-        my_rq().tasks[slot_of(me)].proc_id = crate::proc::NO_PROC;
+        s.tasks[slot].proc_id = crate::proc::NO_PROC;
         crate::proc::proc_thread_exited(pid, 0);
     }
-    my_rq().tasks[slot_of(me)].state = TaskState::Done;
+    // W3 P3：先置结局再摘牌（同 trampoline 那条理由）。
+    s.tasks[slot].state = TaskState::Done;
     // 正常收工也要登记待收。此刻它还是 current，reap 会重新置脏并跳过这条栈；
     // 换人后的下一次抢占点再收，既不是立刻收，也不靠覆盖计数记住这件事。
-    REAP_SIGNAL[cpu_of(me)].mark();
-    // P6a：**先置 signal 再发布等待者**。这里只原子写，真唤醒在抢占点的 need 闸之后做
-    // （收工出口可能在持锁的故障路径上）。M38 实测：把这两句的顺序调换**仍然全绿**——
-    // 因为唤醒是延迟到抢占点的，drain 跑起来时两句都已执行完 ⇒ 顺序在本设计里不可观测。
-    // 所以"先置 signal 再唤醒"是**延迟唤醒设计的结构性后果**，不是一条被测出来的判据（ADR-054 口径）。
+    REAP_SIGNAL[cpu].mark();
+    // P6a：先置 signal 再发布等待者。这里只原子写，真唤醒在抢占点的 need 闸之后做
+    // （收工出口可能在持锁的故障路径上）。proc_thread_exited 与 task_wait_signal
+    // 都是纯原子写、不取锁，所以与 state=Done 同处临界区不改变锁序。
     task_wait_signal(TW_TASK, me as u32, 1);
     if pid != crate::proc::NO_PROC {
         task_wait_signal(TW_PROC, u32::from(pid), 1);
@@ -3319,12 +3354,16 @@ pub fn kill_current() {
 pub fn kill_current_code(exit_code: u32) {
     let me = current_id();
     let cpu = cpu_of(me);
-    let pid = my_rq().tasks[slot_of(me)].proc_id;
+    let slot = slot_of(me);
+    // 与 finish_current 同一发布纪律：Done / REAP 牌 / 等待信号同处一个临界区，
+    // 不留“状态已可见、牌还没置”的抢占窗口（grind #6 的 t_reap_premise 同形）。
+    let mut s = rq(cpu);
+    let pid = s.tasks[slot].proc_id;
     if pid != crate::proc::NO_PROC {
-        my_rq().tasks[slot_of(me)].proc_id = crate::proc::NO_PROC;
+        s.tasks[slot].proc_id = crate::proc::NO_PROC;
         crate::proc::proc_thread_exited(pid, exit_code);
     }
-    my_rq().tasks[slot_of(me)].state = TaskState::Done;
+    s.tasks[slot].state = TaskState::Done;
     REAP_SIGNAL[cpu].mark();
     task_wait_signal(TW_TASK, me as u32, 1);
     if pid != crate::proc::NO_PROC {
@@ -3636,7 +3675,7 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
     // 仍在取 RUNQ 之前，所以嵌套方向是 TIMER(6) -> RUNQ(8)，与锁序表一致。
     wheel_tick(cpu);
     // P6a：任务/进程等待的唤醒与超时也在这里做，同一条安全论证（need 闸之后 ⇒ 被中断的上下文不持锁）
-    task_wake_tick();
+    let _ = task_wake_tick();
     let t0 = crate::tsc::now();
     let me = current_of(cpu);
     let mslot = slot_of(me);
