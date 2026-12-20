@@ -3494,6 +3494,7 @@ impl LiveTerm {
             }
             pos += 1;
         }
+        self.term.paint_tile_dividers(&self.frame, rects);
         self.paints.0 += 1;
         caret
     }

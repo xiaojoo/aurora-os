@@ -1196,13 +1196,21 @@ const TAB_INK: u32 = 0x00_F2_F2_F2;
 const TAB_INK_DIM: u32 = 0x00_D8_D8_D8;
 /// 非活动标签的 `>_` 图标：同色降一档（不活动页的图标位不再留空）。
 const TAB_ICON_DIM: u32 = 0x00_6E_7C_90;
-/// 平铺分屏的窗格标签条（ADR-771）：每个窗格自带一条 tab 条，像 VS Code 的分栏标签。
-/// 条底比正文暗，活动窗格的标签更亮一档；标题条高度仍为 1 格（19 px）。
-const PANE_BAR_BG: u32 = 0x00_18_18_18;
-const PANE_TAB_ACTIVE: u32 = 0x00_2D_2D_2D;
-const PANE_TAB_IDLE: u32 = 0x00_22_22_22;
-/// 每个窗格标签的宽度（格）：图标 + 会话名 + 关闭 `×`，窄窗格按窗格宽夹住。
-pub const PANE_TAB_CELLS: u64 = 18;
+/// 平铺分屏的窗格标签条（ADR-771）：按 VS Code 的视觉——**整条标签栏比正文亮**
+/// （参考图实测 `#202122` 对正文 `#121314`），活动标签是**与正文同色的挖槽**
+/// （`#0C0C0C`，与 `BG` 相同，底部与正文无缝相接），上方两个角 4 px 圆角。
+/// 标题条高度仍为 1 格（19 px）。
+const PANE_BAR_BG: u32 = 0x00_20_21_22;
+const PANE_TAB_BG: u32 = 0x00_0C_0C_0C;
+const PANE_INK: u32 = 0x00_F0_F0_F0;
+const PANE_INK_DIM: u32 = 0x00_D0_D0_D0;
+const PANE_ICON: u32 = 0x00_B8_BC_C0;
+const PANE_ICON_DIM: u32 = 0x00_8A_8F_95;
+/// 每个窗格标签的宽度（格）：图标 + 三字会话名 + 关闭 `×`，按内容收紧到 13 格（104 px），
+/// 窄窗格按窗格宽夹住。
+pub const PANE_TAB_CELLS: u64 = 13;
+/// 平铺窗格之间 1 px 分隔线（ADR-771 修订：去掉 1 格黑缝）。
+const TILE_DIVIDER: u32 = 0x00_2E_2E_2E;
 
 /// 标签栏的几何。**绘制与命中测试共用这一份**——两处各算一遍，点击就会落在画的地方旁边。
 // ---------------------------------------------------------------- #58：`∨` 下拉
@@ -1726,8 +1734,9 @@ pub enum WinHit {
     None,
 }
 
-/// 多会话平铺分屏：窗格之间留 1 格底色缝（不占窗格面积；分隔靠标题条/底色）。
-pub const TILE_GAP: u64 = 1;
+/// 多会话平铺分屏：窗格之间不再留整格黑缝（ADR-771 修订，VS Code 分栏是紧贴的），
+/// 相邻窗格在边界处画 1 px 分隔线（`paint_tile_dividers`）。
+pub const TILE_GAP: u64 = 0;
 
 /// **多会话平分视口**的几何（格坐标，正文区原点，不含顶部标签条）。
 ///
@@ -2140,9 +2149,10 @@ impl Term {
         self.paint_title_impl(f, title, focused, true);
     }
 
-    /// 平铺分屏窗格自带的 **tab 条**（ADR-771）：整条深色底 + 左对齐的标签块
-    /// （终端图标、会话名、关闭 `×`），活动窗格的标签亮一档；与参考图里的
-    /// VS Code 分栏标签同构。窗格标题高度是 1 格（19 px），这里用 8×16 界面字。
+    /// 平铺分屏窗格自带的 **tab 条**（ADR-771，VS Code 视觉）：
+    /// 整条窗格宽铺较亮的标签栏底（`PANE_BAR_BG`），左侧是**与正文同色的活动标签挖槽**
+    /// （顶部 4 px 圆角、底边与正文无缝相接），里面依次是终端窗口小图标、会话名与关闭 `×`。
+    /// 非聚焦窗格只把文字/图标降到次要亮度，标签底色不变（VS Code 两个分栏的活动标签都接正文）。
     pub fn paint_pane_title(&self, f: &Frame, title: &str, focused: bool) {
         let w = self.cols * CELL_W;
         if w == 0 || self.rows == 0 {
@@ -2153,39 +2163,43 @@ impl Term {
         if tw == 0 {
             return;
         }
-        let tbg = if focused { PANE_TAB_ACTIVE } else { PANE_TAB_IDLE };
-        // 顶部 4px 圆角，底部与正文相接（圆角覆盖表 CORNER_AA4 是“内部覆盖率”）。
-        let r = 4u64;
-        self.rect(f, 0, r, tw, CELL_H - r, tbg);
+        // 活动标签：与正文同色（BG），顶部 4px 圆角抗锯齿到标签栏底色，底部无缝接正文。
+        let r = 4u64.min(CELL_H / 2);
+        self.rect(f, 0, r, tw, CELL_H - r, PANE_TAB_BG);
         for dy in 0..r {
-            self.rect(f, r, dy, tw.saturating_sub(2 * r), 1, tbg);
+            self.rect(f, r, dy, tw.saturating_sub(2 * r), 1, PANE_TAB_BG);
             for dx in 0..r {
                 let a = CORNER_AA4[dy as usize][dx as usize] as u32;
-                let _ = self.put(f, dx, dy, mix(tbg, PANE_BAR_BG, a));
-                let _ = self.put(f, tw - 1 - dx, dy, mix(tbg, PANE_BAR_BG, a));
+                let _ = self.put(f, dx, dy, mix(PANE_TAB_BG, PANE_BAR_BG, a));
+                let _ = self.put(f, tw - 1 - dx, dy, mix(PANE_TAB_BG, PANE_BAR_BG, a));
             }
         }
-        let ink = if focused { TAB_INK } else { TAB_DIM };
-        let icon = if focused { TAB_ICON } else { TAB_ICON_DIM };
-        // 终端小图标 `>_`（10×10，居中在 19px 行内）。
-        for k in 0..5u64 {
-            let _ = self.put(f, 8 + k, 4 + k, icon);
-            let _ = self.put(f, 8 + k, 12 - k, icon);
+        let ink = if focused { PANE_INK } else { PANE_INK_DIM };
+        let icon = if focused { PANE_ICON } else { PANE_ICON_DIM };
+        // 终端窗口小图标（11×11 细框 + `>` + 光标横线，居中在 19px 行内）。
+        let ix = 8u64;
+        let iy = 4u64;
+        self.rect(f, ix, iy, 11, 1, icon);
+        self.rect(f, ix, iy + 10, 11, 1, icon);
+        self.rect(f, ix, iy, 1, 11, icon);
+        self.rect(f, ix + 10, iy, 1, 11, icon);
+        for k in 0..3u64 {
+            let _ = self.put(f, ix + 3 + k, iy + 3 + k, icon);
+            let _ = self.put(f, ix + 3 + k, iy + 7 - k, icon);
         }
-        self.rect(f, 15, 14, 5, 2, icon);
-        // 标题：窄窗格时按标签宽度截断，给关闭 × 留 22px。
-        let mut cx = 25u64;
+        self.rect(f, ix + 6, iy + 7, 3, 1, icon);
+        // 标题：8×16 界面字；窄窗格按标签宽度截断，给关闭 × 留 22px。
+        let mut cx = 24u64;
         for ch in title.chars() {
             let cw = if (ch as u32) < 0x80 { 8 } else { 16 };
             if cx + cw + 22 > tw {
                 break;
             }
-            self.ch_ink_ui(f, cx, 2, ch, ink, tbg);
+            self.ch_ink_ui(f, cx, 2, ch, ink, PANE_TAB_BG);
             cx += cw;
         }
-        // 关闭 `×`：活动/非活动都画（参考图里非活动标签也有 ×）。
         if tw >= 48 {
-            self.cross(f, tw.saturating_sub(18), 5, 9, ink);
+            self.cross(f, tw.saturating_sub(18), 5, 9, if focused { PANE_INK } else { PANE_INK_DIM });
         }
     }
 
@@ -2203,6 +2217,40 @@ impl Term {
         }
         self.rect_abs(f, 83, 27, 6, 2, icon);
         let _ = self.text_ui_abs(f, 96, 12, "Aurora OS", TAB_DIM, TITLE_BG);
+    }
+
+    /// 在紧贴的平铺窗格边界上画 1 px 分隔线（ADR-771 修订）：按 `rects` 里相邻窗格的
+    /// 右/下边界判定，画在靠左/靠上窗格的最末 1 px 上，贯穿标题条与正文。
+    pub fn paint_tile_dividers(
+        &self,
+        f: &Frame,
+        rects: &[Option<WinRect>; crate::serial::SESSIONS],
+    ) {
+        let x0 = BODY_LEFT;
+        let y0 = BAR_H + BODY_PAD;
+        for i in 0..crate::serial::SESSIONS {
+            let Some(r) = rects[i] else { continue };
+            let right = (0..crate::serial::SESSIONS).any(|j| {
+                j != i
+                    && rects[j].is_some_and(|o| {
+                        o.x == r.x + r.cols && o.y < r.y + r.rows && r.y < o.y + o.rows
+                    })
+            });
+            let below = (0..crate::serial::SESSIONS).any(|j| {
+                j != i
+                    && rects[j].is_some_and(|o| {
+                        o.y == r.y + r.rows && o.x < r.x + r.cols && r.x < o.x + o.cols
+                    })
+            });
+            if right {
+                let sx = x0 + (r.x + r.cols) * CELL_W;
+                self.rect_abs(f, sx.saturating_sub(1), y0 + r.y * CELL_H, 1, r.rows * CELL_H, TILE_DIVIDER);
+            }
+            if below {
+                let sy = y0 + (r.y + r.rows) * CELL_H;
+                self.rect_abs(f, x0 + r.x * CELL_W, sy.saturating_sub(1), r.cols * CELL_W, 1, TILE_DIVIDER);
+            }
+        }
     }
 
     fn paint_title_impl(&self, f: &Frame, title: &str, focused: bool, buttons: bool) {
