@@ -2869,6 +2869,8 @@ struct LiveTerm {
     ctx_ax: u64,
     ctx_ay: u64,
     ctx_hover: Option<u8>,
+    /// ADR-776：正在拖动的分屏分隔线句柄（左键按住期间有效；松开/取消/删窗格时清空）。
+    split_drag: Option<crate::fbcon::SplitHandle>,
     /// 上一拍是否处于平铺分屏版面：从分屏退回单正文时要整屏刷底，清掉旧窗格。
     last_tiled: bool,
     /// #58：指针停在哪一个标签上（`None` = 不在标签条目上）。**画与命中共用这一格**。
@@ -2991,6 +2993,7 @@ impl LiveTerm {
             ctx_ax: 0,
             ctx_ay: 0,
             ctx_hover: None,
+            split_drag: None,
             last_tiled: false,
             #[cfg(feature = "wm")]
             desk: (u64::MAX, false, 0),
@@ -3519,6 +3522,7 @@ impl LiveTerm {
     }
 
     fn reset_split_state(&mut self) {
+        self.split_drag = None;
         self.split_on = false;
         self.split_tree = crate::fbcon::LayoutTree::empty();
         self.panes = [PaneState::empty(); crate::serial::SESSIONS];
@@ -3583,7 +3587,11 @@ impl LiveTerm {
                 crate::fbcon::SplitAxis::LeftRight => 0u64,
                 crate::fbcon::SplitAxis::TopBottom => 1u64,
             };
-            mix((n.leaf as u64) | ((n.a as u64) << 8) | ((n.b as u64) << 16) | (axis << 24));
+            mix((n.leaf as u64)
+                | ((n.a as u64) << 8)
+                | ((n.b as u64) << 16)
+                | (axis << 24)
+                | ((n.ratio as u64) << 32));
         }
         h
     }
@@ -3593,6 +3601,7 @@ impl LiveTerm {
     fn sync_panes(&mut self) {
         let open = self.open_bits();
         if !self.split_on {
+            self.split_drag = None;
             self.split_tree = crate::fbcon::LayoutTree::empty();
             self.panes = [PaneState::empty(); crate::serial::SESSIONS];
             self.focus_pane = 0;
@@ -3622,6 +3631,7 @@ impl LiveTerm {
         }
         let leaf_n = self.split_tree.leaf_count();
         if leaf_n == 0 || (leaf_n < 2 && self.pending_split.is_none()) {
+            self.split_drag = None;
             self.split_on = false;
             self.split_tree = crate::fbcon::LayoutTree::empty();
             self.panes = [PaneState::empty(); crate::serial::SESSIONS];
@@ -3700,6 +3710,7 @@ impl LiveTerm {
             }
         }
         if changed {
+            self.split_drag = None;
             self.invalidate();
         }
     }
@@ -3873,6 +3884,36 @@ impl LiveTerm {
             2 => self.cancel_split(),
             _ => {}
         }
+    }
+
+    /// ADR-776：分屏分隔线拖动的一拍。左键还按着就按当前指针像素重算该内部结点比例；
+    /// 松开或比例真正变化时返回 true，由 `tick` 立刻整帧重画（松手去掉高亮；拖动跟手）。
+    #[cfg(feature = "ps2-mouse")]
+    fn split_drag_step(&mut self) -> bool {
+        let Some(h) = self.split_drag else { return false };
+        let (fw, fh, _) = self.frame.geom();
+        let (cols, rows) = (fw / crate::fbcon::CELL_W, fh / crate::fbcon::CELL_H);
+        if crate::mouse::buttons() & 0x01 == 0 {
+            self.split_drag = None;
+            let ratio = self.split_tree.nodes.get(h.node as usize).map(|n| n.ratio).unwrap_or(0);
+            let first = self.split_tree.handle_of(h.node, cols, rows).map(|x| x.first).unwrap_or(0);
+            crate::log_info!(
+                "分屏: 拖动结束 节点={} 方向={} first={} ratio={}",
+                h.node,
+                if matches!(h.axis, crate::fbcon::SplitAxis::LeftRight) { "左右" } else { "上下" },
+                first, ratio
+            );
+            self.invalidate();
+            return true;
+        }
+        let (px, py) = crate::mouse::pos();
+        if px < 0 || py < 0 {
+            return false;
+        }
+        if self.split_tree.drag_node(&h, px as u64, py as u64) {
+            return true;
+        }
+        false
     }
 
     /// 屏幕坐标落在哪个 tab 上（全局条或任一窗格标签条；只认 tab 本体，不认 `+`/`∨`/正文）。
@@ -4212,6 +4253,16 @@ impl LiveTerm {
             if !self.last_tiled {
                 self.tile_vp = None;
             }
+            // ADR-776：拖动分隔线期间在边界叠画 3px 高亮（用树里最新 first 重算）。
+            if self.last_tiled {
+                if let Some(h) = self.split_drag {
+                    let (fw, fh, _) = self.frame.geom();
+                    let (cols, rows) = (fw / crate::fbcon::CELL_W, fh / crate::fbcon::CELL_H);
+                    if let Some(cur) = self.split_tree.handle_of(h.node, cols, rows) {
+                        self.term.paint_split_highlight(&self.frame, &cur);
+                    }
+                }
+            }
             if self.menu {
                 let (rows, _, nrows) = self.menu_state();
                 if self.last_tiled {
@@ -4304,6 +4355,19 @@ impl LiveTerm {
             }
             self.repaint();
             return;
+        }
+        // ADR-776：分隔线拖动优先于悬停/点击/右键；按住期间每拍按指针更新比例。
+        #[cfg(feature = "ps2-mouse")]
+        {
+            if self.split_drag_step() {
+                self.repaint();
+                return;
+            }
+            if self.split_drag.is_some() {
+                self.ptr_track();
+                self.frame.present();
+                return;
+            }
         }
         // ADR-775：右键 tab 打开分屏菜单（只对 tab 生效；只重画不改布局的其它区域）。
         #[cfg(feature = "ps2-mouse")]
@@ -4545,6 +4609,26 @@ impl LiveTerm {
                     self.menu_hover = None;
                     self.menu_erase();
                     crate::log_info!("菜单: 点在外面 ⇒ 关，并继续派发");
+                }
+                // ADR-776：分屏分隔线优先于窗格 tab/正文命中；按下时记住句柄，
+                // 按住期间由 split_drag_step 每拍更新 ratio，松开结束。
+                if tiled_click.is_some() && cx >= 0 && cy >= 0 {
+                    let (fw, fh, _) = self.frame.geom();
+                    let tcols = fw / crate::fbcon::CELL_W;
+                    let trows = fh / crate::fbcon::CELL_H;
+                    if let Some(h) = self.split_tree.divider_at(tcols, trows, cx as u64, cy as u64) {
+                        self.split_drag = Some(h);
+                        self.ctx_open = false;
+                        self.ctx_hover = None;
+                        crate::log_info!(
+                            "分屏: 开始拖动分隔线 节点={} 方向={} first={}",
+                            h.node,
+                            if matches!(h.axis, crate::fbcon::SplitAxis::LeftRight) { "左右" } else { "上下" },
+                            h.first
+                        );
+                        self.repaint();
+                        return;
+                    }
                 }
                 // S6t：**版面决定点击归谁**。默认是标签条版面 ⇒ 走 `hit_test` 与那套窗口动作；
                 // 浮窗版面才走 `wm_click`（旧代码在 wm 档无条件走 wm_click，把标签条的动作全废了）。

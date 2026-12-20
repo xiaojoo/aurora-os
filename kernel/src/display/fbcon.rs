@@ -1209,6 +1209,8 @@ pub const PANE_BAR_H: u64 = PANE_TAB_ROWS * CELL_H;
 pub const TILED_CTRL_W: u64 = 204;
 /// 平铺窗格之间 1 px 分隔线（ADR-771 修订：去掉 1 格黑缝）。
 const TILE_DIVIDER: u32 = 0x00_2E_2E_2E;
+/// ADR-776：正在拖动分隔线时的 3px 高亮色（与设置页强调色同色系）。
+const TILE_DIVIDER_ACTIVE: u32 = 0x00_4A_9E_D8;
 
 /// 标签栏的几何。**绘制与命中测试共用这一份**——两处各算一遍，点击就会落在画的地方旁边。
 // ---------------------------------------------------------------- #58：`∨` 下拉
@@ -1893,21 +1895,43 @@ pub enum SplitAxis {
 }
 
 /// 布局树结点：叶结点 `leaf=true` 时 `a` 是窗格号；内部结点 `a`/`b` 是左右孩子的结点下标。
+/// ADR-776：`ratio` 是第一个孩子占父矩形的千分比（1..=999，默认 500=平分），
+/// 只对内部结点有效；拖动分隔线只改这一格，树结构与窗格分配不变。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LayoutNode {
     pub leaf: bool,
     pub axis: SplitAxis,
     pub a: u8,
     pub b: u8,
+    pub ratio: u16,
 }
+
+const SPLIT_RATIO_DEFAULT: u16 = 500;
+const SPLIT_RATIO_SCALE: u64 = 1000;
+/// 分隔线命中半径（像素）：线本身 1px，命中区向两侧各扩 4px，共 9px 好按。
+const SPLIT_HIT_HALF: u64 = 4;
+/// 单个叶子窗格的最小几何（与 `place` 的退化判据同源）：宽 ≥8 格、高 ≥标签栏+1 行正文。
+const LAYOUT_MIN_COLS: u64 = 8;
+const LAYOUT_MIN_ROWS: u64 = PANE_TAB_ROWS + 1;
 
 impl LayoutNode {
     pub const fn empty() -> Self {
-        Self { leaf: false, axis: SplitAxis::LeftRight, a: LAYOUT_NONE, b: LAYOUT_NONE }
+        Self { leaf: false, axis: SplitAxis::LeftRight, a: LAYOUT_NONE, b: LAYOUT_NONE, ratio: SPLIT_RATIO_DEFAULT }
     }
     pub const fn pane(id: u8) -> Self {
-        Self { leaf: true, axis: SplitAxis::LeftRight, a: id, b: LAYOUT_NONE }
+        Self { leaf: true, axis: SplitAxis::LeftRight, a: id, b: LAYOUT_NONE, ratio: SPLIT_RATIO_DEFAULT }
     }
+}
+
+/// ADR-776：分屏分隔线句柄。`node` 指向布局树内部结点，`parent` 是该结点分到的格矩形，
+/// `first` 是第一个孩子沿分屏轴的当前格数（左右=列数，上下=行数）。
+/// 命中、拖动与高亮共用同一份几何；拖动期间树不重排，所以 `node`/`parent` 稳定。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SplitHandle {
+    pub node: u8,
+    pub axis: SplitAxis,
+    pub parent: WinRect,
+    pub first: u64,
 }
 
 /// 嵌套分屏的几何树（固定容量、无堆分配）。绘制前用 [`LayoutTree::layout_rects`] 把每个
@@ -1953,7 +1977,7 @@ impl LayoutTree {
         } else {
             let a = self.copy_rec(n.a, out)?;
             let b = self.copy_rec(n.b, out)?;
-            out.alloc(LayoutNode { leaf: false, axis: n.axis, a, b })
+            out.alloc(LayoutNode { leaf: false, axis: n.axis, a, b, ratio: n.ratio })
         }
     }
 
@@ -1977,14 +2001,14 @@ impl LayoutTree {
             if n.a == pane {
                 let a = out.alloc(LayoutNode::pane(pane))?;
                 let b = out.alloc(LayoutNode::pane(new_pane))?;
-                out.alloc(LayoutNode { leaf: false, axis, a, b })
+                out.alloc(LayoutNode { leaf: false, axis, a, b, ratio: SPLIT_RATIO_DEFAULT })
             } else {
                 out.alloc(LayoutNode::pane(n.a))
             }
         } else {
             let a = self.split_rec(n.a, pane, new_pane, axis, out)?;
             let b = self.split_rec(n.b, pane, new_pane, axis, out)?;
-            out.alloc(LayoutNode { leaf: false, axis: n.axis, a, b })
+            out.alloc(LayoutNode { leaf: false, axis: n.axis, a, b, ratio: n.ratio })
         }
     }
 
@@ -2015,7 +2039,7 @@ impl LayoutTree {
             let a = self.remove_rec(n.a, pane, out);
             let b = self.remove_rec(n.b, pane, out);
             match (a, b) {
-                (Some(a), Some(b)) => out.alloc(LayoutNode { leaf: false, axis: n.axis, a, b }),
+                (Some(a), Some(b)) => out.alloc(LayoutNode { leaf: false, axis: n.axis, a, b, ratio: n.ratio }),
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
@@ -2060,43 +2084,195 @@ impl LayoutTree {
         self.leaves().1
     }
 
+    /// 由父矩形与结点 `ratio` 算两个孩子的矩形和第一个孩子的格数（沿分屏轴）。
+    /// 布局、分隔线命中、拖动、高亮全部走这一份公式；`ratio=500` 时与旧版 `(n+1)/2` 等价。
+    fn child_rects(&self, idx: u8, r: WinRect) -> Option<(WinRect, WinRect, u64)> {
+        let n = *self.nodes.get(idx as usize)?;
+        if n.leaf {
+            return None;
+        }
+        match n.axis {
+            SplitAxis::LeftRight => {
+                if r.cols < LAYOUT_MIN_COLS * 2 {
+                    return None;
+                }
+                let lo = LAYOUT_MIN_COLS;
+                let hi = r.cols - LAYOUT_MIN_COLS;
+                let raw = (r.cols * n.ratio as u64 + SPLIT_RATIO_SCALE / 2) / SPLIT_RATIO_SCALE;
+                let w1 = raw.clamp(lo, hi);
+                let w2 = r.cols - w1;
+                Some((
+                    WinRect { x: r.x, y: r.y, cols: w1, rows: r.rows },
+                    WinRect { x: r.x + w1, y: r.y, cols: w2, rows: r.rows },
+                    w1,
+                ))
+            }
+            SplitAxis::TopBottom => {
+                if r.rows < LAYOUT_MIN_ROWS * 2 {
+                    return None;
+                }
+                let lo = LAYOUT_MIN_ROWS;
+                let hi = r.rows - LAYOUT_MIN_ROWS;
+                let raw = (r.rows * n.ratio as u64 + SPLIT_RATIO_SCALE / 2) / SPLIT_RATIO_SCALE;
+                let h1 = raw.clamp(lo, hi);
+                let h2 = r.rows - h1;
+                Some((
+                    WinRect { x: r.x, y: r.y, cols: r.cols, rows: h1 },
+                    WinRect { x: r.x, y: r.y + h1, cols: r.cols, rows: h2 },
+                    h1,
+                ))
+            }
+        }
+    }
+
+    /// 该子树在当前窗口里沿**列**至少需要多少格：叶子 8；左右相加；上下取较大者。
+    fn min_cols(&self, idx: u8) -> u64 {
+        let Some(n) = self.nodes.get(idx as usize).copied() else { return LAYOUT_MIN_COLS };
+        if n.leaf {
+            return LAYOUT_MIN_COLS;
+        }
+        let (a, b) = (self.min_cols(n.a), self.min_cols(n.b));
+        match n.axis {
+            SplitAxis::LeftRight => a.saturating_add(b),
+            SplitAxis::TopBottom => a.max(b),
+        }
+    }
+
+    /// 该子树沿**行**至少需要多少行：叶子 3；上下相加；左右取较大者。
+    fn min_rows(&self, idx: u8) -> u64 {
+        let Some(n) = self.nodes.get(idx as usize).copied() else { return LAYOUT_MIN_ROWS };
+        if n.leaf {
+            return LAYOUT_MIN_ROWS;
+        }
+        let (a, b) = (self.min_rows(n.a), self.min_rows(n.b));
+        match n.axis {
+            SplitAxis::LeftRight => a.max(b),
+            SplitAxis::TopBottom => a.saturating_add(b),
+        }
+    }
+
     fn place(&self, idx: u8, r: WinRect, out: &mut [Option<WinRect>; crate::serial::SESSIONS], ok: &mut bool) {
-        if idx == LAYOUT_NONE || idx as usize >= MAX_LAYOUT_NODES {
+        let Some(n) = self.nodes.get(idx as usize).copied() else {
             *ok = false;
             return;
-        }
-        let n = self.nodes[idx as usize];
+        };
         if n.leaf {
-            if (n.a as usize) < crate::serial::SESSIONS && r.cols >= 8 && r.rows >= PANE_TAB_ROWS + 1 {
+            if (n.a as usize) < crate::serial::SESSIONS && r.cols >= LAYOUT_MIN_COLS && r.rows >= LAYOUT_MIN_ROWS {
                 out[n.a as usize] = Some(r);
             } else {
                 *ok = false;
             }
             return;
         }
+        let Some((ra, rb, _)) = self.child_rects(idx, r) else {
+            *ok = false;
+            return;
+        };
+        self.place(n.a, ra, out, ok);
+        self.place(n.b, rb, out, ok);
+    }
+
+    fn handle_rec(&self, idx: u8, r: WinRect, want: u8) -> Option<SplitHandle> {
+        let n = *self.nodes.get(idx as usize)?;
+        if n.leaf {
+            return None;
+        }
+        let (ra, rb, first) = self.child_rects(idx, r)?;
+        if idx == want {
+            return Some(SplitHandle { node: idx, axis: n.axis, parent: r, first });
+        }
+        self.handle_rec(n.a, ra, want).or_else(|| self.handle_rec(n.b, rb, want))
+    }
+
+    /// ADR-776：按内部结点号取当前分隔线句柄（拖动高亮需要最新 `first`）；找不到返回 None。
+    pub fn handle_of(&self, node: u8, cols: u64, rows: u64) -> Option<SplitHandle> {
+        if self.root == LAYOUT_NONE || cols == 0 || rows == 0 {
+            return None;
+        }
+        self.handle_rec(self.root, WinRect { x: 0, y: 0, cols, rows }, node)
+    }
+
+    fn divider_rec(
+        &self,
+        idx: u8,
+        r: WinRect,
+        x_px: u64,
+        y_px: u64,
+        best: &mut Option<(u64, SplitHandle)>,
+    ) {
+        let Some(n) = self.nodes.get(idx as usize).copied() else { return };
+        if n.leaf {
+            return;
+        }
+        let Some((ra, rb, first)) = self.child_rects(idx, r) else { return };
+        let (x0, x1) = (r.x * CELL_W, (r.x + r.cols) * CELL_W);
+        let (y0, y1) = (r.y * CELL_H, (r.y + r.rows) * CELL_H);
         match n.axis {
             SplitAxis::LeftRight => {
-                let w1 = (r.cols + 1) / 2;
-                let w2 = r.cols.saturating_sub(w1);
-                if w1 < 8 || w2 < 8 {
-                    *ok = false;
-                    return;
+                let bx = (r.x + first) * CELL_W;
+                if y_px >= y0 && y_px < y1 {
+                    let d = x_px.abs_diff(bx);
+                    if d <= SPLIT_HIT_HALF && best.map_or(true, |(bd, _)| d < bd) {
+                        *best = Some((d, SplitHandle { node: idx, axis: n.axis, parent: r, first }));
+                    }
                 }
-                self.place(n.a, WinRect { x: r.x, y: r.y, cols: w1, rows: r.rows }, out, ok);
-                self.place(n.b, WinRect { x: r.x + w1, y: r.y, cols: w2, rows: r.rows }, out, ok);
             }
             SplitAxis::TopBottom => {
-                let h1 = (r.rows + 1) / 2;
-                let h2 = r.rows.saturating_sub(h1);
-                let min_rows = PANE_TAB_ROWS + 1;
-                if h1 < min_rows || h2 < min_rows {
-                    *ok = false;
-                    return;
+                let by = (r.y + first) * CELL_H;
+                if x_px >= x0 && x_px < x1 {
+                    let d = y_px.abs_diff(by);
+                    if d <= SPLIT_HIT_HALF && best.map_or(true, |(bd, _)| d < bd) {
+                        *best = Some((d, SplitHandle { node: idx, axis: n.axis, parent: r, first }));
+                    }
                 }
-                self.place(n.a, WinRect { x: r.x, y: r.y, cols: r.cols, rows: h1 }, out, ok);
-                self.place(n.b, WinRect { x: r.x, y: r.y + h1, cols: r.cols, rows: h2 }, out, ok);
             }
         }
+        self.divider_rec(n.a, ra, x_px, y_px, best);
+        self.divider_rec(n.b, rb, x_px, y_px, best);
+    }
+
+    /// ADR-776：屏幕像素坐标命中的分隔线（±4px；十字交叉处取更近者，同距取上层结点）。
+    pub fn divider_at(&self, cols: u64, rows: u64, x_px: u64, y_px: u64) -> Option<SplitHandle> {
+        if self.root == LAYOUT_NONE || cols == 0 || rows == 0 {
+            return None;
+        }
+        let mut best = None;
+        self.divider_rec(self.root, WinRect { x: 0, y: 0, cols, rows }, x_px, y_px, &mut best);
+        best.map(|(_, h)| h)
+    }
+
+    /// ADR-776：把句柄对应的分隔线拖到指针像素位置。只改该内部结点的 `ratio`（1..=999），
+    /// 两侧按**子树最小尺寸**夹紧，绝不产生放不下的布局；比例真变了返回 true。
+    pub fn drag_node(&mut self, h: &SplitHandle, x_px: u64, y_px: u64) -> bool {
+        let Some(n) = self.nodes.get(h.node as usize).copied() else { return false };
+        if n.leaf || n.axis != h.axis || h.parent.cols == 0 || h.parent.rows == 0 {
+            return false;
+        }
+        let (total, want, min_a, min_b) = match n.axis {
+            SplitAxis::LeftRight => (
+                h.parent.cols,
+                (x_px / CELL_W).saturating_sub(h.parent.x),
+                self.min_cols(n.a),
+                self.min_cols(n.b),
+            ),
+            SplitAxis::TopBottom => (
+                h.parent.rows,
+                (y_px / CELL_H).saturating_sub(h.parent.y),
+                self.min_rows(n.a),
+                self.min_rows(n.b),
+            ),
+        };
+        if total < min_a.saturating_add(min_b) || total == 0 {
+            return false;
+        }
+        let first = want.clamp(min_a, total - min_b);
+        let ratio = ((first * SPLIT_RATIO_SCALE + total / 2) / total)
+            .clamp(1, SPLIT_RATIO_SCALE - 1) as u16;
+        if ratio == n.ratio {
+            return false;
+        }
+        self.nodes[h.node as usize].ratio = ratio;
+        true
     }
 
     /// 把树铺到 `cols × rows` 的整屏格网。任一窗格放不下时整体返回全 `None`（调用方回退）。
@@ -2815,6 +2991,24 @@ impl Term {
                     1,
                     TILE_DIVIDER,
                 );
+            }
+        }
+    }
+
+    /// ADR-776：拖动分隔线时在边界叠画 3px 高亮条（覆盖原 1px 线，松手后整帧重画恢复）。
+    pub fn paint_split_highlight(&self, f: &Frame, h: &SplitHandle) {
+        let px = h.parent.x * CELL_W;
+        let py = h.parent.y * CELL_H;
+        let pw = h.parent.cols * CELL_W;
+        let ph = h.parent.rows * CELL_H;
+        match h.axis {
+            SplitAxis::LeftRight => {
+                let sx = (h.parent.x + h.first) * CELL_W;
+                self.rect_abs(f, sx.saturating_sub(1), py, 3, ph, TILE_DIVIDER_ACTIVE);
+            }
+            SplitAxis::TopBottom => {
+                let sy = (h.parent.y + h.first) * CELL_H;
+                self.rect_abs(f, px, sy.saturating_sub(1), pw, 3, TILE_DIVIDER_ACTIVE);
             }
         }
     }

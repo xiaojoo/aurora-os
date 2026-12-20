@@ -540,6 +540,103 @@ fn t_tile_geom() -> bool {
     let ok_ctrls = pane_ctrl_hit(rr, 2, xr + 212 + 14, 19) == Some(0)
         && pane_ctrl_hit(rr, 2, xr + 244 + 14, 19) == Some(1)
         && pane_ctrl_hit(rr, 2, xr + 40, 19).is_none();
+    // ⑧ ADR-776：分隔线命中（±4px）、拖动改比例、嵌套夹紧与切分保留比例。
+    let mut ok_div_hit = false;
+    let mut ok_drag_root = false;
+    let mut ok_drag_inner = false;
+    let mut ok_drag_keep = false;
+    let mut ok_clamp_root = false;
+    let mut ok_clamp_inner = false;
+    let mut ok_clamp_subtree = false;
+    if let Some(t0) = nested {
+        let root_h = t0.divider_at(cols, rows, 640, 300);
+        let inner_h = t0.divider_at(cols, rows, 960, 399);
+        let edge_ok = t0.divider_at(cols, rows, 636, 300).is_some()
+            && t0.divider_at(cols, rows, 644, 300).is_some()
+            && t0.divider_at(cols, rows, 635, 300).is_none()
+            && t0.divider_at(cols, rows, 645, 300).is_none();
+        ok_div_hit = edge_ok
+            && matches!((root_h, inner_h),
+                (Some(a), Some(b))
+                if a.axis == SplitAxis::LeftRight && a.parent.x == 0 && a.parent.cols == 160
+                    && a.parent.rows == 42 && a.first == 80
+                    && b.axis == SplitAxis::TopBottom && b.parent.x == 80 && b.parent.cols == 80
+                    && b.parent.rows == 42 && b.first == 21);
+        if let Some(h) = root_h {
+            let mut t1 = t0;
+            let changed = t1.drag_node(&h, 320, 300);
+            let stable = !t1.drag_node(&h, 320, 300);
+            let r1 = t1.layout_rects(cols, rows);
+            ok_drag_root = changed && stable && matches!((r1[0], r1[1], r1[2]),
+                (Some(a), Some(b), Some(c))
+                if a.x == 0 && a.y == 0 && a.cols == 40 && a.rows == 42
+                    && b.x == 40 && b.y == 0 && b.cols == 120 && b.rows == 21
+                    && c.x == 40 && c.y == 21 && c.cols == 120 && c.rows == 21);
+            if ok_drag_root {
+                if let Some(h2) = t1.divider_at(cols, rows, 800, 399) {
+                    let ch2 = t1.drag_node(&h2, 800, 190);
+                    let r2 = t1.layout_rects(cols, rows);
+                    ok_drag_inner = h2.axis == SplitAxis::TopBottom && ch2
+                        && matches!((r2[0], r2[1], r2[2]),
+                            (Some(a), Some(b), Some(c))
+                            if a.cols == 40 && a.rows == 42
+                                && b.x == 40 && b.y == 0 && b.cols == 120 && b.rows == 10
+                                && c.x == 40 && c.y == 10 && c.cols == 120 && c.rows == 32);
+                    if ok_drag_inner {
+                        if let Some(t4) = t1.split_leaf(2, 3, SplitAxis::LeftRight) {
+                            let r4 = t4.layout_rects(cols, rows);
+                            ok_drag_keep = matches!((r4[0], r4[1], r4[2], r4[3]),
+                                (Some(a), Some(b), Some(c), Some(d))
+                                if a.cols == 40 && a.rows == 42
+                                    && b.x == 40 && b.y == 0 && b.cols == 120 && b.rows == 10
+                                    && c.x == 40 && c.y == 10 && c.cols == 60 && c.rows == 32
+                                    && d.x == 100 && d.y == 10 && d.cols == 60 && d.rows == 32);
+                        }
+                    }
+                }
+            }
+        }
+        // 极限夹紧：根左右拖到最左/最右，叶宽最少 8 列；右侧上下叶高最少 3 行。
+        if let Some(h0) = root_h {
+            let mut tc = t0;
+            let c1 = tc.drag_node(&h0, 0, 300);
+            let r1 = tc.layout_rects(cols, rows);
+            let h1 = tc.handle_of(h0.node, cols, rows);
+            let c2 = h1.is_some_and(|h| tc.drag_node(&h, 1279, 300));
+            let r2 = tc.layout_rects(cols, rows);
+            ok_clamp_root = c1 && c2
+                && matches!((r1[0], r1[1], r1[2]),
+                    (Some(a), Some(b), Some(c))
+                    if a.cols == 8 && b.x == 8 && b.cols == 152 && c.x == 8 && c.cols == 152)
+                && matches!((r2[0], r2[1], r2[2]),
+                    (Some(a), Some(b), Some(c))
+                    if a.cols == 152 && b.x == 152 && b.cols == 8 && c.x == 152 && c.cols == 8);
+            if let Some(hb) = tc.divider_at(cols, rows, 1240, 399) {
+                let c3 = tc.drag_node(&hb, 1240, 0);
+                let r3 = tc.layout_rects(cols, rows);
+                let c4 = tc.drag_node(&hb, 1240, 1279);
+                let r4 = tc.layout_rects(cols, rows);
+                ok_clamp_inner = c3 && c4
+                    && matches!((r3[1], r3[2]),
+                        (Some(b), Some(c)) if b.y == 0 && b.rows == 3 && c.y == 3 && c.rows == 39)
+                    && matches!((r4[1], r4[2]),
+                        (Some(b), Some(c)) if b.y == 0 && b.rows == 39 && c.y == 39 && c.rows == 3);
+            }
+        }
+        // 子树最小尺寸：右下再左右切开后，根右侧子树最少 16 列 ⇒ 左叶最多 144 列。
+        if let Some(t4) = t0.split_leaf(2, 3, SplitAxis::LeftRight) {
+            if let Some(h) = t4.divider_at(cols, rows, 640, 300) {
+                let mut ts = t4;
+                let cs = ts.drag_node(&h, 1279, 300);
+                let rs = ts.layout_rects(cols, rows);
+                ok_clamp_subtree = cs && matches!((rs[0], rs[1], rs[2], rs[3]),
+                    (Some(a), Some(b), Some(c), Some(d))
+                    if a.cols == 144 && b.x == 144 && b.cols == 16 && b.rows == 21
+                        && c.x == 144 && c.y == 21 && c.cols == 8 && c.rows == 21
+                        && d.x == 152 && d.y == 21 && d.cols == 8 && d.rows == 21);
+            }
+        }
+    }
     // ⑥ 右键菜单：锚在点击 tab 右侧 2px、下方 2px；右/下越界夹回屏内。
     let ctxr = ctx_menu_rect(160, 800, 50, 19, 3);
     let ok_ctx = ctxr == (6, 21, 3)
@@ -576,14 +673,18 @@ fn t_tile_geom() -> bool {
         && ctl_tab && ctl_xclose && ctl_nowin && menu_x && menu_hit
         && menu_y_low && menu_hit_low
         && ok_nested && ok_selected && ok_remove && ok_nested_tiny
-        && ok_strip && ok_tabhit && ok_ctrls && ok_ctx && ok_rclick;
+        && ok_strip && ok_tabhit && ok_ctrls && ok_ctx && ok_rclick
+        && ok_div_hit && ok_drag_root && ok_drag_inner && ok_drag_keep
+        && ok_clamp_root && ok_clamp_inner && ok_clamp_subtree;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 右键菜单={} 右键队列={} ⇒ {}",
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 右键菜单={} 右键队列={} 分隔线命中={} 拖根={} 拖嵌套={} 拖保留={} 夹根={} 夹嵌套={} 夹子树={} ⇒ {}",
         ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_edge_l, hit_edge_r, hit_top,
         tc_l, tc_r, tc_out, tc_body, ctl_plus, ctl_chev, ctl_plus_r, ctl_chev_r,
         tab_ok, rtab_ok, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit,
         menu_y_low, menu_hit_low, ok_nested, ok_selected, ok_remove, ok_nested_tiny,
-        ok_strip, ok_tabhit, ok_ctrls, ok_ctx, ok_rclick, ok
+        ok_strip, ok_tabhit, ok_ctrls, ok_ctx, ok_rclick,
+        ok_div_hit, ok_drag_root, ok_drag_inner, ok_drag_keep,
+        ok_clamp_root, ok_clamp_inner, ok_clamp_subtree, ok
     );
     ok
 }

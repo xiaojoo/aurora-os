@@ -796,6 +796,7 @@ public_api = [
   "fbcon::SplitAxis",
   "fbcon::LayoutNode",
   "fbcon::LayoutTree",
+  "fbcon::SplitHandle",
   "fbcon::PaneStripGeom",
   "fbcon::pane_strip_geom",
   "fbcon::pane_tab_hit",
