@@ -42729,3 +42729,9 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
   38,434,816 字节，sha256 `37c0547e6a00a53dfe2d40a63e4187acec59520936d79ac54ef049aad804fa50`。
 - 未验证：VMware 内帧序列/目视复测；全量 `test` 矩阵、ktests、Miri、CI 未重跑；AOCI 索引未更新。
 
+### §五十六补记（2026-12-20）关闭会话闪烁与最后一枚黑帧修复（ADR-768 §5）
+
+- 追加根因：①关闭标签 `×` 当拍先 present 旧帧，下一拍只 `bar_only`，正文旧页最多等 7 拍；关闭活动会话无条件回 0 号槽。②关闭最后一枚自动新建 shell 时，`stage_init_user` 走 `live_wait_and_redraw()`，每次 spawn 新开一份 `LiveTerm::open()` 并 `term.clear()` + `present()`，把整屏刷成底色，连拍到 4 帧 `#0c0c0c` 黑帧。
+- 修复：`ensure_active_open()`；`tick()` 看到会话位图变化立即整窗 `repaint()`；点击后若位图非零立即重画、清零则等 park 重建后一次重画；spawn 等待改普通 `wait_for_task` 并删除 `live_wait_and_redraw()`。
+- 验证：WSL `live-iso` 0 warning（内核 34,459,936 字节）；新 ISO 38,436,864 字节 sha256 `99952845f082011d34800195372f41eebf499c6c5f7f395b82f113ee39d489b3`；QMP 关闭四条路径串口/终态正确，`close-rapid-last-*` 无黑帧；`check` 仍仅既有 `check-assembly-fresh` 失败。
+- 未验证：VMware 目视/帧序列；全量 `test`/ktests/Miri/CI；AOCI 索引未更新。

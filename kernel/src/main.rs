@@ -2598,6 +2598,10 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     // console-probe 的 1000 窗口（≈16s）会把 park 循环堵死 ⇒ 关/加点击都排队等它，
     // 用户实测"点了很久才反应"。活终端档 4 窗口（≈64ms）足够放行+上屏，随后立即回到
     // park 主循环处理点击。非活终端档保持原口径（probe 1000 / 默认 32）。
+    //
+    // 这里**不能**走 `LiveTerm::open()` 那类边等边画：每次 spawn 都新开一个 LiveTerm
+    // 会执行 `term.clear()` + `present()`，把当前整屏刷成底色——关掉最后一枚会话后
+    // 自动新建 shell 时就会看到几帧全黑。等待期间保持旧帧，随后由 park 一次整窗重画。
     let windows = if cfg!(feature = "fbcon-live") {
         4
     } else if cfg!(feature = "console-probe") {
@@ -2605,11 +2609,7 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     } else {
         32
     };
-    #[cfg(not(feature = "fbcon-live"))]
     let done = apic::with_interrupts(|| sched::wait_for_task(gidx, crate::clock::window_cycles(windows)));
-    // S6d：要实时上屏就得**边等边画**，所以这一档把那发长等待拆成有界轮询（总上界不变）。
-    #[cfg(feature = "fbcon-live")]
-    let done = live_wait_and_redraw(gidx, windows);
     let runs = sched::runs_of(gidx);
     // S5c：`等待收工=false` 在这一档是**预期**——shell 是常驻 init，只有收到 `exit` 才收工。
     // "它真的在跑"这一格由串口上的横幅与提示符作证（宿主机侧读），不靠这个布尔。
@@ -2676,7 +2676,7 @@ fn session_task(i: usize) -> usize {
 static SPAWN_REQ: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
 
 /// S20 设置页：**整屏模态**，状态放进程级（与 `SPAWN_REQ` 同一形状）——
-/// `live_wait_and_redraw` 与 park 各有一份 `LiveTerm`，页面开关/草稿不能让它们各记一份。
+/// 页面开关/草稿不随视图对象走，避免视图重建后丢掉状态。
 #[cfg(feature = "fbcon-live")]
 static SET_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "fbcon-live")]
@@ -2736,9 +2736,8 @@ fn request_spawn() -> bool {
 #[cfg(feature = "framebuffer")]
 
 /// **会话是否还活着**：以任务表为唯一事实来源（ADR-098 的延伸）。
-/// 为什么不再信 `LiveTerm::closed`：`live_wait_and_redraw` 与 park 各开一份实例，
-/// 一份记了"关掉"、另一份从 false 起算 ⇒ 画面画着两个标签、命中表却只有一个
-/// （用户实测：所有图标都点不动）。这里两个实例每拍都对齐同一份任务事实。
+/// 为什么不再信 `LiveTerm::closed`：视图状态可能与任务表脱节（曾出现画面画着两个
+/// 标签、命中表却只有一个，所有图标都点不动）。这里每拍都以同一份任务事实为准。
 fn session_open(i: usize) -> bool {
     let g = session_task(i);
     if g == 0 {
@@ -2750,10 +2749,20 @@ fn session_open(i: usize) -> bool {
     )
 }
 
+/// 活动会话已关闭时落到编号最小的存活会话；一个都没有就保持 0（等 `+`/重开）。
+#[cfg(feature = "fbcon-live")]
+fn ensure_active_open() {
+    let a = crate::user::active_session() as usize;
+    if !session_open(a) {
+        if let Some(n) = (0..crate::serial::SESSIONS).find(|k| session_open(*k)) {
+            crate::user::set_active_session(n as u8);
+        }
+    }
+}
+
 /// ADR-098：**关闭请求是进程级事实，不是视图状态**。
-/// 为什么不能继续用 `LiveTerm::closed`：`live_wait_and_redraw` 与 park **各开一份
-/// `LiveTerm`**，启动等待期间来的点击写进等待那份，park 那份永远读到 false
-/// ⇒ 任务被杀、"用户按的"标记丢了 ⇒ park 判成自愿收工（BACKLOG §283）。
+/// 为什么不能继续用 `LiveTerm::closed`：点击若写进另一份视图状态，park 永远读到
+/// false ⇒ 任务被杀、"用户按的"标记丢了 ⇒ park 判成自愿收工（BACKLOG §283）。
 /// 三个写者是两条关闭路径；读+清只有 `park_until_init_exits` 一处（`swap(false)`）。
 static CLOSE_REQ: [core::sync::atomic::AtomicBool; crate::serial::SESSIONS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; crate::serial::SESSIONS];
@@ -2860,8 +2869,7 @@ impl LiveTerm {
             crate::log_warn!("fbcon-live: 几何放不下终端栅格 ⇒ 画面不会有内容");
             return None;
         };
-        // 这里**不打印**：`open()` 在等待期与常驻期各调用一次，每次打一行只会在画面上多两行噪声。
-        // 几何由 `live_wait_and_redraw` 打一次（那一次还带"每轮窗口"）。
+        // 这里不打印：开屏清屏只服务终端模式，画面输出留给 tick/repaint。
         // 终端模式开屏先清屏：启动阶段（S6a）画的测试图案会留在下面 2/3 屏上（用户截图里的红绿蓝）。
         term.clear(&frame);
         // **必须立刻 present**：双缓冲开着时 `clear` 只写离屏 back buffer，不碰显存。
@@ -3415,11 +3423,12 @@ impl LiveTerm {
         let st = (0..crate::serial::SESSIONS).filter(|i| session_open(*i)).fold(0u8, |m, i| m | (1u8 << i));
         if st != self.open_mask {
             self.open_mask = st;
-            let (_, _tabs, active, _) = self.layout();
-            self.bar_only(active);
-            if self.menu {
-                self.menu_only();
-            }
+            // 会话开/关位图变化会同时改变标签条布局与正文（关的是活动页时要换页）。
+            // 不能只刷标签条再等最多 7 拍才整窗重画：那会露出“标签已没了、正文还是旧页”
+            // 的中间帧（关闭会话时可见闪烁）。直接整窗 repaint，只 present 一次。
+            ensure_active_open();
+            self.repaint();
+            return;
         }
         // #58：面板开着 ⇒ **键盘归面板**（模态）：方向键移动、Enter 执行、Esc 关闭。
         // 捕获开关每拍同步一次（原子写）：面板关着时 Enter 仍由 shell 取，语义不变。
@@ -3718,6 +3727,19 @@ impl LiveTerm {
                         _ => {}
                     }
                 }
+                // 点击关闭了会话（标签 × 或浮窗 ×）：会话位图变了就立即整窗重画一次，
+                // 不在 tick 末尾先把旧帧 present 出去，也不等下一拍 bar_only 留下中间帧。
+                let st_now = (0..crate::serial::SESSIONS)
+                    .filter(|i| session_open(*i))
+                    .fold(0u8, |m, i| m | (1u8 << i));
+                if st_now != self.open_mask && st_now != 0 {
+                    ensure_active_open();
+                    self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false);
+                    self.repaint();
+                    return;
+                }
+                // st_now == 0：最后一枚已关，request_spawn 已在上面排队；保持旧帧，
+                // 等 park 下一拍起好新会话后一次整窗重画（不先清空屏再画新页）。
             }
             // S6q：**不再每 8 帧打一行统计**。那一行日志本身就会让正文整窗重画一次
             // （每秒一次、约 94 万次 UC 写）⇒ 用户看到的"鼠标一直在闪"有一半是它造成的。
@@ -4106,44 +4128,6 @@ static FRAMES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize
 #[cfg(feature = "fbcon-live")]
 pub fn main_frames() -> usize {
     FRAMES.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-/// S6d：`fbcon-live` 档的"等 init 收工 + 每轮重画一次屏"。
-///
-/// **为什么不新开等待语义**：用的还是同一个 `wait_for_task`，只是把一发 1000 窗口的上界拆成
-/// 62 发 16 窗口 ⇒ 总上界不变、调度语义不变（`park_until_init_exits` 早就在用同一个形状）。
-/// **映射只做一次**：`Frame::init()` 每次都真映射一遍 MMIO 窗口，轮询里反复映射既贵又要碰 VMM 锁。
-/// 拿不到帧缓冲或几何时**退回一次性等待**并在串口上说清楚 ⇒ 特性退化是可见的，不是静默的。
-#[cfg(all(feature = "fbcon-live", feature = "handles"))]
-fn live_wait_and_redraw(gidx: usize, total_windows: u64) -> bool {
-    const STEP: u64 = 16;
-    let one_shot = |g: usize| apic::with_interrupts(|| sched::wait_for_task(g, crate::clock::window_cycles(total_windows)));
-    let Some(mut live) = LiveTerm::open() else {
-        crate::log_warn!("fbcon-live: 退回一次性等待（画面不会有键入内容）");
-        return one_shot(gidx);
-    };
-    crate::log_info!(
-        "fbcon-live: 活终端 正文行={} 窗口行={} 格={}x{}；实时重画已开 每轮窗口={}",
-        live.term.body_rows(), live.term.body_rows().min(LIVE_ROWS),
-        crate::fbcon::CELL_W, crate::fbcon::CELL_H, STEP
-    );
-    let mut left = total_windows;
-    let mut rounds = 0usize;
-    loop {
-        let step = if left > STEP { STEP } else { left };
-        if step == 0 {
-            break;
-        }
-        left -= step;
-        rounds += 1;
-        if apic::with_interrupts(|| sched::wait_for_task(gidx, crate::clock::window_cycles(step))) {
-            crate::log_info!("fbcon-live: 轮询={} 收工=init 自己退出", rounds);
-            return true;
-        }
-        live.repaint();
-    }
-    crate::log_info!("fbcon-live: 轮询={} 收工=没有（等待上界到）", rounds);
-    false
 }
 
 /// 用页表本身找一个确定未映射的页：先问 `mm::is_mapped`，不再靠区间算术推断。
