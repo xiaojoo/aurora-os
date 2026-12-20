@@ -391,58 +391,74 @@ fn t_fb_map_wc() -> bool {
 #[cfg(feature = "framebuffer")]
 ktest!(KT_FB_MAP_WC, t_fb_map_wc);
 
-/// 多会话平铺分屏几何（ADR-770/771）：左右/上下平分、余数格前补、间隙命中落到 None、
-/// 放不下最小窗格时整体回退（全 None）、每窗格 tab 条的关闭 × 命中。任何一项不对都红。
+/// 多会话平铺分屏几何（ADR-770/771/772）：整屏格网（160×42）左右/上下平分、余数格前补、
+/// 放不下最小窗格时整体回退（全 None）、贴顶标签栏的关闭 × 与右上角 `+`/`∨`/窗控命中。
+/// 任何一项不对都红。
 #[cfg(feature = "framebuffer")]
 fn t_tile_geom() -> bool {
-    use crate::fbcon::{tile_at, tile_rects, tile_tab_close, PANE_TAB_CELLS};
-    let (cols, rows) = (159u64, 39u64);
-    // 左右 2 等分（ADR-771 修订：TILE_GAP=0，紧贴 + 1px 分隔线）：159/2=79 余 1 ⇒ 80/79。
+    use crate::fbcon::{
+        tile_at, tile_rects, tile_tab_close, tiled_hit, tiled_plus_left, tiled_chev_left,
+        Hit, PANE_TAB_CELLS, PANE_TAB_ROWS,
+    };
+    let (cols, rows) = (160u64, 42u64); // 1280×800 显示器：160×8 × 42×19
+    // 左右 2 等分（TILE_GAP=0，紧贴 + 1px 分隔线）：160/2=80 ⇒ 80/80。
     let lr = tile_rects(cols, rows, 0b11, false);
     let ok_lr = matches!((lr[0], lr[1]),
         (Some(a), Some(b))
-        if a.x == 0 && a.y == 0 && a.cols == 80 && a.rows == 39
-        && b.x == 80 && b.y == 0 && b.cols == 79 && b.rows == 39);
-    // 上下 2 等分：39/2=19 余 1 ⇒ 上 20 行、下 19 行（y=20）。
+        if a.x == 0 && a.y == 0 && a.cols == 80 && a.rows == 42
+        && b.x == 80 && b.y == 0 && b.cols == 80 && b.rows == 42);
+    // 上下 2 等分：42/2=21 ⇒ 上 21 行、下 21 行（y=21），每扇 2 行标签栏 + 19 行正文。
     let tb = tile_rects(cols, rows, 0b11, true);
     let ok_tb = matches!((tb[0], tb[1]),
         (Some(a), Some(b))
-        if a.x == 0 && a.y == 0 && a.cols == 159 && a.rows == 20
-        && b.x == 0 && b.y == 20 && b.cols == 159 && b.rows == 19);
-    // 3 扇左右：159/3=53 ⇒ 53/53/53，x 依次 0/53/106。
+        if a.x == 0 && a.y == 0 && a.cols == 160 && a.rows == 21
+        && b.x == 0 && b.y == 21 && b.cols == 160 && b.rows == 21
+        && a.rows - PANE_TAB_ROWS == 19 && b.rows - PANE_TAB_ROWS == 19);
+    // 3 扇左右：160/3=53 余 1 ⇒ 54/53/53，x 依次 0/54/107。
     let tr = tile_rects(cols, rows, 0b111, false);
     let ok3 = matches!((tr[0], tr[1], tr[2]),
         (Some(a), Some(b), Some(c))
-        if a.cols == 53 && b.cols == 53 && c.cols == 53
-        && a.x == 0 && b.x == 53 && c.x == 106 && c.x + c.cols == 159);
-    // 4 扇上下：39/4=9 余 3 ⇒ 10/10/10/9，y 依次 0/10/20/30。
+        if a.cols == 54 && b.cols == 53 && c.cols == 53
+        && a.x == 0 && b.x == 54 && c.x == 107 && c.x + c.cols == 160);
+    // 4 扇上下：42/4=10 余 2 ⇒ 11/11/10/10，y 依次 0/11/22/32。
     let four = tile_rects(cols, rows, 0b1111, true);
     let ok4 = matches!((four[0], four[1], four[2], four[3]),
         (Some(a), Some(b), Some(c), Some(d))
-        if a.rows == 10 && b.rows == 10 && c.rows == 10 && d.rows == 9
-        && a.y == 0 && b.y == 10 && c.y == 20 && d.y == 30 && d.y + d.rows == 39);
+        if a.rows == 11 && b.rows == 11 && c.rows == 10 && d.rows == 10
+        && a.y == 0 && b.y == 11 && c.y == 22 && d.y == 32 && d.y + d.rows == 42);
     // 退化：20 列塞 4 扇，每扇不足 8 格 ⇒ 全 None（调用方回退单正文）。
     let tiny = tile_rects(20, rows, 0b1111, false);
     let ok_tiny = tiny.iter().all(|r| r.is_none());
-    // 命中：左/右窗格中心分别为 0/1；紧贴边界像素左侧属 0、右侧属 1；顶部条不是窗格。
-    let hit_l = tile_at(&lr, 6 + 40 * 8, 46 + 19 * 19) == Some(0);
-    let hit_r = tile_at(&lr, 6 + (80 + 39) * 8, 46 + 19 * 19) == Some(1);
-    let hit_edge_l = tile_at(&lr, 6 + 80 * 8 - 1, 46 + 19 * 19) == Some(0);
-    let hit_edge_r = tile_at(&lr, 6 + 80 * 8, 46 + 19 * 19) == Some(1);
-    let hit_top = tile_at(&lr, 400, 20).is_none();
-    // 窗格 tab 条关闭 ×：标签宽 PANE_TAB_CELLS 格，命中区倒数 22..2 px；边界外/顶不命中。
+    // 命中：左右窗格中心分别为 0/1；紧贴边界像素左侧属 0、右侧属 1；
+    // 贴顶标签栏属于窗格（点标签栏聚焦），不再是「顶栏空白」。
+    let hit_l = tile_at(&lr, 320, 400) == Some(0);
+    let hit_r = tile_at(&lr, 960, 400) == Some(1);
+    let hit_edge_l = tile_at(&lr, 639, 400) == Some(0);
+    let hit_edge_r = tile_at(&lr, 640, 400) == Some(1);
+    let hit_top = tile_at(&lr, 100, 10) == Some(0) && tile_at(&lr, 700, 10) == Some(1);
+    // 窗格 tab 关闭 ×：标签宽 PANE_TAB_CELLS 格（104px），命中区倒数 22..2 px；
+    // 标签栏高 38px；边界缝隙/正文区不命中。
     let tab_px = PANE_TAB_CELLS * 8;
-    let tc_l = tile_tab_close(&lr, 6 + tab_px - 14, 46 + 9) == Some(0);
-    let tc_r = tile_tab_close(&lr, 6 + 80 * 8 + tab_px - 14, 46 + 9) == Some(1);
-    let tc_out = tile_tab_close(&lr, 6 + 80 * 8 - 1, 46 + 9).is_none();
-    let tc_top = tile_tab_close(&lr, 6 + tab_px - 14, 20).is_none();
+    let tc_l = tile_tab_close(&lr, tab_px - 14, 10, 1280) == Some(0);
+    let tc_r = tile_tab_close(&lr, 640 + tab_px - 14, 10, 1280) == Some(1);
+    let tc_out = tile_tab_close(&lr, 640 - 1, 10, 1280).is_none();
+    let tc_body = tile_tab_close(&lr, tab_px - 14, 60, 1280).is_none();
+    // 顶行右侧控件：`+` / `∨` / 窗控各占自己的盒子，不压到窗格标签的关闭 ×。
+    let plus_x = tiled_plus_left(1280) + 14;
+    let chev_x = tiled_chev_left(1280) + 14;
+    let ctl_plus = tiled_hit(&lr, plus_x, 19, 1280) == Hit::NewTab;
+    let ctl_chev = tiled_hit(&lr, chev_x, 19, 1280) == Hit::Layout;
+    let ctl_close = tiled_hit(&lr, 1280 - 23, 19, 1280) == Hit::Close;
+    let ctl_tab = tiled_hit(&lr, 20, 19, 1280) == Hit::Body;
+    let ctl_xclose = tiled_hit(&lr, tab_px - 14, 19, 1280) == Hit::TabClose(0);
     let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
         && hit_l && hit_r && hit_edge_l && hit_edge_r && hit_top
-        && tc_l && tc_r && tc_out && tc_top;
+        && tc_l && tc_r && tc_out && tc_body
+        && ctl_plus && ctl_chev && ctl_close && ctl_tab && ctl_xclose;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 顶={} ⇒ {}",
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 窗闭={} 标签={} 关×={} ⇒ {}",
         ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_edge_l, hit_edge_r, hit_top,
-        tc_l, tc_r, tc_out, tc_top, ok
+        tc_l, tc_r, tc_out, tc_body, ctl_plus, ctl_chev, ctl_close, ctl_tab, ctl_xclose, ok
     );
     ok
 }

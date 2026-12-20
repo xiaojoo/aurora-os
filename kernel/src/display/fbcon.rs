@@ -1209,6 +1209,13 @@ const PANE_ICON_DIM: u32 = 0x00_8A_8F_95;
 /// 每个窗格标签的宽度（格）：图标 + 三字会话名 + 关闭 `×`，按内容收紧到 13 格（104 px），
 /// 窄窗格按窗格宽夹住。
 pub const PANE_TAB_CELLS: u64 = 13;
+/// 平铺分屏（ADR-772）：每扇窗格的标签栏直接占屏幕最顶 2 格行（38 px），不再另设
+/// 一条全局顶栏；标签栏下面就是该窗格正文，底边与正文无缝衔接（VS Code 编辑器组）。
+pub const PANE_TAB_ROWS: u64 = 2;
+pub const PANE_BAR_H: u64 = PANE_TAB_ROWS * CELL_H;
+/// 顶行最右窗格给 `+` / `∨` 与三个窗口按钮让出的像素宽度：
+/// 按钮盒 28 + 4 + 28 + 6 + 窗口三键 138 = 204。
+pub const TILED_CTRL_W: u64 = 204;
 /// 平铺窗格之间 1 px 分隔线（ADR-771 修订：去掉 1 格黑缝）。
 const TILE_DIVIDER: u32 = 0x00_2E_2E_2E;
 
@@ -1555,6 +1562,25 @@ pub fn menu_hit(cols: u64, tabs: u64, n_rows: u64, x_px: u64, y_px: u64) -> Opti
     Some(((y_px - top) / MENU_ROW_H) as u8)
 }
 
+/// 平铺分屏（ADR-772）的下拉面板：没有全局顶栏，锚点落到顶行右侧 `∨` 下方，
+/// 面板整体靠右贴齐（绘制与命中同源）。
+pub fn tiled_menu_rect(cols: u64, n_rows: u64) -> (u64, u64, u64) {
+    let rows = n_rows.min(MENU_MAX_ROWS);
+    let x = cols.saturating_sub(MENU_W + 1).max(1);
+    (x, PANE_BAR_H + MENU_GAP, rows)
+}
+
+/// 平铺分屏下拉面板的行命中。
+pub fn tiled_menu_hit(cols: u64, n_rows: u64, x_px: u64, y_px: u64) -> Option<u8> {
+    let (mx, y0, rows) = tiled_menu_rect(cols, n_rows);
+    let cx = x_px / CELL_W;
+    let top = y0 + MENU_PAD_T;
+    if cx < mx || cx >= mx + MENU_W || y_px < top || y_px >= top + rows * MENU_ROW_H {
+        return None;
+    }
+    Some(((y_px - top) / MENU_ROW_H) as u8)
+}
+
 /// #58 pass A：窗口按钮的宽度（格）与字形边长（像素）。**所有绘制与命中都从这里取**。
 /// 8×8 四分之一圆的一像素覆盖率（×15）：离线算好，画标签圆角时与条底混合。
 /// **不能用浮点**（`check-nofloat`）：内核里只查这张表。
@@ -1734,16 +1760,17 @@ pub enum WinHit {
     None,
 }
 
-/// 多会话平铺分屏：窗格之间不再留整格黑缝（ADR-771 修订，VS Code 分栏是紧贴的），
-/// 相邻窗格在边界处画 1 px 分隔线（`paint_tile_dividers`）。
+/// 多会话平铺分屏（ADR-770/771/772）：窗格紧贴、无全局顶栏；几何按**整屏格网**计算
+///（`cols = 屏宽 / 8`、`rows = 屏高 / 19`，原点就是左上角），每个窗格自己的标签栏占最顶
+/// `PANE_TAB_ROWS` 格行（38 px），下面直接是正文。窗格之间在边界处画 1 px 分隔线。
 pub const TILE_GAP: u64 = 0;
 
-/// **多会话平分视口**的几何（格坐标，正文区原点，不含顶部标签条）。
+/// **多会话平分视口**的几何（整屏格坐标，原点 (0,0)）。
 ///
 /// `open_mask` 的每一位是一个存活会话；`stacked=false` 为**左右屏**（每个会话占一列，
 /// 宽度等分）；`stacked=true` 为**上下屏**（每个会话占一行，高度等分）。余数格从前往后
-/// 各补 1 格；窗格最小要求宽 ≥ 8 格、高 ≥ 2 格（1 行标题 + ≥1 行正文），放不下时返回
-/// 全 `None`，调用方回退到单正文，不硬画半截窗格。
+/// 各补 1 格；窗格最小要求宽 ≥ 8 格、高 ≥ `PANE_TAB_ROWS + 1`（标签栏 + ≥1 行正文），
+/// 放不下时返回全 `None`，调用方回退到单正文，不硬画半截窗格。
 pub fn tile_rects(
     cols: u64,
     rows: u64,
@@ -1757,11 +1784,12 @@ pub fn tile_rects(
     if n == 0 {
         return out;
     }
+    let min_rows = PANE_TAB_ROWS + 1;
     if n == 1 {
         let i = (0..crate::serial::SESSIONS)
             .find(|i| (open_mask >> i) & 1 == 1)
             .unwrap_or(0);
-        if cols >= 8 && rows >= 2 {
+        if cols >= 8 && rows >= min_rows {
             out[i] = Some(WinRect { x: 0, y: 0, cols, rows });
         }
         return out;
@@ -1773,7 +1801,7 @@ pub fn tile_rects(
         let avail = rows.saturating_sub((n - 1) * TILE_GAP);
         let base = avail / n;
         let rem = avail % n;
-        if base == 0 || base + u64::from(rem > 0) < 2 {
+        if base < min_rows {
             return out;
         }
         let mut y = 0u64;
@@ -1783,7 +1811,7 @@ pub fn tile_rects(
                 continue;
             }
             let h = base + u64::from(pos < rem);
-            if h < 2 {
+            if h < min_rows {
                 return [None; crate::serial::SESSIONS];
             }
             out[i] = Some(WinRect { x: 0, y, cols, rows: h });
@@ -1791,7 +1819,7 @@ pub fn tile_rects(
             pos += 1;
         }
     } else {
-        if rows < 2 {
+        if rows < min_rows {
             return out;
         }
         let avail = cols.saturating_sub((n - 1) * TILE_GAP);
@@ -1818,23 +1846,20 @@ pub fn tile_rects(
     out
 }
 
-/// 像素坐标落在哪一个平铺窗格（返回会话槽号）。坐标系与 [`Term::at`] 同源：
-/// 正文区左上角是 `(BODY_LEFT, BAR_H + BODY_PAD)`，不是屏幕绝对 `(0,0)`。
+/// 像素坐标落在哪一个平铺窗格（返回会话槽号）。**整屏像素坐标**：窗格包含自己的
+/// 标签栏与正文（点标签栏也聚焦该窗格）；不在任何窗格里返回 `None`。
 pub fn tile_at(
     rects: &[Option<WinRect>; crate::serial::SESSIONS],
     x_px: u64,
     y_px: u64,
 ) -> Option<usize> {
-    let x0 = BODY_LEFT;
-    let y0 = BAR_H + BODY_PAD;
-    if x_px < x0 || y_px < y0 {
-        return None;
-    }
-    let cx = (x_px - x0) / CELL_W;
-    let cy = (y_px - y0) / CELL_H;
     for (i, r) in rects.iter().enumerate() {
         if let Some(r) = r {
-            if cx >= r.x && cx < r.x + r.cols && cy >= r.y && cy < r.y + r.rows {
+            let x0 = r.x * CELL_W;
+            let x1 = (r.x + r.cols) * CELL_W;
+            let y0 = r.y * CELL_H;
+            let y1 = (r.y + r.rows) * CELL_H;
+            if x_px >= x0 && x_px < x1 && y_px >= y0 && y_px < y1 {
                 return Some(i);
             }
         }
@@ -1842,34 +1867,106 @@ pub fn tile_at(
     None
 }
 
+/// 顶行 `+` 按钮的像素左缘（其右侧顺序是 `∨` 与三个窗口按钮）。
+pub fn tiled_plus_left(fb_w: u64) -> u64 {
+    fb_w.saturating_sub(TILED_CTRL_W)
+}
+/// 顶行 `∨` 按钮的像素左缘。
+pub fn tiled_chev_left(fb_w: u64) -> u64 {
+    fb_w.saturating_sub(TILED_CTRL_W - 32)
+}
+/// 顶行最右窗格的标签右缘上限（给 `+`/`∨`/窗控让位，留 6px 间隙）。
+pub fn tiled_tab_limit_px(fb_w: u64) -> u64 {
+    tiled_plus_left(fb_w).saturating_sub(6)
+}
+
+/// 平铺窗格标签的绘制/命中共用几何：`(x0, y0, tab_w)`，单位像素。
+fn pane_tab_geom(
+    rects: &[Option<WinRect>; crate::serial::SESSIONS],
+    i: usize,
+    fb_w: u64,
+) -> Option<(u64, u64, u64)> {
+    let r = rects[i]?;
+    let x0 = r.x * CELL_W;
+    let y0 = r.y * CELL_H;
+    let pane_w = r.cols * CELL_W;
+    let mut tw = (PANE_TAB_CELLS * CELL_W).min(pane_w);
+    // 顶行最右窗格：标签不能伸到右上角的 `+`/`∨`/窗口按钮底下。
+    let mut top_right = 0u64;
+    for o in rects.iter().flatten() {
+        if o.y == 0 {
+            let e = (o.x + o.cols) * CELL_W;
+            if e > top_right {
+                top_right = e;
+            }
+        }
+    }
+    if r.y == 0 && x0 + pane_w == top_right {
+        let limit = tiled_tab_limit_px(fb_w);
+        tw = tw.min(limit.saturating_sub(x0));
+    }
+    Some((x0, y0, tw))
+}
+
 /// 点是否落在某个平铺窗格标签的关闭 `×` 上（返回会话槽号）。绘制与命中共用
-/// `PANE_TAB_CELLS` / 像素原点 `(BODY_LEFT, BAR_H + BODY_PAD)`；命中区覆盖 9px `×`
-/// 及周围 2px 余量，比“点中端点”好按。
+/// `pane_tab_geom`；命中区覆盖 9px `×` 及周围 2px 余量，比“点中端点”好按。
 pub fn tile_tab_close(
     rects: &[Option<WinRect>; crate::serial::SESSIONS],
     x_px: u64,
     y_px: u64,
+    fb_w: u64,
 ) -> Option<usize> {
-    let y0 = BAR_H + BODY_PAD;
-    let x0 = BODY_LEFT;
     for i in 0..crate::serial::SESSIONS {
-        let Some(r) = rects[i] else { continue };
-        let py = y0 + r.y * CELL_H;
-        if y_px < py || y_px >= py + CELL_H {
+        let Some((x0, y0, tw)) = pane_tab_geom(rects, i, fb_w) else { continue };
+        if tw < 48 || y_px < y0 || y_px >= y0 + PANE_BAR_H {
             continue;
         }
-        let px = x0 + r.x * CELL_W;
-        let tw = (PANE_TAB_CELLS * CELL_W).min(r.cols * CELL_W);
-        if tw < 48 {
-            continue;
-        }
-        let lo = px + tw.saturating_sub(22);
-        let hi = px + tw.saturating_sub(2);
+        let lo = x0 + tw.saturating_sub(22);
+        let hi = x0 + tw.saturating_sub(2);
         if x_px >= lo && x_px < hi {
             return Some(i);
         }
     }
     None
+}
+
+/// 顶行右上角的 `+`/`∨` 与窗口三键命中（平铺模式下不再是独立的 40px 顶栏）。
+pub fn tiled_ctrl_hit(fb_w: u64, x_px: u64, y_px: u64) -> Option<Hit> {
+    if y_px >= PANE_BAR_H {
+        return None;
+    }
+    if let Some(h) = btn_hit(fb_w, x_px) {
+        return Some(h);
+    }
+    let px = tiled_plus_left(fb_w);
+    let cx = tiled_chev_left(fb_w);
+    if x_px >= px && x_px < px + 28 {
+        return Some(Hit::NewTab);
+    }
+    if x_px >= cx && x_px < cx + 28 {
+        return Some(Hit::Layout);
+    }
+    None
+}
+
+/// 平铺模式下的整屏命中：顶行控制/窗控 → 窗格标签 `×` → 任一窗格（标签栏或正文）。
+pub fn tiled_hit(
+    rects: &[Option<WinRect>; crate::serial::SESSIONS],
+    x_px: u64,
+    y_px: u64,
+    fb_w: u64,
+) -> Hit {
+    if let Some(h) = tiled_ctrl_hit(fb_w, x_px, y_px) {
+        return h;
+    }
+    if let Some(i) = tile_tab_close(rects, x_px, y_px, fb_w) {
+        return Hit::TabClose(i as u8);
+    }
+    if tile_at(rects, x_px, y_px).is_some() {
+        Hit::Body
+    } else {
+        Hit::Bar
+    }
 }
 
 /// 像素坐标 → 某个窗口内的命中项。最右三格是 `-`/`□`/`×`（与标题栏绘制同一份几何）。
@@ -1980,6 +2077,19 @@ impl Term {
             return None;
         }
         Some(Self { cols, rows, ox: BODY_LEFT + x_cells * CELL_W, oy: BAR_H + BODY_PAD + y_cells * CELL_H })
+    }
+
+    /// 在屏幕的**任意像素原点**开一个 `cols × rows` 的视口（ADR-772 平铺分屏：
+    /// 没有全局顶栏，每个窗格的正文直接从自己的标签栏下方开始，原点按像素给出）。
+    pub fn at_px(f: &Frame, ox: u64, oy: u64, cols: u64, rows: u64) -> Option<Term> {
+        let (w, h, _) = f.geom();
+        if cols < 8 || rows == 0
+            || ox + cols * CELL_W > w
+            || oy + rows * CELL_H > h
+        {
+            return None;
+        }
+        Some(Self { cols, rows, ox, oy })
     }
 
     /// 视口原点（像素）。窗口的标题栏/边框按这个画，调用方不再自己乘一遍格子。
@@ -2149,85 +2259,113 @@ impl Term {
         self.paint_title_impl(f, title, focused, true);
     }
 
-    /// 平铺分屏窗格自带的 **tab 条**（ADR-771，VS Code 视觉）：
-    /// 整条窗格宽铺较亮的标签栏底（`PANE_BAR_BG`），左侧是**与正文同色的活动标签挖槽**
-    /// （顶部 4 px 圆角、底边与正文无缝相接），里面依次是终端窗口小图标、会话名与关闭 `×`。
-    /// 非聚焦窗格只把文字/图标降到次要亮度，标签底色不变（VS Code 两个分栏的活动标签都接正文）。
-    pub fn paint_pane_title(&self, f: &Frame, title: &str, focused: bool) {
-        let w = self.cols * CELL_W;
-        if w == 0 || self.rows == 0 {
+    /// 平铺分屏窗格的 **tab 条**（ADR-771/772，VS Code 视觉）：标签栏直接铺在该窗格的
+    /// 最顶 38 px（`PANE_BAR_H`），整条窗格宽是较亮的 `PANE_BAR_BG`，左侧是与正文同色的
+    /// 活动标签挖槽（顶部 8 px 圆角、底边与正文无缝相接），里面依次是终端窗口小图标、
+    /// 会话名与关闭 `×`。非聚焦窗格只把文字/图标降到次要亮度。顶行最右窗格的标签宽度
+    /// 由 `pane_tab_geom` 夹住，给右上角 `+`/`∨`/窗口三键让位。
+    pub fn paint_pane_tab(
+        &self,
+        f: &Frame,
+        rects: &[Option<WinRect>; crate::serial::SESSIONS],
+        i: usize,
+        title: &str,
+        focused: bool,
+        fb_w: u64,
+    ) {
+        let Some(r) = rects[i] else { return };
+        let x0 = r.x * CELL_W;
+        let y0 = r.y * CELL_H;
+        let pw = r.cols * CELL_W;
+        if pw == 0 {
             return;
         }
-        self.rect(f, 0, 0, w, CELL_H, PANE_BAR_BG);
-        let tw = (PANE_TAB_CELLS * CELL_W).min(w);
-        if tw == 0 {
+        self.rect_abs(f, x0, y0, pw, PANE_BAR_H, PANE_BAR_BG);
+        let Some((_, _, tw)) = pane_tab_geom(rects, i, fb_w) else { return };
+        if tw < 16 {
             return;
         }
-        // 活动标签：与正文同色（BG），顶部 4px 圆角抗锯齿到标签栏底色，底部无缝接正文。
-        let r = 4u64.min(CELL_H / 2);
-        self.rect(f, 0, r, tw, CELL_H - r, PANE_TAB_BG);
-        for dy in 0..r {
-            self.rect(f, r, dy, tw.saturating_sub(2 * r), 1, PANE_TAB_BG);
-            for dx in 0..r {
-                let a = CORNER_AA4[dy as usize][dx as usize] as u32;
-                let _ = self.put(f, dx, dy, mix(PANE_TAB_BG, PANE_BAR_BG, a));
-                let _ = self.put(f, tw - 1 - dx, dy, mix(PANE_TAB_BG, PANE_BAR_BG, a));
-            }
-        }
+        // 活动标签：与正文同色（BG），顶部 8px 圆角抗锯齿到标签栏底色，底部与正文无缝。
+        self.rounded_top_abs(f, x0, y0, tw, PANE_BAR_H, PANE_TAB_BG, PANE_BAR_BG);
         let ink = if focused { PANE_INK } else { PANE_INK_DIM };
         let icon = if focused { PANE_ICON } else { PANE_ICON_DIM };
-        // 终端窗口小图标（11×11 细框 + `>` + 光标横线，居中在 19px 行内）。
-        let ix = 8u64;
-        let iy = 4u64;
-        self.rect(f, ix, iy, 11, 1, icon);
-        self.rect(f, ix, iy + 10, 11, 1, icon);
-        self.rect(f, ix, iy, 1, 11, icon);
-        self.rect(f, ix + 10, iy, 1, 11, icon);
+        // 终端窗口小图标（11×11 细框 + `>` + 光标横线，在 38px 行内垂直居中）。
+        let ix = x0 + 10;
+        let iy = y0 + (PANE_BAR_H - 11) / 2;
+        self.rect_abs(f, ix, iy, 11, 1, icon);
+        self.rect_abs(f, ix, iy + 10, 11, 1, icon);
+        self.rect_abs(f, ix, iy, 1, 11, icon);
+        self.rect_abs(f, ix + 10, iy, 1, 11, icon);
         for k in 0..3u64 {
-            let _ = self.put(f, ix + 3 + k, iy + 3 + k, icon);
-            let _ = self.put(f, ix + 3 + k, iy + 7 - k, icon);
+            let _ = self.put_abs(f, ix + 3 + k, iy + 3 + k, icon);
+            let _ = self.put_abs(f, ix + 3 + k, iy + 7 - k, icon);
         }
-        self.rect(f, ix + 6, iy + 7, 3, 1, icon);
-        // 标题：8×16 界面字；窄窗格按标签宽度截断，给关闭 × 留 22px。
-        let mut cx = 24u64;
+        self.rect_abs(f, ix + 6, iy + 7, 3, 1, icon);
+        // 标题：8×16 界面字；窄标签按标签宽度截断，给关闭 × 留 22px。
+        let ty = y0 + (PANE_BAR_H - 16) / 2;
+        let mut cx = x0 + 26;
         for ch in title.chars() {
             let cw = if (ch as u32) < 0x80 { 8 } else { 16 };
-            if cx + cw + 22 > tw {
+            if cx + cw + 22 > x0 + tw {
                 break;
             }
-            self.ch_ink_ui(f, cx, 2, ch, ink, PANE_TAB_BG);
+            self.ch_ink_ui_abs(f, cx, ty, ch, ink, PANE_TAB_BG);
             cx += cw;
         }
         if tw >= 48 {
-            self.cross(f, tw.saturating_sub(18), 5, 9, if focused { PANE_INK } else { PANE_INK_DIM });
+            self.cross_abs(f, x0 + tw.saturating_sub(20), y0 + (PANE_BAR_H - 9) / 2, 9, ink);
         }
     }
 
-    /// 平铺分屏的**顶部条**：没有全局会话标签，只保留 `+` / `∨`、品牌与窗口按钮。
-    /// 菜单锚点走 `tabs=0` 的 `plus_col(0)`，和这里的 `+`/`∨` 坐标同源。
-    pub fn tiled_bar(&self, f: &Frame, ctrl: u8) {
-        if f.geom().1 < BAR_H {
-            return;
+    /// 平铺分屏顶行右侧的 `+` / `∨` 与窗口三键（ADR-772：不再有独立全局顶栏）。
+    /// 控件位置与 `tiled_ctrl_hit` / `tiled_plus_left` / `tiled_chev_left` 同源。
+    pub fn paint_tiled_chrome(&self, f: &Frame, ctrl: u8, fb_w: u64) {
+        let px = tiled_plus_left(fb_w);
+        let cx = tiled_chev_left(fb_w);
+        let box_y = (PANE_BAR_H - 28) / 2;
+        if ctrl == 0 {
+            self.rounded_rect_abs(f, px, box_y, 28, 28, CTRL_HOVER, PANE_BAR_BG, 4);
         }
-        self.tab_bar(f, 0, 0, None, 0, ctrl, None);
-        let icon = TAB_ICON;
-        for k in 0..5u64 {
-            let _ = self.put_abs(f, 76 + k, 15 + k, icon);
-            let _ = self.put_abs(f, 76 + k, 25 - k, icon);
+        if ctrl == 1 {
+            self.rounded_rect_abs(f, cx, box_y, 28, 28, CTRL_HOVER, PANE_BAR_BG, 4);
         }
-        self.rect_abs(f, 83, 27, 6, 2, icon);
-        let _ = self.text_ui_abs(f, 96, 12, "Aurora OS", TAB_DIM, TITLE_BG);
+        let cy = PANE_BAR_H / 2;
+        // `+`：12×12。
+        self.rect_abs(f, px + 8, cy.saturating_sub(1), 12, 2, TAB_TEXT);
+        self.rect_abs(f, px + 13, cy.saturating_sub(6), 2, 12, TAB_TEXT);
+        // `+`/`∨` 之间一条细分隔线。
+        self.rect_abs(f, px + 30, box_y + 6, 1, 16, MENU_EDGE);
+        // `∨`：12×6 的粗折线。
+        for k in 0..6u64 {
+            self.rect_abs(f, cx + 8 + k, cy.saturating_sub(4) + k, 2, 1, TAB_DIM);
+            self.rect_abs(f, cx + 18 - k, cy.saturating_sub(4) + k, 2, 1, TAB_DIM);
+            self.rect_abs(f, cx + 8 + k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
+            self.rect_abs(f, cx + 18 - k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
+        }
+        for i in 0..3u64 {
+            if ctrl == (2 + i) as u8 {
+                self.rounded_rect_abs(
+                    f,
+                    btn_center(fb_w, i).saturating_sub(14),
+                    box_y,
+                    28,
+                    28,
+                    CTRL_HOVER,
+                    PANE_BAR_BG,
+                    4,
+                );
+            }
+        }
+        self.win_buttons_h(f, PANE_BAR_H);
     }
 
-    /// 在紧贴的平铺窗格边界上画 1 px 分隔线（ADR-771 修订）：按 `rects` 里相邻窗格的
-    /// 右/下边界判定，画在靠左/靠上窗格的最末 1 px 上，贯穿标题条与正文。
+    /// 在紧贴的平铺窗格边界上画 1 px 分隔线（ADR-771 修订 / ADR-772 贴顶布局）：
+    /// 竖线从窗格最顶（标签栏顶）一直贯穿到正文底，横线跨整个窗格宽。
     pub fn paint_tile_dividers(
         &self,
         f: &Frame,
         rects: &[Option<WinRect>; crate::serial::SESSIONS],
     ) {
-        let x0 = BODY_LEFT;
-        let y0 = BAR_H + BODY_PAD;
         for i in 0..crate::serial::SESSIONS {
             let Some(r) = rects[i] else { continue };
             let right = (0..crate::serial::SESSIONS).any(|j| {
@@ -2243,12 +2381,26 @@ impl Term {
                     })
             });
             if right {
-                let sx = x0 + (r.x + r.cols) * CELL_W;
-                self.rect_abs(f, sx.saturating_sub(1), y0 + r.y * CELL_H, 1, r.rows * CELL_H, TILE_DIVIDER);
+                let sx = (r.x + r.cols) * CELL_W;
+                self.rect_abs(
+                    f,
+                    sx.saturating_sub(1),
+                    r.y * CELL_H,
+                    1,
+                    r.rows * CELL_H,
+                    TILE_DIVIDER,
+                );
             }
             if below {
-                let sy = y0 + (r.y + r.rows) * CELL_H;
-                self.rect_abs(f, x0 + r.x * CELL_W, sy.saturating_sub(1), r.cols * CELL_W, 1, TILE_DIVIDER);
+                let sy = (r.y + r.rows) * CELL_H;
+                self.rect_abs(
+                    f,
+                    r.x * CELL_W,
+                    sy.saturating_sub(1),
+                    r.cols * CELL_W,
+                    1,
+                    TILE_DIVIDER,
+                );
             }
         }
     }
@@ -2689,6 +2841,26 @@ impl Term {
     /// 只重画面板的**一行**（悬停在一行之间移动时用；整块重画会让列表闪一下）。
     pub fn menu_row(&self, f: &Frame, tabs: u64, rows: &[MenuRow], i: u8, hover: Option<u8>) {
         let (x, y, n) = menu_rect(self.cols, tabs, rows.len() as u64);
+        self.menu_row_at(f, x, y, n, rows, i, hover);
+    }
+
+    /// 平铺分屏（ADR-772）的下拉面板单行重画。
+    pub fn menu_row_tiled(&self, f: &Frame, rows: &[MenuRow], i: u8, hover: Option<u8>) {
+        let cols = f.geom().0 / CELL_W;
+        let (x, y, n) = tiled_menu_rect(cols, rows.len() as u64);
+        self.menu_row_at(f, x, y, n, rows, i, hover);
+    }
+
+    fn menu_row_at(
+        &self,
+        f: &Frame,
+        x: u64,
+        y: u64,
+        n: u64,
+        rows: &[MenuRow],
+        i: u8,
+        hover: Option<u8>,
+    ) {
         if i >= n as u8 {
             return;
         }
@@ -2728,6 +2900,25 @@ impl Term {
     /// #58：画 `∨` 下拉面板。**整块不透明**（面板下面就是正文），左边缘一道细线分开。
     pub fn menu_panel(&self, f: &Frame, tabs: u64, rows: &[MenuRow], hover: Option<u8>) {
         let (x, y, n) = menu_rect(self.cols, tabs, rows.len() as u64);
+        self.menu_panel_at(f, x, y, n, rows, hover);
+    }
+
+    /// 平铺分屏（ADR-772）的下拉面板：锚在顶行右侧 `∨` 下方、靠右贴齐。
+    pub fn menu_panel_tiled(&self, f: &Frame, rows: &[MenuRow], hover: Option<u8>) {
+        let cols = f.geom().0 / CELL_W;
+        let (x, y, n) = tiled_menu_rect(cols, rows.len() as u64);
+        self.menu_panel_at(f, x, y, n, rows, hover);
+    }
+
+    fn menu_panel_at(
+        &self,
+        f: &Frame,
+        x: u64,
+        y: u64,
+        n: u64,
+        rows: &[MenuRow],
+        hover: Option<u8>,
+    ) {
         // 面板本体：**没有左边框**（用户裁决），四角 8px 圆角，底部留 `MENU_PAD_B` 的空白。
         self.rounded_rect_abs(
             f,
@@ -2985,15 +3176,12 @@ impl Term {
         self.set_drop_list(f, v);
     }
 
-    /// 三个窗口按钮：`-` / `□` / `×`，各占一格、笔画 10px 居中在 y=11..20。
-    ///
-    /// **绘制与命中共用 `BarLayout::strip_r`**：两处各算一遍，点击就会落在画的地方旁边。
-    /// 最大化时标签栏不画，但这三个按钮仍画在右上角（`redraw_window` 会先清屏成底色）。
-    fn win_buttons(&self, f: &Frame) {
-        // S18: pixel positions from framebuffer right edge (pitch 46, x 27px from right)
+    /// 三个窗口按钮：`-` / `□` / `×`，各占一格、笔画 12px 垂直居中在 `bar_h` 高的条内。
+    /// **绘制与命中共用 `btn_center`**：两处各算一遍，点击就会落在画的地方旁边。
+    fn win_buttons_h(&self, f: &Frame, bar_h: u64) {
         let fb_w = f.geom().0;
         let gx = |i: u64| btn_center(fb_w, i).saturating_sub(GLYPH / 2);
-        let y0 = (BAR_H - GLYPH) / 2;
+        let y0 = bar_h.saturating_sub(GLYPH) / 2;
         let (w, t) = (GLYPH, 2u64);
         self.rect_abs(f, gx(0), y0 + GLYPH / 2 - 1, w, t, TAB_TEXT);
         self.rect_abs(f, gx(1), y0, w, t, TAB_TEXT);
@@ -3001,6 +3189,10 @@ impl Term {
         self.rect_abs(f, gx(1), y0, t, GLYPH, TAB_TEXT);
         self.rect_abs(f, gx(1) + w - t, y0, t, GLYPH, TAB_TEXT);
         self.cross_abs(f, gx(2), y0, GLYPH, TAB_TEXT);
+    }
+
+    fn win_buttons(&self, f: &Frame) {
+        self.win_buttons_h(f, BAR_H);
     }
 
     /// 只画右上角那三个按钮（最大化：标签栏收起来了，按钮不能跟着消失）。
