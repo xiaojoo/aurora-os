@@ -48,13 +48,31 @@ python tools/aurora.py run --features fat32-probe,handles
 
 ## REQ-201 还缺什么
 
-BusyBox core applets / HTTP 服务 / C 与 Rust hello 的整链通过。当前默认档 108/108 与
-`fat32-probe,handles` 档 175/175 是**单档**读数，不等于整链；整链上 `S5 init服务监督与Pipe产品闭环`
-与 `A3 shell执行argv` 仍是红。
+BusyBox core applets / HTTP 服务 / C 与 Rust hello 的整链通过。单档读数不等于整链。
+**2026-12-20 更新**：当前 127 行整链（build/test-grind6fix-full-1.log，head 6e80b9d）里
+`S5 init服务监督与Pipe产品闭环` 已 PASS；本条仍未勾，因为证据页尚未按当前链逐行复核、
+结论未经人工验收（见文末补记）。
 
 ## REQ-401 还缺什么
 
 AuroraFS 的 COW / 校验 / 双 metadata / 快照 / 副本与 scrub。**已交付的部分有判据**
-（ADR-281/292/293/294/295/340…），但 `/aurora` 只读产品闭环那一行在整链上仍是 FAIL(35)；
-页缓存、并发挂载、多级目录、truncate/rename/unlink 的内核入口仍未接
-（见 `docs/KNOWN-LIMITATIONS.md` §4.1，注意该节有些措辞已过期，以 ADR-402/403/430 为准）。
+（ADR-281/292/293/294/295/340…）。**2026-12-20 更新**：`/aurora` 只读产品闭环那一行在
+当前整链已 PASS（见文末补记）；仍缺的是默认 POSIX 持久语义（提交点在 close 非 write，
+fsync@98 已接但默认路径不调用）、rename/truncate/mkdir 内核入口号、并发挂载与快照持久化
+（以 `docs/KNOWN-LIMITATIONS.md` §4.1/§4.2 现行文本为准）。
+
+## 2026-12-20 补记（当前读数，head 6e80b9d）
+
+上文「当前读数」表是 2026-12-12 的历史快照，保留不删。当前读数：
+
+| 项 | 读数 | 来源 |
+|---|---|---|
+| 判定表行数 | **127** | `tools/aurora.py` 的 `do_test` |
+| 最近一次完整整链（TCG） | **126 符合 / 1 不符合** | `build/test-grind6fix-full-1.log`（2026-12-20，head `6e80b9d`，未跟踪） |
+| 唯一红行 | `变体用时偏离中位数`（block-notify,fault-notify-panic-fatal 用时 ~17.5s vs 基线 ~4.9s） | 同上；定因进行中，未归因前不得宣称修复 |
+| S5 init服务监督与Pipe产品闭环 | **PASS(rc=33)** | 同上 |
+| AuroraFS /aurora只读产品闭环 | **PASS(rc=33)** | 同上 |
+| 静态门禁 | **57/57** | `build/check-syzfix-1.log`（2026-12-20） |
+
+注意：整链唯一红行是**计时回归**，不是功能 FAIL；但 REQ-302/303 的验收口径包含它，
+所以 REQ-201/401 的复核也要等这条红行定因后一并进行。本补记不改变任何勾选状态。
