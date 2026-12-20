@@ -2846,6 +2846,10 @@ struct LiveTerm {
     /// #58：`∨` 下拉开着吗、指针停在第几行。
     /// S16: 条上控制钮的悬停 id（0=+ 1=v 2=- 3=方 4=x）
     ctrl_hover: u8,
+    /// ADR-773：平铺窗格里指针停在哪个窗格的哪枚控件 `(槽号, 0=+ / 1=∨)`。
+    tile_ctrl: Option<(u8, u8)>,
+    /// ADR-773：平铺下拉面板的像素锚点（打开菜单时点的那个 `∨` 左缘）。
+    menu_anchor: u64,
     /// S17b: slot whose tab x is under the pointer (None = not on any x)
     close_hover: Option<u8>,
     menu: bool,
@@ -2909,6 +2913,8 @@ impl LiveTerm {
             ptr_bg: [[0; 10]; 16],
             hover: None,
             ctrl_hover: crate::fbcon::CTRL_NONE,
+        tile_ctrl: None,
+        menu_anchor: 0,
             close_hover: None,
             menu: false,
             menu_hover: None,
@@ -3242,7 +3248,7 @@ impl LiveTerm {
             self.ptr = None;
             if self.menu {
                 let (rows, _, nrows) = self.menu_state();
-                self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover);
+                self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover, self.menu_anchor);
             }
             return;
         }
@@ -3369,7 +3375,7 @@ impl LiveTerm {
         let (rows, _, nrows) = self.menu_state();
         if let Some(o) = old {
             if tiled {
-                self.term.menu_row_tiled(&self.frame, &rows[..nrows], o, new);
+                self.term.menu_row_tiled(&self.frame, &rows[..nrows], o, new, self.menu_anchor);
             } else {
                 self.term.menu_row(&self.frame, open, &rows[..nrows], o, new);
             }
@@ -3377,7 +3383,7 @@ impl LiveTerm {
         if let Some(n) = new {
             if Some(n) != old {
                 if tiled {
-                    self.term.menu_row_tiled(&self.frame, &rows[..nrows], n, new);
+                    self.term.menu_row_tiled(&self.frame, &rows[..nrows], n, new, self.menu_anchor);
                 } else {
                     self.term.menu_row(&self.frame, open, &rows[..nrows], n, new);
                 }
@@ -3394,7 +3400,7 @@ impl LiveTerm {
         let open = self.bar_anchor_tabs(tabs, chrome);
         let (rows, _, nrows) = self.menu_state();
         if tiled {
-            self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover);
+            self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover, self.menu_anchor);
         } else {
             self.term.menu_panel(&self.frame, open, &rows[..nrows], self.menu_hover);
         }
@@ -3483,9 +3489,9 @@ impl LiveTerm {
         h
     }
 
-    /// **多会话平铺分屏**（ADR-770/771/772）：没有独立全局顶栏；每扇窗格自己的标签栏
+    /// **多会话平铺分屏**（ADR-770/771/772/773）：没有独立全局顶栏；每扇窗格自己的标签栏
     /// 就直接占屏幕/窗格最顶 38 px（顶行左右并排的标签栏就是整个窗口的第一行），
-    /// 下面紧接该窗格正文。右上角的 `+`/`∨` 与窗口三键画在顶行最右端，聚焦窗格交回光标。
+    /// 下面紧接该窗格正文。每扇窗格的 `+`/`∨` 紧跟在自己的会话 tab 右边，无窗控三键。
     fn tiled_frame(
         &mut self,
         active_sid: usize,
@@ -3495,7 +3501,6 @@ impl LiveTerm {
         use crate::fbcon::{Term, BODY_LEFT, CELL_H, CELL_W, PANE_BAR_H, PANE_TAB_ROWS};
         const NAMES: [&str; 4] = ["会话1", "会话2", "会话3", "会话4"];
         self.term.clear(&self.frame);
-        let fb_w = self.frame.geom().0;
         self.tile_vp = None;
         let mut caret = (0u64, 0u64);
         let mut pos = 0usize;
@@ -3506,7 +3511,12 @@ impl LiveTerm {
             let Some(r) = rects[i] else { continue };
             let focused = i == active_sid;
             let label = NAMES[pos.min(NAMES.len() - 1)];
-            self.term.paint_pane_tab(&self.frame, rects, i, label, focused, fb_w);
+            self.term.paint_pane_tab(&self.frame, rects, i, label, focused);
+            let ctrl = match self.tile_ctrl {
+                Some((s, k)) if s as usize == i => k + 1,
+                _ => 0,
+            };
+            self.term.paint_pane_ctrl(&self.frame, rects, i, ctrl);
             let px = r.x * CELL_W;
             let py = r.y * CELL_H;
             let pw = r.cols * CELL_W;
@@ -3524,7 +3534,6 @@ impl LiveTerm {
             pos += 1;
         }
         self.term.paint_tile_dividers(&self.frame, rects);
-        self.term.paint_tiled_chrome(&self.frame, self.ctrl_hover, fb_w);
         self.paints.0 += 1;
         caret
     }
@@ -3617,7 +3626,7 @@ impl LiveTerm {
             if self.menu {
                 let (rows, _, nrows) = self.menu_state();
                 if self.last_tiled {
-                    self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover);
+                    self.term.menu_panel_tiled(&self.frame, &rows[..nrows], self.menu_hover, self.menu_anchor);
                 } else {
                     self.term.menu_panel(&self.frame, tabs, &rows[..nrows], self.menu_hover);
                 }
@@ -3713,7 +3722,7 @@ impl LiveTerm {
             let tiled_hover = self.tiled_rects(tabs, chrome);
             let btabs = self.bar_anchor_tabs(tabs, chrome);
             let hit = if let Some(rects) = tiled_hover {
-                crate::fbcon::tiled_hit(&rects, px as u64, py as u64, fb_w)
+                crate::fbcon::tiled_hit(&rects, px as u64, py as u64)
             } else {
                 crate::fbcon::hit_test(cols, btabs, px as u64, py as u64, chrome, active, self.hover, fb_w)
             };
@@ -3735,11 +3744,22 @@ impl LiveTerm {
                     self.bar_hover(prev, hv);
                 }
             }
-            // S16: ctrl hover change => repaint whole bar with hover bg
-            let cid = crate::fbcon::ctrl_of(hit);
-            if cid != self.ctrl_hover {
-                self.ctrl_hover = cid;
-                self.bar_only(active);
+            // ADR-773：平铺模式按窗格跟踪 `+`/`∨` 悬停；单会话仍是全局条 ctrl_hover。
+            if tiled_hover.is_some() {
+                let thv = tiled_hover
+                    .and_then(|rects| crate::fbcon::tiled_ctrl_at(&rects, px as u64, py as u64))
+                    .map(|(i, k)| (i as u8, k));
+                if thv != self.tile_ctrl {
+                    self.tile_ctrl = thv;
+                    self.bar_only(active);
+                }
+            } else {
+                // S16: ctrl hover change => repaint whole bar with hover bg
+                let cid = crate::fbcon::ctrl_of(hit);
+                if cid != self.ctrl_hover {
+                    self.ctrl_hover = cid;
+                    self.bar_only(active);
+                }
             }
             // S17b: x square only when pointer is ON the x
             let chv = if tiled_hover.is_some() {
@@ -3759,7 +3779,7 @@ impl LiveTerm {
                 let nrows = self.menu_state().2;
                 let mh = if tiled_hover.is_some() {
                     let tcols = fb_w / crate::fbcon::CELL_W;
-                    crate::fbcon::tiled_menu_hit(tcols, nrows as u64, px as u64, py as u64)
+                    crate::fbcon::tiled_menu_hit(tcols, nrows as u64, px as u64, py as u64, self.menu_anchor)
                 } else {
                     crate::fbcon::menu_hit(cols, btabs, nrows as u64, px as u64, py as u64)
                 };
@@ -3846,7 +3866,7 @@ impl LiveTerm {
                 let btabs = if tiled_click.is_some() { 0 } else { tabs };
                 let fb_w = self.frame.geom().0;
                 let hit_bar = if let Some(rects) = tiled_click {
-                    crate::fbcon::tiled_hit(&rects, cx as u64, cy as u64, fb_w)
+                    crate::fbcon::tiled_hit(&rects, cx as u64, cy as u64)
                 } else {
                     crate::fbcon::hit_test(
                         self.term.dims().0, btabs, cx as u64, cy as u64, chrome,
@@ -3856,7 +3876,7 @@ impl LiveTerm {
                     let row = if tiled_click.is_some() {
                         let tcols = fb_w / crate::fbcon::CELL_W;
                         crate::fbcon::tiled_menu_hit(
-                            tcols, self.menu_state().2 as u64, cx as u64, cy as u64)
+                            tcols, self.menu_state().2 as u64, cx as u64, cy as u64, self.menu_anchor)
                     } else {
                         crate::fbcon::menu_hit(
                             self.term.dims().0, btabs, self.menu_state().2 as u64, cx as u64, cy as u64)
@@ -3906,7 +3926,7 @@ impl LiveTerm {
                 // 平铺分屏：点在任意窗格（标题条或正文）上 ⇒ 聚焦该会话；马上重画让焦点条/光标换过去。
                 if !on_win && matches!(hit, crate::fbcon::Hit::Body) {
                     if let Some(rects) = tiled_click {
-                        if let Some(ci) = crate::fbcon::tile_tab_close(&rects, cx as u64, cy as u64, fb_w) {
+                        if let Some(ci) = crate::fbcon::tile_tab_close(&rects, cx as u64, cy as u64) {
                             if ci < crate::serial::SESSIONS && !self.closed[ci] {
                                 self.close_session(ci);
                                 self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, self.tile_stack);
@@ -3978,8 +3998,14 @@ impl LiveTerm {
                                 let (rows, _, nrows) = self.menu_state();
                                 let open = (0..crate::serial::SESSIONS)
                                     .filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
-                                if tiled_click.is_some() {
-                                    self.term.menu_panel_tiled(&self.frame, &rows[..nrows], None);
+                                if let Some(rects) = tiled_click {
+                                    // ADR-773：下拉面板锚到这次点中的那个窗格 `∨` 下方。
+                                    self.menu_anchor = crate::fbcon::tiled_ctrl_at(
+                                        &rects, cx as u64, cy as u64)
+                                        .and_then(|(pi, _)| crate::fbcon::pane_ctrl_left(&rects, pi))
+                                        .map(|(_, chev)| chev)
+                                        .unwrap_or(0);
+                                    self.term.menu_panel_tiled(&self.frame, &rows[..nrows], None, self.menu_anchor);
                                 } else {
                                     self.term.menu_panel(&self.frame, open, &rows[..nrows], None);
                                 }

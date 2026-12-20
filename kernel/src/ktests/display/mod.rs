@@ -397,8 +397,8 @@ ktest!(KT_FB_MAP_WC, t_fb_map_wc);
 #[cfg(feature = "framebuffer")]
 fn t_tile_geom() -> bool {
     use crate::fbcon::{
-        tile_at, tile_rects, tile_tab_close, tiled_hit, tiled_plus_left, tiled_chev_left,
-        Hit, PANE_TAB_CELLS, PANE_TAB_ROWS,
+        pane_ctrl_left, tile_at, tile_rects, tile_tab_close, tiled_ctrl_at, tiled_hit,
+        tiled_menu_hit, tiled_menu_rect, Hit, PANE_TAB_CELLS, PANE_TAB_ROWS,
     };
     let (cols, rows) = (160u64, 42u64); // 1280×800 显示器：160×8 × 42×19
     // 左右 2 等分（TILE_GAP=0，紧贴 + 1px 分隔线）：160/2=80 ⇒ 80/80。
@@ -439,26 +439,41 @@ fn t_tile_geom() -> bool {
     // 窗格 tab 关闭 ×：标签宽 PANE_TAB_CELLS 格（104px），命中区倒数 22..2 px；
     // 标签栏高 38px；边界缝隙/正文区不命中。
     let tab_px = PANE_TAB_CELLS * 8;
-    let tc_l = tile_tab_close(&lr, tab_px - 14, 10, 1280) == Some(0);
-    let tc_r = tile_tab_close(&lr, 640 + tab_px - 14, 10, 1280) == Some(1);
-    let tc_out = tile_tab_close(&lr, 640 - 1, 10, 1280).is_none();
-    let tc_body = tile_tab_close(&lr, tab_px - 14, 60, 1280).is_none();
-    // 顶行右侧控件：`+` / `∨` / 窗控各占自己的盒子，不压到窗格标签的关闭 ×。
-    let plus_x = tiled_plus_left(1280) + 14;
-    let chev_x = tiled_chev_left(1280) + 14;
-    let ctl_plus = tiled_hit(&lr, plus_x, 19, 1280) == Hit::NewTab;
-    let ctl_chev = tiled_hit(&lr, chev_x, 19, 1280) == Hit::Layout;
-    let ctl_close = tiled_hit(&lr, 1280 - 23, 19, 1280) == Hit::Close;
-    let ctl_tab = tiled_hit(&lr, 20, 19, 1280) == Hit::Body;
-    let ctl_xclose = tiled_hit(&lr, tab_px - 14, 19, 1280) == Hit::TabClose(0);
+    let tc_l = tile_tab_close(&lr, tab_px - 14, 10) == Some(0);
+    let tc_r = tile_tab_close(&lr, 640 + tab_px - 14, 10) == Some(1);
+    let tc_out = tile_tab_close(&lr, 640 - 1, 10).is_none();
+    let tc_body = tile_tab_close(&lr, tab_px - 14, 60).is_none();
+    // ADR-773：每扇窗格的 `+`/`∨` 紧跟在本窗格 tab 右边（tab 宽 104 + 4px 间隙），
+    // 两扇窗格各有自己的控件；最右端原窗控三键位置不再命中任何窗控。
+    let c0 = pane_ctrl_left(&lr, 0);
+    let c1 = pane_ctrl_left(&lr, 1);
+    let tab_ok = matches!(c0, Some((p, c)) if p == tab_px + 4 && c == tab_px + 36);
+    let rtab_ok = matches!(c1, Some((p, c)) if p == 640 + tab_px + 4 && c == 640 + tab_px + 36);
+    let (p0, x0) = c0.unwrap_or((0, 0));
+    let (p1, x1) = c1.unwrap_or((0, 0));
+    let ctl_plus = tiled_hit(&lr, p0 + 14, 19) == Hit::NewTab
+        && tiled_ctrl_at(&lr, p0 + 14, 19) == Some((0, 0));
+    let ctl_chev = tiled_hit(&lr, x0 + 14, 19) == Hit::Layout
+        && tiled_ctrl_at(&lr, x0 + 14, 19) == Some((0, 1));
+    let ctl_plus_r = tiled_hit(&lr, p1 + 14, 19) == Hit::NewTab;
+    let ctl_chev_r = tiled_hit(&lr, x1 + 14, 19) == Hit::Layout;
+    let ctl_tab = tiled_hit(&lr, 20, 19) == Hit::Body;
+    let ctl_xclose = tiled_hit(&lr, tab_px - 14, 19) == Hit::TabClose(0);
+    let ctl_nowin = tiled_hit(&lr, 1280 - 23, 19) == Hit::Body
+        && tiled_hit(&lr, 1280 - 69, 19) == Hit::Body
+        && tiled_hit(&lr, 1280 - 115, 19) == Hit::Body;
+    let menu_x = tiled_menu_rect(160, 5, x0).0 == x0 / 8;
+    let menu_hit = tiled_menu_hit(160, 5, x0, 46 + 16, x0) == Some(0);
     let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
         && hit_l && hit_r && hit_edge_l && hit_edge_r && hit_top
         && tc_l && tc_r && tc_out && tc_body
-        && ctl_plus && ctl_chev && ctl_close && ctl_tab && ctl_xclose;
+        && tab_ok && rtab_ok && ctl_plus && ctl_chev && ctl_plus_r && ctl_chev_r
+        && ctl_tab && ctl_xclose && ctl_nowin && menu_x && menu_hit;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 窗闭={} 标签={} 关×={} ⇒ {}",
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} ⇒ {}",
         ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_edge_l, hit_edge_r, hit_top,
-        tc_l, tc_r, tc_out, tc_body, ctl_plus, ctl_chev, ctl_close, ctl_tab, ctl_xclose, ok
+        tc_l, tc_r, tc_out, tc_body, ctl_plus, ctl_chev, ctl_plus_r, ctl_chev_r,
+        tab_ok, rtab_ok, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit, ok
     );
     ok
 }
