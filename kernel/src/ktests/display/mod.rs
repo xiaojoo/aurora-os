@@ -684,6 +684,12 @@ fn t_tile_geom() -> bool {
             Err(_) => false,
         }
     };
+    // ADR-781：滚轮步进——每格 3 行、向上回看/向下回最新、两端饱和夹紧、零不动。
+    let ok_wheel = crate::fbcon::wheel_off_step(0, 19, 1) == 3
+        && crate::fbcon::wheel_off_step(3, 19, -1) == 0
+        && crate::fbcon::wheel_off_step(18, 19, 2) == 19
+        && crate::fbcon::wheel_off_step(1, 19, -3) == 0
+        && crate::fbcon::wheel_off_step(7, 19, 0) == 7;
     // ⑧ ADR-776：分隔线命中（±4px）、拖动改比例、嵌套夹紧与切分保留比例。
     let mut ok_div_hit = false;
     let mut ok_drag_root = false;
@@ -820,17 +826,18 @@ fn t_tile_geom() -> bool {
         && ok_strip && ok_tabhit && ok_ctrls && ok_popup && ok_ctx && ok_rclick
         && ok_pscroll_geom && ok_pscroll_hit && ok_pscroll_bar && ok_keep_vis
         && ok_bar_scroll && ok_bar_plus && ok_vscroll && ok_outer_corner && ok_full_body
+        && ok_wheel
         && ok_div_hit && ok_drag_root && ok_drag_inner && ok_drag_keep
         && ok_clamp_root && ok_clamp_inner && ok_clamp_subtree;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 空白条={} 无LayoutL={} 右空白条={} 右无LayoutR={} 空白条贴左={} 右空白条={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 空白右键={} 右键菜单={} 右键队列={} 窗格滚动几何={} 窗格滚动命中={} 窗格滚动条={} 活动可见={} 单窗滚动={} 单窗加号={} 正文竖向滚动={} 外框采样圆角={} 正文满屏={} 分隔线命中={} 拖根={} 拖嵌套={} 拖保留={} 夹根={} 夹嵌套={} 夹子树={} ⇒ {}",
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 空白条={} 无LayoutL={} 右空白条={} 右无LayoutR={} 空白条贴左={} 右空白条={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 空白右键={} 右键菜单={} 右键队列={} 窗格滚动几何={} 窗格滚动命中={} 窗格滚动条={} 活动可见={} 单窗滚动={} 单窗加号={} 正文竖向滚动={} 外框采样圆角={} 正文满屏={} 滚轮步进={} 分隔线命中={} 拖根={} 拖嵌套={} 拖保留={} 夹根={} 夹嵌套={} 夹子树={} ⇒ {}",
         ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_edge_l, hit_edge_r, hit_top,
         tc_l, tc_r, tc_out, tc_body, ctl_blank, no_layout_hit, ctl_blank, no_layout_hit,
         ctl_blank, no_layout_hit, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit,
         menu_y_low, menu_hit_low, ok_nested, ok_selected, ok_remove, ok_nested_tiny,
         ok_strip, ok_tabhit, ok_ctrls, ok_popup, ok_ctx, ok_rclick,
         ok_pscroll_geom, ok_pscroll_hit, ok_pscroll_bar, ok_keep_vis,
-        ok_bar_scroll, ok_bar_plus, ok_vscroll, ok_outer_corner, ok_full_body,
+        ok_bar_scroll, ok_bar_plus, ok_vscroll, ok_outer_corner, ok_full_body, ok_wheel,
         ok_div_hit, ok_drag_root, ok_drag_inner, ok_drag_keep,
         ok_clamp_root, ok_clamp_inner, ok_clamp_subtree, ok
     );

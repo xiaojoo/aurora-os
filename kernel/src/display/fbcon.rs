@@ -1671,6 +1671,19 @@ pub fn vscroll_hit_x(bar: &VScrollBar, fw_px: u64, x_px: u64) -> bool {
     x_px >= x0 && x_px < x1
 }
 
+/// ADR-781：滚轮 → 正文回滚行数（纯函数，可测）。每格滚 3 行；
+/// `wheel > 0` = 向上滚（回看历史，off 增大），`wheel < 0` = 向下滚（回最新，off 减小）；
+/// 两端饱和夹紧到 `0..=max_off`，不绕回；`wheel == 0` 不动。
+pub fn wheel_off_step(off: u64, max_off: u64, wheel: i32) -> u64 {
+    const LINES_PER_NOTCH: u64 = 3;
+    let steps = (wheel.unsigned_abs() as u64).saturating_mul(LINES_PER_NOTCH);
+    if wheel > 0 {
+        off.saturating_add(steps).min(max_off)
+    } else {
+        off.saturating_sub(steps)
+    }
+}
+
 /// ADR-779：正文竖向滚动条几何（y 轴）：`off` 是距底部的回滚行数（0=贴最新一行）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VScrollBar {

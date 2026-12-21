@@ -3579,6 +3579,25 @@ impl LiveTerm {
         true
     }
 
+    /// ADR-781：滚轮滚动正文（单窗；分屏窗格暂无独立竖向滚动）。每格 3 行：
+    /// 向上滚回看历史、向下滚回最新；正文未溢出或已到边界时不动也不重画。
+    #[cfg(feature = "ps2-mouse")]
+    fn wheel_step(&mut self) -> bool {
+        let d = crate::mouse::take_wheel();
+        if d == 0 {
+            return false;
+        }
+        let Some(bar) = self.body_scroll_bar() else { return false };
+        let off = crate::fbcon::wheel_off_step(self.body_off, bar.max_off, d);
+        if off == self.body_off {
+            return false;
+        }
+        self.body_off = off;
+        crate::log_info!("正文滚动: 滚轮 {} off={}", d, off);
+        self.redraw_body_scrolled();
+        true
+    }
+
     /// 面板行**每次现算**：会话页关掉后列表要跟着变（用户裁决：
     /// "下拉弹框里面的 tab 列表要随界面的列表实时更新"）。
     /// 面板行**现算**：只列**活着的会话**（关掉的那页不再出现），后面跟三条动作。
@@ -4663,6 +4682,11 @@ impl LiveTerm {
         self.sync_sessions();
         // 设置页模态：只走页面自己的路径；终端内容与光标/悬停全部停摆。
         if set_open() {
+            // ADR-781：设置页期间滚轮当场丢掉，不让它攒到关页后补跳一段。
+            #[cfg(feature = "ps2-mouse")]
+            {
+                let _ = crate::mouse::take_wheel();
+            }
             self.settings_tick();
             if set_open() {
                 self.frame.present();
@@ -4737,6 +4761,12 @@ impl LiveTerm {
                     self.frame.present();
                     return;
                 }
+            }
+            // ADR-781：滚轮滚动（非拖动期间即时生效；单窗正文回看/回最新）。
+            if self.wheel_step() {
+                self.ptr_track();
+                self.frame.present();
+                return;
             }
         }
         // ADR-775：右键 tab 打开分屏菜单（只对 tab 生效；只重画不改布局的其它区域）。

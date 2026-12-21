@@ -49,7 +49,7 @@ pub struct EnableInfo {
     pub cmd_before: u8,
     pub cmd_after: u8,
     pub dev_ack: u8,
-    /// **ADR-513**：切换后读到的设备 ID（0x03 = 3字节，0x04 = 4字节）。
+    /// **ADR-513/781**：切换后读到的设备 ID（0x00 = 标准 3 字节；0x03/0x04 = 4 字节）。
     pub dev_id: u8,
 }
 
@@ -90,6 +90,9 @@ static RCLICK_X: AtomicI32 = AtomicI32::new(0);
 static RCLICK_Y: AtomicI32 = AtomicI32::new(0);
 static RCLICK_PENDING: AtomicBool = AtomicBool::new(false);
 static RCLICKS: AtomicUsize = AtomicUsize::new(0);
+
+/// ADR-781：滚轮增量累计（正=向上滚）。ISR 只 `fetch_add`，任务上下文 `take_wheel` 取走清零。
+static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 
 /// 给**aux 设备**发一条命令：`0xD4`（下一字节写给鼠标）→ 设备命令 → 等设备的 ACK。
 ///
@@ -188,8 +191,8 @@ pub fn decode(p0: u8, p1: u8, p2: u8) -> Option<(i32, i32, u8)> {
 /// 滚轮只在 IntelliMouse 扩展包（4 字节）里，需要先向设备发
 /// `0xF3 0xC8 0xF3 0x64 0xF3 0x50` 序列把它切过去。
 ///
-/// **本片只做解码那一半**：切换序列要动 `enable`，而那一段
-/// 要在 QEMU 上验（本片未验）。
+/// ADR-781：切换序列与滚轮队列已接通——`enable` 先 `0xF6` 复位再发魔法序列，
+/// ISR 累计滚轮增量，`take_wheel` 取走。
 ///
 /// ## 第四字节的符号
 ///
@@ -248,7 +251,13 @@ pub fn isr() -> bool {
     let p2 = PKT[2].load(Ordering::Relaxed);
     // **ADR-513**：4 字节模式下走 `decode4`，否则走 3 字节 `decode`。
     let decoded = if len == 4 {
-        decode4(p0, p1, p2, PKT[3].load(Ordering::Relaxed)).map(|(x, y, b, _w)| (x, y, b))
+        decode4(p0, p1, p2, PKT[3].load(Ordering::Relaxed)).map(|(x, y, b, w)| {
+            // ADR-781：滚轮增量进独立队列（不再丢弃）；正=向上滚。
+            if w != 0 {
+                WHEEL_DELTA.fetch_add(w, Ordering::Relaxed);
+            }
+            (x, y, b)
+        })
     } else {
         decode(p0, p1, p2)
     };
@@ -351,6 +360,21 @@ pub fn take_right_click() -> Option<(i32, i32)> {
     Some((RCLICK_X.load(Ordering::Relaxed), RCLICK_Y.load(Ordering::Relaxed)))
 }
 
+/// ADR-781：取走累计的滚轮增量（正=向上滚，负=向下滚；0=无滚轮活动）。
+pub fn take_wheel() -> i32 {
+    WHEEL_DELTA.swap(0, Ordering::AcqRel)
+}
+
+/// ADR-781：有没有待取滚轮增量（不消费）。
+pub fn has_wheel() -> bool {
+    WHEEL_DELTA.load(Ordering::Acquire) != 0
+}
+
+/// ADR-781：预置一次滚轮增量，仅供内核用例走与 ISR 同一取事件路径（同 `inject_click` 口径）。
+pub fn inject_wheel(delta: i32) {
+    WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
+}
+
 pub fn take_click() -> Option<(i32, i32)> {
     if !CLICK_PENDING.swap(false, Ordering::Relaxed) {
         return None;
@@ -377,10 +401,13 @@ pub fn stats() -> (usize, usize, usize, usize, usize, usize) {
 /// 当成一个手势，看到它就自己升级包长：
 ///
 /// ```text
-/// 0xF3 0xC8   (200)  → 读 ID 应得 0x03
+/// 0xF3 0xC8   (200)
 /// 0xF3 0x64   (100)
-/// 0xF3 0x50   (80)   → 读 ID 应得 0x04
+/// 0xF3 0x50   (80)   → 读 ID 应得 0x03（IntelliMouse）或 0x04（Explorer）
 /// ```
+///
+/// **ADR-781 勘误**：标准鼠标 ID 是 0x00；0x03/0x04 都是 4 字节包。
+/// 旧注释把「200 之后读 0x03、序列完读 0x04」当协议，前提从不成立。
 ///
 /// ## 为什么要读 ID 而不是直接假设成功
 ///
@@ -388,32 +415,46 @@ pub fn stats() -> (usize, usize, usize, usize, usize, usize) {
 /// 设备可以不认识这个手势（老鼠标、非标准固件），那时它仍然发 3 字节包。
 /// 若我们自己把 `PKT_LEN` 改成 4，就会**永远错一位**—— 那比不切更坏。
 ///
-/// 所以只有读到 ID = 4 才把 `PKT_LEN` 改成 4。
+/// 所以只有读到 ID = 0x03/0x04 才把 `PKT_LEN` 改成 4（ADR-781 勘误）。
 fn switch_to_intellimouse() -> u8 {
-    // 0xF3 0xC8；然后读 ID（应得 0x03）
-    if aux_cmd(0xF3, 20000).is_err() {
-        return 0;
-    }
-    if aux_cmd(0xC8, 20000).is_err() {
-        return 0;
-    }
-    let id_after_c8 = aux_read_id(20000).unwrap_or(0);
-    if id_after_c8 != 0x03 {
-        // 设备不认这个手势 ⇒ 保持 3 字节，**不猜**。
-        return id_after_c8;
-    }
-    // 0xF3 0x64，0xF3 0x50；再读 ID（应得 0x04）
-    for v in [0x64u8, 0x50] {
+    // 魔法序列：0xF3 200 → 0xF3 100 → 0xF3 80，然后 0xF2 读 ID。
+    // ADR-781：中途**不读 ID**——标准鼠标 ID 本来就是 0x00，旧代码在 200 之后
+    // 要求读到 0x03 才继续，那个前提从不成立，于是序列永远走不完。
+    for v in [0xC8u8, 0x64, 0x50] {
         if aux_cmd(0xF3, 20000).is_err() || aux_cmd(v, 20000).is_err() {
             return 0;
         }
     }
     let id_final = aux_read_id(20000).unwrap_or(0);
-    if id_final == 0x04 {
+    // 0x03 = IntelliMouse（滚轮，4 字节包）；0x04 = Explorer（5 键，同样 4 字节）。
+    // 只有读到这两个之一才改包长——设备不认手势时仍发 3 字节包，不猜。
+    if id_final == 0x03 || id_final == 0x04 {
         PKT_LEN.store(4, Ordering::Release);
         PKT_IDX.store(0, Ordering::Relaxed);
     }
+    crate::log_info!(
+        "mouse: IntelliMouse 切换 ID=0x{:02X} 包长={}",
+        id_final,
+        PKT_LEN.load(Ordering::Relaxed)
+    );
     id_final
+}
+
+/// ADR-781：写 i8042 命令字节（0x60）。这条命令**不等 ACK**（本机 QEMU 实测不回），
+/// 写完排掉可能的杂字节；调用方必须用 0x20 读回核对，读数自己说话。
+fn write_cmd_byte(want: u8) {
+    for _ in 0..20000 {
+        if in8(KBD_CMD) & STS_IBF == 0 {
+            break;
+        }
+    }
+    out8(KBD_CMD, CMD_WR_CMD_BYTE);
+    out8(KBD_DATA, want);
+    let mut drained = 0;
+    while drained < 8 && in8(KBD_CMD) & STS_OBF != 0 {
+        let _ = in8(KBD_DATA);
+        drained += 1;
+    }
 }
 
 /// 开鼠标：认领 IRQ12 → 路由 IOAPIC → 改命令字节（开 aux 口与 aux 中断）→ 让鼠标开始上报。
@@ -432,7 +473,8 @@ pub fn enable(m: &crate::acpi::Madt, w: u32, h: u32) -> Result<EnableInfo, Mouse
     H.store(h, Ordering::Relaxed);
     X.store((w / 2) as i32, Ordering::Relaxed);
     Y.store((h / 2) as i32, Ordering::Relaxed);
-    ON.store(true, Ordering::Release);
+    // ADR-781：命令交换期间 ON 保持 false 且 AUXINT 屏蔽——ISR 与轮询代码共用 0x60，
+    // 提前开闸会抢走 ACK/ID 字节（ADR-513 设备 ID 读 0x00 的真凶）。交换完成后才开。
 
     let r = (|| -> Result<EnableInfo, MouseError> {
         // 排空输出缓冲区（里面可能有键盘/鼠标的旧包）
@@ -443,24 +485,27 @@ pub fn enable(m: &crate::acpi::Madt, w: u32, h: u32) -> Result<EnableInfo, Mouse
         }
         let cmd_before = xfer(KBD_CMD, CMD_RD_CMD_BYTE, 20000)
             .map_err(|_| MouseError::WriteDenied(0x20))?;
-        if cmd_before & CTR_AUXDIS != 0 || cmd_before & CTR_AUXINT == 0 {
-            let want = (cmd_before & !CTR_AUXDIS) | CTR_AUXINT;
-            // **0x60 这一条不等 ACK**：控制器对"写命令字节"回不回 0xFA 是实现相关的
-            // （本机 QEMU 实测不回 ⇒ 原来的写法 20 ms 后 PortTimeout）。写完**用 0x20 读回来核对**
-            // 才是可信的证据 —— 与键盘那条"读命令字节"同一口径。
-            for _ in 0..20000 {
-                if in8(KBD_CMD) & STS_IBF == 0 {
-                    break;
-                }
-            }
-            out8(KBD_CMD, CMD_WR_CMD_BYTE);
-            out8(KBD_DATA, want);
-            let mut drained = 0;
-            while drained < 8 && in8(KBD_CMD) & STS_OBF != 0 {
-                let _ = in8(KBD_DATA);
-                drained += 1;
-            }
+        // ADR-781：先只开 aux 口（清 AUXDIS），AUXINT 保持屏蔽——整个命令交换
+        // 用轮询读回包，不受 ISR 抢字节干扰。
+        if cmd_before & CTR_AUXDIS != 0 {
+            write_cmd_byte(cmd_before & !CTR_AUXDIS & !CTR_AUXINT);
         }
+        // 0xF6：恢复默认。**必须在魔法序列之前**：它会复位采样率/包长，
+        // 旧顺序（先切换后 0xF6）会把切换结果整个取消掉。
+        let a1 = aux_cmd(MOUSE_SET_DEFAULTS, 20000)?;
+        if a1 != ACK {
+            return Err(MouseError::NotAck(a1));
+        }
+        // **ADR-513**：试切 IntelliMouse 扩展包。失败不是错误——老鼠标不认这个手势，
+        // 那时继续用 3 字节包（只有读到 ID=4 才改 PKT_LEN，不猜）。
+        let dev_id = switch_to_intellimouse();
+        // 0xF4：开始上报。**设备**的 ACK 才是判据。
+        let a2 = aux_cmd(MOUSE_ENABLE_REPORTING, 20000)?;
+        if a2 != ACK {
+            return Err(MouseError::NotAck(a2));
+        }
+        // 命令交换完成：开 aux 中断并**读回核对**（与键盘同一口径，读数自己说话）。
+        write_cmd_byte((cmd_before & !CTR_AUXDIS) | CTR_AUXINT);
         let cmd_after = xfer(KBD_CMD, CMD_RD_CMD_BYTE, 20000)
             .map_err(|_| MouseError::WriteDenied(0x21))?;
         if cmd_after & CTR_AUXDIS != 0 {
@@ -468,19 +513,6 @@ pub fn enable(m: &crate::acpi::Madt, w: u32, h: u32) -> Result<EnableInfo, Mouse
         }
         if cmd_after & CTR_AUXINT == 0 {
             return Err(MouseError::IrqDisabled(cmd_after));
-        }
-        // 0xF6：恢复默认；0xF4：开始上报。**设备**的 ACK 才是判据；
-        // 控制器对 0xD4 本身回不回 ACK 是实现相关的（本机 QEMU 实测不回 ⇒ 不等它）。
-        // **ADR-513**：先试切 IntelliMouse 扩展包。
-        // 失败不是错误 —— 老鼠标本来就不认这个手势，那时继续用 3 字节包。
-        let dev_id = switch_to_intellimouse();
-        let a1 = aux_cmd(MOUSE_SET_DEFAULTS, 20000)?;
-        let a2 = aux_cmd(MOUSE_ENABLE_REPORTING, 20000)?;
-        if a1 != ACK {
-            return Err(MouseError::NotAck(a1));
-        }
-        if a2 != ACK {
-            return Err(MouseError::NotAck(a2));
         }
         Ok(EnableInfo {
             cmd_before,
@@ -490,7 +522,11 @@ pub fn enable(m: &crate::acpi::Madt, w: u32, h: u32) -> Result<EnableInfo, Mouse
         })
     })();
     match r {
-        Ok(info) => Ok(info),
+        Ok(info) => {
+            // ADR-781：命令交换全部完成才开 ISR 闸门。
+            ON.store(true, Ordering::Release);
+            Ok(info)
+        }
         Err(e) => {
             ON.store(false, Ordering::Release);
             crate::irq::release(crate::mm::MOD_BOOT, slot).map_err(MouseError::Irq)?;

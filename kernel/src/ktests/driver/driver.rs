@@ -3106,21 +3106,31 @@ fn t_mouse_wheel_decode() -> bool {
     // ⑤ 3 字节版回归保护：它不能被 4 字节版弄坏
     let d3 = decode(0x08, 5, 3);
 
+    // ⑥ ADR-781：滚轮队列——累计、取走清零、无活动不误报（与 ISR 同一取事件路径）。
+    use crate::input::mouse::{inject_wheel, take_wheel};
+    let _ = take_wheel();
+    inject_wheel(2);
+    inject_wheel(-1);
+    let q1 = take_wheel();
+    let q2 = take_wheel();
+
     let ok = matches!(p, Some((0, 0, 0, 1)))
         && matches!(n, Some((0, 0, 0, -1)))
         && matches!(z, Some((0, 0, 0, 0)))
         && bad
-        && matches!(d3, Some((5, -3, 0)));
+        && matches!(d3, Some((5, -3, 0)))
+        && q1 == 1
+        && q2 == 0;
 
     if !ok {
         crate::log_fatal!(
-            "mouse: 判据不成立 滚轮解码 p={:?} n={:?} z={:?} bad={} d3={:?}",
-            p, n, z, bad, d3
+            "mouse: 判据不成立 滚轮解码 p={:?} n={:?} z={:?} bad={} d3={:?} q1={} q2={}",
+            p, n, z, bad, d3, q1, q2
         );
     } else {
         crate::log_info!(
-            "mouse: 判据 滚轮解码 p={:?} n={:?} z={:?} bad={} d3={:?}",
-            p, n, z, bad, d3
+            "mouse: 判据 滚轮解码 p={:?} n={:?} z={:?} bad={} d3={:?} q1={} q2={}",
+            p, n, z, bad, d3, q1, q2
         );
     }
     ok
