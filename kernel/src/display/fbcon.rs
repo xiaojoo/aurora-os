@@ -3042,6 +3042,43 @@ pub fn body_view_line(sid: usize, rows: usize, _cols: u64, off: u64, want_row: u
     0
 }
 
+/// ADR-786：当前视口里有正文内容的最末行号上界（半开，`0..n` 之外是底部没输出的黑屏行）。
+/// 口径与 `redraw_body_off` 一致：`off == 0` 时未闭合的尾行（提示符/输入行）紧跟完整行之后，
+/// 完整行已占满视口时尾行覆盖末行；`off > 0` 时只画完整行、不画尾行。选区按这个上界夹紧，
+/// 三击/双击/拖动都不会把底部空白行涂成高亮。
+pub fn body_content_rows(sid: usize, rows: usize, off: u64) -> u64 {
+    if rows == 0 {
+        return 0;
+    }
+    let n = crate::serial::mirror_len_sid(sid);
+    let wrapped = crate::serial::mirror_wrapped_sid(sid);
+    let mut total = 1usize;
+    for i in 0..n {
+        if crate::serial::mirror_byte_sid(sid, i) == 10 {
+            total += 1;
+        }
+    }
+    let max_off = total.saturating_sub(rows) as u64;
+    let offc = off.min(max_off) as usize;
+    let skip = total.saturating_sub(rows + offc);
+    let mut full = 0usize;
+    let mut idx = 0usize;
+    for i in 0..n {
+        if crate::serial::mirror_byte_sid(sid, i) == 10 {
+            let fragment = wrapped && idx == 0;
+            if idx >= skip && !fragment {
+                full += 1;
+            }
+            idx += 1;
+        }
+    }
+    if offc == 0 {
+        (full.min(rows.saturating_sub(1)) + 1).min(rows) as u64
+    } else {
+        full.min(rows) as u64
+    }
+}
+
 /// ADR-786：把会话 `sid` 当前视口里 `sel` 选中的文字复制进剪贴板（行间 `\n`，行尾空格去掉；
 /// 末行不加换行）。返回剪贴板字节数。
 pub fn clip_copy_view(sid: usize, rows: usize, cols: u64, off: u64, sel: &Sel) -> usize {
@@ -4823,11 +4860,9 @@ fn redraw_body_off(term: &Term, f: &Frame, rows: usize, sid: usize, body_off: u6
         if let Some(vs) = term.vscroll_geom(total as u64, rows as u64, off as u64) {
             term.draw_vscroll(f, &vs);
         }
-        // ADR-786：选区高亮（只在贴最新且会话匹配时画；半透明叠在正文上，滚动条槽位不盖）。
-        if off == 0 {
-            if let Some(sel) = view_sel_for(sid) {
-                term.paint_sel(f, &sel);
-            }
+        // ADR-786：选区高亮（会话匹配就画；回滚看历史 off>0 时也可选可画，半透明叠在正文上，滚动条槽位不盖）。
+        if let Some(sel) = view_sel_for(sid) {
+            term.paint_sel(f, &sel);
         }
     }
     caret

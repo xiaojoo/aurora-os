@@ -3554,10 +3554,11 @@ impl LiveTerm {
         true
     }
 
-    /// ADR-786：把当前选区写给绘制层（分屏/回滚/最小化时不发高亮，免得画到别的窗格里）。
+    /// ADR-786：把当前选区写给绘制层（分屏/最小化时不发高亮，免得画到别的窗格里；
+    /// 回滚看历史 body_off>0 时仍可选中当前视口文字并高亮，复制按同一 off 取行）。
     fn sync_sel(&mut self) {
         let (sid, _, _, chrome) = self.layout();
-        let s = if self.split_on || self.body_off != 0 || chrome == crate::fbcon::Chrome::Minimized {
+        let s = if self.split_on || chrome == crate::fbcon::Chrome::Minimized {
             None
         } else {
             self.sel
@@ -3690,12 +3691,27 @@ impl LiveTerm {
         };
         self.click_n = (tick, row, col, cnt);
         let (cols, rows) = self.term.dims();
+        let (sid, _, _, _) = self.layout();
+        // ADR-786：选区只覆盖有正文的行；视口底部没输出的黑屏行不参与三击全选/双击/拖选。
+        let content = crate::fbcon::body_content_rows(sid, rows as usize, self.body_off);
         self.sel = match cnt {
-            2 => Some(crate::fbcon::sel_line(row, cols)),
-            3 => Some(crate::fbcon::sel_all(rows, cols)),
+            2 => {
+                if row < content {
+                    Some(crate::fbcon::sel_line(row, cols))
+                } else {
+                    None
+                }
+            }
+            3 => {
+                if content > 0 {
+                    Some(crate::fbcon::sel_all(content, cols))
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
-        self.sel_anchor = if cnt == 1 { Some((row, col)) } else { None };
+        self.sel_anchor = if cnt == 1 && row < content { Some((row, col)) } else { None };
         self.sync_sel();
         crate::log_info!(
             "选区: 点击 row={} col={} 连击={} 选中={:?}",
@@ -3716,6 +3732,10 @@ impl LiveTerm {
         let (px, py) = crate::mouse::pos();
         let Some((fr, fc)) = self.body_cell_clamped(px, py) else { return true };
         let (cols, rows) = self.term.dims();
+        // ADR-786：拖到视口底部的黑屏区时焦点夹在最后一行正文，不把空白行选进去。
+        let (sid, _, _, _) = self.layout();
+        let content = crate::fbcon::body_content_rows(sid, rows as usize, self.body_off).max(1).min(rows);
+        let fr = fr.min(content - 1);
         let s = crate::fbcon::sel_normalize(ar, ac, fr, fc, rows, cols);
         if s != self.sel {
             self.sel = s;
@@ -3786,8 +3806,8 @@ impl LiveTerm {
         let off = crate::fbcon::vscroll_off_from_thumb(&bar, desired);
         if off != self.body_off {
             self.body_off = off;
-            // ADR-786：回滚后视图行号不再对应原选区 ⇒ 作废。
-            self.drop_sel();
+            // ADR-787：滚动翻页不取消选区（选区是视图格坐标，翻页后高亮仍覆盖同一些可见行；
+            // 全选后滚轮/拖条翻页仍是全选，复制按当前 off 取当前视口文字）。
             self.redraw_body_scrolled();
         }
     }
@@ -3822,8 +3842,7 @@ impl LiveTerm {
             return false;
         }
         self.body_off = off;
-        // ADR-786：回滚后视图行号不再对应原选区 ⇒ 作废。
-        self.drop_sel();
+        // ADR-787：滚动翻页不取消选区（全选后滚轮翻页仍保持选中高亮，可连续翻页复制）。
         crate::log_info!("正文滚动: 滚轮 {} off={}", d, off);
         self.redraw_body_scrolled();
         true
@@ -4815,25 +4834,26 @@ impl LiveTerm {
         // 基线用独立的 `seen_content`，不用 `self.sig`：`invalidate()`（右键开菜单/弹框/换版面）
         // 会把 sig 全清成 MAX，拿它比较会把「开菜单」误判成内容变化而清掉选区。
         let csig = (sid as u8, total, tabs);
-        if csig != self.seen_content {
+        let content_changed = csig != self.seen_content;
+        if content_changed {
             self.seen_content = csig;
             if self.sel.is_some() {
                 self.drop_sel();
                 self.sig.1 = usize::MAX;
             }
         }
-        if (self.split_on || self.body_off != 0) && (self.sel.is_some() || crate::fbcon::any_sel()) {
+        if self.split_on && (self.sel.is_some() || crate::fbcon::any_sel()) {
             self.drop_sel();
         }
         self.sync_sel();
         // ADR-779：新输出/换会话/换标签集合 ⇒ 回到贴最新行；若刚才在看历史（body_off>0），
         // 这一拍必须整窗重画（增量只画输入行，会把旧的回滚画面留在屏上）。
+        // ADR-787：只有内容/会话/标签**真的**变了才回最新；`invalidate()`（右键开菜单/弹框）
+        // 把 self.sig 清成 MAX 不算内容变化，否则回滚视图里一开菜单就被拉回底部、复制到错行。
         let mut was_scrolled = self.body_off != 0;
-        if total != self.sig.1 || sid as u8 != self.sig.0 || tabs != self.sig.3 {
-            if self.body_off != 0 {
-                self.body_off = 0;
-                was_scrolled = true;
-            }
+        if content_changed && self.body_off != 0 {
+            self.body_off = 0;
+            was_scrolled = true;
         }
         // S6t：**版面也进签名**。标签条 ⇄ 浮窗切换时环里的字节一个字没变，不这么写
         // 就要等下一次内容变化才换版面（实测过的那种"点了没反应"）。

@@ -916,8 +916,8 @@ fn t_tile_geom() -> bool {
     // 真实 mirror 会话 3（测试后清回）行口径与单行/跨行复制（行间 \n、行尾空格裁掉）。
     let ok_clip = {
         use crate::fbcon::{
-            body_view_line, clip_byte, clip_clear, clip_copy_view, clip_len, clip_line_span,
-            clip_push, Sel,
+            body_content_rows, body_view_line, clip_byte, clip_clear, clip_copy_view, clip_len,
+            clip_line_span, clip_push, Sel,
         };
         clip_clear();
         let empty0 = clip_len() == 0;
@@ -950,9 +950,23 @@ fn t_tile_geom() -> bool {
         let n_c = clip_copy_view(sid, 39, 157, 0, &Sel { r0: 0, c0: 5, r1: 0, c1: 7 });
         let c_ok = n_c == "界".len()
             && clip_byte(0) == 0xE7 && clip_byte(1) == 0x95 && clip_byte(2) == 0x8C;
+        // ADR-786：底部未占用的黑屏行不计入正文行数（短输出 2 行，rows=39 时上界=2）。
+        let cr_short = body_content_rows(sid, 39, 0) == 2;
+        // ADR-786：回滚视图 off>0 也能按视口取行/复制（rows=2、5 行输出、off=2 ⇒ 看到 l1/l2）。
+        crate::serial::mirror_reset_sid(sid);
+        crate::serial::mirror_bytes_sid(sid, b"l0\nl1\nl2\nl3\nl4");
+        let sc0 = body_view_line(sid, 2, 157, 2, 0, &mut line);
+        let sc0_ok = sc0 == 2 && &line[..sc0] == b"l1";
+        let sc1 = body_view_line(sid, 2, 157, 2, 1, &mut line);
+        let sc1_ok = sc1 == 2 && &line[..sc1] == b"l2";
+        let cr_scroll = body_content_rows(sid, 2, 2) == 2;
+        clip_clear();
+        let n_sc = clip_copy_view(sid, 2, 157, 2, &Sel { r0: 0, c0: 0, r1: 2, c1: 0 });
+        let sc_copy_ok = n_sc == 5 && (0..n_sc).all(|i| clip_byte(i) == b"l1\nl2"[i]);
         crate::serial::mirror_reset_sid(sid);
         clip_clear();
         empty0 && bytes_ok && l0_ok && l1_ok && a_ok && b_ok && c_ok
+            && cr_short && sc0_ok && sc1_ok && cr_scroll && sc_copy_ok
     };
     let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
         && hit_l && hit_r && hit_edge_l && hit_edge_r && hit_top
