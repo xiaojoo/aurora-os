@@ -1658,8 +1658,18 @@ pub struct BarLayout {
 /// 标签条横向滚动条（贴底 3px 高）：只在装不下时出现，绘制/命中/拖动共用。
 pub const SCROLL_TRACK: u32 = 0x00_1B_1B_1B;
 pub const SCROLL_THUMB: u32 = 0x00_6A_6A_6A;
-/// 正文竖向滚动条宽（贴正文右缘 3px）：只在正文行数超过视口行数时出现。
-pub const VSCROLL_W: u64 = 3;
+/// ADR-780：正文竖向滚动条宽 8px，且正文栅格在右侧预留同宽槽位（不再压在字符上）。
+pub const VSCROLL_W: u64 = 8;
+/// ADR-780：`+` 按钮命中/占位宽（单窗 32px、窗格 28px）；`∨` 保持删除。
+pub const BAR_PLUS_W: u64 = 32;
+pub const PANE_PLUS_W: u64 = 28;
+/// ADR-780：竖向滚动条命中区向左放宽 24px。指针点阵 10px 宽被钳在 `0..=fw-10`，
+/// 指针尖物理上到不了贴右缘的细条；命中区必须覆盖指针可及的右缘带。
+pub fn vscroll_hit_x(bar: &VScrollBar, fw_px: u64, x_px: u64) -> bool {
+    let x0 = bar.x.saturating_sub(24);
+    let x1 = bar.x.saturating_add(bar.w).saturating_add(8).min(fw_px);
+    x_px >= x0 && x_px < x1
+}
 
 /// ADR-779：正文竖向滚动条几何（y 轴）：`off` 是距底部的回滚行数（0=贴最新一行）。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1801,6 +1811,10 @@ impl BarLayout {
     /// 字形盒在 2 格宽里居中时左上角的 x 偏移（像素）。
     pub fn glyph_x(&self) -> u64 {
         (BTN_W * CELL_W - GLYPH) / 2
+    }
+    /// ADR-780：`+` 紧跟在实际画出的最后一个可见标签右侧（旧版位置；不再有 `∨`）。
+    pub fn plus_col(&self, shown: u64) -> u64 {
+        self.strip_l + shown * self.tab_w
     }
 }
 
@@ -2433,6 +2447,8 @@ pub struct PaneStripGeom {
     pub off: u64,
     pub visible: u64,
     pub overflow: bool,
+    /// ADR-780：`+` 新建按钮左缘（28px 宽，紧跟最后一个可见 tab 右侧）。
+    pub plus: u64,
 }
 
 /// 平铺窗格标签栏的绘制/命中共用几何：`(x0, y0, tab_w)`（单 tab 兼容路径）。
@@ -2496,17 +2512,34 @@ pub fn pane_strip_geom_off(r: WinRect, n_tabs: u64, off: u64) -> Option<PaneStri
     if pw < 48 {
         return None;
     }
-    let tab_w = (PANE_TAB_CELLS * CELL_W).min(pw);
-    let cap = (pw / tab_w).max(1).min(n_tabs);
+    // ADR-780：窗格条恢复 `+`（28px，紧跟最后一个可见 tab 右侧 4px），
+    // 先扣掉 `+` 的占位再算可见 tab 数，避免 `+` 被挤出窗格。
+    let usable = pw.saturating_sub(PANE_PLUS_W + 4);
+    let tab_w = (PANE_TAB_CELLS * CELL_W).min(usable.max(32));
+    let cap = (usable / tab_w).max(1).min(n_tabs);
     let overflow = n_tabs > cap;
     let max_off = n_tabs.saturating_sub(cap);
     let off = off.min(max_off);
-    Some(PaneStripGeom { x0, y0, tab_w, off, visible: cap, overflow })
+    let plus = x0 + cap * tab_w + 4;
+    Some(PaneStripGeom { x0, y0, tab_w, off, visible: cap, overflow, plus })
 }
 
 /// 兼容旧调用：没有滚动偏移（off=0）。
 pub fn pane_strip_geom(r: WinRect, n_tabs: u64) -> Option<PaneStripGeom> {
     pane_strip_geom_off(r, n_tabs, 0)
+}
+
+/// ADR-780：点击是否落在窗格标签条的 `+` 新建按钮上（与绘制同一份 `PaneStripGeom.plus`）。
+pub fn pane_plus_hit(r: WinRect, n_tabs: u64, off: u64, x_px: u64, y_px: u64) -> bool {
+    let Some(g) = pane_strip_geom_off(r, n_tabs, off) else { return false };
+    let x1 = g.x0 + r.cols.saturating_mul(CELL_W);
+    if g.plus + PANE_PLUS_W > x1 {
+        return false;
+    }
+    x_px >= g.plus
+        && x_px < g.plus + PANE_PLUS_W
+        && y_px >= g.y0
+        && y_px < g.y0 + PANE_BAR_H
 }
 
 /// 平铺窗格标签条横向滚动条（溢出时才有；ADR-779 起横跨窗格可用宽）。
@@ -2652,7 +2685,20 @@ pub fn hit_test_scrolled(
             }
         }
     }
-    let _ = fb_w;
+    // ADR-780：`+` 紧跟最后一个可见 tab 右侧（32px 命中盒），`∨` 不存在。
+    let offc = if total > lay.fit && lay.fit > 0 {
+        off.min(total - lay.fit)
+    } else {
+        0
+    };
+    let visible = total.min(lay.fit).min(total.saturating_sub(offc));
+    let plus_x = lay.plus_col(visible).saturating_mul(CELL_W);
+    if plus_x.saturating_add(BAR_PLUS_W) <= fb_w
+        && x_px >= plus_x
+        && x_px < plus_x + BAR_PLUS_W
+    {
+        return Hit::NewTab;
+    }
     Hit::Bar
 }
 
@@ -2685,7 +2731,8 @@ impl Term {
             return None;
         }
         let rows = (h - BAR_H - BODY_PAD) / CELL_H;
-        Some(Self { cols: (w - BODY_LEFT) / CELL_W, rows, ox: BODY_LEFT, oy: BAR_H + BODY_PAD })
+        let cols = w.saturating_sub(BODY_LEFT + VSCROLL_W) / CELL_W;
+        Some(Self { cols, rows, ox: BODY_LEFT, oy: BAR_H + BODY_PAD })
     }
 
     /// 在屏幕的 `(x_cells, y_cells)` 处开一个 `cols × rows` 的**视口**（S6r）。
@@ -2741,7 +2788,17 @@ impl Term {
     }
 
     pub fn clear_gap(&self, f: &Frame) {
-        self.rect_abs(f, 0, BAR_H, self.cols * CELL_W, BODY_PAD, BG);
+        self.rect_abs(f, 0, BAR_H, f.geom().0, BODY_PAD, BG);
+    }
+
+    /// ADR-780：正文右侧滚动条槽位（`cols*CELL_W .. fw`）整列刷回正文底色，
+    /// 保证滚动条消失/内容变短后不残留旧轨道像素。
+    pub fn clear_vscroll_gutter(&self, f: &Frame, rows: usize) {
+        let (fw, _, _) = f.geom();
+        let x0 = self.ox + self.cols * CELL_W;
+        if x0 < fw && rows > 0 {
+            self.rect_abs(f, x0, self.oy, fw - x0, rows as u64 * CELL_H, BG);
+        }
     }
 
     pub fn dims(&self) -> (u64, u64) {
@@ -2758,7 +2815,7 @@ impl Term {
     /// `visible` 是当前正文视口行数，`off` 是距底部回滚行数（0=贴最新）。
     /// 只有 `total > visible` 时返回 Some——内容没溢出视口就不画。
     pub fn vscroll_geom(&self, total: u64, visible: u64, off: u64) -> Option<VScrollBar> {
-        let x = self.ox + self.cols.saturating_mul(CELL_W).saturating_sub(2);
+        let x = self.ox + self.cols.saturating_mul(CELL_W) + 1;
         vscroll_bar_geom(
             x,
             self.oy,
@@ -3060,8 +3117,19 @@ impl Term {
         }
     }
 
-    /// ADR-779：平铺窗格标签栏不再画 `∨`（新建 shell / 菜单全走右键入口）；
-    /// 仅在标签溢出时在窗格底边画横向滚动条。
+    /// ADR-780：平铺窗格标签栏的 `+` 新建按钮（只画 `+`，不再画 `∨`/分隔线）。
+    pub fn paint_pane_plus_off(&self, f: &Frame, r: WinRect, n_tabs: u64, off: u64) {
+        let Some(g) = pane_strip_geom_off(r, n_tabs, off) else { return };
+        let x1 = g.x0 + r.cols.saturating_mul(CELL_W);
+        if g.plus + PANE_PLUS_W > x1 {
+            return;
+        }
+        let cy = g.y0 + PANE_BAR_H / 2;
+        self.rect_abs(f, g.plus + 8, cy.saturating_sub(1), 12, 2, TAB_TEXT);
+        self.rect_abs(f, g.plus + 13, cy.saturating_sub(6), 2, 12, TAB_TEXT);
+    }
+
+    /// ADR-779/780：窗格标签栏不再画 `∨`；仅在标签溢出时在窗格底边画横向滚动条。
     pub fn paint_pane_scroll_geom_off(&self, f: &Frame, r: WinRect, n_tabs: u64, off: u64) {
         let Some(g) = pane_strip_geom_off(r, n_tabs, off) else { return };
         if let Some(sb) = pane_scroll_geom(r, n_tabs, g.off) {
@@ -3475,6 +3543,19 @@ impl Term {
         }
     }
 
+    /// ADR-780：单窗标签条 `+`（只此一枚；`∨` 已删）。`ctrl == 0` = 指针悬停在 `+` 上。
+    fn paint_bar_plus(&self, f: &Frame, lay: &BarLayout, visible: u64, ctrl: u8) {
+        let base = lay.tab_col(visible) * CELL_W;
+        if base + BAR_PLUS_W > f.geom().0 {
+            return;
+        }
+        if ctrl == 0 {
+            self.rounded_rect_abs(f, base + 3, 12, 24, 24, CTRL_HOVER, TITLE_BG, 4);
+        }
+        self.rect_abs(f, base + 9, 23, 12, 2, TAB_TEXT);
+        self.rect_abs(f, base + 14, 18, 2, 12, TAB_TEXT);
+    }
+
     /// ADR-779：单窗标签条不再画 `∨`；只在标签溢出时贴底画横向滚动条。
     fn bar_overflow_scroll(&self, f: &Frame, cols: u64, total: u64, off: u64) {
         if total == 0 {
@@ -3494,7 +3575,7 @@ impl Term {
 
     /// ADR-778：带横向滚动偏移的单窗标签栏悬停局部重画。
     pub fn bar_hover_scrolled(&self, f: &Frame, n_tabs: u64, active: u64,
-                              old: Option<u8>, new: Option<u8>, unread: u64, _ctrl: u8,
+                              old: Option<u8>, new: Option<u8>, unread: u64, ctrl: u8,
                               chover: Option<u8>, off: u64) {
         let lay = BarLayout::of(self.cols);
         let total = tab_shown(n_tabs);
@@ -3531,7 +3612,8 @@ impl Term {
                 self.tab_fillets_abs(f, lay.tab_col(v) * CELL_W, lay.tab_w * CELL_W);
             }
         }
-        // 悬停重画可能把溢出滚动条抹掉（离开的 tab 整块刷底包含底部 3px），补回来。
+        // 悬停重画可能把溢出滚动条/`+`抹掉，补回来。
+        self.paint_bar_plus(f, &lay, visible, ctrl);
         self.bar_overflow_scroll(f, self.cols, total, off);
     }
 
@@ -3542,7 +3624,7 @@ impl Term {
     /// ADR-778：带横向滚动偏移的单窗全局标签栏（删 `+`；标签超出可用宽时只画可见段，
     /// 底部画滚动条，活动 tab 由调用方先按 `scroll_off_keep_visible` 拉回可视区）。
     pub fn tab_bar_scrolled(&self, f: &Frame, n_tabs: u64, active: u64, hover: Option<u8>, unread: u64,
-                            _ctrl: u8, chover: Option<u8>, off: u64) {
+                            ctrl: u8, chover: Option<u8>, off: u64) {
         // S9r：条底铺到**帧缓冲实际宽度**，不是 `cols*CELL_W`——活终端 cols=159 时
         // cols*8=1272，右侧 8px 会留黑缝（用户圈出的空隙）。用 f.geom().0=1280 铺满。
         let w = f.geom().0;
@@ -3578,7 +3660,8 @@ impl Term {
                 self.tab_fillets_abs(f, lay.tab_col(v) * CELL_W, tab_w * CELL_W);
             }
         }
-        // 3) 溢出滚动条（ADR-779：`+`/`∨` 都已删；新建 shell / 会话菜单走右键入口）。
+        // 3) ADR-780：只恢复 `+` 新建按钮（`∨` 保持删除），再画溢出横向滚动条。
+        self.paint_bar_plus(f, &lay, visible, ctrl);
         self.bar_overflow_scroll(f, self.cols, total, off);
         // ADR-773：右上角最小化/最大化/关闭三键不再绘制。
     }
@@ -4248,6 +4331,9 @@ pub fn redraw_window_off(term: &Term, f: &Frame, max_lines: usize, sid: usize,
             term.print_line(f, r, "");
         }
     }
+    if ch.tabs() {
+        term.clear_vscroll_gutter(f, max_lines);
+    }
     if !ch.body() {
         // 最小化：正文整块刷成底色，只留标签栏。输入行也不画（光标由调用方按 caret_at=None 收掉）。
         for r in 0..max_lines as u64 {
@@ -4355,7 +4441,7 @@ fn redraw_body_off(term: &Term, f: &Frame, rows: usize, sid: usize, body_off: u6
             term.print_line(f, blank as u64, "");
             blank += 1;
         }
-        // ADR-779：正文行数超过视口时，在正文右缘画 3px 竖向滚动条（滑块贴底=最新）。
+        // ADR-779/780：正文行数超过视口时，在右侧预留槽位画 8px 竖向滚动条（滑块贴底=最新）。
         if let Some(vs) = term.vscroll_geom(total as u64, rows as u64, off as u64) {
             term.draw_vscroll(f, &vs);
         }

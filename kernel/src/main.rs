@@ -2892,7 +2892,7 @@ struct LiveTerm {
     /// #58：指针停在哪一个标签上（`None` = 不在标签条目上）。**画与命中共用这一格**。
     hover: Option<u8>,
     /// #58：`∨` 下拉开着吗、指针停在第几行。
-    /// S16: 条上控制钮的悬停 id（ADR-779 起单窗 `+`/`∨` 都已删，恒为 CTRL_NONE）。
+    /// S16: 条上控制钮的悬停 id（ADR-780 起只恢复 `+`；`∨` 已删，空白恒为 CTRL_NONE）。
     ctrl_hover: u8,
     /// ADR-773：平铺下拉面板的像素锚点（打开菜单时点的那个 `∨` 左缘）。
     menu_anchor: u64,
@@ -3513,13 +3513,15 @@ impl LiveTerm {
         self.term.vscroll_geom(total, rows, self.body_off)
     }
 
-    /// 屏幕坐标是否落在正文右缘竖向滚动条上（命中区向左右各放宽几像素，便于按住 3px 细条）。
+    /// 屏幕坐标是否落在正文右缘竖向滚动条上（命中区用共享 `vscroll_hit_x`：
+    /// 指针 10px 宽被钳在屏内，命中区必须向左侧覆盖指针能到达的右缘带）。
     #[cfg(feature = "ps2-mouse")]
     fn body_scroll_at(&self, x_px: u64, y_px: u64) -> Option<(crate::fbcon::VScrollBar, u64)> {
         let bar = self.body_scroll_bar()?;
-        let x0 = bar.x.saturating_sub(6);
-        let x1 = (bar.x + bar.w + 2).min(self.frame.geom().0);
-        if x_px < x0 || x_px >= x1 || y_px < bar.y || y_px >= bar.y + bar.h {
+        if !crate::fbcon::vscroll_hit_x(&bar, self.frame.geom().0, x_px)
+            || y_px < bar.y
+            || y_px >= bar.y + bar.h
+        {
             return None;
         }
         let grab = if y_px >= bar.thumb_y && y_px < bar.thumb_y + bar.thumb_h {
@@ -4322,8 +4324,8 @@ impl LiveTerm {
         false
     }
 
-    /// 分屏窗格点击（ADR-775/779）：tab 本体（切换或关闭；带横向滚动偏移）/
-    /// 标签栏空白或正文（聚焦该窗格）。`+`/`∨` 已删，会话菜单全部走右键入口。
+    /// 分屏窗格点击（ADR-775/779/780）：tab 本体（切换或关闭；带横向滚动偏移）/
+    /// `+` 新建按钮 / 标签栏空白或正文（聚焦该窗格）。`∨` 保持删除，会话菜单走右键入口。
     /// 返回 0=无动作, 1=需要重画, 2=关闭了会话。
     fn pane_click(
         &mut self,
@@ -4363,6 +4365,16 @@ impl LiveTerm {
                     return 1;
                 }
                 return 0;
+            }
+            // ADR-780：窗格标签条 `+` 新建 shell，新会话加入当前焦点窗格。
+            if crate::fbcon::pane_plus_hit(r, n, self.pane_off[p], x_px, y_px) {
+                self.focus_pane = p as u8;
+                if session_open(st.active as usize) {
+                    crate::user::set_active_session(st.active);
+                }
+                crate::log_info!("新建: 分屏窗格 {} 点了 +", p);
+                request_spawn();
+                return 1;
             }
             // 标签栏空白处或正文：聚焦该窗格（活动 tab 不变）。
             if session_open(st.active as usize)
@@ -4432,7 +4444,7 @@ impl LiveTerm {
 
     /// **可分屏窗格**（ADR-775）：没有独立全局顶栏；每扇窗格自己的标签栏贴顶 38 px，
     /// 标签栏里可并排多个 tab（VS Code 编辑器组），活动 tab 下方是该窗格正文。
-    /// `+`/`∨` 紧跟在本窗格最后一个 tab 右边；窗格号索引 `rects`。
+    /// ADR-780：`+` 紧跟在本窗格最后一个可见 tab 右边（`∨` 已删）；窗格号索引 `rects`。
     fn tiled_frame(
         &mut self,
         _active_sid: usize,
@@ -4469,6 +4481,7 @@ impl LiveTerm {
                 );
                 pos += 1;
             }
+            self.term.paint_pane_plus_off(&self.frame, r, n, off);
             self.term.paint_pane_scroll_geom_off(&self.frame, r, n, off);
             let px = r.x * CELL_W;
             let py = r.y * CELL_H;
@@ -4819,7 +4832,7 @@ impl LiveTerm {
                         self.bar_hover(prev, hv);
                     }
                 }
-                // ADR-779：`+`/`∨` 已删；单窗 ctrl_hover 保持 CTRL_NONE，不再有控件悬停重画。
+                // ADR-780：`hit_test_scrolled` 的 `+` 返回 Hit::NewTab ⇒ ctrl_of=0（悬停底色）。
                 if tiled_hover.is_none() {
                     let cid = crate::fbcon::ctrl_of(hit);
                     if cid != self.ctrl_hover {
