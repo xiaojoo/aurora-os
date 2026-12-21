@@ -677,12 +677,28 @@ fn t_tile_geom() -> bool {
         use crate::fbcon::Term;
         use crate::frame::Frame;
         match Frame::init() {
-            Ok(f) => match Term::new(&f) {
-                Some(t) => t.body_rows() == t.dims().1 as usize
-                    && t.dims().0 == 157
-                    && t.body_rows() == 39,
-                None => false,
-            },
+            Ok(f) => {
+                let fh = f.geom().1;
+                match Term::new(&f) {
+                    Some(t) => {
+                        let base = t.body_rows() == t.dims().1 as usize
+                            && t.dims().0 == 157
+                            && t.body_rows() == 39;
+                        // ADR-783：竖向滚动条背景上下撑满（顶=BAR_H、底=fh），off=0 滑块贴底、off=max 贴顶。
+                        let full = match (t.vscroll_geom(50, 39, 0), t.vscroll_geom(50, 39, 11)) {
+                            (Some(b0), Some(bt)) => {
+                                b0.y == crate::fbcon::BAR_H
+                                    && b0.y + b0.h == fh
+                                    && b0.thumb_y + b0.thumb_h == fh
+                                    && bt.thumb_y == crate::fbcon::BAR_H
+                            }
+                            _ => false,
+                        };
+                        base && full
+                    }
+                    None => false,
+                }
+            }
             Err(_) => false,
         }
     };

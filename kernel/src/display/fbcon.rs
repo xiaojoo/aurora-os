@@ -898,6 +898,9 @@ pub struct Term {
     /// 所有绘制坐标仍是**视口内**的 0 基坐标，落笔时统一加上这个原点并裁到视口内。
     ox: u64,
     oy: u64,
+    /// ADR-783：所在帧缓冲的像素高度。竖向滚动条背景要上下撑满（顶到标签栏下沿、
+    /// 底到屏幕底），不留 BODY_PAD 与底部余量间隙，故 Term 需知道整帧高度。
+    fh: u64,
 }
 
 /// ASCII 位图：95 个可打印字符（`0x20..=0x7E`）× **32 行 × 16 列**（`bit15` 最左）。
@@ -2748,7 +2751,7 @@ impl Term {
         // ADR-782：右侧多留一格（CELL_W）槽位，把竖向滚动条左移到指针尖可达范围
         // （指针尖最大 x = w-PTR_W = 1270；旧滚动条中心 1274 够不到）。1280×800 正文 157 列。
         let cols = w.saturating_sub(BODY_LEFT + VSCROLL_W + CELL_W) / CELL_W;
-        Some(Self { cols, rows, ox: BODY_LEFT, oy: BAR_H + BODY_PAD })
+        Some(Self { cols, rows, ox: BODY_LEFT, oy: BAR_H + BODY_PAD, fh: h })
     }
 
     /// 在屏幕的 `(x_cells, y_cells)` 处开一个 `cols × rows` 的**视口**（S6r）。
@@ -2762,7 +2765,7 @@ impl Term {
         {
             return None;
         }
-        Some(Self { cols, rows, ox: BODY_LEFT + x_cells * CELL_W, oy: BAR_H + BODY_PAD + y_cells * CELL_H })
+        Some(Self { cols, rows, ox: BODY_LEFT + x_cells * CELL_W, oy: BAR_H + BODY_PAD + y_cells * CELL_H, fh: h })
     }
 
     /// 在屏幕的**任意像素原点**开一个 `cols × rows` 的视口（ADR-772 平铺分屏：
@@ -2775,7 +2778,7 @@ impl Term {
         {
             return None;
         }
-        Some(Self { cols, rows, ox, oy })
+        Some(Self { cols, rows, ox, oy, fh: h })
     }
 
     /// 视口原点（像素）。窗口的标题栏/边框按这个画，调用方不再自己乘一遍格子。
@@ -2813,7 +2816,10 @@ impl Term {
         let (fw, _, _) = f.geom();
         let x0 = self.ox + self.cols * CELL_W;
         if x0 < fw && rows > 0 {
-            self.rect_abs(f, x0, self.oy, fw - x0, rows as u64 * CELL_H, BG);
+            // ADR-783：清满整条高度（顶到标签栏下沿、底到屏幕底），与 vscroll_geom 同范围。
+            let y = self.oy.saturating_sub(BODY_PAD);
+            let h = self.fh.saturating_sub(y);
+            self.rect_abs(f, x0, y, fw - x0, h, BG);
         }
     }
 
@@ -2832,15 +2838,11 @@ impl Term {
     /// 只有 `total > visible` 时返回 Some——内容没溢出视口就不画。
     pub fn vscroll_geom(&self, total: u64, visible: u64, off: u64) -> Option<VScrollBar> {
         let x = self.ox + self.cols.saturating_mul(CELL_W) + 1;
-        vscroll_bar_geom(
-            x,
-            self.oy,
-            VSCROLL_W,
-            visible.saturating_mul(CELL_H),
-            total,
-            visible,
-            off,
-        )
+        // ADR-783：轨道背景上下撑满——顶到标签栏下沿（oy-BODY_PAD=BAR_H）、底到屏幕底（fh），
+        // 不留顶部 BODY_PAD 与底部余量间隙；滑块行程也按整条高度算，off=0 贴底/off=max 贴顶。
+        let y = self.oy.saturating_sub(BODY_PAD);
+        let h = self.fh.saturating_sub(y);
+        vscroll_bar_geom(x, y, VSCROLL_W, h, total, visible, off)
     }
 
     fn draw_vscroll(&self, f: &Frame, vs: &VScrollBar) {

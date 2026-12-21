@@ -42870,3 +42870,16 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 实测：WSL `build --features live-iso` rc=0 0 warning，内核 35,050,472 字节 sha256 `948c9b2c090ab9e8fc283acbd8e0e8034e72f2ff4e348642f3e34f06359928f5`；`check` **57/57** 全 ok；AUI 文档同步 fbcon.rs **4 662 行 / 114 个 pub fn**、正文 157 列。最终 ISO `build/release/Aurora-OS-beta-20261221-vscode12.iso` 39,014,400 字节 sha256 `2ad0dafd8189e2449d21a4acc2446adfd0ca9789c6e86b7917d772b3116f0caa`（BIOS 图1+UEFI 图2）。QEMU/QMP `.scratch/qmp_v12.py`（串口 `.scratch/v12-serial.txt`）：7 次 ls 满屏 `v12-0-ls7.png` 滚动条 x≈1263 滑块贴底、放大 `v12-thumb-zoom.png` 滑块底端四角微圆；`drag(1266,520→160)` 日志 `开始拖动 x=1264 y=520 thumb=289 h=498`→`拖动结束 off=19`、`v12-1-drag-top.png` 回首行滑块贴顶且白色指针正停在滚动条上（指针可达条中心并拖动）。
 - 滚轮方向由 ok_wheel 正向+M1 负样本覆盖；QMP 拖动后注入 wheel-up 本轮未打滚轮日志（QEMU 10.2.1 左键拖动后滚轮投递不稳定，与 ADR-781 QMP 滚轮向下不可投递同源），不作方向判据，真实方向以 VMware 目视为准。
 - 未验证：VMware 内真实滚轮方向（翻转后）；分屏窗格独立滚轮；全量 test 矩阵、Miri、CI；AOCI 索引未更新（AOCI MCP 本会话不可用）。
+
+## §七十二（2026-12-21）竖向滚动条轨道背景上下撑满，消除顶/底间隙（ADR-783）
+
+- 诉求：用户 vscode12 截图红圈标出滚动条轨道顶端/底端两处露底间隙，“背景上下撑满，不要有间隙”。
+- 根因：ADR-782 轨道画在 y=oy=46、h=visible*CELL_H=741（46..787）；顶间隙 40..46（6px BODY_PAD）、底间隙 787..800（13px 余量）露 BG。
+- 改：Term 增私有字段 fh（new/at/at_px 填 f.geom().1）；vscroll_geom 轨道顶 y=oy-BODY_PAD（单窗=BAR_H=40）、高 h=fh-y（单窗=760，到屏幕底），滑块按整条高度映射（off=0 贴底 800/off=max 贴顶 40），拖动反算同几何不跳；clear_vscroll_gutter 清同范围整条高。条宽 8/条位 1263..1270/命中区/r=4 圆角/滚轮方向/157 列 39 行全不变；不新增 syscall/unsafe/顶层符号。
+- 判据：ok_full_body 扩断言 vscroll_geom(50,39,0).y==BAR_H、y+h==fh、thumb 贴底；vscroll_geom(50,39,11).thumb_y==BAR_H 贴顶。
+- 读数：framebuffer run-284/287 182/182 PASS（正文满屏=true，ELF f41dc707009c）；ps2-mouse run-285 184/184 PASS（7d9a47b1e3c7）；check 57/57；AUI 文档 fbcon 4 664 行/114 pub fn/157 列。
+- 变异证红：M1 轨道高度还原（y=oy/h=visible*CELL_H）→ run-286 正文满屏=false、t_tile_geom failed（181/182）；还原后 run-287 复绿 182/182、ELF 与 run-284 一致。
+- 交付：live-iso 内核 35,052,496B sha 5fd5dbac0311c3f8…；ISO build/release/Aurora-OS-beta-20261221-vscode13.iso 39,016,448B sha 01d9dece09d7d9db…。
+- QMP（OVMF UEFI，qmp_v13.py）：v13-0-ls7 轨道 40..800 连续铺满滑块贴底；v13-top-zoom 顶角无 6px 黑隙、v13-bottom-zoom 底角滑块 r=4 直达屏幕底无 13px 黑隙；v13-1-top 拖到顶滑块贴顶 40、首行 Aurora OS；拖回底 off=0。VMware 切 vscode13 启动到桌面单窗两标签+加号无∨。
+- 取证勘误：QMP 初版 -m 512M+SeaBIOS 启动 va res bootstrap failed（BOOT-INVALID rc=37），vscode12 同脚本同样失败⇒非代码回归；改 OVMF pflash + -m 2G -smp 4 -cpu host 后正常（VA 预留 bootstrap 依赖 UEFI 内存图）。live-iso 与 framebuffer 共用 target/debug/aurora-kernel，打包须最后构建 live-iso 立即 cp，中途 ktests/check 会覆盖成 framebuffer 档（一度误打 28MB ISO，已重建 39MB）。
+- 未验证：VMware 内满屏滚动条真实目视；分屏窗格独立滚轮（body_scroll_bar 平铺返 None，fh 对窗格为预留）；全量 test 矩阵/Miri/CI；AOCI 索引未更新（AOCI MCP 本会话不可用）。
