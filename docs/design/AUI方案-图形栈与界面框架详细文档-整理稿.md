@@ -67,7 +67,7 @@
 | 帧缓冲映射 | memmap 的 Framebuffer 物理段走 hw::MmioRegion：PAT5=WC 就绪时 `PageFlags::MMIO_WC`（写合并，用于线性显存），未就绪退回 `PageFlags::DEVICE`（PCD/UC-）；均不缓存/不可执行/不给用户态（ADR-769） | display/frame.rs:5-7 |
 | 双缓冲 | enable_double_buffer() + present();行级脏标记只搬改过的行 | frame.rs:115/128 |
 | 像素写入 | put / put_raw / put_mix(alpha 15级) / fill / get | frame.rs（**527 行**，16 个 pub fn；实测 2026-12-21） |
-| 文本控制台 | Term:字符网格8×19、标题栏、标签页、菜单、设置面板、指针、WinRect/hit_test/win_hit、默认单窗全局标签条、右键选中 tab 才分屏的可嵌套 LayoutTree（左右与上下可同时存在，split_leaf/remove_pane/layout_rects，ADR-775）、可自由拖动分隔线调整窗格比例（SplitHandle/divider_at/drag_node/paint_split_highlight，千分比 ratio 按子树最小尺寸夹紧，ADR-776）、每窗格多 tab 等宽条（pane_strip_geom/pane_tab_hit）、tab 右键分屏菜单（ctx_menu_rect/ctx_menu_hit）与右键空白标签栏/输出会话区会话弹框（pane_menu_spot/open_pop，ADR-777）、去掉单窗与窗格 `+` 与 `∨` 控件并新增标签溢出横向滚动（bar_scroll_geom/pane_strip_geom_off/pane_scroll_geom/ScrollBar，ADR-778/779）、终端正文铺满整屏并新增竖向滚动条回看（VScrollBar/vscroll_bar_geom/vscroll_off_from_thumb/redraw_window_off/redraw_pane_off，ADR-779）、正文竖向滚动条加宽为 8px 且右侧预留同宽槽位、命中区向左放宽到底（vscroll_hit_x/VSCROLL_W=8/clear_vscroll_gutter）并恢复单窗与分屏窗格 `+` 新建按钮且保持无 `∨`（BAR_PLUS_W/PANE_PLUS_W/BarLayout::plus_col/pane_plus_hit/paint_pane_plus_off，ADR-780）、鼠标滚轮回看正文（wheel_off_step 每格 3 行、正=回看 off 增/负=回最新 off 减、饱和夹紧，配合 input/mouse.rs 的 IntelliMouse 4 字节包切换与 WHEEL_DELTA 队列 take_wheel/has_wheel/inject_wheel，ADR-781）、旧扁平工具（tile_rects/tile_at/redraw_pane，ADR-770；paint_pane_tab_item/paint_pane_ctrl_geom/paint_tile_dividers，ADR-773/774 修订） | display/fbcon.rs（**4 658 行**，114 个 pub fn；2026-12-21 ADR-781 实测）(pub fn,0处unsafe) |
+| 文本控制台 | Term:字符网格8×19、标题栏、标签页、菜单、设置面板、指针、WinRect/hit_test/win_hit、默认单窗全局标签条、右键选中 tab 才分屏的可嵌套 LayoutTree（左右与上下可同时存在，split_leaf/remove_pane/layout_rects，ADR-775）、可自由拖动分隔线调整窗格比例（SplitHandle/divider_at/drag_node/paint_split_highlight，千分比 ratio 按子树最小尺寸夹紧，ADR-776）、每窗格多 tab 等宽条（pane_strip_geom/pane_tab_hit）、tab 右键分屏菜单（ctx_menu_rect/ctx_menu_hit）与右键空白标签栏/输出会话区会话弹框（pane_menu_spot/open_pop，ADR-777）、去掉单窗与窗格 `+` 与 `∨` 控件并新增标签溢出横向滚动（bar_scroll_geom/pane_strip_geom_off/pane_scroll_geom/ScrollBar，ADR-778/779）、终端正文铺满整屏并新增竖向滚动条回看（VScrollBar/vscroll_bar_geom/vscroll_off_from_thumb/redraw_window_off/redraw_pane_off，ADR-779）、正文竖向滚动条加宽为 8px 且右侧预留同宽槽位、命中区向左放宽到底（vscroll_hit_x/VSCROLL_W=8/clear_vscroll_gutter）并恢复单窗与分屏窗格 `+` 新建按钮且保持无 `∨`（BAR_PLUS_W/PANE_PLUS_W/BarLayout::plus_col/pane_plus_hit/paint_pane_plus_off，ADR-780）、鼠标滚轮回看正文（wheel_off_step 每格 3 行、饱和夹紧，配合 input/mouse.rs 的 IntelliMouse 4 字节包切换与 WHEEL_DELTA 队列 take_wheel/has_wheel/inject_wheel，ADR-781；ADR-782 方向翻转为正=回最新 off 减/负=回看 off 增、滑块四角 r=4 小圆角、滚动条左移到 x=1263..1270 使指针尖可停在条上、正文 157 列）、旧扁平工具（tile_rects/tile_at/redraw_pane，ADR-770；paint_pane_tab_item/paint_pane_ctrl_geom/paint_tile_dividers，ADR-773/774 修订） | display/fbcon.rs（**4 662 行**，114 个 pub fn；2026-12-21 ADR-782 实测）(pub fn,0处unsafe) |
 | 图形设备层 | ModeInfo、GpuKind::from_ids、Bochs/QEMU 寄存器常量 | display/gpu.rs(269行,ADR-239) |
 | 键盘 | PS/2 i8042 + IRQ1,字符环;set_ui_capture / take_ui_key | input/kbd.rs |
 | 鼠标 | PS/2 第二口 + IRQ12,3字节包;pos/buttons/take_click/take_moved;无滚轮、无 IntelliMouse 扩展包 | input/mouse.rs |
@@ -139,7 +139,7 @@ desktop.rs 32 个、editor.rs 12、lunar.rs 12、calc.rs 10、files.rs 10 ——
 ### 1.6 现状盘点的两条纪律教训
 
 - "文档里的未做会过期":docs/hardware/display/Framebuffer设计.md §2.2 写"显示域今天不在链里",而 ADR-170 早已落地:tools/aurora.py:3708 有 qmp_screendump,判定表 :12510 有"帧缓冲图案与显存对账"这一行。引用任何"未做"之前必须 grep 一遍。
-- "行数口径要写清":fbcon.rs 是 **4 658 行**（wc -l，实测 2026-12-21 ADR-781 后；原 11 186 行）,早期版本写 5087(那是 split("\n") 的口径);gpu.rs 是 269(早期版本写 270)。差 1 行不影响结论,但与"每个数写清来路"的纪律不符。
+- "行数口径要写清":fbcon.rs 是 **4 662 行**（wc -l，实测 2026-12-21 ADR-782 后；原 11 186 行）,早期版本写 5087(那是 split("\n") 的口径);gpu.rs 是 269(早期版本写 270)。差 1 行不影响结论,但与"每个数写清来路"的纪律不符。
 
 ---
 
@@ -1016,7 +1016,7 @@ assert_eq!(f.written as u64, ct.pixels());   // 自报的 == 实测的
 
 **核对为正确、不需要改的**:MAX_VMO_PAGES=16、MAX_VMOS=16、MAX_LAZY_PAGES=64、
 MAX_AS_MAP_PAGES=16、MAX_SVCS=4(`supervise.rs:11`)、MAX_STARTUP_HANDLES=16 与
-MAX_STARTUP_TRANSFERS=13(`user.rs:330/332`)、fbcon.rs **4 658 行** / 114 个 `pub fn`（实测 2026-12-21 ADR-781 后；原 11 186 行） /
+MAX_STARTUP_TRANSFERS=13(`user.rs:330/332`)、fbcon.rs **4 662 行** / 114 个 `pub fn`（实测 2026-12-21 ADR-782 后；原 11 186 行） /
 零 `unsafe`(全文唯一 `unsafe` 字样在第 20 行注释里)、gpu.rs 269 行、mm.rs 4 116 行、
 host-ui/src/main.rs 1 196 行、photos.rs 188 行、12 个纯逻辑模块合计 5 382 行、theme.slint 56 行、
 components 35 个 / 2 026 行、apps 17 个 / 4 671 行、apps/settings 23 个 / 3 380 行、

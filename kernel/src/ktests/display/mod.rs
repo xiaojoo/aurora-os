@@ -610,8 +610,8 @@ fn t_tile_geom() -> bool {
         && menu_rect(160, 0b11, 3).0 == 61;
     // ⑪ ADR-779/780：正文竖向滚动条几何——50 行 > 39 行视口才出现（8px 宽）；off=0 滑块贴底，
     // off=max 贴顶；滑块顶缘反算回滚行数往返一致；内容未溢出不出现。
-    // ADR-780 命中区：1280 屏上指针尖被钳在 x<=1270，位于 1271..1279 滚动条左侧；
-    // 1265/1270 必须命中，1240 与屏外 1280 不命中。
+    // ADR-782 命中区：滚动条左移到 x=1263..1270（中心 1267），指针尖最大 x=1270 可停在条上；
+    // 1263/1266/1270 必须命中，远左 1230 与屏外 1280 不命中；条中心须在指针可达范围内。
     let ok_vscroll = match vscroll_bar_geom(100, 50, VSCROLL_W, 703, 50, 39, 0) {
         Some(b) => {
             b.max_off == 11 && b.w == 8 && b.h == 703 && b.thumb_h >= 16 && b.thumb_h < 703
@@ -624,12 +624,14 @@ fn t_tile_geom() -> bool {
         .map(|b| vscroll_off_from_thumb(&b, b.thumb_y) == 5)
         .unwrap_or(false)
         && vscroll_bar_geom(100, 50, VSCROLL_W, 703, 39, 39, 0).is_none()
-        && vscroll_bar_geom(1271, 46, VSCROLL_W, 39 * 19, 50, 39, 0)
+        && vscroll_bar_geom(1263, 46, VSCROLL_W, 39 * 19, 50, 39, 0)
             .map(|b| {
                 vscroll_hit_x(&b, 1280, 1270)
-                    && vscroll_hit_x(&b, 1280, 1265)
-                    && !vscroll_hit_x(&b, 1280, 1240)
+                    && vscroll_hit_x(&b, 1280, 1266)
+                    && vscroll_hit_x(&b, 1280, 1263)
+                    && !vscroll_hit_x(&b, 1280, 1230)
                     && !vscroll_hit_x(&b, 1280, 1280)
+                    && b.x + b.w / 2 <= 1270
             })
             .unwrap_or(false);
     // ⑩ ADR-778：外层面板圆角必须按当前底像素混合（旧版把四角硬混到 BG=#0C0C0C ⇒ 黑残角）。
@@ -677,18 +679,18 @@ fn t_tile_geom() -> bool {
         match Frame::init() {
             Ok(f) => match Term::new(&f) {
                 Some(t) => t.body_rows() == t.dims().1 as usize
-                    && t.dims().0 == 158
+                    && t.dims().0 == 157
                     && t.body_rows() == 39,
                 None => false,
             },
             Err(_) => false,
         }
     };
-    // ADR-781：滚轮步进——每格 3 行、向上回看/向下回最新、两端饱和夹紧、零不动。
-    let ok_wheel = crate::fbcon::wheel_off_step(0, 19, 1) == 3
-        && crate::fbcon::wheel_off_step(3, 19, -1) == 0
-        && crate::fbcon::wheel_off_step(18, 19, 2) == 19
-        && crate::fbcon::wheel_off_step(1, 19, -3) == 0
+    // ADR-781/782：滚轮步进——每格 3 行；ADR-782 方向翻转：正=回最新(off 减)/负=回看(off 增)、两端饱和夹紧、零不动。
+    let ok_wheel = crate::fbcon::wheel_off_step(0, 19, -1) == 3
+        && crate::fbcon::wheel_off_step(3, 19, 1) == 0
+        && crate::fbcon::wheel_off_step(18, 19, -2) == 19
+        && crate::fbcon::wheel_off_step(1, 19, 3) == 0
         && crate::fbcon::wheel_off_step(7, 19, 0) == 7;
     // ⑧ ADR-776：分隔线命中（±4px）、拖动改比例、嵌套夹紧与切分保留比例。
     let mut ok_div_hit = false;

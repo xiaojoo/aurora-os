@@ -1671,16 +1671,17 @@ pub fn vscroll_hit_x(bar: &VScrollBar, fw_px: u64, x_px: u64) -> bool {
     x_px >= x0 && x_px < x1
 }
 
-/// ADR-781：滚轮 → 正文回滚行数（纯函数，可测）。每格滚 3 行；
-/// `wheel > 0` = 向上滚（回看历史，off 增大），`wheel < 0` = 向下滚（回最新，off 减小）；
-/// 两端饱和夹紧到 `0..=max_off`，不绕回；`wheel == 0` 不动。
+/// ADR-781/782：滚轮 → 正文回滚行数（纯函数，可测）。每格滚 3 行；
+/// ADR-782 方向翻转（真实硬件实测反向）：`wheel > 0` = 向下滚（回最新，off 减小），
+/// `wheel < 0` = 向上滚（回看历史，off 增大）；两端饱和夹紧到 `0..=max_off`，不绕回；
+/// `wheel == 0` 不动。
 pub fn wheel_off_step(off: u64, max_off: u64, wheel: i32) -> u64 {
     const LINES_PER_NOTCH: u64 = 3;
     let steps = (wheel.unsigned_abs() as u64).saturating_mul(LINES_PER_NOTCH);
     if wheel > 0 {
-        off.saturating_add(steps).min(max_off)
-    } else {
         off.saturating_sub(steps)
+    } else {
+        off.saturating_add(steps).min(max_off)
     }
 }
 
@@ -2744,7 +2745,9 @@ impl Term {
             return None;
         }
         let rows = (h - BAR_H - BODY_PAD) / CELL_H;
-        let cols = w.saturating_sub(BODY_LEFT + VSCROLL_W) / CELL_W;
+        // ADR-782：右侧多留一格（CELL_W）槽位，把竖向滚动条左移到指针尖可达范围
+        // （指针尖最大 x = w-PTR_W = 1270；旧滚动条中心 1274 够不到）。1280×800 正文 157 列。
+        let cols = w.saturating_sub(BODY_LEFT + VSCROLL_W + CELL_W) / CELL_W;
         Some(Self { cols, rows, ox: BODY_LEFT, oy: BAR_H + BODY_PAD })
     }
 
@@ -2845,7 +2848,8 @@ impl Term {
             return;
         }
         self.rect_abs(f, vs.x, vs.y, vs.w, vs.h, SCROLL_TRACK);
-        self.rect_abs(f, vs.x, vs.thumb_y, vs.w, vs.thumb_h, SCROLL_THUMB);
+        // ADR-782：滑块四角小圆角（r=4，相对高滑块只是四角微圆），角像素混入轨道底色。
+        self.rounded_rect_abs(f, vs.x, vs.thumb_y, vs.w, vs.thumb_h, SCROLL_THUMB, SCROLL_TRACK, 4);
     }
 
     pub fn frozen() -> bool {
