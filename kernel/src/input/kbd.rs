@@ -158,6 +158,31 @@ pub fn take_ui_key() -> Option<u8> {
     }
 }
 
+/// ADR-786：终端快捷键旁路（Ctrl+C=0x03 / Ctrl+V=0x16 / Ctrl+X=0x18）。
+/// 终端 UI 每拍同步 `SHORTCUT_EN`；开着时这三键落进 `SHORTCUT` 单槽，由 UI 取走
+/// 决定"当复制/粘贴/剪切用"还是"透传回控制台环"（无选区 Ctrl+C 仍要送 shell SIGINT）。
+static SHORTCUT: AtomicU8 = AtomicU8::new(0);
+static SHORTCUT_EN: AtomicBool = AtomicBool::new(false);
+
+/// 开关"Ctrl+C/V/X 归 UI"。只切**归属**，不改解码（与 `set_ui_capture` 同一形状）。
+pub fn set_shortcut_capture(on: bool) {
+    SHORTCUT_EN.store(on, Ordering::Relaxed);
+}
+
+/// 纯判定：捕获开着且字符是 Ctrl+C/V/X。ISR 与用例共用这一个函数。
+#[inline]
+pub fn shortcut_claims(on: bool, c: u8) -> bool {
+    on && (c == 0x03 || c == 0x16 || c == 0x18)
+}
+
+/// 取走一个 UI 快捷键（UI 每拍看一眼）。
+pub fn take_shortcut() -> Option<u8> {
+    match SHORTCUT.swap(0, Ordering::AcqRel) {
+        0 => None,
+        k => Some(k),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
     /// `0xE0` 前缀本身：只置状态，不出字符
@@ -275,6 +300,13 @@ pub fn feed_scancode(sc: u8) {
 let prev = EXT.load(Ordering::Relaxed);
 let (now_ext, code) = step(prev, sc);
 EXT.store(now_ext, Ordering::Relaxed);
+// ADR-786：Ctrl 修饰键状态。左 Ctrl = 0x1D 按下 / 0x9D 松开；右 Ctrl = E0 1D / E0 9D，
+// 低 7 位同为 0x1D。必须在这里按**原始 sc** 看：扩展前缀那拍已被 `step` 消费，
+// 归类（Unmapped / ExtTail / Break）保持不变，所以分账等式不受影响。
+// 此前 `CTRL` 只被读、从未被写 ⇒ 真实键盘的 Ctrl+C 永远是 'c'(0x63)，到不了 0x03。
+if sc & 0x7F == 0x1D {
+    CTRL.store(sc & 0x80 == 0, Ordering::Relaxed);
+}
 // **分账**：一个字节只落进一格，于是 `字节 = 入环 + 丢弃 + break + 扩展 + 吞掉 + 不映射`
 // 是一条宿主机能独立复算的闭合判据；缺任何一格，等式就先在那一格上咬人。
 // 这一格只问 `code`，**不再自己判 bit7**——否则解码器错了也量不出来。
@@ -303,6 +335,12 @@ match code {
         // S6q：Ctrl 按着就把字母压成控制码（Ctrl+C = 0x03）。账目不变：
         // 这个字节仍然只落进"入环"这一格，只是入环的**值**是控制码。
         let c = apply_ctrl(CTRL.load(Ordering::Relaxed), c);
+        // ADR-786：Ctrl+C/V/X 归终端 UI（复制/粘贴/剪切）；不归 UI 时照旧走控制台环。
+        if shortcut_claims(SHORTCUT_EN.load(Ordering::Relaxed), c) {
+            SHORTCUT.store(c, Ordering::Release);
+            SWALLOWED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         // **ADR-534**：走抽出来的纯函数（用例与 ISR 同一个判定）。
         if capture_claims(CAPTURE.load(Ordering::Relaxed), c) {
             // 模态捕获：Esc / Enter 交给 UI，**不进环**。账目仍记在"吞掉"（没变成字符）。

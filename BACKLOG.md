@@ -42906,3 +42906,18 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - QMP（OVMF，qmp_v15.py）：v15-0-ls7 原始像素 y=300/700 行 x=1259..1261=0C0C0C、1262..1266=1B1B1B、1267..1274=6A6A6A、1275..1279=1B1B1B（左右各 5px 严格居中、轨道带铺到最右像素）；滑块顶角行 y=289: 35 64 6a×4 64 35、y=290: 64 6a×6 64、y=291 起全 6a（0x35=53/0x64=100 与 CORNER_AA2=[5,14] 吻合）→ r=2 小圆角成立；底角 y=798/799 对称；拖到顶 v15-1-top y=40 起贴顶（y=39 仍标签栏 333333）、串口 开始拖动 x=1270 y=520 thumb=289 h=511→off=19，拖回底 开始拖动 x=1270 y=100 thumb=40 h=511→off=0、v15-2-bottom 与 v15-0-ls7 一致；放大 v15-thumb-zoom.png 可见左右各 5px 等宽。注：中途自写 PPM 解析器漏读 maxval 导致误判 1px 错位/混色，换完整解析器后确认为解析器 bug，镜像本身干净。
 - VMware 切 vscode15 启动到桌面单窗两标签+加号无∨。
 - 未验证：VMware 内满屏滚动条真实目视；分屏窗格独立滚轮；全量 test 矩阵/Miri/CI；AOCI 索引未更新（AOCI MCP 本会话不可用）。
+
+
+## §七十五（2026-12-21）正文内容区鼠标选区（拖选/双击整行/三击全选）与复制粘贴剪切接入内核剪贴板（ADR-786）
+
+- 诉求：用户要求正文内容区支持鼠标左键拖选、双击选整行、三击全选；内容右键菜单加「复制 Ctrl+C / 粘贴 Ctrl+V / 剪切 Ctrl+X」，键盘 Ctrl+C/V/X 也可用；选区半透明蓝叠加，复制入内核剪贴板，粘贴注入当前会话输入环。
+- 改（fbcon.rs）：新增 Sel{r0,c0,r1,c1} 半开线性阅读序语义与 sel_row_span（单行 r0==r1 取 [c0,c1)，空选 None）、sel_line 整行、sel_all 可见视口全行（含末行）、全局 VIEW_SEL 按会话绑定、redraw_body_off 末尾 paint_sel 半透明蓝叠加；4 KiB 静态 AtomicU8 剪贴板环（零新增 unsafe）与 clip_copy_view（行尾空格裁掉、行间 \n、尾哨兵行不产生尾换行）；MENU_MAX_ROWS=12 菜单几何。
+- 改（kbd.rs）：新增 SHORTCUT/SHORTCUT_EN/set_shortcut_capture/shortcut_claims/take_shortcut，捕获开时 Ctrl+C/V/X(0x03/0x16/0x18) 落 SHORTCUT 不进环；并修预存 bug——feed_scancode 按 sc&0x7F==0x1D 跟踪左右 Ctrl 写 CTRL（此前只读不写，真实键盘 Ctrl+C 永远得到 'c'）。
+- 改（main.rs）：LiveTerm 新增 pop_body/sel/sel_anchor/click_n/paste_pos/paste_on/seen_content；sel_press 单击/双击(整行)/三击(全选)判定与 sel_drag_step 拖动；正文右键 open_pop 设 pop_body=true 追加 0x13 复制/0x14 粘贴/0x15 剪切；menu_state 按 sel.is_some() 置灰；剪切=复制并取消选区（不删屏字）；无选区 Ctrl+C/X 透传 shell；粘贴泵逐拍 inject_char（\n→0x0D）；内容/切会话/切 tab/回滚/分屏时选区作废。
+- 交互测试抓到并修：首版 repaint() 用 self.sig.1 判“内容变了⇒drop_sel”，而 open_pop→invalidate() 把 sig 全清 MAX，于是右键开菜单就把选区清掉（QMP v16b 首轮实测菜单复制 0 字节、复制/剪切置灰、高亮消失）；改为独立 seen_content=(sid,total,tabs) 基线，invalidate 不再影响它，只有真实内容/会话/tab 变化才 drop_sel 并置 sig.1=MAX 整屏重画；选区保留后开/关菜单的整窗重画经 redraw_body_off 自动带上蓝色高亮。
+- 判据：ktests t_tile_geom ok_sel（sel_row_span 线性语义四行断言、sel_line(4)、sel_all(39) 首末行、空选 None）与 ok_clip（正文拷贝、行间换行、裁尾空格、尾哨兵行、剪贴板字节）→ 选区=true 剪贴=true；t_input_grab_scancode_chain 新增 grab2-sc（Ctrl跟踪 / 快捷键旁路 / 纯判定，Ctrl跟踪=true 快捷键旁路=true 纯判定=true）。
+- 读数：修复 seen_content 前 framebuffer run-305 182/182、ps2-mouse run-306 184/184、framebuffer,ps2-kbd run-307/308 185/186、fbcon-live run-309 186/187（后两档唯一红 t_kbd_inject 为该组合档既有预存红行，非本次引入）；最终树 framebuffer run-315 182/182 PASS（ELF 3157e6f34e5b）、ps2-mouse run-316 184/184 PASS（ELF e4533fd715e6）；check 57/57（/tmp/check786b.log）；AUI 文档 fbcon 5 029 行/131 pub fn 同步。
+- 变异证红（WSL 副本，还原 sha 核对一致）：M1 run-310 sel_row_span 退回 row>=sel.r1 → 选区=false 剪贴=false；M2 run-311 paint_sel 起始行 +rows 不画高亮 → 选区=false 剪贴=true；M3 run-312 去掉 clip_trim_spaces → 选区=true 剪贴=false；M4 run-313 shortcut_claims 只认 0x03 → 纯判定=false；M5 run-314 删 CTRL 跟踪 → Ctrl跟踪=false 快捷键旁路=false。
+- QMP（OVMF q35 KVM；qmp_v16_probe/a/b.py，截图 v16a-*/v16b-*）：v16a 拖选高亮、双击 row10 得 Sel{10,0..11,0}、三击 row6 得 Sel{0,0..39,0} 全屏蓝底含末行、Ctrl+X 79 字节；v16b 修复后重跑：拖选 README.TXT 19 → Ctrl+C 13 字节、Ctrl+V 13 字节屏幕提示符后出现该串；拖选 row4 右键开菜单 v16b-3 高亮仍在且三项全亮，点「复制」10 字节（0xa6/0xa7）、点「粘贴」10 字节（0xab/0xac 屏幕出现 WELCOME.TX）、另拖选 row5 右键点「剪切」4 字节且高亮消失（0xb4/0xb5, v16b-6）、无选区 Ctrl+C 透传 shell ok=true（0xb6）。
+- 交付：live-iso 0 警告，内核 35,257,000 B sha256 95034e455b33cb099e9c70499ac5731a630f61cce5d6237103b52f6051e7860d；ISO build/release/Aurora-OS-beta-20261221-vscode16.iso 39,221,248 B sha256 b158965379f75a170a6f6e7ec7c88c82f823bbabd6bb3185aa98b3a3d38a17db。
+- 未做/未验证：分屏窗格与浮窗内选区/剪贴菜单未实现（pop_body=false）；滚动历史 body_off>0 时选区作废；剪切不删屏字；VMware 目视、真实 PS/2 物理键鼠、全量 test 矩阵、Miri/CI 未验证；AOCI 索引未更新（AOCI MCP 本会话不可用）。

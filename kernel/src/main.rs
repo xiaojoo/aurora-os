@@ -2873,6 +2873,24 @@ struct LiveTerm {
     pop_ax: u64,
     pop_ay: u64,
     pop_hover: Option<u8>,
+    /// ADR-786：右键会话菜单是否从正文/内容区打开（是 ⇒ 末尾追加 复制/粘贴/剪切 三项）。
+    pop_body: bool,
+    /// ADR-786：单窗正文选区（视图格坐标）；内容/会话/回滚/分屏变化即作废。
+    sel: Option<crate::fbcon::Sel>,
+    /// ADR-786：左键按住拖动选区的锚点格 `(row, col)`。
+    sel_anchor: Option<(u64, u64)>,
+    /// ADR-786：选区有效期内最近一次真实内容签名 `(sid, mirror_total, tabs)`。
+    /// 与 `self.sig` 分开记账：`invalidate()` 会把 `sig` 清成 MAX（右键弹框也会走它），
+    /// 若拿 `sig` 判"内容变了"，一开菜单选区就被误清（实测菜单「复制」拿 0 字节）。
+    seen_content: (u8, usize, u64),
+    /// ADR-786：连击判定 `(上一击节拍, 行, 列, 次数 1..=3)`（约 32 拍≈0.5 s 内同一格连击累加）。
+    #[cfg(feature = "ps2-mouse")]
+    click_n: (usize, u64, u64, u8),
+    /// ADR-786：粘贴泵——剪贴板字节逐步注入键盘环（环满则下一拍续喂，不丢字节）。
+    #[cfg(feature = "ps2-kbd")]
+    paste_pos: usize,
+    #[cfg(feature = "ps2-kbd")]
+    paste_on: bool,
     /// ADR-776：正在拖动的分屏分隔线句柄（左键按住期间有效；松开/取消/删窗格时清空）。
     split_drag: Option<crate::fbcon::SplitHandle>,
     /// ADR-778：单窗全局标签条的横向滚动偏移（第一个可见 tab 序号）；溢出时才有非零值。
@@ -3010,6 +3028,16 @@ impl LiveTerm {
             pop_ax: 0,
             pop_ay: 0,
             pop_hover: None,
+            pop_body: false,
+            sel: None,
+            sel_anchor: None,
+            seen_content: (u8::MAX, usize::MAX, 0),
+            #[cfg(feature = "ps2-mouse")]
+            click_n: (usize::MAX, 0, 0, 0),
+            #[cfg(feature = "ps2-kbd")]
+            paste_pos: 0,
+            #[cfg(feature = "ps2-kbd")]
+            paste_on: false,
             split_drag: None,
             tab_off: 0,
             pane_off: [0; crate::serial::SESSIONS],
@@ -3033,11 +3061,12 @@ impl LiveTerm {
     /// **内容重画**：只在正文真的变了的时候写像素。结尾一定走一次 `tick()`——
     /// 整窗重画会把指针与光标擦掉，不立刻补就会缺半拍。
     /// 执行一行（鼠标点击与 Enter 共用）。行号按 `menu_state()` 现算的动作表解释。
-    fn menu_run(&mut self, row: u8) {
+    fn menu_run(&mut self, row: u8) -> bool {
         let (_, act, n) = self.menu_state();
         if row as usize >= n {
-            return;
+            return false;
         }
+        let mut redraw = false;
         match act[row as usize] {
             s if (s as usize) < crate::serial::SESSIONS => {
                 self.focus_session(s as usize);
@@ -3048,8 +3077,24 @@ impl LiveTerm {
                 request_spawn();
             }
             0x12 => self.settings_open(),
+            // ADR-786：正文右键菜单的剪贴三项。
+            0x13 => {
+                let got = self.sel_copy();
+                crate::log_info!("会话菜单: 复制 {} 字节", got);
+            }
+            0x14 => {
+                #[cfg(feature = "ps2-kbd")]
+                self.paste_begin();
+            }
+            0x15 => {
+                let got = self.sel_copy();
+                self.drop_sel();
+                crate::log_info!("会话菜单: 剪切 {} 字节（复制并取消选区）", got);
+                redraw = true;
+            }
             _ => {}
         }
+        redraw
     }
 
     // ------------------------------------------------------------ S20：设置页
@@ -3150,6 +3195,7 @@ impl LiveTerm {
         #[cfg(feature = "ps2-kbd")]
         {
             crate::kbd::set_ui_capture(true);
+            crate::kbd::set_shortcut_capture(false);
             if let Some(b) = crate::kbd::take_ui_key() {
                 if b == 0x1B {
                     self.settings_close(false);
@@ -3202,6 +3248,7 @@ impl LiveTerm {
                 self.menu_hover = None;
                 self.pop_open = false;
                 self.pop_hover = None;
+                self.pop_body = false;
                 if was_pop { self.pop_erase(); } else { self.menu_erase(); }
                 crate::log_info!("菜单: Esc ⇒ 关");
             }
@@ -3214,7 +3261,13 @@ impl LiveTerm {
                 self.pop_hover = None;
                 if was_pop { self.pop_erase(); } else { self.menu_erase(); }
                 crate::log_info!("菜单: Enter 行={}", row);
-                self.menu_run(row);
+                let need = self.menu_run(row);
+                self.pop_body = false;
+                if need {
+                    // ADR-786：剪切清掉选区后，把高亮擦掉的那一块重画回最新。
+                    self.sync_sel();
+                    self.pop_erase();
+                }
             }
             k => {
                 let n = self.menu_state().2 as u8;
@@ -3501,6 +3554,178 @@ impl LiveTerm {
         true
     }
 
+    /// ADR-786：把当前选区写给绘制层（分屏/回滚/最小化时不发高亮，免得画到别的窗格里）。
+    fn sync_sel(&mut self) {
+        let (sid, _, _, chrome) = self.layout();
+        let s = if self.split_on || self.body_off != 0 || chrome == crate::fbcon::Chrome::Minimized {
+            None
+        } else {
+            self.sel
+        };
+        crate::fbcon::set_view_sel(sid, s);
+    }
+
+    /// ADR-786：作废选区（内容/会话/回滚/布局变了）。返回此前是否真有选区。
+    fn drop_sel(&mut self) -> bool {
+        let had = self.sel.is_some() || crate::fbcon::any_sel();
+        self.sel = None;
+        self.sel_anchor = None;
+        self.sync_sel();
+        had
+    }
+
+    /// ADR-786：复制当前选区到内核剪贴板，返回复制的字节数（0=无选区）。
+    fn sel_copy(&mut self) -> usize {
+        let Some(sel) = self.sel else { return 0 };
+        let (sid, _, _, _) = self.layout();
+        let rows = self.term.body_rows();
+        let cols = self.term.dims().0;
+        let n = crate::fbcon::clip_copy_view(sid, rows, cols, self.body_off, &sel);
+        crate::log_info!(
+            "剪贴板: 复制 {} 字节 选区=({},{})..({},{})",
+            n, sel.r0, sel.c0, sel.r1, sel.c1
+        );
+        n
+    }
+
+    /// ADR-786：开始粘贴剪贴板到当前会话（`\n`→回车 CR；环满由 `paste_pump` 下一拍续喂）。
+    #[cfg(feature = "ps2-kbd")]
+    fn paste_begin(&mut self) {
+        let total = crate::fbcon::clip_len();
+        if total == 0 {
+            crate::log_info!("剪贴板: 空 ⇒ 粘贴无动作");
+            return;
+        }
+        self.paste_pos = 0;
+        self.paste_on = true;
+        crate::log_info!("剪贴板: 开始粘贴 字节={}", total);
+        self.paste_pump();
+    }
+
+    /// ADR-786：把剪贴板剩余字节喂进键盘环；环满就停，下一拍继续（不丢字节，不等锁）。
+    #[cfg(feature = "ps2-kbd")]
+    fn paste_pump(&mut self) {
+        if !self.paste_on {
+            return;
+        }
+        let total = crate::fbcon::clip_len();
+        while self.paste_pos < total {
+            let b = crate::fbcon::clip_byte(self.paste_pos);
+            let ch = if b == b'\n' { 0x0D } else { b };
+            if !crate::kbd::inject_char(ch) {
+                return;
+            }
+            self.paste_pos += 1;
+        }
+        self.paste_on = false;
+        crate::log_info!("剪贴板: 粘贴完成 字节={}", self.paste_pos);
+    }
+
+    /// ADR-786：键盘快捷键 Ctrl+C/V/X。返回 true 表示选区/画面变了，需要整窗重画。
+    #[cfg(feature = "ps2-kbd")]
+    fn shortcut_key(&mut self, k: u8) -> bool {
+        match k {
+            0x03 => {
+                if self.sel.is_some() {
+                    let n = self.sel_copy();
+                    crate::log_info!("快捷键: Ctrl+C 复制 {} 字节（不送 shell）", n);
+                } else {
+                    let ok = crate::kbd::inject_char(0x03);
+                    crate::log_info!("快捷键: Ctrl+C 无选区 ⇒ 透传 shell ok={}", ok);
+                }
+                false
+            }
+            0x16 => {
+                self.paste_begin();
+                false
+            }
+            0x18 => {
+                if self.sel.is_some() {
+                    let n = self.sel_copy();
+                    self.drop_sel();
+                    crate::log_info!("快捷键: Ctrl+X 剪切 {} 字节（复制并取消选区）", n);
+                    true
+                } else {
+                    let ok = crate::kbd::inject_char(0x18);
+                    crate::log_info!("快捷键: Ctrl+X 无选区 ⇒ 透传 shell ok={}", ok);
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// ADR-786：屏幕像素 → 单窗正文格 `(row, col)`；在正文视口外（标签栏/滚动条/留白）返回 None。
+    fn body_cell_at(&self, x: u64, y: u64) -> Option<(u64, u64)> {
+        let (ox, oy) = self.term.origin();
+        let (cols, rows) = self.term.dims();
+        if x < ox || y < oy {
+            return None;
+        }
+        let (c, r) = ((x - ox) / crate::fbcon::CELL_W, (y - oy) / crate::fbcon::CELL_H);
+        if c < cols && r < rows { Some((r, c)) } else { None }
+    }
+
+    /// ADR-786：拖动中的指针夹到正文最近一格（拖出正文外仍能选到行尾/末行）。
+    #[cfg(feature = "ps2-mouse")]
+    fn body_cell_clamped(&self, px: i32, py: i32) -> Option<(u64, u64)> {
+        let (ox, oy) = self.term.origin();
+        let (cols, rows) = self.term.dims();
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        let dx = (px.max(0) as u64).saturating_sub(ox).min(cols * crate::fbcon::CELL_W - 1);
+        let dy = (py.max(0) as u64).saturating_sub(oy).min(rows * crate::fbcon::CELL_H - 1);
+        Some((dy / crate::fbcon::CELL_H, dx / crate::fbcon::CELL_W))
+    }
+
+    /// ADR-786：左键按下正文格：1 击起锚（清旧选区），2 击选整行，3 击全选（32 拍内同格累加）。
+    #[cfg(feature = "ps2-mouse")]
+    fn sel_press(&mut self, row: u64, col: u64, tick: usize) {
+        let (t0, r0, c0, n0) = self.click_n;
+        let cnt = if tick.wrapping_sub(t0) <= 32 && (row, col) == (r0, c0) {
+            (n0 + 1).min(3)
+        } else {
+            1
+        };
+        self.click_n = (tick, row, col, cnt);
+        let (cols, rows) = self.term.dims();
+        self.sel = match cnt {
+            2 => Some(crate::fbcon::sel_line(row, cols)),
+            3 => Some(crate::fbcon::sel_all(rows, cols)),
+            _ => None,
+        };
+        self.sel_anchor = if cnt == 1 { Some((row, col)) } else { None };
+        self.sync_sel();
+        crate::log_info!(
+            "选区: 点击 row={} col={} 连击={} 选中={:?}",
+            row, col, cnt, self.sel
+        );
+    }
+
+    /// ADR-786：按住拖动正文选区：每拍按指针当前格重算（与锚点同格=未选出）；松开收尾。
+    /// 按住期间返回 true（吞掉这一拍的其余处理，与正文滚动条拖动同一形状）。
+    #[cfg(feature = "ps2-mouse")]
+    fn sel_drag_step(&mut self) -> bool {
+        let Some((ar, ac)) = self.sel_anchor else { return false };
+        if crate::mouse::buttons() & 0x01 == 0 {
+            self.sel_anchor = None;
+            crate::log_info!("选区: 拖动结束 选中={:?}", self.sel);
+            return false;
+        }
+        let (px, py) = crate::mouse::pos();
+        let Some((fr, fc)) = self.body_cell_clamped(px, py) else { return true };
+        let (cols, rows) = self.term.dims();
+        let s = crate::fbcon::sel_normalize(ar, ac, fr, fc, rows, cols);
+        if s != self.sel {
+            self.sel = s;
+            self.sync_sel();
+            self.redraw_body_scrolled();
+            crate::log_info!("选区: 拖动到 row={} col={} 选中={:?}", fr, fc, self.sel);
+        }
+        true
+    }
+
     /// ADR-779：单窗正文竖向滚动条的当前几何（分屏窗格不在此路径；正文未溢出返回 None）。
     #[cfg(feature = "ps2-mouse")]
     fn body_scroll_bar(&self) -> Option<crate::fbcon::VScrollBar> {
@@ -3536,6 +3761,8 @@ impl LiveTerm {
     fn redraw_body_scrolled(&mut self) {
         #[cfg(feature = "ps2-mouse")]
         self.ptr_erase();
+        // ADR-786：选区高亮跟着整窗重画走（同步全局选区再画）。
+        self.sync_sel();
         let rows = self.term.body_rows();
         let (sid, tabs, active, chrome) = self.layout();
         let (cc, cr) = self.tabbed_frame(false, sid, tabs, active, chrome, rows);
@@ -3559,6 +3786,8 @@ impl LiveTerm {
         let off = crate::fbcon::vscroll_off_from_thumb(&bar, desired);
         if off != self.body_off {
             self.body_off = off;
+            // ADR-786：回滚后视图行号不再对应原选区 ⇒ 作废。
+            self.drop_sel();
             self.redraw_body_scrolled();
         }
     }
@@ -3593,6 +3822,8 @@ impl LiveTerm {
             return false;
         }
         self.body_off = off;
+        // ADR-786：回滚后视图行号不再对应原选区 ⇒ 作废。
+        self.drop_sel();
         crate::log_info!("正文滚动: 滚轮 {} off={}", d, off);
         self.redraw_body_scrolled();
         true
@@ -3639,6 +3870,20 @@ impl LiveTerm {
         rows[n] = MenuRow { label: "设置", hint: "", dim: false };
         act[n] = 0x12;
         n += 1;
+        // ADR-786：从正文/内容区右键打开的会话菜单，末尾追加 复制 / 粘贴 / 剪切。
+        if self.pop_body {
+            let has_sel = self.sel.is_some();
+            let has_clip = crate::fbcon::clip_len() > 0;
+            rows[n] = MenuRow { label: "复制", hint: "Ctrl+C", dim: !has_sel };
+            act[n] = 0x13;
+            n += 1;
+            rows[n] = MenuRow { label: "粘贴", hint: "Ctrl+V", dim: !has_clip };
+            act[n] = 0x14;
+            n += 1;
+            rows[n] = MenuRow { label: "剪切", hint: "Ctrl+X", dim: !has_sel };
+            act[n] = 0x15;
+            n += 1;
+        }
         (rows, act, n)
     }
 
@@ -3647,6 +3892,11 @@ impl LiveTerm {
         // S12：先把指针 restore 回来再重画面板——否则指针在条里时，面板重画不覆盖条，残影留着。
         #[cfg(feature = "ps2-mouse")]
         self.ptr_erase();
+        // ADR-786：选区高亮在场时不能只按列段回铺（会把蓝底擦掉）⇒ 走整窗重画那条路。
+        if crate::fbcon::any_sel() {
+            self.pop_erase();
+            return;
+        }
         // 平铺分屏：面板盖住的是多个窗格，旧单窗 `redraw_rows_range` 会把别的窗格写花；
         // 直接按当前分屏整帧重画回离屏 buffer（不 present，交给调用方这一拍统一上屏）。
         {
@@ -3825,11 +4075,14 @@ impl LiveTerm {
         self.split_drag = None;
         self.pop_open = false;
         self.pop_hover = None;
+        self.pop_body = false;
         self.split_on = false;
         self.split_tree = crate::fbcon::LayoutTree::empty();
         self.panes = [PaneState::empty(); crate::serial::SESSIONS];
         self.focus_pane = 0;
         self.pending_split = None;
+        // ADR-786：单窗选区在分屏布局里没有意义，取消分屏/失败回退时一并作废。
+        self.drop_sel();
     }
 
     fn pane_of(&self, slot: usize) -> Option<u8> {
@@ -4076,6 +4329,8 @@ impl LiveTerm {
             self.split_tree = crate::fbcon::LayoutTree::one_pane(0);
             self.split_on = true;
             self.focus_pane = 0;
+            self.pop_body = false;
+            self.drop_sel();
         }
         let Some(p) = self.pane_of(slot) else {
             if !was_on { self.reset_split_state(); }
@@ -4163,6 +4418,7 @@ impl LiveTerm {
         self.menu_hover = None;
         self.pop_open = false;
         self.pop_hover = None;
+        self.pop_body = false;
         self.ctx_open = true;
         self.ctx_tab = slot;
         self.ctx_ax = ax;
@@ -4173,7 +4429,8 @@ impl LiveTerm {
     }
 
     /// ADR-777：右键空白 tab 栏/输出会话区弹出会话菜单（列表现算，锚在点击像素处）。
-    fn open_pop(&mut self, ax: u64, ay: u64, pane: Option<usize>) {
+    /// ADR-786：`body=true` 表示从正文内容区打开，菜单末尾追加 复制/粘贴/剪切。
+    fn open_pop(&mut self, ax: u64, ay: u64, pane: Option<usize>, body: bool) {
         self.menu = false;
         self.menu_hover = None;
         self.ctx_open = false;
@@ -4182,6 +4439,7 @@ impl LiveTerm {
         self.pop_ax = ax;
         self.pop_ay = ay;
         self.pop_hover = None;
+        self.pop_body = body;
         if let Some(p) = pane {
             self.focus_pane = p as u8;
             let st = self.panes[p];
@@ -4311,13 +4569,14 @@ impl LiveTerm {
                 }
                 let n = st.tabs.count_ones() as u64;
                 if crate::fbcon::pane_menu_spot_off(r, n, self.pane_off[p], x, y) {
-                    self.open_pop(x, y, Some(p));
+                    self.open_pop(x, y, Some(p), false);
                     return true;
                 }
             }
             if self.pop_open || self.ctx_open {
                 self.pop_open = false;
                 self.pop_hover = None;
+                self.pop_body = false;
                 self.ctx_open = false;
                 self.ctx_hover = None;
                 self.invalidate();
@@ -4328,12 +4587,21 @@ impl LiveTerm {
         }
         let (fw, fh, _) = self.frame.geom();
         if x < fw && y < fh {
-            self.open_pop(x, y, None);
+            // ADR-786：右键落在正文内容区 ⇒ 会话菜单末尾追加 复制/粘贴/剪切。
+            #[cfg(feature = "wm")]
+            let floating = self.float;
+            #[cfg(not(feature = "wm"))]
+            let floating = false;
+            let in_body = !floating
+                && self.chrome != crate::fbcon::Chrome::Minimized
+                && self.body_cell_at(x, y).is_some();
+            self.open_pop(x, y, None, in_body);
             return true;
         }
         if self.pop_open || self.ctx_open {
             self.pop_open = false;
             self.pop_hover = None;
+            self.pop_body = false;
             self.ctx_open = false;
             self.ctx_hover = None;
             self.invalidate();
@@ -4542,6 +4810,22 @@ impl LiveTerm {
         //   · 什么都没变 ⇒ 一个字都不写。指针与光标不在这两条判据里。
         let total = crate::serial::mirror_total_sid(sid);
         let nl = crate::serial::mirror_newlines_sid(sid);
+        // ADR-786：内容/会话/标签集合**真的**变了 ⇒ 选区作废（视图格坐标不再对应原来的字），
+        // 并强制整窗重画把旧高亮擦掉（清 sig.1 走 overlay_dirty 的整屏重画那条路）。
+        // 基线用独立的 `seen_content`，不用 `self.sig`：`invalidate()`（右键开菜单/弹框/换版面）
+        // 会把 sig 全清成 MAX，拿它比较会把「开菜单」误判成内容变化而清掉选区。
+        let csig = (sid as u8, total, tabs);
+        if csig != self.seen_content {
+            self.seen_content = csig;
+            if self.sel.is_some() {
+                self.drop_sel();
+                self.sig.1 = usize::MAX;
+            }
+        }
+        if (self.split_on || self.body_off != 0) && (self.sel.is_some() || crate::fbcon::any_sel()) {
+            self.drop_sel();
+        }
+        self.sync_sel();
         // ADR-779：新输出/换会话/换标签集合 ⇒ 回到贴最新行；若刚才在看历史（body_off>0），
         // 这一拍必须整窗重画（增量只画输入行，会把旧的回滚画面留在屏上）。
         let mut was_scrolled = self.body_off != 0;
@@ -4585,7 +4869,8 @@ impl LiveTerm {
                 && self.sig.5 == lay
                 && self.sig.6 == thash
                 && !self.sig.7
-                && !was_scrolled;
+                && !was_scrolled
+                && !crate::fbcon::any_sel();
             #[cfg(feature = "wm")]
             let (cc, cr) = if self.float {
                 self.wm_frame()
@@ -4716,11 +5001,25 @@ impl LiveTerm {
         {
             let menu_modal = self.menu || self.pop_open;
             crate::kbd::set_ui_capture(menu_modal);
+            // ADR-786：面板没开时 Ctrl+C/V/X 归终端 UI（有选区复制/剪切、Ctrl+V 粘贴）；
+            // 无选区 Ctrl+C/X 由 `shortcut_key` 原样送回控制台环，shell 语义不变。
+            crate::kbd::set_shortcut_capture(!menu_modal);
+            let mut sel_repaint = false;
             if menu_modal {
                 self.menu_keys();
             } else {
                 // 面板关着：方向键没有别的用主，**当场丢掉**，否则会在下一次开面板时补跳一格。
                 let _ = crate::kbd::take_ui_key();
+                if let Some(k) = crate::kbd::take_shortcut() {
+                    sel_repaint = self.shortcut_key(k);
+                }
+            }
+            // ADR-786：粘贴泵（剪贴板大于键盘环容量时分拍续喂）。
+            self.paste_pump();
+            if sel_repaint {
+                self.invalidate();
+                self.repaint();
+                return;
             }
         }
         // 键盘在菜单里选了“设置”：趁还没进入指针/悬停绘制前就切到设置页路径，
@@ -4757,6 +5056,14 @@ impl LiveTerm {
             // ADR-779：正文竖向滚动条拖动同样每拍轮询（拖动期间直接整窗重画正文并上屏）。
             if self.body_drag.is_some() {
                 if self.body_drag_step() {
+                    self.ptr_track();
+                    self.frame.present();
+                    return;
+                }
+            }
+            // ADR-786：正文选区的左键拖动同样每拍轮询（按住期间更新焦点；松开收尾）。
+            if self.sel_anchor.is_some() {
+                if self.sel_drag_step() {
                     self.ptr_track();
                     self.frame.present();
                     return;
@@ -4927,6 +5234,20 @@ impl LiveTerm {
         let on = (n / 32) % 2 == 0;
         // 光标：只翻那一格的三行半格宽（24 个像素），不再为一次眨眼重写整屏。
         let tile_vp = self.tile_vp;
+        // ADR-786：选区高亮在场时不闪光标（否则光标/擦除会把蓝底戳一块洞）；进入选区时擦掉已在屏上的光标。
+        if crate::fbcon::any_sel() {
+            if let Some((c, r)) = self.caret {
+                if let Some((ox, oy, vc, vr)) = tile_vp {
+                    if let Some(vt) = crate::fbcon::Term::at_px(&self.frame, ox, oy, vc, vr) {
+                        vt.caret_erase(&self.frame, c, r);
+                    }
+                } else {
+                    self.term.caret_erase(&self.frame, c, r);
+                }
+                self.caret = None;
+                self.paints.2 += 1;
+            }
+        } else {
         match (on, self.caret, self.caret_at) {
             (true, None, Some((c, r))) => {
                 if let Some((ox, oy, vc, vr)) = tile_vp {
@@ -4951,6 +5272,7 @@ impl LiveTerm {
                 self.paints.2 += 1;
             }
             _ => {}
+        }
         }
         // #57：拖动**必须在这里轮询**——点击事件只在按下沿发一次，
         // 按住期间的中间帧只有"按键还按着"这一格可读。
@@ -4977,11 +5299,17 @@ impl LiveTerm {
                     self.pop_erase();
                     if let Some(r) = row {
                         crate::log_info!("会话菜单: 点击 x={} y={} 行={}", cx, cy, r);
-                        self.menu_run(r);
+                        let need = self.menu_run(r);
+                        self.pop_body = false;
                         if set_open() {
                             self.settings_tick();
+                        } else if need {
+                            // ADR-786：剪切清掉选区后，把高亮擦掉的那一块重画回最新。
+                            self.sync_sel();
+                            self.pop_erase();
                         }
                     } else {
+                        self.pop_body = false;
                         crate::log_info!("会话菜单: 点在外面 ⇒ 关");
                     }
                     self.frame.present();
@@ -5035,10 +5363,13 @@ impl LiveTerm {
                         self.menu = false;
                         self.menu_hover = None;
                         self.menu_erase();
-                        self.menu_run(r);
+                        let need = self.menu_run(r);
                         // 点“设置”后同一拍就把整页结果上屏，避免旧终端画面再留一拍。
                         if set_open() {
                             self.settings_tick();
+                        } else if need {
+                            self.sync_sel();
+                            self.menu_erase();
                         }
                         self.frame.present();
                         return;
@@ -5107,6 +5438,28 @@ impl LiveTerm {
                         );
                         self.repaint();
                         return;
+                    }
+                }
+                // ADR-786：单窗正文左键 = 文字选区（单击起锚/双击整行/三击全选；按住拖动扩选）。
+                #[cfg(feature = "ps2-mouse")]
+                {
+                    #[cfg(feature = "wm")]
+                    let floating = self.float;
+                    #[cfg(not(feature = "wm"))]
+                    let floating = false;
+                    if tiled_click.is_none()
+                        && !floating
+                        && cx >= 0
+                        && cy >= 0
+                        && self.chrome != crate::fbcon::Chrome::Minimized
+                    {
+                        if let Some((row, col)) = self.body_cell_at(cx as u64, cy as u64) {
+                            self.sel_press(row, col, n);
+                            self.redraw_body_scrolled();
+                            self.ptr_track();
+                            self.frame.present();
+                            return;
+                        }
                     }
                 }
                 // S6t：**版面决定点击归谁**。默认是标签条版面 ⇒ 走 `hit_test` 与那套窗口动作；
@@ -5178,6 +5531,7 @@ impl LiveTerm {
                             // 开/关都只动面板那一块（不进签名 ⇒ 不整窗重画，否则会闪）。
                             self.menu = !self.menu;
                             self.menu_hover = None;
+                            self.pop_body = false;
                             if self.menu {
                                 // S13：先把指针 restore 回来，再用面板覆上；否则指针挪走时把
                                 // 面板前的旧底（黑底）贴回来 ⇒ 面板上一块被黑色盖住。
@@ -5260,7 +5614,7 @@ impl LiveTerm {
     ) -> (u64, u64) {
         // S9l：tabs==0（最后一个标签关掉）必须走整窗重画清空正文；增量路径只画输入行，
         // 会留下已死会话的旧内容（用户实测"tab 删了内容还在"）。
-        if incremental && tabs != 0 && self.body_off == 0 {
+        if incremental && tabs != 0 && self.body_off == 0 && !crate::fbcon::any_sel() {
             crate::fbcon::redraw_input(&self.term, &self.frame, rows, sid, chrome)
         } else {
             let (_, cc, cr) = crate::fbcon::redraw_window_off(

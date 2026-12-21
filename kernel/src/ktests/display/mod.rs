@@ -864,6 +864,96 @@ fn t_tile_geom() -> bool {
     };
     #[cfg(not(feature = "ps2-mouse"))]
     let ok_rclick = true;
+    // ADR-786：正文选区与剪贴板。
+    // 选区口径：拖动规范化（反向/跨行/同格无选区/夹进视口）、整行/全选、行区间；真 Frame 上像素证人。
+    let ok_sel = {
+        use crate::fbcon::{sel_all, sel_line, sel_normalize, sel_row_span, Sel};
+        let n1 = sel_normalize(2, 5, 2, 8, 39, 157) == Some(Sel { r0: 2, c0: 5, r1: 2, c1: 9 });
+        let n2 = sel_normalize(2, 8, 2, 5, 39, 157) == Some(Sel { r0: 2, c0: 5, r1: 2, c1: 9 });
+        let n3 = sel_normalize(1, 156, 2, 1, 39, 157) == Some(Sel { r0: 1, c0: 156, r1: 2, c1: 2 });
+        let n4 = sel_normalize(3, 4, 3, 4, 39, 157).is_none();
+        let n5 = sel_normalize(0, 0, 99, 999, 39, 157) == Some(sel_all(39, 157));
+        let line_ok = sel_line(4, 157) == Sel { r0: 4, c0: 0, r1: 5, c1: 0 };
+        let all_ok = sel_all(39, 157) == Sel { r0: 0, c0: 0, r1: 39, c1: 0 };
+        // 阅读序线性半开区间：(r1,c1) 是排他终点 ⇒ 末行落在 r1 且只取 [0,c1)。9 格覆盖：
+        // 反向/同格/跨行/整行（哨兵 (r+1,0)）/全选末行（(rows,0) 也不许漏最后一行）/空选。
+        let a = Sel { r0: 1, c0: 5, r1: 3, c1: 4 };
+        let sp = sel_row_span(&a, 0, 157).is_none()
+            && sel_row_span(&a, 1, 157) == Some((5, 157))
+            && sel_row_span(&a, 2, 157) == Some((0, 157))
+            && sel_row_span(&a, 3, 157) == Some((0, 4))
+            && sel_row_span(&a, 4, 157).is_none()
+            && sel_row_span(&Sel { r0: 2, c0: 5, r1: 2, c1: 9 }, 2, 157) == Some((5, 9))
+            && sel_row_span(&sel_line(4, 157), 4, 157) == Some((0, 157))
+            && sel_row_span(&sel_line(4, 157), 5, 157).is_none()
+            && sel_row_span(&sel_all(39, 157), 0, 157) == Some((0, 157))
+            && sel_row_span(&sel_all(39, 157), 38, 157) == Some((0, 157))
+            && sel_row_span(&Sel { r0: 3, c0: 0, r1: 3, c1: 0 }, 3, 157).is_none();
+        // 像素证人：真 Frame 上铺一个选区，选区内格底被混色、选区外不动。
+        let px_ok = match crate::frame::Frame::init() {
+            Ok(f) => match crate::fbcon::Term::new(&f) {
+                Some(t) => {
+                    let s = Sel { r0: 0, c0: 1, r1: 0, c1: 3 };
+                    let (ox, oy) = t.origin();
+                    let bg = f.packed(crate::fbcon::BG);
+                    let pin = (ox + 2 * crate::fbcon::CELL_W + 4, oy + 5);
+                    let pout = (ox + 4, oy + 5);
+                    let seeded = f.put(pin.0, pin.1, crate::fbcon::BG).is_ok()
+                        && f.put(pout.0, pout.1, crate::fbcon::BG).is_ok();
+                    t.paint_sel(&f, &s);
+                    let inside = f.get(pin.0, pin.1).ok() != Some(bg);
+                    let outside = f.get(pout.0, pout.1).ok() == Some(bg);
+                    t.clear(&f);
+                    seeded && inside && outside
+                }
+                None => false,
+            },
+            Err(_) => false,
+        };
+        n1 && n2 && n3 && n4 && n5 && line_ok && all_ok && sp && px_ok
+    };
+    // 剪贴板：静态缓冲读写/清空；行内按格取字符（宽字占 2 格不拆）；
+    // 真实 mirror 会话 3（测试后清回）行口径与单行/跨行复制（行间 \n、行尾空格裁掉）。
+    let ok_clip = {
+        use crate::fbcon::{
+            body_view_line, clip_byte, clip_clear, clip_copy_view, clip_len, clip_line_span,
+            clip_push, Sel,
+        };
+        clip_clear();
+        let empty0 = clip_len() == 0;
+        let p1 = clip_push(b"ab");
+        let p2 = clip_line_span("hello 世界".as_bytes(), 6, 8);
+        let after = clip_len();
+        let bytes_ok = p1
+            && p2 == "世".len()
+            && after == 2 + "世".len()
+            && (0..after).all(|i| clip_byte(i) == [b'a', b'b', 0xE4, 0xB8, 0x96][i]);
+        let mut line = [0u8; 128];
+        let sid = crate::serial::SESSIONS - 1;
+        crate::serial::mirror_reset_sid(sid);
+        crate::serial::mirror_bytes_sid(sid, "ab 世界  cd\nxy".as_bytes());
+        let l0 = body_view_line(sid, 39, 157, 0, 0, &mut line);
+        let l0_ok = &line[..l0] == "ab 世界  cd".as_bytes();
+        let l1 = body_view_line(sid, 39, 157, 0, 1, &mut line);
+        let l1_ok = &line[..l1] == b"xy";
+        clip_clear();
+        let n_a = clip_copy_view(sid, 39, 157, 0, &Sel { r0: 0, c0: 0, r1: 0, c1: 9 });
+        let expect_a = "ab 世界";
+        let a_ok = n_a == expect_a.len()
+            && (0..n_a).all(|i| clip_byte(i) == expect_a.as_bytes()[i]);
+        clip_clear();
+        let n_b = clip_copy_view(sid, 39, 157, 0, &Sel { r0: 0, c0: 0, r1: 2, c1: 0 });
+        let expect_b = "ab 世界  cd\nxy";
+        let b_ok = n_b == expect_b.len()
+            && (0..n_b).all(|i| clip_byte(i) == expect_b.as_bytes()[i]);
+        clip_clear();
+        let n_c = clip_copy_view(sid, 39, 157, 0, &Sel { r0: 0, c0: 5, r1: 0, c1: 7 });
+        let c_ok = n_c == "界".len()
+            && clip_byte(0) == 0xE7 && clip_byte(1) == 0x95 && clip_byte(2) == 0x8C;
+        crate::serial::mirror_reset_sid(sid);
+        clip_clear();
+        empty0 && bytes_ok && l0_ok && l1_ok && a_ok && b_ok && c_ok
+    };
     let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
         && hit_l && hit_r && hit_edge_l && hit_edge_r && hit_top
         && tc_l && tc_r && tc_out && tc_body
@@ -876,9 +966,9 @@ fn t_tile_geom() -> bool {
         && ok_bar_scroll && ok_bar_plus && ok_vscroll && ok_outer_corner && ok_full_body
         && ok_wheel
         && ok_div_hit && ok_drag_root && ok_drag_inner && ok_drag_keep
-        && ok_clamp_root && ok_clamp_inner && ok_clamp_subtree;
+        && ok_clamp_root && ok_clamp_inner && ok_clamp_subtree && ok_sel && ok_clip;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 空白条={} 无LayoutL={} 右空白条={} 右无LayoutR={} 空白条贴左={} 右空白条={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 空白右键={} 右键菜单={} 右键队列={} 窗格滚动几何={} 窗格滚动命中={} 窗格滚动条={} 活动可见={} 单窗滚动={} 单窗加号={} 正文竖向滚动={} 外框采样圆角={} 正文满屏={} 滚轮步进={} 分隔线命中={} 拖根={} 拖嵌套={} 拖保留={} 夹根={} 夹嵌套={} 夹子树={} ⇒ {}",
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 空白条={} 无LayoutL={} 右空白条={} 右无LayoutR={} 空白条贴左={} 右空白条={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 空白右键={} 右键菜单={} 右键队列={} 窗格滚动几何={} 窗格滚动命中={} 窗格滚动条={} 活动可见={} 单窗滚动={} 单窗加号={} 正文竖向滚动={} 外框采样圆角={} 正文满屏={} 滚轮步进={} 分隔线命中={} 拖根={} 拖嵌套={} 拖保留={} 夹根={} 夹嵌套={} 夹子树={} 选区={} 剪贴={} ⇒ {}",
         ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_edge_l, hit_edge_r, hit_top,
         tc_l, tc_r, tc_out, tc_body, ctl_blank, no_layout_hit, ctl_blank, no_layout_hit,
         ctl_blank, no_layout_hit, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit,
@@ -887,7 +977,7 @@ fn t_tile_geom() -> bool {
         ok_pscroll_geom, ok_pscroll_hit, ok_pscroll_bar, ok_keep_vis,
         ok_bar_scroll, ok_bar_plus, ok_vscroll, ok_outer_corner, ok_full_body, ok_wheel,
         ok_div_hit, ok_drag_root, ok_drag_inner, ok_drag_keep,
-        ok_clamp_root, ok_clamp_inner, ok_clamp_subtree, ok
+        ok_clamp_root, ok_clamp_inner, ok_clamp_subtree, ok_sel, ok_clip, ok
     );
     ok
 }
@@ -2086,7 +2176,52 @@ fn t_input_grab_scancode_chain() -> bool {
         crate::log_fatal!("grab2: 判据不成立 A={} B={} C={} D={} E={}", a, b, c, d, e);
         return false;
     }
-    true
+
+    // ---- 判据 F（ADR-786）：Ctrl 修饰键真的被跟踪（0x1D 按下 / 0x9D 松开）。
+    // 这一格此前是缺的：`CTRL` 只被读、从未被写，真实键盘的 Ctrl+C 只会到 'c'。
+    kbd::set_ui_capture(false);
+    while kbd::read_char().is_some() {}
+    let _ = kbd::take_ui_key();
+    let _ = kbd::take_shortcut();
+    kbd::feed_scancode(0x1D);   // 左 Ctrl make
+    kbd::feed_scancode(0x1E);   // Ctrl+'a' ⇒ 0x01
+    let f_down = kbd::read_char() == Some(0x01);
+    kbd::feed_scancode(0x9D);   // 左 Ctrl break
+    kbd::feed_scancode(0x1E);   // 普通 'a'
+    let f_up = kbd::read_char() == Some(b'a');
+    let f = f_down && f_up;
+
+    // ---- 判据 G（ADR-786）：快捷键旁路。捕获开着时 Ctrl+C 落 SHORTCUT 槽、不进环，
+    // 取走即清空；关掉后同一个 Ctrl+C 回到环里（0x03=shell SIGINT）；松 Ctrl 后 'c' 复原。
+    kbd::set_shortcut_capture(true);
+    kbd::feed_scancode(0x1D);
+    kbd::feed_scancode(0x2E);   // Ctrl+C ⇒ 0x03
+    let g_on = kbd::read_char().is_none()
+        && kbd::take_shortcut() == Some(0x03)
+        && kbd::take_shortcut().is_none();
+    kbd::set_shortcut_capture(false);
+    kbd::feed_scancode(0x2E);
+    let g_off = kbd::read_char() == Some(0x03);
+    kbd::feed_scancode(0x9D);
+    kbd::feed_scancode(0x2E);
+    let g_plain = kbd::read_char() == Some(b'c');
+    let g = g_on && g_off && g_plain;
+
+    // ---- 判据 H：纯判定只认 0x03/0x16/0x18，且捕获关着时一律不认。
+    let h = kbd::shortcut_claims(true, 0x03)
+        && kbd::shortcut_claims(true, 0x16)
+        && kbd::shortcut_claims(true, 0x18)
+        && !kbd::shortcut_claims(false, 0x03)
+        && !kbd::shortcut_claims(true, b'c')
+        && !kbd::shortcut_claims(true, 0x1B)
+        && !kbd::shortcut_claims(true, 0x0D);
+
+    let sc_ok = f && g && h;
+    crate::log_info!("grab2-sc: Ctrl跟踪={} 快捷键旁路={} 纯判定={} ⇒ {}", f, g, h, sc_ok);
+    if !sc_ok {
+        crate::log_fatal!("grab2-sc: 判据不成立 Ctrl跟踪={} 快捷键旁路={} 纯判定={}", f, g, h);
+    }
+    sc_ok
 }
 
 #[cfg(feature = "ps2-kbd")]

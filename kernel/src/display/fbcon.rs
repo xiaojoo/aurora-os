@@ -1217,7 +1217,7 @@ const TILE_DIVIDER_ACTIVE: u32 = 0x00_4A_9E_D8;
 /// 面板宽（格）与最多行数；背景比条底亮一档、悬停再亮一档（参考图的面板是 `#2C2C2C`）。
 pub const MENU_W: u64 = 30;
 /// 4 个会话 + 浮窗版面 + 新建 shell + 设置 = 7 行。
-pub const MENU_MAX_ROWS: u64 = 8;
+pub const MENU_MAX_ROWS: u64 = 12;
 pub const MENU_BG: u32 = 0x00_2C_2C_2C;
 pub const MENU_BG_HOVER: u32 = 0x00_3A_3A_3A;
 pub const MENU_EDGE: u32 = 0x00_4A_4A_4A;
@@ -2759,6 +2759,315 @@ pub fn hit_test(
 /// 配色取 Windows Terminal 的默认：近黑底（#0C0C0C）+ 浅灰字（#CCCCCC）。
 /// 纯黑/纯白看着"生"、对比也过强；这一对与测试图案的三条带仍然都不同 ⇒
 /// "画在带上的字"和"带本身"照样分得开（§240 那条对账不受影响）。
+// ---------------------------------------------------------------- ADR-786 选区与剪贴板
+/// ADR-786：正文选区（视图格坐标，半开区间：行 `r0..r1`、首行从 `c0`、末行到 `c1`）。
+/// 规范化后的选区按阅读序非空：单格选区 = 同一行 `c1 = c0 + 1`；
+/// 整行选区 = `(r,0)..(r+1,0)`；全选 = `(0,0)..(rows,0)`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sel {
+    pub r0: u64,
+    pub c0: u64,
+    pub r1: u64,
+    pub c1: u64,
+}
+
+/// ADR-786：选区高亮的着色（半透明蓝叠在正文上，文字仍可读）。`SEL_A15` 是 0..15 的覆盖率。
+pub const SEL_BG: u32 = 0x00_33_99_FF;
+pub const SEL_A15: u32 = 6;
+
+/// ADR-786：由锚点格与焦点格（都含）算规范化选区；坐标先夹进视口；同一格返回 None（未拖出选区）。
+pub fn sel_normalize(ar: u64, ac: u64, fr: u64, fc: u64, rows: u64, cols: u64) -> Option<Sel> {
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let (ar, ac) = (ar.min(rows - 1), ac.min(cols - 1));
+    let (fr, fc) = (fr.min(rows - 1), fc.min(cols - 1));
+    if ar == fr && ac == fc {
+        return None;
+    }
+    let ((sr, sc), (er, ec)) = if (fr, fc) < (ar, ac) {
+        ((fr, fc), (ar, ac))
+    } else {
+        ((ar, ac), (fr, fc))
+    };
+    // 半开区间的尾端 = 末格的后一格（行尾跨行）。
+    let (r1, c1) = if ec + 1 < cols { (er, ec + 1) } else { (er + 1, 0) };
+    Some(Sel { r0: sr, c0: sc, r1, c1 })
+}
+
+/// 整行选区（双击）：`(row, 0) .. (row+1, 0)`。
+pub fn sel_line(row: u64, _cols: u64) -> Sel {
+    Sel { r0: row, c0: 0, r1: row + 1, c1: 0 }
+}
+
+/// 全选（三击）：视口全部 `rows` 行。
+pub fn sel_all(rows: u64, _cols: u64) -> Sel {
+    Sel { r0: 0, c0: 0, r1: rows, c1: 0 }
+}
+
+/// 选区在 `row` 行上覆盖的列半开区间 `[c0, c1)`；不在选区内/空返回 None。
+/// 选区是阅读序上的线性半开区间：起点 `(r0,c0)` 含、终点 `(r1,c1)` 不含。
+/// 同一行内 `r0 == r1` 时取 `[c0, c1)`；跨行时首行 `[c0, cols)`、中间整行、末行 `[0, c1)`
+/// （`c1 == 0` 的末行是哨兵终点，不占格——整行选 `(r,0)..(r+1,0)` 与全选 `(0,0)..(rows,0)` 靠它）。
+pub fn sel_row_span(sel: &Sel, row: u64, cols: u64) -> Option<(u64, u64)> {
+    if row < sel.r0 || row > sel.r1 {
+        return None;
+    }
+    let a = if row == sel.r0 { sel.c0 } else { 0 };
+    let b = if row == sel.r1 { sel.c1 } else { cols };
+    let (a, b) = (a.min(cols), b.min(cols));
+    if a < b { Some((a, b)) } else { None }
+}
+
+// 视图选区的全局镜像（绘制层不持 LiveTerm；redraw_body_off 每次整窗重画时读它）。
+static SEL_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SEL_SID: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
+static SEL_R0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SEL_C0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SEL_R1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SEL_C1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// ADR-786：把当前选区写给绘制层（`None` 关掉高亮）。`sid` 是会话槽号。
+pub fn set_view_sel(sid: usize, s: Option<Sel>) {
+    match s {
+        Some(v) => {
+            SEL_SID.store(sid.min(254) as u8, core::sync::atomic::Ordering::Relaxed);
+            SEL_R0.store(v.r0, core::sync::atomic::Ordering::Relaxed);
+            SEL_C0.store(v.c0, core::sync::atomic::Ordering::Relaxed);
+            SEL_R1.store(v.r1, core::sync::atomic::Ordering::Relaxed);
+            SEL_C1.store(v.c1, core::sync::atomic::Ordering::Relaxed);
+            SEL_ON.store(true, core::sync::atomic::Ordering::Release);
+        }
+        None => SEL_ON.store(false, core::sync::atomic::Ordering::Release),
+    }
+}
+
+/// ADR-786：当前是否有选区高亮（主循环据此禁用增量重画/局部回铺，免得把高亮擦掉）。
+pub fn any_sel() -> bool {
+    SEL_ON.load(core::sync::atomic::Ordering::Acquire)
+}
+
+fn view_sel_for(sid: usize) -> Option<Sel> {
+    if !SEL_ON.load(core::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    if SEL_SID.load(core::sync::atomic::Ordering::Relaxed) as usize != sid {
+        return None;
+    }
+    Some(Sel {
+        r0: SEL_R0.load(core::sync::atomic::Ordering::Relaxed),
+        c0: SEL_C0.load(core::sync::atomic::Ordering::Relaxed),
+        r1: SEL_R1.load(core::sync::atomic::Ordering::Relaxed),
+        c1: SEL_C1.load(core::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+// 内核剪贴板：ADR-786。用 `[AtomicU8]` 静态数组而不是 `UnsafeCell`（零新增 unsafe，
+// 与 serial 镜像环同一口径）。容量 4 KiB，超出截断并如实返回长度。
+pub const CLIP_MAX: usize = 4096;
+static CLIP: [core::sync::atomic::AtomicU8; CLIP_MAX] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; CLIP_MAX];
+static CLIP_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn clip_clear() {
+    CLIP_LEN.store(0, core::sync::atomic::Ordering::Release);
+}
+
+pub fn clip_len() -> usize {
+    CLIP_LEN.load(core::sync::atomic::Ordering::Acquire).min(CLIP_MAX)
+}
+
+pub fn clip_byte(i: usize) -> u8 {
+    if i >= clip_len() {
+        return 0;
+    }
+    CLIP[i].load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// 往剪贴板追加一段字节；已满返回 false（截断，不覆盖已有内容）。
+pub fn clip_push(bytes: &[u8]) -> bool {
+    let mut n = clip_len();
+    for &b in bytes {
+        if n >= CLIP_MAX {
+            return false;
+        }
+        CLIP[n].store(b, core::sync::atomic::Ordering::Relaxed);
+        n += 1;
+    }
+    CLIP_LEN.store(n, core::sync::atomic::Ordering::Release);
+    true
+}
+
+/// 把剪贴板长度截到 `n`（行尾去空格用）。
+fn clip_truncate(n: usize) {
+    let cur = clip_len();
+    if n < cur {
+        CLIP_LEN.store(n, core::sync::atomic::Ordering::Release);
+    }
+}
+
+fn clip_trim_spaces(from: usize) {
+    let mut n = clip_len();
+    while n > from && CLIP[n - 1].load(core::sync::atomic::Ordering::Relaxed) == b' ' {
+        n -= 1;
+    }
+    clip_truncate(n);
+}
+
+/// ADR-786：把一行（UTF-8 字节）里起点列落在 `[c0, c1)` 的字符追加进剪贴板。
+/// 宽字符占 2 格（起点在区间内才收，半截宽字不拆开）。返回追加的字节数。
+pub fn clip_line_span(line: &[u8], c0: u64, c1: u64) -> usize {
+    let s = match core::str::from_utf8(line) {
+        Ok(s) => s,
+        Err(e) => core::str::from_utf8(&line[..e.valid_up_to()]).unwrap_or(""),
+    };
+    let before = clip_len();
+    let mut col = 0u64;
+    for ch in s.chars() {
+        let w = char_cells(ch);
+        if col >= c1 {
+            break;
+        }
+        if col >= c0 && col < c1 {
+            let mut b = [0u8; 4];
+            let enc = ch.encode_utf8(&mut b).as_bytes();
+            if !clip_push(enc) {
+                break;
+            }
+        }
+        col += w;
+    }
+    clip_len().saturating_sub(before)
+}
+
+fn copy_utf8_prefix(src: &[u8], out: &mut [u8]) -> usize {
+    let s = match core::str::from_utf8(src) {
+        Ok(s) => s,
+        Err(e) => core::str::from_utf8(&src[..e.valid_up_to()]).unwrap_or(""),
+    };
+    let mut k = 0usize;
+    for ch in s.chars() {
+        let mut b = [0u8; 4];
+        let enc = ch.encode_utf8(&mut b).as_bytes();
+        if k + enc.len() > out.len() {
+            break;
+        }
+        out[k..k + enc.len()].copy_from_slice(enc);
+        k += enc.len();
+    }
+    k
+}
+
+/// ADR-786：取会话 `sid` 正文视口（`rows` 行、回滚偏移 `off`）第 `want_row` 行的文本字节。
+/// 与 `redraw_body_off` 同一套行口径（退格擦字、UTF-8 合法前缀、尾行覆盖最后一行、
+/// 绕回残片丢弃、`off>0` 不画尾行）。返回写入 `out` 的字节数。
+pub fn body_view_line(sid: usize, rows: usize, _cols: u64, off: u64, want_row: usize, out: &mut [u8]) -> usize {
+    if rows == 0 || want_row >= rows {
+        return 0;
+    }
+    let n = crate::serial::mirror_len_sid(sid);
+    let wrapped = crate::serial::mirror_wrapped_sid(sid);
+    let mut total = 1usize;
+    for i in 0..n {
+        if crate::serial::mirror_byte_sid(sid, i) == 10 {
+            total += 1;
+        }
+    }
+    let max_off = total.saturating_sub(rows) as u64;
+    let offc = off.min(max_off) as usize;
+    let skip = total.saturating_sub(rows + offc);
+    // 第一遍：数完整行被画出来的条数（封顶 rows），决定尾行落在第几行。
+    let mut drawn = 0usize;
+    let mut idx = 0usize;
+    for i in 0..n {
+        if crate::serial::mirror_byte_sid(sid, i) == 10 {
+            let fragment = wrapped && idx == 0;
+            if idx >= skip && !fragment && drawn < rows {
+                drawn += 1;
+            }
+            idx += 1;
+        }
+    }
+    let tail_row = if offc == 0 { Some(drawn.min(rows - 1)) } else { None };
+    let mut line = [0u8; LINE_BUF];
+    let mut len = 0usize;
+    if tail_row == Some(want_row) {
+        // 尾行：未闭合的那一段；与 redraw_body_off 的 input_text 同源（只取文本）。
+        for i in 0..n {
+            let c = crate::serial::mirror_byte_sid(sid, i);
+            if c == 10 {
+                len = 0;
+            } else if c == 0x08 || c == 0x7F {
+                while len > 0 {
+                    len -= 1;
+                    if line[len] & 0xC0 != 0x80 {
+                        break;
+                    }
+                }
+            } else if len < line.len() {
+                line[len] = c;
+                len += 1;
+            }
+        }
+        return copy_utf8_prefix(&line[..len], out);
+    }
+    // 完整行：与 redraw_body_off 相同的逐行编号。
+    len = 0;
+    idx = 0;
+    let mut row = 0usize;
+    for i in 0..n {
+        let c = crate::serial::mirror_byte_sid(sid, i);
+        if c == 10 {
+            let fragment = wrapped && idx == 0;
+            if idx >= skip && !fragment && row < rows {
+                if row == want_row {
+                    return copy_utf8_prefix(&line[..len], out);
+                }
+                row += 1;
+            }
+            len = 0;
+            idx += 1;
+        } else if c == 0x08 || c == 0x7F {
+            while len > 0 {
+                len -= 1;
+                if line[len] & 0xC0 != 0x80 {
+                    break;
+                }
+            }
+        } else if len < line.len() {
+            line[len] = c;
+            len += 1;
+        }
+    }
+    0
+}
+
+/// ADR-786：把会话 `sid` 当前视口里 `sel` 选中的文字复制进剪贴板（行间 `\n`，行尾空格去掉；
+/// 末行不加换行）。返回剪贴板字节数。
+pub fn clip_copy_view(sid: usize, rows: usize, cols: u64, off: u64, sel: &Sel) -> usize {
+    clip_clear();
+    if rows == 0 || sel.r0 >= rows as u64 {
+        return 0;
+    }
+    let mut line = [0u8; LINE_BUF];
+    let mut r = sel.r0;
+    let mut emitted = false;
+    while r < rows as u64 && r <= sel.r1 {
+        if let Some((c0, c1)) = sel_row_span(sel, r, cols) {
+            if emitted && !clip_push(b"\n") {
+                break;
+            }
+            emitted = true;
+            let row_start = clip_len();
+            let len = body_view_line(sid, rows, cols, off, r as usize, &mut line);
+            clip_line_span(&line[..len], c0, c1);
+            clip_trim_spaces(row_start);
+        }
+        r += 1;
+    }
+    clip_len()
+}
+
 pub const FG: u32 = 0x00_CC_CC_CC;
 pub const BG: u32 = 0x00_0C_0C_0C;
 
@@ -2966,6 +3275,28 @@ impl Term {
         // 同 `puts`：不查冻结（显示 API 不是测试图案的一部分）。
         self.clear_rect(f, 0, 0, self.cols * CELL_W, self.rows * CELL_H);
         true
+    }
+
+    /// ADR-786：把选区格区间叠一层半透明蓝色高亮（不改字形，只在像素上混色）。
+    /// 冻结带/图形栈持屏时是 no-op（与 `put_char` 同一道闸）。
+    pub fn paint_sel(&self, f: &Frame, sel: &Sel) {
+        if Self::frozen() || crate::display::submit::gfx_owns_display() {
+            return;
+        }
+        let mut r = sel.r0;
+        while r < self.rows && r <= sel.r1 {
+            if let Some((c0, c1)) = sel_row_span(sel, r, self.cols) {
+                let x0 = self.ox + c0 * CELL_W;
+                let y0 = self.oy + r * CELL_H;
+                let w = (c1 - c0) * CELL_W;
+                for yy in 0..CELL_H {
+                    for xx in 0..w {
+                        let _ = f.put_mix(x0 + xx, y0 + yy, SEL_BG, SEL_A15);
+                    }
+                }
+            }
+            r += 1;
+        }
     }
 
     /// 擦掉光标：把它画过的三行半格宽原样刷回背景。
@@ -4491,6 +4822,12 @@ fn redraw_body_off(term: &Term, f: &Frame, rows: usize, sid: usize, body_off: u6
         // ADR-779/780：正文行数超过视口时，在右侧预留槽位画 8px 竖向滚动条（滑块贴底=最新）。
         if let Some(vs) = term.vscroll_geom(total as u64, rows as u64, off as u64) {
             term.draw_vscroll(f, &vs);
+        }
+        // ADR-786：选区高亮（只在贴最新且会话匹配时画；半透明叠在正文上，滚动条槽位不盖）。
+        if off == 0 {
+            if let Some(sel) = view_sel_for(sid) {
+                term.paint_sel(f, &sel);
+            }
         }
     }
     caret
