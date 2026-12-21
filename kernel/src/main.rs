@@ -2869,6 +2869,11 @@ struct LiveTerm {
     ctx_ax: u64,
     ctx_ay: u64,
     ctx_hover: Option<u8>,
+    /// ADR-777：右键空白/输出区弹出的会话菜单（列表/新建 shell/设置）。
+    pop_open: bool,
+    pop_ax: u64,
+    pop_ay: u64,
+    pop_hover: Option<u8>,
     /// ADR-776：正在拖动的分屏分隔线句柄（左键按住期间有效；松开/取消/删窗格时清空）。
     split_drag: Option<crate::fbcon::SplitHandle>,
     /// 上一拍是否处于平铺分屏版面：从分屏退回单正文时要整屏刷底，清掉旧窗格。
@@ -2993,6 +2998,10 @@ impl LiveTerm {
             ctx_ax: 0,
             ctx_ay: 0,
             ctx_hover: None,
+            pop_open: false,
+            pop_ax: 0,
+            pop_ay: 0,
+            pop_hover: None,
             split_drag: None,
             last_tiled: false,
             #[cfg(feature = "wm")]
@@ -3173,24 +3182,36 @@ impl LiveTerm {
         let Some(b) = crate::kbd::take_ui_key() else { return };
         match b {
             0x1B => {
+                let was_pop = self.pop_open;
                 self.menu = false;
                 self.menu_hover = None;
-                self.menu_erase();
+                self.pop_open = false;
+                self.pop_hover = None;
+                if was_pop { self.pop_erase(); } else { self.menu_erase(); }
                 crate::log_info!("菜单: Esc ⇒ 关");
             }
             0x0D => {
-                let row = self.menu_hover.unwrap_or(0);
+                let row = if self.pop_open { self.pop_hover } else { self.menu_hover }.unwrap_or(0);
+                let was_pop = self.pop_open;
                 self.menu = false;
                 self.menu_hover = None;
-                self.menu_erase();
+                self.pop_open = false;
+                self.pop_hover = None;
+                if was_pop { self.pop_erase(); } else { self.menu_erase(); }
                 crate::log_info!("菜单: Enter 行={}", row);
                 self.menu_run(row);
             }
             k => {
                 let n = self.menu_state().2 as u8;
-                let cur = self.menu_hover.unwrap_or(0);
+                let cur = if self.pop_open { self.pop_hover } else { self.menu_hover }.unwrap_or(0);
                 let next = if k == 0x80 { (cur + n - 1) % n } else { (cur + 1) % n };
-                self.menu_hover = Some(next);
+                if self.pop_open {
+                    self.pop_hover = Some(next);
+                    let (rows, _, nrows) = self.menu_state();
+                    self.term.ctx_menu_panel(&self.frame, &rows[..nrows], Some(next), self.pop_ax, self.pop_ay);
+                } else {
+                    self.menu_hover = Some(next);
+                }
                 crate::log_info!("菜单: 行={}", next);
             }
         }
@@ -3523,6 +3544,8 @@ impl LiveTerm {
 
     fn reset_split_state(&mut self) {
         self.split_drag = None;
+        self.pop_open = false;
+        self.pop_hover = None;
         self.split_on = false;
         self.split_tree = crate::fbcon::LayoutTree::empty();
         self.panes = [PaneState::empty(); crate::serial::SESSIONS];
@@ -3859,6 +3882,8 @@ impl LiveTerm {
     fn open_ctx(&mut self, slot: u8, ax: u64, ay: u64) {
         self.menu = false;
         self.menu_hover = None;
+        self.pop_open = false;
+        self.pop_hover = None;
         self.ctx_open = true;
         self.ctx_tab = slot;
         self.ctx_ax = ax;
@@ -3866,6 +3891,49 @@ impl LiveTerm {
         self.ctx_hover = None;
         self.invalidate();
         crate::log_info!("右键菜单: tab 会话{} 打开分屏菜单 x={} y={}", slot, ax, ay);
+    }
+
+    /// ADR-777：右键空白 tab 栏/输出会话区弹出会话菜单（列表现算，锚在点击像素处）。
+    fn open_pop(&mut self, ax: u64, ay: u64, pane: Option<usize>) {
+        self.menu = false;
+        self.menu_hover = None;
+        self.ctx_open = false;
+        self.ctx_hover = None;
+        self.pop_open = true;
+        self.pop_ax = ax;
+        self.pop_ay = ay;
+        self.pop_hover = None;
+        if let Some(p) = pane {
+            self.focus_pane = p as u8;
+            let st = self.panes[p];
+            if st.tabs != 0 && session_open(st.active as usize) {
+                crate::user::set_active_session(st.active);
+            }
+            crate::log_info!("右键菜单: 窗格 {} 空白/输出区 打开会话菜单 x={} y={}", p, ax, ay);
+        } else {
+            crate::log_info!("右键菜单: 空白/输出区 打开会话菜单 x={} y={}", ax, ay);
+        }
+        self.invalidate();
+    }
+
+    /// ADR-777：撤掉会话右键弹框并整块重画底下的标签栏/正文（无 present，由 tick 末尾统一上屏）。
+    fn pop_erase(&mut self) {
+        #[cfg(feature = "ps2-mouse")]
+        self.ptr_erase();
+        let (sid, tabs, active, chrome) = self.layout();
+        if let Some(rects) = self.tiled_rects(tabs, chrome) {
+            let (cc, cr) = self.tiled_frame(sid, tabs, &rects);
+            self.caret = None;
+            self.caret_at = if cr != 0 { Some((cc, cr)) } else { None };
+            self.ptr = None;
+            return;
+        }
+        self.term.clear(&self.frame);
+        let rows = self.term.body_rows();
+        let (cc, cr) = self.tabbed_frame(false, sid, tabs, active, chrome, rows);
+        self.caret = None;
+        self.caret_at = if cr != 0 { Some((cc, cr)) } else { None };
+        self.ptr = None;
     }
 
     fn ctx_run(&mut self, slot: u8, row: u8) {
@@ -3943,16 +4011,50 @@ impl LiveTerm {
         }
     }
 
-    /// 右键：只对 tab 生效；点别处把已开的菜单收起。返回是否需要整窗重画。
+    /// 右键：tab 本体 → 分屏菜单（ADR-775）；窗格标签栏空白/控件区或输出/会话正文区 →
+    /// 会话菜单（ADR-777，锚在点击像素处）。返回是否需要整窗重画。
     fn handle_right_click(&mut self, rx: i32, ry: i32) -> bool {
         if rx < 0 || ry < 0 {
             return false;
         }
-        if let Some(slot) = self.tab_under(rx as u64, ry as u64) {
-            self.open_ctx(slot, rx as u64, ry as u64);
+        let (x, y) = (rx as u64, ry as u64);
+        if let Some(slot) = self.tab_under(x, y) {
+            self.open_ctx(slot, x, y);
             return true;
         }
-        if self.ctx_open {
+        let (_, tabs, _, chrome) = self.layout();
+        if let Some(rects) = self.tiled_rects(tabs, chrome) {
+            for p in 0..crate::serial::SESSIONS {
+                let Some(r) = rects[p] else { continue };
+                let st = self.panes[p];
+                if st.tabs == 0 {
+                    continue;
+                }
+                let n = st.tabs.count_ones() as u64;
+                if crate::fbcon::pane_menu_spot(r, n, x, y) {
+                    self.open_pop(x, y, Some(p));
+                    return true;
+                }
+            }
+            if self.pop_open || self.ctx_open {
+                self.pop_open = false;
+                self.pop_hover = None;
+                self.ctx_open = false;
+                self.ctx_hover = None;
+                self.invalidate();
+                crate::log_info!("右键菜单: 点在外面 ⇒ 关");
+                return true;
+            }
+            return false;
+        }
+        let (fw, fh, _) = self.frame.geom();
+        if x < fw && y < fh {
+            self.open_pop(x, y, None);
+            return true;
+        }
+        if self.pop_open || self.ctx_open {
+            self.pop_open = false;
+            self.pop_hover = None;
             self.ctx_open = false;
             self.ctx_hover = None;
             self.invalidate();
@@ -4275,6 +4377,10 @@ impl LiveTerm {
                 let (rows, _, nrows) = self.ctx_state(self.ctx_tab);
                 self.term.ctx_menu_panel(&self.frame, &rows[..nrows], self.ctx_hover, self.ctx_ax, self.ctx_ay);
             }
+            if self.pop_open {
+                let (rows, _, nrows) = self.menu_state();
+                self.term.ctx_menu_panel(&self.frame, &rows[..nrows], self.pop_hover, self.pop_ax, self.pop_ay);
+            }
             self.sig = sig;
             // 本拍已经按最新会话位图重画过标签条（整窗/浮窗都会画），
             // 记下它，免得紧随其后的 tick() 再因 open_mask 不一致整条重画一次。
@@ -4337,8 +4443,9 @@ impl LiveTerm {
         // 捕获开关每拍同步一次（原子写）：面板关着时 Enter 仍由 shell 取，语义不变。
         #[cfg(feature = "ps2-kbd")]
         {
-            crate::kbd::set_ui_capture(self.menu);
-            if self.menu {
+            let menu_modal = self.menu || self.pop_open;
+            crate::kbd::set_ui_capture(menu_modal);
+            if menu_modal {
                 self.menu_keys();
             } else {
                 // 面板关着：方向键没有别的用主，**当场丢掉**，否则会在下一次开面板时补跳一格。
@@ -4390,7 +4497,21 @@ impl LiveTerm {
             let btabs = self.bar_anchor_tabs(tabs, chrome);
             let moved = (px, py) != self.last_ptr;
             self.last_ptr = (px, py);
-            if self.ctx_open {
+            if self.pop_open {
+                // ADR-777：会话右键弹框模态：只更新菜单行悬停，底下的标签条/正文不局部重画。
+                let nrows = self.menu_state().2 as u64;
+                let mh = crate::fbcon::ctx_menu_hit(
+                    fb_w / crate::fbcon::CELL_W, fh, px as u64, py as u64,
+                    self.pop_ax, self.pop_ay, nrows,
+                );
+                if mh != self.pop_hover {
+                    self.ptr_erase();
+                    self.pop_hover = mh;
+                    let (rows, _, n) = self.menu_state();
+                    self.term.ctx_menu_panel(&self.frame, &rows[..n], mh, self.pop_ax, self.pop_ay);
+                    self.ptr = None;
+                }
+            } else if self.ctx_open {
                 // 右键菜单模态：只更新菜单行悬停，底下的标签条/正文不局部重画。
                 let nrows = self.ctx_state(self.ctx_tab).2 as u64;
                 let mh = crate::fbcon::ctx_menu_hit(
@@ -4534,6 +4655,29 @@ impl LiveTerm {
             // 放在这里而不是只放常驻循环：**等待期也会点**（实测：只在 park 里取，
             // 等待期那几下点击就永远读不到）。
             if let Some((cx, cy)) = crate::mouse::take_click() {
+                // ADR-777：空白/输出区弹出的会话菜单开着时，这一击归菜单（点行执行/点外面关）。
+                if self.pop_open {
+                    let (fw, fh, _) = self.frame.geom();
+                    let nrows = self.menu_state().2 as u64;
+                    let row = crate::fbcon::ctx_menu_hit(
+                        fw / crate::fbcon::CELL_W, fh, cx as u64, cy as u64,
+                        self.pop_ax, self.pop_ay, nrows,
+                    );
+                    self.pop_open = false;
+                    self.pop_hover = None;
+                    self.pop_erase();
+                    if let Some(r) = row {
+                        crate::log_info!("会话菜单: 点击 x={} y={} 行={}", cx, cy, r);
+                        self.menu_run(r);
+                        if set_open() {
+                            self.settings_tick();
+                        }
+                    } else {
+                        crate::log_info!("会话菜单: 点在外面 ⇒ 关");
+                    }
+                    self.frame.present();
+                    return;
+                }
                 // ADR-775：tab 右键菜单开着时，这一击归菜单（点行执行/点外面关）。
                 if self.ctx_open {
                     let (fw, fh, _) = self.frame.geom();

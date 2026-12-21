@@ -2479,6 +2479,22 @@ pub fn pane_ctrl_hit(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> Option<u8
     None
 }
 
+/// ADR-777：该像素是否落在窗格的「会话菜单右键热区」——标签栏里非 tab 本体的空白/控件区，
+/// 或标签栏以下的整个输出/会话正文区。tab 本体留给分屏右键菜单；窗格矩形之外不算。
+pub fn pane_menu_spot(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> bool {
+    let x0 = r.x.saturating_mul(CELL_W);
+    let y0 = r.y.saturating_mul(CELL_H);
+    let x1 = r.x.saturating_add(r.cols).saturating_mul(CELL_W);
+    let y1 = r.y.saturating_add(r.rows).saturating_mul(CELL_H);
+    if x_px < x0 || x_px >= x1 || y_px < y0 || y_px >= y1 {
+        return false;
+    }
+    if y_px >= y0 + PANE_BAR_H {
+        return true;
+    }
+    pane_tab_hit(r, n_tabs, x_px, y_px).is_none()
+}
+
 /// 像素坐标 → 某个窗口内的命中项。最右三格是 `-`/`□`/`×`（与标题栏绘制同一份几何）。
 pub fn win_hit(w: WinRect, x_px: u64, y_px: u64) -> WinHit {
     let cx = x_px / CELL_W;

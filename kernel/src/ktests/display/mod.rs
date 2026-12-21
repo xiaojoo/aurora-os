@@ -399,7 +399,7 @@ ktest!(KT_FB_MAP_WC, t_fb_map_wc);
 #[cfg(feature = "framebuffer")]
 fn t_tile_geom() -> bool {
     use crate::fbcon::{
-        ctx_menu_hit, ctx_menu_rect, pane_ctrl_hit, pane_ctrl_left, pane_strip_geom,
+        ctx_menu_hit, ctx_menu_rect, pane_ctrl_hit, pane_ctrl_left, pane_menu_spot, pane_strip_geom,
         pane_tab_hit, tile_at, tile_rects, tile_tab_close, tiled_ctrl_at, tiled_hit,
         tiled_menu_hit, tiled_menu_rect, Hit, LayoutTree, SplitAxis, WinRect, PANE_TAB_CELLS,
         PANE_TAB_ROWS,
@@ -540,6 +540,14 @@ fn t_tile_geom() -> bool {
     let ok_ctrls = pane_ctrl_hit(rr, 2, xr + 212 + 14, 19) == Some(0)
         && pane_ctrl_hit(rr, 2, xr + 244 + 14, 19) == Some(1)
         && pane_ctrl_hit(rr, 2, xr + 40, 19).is_none();
+    // ADR-777：右键会话菜单热区 = 标签栏空白/控件区 + 标签栏以下输出/会话正文区；
+    // tab 本体与窗格外不算（右键 tab 仍归分屏菜单）。
+    let ok_popup = pane_menu_spot(rr, 2, xr + 500, 19)
+        && pane_menu_spot(rr, 2, xr + 40, 60)
+        && pane_menu_spot(rr, 2, xr + 244 + 14, 19)
+        && !pane_menu_spot(rr, 2, xr + 40, 19)
+        && !pane_menu_spot(rr, 2, xr + 196, 19)
+        && !pane_menu_spot(rr, 2, xr - 10, 19);
     // ⑧ ADR-776：分隔线命中（±4px）、拖动改比例、嵌套夹紧与切分保留比例。
     let mut ok_div_hit = false;
     let mut ok_drag_root = false;
@@ -673,16 +681,16 @@ fn t_tile_geom() -> bool {
         && ctl_tab && ctl_xclose && ctl_nowin && menu_x && menu_hit
         && menu_y_low && menu_hit_low
         && ok_nested && ok_selected && ok_remove && ok_nested_tiny
-        && ok_strip && ok_tabhit && ok_ctrls && ok_ctx && ok_rclick
+        && ok_strip && ok_tabhit && ok_ctrls && ok_popup && ok_ctx && ok_rclick
         && ok_div_hit && ok_drag_root && ok_drag_inner && ok_drag_keep
         && ok_clamp_root && ok_clamp_inner && ok_clamp_subtree;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 右键菜单={} 右键队列={} 分隔线命中={} 拖根={} 拖嵌套={} 拖保留={} 夹根={} 夹嵌套={} 夹子树={} ⇒ {}",
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 空白右键={} 右键菜单={} 右键队列={} 分隔线命中={} 拖根={} 拖嵌套={} 拖保留={} 夹根={} 夹嵌套={} 夹子树={} ⇒ {}",
         ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_edge_l, hit_edge_r, hit_top,
         tc_l, tc_r, tc_out, tc_body, ctl_plus, ctl_chev, ctl_plus_r, ctl_chev_r,
         tab_ok, rtab_ok, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit,
         menu_y_low, menu_hit_low, ok_nested, ok_selected, ok_remove, ok_nested_tiny,
-        ok_strip, ok_tabhit, ok_ctrls, ok_ctx, ok_rclick,
+        ok_strip, ok_tabhit, ok_ctrls, ok_popup, ok_ctx, ok_rclick,
         ok_div_hit, ok_drag_root, ok_drag_inner, ok_drag_keep,
         ok_clamp_root, ok_clamp_inner, ok_clamp_subtree, ok
     );
