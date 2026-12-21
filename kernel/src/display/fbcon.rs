@@ -1532,14 +1532,16 @@ fn slot_at(open: u64, pos: u64) -> u64 {
 fn pos_of(open: u64, slot: u64) -> u64 {
     (open & ((1u64 << slot).wrapping_sub(1))).count_ones() as u64
 }
+/// ADR-778：某槽在压缩后的第几位（供滚动时把活动 tab 拉回视口）。
+pub fn tab_pos_of(open: u64, slot: u64) -> u64 {
+    pos_of(open, slot)
+}
 
 pub fn menu_rect(cols: u64, tabs: u64, n_rows: u64) -> (u64, u64, u64) {
     let rows = n_rows.min(MENU_MAX_ROWS);
-    let lay = BarLayout::of(cols);
-    let shown = tab_shown(tabs).min(lay.fit);
-    // 面板锚点压在 `∨` **右侧**：`+`/`∨` 现在按像素画（宽 12/12、间隔 10），
-    // 占满 base..base+56 这 7 格；+5 会让面板盖住 `∨`（实测看不到箭头）。
-    let x = lay.plus_col(shown) + 5; // S9q: 左缘与 ∨ 左缘同一条 plus_col+5 格线(px40)
+    // ADR-778：`+` 已删，面板锚在 `∨` 按钮左缘下方（溢出时 `∨` 钉在右端）。
+    let chev = bar_chev_px(cols.saturating_mul(CELL_W), cols, tab_shown(tabs));
+    let x = chev / CELL_W;
     let x = if x + MENU_W > cols { cols.saturating_sub(MENU_W) } else { x };
     (x.max(1), BAR_H + MENU_GAP, rows)
 }
@@ -1655,6 +1657,94 @@ pub struct BarLayout {
     pub fit: u64,
 }
 
+/// ADR-778：单窗标签条删掉 `+` 后，右端只保留 `∨`（4 格 = 32px 保留区），
+/// 标签超出可用宽度时横向滚动，不再静默隐藏。
+const BAR_CHEV_CELLS: u64 = 4;
+/// 标签条横向滚动条（贴底 3px 高）：只在装不下时出现，绘制/命中/拖动共用。
+pub const SCROLL_TRACK: u32 = 0x00_1B_1B_1B;
+pub const SCROLL_THUMB: u32 = 0x00_6A_6A_6A;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScrollBar {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub thumb_x: u64,
+    pub thumb_w: u64,
+    pub max_off: u64,
+}
+
+fn scroll_bar_geom(x: u64, y: u64, w: u64, h: u64, total: u64, visible: u64, off: u64) -> Option<ScrollBar> {
+    if total <= visible || visible == 0 || w == 0 {
+        return None;
+    }
+    let max_off = total - visible;
+    let off = off.min(max_off);
+    let mut thumb_w = w.saturating_mul(visible) / total;
+    if thumb_w < 16 {
+        thumb_w = 16;
+    }
+    if thumb_w > w {
+        thumb_w = w;
+    }
+    let travel = w - thumb_w;
+    let thumb_x = x + if max_off == 0 { 0 } else { (travel * off + max_off / 2) / max_off };
+    Some(ScrollBar { x, y, w, h, thumb_x, thumb_w, max_off })
+}
+
+/// 滚动条滑块左缘 → 第一个可见 tab 的偏移（向上取整到最近的整数格）。
+pub fn scroll_off_from_thumb(bar: &ScrollBar, thumb_x: u64) -> u64 {
+    let travel = bar.w.saturating_sub(bar.thumb_w);
+    if travel == 0 {
+        return 0;
+    }
+    let tx = thumb_x.clamp(bar.x, bar.x + travel);
+    ((tx - bar.x) * bar.max_off + travel / 2) / travel
+}
+
+/// 让活动 tab 留在窗口内；`cap` 是能同时显示的 tab 数。
+pub fn scroll_off_keep_visible(off: u64, total: u64, cap: u64, active_pos: u64) -> u64 {
+    if cap == 0 || total <= cap {
+        return 0;
+    }
+    let max_off = total - cap;
+    let mut o = off.min(max_off);
+    if active_pos < o {
+        o = active_pos;
+    } else if active_pos >= o + cap {
+        o = active_pos + 1 - cap;
+    }
+    o.min(max_off)
+}
+
+/// 全局标签条 `∨` 按钮左缘（像素）：装得下时紧挨最后一个 tab，溢出时钉在右端。
+pub fn bar_chev_px(fw_px: u64, cols: u64, n_tabs: u64) -> u64 {
+    let lay = BarLayout::of(cols);
+    let after = lay.strip_l.saturating_mul(CELL_W)
+        + n_tabs.saturating_mul(lay.tab_w).saturating_mul(CELL_W)
+        + 6;
+    let max = fw_px.saturating_sub(32);
+    after.min(max)
+}
+
+/// 单窗标签条横向滚动条（溢出时才有）。
+pub fn bar_scroll_geom(fw_px: u64, cols: u64, tabs: u64, off: u64) -> Option<ScrollBar> {
+    let lay = BarLayout::of(cols);
+    let total = tab_shown(tabs);
+    if total <= lay.fit {
+        return None;
+    }
+    let off = off.min(total - lay.fit);
+    let chev = bar_chev_px(fw_px, cols, total);
+    let x0 = lay.strip_l.saturating_mul(CELL_W) + 4;
+    let x1 = chev.saturating_sub(8);
+    if x1 <= x0 {
+        return None;
+    }
+    scroll_bar_geom(x0, BAR_H.saturating_sub(3), x1 - x0, 3, total, lay.fit, off)
+}
+
 impl BarLayout {
     pub fn of(cols: u64) -> Self {
         // 标签条用**半号字**之后，"12 个字符"只占 96px；参考图的标签是窄条
@@ -1666,11 +1756,9 @@ impl BarLayout {
         let strip_l = 1;
         // ADR-773：右上角最小化/最大化/关闭三键已移除，整条标签栏右侧不再给窗控留位。
         let strip_r = cols;
-        let fit = if strip_r > strip_l + tab_w {
-            (strip_r - strip_l) / tab_w
-        } else {
-            0
-        };
+        // ADR-778：`∨` 保留 4 格；标签超出后横向滚动。
+        let avail = strip_r.saturating_sub(strip_l + BAR_CHEV_CELLS);
+        let fit = if avail >= tab_w { avail / tab_w } else { 0 };
         Self { strip_l, strip_r, tab_w, fit }
     }
     /// 标签**紧挨着**排（参考图里两个标签之间没有整格的缝；旧版留了一格=16px，
@@ -1685,10 +1773,6 @@ impl BarLayout {
     /// 字形盒在 2 格宽里居中时左上角的 x 偏移（像素）。
     pub fn glyph_x(&self) -> u64 {
         (BTN_W * CELL_W - GLYPH) / 2
-    }
-    /// `+` 在哪一列
-    pub fn plus_col(&self, shown: u64) -> u64 {
-        self.strip_l + shown * self.tab_w
     }
 }
 
@@ -2311,26 +2395,23 @@ pub fn tile_at(
     None
 }
 
-/// 平铺窗格标签栏内 `+`/`∨` 的像素左缘 `(plus_left, chev_left)`（ADR-773）：
-/// 两枚控件紧贴在该窗格自己的活动标签右边（间隔 4 px），不再挂在整窗最右端；
-/// 窗格太窄放不下时返回 None（不画也不命中）。绘制与命中共用这一份几何。
-pub fn pane_ctrl_left(
-    rects: &[Option<WinRect>; crate::serial::SESSIONS],
-    i: usize,
-) -> Option<(u64, u64)> {
-    let r = rects[i]?;
-    let x0 = r.x * CELL_W;
-    let pane_w = r.cols * CELL_W;
-    let tw = (PANE_TAB_CELLS * CELL_W).min(pane_w);
-    let plus = x0 + tw + 4;
-    let chev = plus + 32;
-    if chev + 28 > x0 + pane_w {
-        return None;
-    }
-    Some((plus, chev))
+/// ADR-778：平铺窗格标签条几何。tab 宽固定 104px（窄窗格按可用宽收紧），装不下时
+/// `off` 指定第一个可见 tab；`∨` 在装得下时紧挨最后一个 tab，装不下时钉在窗格右端；
+/// 溢出时底部画横向滚动条（绘制/命中/拖动共用同一份几何）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PaneStripGeom {
+    pub x0: u64,
+    pub y0: u64,
+    pub tab_w: u64,
+    pub chev: u64,
+    pub off: u64,
+    pub visible: u64,
+    pub overflow: bool,
 }
 
-/// 平铺窗格标签栏的绘制/命中共用几何：`(x0, y0, tab_w)`，单位像素。
+const PANE_CHEV_W: u64 = 32;
+
+/// 平铺窗格标签栏的绘制/命中共用几何：`(x0, y0, tab_w)`（单 tab 兼容路径）。
 fn pane_tab_geom(
     rects: &[Option<WinRect>; crate::serial::SESSIONS],
     i: usize,
@@ -2343,8 +2424,7 @@ fn pane_tab_geom(
     Some((x0, y0, tw))
 }
 
-/// 点是否落在某个平铺窗格标签的关闭 `×` 上（返回会话槽号）。绘制与命中共用
-/// `pane_tab_geom`；命中区覆盖 9px `×` 及周围 2px 余量，比“点中端点”好按。
+/// 点是否落在某个平铺窗格标签的关闭 `×` 上（返回会话槽号；单 tab 兼容路径）。
 pub fn tile_tab_close(
     rects: &[Option<WinRect>; crate::serial::SESSIONS],
     x_px: u64,
@@ -2364,8 +2444,7 @@ pub fn tile_tab_close(
     None
 }
 
-/// 点中了哪个平铺窗格的哪枚标签栏控件：`(会话槽号, 0=+ / 1=∨)`。
-/// 每扇窗格的 `+`/`∨` 都紧跟在它自己的会话 tab 右边（ADR-773）。
+/// 点中了哪个平铺窗格的哪个控件（仅剩 `∨`，返回 (窗格号, 1)）。
 pub fn tiled_ctrl_at(
     rects: &[Option<WinRect>; crate::serial::SESSIONS],
     x_px: u64,
@@ -2377,25 +2456,22 @@ pub fn tiled_ctrl_at(
         if y_px < y0 || y_px >= y0 + PANE_BAR_H {
             continue;
         }
-        let Some((px, cx)) = pane_ctrl_left(rects, i) else { continue };
-        if x_px >= px && x_px < px + 28 {
-            return Some((i, 0));
-        }
-        if x_px >= cx && x_px < cx + 28 {
+        let Some(g) = pane_strip_geom_off(r, 1, 0) else { continue };
+        if x_px >= g.chev && x_px < g.chev + 28 {
             return Some((i, 1));
         }
     }
     None
 }
 
-/// 平铺模式下的整屏命中：各窗格标签栏控件 `+`/`∨` → 窗格标签 `×` → 任一窗格（标签栏或正文）。
+/// 平铺模式下的整屏命中：各窗格 `∨` → 窗格标签 `×` → 任一窗格（标签栏或正文）。
 pub fn tiled_hit(
     rects: &[Option<WinRect>; crate::serial::SESSIONS],
     x_px: u64,
     y_px: u64,
 ) -> Hit {
-    if let Some((_, k)) = tiled_ctrl_at(rects, x_px, y_px) {
-        return if k == 0 { Hit::NewTab } else { Hit::Layout };
+    if let Some((_, _k)) = tiled_ctrl_at(rects, x_px, y_px) {
+        return Hit::Layout;
     }
     if let Some(i) = tile_tab_close(rects, x_px, y_px) {
         return Hit::TabClose(i as u8);
@@ -2407,71 +2483,106 @@ pub fn tiled_hit(
     }
 }
 
-
-/// ADR-775：一个窗格标签条（多 tab + `+`/`∨`）的绘制/命中共用几何。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PaneStripGeom {
-    pub x0: u64,
-    pub y0: u64,
-    pub tab_w: u64,
-    pub plus: u64,
-    pub chev: u64,
-}
-
-/// 计算某窗格标签条的几何：n 个 tab 等宽排布，最大 104 px，总能塞进
-/// `+`(28) + 4 间隙 + 32 间隔 + `∨`(28) 共 64 px 控件区；放不下返回 None。
-pub fn pane_strip_geom(r: WinRect, n_tabs: u64) -> Option<PaneStripGeom> {
+/// 计算某窗格标签条的几何；`n_tabs == 0` 或窗格窄到放不下一个 tab 时返回 None。
+pub fn pane_strip_geom_off(r: WinRect, n_tabs: u64, off: u64) -> Option<PaneStripGeom> {
     if n_tabs == 0 {
         return None;
     }
     let x0 = r.x.saturating_mul(CELL_W);
     let y0 = r.y.saturating_mul(CELL_H);
     let pw = r.cols.saturating_mul(CELL_W);
-    let controls = 4 + 32 + 28;
-    if pw <= controls + 32 {
+    let avail = pw.saturating_sub(PANE_CHEV_W);
+    if avail < 48 {
         return None;
     }
-    let avail = pw - controls;
-    let tab_w = (PANE_TAB_CELLS * CELL_W).min(avail / n_tabs);
-    if tab_w < 48 {
+    let tab_w = (PANE_TAB_CELLS * CELL_W).min(avail);
+    let cap = (avail / tab_w).max(1).min(n_tabs);
+    let overflow = n_tabs > cap;
+    let max_off = n_tabs.saturating_sub(cap);
+    let off = off.min(max_off);
+    let chev = if overflow {
+        x0 + pw.saturating_sub(PANE_CHEV_W)
+    } else {
+        (x0 + n_tabs.saturating_mul(tab_w) + 6).min(x0 + pw.saturating_sub(PANE_CHEV_W))
+    };
+    Some(PaneStripGeom { x0, y0, tab_w, chev, off, visible: cap, overflow })
+}
+
+/// 兼容旧调用：没有滚动偏移（off=0）。
+pub fn pane_strip_geom(r: WinRect, n_tabs: u64) -> Option<PaneStripGeom> {
+    pane_strip_geom_off(r, n_tabs, 0)
+}
+
+/// 某窗格 `∨` 按钮左缘（像素）。
+pub fn pane_chev_left(
+    rects: &[Option<WinRect>; crate::serial::SESSIONS],
+    i: usize,
+    n_tabs: u64,
+    off: u64,
+) -> Option<u64> {
+    let r = rects[i]?;
+    pane_strip_geom_off(r, n_tabs, off).map(|g| g.chev)
+}
+
+/// 平铺窗格标签条横向滚动条（溢出时才有）。
+pub fn pane_scroll_geom(r: WinRect, n_tabs: u64, off: u64) -> Option<ScrollBar> {
+    let g = pane_strip_geom_off(r, n_tabs, off)?;
+    if !g.overflow {
         return None;
     }
-    let plus = x0 + n_tabs * tab_w + 4;
-    let chev = plus + 32;
-    if chev + 28 > x0 + pw {
+    let x0 = g.x0 + 4;
+    let x1 = g.chev.saturating_sub(8);
+    if x1 <= x0 {
         return None;
     }
-    Some(PaneStripGeom { x0, y0, tab_w, plus, chev })
+    scroll_bar_geom(
+        x0,
+        g.y0 + PANE_BAR_H.saturating_sub(3),
+        x1 - x0,
+        3,
+        n_tabs,
+        g.visible,
+        g.off,
+    )
 }
 
 /// 点在某窗格标签条的哪个 tab 上：`(tab 序号, 是否点在关闭 × 上)`。
-pub fn pane_tab_hit(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> Option<(usize, bool)> {
-    let g = pane_strip_geom(r, n_tabs)?;
+pub fn pane_tab_hit_off(
+    r: WinRect,
+    n_tabs: u64,
+    off: u64,
+    x_px: u64,
+    y_px: u64,
+) -> Option<(usize, bool)> {
+    let g = pane_strip_geom_off(r, n_tabs, off)?;
     if y_px < g.y0 || y_px >= g.y0 + PANE_BAR_H {
         return None;
     }
-    if x_px < g.x0 || x_px >= g.x0 + n_tabs * g.tab_w {
+    if x_px < g.x0 || x_px >= g.x0 + g.visible * g.tab_w {
         return None;
     }
-    let pos = ((x_px - g.x0) / g.tab_w) as usize;
-    if pos >= n_tabs as usize {
+    let v = ((x_px - g.x0) / g.tab_w) as u64;
+    let pos = g.off + v;
+    if pos >= n_tabs {
         return None;
     }
-    let tx = g.x0 + pos as u64 * g.tab_w;
+    let tx = g.x0 + v * g.tab_w;
     let close = g.tab_w >= 48
         && x_px >= tx + g.tab_w.saturating_sub(22)
         && x_px < tx + g.tab_w.saturating_sub(2);
-    Some((pos, close))
+    Some((pos as usize, close))
 }
 
-/// 点在某窗格标签条的 `+`（0）或 `∨`（1）上。
-pub fn pane_ctrl_hit(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> Option<u8> {
-    let g = pane_strip_geom(r, n_tabs)?;
+/// 兼容旧调用：没有滚动偏移（off=0）。
+pub fn pane_tab_hit(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> Option<(usize, bool)> {
+    pane_tab_hit_off(r, n_tabs, 0, x_px, y_px)
+}
+
+/// 点在某窗格标签条的 `∨`（1）上；`+` 已删，其余位置不命中。
+pub fn pane_ctrl_hit_off(r: WinRect, n_tabs: u64, off: u64, x_px: u64, y_px: u64) -> Option<u8> {
+    let g = pane_strip_geom_off(r, n_tabs, off)?;
     if y_px < g.y0 || y_px >= g.y0 + PANE_BAR_H {
         return None;
-    }
-    if x_px >= g.plus && x_px < g.plus + 28 {
-        return Some(0);
     }
     if x_px >= g.chev && x_px < g.chev + 28 {
         return Some(1);
@@ -2479,9 +2590,14 @@ pub fn pane_ctrl_hit(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> Option<u8
     None
 }
 
+/// 兼容旧调用：没有滚动偏移（off=0）。
+pub fn pane_ctrl_hit(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> Option<u8> {
+    pane_ctrl_hit_off(r, n_tabs, 0, x_px, y_px)
+}
+
 /// ADR-777：该像素是否落在窗格的「会话菜单右键热区」——标签栏里非 tab 本体的空白/控件区，
 /// 或标签栏以下的整个输出/会话正文区。tab 本体留给分屏右键菜单；窗格矩形之外不算。
-pub fn pane_menu_spot(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> bool {
+pub fn pane_menu_spot_off(r: WinRect, n_tabs: u64, off: u64, x_px: u64, y_px: u64) -> bool {
     let x0 = r.x.saturating_mul(CELL_W);
     let y0 = r.y.saturating_mul(CELL_H);
     let x1 = r.x.saturating_add(r.cols).saturating_mul(CELL_W);
@@ -2492,7 +2608,12 @@ pub fn pane_menu_spot(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> bool {
     if y_px >= y0 + PANE_BAR_H {
         return true;
     }
-    pane_tab_hit(r, n_tabs, x_px, y_px).is_none()
+    pane_tab_hit_off(r, n_tabs, off, x_px, y_px).is_none()
+}
+
+/// 兼容旧调用：没有滚动偏移（off=0）。
+pub fn pane_menu_spot(r: WinRect, n_tabs: u64, x_px: u64, y_px: u64) -> bool {
+    pane_menu_spot_off(r, n_tabs, 0, x_px, y_px)
 }
 
 /// 像素坐标 → 某个窗口内的命中项。最右三格是 `-`/`□`/`×`（与标题栏绘制同一份几何）。
@@ -2519,8 +2640,9 @@ pub fn win_hit(w: WinRect, x_px: u64, y_px: u64) -> WinHit {
     }
 }
 
-/// 屏幕像素坐标 → 命中项。第 0 行是标签栏，其余全是正文。
-pub fn hit_test(
+/// 屏幕像素坐标 → 命中项（ADR-778：带横向滚动偏移，`off` = 第一个可见 tab 的序号）。
+/// 第 0 行是标签栏，其余全是正文；`+` 已删，标签区之外只有 `∨`（Layout）。
+pub fn hit_test_scrolled(
     cols: u64,
     tabs: u64,
     x_px: u64,
@@ -2528,7 +2650,8 @@ pub fn hit_test(
     ch: Chrome,
     active: u64,
     hover: Option<u8>,
-    _fb_w: u64,
+    fb_w: u64,
+    off: u64,
 ) -> Hit {
     let c = x_px / CELL_W;
     let lay = BarLayout::of(cols);
@@ -2539,33 +2662,47 @@ pub fn hit_test(
     if y_px >= BAR_H {
         return Hit::Body;
     }
-    let shown = tab_shown(tabs).min(lay.fit);
-    for pos in 0..shown {
-        let c0 = lay.tab_col(pos);
-        if c >= c0 && c < c0 + lay.tab_w {
-            let slot = slot_at(tabs, pos);
-            let x_visible = slot == active || hover == Some(slot as u8);
-            // `×` 画在 `tab_end-19`、宽 9px，横跨最后三格前两格（rel=tab_w-3..-2）。
-            // 命中必须与画同源：rel+3 覆盖整个画的 ×（否则左半点不动，要按好几下）。
-            // 身份用槽号 slot：位置压缩（左边删了右边左移），关闭/活动认的是真槽。
-            let rel = c - c0;
-            return if rel + 3 >= lay.tab_w && x_visible {
-                Hit::TabClose(slot as u8)
-            } else {
-                Hit::Tab(slot as u8)
-            };
+    let total = tab_shown(tabs);
+    if total > 0 && lay.fit > 0 {
+        let off = off.min(total.saturating_sub(lay.fit));
+        let visible = total.min(lay.fit).min(total - off);
+        for v in 0..visible {
+            let c0 = lay.tab_col(v);
+            if c >= c0 && c < c0 + lay.tab_w {
+                let pos = off + v;
+                let slot = slot_at(tabs, pos);
+                let x_visible = slot == active || hover == Some(slot as u8);
+                // `×` 画在 `tab_end-19`、宽 9px，横跨最后三格前两格（rel=tab_w-3..-2）。
+                // 命中必须与画同源：rel+3 覆盖整个画的 ×（否则左半点不动，要按好几下）。
+                // 身份用槽号 slot：位置压缩（左边删了右边左移），关闭/活动认的是真槽。
+                let rel = c - c0;
+                return if rel + 3 >= lay.tab_w && x_visible {
+                    Hit::TabClose(slot as u8)
+                } else {
+                    Hit::Tab(slot as u8)
+                };
+            }
         }
     }
-    // S6t：`+` 的列要用**实际画出去的那个 shown**，不是写死的 1——两个标签都在时
-    // `plus_col(1)` 落在第二个标签自己的范围里，被上面那个循环先吃掉，`+` 就点不动了。
-    // `+` 占 base..base+26（约三格），`∨` 占 base+26..base+56（约四格）。
-    if c >= lay.plus_col(shown) && c <= lay.plus_col(shown) + 3 {
-        return Hit::NewTab;
-    }
-    if c > lay.plus_col(shown) + 3 && c <= lay.plus_col(shown) + 7 {
+    let chev = bar_chev_px(fb_w.max(cols.saturating_mul(CELL_W)), cols, total);
+    if total > 0 && x_px >= chev && x_px < chev + 28 {
         return Hit::Layout;
     }
     Hit::Bar
+}
+
+/// 兼容旧调用：没有滚动偏移（off=0）。
+pub fn hit_test(
+    cols: u64,
+    tabs: u64,
+    x_px: u64,
+    y_px: u64,
+    ch: Chrome,
+    active: u64,
+    hover: Option<u8>,
+    fb_w: u64,
+) -> Hit {
+    hit_test_scrolled(cols, tabs, x_px, y_px, ch, active, hover, fb_w, 0)
 }
 
 /// 配色取 Windows Terminal 的默认：近黑底（#0C0C0C）+ 浅灰字（#CCCCCC）。
@@ -2837,8 +2974,18 @@ impl Term {
         }
     }
 
-    /// 平铺窗格标签栏里的 `+` / `∨`（ADR-773）：紧贴在窗格自己的 tab 右侧；
-    /// `ctrl`: 0=普通、1=`+` 悬停、2=`∨` 悬停。无最小化/最大化/关闭窗控。
+    /// 横向滚动条（ADR-778）：3px 细条，轨道深、滑块亮；只由当前偏移绘制。
+    fn draw_scroll_bar(&self, f: &Frame, sb: &ScrollBar) {
+        if sb.w == 0 || sb.h == 0 {
+            return;
+        }
+        self.rect_abs(f, sb.x, sb.y, sb.w, sb.h, SCROLL_TRACK);
+        self.rect_abs(f, sb.thumb_x, sb.y, sb.thumb_w, sb.h, SCROLL_THUMB);
+    }
+
+    /// ADR-778：平铺窗格标签栏只剩 `∨`（`+` 已删，新建 shell 走右键会话菜单）；
+    /// 标签溢出时在底边画横向滚动条。`ctrl == 2` 表示 `∨` 悬停。
+    /// 单 tab 兼容包装（旧 caller 不传 n_tabs/off）。
     pub fn paint_pane_ctrl(
         &self,
         f: &Frame,
@@ -2846,31 +2993,9 @@ impl Term {
         i: usize,
         ctrl: u8,
     ) {
-        let Some((px, cx)) = pane_ctrl_left(rects, i) else { return };
         let Some(r) = rects[i] else { return };
-        let y0 = r.y * CELL_H;
-        let box_y = y0 + (PANE_BAR_H - 28) / 2;
-        if ctrl == 1 {
-            self.rounded_rect_abs(f, px, box_y, 28, 28, CTRL_HOVER, PANE_BAR_BG, 4);
-        }
-        if ctrl == 2 {
-            self.rounded_rect_abs(f, cx, box_y, 28, 28, CTRL_HOVER, PANE_BAR_BG, 4);
-        }
-        let cy = y0 + PANE_BAR_H / 2;
-        // `+`：12×12。
-        self.rect_abs(f, px + 8, cy.saturating_sub(1), 12, 2, TAB_TEXT);
-        self.rect_abs(f, px + 13, cy.saturating_sub(6), 2, 12, TAB_TEXT);
-        // `+`/`∨` 之间一条细分隔线。
-        self.rect_abs(f, px + 30, box_y + 6, 1, 16, MENU_EDGE);
-        // `∨`：12×6 的粗折线。
-        for k in 0..6u64 {
-            self.rect_abs(f, cx + 8 + k, cy.saturating_sub(4) + k, 2, 1, TAB_DIM);
-            self.rect_abs(f, cx + 18 - k, cy.saturating_sub(4) + k, 2, 1, TAB_DIM);
-            self.rect_abs(f, cx + 8 + k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
-            self.rect_abs(f, cx + 18 - k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
-        }
+        self.paint_pane_ctrl_geom_off(f, r, 1, 0, ctrl);
     }
-
 
     /// ADR-775：先铺整个窗格标签条的底色（多 tab 时每个 tab 画在它上面）。
     pub fn paint_pane_bar(&self, f: &Frame, r: WinRect) {
@@ -2883,7 +3008,8 @@ impl Term {
     }
 
     /// ADR-775：画窗格标签条的第 `pos` 个 tab（活动 tab 与正文同色并带顶部圆角，
-    /// 非活动 tab 保持栏底色；宽度由 `pane_strip_geom` 统一算，与命中同源）。
+    /// 非活动 tab 保持栏底色；宽度由 `pane_strip_geom_off` 统一算，与命中同源）。
+    /// ADR-778：`off` 指定第一个可见 tab；不可见的 tab 不画。
     pub fn paint_pane_tab_item(
         &self,
         f: &Frame,
@@ -2894,11 +3020,27 @@ impl Term {
         active: bool,
         focused: bool,
     ) {
-        let Some(g) = pane_strip_geom(r, n_tabs) else { return };
-        if pos >= n_tabs as usize || g.tab_w < 16 {
+        self.paint_pane_tab_item_off(f, r, n_tabs, 0, pos, title, active, focused);
+    }
+
+    /// ADR-778：带横向滚动偏移的窗格 tab 绘制。
+    pub fn paint_pane_tab_item_off(
+        &self,
+        f: &Frame,
+        r: WinRect,
+        n_tabs: u64,
+        off: u64,
+        pos: usize,
+        title: &str,
+        active: bool,
+        focused: bool,
+    ) {
+        let Some(g) = pane_strip_geom_off(r, n_tabs, off) else { return };
+        if pos < g.off as usize || pos >= (g.off + g.visible) as usize || g.tab_w < 16 {
             return;
         }
-        let x0 = g.x0 + pos as u64 * g.tab_w;
+        let v = pos as u64 - g.off;
+        let x0 = g.x0 + v * g.tab_w;
         let y0 = g.y0;
         let tw = g.tab_w;
         if active {
@@ -2942,26 +3084,29 @@ impl Term {
         }
     }
 
-    /// ADR-775：多 tab 窗格的 `+` / `∨` 控件（几何来自 `pane_strip_geom`，紧跟最后一个 tab）。
+    /// ADR-775/778：多 tab 窗格的 `∨` 控件 + 溢出时的横向滚动条。
+    /// 单 tab 包装（off=0）。
     pub fn paint_pane_ctrl_geom(&self, f: &Frame, r: WinRect, n_tabs: u64, ctrl: u8) {
-        let Some(g) = pane_strip_geom(r, n_tabs) else { return };
+        self.paint_pane_ctrl_geom_off(f, r, n_tabs, 0, ctrl);
+    }
+
+    /// ADR-778：画出 `∨`（`ctrl == 2` 为悬停底色）与滚动条；几何来自 `pane_strip_geom_off`。
+    pub fn paint_pane_ctrl_geom_off(&self, f: &Frame, r: WinRect, n_tabs: u64, off: u64, ctrl: u8) {
+        let Some(g) = pane_strip_geom_off(r, n_tabs, off) else { return };
         let y0 = g.y0;
         let box_y = y0 + (PANE_BAR_H - 28) / 2;
-        if ctrl == 1 {
-            self.rounded_rect_abs(f, g.plus, box_y, 28, 28, CTRL_HOVER, PANE_BAR_BG, 4);
-        }
         if ctrl == 2 {
             self.rounded_rect_abs(f, g.chev, box_y, 28, 28, CTRL_HOVER, PANE_BAR_BG, 4);
         }
         let cy = y0 + PANE_BAR_H / 2;
-        self.rect_abs(f, g.plus + 8, cy.saturating_sub(1), 12, 2, TAB_TEXT);
-        self.rect_abs(f, g.plus + 13, cy.saturating_sub(6), 2, 12, TAB_TEXT);
-        self.rect_abs(f, g.plus + 30, box_y + 6, 1, 16, MENU_EDGE);
         for k in 0..6u64 {
             self.rect_abs(f, g.chev + 8 + k, cy.saturating_sub(4) + k, 2, 1, TAB_DIM);
             self.rect_abs(f, g.chev + 18 - k, cy.saturating_sub(4) + k, 2, 1, TAB_DIM);
             self.rect_abs(f, g.chev + 8 + k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
             self.rect_abs(f, g.chev + 18 - k, cy.saturating_sub(3) + k, 2, 1, TAB_DIM);
+        }
+        if let Some(sb) = pane_scroll_geom(r, n_tabs, g.off) {
+            self.draw_scroll_bar(f, &sb);
         }
     }
 
@@ -3102,6 +3247,30 @@ impl Term {
                 let _ = self.put_abs(f, x0 + w - 1 - dx, y0 + dy, c);
                 let _ = self.put_abs(f, x0 + dx, y0 + h - 1 - dy, c);
                 let _ = self.put_abs(f, x0 + w - 1 - dx, y0 + h - 1 - dy, c);
+            }
+        }
+    }
+
+    /// ADR-778：外层面板（菜单/popup）的圆角要按**当前帧里真实的底色**做抗锯齿。
+    /// 旧 `rounded_rect_abs(..., BG)` 把四角硬混到 `#0C0C0C`：菜单压在 `#333333`
+    /// 标签栏或 `#202122` 窗格标签栏上时，四角就露出四块黑色三角残角（用户截图）。
+    /// 这里角像素用 `Frame::put_mix(inside, a)` 直接混当前底色（a 是内部覆盖率）。
+    fn rounded_outer_abs(&self, f: &Frame, x0: u64, y0: u64, w: u64, h: u64, inside: u32) {
+        const R: u64 = 5;
+        if w <= 2 * R || h <= 2 * R {
+            self.rect_abs(f, x0, y0, w, h, inside);
+            return;
+        }
+        self.rect_abs(f, x0 + R, y0, w - 2 * R, h, inside);
+        self.rect_abs(f, x0, y0 + R, R, h - 2 * R, inside);
+        self.rect_abs(f, x0 + w - R, y0 + R, R, h - 2 * R, inside);
+        for dy in 0..R {
+            for dx in 0..R {
+                let a = CORNER_AA5[dy as usize][dx as usize] as u32;
+                let _ = f.put_mix(x0 + dx, y0 + dy, inside, a);
+                let _ = f.put_mix(x0 + w - 1 - dx, y0 + dy, inside, a);
+                let _ = f.put_mix(x0 + dx, y0 + h - 1 - dy, inside, a);
+                let _ = f.put_mix(x0 + w - 1 - dx, y0 + h - 1 - dy, inside, a);
             }
         }
     }
@@ -3269,9 +3438,10 @@ impl Term {
             }
         }
     }
-    fn draw_tab_abs(&self, f: &Frame, lay: &BarLayout, pos: u64, slot: u64, active: u64,
+    fn draw_tab_abs(&self, f: &Frame, lay: &BarLayout, xpos: u64, pos: u64, slot: u64, active: u64,
                     hover: Option<u8>, unread: u64, chover: Option<u8>) {
-        let c0 = lay.tab_col(pos);
+        // ADR-778：`xpos` 是屏幕上的可见位置，`pos` 是逻辑压缩位置（标题编号用）。
+        let c0 = lay.tab_col(xpos);
         let x0 = c0 * CELL_W;
         let tab_w = lay.tab_w;
         let wtab = tab_w * CELL_W;
@@ -3346,77 +3516,95 @@ impl Term {
         }
     }
 
-    /// 悬停变化：**只重画离开和进入的那两个标签**（整条重画会让顶部闪一下）。
-    pub fn bar_hover(&self, f: &Frame, n_tabs: u64, active: u64,
-                     old: Option<u8>, new: Option<u8>, unread: u64, ctrl: u8, chover: Option<u8>) {
-        let lay = BarLayout::of(self.cols);
-        let shown = tab_shown(n_tabs).min(lay.fit);
-        const TAB_TOP: u64 = 8;
-        // 离开的那个：按它**当前压缩位置**整块刷回条底再重画（位置是压缩后的）。
-        if let Some(o) = old {
-            if (n_tabs >> o) & 1 == 1 {
-                let p = pos_of(n_tabs, o as u64);
-                let x0 = lay.tab_col(p) * CELL_W;
-                self.rect_abs(f, x0, TAB_TOP, lay.tab_w * CELL_W, BAR_H - TAB_TOP, TITLE_BG);
-                self.draw_tab_abs(f, &lay, p, o as u64, active, new, unread, chover);
-            }
-        }
-        // 进入的那个：hover 底会整块盖住，**不再先刷**——先刷一遍再画就是"闪一下"。
-        if let Some(n) = new {
-            if Some(n) != old && (n_tabs >> n) & 1 == 1 {
-                let p = pos_of(n_tabs, n as u64);
-                self.draw_tab_abs(f, &lay, p, n as u64, active, new, unread, chover);
-            }
-        }
-        // 悬停重画可能把选中标签的底角圆脚盖掉（邻居整块刷底），补一遍。
-        if active < 64 && (n_tabs >> active) & 1 == 1 {
-            let ap = pos_of(n_tabs, active);
-            if ap < shown {
-                self.tab_fillets_abs(f, lay.tab_col(ap) * CELL_W, lay.tab_w * CELL_W);
-            }
-        }
-        // 抹掉的那块矩形从 `plus_col` 那一列开始 ⇒ `+`/`∨` 跟着没了；hover 重画不经过
-        // 整条 `tab_bar`，所以在这里补回来（关掉最后一个标签后，条上至少还剩两枚可点的图标）。
-        self.plus_chevron(f, &lay, shown, ctrl);
-    }
-
-    /// `+` 与它右边那个 `∨`。**单独成一个方法**：`tab_col(i)` 恰好等于 `plus_col(i)`，
-    /// 所以 `bar_hover` 抹掉一个标签的那块 240px **正好把这两枚图标一起抹掉**；而 hover
-    /// 重画不经过整条 `tab_bar` ⇒ 之前没人把它们画回来（实测：40px 的条上一个墨点都没有）。
-    fn plus_chevron(&self, f: &Frame, lay: &BarLayout, shown: u64, ctrl: u8) {
-        if lay.fit == 0 {
+    /// ADR-778：单窗标签条只剩右端 `∨`（`+` 已删）；`ctrl == 1` 表示悬停在 `∨` 上；
+    /// 溢出时贴底画出横向滚动条。
+    fn chevron_only(&self, f: &Frame, cols: u64, total: u64, ctrl: u8, off: u64) {
+        let fw = f.geom().0;
+        let chev = bar_chev_px(fw, cols, total);
+        if total == 0 {
             return;
         }
-        let plus_c = lay.plus_col(shown);
-        if plus_c + 1 >= lay.strip_r {
-            return;
+        if ctrl == 1 {
+            self.rounded_rect_abs(f, chev, 12, 28, 24, CTRL_HOVER, TITLE_BG, 4);
         }
-        // 两枚图标相互间隔 10 px、垂直中心 24（与标签里 `×` 同一条线）。
-        let base = plus_c * CELL_W;
-        let px0 = base + 9;
-        if ctrl == 0 { self.rounded_rect_abs(f, base + 3, 12, 24, 24, CTRL_HOVER, TITLE_BG, 4); }
-        self.rect_abs(f, px0 + 5, 18, 2, 12, TAB_TEXT);
-        self.rect_abs(f, px0, 23, 12, 2, TAB_TEXT);
-        // S17: separator at base+30 => + right(20)->|(30) gap 9 == |(30)->V(40) gap 9
-        self.rect_abs(f, base + 30, 16, 1, 16, MENU_EDGE);
-        if ctrl == 1 { self.rounded_rect_abs(f, base + 34, 12, 24, 24, CTRL_HOVER, TITLE_BG, 4); }
-        let dx = base + 40; // S9q: ∨ 左缘落到 plus_col+5 格线，与下拉面板左缘对齐
+        let dx = chev + 8;
         for k in 0..6u64 {
             self.rect_abs(f, dx + k, 21 + k, 2, 1, TAB_DIM);
             self.rect_abs(f, dx + 11 - k, 21 + k, 2, 1, TAB_DIM);
             self.rect_abs(f, dx + k, 22 + k, 2, 1, TAB_DIM);
             self.rect_abs(f, dx + 11 - k, 22 + k, 2, 1, TAB_DIM);
         }
+        if let Some(sb) = bar_scroll_geom(fw, cols, total, off) {
+            self.draw_scroll_bar(f, &sb);
+        }
+    }
+
+    /// 悬停变化：**只重画离开和进入的那两个标签**（整条重画会让顶部闪一下）。
+    pub fn bar_hover(&self, f: &Frame, n_tabs: u64, active: u64,
+                     old: Option<u8>, new: Option<u8>, unread: u64, ctrl: u8, chover: Option<u8>) {
+        self.bar_hover_scrolled(f, n_tabs, active, old, new, unread, ctrl, chover, 0);
+    }
+
+    /// ADR-778：带横向滚动偏移的单窗标签栏悬停局部重画。
+    pub fn bar_hover_scrolled(&self, f: &Frame, n_tabs: u64, active: u64,
+                              old: Option<u8>, new: Option<u8>, unread: u64, ctrl: u8,
+                              chover: Option<u8>, off: u64) {
+        let lay = BarLayout::of(self.cols);
+        let total = tab_shown(n_tabs);
+        let off = if total > lay.fit && lay.fit > 0 { off.min(total - lay.fit) } else { 0 };
+        let visible = total.min(lay.fit).min(total.saturating_sub(off));
+        const TAB_TOP: u64 = 8;
+        // 离开的那个：按它**当前压缩位置**整块刷回条底再重画（位置是压缩后的）。
+        if let Some(o) = old {
+            if (n_tabs >> o) & 1 == 1 {
+                let p = pos_of(n_tabs, o as u64);
+                if p >= off && p < off + visible {
+                    let v = p - off;
+                    let x0 = lay.tab_col(v) * CELL_W;
+                    self.rect_abs(f, x0, TAB_TOP, lay.tab_w * CELL_W, BAR_H - TAB_TOP, TITLE_BG);
+                    self.draw_tab_abs(f, &lay, v, p, o as u64, active, new, unread, chover);
+                }
+            }
+        }
+        // 进入的那个：hover 底会整块盖住，**不再先刷**——先刷一遍再画就是"闪一下"。
+        if let Some(n) = new {
+            if Some(n) != old && (n_tabs >> n) & 1 == 1 {
+                let p = pos_of(n_tabs, n as u64);
+                if p >= off && p < off + visible {
+                    let v = p - off;
+                    self.draw_tab_abs(f, &lay, v, p, n as u64, active, new, unread, chover);
+                }
+            }
+        }
+        // 悬停重画可能把选中标签的底角圆脚盖掉（邻居整块刷底），补一遍。
+        if active < 64 && (n_tabs >> active) & 1 == 1 {
+            let ap = pos_of(n_tabs, active);
+            if ap >= off && ap < off + visible {
+                let v = ap - off;
+                self.tab_fillets_abs(f, lay.tab_col(v) * CELL_W, lay.tab_w * CELL_W);
+            }
+        }
+        // 悬停重画可能把 `∨`/滚动条抹掉（离开的 tab 整块刷底包含底部 3px），补回来。
+        self.chevron_only(f, self.cols, total, ctrl, off);
     }
 
     pub fn tab_bar(&self, f: &Frame, n_tabs: u64, active: u64, hover: Option<u8>, unread: u64, ctrl: u8, chover: Option<u8>) {
+        self.tab_bar_scrolled(f, n_tabs, active, hover, unread, ctrl, chover, 0);
+    }
+
+    /// ADR-778：带横向滚动偏移的单窗全局标签栏（删 `+`；标签超出可用宽时只画可见段，
+    /// 底部画滚动条，活动 tab 由调用方先按 `scroll_off_keep_visible` 拉回可视区）。
+    pub fn tab_bar_scrolled(&self, f: &Frame, n_tabs: u64, active: u64, hover: Option<u8>, unread: u64,
+                            ctrl: u8, chover: Option<u8>, off: u64) {
         // S9r：条底铺到**帧缓冲实际宽度**，不是 `cols*CELL_W`——活终端 cols=159 时
         // cols*8=1272，右侧 8px 会留黑缝（用户圈出的空隙）。用 f.geom().0=1280 铺满。
         let w = f.geom().0;
         // 2) 标签：几何来自 `BarLayout`（与命中测试同一份）
         let lay = BarLayout::of(self.cols);
-        let (tab_w, strip_r, fit) = (lay.tab_w, lay.strip_r, lay.fit);
-        let shown = tab_shown(n_tabs).min(fit);
+        let (tab_w, fit) = (lay.tab_w, lay.fit);
+        let total = tab_shown(n_tabs);
+        let off = if total > fit && fit > 0 { off.min(total - fit) } else { 0 };
+        let visible = total.min(fit).min(total.saturating_sub(off));
         // 1) S9i：只清"左缘 + 末标签以右"两条带；标签矩形由 draw_tab_abs 自刷底。
         //    旧版先整条刷 TITLE_BG 再画标签，单缓冲下显示器会抓到"整条空白"的中间帧
         //    ⇒ 加/减标签时整条闪一下。现在标签区从不被整体刷白，闪烁消除。
@@ -3425,34 +3613,28 @@ impl Term {
         // 顶缘（标签圆角以上 8px）恒为条底：不整条刷白后这里若不清，会留下上一帧的黑块
         // （用户实测"多出来一块黑色"）。只刷这 8px 薄带，标签区仍由 draw_tab_abs 自刷。
         self.rect_abs(f, 0, 0, w, 8, TITLE_BG);
-        let tail_x = lay.tab_col(shown) * CELL_W;
+        let tail_x = (left_end + visible * tab_w * CELL_W).min(w);
         if tail_x < w {
             self.rect_abs(f, tail_x, 0, w - tail_x, BAR_H, TITLE_BG);
         }
 
-        for pos in 0..shown {
+        for v in 0..visible {
+            let pos = off + v;
             let slot = slot_at(n_tabs, pos);
-            self.draw_tab_abs(f, &lay, pos, slot, active, hover, unread, chover);
+            self.draw_tab_abs(f, &lay, v, pos, slot, active, hover, unread, chover);
         }
         // 选中标签的底角圆脚画在**整条之后**：右边邻居的矩形会盖住它。
         if active < 64 && (n_tabs >> active) & 1 == 1 {
             let ap = pos_of(n_tabs, active);
-            if ap < shown {
-                self.tab_fillets_abs(f, lay.tab_col(ap) * CELL_W, tab_w * CELL_W);
+            if ap >= off && ap < off + visible {
+                let v = ap - off;
+                self.tab_fillets_abs(f, lay.tab_col(v) * CELL_W, tab_w * CELL_W);
             }
         }
-        // 3) `+` 与它右边那个 `∨`：单独成方法，因为 `bar_hover` 也必须能补画它们。
-        self.plus_chevron(f, &lay, shown, ctrl);
-        // 4) 装不下 ⇒ 折叠指示（`n_tabs` 是槽位掩码，必须按存活标签计数再和 `fit` 比；
-        //    旧写法直接拿掩码值比，3 个会话（掩码 0b111=7）就会误画一个折叠叉）
-        if tab_shown(n_tabs) > fit {
-            let x = strip_r.saturating_sub(1) * CELL_W + 4;
-            for i in 0..5u64 {
-                let _ = self.put_abs(f, x + 3 + i, 12 + i, TAB_TEXT);
-                let _ = self.put_abs(f, x + 7 - i, 12 + i, TAB_TEXT);
-            }
-        }
+        // 3) `∨` 与溢出滚动条（`+` 已删；新建 shell 走右键会话菜单）。
+        self.chevron_only(f, self.cols, total, ctrl, off);
         // ADR-773：右上角最小化/最大化/关闭三键不再绘制。
+        // ADR-778：不再静默隐藏溢出标签，改为横向滚动（滚动条由 chevron_only 画）。
     }
 
     /// 只重画面板的**一行**（悬停在一行之间移动时用；整块重画会让列表闪一下）。
@@ -3543,6 +3725,23 @@ impl Term {
     }
 
 
+    /// ADR-778：会话右键菜单单行重画（悬停切换时只重画这一行，不重画外框/圆角；
+    /// 外框圆角按原底色混合后，不能再被悬停更新按旧常量覆盖成黑角）。
+    pub fn ctx_menu_row_at(
+        &self,
+        f: &Frame,
+        rows: &[MenuRow],
+        i: u8,
+        hover: Option<u8>,
+        ax_px: u64,
+        ay_px: u64,
+    ) {
+        let (fw, fh, _) = f.geom();
+        let cols = fw / CELL_W;
+        let (x, y, n) = ctx_menu_rect(cols, fh, ax_px, ay_px, rows.len() as u64);
+        self.menu_row_at(f, x, y, n, rows, i, hover);
+    }
+
     /// ADR-775：tab 右键分屏菜单（放在本次右键的指针锚点处）。
     pub fn ctx_menu_panel(
         &self,
@@ -3567,16 +3766,15 @@ impl Term {
         rows: &[MenuRow],
         hover: Option<u8>,
     ) {
-        // 面板本体：**没有左边框**（用户裁决），四角 8px 圆角，底部留 `MENU_PAD_B` 的空白。
-        self.rounded_rect_abs(
+        // 面板本体：**没有左边框**（用户裁决），四角小圆角，底部留 `MENU_PAD_B` 的空白。
+        // ADR-778：外框四角按当前帧底像素混色（不再硬混到 BG，避免压在标签栏上露黑角）。
+        self.rounded_outer_abs(
             f,
             x * CELL_W,
             y,
             MENU_W * CELL_W,
             MENU_PAD_T + n * MENU_ROW_H + MENU_PAD_B,
             MENU_BG,
-            BG,
-            5,
         );
         for (i, r) in rows.iter().take(n as usize).enumerate() {
             let yy = y + MENU_PAD_T + i as u64 * MENU_ROW_H;
@@ -4079,7 +4277,8 @@ impl Term {
 /// 现在这里只画正文并把光标位置交回去，闪烁由 `LiveTerm` 在那一格上局部画/擦。
 pub fn redraw_window(term: &Term, f: &Frame, max_lines: usize, sid: usize,
                      tabs: u64, active: u64, ch: Chrome,
-                     hover: Option<u8>, unread: u64, ctrl: u8, chover: Option<u8>) -> (usize, u64, u64) {
+                     hover: Option<u8>, unread: u64, ctrl: u8, chover: Option<u8>,
+                     tab_off: u64) -> (usize, u64, u64) {
     // 版面（S6t）：**标签栏（可收起）→ 正文自顶向下 → 尾行紧跟正文**。
     // 旧版把输入行钉在最后一行，是因为内核日志会一直往下写、提示符会被日志粘住；今天
     // 日志退出画面环之后那个理由没了，钉底反而让短会话的提示符悬在屏幕中间。
@@ -4087,7 +4286,7 @@ pub fn redraw_window(term: &Term, f: &Frame, max_lines: usize, sid: usize,
     // 标签条已经画在正文视口之外（`BAR_H`）⇒ 正文永远从第 0 行起。
     if ch.tabs() {
         term.clear_gap(f);
-        term.tab_bar(f, tabs, active, hover, unread, ctrl, chover);
+        term.tab_bar_scrolled(f, tabs, active, hover, unread, ctrl, chover, tab_off);
     } else {
         // 浮窗/最大化：先整块刷底色（否则上一帧的标签栏会留在第一行）。三个按钮**放到最后画**——
         // 正文从第 0 行开始，先画按钮会被第 0 行的文字整行盖掉（本轮实测：按钮像素 0）。

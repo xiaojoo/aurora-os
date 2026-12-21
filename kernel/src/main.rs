@@ -2876,6 +2876,13 @@ struct LiveTerm {
     pop_hover: Option<u8>,
     /// ADR-776：正在拖动的分屏分隔线句柄（左键按住期间有效；松开/取消/删窗格时清空）。
     split_drag: Option<crate::fbcon::SplitHandle>,
+    /// ADR-778：单窗全局标签条的横向滚动偏移（第一个可见 tab 序号）；溢出时才有非零值。
+    tab_off: u64,
+    /// ADR-778：平铺各窗格标签条的横向滚动偏移（按窗格号索引）。
+    pane_off: [u64; crate::serial::SESSIONS],
+    /// ADR-778：正在拖动的标签滚动条 `(目标：u8::MAX=单窗全局 / 其余=窗格号, 抓取点到滑块左缘px)`。
+    #[cfg(feature = "ps2-mouse")]
+    tab_scroll_drag: Option<(u8, u64)>,
     /// 上一拍是否处于平铺分屏版面：从分屏退回单正文时要整屏刷底，清掉旧窗格。
     last_tiled: bool,
     /// #58：指针停在哪一个标签上（`None` = 不在标签条目上）。**画与命中共用这一格**。
@@ -3003,6 +3010,10 @@ impl LiveTerm {
             pop_ay: 0,
             pop_hover: None,
             split_drag: None,
+            tab_off: 0,
+            pane_off: [0; crate::serial::SESSIONS],
+            #[cfg(feature = "ps2-mouse")]
+            tab_scroll_drag: None,
             last_tiled: false,
             #[cfg(feature = "wm")]
             desk: (u64::MAX, false, 0),
@@ -3287,7 +3298,8 @@ impl LiveTerm {
             return;
         }
         let open = (0..crate::serial::SESSIONS).filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
-        self.term.bar_hover(&self.frame, open, active, old, new, self.unread_mask(active), self.ctrl_hover, self.close_hover);
+        self.term.bar_hover_scrolled(&self.frame, open, active, old, new, self.unread_mask(active),
+                                     self.ctrl_hover, self.close_hover, self.tab_off);
         // 条刚被重画 ⇒ 指针保存的旧底作废，否则下一次移动把旧像素贴回 `+`/`∨` 上。
         self.ptr = None;
     }
@@ -3311,12 +3323,178 @@ impl LiveTerm {
             }
             return;
         }
-        self.term.tab_bar(&self.frame, open, active, self.hover, self.unread_mask(active), self.ctrl_hover, self.close_hover);
+        let cols = self.term.dims().0;
+        let lay = crate::fbcon::BarLayout::of(cols);
+        let total = crate::fbcon::tab_shown(open);
+        let max_off = if lay.fit > 0 { total.saturating_sub(lay.fit) } else { 0 };
+        self.tab_off = self.tab_off.min(max_off);
+        self.term.tab_bar_scrolled(&self.frame, open, active, self.hover, self.unread_mask(active),
+                                   self.ctrl_hover, self.close_hover, self.tab_off);
         self.ptr = None;
         if self.menu {
             let (rows, _, nrows) = self.menu_state();
             self.term.menu_panel(&self.frame, open, &rows[..nrows], self.menu_hover);
         }
+    }
+
+    /// ADR-778：把单窗全局标签条的活动 tab 拉回可视区（只在活动/标签集合变化时调用，
+    /// 拖动滚动条时不调用，否则会跟用户抢滚动位置）。
+    fn follow_single_tab(&mut self, open: u64, active: u64) {
+        let cols = self.term.dims().0;
+        let lay = crate::fbcon::BarLayout::of(cols);
+        let total = crate::fbcon::tab_shown(open);
+        let active_pos = if active < 64 && (open >> active) & 1 == 1 {
+            crate::fbcon::tab_pos_of(open, active)
+        } else {
+            0
+        };
+        self.tab_off = crate::fbcon::scroll_off_keep_visible(self.tab_off, total, lay.fit, active_pos);
+    }
+
+    /// ADR-778：把某平铺窗格的活动 tab 拉回可视区。
+    fn follow_pane_tab(&mut self, p: usize, r: crate::fbcon::WinRect) {
+        let st = self.panes[p];
+        if st.tabs == 0 {
+            self.pane_off[p] = 0;
+            return;
+        }
+        let n = st.tabs.count_ones() as u64;
+        if let Some(g) = crate::fbcon::pane_strip_geom_off(r, n, self.pane_off[p]) {
+            let ap = crate::fbcon::tab_pos_of(st.tabs as u64, st.active as u64);
+            self.pane_off[p] = crate::fbcon::scroll_off_keep_visible(self.pane_off[p], n, g.visible, ap);
+            self.pane_off[p] = self.pane_off[p].min(n.saturating_sub(g.visible));
+        }
+    }
+
+    /// ADR-778：标签集合/活动会话变化后，让单窗或各窗格的活动 tab 自动进入视口。
+    fn follow_all_tabs(&mut self) {
+        let (_, tabs, active, chrome) = self.layout();
+        let open = (0..crate::serial::SESSIONS)
+            .filter(|i| !self.closed[*i])
+            .fold(0u64, |m, i| m | (1u64 << i));
+        if let Some(rects) = self.tiled_rects(tabs, chrome) {
+            self.tab_off = 0;
+            for p in 0..crate::serial::SESSIONS {
+                if let Some(r) = rects[p] {
+                    self.follow_pane_tab(p, r);
+                }
+            }
+        } else {
+            self.follow_single_tab(open, active);
+        }
+    }
+
+    /// ADR-778：找到当前标签滚动条的几何（`target == u8::MAX` 是单窗全局条，否则是窗格号）。
+    #[cfg(feature = "ps2-mouse")]
+    fn scroll_bar_for(&self, target: u8) -> Option<crate::fbcon::ScrollBar> {
+        let (_, tabs, _, chrome) = self.layout();
+        if target == u8::MAX {
+            if self.tiled_rects(tabs, chrome).is_some() {
+                return None;
+            }
+            let open = (0..crate::serial::SESSIONS)
+                .filter(|i| !self.closed[*i])
+                .fold(0u64, |m, i| m | (1u64 << i));
+            let fw = self.frame.geom().0;
+            let cols = self.term.dims().0;
+            return crate::fbcon::bar_scroll_geom(fw, cols, open, self.tab_off);
+        }
+        let rects = self.tiled_rects(tabs, chrome)?;
+        let p = target as usize;
+        if p >= crate::serial::SESSIONS {
+            return None;
+        }
+        let r = rects[p]?;
+        let st = self.panes[p];
+        let n = st.tabs.count_ones() as u64;
+        if n == 0 {
+            return None;
+        }
+        crate::fbcon::pane_scroll_geom(r, n, self.pane_off[p])
+    }
+
+    /// ADR-778：屏幕坐标命中的标签滚动条（单窗全局或某个平铺窗格）。底边 3px 细条，
+    /// 命中放宽到上方 2px（共 5px 高），避免必须精确压在 3 个像素上。
+    #[cfg(feature = "ps2-mouse")]
+    fn scroll_bar_at(&self, x_px: u64, y_px: u64) -> Option<(u8, crate::fbcon::ScrollBar)> {
+        let (_, tabs, _, chrome) = self.layout();
+        if let Some(rects) = self.tiled_rects(tabs, chrome) {
+            for p in 0..crate::serial::SESSIONS {
+                if rects[p].is_none() {
+                    continue;
+                }
+                if let Some(bar) = self.scroll_bar_for(p as u8) {
+                    if y_px >= bar.y.saturating_sub(2)
+                        && y_px < bar.y + bar.h
+                        && x_px >= bar.x
+                        && x_px < bar.x + bar.w
+                    {
+                        return Some((p as u8, bar));
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some(bar) = self.scroll_bar_for(u8::MAX) {
+            if y_px >= bar.y.saturating_sub(2)
+                && y_px < bar.y + bar.h
+                && x_px >= bar.x
+                && x_px < bar.x + bar.w
+            {
+                return Some((u8::MAX, bar));
+            }
+        }
+        None
+    }
+
+    /// ADR-778：拖动滚动条到指针像素处。轨道点击（不在滑块上）先把滑块中心跳到点击处。
+    #[cfg(feature = "ps2-mouse")]
+    fn scroll_drag_apply(&mut self, px: i32) {
+        let Some((target, grab)) = self.tab_scroll_drag else { return };
+        let Some(bar) = self.scroll_bar_for(target) else {
+            self.tab_scroll_drag = None;
+            return;
+        };
+        let travel = bar.w.saturating_sub(bar.thumb_w);
+        let p = px.max(0) as u64;
+        let desired = p.saturating_sub(grab).clamp(bar.x, bar.x + travel);
+        let off = crate::fbcon::scroll_off_from_thumb(&bar, desired);
+        let changed = if target == u8::MAX {
+            let old = self.tab_off;
+            self.tab_off = off;
+            old != off
+        } else {
+            let idx = target as usize;
+            if idx >= crate::serial::SESSIONS {
+                return;
+            }
+            let old = self.pane_off[idx];
+            self.pane_off[idx] = off;
+            old != off
+        };
+        if changed {
+            let (_, _, active, _) = self.layout();
+            self.bar_only(active);
+        }
+    }
+
+    /// ADR-778：每拍轮询左键；松开时结束滚动条拖动，按住时按指针位置更新偏移。
+    #[cfg(feature = "ps2-mouse")]
+    fn scroll_drag_step(&mut self) -> bool {
+        let Some((target, _)) = self.tab_scroll_drag else { return false };
+        if crate::mouse::buttons() & 0x01 == 0 {
+            self.tab_scroll_drag = None;
+            let off = if target == u8::MAX {
+                self.tab_off
+            } else {
+                self.pane_off.get(target as usize).copied().unwrap_or(0)
+            };
+            crate::log_info!("标签滚动: 拖动结束 目标={} off={}", target, off);
+            return false;
+        }
+        let (px, _) = crate::mouse::pos();
+        self.scroll_drag_apply(px);
+        true
     }
 
     /// 面板行**每次现算**：会话页关掉后列表要跟着变（用户裁决：
@@ -3995,7 +4173,7 @@ impl LiveTerm {
                     continue;
                 }
                 let n = st.tabs.count_ones() as u64;
-                if let Some((pos, _)) = crate::fbcon::pane_tab_hit(r, n, x_px, y_px) {
+                if let Some((pos, _)) = crate::fbcon::pane_tab_hit_off(r, n, self.pane_off[p], x_px, y_px) {
                     if let Some(slot) = Self::nth_tab(st.tabs, pos) {
                         return Some(slot as u8);
                     }
@@ -4005,7 +4183,7 @@ impl LiveTerm {
         }
         let cols = self.term.dims().0;
         let fb_w = self.frame.geom().0;
-        match crate::fbcon::hit_test(cols, tabs, x_px, y_px, chrome, active, self.hover, fb_w) {
+        match crate::fbcon::hit_test_scrolled(cols, tabs, x_px, y_px, chrome, active, self.hover, fb_w, self.tab_off) {
             crate::fbcon::Hit::Tab(i) | crate::fbcon::Hit::TabClose(i) => Some(i),
             _ => None,
         }
@@ -4031,7 +4209,7 @@ impl LiveTerm {
                     continue;
                 }
                 let n = st.tabs.count_ones() as u64;
-                if crate::fbcon::pane_menu_spot(r, n, x, y) {
+                if crate::fbcon::pane_menu_spot_off(r, n, self.pane_off[p], x, y) {
                     self.open_pop(x, y, Some(p));
                     return true;
                 }
@@ -4078,15 +4256,15 @@ impl LiveTerm {
                 continue;
             }
             let n = st.tabs.count_ones() as u64;
-            if let Some(k) = crate::fbcon::pane_ctrl_hit(r, n, x_px, y_px) {
+            if let Some(k) = crate::fbcon::pane_ctrl_hit_off(r, n, self.pane_off[p], x_px, y_px) {
                 return Some((p as u8, k));
             }
         }
         None
     }
 
-    /// 分屏窗格点击（ADR-775）：`+`（新建 shell 到该窗格）/ `∨`（下拉菜单）/
-    /// tab 本体（切换或关闭）/ 正文（聚焦该窗格）。返回 0=无动作, 1=需要重画, 2=关闭了会话。
+    /// 分屏窗格点击（ADR-775/778）：`∨`（下拉菜单；`+` 已删，新建 shell 走右键会话菜单）/
+    /// tab 本体（切换或关闭；带横向滚动偏移）/ 正文（聚焦该窗格）。返回 0=无动作, 1=需要重画, 2=关闭了会话。
     fn pane_click(
         &mut self,
         rects: &[Option<crate::fbcon::WinRect>; crate::serial::SESSIONS],
@@ -4108,27 +4286,22 @@ impl LiveTerm {
                 continue;
             }
             let n = st.tabs.count_ones() as u64;
-            if let Some(k) = crate::fbcon::pane_ctrl_hit(r, n, x_px, y_px) {
+            if crate::fbcon::pane_ctrl_hit_off(r, n, self.pane_off[p], x_px, y_px).is_some() {
                 self.focus_pane = p as u8;
                 if session_open(st.active as usize) {
                     crate::user::set_active_session(st.active);
                 }
-                if k == 0 {
-                    crate::log_info!("分屏: 窗格 {} 点 +", p);
-                    request_spawn();
-                } else {
-                    self.ctx_open = false;
-                    self.ctx_hover = None;
-                    self.menu = true;
-                    self.menu_hover = None;
-                    self.menu_anchor = crate::fbcon::pane_strip_geom(r, n).map(|g| g.chev).unwrap_or(0);
-                    self.menu_anchor_y = y0;
-                    crate::log_info!("分屏: 窗格 {} 打开 ∨ 菜单 锚x={} y={}", p, self.menu_anchor, self.menu_anchor_y);
-                }
+                self.ctx_open = false;
+                self.ctx_hover = None;
+                self.menu = true;
+                self.menu_hover = None;
+                self.menu_anchor = crate::fbcon::pane_strip_geom_off(r, n, self.pane_off[p]).map(|g| g.chev).unwrap_or(0);
+                self.menu_anchor_y = y0;
+                crate::log_info!("分屏: 窗格 {} 打开 ∨ 菜单 锚x={} y={}", p, self.menu_anchor, self.menu_anchor_y);
                 self.invalidate();
                 return 1;
             }
-            if let Some((pos, close)) = crate::fbcon::pane_tab_hit(r, n, x_px, y_px) {
+            if let Some((pos, close)) = crate::fbcon::pane_tab_hit_off(r, n, self.pane_off[p], x_px, y_px) {
                 let Some(slot) = Self::nth_tab(st.tabs, pos) else { return 0 };
                 if close {
                     crate::log_info!("分屏: 窗格 {} 关闭会话 {} ×", p, slot);
@@ -4139,6 +4312,7 @@ impl LiveTerm {
                     self.panes[p].active = slot as u8;
                     self.focus_pane = p as u8;
                     crate::user::set_active_session(slot as u8);
+                    self.follow_pane_tab(p, r);
                     self.invalidate();
                     crate::log_info!("分屏: 窗格 {} 切到会话 {} tab", p, slot);
                     return 1;
@@ -4233,6 +4407,11 @@ impl LiveTerm {
             let n = st.tabs.count_ones() as u64;
             let focused = p as u8 == self.focus_pane;
             let active = st.active as usize;
+            let mut off = self.pane_off[p];
+            if let Some(g) = crate::fbcon::pane_strip_geom_off(r, n, off) {
+                off = g.off;
+                self.pane_off[p] = off;
+            }
             self.term.paint_pane_bar(&self.frame, r);
             let mut bits = st.tabs;
             let mut pos = 0usize;
@@ -4240,8 +4419,8 @@ impl LiveTerm {
                 let slot = Self::first_tab(bits).unwrap_or(0);
                 bits &= !(1u8 << slot);
                 let label = self.session_label(slot);
-                self.term.paint_pane_tab_item(
-                    &self.frame, r, n, pos, label, slot == active, focused,
+                self.term.paint_pane_tab_item_off(
+                    &self.frame, r, n, off, pos, label, slot == active, focused,
                 );
                 pos += 1;
             }
@@ -4249,7 +4428,7 @@ impl LiveTerm {
                 Some((pp, k)) if pp as usize == p => k + 1,
                 _ => 0,
             };
-            self.term.paint_pane_ctrl_geom(&self.frame, r, n, ctrl);
+            self.term.paint_pane_ctrl_geom_off(&self.frame, r, n, off, ctrl);
             let px = r.x * CELL_W;
             let py = r.y * CELL_H;
             let pw = r.cols * CELL_W;
@@ -4313,6 +4492,7 @@ impl LiveTerm {
             // 整窗重画也会覆盖它，但**输入行那一路只动一行**——行外的指针必须自己擦。
             self.ptr_erase();
             let tiled_now = self.tiled_rects(tabs, chrome);
+            let overlay_dirty = self.menu || self.ctx_open || self.pop_open || self.sig.1 == usize::MAX;
             let incremental = !chrome_changed
                 && tiled_now.is_none()
                 && !self.last_tiled
@@ -4328,7 +4508,9 @@ impl LiveTerm {
                 self.wm_frame()
             } else {
                 // 从浮窗切回来：窗口矩形之外的桌面没人负责，先把旧像素铺掉再画标签条版面。
-                if self.sig.5 {
+                // ADR-778：invalidate/弹框重绘也必须整屏清底——单窗只重画前 LIVE_ROWS 行，
+                // 不先 clear 的话镜头外的旧弹框（24 行以下）会原样留在屏上成为残影。
+                if self.sig.5 || overlay_dirty {
                     self.term.clear(&self.frame);
                     self.desk = (u64::MAX, false, 0);
                 }
@@ -4346,7 +4528,7 @@ impl LiveTerm {
             let (cc, cr) = if let Some(rects) = tiled_now {
                 self.tiled_frame(sid, tabs, &rects)
             } else {
-                if self.last_tiled {
+                if self.last_tiled || overlay_dirty {
                     self.term.clear(&self.frame);
                 }
                 self.tabbed_frame(incremental, sid, tabs, active, chrome, rows)
@@ -4436,6 +4618,7 @@ impl LiveTerm {
             // 不能只刷标签条再等最多 7 拍才整窗重画：那会露出“标签已没了、正文还是旧页”
             // 的中间帧（关闭会话时可见闪烁）。直接整窗 repaint，只 present 一次。
             ensure_active_open();
+            self.follow_all_tabs();
             self.repaint();
             return;
         }
@@ -4475,6 +4658,14 @@ impl LiveTerm {
                 self.frame.present();
                 return;
             }
+            // ADR-778：滚动条拖动优先于悬停/点击；按住期间按指针更新偏移并整条重画。
+            if self.tab_scroll_drag.is_some() {
+                if self.scroll_drag_step() {
+                    self.ptr_track();
+                    self.frame.present();
+                    return;
+                }
+            }
         }
         // ADR-775：右键 tab 打开分屏菜单（只对 tab 生效；只重画不改布局的其它区域）。
         #[cfg(feature = "ps2-mouse")]
@@ -4506,9 +4697,20 @@ impl LiveTerm {
                 );
                 if mh != self.pop_hover {
                     self.ptr_erase();
+                    let old_h = self.pop_hover;
                     self.pop_hover = mh;
                     let (rows, _, n) = self.menu_state();
-                    self.term.ctx_menu_panel(&self.frame, &rows[..n], mh, self.pop_ax, self.pop_ay);
+                    // ADR-778：只重画悬停变化的两行，不整块重画面板（外框圆角按采样底色混合）。
+                    if let Some(prev) = old_h {
+                        if (prev as usize) < n {
+                            self.term.ctx_menu_row_at(&self.frame, &rows[..n], prev, None, self.pop_ax, self.pop_ay);
+                        }
+                    }
+                    if let Some(cur) = mh {
+                        if (cur as usize) < n {
+                            self.term.ctx_menu_row_at(&self.frame, &rows[..n], cur, Some(cur), self.pop_ax, self.pop_ay);
+                        }
+                    }
                     self.ptr = None;
                 }
             } else if self.ctx_open {
@@ -4520,16 +4722,27 @@ impl LiveTerm {
                 );
                 if mh != self.ctx_hover {
                     self.ptr_erase();
+                    let old_h = self.ctx_hover;
                     self.ctx_hover = mh;
                     let (rows, _, n) = self.ctx_state(self.ctx_tab);
-                    self.term.ctx_menu_panel(&self.frame, &rows[..n], mh, self.ctx_ax, self.ctx_ay);
+                    // ADR-778：只重画悬停变化的两行，不整块重画面板（保住外框圆角的底像素采样）。
+                    if let Some(prev) = old_h {
+                        if (prev as usize) < n {
+                            self.term.ctx_menu_row_at(&self.frame, &rows[..n], prev, None, self.ctx_ax, self.ctx_ay);
+                        }
+                    }
+                    if let Some(cur) = mh {
+                        if (cur as usize) < n {
+                            self.term.ctx_menu_row_at(&self.frame, &rows[..n], cur, Some(cur), self.ctx_ax, self.ctx_ay);
+                        }
+                    }
                     self.ptr = None;
                 }
             } else {
                 let hit = if tiled_hover.is_some() {
                     crate::fbcon::Hit::Body
                 } else {
-                    crate::fbcon::hit_test(cols, btabs, px as u64, py as u64, chrome, active, self.hover, fb_w)
+                    crate::fbcon::hit_test_scrolled(cols, btabs, px as u64, py as u64, chrome, active, self.hover, fb_w, self.tab_off)
                 };
                 let hv = if tiled_hover.is_some() {
                     None
@@ -4712,9 +4925,9 @@ impl LiveTerm {
                         crate::fbcon::Hit::Body
                     }
                 } else {
-                    crate::fbcon::hit_test(
+                    crate::fbcon::hit_test_scrolled(
                         self.term.dims().0, btabs, cx as u64, cy as u64, chrome,
-                        crate::user::active_session() as u64, self.hover, fb_w)
+                        crate::user::active_session() as u64, self.hover, fb_w, self.tab_off)
                 };
                 if self.menu {
                     let row = if tiled_click.is_some() {
@@ -4753,6 +4966,21 @@ impl LiveTerm {
                     self.menu_hover = None;
                     self.menu_erase();
                     crate::log_info!("菜单: 点在外面 ⇒ 关，并继续派发");
+                }
+                // ADR-778：标签横向滚动条命中优先于 tab/窗格点击（底边 3px 同时压在 tab 矩形里）。
+                if cx >= 0 && cy >= 0 {
+                    if let Some((target, bar)) = self.scroll_bar_at(cx as u64, cy as u64) {
+                        let grab = if cx as u64 >= bar.thumb_x && (cx as u64) < bar.thumb_x + bar.thumb_w {
+                            cx as u64 - bar.thumb_x
+                        } else {
+                            bar.thumb_w / 2
+                        };
+                        self.tab_scroll_drag = Some((target, grab));
+                        self.scroll_drag_apply(cx);
+                        crate::log_info!("标签滚动: 开始拖动 目标={} x={} thumb={} w={}", target, cx, bar.thumb_x, bar.thumb_w);
+                        self.frame.present();
+                        return;
+                    }
                 }
                 // ADR-776：分屏分隔线优先于窗格 tab/正文命中；按下时记住句柄，
                 // 按住期间由 split_drag_step 每拍更新 ratio，松开结束。
@@ -4870,6 +5098,10 @@ impl LiveTerm {
                                 crate::log_info!("窗口: 最小化=false（点标签恢复）");
                             }
                             crate::user::set_active_session(i);
+                            let open = (0..crate::serial::SESSIONS)
+                                .filter(|k| !self.closed[*k])
+                                .fold(0u64, |m, k| m | (1u64 << k));
+                            self.follow_single_tab(open, i as u64);
                             crate::log_info!("multisession: 切到会话 {}", i);
                         }
                         _ => {}
@@ -4882,6 +5114,7 @@ impl LiveTerm {
                     .fold(0u8, |m, i| m | (1u8 << i));
                 if st_now != self.open_mask && st_now != 0 {
                     ensure_active_open();
+                    self.follow_all_tabs();
                     self.sig = (u8::MAX, usize::MAX, u64::MAX, 0, 0, false, u64::MAX, false);
                     self.repaint();
                     return;
@@ -4925,7 +5158,7 @@ impl LiveTerm {
         } else {
             let (_, cc, cr) = crate::fbcon::redraw_window(
                 &self.term, &self.frame, rows.min(LIVE_ROWS), sid, tabs, active, chrome,
-                self.hover, self.unread_mask(active), self.ctrl_hover, self.close_hover);
+                self.hover, self.unread_mask(active), self.ctrl_hover, self.close_hover, self.tab_off);
             (cc, cr)
         }
     }
@@ -4951,7 +5184,7 @@ impl LiveTerm {
                 } else {
                     let (_, cc, cr) = crate::fbcon::redraw_window(
                         &t, &self.frame, b.rows as usize, i, 0, 0, crate::fbcon::Chrome::Floating,
-                        None, 0, crate::fbcon::CTRL_NONE, None);
+                        None, 0, crate::fbcon::CTRL_NONE, None, 0);
                     if focused && cr != 0 {
                         caret = (cc, b.y + cr);
                     }
@@ -5202,7 +5435,7 @@ impl LiveTerm {
         // 窗口从第 1 格行开始，与标签条那一行不重叠。
         let open = (0..crate::serial::SESSIONS)
             .filter(|i| !self.closed[*i]).fold(0u64, |m, i| m | (1u64 << i));
-        self.term.tab_bar(&self.frame, open, active as u64, self.hover, self.unread_mask(active as u64), self.ctrl_hover, self.close_hover);
+        self.term.tab_bar_scrolled(&self.frame, open, active as u64, self.hover, self.unread_mask(active as u64), self.ctrl_hover, self.close_hover, self.tab_off);
         // 整栈从最下面一扇开始画；每扇只画自己的矩形 ⇒ 这就是"每扇窗只重画矩形"。
         let mut caret = (0u64, 0u64);
         for k in 0..crate::serial::SESSIONS {
