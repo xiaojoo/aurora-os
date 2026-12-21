@@ -41312,8 +41312,8 @@ S1 负样本 `fat32-probe,handles,fault-handle-proc-count` **FAIL(35) 22.1s**（
 
 | 档 | 结果 | 用时 | 契约证人 |
 |---|---|---|---|
-| `handles,fault-frame-keep-zero`（`run-25555`） | **FAIL(35)** | 19.4s | `killed=false kills=1 bad_state=Free runs=0 bad_frame_gone=false` |
-| `handles`（`run-25556`） | **PASS(33)** | 19.4s | `killed=true … bad_frame_gone=true` |
+| `handles,fault-frame-keep-zero`（`run-25755`） | **FAIL(35)** | 19.4s | `killed=false kills=1 bad_state=Free runs=0 bad_frame_gone=false` |
+| `handles`（`run-25756`） | **PASS(33)** | 19.4s | `killed=true … bad_frame_gone=true` |
 
 负样本档的两张"换入前"帧读数仍是 spawn 原值（`cr2=0x0`），串口无 `[fatal]` ⇒
 这一红是**契约证人红**，不是 `read_volatile(0)` 崩溃重演。门禁 **56/56**
@@ -41327,7 +41327,7 @@ S1 负样本 `fat32-probe,handles,fault-handle-proc-count` **FAIL(35) 22.1s**（
   按键注入 / S5 init服务监督 / AuroraFS /aurora只读），行名与 `chain-755` 那轮逐字相同；
   broker 行成因仍是 §239 已知抖动签名（`回滚不成立 f92170->92169(差 -1)`）。
 - 1 条新面孔：`覆盖未确认通知必须红` 链里 HANG(rc=-1)。**同 ELF 单跑清除**：
-  `run-25697` FAIL(35) 19.4s、`t_block_notify_core -> failed`，ELF `45ad118d5eea…`
+  `run-25897` FAIL(35) 19.4s、`t_block_notify_core -> failed`，ELF `45ad118d5eea…`
   与链里那一跑逐字相同 ⇒ 记"环境形状 / 不归因"。
 
 **环境事故（记给后来跑链的人）**：前两轮整链都死在同一处——`fault-no-smap` 档 rustc ICE
@@ -41360,7 +41360,7 @@ H2/H3/H3b/H4 判据不变。
 
 | 档 | 修前 | 修后 |
 |---|---|---|
-| `fs-rw,nvme` | H1=false FAIL(35)（run-25599/25698/25700） | **H1=true…H4=true PASS(33) 28.5s**（run-25703 / 终验 fcf79bb5bccb） |
+| `fs-rw,nvme` | H1=false FAIL(35)（run-25799/25698/25700） | **H1=true…H4=true PASS(33) 28.5s**（run-25703 / 终验 fcf79bb5bccb） |
 | `handles` | PASS(33) | PASS(33)（无回归） |
 
 宿主整扇区对账 `check_driver_rmw('nvme')=[]`、`ktest_row('t_nvme_rmw')=[]`；门禁 **56/56**。
@@ -41914,7 +41914,7 @@ S5 档 `run-27428.log`：`syncprobe=true`、`f96941->96941`、
 
 现场（`build/run-27543.log`）：`sdkdemo: 信箱魔数不对 读到=0x0 读成功=false`、
 `被拒分类 … 没映射=2 … 映射在=false`、`mm: 用户页无映射 va=0x100002000 aslot=None`。
-近期 2563 个 `run-*.log` 里这条签名出现 3 次（`run-25616`、`run-26837`、`run-27543`）。
+近期 2563 个 `run-*.log` 里这条签名出现 3 次（`run-25816`、`run-26837`、`run-27543`）。
 
 机理：探针写完 `.slots` 就 `SYS_EXIT`，槽变 `Free`；用例 `wait_for_task` 返回后才读六个槽，
 而**下一次 tick 的 `reap` 会在这段窗口里把地址空间还掉** ⇒ 页没了，六格读成「没映射」。
@@ -42828,3 +42828,13 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 判据：`ktests/display/mod.rs::t_tile_geom` 更新 `∨` 新位置、旧 `+` 不命中、53 列 4 tab 窗格 `cap=3/max_off=1` 的几何/命中/thumb 拖拽映射、`scroll_off_keep_visible`、单窗 60 列滚动、160 列 `∨` 与无 `NewTab`，并新增真实 `Frame` 四角底色采样（铺 `#333333/#202122/#444444/#555555` 后四角必须保持原底色）。WSL `run --features framebuffer`：`build/run-242.log`、`run-245.log` 均 `total=182 passed=182 failed=0`、`判定=PASS qemu_rc=33`、`tilegeom` 全 true；`run --features framebuffer,ps2-mouse`：`build/run-243.log`、`run-247.log` 均 `total=184 passed=184 failed=0`、`判定=PASS qemu_rc=33`。变异证红：左上角改回硬写 `#0C0C0C` → `build/run-244.log` 181/182、`外框采样圆角=false`、`判定=FAIL qemu_rc=35`；`pane_strip_geom_off` 的 `off` 恒置 0 → `build/run-246.log` 181/182、`窗格滚动几何=false 窗格滚动命中=false`、`判定=FAIL qemu_rc=35`；均还原同 sha256 并复跑复绿。
 - 实测：WSL `build --features live-iso` rc=0 0 warning（内核 35,005,744 字节）；`check` **57/57** 全 ok（`/tmp/check778b.log`）；`module-interfaces.toml` 移除 `pane_ctrl_left` 并补登记本轮新公开符号；AUI 文档同步 `fbcon.rs` 4 589 行 / 110 个 `pub fn`。最终 ISO `build/release/Aurora-OS-beta-20261221-vscode8.iso` 38,971,392 字节 sha256 `f4630dcfd2e7fe944ba5e56f6265e8ade8c09eb750a25eeec8e728164efc592b`。QEMU/QMP `.scratch/qmp_vscode8_test.py`（串口 `.scratch/vscode8-serial.txt`）：`v8-0-initial.png` 单窗标签栏无 `+`；`v8-1-pop-low.png`→`v8-2-pop-low2.png` 连续右键底部只保留新弹框；`v8-3-bar-menu-top.png`/`v8-4-bar-menu-hover.png` 菜单压在 `#333333` 标签栏，四角像素 `#333333→#2C2C2C` 无 `#0C0C0C` 黑角且悬停不变；`v8-8-four-tabs.png` 4 tab 无 `+`；`v8-9-split4.png` 左右分屏两侧只有 `∨`；拖根分隔线 640→320 后 `v8-10-left-overflow.png` 左 320px 窗格 3 tab 溢出并显示 3px 滚动条；拖滚动条 100→240（`off=0→1`）`v8-11-left-scrolled.png` 显示会话2/3；点滚轨 `x=20` 回 `off=0` 见 `v8-12-left-back.png`；`v8-13-pane-bar-menu.png` 菜单压 `#202122` 窗格栏四角像素从 `#202122` 平滑过渡无黑角；`v8-14-final.png` 关闭弹框后干净分屏。VMware 停机切 vscode8 ISO 启动截图 `.scratch/vmware-vscode8.png` 为单窗两标签 + 一个 `∨`、无 `+`。
 - 未验证：VMware 内实际右键/滚动条拖动（仅 QMP 已验）；单窗 1280px 默认上限 4 不触发滚动（单窗滚动仅 ktest 60 列合成宽度验证）；鼠标滚轮横向滚动未接；嵌套混合方向下滚动条拖动未单独 QMP 连拍；全量 `test` 矩阵、Miri、CI；AOCI 索引未更新（AOCI MCP 本会话不可用）。
+
+
+## §六十八（2026-12-21）终端正文铺满全屏、正文竖向滚动条回看、删除标签栏 ∨（ADR-779）
+
+- 反馈：用户发来单窗两标签截图：“滚动条没有出现啊，下面被隐藏了；2、原来 tab 右边的 下方 > 图标不要了”。截图里输出到第 24 行就停住，下方大片空白；标签栏右侧仍有 `∨`。
+- 根因：`main.rs::LIVE_ROWS=24` 被 `tabbed_frame` 传给正文重画，1280×800（Term 39 行）下永远只画前 24 行；`Term::body_rows()` 仍为 `rows-BAND_ROWS=37` 白留冻结带 2 行；纵向滚动条此前完全未实现；`∨` 绘制/命中分散在 `bar_chev_px`/`pane_chev_left`/`pane_ctrl_hit*`/`tiled_ctrl_at` 与 `tile_ctrl`/`pane_ctrl_hover`。
+- 实现：`display/fbcon.rs` 的 `Term::body_rows()` 返回 `self.rows`；新增 `VSCROLL_W=3`/`VScrollBar`/`vscroll_bar_geom`/`vscroll_off_from_thumb`/`Term::vscroll_geom`/`draw_vscroll`；`redraw_window` 保留旧签名并新增 `redraw_window_off(...,body_off)`、新增 `redraw_pane_off`，`redraw_body_off` 按 `total-(rows+off)` 跳过历史行、`off>0` 隐藏尾输入行、`total>rows` 时在右缘画竖向滚动条（滑块贴底=最新）；彻底删除单窗/窗格的 `+`/`∨` 控件几何绘制命中（`BAR_CHEV_CELLS`/`bar_chev_px`/`pane_chev_left`/`PANE_CHEV_W`/`tiled_ctrl_at`/`pane_ctrl_hit*`/`paint_pane_ctrl*`/`PaneStripGeom.chev`/`TILED_CTRL_W`），`bar_overflow_scroll`/`paint_pane_scroll_geom_off` 只保留溢出横向滚动条，窗格标签栏空白字节归 `Hit::Body`/`pane_menu_spot_off`。`main.rs` 删 `LIVE_ROWS` 截断，`tabbed_frame` 传满屏 `body_rows()` + `redraw_window_off`；`LiveTerm` 增 `body_off`/`body_drag` 与 `body_scroll_bar`/`body_scroll_at`/`redraw_body_scrolled`/`body_drag_apply`/`body_drag_step`，左键优先命中右缘滚动条并按住拖动，`repaint` 在内容/会话/标签变化时归 0 并强制整窗重画；删除 `tile_ctrl`/`pane_ctrl_hover`/`pane_click` 的 `∨` 分支。
+- 判据：`ktests/display/mod.rs::t_tile_geom` 适配去 `∨`（空白条 `Hit::Body`、无 `Hit::Layout`、`菜单热区` 保持），窗格横向溢出改用 40 列 4 tab（`cap=3,max_off=1`）验证，新增 `vscroll` 几何/贴底贴顶反算/中间往返/不溢出 None 与真实 `Frame` 上 `body_rows()==dims().1` 满屏判据。WSL `run --features framebuffer` run-257 `total=182 passed=182 failed=0`、`判定=PASS qemu_rc=33`、`tilegeom` 全 true；`run --features framebuffer,ps2-mouse` run-258 `total=184 passed=184 failed=0`、`判定=PASS`。变异证红：`body_rows()` 退回 `rows-BAND_ROWS` → run-253 `181/182`、`正文满屏=false`；`vscroll_off_from_thumb` 恒返回 0 → run-254 `181/182`、`正文竖向滚动=false`；均还原（fbcon.rs sha256 `a95f5a793acba0ba24a95cfc3e03184427a8aa9c4d1ef32dc7864bf42c3926e0`）后复跑 run-257/256 复绿。
+- 实测：WSL `build --features live-iso` rc=0 0 warning，内核 35,048,800 字节 sha256 `896583e29780c272c12d861e76d9140c315dae03b556a1a0ff8b1fb59ea26cd8`；`check` 57/57 ok（`/tmp/check779.log`）；`module-interfaces.toml` 移除 `TILED_CTRL_W`/`pane_chev_left`/`pane_ctrl_hit_off`/`bar_chev_px`/`tiled_ctrl_at`/`pane_ctrl_hit` 并补登记 `redraw_window_off`/`redraw_pane_off`/`VSCROLL_W`/`VScrollBar`/`vscroll_bar_geom`/`vscroll_off_from_thumb`；AUI 文档同步 `fbcon.rs` 4 559 行 / 108 个 `pub fn`。最终 ISO `build/release/Aurora-OS-beta-20261221-vscode9.iso` 39,014,400 字节 sha256 `4026ea7a1440cd17d54641bfec9c5f1d5bfa4060c85c711a0124b69af9a48321`（BIOS 图1 + UEFI 图2）。QEMU/QMP `.scratch/qmp_vscode9_test.py`（串口 `.scratch/vscode9-serial.txt`）：`v9-0-initial.png` 单窗两标签无 `∨`；连续 7 次 `ls` 后 `v9-2-ls7.png` 正文铺满 39 行到屏底并出现右缘 3px 竖向滚动条（滑块贴底 y≈289..786）；拖滚动条上移 `v9-4-scrolled-up.png`、拖到顶 `v9-4b-scrolled-top.png` 首行回到 `Aurora OS 6.1.0-aurora (tty1)`（滑块 y≈46..543）；拖回底 `v9-5-back-bottom.png` 回最新提示符，再输入 `ls` 后 `v9-5b-new-output.png` 自动跟随；右键会话1 tab 左右分屏后 `v9-7-split.png` 两窗格标签栏均无 `∨`。VMware 停机切 vscode9 ISO 启动截图 `.scratch/vmware-vscode9.png` 显示单窗两标签、无 `∨`。
+- 未验证：VMware 内实际拖动正文滚动条（仅 QMP 实拖，VMware 只测启动目视）；分屏窗格独立竖向滚动条未实现（`redraw_pane_off` 已预留）；鼠标滚轮滚动未接；单窗 1280px 默认上限 4 不触发横向标签滚动（仅 ktest 60 列验证）；全量 `test` 矩阵、Miri、CI；AOCI 索引未更新（AOCI MCP 本会话不可用）。

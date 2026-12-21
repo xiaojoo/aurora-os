@@ -399,13 +399,12 @@ ktest!(KT_FB_MAP_WC, t_fb_map_wc);
 #[cfg(feature = "framebuffer")]
 fn t_tile_geom() -> bool {
     use crate::fbcon::{
-        bar_chev_px, bar_scroll_geom, ctx_menu_hit, ctx_menu_rect, hit_test, hit_test_scrolled,
-        menu_rect, pane_chev_left, pane_ctrl_hit, pane_ctrl_hit_off, pane_menu_spot,
-        pane_menu_spot_off, pane_scroll_geom, pane_strip_geom, pane_strip_geom_off,
-        pane_tab_hit, pane_tab_hit_off, scroll_off_from_thumb, scroll_off_keep_visible,
-        tab_pos_of, tab_shown, tile_at, tile_rects, tile_tab_close, tiled_ctrl_at, tiled_hit,
-        tiled_menu_hit, tiled_menu_rect, BarLayout, Chrome, Hit, LayoutTree, SplitAxis, WinRect,
-        PANE_TAB_CELLS, PANE_TAB_ROWS,
+        bar_scroll_geom, ctx_menu_hit, ctx_menu_rect, hit_test, hit_test_scrolled,
+        menu_rect, pane_menu_spot, pane_menu_spot_off, pane_scroll_geom, pane_strip_geom,
+        pane_strip_geom_off, pane_tab_hit, pane_tab_hit_off, scroll_off_from_thumb,
+        scroll_off_keep_visible, tab_pos_of, tab_shown, tile_at, tile_rects, tile_tab_close,
+        tiled_hit, tiled_menu_hit, tiled_menu_rect, vscroll_bar_geom, vscroll_off_from_thumb,
+        BarLayout, Chrome, Hit, LayoutTree, SplitAxis, WinRect, PANE_TAB_CELLS, PANE_TAB_ROWS,
     };
     let (cols, rows) = (160u64, 42u64); // 1280×800 显示器：160×8 × 42×19
     // 左右 2 等分（TILE_GAP=0，紧贴 + 1px 分隔线）：160/2=80 ⇒ 80/80。
@@ -450,29 +449,25 @@ fn t_tile_geom() -> bool {
     let tc_r = tile_tab_close(&lr, 640 + tab_px - 14, 10) == Some(1);
     let tc_out = tile_tab_close(&lr, 640 - 1, 10).is_none();
     let tc_body = tile_tab_close(&lr, tab_px - 14, 60).is_none();
-    // ADR-778：每扇窗格的 `+` 已删，紧跟在 tab 右边 6px 的只剩 `∨`；最右端原窗控三键
-    // 位置不再命中任何窗控。老 `+` 所在位置（tab 右侧 4px）现在是空白（Body），不会命中 NewTab。
-    let x0 = pane_chev_left(&lr, 0, 1, 0).unwrap_or(0);
-    let x1 = pane_chev_left(&lr, 1, 1, 0).unwrap_or(0);
-    let tab_ok = x0 == tab_px + 6;
-    let rtab_ok = x1 == 640 + tab_px + 6;
-    let ctl_plus = tiled_hit(&lr, tab_px + 4, 19) == Hit::Body
-        && tiled_ctrl_at(&lr, tab_px + 4, 19).is_none();
-    let ctl_chev = tiled_hit(&lr, x0 + 14, 19) == Hit::Layout
-        && tiled_ctrl_at(&lr, x0 + 14, 19) == Some((0, 1));
-    let ctl_plus_r = tiled_hit(&lr, 640 + tab_px + 4, 19) == Hit::Body;
-    let ctl_chev_r = tiled_hit(&lr, x1 + 14, 19) == Hit::Layout;
+    // ADR-779：窗格标签栏 `+`/`∨` 都已删；tab 右侧空白属于窗格本体（Body，点击聚焦），
+    // 原 `+`/`∨` 位置都不再命中 Layout / NewTab；右键仍由 pane_menu_spot 判为会话菜单热区。
+    let ctl_blank = tiled_hit(&lr, tab_px + 6 + 14, 19) == Hit::Body
+        && tiled_hit(&lr, 640 + tab_px + 6 + 14, 19) == Hit::Body;
+    let no_layout_hit = tiled_hit(&lr, tab_px + 4, 19) != Hit::Layout
+        && tiled_hit(&lr, 640 + tab_px + 4, 19) != Hit::Layout
+        && tiled_hit(&lr, tab_px + 6 + 14, 19) != Hit::Layout;
     let ctl_tab = tiled_hit(&lr, 20, 19) == Hit::Body;
     let ctl_xclose = tiled_hit(&lr, tab_px - 14, 19) == Hit::TabClose(0);
     let ctl_nowin = tiled_hit(&lr, 1280 - 23, 19) == Hit::Body
         && tiled_hit(&lr, 1280 - 69, 19) == Hit::Body
         && tiled_hit(&lr, 1280 - 115, 19) == Hit::Body;
+    // ADR-774：平铺菜单矩形仍按锚点贴窗格标签栏下方（用 tab 右侧空白作锚点）。
+    let x0 = tab_px + 6;
     let menu_x = tiled_menu_rect(160, 5, x0, 0).0 == x0 / 8;
     let menu_hit = tiled_menu_hit(160, 5, x0, 46 + 16, x0, 0) == Some(0);
-    // ADR-774：上下分屏下窗格（y0=399）的菜单必须锚在该窗格标签栏下方
-    // （y=399+38+4=441），不是固定回顶行 y=42；x 仍锚在下窗格 ∨ 左缘。
-    let xb = pane_chev_left(&tb, 1, 1, 0).unwrap_or(0);
-    let menu_y_low = xb != 0 && tiled_menu_rect(160, 5, xb, 399).1 == 441;
+    // 上下分屏下窗格（y0=399）的菜单必须锚在该窗格标签栏下方 y=441，不是固定回顶行 y=42。
+    let xb = tab_px + 6;
+    let menu_y_low = tiled_menu_rect(160, 5, xb, 399).1 == 441;
     let menu_hit_low = tiled_menu_hit(160, 5, xb, 441 + 4 + 16, xb, 399) == Some(0);
     // ADR-775：可嵌套分屏树。默认单窗几何不靠它；右键选中一个叶子才切出该叶子。
     // ① 左右根 + 右叶上下：左右与上下同时存在（左侧全高、右上/右下）。
@@ -528,21 +523,20 @@ fn t_tile_geom() -> bool {
     let ok_nested_tiny = nested
         .map(|t| t.layout_rects(15, rows).iter().all(|r| r.is_none()))
         .unwrap_or(false);
-    // ⑤ 多 tab 窗格条：2 个 tab 各 104px，`+` 已删，`∨` 紧跟 tab 右侧 6px（相对窗格 x0 = 214）。
+    // ⑤ 多 tab 窗格条：2 个 tab 各 104px（ADR-779 起无 `∨`，整条只由可见 tab 占位）。
     let rr = WinRect { x: 80, y: 0, cols: 80, rows: 21 };
     let xr = 640u64;
     let strip2 = pane_strip_geom(rr, 2);
     let ok_strip = matches!(strip2,
-        Some(g) if g.x0 == xr && g.tab_w == 104 && g.chev == xr + 214
+        Some(g) if g.x0 == xr && g.tab_w == 104
             && g.off == 0 && g.visible == 2 && !g.overflow);
     let ok_tabhit = pane_tab_hit(rr, 2, xr + 40, 19) == Some((0, false))
         && pane_tab_hit(rr, 2, xr + 140, 19) == Some((1, false))
         && pane_tab_hit(rr, 2, xr + 196, 19) == Some((1, true))
         && pane_tab_hit(rr, 2, xr + 196, 60).is_none();
-    // 只剩 ∨（pane_ctrl_hit 返回 1）；老 `+` 位置（xr+108）不再命中。
-    let ok_ctrls = pane_ctrl_hit(rr, 2, xr + 108, 19).is_none()
-        && pane_ctrl_hit(rr, 2, xr + 214 + 14, 19) == Some(1)
-        && pane_ctrl_hit(rr, 2, xr + 40, 19).is_none();
+    // ADR-779：tab 右侧空白不再命中任何控件（无 `∨`），但仍是右键会话菜单热区。
+    let ok_ctrls = tiled_hit(&lr, tab_px + 6 + 14, 19) != Hit::Layout
+        && pane_menu_spot(rr, 2, xr + 214 + 14, 19);
     // ADR-777：右键会话菜单热区 = 标签栏空白/控件区 + 标签栏以下输出/会话正文区；
     // tab 本体与窗格外不算（右键 tab 仍归分屏菜单）。
     let ok_popup = pane_menu_spot(rr, 2, xr + 500, 19)
@@ -551,23 +545,23 @@ fn t_tile_geom() -> bool {
         && !pane_menu_spot(rr, 2, xr + 40, 19)
         && !pane_menu_spot(rr, 2, xr + 196, 19)
         && !pane_menu_spot(rr, 2, xr - 10, 19)
-        && pane_menu_spot_off(WinRect { x: 80, y: 0, cols: 53, rows: 21 }, 4, 1, xr + 392 + 14, 19);
-    // ⑨ ADR-778：删 `+` 后标签超出视口改为横向滚动（固定 tab 宽 104，不再压扁/静默隐藏）。
-    // 窗格宽 53 格=424px、4 个 tab：可用 392px ⇒ 同时显示 3 个（cap=3），∨ 钉在右端 392，
-    // off=0 显示 0..3、off=1 显示 1..4；滚动条 max_off=1，拖到最右即 off=1。
-    let rr4 = WinRect { x: 80, y: 0, cols: 53, rows: 21 };
+        && pane_menu_spot_off(WinRect { x: 80, y: 0, cols: 40, rows: 21 }, 4, 1, xr + 316, 19);
+    // ⑨ ADR-779：删 `+`/`∨` 后标签超出视口仍保持横向滚动（固定 tab 宽 104，不再压扁/静默隐藏）。
+    // 窗格宽 40 格=320px、4 个 tab：可用 320px ⇒ 同时显示 3 个（cap=3），off=0 显示 0..3、
+    // off=1 显示 1..4；滚动条 max_off=1，拖到最右即 off=1。
+    let rr4 = WinRect { x: 80, y: 0, cols: 40, rows: 21 };
     let g4_0 = pane_strip_geom_off(rr4, 4, 0);
     let g4_1 = pane_strip_geom_off(rr4, 4, 1);
     let ok_pscroll_geom = matches!((g4_0, g4_1),
         (Some(a), Some(b)) if a.tab_w == 104 && a.visible == 3 && a.overflow
-            && a.chev == xr + 392 && a.off == 0 && b.visible == 3 && b.off == 1 && b.chev == xr + 392);
+            && a.off == 0 && b.visible == 3 && b.off == 1);
     let ok_pscroll_hit = pane_tab_hit_off(rr4, 4, 0, xr + 40, 19) == Some((0, false))
         && pane_tab_hit_off(rr4, 4, 0, xr + 2 * 104 + 40, 19) == Some((2, false))
         && pane_tab_hit_off(rr4, 4, 0, xr + 3 * 104 + 40, 19).is_none()
         && pane_tab_hit_off(rr4, 4, 1, xr + 40, 19) == Some((1, false))
         && pane_tab_hit_off(rr4, 4, 1, xr + 2 * 104 + 40, 19) == Some((3, false))
-        && pane_ctrl_hit_off(rr4, 4, 0, xr + 392 + 14, 19) == Some(1)
-        && pane_ctrl_hit_off(rr4, 4, 0, xr + 3 * 104 + 8, 19).is_none();
+        && pane_tab_hit_off(rr4, 4, 0, xr + 3 * 104, 19).is_none()
+        && pane_menu_spot_off(rr4, 4, 0, xr + 3 * 104 + 4, 19);
     let ok_pscroll_bar = match pane_scroll_geom(rr4, 4, 0) {
         Some(b) => {
             b.max_off == 1 && b.w > 0 && b.thumb_w >= 16 && b.h == 3
@@ -591,13 +585,28 @@ fn t_tile_geom() -> bool {
         && hit_test_scrolled(60, 0b111, 260, 19, Chrome::Normal, 0, None, 480, 1) == Hit::Bar
         && scroll_off_keep_visible(0, 3, 1, 2) == 2
         && tab_pos_of(0b101, 2) == 1;
-    // 单窗 160 列、2 个 tab：∨ 在 8+2*240+6=494px；老 `+` 区（488px）是空白 Bar，永不 NewTab。
-    let chev2 = bar_chev_px(1280, 160, 2);
-    let ok_bar_chev = chev2 == 494
+    // 单窗 160 列、2 个 tab：ADR-779 起无 `∨`，标签右侧空白一律 Bar（永不 Layout/NewTab）；
+    // 2 个 tab 装得下 ⇒ 不出现横向滚动条；menu_rect 锚点仍按末 tab 后计算（61 列）。
+    let ok_bar_no_chev = BarLayout::of(160).fit == 5
+        && bar_scroll_geom(1280, 160, 0b11, 0).is_none()
         && hit_test(160, 0b11, 488, 19, Chrome::Normal, 0, None, 1280) == Hit::Bar
-        && hit_test(160, 0b11, 494 + 14, 19, Chrome::Normal, 0, None, 1280) == Hit::Layout
-        && hit_test_scrolled(160, 0b11, 494 + 14, 19, Chrome::Normal, 0, None, 1280, 0) == Hit::Layout
+        && hit_test(160, 0b11, 494 + 14, 19, Chrome::Normal, 0, None, 1280) == Hit::Bar
+        && hit_test_scrolled(160, 0b11, 494 + 14, 19, Chrome::Normal, 0, None, 1280, 0) == Hit::Bar
         && menu_rect(160, 0b11, 3).0 == 61;
+    // ⑪ ADR-779：正文竖向滚动条几何——50 行 > 39 行视口才出现；off=0 滑块贴底，off=max 贴顶；
+    // 滑块顶缘反算回滚行数往返一致；内容未溢出时不出现。
+    let ok_vscroll = match vscroll_bar_geom(100, 50, 3, 703, 50, 39, 0) {
+        Some(b) => {
+            b.max_off == 11 && b.w == 3 && b.h == 703 && b.thumb_h >= 16 && b.thumb_h < 703
+                && b.thumb_y + b.thumb_h == 50 + 703
+                && vscroll_off_from_thumb(&b, b.thumb_y) == 0
+                && vscroll_off_from_thumb(&b, 50) == 11
+        }
+        None => false,
+    } && vscroll_bar_geom(100, 50, 3, 703, 50, 39, 5)
+        .map(|b| vscroll_off_from_thumb(&b, b.thumb_y) == 5)
+        .unwrap_or(false)
+        && vscroll_bar_geom(100, 50, 3, 703, 39, 39, 0).is_none();
     // ⑩ ADR-778：外层面板圆角必须按当前底像素混合（旧版把四角硬混到 BG=#0C0C0C ⇒ 黑残角）。
     // 用真实 Frame 在四个角下铺不同底色，画一块会话菜单后四角像素应保持原底色（覆盖率为 0）。
     let ok_outer_corner = {
@@ -631,6 +640,18 @@ fn t_tile_geom() -> bool {
                     t.clear(&f);
                     inside && corners
                 }
+                None => false,
+            },
+            Err(_) => false,
+        }
+    };
+    // ADR-779：实时正文铺满整屏（body_rows == Term 的全部行，不再截 24 行/留冻结带）。
+    let ok_full_body = {
+        use crate::fbcon::Term;
+        use crate::frame::Frame;
+        match Frame::init() {
+            Ok(f) => match Term::new(&f) {
+                Some(t) => t.body_rows() == t.dims().1 as usize,
                 None => false,
             },
             Err(_) => false,
@@ -765,24 +786,24 @@ fn t_tile_geom() -> bool {
     let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
         && hit_l && hit_r && hit_edge_l && hit_edge_r && hit_top
         && tc_l && tc_r && tc_out && tc_body
-        && tab_ok && rtab_ok && ctl_plus && ctl_chev && ctl_plus_r && ctl_chev_r
+        && ctl_blank && no_layout_hit && ctl_blank && no_layout_hit
         && ctl_tab && ctl_xclose && ctl_nowin && menu_x && menu_hit
         && menu_y_low && menu_hit_low
         && ok_nested && ok_selected && ok_remove && ok_nested_tiny
         && ok_strip && ok_tabhit && ok_ctrls && ok_popup && ok_ctx && ok_rclick
         && ok_pscroll_geom && ok_pscroll_hit && ok_pscroll_bar && ok_keep_vis
-        && ok_bar_scroll && ok_bar_chev && ok_outer_corner
+        && ok_bar_scroll && ok_bar_no_chev && ok_vscroll && ok_outer_corner && ok_full_body
         && ok_div_hit && ok_drag_root && ok_drag_inner && ok_drag_keep
         && ok_clamp_root && ok_clamp_inner && ok_clamp_subtree;
     crate::log_info!(
-        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 控件+={} ∨={} 右控件+={} ∨={} 贴tab={} 右贴tab={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 空白右键={} 右键菜单={} 右键队列={} 窗格滚动几何={} 窗格滚动命中={} 窗格滚动条={} 活动可见={} 单窗滚动={} 单窗∨={} 外框采样圆角={} 分隔线命中={} 拖根={} 拖嵌套={} 拖保留={} 夹根={} 夹嵌套={} 夹子树={} ⇒ {}",
+        "tilegeom: 左右2={} 上下2={} 三扇={} 四扇={} 退化回退={} 命中左={} 右={} 边界左={} 右={} 顶={} 关×左={} 右={} 外={} 正文={} 空白条={} 无LayoutL={} 右空白条={} 右无LayoutR={} 空白条贴左={} 右空白条={} 无窗控={} 标签={} 关×={} 菜单锚={} 菜单行={} 菜单下锚={} 菜单下行={} 嵌套={} 只切选中={} 折叠={} 嵌套退化={} 多tab条={} 多tab命中={} 多tab控件={} 空白右键={} 右键菜单={} 右键队列={} 窗格滚动几何={} 窗格滚动命中={} 窗格滚动条={} 活动可见={} 单窗滚动={} 单窗无∨={} 正文竖向滚动={} 外框采样圆角={} 正文满屏={} 分隔线命中={} 拖根={} 拖嵌套={} 拖保留={} 夹根={} 夹嵌套={} 夹子树={} ⇒ {}",
         ok_lr, ok_tb, ok3, ok4, ok_tiny, hit_l, hit_r, hit_edge_l, hit_edge_r, hit_top,
-        tc_l, tc_r, tc_out, tc_body, ctl_plus, ctl_chev, ctl_plus_r, ctl_chev_r,
-        tab_ok, rtab_ok, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit,
+        tc_l, tc_r, tc_out, tc_body, ctl_blank, no_layout_hit, ctl_blank, no_layout_hit,
+        ctl_blank, no_layout_hit, ctl_nowin, ctl_tab, ctl_xclose, menu_x, menu_hit,
         menu_y_low, menu_hit_low, ok_nested, ok_selected, ok_remove, ok_nested_tiny,
         ok_strip, ok_tabhit, ok_ctrls, ok_popup, ok_ctx, ok_rclick,
         ok_pscroll_geom, ok_pscroll_hit, ok_pscroll_bar, ok_keep_vis,
-        ok_bar_scroll, ok_bar_chev, ok_outer_corner,
+        ok_bar_scroll, ok_bar_no_chev, ok_vscroll, ok_outer_corner, ok_full_body,
         ok_div_hit, ok_drag_root, ok_drag_inner, ok_drag_keep,
         ok_clamp_root, ok_clamp_inner, ok_clamp_subtree, ok
     );

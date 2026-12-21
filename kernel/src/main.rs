@@ -2706,9 +2706,8 @@ static SET_DROP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 static SET_HOVER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
 #[cfg(feature = "fbcon-live")]
 static SET_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// 关页标记：下一拍整窗重画之前要**整屏刷底色**。终端整窗只画 `LIVE_ROWS`(24) 行，
-/// 而正文区有 37 行；设置页是第一个盖到 24 行以下的全屏页面，不先整屏清，
-/// 关页后页面底部（会话上限行/按钮）会留在离屏缓冲里露出来（用户实测）。
+/// 关页标记：下一拍整窗重画之前要**整屏刷底色**。ADR-779 起实时终端正文铺满整屏
+/// （39 行），设置页覆盖的底部区域不先整屏清会留在离屏缓冲里露出来（用户实测）。
 #[cfg(feature = "fbcon-live")]
 static SET_CLOSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -2883,15 +2882,18 @@ struct LiveTerm {
     /// ADR-778：正在拖动的标签滚动条 `(目标：u8::MAX=单窗全局 / 其余=窗格号, 抓取点到滑块左缘px)`。
     #[cfg(feature = "ps2-mouse")]
     tab_scroll_drag: Option<(u8, u64)>,
+    /// ADR-779：单窗正文竖向回滚行数（0=贴最新一行；>0 时看历史，输入行/光标隐藏）。
+    body_off: u64,
+    /// ADR-779：正在拖动正文竖向滚动条时，抓取点到滑块顶缘的像素差。
+    #[cfg(feature = "ps2-mouse")]
+    body_drag: Option<u64>,
     /// 上一拍是否处于平铺分屏版面：从分屏退回单正文时要整屏刷底，清掉旧窗格。
     last_tiled: bool,
     /// #58：指针停在哪一个标签上（`None` = 不在标签条目上）。**画与命中共用这一格**。
     hover: Option<u8>,
     /// #58：`∨` 下拉开着吗、指针停在第几行。
-    /// S16: 条上控制钮的悬停 id（0=+ 1=v 2=- 3=方 4=x）
+    /// S16: 条上控制钮的悬停 id（ADR-779 起单窗 `+`/`∨` 都已删，恒为 CTRL_NONE）。
     ctrl_hover: u8,
-    /// ADR-773：平铺窗格里指针停在哪个窗格的哪枚控件 `(槽号, 0=+ / 1=∨)`。
-    tile_ctrl: Option<(u8, u8)>,
     /// ADR-773：平铺下拉面板的像素锚点（打开菜单时点的那个 `∨` 左缘）。
     menu_anchor: u64,
     /// ADR-774：下拉面板的纵向锚点（打开菜单时那个窗格标签栏的顶像素 y）。
@@ -2959,8 +2961,7 @@ impl LiveTerm {
             ptr_bg: [[0; 10]; 16],
             hover: None,
             ctrl_hover: crate::fbcon::CTRL_NONE,
-        tile_ctrl: None,
-        menu_anchor: 0,
+            menu_anchor: 0,
         menu_anchor_y: 0,
             close_hover: None,
             menu: false,
@@ -3014,6 +3015,9 @@ impl LiveTerm {
             pane_off: [0; crate::serial::SESSIONS],
             #[cfg(feature = "ps2-mouse")]
             tab_scroll_drag: None,
+            body_off: 0,
+            #[cfg(feature = "ps2-mouse")]
+            body_drag: None,
             last_tiled: false,
             #[cfg(feature = "wm")]
             desk: (u64::MAX, false, 0),
@@ -3494,6 +3498,82 @@ impl LiveTerm {
         }
         let (px, _) = crate::mouse::pos();
         self.scroll_drag_apply(px);
+        true
+    }
+
+    /// ADR-779：单窗正文竖向滚动条的当前几何（分屏窗格不在此路径；正文未溢出返回 None）。
+    #[cfg(feature = "ps2-mouse")]
+    fn body_scroll_bar(&self) -> Option<crate::fbcon::VScrollBar> {
+        let (sid, tabs, _, chrome) = self.layout();
+        if self.tiled_rects(tabs, chrome).is_some() {
+            return None;
+        }
+        let total = crate::serial::mirror_newlines_sid(sid) as u64 + 1;
+        let rows = self.term.body_rows() as u64;
+        self.term.vscroll_geom(total, rows, self.body_off)
+    }
+
+    /// 屏幕坐标是否落在正文右缘竖向滚动条上（命中区向左右各放宽几像素，便于按住 3px 细条）。
+    #[cfg(feature = "ps2-mouse")]
+    fn body_scroll_at(&self, x_px: u64, y_px: u64) -> Option<(crate::fbcon::VScrollBar, u64)> {
+        let bar = self.body_scroll_bar()?;
+        let x0 = bar.x.saturating_sub(6);
+        let x1 = (bar.x + bar.w + 2).min(self.frame.geom().0);
+        if x_px < x0 || x_px >= x1 || y_px < bar.y || y_px >= bar.y + bar.h {
+            return None;
+        }
+        let grab = if y_px >= bar.thumb_y && y_px < bar.thumb_y + bar.thumb_h {
+            y_px - bar.thumb_y
+        } else {
+            bar.thumb_h / 2
+        };
+        Some((bar, grab))
+    }
+
+    /// 重画单窗标签条 + 正文（拖动正文滚动条时每拍调用，不触发 tick 重入）。
+    fn redraw_body_scrolled(&mut self) {
+        #[cfg(feature = "ps2-mouse")]
+        self.ptr_erase();
+        let rows = self.term.body_rows();
+        let (sid, tabs, active, chrome) = self.layout();
+        let (cc, cr) = self.tabbed_frame(false, sid, tabs, active, chrome, rows);
+        self.caret = None;
+        self.caret_at = if cr != 0 { Some((cc, cr)) } else { None };
+        self.ptr = None;
+    }
+
+    /// ADR-779：拖动正文竖向滚动条到指针 y 处（轨道点击把滑块中心跳过去）。
+    #[cfg(feature = "ps2-mouse")]
+    fn body_drag_apply(&mut self, py: i32) {
+        let Some(grab) = self.body_drag else { return };
+        let Some(bar) = self.body_scroll_bar() else {
+            self.body_drag = None;
+            return;
+        };
+        let travel = bar.h.saturating_sub(bar.thumb_h);
+        let bottom = bar.y + travel;
+        let p = py.max(0) as u64;
+        let desired = p.saturating_sub(grab).clamp(bar.y, bottom);
+        let off = crate::fbcon::vscroll_off_from_thumb(&bar, desired);
+        if off != self.body_off {
+            self.body_off = off;
+            self.redraw_body_scrolled();
+        }
+    }
+
+    /// ADR-779：每拍轮询左键；松开结束正文滚动条拖动，按住按指针 y 更新回滚行数。
+    #[cfg(feature = "ps2-mouse")]
+    fn body_drag_step(&mut self) -> bool {
+        if self.body_drag.is_none() {
+            return false;
+        }
+        if crate::mouse::buttons() & 0x01 == 0 {
+            self.body_drag = None;
+            crate::log_info!("正文滚动: 拖动结束 off={}", self.body_off);
+            return false;
+        }
+        let (_, py) = crate::mouse::pos();
+        self.body_drag_apply(py);
         true
     }
 
@@ -4242,29 +4322,9 @@ impl LiveTerm {
         false
     }
 
-    /// 指针停在哪个窗格的哪枚控件上（ADR-775）：`(窗格号, 0=+ / 1=∨)`。
-    fn pane_ctrl_hover(
-        &self,
-        rects: &[Option<crate::fbcon::WinRect>; crate::serial::SESSIONS],
-        x_px: u64,
-        y_px: u64,
-    ) -> Option<(u8, u8)> {
-        for p in 0..crate::serial::SESSIONS {
-            let Some(r) = rects[p] else { continue };
-            let st = self.panes[p];
-            if st.tabs == 0 {
-                continue;
-            }
-            let n = st.tabs.count_ones() as u64;
-            if let Some(k) = crate::fbcon::pane_ctrl_hit_off(r, n, self.pane_off[p], x_px, y_px) {
-                return Some((p as u8, k));
-            }
-        }
-        None
-    }
-
-    /// 分屏窗格点击（ADR-775/778）：`∨`（下拉菜单；`+` 已删，新建 shell 走右键会话菜单）/
-    /// tab 本体（切换或关闭；带横向滚动偏移）/ 正文（聚焦该窗格）。返回 0=无动作, 1=需要重画, 2=关闭了会话。
+    /// 分屏窗格点击（ADR-775/779）：tab 本体（切换或关闭；带横向滚动偏移）/
+    /// 标签栏空白或正文（聚焦该窗格）。`+`/`∨` 已删，会话菜单全部走右键入口。
+    /// 返回 0=无动作, 1=需要重画, 2=关闭了会话。
     fn pane_click(
         &mut self,
         rects: &[Option<crate::fbcon::WinRect>; crate::serial::SESSIONS],
@@ -4286,21 +4346,6 @@ impl LiveTerm {
                 continue;
             }
             let n = st.tabs.count_ones() as u64;
-            if crate::fbcon::pane_ctrl_hit_off(r, n, self.pane_off[p], x_px, y_px).is_some() {
-                self.focus_pane = p as u8;
-                if session_open(st.active as usize) {
-                    crate::user::set_active_session(st.active);
-                }
-                self.ctx_open = false;
-                self.ctx_hover = None;
-                self.menu = true;
-                self.menu_hover = None;
-                self.menu_anchor = crate::fbcon::pane_strip_geom_off(r, n, self.pane_off[p]).map(|g| g.chev).unwrap_or(0);
-                self.menu_anchor_y = y0;
-                crate::log_info!("分屏: 窗格 {} 打开 ∨ 菜单 锚x={} y={}", p, self.menu_anchor, self.menu_anchor_y);
-                self.invalidate();
-                return 1;
-            }
             if let Some((pos, close)) = crate::fbcon::pane_tab_hit_off(r, n, self.pane_off[p], x_px, y_px) {
                 let Some(slot) = Self::nth_tab(st.tabs, pos) else { return 0 };
                 if close {
@@ -4424,11 +4469,7 @@ impl LiveTerm {
                 );
                 pos += 1;
             }
-            let ctrl = match self.tile_ctrl {
-                Some((pp, k)) if pp as usize == p => k + 1,
-                _ => 0,
-            };
-            self.term.paint_pane_ctrl_geom_off(&self.frame, r, n, off, ctrl);
+            self.term.paint_pane_scroll_geom_off(&self.frame, r, n, off);
             let px = r.x * CELL_W;
             let py = r.y * CELL_H;
             let pw = r.cols * CELL_W;
@@ -4456,7 +4497,7 @@ impl LiveTerm {
             self.tick();
             return;
         }
-        // 从设置页回来：终端整窗只画前 24 行，页面盖过的下面 13 行必须先刷底。
+        // 从设置页回来：终端正文铺满整屏，设置页盖过的底部区域必须先刷底。
         if SET_CLOSED.swap(false, Ordering::AcqRel) {
             self.term.clear(&self.frame);
         }
@@ -4469,6 +4510,15 @@ impl LiveTerm {
         //   · 什么都没变 ⇒ 一个字都不写。指针与光标不在这两条判据里。
         let total = crate::serial::mirror_total_sid(sid);
         let nl = crate::serial::mirror_newlines_sid(sid);
+        // ADR-779：新输出/换会话/换标签集合 ⇒ 回到贴最新行；若刚才在看历史（body_off>0），
+        // 这一拍必须整窗重画（增量只画输入行，会把旧的回滚画面留在屏上）。
+        let mut was_scrolled = self.body_off != 0;
+        if total != self.sig.1 || sid as u8 != self.sig.0 || tabs != self.sig.3 {
+            if self.body_off != 0 {
+                self.body_off = 0;
+                was_scrolled = true;
+            }
+        }
         // S6t：**版面也进签名**。标签条 ⇄ 浮窗切换时环里的字节一个字没变，不这么写
         // 就要等下一次内容变化才换版面（实测过的那种"点了没反应"）。
         #[cfg(feature = "wm")]
@@ -4502,14 +4552,15 @@ impl LiveTerm {
                 && self.sig.3 == tabs
                 && self.sig.5 == lay
                 && self.sig.6 == thash
-                && !self.sig.7;
+                && !self.sig.7
+                && !was_scrolled;
             #[cfg(feature = "wm")]
             let (cc, cr) = if self.float {
                 self.wm_frame()
             } else {
                 // 从浮窗切回来：窗口矩形之外的桌面没人负责，先把旧像素铺掉再画标签条版面。
-                // ADR-778：invalidate/弹框重绘也必须整屏清底——单窗只重画前 LIVE_ROWS 行，
-                // 不先 clear 的话镜头外的旧弹框（24 行以下）会原样留在屏上成为残影。
+                // ADR-778：invalidate/弹框重绘也必须整屏清底——不先 clear 的话旧弹框会留在屏上成为残影。
+                // ADR-779 起单窗正文铺满整屏，重绘覆盖全部正文行。
                 if self.sig.5 || overlay_dirty {
                     self.term.clear(&self.frame);
                     self.desk = (u64::MAX, false, 0);
@@ -4666,6 +4717,14 @@ impl LiveTerm {
                     return;
                 }
             }
+            // ADR-779：正文竖向滚动条拖动同样每拍轮询（拖动期间直接整窗重画正文并上屏）。
+            if self.body_drag.is_some() {
+                if self.body_drag_step() {
+                    self.ptr_track();
+                    self.frame.present();
+                    return;
+                }
+            }
         }
         // ADR-775：右键 tab 打开分屏菜单（只对 tab 生效；只重画不改布局的其它区域）。
         #[cfg(feature = "ps2-mouse")]
@@ -4760,14 +4819,8 @@ impl LiveTerm {
                         self.bar_hover(prev, hv);
                     }
                 }
-                // ADR-775：分屏模式按窗格跟踪 `+`/`∨` 悬停；单窗仍是全局条 ctrl_hover。
-                if let Some(rects) = tiled_hover {
-                    let thv = self.pane_ctrl_hover(&rects, px as u64, py as u64);
-                    if thv != self.tile_ctrl {
-                        self.tile_ctrl = thv;
-                        self.bar_only(active);
-                    }
-                } else {
+                // ADR-779：`+`/`∨` 已删；单窗 ctrl_hover 保持 CTRL_NONE，不再有控件悬停重画。
+                if tiled_hover.is_none() {
                     let cid = crate::fbcon::ctrl_of(hit);
                     if cid != self.ctrl_hover {
                         self.ctrl_hover = cid;
@@ -4918,12 +4971,8 @@ impl LiveTerm {
                 let tiled_click = self.tiled_rects(tabs, chrome);
                 let btabs = if tiled_click.is_some() { 0 } else { tabs };
                 let fb_w = self.frame.geom().0;
-                let hit_bar = if let Some(rects) = tiled_click {
-                    if matches!(self.pane_ctrl_hover(&rects, cx as u64, cy as u64), Some((_, 1))) {
-                        crate::fbcon::Hit::Layout
-                    } else {
-                        crate::fbcon::Hit::Body
-                    }
+                let hit_bar = if tiled_click.is_some() {
+                    crate::fbcon::Hit::Body
                 } else {
                     crate::fbcon::hit_test_scrolled(
                         self.term.dims().0, btabs, cx as u64, cy as u64, chrome,
@@ -4966,6 +5015,21 @@ impl LiveTerm {
                     self.menu_hover = None;
                     self.menu_erase();
                     crate::log_info!("菜单: 点在外面 ⇒ 关，并继续派发");
+                }
+                // ADR-779：正文右缘竖向滚动条命中优先于正文/表头点击。
+                if cx >= 0 && cy >= 0 {
+                    if let Some((bar, grab)) = self.body_scroll_at(cx as u64, cy as u64) {
+                        #[cfg(feature = "ps2-mouse")]
+                        self.ptr_erase();
+                        self.body_drag = Some(grab);
+                        self.body_drag_apply(cy);
+                        crate::log_info!(
+                            "正文滚动: 开始拖动 x={} y={} thumb={} h={}",
+                            cx, cy, bar.thumb_y, bar.thumb_h
+                        );
+                        self.frame.present();
+                        return;
+                    }
                 }
                 // ADR-778：标签横向滚动条命中优先于 tab/窗格点击（底边 3px 同时压在 tab 矩形里）。
                 if cx >= 0 && cy >= 0 {
@@ -5153,12 +5217,13 @@ impl LiveTerm {
     ) -> (u64, u64) {
         // S9l：tabs==0（最后一个标签关掉）必须走整窗重画清空正文；增量路径只画输入行，
         // 会留下已死会话的旧内容（用户实测"tab 删了内容还在"）。
-        if incremental && tabs != 0 {
-            crate::fbcon::redraw_input(&self.term, &self.frame, rows.min(LIVE_ROWS), sid, chrome)
+        if incremental && tabs != 0 && self.body_off == 0 {
+            crate::fbcon::redraw_input(&self.term, &self.frame, rows, sid, chrome)
         } else {
-            let (_, cc, cr) = crate::fbcon::redraw_window(
-                &self.term, &self.frame, rows.min(LIVE_ROWS), sid, tabs, active, chrome,
-                self.hover, self.unread_mask(active), self.ctrl_hover, self.close_hover, self.tab_off);
+            let (_, cc, cr) = crate::fbcon::redraw_window_off(
+                &self.term, &self.frame, rows, sid, tabs, active, chrome,
+                self.hover, self.unread_mask(active), self.ctrl_hover, self.close_hover,
+                self.tab_off, self.body_off);
             (cc, cr)
         }
     }
@@ -5491,10 +5556,6 @@ impl LiveTerm {
         }
     }
 }
-
-/// 实时重画的窗口行预算（一行 = 160 格 × 16 行设备写，画满 48 行会把一轮拉长）。
-#[cfg(feature = "fbcon-live")]
-const LIVE_ROWS: usize = 24;
 
 /// 已经画过多少帧。光标闪烁按帧数除（常驻期一轮 8 窗口），鼠标跟手则靠轮询变勤。
 #[cfg(feature = "fbcon-live")]
