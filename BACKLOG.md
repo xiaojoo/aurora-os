@@ -42894,3 +42894,15 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 交付：live-iso 内核 35,062,320B sha 7d8233771076617d…；ISO build/release/Aurora-OS-beta-20261221-vscode14.iso 39,026,688B sha b7512704215949a3…。
 - QMP（OVMF，qmp_v14.py）：v14-0-ls7 像素采样 y=42/100 行 x=1263..1279 全 1B1B1B（右缘无 BG 空列）、y=790 行滑块 1267..1274 为 6A6A6A、y=799 圆角混入轨道色；v14-top-zoom/bottom-zoom 目视轨道带贴右缘直达屏幕顶底；drag(1270,520→120) 串口 开始拖动 x=1270 y=520 thumb=289 h=511→拖动结束 off=19 到顶（v14-1-top 首行 Aurora OS），drag(1270,120→795)→off=0 回底，v14-drag-zoom 指针尖正落滑块中央。VMware 切 vscode14 启动到桌面单窗两标签+加号无∨。
 - 未验证：VMware 内满屏滚动条真实目视；分屏窗格独立滚轮；全量 test 矩阵/Miri/CI；AOCI 索引未更新（AOCI MCP 本会话不可用）。
+
+## §七十四（2026-12-21）滚动条滑块严格居中（18px 偶数带 5/5）与 r=2 小圆角（ADR-785）
+
+- 诉求：用户反馈“灰色滚动条不能再背景中央吗，滚动条圆角小一点”——ADR-784 轨道带 1263..1280 宽 17px 为奇数，滑块 1267..1274 左余 4px、右余 5px 偏左 1px；四角 r=4 在 8px 宽上像胶囊端头。
+- 改：fbcon::vscroll_track_span 左缘取 x0=bar.x-1（正文末像素 1261 之后的 1262）→ 轨道带 1262..1280 共 18px 偶数带；vscroll_thumb_x 公式不变仍 1267 → 左右各 5px 严格对称、中心 1270.5、指针尖最大 x=1270 仍落滑块中央；新增 CORNER_AA2=[[5,14],[14,15]] 与 rounded_rect_abs 的 2 档，draw_vscroll 圆角 r=4→r=2（并改 pub fn 供 ktest 像素断言）；命中区/纵向拖动/滚轮方向/全高轨道/157 列/条宽 8 不变。
+- 判据：ok_vscroll 断言 track_span==(1262,18)、thumb_x==1267、新增对称断言 tx-tx0==tx0+tw-(tx+b.w)；ok_full_body 真画滑块断言 (tx+2,thumb_y) 为纯 SCROLL_THUMB（r=4 会混色）、(tx,thumb_y) 非纯滑块色、(1279,thumb_y) 为纯 SCROLL_TRACK。
+- 读数：framebuffer run-294 182/182 PASS（正文满屏=true，ELF 4a308c10548f）；ps2-mouse run-295 184/184 PASS（8c2f5c1d9a25）；check 57/57；AUI 文档 fbcon 4 692 行/117 pub fn/157 列。
+- 变异证红：M1 track_span 退回 x0=bar.x（17px 奇数带）→ run-296 t_tile_geom failed（181/182）；M2 draw_vscroll 圆角退回 4 → run-297 t_tile_geom failed（181/182）；还原后 run-298 复绿 182/182、ELF 与 run-294 一致。
+- 交付：live-iso 内核 35,079,056B sha 9ac5f496bb543990d1…；ISO build/release/Aurora-OS-beta-20261221-vscode15.iso 39,043,072B sha c7ee0015764dfe7c…
+- QMP（OVMF，qmp_v15.py）：v15-0-ls7 原始像素 y=300/700 行 x=1259..1261=0C0C0C、1262..1266=1B1B1B、1267..1274=6A6A6A、1275..1279=1B1B1B（左右各 5px 严格居中、轨道带铺到最右像素）；滑块顶角行 y=289: 35 64 6a×4 64 35、y=290: 64 6a×6 64、y=291 起全 6a（0x35=53/0x64=100 与 CORNER_AA2=[5,14] 吻合）→ r=2 小圆角成立；底角 y=798/799 对称；拖到顶 v15-1-top y=40 起贴顶（y=39 仍标签栏 333333）、串口 开始拖动 x=1270 y=520 thumb=289 h=511→off=19，拖回底 开始拖动 x=1270 y=100 thumb=40 h=511→off=0、v15-2-bottom 与 v15-0-ls7 一致；放大 v15-thumb-zoom.png 可见左右各 5px 等宽。注：中途自写 PPM 解析器漏读 maxval 导致误判 1px 错位/混色，换完整解析器后确认为解析器 bug，镜像本身干净。
+- VMware 切 vscode15 启动到桌面单窗两标签+加号无∨。
+- 未验证：VMware 内满屏滚动条真实目视；分屏窗格独立滚轮；全量 test 矩阵/Miri/CI；AOCI 索引未更新（AOCI MCP 本会话不可用）。

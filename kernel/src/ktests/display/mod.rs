@@ -633,11 +633,12 @@ fn t_tile_geom() -> bool {
                     && vscroll_hit_x(&b, 1280, 1263)
                     && !vscroll_hit_x(&b, 1280, 1230)
                     && !vscroll_hit_x(&b, 1280, 1280)
-                    // ADR-784：轨道带横向铺到屏幕右缘（1263..1280 共 17px，不再留右侧 9px BG 空隙）；
-                    // 8px 滑块在带内水平居中于 1267..1275（中心 1270.5），指针尖最大 x=1270 正落滑块中央。
-                    && tx0 == 1263u64
-                    && tw == 17u64
+                    // ADR-784/785：轨道带横向铺到屏幕右缘（左缘=正文右缘 1262，共 18px 偶数带宽），
+                    // 8px 滑块带内严格居中 1267..1275（左右各 5px），指针尖最大 x=1270 正落滑块中央。
+                    && tx0 == 1262u64
+                    && tw == 18u64
                     && tx == 1267u64
+                    && tx - tx0 == tx0 + tw - (tx + b.w)
                     && 1270u64 >= tx
                     && 1270u64 < tx + b.w
                     && (2 * 1270u64 + 1).abs_diff(2 * tx + b.w) <= 1
@@ -694,20 +695,32 @@ fn t_tile_geom() -> bool {
                             && t.dims().0 == 157
                             && t.body_rows() == 39;
                         // ADR-783：竖向滚动条背景上下撑满（顶=BAR_H、底=fh），off=0 滑块贴底、off=max 贴顶。
-                        // ADR-784：轨道带贴屏幕右缘（1263..1280），滑块居中 1267..1275 且指针尖 1270 落其上。
+                        // ADR-784/785：轨道带 1262..1280（18px、左右各 5px）居中 8px 滑块 1267..1275，指针尖 1270 落其上。
                         let full = match (t.vscroll_geom(50, 39, 0), t.vscroll_geom(50, 39, 11)) {
                             (Some(b0), Some(bt)) => {
                                 let (tx0, tw) = crate::fbcon::vscroll_track_span(&b0, 1280);
                                 let tx = crate::fbcon::vscroll_thumb_x(&b0, 1280);
-                                b0.y == crate::fbcon::BAR_H
+                                let geom = b0.y == crate::fbcon::BAR_H
                                     && b0.y + b0.h == fh
                                     && b0.thumb_y + b0.thumb_h == fh
                                     && bt.thumb_y == crate::fbcon::BAR_H
-                                    && tx0 == 1263u64
-                                    && tw == 17u64
+                                    && tx0 == 1262u64
+                                    && tw == 18u64
                                     && tx == 1267u64
+                                    && tx - tx0 == tx0 + tw - (tx + b0.w)
                                     && 1270u64 >= tx
-                                    && 1270u64 < tx + b0.w
+                                    && 1270u64 < tx + b0.w;
+                                // ADR-785：真画一次滑块——r=2 小圆角下 (tx+2, thumb_y) 是滑块纯色
+                                // （r=4 时该像素落在 4×4 圆角里被轨道色混过），角像素非纯滑块色，右侧最末列是轨道色。
+                                t.draw_vscroll(&f, &b0);
+                                let pure = f.get(tx + 2, b0.thumb_y).ok()
+                                    == Some(f.packed(crate::fbcon::SCROLL_THUMB));
+                                let corner = f.get(tx, b0.thumb_y).ok()
+                                    != Some(f.packed(crate::fbcon::SCROLL_THUMB));
+                                let edge = f.get(1279, b0.thumb_y).ok()
+                                    == Some(f.packed(crate::fbcon::SCROLL_TRACK));
+                                t.clear(&f);
+                                geom && pure && corner && edge
                             }
                             _ => false,
                         };

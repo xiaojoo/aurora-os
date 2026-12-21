@@ -1646,6 +1646,11 @@ const CORNER_AA4: [[u8; 4]; 4] = [
     [10, 15, 15, 15],
     [14, 15, 15, 15],
 ];
+/// ADR-785：滚动条滑块 2px 小圆角（比 4px 全圆头更方，四角微圆）；离线算的 2×2 四分之一圆覆盖率（×15）。
+const CORNER_AA2: [[u8; 2]; 2] = [
+    [ 5, 14],
+    [14, 15],
+];
 
 pub const BTN_W: u64 = 6;
 pub const GLYPH: u64 = 12;
@@ -1673,12 +1678,15 @@ pub fn vscroll_hit_x(bar: &VScrollBar, fw_px: u64, x_px: u64) -> bool {
     let x1 = bar.x.saturating_add(bar.w).saturating_add(8).min(fw_px);
     x_px >= x0 && x_px < x1
 }
-/// ADR-784：正文竖向滚动条**轨道带**的横向范围 `(x, w)`：从条左缘一直铺到屏幕右缘（`fw_px`），
-/// 消除滑块右侧那条 9px 的 `BG` 空隙（1280 屏：条 1263..1270 → 轨道带 1263..1280 共 17px）。
+/// ADR-784/785：正文竖向滚动条**轨道带**的横向范围 `(x, w)`：左缘取正文右缘（`bar.x - 1`，正文末列之后），
+/// 右缘铺到屏幕右缘（`fw_px`），消除滑块右侧那条 9px 的 `BG` 空隙。
+/// 1280 屏：正文末列到 1261 → 轨道带 **1262..1280 共 18px（偶数）**，8px 滑块可左右等距各 5px 严格居中
+/// （ADR-784 始于 1263 宽 17，奇数导致左 4 右 5 偏 1px）。
 pub fn vscroll_track_span(bar: &VScrollBar, fw_px: u64) -> (u64, u64) {
-    (bar.x, fw_px.saturating_sub(bar.x).max(bar.w))
+    let x0 = bar.x.saturating_sub(1);
+    (x0, fw_px.saturating_sub(x0).max(bar.w))
 }
-/// ADR-784：8px 滑块在轨道带内**水平居中**（1280 屏：1263 + (17-8)/2 = 1267..1275，中心 1270.5）。
+/// ADR-784：8px 滑块在轨道带内**水平居中**（1280 屏：1262 + (18-8)/2 = 1267..1275，中心 1270.5；左右各 5px）。
 /// 指针 10px 宽被钳在 `0..=fw-10`（尖最大 x=1270），正好落在滑块中央——既贴右缘又不失可抓。
 pub fn vscroll_thumb_x(bar: &VScrollBar, fw_px: u64) -> u64 {
     let (x, w) = vscroll_track_span(bar, fw_px);
@@ -2860,17 +2868,17 @@ impl Term {
         vscroll_bar_geom(x, y, VSCROLL_W, h, total, visible, off)
     }
 
-    fn draw_vscroll(&self, f: &Frame, vs: &VScrollBar) {
+    pub fn draw_vscroll(&self, f: &Frame, vs: &VScrollBar) {
         if vs.w == 0 || vs.h == 0 {
             return;
         }
         let (fw, _, _) = f.geom();
-        // ADR-784：轨道带横向铺到屏幕右缘（不再只在 8px 条宽内画），滑块在带内水平居中。
+        // ADR-784/785：轨道带横向铺到屏幕右缘（左缘=正文右缘，18px 偶数带宽），8px 滑块在带内严格居中（左右各 5px）。
         let (tx0, tw) = vscroll_track_span(vs, fw);
         self.rect_abs(f, tx0, vs.y, tw, vs.h, SCROLL_TRACK);
         let tx = vscroll_thumb_x(vs, fw);
-        // ADR-782：滑块四角小圆角（r=4，相对高滑块只是四角微圆），角像素混入轨道底色。
-        self.rounded_rect_abs(f, tx, vs.thumb_y, vs.w, vs.thumb_h, SCROLL_THUMB, SCROLL_TRACK, 4);
+        // ADR-782/785：滑块四角小圆角，ADR-785 从 r=4（全圆头）缩小到 r=2（四角微圆更方）。
+        self.rounded_rect_abs(f, tx, vs.thumb_y, vs.w, vs.thumb_h, SCROLL_THUMB, SCROLL_TRACK, 2);
     }
 
     pub fn frozen() -> bool {
@@ -3300,6 +3308,7 @@ impl Term {
         let (r, table): (u64, fn(u64, u64) -> u32) = match corner {
             8 => (8, |dy, dx| CORNER_AA[dy as usize][dx as usize] as u32),
             4 => (4, |dy, dx| CORNER_AA4[dy as usize][dx as usize] as u32),
+            2 => (2, |dy, dx| CORNER_AA2[dy as usize][dx as usize] as u32),
             _ => (5, |dy, dx| CORNER_AA5[dy as usize][dx as usize] as u32),
         };
         self.rect_abs(f, x0 + r, y0, w - 2 * r, h, inside);
