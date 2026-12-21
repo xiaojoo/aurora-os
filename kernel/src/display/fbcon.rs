@@ -2958,72 +2958,61 @@ fn copy_utf8_prefix(src: &[u8], out: &mut [u8]) -> usize {
     k
 }
 
-/// ADR-786：取会话 `sid` 正文视口（`rows` 行、回滚偏移 `off`）第 `want_row` 行的文本字节。
-/// 与 `redraw_body_off` 同一套行口径（退格擦字、UTF-8 合法前缀、尾行覆盖最后一行、
-/// 绕回残片丢弃、`off>0` 不画尾行）。返回写入 `out` 的字节数。
-pub fn body_view_line(sid: usize, rows: usize, _cols: u64, off: u64, want_row: usize, out: &mut [u8]) -> usize {
-    if rows == 0 || want_row >= rows {
+/// ADR-787b：会话 `sid` 的文档总行数（换行符数 + 1，最后一行是未闭合尾行）。
+pub fn body_total_lines(sid: usize) -> u64 {
+    let n = crate::serial::mirror_len_sid(sid);
+    let mut m = 0u64;
+    for i in 0..n {
+        if crate::serial::mirror_byte_sid(sid, i) == 10 {
+            m += 1;
+        }
+    }
+    m + 1
+}
+
+/// ADR-787b：当前视口（`rows` 行、回滚 `off`）第 0 行对应的文档行号（0=镜像环最老行）。
+/// 与 `body_view_line`/`body_content_rows` 同口径：`off` 先夹到 `max_off`；
+/// 环绕回且 `skip == 0` 时开头那半行残片不画，首行从下一整行（文档行 1）起算。
+pub fn body_view_first_doc(sid: usize, rows: usize, off: u64) -> u64 {
+    if rows == 0 {
         return 0;
     }
     let n = crate::serial::mirror_len_sid(sid);
     let wrapped = crate::serial::mirror_wrapped_sid(sid);
-    let mut total = 1usize;
+    let mut m = 0usize;
     for i in 0..n {
         if crate::serial::mirror_byte_sid(sid, i) == 10 {
-            total += 1;
+            m += 1;
         }
     }
+    let total = m + 1;
     let max_off = total.saturating_sub(rows) as u64;
     let offc = off.min(max_off) as usize;
     let skip = total.saturating_sub(rows + offc);
-    // 第一遍：数完整行被画出来的条数（封顶 rows），决定尾行落在第几行。
-    let mut drawn = 0usize;
-    let mut idx = 0usize;
-    for i in 0..n {
-        if crate::serial::mirror_byte_sid(sid, i) == 10 {
-            let fragment = wrapped && idx == 0;
-            if idx >= skip && !fragment && drawn < rows {
-                drawn += 1;
-            }
-            idx += 1;
-        }
+    (if wrapped && skip == 0 && m > 0 { 1 } else { skip }) as u64
+}
+
+/// ADR-787b：视口第 `want_row` 行对应的文档行号；该行没有正文（底部空白/越界）返回 None。
+/// 视口内 `[0, body_content_rows)` 行与文档行连续：`doc = body_view_first_doc + want_row`。
+pub fn body_view_doc_line(sid: usize, rows: usize, off: u64, want_row: usize) -> Option<u64> {
+    if rows == 0 || want_row as u64 >= body_content_rows(sid, rows, off) {
+        return None;
     }
-    let tail_row = if offc == 0 { Some(drawn.min(rows - 1)) } else { None };
+    Some(body_view_first_doc(sid, rows, off) + want_row as u64)
+}
+
+/// ADR-787b：按文档行号取一行文本（0=最老完整行；`body_total_lines - 1` 是未闭合尾行）。
+/// 与 `body_view_line` 同口径但**不依赖视口/回滚偏移**：内容锚定选区复制走这里。
+pub fn body_doc_line(sid: usize, want_doc: usize, out: &mut [u8]) -> usize {
+    let n = crate::serial::mirror_len_sid(sid);
     let mut line = [0u8; LINE_BUF];
     let mut len = 0usize;
-    if tail_row == Some(want_row) {
-        // 尾行：未闭合的那一段；与 redraw_body_off 的 input_text 同源（只取文本）。
-        for i in 0..n {
-            let c = crate::serial::mirror_byte_sid(sid, i);
-            if c == 10 {
-                len = 0;
-            } else if c == 0x08 || c == 0x7F {
-                while len > 0 {
-                    len -= 1;
-                    if line[len] & 0xC0 != 0x80 {
-                        break;
-                    }
-                }
-            } else if len < line.len() {
-                line[len] = c;
-                len += 1;
-            }
-        }
-        return copy_utf8_prefix(&line[..len], out);
-    }
-    // 完整行：与 redraw_body_off 相同的逐行编号。
-    len = 0;
-    idx = 0;
-    let mut row = 0usize;
+    let mut idx = 0usize;
     for i in 0..n {
         let c = crate::serial::mirror_byte_sid(sid, i);
         if c == 10 {
-            let fragment = wrapped && idx == 0;
-            if idx >= skip && !fragment && row < rows {
-                if row == want_row {
-                    return copy_utf8_prefix(&line[..len], out);
-                }
-                row += 1;
+            if idx == want_doc {
+                return copy_utf8_prefix(&line[..len], out);
             }
             len = 0;
             idx += 1;
@@ -3039,7 +3028,20 @@ pub fn body_view_line(sid: usize, rows: usize, _cols: u64, off: u64, want_row: u
             len += 1;
         }
     }
-    0
+    if idx == want_doc {
+        copy_utf8_prefix(&line[..len], out)
+    } else {
+        0
+    }
+}
+
+/// ADR-786：取会话 `sid` 正文视口（`rows` 行、回滚偏移 `off`）第 `want_row` 行的文本字节。
+/// ADR-787b：改为先映射到文档行再取字（与 `body_view_doc_line`/`body_doc_line` 同一口径）。
+pub fn body_view_line(sid: usize, rows: usize, _cols: u64, off: u64, want_row: usize, out: &mut [u8]) -> usize {
+    let Some(doc) = body_view_doc_line(sid, rows, off, want_row) else {
+        return 0;
+    };
+    body_doc_line(sid, doc as usize, out)
 }
 
 /// ADR-786：当前视口里有正文内容的最末行号上界（半开，`0..n` 之外是底部没输出的黑屏行）。
@@ -3077,6 +3079,55 @@ pub fn body_content_rows(sid: usize, rows: usize, off: u64) -> u64 {
     } else {
         full.min(rows) as u64
     }
+}
+
+/// ADR-787b：把内容锚定选区（文档行坐标）投影到当前视口（回滚 `off`）的视图格坐标；
+/// 与视口相交之外的部分裁掉，完全不可见返回 None。滚动翻页后高亮随内容平移。
+pub fn project_sel(sid: usize, rows: usize, off: u64, doc: &Sel) -> Option<Sel> {
+    if rows == 0 {
+        return None;
+    }
+    let content = body_content_rows(sid, rows, off);
+    if content == 0 {
+        return None;
+    }
+    let start = body_view_first_doc(sid, rows, off);
+    let vis_end = start + content;
+    if doc.r1 <= start || doc.r0 >= vis_end {
+        return None;
+    }
+    let (sr, sc) = if doc.r0 < start { (start, 0) } else { (doc.r0, doc.c0) };
+    let (er, ec) = if doc.r1 >= vis_end { (vis_end, 0) } else { (doc.r1, doc.c1) };
+    if er < sr || (er == sr && ec <= sc) {
+        return None;
+    }
+    Some(Sel { r0: sr - start, c0: sc, r1: er - start, c1: ec })
+}
+
+/// ADR-787b：按内容锚定选区（文档行坐标）把原文复制进剪贴板，不随滚动偏移变化。
+/// 行间 `\n`，行尾空格裁掉，末行不加换行。返回剪贴板字节数。
+pub fn clip_copy_doc(sid: usize, cols: u64, total: u64, sel: &Sel) -> usize {
+    clip_clear();
+    if total == 0 || sel.r0 >= total {
+        return 0;
+    }
+    let mut line = [0u8; LINE_BUF];
+    let mut r = sel.r0;
+    let mut emitted = false;
+    while r < total && r <= sel.r1 {
+        if let Some((c0, c1)) = sel_row_span(sel, r, cols) {
+            if emitted && !clip_push(b"\n") {
+                break;
+            }
+            emitted = true;
+            let row_start = clip_len();
+            let len = body_doc_line(sid, r as usize, &mut line);
+            clip_line_span(&line[..len], c0, c1);
+            clip_trim_spaces(row_start);
+        }
+        r += 1;
+    }
+    clip_len()
 }
 
 /// ADR-786：把会话 `sid` 当前视口里 `sel` 选中的文字复制进剪贴板（行间 `\n`，行尾空格去掉；

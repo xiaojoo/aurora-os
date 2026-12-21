@@ -42948,3 +42948,15 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 交付：live-iso 0 警告，内核 35,271,072 B sha256 492eab4d03a7e7a4b1a560e9e0d1532af4b5ffd6d033cac3cc4200fa5ee4461c；ISO build/release/Aurora-OS-beta-20261221-vscode18.iso 39,235,584 B sha256 c8080ae38b8fe7823d0c6102c3313c4516ec0c55fa54ef86bea656e0e60ea7a9（vscode17 为滚动保留选区前的中间版 35,274,088 B / 25d5b528…）。
 - VMware：vscode16 在 VMware Workstation（G:\test\Other 64-bit.vmx，1280×800）内用户手动实测：拖选蓝底、双击整行 Sel{12,0..13,0}、三击 r1:39、滚轮 off 变化、右键菜单复制 266B/粘贴完成 266B 均工作（vmware-vscode16-serial-final.log、vmware-v16-1/2.png）；vscode17 已切到 VM 启动到提示符（vmware-v17-boot.png，串口 vmware-vscode17-serial.log）；vscode18 的 VMware 交互未由代理执行（用户拒绝独占桌面授权），vscode18 VMware 内真实鼠标键盘目视未验证。
 - 未做/未验证：分屏窗格/浮窗内选区与剪贴菜单（pop_body=false）；选区按视图格坐标保持（翻页后同可见行高亮、复制取当前视口文字，不随文本行绑定）；AOCI 索引未更新（AOCI MCP 本会话不可用）。
+
+
+## §七十七（2026-12-21）选区改为内容锚定：滚动时高亮随内容平移、复制取原选区文字（ADR-788）
+
+- 诉求：用户实测 ADR-787 后指出“不对啊，选中的还是之前的那部分内容啊，不是滚动了，选择也平移选择内容”——视图格坐标选区滚动后高亮仍涂同一批可见行（那些行已换成别的文本），复制拿到新视口同位置的行；改为文档行锚定。
+- 改（fbcon.rs）：新增 `body_total_lines`/`body_view_first_doc`/`body_view_doc_line`/`body_doc_line`/`project_sel`/`clip_copy_doc`，`body_view_line` 改为先映射文档行再取字；投影把文档选区与当前视口求交，滚出视口部分不画。
+- 改（main.rs）：LiveTerm 增 `sel_doc: Option<Sel>`（文档行坐标）；`sel` 仅为视口投影；`sel_anchor` 改文档行锚点；`sync_sel` 用 `project_sel`；`sel_press`/`sel_drag_step` 按文档行建选区；`sel_copy` 走 `clip_copy_doc`（与 off 无关）；快捷键/菜单/内容变判据用 `sel_doc`；滚轮/拖条仍不 `drop_sel`，新增“选区: 滚动保持 off=… 视口=… 文档=…”日志。
+- 判据（ktests/display/mod.rs ok_clip）：5 行 l0..l4 rows=2 下 `body_total_lines==5`、off2 视口行→文档行 1/2、first_doc(off0)==3、doc 选区 (1..3) 投影 off2→(0..2)/off1→(0..1)/off0→None、`clip_copy_doc` 两次均 5 字节 `l1\nl2`。
+- 读数：framebuffer run-325 182/182 PASS（ELF c711277120a3，选区=true 剪贴=true）；framebuffer,ps2-mouse run-326 184/184 PASS（ELF e63ac2deab9e）；变异 M3 run-327（project_sel 忽略 off）与 M4 run-328（clip_copy_doc 行号+1）均 181/182、t_tile_geom failed，还原后 fbcon.rs sha 前 12 位 aead412a0e3a 与 H 盘一致。check 57/57；AUI 文档 fbcon 5 115 行/138 pub fn。
+- 交付：live-iso 0 警告，内核 35,412,512 B sha256 3aa5626a942c04323a5dcfcdfe4f520b013974e04ed77b8cdfb619118e7d4eda；ISO build/release/Aurora-OS-beta-20261221-vscode19.iso 39,376,896 B sha256 cc8fcb0e81095f4d95d8f8651f011b0aa6cea6e8325f2915808cce503d42dbda。
+- QMP v19（qmp_v19.py，v19-serial.txt，v19-0..7-*.png）：7 次 ls 后三击文档=(19,0)..(58,0)；滚轮上滚 off=12 视口=(12,0)..(39,0) 顶部 12 行不蓝（v19-2），Ctrl+C 535 字节；下滚回 off=0 整屏蓝（v19-3）；拖选 HELLO.TXT 19 初始视口 (2,1)..(2,14)/文档 (21,1)..(21,14)（v19-4），上滚 2 格 off=6 视口=(8,1)..(8,14) 高亮下移到第 8 行（v19-5），Ctrl+C 13 字节仍原文字；拖正文滚动条到顶 off=19 视口=(21,1)..(21,14) 高亮下移到第 21 行（v19-7）。
+- 未验证/未做：选区完全滚出视口再 Ctrl+C 未单独 QMP 取证（仅 ktests 投影 None + clip_copy_doc 独立覆盖）；分屏窗格/浮窗内选区与剪贴菜单仍未实现（pop_body=false）；VMware vscode19 真实鼠标键盘目视未验证；AOCI 索引未更新（AOCI MCP 本会话不可用）。

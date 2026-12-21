@@ -2875,9 +2875,12 @@ struct LiveTerm {
     pop_hover: Option<u8>,
     /// ADR-786：右键会话菜单是否从正文/内容区打开（是 ⇒ 末尾追加 复制/粘贴/剪切 三项）。
     pop_body: bool,
-    /// ADR-786：单窗正文选区（视图格坐标）；内容/会话/回滚/分屏变化即作废。
+    /// ADR-786：单窗正文选区在当前视口的投影（视图格坐标，仅用于画高亮）。
     sel: Option<crate::fbcon::Sel>,
-    /// ADR-786：左键按住拖动选区的锚点格 `(row, col)`。
+    /// ADR-787b：内容锚定选区（文档行坐标：0=镜像环最老行，尾行=最后一行）。
+    /// 滚动翻页只改视口起点，高亮按 `project_sel` 随内容平移，复制按文档行取原选区内容。
+    sel_doc: Option<crate::fbcon::Sel>,
+    /// ADR-786/787b：左键按住拖动选区的锚点（文档行, 列）。
     sel_anchor: Option<(u64, u64)>,
     /// ADR-786：选区有效期内最近一次真实内容签名 `(sid, mirror_total, tabs)`。
     /// 与 `self.sig` 分开记账：`invalidate()` 会把 `sig` 清成 MAX（右键弹框也会走它），
@@ -3030,6 +3033,7 @@ impl LiveTerm {
             pop_hover: None,
             pop_body: false,
             sel: None,
+            sel_doc: None,
             sel_anchor: None,
             seen_content: (u8::MAX, usize::MAX, 0),
             #[cfg(feature = "ps2-mouse")]
@@ -3554,37 +3558,45 @@ impl LiveTerm {
         true
     }
 
-    /// ADR-786：把当前选区写给绘制层（分屏/最小化时不发高亮，免得画到别的窗格里；
-    /// 回滚看历史 body_off>0 时仍可选中当前视口文字并高亮，复制按同一 off 取行）。
+    /// ADR-786：把当前选区投影到绘制层（分屏/最小化时不发高亮，免得画到别的窗格里）。
+    /// ADR-787b：选区本身锚定文档行（`sel_doc`），这里按当前 `body_off` 投影成视图格坐标；
+    /// 滚动后高亮随内容平移，滚出视口的部分不画（`self.sel` 可为 None 但 `sel_doc` 仍在）。
     fn sync_sel(&mut self) {
         let (sid, _, _, chrome) = self.layout();
-        let s = if self.split_on || chrome == crate::fbcon::Chrome::Minimized {
+        let view = if self.split_on || chrome == crate::fbcon::Chrome::Minimized {
             None
         } else {
-            self.sel
+            let rows = self.term.body_rows();
+            self.sel_doc
+                .and_then(|d| crate::fbcon::project_sel(sid, rows, self.body_off, &d))
         };
-        crate::fbcon::set_view_sel(sid, s);
+        self.sel = view;
+        crate::fbcon::set_view_sel(sid, view);
     }
 
-    /// ADR-786：作废选区（内容/会话/回滚/布局变了）。返回此前是否真有选区。
+    /// ADR-786：作废选区（内容/会话/布局变了）。返回此前是否真有选区。
     fn drop_sel(&mut self) -> bool {
-        let had = self.sel.is_some() || crate::fbcon::any_sel();
+        let had = self.sel_doc.is_some() || self.sel.is_some() || crate::fbcon::any_sel();
         self.sel = None;
+        self.sel_doc = None;
         self.sel_anchor = None;
         self.sync_sel();
         had
     }
 
     /// ADR-786：复制当前选区到内核剪贴板，返回复制的字节数（0=无选区）。
+    /// ADR-787b：按内容锚定选区（文档行）取原文，滚动后复制仍是原先选中的内容。
     fn sel_copy(&mut self) -> usize {
-        let Some(sel) = self.sel else { return 0 };
+        let Some(doc) = self.sel_doc else { return 0 };
         let (sid, _, _, _) = self.layout();
         let rows = self.term.body_rows();
         let cols = self.term.dims().0;
-        let n = crate::fbcon::clip_copy_view(sid, rows, cols, self.body_off, &sel);
+        let total = crate::fbcon::body_total_lines(sid);
+        let n = crate::fbcon::clip_copy_doc(sid, cols, total, &doc);
+        let view = crate::fbcon::project_sel(sid, rows, self.body_off, &doc).unwrap_or(doc);
         crate::log_info!(
-            "剪贴板: 复制 {} 字节 选区=({},{})..({},{})",
-            n, sel.r0, sel.c0, sel.r1, sel.c1
+            "剪贴板: 复制 {} 字节 选区=({},{})..({},{}) 文档=({},{})..({},{})",
+            n, view.r0, view.c0, view.r1, view.c1, doc.r0, doc.c0, doc.r1, doc.c1
         );
         n
     }
@@ -3627,7 +3639,7 @@ impl LiveTerm {
     fn shortcut_key(&mut self, k: u8) -> bool {
         match k {
             0x03 => {
-                if self.sel.is_some() {
+                if self.sel_doc.is_some() {
                     let n = self.sel_copy();
                     crate::log_info!("快捷键: Ctrl+C 复制 {} 字节（不送 shell）", n);
                 } else {
@@ -3641,7 +3653,7 @@ impl LiveTerm {
                 false
             }
             0x18 => {
-                if self.sel.is_some() {
+                if self.sel_doc.is_some() {
                     let n = self.sel_copy();
                     self.drop_sel();
                     crate::log_info!("快捷键: Ctrl+X 剪切 {} 字节（复制并取消选区）", n);
@@ -3681,6 +3693,7 @@ impl LiveTerm {
     }
 
     /// ADR-786：左键按下正文格：1 击起锚（清旧选区），2 击选整行，3 击全选（32 拍内同格累加）。
+    /// ADR-787b：选区按文档行坐标建立（三击全选=当前视口可见内容行；双击=整行文档行）。
     #[cfg(feature = "ps2-mouse")]
     fn sel_press(&mut self, row: u64, col: u64, tick: usize) {
         let (t0, r0, c0, n0) = self.click_n;
@@ -3694,24 +3707,30 @@ impl LiveTerm {
         let (sid, _, _, _) = self.layout();
         // ADR-786：选区只覆盖有正文的行；视口底部没输出的黑屏行不参与三击全选/双击/拖选。
         let content = crate::fbcon::body_content_rows(sid, rows as usize, self.body_off);
-        self.sel = match cnt {
+        let doc_row = crate::fbcon::body_view_doc_line(sid, rows as usize, self.body_off, row as usize);
+        self.sel_doc = match cnt {
             2 => {
                 if row < content {
-                    Some(crate::fbcon::sel_line(row, cols))
+                    doc_row.map(|d| crate::fbcon::sel_line(d, cols))
                 } else {
                     None
                 }
             }
             3 => {
                 if content > 0 {
-                    Some(crate::fbcon::sel_all(content, cols))
+                    let start = crate::fbcon::body_view_first_doc(sid, rows as usize, self.body_off);
+                    Some(crate::fbcon::Sel { r0: start, c0: 0, r1: start + content, c1: 0 })
                 } else {
                     None
                 }
             }
             _ => None,
         };
-        self.sel_anchor = if cnt == 1 && row < content { Some((row, col)) } else { None };
+        self.sel_anchor = if cnt == 1 && row < content {
+            doc_row.map(|d| (d, col))
+        } else {
+            None
+        };
         self.sync_sel();
         crate::log_info!(
             "选区: 点击 row={} col={} 连击={} 选中={:?}",
@@ -3720,6 +3739,7 @@ impl LiveTerm {
     }
 
     /// ADR-786：按住拖动正文选区：每拍按指针当前格重算（与锚点同格=未选出）；松开收尾。
+    /// ADR-787b：锚点/焦点都换算成文档行，选区内容不随滚动偏移漂移。
     /// 按住期间返回 true（吞掉这一拍的其余处理，与正文滚动条拖动同一形状）。
     #[cfg(feature = "ps2-mouse")]
     fn sel_drag_step(&mut self) -> bool {
@@ -3736,9 +3756,13 @@ impl LiveTerm {
         let (sid, _, _, _) = self.layout();
         let content = crate::fbcon::body_content_rows(sid, rows as usize, self.body_off).max(1).min(rows);
         let fr = fr.min(content - 1);
-        let s = crate::fbcon::sel_normalize(ar, ac, fr, fc, rows, cols);
-        if s != self.sel {
-            self.sel = s;
+        let Some(doc_fr) = crate::fbcon::body_view_doc_line(sid, rows as usize, self.body_off, fr as usize) else {
+            return true;
+        };
+        let total = crate::fbcon::body_total_lines(sid);
+        let s = crate::fbcon::sel_normalize(ar, ac, doc_fr, fc, total, cols);
+        if s != self.sel_doc {
+            self.sel_doc = s;
             self.sync_sel();
             self.redraw_body_scrolled();
             crate::log_info!("选区: 拖动到 row={} col={} 选中={:?}", fr, fc, self.sel);
@@ -3806,9 +3830,13 @@ impl LiveTerm {
         let off = crate::fbcon::vscroll_off_from_thumb(&bar, desired);
         if off != self.body_off {
             self.body_off = off;
-            // ADR-787：滚动翻页不取消选区（选区是视图格坐标，翻页后高亮仍覆盖同一些可见行；
-            // 全选后滚轮/拖条翻页仍是全选，复制按当前 off 取当前视口文字）。
+            // ADR-787b：滚动翻页不取消选区；内容锚定选区按新 off 投影，高亮随内容平移，
+            // 复制仍按原选中文档行取字。
             self.redraw_body_scrolled();
+            crate::log_info!(
+                "选区: 滚动保持 off={} 视口={:?} 文档={:?}",
+                off, self.sel, self.sel_doc
+            );
         }
     }
 
@@ -3842,9 +3870,13 @@ impl LiveTerm {
             return false;
         }
         self.body_off = off;
-        // ADR-787：滚动翻页不取消选区（全选后滚轮翻页仍保持选中高亮，可连续翻页复制）。
+        // ADR-787b：滚动翻页不取消选区；内容锚定选区按新 off 投影，高亮随内容平移。
         crate::log_info!("正文滚动: 滚轮 {} off={}", d, off);
         self.redraw_body_scrolled();
+        crate::log_info!(
+            "选区: 滚动保持 off={} 视口={:?} 文档={:?}",
+            off, self.sel, self.sel_doc
+        );
         true
     }
 
@@ -3891,7 +3923,7 @@ impl LiveTerm {
         n += 1;
         // ADR-786：从正文/内容区右键打开的会话菜单，末尾追加 复制 / 粘贴 / 剪切。
         if self.pop_body {
-            let has_sel = self.sel.is_some();
+            let has_sel = self.sel_doc.is_some();
             let has_clip = crate::fbcon::clip_len() > 0;
             rows[n] = MenuRow { label: "复制", hint: "Ctrl+C", dim: !has_sel };
             act[n] = 0x13;
@@ -4837,12 +4869,12 @@ impl LiveTerm {
         let content_changed = csig != self.seen_content;
         if content_changed {
             self.seen_content = csig;
-            if self.sel.is_some() {
+            if self.sel_doc.is_some() || self.sel.is_some() {
                 self.drop_sel();
                 self.sig.1 = usize::MAX;
             }
         }
-        if self.split_on && (self.sel.is_some() || crate::fbcon::any_sel()) {
+        if self.split_on && (self.sel_doc.is_some() || self.sel.is_some() || crate::fbcon::any_sel()) {
             self.drop_sel();
         }
         self.sync_sel();

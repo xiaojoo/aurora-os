@@ -916,8 +916,9 @@ fn t_tile_geom() -> bool {
     // 真实 mirror 会话 3（测试后清回）行口径与单行/跨行复制（行间 \n、行尾空格裁掉）。
     let ok_clip = {
         use crate::fbcon::{
-            body_content_rows, body_view_line, clip_byte, clip_clear, clip_copy_view, clip_len,
-            clip_line_span, clip_push, Sel,
+            body_content_rows, body_total_lines, body_view_doc_line, body_view_first_doc,
+            body_view_line, clip_byte, clip_clear, clip_copy_doc, clip_copy_view, clip_len,
+            clip_line_span, clip_push, project_sel, Sel,
         };
         clip_clear();
         let empty0 = clip_len() == 0;
@@ -963,10 +964,28 @@ fn t_tile_geom() -> bool {
         clip_clear();
         let n_sc = clip_copy_view(sid, 2, 157, 2, &Sel { r0: 0, c0: 0, r1: 2, c1: 0 });
         let sc_copy_ok = n_sc == 5 && (0..n_sc).all(|i| clip_byte(i) == b"l1\nl2"[i]);
+        // ADR-787b：内容锚定选区——视口行映射到文档行（rows=2 off=2 看文档行 1/2），
+        // 投影随滚动平移（同选区在 off=1 只剩文档行 2 落进视口第 0 行、在 off=0 不可见），
+        // 复制按文档行取字，不随 off 改变（仍复制原来的 l1\nl2，而不是视口里的 l3/l4）。
+        let dtot = body_total_lines(sid) == 5;
+        let doc0 = body_view_doc_line(sid, 2, 2, 0) == Some(1);
+        let doc1 = body_view_doc_line(sid, 2, 2, 1) == Some(2);
+        let first0 = body_view_first_doc(sid, 2, 0) == 3;
+        let dsel = Sel { r0: 1, c0: 0, r1: 3, c1: 0 };
+        let prj_ok = project_sel(sid, 2, 2, &dsel) == Some(Sel { r0: 0, c0: 0, r1: 2, c1: 0 });
+        let prj_part = project_sel(sid, 2, 1, &dsel) == Some(Sel { r0: 0, c0: 0, r1: 1, c1: 0 });
+        let prj_none = project_sel(sid, 2, 0, &dsel).is_none();
+        clip_clear();
+        let n_doc_a = clip_copy_doc(sid, 157, 5, &dsel);
+        let doc_copy_a = n_doc_a == 5 && (0..n_doc_a).all(|i| clip_byte(i) == b"l1\nl2"[i]);
+        let n_doc_b = clip_copy_doc(sid, 157, 5, &dsel);
+        let doc_copy_b = n_doc_b == 5 && (0..n_doc_b).all(|i| clip_byte(i) == b"l1\nl2"[i]);
         crate::serial::mirror_reset_sid(sid);
         clip_clear();
         empty0 && bytes_ok && l0_ok && l1_ok && a_ok && b_ok && c_ok
             && cr_short && sc0_ok && sc1_ok && cr_scroll && sc_copy_ok
+            && dtot && doc0 && doc1 && first0 && prj_ok && prj_part && prj_none
+            && doc_copy_a && doc_copy_b
     };
     let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
         && hit_l && hit_r && hit_edge_l && hit_edge_r && hit_top
