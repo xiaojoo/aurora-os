@@ -404,7 +404,7 @@ fn t_tile_geom() -> bool {
         pane_strip_geom, pane_strip_geom_off, pane_tab_hit, pane_tab_hit_off, scroll_off_from_thumb,
         scroll_off_keep_visible, tab_pos_of, tab_shown, tile_at, tile_rects, tile_tab_close,
         tiled_hit, tiled_menu_hit, tiled_menu_rect, vscroll_bar_geom, vscroll_hit_x,
-        vscroll_off_from_thumb,
+        vscroll_off_from_thumb, vscroll_thumb_x, vscroll_track_span,
         BarLayout, Chrome, Hit, LayoutTree, SplitAxis, WinRect, PANE_TAB_CELLS, PANE_TAB_ROWS,
         VSCROLL_W,
     };
@@ -626,12 +626,21 @@ fn t_tile_geom() -> bool {
         && vscroll_bar_geom(100, 50, VSCROLL_W, 703, 39, 39, 0).is_none()
         && vscroll_bar_geom(1263, 46, VSCROLL_W, 39 * 19, 50, 39, 0)
             .map(|b| {
+                let (tx0, tw) = vscroll_track_span(&b, 1280);
+                let tx = vscroll_thumb_x(&b, 1280);
                 vscroll_hit_x(&b, 1280, 1270)
                     && vscroll_hit_x(&b, 1280, 1266)
                     && vscroll_hit_x(&b, 1280, 1263)
                     && !vscroll_hit_x(&b, 1280, 1230)
                     && !vscroll_hit_x(&b, 1280, 1280)
-                    && b.x + b.w / 2 <= 1270
+                    // ADR-784：轨道带横向铺到屏幕右缘（1263..1280 共 17px，不再留右侧 9px BG 空隙）；
+                    // 8px 滑块在带内水平居中于 1267..1275（中心 1270.5），指针尖最大 x=1270 正落滑块中央。
+                    && tx0 == 1263u64
+                    && tw == 17u64
+                    && tx == 1267u64
+                    && 1270u64 >= tx
+                    && 1270u64 < tx + b.w
+                    && (2 * 1270u64 + 1).abs_diff(2 * tx + b.w) <= 1
             })
             .unwrap_or(false);
     // ⑩ ADR-778：外层面板圆角必须按当前底像素混合（旧版把四角硬混到 BG=#0C0C0C ⇒ 黑残角）。
@@ -685,12 +694,20 @@ fn t_tile_geom() -> bool {
                             && t.dims().0 == 157
                             && t.body_rows() == 39;
                         // ADR-783：竖向滚动条背景上下撑满（顶=BAR_H、底=fh），off=0 滑块贴底、off=max 贴顶。
+                        // ADR-784：轨道带贴屏幕右缘（1263..1280），滑块居中 1267..1275 且指针尖 1270 落其上。
                         let full = match (t.vscroll_geom(50, 39, 0), t.vscroll_geom(50, 39, 11)) {
                             (Some(b0), Some(bt)) => {
+                                let (tx0, tw) = crate::fbcon::vscroll_track_span(&b0, 1280);
+                                let tx = crate::fbcon::vscroll_thumb_x(&b0, 1280);
                                 b0.y == crate::fbcon::BAR_H
                                     && b0.y + b0.h == fh
                                     && b0.thumb_y + b0.thumb_h == fh
                                     && bt.thumb_y == crate::fbcon::BAR_H
+                                    && tx0 == 1263u64
+                                    && tw == 17u64
+                                    && tx == 1267u64
+                                    && 1270u64 >= tx
+                                    && 1270u64 < tx + b0.w
                             }
                             _ => false,
                         };

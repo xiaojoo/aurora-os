@@ -1673,6 +1673,21 @@ pub fn vscroll_hit_x(bar: &VScrollBar, fw_px: u64, x_px: u64) -> bool {
     let x1 = bar.x.saturating_add(bar.w).saturating_add(8).min(fw_px);
     x_px >= x0 && x_px < x1
 }
+/// ADR-784：正文竖向滚动条**轨道带**的横向范围 `(x, w)`：从条左缘一直铺到屏幕右缘（`fw_px`），
+/// 消除滑块右侧那条 9px 的 `BG` 空隙（1280 屏：条 1263..1270 → 轨道带 1263..1280 共 17px）。
+pub fn vscroll_track_span(bar: &VScrollBar, fw_px: u64) -> (u64, u64) {
+    (bar.x, fw_px.saturating_sub(bar.x).max(bar.w))
+}
+/// ADR-784：8px 滑块在轨道带内**水平居中**（1280 屏：1263 + (17-8)/2 = 1267..1275，中心 1270.5）。
+/// 指针 10px 宽被钳在 `0..=fw-10`（尖最大 x=1270），正好落在滑块中央——既贴右缘又不失可抓。
+pub fn vscroll_thumb_x(bar: &VScrollBar, fw_px: u64) -> u64 {
+    let (x, w) = vscroll_track_span(bar, fw_px);
+    if w <= bar.w {
+        x
+    } else {
+        x + (w - bar.w) / 2
+    }
+}
 
 /// ADR-781/782：滚轮 → 正文回滚行数（纯函数，可测）。每格滚 3 行；
 /// ADR-782 方向翻转（真实硬件实测反向）：`wheel > 0` = 向下滚（回最新，off 减小），
@@ -2849,9 +2864,13 @@ impl Term {
         if vs.w == 0 || vs.h == 0 {
             return;
         }
-        self.rect_abs(f, vs.x, vs.y, vs.w, vs.h, SCROLL_TRACK);
+        let (fw, _, _) = f.geom();
+        // ADR-784：轨道带横向铺到屏幕右缘（不再只在 8px 条宽内画），滑块在带内水平居中。
+        let (tx0, tw) = vscroll_track_span(vs, fw);
+        self.rect_abs(f, tx0, vs.y, tw, vs.h, SCROLL_TRACK);
+        let tx = vscroll_thumb_x(vs, fw);
         // ADR-782：滑块四角小圆角（r=4，相对高滑块只是四角微圆），角像素混入轨道底色。
-        self.rounded_rect_abs(f, vs.x, vs.thumb_y, vs.w, vs.thumb_h, SCROLL_THUMB, SCROLL_TRACK, 4);
+        self.rounded_rect_abs(f, tx, vs.thumb_y, vs.w, vs.thumb_h, SCROLL_THUMB, SCROLL_TRACK, 4);
     }
 
     pub fn frozen() -> bool {

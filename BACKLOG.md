@@ -42883,3 +42883,14 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - QMP（OVMF UEFI，qmp_v13.py）：v13-0-ls7 轨道 40..800 连续铺满滑块贴底；v13-top-zoom 顶角无 6px 黑隙、v13-bottom-zoom 底角滑块 r=4 直达屏幕底无 13px 黑隙；v13-1-top 拖到顶滑块贴顶 40、首行 Aurora OS；拖回底 off=0。VMware 切 vscode13 启动到桌面单窗两标签+加号无∨。
 - 取证勘误：QMP 初版 -m 512M+SeaBIOS 启动 va res bootstrap failed（BOOT-INVALID rc=37），vscode12 同脚本同样失败⇒非代码回归；改 OVMF pflash + -m 2G -smp 4 -cpu host 后正常（VA 预留 bootstrap 依赖 UEFI 内存图）。live-iso 与 framebuffer 共用 target/debug/aurora-kernel，打包须最后构建 live-iso 立即 cp，中途 ktests/check 会覆盖成 framebuffer 档（一度误打 28MB ISO，已重建 39MB）。
 - 未验证：VMware 内满屏滚动条真实目视；分屏窗格独立滚轮（body_scroll_bar 平铺返 None，fh 对窗格为预留）；全量 test 矩阵/Miri/CI；AOCI 索引未更新（AOCI MCP 本会话不可用）。
+
+## §七十三（2026-12-21）滚动条轨道带横向铺到屏幕右缘，滑块带内居中（ADR-784）
+
+- 诉求：用户反馈“右边间隙能不能少一点”——ADR-783 后 8px 滚动条在 x=1263..1270，右侧 1271..1279 仍是 9px BG 空隙（ADR-782 为指针可达预留的额外 CELL_W）。
+- 改：fbcon 新增纯函数 vscroll_track_span(bar,fw)=(bar.x, (fw-bar.x).max(bar.w)) → 轨道带 1263..1280 共 17px 贴屏幕右缘；vscroll_thumb_x(bar,fw)=x+(w-bar.w)/2 → 8px 滑块居中 1267..1274（中心 1270.5，指针尖最大 1270 正落滑块中央，保留 ADR-782 指针可停条上拖动）；draw_vscroll 轨道按带宽、滑块按居中 x 绘制；命中区/纵向拖动几何/157 列/条宽 8/r=4 圆角/滚轮方向/全高轨道全不变。module-interfaces.toml 登记两新符号。
+- 判据：ok_vscroll 断言 track_span==(1263,17)、thumb_x==1267、1270∈[tx,tx+w) 且 |2*1270+1-(2*tx+w)|<=1；ok_full_body 对真实 Term 同断言。
+- 读数：framebuffer run-288/293 182/182 PASS（正文满屏=true，ELF ed8e28458fae）；ps2-mouse run-289 184/184 PASS（15067d0bd56d）；check 57/57；AUI 文档 fbcon 4 683 行/116 pub fn/157 列。
+- 变异证红：M1 thumb_x 退回 bar.x → run-290/291 正文满屏=false、t_tile_geom failed（181/182）；M2 track_span 退回 (bar.x,bar.w) → run-292 同样证红；还原后 run-293 复绿 182/182、ELF 与 run-288 一致。
+- 交付：live-iso 内核 35,062,320B sha 7d8233771076617d…；ISO build/release/Aurora-OS-beta-20261221-vscode14.iso 39,026,688B sha b7512704215949a3…。
+- QMP（OVMF，qmp_v14.py）：v14-0-ls7 像素采样 y=42/100 行 x=1263..1279 全 1B1B1B（右缘无 BG 空列）、y=790 行滑块 1267..1274 为 6A6A6A、y=799 圆角混入轨道色；v14-top-zoom/bottom-zoom 目视轨道带贴右缘直达屏幕顶底；drag(1270,520→120) 串口 开始拖动 x=1270 y=520 thumb=289 h=511→拖动结束 off=19 到顶（v14-1-top 首行 Aurora OS），drag(1270,120→795)→off=0 回底，v14-drag-zoom 指针尖正落滑块中央。VMware 切 vscode14 启动到桌面单窗两标签+加号无∨。
+- 未验证：VMware 内满屏滚动条真实目视；分屏窗格独立滚轮；全量 test 矩阵/Miri/CI；AOCI 索引未更新（AOCI MCP 本会话不可用）。

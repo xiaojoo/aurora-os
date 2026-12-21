@@ -805,6 +805,8 @@ public_api = [
   "fbcon::VScrollBar",
   "fbcon::vscroll_bar_geom",
   "fbcon::vscroll_off_from_thumb",
+  "fbcon::vscroll_track_span",
+  "fbcon::vscroll_thumb_x",
   "fbcon::wheel_off_step",
   "fbcon::scroll_off_from_thumb",
   "fbcon::scroll_off_keep_visible",
