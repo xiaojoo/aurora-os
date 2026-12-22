@@ -97,6 +97,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-desktop@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aui-desktop",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-host@0.1.0",
       "externalReferences": [
         {
@@ -1777,7 +1796,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:e15d8ffb-4a13-5c90-a2a0-402ba7aaad3e",
+  "serialNumber": "urn:uuid:14beb837-946e-5ba8-93ed-601bfd76ff4a",
   "specVersion": "1.6",
   "version": 1
 }

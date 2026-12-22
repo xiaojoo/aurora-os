@@ -43,6 +43,18 @@ name = "aui-core"
 version = "0.1.0"
 
 [[package]]
+name = "aui-desktop"
+version = "0.0.0"
+dependencies = [
+ "aui-calc",
+ "aui-core",
+ "aui-render",
+ "aui-shell",
+ "aui-text",
+ "aui-widgets",
+]
+
+[[package]]
 name = "aui-host"
 version = "0.1.0"
 dependencies = [
@@ -107,6 +119,8 @@ version = "0.0.0"
 name = "aurora-kernel"
 version = "0.0.0"
 dependencies = [
+ "aui-core",
+ "aui-desktop",
  "aurora-capture",
  "host-aurorafs",
  "host-fw",

@@ -19,13 +19,14 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-22T10:43:07.577884+00:00",
+  "generated_at": "2026-12-22T12:16:49.404759+00:00",
   "host_tests": {
     "by_crate": {
       "aui-app": 11,
       "aui-calc": 63,
       "aui-compositor": 53,
       "aui-core": 105,
+      "aui-desktop": 29,
       "aui-host": 26,
       "aui-ime": 13,
       "aui-input": 44,
@@ -47,10 +48,10 @@
       "host-svc-unit": 49,
       "host-tcp": 133
     },
-    "count": 1272,
+    "count": 1301,
     "ignored": 0,
     "minimum": 300,
-    "names_sha256": "0e05851edea5c909fffce9b97270bfa2d1f47349a884860169da608151a210ae"
+    "names_sha256": "38b3d1d2be04ac6d0385fc1726853bba85060b0f8697c489bea655c434fdd8ce"
   },
   "miri": {
     "nightly": "nightly",
@@ -73,6 +74,7 @@
       "aui-input",
       "aui-calc",
       "aui-ime",
+      "aui-desktop",
       "aurora-shell-core",
       "host-ssh",
       "host-once",
@@ -82,12 +84,12 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "87c61017913c48b9cc464f044bb9a9767e15277c",
+  "source_commit": "cc13cfbcb212b7d5507cb8f0d164db4498540fd5",
   "toolchain": {
     "cargo": "1.99.1"
   },
   "workspace": {
     "external_packages": 48,
-    "workspace_members": 41
+    "workspace_members": 42
   }
 }

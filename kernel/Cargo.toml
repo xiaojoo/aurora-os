@@ -18,6 +18,10 @@ host-tcp = { path = "../crates/host-tcp", default-features = false }
 # ADR-267：最小防火墙纯函数层。optional：不开 `fw` 时连 host-fw 都不编译进内核。
 host-fw = { path = "../crates/host-fw", optional = true }
 host-pvclock = { path = "../crates/host-pvclock", default-features = false, optional = true }
+# ADR-796：自研 AUI 桌面（no_std、零堆、零 unsafe）。optional：不开 `desktop-ui` 时连这两个
+# crate 都不进内核依赖图，既有判定档的构建产物与串口契约逐字节不变。
+aui-desktop = { path = "../crates/aui-desktop", optional = true }
+aui-core = { path = "../crates/aui-core", optional = true }
 
 # 手册 §1.3 第 7 条（R19）：[workspace.lints] 不会自动作用到成员 crate，
 # 必须在这里显式接入。**删掉这三行不会让构建失败，只会让 lint 门禁静默空转**，
@@ -358,6 +362,10 @@ wm = ["framebuffer", "handles", "fbcon-live", "multisession", "ps2-kbd", "ps2-mo
 # 依赖 wm + resident-init；默认关闭，既有判定档的构建产物与串口契约不变。
 # ADR-790：live-iso 同时启用 fs-rw，控制台可用 /w 可写卷；无数据盘时写打开失败不伪装成功。
 live-iso = ["wm", "resident-init", "fs-rw"]
+# ADR-796：AUI 桌面产品档 —— 在 live-iso 的帧缓冲 / PS/2 键鼠 / 常驻边界内，用
+# `crates/aui-desktop`（自研 GUI 框架）替换 fbcon 多会话终端，直接进入系统桌面。
+# 默认关：默认档与既有判定档的构建产物、串口契约一个字节都不动。
+desktop-ui = ["live-iso", "dep:aui-desktop", "dep:aui-core"]
 # 变体（W6 S6d，BACKLOG §247）：把 init 那一发长等待拆成有界轮询，每轮把日志环整窗重画一次
 # ⇒ 键入与应答**实时**出现在画面上。它依赖 framebuffer，但**不并进它**：并进会让 §242/§245
 # 那两条"滚动恰好一次 / 冻结之后再写无效"的像素判据失去确定的取样时刻。

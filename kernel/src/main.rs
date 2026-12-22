@@ -1468,16 +1468,165 @@ fn run_ktests_and_finish() -> ! {
     }
 }
 
+/// ADR-796：把内核 `Frame` 接到 AUI 的 `PixelTarget`。只做一次像素打包，然后逐像素
+/// `put_raw` 写进（双缓冲开启时是离屏 back buffer）；不引入裸指针、不新增 unsafe。
+#[cfg(feature = "desktop-ui")]
+struct FrameTarget<'a> {
+    frame: &'a crate::frame::Frame,
+    w: u16,
+    h: u16,
+}
+
+#[cfg(feature = "desktop-ui")]
+impl aui_core::PixelTarget for FrameTarget<'_> {
+    fn size(&self) -> (aui_core::Px, aui_core::Px) {
+        (aui_core::Px(self.w), aui_core::Px(self.h))
+    }
+
+    fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
+        if y >= self.h {
+            return;
+        }
+        let x1 = x1.min(self.w);
+        if x0 >= x1 {
+            return;
+        }
+        let packed = self.frame.packed(rgba & 0x00FF_FFFF);
+        let mut x = x0;
+        while x < x1 {
+            let _ = self.frame.put_raw(u64::from(x), u64::from(y), packed);
+            x += 1;
+        }
+    }
+}
+
+/// ADR-796：AUI 桌面事件循环（`desktop-ui` 档）。
+///
+/// 返回 `false` 只发生在帧缓冲拿不到或几何为 0 —— 调用方据此回退既有文本产品档；
+/// 成功进入画面后不会返回。不起 shell 用户任务，PS/2 字符环由桌面独占消费；
+/// 指针移动 / 按下沿点击 / 右键 / 滚轮 / 键盘 / 每秒 uptime 全走 `Desktop` 的事件入口，
+/// 每拍把返回的脏矩形裁剪重画后一次 `present()` 上屏。
+#[cfg(feature = "desktop-ui")]
+fn desktop_ui_loop() -> bool {
+    let mut frame = match crate::frame::Frame::init() {
+        Ok(f) => f,
+        Err(e) => {
+            crate::log_warn!("desktop-ui: 拿不到帧缓冲（{:?}）⇒ 回退文本产品档", e);
+            return false;
+        }
+    };
+    let db = frame.enable_double_buffer();
+    let (fw, fh, _pitch) = frame.geom();
+    let w = fw.min(u64::from(u16::MAX)) as u16;
+    let h = fh.min(u64::from(u16::MAX)) as u16;
+    if w == 0 || h == 0 {
+        crate::log_warn!("desktop-ui: 帧缓冲几何为 0（{}x{}）⇒ 回退文本产品档", fw, fh);
+        return false;
+    }
+    let mut desktop = aui_desktop::Desktop::new(w, h);
+    crate::log_info!(
+        "desktop-ui: AUI 桌面启动 分辨率={}x{} 双缓冲={}",
+        w,
+        h,
+        db
+    );
+    {
+        let mut target = FrameTarget { frame: &frame, w, h };
+        desktop.render(&mut target, aui_desktop::rect(0, 0, w, h));
+    }
+    frame.present();
+    // 桌面独占字符环：Esc/Enter 留在环里（不落 UI 单槽），Ctrl+C/V/X 也不被终端快捷键旁路。
+    crate::kbd::set_ui_capture(false);
+    crate::kbd::set_shortcut_capture(false);
+    // `calibrate_clock_once` 收尾会停表；桌面拍与 uptime/调度 tick 需要定时器在跑。
+    let timer_was_running = apic::timer_running();
+    if !timer_was_running && apic::timer_start().is_err() {
+        crate::log_warn!("desktop-ui: APIC 定时器起不来 —— uptime 可能显示 --:--:--");
+    }
+    crate::log_info!("desktop-ui: ready 事件循环进入（PS/2 键鼠 + 脏矩形重绘）");
+    let mut last_ptr = (i32::MIN, i32::MIN);
+    let mut last_left = false;
+    let mut first_dirty_logged = false;
+    loop {
+        // 一帧窗口（约 16 ms）：必须开中断自旋，否则 IRQ1/IRQ12 进不来。
+        apic::with_interrupts(|| {
+            let t0 = tsc::now();
+            let span = clock::window_cycles(1);
+            while tsc::now().wrapping_sub(t0) < span {
+                core::hint::spin_loop();
+            }
+        });
+        let mut dirty = aui_desktop::Update::none();
+        // 指针位置 + 左键按住状态（标题栏拖动靠"按住"这一格）。
+        let (mx, my) = crate::mouse::pos();
+        let px = mx.clamp(0, i32::from(w) - 1) as u16;
+        let py = my.clamp(0, i32::from(h) - 1) as u16;
+        let buttons = crate::mouse::buttons();
+        let left = buttons & 0x01 != 0;
+        if (mx, my) != last_ptr || left != last_left {
+            dirty.merge(desktop.on_pointer_move(px, py, left));
+            last_ptr = (mx, my);
+            last_left = left;
+        }
+        while let Some((cx, cy)) = crate::mouse::take_click() {
+            let x = cx.clamp(0, i32::from(w) - 1) as u16;
+            let y = cy.clamp(0, i32::from(h) - 1) as u16;
+            dirty.merge(desktop.on_click(x, y));
+        }
+        while let Some((cx, cy)) = crate::mouse::take_right_click() {
+            let x = cx.clamp(0, i32::from(w) - 1) as u16;
+            let y = cy.clamp(0, i32::from(h) - 1) as u16;
+            dirty.merge(desktop.on_right_click(x, y));
+        }
+        let wheel = crate::mouse::take_wheel();
+        if wheel != 0 {
+            dirty.merge(desktop.on_wheel(wheel));
+        }
+        // 键盘字符环全归桌面（本档不起 shell 用户任务，不存在竞争者）。
+        while let Some(c) = crate::kbd::read_char() {
+            dirty.merge(desktop.on_key(c));
+        }
+        // 方向键是 UI 单槽的扩展码；桌面当前无方向键动作，取走丢弃，避免留旧值。
+        let _ = crate::kbd::take_ui_key();
+        dirty.merge(desktop.tick(clock::uptime_micros()));
+        if !dirty.is_empty() {
+            let mut i = 0usize;
+            while i < dirty.len() {
+                if let Some(r) = dirty.get(i) {
+                    let mut target = FrameTarget { frame: &frame, w, h };
+                    desktop.render(&mut target, r);
+                }
+                i += 1;
+            }
+            frame.present();
+            if !first_dirty_logged {
+                first_dirty_logged = true;
+                crate::log_info!("desktop-ui: 首帧脏矩形提交 n={}", dirty.len());
+            }
+        }
+    }
+}
+
 /// beta ISO/实机产品档入口：跳过仅供 QEMU 判定矩阵使用的 ktests，直接进入多会话桌面。
 ///
 /// 必须与 `live-iso = ["wm", "resident-init"]` 同开：帧缓冲、键鼠与图形终端在
 /// `kmain` 前面的 Stage 已经初始化完毕，本函数只负责起 0/1 号 shell 会话并进入
 /// 常驻重画循环。默认档与既有测试档在 `#[cfg]` 下整段不编译，串口契约不变。
+///
+/// ADR-796：叠加 `desktop-ui` 时先试 AUI 系统桌面（拿不到帧缓冲才回退本函数原有文本档）。
 #[cfg(feature = "live-iso")]
 fn live_boot() -> ! {
     // 补上 TSC/时钟标定：产品档跳过 ktests 时没有别的入口调它，
     // 致使 SYS_CLOCK_UPTIME 返 -1、ping 计时是 `?`。标定幂等：失败时保留原始的 -1，不编数字。
     let _ = crate::calibrate_clock_once();
+    #[cfg(feature = "desktop-ui")]
+    {
+        crate::log_info!("desktop-ui: beta 产品档：跳过 ktests，直接进入 AUI 系统桌面（自研 GUI）");
+        if desktop_ui_loop() {
+            crate::log_info!("desktop-ui: 事件循环退出（不应发生）");
+        }
+        crate::log_warn!("desktop-ui: 未进入桌面 ⇒ 回退 live-iso 文本产品档");
+    }
     crate::log_info!("live-iso: beta 产品档：跳过 ktests，直接进入多会话桌面");
     let init_task = stage_init_user(0);
     SESSION_TASK[0].store(init_task.unwrap_or(0), Ordering::Relaxed);

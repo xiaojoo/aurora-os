@@ -1,0 +1,20 @@
+[package]
+name = "aui-desktop"
+version = "0.0.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aui-core = { path = "../aui-core" }
+aui-render = { path = "../aui-render" }
+aui-text = { path = "../aui-text" }
+aui-widgets = { path = "../aui-widgets" }
+aui-shell = { path = "../aui-shell" }
+aui-calc = { path = "../aui-calc" }
+
+[lints]
+workspace = true

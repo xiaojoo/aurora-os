@@ -7,7 +7,7 @@
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "urn:aurora:spdx:e15d8ffb4a13bc90a2a0402ba7aaad3e9201cda28b1d547aff0a84dafb283674",
+  "documentNamespace": "urn:aurora:spdx:14beb837946e9ba893ed601bfd76ff4ae188b8e583f080332865d3426d595369",
   "name": "Aurora OS SBOM",
   "packages": [
     {
@@ -59,6 +59,16 @@
       "licenseDeclared": "MIT",
       "name": "aui-core",
       "versionInfo": "0.1.0"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-aui-desktop",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "workspace",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "name": "aui-desktop",
+      "versionInfo": "0.0.0"
     },
     {
       "SPDXID": "SPDXRef-Package-aui-host",
