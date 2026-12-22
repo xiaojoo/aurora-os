@@ -1193,8 +1193,12 @@ fn cmd_sleep(c: &Ctx) -> bool {
 /// 读数包的 mtu/link 是**设备的原始读数**，不猜默认值。
 #[inline(never)]
 fn cmd_ip(c: &Ctx) -> bool {
+    // 裸 `ip` 直接给 link + addr 摘要（与 ifconfig/ipconfig 同口径），
+    // 不再只回一句 usage —— 用户想看的通常就是当前地址配置。
+    let bare = c.p.err.is_none() && c.p.args.count() == 0;
     let sub = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) => a,
+        (true, None) if bare => &b"addr"[..],
         _ => {
             con_write(c.h, msg(M_IP_USAGE));
             c.st.set_status(1);
@@ -1249,6 +1253,11 @@ fn cmd_ip(c: &Ctx) -> bool {
         put_u64(c.h, u64::from(prefix));
         con_write(c.h, msg(M_ROUTE_NL));
         c.st.set_status(1);
+        return true;
+    }
+    if bare {
+        ip_show_link(c, &info);
+        ip_show_addr(c, &info);
         return true;
     }
     if want_link {

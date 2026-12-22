@@ -6646,22 +6646,28 @@ DHCP_CLIENT_PORT, DHCP_SERVER_PORT = 68, 67
 DHCP_XID = 0xA5A51234
 DHCP_GUEST_IP = (10, 0, 2, 15)
 DHCP_MAGIC = bytes([99, 130, 83, 99])   # 0x63825363
-DHCP_FRAME_BYTES = 290
+DHCP_FRAME_BYTES = 292
+# Parameter Request List（option 55）：1=子网掩码 3=路由器 6=DNS 51=租约。
+# ADR-793：只请求 1/3 时，VMware/部分路由器会严格按 PRL 回包，漏发 option 6，
+# 造成拿到 IP 但 dns=0.0.0.0，nslookup 报 no route。宿主机构造与内核源码由
+# check-net-pattern 双向对账。
+DHCP_PRL = (1, 3, 6, 51)
 
 
 def build_dhcp_discover(mac: bytes) -> bytes:
-    """宿主机这一侧重算一遍 DISCOVER：内核发出去的那 290 个字节必须与它逐字节相同。
+    """宿主机这一侧重算一遍 DISCOVER：内核发出去的那 292 个字节必须与它逐字节相同。
 
     这一格判的不是"对端答了什么"，而是**我构造的 IPv4/UDP/BOOTP 是不是合法的那一份**——
     对端肯答它是一次行为证据，逐字节相同才是把首部校验和、长度字段、端口方向全部钉住。
     """
-    bootp = bytearray(248)
+    bootp = bytearray(250)
     bootp[0] = 1                      # BOOTREQUEST
     bootp[1], bootp[2], bootp[3] = 1, 6, 0
     bootp[4:8] = DHCP_XID.to_bytes(4, "big")
     bootp[28:34] = mac
     bootp[236:240] = DHCP_MAGIC
-    bootp[240:248] = bytes([53, 1, 1, 55, 2, 1, 3, 255])
+    prl = bytes(DHCP_PRL)
+    bootp[240:250] = bytes([53, 1, 1, 55, len(prl)]) + prl + bytes([255])
     udp = bytes([DHCP_CLIENT_PORT >> 8, DHCP_CLIENT_PORT & 0xFF,
                  DHCP_SERVER_PORT >> 8, DHCP_SERVER_PORT & 0xFF]) + \
         (8 + len(bootp)).to_bytes(2, "big") + b"\x00\x00"
@@ -6682,7 +6688,7 @@ def bootp_of(frame: bytes) -> dict | None:
     if len(frame) < 42 or frame[12:14] != bytes([0x08, 0x00]) or frame[23] != 17:
         return None
     ihl = (frame[14] & 0x0F) * 4
-    if ihl < 20 or len(frame) < 14 + ihl + 8 + 248 \
+    if ihl < 20 or len(frame) < 14 + ihl + 8 + 250 \
             or frame[14 + ihl + 2:14 + ihl + 4] != bytes([DHCP_CLIENT_PORT >> 8, DHCP_CLIENT_PORT & 0xFF]):
         return None
     b = frame[14 + ihl + 8:]
@@ -9231,6 +9237,31 @@ def check_net_pattern() -> list[str]:
         bad.append(f"NET_TYPE 不一致：内核 {m.group(1)}{m.group(2)}，aurora.py {NET_TYPE.hex()}")
     if not re.search(r"pub const NET_DST: \[u8; 6\] = \[0xFF; 6\];", src):
         bad.append("内核侧 NET_DST 不再是『六个 0xFF』（目的地址换了？宿主机重算与 pcap 里的字节都要跟着改）")
+    # ADR-793：DISCOVER 的 option 55 Parameter Request List 必须与宿主机的
+    # DHCP_PRL 同序同值，且 BOOTP_OPT_LEN 刚好覆盖到 OPT_END。少请求 option 6
+    # 时，按 PRL 严格回包的路由器不会下发 DNS，nslookup 会在有 IP 的情况下报 no route。
+    m = re.search(r"const BOOTP_OPT_LEN: usize = (\d+);", src)
+    if not m:
+        bad.append("内核侧找不到 BOOTP_OPT_LEN（DHCP option 55 的对账锚点）")
+    else:
+        assigns: dict[int, int | None] = {}
+        for om in re.finditer(r"f\[b \+ BOOTP_OPT \+ (\d+)\] = ([A-Za-z0-9_]+);", src):
+            tok = om.group(2)
+            if tok.isdigit():
+                assigns[int(om.group(1))] = int(tok)
+            else:
+                cm = re.search(rf"const {tok}: u8 = (\d+);", src)
+                assigns[int(om.group(1))] = int(cm.group(1)) if cm else None
+        want_prl = list(DHCP_PRL)
+        want_opt = {3: 55, 4: len(want_prl)}
+        want_opt.update({5 + i: v for i, v in enumerate(want_prl)})
+        want_opt[5 + len(want_prl)] = 255
+        want_len = 6 + len(want_prl)
+        if int(m.group(1)) != want_len:
+            bad.append(f"BOOTP_OPT_LEN={m.group(1)} != {want_len}（option 55 需请求 {want_prl} 并写 OPT_END）")
+        for off, v in want_opt.items():
+            if assigns.get(off) != v:
+                bad.append(f"DHCP option 55 偏移 +{off} 是 {assigns.get(off)!r}，期望 {v}（PRL={want_prl}）")
     return bad
 
 

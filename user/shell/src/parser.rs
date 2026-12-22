@@ -54,6 +54,10 @@ impl Args {
     /// 第 `i` 个参数。越界回 `None`，不 panic。
     #[allow(dead_code)] // 同上：args 消费方尚未进来。
     pub fn get(&self, i: usize) -> Option<&[u8]> {
+        // 先按已收下的计数判越界：`lens` 在槽位未用时是 0，
+        // 少了这一步会让 `get(0)` 对无参命令回 `Some(&[])`，
+        // 把「没有参数」伪装成「有一个空参数」（ADR-793 裸 `ip` 就是这么漏掉 usage 的）。
+        if i >= self.count { return None; }
         let len = *self.lens.get(i)?;
         // len 在写入时已保证 <= ARG_LEN；这里再用 get(..len) 兜一层，
         // 即使不变量将来被改坏，也只是回 None，不会 panic。

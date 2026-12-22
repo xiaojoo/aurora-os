@@ -45,7 +45,7 @@ const BOOTP_OPT: usize = 240;
 
 
 
-const BOOTP_OPT_LEN: usize = 8;
+const BOOTP_OPT_LEN: usize = 10;
 const BOOTP_BYTES: usize = BOOTP_OPT + BOOTP_OPT_LEN;
 pub const DHCP_FRAME_BYTES: usize = BOOTP_OFF + BOOTP_BYTES;
 const _: () = assert!(DHCP_FRAME_BYTES <= NET_TX_MAX);
@@ -89,11 +89,16 @@ pub fn build_dhcp_discover(mac: &[u8; 6]) -> ([u8; DHCP_FRAME_BYTES], u64) {
     f[b + BOOTP_OPT] = OPT_MSG_TYPE;
     f[b + BOOTP_OPT + 1] = 1;
     f[b + BOOTP_OPT + 2] = DHCP_DISCOVER;
+    // ADR-793：Parameter Request List 必须带上 6（DNS）与 51（租约）。
+    // 只请求 1/3 时，VMware/部分路由器会严格按 PRL 回包，漏掉 option 6，
+    // 结果拿到 IP 但 dns=0.0.0.0；旧 ping 同网段能用，新的 nslookup 会报 no route。
     f[b + BOOTP_OPT + 3] = 55;
-    f[b + BOOTP_OPT + 4] = 2;
+    f[b + BOOTP_OPT + 4] = 4;
     f[b + BOOTP_OPT + 5] = 1;
     f[b + BOOTP_OPT + 6] = 3;
-    f[b + BOOTP_OPT + 7] = OPT_END;
+    f[b + BOOTP_OPT + 7] = 6;
+    f[b + BOOTP_OPT + 8] = OPT_LEASE_TIME;
+    f[b + BOOTP_OPT + 9] = OPT_END;
     let h = crate::network::eth::frame_hash(&f);
     (f, h)
 }
