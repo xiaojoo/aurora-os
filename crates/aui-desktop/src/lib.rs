@@ -151,6 +151,24 @@ pub const DOCK_TRASH_SLOT: usize = 8;
 pub const WINDOW_TITLEBAR_H: u16 = 38;
 /// 窗口圆角。
 pub const WINDOW_RADIUS: u16 = 12;
+/// 聚焦窗口软阴影外扩半径（对齐 host-ui blur 60 的可见扩散）。
+pub(crate) const WIN_SHADOW_SPREAD_FOCUS: u16 = 48;
+/// 非聚焦窗口软阴影外扩半径。
+pub(crate) const WIN_SHADOW_SPREAD_REST: u16 = 32;
+/// 窗口阴影向下偏移（host-ui y=22）。
+pub(crate) const WIN_SHADOW_OFFSET_Y: u16 = 22;
+/// 玻璃面板（Dock/启动器/控制中心/Widgets）软阴影外扩。
+pub(crate) const PANEL_SHADOW_SPREAD: u16 = 32;
+/// 玻璃面板阴影向下偏移。
+pub(crate) const PANEL_SHADOW_OFFSET_Y: u16 = 18;
+/// 玻璃面板阴影峰值 alpha（#00000061）。
+pub(crate) const PANEL_SHADOW_ALPHA: u8 = 0x61;
+/// 右键菜单软阴影外扩（host-ui blur 24）。
+pub(crate) const MENU_SHADOW_SPREAD: u16 = 20;
+/// 右键菜单阴影向下偏移。
+pub(crate) const MENU_SHADOW_OFFSET_Y: u16 = 10;
+/// 右键菜单阴影峰值 alpha（Theme.shadow #0000008C）。
+pub(crate) const MENU_SHADOW_ALPHA: u8 = 0x8C;
 /// 桌面图标网格单元（host-ui `78×92`）。
 pub const ICON_CELL_W: u16 = 78;
 /// 桌面图标网格单元高。
@@ -976,44 +994,52 @@ impl Desktop {
 
     pub(crate) fn win_dirty_rect(&self, app: App) -> Rect {
         let wr = self.win_rect(app);
-        // 窗口投影两层 l1 为 x±10、底部 wr.y+h+30（window_shadow），
+        // 窗口软阴影（window_shadow）：聚焦时 x±48、顶部 22-48、底部 22+48。
         // 脏区必须覆盖完整投影，否则关闭/最小化/焦点切换会留下投影鬼影。
-        let x = wr.origin.x.0.saturating_sub(10);
-        let y = wr.origin.y.0.saturating_sub(4);
+        let x = wr.origin.x.0.saturating_sub(WIN_SHADOW_SPREAD_FOCUS);
+        let y = wr
+            .origin
+            .y
+            .0
+            .saturating_sub(WIN_SHADOW_SPREAD_FOCUS.saturating_sub(WIN_SHADOW_OFFSET_Y));
         let right = wr
             .origin
             .x
             .0
             .saturating_add(wr.w.0)
-            .saturating_add(10)
+            .saturating_add(WIN_SHADOW_SPREAD_FOCUS)
             .min(self.screen_w);
         let bottom = wr
             .origin
             .y
             .0
             .saturating_add(wr.h.0)
-            .saturating_add(30)
+            .saturating_add(WIN_SHADOW_SPREAD_FOCUS.saturating_add(WIN_SHADOW_OFFSET_Y))
             .min(self.screen_h);
         rect(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
     }
 
-    /// 玻璃面板投影外扩后的脏矩形（glass_panel 投影：x±8、底部向下 ~26px）。
+    /// 玻璃面板投影外扩后的脏矩形（面板软阴影：x±32、顶部约 14、底部约 50）。
     pub(crate) fn panel_dirty_rect(&self, r: Rect) -> Rect {
-        let x = r.origin.x.0.saturating_sub(10);
-        let y = r.origin.y.0.saturating_sub(2);
+        let x = r.origin.x.0.saturating_sub(PANEL_SHADOW_SPREAD + 4);
+        let y = r
+            .origin
+            .y
+            .0
+            .saturating_sub(PANEL_SHADOW_SPREAD.saturating_sub(PANEL_SHADOW_OFFSET_Y) + 6);
         let right = r
             .origin
             .x
             .0
             .saturating_add(r.w.0)
-            .saturating_add(10)
+            .saturating_add(PANEL_SHADOW_SPREAD + 4)
             .min(self.screen_w);
         let bottom = r
             .origin
             .y
             .0
             .saturating_add(r.h.0)
-            .saturating_add(36)
+            .saturating_add(PANEL_SHADOW_SPREAD.saturating_add(PANEL_SHADOW_OFFSET_Y) + 6)
             .min(self.screen_h);
         rect(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
     }
@@ -2854,10 +2880,11 @@ impl Desktop {
                 return Update::one(self.content_rect(App::Files));
             }
             if self.ctx.open {
-                let r = self.ctx_rect();
+                // 必须连同软阴影外扩一起重绘，否则 Esc 关闭菜单会留下阴影鬼影。
+                let dirty = self.ctx_dirty_rect();
                 self.ctx.open = false;
                 self.ctx_anim = None;
-                return Update::one(r);
+                return Update::one(dirty);
             }
             if self.launcher_open {
                 self.launcher_open = false;

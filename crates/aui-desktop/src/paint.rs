@@ -215,21 +215,6 @@ fn fill_circle<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, color: u32) 
     }
 }
 
-fn blend_circle<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, argb_c: u32) {
-    let rr = r as i32;
-    let mut dy = -rr;
-    while dy <= rr {
-        let half = isqrt((r as u32 * r as u32).saturating_sub((dy * dy) as u32)) as i32;
-        let yy = cy as i32 + dy;
-        let x0 = (cx as i32 - half).max(0) as u16;
-        let x1 = (cx as i32 + half + 1).max(0) as u16;
-        if yy >= 0 && x1 > x0 {
-            t.blend_span(yy as u16, x0, x1, argb_c);
-        }
-        dy += 1;
-    }
-}
-
 fn stroke_circle<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, thick: u16, color: u32) {
     let rr = rect(
         cx.saturating_sub(r),
@@ -238,44 +223,6 @@ fn stroke_circle<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, thick: u16
         r * 2 + 1,
     );
     stroke_round(t, rr, r, thick, color, false);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn line_px<T: PixelTarget>(
-    t: &mut T,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thick: u16,
-    color: u32,
-    blend: bool,
-) {
-    let dx = (x1 - x0).abs();
-    let dy = (y1 - y0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx - dy;
-    let mut x = x0;
-    let mut y = y0;
-    let half = (thick / 2) as i32;
-    loop {
-        let rx0 = (x - half).max(0) as u16;
-        let ry0 = (y - half).max(0) as u16;
-        paint_rect(t, rect(rx0, ry0, thick, thick), color, blend);
-        if x == x1 && y == y1 {
-            break;
-        }
-        let e2 = err * 2;
-        if e2 > -dy {
-            err -= dy;
-            x += sx;
-        }
-        if e2 < dx {
-            err += dx;
-            y += sy;
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -508,25 +455,109 @@ impl<T: PixelTarget> PixelTarget for TranslateTarget<'_, T> {
     }
 }
 
-fn glass_panel<T: PixelTarget>(t: &mut T, r: Rect, glass_argb: u32, corner: u16) {
+/// 解析圆角矩形软阴影：按到圆角矩形的有符号距离计算高斯尾部近似，
+/// 逐像素量化 alpha 后按扫描线游程混合，无堆、无浮点。
+///
+/// `spread` 是阴影可见外扩半径（像素），`off_y` 是向下偏移，`peak_alpha`
+/// 是窗口/面板正下方被遮挡区域的目标浓度。边界处约为峰值的一半，向外按
+/// 二次曲线衰减到 0；内部用 smoothstep 从半值升到峰值，保证半透明玻璃下
+/// 也有连续阴影层次。
+fn soft_shadow<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    corner: u16,
+    spread: u16,
+    off_y: u16,
+    peak_alpha: u8,
+) {
+    if r.w.0 == 0 || r.h.0 == 0 || spread == 0 || peak_alpha == 0 {
+        return;
+    }
+    let (sw, sh) = t.size();
+    let swi = sw.0 as i32;
+    let shi = sh.0 as i32;
+    let bx0 = r.origin.x.0 as i32;
+    let by0 = r.origin.y.0 as i32 + off_y as i32;
+    let bw = r.w.0 as i32;
+    let bh = r.h.0 as i32;
+    let sp = spread as i32;
+    let xmin = (bx0 - sp).max(0);
+    let xmax = (bx0 + bw + sp).min(swi);
+    let ymin = (by0 - sp).max(0);
+    let ymax = (by0 + bh + sp).min(shi);
+    if xmin >= xmax || ymin >= ymax {
+        return;
+    }
+    // 几何与 SDF 统一用 1/16 像素定点（16 单位/像素），避免半单位误差。
+    let x0g = bx0 * 8;
+    let y0g = by0 * 8;
+    let wg = bw * 8;
+    let hg = bh * 8;
+    let cg = (corner as i32).min(r.w.0.min(r.h.0) as i32 / 2) * 8;
+    let cg2 = cg * 2;
+    let cxg2 = 2 * x0g + wg;
+    let cyg2 = 2 * y0g + hg;
+    let hxg2 = wg;
+    let hyg2 = hg;
+    let sp16 = sp * 16;
+    let peak = peak_alpha as i32;
+    let mut py = ymin;
+    while py < ymax {
+        let pyg2 = py * 16 + 8;
+        let dy = (pyg2 - cyg2).abs();
+        let qy = dy - (hyg2 - cg2);
+        let mut run_a = 0i32;
+        let mut run_x = xmin;
+        let mut px = xmin;
+        while px < xmax {
+            let pxg2 = px * 16 + 8;
+            let dx = (pxg2 - cxg2).abs();
+            let qx = dx - (hxg2 - cg2);
+            let outside = if qx > 0 && qy > 0 {
+                isqrt((qx * qx + qy * qy) as u32) as i32
+            } else {
+                qx.max(0).max(qy.max(0))
+            };
+            let sd16 = outside + qx.max(qy).min(0) - cg2;
+            let a = if sd16 <= 0 {
+                let w = ((-sd16).min(sp16) * 256 / sp16) as u32;
+                let sm = (w * w * (768 - 2 * w)) / (256 * 256);
+                (peak * (128 + sm as i32 / 2)) / 256
+            } else if sd16 >= sp16 {
+                0
+            } else {
+                let u = 256 - sd16 * 256 / sp16;
+                (peak * u * u) / (512 * 256)
+            };
+            if a != run_a {
+                if run_a > 0 && px > run_x {
+                    t.blend_span(py as u16, run_x as u16, px as u16, (run_a as u32) << 24);
+                }
+                run_a = a;
+                run_x = px;
+            }
+            px += 1;
+        }
+        if run_a > 0 && xmax > run_x {
+            t.blend_span(py as u16, run_x as u16, xmax as u16, (run_a as u32) << 24);
+        }
+        py += 1;
+    }
+}
+
+fn glass_panel_ex<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    glass_argb: u32,
+    corner: u16,
+    spread: u16,
+    off_y: u16,
+    shadow_alpha: u8,
+) {
     if r.w.0 < 4 || r.h.0 < 4 {
         return;
     }
-    // 投影（host-ui blur 40 / y 18 / #00000061，多层圆角近似）。
-    let l1 = rect(
-        r.origin.x.0.saturating_sub(8),
-        r.origin.y.0.saturating_add(10),
-        r.w.0.saturating_add(16),
-        r.h.0.saturating_add(16),
-    );
-    blend_round(t, l1, corner + 8, argb(0x1C, 0x000000));
-    let l2 = rect(
-        r.origin.x.0.saturating_sub(4),
-        r.origin.y.0.saturating_add(7),
-        r.w.0.saturating_add(8),
-        r.h.0.saturating_add(10),
-    );
-    blend_round(t, l2, corner + 4, argb(0x24, 0x000000));
+    soft_shadow(t, r, corner, spread, off_y, shadow_alpha);
     // 玻璃底。
     blend_round(t, r, corner, glass_argb);
     // 顶部白渐变（#FFFFFF33 → #FFFFFF1A）。
@@ -559,22 +590,13 @@ fn glass_panel<T: PixelTarget>(t: &mut T, r: Rect, glass_argb: u32, corner: u16)
 }
 
 fn window_shadow<T: PixelTarget>(t: &mut T, wr: Rect, focused: bool) {
-    let a_outer = if focused { 0x16 } else { 0x0D };
-    let a_inner = if focused { 0x22 } else { 0x15 };
-    let l1 = rect(
-        wr.origin.x.0.saturating_sub(10),
-        wr.origin.y.0.saturating_add(10),
-        wr.w.0.saturating_add(20),
-        wr.h.0.saturating_add(20),
-    );
-    blend_round(t, l1, WINDOW_RADIUS + 10, argb(a_outer, 0x000000));
-    let l2 = rect(
-        wr.origin.x.0.saturating_sub(4),
-        wr.origin.y.0.saturating_add(7),
-        wr.w.0.saturating_add(8),
-        wr.h.0.saturating_add(11),
-    );
-    blend_round(t, l2, WINDOW_RADIUS + 4, argb(a_inner, 0x000000));
+    // 对齐 host-ui window-frame：focused blur60/y22/#000000A6，非聚焦 blur40/y22/#00000066。
+    let (spread, peak) = if focused {
+        (WIN_SHADOW_SPREAD_FOCUS, 0xA6)
+    } else {
+        (WIN_SHADOW_SPREAD_REST, 0x66)
+    };
+    soft_shadow(t, wr, WINDOW_RADIUS, spread, WIN_SHADOW_OFFSET_Y, peak);
 }
 
 // ---------------------------------------------------------------------------
@@ -751,43 +773,201 @@ struct Pen {
     y: u16,
     s: u16,
     color: u32,
-    blend: bool,
+}
+
+/// 由 1/8 像素有符号距离算像素覆盖率：边界处约 128，向内 0.5px 满覆盖，向外 0.5px 归零。
+fn cov8(sd8: i32) -> u8 {
+    let v = (4 - sd8).clamp(0, 8) as u32;
+    ((v * 255 + 4) / 8) as u8
+}
+
+fn blend_cov<T: PixelTarget>(t: &mut T, x: u16, y: u16, cov: u8, color: u32) {
+    if cov == 0 {
+        return;
+    }
+    let base_a = color >> 24;
+    let a = if base_a == 0 {
+        cov as u32
+    } else {
+        (cov as u32 * base_a + 127) / 255
+    };
+    if a == 0 {
+        return;
+    }
+    let x1 = x.saturating_add(1);
+    if x1 <= x {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
+    if a >= 255 {
+        t.fill_span(y, x, x1, 0xFF00_0000 | rgb);
+    } else {
+        t.blend_span(y, x, x1, (a << 24) | rgb);
+    }
+}
+
+fn px_bounds(lo_q: i32, hi_q: i32, limit: u16) -> (u16, u16) {
+    let p0 = lo_q.div_euclid(4).max(0).min(limit as i32);
+    let p1 = (hi_q.div_euclid(4) + 1).max(0).min(limit as i32);
+    (p0 as u16, p1.max(p0) as u16)
+}
+
+/// 圆角矩形 SDF：矩形参数为 1/4 像素单位，px8/py8 为 1/8 像素单位，
+/// 返回 1/8 像素单位的有符号距离（正数在外部）。
+fn rrect_sd8(px8: i32, py8: i32, x0: i32, y0: i32, x1: i32, y1: i32, rad4: i32) -> i32 {
+    let cx2 = x0 + x1;
+    let cy2 = y0 + y1;
+    let hx2 = x1 - x0;
+    let hy2 = y1 - y0;
+    let r2 = rad4 * 2;
+    let qx = (px8 - cx2).abs() - (hx2 - r2);
+    let qy = (py8 - cy2).abs() - (hy2 - r2);
+    let outside = if qx > 0 && qy > 0 {
+        isqrt((qx * qx + qy * qy) as u32) as i32
+    } else {
+        qx.max(0).max(qy.max(0))
+    };
+    outside + qx.max(qy).min(0) - r2
 }
 
 impl Pen {
-    fn new(r: Rect, color: u32, blend: bool) -> Self {
+    fn new(r: Rect, color: u32) -> Self {
         let s = r.w.0.min(r.h.0);
         Pen {
             x: r.origin.x.0 + (r.w.0.saturating_sub(s)) / 2,
             y: r.origin.y.0 + (r.h.0.saturating_sub(s)) / 2,
             s,
             color,
-            blend,
         }
     }
 
-    fn d(&self, v: u16) -> u16 {
-        (v as u32 * self.s as u32 / 24) as u16
+    /// viewBox 24 单位 → 1/4 像素坐标（四舍五入到 0.25px）。
+    fn p4x(&self, v: u16) -> i32 {
+        4 * self.x as i32 + (v as i32 * self.s as i32 + 3) / 6
     }
 
-    fn mx(&self, v: u16) -> u16 {
-        self.x + self.d(v)
+    fn p4y(&self, v: u16) -> i32 {
+        4 * self.y as i32 + (v as i32 * self.s as i32 + 3) / 6
     }
 
-    fn my(&self, v: u16) -> u16 {
-        self.y + self.d(v)
+    /// 描边半径（1/4 像素），对应 viewBox 线宽 `vt`；最小 1px 直径。
+    fn stroke_r4(&self, vt: u16) -> i32 {
+        ((vt as i32 * self.s as i32 + 6) / 12).max(2)
     }
 
-    fn t(&self, v: u16) -> u16 {
-        (((v as u32 * self.s as u32 + 12) / 24).max(1)) as u16
+    /// 圆点半径（1/4 像素）。
+    fn radius_r4(&self, vr: u16) -> i32 {
+        ((vr as i32 * self.s as i32 + 3) / 6).max(2)
+    }
+
+    fn fp_x4(&self, v64: i32) -> i32 {
+        4 * self.x as i32 + (v64 * self.s as i32 + 192).div_euclid(384)
+    }
+
+    fn fp_y4(&self, v64: i32) -> i32 {
+        4 * self.y as i32 + (v64 * self.s as i32 + 192).div_euclid(384)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rrect_g<T: PixelTarget>(
+        &self,
+        t: &mut T,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        rad4: i32,
+        stroke_half4: Option<i32>,
+    ) {
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (sw, sh) = t.size();
+        let half = stroke_half4.unwrap_or(0);
+        let ext = half + 4;
+        let (xmin, xmax) = px_bounds(x0 - ext, x1 + ext, sw.0);
+        let (ymin, ymax) = px_bounds(y0 - ext, y1 + ext, sh.0);
+        if xmin >= xmax || ymin >= ymax {
+            return;
+        }
+        let mut py = ymin;
+        while py < ymax {
+            let py8 = 8 * py as i32 + 4;
+            let mut px = xmin;
+            while px < xmax {
+                let px8 = 8 * px as i32 + 4;
+                let sd8 = rrect_sd8(px8, py8, x0, y0, x1, y1, rad4);
+                let cov = match stroke_half4 {
+                    None => cov8(sd8),
+                    Some(h4) => cov8(sd8.abs() - h4 * 2),
+                };
+                if cov > 0 {
+                    blend_cov(t, px, py, cov, self.color);
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    fn line_g<T: PixelTarget>(&self, t: &mut T, x0: i32, y0: i32, x1: i32, y1: i32, r4: i32) {
+        let (sw, sh) = t.size();
+        let (xmin, xmax) = px_bounds(
+            x0.min(x1) - r4 - 4,
+            x0.max(x1) + r4 + 4,
+            sw.0,
+        );
+        let (ymin, ymax) = px_bounds(
+            y0.min(y1) - r4 - 4,
+            y0.max(y1) + r4 + 4,
+            sh.0,
+        );
+        if xmin >= xmax || ymin >= ymax {
+            return;
+        }
+        let ax0 = x0 * 2;
+        let ay0 = y0 * 2;
+        let ax1 = x1 * 2;
+        let ay1 = y1 * 2;
+        let vx = ax1 - ax0;
+        let vy = ay1 - ay0;
+        let len2 = vx * vx + vy * vy;
+        let r8 = r4 * 2;
+        let mut py = ymin;
+        while py < ymax {
+            let py8 = 8 * py as i32 + 4;
+            let mut px = xmin;
+            while px < xmax {
+                let px8 = 8 * px as i32 + 4;
+                let wx = px8 - ax0;
+                let wy = py8 - ay0;
+                let dot = wx * vx + wy * vy;
+                let (cx, cy) = if len2 == 0 || dot <= 0 {
+                    (ax0, ay0)
+                } else if dot >= len2 {
+                    (ax1, ay1)
+                } else {
+                    (ax0 + dot * vx / len2, ay0 + dot * vy / len2)
+                };
+                let dx = px8 - cx;
+                let dy = py8 - cy;
+                let dist8 = isqrt((dx * dx + dy * dy) as u32) as i32;
+                let cov = cov8(dist8 - r8);
+                if cov > 0 {
+                    blend_cov(t, px, py, cov, self.color);
+                }
+                px += 1;
+            }
+            py += 1;
+        }
     }
 
     fn fr<T: PixelTarget>(&self, t: &mut T, vx: u16, vy: u16, vw: u16, vh: u16) {
-        let x0 = self.mx(vx);
-        let y0 = self.my(vy);
-        let x1 = self.mx(vx + vw).max(x0 + 1);
-        let y1 = self.my(vy + vh).max(y0 + 1);
-        paint_rect(t, rect(x0, y0, x1 - x0, y1 - y0), self.color, self.blend);
+        let x0 = self.p4x(vx);
+        let y0 = self.p4y(vy);
+        let x1 = self.p4x(vx + vw).max(x0 + 1);
+        let y1 = self.p4y(vy + vh).max(y0 + 1);
+        self.rrect_g(t, x0, y0, x1, y1, 0, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -801,100 +981,238 @@ impl Pen {
         vr: u16,
         stroke: bool,
     ) {
-        let r = rect(
-            self.mx(vx),
-            self.my(vy),
-            self.d(vw).max(1),
-            self.d(vh).max(1),
-        );
-        let rad = self.d(vr);
+        let x0 = self.p4x(vx);
+        let y0 = self.p4y(vy);
+        let x1 = self.p4x(vx + vw).max(x0 + 1);
+        let y1 = self.p4y(vy + vh).max(y0 + 1);
+        let rad4 = self.radius_r4(vr).min((x1 - x0).min(y1 - y0) / 2);
         if stroke {
-            stroke_round(t, r, rad, self.t(1).max(1), self.color, self.blend);
+            let half = self.stroke_r4(1);
+            self.rrect_g(t, x0, y0, x1, y1, rad4, Some(half));
         } else {
-            round_rect(t, r, rad, self.color, self.blend);
+            self.rrect_g(t, x0, y0, x1, y1, rad4, None);
         }
     }
 
     fn ln<T: PixelTarget>(&self, t: &mut T, vx0: u16, vy0: u16, vx1: u16, vy1: u16, vt: u16) {
-        line_px(
+        let r4 = self.stroke_r4(vt);
+        self.line_g(
             t,
-            self.mx(vx0) as i32,
-            self.my(vy0) as i32,
-            self.mx(vx1) as i32,
-            self.my(vy1) as i32,
-            self.t(vt).max(1),
-            self.color,
-            self.blend,
+            self.p4x(vx0),
+            self.p4y(vy0),
+            self.p4x(vx1),
+            self.p4y(vy1),
+            r4,
         );
     }
 
     fn dot<T: PixelTarget>(&self, t: &mut T, vx: u16, vy: u16, vr: u16) {
-        let cx = self.mx(vx);
-        let cy = self.my(vy);
-        let rad = self.d(vr).max(1);
-        if self.blend {
-            blend_circle(t, cx, cy, rad, self.color);
-        } else {
-            fill_circle(t, cx, cy, rad, self.color);
+        let cx4 = self.p4x(vx);
+        let cy4 = self.p4y(vy);
+        let rad4 = self.radius_r4(vr);
+        let (sw, sh) = t.size();
+        let (xmin, xmax) = px_bounds(cx4 - rad4 - 4, cx4 + rad4 + 4, sw.0);
+        let (ymin, ymax) = px_bounds(cy4 - rad4 - 4, cy4 + rad4 + 4, sh.0);
+        let cx8 = cx4 * 2;
+        let cy8 = cy4 * 2;
+        let r8 = rad4 * 2;
+        let mut py = ymin;
+        while py < ymax {
+            let py8 = 8 * py as i32 + 4;
+            let mut px = xmin;
+            while px < xmax {
+                let px8 = 8 * px as i32 + 4;
+                let dx = px8 - cx8;
+                let dy = py8 - cy8;
+                let dist8 = isqrt((dx * dx + dy * dy) as u32) as i32;
+                let cov = cov8(dist8 - r8);
+                if cov > 0 {
+                    blend_cov(t, px, py, cov, self.color);
+                }
+                px += 1;
+            }
+            py += 1;
         }
     }
 
     fn ring<T: PixelTarget>(&self, t: &mut T, vx: u16, vy: u16, vr: u16, vt: u16) {
-        let cx = self.mx(vx);
-        let cy = self.my(vy);
-        let rad = self.d(vr).max(1);
-        let rr = rect(
-            cx.saturating_sub(rad),
-            cy.saturating_sub(rad),
-            rad * 2 + 1,
-            rad * 2 + 1,
-        );
-        stroke_round(t, rr, rad, self.t(vt).max(1), self.color, self.blend);
+        self.ring_ex(t, vx, vy, vr, vt, None);
+    }
+
+    fn ring_ex<T: PixelTarget>(
+        &self,
+        t: &mut T,
+        vx: u16,
+        vy: u16,
+        vr: u16,
+        vt: u16,
+        gap: Option<(u16, u16)>,
+    ) {
+        let cx4 = self.p4x(vx);
+        let cy4 = self.p4y(vy);
+        let outer4 = self.radius_r4(vr);
+        let half4 = self.stroke_r4(vt);
+        if outer4 <= half4 {
+            return;
+        }
+        let center4 = outer4 - half4;
+        let (sw, sh) = t.size();
+        let (xmin, xmax) = px_bounds(cx4 - outer4 - 4, cx4 + outer4 + 4, sw.0);
+        let (ymin, ymax) = px_bounds(cy4 - outer4 - 4, cy4 + outer4 + 4, sh.0);
+        let cx8 = cx4 * 2;
+        let cy8 = cy4 * 2;
+        let c8 = center4 * 2;
+        let h8 = half4 * 2;
+        let (gx0, gy0, gx1, gy1) = if let Some((gap_w, gap_depth)) = gap {
+            let y0 = vy.saturating_sub(vr).saturating_sub(1);
+            (
+                self.p4x(vx.saturating_sub(gap_w)),
+                self.p4y(y0),
+                self.p4x(vx.saturating_add(gap_w)),
+                self.p4y(y0.saturating_add(gap_depth)),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        let mut py = ymin;
+        while py < ymax {
+            let py8 = 8 * py as i32 + 4;
+            let mut px = xmin;
+            while px < xmax {
+                let px8 = 8 * px as i32 + 4;
+                let dx = px8 - cx8;
+                let dy = py8 - cy8;
+                let dist8 = isqrt((dx * dx + dy * dy) as u32) as i32;
+                let mut cov = cov8((dist8 - c8).abs() - h8);
+                if cov > 0 && gap.is_some() {
+                    let slot = cov8(rrect_sd8(px8, py8, gx0, gy0, gx1, gy1, 0)) as u32;
+                    cov = ((cov as u32 * (255 - slot) + 127) / 255) as u8;
+                }
+                if cov > 0 {
+                    blend_cov(t, px, py, cov, self.color);
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ring_gap<T: PixelTarget>(
+        &self,
+        t: &mut T,
+        vx: u16,
+        vy: u16,
+        vr: u16,
+        vt: u16,
+        gap_w: u16,
+        gap_depth: u16,
+    ) {
+        self.ring_ex(t, vx, vy, vr, vt, Some((gap_w, gap_depth)));
     }
 
     fn arc_upper<T: PixelTarget>(&self, t: &mut T, cx: u16, cy: u16, r: u16, span: u16, vt: u16) {
-        let rp = (r as u32 * self.s as u32 / 24).max(1) as i32;
-        let dxm = rp * span as i32 / 100;
+        let r4 = self.stroke_r4(vt);
+        let cx64 = cx as i32 * 64;
+        let cy64 = cy as i32 * 64;
+        let r64 = r as i32 * 64;
+        let dxm = r64 * span as i32 / 100;
         let mut prev: Option<(i32, i32)> = None;
-        let cxp = self.mx(cx) as i32;
-        let cyp = self.my(cy) as i32;
-        for k in 0..=12 {
-            let dx = -dxm + 2 * dxm * k / 12;
-            let q = (rp * rp - dx * dx).max(0);
+        for k in 0..=24 {
+            let dx = -dxm + 2 * dxm * k / 24;
+            let q = (r64 * r64 - dx * dx).max(0);
             let dy = -(isqrt(q as u32) as i32);
-            let (px, py) = (cxp + dx, cyp + dy);
+            let (px, py) = (self.fp_x4(cx64 + dx), self.fp_y4(cy64 + dy));
             if let Some((qx, qy)) = prev {
-                line_px(t, qx, qy, px, py, self.t(vt).max(1), self.color, self.blend);
+                self.line_g(t, qx, qy, px, py, r4);
+            }
+            prev = Some((px, py));
+        }
+    }
+
+    fn arc_lower<T: PixelTarget>(&self, t: &mut T, cx: u16, cy: u16, r: u16, span: u16, vt: u16) {
+        let r4 = self.stroke_r4(vt);
+        let cx64 = cx as i32 * 64;
+        let cy64 = cy as i32 * 64;
+        let r64 = r as i32 * 64;
+        let dxm = r64 * span as i32 / 100;
+        let mut prev: Option<(i32, i32)> = None;
+        for k in 0..=24 {
+            let dx = -dxm + 2 * dxm * k / 24;
+            let q = (r64 * r64 - dx * dx).max(0);
+            let dy = isqrt(q as u32) as i32;
+            let (px, py) = (self.fp_x4(cx64 + dx), self.fp_y4(cy64 + dy));
+            if let Some((qx, qy)) = prev {
+                self.line_g(t, qx, qy, px, py, r4);
             }
             prev = Some((px, py));
         }
     }
 
     fn arc_right<T: PixelTarget>(&self, t: &mut T, cx: u16, cy: u16, r: u16, span: u16, vt: u16) {
-        let rp = (r as u32 * self.s as u32 / 24).max(1) as i32;
-        let dym = rp * span as i32 / 100;
+        let r4 = self.stroke_r4(vt);
+        let cx64 = cx as i32 * 64;
+        let cy64 = cy as i32 * 64;
+        let r64 = r as i32 * 64;
+        let dym = r64 * span as i32 / 100;
         let mut prev: Option<(i32, i32)> = None;
-        let cxp = self.mx(cx) as i32;
-        let cyp = self.my(cy) as i32;
-        for k in 0..=10 {
-            let dy = -dym + 2 * dym * k / 10;
-            let q = (rp * rp - dy * dy).max(0);
+        for k in 0..=24 {
+            let dy = -dym + 2 * dym * k / 24;
+            let q = (r64 * r64 - dy * dy).max(0);
             let dx = isqrt(q as u32) as i32;
-            let (px, py) = (cxp + dx, cyp + dy);
+            let (px, py) = (self.fp_x4(cx64 + dx), self.fp_y4(cy64 + dy));
             if let Some((qx, qy)) = prev {
-                line_px(t, qx, qy, px, py, self.t(vt).max(1), self.color, self.blend);
+                self.line_g(t, qx, qy, px, py, r4);
             }
             prev = Some((px, py));
         }
     }
+
+    fn moon<T: PixelTarget>(&self, t: &mut T, vx: u16, vy: u16, vr: u16) {
+        let cx4 = self.p4x(vx);
+        let cy4 = self.p4y(vy);
+        let rad4 = self.radius_r4(vr);
+        let ox4 = cx4 + rad4 / 2;
+        let oy4 = cy4 - rad4 / 4;
+        let hole4 = (rad4 * 5 / 6).max(2);
+        let (sw, sh) = t.size();
+        let (xmin, xmax) = px_bounds(cx4 - rad4 - 4, cx4 + rad4 + 4, sw.0);
+        let (ymin, ymax) = px_bounds(cy4 - rad4 - 4, cy4 + rad4 + 4, sh.0);
+        let outer_r8 = rad4 * 2;
+        let hole_r8 = hole4 * 2;
+        let mut py = ymin;
+        while py < ymax {
+            let py8 = 8 * py as i32 + 4;
+            let mut px = xmin;
+            while px < xmax {
+                let px8 = 8 * px as i32 + 4;
+                let dx = px8 - cx4 * 2;
+                let dy = py8 - cy4 * 2;
+                let d_outer = isqrt((dx * dx + dy * dy) as u32) as i32;
+                let outer = cov8(d_outer - outer_r8) as u32;
+                if outer > 0 {
+                    let hx = px8 - ox4 * 2;
+                    let hy = py8 - oy4 * 2;
+                    let d_hole = isqrt((hx * hx + hy * hy) as u32) as i32;
+                    let hole = cov8(d_hole - hole_r8) as u32;
+                    let cov = ((outer * (255 - hole) + 127) / 255) as u8;
+                    if cov > 0 {
+                        blend_cov(t, px, py, cov, self.color);
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
 }
 
-fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, blend: bool) {
+fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, _blend: bool) {
     if matches!(icon, Icon::Network) {
-        draw_icon(t, r, Icon::Globe, color, blend);
+        draw_icon(t, r, Icon::Globe, color, _blend);
         return;
     }
-    let p = Pen::new(r, color, blend);
+    let p = Pen::new(r, color);
     match icon {
         Icon::Folder => {
             p.ln(t, 3, 7, 10, 7, 1);
@@ -950,20 +1268,7 @@ fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, blend: 
             p.ln(t, 3, 12, 21, 12, 1);
             p.ln(t, 12, 3, 12, 21, 1);
             p.arc_upper(t, 12, 12, 5, 100, 1);
-            // 下半弧
-            let cxp = p.mx(12) as i32;
-            let cyp = p.my(12) as i32;
-            let rp = (5u32 * p.s as u32 / 24).max(1) as i32;
-            let mut prev: Option<(i32, i32)> = None;
-            for k in 0..=10 {
-                let dx = -rp + 2 * rp * k / 10;
-                let dy = isqrt((rp * rp - dx * dx).max(0) as u32) as i32;
-                let (px, py) = (cxp + dx, cyp + dy);
-                if let Some((qx, qy)) = prev {
-                    line_px(t, qx, qy, px, py, p.t(1).max(1), p.color, p.blend);
-                }
-                prev = Some((px, py));
-            }
+            p.arc_lower(t, 12, 12, 5, 100, 1);
         }
         Icon::Edit => {
             p.rr(t, 4, 3, 16, 18, 2, true);
@@ -1044,59 +1349,7 @@ fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, blend: 
                 p.dot(t, x, y, 1);
             }
         }
-        Icon::Moon => {
-            let cx = p.mx(11) as i32;
-            let cy = p.my(12) as i32;
-            let r = (8u32 * p.s as u32 / 24).max(2) as i32;
-            let ox = cx + r / 2;
-            let oy = cy - r / 4;
-            let ir = r * 5 / 6;
-            let mut dy = -r;
-            while dy <= r {
-                let outer = isqrt((r * r - dy * dy).max(0) as u32) as i32;
-                let y = cy + dy;
-                if y >= 0 {
-                    let (a, b) = (cx - outer, cx + outer + 1);
-                    let mut holes: Option<(i32, i32)> = None;
-                    let idy = y - oy;
-                    if idy >= -ir && idy <= ir {
-                        let hw = isqrt((ir * ir - idy * idy).max(0) as u32) as i32;
-                        let h0 = (ox - hw).max(a);
-                        let h1 = (ox + hw + 1).min(b);
-                        if h1 > h0 {
-                            holes = Some((h0, h1));
-                        }
-                    }
-                    match holes {
-                        Some((h0, h1)) => {
-                            if h0 > a {
-                                paint_rect(
-                                    t,
-                                    rect(a as u16, y as u16, (h0 - a) as u16, 1),
-                                    p.color,
-                                    p.blend,
-                                );
-                            }
-                            if b > h1 {
-                                paint_rect(
-                                    t,
-                                    rect(h1 as u16, y as u16, (b - h1) as u16, 1),
-                                    p.color,
-                                    p.blend,
-                                );
-                            }
-                        }
-                        None => paint_rect(
-                            t,
-                            rect(a.max(0) as u16, y as u16, (b - a) as u16, 1),
-                            p.color,
-                            p.blend,
-                        ),
-                    }
-                }
-                dy += 1;
-            }
-        }
+        Icon::Moon => p.moon(t, 11, 12, 8),
         Icon::Bluetooth => {
             p.ln(t, 12, 3, 12, 21, 1);
             p.ln(t, 12, 3, 17, 8, 1);
@@ -1190,9 +1443,7 @@ fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, blend: 
             p.ln(t, 12, 16, 16, 21, 1);
         }
         Icon::Power => {
-            p.ring(t, 12, 13, 8, 1);
-            // 遮住圆环顶部缺口，再画竖线。
-            p.fr(t, 10, 2, 4, 4);
+            p.ring_gap(t, 12, 13, 8, 1, 2, 4);
             p.ln(t, 12, 3, 12, 11, 2);
         }
         Icon::Search => {
@@ -1522,7 +1773,15 @@ fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let glass = argb(0x99, 0x0F1D32);
     // 1) 日期与天气 262×128
     let r0 = d.widgets_rect(0);
-    glass_panel(t, r0, glass, 10);
+    glass_panel_ex(
+        t,
+        r0,
+        glass,
+        10,
+        PANEL_SHADOW_SPREAD,
+        PANEL_SHADOW_OFFSET_Y,
+        PANEL_SHADOW_ALPHA,
+    );
     let x = r0.origin.x.0 + 14;
     let w = r0.w.0.saturating_sub(28);
     draw_text(
@@ -1553,7 +1812,15 @@ fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
 
     // 2) 系统 262×168
     let r1 = d.widgets_rect(1);
-    glass_panel(t, r1, glass, 10);
+    glass_panel_ex(
+        t,
+        r1,
+        glass,
+        10,
+        PANEL_SHADOW_SPREAD,
+        PANEL_SHADOW_OFFSET_Y,
+        PANEL_SHADOW_ALPHA,
+    );
     let x = r1.origin.x.0 + 14;
     let w = r1.w.0.saturating_sub(28);
     draw_text(t, x, r1.origin.y.0 + 12, "系统", argb(0x9E, T_GLASS_INK), 1);
@@ -1580,7 +1847,15 @@ fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
 
     // 3) 今日日程 262×98
     let r2 = d.widgets_rect(2);
-    glass_panel(t, r2, glass, 10);
+    glass_panel_ex(
+        t,
+        r2,
+        glass,
+        10,
+        PANEL_SHADOW_SPREAD,
+        PANEL_SHADOW_OFFSET_Y,
+        PANEL_SHADOW_ALPHA,
+    );
     let x = r2.origin.x.0 + 14;
     let w = r2.w.0.saturating_sub(28);
     draw_text(
@@ -2466,6 +2741,14 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
 fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if d.files.more_open {
         let m = d.files_more_rect();
+        soft_shadow(
+            t,
+            m,
+            10,
+            MENU_SHADOW_SPREAD,
+            MENU_SHADOW_OFFSET_Y,
+            MENU_SHADOW_ALPHA,
+        );
         fill_round(t, m, 10, C_BG3);
         stroke_round(t, m, 10, 1, C_LINE, false);
         let states = [
@@ -2500,6 +2783,14 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
     }
     if d.files.menu_open {
         let m = d.files_menu_rect();
+        soft_shadow(
+            t,
+            m,
+            10,
+            MENU_SHADOW_SPREAD,
+            MENU_SHADOW_OFFSET_Y,
+            MENU_SHADOW_ALPHA,
+        );
         fill_round(t, m, 10, C_BG3);
         stroke_round(t, m, 10, 1, C_LINE, false);
         let trash = d.files.is_trash();
@@ -4119,18 +4410,8 @@ fn paint_dock_hover<T: PixelTarget>(d: &Desktop, t: &mut T, slot: usize, btn: Re
     let label = dock_label(slot);
     if dock_active(d, slot) {
         let pr = dock_preview_rect(d, slot).unwrap_or(btn);
-        // 投影 + 列表卡片（pop #0B1220F7，1px 聚焦边，圆角 8）。
-        blend_round(
-            t,
-            rect(
-                pr.origin.x.0.saturating_sub(2),
-                pr.origin.y.0 + 6,
-                pr.w.0 + 4,
-                pr.h.0 + 2,
-            ),
-            10,
-            argb(0x30, 0x000000),
-        );
+        // 软阴影 + 列表卡片（pop #0B1220F7，1px 聚焦边，圆角 8）。
+        soft_shadow(t, pr, 8, 16, 6, 0x66);
         blend_round(t, pr, 8, argb(0xF7, 0x0B_12_20));
         stroke_round(t, pr, 8, 1, C_LINE_FOCUS, false);
         draw_icon(
@@ -4164,6 +4445,7 @@ fn paint_dock_hover<T: PixelTarget>(d: &Desktop, t: &mut T, slot: usize, btn: Re
         draw_icon(t, big, icon_for_dock(slot), argb(0x2E, 0xFFFFFF), true);
     } else {
         let tr = dock_preview_rect(d, slot).unwrap_or(btn);
+        soft_shadow(t, tr, 6, 12, 5, 0x66);
         blend_round(t, tr, 6, argb(0xF7, 0x0B_12_20));
         stroke_round(t, tr, 6, 1, C_LINE_FOCUS, false);
         draw_text_center(
@@ -4179,7 +4461,15 @@ fn paint_dock_hover<T: PixelTarget>(d: &Desktop, t: &mut T, slot: usize, btn: Re
 
 fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let panel = d.dock_rect();
-    glass_panel(t, panel, argb(0x99, 0x0A_14_26), 10);
+    glass_panel_ex(
+        t,
+        panel,
+        argb(0x99, 0x0A_14_26),
+        10,
+        PANEL_SHADOW_SPREAD,
+        PANEL_SHADOW_OFFSET_Y,
+        PANEL_SHADOW_ALPHA,
+    );
     // 2 条竖分隔线（7×30 容器内 1px 渐变线，用三段近似）。
     let mut which = 0usize;
     while which < 2 {
@@ -4241,7 +4531,15 @@ fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut tt = TranslateTarget::new(t, dy);
     let t = &mut tt;
     let p = d.launcher_panel_rect();
-    glass_panel(t, p, argb(0xC7, 0x0A_14_26), 10);
+    glass_panel_ex(
+        t,
+        p,
+        argb(0xC7, 0x0A_14_26),
+        10,
+        PANEL_SHADOW_SPREAD,
+        PANEL_SHADOW_OFFSET_Y,
+        PANEL_SHADOW_ALPHA,
+    );
     let sr = d.launcher_search_rect();
     blend_round(t, sr, 9, argb(0x1F, 0xFFFFFF));
     stroke_round(t, sr, 9, 1, argb(0x47, 0xFFFFFF), true);
@@ -4341,7 +4639,15 @@ fn paint_control_center<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut tt = TranslateTarget::new(t, dy);
     let t = &mut tt;
     let p = d.control_panel_rect();
-    glass_panel(t, p, argb(0xC7, 0x0A_14_26), 10);
+    glass_panel_ex(
+        t,
+        p,
+        argb(0xC7, 0x0A_14_26),
+        10,
+        PANEL_SHADOW_SPREAD,
+        PANEL_SHADOW_OFFSET_Y,
+        PANEL_SHADOW_ALPHA,
+    );
     let icons = [Icon::Wifi, Icon::Bluetooth, Icon::Airplane, Icon::Moon];
     let names = ["Wi-Fi", "蓝牙", "飞行模式", "勿扰"];
     let details_on = ["Aurora-5G", "已开启", "已开启", "已开启"];
@@ -4448,7 +4754,15 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if r.w.0 == 0 {
         return;
     }
-    glass_panel(t, r, argb(0x66, 0x0A_14_26), 10);
+    glass_panel_ex(
+        t,
+        r,
+        argb(0x66, 0x0A_14_26),
+        10,
+        MENU_SHADOW_SPREAD,
+        MENU_SHADOW_OFFSET_Y,
+        MENU_SHADOW_ALPHA,
+    );
     let items = d.ctx_items();
     let is_icon = d.ctx.target == CTX_TARGET_ICON;
     let mut i = 0usize;

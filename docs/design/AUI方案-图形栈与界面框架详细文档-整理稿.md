@@ -1084,3 +1084,12 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **视觉与交互**：`lib.rs` / `paint.rs` 按 `crates/host-ui/ui/apps/{files-app,monitor-app}.slint` 与 `crates/host-ui/src/{files,monitor}.rs` 的几何/颜色 token 对齐；`aui-desktop` 宿主测试 **36 passed**（含 `FilesState <= 8192`、`MonitorState <= 4096` 栈预算护栏），`aui-render` **61 passed**，`aurora.py check` **57/57 ok**；QEMU/OVMF/KVM 19 张截图复验 Files 菜单/搜索/缩放/回收站与 Monitor 进程/性能/结束进程。
 - **关联记录**：ADR-796（desktop-ui 镜像）、ADR-797（脏区合并/窗口栈/悬停）、ADR-799（按 host-ui 重写渲染与 8 位 alpha）、ADR-800（本轮 Files/Monitor 升级）。
 
+
+## 附：ADR-801 AUI 图标抗锯齿与解析软阴影（2026-12-23）
+
+> 本条为最新实现快照，不改变上文历史草案结论；权威读数见 ADR-801 与 `BACKLOG.md`。
+
+- **图标**：`crates/aui-desktop/src/paint.rs` 的 `Pen` 改为 SDF 抗锯齿图元（1/4 像素定点 `rrect_sd8`/`cov8`/`blend_cov`、`rrect_g`、`line_g`、`ring`/`ring_ex`/`ring_gap`、`arc_upper`/`arc_lower`/`arc_right`、`moon`）；`draw_icon` 签名与现有 60 余个 `Icon` 不变，桌面/Dock/启动器/内置应用图标统一获得平滑边缘。
+- **阴影**：新增 `soft_shadow`（1/16 像素定点解析圆角矩形 SDF，无浮点/无堆/扫描线游程）与 `glass_panel_ex`；窗口聚焦 `(48,22,0xA6)`/非聚焦 `(32,22,0x66)`、面板 `(32,18,0x61)`、菜单 `(20,10,0x8C)` 对齐 host-ui `window-frame.slint`/`glass-panel.slint`/`Theme.shadow`；Dock 预览卡/气泡同步。脏区 `win_dirty_rect` x±48/顶 26/底 70、`panel_dirty_rect` x±36/顶 20/底 56；Esc 关闭右键菜单返回 `ctx_dirty_rect()` 覆盖外扩阴影。
+- **读数**：`aui-desktop` 宿主测试 **38 passed**（新增 `desktop_icons_have_antialiased_coverage`、`window_shadow_gradient_is_soft`，并增 Esc 关闭脏区断言），`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；QEMU/OVMF/KVM 8 张截图（`desk801-01..08.png`）复验图标 AA、窗口/面板/菜单/预览卡软阴影与关闭无鬼影。
+- **关联记录**：ADR-796（desktop-ui 镜像）、ADR-797（脏区/栈/悬停）、ADR-799（host-ui 重写）、ADR-800（Files/Monitor）、ADR-801（本轮图标 AA + 软阴影）。

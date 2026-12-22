@@ -539,6 +539,14 @@ fn context_menu_desktop_icon_and_window() {
     assert!(!d.ctx.open);
     assert_eq!(d.focus, before);
 
+    // Esc 关闭右键菜单必须重绘包含软阴影外扩的完整脏区，否则残留阴影鬼影。
+    d.on_right_click(1220, 650);
+    assert!(d.ctx.open);
+    let want = d.ctx_dirty_rect();
+    let u = d.on_key(0x1B);
+    assert!(!d.ctx.open);
+    assert_eq!(u.get(0), Some(want));
+
     // 图标右键：150×134；点“删除”打开 Files Trash。
     let ic = d.icon_cell_rect(3);
     let (ix, iy) = center(ic);
@@ -1044,10 +1052,11 @@ fn win_dirty_rect_covers_full_window_shadow() {
     let d = Desktop::new(1280, 800);
     let wr = d.win_rect(App::Files);
     let dirty = d.win_dirty_rect(App::Files);
-    // window_shadow 外层 l1：x±10、底部 wr.y+wr.h+30；关闭/最小化必须能清掉投影。
-    assert!(dirty.origin.x.0 <= wr.origin.x.0.saturating_sub(10));
-    assert!(dirty.origin.x.0 + dirty.w.0 >= wr.origin.x.0 + wr.w.0 + 10);
-    assert!(dirty.origin.y.0 + dirty.h.0 >= wr.origin.y.0 + wr.h.0 + 30);
+    // window_shadow 软阴影：x±48、顶 22-48、底 22+48；关闭/最小化必须能清掉投影。
+    assert!(dirty.origin.x.0 <= wr.origin.x.0.saturating_sub(48));
+    assert!(dirty.origin.x.0 + dirty.w.0 >= wr.origin.x.0 + wr.w.0 + 48);
+    assert!(dirty.origin.y.0 <= wr.origin.y.0.saturating_sub(26));
+    assert!(dirty.origin.y.0 + dirty.h.0 >= wr.origin.y.0 + wr.h.0 + 70);
 }
 
 #[test]
@@ -1513,4 +1522,53 @@ fn monitor_tabs_sorting_and_end_process() {
     let _ = render_full(&small);
     small.monitor.set_tab(0);
     let _ = render_full(&small);
+}
+
+#[test]
+fn desktop_icons_have_antialiased_coverage() {
+    let d = screen();
+    let buf = render_full(&d);
+    let (w, _) = d.screen();
+    let mut colors = std::collections::BTreeSet::new();
+    for i in 0..ICON_COUNT {
+        let b = d.icon_box_rect(i);
+        let mut y = b.origin.y.0;
+        while y < b.origin.y.0 + b.h.0 {
+            let mut x = b.origin.x.0;
+            while x < b.origin.x.0 + b.w.0 {
+                colors.insert(px(&buf, x, y, w));
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    // 旧版直线/圆点只有 bg3 + 1px line + accent 三种硬边色；
+    // SDF 抗锯齿后边缘产生大量中间混色（远大于 10）。
+    assert!(
+        colors.len() > 10,
+        "desktop icon should have antialiased blend colors, got {}",
+        colors.len()
+    );
+}
+
+#[test]
+fn window_shadow_gradient_is_soft() {
+    let mut d = screen();
+    d.wallpaper = 5;
+    let buf = render_full(&d);
+    let (w, _) = d.screen();
+    let wr = d.win_rect(App::Files);
+    let y = wr.origin.y.0 + 200;
+    let mut lum = [0u32; 5];
+    let xs = [-46i32, -36, -26, -16, -6];
+    for (i, off) in xs.iter().enumerate() {
+        let x = (wr.origin.x.0 as i32 + *off) as u16;
+        let p = px(&buf, x, y, w);
+        lum[i] = ((p >> 16) & 0xFF) + ((p >> 8) & 0xFF) + (p & 0xFF);
+    }
+    // 从远处到窗口边缘，软阴影应连续变暗（旧版两层硬边在 -46..-16 完全平坦）。
+    assert!(
+        lum[0] > lum[1] && lum[1] > lum[2] && lum[2] > lum[3] && lum[3] > lum[4],
+        "shadow should fade smoothly: {lum:?}"
+    );
 }
