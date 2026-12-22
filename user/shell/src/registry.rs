@@ -53,7 +53,7 @@ use crate::{
     // ADR-791：ip lease 只读租约诊断。
     M_LEASE_DHCP_IP, M_LEASE_STATIC_IP, M_LEASE_NONE_IP, M_LEASE_SERVER,
     M_LEASE_LEASE, M_LEASE_AGE, M_LEASE_LEFT, M_LEASE_S, M_LEASE_UNKNOWN,
-    M_LEASE_GW, M_LEASE_DNS, M_NS_BADNAME, M_NS_NOROUTE,
+    M_LEASE_GW, M_LEASE_DNS, M_NS_BADNAME, M_NS_NOROUTE, M_IF_USAGE,
 };
 
 /// 控制台句柄（内核按角色 `ROLE_LOG` 转移给 shell 的那个 u64）。
@@ -112,6 +112,8 @@ const CMD_MEMINFO: [u8; 7] = [b'm', b'e', b'm', b'i', b'n', b'f', b'o'];
 const CMD_NSLOOKUP: [u8; 8] = [b'n', b's', b'l', b'o', b'o', b'k', b'u', b'p'];
 const CMD_WRITE: [u8; 5] = [b'w', b'r', b'i', b't', b'e'];
 const CMD_IP: [u8; 2] = [b'i', b'p'];
+const CMD_IFCONFIG: [u8; 8] = [b'i', b'f', b'c', b'o', b'n', b'f', b'i', b'g'];
+const CMD_IPCONFIG: [u8; 8] = [b'i', b'p', b'c', b'o', b'n', b'f', b'i', b'g'];
 const CMD_ABI: [u8; 3] = [b'a', b'b', b'i'];
 const CMD_EXIT: [u8; 4] = [b'e', b'x', b'i', b't'];
 const CMD_RUN: [u8; 3] = [b'r', b'u', b'n'];
@@ -1250,29 +1252,41 @@ fn cmd_ip(c: &Ctx) -> bool {
         return true;
     }
     if want_link {
-        con_write(c.h, msg(M_IP_LINK));
-        con_write(c.h, msg(M_IP_MAC));
-        let mut k = 0usize;
-        while k < 6 {
-            let byte = info.get(k).copied().unwrap_or(0);
-            put_hex8(c.h, byte);
-            if k + 1 < 6 { con_write(c.h, msg(M_COLON)); }
-            k += 1;
-        }
-        con_write(c.h, msg(M_SP));
-        con_write(c.h, msg(M_IP_MTU));
-        let mtu = u16::from(info.get(18).copied().unwrap_or(0))
-            + u16::from(info.get(19).copied().unwrap_or(0)) * 256;
-        put_u64(c.h, u64::from(mtu));
-        con_write(c.h, msg(M_SP));
-        con_write(c.h, msg(M_IP_STATE));
-        let link = u16::from(info.get(20).copied().unwrap_or(0))
-            + u16::from(info.get(21).copied().unwrap_or(0)) * 256;
-        if link != 0 { con_write(c.h, msg(M_IP_UP)); } else { con_write(c.h, msg(M_IP_DOWN)); }
-        con_write(c.h, msg(M_NL));
+        ip_show_link(c, &info);
         return true;
     }
-    // addr
+    ip_show_addr(c, &info);
+    true
+}
+
+/// `ip link` 展示层（`ifconfig`/`ipconfig` 复用，inline(never) 控栈）。
+#[inline(never)]
+fn ip_show_link(c: &Ctx, info: &[u8]) {
+    con_write(c.h, msg(M_IP_LINK));
+    con_write(c.h, msg(M_IP_MAC));
+    let mut k = 0usize;
+    while k < 6 {
+        let byte = info.get(k).copied().unwrap_or(0);
+        put_hex8(c.h, byte);
+        if k + 1 < 6 { con_write(c.h, msg(M_COLON)); }
+        k += 1;
+    }
+    con_write(c.h, msg(M_SP));
+    con_write(c.h, msg(M_IP_MTU));
+    let mtu = u16::from(info.get(18).copied().unwrap_or(0))
+        + u16::from(info.get(19).copied().unwrap_or(0)) * 256;
+    put_u64(c.h, u64::from(mtu));
+    con_write(c.h, msg(M_SP));
+    con_write(c.h, msg(M_IP_STATE));
+    let link = u16::from(info.get(20).copied().unwrap_or(0))
+        + u16::from(info.get(21).copied().unwrap_or(0)) * 256;
+    if link != 0 { con_write(c.h, msg(M_IP_UP)); } else { con_write(c.h, msg(M_IP_DOWN)); }
+    con_write(c.h, msg(M_NL));
+}
+
+/// `ip addr` 展示层（`ifconfig`/`ipconfig` 复用）。
+#[inline(never)]
+fn ip_show_addr(c: &Ctx, info: &[u8]) {
     con_write(c.h, msg(M_IP_ADDR));
     put_dotted(c.h, info.get(6..10));
     con_write(c.h, msg(M_SP));
@@ -1282,6 +1296,26 @@ fn cmd_ip(c: &Ctx) -> bool {
     con_write(c.h, msg(M_IP_DNS));
     put_dotted(c.h, info.get(14..18));
     con_write(c.h, msg(M_NL));
+}
+
+/// `ifconfig` / `ipconfig`：常见网络配置习惯命令别名，输出 link + addr 两行。
+#[inline(never)]
+fn cmd_ifconfig(c: &Ctx) -> bool {
+    if c.p.err.is_some() || !trim_ascii(c.p.rest).is_empty() {
+        con_write(c.h, msg(M_IF_USAGE));
+        c.st.set_status(1);
+        return true;
+    }
+    let info = match rt::net_info() {
+        Ok(v) => v,
+        Err(e) => {
+            put_i64(c.h, e.0);
+            con_write(c.h, msg(M_NL));
+            return true;
+        }
+    };
+    ip_show_link(c, &info);
+    ip_show_addr(c, &info);
     true
 }
 
@@ -2831,6 +2865,9 @@ pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -
     }
     if streq(p.cmd, &CMD_IP) {
         return cmd_ip(&c);
+    }
+    if cmd_is(p.cmd, &CMD_IFCONFIG) || cmd_is(p.cmd, &CMD_IPCONFIG) {
+        return cmd_ifconfig(&c);
     }
     if cmd_is(p.cmd, &CMD_LSDEV) {
         return cmd_lsdev(&c);
