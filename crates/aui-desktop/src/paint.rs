@@ -1,47 +1,92 @@
-//! 桌面绘制：壁纸、顶栏、桌面图标、窗口与六个内置应用、启动器、控制中心、右键菜单、指针。
+//! AUI 桌面绘制：逐项对齐 `crates/host-ui/ui` 当前 Slint 原型。
 //!
-//! 所有绘制都经由 [`ClipTarget`] 裁剪到调用方给的脏矩形；构件优先用 `aui-shell` /
-//! `aui-widgets` 的既有控件（`dock_button`、`window_frame`、`window_dot`、`sidebar_row`、
-//! `file_row`、`segmented3`、`breadcrumb`），其余用常量矩形与 `draw_text` 拼装。
+//! 约定：所有 `rgb(token)` 是不透明绘制色（`0xFFRRGGBB`）；需要半透明叠色时用
+//! `argb(alpha, token)` 走 [`PixelTarget::blend_span`]。窗口正文通过 [`RoundClip`]
+//! 裁到圆角内区，面板/菜单/卡片用扫描线圆角（整数 isqrt，无浮点、无堆分配）。
 
-use aui_core::{Anim, PixelTarget, Point, Px, Rect};
-use aui_render::TextStyle;
-use aui_text::Metrics;
-use aui_widgets::theme::color as tc;
+use aui_core::{PixelTarget, Rect};
+use aui_text::glyph_rows;
 
-use crate::apps::{EditorState, IconSize, SortKey, FILE_DIRS, ICONS, ICON_COUNT};
-use crate::{
-    accent_rgba, fmt_uptime, mix, on_accent, rect, rect_intersect, rgb, App, ClipTarget, Desktop,
-    ACCENTS, ACCENT_NAMES, APP_COUNT, CALC_KEYS, DOCK_SLOTS, FILES_SIDEBAR_W, SETTINGS_SIDEBAR_W,
-    TOPBAR_H, WALLPAPER_NAMES, WINDOW_TITLEBAR_H,
-};
+use crate::apps::FileDir;
+use crate::*;
 
-// 主题 token（24 位）提升为不透明 32 位，与 aui-widgets::theme 同值。
-const C_BG0: u32 = rgb(tc::BG0);
-const C_BG1: u32 = rgb(tc::BG1);
-const C_BG2: u32 = rgb(tc::BG2);
-const C_BG3: u32 = rgb(tc::BG3);
-const C_LINE: u32 = rgb(tc::LINE);
-const C_CARD: u32 = rgb(tc::CARD);
-const C_DIVIDER: u32 = rgb(tc::DIVIDER);
-const C_BTN: u32 = rgb(tc::BTN);
-const C_TX: u32 = rgb(tc::TX);
-const C_TX2: u32 = rgb(tc::TX2);
-const C_TX3: u32 = rgb(tc::TX3);
-const C_WARN: u32 = rgb(tc::WARN);
+// 与 host-ui theme.slint 同值的 32 位绘制色。
+const C_BG0: u32 = rgb(T_BG0);
+const C_BG1: u32 = rgb(T_BG1);
+const C_BG2: u32 = rgb(T_BG2);
+const C_BG3: u32 = rgb(T_BG3);
+const C_LINE: u32 = rgb(T_LINE);
+const C_LINE_FOCUS: u32 = rgb(T_LINE_FOCUS);
+const C_CARD: u32 = rgb(T_CARD);
+const C_TILE: u32 = rgb(T_TILE);
+const C_BTN: u32 = rgb(T_BTN);
+const C_BTN_HOVER: u32 = rgb(T_BTN_HOVER);
+const C_DIVIDER: u32 = rgb(T_DIVIDER);
+const C_TX: u32 = rgb(T_TX);
+const C_TX2: u32 = rgb(T_TX2);
+const C_TX3: u32 = rgb(T_TX3);
+const C_WARN: u32 = rgb(T_WARN);
+const C_GLASS_INK: u32 = rgb(T_GLASS_INK);
+const C_TERM_BG: u32 = rgb(T_TERM_BG);
+const C_TERM_TX: u32 = rgb(0xDC_E6_F5);
+const C_TERM_DIM: u32 = rgb(0x7E_8D_A8);
+const C_EDITOR_BG: u32 = rgb(T_EDITOR_BG);
+const C_EDITOR_TX: u32 = rgb(T_EDITOR_INK);
 const C_WHITE: u32 = 0xFFFF_FFFF;
-const C_BLACK: u32 = 0xFF07_0A11;
-const C_TERM_BG: u32 = 0xFF07_0A10;
-const C_SCRIM: u32 = 0xFF08_0B14;
-const C_CLOSE: u32 = 0xFFE0_5F5A;
-const C_MIN: u32 = 0xFFF2_B04C;
-const C_MAX: u32 = 0xFF3D_D67C;
+const C_CLOSE: u32 = rgb(0xFF_5F_57);
+const C_MIN: u32 = rgb(0xFE_BC_2E);
+const C_MAX: u32 = rgb(0x28_C8_40);
+const C_RED_LINE: u32 = rgb(0xE5_48_4D);
+const C_GREEN: u32 = rgb(0x34_D3_99);
+const C_MINT: u32 = rgb(0x7F_F3_E1);
+
+const WALLPAPER_RAW: &[u8; 3_072_000] = include_bytes!("../assets/wallpaper-1280x800.rgb");
 
 // ---------------------------------------------------------------------------
-// 基础绘制
+// 基础数学 / 矩形填充
 // ---------------------------------------------------------------------------
 
-fn fill<T: PixelTarget>(t: &mut T, r: Rect, rgba: u32) {
+fn isqrt(n: u32) -> u32 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u32 << (32 - n.leading_zeros()).div_ceil(2);
+    loop {
+        let y = (x + n / x) >> 1;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
+
+fn corner_inset(rad: u16, row: u16, h: u16) -> u16 {
+    if rad == 0 || h == 0 || row >= h {
+        return 0;
+    }
+    let k = row.min(h - 1 - row);
+    if k >= rad {
+        return 0;
+    }
+    let r = rad as u32;
+    let d2 = 2 * r - 2 * k as u32 - 1;
+    let q = 4 * r * r - d2 * d2;
+    let s = isqrt(q);
+    (((2 * r - s).div_ceil(2)) as u16).min(rad)
+}
+
+fn row_span(r: Rect, rad: u16, y: u16) -> Option<(u16, u16)> {
+    if y < r.origin.y.0 || y >= r.origin.y.0.saturating_add(r.h.0) || r.w.0 == 0 {
+        return None;
+    }
+    let ins = corner_inset(rad, y - r.origin.y.0, r.h.0).min(r.w.0 / 2);
+    Some((
+        r.origin.x.0.saturating_add(ins),
+        r.origin.x.0.saturating_add(r.w.0).saturating_sub(ins),
+    ))
+}
+
+fn fill_rect<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
     if r.w.0 == 0 || r.h.0 == 0 {
         return;
     }
@@ -51,121 +96,1324 @@ fn fill<T: PixelTarget>(t: &mut T, r: Rect, rgba: u32) {
     let y1 = y0.saturating_add(r.h.0);
     let mut y = y0;
     while y < y1 {
-        t.fill_span(y, x0, x1, rgba);
+        t.fill_span(y, x0, x1, color);
         y += 1;
     }
 }
 
-fn stroke<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
-    if r.w.0 < 2 || r.h.0 < 2 {
+fn blend_rect<T: PixelTarget>(t: &mut T, r: Rect, argb: u32) {
+    if r.w.0 == 0 || r.h.0 == 0 {
         return;
     }
     let x0 = r.origin.x.0;
+    let x1 = x0.saturating_add(r.w.0);
     let y0 = r.origin.y.0;
-    let x1 = x0 + r.w.0;
-    let y1 = y0 + r.h.0;
-    fill(t, rect(x0, y0, r.w.0, 1), color);
-    fill(t, rect(x0, y1 - 1, r.w.0, 1), color);
-    fill(t, rect(x0, y0, 1, r.h.0), color);
-    fill(t, rect(x1 - 1, y0, 1, r.h.0), color);
+    let y1 = y0.saturating_add(r.h.0);
+    let mut y = y0;
+    while y < y1 {
+        t.blend_span(y, x0, x1, argb);
+        y += 1;
+    }
 }
 
-fn stroke2<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
-    if r.w.0 < 4 || r.h.0 < 4 {
-        stroke(t, r, color);
+fn paint_rect<T: PixelTarget>(t: &mut T, r: Rect, color: u32, blend: bool) {
+    if blend {
+        blend_rect(t, r, color);
+    } else {
+        fill_rect(t, r, 0xFF00_0000 | (color & 0x00FF_FFFF));
+    }
+}
+
+fn fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
+    let y0 = r.origin.y.0;
+    let y1 = y0.saturating_add(r.h.0);
+    let mut y = y0;
+    while y < y1 {
+        if let Some((a, b)) = row_span(r, rad, y) {
+            if b > a {
+                t.fill_span(y, a, b, color);
+            }
+        }
+        y += 1;
+    }
+}
+
+fn blend_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, argb_c: u32) {
+    let y0 = r.origin.y.0;
+    let y1 = y0.saturating_add(r.h.0);
+    let mut y = y0;
+    while y < y1 {
+        if let Some((a, b)) = row_span(r, rad, y) {
+            if b > a {
+                t.blend_span(y, a, b, argb_c);
+            }
+        }
+        y += 1;
+    }
+}
+
+fn round_rect<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32, blend: bool) {
+    if blend {
+        blend_round(t, r, rad, color);
+    } else {
+        fill_round(t, r, rad, 0xFF00_0000 | (color & 0x00FF_FFFF));
+    }
+}
+
+/// 圆角描边环（1px 或任意粗）：只画环带，不覆盖内部。
+fn stroke_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, thick: u16, color: u32, blend: bool) {
+    if r.w.0 == 0 || r.h.0 == 0 || thick == 0 {
         return;
     }
-    stroke(t, r, color);
-    stroke(
-        t,
-        rect(r.origin.x.0 + 1, r.origin.y.0 + 1, r.w.0 - 2, r.h.0 - 2),
-        color,
-    );
-}
-
-fn text<T: PixelTarget>(t: &mut T, s: &str, x: u16, y: u16, fg: u32, bg: Option<u32>) {
-    let style = match bg {
-        Some(b) => TextStyle::with_bg(fg, b),
-        None => TextStyle::fg(fg),
+    let inner = Rect {
+        origin: aui_core::Point {
+            x: aui_core::Px(r.origin.x.0.saturating_add(thick)),
+            y: aui_core::Px(r.origin.y.0.saturating_add(thick)),
+        },
+        w: aui_core::Px(r.w.0.saturating_sub(thick * 2)),
+        h: aui_core::Px(r.h.0.saturating_sub(thick * 2)),
     };
-    let _ = aui_render::draw_text(t, s, Point { x: Px(x), y: Px(y) }, style);
+    let irad = rad.saturating_sub(thick);
+    let y1 = r.origin.y.0.saturating_add(r.h.0);
+    let mut y = r.origin.y.0;
+    while y < y1 {
+        let Some((oa, ob)) = row_span(r, rad, y) else {
+            y += 1;
+            continue;
+        };
+        let isp = if inner.w.0 > 0 && inner.h.0 > 0 {
+            row_span(inner, irad, y)
+        } else {
+            None
+        };
+        match isp {
+            Some((ia, ib)) if ib > ia => {
+                if ia > oa {
+                    paint_rect(t, rect(oa, y, ia - oa, 1), color, blend);
+                }
+                if ob > ib {
+                    paint_rect(t, rect(ib, y, ob - ib, 1), color, blend);
+                }
+            }
+            _ => paint_rect(t, rect(oa, y, ob.saturating_sub(oa), 1), color, blend),
+        }
+        y += 1;
+    }
 }
 
-fn text_w(s: &str) -> u16 {
-    aui_text::line_width(s, Metrics::DEFAULT).0
+fn fill_circle<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, color: u32) {
+    let rr = r as i32;
+    let mut dy = -rr;
+    while dy <= rr {
+        let half = isqrt((r as u32 * r as u32).saturating_sub((dy * dy) as u32)) as i32;
+        let yy = cy as i32 + dy;
+        let x0 = (cx as i32 - half).max(0) as u16;
+        let x1 = (cx as i32 + half + 1).max(0) as u16;
+        if yy >= 0 && x1 > x0 {
+            t.fill_span(yy as u16, x0, x1, 0xFF00_0000 | (color & 0x00FF_FFFF));
+        }
+        dy += 1;
+    }
 }
 
-fn text_center<T: PixelTarget>(t: &mut T, s: &str, cx: u16, y: u16, fg: u32, bg: Option<u32>) {
-    let w = text_w(s);
-    text(t, s, cx.saturating_sub(w / 2), y, fg, bg);
+fn blend_circle<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, argb_c: u32) {
+    let rr = r as i32;
+    let mut dy = -rr;
+    while dy <= rr {
+        let half = isqrt((r as u32 * r as u32).saturating_sub((dy * dy) as u32)) as i32;
+        let yy = cy as i32 + dy;
+        let x0 = (cx as i32 - half).max(0) as u16;
+        let x1 = (cx as i32 + half + 1).max(0) as u16;
+        if yy >= 0 && x1 > x0 {
+            t.blend_span(yy as u16, x0, x1, argb_c);
+        }
+        dy += 1;
+    }
 }
 
-fn text_right<T: PixelTarget>(t: &mut T, s: &str, right: u16, y: u16, fg: u32, bg: Option<u32>) {
-    let w = text_w(s);
-    text(t, s, right.saturating_sub(w), y, fg, bg);
+fn stroke_circle<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, thick: u16, color: u32) {
+    let rr = rect(
+        cx.saturating_sub(r),
+        cy.saturating_sub(r),
+        r * 2 + 1,
+        r * 2 + 1,
+    );
+    stroke_round(t, rr, r, thick, color, false);
 }
 
-fn apply<T: PixelTarget>(t: &mut T, r: &aui_widgets::Rendered) {
-    let _ = aui_render::execute(t, r.cmds());
+#[allow(clippy::too_many_arguments)]
+fn line_px<T: PixelTarget>(
+    t: &mut T,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thick: u16,
+    color: u32,
+    blend: bool,
+) {
+    let dx = (x1 - x0).abs();
+    let dy = (y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx - dy;
+    let mut x = x0;
+    let mut y = y0;
+    let half = (thick / 2) as i32;
+    loop {
+        let rx0 = (x - half).max(0) as u16;
+        let ry0 = (y - half).max(0) as u16;
+        paint_rect(t, rect(rx0, ry0, thick, thick), color, blend);
+        if x == x1 && y == y1 {
+            break;
+        }
+        let e2 = err * 2;
+        if e2 > -dy {
+            err -= dy;
+            x += sx;
+        }
+        if e2 < dx {
+            err += dx;
+            y += sy;
+        }
+    }
 }
 
-fn dec(v: u32, out: &mut [u8]) -> usize {
-    let mut tmp = [0u8; 10];
-    let mut i = 10usize;
-    let mut x = v;
+// ---------------------------------------------------------------------------
+// 圆角裁剪目标（把窗口正文裁到圆角内区）
+// ---------------------------------------------------------------------------
+
+struct RoundClip<'a, T: PixelTarget> {
+    inner: &'a mut T,
+    r: Rect,
+    rad: u16,
+}
+
+impl<'a, T: PixelTarget> RoundClip<'a, T> {
+    fn new(inner: &'a mut T, r: Rect, rad: u16) -> Self {
+        RoundClip { inner, r, rad }
+    }
+
+    fn clamp(&self, y: u16, x0: u16, x1: u16) -> Option<(u16, u16)> {
+        let (a, b) = row_span(self.r, self.rad, y)?;
+        let lo = x0.max(a);
+        let hi = x1.min(b);
+        if hi > lo {
+            Some((lo, hi))
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: PixelTarget> PixelTarget for RoundClip<'_, T> {
+    fn size(&self) -> (aui_core::Px, aui_core::Px) {
+        self.inner.size()
+    }
+
+    fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
+        if let Some((a, b)) = self.clamp(y, x0, x1) {
+            self.inner.fill_span(y, a, b, rgba);
+        }
+    }
+
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb_c: u32) {
+        if let Some((a, b)) = self.clamp(y, x0, x1) {
+            self.inner.blend_span(y, a, b, argb_c);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 文本（4bit alpha 字形 × 整数 scale，带 alpha 混合）
+// ---------------------------------------------------------------------------
+
+fn glyph_char(c: char) -> char {
+    match c {
+        '×' => 'x',
+        '÷' => '/',
+        '−' => '-',
+        '·' => '.',
+        '—' => '-',
+        '…' => '.',
+        '°' => 'o',
+        '“' | '”' => '"',
+        '‘' | '’' => '\'',
+        '→' => '>',
+        _ => c,
+    }
+}
+
+fn char_w(c: char) -> u16 {
+    let c = glyph_char(c);
+    glyph_rows(c).map_or(8, |g| g.width() as u16)
+}
+
+fn text_w(s: &str, scale: u16) -> u16 {
+    let mut w = 0u32;
+    for c in s.chars() {
+        w += char_w(c) as u32 * scale as u32;
+    }
+    w.min(u16::MAX as u32) as u16
+}
+
+fn draw_text<T: PixelTarget>(t: &mut T, x: u16, y: u16, s: &str, color: u32, scale: u16) {
+    draw_text_clipped(t, x, y, s, color, scale, None)
+}
+
+fn draw_text_clipped<T: PixelTarget>(
+    t: &mut T,
+    x: u16,
+    y: u16,
+    s: &str,
+    color: u32,
+    scale: u16,
+    max_x: Option<u16>,
+) {
+    let base_a = {
+        let a = (color >> 24) & 0xFF;
+        if a == 0 {
+            255
+        } else {
+            a
+        }
+    };
+    let rgb_c = color & 0x00FF_FFFF;
+    let mut cx = x as u32;
+    let limit = max_x.map(|m| m as u32).unwrap_or(u32::MAX);
+    for ch in s.chars() {
+        let ch = glyph_char(ch);
+        let Some(rows) = glyph_rows(ch) else {
+            cx += 8 * scale as u32;
+            continue;
+        };
+        let w = rows.width() as u16;
+        let mut row = 0u16;
+        while row < 16 {
+            let mut col = 0u16;
+            while col < w {
+                let a4 = rows.alpha(row as usize, col as u8);
+                let mut col2 = col + 1;
+                while col2 < w && rows.alpha(row as usize, col2 as u8) == a4 {
+                    col2 += 1;
+                }
+                if a4 > 0 {
+                    let sx0 = cx + col as u32 * scale as u32;
+                    let mut sx1 = cx + col2 as u32 * scale as u32;
+                    if sx0 < limit {
+                        if sx1 > limit {
+                            sx1 = limit;
+                        }
+                        if sx1 > sx0 {
+                            let ga = (a4 as u32 * 17 + 8).min(255);
+                            let a = (ga * base_a + 127) / 255;
+                            let argb_c = (a << 24) | rgb_c;
+                            let yy = y as u32 + row as u32 * scale as u32;
+                            let mut sy = 0u16;
+                            while sy < scale {
+                                let py = (yy + sy as u32).min(u16::MAX as u32) as u16;
+                                t.blend_span(py, sx0 as u16, sx1 as u16, argb_c);
+                                sy += 1;
+                            }
+                        }
+                    }
+                }
+                col = col2;
+            }
+            row += 1;
+        }
+        cx += w as u32 * scale as u32;
+        if cx >= limit {
+            return;
+        }
+    }
+}
+
+fn draw_text_right<T: PixelTarget>(t: &mut T, right: u16, y: u16, s: &str, color: u32, scale: u16) {
+    let w = text_w(s, scale);
+    draw_text(t, right.saturating_sub(w), y, s, color, scale);
+}
+
+fn draw_text_center<T: PixelTarget>(t: &mut T, cx: u16, y: u16, s: &str, color: u32, scale: u16) {
+    let w = text_w(s, scale);
+    draw_text(t, cx.saturating_sub(w / 2), y, s, color, scale);
+}
+
+fn fmt_u32(mut v: u32, out: &mut [u8; 12]) -> &str {
+    let mut i = 12usize;
     loop {
         i -= 1;
-        tmp[i] = b'0' + (x % 10) as u8;
-        x /= 10;
-        if x == 0 {
+        out[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 || i == 0 {
             break;
         }
     }
-    let n = (10 - i).min(out.len());
-    out[..n].copy_from_slice(&tmp[i..i + n]);
-    n
+    core::str::from_utf8(&out[i..]).unwrap_or("")
 }
 
-fn dec_str(v: u32, out: &mut [u8; 12]) -> &str {
-    let mut n = dec(v, out);
-    if n == 0 {
-        out[0] = b'0';
-        n = 1;
-    }
-    core::str::from_utf8(&out[..n]).unwrap_or("0")
-}
-
-fn join_into<'a>(buf: &'a mut [u8; 96], parts: &[&str]) -> &'a str {
-    let mut n = 0usize;
-    for p in parts {
-        let b = p.as_bytes();
-        let c = b.len().min(96 - n);
-        buf[n..n + c].copy_from_slice(&b[..c]);
-        n += c;
-    }
-    core::str::from_utf8(&buf[..n]).unwrap_or("")
-}
-
-fn dims_str(buf: &mut [u8; 24], w: u16, h: u16) -> &str {
-    let mut n = dec(w as u32, &mut buf[..8]);
-    for &b in " × ".as_bytes() {
-        if n < 24 {
-            buf[n] = b;
-            n += 1;
+fn fmt_i64(mut v: i64, out: &mut [u8; 24]) -> &str {
+    let neg = v < 0;
+    let mut mag = if neg {
+        (-(v as i128)) as u128
+    } else {
+        v as u128
+    };
+    let mut i = 24usize;
+    loop {
+        i -= 1;
+        out[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 || i == 0 {
+            break;
         }
     }
-    n += dec(h as u32, &mut buf[n..]);
-    core::str::from_utf8(&buf[..n]).unwrap_or("")
+    if neg && i > 0 {
+        i -= 1;
+        out[i] = b'-';
+    }
+    v = 0;
+    let _ = v;
+    core::str::from_utf8(&out[i..]).unwrap_or("")
 }
 
-fn app_desc(app: App) -> &'static str {
-    match app {
-        App::Files => "演示目录",
-        App::Terminal => "auish 演示",
-        App::Settings => "外观 — 桌面 — 系统",
-        App::Calculator => "aui-calc",
-        App::Editor => "待办.txt",
-        App::About => "关于本机",
+// ---------------------------------------------------------------------------
+// 玻璃面板 / 阴影
+// ---------------------------------------------------------------------------
+
+/// 弹层缓动用的纵向平移绘制目标（把 y 偏移 `dy` 像素再写回底层）。
+struct TranslateTarget<'a, T: PixelTarget> {
+    inner: &'a mut T,
+    dy: u16,
+}
+
+impl<'a, T: PixelTarget> TranslateTarget<'a, T> {
+    fn new(inner: &'a mut T, dy: u16) -> Self {
+        TranslateTarget { inner, dy }
+    }
+}
+
+impl<T: PixelTarget> PixelTarget for TranslateTarget<'_, T> {
+    fn size(&self) -> (aui_core::Px, aui_core::Px) {
+        self.inner.size()
+    }
+
+    fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
+        self.inner
+            .fill_span(y.saturating_add(self.dy), x0, x1, rgba);
+    }
+
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
+        self.inner
+            .blend_span(y.saturating_add(self.dy), x0, x1, argb);
+    }
+}
+
+fn glass_panel<T: PixelTarget>(t: &mut T, r: Rect, glass_argb: u32, corner: u16) {
+    if r.w.0 < 4 || r.h.0 < 4 {
+        return;
+    }
+    // 投影（host-ui blur 40 / y 18 / #00000061，多层圆角近似）。
+    let l1 = rect(
+        r.origin.x.0.saturating_sub(8),
+        r.origin.y.0.saturating_add(10),
+        r.w.0.saturating_add(16),
+        r.h.0.saturating_add(16),
+    );
+    blend_round(t, l1, corner + 8, argb(0x1C, 0x000000));
+    let l2 = rect(
+        r.origin.x.0.saturating_sub(4),
+        r.origin.y.0.saturating_add(7),
+        r.w.0.saturating_add(8),
+        r.h.0.saturating_add(10),
+    );
+    blend_round(t, l2, corner + 4, argb(0x24, 0x000000));
+    // 玻璃底。
+    blend_round(t, r, corner, glass_argb);
+    // 顶部白渐变（#FFFFFF33 → #FFFFFF1A）。
+    let y0 = r.origin.y.0;
+    let y1 = y0.saturating_add(r.h.0);
+    let hh = r.h.0.max(1) as u32;
+    let mut y = y0;
+    while y < y1 {
+        if let Some((a, b)) = row_span(r, corner, y) {
+            if b > a {
+                let dy = (y - y0) as u32;
+                let alpha = 0x33 - (0x33 - 0x1A) * dy / hh;
+                t.blend_span(y, a, b, (alpha << 24) | 0x00FF_FFFF);
+            }
+        }
+        y += 1;
+    }
+    // 1px 高光描边 #FFFFFF38。
+    stroke_round(t, r, corner, 1, argb(0x38, 0xFFFFFF), true);
+    // 顶部内高光边：x=corner, y=1, w-2corner，中间亮两侧淡。
+    if r.h.0 > 3 && r.w.0 > corner * 2 + 4 {
+        let x0 = r.origin.x.0 + corner;
+        let w = r.w.0 - corner * 2;
+        let y = r.origin.y.0 + 1;
+        let seg = w / 4;
+        blend_rect(t, rect(x0, y, seg, 1), argb(0x22, 0xFFFFFF));
+        blend_rect(t, rect(x0 + seg, y, w - seg * 2, 1), argb(0x99, 0xFFFFFF));
+        blend_rect(t, rect(x0 + w - seg, y, seg, 1), argb(0x22, 0xFFFFFF));
+    }
+}
+
+fn window_shadow<T: PixelTarget>(t: &mut T, wr: Rect, focused: bool) {
+    let a_outer = if focused { 0x16 } else { 0x0D };
+    let a_inner = if focused { 0x22 } else { 0x15 };
+    let l1 = rect(
+        wr.origin.x.0.saturating_sub(10),
+        wr.origin.y.0.saturating_add(10),
+        wr.w.0.saturating_add(20),
+        wr.h.0.saturating_add(20),
+    );
+    blend_round(t, l1, WINDOW_RADIUS + 10, argb(a_outer, 0x000000));
+    let l2 = rect(
+        wr.origin.x.0.saturating_sub(4),
+        wr.origin.y.0.saturating_add(7),
+        wr.w.0.saturating_add(8),
+        wr.h.0.saturating_add(11),
+    );
+    blend_round(t, l2, WINDOW_RADIUS + 4, argb(a_inner, 0x000000));
+}
+
+// ---------------------------------------------------------------------------
+// 壁纸 / 水印
+// ---------------------------------------------------------------------------
+
+fn raw_pixel(x: u16, y: u16) -> u32 {
+    let xx = x.min(1279) as usize;
+    let yy = y.min(799) as usize;
+    let i = (yy * 1280 + xx) * 3;
+    ((WALLPAPER_RAW[i] as u32) << 16)
+        | ((WALLPAPER_RAW[i + 1] as u32) << 8)
+        | WALLPAPER_RAW[i + 2] as u32
+}
+
+fn grad_color(stops: &[(u16, u32)], t: u16) -> u32 {
+    let tt = t.min(1000);
+    let mut i = 0usize;
+    while i + 1 < stops.len() {
+        let (p0, c0) = stops[i];
+        let (p1, c1) = stops[i + 1];
+        if tt <= p1 {
+            let span = (p1 - p0).max(1) as u32;
+            let pct = ((tt.saturating_sub(p0) as u32 * 100) / span).min(100) as u16;
+            return mix(c0, c1, pct);
+        }
+        i += 1;
+    }
+    stops.last().map_or(0, |s| s.1)
+}
+
+fn wallpaper_stops(wp: usize) -> &'static [(u16, u32)] {
+    match wp {
+        1 => &[(0, 0xF2_B3_6B), (500, 0xD9_77_7A), (1000, 0x41_50_7E)],
+        2 => &[(0, 0xBF_E3_F5), (550, 0x4F_9B_D1), (1000, 0x1B_4F_86)],
+        3 => &[(0, 0x2F_6B_4A), (1000, 0x17_3A_2C)],
+        4 => &[(0, 0x0B_10_30), (700, 0x3B_2A_77), (1000, 0xC7_6A_9A)],
+        5 => &[(0, 0xF3_D9_A8), (1000, 0xD4_9A_5C)],
+        _ => &[(0, 0x0E_12_1A), (1000, 0x07_0A_11)],
+    }
+}
+
+fn paint_wallpaper<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let (w, h) = d.screen();
+    let wp = d.wallpaper as usize;
+    if wp == 0 {
+        let mut y = 0u16;
+        while y < h {
+            let sy = ((y as u32 * 800) / h.max(1) as u32).min(799) as u16;
+            let mut x = 0u16;
+            while x < w {
+                let sx = ((x as u32 * 1280) / w.max(1) as u32).min(1279) as u16;
+                let c = rgb(raw_pixel(sx, sy));
+                let x1 = (x + 4).min(w);
+                let y1 = (y + 2).min(h);
+                let mut yy = y;
+                while yy < y1 {
+                    t.fill_span(yy, x, x1, c);
+                    yy += 1;
+                }
+                x += 4;
+            }
+            y += 2;
+        }
+        return;
+    }
+    let stops = wallpaper_stops(wp);
+    if wp == 3 || wp == 5 {
+        let slant: i32 = if wp == 3 { 360 } else { 176 };
+        let mut y = 0u16;
+        while y < h {
+            let mut x = 0u16;
+            while x < w {
+                let mut tt =
+                    y as i32 * 1000 + (w as i32 / 2 - x as i32) * slant * 1000 / h.max(1) as i32;
+                tt = tt.clamp(0, 1000);
+                let c = rgb(grad_color(stops, tt as u16));
+                let x1 = (x + 8).min(w);
+                let y1 = (y + 2).min(h);
+                let mut yy = y;
+                while yy < y1 {
+                    t.fill_span(yy, x, x1, c);
+                    yy += 1;
+                }
+                x += 8;
+            }
+            y += 2;
+        }
+    } else {
+        let mut y = 0u16;
+        while y < h {
+            let tt = ((y as u32 * 1000) / h.max(1) as u32) as u16;
+            t.fill_span(y, 0, w, rgb(grad_color(stops, tt)));
+            y += 1;
+        }
+    }
+}
+
+fn paint_watermark<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let (w, h) = d.screen();
+    let work_h = h.saturating_sub(BAR_H);
+    let s = "aurora";
+    let scale = 6u16;
+    let tw = text_w(s, scale);
+    let x = w.saturating_sub(40).saturating_sub(tw);
+    let y = work_h.saturating_sub(210);
+    draw_text(t, x, y, s, argb(0x14, 0x2D_D4_BF), scale);
+}
+
+// ---------------------------------------------------------------------------
+// 自绘线性图标（24×24 视框）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+enum Icon {
+    Computer,
+    Folder,
+    Terminal,
+    Trash,
+    FileText,
+    Monitor,
+    Globe,
+    Edit,
+    Image,
+    Gear,
+    Grid,
+    Wifi,
+    Volume,
+    Battery,
+    Sliders,
+    Bell,
+    Sun,
+    Moon,
+    Bluetooth,
+    Airplane,
+    Info,
+    Calendar,
+    Music,
+    Camera,
+    Mail,
+    Map,
+    Store,
+    Shield,
+    Disk,
+    Accessibility,
+    Power,
+    Search,
+    Download,
+    Back,
+    Forward,
+    Up,
+    More,
+    Check,
+    ChevronRight,
+    ChevronDown,
+    ChevronUp,
+    Save,
+    Undo,
+    Redo,
+    Desktop,
+    Usb,
+    Network,
+    Drive,
+    Calculator,
+    Dot,
+    CloseGlyph,
+    MinGlyph,
+    MaxGlyph,
+}
+
+struct Pen {
+    x: u16,
+    y: u16,
+    s: u16,
+    color: u32,
+    blend: bool,
+}
+
+impl Pen {
+    fn new(r: Rect, color: u32, blend: bool) -> Self {
+        let s = r.w.0.min(r.h.0);
+        Pen {
+            x: r.origin.x.0 + (r.w.0.saturating_sub(s)) / 2,
+            y: r.origin.y.0 + (r.h.0.saturating_sub(s)) / 2,
+            s,
+            color,
+            blend,
+        }
+    }
+
+    fn d(&self, v: u16) -> u16 {
+        (v as u32 * self.s as u32 / 24) as u16
+    }
+
+    fn mx(&self, v: u16) -> u16 {
+        self.x + self.d(v)
+    }
+
+    fn my(&self, v: u16) -> u16 {
+        self.y + self.d(v)
+    }
+
+    fn t(&self, v: u16) -> u16 {
+        (((v as u32 * self.s as u32 + 12) / 24).max(1)) as u16
+    }
+
+    fn fr<T: PixelTarget>(&self, t: &mut T, vx: u16, vy: u16, vw: u16, vh: u16) {
+        let x0 = self.mx(vx);
+        let y0 = self.my(vy);
+        let x1 = self.mx(vx + vw).max(x0 + 1);
+        let y1 = self.my(vy + vh).max(y0 + 1);
+        paint_rect(t, rect(x0, y0, x1 - x0, y1 - y0), self.color, self.blend);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rr<T: PixelTarget>(
+        &self,
+        t: &mut T,
+        vx: u16,
+        vy: u16,
+        vw: u16,
+        vh: u16,
+        vr: u16,
+        stroke: bool,
+    ) {
+        let r = rect(
+            self.mx(vx),
+            self.my(vy),
+            self.d(vw).max(1),
+            self.d(vh).max(1),
+        );
+        let rad = self.d(vr);
+        if stroke {
+            stroke_round(t, r, rad, self.t(1).max(1), self.color, self.blend);
+        } else {
+            round_rect(t, r, rad, self.color, self.blend);
+        }
+    }
+
+    fn ln<T: PixelTarget>(&self, t: &mut T, vx0: u16, vy0: u16, vx1: u16, vy1: u16, vt: u16) {
+        line_px(
+            t,
+            self.mx(vx0) as i32,
+            self.my(vy0) as i32,
+            self.mx(vx1) as i32,
+            self.my(vy1) as i32,
+            self.t(vt).max(1),
+            self.color,
+            self.blend,
+        );
+    }
+
+    fn dot<T: PixelTarget>(&self, t: &mut T, vx: u16, vy: u16, vr: u16) {
+        let cx = self.mx(vx);
+        let cy = self.my(vy);
+        let rad = self.d(vr).max(1);
+        if self.blend {
+            blend_circle(t, cx, cy, rad, self.color);
+        } else {
+            fill_circle(t, cx, cy, rad, self.color);
+        }
+    }
+
+    fn ring<T: PixelTarget>(&self, t: &mut T, vx: u16, vy: u16, vr: u16, vt: u16) {
+        let cx = self.mx(vx);
+        let cy = self.my(vy);
+        let rad = self.d(vr).max(1);
+        let rr = rect(
+            cx.saturating_sub(rad),
+            cy.saturating_sub(rad),
+            rad * 2 + 1,
+            rad * 2 + 1,
+        );
+        stroke_round(t, rr, rad, self.t(vt).max(1), self.color, self.blend);
+    }
+
+    fn arc_upper<T: PixelTarget>(&self, t: &mut T, cx: u16, cy: u16, r: u16, span: u16, vt: u16) {
+        let rp = (r as u32 * self.s as u32 / 24).max(1) as i32;
+        let dxm = rp * span as i32 / 100;
+        let mut prev: Option<(i32, i32)> = None;
+        let cxp = self.mx(cx) as i32;
+        let cyp = self.my(cy) as i32;
+        for k in 0..=12 {
+            let dx = -dxm + 2 * dxm * k / 12;
+            let q = (rp * rp - dx * dx).max(0);
+            let dy = -(isqrt(q as u32) as i32);
+            let (px, py) = (cxp + dx, cyp + dy);
+            if let Some((qx, qy)) = prev {
+                line_px(t, qx, qy, px, py, self.t(vt).max(1), self.color, self.blend);
+            }
+            prev = Some((px, py));
+        }
+    }
+
+    fn arc_right<T: PixelTarget>(&self, t: &mut T, cx: u16, cy: u16, r: u16, span: u16, vt: u16) {
+        let rp = (r as u32 * self.s as u32 / 24).max(1) as i32;
+        let dym = rp * span as i32 / 100;
+        let mut prev: Option<(i32, i32)> = None;
+        let cxp = self.mx(cx) as i32;
+        let cyp = self.my(cy) as i32;
+        for k in 0..=10 {
+            let dy = -dym + 2 * dym * k / 10;
+            let q = (rp * rp - dy * dy).max(0);
+            let dx = isqrt(q as u32) as i32;
+            let (px, py) = (cxp + dx, cyp + dy);
+            if let Some((qx, qy)) = prev {
+                line_px(t, qx, qy, px, py, self.t(vt).max(1), self.color, self.blend);
+            }
+            prev = Some((px, py));
+        }
+    }
+}
+
+fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, blend: bool) {
+    if matches!(icon, Icon::Network) {
+        draw_icon(t, r, Icon::Globe, color, blend);
+        return;
+    }
+    let p = Pen::new(r, color, blend);
+    match icon {
+        Icon::Folder => {
+            p.ln(t, 3, 7, 10, 7, 1);
+            p.ln(t, 10, 7, 12, 9, 1);
+            p.ln(t, 12, 9, 21, 9, 1);
+            p.ln(t, 21, 9, 21, 19, 1);
+            p.ln(t, 21, 19, 3, 19, 1);
+            p.ln(t, 3, 19, 3, 7, 1);
+        }
+        Icon::Computer => {
+            p.rr(t, 2, 4, 20, 13, 2, true);
+            p.ln(t, 12, 17, 12, 20, 1);
+            p.ln(t, 8, 20, 16, 20, 1);
+            p.fr(t, 5, 7, 14, 7);
+        }
+        Icon::Terminal => {
+            p.rr(t, 2, 3, 20, 18, 3, true);
+            p.ln(t, 6, 8, 10, 12, 1);
+            p.ln(t, 10, 12, 6, 16, 1);
+            p.ln(t, 12, 16, 18, 16, 1);
+        }
+        Icon::Trash => {
+            p.ln(t, 4, 7, 20, 7, 1);
+            p.ln(t, 9, 4, 15, 4, 1);
+            p.ln(t, 6, 7, 7, 20, 1);
+            p.ln(t, 18, 7, 17, 20, 1);
+            p.ln(t, 7, 20, 17, 20, 1);
+            p.ln(t, 10, 11, 10, 16, 1);
+            p.ln(t, 14, 11, 14, 16, 1);
+        }
+        Icon::FileText => {
+            p.ln(t, 5, 3, 15, 3, 1);
+            p.ln(t, 15, 3, 19, 7, 1);
+            p.ln(t, 19, 7, 19, 21, 1);
+            p.ln(t, 19, 21, 5, 21, 1);
+            p.ln(t, 5, 21, 5, 3, 1);
+            p.ln(t, 15, 3, 15, 7, 1);
+            p.ln(t, 15, 7, 19, 7, 1);
+            p.ln(t, 8, 12, 16, 12, 1);
+            p.ln(t, 8, 16, 16, 16, 1);
+        }
+        Icon::Monitor => {
+            p.rr(t, 2, 4, 20, 14, 2, true);
+            p.ln(t, 6, 13, 9, 10, 1);
+            p.ln(t, 9, 10, 12, 13, 1);
+            p.ln(t, 12, 13, 15, 8, 1);
+            p.ln(t, 15, 8, 18, 11, 1);
+            p.ln(t, 12, 18, 12, 21, 1);
+            p.ln(t, 8, 21, 16, 21, 1);
+        }
+        Icon::Globe => {
+            p.ring(t, 12, 12, 9, 1);
+            p.ln(t, 3, 12, 21, 12, 1);
+            p.ln(t, 12, 3, 12, 21, 1);
+            p.arc_upper(t, 12, 12, 5, 100, 1);
+            // 下半弧
+            let cxp = p.mx(12) as i32;
+            let cyp = p.my(12) as i32;
+            let rp = (5u32 * p.s as u32 / 24).max(1) as i32;
+            let mut prev: Option<(i32, i32)> = None;
+            for k in 0..=10 {
+                let dx = -rp + 2 * rp * k / 10;
+                let dy = isqrt((rp * rp - dx * dx).max(0) as u32) as i32;
+                let (px, py) = (cxp + dx, cyp + dy);
+                if let Some((qx, qy)) = prev {
+                    line_px(t, qx, qy, px, py, p.t(1).max(1), p.color, p.blend);
+                }
+                prev = Some((px, py));
+            }
+        }
+        Icon::Edit => {
+            p.rr(t, 4, 3, 16, 18, 2, true);
+            p.ln(t, 8, 16, 17, 7, 2);
+            p.ln(t, 15, 6, 18, 9, 1);
+            p.ln(t, 8, 19, 12, 19, 1);
+        }
+        Icon::Image => {
+            p.rr(t, 3, 4, 18, 16, 2, true);
+            p.dot(t, 8, 9, 2);
+            p.ln(t, 4, 17, 10, 11, 1);
+            p.ln(t, 10, 11, 14, 15, 1);
+            p.ln(t, 14, 15, 17, 12, 1);
+            p.ln(t, 17, 12, 20, 15, 1);
+        }
+        Icon::Gear => {
+            p.ring(t, 12, 12, 6, 2);
+            p.ring(t, 12, 12, 2, 1);
+            p.ln(t, 12, 2, 12, 5, 2);
+            p.ln(t, 12, 19, 12, 22, 2);
+            p.ln(t, 2, 12, 5, 12, 2);
+            p.ln(t, 19, 12, 22, 12, 2);
+            p.ln(t, 5, 5, 7, 7, 2);
+            p.ln(t, 17, 17, 19, 19, 2);
+            p.ln(t, 19, 5, 17, 7, 2);
+            p.ln(t, 5, 19, 7, 17, 2);
+        }
+        Icon::Grid => {
+            for (x, y) in [(4, 4), (14, 4), (4, 14), (14, 14)] {
+                p.rr(t, x, y, 6, 6, 1, false);
+            }
+        }
+        Icon::Wifi => {
+            p.dot(t, 12, 19, 2);
+            p.arc_upper(t, 12, 19, 6, 80, 1);
+            p.arc_upper(t, 12, 19, 11, 80, 1);
+        }
+        Icon::Volume => {
+            p.ln(t, 4, 10, 8, 10, 1);
+            p.ln(t, 8, 10, 12, 6, 1);
+            p.ln(t, 12, 6, 12, 18, 1);
+            p.ln(t, 12, 18, 8, 14, 1);
+            p.ln(t, 8, 14, 4, 14, 1);
+            p.ln(t, 4, 14, 4, 10, 1);
+            p.arc_right(t, 12, 12, 6, 55, 1);
+            p.arc_right(t, 12, 12, 10, 55, 1);
+        }
+        Icon::Battery => {
+            p.rr(t, 2, 7, 17, 10, 2, true);
+            p.fr(t, 20, 10, 2, 4);
+            p.fr(t, 5, 10, 9, 4);
+        }
+        Icon::Sliders => {
+            p.ln(t, 3, 8, 21, 8, 1);
+            p.ln(t, 3, 16, 21, 16, 1);
+            p.dot(t, 8, 8, 2);
+            p.dot(t, 16, 16, 2);
+        }
+        Icon::Bell => {
+            p.arc_upper(t, 12, 13, 7, 100, 1);
+            p.ln(t, 5, 13, 5, 17, 1);
+            p.ln(t, 19, 13, 19, 17, 1);
+            p.ln(t, 4, 17, 20, 17, 1);
+            p.dot(t, 12, 20, 1);
+        }
+        Icon::Sun => {
+            p.ring(t, 12, 12, 4, 2);
+            for (x, y) in [
+                (12, 2),
+                (12, 22),
+                (2, 12),
+                (22, 12),
+                (5, 5),
+                (19, 5),
+                (5, 19),
+                (19, 19),
+            ] {
+                p.dot(t, x, y, 1);
+            }
+        }
+        Icon::Moon => {
+            let cx = p.mx(11) as i32;
+            let cy = p.my(12) as i32;
+            let r = (8u32 * p.s as u32 / 24).max(2) as i32;
+            let ox = cx + r / 2;
+            let oy = cy - r / 4;
+            let ir = r * 5 / 6;
+            let mut dy = -r;
+            while dy <= r {
+                let outer = isqrt((r * r - dy * dy).max(0) as u32) as i32;
+                let y = cy + dy;
+                if y >= 0 {
+                    let (a, b) = (cx - outer, cx + outer + 1);
+                    let mut holes: Option<(i32, i32)> = None;
+                    let idy = y - oy;
+                    if idy >= -ir && idy <= ir {
+                        let hw = isqrt((ir * ir - idy * idy).max(0) as u32) as i32;
+                        let h0 = (ox - hw).max(a);
+                        let h1 = (ox + hw + 1).min(b);
+                        if h1 > h0 {
+                            holes = Some((h0, h1));
+                        }
+                    }
+                    match holes {
+                        Some((h0, h1)) => {
+                            if h0 > a {
+                                paint_rect(
+                                    t,
+                                    rect(a as u16, y as u16, (h0 - a) as u16, 1),
+                                    p.color,
+                                    p.blend,
+                                );
+                            }
+                            if b > h1 {
+                                paint_rect(
+                                    t,
+                                    rect(h1 as u16, y as u16, (b - h1) as u16, 1),
+                                    p.color,
+                                    p.blend,
+                                );
+                            }
+                        }
+                        None => paint_rect(
+                            t,
+                            rect(a.max(0) as u16, y as u16, (b - a) as u16, 1),
+                            p.color,
+                            p.blend,
+                        ),
+                    }
+                }
+                dy += 1;
+            }
+        }
+        Icon::Bluetooth => {
+            p.ln(t, 12, 3, 12, 21, 1);
+            p.ln(t, 12, 3, 17, 8, 1);
+            p.ln(t, 17, 8, 7, 15, 1);
+            p.ln(t, 7, 9, 17, 16, 1);
+            p.ln(t, 17, 16, 12, 21, 1);
+        }
+        Icon::Airplane => {
+            p.ln(t, 12, 3, 12, 21, 2);
+            p.ln(t, 3, 11, 21, 11, 2);
+            p.ln(t, 7, 18, 17, 18, 1);
+            p.ln(t, 12, 3, 9, 7, 1);
+            p.ln(t, 12, 3, 15, 7, 1);
+        }
+        Icon::Info => {
+            p.ring(t, 12, 12, 9, 1);
+            p.dot(t, 12, 8, 1);
+            p.ln(t, 12, 11, 12, 17, 1);
+        }
+        Icon::Calendar => {
+            p.rr(t, 3, 5, 18, 16, 2, true);
+            p.ln(t, 3, 10, 21, 10, 1);
+            p.ln(t, 8, 3, 8, 7, 1);
+            p.ln(t, 16, 3, 16, 7, 1);
+            p.dot(t, 8, 14, 1);
+            p.dot(t, 12, 14, 1);
+            p.dot(t, 16, 14, 1);
+        }
+        Icon::Music => {
+            p.ln(t, 9, 17, 9, 6, 1);
+            p.ln(t, 9, 6, 18, 4, 1);
+            p.ln(t, 18, 4, 18, 15, 1);
+            p.dot(t, 7, 18, 2);
+            p.dot(t, 16, 16, 2);
+            p.ln(t, 9, 9, 18, 7, 1);
+        }
+        Icon::Camera => {
+            p.rr(t, 3, 6, 18, 14, 2, true);
+            p.ring(t, 12, 13, 4, 1);
+            p.ln(t, 8, 6, 9, 4, 1);
+            p.ln(t, 9, 4, 15, 4, 1);
+            p.ln(t, 15, 4, 16, 6, 1);
+            p.dot(t, 18, 9, 1);
+        }
+        Icon::Mail => {
+            p.rr(t, 3, 5, 18, 14, 2, true);
+            p.ln(t, 4, 7, 12, 13, 1);
+            p.ln(t, 12, 13, 20, 7, 1);
+        }
+        Icon::Map => {
+            p.ln(t, 3, 6, 9, 4, 1);
+            p.ln(t, 9, 4, 15, 6, 1);
+            p.ln(t, 15, 6, 21, 4, 1);
+            p.ln(t, 21, 4, 21, 18, 1);
+            p.ln(t, 21, 18, 15, 20, 1);
+            p.ln(t, 15, 20, 9, 18, 1);
+            p.ln(t, 9, 18, 3, 20, 1);
+            p.ln(t, 3, 20, 3, 6, 1);
+            p.ln(t, 9, 4, 9, 18, 1);
+            p.ln(t, 15, 6, 15, 20, 1);
+        }
+        Icon::Store => {
+            p.rr(t, 4, 8, 16, 13, 1, true);
+            p.ln(t, 4, 8, 6, 4, 1);
+            p.ln(t, 6, 4, 18, 4, 1);
+            p.ln(t, 18, 4, 20, 8, 1);
+            p.ln(t, 8, 8, 8, 12, 1);
+            p.ln(t, 8, 12, 16, 12, 1);
+            p.ln(t, 16, 12, 16, 8, 1);
+        }
+        Icon::Shield => {
+            p.ln(t, 12, 3, 20, 6, 1);
+            p.ln(t, 20, 6, 18, 15, 1);
+            p.ln(t, 18, 15, 12, 21, 1);
+            p.ln(t, 12, 21, 6, 15, 1);
+            p.ln(t, 6, 15, 4, 6, 1);
+            p.ln(t, 4, 6, 12, 3, 1);
+            p.ln(t, 8, 12, 11, 15, 1);
+            p.ln(t, 11, 15, 16, 9, 1);
+        }
+        Icon::Disk => {
+            p.rr(t, 3, 5, 18, 14, 2, true);
+            p.ring(t, 12, 13, 3, 1);
+            p.dot(t, 18, 17, 1);
+        }
+        Icon::Accessibility => {
+            p.ring(t, 12, 5, 2, 1);
+            p.ln(t, 5, 10, 19, 10, 1);
+            p.ln(t, 12, 10, 12, 16, 1);
+            p.ln(t, 12, 16, 8, 21, 1);
+            p.ln(t, 12, 16, 16, 21, 1);
+        }
+        Icon::Power => {
+            p.ring(t, 12, 13, 8, 1);
+            // 遮住圆环顶部缺口，再画竖线。
+            p.fr(t, 10, 2, 4, 4);
+            p.ln(t, 12, 3, 12, 11, 2);
+        }
+        Icon::Search => {
+            p.ring(t, 10, 10, 6, 1);
+            p.ln(t, 15, 15, 21, 21, 2);
+        }
+        Icon::Download => {
+            p.ln(t, 12, 3, 12, 15, 1);
+            p.ln(t, 8, 11, 12, 15, 1);
+            p.ln(t, 16, 11, 12, 15, 1);
+            p.ln(t, 4, 19, 20, 19, 1);
+            p.ln(t, 4, 15, 4, 19, 1);
+            p.ln(t, 20, 15, 20, 19, 1);
+        }
+        Icon::Back => {
+            p.ln(t, 15, 5, 8, 12, 1);
+            p.ln(t, 8, 12, 15, 19, 1);
+        }
+        Icon::Forward => {
+            p.ln(t, 9, 5, 16, 12, 1);
+            p.ln(t, 16, 12, 9, 19, 1);
+        }
+        Icon::Up => {
+            p.ln(t, 5, 14, 12, 7, 1);
+            p.ln(t, 12, 7, 19, 14, 1);
+        }
+        Icon::More => {
+            p.dot(t, 5, 12, 2);
+            p.dot(t, 12, 12, 2);
+            p.dot(t, 19, 12, 2);
+        }
+        Icon::Check => {
+            p.ln(t, 5, 12, 10, 17, 2);
+            p.ln(t, 10, 17, 19, 7, 2);
+        }
+        Icon::ChevronRight => {
+            p.ln(t, 9, 5, 15, 12, 1);
+            p.ln(t, 15, 12, 9, 19, 1);
+        }
+        Icon::ChevronDown => {
+            p.ln(t, 5, 9, 12, 15, 1);
+            p.ln(t, 12, 15, 19, 9, 1);
+        }
+        Icon::ChevronUp => {
+            p.ln(t, 5, 15, 12, 9, 1);
+            p.ln(t, 12, 9, 19, 15, 1);
+        }
+        Icon::Save => {
+            p.rr(t, 3, 3, 18, 18, 2, true);
+            p.fr(t, 7, 4, 10, 6);
+            p.rr(t, 6, 13, 12, 7, 1, true);
+        }
+        Icon::Undo => {
+            p.ln(t, 8, 8, 4, 12, 1);
+            p.ln(t, 4, 12, 8, 16, 1);
+            p.ln(t, 4, 12, 15, 12, 1);
+            p.arc_upper(t, 15, 16, 4, 100, 1);
+        }
+        Icon::Redo => {
+            p.ln(t, 16, 8, 20, 12, 1);
+            p.ln(t, 20, 12, 16, 16, 1);
+            p.ln(t, 20, 12, 9, 12, 1);
+            p.arc_upper(t, 9, 16, 4, 100, 1);
+        }
+        Icon::Desktop => {
+            p.rr(t, 2, 4, 20, 13, 1, true);
+            p.ln(t, 8, 21, 16, 21, 1);
+            p.ln(t, 12, 17, 12, 21, 1);
+        }
+        Icon::Usb => {
+            p.rr(t, 7, 3, 10, 18, 2, true);
+            p.fr(t, 10, 6, 4, 6);
+            p.ln(t, 12, 16, 12, 17, 1);
+        }
+        Icon::Network => {}
+        Icon::Drive => {
+            p.rr(t, 3, 6, 18, 12, 2, true);
+            p.ln(t, 6, 14, 12, 14, 1);
+            p.dot(t, 17, 14, 1);
+        }
+        Icon::Calculator => {
+            p.rr(t, 4, 2, 16, 20, 2, true);
+            p.fr(t, 7, 5, 10, 4);
+            p.dot(t, 8, 13, 1);
+            p.dot(t, 12, 13, 1);
+            p.dot(t, 16, 13, 1);
+            p.dot(t, 8, 18, 1);
+            p.dot(t, 12, 18, 1);
+            p.dot(t, 16, 18, 1);
+        }
+        Icon::Dot => p.dot(t, 12, 12, 2),
+        Icon::CloseGlyph => {
+            p.ln(t, 8, 8, 16, 16, 2);
+            p.ln(t, 16, 8, 8, 16, 2);
+        }
+        Icon::MinGlyph => p.ln(t, 7, 12, 17, 12, 2),
+        Icon::MaxGlyph => {
+            p.ln(t, 8, 12, 16, 12, 2);
+            p.ln(t, 12, 8, 12, 16, 2);
+        }
+    }
+}
+
+fn icon_for_desktop(i: usize) -> Icon {
+    match i {
+        0 => Icon::Computer,
+        1 | 4 => Icon::Folder,
+        2 => Icon::Terminal,
+        3 => Icon::Trash,
+        _ => Icon::FileText,
+    }
+}
+
+fn icon_for_dock(slot: usize) -> Icon {
+    match slot {
+        0 => Icon::Grid,
+        1 => Icon::Folder,
+        2 => Icon::Terminal,
+        3 => Icon::Monitor,
+        4 => Icon::Globe,
+        5 => Icon::Edit,
+        6 => Icon::Image,
+        7 => Icon::Gear,
+        _ => Icon::Trash,
+    }
+}
+
+fn dock_label(slot: usize) -> &'static str {
+    match slot {
+        0 => "启动台",
+        1 => "文件",
+        2 => "终端",
+        3 => "任务监视器",
+        4 => "浏览器",
+        5 => "文本编辑",
+        6 => "图片",
+        7 => "设置",
+        _ => "回收站",
+    }
+}
+
+fn icon_for_launcher(i: usize) -> Icon {
+    match i {
+        0 => Icon::Folder,
+        1 => Icon::Terminal,
+        2 => Icon::Monitor,
+        3 => Icon::Gear,
+        4 => Icon::Globe,
+        5 => Icon::Edit,
+        6 => Icon::Image,
+        7 => Icon::Calculator,
+        8 => Icon::Calendar,
+        9 => Icon::Music,
+        10 => Icon::Camera,
+        11 => Icon::Mail,
+        12 => Icon::Map,
+        13 => Icon::Store,
+        14 => Icon::Shield,
+        15 => Icon::Disk,
+        16 => Icon::Accessibility,
+        _ => Icon::Info,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 壁纸色块（设置页缩略图 / 图片应用）
+// ---------------------------------------------------------------------------
+
+fn paint_wallpaper_rect<T: PixelTarget>(t: &mut T, r: Rect, wp: usize, rad: u16) {
+    if r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    let mut rc = RoundClip::new(t, r, rad);
+    if wp == 0 {
+        let mut y = r.origin.y.0;
+        let y1 = r.origin.y.0 + r.h.0;
+        while y < y1 {
+            let sy = (((y - r.origin.y.0) as u32 * 800) / r.h.0.max(1) as u32).min(799);
+            let mut x = r.origin.x.0;
+            let x1 = r.origin.x.0 + r.w.0;
+            while x < x1 {
+                let sx = (((x - r.origin.x.0) as u32 * 1280) / r.w.0.max(1) as u32).min(1279);
+                let c = rgb(raw_pixel(sx as u16, sy as u16));
+                let nx = (x + 2).min(x1);
+                rc.fill_span(y, x, nx, c);
+                x += 2;
+            }
+            y += 1;
+        }
+        return;
+    }
+    let stops = wallpaper_stops(wp);
+    let angled = wp == 3 || wp == 5;
+    let mut y = r.origin.y.0;
+    let y1 = r.origin.y.0 + r.h.0;
+    while y < y1 {
+        let yy = y - r.origin.y.0;
+        if !angled {
+            let tt = ((yy as u32 * 1000) / r.h.0.max(1) as u32) as u16;
+            rc.fill_span(
+                y,
+                r.origin.x.0,
+                r.origin.x.0 + r.w.0,
+                rgb(grad_color(stops, tt)),
+            );
+        } else {
+            let mut x = r.origin.x.0;
+            let x1 = r.origin.x.0 + r.w.0;
+            while x < x1 {
+                let xx = x - r.origin.x.0;
+                let mut tt = yy as i32 * 1000
+                    + (r.w.0 as i32 / 2 - xx as i32) * 360 * 1000 / (r.h.0.max(1) as i32 * 2);
+                tt = tt.clamp(0, 1000);
+                let c = rgb(grad_color(stops, tt as u16));
+                let nx = (x + 3).min(x1);
+                rc.fill_span(y, x, nx, c);
+                x += 3;
+            }
+        }
+        y += 1;
     }
 }
 
@@ -179,1656 +1427,2209 @@ pub(crate) fn render<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
         return;
     };
     let mut t = ClipTarget::new(target, clip);
-
-    draw_wallpaper(d, &mut t);
+    paint_wallpaper(d, &mut t);
+    paint_watermark(d, &mut t);
+    paint_desktop_icons(d, &mut t);
+    paint_widgets(d, &mut t);
+    paint_windows(d, &mut t);
+    paint_taskbar(d, &mut t);
+    if d.control_open {
+        paint_control_center(d, &mut t);
+    }
+    if d.ctx.open {
+        paint_context_menu(d, &mut t);
+    }
     if d.launcher_open {
-        fill(&mut t, screen, C_SCRIM);
-        fill(&mut t, rect(0, 0, d.screen().0, 2), accent_rgba(d.accent));
-        draw_launcher(d, &mut t);
-    } else {
-        draw_desktop_icons(d, &mut t);
-        draw_windows(d, &mut t);
-        if d.control_open {
-            draw_control_panel(d, &mut t);
-        }
+        paint_launcher(d, &mut t);
     }
-    draw_topbar(d, &mut t);
-    draw_dock(d, &mut t);
-    if !d.launcher_open && d.ctx.open {
-        draw_ctx(d, &mut t);
-    }
+    paint_dock(d, &mut t);
     draw_cursor(&mut t, d.ptr.0, d.ptr.1);
 }
 
 // ---------------------------------------------------------------------------
-// 壁纸 / 顶栏 / Dock
+// 桌面图标 / Widgets
 // ---------------------------------------------------------------------------
 
-fn draw_wallpaper<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let (w, h) = d.screen();
-    let wp = d.wallpaper as usize;
-    let mut y = 0u16;
-    while y < h {
-        let c = crate::wallpaper_color(wp, y, h);
-        t.fill_span(y, 0, w, c);
-        y += 1;
-    }
-}
-
-fn draw_topbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let (w, _) = d.screen();
-    let bar = d.topbar_rect();
-    fill(t, bar, C_BG1);
-    fill(t, rect(0, TOPBAR_H - 1, w, 1), C_LINE);
-    let ac = accent_rgba(d.accent);
-    fill(t, rect(8, 7, 22, 22), ac);
-    text(t, "A", 15, 10, on_accent(d.accent), Some(ac));
-    text(t, "Aurora OS", 38, 9, C_TX, Some(C_BG1));
-    fill(t, rect(126, 9, 1, 18), C_LINE);
-    let title = match d.focused_app() {
-        Some(a) => a.title(),
-        None => "桌面",
-    };
-    text(t, title, 138, 9, C_TX2, Some(C_BG1));
-
-    let mut ub = [0u8; 32];
-    let n = fmt_uptime(d.uptime_secs, &mut ub);
-    let up = core::str::from_utf8(&ub[..n]).unwrap_or("");
-    let cc = d.cc_rect();
-    text_right(
-        t,
-        up,
-        cc.origin.x.0.saturating_sub(10),
-        9,
-        C_TX2,
-        Some(C_BG1),
-    );
-    let cc_hover = d.hover_is(cc);
-    let ccbg = if d.control_open {
-        ac
-    } else if cc_hover {
-        C_BG3
-    } else {
-        C_BTN
-    };
-    fill(t, cc, ccbg);
-    stroke(
-        t,
-        cc,
-        if d.control_open || cc_hover {
-            ac
-        } else {
-            C_LINE
-        },
-    );
-    text_center(
-        t,
-        "控制中心",
-        cc.origin.x.0 + cc.w.0 / 2,
-        cc.origin.y.0 + 5,
-        if d.control_open {
-            on_accent(d.accent)
-        } else {
-            C_TX
-        },
-        Some(ccbg),
-    );
-}
-
-fn draw_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let dr = d.dock_rect();
-    fill(t, dr, C_BG1);
-    stroke(t, dr, C_LINE);
-    let ac_tok = ACCENTS[d.accent as usize];
-    let ac = accent_rgba(d.accent);
-    let sel_bg = mix(ac_tok, tc::BG2, 35);
-    let mut slot = 0usize;
-    while slot < DOCK_SLOTS {
-        let r = d.dock_item_rect(slot);
-        let hov = d.hover_is(r);
-        let base = if hov { C_BG2 } else { C_BG1 };
-        let active_bg = if hov { mix(ac_tok, tc::BG3, 55) } else { C_BG3 };
-        if slot == 0 {
-            let rd = aui_shell::dock_button(
-                r,
-                false,
-                d.launcher_open,
-                false,
-                base,
-                active_bg,
-                sel_bg,
-                C_BG2,
-                ac,
-            );
-            apply(t, &rd);
-            draw_launcher_glyph(
-                t,
-                r.origin.x.0 + r.w.0.saturating_sub(24) / 2,
-                r.origin.y.0 + 8,
-                24,
-                d.accent,
-            );
-        } else if let Some(app) = App::from_index(slot - 1) {
-            let wi = &d.wins[app.index()];
-            let is_open = wi.open;
-            let is_focused = d.focused_app() == Some(app);
-            let rd = aui_shell::dock_button(
-                r, is_open, is_focused, false, base, active_bg, sel_bg, C_BG2, ac,
-            );
-            apply(t, &rd);
-            let ix = r.origin.x.0 + r.w.0.saturating_sub(24) / 2;
-            draw_app_icon(t, rect(ix, r.origin.y.0 + 8, 24, 24), app, d.accent, None);
-            if is_focused {
-                fill(t, rect(r.origin.x.0, r.origin.y.0, r.w.0, 2), ac);
-            }
-        }
-        slot += 1;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 桌面图标
-// ---------------------------------------------------------------------------
-
-fn draw_desktop_icons<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let ac_tok = ACCENTS[d.accent as usize];
-    let ac = accent_rgba(d.accent);
+fn paint_desktop_icons<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut i = 0usize;
     while i < ICON_COUNT {
-        let boxr = d.icon_box_rect(i);
         let cell = d.icon_cell_rect(i);
+        let hovered = d.hover_is(cell);
         let selected = d.selected_icon == i as i8;
-        let hovered = !d.ctx.open && !d.launcher_open && !d.control_open && d.hover_is(cell);
-        let bg = if selected {
-            mix(ac_tok, tc::BG2, 38)
+        // 选中 / 悬停框：宽=格子，高=label_y+17+7，圆角 3。
+        let box_h = d.icon_size.label_y() + 24;
+        let frame = rect(cell.origin.x.0, cell.origin.y.0, cell.w.0, box_h);
+        if selected {
+            blend_round(t, frame, 3, accent_soft(d.accent));
         } else if hovered {
-            mix(ac_tok, tc::BG2, 22)
-        } else {
-            mix(ac_tok, 0x0A_0F_1A, 16)
+            blend_rect(t, frame, argb(0x1F, 0xFFFFFF));
+        }
+        // 图标底块 42×42（按档位缩放）bg3 + 1px line，圆角 6。
+        let b = d.icon_box_rect(i);
+        let rad = match d.icon_size {
+            IconSize::Small => 6,
+            IconSize::Medium => 7,
+            IconSize::Large => 9,
         };
-        fill(t, boxr, bg);
-        if selected {
-            stroke2(t, boxr, ac);
-        } else if hovered {
-            stroke(t, boxr, mix(ac_tok, tc::LINE, 55));
-        } else {
-            stroke(t, boxr, mix(ac_tok, tc::LINE, 22));
-        }
-        draw_desktop_glyph(t, boxr, i, d.accent);
-        let cx = cell.origin.x.0 + cell.w.0 / 2;
-        let ly = cell.origin.y.0 + cell.h.0.saturating_sub(21);
-        let name = ICONS[i].name;
-        if selected {
-            let tw = text_w(name);
-            fill(
-                t,
-                rect(
-                    cx.saturating_sub(tw / 2 + 3),
-                    ly.saturating_sub(1),
-                    tw + 6,
-                    18,
-                ),
-                ac,
-            );
-            text_center(t, name, cx, ly, on_accent(d.accent), Some(ac));
-        } else {
-            text_center(t, name, cx, ly, C_TX, None);
-        }
+        fill_round(t, b, rad, C_BG3);
+        stroke_round(t, b, rad, 1, C_LINE, false);
+        let gs = match d.icon_size {
+            IconSize::Small => 24,
+            IconSize::Medium => 30,
+            IconSize::Large => 36,
+        };
+        let gr = rect(
+            b.origin.x.0 + b.w.0.saturating_sub(gs) / 2,
+            b.origin.y.0 + b.h.0.saturating_sub(gs) / 2,
+            gs,
+            gs,
+        );
+        draw_icon(t, gr, icon_for_desktop(i), accent_rgb(d.accent), false);
+        // 标签（单行，12px；当前固定字形 16px 居中）。
+        let ly = cell.origin.y.0 + d.icon_size.label_y();
+        draw_text_center(
+            t,
+            cell.origin.x.0 + cell.w.0 / 2,
+            ly,
+            ICONS[i].name,
+            C_WHITE,
+            1,
+        );
         i += 1;
     }
 }
 
-fn draw_launcher_glyph<T: PixelTarget>(t: &mut T, x: u16, y: u16, s: u16, accent: u8) {
-    let ac = accent_rgba(accent);
-    let cell = s * 5 / 12;
-    let gap = s - cell * 2;
-    fill(t, rect(x, y, cell, cell), ac);
-    fill(t, rect(x + cell + gap, y, cell, cell), C_TX2);
-    fill(t, rect(x, y + cell + gap, cell, cell), C_TX2);
-    fill(t, rect(x + cell + gap, y + cell + gap, cell, cell), C_TX2);
+#[allow(clippy::too_many_arguments)]
+fn widget_value_row<T: PixelTarget>(
+    t: &mut T,
+    x: u16,
+    y: u16,
+    w: u16,
+    label: &str,
+    value: &str,
+    frac: u8,
+    fill: u32,
+) {
+    draw_text(t, x, y, label, argb(0xC7, T_GLASS_INK), 1);
+    draw_text_right(t, x + w, y, value, C_GLASS_INK, 1);
+    let track_y = y + 22;
+    let track = rect(x, track_y, w, 5);
+    blend_round(t, track, 2, argb(0x2E, 0xFFFFFF));
+    let fw = ((w as u32 * frac as u32) / 100).max(4) as u16;
+    round_rect(t, rect(x, track_y, fw.min(w), 5), 2, fill, false);
 }
 
-fn draw_desktop_glyph<T: PixelTarget>(t: &mut T, b: Rect, icon: usize, accent: u8) {
-    let x = b.origin.x.0;
-    let y = b.origin.y.0;
-    let s = b.w.0.min(b.h.0);
-    let ac_tok = ACCENTS[accent as usize];
-    let ac = accent_rgba(accent);
-    let ac_l = mix(ac_tok, 0xFF_FF_FF, 65);
-    match icon {
-        0 => {
-            // 此电脑：显示器 + 底座
-            let sx = x + s * 12 / 100;
-            let sy = y + s * 16 / 100;
-            let sw = s * 76 / 100;
-            let sh = s * 46 / 100;
-            fill(t, rect(sx, sy, sw, sh), ac_l);
-            fill(
-                t,
-                rect(
-                    sx + s * 4 / 100,
-                    sy + s * 4 / 100,
-                    sw.saturating_sub(s * 8 / 100),
-                    sh.saturating_sub(s * 8 / 100),
-                ),
-                C_BG1,
-            );
-            fill(
-                t,
-                rect(x + s * 42 / 100, sy + sh, s * 16 / 100, s * 10 / 100),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 28 / 100,
-                    sy + sh + s * 10 / 100,
-                    s * 44 / 100,
-                    s * 6 / 100,
-                ),
-                C_TX2,
-            );
-        }
-        1 | 4 => {
-            // 文档 / 项目资料：文件夹
-            fill(
-                t,
-                rect(
-                    x + s * 8 / 100,
-                    y + s * 22 / 100,
-                    s * 38 / 100,
-                    s * 12 / 100,
-                ),
-                ac,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 8 / 100,
-                    y + s * 30 / 100,
-                    s * 64 / 100,
-                    s * 44 / 100,
-                ),
-                ac_l,
-            );
-            if icon == 4 {
-                fill(
-                    t,
-                    rect(
-                        x + s * 16 / 100,
-                        y + s * 44 / 100,
-                        s * 48 / 100,
-                        s * 3 / 100,
-                    ),
-                    C_BG2,
-                );
-                fill(
-                    t,
-                    rect(
-                        x + s * 16 / 100,
-                        y + s * 54 / 100,
-                        s * 32 / 100,
-                        s * 3 / 100,
-                    ),
-                    C_BG2,
-                );
-            }
-        }
-        2 => draw_terminal_glyph(t, rect(x, y, s, s), accent),
-        3 => {
-            // 回收站
-            fill(
-                t,
-                rect(
-                    x + s * 18 / 100,
-                    y + s * 24 / 100,
-                    s * 64 / 100,
-                    s * 7 / 100,
-                ),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 38 / 100,
-                    y + s * 16 / 100,
-                    s * 24 / 100,
-                    s * 8 / 100,
-                ),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 26 / 100,
-                    y + s * 34 / 100,
-                    s * 48 / 100,
-                    s * 48 / 100,
-                ),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 40 / 100,
-                    y + s * 44 / 100,
-                    s * 5 / 100,
-                    s * 28 / 100,
-                ),
-                C_BG2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 55 / 100,
-                    y + s * 44 / 100,
-                    s * 5 / 100,
-                    s * 28 / 100,
-                ),
-                C_BG2,
-            );
-        }
-        _ => {
-            // 待办.txt：带复选框的文档
-            fill(
-                t,
-                rect(
-                    x + s * 22 / 100,
-                    y + s * 12 / 100,
-                    s * 56 / 100,
-                    s * 76 / 100,
-                ),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 28 / 100,
-                    y + s * 18 / 100,
-                    s * 44 / 100,
-                    s * 64 / 100,
-                ),
-                C_BG2,
-            );
-            fill(
-                t,
-                rect(x + s * 33 / 100, y + s * 28 / 100, s * 9 / 100, s * 9 / 100),
-                ac,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 47 / 100,
-                    y + s * 30 / 100,
-                    s * 20 / 100,
-                    s * 4 / 100,
-                ),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(x + s * 33 / 100, y + s * 44 / 100, s * 9 / 100, s * 9 / 100),
-                ac,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 47 / 100,
-                    y + s * 46 / 100,
-                    s * 20 / 100,
-                    s * 4 / 100,
-                ),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(x + s * 33 / 100, y + s * 60 / 100, s * 9 / 100, s * 9 / 100),
-                ac,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 47 / 100,
-                    y + s * 62 / 100,
-                    s * 20 / 100,
-                    s * 4 / 100,
-                ),
-                C_TX2,
-            );
-        }
-    }
-}
-
-fn draw_terminal_glyph<T: PixelTarget>(t: &mut T, b: Rect, accent: u8) {
-    let x = b.origin.x.0;
-    let y = b.origin.y.0;
-    let s = b.w.0.min(b.h.0);
-    let ac = accent_rgba(accent);
-    let u = (s / 12).max(1);
-    // ">" 的两段阶梯
-    let cx = x + s * 3 / 10;
-    let cy = y + s * 26 / 100;
-    fill(t, rect(cx, cy, u * 2, u), ac);
-    fill(t, rect(cx + u * 2, cy + u, u * 2, u), ac);
-    fill(t, rect(cx + u * 2, cy + u * 2, u * 2, u), ac);
-    fill(t, rect(cx + u * 2, cy + u * 3, u * 2, u), ac);
-    fill(t, rect(cx, cy + u * 4, u * 2, u), ac);
-    // "_" 光标
-    fill(
+fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let glass = argb(0x99, 0x0F1D32);
+    // 1) 日期与天气 262×128
+    let r0 = d.widgets_rect(0);
+    glass_panel(t, r0, glass, 10);
+    let x = r0.origin.x.0 + 14;
+    let w = r0.w.0.saturating_sub(28);
+    draw_text(
         t,
-        rect(x + s * 56 / 100, y + s * 66 / 100, s * 26 / 100, u),
-        C_TX2,
+        x,
+        r0.origin.y.0 + 12,
+        "日期与天气",
+        argb(0x9E, T_GLASS_INK),
+        1,
     );
+    let mut clock = [0u8; 8];
+    let n = fmt_clock(d.uptime_secs, &mut clock);
+    let clock_s = core::str::from_utf8(&clock[..n]).unwrap_or("");
+    draw_text(t, x, r0.origin.y.0 + 28, clock_s, C_GLASS_INK, 2);
+    let mut ub = [0u8; 32];
+    let un = fmt_uptime(d.uptime_secs, &mut ub);
+    let up_s = core::str::from_utf8(&ub[..un]).unwrap_or("");
+    draw_text(t, x, r0.origin.y.0 + 68, up_s, argb(0xC7, T_GLASS_INK), 1);
+    draw_text(
+        t,
+        x,
+        r0.origin.y.0 + 88,
+        "上海 · 多云 · 14°C",
+        argb(0xC7, T_GLASS_INK),
+        1,
+    );
+    let _ = w;
+
+    // 2) 系统 262×168
+    let r1 = d.widgets_rect(1);
+    glass_panel(t, r1, glass, 10);
+    let x = r1.origin.x.0 + 14;
+    let w = r1.w.0.saturating_sub(28);
+    draw_text(t, x, r1.origin.y.0 + 12, "系统", argb(0x9E, T_GLASS_INK), 1);
+    let y = r1.origin.y.0 + 32;
+    widget_value_row(t, x, y, w, "CPU", "23%", 23, accent_rgb(d.accent));
+    widget_value_row(t, x, y + 40, w, "内存", "6.1 / 16 GB", 38, 0x34_D3_99);
+    widget_value_row(t, x, y + 80, w, "磁盘", "412 / 512 GB", 80, 0xF5_A5_24);
+
+    // 3) 今日日程 262×98
+    let r2 = d.widgets_rect(2);
+    glass_panel(t, r2, glass, 10);
+    let x = r2.origin.x.0 + 14;
+    let w = r2.w.0.saturating_sub(28);
+    draw_text(
+        t,
+        x,
+        r2.origin.y.0 + 12,
+        "今日日程",
+        argb(0x9E, T_GLASS_INK),
+        1,
+    );
+    draw_text(t, x, r2.origin.y.0 + 32, "10:00 设计评审", C_GLASS_INK, 1);
+    draw_text_right(t, x + w, r2.origin.y.0 + 32, "会议室 3", rgb(0x5E_EA_D4), 1);
+    draw_text(t, x, r2.origin.y.0 + 54, "15:30 内核周会", C_GLASS_INK, 1);
+    draw_text_right(t, x + w, r2.origin.y.0 + 54, "线上", rgb(0x93_B4_F0), 1);
 }
 
-fn draw_app_icon<T: PixelTarget>(t: &mut T, b: Rect, app: App, accent: u8, tile_bg: Option<u32>) {
-    let x = b.origin.x.0;
-    let y = b.origin.y.0;
-    let s = b.w.0.min(b.h.0);
-    let ac = accent_rgba(accent);
-    let ac_tok = ACCENTS[accent as usize];
-    let ac_l = mix(ac_tok, 0xFF_FF_FF, 70);
-    let _ = tile_bg;
+// ---------------------------------------------------------------------------
+// 窗口外壳 + 各应用
+// ---------------------------------------------------------------------------
+
+fn window_title(app: App) -> &'static str {
     match app {
-        App::Files => {
-            fill(
-                t,
-                rect(
-                    x + s * 8 / 100,
-                    y + s * 22 / 100,
-                    s * 38 / 100,
-                    s * 12 / 100,
-                ),
-                ac,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 8 / 100,
-                    y + s * 30 / 100,
-                    s * 64 / 100,
-                    s * 44 / 100,
-                ),
-                ac_l,
-            );
-        }
-        App::Terminal => draw_terminal_glyph(t, b, accent),
-        App::Settings => {
-            let line_h = (s / 16).max(2);
-            let knob = (s / 6).max(3);
-            let mut k = 0u16;
-            while k < 3 {
-                let yy = y + s * (26 + 20 * k) / 100;
-                fill(t, rect(x + s * 18 / 100, yy, s * 64 / 100, line_h), C_TX3);
-                let pos = [42u16, 16, 54][k as usize];
-                let kx = x + s * 18 / 100 + s * 64 / 100 * pos / 100;
-                fill(
-                    t,
-                    rect(kx, yy.saturating_sub(knob / 2), knob, knob),
-                    if k == 0 { ac } else { C_TX2 },
-                );
-                k += 1;
-            }
-        }
-        App::Calculator => {
-            fill(
-                t,
-                rect(
-                    x + s * 18 / 100,
-                    y + s * 14 / 100,
-                    s * 64 / 100,
-                    s * 18 / 100,
-                ),
-                ac_l,
-            );
-            let mut row = 0u16;
-            while row < 2 {
-                let mut col = 0u16;
-                while col < 3 {
-                    let bx = x + s * 20 / 100 + col * s * 22 / 100;
-                    let by = y + s * 42 / 100 + row * s * 22 / 100;
-                    fill(t, rect(bx, by, s * 14 / 100, s * 14 / 100), C_TX2);
-                    col += 1;
-                }
-                row += 1;
-            }
-        }
-        App::Editor => {
-            fill(
-                t,
-                rect(
-                    x + s * 22 / 100,
-                    y + s * 12 / 100,
-                    s * 56 / 100,
-                    s * 76 / 100,
-                ),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 30 / 100,
-                    y + s * 20 / 100,
-                    s * 40 / 100,
-                    s * 60 / 100,
-                ),
-                C_BG2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 30 / 100,
-                    y + s * 22 / 100,
-                    s * 5 / 100,
-                    s * 36 / 100,
-                ),
-                ac,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 40 / 100,
-                    y + s * 30 / 100,
-                    s * 24 / 100,
-                    s * 4 / 100,
-                ),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 40 / 100,
-                    y + s * 44 / 100,
-                    s * 24 / 100,
-                    s * 4 / 100,
-                ),
-                C_TX2,
-            );
-            fill(
-                t,
-                rect(
-                    x + s * 40 / 100,
-                    y + s * 58 / 100,
-                    s * 16 / 100,
-                    s * 4 / 100,
-                ),
-                C_TX2,
-            );
-        }
-        App::About => {
-            fill(
-                t,
-                rect(
-                    x + s * 18 / 100,
-                    y + s * 18 / 100,
-                    s * 64 / 100,
-                    s * 64 / 100,
-                ),
-                ac,
-            );
-            let tx = x + s * 50 / 100;
-            let ty = y + s * 50 / 100;
-            text_center(
-                t,
-                "i",
-                tx,
-                ty.saturating_sub(8),
-                on_accent(accent),
-                Some(ac),
-            );
-        }
+        App::Terminal => "终端 — aurora@desktop",
+        App::Editor => "文本编辑 — 待办.txt",
+        _ => app.title(),
     }
 }
 
-// ---------------------------------------------------------------------------
-// 窗口与内置应用
-// ---------------------------------------------------------------------------
-
-fn draw_windows<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let focused = d.focused_app();
-    // 按窗口栈从底到顶绘制；聚焦窗口在栈顶，最后一次绘制自然置顶。
-    let stack = d.window_stack();
+fn paint_window_chrome<T: PixelTarget>(d: &Desktop, t: &mut T, app: App, wr: Rect, focused: bool) {
+    // 红黄绿三点（左上）与整组悬停字形。
+    let hover_dots = d.dots_hover(app);
+    let ys = wr.origin.y.0 + 13;
+    let dot_colors = [C_CLOSE, C_MIN, C_MAX];
+    let glyphs = [Icon::CloseGlyph, Icon::MinGlyph, Icon::MaxGlyph];
     let mut k = 0usize;
-    while k < stack.len() {
-        let idx = stack[k] as usize;
-        if idx < APP_COUNT {
-            let app = App::ALL[idx];
+    while k < 3 {
+        let dx = wr.origin.x.0 + 12 + k as u16 * 20;
+        fill_circle(t, dx + 6, ys + 6, 6, dot_colors[k]);
+        if hover_dots {
+            let gr = rect(dx + 2, ys + 2, 8, 8);
+            let glyph_color = if focused {
+                rgb(0x5A_16_12)
+            } else {
+                rgb(0x4A_16_12)
+            };
+            draw_icon(t, gr, glyphs[k], glyph_color, false);
+        }
+        k += 1;
+    }
+    if !focused {
+        // 非聚焦窗口标题用 tx2。
+    }
+    if app != App::Files {
+        let title = window_title(app);
+        draw_text_center(
+            t,
+            wr.origin.x.0 + wr.w.0 / 2,
+            wr.origin.y.0 + 11,
+            title,
+            if focused { C_TX } else { C_TX2 },
+            1,
+        );
+    }
+}
+
+fn paint_window<T: PixelTarget>(d: &Desktop, t: &mut T, app: App) {
+    let wr = d.win_rect(app);
+    let focused = d.focus == app.index() as i8;
+    window_shadow(t, wr, focused);
+    let bw = 1u16;
+    let border = if focused { C_LINE_FOCUS } else { C_LINE };
+    fill_round(t, wr, WINDOW_RADIUS, border);
+    let inner = rect(
+        wr.origin.x.0 + bw,
+        wr.origin.y.0 + bw,
+        wr.w.0.saturating_sub(bw * 2),
+        wr.h.0.saturating_sub(bw * 2),
+    );
+    fill_round(t, inner, WINDOW_RADIUS - bw, C_BG2);
+    let mut wct = RoundClip::new(t, inner, WINDOW_RADIUS - bw);
+    paint_window_chrome(d, &mut wct, app, wr, focused);
+    match app {
+        App::Files => paint_files(d, &mut wct),
+        App::Terminal => paint_terminal(d, &mut wct),
+        App::Settings => paint_settings(d, &mut wct),
+        App::Calculator => paint_calculator(d, &mut wct),
+        App::Editor => paint_editor(d, &mut wct),
+        App::About => paint_about(d, &mut wct),
+        App::Monitor => paint_monitor(d, &mut wct),
+        App::Browser => paint_browser(d, &mut wct),
+        App::Photos => paint_photos(d, &mut wct),
+    }
+}
+
+fn paint_windows<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let mut k = 0usize;
+    while k < d.window_stack().len() {
+        let idx = d.window_stack()[k] as usize;
+        if let Some(app) = App::from_index(idx) {
             let w = &d.wins[idx];
             if w.open && !w.minimized {
-                draw_window(d, t, app, Some(app) == focused);
+                paint_window(d, t, app);
             }
         }
         k += 1;
     }
 }
 
-fn draw_window<T: PixelTarget>(d: &Desktop, t: &mut T, app: App, focused: bool) {
-    let wr = d.win_rect(app);
-    if wr.w.0 < 8 || wr.h.0 < 8 {
-        return;
-    }
-    // 投影（不透明深色，向右下 3px）
-    let sh = Desktop::WINDOW_SHADOW;
-    fill(
+// ---------------------------------------------------------------------------
+// 文件应用
+// ---------------------------------------------------------------------------
+
+fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let wr = d.win_rect(App::Files);
+    let ww = wr.w.0;
+    let hh = wr.h.0;
+    // 窗口 bg2 作侧栏底色；右侧卡片。
+    fill_rect(
         t,
-        rect(wr.origin.x.0 + sh, wr.origin.y.0 + sh, wr.w.0, wr.h.0),
-        0xFF04_060B,
-    );
-    let frame = aui_shell::window_frame(
-        wr,
-        aui_shell::FRAME_NORMAL,
-        Px(WINDOW_TITLEBAR_H),
+        rect(
+            wr.origin.x.0 + 1,
+            wr.origin.y.0 + 1,
+            ww.saturating_sub(2),
+            hh.saturating_sub(2),
+        ),
         C_BG2,
-        C_BG1,
     );
-    apply(t, &frame);
-    let ac_tok = ACCENTS[d.accent as usize];
-    let ac = accent_rgba(d.accent);
-    fill(
-        t,
-        rect(wr.origin.x.0, wr.origin.y.0, wr.w.0, 2),
-        if focused { ac } else { C_LINE },
+
+    // 侧栏分组卡片。
+    let card_bg = C_CARD;
+    let group_cards = [
+        (wr.origin.y.0 + 38, 190u16),
+        (wr.origin.y.0 + 263, 85u16),
+        (wr.origin.y.0 + 383, 50u16),
+    ];
+    for (cy, ch) in group_cards {
+        let cr = rect(wr.origin.x.0 + 12, cy, FILES_SIDEBAR_W - 24, ch);
+        fill_round(t, cr, 12, card_bg);
+    }
+    // 分组标签“设备”“网络”。
+    draw_text(t, wr.origin.x.0 + 18, wr.origin.y.0 + 236, "设备", C_TX3, 1);
+    draw_text(t, wr.origin.x.0 + 18, wr.origin.y.0 + 356, "网络", C_TX3, 1);
+
+    let labels = [
+        "桌面",
+        "文档",
+        "下载",
+        "图片",
+        "音乐",
+        "系统盘",
+        "U 盘",
+        "网络",
+    ];
+    let icons = [
+        Icon::Desktop,
+        Icon::Folder,
+        Icon::Download,
+        Icon::Image,
+        Icon::Music,
+        Icon::Drive,
+        Icon::Usb,
+        Icon::Network,
+    ];
+    let mut i = 0usize;
+    while i < 8 {
+        let rr = d.files_sidebar_rect(i);
+        let selected = d.files_sidebar_selected(i);
+        let hovered = d.hover_is(rr);
+        if selected {
+            fill_round(t, rr, 8, accent_rgba(d.accent));
+        } else if hovered {
+            fill_round(t, rr, 8, C_TILE);
+        }
+        let fg = if selected { on_accent(d.accent) } else { C_TX };
+        let ic = if selected { fg } else { C_TX2 };
+        draw_icon(
+            t,
+            rect(rr.origin.x.0 + 9, rr.origin.y.0 + 8, 18, 18),
+            icons[i],
+            ic,
+            false,
+        );
+        draw_text(t, rr.origin.x.0 + 39, rr.origin.y.0 + 9, labels[i], fg, 1);
+        if i != 4 && i != 7 {
+            // 行内底部细分隔线（缩进到文字起始处）。
+            let line_y = rr.origin.y.0 + rr.h.0;
+            fill_rect(
+                t,
+                rect(rr.origin.x.0 + 42, line_y, rr.w.0.saturating_sub(48), 1),
+                C_DIVIDER,
+            );
+        }
+        if i == 0 || i >= 5 {
+            draw_icon(
+                t,
+                rect(rr.origin.x.0 + rr.w.0 - 20, rr.origin.y.0 + 11, 12, 12),
+                Icon::ChevronRight,
+                C_TX3,
+                false,
+            );
+        }
+        i += 1;
+    }
+
+    // 底部状态卡片：项目数 + 缩放滑块。
+    let sb = rect(
+        wr.origin.x.0 + 12,
+        wr.origin.y.0 + hh.saturating_sub(62),
+        FILES_SIDEBAR_W - 24,
+        50,
     );
-    stroke(
+    fill_round(t, sb, 12, C_CARD);
+    let sbx = sb.origin.x.0 + 10;
+    let sby = sb.origin.y.0 + 8;
+    draw_icon(
         t,
-        wr,
-        if focused {
-            mix(ac_tok, tc::BG2, 60)
+        rect(sbx, sby + 9, 16, 16),
+        Icon::Folder,
+        accent_rgb(d.accent),
+        false,
+    );
+    let mut nb = [0u8; 24];
+    let count_s = {
+        let mut tmp = [0u8; 12];
+        let ds = fmt_u32(d.files.dir.entries().len() as u32, &mut tmp);
+        let mut n = 0usize;
+        for &b in ds.as_bytes() {
+            nb[n] = b;
+            n += 1;
+        }
+        for &b in " 个项目".as_bytes() {
+            if n < 23 {
+                nb[n] = b;
+                n += 1;
+            }
+        }
+        core::str::from_utf8(&nb[..n]).unwrap_or("")
+    };
+    draw_text(t, sbx + 24, sby + 9, count_s, C_TX2, 1);
+    // 缩放滑块（90×20，轨道 76、圆点 14 白）。
+    let slx = sb.origin.x.0 + sb.w.0 - 10 - 90;
+    let sly = sby + 7;
+    let zoom = match d.icon_size {
+        IconSize::Small => 25u32,
+        IconSize::Medium => 60,
+        IconSize::Large => 100,
+    };
+    blend_round(
+        t,
+        rect(slx + 7, sly + 8, 76, 4),
+        2,
+        argb(0x40, T_BTN & 0xFFFFFF),
+    );
+    fill_round(
+        t,
+        rect(slx + 7, sly + 8, ((76 * zoom) / 100).max(4) as u16, 4),
+        2,
+        accent_rgba(d.accent),
+    );
+    fill_circle(t, slx + 7 + (76 * zoom / 100) as u16, sly + 10, 7, C_WHITE);
+
+    // 右侧顶部条。
+    let top_x = wr.origin.x.0 + FILES_SIDEBAR_W;
+    let top_w = ww.saturating_sub(FILES_SIDEBAR_W + 12);
+    draw_icon(
+        t,
+        rect(top_x + 6, wr.origin.y.0 + 9, 20, 20),
+        Icon::Folder,
+        accent_rgb(d.accent),
+        false,
+    );
+    let mut tb = [0u8; 64];
+    let mut tn = 0usize;
+    let prefix = "文件  /  ";
+    for &b in prefix.as_bytes() {
+        tb[tn] = b;
+        tn += 1;
+    }
+    for &b in d.files.dir.title().as_bytes() {
+        if tn < 63 {
+            tb[tn] = b;
+            tn += 1;
+        }
+    }
+    let title = core::str::from_utf8(&tb[..tn]).unwrap_or("");
+    draw_text(t, top_x + 36, wr.origin.y.0 + 11, title, C_TX, 1);
+    // 搜索框 220×26。
+    let sr = d.files_search_rect();
+    let s_hover = d.hover_is(sr);
+    fill_round(t, sr, 6, C_CARD);
+    stroke_round(
+        t,
+        sr,
+        6,
+        1,
+        if s_hover {
+            accent_rgba(d.accent)
         } else {
             C_LINE
         },
+        false,
     );
-    text(
+    draw_icon(
         t,
-        app.title(),
-        wr.origin.x.0 + 12,
-        wr.origin.y.0 + 8,
-        if focused { C_TX } else { C_TX2 },
-        Some(C_BG1),
+        rect(sr.origin.x.0 + 10, sr.origin.y.0 + 6, 14, 14),
+        Icon::Search,
+        C_TX3,
+        false,
     );
-    // 三个窗口按钮（顺序与命中一致：左 最小化 / 中 最大化 / 右 关闭）
-    draw_dots(d, t, app);
+    draw_text(
+        t,
+        sr.origin.x.0 + 32,
+        sr.origin.y.0 + 5,
+        "搜索文件…",
+        C_TX3,
+        1,
+    );
 
-    let cr = d.content_rect(app);
-    if cr.w.0 == 0 || cr.h.0 == 0 {
-        return;
-    }
-    let mut sub = ClipTarget::new(&mut *t, cr);
-    match app {
-        App::Files => draw_files(d, &mut sub, cr),
-        App::Terminal => draw_terminal(d, &mut sub, cr),
-        App::Settings => draw_settings(d, &mut sub, cr),
-        App::Calculator => draw_calculator(d, &mut sub, cr),
-        App::Editor => draw_editor(d, &mut sub, cr),
-        App::About => draw_about(d, &mut sub, cr),
-    }
-}
+    // 大内容卡片 radius 14 bg card。
+    let card = d.files_card_rect();
+    fill_round(t, card, 14, C_CARD);
 
-fn draw_dots<T: PixelTarget>(d: &Desktop, t: &mut T, app: App) {
-    let buttons = [
-        (d.min_btn_rect(app), aui_widgets::DOT_MIN),
-        (d.max_btn_rect(app), aui_widgets::DOT_MAX),
-        (d.close_rect(app), aui_widgets::DOT_CLOSE),
-    ];
-    let dot = 12u16;
-    let mut k = 0usize;
-    while k < buttons.len() {
-        let (btn, kind) = buttons[k];
-        if d.hover_is(btn) {
-            fill(t, btn, C_BTN);
-        }
-        let rectp = rect(
-            btn.origin.x.0 + (btn.w.0 - dot) / 2,
-            btn.origin.y.0 + 11,
-            dot,
-            dot,
+    // 工具栏 56。
+    let mut ti = 0usize;
+    let tool_icons = [Icon::Back, Icon::Forward, Icon::Up];
+    while ti < 3 {
+        let tr = d.files_tool_rect(ti);
+        let hov = d.hover_is(tr);
+        fill_round(t, tr, 10, if hov { C_BTN_HOVER } else { C_BTN });
+        draw_icon(
+            t,
+            rect(tr.origin.x.0 + 10, tr.origin.y.0 + 8, 16, 16),
+            tool_icons[ti],
+            if hov { C_TX } else { C_TX2 },
+            false,
         );
-        let rd = aui_widgets::window_dot(rectp, kind, C_CLOSE, C_MIN, C_MAX);
-        apply(t, &rd);
-        k += 1;
+        ti += 1;
     }
-}
-
-// ---- 文件 ----
-
-fn draw_files<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
-    fill(t, c, C_BG2);
-    let ac_tok = ACCENTS[d.accent as usize];
-    let ac = accent_rgba(d.accent);
-    // 侧栏
-    fill(
+    let ts = d.files_tool_rect(2);
+    fill_rect(
         t,
-        rect(c.origin.x.0, c.origin.y.0, FILES_SIDEBAR_W, c.h.0),
-        C_BG1,
-    );
-    fill(
-        t,
-        rect(c.origin.x.0 + FILES_SIDEBAR_W - 1, c.origin.y.0, 1, c.h.0),
+        rect(ts.origin.x.0 + ts.w.0 + 4, card.origin.y.0 + 16, 1, 24),
         C_LINE,
     );
-    let mut i = 0usize;
-    while i < FILE_DIRS.len() {
-        let r = d.files_sidebar_rect(i);
-        let selected = d.files.dir == FILE_DIRS[i];
-        let sel_bg = mix(ac_tok, tc::BG2, 30);
-        let rest_bg = if d.hover_is(r) { C_BG2 } else { C_BG1 };
-        let rd = aui_widgets::sidebar_row(
-            r,
-            selected,
-            false,
-            i + 1 == FILE_DIRS.len(),
-            sel_bg,
-            rest_bg,
-            C_TX3,
-            C_LINE,
-        );
-        apply(t, &rd);
-        let ic = rect(r.origin.x.0 + 12, r.origin.y.0 + 11, 16, 16);
-        fill(t, ic, if selected { ac } else { C_TX3 });
-        fill(t, rect(ic.origin.x.0 + 3, ic.origin.y.0 + 3, 10, 10), C_BG1);
-        text(
+    let actions = [
+        ("新建", Icon::Folder),
+        ("删除", Icon::Trash),
+        ("更多", Icon::More),
+    ];
+    let mut ai = 0usize;
+    while ai < 3 {
+        let ar = d.files_action_rect(ai);
+        let hov = d.hover_is(ar);
+        fill_round(t, ar, 10, if hov { C_BTN_HOVER } else { C_BTN });
+        draw_icon(
             t,
-            FILE_DIRS[i].title(),
-            r.origin.x.0 + 38,
-            r.origin.y.0 + 11,
-            if selected { C_TX } else { C_TX2 },
-            Some(if selected { sel_bg } else { rest_bg }),
+            rect(ar.origin.x.0 + 10, ar.origin.y.0 + 9, 16, 16),
+            actions[ai].1,
+            accent_rgb(d.accent),
+            false,
         );
-        i += 1;
+        draw_text(
+            t,
+            ar.origin.x.0 + 32,
+            ar.origin.y.0 + 9,
+            actions[ai].0,
+            C_TX,
+            1,
+        );
+        ai += 1;
     }
-    // 主区
-    let mx = c.origin.x.0 + FILES_SIDEBAR_W;
-    let mw = c.w.0.saturating_sub(FILES_SIDEBAR_W);
-    fill(t, rect(mx, c.origin.y.0, mw, c.h.0), C_BG2);
-    // 面包屑行
-    let br = d.files_breadcrumb_rect();
-    text(
+    let pr = d.files_path_rect();
+    fill_round(t, pr, 10, C_BG2);
+    stroke_round(t, pr, 10, 1, C_LINE, false);
+    draw_icon(
         t,
-        d.files.dir.breadcrumb(),
-        br.origin.x.0,
-        br.origin.y.0 + 4,
-        C_TX,
-        Some(C_BG2),
+        rect(pr.origin.x.0 + 14, pr.origin.y.0 + 9, 16, 16),
+        Icon::Folder,
+        C_TX2,
+        false,
     );
-    let mut nb = [0u8; 12];
-    let count = d.files.dir.entries().len() as u32;
-    let cn = dec_str(count, &mut nb);
-    let mut sb = [0u8; 96];
-    let cnt = join_into(&mut sb, &[cn, " 项"]);
-    text_right(
-        t,
-        cnt,
-        br.origin.x.0 + br.w.0,
-        br.origin.y.0 + 4,
-        C_TX3,
-        Some(C_BG2),
-    );
-    fill(t, rect(mx, c.origin.y.0 + 38, mw, 1), C_LINE);
-    // 列头
-    let ch = d.files_colhdr_rect();
-    text(
-        t,
-        "名称",
-        ch.origin.x.0 + 26,
-        ch.origin.y.0 + 3,
-        C_TX3,
-        Some(C_BG2),
-    );
-    let r0 = d.files_row_rect(0);
-    let size_right = r0.origin.x.0 + r0.w.0.saturating_sub(104);
-    let kind_right = r0.origin.x.0 + r0.w.0.saturating_sub(12);
-    text_right(t, "大小", size_right, ch.origin.y.0 + 3, C_TX3, Some(C_BG2));
-    text_right(t, "类型", kind_right, ch.origin.y.0 + 3, C_TX3, Some(C_BG2));
-    // 行
+    let path = match d.files.dir {
+        FileDir::Root => "/",
+        FileDir::Docs => "/home/aurora/Documents",
+        FileDir::Project => "/home/aurora/Projects",
+        FileDir::Trash => "/home/aurora/.Trash",
+    };
+    draw_text(t, pr.origin.x.0 + 38, pr.origin.y.0 + 9, path, C_TX2, 1);
+
+    // 列表表头 40 bg2 radius 10。
+    let hdr = d.files_colhdr_rect();
+    fill_round(t, hdr, 10, C_BG2);
+    // 复选框 18。
+    let cb = rect(hdr.origin.x.0 + 14, hdr.origin.y.0 + 11, 18, 18);
+    stroke_round(t, cb, 5, 2, C_TX3, false);
+    // 列位置。
+    let right = hdr.origin.x.0 + hdr.w.0 - 14;
+    let date_w = 92u16;
+    let size_w = 80u16;
+    let perm_w = 92u16;
+    let perm_x = right.saturating_sub(date_w + 14 + size_w + 14 + perm_w);
+    let size_x = perm_x + perm_w + 14;
+    let date_x = size_x + size_w + 14;
+    let name_x = hdr.origin.x.0 + 74;
+    draw_text(t, name_x, hdr.origin.y.0 + 12, "名称", C_TX2, 1);
+    if d.sort_key == SortKey::Name {
+        draw_icon(
+            t,
+            rect(name_x + 36, hdr.origin.y.0 + 15, 12, 10),
+            Icon::ChevronUp,
+            C_TX2,
+            false,
+        );
+    }
+    draw_text(t, perm_x, hdr.origin.y.0 + 12, "权限", C_TX2, 1);
+    draw_text(t, size_x, hdr.origin.y.0 + 12, "大小", C_TX2, 1);
+    draw_text(t, date_x, hdr.origin.y.0 + 12, "修改时间", C_TX2, 1);
+
+    // 行。
     let entries = d.files.dir.entries();
     let mut row = 0usize;
     while row < entries.len() {
-        let e = &entries[row];
-        let r = d.files_row_rect(row);
+        let rr = d.files_row_rect(row);
         let selected = d.files.sel == row as i16;
-        let rowbg = if selected {
-            mix(ac_tok, tc::BG2, 30)
-        } else if d.hover_is(r) {
-            mix(ac_tok, tc::BG2, 14)
-        } else {
-            C_BG2
-        };
-        let rd = aui_widgets::file_row(r, selected, false, rowbg, rowbg, C_BG2);
-        apply(t, &rd);
-        if e.is_dir {
-            fill(t, rect(r.origin.x.0 + 8, r.origin.y.0 + 12, 16, 10), ac);
-            fill(t, rect(r.origin.x.0 + 10, r.origin.y.0 + 9, 6, 4), ac);
-        } else {
-            fill(t, rect(r.origin.x.0 + 9, r.origin.y.0 + 8, 12, 16), C_TX2);
-            fill(t, rect(r.origin.x.0 + 11, r.origin.y.0 + 12, 8, 2), C_BG2);
-            fill(t, rect(r.origin.x.0 + 11, r.origin.y.0 + 16, 8, 2), C_BG2);
+        let hov = d.hover_is(rr);
+        let hl = rect(rr.origin.x.0, rr.origin.y.0 + 3, rr.w.0, 45);
+        if selected {
+            blend_round(t, hl, 8, accent_soft(d.accent));
+        } else if hov {
+            fill_round(t, hl, 8, C_BG3);
         }
-        text(
+        // 复选框
+        let cb = rect(rr.origin.x.0 + 14, rr.origin.y.0 + 17, 18, 18);
+        if selected {
+            fill_round(t, cb, 5, accent_rgba(d.accent));
+            draw_icon(
+                t,
+                rect(cb.origin.x.0 + 2, cb.origin.y.0 + 2, 14, 14),
+                Icon::Check,
+                on_accent(d.accent),
+                false,
+            );
+        } else {
+            stroke_round(t, cb, 5, 2, C_TX3, false);
+        }
+        // 图标
+        let e = &entries[row];
+        let kind_icon = if e.is_dir {
+            Icon::Folder
+        } else if e.kind == "文本" {
+            Icon::FileText
+        } else {
+            Icon::Terminal
+        };
+        let ic_col = if e.is_dir {
+            accent_rgb(d.accent)
+        } else if e.kind == "文本" {
+            0x7F_A6_E6
+        } else {
+            0xE3_A8_57
+        };
+        draw_icon(
             t,
-            e.name,
-            r.origin.x.0 + 32,
-            r.origin.y.0 + 8,
-            C_TX,
-            Some(rowbg),
+            rect(rr.origin.x.0 + 46, rr.origin.y.0 + 12, 28, 28),
+            kind_icon,
+            ic_col,
+            false,
         );
-        text_right(t, e.size, size_right, r.origin.y.0 + 8, C_TX2, Some(rowbg));
-        text_right(t, e.kind, kind_right, r.origin.y.0 + 8, C_TX2, Some(rowbg));
+        draw_text(t, name_x, rr.origin.y.0 + 18, e.name, C_TX, 1);
+        let perm = if e.is_dir { "rwxr-xr-x" } else { "rw-r--r--" };
+        draw_text(t, perm_x, rr.origin.y.0 + 18, perm, C_TX3, 1);
+        draw_text(t, size_x, rr.origin.y.0 + 18, e.size, C_TX3, 1);
+        let date = file_date(d.files.dir, row);
+        draw_text(t, date_x, rr.origin.y.0 + 18, date, C_TX3, 1);
+        if row + 1 < entries.len() {
+            fill_rect(
+                t,
+                rect(
+                    rr.origin.x.0 + 6,
+                    rr.origin.y.0 + 51,
+                    rr.w.0.saturating_sub(12),
+                    1,
+                ),
+                C_DIVIDER,
+            );
+        }
         row += 1;
     }
     if entries.is_empty() {
-        let cx = mx + mw / 2;
-        let cy = c.origin.y.0 + c.h.0 / 2;
-        text_center(
+        let card = d.files_card_rect();
+        draw_text_center(
             t,
-            "回收站为空",
-            cx,
-            cy.saturating_sub(20),
-            C_TX2,
-            Some(C_BG2),
-        );
-        text_center(
-            t,
-            "演示目录模型里没有可恢复的文件",
-            cx,
-            cy,
+            card.origin.x.0 + card.w.0 / 2,
+            card.origin.y.0 + 130,
+            "这个文件夹是空的",
             C_TX3,
-            Some(C_BG2),
+            1,
         );
     }
-    // 页脚：诚实标注未接 VFS
-    text(
-        t,
-        "演示目录模型 — 未接 VFS",
-        mx + 10,
-        c.origin.y.0 + c.h.0.saturating_sub(22),
-        C_TX3,
-        Some(C_BG2),
-    );
+    let _ = top_w;
 }
 
-// ---- 终端 ----
+fn file_date(dir: FileDir, row: usize) -> &'static str {
+    match (dir, row) {
+        (FileDir::Root, 0) => "2026-11-02 09:10",
+        (FileDir::Root, 1) => "2026-11-02 09:12",
+        (FileDir::Root, 2) => "2026-12-19 18:45",
+        (FileDir::Root, 3) => "2026-12-20 21:03",
+        (FileDir::Root, _) => "2026-12-21 08:12",
+        (FileDir::Docs, 0) => "2026-12-15 11:30",
+        (FileDir::Docs, _) => "2026-12-19 16:05",
+        (FileDir::Project, 0) => "2026-12-18 10:20",
+        (FileDir::Project, 1) => "2026-12-19 22:41",
+        (FileDir::Project, _) => "2026-12-21 09:07",
+        _ => "—",
+    }
+}
 
-fn draw_terminal<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
-    fill(t, c, C_TERM_BG);
-    text(
-        t,
-        "auish — 演示终端（进程内，未连接 shell 进程）",
-        c.origin.x.0 + 10,
-        c.origin.y.0 + 5,
-        C_TX3,
-        Some(C_TERM_BG),
-    );
-    fill(
-        t,
-        rect(c.origin.x.0, c.origin.y.0 + 26, c.w.0, 1),
-        C_DIVIDER,
-    );
+// ---------------------------------------------------------------------------
+// 终端
+// ---------------------------------------------------------------------------
+
+fn paint_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Terminal);
+    fill_rect(t, c, C_TERM_BG);
     let area = d.term_lines_area();
     let vis = d.term_visible();
     let count = d.term.count() as usize;
-    let scroll = (d.term.scroll as usize).min(count);
-    let end = count - scroll;
+    let scroll = d.term.scroll as usize;
+    let end = count.saturating_sub(scroll);
     let start = end.saturating_sub(vis);
     let mut row = 0usize;
-    while start + row < end {
-        let line = d.term.line(start + row);
-        text(
+    let mut idx = start;
+    while idx < end {
+        let line = d.term.line(idx);
+        let color = if line.starts_with("aurora>") || line.starts_with("aurora@") {
+            accent_rgba(d.accent)
+        } else if line.contains("未找到") {
+            C_WARN
+        } else if line.contains("演示") {
+            C_TERM_DIM
+        } else {
+            C_TERM_TX
+        };
+        draw_text(
             t,
-            line,
             area.origin.x.0,
-            area.origin.y.0 + (row as u16) * 19,
-            C_TX,
-            Some(C_TERM_BG),
+            area.origin.y.0 + row as u16 * 19,
+            line,
+            color,
+            1,
         );
         row += 1;
+        idx += 1;
     }
-    // 输入行
-    let iy = c.origin.y.0 + c.h.0.saturating_sub(26);
-    let ac_l = mix(ACCENTS[d.accent as usize], 0xFF_FF_FF, 70);
-    let prompt = "aurora> ";
-    text(t, prompt, c.origin.x.0 + 10, iy, ac_l, Some(C_TERM_BG));
-    let pw = text_w(prompt);
+    // 输入行固定在底部（host-ui 的历史 + 底行输入）。
+    let iy = area.origin.y.0 + area.h.0.saturating_sub(16);
+    let prompt = "aurora@desktop:~$";
+    draw_text(t, area.origin.x.0, iy, prompt, accent_rgba(d.accent), 1);
+    let px = area.origin.x.0 + text_w(prompt, 1) + 8;
     let input = d.term.input_text();
-    text(t, input, c.origin.x.0 + 10 + pw, iy, C_TX, Some(C_TERM_BG));
-    if d.focused_app() == Some(App::Terminal) {
-        let cx = c.origin.x.0 + 10 + pw + text_w(input);
-        fill(t, rect(cx, iy + 1, 8, 16), accent_rgba(d.accent));
+    draw_text(t, px, iy, input, C_TERM_TX, 1);
+    if d.focus == App::Terminal.index() as i8 && d.term.scroll == 0 {
+        let cx = px + text_w(input, 1) + 1;
+        blend_rect(t, rect(cx, iy, 2, 16), accent_rgba(d.accent));
+    }
+    let _ = area;
+}
+
+// ---------------------------------------------------------------------------
+// 设置
+// ---------------------------------------------------------------------------
+
+fn toggle_pill<T: PixelTarget>(t: &mut T, r: Rect, on: bool, accent: u32) {
+    let bg = if on { accent } else { C_BTN };
+    fill_round(t, r, r.h.0 / 2, bg);
+    let kr = r.h.0.saturating_sub(6);
+    let kx = if on {
+        r.origin.x.0 + r.w.0.saturating_sub(kr + 3)
+    } else {
+        r.origin.x.0 + 3
+    };
+    fill_circle(t, kx + kr / 2, r.origin.y.0 + r.h.0 / 2, kr / 2, C_WHITE);
+}
+
+fn slider_row<T: PixelTarget>(
+    t: &mut T,
+    x: u16,
+    y: u16,
+    w: u16,
+    label: &str,
+    pct: u8,
+    accent: u32,
+) {
+    draw_text(t, x, y + 4, label, C_TX2, 1);
+    let track_w = 120u16;
+    let right = x + w;
+    let tx = right.saturating_sub(34 + 8 + track_w);
+    let ty = y + 11;
+    fill_round(t, rect(tx, ty, track_w, 4), 2, C_BTN);
+    let fw = ((track_w as u32 * pct as u32) / 100).max(2) as u16;
+    fill_round(t, rect(tx, ty, fw, 4), 2, accent);
+    let knob_x = tx + ((track_w.saturating_sub(14)) * pct as u16 / 100);
+    fill_circle(t, knob_x + 7, ty + 2, 6, accent);
+    fill_circle(t, knob_x + 7, ty + 2, 4, C_WHITE);
+    let mut b = [0u8; 12];
+    let mut s = [0u8; 4];
+    let ds = fmt_u32(pct as u32, &mut b);
+    let mut n = 0usize;
+    for &c in ds.as_bytes() {
+        s[n] = c;
+        n += 1;
+    }
+    s[n] = b'%';
+    n += 1;
+    let txt = core::str::from_utf8(&s[..n]).unwrap_or("");
+    draw_text_right(t, right, y + 5, txt, C_TX2, 1);
+}
+
+fn segmented<T: PixelTarget>(t: &mut T, r: Rect, labels: &[&str], selected: usize, accent: u8) {
+    fill_round(t, r, 9, C_BTN);
+    let n = labels.len().max(1) as u16;
+    let sw = r.w.0 / n;
+    let mut i = 0usize;
+    while i < labels.len() {
+        let sr = if i + 1 == labels.len() {
+            rect(
+                r.origin.x.0 + sw * i as u16,
+                r.origin.y.0 + 3,
+                r.w.0.saturating_sub(sw * i as u16 + 3),
+                r.h.0.saturating_sub(6),
+            )
+        } else {
+            rect(
+                r.origin.x.0 + sw * i as u16 + if i == 0 { 3 } else { 0 },
+                r.origin.y.0 + 3,
+                sw.saturating_sub(if i == 0 { 3 } else { 0 }),
+                r.h.0.saturating_sub(6),
+            )
+        };
+        let sel = i == selected;
+        round_rect(
+            t,
+            sr,
+            7,
+            if sel { accent_rgba(accent) } else { C_BTN },
+            false,
+        );
+        let col = if sel { on_accent(accent) } else { C_TX2 };
+        draw_text_center(
+            t,
+            sr.origin.x.0 + sr.w.0 / 2,
+            sr.origin.y.0 + (sr.h.0.saturating_sub(16)) / 2,
+            labels[i],
+            col,
+            1,
+        );
+        i += 1;
     }
 }
 
-// ---- 设置 ----
-
-fn draw_settings<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
-    fill(t, c, C_BG2);
-    let ac_tok = ACCENTS[d.accent as usize];
-    let ac = accent_rgba(d.accent);
-    fill(
+fn settings_header<T: PixelTarget>(t: &mut T, d: &Desktop, icon: Icon, title: &str, sub: &str) {
+    let m = d.settings_main_rect();
+    let cy = m.origin.y.0 + 10;
+    let cx = d.settings_content_x();
+    let tile = rect(cx, cy + 4, 34, 34);
+    fill_round(t, tile, 9, C_TILE);
+    draw_icon(
         t,
-        rect(c.origin.x.0, c.origin.y.0, SETTINGS_SIDEBAR_W, c.h.0),
-        C_BG1,
+        rect(cx + 7, cy + 11, 20, 20),
+        icon,
+        accent_rgb(d.accent),
+        false,
     );
-    fill(
+    draw_text(t, cx + 46, cy + 2, title, C_TX, 1);
+    draw_text(t, cx + 46, cy + 22, sub, C_TX3, 1);
+}
+
+fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let w = d.settings_win();
+    // 侧栏底
+    fill_rect(
         t,
         rect(
-            c.origin.x.0 + SETTINGS_SIDEBAR_W - 1,
-            c.origin.y.0,
-            1,
-            c.h.0,
+            w.origin.x.0 + 1,
+            w.origin.y.0 + WINDOW_TITLEBAR_H,
+            SETTINGS_SIDEBAR_W - 1,
+            w.h.0.saturating_sub(WINDOW_TITLEBAR_H + 1),
         ),
-        C_LINE,
+        C_BG2,
     );
-    let tabs = ["外观", "桌面", "系统"];
+    let sr = d.settings_search_rect();
+    fill_round(t, sr, 9, C_BG3);
+    stroke_round(t, sr, 9, 1, C_LINE, false);
+    draw_icon(
+        t,
+        rect(sr.origin.x.0 + 11, sr.origin.y.0 + 9, 16, 16),
+        Icon::Search,
+        C_TX3,
+        false,
+    );
+    draw_text(
+        t,
+        sr.origin.x.0 + 34,
+        sr.origin.y.0 + 9,
+        "搜索设置…",
+        C_TX3,
+        1,
+    );
+    // 分组标签与卡片
+    draw_text(
+        t,
+        w.origin.x.0 + 18,
+        w.origin.y.0 + WINDOW_TITLEBAR_H + 55,
+        "个性化",
+        C_TX3,
+        1,
+    );
+    draw_text(
+        t,
+        w.origin.x.0 + 18,
+        w.origin.y.0 + WINDOW_TITLEBAR_H + 55 + 112,
+        "系统",
+        C_TX3,
+        1,
+    );
+    let top = w.origin.y.0 + WINDOW_TITLEBAR_H;
+    fill_round(
+        t,
+        rect(w.origin.x.0 + 12, top + 83, SETTINGS_SIDEBAR_W - 24, 77),
+        12,
+        C_CARD,
+    );
+    fill_round(
+        t,
+        rect(w.origin.x.0 + 12, top + 195, SETTINGS_SIDEBAR_W - 24, 42),
+        12,
+        C_CARD,
+    );
+
+    let tabs = [
+        ("显示与外观", Icon::Monitor),
+        ("桌面", Icon::Desktop),
+        ("系统", Icon::Info),
+    ];
     let mut i = 0usize;
     while i < 3 {
         let r = d.settings_tab_rect(i);
         let selected = d.settings_tab == i as u8;
-        let sel_bg = mix(ac_tok, tc::BG2, 30);
-        let rest_bg = if d.hover_is(r) { C_BG2 } else { C_BG1 };
-        let rd =
-            aui_widgets::sidebar_row(r, selected, false, i == 2, sel_bg, rest_bg, C_TX3, C_LINE);
-        apply(t, &rd);
-        let ic = rect(r.origin.x.0 + 12, r.origin.y.0 + 12, 16, 16);
-        fill(t, ic, if selected { ac } else { C_TX3 });
-        fill(t, rect(ic.origin.x.0 + 3, ic.origin.y.0 + 3, 10, 10), C_BG1);
-        text(
+        let hov = d.hover_is(r);
+        if selected {
+            fill_round(t, r, 8, accent_rgba(d.accent));
+        } else if hov {
+            fill_round(t, r, 8, C_TILE);
+        }
+        let fg = if selected { on_accent(d.accent) } else { C_TX };
+        let ic = if selected { fg } else { C_TX2 };
+        draw_icon(
             t,
-            tabs[i],
-            r.origin.x.0 + 38,
-            r.origin.y.0 + 12,
-            if selected { C_TX } else { C_TX2 },
-            Some(if selected { sel_bg } else { rest_bg }),
+            rect(r.origin.x.0 + 9, r.origin.y.0 + 8, 18, 18),
+            tabs[i].1,
+            ic,
+            false,
         );
+        draw_text(t, r.origin.x.0 + 38, r.origin.y.0 + 9, tabs[i].0, fg, 1);
         i += 1;
     }
-    let mx = c.origin.x.0 + SETTINGS_SIDEBAR_W;
-    let mw = c.w.0.saturating_sub(SETTINGS_SIDEBAR_W);
-    let my = c.origin.y.0;
-    fill(t, rect(mx, my, mw, c.h.0), C_BG2);
+
+    // 右侧内容区
+    let m = d.settings_main_rect();
+    fill_rect(t, rect(m.origin.x.0, m.origin.y.0, m.w.0, m.h.0), C_BG2);
     match d.settings_tab {
         0 => {
-            // 外观：壁纸 + 强调色
-            text(t, "壁纸", mx + 18, my + 14, C_TX3, Some(C_BG2));
-            let mut k = 0usize;
-            while k < 3 {
-                let r = d.settings_swatch_rect(k);
-                let mut dy = 0u16;
-                while dy < r.h.0 {
-                    let col = crate::wallpaper_color(k, dy, r.h.0);
-                    t.fill_span(r.origin.y.0 + dy, r.origin.x.0, r.origin.x.0 + r.w.0, col);
-                    dy += 1;
-                }
-                if d.wallpaper == k as u8 {
-                    stroke2(t, r, ac);
-                } else if d.hover_is(r) {
-                    stroke(t, r, ac);
-                } else {
-                    stroke(t, r, C_LINE);
-                }
-                text_center(
-                    t,
-                    WALLPAPER_NAMES[k],
-                    r.origin.x.0 + r.w.0 / 2,
-                    r.origin.y.0 + r.h.0 + 5,
-                    if d.wallpaper == k as u8 { C_TX } else { C_TX2 },
-                    Some(C_BG2),
-                );
-                k += 1;
-            }
-            text(t, "强调色", mx + 18, my + 140, C_TX3, Some(C_BG2));
-            let mut k = 0usize;
-            while k < 3 {
-                let r = d.settings_accent_rect(k);
-                let bg = accent_rgba(k as u8);
-                fill(t, r, bg);
-                stroke(
-                    t,
-                    r,
-                    if d.accent == k as u8 || d.hover_is(r) {
-                        C_WHITE
-                    } else {
-                        C_LINE
-                    },
-                );
-                text(
-                    t,
-                    ACCENT_NAMES[k],
-                    r.origin.x.0 + 10,
-                    r.origin.y.0 + 9,
-                    on_accent(k as u8),
-                    Some(bg),
-                );
-                k += 1;
-            }
-            let mut sb = [0u8; 96];
-            let cur = join_into(
-                &mut sb,
-                &[
-                    "当前：",
-                    WALLPAPER_NAMES[d.wallpaper as usize],
-                    " — ",
-                    ACCENT_NAMES[d.accent as usize],
-                ],
-            );
-            text(t, cur, mx + 18, my + 208, C_TX2, Some(C_BG2));
-            text(
+            settings_header(t, d, Icon::Monitor, "显示与外观", "桌面壁纸、主题与强调色");
+            let cx = d.settings_content_x();
+            let cw = d.settings_content_w();
+            // 桌面壁纸 Section
+            let s0 = d.settings_wallpaper_section();
+            fill_round(t, s0, 12, C_CARD);
+            draw_text(
                 t,
-                "更改立即作用于桌面、顶栏与 Dock",
-                mx + 18,
-                my + 236,
-                C_TX3,
-                Some(C_BG2),
+                s0.origin.x.0 + 16,
+                s0.origin.y.0 + 14,
+                "桌面壁纸",
+                C_TX,
+                1,
             );
+            let mut k = 0usize;
+            while k < 6 {
+                let sw = d.settings_swatch_rect(k);
+                let selected = d.wallpaper == k as u8;
+                let hov = d.hover_is(sw);
+                let inner = if selected {
+                    rect(
+                        sw.origin.x.0 + 2,
+                        sw.origin.y.0 + 2,
+                        sw.w.0.saturating_sub(4),
+                        sw.h.0.saturating_sub(4),
+                    )
+                } else {
+                    sw
+                };
+                if selected {
+                    fill_round(t, sw, 11, accent_rgba(d.accent));
+                }
+                paint_wallpaper_rect(t, inner, k, if selected { 9 } else { 10 });
+                if selected {
+                    // 壁纸名高亮
+                } else if hov {
+                    stroke_round(t, sw, 10, 1, argb(0x40, 0xFFFFFF), true);
+                }
+                draw_text_center(
+                    t,
+                    sw.origin.x.0 + sw.w.0 / 2,
+                    sw.origin.y.0 + sw.h.0 - 21,
+                    WALLPAPER_NAMES[k],
+                    C_WHITE,
+                    1,
+                );
+                k += 1;
+            }
+            // 第 7 格“添加图片”
+            let add = d.settings_swatch_rect(6);
+            fill_round(t, add, 9, C_BG3);
+            stroke_round(t, add, 9, 1, C_LINE, false);
+            draw_icon(
+                t,
+                rect(
+                    add.origin.x.0 + add.w.0 / 2 - 8,
+                    add.origin.y.0 + 10,
+                    16,
+                    16,
+                ),
+                Icon::Image,
+                C_TX2,
+                false,
+            );
+            draw_text_center(
+                t,
+                add.origin.x.0 + add.w.0 / 2,
+                add.origin.y.0 + 30,
+                "添加图片",
+                C_TX3,
+                1,
+            );
+            draw_text(
+                t,
+                s0.origin.x.0 + 16,
+                s0.origin.y.0 + 165,
+                "从图片库选择一张图片作为桌面背景",
+                C_TX3,
+                1,
+            );
+
+            // 外观 Section
+            let s1 = d.settings_appearance_section();
+            fill_round(t, s1, 12, C_CARD);
+            draw_text(t, s1.origin.x.0 + 16, s1.origin.y.0 + 14, "外观", C_TX, 1);
+            draw_text(t, s1.origin.x.0 + 16, s1.origin.y.0 + 53, "主题", C_TX2, 1);
+            segmented(
+                t,
+                d.settings_theme_seg_rect(),
+                &["深色", "浅色"],
+                0,
+                d.accent,
+            );
+            draw_text(
+                t,
+                s1.origin.x.0 + 16,
+                s1.origin.y.0 + 97,
+                "强调色",
+                C_TX2,
+                1,
+            );
+            let mut a = 0usize;
+            while a < 4 {
+                let ar = d.settings_accent_rect(a);
+                let selected = d.accent == a as u8;
+                let hov = d.hover_is(ar);
+                let cx_c = ar.origin.x.0 + 13;
+                let cy_c = ar.origin.y.0 + 13;
+                if selected {
+                    stroke_circle(t, cx_c, cy_c, 15, 2, rgb(0xF4_F8_FF));
+                } else if hov {
+                    stroke_round(
+                        t,
+                        rect(cx_c.saturating_sub(14), cy_c.saturating_sub(14), 29, 29),
+                        14,
+                        1,
+                        argb(0x66, 0xFFFFFF),
+                        true,
+                    );
+                }
+                fill_circle(t, cx_c, cy_c, 13, rgb(ACCENTS[a]));
+                a += 1;
+            }
+            slider_row(
+                t,
+                cx + 16,
+                s1.origin.y.0 + 130,
+                cw.saturating_sub(32),
+                "状态栏透明度",
+                92,
+                accent_rgba(d.accent),
+            );
+            slider_row(
+                t,
+                cx + 16,
+                s1.origin.y.0 + 170,
+                cw.saturating_sub(32),
+                "玻璃强度",
+                70,
+                accent_rgba(d.accent),
+            );
+            draw_text(t, cx + 16, s1.origin.y.0 + 214, "减少透明度", C_TX2, 1);
+            let tr = rect(cx + cw.saturating_sub(16 + 40), s1.origin.y.0 + 210, 40, 22);
+            toggle_pill(t, tr, false, accent_rgba(d.accent));
         }
         1 => {
-            // 桌面：图标大小 + 排序方式
-            text(t, "图标大小", mx + 18, my + 14, C_TX3, Some(C_BG2));
-            let seg = d.settings_seg_rect();
-            let cur = d.icon_size.index();
-            let rd = aui_widgets::segmented3(seg, cur, ac, C_BTN);
-            apply(t, &rd);
-            stroke(t, seg, C_LINE);
-            let third = seg.w.0 / 3;
-            let mut k = 0usize;
-            while k < 3 {
-                let sx = seg.origin.x.0 + third * k as u16;
-                let sw = if k == 2 {
-                    seg.w.0.saturating_sub(third * 2)
-                } else {
-                    third
-                };
-                let label = IconSize::ALL[k].label();
-                let tabr = rect(sx, seg.origin.y.0, sw, seg.h.0);
-                let hovered = cur != k as u8 && d.hover_is(tabr);
-                if hovered {
-                    stroke(t, tabr, ac);
-                }
-                text_center(
-                    t,
-                    label,
-                    sx + sw / 2,
-                    seg.origin.y.0 + 7,
-                    if cur == k as u8 {
-                        on_accent(d.accent)
-                    } else {
-                        C_TX2
-                    },
-                    Some(if cur == k as u8 { ac } else { C_BTN }),
-                );
-                k += 1;
-            }
-            text(t, "排序方式", mx + 18, my + 90, C_TX3, Some(C_BG2));
-            let mut k = 0usize;
-            while k < 4 {
-                let r = d.settings_sort_rect(k);
-                let selected = d.sort_key == SortKey::from_index(k as u8);
-                let hovered = !selected && d.hover_is(r);
-                let bg = if selected {
-                    mix(ac_tok, tc::BG2, 32)
-                } else if hovered {
-                    mix(ac_tok, tc::BTN, 16)
-                } else {
-                    C_BTN
-                };
-                fill(t, r, bg);
-                stroke(
+            settings_header(t, d, Icon::Desktop, "桌面", "图标大小与排列方式");
+            let cx = d.settings_content_x();
+            let cw = d.settings_content_w();
+            let cy = d.settings_content_origin().1;
+            // 桌面图标
+            let s0 = rect(cx, cy + 50, cw, 90);
+            fill_round(t, s0, 12, C_CARD);
+            draw_text(
+                t,
+                s0.origin.x.0 + 16,
+                s0.origin.y.0 + 14,
+                "桌面图标",
+                C_TX,
+                1,
+            );
+            draw_text(
+                t,
+                s0.origin.x.0 + 16,
+                s0.origin.y.0 + 51,
+                "图标大小",
+                C_TX2,
+                1,
+            );
+            segmented(
+                t,
+                d.settings_seg_rect(),
+                &["小", "中", "大"],
+                d.icon_size.index() as usize,
+                d.accent,
+            );
+            // 排序方式
+            let s1 = rect(cx, cy + 152, cw, 232);
+            fill_round(t, s1, 12, C_CARD);
+            draw_text(
+                t,
+                s1.origin.x.0 + 16,
+                s1.origin.y.0 + 14,
+                "排序方式",
+                C_TX,
+                1,
+            );
+            let mut i = 0usize;
+            while i < 4 {
+                let r = d.settings_sort_rect(i);
+                let selected = d.sort_key.index() as usize == i;
+                let hov = d.hover_is(r);
+                fill_round(
                     t,
                     r,
+                    10,
                     if selected {
-                        ac
-                    } else if hovered {
-                        mix(ac_tok, tc::LINE, 55)
+                        C_BG3
+                    } else if hov {
+                        C_TILE
                     } else {
-                        C_LINE
+                        C_BG2
                     },
                 );
-                text_center(
+                if selected {
+                    stroke_round(t, r, 10, 1, accent_rgba(d.accent), false);
+                }
+                let radio = rect(r.origin.x.0 + 12, r.origin.y.0 + 11, 16, 16);
+                stroke_circle(
                     t,
-                    SortKey::from_index(k as u8).label(),
-                    r.origin.x.0 + r.w.0 / 2,
-                    r.origin.y.0 + 8,
-                    if selected { C_TX } else { C_TX2 },
-                    Some(bg),
+                    radio.origin.x.0 + 8,
+                    radio.origin.y.0 + 8,
+                    7,
+                    1,
+                    if selected {
+                        accent_rgba(d.accent)
+                    } else {
+                        C_TX3
+                    },
                 );
-                k += 1;
+                if selected {
+                    fill_circle(
+                        t,
+                        radio.origin.x.0 + 8,
+                        radio.origin.y.0 + 8,
+                        4,
+                        accent_rgba(d.accent),
+                    );
+                }
+                draw_text(
+                    t,
+                    r.origin.x.0 + 38,
+                    r.origin.y.0 + 11,
+                    SortKey::from_index(i as u8).label(),
+                    C_TX,
+                    1,
+                );
+                if selected {
+                    draw_text_right(
+                        t,
+                        r.origin.x.0 + r.w.0 - 14,
+                        r.origin.y.0 + 11,
+                        "当前",
+                        accent_rgba(d.accent),
+                        1,
+                    );
+                }
+                i += 1;
             }
-            text(
-                t,
-                "网格：列优先自动排列（host-ui 桌面语义）",
-                mx + 18,
-                my + 206,
-                C_TX3,
-                Some(C_BG2),
-            );
-            text(
-                t,
-                "排序与图标大小即时重排桌面图标",
-                mx + 18,
-                my + 228,
-                C_TX3,
-                Some(C_BG2),
-            );
         }
         _ => {
-            // 系统：诚实信息
-            let (sw, sh) = d.screen();
-            let mut rb = [0u8; 24];
-            let dims = dims_str(&mut rb, sw, sh);
+            settings_header(t, d, Icon::Info, "系统与诊断", "设备信息与运行状态");
+            let cx = d.settings_content_x();
+            let cw = d.settings_content_w();
+            let cy = d.settings_content_origin().1;
+            let rows1 = [
+                ("设备名称", "Aurora Desktop"),
+                ("操作系统", "Aurora OS 0.1"),
+                ("处理器架构", "x86_64"),
+                ("内存", "2 GB (QEMU)"),
+            ];
+            let s0 = rect(cx, cy + 50, cw, 46 + 4 * 38 + 10);
+            fill_round(t, s0, 12, C_CARD);
+            draw_text(
+                t,
+                s0.origin.x.0 + 16,
+                s0.origin.y.0 + 14,
+                "设备信息",
+                C_TX,
+                1,
+            );
+            let mut i = 0usize;
+            while i < rows1.len() {
+                let y = s0.origin.y.0 + 46 + i as u16 * 38;
+                draw_text(t, s0.origin.x.0 + 16, y + 8, rows1[i].0, C_TX2, 1);
+                draw_text_right(t, s0.origin.x.0 + s0.w.0 - 16, y + 8, rows1[i].1, C_TX, 1);
+                if i + 1 < rows1.len() {
+                    fill_rect(
+                        t,
+                        rect(s0.origin.x.0 + 16, y + 37, s0.w.0.saturating_sub(32), 1),
+                        C_DIVIDER,
+                    );
+                }
+                i += 1;
+            }
+            let s1 = rect(cx, s0.origin.y.0 + s0.h.0 + 12, cw, 46 + 3 * 38 + 10);
+            fill_round(t, s1, 12, C_CARD);
+            draw_text(
+                t,
+                s1.origin.x.0 + 16,
+                s1.origin.y.0 + 14,
+                "运行状态",
+                C_TX,
+                1,
+            );
             let mut ub = [0u8; 32];
             let un = fmt_uptime(d.uptime_secs, &mut ub);
-            let up = core::str::from_utf8(&ub[..un]).unwrap_or("");
-            let rows: [(&str, &str); 7] = [
-                ("系统", "Aurora OS — AUI 桌面"),
-                ("桌面库", "aui-desktop（自研 GUI）"),
-                ("分辨率", dims),
-                ("输入", "PS/2 键盘 — PS/2 鼠标"),
-                ("显示", "Frame 双缓冲 — 脏矩形重绘"),
-                ("内核", "aurora-kernel — live-iso + desktop-ui"),
-                ("时钟", up),
+            let up_s = core::str::from_utf8(&ub[..un]).unwrap_or("运行 --:--:--");
+            let rows2 = [
+                ("运行时间", up_s),
+                ("桌面后端", "AuroraUI (no_std)"),
+                ("图形通道", "帧缓冲 / 串口 ktests"),
             ];
-            let mut k = 0usize;
-            while k < rows.len() {
-                let y = my + 16 + k as u16 * 36;
-                text(t, rows[k].0, mx + 20, y, C_TX3, Some(C_BG2));
-                text(t, rows[k].1, mx + 104, y, C_TX, Some(C_BG2));
-                k += 1;
+            let mut j = 0usize;
+            while j < rows2.len() {
+                let y = s1.origin.y.0 + 46 + j as u16 * 38;
+                draw_text(t, s1.origin.x.0 + 16, y + 8, rows2[j].0, C_TX2, 1);
+                draw_text_right(t, s1.origin.x.0 + s1.w.0 - 16, y + 8, rows2[j].1, C_TX, 1);
+                if j + 1 < rows2.len() {
+                    fill_rect(
+                        t,
+                        rect(s1.origin.x.0 + 16, y + 37, s1.w.0.saturating_sub(32), 1),
+                        C_DIVIDER,
+                    );
+                }
+                j += 1;
             }
-            text(
-                t,
-                "设置改动即时生效，未持久化（重启复位）",
-                mx + 20,
-                my + 16 + 7 * 36,
-                C_TX3,
-                Some(C_BG2),
-            );
         }
     }
 }
 
-// ---- 计算器 ----
+// ---------------------------------------------------------------------------
+// 计算器
+// ---------------------------------------------------------------------------
 
-fn draw_calculator<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
-    fill(t, c, C_BG2);
+fn paint_calculator<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Calculator);
+    fill_rect(t, c, C_BG2);
     let disp = d.calc_display_rect();
-    fill(t, disp, C_BG0);
-    stroke(t, disp, C_LINE);
-    let ac = accent_rgba(d.accent);
-    let right = disp.origin.x.0 + disp.w.0.saturating_sub(10);
-    let ty = disp.origin.y.0 + 19;
-    if d.calc_err {
-        text_right(t, "错误", right, ty, C_WARN, Some(C_BG0));
+    let mut vb = [0u8; 24];
+    let val_s = if d.calc_err {
+        "错误"
     } else {
-        let mut nb = [0u8; 24];
-        let n = aui_calc::itoa(&mut nb, d.calc.current());
-        let s = core::str::from_utf8(&nb[..n]).unwrap_or("0");
-        text_right(t, s, right, ty, C_TX, Some(C_BG0));
-    }
-    if let Some(op) = d.calc.pending_op() {
-        let sym = match op {
-            aui_calc::Op::Add => "+",
-            aui_calc::Op::Sub => "−",
-            aui_calc::Op::Mul => "×",
-            aui_calc::Op::Div => "÷",
-        };
-        text(t, sym, disp.origin.x.0 + 10, ty, ac, Some(C_BG0));
-    }
-    let ac_tok = ACCENTS[d.accent as usize];
-    let op_light = mix(ac_tok, 0xFF_FF_FF, 62);
+        fmt_i64(d.calc.display(), &mut vb)
+    };
+    let right = disp.origin.x.0 + disp.w.0 - 2;
+    draw_text_right(
+        t,
+        right,
+        disp.origin.y.0 + 60,
+        val_s,
+        if d.calc_err { C_WARN } else { C_TX },
+        2,
+    );
+    draw_text_right(t, right, disp.origin.y.0 + 22, "", C_TX3, 1);
     let mut i = 0usize;
     while i < 16 {
         let r = d.calc_key_rect(i);
         let label = CALC_KEYS[i];
-        let is_op = i == 3 || i == 7 || i == 11 || i == 15;
+        let is_op = matches!(i, 3 | 7 | 11 | 15);
         let is_eq = i == 14;
         let is_clear = i == 12;
-        let active_op = matches!(
-            (i, d.calc.pending_op()),
-            (3, Some(aui_calc::Op::Div))
-                | (7, Some(aui_calc::Op::Mul))
-                | (11, Some(aui_calc::Op::Sub))
-                | (15, Some(aui_calc::Op::Add))
-        );
-        let hovered = d.hover_is(r);
-        let bg = if is_eq || active_op {
-            ac
-        } else if hovered {
-            mix(ac_tok, tc::BTN, 16)
-        } else {
-            C_BTN
+        let hov = d.hover_is(r);
+        let pending = match label {
+            "÷" => d.calc.pending_op() == Some(aui_calc::Op::Div),
+            "×" => d.calc.pending_op() == Some(aui_calc::Op::Mul),
+            "−" => d.calc.pending_op() == Some(aui_calc::Op::Sub),
+            "+" => d.calc.pending_op() == Some(aui_calc::Op::Add),
+            _ => false,
         };
-        fill(t, r, bg);
-        stroke(
-            t,
-            r,
-            if is_eq || active_op {
-                ac
-            } else if hovered {
-                mix(ac_tok, tc::LINE, 55)
-            } else {
-                C_LINE
-            },
-        );
-        let fg = if is_eq || active_op {
-            on_accent(d.accent)
-        } else if is_clear {
-            C_WARN
+        let (bg, fg) = if is_eq {
+            (
+                if hov {
+                    rgb(ACCENT_DARKS[d.accent as usize % 4])
+                } else {
+                    accent_rgba(d.accent)
+                },
+                on_accent(d.accent),
+            )
         } else if is_op {
-            op_light
+            if pending {
+                (accent_rgba(d.accent), on_accent(d.accent))
+            } else {
+                // 在 bg2 上先把 soft 混成不透明底，保持按键不透明。
+                let base = mix(T_BG2, accent_rgb(d.accent), 16);
+                (rgb(base), accent_rgba(d.accent))
+            }
+        } else if is_clear {
+            (if hov { C_BTN_HOVER } else { C_BTN }, C_WARN)
         } else {
-            C_TX
+            (if hov { C_BG2 } else { C_BG3 }, C_TX)
         };
-        let w = text_w(label);
-        let tx = r.origin.x.0 + r.w.0.saturating_sub(w) / 2;
-        let tyy = r.origin.y.0 + r.h.0.saturating_sub(16) / 2;
-        text(t, label, tx, tyy, fg, Some(bg));
+        fill_round(t, r, 12, bg);
+        let scale = 1u16;
+        let tw = text_w(label, scale);
+        draw_text(
+            t,
+            r.origin.x.0 + r.w.0.saturating_sub(tw) / 2,
+            r.origin.y.0 + r.h.0.saturating_sub(16) / 2,
+            label,
+            fg,
+            scale,
+        );
         i += 1;
     }
 }
 
-// ---- 编辑器 ----
+// ---------------------------------------------------------------------------
+// 编辑器
+// ---------------------------------------------------------------------------
 
-fn draw_editor<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
-    fill(t, c, C_BG0);
-    let tb = d.editor_toolbar_rect();
-    fill(t, tb, C_BG1);
-    fill(
+fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Editor);
+    fill_rect(t, c, C_BG1);
+    let toolbar = d.editor_toolbar_rect();
+    fill_rect(t, toolbar, C_BG1);
+    fill_rect(
         t,
         rect(
-            tb.origin.x.0,
-            tb.origin.y.0 + tb.h.0.saturating_sub(1),
-            tb.w.0,
+            toolbar.origin.x.0,
+            toolbar.origin.y.0 + toolbar.h.0 - 1,
+            toolbar.w.0,
             1,
         ),
         C_LINE,
     );
-    text(
+    let tools = [Icon::Save, Icon::Undo, Icon::Redo, Icon::FileText];
+    let mut i = 0usize;
+    while i < tools.len() {
+        let tr = rect(
+            toolbar.origin.x.0 + 8 + i as u16 * 36,
+            toolbar.origin.y.0 + 2,
+            32,
+            32,
+        );
+        let hov = d.hover_is(tr);
+        if hov {
+            fill_round(t, tr, 8, C_BG3);
+        }
+        draw_icon(
+            t,
+            rect(tr.origin.x.0 + 8, tr.origin.y.0 + 8, 16, 16),
+            tools[i],
+            if hov { C_TX } else { C_TX2 },
+            false,
+        );
+        i += 1;
+    }
+    let tabs = d.editor_tabs_rect();
+    fill_rect(t, tabs, C_BG1);
+    fill_rect(
         t,
-        "待办.txt",
-        tb.origin.x.0 + 12,
-        tb.origin.y.0 + 8,
-        C_TX,
-        Some(C_BG1),
-    );
-    let tw = text_w("待办.txt");
-    fill(
-        t,
-        rect(
-            tb.origin.x.0 + 8,
-            tb.origin.y.0 + tb.h.0.saturating_sub(2),
-            tw + 8,
-            2,
-        ),
-        accent_rgba(d.accent),
-    );
-    // 右侧状态
-    let ed: &EditorState = &d.editor;
-    let mut nb1 = [0u8; 12];
-    let cs = dec_str(ed.chars(), &mut nb1);
-    let mut nb2 = [0u8; 12];
-    let ls = dec_str(ed.line_count() as u32, &mut nb2);
-    let mut sb = [0u8; 96];
-    let stat = join_into(
-        &mut sb,
-        &[
-            "字符 ",
-            cs,
-            " — 行 ",
-            ls,
-            if ed.dirty {
-                " — 已修改"
-            } else {
-                " — 已保存"
-            },
-        ],
-    );
-    text_right(
-        t,
-        stat,
-        tb.origin.x.0 + tb.w.0.saturating_sub(12),
-        tb.origin.y.0 + 8,
-        if ed.dirty { C_WARN } else { C_TX3 },
-        Some(C_BG1),
-    );
-    // 文本区
-    let a = d.editor_area_rect();
-    let gutter = 42u16.min(a.w.0);
-    fill(t, rect(a.origin.x.0, a.origin.y.0, gutter, a.h.0), C_BG1);
-    fill(
-        t,
-        rect(a.origin.x.0 + gutter, a.origin.y.0, 1, a.h.0),
+        rect(tabs.origin.x.0, tabs.origin.y.0 + tabs.h.0 - 1, tabs.w.0, 1),
         C_LINE,
     );
-    let y0 = a.origin.y.0 + 8;
-    let text_x = a.origin.x.0 + gutter + 10;
+    let tab = rect(tabs.origin.x.0 + 6, tabs.origin.y.0 + 2, 132, 34);
+    fill_round(t, tab, 8, C_BG2);
+    draw_text(
+        t,
+        tab.origin.x.0 + 12,
+        tab.origin.y.0 + 9,
+        "待办.txt",
+        C_TX,
+        1,
+    );
+    if d.editor.dirty {
+        fill_circle(
+            t,
+            tab.origin.x.0 + 100,
+            tab.origin.y.0 + 17,
+            3,
+            accent_rgba(d.accent),
+        );
+    }
+    let area = d.editor_area_rect();
+    fill_rect(t, area, C_EDITOR_BG);
     let vis = d.editor_visible();
-    let scroll = ed.scroll;
-    let lc = ed.line_count();
+    let total = d.editor.line_count();
+    let start = d.editor.scroll.min(total);
     let mut row = 0u16;
     while row < vis {
-        let li = scroll + row;
-        if li >= lc {
+        let idx = start + row;
+        if idx >= total {
             break;
         }
-        let ly = y0 + row * 19;
-        let mut nb = [0u8; 12];
-        let ns = dec_str(li as u32 + 1, &mut nb);
-        text_right(
-            t,
-            ns,
-            a.origin.x.0 + gutter.saturating_sub(8),
-            ly,
-            C_TX3,
-            Some(C_BG1),
-        );
-        text(t, ed.line(li), text_x, ly, C_TX, Some(C_BG0));
+        let line = d.editor.line(idx);
+        let y = area.origin.y.0 + 12 + row * 19;
+        draw_text(t, area.origin.x.0 + 18, y, line, C_EDITOR_TX, 1);
+        if idx + 1 == total {
+            let cx = area.origin.x.0 + 18 + text_w(line, 1) + 1;
+            blend_rect(t, rect(cx, y, 2, 16), accent_rgba(d.accent));
+        }
         row += 1;
     }
-    if d.focused_app() == Some(App::Editor) {
-        let cur = ed.cursor_line();
-        if cur >= scroll && cur < scroll.saturating_add(vis) {
-            let crow = cur - scroll;
-            let txt = ed.line(cur);
-            let cx = text_x.saturating_add(text_w(txt));
-            let cy = y0 + crow * 19 + 2;
-            fill(t, rect(cx, cy, 2, 16), accent_rgba(d.accent));
-        }
-    }
 }
 
-// ---- 关于 ----
+// ---------------------------------------------------------------------------
+// 关于 / 监视器 / 浏览器 / 图片
+// ---------------------------------------------------------------------------
 
-fn draw_about<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
-    fill(t, c, C_BG2);
-    let ac = accent_rgba(d.accent);
+fn paint_about<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::About);
+    fill_rect(t, c, C_BG2);
     let cx = c.origin.x.0 + c.w.0 / 2;
-    let lx = cx.saturating_sub(44);
-    let ly = c.origin.y.0 + 16;
-    fill(t, rect(lx, ly, 88, 88), ac);
-    text_center(t, "A", cx, ly + 36, on_accent(d.accent), Some(ac));
-    text_center(t, "Aurora OS", cx, ly + 98, C_TX, Some(C_BG2));
-    text_center(
+    let logo = rect(cx.saturating_sub(24), c.origin.y.0 + 22, 48, 48);
+    fill_round(t, logo, 14, accent_rgba(d.accent));
+    draw_text(
         t,
-        "自研内核 — 自研图形界面",
+        logo.origin.x.0 + 16,
+        logo.origin.y.0 + 16,
+        "A",
+        on_accent(d.accent),
+        2,
+    );
+    draw_text_center(t, cx, c.origin.y.0 + 82, "Aurora OS", C_TX, 2);
+    draw_text_center(
+        t,
         cx,
-        ly + 122,
+        c.origin.y.0 + 120,
+        "AuroraUI 自研桌面 · 纯 Rust no_std",
         C_TX2,
-        Some(C_BG2),
+        1,
     );
-    fill(
-        t,
-        rect(
-            c.origin.x.0 + c.w.0 / 6,
-            ly + 150,
-            c.w.0.saturating_sub(c.w.0 / 3),
-            1,
-        ),
-        C_DIVIDER,
+    let card = rect(
+        c.origin.x.0 + 24,
+        c.origin.y.0 + 152,
+        c.w.0.saturating_sub(48),
+        112,
     );
-    text_center(
+    fill_round(t, card, 12, C_CARD);
+    let rows = [
+        ("版本", "0.1.0 · beta"),
+        ("图形", "AuroraUI 自研 GUI"),
+        ("内核", "aurora-kernel x86_64"),
+        ("桌面", "host-ui 风格对齐"),
+    ];
+    let mut i = 0usize;
+    while i < rows.len() {
+        let y = card.origin.y.0 + 12 + i as u16 * 24;
+        draw_text(t, card.origin.x.0 + 14, y, rows[i].0, C_TX3, 1);
+        draw_text_right(t, card.origin.x.0 + card.w.0 - 14, y, rows[i].1, C_TX2, 1);
+        i += 1;
+    }
+    draw_text_center(
         t,
-        "AuroraUI Desktop 0.1 — AUI 桌面",
         cx,
-        ly + 162,
-        C_TX,
-        Some(C_BG2),
+        card.origin.y.0 + card.h.0 + 12,
+        "自研图形栈 · 未接入网络",
+        C_TX3,
+        1,
     );
-    let (sw, sh) = d.screen();
-    let mut rb = [0u8; 24];
-    let dims = dims_str(&mut rb, sw, sh);
-    let mut sb = [0u8; 96];
-    let res = join_into(&mut sb, &["分辨率 ", dims]);
-    text_center(t, res, cx, ly + 184, C_TX2, Some(C_BG2));
+}
+
+fn stat_card<T: PixelTarget>(t: &mut T, r: Rect, title: &str, value: &str, frac: u8, fill: u32) {
+    fill_round(t, r, 12, C_CARD);
+    let x = r.origin.x.0 + 14;
+    let w = r.w.0.saturating_sub(28);
+    draw_text(t, x, r.origin.y.0 + 12, title, C_TX2, 1);
+    draw_text(t, x, r.origin.y.0 + 34, value, C_TX, 1);
+    let ty = r.origin.y.0 + r.h.0.saturating_sub(22);
+    fill_round(t, rect(x, ty, w, 6), 3, C_BTN);
+    let fw = ((w as u32 * frac as u32) / 100).max(6) as u16;
+    fill_round(t, rect(x, ty, fw.min(w), 6), 3, fill);
+}
+
+fn paint_monitor<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Monitor);
+    fill_rect(t, c, C_BG2);
+    let pad = 16u16;
+    let x = c.origin.x.0 + pad;
+    let w = c.w.0.saturating_sub(pad * 2);
+    draw_text(t, x, c.origin.y.0 + pad, "系统概览", C_TX, 1);
+    draw_text_right(t, x + w, c.origin.y.0 + pad, "实时演示数据", C_TX3, 1);
+    let top = c.origin.y.0 + pad + 28;
+    let gap = 10u16;
+    let cw = w.saturating_sub(gap) / 2;
+    let cr = rect(x, top, cw, 92);
+    stat_card(t, cr, "CPU", "23%", 23, accent_rgba(d.accent));
+    let cr2 = rect(x + cw + gap, top, cw, 92);
+    stat_card(t, cr2, "内存", "6.1 / 16 GB", 38, C_GREEN);
+    let cr3 = rect(x, top + 92 + gap, w, 92);
+    stat_card(t, cr3, "磁盘", "412 / 512 GB", 80, C_WARN);
+    let info = rect(x, top + 2 * (92 + gap), w, 92);
+    fill_round(t, info, 12, C_CARD);
     let mut ub = [0u8; 32];
-    let n = fmt_uptime(d.uptime_secs, &mut ub);
-    let up = core::str::from_utf8(&ub[..n]).unwrap_or("");
-    text_center(t, up, cx, ly + 206, C_TX2, Some(C_BG2));
-}
-
-// ---------------------------------------------------------------------------
-// 启动器 / 控制中心 / 右键菜单 / 指针
-// ---------------------------------------------------------------------------
-
-fn reveal_clip(d: &Desktop, anim: Option<Anim>, full: Rect) -> Rect {
-    let permille = d.overlay_progress(anim);
-    let scaled = (u32::from(full.h.0) * u32::from(permille)) / 1000;
-    let h = scaled.max(1).min(u32::from(full.h.0)) as u16;
-    rect(full.origin.x.0, full.origin.y.0, full.w.0, h)
-}
-
-fn draw_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let p = d.launcher_panel_rect();
-    let reveal = reveal_clip(d, d.launcher_anim, p);
-    let mut sub = ClipTarget::new(t, reveal);
-    draw_launcher_inner(d, &mut sub, p);
-}
-
-fn draw_launcher_inner<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect) {
-    let ac_tok = ACCENTS[d.accent as usize];
-    let ac = accent_rgba(d.accent);
-    fill(t, p, C_BG1);
-    stroke(t, p, C_LINE);
-    fill(t, rect(p.origin.x.0, p.origin.y.0, p.w.0, 2), ac);
-    text(
+    let un = fmt_uptime(d.uptime_secs, &mut ub);
+    let up_s = core::str::from_utf8(&ub[..un]).unwrap_or("运行 --:--:--");
+    draw_text(
         t,
-        "应用",
-        p.origin.x.0 + 20,
-        p.origin.y.0 + 16,
-        C_TX,
-        Some(C_BG1),
+        info.origin.x.0 + 14,
+        info.origin.y.0 + 12,
+        "运行状态",
+        C_TX2,
+        1,
     );
-    text_right(
+    draw_text(t, info.origin.x.0 + 14, info.origin.y.0 + 36, up_s, C_TX, 1);
+    draw_text(
         t,
-        "AuroraUI — 启动器",
-        p.origin.x.0 + p.w.0.saturating_sub(20),
-        p.origin.y.0 + 16,
+        info.origin.x.0 + 14,
+        info.origin.y.0 + 60,
+        "已打开窗口",
         C_TX3,
-        Some(C_BG1),
+        1,
     );
+    let mut open_n = 0u32;
+    for w in &d.wins {
+        if w.open {
+            open_n += 1;
+        }
+    }
+    let mut ob = [0u8; 12];
+    let os = fmt_u32(open_n, &mut ob);
+    draw_text_right(
+        t,
+        info.origin.x.0 + info.w.0 - 14,
+        info.origin.y.0 + 60,
+        os,
+        C_TX2,
+        1,
+    );
+}
+
+fn paint_browser<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Browser);
+    fill_rect(t, c, C_BG2);
+    let tb = rect(c.origin.x.0, c.origin.y.0, c.w.0, 44);
+    fill_rect(t, tb, C_BG1);
+    fill_rect(
+        t,
+        rect(tb.origin.x.0, tb.origin.y.0 + 43, tb.w.0, 1),
+        C_LINE,
+    );
+    let nav = [Icon::Back, Icon::Forward, Icon::Up];
     let mut i = 0usize;
-    while i < APP_COUNT {
-        let app = App::ALL[i];
-        let r = d.launcher_tile_rect(i);
-        let hovered = d.hover_is(r);
-        let bg = if hovered {
-            mix(ac_tok, tc::CARD, 24)
-        } else {
-            mix(ac_tok, tc::CARD, 12)
-        };
-        fill(t, r, bg);
-        stroke(
-            t,
-            r,
-            if hovered {
-                mix(ac_tok, tc::LINE, 55)
-            } else {
-                C_LINE
-            },
+    while i < 3 {
+        let nr = rect(
+            tb.origin.x.0 + 10 + i as u16 * 34,
+            tb.origin.y.0 + 6,
+            32,
+            32,
         );
-        let ib = rect(
-            r.origin.x.0 + r.w.0.saturating_sub(48) / 2,
-            r.origin.y.0 + 18,
-            48,
-            48,
-        );
-        let tile_bg = mix(ac_tok, tc::TILE, 25);
-        fill(t, ib, tile_bg);
-        stroke(t, ib, mix(ac_tok, tc::LINE, 45));
-        draw_app_icon(t, ib, app, d.accent, Some(tile_bg));
-        text_center(
+        let hov = d.hover_is(nr);
+        if hov {
+            fill_round(t, nr, 8, C_BG3);
+        }
+        draw_icon(
             t,
-            app.title(),
-            r.origin.x.0 + r.w.0 / 2,
-            r.origin.y.0 + 84,
+            rect(nr.origin.x.0 + 8, nr.origin.y.0 + 8, 16, 16),
+            nav[i],
+            C_TX2,
+            false,
+        );
+        i += 1;
+    }
+    let addr = rect(
+        tb.origin.x.0 + 116,
+        tb.origin.y.0 + 7,
+        tb.w.0.saturating_sub(116 + 12),
+        30,
+    );
+    fill_round(t, addr, 10, C_BG3);
+    stroke_round(t, addr, 10, 1, C_LINE, false);
+    draw_icon(
+        t,
+        rect(addr.origin.x.0 + 10, addr.origin.y.0 + 7, 16, 16),
+        Icon::Shield,
+        accent_rgb(d.accent),
+        false,
+    );
+    draw_text(
+        t,
+        addr.origin.x.0 + 32,
+        addr.origin.y.0 + 7,
+        "aurora://start",
+        C_TX2,
+        1,
+    );
+    // 起始页
+    let cx = c.origin.x.0 + c.w.0 / 2;
+    draw_text_center(t, cx, c.origin.y.0 + 84, "Aurora", accent_rgba(d.accent), 2);
+    draw_text_center(
+        t,
+        cx,
+        c.origin.y.0 + 124,
+        "自研浏览器 · 演示起始页",
+        C_TX2,
+        1,
+    );
+    let cards = [
+        ("文件", "浏览本地文件", Icon::Folder),
+        ("终端", "打开 auish 终端", Icon::Terminal),
+        ("文档", "查看待办文档", Icon::FileText),
+        ("设置", "外观与桌面设置", Icon::Gear),
+    ];
+    let gap = 12u16;
+    let card_w = c.w.0.saturating_sub(80 + gap) / 2;
+    let start_y = c.origin.y.0 + 160;
+    let mut k = 0usize;
+    while k < 4 {
+        let col = (k % 2) as u16;
+        let row = (k / 2) as u16;
+        let cr = rect(
+            c.origin.x.0 + 40 + col * (card_w + gap),
+            start_y + row * 88,
+            card_w,
+            76,
+        );
+        fill_round(t, cr, 12, C_CARD);
+        draw_icon(
+            t,
+            rect(cr.origin.x.0 + 14, cr.origin.y.0 + 16, 28, 28),
+            cards[k].2,
+            accent_rgb(d.accent),
+            false,
+        );
+        draw_text(
+            t,
+            cr.origin.x.0 + 54,
+            cr.origin.y.0 + 18,
+            cards[k].0,
             C_TX,
-            Some(bg),
-        );
-        text_center(
-            t,
-            app_desc(app),
-            r.origin.x.0 + r.w.0 / 2,
-            r.origin.y.0 + 104,
-            C_TX3,
-            Some(bg),
-        );
-        i += 1;
-    }
-    fill(
-        t,
-        rect(
-            p.origin.x.0 + 18,
-            p.origin.y.0 + p.h.0.saturating_sub(26),
-            p.w.0.saturating_sub(36),
             1,
-        ),
-        C_DIVIDER,
-    );
-    text_center(
-        t,
-        "点击磁贴打开应用 — Esc 或点击空白关闭",
-        p.origin.x.0 + p.w.0 / 2,
-        p.origin.y.0 + p.h.0.saturating_sub(22),
-        C_TX3,
-        Some(C_BG1),
-    );
-}
-
-fn draw_control_panel<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let p = d.control_panel_rect();
-    let reveal = reveal_clip(d, d.control_anim, p);
-    let mut sub = ClipTarget::new(t, reveal);
-    draw_control_panel_inner(d, &mut sub, p);
-}
-
-fn draw_control_panel_inner<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect) {
-    fill(t, p, C_BG2);
-    stroke(t, p, C_LINE);
-    fill(
-        t,
-        rect(p.origin.x.0, p.origin.y.0, p.w.0, 2),
-        accent_rgba(d.accent),
-    );
-    text(
-        t,
-        "控制中心",
-        p.origin.x.0 + 16,
-        p.origin.y.0 + 12,
-        C_TX,
-        Some(C_BG2),
-    );
-    text(
-        t,
-        "壁纸",
-        p.origin.x.0 + 16,
-        p.origin.y.0 + 44,
-        C_TX3,
-        Some(C_BG2),
-    );
-    let ac = accent_rgba(d.accent);
-    let mut i = 0usize;
-    while i < 3 {
-        let r = d.cc_swatch_rect(i);
-        let mut dy = 0u16;
-        while dy < r.h.0 {
-            let col = crate::wallpaper_color(i, dy, r.h.0);
-            t.fill_span(r.origin.y.0 + dy, r.origin.x.0, r.origin.x.0 + r.w.0, col);
-            dy += 1;
-        }
-        if d.wallpaper == i as u8 {
-            stroke2(t, r, ac);
-        } else if d.hover_is(r) {
-            stroke(t, r, ac);
-        } else {
-            stroke(t, r, C_LINE);
-        }
-        text_center(
-            t,
-            WALLPAPER_NAMES[i],
-            r.origin.x.0 + r.w.0 / 2,
-            r.origin.y.0 + r.h.0 + 5,
-            if d.wallpaper == i as u8 { C_TX } else { C_TX2 },
-            Some(C_BG2),
         );
-        i += 1;
+        draw_text(
+            t,
+            cr.origin.x.0 + 54,
+            cr.origin.y.0 + 40,
+            cards[k].1,
+            C_TX3,
+            1,
+        );
+        k += 1;
     }
-    text(
+    draw_text_center(
         t,
-        "强调色",
-        p.origin.x.0 + 16,
-        p.origin.y.0 + 140,
+        cx,
+        c.origin.y.0 + c.h.0.saturating_sub(32),
+        "未接入网络栈 · 仅演示起始页",
         C_TX3,
-        Some(C_BG2),
+        1,
+    );
+}
+
+fn paint_photos<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Photos);
+    fill_rect(t, c, C_BG2);
+    let pad = 16u16;
+    draw_text(t, c.origin.x.0 + pad, c.origin.y.0 + pad, "图片", C_TX, 1);
+    draw_text(
+        t,
+        c.origin.x.0 + pad + 48,
+        c.origin.y.0 + pad,
+        "6 张照片 · 演示素材",
+        C_TX3,
+        1,
     );
     let mut i = 0usize;
-    while i < 3 {
-        let r = d.cc_accent_rect(i);
-        let bg = accent_rgba(i as u8);
-        fill(t, r, bg);
-        stroke(
+    while i < 6 {
+        let r = d.photos_tile_rect(i);
+        let sel = d.photo_sel == i as u8;
+        let hov = d.hover_is(r);
+        paint_wallpaper_rect(t, r, i, 10);
+        if sel {
+            stroke_round(t, r, 10, 2, accent_rgba(d.accent), false);
+        } else if hov {
+            stroke_round(t, r, 10, 1, argb(0x55, 0xFFFFFF), true);
+        }
+        // 底部名称条。
+        blend_rect(
             t,
-            r,
-            if d.accent == i as u8 || d.hover_is(r) {
-                C_WHITE
-            } else {
-                C_LINE
-            },
+            rect(
+                r.origin.x.0 + 1,
+                r.origin.y.0 + r.h.0 - 24,
+                r.w.0.saturating_sub(2),
+                23,
+            ),
+            argb(0x99, 0x000000),
         );
-        text(
+        draw_text(
             t,
-            ACCENT_NAMES[i],
             r.origin.x.0 + 10,
-            r.origin.y.0 + 9,
-            on_accent(i as u8),
-            Some(bg),
+            r.origin.y.0 + r.h.0 - 21,
+            WALLPAPER_NAMES[i],
+            C_WHITE,
+            1,
         );
         i += 1;
     }
-    let sb = d.cc_settings_rect();
-    let sb_bg = if d.hover_is(sb) { C_BG3 } else { C_BTN };
-    fill(t, sb, sb_bg);
-    stroke(t, sb, if d.hover_is(sb) { ac } else { C_LINE });
-    text_center(
+}
+
+// ---------------------------------------------------------------------------
+// 任务栏
+// ---------------------------------------------------------------------------
+
+fn tray_button<T: PixelTarget>(d: &Desktop, t: &mut T, r: Rect, icon: Icon, active: bool) {
+    let hov = d.hover_is(r);
+    if hov || active {
+        fill_round(t, r, 7, C_BG3);
+    }
+    let col = if active { C_TX } else { C_TX2 };
+    draw_icon(
         t,
-        "打开设置",
-        sb.origin.x.0 + sb.w.0 / 2,
-        sb.origin.y.0 + 9,
-        C_TX,
-        Some(sb_bg),
+        rect(r.origin.x.0 + 7, r.origin.y.0 + 7, 18, 18),
+        icon,
+        col,
+        false,
     );
 }
 
-fn draw_ctx<T: PixelTarget>(d: &Desktop, t: &mut T) {
+fn paint_taskbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let (sw, _sh) = d.screen();
+    let bar = d.taskbar_rect();
+    blend_rect(t, bar, argb(0xF0, 0x0D_18_2A));
+    fill_rect(t, rect(0, bar.origin.y.0, sw, 1), argb(0x14, 0xFFFFFF));
+    let by = bar.origin.y.0;
+
+    // 左侧：显示桌面（网格）+ 用户胶囊。
+    let dr = d.taskbar_desktop_rect();
+    tray_button(d, t, dr, Icon::Grid, false);
+    let ur = d.taskbar_user_rect();
+    let uh = ur;
+    if d.hover_is(ur) {
+        fill_round(t, uh, 7, C_BG3);
+    }
+    // 头像 18 accent + X
+    let av_cx = uh.origin.x.0 + 9 + 9;
+    let av_cy = uh.origin.y.0 + 15;
+    fill_circle(t, av_cx, av_cy, 9, accent_rgba(d.accent));
+    draw_text(t, av_cx - 4, av_cy - 8, "X", on_accent(d.accent), 1);
+    draw_text(t, uh.origin.x.0 + 34, uh.origin.y.0 + 7, "xiao", C_TX2, 1);
+    let badge = rect(uh.origin.x.0 + 73, uh.origin.y.0 + 7, 54, 17);
+    fill_round(t, badge, 8, C_BG3);
+    draw_text(
+        t,
+        badge.origin.x.0 + 3,
+        badge.origin.y.0 + 1,
+        "管理员",
+        C_TX3,
+        1,
+    );
+
+    // 右侧：控制中心按钮、铃铛、时间、电量等。
+    let cc = d.cc_rect();
+    tray_button(d, t, cc, Icon::Sliders, d.control_open);
+    let time = d.taskbar_time_rect();
+    tray_button(d, t, d.taskbar_bell_rect(), Icon::Bell, false);
+    let sep_x = d.taskbar_sep_x();
+    fill_rect(t, rect(sep_x, by + 9, 1, 18), C_BG3);
+    let pct_r = d.taskbar_pct_rect();
+    draw_text_center(t, pct_r.origin.x.0 + 15, by + 10, "82%", C_TX2, 1);
+    tray_button(
+        d,
+        t,
+        d.taskbar_battery_rect(),
+        Icon::Battery,
+        d.control_open,
+    );
+    tray_button(d, t, d.taskbar_volume_rect(), Icon::Volume, d.control_open);
+    tray_button(d, t, d.taskbar_wifi_rect(), Icon::Wifi, false);
+    let ime = d.taskbar_ime_rect();
+    draw_text_center(t, ime.origin.x.0 + 14, by + 10, "中", C_TX2, 1);
+
+    // 时间双行：HH:MM（等宽 tx）+ 状态副行（10.5px tx2）。
+    let mut cbuf = [0u8; 8];
+    let cn = fmt_clock(d.uptime_secs, &mut cbuf);
+    let clock_s = core::str::from_utf8(&cbuf[..cn]).unwrap_or("--:--");
+    draw_text_right(t, time.origin.x.0 + time.w.0 - 2, by + 2, clock_s, C_TX, 1);
+    draw_text_right(
+        t,
+        time.origin.x.0 + time.w.0 - 2,
+        by + 18,
+        if d.uptime_secs.is_some() {
+            "运行中"
+        } else {
+            "未标定"
+        },
+        C_TX2,
+        1,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Dock（含悬停预览/气泡）
+// ---------------------------------------------------------------------------
+
+fn dock_active(d: &Desktop, slot: usize) -> bool {
+    match DOCK_APPS.get(slot).and_then(|o| *o) {
+        Some(app) => d.wins[app.index()].open,
+        None => false,
+    }
+}
+
+fn dock_focused(d: &Desktop, slot: usize) -> bool {
+    match DOCK_APPS.get(slot).and_then(|o| *o) {
+        Some(app) => d.focus == app.index() as i8 && d.wins[app.index()].open,
+        None => false,
+    }
+}
+
+fn dock_preview_rect(d: &Desktop, slot: usize) -> Option<Rect> {
+    let btn = d.dock_item_rect(slot);
+    if btn.w.0 == 0 {
+        return None;
+    }
+    if dock_active(d, slot) {
+        let px = (btn.origin.x.0 as i32 + (btn.w.0 as i32 - 200) / 2).max(0) as u16;
+        Some(rect(px, btn.origin.y.0.saturating_sub(10 + 132), 200, 132))
+    } else {
+        let label = dock_label(slot);
+        let tw = text_w(label, 1);
+        let w = (tw + 20).max(48);
+        Some(rect(
+            btn.origin.x.0 + btn.w.0 / 2 - w / 2,
+            btn.origin.y.0.saturating_sub(8 + 24),
+            w,
+            24,
+        ))
+    }
+}
+
+fn paint_dock_hover<T: PixelTarget>(d: &Desktop, t: &mut T, slot: usize, btn: Rect) {
+    if !d.hover_is(btn) {
+        return;
+    }
+    let label = dock_label(slot);
+    if dock_active(d, slot) {
+        let pr = dock_preview_rect(d, slot).unwrap_or(btn);
+        // 投影 + 列表卡片（pop #0B1220F7，1px 聚焦边，圆角 8）。
+        blend_round(
+            t,
+            rect(
+                pr.origin.x.0.saturating_sub(2),
+                pr.origin.y.0 + 6,
+                pr.w.0 + 4,
+                pr.h.0 + 2,
+            ),
+            10,
+            argb(0x30, 0x000000),
+        );
+        blend_round(t, pr, 8, argb(0xF7, 0x0B_12_20));
+        stroke_round(t, pr, 8, 1, C_LINE_FOCUS, false);
+        draw_icon(
+            t,
+            rect(pr.origin.x.0 + 10, pr.origin.y.0 + 9, 14, 14),
+            icon_for_dock(slot),
+            C_GLASS_INK,
+            false,
+        );
+        draw_text(
+            t,
+            pr.origin.x.0 + 30,
+            pr.origin.y.0 + 7,
+            label,
+            C_GLASS_INK,
+            1,
+        );
+        let pv = rect(
+            pr.origin.x.0 + 8,
+            pr.origin.y.0 + 30,
+            pr.w.0.saturating_sub(16),
+            pr.h.0.saturating_sub(38),
+        );
+        blend_round(t, pv, 6, argb(0x4D, 0x000000));
+        let big = rect(
+            pv.origin.x.0 + pv.w.0 / 2 - 28,
+            pv.origin.y.0 + pv.h.0 / 2 - 28,
+            56,
+            56,
+        );
+        draw_icon(t, big, icon_for_dock(slot), argb(0x2E, 0xFFFFFF), true);
+    } else {
+        let tr = dock_preview_rect(d, slot).unwrap_or(btn);
+        blend_round(t, tr, 6, argb(0xF7, 0x0B_12_20));
+        stroke_round(t, tr, 6, 1, C_LINE_FOCUS, false);
+        draw_text_center(
+            t,
+            tr.origin.x.0 + tr.w.0 / 2,
+            tr.origin.y.0 + 4,
+            label,
+            C_GLASS_INK,
+            1,
+        );
+    }
+}
+
+fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let panel = d.dock_rect();
+    glass_panel(t, panel, argb(0x99, 0x0A_14_26), 10);
+    // 2 条竖分隔线（7×30 容器内 1px 渐变线，用三段近似）。
+    let mut which = 0usize;
+    while which < 2 {
+        let x = d.dock_sep_x(which) + 3;
+        let y = panel.origin.y.0 + 20;
+        blend_rect(t, rect(x, y, 1, 8), argb(0x26, 0xFFFFFF));
+        blend_rect(t, rect(x, y + 8, 1, 14), argb(0x59, 0xFFFFFF));
+        blend_rect(t, rect(x, y + 22, 1, 8), argb(0x26, 0xFFFFFF));
+        which += 1;
+    }
+    let mut slot = 0usize;
+    while slot < DOCK_SLOTS {
+        let btn = d.dock_item_rect(slot);
+        let tile = rect(btn.origin.x.0 + 3, btn.origin.y.0 + 3, 46, 46);
+        let active = dock_active(d, slot);
+        let focused = dock_focused(d, slot);
+        let hovered = d.hover_is(btn);
+        if hovered || (active && focused) {
+            blend_round(t, tile, 6, argb(0x2B, 0xFFFFFF));
+        }
+        draw_icon(
+            t,
+            rect(tile.origin.x.0 + 11, tile.origin.y.0 + 11, 24, 24),
+            icon_for_dock(slot),
+            C_GLASS_INK,
+            false,
+        );
+        if active {
+            let w = if focused { 14 } else { 8 };
+            let ix = tile.origin.x.0 + (46 - w) / 2;
+            let iy = tile.origin.y.0 + 46 - 4 - 2;
+            if focused {
+                fill_round(t, rect(ix, iy, w, 4), 2, C_RED_LINE);
+            } else {
+                blend_round(t, rect(ix, iy, w, 4), 2, argb(0x8C, 0xFFFFFF));
+            }
+        }
+        slot += 1;
+    }
+    // 悬停预览/气泡（在所有 Dock 按钮之后画，盖在上方）。
+    if let Some(hr) = d.hover_rect_at(d.ptr.0, d.ptr.1) {
+        let mut s = 0usize;
+        while s < DOCK_SLOTS {
+            if d.dock_item_rect(s) == hr {
+                paint_dock_hover(d, t, s, hr);
+                break;
+            }
+            s += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 启动器 / 控制中心 / 右键菜单
+// ---------------------------------------------------------------------------
+
+fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let dy = 1000u16.saturating_sub(d.overlay_progress(d.launcher_anim)) * 8 / 1000;
+    let mut tt = TranslateTarget::new(t, dy);
+    let t = &mut tt;
+    let p = d.launcher_panel_rect();
+    glass_panel(t, p, argb(0xC7, 0x0A_14_26), 10);
+    let sr = d.launcher_search_rect();
+    blend_round(t, sr, 9, argb(0x1F, 0xFFFFFF));
+    stroke_round(t, sr, 9, 1, argb(0x47, 0xFFFFFF), true);
+    draw_icon(
+        t,
+        rect(sr.origin.x.0 + 11, sr.origin.y.0 + 9, 16, 16),
+        Icon::Search,
+        C_GLASS_INK,
+        false,
+    );
+    draw_text(
+        t,
+        sr.origin.x.0 + 32,
+        sr.origin.y.0 + 9,
+        "搜索应用、文件和设置…",
+        argb(0xC7, T_GLASS_INK),
+        1,
+    );
+    draw_text(
+        t,
+        p.origin.x.0 + 16,
+        p.origin.y.0 + 60,
+        "所有应用",
+        argb(0xC7, T_GLASS_INK),
+        1,
+    );
+    let mut i = 0usize;
+    while i < LAUNCHER_TILES {
+        let tr = d.launcher_tile_rect(i);
+        let hov = d.hover_is(tr);
+        if hov {
+            blend_round(t, tr, 8, argb(0x14, 0xFFFFFF));
+        }
+        let tw = tr.w.0;
+        let bx = tr.origin.x.0 + tw.saturating_sub(42) / 2;
+        let by = tr.origin.y.0 + 6;
+        let br = rect(bx, by, 42, 42);
+        // 图标块：线性渐变 #FFFFFF40→#FFFFFF12 + 1px #FFFFFF47，圆角 10。
+        blend_round(t, br, 10, argb(0x26, 0xFFFFFF));
+        // 顶部略亮（用顶部 2/3 叠加一层薄白）。
+        blend_round(t, rect(bx + 1, by + 1, 40, 20), 9, argb(0x10, 0xFFFFFF));
+        stroke_round(t, br, 10, 1, argb(0x47, 0xFFFFFF), true);
+        draw_icon(
+            t,
+            rect(bx + 10, by + 10, 22, 22),
+            icon_for_launcher(i),
+            C_GLASS_INK,
+            false,
+        );
+        draw_text_center(
+            t,
+            tr.origin.x.0 + tw / 2,
+            tr.origin.y.0 + 51,
+            LAUNCHER_APPS[i],
+            C_GLASS_INK,
+            1,
+        );
+        i += 1;
+    }
+    // 底部分隔线 + 账户 + 电源
+    let pr = d.launcher_power_rect();
+    let sep_y = pr.origin.y.0.saturating_sub(9);
+    blend_rect(
+        t,
+        rect(p.origin.x.0 + 16, sep_y, p.w.0.saturating_sub(32), 1),
+        argb(0x2E, 0xFFFFFF),
+    );
+    // 账户
+    let av_cx = p.origin.x.0 + 16 + 14;
+    let av_cy = pr.origin.y.0 + 16;
+    fill_circle(t, av_cx, av_cy, 14, accent_rgba(d.accent));
+    draw_text(t, av_cx - 4, av_cy - 8, "X", on_accent(d.accent), 1);
+    draw_text(t, av_cx + 22, av_cy - 8, "xiao", C_GLASS_INK, 1);
+    // 电源按钮 32×32
+    let hov = d.hover_is(pr);
+    blend_round(
+        t,
+        pr,
+        8,
+        if hov {
+            argb(0x2E, 0xFFFFFF)
+        } else {
+            argb(0x1F, 0xFFFFFF)
+        },
+    );
+    draw_icon(
+        t,
+        rect(pr.origin.x.0 + 7, pr.origin.y.0 + 7, 18, 18),
+        Icon::Power,
+        C_GLASS_INK,
+        false,
+    );
+}
+
+fn paint_control_center<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let dy = 1000u16.saturating_sub(d.overlay_progress(d.control_anim)) * 8 / 1000;
+    let mut tt = TranslateTarget::new(t, dy);
+    let t = &mut tt;
+    let p = d.control_panel_rect();
+    glass_panel(t, p, argb(0xC7, 0x0A_14_26), 10);
+    let icons = [Icon::Wifi, Icon::Bluetooth, Icon::Airplane, Icon::Moon];
+    let names = ["Wi-Fi", "蓝牙", "飞行模式", "勿扰"];
+    let details_on = ["Aurora-5G", "已开启", "已开启", "已开启"];
+    let details_off = ["已关闭", "已关闭", "关闭", "已关闭"];
+    let mut i = 0usize;
+    while i < 4 {
+        let r = d.control_tile_rect(i);
+        let on = d.control_flags[i];
+        let hov = d.hover_is(r);
+        if on {
+            blend_round(t, r, 9, accent_soft(d.accent));
+            stroke_round(t, r, 9, 1, accent_rgba(d.accent), false);
+        } else {
+            blend_round(
+                t,
+                r,
+                9,
+                if hov {
+                    argb(0x2E, 0xFFFFFF)
+                } else {
+                    argb(0x1F, 0xFFFFFF)
+                },
+            );
+            stroke_round(t, r, 9, 1, argb(0x47, 0xFFFFFF), true);
+        }
+        let ic_col = if on { C_MINT } else { rgb(0xDC_E6_F5) };
+        draw_icon(
+            t,
+            rect(r.origin.x.0 + 12, r.origin.y.0 + 13, 18, 18),
+            icons[i],
+            ic_col,
+            false,
+        );
+        draw_text(
+            t,
+            r.origin.x.0 + 40,
+            r.origin.y.0 + 9,
+            names[i],
+            C_GLASS_INK,
+            1,
+        );
+        draw_text(
+            t,
+            r.origin.x.0 + 40,
+            r.origin.y.0 + 29,
+            if on { details_on[i] } else { details_off[i] },
+            argb(0xB0, T_GLASS_INK),
+            1,
+        );
+        i += 1;
+    }
+    // 两个滑块：亮度 / 音量
+    let mut s = 0usize;
+    while s < 2 {
+        let sr = d.control_slider_rect(s);
+        let y = sr.origin.y.0;
+        let icon = if s == 0 { Icon::Sun } else { Icon::Volume };
+        draw_icon(
+            t,
+            rect(sr.origin.x.0.saturating_sub(32), y + 2, 18, 18),
+            icon,
+            C_GLASS_INK,
+            false,
+        );
+        let pct = if s == 0 { d.brightness } else { d.volume };
+        let ty = y + 9;
+        blend_round(
+            t,
+            rect(sr.origin.x.0, ty, sr.w.0, 4),
+            2,
+            argb(0x38, T_BTN & 0xFFFFFF),
+        );
+        let fw = ((sr.w.0 as u32 * pct as u32) / 100).max(3) as u16;
+        fill_round(t, rect(sr.origin.x.0, ty, fw, 4), 2, accent_rgba(d.accent));
+        let knob_x = sr.origin.x.0 + ((sr.w.0.saturating_sub(14)) * pct as u16 / 100);
+        fill_circle(t, knob_x + 7, y + 11, 7, accent_rgba(d.accent));
+        fill_circle(t, knob_x + 7, y + 11, 5, rgb(0xF4_F8_FF));
+        s += 1;
+    }
+    // 电池行
+    let br_y = p.origin.y.0 + 12 + 58 + 10 + 58 + 10 + 22 + 10 + 22 + 10;
+    draw_icon(
+        t,
+        rect(p.origin.x.0 + 12, br_y, 18, 18),
+        Icon::Battery,
+        C_GLASS_INK,
+        false,
+    );
+    draw_text(
+        t,
+        p.origin.x.0 + 38,
+        br_y + 1,
+        "已接通电源 · 3 小时充满",
+        argb(0xC7, T_GLASS_INK),
+        1,
+    );
+}
+
+fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let dy = 1000u16.saturating_sub(d.overlay_progress(d.ctx_anim)) * 6 / 1000;
+    let mut tt = TranslateTarget::new(t, dy);
+    let t = &mut tt;
     let r = d.ctx_rect();
-    let reveal = reveal_clip(d, d.ctx_anim, r);
-    let mut sub = ClipTarget::new(t, reveal);
-    draw_ctx_inner(d, &mut sub, r);
-}
-
-fn draw_ctx_inner<T: PixelTarget>(d: &Desktop, t: &mut T, r: Rect) {
-    fill(t, r, C_CARD);
-    stroke(t, r, C_LINE);
-    fill(
-        t,
-        rect(r.origin.x.0, r.origin.y.0, 2, r.h.0),
-        accent_rgba(d.accent),
-    );
+    if r.w.0 == 0 {
+        return;
+    }
+    glass_panel(t, r, argb(0x66, 0x0A_14_26), 10);
     let items = d.ctx_items();
+    let is_icon = d.ctx.target == CTX_TARGET_ICON;
     let mut i = 0usize;
     while i < items.len() {
         let ir = d.ctx_item_rect(i);
-        let hovered = d.hover_is(ir);
-        if hovered {
-            fill(t, ir, C_BTN);
+        let hov = d.hover_is(ir);
+        if hov {
+            blend_round(t, ir, 6, accent_soft(d.accent));
         }
-        text(
-            t,
-            items[i],
-            ir.origin.x.0 + 12,
-            ir.origin.y.0 + 8,
-            C_TX,
-            Some(if hovered { C_BTN } else { C_CARD }),
-        );
+        let danger = is_icon && i == 3;
+        let col = if danger { C_WARN } else { C_GLASS_INK };
+        draw_text(t, ir.origin.x.0 + 10, ir.origin.y.0 + 6, items[i], col, 1);
+        if d.ctx.target == CTX_TARGET_DESKTOP && (i == 0 || i == 1) {
+            draw_icon(
+                t,
+                rect(ir.origin.x.0 + ir.w.0 - 18, ir.origin.y.0 + 8, 12, 12),
+                Icon::ChevronRight,
+                C_TX2,
+                false,
+            );
+        }
         i += 1;
     }
+    // 分隔条
+    let seps: &[u16] = if is_icon {
+        &[84]
+    } else if d.ctx.target >= 0 {
+        &[]
+    } else {
+        &[56, 121, 186, 251]
+    };
+    for &sy in seps {
+        let y = r.origin.y.0 + sy + 4;
+        blend_rect(
+            t,
+            rect(r.origin.x.0 + 10, y, r.w.0.saturating_sub(20), 1),
+            argb(0x2E, 0xFFFFFF),
+        );
+    }
 }
+
+// ---------------------------------------------------------------------------
+// 指针
+// ---------------------------------------------------------------------------
 
 fn cursor_run(r: u16) -> (u16, u16) {
     if r <= 10 {
@@ -1841,21 +3642,20 @@ fn cursor_run(r: u16) -> (u16, u16) {
 }
 
 fn draw_cursor<T: PixelTarget>(t: &mut T, x: u16, y: u16) {
-    // 黑色描边
-    fill(t, rect(x, y.saturating_sub(1), 3, 1), C_BLACK);
+    let black = C_BG0;
+    fill_rect(t, rect(x, y.saturating_sub(1), 3, 1), black);
     let mut r = 0u16;
     while r < 19 {
         let (a, b) = cursor_run(r);
         let oa = x.saturating_add(a.saturating_sub(1));
         let ob = x.saturating_add(b).saturating_add(1);
-        fill(t, rect(oa, y.saturating_add(r), ob - oa, 1), C_BLACK);
+        fill_rect(t, rect(oa, y.saturating_add(r), ob - oa, 1), black);
         r += 1;
     }
-    // 白色箭头
     let mut r = 0u16;
     while r < 19 {
         let (a, b) = cursor_run(r);
-        fill(
+        fill_rect(
             t,
             rect(x.saturating_add(a), y.saturating_add(r), b - a, 1),
             C_WHITE,

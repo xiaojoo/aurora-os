@@ -1498,6 +1498,23 @@ impl aui_core::PixelTarget for FrameTarget<'_> {
             x += 1;
         }
     }
+
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
+        let a8 = (argb >> 24) as u8;
+        if a8 == 0 || y >= self.h {
+            return;
+        }
+        let x1 = x1.min(self.w);
+        if x0 >= x1 {
+            return;
+        }
+        let rgb = argb & 0x00FF_FFFF;
+        let mut x = x0;
+        while x < x1 {
+            let _ = self.frame.put_alpha(u64::from(x), u64::from(y), rgb, a8);
+            x += 1;
+        }
+    }
 }
 
 /// ADR-796：AUI 桌面事件循环（`desktop-ui` 档）。

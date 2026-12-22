@@ -435,6 +435,39 @@ impl Frame {
         }
         self.put_raw(x, y, out)
     }
+    /// 以 8 位 alpha 混合一个像素（AUI 玻璃面板/半透明阴影使用）。
+    ///
+    /// `rgb` 是 24 位 RGB，`a8` 是 0..=255 覆盖度；与 `put_mix` 使用同一组掩码，
+    /// 但不会把 alpha 截成 4 位。窄字段面板按自身位宽缩放前景通道，不把 8 位值硬塞进去。
+    pub fn put_alpha(&self, x: u64, y: u64, rgb: u32, a8: u8) -> Result<(), FrameError> {
+        if a8 == 0 {
+            return Ok(());
+        }
+        if a8 == 255 {
+            return self.put(x, y, rgb);
+        }
+        let p = self.get(x, y)?;
+        let ch = [(rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF];
+        let a = u32::from(a8);
+        let mut out = 0u32;
+        for (i, &(size, shift)) in self.info.masks.iter().enumerate() {
+            if size == 0 || shift >= 32 {
+                continue;
+            }
+            let bits = size.min(31);
+            let mask = (1u32 << bits) - 1;
+            let c = (p >> shift) & mask;
+            let fg = if bits >= 8 {
+                ch[i] << (bits - 8)
+            } else {
+                ch[i] >> (8 - bits)
+            };
+            let m = (c * (255 - a) + fg * a + 127) / 255;
+            out |= (m & mask) << shift;
+        }
+        self.put_raw(x, y, out)
+    }
+
     /// 读回一个像素。**注意这只证明"我们写的字节还在我们映射的窗口里"**，
     /// 不证明设备把它显示出来了——后者由宿主机侧的 PPM 对账负责（第二台仪器）。
     pub fn get(&self, x: u64, y: u64) -> Result<u32, FrameError> {

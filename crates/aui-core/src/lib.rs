@@ -1715,6 +1715,18 @@ pub trait PixelTarget {
     /// 填一条扫描线段。
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32);
 
+    /// 以 `argb` 的 alpha（最高 8 位）把一条扫描线混合到已有像素上。
+    ///
+    /// `argb = (a << 24) | 0xRRGGBB`。默认实现忽略半透明（按不透明 RGB 填），
+    /// 只保证旧的自定义目标不用改就能编译；支持读回的目标应覆盖本方法。
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
+        let a = argb >> 24;
+        if a == 0 {
+            return;
+        }
+        self.fill_span(y, x0, x1, 0xFF00_0000 | (argb & 0x00FF_FFFF));
+    }
+
     /// **ADR-465**：把源图的一条扫描线写到目标的 `y` 行。
     ///
     /// `src_x0` 是源图里起始列；写入 `[x0, x1)` 范围。

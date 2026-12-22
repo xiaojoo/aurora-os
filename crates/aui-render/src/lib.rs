@@ -220,6 +220,52 @@ impl PixelTarget for MemoryTarget<'_> {
         }
     }
 
+    /// 把 `argb`（高 8 位 alpha，低 24 位 RGB）混合到已有像素上，语义与 `fill_span` 的裁剪一致。
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
+        let a = argb >> 24;
+        if a == 0 {
+            return;
+        }
+        if a == 255 {
+            return self.fill_span(y, x0, x1, argb);
+        }
+        if y >= self.height {
+            return;
+        }
+        let w = self.width;
+        let x0 = if x0 > w { w } else { x0 };
+        let x1 = if x1 > w { w } else { x1 };
+        if x0 >= x1 {
+            return;
+        }
+        let row = match (y as usize).checked_mul(self.stride) {
+            Some(r) => r,
+            None => return,
+        };
+        let sr = (argb >> 16) & 0xFF;
+        let sg = (argb >> 8) & 0xFF;
+        let sb = argb & 0xFF;
+        let mut x = x0 as usize;
+        while x < x1 as usize {
+            let idx = match row.checked_add(x) {
+                Some(i) => i,
+                None => return,
+            };
+            let Some(p) = self.buf.get_mut(idx) else {
+                return;
+            };
+            let d = *p;
+            let dr = (d >> 16) & 0xFF;
+            let dg = (d >> 8) & 0xFF;
+            let db = d & 0xFF;
+            let r = (dr * (255 - a) + sr * a + 127) / 255;
+            let g = (dg * (255 - a) + sg * a + 127) / 255;
+            let b = (db * (255 - a) + sb * a + 127) / 255;
+            *p = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            x += 1;
+        }
+    }
+
     /// **ADR-465**：把源图一行写到目标的 `y` 行。
     ///
     /// ## 裁剪语义
@@ -2198,5 +2244,31 @@ mod tests {
             &mut widgets, &mut objects, &mut diffs, &rects, &rgba,
         );
         assert_eq!(st.compared, 4);
+    }
+
+    /// `MemoryTarget::blend_span` 的 8 位 alpha 混合、裁剪与步长隔离。
+    #[test]
+    fn memory_target_blend_span_mixes_alpha_and_respects_stride() {
+        let mut buf = [0u32; 4 * 2 + 4];
+        buf.fill(0xFF10_2030);
+        let mut mt = MemoryTarget::new(&mut buf, 4, 2, 6);
+        // 半透明红：R=(0x10*127+255*128+127)/255=136，G=16，B=24。
+        mt.blend_span(0, 1, 3, 0x80FF_0000);
+        assert_eq!(mt.pixel(0, 0), Some(0xFF10_2030));
+        assert_eq!(mt.pixel(1, 0), Some(0xFF88_1018));
+        assert_eq!(mt.pixel(2, 0), Some(0xFF88_1018));
+        assert_eq!(mt.pixel(3, 0), Some(0xFF10_2030));
+        assert_eq!(mt.pixel(1, 1), Some(0xFF10_2030));
+        // alpha=0 不写；alpha=255 直接覆盖；越界/倒置区间不 panic。
+        mt.blend_span(0, 0, 4, 0x0012_3456);
+        assert_eq!(mt.pixel(0, 0), Some(0xFF10_2030));
+        mt.blend_span(0, 0, 1, 0xFFFF_0000);
+        assert_eq!(mt.pixel(0, 0), Some(0xFFFF_0000));
+        mt.blend_span(1, 2, 99, 0xFF00_FF00);
+        assert_eq!(mt.pixel(3, 1), Some(0xFF00_FF00));
+        mt.blend_span(2, 0, 4, 0xFFFF_FFFF);
+        mt.blend_span(0, 3, 1, 0xFFFF_FFFF);
+        // 步长 6 的第 5 列不属于 4 宽目标，不能被写到。
+        assert_eq!(buf[5], 0xFF10_2030);
     }
 }

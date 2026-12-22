@@ -127,13 +127,27 @@ impl IconSize {
         }
     }
 
-    /// 图标方框边长（cell 内居中，留出文字与边距）。
+    /// 图标方框边长（host-ui `DesktopIcon`：42px × 缩放，向下取整）。
     pub const fn box_px(self) -> u16 {
         match self {
-            IconSize::Small => 54,
-            IconSize::Medium => 68,
-            IconSize::Large => 84,
+            IconSize::Small => 42,
+            IconSize::Medium => 52,
+            IconSize::Large => 63,
         }
+    }
+
+    /// 图标方框距格子顶部（host-ui：7px × 缩放，向下取整）。
+    pub const fn box_offset_y(self) -> u16 {
+        match self {
+            IconSize::Small => 7,
+            IconSize::Medium => 8,
+            IconSize::Large => 10,
+        }
+    }
+
+    /// 图标文字距格子顶部（host-ui：方框底 + 2px）。
+    pub const fn label_y(self) -> u16 {
+        self.box_offset_y() + self.box_px() + 2
     }
 }
 

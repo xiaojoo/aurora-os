@@ -1,36 +1,20 @@
-//! **AuroraUI Desktop**：自研 AUI 图形框架之上的系统桌面（1280×800 设计基线）。
-//!
-//! ## 定位
-//!
-//! - **纯 `no_std`、零 `unsafe`、零堆分配**：固定数组状态机，可同时编进内核（`desktop-ui`
-//!   特性）与宿主测试。
-//! - **对齐 host-ui 的界面设计**：主题取自 `aui-widgets::theme`（与 `crates/host-ui/ui/theme/theme.slint`
-//!   逐项对账）；桌面六个图标、图标大小三档与四种排序方式是 `crates/host-ui/src/desktop.rs`
-//!   语义的整数 / 无堆移植；窗口标题栏、Dock、启动器、控制中心、设置页、文件行、侧栏行等
-//!   全部由 `aui-shell` / `aui-widgets` 的既有构件拼装。
-//! - **事件 → 脏矩形**：所有交互走 [`Desktop::on_click`] / [`Desktop::on_pointer_move`] /
-//!   [`Desktop::on_right_click`] / [`Desktop::on_wheel`] / [`Desktop::on_key`] /
-//!   [`Desktop::tick`]，每个入口返回一个 [`Update`]（最多 4 个脏矩形）；调用方只需用
-//!   [`Desktop::render`] 对每个脏矩形裁剪重画并上屏。
-//! - **颜色约定**：所有传给 `PixelTarget::fill_span` / `TextStyle` 的颜色都是不透明
-//!   `0xFFRRGGBB`（见 [`rgb`]）。内核 `Frame` 上屏时只取低 24 位，因此要经 [`rgb`] 把
-//!   主题的 24 位 token 提升成带 alpha 的 32 位值；直接传 `theme::color::BG0` 这类 24 位值
-//!   给文本，低字节会被当成 alpha 参与混合而走色。
-//!
-//! ## 内置应用
-//!
-//! 文件（进程内静态目录模型，**未接 VFS**）、终端（进程内演示 `auish`，**未连接 shell 进程**）、
-//! 设置（外观 / 桌面 / 系统，改动真实影响壁纸、强调色、图标大小与排序）、计算器（逻辑用
-//! `aui-calc`：`Calc` / `CalcMsg` / `handle`）、编辑器（384 字节固定缓冲、UTF-8 安全退格）、
-//! 关于（诚实信息页）。
-//!
-//! ## 未实现（诚实边界）
-//!
-//! 桌面图标拖动/自由摆放、文件系统真实读写、真实 shell 进程、中文输入法、窗口缩放、
-//! 多桌面/工作区、通知中心与日历弹层。这些在 `host-ui` 里存在原型，但本片不伪装已接通。
-
 #![cfg_attr(not(test), no_std)]
-#![warn(missing_docs)]
+
+//! AuroraUI 自研桌面（`no_std`，零堆依赖）。
+//!
+//! 视觉与几何逐项对齐 `crates/host-ui/ui` 当前 Slint 原型：
+//! - 6 套壁纸（默认 `极光` 使用 `assets/wallpaper-1280x800.rgb`，即 host-ui `assets/wallpaper.png`）；
+//! - 4 套强调色（靛蓝 / 蓝 / 琥珀 / 紫）；
+//! - 底部 36px 任务栏 + 悬浮 578×70 玻璃 Dock（9 个按钮 + 2 条分隔线）；
+//! - 右上 262px 三张玻璃 Widgets（日期天气 / 系统 / 今日日程）；
+//! - 78×92 桌面图标网格（6 个图标，42px 玻璃图标块，强调色线性图标）；
+//! - 12px 圆角窗口、38px 标题栏、左上红黄绿三点、居中标题；
+//! - 600×460 玻璃启动器、300×240 控制中心、188×301 / 150×134 玻璃右键菜单。
+//!
+//! 状态机、命中测试与脏矩形合并都在本模块；像素绘制在 `paint.rs`，应用状态模型在 `apps.rs`。
+
+use aui_calc::{Calc, CalcMsg, Op};
+use aui_core::{Anim, Easing, PixelTarget, Point, Px, Rect};
 
 mod apps;
 mod paint;
@@ -43,107 +27,170 @@ pub use apps::{
     TERM_INPUT_MAX, TERM_LINES, TERM_LINE_BYTES, TODO_INIT,
 };
 
-use aui_calc::{Calc, CalcMsg, Op};
-use aui_core::{Anim, Easing, PixelTarget, Point, Px, Rect};
-
 // ---------------------------------------------------------------------------
-// 主题 token（与 aui-widgets::theme 同一组值）
+// 颜色与主题 token（对齐 host-ui/ui/theme/theme.slint 深色默认值）
 // ---------------------------------------------------------------------------
 
-/// 把 24 位主题 token（`0xRRGGBB`）提升成不透明 `0xFFRRGGBB`。
-///
-/// AUI / 内核 `Frame` 约定见模块头：填充与文本都必须传 32 位值。
-#[inline]
-pub const fn rgb(token: u32) -> u32 {
-    0xFF00_0000 | (token & 0x00FF_FFFF)
+/// 把 24 位 `0xRRGGBB` 提升为不透明绘制色（本桌面的绘制色约定：`0xAARRGGBB`）。
+pub const fn rgb(c: u32) -> u32 {
+    0xFF00_0000 | (c & 0x00FF_FFFF)
 }
 
-/// 两个 24 位颜色按比例混合：`pct` 是 `a` 的百分比（0..=100），返回不透明 32 位色。
-pub fn mix(a: u32, b: u32, pct: u8) -> u32 {
-    let p = (pct.min(100)) as u32;
-    let q = 100 - p;
-    let ch = |shift: u32| -> u32 {
-        let av = (a >> shift) & 0xFF;
-        let bv = (b >> shift) & 0xFF;
-        ((av * p + bv * q) / 100).min(0xFF)
-    };
-    rgb((ch(16) << 16) | (ch(8) << 8) | ch(0))
+/// 构造带 alpha 的绘制色：`argb(0x33, 0xFFFFFF)` = `0x33FFFFFF`。
+pub const fn argb(a: u8, c: u32) -> u32 {
+    ((a as u32) << 24) | (c & 0x00FF_FFFF)
 }
 
-/// 三种强调色（靛蓝 / 珊瑚 / 薄荷）。
-pub const ACCENTS: [u32; 3] = [0x3D_5A_FE, 0xFF_7A_66, 0x2F_D6_A8];
-/// 强调色名称。
-pub const ACCENT_NAMES: [&str; 3] = ["靛蓝", "珊瑚", "薄荷"];
-/// 三套壁纸名称（极光 / 黎明 / 青川）。
-pub const WALLPAPER_NAMES: [&str; 3] = ["极光", "黎明", "青川"];
-/// 三套壁纸的三段渐变（上 / 中 / 下）。
-pub const WALLPAPER_STOPS: [[u32; 3]; 3] = [
-    [0x07_0C_1C, 0x0E_2B_4A, 0x1C_7F_72],
-    [0x1B_0E_2E, 0x5B_23_4F, 0xE5_8A_57],
-    [0x07_16_1E, 0x10_40_4A, 0x2E_8C_78],
-];
+/// 24 位 token 线性混合（`pct` 为 `b` 的占比 0..100）。
+pub const fn mix(a: u32, b: u32, pct: u16) -> u32 {
+    let p = if pct > 100 { 100 } else { pct } as u32;
+    let ar = (a >> 16) & 0xFF;
+    let ag = (a >> 8) & 0xFF;
+    let ab = a & 0xFF;
+    let br = (b >> 16) & 0xFF;
+    let bg = (b >> 8) & 0xFF;
+    let bb = b & 0xFF;
+    let r = (ar * (100 - p) + br * p + 50) / 100;
+    let g = (ag * (100 - p) + bg * p + 50) / 100;
+    let bl = (ab * (100 - p) + bb * p + 50) / 100;
+    (r << 16) | (g << 8) | bl
+}
 
-/// 壁纸第 `y` 行的颜色（`h` 行总高），三段线性插值。
-pub fn wallpaper_color(wp: usize, y: u16, h: u16) -> u32 {
-    let stops = WALLPAPER_STOPS[wp % 3];
-    if h <= 1 {
-        return rgb(stops[0]);
+// 主题 token（24 位，与 host-ui 深色主题同值）。
+pub(crate) const T_BG0: u32 = 0x07_0A_11;
+pub(crate) const T_BG1: u32 = 0x0E_12_1A;
+pub(crate) const T_BG2: u32 = 0x12_17_22;
+pub(crate) const T_BG3: u32 = 0x1B_22_30;
+pub(crate) const T_LINE: u32 = 0x23_2A_38;
+pub(crate) const T_LINE_FOCUS: u32 = 0x3D_5A_FE;
+pub(crate) const T_CARD: u32 = 0x17_1D_29;
+pub(crate) const T_TILE: u32 = 0x23_2B_3A;
+pub(crate) const T_DIVIDER: u32 = 0x20_26_34;
+pub(crate) const T_BTN: u32 = 0x23_2B_3A;
+pub(crate) const T_BTN_HOVER: u32 = 0x2C_35_47;
+pub(crate) const T_TX: u32 = 0xED_F1_F8;
+pub(crate) const T_TX2: u32 = 0x9A_A5_B8;
+pub(crate) const T_TX3: u32 = 0x6B_76_86;
+pub(crate) const T_WARN: u32 = 0xF5_A5_24;
+pub(crate) const T_GLASS_INK: u32 = 0xF2_F7_FF;
+pub(crate) const T_TERM_BG: u32 = 0x05_09_12;
+pub(crate) const T_EDITOR_BG: u32 = 0x0A_10_20;
+pub(crate) const T_EDITOR_INK: u32 = 0xDC_E6_F5;
+
+/// 强调色 24 位值（host-ui `accent` 0..3，深色主题）。
+pub const ACCENTS: [u32; 4] = [0x3D_5A_FE, 0x60_A5_FA, 0xF5_A5_24, 0xA7_8B_FA];
+/// 强调色名称（设置 → 外观）。
+pub const ACCENT_NAMES: [&str; 4] = ["靛蓝", "蓝", "琥珀", "紫"];
+/// 强调色按下/悬停深色。
+pub const ACCENT_DARKS: [u32; 4] = [0x2F_49_E0, 0x3B_82_F6, 0xD9_77_06, 0x8B_5C_F6];
+
+/// 当前强调色 24 位值。
+pub const fn accent_rgb(accent: u8) -> u32 {
+    ACCENTS[(accent as usize) % 4]
+}
+
+/// 当前强调色不透明绘制色。
+pub const fn accent_rgba(accent: u8) -> u32 {
+    rgb(accent_rgb(accent))
+}
+
+/// 当前强调色 16% 透明底（`Theme.hi-soft = #RRGGBB29`）。
+pub const fn accent_soft(accent: u8) -> u32 {
+    ((0x29u32) << 24) | accent_rgb(accent)
+}
+
+/// 强调底上的文字色（`Theme.on-hi`）。
+pub const fn on_accent(accent: u8) -> u32 {
+    match accent % 4 {
+        1 => rgb(0x0B_12_20),
+        2 => rgb(0x1B_13_05),
+        3 => rgb(0x16_0B_2E),
+        _ => rgb(0xFF_FF_FF),
     }
-    let denom = (h - 1) as u32;
-    let t = (y as u32 * 1000) / denom; // 0..=1000
-    if t <= 500 {
-        let pct = (100 - t / 5) as u8;
-        mix(stops[0], stops[1], pct)
-    } else {
-        let pct = ((1000 - t) / 5) as u8;
-        mix(stops[1], stops[2], pct)
-    }
 }
 
-/// 第 `idx` 个强调色的不透明 32 位值。
-pub fn accent_rgba(idx: u8) -> u32 {
-    rgb(ACCENTS[(idx as usize) % 3])
-}
-
-/// 强调色底上的文字颜色（薄荷偏亮用深色字，其余用白字）。
-pub fn on_accent(idx: u8) -> u32 {
-    if (idx as usize) % 3 == 2 {
-        rgb(0x07_0A_11)
-    } else {
-        rgb(0xFF_FF_FF)
-    }
-}
+/// 6 套壁纸名称（与 host-ui `page-display.slint` 一致）。
+pub const WALLPAPER_NAMES: [&str; 6] = ["极光", "黄昏", "深海", "森林", "夜空", "沙丘"];
+/// 壁纸套数。
+pub const WALLPAPER_COUNT: usize = 6;
 
 // ---------------------------------------------------------------------------
-// 布局常量
+// 布局常量（与 host-ui 当前源码逐项一致）
 // ---------------------------------------------------------------------------
 
-/// 顶栏高度（与 aui-shell `BAR_H` 一致）。
-pub const TOPBAR_H: u16 = 36;
-/// Dock 面板高度。
-pub const DOCK_H: u16 = 56;
-/// Dock 距屏幕底边的间距。
-pub const DOCK_MARGIN: u16 = 8;
-/// Dock 单个槽位宽。
-pub const DOCK_SLOT_W: u16 = 72;
-/// Dock 槽位数：1 个启动器 + 6 个应用。
-pub const DOCK_SLOTS: usize = 7;
-/// Dock 面板宽（7 槽 + 左右 8px 内边距）。
-pub const DOCK_W: u16 = DOCK_SLOT_W * DOCK_SLOTS as u16 + 16;
+/// 底部任务栏高度（host-ui `Theme.bar-h`，Dock 模式 36px）。
+pub const BAR_H: u16 = 36;
+/// 兼容旧名：历史“顶栏”高度已改为底部任务栏高度。
+pub const TOPBAR_H: u16 = BAR_H;
+/// 悬浮 Dock 高。
+pub const DOCK_H: u16 = 70;
+/// Dock 与任务栏之间的间距（Dock y = height - BAR_H - DOCK_H - 10）。
+pub const DOCK_MARGIN: u16 = 10;
+/// Dock 单个按钮边长。
+pub const DOCK_BTN_W: u16 = 52;
+/// Dock 左右内边距。
+pub const DOCK_PAD_X: u16 = 18;
+/// Dock 子项间距。
+pub const DOCK_SPACING: u16 = 6;
+/// Dock 分隔线宽。
+pub const DOCK_SEP_W: u16 = 7;
+/// Dock 按钮槽位数：启动台 + 8 个应用槽（文件/终端/监视器/浏览器/编辑/图片/设置/回收站）。
+pub const DOCK_SLOTS: usize = 9;
+/// Dock 面板宽：18*2 + 9*52 + 2*7 + 10*6 = 578。
+pub const DOCK_W: u16 = DOCK_PAD_X * 2
+    + DOCK_BTN_W * DOCK_SLOTS as u16
+    + DOCK_SEP_W * 2
+    + DOCK_SPACING * (DOCK_SLOTS as u16 + 1);
+/// 回收站 Dock 槽位下标。
+pub const DOCK_TRASH_SLOT: usize = 8;
 /// 窗口标题栏高度。
-pub const WINDOW_TITLEBAR_H: u16 = 34;
-/// 右键菜单宽。
-pub const CTX_W: u16 = 168;
+pub const WINDOW_TITLEBAR_H: u16 = 38;
+/// 窗口圆角。
+pub const WINDOW_RADIUS: u16 = 12;
+/// 桌面图标网格单元（host-ui `78×92`）。
+pub const ICON_CELL_W: u16 = 78;
+/// 桌面图标网格单元高。
+pub const ICON_CELL_H: u16 = 92;
+/// 右上 Widgets 宽。
+pub const WIDGET_W: u16 = 262;
+/// 右上 Widgets 距右边缘。
+pub const WIDGET_RIGHT: u16 = 18;
+/// 右上 Widgets 距顶边。
+pub const WIDGET_TOP: u16 = 16;
+/// 启动器宽。
+pub const LAUNCHER_W: u16 = 600;
+/// 启动器高。
+pub const LAUNCHER_H: u16 = 460;
+/// 启动器距任务栏的底部距离（Dock 模式 92）。
+pub const LAUNCHER_DOCK_GAP: u16 = 92;
+/// 启动器磁贴数（host-ui 18 个应用入口）。
+pub const LAUNCHER_TILES: usize = 18;
+/// 启动器网格列数。
+pub const LAUNCHER_COLS: usize = 6;
+/// 控制中心宽。
+pub const CONTROL_W: u16 = 300;
+/// 控制中心高。
+pub const CONTROL_H: u16 = 240;
+/// 桌面右键菜单宽。
+pub const CTX_W: u16 = 188;
+/// 桌面右键菜单高。
+pub const CTX_H: u16 = 301;
 /// 右键菜单行高。
-pub const CTX_ROW_H: u16 = 32;
+pub const CTX_ROW_H: u16 = 28;
 /// 右键菜单上下内边距。
-pub const CTX_PAD: u16 = 4;
+pub const CTX_PAD: u16 = 6;
+/// 右键菜单分隔条高度。
+pub const CTX_SEP_H: u16 = 9;
+/// 图标右键菜单宽。
+pub const ICON_CTX_W: u16 = 150;
+/// 图标右键菜单高。
+pub const ICON_CTX_H: u16 = 134;
 /// 文件管理器侧栏宽。
-pub const FILES_SIDEBAR_W: u16 = 144;
+pub const FILES_SIDEBAR_W: u16 = 240;
 /// 设置页侧栏宽。
-pub const SETTINGS_SIDEBAR_W: u16 = 150;
+pub const SETTINGS_SIDEBAR_W: u16 = 268;
 /// 应用总数。
-pub const APP_COUNT: usize = 6;
+pub const APP_COUNT: usize = 9;
 
 /// 构造一个矩形。
 pub const fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
@@ -208,15 +255,10 @@ pub fn rect_intersect(a: Rect, b: Rect) -> Option<Rect> {
 }
 
 // ---------------------------------------------------------------------------
-// 脏矩形集合
+// 脏矩形集合（ADR-797：去重 / 覆盖取代 / 省面积才合并 / 满 4 条最小增量）
 // ---------------------------------------------------------------------------
 
 /// 一次交互产生的脏矩形集合（最多 4 条）。
-///
-/// 合并策略参考 LVGL `lv_refr_join_area` 与 Slint `DirtyRegion::add_box`：
-/// 已被覆盖的矩形直接丢弃；新矩形包含旧矩形时替换旧矩形；两条矩形只有在包围盒面积
-/// **小于**两者面积之和时才合并（否则会多刷空白像素）；满 4 条时优先并入增长最小的
-/// 那一条。任何合并都取包围盒，保证覆盖范围不丢失、不缩水。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Update {
     rects: [Rect; 4],
@@ -276,7 +318,7 @@ impl Update {
         }
     }
 
-    /// 加入一个矩形；为空矩形时忽略；按上面的策略去重、合并，始终不超过 4 条。
+    /// 加入一个矩形；为空矩形时忽略；按去重 / 取代 / 省面积合并策略，始终不超过 4 条。
     pub fn push(&mut self, r: Rect) {
         if r.w.0 == 0 || r.h.0 == 0 {
             return;
@@ -303,7 +345,6 @@ impl Update {
             self.rects[n] = r;
             n += 1;
         } else {
-            // 满 4 条：并入包围盒增量最小的那条（同面积取靠前者，保证确定性）。
             let mut best = 0usize;
             let mut best_gain = u64::MAX;
             let mut k = 0usize;
@@ -318,7 +359,6 @@ impl Update {
             }
             self.rects[best] = rect_union(self.rects[best], r);
         }
-        // 反复合并「包围盒比两块加起来更省」的矩形，直到稳定。
         loop {
             let mut found: Option<(usize, usize, Rect)> = None;
             'pair: for a in 0..n {
@@ -326,7 +366,8 @@ impl Update {
                 while b < n {
                     let merged = rect_union(self.rects[a], self.rects[b]);
                     let sum = rect_area(self.rects[a]) + rect_area(self.rects[b]);
-                    if rect_area(merged) < sum {
+                    // 合并后不增加面积即合并（相邻拼接：面积相等但少一条）。
+                    if rect_area(merged) <= sum {
                         found = Some((a, b, merged));
                         break 'pair;
                     }
@@ -376,10 +417,7 @@ impl Update {
 // 裁剪绘制目标
 // ---------------------------------------------------------------------------
 
-/// 把任意 [`PixelTarget`] 包一层矩形裁剪：`fill_span` 只把落在裁剪框内的线段转发给内层。
-///
-/// 这是桌面渲染唯一的裁剪实现（`aui-render::execute_clipped` 只裁 `DrawCmd`，不裁
-/// `fill_span`；文本与壁纸直接走 `fill_span`，所以必须在这一层统一裁）。
+/// 把任意 [`PixelTarget`] 包一层矩形裁剪：`fill_span` / `blend_span` 只把落在裁剪框内的线段转发给内层。
 pub struct ClipTarget<'a, T: PixelTarget> {
     inner: &'a mut T,
     clip: Rect,
@@ -411,13 +449,28 @@ impl<T: PixelTarget> PixelTarget for ClipTarget<'_, T> {
             self.inner.fill_span(y, a, b, rgba);
         }
     }
+
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
+        let cy0 = self.clip.origin.y.0;
+        let cy1 = cy0.saturating_add(self.clip.h.0);
+        if y < cy0 || y >= cy1 {
+            return;
+        }
+        let cx0 = self.clip.origin.x.0;
+        let cx1 = cx0.saturating_add(self.clip.w.0);
+        let a = x0.max(cx0);
+        let b = x1.min(cx1);
+        if a < b {
+            self.inner.blend_span(y, a, b, argb);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 应用与窗口
 // ---------------------------------------------------------------------------
 
-/// 桌面内置应用（Dock 槽 1..6 的顺序）。
+/// 桌面内置应用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum App {
@@ -429,14 +482,20 @@ pub enum App {
     Settings = 2,
     /// 计算器。
     Calculator = 3,
-    /// 编辑器。
+    /// 文本编辑。
     Editor = 4,
-    /// 关于。
+    /// 关于本机。
     About = 5,
+    /// 任务监视器。
+    Monitor = 6,
+    /// 浏览器。
+    Browser = 7,
+    /// 图片。
+    Photos = 8,
 }
 
 impl App {
-    /// 全部应用（也是 Dock 顺序与启动器磁贴顺序）。
+    /// 全部应用。
     pub const ALL: [App; APP_COUNT] = [
         App::Files,
         App::Terminal,
@@ -444,9 +503,12 @@ impl App {
         App::Calculator,
         App::Editor,
         App::About,
+        App::Monitor,
+        App::Browser,
+        App::Photos,
     ];
 
-    /// 0..6 下标。
+    /// 0..9 下标。
     pub const fn index(self) -> usize {
         self as usize
     }
@@ -460,22 +522,41 @@ impl App {
             3 => Some(App::Calculator),
             4 => Some(App::Editor),
             5 => Some(App::About),
+            6 => Some(App::Monitor),
+            7 => Some(App::Browser),
+            8 => Some(App::Photos),
             _ => None,
         }
     }
 
-    /// 标题栏 / 顶栏 / Dock 提示用名称。
+    /// 标题栏名称（与 host-ui 窗口标题一致）。
     pub const fn title(self) -> &'static str {
         match self {
             App::Files => "文件",
             App::Terminal => "终端",
             App::Settings => "设置",
             App::Calculator => "计算器",
-            App::Editor => "编辑器",
-            App::About => "关于",
+            App::Editor => "文本编辑",
+            App::About => "关于本机",
+            App::Monitor => "任务监视器",
+            App::Browser => "浏览器",
+            App::Photos => "图片",
         }
     }
 }
+
+/// Dock 按钮对应的应用（`None` = 启动台或回收站特殊槽）。
+pub const DOCK_APPS: [Option<App>; DOCK_SLOTS] = [
+    None,
+    Some(App::Files),
+    Some(App::Terminal),
+    Some(App::Monitor),
+    Some(App::Browser),
+    Some(App::Editor),
+    Some(App::Photos),
+    Some(App::Settings),
+    None,
+];
 
 /// 单个应用窗口的状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -486,13 +567,13 @@ pub struct Win {
     pub minimized: bool,
     /// 是否最大化。
     pub maximized: bool,
-    /// 普通状态下的左上角 x。
+    /// 普通状态左上角 x。
     pub x: u16,
-    /// 普通状态下的左上角 y。
+    /// 普通状态左上角 y。
     pub y: u16,
-    /// 普通状态下的宽。
+    /// 普通状态宽。
     pub w: u16,
-    /// 普通状态下的高。
+    /// 普通状态高。
     pub h: u16,
 }
 
@@ -510,17 +591,24 @@ impl Win {
     }
 }
 
+/// 右键菜单目标。
+pub const CTX_TARGET_DESKTOP: i8 = -1;
+/// 右键对象是桌面图标。
+pub const CTX_TARGET_ICON: i8 = -2;
+
 /// 右键菜单状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CtxMenu {
     /// 是否打开。
     pub open: bool,
-    /// 鼠标右键时的原始 x（绘制/命中时再夹紧到屏内）。
+    /// 已翻转/夹紧后的左上角 x。
     pub x: u16,
-    /// 鼠标右键时的原始 y。
+    /// 已翻转/夹紧后的左上角 y。
     pub y: u16,
-    /// `-1` = 桌面菜单；`>= 0` = 对应应用窗口菜单。
+    /// `-1` 桌面菜单；`-2` 图标菜单；`>= 0` 对应应用标题栏菜单。
     pub target: i8,
+    /// 图标菜单里的图标下标；无则 0。
+    pub icon: u8,
 }
 
 /// 计算器 16 键（4×4）的键面文字。
@@ -528,64 +616,109 @@ pub const CALC_KEYS: [&str; 16] = [
     "7", "8", "9", "÷", "4", "5", "6", "×", "1", "2", "3", "−", "C", "0", "=", "+",
 ];
 
-/// 弹层（启动器 / 控制中心 / 右键菜单）展开缓动的时长（毫秒）。
+/// 启动器 18 个入口名称（与 host-ui `launcher.slint` 同序）。
+pub const LAUNCHER_APPS: [&str; LAUNCHER_TILES] = [
+    "文件",
+    "终端",
+    "任务监视器",
+    "设置",
+    "浏览器",
+    "文本编辑",
+    "图片",
+    "计算器",
+    "日历",
+    "音乐",
+    "相机",
+    "邮件",
+    "地图",
+    "软件中心",
+    "安全中心",
+    "磁盘工具",
+    "辅助功能",
+    "关于本机",
+];
+
+/// 启动器入口 → 应用（尚未内置的入口返回 `None`）。
+pub const fn launcher_app(i: usize) -> Option<App> {
+    match i {
+        0 => Some(App::Files),
+        1 => Some(App::Terminal),
+        2 => Some(App::Monitor),
+        3 => Some(App::Settings),
+        4 => Some(App::Browser),
+        5 => Some(App::Editor),
+        6 => Some(App::Photos),
+        7 => Some(App::Calculator),
+        16 => Some(App::Settings),
+        17 => Some(App::About),
+        _ => None,
+    }
+}
+
+/// 弹层展开缓动时长（毫秒）。
 pub const OVERLAY_ANIM_MS: u64 = 140;
-/// 标题栏双击最大化的最大间隔（毫秒）。
+/// 标题栏双击最大化最大间隔（毫秒）。
 pub const DOUBLE_CLICK_MS: u64 = 400;
-/// 标题栏双击允许的指针位移（像素）。
+/// 标题栏双击允许位移（像素）。
 pub const DOUBLE_CLICK_SLOP: u16 = 6;
 
 // ---------------------------------------------------------------------------
 // Desktop
 // ---------------------------------------------------------------------------
 
-/// AuroraUI 桌面状态机：所有界面状态、命中测试与事件分发。
+/// AuroraUI 桌面状态机。
 pub struct Desktop {
     screen_w: u16,
     screen_h: u16,
-    /// 当前壁纸编号 0..3（极光 / 黎明 / 青川）。
+    /// 当前壁纸 0..5（极光 / 黄昏 / 深海 / 森林 / 夜空 / 沙丘）。
     pub(crate) wallpaper: u8,
-    /// 当前强调色编号 0..3（靛蓝 / 珊瑚 / 薄荷）。
+    /// 当前强调色 0..3（靛蓝 / 蓝 / 琥珀 / 紫）。
     pub(crate) accent: u8,
     /// 桌面图标大小档位。
     pub(crate) icon_size: IconSize,
     /// 桌面图标排序方式。
     pub(crate) sort_key: SortKey,
-    /// 桌面图标排列顺序：`order[k]` 是排在第 k 位的图标下标。
+    /// 桌面图标排列顺序。
     pub(crate) order: [u8; ICON_COUNT],
-    /// 选中的桌面图标（-1 = 无）。
+    /// 选中桌面图标（-1 = 无）。
     pub(crate) selected_icon: i8,
     /// 启动器是否展开。
     pub(crate) launcher_open: bool,
     /// 控制中心是否展开。
     pub(crate) control_open: bool,
+    /// 控制中心四个开关：Wi-Fi / 蓝牙 / 飞行模式 / 勿扰。
+    pub(crate) control_flags: [bool; 4],
+    /// 亮度 0..100。
+    pub(crate) brightness: u8,
+    /// 音量 0..100。
+    pub(crate) volume: u8,
     /// 右键菜单。
     pub(crate) ctx: CtxMenu,
     /// 当前聚焦应用下标（-1 = 无）。
     pub(crate) focus: i8,
-    /// 窗口堆叠顺序（底 → 顶）：只包含打开且未最小化的应用下标。
+    /// 窗口堆叠顺序（底 → 顶）。
     stack: [u8; APP_COUNT],
     stack_len: u8,
-    /// 六个应用窗口。
+    /// 九个应用窗口。
     pub(crate) wins: [Win; APP_COUNT],
     /// 正在拖动的窗口（-1 = 未拖动）。
     pub(crate) drag: i8,
     /// 拖动时鼠标相对窗口左上角的偏移。
     pub(crate) drag_dx: i16,
     pub(crate) drag_dy: i16,
-    /// 最近一次 `tick` 的毫秒时间（`None` = 时钟未知，不启动动画/双击判定）。
+    /// 最近一次 `tick` 的毫秒时间。
     pub(crate) now_ms: Option<u64>,
     /// 标题栏上次单击（应用下标、x、y、毫秒）。
     last_title_click: Option<(u8, u16, u16, u64)>,
-    /// 三类弹层的展开缓动；`None` = 立即完整显示。
+    /// 三类弹层展开缓动。
     pub(crate) launcher_anim: Option<Anim>,
     pub(crate) control_anim: Option<Anim>,
     pub(crate) ctx_anim: Option<Anim>,
-    /// 当前指针位置（也用于绘制指针与悬停态）。
+    /// 当前指针位置。
     pub(crate) ptr: (u16, u16),
     /// 计算器状态。
     pub(crate) calc: Calc,
-    /// 计算器错误态（除零等）。
+    /// 计算器错误态。
     pub(crate) calc_err: bool,
     /// 终端状态。
     pub(crate) term: TermState,
@@ -595,22 +728,26 @@ pub struct Desktop {
     pub(crate) editor: EditorState,
     /// 设置页当前分栏：0 外观 / 1 桌面 / 2 系统。
     pub(crate) settings_tab: u8,
-    /// 最近一次 tick 的运行秒数（`None` = 时钟未标定）。
+    /// 图片应用选中的图片。
+    pub(crate) photo_sel: u8,
+    /// 最近一次 tick 的运行秒数。
     pub(crate) uptime_secs: Option<u32>,
 }
 
 impl Desktop {
-    /// 新建桌面（`w × h` 为实际帧缓冲尺寸，设计基线 1280×800）。
+    /// 新建桌面（默认 1280×800 基线，窗口按工作区夹紧）。
     pub fn new(w: u16, h: u16) -> Self {
         let mut wins = [Win::closed(); APP_COUNT];
-        // 初始窗口位置：以 1280×800 为基线，再按实际分辨率夹紧。
         let base = [
-            rect(72, 92, 760, 480),   // 文件
-            rect(438, 168, 560, 336), // 终端
-            rect(392, 104, 620, 460), // 设置
-            rect(500, 148, 268, 356), // 计算器
-            rect(260, 112, 680, 480), // 编辑器
-            rect(430, 214, 420, 300), // 关于
+            rect(150, 70, 1000, 560), // Files（host-ui 默认打开）
+            rect(400, 210, 520, 290), // Terminal（host-ui 默认打开）
+            rect(140, 44, 1018, 790), // Settings（夹到工作区）
+            rect(420, 70, 300, 430),  // Calculator
+            rect(200, 70, 640, 420),  // Editor
+            rect(430, 214, 420, 300), // About
+            rect(260, 60, 600, 400),  // Monitor
+            rect(170, 48, 720, 470),  // Browser
+            rect(230, 56, 640, 440),  // Photos
         ];
         let mut i = 0usize;
         while i < APP_COUNT {
@@ -626,6 +763,15 @@ impl Desktop {
             };
             i += 1;
         }
+        // host-ui 默认状态：文件与终端已打开，文件聚焦且位于最上层。
+        wins[App::Files.index()].open = true;
+        wins[App::Terminal.index()].open = true;
+        let mut stack = [0u8; APP_COUNT];
+        stack[0] = App::Terminal.index() as u8;
+        stack[1] = App::Files.index() as u8;
+        let mut files = FilesState::new();
+        files.open(FileDir::Docs);
+
         Desktop {
             screen_w: w,
             screen_h: h,
@@ -637,15 +783,19 @@ impl Desktop {
             selected_icon: -1,
             launcher_open: false,
             control_open: false,
+            control_flags: [true, true, false, false],
+            brightness: 70,
+            volume: 45,
             ctx: CtxMenu {
                 open: false,
                 x: 0,
                 y: 0,
-                target: -1,
+                target: CTX_TARGET_DESKTOP,
+                icon: 0,
             },
-            focus: -1,
-            stack: [0; APP_COUNT],
-            stack_len: 0,
+            focus: App::Files.index() as i8,
+            stack,
+            stack_len: 2,
             wins,
             drag: -1,
             drag_dx: 0,
@@ -659,22 +809,22 @@ impl Desktop {
             calc: Calc::new(),
             calc_err: false,
             term: TermState::new(),
-            files: FilesState::new(),
+            files,
             editor: EditorState::new(),
             settings_tab: 0,
+            photo_sel: 0,
             uptime_secs: None,
         }
     }
 
     fn fit_window(r: Rect, w: u16, h: u16) -> Rect {
-        let dock_y = h.saturating_sub(DOCK_MARGIN + DOCK_H);
-        let max_h = dock_y.saturating_sub(TOPBAR_H + 4).max(120);
-        let ww = r.w.0.min(w.saturating_sub(8));
-        let hh = r.h.0.min(max_h);
+        let work_h = h.saturating_sub(BAR_H);
+        let ww = r.w.0.min(w.saturating_sub(8)).max(120);
+        let hh = r.h.0.min(work_h.saturating_sub(8)).max(100);
         let max_x = w.saturating_sub(ww);
-        let max_y = dock_y.saturating_sub(hh).max(TOPBAR_H);
+        let max_y = work_h.saturating_sub(hh);
         let x = r.origin.x.0.min(max_x);
-        let y = r.origin.y.0.clamp(TOPBAR_H, max_y.max(TOPBAR_H));
+        let y = r.origin.y.0.min(max_y);
         rect(x, y, ww, hh)
     }
 
@@ -683,21 +833,32 @@ impl Desktop {
         (self.screen_w, self.screen_h)
     }
 
-    // ---- 几何 ----
+    // ---- 外壳几何 ----
 
-    pub(crate) fn topbar_rect(&self) -> Rect {
-        rect(0, 0, self.screen_w, TOPBAR_H)
-    }
-
-    pub(crate) fn cc_rect(&self) -> Rect {
-        rect(self.screen_w.saturating_sub(140), 5, 132, 26)
+    pub(crate) fn taskbar_rect(&self) -> Rect {
+        rect(0, self.screen_h.saturating_sub(BAR_H), self.screen_w, BAR_H)
     }
 
     pub(crate) fn dock_rect(&self) -> Rect {
         let w = DOCK_W.min(self.screen_w.saturating_sub(4));
         let x = (self.screen_w.saturating_sub(w)) / 2;
-        let y = self.screen_h.saturating_sub(DOCK_MARGIN + DOCK_H);
+        let y = self.screen_h.saturating_sub(BAR_H + DOCK_H + DOCK_MARGIN);
         rect(x, y, w, DOCK_H)
+    }
+
+    /// 第 `slot` 个 Dock 按钮在 Dock 内的 x 偏移（含两条 7px 分隔线）。
+    fn dock_slot_offset(slot: usize) -> u16 {
+        // 子项顺序：按钮0 分隔(7) 按钮1..6 分隔(7) 按钮7 按钮8。
+        let mut x = DOCK_PAD_X;
+        let mut i = 0usize;
+        while i < slot {
+            x += DOCK_BTN_W + DOCK_SPACING;
+            if i == 0 || i == 6 {
+                x += DOCK_SEP_W + DOCK_SPACING;
+            }
+            i += 1;
+        }
+        x
     }
 
     pub(crate) fn dock_item_rect(&self, slot: usize) -> Rect {
@@ -705,28 +866,35 @@ impl Desktop {
             return rect(0, 0, 0, 0);
         }
         let d = self.dock_rect();
-        if d.w.0 == DOCK_W {
-            rect(
-                d.origin.x.0 + 8 + slot as u16 * DOCK_SLOT_W,
-                d.origin.y.0 + 4,
-                64,
-                48,
-            )
+        let scale = if d.w.0 == DOCK_W {
+            1u16
         } else {
-            let sw = d.w.0 / DOCK_SLOTS as u16;
-            let x = d.origin.x.0 + slot as u16 * sw;
-            rect(x + 2, d.origin.y.0 + 4, sw.saturating_sub(4), 48)
-        }
+            // 极窄屏：线性缩到可用宽度，仍保持按钮可点。
+            DOCK_W / d.w.0.max(1)
+        };
+        let btn_w = DOCK_BTN_W / scale.max(1);
+        let off = Self::dock_slot_offset(slot) / scale.max(1);
+        let y = d.origin.y.0 + (DOCK_H.saturating_sub(btn_w)) / 2;
+        rect(
+            d.origin.x.0 + off.min(d.w.0.saturating_sub(btn_w)),
+            y,
+            btn_w,
+            btn_w,
+        )
+    }
+
+    pub(crate) fn dock_sep_x(&self, which: usize) -> u16 {
+        let d = self.dock_rect();
+        let x = if which == 0 {
+            DOCK_PAD_X + DOCK_BTN_W + DOCK_SPACING
+        } else {
+            Self::dock_slot_offset(7) - DOCK_SPACING - DOCK_SEP_W
+        };
+        d.origin.x.0 + x
     }
 
     pub(crate) fn icons_area(&self) -> Rect {
-        let dock_y = self.dock_rect().origin.y.0;
-        rect(
-            8,
-            TOPBAR_H + 8,
-            self.screen_w.saturating_sub(16),
-            dock_y.saturating_sub(TOPBAR_H + 16),
-        )
+        rect(0, 0, self.screen_w, self.screen_h.saturating_sub(BAR_H))
     }
 
     pub(crate) fn icon_cols_rows(&self) -> (usize, usize) {
@@ -755,16 +923,25 @@ impl Desktop {
         let k = self.order_pos(icon);
         let col = k / rows;
         let row = k % rows;
-        let x = a.origin.x.0 + (col as u16).saturating_mul(self.icon_size.cell_w());
-        let y = a.origin.y.0 + (row as u16).saturating_mul(self.icon_size.cell_h());
+        let x = a
+            .origin
+            .x
+            .0
+            .saturating_add((col as u16).saturating_mul(self.icon_size.cell_w()));
+        let y = a
+            .origin
+            .y
+            .0
+            .saturating_add((row as u16).saturating_mul(self.icon_size.cell_h()));
         rect(x, y, self.icon_size.cell_w(), self.icon_size.cell_h())
     }
 
+    /// 图标块：host-ui `DesktopIcon` 42px 方框、x 居中、y=7（随缩放因子放大）。
     pub(crate) fn icon_box_rect(&self, icon: usize) -> Rect {
         let cell = self.icon_cell_rect(icon);
         let b = self.icon_size.box_px();
         let x = cell.origin.x.0 + cell.w.0.saturating_sub(b) / 2;
-        let y = cell.origin.y.0 + 6;
+        let y = cell.origin.y.0 + self.icon_size.box_offset_y();
         rect(x, y, b, b)
     }
 
@@ -782,28 +959,90 @@ impl Desktop {
         None
     }
 
+    /// 最大化区域 = 工作区（任务栏上沿以上）。
     pub(crate) fn max_rect(&self) -> Rect {
-        let dock_y = self.dock_rect().origin.y.0;
-        rect(0, TOPBAR_H, self.screen_w, dock_y.saturating_sub(TOPBAR_H))
+        rect(0, 0, self.screen_w, self.screen_h.saturating_sub(BAR_H))
     }
 
-    /// 窗口投影的右下偏移（`draw_window` 在窗口矩形右下各多画 3px）。
-    pub(crate) const WINDOW_SHADOW: u16 = 3;
-
-    /// 窗口及其投影覆盖的脏矩形（窗口在 `(x, y, w, h)`，投影向右下各 3px）。
     pub(crate) fn win_dirty_rect(&self, app: App) -> Rect {
         let wr = self.win_rect(app);
-        let x = wr.origin.x.0;
-        let y = wr.origin.y.0;
-        let w =
-            wr.w.0
-                .saturating_add(Self::WINDOW_SHADOW)
-                .min(self.screen_w.saturating_sub(x));
-        let h =
-            wr.h.0
-                .saturating_add(Self::WINDOW_SHADOW)
-                .min(self.screen_h.saturating_sub(y));
-        rect(x, y, w, h)
+        // 窗口投影两层 l1 为 x±10、底部 wr.y+h+30（window_shadow），
+        // 脏区必须覆盖完整投影，否则关闭/最小化/焦点切换会留下投影鬼影。
+        let x = wr.origin.x.0.saturating_sub(10);
+        let y = wr.origin.y.0.saturating_sub(4);
+        let right = wr
+            .origin
+            .x
+            .0
+            .saturating_add(wr.w.0)
+            .saturating_add(10)
+            .min(self.screen_w);
+        let bottom = wr
+            .origin
+            .y
+            .0
+            .saturating_add(wr.h.0)
+            .saturating_add(30)
+            .min(self.screen_h);
+        rect(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+    }
+
+    /// 玻璃面板投影外扩后的脏矩形（glass_panel 投影：x±8、底部向下 ~26px）。
+    pub(crate) fn panel_dirty_rect(&self, r: Rect) -> Rect {
+        let x = r.origin.x.0.saturating_sub(10);
+        let y = r.origin.y.0.saturating_sub(2);
+        let right = r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0)
+            .saturating_add(10)
+            .min(self.screen_w);
+        let bottom = r
+            .origin
+            .y
+            .0
+            .saturating_add(r.h.0)
+            .saturating_add(36)
+            .min(self.screen_h);
+        rect(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+    }
+
+    pub(crate) fn ctx_dirty_rect(&self) -> Rect {
+        self.panel_dirty_rect(self.ctx_rect())
+    }
+
+    pub(crate) fn control_dirty_rect(&self) -> Rect {
+        self.panel_dirty_rect(self.control_panel_rect())
+    }
+
+    pub(crate) fn launcher_dirty_rect(&self) -> Rect {
+        self.panel_dirty_rect(self.launcher_panel_rect())
+    }
+
+    /// Dock 悬停预览/气泡（位于按钮上方 132+10 或 24+8）连同投影的脏矩形。
+    pub(crate) fn dock_hover_dirty(&self, r: Rect) -> Rect {
+        let dock = self.dock_rect();
+        if rect_intersect(r, dock).is_none() {
+            return r;
+        }
+        let x = r.origin.x.0.saturating_sub(130);
+        let right = r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0)
+            .saturating_add(130)
+            .min(self.screen_w);
+        let top = r.origin.y.0.saturating_sub(190);
+        let bottom = dock
+            .origin
+            .y
+            .0
+            .saturating_add(dock.h.0)
+            .saturating_add(28)
+            .min(self.screen_h);
+        rect(x, top, right.saturating_sub(x), bottom.saturating_sub(top))
     }
 
     pub(crate) fn win_rect(&self, app: App) -> Rect {
@@ -815,8 +1054,17 @@ impl Desktop {
         }
     }
 
+    /// 窗口正文区（标题栏以下、边框以内）。文件应用是自定义标题栏，返回整窗内区。
     pub(crate) fn content_rect(&self, app: App) -> Rect {
         let w = self.win_rect(app);
+        if app == App::Files {
+            return rect(
+                w.origin.x.0.saturating_add(1),
+                w.origin.y.0.saturating_add(1),
+                w.w.0.saturating_sub(2),
+                w.h.0.saturating_sub(2),
+            );
+        }
         rect(
             w.origin.x.0.saturating_add(1),
             w.origin.y.0.saturating_add(WINDOW_TITLEBAR_H),
@@ -825,37 +1073,659 @@ impl Desktop {
         )
     }
 
-    pub(crate) fn close_rect(&self, app: App) -> Rect {
+    // ---- 标题栏三点（左上，host-ui window-button-style=0） ----
+
+    fn dot_rect(&self, app: App, k: u8) -> Rect {
         let w = self.win_rect(app);
+        let x = w.origin.x.0
+            + match k {
+                0 => 8,
+                1 => 28,
+                _ => 48,
+            };
         rect(
-            w.origin.x.0 + w.w.0.saturating_sub(30),
-            w.origin.y.0,
-            30,
-            WINDOW_TITLEBAR_H,
+            x,
+            w.origin.y.0 + 8,
+            18,
+            WINDOW_TITLEBAR_H.saturating_sub(12),
         )
     }
 
-    pub(crate) fn max_btn_rect(&self, app: App) -> Rect {
-        let w = self.win_rect(app);
-        rect(
-            w.origin.x.0 + w.w.0.saturating_sub(56),
-            w.origin.y.0,
-            26,
-            WINDOW_TITLEBAR_H,
-        )
+    pub(crate) fn close_rect(&self, app: App) -> Rect {
+        self.dot_rect(app, 0)
     }
 
     pub(crate) fn min_btn_rect(&self, app: App) -> Rect {
+        self.dot_rect(app, 1)
+    }
+
+    pub(crate) fn max_btn_rect(&self, app: App) -> Rect {
+        self.dot_rect(app, 2)
+    }
+
+    /// 指针是否悬停在窗口左上三点区域（显示 ×/−/＋ 字形）。
+    pub(crate) fn dots_hover(&self, app: App) -> bool {
         let w = self.win_rect(app);
+        let (x, y) = self.ptr;
+        x >= w.origin.x.0
+            && x < w.origin.x.0 + 72
+            && y >= w.origin.y.0
+            && y < w.origin.y.0 + WINDOW_TITLEBAR_H
+            && self.top_app_at(x, y) == Some(app)
+    }
+
+    // ---- 右上 Widgets ----
+
+    pub(crate) fn widgets_rect(&self, i: usize) -> Rect {
+        let x = self.screen_w.saturating_sub(WIDGET_W + WIDGET_RIGHT);
+        let y = match i {
+            0 => WIDGET_TOP,
+            1 => WIDGET_TOP + 128 + 10,
+            _ => WIDGET_TOP + 128 + 10 + 168 + 10,
+        };
+        let h = match i {
+            0 => 128,
+            1 => 168,
+            _ => 98,
+        };
+        rect(x, y, WIDGET_W, h)
+    }
+
+    // ---- 启动器 / 控制中心 / 右键菜单 ----
+
+    pub(crate) fn launcher_panel_rect(&self) -> Rect {
+        let w = LAUNCHER_W.min(self.screen_w.saturating_sub(8));
+        let h = LAUNCHER_H.min(self.screen_h.saturating_sub(BAR_H + 16));
+        let x = (self.screen_w.saturating_sub(w)) / 2;
+        let y = self
+            .screen_h
+            .saturating_sub(BAR_H + LAUNCHER_DOCK_GAP + h)
+            .max(8);
+        rect(x, y, w, h)
+    }
+
+    pub(crate) fn launcher_search_rect(&self) -> Rect {
+        let p = self.launcher_panel_rect();
         rect(
-            w.origin.x.0 + w.w.0.saturating_sub(82),
-            w.origin.y.0,
-            26,
-            WINDOW_TITLEBAR_H,
+            p.origin.x.0 + 16,
+            p.origin.y.0 + 16,
+            p.w.0.saturating_sub(32),
+            34,
         )
     }
 
-    /// 当前打开且可见的窗口里，位于 `(x, y)` 的最上层应用（按窗口栈从顶到底查找）。
+    pub(crate) fn launcher_tile_rect(&self, i: usize) -> Rect {
+        if i >= LAUNCHER_TILES {
+            return rect(0, 0, 0, 0);
+        }
+        let p = self.launcher_panel_rect();
+        let content_w = p.w.0.saturating_sub(32);
+        let tile_w = content_w / LAUNCHER_COLS as u16;
+        let col = (i % LAUNCHER_COLS) as u16;
+        let row = (i / LAUNCHER_COLS) as u16;
+        let x = p.origin.x.0 + 16 + col * tile_w;
+        let y = p.origin.y.0 + 16 + 34 + 10 + 17 + 10 + row * 68;
+        let w = if col as usize + 1 == LAUNCHER_COLS {
+            content_w.saturating_sub(col * tile_w)
+        } else {
+            tile_w
+        };
+        rect(x, y, w, 68)
+    }
+
+    pub(crate) fn launcher_power_rect(&self) -> Rect {
+        let p = self.launcher_panel_rect();
+        rect(
+            p.origin.x.0 + p.w.0.saturating_sub(16 + 32),
+            p.origin.y.0 + p.h.0.saturating_sub(16 + 32),
+            32,
+            32,
+        )
+    }
+
+    pub(crate) fn control_panel_rect(&self) -> Rect {
+        let w = CONTROL_W.min(self.screen_w);
+        let h = CONTROL_H.min(self.screen_h.saturating_sub(BAR_H + 6).max(120));
+        rect(
+            self.screen_w.saturating_sub(w + 10),
+            self.screen_h.saturating_sub(BAR_H + h + 6),
+            w,
+            h,
+        )
+    }
+
+    pub(crate) fn control_tile_rect(&self, i: usize) -> Rect {
+        let p = self.control_panel_rect();
+        let gap = 8u16;
+        let tw = p.w.0.saturating_sub(24 + gap) / 2;
+        let col = (i % 2) as u16;
+        let row = (i / 2) as u16;
+        rect(
+            p.origin.x.0 + 12 + col * (tw + gap),
+            p.origin.y.0 + 12 + row * (58 + 10),
+            tw,
+            58,
+        )
+    }
+
+    /// 控制中心滑块轨道：`i=0` 亮度、`i=1` 音量。
+    pub(crate) fn control_slider_rect(&self, i: usize) -> Rect {
+        let p = self.control_panel_rect();
+        rect(
+            p.origin.x.0 + 12 + 22 + 10,
+            p.origin.y.0 + 12 + 58 + 10 + 58 + 10 + i as u16 * (22 + 10),
+            p.w.0.saturating_sub(12 + 22 + 10 + 12),
+            22,
+        )
+    }
+
+    pub(crate) fn taskbar_time_rect(&self) -> Rect {
+        rect(
+            self.screen_w.saturating_sub(10 + 84),
+            self.screen_h.saturating_sub(BAR_H),
+            84,
+            BAR_H,
+        )
+    }
+
+    pub(crate) fn taskbar_bell_rect(&self) -> Rect {
+        let time = self.taskbar_time_rect();
+        rect(
+            time.origin.x.0.saturating_sub(4 + 32),
+            time.origin.y.0 + 2,
+            32,
+            32,
+        )
+    }
+
+    /// 任务栏右侧“控制中心”（滑块图标）按钮。
+    pub(crate) fn cc_rect(&self) -> Rect {
+        let bell = self.taskbar_bell_rect();
+        rect(
+            bell.origin.x.0.saturating_sub(4 + 32),
+            bell.origin.y.0,
+            32,
+            32,
+        )
+    }
+
+    pub(crate) fn taskbar_sep_x(&self) -> u16 {
+        self.cc_rect().origin.x.0.saturating_sub(4 + 1)
+    }
+
+    pub(crate) fn taskbar_pct_rect(&self) -> Rect {
+        let by = self.screen_h.saturating_sub(BAR_H);
+        rect(self.taskbar_sep_x().saturating_sub(4 + 30), by, 30, BAR_H)
+    }
+
+    pub(crate) fn taskbar_battery_rect(&self) -> Rect {
+        let pct = self.taskbar_pct_rect();
+        rect(
+            pct.origin.x.0.saturating_sub(4 + 32),
+            pct.origin.y.0 + 2,
+            32,
+            32,
+        )
+    }
+
+    pub(crate) fn taskbar_volume_rect(&self) -> Rect {
+        let bat = self.taskbar_battery_rect();
+        rect(
+            bat.origin.x.0.saturating_sub(4 + 32),
+            bat.origin.y.0,
+            32,
+            32,
+        )
+    }
+
+    pub(crate) fn taskbar_wifi_rect(&self) -> Rect {
+        let vol = self.taskbar_volume_rect();
+        rect(
+            vol.origin.x.0.saturating_sub(4 + 32),
+            vol.origin.y.0,
+            32,
+            32,
+        )
+    }
+
+    pub(crate) fn taskbar_ime_rect(&self) -> Rect {
+        let wifi = self.taskbar_wifi_rect();
+        rect(
+            wifi.origin.x.0.saturating_sub(4 + 28),
+            wifi.origin.y.0 + 2,
+            28,
+            28,
+        )
+    }
+
+    pub(crate) fn taskbar_user_rect(&self) -> Rect {
+        rect(
+            10 + 32 + 4,
+            self.screen_h.saturating_sub(BAR_H) + 3,
+            136,
+            30,
+        )
+    }
+
+    pub(crate) fn taskbar_desktop_rect(&self) -> Rect {
+        rect(10, self.screen_h.saturating_sub(BAR_H) + 2, 32, 32)
+    }
+
+    pub(crate) fn ctx_menu_size(&self) -> (u16, u16) {
+        match self.ctx.target {
+            t if t >= 0 => (150, 84),
+            CTX_TARGET_ICON => (ICON_CTX_W, ICON_CTX_H),
+            _ => (CTX_W, CTX_H),
+        }
+    }
+
+    pub(crate) fn ctx_rect(&self) -> Rect {
+        if !self.ctx.open {
+            return rect(0, 0, 0, 0);
+        }
+        let (w, h) = self.ctx_menu_size();
+        rect(self.ctx.x, self.ctx.y, w, h)
+    }
+
+    /// 桌面右键菜单 9 个可点项（行与行之间由 9px 分隔条隔开）。
+    pub(crate) fn ctx_items(&self) -> &'static [&'static str] {
+        if self.ctx.target >= 0 {
+            &["最小化", "最大化 / 还原", "关闭"]
+        } else if self.ctx.target == CTX_TARGET_ICON {
+            &["打开", "重命名", "复制", "删除"]
+        } else {
+            &[
+                "查看",
+                "排序方式",
+                "新建文件夹",
+                "新建文本文档",
+                "在此处打开终端",
+                "整理图标",
+                "显示设置",
+                "个性化",
+                "刷新",
+            ]
+        }
+    }
+
+    fn ctx_item_offset(&self, i: usize) -> u16 {
+        if self.ctx.target >= 0 {
+            return 16 + i as u16 * 28;
+        }
+        if self.ctx.target == CTX_TARGET_ICON {
+            // 打开 / 重命名 / 复制 /（分隔 9px）/ 删除
+            return match i {
+                0 => 6,
+                1 => 32,
+                2 => 58,
+                3 => 90,
+                _ => 6,
+            };
+        }
+        // 桌面菜单行偏移（相对菜单顶，含 6px 内边距与 9px 分隔条）。
+        const OFF: [u16; 9] = [6, 34, 71, 99, 136, 164, 201, 229, 266];
+        OFF.get(i).copied().unwrap_or(6)
+    }
+
+    pub(crate) fn ctx_item_rect(&self, i: usize) -> Rect {
+        let r = self.ctx_rect();
+        let top = self.ctx_item_offset(i);
+        let x = r.origin.x.0 + 4;
+        let y = r.origin.y.0 + top;
+        let w = r.w.0.saturating_sub(8);
+        rect(x, y, w, CTX_ROW_H)
+    }
+
+    fn ctx_item_at(&self, x: u16, y: u16) -> Option<usize> {
+        let mut i = 0usize;
+        let n = self.ctx_items().len();
+        while i < n {
+            if rect_contains(self.ctx_item_rect(i), x, y) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // ---- 文件应用几何 ----
+
+    fn files_win(&self) -> Rect {
+        self.win_rect(App::Files)
+    }
+
+    fn files_right_x(&self) -> u16 {
+        let w = self.files_win();
+        w.origin.x.0.saturating_add(FILES_SIDEBAR_W)
+    }
+
+    /// 文件侧栏 8 行（桌面/文档/下载/图片/音乐 + 系统盘/U 盘 + 网络）。
+    pub(crate) fn files_sidebar_rect(&self, i: usize) -> Rect {
+        let w = self.files_win();
+        let (y, x) = match i {
+            0..=4 => (w.origin.y.0 + 46 + i as u16 * 35, w.origin.x.0 + 16),
+            5 | 6 => (w.origin.y.0 + 271 + (i - 5) as u16 * 35, w.origin.x.0 + 16),
+            _ => (w.origin.y.0 + 391, w.origin.x.0 + 16),
+        };
+        rect(x, y, FILES_SIDEBAR_W - 32, 34)
+    }
+
+    /// 侧栏第 `i` 行映射到的演示目录（0 桌面 / 1 文档 / 2 下载 / 3 图片 / 4 音乐 / 5 系统盘 / 6 U 盘 / 7 网络）。
+    pub const fn files_sidebar_dir(i: usize) -> FileDir {
+        match i {
+            1 => FileDir::Docs,
+            6 => FileDir::Project,
+            7 => FileDir::Trash,
+            _ => FileDir::Root,
+        }
+    }
+
+    pub(crate) fn files_sidebar_selected(&self, i: usize) -> bool {
+        match self.files.dir {
+            FileDir::Root => i == 0,
+            FileDir::Docs => i == 1,
+            FileDir::Project => i == 6,
+            FileDir::Trash => i == 7,
+        }
+    }
+
+    pub(crate) fn files_search_rect(&self) -> Rect {
+        let w = self.files_win();
+        let topbar_x = self.files_right_x();
+        let topbar_w = w
+            .origin
+            .x
+            .0
+            .saturating_add(w.w.0)
+            .saturating_sub(12)
+            .saturating_sub(topbar_x);
+        rect(
+            topbar_x + topbar_w.saturating_sub(220) / 2,
+            w.origin.y.0 + 6,
+            220.min(topbar_w),
+            26,
+        )
+    }
+
+    /// 文件窗口右上内容卡片（圆角 14、bg card）。
+    pub(crate) fn files_card_rect(&self) -> Rect {
+        let w = self.files_win();
+        let x = self.files_right_x();
+        let right = w.origin.x.0.saturating_add(w.w.0).saturating_sub(12);
+        rect(
+            x,
+            w.origin.y.0 + WINDOW_TITLEBAR_H,
+            right.saturating_sub(x),
+            w.h.0.saturating_sub(WINDOW_TITLEBAR_H + 12),
+        )
+    }
+
+    pub(crate) fn files_tool_rect(&self, i: usize) -> Rect {
+        let c = self.files_card_rect();
+        let x = c.origin.x.0 + 12 + i as u16 * (36 + 8);
+        rect(x, c.origin.y.0 + 12, 36, 32)
+    }
+
+    pub(crate) fn files_action_rect(&self, i: usize) -> Rect {
+        let c = self.files_card_rect();
+        let x = c.origin.x.0 + 12 + 3 * 44 + 1 + 8 + i as u16 * (84 + 8);
+        rect(x, c.origin.y.0 + 11, 84, 34)
+    }
+
+    pub(crate) fn files_path_rect(&self) -> Rect {
+        let c = self.files_card_rect();
+        let x = c.origin.x.0 + 12 + 3 * 44 + 1 + 8 + 3 * 92 + 8;
+        rect(
+            x,
+            c.origin.y.0 + 11,
+            c.origin
+                .x
+                .0
+                .saturating_add(c.w.0)
+                .saturating_sub(8)
+                .saturating_sub(x),
+            34,
+        )
+    }
+
+    pub(crate) fn files_colhdr_rect(&self) -> Rect {
+        let c = self.files_card_rect();
+        rect(
+            c.origin.x.0 + 8,
+            c.origin.y.0 + 56 + 6,
+            c.w.0.saturating_sub(16),
+            40,
+        )
+    }
+
+    pub(crate) fn files_row_rect(&self, i: usize) -> Rect {
+        let c = self.files_card_rect();
+        rect(
+            c.origin.x.0 + 8,
+            c.origin.y.0 + 56 + 6 + 40 + 4 + i as u16 * 52,
+            c.w.0.saturating_sub(16),
+            52,
+        )
+    }
+
+    // ---- 设置应用几何 ----
+
+    fn settings_win(&self) -> Rect {
+        self.win_rect(App::Settings)
+    }
+
+    pub(crate) fn settings_search_rect(&self) -> Rect {
+        let w = self.settings_win();
+        let top = w.origin.y.0 + WINDOW_TITLEBAR_H;
+        rect(
+            w.origin.x.0 + 12,
+            top + 10,
+            SETTINGS_SIDEBAR_W.saturating_sub(24),
+            34,
+        )
+    }
+
+    pub(crate) fn settings_tab_rect(&self, i: usize) -> Rect {
+        let w = self.settings_win();
+        let top = w.origin.y.0 + WINDOW_TITLEBAR_H;
+        let (card_y, row) = match i {
+            0 | 1 => (top + 10 + 34 + 4 + 35 + 4, i as u16),
+            _ => (top + 10 + 34 + 4 + 35 + 77 + 35 + 4, 0),
+        };
+        rect(
+            w.origin.x.0 + 16,
+            card_y + row * 35,
+            SETTINGS_SIDEBAR_W - 32,
+            34,
+        )
+    }
+
+    pub(crate) fn settings_main_rect(&self) -> Rect {
+        let w = self.settings_win();
+        let x = w.origin.x.0 + SETTINGS_SIDEBAR_W;
+        let top = w.origin.y.0 + WINDOW_TITLEBAR_H;
+        rect(
+            x,
+            top,
+            w.origin
+                .x
+                .0
+                .saturating_add(w.w.0)
+                .saturating_sub(1)
+                .saturating_sub(x),
+            w.h.0.saturating_sub(WINDOW_TITLEBAR_H + 1),
+        )
+    }
+
+    pub(crate) fn settings_content_x(&self) -> u16 {
+        self.settings_main_rect().origin.x.0 + 20
+    }
+
+    pub(crate) fn settings_content_w(&self) -> u16 {
+        self.settings_main_rect().w.0.saturating_sub(20 + 32)
+    }
+
+    /// 设置页内容卡片左右边界与起始 y（供绘制与命中共用）。
+    pub(crate) fn settings_content_origin(&self) -> (u16, u16) {
+        (
+            self.settings_content_x(),
+            self.settings_main_rect().origin.y.0 + 10,
+        )
+    }
+
+    /// 外观页“桌面壁纸”卡片矩形。
+    pub(crate) fn settings_wallpaper_section(&self) -> Rect {
+        let (cx, cy) = self.settings_content_origin();
+        rect(cx, cy + 50, self.settings_content_w(), 194)
+    }
+
+    /// 外观页“外观”卡片矩形。
+    pub(crate) fn settings_appearance_section(&self) -> Rect {
+        let s0 = self.settings_wallpaper_section();
+        rect(s0.origin.x.0, s0.origin.y.0 + s0.h.0 + 12, s0.w.0, 260)
+    }
+
+    /// 显示与外观页：壁纸网格（4 列 × 2 行，前 6 格是壁纸，第 7 格“添加图片”）。
+    pub(crate) fn settings_swatch_rect(&self, i: usize) -> Rect {
+        let s0 = self.settings_wallpaper_section();
+        let gap = 8u16;
+        let col_w = s0.w.0.saturating_sub(32 + gap * 3) / 4;
+        let top = s0.origin.y.0 + 46;
+        let col = (i % 4) as u16;
+        let row = (i / 4) as u16;
+        rect(
+            s0.origin.x.0 + 16 + col * (col_w + gap),
+            top + row * (56 + gap),
+            col_w,
+            56,
+        )
+    }
+
+    pub(crate) fn settings_accent_rect(&self, i: usize) -> Rect {
+        let s1 = self.settings_appearance_section();
+        let right = s1.origin.x.0 + s1.w.0 - 16;
+        let start = right.saturating_sub(4 * 26 + 3 * 12);
+        rect(start + i as u16 * 38, s1.origin.y.0 + 90, 26, 26)
+    }
+
+    /// 外观页“主题”分段控件（深色 / 浅色，仅视觉）。
+    pub(crate) fn settings_theme_seg_rect(&self) -> Rect {
+        let s1 = self.settings_appearance_section();
+        rect(
+            s1.origin.x.0 + s1.w.0 - 16 - 196,
+            s1.origin.y.0 + 46,
+            196,
+            30,
+        )
+    }
+
+    /// 桌面页“图标大小”分段控件。
+    pub(crate) fn settings_seg_rect(&self) -> Rect {
+        let cx = self.settings_content_x();
+        let cw = self.settings_content_w();
+        let cy = self.settings_content_origin().1;
+        rect(cx + cw.saturating_sub(16 + 196), cy + 110, 196, 30)
+    }
+
+    pub(crate) fn settings_sort_rect(&self, i: usize) -> Rect {
+        let cx = self.settings_content_x();
+        let cw = self.settings_content_w();
+        let cy = self.settings_content_origin().1;
+        rect(cx + 16, cy + 198 + i as u16 * 44, cw.saturating_sub(32), 38)
+    }
+
+    // ---- 计算器几何 ----
+
+    pub(crate) fn calc_display_rect(&self) -> Rect {
+        let c = self.content_rect(App::Calculator);
+        rect(
+            c.origin.x.0 + 14,
+            c.origin.y.0 + 14,
+            c.w.0.saturating_sub(28),
+            86,
+        )
+    }
+
+    pub(crate) fn calc_key_rect(&self, idx: usize) -> Rect {
+        let c = self.content_rect(App::Calculator);
+        let x0 = c.origin.x.0 + 14;
+        let y0 = c.origin.y.0 + 14 + 86 + 10;
+        let aw = c.w.0.saturating_sub(28);
+        let ah = c.h.0.saturating_sub(14 + 86 + 10 + 14);
+        let kw = aw.saturating_sub(24) / 4;
+        let kh = ah.saturating_sub(24) / 4;
+        let col = (idx % 4) as u16;
+        let row = (idx / 4) as u16;
+        rect(x0 + col * (kw + 8), y0 + row * (kh + 8), kw, kh)
+    }
+
+    // ---- 终端 / 编辑器 / 监视器 / 浏览器 / 图片几何 ----
+
+    pub(crate) fn term_lines_area(&self) -> Rect {
+        let c = self.content_rect(App::Terminal);
+        rect(
+            c.origin.x.0 + 12,
+            c.origin.y.0 + 10,
+            c.w.0.saturating_sub(24),
+            c.h.0.saturating_sub(24),
+        )
+    }
+
+    pub(crate) fn term_visible(&self) -> usize {
+        let n = (self.term_lines_area().h.0 / 19).max(1) as usize;
+        n.saturating_sub(1).clamp(1, TERM_LINES)
+    }
+
+    pub(crate) fn editor_toolbar_rect(&self) -> Rect {
+        let c = self.content_rect(App::Editor);
+        rect(c.origin.x.0, c.origin.y.0, c.w.0, 36)
+    }
+
+    pub(crate) fn editor_tabs_rect(&self) -> Rect {
+        let c = self.content_rect(App::Editor);
+        rect(c.origin.x.0, c.origin.y.0 + 36, c.w.0, 36)
+    }
+
+    pub(crate) fn editor_area_rect(&self) -> Rect {
+        let c = self.content_rect(App::Editor);
+        rect(
+            c.origin.x.0,
+            c.origin.y.0 + 72,
+            c.w.0,
+            c.h.0.saturating_sub(72),
+        )
+    }
+
+    pub(crate) fn editor_visible(&self) -> u16 {
+        let a = self.editor_area_rect();
+        ((a.h.0.saturating_sub(24)) / 19).max(1)
+    }
+
+    pub(crate) fn photos_tile_rect(&self, i: usize) -> Rect {
+        let c = self.content_rect(App::Photos);
+        let pad = 16u16;
+        let gap = 12u16;
+        let col_w = c.w.0.saturating_sub(pad * 2 + gap * 2) / 3;
+        let top = c.origin.y.0 + pad + 44;
+        let col = (i % 3) as u16;
+        let row = (i / 3) as u16;
+        rect(
+            c.origin.x.0 + pad + col * (col_w + gap),
+            top + row * (col_w * 9 / 16 + gap),
+            col_w,
+            col_w * 9 / 16,
+        )
+    }
+
+    pub(crate) fn cursor_rect(&self, x: u16, y: u16) -> Rect {
+        let w = 14u16.min(self.screen_w.saturating_sub(x.min(self.screen_w)));
+        let top = y.saturating_sub(1);
+        let h = 21u16.min(self.screen_h.saturating_sub(top));
+        rect(x, top, w, h)
+    }
+
+    // ---- 顶层窗口与堆叠 ----
+
     pub(crate) fn top_app_at(&self, x: u16, y: u16) -> Option<App> {
         let mut k = self.stack_len as usize;
         while k > 0 {
@@ -869,7 +1739,6 @@ impl Desktop {
         None
     }
 
-    /// 窗口堆叠顺序（底 → 顶），供绘制遍历。
     pub(crate) fn window_stack(&self) -> &[u8] {
         &self.stack[..self.stack_len as usize]
     }
@@ -901,7 +1770,6 @@ impl Desktop {
         }
     }
 
-    /// 窗口栈里最上面的可见窗口下标。
     fn top_visible_index(&self) -> Option<usize> {
         let mut k = self.stack_len as usize;
         while k > 0 {
@@ -914,7 +1782,6 @@ impl Desktop {
         None
     }
 
-    /// 弹层缓动进度（千分数；时钟未知或无动画时为完整 1000）。
     pub(crate) fn overlay_progress(&self, anim: Option<Anim>) -> u16 {
         match (anim, self.now_ms) {
             (Some(a), Some(now)) => a.progress(now),
@@ -938,329 +1805,83 @@ impl Desktop {
         }
     }
 
-    // ---- 面板几何 ----
+    // ---- 悬停与命中 ----
 
-    pub(crate) fn control_panel_rect(&self) -> Rect {
-        let w = 320u16.min(self.screen_w);
-        rect(self.screen_w.saturating_sub(w + 8), TOPBAR_H + 8, w, 256)
-    }
-
-    pub(crate) fn cc_swatch_rect(&self, i: usize) -> Rect {
-        let p = self.control_panel_rect();
-        rect(p.origin.x.0 + 16 + i as u16 * 96, p.origin.y.0 + 64, 88, 46)
-    }
-
-    pub(crate) fn cc_accent_rect(&self, i: usize) -> Rect {
-        let p = self.control_panel_rect();
-        rect(
-            p.origin.x.0 + 16 + i as u16 * 96,
-            p.origin.y.0 + 160,
-            88,
-            34,
-        )
-    }
-
-    pub(crate) fn cc_settings_rect(&self) -> Rect {
-        let p = self.control_panel_rect();
-        rect(
-            p.origin.x.0 + 16,
-            p.origin.y.0 + 208,
-            p.w.0.saturating_sub(32),
-            34,
-        )
-    }
-
-    pub(crate) fn launcher_panel_rect(&self) -> Rect {
-        let w = 600u16.min(self.screen_w);
-        let h = 360u16.min(self.screen_h.saturating_sub(TOPBAR_H + 16));
-        rect(
-            (self.screen_w.saturating_sub(w)) / 2,
-            TOPBAR_H + (self.screen_h.saturating_sub(TOPBAR_H).saturating_sub(h)) / 2,
-            w,
-            h,
-        )
-    }
-
-    pub(crate) fn launcher_tile_rect(&self, i: usize) -> Rect {
-        let p = self.launcher_panel_rect();
-        let col = (i % 3) as u16;
-        let row = (i / 3) as u16;
-        rect(
-            p.origin.x.0 + 18 + col * 196,
-            p.origin.y.0 + 56 + row * 140,
-            184,
-            128,
-        )
-    }
-
-    pub(crate) fn ctx_items(&self) -> &'static [&'static str] {
-        if self.ctx.target >= 0 {
-            &["最小化", "最大化 / 还原", "关闭"]
-        } else {
-            &["打开终端", "更换壁纸", "打开设置", "关于本机"]
-        }
-    }
-
-    pub(crate) fn ctx_rect(&self) -> Rect {
-        let items = self.ctx_items();
-        let h = items.len() as u16 * CTX_ROW_H + CTX_PAD * 2;
-        let x = self.ctx.x.min(self.screen_w.saturating_sub(CTX_W));
-        let y = self.ctx.y.min(self.screen_h.saturating_sub(h));
-        rect(x, y, CTX_W, h)
-    }
-
-    pub(crate) fn ctx_item_rect(&self, i: usize) -> Rect {
-        let r = self.ctx_rect();
-        rect(
-            r.origin.x.0 + 4,
-            r.origin.y.0 + CTX_PAD + i as u16 * CTX_ROW_H,
-            CTX_W.saturating_sub(8),
-            CTX_ROW_H,
-        )
-    }
-
-    // ---- 文件应用几何 ----
-
-    fn files_main_rect(&self) -> Rect {
-        let c = self.content_rect(App::Files);
-        rect(
-            c.origin.x.0 + FILES_SIDEBAR_W,
-            c.origin.y.0,
-            c.w.0.saturating_sub(FILES_SIDEBAR_W),
-            c.h.0,
-        )
-    }
-
-    pub(crate) fn files_sidebar_rect(&self, i: usize) -> Rect {
-        let c = self.content_rect(App::Files);
-        rect(
-            c.origin.x.0,
-            c.origin.y.0 + 10 + i as u16 * 38,
-            FILES_SIDEBAR_W,
-            38,
-        )
-    }
-
-    pub(crate) fn files_breadcrumb_rect(&self) -> Rect {
-        let m = self.files_main_rect();
-        rect(
-            m.origin.x.0 + 10,
-            m.origin.y.0 + 8,
-            m.w.0.saturating_sub(20),
-            26,
-        )
-    }
-
-    pub(crate) fn files_colhdr_rect(&self) -> Rect {
-        let m = self.files_main_rect();
-        rect(
-            m.origin.x.0 + 6,
-            m.origin.y.0 + 44,
-            m.w.0.saturating_sub(12),
-            24,
-        )
-    }
-
-    pub(crate) fn files_row_rect(&self, i: usize) -> Rect {
-        let m = self.files_main_rect();
-        rect(
-            m.origin.x.0 + 6,
-            m.origin.y.0 + 78 + i as u16 * 34,
-            m.w.0.saturating_sub(12),
-            32,
-        )
-    }
-
-    // ---- 设置应用几何 ----
-
-    fn settings_main_rect(&self) -> Rect {
-        let c = self.content_rect(App::Settings);
-        rect(
-            c.origin.x.0 + SETTINGS_SIDEBAR_W,
-            c.origin.y.0,
-            c.w.0.saturating_sub(SETTINGS_SIDEBAR_W),
-            c.h.0,
-        )
-    }
-
-    pub(crate) fn settings_tab_rect(&self, i: usize) -> Rect {
-        let c = self.content_rect(App::Settings);
-        rect(
-            c.origin.x.0,
-            c.origin.y.0 + 8 + i as u16 * 40,
-            SETTINGS_SIDEBAR_W,
-            40,
-        )
-    }
-
-    pub(crate) fn settings_swatch_rect(&self, i: usize) -> Rect {
-        let m = self.settings_main_rect();
-        rect(
-            m.origin.x.0 + 18 + i as u16 * 142,
-            m.origin.y.0 + 42,
-            128,
-            64,
-        )
-    }
-
-    pub(crate) fn settings_accent_rect(&self, i: usize) -> Rect {
-        let m = self.settings_main_rect();
-        rect(
-            m.origin.x.0 + 18 + i as u16 * 114,
-            m.origin.y.0 + 160,
-            104,
-            34,
-        )
-    }
-
-    pub(crate) fn settings_seg_rect(&self) -> Rect {
-        let m = self.settings_main_rect();
-        rect(m.origin.x.0 + 18, m.origin.y.0 + 40, 228, 30)
-    }
-
-    pub(crate) fn settings_sort_rect(&self, i: usize) -> Rect {
-        let m = self.settings_main_rect();
-        let col = (i % 2) as u16;
-        let row = (i / 2) as u16;
-        rect(
-            m.origin.x.0 + 18 + col * 120,
-            m.origin.y.0 + 116 + row * 42,
-            110,
-            32,
-        )
-    }
-
-    // ---- 计算器几何 ----
-
-    pub(crate) fn calc_display_rect(&self) -> Rect {
-        let c = self.content_rect(App::Calculator);
-        rect(
-            c.origin.x.0 + 8,
-            c.origin.y.0 + 8,
-            c.w.0.saturating_sub(16),
-            54,
-        )
-    }
-
-    pub(crate) fn calc_key_rect(&self, idx: usize) -> Rect {
-        let c = self.content_rect(App::Calculator);
-        let x0 = c.origin.x.0 + 8;
-        let y0 = c.origin.y.0 + 8 + 54 + 10;
-        let avail_w = c.w.0.saturating_sub(16);
-        let kw = avail_w.saturating_sub(18) / 4;
-        let avail_h = c.h.0.saturating_sub(8 + 54 + 10 + 8);
-        let kh = avail_h.saturating_sub(18) / 4;
-        let col = (idx % 4) as u16;
-        let row = (idx / 4) as u16;
-        rect(x0 + col * (kw + 6), y0 + row * (kh + 6), kw, kh)
-    }
-
-    // ---- 终端 / 编辑器几何 ----
-
-    pub(crate) fn term_lines_area(&self) -> Rect {
-        let c = self.content_rect(App::Terminal);
-        rect(
-            c.origin.x.0 + 8,
-            c.origin.y.0 + 28,
-            c.w.0.saturating_sub(16),
-            c.h.0.saturating_sub(28 + 32),
-        )
-    }
-
-    pub(crate) fn term_visible(&self) -> usize {
-        let n = (self.term_lines_area().h.0 / 19).max(1) as usize;
-        n.min(TERM_LINES)
-    }
-
-    pub(crate) fn editor_toolbar_rect(&self) -> Rect {
-        let c = self.content_rect(App::Editor);
-        rect(c.origin.x.0, c.origin.y.0, c.w.0, 34)
-    }
-
-    pub(crate) fn editor_area_rect(&self) -> Rect {
-        let c = self.content_rect(App::Editor);
-        rect(
-            c.origin.x.0,
-            c.origin.y.0 + 34,
-            c.w.0,
-            c.h.0.saturating_sub(34),
-        )
-    }
-
-    pub(crate) fn editor_visible(&self) -> u16 {
-        let a = self.editor_area_rect();
-        ((a.h.0.saturating_sub(16)) / 19).max(1)
-    }
-
-    pub(crate) fn cursor_rect(&self, x: u16, y: u16) -> Rect {
-        let w = 14u16.min(self.screen_w.saturating_sub(x.min(self.screen_w)));
-        // 光标黑色描边在热区上方多画一行（y - 1），脏矩形必须把它算进去，
-        // 否则移动后旧位置会残留 3×1 的深色像素。
-        let top = y.saturating_sub(1);
-        let h = 21u16.min(self.screen_h.saturating_sub(top));
-        rect(x, top, w, h)
-    }
-
-    // ---- 输入事件 ----
-
-    /// `r` 是否正是当前命中的悬停控件（已考虑窗口遮挡与模态弹层）。
+    /// `r` 是否正是当前命中的悬停控件。
     pub(crate) fn hover_is(&self, r: Rect) -> bool {
         self.hover_rect_at(self.ptr.0, self.ptr.1) == Some(r)
     }
 
-    /// 指针下方的可悬停控件矩形（与点击命中顺序一致；模态弹层外返回 `None`）。
+    /// 指针下方的可悬停控件矩形（与点击命中顺序一致）。
     pub(crate) fn hover_rect_at(&self, x: u16, y: u16) -> Option<Rect> {
         if self.ctx.open {
             let cr = self.ctx_rect();
-            if rect_contains(cr, x, y) {
-                let top = cr.origin.y.0 + CTX_PAD;
-                if y >= top {
-                    let idx = ((y - top) / CTX_ROW_H) as usize;
-                    if idx < self.ctx_items().len() {
-                        return Some(self.ctx_item_rect(idx));
-                    }
-                }
+            if !rect_contains(cr, x, y) {
+                return None;
             }
-            return None;
+            let i = self.ctx_item_at(x, y)?;
+            return Some(self.ctx_item_rect(i));
         }
         if self.launcher_open {
             let mut i = 0usize;
-            while i < APP_COUNT {
+            while i < LAUNCHER_TILES {
                 let r = self.launcher_tile_rect(i);
                 if rect_contains(r, x, y) {
                     return Some(r);
                 }
                 i += 1;
             }
+            let pw = self.launcher_power_rect();
+            if rect_contains(pw, x, y) {
+                return Some(pw);
+            }
             return None;
         }
         if self.control_open {
+            let mut i = 0usize;
+            while i < 4 {
+                let r = self.control_tile_rect(i);
+                if rect_contains(r, x, y) {
+                    return Some(r);
+                }
+                i += 1;
+            }
+            let mut s = 0usize;
+            while s < 2 {
+                let r = self.control_slider_rect(s);
+                if rect_contains(r, x, y) {
+                    return Some(r);
+                }
+                s += 1;
+            }
             if rect_contains(self.cc_rect(), x, y) {
                 return Some(self.cc_rect());
-            }
-            if rect_contains(self.control_panel_rect(), x, y) {
-                let mut i = 0usize;
-                while i < 3 {
-                    let sw = self.cc_swatch_rect(i);
-                    if rect_contains(sw, x, y) {
-                        return Some(sw);
-                    }
-                    let ac = self.cc_accent_rect(i);
-                    if rect_contains(ac, x, y) {
-                        return Some(ac);
-                    }
-                    i += 1;
-                }
-                let sb = self.cc_settings_rect();
-                if rect_contains(sb, x, y) {
-                    return Some(sb);
-                }
             }
             return None;
         }
         let cc = self.cc_rect();
         if rect_contains(cc, x, y) {
             return Some(cc);
+        }
+        if rect_contains(self.taskbar_user_rect(), x, y) {
+            return Some(self.taskbar_user_rect());
+        }
+        if rect_contains(self.taskbar_desktop_rect(), x, y) {
+            return Some(self.taskbar_desktop_rect());
+        }
+        if rect_contains(self.taskbar_time_rect(), x, y) {
+            return Some(self.taskbar_time_rect());
+        }
+        for r in [
+            self.taskbar_bell_rect(),
+            self.taskbar_battery_rect(),
+            self.taskbar_volume_rect(),
+            self.taskbar_wifi_rect(),
+            self.taskbar_ime_rect(),
+        ] {
+            if rect_contains(r, x, y) {
+                return Some(r);
+            }
         }
         if rect_contains(self.dock_rect(), x, y) {
             let mut slot = 0usize;
@@ -1277,9 +1898,9 @@ impl Desktop {
             let wr = self.win_rect(app);
             if y < wr.origin.y.0.saturating_add(WINDOW_TITLEBAR_H) {
                 for r in [
+                    self.close_rect(app),
                     self.min_btn_rect(app),
                     self.max_btn_rect(app),
-                    self.close_rect(app),
                 ] {
                     if rect_contains(r, x, y) {
                         return Some(r);
@@ -1293,7 +1914,7 @@ impl Desktop {
             match app {
                 App::Files => {
                     let mut i = 0usize;
-                    while i < FILE_DIRS.len() {
+                    while i < 8 {
                         let r = self.files_sidebar_rect(i);
                         if rect_contains(r, x, y) {
                             return Some(r);
@@ -1321,11 +1942,15 @@ impl Desktop {
                     }
                     if self.settings_tab == 0 {
                         let mut k = 0usize;
-                        while k < 3 {
+                        while k < 6 {
                             let sw = self.settings_swatch_rect(k);
                             if rect_contains(sw, x, y) {
                                 return Some(sw);
                             }
+                            k += 1;
+                        }
+                        let mut k = 0usize;
+                        while k < 4 {
                             let ac = self.settings_accent_rect(k);
                             if rect_contains(ac, x, y) {
                                 return Some(ac);
@@ -1367,7 +1992,18 @@ impl Desktop {
                     }
                     return None;
                 }
-                App::Terminal | App::Editor | App::About => return None,
+                App::Photos => {
+                    let mut i = 0usize;
+                    while i < 6 {
+                        let r = self.photos_tile_rect(i);
+                        if rect_contains(r, x, y) {
+                            return Some(r);
+                        }
+                        i += 1;
+                    }
+                    return None;
+                }
+                _ => return None,
             }
         }
         if let Some(i) = self.icon_at(x, y) {
@@ -1391,13 +2027,15 @@ impl Desktop {
         }
         if old_hover != new_hover {
             if let Some(r) = old_hover {
-                u.push(r);
+                u.push(self.dock_hover_dirty(r));
             }
             if let Some(r) = new_hover {
-                u.push(r);
+                u.push(self.dock_hover_dirty(r));
             }
         }
     }
+
+    // ---- 输入事件 ----
 
     /// 左键按下（`x, y` 为屏幕坐标）。
     pub fn on_click(&mut self, x: u16, y: u16) -> Update {
@@ -1407,93 +2045,105 @@ impl Desktop {
         let mut u = self.on_click_inner(x, y);
         let new_hover = self.hover_rect_at(x, y);
         self.merge_cursor_move(&mut u, old, (x, y), old_hover, new_hover);
+        // 点 Dock 槽会改变 active/focused/最小化状态，即使指针没动，预览也要重画。
+        if let Some(r) = new_hover {
+            if rect_intersect(r, self.dock_rect()).is_some() {
+                u.push(self.dock_hover_dirty(r));
+            }
+        }
         u
     }
 
     fn on_click_inner(&mut self, x: u16, y: u16) -> Update {
-        // 1) 右键菜单优先：点内执行，点外只关闭并消费本次点击。
+        // 1) 右键菜单优先：点内执行，点外只关闭。
         if self.ctx.open {
             let cr = self.ctx_rect();
+            let dirty = self.panel_dirty_rect(cr);
             if rect_contains(cr, x, y) {
-                let top = cr.origin.y.0 + CTX_PAD;
-                if y >= top {
-                    let idx = ((y - top) / CTX_ROW_H) as usize;
-                    if idx < self.ctx_items().len() {
-                        let target = self.ctx.target;
-                        self.ctx.open = false;
-                        self.ctx_anim = None;
-                        let mut u = Update::one(cr);
-                        let act = self.run_ctx_action(target, idx);
-                        u.merge(act);
-                        return u;
-                    }
+                if let Some(idx) = self.ctx_item_at(x, y) {
+                    let target = self.ctx.target;
+                    let icon = self.ctx.icon;
+                    self.ctx.open = false;
+                    self.ctx_anim = None;
+                    let mut u = Update::one(dirty);
+                    let act = self.run_ctx_action(target, icon, idx);
+                    u.merge(act);
+                    return u;
                 }
-                return Update::one(cr);
+                return Update::one(dirty);
             }
             self.ctx.open = false;
             self.ctx_anim = None;
-            return Update::one(cr);
+            return Update::one(dirty);
         }
-        // 2) 启动器：模态遮罩。
+        // 2) 启动器：点外关闭；点内按磁贴打开应用。
         if self.launcher_open {
             let mut i = 0usize;
-            while i < APP_COUNT {
+            while i < LAUNCHER_TILES {
                 if rect_contains(self.launcher_tile_rect(i), x, y) {
                     self.launcher_open = false;
                     self.launcher_anim = None;
                     let mut u = Update::full(self.screen_w, self.screen_h);
-                    if let Some(app) = App::from_index(i) {
+                    if let Some(app) = launcher_app(i) {
+                        let old = self.ptr;
+                        self.ptr = (x, y);
                         let act = self.open_app(app);
+                        self.ptr = old;
                         u.merge(act);
                     }
                     return u;
                 }
                 i += 1;
             }
+            if rect_contains(self.launcher_power_rect(), x, y) {
+                self.launcher_open = false;
+                self.launcher_anim = None;
+                return Update::full(self.screen_w, self.screen_h);
+            }
             self.launcher_open = false;
             self.launcher_anim = None;
             return Update::full(self.screen_w, self.screen_h);
         }
-        // 3) 控制中心：面板内处理；面板外关闭后继续本次点击。
+        // 3) 控制中心：面板内切换开关/滑块；点外关闭并继续本次点击。
         if self.control_open {
             if rect_contains(self.cc_rect(), x, y) {
                 self.control_open = false;
                 self.control_anim = None;
-                return Update::one(rect_union(self.topbar_rect(), self.control_panel_rect()));
+                return Update::one(rect_union(self.taskbar_rect(), self.control_dirty_rect()));
             }
             let pr = self.control_panel_rect();
             if rect_contains(pr, x, y) {
                 let mut i = 0usize;
-                while i < 3 {
-                    if rect_contains(self.cc_swatch_rect(i), x, y) {
-                        if self.wallpaper != i as u8 {
-                            self.wallpaper = i as u8;
-                            return Update::full(self.screen_w, self.screen_h);
-                        }
-                        return Update::one(rect_union(self.topbar_rect(), pr));
-                    }
-                    if rect_contains(self.cc_accent_rect(i), x, y) {
-                        if self.accent != i as u8 {
-                            self.accent = i as u8;
-                            return Update::full(self.screen_w, self.screen_h);
-                        }
-                        return Update::one(rect_union(self.topbar_rect(), pr));
+                while i < 4 {
+                    if rect_contains(self.control_tile_rect(i), x, y) {
+                        self.control_flags[i] = !self.control_flags[i];
+                        return Update::one(pr);
                     }
                     i += 1;
                 }
-                if rect_contains(self.cc_settings_rect(), x, y) {
-                    self.control_open = false;
-                    self.control_anim = None;
-                    let mut u = Update::one(rect_union(self.topbar_rect(), pr));
-                    let act = self.open_app(App::Settings);
-                    u.merge(act);
-                    return u;
+                let mut s = 0usize;
+                while s < 2 {
+                    let r = self.control_slider_rect(s);
+                    if rect_contains(r, x, y) {
+                        let pct = if r.w.0 > 1 {
+                            (((x - r.origin.x.0) as u32 * 100) / (r.w.0 - 1) as u32) as u8
+                        } else {
+                            0
+                        };
+                        if s == 0 {
+                            self.brightness = pct;
+                        } else {
+                            self.volume = pct;
+                        }
+                        return Update::one(pr);
+                    }
+                    s += 1;
                 }
-                return Update::none();
+                return Update::one(pr);
             }
             self.control_open = false;
             self.control_anim = None;
-            let mut u = Update::one(rect_union(self.topbar_rect(), self.control_panel_rect()));
+            let mut u = Update::one(rect_union(self.taskbar_rect(), pr));
             let more = self.click_body(x, y);
             u.merge(more);
             return u;
@@ -1502,13 +2152,25 @@ impl Desktop {
     }
 
     fn click_body(&mut self, x: u16, y: u16) -> Update {
-        // 顶栏：控制中心按钮。
+        // 任务栏：控制中心按钮。
         if rect_contains(self.cc_rect(), x, y) {
             self.control_open = true;
             self.control_anim = self.start_anim();
-            return Update::one(rect_union(self.topbar_rect(), self.control_panel_rect()));
+            self.ctx.open = false;
+            self.ctx_anim = None;
+            return Update::one(rect_union(self.taskbar_rect(), self.control_dirty_rect()));
         }
-        if y < TOPBAR_H {
+        if rect_contains(self.taskbar_rect(), x, y) {
+            if rect_contains(self.taskbar_user_rect(), x, y) {
+                return self.open_app(App::About);
+            }
+            if rect_contains(self.taskbar_volume_rect(), x, y)
+                || rect_contains(self.taskbar_battery_rect(), x, y)
+            {
+                self.control_open = true;
+                self.control_anim = self.start_anim();
+                return Update::one(rect_union(self.taskbar_rect(), self.control_dirty_rect()));
+            }
             return Update::none();
         }
         // Dock。
@@ -1517,7 +2179,7 @@ impl Desktop {
             while slot < DOCK_SLOTS {
                 if rect_contains(self.dock_item_rect(slot), x, y) {
                     if slot == 0 {
-                        self.launcher_open = true;
+                        self.launcher_open = !self.launcher_open;
                         self.launcher_anim = self.start_anim();
                         self.control_open = false;
                         self.control_anim = None;
@@ -1525,7 +2187,11 @@ impl Desktop {
                         self.ctx_anim = None;
                         return Update::full(self.screen_w, self.screen_h);
                     }
-                    if let Some(app) = App::from_index(slot - 1) {
+                    if slot == DOCK_TRASH_SLOT {
+                        self.files.open(FileDir::Trash);
+                        return self.open_app(App::Files);
+                    }
+                    if let Some(app) = DOCK_APPS[slot] {
                         return self.dock_click(app);
                     }
                     return Update::none();
@@ -1566,7 +2232,7 @@ impl Desktop {
         Update::none()
     }
 
-    /// 指针移动（`left_down` = 左键当前是否按住）；拖动标题栏时移动窗口。
+    /// 指针移动（`left_down` = 左键按住）；拖动标题栏时移动窗口、按住时拖动控制中心滑块。
     pub fn on_pointer_move(&mut self, x: u16, y: u16, left_down: bool) -> Update {
         let old = self.ptr;
         let old_hover = self.hover_rect_at(old.0, old.1);
@@ -1578,14 +2244,13 @@ impl Desktop {
         if self.drag >= 0 && left_down {
             let idx = self.drag as usize;
             if idx < APP_COUNT && !self.wins[idx].maximized {
-                let dock_y = self.dock_rect().origin.y.0;
+                let area = self.max_rect();
                 let ww = self.wins[idx].w;
                 let hh = self.wins[idx].h;
-                let max_x = self.screen_w.saturating_sub(ww);
-                let max_y = dock_y.saturating_sub(hh).max(TOPBAR_H);
+                let max_x = area.w.0.saturating_sub(ww);
+                let max_y = area.h.0.saturating_sub(hh);
                 let nx = (x as i32 - self.drag_dx as i32).clamp(0, max_x as i32) as u16;
-                let ny =
-                    (y as i32 - self.drag_dy as i32).clamp(TOPBAR_H as i32, max_y as i32) as u16;
+                let ny = (y as i32 - self.drag_dy as i32).clamp(0, max_y as i32) as u16;
                 if nx != self.wins[idx].x || ny != self.wins[idx].y {
                     let old_dirty = self.win_dirty_rect(App::ALL[idx]);
                     self.wins[idx].x = nx;
@@ -1595,13 +2260,33 @@ impl Desktop {
                     u.push(new_dirty);
                 }
             }
+        } else if left_down && self.control_open {
+            let mut s = 0usize;
+            while s < 2 {
+                let r = self.control_slider_rect(s);
+                if rect_contains(r, x, y) {
+                    let pct = if r.w.0 > 1 {
+                        (((x - r.origin.x.0) as u32 * 100) / (r.w.0 - 1) as u32) as u8
+                    } else {
+                        0
+                    };
+                    if s == 0 {
+                        self.brightness = pct;
+                    } else {
+                        self.volume = pct;
+                    }
+                    u.push(self.control_dirty_rect());
+                    break;
+                }
+                s += 1;
+            }
         }
         let new_hover = self.hover_rect_at(x, y);
         self.merge_cursor_move(&mut u, old, (x, y), old_hover, new_hover);
         u
     }
 
-    /// 右键：在桌面或窗口标题栏上打开上下文菜单。
+    /// 右键：在桌面背景 / 桌面图标 / 窗口标题栏上打开上下文菜单。
     pub fn on_right_click(&mut self, x: u16, y: u16) -> Update {
         let old = self.ptr;
         let old_hover = self.hover_rect_at(old.0, old.1);
@@ -1620,45 +2305,99 @@ impl Desktop {
         }
         let mut u = Update::none();
         if self.ctx.open {
-            u.push(self.ctx_rect());
+            u.push(self.ctx_dirty_rect());
         }
         self.ctx.open = false;
         self.ctx_anim = None;
         if self.control_open {
             self.control_open = false;
             self.control_anim = None;
-            u.push(self.control_panel_rect());
-            u.push(self.topbar_rect());
+            u.push(self.control_dirty_rect());
+            u.push(self.taskbar_rect());
         }
-        if y < TOPBAR_H || rect_contains(self.dock_rect(), x, y) {
+        if rect_contains(self.taskbar_rect(), x, y) || rect_contains(self.dock_rect(), x, y) {
             return u;
         }
+        let work_h = self.screen_h.saturating_sub(BAR_H);
+        // 命中优先级与绘制层级一致：顶层窗口先于桌面图标（图标在窗口下面，
+        // 被窗口遮住的图标不应响应右键）。
         if let Some(app) = self.top_app_at(x, y) {
             let wr = self.win_rect(app);
-            if y < wr.origin.y.0.saturating_add(WINDOW_TITLEBAR_H) {
+            if y < wr.origin.y.0.saturating_add(WINDOW_TITLEBAR_H)
+                && !rect_contains(self.close_rect(app), x, y)
+                && !rect_contains(self.min_btn_rect(app), x, y)
+                && !rect_contains(self.max_btn_rect(app), x, y)
+            {
+                let mw = 150u16;
+                let mh = 84u16;
+                let mx = if x + mw + 6 > self.screen_w {
+                    x.saturating_sub(mw)
+                } else {
+                    x
+                };
+                let my = if y + mh + 6 > work_h {
+                    y.saturating_sub(mh).max(6)
+                } else {
+                    y
+                };
                 self.ctx = CtxMenu {
                     open: true,
-                    x,
-                    y,
+                    x: mx,
+                    y: my,
                     target: app.index() as i8,
+                    icon: 0,
                 };
             }
-        } else {
+        } else if let Some(i) = self.icon_at(x, y) {
+            let mw = ICON_CTX_W;
+            let mh = ICON_CTX_H;
+            let mx = if x + mw + 6 > self.screen_w {
+                x.saturating_sub(mw)
+            } else {
+                x
+            };
+            let my = if y + mh + 6 > work_h {
+                y.saturating_sub(mh).max(6)
+            } else {
+                y
+            };
+            self.selected_icon = i as i8;
             self.ctx = CtxMenu {
                 open: true,
-                x,
-                y,
-                target: -1,
+                x: mx,
+                y: my,
+                target: CTX_TARGET_ICON,
+                icon: i as u8,
+            };
+        } else {
+            let mw = CTX_W;
+            let mh = CTX_H;
+            let mx = if x + mw + 6 > self.screen_w {
+                x.saturating_sub(mw)
+            } else {
+                x
+            };
+            let my = if y + mh + 6 > work_h {
+                y.saturating_sub(mh).max(6)
+            } else {
+                y
+            };
+            self.ctx = CtxMenu {
+                open: true,
+                x: mx,
+                y: my,
+                target: CTX_TARGET_DESKTOP,
+                icon: 0,
             };
         }
         if self.ctx.open {
             self.ctx_anim = self.start_anim();
-            u.push(self.ctx_rect());
+            u.push(self.ctx_dirty_rect());
         }
         u
     }
 
-    /// 滚轮：焦点指向的终端回看 / 编辑器滚动（每格 3 行，正 = 向上）。
+    /// 滚轮：终端回看 / 编辑器滚动。
     pub fn on_wheel(&mut self, delta: i32) -> Update {
         if delta == 0 {
             return Update::none();
@@ -1689,7 +2428,7 @@ impl Desktop {
         Update::none()
     }
 
-    /// 键盘输入：可打印 ASCII、退格（0x08 / 0x7F）、回车（0x0D / 0x0A）、Esc（0x1B）。
+    /// 键盘输入：可打印 ASCII、退格、回车、Esc。
     pub fn on_key(&mut self, key: u8) -> Update {
         if key == 0x1B {
             if self.ctx.open {
@@ -1706,7 +2445,7 @@ impl Desktop {
             if self.control_open {
                 self.control_open = false;
                 self.control_anim = None;
-                return Update::one(rect_union(self.topbar_rect(), self.control_panel_rect()));
+                return Update::one(rect_union(self.taskbar_rect(), self.control_dirty_rect()));
             }
             return Update::none();
         }
@@ -1751,7 +2490,6 @@ impl Desktop {
         }
     }
 
-    /// 推进一段弹层缓动并在仍需重绘时返回脏矩形；时钟未知或回拨时直接落到终态。
     fn advance_overlay(anim: &mut Option<Anim>, now_ms: Option<u64>, r: Rect, u: &mut Update) {
         let Some(a) = *anim else {
             return;
@@ -1765,40 +2503,40 @@ impl Desktop {
         }
     }
 
-    /// 每拍调用：更新顶栏秒数、存储毫秒时钟并推进弹层缓动；只在有变化或动画仍在跑时返回脏区。
+    /// 每拍调用：更新任务栏/Widgets 时钟并推进弹层缓动。
     pub fn tick(&mut self, uptime_micros: Option<u64>) -> Update {
         let mut u = Update::none();
         let next = uptime_micros.map(|us| (us / 1_000_000).min(u32::MAX as u64) as u32);
         if next != self.uptime_secs {
             self.uptime_secs = next;
-            u.push(self.topbar_rect());
+            u.push(self.taskbar_time_rect());
+            u.push(self.widgets_rect(0));
         }
         let now_ms = uptime_micros.map(|us| us / 1000);
         if now_ms.is_none() {
-            // 时钟未知/丢失：任何进行中的动画都直接落到终态，避免界面卡在半开状态。
             if self.launcher_anim.is_some() {
                 self.launcher_anim = None;
-                u.push(self.launcher_panel_rect());
+                u.push(self.launcher_dirty_rect());
             }
             if self.control_anim.is_some() {
                 self.control_anim = None;
-                u.push(self.control_panel_rect());
+                u.push(self.control_dirty_rect());
             }
             if self.ctx_anim.is_some() {
                 self.ctx_anim = None;
                 if self.ctx.open {
-                    u.push(self.ctx_rect());
+                    u.push(self.ctx_dirty_rect());
                 }
             }
         } else {
             let mut anim = self.launcher_anim;
-            Self::advance_overlay(&mut anim, now_ms, self.launcher_panel_rect(), &mut u);
+            Self::advance_overlay(&mut anim, now_ms, self.launcher_dirty_rect(), &mut u);
             self.launcher_anim = anim;
             let mut anim = self.control_anim;
-            Self::advance_overlay(&mut anim, now_ms, self.control_panel_rect(), &mut u);
+            Self::advance_overlay(&mut anim, now_ms, self.control_dirty_rect(), &mut u);
             self.control_anim = anim;
             let mut anim = self.ctx_anim;
-            Self::advance_overlay(&mut anim, now_ms, self.ctx_rect(), &mut u);
+            Self::advance_overlay(&mut anim, now_ms, self.ctx_dirty_rect(), &mut u);
             self.ctx_anim = anim;
         }
         self.now_ms = now_ms;
@@ -1811,6 +2549,15 @@ impl Desktop {
     }
 
     // ---- 内部动作 ----
+
+    fn close_popups(&mut self) {
+        self.launcher_open = false;
+        self.launcher_anim = None;
+        self.control_open = false;
+        self.control_anim = None;
+        self.ctx.open = false;
+        self.ctx_anim = None;
+    }
 
     fn open_app(&mut self, app: App) -> Update {
         let mut u = Update::none();
@@ -1831,9 +2578,14 @@ impl Desktop {
         self.focus = idx as i8;
         self.stack_push(idx);
         self.drag = -1;
-        u.push(self.win_dirty_rect(app));
-        u.push(self.topbar_rect());
-        u.push(self.dock_rect());
+        if self.launcher_open || self.control_open || self.ctx.open {
+            self.close_popups();
+            u.push(rect(0, 0, self.screen_w, self.screen_h));
+        } else {
+            u.push(self.win_dirty_rect(app));
+            u.push(self.taskbar_rect());
+            u.push(self.dock_rect());
+        }
         u
     }
 
@@ -1852,7 +2604,7 @@ impl Desktop {
         self.focus = app.index() as i8;
         self.stack_push(app.index());
         u.push(self.win_dirty_rect(app));
-        u.push(self.topbar_rect());
+        u.push(self.taskbar_rect());
         u.push(self.dock_rect());
         u
     }
@@ -1860,7 +2612,6 @@ impl Desktop {
     fn dock_click(&mut self, app: App) -> Update {
         let idx = app.index();
         if self.wins[idx].open && !self.wins[idx].minimized && self.focus == idx as i8 {
-            // 再次点击聚焦中的应用 ⇒ 最小化
             return self.minimize_app(app);
         }
         if self.wins[idx].open && self.wins[idx].minimized {
@@ -1894,7 +2645,7 @@ impl Desktop {
         if self.last_title_click.map(|c| c.0 as usize) == Some(idx) {
             self.last_title_click = None;
         }
-        u.push(self.topbar_rect());
+        u.push(self.taskbar_rect());
         u.push(self.dock_rect());
         u
     }
@@ -1925,7 +2676,7 @@ impl Desktop {
         if self.last_title_click.map(|c| c.0 as usize) == Some(idx) {
             self.last_title_click = None;
         }
-        u.push(self.topbar_rect());
+        u.push(self.taskbar_rect());
         u.push(self.dock_rect());
         u
     }
@@ -1941,7 +2692,7 @@ impl Desktop {
         let mut u = Update::none();
         u.push(old_rect);
         u.push(new_rect);
-        u.push(self.topbar_rect());
+        u.push(self.taskbar_rect());
         u.push(self.dock_rect());
         u
     }
@@ -1965,7 +2716,7 @@ impl Desktop {
                 self.last_title_click = None;
                 return self.minimize_app(app);
             }
-            // 标题栏双击最大化（egui / 主流窗口管理器的多击判定：同窗口、限时、限位移）。
+            // 标题栏双击最大化。
             if let Some(now) = self.now_ms {
                 if let Some((prev_app, px, py, pt)) = self.last_title_click {
                     if prev_app == app.index() as u8
@@ -1996,7 +2747,6 @@ impl Desktop {
             }
             return u;
         }
-        // 应用内容区点击。
         let act = self.app_click(app, x, y);
         u.merge(act);
         u
@@ -2007,9 +2757,10 @@ impl Desktop {
             App::Files => {
                 let c = self.content_rect(app);
                 let mut i = 0usize;
-                while i < FILE_DIRS.len() {
+                while i < 8 {
                     if rect_contains(self.files_sidebar_rect(i), x, y) {
-                        self.files.open(FILE_DIRS[i]);
+                        let dir = Self::files_sidebar_dir(i);
+                        self.files.open(dir);
                         return Update::one(c);
                     }
                     i += 1;
@@ -2043,7 +2794,21 @@ impl Desktop {
                 }
                 Update::none()
             }
-            App::Terminal | App::Editor | App::About => Update::none(),
+            App::Photos => {
+                let mut i = 0usize;
+                while i < 6 {
+                    if rect_contains(self.photos_tile_rect(i), x, y) {
+                        if self.photo_sel != i as u8 {
+                            self.photo_sel = i as u8;
+                            return Update::one(self.content_rect(app));
+                        }
+                        return Update::none();
+                    }
+                    i += 1;
+                }
+                Update::none()
+            }
+            _ => Update::none(),
         }
     }
 
@@ -2060,7 +2825,7 @@ impl Desktop {
         match self.settings_tab {
             0 => {
                 let mut i = 0usize;
-                while i < 3 {
+                while i < WALLPAPER_COUNT {
                     if rect_contains(self.settings_swatch_rect(i), x, y) {
                         if self.wallpaper != i as u8 {
                             self.wallpaper = i as u8;
@@ -2068,6 +2833,10 @@ impl Desktop {
                         }
                         return Update::one(c);
                     }
+                    i += 1;
+                }
+                let mut i = 0usize;
+                while i < 4 {
                     if rect_contains(self.settings_accent_rect(i), x, y) {
                         if self.accent != i as u8 {
                             self.accent = i as u8;
@@ -2136,7 +2905,7 @@ impl Desktop {
         }
     }
 
-    fn run_ctx_action(&mut self, target: i8, idx: usize) -> Update {
+    fn run_ctx_action(&mut self, target: i8, icon: u8, idx: usize) -> Update {
         if target >= 0 {
             let Some(app) = App::from_index(target as usize) else {
                 return Update::none();
@@ -2148,14 +2917,53 @@ impl Desktop {
                 _ => Update::none(),
             };
         }
+        if target == CTX_TARGET_ICON {
+            return match idx {
+                0 => self.open_icon(icon as usize),
+                1 => Update::none(),
+                2 => Update::none(),
+                3 => {
+                    self.files.open(FileDir::Trash);
+                    self.open_app(App::Files)
+                }
+                _ => Update::none(),
+            };
+        }
+        // 桌面菜单 9 项：查看 / 排序方式 / 新建文件夹 / 新建文本文档 / 终端 / 整理图标 / 显示设置 / 个性化 / 刷新
         match idx {
-            0 => self.open_app(App::Terminal),
-            1 => {
-                self.wallpaper = (self.wallpaper + 1) % 3;
+            0 => {
+                // “查看”：切到下一档图标大小（小→中→大→小）。
+                let next = IconSize::from_index((self.icon_size.index() + 1) % 3);
+                self.icon_size = next;
                 Update::full(self.screen_w, self.screen_h)
             }
-            2 => self.open_app(App::Settings),
-            3 => self.open_app(App::About),
+            1 => {
+                // “排序方式”：按 host-ui 顺序切到下一种排序键。
+                let key = SortKey::from_index((self.sort_key.index() + 1) % 4);
+                self.sort_key = key;
+                self.order = sort_order(key, self.order);
+                Update::full(self.screen_w, self.screen_h)
+            }
+            2 => {
+                self.files.open(FileDir::Docs);
+                self.open_app(App::Files)
+            }
+            3 => self.open_app(App::Editor),
+            4 => self.open_app(App::Terminal),
+            5 => {
+                self.order = DEFAULT_ORDER;
+                self.sort_key = SortKey::Name;
+                Update::full(self.screen_w, self.screen_h)
+            }
+            6 => {
+                self.settings_tab = 0;
+                self.open_app(App::Settings)
+            }
+            7 => {
+                self.settings_tab = 0;
+                self.open_app(App::Settings)
+            }
+            8 => Update::full(self.screen_w, self.screen_h),
             _ => Update::none(),
         }
     }
@@ -2223,8 +3031,7 @@ pub(crate) fn calc_key_msg_index(i: usize) -> Option<CalcMsg> {
     }
 }
 
-/// 把运行秒数写成顶栏文本「运行 HH:MM:SS」；未标定时写「运行 --:--:--」。
-/// 返回写入 `out` 的 UTF-8 字节数。
+/// 把运行秒数写成「运行 HH:MM:SS」；未标定时写「运行 --:--:--」。返回写入字节数。
 pub fn fmt_uptime(secs: Option<u32>, out: &mut [u8; 32]) -> usize {
     let prefix = "运行 ".as_bytes();
     let mut n = 0usize;
@@ -2248,4 +3055,20 @@ pub fn fmt_uptime(secs: Option<u32>, out: &mut [u8; 32]) -> usize {
             n
         }
     }
+}
+
+/// 把运行秒数写成任务栏时钟「HH:MM」（小时按 24 取模，未标定写「--:--」）。
+pub fn fmt_clock(secs: Option<u32>, out: &mut [u8; 8]) -> usize {
+    let Some(s) = secs else {
+        out[..5].copy_from_slice(b"--:--");
+        return 5;
+    };
+    let h = (s / 3600) % 24;
+    let m = (s / 60) % 60;
+    out[0] = b'0' + (h / 10) as u8;
+    out[1] = b'0' + (h % 10) as u8;
+    out[2] = b':';
+    out[3] = b'0' + (m / 10) as u8;
+    out[4] = b'0' + (m % 10) as u8;
+    5
 }
