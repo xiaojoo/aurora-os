@@ -252,6 +252,22 @@ fn msg(m: (usize, usize)) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts((msgs_base() + m.0 as u64) as *const u8, m.1) }
 }
 
+/// ADR-794：交互提示符。根目录保持既有 `aurora@os:~$ `（回归锚点不变），
+/// 子目录按 Linux shell 习惯显示真实 cwd（如 `aurora@os:/w$ `）。
+/// 前缀与 `$ ` 直接切既有 M_PROMPT 字节，不新增字符串常量（避免 4 GiB 基址下的 32S 重定位）。
+#[inline(never)]
+fn write_prompt(h: u64, st: &ShellState) {
+    let full = msg(M_PROMPT);
+    let cwd = st.cwd.get(..st.cwd_len).unwrap_or(&[]);
+    if cwd.len() == 1 && cwd.first().copied() == Some(b'/') {
+        con_write(h, full);
+        return;
+    }
+    con_write(h, full.get(..10).unwrap_or(&[]));
+    con_write(h, cwd);
+    con_write(h, full.get(11..13).unwrap_or(&[]));
+}
+
 /// 一行命令的上限。超了就丢弃整行并提示——不静默截断成另一条命令。
 const LINE_MAX: usize = 128;
 
@@ -806,12 +822,12 @@ fn con_read_byte(h: u64, slot: &mut u8) -> Option<u8> {
 /// `R_X86_64_32S out of range`（本轮实测两次：加比较、加 xor 都一样）。把它关进一个
 /// 只做一次比较的函数里，`_start` 里就只剩一次调用。
 #[inline(never)]
-fn ctrl_c(console: u64, b: u8) -> bool {
+fn ctrl_c(console: u64, b: u8, st: &ShellState) -> bool {
     if b != 0x03 {
         return false;
     }
     con_write(console, msg(M_INT));
-    con_write(console, msg(M_PROMPT));
+    write_prompt(console, st);
     true
 }
 
@@ -819,13 +835,13 @@ fn ctrl_c(console: u64, b: u8) -> bool {
 /// 再重画提示符和当前输入行。独立 `#[inline(never)]` 防止 `_start` 出现跳转表
 /// .rodata 绝对重定位（ADR-357 教训）。
 #[inline(never)]
-fn ctrl_l(console: u64, b: u8, line: &[u8], len: usize) -> bool {
+fn ctrl_l(console: u64, b: u8, line: &[u8], len: usize, st: &ShellState) -> bool {
     if !aurora_shell_core::is_ctrl_l(b) {
         return false;
     }
     let ff = [0x0Cu8];
     con_write(console, &ff);
-    con_write(console, msg(M_PROMPT));
+    write_prompt(console, st);
     if let Some(s) = line.get(..len) {
         con_write(console, s);
     }
@@ -973,7 +989,7 @@ pub extern "C" fn _start(si_va: u64) -> ! {
     // 16 条判据在宿主上跑；这里只负责接到真实输入上）。
     let mut hist = aurora_shell_core::History::new();
     let mut esc = aurora_shell_core::EscParser::new();
-    con_write(console, msg(M_PROMPT));
+    write_prompt(console, &st);
     loop {
         let mut b = 0u8;
         match con_read_byte(console, &mut b) {
@@ -1025,15 +1041,15 @@ pub extern "C" fn _start(si_va: u64) -> ! {
             }
             len = 0;
             overflow = false;
-            con_write(console, msg(M_PROMPT));
+            write_prompt(console, &st);
             continue;
         }
-        if ctrl_c(console, b) {
+        if ctrl_c(console, b, &st) {
             len = 0;
             overflow = false;
             continue;
         }
-        if ctrl_l(console, b, &line, len) {
+        if ctrl_l(console, b, &line, len, &st) {
             continue;
         }
         if b == 0x08 || b == 0x7f {

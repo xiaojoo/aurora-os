@@ -5,6 +5,8 @@ existing kernel FAT32 reader can mount it directly from `.rodata` without an
 AHCI disk.  All names are 8.3 uppercase because the kernel's long-name reader
 is intentionally not part of this minimal live root.
 """
+import datetime
+import os
 import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -34,12 +36,33 @@ def u32(v):
     return (v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF)
 
 
+# ADR-794：目录项写回/创建时间。固定为 2026-01-01 00:00（可用标准环境变量
+# SOURCE_DATE_EPOCH 覆盖），保证 live-root.fat 逐字节可复现；这是生成镜像时
+# 写入 FAT 目录项的真实字段，不是显示层编造的时间。
+def _fat_stamp():
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch and epoch.isdigit():
+        d = datetime.datetime.fromtimestamp(int(epoch), tz=datetime.timezone.utc)
+        date = (((d.year - 1980) & 0x7F) << 9) | ((d.month & 0x0F) << 5) | (d.day & 0x1F)
+        time = ((d.hour & 0x1F) << 11) | ((d.minute & 0x3F) << 5) | ((d.second // 2) & 0x1F)
+        return time, date
+    return 0, ((2026 - 1980) << 9) | (1 << 5) | 1
+
+
+FAT_TIME, FAT_DATE = _fat_stamp()
+
+
 def dentry(name8, ext3, attr, cluster, size):
     b = bytearray(32)
     b[0:8] = name8.ljust(8)[:8].encode("ascii")
     b[8:11] = ext3.ljust(3)[:3].encode("ascii")
     b[11] = attr
+    b[14:16] = u16(FAT_TIME)
+    b[16:18] = u16(FAT_DATE)
+    b[18:20] = u16(FAT_DATE)
     b[20:22] = u16((cluster >> 16) & 0xFFFF)
+    b[22:24] = u16(FAT_TIME)
+    b[24:26] = u16(FAT_DATE)
     b[26:28] = u16(cluster & 0xFFFF)
     b[28:32] = u32(size)
     return bytes(b)

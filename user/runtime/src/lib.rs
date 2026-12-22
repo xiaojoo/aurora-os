@@ -808,6 +808,11 @@ pub struct DirEnt<'a> {
     /// 长名（LFN）；没有就是空串。显示优先用长名。
     pub long: &'a [u8],
     pub size: u32,
+    /// ADR-794：目录项属性位（FAT 原样；bit0 = 只读）。只读展示用，不改语义。
+    pub attr: u8,
+    /// ADR-794：FAT 目录项写回时间/日期（原样，不是墙钟）。
+    pub write_time: u16,
+    pub write_date: u16,
 }
 
 /// `DIRENT_MAGIC`（"AUFD"）与版本：解码前先核，形状不对按 `INVALID` 拒（不猜）。
@@ -827,6 +832,13 @@ fn le32_at(b: &[u8], at: usize) -> u32 {
         i += 1;
     }
     v
+}
+
+/// ADR-794：读 1 个 u16（越界按 0；目录项记录已整段校验过长度）。
+fn le16_at(b: &[u8], at: usize) -> u16 {
+    let lo = u16::from(b.get(at).copied().unwrap_or(0));
+    let hi = u16::from(b.get(at + 1).copied().unwrap_or(0));
+    lo | (hi << 8)
 }
 
 /// 列一个目录：把 26 号的记录逐条解码后回调。返回**条数**（游标耗尽为止）。
@@ -877,7 +889,15 @@ pub fn dir_list<F: FnMut(&DirEnt)>(path: &[u8], mut f: F) -> Result<u32, RTError
             } else {
                 rec.get(DIRENT_LONG_AT..DIRENT_LONG_AT + ll).unwrap_or(&rec[DIRENT_LONG_AT..DIRENT_LONG_AT])
             };
-            f(&DirEnt { kind: rec[7], name, long, size: le32_at(rec, DIRENT_SIZE_AT) });
+            f(&DirEnt {
+                kind: rec[7],
+                name,
+                long,
+                size: le32_at(rec, DIRENT_SIZE_AT),
+                attr: rec.get(12).copied().unwrap_or(0),
+                write_time: le16_at(rec, 30),
+                write_date: le16_at(rec, 32),
+            });
             n += 1;
             i += 1;
         }

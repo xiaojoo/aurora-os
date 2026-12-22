@@ -1645,7 +1645,18 @@ fn cmd_cd(c: &mut Ctx) -> bool {
 }
 
 /// `ls [path]`：默认列根。每条一行：`d <短名>` 或 `f <短名> <字节数>`，末尾 `ls: <条数> entries`。
+/// ADR-794：`ls -l` 改走 Linux 风格长格式（`ll` 同款）；默认形态保持机器可对账旧格式。
 fn cmd_ls(c: &Ctx) -> bool {
+    if c.p.err.is_none() {
+        if let Some(flag) = c.p.args.get(0) {
+            if flag.len() == 2
+                && flag.first().copied() == Some(b'-')
+                && flag.get(1).copied() == Some(b'l')
+            {
+                return ll_run(c, 1);
+            }
+        }
+    }
     // 局部数组而不是 `b"/"`：后者会被提升成 .rodata 常量，取址即 32 位绝对重定位
     // （put_u64 的注释记过同一个坑；本题第一版就撞在 dispatch+0xce9）。
     let raw = match c.p.args.get(0) {
@@ -1691,6 +1702,88 @@ fn cmd_ls(c: &Ctx) -> bool {
             c.st.set_status(0);
         }
         Err(e) => {
+            con_write(c.h, msg(M_RUN_ERR));
+            put_i64(c.h, e.0);
+            con_write(c.h, msg(M_NL));
+            c.st.set_status(1);
+        }
+    }
+    true
+}
+
+/// ADR-794：`ll [path]` / `ls -l [path]` —— Linux `ls -l` 风格长格式。
+///
+/// 每行只打印**真实存在**的字段：属性投影出的 10 字符模式串（FAT 只有只读位，
+/// 映射规则见 `aurora_shell_core::ls_mode`）、右对齐大小（8 列）、FAT 写回时间
+/// `YYYY-MM-DD HH:MM`（缺失显示 `-`，不编时间）、名字（长名优先）。
+/// 没有属主/属组/硬链接数：FAT 不提供这些字段，不用占位符编造。
+/// 不打印目录表头与条数尾巴，保持 Linux `ls -l` 的输出形状。
+#[inline(never)]
+fn cmd_ll(c: &Ctx) -> bool {
+    ll_run(c, 0)
+}
+
+/// 右对齐十进制（左侧补空格到 `width` 列）。
+fn put_u64_width(h: ConsoleHandle, v: u64, width: usize) {
+    let mut digits = 1usize;
+    let mut t = v;
+    while t >= 10 {
+        t /= 10;
+        digits += 1;
+    }
+    let mut pad = width;
+    while pad > digits {
+        con_write(h, msg(M_SP));
+        pad -= 1;
+    }
+    put_u64(h, v);
+}
+
+/// `ll` / `ls -l` 的共体：`argi` 是路径参数的下标（`ll` 为 0，`ls -l` 为 1）。
+#[inline(never)]
+fn ll_run(c: &Ctx, argi: usize) -> bool {
+    let raw = match (c.p.err.is_none(), c.p.args.get(argi)) {
+        (true, Some(a)) if !a.is_empty() => Some(a),
+        _ => None,
+    };
+    let mut abuf = [0u8; 160];
+    let Some(al) = resolve_path(c.st, raw, &mut abuf) else {
+        con_write(c.h, msg(M_LS));
+        con_write(c.h, msg(M_RUN_ERR));
+        con_write(c.h, msg(M_NL));
+        c.st.set_status(1);
+        return true;
+    };
+    let Some(path) = abuf.get(..al) else {
+        con_write(c.h, msg(M_LS));
+        con_write(c.h, msg(M_RUN_ERR));
+        con_write(c.h, msg(M_NL));
+        c.st.set_status(1);
+        return true;
+    };
+    let r = rt::dir_list(path, |e| {
+        let mut mode = [0u8; 10];
+        let ml = aurora_shell_core::ls_mode(e.kind, e.attr, &mut mode);
+        con_write(c.h, mode.get(..ml).unwrap_or(&[]));
+        con_write(c.h, msg(M_SP));
+        con_write(c.h, msg(M_SP));
+        put_u64_width(c.h, u64::from(e.size), 8);
+        con_write(c.h, msg(M_SP));
+        con_write(c.h, msg(M_SP));
+        let mut dt = [0u8; 16];
+        let dl = aurora_shell_core::fat_datetime(e.write_date, e.write_time, &mut dt);
+        con_write(c.h, dt.get(..dl).unwrap_or(&[]));
+        con_write(c.h, msg(M_SP));
+        con_write(c.h, msg(M_SP));
+        con_write(c.h, if e.long.is_empty() { e.name } else { e.long });
+        con_write(c.h, msg(M_NL));
+    });
+    match r {
+        Ok(_) => {
+            c.st.set_status(0);
+        }
+        Err(e) => {
+            con_write(c.h, msg(M_LS));
             con_write(c.h, msg(M_RUN_ERR));
             put_i64(c.h, e.0);
             con_write(c.h, msg(M_NL));
@@ -2971,7 +3064,10 @@ pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -
     if cmd_is(p.cmd, &CMD_EXPORT) || cmd_is(p.cmd, &CMD_UNSET) {
         return env_cmd(h, si_va, p, st);
     }
-    if streq(p.cmd, &CMD_LS) || streq(p.cmd, &CMD_LL) {
+    if streq(p.cmd, &CMD_LL) {
+        return cmd_ll(&c);
+    }
+    if streq(p.cmd, &CMD_LS) {
         return cmd_ls(&c);
     }
     if streq(p.cmd, &CMD_CAT) {

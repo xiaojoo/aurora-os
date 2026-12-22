@@ -388,6 +388,70 @@ pub fn decode_net_lease(blk: &[u8]) -> Option<NetLeaseView> {
     })
 }
 
+/// ADR-794：把目录项类型与 FAT 属性位映射成 Linux `ls -l` 风格的 10 字符模式串。
+///
+/// 这是**展示映射**，不是 POSIX ACL：FAT 目录项只有只读属性位（attr bit0），
+/// 没有属主/属组/执行位。映射规则固定为：
+/// - 目录：`d`，可写 `rwx` / 只读 `r-x`，组与其他 `r-x`（x 表示可进入）；
+/// - 文件：`-`，可写 `rw-` / 只读 `r--`，组与其他 `r--`（FAT 无执行位语义，恒 `-`）。
+///
+/// 不读写文件系统、不判断真实权限；只把已读到的 `kind`/`attr` 如实投影给显示层。
+pub fn ls_mode(kind: u8, attr: u8, out: &mut [u8; 10]) -> usize {
+    let is_dir = kind == 2;
+    let read_only = attr & 0x01 != 0;
+    out[0] = if is_dir { b'd' } else { b'-' };
+    out[1] = b'r';
+    out[2] = if read_only { b'-' } else { b'w' };
+    out[3] = if is_dir { b'x' } else { b'-' };
+    out[4] = b'r';
+    out[5] = b'-';
+    out[6] = if is_dir { b'x' } else { b'-' };
+    out[7] = b'r';
+    out[8] = b'-';
+    out[9] = if is_dir { b'x' } else { b'-' };
+    10
+}
+
+/// ADR-794：把 FAT 目录项的 `write_date`/`write_time` 原样格式化成
+/// `YYYY-MM-DD HH:MM`（16 字节，返回长度）。
+///
+/// 两个字段都为 0 表示目录项没有携带时间（或非 FAT 后端），返回 1 写入 `-`，
+/// 不编一个纪元时间。这里只做字段解包与补零排版，不做时区换算（FAT 时间本来
+/// 就是本地时间语义，内核 VFS 注释与 ADR-107 已写明）。
+pub fn fat_datetime(date: u16, time: u16, out: &mut [u8; 16]) -> usize {
+    if date == 0 && time == 0 {
+        out[0] = b'-';
+        return 1;
+    }
+    let year = 1980u32 + u32::from((date >> 9) & 0x7f);
+    let mon = u32::from((date >> 5) & 0x0f);
+    let day = u32::from(date & 0x1f);
+    let hh = u32::from((time >> 11) & 0x1f);
+    let mm = u32::from((time >> 5) & 0x3f);
+    put_dec(out, 0, year, 4);
+    out[4] = b'-';
+    put_dec(out, 5, mon, 2);
+    out[7] = b'-';
+    put_dec(out, 8, day, 2);
+    out[10] = b' ';
+    put_dec(out, 11, hh, 2);
+    out[13] = b':';
+    put_dec(out, 14, mm, 2);
+    16
+}
+
+fn put_dec(out: &mut [u8; 16], at: usize, value: u32, width: usize) {
+    let mut v = value;
+    let mut i = width;
+    while i > 0 {
+        i -= 1;
+        if let Some(slot) = out.get_mut(at + i) {
+            *slot = b'0' + (v % 10) as u8;
+        }
+        v /= 10;
+    }
+}
+
 // ---------------------------------------------------------------- S-D 别名（ADR-390）
 
 /// 最多几个别名。
@@ -936,6 +1000,36 @@ mod tests {
         assert_eq!(decode_net_lease(&b).unwrap().kind, NetLeaseKind::Static);
         b[6..10].copy_from_slice(&[0; 4]);
         assert_eq!(decode_net_lease(&b).unwrap().kind, NetLeaseKind::None);
+    }
+
+    /// ADR-794：模式串展示映射（只投影类型与 FAT 只读位，不冒充 POSIX ACL）。
+    #[test]
+    fn ls_mode_projects_fat_attr() {
+        let mut m = [0u8; 10];
+        assert_eq!(ls_mode(2, 0x10, &mut m), 10);
+        assert_eq!(&m, b"drwxr-xr-x");
+        assert_eq!(ls_mode(2, 0x11, &mut m), 10);
+        assert_eq!(&m, b"dr-xr-xr-x");
+        assert_eq!(ls_mode(1, 0x20, &mut m), 10);
+        assert_eq!(&m, b"-rw-r--r--");
+        assert_eq!(ls_mode(1, 0x21, &mut m), 10);
+        assert_eq!(&m, b"-r--r--r--");
+    }
+
+    /// ADR-794：FAT 写回时间按位解包成 `YYYY-MM-DD HH:MM`；零字段只显示 `-`。
+    #[test]
+    fn fat_datetime_unpacks_fields() {
+        let mut out = [0u8; 16];
+        // 2026-12-22 09:30
+        let date = (46u16 << 9) | (12u16 << 5) | 22;
+        let time = (9u16 << 11) | (30u16 << 5);
+        assert_eq!(fat_datetime(date, time, &mut out), 16);
+        assert_eq!(&out, b"2026-12-22 09:30");
+        assert_eq!(fat_datetime(0, 0, &mut out), 1);
+        assert_eq!(&out[..1], b"-");
+        // 1980-01-01 00:00 是 FAT 的合法零点组合，不能当成“缺失”
+        assert_eq!(fat_datetime(1 << 5 | 1, 0, &mut out), 16);
+        assert_eq!(&out, b"1980-01-01 00:00");
     }
 
 }
