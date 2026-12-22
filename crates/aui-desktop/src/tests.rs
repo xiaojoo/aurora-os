@@ -112,10 +112,10 @@ fn dock_open_focus_minimize_restore() {
     // 点计算器的 Dock 槽：聚焦切回
     open_via_dock(&mut d, App::Calculator);
     assert_eq!(d.focused_app(), Some(App::Calculator));
-    // 再次点聚焦中的应用：最小化，焦点清空
+    // 再次点聚焦中的应用：最小化，焦点回退到窗口栈顶（MRU）仍可见的 Files
     open_via_dock(&mut d, App::Calculator);
     assert!(d.wins[App::Calculator.index()].minimized);
-    assert_eq!(d.focused_app(), None);
+    assert_eq!(d.focused_app(), Some(App::Files));
     // 再点：恢复并聚焦
     open_via_dock(&mut d, App::Calculator);
     assert!(!d.wins[App::Calculator.index()].minimized);
@@ -1019,4 +1019,221 @@ fn dirty_rect_updates_match_full_render() {
     let u = d.on_wheel(1);
     sync_dirty(&d, &mut buf, u);
     assert_matches_full(&d, &buf, "终端滚轮");
+}
+
+#[test]
+fn update_dedup_replaces_and_merges_only_when_smaller() {
+    // 被已有矩形包含：直接丢弃
+    let mut u = Update::one(crate::rect(10, 10, 100, 100));
+    u.push(crate::rect(20, 20, 10, 10));
+    assert_eq!(u.len(), 1);
+
+    // 新矩形包含旧矩形：替换旧矩形，仍只有一条
+    u.push(crate::rect(0, 0, 160, 160));
+    assert_eq!(u.len(), 1);
+    assert_eq!(u.get(0), Some(crate::rect(0, 0, 160, 160)));
+
+    // 两块恰好相邻（包围盒面积 == 两块面积和）：不合并
+    let mut u = Update::none();
+    u.push(crate::rect(0, 0, 100, 100));
+    u.push(crate::rect(100, 0, 100, 100));
+    assert_eq!(u.len(), 2);
+
+    // 有重叠使包围盒更省：合并为包围盒
+    let mut u = Update::none();
+    u.push(crate::rect(0, 0, 100, 100));
+    u.push(crate::rect(90, 0, 100, 100));
+    assert_eq!(u.len(), 1);
+    assert_eq!(u.get(0), Some(crate::rect(0, 0, 190, 100)));
+
+    // 远离的两块：保持分开，避免多刷空白像素
+    let mut u = Update::none();
+    u.push(crate::rect(0, 0, 20, 20));
+    u.push(crate::rect(500, 500, 20, 20));
+    assert_eq!(u.len(), 2);
+    assert_eq!(u.bounds(), Some(crate::rect(0, 0, 520, 520)));
+}
+
+#[test]
+fn window_stack_mru_and_focus_fallback() {
+    let mut d = screen();
+    open_via_dock(&mut d, App::Files);
+    open_via_dock(&mut d, App::Terminal);
+    open_via_dock(&mut d, App::Calculator);
+    assert_eq!(
+        d.window_stack(),
+        &[
+            App::Files.index() as u8,
+            App::Terminal.index() as u8,
+            App::Calculator.index() as u8
+        ]
+    );
+    assert_eq!(d.focused_app(), Some(App::Calculator));
+
+    // 重新点击 Files 的 Dock 槽：Files 移到栈顶并聚焦
+    open_via_dock(&mut d, App::Files);
+    assert_eq!(d.focused_app(), Some(App::Files));
+    assert_eq!(
+        d.window_stack(),
+        &[
+            App::Terminal.index() as u8,
+            App::Calculator.index() as u8,
+            App::Files.index() as u8
+        ]
+    );
+
+    // 最小化栈顶 Files：焦点回退到栈中下一个可见窗口 Calculator
+    let (mx, my) = center(d.min_btn_rect(App::Files));
+    d.on_click(mx, my);
+    assert!(d.wins[App::Files.index()].minimized);
+    assert_eq!(d.focused_app(), Some(App::Calculator));
+    assert_eq!(
+        d.window_stack(),
+        &[App::Terminal.index() as u8, App::Calculator.index() as u8]
+    );
+
+    // 关闭 Calculator：回退到 Terminal
+    let (cx, cy) = center(d.close_rect(App::Calculator));
+    d.on_click(cx, cy);
+    assert!(!d.wins[App::Calculator.index()].open);
+    assert_eq!(d.focused_app(), Some(App::Terminal));
+
+    // 关闭最后一个可见窗口：焦点清空
+    let (cx, cy) = center(d.close_rect(App::Terminal));
+    d.on_click(cx, cy);
+    assert_eq!(d.focused_app(), None);
+    assert!(d.window_stack().is_empty());
+}
+
+#[test]
+fn titlebar_double_click_thresholds_and_toggle() {
+    let mut d = screen();
+    d.tick(Some(1_000_000)); // now_ms = 1000
+    open_via_dock(&mut d, App::About);
+    let wr = d.win_rect(App::About);
+    let x = wr.origin.x.0 + 120;
+    let y = wr.origin.y.0 + 14;
+
+    // 第一次点击：仅记录，不最大化
+    d.on_click(x, y);
+    assert!(!d.wins[App::About.index()].maximized);
+
+    // 位移超过 6px：不算双击，但成为新的首击
+    d.tick(Some(1_300_000)); // +300ms
+    d.on_click(x + 10, y);
+    assert!(!d.wins[App::About.index()].maximized);
+
+    // 400ms 内、6px 内再次点击：最大化
+    d.tick(Some(1_400_000)); // +100ms
+    d.on_click(x + 10, y);
+    assert!(d.wins[App::About.index()].maximized);
+    assert_eq!(d.win_rect(App::About), d.max_rect());
+
+    // 超过 400ms：不算双击，保持最大化
+    d.tick(Some(1_850_000)); // +450ms
+    let mx = d.max_rect().origin.x.0 + 200;
+    let my = d.max_rect().origin.y.0 + 14;
+    d.on_click(mx, my);
+    assert!(d.wins[App::About.index()].maximized);
+
+    // 再来一次限时双击：还原
+    d.tick(Some(1_950_000)); // +100ms
+    d.on_click(mx, my);
+    assert!(!d.wins[App::About.index()].maximized);
+    assert_eq!(d.win_rect(App::About), wr);
+}
+
+#[test]
+fn overlay_animation_tick_converges_and_falls_back_on_clock_loss() {
+    let mut d = screen();
+    d.tick(Some(1_000_000)); // now_ms = 1000
+    let (sx, sy) = center(d.dock_item_rect(0));
+    d.on_click(sx, sy);
+    assert!(d.launcher_open);
+    assert!(d.launcher_anim.is_some());
+    let buf0 = render_full(&d); // 起始帧也必须能正常裁剪绘制
+
+    // 70ms：仍在进行，返回脏区，画面顶部揭示高度应小于终态
+    let u = d.tick(Some(1_070_000));
+    assert!(!u.is_empty());
+    assert!(d.launcher_anim.is_some());
+    let buf1 = render_full(&d);
+    assert_ne!(buf0, buf1, "缓动开始后画面应逐步揭示");
+
+    // 200ms：超过 140ms，落终态并清动画
+    let u = d.tick(Some(1_200_000));
+    assert!(!u.is_empty());
+    assert!(d.launcher_anim.is_none());
+    let buf2 = render_full(&d);
+    assert_ne!(buf1, buf2, "缓动终态应与会话中间帧不同");
+    assert!(d.tick(Some(1_300_000)).is_empty());
+
+    // 关闭启动器后打开控制中心：时钟丢失（None）直接落终态
+    d.on_key(0x1B);
+    assert!(!d.launcher_open);
+    let (cx, cy) = center(d.cc_rect());
+    d.on_click(cx, cy);
+    assert!(d.control_open);
+    assert!(d.control_anim.is_some());
+    let u = d.tick(None);
+    assert!(d.control_anim.is_none());
+    assert!(d.control_open);
+    assert!(!u.is_empty());
+}
+
+#[test]
+fn hover_regions_suppress_under_overlays_and_keep_dirty_render_in_sync() {
+    let mut d = screen();
+    let mut buf = render_full(&d);
+
+    // 悬停到「终端」桌面图标：悬停矩形 = 图标格子
+    let (ix, iy) = center(d.icon_cell_rect(2));
+    let u = d.on_pointer_move(ix, iy, false);
+    assert!(!u.is_empty());
+    assert_eq!(d.hover_rect_at(ix, iy), Some(d.icon_cell_rect(2)));
+    sync_dirty(&d, &mut buf, u);
+    assert_matches_full(&d, &buf, "悬停终端图标");
+
+    // 悬停 Dock 槽
+    let (dx, dy) = center(d.dock_item_rect(App::Calculator.index() + 1));
+    let u = d.on_pointer_move(dx, dy, false);
+    assert_eq!(
+        d.hover_rect_at(dx, dy),
+        Some(d.dock_item_rect(App::Calculator.index() + 1))
+    );
+    sync_dirty(&d, &mut buf, u);
+    assert_matches_full(&d, &buf, "悬停 Dock");
+
+    // 打开 Calculator：悬停在键位上
+    let u = open_via_dock(&mut d, App::Calculator);
+    sync_dirty(&d, &mut buf, u);
+    assert_matches_full(&d, &buf, "打开计算器");
+    let (kx, ky) = center(d.calc_key_rect(0));
+    let u = d.on_pointer_move(kx, ky, false);
+    assert_eq!(d.hover_rect_at(kx, ky), Some(d.calc_key_rect(0)));
+    sync_dirty(&d, &mut buf, u);
+    assert_matches_full(&d, &buf, "悬停计算器键");
+
+    // 打开启动器：底层高亮被模态弹层抑制；悬停磁贴
+    let (sx, sy) = center(d.dock_item_rect(0));
+    let u = d.on_click(sx, sy);
+    sync_dirty(&d, &mut buf, u);
+    assert_matches_full(&d, &buf, "打开启动器");
+    assert_eq!(d.hover_rect_at(sx, sy), None);
+    let (tx, ty) = center(d.launcher_tile_rect(App::Terminal.index()));
+    let u = d.on_pointer_move(tx, ty, false);
+    assert_eq!(
+        d.hover_rect_at(tx, ty),
+        Some(d.launcher_tile_rect(App::Terminal.index()))
+    );
+    sync_dirty(&d, &mut buf, u);
+    assert_matches_full(&d, &buf, "悬停启动器磁贴");
+
+    // 关闭启动器后：弹层磁贴不再是悬停命中，底层命中恢复按窗口优先级计算
+    let tile_rect = d.launcher_tile_rect(App::Terminal.index());
+    d.on_key(0x1B);
+    assert!(!d.launcher_open);
+    assert_ne!(d.hover_rect_at(tx, ty), Some(tile_rect));
+    let buf2 = render_full(&d);
+    assert_eq!(buf2.len(), buf.len());
 }

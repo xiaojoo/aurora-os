@@ -43054,3 +43054,19 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - QEMU/OVMF/KVM QMP 实测（最终 ISO）：约 3.20 s 出现 `desktop-ui: ready`，四条锚点齐全；18 张截图验证桌面启动、双击桌面“终端”开窗 + 键盘 `help`/`echo aurora desktop`、Dock 开计算器 `7+8=15`/`×3=45`、启动器开设置、换壁纸“黎明”、切桌面页“大”图标网格、文件管理器切“文档”并选中 `NESTED.TXT`、右键菜单并“更换壁纸”切“青川”。`01-desktop` 与 `06-calculator-open` 窗口外区域（x=100..430,y=40..690）逐像素 diff=0。
 - 门禁同步：根 `Cargo.toml` 加 member、`docs/architecture/crates.toml` 登记、`Cargo.lock` 更新、`tools/gen_baseline_snapshot.py` 的 `PACKAGES` 加 aui-desktop、`s1.yml` 的 cargo test/miri 行加 `-p aui-desktop`、`docs/BASELINE.md` 宿主测试 1272→1301 与 25 包口径、`baseline-snapshot.json` 重生（workspace_members 42）、`sbom.json` + SPDX/CycloneDX 重生（workspace_packages 42、packages 90；上次默认 release 的镜像/内核摘要字段保留）。同步前 `check` 精确红 `check-sbom` / `check-baseline-packages` / `check-doc-numbers` 三项；同步后 `aurora.py check` **57/57 ok、0 fail**（`.scratch/check796.log`）。
 - 未做 / 未验证：图标拖动与自由摆放、窗口缩放、多桌面、通知/日历、剪贴板、中文输入法未实现；文件/终端是界面内明确标注的静态演示模型，未接 VFS 与真实 shell；默认档 ktests 与全量 QEMU 判定矩阵未重跑；窗口拖动/最大化/最小化/关闭等只有宿主增量渲染测试，未在 QEMU 逐项点击；Shift 大写、中文输入法、真机 0/51 未验证；ISO 未签名；`docs/design/AUI文档逐节完成度对照表.md` 保留历史口径未改；AOCI 索引未更新（本会话 AOCI MCP 工具不可用）。
+
+
+## 2026-12-22 ADR-797：参考开源 GUI 实现改进自研 AUI 桌面
+
+- 触发：用户要求“gui 的代码参考一下当前 github 上一些开源项目”。调研 LVGL / Slint / egui / SerenityOS / embedded-graphics（并核对 Nuklear / redox orbital / vello / makepad 定位），只借鉴机制，不引入依赖、不改 `no_std` / 零 unsafe / 零堆边界。
+- 改进（`crates/aui-desktop/src/lib.rs`、`paint.rs`）：
+  - `Update` 脏区集合按 LVGL `lv_refr_join_area` / Slint `DirtyRegion` 思路：包含去重、包含替换、满 4 条并入增量最小矩形、仅当包围盒面积 < 两块面积和才反复合并；覆盖范围不缩水。
+  - 窗口栈 `stack`（底→顶）与 MRU：打开/聚焦压栈，最小化/关闭后焦点回退到栈顶可见窗口；绘制/命中按栈顺序。
+  - 统一 `hover_rect_at` / `hover_is`：含模态抑制与窗口遮挡优先级的悬停命中，覆盖 Dock、桌面图标、窗口三按钮、计算器键、文件侧栏/行、设置页签/色块/强调色/分段/排序、启动器磁贴、控制中心与右键菜单行；事件把旧/新悬停矩形并入脏区。
+  - 弹层（启动器/控制中心/右键菜单）140ms `Anim` + `EaseOut` 顶部揭示缓动；`tick` 推进并在时钟缺失/回拨时落终态；`tick(None)` 不启动新动画。
+  - 标题栏双击最大化（400ms / 6px 阈值，时钟未知不判定）。
+- 测试与负样本：`cargo test -p aui-desktop` **34 passed / 0 failed**（29→34，更新 1 条 MRU 断言，新增 5 条：脏区合并规则、窗口栈/MRU、双击阈值、弹层缓动收敛与时钟丢失、悬停遮挡/脏区同步）。接入悬停但只按坐标判断时，`dirty_rect_updates_match_full_render` 先后在“文件回此电脑”`diff=2410` 与“最小化关于”`diff=71` 证红，统一 `hover_is` 后通过。clippy 对 aui-desktop 零告警（aui-text 3 / aui-calc 1 条既有依赖告警保留）。
+- 构建与镜像：`cargo build --target x86_64-unknown-none -p aurora-kernel --features live-iso,desktop-ui` 成功；内核 **38,596,488 B**，sha256 `23f3c82566b9ee7e79d5b25e8480467fedf09b7022f5893b6a5f49c719500220`；`build/release/Aurora-OS-beta-20261222-desktop-ui.iso` **42,559,488 B**，sha256 `85a5d2ee5bebc47f605a930c0a26a097d56d76c38be505575a6669a796f1fce0`。
+- QEMU/OVMF/KVM QMP（`.scratch/run797_interact.py`，12 张 `.scratch/desk797-*.png`）：约 3.40 s `desktop-ui: ready`；实测 Dock/图标悬停高亮、终端标题栏双击最大化与再次双击还原、启动器设置磁贴悬停、设置壁纸 swatch 悬停、关闭设置后终端保持聚焦、右键菜单行悬停并切到“黎明”壁纸。弹层缓动中间帧只在宿主测试验证（起始/70ms/终态逐帧不同），QMP 稳定等待后截图未逐毫秒抓帧。
+- 基线/门禁：宿主测试 1301→1306 后 `check-doc-numbers` 先红，更新 `docs/BASELINE.md` 并 `gen_baseline_snapshot.py --write` 重生 `docs/baseline-snapshot.json`；`aurora.py check` **57 ok / 0 FAIL**（`.scratch/check797.log`）。
+- 未做 / 未验证：未引入开源依赖或复制代码；无 GPU/多线程合成/无障碍树；无窗口吸附分屏、背板重绘调度器；文件与终端仍为演示模型；默认档 ktests/全量 QEMU 矩阵、真机 0/51、ISO 签名未验证；AOCI 索引未更新（本会话 AOCI MCP 工具不可用）。

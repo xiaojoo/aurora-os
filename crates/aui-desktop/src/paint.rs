@@ -4,7 +4,7 @@
 //! `aui-widgets` 的既有控件（`dock_button`、`window_frame`、`window_dot`、`sidebar_row`、
 //! `file_row`、`segmented3`、`breadcrumb`），其余用常量矩形与 `draw_text` 拼装。
 
-use aui_core::{PixelTarget, Point, Px, Rect};
+use aui_core::{Anim, PixelTarget, Point, Px, Rect};
 use aui_render::TextStyle;
 use aui_text::Metrics;
 use aui_widgets::theme::color as tc;
@@ -243,9 +243,24 @@ fn draw_topbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
         C_TX2,
         Some(C_BG1),
     );
-    let ccbg = if d.control_open { ac } else { C_BTN };
+    let cc_hover = d.hover_is(cc);
+    let ccbg = if d.control_open {
+        ac
+    } else if cc_hover {
+        C_BG3
+    } else {
+        C_BTN
+    };
     fill(t, cc, ccbg);
-    stroke(t, cc, if d.control_open { ac } else { C_LINE });
+    stroke(
+        t,
+        cc,
+        if d.control_open || cc_hover {
+            ac
+        } else {
+            C_LINE
+        },
+    );
     text_center(
         t,
         "控制中心",
@@ -270,14 +285,17 @@ fn draw_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut slot = 0usize;
     while slot < DOCK_SLOTS {
         let r = d.dock_item_rect(slot);
+        let hov = d.hover_is(r);
+        let base = if hov { C_BG2 } else { C_BG1 };
+        let active_bg = if hov { mix(ac_tok, tc::BG3, 55) } else { C_BG3 };
         if slot == 0 {
             let rd = aui_shell::dock_button(
                 r,
                 false,
                 d.launcher_open,
                 false,
-                C_BG1,
-                C_BG3,
+                base,
+                active_bg,
                 sel_bg,
                 C_BG2,
                 ac,
@@ -295,7 +313,7 @@ fn draw_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let is_open = wi.open;
             let is_focused = d.focused_app() == Some(app);
             let rd = aui_shell::dock_button(
-                r, is_open, is_focused, false, C_BG1, C_BG3, sel_bg, C_BG2, ac,
+                r, is_open, is_focused, false, base, active_bg, sel_bg, C_BG2, ac,
             );
             apply(t, &rd);
             let ix = r.origin.x.0 + r.w.0.saturating_sub(24) / 2;
@@ -318,20 +336,25 @@ fn draw_desktop_icons<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut i = 0usize;
     while i < ICON_COUNT {
         let boxr = d.icon_box_rect(i);
+        let cell = d.icon_cell_rect(i);
         let selected = d.selected_icon == i as i8;
+        let hovered = !d.ctx.open && !d.launcher_open && !d.control_open && d.hover_is(cell);
         let bg = if selected {
             mix(ac_tok, tc::BG2, 38)
+        } else if hovered {
+            mix(ac_tok, tc::BG2, 22)
         } else {
             mix(ac_tok, 0x0A_0F_1A, 16)
         };
         fill(t, boxr, bg);
         if selected {
             stroke2(t, boxr, ac);
+        } else if hovered {
+            stroke(t, boxr, mix(ac_tok, tc::LINE, 55));
         } else {
             stroke(t, boxr, mix(ac_tok, tc::LINE, 22));
         }
         draw_desktop_glyph(t, boxr, i, d.accent);
-        let cell = d.icon_cell_rect(i);
         let cx = cell.origin.x.0 + cell.w.0 / 2;
         let ly = cell.origin.y.0 + cell.h.0.saturating_sub(21);
         let name = ICONS[i].name;
@@ -763,18 +786,19 @@ fn draw_app_icon<T: PixelTarget>(t: &mut T, b: Rect, app: App, accent: u8, tile_
 
 fn draw_windows<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let focused = d.focused_app();
-    // 先画非聚焦窗口（按应用固定顺序），最后画聚焦窗口（置顶）。
-    let mut i = 0usize;
-    while i < APP_COUNT {
-        let app = App::ALL[i];
-        let w = &d.wins[i];
-        if w.open && !w.minimized && Some(app) != focused {
-            draw_window(d, t, app, false);
+    // 按窗口栈从底到顶绘制；聚焦窗口在栈顶，最后一次绘制自然置顶。
+    let stack = d.window_stack();
+    let mut k = 0usize;
+    while k < stack.len() {
+        let idx = stack[k] as usize;
+        if idx < APP_COUNT {
+            let app = App::ALL[idx];
+            let w = &d.wins[idx];
+            if w.open && !w.minimized {
+                draw_window(d, t, app, Some(app) == focused);
+            }
         }
-        i += 1;
-    }
-    if let Some(app) = focused {
-        draw_window(d, t, app, true);
+        k += 1;
     }
 }
 
@@ -841,41 +865,27 @@ fn draw_window<T: PixelTarget>(d: &Desktop, t: &mut T, app: App, focused: bool) 
 }
 
 fn draw_dots<T: PixelTarget>(d: &Desktop, t: &mut T, app: App) {
-    let minr = d.min_btn_rect(app);
-    let maxr = d.max_btn_rect(app);
-    let clr = d.close_rect(app);
+    let buttons = [
+        (d.min_btn_rect(app), aui_widgets::DOT_MIN),
+        (d.max_btn_rect(app), aui_widgets::DOT_MAX),
+        (d.close_rect(app), aui_widgets::DOT_CLOSE),
+    ];
     let dot = 12u16;
-    for (rectp, kind) in [
-        (
-            rect(
-                minr.origin.x.0 + (minr.w.0 - dot) / 2,
-                minr.origin.y.0 + 11,
-                dot,
-                dot,
-            ),
-            aui_widgets::DOT_MIN,
-        ),
-        (
-            rect(
-                maxr.origin.x.0 + (maxr.w.0 - dot) / 2,
-                maxr.origin.y.0 + 11,
-                dot,
-                dot,
-            ),
-            aui_widgets::DOT_MAX,
-        ),
-        (
-            rect(
-                clr.origin.x.0 + (clr.w.0 - dot) / 2,
-                clr.origin.y.0 + 11,
-                dot,
-                dot,
-            ),
-            aui_widgets::DOT_CLOSE,
-        ),
-    ] {
+    let mut k = 0usize;
+    while k < buttons.len() {
+        let (btn, kind) = buttons[k];
+        if d.hover_is(btn) {
+            fill(t, btn, C_BTN);
+        }
+        let rectp = rect(
+            btn.origin.x.0 + (btn.w.0 - dot) / 2,
+            btn.origin.y.0 + 11,
+            dot,
+            dot,
+        );
         let rd = aui_widgets::window_dot(rectp, kind, C_CLOSE, C_MIN, C_MAX);
         apply(t, &rd);
+        k += 1;
     }
 }
 
@@ -901,13 +911,14 @@ fn draw_files<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
         let r = d.files_sidebar_rect(i);
         let selected = d.files.dir == FILE_DIRS[i];
         let sel_bg = mix(ac_tok, tc::BG2, 30);
+        let rest_bg = if d.hover_is(r) { C_BG2 } else { C_BG1 };
         let rd = aui_widgets::sidebar_row(
             r,
             selected,
             false,
             i + 1 == FILE_DIRS.len(),
             sel_bg,
-            C_BG1,
+            rest_bg,
             C_TX3,
             C_LINE,
         );
@@ -921,7 +932,7 @@ fn draw_files<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
             r.origin.x.0 + 38,
             r.origin.y.0 + 11,
             if selected { C_TX } else { C_TX2 },
-            Some(if selected { sel_bg } else { C_BG1 }),
+            Some(if selected { sel_bg } else { rest_bg }),
         );
         i += 1;
     }
@@ -977,6 +988,8 @@ fn draw_files<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
         let selected = d.files.sel == row as i16;
         let rowbg = if selected {
             mix(ac_tok, tc::BG2, 30)
+        } else if d.hover_is(r) {
+            mix(ac_tok, tc::BG2, 14)
         } else {
             C_BG2
         };
@@ -1110,7 +1123,9 @@ fn draw_settings<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
         let r = d.settings_tab_rect(i);
         let selected = d.settings_tab == i as u8;
         let sel_bg = mix(ac_tok, tc::BG2, 30);
-        let rd = aui_widgets::sidebar_row(r, selected, false, i == 2, sel_bg, C_BG1, C_TX3, C_LINE);
+        let rest_bg = if d.hover_is(r) { C_BG2 } else { C_BG1 };
+        let rd =
+            aui_widgets::sidebar_row(r, selected, false, i == 2, sel_bg, rest_bg, C_TX3, C_LINE);
         apply(t, &rd);
         let ic = rect(r.origin.x.0 + 12, r.origin.y.0 + 12, 16, 16);
         fill(t, ic, if selected { ac } else { C_TX3 });
@@ -1121,7 +1136,7 @@ fn draw_settings<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
             r.origin.x.0 + 38,
             r.origin.y.0 + 12,
             if selected { C_TX } else { C_TX2 },
-            Some(if selected { sel_bg } else { C_BG1 }),
+            Some(if selected { sel_bg } else { rest_bg }),
         );
         i += 1;
     }
@@ -1144,6 +1159,8 @@ fn draw_settings<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
                 }
                 if d.wallpaper == k as u8 {
                     stroke2(t, r, ac);
+                } else if d.hover_is(r) {
+                    stroke(t, r, ac);
                 } else {
                     stroke(t, r, C_LINE);
                 }
@@ -1163,7 +1180,15 @@ fn draw_settings<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
                 let r = d.settings_accent_rect(k);
                 let bg = accent_rgba(k as u8);
                 fill(t, r, bg);
-                stroke(t, r, if d.accent == k as u8 { C_WHITE } else { C_LINE });
+                stroke(
+                    t,
+                    r,
+                    if d.accent == k as u8 || d.hover_is(r) {
+                        C_WHITE
+                    } else {
+                        C_LINE
+                    },
+                );
                 text(
                     t,
                     ACCENT_NAMES[k],
@@ -1212,6 +1237,11 @@ fn draw_settings<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
                     third
                 };
                 let label = IconSize::ALL[k].label();
+                let tabr = rect(sx, seg.origin.y.0, sw, seg.h.0);
+                let hovered = cur != k as u8 && d.hover_is(tabr);
+                if hovered {
+                    stroke(t, tabr, ac);
+                }
                 text_center(
                     t,
                     label,
@@ -1231,13 +1261,26 @@ fn draw_settings<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
             while k < 4 {
                 let r = d.settings_sort_rect(k);
                 let selected = d.sort_key == SortKey::from_index(k as u8);
+                let hovered = !selected && d.hover_is(r);
                 let bg = if selected {
                     mix(ac_tok, tc::BG2, 32)
+                } else if hovered {
+                    mix(ac_tok, tc::BTN, 16)
                 } else {
                     C_BTN
                 };
                 fill(t, r, bg);
-                stroke(t, r, if selected { ac } else { C_LINE });
+                stroke(
+                    t,
+                    r,
+                    if selected {
+                        ac
+                    } else if hovered {
+                        mix(ac_tok, tc::LINE, 55)
+                    } else {
+                        C_LINE
+                    },
+                );
                 text_center(
                     t,
                     SortKey::from_index(k as u8).label(),
@@ -1344,9 +1387,26 @@ fn draw_calculator<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
                 | (11, Some(aui_calc::Op::Sub))
                 | (15, Some(aui_calc::Op::Add))
         );
-        let bg = if is_eq || active_op { ac } else { C_BTN };
+        let hovered = d.hover_is(r);
+        let bg = if is_eq || active_op {
+            ac
+        } else if hovered {
+            mix(ac_tok, tc::BTN, 16)
+        } else {
+            C_BTN
+        };
         fill(t, r, bg);
-        stroke(t, r, if is_eq || active_op { ac } else { C_LINE });
+        stroke(
+            t,
+            r,
+            if is_eq || active_op {
+                ac
+            } else if hovered {
+                mix(ac_tok, tc::LINE, 55)
+            } else {
+                C_LINE
+            },
+        );
         let fg = if is_eq || active_op {
             on_accent(d.accent)
         } else if is_clear {
@@ -1527,8 +1587,21 @@ fn draw_about<T: PixelTarget>(d: &Desktop, t: &mut T, c: Rect) {
 // 启动器 / 控制中心 / 右键菜单 / 指针
 // ---------------------------------------------------------------------------
 
+fn reveal_clip(d: &Desktop, anim: Option<Anim>, full: Rect) -> Rect {
+    let permille = d.overlay_progress(anim);
+    let scaled = (u32::from(full.h.0) * u32::from(permille)) / 1000;
+    let h = scaled.max(1).min(u32::from(full.h.0)) as u16;
+    rect(full.origin.x.0, full.origin.y.0, full.w.0, h)
+}
+
 fn draw_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let p = d.launcher_panel_rect();
+    let reveal = reveal_clip(d, d.launcher_anim, p);
+    let mut sub = ClipTarget::new(t, reveal);
+    draw_launcher_inner(d, &mut sub, p);
+}
+
+fn draw_launcher_inner<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect) {
     let ac_tok = ACCENTS[d.accent as usize];
     let ac = accent_rgba(d.accent);
     fill(t, p, C_BG1);
@@ -1554,9 +1627,22 @@ fn draw_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
     while i < APP_COUNT {
         let app = App::ALL[i];
         let r = d.launcher_tile_rect(i);
-        let bg = mix(ac_tok, tc::CARD, 12);
+        let hovered = d.hover_is(r);
+        let bg = if hovered {
+            mix(ac_tok, tc::CARD, 24)
+        } else {
+            mix(ac_tok, tc::CARD, 12)
+        };
         fill(t, r, bg);
-        stroke(t, r, C_LINE);
+        stroke(
+            t,
+            r,
+            if hovered {
+                mix(ac_tok, tc::LINE, 55)
+            } else {
+                C_LINE
+            },
+        );
         let ib = rect(
             r.origin.x.0 + r.w.0.saturating_sub(48) / 2,
             r.origin.y.0 + 18,
@@ -1607,6 +1693,12 @@ fn draw_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
 
 fn draw_control_panel<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let p = d.control_panel_rect();
+    let reveal = reveal_clip(d, d.control_anim, p);
+    let mut sub = ClipTarget::new(t, reveal);
+    draw_control_panel_inner(d, &mut sub, p);
+}
+
+fn draw_control_panel_inner<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect) {
     fill(t, p, C_BG2);
     stroke(t, p, C_LINE);
     fill(
@@ -1642,6 +1734,8 @@ fn draw_control_panel<T: PixelTarget>(d: &Desktop, t: &mut T) {
         }
         if d.wallpaper == i as u8 {
             stroke2(t, r, ac);
+        } else if d.hover_is(r) {
+            stroke(t, r, ac);
         } else {
             stroke(t, r, C_LINE);
         }
@@ -1668,7 +1762,15 @@ fn draw_control_panel<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let r = d.cc_accent_rect(i);
         let bg = accent_rgba(i as u8);
         fill(t, r, bg);
-        stroke(t, r, if d.accent == i as u8 { C_WHITE } else { C_LINE });
+        stroke(
+            t,
+            r,
+            if d.accent == i as u8 || d.hover_is(r) {
+                C_WHITE
+            } else {
+                C_LINE
+            },
+        );
         text(
             t,
             ACCENT_NAMES[i],
@@ -1680,20 +1782,27 @@ fn draw_control_panel<T: PixelTarget>(d: &Desktop, t: &mut T) {
         i += 1;
     }
     let sb = d.cc_settings_rect();
-    fill(t, sb, C_BTN);
-    stroke(t, sb, C_LINE);
+    let sb_bg = if d.hover_is(sb) { C_BG3 } else { C_BTN };
+    fill(t, sb, sb_bg);
+    stroke(t, sb, if d.hover_is(sb) { ac } else { C_LINE });
     text_center(
         t,
         "打开设置",
         sb.origin.x.0 + sb.w.0 / 2,
         sb.origin.y.0 + 9,
         C_TX,
-        Some(C_BTN),
+        Some(sb_bg),
     );
 }
 
 fn draw_ctx<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let r = d.ctx_rect();
+    let reveal = reveal_clip(d, d.ctx_anim, r);
+    let mut sub = ClipTarget::new(t, reveal);
+    draw_ctx_inner(d, &mut sub, r);
+}
+
+fn draw_ctx_inner<T: PixelTarget>(d: &Desktop, t: &mut T, r: Rect) {
     fill(t, r, C_CARD);
     stroke(t, r, C_LINE);
     fill(
@@ -1705,13 +1814,17 @@ fn draw_ctx<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut i = 0usize;
     while i < items.len() {
         let ir = d.ctx_item_rect(i);
+        let hovered = d.hover_is(ir);
+        if hovered {
+            fill(t, ir, C_BTN);
+        }
         text(
             t,
             items[i],
             ir.origin.x.0 + 12,
             ir.origin.y.0 + 8,
             C_TX,
-            Some(C_CARD),
+            Some(if hovered { C_BTN } else { C_CARD }),
         );
         i += 1;
     }

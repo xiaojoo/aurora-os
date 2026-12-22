@@ -44,7 +44,7 @@ pub use apps::{
 };
 
 use aui_calc::{Calc, CalcMsg, Op};
-use aui_core::{PixelTarget, Point, Px, Rect};
+use aui_core::{Anim, Easing, PixelTarget, Point, Px, Rect};
 
 // ---------------------------------------------------------------------------
 // 主题 token（与 aui-widgets::theme 同一组值）
@@ -211,11 +211,27 @@ pub fn rect_intersect(a: Rect, b: Rect) -> Option<Rect> {
 // 脏矩形集合
 // ---------------------------------------------------------------------------
 
-/// 一次交互产生的脏矩形集合（最多 4 条；溢出时并入最后一条的包围盒，保证不漏刷）。
+/// 一次交互产生的脏矩形集合（最多 4 条）。
+///
+/// 合并策略参考 LVGL `lv_refr_join_area` 与 Slint `DirtyRegion::add_box`：
+/// 已被覆盖的矩形直接丢弃；新矩形包含旧矩形时替换旧矩形；两条矩形只有在包围盒面积
+/// **小于**两者面积之和时才合并（否则会多刷空白像素）；满 4 条时优先并入增长最小的
+/// 那一条。任何合并都取包围盒，保证覆盖范围不丢失、不缩水。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Update {
     rects: [Rect; 4],
     n: u8,
+}
+
+fn rect_area(r: Rect) -> u64 {
+    u64::from(r.w.0) * u64::from(r.h.0)
+}
+
+fn rect_covers(outer: Rect, inner: Rect) -> bool {
+    outer.origin.x.0 <= inner.origin.x.0
+        && outer.origin.y.0 <= inner.origin.y.0
+        && outer.origin.x.0.saturating_add(outer.w.0) >= inner.origin.x.0.saturating_add(inner.w.0)
+        && outer.origin.y.0.saturating_add(outer.h.0) >= inner.origin.y.0.saturating_add(inner.h.0)
 }
 
 impl Update {
@@ -260,18 +276,75 @@ impl Update {
         }
     }
 
-    /// 加入一个矩形；为空矩形时忽略；满 4 条后并入最后一条。
+    /// 加入一个矩形；为空矩形时忽略；按上面的策略去重、合并，始终不超过 4 条。
     pub fn push(&mut self, r: Rect) {
         if r.w.0 == 0 || r.h.0 == 0 {
             return;
         }
-        let n = self.n as usize;
+        let mut n = self.n as usize;
+        let mut i = 0usize;
+        while i < n {
+            let e = self.rects[i];
+            if rect_covers(e, r) {
+                return;
+            }
+            if rect_covers(r, e) {
+                let mut k = i;
+                while k + 1 < n {
+                    self.rects[k] = self.rects[k + 1];
+                    k += 1;
+                }
+                n -= 1;
+                continue;
+            }
+            i += 1;
+        }
         if n < 4 {
             self.rects[n] = r;
-            self.n += 1;
+            n += 1;
         } else {
-            self.rects[3] = rect_union(self.rects[3], r);
+            // 满 4 条：并入包围盒增量最小的那条（同面积取靠前者，保证确定性）。
+            let mut best = 0usize;
+            let mut best_gain = u64::MAX;
+            let mut k = 0usize;
+            while k < n {
+                let gain = rect_area(rect_union(self.rects[k], r))
+                    .saturating_sub(rect_area(self.rects[k]));
+                if gain < best_gain {
+                    best_gain = gain;
+                    best = k;
+                }
+                k += 1;
+            }
+            self.rects[best] = rect_union(self.rects[best], r);
         }
+        // 反复合并「包围盒比两块加起来更省」的矩形，直到稳定。
+        loop {
+            let mut found: Option<(usize, usize, Rect)> = None;
+            'pair: for a in 0..n {
+                let mut b = a + 1;
+                while b < n {
+                    let merged = rect_union(self.rects[a], self.rects[b]);
+                    let sum = rect_area(self.rects[a]) + rect_area(self.rects[b]);
+                    if rect_area(merged) < sum {
+                        found = Some((a, b, merged));
+                        break 'pair;
+                    }
+                    b += 1;
+                }
+            }
+            let Some((a, b, merged)) = found else {
+                break;
+            };
+            self.rects[a] = merged;
+            let mut k = b;
+            while k + 1 < n {
+                self.rects[k] = self.rects[k + 1];
+                k += 1;
+            }
+            n -= 1;
+        }
+        self.n = n as u8;
     }
 
     /// 合并另一个更新。
@@ -455,6 +528,13 @@ pub const CALC_KEYS: [&str; 16] = [
     "7", "8", "9", "÷", "4", "5", "6", "×", "1", "2", "3", "−", "C", "0", "=", "+",
 ];
 
+/// 弹层（启动器 / 控制中心 / 右键菜单）展开缓动的时长（毫秒）。
+pub const OVERLAY_ANIM_MS: u64 = 140;
+/// 标题栏双击最大化的最大间隔（毫秒）。
+pub const DOUBLE_CLICK_MS: u64 = 400;
+/// 标题栏双击允许的指针位移（像素）。
+pub const DOUBLE_CLICK_SLOP: u16 = 6;
+
 // ---------------------------------------------------------------------------
 // Desktop
 // ---------------------------------------------------------------------------
@@ -483,6 +563,9 @@ pub struct Desktop {
     pub(crate) ctx: CtxMenu,
     /// 当前聚焦应用下标（-1 = 无）。
     pub(crate) focus: i8,
+    /// 窗口堆叠顺序（底 → 顶）：只包含打开且未最小化的应用下标。
+    stack: [u8; APP_COUNT],
+    stack_len: u8,
     /// 六个应用窗口。
     pub(crate) wins: [Win; APP_COUNT],
     /// 正在拖动的窗口（-1 = 未拖动）。
@@ -490,7 +573,15 @@ pub struct Desktop {
     /// 拖动时鼠标相对窗口左上角的偏移。
     pub(crate) drag_dx: i16,
     pub(crate) drag_dy: i16,
-    /// 当前指针位置（也用于绘制指针）。
+    /// 最近一次 `tick` 的毫秒时间（`None` = 时钟未知，不启动动画/双击判定）。
+    pub(crate) now_ms: Option<u64>,
+    /// 标题栏上次单击（应用下标、x、y、毫秒）。
+    last_title_click: Option<(u8, u16, u16, u64)>,
+    /// 三类弹层的展开缓动；`None` = 立即完整显示。
+    pub(crate) launcher_anim: Option<Anim>,
+    pub(crate) control_anim: Option<Anim>,
+    pub(crate) ctx_anim: Option<Anim>,
+    /// 当前指针位置（也用于绘制指针与悬停态）。
     pub(crate) ptr: (u16, u16),
     /// 计算器状态。
     pub(crate) calc: Calc,
@@ -553,10 +644,17 @@ impl Desktop {
                 target: -1,
             },
             focus: -1,
+            stack: [0; APP_COUNT],
+            stack_len: 0,
             wins,
             drag: -1,
             drag_dx: 0,
             drag_dy: 0,
+            now_ms: None,
+            last_title_click: None,
+            launcher_anim: None,
+            control_anim: None,
+            ctx_anim: None,
             ptr: (w / 2, h / 2),
             calc: Calc::new(),
             calc_err: false,
@@ -757,26 +855,76 @@ impl Desktop {
         )
     }
 
-    /// 当前打开且可见的窗口里，位于 `(x, y)` 的最上层应用。
+    /// 当前打开且可见的窗口里，位于 `(x, y)` 的最上层应用（按窗口栈从顶到底查找）。
     pub(crate) fn top_app_at(&self, x: u16, y: u16) -> Option<App> {
-        if self.focus >= 0 {
-            if let Some(app) = App::from_index(self.focus as usize) {
-                let w = &self.wins[app.index()];
-                if w.open && !w.minimized && rect_contains(self.win_rect(app), x, y) {
-                    return Some(app);
-                }
-            }
-        }
-        let mut i = APP_COUNT;
-        while i > 0 {
-            i -= 1;
-            let app = App::from_index(i)?;
-            let w = &self.wins[i];
+        let mut k = self.stack_len as usize;
+        while k > 0 {
+            k -= 1;
+            let app = App::from_index(self.stack[k] as usize)?;
+            let w = &self.wins[app.index()];
             if w.open && !w.minimized && rect_contains(self.win_rect(app), x, y) {
                 return Some(app);
             }
         }
         None
+    }
+
+    /// 窗口堆叠顺序（底 → 顶），供绘制遍历。
+    pub(crate) fn window_stack(&self) -> &[u8] {
+        &self.stack[..self.stack_len as usize]
+    }
+
+    fn stack_remove(&mut self, idx: usize) {
+        let mut k = 0usize;
+        let mut n = self.stack_len as usize;
+        while k < n {
+            if self.stack[k] as usize == idx {
+                let mut j = k;
+                while j + 1 < n {
+                    self.stack[j] = self.stack[j + 1];
+                    j += 1;
+                }
+                n -= 1;
+                break;
+            }
+            k += 1;
+        }
+        self.stack_len = n as u8;
+    }
+
+    fn stack_push(&mut self, idx: usize) {
+        self.stack_remove(idx);
+        let n = self.stack_len as usize;
+        if n < APP_COUNT {
+            self.stack[n] = idx as u8;
+            self.stack_len = (n + 1) as u8;
+        }
+    }
+
+    /// 窗口栈里最上面的可见窗口下标。
+    fn top_visible_index(&self) -> Option<usize> {
+        let mut k = self.stack_len as usize;
+        while k > 0 {
+            k -= 1;
+            let idx = self.stack[k] as usize;
+            if idx < APP_COUNT && self.wins[idx].open && !self.wins[idx].minimized {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// 弹层缓动进度（千分数；时钟未知或无动画时为完整 1000）。
+    pub(crate) fn overlay_progress(&self, anim: Option<Anim>) -> u16 {
+        match (anim, self.now_ms) {
+            (Some(a), Some(now)) => a.progress(now),
+            _ => 1000,
+        }
+    }
+
+    fn start_anim(&self) -> Option<Anim> {
+        self.now_ms
+            .map(|t| Anim::new(t, OVERLAY_ANIM_MS, Easing::EaseOut))
     }
 
     /// 当前真正接收键盘的聚焦应用。
@@ -1055,21 +1203,211 @@ impl Desktop {
 
     // ---- 输入事件 ----
 
-    /// 左键按下（`x, y` 为屏幕坐标）。
-    pub fn on_click(&mut self, x: u16, y: u16) -> Update {
-        let old = self.ptr;
-        self.ptr = (x, y);
-        let mut u = self.on_click_inner(x, y);
-        self.merge_cursor_move(&mut u, old, (x, y));
-        u
+    /// `r` 是否正是当前命中的悬停控件（已考虑窗口遮挡与模态弹层）。
+    pub(crate) fn hover_is(&self, r: Rect) -> bool {
+        self.hover_rect_at(self.ptr.0, self.ptr.1) == Some(r)
     }
 
-    fn merge_cursor_move(&self, u: &mut Update, old: (u16, u16), new: (u16, u16)) {
+    /// 指针下方的可悬停控件矩形（与点击命中顺序一致；模态弹层外返回 `None`）。
+    pub(crate) fn hover_rect_at(&self, x: u16, y: u16) -> Option<Rect> {
+        if self.ctx.open {
+            let cr = self.ctx_rect();
+            if rect_contains(cr, x, y) {
+                let top = cr.origin.y.0 + CTX_PAD;
+                if y >= top {
+                    let idx = ((y - top) / CTX_ROW_H) as usize;
+                    if idx < self.ctx_items().len() {
+                        return Some(self.ctx_item_rect(idx));
+                    }
+                }
+            }
+            return None;
+        }
+        if self.launcher_open {
+            let mut i = 0usize;
+            while i < APP_COUNT {
+                let r = self.launcher_tile_rect(i);
+                if rect_contains(r, x, y) {
+                    return Some(r);
+                }
+                i += 1;
+            }
+            return None;
+        }
+        if self.control_open {
+            if rect_contains(self.cc_rect(), x, y) {
+                return Some(self.cc_rect());
+            }
+            if rect_contains(self.control_panel_rect(), x, y) {
+                let mut i = 0usize;
+                while i < 3 {
+                    let sw = self.cc_swatch_rect(i);
+                    if rect_contains(sw, x, y) {
+                        return Some(sw);
+                    }
+                    let ac = self.cc_accent_rect(i);
+                    if rect_contains(ac, x, y) {
+                        return Some(ac);
+                    }
+                    i += 1;
+                }
+                let sb = self.cc_settings_rect();
+                if rect_contains(sb, x, y) {
+                    return Some(sb);
+                }
+            }
+            return None;
+        }
+        let cc = self.cc_rect();
+        if rect_contains(cc, x, y) {
+            return Some(cc);
+        }
+        if rect_contains(self.dock_rect(), x, y) {
+            let mut slot = 0usize;
+            while slot < DOCK_SLOTS {
+                let r = self.dock_item_rect(slot);
+                if rect_contains(r, x, y) {
+                    return Some(r);
+                }
+                slot += 1;
+            }
+            return None;
+        }
+        if let Some(app) = self.top_app_at(x, y) {
+            let wr = self.win_rect(app);
+            if y < wr.origin.y.0.saturating_add(WINDOW_TITLEBAR_H) {
+                for r in [
+                    self.min_btn_rect(app),
+                    self.max_btn_rect(app),
+                    self.close_rect(app),
+                ] {
+                    if rect_contains(r, x, y) {
+                        return Some(r);
+                    }
+                }
+                return None;
+            }
+            if !rect_contains(self.content_rect(app), x, y) {
+                return None;
+            }
+            match app {
+                App::Files => {
+                    let mut i = 0usize;
+                    while i < FILE_DIRS.len() {
+                        let r = self.files_sidebar_rect(i);
+                        if rect_contains(r, x, y) {
+                            return Some(r);
+                        }
+                        i += 1;
+                    }
+                    let mut row = 0usize;
+                    while row < self.files.dir.entries().len() {
+                        let r = self.files_row_rect(row);
+                        if rect_contains(r, x, y) {
+                            return Some(r);
+                        }
+                        row += 1;
+                    }
+                    return None;
+                }
+                App::Settings => {
+                    let mut i = 0usize;
+                    while i < 3 {
+                        let r = self.settings_tab_rect(i);
+                        if rect_contains(r, x, y) {
+                            return Some(r);
+                        }
+                        i += 1;
+                    }
+                    if self.settings_tab == 0 {
+                        let mut k = 0usize;
+                        while k < 3 {
+                            let sw = self.settings_swatch_rect(k);
+                            if rect_contains(sw, x, y) {
+                                return Some(sw);
+                            }
+                            let ac = self.settings_accent_rect(k);
+                            if rect_contains(ac, x, y) {
+                                return Some(ac);
+                            }
+                            k += 1;
+                        }
+                    } else if self.settings_tab == 1 {
+                        let seg = self.settings_seg_rect();
+                        if rect_contains(seg, x, y) {
+                            let third = (seg.w.0 / 3).max(1);
+                            let k = ((x - seg.origin.x.0) / third).min(2);
+                            let sx = seg.origin.x.0 + third * k;
+                            let sw = if k == 2 {
+                                seg.w.0.saturating_sub(third * 2)
+                            } else {
+                                third
+                            };
+                            return Some(rect(sx, seg.origin.y.0, sw, seg.h.0));
+                        }
+                        let mut k = 0usize;
+                        while k < 4 {
+                            let r = self.settings_sort_rect(k);
+                            if rect_contains(r, x, y) {
+                                return Some(r);
+                            }
+                            k += 1;
+                        }
+                    }
+                    return None;
+                }
+                App::Calculator => {
+                    let mut i = 0usize;
+                    while i < 16 {
+                        let r = self.calc_key_rect(i);
+                        if rect_contains(r, x, y) {
+                            return Some(r);
+                        }
+                        i += 1;
+                    }
+                    return None;
+                }
+                App::Terminal | App::Editor | App::About => return None,
+            }
+        }
+        if let Some(i) = self.icon_at(x, y) {
+            return Some(self.icon_cell_rect(i));
+        }
+        None
+    }
+
+    fn merge_cursor_move(
+        &self,
+        u: &mut Update,
+        old: (u16, u16),
+        new: (u16, u16),
+        old_hover: Option<Rect>,
+        new_hover: Option<Rect>,
+    ) {
         if old != new {
             let oc = self.cursor_rect(old.0, old.1);
             let nc = self.cursor_rect(new.0, new.1);
             u.merge(Update::one(rect_union(oc, nc)));
         }
+        if old_hover != new_hover {
+            if let Some(r) = old_hover {
+                u.push(r);
+            }
+            if let Some(r) = new_hover {
+                u.push(r);
+            }
+        }
+    }
+
+    /// 左键按下（`x, y` 为屏幕坐标）。
+    pub fn on_click(&mut self, x: u16, y: u16) -> Update {
+        let old = self.ptr;
+        let old_hover = self.hover_rect_at(old.0, old.1);
+        self.ptr = (x, y);
+        let mut u = self.on_click_inner(x, y);
+        let new_hover = self.hover_rect_at(x, y);
+        self.merge_cursor_move(&mut u, old, (x, y), old_hover, new_hover);
+        u
     }
 
     fn on_click_inner(&mut self, x: u16, y: u16) -> Update {
@@ -1083,6 +1421,7 @@ impl Desktop {
                     if idx < self.ctx_items().len() {
                         let target = self.ctx.target;
                         self.ctx.open = false;
+                        self.ctx_anim = None;
                         let mut u = Update::one(cr);
                         let act = self.run_ctx_action(target, idx);
                         u.merge(act);
@@ -1092,6 +1431,7 @@ impl Desktop {
                 return Update::one(cr);
             }
             self.ctx.open = false;
+            self.ctx_anim = None;
             return Update::one(cr);
         }
         // 2) 启动器：模态遮罩。
@@ -1100,6 +1440,7 @@ impl Desktop {
             while i < APP_COUNT {
                 if rect_contains(self.launcher_tile_rect(i), x, y) {
                     self.launcher_open = false;
+                    self.launcher_anim = None;
                     let mut u = Update::full(self.screen_w, self.screen_h);
                     if let Some(app) = App::from_index(i) {
                         let act = self.open_app(app);
@@ -1110,12 +1451,14 @@ impl Desktop {
                 i += 1;
             }
             self.launcher_open = false;
+            self.launcher_anim = None;
             return Update::full(self.screen_w, self.screen_h);
         }
         // 3) 控制中心：面板内处理；面板外关闭后继续本次点击。
         if self.control_open {
             if rect_contains(self.cc_rect(), x, y) {
                 self.control_open = false;
+                self.control_anim = None;
                 return Update::one(rect_union(self.topbar_rect(), self.control_panel_rect()));
             }
             let pr = self.control_panel_rect();
@@ -1140,6 +1483,7 @@ impl Desktop {
                 }
                 if rect_contains(self.cc_settings_rect(), x, y) {
                     self.control_open = false;
+                    self.control_anim = None;
                     let mut u = Update::one(rect_union(self.topbar_rect(), pr));
                     let act = self.open_app(App::Settings);
                     u.merge(act);
@@ -1148,6 +1492,7 @@ impl Desktop {
                 return Update::none();
             }
             self.control_open = false;
+            self.control_anim = None;
             let mut u = Update::one(rect_union(self.topbar_rect(), self.control_panel_rect()));
             let more = self.click_body(x, y);
             u.merge(more);
@@ -1160,6 +1505,7 @@ impl Desktop {
         // 顶栏：控制中心按钮。
         if rect_contains(self.cc_rect(), x, y) {
             self.control_open = true;
+            self.control_anim = self.start_anim();
             return Update::one(rect_union(self.topbar_rect(), self.control_panel_rect()));
         }
         if y < TOPBAR_H {
@@ -1172,8 +1518,11 @@ impl Desktop {
                 if rect_contains(self.dock_item_rect(slot), x, y) {
                     if slot == 0 {
                         self.launcher_open = true;
+                        self.launcher_anim = self.start_anim();
                         self.control_open = false;
+                        self.control_anim = None;
                         self.ctx.open = false;
+                        self.ctx_anim = None;
                         return Update::full(self.screen_w, self.screen_h);
                     }
                     if let Some(app) = App::from_index(slot - 1) {
@@ -1220,6 +1569,7 @@ impl Desktop {
     /// 指针移动（`left_down` = 左键当前是否按住）；拖动标题栏时移动窗口。
     pub fn on_pointer_move(&mut self, x: u16, y: u16, left_down: bool) -> Update {
         let old = self.ptr;
+        let old_hover = self.hover_rect_at(old.0, old.1);
         self.ptr = (x, y);
         let mut u = Update::none();
         if !left_down {
@@ -1246,26 +1596,26 @@ impl Desktop {
                 }
             }
         }
-        if old != (x, y) {
-            let oc = self.cursor_rect(old.0, old.1);
-            let nc = self.cursor_rect(x, y);
-            u.push(rect_union(oc, nc));
-        }
+        let new_hover = self.hover_rect_at(x, y);
+        self.merge_cursor_move(&mut u, old, (x, y), old_hover, new_hover);
         u
     }
 
     /// 右键：在桌面或窗口标题栏上打开上下文菜单。
     pub fn on_right_click(&mut self, x: u16, y: u16) -> Update {
         let old = self.ptr;
+        let old_hover = self.hover_rect_at(old.0, old.1);
         self.ptr = (x, y);
         let mut u = self.on_right_click_inner(x, y);
-        self.merge_cursor_move(&mut u, old, (x, y));
+        let new_hover = self.hover_rect_at(x, y);
+        self.merge_cursor_move(&mut u, old, (x, y), old_hover, new_hover);
         u
     }
 
     fn on_right_click_inner(&mut self, x: u16, y: u16) -> Update {
         if self.launcher_open {
             self.launcher_open = false;
+            self.launcher_anim = None;
             return Update::full(self.screen_w, self.screen_h);
         }
         let mut u = Update::none();
@@ -1273,8 +1623,10 @@ impl Desktop {
             u.push(self.ctx_rect());
         }
         self.ctx.open = false;
+        self.ctx_anim = None;
         if self.control_open {
             self.control_open = false;
+            self.control_anim = None;
             u.push(self.control_panel_rect());
             u.push(self.topbar_rect());
         }
@@ -1300,6 +1652,7 @@ impl Desktop {
             };
         }
         if self.ctx.open {
+            self.ctx_anim = self.start_anim();
             u.push(self.ctx_rect());
         }
         u
@@ -1342,14 +1695,17 @@ impl Desktop {
             if self.ctx.open {
                 let r = self.ctx_rect();
                 self.ctx.open = false;
+                self.ctx_anim = None;
                 return Update::one(r);
             }
             if self.launcher_open {
                 self.launcher_open = false;
+                self.launcher_anim = None;
                 return Update::full(self.screen_w, self.screen_h);
             }
             if self.control_open {
                 self.control_open = false;
+                self.control_anim = None;
                 return Update::one(rect_union(self.topbar_rect(), self.control_panel_rect()));
             }
             return Update::none();
@@ -1395,14 +1751,58 @@ impl Desktop {
         }
     }
 
-    /// 每秒至少调用一次：更新顶栏「运行 HH:MM:SS」；秒数变化时返回顶栏脏区。
+    /// 推进一段弹层缓动并在仍需重绘时返回脏矩形；时钟未知或回拨时直接落到终态。
+    fn advance_overlay(anim: &mut Option<Anim>, now_ms: Option<u64>, r: Rect, u: &mut Update) {
+        let Some(a) = *anim else {
+            return;
+        };
+        match now_ms {
+            Some(t) if a.is_running(t) => u.push(r),
+            _ => {
+                *anim = None;
+                u.push(r);
+            }
+        }
+    }
+
+    /// 每拍调用：更新顶栏秒数、存储毫秒时钟并推进弹层缓动；只在有变化或动画仍在跑时返回脏区。
     pub fn tick(&mut self, uptime_micros: Option<u64>) -> Update {
+        let mut u = Update::none();
         let next = uptime_micros.map(|us| (us / 1_000_000).min(u32::MAX as u64) as u32);
         if next != self.uptime_secs {
             self.uptime_secs = next;
-            return Update::one(self.topbar_rect());
+            u.push(self.topbar_rect());
         }
-        Update::none()
+        let now_ms = uptime_micros.map(|us| us / 1000);
+        if now_ms.is_none() {
+            // 时钟未知/丢失：任何进行中的动画都直接落到终态，避免界面卡在半开状态。
+            if self.launcher_anim.is_some() {
+                self.launcher_anim = None;
+                u.push(self.launcher_panel_rect());
+            }
+            if self.control_anim.is_some() {
+                self.control_anim = None;
+                u.push(self.control_panel_rect());
+            }
+            if self.ctx_anim.is_some() {
+                self.ctx_anim = None;
+                if self.ctx.open {
+                    u.push(self.ctx_rect());
+                }
+            }
+        } else {
+            let mut anim = self.launcher_anim;
+            Self::advance_overlay(&mut anim, now_ms, self.launcher_panel_rect(), &mut u);
+            self.launcher_anim = anim;
+            let mut anim = self.control_anim;
+            Self::advance_overlay(&mut anim, now_ms, self.control_panel_rect(), &mut u);
+            self.control_anim = anim;
+            let mut anim = self.ctx_anim;
+            Self::advance_overlay(&mut anim, now_ms, self.ctx_rect(), &mut u);
+            self.ctx_anim = anim;
+        }
+        self.now_ms = now_ms;
+        u
     }
 
     /// 对 `clip` 范围内的画面做一次完整重画（`target` 须是整屏尺寸）。
@@ -1429,6 +1829,7 @@ impl Desktop {
         }
         self.wins[idx].minimized = false;
         self.focus = idx as i8;
+        self.stack_push(idx);
         self.drag = -1;
         u.push(self.win_dirty_rect(app));
         u.push(self.topbar_rect());
@@ -1438,6 +1839,7 @@ impl Desktop {
 
     fn focus_app(&mut self, app: App) -> Update {
         if self.focus == app.index() as i8 {
+            self.stack_push(app.index());
             return Update::none();
         }
         let mut u = Update::none();
@@ -1448,6 +1850,7 @@ impl Desktop {
             }
         }
         self.focus = app.index() as i8;
+        self.stack_push(app.index());
         u.push(self.win_dirty_rect(app));
         u.push(self.topbar_rect());
         u.push(self.dock_rect());
@@ -1477,11 +1880,20 @@ impl Desktop {
         }
         let old_rect = self.win_dirty_rect(app);
         self.wins[idx].minimized = true;
-        if self.focus == idx as i8 {
-            self.focus = -1;
-        }
+        self.stack_remove(idx);
         let mut u = Update::none();
         u.push(old_rect);
+        if self.focus == idx as i8 {
+            self.focus = self.top_visible_index().map_or(-1, |i| i as i8);
+            if self.focus >= 0 {
+                if let Some(next) = App::from_index(self.focus as usize) {
+                    u.push(self.win_dirty_rect(next));
+                }
+            }
+        }
+        if self.last_title_click.map(|c| c.0 as usize) == Some(idx) {
+            self.last_title_click = None;
+        }
         u.push(self.topbar_rect());
         u.push(self.dock_rect());
         u
@@ -1496,14 +1908,23 @@ impl Desktop {
         self.wins[idx].open = false;
         self.wins[idx].minimized = false;
         self.wins[idx].maximized = false;
+        self.stack_remove(idx);
+        let mut u = Update::none();
+        u.push(old_rect);
         if self.focus == idx as i8 {
-            self.focus = -1;
+            self.focus = self.top_visible_index().map_or(-1, |i| i as i8);
+            if self.focus >= 0 {
+                if let Some(next) = App::from_index(self.focus as usize) {
+                    u.push(self.win_dirty_rect(next));
+                }
+            }
         }
         if self.drag == idx as i8 {
             self.drag = -1;
         }
-        let mut u = Update::none();
-        u.push(old_rect);
+        if self.last_title_click.map(|c| c.0 as usize) == Some(idx) {
+            self.last_title_click = None;
+        }
         u.push(self.topbar_rect());
         u.push(self.dock_rect());
         u
@@ -1530,16 +1951,40 @@ impl Desktop {
         let in_titlebar = y < wr.origin.y.0.saturating_add(WINDOW_TITLEBAR_H);
         if in_titlebar {
             if rect_contains(self.close_rect(app), x, y) {
+                self.last_title_click = None;
                 return self.close_app(app);
             }
             if rect_contains(self.max_btn_rect(app), x, y) {
+                self.last_title_click = None;
                 let mut u = self.focus_app(app);
                 let act = self.toggle_maximize(app);
                 u.merge(act);
                 return u;
             }
             if rect_contains(self.min_btn_rect(app), x, y) {
+                self.last_title_click = None;
                 return self.minimize_app(app);
+            }
+            // 标题栏双击最大化（egui / 主流窗口管理器的多击判定：同窗口、限时、限位移）。
+            if let Some(now) = self.now_ms {
+                if let Some((prev_app, px, py, pt)) = self.last_title_click {
+                    if prev_app == app.index() as u8
+                        && now >= pt
+                        && now - pt <= DOUBLE_CLICK_MS
+                        && x.abs_diff(px) <= DOUBLE_CLICK_SLOP
+                        && y.abs_diff(py) <= DOUBLE_CLICK_SLOP
+                    {
+                        self.last_title_click = None;
+                        self.drag = -1;
+                        let mut u = self.focus_app(app);
+                        let act = self.toggle_maximize(app);
+                        u.merge(act);
+                        return u;
+                    }
+                }
+                self.last_title_click = Some((app.index() as u8, x, y, now));
+            } else {
+                self.last_title_click = None;
             }
         }
         let mut u = self.focus_app(app);
