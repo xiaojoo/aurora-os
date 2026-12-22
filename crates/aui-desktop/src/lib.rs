@@ -457,6 +457,17 @@ impl<T: PixelTarget> PixelTarget for ClipTarget<'_, T> {
         self.inner.size()
     }
 
+    fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
+        let cy0 = self.clip.origin.y.0;
+        let cy1 = cy0.saturating_add(self.clip.h.0);
+        let cx0 = self.clip.origin.x.0;
+        let cx1 = cx0.saturating_add(self.clip.w.0);
+        if x < cx0 || x >= cx1 || y < cy0 || y >= cy1 {
+            return None;
+        }
+        self.inner.read_pixel(x, y)
+    }
+
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
         let cy0 = self.clip.origin.y.0;
         let cy1 = cy0.saturating_add(self.clip.h.0);

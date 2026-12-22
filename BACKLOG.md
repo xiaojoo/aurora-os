@@ -43122,3 +43122,14 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - QEMU/OVMF/KVM QMP（`.scratch/qmp801_desk.py` + `.scratch/run801_interact.py`，8 张 `.scratch/desk801-01..08.png`）：约 **3.60 s** `desktop-ui: ready`，四条串口锚点齐全无 panic；验证桌面图标抗锯齿/悬停底块、Files 窗口柔和阴影、Dock 悬停预览卡软阴影、启动器 18 磁贴完整图标与新玻璃面板阴影、设置窗口图标与关闭后无投影残留、桌面右键菜单 188×301 软阴影与 Esc 关闭后无鬼影。
 - 未做/未验证：软阴影为解析 SDF 非真实高斯模糊；图标为自研 SDF 非 SVG 渲染器，不宣称与 host-ui 逐像素等价；文本仍 4bit 位图字形、玻璃无真实背景模糊；仅 1280×800 QMP 稳定态截图，640×400 仅宿主不 panic；默认档 ktests/全量 QEMU 矩阵/Miri/真机 0/51/ISO 签名未验证；AOCI 索引未更新（本会话 AOCI MCP 工具不可用）。
 
+## 2026-12-23 ADR-802：AUI 玻璃面板真实背景模糊与放大文字抗锯齿
+
+- 触发：用户明确裁决“视觉效果超过 host-ui 这个设计真值源本身，而不是去对齐它，这个按主流优化，不用对齐”。此前另一 agent 留下未提交 `paint.rs` 文字缩放双线性采样改动，本轮一并收口并实现主流毛玻璃背景模糊。
+- 改（像素读回）：`aui-core::PixelTarget` 新增默认 `read_pixel -> Option<u32>`（规范化 `0xFFRRGGBB`，默认 `None` 不破坏旧目标）；`CountingTarget`/`ClipTarget`/`TranslateTarget`/`RoundClip` 转发读回；`MemoryTarget` 读缓冲；内核 `FrameTarget` 用 `Frame::get` + `Frame::masks()` 解包 RGB。目标不支持读回时 `blur_backdrop` 静默退回旧半透明混合。
+- 改（真实背景模糊）：`paint.rs` 新增 `blur_backdrop`（2 趟分隔式盒式模糊、半径 12px、整数滚动求和、32 槽栈环形 pending、无浮点/零堆/零 unsafe），圆角蒙版与玻璃底板同形；`glass_panel_ex` 顺序改为背景模糊→软阴影→玻璃底/渐变/高光；覆盖 Widgets 3 卡、Dock、启动器、控制中心、右键菜单。
+- 改（部分脏区一致性）：`render` 新增 `expand_glass_clip` 不动点扩张——裁剪触及玻璃面板时扩到所有相交完整面板（含弹层当前 y 平移）并与屏幕求交，保证固定图层顺序先重画整块底图再模糊；修复小屏下 widget 第三块跨进 Dock 时仅扩 widget 导致 Dock 模糊被跳过的问题（宿主压力测试 `(256,284)` 差 1 证红）。
+- 改（放大文字 AA）：修正 `draw_text_scaled_aa` 左/顶边缘钳制后仍保留小数权重的鬼影 bug（`sx0_raw` 与 `+1` 分别钳制），消除 `manual_clamp` clippy 告警；`scale == 1` 快速路径零回归。
+- 测试：`cargo test -p aui-desktop` **40 passed / 0 failed**（38→40，新增 `scaled_text_bilinear_has_no_edge_ghost_and_keeps_gradient`、`glass_backdrop_blur_smooths_sharp_boundary_and_respects_rounding`）；`cargo test -p aui-render` **61 passed**；`aui-desktop` clippy 零告警；`docs/BASELINE.md` host_tests 1311→**1313** 并重生 `docs/baseline-snapshot.json`；`aurora.py check` **57/57 ok**（`.scratch/check802.log`）。
+- 构建与镜像：`cargo build --target x86_64-unknown-none -p aurora-kernel --features live-iso,desktop-ui` 成功，ELF **43,087,920 B** sha256 `2d3edd7dd432d6bc5a8fe3412d596bfaf6f5437ef50e4065e3dc7304a2f966fe`；ISO `build/release/Aurora-OS-beta-20261223-desktop-ui.iso` **47,052,800 B** sha256 `75f0f77dde712aceaed5425723b8830de4f3ed704826b1bf42d24617e6a8e4bd`。
+- QEMU/OVMF/KVM QMP（`.scratch/qmp802_desk.py` + `.scratch/run802_interact.py`，8 张 `.scratch/desk802-01..08.png` + 裁剪图）：约 **3.60 s** `desktop-ui: ready`、四条串口锚点齐全无 panic；启动器/右键菜单/Dock 下背景内容真实模糊、Widgets 玻璃卡片磨砂底生效、关闭/设置切换无鬼影，时钟 `00:00` 放大文字边缘平滑无最左鬼影列。
+- 未做/未验证：盒式模糊为近似高斯非精确卷积，边缘 clamp 采样未读面板外底图；未做专用背板缓存/分块脏调度；文字仍 4bit 位图双线性无矢量字体；圆角玻璃边缘未额外 AA；仅 1280×800 QMP 稳定态截图，默认档 ktests/全量 QEMU 矩阵/Miri/真机 0/51/ISO 签名未验证；AOCI 索引未更新（本会话 AOCI MCP 工具不可用）。

@@ -1572,3 +1572,87 @@ fn window_shadow_gradient_is_soft() {
         "shadow should fade smoothly: {lum:?}"
     );
 }
+
+#[test]
+fn scaled_text_bilinear_has_no_edge_ghost_and_keeps_gradient() {
+    let w = 32u16;
+    let h = 40u16;
+    let mut buf = vec![0xFF00_0000u32; w as usize * h as usize];
+    {
+        let mut mt = MemoryTarget::new(&mut buf, w, h, w as usize);
+        // '!' 字形第 0 列全透明、第 1 列有笔画；scale=2 时最左目标列必须保持背景色，
+        // 不能被错误的边缘小数权重染出鬼影。
+        crate::paint::draw_text(&mut mt, 4, 4, "!", 0xFFFF_FFFF, 2);
+    }
+    let mut y = 4u16;
+    while y < 36 {
+        assert_eq!(
+            px(&buf, 4, y, w),
+            0xFF00_0000,
+            "scaled glyph left edge leaked ghost at y={y}"
+        );
+        y += 1;
+    }
+    let mut mid = 0usize;
+    let mut peak = 0u32;
+    let mut yy = 4u16;
+    while yy < 36 {
+        let mut xx = 4u16;
+        while xx < 20 {
+            let v = px(&buf, xx, yy, w) & 0xFF;
+            if v > 0 && v < 255 {
+                mid += 1;
+            }
+            peak = peak.max(v);
+            xx += 1;
+        }
+        yy += 1;
+    }
+    assert!(peak > 200, "scaled glyph should still cover fully, peak={peak}");
+    assert!(mid > 10, "bilinear scaled glyph should have gray AA pixels, got {mid}");
+}
+
+#[test]
+fn glass_backdrop_blur_smooths_sharp_boundary_and_respects_rounding() {
+    let w = 96u16;
+    let h = 72u16;
+    let mut buf = vec![0u32; w as usize * h as usize];
+    let mut y = 0u16;
+    while y < h {
+        let mut x = 0u16;
+        while x < w {
+            buf[y as usize * w as usize + x as usize] = if x < w / 2 {
+                0xFFFF_0000
+            } else {
+                0xFF00_00FF
+            };
+            x += 1;
+        }
+        y += 1;
+    }
+    {
+        let mut mt = MemoryTarget::new(&mut buf, w, h, w as usize);
+        let panel = rect(8, 8, 80, 56);
+        crate::paint::blur_backdrop(&mut mt, panel, 10);
+    }
+    // 硬边界被模糊成红蓝混合色（两个通道都既非 0 也非 255）。
+    let mid = px(&buf, w / 2, h / 2, w);
+    let rr = (mid >> 16) & 0xFF;
+    let bb = mid & 0xFF;
+    assert!(
+        rr > 10 && rr < 245 && bb > 10 && bb < 245,
+        "backdrop blur should mix across red/blue boundary, got {mid:#x}"
+    );
+    // 面板外与圆角外像素不能被模糊污染。
+    assert_eq!(px(&buf, 2, 2, w), 0xFFFF_0000, "outside panel must stay untouched");
+    assert_eq!(
+        px(&buf, 8, 8, w),
+        0xFFFF_0000,
+        "top-left corner outside rounded mask must stay untouched"
+    );
+    // 远离边界的内部区域仍保持原本色调（滚动和没有把颜色整体拉黑/拉白）。
+    let left = px(&buf, 12, h / 2, w);
+    let right = px(&buf, w - 13, h / 2, w);
+    assert!(((left >> 16) & 0xFF) > 200, "left interior should remain red: {left:#x}");
+    assert!((right & 0xFF) > 200, "right interior should remain blue: {right:#x}");
+}

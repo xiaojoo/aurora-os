@@ -1727,6 +1727,15 @@ pub trait PixelTarget {
         self.fill_span(y, x0, x1, 0xFF00_0000 | (argb & 0x00FF_FFFF));
     }
 
+    /// **ADR-802**：读回一个像素，规范化为 `0xFFRRGGBB`（只保证低 24 位 RGB 有效）。
+    ///
+    /// 默认返回 `None`：不要求所有既有自定义目标支持读回；需要真实背景模糊的
+    /// 目标（`MemoryTarget` / 内核 `FrameTarget`）覆盖本方法。背景模糊遇到
+    /// `None` 时静默退回半透明混合，不 panic、不改变旧目标行为。
+    fn read_pixel(&self, _x: u16, _y: u16) -> Option<u32> {
+        None
+    }
+
     /// **ADR-465**：把源图的一条扫描线写到目标的 `y` 行。
     ///
     /// `src_x0` 是源图里起始列；写入 `[x0, x1)` 范围。
@@ -1783,6 +1792,10 @@ impl<'a, T: PixelTarget> CountingTarget<'a, T> {
 impl<T: PixelTarget> PixelTarget for CountingTarget<'_, T> {
     fn size(&self) -> (Px, Px) {
         self.inner.size()
+    }
+
+    fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
+        self.inner.read_pixel(x, y)
     }
 
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {

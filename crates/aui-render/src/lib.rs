@@ -183,6 +183,10 @@ impl PixelTarget for MemoryTarget<'_> {
         (Px(self.width), Px(self.height))
     }
 
+    fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
+        self.pixel(x, y).map(|p| 0xFF00_0000 | (p & 0x00FF_FFFF))
+    }
+
     /// 填一条扫描线 `[x0, x1)`。
     ///
     /// **裁剪语义**（本 crate 的全部"越界"都走这一条路）：

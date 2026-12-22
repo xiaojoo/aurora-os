@@ -1483,6 +1483,32 @@ impl aui_core::PixelTarget for FrameTarget<'_> {
         (aui_core::Px(self.w), aui_core::Px(self.h))
     }
 
+    fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
+        if x >= self.w || y >= self.h {
+            return None;
+        }
+        let raw = self.frame.get(u64::from(x), u64::from(y)).ok()?;
+        let masks = self.frame.masks();
+        let mut rgb = 0u32;
+        let mut i = 0usize;
+        while i < 3 {
+            let (size, shift) = masks[i];
+            if size > 0 && shift < 32 {
+                let bits = u32::from(size).min(31);
+                let mask = (1u32 << bits) - 1;
+                let c = (raw >> shift) & mask;
+                let c8 = if bits >= 8 {
+                    c >> (bits - 8)
+                } else {
+                    c << (8 - bits)
+                };
+                rgb |= (c8 & 0xFF) << (16 - i * 8);
+            }
+            i += 1;
+        }
+        Some(0xFF00_0000 | rgb)
+    }
+
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
         if y >= self.h {
             return;

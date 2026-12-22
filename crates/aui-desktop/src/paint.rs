@@ -257,6 +257,15 @@ impl<T: PixelTarget> PixelTarget for RoundClip<'_, T> {
         self.inner.size()
     }
 
+    fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
+        let (a, b) = row_span(self.r, self.rad, y)?;
+        if x >= a && x < b {
+            self.inner.read_pixel(x, y)
+        } else {
+            None
+        }
+    }
+
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
         if let Some((a, b)) = self.clamp(y, x0, x1) {
             self.inner.fill_span(y, a, b, rgba);
@@ -303,7 +312,7 @@ fn text_w(s: &str, scale: u16) -> u16 {
     w.min(u16::MAX as u32) as u16
 }
 
-fn draw_text<T: PixelTarget>(t: &mut T, x: u16, y: u16, s: &str, color: u32, scale: u16) {
+pub(crate) fn draw_text<T: PixelTarget>(t: &mut T, x: u16, y: u16, s: &str, color: u32, scale: u16) {
     draw_text_clipped(t, x, y, s, color, scale, None)
 }
 
@@ -327,48 +336,141 @@ fn draw_text_clipped<T: PixelTarget>(
     let rgb_c = color & 0x00FF_FFFF;
     let mut cx = x as u32;
     let limit = max_x.map(|m| m as u32).unwrap_or(u32::MAX);
+    if scale == 0 {
+        return;
+    }
+    if scale == 1 {
+        for ch in s.chars() {
+            let ch = glyph_char(ch);
+            let Some(rows) = glyph_rows(ch) else {
+                cx += 8;
+                continue;
+            };
+            let w = rows.width() as u16;
+            let mut row = 0u16;
+            while row < 16 {
+                let py = ((y as u32) + row as u32).min(u16::MAX as u32) as u16;
+                let mut col = 0u16;
+                while col < w {
+                    let a4 = rows.alpha(row as usize, col as u8);
+                    let mut col2 = col + 1;
+                    while col2 < w && rows.alpha(row as usize, col2 as u8) == a4 {
+                        col2 += 1;
+                    }
+                    if a4 > 0 {
+                        let sx0 = cx + col as u32;
+                        let mut sx1 = cx + col2 as u32;
+                        if sx0 < limit {
+                            if sx1 > limit {
+                                sx1 = limit;
+                            }
+                            if sx1 > sx0 {
+                                let ga = (a4 as u32 * 17 + 8).min(255);
+                                let a = (ga * base_a + 127) / 255;
+                                let argb_c = (a << 24) | rgb_c;
+                                t.blend_span(py, sx0 as u16, sx1 as u16, argb_c);
+                            }
+                        }
+                    }
+                    col = col2;
+                }
+                row += 1;
+            }
+            cx += w as u32;
+            if cx >= limit {
+                break;
+            }
+        }
+        return;
+    }
+    // ADR-801 后续：scale > 1（时钟/大标题等整数放大文字）改用双线性覆盖率采样，
+    // 替换原先的最近邻整块复制，消除放大后字形边缘的阶梯感；scale == 1 路径保持不变、零回归。
+    draw_text_scaled_aa(t, cx, y, s, rgb_c, base_a, scale, limit);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_scaled_aa<T: PixelTarget>(
+    t: &mut T,
+    mut cx: u32,
+    y: u16,
+    s: &str,
+    rgb_c: u32,
+    base_a: u32,
+    scale: u16,
+    limit: u32,
+) {
+    let scale_i = scale as i32;
+    let dn = 2 * scale_i;
     for ch in s.chars() {
         let ch = glyph_char(ch);
         let Some(rows) = glyph_rows(ch) else {
             cx += 8 * scale as u32;
             continue;
         };
-        let w = rows.width() as u16;
-        let mut row = 0u16;
-        while row < 16 {
-            let mut col = 0u16;
-            while col < w {
-                let a4 = rows.alpha(row as usize, col as u8);
-                let mut col2 = col + 1;
-                while col2 < w && rows.alpha(row as usize, col2 as u8) == a4 {
-                    col2 += 1;
-                }
-                if a4 > 0 {
-                    let sx0 = cx + col as u32 * scale as u32;
-                    let mut sx1 = cx + col2 as u32 * scale as u32;
-                    if sx0 < limit {
-                        if sx1 > limit {
-                            sx1 = limit;
-                        }
-                        if sx1 > sx0 {
-                            let ga = (a4 as u32 * 17 + 8).min(255);
-                            let a = (ga * base_a + 127) / 255;
-                            let argb_c = (a << 24) | rgb_c;
-                            let yy = y as u32 + row as u32 * scale as u32;
-                            let mut sy = 0u16;
-                            while sy < scale {
-                                let py = (yy + sy as u32).min(u16::MAX as u32) as u16;
-                                t.blend_span(py, sx0 as u16, sx1 as u16, argb_c);
-                                sy += 1;
+        let w = rows.width() as i32;
+        let out_w = w * scale_i;
+        let out_h = 16 * scale_i;
+        let mut dy = 0i32;
+        while dy < out_h {
+            let nm_y = 2 * dy + 1 - scale_i;
+            let sy0_raw = nm_y.div_euclid(dn);
+            let wy = nm_y.rem_euclid(dn);
+            // 左右/上下边缘分别钳制两个采样点：负坐标时两个点都落在边缘像素上，
+            // 不会出现“索引钳到 0 但小数权重仍把大部分权重给到下一列”的鬼影。
+            let sy0 = sy0_raw.clamp(0, 15);
+            let sy1 = (sy0_raw + 1).clamp(0, 15);
+            let yy = y as u32 + dy as u32;
+            if yy > u16::MAX as u32 {
+                dy += 1;
+                continue;
+            }
+            let mut dx = 0i32;
+            let mut run_start = 0u32;
+            let mut run_val: i32 = -1;
+            while dx <= out_w {
+                let val = if dx < out_w {
+                    let nm_x = 2 * dx + 1 - scale_i;
+                    let sx0_raw = nm_x.div_euclid(dn);
+                    let wx = nm_x.rem_euclid(dn);
+                    let sx0 = sx0_raw.clamp(0, w - 1);
+                    let sx1 = (sx0_raw + 1).clamp(0, w - 1);
+                    let g00 = rows.alpha(sy0 as usize, sx0 as u8) as i32 * 17;
+                    let g01 = rows.alpha(sy0 as usize, sx1 as u8) as i32 * 17;
+                    let g10 = rows.alpha(sy1 as usize, sx0 as u8) as i32 * 17;
+                    let g11 = rows.alpha(sy1 as usize, sx1 as u8) as i32 * 17;
+                    let top = g00 * (dn - wx) + g01 * wx;
+                    let bot = g10 * (dn - wx) + g11 * wx;
+                    let sum = top * (dn - wy) + bot * wy;
+                    let denom = dn * dn;
+                    (sum + denom / 2) / denom
+                } else {
+                    -1
+                };
+                if val != run_val {
+                    if run_val > 0 {
+                        let dx_u = dx as u32;
+                        let sx0 = cx + run_start;
+                        let mut sx1 = cx + dx_u;
+                        if sx0 < limit {
+                            if sx1 > limit {
+                                sx1 = limit;
+                            }
+                            if sx1 > sx0 {
+                                let ga = (run_val as u32).min(255);
+                                let a = (ga * base_a + 127) / 255;
+                                let argb_c = (a << 24) | rgb_c;
+                                t.blend_span(yy as u16, sx0 as u16, sx1 as u16, argb_c);
                             }
                         }
                     }
+                    run_start = dx as u32;
+                    run_val = val;
                 }
-                col = col2;
+                dx += 1;
             }
-            row += 1;
+            dy += 1;
         }
-        cx += w as u32 * scale as u32;
+        cx += out_w as u32;
         if cx >= limit {
             return;
         }
@@ -442,6 +544,10 @@ impl<'a, T: PixelTarget> TranslateTarget<'a, T> {
 impl<T: PixelTarget> PixelTarget for TranslateTarget<'_, T> {
     fn size(&self) -> (aui_core::Px, aui_core::Px) {
         self.inner.size()
+    }
+
+    fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
+        self.inner.read_pixel(x, y.checked_add(self.dy)?)
     }
 
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
@@ -545,6 +651,212 @@ fn soft_shadow<T: PixelTarget>(
     }
 }
 
+// ADR-802：玻璃面板真实背景模糊。用两趟分隔式盒式模糊（横+纵为一趟）近似高斯，
+// 全程整数、零堆、零浮点、零 unsafe；就地流式处理只需要一个 32 槽环形数组。
+const GLASS_BLUR_RADIUS: i32 = 12;
+const GLASS_BLUR_PASSES: usize = 2;
+const BLUR_RING: usize = 32;
+
+fn read_rgb<T: PixelTarget>(t: &T, x: u16, y: u16) -> u32 {
+    t.read_pixel(x, y).unwrap_or(0) & 0x00FF_FFFF
+}
+
+fn pack_rgb_add(sr: &mut i32, sg: &mut i32, sb: &mut i32, p: u32, coeff: i32) {
+    *sr += ((p >> 16) & 0xFF) as i32 * coeff;
+    *sg += ((p >> 8) & 0xFF) as i32 * coeff;
+    *sb += (p & 0xFF) as i32 * coeff;
+}
+
+fn pack_rgb_sub(sr: &mut i32, sg: &mut i32, sb: &mut i32, p: u32) {
+    *sr -= ((p >> 16) & 0xFF) as i32;
+    *sg -= ((p >> 8) & 0xFF) as i32;
+    *sb -= (p & 0xFF) as i32;
+}
+
+fn pack_rgb(sr: i32, sg: i32, sb: i32, denom: i32) -> u32 {
+    let r = ((sr + denom / 2) / denom).clamp(0, 255) as u32;
+    let g = ((sg + denom / 2) / denom).clamp(0, 255) as u32;
+    let b = ((sb + denom / 2) / denom).clamp(0, 255) as u32;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+fn in_round_pixel(r: Rect, rad: u16, x: u16, y: u16) -> bool {
+    match row_span(r, rad, y) {
+        Some((a, b)) => x >= a && x < b,
+        None => false,
+    }
+}
+
+fn box_blur_h<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    rad: i32,
+    mask: Rect,
+    corner: u16,
+) {
+    if r.w.0 == 0 || r.h.0 == 0 || rad <= 0 || rad >= BLUR_RING as i32 {
+        return;
+    }
+    let w = r.w.0 as i32;
+    let x0 = r.origin.x.0;
+    let y0 = r.origin.y.0;
+    let h = r.h.0 as i32;
+    let denom = 2 * rad + 1;
+    let mut pending = [0u32; BLUR_RING];
+    let mut row = 0i32;
+    while row < h {
+        let y = y0 + row as u16;
+        let (ma, mb) = match row_span(mask, corner, y) {
+            Some((a, b)) => {
+                let lo = a.max(x0);
+                let hi = b.min(x0.saturating_add(r.w.0));
+                if hi > lo {
+                    (lo, hi)
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (0, 0),
+        };
+        if mb > ma {
+            let p0 = read_rgb(t, x0, y);
+            let mut sr = 0i32;
+            let mut sg = 0i32;
+            let mut sb = 0i32;
+            pack_rgb_add(&mut sr, &mut sg, &mut sb, p0, rad + 1);
+            let mut k = 1i32;
+            while k <= rad {
+                let kk = k.clamp(0, w - 1);
+                let p = read_rgb(t, x0 + kk as u16, y);
+                pack_rgb_add(&mut sr, &mut sg, &mut sb, p, 1);
+                k += 1;
+            }
+            let mut x = 0i32;
+            while x < w {
+                pending[(x as usize) & (BLUR_RING - 1)] = pack_rgb(sr, sg, sb, denom);
+                if x + 1 < w {
+                    // 先读再写：延迟写出的 x-rad 正好是本轮滑窗要移除的源像素。
+                    let rem_i = (x - rad).clamp(0, w - 1);
+                    let add_i = (x + 1 + rad).clamp(0, w - 1);
+                    let pr = read_rgb(t, x0 + rem_i as u16, y);
+                    let pa = read_rgb(t, x0 + add_i as u16, y);
+                    pack_rgb_sub(&mut sr, &mut sg, &mut sb, pr);
+                    pack_rgb_add(&mut sr, &mut sg, &mut sb, pa, 1);
+                }
+                if x >= rad {
+                    let wx_rel = x - rad;
+                    let wx = x0 + wx_rel as u16;
+                    if wx >= ma && wx < mb {
+                        let val = pending[(wx_rel as usize) & (BLUR_RING - 1)];
+                        t.fill_span(y, wx, wx + 1, val);
+                    }
+                }
+                x += 1;
+            }
+            let mut fx = (w - rad).max(0);
+            while fx < w {
+                let wx = x0 + fx as u16;
+                if wx >= ma && wx < mb {
+                    let val = pending[(fx as usize) & (BLUR_RING - 1)];
+                    t.fill_span(y, wx, wx + 1, val);
+                }
+                fx += 1;
+            }
+        }
+        row += 1;
+    }
+}
+
+fn box_blur_v<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    rad: i32,
+    mask: Rect,
+    corner: u16,
+) {
+    if r.w.0 == 0 || r.h.0 == 0 || rad <= 0 || rad >= BLUR_RING as i32 {
+        return;
+    }
+    let w = r.w.0 as i32;
+    let x0 = r.origin.x.0;
+    let y0 = r.origin.y.0;
+    let h = r.h.0 as i32;
+    let denom = 2 * rad + 1;
+    let mut pending = [0u32; BLUR_RING];
+    let mut col = 0i32;
+    while col < w {
+        let x = x0 + col as u16;
+        let p0 = read_rgb(t, x, y0);
+        let mut sr = 0i32;
+        let mut sg = 0i32;
+        let mut sb = 0i32;
+        pack_rgb_add(&mut sr, &mut sg, &mut sb, p0, rad + 1);
+        let mut k = 1i32;
+        while k <= rad {
+            let kk = k.clamp(0, h - 1);
+            let p = read_rgb(t, x, y0 + kk as u16);
+            pack_rgb_add(&mut sr, &mut sg, &mut sb, p, 1);
+            k += 1;
+        }
+        let mut y = 0i32;
+        while y < h {
+            pending[(y as usize) & (BLUR_RING - 1)] = pack_rgb(sr, sg, sb, denom);
+            if y + 1 < h {
+                let rem_i = (y - rad).clamp(0, h - 1);
+                let add_i = (y + 1 + rad).clamp(0, h - 1);
+                let pr = read_rgb(t, x, y0 + rem_i as u16);
+                let pa = read_rgb(t, x, y0 + add_i as u16);
+                pack_rgb_sub(&mut sr, &mut sg, &mut sb, pr);
+                pack_rgb_add(&mut sr, &mut sg, &mut sb, pa, 1);
+            }
+            if y >= rad {
+                let wy_rel = y - rad;
+                let wy = y0 + wy_rel as u16;
+                if in_round_pixel(mask, corner, x, wy) {
+                    let val = pending[(wy_rel as usize) & (BLUR_RING - 1)];
+                    t.fill_span(wy, x, x + 1, val);
+                }
+            }
+            y += 1;
+        }
+        let mut fy = (h - rad).max(0);
+        while fy < h {
+            let wy = y0 + fy as u16;
+            if in_round_pixel(mask, corner, x, wy) {
+                let val = pending[(fy as usize) & (BLUR_RING - 1)];
+                t.fill_span(wy, x, x + 1, val);
+            }
+            fy += 1;
+        }
+        col += 1;
+    }
+}
+
+/// 把玻璃面板背后的已渲染场景做近高斯模糊（圆角蒙版内），供毛玻璃底板使用。
+///
+/// 契约：调用方必须保证面板矩形内的底图已经在本轮绘制中刷新（见 [`expand_glass_clip`]），
+/// 否则部分脏矩形重绘会读到上一帧的面板像素形成反馈。目标不支持 `read_pixel` 时
+/// 静默退回旧的半透明纯色玻璃效果。
+pub(crate) fn blur_backdrop<T: PixelTarget>(t: &mut T, r: Rect, corner: u16) {
+    if r.w.0 < 3 || r.h.0 < 3 {
+        return;
+    }
+    let (sw, sh) = t.size();
+    let screen = rect(0, 0, sw.0, sh.0);
+    let Some(rr) = rect_intersect(r, screen) else {
+        return;
+    };
+    if t.read_pixel(rr.origin.x.0, rr.origin.y.0).is_none() {
+        return;
+    }
+    let mut pass = 0usize;
+    while pass < GLASS_BLUR_PASSES {
+        box_blur_h(t, rr, GLASS_BLUR_RADIUS, r, corner);
+        box_blur_v(t, rr, GLASS_BLUR_RADIUS, r, corner);
+        pass += 1;
+    }
+}
+
 fn glass_panel_ex<T: PixelTarget>(
     t: &mut T,
     r: Rect,
@@ -557,6 +869,7 @@ fn glass_panel_ex<T: PixelTarget>(
     if r.w.0 < 4 || r.h.0 < 4 {
         return;
     }
+    blur_backdrop(t, r, corner);
     soft_shadow(t, r, corner, spread, off_y, shadow_alpha);
     // 玻璃底。
     blend_round(t, r, corner, glass_argb);
@@ -1671,11 +1984,77 @@ fn paint_wallpaper_rect<T: PixelTarget>(t: &mut T, r: Rect, wp: usize, rad: u16)
 // 入口
 // ---------------------------------------------------------------------------
 
+/// ADR-802：脏矩形落入玻璃面板时，把裁剪扩到所有与裁剪盒相交的完整面板。
+///
+/// 玻璃背景模糊会回读面板矩形内的目标像素；如果只重绘脏矩形的一小条，条内是
+/// 新底图、条外仍是上一帧的玻璃像素，模糊窗口会把旧玻璃当成背景模糊（反馈鬼影/接缝）。
+/// 扩到整块面板后，`render` 的固定图层顺序会先把整块面板底图重画一遍，再做模糊；
+/// 面板外的像素重画结果与整帧渲染一致，不会产生可见副作用。
+///
+/// 必须迭代到不动点：一块面板的完整矩形可能跨进另一块面板（例如小屏下
+/// widget 第三块与 Dock 重叠），后者若只被裁剪盖住一部分，其模糊会被跳过或读到旧像素。
+fn expand_glass_clip(d: &Desktop, clip: Rect) -> Rect {
+    let mut panels = [rect(0, 0, 0, 0); 7];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < 3 {
+        panels[n] = d.widgets_rect(i);
+        n += 1;
+        i += 1;
+    }
+    panels[n] = d.dock_rect();
+    n += 1;
+    if d.control_open {
+        let dy = 1000u16.saturating_sub(d.overlay_progress(d.control_anim)) * 8 / 1000;
+        let p = d.control_panel_rect();
+        panels[n] = rect(p.origin.x.0, p.origin.y.0.saturating_add(dy), p.w.0, p.h.0);
+        n += 1;
+    }
+    if d.ctx.open {
+        let dy = 1000u16.saturating_sub(d.overlay_progress(d.ctx_anim)) * 6 / 1000;
+        let p = d.ctx_rect();
+        panels[n] = rect(p.origin.x.0, p.origin.y.0.saturating_add(dy), p.w.0, p.h.0);
+        n += 1;
+    }
+    if d.launcher_open {
+        let dy = 1000u16.saturating_sub(d.overlay_progress(d.launcher_anim)) * 8 / 1000;
+        let p = d.launcher_panel_rect();
+        panels[n] = rect(p.origin.x.0, p.origin.y.0.saturating_add(dy), p.w.0, p.h.0);
+        n += 1;
+    }
+    let mut out = clip;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut k = 0usize;
+        while k < n {
+            let p = panels[k];
+            if p.w.0 > 0
+                && p.h.0 > 0
+                && rect_intersect(out, p).is_some()
+            {
+                let merged = rect_union(out, p);
+                if merged.origin.x.0 != out.origin.x.0
+                    || merged.origin.y.0 != out.origin.y.0
+                    || merged.w.0 != out.w.0
+                    || merged.h.0 != out.h.0
+                {
+                    out = merged;
+                    changed = true;
+                }
+            }
+            k += 1;
+        }
+    }
+    out
+}
+
 pub(crate) fn render<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
     let screen = rect(0, 0, d.screen().0, d.screen().1);
     let Some(clip) = rect_intersect(clip, screen) else {
         return;
     };
+    let clip = rect_intersect(expand_glass_clip(d, clip), screen).unwrap_or(clip);
     let mut t = ClipTarget::new(target, clip);
     paint_wallpaper(d, &mut t);
     paint_watermark(d, &mut t);

@@ -1093,3 +1093,16 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **阴影**：新增 `soft_shadow`（1/16 像素定点解析圆角矩形 SDF，无浮点/无堆/扫描线游程）与 `glass_panel_ex`；窗口聚焦 `(48,22,0xA6)`/非聚焦 `(32,22,0x66)`、面板 `(32,18,0x61)`、菜单 `(20,10,0x8C)` 对齐 host-ui `window-frame.slint`/`glass-panel.slint`/`Theme.shadow`；Dock 预览卡/气泡同步。脏区 `win_dirty_rect` x±48/顶 26/底 70、`panel_dirty_rect` x±36/顶 20/底 56；Esc 关闭右键菜单返回 `ctx_dirty_rect()` 覆盖外扩阴影。
 - **读数**：`aui-desktop` 宿主测试 **38 passed**（新增 `desktop_icons_have_antialiased_coverage`、`window_shadow_gradient_is_soft`，并增 Esc 关闭脏区断言），`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；QEMU/OVMF/KVM 8 张截图（`desk801-01..08.png`）复验图标 AA、窗口/面板/菜单/预览卡软阴影与关闭无鬼影。
 - **关联记录**：ADR-796（desktop-ui 镜像）、ADR-797（脏区/栈/悬停）、ADR-799（host-ui 重写）、ADR-800（Files/Monitor）、ADR-801（本轮图标 AA + 软阴影）。
+
+
+## 附：ADR-802 玻璃面板真实背景模糊与放大文字抗锯齿（2026-12-23）
+
+> 本条为最新实现快照；用户明确裁决视觉观感按主流桌面优化、不再以 `host-ui` 为上限；权威读数见 ADR-802 与 `BACKLOG.md`。
+
+- **像素读回**：`aui-core::PixelTarget` 新增默认 `read_pixel -> Option<u32>`（规范化 `0xFFRRGGBB`，默认 `None`，不破坏旧目标）；`MemoryTarget`/`ClipTarget`/`CountingTarget`/`TranslateTarget`/`RoundClip` 与内核 `FrameTarget`（`Frame::get` + `Frame::masks()` 解包 RGB）实现读回。
+- **真实背景模糊**：`paint.rs` 新增 `blur_backdrop`——2 趟分隔式整数盒式模糊（半径 12px、32 槽栈环形 pending、无浮点/零堆/零 unsafe），圆角蒙版内写回；`glass_panel_ex` 先模糊背景再做软阴影与玻璃底，覆盖 Widgets/Dock/启动器/控制中心/右键菜单。
+- **脏区一致性**：`render` 用 `expand_glass_clip` 对与裁剪包围盒相交的完整玻璃面板做不动点扩张并与屏幕求交，保证部分重绘先重画整块底图再模糊，与整屏渲染逐像素一致（含小屏 widget 与 Dock 重叠场景）。
+- **放大文字 AA**：`draw_text_scaled_aa` 修正左/顶边缘钳制后仍保留小数权重的鬼影 bug（两采样点独立钳制），消除 clippy `manual_clamp`；`scale == 1` 路径不变。
+- **读数**：`aui-desktop` 宿主测试 **40 passed**（新增 `scaled_text_bilinear_has_no_edge_ghost_and_keeps_gradient`、`glass_backdrop_blur_smooths_sharp_boundary_and_respects_rounding`），`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；QEMU/OVMF/KVM 8 张截图（`desk802-01..08.png`）复验 Dock/启动器/右键菜单背景模糊、Widgets 磨砂玻璃、关闭无鬼影与时钟 AA。
+- **诚实边界**：盒式模糊为近高斯非精确卷积，面板边缘 clamp 采样未读面板外一圈；部分重绘会按不动点扩张面板区域，未做背板缓存/分块调度；文字仍 4bit 位图双线性，无矢量字体；QEMU 仅 1280×800 稳定态，默认档 ktests/全量矩阵/Miri/真机/签名未验证；AOCI 索引未更新（MCP 不可用）。
+- **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802（本轮）。
