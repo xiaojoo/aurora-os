@@ -41,9 +41,10 @@ mod registry;
 /// S6u：横幅的前导 `\x0a` 去掉了——那是当年为了跟上面的内核日志隔开留的，
 /// ADR-096 之后画面正文只有会话输出，前面什么都没有，那一格就成了纯粹的空行。
 static MSGS: [u8; 2382] = *b"dmesg: usage\x0admesg: err=\x0admesg: tail\x0acommands: help | echo <text> | ping | abi | ps | free | top | kill | exit\x0aAurora OS 6.1.0-aurora (tty1)\x0aaurora@os:~$ \x0aline too long, discarded\x0aunknown command:  (try help)\x0aping=abi_info=bye\x0a\x08 \x08^C\x0arun:  exit= (timeout) error=usage: run <path>\x0a-PID GEN THR ST PAGES\x0aps: no job handle\x0alivedead ps: error=free: procs= threads= pages=#\x0atop: usage\x0aframe kill: usage\x0akilled=dmesg: usage\x0admesg: err=dmesg: tail\x0alspci: usage\x0auptime: sleep <ms>\x0aping <ip>\x0afrom \x20\x0ap\x2e\x0a: seq=\x0atimeout\x0aip: usage\x0alink addr mtu=state=up\x0adown\x0amac gw dns \x3als: cat: d f  entries bytes= fnv=pwd: cd:  not a directoryusage: cd <path>usage: cat <path> | cd | pwdneigh neigh: empty\x0aip: usage\x0a\x0aroute default via  mask=/lsdev usage\x0aclass 0x count=devctl status\x0adevctl usage\x0apciblknetdisplaybridgeotheruid= gid= caps=whoami: id: usage: whoami\x0ano creddenied: part: entries= used= usable= lba=type=0xpart: no disk\x0aclear: no fb\x0aclear: done\x0apipe: empty segment\x0apipe: input truncated\x0agrep: usage <pattern>\x0agrep: no input\x0awc: usage\x0a lines= words= bytes=\x0astat: usage <path>\x0astat: kind= size= fnv=head: usage [-n N] <path>\x0atail: usage [-n N] <path>\x0afile: usage <path>\x0afile: ELF\x0afile: empty\x0afile: text\x0afile: binary\x0ausage: uname\x0aaurora usage: arch\x0ax86_64 usage: meminfo\x0a total= free= used= page=nslookup: usage <name>\x0anslookup: name= ip= ancount= rcode=nslookup: no answer\x0awrite: usage <path> <text>\x0awrite: ok bytes=write: err=write: read-only vol\x0aexport: usage: export NAME=VALUE\x0aexport: bad name\x0aexport: name too long\x0aexport: value too long\x0aexport: table full\x0aunset: usage: unset NAME\x0amounts: usage\x0amounts: none\x0amount: / fat ro\x0amount: /w fat rw ready\x0aunavailable\x0amounts: count=lease dhcp ip=lease static ip=lease none ip= server= lease=s age=s left=s lease=unknown age= gw= dns=nslookup: bad name\nnslookup: no route\ncommands: help echo ping ip ifconfig ipconfig nslookup ls ll cd pwd cat stat file head tail grep write clear mounts lsdev devctl lspci part dmesg ps free top kill run abi uname arch meminfo whoami id uptime sleep export unset exit\nip: link addr route neigh leaseusage: ifconfig | ipconfig\ncommands: help echo ping ip ifconfig ipconfig nslookup ls ll cd pwd cat stat\ncommands: file head tail grep write clear mounts lsdev devctl lspci part dmesg\ncommands: ps free top kill run abi uname arch meminfo whoami id uptime sleep\ncommands: export unset exit\nip: link addr route neigh lease";
+/// ADR-795: Linux 风格 CLI 输出新增文案。独立 blob，既有 MSGS 偏移一字不动。
+static MSGS2: [u8; 1648] = *b"Usage: <command> [args]\x0aCommands:\x0a  abi       arch      cat       cd        clear     devctl    dmesg\x0a  echo      exit      export    file      free      grep      head\x0a  help      id        ifconfig  ip        ipconfig  kill      ll\x0a  ls        lsdev     meminfo   mounts    nslookup  part      ping\x0a  ps        pwd       run       sleep     stat      tail      top\x0a  uname     unset     uptime    whoami    write\x0aabi:   : No such file or directory\x0a: Not a directory\x0a: Permission denied\x0a: Input/output error\x0a: error   File:   Size:   Type:   FNV-1a64: regular filedirectoryroot directoryunknownfile: : ELF\x0a: empty\x0a: ASCII text\x0a: data\x0a  PID  GEN  THR  STAT  PAGES\x0atop - frame               total        used        free\x0aMem:MemTotal:MemFree:MemUsed:PageSize: kB\x0a B\x0aAuroraOS uid= gid= caps=Server:         Address:        #53\x0a\x0aNon-authoritative answer:\x0aName:   Address: Answers: Rcode:   PING  () 16(44) bytes of data.\x0a16 bytes from : icmp_seq= ttl= time= ms\x0aRequest timeout for icmp_seq 1\x0a?1: eth0: <> mtu  state UPDOWN    link/ether     inet  brd  scope global eth0\x0a    gateway     dns default via  dev eth0\x0a dev eth0 proto kernel scope link src  dev eth0 lladdr eth0: flags=<UP>  mtu eth0: flags=<DOWN>  mtu         inet   netmask   broadcast         ether         gateway   dns type: ip: gateway: dns: server: lease: unknown age:  left: skill: () - No such process\x0aOperation not permitted\x0aerror .: -wrote  bytes to write: : Read-only file system\x0a: error Disk: entries= used= usable=  Start        End  Type\x0aCLASS  TYPE      COUNT\x0aCLASS  COUNT\x0aTotal: none on / type fat (ro)\x0anone on /w type fat (rw)\x0amounts: /w: not mounted\x0aup  sec\x0adhcpstaticnone";
 const M_MOUNTS_USAGE: (usize, usize) = (1570, 14);
 const M_MOUNTS_NONE: (usize, usize) = (1584, 13);
-const M_MOUNT_ROOT: (usize, usize) = (1597, 16);
 const M_MOUNT_W_PFX: (usize, usize) = (1613, 17);
 const M_MOUNT_READY: (usize, usize) = (1630, 6);
 const M_MOUNT_UNAVAIL: (usize, usize) = (1636, 12);
@@ -235,6 +236,122 @@ const M_CLASS_OTHER: (usize, usize) = (790, 5);
 const M_DMESG_ERR: (usize, usize) = (13, 11);
 const M_DMESG_HDR: (usize, usize) = (25, 12);
 /// blob 的真实基址（RIP 相对 lea，不产生 32 位绝对重定位）。
+// ADR-795 MSGS2 常量（偏移相对 MSGS2）。
+const M2_HELP: (usize, usize) = (0, 415);
+const M2_ABI: (usize, usize) = (415, 5);
+const M2_SP2: (usize, usize) = (420, 2);
+const M2_ERR_NOPE: (usize, usize) = (422, 28);
+const M2_ERR_NOTDIR: (usize, usize) = (450, 18);
+const M2_ERR_DENIED: (usize, usize) = (468, 20);
+const M2_ERR_EIO: (usize, usize) = (488, 21);
+const M2_ERR_ERR: (usize, usize) = (509, 8);
+const M2_STAT_FILE: (usize, usize) = (517, 8);
+const M2_STAT_SIZE: (usize, usize) = (525, 8);
+const M2_STAT_TYPE: (usize, usize) = (533, 8);
+const M2_STAT_FNV: (usize, usize) = (541, 12);
+const M2_T_REG: (usize, usize) = (553, 12);
+const M2_T_DIR: (usize, usize) = (565, 9);
+const M2_T_ROOT: (usize, usize) = (574, 14);
+const M2_T_UNKNOWN: (usize, usize) = (588, 7);
+const M2_FILE_PFX: (usize, usize) = (595, 6);
+const M2_FILE_ELF: (usize, usize) = (601, 6);
+const M2_FILE_EMPTY: (usize, usize) = (607, 8);
+const M2_FILE_TEXT: (usize, usize) = (615, 13);
+const M2_FILE_BINARY: (usize, usize) = (628, 7);
+const M2_PS_HDR: (usize, usize) = (635, 29);
+const M2_TOP_FRAME: (usize, usize) = (664, 12);
+const M2_FREE_HDR: (usize, usize) = (676, 44);
+const M2_FREE_MEM: (usize, usize) = (720, 4);
+const M2_MEM_TOTAL: (usize, usize) = (724, 9);
+const M2_MEM_FREE: (usize, usize) = (733, 8);
+const M2_MEM_USED: (usize, usize) = (741, 8);
+const M2_MEM_PAGE: (usize, usize) = (749, 9);
+const M2_KB: (usize, usize) = (758, 4);
+const M2_BYTES: (usize, usize) = (762, 3);
+const M2_UNAME_PFX: (usize, usize) = (765, 9);
+const M2_ID_UID: (usize, usize) = (774, 4);
+const M2_ID_GID: (usize, usize) = (778, 5);
+const M2_ID_CAPS: (usize, usize) = (783, 6);
+const M2_NS_SERVER: (usize, usize) = (789, 16);
+const M2_NS_ADDR: (usize, usize) = (805, 16);
+const M2_NS_PORT: (usize, usize) = (821, 5);
+const M2_NS_ANSWER: (usize, usize) = (826, 26);
+const M2_NS_NAME: (usize, usize) = (852, 8);
+const M2_NS_ADDR2: (usize, usize) = (860, 9);
+const M2_NS_ANS: (usize, usize) = (869, 9);
+const M2_NS_RC: (usize, usize) = (878, 9);
+const M2_PING_HDR: (usize, usize) = (887, 5);
+const M2_PING_LP: (usize, usize) = (892, 2);
+const M2_PING_HDR2: (usize, usize) = (894, 24);
+const M2_PING_FROM: (usize, usize) = (918, 14);
+const M2_PING_SEQ: (usize, usize) = (932, 11);
+const M2_PING_TTL: (usize, usize) = (943, 5);
+const M2_PING_TIME: (usize, usize) = (948, 6);
+const M2_PING_MS: (usize, usize) = (954, 4);
+const M2_PING_TIMEOUT: (usize, usize) = (958, 31);
+const M2_PING_Q: (usize, usize) = (989, 1);
+const M2_IP_IF: (usize, usize) = (990, 10);
+const M2_IP_IF_MID: (usize, usize) = (1000, 6);
+const M2_IP_STATE: (usize, usize) = (1006, 7);
+const M2_IP_UP: (usize, usize) = (1013, 2);
+const M2_IP_DOWN: (usize, usize) = (1015, 4);
+const M2_IP_ETHER: (usize, usize) = (1019, 15);
+const M2_IP_INET: (usize, usize) = (1034, 9);
+const M2_IP_BRD: (usize, usize) = (1043, 5);
+const M2_IP_SCOPE: (usize, usize) = (1048, 19);
+const M2_IP_GW: (usize, usize) = (1067, 12);
+const M2_IP_DNS: (usize, usize) = (1079, 8);
+const M2_IP_ROUTE_DEF: (usize, usize) = (1087, 12);
+const M2_IP_ROUTE_DEV: (usize, usize) = (1099, 10);
+const M2_IP_ROUTE_NET: (usize, usize) = (1109, 38);
+const M2_IP_NEIGH_DEV: (usize, usize) = (1147, 17);
+const M2_IF_FLAGS_UP: (usize, usize) = (1164, 22);
+const M2_IF_FLAGS_DOWN: (usize, usize) = (1186, 24);
+const M2_IF_INET: (usize, usize) = (1210, 13);
+const M2_IF_NETMASK: (usize, usize) = (1223, 10);
+const M2_IF_BCAST: (usize, usize) = (1233, 12);
+const M2_IF_ETHER: (usize, usize) = (1245, 14);
+const M2_IF_GW: (usize, usize) = (1259, 16);
+const M2_IF_DNS: (usize, usize) = (1275, 6);
+const M2_LEASE_TYPE: (usize, usize) = (1281, 6);
+const M2_LEASE_K_DHCP: (usize, usize) = (1634, 4);
+const M2_LEASE_K_STATIC: (usize, usize) = (1638, 6);
+const M2_LEASE_K_NONE: (usize, usize) = (1644, 4);
+const M2_LEASE_IP: (usize, usize) = (1287, 4);
+const M2_LEASE_GW: (usize, usize) = (1291, 9);
+const M2_LEASE_DNS: (usize, usize) = (1300, 5);
+const M2_LEASE_SERVER: (usize, usize) = (1305, 8);
+const M2_LEASE_LEASE: (usize, usize) = (1313, 7);
+const M2_LEASE_UNKNOWN: (usize, usize) = (1320, 7);
+const M2_LEASE_AGE: (usize, usize) = (1327, 6);
+const M2_LEASE_LEFT: (usize, usize) = (1333, 7);
+const M2_LEASE_S: (usize, usize) = (1340, 1);
+const M2_KILL_PFX: (usize, usize) = (1341, 7);
+const M2_KILL_MID: (usize, usize) = (1348, 4);
+const M2_KILL_NOPROC: (usize, usize) = (1352, 16);
+const M2_KILL_PERM: (usize, usize) = (1368, 24);
+const M2_KILL_ERR: (usize, usize) = (1392, 6);
+const M2_DOT: (usize, usize) = (1398, 1);
+const M2_COLON_SP: (usize, usize) = (1399, 2);
+const M2_DASH: (usize, usize) = (1401, 1);
+const M2_WRITE_OK_PFX: (usize, usize) = (1402, 6);
+const M2_WRITE_OK_MID: (usize, usize) = (1408, 10);
+const M2_WRITE_ERR_PFX: (usize, usize) = (1418, 7);
+const M2_WRITE_RO: (usize, usize) = (1425, 24);
+const M2_WRITE_ERR_MID: (usize, usize) = (1449, 8);
+const M2_PART_HEAD: (usize, usize) = (1457, 14);
+const M2_PART_USED: (usize, usize) = (1471, 6);
+const M2_PART_USABLE: (usize, usize) = (1477, 8);
+const M2_PART_COLS: (usize, usize) = (1485, 25);
+const M2_LSDEV_HDR: (usize, usize) = (1510, 23);
+const M2_DEVCTL_HDR: (usize, usize) = (1533, 13);
+const M2_DEVCTL_TOTAL: (usize, usize) = (1546, 7);
+const M2_MOUNT_ROOT: (usize, usize) = (1553, 24);
+const M2_MOUNT_W: (usize, usize) = (1577, 25);
+const M2_MOUNT_W_ERR: (usize, usize) = (1602, 24);
+const M2_UP_PFX: (usize, usize) = (1626, 3);
+const M2_UP_SUF: (usize, usize) = (1629, 5);
+
 fn msgs_base() -> u64 {
     let b: u64;
     // SAFETY: lea 只算地址不访存、不动栈；RIP 相对 => 无绝对重定位。
@@ -250,6 +367,23 @@ fn msg(m: (usize, usize)) -> &'static [u8] {
     // SAFETY: 基址来自 msgs_base()（本程序 .rodata 里的 MSGS），m 是上面那组常量，
     // 偏移+长度都落在 blob 内；只读、生命周期是整个程序。
     unsafe { core::slice::from_raw_parts((msgs_base() + m.0 as u64) as *const u8, m.1) }
+}
+
+fn msgs2_base() -> u64 {
+    let b: u64;
+    // SAFETY: lea 只算地址不访存、不动栈；RIP 相对 => 无绝对重定位。
+    unsafe {
+        core::arch::asm!("lea {}, [rip + {sym}]", out(reg) b, sym = sym MSGS2,
+                         options(nomem, nostack, preserves_flags));
+    }
+    b
+}
+
+/// ADR-795：按 (偏移,长度) 取 MSGS2 里的一条文案。
+fn msg2(m: (usize, usize)) -> &'static [u8] {
+    // SAFETY: 基址来自 msgs2_base()（本程序 .rodata 里的 MSGS2），m 是 M2_* 常量，
+    // 偏移+长度都落在 blob 内；只读、生命周期是整个程序。
+    unsafe { core::slice::from_raw_parts((msgs2_base() + m.0 as u64) as *const u8, m.1) }
 }
 
 /// ADR-794：交互提示符。根目录保持既有 `aurora@os:~$ `（回归锚点不变），
@@ -310,7 +444,24 @@ fn con_write(h: u64, s: &[u8]) {
         let _ = n;
         return;
     }
-    let _ = rt::console_write(h, s);
+    // 单次 `SYS_CONSOLE_WRITE` 的长度上限是 `rt::CONSOLE_MAX`（256）；超过会被
+    // safe 层直接拒成 TOOLONG。帮助页等长输出必须按上限分块写，不能整段丢。
+    let mut off = 0usize;
+    while off < s.len() {
+        let end = match off.checked_add(rt::CONSOLE_MAX) {
+            Some(v) if v < s.len() => v,
+            _ => s.len(),
+        };
+        let chunk = match s.get(off..end) {
+            Some(c) => c,
+            None => return,
+        };
+        match rt::console_write(h, chunk) {
+            Ok(0) => return,
+            Ok(n) => off = off.saturating_add(n),
+            Err(_) => return,
+        }
+    }
 }
 
 /// 执行一段命令行（可能是管道）。返回 false = 收到退出请求。

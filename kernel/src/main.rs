@@ -1475,6 +1475,9 @@ fn run_ktests_and_finish() -> ! {
 /// 常驻重画循环。默认档与既有测试档在 `#[cfg]` 下整段不编译，串口契约不变。
 #[cfg(feature = "live-iso")]
 fn live_boot() -> ! {
+    // 补上 TSC/时钟标定：产品档跳过 ktests 时没有别的入口调它，
+    // 致使 SYS_CLOCK_UPTIME 返 -1、ping 计时是 `?`。标定幂等：失败时保留原始的 -1，不编数字。
+    let _ = crate::calibrate_clock_once();
     crate::log_info!("live-iso: beta 产品档：跳过 ktests，直接进入多会话桌面");
     let init_task = stage_init_user(0);
     SESSION_TASK[0].store(init_task.unwrap_or(0), Ordering::Relaxed);
@@ -2409,7 +2412,7 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     #[cfg(feature = "a3-shell")]
     {
         const A3_CMD: &[u8] = b"run /HELLO.ELF; ls; cat /NOTES; ps; free; top 2; kill 9999; lspci; uptime; sleep 1100; uptime; top 2; uptime; ping 10.0.2.2; ip link; ip addr; ip neigh; ip route; lsdev; devctl status; whoami; id; clear; ls | wc; ls | grep NOTES; stat /NOTES; file /NOTES; uname; arch; meminfo; nslookup localhost; write /LOG.TXT abc; dmesg ";
-        const A3_CMD_DEEP: &[u8] = b"pwd; cd /PROJECT; pwd; ls DOCS; cat DOCS/NESTED.TXT; cd ..; ls; ps; free ";
+        const A3_CMD_DEEP: &[u8] = b"pwd; cd /PROJECT; pwd; ls DOCS; cat DOCS/NESTED.TXT; stat DOCS/NESTED.TXT; cd ..; ls; ps; free ";
         // ADR-348：`$?` 的行为探针；ADR-349：`$NAME` 的探针。**单独一条命令串**，
         // 不改 A3_CMD 一个字节 —— 判定表里 a3-shell 那一行是按 A3_CMD 的完整输出对账的。
         //

@@ -402,7 +402,8 @@ U2 = 11
 # nomem + preserves_flags）。diagnostics/driver 的有界等待要周期读数，走环外叶模块
 # 不撞 ADR-044 棘轮（首版直调 time::tsc 实测撞红）。对账：666+1=667、U1 146+1=147。
 # 2026-12-20 ADR-766：capability/handle U2 10→11；total 667→668、U2 158→159。
-total = 668
+# 2026-12-22 ADR-795：user/shell U1 5→6、U5 10→11；total 668→670、U1 147→148、U5 233→234。
+total = 670
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -449,7 +450,8 @@ total = 668
 # 2026-12-07 ADR-406：+user/mlprobe U1 3、U5 1（int 0x80 与两处自跳转）。
 # 对账：833+4=837、U1 148+3=151、U5 188+1=189。
 # 2026-12-18 修复㉕㉖（ADR-079 补记六）：+instructions U1（rdtsc）。对账：146+1=147。
-U1 = 147
+# 2026-12-22 ADR-795：user/shell U1 5→6；U1 147→148。
+U1 = 148
 # 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
 # 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
 # 对账：832+1=833、U2 198+1=199。
@@ -465,7 +467,7 @@ U3 = 2
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
 U4 = 76
-U5 = 233
+U5 = 234
 U6 = 51
 
 [modules."arch/x86_64/apic"]
@@ -835,10 +837,12 @@ U1 = 4
 U5 = 5
 
 [modules."user/shell"]
-U1 = 5
-U5 = 10
+U1 = 6
+U5 = 11
 # S3 补完（重定向执行）：+U1 2（in_base/redir_err 的 RIP 相对 lea）、+U5 3（redir_err 取 RMSGS 切片；
 # `<` 的 IN_BUF 可变/只读切片各一）。指针来源均为本程序 .rodata/.bss 的 'static 数组，长度取自常量。
+# ADR-795（Linux CLI 文案）：+U1 1（msgs2_base 的 RIP 相对 lea，取 MSGS2 基址）、+U5 1（msg2 对 MSGS2
+# 常量偏移切片）。指针来源为同一程序 .rodata 内的静态 blob；偏移/长度全部来自 M2_* 常量。
 
 [modules."user/shell/notify"]
 # ADR-259 第5片：ring3 broker 的 SI/共享环指针与 RIP 相对 panic 探针。

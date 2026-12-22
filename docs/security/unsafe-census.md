@@ -11,7 +11,12 @@
 > 对账：667 + 1 = 668；指针来源均为 `alloc_handle_slots` 返回的 HHDM 连续帧，私有表在 `release_proc_table` 摘指针并清空后归还，
 > 所有表访问都在 `RANK_HANDLE_TABLE(34)`/`RANK_HANDLE(35)` 的约定下进行。
 
-总计 668 处。U1 147 · U2 159 · U3 2 · U4 76 · U5 233 · U6 51
+> **2026-12-22（ADR-795 Linux CLI 文案）**：`user/shell` U1 5→6、U5 10→11，总计 668→670。
+> 新增：`msgs2_base` 的 RIP 相对 lea 取 MSGS2 基址 1 处（U1）、`msg2` 对 MSGS2 常量偏移切片 1 处（U5）。
+> 对账：668+1+1=670、U1 147+1=148、U5 233+1=234。指针来源均为本程序 `.rodata` 的 `static MSGS2`，
+> 偏移/长度来自 `M2_*` 常量，只读、生命周期为整个程序。
+
+总计 670 处。U1 148 · U2 159 · U3 2 · U4 76 · U5 234 · U6 51
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -1505,6 +1510,8 @@ ADR-044 的棘轮不许。**修法不是放宽棘轮**，而是把 `Once` 独立
 |---|---|---|
 | U1 | 208 | `unsafe { core::arch::asm!("lea {}, [rip + {sym}]", out(reg) b, sym = sym MSGS, options(nomem, nostack, preserv` |
 | U5 | 219 | `unsafe { core::slice::from_raw_parts((msgs_base() + m.0 as u64) as *const u8, m.1) } } ` |
+| U1 | 375 | `unsafe { core::arch::asm!( "lea {}, [rip + {sym}]", out(reg) b, sym = sym MSGS2,` |
+| U5 | 386 | `unsafe { core::slice::from_raw_parts((msgs2_base() + m.0 as u64) as *const u8, m.1) } } ` |
 | U1 | 229 | `unsafe { core::arch::asm!("2: jmp 2b", options(nomem, nostack, noreturn)) }; } }` |
 | U1 | 339 | `unsafe { core::arch::asm!( "lea {0}, [rip + {1}]",` |
 | U5 | 354 | `unsafe { SINK_LEN = 0; SINK_TRUNC = false;` |

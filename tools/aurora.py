@@ -13703,100 +13703,93 @@ def check_gpt(log: str) -> list[str]:
     return bad
 
 def _lspci_rows(log: str) -> bool:
-    """`lspci` 的输出必须是「bus dev func vendor device class」行（ADR-136）。
+    """`lspci` 的显示层判据（ADR-136 / ADR-795 Linux CLI 形状）。
 
-    结构性判据：回显 `lspci` 之后的首个非空行必须是**六个十进制数字**，
-    且至少再跟一行同样形状（本档 PCI 表 >= 2 台）。不依赖具体 vendor/device
-    值，换 QEMU 机型也成立；更不依赖十六进制格式（shell 只有十进制打印）。
+    每台一行 `BB:DD.F CCCC: VVVV:DDDD`（全部小写十六进制，class 取 c08 的高两字节）。
+    至少两行；不依赖具体 vendor/device/class 值。
     """
     import re
-    row = re.compile(r"^(\d+ \d+ \d+ \d+ \d+ \d+)$")
+    row = re.compile(r"^[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]: [0-9a-f]{4}: [0-9a-f]{4}:[0-9a-f]{4}$")
     lines = log.split("\n")
     for i, ln in enumerate(lines):
         if ln.strip() != "lspci":
             continue
-        body = [x.strip() for x in lines[i + 1 : i + 9] if x.strip()]
-        if not body:
-            continue
-        if row.match(body[0]) and len(body) >= 2 and row.match(body[1]):
+        body = [x.strip() for x in lines[i + 1 : i + 10] if x.strip()]
+        if len(body) >= 2 and row.match(body[0]) and row.match(body[1]):
             return True
     return False
 
 
 def _write_row(log: str) -> bool:
-    """`write` 的显示层判据（ADR-160，§10.2 的写方向）。
+    """`write` 的显示层判据（ADR-160 / ADR-795）：
 
-    一格：`write /LOG.TXT abc` 之后必须出现**两种明确回答之一**：
-
-    - `write: ok bytes=<n>` —— 真写进去了；
-    - `write: read-only vol` —— 该档的根卷不可写（明确说"不能写"，不是静默成功）；
-    - `write: err=<n>` —— 内核拒绝（带错误码）。
-
-    **三者都算过**：本片证明的是"23 号有了用户态出口，且它给出明确回答"，
-    不是"这条命令在所有档都能写"。实测 `a3-shell,fs-rw` 档打
-    `write: read-only vol`——因为可写卷挂在口 4 而根卷是只读的，
-    **产品路径拿不到可写挂载**（这是 ADR-160 的未决 1，不是本判据该判红的东西）。
+    - `wrote <n> bytes to /LOG.TXT` —— 真写进去了；
+    - `write: /LOG.TXT: Read-only file system` —— 根卷只读（明确说不能写）；
+    - `write: /LOG.TXT: error <n>` —— 内核拒绝（带错误码）。
     """
     import re
-    ok_pat = re.compile(r"^write: ok bytes=\d+$")
-    err_pat = re.compile(r"^write: err=-?\d+$")
+    ok_pat = re.compile(r"^wrote \d+ bytes to /LOG\.TXT$")
+    ro_pat = re.compile(r"^write: /LOG\.TXT: Read-only file system$")
+    err_pat = re.compile(r"^write: /LOG\.TXT: error -?\d+$")
     lines = log.split("\n")
     for k, ln in enumerate(lines):
         if ln.strip() != "write /LOG.TXT abc":
             continue
         for j in range(k + 1, min(k + 40, len(lines))):
             s = lines[j].strip()
-            if ok_pat.match(s) or err_pat.match(s) or s == "write: read-only vol":
+            if ok_pat.match(s) or ro_pat.match(s) or err_pat.match(s):
                 return True
     return False
 
 
 def _nslookup_row(log: str) -> bool:
-    """`nslookup` 的显示层判据（ADR-158，§10.4 的第三条）。
+    """`nslookup` 的显示层判据（ADR-158 / ADR-795）：
 
-    一格：`nslookup localhost` 之后必须出现
-    `nslookup: name=localhost ip=<a.b.c.d> ancount=<n> rcode=<n>`。
-
-    **`ancount=0` 是合法结果**：本机 slirp 的 DNS 离线（ADR-141），查不到是
-    正确读数。判据只要求四个字段都在、`ip` 是四段数字、`rcode` 是数字——
-    **不断言 ancount > 0**（那会在离线环境里误红）。
-    它证明的是"47 号走完了全链并给出四个可核读数"，不是"DNS 服务器答了"。
+    多行 Linux 风格块：`Name: localhost`、`Address: <a.b.c.d>`（不是 Server 的 `#53`）、
+    `Answers: <n>`、`Rcode: <n>` 四行都要出现。`ancount=0` 合法（本机 slirp DNS 离线是
+    正确读数）；旧式明确 `nslookup: no answer` 也仍接受。
     """
     import re
-    pat = re.compile(
-        r"^nslookup: name=localhost ip=(\d+)\.(\d+)\.(\d+)\.(\d+) ancount=(\d+) rcode=(\d+)$"
-    )
+    octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    name_pat = re.compile(r"^Name:\s+localhost$")
+    addr_pat = re.compile(r"^Address:\s+" + octet + r"(?:\." + octet + r"){3}$")
+    ans_pat = re.compile(r"^Answers:\s+\d+$")
+    rc_pat = re.compile(r"^Rcode:\s+\d+$")
     lines = log.split("\n")
     for k, ln in enumerate(lines):
         if ln.strip() != "nslookup localhost":
             continue
-        for j in range(k + 1, min(k + 40, len(lines))):
+        seen = set()
+        for j in range(k + 1, min(k + 30, len(lines))):
             s = lines[j].strip()
-            if pat.match(s):
+            if name_pat.match(s):
+                seen.add("name")
+            elif addr_pat.match(s):
+                seen.add("addr")
+            elif ans_pat.match(s):
+                seen.add("ans")
+            elif rc_pat.match(s):
+                seen.add("rc")
+            elif s == "nslookup: no answer":
                 return True
-            # 明确说"没有应答"也是合法回答（47 号返回 0 的情形）
-            if s == "nslookup: no answer":
-                return True
+        if seen == {"name", "addr", "ans", "rc"}:
+            return True
     return False
 
 
 def _sysinfo_rows(log: str) -> bool:
-    """`uname` / `arch` / `meminfo` 的显示层判据（ADR-157，§10.3 的三条）。
+    """`uname` / `arch` / `meminfo` 的显示层判据（ADR-157 / ADR-795）。
 
-    三格，各自可核：
-
-    ① `uname` 之后出现 `aurora <版本串>`，且**版本串非空**——
-       它来自 46 号记录第 48..64 字节（内核写的），不是 shell 硬编码。
-    ② `arch` 之后出现 `x86_64`。
-    ③ `meminfo` 之后出现 `total=<n> free=<n> used=<n> page=<n>`（判据先 strip，故不要求前导空格），且
-       **`total > 0`、`used == total - free`**（自洽）——后者是关键：
-       内核算的 used 与两个独立读数必须对得上，对不上就是记录布局错了。
-
-    判据不依赖具体内存大小（换 QEMU -m 也成立），只要求非零与自洽。
+    ① `uname` 之后 `AuroraOS <版本串>`；② `arch` 之后 `x86_64`；
+    ③ `meminfo` 之后 Linux `/proc/meminfo` 风格四行：MemTotal/MemFree/MemUsed（kB）与
+       PageSize（B）；要求 total>0、page>0、`used == total - free`（自洽）。
     """
     import re
-    ver = re.compile(r"^aurora \S+$")
-    mem = re.compile(r"^total=(\d+) free=(\d+) used=(\d+) page=(\d+)$")
+    ver = re.compile(r"^AuroraOS \S+$")
+    mt = re.compile(r"^MemTotal:\s+(\d+) kB$")
+    mf = re.compile(r"^MemFree:\s+(\d+) kB$")
+    mu = re.compile(r"^MemUsed:\s+(\d+) kB$")
+    ps = re.compile(r"^PageSize:\s+(\d+) B$")
     lines = log.split("\n")
     uname_ok = False
     arch_ok = False
@@ -13814,75 +13807,68 @@ def _sysinfo_rows(log: str) -> bool:
                     arch_ok = True
                     break
         if s == "meminfo":
-            for j in range(k + 1, min(k + 6, len(lines))):
-                m = mem.match(lines[j].strip())
-                if m:
-                    total = int(m.group(1))
-                    free = int(m.group(2))
-                    used = int(m.group(3))
-                    page = int(m.group(4))
-                    if total > 0 and page > 0 and used == total - free:
-                        mem_ok = True
-                    break
+            vals = {}
+            for j in range(k + 1, min(k + 14, len(lines))):
+                b = lines[j].strip()
+                for key, pat in (("total", mt), ("free", mf), ("used", mu), ("page", ps)):
+                    m = pat.match(b)
+                    if m:
+                        vals[key] = int(m.group(1))
+            if all(x in vals for x in ("total", "free", "used", "page")):
+                if (vals["total"] > 0 and vals["page"] > 0
+                        and vals["used"] == vals["total"] - vals["free"]):
+                    mem_ok = True
     return uname_ok and arch_ok and mem_ok
 
 
 def _fs_cmd_rows(log: str) -> bool:
-    """`stat` / `file` 的显示层判据（ADR-156，§10.2 的四个只读命令）。
+    """`stat` / `file` 的显示层判据（ADR-156 / ADR-795）。
 
-    两格：
-
-    ① `stat /NOTES` 之后必须出现 `stat: kind=<n> size=<n> fnv=<n>`——
-       三个数各自可核，且 **size 必须 > 0**（`/NOTES` 是 1000 字节的文件，
-       size=0 说明 25 号记录读歪了）。
-    ② `file /NOTES` 之后必须出现 `file: <elf|empty|text|binary>` 之一——
-       **不断言具体是哪个**：判据要能在换卷/换夹具时仍成立。
-       （实测 `/NOTES` 是二进制图案 ⇒ `binary`。）
-
-    `head`/`tail` 不进判据：它们输出的是**文件原始字节**，`/NOTES` 是二进制，
-    串口里会出现不可打印字符，按文本锚点判会误红。它们的存在由 `help` 与
-    命令注册表保证，功能正确性由"`cat` 能读"间接覆盖。
+    ① `stat /NOTES` 多行块：`File: /NOTES`、`Size: <n>`（> 0）、`Type: ...`、
+       `FNV-1a64: <n>` 四行齐。FNV 的真实数值对账在 ash 判据里与宿主机独立解析比较。
+    ② `file /NOTES`：`/NOTES: ELF|empty|ASCII text|data` 之一。
     """
     import re
-    stat_pat = re.compile(r"^stat: kind=\d+ size=(\d+) fnv=\d+$")
-    file_pat = re.compile(r"^file: (elf|empty|text|binary)$")
+    file_pat = re.compile(r"^File:\s+/NOTES$")
+    size_pat = re.compile(r"^Size:\s+(\d+)$")
+    type_pat = re.compile(r"^Type:\s+(regular file|directory|root directory|unknown)$")
+    fnv_pat = re.compile(r"^FNV-1a64:\s+(\d+|-)$")
+    kind_pat = re.compile(r"^/NOTES: (ELF|empty|ASCII text|data)$")
     lines = log.split("\n")
     stat_ok = False
     file_ok = False
     for k, ln in enumerate(lines):
         s = ln.strip()
         if s == "stat /NOTES":
-            for j in range(k + 1, min(k + 60, len(lines))):
-                m = stat_pat.match(lines[j].strip())
-                if m:
-                    if int(m.group(1)) > 0:
-                        stat_ok = True
-                    break
+            seen = set()
+            for j in range(k + 1, min(k + 20, len(lines))):
+                b = lines[j].strip()
+                if file_pat.match(b):
+                    seen.add("file")
+                elif size_pat.match(b) and int(size_pat.match(b).group(1)) > 0:
+                    seen.add("size")
+                elif type_pat.match(b):
+                    seen.add("type")
+                elif fnv_pat.match(b):
+                    seen.add("fnv")
+            if seen == {"file", "size", "type", "fnv"}:
+                stat_ok = True
         if s == "file /NOTES":
-            for j in range(k + 1, min(k + 60, len(lines))):
-                if file_pat.match(lines[j].strip()):
+            for j in range(k + 1, min(k + 10, len(lines))):
+                if kind_pat.match(lines[j].strip()):
                     file_ok = True
                     break
     return stat_ok and file_ok
 
 
 def _pipe_rows(log: str) -> bool:
-    """管道的显示层判据（ADR-155，A3 第一项）。
+    """管道的显示层判据（ADR-155 / ADR-795）。
 
-    两格，都读串口原文：
-
-    ① **`|` 不再被当成参数**：`ls | grep NOTES` 之后**不得**出现 `ls: /|`
-       （那是"管道没生效、`|` 被 `ls` 当路径"的症状，本片开工时的实测形态）。
-    ② **右段真收到了左段的输出**：`ls | grep NOTES` 之后必须出现一行
-       `f NOTES <size>` 或 `d NOTES`——`grep` 从 `ls` 的 sink 里筛出了
-       含 `NOTES` 的那一行，而 `ls` 自己那行表头（`ls: /`）**不在**结果里
-       （它被 grep 过滤掉了，因为表头不含 `NOTES`）。
-
-    判据不依赖具体文件名/大小（换卷也成立）：只要求"有一行形如
-    `<kind> NOTES <num>`"。
+    ① `ls | grep NOTES` 不得再出现 `ls: /|`（管道没生效时 `|` 被当成参数的那条错误）；
+    ② 右段真收到左段输出：出现一行恰好是 `NOTES`（新 `ls` 每行一个名字，grep 过滤）。
     """
     import re
-    row = re.compile(r"^[fd] NOTES \d+$")
+    row = re.compile(r"^NOTES$")
     lines = log.split("\n")
     saw_echo = False
     got_row = False
@@ -13891,10 +13877,9 @@ def _pipe_rows(log: str) -> bool:
         if ln.strip() != "ls | grep NOTES":
             continue
         saw_echo = True
-        # 往后看 40 行（中间会夹 AHCI 取证日志，实测有 8 行）
         for j in range(k + 1, min(k + 41, len(lines))):
             s = lines[j].strip()
-            if s == "ls: /|":
+            if s.startswith("ls: /|"):
                 bad_arg = True
             if row.match(s):
                 got_row = True
@@ -13902,12 +13887,7 @@ def _pipe_rows(log: str) -> bool:
 
 
 def _clear_row(log: str) -> bool:
-    """`clear` 的显示层判据（ADR-153，D3）。
-
-    回显之后必须出现 `clear: done` 或 `clear: no fb`——**两者都是合法结果**：
-    前者证明 45 号真清了屏，后者证明没有帧缓冲时命令**明确说没有**
-    （不是静默成功）。判据只要求"有一个明确回答"，不要求特定分支。
-    """
+    """`clear` 的显示层判据（ADR-153，D3）。`clear: done` 或 `clear: no fb` 都合法。"""
     lines = log.split("\n")
     for k, ln in enumerate(lines):
         if ln.strip() != "clear":
@@ -13920,20 +13900,17 @@ def _clear_row(log: str) -> bool:
 
 
 def _part_row(log: str) -> bool:
-    """`part` 的形状判据（ADR-152，C3 只读查询）。
+    """`part` 的形状判据（ADR-152 / ADR-795）。
 
     两种合法形状：
-      ① `part: entries=<n> used=<n> usable=<a>-<b>` + 至少一行 ` lba=<a>-<b> type=0x<n>`
-      ② `part: no disk`（这块盘没有可读的 GPT）
-
-    **为什么接受 ②**：`part` 读的是根卷那块盘（FAT32，没有 GPT），而机器上
-    唯一有 GPT 的口在 `gpt-probe` 档才挂——本档打 `no disk` 是**正确结果**，
-    不是失败。真实 GPT 表读取由既有 `t_gpt` / `t_esp_file` 用例覆盖（它们直接
-    调 `gpt::scan`），本格只证"命令接通 + 形状对"。
+      ① `Disk: entries=<n> used=<n> usable=<a>-<b>` + `Start End Type` 列头 +
+         至少一行 `<start> <end> 0x<hex>`
+      ② `part: no disk`（没有可读 GPT）。
     """
     import re
-    head = re.compile(r"^part: entries=\d+ used=\d+ usable=\d+-\d+$")
-    row = re.compile(r"^ lba=\d+-\d+ type=0x\d+$")
+    head = re.compile(r"^Disk: entries=\d+ used=\d+ usable=\d+-\d+$")
+    cols = re.compile(r"^Start\s+End\s+Type$")
+    row = re.compile(r"^\d+\s+\d+\s+0x[0-9a-f]{2}$")
     lines = log.split("\n")
     for k, ln in enumerate(lines):
         if ln.strip() != "part":
@@ -13943,24 +13920,24 @@ def _part_row(log: str) -> bool:
             if s == "part: no disk":
                 return True
             if head.match(s):
-                # 表头之后至少一行分区
+                saw_cols = False
                 for m in range(j + 1, min(j + 20, len(lines))):
-                    if row.match(lines[m].strip()):
+                    b = lines[m].strip()
+                    if cols.match(b):
+                        saw_cols = True
+                        continue
+                    if row.match(b) and saw_cols:
                         return True
                 return False
     return False
 
 
 def _guest_denied_rows(log: str) -> bool:
-    """低权限凭据的授权差异判据（ADR-151）。
+    """低权限凭据的授权差异判据（ADR-151 / ADR-795）。
 
-    `a3-cred-guest` 档用 `guest` 凭据（只有 CAP_READ=256）跑同一套 argv：
-      - `cat /NOTES` 必须**放行**（有 CAP_READ）
-      - `kill 9999` 必须 `denied: 1024`（CAP_KILL）
-      - `lspci` 必须 `denied: 4096`（CAP_DEV）
-      - `dmesg` 必须 `denied: 2048`（CAP_LOG）
-    **这就是验收句"不同用户访问同一资源产生可验证的授权差异"的正面证据**：
-    同一份代码、同一份资源，只因凭据不同而结果不同。
+    guest（CAP_READ=256）：`cat /NOTES` 必须放行（无头无尾，直接原始字节，不得出现
+    `cat: /NOTES: Permission denied` / `denied: 256`）；`kill 9999` / `lspci` / `dmesg`
+    仍必须 `denied: 1024/4096/2048`。
     """
     lines = log.split("\n")
     allowed_read = False
@@ -13968,14 +13945,14 @@ def _guest_denied_rows(log: str) -> bool:
     for k, ln in enumerate(lines):
         s = ln.strip()
         if s == "cat /NOTES":
-            for j in range(k + 1, min(k + 3, len(lines))):
-                b = lines[j].strip()
-                if b.startswith("cat: /NOTES") and "denied" not in b:
-                    allowed_read = True
-                    break
+            win = "\n".join(lines[k + 1 : k + 7])
+            if ("cat: /NOTES: Permission denied" not in win
+                    and "denied: 256" not in win
+                    and any(x.strip() for x in lines[k + 1 : k + 7])):
+                allowed_read = True
         for cmd, cap in (("kill 9999", 1024), ("lspci", 4096), ("dmesg", 2048)):
             if s == cmd:
-                for j in range(k + 1, min(k + 3, len(lines))):
+                for j in range(k + 1, min(k + 4, len(lines))):
                     if lines[j].strip() == f"denied: {cap}":
                         denied.add(cap)
                         break
@@ -13983,30 +13960,31 @@ def _guest_denied_rows(log: str) -> bool:
 
 
 def _cred_rows(log: str) -> bool:
-    """`whoami` / `id` 的显示层判据（ADR-150）。
+    """`whoami` / `id` 的显示层判据（ADR-150 / ADR-795）。
 
-    `whoami`：回显后出现 `whoami: <非空名字>`（名字不能是空的、也不能是 `no cred`）。
-    `id`：回显后出现 `id: uid=<n> gid=<n> caps=<n>`，且 caps 不能是 0
-    （有凭据就必须有能力位；caps=0 说明授权表没接上）。
+    `whoami`：回显后出现说明的单行名字（无 `whoami:` 前缀，名字不能空、不能 `no cred`）。
+    `id`：`uid=<n>(<name>) gid=<n>(<name>) caps=<n>`，且 caps != 0。
     """
     import re
-    who = re.compile(r"^whoami: [A-Za-z][A-Za-z0-9_]{0,7}$")
-    idp = re.compile(r"^id: uid=\d+ gid=\d+ caps=\d+$")
+    who = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,7}$")
+    idp = re.compile(r"^uid=\d+\([^)]+\) gid=\d+\([^)]+\) caps=\d+$")
     lines = log.split("\n")
     who_ok = False
     id_ok = False
     for k, ln in enumerate(lines):
         s = ln.strip()
         if s == "whoami":
-            for j in range(k + 1, min(k + 3, len(lines))):
-                if who.match(lines[j].strip()):
+            for j in range(k + 1, min(k + 4, len(lines))):
+                b = lines[j].strip()
+                if b == "no cred":
+                    continue
+                if who.match(b):
                     who_ok = True
                     break
         if s == "id":
-            for j in range(k + 1, min(k + 3, len(lines))):
+            for j in range(k + 1, min(k + 4, len(lines))):
                 b = lines[j].strip()
                 if idp.match(b):
-                    # caps 不能是 0
                     caps = int(b.rsplit("caps=", 1)[1])
                     if caps != 0:
                         id_ok = True
@@ -14015,16 +13993,15 @@ def _cred_rows(log: str) -> bool:
 
 
 def _lsdev_rows(log: str) -> bool:
-    """`lsdev` / `devctl status` 的显示层判据（ADR-149）。
+    """`lsdev` / `devctl status` 的显示层判据（ADR-149 / ADR-795）。
 
-    **段边界要卡死**：`lsdev` 的输出只属于它自己那一段——扫到下一个回显
-    （argv 里的命令名）就必须停。否则变异（lsdev 不输出）会被 `devctl status`
-    的 `class 0x...` 行冒充成"通过"（实测踩过）。
+    `lsdev`：表头 `CLASS TYPE COUNT` 后每类一行 `0x<hh>  <name>  <n>`；
+    `devctl status`：`CLASS COUNT` 表头后每类 `0x<hh>  <n>`，末行 `Total: <n>`。
+    **段边界要卡死**：扫到下一个回显就必须停。
     """
     import re
-    cls = re.compile(r"^class 0x(?:[0-9]|1[0-5]) count=[1-9][0-9]*$")
-    tot = re.compile(r"^devctl status count=[1-9][0-9]*$")
-    # argv 里的命令回显（出现即表示上一段结束）
+    cls = re.compile(r"^0x[0-9a-f]{2}\s+[a-z]+\s+[1-9]\d*$")
+    tot = re.compile(r"^Total:\s+[1-9]\d*$")
     echo = re.compile(r"^(lsdev|devctl status|dmesg|ip \w+|ping \S+|ps|free|top \d+|kill \d+|lspci|uptime|sleep \d+|run \S+|ls|cat \S+)$")
     lines = log.split("\n")
     ls_ok = False
@@ -14032,7 +14009,7 @@ def _lsdev_rows(log: str) -> bool:
     for k, ln in enumerate(lines):
         s = ln.strip()
         if s == "lsdev":
-            for j in range(k + 1, min(k + 18, len(lines))):
+            for j in range(k + 1, min(k + 24, len(lines))):
                 b = lines[j].strip()
                 if not b:
                     continue
@@ -14041,7 +14018,7 @@ def _lsdev_rows(log: str) -> bool:
                 if cls.match(b):
                     ls_ok = True
         if s == "devctl status":
-            for j in range(k + 1, min(k + 18, len(lines))):
+            for j in range(k + 1, min(k + 24, len(lines))):
                 b = lines[j].strip()
                 if not b:
                     continue
@@ -14053,48 +14030,34 @@ def _lsdev_rows(log: str) -> bool:
 
 
 def _ip_route_row(log: str) -> bool:
-    """`ip route` 的显示层判据（ADR-147）。
-
-    回显之后必须出现 `route default via <a.b.c.d> mask=<0..32>`——只验形状与“那是一个合法 IPv4”，
-    不验具体网关值（换 QEMU 网段也成立）。
-    """
+    """`ip route` 的显示层判据（ADR-147 / ADR-795）：`default via <a.b.c.d> dev eth0`。"""
     import re
     lines = log.split("\n")
     octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
-    pat = re.compile(r"^route default via " + octet + r"(?:\." + octet + r"){3} mask=(?:[0-9]|[12][0-9]|3[0-2])$")
+    pat = re.compile(r"^default via " + octet + r"(?:\." + octet + r"){3} dev eth0$")
     for k, ln in enumerate(lines):
         if ln.strip() != "ip route":
             continue
-        for j in range(k + 1, min(k + 4, len(lines))):
+        for j in range(k + 1, min(k + 5, len(lines))):
             if pat.match(lines[j].strip()):
                 return True
     return False
 
-def _ip_neigh_row(log: str) -> bool:
-    """`ip neigh` 的判据（ADR-145/146）。
 
-    **不是"有一行就算"，而是"表里有**我们刚刚 ping 过的那台**：
-    A3 的 argv 里 `ping 10.0.2.2` 在 `ip neigh` 之前，RFC 826 的被动学习应该
-    把它的 (ip, mac) 写进内核表。所以判据是：
-      ① 回显之后出现 `10.0.2.2 <mac>` 行（IP 是**刚 ping 过的那台**）
-      ② mac 不是全零、也不是广播地址（那说明学到的是垃圾）
-      ③ 不出现 `neigh: empty`（表不能是空的）
-    `-1`（未知号）也不算通。
+def _ip_neigh_row(log: str) -> bool:
+    """`ip neigh` 的判据（ADR-145/146 / ADR-795）：
+
+    `<ip> dev eth0 lladdr <mac>`，必须出现刚 ping 过的 `10.0.2.2`，MAC 不是全零/广播。
     """
     import re
     lines = log.split("\n")
     octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
-    row_pat = re.compile(r"^(?P<ip>" + octet + r"(?:\." + octet + r"){3}) (?P<mac>(?:[0-9a-f]{2}:){5}[0-9a-f]{2})$")
+    row_pat = re.compile(r"^(?P<ip>" + octet + r"(?:\." + octet + r"){3}) dev eth0 lladdr (?P<mac>(?:[0-9a-f]{2}:){5}[0-9a-f]{2})$")
     for k, ln in enumerate(lines):
         if ln.strip() != "ip neigh":
             continue
-        saw_empty = False
-        for j in range(k + 1, min(k + 4, len(lines))):
-            s = lines[j].strip()
-            if s == "neigh: empty":
-                saw_empty = True
-                continue
-            m = row_pat.match(s)
+        for j in range(k + 1, min(k + 8, len(lines))):
+            m = row_pat.match(lines[j].strip())
             if not m:
                 continue
             if m.group("ip") != "10.0.2.2":
@@ -14107,70 +14070,99 @@ def _ip_neigh_row(log: str) -> bool:
 
 
 def _ip_rows(log: str) -> bool:
-    """`ip link` / `ip addr` 的显示层判据（ADR-144）。
+    """`ip link` / `ip addr` 的显示层判据（ADR-144 / ADR-795）。
 
-    两条命令各自要一行严格形状：
-      `link mac <6 组 2 位十六进制用 : 分隔> mtu=<digits> state=(up|down)`
-      `addr <a.b.c.d> gw <a.b.c.d> dns <a.b.c.d>`
-    不依赖具体数值（MAC/mtu/IP 都是环境的事实）。
+    ip link: `1: eth0: <UP|DOWN> mtu <n> state <UP|DOWN>` + `link/ether <mac>`
+    ip addr: 同一 link 头 + `inet <ip>/<prefix> brd <ip> scope global eth0` +
+             `gateway <ip>` + `dns <ip>`。
     """
     import re
     lines = log.split("\n")
+    octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    ipre = octet + r"(?:\." + octet + r"){3}"
+    hdr = re.compile(r"^1: eth0: <(?:UP|DOWN)> mtu \d+ state (?:UP|DOWN)$")
+    ether = re.compile(r"^link/ether (?:[0-9a-f]{2}:){5}[0-9a-f]{2}$")
+    inet = re.compile(r"^inet " + ipre + r"/\d+ brd " + ipre + r" scope global eth0$")
+    gw = re.compile(r"^gateway " + ipre + r"$")
+    dns = re.compile(r"^dns " + ipre + r"$")
     link_ok = False
     addr_ok = False
     for k, ln in enumerate(lines):
         if ln.strip() == "ip link":
-            for j in range(k + 1, min(k + 4, len(lines))):
+            seen = set()
+            for j in range(k + 1, min(k + 8, len(lines))):
                 s = lines[j].strip()
-                if re.match(r"link mac ([0-9a-f]{2}:){5}[0-9a-f]{2} mtu=\d+ state=(up|down)$", s):
-                    link_ok = True
-                    break
+                if hdr.match(s):
+                    seen.add("hdr")
+                elif ether.match(s):
+                    seen.add("ether")
+            if seen == {"hdr", "ether"}:
+                link_ok = True
         if ln.strip() == "ip addr":
-            for j in range(k + 1, min(k + 4, len(lines))):
+            seen = set()
+            for j in range(k + 1, min(k + 12, len(lines))):
                 s = lines[j].strip()
-                octet = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
-                pat = r"addr " + octet + r"(?:\." + octet + r"){3} gw " + octet + r"(?:\." + octet + r"){3} dns " + octet + r"(?:\." + octet + r"){3}$"
-                if re.match(pat, s):
-                    addr_ok = True
-                    break
+                if hdr.match(s):
+                    seen.add("hdr")
+                elif inet.match(s):
+                    seen.add("inet")
+                elif gw.match(s):
+                    seen.add("gw")
+                elif dns.match(s):
+                    seen.add("dns")
+            if seen == {"hdr", "inet", "gw", "dns"}:
+                addr_ok = True
     return link_ok and addr_ok
 
 
 def _ping_row(log: str) -> bool:
-    """`ping 10.0.2.2` 的真往返判据（ADR-143）。
+    """`ping 10.0.2.2` 的真往返判据（ADR-143 / ADR-795）。
 
-    回显 `ping 10.0.2.2` 之后，必须出现 `from 10.0.2.2: seq=<数>`
-    （说明 echo reply 真的回来了）。usage 与 `timeout` 都不算通。
+    回显后出现 `16 bytes from 10.0.2.2: icmp_seq=<n> ttl=<n> time=<...> ms`
+    （Linux ping 行；超时/usage 都不算通）。
     """
     import re
     lines = log.split("\n")
     for k, ln in enumerate(lines):
         if ln.strip() != "ping 10.0.2.2":
             continue
-        for j in range(k + 1, min(k + 6, len(lines))):
-            if re.match(r"from 10\.0\.2\.2: seq=\d+$", lines[j].strip()):
+        for j in range(k + 1, min(k + 8, len(lines))):
+            if re.match(r"^16 bytes from 10\.0\.2\.2: icmp_seq=\d+ ttl=\d+ time=\S+ ms$",
+                        lines[j].strip()):
                 return True
     return False
 
 
-def _top_sleep_gap(log: str) -> bool:
-    """`top 2` 的帧间睡眠必须真阻塞（ADR-133 的欠账，§401 修）。
-
-    argv 形状 `... top 2; uptime`：top 2 打两帧（帧间睡 1 s），随后 uptime。
-    取全部 uptime 读数，存在一对差值 ∈ [1.0s, 3.1s] 且日志里 `frame 1` 出现在
-    这一对**之间**（即 top 的第二帧在两个读数之间打印过）⇒ 帧间真睡了。
-    变异证红：睡眠句柄改回 SELF_THREAD ⇒ top 忙转连打 ⇒ 差值 < 1 s ⇒ 红。
-    """
+def _uptime_us_line(s: str):
+    """解析 ADR-795 的 `up <sec>.<6位小数> sec` 为微秒数；解析不出返回 None。"""
     import re
-    lines = log.split("\n")
-    vals = []
+    m = re.fullmatch(r"up (\d+)\.(\d{6}) sec", s.strip())
+    if not m:
+        return None
+    return int(m.group(1)) * 1_000_000 + int(m.group(2))
+
+
+def _uptime_values(lines: list[str]) -> list[tuple[int, int]]:
+    vals: list[tuple[int, int]] = []
     for k, ln in enumerate(lines):
         if ln.strip() != "uptime":
             continue
         body = next((x.strip() for x in lines[k + 1 : k + 4] if x.strip()), "")
-        if re.fullmatch(r"\d+", body):
-            vals.append((int(body), k))
-    frame1_lines = [k for k, ln in enumerate(lines) if ln.strip() == "frame 1"]
+        us = _uptime_us_line(body)
+        if us is not None:
+            vals.append((us, k))
+    return vals
+
+
+def _top_sleep_gap(log: str) -> bool:
+    """`top 2` 帧间睡眠必须真阻塞（ADR-133，§401 修；ADR-795 新 uptime 形状）。
+
+    `top 2; uptime`：两帧之间睡 1 s；取相邻 uptime 差值 ∈ [1.0s, 3.1s] 且 `frame 1`
+    在这一对之间。
+    """
+    lines = log.split("\n")
+    vals = _uptime_values(lines)
+    frame1_lines = [k for k, ln in enumerate(lines) if ln.strip().endswith("frame 1")]
     for (a, ka), (b2, kb) in zip(vals, vals[1:]):
         if not (1_000_000 <= b2 - a <= 3_100_000):
             continue
@@ -14180,22 +14172,9 @@ def _top_sleep_gap(log: str) -> bool:
 
 
 def _sleep_gap(log: str) -> bool:
-    """`sleep <ms>` 的真阻塞必须由两个 uptime 读数对账（ADR-137 续）。
-
-    argv 形状 `uptime; sleep 1100; uptime`：取全部 uptime 读数，若存在相邻一对
-    差值落在 [1100000, 1100000 + 2_000_000] µs（1.1 s 到 3.1 s）⇒ 睡真了。
-    下界挡"没睡/睡太短"；上界挡"死循环误判"（窗口超时的 HANG 是另一个判定值）。
-    不依赖具体读数。
-    """
-    import re
+    """`sleep <ms>` 的真阻塞由两个 uptime 读数对账（ADR-137 续 / ADR-795）。"""
     lines = log.split("\n")
-    vals = []
-    for k, ln in enumerate(lines):
-        if ln.strip() != "uptime":
-            continue
-        body = next((x.strip() for x in lines[k + 1 : k + 4] if x.strip()), "")
-        if re.fullmatch(r"\d+", body):
-            vals.append(int(body))
+    vals = [v for v, _ in _uptime_values(lines)]
     for a, b2 in zip(vals, vals[1:]):
         if 1_100_000 <= b2 - a <= 3_100_000:
             return True
@@ -14203,73 +14182,62 @@ def _sleep_gap(log: str) -> bool:
 
 
 def _uptime_row(log: str) -> bool:
-    """`uptime` 的输出必须是「纯十进制正数」（ADR-137）。
-
-    回显 `uptime` 之后的首个非空行必须是纯十进制数字且 > 0。打 `-1`（内核没锚点/
-    没标定）或任何非数字 ⇒ 红。不依赖具体数值。
-    """
-    import re
+    """`uptime` 必须是 `up <sec>.<6位> sec` 且 > 0（ADR-137 / ADR-795）。"""
     lines = log.split("\n")
     for i, ln in enumerate(lines):
         if ln.strip() != "uptime":
             continue
         body = next((x.strip() for x in lines[i + 1 : i + 4] if x.strip()), "")
-        if re.fullmatch(r"\d+", body) and int(body) > 0:
+        us = _uptime_us_line(body)
+        if us is not None and us > 0:
             return True
     return False
 
 
 def _dmesg_repeats(log: str) -> bool:
-    """`dmesg` 的输出必须是内核日志的**重复**（ADR-135）。
+    """`dmesg` 输出必须是内核日志的重复（ADR-135 / ADR-795 去掉 `dmesg: tail` 表头）。
 
-    为什么用"重复"当判据：`dmesg` 打出来的就是内核自己打过的那些行，所以只要它
-    工作，串口里必然出现**同一行的第二次**。这比"有输出"强——后者会被紧随其后的
-    内核日志冒充（本片实测踩过：一度以为 dmesg 不出，其实是它的输出与内核日志
-    长得一样、被肉眼当成内核自己打的）。也不依赖具体日志文本或行号。
-
-    形状：`dmesg: tail` 之后的第一行，必须在它**之前**的日志里已经出现过一次。
+    回显 `dmesg` 后的首个非空行，必须在它之前已经出现过一次。
     """
     lines = log.split("\n")
     for i, ln in enumerate(lines):
-        if ln.strip() != "dmesg: tail":
+        if ln.strip() != "dmesg":
             continue
         body = ""
-        for cand in lines[i + 1 : i + 4]:
+        for cand in lines[i + 1 : i + 6]:
             if cand.strip():
                 body = cand
                 break
         if not body:
             continue
-        # 该行必须在表头**之前**出现过（= 内核原来打的那一次）
         if body in lines[:i]:
             return True
     return False
 
 
-
-
 def _top_pages_nondecreasing(log: str) -> bool:
-    """ADR-133 `top` 的排序对账：把串口里每个 `frame N` 快照的表行抽出来，
-    逐帧核 pages 列**非升**（pages 降序，同 pages 时按 pid 升序 ⇒ 同值行序稳定）。
-    行形状与内核打印严格同构：五列单空格分隔、第五列是十进制页数。解析不出
-    每帧至少一行 ⇒ 判不成立（空表也该报出来，不是静默绿）。"""
+    """ADR-133 `top` 的排序对账（ADR-795 新表行：五列含 R/Z 状态列）。
+
+    每个 `frame N` 块之后的表行 `PID GEN THR STAT PAGES`，pages 列（group 5）非升；
+    同 pages 时 pid 升序。
+    """
+    import re
     ok_any = False
-    # 每个 frame 块：frame N 之后到下一个 frame/日志行为止的表行。
     frames = re.split(r"frame \d+\n", log)[1:]
     for body in frames:
         rows = []
         for ln in body.splitlines():
-            m = re.match(r"^(\d+) (\d+) (\d+) (live|dead) (\d+)$", ln)
+            m = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+([RZ])\s+(\d+)\s*$", ln)
             if m:
                 rows.append((int(m.group(1)), int(m.group(5))))  # (pid, pages)
             elif rows:
-                break  # 表行后面是别的输出，这一帧抽完了
+                break
         if not rows:
             return False
         for a, b in zip(rows, rows[1:]):
-            if b[1] > a[1]:          # 后一行 pages 更大 ⇒ 违反降序
+            if b[1] > a[1]:
                 return False
-            if b[1] == a[1] and b[0] < a[0]:  # 同 pages 时 pid 必须升
+            if b[1] == a[1] and b[0] < a[0]:
                 return False
         ok_any = True
     return ok_any
@@ -15579,26 +15547,27 @@ def do_test(timeout: int) -> int:
     # 以及 NOTES 的 FNV-1a 64——与 shell 在串口上打的那条尾巴必须同数。
     _a_vol = __import__("zlib").decompress(FAT_ZZ["fat32-small"].read_bytes())
     _a_root = fat32_host_volume(_a_vol, ("HELLO.ELF", "NOTES", "SMALL.BIN"))["files"]
-    _ls_lines = [f"f {k} {v['size']}" for k, v in _a_root.items()]
+    _ls_names = list(_a_root)
     ash_ok = ashv == "PASS" and all((
         "run: /HELLO.ELF" in ashlog,
         "(timeout)" in ashlog,
         "exec-verify: 判=通过 名=/HELLO.ELF" in ashlog,
-        "PID GEN THR ST PAGES" in ashlog,   # ps 的表头
-        "live " in ashlog,                  # ps 至少一行活进程（含页数）
-        "free: procs=" in ashlog,           # free 的聚合读数
+        "PID  GEN  THR  STAT  PAGES" in ashlog,   # ps 表头（ADR-795 Linux 风格）
+        re.search(r"^\s*\d+\s+\d+\s+\d+\s+[RZ]\s+\d+\s*$", ashlog, re.M) is not None,
+        re.search(r"^\s*total\s+used\s+free\s*$", ashlog, re.M) is not None,
+        re.search(r"^Mem:\s+\d+\s+\d+\s+\d+\s*$", ashlog, re.M) is not None,
         # ---- top（ADR-133）三格 ----
         "top 2" in ashlog,                  # argv 确实把 top 带进来了
         # 两帧快照都在（"定期刷新"的最低语义：frame 0 + frame 1）
-        re.search(r"frame 0\nPID GEN THR ST PAGES", ashlog) is not None,
-        re.search(r"frame 1\nPID GEN THR ST PAGES", ashlog) is not None,
+        re.search(r"frame 0\n\s*PID\s+GEN\s+THR\s+STAT\s+PAGES", ashlog) is not None,
+        re.search(r"frame 1\n\s*PID\s+GEN\s+THR\s+STAT\s+PAGES", ashlog) is not None,
         # 排序口径：每帧的 pages 列必须**非升**（pages 降序，并列按 pid 升序，
         # pid 升序 ⇒ 同 pages 时行序稳定）。负样本：把 top_cmp 翻转 ⇒ 这格红。
         _top_pages_nondecreasing(ashlog),
         # kill（ADR-134）：argv 末尾 `kill 9999`（必不存在的 pid）⇒ 29 号按
         # 调用者名下的 Proc 句柄反查不到 ⇒ -5。这验 kill 命令接线 + capability
         # 语义；真正"能杀"由内核侧 t_proc_kill 的按 pid 杀那格覆盖。
-        re.search(r"kill 9999\n-5\n", ashlog) is not None,
+        re.search(r"kill 9999\nkill: \(9999\) - No such process\n", ashlog) is not None,
         # dmesg（ADR-135）：表头之后必须紧跟内核日志的**重复**内容。
         # 判据用"重复"而不是"有输出"：dmesg 打出来的就是内核自己打过的那些行，
         # 所以只要它工作，串口里必然出现同一行的第二次。这一格不依赖任何
@@ -15662,12 +15631,13 @@ def do_test(timeout: int) -> int:
         # 任何 I/O 重试到取证耗尽）。C3 的验收由内核 ktest `t_part_read`（合成盘）承担，
         # 见 ADR-152「影响/负面 2」。
 
-        # ---- ls / cat（2026-11-18）----
-        "ls: /" in ashlog,
-        f"ls: {len(_a_root)} entries" in ashlog,
-        all(ln in ashlog for ln in _ls_lines),
-        "cat: /NOTES" in ashlog,
-        f"cat: {_a_root['NOTES']['size']} bytes= fnv={_a_root['NOTES']['fnv']}" in ashlog,    ))
+        # ---- ls / cat（ADR-795 Linux 风格：无表头/无尾巴）----
+        # ls 每行一个名字（整行匹配，避免子串误命中）；cat 无头无尾；
+        # stat /NOTES 的 FNV-1a64 必须与宿主机独立解析同一份字节的摘要相等。
+        all(any(ln.strip() == nm for ln in ashlog.splitlines()) for nm in _ls_names),
+        f"FNV-1a64: {_a_root['NOTES']['fnv']}" in ashlog,
+        "ls: /" not in ashlog,
+        "cat: /NOTES" not in ashlog,    ))
     # =====================================================================
     # S2（ADR-276）：PATH 命中独立 ELF，并把 argv[0..] 逐字交给子进程。
     print("=== S2 PATH/独立ELF/完整argv（--features s2-path）===")
@@ -15781,16 +15751,17 @@ def do_test(timeout: int) -> int:
     ls_ok = lsv == "PASS" and _long is not None and _dir is not None
     if ls_ok:
         _f = dict(x.split("=", 1) for x in _long[3:] + _dir[3:] if "=" in x)
-        _exp = [f"f {(_f['long'] if n == 'AURORA~1.TXT' else n)} {sz}"
-                for n, sz in zip(_f["order"].split(","), _f["sizes"].split(","))]
+        _exp = [(_f['long'] if n == 'AURORA~1.TXT' else n)
+                for n in _f["order"].split(",")]
         _nes = next((r for r in _drows if r[:3] == ["deep", "file", "/PROJECT/DOCS/NESTED.TXT"]), None)
         _nf = dict(x.split("=", 1) for x in (_nes or [])[3:] if "=" in x)
-        ls_ok = all(e in lslog for e in _exp) and f"ls: {len(_exp)} entries" in lslog
-        ls_ok = ls_ok and "ls: /PROJECT/DOCS" in lslog
-        # cwd 回根的证据用"无参 ls 打出 ls: /"（pwd 的串口行在重日志下会被吞字符，不当判据）
-        ls_ok = ls_ok and "ls: /" in lslog
-        ls_ok = ls_ok and "cat: /PROJECT/DOCS/NESTED.TXT" in lslog
-        ls_ok = ls_ok and f"cat: {_nf.get('size')} bytes= fnv={int(_nf.get('fnv', '0'), 16)}" in lslog
+        # ls DOCS 每行一个名字（LFN 显示长名）；pwd 在 /PROJECT。
+        ls_ok = all(any(ln.strip() == e for ln in lslog.splitlines()) for e in _exp)
+        ls_ok = ls_ok and any(ln.strip() == "/PROJECT" for ln in lslog.splitlines())
+        ls_ok = ls_ok and "ls: /PROJECT/DOCS" not in lslog
+        # cat 无头无尾：不得出现旧式 `cat:` 表头/尾巴；NESTED 的字节摘要由 stat 对账。
+        ls_ok = ls_ok and "cat: /PROJECT/DOCS/NESTED.TXT" not in lslog
+        ls_ok = ls_ok and f"FNV-1a64: {int(_nf.get('fnv', '0'), 16)}" in lslog
     ls_verdict = "CONTENT-MISMATCH" if (lsv == "PASS" and not ls_ok) else lsv
     for x in ([] if ls_ok else ["长名证人：deep-tree 的 order/sizes/long 与串口逐条对不上"]):
         print("    对账:", x)

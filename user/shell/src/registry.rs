@@ -19,41 +19,19 @@ use crate::env;
 use crate::parser::{self, Parsed};
 use aurora_user_runtime as rt;
 
-use crate::{con_write, msg, put_u64, trim_ascii, ShellState};
+use crate::{con_write, msg, msg2, put_u64, trim_ascii, ShellState};
+use crate::{M2_ABI, M2_BYTES, M2_COLON_SP, M2_DASH, M2_DEVCTL_HDR, M2_DEVCTL_TOTAL, M2_ERR_DENIED, M2_ERR_EIO, M2_ERR_NOPE, M2_ERR_NOTDIR, M2_FILE_BINARY, M2_FILE_ELF, M2_FILE_EMPTY, M2_FILE_TEXT, M2_FREE_HDR, M2_FREE_MEM, M2_HELP, M2_ID_CAPS, M2_ID_GID, M2_ID_UID, M2_IF_BCAST, M2_IF_DNS, M2_IF_ETHER, M2_IF_FLAGS_DOWN, M2_IF_FLAGS_UP, M2_IF_GW, M2_IF_INET, M2_IF_NETMASK, M2_IP_BRD, M2_IP_DNS, M2_IP_DOWN, M2_IP_ETHER, M2_IP_GW, M2_IP_IF, M2_IP_IF_MID, M2_IP_INET, M2_IP_NEIGH_DEV, M2_IP_ROUTE_DEF, M2_IP_ROUTE_DEV, M2_IP_ROUTE_NET, M2_IP_SCOPE, M2_IP_STATE, M2_IP_UP, M2_KB, M2_KILL_ERR, M2_KILL_MID, M2_KILL_NOPROC, M2_KILL_PERM, M2_KILL_PFX, M2_LEASE_AGE, M2_LEASE_DNS, M2_LEASE_GW, M2_LEASE_IP, M2_LEASE_K_DHCP, M2_LEASE_K_NONE, M2_LEASE_K_STATIC, M2_LEASE_LEASE, M2_LEASE_LEFT, M2_LEASE_S, M2_LEASE_SERVER, M2_LEASE_TYPE, M2_LEASE_UNKNOWN, M2_LSDEV_HDR, M2_MEM_FREE, M2_MEM_PAGE, M2_MEM_TOTAL, M2_MEM_USED, M2_MOUNT_ROOT, M2_MOUNT_W, M2_MOUNT_W_ERR, M2_NS_ADDR, M2_NS_ADDR2, M2_NS_ANS, M2_NS_ANSWER, M2_NS_NAME, M2_NS_PORT, M2_NS_RC, M2_NS_SERVER, M2_PART_COLS, M2_PART_HEAD, M2_PART_USABLE, M2_PART_USED, M2_PING_FROM, M2_PING_HDR, M2_PING_HDR2, M2_PING_LP, M2_PING_MS, M2_PING_Q, M2_PING_SEQ, M2_PING_TIME, M2_PING_TIMEOUT, M2_PING_TTL, M2_PS_HDR, M2_SP2, M2_STAT_FILE, M2_STAT_FNV, M2_STAT_SIZE, M2_STAT_TYPE, M2_TOP_FRAME, M2_T_DIR, M2_T_REG, M2_T_ROOT, M2_T_UNKNOWN, M2_UNAME_PFX, M2_UP_PFX, M2_UP_SUF, M2_WRITE_ERR_MID, M2_WRITE_ERR_PFX, M2_WRITE_OK_MID, M2_WRITE_OK_PFX, M2_WRITE_RO, M_CLASS_BLK, M_CLASS_BRIDGE, M_CLASS_DISPLAY, M_CLASS_NET, M_CLASS_OTHER};
 use crate::{
-    M_ABI, M_BYE, M_DEAD, M_FREE_PAGES, M_FREE_PFX, M_FREE_THR, M_HELP, M_LIVE, M_MINUS, M_NL,
-    M_LS, M_CAT, M_D, M_F, M_ENTRIES, M_BYTES, M_FNV, M_PWD, M_CD, M_NOTDIR, M_CD_USAGE,
-    M_CAT_USAGE, M_HELP2,
-    M_PS_ERR, M_PS_HDR, M_PS_NOJOB, M_RUN_ERR, M_RUN_EXIT, M_RUN_PREFIX, M_RUN_TIMEOUT,
-    M_CLASS_PREFIX,
-    M_CLASS_PCI, M_COUNT, M_DEVCTL_STATUS, M_DEVCTL_USAGE, M_DMESG_ERR, M_DMESG_HDR,
-    M_CRED_CAPS, M_CRED_GID, M_CRED_NONE, M_CRED_UID, M_DENIED, M_ID_PFX, M_WHOAMI_PFX, M_WHOAMI_USAGE,
-    M_PART_ENTRIES, M_PART_LBA, M_PART_NODISK, M_PART_TYPE, M_PART_USABLE, M_PART_USED,
-    M_CLEAR_DONE, M_CLEAR_NOFB,
-    M_PIPE_EMPTY, M_PIPE_TRUNC,
-    M_GREP_NOIN, M_GREP_USAGE,
-    M_STAT_USAGE, M_STAT_KIND, M_STAT_SIZE, M_STAT_FNV, M_HEAD_USAGE, M_TAIL_USAGE,
-    M_FILE_USAGE, M_FILE_ELF, M_FILE_EMPTY, M_FILE_TEXT, M_FILE_BIN,
-    M_UNAME_USAGE, M_UNAME_OUT, M_ARCH_USAGE, M_ARCH_OUT,
-    M_MEM_USAGE, M_MEM_TOTAL, M_MEM_FREE, M_MEM_USED, M_MEM_PAGE,
-    M_NS_USAGE, M_NS_NAME, M_NS_IP, M_NS_AN, M_NS_RC, M_NS_NOANS,
-    M_WR_USAGE, M_WR_OK, M_WR_ERR, M_WR_RO,
-    M_DMESG_USAGE, M_KILLED, M_KILL_USAGE, M_LSDEV_USAGE, M_LSPCI_USAGE,
-    M_IP_ADDR, M_IP_DNS, M_IP_DOWN, M_IP_GW, M_IP_LINK, M_IP_MAC, M_IP_MTU, M_IP_STATE, M_IP_UP,
-    M_COLON, M_IP_USAGE, M_NEIGH_EMPTY, M_PING_DOT, M_PING_FROM, M_PING_SEQ,
-    M_ROUTE_DEFAULT, M_ROUTE_MASK_EQ, M_ROUTE_NL,
-    M_PING_TIMEOUT, M_PING_USAGE, M_RUN_USAGE,
-    M_SLEEP_USAGE, M_SP, M_TOP_FRAME, M_UPTIME_USAGE,
-    M_TOP_USAGE, M_TRYHELP, M_UNKNOWN,
-    // S-B 环境变量（本片）：export / unset 的用法与四类失败。
-    M_EXPORT_USAGE, M_EXPORT_BADNAME, M_EXPORT_NAME_LONG, M_EXPORT_VAL_LONG, M_EXPORT_FULL,
-    M_UNSET_USAGE,
-    M_MOUNTS_USAGE, M_MOUNTS_NONE, M_MOUNT_ROOT, M_MOUNT_W_PFX, M_MOUNT_READY,
-    M_MOUNT_UNAVAIL, M_MOUNTS_COUNT,
-    // ADR-791：ip lease 只读租约诊断。
-    M_LEASE_DHCP_IP, M_LEASE_STATIC_IP, M_LEASE_NONE_IP, M_LEASE_SERVER,
-    M_LEASE_LEASE, M_LEASE_AGE, M_LEASE_LEFT, M_LEASE_S, M_LEASE_UNKNOWN,
-    M_LEASE_GW, M_LEASE_DNS, M_NS_BADNAME, M_NS_NOROUTE, M_IF_USAGE,
+    M_ARCH_OUT, M_ARCH_USAGE, M_BYE, M_CAT, M_CAT_USAGE, M_CD, M_CD_USAGE, M_CLEAR_DONE,
+    M_CLEAR_NOFB, M_CRED_NONE, M_DENIED, M_DEVCTL_USAGE, M_DMESG_ERR, M_DMESG_USAGE,
+    M_EXPORT_BADNAME, M_EXPORT_FULL, M_EXPORT_NAME_LONG, M_EXPORT_USAGE, M_EXPORT_VAL_LONG,
+    M_FILE_USAGE, M_GREP_NOIN, M_GREP_USAGE, M_HEAD_USAGE, M_IF_USAGE, M_IP_USAGE, M_KILL_USAGE,
+    M_LEASE_DHCP_IP, M_LEASE_NONE_IP, M_LEASE_STATIC_IP, M_LS, M_LSDEV_USAGE, M_LSPCI_USAGE,
+    M_MEM_USAGE, M_MINUS, M_MOUNTS_NONE, M_MOUNTS_USAGE, M_NL, M_NS_BADNAME, M_NS_NOANS,
+    M_NS_NOROUTE, M_NS_USAGE, M_PART_NODISK, M_PING_DOT, M_PING_USAGE, M_PS_ERR, M_PS_NOJOB,
+    M_PWD, M_RUN_ERR, M_RUN_EXIT, M_RUN_PREFIX, M_RUN_TIMEOUT, M_RUN_USAGE, M_SLEEP_USAGE, M_SP,
+    M_STAT_USAGE, M_TAIL_USAGE, M_TOP_USAGE, M_TRYHELP, M_UNAME_USAGE, M_UNKNOWN, M_UNSET_USAGE,
+    M_UPTIME_USAGE, M_WHOAMI_USAGE, M_WR_USAGE,
 };
 
 /// 控制台句柄（内核按角色 `ROLE_LOG` 转移给 shell 的那个 u64）。
@@ -172,12 +150,151 @@ fn cmd_is(cmd: &[u8], name: &[u8]) -> bool {
     eq
 }
 
+
+/// ADR-795：写一个字节（栈上单字节数组，避免 .rodata 32 位绝对取址）。
+fn put_byte(h: ConsoleHandle, ch: u8) {
+    let one = [ch];
+    con_write(h, &one);
+}
+
+/// ADR-795：右对齐补零（`put_u64_width` 补空格；这里给小数位用）。
+fn put_u64_zeropad(h: ConsoleHandle, v: u64, width: usize) {
+    let mut digits = 1usize;
+    let mut t = v;
+    while t >= 10 {
+        t /= 10;
+        digits += 1;
+    }
+    let mut pad = width;
+    while pad > digits {
+        put_byte(h, b'0');
+        pad -= 1;
+    }
+    put_u64(h, v);
+}
+
+/// ADR-795：16 位十六进制（4 位、小写、补零）。
+fn put_hex16(h: ConsoleHandle, v: u16) {
+    put_hex8(h, (v >> 8) as u8);
+    put_hex8(h, (v & 0xFF) as u8);
+}
+
+/// ADR-795：六字节 MAC（`xx:xx:xx:xx:xx:xx` 小写）。
+fn put_mac(h: ConsoleHandle, mac: &[u8]) {
+    let mut k = 0usize;
+    while k < 6 {
+        put_hex8(h, mac.get(k).copied().unwrap_or(0));
+        if k + 1 < 6 { put_byte(h, b':'); }
+        k += 1;
+    }
+}
+
+/// ADR-795：空格补齐到 `width` 列。
+fn put_pad(h: ConsoleHandle, len: usize, width: usize) {
+    let mut k = len;
+    while k < width {
+        put_byte(h, b' ');
+        k += 1;
+    }
+}
+
+/// ADR-795：从 net_info 记录取 16 位小端字段。
+fn info_u16(info: &[u8], off: usize) -> u32 {
+    u32::from(info.get(off).copied().unwrap_or(0))
+        + u32::from(info.get(off + 1).copied().unwrap_or(0)) * 256
+}
+
+/// ADR-795：掩码 -> 前缀长度（255.255.255.0 -> 24）。
+fn mask_prefix(info: &[u8]) -> u32 {
+    let mut prefix = 0u32;
+    let mut m = 0usize;
+    while m < 4 {
+        let byte = info.get(24 + m).copied().unwrap_or(0);
+        let mut bit = 7usize;
+        let mut done = false;
+        while !done {
+            if (byte & (1u8 << bit)) != 0 {
+                prefix += 1;
+            } else {
+                done = true;
+            }
+            if bit == 0 { break; }
+            bit -= 1;
+        }
+        m += 1;
+    }
+    prefix
+}
+
+/// ADR-795：广播地址 = ip | !mask。
+fn bcast_addr(info: &[u8]) -> [u8; 4] {
+    let mut b = [0u8; 4];
+    let mut k = 0usize;
+    while k < 4 {
+        let ip = info.get(6 + k).copied().unwrap_or(0);
+        let mk = info.get(24 + k).copied().unwrap_or(0);
+        b[k] = ip | (!mk);
+        k += 1;
+    }
+    b
+}
+
+/// ADR-795：Linux 风格错误后缀（`<cmd>: <path>: ...`）。
+fn err_text(e: rt::RTError) -> (usize, usize) {
+    if e.0 == rt::RTError::NOTFOUND.0 {
+        M2_ERR_NOPE
+    } else if e.0 == rt::RTError::DENIED.0 {
+        M2_ERR_DENIED
+    } else if e.0 == rt::RTError::NOTDIR.0 {
+        M2_ERR_NOTDIR
+    } else {
+        M2_ERR_EIO
+    }
+}
+
+/// ADR-795：`<pfx><path><错误>`，并置失败状态。
+#[inline(never)]
+fn write_err2(c: &Ctx, pfx: &[u8], path: &[u8], e: rt::RTError) {
+    con_write(c.h, pfx);
+    con_write(c.h, path);
+    con_write(c.h, msg2(err_text(e)));
+    c.st.set_status(1);
+}
+
+/// ADR-795：`ps` / `top` 共用五列表行（右对齐数值 + R/Z 状态）。
+#[inline(never)]
+fn put_proc_row(h: ConsoleHandle, pid: u64, gen: u64, threads: u64, terminated: bool, pages: u64) {
+    put_u64_width(h, pid, 5);
+    con_write(h, msg2(M2_SP2));
+    put_u64_width(h, gen, 3);
+    con_write(h, msg2(M2_SP2));
+    put_u64_width(h, threads, 3);
+    con_write(h, msg2(M2_SP2));
+    put_byte(h, b' ');
+    put_byte(h, b' ');
+    put_byte(h, b' ');
+    put_byte(h, if terminated { b'Z' } else { b'R' });
+    con_write(h, msg2(M2_SP2));
+    put_u64_width(h, pages, 5);
+    con_write(h, msg(M_NL));
+}
+
+/// ADR-795：从 sysinfo 记录读 64 位字段。
+fn sys_rd(rec: &[u8; rt::SYSINFO_LEN], off: usize) -> u64 {
+    let mut v = 0u64;
+    let mut k = 0usize;
+    while k < 8 {
+        let b = u64::from(rec.get(off + k).copied().unwrap_or(0));
+        v |= b << (8 * k);
+        k += 1;
+    }
+    v
+}
+
 // ---- 五个处理器：统一签名，返回 false = 退出 shell ----
 
 fn cmd_help(c: &Ctx) -> bool {
-    con_write(c.h, msg(M_HELP));
-    con_write(c.h, msg(M_HELP2));
-    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_HELP));
     true
 }
 
@@ -282,6 +399,11 @@ fn cmd_ping(c: &Ctx) -> bool {
     let mut gateway = [0u8; 4];
     for (d, s) in gateway.iter_mut().zip(info.get(10..14).unwrap_or(&[]).iter()) { *d = *s; }
     let hop = rt::next_hop(&our_ip, &mask, &ip, &gateway);
+    con_write(c.h, msg2(M2_PING_HDR));
+    put_dotted(c.h, Some(&ip));
+    con_write(c.h, msg2(M2_PING_LP));
+    put_dotted(c.h, Some(&ip));
+    con_write(c.h, msg2(M2_PING_HDR2));
     // ARP request（42 字节，构造在 runtime）。**RX 队列不保证干净**（ADR-141
     // 教训）：循环等到 opcode=2 的 ARP reply，最多 4 包。
     let arp = rt::net_build_arp(&our_mac, &our_ip, &hop);
@@ -307,12 +429,13 @@ fn cmd_ping(c: &Ctx) -> bool {
         }
     }
     if !arp_ok {
-        con_write(c.h, msg(M_PING_TIMEOUT));
-        con_write(c.h, msg(M_NL));
+        con_write(c.h, msg2(M2_PING_TIMEOUT));
+        c.st.set_status(1);
         return true;
     }
     let mut gw_mac = [0u8; 6];
     for (d, s) in gw_mac.iter_mut().zip(rbuf.get(22..28).unwrap_or(&[]).iter()) { *d = *s; }
+    let t0 = rt::uptime_us().ok();
     let f = rt::net_build_icmp(&gw_mac, &our_mac, &our_ip, &ip, 1);
     if rt::net_send(&f).is_err() {
         con_write(c.h, msg(M_PING_USAGE));
@@ -320,13 +443,11 @@ fn cmd_ping(c: &Ctx) -> bool {
         return true;
     }
     let mut icmp_ok = false;
-    let mut rn2 = 0usize;
     let mut tries2 = 0usize;
     while tries2 < 4 {
         tries2 += 1;
         match rt::net_recv(&mut rbuf, 1500) {
             Ok(n) if n > 40 => {
-                rn2 = n;
                 let t34 = rbuf.get(34).copied().unwrap_or(0xFF);
                 if t34 == 0 {
                     icmp_ok = true;
@@ -336,9 +457,10 @@ fn cmd_ping(c: &Ctx) -> bool {
             _ => break,
         }
     }
+    let t1 = rt::uptime_us().ok();
     if !icmp_ok {
-        con_write(c.h, msg(M_PING_TIMEOUT));
-        con_write(c.h, msg(M_NL));
+        con_write(c.h, msg2(M2_PING_TIMEOUT));
+        c.st.set_status(1);
         return true;
     }
     // reply：IP 头 14..34（src 26..30），ICMP 段 34..（type 34、id 38..40、seq 40..42）。
@@ -346,14 +468,24 @@ fn cmd_ping(c: &Ctx) -> bool {
     let reply_id = match (rbuf.get(38), rbuf.get(39)) { (Some(a), Some(c)) => u16::from(*a) * 256 + u16::from(*c), _ => 0 };
     let reply_seq = match (rbuf.get(40), rbuf.get(41)) { (Some(a), Some(c)) => u16::from(*a) * 256 + u16::from(*c), _ => 0 };
     let _ = reply_id;
-    con_write(c.h, msg(M_PING_FROM));
-    put_u64(c.h, u64::from(ip[0])); con_write(c.h, msg(M_PING_DOT));
-    put_u64(c.h, u64::from(ip[1])); con_write(c.h, msg(M_PING_DOT));
-    put_u64(c.h, u64::from(ip[2])); con_write(c.h, msg(M_PING_DOT));
-    put_u64(c.h, u64::from(ip[3]));
-    con_write(c.h, msg(M_PING_SEQ));
+    let ttl = rbuf.get(22).copied().unwrap_or(0);
+    con_write(c.h, msg2(M2_PING_FROM));
+    put_dotted(c.h, Some(&ip));
+    con_write(c.h, msg2(M2_PING_SEQ));
     put_u64(c.h, u64::from(reply_seq));
-    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_PING_TTL));
+    put_u64(c.h, u64::from(ttl));
+    con_write(c.h, msg2(M2_PING_TIME));
+    match (t0, t1) {
+        (Some(a), Some(b)) if b >= a => {
+            let us = b - a;
+            put_u64(c.h, us / 1000);
+            put_byte(c.h, b'.');
+            put_u64(c.h, (us % 1000) / 100);
+        }
+        _ => con_write(c.h, msg2(M2_PING_Q)),
+    }
+    con_write(c.h, msg2(M2_PING_MS));
     let _ = reply_type;
     true
 }
@@ -361,7 +493,7 @@ fn cmd_ping(c: &Ctx) -> bool {
 fn cmd_abi(c: &Ctx) -> bool {
     // A2 接线：7 号调用迁到 `rt::abi_info()`。
     let v = rt::abi_info();
-    con_write(c.h, msg(M_ABI));
+    con_write(c.h, msg2(M2_ABI));
     put_u64(c.h, v);
     con_write(c.h, msg(M_NL));
     true
@@ -438,11 +570,11 @@ fn cmd_external(c: &Ctx) -> bool {
     };
     let loaded = match rt::exec::load(c.p.cmd) {
         Ok(v) => v,
-        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; c.st.set_status(1); }
+        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); c.st.set_status(1); return true; }
     };
     let proc = match rt::exec::spawn(loaded, job, &attr) {
         Ok(v) => v,
-        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); return true; c.st.set_status(1); }
+        Err(e) => { con_write(c.h, msg(M_RUN_ERR)); put_i64(c.h, e.0); con_write(c.h, msg(M_NL)); c.st.set_status(1); return true; }
     };
     match rt::exec::wait_and_reap(proc, 5_000) {
         Ok(Some(code)) => {
@@ -659,7 +791,7 @@ fn job_of(c: &Ctx) -> Option<rt::Handle> {
 /// **看得见的范围就是自己 Job**：内核按句柄里的 Job 过滤，所以这里不需要（也不该）
 /// 扫全表。列宽不做对齐（无堆、无格式化库）：`PID GEN THR ST PAGES` 五列以单空格分隔。
 fn cmd_ps(c: &Ctx) -> bool {
-    con_write(c.h, msg(M_PS_HDR));
+    con_write(c.h, msg2(M2_PS_HDR));
     let Some(job) = job_of(c) else { return true };
     let mut buf = [0u8; rt::PROC_RECORD_LEN * 4];
     let mut cursor = 0u32;
@@ -669,16 +801,8 @@ fn cmd_ps(c: &Ctx) -> bool {
                 let mut i = 0usize;
                 while i < n as usize {
                     if let Some(e) = rt::proc_enum_at(&buf, i) {
-                        put_u64(c.h, u64::from(e.pid));
-                        con_write(c.h, msg(M_SP));
-                        put_u64(c.h, u64::from(e.gen));
-                        con_write(c.h, msg(M_SP));
-                        put_u64(c.h, u64::from(e.threads));
-                        con_write(c.h, msg(M_SP));
-                        con_write(c.h, if e.terminated { msg(M_DEAD) } else { msg(M_LIVE) });
-                        con_write(c.h, msg(M_SP));
-                        put_u64(c.h, u64::from(e.pages));
-                        con_write(c.h, msg(M_NL));
+                        put_proc_row(c.h, u64::from(e.pid), u64::from(e.gen),
+                                     u64::from(e.threads), e.terminated, u64::from(e.pages));
                     }
                     i += 1;
                 }
@@ -704,42 +828,27 @@ fn cmd_ps(c: &Ctx) -> bool {
 /// **口径**：`pages` 是"名下 AS 当前映射着的页数"，不是物理常驻页（后者没有量具）；
 /// 全机空闲帧数在内核里，用户态今天读不到——`free` 不假装知道它。
 fn cmd_free(c: &Ctx) -> bool {
-    let Some(job) = job_of(c) else { return true };
-    let mut buf = [0u8; rt::PROC_RECORD_LEN * 4];
-    let mut cursor = 0u32;
-    let (mut procs, mut threads, mut pages) = (0u64, 0u64, 0u64);
-    loop {
-        match rt::proc_enum(job, cursor, &mut buf) {
-            Ok((next, n)) => {
-                let mut i = 0usize;
-                while i < n as usize {
-                    if let Some(e) = rt::proc_enum_at(&buf, i) {
-                        procs += 1;
-                        threads += u64::from(e.threads);
-                        pages += u64::from(e.pages);
-                    }
-                    i += 1;
-                }
-                if next == 0 {
-                    break;
-                }
-                cursor = next;
-            }
-            Err(e) => {
-                con_write(c.h, msg(M_PS_ERR));
-                c.st.set_status(1);
-                put_i64(c.h, e.0);
-                con_write(c.h, msg(M_NL));
-                return true;
-            }
+    let rec = match rt::sysinfo() {
+        Ok(v) => v,
+        Err(e) => {
+            put_i64(c.h, e.0);
+            con_write(c.h, msg(M_NL));
+            c.st.set_status(1);
+            return true;
         }
-    }
-    con_write(c.h, msg(M_FREE_PFX));
-    put_u64(c.h, procs);
-    con_write(c.h, msg(M_FREE_THR));
-    put_u64(c.h, threads);
-    con_write(c.h, msg(M_FREE_PAGES));
-    put_u64(c.h, pages);
+    };
+    let total = sys_rd(&rec, 16);
+    let free = sys_rd(&rec, 24);
+    let page = sys_rd(&rec, 32);
+    let used = sys_rd(&rec, 40);
+    let to_kb = |pages: u64| -> u64 {
+        if page == 0 { 0 } else { pages.saturating_mul(page) / 1024 }
+    };
+    con_write(c.h, msg2(M2_FREE_HDR));
+    con_write(c.h, msg2(M2_FREE_MEM));
+    put_u64_width(c.h, to_kb(total), 15);
+    put_u64_width(c.h, to_kb(used), 12);
+    put_u64_width(c.h, to_kb(free), 12);
     con_write(c.h, msg(M_NL));
     true
 }
@@ -872,23 +981,14 @@ fn top_sort(rows: &mut [TopRow; TOP_ROWS_MAX], n: usize) {
 /// `section .text virtual address range overlaps with .rodata`——本轮实测）。
 #[inline(never)]
 fn top_print_frame(h: ConsoleHandle, frame: u64, rows: &[TopRow; TOP_ROWS_MAX], n: usize) {
-    con_write(h, msg(M_TOP_FRAME));
+    con_write(h, msg2(M2_TOP_FRAME));
     put_u64(h, frame);
     con_write(h, msg(M_NL));
-    con_write(h, msg(M_PS_HDR));
+    con_write(h, msg2(M2_PS_HDR));
     let mut i = 0usize;
     while i < n {
         let Some(r) = rows.get(i) else { break };
-        put_u64(h, r.pid);
-        con_write(h, msg(M_SP));
-        put_u64(h, r.gen);
-        con_write(h, msg(M_SP));
-        put_u64(h, r.threads);
-        con_write(h, msg(M_SP));
-        con_write(h, if r.terminated { msg(M_DEAD) } else { msg(M_LIVE) });
-        con_write(h, msg(M_SP));
-        put_u64(h, r.pages);
-        con_write(h, msg(M_NL));
+        put_proc_row(h, r.pid, r.gen, r.threads, r.terminated, r.pages);
         i += 1;
     }
 }
@@ -1012,13 +1112,25 @@ fn cmd_kill(c: &Ctx) -> bool {
         }
     };
     match rt::process_kill_pid(pid) {
-        Ok(n) => {
-            con_write(c.h, msg(M_KILLED));
-            put_u64(c.h, n);
+        Ok(_) => {
+            c.st.set_status(0);
         }
-        Err(e) => put_i64(c.h, e.0),
+        Err(e) => {
+            c.st.set_status(1);
+            con_write(c.h, msg2(M2_KILL_PFX));
+            put_u64(c.h, u64::from(pid));
+            con_write(c.h, msg2(M2_KILL_MID));
+            if e.0 == rt::RTError::BADHANDLE.0 {
+                con_write(c.h, msg2(M2_KILL_NOPROC));
+            } else if e.0 == rt::RTError::DENIED.0 {
+                con_write(c.h, msg2(M2_KILL_PERM));
+            } else {
+                con_write(c.h, msg2(M2_KILL_ERR));
+                put_i64(c.h, e.0);
+                con_write(c.h, msg(M_NL));
+            }
+        }
     }
-    con_write(c.h, msg(M_NL));
     true
 }
 
@@ -1048,7 +1160,6 @@ fn cmd_dmesg(c: &Ctx) -> bool {
     let mut buf = [0u8; 256];
     match rt::log_read(&mut buf) {
         Ok((_lines, bytes)) => {
-            con_write(c.h, msg(M_DMESG_HDR));
             // 内核回的是"环里最近整行的字节数"，可能大于本次请求长度
             // （30 号按环容量算）⇒ 必须夹到缓冲长度。
             let n = (bytes as usize).min(buf.len());
@@ -1082,7 +1193,7 @@ fn cmd_lspci(c: &Ctx) -> bool {
         return true;
     }
     const REC: usize = rt::PCI_ENUM_REC; // 32
-    let mut buf = [0u8; 8 * REC]; // 8 条/次，栈预算内
+    let mut buf = [0u8; 8 * REC];
     let mut cursor = 0u64;
     loop {
         match rt::pci_enum(&mut buf, cursor) {
@@ -1094,17 +1205,22 @@ fn cmd_lspci(c: &Ctx) -> bool {
                         let bdf = u32::from_le_bytes([r[8], r[9], r[10], r[11]]);
                         let vd = u32::from_le_bytes([r[12], r[13], r[14], r[15]]);
                         let c08 = u32::from_le_bytes([r[16], r[17], r[18], r[19]]);
-                        put_u64(c.h, u64::from((bdf >> 16) & 0xFF));
-                        con_write(c.h, msg(M_SP));
-                        put_u64(c.h, u64::from((bdf >> 11) & 0x1F));
-                        con_write(c.h, msg(M_SP));
-                        put_u64(c.h, u64::from((bdf >> 8) & 0x7));
-                        con_write(c.h, msg(M_SP));
-                        put_u64(c.h, u64::from(vd & 0xFFFF));
-                        con_write(c.h, msg(M_SP));
-                        put_u64(c.h, u64::from((vd >> 16) & 0xFFFF));
-                        con_write(c.h, msg(M_SP));
-                        put_u64(c.h, u64::from((c08 >> 8) & 0xFFFFFF));
+                        let class = (c08 >> 8) & 0xFFFFFF;
+                        put_hex8(c.h, ((bdf >> 16) & 0xFF) as u8);
+                        put_byte(c.h, b':');
+                        put_hex8(c.h, ((bdf >> 11) & 0x1F) as u8);
+                        put_byte(c.h, b'.');
+                        put_hex1(c.h, ((bdf >> 8) & 0x7) as u8);
+                        con_write(c.h, msg2(M2_COLON_SP));
+                        put_hex8(c.h, ((class >> 16) & 0xFF) as u8);
+                        put_hex8(c.h, ((class >> 8) & 0xFF) as u8);
+                        put_byte(c.h, b':');
+                        put_byte(c.h, b' ');
+                        let vid = (vd & 0xFFFF) as u16;
+                        let did = ((vd >> 16) & 0xFFFF) as u16;
+                        put_hex16(c.h, vid);
+                        put_byte(c.h, b':');
+                        put_hex16(c.h, did);
                         con_write(c.h, msg(M_NL));
                     }
                     i += 1;
@@ -1136,10 +1252,18 @@ fn cmd_uptime(c: &Ctx) -> bool {
         return true;
     }
     match rt::uptime_us() {
-        Ok(us) => put_u64(c.h, us),
-        Err(e) => put_i64(c.h, e.0),
+        Ok(us) => {
+            con_write(c.h, msg2(M2_UP_PFX));
+            put_u64(c.h, us / 1_000_000);
+            put_byte(c.h, b'.');
+            put_u64_zeropad(c.h, us % 1_000_000, 6);
+            con_write(c.h, msg2(M2_UP_SUF));
+        }
+        Err(e) => {
+            put_i64(c.h, e.0);
+            con_write(c.h, msg(M_NL));
+        }
     }
-    con_write(c.h, msg(M_NL));
     true
 }
 
@@ -1193,8 +1317,6 @@ fn cmd_sleep(c: &Ctx) -> bool {
 /// 读数包的 mtu/link 是**设备的原始读数**，不猜默认值。
 #[inline(never)]
 fn cmd_ip(c: &Ctx) -> bool {
-    // 裸 `ip` 直接给 link + addr 摘要（与 ifconfig/ipconfig 同口径），
-    // 不再只回一句 usage —— 用户想看的通常就是当前地址配置。
     let bare = c.p.err.is_none() && c.p.args.count() == 0;
     let sub = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) => a,
@@ -1210,15 +1332,13 @@ fn cmd_ip(c: &Ctx) -> bool {
     let is_neigh = sub.len() == 5 && matches!(sub.first(), Some(b'n'));
     let is_route = sub.len() == 5 && matches!(sub.first(), Some(b'r'));
     let is_lease = sub == b"lease";
-    let want_link = is_link;
-    let want_addr = is_addr;
     if is_neigh {
         return cmd_ip_neigh(c);
     }
     if is_lease {
         return cmd_ip_lease(c);
     }
-    if !want_link && !want_addr && !is_route {
+    if !is_link && !is_addr && !is_route {
         con_write(c.h, msg(M_IP_USAGE));
         c.st.set_status(1);
         return true;
@@ -1232,77 +1352,65 @@ fn cmd_ip(c: &Ctx) -> bool {
         }
     };
     if is_route {
-        // ADR-147：今天只有一条默认路由，打出来就是全部内容。
-        con_write(c.h, msg(M_ROUTE_DEFAULT));
-        c.st.set_status(1);
+        con_write(c.h, msg2(M2_IP_ROUTE_DEF));
         put_dotted(c.h, info.get(10..14));
-        con_write(c.h, msg(M_ROUTE_MASK_EQ));
-        c.st.set_status(1);
-        // 数掩码里连续的 1（从高到低）——255.255.255.0 -> 24。
-        let mut prefix = 0u32;
-        let mut m = 0usize;
-        while m < 4 {
-            let mut bit = 7usize;
-            while bit < 8 {
-                let byte = info.get(24 + m).copied().unwrap_or(0);
-                if (byte & (1u8 << bit)) != 0 { prefix += 1; } else { bit = 8; }
-                if bit < 8 { bit -= 1; }
-            }
-            m += 1;
+        con_write(c.h, msg2(M2_IP_ROUTE_DEV));
+        let mut net = [0u8; 4];
+        let mut k = 0usize;
+        while k < 4 {
+            let ipb = info.get(6 + k).copied().unwrap_or(0);
+            let mkb = info.get(24 + k).copied().unwrap_or(0);
+            net[k] = ipb & mkb;
+            k += 1;
         }
-        put_u64(c.h, u64::from(prefix));
-        con_write(c.h, msg(M_ROUTE_NL));
-        c.st.set_status(1);
+        put_dotted(c.h, Some(&net));
+        put_byte(c.h, b'/');
+        put_u64(c.h, u64::from(mask_prefix(&info)));
+        con_write(c.h, msg2(M2_IP_ROUTE_NET));
+        put_dotted(c.h, info.get(6..10));
+        con_write(c.h, msg(M_NL));
+        c.st.set_status(0);
         return true;
     }
-    if bare {
-        ip_show_link(c, &info);
+    if bare || is_addr {
         ip_show_addr(c, &info);
         return true;
     }
-    if want_link {
-        ip_show_link(c, &info);
-        return true;
-    }
-    ip_show_addr(c, &info);
+    ip_show_link(c, &info);
     true
 }
 
 /// `ip link` 展示层（`ifconfig`/`ipconfig` 复用，inline(never) 控栈）。
 #[inline(never)]
 fn ip_show_link(c: &Ctx, info: &[u8]) {
-    con_write(c.h, msg(M_IP_LINK));
-    con_write(c.h, msg(M_IP_MAC));
-    let mut k = 0usize;
-    while k < 6 {
-        let byte = info.get(k).copied().unwrap_or(0);
-        put_hex8(c.h, byte);
-        if k + 1 < 6 { con_write(c.h, msg(M_COLON)); }
-        k += 1;
-    }
-    con_write(c.h, msg(M_SP));
-    con_write(c.h, msg(M_IP_MTU));
-    let mtu = u16::from(info.get(18).copied().unwrap_or(0))
-        + u16::from(info.get(19).copied().unwrap_or(0)) * 256;
-    put_u64(c.h, u64::from(mtu));
-    con_write(c.h, msg(M_SP));
-    con_write(c.h, msg(M_IP_STATE));
-    let link = u16::from(info.get(20).copied().unwrap_or(0))
-        + u16::from(info.get(21).copied().unwrap_or(0)) * 256;
-    if link != 0 { con_write(c.h, msg(M_IP_UP)); } else { con_write(c.h, msg(M_IP_DOWN)); }
+    let up = info_u16(info, 20) != 0;
+    con_write(c.h, msg2(M2_IP_IF));
+    con_write(c.h, if up { msg2(M2_IP_UP) } else { msg2(M2_IP_DOWN) });
+    con_write(c.h, msg2(M2_IP_IF_MID));
+    put_u64(c.h, u64::from(info_u16(info, 18)));
+    con_write(c.h, msg2(M2_IP_STATE));
+    con_write(c.h, if up { msg2(M2_IP_UP) } else { msg2(M2_IP_DOWN) });
+    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_IP_ETHER));
+    put_mac(c.h, info.get(0..6).unwrap_or(&[]));
     con_write(c.h, msg(M_NL));
 }
 
-/// `ip addr` 展示层（`ifconfig`/`ipconfig` 复用）。
 #[inline(never)]
 fn ip_show_addr(c: &Ctx, info: &[u8]) {
-    con_write(c.h, msg(M_IP_ADDR));
+    ip_show_link(c, info);
+    con_write(c.h, msg2(M2_IP_INET));
     put_dotted(c.h, info.get(6..10));
-    con_write(c.h, msg(M_SP));
-    con_write(c.h, msg(M_IP_GW));
+    put_byte(c.h, b'/');
+    put_u64(c.h, u64::from(mask_prefix(info)));
+    con_write(c.h, msg2(M2_IP_BRD));
+    let brd = bcast_addr(info);
+    put_dotted(c.h, Some(&brd));
+    con_write(c.h, msg2(M2_IP_SCOPE));
+    con_write(c.h, msg2(M2_IP_GW));
     put_dotted(c.h, info.get(10..14));
-    con_write(c.h, msg(M_SP));
-    con_write(c.h, msg(M_IP_DNS));
+    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_IP_DNS));
     put_dotted(c.h, info.get(14..18));
     con_write(c.h, msg(M_NL));
 }
@@ -1323,8 +1431,26 @@ fn cmd_ifconfig(c: &Ctx) -> bool {
             return true;
         }
     };
-    ip_show_link(c, &info);
-    ip_show_addr(c, &info);
+    let up = info_u16(&info, 20) != 0;
+    con_write(c.h, if up { msg2(M2_IF_FLAGS_UP) } else { msg2(M2_IF_FLAGS_DOWN) });
+    put_u64(c.h, u64::from(info_u16(&info, 18)));
+    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_IF_INET));
+    put_dotted(c.h, info.get(6..10));
+    con_write(c.h, msg2(M2_IF_NETMASK));
+    put_dotted(c.h, info.get(24..28));
+    con_write(c.h, msg2(M2_IF_BCAST));
+    let brd = bcast_addr(&info);
+    put_dotted(c.h, Some(&brd));
+    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_IF_ETHER));
+    put_mac(c.h, info.get(0..6).unwrap_or(&[]));
+    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_IF_GW));
+    put_dotted(c.h, info.get(10..14));
+    con_write(c.h, msg2(M2_IF_DNS));
+    put_dotted(c.h, info.get(14..18));
+    con_write(c.h, msg(M_NL));
     true
 }
 
@@ -1347,34 +1473,46 @@ fn cmd_ip_lease(c: &Ctx) -> bool {
         c.st.set_status(1);
         return true;
     };
+    con_write(c.h, msg2(M2_LEASE_TYPE));
     match v.kind {
-        aurora_shell_core::NetLeaseKind::Dhcp => con_write(c.h, msg(M_LEASE_DHCP_IP)),
-        aurora_shell_core::NetLeaseKind::Static => con_write(c.h, msg(M_LEASE_STATIC_IP)),
-        aurora_shell_core::NetLeaseKind::None => con_write(c.h, msg(M_LEASE_NONE_IP)),
-    }
-    put_dotted(c.h, Some(&v.ip));
-    con_write(c.h, msg(M_LEASE_GW));
-    put_dotted(c.h, Some(&v.gateway));
-    con_write(c.h, msg(M_LEASE_DNS));
-    put_dotted(c.h, Some(&v.dns));
-    if v.kind == aurora_shell_core::NetLeaseKind::Dhcp {
-        con_write(c.h, msg(M_LEASE_SERVER));
-        put_dotted(c.h, Some(&v.server));
-        if v.lease_secs == 0 {
-            con_write(c.h, msg(M_LEASE_UNKNOWN));
-            put_u64(c.h, u64::from(v.age_secs));
-            con_write(c.h, msg(M_LEASE_S));
-        } else {
-            con_write(c.h, msg(M_LEASE_LEASE));
-            put_u64(c.h, u64::from(v.lease_secs));
-            con_write(c.h, msg(M_LEASE_AGE));
-            put_u64(c.h, u64::from(v.age_secs));
-            con_write(c.h, msg(M_LEASE_LEFT));
-            put_u64(c.h, u64::from(v.left_secs));
-            con_write(c.h, msg(M_LEASE_S));
-        }
+        aurora_shell_core::NetLeaseKind::Dhcp => con_write(c.h, msg2(M2_LEASE_K_DHCP)),
+        aurora_shell_core::NetLeaseKind::Static => con_write(c.h, msg2(M2_LEASE_K_STATIC)),
+        aurora_shell_core::NetLeaseKind::None => con_write(c.h, msg2(M2_LEASE_K_NONE)),
     }
     con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_LEASE_IP));
+    put_dotted(c.h, Some(&v.ip));
+    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_LEASE_GW));
+    put_dotted(c.h, Some(&v.gateway));
+    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_LEASE_DNS));
+    put_dotted(c.h, Some(&v.dns));
+    con_write(c.h, msg(M_NL));
+    if v.kind == aurora_shell_core::NetLeaseKind::Dhcp {
+        con_write(c.h, msg2(M2_LEASE_SERVER));
+        put_dotted(c.h, Some(&v.server));
+        con_write(c.h, msg(M_NL));
+        if v.lease_secs == 0 {
+            con_write(c.h, msg2(M2_LEASE_LEASE));
+            con_write(c.h, msg2(M2_LEASE_UNKNOWN));
+            con_write(c.h, msg2(M2_LEASE_AGE));
+            put_u64(c.h, u64::from(v.age_secs));
+            con_write(c.h, msg2(M2_LEASE_S));
+            con_write(c.h, msg(M_NL));
+        } else {
+            con_write(c.h, msg2(M2_LEASE_LEASE));
+            put_u64(c.h, u64::from(v.lease_secs));
+            con_write(c.h, msg2(M2_LEASE_S));
+            con_write(c.h, msg2(M2_LEASE_AGE));
+            put_u64(c.h, u64::from(v.age_secs));
+            con_write(c.h, msg2(M2_LEASE_S));
+            con_write(c.h, msg2(M2_LEASE_LEFT));
+            put_u64(c.h, u64::from(v.left_secs));
+            con_write(c.h, msg2(M2_LEASE_S));
+            con_write(c.h, msg(M_NL));
+        }
+    }
     true
 }
 
@@ -1386,27 +1524,17 @@ fn cmd_ip_lease(c: &Ctx) -> bool {
 fn cmd_ip_neigh(c: &Ctx) -> bool {
     let mut buf = [0u8; 80];   // 8 条 × 10 字节
     let mut cursor = 0u32;
-    let mut total = 0u32;
     loop {
         match rt::arp_enum(cursor, &mut buf) {
             Ok((next, n)) => {
-                // **37 号的约定与 31 号不同**：它回 (cursor+n, n)，表尾是 **n==0**
-                // （此时 next 仍等于 cursor，不是 0）。写成 next==0 会死循环——
-                // 实测 a3-shell 从 15s 拖到 31s 后超时，且 ip route/lsdev 全没跑。
                 if n == 0 { break; }
                 let mut k = 0usize;
                 while k < n as usize {
                     let at = k * rt::ARP_RECORD_LEN;
                     put_dotted(c.h, buf.get(at..at + 4));
-                    con_write(c.h, msg(M_SP));
-                    let mut z = at + 4;
-                    while z < at + 10 {
-                        put_hex8(c.h, buf.get(z).copied().unwrap_or(0));
-                        if z + 1 < at + 10 { con_write(c.h, msg(M_COLON)); }
-                        z += 1;
-                    }
+                    con_write(c.h, msg2(M2_IP_NEIGH_DEV));
+                    put_mac(c.h, buf.get(at + 4..at + 10).unwrap_or(&[]));
                     con_write(c.h, msg(M_NL));
-                    total += 1;
                     k += 1;
                 }
                 cursor = next;
@@ -1417,9 +1545,6 @@ fn cmd_ip_neigh(c: &Ctx) -> bool {
                 return true;
             }
         }
-    }
-    if total == 0 {
-        con_write(c.h, msg(M_NEIGH_EMPTY));
     }
     true
 }
@@ -1571,7 +1696,7 @@ fn path_is_dir(path: &[u8]) -> Result<bool, rt::RTError> {
 
 /// `pwd`：打当前目录。
 fn cmd_pwd(c: &Ctx) -> bool {
-    con_write(c.h, msg(M_PWD));
+    // ADR-795：Linux `pwd` 只打路径，不带 `pwd: ` 前缀。
     // `cwd[..len]` 的越界检查会生成 panic Location（static 模型下 .rodata 32 位重定位）。
     let cur = c.st.cwd.get(..c.st.cwd_len).unwrap_or(c.st.cwd.as_slice());
     con_write(c.h, cur);
@@ -1628,17 +1753,11 @@ fn cmd_cd(c: &mut Ctx) -> bool {
         Ok(false) => {
             con_write(c.h, msg(M_CD));
             con_write(c.h, img);
-            con_write(c.h, msg(M_NOTDIR));
-            con_write(c.h, msg(M_NL));
+            con_write(c.h, msg2(M2_ERR_NOTDIR));
             c.st.set_status(1);
         }
         Err(e) => {
-            con_write(c.h, msg(M_CD));
-            con_write(c.h, img);
-            con_write(c.h, msg(M_RUN_ERR));
-            put_i64(c.h, e.0);
-            con_write(c.h, msg(M_NL));
-            c.st.set_status(1);
+            write_err2(c, msg(M_CD), img, e);
         }
     }
     true
@@ -1657,8 +1776,6 @@ fn cmd_ls(c: &Ctx) -> bool {
             }
         }
     }
-    // 局部数组而不是 `b"/"`：后者会被提升成 .rodata 常量，取址即 32 位绝对重定位
-    // （put_u64 的注释记过同一个坑；本题第一版就撞在 dispatch+0xce9）。
     let raw = match c.p.args.get(0) {
         Some(a) if c.p.err.is_none() && !a.is_empty() => Some(a),
         _ => None,
@@ -1678,34 +1795,16 @@ fn cmd_ls(c: &Ctx) -> bool {
         c.st.set_status(1);
         return true;
     };
-    con_write(c.h, msg(M_LS));
-    con_write(c.h, path);
-    con_write(c.h, msg(M_NL));
-    let mut n = 0u64;
     let r = rt::dir_list(path, |e| {
-        con_write(c.h, if e.kind == 2 { msg(M_D) } else { msg(M_F) });
-        // 有长名就显示长名（`DirEnt.long` 空串 = 没有），否则短名。
         con_write(c.h, if e.long.is_empty() { e.name } else { e.long });
-        if e.kind != 2 {
-            con_write(c.h, msg(M_SP));
-            put_u64(c.h, u64::from(e.size));
-        }
         con_write(c.h, msg(M_NL));
-        n += 1;
     });
     match r {
         Ok(_) => {
-            con_write(c.h, msg(M_LS));
-            put_u64(c.h, n);
-            con_write(c.h, msg(M_ENTRIES));
-            con_write(c.h, msg(M_NL));
             c.st.set_status(0);
         }
         Err(e) => {
-            con_write(c.h, msg(M_RUN_ERR));
-            put_i64(c.h, e.0);
-            con_write(c.h, msg(M_NL));
-            c.st.set_status(1);
+            write_err2(c, msg(M_LS), path, e);
         }
     }
     true
@@ -1783,11 +1882,7 @@ fn ll_run(c: &Ctx, argi: usize) -> bool {
             c.st.set_status(0);
         }
         Err(e) => {
-            con_write(c.h, msg(M_LS));
-            con_write(c.h, msg(M_RUN_ERR));
-            put_i64(c.h, e.0);
-            con_write(c.h, msg(M_NL));
-            c.st.set_status(1);
+            write_err2(c, msg(M_LS), path, e);
         }
     }
     true
@@ -1824,37 +1919,15 @@ fn cmd_cat(c: &Ctx) -> bool {
         c.st.set_status(1);
         return true;
     };
-    con_write(c.h, msg(M_CAT));
-    con_write(c.h, path);
-    con_write(c.h, msg(M_NL));
-    let mut n = 0u64;
-    let mut hsh = 0xcbf2_9ce4_8422_2325u64;
     let r = rt::cat_each(path, |b| {
         con_write(c.h, b);
-        let mut i = 0usize;
-        while i < b.len() {
-            hsh ^= u64::from(b[i]);
-            hsh = hsh.wrapping_mul(0x100_0000_01b3);
-            i += 1;
-        }
-        n += b.len() as u64;
     });
     match r {
         Ok(_) => {
-            con_write(c.h, msg(M_NL));
-            con_write(c.h, msg(M_CAT));
-            put_u64(c.h, n);
-            con_write(c.h, msg(M_BYTES));
-            con_write(c.h, msg(M_FNV));
-            put_u64(c.h, hsh);
-            con_write(c.h, msg(M_NL));
             c.st.set_status(0);
         }
         Err(e) => {
-            con_write(c.h, msg(M_RUN_ERR));
-            put_i64(c.h, e.0);
-            con_write(c.h, msg(M_NL));
-            c.st.set_status(1);
+            write_err2(c, msg(M_CAT), path, e);
         }
     }
     true
@@ -1905,19 +1978,33 @@ fn cmd_lsdev(c: &Ctx) -> bool {
                     if let Some(v) = counts.get_mut(slot) { *v += 1; }
                     i += 1;
                 }
-                // **31 号：到尾时 next==0**（最后一批仍有条目，所以判据在打印之后）。
-                // 放在打印之前会让第一批就 break——实测 lsdev 一行都不打。
                 if next == 0 { break; }
                 cursor = u64::from(next);
             }
             Err(_) => break,
         }
     }
+    con_write(c.h, msg2(M2_LSDEV_HDR));
     let mut k = 0usize;
     while k < kinds {
-        con_write(c.h, msg(M_CLASS_PREFIX));
-        put_u64(c.h, u64::from(classes.get(k).copied().unwrap_or(0)));
-        con_write(c.h, msg(M_COUNT));
+        let code = classes.get(k).copied().unwrap_or(0);
+        let (nm, nm_len) = if code == 0x01 {
+            (msg(M_CLASS_BLK), 3usize)
+        } else if code == 0x02 {
+            (msg(M_CLASS_NET), 3usize)
+        } else if code == 0x03 {
+            (msg(M_CLASS_DISPLAY), 7usize)
+        } else if code == 0x06 {
+            (msg(M_CLASS_BRIDGE), 6usize)
+        } else {
+            (msg(M_CLASS_OTHER), 5usize)
+        };
+        put_byte(c.h, b'0');
+        put_byte(c.h, b'x');
+        put_hex8(c.h, code as u8);
+        con_write(c.h, msg2(M2_SP2));
+        con_write(c.h, nm);
+        put_pad(c.h, nm_len, 10);
         put_u64(c.h, u64::from(counts.get(k).copied().unwrap_or(0)));
         con_write(c.h, msg(M_NL));
         k += 1;
@@ -1935,8 +2022,6 @@ fn cmd_devctl_status(c: &Ctx) -> bool {
     const REC: usize = rt::PCI_ENUM_REC;
     let mut buf = [0u8; 8 * REC];
     let mut cursor = 0u64;
-    // 每类计数（class 高字节 & 0x0F 落 16 格）——**不选字符串**，
-    // 所以不会被 LLVM 降成跳转表（那是 32S 的来源）。
     let mut counts = [0u32; 16];
     let mut total = 0u32;
     loop {
@@ -1954,27 +2039,26 @@ fn cmd_devctl_status(c: &Ctx) -> bool {
                     total += 1;
                     i += 1;
                 }
-                // **31 号：到尾时 next==0**（最后一批仍有条目，所以判据在打印之后）。
                 if next == 0 { break; }
                 cursor = u64::from(next);
             }
             Err(_) => break,
         }
     }
+    con_write(c.h, msg2(M2_DEVCTL_HDR));
     let mut k = 0usize;
     while k < 16 {
         if counts.get(k).copied().unwrap_or(0) != 0 {
-            con_write(c.h, msg(M_CLASS_PREFIX));
-            put_u64(c.h, k as u64);
-            con_write(c.h, msg(M_COUNT));
+            put_byte(c.h, b'0');
+            put_byte(c.h, b'x');
+            put_hex8(c.h, k as u8);
+            con_write(c.h, msg2(M2_SP2));
             put_u64(c.h, u64::from(counts.get(k).copied().unwrap_or(0)));
             con_write(c.h, msg(M_NL));
         }
         k += 1;
     }
-    // 末行：`devctl status` + 设备总数（验收句要的"读到真实设备对象"的读数）
-    con_write(c.h, msg(M_DEVCTL_STATUS));
-    con_write(c.h, msg(M_COUNT));
+    con_write(c.h, msg2(M2_DEVCTL_TOTAL));
     put_u64(c.h, u64::from(total));
     con_write(c.h, msg(M_NL));
     true
@@ -1987,7 +2071,7 @@ fn cmd_devctl_status(c: &Ctx) -> bool {
 fn cmd_devctl(c: &Ctx) -> bool {
     let sub = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) => a,
-        _ => { con_write(c.h, msg(M_DEVCTL_USAGE)); return true; c.st.set_status(1); }
+        _ => { con_write(c.h, msg(M_DEVCTL_USAGE)); c.st.set_status(1); return true; }
     };
     if sub.len() != 6 || !matches!(sub.first(), Some(b's')) {
         con_write(c.h, msg(M_DEVCTL_USAGE));
@@ -2016,12 +2100,10 @@ fn cmd_whoami(c: &Ctx) -> bool {
             return true;
         }
     };
-    con_write(c.h, msg(M_WHOAMI_PFX));
     let n = rec.get(17).copied().unwrap_or(0) as usize;
     let mut k = 0usize;
     while k < n && k < rt::CRED_NAME_MAX {
-        let ch = rec.get(18 + k).copied().unwrap_or(0);
-        con_write(c.h, core::slice::from_ref(&ch));
+        put_byte(c.h, rec.get(18 + k).copied().unwrap_or(0));
         k += 1;
     }
     con_write(c.h, msg(M_NL));
@@ -2055,12 +2137,25 @@ fn cmd_id(c: &Ctx) -> bool {
             rec.get(off + 3).copied().unwrap_or(0),
         ])
     };
-    con_write(c.h, msg(M_ID_PFX));
-    con_write(c.h, msg(M_CRED_UID));
+    let write_name = |h: ConsoleHandle| {
+        let n = rec.get(17).copied().unwrap_or(0) as usize;
+        let mut k = 0usize;
+        while k < n && k < rt::CRED_NAME_MAX {
+            put_byte(h, rec.get(18 + k).copied().unwrap_or(0));
+            k += 1;
+        }
+    };
+    con_write(c.h, msg2(M2_ID_UID));
     put_u64(c.h, u64::from(u32at(5)));
-    con_write(c.h, msg(M_CRED_GID));
+    put_byte(c.h, b'(');
+    write_name(c.h);
+    put_byte(c.h, b')');
+    con_write(c.h, msg2(M2_ID_GID));
     put_u64(c.h, u64::from(u32at(9)));
-    con_write(c.h, msg(M_CRED_CAPS));
+    put_byte(c.h, b'(');
+    write_name(c.h);
+    put_byte(c.h, b')');
+    con_write(c.h, msg2(M2_ID_CAPS));
     put_u64(c.h, u64::from(u32at(13)));
     con_write(c.h, msg(M_NL));
     true
@@ -2153,15 +2248,16 @@ fn cmd_part(c: &Ctx) -> bool {
             info.get(off + 7).copied().unwrap_or(0),
         ])
     };
-    con_write(c.h, msg(M_PART_ENTRIES));
+    con_write(c.h, msg2(M2_PART_HEAD));
     put_u64(c.h, u64::from(u32at(0)));
-    con_write(c.h, msg(M_PART_USED));
+    con_write(c.h, msg2(M2_PART_USED));
     put_u64(c.h, u64::from(u32at(4)));
-    con_write(c.h, msg(M_PART_USABLE));
+    con_write(c.h, msg2(M2_PART_USABLE));
     put_u64(c.h, u64at(8));
-    con_write(c.h, msg(M_MINUS));
+    put_byte(c.h, b'-');
     put_u64(c.h, u64at(16));
     con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_PART_COLS));
     // 逐条分区
     let mut buf = [0u8; rt::PART_RECORD_LEN * 4];
     let mut cursor = 0u32;
@@ -2192,12 +2288,13 @@ fn cmd_part(c: &Ctx) -> bool {
                         buf.get(at + 18).copied().unwrap_or(0),
                         buf.get(at + 19).copied().unwrap_or(0),
                     ]);
-                    con_write(c.h, msg(M_PART_LBA));
-                    put_u64(c.h, first);
-                    con_write(c.h, msg(M_MINUS));
-                    put_u64(c.h, last);
-                    con_write(c.h, msg(M_PART_TYPE));
-                    put_u64(c.h, u64::from(buf.get(at + 28).copied().unwrap_or(0)));
+                    con_write(c.h, msg2(M2_SP2));
+                    put_u64_width(c.h, first, 8);
+                    put_u64_width(c.h, last, 11);
+                    con_write(c.h, msg2(M2_SP2));
+                    put_byte(c.h, b'0');
+                    put_byte(c.h, b'x');
+                    put_hex8(c.h, buf.get(at + 28).copied().unwrap_or(0));
                     con_write(c.h, msg(M_NL));
                     k += 1;
                 }
@@ -2305,7 +2402,7 @@ fn cmd_stat(c: &Ctx) -> bool {
     if !allow(c, rt::CAP_READ) { return true; }
     let path = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) if !a.is_empty() => a,
-        _ => { con_write(c.h, msg(M_STAT_USAGE)); return true; c.st.set_status(1); }
+        _ => { con_write(c.h, msg(M_STAT_USAGE)); c.st.set_status(1); return true; }
     };
     let mut abuf = [0u8; 160];
     let Some(al) = resolve_path(c.st, Some(path), &mut abuf) else {
@@ -2320,21 +2417,51 @@ fn cmd_stat(c: &Ctx) -> bool {
     };
     let h = match rt::file_open(ap, 0) {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_STAT_USAGE)); return true; c.st.set_status(1); }
+        Err(e) => { write_err2(c, msg(M_STAT_USAGE).get(..6).unwrap_or(&[]), ap, e); return true; }
     };
     let st = rt::file_stat(h);
     let _ = rt::handle_close(h);
     let rec = match st {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_STAT_USAGE)); return true; c.st.set_status(1); }
+        Err(e) => { write_err2(c, msg(M_STAT_USAGE).get(..6).unwrap_or(&[]), ap, e); return true; }
     };
-    con_write(c.h, msg(M_STAT_KIND));
-    put_u64(c.h, u64::from(rec.kind()));
-    con_write(c.h, msg(M_STAT_SIZE));
-    put_u64(c.h, u64::from(rec.size()));
-    con_write(c.h, msg(M_STAT_FNV));
-    put_u64(c.h, 0);
+    let kind = rec.kind();
+    con_write(c.h, msg2(M2_STAT_FILE));
+    con_write(c.h, ap);
     con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_STAT_SIZE));
+    put_u64(c.h, u64::from(rec.size()));
+    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_STAT_TYPE));
+    if kind == rt::STAT_KIND_FILE {
+        con_write(c.h, msg2(M2_T_REG));
+    } else if kind == rt::STAT_KIND_DIR {
+        con_write(c.h, msg2(M2_T_DIR));
+    } else if kind == rt::STAT_KIND_ROOT {
+        con_write(c.h, msg2(M2_T_ROOT));
+    } else {
+        con_write(c.h, msg2(M2_T_UNKNOWN));
+    }
+    con_write(c.h, msg(M_NL));
+    if kind == rt::STAT_KIND_FILE {
+        let mut hsh = 0xcbf2_9ce4_8422_2325u64;
+        let ok = rt::cat_each(ap, |b| {
+            let mut i = 0usize;
+            while i < b.len() {
+                hsh ^= u64::from(b[i]);
+                hsh = hsh.wrapping_mul(0x100_0000_01b3);
+                i += 1;
+            }
+        }).is_ok();
+        con_write(c.h, msg2(M2_STAT_FNV));
+        if ok {
+            put_u64(c.h, hsh);
+        } else {
+            con_write(c.h, msg2(M2_DASH));
+        }
+        con_write(c.h, msg(M_NL));
+    }
+    c.st.set_status(0);
     true
 }
 
@@ -2465,7 +2592,7 @@ fn cmd_file(c: &Ctx) -> bool {
     if !allow(c, rt::CAP_READ) { return true; }
     let path = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) if !a.is_empty() => a,
-        _ => { con_write(c.h, msg(M_FILE_USAGE)); return true; c.st.set_status(1); }
+        _ => { con_write(c.h, msg(M_FILE_USAGE)); c.st.set_status(1); return true; }
     };
     let mut abuf = [0u8; 160];
     let Some(al) = resolve_path(c.st, Some(path), &mut abuf) else {
@@ -2490,7 +2617,7 @@ fn file_classify(c: &Ctx, path: &[u8]) {
     let mut fn_ = 0usize;
     let mut total = 0u64;
     let mut printable = true;
-    let _ = rt::cat_each(path, |b| {
+    let r = rt::cat_each(path, |b| {
         let mut i = 0usize;
         while i < b.len() {
             let ch = b.get(i).copied().unwrap_or(0);
@@ -2504,19 +2631,24 @@ fn file_classify(c: &Ctx, path: &[u8]) {
             i += 1;
         }
     });
+    if let Err(e) = r {
+        write_err2(c, msg(M_FILE_USAGE).get(..6).unwrap_or(&[]), path, e);
+        return;
+    }
+    con_write(c.h, path);
     if total == 0 {
-        con_write(c.h, msg(M_FILE_EMPTY));
+        con_write(c.h, msg2(M2_FILE_EMPTY));
     } else if fn_ >= 4
         && first.first().copied() == Some(0x7f)
         && first.get(1).copied() == Some(b'E')
         && first.get(2).copied() == Some(b'L')
         && first.get(3).copied() == Some(b'F')
     {
-        con_write(c.h, msg(M_FILE_ELF));
+        con_write(c.h, msg2(M2_FILE_ELF));
     } else if printable {
-        con_write(c.h, msg(M_FILE_TEXT));
+        con_write(c.h, msg2(M2_FILE_TEXT));
     } else {
-        con_write(c.h, msg(M_FILE_BIN));
+        con_write(c.h, msg2(M2_FILE_BINARY));
     }
 }
 
@@ -2533,7 +2665,7 @@ fn cmd_uname(c: &Ctx) -> bool {
     }
     let rec = match rt::sysinfo() {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_UNAME_USAGE)); return true; c.st.set_status(1); }
+        Err(_) => { con_write(c.h, msg(M_UNAME_USAGE)); c.st.set_status(1); return true; }
     };
     // 魔数校验：不是 sysinfo 记录就不打印（不猜）
     let magic = u32::from(rec.get(0).copied().unwrap_or(0))
@@ -2545,8 +2677,7 @@ fn cmd_uname(c: &Ctx) -> bool {
         c.st.set_status(1);
         return true;
     }
-    con_write(c.h, msg(M_UNAME_OUT));
-    con_write(c.h, msg(M_SP));
+    con_write(c.h, msg2(M2_UNAME_PFX));
     // 版本串：第 48..64 字节，0 结尾
     let mut k = 0usize;
     while k < 16 {
@@ -2572,7 +2703,7 @@ fn cmd_arch(c: &Ctx) -> bool {
     }
     let rec = match rt::sysinfo() {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_ARCH_USAGE)); return true; c.st.set_status(1); }
+        Err(_) => { con_write(c.h, msg(M_ARCH_USAGE)); c.st.set_status(1); return true; }
     };
     let a = u32::from(rec.get(8).copied().unwrap_or(0))
         | (u32::from(rec.get(9).copied().unwrap_or(0)) << 8)
@@ -2602,7 +2733,7 @@ fn cmd_meminfo(c: &Ctx) -> bool {
     }
     let rec = match rt::sysinfo() {
         Ok(v) => v,
-        Err(_) => { con_write(c.h, msg(M_MEM_USAGE)); return true; c.st.set_status(1); }
+        Err(_) => { con_write(c.h, msg(M_MEM_USAGE)); c.st.set_status(1); return true; }
     };
     mem_print(c, &rec);
     true
@@ -2611,25 +2742,25 @@ fn cmd_meminfo(c: &Ctx) -> bool {
 /// `meminfo` 的输出。**单独成函数**（函数专属 `.rodata` 常量池的纪律）。
 #[inline(never)]
 fn mem_print(c: &Ctx, rec: &[u8; rt::SYSINFO_LEN]) {
-    let rd = |off: usize| -> u64 {
-        let mut v = 0u64;
-        let mut k = 0usize;
-        while k < 8 {
-            let b = u64::from(rec.get(off + k).copied().unwrap_or(0));
-            v |= b << (8 * k);
-            k += 1;
-        }
-        v
+    let total_pages = sys_rd(rec, 16);
+    let free_pages = sys_rd(rec, 24);
+    let page = sys_rd(rec, 32);
+    let used_pages = sys_rd(rec, 40);
+    let to_kb = |pages: u64| -> u64 {
+        if page == 0 { 0 } else { pages.saturating_mul(page) / 1024 }
     };
-    con_write(c.h, msg(M_MEM_TOTAL));
-    put_u64(c.h, rd(16));
-    con_write(c.h, msg(M_MEM_FREE));
-    put_u64(c.h, rd(24));
-    con_write(c.h, msg(M_MEM_USED));
-    put_u64(c.h, rd(40));
-    con_write(c.h, msg(M_MEM_PAGE));
-    put_u64(c.h, rd(32));
-    con_write(c.h, msg(M_NL));
+    con_write(c.h, msg2(M2_MEM_TOTAL));
+    put_u64_width(c.h, to_kb(total_pages), 12);
+    con_write(c.h, msg2(M2_KB));
+    con_write(c.h, msg2(M2_MEM_FREE));
+    put_u64_width(c.h, to_kb(free_pages), 12);
+    con_write(c.h, msg2(M2_KB));
+    con_write(c.h, msg2(M2_MEM_USED));
+    put_u64_width(c.h, to_kb(used_pages), 12);
+    con_write(c.h, msg2(M2_KB));
+    con_write(c.h, msg2(M2_MEM_PAGE));
+    put_u64_width(c.h, page, 12);
+    con_write(c.h, msg2(M2_BYTES));
 }
 
 /// ADR-158：`nslookup <name>` —— DNS 解析（47 号）。
@@ -2657,24 +2788,41 @@ fn cmd_nslookup(c: &Ctx) -> bool {
 /// `nslookup` 的本体。**与 `cmd_nslookup` 分开**（函数专属 `.rodata` 常量池的纪律）。
 #[inline(never)]
 fn ns_run(c: &Ctx, name: &[u8]) {
-    // 超时 800ms：slirp 的 DNS 在本机离线时不会回，必须有界
     match rt::dns_resolve(name, 800) {
         Ok((rcode, ancount, ip)) => {
-            con_write(c.h, msg(M_NS_NAME));
+            if let Ok(info) = rt::net_info() {
+                let dns = info.get(14..18).unwrap_or(&[]);
+                let mut nz = false;
+                let mut k = 0usize;
+                while k < dns.len() {
+                    if dns.get(k).copied().unwrap_or(0) != 0 { nz = true; }
+                    k += 1;
+                }
+                if nz {
+                    con_write(c.h, msg2(M2_NS_SERVER));
+                    put_dotted(c.h, Some(dns));
+                    con_write(c.h, msg(M_NL));
+                    con_write(c.h, msg2(M2_NS_ADDR));
+                    put_dotted(c.h, Some(dns));
+                    con_write(c.h, msg2(M2_NS_PORT));
+                }
+            }
+            if ancount > 0 {
+                con_write(c.h, msg2(M2_NS_ANSWER));
+            }
+            con_write(c.h, msg2(M2_NS_NAME));
             con_write(c.h, name);
-            con_write(c.h, msg(M_NS_IP));
-            put_u64(c.h, u64::from(ip[0]));
-            dot(c);
-            put_u64(c.h, u64::from(ip[1]));
-            dot(c);
-            put_u64(c.h, u64::from(ip[2]));
-            dot(c);
-            put_u64(c.h, u64::from(ip[3]));
-            con_write(c.h, msg(M_NS_AN));
+            con_write(c.h, msg(M_NL));
+            con_write(c.h, msg2(M2_NS_ADDR2));
+            put_dotted(c.h, Some(&ip));
+            con_write(c.h, msg(M_NL));
+            con_write(c.h, msg2(M2_NS_ANS));
             put_u64(c.h, u64::from(ancount));
-            con_write(c.h, msg(M_NS_RC));
+            con_write(c.h, msg(M_NL));
+            con_write(c.h, msg2(M2_NS_RC));
             put_u64(c.h, u64::from(rcode));
             con_write(c.h, msg(M_NL));
+            c.st.set_status(0);
         }
         Err(e) if e.0 == rt::RTError::INVALID.0 => {
             con_write(c.h, msg(M_NS_BADNAME));
@@ -2710,11 +2858,11 @@ fn cmd_write(c: &Ctx) -> bool {
     if !allow(c, rt::CAP_WRITE) { return true; }
     let path = match (c.p.err.is_none(), c.p.args.get(0)) {
         (true, Some(a)) if !a.is_empty() => a,
-        _ => { con_write(c.h, msg(M_WR_USAGE)); return true; c.st.set_status(1); }
+        _ => { con_write(c.h, msg(M_WR_USAGE)); c.st.set_status(1); return true; }
     };
     let text = match c.p.args.get(1) {
         Some(t) if !t.is_empty() => t,
-        _ => { con_write(c.h, msg(M_WR_USAGE)); return true; c.st.set_status(1); }
+        _ => { con_write(c.h, msg(M_WR_USAGE)); c.st.set_status(1); return true; }
     };
     let mut abuf = [0u8; 160];
     let Some(al) = resolve_path(c.st, Some(path), &mut abuf) else {
@@ -2867,11 +3015,12 @@ fn env_cmd(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -> boo
 /// `write` 的本体。**与 `cmd_write` 分开**（函数专属 `.rodata` 常量池的纪律）。
 #[inline(never)]
 fn write_run(c: &Ctx, path: &[u8], text: &[u8]) {
-    // 22 号 open 带写意图：不可写卷在这里就被内核拒（`BadFlags`）
     let h = match rt::file_open(path, rt::OPEN_WRITE) {
         Ok(v) => v,
         Err(_) => {
-            con_write(c.h, msg(M_WR_RO));
+            con_write(c.h, msg2(M2_WRITE_ERR_PFX));
+            con_write(c.h, path);
+            con_write(c.h, msg2(M2_WRITE_RO));
             c.st.set_status(1);
             return;
         }
@@ -2880,15 +3029,20 @@ fn write_run(c: &Ctx, path: &[u8], text: &[u8]) {
     let _ = rt::handle_close(h);
     match r {
         Ok(n) => {
-            con_write(c.h, msg(M_WR_OK));
+            con_write(c.h, msg2(M2_WRITE_OK_PFX));
             put_u64(c.h, n);
+            con_write(c.h, msg2(M2_WRITE_OK_MID));
+            con_write(c.h, path);
             con_write(c.h, msg(M_NL));
+            c.st.set_status(0);
         }
         Err(e) => {
-            con_write(c.h, msg(M_WR_ERR));
-            c.st.set_status(1);
+            con_write(c.h, msg2(M2_WRITE_ERR_PFX));
+            con_write(c.h, path);
+            con_write(c.h, msg2(M2_WRITE_ERR_MID));
             put_i64(c.h, e.0);
             con_write(c.h, msg(M_NL));
+            c.st.set_status(1);
         }
     }
 }
@@ -2910,10 +3064,8 @@ fn cmd_mounts(c: &Ctx) -> bool {
         c.st.set_status(0);
         return true;
     }
-    con_write(c.h, msg(M_MOUNT_ROOT));
-    let mut count = 1u64;
+    con_write(c.h, msg2(M2_MOUNT_ROOT));
     if aurora_shell_core::abi_has_fs_write_root(word) {
-        // 先探测再打前缀：探测会触发 AHCI 取证日志，不能把一行输出拦腰截断。
         let ready = match rt::file_open(b"/w", 0) {
             Ok(h) => {
                 let _ = rt::handle_close(h);
@@ -2921,18 +3073,13 @@ fn cmd_mounts(c: &Ctx) -> bool {
             }
             Err(_) => false,
         };
-        con_write(c.h, msg(M_MOUNT_W_PFX));
         if ready {
-            count += 1;
-            con_write(c.h, msg(M_MOUNT_READY));
+            con_write(c.h, msg2(M2_MOUNT_W));
         } else {
-            con_write(c.h, msg(M_MOUNT_UNAVAIL));
+            con_write(c.h, msg2(M2_MOUNT_W_ERR));
             c.st.set_status(1);
         }
     }
-    con_write(c.h, msg(M_MOUNTS_COUNT));
-    put_u64(c.h, count);
-    con_write(c.h, msg(M_NL));
     true
 }
 
