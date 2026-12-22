@@ -1,4 +1,4 @@
-//! AUI 桌面绘制：逐项对齐 `crates/host-ui/ui` 当前 Slint 原型。
+//! AUI 桌面绘制：Fluent 2 / Windows 11 深色视觉（中性表面 + 轻量 Mica/Acrylic）。
 //!
 //! 约定：所有 `rgb(token)` 是不透明绘制色（`0xFFRRGGBB`）；需要半透明叠色时用
 //! `argb(alpha, token)` 走 [`PixelTarget::blend_span`]。窗口正文通过 [`RoundClip`]
@@ -17,7 +17,6 @@ const C_BG3: u32 = rgb(T_BG3);
 const C_LINE: u32 = rgb(T_LINE);
 const C_LINE_FOCUS: u32 = rgb(T_LINE_FOCUS);
 const C_CARD: u32 = rgb(T_CARD);
-const C_TILE: u32 = rgb(T_TILE);
 const C_BTN: u32 = rgb(T_BTN);
 const C_BTN_HOVER: u32 = rgb(T_BTN_HOVER);
 const C_DIVIDER: u32 = rgb(T_DIVIDER);
@@ -27,17 +26,20 @@ const C_TX3: u32 = rgb(T_TX3);
 const C_WARN: u32 = rgb(T_WARN);
 const C_GLASS_INK: u32 = rgb(T_GLASS_INK);
 const C_TERM_BG: u32 = rgb(T_TERM_BG);
-const C_TERM_TX: u32 = rgb(0xDC_E6_F5);
-const C_TERM_DIM: u32 = rgb(0x7E_8D_A8);
+const C_TERM_TX: u32 = rgb(0xE6_E6_E6);
+const C_TERM_DIM: u32 = rgb(0x9A_9A_9A);
 const C_EDITOR_BG: u32 = rgb(T_EDITOR_BG);
 const C_EDITOR_TX: u32 = rgb(T_EDITOR_INK);
 const C_WHITE: u32 = 0xFFFF_FFFF;
-const C_CLOSE: u32 = rgb(0xFF_5F_57);
-const C_MIN: u32 = rgb(0xFE_BC_2E);
-const C_MAX: u32 = rgb(0x28_C8_40);
-const C_RED_LINE: u32 = rgb(0xE5_48_4D);
-const C_GREEN: u32 = rgb(0x34_D3_99);
-const C_MINT: u32 = rgb(0x7F_F3_E1);
+const C_CAPTION_CLOSE: u32 = rgb(0xC4_2B_1C);
+const C_RED_LINE: u32 = rgb(0xF1_70_7B);
+const C_GREEN: u32 = rgb(0x6C_CC_5A);
+/// Win11 Fluent 二级悬停填充（白 7%）。
+const C_FLUENT_HOVER: u32 = 0x12FF_FFFF;
+/// Win11 Fluent 一级悬停填充（白 10%）。
+const C_FLUENT_HOVER2: u32 = 0x1AFF_FFFF;
+/// Win11 Fluent 细描边（白 8%）。
+const C_FLUENT_STROKE: u32 = 0x14FF_FFFF;
 
 const WALLPAPER_RAW: &[u8; 3_072_000] = include_bytes!("../assets/wallpaper-1280x800.rgb");
 
@@ -487,6 +489,16 @@ fn draw_text_center<T: PixelTarget>(t: &mut T, cx: u16, y: u16, s: &str, color: 
     draw_text(t, cx.saturating_sub(w / 2), y, s, color, scale);
 }
 
+/// Fluent Semibold 近似：16px 位图字体无法换字重，通过 `x+1` 二次半透明描画提高笔画密度。
+fn draw_text_semi<T: PixelTarget>(t: &mut T, x: u16, y: u16, s: &str, color: u32, scale: u16) {
+    draw_text(t, x, y, s, color, scale);
+    let a = (color >> 24) & 0xFF;
+    let base = if a == 0 { 255 } else { a };
+    let second = ((base * 140 / 255) << 24) | (color & 0x00FF_FFFF);
+    draw_text(t, x.saturating_add(1), y, s, second, scale);
+}
+
+
 fn fmt_u32(mut v: u32, out: &mut [u8; 12]) -> &str {
     let mut i = 12usize;
     loop {
@@ -857,6 +869,39 @@ pub(crate) fn blur_backdrop<T: PixelTarget>(t: &mut T, r: Rect, corner: u16) {
     }
 }
 
+/// Win11 Acrylic 颗粒：确定性整数哈希，单像素白/黑微噪点（±3% 以内）。
+/// 只用于玻璃面板圆角蒙版内，部分重绘经 `expand_glass_clip` 扩到整块面板，结果与整帧一致。
+fn acrylic_noise<T: PixelTarget>(t: &mut T, r: Rect, corner: u16) {
+    if r.w.0 < 8 || r.h.0 < 8 {
+        return;
+    }
+    let y0 = r.origin.y.0;
+    let y1 = y0.saturating_add(r.h.0);
+    let mut y = y0;
+    while y < y1 {
+        if let Some((a, b)) = row_span(r, corner, y) {
+            let mut x = a;
+            while x < b {
+                let mut h = (x as u32).wrapping_mul(0x9E37_79B1)
+                    ^ (y as u32).wrapping_mul(0x85EB_CA77);
+                h ^= h >> 13;
+                h = h.wrapping_mul(0xC2B2_AE35);
+                h ^= h >> 16;
+                let n = h & 0xFF;
+                if n < 160 {
+                    let alpha = 2 + (n & 3);
+                    t.blend_span(y, x, x + 1, (alpha << 24) | 0x00FF_FFFF);
+                } else if n > 242 {
+                    let alpha = 2 + (n & 1);
+                    t.blend_span(y, x, x + 1, alpha << 24);
+                }
+                x += 1;
+            }
+        }
+        y += 1;
+    }
+}
+
 fn glass_panel_ex<T: PixelTarget>(
     t: &mut T,
     r: Rect,
@@ -871,9 +916,9 @@ fn glass_panel_ex<T: PixelTarget>(
     }
     blur_backdrop(t, r, corner);
     soft_shadow(t, r, corner, spread, off_y, shadow_alpha);
-    // 玻璃底。
+    // Acrylic 底：中性灰半透明叠在模糊后的壁纸上。
     blend_round(t, r, corner, glass_argb);
-    // 顶部白渐变（#FFFFFF33 → #FFFFFF1A）。
+    // 顶部极轻的提亮渐变（#FFFFFF14 → #FFFFFF06），避免旧版的强玻璃高光。
     let y0 = r.origin.y.0;
     let y1 = y0.saturating_add(r.h.0);
     let hh = r.h.0.max(1) as u32;
@@ -882,32 +927,33 @@ fn glass_panel_ex<T: PixelTarget>(
         if let Some((a, b)) = row_span(r, corner, y) {
             if b > a {
                 let dy = (y - y0) as u32;
-                let alpha = 0x33 - (0x33 - 0x1A) * dy / hh;
+                let alpha = 0x14 - (0x14 - 0x06) * dy / hh;
                 t.blend_span(y, a, b, (alpha << 24) | 0x00FF_FFFF);
             }
         }
         y += 1;
     }
-    // 1px 高光描边 #FFFFFF38。
-    stroke_round(t, r, corner, 1, argb(0x38, 0xFFFFFF), true);
-    // 顶部内高光边：x=corner, y=1, w-2corner，中间亮两侧淡。
+    acrylic_noise(t, r, corner);
+    // 1px 低对比描边（Win11 浮层为 rgba(255,255,255,0.08) 级别）。
+    stroke_round(t, r, corner, 1, argb(0x26, 0xFFFFFF), true);
+    // 顶部内描边只保留中段微亮，不再有强白线。
     if r.h.0 > 3 && r.w.0 > corner * 2 + 4 {
         let x0 = r.origin.x.0 + corner;
         let w = r.w.0 - corner * 2;
         let y = r.origin.y.0 + 1;
         let seg = w / 4;
-        blend_rect(t, rect(x0, y, seg, 1), argb(0x22, 0xFFFFFF));
-        blend_rect(t, rect(x0 + seg, y, w - seg * 2, 1), argb(0x99, 0xFFFFFF));
-        blend_rect(t, rect(x0 + w - seg, y, seg, 1), argb(0x22, 0xFFFFFF));
+        blend_rect(t, rect(x0, y, seg, 1), argb(0x08, 0xFFFFFF));
+        blend_rect(t, rect(x0 + seg, y, w - seg * 2, 1), argb(0x36, 0xFFFFFF));
+        blend_rect(t, rect(x0 + w - seg, y, seg, 1), argb(0x08, 0xFFFFFF));
     }
 }
 
 fn window_shadow<T: PixelTarget>(t: &mut T, wr: Rect, focused: bool) {
-    // 对齐 host-ui window-frame：focused blur60/y22/#000000A6，非聚焦 blur40/y22/#00000066。
+    // Win11 窗口阴影：大半径低对比，聚焦略深、失焦收敛（不再强调彩色外框）。
     let (spread, peak) = if focused {
-        (WIN_SHADOW_SPREAD_FOCUS, 0xA6)
+        (WIN_SHADOW_SPREAD_FOCUS, 0x8C)
     } else {
-        (WIN_SHADOW_SPREAD_REST, 0x66)
+        (WIN_SHADOW_SPREAD_REST, 0x56)
     };
     soft_shadow(t, wr, WINDOW_RADIUS, spread, WIN_SHADOW_OFFSET_Y, peak);
 }
@@ -1079,6 +1125,7 @@ enum Icon {
     CloseGlyph,
     MinGlyph,
     MaxGlyph,
+    RestoreGlyph,
 }
 
 struct Pen {
@@ -1141,6 +1188,112 @@ fn rrect_sd8(px8: i32, py8: i32, x0: i32, y0: i32, x1: i32, y1: i32, rad4: i32) 
         qx.max(0).max(qy.max(0))
     };
     outside + qx.max(qy).min(0) - r2
+}
+
+/// 圆角外缘亚像素抗锯齿：只处理半径 ≤ 8 的四个角块。
+/// `rrect_sd8` 给出解析覆盖率；绘制后把角块内已画前景与事先抓取的背景按覆盖率混合。
+const AA_MAX: u16 = 8;
+
+struct CornerBg {
+    px: [[u32; 64]; 4],
+    mask: [u64; 4],
+}
+
+impl CornerBg {
+    fn empty() -> Self {
+        CornerBg {
+            px: [[0; 64]; 4],
+            mask: [0; 4],
+        }
+    }
+}
+
+fn corner_origins(r: Rect, rad: u16) -> [(u16, u16); 4] {
+    [
+        (r.origin.x.0, r.origin.y.0),
+        (r.origin.x.0 + r.w.0.saturating_sub(rad), r.origin.y.0),
+        (r.origin.x.0, r.origin.y.0 + r.h.0.saturating_sub(rad)),
+        (
+            r.origin.x.0 + r.w.0.saturating_sub(rad),
+            r.origin.y.0 + r.h.0.saturating_sub(rad),
+        ),
+    ]
+}
+
+fn capture_corners<T: PixelTarget>(t: &T, r: Rect, rad: u16) -> CornerBg {
+    let mut bg = CornerBg::empty();
+    if rad == 0 || rad > AA_MAX || r.w.0 < rad * 2 || r.h.0 < rad * 2 {
+        return bg;
+    }
+    let origins = corner_origins(r, rad);
+    let mut c = 0usize;
+    while c < 4 {
+        let (ox, oy) = origins[c];
+        let mut yy = 0u16;
+        while yy < rad {
+            let mut xx = 0u16;
+            while xx < rad {
+                let bit = (yy * AA_MAX + xx) as usize;
+                if let Some(p) = t.read_pixel(ox + xx, oy + yy) {
+                    bg.px[c][bit] = p;
+                    bg.mask[c] |= 1u64 << bit;
+                }
+                xx += 1;
+            }
+            yy += 1;
+        }
+        c += 1;
+    }
+    bg
+}
+
+fn mix_cov(b: u32, f: u32, cov: u32) -> u32 {
+    let inv = 255 - cov;
+    let ch = |sh: u32| -> u32 {
+        (((b >> sh) & 0xFF) * inv + ((f >> sh) & 0xFF) * cov + 127) / 255
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// 用解析覆盖率把角块像素直接混合为「背景 × (1-cov) + 外缘色 × cov」。
+/// 同时覆盖硬蒙版外侧的半覆盖像素，因此圆角弧线两侧都是连续过渡，而不是只软化内侧。
+fn aa_round_corners<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, bg: &CornerBg, edge: u32) {
+    if rad == 0 || rad > AA_MAX || r.w.0 < rad * 2 || r.h.0 < rad * 2 {
+        return;
+    }
+    let edge = 0xFF00_0000 | (edge & 0x00FF_FFFF);
+    let x0q = 4 * r.origin.x.0 as i32;
+    let y0q = 4 * r.origin.y.0 as i32;
+    let x1q = 4 * (r.origin.x.0 as i32 + r.w.0 as i32);
+    let y1q = 4 * (r.origin.y.0 as i32 + r.h.0 as i32);
+    let radq = 4 * rad as i32;
+    let origins = corner_origins(r, rad);
+    let mut c = 0usize;
+    while c < 4 {
+        let (ox, oy) = origins[c];
+        let mut yy = 0u16;
+        while yy < rad {
+            let mut xx = 0u16;
+            while xx < rad {
+                let gx = ox + xx;
+                let gy = oy + yy;
+                let px8 = 8 * gx as i32 + 4;
+                let py8 = 8 * gy as i32 + 4;
+                let cov = cov8(rrect_sd8(px8, py8, x0q, y0q, x1q, y1q, radq)) as u32;
+                let bit = (yy * AA_MAX + xx) as usize;
+                if cov < 255 && ((bg.mask[c] >> bit) & 1) != 0 {
+                    let b = bg.px[c][bit];
+                    let mixed = mix_cov(b, edge, cov);
+                    if mixed != (b & 0x00FF_FFFF) {
+                        t.fill_span(gy, gx, gx + 1, 0xFF00_0000 | mixed);
+                    }
+                }
+                xx += 1;
+            }
+            yy += 1;
+        }
+        c += 1;
+    }
 }
 
 impl Pen {
@@ -1848,14 +2001,16 @@ fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, _blend:
             p.dot(t, 16, 18, 1);
         }
         Icon::Dot => p.dot(t, 12, 12, 2),
+        // Windows 11 caption 字形：10px 视觉尺寸、1px 细笔画。
         Icon::CloseGlyph => {
-            p.ln(t, 8, 8, 16, 16, 2);
-            p.ln(t, 16, 8, 8, 16, 2);
+            p.ln(t, 5, 5, 19, 19, 1);
+            p.ln(t, 19, 5, 5, 19, 1);
         }
-        Icon::MinGlyph => p.ln(t, 7, 12, 17, 12, 2),
-        Icon::MaxGlyph => {
-            p.ln(t, 8, 12, 16, 12, 2);
-            p.ln(t, 12, 8, 12, 16, 2);
+        Icon::MinGlyph => p.ln(t, 5, 12, 19, 12, 1),
+        Icon::MaxGlyph => p.rr(t, 5, 5, 14, 14, 1, true),
+        Icon::RestoreGlyph => {
+            p.rr(t, 8, 5, 10, 10, 1, true);
+            p.rr(t, 5, 8, 10, 10, 1, true);
         }
     }
 }
@@ -1867,6 +2022,43 @@ fn icon_for_desktop(i: usize) -> Icon {
         2 => Icon::Terminal,
         3 => Icon::Trash,
         _ => Icon::FileText,
+    }
+}
+
+/// Win11 风格彩色矢量图标：桌面图标直接浮在壁纸上，不再套统一的深色方块底。
+fn desktop_icon_color(i: usize, d: &Desktop) -> u32 {
+    match i {
+        0 => rgb(0x6C_CB_FF),
+        1 | 4 => rgb(0xFF_C8_57),
+        2 => rgb(0x8F_E0_FF),
+        3 => rgb(0xD6_D6_D6),
+        5 => rgb(0xE8_E8_E8),
+        _ => accent_rgb(d.accent),
+    }
+}
+
+/// 启动器磁贴的 Fluent 彩色图标。
+fn launcher_icon_color(i: usize, d: &Desktop) -> u32 {
+    match i {
+        0 => rgb(0xFF_C8_57),
+        1 => rgb(0x8F_E0_FF),
+        2 => rgb(0x7F_E3_B8),
+        3 => rgb(0xD6_D6_D6),
+        4 => rgb(0x7F_B6_FF),
+        5 => rgb(0x8F_D3_FF),
+        6 => rgb(0xB4_8E_FF),
+        7 => rgb(0x9C_D8_FF),
+        8 => rgb(0xFF_B9_00),
+        9 => rgb(0xFF_8F_A3),
+        10 => rgb(0xC5_C5_C5),
+        11 => rgb(0x6C_C7_FF),
+        12 => rgb(0x7F_D6_A0),
+        13 => rgb(0x60_CD_FF),
+        14 => rgb(0xFF_B9_00),
+        15 => rgb(0xB0_B0_B0),
+        16 => rgb(0x60_CD_FF),
+        17 => rgb(0xC5_C5_C5),
+        _ => accent_rgb(d.accent),
     }
 }
 
@@ -1895,6 +2087,20 @@ fn dock_label(slot: usize) -> &'static str {
         6 => "图片",
         7 => "设置",
         _ => "回收站",
+    }
+}
+
+/// Dock 彩色图标（与启动器同一套 Fluent 调色板；开始按钮跟随强调色）。
+fn dock_icon_color(slot: usize, d: &Desktop) -> u32 {
+    match slot {
+        0 => accent_rgb(d.accent),
+        1 => rgb(0xFF_C8_57),
+        2 => rgb(0x8F_E0_FF),
+        3 => rgb(0x7F_E3_B8),
+        4 => rgb(0x7F_B6_FF),
+        5 => rgb(0x8F_D3_FF),
+        6 => rgb(0xB4_8E_FF),
+        _ => rgb(0xD6_D6_D6),
     }
 }
 
@@ -1994,7 +2200,7 @@ fn paint_wallpaper_rect<T: PixelTarget>(t: &mut T, r: Rect, wp: usize, rad: u16)
 /// 必须迭代到不动点：一块面板的完整矩形可能跨进另一块面板（例如小屏下
 /// widget 第三块与 Dock 重叠），后者若只被裁剪盖住一部分，其模糊会被跳过或读到旧像素。
 fn expand_glass_clip(d: &Desktop, clip: Rect) -> Rect {
-    let mut panels = [rect(0, 0, 0, 0); 7];
+    let mut panels = [rect(0, 0, 0, 0); 20];
     let mut n = 0usize;
     let mut i = 0usize;
     while i < 3 {
@@ -2003,6 +2209,8 @@ fn expand_glass_clip(d: &Desktop, clip: Rect) -> Rect {
         i += 1;
     }
     panels[n] = d.dock_rect();
+    n += 1;
+    panels[n] = d.taskbar_rect();
     n += 1;
     if d.control_open {
         let dy = 1000u16.saturating_sub(d.overlay_progress(d.control_anim)) * 8 / 1000;
@@ -2085,45 +2293,61 @@ fn paint_desktop_icons<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let cell = d.icon_cell_rect(i);
         let hovered = d.hover_is(cell);
         let selected = d.selected_icon == i as i8;
-        // 选中 / 悬停框：宽=格子，高=label_y+17+7，圆角 3。
+        // Win11 桌面图标：无底块，悬停/选中用 4px 圆角半透明高亮包住图标与文字。
         let box_h = d.icon_size.label_y() + 24;
-        let frame = rect(cell.origin.x.0, cell.origin.y.0, cell.w.0, box_h);
+        let frame = rect(
+            cell.origin.x.0 + 3,
+            cell.origin.y.0 + 2,
+            cell.w.0.saturating_sub(6),
+            box_h.saturating_sub(4),
+        );
         if selected {
-            blend_round(t, frame, 3, accent_soft(d.accent));
+            blend_round(t, frame, 4, argb(0x30, accent_rgb(d.accent)));
+            stroke_round(t, frame, 4, 1, argb(0x55, accent_rgb(d.accent)), false);
         } else if hovered {
-            blend_rect(t, frame, argb(0x1F, 0xFFFFFF));
+            blend_round(t, frame, 4, argb(0x18, 0xFFFFFF));
+            stroke_round(t, frame, 4, 1, argb(0x20, 0xFFFFFF), false);
         }
-        // 图标底块 42×42（按档位缩放）bg3 + 1px line，圆角 6。
         let b = d.icon_box_rect(i);
-        let rad = match d.icon_size {
-            IconSize::Small => 6,
-            IconSize::Medium => 7,
-            IconSize::Large => 9,
-        };
-        fill_round(t, b, rad, C_BG3);
-        stroke_round(t, b, rad, 1, C_LINE, false);
-        let gs = match d.icon_size {
-            IconSize::Small => 24,
-            IconSize::Medium => 30,
-            IconSize::Large => 36,
-        };
+        let gs = b.w.0.saturating_sub(6);
         let gr = rect(
-            b.origin.x.0 + b.w.0.saturating_sub(gs) / 2,
+            cell.origin.x.0 + cell.w.0.saturating_sub(gs) / 2,
             b.origin.y.0 + b.h.0.saturating_sub(gs) / 2,
             gs,
             gs,
         );
-        draw_icon(t, gr, icon_for_desktop(i), accent_rgb(d.accent), false);
-        // 标签（单行，12px；当前固定字形 16px 居中）。
-        let ly = cell.origin.y.0 + d.icon_size.label_y();
-        draw_text_center(
+        let icol = desktop_icon_color(i, d);
+        // 1px 下方软投影，让彩色图标在亮/暗壁纸上都有 Win11 的悬浮感。
+        draw_icon(
             t,
-            cell.origin.x.0 + cell.w.0 / 2,
-            ly,
-            ICONS[i].name,
-            C_WHITE,
+            rect(gr.origin.x.0.saturating_add(1), gr.origin.y.0.saturating_add(2), gs, gs),
+            icon_for_desktop(i),
+            argb(0x66, 0x000000),
+            false,
+        );
+        draw_icon(t, gr, icon_for_desktop(i), icol, false);
+        // Win11 桌面标签：白字 + 下方 1px 半透明黑描影，保证壁纸上可读。
+        let ly = cell.origin.y.0 + d.icon_size.label_y();
+        let name = ICONS[i].name;
+        let tw = text_w(name, 1);
+        let lx = (cell.origin.x.0 + cell.w.0 / 2).saturating_sub(tw / 2);
+        draw_text(
+            t,
+            lx.saturating_add(1),
+            ly.saturating_add(1),
+            name,
+            argb(0xB8, 0x000000),
             1,
         );
+        draw_text(
+            t,
+            lx,
+            ly.saturating_add(1),
+            name,
+            argb(0x66, 0x000000),
+            1,
+        );
+        draw_text(t, lx, ly, name, C_WHITE, 1);
         i += 1;
     }
 }
@@ -2142,33 +2366,34 @@ fn widget_value_row<T: PixelTarget>(
     draw_text(t, x, y, label, argb(0xC7, T_GLASS_INK), 1);
     draw_text_right(t, x + w, y, value, C_GLASS_INK, 1);
     let track_y = y + 22;
-    let track = rect(x, track_y, w, 5);
-    blend_round(t, track, 2, argb(0x2E, 0xFFFFFF));
+    let track = rect(x, track_y, w, 4);
+    blend_round(t, track, 2, argb(0x28, 0xFFFFFF));
     let fw = ((w as u32 * frac as u32) / 100).max(4) as u16;
-    round_rect(t, rect(x, track_y, fw.min(w), 5), 2, fill, false);
+    round_rect(t, rect(x, track_y, fw.min(w), 4), 2, fill, false);
 }
 
 fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let glass = argb(0x99, 0x0F1D32);
+    // Win11 小组件：中性 Acrylic（不再带深蓝染色），8px 圆角。
+    let glass = argb(0xBD, 0x1C_1C_1C);
     // 1) 日期与天气 262×128
     let r0 = d.widgets_rect(0);
     glass_panel_ex(
         t,
         r0,
         glass,
-        10,
+        8,
         PANEL_SHADOW_SPREAD,
         PANEL_SHADOW_OFFSET_Y,
-        PANEL_SHADOW_ALPHA,
+        0x60,
     );
     let x = r0.origin.x.0 + 14;
     let w = r0.w.0.saturating_sub(28);
-    draw_text(
+    draw_text_semi(
         t,
         x,
         r0.origin.y.0 + 12,
         "日期与天气",
-        argb(0x9E, T_GLASS_INK),
+        argb(0xCC, T_GLASS_INK),
         1,
     );
     let mut clock = [0u8; 8];
@@ -2195,14 +2420,14 @@ fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
         t,
         r1,
         glass,
-        10,
+        8,
         PANEL_SHADOW_SPREAD,
         PANEL_SHADOW_OFFSET_Y,
-        PANEL_SHADOW_ALPHA,
+        0x60,
     );
     let x = r1.origin.x.0 + 14;
     let w = r1.w.0.saturating_sub(28);
-    draw_text(t, x, r1.origin.y.0 + 12, "系统", argb(0x9E, T_GLASS_INK), 1);
+    draw_text_semi(t, x, r1.origin.y.0 + 12, "系统", argb(0xCC, T_GLASS_INK), 1);
     let y = r1.origin.y.0 + 32;
     let cpu_pct = d.monitor.cpu_now();
     let mut cp = [0u8; 16];
@@ -2210,7 +2435,7 @@ fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut mb = [0u8; 24];
     let mem_s = fmt_mem_gb(d.monitor.mem_used_tenths_gb(), &mut mb);
     widget_value_row(t, x, y, w, "CPU", cpu_s, cpu_pct, accent_rgb(d.accent));
-    widget_value_row(t, x, y + 40, w, "内存", mem_s, d.monitor.mem_now(), 0x34_D3_99);
+    widget_value_row(t, x, y + 40, w, "内存", mem_s, d.monitor.mem_now(), C_GREEN);
     let mut db = [0u8; 28];
     let disk_s = fmt_disk_gb(d.monitor.disk_used_gb(), d.monitor.disk_total_gb(), &mut db);
     widget_value_row(
@@ -2221,7 +2446,7 @@ fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
         "磁盘",
         disk_s,
         d.monitor.disk_used_pct(),
-        0xF5_A5_24,
+        rgb(0xFF_B9_00),
     );
 
     // 3) 今日日程 262×98
@@ -2230,25 +2455,25 @@ fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
         t,
         r2,
         glass,
-        10,
+        8,
         PANEL_SHADOW_SPREAD,
         PANEL_SHADOW_OFFSET_Y,
-        PANEL_SHADOW_ALPHA,
+        0x60,
     );
     let x = r2.origin.x.0 + 14;
     let w = r2.w.0.saturating_sub(28);
-    draw_text(
+    draw_text_semi(
         t,
         x,
         r2.origin.y.0 + 12,
         "今日日程",
-        argb(0x9E, T_GLASS_INK),
+        argb(0xCC, T_GLASS_INK),
         1,
     );
     draw_text(t, x, r2.origin.y.0 + 32, "10:00 设计评审", C_GLASS_INK, 1);
-    draw_text_right(t, x + w, r2.origin.y.0 + 32, "会议室 3", rgb(0x5E_EA_D4), 1);
+    draw_text_right(t, x + w, r2.origin.y.0 + 32, "会议室 3", rgb(0x6C_D8_C4), 1);
     draw_text(t, x, r2.origin.y.0 + 54, "15:30 内核周会", C_GLASS_INK, 1);
-    draw_text_right(t, x + w, r2.origin.y.0 + 54, "线上", rgb(0x93_B4_F0), 1);
+    draw_text_right(t, x + w, r2.origin.y.0 + 54, "线上", rgb(0x8F_B4_E8), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -2263,59 +2488,163 @@ fn window_title(app: App) -> &'static str {
     }
 }
 
-fn paint_window_chrome<T: PixelTarget>(d: &Desktop, t: &mut T, app: App, wr: Rect, focused: bool) {
-    // 红黄绿三点（左上）与整组悬停字形。
-    let hover_dots = d.dots_hover(app);
-    let ys = wr.origin.y.0 + 13;
-    let dot_colors = [C_CLOSE, C_MIN, C_MAX];
-    let glyphs = [Icon::CloseGlyph, Icon::MinGlyph, Icon::MaxGlyph];
-    let mut k = 0usize;
-    while k < 3 {
-        let dx = wr.origin.x.0 + 12 + k as u16 * 20;
-        fill_circle(t, dx + 6, ys + 6, 6, dot_colors[k]);
-        if hover_dots {
-            let gr = rect(dx + 2, ys + 2, 8, 8);
-            let glyph_color = if focused {
-                rgb(0x5A_16_12)
-            } else {
-                rgb(0x4A_16_12)
-            };
-            draw_icon(t, gr, glyphs[k], glyph_color, false);
-        }
-        k += 1;
+fn icon_for_app(app: App) -> Icon {
+    match app {
+        App::Files => Icon::Folder,
+        App::Terminal => Icon::Terminal,
+        App::Settings => Icon::Gear,
+        App::Calculator => Icon::Calculator,
+        App::Editor => Icon::Edit,
+        App::About => Icon::Info,
+        App::Monitor => Icon::Monitor,
+        App::Browser => Icon::Globe,
+        App::Photos => Icon::Image,
     }
-    if !focused {
-        // 非聚焦窗口标题用 tx2。
+}
+
+/// 采样窗口标题栏位置的壁纸色，用于 Win11 Mica 标题栏（壁纸色低比例混入中性底）。
+fn mica_title_color(d: &Desktop, wr: Rect, focused: bool) -> u32 {
+    let (sw, sh) = d.screen();
+    let sx = wr.origin.x.0 as u32 + wr.w.0 as u32 / 2;
+    let sy = wr.origin.y.0 as u32 + 6;
+    let wp = d.wallpaper as usize;
+    let wp_col = if wp == 0 {
+        let rx = (sx * 1280 / sw.max(1) as u32).min(1279) as u16;
+        let ry = (sy * 800 / sh.max(1) as u32).min(799) as u16;
+        raw_pixel(rx, ry)
+    } else {
+        let t = (sy * 1000 / sh.max(1) as u32).min(1000) as u16;
+        grad_color(wallpaper_stops(wp), t)
+    };
+    let pct = if focused { 18 } else { 10 };
+    rgb(mix(T_BG2, wp_col, pct))
+}
+
+/// Windows 11 Mica 标题栏：低对比壁纸染色 + 顶部/底部分隔细线。
+fn paint_titlebar_mica<T: PixelTarget>(
+    d: &Desktop,
+    t: &mut T,
+    wr: Rect,
+    height: u16,
+    focused: bool,
+) {
+    if wr.w.0 <= 2 || height <= 2 {
+        return;
     }
-    if app != App::Files {
-        let title = window_title(app);
-        draw_text_center(
-            t,
-            wr.origin.x.0 + wr.w.0 / 2,
-            wr.origin.y.0 + 11,
-            title,
-            if focused { C_TX } else { C_TX2 },
+    let strip = rect(
+        wr.origin.x.0 + 1,
+        wr.origin.y.0 + 1,
+        wr.w.0.saturating_sub(2),
+        height.saturating_sub(1),
+    );
+    fill_rect(t, strip, mica_title_color(d, wr, focused));
+    blend_rect(
+        t,
+        rect(strip.origin.x.0, strip.origin.y.0, strip.w.0, 1),
+        argb(0x14, 0xFFFFFF),
+    );
+    blend_rect(
+        t,
+        rect(
+            strip.origin.x.0,
+            strip.origin.y.0 + height.saturating_sub(2),
+            strip.w.0,
             1,
+        ),
+        argb(0x10, 0xFFFFFF),
+    );
+}
+
+fn paint_window_chrome<T: PixelTarget>(t: &mut T, app: App, wr: Rect, focused: bool) {
+    if app == App::Files {
+        // Files 使用 Win11 资源管理器式 38px 自定义顶部栏（面包屑 + 搜索），标题在 paint_files 内绘制。
+        return;
+    }
+    let fg = if focused { C_TX } else { C_TX2 };
+    // Windows 11：左对齐 16×16 应用图标 + 半粗体窗口标题；caption 按钮在右上由后置层绘制。
+    let ir = rect(wr.origin.x.0 + 16, wr.origin.y.0 + 8, 16, 16);
+    draw_icon(t, ir, icon_for_app(app), fg, false);
+    draw_text_semi(
+        t,
+        wr.origin.x.0 + 40,
+        wr.origin.y.0 + 8,
+        window_title(app),
+        fg,
+        1,
+    );
+}
+
+/// Windows 11 右上 caption 按钮：最小化 / 最大化或还原 / 关闭（46×32，关闭悬停红 #C42B1C）。
+fn paint_caption_buttons<T: PixelTarget>(d: &Desktop, t: &mut T, app: App, focused: bool) {
+    let maxed = d.wins[app.index()].maximized;
+    let mut slot = 0u8;
+    while slot < 3 {
+        let r = d.caption_btn_rect(app, slot);
+        let hover = d.caption_hover(app, slot);
+        if hover {
+            if slot == 2 {
+                blend_rect(t, r, C_CAPTION_CLOSE);
+            } else {
+                blend_rect(t, r, C_FLUENT_HOVER2);
+            }
+        }
+        let fg = if hover && slot == 2 {
+            C_WHITE
+        } else if focused {
+            C_TX
+        } else {
+            C_TX2
+        };
+        let glyph = match slot {
+            0 => Icon::MinGlyph,
+            1 if maxed => Icon::RestoreGlyph,
+            1 => Icon::MaxGlyph,
+            _ => Icon::CloseGlyph,
+        };
+        let gr = rect(
+            r.origin.x.0 + r.w.0 / 2 - 8,
+            r.origin.y.0 + r.h.0 / 2 - 8,
+            16,
+            16,
         );
+        draw_icon(t, gr, glyph, fg, false);
+        slot += 1;
+    }
+}
+
+fn window_border_color(focused: bool) -> u32 {
+    if focused {
+        rgb(mix(T_BG2, 0xFFFFFF, 18))
+    } else {
+        rgb(mix(T_BG2, 0xFFFFFF, 9))
     }
 }
 
 fn paint_window<T: PixelTarget>(d: &Desktop, t: &mut T, app: App) {
     let wr = d.win_rect(app);
     let focused = d.focus == app.index() as i8;
-    window_shadow(t, wr, focused);
+    let maxed = d.wins[app.index()].maximized;
+    let rad = if maxed { 0 } else { WINDOW_RADIUS };
+    if !maxed {
+        window_shadow(t, wr, focused);
+    }
     let bw = 1u16;
-    let border = if focused { C_LINE_FOCUS } else { C_LINE };
-    fill_round(t, wr, WINDOW_RADIUS, border);
+    // Win11 窗口外框是中性 hairline，不再用整圈高饱和蓝框；聚焦只略微提亮。
+    let border = window_border_color(focused);
+    fill_round(t, wr, rad, border);
     let inner = rect(
         wr.origin.x.0 + bw,
         wr.origin.y.0 + bw,
         wr.w.0.saturating_sub(bw * 2),
         wr.h.0.saturating_sub(bw * 2),
     );
-    fill_round(t, inner, WINDOW_RADIUS - bw, C_BG2);
-    let mut wct = RoundClip::new(t, inner, WINDOW_RADIUS - bw);
-    paint_window_chrome(d, &mut wct, app, wr, focused);
+    let irad = rad.saturating_sub(bw);
+    fill_round(t, inner, irad, C_BG2);
+    let mut wct = RoundClip::new(t, inner, irad);
+    if app != App::Files {
+        paint_titlebar_mica(d, &mut wct, wr, WINDOW_TITLEBAR_H, focused);
+    }
+    paint_window_chrome(&mut wct, app, wr, focused);
     match app {
         App::Files => paint_files(d, &mut wct),
         App::Terminal => paint_terminal(d, &mut wct),
@@ -2327,6 +2656,8 @@ fn paint_window<T: PixelTarget>(d: &Desktop, t: &mut T, app: App) {
         App::Browser => paint_browser(d, &mut wct),
         App::Photos => paint_photos(d, &mut wct),
     }
+    // 后置绘制 caption 按钮：对所有应用（含自绘顶部栏的 Files）始终可见且可点击。
+    paint_caption_buttons(d, &mut wct, app, focused);
 }
 
 fn paint_windows<T: PixelTarget>(d: &Desktop, t: &mut T) {
@@ -2336,7 +2667,12 @@ fn paint_windows<T: PixelTarget>(d: &Desktop, t: &mut T) {
         if let Some(app) = App::from_index(idx) {
             let w = &d.wins[idx];
             if w.open && !w.minimized {
+                let wr = d.win_rect(app);
+                let rad = if w.maximized { 0 } else { WINDOW_RADIUS };
+                let bg = capture_corners(t, wr, rad);
                 paint_window(d, t, app);
+                let focused = d.focus == app.index() as i8;
+                aa_round_corners(t, wr, rad, &bg, window_border_color(focused));
             }
         }
         k += 1;
@@ -2455,8 +2791,10 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         ),
         C_BG2,
     );
+    paint_titlebar_mica(d, t, wr, FILES_TOPBAR_H, d.focus == App::Files.index() as i8);
 
-    // 侧栏分组卡片。
+    // 侧栏分组卡片：Win11 分层表面（#262626），8px 圆角。
+    let layer = rgb(0x26_26_26);
     let group_cards = [
         (wr.origin.y.0 + 38, 190u16),
         (wr.origin.y.0 + 263, 85u16),
@@ -2464,10 +2802,10 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     ];
     for (cy, ch) in group_cards {
         let cr = rect(wr.origin.x.0 + 12, cy, FILES_SIDEBAR_W - 24, ch);
-        fill_round(t, cr, 12, C_CARD);
+        fill_round(t, cr, 8, layer);
     }
-    draw_text(t, wr.origin.x.0 + 18, wr.origin.y.0 + 236, "设备", C_TX3, 1);
-    draw_text(t, wr.origin.x.0 + 18, wr.origin.y.0 + 356, "网络", C_TX3, 1);
+    draw_text_semi(t, wr.origin.x.0 + 18, wr.origin.y.0 + 236, "设备", C_TX3, 1);
+    draw_text_semi(t, wr.origin.x.0 + 18, wr.origin.y.0 + 356, "网络", C_TX3, 1);
 
     let labels = [
         "桌面", "文档", "下载", "图片", "音乐", "系统盘", "U 盘", "网络",
@@ -2487,21 +2825,28 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let rr = d.files_sidebar_rect(i);
         let selected = d.files_sidebar_selected(i);
         let hovered = d.hover_is(rr);
+        // Win11 导航选中态：中性底 + 左侧 3px 强调竖条（不再整行高亮蓝胶囊）。
         if selected {
-            fill_round(t, rr, 8, accent_rgba(d.accent));
+            blend_round(t, rr, 4, C_FLUENT_HOVER);
+            fill_round(
+                t,
+                rect(rr.origin.x.0 + 4, rr.origin.y.0 + 8, 3, 18),
+                1,
+                accent_rgba(d.accent),
+            );
         } else if hovered {
-            fill_round(t, rr, 8, C_TILE);
+            blend_round(t, rr, 4, C_FLUENT_HOVER);
         }
-        let fg = if selected { on_accent(d.accent) } else { C_TX };
-        let ic = if selected { fg } else { C_TX2 };
+        let fg = C_TX;
+        let ic = if selected { accent_rgb(d.accent) } else { C_TX2 };
         draw_icon(
             t,
-            rect(rr.origin.x.0 + 9, rr.origin.y.0 + 8, 18, 18),
+            rect(rr.origin.x.0 + 15, rr.origin.y.0 + 8, 18, 18),
             icons[i],
             ic,
             false,
         );
-        draw_text(t, rr.origin.x.0 + 39, rr.origin.y.0 + 9, labels[i], fg, 1);
+        draw_text(t, rr.origin.x.0 + 43, rr.origin.y.0 + 9, labels[i], fg, 1);
         if i != 4 && i != 7 {
             let line_y = rr.origin.y.0 + rr.h.0;
             fill_rect(
@@ -2529,7 +2874,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         FILES_SIDEBAR_W - 24,
         50,
     );
-    fill_round(t, sb, 12, C_CARD);
+    fill_round(t, sb, 8, layer);
     let sbx = sb.origin.x.0 + 10;
     let sby = sb.origin.y.0 + 8;
     draw_icon(
@@ -2558,9 +2903,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     );
     let knob_x = track_x + (76 * zoom / 100) as u16;
     fill_circle(t, knob_x, track_y + 2, 7, C_WHITE);
-    if d.files_zoom_drag {
-        fill_circle(t, knob_x, track_y + 2, 3, accent_rgb(d.accent));
-    }
+    fill_circle(t, knob_x, track_y + 2, 4, accent_rgb(d.accent));
 
     // 右侧顶部条：面包屑 + 搜索框。
     let top_x = wr.origin.x.0 + FILES_SIDEBAR_W;
@@ -2578,7 +2921,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut tn = 0usize;
     push_bytes(&mut tb, &mut tn, "文件  /  ");
     push_bytes(&mut tb, &mut tn, place_s);
-    draw_text(
+    draw_text_semi(
         t,
         top_x + 36,
         wr.origin.y.0 + 11,
@@ -2590,21 +2933,29 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let sr = d.files_search_rect();
     let s_hover = d.hover_is(sr);
     let s_focus = d.files.search_focus;
-    fill_round(t, sr, 6, C_CARD);
+    fill_round(t, sr, 4, C_BTN);
     stroke_round(
         t,
         sr,
-        6,
+        4,
         1,
         if s_focus {
             C_LINE_FOCUS
         } else if s_hover {
-            accent_rgba(d.accent)
+            argb(0x55, 0xFFFFFF)
         } else {
             C_LINE
         },
         false,
     );
+    if s_focus {
+        fill_round(
+            t,
+            rect(sr.origin.x.0 + 8, sr.origin.y.0 + sr.h.0.saturating_sub(2), sr.w.0.saturating_sub(16), 2),
+            1,
+            accent_rgba(d.accent),
+        );
+    }
     draw_icon(
         t,
         rect(sr.origin.x.0 + 10, sr.origin.y.0 + 6, 14, 14),
@@ -2641,7 +2992,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if d.files.search_len > 0 {
         let cr = d.files_search_clear_rect();
         if d.hover_is(cr) {
-            fill_round(t, cr, 5, C_BTN);
+            fill_round(t, cr, 4, C_BTN_HOVER);
         }
         draw_icon(
             t,
@@ -2652,14 +3003,14 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         );
     }
 
-    // 大内容卡片 radius 14 bg card。
+    // 内容卡片：Win11 分层中性表面，8px 圆角。
     let card = d.files_card_rect();
-    fill_round(t, card, 14, C_CARD);
+    fill_round(t, card, 8, C_CARD);
 
     if d.files.renaming {
         let rb = d.files_rename_bar_rect();
-        fill_round(t, rb, 10, C_BG2);
-        stroke_round(t, rb, 10, 1, C_LINE_FOCUS, false);
+        fill_round(t, rb, 4, C_BG2);
+        stroke_round(t, rb, 4, 1, C_LINE_FOCUS, false);
         draw_text(t, rb.origin.x.0 + 12, rb.origin.y.0 + 9, "重命名", C_TX3, 1);
         let tx = rb.origin.x.0 + 64;
         let cr = d.files_rename_confirm_rect();
@@ -2677,7 +3028,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let cx = (tx + text_w(rs, 1) + 1).min(cr.origin.x.0.saturating_sub(4));
         blend_rect(t, rect(cx, rb.origin.y.0 + 8, 2, 16), accent_rgba(d.accent));
         let ch = d.hover_is(cr);
-        fill_round(t, cr, 6, if ch { accent_rgba(d.accent) } else { C_BTN });
+        fill_round(t, cr, 4, if ch { accent_rgba(d.accent) } else { C_BTN });
         draw_icon(
             t,
             rect(cr.origin.x.0 + 6, cr.origin.y.0 + 3, 14, 14),
@@ -2686,7 +3037,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
             false,
         );
         let xh = d.hover_is(xr);
-        fill_round(t, xr, 6, if xh { C_BTN_HOVER } else { C_BTN });
+        fill_round(t, xr, 4, if xh { C_BTN_HOVER } else { C_BTN });
         draw_icon(
             t,
             rect(xr.origin.x.0 + 7, xr.origin.y.0 + 4, 12, 12),
@@ -2707,20 +3058,16 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
             1 => d.files.can_forward(),
             _ => d.files.can_up(),
         };
-        let bg = if !enabled {
-            C_BG2
-        } else if hov {
-            C_BTN_HOVER
-        } else {
-            C_BTN
-        };
-        fill_round(t, tr, 10, bg);
+        // Win11 命令栏：静止透明，悬停白 7%，4px 圆角（去掉旧版气泡按钮）。
+        if enabled && hov {
+            blend_round(t, tr, 4, C_FLUENT_HOVER);
+        }
         draw_icon(
             t,
             rect(tr.origin.x.0 + 10, tr.origin.y.0 + 8, 16, 16),
             tool_icons[ti],
             if !enabled {
-                C_TX3
+                argb(0x55, C_TX3)
             } else if hov {
                 C_TX
             } else {
@@ -2734,7 +3081,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     fill_rect(
         t,
         rect(ts.origin.x.0 + ts.w.0 + 4, card.origin.y.0 + 16, 1, 24),
-        C_LINE,
+        C_DIVIDER,
     );
     let trash = d.files.is_trash();
     let actions: [(&str, Icon); 3] = if trash {
@@ -2747,18 +3094,11 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let ar = d.files_action_rect(ai);
         let hov = d.hover_is(ar);
         let active = ai == 2 && (d.files.more_open || d.files.menu_open);
-        fill_round(
-            t,
-            ar,
-            10,
-            if active {
-                accent_soft(d.accent)
-            } else if hov {
-                C_BTN_HOVER
-            } else {
-                C_BTN
-            },
-        );
+        if active {
+            blend_round(t, ar, 4, C_FLUENT_HOVER2);
+        } else if hov {
+            blend_round(t, ar, 4, C_FLUENT_HOVER);
+        }
         draw_icon(
             t,
             rect(ar.origin.x.0 + 10, ar.origin.y.0 + 9, 16, 16),
@@ -2779,18 +3119,18 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let pr = d.files_path_rect();
     let p_hover = d.hover_is(pr);
     let p_active = d.files.path_edit;
-    fill_round(t, pr, 10, C_BG2);
+    fill_round(t, pr, 4, C_BTN);
     stroke_round(
         t,
         pr,
-        10,
+        4,
         1,
         if d.files.path_error {
             C_RED_LINE
         } else if p_active {
             C_LINE_FOCUS
         } else if p_hover {
-            accent_rgba(d.accent)
+            argb(0x55, 0xFFFFFF)
         } else {
             C_LINE
         },
@@ -2832,15 +3172,15 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         );
     }
 
-    // 列表表头 40 bg2 radius 10。
+    // 列表表头：4px 圆角、细内分隔。
     let hdr = d.files_colhdr_rect();
-    fill_round(t, hdr, 10, C_BG2);
+    fill_round(t, hdr, 4, C_BG2);
     let visible = d.files.visible_len();
     let sel_count = d.files.selected_count() as usize;
     if d.files.show_checkboxes {
         let cb = rect(hdr.origin.x.0 + 14, hdr.origin.y.0 + 11, 18, 18);
         if visible > 0 && sel_count == visible {
-            fill_round(t, cb, 5, accent_rgba(d.accent));
+            fill_round(t, cb, 3, accent_rgba(d.accent));
             draw_icon(
                 t,
                 rect(cb.origin.x.0 + 2, cb.origin.y.0 + 2, 14, 14),
@@ -2849,7 +3189,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 false,
             );
         } else {
-            stroke_round(t, cb, 5, 2, C_TX3, false);
+            stroke_round(t, cb, 3, 1, C_TX2, false);
         }
     }
     let pc = d.files_col_header_rect(1);
@@ -2921,14 +3261,15 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let hov = d.hover_is(rr);
         let hl = rect(rr.origin.x.0, rr.origin.y.0 + 3, rr.w.0, row_h.saturating_sub(6));
         if selected {
-            blend_round(t, hl, 8, accent_soft(d.accent));
+            blend_round(t, hl, 4, argb(0x22, accent_rgb(d.accent)));
+            stroke_round(t, hl, 4, 1, argb(0x33, accent_rgb(d.accent)), true);
         } else if hov {
-            fill_round(t, hl, 8, C_BG3);
+            blend_round(t, hl, 4, C_FLUENT_HOVER);
         }
         if d.files.show_checkboxes {
             let cb = rect(rr.origin.x.0 + 14, rr.origin.y.0 + row_h.saturating_sub(18) / 2, 18, 18);
             if selected {
-                fill_round(t, cb, 5, accent_rgba(d.accent));
+                fill_round(t, cb, 3, accent_rgba(d.accent));
                 draw_icon(
                     t,
                     rect(cb.origin.x.0 + 2, cb.origin.y.0 + 2, 14, 14),
@@ -2937,7 +3278,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     false,
                 );
             } else {
-                stroke_round(t, cb, 5, 2, C_TX3, false);
+                stroke_round(t, cb, 3, 1, C_TX2, false);
             }
         }
         let (icon, ic_col) = file_kind_visual(e.kind(), d.accent);
@@ -3128,8 +3469,8 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
             MENU_SHADOW_OFFSET_Y,
             MENU_SHADOW_ALPHA,
         );
-        fill_round(t, m, 10, C_BG3);
-        stroke_round(t, m, 10, 1, C_LINE, false);
+        fill_round(t, m, 8, C_BG3);
+        stroke_round(t, m, 8, 1, C_FLUENT_STROKE, true);
         let states = [
             d.files.show_checkboxes,
             d.files.show_extensions,
@@ -3141,12 +3482,12 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let r = d.files_more_item_rect(i);
             let hov = d.hover_is(r);
             if hov {
-                fill_round(t, r, 6, accent_soft(d.accent));
+                blend_round(t, r, 4, C_FLUENT_HOVER);
             }
             draw_text(t, r.origin.x.0 + 10, r.origin.y.0 + 7, FS_MORE_LABELS[i], C_TX, 1);
             let cb = rect(r.origin.x.0 + r.w.0.saturating_sub(26), r.origin.y.0 + 8, 16, 16);
             if states[i] {
-                fill_round(t, cb, 4, accent_rgba(d.accent));
+                fill_round(t, cb, 3, accent_rgba(d.accent));
                 draw_icon(
                     t,
                     rect(cb.origin.x.0 + 2, cb.origin.y.0 + 2, 12, 12),
@@ -3155,7 +3496,7 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     false,
                 );
             } else {
-                stroke_round(t, cb, 4, 1, C_TX3, false);
+                stroke_round(t, cb, 3, 1, C_TX2, false);
             }
             i += 1;
         }
@@ -3170,8 +3511,8 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
             MENU_SHADOW_OFFSET_Y,
             MENU_SHADOW_ALPHA,
         );
-        fill_round(t, m, 10, C_BG3);
-        stroke_round(t, m, 10, 1, C_LINE, false);
+        fill_round(t, m, 8, C_BG3);
+        stroke_round(t, m, 8, 1, C_FLUENT_STROKE, true);
         let trash = d.files.is_trash();
         let labels: &[&str] = if trash {
             &FS_MENU_TRASH_LABELS
@@ -3198,7 +3539,7 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 }
             };
             if hov && enabled {
-                fill_round(t, r, 6, accent_soft(d.accent));
+                blend_round(t, r, 4, C_FLUENT_HOVER);
             }
             draw_text(
                 t,
@@ -3300,15 +3641,26 @@ fn paint_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
 // ---------------------------------------------------------------------------
 
 fn toggle_pill<T: PixelTarget>(t: &mut T, r: Rect, on: bool, accent: u32) {
-    let bg = if on { accent } else { C_BTN };
-    fill_round(t, r, r.h.0 / 2, bg);
+    if on {
+        // 强调色可能是半透明 ARGB，用 round_rect(blend=false) 归一到不透明强调色。
+        round_rect(t, r, r.h.0 / 2, accent, false);
+    } else {
+        fill_round(t, r, r.h.0 / 2, rgb(0x3A_3A3A));
+        stroke_round(t, r, r.h.0 / 2, 1, argb(0x33, 0xFFFFFF), true);
+    }
     let kr = r.h.0.saturating_sub(6);
     let kx = if on {
         r.origin.x.0 + r.w.0.saturating_sub(kr + 3)
     } else {
         r.origin.x.0 + 3
     };
-    fill_circle(t, kx + kr / 2, r.origin.y.0 + r.h.0 / 2, kr / 2, C_WHITE);
+    fill_circle(
+        t,
+        kx + kr / 2,
+        r.origin.y.0 + r.h.0 / 2,
+        kr / 2,
+        if on { C_WHITE } else { C_TX2 },
+    );
 }
 
 fn slider_row<T: PixelTarget>(
@@ -3325,9 +3677,9 @@ fn slider_row<T: PixelTarget>(
     let right = x + w;
     let tx = right.saturating_sub(34 + 8 + track_w);
     let ty = y + 11;
-    fill_round(t, rect(tx, ty, track_w, 4), 2, C_BTN);
+    fill_round(t, rect(tx, ty, track_w, 4), 2, rgb(0x40_4040));
     let fw = ((track_w as u32 * pct as u32) / 100).max(2) as u16;
-    fill_round(t, rect(tx, ty, fw, 4), 2, accent);
+    round_rect(t, rect(tx, ty, fw, 4), 2, accent, false);
     let knob_x = tx + ((track_w.saturating_sub(14)) * pct as u16 / 100);
     fill_circle(t, knob_x + 7, ty + 2, 6, accent);
     fill_circle(t, knob_x + 7, ty + 2, 4, C_WHITE);
@@ -3345,8 +3697,10 @@ fn slider_row<T: PixelTarget>(
     draw_text_right(t, right, y + 5, txt, C_TX2, 1);
 }
 
+// Win11 主题分段控件：4px 外框 + 选中项实心强调色（暗底用近黑文字）。
 fn segmented<T: PixelTarget>(t: &mut T, r: Rect, labels: &[&str], selected: usize, accent: u8) {
-    fill_round(t, r, 9, C_BTN);
+    fill_round(t, r, 4, rgb(0x30_3030));
+    stroke_round(t, r, 4, 1, C_FLUENT_STROKE, true);
     let n = labels.len().max(1) as u16;
     let sw = r.w.0 / n;
     let mut i = 0usize;
@@ -3367,13 +3721,9 @@ fn segmented<T: PixelTarget>(t: &mut T, r: Rect, labels: &[&str], selected: usiz
             )
         };
         let sel = i == selected;
-        round_rect(
-            t,
-            sr,
-            7,
-            if sel { accent_rgba(accent) } else { C_BTN },
-            false,
-        );
+        if sel {
+            round_rect(t, sr, 3, accent_rgba(accent), false);
+        }
         let col = if sel { on_accent(accent) } else { C_TX2 };
         draw_text_center(
             t,
@@ -3391,17 +3741,16 @@ fn settings_header<T: PixelTarget>(t: &mut T, d: &Desktop, icon: Icon, title: &s
     let m = d.settings_main_rect();
     let cy = m.origin.y.0 + 10;
     let cx = d.settings_content_x();
-    let tile = rect(cx, cy + 4, 34, 34);
-    fill_round(t, tile, 9, C_TILE);
+    // Win11 设置页头：无底块小图标 + Semibold 标题 + 次级说明。
     draw_icon(
         t,
-        rect(cx + 7, cy + 11, 20, 20),
+        rect(cx, cy + 7, 20, 20),
         icon,
         accent_rgb(d.accent),
         false,
     );
-    draw_text(t, cx + 46, cy + 2, title, C_TX, 1);
-    draw_text(t, cx + 46, cy + 22, sub, C_TX3, 1);
+    draw_text_semi(t, cx + 30, cy + 4, title, C_TX, 1);
+    draw_text(t, cx + 30, cy + 24, sub, C_TX3, 1);
 }
 
 fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
@@ -3417,9 +3766,10 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
         ),
         C_BG2,
     );
+    let layer = rgb(0x26_2626);
     let sr = d.settings_search_rect();
-    fill_round(t, sr, 9, C_BG3);
-    stroke_round(t, sr, 9, 1, C_LINE, false);
+    fill_round(t, sr, 4, C_BTN);
+    stroke_round(t, sr, 4, 1, C_LINE, false);
     draw_icon(
         t,
         rect(sr.origin.x.0 + 11, sr.origin.y.0 + 9, 16, 16),
@@ -3435,8 +3785,8 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
         C_TX3,
         1,
     );
-    // 分组标签与卡片
-    draw_text(
+    // 分组标签与 Win11 分层卡片。
+    draw_text_semi(
         t,
         w.origin.x.0 + 18,
         w.origin.y.0 + WINDOW_TITLEBAR_H + 55,
@@ -3444,7 +3794,7 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
         C_TX3,
         1,
     );
-    draw_text(
+    draw_text_semi(
         t,
         w.origin.x.0 + 18,
         w.origin.y.0 + WINDOW_TITLEBAR_H + 55 + 112,
@@ -3456,14 +3806,14 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
     fill_round(
         t,
         rect(w.origin.x.0 + 12, top + 83, SETTINGS_SIDEBAR_W - 24, 77),
-        12,
-        C_CARD,
+        8,
+        layer,
     );
     fill_round(
         t,
         rect(w.origin.x.0 + 12, top + 195, SETTINGS_SIDEBAR_W - 24, 42),
-        12,
-        C_CARD,
+        8,
+        layer,
     );
 
     let tabs = [
@@ -3477,20 +3827,26 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let selected = d.settings_tab == i as u8;
         let hov = d.hover_is(r);
         if selected {
-            fill_round(t, r, 8, accent_rgba(d.accent));
+            blend_round(t, r, 4, C_FLUENT_HOVER);
+            fill_round(
+                t,
+                rect(r.origin.x.0 + 3, r.origin.y.0 + 8, 3, 18),
+                1,
+                accent_rgba(d.accent),
+            );
         } else if hov {
-            fill_round(t, r, 8, C_TILE);
+            blend_round(t, r, 4, C_FLUENT_HOVER);
         }
-        let fg = if selected { on_accent(d.accent) } else { C_TX };
-        let ic = if selected { fg } else { C_TX2 };
+        let fg = C_TX;
+        let ic = if selected { accent_rgb(d.accent) } else { C_TX2 };
         draw_icon(
             t,
-            rect(r.origin.x.0 + 9, r.origin.y.0 + 8, 18, 18),
+            rect(r.origin.x.0 + 14, r.origin.y.0 + 8, 18, 18),
             tabs[i].1,
             ic,
             false,
         );
-        draw_text(t, r.origin.x.0 + 38, r.origin.y.0 + 9, tabs[i].0, fg, 1);
+        draw_text(t, r.origin.x.0 + 42, r.origin.y.0 + 9, tabs[i].0, fg, 1);
         i += 1;
     }
 
@@ -3504,15 +3860,8 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let cw = d.settings_content_w();
             // 桌面壁纸 Section
             let s0 = d.settings_wallpaper_section();
-            fill_round(t, s0, 12, C_CARD);
-            draw_text(
-                t,
-                s0.origin.x.0 + 16,
-                s0.origin.y.0 + 14,
-                "桌面壁纸",
-                C_TX,
-                1,
-            );
+            fill_round(t, s0, 8, C_CARD);
+            draw_text_semi(t, s0.origin.x.0 + 16, s0.origin.y.0 + 14, "桌面壁纸", C_TX, 1);
             let mut k = 0usize;
             while k < 6 {
                 let sw = d.settings_swatch_rect(k);
@@ -3529,13 +3878,13 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     sw
                 };
                 if selected {
-                    fill_round(t, sw, 11, accent_rgba(d.accent));
+                    fill_round(t, sw, 4, accent_rgb(d.accent));
                 }
-                paint_wallpaper_rect(t, inner, k, if selected { 9 } else { 10 });
+                paint_wallpaper_rect(t, inner, k, if selected { 2 } else { 4 });
                 if selected {
                     // 壁纸名高亮
                 } else if hov {
-                    stroke_round(t, sw, 10, 1, argb(0x40, 0xFFFFFF), true);
+                    stroke_round(t, sw, 4, 1, argb(0x55, 0xFFFFFF), true);
                 }
                 draw_text_center(
                     t,
@@ -3549,8 +3898,8 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             }
             // 第 7 格“添加图片”
             let add = d.settings_swatch_rect(6);
-            fill_round(t, add, 9, C_BG3);
-            stroke_round(t, add, 9, 1, C_LINE, false);
+            fill_round(t, add, 4, C_BG3);
+            stroke_round(t, add, 4, 1, C_LINE, false);
             draw_icon(
                 t,
                 rect(
@@ -3574,7 +3923,7 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             draw_text(
                 t,
                 s0.origin.x.0 + 16,
-                s0.origin.y.0 + 165,
+                s0.origin.y.0 + 174,
                 "从图片库选择一张图片作为桌面背景",
                 C_TX3,
                 1,
@@ -3582,8 +3931,8 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
 
             // 外观 Section
             let s1 = d.settings_appearance_section();
-            fill_round(t, s1, 12, C_CARD);
-            draw_text(t, s1.origin.x.0 + 16, s1.origin.y.0 + 14, "外观", C_TX, 1);
+            fill_round(t, s1, 8, C_CARD);
+            draw_text_semi(t, s1.origin.x.0 + 16, s1.origin.y.0 + 14, "外观", C_TX, 1);
             draw_text(t, s1.origin.x.0 + 16, s1.origin.y.0 + 53, "主题", C_TX2, 1);
             segmented(
                 t,
@@ -3651,15 +4000,8 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let cy = d.settings_content_origin().1;
             // 桌面图标
             let s0 = rect(cx, cy + 50, cw, 90);
-            fill_round(t, s0, 12, C_CARD);
-            draw_text(
-                t,
-                s0.origin.x.0 + 16,
-                s0.origin.y.0 + 14,
-                "桌面图标",
-                C_TX,
-                1,
-            );
+            fill_round(t, s0, 8, C_CARD);
+            draw_text_semi(t, s0.origin.x.0 + 16, s0.origin.y.0 + 14, "桌面图标", C_TX, 1);
             draw_text(
                 t,
                 s0.origin.x.0 + 16,
@@ -3677,34 +4019,20 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             );
             // 排序方式
             let s1 = rect(cx, cy + 152, cw, 232);
-            fill_round(t, s1, 12, C_CARD);
-            draw_text(
-                t,
-                s1.origin.x.0 + 16,
-                s1.origin.y.0 + 14,
-                "排序方式",
-                C_TX,
-                1,
-            );
+            fill_round(t, s1, 8, C_CARD);
+            draw_text_semi(t, s1.origin.x.0 + 16, s1.origin.y.0 + 14, "排序方式", C_TX, 1);
             let mut i = 0usize;
             while i < 4 {
                 let r = d.settings_sort_rect(i);
                 let selected = d.sort_key.index() as usize == i;
                 let hov = d.hover_is(r);
-                fill_round(
-                    t,
-                    r,
-                    10,
-                    if selected {
-                        C_BG3
-                    } else if hov {
-                        C_TILE
-                    } else {
-                        C_BG2
-                    },
-                );
                 if selected {
-                    stroke_round(t, r, 10, 1, accent_rgba(d.accent), false);
+                    blend_round(t, r, 4, C_FLUENT_HOVER2);
+                } else if hov {
+                    blend_round(t, r, 4, C_FLUENT_HOVER);
+                }
+                if selected {
+                    stroke_round(t, r, 4, 1, argb(0x55, accent_rgb(d.accent)), true);
                 }
                 let radio = rect(r.origin.x.0 + 12, r.origin.y.0 + 11, 16, 16);
                 stroke_circle(
@@ -3761,15 +4089,8 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 ("内存", "2 GB (QEMU)"),
             ];
             let s0 = rect(cx, cy + 50, cw, 46 + 4 * 38 + 10);
-            fill_round(t, s0, 12, C_CARD);
-            draw_text(
-                t,
-                s0.origin.x.0 + 16,
-                s0.origin.y.0 + 14,
-                "设备信息",
-                C_TX,
-                1,
-            );
+            fill_round(t, s0, 8, C_CARD);
+            draw_text_semi(t, s0.origin.x.0 + 16, s0.origin.y.0 + 14, "设备信息", C_TX, 1);
             let mut i = 0usize;
             while i < rows1.len() {
                 let y = s0.origin.y.0 + 46 + i as u16 * 38;
@@ -3785,15 +4106,8 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 i += 1;
             }
             let s1 = rect(cx, s0.origin.y.0 + s0.h.0 + 12, cw, 46 + 3 * 38 + 10);
-            fill_round(t, s1, 12, C_CARD);
-            draw_text(
-                t,
-                s1.origin.x.0 + 16,
-                s1.origin.y.0 + 14,
-                "运行状态",
-                C_TX,
-                1,
-            );
+            fill_round(t, s1, 8, C_CARD);
+            draw_text_semi(t, s1.origin.x.0 + 16, s1.origin.y.0 + 14, "运行状态", C_TX, 1);
             let mut ub = [0u8; 32];
             let un = fmt_uptime(d.uptime_secs, &mut ub);
             let up_s = core::str::from_utf8(&ub[..un]).unwrap_or("运行 --:--:--");
@@ -4659,7 +4973,7 @@ fn paint_photos<T: PixelTarget>(d: &Desktop, t: &mut T) {
 fn tray_button<T: PixelTarget>(d: &Desktop, t: &mut T, r: Rect, icon: Icon, active: bool) {
     let hov = d.hover_is(r);
     if hov || active {
-        fill_round(t, r, 7, C_BG3);
+        blend_round(t, r, 4, if active { C_FLUENT_HOVER2 } else { C_FLUENT_HOVER });
     }
     let col = if active { C_TX } else { C_TX2 };
     draw_icon(
@@ -4674,34 +4988,26 @@ fn tray_button<T: PixelTarget>(d: &Desktop, t: &mut T, r: Rect, icon: Icon, acti
 fn paint_taskbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let (sw, _sh) = d.screen();
     let bar = d.taskbar_rect();
-    blend_rect(t, bar, argb(0xF0, 0x0D_18_2A));
-    fill_rect(t, rect(0, bar.origin.y.0, sw, 1), argb(0x14, 0xFFFFFF));
+    // Win11 任务栏 Acrylic：先模糊壁纸，再盖中性深灰 + 细微颗粒与顶部分隔线。
+    blur_backdrop(t, bar, 0);
+    blend_rect(t, bar, argb(0xE8, 0x1C_1C_1C));
+    acrylic_noise(t, bar, 0);
+    fill_rect(t, rect(0, bar.origin.y.0, sw, 1), argb(0x18, 0xFFFFFF));
     let by = bar.origin.y.0;
 
-    // 左侧：显示桌面（网格）+ 用户胶囊。
+    // 左侧：显示桌面 + 账户（Win11 去胶囊化，仅头像、姓名与角色）。
     let dr = d.taskbar_desktop_rect();
     tray_button(d, t, dr, Icon::Grid, false);
     let ur = d.taskbar_user_rect();
-    let uh = ur;
     if d.hover_is(ur) {
-        fill_round(t, uh, 7, C_BG3);
+        blend_round(t, ur, 4, C_FLUENT_HOVER);
     }
-    // 头像 18 accent + X
-    let av_cx = uh.origin.x.0 + 9 + 9;
-    let av_cy = uh.origin.y.0 + 15;
-    fill_circle(t, av_cx, av_cy, 9, accent_rgba(d.accent));
+    let av_cx = ur.origin.x.0 + 9 + 9;
+    let av_cy = ur.origin.y.0 + 15;
+    fill_circle(t, av_cx, av_cy, 9, accent_rgb(d.accent));
     draw_text(t, av_cx - 4, av_cy - 8, "X", on_accent(d.accent), 1);
-    draw_text(t, uh.origin.x.0 + 34, uh.origin.y.0 + 7, "xiao", C_TX2, 1);
-    let badge = rect(uh.origin.x.0 + 73, uh.origin.y.0 + 7, 54, 17);
-    fill_round(t, badge, 8, C_BG3);
-    draw_text(
-        t,
-        badge.origin.x.0 + 3,
-        badge.origin.y.0 + 1,
-        "管理员",
-        C_TX3,
-        1,
-    );
+    draw_text_semi(t, ur.origin.x.0 + 34, ur.origin.y.0 + 7, "xiao", C_TX, 1);
+    draw_text(t, ur.origin.x.0 + 74, ur.origin.y.0 + 7, "管理员", C_TX3, 1);
 
     // 右侧：控制中心按钮、铃铛、时间、电量等。
     let cc = d.cc_rect();
@@ -4709,7 +5015,7 @@ fn paint_taskbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let time = d.taskbar_time_rect();
     tray_button(d, t, d.taskbar_bell_rect(), Icon::Bell, false);
     let sep_x = d.taskbar_sep_x();
-    fill_rect(t, rect(sep_x, by + 9, 1, 18), C_BG3);
+    fill_rect(t, rect(sep_x, by + 9, 1, 18), C_DIVIDER);
     let pct_r = d.taskbar_pct_rect();
     draw_text_center(t, pct_r.origin.x.0 + 15, by + 10, "82%", C_TX2, 1);
     tray_button(
@@ -4724,7 +5030,7 @@ fn paint_taskbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let ime = d.taskbar_ime_rect();
     draw_text_center(t, ime.origin.x.0 + 14, by + 10, "中", C_TX2, 1);
 
-    // 时间双行：HH:MM（等宽 tx）+ 状态副行（10.5px tx2）。
+    // 时间双行：HH:MM + 状态副行。
     let mut cbuf = [0u8; 8];
     let cn = fmt_clock(d.uptime_secs, &mut cbuf);
     let clock_s = core::str::from_utf8(&cbuf[..cn]).unwrap_or("--:--");
@@ -4738,7 +5044,7 @@ fn paint_taskbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
         } else {
             "未标定"
         },
-        C_TX2,
+        C_TX3,
         1,
     );
 }
@@ -4789,18 +5095,18 @@ fn paint_dock_hover<T: PixelTarget>(d: &Desktop, t: &mut T, slot: usize, btn: Re
     let label = dock_label(slot);
     if dock_active(d, slot) {
         let pr = dock_preview_rect(d, slot).unwrap_or(btn);
-        // 软阴影 + 列表卡片（pop #0B1220F7，1px 聚焦边，圆角 8）。
+        // Win11 预览卡：中性 Acrylic 卡片、低对比 hairline、8px 圆角。
         soft_shadow(t, pr, 8, 16, 6, 0x66);
-        blend_round(t, pr, 8, argb(0xF7, 0x0B_12_20));
-        stroke_round(t, pr, 8, 1, C_LINE_FOCUS, false);
+        blend_round(t, pr, 8, argb(0xF7, 0x2B_2B2B));
+        stroke_round(t, pr, 8, 1, C_FLUENT_STROKE, true);
         draw_icon(
             t,
             rect(pr.origin.x.0 + 10, pr.origin.y.0 + 9, 14, 14),
             icon_for_dock(slot),
-            C_GLASS_INK,
+            dock_icon_color(slot, d),
             false,
         );
-        draw_text(
+        draw_text_semi(
             t,
             pr.origin.x.0 + 30,
             pr.origin.y.0 + 7,
@@ -4814,19 +5120,26 @@ fn paint_dock_hover<T: PixelTarget>(d: &Desktop, t: &mut T, slot: usize, btn: Re
             pr.w.0.saturating_sub(16),
             pr.h.0.saturating_sub(38),
         );
-        blend_round(t, pv, 6, argb(0x4D, 0x000000));
+        blend_round(t, pv, 4, argb(0x99, 0x18_18_18));
         let big = rect(
             pv.origin.x.0 + pv.w.0 / 2 - 28,
             pv.origin.y.0 + pv.h.0 / 2 - 28,
             56,
             56,
         );
-        draw_icon(t, big, icon_for_dock(slot), argb(0x2E, 0xFFFFFF), true);
+        draw_icon(
+            t,
+            rect(big.origin.x.0 + 1, big.origin.y.0 + 2, 56, 56),
+            icon_for_dock(slot),
+            argb(0x55, 0x000000),
+            false,
+        );
+        draw_icon(t, big, icon_for_dock(slot), dock_icon_color(slot, d), true);
     } else {
         let tr = dock_preview_rect(d, slot).unwrap_or(btn);
-        soft_shadow(t, tr, 6, 12, 5, 0x66);
-        blend_round(t, tr, 6, argb(0xF7, 0x0B_12_20));
-        stroke_round(t, tr, 6, 1, C_LINE_FOCUS, false);
+        soft_shadow(t, tr, 4, 12, 5, 0x66);
+        blend_round(t, tr, 4, argb(0xF7, 0x2B_2B2B));
+        stroke_round(t, tr, 4, 1, C_FLUENT_STROKE, true);
         draw_text_center(
             t,
             tr.origin.x.0 + tr.w.0 / 2,
@@ -4840,23 +5153,25 @@ fn paint_dock_hover<T: PixelTarget>(d: &Desktop, t: &mut T, slot: usize, btn: Re
 
 fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let panel = d.dock_rect();
+    let bg = capture_corners(t, panel, 8);
+    // Win11 任务栏式停靠栏：中性 Acrylic + 8px 圆角。
     glass_panel_ex(
         t,
         panel,
-        argb(0x99, 0x0A_14_26),
-        10,
+        argb(0xC7, 0x1C_1C_1C),
+        8,
         PANEL_SHADOW_SPREAD,
         PANEL_SHADOW_OFFSET_Y,
-        PANEL_SHADOW_ALPHA,
+        0x66,
     );
-    // 2 条竖分隔线（7×30 容器内 1px 渐变线，用三段近似）。
+    // 2 条竖分隔线。
     let mut which = 0usize;
     while which < 2 {
         let x = d.dock_sep_x(which) + 3;
         let y = panel.origin.y.0 + 20;
-        blend_rect(t, rect(x, y, 1, 8), argb(0x26, 0xFFFFFF));
-        blend_rect(t, rect(x, y + 8, 1, 14), argb(0x59, 0xFFFFFF));
-        blend_rect(t, rect(x, y + 22, 1, 8), argb(0x26, 0xFFFFFF));
+        blend_rect(t, rect(x, y, 1, 8), argb(0x18, 0xFFFFFF));
+        blend_rect(t, rect(x, y + 8, 1, 14), argb(0x3A, 0xFFFFFF));
+        blend_rect(t, rect(x, y + 22, 1, 8), argb(0x18, 0xFFFFFF));
         which += 1;
     }
     let mut slot = 0usize;
@@ -4867,23 +5182,31 @@ fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let focused = dock_focused(d, slot);
         let hovered = d.hover_is(btn);
         if hovered || (active && focused) {
-            blend_round(t, tile, 6, argb(0x2B, 0xFFFFFF));
+            blend_round(t, tile, 4, C_FLUENT_HOVER2);
         }
         draw_icon(
             t,
-            rect(tile.origin.x.0 + 11, tile.origin.y.0 + 11, 24, 24),
+            rect(tile.origin.x.0 + 11, tile.origin.y.0 + 10, 26, 26),
             icon_for_dock(slot),
-            C_GLASS_INK,
+            argb(0x55, 0x000000),
+            false,
+        );
+        draw_icon(
+            t,
+            rect(tile.origin.x.0 + 10, tile.origin.y.0 + 9, 26, 26),
+            icon_for_dock(slot),
+            dock_icon_color(slot, d),
             false,
         );
         if active {
-            let w = if focused { 14 } else { 8 };
+            // Win11 活动指示条：强调色短横线；未聚焦为 4px 圆点，聚焦 16px。
+            let w = if focused { 16 } else { 4 };
             let ix = tile.origin.x.0 + (46 - w) / 2;
-            let iy = tile.origin.y.0 + 46 - 4 - 2;
+            let iy = tile.origin.y.0 + 46 - 5;
             if focused {
-                fill_round(t, rect(ix, iy, w, 4), 2, C_RED_LINE);
+                fill_round(t, rect(ix, iy, w, 3), 1, accent_rgb(d.accent));
             } else {
-                blend_round(t, rect(ix, iy, w, 4), 2, argb(0x8C, 0xFFFFFF));
+                blend_round(t, rect(ix, iy, w, 3), 1, argb(0xCC, accent_rgb(d.accent)));
             }
         }
         slot += 1;
@@ -4899,6 +5222,7 @@ fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
             s += 1;
         }
     }
+    aa_round_corners(t, panel, 8, &bg, rgb(mix(0x1C_1C1C, 0xFFFFFF, 0x26)));
 }
 
 // ---------------------------------------------------------------------------
@@ -4907,42 +5231,60 @@ fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
 
 fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let dy = 1000u16.saturating_sub(d.overlay_progress(d.launcher_anim)) * 8 / 1000;
+    let p = d.launcher_panel_rect();
+    let bg = if dy == 0 {
+        capture_corners(t, p, 8)
+    } else {
+        CornerBg::empty()
+    };
+    {
     let mut tt = TranslateTarget::new(t, dy);
     let t = &mut tt;
-    let p = d.launcher_panel_rect();
+    // Win11 开始菜单：中性 Acrylic、8px 圆角、搜索框底部强调线。
     glass_panel_ex(
         t,
         p,
-        argb(0xC7, 0x0A_14_26),
-        10,
+        argb(0xDC, 0x1E_1E_1E),
+        8,
         PANEL_SHADOW_SPREAD,
         PANEL_SHADOW_OFFSET_Y,
-        PANEL_SHADOW_ALPHA,
+        0x66,
     );
     let sr = d.launcher_search_rect();
-    blend_round(t, sr, 9, argb(0x1F, 0xFFFFFF));
-    stroke_round(t, sr, 9, 1, argb(0x47, 0xFFFFFF), true);
+    blend_round(t, sr, 4, argb(0x0F, 0xFFFFFF));
+    stroke_round(t, sr, 4, 1, C_FLUENT_STROKE, true);
+    fill_round(
+        t,
+        rect(
+            sr.origin.x.0 + 8,
+            sr.origin.y.0 + sr.h.0.saturating_sub(2),
+            sr.w.0.saturating_sub(16),
+            2,
+        ),
+        1,
+        accent_rgb(d.accent),
+    );
     draw_icon(
         t,
         rect(sr.origin.x.0 + 11, sr.origin.y.0 + 9, 16, 16),
         Icon::Search,
-        C_GLASS_INK,
+        C_TX2,
         false,
     );
     draw_text(
         t,
-        sr.origin.x.0 + 32,
+        sr.origin.x.0 + 34,
         sr.origin.y.0 + 9,
         "搜索应用、文件和设置…",
-        argb(0xC7, T_GLASS_INK),
+        C_TX2,
         1,
     );
-    draw_text(
+    draw_text_semi(
         t,
-        p.origin.x.0 + 16,
+        p.origin.x.0 + 18,
         p.origin.y.0 + 60,
         "所有应用",
-        argb(0xC7, T_GLASS_INK),
+        argb(0xDD, T_GLASS_INK),
         1,
     );
     let mut i = 0usize;
@@ -4950,22 +5292,44 @@ fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let tr = d.launcher_tile_rect(i);
         let hov = d.hover_is(tr);
         if hov {
-            blend_round(t, tr, 8, argb(0x14, 0xFFFFFF));
+            blend_round(
+                t,
+                rect(
+                    tr.origin.x.0 + 8,
+                    tr.origin.y.0 + 4,
+                    tr.w.0.saturating_sub(16),
+                    61,
+                ),
+                4,
+                C_FLUENT_HOVER,
+            );
         }
         let tw = tr.w.0;
-        let bx = tr.origin.x.0 + tw.saturating_sub(42) / 2;
-        let by = tr.origin.y.0 + 6;
-        let br = rect(bx, by, 42, 42);
-        // 图标块：线性渐变 #FFFFFF40→#FFFFFF12 + 1px #FFFFFF47，圆角 10。
-        blend_round(t, br, 10, argb(0x26, 0xFFFFFF));
-        // 顶部略亮（用顶部 2/3 叠加一层薄白）。
-        blend_round(t, rect(bx + 1, by + 1, 40, 20), 9, argb(0x10, 0xFFFFFF));
-        stroke_round(t, br, 10, 1, argb(0x47, 0xFFFFFF), true);
+        // Win11 开始菜单磁贴：彩色图标直接放置在 Acrylic 面板上，无方形底块/描边。
+        let gs = 36u16;
+        let gr = rect(
+            tr.origin.x.0 + tw.saturating_sub(gs) / 2,
+            tr.origin.y.0 + 8,
+            gs,
+            gs,
+        );
         draw_icon(
             t,
-            rect(bx + 10, by + 10, 22, 22),
+            rect(
+                gr.origin.x.0.saturating_add(1),
+                gr.origin.y.0.saturating_add(1),
+                gs,
+                gs,
+            ),
             icon_for_launcher(i),
-            C_GLASS_INK,
+            argb(0x55, 0x000000),
+            false,
+        );
+        draw_icon(
+            t,
+            gr,
+            icon_for_launcher(i),
+            launcher_icon_color(i, d),
             false,
         );
         draw_text_center(
@@ -4984,26 +5348,19 @@ fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
     blend_rect(
         t,
         rect(p.origin.x.0 + 16, sep_y, p.w.0.saturating_sub(32), 1),
-        argb(0x2E, 0xFFFFFF),
+        argb(0x22, 0xFFFFFF),
     );
     // 账户
     let av_cx = p.origin.x.0 + 16 + 14;
     let av_cy = pr.origin.y.0 + 16;
-    fill_circle(t, av_cx, av_cy, 14, accent_rgba(d.accent));
+    fill_circle(t, av_cx, av_cy, 14, accent_rgb(d.accent));
     draw_text(t, av_cx - 4, av_cy - 8, "X", on_accent(d.accent), 1);
-    draw_text(t, av_cx + 22, av_cy - 8, "xiao", C_GLASS_INK, 1);
-    // 电源按钮 32×32
+    draw_text_semi(t, av_cx + 22, av_cy - 8, "xiao", C_GLASS_INK, 1);
+    // 电源按钮 32×32：静止透明、悬停白 7%（Win11 方式）。
     let hov = d.hover_is(pr);
-    blend_round(
-        t,
-        pr,
-        8,
-        if hov {
-            argb(0x2E, 0xFFFFFF)
-        } else {
-            argb(0x1F, 0xFFFFFF)
-        },
-    );
+    if hov {
+        blend_round(t, pr, 4, C_FLUENT_HOVER);
+    }
     draw_icon(
         t,
         rect(pr.origin.x.0 + 7, pr.origin.y.0 + 7, 18, 18),
@@ -5011,22 +5368,35 @@ fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
         C_GLASS_INK,
         false,
     );
+    }
+    if dy == 0 {
+        aa_round_corners(t, p, 8, &bg, rgb(mix(0x1E_1E1E, 0xFFFFFF, 0x26)));
+    }
 }
 
 fn paint_control_center<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let dy = 1000u16.saturating_sub(d.overlay_progress(d.control_anim)) * 8 / 1000;
+    let p = d.control_panel_rect();
+    let bg = if dy == 0 {
+        capture_corners(t, p, 8)
+    } else {
+        CornerBg::empty()
+    };
+    {
     let mut tt = TranslateTarget::new(t, dy);
     let t = &mut tt;
-    let p = d.control_panel_rect();
+    // Win11 快捷设置：中性 Acrylic 面板 + 4px 圆角磁贴；开启态为实心强调色 + 近黑文字。
     glass_panel_ex(
         t,
         p,
-        argb(0xC7, 0x0A_14_26),
-        10,
+        argb(0xDC, 0x1E_1E_1E),
+        8,
         PANEL_SHADOW_SPREAD,
         PANEL_SHADOW_OFFSET_Y,
-        PANEL_SHADOW_ALPHA,
+        0x66,
     );
+    let accent_fill = accent_rgb(d.accent);
+    let accent_dark = rgb(ACCENT_DARKS[(d.accent as usize) % 4]);
     let icons = [Icon::Wifi, Icon::Bluetooth, Icon::Airplane, Icon::Moon];
     let names = ["Wi-Fi", "蓝牙", "飞行模式", "勿扰"];
     let details_on = ["Aurora-5G", "已开启", "已开启", "已开启"];
@@ -5037,43 +5407,34 @@ fn paint_control_center<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let on = d.control_flags[i];
         let hov = d.hover_is(r);
         if on {
-            blend_round(t, r, 9, accent_soft(d.accent));
-            stroke_round(t, r, 9, 1, accent_rgba(d.accent), false);
+            fill_round(t, r, 4, if hov { accent_dark } else { accent_fill });
+        } else if hov {
+            blend_round(t, r, 4, C_FLUENT_HOVER2);
+            stroke_round(t, r, 4, 1, C_FLUENT_STROKE, true);
         } else {
-            blend_round(
-                t,
-                r,
-                9,
-                if hov {
-                    argb(0x2E, 0xFFFFFF)
-                } else {
-                    argb(0x1F, 0xFFFFFF)
-                },
-            );
-            stroke_round(t, r, 9, 1, argb(0x47, 0xFFFFFF), true);
+            blend_round(t, r, 4, C_FLUENT_HOVER);
+            stroke_round(t, r, 4, 1, C_FLUENT_STROKE, true);
         }
-        let ic_col = if on { C_MINT } else { rgb(0xDC_E6_F5) };
+        let fg = if on { on_accent(d.accent) } else { C_GLASS_INK };
+        let sub = if on {
+            argb(0x99, 0x0A0A0A)
+        } else {
+            argb(0xC7, T_GLASS_INK)
+        };
         draw_icon(
             t,
             rect(r.origin.x.0 + 12, r.origin.y.0 + 13, 18, 18),
             icons[i],
-            ic_col,
+            fg,
             false,
         );
-        draw_text(
-            t,
-            r.origin.x.0 + 40,
-            r.origin.y.0 + 9,
-            names[i],
-            C_GLASS_INK,
-            1,
-        );
+        draw_text(t, r.origin.x.0 + 40, r.origin.y.0 + 9, names[i], fg, 1);
         draw_text(
             t,
             r.origin.x.0 + 40,
             r.origin.y.0 + 29,
             if on { details_on[i] } else { details_off[i] },
-            argb(0xB0, T_GLASS_INK),
+            sub,
             1,
         );
         i += 1;
@@ -5100,10 +5461,10 @@ fn paint_control_center<T: PixelTarget>(d: &Desktop, t: &mut T) {
             argb(0x38, T_BTN & 0xFFFFFF),
         );
         let fw = ((sr.w.0 as u32 * pct as u32) / 100).max(3) as u16;
-        fill_round(t, rect(sr.origin.x.0, ty, fw, 4), 2, accent_rgba(d.accent));
+        round_rect(t, rect(sr.origin.x.0, ty, fw, 4), 2, accent_fill, false);
         let knob_x = sr.origin.x.0 + ((sr.w.0.saturating_sub(14)) * pct as u16 / 100);
-        fill_circle(t, knob_x + 7, y + 11, 7, accent_rgba(d.accent));
-        fill_circle(t, knob_x + 7, y + 11, 5, rgb(0xF4_F8_FF));
+        fill_circle(t, knob_x + 7, y + 11, 7, accent_fill);
+        fill_circle(t, knob_x + 7, y + 11, 4, rgb(0xF4_FA_FF));
         s += 1;
     }
     // 电池行
@@ -5123,24 +5484,35 @@ fn paint_control_center<T: PixelTarget>(d: &Desktop, t: &mut T) {
         argb(0xC7, T_GLASS_INK),
         1,
     );
+    }
+    if dy == 0 {
+        aa_round_corners(t, p, 8, &bg, rgb(mix(0x1E_1E1E, 0xFFFFFF, 0x26)));
+    }
 }
 
 fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let dy = 1000u16.saturating_sub(d.overlay_progress(d.ctx_anim)) * 6 / 1000;
-    let mut tt = TranslateTarget::new(t, dy);
-    let t = &mut tt;
     let r = d.ctx_rect();
     if r.w.0 == 0 {
         return;
     }
+    let bg = if dy == 0 {
+        capture_corners(t, r, 8)
+    } else {
+        CornerBg::empty()
+    };
+    {
+    let mut tt = TranslateTarget::new(t, dy);
+    let t = &mut tt;
+    // Win11 右键 Acrylic 菜单：8px 圆角、hairline、悬停白 7%（不再用整行蓝色胶囊）。
     glass_panel_ex(
         t,
         r,
-        argb(0x66, 0x0A_14_26),
-        10,
+        argb(0xE8, 0x20_2020),
+        8,
         MENU_SHADOW_SPREAD,
         MENU_SHADOW_OFFSET_Y,
-        MENU_SHADOW_ALPHA,
+        0x66,
     );
     let items = d.ctx_items();
     let is_icon = d.ctx.target == CTX_TARGET_ICON;
@@ -5149,7 +5521,7 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let ir = d.ctx_item_rect(i);
         let hov = d.hover_is(ir);
         if hov {
-            blend_round(t, ir, 6, accent_soft(d.accent));
+            blend_round(t, ir, 4, C_FLUENT_HOVER);
         }
         let danger = is_icon && i == 3;
         let col = if danger { C_WARN } else { C_GLASS_INK };
@@ -5178,8 +5550,12 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
         blend_rect(
             t,
             rect(r.origin.x.0 + 10, y, r.w.0.saturating_sub(20), 1),
-            argb(0x2E, 0xFFFFFF),
+            argb(0x24, 0xFFFFFF),
         );
+    }
+    }
+    if dy == 0 {
+        aa_round_corners(t, r, 8, &bg, rgb(mix(0x20_2020, 0xFFFFFF, 0x26)));
     }
 }
 
@@ -5217,5 +5593,64 @@ fn draw_cursor<T: PixelTarget>(t: &mut T, x: u16, y: u16) {
             C_WHITE,
         );
         r += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aui_render::MemoryTarget;
+
+    #[test]
+    fn round_corner_aa_blends_partial_coverage_and_skips_full_ones() {
+        let w = 32u16;
+        let h = 32u16;
+        let r = rect(4, 4, 24, 24);
+        let border = rgb(0x48_4848);
+        let mut buf = vec![0xFF00_0000u32; w as usize * h as usize];
+        {
+            let mut mt = MemoryTarget::new(&mut buf, w, h, w as usize);
+            let bg = capture_corners(&mt, r, 8);
+            fill_round(&mut mt, r, 8, border);
+            aa_round_corners(&mut mt, r, 8, &bg, border);
+        }
+        let at = |x: u16, y: u16| buf[(y * w + x) as usize];
+        // 圆角外接矩形角点完全在圆弧外：保持背景色。
+        assert_eq!(at(4, 4), 0xFF00_0000);
+        // 圆弧边界像素获得 0<cov<255 的解析覆盖率：既不是纯背景也不是纯边框色。
+        let mut partial = 0usize;
+        let mut y = 4u16;
+        while y < 12 {
+            let mut x = 4u16;
+            while x < 12 {
+                let p = at(x, y);
+                if p != 0xFF00_0000 && p != (0xFF00_0000 | (border & 0x00FF_FFFF)) {
+                    partial += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        assert!(partial >= 6, "corner arc should have AA blend pixels, got {partial}");
+        // 负样本：不调用 AA 时同一个 8×8 角块只有硬边两色（变异证红）。
+        let mut hard = vec![0xFF00_0000u32; w as usize * h as usize];
+        {
+            let mut mt = MemoryTarget::new(&mut hard, w, h, w as usize);
+            fill_round(&mut mt, r, 8, border);
+        }
+        let mut hard_partial = 0usize;
+        let mut y = 4u16;
+        while y < 12 {
+            let mut x = 4u16;
+            while x < 12 {
+                let p = hard[(y * w + x) as usize];
+                if p != 0xFF00_0000 && p != (0xFF00_0000 | (border & 0x00FF_FFFF)) {
+                    hard_partial += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        assert_eq!(hard_partial, 0, "hard corner must have no intermediate pixels");
     }
 }

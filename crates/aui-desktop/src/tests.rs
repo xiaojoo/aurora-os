@@ -8,9 +8,10 @@ use crate::apps::{
 };
 use crate::{
     fmt_clock, fmt_uptime, mix, rect, rgb, App, Desktop, FilesState, MonitorState, Update, ACCENTS,
-    ACCENT_NAMES, APP_COUNT, BAR_H, CALC_KEYS, CONTROL_H, CONTROL_W, CTX_H, CTX_W, DOCK_SLOTS,
-    DOCK_TRASH_SLOT, DOCK_W, FS_SORT_DATE, LAUNCHER_H, LAUNCHER_TILES, LAUNCHER_W, MON_SORT_CPU,
-    MON_SORT_NAME, WALLPAPER_COUNT, WALLPAPER_NAMES, WIDGET_W,
+    ACCENT_NAMES, APP_COUNT, BAR_H, CALC_KEYS, CAPTION_H, CAPTION_W, CONTROL_H, CONTROL_W,
+    CTX_H, CTX_W, DOCK_SLOTS, DOCK_TRASH_SLOT, DOCK_W, FS_SORT_DATE, LAUNCHER_H, LAUNCHER_TILES,
+    LAUNCHER_W, MON_SORT_CPU, MON_SORT_NAME, WALLPAPER_COUNT, WALLPAPER_NAMES, WIDGET_W,
+    WINDOW_TITLEBAR_H,
 };
 
 fn screen() -> Desktop {
@@ -131,14 +132,14 @@ fn theme_tokens_and_palette_match_host_ui() {
         WALLPAPER_NAMES,
         ["极光", "黄昏", "深海", "森林", "夜空", "沙丘"]
     );
-    assert_eq!(ACCENT_NAMES, ["靛蓝", "蓝", "琥珀", "紫"]);
-    assert_eq!(ACCENTS, [0x3D5AFE, 0x60A5FA, 0xF5A524, 0xA78BFA]);
+    assert_eq!(ACCENT_NAMES, ["默认蓝", "天蓝", "琥珀", "紫"]);
+    assert_eq!(ACCENTS, [0x4CC2FF, 0x60CDFF, 0xFFB900, 0xB48EFF]);
     assert_eq!(rgb(0x123456), 0xFF123456);
     assert_eq!(crate::argb(0x80, 0xFFFFFF), 0x80FFFFFF);
     assert_eq!(mix(0x000000, 0xFFFFFF, 50), 0x808080);
-    assert_eq!(crate::accent_soft(0), 0x293D5AFE);
-    assert_eq!(crate::on_accent(1), rgb(0x0B1220));
-    assert_eq!(crate::T_GLASS_INK, 0xF2F7FF);
+    assert_eq!(crate::accent_soft(0), 0x294CC2FF);
+    assert_eq!(crate::on_accent(1), rgb(0x0A0A0A));
+    assert_eq!(crate::T_GLASS_INK, 0xFFFFFF);
     assert_eq!(crate::DOCK_W, 578);
     assert_eq!(crate::DOCK_H, 70);
 }
@@ -336,16 +337,18 @@ fn dock_hover_preview_and_tooltip_rects() {
 }
 
 #[test]
-fn window_dots_hover_and_close_min_max() {
+fn window_caption_hover_and_close_min_max() {
     let mut d = screen();
     let fw = d.win_rect(App::Files);
-    // 聚焦窗口标题栏左侧三点区域 → 显示字形。
-    d.on_pointer_move(fw.origin.x.0 + 20, fw.origin.y.0 + 19, false);
-    assert!(d.dots_hover(App::Files));
-    d.on_pointer_move(fw.origin.x.0 + 300, fw.origin.y.0 + 19, false);
-    assert!(!d.dots_hover(App::Files));
-    // 点击关闭按钮（x+8..26, y+8..34）。
+    // 右上 caption 按钮：关闭按钮悬停高亮，标题栏其它位置不高亮。
     let (cx, cy) = center(d.close_rect(App::Files));
+    assert_eq!(cx, fw.origin.x.0 + fw.w.0 - CAPTION_W / 2);
+    assert_eq!(cy, fw.origin.y.0 + CAPTION_H / 2);
+    d.on_pointer_move(cx, cy, false);
+    assert!(d.caption_hover(App::Files, 2));
+    d.on_pointer_move(fw.origin.x.0 + 300, fw.origin.y.0 + 19, false);
+    assert!(!d.caption_hover(App::Files, 2));
+    // 点击关闭按钮。
     d.on_click(cx, cy);
     assert!(!d.wins[App::Files.index()].open);
     assert_eq!(d.focused_app(), Some(App::Terminal));
@@ -356,7 +359,7 @@ fn window_dots_hover_and_close_min_max() {
     d.on_click(mx, my);
     assert!(d.wins[App::Terminal.index()].minimized);
     assert_eq!(d.focused_app(), None);
-    // 通过 Dock 恢复终端并点最大化按钮（左上三点第三个）。
+    // 通过 Dock 恢复终端并点最大化按钮，再点还原。
     open_via_dock(&mut d, App::Terminal);
     assert_eq!(d.focused_app(), Some(App::Terminal));
     let (mx, my) = center(d.max_btn_rect(App::Terminal));
@@ -651,7 +654,7 @@ fn settings_geometry_tabs_and_controls() {
     let sr = d.settings_search_rect();
     assert_eq!(
         (sr.origin.x.0, sr.origin.y.0, sr.w.0, sr.h.0),
-        (w.origin.x.0 + 12, w.origin.y.0 + 48, 244, 34)
+        (w.origin.x.0 + 12, w.origin.y.0 + WINDOW_TITLEBAR_H + 10, 244, 34)
     );
     // 外观页：4 列壁纸网格（6 壁纸 + 第 7 格添加图片）。
     let sw0 = d.settings_swatch_rect(0);
@@ -1015,25 +1018,25 @@ fn render_wallpaper_shadow_and_focus_border_anchors() {
     let corner = px(&buf, 2, 2, w);
     assert_eq!(corner >> 24, 0xFF);
     assert_ne!(corner & 0xFFFFFF, 0x070A11);
-    // 聚焦 Files 窗口外框 1px = line-focus #3D5AFE（顶点避开圆角，取 x+100 顶层边）。
+    // 聚焦 Files 窗口外框 1px = 中性 hairline（T_BG2 混白 18% → #484848）。
     let fw = d.win_rect(App::Files);
     assert_eq!(
         px(&buf, fw.origin.x.0 + 100, fw.origin.y.0, w),
-        rgb(0x3D5AFE)
+        rgb(0x484848)
     );
-    // 聚焦 Terminal 后：Terminal 外框 = line-focus，Files 退为 line #232A38。
+    // 聚焦 Terminal 后：Terminal 外框保持中性 hairline，Files 失焦退为混白 9% → #343434。
     let mut d2 = d;
     open_via_dock(&mut d2, App::Terminal);
     let buf2 = render_full(&d2);
     let tw = d2.win_rect(App::Terminal);
     assert_eq!(
         px(&buf2, tw.origin.x.0 + 100, tw.origin.y.0, w),
-        rgb(0x3D5AFE)
+        rgb(0x484848)
     );
     let fw = d2.win_rect(App::Files);
     assert_eq!(
         px(&buf2, fw.origin.x.0 + 100, fw.origin.y.0, w),
-        rgb(0x232A38)
+        rgb(0x343434)
     );
     // 任务栏在底部 36px 且半透明 #0D182AF0 叠在壁纸上（不是纯色）。
     let bar_y = h - BAR_H;

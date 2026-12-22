@@ -1106,3 +1106,14 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **读数**：`aui-desktop` 宿主测试 **40 passed**（新增 `scaled_text_bilinear_has_no_edge_ghost_and_keeps_gradient`、`glass_backdrop_blur_smooths_sharp_boundary_and_respects_rounding`），`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；QEMU/OVMF/KVM 8 张截图（`desk802-01..08.png`）复验 Dock/启动器/右键菜单背景模糊、Widgets 磨砂玻璃、关闭无鬼影与时钟 AA。
 - **诚实边界**：盒式模糊为近高斯非精确卷积，面板边缘 clamp 采样未读面板外一圈；部分重绘会按不动点扩张面板区域，未做背板缓存/分块调度；文字仍 4bit 位图双线性，无矢量字体；QEMU 仅 1280×800 稳定态，默认档 ktests/全量矩阵/Miri/真机/签名未验证；AOCI 索引未更新（MCP 不可用）。
 - **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802（本轮）。
+
+## 附：ADR-803 Fluent 2 / Windows 11 视觉重做与圆角解析抗锯齿（2026-12-23）
+
+> 本条为最新实现快照；权威读数见 ADR-803 与 `BACKLOG.md`。
+
+- **主题与窗口壳**：Fluent 2 中性深灰表面（`#202020` 基底、`#2C2C2C/#2B2B2B` 分层、`#2D2D2D` 控件、三级文字白/`#C5C5C5`/`#8A8A8A`），默认强调色 `#4CC2FF`；窗口圆角 8px、标题栏 32px、聚焦/失焦 hairline `#484848/#343434`、左对齐图标+标题、右上 46×32 caption 按钮（关闭悬停 `#C42B1C`）、标题栏壁纸混色近似 Mica。
+- **材质与控件**：保留背景模糊并改中性 Acrylic 底 + 低强度 `acrylic_noise` 颗粒；桌面图标彩色无底 + 下方投影，Dock 彩色图标/强调色活动线/彩色预览卡，启动器 Win11 开始菜单式搜索下划线 + 18 个彩色无框图标，控制中心强调色实心磁贴，右键菜单中性悬停；Files/Settings 导航改中性底+3px 强调竖条，控件/卡片 Fluent 圆角。
+- **圆角解析 AA**：`capture_corners` 按像素抓取角块背景，`aa_round_corners` 用 `rrect_sd8`/`cov8` 将 `bg×(1-cov)+edge×cov` 写回（覆盖硬蒙版外侧半覆盖像素）；按像素 mask 支持局部脏区逐像素一致，不扩张 `render` 裁剪；弹层平移动画期间跳过。
+- **读数**：`aui-desktop` 宿主测试 **41 passed**（新增 `round_corner_aa_blends_partial_coverage_and_skips_full_ones` 含硬边负样本），`aui-core` **105 passed**、`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,165,624 B、ISO 47,128,576 B，QEMU/OVMF/KVM 9 张截图（`desk803-01..09.png`）复验。
+- **边界**：无 GPU/合成器，不宣称与 Win11 逐像素等价；文字仍 4bit 位图；Mica/Acrylic 为整数近似；AA 只覆盖半径 ≤8 四角；Dock+底部状态栏混合布局未重构；默认档 ktests/全量矩阵/Miri/真机/签名未复跑。
+- **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803（本轮）。

@@ -60,33 +60,32 @@ pub const fn mix(a: u32, b: u32, pct: u16) -> u32 {
     (r << 16) | (g << 8) | bl
 }
 
-// 主题 token（24 位，与 host-ui 深色主题同值）。
-pub(crate) const T_BG0: u32 = 0x07_0A_11;
-pub(crate) const T_BG1: u32 = 0x0E_12_1A;
-pub(crate) const T_BG2: u32 = 0x12_17_22;
-pub(crate) const T_BG3: u32 = 0x1B_22_30;
-pub(crate) const T_LINE: u32 = 0x23_2A_38;
-pub(crate) const T_LINE_FOCUS: u32 = 0x3D_5A_FE;
-pub(crate) const T_CARD: u32 = 0x17_1D_29;
-pub(crate) const T_TILE: u32 = 0x23_2B_3A;
-pub(crate) const T_DIVIDER: u32 = 0x20_26_34;
-pub(crate) const T_BTN: u32 = 0x23_2B_3A;
-pub(crate) const T_BTN_HOVER: u32 = 0x2C_35_47;
-pub(crate) const T_TX: u32 = 0xED_F1_F8;
-pub(crate) const T_TX2: u32 = 0x9A_A5_B8;
-pub(crate) const T_TX3: u32 = 0x6B_76_86;
-pub(crate) const T_WARN: u32 = 0xF5_A5_24;
-pub(crate) const T_GLASS_INK: u32 = 0xF2_F7_FF;
-pub(crate) const T_TERM_BG: u32 = 0x05_09_12;
-pub(crate) const T_EDITOR_BG: u32 = 0x0A_10_20;
-pub(crate) const T_EDITOR_INK: u32 = 0xDC_E6_F5;
+// Fluent 2 / Windows 11 深色主题 token（中性灰表面 + 轻量强调色）。
+pub(crate) const T_BG0: u32 = 0x0C_0C_0C;
+pub(crate) const T_BG1: u32 = 0x18_18_18;
+pub(crate) const T_BG2: u32 = 0x20_20_20;
+pub(crate) const T_BG3: u32 = 0x2C_2C_2C;
+pub(crate) const T_LINE: u32 = 0x3A_3A_3A;
+pub(crate) const T_LINE_FOCUS: u32 = 0x4C_C2_FF;
+pub(crate) const T_CARD: u32 = 0x2B_2B_2B;
+pub(crate) const T_DIVIDER: u32 = 0x33_33_33;
+pub(crate) const T_BTN: u32 = 0x2D_2D_2D;
+pub(crate) const T_BTN_HOVER: u32 = 0x38_38_38;
+pub(crate) const T_TX: u32 = 0xFF_FF_FF;
+pub(crate) const T_TX2: u32 = 0xC5_C5_C5;
+pub(crate) const T_TX3: u32 = 0x8A_8A_8A;
+pub(crate) const T_WARN: u32 = 0xFF_99_A4;
+pub(crate) const T_GLASS_INK: u32 = 0xFF_FF_FF;
+pub(crate) const T_TERM_BG: u32 = 0x0C_0C_0C;
+pub(crate) const T_EDITOR_BG: u32 = 0x1E_1E_1E;
+pub(crate) const T_EDITOR_INK: u32 = 0xD4_D4_D4;
 
-/// 强调色 24 位值（host-ui `accent` 0..3，深色主题）。
-pub const ACCENTS: [u32; 4] = [0x3D_5A_FE, 0x60_A5_FA, 0xF5_A5_24, 0xA7_8B_FA];
+/// 强调色 24 位值（Windows 11 深色默认蓝及同系 Fluent 强调色）。
+pub const ACCENTS: [u32; 4] = [0x4C_C2_FF, 0x60_CD_FF, 0xFF_B9_00, 0xB4_8E_FF];
 /// 强调色名称（设置 → 外观）。
-pub const ACCENT_NAMES: [&str; 4] = ["靛蓝", "蓝", "琥珀", "紫"];
+pub const ACCENT_NAMES: [&str; 4] = ["默认蓝", "天蓝", "琥珀", "紫"];
 /// 强调色按下/悬停深色。
-pub const ACCENT_DARKS: [u32; 4] = [0x2F_49_E0, 0x3B_82_F6, 0xD9_77_06, 0x8B_5C_F6];
+pub const ACCENT_DARKS: [u32; 4] = [0x3A_A8_E0, 0x4F_B6_E8, 0xE0_9E_00, 0x95_70_E0];
 
 /// 当前强调色 24 位值。
 pub const fn accent_rgb(accent: u8) -> u32 {
@@ -103,14 +102,9 @@ pub const fn accent_soft(accent: u8) -> u32 {
     ((0x29u32) << 24) | accent_rgb(accent)
 }
 
-/// 强调底上的文字色（`Theme.on-hi`）。
-pub const fn on_accent(accent: u8) -> u32 {
-    match accent % 4 {
-        1 => rgb(0x0B_12_20),
-        2 => rgb(0x1B_13_05),
-        3 => rgb(0x16_0B_2E),
-        _ => rgb(0xFF_FF_FF),
-    }
+/// 强调底上的文字色（深色主题的亮强调色用近黑文字，对齐 WinUI 深色强调按钮）。
+pub const fn on_accent(_accent: u8) -> u32 {
+    rgb(0x0A_0A_0A)
 }
 
 /// 6 套壁纸名称（与 host-ui `page-display.slint` 一致）。
@@ -147,10 +141,16 @@ pub const DOCK_W: u16 = DOCK_PAD_X * 2
     + DOCK_SPACING * (DOCK_SLOTS as u16 + 1);
 /// 回收站 Dock 槽位下标。
 pub const DOCK_TRASH_SLOT: usize = 8;
-/// 窗口标题栏高度。
-pub const WINDOW_TITLEBAR_H: u16 = 38;
-/// 窗口圆角。
-pub const WINDOW_RADIUS: u16 = 12;
+/// 窗口标题栏高度（Windows 11 标准标题栏 32px）。
+pub const WINDOW_TITLEBAR_H: u16 = 32;
+/// 窗口圆角（Windows 11 顶层窗口 8px）。
+pub const WINDOW_RADIUS: u16 = 8;
+/// Windows 11 caption 按钮宽（最小化 / 最大化 / 关闭）。
+pub const CAPTION_W: u16 = 46;
+/// Windows 11 caption 按钮高（与标题栏同高）。
+pub const CAPTION_H: u16 = 32;
+/// 文件资源管理器自定义顶部栏高度（保留面包屑/搜索框布局）。
+pub(crate) const FILES_TOPBAR_H: u16 = 38;
 /// 聚焦窗口软阴影外扩半径（对齐 host-ui blur 60 的可见扩散）。
 pub(crate) const WIN_SHADOW_SPREAD_FOCUS: u16 = 48;
 /// 非聚焦窗口软阴影外扩半径。
@@ -161,8 +161,6 @@ pub(crate) const WIN_SHADOW_OFFSET_Y: u16 = 22;
 pub(crate) const PANEL_SHADOW_SPREAD: u16 = 32;
 /// 玻璃面板阴影向下偏移。
 pub(crate) const PANEL_SHADOW_OFFSET_Y: u16 = 18;
-/// 玻璃面板阴影峰值 alpha（#00000061）。
-pub(crate) const PANEL_SHADOW_ALPHA: u8 = 0x61;
 /// 右键菜单软阴影外扩（host-ui blur 24）。
 pub(crate) const MENU_SHADOW_SPREAD: u16 = 20;
 /// 右键菜单阴影向下偏移。
@@ -1120,45 +1118,33 @@ impl Desktop {
         )
     }
 
-    // ---- 标题栏三点（左上，host-ui window-button-style=0） ----
+    // ---- Windows 11 caption 按钮（右上：最小化 / 最大化 / 关闭） ----
 
-    fn dot_rect(&self, app: App, k: u8) -> Rect {
+    /// `slot`：0=最小化，1=最大化/还原，2=关闭（最右）。
+    pub(crate) fn caption_btn_rect(&self, app: App, slot: u8) -> Rect {
         let w = self.win_rect(app);
-        let x = w.origin.x.0
-            + match k {
-                0 => 8,
-                1 => 28,
-                _ => 48,
-            };
-        rect(
-            x,
-            w.origin.y.0 + 8,
-            18,
-            WINDOW_TITLEBAR_H.saturating_sub(12),
-        )
+        let right = w.origin.x.0.saturating_add(w.w.0);
+        let idx = 2u16.saturating_sub(slot as u16);
+        let x = right.saturating_sub(CAPTION_W * (idx + 1));
+        rect(x, w.origin.y.0, CAPTION_W, CAPTION_H)
     }
 
     pub(crate) fn close_rect(&self, app: App) -> Rect {
-        self.dot_rect(app, 0)
+        self.caption_btn_rect(app, 2)
     }
 
     pub(crate) fn min_btn_rect(&self, app: App) -> Rect {
-        self.dot_rect(app, 1)
+        self.caption_btn_rect(app, 0)
     }
 
     pub(crate) fn max_btn_rect(&self, app: App) -> Rect {
-        self.dot_rect(app, 2)
+        self.caption_btn_rect(app, 1)
     }
 
-    /// 指针是否悬停在窗口左上三点区域（显示 ×/−/＋ 字形）。
-    pub(crate) fn dots_hover(&self, app: App) -> bool {
-        let w = self.win_rect(app);
+    /// 指针是否悬停在指定 caption 按钮上，且该窗口在该点最顶层。
+    pub(crate) fn caption_hover(&self, app: App, slot: u8) -> bool {
         let (x, y) = self.ptr;
-        x >= w.origin.x.0
-            && x < w.origin.x.0 + 72
-            && y >= w.origin.y.0
-            && y < w.origin.y.0 + WINDOW_TITLEBAR_H
-            && self.top_app_at(x, y) == Some(app)
+        rect_contains(self.caption_btn_rect(app, slot), x, y) && self.top_app_at(x, y) == Some(app)
     }
 
     // ---- 右上 Widgets ----
@@ -1493,16 +1479,16 @@ impl Desktop {
         )
     }
 
-    /// 文件窗口右上内容卡片（圆角 14、bg card）。
+    /// 文件窗口右上内容卡片（Win11 资源管理器 38px 顶部栏以下的内容区）。
     pub(crate) fn files_card_rect(&self) -> Rect {
         let w = self.files_win();
         let x = self.files_right_x();
         let right = w.origin.x.0.saturating_add(w.w.0).saturating_sub(12);
         rect(
             x,
-            w.origin.y.0 + WINDOW_TITLEBAR_H,
+            w.origin.y.0 + FILES_TOPBAR_H,
             right.saturating_sub(x),
-            w.h.0.saturating_sub(WINDOW_TITLEBAR_H + 12),
+            w.h.0.saturating_sub(FILES_TOPBAR_H + 12),
         )
     }
 
