@@ -19,7 +19,7 @@ use crate::env;
 use crate::parser::{self, Parsed};
 use aurora_user_runtime as rt;
 
-use crate::{con_write, msg, put_u64, ShellState};
+use crate::{con_write, msg, put_u64, trim_ascii, ShellState};
 use crate::{
     M_ABI, M_BYE, M_DEAD, M_FREE_PAGES, M_FREE_PFX, M_FREE_THR, M_HELP, M_LIVE, M_MINUS, M_NL,
     M_LS, M_CAT, M_D, M_F, M_ENTRIES, M_BYTES, M_FNV, M_PWD, M_CD, M_NOTDIR, M_CD_USAGE,
@@ -50,6 +50,10 @@ use crate::{
     M_UNSET_USAGE,
     M_MOUNTS_USAGE, M_MOUNTS_NONE, M_MOUNT_ROOT, M_MOUNT_W_PFX, M_MOUNT_READY,
     M_MOUNT_UNAVAIL, M_MOUNTS_COUNT,
+    // ADR-791：ip lease 只读租约诊断。
+    M_LEASE_DHCP_IP, M_LEASE_STATIC_IP, M_LEASE_NONE_IP, M_LEASE_SERVER,
+    M_LEASE_LEASE, M_LEASE_AGE, M_LEASE_LEFT, M_LEASE_S, M_LEASE_UNKNOWN,
+    M_LEASE_GW, M_LEASE_DNS, M_NS_BADNAME, M_NS_NOROUTE,
 };
 
 /// 控制台句柄（内核按角色 `ROLE_LOG` 转移给 shell 的那个 u64）。
@@ -1199,10 +1203,14 @@ fn cmd_ip(c: &Ctx) -> bool {
     let is_addr = sub.len() == 4 && matches!(sub.first(), Some(b'a'));
     let is_neigh = sub.len() == 5 && matches!(sub.first(), Some(b'n'));
     let is_route = sub.len() == 5 && matches!(sub.first(), Some(b'r'));
+    let is_lease = sub == b"lease";
     let want_link = is_link;
     let want_addr = is_addr;
     if is_neigh {
         return cmd_ip_neigh(c);
+    }
+    if is_lease {
+        return cmd_ip_lease(c);
     }
     if !want_link && !want_addr && !is_route {
         con_write(c.h, msg(M_IP_USAGE));
@@ -1273,6 +1281,56 @@ fn cmd_ip(c: &Ctx) -> bool {
     con_write(c.h, msg(M_SP));
     con_write(c.h, msg(M_IP_DNS));
     put_dotted(c.h, info.get(14..18));
+    con_write(c.h, msg(M_NL));
+    true
+}
+
+/// ADR-791：`ip lease` —— 从 35 号读数块读出的只读租约诊断。
+///
+/// 三种来源分开打：`dhcp` 带服务器/租约/已用/剩余；`static` 明示非 DHCP；
+/// `none` 表示没有地址。字段缺失时显示 `lease=unknown`，不把 0 当已知租约。
+#[inline(never)]
+fn cmd_ip_lease(c: &Ctx) -> bool {
+    let info = match rt::net_info() {
+        Ok(v) => v,
+        Err(e) => {
+            put_i64(c.h, e.0);
+            con_write(c.h, msg(M_NL));
+            return true;
+        }
+    };
+    let Some(v) = aurora_shell_core::decode_net_lease(&info) else {
+        con_write(c.h, msg(M_IP_USAGE));
+        c.st.set_status(1);
+        return true;
+    };
+    match v.kind {
+        aurora_shell_core::NetLeaseKind::Dhcp => con_write(c.h, msg(M_LEASE_DHCP_IP)),
+        aurora_shell_core::NetLeaseKind::Static => con_write(c.h, msg(M_LEASE_STATIC_IP)),
+        aurora_shell_core::NetLeaseKind::None => con_write(c.h, msg(M_LEASE_NONE_IP)),
+    }
+    put_dotted(c.h, Some(&v.ip));
+    con_write(c.h, msg(M_LEASE_GW));
+    put_dotted(c.h, Some(&v.gateway));
+    con_write(c.h, msg(M_LEASE_DNS));
+    put_dotted(c.h, Some(&v.dns));
+    if v.kind == aurora_shell_core::NetLeaseKind::Dhcp {
+        con_write(c.h, msg(M_LEASE_SERVER));
+        put_dotted(c.h, Some(&v.server));
+        if v.lease_secs == 0 {
+            con_write(c.h, msg(M_LEASE_UNKNOWN));
+            put_u64(c.h, u64::from(v.age_secs));
+            con_write(c.h, msg(M_LEASE_S));
+        } else {
+            con_write(c.h, msg(M_LEASE_LEASE));
+            put_u64(c.h, u64::from(v.lease_secs));
+            con_write(c.h, msg(M_LEASE_AGE));
+            put_u64(c.h, u64::from(v.age_secs));
+            con_write(c.h, msg(M_LEASE_LEFT));
+            put_u64(c.h, u64::from(v.left_secs));
+            con_write(c.h, msg(M_LEASE_S));
+        }
+    }
     con_write(c.h, msg(M_NL));
     true
 }
@@ -2445,15 +2503,17 @@ fn mem_print(c: &Ctx, rec: &[u8; rt::SYSINFO_LEN]) {
 /// **`rcode != 0` 是服务器拒绝，`ancount == 0` 是没有这条记录**，两者分开报。
 #[inline(never)]
 fn cmd_nslookup(c: &Ctx) -> bool {
-    if c.p.err.is_some() || c.p.args.count() != 1 {
+    // ADR-791：域名直接借用整行剩余（与 echo 同口径），不吃 `parser::ARG_LEN=32`
+    // 的单参数上限——DNS 合法名可到 128 字节。仍有界：单参数、无空白、≤128。
+    let mut name = trim_ascii(c.p.rest);
+    if name.len() >= 2 && name.first() == Some(&b'"') && name.last() == Some(&b'"') {
+        name = name.get(1..name.len() - 1).unwrap_or(&[]);
+    }
+    if name.is_empty() || name.len() > 128 || name.contains(&b' ') || name.contains(&b'\t') {
         con_write(c.h, msg(M_NS_USAGE));
         c.st.set_status(1);
         return true;
     }
-    let name = match c.p.args.get(0) {
-        Some(a) if !a.is_empty() => a,
-        _ => { con_write(c.h, msg(M_NS_USAGE)); return true; c.st.set_status(1); }
-    };
     ns_run(c, name);
     true
 }
@@ -2479,6 +2539,14 @@ fn ns_run(c: &Ctx, name: &[u8]) {
             con_write(c.h, msg(M_NS_RC));
             put_u64(c.h, u64::from(rcode));
             con_write(c.h, msg(M_NL));
+        }
+        Err(e) if e.0 == rt::RTError::INVALID.0 => {
+            con_write(c.h, msg(M_NS_BADNAME));
+            c.st.set_status(1);
+        }
+        Err(e) if e.0 == rt::RTError::IO.0 => {
+            con_write(c.h, msg(M_NS_NOROUTE));
+            c.st.set_status(1);
         }
         Err(_) => {
             con_write(c.h, msg(M_NS_NOANS));

@@ -89,6 +89,11 @@ pub struct E1000Info {
     pub mac: [u8; 6],
     pub link: u16,
     pub mtu: u16,
+    /// ADR-791：DHCP option 51 的租约秒数（0 = 没拿到 option 51）。
+    pub lease_secs: u32,
+    /// ADR-791：从 DHCP 完成到当前读数的秒数（时钟不可用时为 0）。
+    pub lease_age_secs: u32,
+    pub dhcp_server: [u8; 4],
 }
 
 struct E1000Net {
@@ -100,7 +105,6 @@ struct E1000Net {
     device_id: u16,
     class: u8,
     mac: [u8; 6],
-    link: u16,
     mtu: u16,
     tx_tail: AtomicU32,
     rx_next: AtomicU32,
@@ -108,7 +112,29 @@ struct E1000Net {
     gateway: [u8; 4],
     mask: [u8; 4],
     dns: [u8; 4],
+    dhcp_server: [u8; 4],
+    lease_secs: u32,
+    obtained_us: u64,
 }
+
+#[derive(Clone, Copy)]
+struct LeaseConfig {
+    ip: [u8; 4],
+    gateway: [u8; 4],
+    mask: [u8; 4],
+    dns: [u8; 4],
+    server: [u8; 4],
+    lease_secs: u32,
+}
+
+const NO_LEASE: LeaseConfig = LeaseConfig {
+    ip: [0; 4],
+    gateway: [0; 4],
+    mask: [0; 4],
+    dns: [0; 4],
+    server: [0; 4],
+    lease_secs: 0,
+};
 
 static DEV: Once<E1000Net> = Once::new();
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -343,24 +369,39 @@ fn dhcp_wait_reply(
     found.get()
 }
 
-fn dhcp_negotiate(net: &E1000Net) -> ([u8; 4], [u8; 4], [u8; 4], [u8; 4]) {
+fn dhcp_negotiate(net: &E1000Net) -> LeaseConfig {
     let zero = [0u8; 4];
     let (discover, _) = build_dhcp_discover(&net.mac);
     if send_raw_net(net, &discover).is_err() {
-        return (zero, zero, zero, zero);
+        return NO_LEASE;
     }
     let Some(offer) = dhcp_wait_reply(net, DHCP_OFFER, zero, 3000) else {
-        return (zero, zero, zero, zero);
+        return NO_LEASE;
     };
     let (request, _) = build_dhcp_request(&net.mac, offer.yiaddr, offer.server_id);
     if send_raw_net(net, &request).is_err() {
-        return (offer.yiaddr, offer.router, offer.subnet_mask, offer.dns);
+        return LeaseConfig {
+            ip: offer.yiaddr,
+            gateway: offer.router,
+            mask: if offer.subnet_mask == zero { [255, 255, 255, 0] } else { offer.subnet_mask },
+            dns: offer.dns,
+            server: offer.server_id,
+            lease_secs: offer.lease_secs,
+        };
     }
     let chosen = dhcp_wait_reply(net, DHCP_ACK, offer.yiaddr, 3000).unwrap_or(offer);
     let mask = if chosen.subnet_mask == zero { [255, 255, 255, 0] } else { chosen.subnet_mask };
     let gateway = if chosen.router == zero { offer.router } else { chosen.router };
     let dns = if chosen.dns == zero { offer.dns } else { chosen.dns };
-    (chosen.yiaddr, gateway, mask, dns)
+    let server = if chosen.server_id == zero { offer.server_id } else { chosen.server_id };
+    LeaseConfig {
+        ip: chosen.yiaddr,
+        gateway,
+        mask,
+        dns,
+        server,
+        lease_secs: chosen.lease_secs,
+    }
 }
 
 /// 认领一台 VMware/e1000 网卡并完成初始化（含一次 DHCP）。幂等。
@@ -431,21 +472,15 @@ pub fn bind() -> Result<(), VirtioError> {
         .map_err(VirtioError::Ctx)?;
     ctx.write32(mmio, REG_TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD).map_err(VirtioError::Ctx)?;
 
-    // 等链路就绪（有界；没等到也继续，只是 link=0）。
-    let link = if wait_u16(
+    // 等链路就绪（有界；没等到也继续）；`info()` 每次实时读 STATUS.LU，不缓存这一刻。
+    let _ = wait_u16(
         || {
             ctx.read32(mmio, REG_STATUS)
                 .map(|st| if st & STATUS_LU != 0 { 1u16 } else { 0 })
         },
         |v| v != 0,
         1000,
-    )
-    .is_some()
-    {
-        1
-    } else {
-        0
-    };
+    );
     let mut net = E1000Net {
         ctx,
         mmio,
@@ -455,7 +490,6 @@ pub fn bind() -> Result<(), VirtioError> {
         device_id: dev.device,
         class: dev.class(),
         mac,
-        link,
         mtu: 1500,
         tx_tail: AtomicU32::new(0),
         rx_next: AtomicU32::new(0),
@@ -463,12 +497,18 @@ pub fn bind() -> Result<(), VirtioError> {
         gateway: [0; 4],
         mask: [0; 4],
         dns: [0; 4],
+        dhcp_server: [0; 4],
+        lease_secs: 0,
+        obtained_us: 0,
     };
-    let (ip, gateway, mask, dns) = dhcp_negotiate(&net);
-    net.ip = ip;
-    net.gateway = gateway;
-    net.mask = mask;
-    net.dns = dns;
+    let lease = dhcp_negotiate(&net);
+    net.ip = lease.ip;
+    net.gateway = lease.gateway;
+    net.mask = lease.mask;
+    net.dns = lease.dns;
+    net.dhcp_server = lease.server;
+    net.lease_secs = lease.lease_secs;
+    net.obtained_us = crate::time::clock::uptime_micros().unwrap_or(0);
     let _ = DEV.init(net);
     Ok(())
 }
@@ -478,13 +518,31 @@ pub fn bound() -> bool {
 }
 
 pub fn info() -> Option<E1000Info> {
-    DEV.get().map(|d| E1000Info {
-        bdf: d.bdf,
-        device_id: d.device_id,
-        class: d.class,
-        mac: d.mac,
-        link: d.link,
-        mtu: d.mtu,
+    DEV.get().map(|d| {
+        let link = match mmio_read32(d, REG_STATUS) {
+            Ok(st) if st & STATUS_LU != 0 => 1,
+            _ => 0,
+        };
+        let age = if d.obtained_us == 0 {
+            0
+        } else {
+            let dt = crate::time::clock::uptime_micros()
+                .unwrap_or(d.obtained_us)
+                .saturating_sub(d.obtained_us)
+                / 1_000_000;
+            dt.min(u64::from(u32::MAX)) as u32
+        };
+        E1000Info {
+            bdf: d.bdf,
+            device_id: d.device_id,
+            class: d.class,
+            mac: d.mac,
+            link,
+            mtu: d.mtu,
+            lease_secs: d.lease_secs,
+            lease_age_secs: age,
+            dhcp_server: d.dhcp_server,
+        }
     })
 }
 

@@ -21,49 +21,43 @@ pub const DNS_QTYPE_A: u16 = 1;
 /// 一个名字可能只有 A、只有 AAAA、或两者都有。
 pub const DNS_QTYPE_AAAA: u16 = 28;
 pub const DNS_QCLASS_IN: u16 = 1;
-/// DNS 帧总长 = eth 14 + IPv4 20 + UDP 8 + DNS 查询（问 localhost），垫到 60。
-/// 问 localhost：slirp 的 DNS 对它有本地答案（127.0.0.1），**不依赖外网**。
-/// **DNS 查询超最小帧**（ARP/ICMP 的 60 字节装不下）：
-/// eth 14 + IPv4 20 + UDP 8 + DNS 头 12 + QNAME 11 + QT/QC 4 = 69，垫到 72。
-/// 帧长按内容算，不再套“60 字节”的模板——那条只对最小帧成立。
+/// 旧版固定帧长（localhost 查询垫到 72 字节）；保留给既有 ktest 的固定形状。
 pub const DNS_FRAME_BYTES: usize = 72;
 const _: () = assert!(DNS_FRAME_BYTES <= NET_TX_MAX);
+/// ADR-791：最长合法 DNS 查询帧（eth 14 + IPv4 20 + UDP 8 + DNS 头 12 +
+/// QNAME 上限 128 + QTYPE/QCLASS 4 = 186）。名字按实际编码长度发，不再只认 localhost。
+pub const DNS_FRAME_MAX: usize = 14 + 20 + 8 + 12 + DNS_NAME_MAX + 4;
+const _: () = assert!(DNS_FRAME_MAX <= NET_TX_MAX);
 
-/// 构造一个 DNS A 查询（问 localhost）：单播给 DNS 服务器 10.0.2.3，
-/// MAC 用 ARP 解出来的网关（发到别的子网一样先解网关）。
+/// 构造一个 DNS A 查询（问 localhost）：兼容旧调用，目标仍为 `NET_DNS_IP`。
 pub fn build_dns_query(gw_mac: &[u8; 6], our_mac: &[u8; 6], our_ip: &[u8; 4], txid: u16)
     -> ([u8; DNS_FRAME_BYTES], u64) {
     build_dns_query_name(gw_mac, our_mac, our_ip, txid, b"localhost")
 }
 
-/// ADR-158：**名字参数化**的 DNS 查询构造（`nslookup <name>` 的前置）。
+/// ADR-791：参数化 DNS 查询——目标服务器地址与帧长都由调用方/名字决定。
 ///
-/// `name` 是点分域名（`example.com`），长度上限 [`DNS_NAME_MAX`]。
-/// **编码成 DNS 的「长度前置」格式**（`\x07example\x03com\x00`）——
-/// 第一版硬编码 `\x09localhost\x00`，只认一个名字，不能做 `nslookup`。
-pub fn build_dns_query_name(
-    gw_mac: &[u8; 6],
+/// 名字非法（空、连续点、段超 63、编码超 `DNS_NAME_MAX`）返回 `None`：
+/// **不再悄悄退回 localhost**（ADR-158 未决 1）。返回精确有效帧长，避免把
+/// 定长数组尾部的零填成以太网填充。
+pub fn build_dns_query_to(
+    dst_mac: &[u8; 6],
     our_mac: &[u8; 6],
     our_ip: &[u8; 4],
+    dns_ip: &[u8; 4],
     txid: u16,
     name: &[u8],
-) -> ([u8; DNS_FRAME_BYTES], u64) {
-    let mut f = [0u8; DNS_FRAME_BYTES];
-    f[0..6].copy_from_slice(gw_mac);
-    f[6..12].copy_from_slice(our_mac);
-    f[12..14].copy_from_slice(&NET_TYPE_IPV4);
-    // 把 `name` 编成 DNS 的「长度前置」格式（RFC 1035 §3.1）。
-    // **原地编进一个定长缓冲**：`DNS_NAME_MAX` 字节够 `a.b.c.d` 四级。
-    // 编码失败（空名 / 有连续点 / 某段超 63）⇒ 退回 `localhost`，
-    // 由调用方从应答里看不出"名字被换过"——所以**返回值里的 hash 会不同**，
-    // 那是调用方能察觉的唯一信号（ADR-158 未决 1）。
+) -> Option<([u8; DNS_FRAME_MAX], usize, u64)> {
     let mut namebuf = [0u8; DNS_NAME_MAX];
     let nlen = encode_dns_name(name, &mut namebuf);
-    let dns_name: &[u8] = if nlen == 0 {
-        b"\x09localhost\x00"
-    } else {
-        namebuf.get(..nlen).unwrap_or(b"\x09localhost\x00")
-    };
+    if nlen == 0 {
+        return None;
+    }
+    let dns_name = namebuf.get(..nlen)?;
+    let mut f = [0u8; DNS_FRAME_MAX];
+    f[0..6].copy_from_slice(dst_mac);
+    f[6..12].copy_from_slice(our_mac);
+    f[12..14].copy_from_slice(&NET_TYPE_IPV4);
     let ip_len = 20 + 8 + 12 + dns_name.len() + 4;
     f[14] = 0x45;
     f[16] = (ip_len >> 8) as u8;
@@ -71,31 +65,60 @@ pub fn build_dns_query_name(
     f[19] = 1;
     f[20] = 0x40;
     f[22] = 64;
-    f[23] = 17;                                   // protocol = UDP
+    f[23] = 17;
     f[26..30].copy_from_slice(our_ip);
-    f[30..34].copy_from_slice(&NET_DNS_IP);
+    f[30..34].copy_from_slice(dns_ip);
     let ck = ip_cksum(&f[14..34]);
     f[24] = (ck >> 8) as u8;
     f[25] = ck as u8;
-    let u = 14 + 20;                              // UDP 段起点
-    f[u] = (DNS_QUERY_PORT >> 8) as u8; f[u+1] = DNS_QUERY_PORT as u8; // 源端口：**非特权**（实测 源端 0 时 slirp 回 ICMP Port Unreachable）
-    f[u+2] = (DNS_CLIENT_PORT >> 8) as u8;
-    f[u+3] = DNS_CLIENT_PORT as u8;               // 目标 = 53
+    let u = 14 + 20;
+    f[u] = (DNS_QUERY_PORT >> 8) as u8;
+    f[u + 1] = DNS_QUERY_PORT as u8;
+    f[u + 2] = (DNS_CLIENT_PORT >> 8) as u8;
+    f[u + 3] = DNS_CLIENT_PORT as u8;
     let udp_len = 8 + 12 + dns_name.len() + 4;
-    f[u+4] = (udp_len >> 8) as u8;
-    f[u+5] = udp_len as u8;
-    let d = u + 8;                                // DNS 段起点
+    f[u + 4] = (udp_len >> 8) as u8;
+    f[u + 5] = udp_len as u8;
+    let d = u + 8;
     f[d] = (txid >> 8) as u8;
-    f[d+1] = txid as u8;
-    f[d+2] = 0x01; f[d+3] = 0x00;                 // flags: 标准查询 RD=1
-    f[d+4] = 0; f[d+5] = 1;                       // QDCOUNT=1
-    // QNAME 从 d+12 起（头四格 与 QDCOUNT 后的 ANCOUNT/NSCOUNT/ARCOUNT 全零）
-    f[d+12..d+12+dns_name.len()].copy_from_slice(dns_name);
+    f[d + 1] = txid as u8;
+    f[d + 2] = 0x01;
+    f[d + 3] = 0x00;
+    f[d + 4] = 0;
+    f[d + 5] = 1;
+    f[d + 12..d + 12 + dns_name.len()].copy_from_slice(dns_name);
     let q = d + 12 + dns_name.len();
-    f[q..q+2].copy_from_slice(&DNS_QTYPE_A.to_be_bytes());
-    f[q+2..q+4].copy_from_slice(&DNS_QCLASS_IN.to_be_bytes());
-    let h = crate::network::eth::frame_hash(&f);
-    (f, h)
+    f[q..q + 2].copy_from_slice(&DNS_QTYPE_A.to_be_bytes());
+    f[q + 2..q + 4].copy_from_slice(&DNS_QCLASS_IN.to_be_bytes());
+    let len = q + 4;
+    let h = crate::network::eth::frame_hash(&f[..len]);
+    Some((f, len, h))
+}
+
+/// ADR-158：**名字参数化**的 DNS 查询构造（`nslookup <name>` 的前置）。
+///
+/// 兼容旧固定 72 字节形状；放不下的名字或非法名字退回 `localhost`。
+/// 产品路径 `sys_dns_resolve` 已改用 [`build_dns_query_to`]，不再走这条退路。
+pub fn build_dns_query_name(
+    gw_mac: &[u8; 6],
+    our_mac: &[u8; 6],
+    our_ip: &[u8; 4],
+    txid: u16,
+    name: &[u8],
+) -> ([u8; DNS_FRAME_BYTES], u64) {
+    let valid = build_dns_query_to(gw_mac, our_mac, our_ip, &NET_DNS_IP, txid, name)
+        .and_then(|(f, len, _)| if len <= DNS_FRAME_BYTES { Some((f, len)) } else { None });
+    let (src, len) = match valid {
+        Some(v) => v,
+        None => match build_dns_query_to(gw_mac, our_mac, our_ip, &NET_DNS_IP, txid, b"localhost") {
+            Some((f, len, _)) => (f, len),
+            None => return ([0u8; DNS_FRAME_BYTES], 0),
+        },
+    };
+    let mut out = [0u8; DNS_FRAME_BYTES];
+    out[..len].copy_from_slice(&src[..len]);
+    let h = crate::network::eth::frame_hash(&out);
+    (out, h)
 }
 
 /// 从 DNS 应答里取**第一条 A 记录**的地址。返回 `[0,0,0,0]` = 没有。
@@ -302,6 +325,8 @@ fn encode_dns_name(name: &[u8], out: &mut [u8]) -> usize {
 pub struct DnsReply {
     pub len: usize,
     pub hash: u64,
+    /// ADR-791：IPv4 源地址；调用方用它核对应答来自当前配置的 DNS 服务器。
+    pub src_ip: [u8; 4],
     pub txid: u16,
     pub rcode: u8,       // flags 的低 4 位
     pub ancount: u16,    // 回答条数
@@ -338,9 +363,12 @@ pub fn parse_dns_reply(buf: &[u8], used_idx: u16, used_len: u32, used_id: u32) -
         return Err(NetError::NotV4 { at: buf.len(), guard: 4 });
     }
     let ancount = u16::from_be_bytes([buf[d+6], buf[d+7]]);
+    let mut src_ip = [0u8; 4];
+    src_ip.copy_from_slice(&buf[14 + 12..14 + 16]);
     Ok(DnsReply {
         len: used_len as usize,
         hash: crate::network::eth::frame_hash(&buf[..(used_len as usize).min(buf.len())]),
+        src_ip,
         txid: u16::from_be_bytes([buf[d], buf[d+1]]),
         rcode: buf[d+3] & 0x0F,
         ancount,

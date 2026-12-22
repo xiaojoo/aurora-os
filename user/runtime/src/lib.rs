@@ -1322,9 +1322,10 @@ pub unsafe fn find_role(si_va: u64, wanted_role: u32) -> Option<Handle> {
 pub const SYS_NET_SEND: u64 = 33;
 pub const SYS_NET_RECV: u64 = 34;
 pub const SYS_NET_INFO: u64 = 35;
-/// 网卡读数包（18 字节定长）：MAC6 + 本机 IP4 + 网关4 + DNS4。
-/// 读数包 24 字节（ADR-144 从 18 扩到 24）：MAC6 + 本机IP4 + 网关4 + DNS4 + mtu2 + link2。
-pub const NET_INFO_BYTES: usize = 28;
+/// 网卡读数包（44 字节定长，ADR-791 从 28 扩到 44）：
+/// MAC6 + 本机IP4 + 网关4 + DNS4 + mtu2 + link2 + 预留2 + mask4 +
+/// lease_secs4 + lease_age_secs4 + dhcp_server4 + 预留4。
+pub const NET_INFO_BYTES: usize = 44;
 /// 47（ADR-158）：DNS 解析。返回 `(rcode, ancount, ip4)`。
 pub const SYS_DNS_RESOLVE: u64 = 47;
 
@@ -1582,11 +1583,11 @@ pub fn net_recv(buf: &mut [u8], timeout_ms: u64) -> Result<usize, RTError> {
     Ok(ret as usize)
 }
 
-/// 35：读网卡读数包（MAC/本机 IP/网关/DNS，18 字节）。
+/// 35：读网卡读数包（44 字节，含 DHCP 租约只读字段）。
 pub fn net_info() -> Result<[u8; NET_INFO_BYTES], RTError> {
     let mut blk = [0u8; NET_INFO_BYTES];
-    // SAFETY: 35 号 rdi=buf（内核 copy_to_user 写回 18 字节定长）。
-    // 检查用**符号位**（实测 35 号成功回写入字节数 18 而不是 0，按 ret==0 判会把成功读成 Err(18)）。
+    // SAFETY: 35 号 rdi=buf（内核 copy_to_user 写回 44 字节定长）。
+    // 检查用**符号位**（读成功回写入字节数 44 而不是 0，按 ret==0 判会把成功读成 Err(44)）。
     let ret = unsafe { syscall_abi(SYS_NET_INFO, blk.as_mut_ptr() as u64, 0, 0, 0) } as i64;
     if ret < 0 { Err(RTError(ret)) } else { Ok(blk) }
 }

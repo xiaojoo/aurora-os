@@ -27,6 +27,8 @@ pub const OPT_ROUTER: u8 = 3;
 pub const OPT_SERVER_ID: u8 = 54;
 /// DHCP option 6：DNS 服务器列表（取第一个）。
 pub const OPT_DNS: u8 = 6;
+/// ADR-791：option 51：租约时长（秒，大端 u32）。
+pub const OPT_LEASE_TIME: u8 = 51;
 pub const OPT_REQUESTED_IP: u8 = 50;
 pub const OPT_END: u8 = 255;
 pub const OPT_PAD: u8 = 0;
@@ -160,6 +162,8 @@ pub struct Reply {
     pub server_id: [u8; 4],
     /// option 6 的第一个 DNS 服务器；没给就是 0.0.0.0
     pub dns: [u8; 4],
+    /// ADR-791：option 51 的租约秒数；没给或长度不是 4 就是 0（不猜默认值）。
+    pub lease_secs: u32,
     pub used_idx: u16,
     pub used_len: u32,
     /// `used.id`：设备说它写的是我们挂的那一条链（今天只挂得下一条，所以合法值只有 0）
@@ -193,6 +197,7 @@ pub fn parse_reply(buf: &[u8], used_idx: u16, used_len: u32, used_id: u32) -> Re
     let mut router = [0u8; 4];
     let mut server_id = [0u8; 4];
     let mut dns = [0u8; 4];
+    let mut lease_secs = 0u32;
     let mut i = opts;
     // 有界走查：`PAD` 是单字节，其余是 `code + len + len 个字节`。
     // 长度说出去就越过这一包末尾时**停下来**，不猜——猜下去就是把畸形输入当合法，
@@ -230,6 +235,11 @@ pub fn parse_reply(buf: &[u8], used_idx: u16, used_len: u32, used_id: u32) -> Re
         if code == OPT_DNS && ln >= 4 {
             dns = [buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]];
         }
+        if code == OPT_LEASE_TIME && ln == 4 {
+            lease_secs = u32::from_be_bytes([
+                buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5],
+            ]);
+        }
         i += 2 + ln;
     }
     Ok(Reply {
@@ -244,6 +254,7 @@ pub fn parse_reply(buf: &[u8], used_idx: u16, used_len: u32, used_id: u32) -> Re
         router,
         server_id,
         dns,
+        lease_secs,
         used_idx,
         used_len,
         used_id,

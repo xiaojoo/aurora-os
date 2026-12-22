@@ -1347,6 +1347,12 @@ pub struct NetInfo {
     pub cfg_len: u32,
     pub cfg_raw: [u8; 16],
     pub df0: u32,
+    /// ADR-791：DHCP 租约秒数；0 = 非 DHCP 或服务器未给 option 51。
+    pub lease_secs: u32,
+    /// ADR-791：从取得租约到当前读数的秒数。
+    pub lease_age_secs: u32,
+    /// ADR-791：DHCP 服务器标识；0.0.0.0 = 非 DHCP 或未提供。
+    pub dhcp_server: [u8; 4],
 }
 
 /// 一帧发完之后能拿回来的读数
@@ -1553,6 +1559,9 @@ pub fn net_info() -> Option<NetInfo> {
             cfg_len: 0,
             cfg_raw: [0; 16],
             df0: 0,
+            lease_secs: d.lease_secs,
+            lease_age_secs: d.lease_age_secs,
+            dhcp_server: d.dhcp_server,
         });
     }
     NET_DEV.get().map(|d| NetInfo {
@@ -1580,16 +1589,20 @@ pub fn net_info() -> Option<NetInfo> {
         cfg_len: d.cfg_len,
         cfg_raw: d.cfg_raw,
         df0: d.df0,
+        lease_secs: 0,
+        lease_age_secs: 0,
+        dhcp_server: [0; 4],
     })
 }
 
 /// 当前网卡的 IPv4 配置 `(本机地址, 网关, 掩码, DNS)`。
 /// virtio-net 沿用既有 QEMU user-net 常量；e1000 返回初始化时 DHCP 拿到的值。
 pub fn net_routes() -> ([u8; 4], [u8; 4], [u8; 4], [u8; 4]) {
-    if NET_DEV.get().is_none() {
-        if let Some(v) = crate::driver::e1000::ip_config() {
-            return v;
-        }
+    if NET_DEV.get().is_none() && crate::driver::e1000::bound() {
+        // ADR-791：e1000 之后是 DHCP 配置的唯一来源；DHCP 失败时返回全 0，
+        // 不再回退到 QEMU user-net 的 10.0.2.x 常量（那会在 VMware/无链路时撒谎）。
+        return crate::driver::e1000::ip_config()
+            .unwrap_or(([0; 4], [0; 4], [0; 4], [0; 4]));
     }
     (DHCP_GUEST_IP, NET_GATEWAY_IP, NET_SUBNET_MASK, NET_DNS_IP)
 }
@@ -1687,7 +1700,7 @@ pub use crate::network::proto::{
     ArpStats, BOOTREPLY, BOOTREQUEST, DHCP_ACK,
     DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_FRAME_BYTES, DHCP_GUEST_IP,
     DHCP_MAGIC, DHCP_OFFER, DHCP_SERVER_PORT, DHCP_XID,
-    DNS_CLIENT_PORT, DNS_FRAME_BYTES, DNS_NAME_MAX, DNS_QCLASS_IN,
+    DNS_CLIENT_PORT, DNS_FRAME_BYTES, DNS_FRAME_MAX, DNS_NAME_MAX, DNS_QCLASS_IN,
     DNS_QTYPE_A, DNS_QUERY_PORT, DnsReply, ICMP_ECHO_ID,
     ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_FRAME_BYTES, ICMP_PAYLOAD,
     IcmpReply, NET_ADD, NET_DNS_IP, NET_DST,
@@ -1697,7 +1710,8 @@ pub use crate::network::proto::{
     OPT_END, OPT_MSG_TYPE, OPT_PAD, OPT_ROUTER,
     OPT_SUBNET_MASK, Reply, arp_learn, arp_learn_from_frame,
     arp_len, arp_lookup, arp_read_from, arp_stats,
-    build_arp_request, build_dhcp_discover, build_dhcp_request, build_dns_query, build_dns_query_name,
+    build_arp_request, build_arp_request_for, build_dhcp_discover, build_dhcp_request,
+    build_dns_query, build_dns_query_name, build_dns_query_to,
     build_icmp_echo_request, is_local_subnet, next_hop, parse_arp_reply,
     parse_dns_reply, parse_icmp_reply, parse_reply,
 };

@@ -327,6 +327,67 @@ pub fn abi_has_fs_write_root(abi_word: u64) -> bool {
     (abi_word & 0xffff) & ABI_F_FS_WRITE_ROOT != 0
 }
 
+/// ADR-791：35 号 `SYS_NET_INFO` 读数块长度。
+pub const NET_INFO_BYTES: usize = 44;
+
+/// ADR-791：`ip lease` 的租约来源分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetLeaseKind {
+    /// 没有可用地址（全 0）。
+    None,
+    /// 非 DHCP 的固定配置（例如 virtio-net 路径的编译期配置）。
+    Static,
+    /// DHCP 租约（至少服务器或租约时长之一非 0）。
+    Dhcp,
+}
+
+/// ADR-791：从 35 号读数块解出的只读租约视图。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetLeaseView {
+    pub kind: NetLeaseKind,
+    pub ip: [u8; 4],
+    pub gateway: [u8; 4],
+    pub dns: [u8; 4],
+    pub server: [u8; 4],
+    pub lease_secs: u32,
+    pub age_secs: u32,
+    pub left_secs: u32,
+}
+
+/// ADR-791：解析 44 字节 `SYS_NET_INFO` 块的尾部租约字段。
+///
+/// 块短于 44 字节或字段不自洽时返回 `None`，不拿零值冒充。
+pub fn decode_net_lease(blk: &[u8]) -> Option<NetLeaseView> {
+    let b = blk.get(..NET_INFO_BYTES)?;
+    let mut ip = [0u8; 4];
+    let mut gateway = [0u8; 4];
+    let mut dns = [0u8; 4];
+    let mut server = [0u8; 4];
+    ip.copy_from_slice(&b[6..10]);
+    gateway.copy_from_slice(&b[10..14]);
+    dns.copy_from_slice(&b[14..18]);
+    server.copy_from_slice(&b[36..40]);
+    let lease_secs = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
+    let age_secs = u32::from_le_bytes([b[32], b[33], b[34], b[35]]);
+    let kind = if ip == [0; 4] {
+        NetLeaseKind::None
+    } else if server == [0; 4] && lease_secs == 0 {
+        NetLeaseKind::Static
+    } else {
+        NetLeaseKind::Dhcp
+    };
+    Some(NetLeaseView {
+        kind,
+        ip,
+        gateway,
+        dns,
+        server,
+        lease_secs,
+        age_secs,
+        left_secs: lease_secs.saturating_sub(age_secs),
+    })
+}
+
 // ---------------------------------------------------------------- S-D 别名（ADR-390）
 
 /// 最多几个别名。
@@ -848,6 +909,33 @@ mod tests {
         assert!(!abi_has_fs_write_root(0x0002_0000_0000_0200));
         assert!(abi_has_fs_root(0x0003_0000_0000_0a00));
         assert!(abi_has_fs_write_root(0x0003_0000_0000_0a00));
+    }
+
+    #[test]
+    fn net_lease_decode_classifies_and_clamps_left() {
+        let mut b = [0u8; NET_INFO_BYTES];
+        b[6..10].copy_from_slice(&[10, 0, 2, 15]);
+        b[10..14].copy_from_slice(&[10, 0, 2, 2]);
+        b[14..18].copy_from_slice(&[10, 0, 2, 3]);
+        b[28..32].copy_from_slice(&3600u32.to_le_bytes());
+        b[32..36].copy_from_slice(&12u32.to_le_bytes());
+        b[36..40].copy_from_slice(&[10, 0, 2, 2]);
+        let v = decode_net_lease(&b).unwrap();
+        assert_eq!(v.kind, NetLeaseKind::Dhcp);
+        assert_eq!(v.lease_secs, 3600);
+        assert_eq!(v.age_secs, 12);
+        assert_eq!(v.left_secs, 3588);
+        assert_eq!(v.server, [10, 0, 2, 2]);
+        // 短块拒绝；age > lease 时 left 饱和到 0，不借位成大数
+        assert!(decode_net_lease(&b[..43]).is_none());
+        b[32..36].copy_from_slice(&4000u32.to_le_bytes());
+        assert_eq!(decode_net_lease(&b).unwrap().left_secs, 0);
+        // 服务器/租约都为 0 ⇒ static；地址全 0 ⇒ none
+        b[28..32].copy_from_slice(&0u32.to_le_bytes());
+        b[36..40].copy_from_slice(&[0; 4]);
+        assert_eq!(decode_net_lease(&b).unwrap().kind, NetLeaseKind::Static);
+        b[6..10].copy_from_slice(&[0; 4]);
+        assert_eq!(decode_net_lease(&b).unwrap().kind, NetLeaseKind::None);
     }
 
 }

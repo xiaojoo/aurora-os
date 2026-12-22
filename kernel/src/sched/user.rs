@@ -3157,9 +3157,11 @@ fn sys_net_recv(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
 }
 
-/// 35（ADR-143，ADR-144 扩到 24 字节）：网卡读数写回用户。
+/// 35（ADR-143，ADR-144 扩到 24、ADR-148 扩到 28、ADR-791 扩到 44）：网卡读数写回用户。
 ///
-/// 布局（小端，24 字节定长）：`MAC6 | 本机IP4 | 网关4 | DNS4 | mtu2 | link2`。
+/// 布局（小端，44 字节定长）：
+/// `MAC6 | 本机IP4 | 网关4 | DNS4 | mtu2 | link2 | 预留2 | mask4 |
+///  lease_secs4 | lease_age_secs4 | dhcp_server4 | 预留4`。
 /// `mtu`/`link` 是 `net_info()` 的原始读数（`ip link` 要打它们）——
 /// **不猜默认值**：设备说多少就是多少，读不到时 handler 直接返回错误而不是填 0。
 #[cfg(feature = "handles")]
@@ -3171,7 +3173,7 @@ fn sys_net_info(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
     let Some(v) = crate::virtio::net_info() else { return E_BAD_HANDLE };
     let (ip, gateway, mask, dns) = crate::virtio::net_routes();
-    let mut blk = [0u8; 28];
+    let mut blk = [0u8; 44];
     blk[0..6].copy_from_slice(&v.mac);
     blk[6..10].copy_from_slice(&ip);
     blk[10..14].copy_from_slice(&gateway);
@@ -3180,8 +3182,13 @@ fn sys_net_info(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     blk[20..22].copy_from_slice(&v.link.to_le_bytes());
     // 22..24 预留（保持 8 字节对齐的读数块）
     // 24..28：子网掩码（ADR-148）。virtio 路径沿用 QEMU user-net 常量；
-    // e1000 路径用初始化时 DHCP 拿到的掩码（ADR-xxxx 补记）。
+    // e1000 路径用初始化时 DHCP 拿到的掩码（ADR-767 补记）。
     blk[24..28].copy_from_slice(&mask);
+    // 28..40：ADR-791 DHCP 租约只读诊断；非 DHCP/未提供时为 0。
+    blk[28..32].copy_from_slice(&v.lease_secs.to_le_bytes());
+    blk[32..36].copy_from_slice(&v.lease_age_secs.to_le_bytes());
+    blk[36..40].copy_from_slice(&v.dhcp_server);
+    // 40..44 预留（44 字节定长，尾部保持扩展位）。
     match copy_to_user(&blk, frame.rdi) {
         Ok(w) => w as u64,
         Err(_) => E_FAULT,
@@ -4732,6 +4739,34 @@ fn net_macs_for(dst_ip: [u8; 4]) -> Option<([u8; 6], [u8; 6])> {
 /// 返回 `(rcode << 16) | ancount`：两个数都要让用户态看见——
 /// `rcode != 0` 是"服务器拒绝了"，`ancount == 0` 是"没有这条记录"，
 /// 合成一个错误码就把这两种情况混成一样了（总设计 §12.2 禁止）。
+/// ADR-791：查/发一次 ARP，返回 `hop` 的 MAC（有界等待，不猜 MAC）。
+///
+/// `nslookup` 在刚启动、从未 ping 过的会话里也要能用，所以 DNS 路径不能要求
+/// 用户事先把网关 ARP 表预热；收到 reply 后走和 `sys_net_recv` 同一条被动学习。
+#[cfg(feature = "handles")]
+fn net_resolve_arp(hop: [u8; 4], our_mac: &[u8; 6], our_ip: [u8; 4]) -> Option<[u8; 6]> {
+    if let Some(m) = crate::virtio::arp_lookup(&hop) {
+        return Some(m);
+    }
+    let (req, _h) = crate::virtio::build_arp_request_for(our_mac, &our_ip, &hop);
+    if crate::virtio::send_raw(&req).is_err() {
+        return None;
+    }
+    let mut tries = 0usize;
+    while tries < 4 {
+        let Ok((data, n, uidx, ulen, uid)) = crate::virtio::receive(400) else { break };
+        let n = n.min(data.len());
+        let _ = crate::virtio::arp_learn_from_frame(&data[..n]);
+        if let Ok(a) = crate::virtio::parse_arp_reply(&data[..n], uidx, ulen, uid) {
+            if a.sender_ip == hop {
+                return Some(a.sender_mac);
+            }
+        }
+        tries += 1;
+    }
+    crate::virtio::arp_lookup(&hop)
+}
+
 #[cfg(feature = "handles")]
 #[inline(never)]
 fn sys_dns_resolve(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
@@ -4751,21 +4786,32 @@ fn sys_dns_resolve(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         Ok(n) if n == nlen => {}
         _ => return E_FAULT,
     }
-    // 网关 MAC：先查 ARP 表（`ip neigh` 有内容时就是热的）；没有就发一次 ARP 等它
-    let gw_ip = crate::virtio::NET_GATEWAY_IP;
-    let Some(gw_mac) = crate::virtio::arp_lookup(&gw_ip) else {
-        return E_IO; // ARP 表里没有网关：不猜 MAC
+    let Some(info) = crate::virtio::net_info() else { return E_IO };
+    // ADR-791：使用当前网卡配置（e1000 是 DHCP 结果，virtio 是既有固定配置），
+    // 目标 DNS 服务器/源地址/子网掩码不再写死 10.0.2.x。
+    let (our_ip, gateway, mask, dns) = crate::virtio::net_routes();
+    if our_ip == [0; 4] || dns == [0; 4] {
+        return E_IO;
+    }
+    let hop = if crate::virtio::is_local_subnet(&our_ip, &mask, &dns) { dns } else { gateway };
+    if hop == [0; 4] {
+        return E_IO;
+    }
+    // 目标 MAC：先查 ARP 表，miss 时有界发 ARP 并等 reply（fresh boot 也能查）。
+    let Some(hop_mac) = net_resolve_arp(hop, &info.mac, our_ip) else {
+        return E_IO;
     };
-    let our_mac = crate::virtio::net_info().map(|i| i.mac).unwrap_or([0u8; 6]);
-    let our_ip = crate::virtio::DHCP_GUEST_IP;
     // txid 用时钟低位：同一个名字连查两次不会撞 id
     let txid = (crate::clock::uptime_micros().unwrap_or(0) & 0xFFFF) as u16;
-    let (f, _h) = crate::virtio::build_dns_query_name(&gw_mac, &our_mac, &our_ip, txid, name.get(..nlen).unwrap_or(&[]));
-    let flen = crate::virtio::DNS_FRAME_BYTES;
+    let Some((f, flen, _h)) = crate::virtio::build_dns_query_to(
+        &hop_mac, &info.mac, &our_ip, &dns, txid, name.get(..nlen).unwrap_or(&[]),
+    ) else {
+        return E_INVALID;
+    };
     if crate::virtio::send_raw(&f[..flen]).is_err() {
         return E_IO;
     }
-    // 等应答：**只认 txid 与源端口都对得上的那一包**
+    // 等应答：只认 txid、源端口（parse 已验 53）与源 IP 都对得上的那一包。
     let mut got: Option<crate::virtio::DnsReply> = None;
     let mut tries = 0usize;
     while tries < 4 && got.is_none() {
@@ -4773,7 +4819,7 @@ fn sys_dns_resolve(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             Ok((data, n, uidx, ulen, uid)) => {
                 let n = n.min(data.len());
                 if let Ok(r) = crate::virtio::parse_dns_reply(&data[..n], uidx, ulen, uid) {
-                    if r.txid == txid {
+                    if r.txid == txid && r.src_ip == dns {
                         got = Some(r);
                         break;
                     }

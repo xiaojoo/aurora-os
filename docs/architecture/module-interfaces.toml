@@ -889,16 +889,16 @@ public_api = [
   "dhcp::DHCP_MAGIC", "dhcp::OPT_MSG_TYPE", "dhcp::OPT_SUBNET_MASK", "dhcp::OPT_ROUTER",
   "dhcp::OPT_END", "dhcp::OPT_PAD", "dhcp::BOOTREQUEST", "dhcp::BOOTREPLY",
   "dhcp::DHCP_DISCOVER", "dhcp::DHCP_OFFER", "dhcp::DHCP_ACK", "dhcp::DHCP_FRAME_BYTES",
-  "dhcp::Reply", "dhcp::parse_reply", "dhcp::build_dhcp_discover", "arp::NET_TYPE_ARP",
+  "dhcp::Reply", "dhcp::OPT_LEASE_TIME", "dhcp::parse_reply", "dhcp::build_dhcp_discover", "arp::NET_TYPE_ARP",
   "arp::ARP_HTYPE_ETH", "arp::ARP_PTYPE_IPV4", "arp::ARP_REQUEST", "arp::ARP_REPLY",
   "arp::ARP_LEN", "arp::NET_GATEWAY_IP", "arp::ARP_FRAME_BYTES", "arp::ArpReply",
-  "arp::build_arp_request", "arp::parse_arp_reply", "icmp::NET_TYPE_ICMP",
+  "arp::build_arp_request", "arp::build_arp_request_for", "arp::parse_arp_reply", "icmp::NET_TYPE_ICMP",
   "icmp::ICMP_ECHO_REQUEST", "icmp::ICMP_ECHO_REPLY", "icmp::ICMP_ECHO_ID",
   "icmp::ICMP_PAYLOAD", "icmp::ICMP_FRAME_BYTES", "icmp::IcmpReply",
   "icmp::build_icmp_echo_request", "icmp::parse_icmp_reply", "dns::NET_DNS_IP",
   "dns::DNS_CLIENT_PORT", "dns::DNS_QUERY_PORT", "dns::DNS_QTYPE_A", "dns::DNS_QCLASS_IN",
-  "dns::DNS_FRAME_BYTES", "dns::DNS_NAME_MAX", "dns::DnsReply", "dns::build_dns_query",
-  "dns::build_dns_query_name", "dns::parse_dns_reply", "arp_table::ARP_TABLE_MAX",
+  "dns::DNS_FRAME_BYTES", "dns::DNS_FRAME_MAX", "dns::DNS_NAME_MAX", "dns::DnsReply", "dns::build_dns_query",
+  "dns::build_dns_query_name", "dns::build_dns_query_to", "dns::parse_dns_reply", "arp_table::ARP_TABLE_MAX",
   "arp_table::ArpStats", "arp_table::arp_lookup", "arp_table::arp_learn",
   "arp_table::arp_stats", "arp_table::arp_read_from", "arp_table::arp_len",
   "ipv4::NET_SUBNET_MASK", "ipv4::is_local_subnet", "ipv4::next_hop",
@@ -1685,7 +1685,8 @@ known_scc = [
 "driver->irq" = 19
 "driver->memory" = 40
 "driver->pci" = 35
-"driver->time" = 20
+"driver->time" = 22
+  # ADR-791：+2（e1000 `bind` 记 obtained_us、`info()` 每次读实时 link 并算租约 age）。
 "irq->arch" = 29
 "irq->sync" = 1
 "irq->memory" = 1
@@ -1716,7 +1717,9 @@ known_scc = [
   "sched->diagnostics" = 11
   # ADR-767 完整版 live-iso：e1000 的 PCI 认领/时间等待/DHCP 构造改经 virtio 同模块辅助，
   # sched->driver 从 38 收紧到实测 35。
-  "sched->driver" = 35
+  # ADR-791：网络切片新增 DNS 的自动 ARP/长帧查询与 44 字节网卡读数调用点，
+  # sched->driver 从 35 登记增长到实测 40。
+  "sched->driver" = 40
   "sched->pci" = 3
   # ADR-721：+2（`mm::reserve_va_at_checked` 与 `mm::VaDenied` 在 sched/user 的产品路径上）。
   # 这是**登记过的一次增长**：不给原因类型就保不住"已登记 vs 已映射"这条诊断，

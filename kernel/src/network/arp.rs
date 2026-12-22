@@ -25,8 +25,17 @@ const _: () = assert!(ARP_FRAME_BYTES <= NET_TX_MAX);
 /// 判据读数自证：`sender_mac` 填我们自己的 MAC（回话那一头会拿它把 reply 寄回来），
 /// 其余字段按 RFC 826 的形状。返回帧与自算哈希（与 `build_dhcp_discover` 同一形状）。
 pub fn build_arp_request(mac: &[u8; 6]) -> ([u8; ARP_FRAME_BYTES], u64) {
+    build_arp_request_for(mac, &DHCP_GUEST_IP, &NET_GATEWAY_IP)
+}
+
+/// ADR-791：地址参数化的 ARP request（e1000 的 DHCP 地址与 VMware 子网不再靠 10.0.2.x）。
+pub fn build_arp_request_for(
+    mac: &[u8; 6],
+    our_ip: &[u8; 4],
+    target_ip: &[u8; 4],
+) -> ([u8; ARP_FRAME_BYTES], u64) {
     let mut f = [0u8; ARP_FRAME_BYTES];
-    f[0..6].copy_from_slice(&NET_DST);          // 广播：还不知道网关的 MAC，这正是 ARP 要问的
+    f[0..6].copy_from_slice(&NET_DST);          // 广播：还不知道目标的 MAC，这正是 ARP 要问的
     f[6..12].copy_from_slice(mac);
     f[12..14].copy_from_slice(&NET_TYPE_ARP);
     f[14..16].copy_from_slice(&ARP_HTYPE_ETH.to_be_bytes());
@@ -35,9 +44,9 @@ pub fn build_arp_request(mac: &[u8; 6]) -> ([u8; ARP_FRAME_BYTES], u64) {
     f[19] = 4;  // plen：IPv4 4 字节
     f[20..22].copy_from_slice(&ARP_REQUEST.to_be_bytes());
     f[22..28].copy_from_slice(mac);              // sender hardware address
-    f[28..32].copy_from_slice(&DHCP_GUEST_IP);   // sender protocol address：我们自己
+    f[28..32].copy_from_slice(our_ip);           // sender protocol address
     // target hardware address 全 0（还不知道，问的就是它）
-    f[38..42].copy_from_slice(&NET_GATEWAY_IP);  // target protocol address：网关
+    f[38..42].copy_from_slice(target_ip);        // target protocol address
     let h = crate::network::eth::frame_hash(&f);
     (f, h)
 }
