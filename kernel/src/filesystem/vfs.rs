@@ -289,6 +289,12 @@ pub struct AhciDisk {
 #[cfg(feature = "live-iso")]
 pub const LIVE_ROOT_IMG: &[u8] = include_bytes!("../../fixtures/live-root.fat");
 
+/// 口上是否真有一块在位的 SATA 盘。读的是 `PxSSTS/PxSIG` 只读寄存器，
+/// 不发任何命令：没插盘的口如果直接下发 READ DMA，会卡在完成超时里把整个 6 号调用拖住。
+fn ahci_port_online(port: u8) -> bool {
+    matches!(ahci::read_port(port), Ok(p) if p.is_sata_disk())
+}
+
 impl Block for AhciDisk {
     fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), BlockError> {
         if dst.is_empty() || dst.len() % SECTOR_BYTES != 0 {
@@ -303,6 +309,9 @@ impl Block for AhciDisk {
             }
             dst.copy_from_slice(&LIVE_ROOT_IMG[start..end]);
             return Ok(());
+        }
+        if !ahci_port_online(self.port) {
+            return Err(BlockError::NoDevice);
         }
         for (i, chunk) in dst.chunks_mut(SECTOR_BYTES).enumerate() {
             // `Xfer` 里的取证读数（完成状态、内容哈希）在这一层被丢掉：上层要的是字节本身。
@@ -320,6 +329,9 @@ impl Block for AhciDisk {
         if self.port == 5 {
             return Err(BlockError::Refused);
         }
+        if !ahci_port_online(self.port) {
+            return Err(BlockError::NoDevice);
+        }
         for (i, chunk) in src.chunks(SECTOR_BYTES).enumerate() {
             // 与读同构：取证读数留在驱动里，成因从 `Err` 一路上来。
             ahci::write_bytes(self.port, lba + i as u64, chunk).map_err(block_err)?;
@@ -332,6 +344,9 @@ impl Block for AhciDisk {
         if self.port == 5 {
             return Ok(());
         }
+        if !ahci_port_online(self.port) {
+            return Err(BlockError::NoDevice);
+        }
         ahci::flush(self.port).map_err(block_err)
     }
 
@@ -340,6 +355,9 @@ impl Block for AhciDisk {
         if src.is_empty() || offset >= SECTOR_BYTES || src.len() > SECTOR_BYTES - offset {
             return Err(BlockError::Refused);
         }
+        if !ahci_port_online(self.port) {
+            return Err(BlockError::NoDevice);
+        }
         ahci::read_modify_write(self.port, lba, offset, src).map(|_| ()).map_err(block_err)
     }
 
@@ -347,6 +365,9 @@ impl Block for AhciDisk {
         #[cfg(feature = "live-iso")]
         if self.port == 5 {
             return Ok(());
+        }
+        if !ahci_port_online(self.port) {
+            return Err(BlockError::NoDevice);
         }
         if ahci::state(self.port) == ahci::State::Quarantined
             || ahci::async_stats().is_some_and(|s| s.poisoned)
@@ -374,6 +395,11 @@ impl Block for AhciDisk {
         if self.port == 5 {
             return None;
         }
+        // 空口不走异步队列：否则会先提交一条没人接的 READ DMA 再等死线。
+        // 回落到同步路径，由 read_sectors 的 NoDevice 闸立即返回。
+        if !ahci_port_online(self.port) {
+            return None;
+        }
         Some(self)
     }
 }
@@ -385,6 +411,9 @@ impl AsyncBlock for AhciDisk {
     }
 
     fn alloc_lease(&self, sectors: u32) -> Result<IoLease, BlockError> {
+        if !ahci_port_online(self.port) {
+            return Err(BlockError::NoDevice);
+        }
         ahci::async_alloc_lease(self.port, sectors).map(IoLease).map_err(block_err)
     }
 
@@ -397,6 +426,9 @@ impl AsyncBlock for AhciDisk {
     }
 
     fn submit(&self, request: IoRequest, lease: IoLease) -> Result<u64, BlockError> {
+        if !ahci_port_online(self.port) {
+            return Err(BlockError::NoDevice);
+        }
         let count = u16::try_from(request.sectors).map_err(|_| BlockError::Refused)?;
         ahci::async_submit(self.port, lease.0, request.lba, count, request.write).map_err(block_err)
     }

@@ -307,6 +307,26 @@ pub fn is_ctrl_l(b: u8) -> bool {
     b == 0x0C
 }
 
+/// ADR-790：ABI 特性位里的只读根挂载（与内核 `F_FS_OPEN` 同位）。
+pub const ABI_F_FS_OPEN: u64 = 512;
+/// ADR-790：ABI 特性位里的可写 `/w` 挂载（与内核 `F_FS_WRITE_ROOT` 同位）。
+pub const ABI_F_FS_WRITE_ROOT: u64 = 2048;
+
+/// ADR-790：这份构建是否编进了只读文件 API / 根挂载。
+///
+/// 只看低 16 位特性位；高位的 ABI 主次版本号不参与判断。
+pub fn abi_has_fs_root(abi_word: u64) -> bool {
+    (abi_word & 0xffff) & ABI_F_FS_OPEN != 0
+}
+
+/// ADR-790：这份构建是否声明了可写 `/w` 挂载。
+///
+/// `/w` 声明存在只证编译期有 fs-rw；数据盘在不在由调用方实际 open 探测，
+/// 两者不能混成一个结论。
+pub fn abi_has_fs_write_root(abi_word: u64) -> bool {
+    (abi_word & 0xffff) & ABI_F_FS_WRITE_ROOT != 0
+}
+
 // ---------------------------------------------------------------- S-D 别名（ADR-390）
 
 /// 最多几个别名。
@@ -812,6 +832,22 @@ mod tests {
         assert!(!is_ctrl_l(b'\r'));
         assert!(!is_ctrl_l(0x03));
         assert!(!is_ctrl_l(0x0D));
+    }
+
+    /// ADR-790：只读根与可写 /w 必须按低 16 位特性位分开判，主次版本号不参与。
+    #[test]
+    fn mount_capability_bits_are_independent() {
+        assert!(abi_has_fs_root(ABI_F_FS_OPEN));
+        assert!(!abi_has_fs_root(0));
+        assert!(!abi_has_fs_write_root(ABI_F_FS_OPEN));
+        assert!(abi_has_fs_write_root(ABI_F_FS_WRITE_ROOT));
+        assert!(!abi_has_fs_root(ABI_F_FS_WRITE_ROOT));
+        // 高位版本号（0x0001_0000 / 0x0002_0000）不能被误读成特性位。
+        assert!(!abi_has_fs_root(0x0001_0000_0000_0000));
+        assert!(abi_has_fs_root(0x0002_0000_0000_0200));
+        assert!(!abi_has_fs_write_root(0x0002_0000_0000_0200));
+        assert!(abi_has_fs_root(0x0003_0000_0000_0a00));
+        assert!(abi_has_fs_write_root(0x0003_0000_0000_0a00));
     }
 
 }

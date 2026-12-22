@@ -356,7 +356,8 @@ multisession = ["handles"]
 wm = ["framebuffer", "handles", "fbcon-live", "multisession", "ps2-kbd", "ps2-mouse"]
 # beta 实机/ISO 产品档：直接起多会话桌面窗口，不跑仅供 QEMU 判定矩阵使用的 ktests。
 # 依赖 wm + resident-init；默认关闭，既有判定档的构建产物与串口契约不变。
-live-iso = ["wm", "resident-init", "fs-open"]
+# ADR-790：live-iso 同时启用 fs-rw，控制台可用 /w 可写卷；无数据盘时写打开失败不伪装成功。
+live-iso = ["wm", "resident-init", "fs-rw"]
 # 变体（W6 S6d，BACKLOG §247）：把 init 那一发长等待拆成有界轮询，每轮把日志环整窗重画一次
 # ⇒ 键入与应答**实时**出现在画面上。它依赖 framebuffer，但**不并进它**：并进会让 §242/§245
 # 那两条"滚动恰好一次 / 冻结之后再写无效"的像素判据失去确定的取样时刻。

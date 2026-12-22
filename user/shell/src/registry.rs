@@ -48,6 +48,8 @@ use crate::{
     // S-B 环境变量（本片）：export / unset 的用法与四类失败。
     M_EXPORT_USAGE, M_EXPORT_BADNAME, M_EXPORT_NAME_LONG, M_EXPORT_VAL_LONG, M_EXPORT_FULL,
     M_UNSET_USAGE,
+    M_MOUNTS_USAGE, M_MOUNTS_NONE, M_MOUNT_ROOT, M_MOUNT_W_PFX, M_MOUNT_READY,
+    M_MOUNT_UNAVAIL, M_MOUNTS_COUNT,
 };
 
 /// 控制台句柄（内核按角色 `ROLE_LOG` 转移给 shell 的那个 u64）。
@@ -126,6 +128,7 @@ const CMD_SLEEP: [u8; 5] = [b's', b'l', b'e', b'e', b'p'];
 // 5 字节以上的数组被 LLVM 降成 memcmp + 对 .rodata 的 32 位绝对取址 ⇒ 链接期 32S 炸）。
 const CMD_EXPORT: [u8; 6] = [b'e', b'x', b'p', b'o', b'r', b't'];
 const CMD_UNSET: [u8; 5] = [b'u', b'n', b's', b'e', b't'];
+const CMD_MOUNTS: [u8; 6] = [b'm', b'o', b'u', b'n', b't', b's'];
 
 /// 命令词比较。走 `&[u8] == &[u8]`，LLVM 折成 immediate 比较（旧 dispatch 同款）。
 fn streq(a: &[u8], b: &[u8]) -> bool {
@@ -2686,6 +2689,49 @@ fn write_run(c: &Ctx, path: &[u8], text: &[u8]) {
     }
 }
 
+/// ADR-790：`mounts` —— 控制台存储挂载概览。
+///
+/// 只读根 `/` 由 fs-open 提供；`/w` 是否存在看 ABI 特性位，是否真的有数据盘
+/// 则用只读打开探测（编译期声明与运行期可用必须分开报）。不新建 syscall。
+#[inline(never)]
+fn cmd_mounts(c: &Ctx) -> bool {
+    if c.p.err.is_some() || c.p.args.count() != 0 {
+        con_write(c.h, msg(M_MOUNTS_USAGE));
+        c.st.set_status(1);
+        return true;
+    }
+    let word = rt::abi_info();
+    if !aurora_shell_core::abi_has_fs_root(word) {
+        con_write(c.h, msg(M_MOUNTS_NONE));
+        c.st.set_status(0);
+        return true;
+    }
+    con_write(c.h, msg(M_MOUNT_ROOT));
+    let mut count = 1u64;
+    if aurora_shell_core::abi_has_fs_write_root(word) {
+        // 先探测再打前缀：探测会触发 AHCI 取证日志，不能把一行输出拦腰截断。
+        let ready = match rt::file_open(b"/w", 0) {
+            Ok(h) => {
+                let _ = rt::handle_close(h);
+                true
+            }
+            Err(_) => false,
+        };
+        con_write(c.h, msg(M_MOUNT_W_PFX));
+        if ready {
+            count += 1;
+            con_write(c.h, msg(M_MOUNT_READY));
+        } else {
+            con_write(c.h, msg(M_MOUNT_UNAVAIL));
+            c.st.set_status(1);
+        }
+    }
+    con_write(c.h, msg(M_MOUNTS_COUNT));
+    put_u64(c.h, count);
+    con_write(c.h, msg(M_NL));
+    true
+}
+
 /// 分派一条已解析的命令。返回 false = 退出 shell。
 ///
 /// 每个分支都是"名字 immediate 比较 → 直接调用处理器"，不写 `match lookup()`：
@@ -2732,6 +2778,9 @@ pub fn dispatch(h: ConsoleHandle, si_va: u64, p: &Parsed, st: &mut ShellState) -
     }
     if streq(p.cmd, &CMD_PART) {
         return cmd_part(&c);
+    }
+    if cmd_is(p.cmd, &CMD_MOUNTS) {
+        return cmd_mounts(&c);
     }
     if cmd_is(p.cmd, &CMD_CLEAR) {
         return cmd_clear(&c);
