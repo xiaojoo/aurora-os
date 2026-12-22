@@ -43070,3 +43070,19 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - QEMU/OVMF/KVM QMP（`.scratch/run797_interact.py`，12 张 `.scratch/desk797-*.png`）：约 3.40 s `desktop-ui: ready`；实测 Dock/图标悬停高亮、终端标题栏双击最大化与再次双击还原、启动器设置磁贴悬停、设置壁纸 swatch 悬停、关闭设置后终端保持聚焦、右键菜单行悬停并切到“黎明”壁纸。弹层缓动中间帧只在宿主测试验证（起始/70ms/终态逐帧不同），QMP 稳定等待后截图未逐毫秒抓帧。
 - 基线/门禁：宿主测试 1301→1306 后 `check-doc-numbers` 先红，更新 `docs/BASELINE.md` 并 `gen_baseline_snapshot.py --write` 重生 `docs/baseline-snapshot.json`；`aurora.py check` **57 ok / 0 FAIL**（`.scratch/check797.log`）。
 - 未做 / 未验证：未引入开源依赖或复制代码；无 GPU/多线程合成/无障碍树；无窗口吸附分屏、背板重绘调度器；文件与终端仍为演示模型；默认档 ktests/全量 QEMU 矩阵、真机 0/51、ISO 签名未验证；AOCI 索引未更新（本会话 AOCI MCP 工具不可用）。
+
+
+## 2026-12-23 ADR-798：DHCP REQUEST 校验和清零修复——消除 `ip` 获取的 3 秒 ACK 超时
+
+- 触发：用户反馈 VMware 控制台执行裸 `ip` 时卡顿很久（截图最终仍得到 `eth0` MAC、`192.168.31.76/24`、网关/DNS `192.168.31.1`）。
+- 根因：`kernel/src/network/dhcp.rs::build_dhcp_request` 先拷贝 DISCOVER 首部到 `f[..fixed]`，`f[24..26]` 仍带 DISCOVER 的旧 IPv4 校验和；改完 `ip_len` 后未清零校验和字段就直接调 `ip_cksum(&f[14..34])`，使 REQUEST 首部校验和错误（旧 pcap 字段 `fff9`，正确应为 `39d1`）。对端丢弃 REQUEST，`dhcp_wait_reply(DHCP_ACK, 3000)` 等满 3 秒后 `unwrap_or(offer)` 回退 OFFER，表现为最终有地址但卡顿。
+- 改：`dhcp.rs` 在重算前加 `f[24] = 0; f[25] = 0;`；`kernel/src/ktests/net/net.rs::t_net_rx` 用 OFFER 的 `yiaddr`/`server_id` 构造 REQUEST，断言整段 IPv4 首部校验和为 `0x0000`、option 53 为 `[53,1,3]`，新增日志 `rx: 请求 IP校验和=...` 并把 `请求合法` 纳入最终 `ok`。`kernel/src/driver/e1000.rs` 排查期 debug 改动已全部回滚、无 diff。
+- 读数：
+  - 旧 pcap `.scratch/net794.pcap`（修复前 live ISO）：3 个 DHCP 包 `[1,2,3]`，校验和 `[True,True,False]`，缺 ACK；REQUEST IPv4 校验和字段 `fff9` 错、长度 284/264。
+  - 新 pcap `.scratch/ip797.pcap`（修复后 live ISO）：4 个包 `[1,2,3,5]`，校验和全 True，ACK 紧跟 REQUEST（约 16 µs）；`.scratch/verify797.py` 独立校验旧红新绿。
+  - `aurora.py run --features virtio-net --timeout 240 --accel kvm`：`build/run-275399.log` PASS（qemu_rc=33，99.8 s），`rx: 请求 IP校验和=0x0000 option53=true 合法=true`、`t_net_rx -> ok`。首次 `--timeout 90` 只是整链预算在 `t_copy_user` 后停住（已跑过 92 例且 `t_net_rx -> ok`），不是用例失败。
+  - QEMU/OVMF/KVM QMP live-iso（基于 `d1e601a` + 本片两文件的独立 worktree 构建、排除外部未提交 GUI 改动；内核 35,788,440 B sha256 `e8fcd496…`）：`CMD 'ip' dt=1.030s`，`ifconfig` 0.020 s、`ip lease` 0.041 s、`nslookup localhost` 0.020 s；输出 `inet 10.0.2.15/24` 等，pcap 复验仍为 `[1,2,3,5]` 全校验和合法。
+  - 产物：`build/release/Aurora-OS-beta-20261223-ip797.iso`，39,751,680 B，sha256 `655bed37b1e143096e18fda5795c8ee07738824a5dd204ccaec442a8c36fcb3c`。
+  - 剩余 1 s 已由 QEMU v8.2.0 `hw/net/e1000.c` 源码对账：`set_rx_control()` 写 `RCTL` 后 `flush_queue_timer` 1000 ms，期间 `e1000_can_receive()` 为 false；这是 QEMU e1000 模拟行为，不是本仓库驱动缺陷，VMware 是否同样存在未实测。
+  - `aurora.py check` 复跑中 `check-unsafe`/`check-assembly-fresh` 等本片门禁均 ok；仅两项外部未提交 GUI 改动导致的红：`check-doc-numbers`（`docs/BASELINE.md` 写 `host_tests=1306`，实测 1305）与 `check-doc-counts`（`doc says frame.rs lines=527 but source has 560`）；本片未改 `docs/BASELINE.md` 或 `kernel/src/display/frame.rs`。
+- 未做/未验证：VMware 实机耗时未由代理实测；全量 QEMU 矩阵、宿主 Miri/CI、真机 M7 未复跑；QEMU e1000 的 1 s 延迟在 VMware 上是否存在未验证；AOCI 索引未更新（本会话 AOCI MCP 工具不可用）。

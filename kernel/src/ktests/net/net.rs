@@ -188,6 +188,14 @@ fn t_net_rx() -> bool {
         && r.ethertype == virtio::NET_TYPE_IPV4;
     let xid_ok = r.xid == virtio::DHCP_XID;
     let ip_ok = r.yiaddr == virtio::DHCP_GUEST_IP;
+    // REQUEST 是从 DISCOVER 改出来的；IP 首部长度变了，校验和必须按新首部重算。
+    // 这里用独立的反码和验证整段首部（合法首部含校验和再求和取反应为 0），
+    // 并确认 option 53 是 REQUEST(3)。旧实现忘了清零拷贝来的旧校验和，
+    // 对端会丢掉这一帧，客户端等满 3 秒 ACK 超时才退回 OFFER——就是 `ip` 卡顿的来源。
+    let (req, _) = virtio::build_dhcp_request(&i.mac, r.yiaddr, r.server_id);
+    let req_ck = crate::network::ipv4::ip_cksum(&req[14..34]);
+    let req_msg_ok = req[42 + 240] == 53 && req[42 + 240 + 1] == 1 && req[42 + 240 + 2] == 3;
+    let req_ok = req_ck == 0 && req_msg_ok;
     // 设备写回来的必须是**我们挂上去的那一条链**：今天只挂一条，所以合法 id 只有 0。
     // 这一格是"内存安全"那一侧的：写错缓冲就是别人（下一个包）覆盖我
     let id_ok = r.used_id == 0;
@@ -208,19 +216,26 @@ fn t_net_rx() -> bool {
         r.used_id
     );
     crate::log_info!(
-        "rx: 判据 RX队列={} 解得开={} xid对={} 地址对={} 缓冲对={} RX门={:#x} 门位rx/tx={}/{} RX地址回读={:?}",
+        "rx: 请求 IP校验和={:#06x} option53={} 合法={}",
+        req_ck,
+        req_msg_ok,
+        req_ok
+    );
+    crate::log_info!(
+        "rx: 判据 RX队列={} 解得开={} xid对={} 地址对={} 缓冲对={} 请求合法={} RX门={:#x} 门位rx/tx={}/{} RX地址回读={:?}",
         q_ok,
         parsed_ok,
         xid_ok,
         ip_ok,
         id_ok,
+        req_ok,
         i.rx_notify,
         i.noff_rx,
         i.noff_tx,
         i.rx_addr_readback
     );
     // 第 2、3 格（发出去、收到包）是提前退出：任何一条失败就已经 `return false`
-    let ok = q_ok && parsed_ok && xid_ok && ip_ok && id_ok;
+    let ok = q_ok && parsed_ok && xid_ok && ip_ok && id_ok && req_ok;
     if !ok {
         crate::log_fatal!("rx: 第一条协议往返判据不成立（上面三行是全部读数）");
     }

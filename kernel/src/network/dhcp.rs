@@ -123,6 +123,12 @@ pub fn build_dhcp_request(
     let ip_len = 20 + 8 + BOOTP_REQUEST_BYTES;
     f[16] = (ip_len >> 8) as u8;
     f[17] = ip_len as u8;
+    // `f[..fixed]` 是从 DISCOVER 拷来的，首部校验和位置带着旧值；
+    // `ip_cksum` 是直接对给定字节求和（不是先清零校验和字段），不先清零就会把旧校验和
+    // 一起算进去。真实 DHCP 服务器（VMware/slirp）会丢掉校验和错误的 REQUEST，
+    // 客户端只能等满 3 秒 ACK 超时再退回 OFFER，表现为 `ip` 卡顿约 3 秒。
+    f[24] = 0;
+    f[25] = 0;
     let ck = ip_cksum(&f[14..34]);
     f[24] = (ck >> 8) as u8;
     f[25] = ck as u8;
