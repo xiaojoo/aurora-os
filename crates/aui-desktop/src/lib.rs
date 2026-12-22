@@ -23,8 +23,12 @@ mod tests;
 
 pub use apps::{
     cmp_icons, sort_order, write_hms, EditorState, FileDir, FileEntry, FilesState, IconMeta,
-    IconSize, SortKey, TermState, DEFAULT_ORDER, ED_BUF, FILE_DIRS, ICONS, ICON_COUNT,
-    TERM_INPUT_MAX, TERM_LINES, TERM_LINE_BYTES, TODO_INIT,
+    IconSize, MonitorState, OpenTarget, SortKey, TermState, DEFAULT_ORDER, ED_BUF, FILE_DIRS,
+    FK_AUDIO, FK_BIN, FK_CODE, FK_DIR, FK_DOC, FK_IMAGE, FK_TEXT, FS_MENU_NORMAL_H,
+    FS_MENU_NORMAL_LABELS, FS_MENU_TRASH_H, FS_MENU_TRASH_LABELS, FS_MENU_W, FS_MORE_H,
+    FS_MORE_LABELS, FS_MORE_W, FS_SORT_DATE, FS_SORT_NAME, FS_SORT_SIZE, ICONS, ICON_COUNT,
+    MON_HIST, MON_SORT_CPU, MON_SORT_MEM, MON_SORT_NAME, MON_SORT_PID, PATH_CAP, PROC_MAX, PROC_RUNNING, PROC_SLEEPING, TERM_INPUT_MAX,
+    TERM_LINES, TERM_LINE_BYTES, TODO_INIT,
 };
 
 // ---------------------------------------------------------------------------
@@ -724,6 +728,10 @@ pub struct Desktop {
     pub(crate) term: TermState,
     /// 文件管理器状态。
     pub(crate) files: FilesState,
+    /// 任务监视器 / 资源管理器状态。
+    pub(crate) monitor: MonitorState,
+    /// 是否正在拖动文件视图缩放滑块。
+    pub(crate) files_zoom_drag: bool,
     /// 编辑器状态。
     pub(crate) editor: EditorState,
     /// 设置页当前分栏：0 外观 / 1 桌面 / 2 系统。
@@ -770,7 +778,7 @@ impl Desktop {
         stack[0] = App::Terminal.index() as u8;
         stack[1] = App::Files.index() as u8;
         let mut files = FilesState::new();
-        files.open(FileDir::Docs);
+        files.open(FileDir::Documents);
 
         Desktop {
             screen_w: w,
@@ -810,6 +818,8 @@ impl Desktop {
             calc_err: false,
             term: TermState::new(),
             files,
+            monitor: MonitorState::new(),
+            files_zoom_drag: false,
             editor: EditorState::new(),
             settings_tab: 0,
             photo_sel: 0,
@@ -1410,23 +1420,22 @@ impl Desktop {
         rect(x, y, FILES_SIDEBAR_W - 32, 34)
     }
 
-    /// 侧栏第 `i` 行映射到的演示目录（0 桌面 / 1 文档 / 2 下载 / 3 图片 / 4 音乐 / 5 系统盘 / 6 U 盘 / 7 网络）。
-    pub const fn files_sidebar_dir(i: usize) -> FileDir {
+    /// 侧栏第 `i` 行映射到的目录（0 桌面 / 1 文档 / 2 下载 / 3 图片 / 4 音乐 / 5 系统盘 / 6 U 盘 / 7 网络）。
+    pub const fn files_sidebar_dir(i: usize) -> Option<FileDir> {
         match i {
-            1 => FileDir::Docs,
-            6 => FileDir::Project,
-            7 => FileDir::Trash,
-            _ => FileDir::Root,
+            0 => Some(FileDir::Desktop),
+            1 => Some(FileDir::Documents),
+            2 => Some(FileDir::Downloads),
+            3 => Some(FileDir::Pictures),
+            4 => Some(FileDir::Music),
+            5 => Some(FileDir::Root),
+            6 => Some(FileDir::Usb),
+            _ => None,
         }
     }
 
     pub(crate) fn files_sidebar_selected(&self, i: usize) -> bool {
-        match self.files.dir {
-            FileDir::Root => i == 0,
-            FileDir::Docs => i == 1,
-            FileDir::Project => i == 6,
-            FileDir::Trash => i == 7,
-        }
+        Self::files_sidebar_dir(i).is_some_and(|d| d == self.files.dir)
     }
 
     pub(crate) fn files_search_rect(&self) -> Rect {
@@ -1488,23 +1497,241 @@ impl Desktop {
         )
     }
 
+    pub(crate) fn files_rename_bar_rect(&self) -> Rect {
+        let c = self.files_card_rect();
+        rect(c.origin.x.0 + 8, c.origin.y.0 + 56, c.w.0.saturating_sub(16), 34)
+    }
+
+    pub(crate) fn files_rename_confirm_rect(&self) -> Rect {
+        let rb = self.files_rename_bar_rect();
+        rect(rb.origin.x.0 + rb.w.0.saturating_sub(66), rb.origin.y.0 + 7, 28, 20)
+    }
+
+    pub(crate) fn files_rename_cancel_rect(&self) -> Rect {
+        let rb = self.files_rename_bar_rect();
+        rect(rb.origin.x.0 + rb.w.0.saturating_sub(34), rb.origin.y.0 + 7, 28, 20)
+    }
+
+    pub(crate) fn files_footer_rect(&self) -> Rect {
+        let c = self.files_card_rect();
+        rect(
+            c.origin.x.0 + 8,
+            c.origin.y.0 + c.h.0.saturating_sub(26),
+            c.w.0.saturating_sub(16),
+            22,
+        )
+    }
+
+    fn files_list_top(&self) -> u16 {
+        let c = self.files_card_rect();
+        c.origin.y.0 + 56 + if self.files.renaming { 34 } else { 0 }
+    }
+
     pub(crate) fn files_colhdr_rect(&self) -> Rect {
         let c = self.files_card_rect();
         rect(
             c.origin.x.0 + 8,
-            c.origin.y.0 + 56 + 6,
+            self.files_list_top() + 6,
             c.w.0.saturating_sub(16),
             40,
         )
     }
 
+    pub(crate) fn files_row_height(&self) -> u16 {
+        self.files.row_height()
+    }
+
+    /// 当前列表区最多能完整显示多少行。
+    pub(crate) fn files_max_rows(&self) -> usize {
+        let c = self.files_card_rect();
+        let list_top = self.files_colhdr_rect().origin.y.0 + 44;
+        let bottom = c.origin.y.0 + c.h.0.saturating_sub(28);
+        let avail = bottom.saturating_sub(list_top);
+        (avail / self.files_row_height().max(1)) as usize
+    }
+
+    /// 屏幕第 `i` 行的矩形（左上角对齐列头下方，行高随缩放变化）。
     pub(crate) fn files_row_rect(&self, i: usize) -> Rect {
         let c = self.files_card_rect();
+        let hdr = self.files_colhdr_rect();
         rect(
             c.origin.x.0 + 8,
-            c.origin.y.0 + 56 + 6 + 40 + 4 + i as u16 * 52,
+            hdr.origin.y.0 + hdr.h.0 + 4 + i as u16 * self.files_row_height(),
             c.w.0.saturating_sub(16),
-            52,
+            self.files_row_height(),
+        )
+    }
+
+    pub(crate) fn files_search_clear_rect(&self) -> Rect {
+        let sr = self.files_search_rect();
+        rect(sr.origin.x.0 + sr.w.0.saturating_sub(22), sr.origin.y.0 + 3, 18, 20)
+    }
+
+    /// 侧栏底部缩放滑块命中区。
+    pub(crate) fn files_zoom_rect(&self) -> Rect {
+        let w = self.files_win();
+        let sb = rect(
+            w.origin.x.0 + 12,
+            w.origin.y.0 + w.h.0.saturating_sub(62),
+            FILES_SIDEBAR_W - 24,
+            50,
+        );
+        rect(sb.origin.x.0 + sb.w.0.saturating_sub(100), sb.origin.y.0 + 8, 90, 24)
+    }
+
+    /// 缩放滑块轨道（76px 有效宽度，左右各 7px 圆点半径）。
+    pub(crate) fn files_zoom_track(&self) -> (u16, u16) {
+        let z = self.files_zoom_rect();
+        (z.origin.x.0 + 7, 76)
+    }
+
+    pub(crate) fn files_more_rect(&self) -> Rect {
+        let a = self.files_action_rect(2);
+        let w = self.files_win();
+        let mw = 210u16;
+        let mh = 140u16;
+        let mut x = a.origin.x.0;
+        let max_x = w.origin.x.0 + w.w.0 - 6;
+        if x + mw > max_x {
+            x = max_x.saturating_sub(mw);
+        }
+        rect(x, a.origin.y.0 + a.h.0 + 6, mw, mh)
+    }
+
+    pub(crate) fn files_more_item_rect(&self, i: usize) -> Rect {
+        let m = self.files_more_rect();
+        rect(m.origin.x.0 + 6, m.origin.y.0 + 6 + i as u16 * 32, m.w.0 - 12, 32)
+    }
+
+    pub(crate) fn files_menu_rect(&self) -> Rect {
+        let h = if self.files.is_trash() { 133u16 } else { 319u16 };
+        rect(self.files.menu_x, self.files.menu_y, 188, h)
+    }
+
+    pub(crate) fn files_menu_item_count(&self) -> usize {
+        if self.files.is_trash() {
+            4
+        } else {
+            10
+        }
+    }
+
+    pub(crate) fn files_menu_item_rect(&self, i: usize) -> Rect {
+        let m = self.files_menu_rect();
+        let offs: &[u16] = if self.files.is_trash() {
+            &[6, 34, 71, 99]
+        } else {
+            &[6, 34, 62, 99, 127, 164, 192, 220, 248, 285]
+        };
+        let y = m.origin.y.0 + offs.get(i).copied().unwrap_or(6);
+        rect(m.origin.x.0 + 6, y, m.w.0 - 12, 28)
+    }
+
+    pub(crate) fn files_col_header_rect(&self, which: usize) -> Rect {
+        let h = self.files_colhdr_rect();
+        let right = h.origin.x.0 + h.w.0 - 14;
+        let date = rect(right.saturating_sub(92), h.origin.y.0, 92, h.h.0);
+        let size = rect(date.origin.x.0.saturating_sub(14 + 80), h.origin.y.0, 80, h.h.0);
+        let perm = rect(size.origin.x.0.saturating_sub(14 + 92), h.origin.y.0, 92, h.h.0);
+        match which {
+            0 => rect(
+                h.origin.x.0 + 42,
+                h.origin.y.0,
+                perm.origin.x.0.saturating_sub(h.origin.x.0 + 46),
+                h.h.0,
+            ),
+            1 => perm,
+            2 => size,
+            3 => date,
+            _ => h,
+        }
+    }
+
+    // ---- 任务监视器几何 ----
+
+    pub(crate) fn monitor_tabs_rect(&self) -> Rect {
+        let c = self.content_rect(App::Monitor);
+        rect(c.origin.x.0 + 14, c.origin.y.0 + 10, 132, 28)
+    }
+
+    pub(crate) fn monitor_tab_rect(&self, i: usize) -> Rect {
+        let r = self.monitor_tabs_rect();
+        let w = r.w.0 / 2;
+        let x = if i == 0 { r.origin.x.0 } else { r.origin.x.0 + w };
+        rect(x, r.origin.y.0, if i == 1 { r.w.0 - w } else { w }, r.h.0)
+    }
+
+    pub(crate) fn monitor_body_rect(&self) -> Rect {
+        let c = self.content_rect(App::Monitor);
+        let y = self.monitor_tabs_rect().origin.y.0 + 28 + 8;
+        rect(
+            c.origin.x.0 + 14,
+            y,
+            c.w.0.saturating_sub(28),
+            c.origin
+                .y
+                .0
+                .saturating_add(c.h.0)
+                .saturating_sub(12)
+                .saturating_sub(y),
+        )
+    }
+
+    pub(crate) fn monitor_head_rect(&self, which: usize) -> Rect {
+        let b = self.monitor_body_rect();
+        let inner = rect(b.origin.x.0 + 12, b.origin.y.0 + 10, b.w.0 - 24, 20);
+        let right = inner.origin.x.0 + inner.w.0 - 8;
+        let pid = rect(right.saturating_sub(44), inner.origin.y.0, 44, inner.h.0);
+        let status = rect(pid.origin.x.0.saturating_sub(4 + 52), inner.origin.y.0, 52, inner.h.0);
+        let mem = rect(status.origin.x.0.saturating_sub(4 + 64), inner.origin.y.0, 64, inner.h.0);
+        let cpu = rect(mem.origin.x.0.saturating_sub(4 + 58), inner.origin.y.0, 58, inner.h.0);
+        match which {
+            0 => rect(
+                inner.origin.x.0 + 8,
+                inner.origin.y.0,
+                cpu.origin.x.0.saturating_sub(inner.origin.x.0 + 8),
+                inner.h.0,
+            ),
+            1 => cpu,
+            2 => mem,
+            3 => status,
+            4 => pid,
+            _ => inner,
+        }
+    }
+
+    pub(crate) fn monitor_list_rect(&self) -> Rect {
+        let b = self.monitor_body_rect();
+        rect(
+            b.origin.x.0 + 12,
+            b.origin.y.0 + 34,
+            b.w.0 - 24,
+            b.h.0.saturating_sub(34 + 38),
+        )
+    }
+
+    pub(crate) fn monitor_row_rect(&self, i: usize) -> Rect {
+        let l = self.monitor_list_rect();
+        rect(l.origin.x.0, l.origin.y.0 + i as u16 * 26, l.w.0, 26)
+    }
+
+    pub(crate) fn monitor_end_btn_rect(&self) -> Rect {
+        let b = self.monitor_body_rect();
+        rect(b.origin.x.0 + b.w.0 - 12 - 84, b.origin.y.0 + b.h.0 - 10 - 24, 84, 24)
+    }
+
+    pub(crate) fn monitor_perf_card_rect(&self, i: usize) -> Rect {
+        let b = self.monitor_body_rect();
+        let gap = 10u16;
+        let w = b.w.0.saturating_sub(gap) / 2;
+        let h = b.h.0.saturating_sub(gap) / 2;
+        let col = (i % 2) as u16;
+        let row = (i / 2) as u16;
+        rect(
+            b.origin.x.0 + col * (w + gap),
+            b.origin.y.0 + row * (h + gap),
+            if col == 1 { b.w.0 - w - gap } else { w },
+            if row == 1 { b.h.0 - h - gap } else { h },
         )
     }
 
@@ -1906,6 +2133,14 @@ impl Desktop {
                         return Some(r);
                     }
                 }
+                if app == App::Files && rect_contains(self.files_search_rect(), x, y) {
+                    if self.files.search_len > 0
+                        && rect_contains(self.files_search_clear_rect(), x, y)
+                    {
+                        return Some(self.files_search_clear_rect());
+                    }
+                    return Some(self.files_search_rect());
+                }
                 return None;
             }
             if !rect_contains(self.content_rect(app), x, y) {
@@ -1913,6 +2148,9 @@ impl Desktop {
             }
             match app {
                 App::Files => {
+                    if self.files.menu_open || self.files.more_open {
+                        return self.files_overlay_hover(x, y);
+                    }
                     let mut i = 0usize;
                     while i < 8 {
                         let r = self.files_sidebar_rect(i);
@@ -1921,13 +2159,101 @@ impl Desktop {
                         }
                         i += 1;
                     }
+                    let zr = self.files_zoom_rect();
+                    if rect_contains(zr, x, y) {
+                        return Some(zr);
+                    }
+                    let mut t = 0usize;
+                    while t < 3 {
+                        let r = self.files_tool_rect(t);
+                        if rect_contains(r, x, y) {
+                            return Some(r);
+                        }
+                        t += 1;
+                    }
+                    let mut a = 0usize;
+                    while a < 3 {
+                        let r = self.files_action_rect(a);
+                        if rect_contains(r, x, y) {
+                            return Some(r);
+                        }
+                        a += 1;
+                    }
+                    if rect_contains(self.files_path_rect(), x, y) {
+                        return Some(self.files_path_rect());
+                    }
+                    if self.files.search_len > 0 && rect_contains(self.files_search_clear_rect(), x, y) {
+                        return Some(self.files_search_clear_rect());
+                    }
+                    if self.files.renaming {
+                        let rc = self.files_rename_confirm_rect();
+                        if rect_contains(rc, x, y) {
+                            return Some(rc);
+                        }
+                        let rx = self.files_rename_cancel_rect();
+                        if rect_contains(rx, x, y) {
+                            return Some(rx);
+                        }
+                    }
+                    let hdr = self.files_colhdr_rect();
+                    if rect_contains(hdr, x, y) {
+                        let mut k = 0usize;
+                        while k < 4 {
+                            let r = self.files_col_header_rect(k);
+                            if rect_contains(r, x, y) {
+                                return Some(r);
+                            }
+                            k += 1;
+                        }
+                        return Some(hdr);
+                    }
+                    let max_rows = self.files_max_rows();
+                    let scroll = self.files.scroll as usize;
+                    let visible = self.files.visible_len();
                     let mut row = 0usize;
-                    while row < self.files.dir.entries().len() {
+                    while row < max_rows && scroll + row < visible {
                         let r = self.files_row_rect(row);
                         if rect_contains(r, x, y) {
                             return Some(r);
                         }
                         row += 1;
+                    }
+                    return None;
+                }
+                App::Monitor => {
+                    let mut i = 0usize;
+                    while i < 2 {
+                        let r = self.monitor_tab_rect(i);
+                        if rect_contains(r, x, y) {
+                            return Some(r);
+                        }
+                        i += 1;
+                    }
+                    if self.monitor.tab == 0 {
+                        let mut k = 0usize;
+                        while k < 5 {
+                            let r = self.monitor_head_rect(k);
+                            if rect_contains(r, x, y) {
+                                return Some(r);
+                            }
+                            k += 1;
+                        }
+                        let listed = self.monitor_list_rect();
+                        let max_rows = (listed.h.0 / 26) as usize;
+                        let scroll = self.monitor.scroll as usize;
+                        let n = self.monitor.proc_len as usize;
+                        let mut row = 0usize;
+                        while row < max_rows && scroll + row < n {
+                            let r = self.monitor_row_rect(row);
+                            if rect_contains(r, x, y) {
+                                return Some(r);
+                            }
+                            row += 1;
+                        }
+                        let eb = self.monitor_end_btn_rect();
+                        if rect_contains(eb, x, y) {
+                            return Some(eb);
+                        }
                     }
                     return None;
                 }
@@ -2042,6 +2368,7 @@ impl Desktop {
         let old = self.ptr;
         let old_hover = self.hover_rect_at(old.0, old.1);
         self.ptr = (x, y);
+        self.files_zoom_drag = false;
         let mut u = self.on_click_inner(x, y);
         let new_hover = self.hover_rect_at(x, y);
         self.merge_cursor_move(&mut u, old, (x, y), old_hover, new_hover);
@@ -2055,6 +2382,10 @@ impl Desktop {
     }
 
     fn on_click_inner(&mut self, x: u16, y: u16) -> Update {
+        // 0) 文件应用内部弹层（更多 / 右键菜单）优先消费点击。
+        if self.files.menu_open || self.files.more_open {
+            return self.files_overlay_click(x, y);
+        }
         // 1) 右键菜单优先：点内执行，点外只关闭。
         if self.ctx.open {
             let cr = self.ctx_rect();
@@ -2240,6 +2571,7 @@ impl Desktop {
         let mut u = Update::none();
         if !left_down {
             self.drag = -1;
+            self.files_zoom_drag = false;
         }
         if self.drag >= 0 && left_down {
             let idx = self.drag as usize;
@@ -2280,6 +2612,11 @@ impl Desktop {
                 }
                 s += 1;
             }
+        } else if left_down && self.files_zoom_drag && self.focused_app() == Some(App::Files) {
+            let (tx0, tw) = self.files_zoom_track();
+            if self.files.set_zoom_from_x(x, tx0, tw) {
+                u.push(self.content_rect(App::Files));
+            }
         }
         let new_hover = self.hover_rect_at(x, y);
         self.merge_cursor_move(&mut u, old, (x, y), old_hover, new_hover);
@@ -2304,6 +2641,11 @@ impl Desktop {
             return Update::full(self.screen_w, self.screen_h);
         }
         let mut u = Update::none();
+        if self.files.menu_open || self.files.more_open {
+            self.files.menu_open = false;
+            self.files.more_open = false;
+            u.push(self.content_rect(App::Files));
+        }
         if self.ctx.open {
             u.push(self.ctx_dirty_rect());
         }
@@ -2323,6 +2665,58 @@ impl Desktop {
         // 被窗口遮住的图标不应响应右键）。
         if let Some(app) = self.top_app_at(x, y) {
             let wr = self.win_rect(app);
+            if app == App::Files
+                && y >= wr.origin.y.0.saturating_add(WINDOW_TITLEBAR_H)
+                && rect_contains(self.content_rect(app), x, y)
+            {
+                if x >= self.files_right_x() && rect_contains(self.files_card_rect(), x, y) {
+                    let mut menu_row = -1i16;
+                    let max_rows = self.files_max_rows();
+                    let scroll = self.files.scroll as usize;
+                    let visible = self.files.visible_len();
+                    let mut row = 0usize;
+                    while row < max_rows && scroll + row < visible {
+                        if rect_contains(self.files_row_rect(row), x, y) {
+                            menu_row = (scroll + row) as i16;
+                            break;
+                        }
+                        row += 1;
+                    }
+                    if menu_row >= 0 {
+                        if !self.files.row_is_selected(menu_row as usize) {
+                            self.files.select_row(menu_row as usize);
+                        }
+                    } else {
+                        self.files.clear_selection();
+                    }
+                    let (mw, mh) = if self.files.is_trash() {
+                        (FS_MENU_W, FS_MENU_TRASH_H)
+                    } else {
+                        (FS_MENU_W, FS_MENU_NORMAL_H)
+                    };
+                    let cr = self.content_rect(app);
+                    let mx = if x + mw + 4 > cr.origin.x.0 + cr.w.0 {
+                        x.saturating_sub(mw).max(cr.origin.x.0)
+                    } else {
+                        x
+                    };
+                    let my = if y + mh + 4 > cr.origin.y.0 + cr.h.0 {
+                        y.saturating_sub(mh).max(cr.origin.y.0)
+                    } else {
+                        y
+                    };
+                    self.files.menu_open = true;
+                    self.files.more_open = false;
+                    self.files.menu_x = mx;
+                    self.files.menu_y = my;
+                    self.files.menu_row = menu_row;
+                    self.files.renaming = false;
+                    self.files.search_focus = false;
+                    self.files.path_edit = false;
+                }
+                u.push(self.content_rect(app));
+                return u;
+            }
             if y < wr.origin.y.0.saturating_add(WINDOW_TITLEBAR_H)
                 && !rect_contains(self.close_rect(app), x, y)
                 && !rect_contains(self.min_btn_rect(app), x, y)
@@ -2423,6 +2817,29 @@ impl Desktop {
                     return Update::one(self.content_rect(app));
                 }
             }
+            App::Files => {
+                let max_rows = self.files_max_rows();
+                let visible = self.files.visible_len();
+                let max_scroll = visible.saturating_sub(max_rows);
+                let cur = self.files.scroll as i32;
+                let next = (cur - delta.signum() * 3).clamp(0, max_scroll as i32) as u8;
+                if next != self.files.scroll {
+                    self.files.scroll = next;
+                    return Update::one(self.content_rect(app));
+                }
+            }
+            App::Monitor if self.monitor.tab == 0 => {
+                let listed = self.monitor_list_rect();
+                let max_rows = (listed.h.0 / 26) as usize;
+                let n = self.monitor.proc_len as usize;
+                let max_scroll = n.saturating_sub(max_rows);
+                let cur = self.monitor.scroll as i32;
+                let next = (cur - delta.signum() * 2).clamp(0, max_scroll as i32) as u8;
+                if next != self.monitor.scroll {
+                    self.monitor.scroll = next;
+                    return Update::one(self.content_rect(app));
+                }
+            }
             _ => {}
         }
         Update::none()
@@ -2431,6 +2848,11 @@ impl Desktop {
     /// 键盘输入：可打印 ASCII、退格、回车、Esc。
     pub fn on_key(&mut self, key: u8) -> Update {
         if key == 0x1B {
+            if self.files.menu_open || self.files.more_open {
+                self.files.menu_open = false;
+                self.files.more_open = false;
+                return Update::one(self.content_rect(App::Files));
+            }
             if self.ctx.open {
                 let r = self.ctx_rect();
                 self.ctx.open = false;
@@ -2447,15 +2869,45 @@ impl Desktop {
                 self.control_anim = None;
                 return Update::one(rect_union(self.taskbar_rect(), self.control_dirty_rect()));
             }
+            if self.focused_app() == Some(App::Files) && self.files.any_input_focus() {
+                let c = self.content_rect(App::Files);
+                if self.files.key(0x1B) {
+                    return Update::one(c);
+                }
+                return Update::none();
+            }
             return Update::none();
         }
         if self.ctx.open || self.launcher_open || self.control_open {
+            return Update::none();
+        }
+        if key == 0x0D && self.focused_app() == Some(App::Files) {
+            let c = self.content_rect(App::Files);
+            if self.files.path_edit {
+                self.files.path_edit_commit();
+                return Update::one(c);
+            }
+            if self.files.renaming {
+                self.files.rename_commit();
+                return Update::one(c);
+            }
+            if self.files.search_focus {
+                self.files.key(key);
+                return Update::one(c);
+            }
             return Update::none();
         }
         let Some(app) = self.focused_app() else {
             return Update::none();
         };
         match app {
+            App::Files => {
+                if self.files.key(key) {
+                    Update::one(self.content_rect(app))
+                } else {
+                    Update::none()
+                }
+            }
             App::Terminal => {
                 let up = self.uptime_secs;
                 if self.term.key(key, up) {
@@ -2509,8 +2961,14 @@ impl Desktop {
         let next = uptime_micros.map(|us| (us / 1_000_000).min(u32::MAX as u64) as u32);
         if next != self.uptime_secs {
             self.uptime_secs = next;
+            self.monitor.tick();
             u.push(self.taskbar_time_rect());
             u.push(self.widgets_rect(0));
+            u.push(self.widgets_rect(1));
+            let mi = App::Monitor.index();
+            if self.wins[mi].open && !self.wins[mi].minimized {
+                u.push(self.content_rect(App::Monitor));
+            }
         }
         let now_ms = uptime_micros.map(|us| us / 1000);
         if now_ms.is_none() {
@@ -2700,6 +3158,17 @@ impl Desktop {
     fn window_click(&mut self, app: App, x: u16, y: u16) -> Update {
         let wr = self.win_rect(app);
         let in_titlebar = y < wr.origin.y.0.saturating_add(WINDOW_TITLEBAR_H);
+        if app == App::Files && rect_contains(self.files_search_rect(), x, y) {
+            self.last_title_click = None;
+            let mut u = self.focus_app(app);
+            if self.files.search_len > 0 && rect_contains(self.files_search_clear_rect(), x, y) {
+                self.files.search_clear();
+            } else {
+                self.files.search_focus();
+            }
+            u.push(self.win_rect(app));
+            return u;
+        }
         if in_titlebar {
             if rect_contains(self.close_rect(app), x, y) {
                 self.last_title_click = None;
@@ -2747,37 +3216,321 @@ impl Desktop {
             }
             return u;
         }
+        if app != App::Files {
+            self.files.blur_inputs();
+        }
         let act = self.app_click(app, x, y);
         u.merge(act);
         u
     }
 
+    fn files_overlay_hover(&self, x: u16, y: u16) -> Option<Rect> {
+        if self.files.more_open {
+            let mut i = 0usize;
+            while i < 4 {
+                let r = self.files_more_item_rect(i);
+                if rect_contains(r, x, y) {
+                    return Some(r);
+                }
+                i += 1;
+            }
+            return None;
+        }
+        if self.files.menu_open {
+            let mut i = 0usize;
+            let n = self.files_menu_item_count();
+            while i < n {
+                let r = self.files_menu_item_rect(i);
+                if rect_contains(r, x, y) {
+                    return Some(r);
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
+    fn files_overlay_click(&mut self, x: u16, y: u16) -> Update {
+        let c = self.content_rect(App::Files);
+        if self.files.more_open {
+            let mut i = 0usize;
+            while i < 4 {
+                let r = self.files_more_item_rect(i);
+                if rect_contains(r, x, y) {
+                    self.files.toggle_view(i);
+                    return Update::one(c);
+                }
+                i += 1;
+            }
+            self.files.more_open = false;
+            return Update::one(c);
+        }
+        if self.files.menu_open {
+            let mut i = 0usize;
+            let n = self.files_menu_item_count();
+            while i < n {
+                let r = self.files_menu_item_rect(i);
+                if rect_contains(r, x, y) {
+                    self.files.menu_open = false;
+                    let mut u = Update::one(c);
+                    let act = self.run_files_menu_action(i);
+                    u.merge(act);
+                    return u;
+                }
+                i += 1;
+            }
+            self.files.menu_open = false;
+            return Update::one(c);
+        }
+        Update::none()
+    }
+
+    fn open_target(&mut self, t: OpenTarget) -> Update {
+        let app = match t {
+            OpenTarget::Editor => App::Editor,
+            OpenTarget::Photos => App::Photos,
+            OpenTarget::Browser => App::Browser,
+            OpenTarget::Terminal => App::Terminal,
+        };
+        self.open_app(app)
+    }
+
+    fn run_files_menu_action(&mut self, idx: usize) -> Update {
+        if self.files.is_trash() {
+            match idx {
+                1 => {
+                    self.files.trash_restore_selected();
+                }
+                2 => {
+                    self.files.trash_purge_selected();
+                }
+                3 => {
+                    self.files.trash_empty();
+                }
+                _ => self.files.clear_notice(),
+            }
+            return Update::none();
+        }
+        match idx {
+            0 => self.files.clear_notice(),
+            1 | 2 => {
+                if let Some(t) = self.files.activate_selected() {
+                    return self.open_target(t);
+                }
+            }
+            3 => {
+                self.files.new_folder();
+            }
+            4 => {
+                self.files.new_text();
+            }
+            5 => {
+                self.files.rename_begin();
+            }
+            6 => {
+                self.files.copy_selected();
+            }
+            7 => {
+                self.files.cut_selected();
+            }
+            8 => {
+                self.files.paste();
+            }
+            9 => {
+                self.files.delete_selected();
+            }
+            _ => {}
+        }
+        Update::none()
+    }
+
+    fn files_app_click(&mut self, x: u16, y: u16) -> Update {
+        let c = self.content_rect(App::Files);
+        let right_x = self.files_right_x();
+        if x < right_x {
+            self.files.blur_inputs();
+            let mut i = 0usize;
+            while i < 8 {
+                if rect_contains(self.files_sidebar_rect(i), x, y) {
+                    if let Some(dir) = Self::files_sidebar_dir(i) {
+                        self.files.open(dir);
+                    } else {
+                        self.files.set_notice("网络位置未挂载");
+                    }
+                    return Update::one(c);
+                }
+                i += 1;
+            }
+            if rect_contains(self.files_zoom_rect(), x, y) {
+                let (tx0, tw) = self.files_zoom_track();
+                self.files.set_zoom_from_x(x, tx0, tw);
+                self.files_zoom_drag = true;
+                return Update::one(c);
+            }
+            return Update::none();
+        }
+        if !rect_contains(self.files_card_rect(), x, y) {
+            return Update::none();
+        }
+        if self.files.renaming {
+            if rect_contains(self.files_rename_confirm_rect(), x, y) {
+                self.files.rename_commit();
+                return Update::one(c);
+            }
+            if rect_contains(self.files_rename_cancel_rect(), x, y) {
+                self.files.rename_cancel();
+                return Update::one(c);
+            }
+        }
+        let mut t = 0usize;
+        while t < 3 {
+            if rect_contains(self.files_tool_rect(t), x, y) {
+                match t {
+                    0 => {
+                        self.files.back();
+                    }
+                    1 => {
+                        self.files.forward();
+                    }
+                    _ => {
+                        self.files.up();
+                    }
+                }
+                return Update::one(c);
+            }
+            t += 1;
+        }
+        let mut a = 0usize;
+        while a < 3 {
+            if rect_contains(self.files_action_rect(a), x, y) {
+                let trash = self.files.is_trash();
+                match a {
+                    0 => {
+                        if trash {
+                            self.files.trash_restore_selected();
+                        } else {
+                            self.files.new_folder();
+                        }
+                    }
+                    1 => {
+                        if trash {
+                            self.files.trash_empty();
+                        } else {
+                            self.files.delete_selected();
+                        }
+                    }
+                    _ => {
+                        self.files.more_open = !self.files.more_open;
+                        self.files.menu_open = false;
+                        self.files.search_focus = false;
+                        self.files.path_edit = false;
+                        self.files.renaming = false;
+                    }
+                }
+                return Update::one(c);
+            }
+            a += 1;
+        }
+        if rect_contains(self.files_path_rect(), x, y) && !self.files.path_edit {
+            self.files.path_edit_begin();
+            return Update::one(c);
+        }
+        if self.files.renaming {
+            if !rect_contains(self.files_rename_bar_rect(), x, y) {
+                return Update::one(c);
+            }
+            return Update::one(c);
+        }
+        let hdr = self.files_colhdr_rect();
+        if rect_contains(hdr, x, y) {
+            if self.files.show_checkboxes && x < hdr.origin.x.0 + 40 {
+                self.files.toggle_select_all();
+                return Update::one(c);
+            }
+            if rect_contains(self.files_col_header_rect(0), x, y) {
+                self.files.set_sort(FS_SORT_NAME);
+            } else if rect_contains(self.files_col_header_rect(2), x, y) {
+                self.files.set_sort(FS_SORT_SIZE);
+            } else if rect_contains(self.files_col_header_rect(3), x, y) {
+                self.files.set_sort(FS_SORT_DATE);
+            }
+            return Update::one(c);
+        }
+        let max_rows = self.files_max_rows();
+        let scroll = self.files.scroll as usize;
+        let visible = self.files.visible_len();
+        let mut row = 0usize;
+        while row < max_rows && scroll + row < visible {
+            let rr = self.files_row_rect(row);
+            if rect_contains(rr, x, y) {
+                let model_row = scroll + row;
+                if self.files.show_checkboxes && x < rr.origin.x.0 + 34 {
+                    self.files.toggle_row(model_row);
+                    return Update::one(c);
+                }
+                let target = self.files.activate_row(model_row);
+                let mut u = Update::one(c);
+                if let Some(t) = target {
+                    u.merge(self.open_target(t));
+                }
+                return u;
+            }
+            row += 1;
+        }
+        self.files.clear_selection();
+        Update::one(c)
+    }
+
+    fn monitor_app_click(&mut self, x: u16, y: u16) -> Update {
+        let c = self.content_rect(App::Monitor);
+        let mut t = 0usize;
+        while t < 2 {
+            if rect_contains(self.monitor_tab_rect(t), x, y) {
+                self.monitor.set_tab(t as u8);
+                return Update::one(c);
+            }
+            t += 1;
+        }
+        if self.monitor.tab != 0 {
+            return Update::none();
+        }
+        let mut h = 0usize;
+        while h < 5 {
+            if rect_contains(self.monitor_head_rect(h), x, y) {
+                match h {
+                    0 => self.monitor.set_sort(MON_SORT_NAME),
+                    1 => self.monitor.set_sort(MON_SORT_CPU),
+                    2 => self.monitor.set_sort(MON_SORT_MEM),
+                    4 => self.monitor.set_sort(MON_SORT_PID),
+                    _ => {}
+                }
+                return Update::one(c);
+            }
+            h += 1;
+        }
+        let listed = self.monitor_list_rect();
+        let max_rows = (listed.h.0 / 26) as usize;
+        let scroll = self.monitor.scroll as usize;
+        let n = self.monitor.proc_len as usize;
+        let mut row = 0usize;
+        while row < max_rows && scroll + row < n {
+            if rect_contains(self.monitor_row_rect(row), x, y) {
+                self.monitor.click_row(scroll + row);
+                return Update::one(c);
+            }
+            row += 1;
+        }
+        if rect_contains(self.monitor_end_btn_rect(), x, y) {
+            self.monitor.end_selected();
+            return Update::one(c);
+        }
+        Update::none()
+    }
+
     fn app_click(&mut self, app: App, x: u16, y: u16) -> Update {
         match app {
-            App::Files => {
-                let c = self.content_rect(app);
-                let mut i = 0usize;
-                while i < 8 {
-                    if rect_contains(self.files_sidebar_rect(i), x, y) {
-                        let dir = Self::files_sidebar_dir(i);
-                        self.files.open(dir);
-                        return Update::one(c);
-                    }
-                    i += 1;
-                }
-                let entries = self.files.dir.entries();
-                let mut row = 0usize;
-                while row < entries.len() {
-                    if rect_contains(self.files_row_rect(row), x, y) {
-                        if self.files.click_row(row) {
-                            return Update::one(c);
-                        }
-                        return Update::none();
-                    }
-                    row += 1;
-                }
-                Update::none()
-            }
+            App::Files => self.files_app_click(x, y),
+            App::Monitor => self.monitor_app_click(x, y),
             App::Settings => self.settings_click(x, y),
             App::Calculator => {
                 let mut i = 0usize;
@@ -2888,7 +3641,7 @@ impl Desktop {
                 self.open_app(App::Files)
             }
             1 => {
-                self.files.open(FileDir::Docs);
+                self.files.open(FileDir::Documents);
                 self.open_app(App::Files)
             }
             2 => self.open_app(App::Terminal),
@@ -2897,7 +3650,7 @@ impl Desktop {
                 self.open_app(App::Files)
             }
             4 => {
-                self.files.open(FileDir::Project);
+                self.files.open(FileDir::Projects);
                 self.open_app(App::Files)
             }
             5 => self.open_app(App::Editor),
@@ -2945,10 +3698,15 @@ impl Desktop {
                 Update::full(self.screen_w, self.screen_h)
             }
             2 => {
-                self.files.open(FileDir::Docs);
+                self.files.open(FileDir::Documents);
+                self.files.new_folder();
                 self.open_app(App::Files)
             }
-            3 => self.open_app(App::Editor),
+            3 => {
+                self.files.open(FileDir::Documents);
+                self.files.new_text();
+                self.open_app(App::Files)
+            }
             4 => self.open_app(App::Terminal),
             5 => {
                 self.order = DEFAULT_ORDER;

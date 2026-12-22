@@ -7,7 +7,6 @@
 use aui_core::{PixelTarget, Rect};
 use aui_text::glyph_rows;
 
-use crate::apps::FileDir;
 use crate::*;
 
 // 与 host-ui theme.slint 同值的 32 位绘制色。
@@ -1559,9 +1558,25 @@ fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let w = r1.w.0.saturating_sub(28);
     draw_text(t, x, r1.origin.y.0 + 12, "系统", argb(0x9E, T_GLASS_INK), 1);
     let y = r1.origin.y.0 + 32;
-    widget_value_row(t, x, y, w, "CPU", "23%", 23, accent_rgb(d.accent));
-    widget_value_row(t, x, y + 40, w, "内存", "6.1 / 16 GB", 38, 0x34_D3_99);
-    widget_value_row(t, x, y + 80, w, "磁盘", "412 / 512 GB", 80, 0xF5_A5_24);
+    let cpu_pct = d.monitor.cpu_now();
+    let mut cp = [0u8; 16];
+    let cpu_s = fmt_u8_pct(cpu_pct, &mut cp);
+    let mut mb = [0u8; 24];
+    let mem_s = fmt_mem_gb(d.monitor.mem_used_tenths_gb(), &mut mb);
+    widget_value_row(t, x, y, w, "CPU", cpu_s, cpu_pct, accent_rgb(d.accent));
+    widget_value_row(t, x, y + 40, w, "内存", mem_s, d.monitor.mem_now(), 0x34_D3_99);
+    let mut db = [0u8; 28];
+    let disk_s = fmt_disk_gb(d.monitor.disk_used_gb(), d.monitor.disk_total_gb(), &mut db);
+    widget_value_row(
+        t,
+        x,
+        y + 80,
+        w,
+        "磁盘",
+        disk_s,
+        d.monitor.disk_used_pct(),
+        0xF5_A5_24,
+    );
 
     // 3) 今日日程 262×98
     let r2 = d.widgets_rect(2);
@@ -1678,11 +1693,104 @@ fn paint_windows<T: PixelTarget>(d: &Desktop, t: &mut T) {
 // 文件应用
 // ---------------------------------------------------------------------------
 
+fn push_bytes<const N: usize>(buf: &mut [u8; N], len: &mut usize, s: &str) {
+    for &b in s.as_bytes() {
+        if *len < N {
+            buf[*len] = b;
+            *len += 1;
+        }
+    }
+}
+
+fn buf_as_str(buf: &[u8], len: usize) -> &str {
+    core::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
+fn fmt_u8_pct(v: u8, out: &mut [u8; 16]) -> &str {
+    let mut l = 0usize;
+    let mut tmp = [0u8; 12];
+    let s = fmt_u32(v as u32, &mut tmp);
+    push_bytes(out, &mut l, s);
+    push_bytes(out, &mut l, "%");
+    buf_as_str(out, l)
+}
+
+fn fmt_tenths(v: u16, out: &mut [u8; 16]) -> &str {
+    let mut l = 0usize;
+    let mut tmp = [0u8; 12];
+    let s = fmt_u32((v / 10) as u32, &mut tmp);
+    push_bytes(out, &mut l, s);
+    push_bytes(out, &mut l, ".");
+    let frac = (v % 10) as u8;
+    let digit = [b'0' + frac];
+    push_bytes(out, &mut l, core::str::from_utf8(&digit).unwrap_or("0"));
+    buf_as_str(out, l)
+}
+
+fn fmt_mem_gb(v10: u16, out: &mut [u8; 24]) -> &str {
+    let mut l = 0usize;
+    let mut t = [0u8; 16];
+    let s = fmt_tenths(v10, &mut t);
+    push_bytes(out, &mut l, s);
+    push_bytes(out, &mut l, " / 16 GB");
+    buf_as_str(out, l)
+}
+
+fn fmt_disk_gb(used: u16, total: u16, out: &mut [u8; 28]) -> &str {
+    let mut l = 0usize;
+    let mut t = [0u8; 12];
+    let s = fmt_u32(used as u32, &mut t);
+    push_bytes(out, &mut l, s);
+    push_bytes(out, &mut l, " / ");
+    let mut t2 = [0u8; 12];
+    let s2 = fmt_u32(total as u32, &mut t2);
+    push_bytes(out, &mut l, s2);
+    push_bytes(out, &mut l, " GB");
+    buf_as_str(out, l)
+}
+
+fn fmt_size_kb(kb: u32, out: &mut [u8; 24]) -> &str {
+    let mut l = 0usize;
+    let mut tmp = [0u8; 12];
+    if kb < 1024 {
+        let s = fmt_u32(kb, &mut tmp);
+        push_bytes(out, &mut l, s);
+        push_bytes(out, &mut l, " KB");
+    } else {
+        let mb = (kb + 512) / 1024;
+        let s = fmt_u32(mb, &mut tmp);
+        push_bytes(out, &mut l, s);
+        push_bytes(out, &mut l, " MB");
+    }
+    buf_as_str(out, l)
+}
+
+fn fmt_rate(v10: u16, out: &mut [u8; 20]) -> &str {
+    let mut l = 0usize;
+    let mut t = [0u8; 16];
+    let s = fmt_tenths(v10, &mut t);
+    push_bytes(out, &mut l, s);
+    push_bytes(out, &mut l, " MB/s");
+    buf_as_str(out, l)
+}
+
+fn file_kind_visual(kind: u8, accent: u8) -> (Icon, u32) {
+    match kind {
+        FK_DIR => (Icon::Folder, accent_rgb(accent)),
+        FK_DOC => (Icon::FileText, rgb(0x7F_A6_E6)),
+        FK_IMAGE => (Icon::Image, C_GREEN),
+        FK_CODE => (Icon::Terminal, C_WARN),
+        FK_TEXT => (Icon::FileText, rgb(0x93_B4_F0)),
+        FK_BIN => (Icon::Drive, rgb(0xE3_A8_57)),
+        FK_AUDIO => (Icon::Music, rgb(0xA7_8B_FA)),
+        _ => (Icon::FileText, C_TX3),
+    }
+}
+
 fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let wr = d.win_rect(App::Files);
     let ww = wr.w.0;
     let hh = wr.h.0;
-    // 窗口 bg2 作侧栏底色；右侧卡片。
     fill_rect(
         t,
         rect(
@@ -1695,7 +1803,6 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     );
 
     // 侧栏分组卡片。
-    let card_bg = C_CARD;
     let group_cards = [
         (wr.origin.y.0 + 38, 190u16),
         (wr.origin.y.0 + 263, 85u16),
@@ -1703,21 +1810,13 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     ];
     for (cy, ch) in group_cards {
         let cr = rect(wr.origin.x.0 + 12, cy, FILES_SIDEBAR_W - 24, ch);
-        fill_round(t, cr, 12, card_bg);
+        fill_round(t, cr, 12, C_CARD);
     }
-    // 分组标签“设备”“网络”。
     draw_text(t, wr.origin.x.0 + 18, wr.origin.y.0 + 236, "设备", C_TX3, 1);
     draw_text(t, wr.origin.x.0 + 18, wr.origin.y.0 + 356, "网络", C_TX3, 1);
 
     let labels = [
-        "桌面",
-        "文档",
-        "下载",
-        "图片",
-        "音乐",
-        "系统盘",
-        "U 盘",
-        "网络",
+        "桌面", "文档", "下载", "图片", "音乐", "系统盘", "U 盘", "网络",
     ];
     let icons = [
         Icon::Desktop,
@@ -1750,7 +1849,6 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         );
         draw_text(t, rr.origin.x.0 + 39, rr.origin.y.0 + 9, labels[i], fg, 1);
         if i != 4 && i != 7 {
-            // 行内底部细分隔线（缩进到文字起始处）。
             let line_y = rr.origin.y.0 + rr.h.0;
             fill_rect(
                 t,
@@ -1763,7 +1861,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 t,
                 rect(rr.origin.x.0 + rr.w.0 - 20, rr.origin.y.0 + 11, 12, 12),
                 Icon::ChevronRight,
-                C_TX3,
+                if selected { fg } else { C_TX3 },
                 false,
             );
         }
@@ -1787,49 +1885,31 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         accent_rgb(d.accent),
         false,
     );
-    let mut nb = [0u8; 24];
-    let count_s = {
-        let mut tmp = [0u8; 12];
-        let ds = fmt_u32(d.files.dir.entries().len() as u32, &mut tmp);
-        let mut n = 0usize;
-        for &b in ds.as_bytes() {
-            nb[n] = b;
-            n += 1;
-        }
-        for &b in " 个项目".as_bytes() {
-            if n < 23 {
-                nb[n] = b;
-                n += 1;
-            }
-        }
-        core::str::from_utf8(&nb[..n]).unwrap_or("")
-    };
-    draw_text(t, sbx + 24, sby + 9, count_s, C_TX2, 1);
-    // 缩放滑块（90×20，轨道 76、圆点 14 白）。
-    let slx = sb.origin.x.0 + sb.w.0 - 10 - 90;
-    let sly = sby + 7;
-    let zoom = match d.icon_size {
-        IconSize::Small => 25u32,
-        IconSize::Medium => 60,
-        IconSize::Large => 100,
-    };
-    blend_round(
-        t,
-        rect(slx + 7, sly + 8, 76, 4),
-        2,
-        argb(0x40, T_BTN & 0xFFFFFF),
-    );
+    let mut nb = [0u8; 32];
+    let mut nl = 0usize;
+    let mut ntmp = [0u8; 12];
+    push_bytes(&mut nb, &mut nl, fmt_u32(d.files.visible_len() as u32, &mut ntmp));
+    push_bytes(&mut nb, &mut nl, " 个项目");
+    draw_text(t, sbx + 24, sby + 9, buf_as_str(&nb, nl), C_TX2, 1);
+    let zr = d.files_zoom_rect();
+    let track_x = zr.origin.x.0 + 7;
+    let track_y = zr.origin.y.0 + 10;
+    let zoom = d.files.zoom as u32;
+    blend_round(t, rect(track_x, track_y, 76, 4), 2, argb(0x40, T_BTN & 0xFFFFFF));
     fill_round(
         t,
-        rect(slx + 7, sly + 8, ((76 * zoom) / 100).max(4) as u16, 4),
+        rect(track_x, track_y, ((76 * zoom) / 100).max(4) as u16, 4),
         2,
         accent_rgba(d.accent),
     );
-    fill_circle(t, slx + 7 + (76 * zoom / 100) as u16, sly + 10, 7, C_WHITE);
+    let knob_x = track_x + (76 * zoom / 100) as u16;
+    fill_circle(t, knob_x, track_y + 2, 7, C_WHITE);
+    if d.files_zoom_drag {
+        fill_circle(t, knob_x, track_y + 2, 3, accent_rgb(d.accent));
+    }
 
-    // 右侧顶部条。
+    // 右侧顶部条：面包屑 + 搜索框。
     let top_x = wr.origin.x.0 + FILES_SIDEBAR_W;
-    let top_w = ww.saturating_sub(FILES_SIDEBAR_W + 12);
     draw_icon(
         t,
         rect(top_x + 6, wr.origin.y.0 + 9, 20, 20),
@@ -1837,31 +1917,34 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         accent_rgb(d.accent),
         false,
     );
-    let mut tb = [0u8; 64];
+    let mut place_buf = [0u8; 48];
+    let place_n = d.files.place_name(&mut place_buf);
+    let place_s = core::str::from_utf8(&place_buf[..place_n]).unwrap_or("");
+    let mut tb = [0u8; 96];
     let mut tn = 0usize;
-    let prefix = "文件  /  ";
-    for &b in prefix.as_bytes() {
-        tb[tn] = b;
-        tn += 1;
-    }
-    for &b in d.files.dir.title().as_bytes() {
-        if tn < 63 {
-            tb[tn] = b;
-            tn += 1;
-        }
-    }
-    let title = core::str::from_utf8(&tb[..tn]).unwrap_or("");
-    draw_text(t, top_x + 36, wr.origin.y.0 + 11, title, C_TX, 1);
-    // 搜索框 220×26。
+    push_bytes(&mut tb, &mut tn, "文件  /  ");
+    push_bytes(&mut tb, &mut tn, place_s);
+    draw_text(
+        t,
+        top_x + 36,
+        wr.origin.y.0 + 11,
+        buf_as_str(&tb, tn),
+        C_TX,
+        1,
+    );
+
     let sr = d.files_search_rect();
     let s_hover = d.hover_is(sr);
+    let s_focus = d.files.search_focus;
     fill_round(t, sr, 6, C_CARD);
     stroke_round(
         t,
         sr,
         6,
         1,
-        if s_hover {
+        if s_focus {
+            C_LINE_FOCUS
+        } else if s_hover {
             accent_rgba(d.accent)
         } else {
             C_LINE
@@ -1872,34 +1955,123 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         t,
         rect(sr.origin.x.0 + 10, sr.origin.y.0 + 6, 14, 14),
         Icon::Search,
-        C_TX3,
+        if s_focus { accent_rgb(d.accent) } else { C_TX3 },
         false,
     );
-    draw_text(
-        t,
-        sr.origin.x.0 + 32,
-        sr.origin.y.0 + 5,
-        "搜索文件…",
-        C_TX3,
-        1,
-    );
+    let query = d.files.search_str();
+    if query.is_empty() {
+        draw_text(
+            t,
+            sr.origin.x.0 + 32,
+            sr.origin.y.0 + 5,
+            "搜索文件…",
+            C_TX3,
+            1,
+        );
+    } else {
+        draw_text_clipped(
+            t,
+            sr.origin.x.0 + 32,
+            sr.origin.y.0 + 5,
+            query,
+            C_TX,
+            1,
+            Some(sr.origin.x.0 + sr.w.0.saturating_sub(24)),
+        );
+    }
+    if s_focus {
+        let cx = (sr.origin.x.0 + 32 + text_w(query, 1) + 1)
+            .min(sr.origin.x.0 + sr.w.0.saturating_sub(24));
+        blend_rect(t, rect(cx, sr.origin.y.0 + 6, 2, 14), accent_rgba(d.accent));
+    }
+    if d.files.search_len > 0 {
+        let cr = d.files_search_clear_rect();
+        if d.hover_is(cr) {
+            fill_round(t, cr, 5, C_BTN);
+        }
+        draw_icon(
+            t,
+            rect(cr.origin.x.0 + 4, cr.origin.y.0 + 5, 10, 10),
+            Icon::CloseGlyph,
+            C_TX2,
+            false,
+        );
+    }
 
     // 大内容卡片 radius 14 bg card。
     let card = d.files_card_rect();
     fill_round(t, card, 14, C_CARD);
 
-    // 工具栏 56。
+    if d.files.renaming {
+        let rb = d.files_rename_bar_rect();
+        fill_round(t, rb, 10, C_BG2);
+        stroke_round(t, rb, 10, 1, C_LINE_FOCUS, false);
+        draw_text(t, rb.origin.x.0 + 12, rb.origin.y.0 + 9, "重命名", C_TX3, 1);
+        let tx = rb.origin.x.0 + 64;
+        let cr = d.files_rename_confirm_rect();
+        let xr = d.files_rename_cancel_rect();
+        let rs = d.files.rename_str();
+        draw_text_clipped(
+            t,
+            tx,
+            rb.origin.y.0 + 9,
+            rs,
+            C_TX,
+            1,
+            Some(cr.origin.x.0.saturating_sub(6)),
+        );
+        let cx = (tx + text_w(rs, 1) + 1).min(cr.origin.x.0.saturating_sub(4));
+        blend_rect(t, rect(cx, rb.origin.y.0 + 8, 2, 16), accent_rgba(d.accent));
+        let ch = d.hover_is(cr);
+        fill_round(t, cr, 6, if ch { accent_rgba(d.accent) } else { C_BTN });
+        draw_icon(
+            t,
+            rect(cr.origin.x.0 + 6, cr.origin.y.0 + 3, 14, 14),
+            Icon::Check,
+            if ch { on_accent(d.accent) } else { accent_rgb(d.accent) },
+            false,
+        );
+        let xh = d.hover_is(xr);
+        fill_round(t, xr, 6, if xh { C_BTN_HOVER } else { C_BTN });
+        draw_icon(
+            t,
+            rect(xr.origin.x.0 + 7, xr.origin.y.0 + 4, 12, 12),
+            Icon::CloseGlyph,
+            C_TX2,
+            false,
+        );
+    }
+
+    // 工具栏 56：导航 + 操作 + 路径。
     let mut ti = 0usize;
     let tool_icons = [Icon::Back, Icon::Forward, Icon::Up];
     while ti < 3 {
         let tr = d.files_tool_rect(ti);
         let hov = d.hover_is(tr);
-        fill_round(t, tr, 10, if hov { C_BTN_HOVER } else { C_BTN });
+        let enabled = match ti {
+            0 => d.files.can_back(),
+            1 => d.files.can_forward(),
+            _ => d.files.can_up(),
+        };
+        let bg = if !enabled {
+            C_BG2
+        } else if hov {
+            C_BTN_HOVER
+        } else {
+            C_BTN
+        };
+        fill_round(t, tr, 10, bg);
         draw_icon(
             t,
             rect(tr.origin.x.0 + 10, tr.origin.y.0 + 8, 16, 16),
             tool_icons[ti],
-            if hov { C_TX } else { C_TX2 },
+            if !enabled {
+                C_TX3
+            } else if hov {
+                C_TX
+            } else {
+                C_TX2
+            },
             false,
         );
         ti += 1;
@@ -1910,16 +2082,29 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         rect(ts.origin.x.0 + ts.w.0 + 4, card.origin.y.0 + 16, 1, 24),
         C_LINE,
     );
-    let actions = [
-        ("新建", Icon::Folder),
-        ("删除", Icon::Trash),
-        ("更多", Icon::More),
-    ];
+    let trash = d.files.is_trash();
+    let actions: [(&str, Icon); 3] = if trash {
+        [("还原", Icon::Undo), ("清空", Icon::Trash), ("更多", Icon::More)]
+    } else {
+        [("新建", Icon::Folder), ("删除", Icon::Trash), ("更多", Icon::More)]
+    };
     let mut ai = 0usize;
     while ai < 3 {
         let ar = d.files_action_rect(ai);
         let hov = d.hover_is(ar);
-        fill_round(t, ar, 10, if hov { C_BTN_HOVER } else { C_BTN });
+        let active = ai == 2 && (d.files.more_open || d.files.menu_open);
+        fill_round(
+            t,
+            ar,
+            10,
+            if active {
+                accent_soft(d.accent)
+            } else if hov {
+                C_BTN_HOVER
+            } else {
+                C_BTN
+            },
+        );
         draw_icon(
             t,
             rect(ar.origin.x.0 + 10, ar.origin.y.0 + 9, 16, 16),
@@ -1938,68 +2123,69 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         ai += 1;
     }
     let pr = d.files_path_rect();
+    let p_hover = d.hover_is(pr);
+    let p_active = d.files.path_edit;
     fill_round(t, pr, 10, C_BG2);
-    stroke_round(t, pr, 10, 1, C_LINE, false);
+    stroke_round(
+        t,
+        pr,
+        10,
+        1,
+        if d.files.path_error {
+            C_RED_LINE
+        } else if p_active {
+            C_LINE_FOCUS
+        } else if p_hover {
+            accent_rgba(d.accent)
+        } else {
+            C_LINE
+        },
+        false,
+    );
     draw_icon(
         t,
         rect(pr.origin.x.0 + 14, pr.origin.y.0 + 9, 16, 16),
         Icon::Folder,
-        C_TX2,
+        if p_active { accent_rgb(d.accent) } else { C_TX2 },
         false,
     );
-    let path = match d.files.dir {
-        FileDir::Root => "/",
-        FileDir::Docs => "/home/aurora/Documents",
-        FileDir::Project => "/home/aurora/Projects",
-        FileDir::Trash => "/home/aurora/.Trash",
-    };
-    draw_text(t, pr.origin.x.0 + 38, pr.origin.y.0 + 9, path, C_TX2, 1);
+    if p_active {
+        let ps = d.files.path_edit_str();
+        draw_text_clipped(
+            t,
+            pr.origin.x.0 + 38,
+            pr.origin.y.0 + 9,
+            ps,
+            C_TX,
+            1,
+            Some(pr.origin.x.0 + pr.w.0.saturating_sub(10)),
+        );
+        let cx = (pr.origin.x.0 + 38 + text_w(ps, 1) + 1)
+            .min(pr.origin.x.0 + pr.w.0.saturating_sub(10));
+        blend_rect(t, rect(cx, pr.origin.y.0 + 8, 2, 16), accent_rgba(d.accent));
+    } else {
+        let mut pb = [0u8; PATH_CAP];
+        let pn = d.files.current_path(&mut pb);
+        let ps = core::str::from_utf8(&pb[..pn]).unwrap_or("/");
+        draw_text_clipped(
+            t,
+            pr.origin.x.0 + 38,
+            pr.origin.y.0 + 9,
+            ps,
+            C_TX2,
+            1,
+            Some(pr.origin.x.0 + pr.w.0.saturating_sub(10)),
+        );
+    }
 
     // 列表表头 40 bg2 radius 10。
     let hdr = d.files_colhdr_rect();
     fill_round(t, hdr, 10, C_BG2);
-    // 复选框 18。
-    let cb = rect(hdr.origin.x.0 + 14, hdr.origin.y.0 + 11, 18, 18);
-    stroke_round(t, cb, 5, 2, C_TX3, false);
-    // 列位置。
-    let right = hdr.origin.x.0 + hdr.w.0 - 14;
-    let date_w = 92u16;
-    let size_w = 80u16;
-    let perm_w = 92u16;
-    let perm_x = right.saturating_sub(date_w + 14 + size_w + 14 + perm_w);
-    let size_x = perm_x + perm_w + 14;
-    let date_x = size_x + size_w + 14;
-    let name_x = hdr.origin.x.0 + 74;
-    draw_text(t, name_x, hdr.origin.y.0 + 12, "名称", C_TX2, 1);
-    if d.sort_key == SortKey::Name {
-        draw_icon(
-            t,
-            rect(name_x + 36, hdr.origin.y.0 + 15, 12, 10),
-            Icon::ChevronUp,
-            C_TX2,
-            false,
-        );
-    }
-    draw_text(t, perm_x, hdr.origin.y.0 + 12, "权限", C_TX2, 1);
-    draw_text(t, size_x, hdr.origin.y.0 + 12, "大小", C_TX2, 1);
-    draw_text(t, date_x, hdr.origin.y.0 + 12, "修改时间", C_TX2, 1);
-
-    // 行。
-    let entries = d.files.dir.entries();
-    let mut row = 0usize;
-    while row < entries.len() {
-        let rr = d.files_row_rect(row);
-        let selected = d.files.sel == row as i16;
-        let hov = d.hover_is(rr);
-        let hl = rect(rr.origin.x.0, rr.origin.y.0 + 3, rr.w.0, 45);
-        if selected {
-            blend_round(t, hl, 8, accent_soft(d.accent));
-        } else if hov {
-            fill_round(t, hl, 8, C_BG3);
-        }
-        // 复选框
-        let cb = rect(rr.origin.x.0 + 14, rr.origin.y.0 + 17, 18, 18);
-        if selected {
+    let visible = d.files.visible_len();
+    let sel_count = d.files.selected_count() as usize;
+    if d.files.show_checkboxes {
+        let cb = rect(hdr.origin.x.0 + 14, hdr.origin.y.0 + 11, 18, 18);
+        if visible > 0 && sel_count == visible {
             fill_round(t, cb, 5, accent_rgba(d.accent));
             draw_icon(
                 t,
@@ -2011,76 +2197,380 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         } else {
             stroke_round(t, cb, 5, 2, C_TX3, false);
         }
-        // 图标
-        let e = &entries[row];
-        let kind_icon = if e.is_dir {
-            Icon::Folder
-        } else if e.kind == "文本" {
-            Icon::FileText
-        } else {
-            Icon::Terminal
-        };
-        let ic_col = if e.is_dir {
-            accent_rgb(d.accent)
-        } else if e.kind == "文本" {
-            0x7F_A6_E6
-        } else {
-            0xE3_A8_57
-        };
-        draw_icon(
+    }
+    let pc = d.files_col_header_rect(1);
+    let sc = d.files_col_header_rect(2);
+    let dc = d.files_col_header_rect(3);
+    let name_hx = hdr.origin.x.0
+        + if d.files.show_checkboxes { 44 } else { 14 }
+        + 28
+        + 10
+        - 2;
+    let hcols: [(&str, u16); 4] = [
+        ("名称", name_hx),
+        ("权限", pc.origin.x.0),
+        ("大小", sc.origin.x.0),
+        ("修改时间", dc.origin.x.0),
+    ];
+    let mut ci = 0usize;
+    while ci < 4 {
+        draw_text(
             t,
-            rect(rr.origin.x.0 + 46, rr.origin.y.0 + 12, 28, 28),
-            kind_icon,
-            ic_col,
-            false,
+            hcols[ci].1,
+            hdr.origin.y.0 + 12,
+            hcols[ci].0,
+            C_TX2,
+            1,
         );
-        draw_text(t, name_x, rr.origin.y.0 + 18, e.name, C_TX, 1);
-        let perm = if e.is_dir { "rwxr-xr-x" } else { "rw-r--r--" };
-        draw_text(t, perm_x, rr.origin.y.0 + 18, perm, C_TX3, 1);
-        draw_text(t, size_x, rr.origin.y.0 + 18, e.size, C_TX3, 1);
-        let date = file_date(d.files.dir, row);
-        draw_text(t, date_x, rr.origin.y.0 + 18, date, C_TX3, 1);
-        if row + 1 < entries.len() {
+        let active = (ci == 0 && d.files.sort_key == FS_SORT_NAME)
+            || (ci == 2 && d.files.sort_key == FS_SORT_SIZE)
+            || (ci == 3 && d.files.sort_key == FS_SORT_DATE);
+        if active {
+            let arrow = if d.files.sort_asc {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            };
+            draw_icon(
+                t,
+                rect(
+                    hcols[ci].1 + text_w(hcols[ci].0, 1) + 4,
+                    hdr.origin.y.0 + 16,
+                    10,
+                    10,
+                ),
+                arrow,
+                accent_rgb(d.accent),
+                false,
+            );
+        }
+        ci += 1;
+    }
+
+    // 行。
+    let max_rows = d.files_max_rows();
+    let scroll = d.files.scroll as usize;
+    let icon_sz = d.files.icon_px();
+    let check_w = if d.files.show_checkboxes { 34u16 } else { 0u16 };
+    let row_h = d.files_row_height();
+    let list_top = hdr.origin.y.0 + hdr.h.0 + 4;
+    let list_bottom = d.files_footer_rect().origin.y.0.saturating_sub(2);
+    let mut shown = 0usize;
+    while shown < max_rows && scroll + shown < visible {
+        let row = scroll + shown;
+        let Some(e) = d.files.row_entry(row) else {
+            break;
+        };
+        let rr = d.files_row_rect(shown);
+        let selected = d.files.row_is_selected(row);
+        let cut = d.files.row_is_cut(row);
+        let hov = d.hover_is(rr);
+        let hl = rect(rr.origin.x.0, rr.origin.y.0 + 3, rr.w.0, row_h.saturating_sub(6));
+        if selected {
+            blend_round(t, hl, 8, accent_soft(d.accent));
+        } else if hov {
+            fill_round(t, hl, 8, C_BG3);
+        }
+        if d.files.show_checkboxes {
+            let cb = rect(rr.origin.x.0 + 14, rr.origin.y.0 + row_h.saturating_sub(18) / 2, 18, 18);
+            if selected {
+                fill_round(t, cb, 5, accent_rgba(d.accent));
+                draw_icon(
+                    t,
+                    rect(cb.origin.x.0 + 2, cb.origin.y.0 + 2, 14, 14),
+                    Icon::Check,
+                    on_accent(d.accent),
+                    false,
+                );
+            } else {
+                stroke_round(t, cb, 5, 2, C_TX3, false);
+            }
+        }
+        let (icon, ic_col) = file_kind_visual(e.kind(), d.accent);
+        let ix = rr.origin.x.0 + check_w + 10;
+        let iy = rr.origin.y.0 + row_h.saturating_sub(icon_sz) / 2;
+        draw_icon(t, rect(ix, iy, icon_sz, icon_sz), icon, ic_col, false);
+        let name_x = ix + icon_sz + 10;
+        let name = if d.files.show_extensions {
+            e.name()
+        } else {
+            e.name_without_ext()
+        };
+        let ty = rr.origin.y.0 + row_h.saturating_sub(16) / 2;
+        draw_text_clipped(
+            t,
+            name_x,
+            ty,
+            name,
+            if cut { C_TX3 } else { C_TX },
+            1,
+            Some(pc.origin.x.0.saturating_sub(6)),
+        );
+        let perm = if e.is_dir() { "rwxr-xr-x" } else { "rw-r--r--" };
+        draw_text_clipped(
+            t,
+            pc.origin.x.0,
+            ty,
+            perm,
+            C_TX3,
+            1,
+            Some(sc.origin.x.0.saturating_sub(4)),
+        );
+        let mut szb = [0u8; 24];
+        let sz_s = if e.is_dir() {
+            "—"
+        } else {
+            fmt_size_kb(e.size_kb(), &mut szb)
+        };
+        draw_text_clipped(
+            t,
+            sc.origin.x.0,
+            ty,
+            sz_s,
+            C_TX3,
+            1,
+            Some(dc.origin.x.0.saturating_sub(4)),
+        );
+        draw_text_clipped(
+            t,
+            dc.origin.x.0,
+            ty,
+            e.date_label(),
+            C_TX3,
+            1,
+            Some(hdr.origin.x.0 + hdr.w.0.saturating_sub(8)),
+        );
+        if d.files.show_borders && row + 1 < visible {
             fill_rect(
                 t,
                 rect(
                     rr.origin.x.0 + 6,
-                    rr.origin.y.0 + 51,
+                    rr.origin.y.0 + row_h.saturating_sub(1),
                     rr.w.0.saturating_sub(12),
                     1,
                 ),
                 C_DIVIDER,
             );
         }
-        row += 1;
+        shown += 1;
     }
-    if entries.is_empty() {
-        let card = d.files_card_rect();
+    if visible == 0 {
+        let msg = if d.files.is_trash() {
+            "回收站为空"
+        } else if d.files.search_len > 0 {
+            "没有匹配的文件"
+        } else {
+            "这个文件夹是空的"
+        };
         draw_text_center(
             t,
             card.origin.x.0 + card.w.0 / 2,
-            card.origin.y.0 + 130,
-            "这个文件夹是空的",
+            list_top + 36,
+            msg,
             C_TX3,
             1,
         );
     }
-    let _ = top_w;
+    // 竖向滚动条（行数溢出时显示）。
+    if visible > max_rows && max_rows > 0 {
+        let track_h = list_bottom.saturating_sub(list_top);
+        let thumb_h = ((track_h as u32 * max_rows as u32) / visible as u32).max(18) as u16;
+        let max_scroll = visible.saturating_sub(max_rows) as u32;
+        let thumb_y = list_top
+            + (((track_h.saturating_sub(thumb_h)) as u32 * scroll as u32) / max_scroll.max(1)) as u16;
+        fill_round(
+            t,
+            rect(card.origin.x.0 + card.w.0.saturating_sub(7), list_top, 3, track_h),
+            2,
+            C_BTN,
+        );
+        fill_round(
+            t,
+            rect(card.origin.x.0 + card.w.0.saturating_sub(7), thumb_y, 3, thumb_h),
+            2,
+            accent_rgba(d.accent),
+        );
+    }
+
+    // 底部状态栏：选择/项目摘要 + 通知 + 剪贴板。
+    let fr = d.files_footer_rect();
+    let clip_label = if d.files.can_paste() {
+        let mut cb = [0u8; 48];
+        let mut cl = 0usize;
+        push_bytes(&mut cb, &mut cl, "剪贴板：");
+        push_bytes(&mut cb, &mut cl, d.files.clipboard_label());
+        push_bytes(&mut cb, &mut cl, " ");
+        let mut ctmp = [0u8; 12];
+        push_bytes(&mut cb, &mut cl, fmt_u32(d.files.clipboard_count() as u32, &mut ctmp));
+        push_bytes(&mut cb, &mut cl, " 项");
+        Some((cb, cl))
+    } else {
+        None
+    };
+    let clip_w = match &clip_label {
+        Some((cb, cl)) => text_w(buf_as_str(cb, *cl), 1),
+        None => 0,
+    };
+    let footer_right = fr.origin.x.0 + fr.w.0;
+    if let Some((cb, cl)) = &clip_label {
+        draw_text_right(
+            t,
+            footer_right,
+            fr.origin.y.0 + 3,
+            buf_as_str(cb, *cl),
+            C_TX3,
+            1,
+        );
+    }
+    let text_max = footer_right.saturating_sub(if clip_w > 0 { clip_w + 12 } else { 0 });
+    if d.files.notice_len > 0 {
+        draw_text_clipped(
+            t,
+            fr.origin.x.0 + 6,
+            fr.origin.y.0 + 3,
+            d.files.notice_str(),
+            if d.files.path_error { C_WARN } else { accent_rgb(d.accent) },
+            1,
+            Some(text_max),
+        );
+    } else {
+        let mut fb = [0u8; 96];
+        let mut fl = 0usize;
+        let mut ftmp = [0u8; 12];
+        let mut stmp = [0u8; 24];
+        if sel_count > 0 {
+            push_bytes(&mut fb, &mut fl, "已选择 ");
+            push_bytes(&mut fb, &mut fl, fmt_u32(sel_count as u32, &mut ftmp));
+            push_bytes(&mut fb, &mut fl, " 项 · ");
+            push_bytes(&mut fb, &mut fl, fmt_size_kb(d.files.selected_kb(), &mut stmp));
+        } else {
+            push_bytes(&mut fb, &mut fl, fmt_u32(visible as u32, &mut ftmp));
+            push_bytes(&mut fb, &mut fl, " 个项目 · ");
+            push_bytes(&mut fb, &mut fl, fmt_size_kb(d.files.visible_kb(), &mut stmp));
+        }
+        draw_text_clipped(
+            t,
+            fr.origin.x.0 + 6,
+            fr.origin.y.0 + 3,
+            buf_as_str(&fb, fl),
+            C_TX3,
+            1,
+            Some(text_max),
+        );
+    }
+
+    // 弹层：更多选项 / 右键菜单（最后绘制，覆盖在列表之上）。
+    paint_files_overlays(d, t);
 }
 
-fn file_date(dir: FileDir, row: usize) -> &'static str {
-    match (dir, row) {
-        (FileDir::Root, 0) => "2026-11-02 09:10",
-        (FileDir::Root, 1) => "2026-11-02 09:12",
-        (FileDir::Root, 2) => "2026-12-19 18:45",
-        (FileDir::Root, 3) => "2026-12-20 21:03",
-        (FileDir::Root, _) => "2026-12-21 08:12",
-        (FileDir::Docs, 0) => "2026-12-15 11:30",
-        (FileDir::Docs, _) => "2026-12-19 16:05",
-        (FileDir::Project, 0) => "2026-12-18 10:20",
-        (FileDir::Project, 1) => "2026-12-19 22:41",
-        (FileDir::Project, _) => "2026-12-21 09:07",
-        _ => "—",
+fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    if d.files.more_open {
+        let m = d.files_more_rect();
+        fill_round(t, m, 10, C_BG3);
+        stroke_round(t, m, 10, 1, C_LINE, false);
+        let states = [
+            d.files.show_checkboxes,
+            d.files.show_extensions,
+            d.files.show_hidden,
+            d.files.show_borders,
+        ];
+        let mut i = 0usize;
+        while i < 4 {
+            let r = d.files_more_item_rect(i);
+            let hov = d.hover_is(r);
+            if hov {
+                fill_round(t, r, 6, accent_soft(d.accent));
+            }
+            draw_text(t, r.origin.x.0 + 10, r.origin.y.0 + 7, FS_MORE_LABELS[i], C_TX, 1);
+            let cb = rect(r.origin.x.0 + r.w.0.saturating_sub(26), r.origin.y.0 + 8, 16, 16);
+            if states[i] {
+                fill_round(t, cb, 4, accent_rgba(d.accent));
+                draw_icon(
+                    t,
+                    rect(cb.origin.x.0 + 2, cb.origin.y.0 + 2, 12, 12),
+                    Icon::Check,
+                    on_accent(d.accent),
+                    false,
+                );
+            } else {
+                stroke_round(t, cb, 4, 1, C_TX3, false);
+            }
+            i += 1;
+        }
+    }
+    if d.files.menu_open {
+        let m = d.files_menu_rect();
+        fill_round(t, m, 10, C_BG3);
+        stroke_round(t, m, 10, 1, C_LINE, false);
+        let trash = d.files.is_trash();
+        let labels: &[&str] = if trash {
+            &FS_MENU_TRASH_LABELS
+        } else {
+            &FS_MENU_NORMAL_LABELS
+        };
+        let n = d.files_menu_item_count();
+        let sel_n = d.files.selected_count();
+        let mut i = 0usize;
+        while i < n {
+            let r = d.files_menu_item_rect(i);
+            let hov = d.hover_is(r);
+            let enabled = if trash {
+                match i {
+                    1 | 2 => sel_n > 0,
+                    3 => d.files.trash_len > 0,
+                    _ => true,
+                }
+            } else {
+                match i {
+                    1 | 2 | 5 | 6 | 7 | 9 => sel_n > 0,
+                    8 => d.files.can_paste(),
+                    _ => true,
+                }
+            };
+            if hov && enabled {
+                fill_round(t, r, 6, accent_soft(d.accent));
+            }
+            draw_text(
+                t,
+                r.origin.x.0 + 12,
+                r.origin.y.0 + 7,
+                labels.get(i).copied().unwrap_or(""),
+                if enabled { C_TX } else { C_TX3 },
+                1,
+            );
+            i += 1;
+        }
+        // 分组分隔线（与 files_menu_item_rect 的偏移表一致）。
+        if trash {
+            let r1 = d.files_menu_item_rect(1);
+            fill_rect(
+                t,
+                rect(
+                    m.origin.x.0 + 10,
+                    r1.origin.y.0 + 32,
+                    m.w.0.saturating_sub(20),
+                    1,
+                ),
+                C_DIVIDER,
+            );
+        } else {
+            for &idx in &[2usize, 4, 8] {
+                let r = d.files_menu_item_rect(idx);
+                let sep_y = r.origin.y.0 + 32;
+                if sep_y + 1 < m.origin.y.0 + m.h.0 {
+                    fill_rect(
+                        t,
+                        rect(
+                            m.origin.x.0 + 10,
+                            sep_y,
+                            m.w.0.saturating_sub(20),
+                            1,
+                        ),
+                        C_DIVIDER,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -2882,73 +3372,446 @@ fn paint_about<T: PixelTarget>(d: &Desktop, t: &mut T) {
     );
 }
 
-fn stat_card<T: PixelTarget>(t: &mut T, r: Rect, title: &str, value: &str, frac: u8, fill: u32) {
-    fill_round(t, r, 12, C_CARD);
-    let x = r.origin.x.0 + 14;
-    let w = r.w.0.saturating_sub(28);
-    draw_text(t, x, r.origin.y.0 + 12, title, C_TX2, 1);
-    draw_text(t, x, r.origin.y.0 + 34, value, C_TX, 1);
-    let ty = r.origin.y.0 + r.h.0.saturating_sub(22);
-    fill_round(t, rect(x, ty, w, 6), 3, C_BTN);
-    let fw = ((w as u32 * frac as u32) / 100).max(6) as u16;
-    fill_round(t, rect(x, ty, fw.min(w), 6), 3, fill);
+#[allow(clippy::too_many_arguments)]
+fn paint_perf_card<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    title: &str,
+    value: &str,
+    sub: &str,
+    hist: &[u8; MON_HIST],
+    color: u32,
+    cores: Option<&[u8; 4]>,
+) {
+    fill_round(t, r, 10, C_BG2);
+    stroke_round(t, r, 10, 1, C_LINE, false);
+    let pad = 12u16;
+    let x = r.origin.x.0 + pad;
+    let right = r.origin.x.0 + r.w.0.saturating_sub(pad);
+    let w = r.w.0.saturating_sub(pad * 2);
+    draw_text(t, x, r.origin.y.0 + 10, title, C_TX2, 1);
+    draw_text_right(t, right, r.origin.y.0 + 8, value, C_TX, 2);
+    if let Some(cs) = cores {
+        draw_text(t, x, r.origin.y.0 + 44, "4 核", C_TX3, 1);
+        let bx = x + 34;
+        let bw_total = right.saturating_sub(bx);
+        let gap = 6u16;
+        let bw = bw_total.saturating_sub(gap * 3) / 4;
+        let mut i = 0usize;
+        while i < 4 && bw > 0 {
+            let br = rect(bx + i as u16 * (bw + gap), r.origin.y.0 + 52, bw, 6);
+            fill_round(t, br, 3, C_BTN);
+            let pct = cs[i].min(100) as u32;
+            let fw = ((bw as u32 * pct) / 100).max(2) as u16;
+            fill_round(t, rect(br.origin.x.0, br.origin.y.0, fw.min(bw), 6), 3, color);
+            i += 1;
+        }
+    } else {
+        draw_text_clipped(
+            t,
+            x,
+            r.origin.y.0 + 44,
+            sub,
+            C_TX3,
+            1,
+            Some(right),
+        );
+    }
+    let chart_top = r.origin.y.0 + 68;
+    let chart_bottom = r.origin.y.0 + r.h.0.saturating_sub(12);
+    if chart_bottom <= chart_top + 4 || w == 0 {
+        return;
+    }
+    let area = rect(x, chart_top, w, chart_bottom - chart_top);
+    fill_round(t, area, 5, C_BG3);
+    // 三条水平参考线（25% / 50% / 75%）。
+    let mut g = 1u16;
+    while g < 4 {
+        let gy = area.origin.y.0 + area.h.0 * g / 4;
+        blend_rect(
+            t,
+            rect(area.origin.x.0 + 2, gy, area.w.0.saturating_sub(4), 1),
+            argb(0x14, 0xFFFFFF),
+        );
+        g += 1;
+    }
+    let n = MON_HIST as u16;
+    let slot = (area.w.0 / n).max(2);
+    let bw = slot.saturating_sub(1).max(2);
+    let mut i = 0usize;
+    while i < MON_HIST {
+        let v = hist[i].min(100) as u32;
+        let bh = ((area.h.0.saturating_sub(2) as u32 * v) / 100).max(2) as u16;
+        let bx = area.origin.x.0 + i as u16 * slot + 1;
+        if bx + bw <= area.origin.x.0 + area.w.0 {
+            let by = area.origin.y.0 + area.h.0.saturating_sub(bh);
+            let alpha = (0x66 + (i as u32 * 0x6E) / (MON_HIST as u32 - 1)) as u8;
+            blend_rect(
+                t,
+                rect(bx, by, bw, bh),
+                argb(alpha, color & 0x00FF_FFFF),
+            );
+        }
+        i += 1;
+    }
+    // 当前值高亮柱。
+    let last = hist[MON_HIST - 1].min(100) as u32;
+    let lh = ((area.h.0.saturating_sub(2) as u32 * last) / 100).max(2) as u16;
+    let lx = area.origin.x.0 + (MON_HIST as u16 - 1) * slot + 1;
+    if lx + bw <= area.origin.x.0 + area.w.0 {
+        fill_round(
+            t,
+            rect(lx, area.origin.y.0 + area.h.0.saturating_sub(lh), bw, lh),
+            1,
+            color,
+        );
+    }
+}
+
+fn paint_monitor_procs<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let body = d.monitor_body_rect();
+    let heads = ["名称", "CPU", "内存", "状态", "PID"];
+    let keys = [MON_SORT_NAME, MON_SORT_CPU, MON_SORT_MEM, 0xFF, MON_SORT_PID];
+    let mut h = 0usize;
+    while h < 5 {
+        let hr = d.monitor_head_rect(h);
+        let hx = if h == 0 {
+            hr.origin.x.0 + 8
+        } else {
+            hr.origin.x.0
+        };
+        let hy = hr.origin.y.0 + 2;
+        draw_text(t, hx, hy, heads[h], C_TX3, 1);
+        if keys[h] != 0xFF && d.monitor.sort_key == keys[h] {
+            let arrow = if d.monitor.sort_asc {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            };
+            draw_icon(
+                t,
+                rect(hx + text_w(heads[h], 1) + 4, hy + 4, 10, 10),
+                arrow,
+                accent_rgb(d.accent),
+                false,
+            );
+        }
+        h += 1;
+    }
+    fill_rect(
+        t,
+        rect(
+            body.origin.x.0 + 12,
+            body.origin.y.0 + 32,
+            body.w.0.saturating_sub(24),
+            1,
+        ),
+        C_DIVIDER,
+    );
+
+    let list = d.monitor_list_rect();
+    let max_rows = (list.h.0 / 26) as usize;
+    let n = d.monitor.proc_len as usize;
+    let scroll = d.monitor.scroll as usize;
+    let mut shown = 0usize;
+    while shown < max_rows && scroll + shown < n {
+        let Some(p) = d.monitor.row_proc(scroll + shown) else {
+            break;
+        };
+        let rr = d.monitor_row_rect(shown);
+        let selected = d.monitor.sel_pid != 0 && d.monitor.sel_pid == p.pid;
+        let hov = d.hover_is(rr);
+        let hl = rect(rr.origin.x.0, rr.origin.y.0 + 1, rr.w.0, rr.h.0.saturating_sub(2));
+        if selected {
+            blend_round(t, hl, 6, accent_soft(d.accent));
+        } else if hov {
+            fill_round(t, hl, 6, C_BG3);
+        }
+        let cpu_r = d.monitor_head_rect(1);
+        let mem_r = d.monitor_head_rect(2);
+        let st_r = d.monitor_head_rect(3);
+        let pid_r = d.monitor_head_rect(4);
+        let ty = rr.origin.y.0 + 5;
+        // 运行状态小圆点。
+        let dot = if p.status == PROC_RUNNING {
+            C_GREEN
+        } else {
+            C_TX3
+        };
+        fill_circle(t, rr.origin.x.0 + 10, rr.origin.y.0 + 13, 3, dot);
+        let name_limit = if p.protected {
+            cpu_r.origin.x.0.saturating_sub(18)
+        } else {
+            cpu_r.origin.x.0.saturating_sub(4)
+        };
+        draw_text_clipped(
+            t,
+            rr.origin.x.0 + 22,
+            ty,
+            p.name,
+            C_TX,
+            1,
+            Some(name_limit),
+        );
+        if p.protected {
+            draw_icon(
+                t,
+                rect(cpu_r.origin.x.0.saturating_sub(15), rr.origin.y.0 + 7, 12, 12),
+                Icon::Shield,
+                C_WARN,
+                false,
+            );
+        }
+        let mut cb = [0u8; 20];
+        let mut cl = 0usize;
+        let mut t10 = [0u8; 16];
+        let cs = fmt_tenths(p.cpu_x10, &mut t10);
+        push_bytes(&mut cb, &mut cl, cs);
+        push_bytes(&mut cb, &mut cl, "%");
+        draw_text(
+            t,
+            cpu_r.origin.x.0,
+            ty,
+            buf_as_str(&cb, cl),
+            if p.cpu_pct() >= 50 { C_WARN } else { C_TX2 },
+            1,
+        );
+        let mut mb = [0u8; 20];
+        let mut ml = 0usize;
+        let mut mt = [0u8; 12];
+        push_bytes(&mut mb, &mut ml, fmt_u32(p.mem_mb as u32, &mut mt));
+        push_bytes(&mut mb, &mut ml, " MB");
+        draw_text(t, mem_r.origin.x.0, ty, buf_as_str(&mb, ml), C_TX2, 1);
+        draw_text(
+            t,
+            st_r.origin.x.0,
+            ty,
+            p.status_label(),
+            if p.status == PROC_RUNNING {
+                C_GREEN
+            } else {
+                C_TX3
+            },
+            1,
+        );
+        let mut pb = [0u8; 12];
+        draw_text(t, pid_r.origin.x.0, ty, fmt_u32(p.pid as u32, &mut pb), C_TX3, 1);
+        shown += 1;
+    }
+    if n == 0 {
+        draw_text_center(
+            t,
+            list.origin.x.0 + list.w.0 / 2,
+            list.origin.y.0 + 30,
+            "没有可显示的进程",
+            C_TX3,
+            1,
+        );
+    }
+    if n > max_rows && max_rows > 0 {
+        let track_h = list.h.0;
+        let thumb_h = ((track_h as u32 * max_rows as u32) / n as u32).max(18) as u16;
+        let max_scroll = (n - max_rows).max(1) as u32;
+        let thumb_y = list.origin.y.0
+            + (((track_h.saturating_sub(thumb_h)) as u32 * scroll as u32) / max_scroll) as u16;
+        fill_round(
+            t,
+            rect(list.origin.x.0 + list.w.0.saturating_sub(4), list.origin.y.0, 3, track_h),
+            2,
+            C_BTN,
+        );
+        fill_round(
+            t,
+            rect(list.origin.x.0 + list.w.0.saturating_sub(4), thumb_y, 3, thumb_h),
+            2,
+            accent_rgba(d.accent),
+        );
+    }
+
+    // 底栏：摘要 / 通知 + 结束按钮。
+    let footer_y = body.origin.y.0 + body.h.0.saturating_sub(34);
+    fill_rect(
+        t,
+        rect(
+            body.origin.x.0 + 12,
+            footer_y.saturating_sub(2),
+            body.w.0.saturating_sub(24),
+            1,
+        ),
+        C_DIVIDER,
+    );
+    let eb = d.monitor_end_btn_rect();
+    let sel = d.monitor.selected_proc();
+    let enabled = sel.is_some();
+    let bh = d.hover_is(eb);
+    let btn_bg = if enabled && bh {
+        C_RED_LINE
+    } else if enabled {
+        C_BTN
+    } else {
+        C_BG3
+    };
+    fill_round(t, eb, 8, btn_bg);
+    if enabled {
+        stroke_round(t, eb, 8, 1, C_LINE, false);
+    }
+    draw_icon(
+        t,
+        rect(eb.origin.x.0 + 10, eb.origin.y.0 + 6, 12, 12),
+        Icon::Power,
+        if enabled {
+            if bh { C_WHITE } else { C_TX2 }
+        } else {
+            C_TX3
+        },
+        false,
+    );
+    draw_text(
+        t,
+        eb.origin.x.0 + 28,
+        eb.origin.y.0 + 4,
+        "结束进程",
+        if enabled { C_TX } else { C_TX3 },
+        1,
+    );
+    let text_x = body.origin.x.0 + 12;
+    let text_max = eb.origin.x.0.saturating_sub(10);
+    if d.monitor.notice_len > 0 {
+        let notice = d.monitor.notice_str();
+        let warn = notice.contains("不能") || notice.contains("请先");
+        draw_text_clipped(
+            t,
+            text_x,
+            footer_y + 5,
+            notice,
+            if warn { C_WARN } else { C_GREEN },
+            1,
+            Some(text_max),
+        );
+    } else {
+        let mut sb = [0u8; 96];
+        let mut sl = 0usize;
+        let mut t1 = [0u8; 12];
+        push_bytes(&mut sb, &mut sl, "共 ");
+        push_bytes(&mut sb, &mut sl, fmt_u32(d.monitor.proc_count() as u32, &mut t1));
+        push_bytes(&mut sb, &mut sl, " 个进程 · 运行 ");
+        push_bytes(&mut sb, &mut sl, fmt_u32(d.monitor.running_count() as u32, &mut t1));
+        push_bytes(&mut sb, &mut sl, " · 内存 ");
+        push_bytes(&mut sb, &mut sl, fmt_u32(d.monitor.total_mem_mb() as u32, &mut t1));
+        push_bytes(&mut sb, &mut sl, " MB");
+        draw_text_clipped(
+            t,
+            text_x,
+            footer_y + 5,
+            buf_as_str(&sb, sl),
+            C_TX3,
+            1,
+            Some(text_max),
+        );
+    }
+}
+
+fn paint_monitor_perf<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let m = &d.monitor;
+    let c0 = d.monitor_perf_card_rect(0);
+    let c1 = d.monitor_perf_card_rect(1);
+    let c2 = d.monitor_perf_card_rect(2);
+    let c3 = d.monitor_perf_card_rect(3);
+
+    let mut b0 = [0u8; 16];
+    let cpu_s = fmt_u8_pct(m.cpu_now(), &mut b0);
+    paint_perf_card(
+        t,
+        c0,
+        "CPU",
+        cpu_s,
+        "",
+        &m.cpu_hist,
+        accent_rgba(d.accent),
+        Some(&m.cores),
+    );
+
+    let mut b1 = [0u8; 24];
+    let mem_s = fmt_mem_gb(m.mem_used_tenths_gb(), &mut b1);
+    paint_perf_card(t, c1, "内存", mem_s, "", &m.mem_hist, C_GREEN, None);
+
+    let mut b2 = [0u8; 16];
+    let disk_s = fmt_u8_pct(m.disk_used_pct(), &mut b2);
+    let mut sub2 = [0u8; 40];
+    let mut s2l = 0usize;
+    let mut dt = [0u8; 28];
+    push_bytes(&mut sub2, &mut s2l, "已用 ");
+    push_bytes(
+        &mut sub2,
+        &mut s2l,
+        fmt_disk_gb(m.disk_used_gb(), m.disk_total_gb(), &mut dt),
+    );
+    paint_perf_card(
+        t,
+        c2,
+        "磁盘",
+        disk_s,
+        buf_as_str(&sub2, s2l),
+        &m.disk_hist,
+        C_WARN,
+        None,
+    );
+
+    let mut b3 = [0u8; 20];
+    let net_s = fmt_rate(m.net_tenths_mbps(), &mut b3);
+    let mut sub3 = [0u8; 32];
+    let mut s3l = 0usize;
+    let mut nt = [0u8; 20];
+    push_bytes(&mut sub3, &mut s3l, "↑ ");
+    push_bytes(&mut sub3, &mut s3l, fmt_rate(m.net_up_tenths_mbps(), &mut nt));
+    paint_perf_card(
+        t,
+        c3,
+        "网络",
+        net_s,
+        buf_as_str(&sub3, s3l),
+        &m.net_hist,
+        rgb(0x60_A5_FA),
+        None,
+    );
 }
 
 fn paint_monitor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let c = d.content_rect(App::Monitor);
     fill_rect(t, c, C_BG2);
-    let pad = 16u16;
-    let x = c.origin.x.0 + pad;
-    let w = c.w.0.saturating_sub(pad * 2);
-    draw_text(t, x, c.origin.y.0 + pad, "系统概览", C_TX, 1);
-    draw_text_right(t, x + w, c.origin.y.0 + pad, "实时演示数据", C_TX3, 1);
-    let top = c.origin.y.0 + pad + 28;
-    let gap = 10u16;
-    let cw = w.saturating_sub(gap) / 2;
-    let cr = rect(x, top, cw, 92);
-    stat_card(t, cr, "CPU", "23%", 23, accent_rgba(d.accent));
-    let cr2 = rect(x + cw + gap, top, cw, 92);
-    stat_card(t, cr2, "内存", "6.1 / 16 GB", 38, C_GREEN);
-    let cr3 = rect(x, top + 92 + gap, w, 92);
-    stat_card(t, cr3, "磁盘", "412 / 512 GB", 80, C_WARN);
-    let info = rect(x, top + 2 * (92 + gap), w, 92);
-    fill_round(t, info, 12, C_CARD);
-    let mut ub = [0u8; 32];
-    let un = fmt_uptime(d.uptime_secs, &mut ub);
-    let up_s = core::str::from_utf8(&ub[..un]).unwrap_or("运行 --:--:--");
-    draw_text(
+    let tabs = d.monitor_tabs_rect();
+    segmented(t, tabs, &["进程", "性能"], d.monitor.tab as usize, d.accent);
+    // 顶部摘要（与 host-ui monitor-app 顶部状态行呼应）。
+    let mut hb = [0u8; 96];
+    let mut hl = 0usize;
+    let mut b0 = [0u8; 16];
+    let mut b1 = [0u8; 16];
+    let mut b2 = [0u8; 16];
+    let mut b3 = [0u8; 20];
+    push_bytes(&mut hb, &mut hl, "CPU ");
+    push_bytes(&mut hb, &mut hl, fmt_u8_pct(d.monitor.cpu_now(), &mut b0));
+    push_bytes(&mut hb, &mut hl, " · 内存 ");
+    push_bytes(&mut hb, &mut hl, fmt_u8_pct(d.monitor.mem_now(), &mut b1));
+    push_bytes(&mut hb, &mut hl, " · 磁盘 ");
+    push_bytes(&mut hb, &mut hl, fmt_u8_pct(d.monitor.disk_now(), &mut b2));
+    push_bytes(&mut hb, &mut hl, " · 网络 ");
+    push_bytes(&mut hb, &mut hl, fmt_rate(d.monitor.net_tenths_mbps(), &mut b3));
+    draw_text_right(
         t,
-        info.origin.x.0 + 14,
-        info.origin.y.0 + 12,
-        "运行状态",
-        C_TX2,
-        1,
-    );
-    draw_text(t, info.origin.x.0 + 14, info.origin.y.0 + 36, up_s, C_TX, 1);
-    draw_text(
-        t,
-        info.origin.x.0 + 14,
-        info.origin.y.0 + 60,
-        "已打开窗口",
+        c.origin.x.0 + c.w.0.saturating_sub(14),
+        tabs.origin.y.0 + 6,
+        buf_as_str(&hb, hl),
         C_TX3,
         1,
     );
-    let mut open_n = 0u32;
-    for w in &d.wins {
-        if w.open {
-            open_n += 1;
-        }
+
+    let body = d.monitor_body_rect();
+    fill_round(t, body, 12, C_CARD);
+    if d.monitor.tab == 0 {
+        paint_monitor_procs(d, t);
+    } else {
+        paint_monitor_perf(d, t);
     }
-    let mut ob = [0u8; 12];
-    let os = fmt_u32(open_n, &mut ob);
-    draw_text_right(
-        t,
-        info.origin.x.0 + info.w.0 - 14,
-        info.origin.y.0 + 60,
-        os,
-        C_TX2,
-        1,
-    );
 }
 
 fn paint_browser<T: PixelTarget>(d: &Desktop, t: &mut T) {

@@ -7,13 +7,22 @@ use crate::apps::{
     sort_order, write_hms, FileDir, IconSize, SortKey, DEFAULT_ORDER, ICONS, ICON_COUNT,
 };
 use crate::{
-    fmt_clock, fmt_uptime, mix, rect, rgb, App, Desktop, Update, ACCENTS, ACCENT_NAMES, APP_COUNT,
-    BAR_H, CALC_KEYS, CONTROL_H, CONTROL_W, CTX_H, CTX_W, DOCK_SLOTS, DOCK_TRASH_SLOT, DOCK_W,
-    LAUNCHER_H, LAUNCHER_TILES, LAUNCHER_W, WALLPAPER_COUNT, WALLPAPER_NAMES, WIDGET_W,
+    fmt_clock, fmt_uptime, mix, rect, rgb, App, Desktop, FilesState, MonitorState, Update, ACCENTS,
+    ACCENT_NAMES, APP_COUNT, BAR_H, CALC_KEYS, CONTROL_H, CONTROL_W, CTX_H, CTX_W, DOCK_SLOTS,
+    DOCK_TRASH_SLOT, DOCK_W, FS_SORT_DATE, LAUNCHER_H, LAUNCHER_TILES, LAUNCHER_W, MON_SORT_CPU,
+    MON_SORT_NAME, WALLPAPER_COUNT, WALLPAPER_NAMES, WIDGET_W,
 };
 
 fn screen() -> Desktop {
     Desktop::new(1280, 800)
+}
+
+fn row_name_bytes(f: &FilesState, row: usize) -> Vec<u8> {
+    if let Some(e) = f.row_entry(row) {
+        e.name().as_bytes().to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 fn center(r: Rect) -> (u16, u16) {
@@ -106,7 +115,8 @@ fn initial_state_matches_host_ui_defaults() {
         d.window_stack(),
         &[App::Terminal.index() as u8, App::Files.index() as u8]
     );
-    assert_eq!(d.files.dir, FileDir::Docs);
+    assert_eq!(d.files.dir, FileDir::Documents);
+    assert_eq!(d.files.visible_len(), 6);
     assert_eq!(d.control_flags, [true, true, false, false]);
     assert_eq!(d.brightness, 70);
     assert_eq!(d.volume, 45);
@@ -248,7 +258,7 @@ fn icon_click_selects_then_opens() {
     d.on_click(x, y);
     d.on_click(x, y);
     assert_eq!(d.focused_app(), Some(App::Files));
-    assert_eq!(d.files.dir, FileDir::Docs);
+    assert_eq!(d.files.dir, FileDir::Documents);
     // 点击桌面空白清掉选中。
     let (x, y) = center(d.icon_cell_rect(0));
     d.on_click(x, y);
@@ -577,37 +587,47 @@ fn files_layout_and_interaction() {
         (r0.origin.x.0, r0.origin.y.0, r0.w.0, r0.h.0),
         (398, 214, 732, 52)
     );
-    // 默认 Docs 两行，侧栏选中第 1 行“文档”。
-    assert_eq!(d.files.dir, FileDir::Docs);
+    // 默认打开 Documents 六项，侧栏选中第 1 行“文档”。
+    assert_eq!(d.files.dir, FileDir::Documents);
     assert!(d.files_sidebar_selected(1));
     assert!(!d.files_sidebar_selected(0));
-    assert_eq!(d.files.dir.entries().len(), 2);
-    // 点击第 0 行：选中；再点非目录：不变。
+    assert_eq!(d.files.visible_len(), 6);
+    // 点击第 0 行（内核文档目录）：首次选中，再次点击进入。
     let (x, y) = center(d.files_row_rect(0));
     d.on_click(x, y);
     assert_eq!(d.files.sel, 0);
+    assert_eq!(d.files.dir, FileDir::Documents);
     d.on_click(x, y);
-    assert_eq!(d.files.sel, 0);
-    // 侧栏“项目资料”第 6 行 → Project 三行。
-    let (x, y) = center(d.files_sidebar_rect(6));
+    assert_eq!(d.files.dir, FileDir::KernelDocs);
+    assert_eq!(d.files.visible_len(), 3);
+    // 侧栏“下载”第 2 行 → Downloads 两项。
+    let (x, y) = center(d.files_sidebar_rect(2));
     d.on_click(x, y);
-    assert_eq!(d.files.dir, FileDir::Project);
-    assert!(d.files_sidebar_selected(6));
-    assert_eq!(d.files.dir.entries().len(), 3);
-    // 第 0 行 DOCS 目录：第一次选中，第二次进入 Docs。
-    let (x, y) = center(d.files_row_rect(0));
+    assert_eq!(d.files.dir, FileDir::Downloads);
+    assert!(d.files_sidebar_selected(2));
+    assert_eq!(d.files.visible_len(), 2);
+    // 侧栏“系统盘”第 5 行 → Root；上方返回/前进按钮可在历史中往返。
+    let (x, y) = center(d.files_sidebar_rect(5));
     d.on_click(x, y);
-    d.on_click(x, y);
-    assert_eq!(d.files.dir, FileDir::Docs);
-    // 侧栏回收站 → 空目录渲染不 panic。
+    assert_eq!(d.files.dir, FileDir::Root);
+    assert_eq!(d.files.visible_len(), 3);
+    let (bx, by) = center(d.files_tool_rect(0));
+    d.on_click(bx, by);
+    assert_eq!(d.files.dir, FileDir::Downloads);
+    let (fx, fy) = center(d.files_tool_rect(1));
+    d.on_click(fx, fy);
+    assert_eq!(d.files.dir, FileDir::Root);
+    // 侧栏“网络”第 7 行：未挂载提示，目录不变。
     let (x, y) = center(d.files_sidebar_rect(7));
     d.on_click(x, y);
-    assert_eq!(d.files.dir, FileDir::Trash);
-    assert!(d.files.dir.entries().is_empty());
+    assert_eq!(d.files.dir, FileDir::Root);
+    assert_eq!(d.files.notice_str(), "网络位置未挂载");
+    // 回收站可渲染不 panic。
     let mut buf = vec![0u32; 640 * 400];
     {
         let mut small = Desktop::new(640, 400);
         small.files.open(FileDir::Trash);
+        assert_eq!(small.files.trash_len, 5);
         let mut mt = MemoryTarget::new(&mut buf, 640, 400, 640);
         small.render(&mut mt, rect(0, 0, 640, 400));
     }
@@ -1127,4 +1147,370 @@ fn widgets_and_dock_render_without_panic_on_small_screen() {
     let mut buf3 = vec![0u32; 1024 * 768];
     let mut mt3 = MemoryTarget::new(&mut buf3, 1024, 768, 1024);
     third.render(&mut mt3, rect(0, 0, 1024, 768));
+}
+
+#[test]
+fn files_mutating_model_ops_and_sort() {
+    // 固定容量模型的栈体量护栏：Desktop 在核内不能撑爆任务栈。
+    assert!(core::mem::size_of::<FilesState>() <= 8192);
+    assert!(core::mem::size_of::<MonitorState>() <= 4096);
+
+    let mut f = FilesState::new();
+    assert_eq!(f.dir, FileDir::Documents);
+    assert_eq!(f.visible_len(), 6);
+    assert!(f.open_path("/home/aurora/Downloads"));
+    assert_eq!(f.dir, FileDir::Downloads);
+    assert_eq!(f.visible_len(), 2);
+    assert!(f.new_folder());
+    assert_eq!(f.notice_str(), "已新建文件夹");
+    assert_eq!(f.visible_len(), 3);
+    assert_eq!(f.selected_count(), 1);
+    assert!(f.new_text());
+    assert_eq!(f.notice_str(), "已新建文本文档");
+    assert_eq!(f.visible_len(), 4);
+    assert_eq!(f.copy_selected(), 1);
+    assert_eq!(f.clipboard_count(), 1);
+    assert!(f.can_paste());
+    assert!(f.paste());
+    assert_eq!(f.notice_str(), "已粘贴副本");
+    assert_eq!(f.visible_len(), 5);
+    assert!(f.select_row(1));
+    let before = row_name_bytes(&f, 1);
+    assert!(!before.is_empty(), "重命名前应能取到第 2 行名称");
+    assert!(f.rename_begin());
+    assert!(f.rename_push(b'Z'));
+    assert!(f.rename_commit());
+    assert_eq!(f.notice_str(), "已重命名");
+    let mut want = before.clone();
+    want.push(b'Z');
+    let want_s = core::str::from_utf8(&want).unwrap_or("");
+    let mut found = false;
+    for r in 0..f.visible_len() {
+        if f.row_entry(r).is_some_and(|e| e.name() == want_s) {
+            found = true;
+        }
+    }
+    assert!(found, "重命名后的条目应在列表中");
+    // 重命名冲突与空名校验。
+    assert!(f.select_row(0));
+    assert!(f.rename_begin());
+    while f.rename_len > 0 {
+        f.key(0x08);
+    }
+    assert!(!f.rename_commit());
+    assert_eq!(f.notice_str(), "名称无效");
+    f.rename_cancel();
+
+    // 删除进回收站 → 还原回原目录 → 清空回收站。
+    let mut f2 = FilesState::new();
+    f2.open(FileDir::Downloads);
+    let n0 = f2.visible_len();
+    assert!(f2.select_row(0));
+    let target = row_name_bytes(&f2, 0);
+    assert!(!target.is_empty(), "删除前应能取到首行名称");
+    assert!(f2.delete_selected());
+    assert_eq!(f2.notice_str(), "已移至回收站");
+    assert_eq!(f2.visible_len(), n0 - 1);
+    assert_eq!(f2.trash_len, 6);
+    f2.open(FileDir::Trash);
+    let mut tr = None;
+    for r in 0..f2.visible_len() {
+        if f2.row_entry(r).is_some_and(|e| e.name().as_bytes() == target.as_slice()) {
+            tr = Some(r);
+        }
+    }
+    assert!(tr.is_some(), "回收站应出现刚删除的条目");
+    if let Some(tr_row) = tr {
+        assert!(f2.select_row(tr_row));
+        assert!(f2.trash_restore_selected());
+    }
+    assert_eq!(f2.trash_len, 5);
+    assert_eq!(f2.notice_str(), "已还原到原位置");
+    f2.open(FileDir::Downloads);
+    assert_eq!(f2.visible_len(), n0);
+    f2.open(FileDir::Trash);
+    assert!(f2.trash_empty());
+    assert_eq!(f2.trash_len, 0);
+    assert_eq!(f2.notice_str(), "回收站已清空");
+    assert!(f2.is_trash());
+    assert_eq!(f2.visible_len(), 0);
+
+    // 剪切/粘贴跨目录移动。
+    let mut fc = FilesState::new();
+    fc.open(FileDir::Downloads);
+    assert!(fc.select_row(0));
+    let moved = row_name_bytes(&fc, 0);
+    assert!(!moved.is_empty(), "剪切前应能取到首行名称");
+    assert_eq!(fc.cut_selected(), 1);
+    assert!(fc.clipboard_label() == "已剪切");
+    fc.open(FileDir::Desktop);
+    let before_n = fc.visible_len();
+    assert!(fc.paste());
+    assert_eq!(fc.notice_str(), "已移动到此处");
+    assert_eq!(fc.visible_len(), before_n + 1);
+    assert!((0..fc.visible_len())
+        .any(|r| fc.row_entry(r).is_some_and(|e| e.name().as_bytes() == moved.as_slice())));
+
+    // 排序：修改时间默认最新在前（日期档升序），目录始终在前。
+    let mut fs = FilesState::new();
+    fs.open(FileDir::Documents);
+    fs.set_sort(FS_SORT_DATE);
+    assert_eq!(fs.sort_key, FS_SORT_DATE);
+    assert!(fs.sort_asc);
+    let mut last_date = 0u8;
+    let mut seen_file = false;
+    let mut seen_dir_after_file = false;
+    for r in 0..fs.visible_len() {
+        let Some(e) = fs.row_entry(r) else {
+            break;
+        };
+        if e.is_dir() {
+            if seen_file {
+                seen_dir_after_file = true;
+            }
+        } else {
+            if seen_file {
+                assert!(e.date() >= last_date);
+            }
+            last_date = e.date();
+            seen_file = true;
+        }
+    }
+    assert!(!seen_dir_after_file);
+
+    // 搜索过滤 / 隐藏项目开关。
+    let mut fh = FilesState::new();
+    fh.open(FileDir::Documents);
+    fh.search_focus();
+    for b in b"readme" {
+        assert!(fh.key(*b));
+    }
+    assert_eq!(fh.visible_len(), 1);
+    assert!(fh.row_entry(0).is_some_and(|e| e.name() == "README.md"));
+    fh.search_clear();
+    assert_eq!(fh.visible_len(), 6);
+    fh.open(FileDir::Aurora);
+    let vis = fh.visible_len();
+    assert!(fh.toggle_view(2));
+    assert!(fh.visible_len() > vis);
+
+    // 路径编辑失败与取消。
+    let mut fp = FilesState::new();
+    fp.path_edit_begin();
+    assert!(fp.path_edit_str().starts_with('/'));
+    fp.path_edit_cancel();
+    assert!(!fp.path_edit);
+    fp.path_edit_begin();
+    assert!(!fp.open_path("/no/such/path"));
+    assert_eq!(fp.dir, FileDir::Documents);
+}
+
+#[test]
+fn files_ui_menus_rename_search_zoom_and_trash() {
+    let mut d = screen();
+    // 更多菜单：悬停与切换“显示复选框”。
+    let (mx, my) = center(d.files_action_rect(2));
+    d.on_click(mx, my);
+    assert!(d.files.more_open);
+    let mi = d.files_more_item_rect(0);
+    let (x, y) = center(mi);
+    d.on_pointer_move(x, y, false);
+    assert_eq!(d.hover_rect_at(x, y), Some(mi));
+    d.on_click(x, y);
+    assert!(!d.files.more_open);
+    assert!(!d.files.show_checkboxes);
+    // 工具栏“新建”。
+    let (x, y) = center(d.files_action_rect(0));
+    let u = d.on_click(x, y);
+    assert!(!u.is_empty());
+    assert_eq!(d.files.notice_str(), "已新建文件夹");
+    assert_eq!(d.files.visible_len(), 7);
+
+    // 行右键菜单 188×319 → 悬停并点击“重命名”。
+    let (x, y) = center(d.files_row_rect(0));
+    let u = d.on_right_click(x, y);
+    assert!(!u.is_empty());
+    assert!(d.files.menu_open);
+    assert_eq!((d.files_menu_rect().w.0, d.files_menu_rect().h.0), (188, 319));
+    let rename = d.files_menu_item_rect(5);
+    let (rx, ry) = center(rename);
+    d.on_pointer_move(rx, ry, false);
+    assert_eq!(d.hover_rect_at(rx, ry), Some(rename));
+    d.on_click(rx, ry);
+    assert!(!d.files.menu_open);
+    assert!(d.files.renaming);
+    d.on_key(b'Z');
+    let u = d.on_key(0x0D);
+    assert!(!u.is_empty());
+    assert!(
+        !d.files.renaming,
+        "notice={} path_edit={} rename_len={}",
+        d.files.notice_str(),
+        d.files.path_edit,
+        d.files.rename_len
+    );
+    assert_eq!(d.files.notice_str(), "已重命名");
+
+    // 搜索框位于标题栏：点击聚焦、输入过滤、点清除恢复。
+    let (sx, sy) = center(d.files_search_rect());
+    d.on_click(sx, sy);
+    assert!(d.files.search_focus);
+    type_str(&mut d, "README");
+    assert_eq!(d.files.search_str(), "README");
+    assert_eq!(d.files.visible_len(), 1);
+    let cr = d.files_search_clear_rect();
+    let (cx, cy) = center(cr);
+    d.on_pointer_move(cx, cy, false);
+    assert_eq!(d.hover_rect_at(cx, cy), Some(cr));
+    let u = d.on_click(cx, cy);
+    assert!(!u.is_empty());
+    assert_eq!(d.files.search_str(), "");
+    assert_eq!(d.files.visible_len(), 7);
+
+    // 路径栏点击进入编辑，Esc 取消。
+    let (px, py) = center(d.files_path_rect());
+    d.on_click(px, py);
+    assert!(d.files.path_edit);
+    d.on_key(0x1B);
+    assert!(!d.files.path_edit);
+
+    // 缩放滑块：拖到两端改变行高。
+    let zr = d.files_zoom_rect();
+    let (tx0, tw) = d.files_zoom_track();
+    d.on_click(tx0 + tw, zr.origin.y.0 + 12);
+    assert_eq!(d.files.zoom, 100);
+    assert_eq!(d.files_row_height(), 72);
+    d.on_click(tx0, zr.origin.y.0 + 12);
+    assert_eq!(d.files.zoom, 0);
+    assert_eq!(d.files_row_height(), 40);
+    d.files.set_zoom_from_x(tx0 + tw * 38 / 100, tx0, tw);
+
+    // 列头排序：修改时间默认最新在前，再点反向。
+    let (hx, hy) = center(d.files_col_header_rect(3));
+    d.on_click(hx, hy);
+    assert_eq!(d.files.sort_key, FS_SORT_DATE);
+    assert!(d.files.sort_asc);
+    d.on_click(hx, hy);
+    assert!(!d.files.sort_asc);
+
+    // 回收站：右键菜单 188×133，还原单项，然后清空。
+    d.files.open(FileDir::Trash);
+    assert_eq!(d.files.visible_len(), 5);
+    let (x, y) = center(d.files_row_rect(0));
+    d.on_right_click(x, y);
+    assert!(d.files.menu_open);
+    assert_eq!((d.files_menu_rect().w.0, d.files_menu_rect().h.0), (188, 133));
+    let restore = d.files_menu_item_rect(1);
+    let (rx, ry) = center(restore);
+    d.on_click(rx, ry);
+    assert_eq!(d.files.trash_len, 4);
+    assert!(!d.files.menu_open);
+    let (x, y) = center(d.files_row_rect(0));
+    d.on_right_click(x, y);
+    assert!(d.files.menu_open);
+    let empty = d.files_menu_item_rect(3);
+    let (ex, ey) = center(empty);
+    d.on_click(ex, ey);
+    assert_eq!(d.files.trash_len, 0);
+    assert_eq!(d.files.notice_str(), "回收站已清空");
+    let _ = render_full(&d);
+}
+
+#[test]
+fn monitor_tabs_sorting_and_end_process() {
+    let mut d = screen();
+    open_via_dock(&mut d, App::Monitor);
+    assert_eq!(d.focused_app(), Some(App::Monitor));
+    assert_eq!(d.win_rect(App::Monitor), rect(260, 60, 600, 400));
+    assert_eq!(d.monitor.tab, 0);
+    assert_eq!(d.monitor.proc_count(), 7);
+
+    // 默认按 CPU 降序，首行是受保护的 aurora-kernel，结束只给提示。
+    assert_eq!(d.monitor.sort_key, MON_SORT_CPU);
+    assert!(!d.monitor.sort_asc);
+    let (x, y) = center(d.monitor_row_rect(0));
+    d.on_click(x, y);
+    assert_ne!(d.monitor.sel_pid, 0);
+    assert!(d.monitor.selected_proc().is_some_and(|p| p.protected));
+    let (ex, ey) = center(d.monitor_end_btn_rect());
+    d.on_click(ex, ey);
+    assert_eq!(d.monitor.proc_count(), 7);
+    assert_eq!(d.monitor.notice_str(), "受保护进程不能结束");
+    // 每秒刷新不能吞掉通知。
+    d.monitor.tick();
+    assert_eq!(d.monitor.notice_str(), "受保护进程不能结束");
+
+    // 点“名称”列头：升序；挑一个非受保护进程，在列表里点选并结束。
+    let (hx, hy) = center(d.monitor_head_rect(0));
+    d.on_click(hx, hy);
+    assert_eq!(d.monitor.sort_key, MON_SORT_NAME);
+    assert!(d.monitor.sort_asc);
+    let mut pick_row = usize::MAX;
+    let mut pick_pid = 0u16;
+    for r in 0..d.monitor.proc_count() as usize {
+        if let Some(p) = d.monitor.row_proc(r) {
+            if !p.protected {
+                pick_row = r;
+                pick_pid = p.pid;
+                break;
+            }
+        }
+    }
+    assert!(pick_row != usize::MAX, "应至少有一个非受保护进程");
+    let (x, y) = center(d.monitor_row_rect(pick_row));
+    d.on_click(x, y);
+    assert_eq!(d.monitor.sel_pid, pick_pid);
+    let (ex, ey) = center(d.monitor_end_btn_rect());
+    d.on_click(ex, ey);
+    assert_eq!(d.monitor.proc_count(), 6);
+    assert_eq!(d.monitor.sel_pid, 0);
+    assert!(d.monitor.notice_str().starts_with("已结束"));
+
+    // CPU 列头：切回 CPU 时默认降序，再点一次改为升序。
+    let (hx, hy) = center(d.monitor_head_rect(1));
+    d.on_click(hx, hy);
+    assert_eq!(d.monitor.sort_key, MON_SORT_CPU);
+    assert!(!d.monitor.sort_asc);
+    d.on_click(hx, hy);
+    assert!(d.monitor.sort_asc);
+
+    // 页签切换 + 脏区局部重绘与全屏一致。
+    let mut buf = render_full(&d);
+    let (tx, ty) = center(d.monitor_tab_rect(1));
+    let u = d.on_click(tx, ty);
+    assert_eq!(d.monitor.tab, 1);
+    for k in 0..u.len() {
+        if let Some(r) = u.get(k) {
+            render_into(&d, &mut buf, r);
+        }
+    }
+    assert_eq!(buf, render_full(&d));
+    let (tx, ty) = center(d.monitor_tab_rect(0));
+    let u = d.on_click(tx, ty);
+    assert_eq!(d.monitor.tab, 0);
+    for k in 0..u.len() {
+        if let Some(r) = u.get(k) {
+            render_into(&d, &mut buf, r);
+        }
+    }
+    assert_eq!(buf, render_full(&d));
+
+    // 同秒 tick 确定性：两个独立桌面同一时间序列得到相同监视器状态。
+    let mut a = Desktop::new(1280, 800);
+    let mut b = Desktop::new(1280, 800);
+    a.wins[App::Monitor.index()].open = true;
+    b.wins[App::Monitor.index()].open = true;
+    let ua = a.tick(Some(3_000_000));
+    let ub = b.tick(Some(3_000_000));
+    assert!(!ua.is_empty() && !ub.is_empty());
+    assert_eq!(a.monitor, b.monitor);
+    let _ = render_full(&a);
+
+    // 640×400 小屏渲染两页签不 panic。
+    let mut small = Desktop::new(640, 400);
+    small.wins[App::Monitor.index()].open = true;
+    small.monitor.set_tab(1);
+    let _ = render_full(&small);
+    small.monitor.set_tab(0);
+    let _ = render_full(&small);
 }

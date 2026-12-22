@@ -1073,3 +1073,14 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 **本文档 13 章里 11 章完成；两章（§4 gui 启动目标、§9 host-ui 迁移）写完了设计，**
 **但实现依赖本机不具备的条件 —— 那不是「没写」，是「本机做不到」。**
 
+---
+
+## 附：ADR-800 自研 AUI 桌面的 Files / Monitor 实现现状（2026-12-23）
+
+> 以下是 `crates/aui-desktop` 当前实现快照，不改变上文 2026-12-05 的历史草案结论；权威实现与读数见 ADR-796..800 与 `BACKLOG.md`。
+
+- **Files（`crates/aui-desktop/src/apps/files.rs`，`no_std`/零堆/零 unsafe）**：进程内固定容量可写文件树（13 个基础目录 + 3 个动态槽；每目录最多 8 项、回收站 6 项、剪贴板 4 项），支持导航/历史/路径编辑、搜索、隐藏项/扩展名/复选框/分隔线开关、多选/全选、名称/大小/日期排序（目录在前、日期升序=最新在前）、0–100 缩放、新建文件夹/文本、重命名、复制/剪切/粘贴（克隆/移动/防自身子树）、删除/还原/永久删除/清空与通知；右键菜单普通 10 项（188×319）/回收站 4 项（188×133）、“更多”4 项（210×140）。**边界**：演示树未接 VFS/不落盘。
+- **Monitor（`crates/aui-desktop/src/apps/monitor.rs`）**：7 个初始进程（PID1/52 受保护）、最多 12 项、40 格 CPU/内存/磁盘/网络历史、4 核利用率、确定性 LCG `tick`；进程/性能双页、名称/CPU/内存/PID 排序、受保护进程拒绝结束、普通进程移出列表、2×2 性能卡与历史柱状图；通知不随每秒刷新清除。**边界**：演示数据，未接真实调度器/采样/kill。
+- **视觉与交互**：`lib.rs` / `paint.rs` 按 `crates/host-ui/ui/apps/{files-app,monitor-app}.slint` 与 `crates/host-ui/src/{files,monitor}.rs` 的几何/颜色 token 对齐；`aui-desktop` 宿主测试 **36 passed**（含 `FilesState <= 8192`、`MonitorState <= 4096` 栈预算护栏），`aui-render` **61 passed**，`aurora.py check` **57/57 ok**；QEMU/OVMF/KVM 19 张截图复验 Files 菜单/搜索/缩放/回收站与 Monitor 进程/性能/结束进程。
+- **关联记录**：ADR-796（desktop-ui 镜像）、ADR-797（脏区合并/窗口栈/悬停）、ADR-799（按 host-ui 重写渲染与 8 位 alpha）、ADR-800（本轮 Files/Monitor 升级）。
+
