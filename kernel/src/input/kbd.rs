@@ -463,6 +463,31 @@ pub fn inject_char(ch: u8) -> bool {
     true
 }
 
+
+/// ADR-789：把 UI 方向键槽（0x80 上 / 0x81 下）翻成终端转义序列
+/// `ESC [ A` / `ESC [ B` 注入控制台字符环，供 shell 的 `EscParser` 消费。
+///
+/// 走 `inject_char` 的同一条环写路径，**不进 `PUSHED` 分账**：这三个字节是
+/// 一次按键的展开，不是三个扫描码字节，否则 `字节 = 入环 + 丢弃 + break + 扩展 + 吞掉 + 不映射` 恒等式会被打破。
+/// 先看空位 >= 3，宁可整段不送也不送半截（半个 `ESC [` 会被 shell 当字面字符）。
+/// 非方向键返回 `true`（已丢弃，不算失败）。
+pub fn inject_arrow(k: u8) -> bool {
+    let last = if k == 0x80 {
+        b'A'
+    } else if k == 0x81 {
+        b'B'
+    } else {
+        return true;
+    };
+    let h = HEAD.load(Ordering::Acquire);
+    let t = TAIL.load(Ordering::Acquire);
+    let used = (h + RING_CAP - t) % RING_CAP;
+    if RING_CAP - 1 - used < 3 {
+        return false;
+    }
+    inject_char(0x1B) && inject_char(b'[') && inject_char(last)
+}
+
 /// **ADR-392**：环里有没有待取字符（不消费）。
 ///
 /// 与 [`read_char`] **同源**（都读 `HEAD`/`TAIL`）。`INPUT_POLL`(57) 用这个，

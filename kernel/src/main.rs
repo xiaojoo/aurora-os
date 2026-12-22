@@ -5060,8 +5060,14 @@ impl LiveTerm {
             if menu_modal {
                 self.menu_keys();
             } else {
-                // 面板关着：方向键没有别的用主，**当场丢掉**，否则会在下一次开面板时补跳一格。
-                let _ = crate::kbd::take_ui_key();
+                // ADR-789：面板关着时方向键归控制台行编辑（shell 历史）：把 UI 槽里的
+                // 上/下（0x80/0x81）翻成 `ESC [ A/B` 注入字符环。其余 UI 键没有别的
+                // 用主，取走丢掉，否则会在下一次开面板时补跳一格。
+                if let Some(k) = crate::kbd::take_ui_key() {
+                    if !crate::kbd::inject_arrow(k) {
+                        crate::log_info!("键盘: 方向键注入失败 ring_full=1");
+                    }
+                }
                 if let Some(k) = crate::kbd::take_shortcut() {
                     sel_repaint = self.shortcut_key(k);
                 }

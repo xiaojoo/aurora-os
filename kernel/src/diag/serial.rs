@@ -402,6 +402,12 @@ fn sid_of(sid: usize) -> usize {
 pub fn mirror_bytes_sid(sid: usize, b: &[u8]) {
     let sid = sid_of(sid);
     for &x in b {
+        // ADR-789：form feed（0x0C，Ctrl+L）清掉该会话的画面环；
+        // 这一字节不存进环。与 `mirror_reset_sid` 同一口径。
+        if x == 0x0C {
+            MIRROR_POS[sid].store(0, Ordering::Relaxed);
+            continue;
+        }
         let i = MIRROR_POS[sid].fetch_add(1, Ordering::Relaxed);
         MIRROR[sid][i % MIRROR_BYTES].store(x, Ordering::Relaxed);
     }

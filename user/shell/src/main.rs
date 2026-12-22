@@ -793,6 +793,23 @@ fn ctrl_c(console: u64, b: u8) -> bool {
     true
 }
 
+/// ADR-789：Ctrl+L（form feed 0x0C）清屏。发 0x0C 让终端（live 字符环）清画面，
+/// 再重画提示符和当前输入行。独立 `#[inline(never)]` 防止 `_start` 出现跳转表
+/// .rodata 绝对重定位（ADR-357 教训）。
+#[inline(never)]
+fn ctrl_l(console: u64, b: u8, line: &[u8], len: usize) -> bool {
+    if !aurora_shell_core::is_ctrl_l(b) {
+        return false;
+    }
+    let ff = [0x0Cu8];
+    con_write(console, &ff);
+    con_write(console, msg(M_PROMPT));
+    if let Some(s) = line.get(..len) {
+        con_write(console, s);
+    }
+    true
+}
+
 /// 把一个小整数按十进制写出去（no_std 里没有格式化器可用，也不引依赖）。
 fn put_u64(h: u64, mut v: u64) {
     let mut buf = [0u8; 20];
@@ -992,6 +1009,9 @@ pub extern "C" fn _start(si_va: u64) -> ! {
         if ctrl_c(console, b) {
             len = 0;
             overflow = false;
+            continue;
+        }
+        if ctrl_l(console, b, &line, len) {
             continue;
         }
         if b == 0x08 || b == 0x7f {

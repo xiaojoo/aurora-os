@@ -980,12 +980,26 @@ fn t_tile_geom() -> bool {
         let doc_copy_a = n_doc_a == 5 && (0..n_doc_a).all(|i| clip_byte(i) == b"l1\nl2"[i]);
         let n_doc_b = clip_copy_doc(sid, 157, 5, &dsel);
         let doc_copy_b = n_doc_b == 5 && (0..n_doc_b).all(|i| clip_byte(i) == b"l1\nl2"[i]);
+        // ADR-789：form feed（Ctrl+L）清该会话画面环；FF 自身不存，旧行不残留。
+        crate::serial::mirror_reset_sid(sid);
+        crate::serial::mirror_bytes_sid(sid, b"old1\nold2");
+        let ff_old = crate::serial::mirror_len_sid(sid) == 9;
+        crate::serial::mirror_bytes_sid(sid, b"x\x0cnew\nline");
+        let ff_len = crate::serial::mirror_len_sid(sid) == 8
+            && crate::serial::mirror_total_sid(sid) == 8
+            && crate::serial::mirror_newlines_sid(sid) == 1
+            && crate::serial::mirror_byte_sid(sid, 0) == b'n';
+        let ff0 = body_view_line(sid, 39, 157, 0, 0, &mut line);
+        let ff0_ok = ff0 == 3 && &line[..ff0] == b"new";
+        let ff1 = body_view_line(sid, 39, 157, 0, 1, &mut line);
+        let ff1_ok = ff1 == 4 && &line[..ff1] == b"line";
+        let ff_ok = ff_old && ff_len && ff0_ok && ff1_ok;
         crate::serial::mirror_reset_sid(sid);
         clip_clear();
         empty0 && bytes_ok && l0_ok && l1_ok && a_ok && b_ok && c_ok
             && cr_short && sc0_ok && sc1_ok && cr_scroll && sc_copy_ok
             && dtot && doc0 && doc1 && first0 && prj_ok && prj_part && prj_none
-            && doc_copy_a && doc_copy_b
+            && doc_copy_a && doc_copy_b && ff_ok
     };
     let ok = ok_lr && ok_tb && ok3 && ok4 && ok_tiny
         && hit_l && hit_r && hit_edge_l && hit_edge_r && hit_top
@@ -2249,8 +2263,42 @@ fn t_input_grab_scancode_chain() -> bool {
         && !kbd::shortcut_claims(true, 0x1B)
         && !kbd::shortcut_claims(true, 0x0D);
 
-    let sc_ok = f && g && h;
-    crate::log_info!("grab2-sc: Ctrl跟踪={} 快捷键旁路={} 纯判定={} ⇒ {}", f, g, h, sc_ok);
+    // ---- 判据 I（ADR-789）：方向键走 UI 槽（0x80 上 / 0x81 下），主循环翻成 `ESC [ A/B`
+    // 注入字符环；shell 的 EscParser 才收得到。先用真实扫描码 E0 48 / E0 50 喂出槽值。
+    kbd::set_ui_capture(false);
+    while kbd::read_char().is_some() {}
+    let _ = kbd::take_ui_key();
+    kbd::feed_scancode(0xE0);
+    kbd::feed_scancode(0x48);
+    let i_up_slot = kbd::take_ui_key() == Some(0x80);
+    let i_up_inj = kbd::inject_arrow(0x80);
+    let i_up_bytes = kbd::read_char() == Some(0x1B)
+        && kbd::read_char() == Some(b'[')
+        && kbd::read_char() == Some(b'A')
+        && kbd::read_char().is_none();
+    kbd::feed_scancode(0xE0);
+    kbd::feed_scancode(0x50);
+    let i_dn_slot = kbd::take_ui_key() == Some(0x81);
+    let i_dn_inj = kbd::inject_arrow(0x81);
+    let i_dn_bytes = kbd::read_char() == Some(0x1B)
+        && kbd::read_char() == Some(b'[')
+        && kbd::read_char() == Some(b'B')
+        && kbd::read_char().is_none();
+    let i_other = kbd::inject_arrow(0x1B) && kbd::read_char().is_none();
+    let i = i_up_slot && i_up_inj && i_up_bytes && i_dn_slot && i_dn_inj && i_dn_bytes && i_other;
+
+    // ---- 判据 J（ADR-789）：Ctrl+L 经 ISR 路径入环是 0x0C（form feed），且不归快捷键槽。
+    kbd::set_shortcut_capture(true);
+    kbd::feed_scancode(0x1D);   // Ctrl make
+    kbd::feed_scancode(0x26);   // 'l' make ⇒ Ctrl+L = 0x0C
+    let j_ctrl = kbd::take_shortcut().is_none() && kbd::read_char() == Some(0x0C);
+    kbd::feed_scancode(0x9D);
+    kbd::feed_scancode(0x26);
+    let j_plain = kbd::read_char() == Some(b'l');
+    kbd::set_shortcut_capture(false);
+    let j = j_ctrl && j_plain;
+    let sc_ok = f && g && h && i && j;
+    crate::log_info!("grab2-sc: Ctrl跟踪={} 快捷键旁路={} 纯判定={} 方向键注入={} CtrlL={} ⇒ {}", f, g, h, i, j, sc_ok);
     if !sc_ok {
         crate::log_fatal!("grab2-sc: 判据不成立 Ctrl跟踪={} 快捷键旁路={} 纯判定={}", f, g, h);
     }

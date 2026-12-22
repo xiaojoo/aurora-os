@@ -299,6 +299,14 @@ impl Default for EscParser {
     }
 }
 
+/// ADR-789：Ctrl+L（form feed，`0x0C`）是交互 shell 的清屏键。
+///
+/// 纯判定放在这里，shell 读行循环与宿主用例共用同一个函数；
+/// 变异把 `0x0C` 改成别的字节，宿主用例当场红。
+pub fn is_ctrl_l(b: u8) -> bool {
+    b == 0x0C
+}
+
 // ---------------------------------------------------------------- S-D 别名（ADR-390）
 
 /// 最多几个别名。
@@ -794,6 +802,16 @@ mod tests {
         let mut out = [0u8; 128];
         let n = a.entry(0, &mut out).expect("entry");
         assert_eq!(&out[..n], b"ll=ls -l");
+    }
+
+    /// ADR-789：Ctrl+L 只认 form feed（0x0C），不把普通字母/回车/控制码当清屏。
+    #[test]
+    fn ctrl_l_is_form_feed_only() {
+        assert!(is_ctrl_l(0x0C));
+        assert!(!is_ctrl_l(b'l'));
+        assert!(!is_ctrl_l(b'\r'));
+        assert!(!is_ctrl_l(0x03));
+        assert!(!is_ctrl_l(0x0D));
     }
 
 }
