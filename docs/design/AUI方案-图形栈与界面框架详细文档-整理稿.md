@@ -1171,3 +1171,15 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **测试与读数**：`cursor_is_windows_arrow_antialiased_with_white_core_and_negative_sample` 断言非对角线对称、左缘深描边/白芯、右斜边外侧背景、尾柄白芯连通到 `(7px,16px)`、尾端下方背景、白芯/AA 计数与足迹外背景，并以实心方块作负样本；`aui-desktop` **45 passed / 0 failed**，clippy 零告警，`aurora.py check` **57/57 ok**（`.scratch/check808.log`）；内核 **43,469,952 B** sha256 `d892a7914fe2405eee9d6dedca7108a1c239f40df857a26744a2d539dc1b94a9`、ISO **47,433,728 B** sha256 `26d8b04e4d6578e5a9e0b3c1717ec4cd02b297c1a53afaae6cb5d2632ccf53b2`；QEMU/OVMF/KVM `READY 3.003 s`、9 张 `desk803-01..09.png` 与 `.scratch/cursor_qemu808.png`（10×）复验。
 - **边界**：1280×800 @1× CPU 光栅、无 GPU/合成器；自研解析多边形光标非 Windows 光标主题；QMP 截图不含宿主光标；默认档 ktests/全量矩阵/Miri/真机/签名未复跑；AOCI 索引未更新（MCP 不可用）。
 - **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805、ADR-806、ADR-807、ADR-808（本轮）。
+
+
+## 附：ADR-809 Windows 指针修订——外侧描边与竖直对称尾柄（2026-12-23）
+
+> 本条为最新实现快照；权威读数见 ADR-809 与 `BACKLOG.md`。
+
+- **根因**：ADR-808 用外轮廓 + 内侧 1px 距离场求内芯，把约 3px 宽的手工尾柄两侧各吃掉 1px，白芯只剩约 1px 且左右黑边不等；尾柄四边形两边也不平行，低分辨率下显得歪斜。
+- **修正**：改为“白色剪影 + 外侧 1px 黑描边”。`CURSOR_HEAD_WHITE` 5 顶点 `(16,16)→(16,256)→(104,200)→(112,192)→(176,192)`；`CURSOR_TAIL_WHITE` 矩形 `x=7..9px、y=12.5..18px`，关于 `x=8px` 严格左右对称。`cursor_near_edge` 用 `i64` 精确比较 `num < 256*len2` 求外侧 1px 描边；`cursor_inside` 返回 0 透明/1 描边/2 白芯，`draw_cursor` 仍 8×8 子采样先混 `C_BG0` 再混 `C_WHITE`。尾柄白芯 2px、左右黑边各 1px 等宽、底端水平黑边（外轮廓 x=6..10px、底端 y=19px）。
+- **绘制与脏区**：`draw_cursor` 仍扫 `x..x+15`、`y..y+21`，`Desktop::cursor_rect` 不变，热点仍在左上尖端。
+- **测试与读数**：`cursor_is_windows_arrow_with_symmetric_tail_outward_stroke_and_negative_sample` 断言箭头非 `y=x` 对称、左缘黑描边/白芯、右斜边外侧背景、左翼白芯到第 12 行、尾柄两列白芯、左右黑边相等、第 15..19 行/第 5..10 列关于 `x=8px` 逐像素镜像；负样本为“单侧多一列黑边的歪尾柄”（镜像判据拒绝）与“实心方块”（缺口/描边判据拒绝）。`aui-desktop` **45 passed / 0 failed**，clippy 零告警，`aurora.py check` **57/57 ok**（`.scratch/check809.log`）；内核 **43,471,664 B** sha256 `6f210164048bd52b3ccbdd1b4e0b595e8700073ca1b43dc893f0a7a26dbc4576`、ISO **47,435,776 B** sha256 `5c10ac85d04151e3d17b122184336fe594d8102bb25306495a7881164eae9d62`；QEMU/OVMF/KVM `READY 3.603 s`、9 张 `desk803-01..09.png` 与 `.scratch/cursor_qemu809.png`（10×）复验。
+- **边界**：1280×800 @1× CPU 光栅、无 GPU/合成器；自研解析多边形光标非 Windows 光标主题；QMP 截图不含宿主光标；默认档 ktests/全量矩阵/Miri/真机/签名未复跑；AOCI 索引未更新（MCP 不可用）。
+- **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805、ADR-806、ADR-807、ADR-808、ADR-809（本轮）。

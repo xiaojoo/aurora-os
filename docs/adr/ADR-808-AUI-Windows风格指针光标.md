@@ -2,6 +2,8 @@
 
 状态：已采纳（2026-12-23；用户上传标准 Windows 指针参考图并明确“做成这样啊”，取代 ADR-807 的对角线对称箭头；`aui-desktop` **45 passed / 0 failed**、clippy 零告警、`aurora.py check` **57/57 ok**，内核与桌面 ISO 重建，OVMF/KVM QMP 9 张截图与 10× 光标裁剪复验；未改 syscall ABI、锁序、`mm`/`sched`/`trap`，未引入新依赖/堆/`unsafe`/浮点）
 
+> 修订：指针造型与描边方式已由 ADR-809 修订（白色剪影 + 外侧描边、竖直对称尾柄）；本页保留 ADR-808 当时的记录。
+
 - 范围：修改 `crates/aui-desktop/src/paint.rs`、`crates/aui-desktop/src/lib.rs`；文档 `docs/adr/INDEX.md`、`BACKLOG.md`、`docs/design/AUI方案-图形栈与界面框架详细文档-整理稿.md`
 - 关联：ADR-801（SDF 图标/软阴影）、ADR-805（圆角/圆形解析 AA 与头像）、ADR-806（任务栏矢量图标与光标重做）、ADR-807（被本 ADR 取代的对角线对称箭头光标）
 

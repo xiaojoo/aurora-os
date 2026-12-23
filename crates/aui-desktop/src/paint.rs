@@ -6029,25 +6029,26 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
 // 指针
 // ---------------------------------------------------------------------------
 
-/// 标准 Windows 风格指针：指向左上，左缘竖直、右缘斜切、右下带斜尾巴，黑色
-/// 1px 描边包住白色内芯。`outer=true` 为外轮廓，false 为距各边至少 1px 的
-/// 白色内芯。坐标单位为 1/16 像素，原点在热点（左上尖端）。
-const CURSOR_OUTER: [(i32, i32); 7] = [
-    (0, 0),     // 尖端
-    (0, 264),   // 左翼底端
-    (64, 200),  // 翼与尾之间的凹口
-    (108, 304), // 尾底左角
-    (170, 288), // 尾底右角
-    (112, 208), // 尾与右翼之间的凹口
-    (192, 208), // 右翼底端（水平边到凹口）
+/// Windows 风格指针（ADR-808 修订）：白色剪影由「箭头」和「左右对称的竖直尾柄」
+/// 两个多边形组成，黑色 1px 描边画在白色剪影外侧。坐标单位为 1/16 像素，
+/// 原点在热点（左上外描边尖角）。
+const CURSOR_HEAD_WHITE: [(i32, i32); 5] = [
+    (16, 16),   // 白芯尖角 (1px,1px)
+    (16, 256),  // 左翼白芯底端 (1px,16px)
+    (104, 200), // 左翼与右翼之间的斜底边
+    (112, 192), // 右翼水平底边左端 (7px,12px)
+    (176, 192), // 右翼水平底边右端 (11px,12px)
 ];
+// 竖直尾柄白芯 x=7..9px、y=12.5..18px，关于 x=8px 严格左右对称；
+// 外侧描边扩展为 x=6..10px、底端 y=19px，左右各 1px、底端 1px 黑边。
+const CURSOR_TAIL_WHITE: [(i32, i32); 4] = [(112, 200), (144, 200), (144, 288), (112, 288)];
 
-fn cursor_point_in_poly(rx: i32, ry: i32) -> bool {
+fn cursor_point_in_poly(pts: &[(i32, i32)], rx: i32, ry: i32) -> bool {
     let mut wn = 0i32;
     let mut i = 0usize;
-    while i < CURSOR_OUTER.len() {
-        let (x1, y1) = CURSOR_OUTER[i];
-        let (x2, y2) = CURSOR_OUTER[(i + 1) % CURSOR_OUTER.len()];
+    while i < pts.len() {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % pts.len()];
         let cross = (x2 - x1) * (ry - y1) - (rx - x1) * (y2 - y1);
         if y1 <= ry {
             if y2 > ry && cross > 0 {
@@ -6061,20 +6062,14 @@ fn cursor_point_in_poly(rx: i32, ry: i32) -> bool {
     wn != 0
 }
 
-fn cursor_inside(rx: i32, ry: i32, outer: bool) -> bool {
-    if rx < 0 || ry < 0 || !cursor_point_in_poly(rx, ry) {
-        return false;
-    }
-    if outer {
-        return true;
-    }
-    // 内芯：到每条外轮廓边的距离都不小于 1px（16 个单位），用 i64 精确比较
-    // 距离平方，避免任何浮点与开方。斜边、凹口和尾巴都自动得到一致描边。
-    const INSET2: i64 = 16 * 16;
+/// 点到多边形任一边的距离是否小于 1px（16 个定点单位）。用 i64 精确比较
+/// 距离平方，无浮点/开方：`dist² = num/len2 < 256`。
+fn cursor_near_edge(pts: &[(i32, i32)], rx: i32, ry: i32) -> bool {
+    const STROKE2: i64 = 16 * 16;
     let mut i = 0usize;
-    while i < CURSOR_OUTER.len() {
-        let (x1, y1) = CURSOR_OUTER[i];
-        let (x2, y2) = CURSOR_OUTER[(i + 1) % CURSOR_OUTER.len()];
+    while i < pts.len() {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % pts.len()];
         let dx = (x2 - x1) as i64;
         let dy = (y2 - y1) as i64;
         let vx = (rx - x1) as i64;
@@ -6082,14 +6077,30 @@ fn cursor_inside(rx: i32, ry: i32, outer: bool) -> bool {
         let len2 = dx * dx + dy * dy;
         let dot = vx * dx + vy * dy;
         let t = dot.clamp(0, len2);
-        // dist² = num / len2；比较 num < inset² * len2。值域 < 2e10，i64 富余。
         let num = (vx * vx + vy * vy) * len2 - 2 * t * dot + t * t;
-        if num < INSET2 * len2 {
-            return false;
+        if num < STROKE2 * len2 {
+            return true;
         }
         i += 1;
     }
-    true
+    false
+}
+
+/// 返回 0=透明，1=外侧 1px 黑描边，2=白色剪影内芯。
+fn cursor_inside(rx: i32, ry: i32) -> u8 {
+    if rx < 0 || ry < 0 {
+        return 0;
+    }
+    if cursor_point_in_poly(&CURSOR_HEAD_WHITE, rx, ry)
+        || cursor_point_in_poly(&CURSOR_TAIL_WHITE, rx, ry)
+    {
+        return 2;
+    }
+    if cursor_near_edge(&CURSOR_HEAD_WHITE, rx, ry) || cursor_near_edge(&CURSOR_TAIL_WHITE, rx, ry)
+    {
+        return 1;
+    }
+    0
 }
 
 fn draw_cursor<T: PixelTarget>(t: &mut T, x: u16, y: u16) {
@@ -6113,11 +6124,12 @@ fn draw_cursor<T: PixelTarget>(t: &mut T, x: u16, y: u16) {
                 let mut sx = 0u32;
                 while sx < 8 {
                     let rx = (px as i32 - x as i32) * 16 + sx as i32 * 2 + 1;
-                    if cursor_inside(rx, ry, false) {
+                    let cov = cursor_inside(rx, ry);
+                    if cov != 0 {
                         outer_n += 1;
-                        white_n += 1;
-                    } else if cursor_inside(rx, ry, true) {
-                        outer_n += 1;
+                        if cov == 2 {
+                            white_n += 1;
+                        }
                     }
                     sx += 1;
                 }
@@ -6288,7 +6300,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_is_windows_arrow_antialiased_with_white_core_and_negative_sample() {
+    fn cursor_is_windows_arrow_with_symmetric_tail_outward_stroke_and_negative_sample() {
         let w = 48u16;
         let h = 48u16;
         let bg = 0xFF20_2020u32;
@@ -6300,24 +6312,65 @@ mod tests {
             draw_cursor(&mut mt, cx, cy);
         }
         let at = |x: u16, y: u16| buf[(y * w + x) as usize];
-        // 标准 Windows 指针造型（ADR-808）：左缘竖直（带黑色描边），右缘斜切，
-        // 右下有斜尾巴，因此不再关于 y=x 对称。
+        // 标准 Windows 指针轮廓（ADR-808 修订）：白色剪影 + 外侧 1px 黑描边。
+        // 箭头本体仍不关于 y=x 对称；尾柄改为竖直矩形，关于 x=8px 左右对称。
         assert_ne!(
             at(cx, cy + 8),
             at(cx + 8, cy),
             "Windows cursor must not mirror across y=x"
         );
-        // 左缘竖直边：第 6 行左侧是深色描边，内部是白芯。
+        // 左缘竖直黑描边 + 白芯；右斜边外侧与右翼底端之外是背景。
         assert_eq!(at(cx + 2, cy + 6), C_WHITE);
         assert_ne!(at(cx, cy + 6), C_WHITE);
         assert_ne!(at(cx, cy + 6), bg);
-        // 右斜边外侧与尖端右上是背景，右翼底端之外也是背景。
         assert_eq!(at(cx + 8, cy + 3), bg);
         assert_eq!(at(cx + 13, cy + 9), bg);
-        // 尾柄向右下伸到约 (7px,16px)，白芯一直连续到尾巴。
+        // 白芯在左翼底部延伸到第 12 行，右侧是黑色水平底边 + 竖直对称尾柄。
+        assert_eq!(at(cx + 2, cy + 12), C_WHITE);
+        assert_ne!(at(cx + 10, cy + 12), C_WHITE);
         assert_eq!(at(cx + 7, cy + 16), C_WHITE);
+        assert_eq!(at(cx + 8, cy + 16), C_WHITE);
+        // 尾柄左右黑边各 1px 且逐像素相等；第 15..19 行、第 5..10 列关于
+        // x=8px 镜像：尾柄白芯/左右描边/底端黑边完全对称。
+        assert_eq!(at(cx + 6, cy + 16), at(cx + 9, cy + 16));
+        assert_ne!(at(cx + 6, cy + 16), C_WHITE);
+        assert_ne!(at(cx + 6, cy + 16), bg);
+        assert_eq!(at(cx + 7, cy + 18), at(cx + 8, cy + 18));
         assert_eq!(at(cx + 8, cy + 19), bg);
-        // 负样本：把指针外接矩形整块填白的“实心方块”会同时破坏右上缺口与
+        let tail_symmetric = |b: &[u32]| -> bool {
+            let mut dy = 15u16;
+            while dy < 20 {
+                let mut dx = 5u16;
+                while dx < 11 {
+                    let mirror = 15 - dx;
+                    if b[(cy + dy) as usize * w as usize + (cx + dx) as usize]
+                        != b[(cy + dy) as usize * w as usize + (cx + mirror) as usize]
+                    {
+                        return false;
+                    }
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            true
+        };
+        assert!(tail_symmetric(&buf), "cursor tail must mirror about x=8px");
+        // 负样本 1：单侧多一列黑边的歪尾柄会被对称判据拒绝。
+        let mut asym = vec![bg; w as usize * h as usize];
+        let mut ay = 15u16;
+        while ay < 19 {
+            asym[(cy + ay) as usize * w as usize + (cx + 6) as usize] = C_BG0;
+            asym[(cy + ay) as usize * w as usize + (cx + 7) as usize] = C_WHITE;
+            asym[(cy + ay) as usize * w as usize + (cx + 8) as usize] = C_WHITE;
+            asym[(cy + ay) as usize * w as usize + (cx + 9) as usize] = C_BG0;
+            asym[(cy + ay) as usize * w as usize + (cx + 10) as usize] = C_BG0;
+            ay += 1;
+        }
+        assert!(
+            !tail_symmetric(&asym),
+            "asymmetric tail must fail mirror check"
+        );
+        // 负样本 2：把指针外接矩形整块填白的“实心方块”会同时破坏右上缺口与
         // 左缘深色描边判据，因此上面的断言能真实拒绝错误造型。
         let mut block = vec![bg; w as usize * h as usize];
         let mut by = 0u16;
@@ -6361,7 +6414,7 @@ mod tests {
             partial >= 24,
             "cursor edges should be antialiased, got {partial}"
         );
-        // 扫描足迹外保持背景：15×21 覆盖整个新指针，不多画旧 21×21 的空白区。
+        // 扫描足迹外保持背景。
         assert_eq!(at(cx + 15, cy + 6), bg);
         assert_eq!(at(cx + 6, cy + 21), bg);
     }
