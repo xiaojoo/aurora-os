@@ -28,6 +28,9 @@ pub use apps::{
     FS_MENU_NORMAL_LABELS, FS_MENU_TRASH_H, FS_MENU_TRASH_LABELS, FS_MENU_W, FS_MORE_H,
     FS_MORE_LABELS, FS_MORE_W, FS_SORT_DATE, FS_SORT_NAME, FS_SORT_SIZE, ICONS, ICON_COUNT,
     MON_HIST, MON_SORT_CPU, MON_SORT_MEM, MON_SORT_NAME, MON_SORT_PID, PATH_CAP, PROC_MAX,
+    AccessState, AccountState, AppsState, DisplayState, NetworkState, OverviewState,
+    PowerState, SettingsGroup, SettingsPage, SoundState, StorageState, SystemState,
+    TimeState, InputState, SETTINGS_NAV, permille_to_percent,
     PROC_RUNNING, PROC_SLEEPING, TERM_INPUT_MAX, TERM_LINES, TERM_LINE_BYTES, TODO_INIT,
 };
 
@@ -762,7 +765,15 @@ pub struct Desktop {
     /// 编辑器状态。
     pub(crate) editor: EditorState,
     /// 设置页当前分栏：0 外观 / 1 桌面 / 2 系统。
+    ///
+    /// **迁移后改为** `SETTINGS_NAV`（12 项）的下标，默认 0 = 总览，
+    /// 与 host-ui `settings-nav.slint` 的 `page: "overview"` 默认值对齐。
+    /// 原"桌面"分栏（图标大小/排序方式）已退场——那两个状态
+    /// （`icon_size`/`sort_key`）本来就能通过桌面右键菜单改，设置里是冗余入口，
+    /// 且 host-ui 里这两项本来就在桌面右键菜单,不在设置里。
     pub(crate) settings_tab: u8,
+    /// "总览"页状态（迁移自 `page-overview.slint`）。
+    pub(crate) settings_overview: OverviewState,
     /// 图片应用选中的图片。
     pub(crate) photo_sel: u8,
     /// 最近一次 tick 的运行秒数。
@@ -849,6 +860,7 @@ impl Desktop {
             files_zoom_drag: false,
             editor: EditorState::new(),
             settings_tab: 0,
+            settings_overview: OverviewState::new(),
             photo_sel: 0,
             uptime_secs: None,
         }
@@ -1843,19 +1855,38 @@ impl Desktop {
         )
     }
 
+    /// 侧栏导航第 `i` 项（0..=11，对应 `SETTINGS_NAV` 顺序）的矩形。
+    ///
+    /// **迁移后改为**循环布局：每组一个组标题（18px）+ 组内每行 34px（行距 2px），
+    /// 组与组之间多留 12px。替换了原来写死的"0/1 一组，2 单独一组"的双标签几何。
     pub(crate) fn settings_tab_rect(&self, i: usize) -> Rect {
         let w = self.settings_win();
-        let top = w.origin.y.0 + WINDOW_TITLEBAR_H;
-        let (card_y, row) = match i {
-            0 | 1 => (top + 10 + 34 + 4 + 35 + 4, i as u16),
-            _ => (top + 10 + 34 + 4 + 35 + 77 + 35 + 4, 0),
-        };
-        rect(
-            w.origin.x.0 + 16,
-            card_y + row * 35,
-            SETTINGS_SIDEBAR_W - 32,
-            34,
-        )
+        let list_top = w.origin.y.0 + WINDOW_TITLEBAR_H + 10 + 34 + 12;
+        let mut y = list_top;
+        let mut last_group: Option<SettingsGroup> = None;
+        let mut idx = 0usize;
+        while idx < SETTINGS_NAV.len() {
+            let (group, _, _) = SETTINGS_NAV[idx];
+            if last_group != Some(group) {
+                if last_group.is_some() {
+                    y += 12;
+                }
+                y += 18;
+                last_group = Some(group);
+            }
+            if idx == i {
+                return rect(w.origin.x.0 + 16, y, SETTINGS_SIDEBAR_W - 32, 34);
+            }
+            y += 34 + 2;
+            idx += 1;
+        }
+        rect(w.origin.x.0 + 16, y, SETTINGS_SIDEBAR_W - 32, 34)
+    }
+
+    /// 第 `i` 项侧栏导航对应的组标题矩形顶边 y（仅在它是该组第一项时有意义，
+    /// 渲染层用它判断要不要画组标题文字）。
+    pub(crate) fn settings_group_label_y(&self, i: usize) -> u16 {
+        self.settings_tab_rect(i).origin.y.0.saturating_sub(18)
     }
 
     pub(crate) fn settings_main_rect(&self) -> Rect {
@@ -1950,6 +1981,32 @@ impl Desktop {
         let cw = self.settings_content_w();
         let cy = self.settings_content_origin().1;
         rect(cx + 16, cy + 198 + i as u16 * 44, cw.saturating_sub(32), 38)
+    }
+
+    // ---- 设置 · 总览页几何（迁移自 page-overview.slint）----
+
+    /// "文件历史记录"开关的矩形（存储管理卡片第一行）。
+    pub(crate) fn settings_overview_toggle_rect(&self) -> Rect {
+        let cx = self.settings_content_x();
+        let cw = self.settings_content_w();
+        let cy = self.settings_content_origin().1;
+        rect(cx + cw.saturating_sub(16 + 44), cy + 50 + 8, 44, 24)
+    }
+
+    /// "立即备份"按钮的矩形（存储管理卡片第二行）。
+    pub(crate) fn settings_overview_backup_btn_rect(&self) -> Rect {
+        let cx = self.settings_content_x();
+        let cw = self.settings_content_w();
+        let cy = self.settings_content_origin().1;
+        rect(cx + cw.saturating_sub(16 + 84), cy + 50 + 54, 84, 28)
+    }
+
+    /// "重建"（搜索索引）按钮的矩形（同步与索引卡片第二行）。
+    pub(crate) fn settings_overview_reindex_btn_rect(&self) -> Rect {
+        let cx = self.settings_content_x();
+        let cw = self.settings_content_w();
+        let cy = self.settings_content_origin().1;
+        rect(cx + cw.saturating_sub(16 + 72), cy + 300 + 46, 72, 28)
     }
 
     // ---- 计算器几何 ----
@@ -3665,15 +3722,34 @@ impl Desktop {
     fn settings_click(&mut self, x: u16, y: u16) -> Update {
         let c = self.content_rect(App::Settings);
         let mut i = 0usize;
-        while i < 3 {
+        while i < SETTINGS_NAV.len() {
             if rect_contains(self.settings_tab_rect(i), x, y) {
                 self.settings_tab = i as u8;
                 return Update::one(c);
             }
             i += 1;
         }
-        match self.settings_tab {
-            0 => {
+        let page = SETTINGS_NAV[self.settings_tab as usize].1;
+        match page {
+            SettingsPage::Overview => {
+                if rect_contains(self.settings_overview_toggle_rect(), x, y) {
+                    self.settings_overview.file_history = !self.settings_overview.file_history;
+                    return Update::one(c);
+                }
+                if rect_contains(self.settings_overview_backup_btn_rect(), x, y) {
+                    let secs = self.uptime_secs.unwrap_or(0);
+                    let h = ((secs / 3600) % 24) as u8;
+                    let m = ((secs / 60) % 60) as u8;
+                    self.settings_overview.backup_now(h, m);
+                    return Update::one(c);
+                }
+                if rect_contains(self.settings_overview_reindex_btn_rect(), x, y) {
+                    self.settings_overview.rebuild_index();
+                    return Update::one(c);
+                }
+                Update::none()
+            }
+            SettingsPage::Display => {
                 let mut i = 0usize;
                 while i < WALLPAPER_COUNT {
                     if rect_contains(self.settings_swatch_rect(i), x, y) {
@@ -3690,35 +3766,6 @@ impl Desktop {
                     if rect_contains(self.settings_accent_rect(i), x, y) {
                         if self.accent != i as u8 {
                             self.accent = i as u8;
-                            return Update::full(self.screen_w, self.screen_h);
-                        }
-                        return Update::one(c);
-                    }
-                    i += 1;
-                }
-                Update::none()
-            }
-            1 => {
-                let seg = self.settings_seg_rect();
-                if rect_contains(seg, x, y) {
-                    let third = seg.w.0 / 3;
-                    let k = ((x - seg.origin.x.0) / third.max(1)).min(2) as u8;
-                    let next = IconSize::from_index(k);
-                    if next != self.icon_size {
-                        self.icon_size = next;
-                        return Update::full(self.screen_w, self.screen_h);
-                    }
-                    return Update::one(c);
-                }
-                let mut i = 0usize;
-                while i < 4 {
-                    if rect_contains(self.settings_sort_rect(i), x, y) {
-                        let key = SortKey::from_index(i as u8);
-                        let next = sort_order(key, self.order);
-                        let changed = key != self.sort_key || next != self.order;
-                        self.sort_key = key;
-                        self.order = next;
-                        if changed {
                             return Update::full(self.screen_w, self.screen_h);
                         }
                         return Update::one(c);
@@ -3811,11 +3858,13 @@ impl Desktop {
                 Update::full(self.screen_w, self.screen_h)
             }
             6 => {
-                self.settings_tab = 0;
+                // "显示设置"：跳到显示与外观页（SETTINGS_NAV 里 SettingsPage::Display 固定在下标 1）。
+                self.settings_tab = 1;
                 self.open_app(App::Settings)
             }
             7 => {
-                self.settings_tab = 0;
+                // "个性化"：同样落在显示与外观页（壁纸/强调色/主题）。
+                self.settings_tab = 1;
                 self.open_app(App::Settings)
             }
             8 => Update::full(self.screen_w, self.screen_h),

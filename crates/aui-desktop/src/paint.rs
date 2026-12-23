@@ -2687,18 +2687,40 @@ fn widget_value_row<T: PixelTarget>(
     x: u16,
     y: u16,
     w: u16,
-    label: &str,
+    label: &'static str,
     value: &str,
     frac: u8,
     fill: u32,
-) {
+) -> aui_core::A11y {
     draw_text(t, x, y, label, argb(0xC7, T_GLASS_INK), 1);
     draw_text_right(t, x + w, y, value, C_GLASS_INK, 1);
     let track_y = y + 22;
     let track = rect(x, track_y, w, 4);
     blend_round(t, track, 2, argb(0x28, 0xFFFFFF));
-    let fw = ((w as u32 * frac as u32) / 100).max(4) as u16;
+    // 填充宽度改走 aui-widgets::progress_bar 的千分比算法——它有 0/500/1000 三点单元测试覆盖
+    // （progress_zero_has_no_fill / progress_half_is_half_width / progress_clamps_over_1000），
+    // 比这里原来手写的 `(w*frac)/100` 多一层回归保护。像素仍用本文件自己的圆角渲染器画，
+    // 不改视觉输出——aui_widgets::progress_bar 本身产出直角矩形，直接整体替换会丢圆角。
+    let permille = ((frac as u32).min(100) * 10) as u16;
+    let geom = aui_widgets::progress_bar(
+        rect(x, track_y, w, 4),
+        permille,
+        argb(0x28, 0xFFFFFF),
+        fill,
+    );
+    let fw = geom
+        .cmds()
+        .get(1)
+        .and_then(|c| match c {
+            aui_core::DrawCmd::FillRect { rect, .. } => Some(rect.w.0),
+            _ => None,
+        })
+        .unwrap_or(0)
+        .max(4);
     round_rect(t, rect(x, track_y, fw.min(w), 4), 2, fill, false);
+    // 第一个真实调用方之外的第二个——这一行现在也带出了无障碍角色（ADR-576 的 role 映射）。
+    aui_widgets::a11y_labeled("progress-bar", label)
+        .unwrap_or_else(|| aui_core::A11y::new(aui_core::Role::ProgressBar, label))
 }
 
 fn paint_widgets<T: PixelTarget>(d: &Desktop, t: &mut T) {
@@ -4045,26 +4067,19 @@ fn paint_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
 // ---------------------------------------------------------------------------
 
 fn toggle_pill<T: PixelTarget>(t: &mut T, r: Rect, on: bool, accent: u32) {
+    // 轨道/滑块颜色与滑块圆心位置改走 aui_widgets::toggle_pill_geom——和本文件原来的算术
+    // 逐行对账过（见 aui-widgets 里 toggle_pill_geom_matches_aui_desktop_formula 那条测试），
+    // 保证像素位置不变。圆角矩形/描边/圆形的实际绘制仍用本文件自己的渲染器：
+    // DrawCmd 只有 FillRect/Blit，画不出胶囊形轨道和圆形滑块。
+    let geom = aui_widgets::toggle_pill_geom(r, on, accent, rgb(0x3A_3A3A), C_WHITE, C_TX2, 3);
     if on {
         // 强调色可能是半透明 ARGB，用 round_rect(blend=false) 归一到不透明强调色。
-        round_rect(t, r, r.h.0 / 2, accent, false);
+        round_rect(t, r, r.h.0 / 2, geom.track_rgba, false);
     } else {
-        fill_round(t, r, r.h.0 / 2, rgb(0x3A_3A3A));
+        fill_round(t, r, r.h.0 / 2, geom.track_rgba);
         stroke_round(t, r, r.h.0 / 2, 1, argb(0x33, 0xFFFFFF), true);
     }
-    let kr = r.h.0.saturating_sub(6);
-    let kx = if on {
-        r.origin.x.0 + r.w.0.saturating_sub(kr + 3)
-    } else {
-        r.origin.x.0 + 3
-    };
-    fill_circle(
-        t,
-        kx + kr / 2,
-        r.origin.y.0 + r.h.0 / 2,
-        kr / 2,
-        if on { C_WHITE } else { C_TX2 },
-    );
+    fill_circle(t, geom.knob_cx, geom.knob_cy, geom.knob_r, geom.knob_rgba);
 }
 
 fn slider_row<T: PixelTarget>(
@@ -4189,45 +4204,36 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
         C_TX3,
         1,
     );
-    // 分组标签与 Win11 分层卡片。
-    draw_text_semi(
-        t,
-        w.origin.x.0 + 18,
-        w.origin.y.0 + WINDOW_TITLEBAR_H + 55,
-        "个性化",
-        C_TX3,
-        1,
-    );
-    draw_text_semi(
-        t,
-        w.origin.x.0 + 18,
-        w.origin.y.0 + WINDOW_TITLEBAR_H + 55 + 112,
-        "系统",
-        C_TX3,
-        1,
-    );
-    let top = w.origin.y.0 + WINDOW_TITLEBAR_H;
-    fill_round(
-        t,
-        rect(w.origin.x.0 + 12, top + 83, SETTINGS_SIDEBAR_W - 24, 77),
-        8,
-        layer,
-    );
-    fill_round(
-        t,
-        rect(w.origin.x.0 + 12, top + 195, SETTINGS_SIDEBAR_W - 24, 42),
-        8,
-        layer,
-    );
-
-    let tabs = [
-        ("显示与外观", Icon::Monitor),
-        ("桌面", Icon::Desktop),
-        ("系统", Icon::Info),
+    // 12 项侧栏导航（4 组），与 host-ui `settings-nav.slint` 的分组/顺序逐项对账过。
+    let _ = layer; // 旧的两张分层卡片底已随旧双标签一起退场，组标题改为纯文字，和 host-ui 一致。
+    const NAV_ICONS: [Icon; 12] = [
+        Icon::Grid,     // 系统状态（总览）
+        Icon::Monitor,  // 显示与外观
+        Icon::Volume,   // 声音
+        Icon::Sliders,  // 输入与设备
+        Icon::Network,  // 网络与防火墙
+        Icon::Power,    // 电源
+        Icon::Disk,     // 存储与备份
+        Icon::Store,    // 应用与默认项
+        Icon::Shield,   // 账户与安全
+        Icon::Calendar, // 时间与区域
+        Icon::Accessibility, // 辅助功能
+        Icon::Info,     // 系统与诊断
     ];
     let mut i = 0usize;
-    while i < 3 {
+    while i < SETTINGS_NAV.len() {
         let r = d.settings_tab_rect(i);
+        let is_first_in_group = i == 0 || SETTINGS_NAV[i].0 != SETTINGS_NAV[i - 1].0;
+        if is_first_in_group {
+            draw_text_semi(
+                t,
+                w.origin.x.0 + 18,
+                d.settings_group_label_y(i),
+                SETTINGS_NAV[i].0.label(),
+                C_TX3,
+                1,
+            );
+        }
         let selected = d.settings_tab == i as u8;
         let hov = d.hover_is(r);
         if selected {
@@ -4241,28 +4247,25 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
         } else if hov {
             blend_round(t, r, 4, C_FLUENT_HOVER);
         }
-        let fg = C_TX;
-        let ic = if selected {
-            accent_rgb(d.accent)
-        } else {
-            C_TX2
-        };
+        let ic = if selected { accent_rgb(d.accent) } else { C_TX2 };
         draw_icon(
             t,
             rect(r.origin.x.0 + 14, r.origin.y.0 + 8, 18, 18),
-            tabs[i].1,
+            NAV_ICONS[i],
             ic,
             false,
         );
-        draw_text(t, r.origin.x.0 + 42, r.origin.y.0 + 9, tabs[i].0, fg, 1);
+        draw_text(t, r.origin.x.0 + 42, r.origin.y.0 + 9, SETTINGS_NAV[i].2, C_TX, 1);
         i += 1;
     }
 
     // 右侧内容区
     let m = d.settings_main_rect();
     fill_rect(t, rect(m.origin.x.0, m.origin.y.0, m.w.0, m.h.0), C_BG2);
-    match d.settings_tab {
-        0 => {
+    let page = SETTINGS_NAV[d.settings_tab as usize].1;
+    match page {
+        SettingsPage::Overview => paint_settings_overview(d, t),
+        SettingsPage::Display => {
             settings_header(t, d, Icon::Monitor, "显示与外观", "桌面壁纸、主题与强调色");
             let cx = d.settings_content_x();
             let cw = d.settings_content_w();
@@ -4408,105 +4411,10 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let tr = rect(cx + cw.saturating_sub(16 + 40), s1.origin.y.0 + 210, 40, 22);
             toggle_pill(t, tr, false, accent_rgba(d.accent));
         }
-        1 => {
-            settings_header(t, d, Icon::Desktop, "桌面", "图标大小与排列方式");
-            let cx = d.settings_content_x();
-            let cw = d.settings_content_w();
-            let cy = d.settings_content_origin().1;
-            // 桌面图标
-            let s0 = rect(cx, cy + 50, cw, 90);
-            fill_round(t, s0, 8, C_CARD);
-            draw_text_semi(
-                t,
-                s0.origin.x.0 + 16,
-                s0.origin.y.0 + 14,
-                "桌面图标",
-                C_TX,
-                1,
-            );
-            draw_text(
-                t,
-                s0.origin.x.0 + 16,
-                s0.origin.y.0 + 51,
-                "图标大小",
-                C_TX2,
-                1,
-            );
-            segmented(
-                t,
-                d.settings_seg_rect(),
-                &["小", "中", "大"],
-                d.icon_size.index() as usize,
-                d.accent,
-            );
-            // 排序方式
-            let s1 = rect(cx, cy + 152, cw, 232);
-            fill_round(t, s1, 8, C_CARD);
-            draw_text_semi(
-                t,
-                s1.origin.x.0 + 16,
-                s1.origin.y.0 + 14,
-                "排序方式",
-                C_TX,
-                1,
-            );
-            let mut i = 0usize;
-            while i < 4 {
-                let r = d.settings_sort_rect(i);
-                let selected = d.sort_key.index() as usize == i;
-                let hov = d.hover_is(r);
-                if selected {
-                    blend_round(t, r, 4, C_FLUENT_HOVER2);
-                } else if hov {
-                    blend_round(t, r, 4, C_FLUENT_HOVER);
-                }
-                if selected {
-                    stroke_round(t, r, 4, 1, argb(0x55, accent_rgb(d.accent)), true);
-                }
-                let radio = rect(r.origin.x.0 + 12, r.origin.y.0 + 11, 16, 16);
-                stroke_circle(
-                    t,
-                    radio.origin.x.0 + 8,
-                    radio.origin.y.0 + 8,
-                    7,
-                    1,
-                    if selected {
-                        accent_rgba(d.accent)
-                    } else {
-                        C_TX3
-                    },
-                );
-                if selected {
-                    fill_circle(
-                        t,
-                        radio.origin.x.0 + 8,
-                        radio.origin.y.0 + 8,
-                        4,
-                        accent_rgba(d.accent),
-                    );
-                }
-                draw_text(
-                    t,
-                    r.origin.x.0 + 38,
-                    r.origin.y.0 + 11,
-                    SortKey::from_index(i as u8).label(),
-                    C_TX,
-                    1,
-                );
-                if selected {
-                    draw_text_right(
-                        t,
-                        r.origin.x.0 + r.w.0 - 14,
-                        r.origin.y.0 + 11,
-                        "当前",
-                        accent_rgba(d.accent),
-                        1,
-                    );
-                }
-                i += 1;
-            }
-        }
-        _ => {
+        // 原"桌面"分栏（图标大小/排序方式）已退场——这两个状态（icon_size/sort_key）
+        // 本来就能通过桌面右键菜单改（run_ctx_action idx 0/1），设置里是冗余入口，
+        // 且 host-ui 本来就把这两项放在桌面右键菜单，不在设置里。
+        SettingsPage::System => {
             settings_header(t, d, Icon::Info, "系统与诊断", "设备信息与运行状态");
             let cx = d.settings_content_x();
             let cw = d.settings_content_w();
@@ -4574,7 +4482,132 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 j += 1;
             }
         }
+        // 声音 / 输入与设备 / 网络与防火墙 / 电源 / 存储与备份 / 应用与默认项 /
+        // 账户与安全 / 时间与区域 / 辅助功能——状态模型已在 apps/settings.rs 里迁完
+        // （SoundState/InputState/NetworkState/PowerState/StorageState/AppsState/
+        // AccountState/TimeState/AccessState），但这几页的渲染还没接，先给一个
+        // 诚实的占位，不是假装做完了。
+        _ => {
+            let (_, _, title) = SETTINGS_NAV[d.settings_tab as usize];
+            settings_header(t, d, Icon::Info, title, "状态已迁移，页面渲染还在搭建中");
+            let cx = d.settings_content_x();
+            let cw = d.settings_content_w();
+            let cy = d.settings_content_origin().1;
+            let s0 = rect(cx, cy + 50, cw, 60);
+            fill_round(t, s0, 8, C_CARD);
+            draw_text(
+                t,
+                s0.origin.x.0 + 16,
+                s0.origin.y.0 + 22,
+                "这一页的设置数据已就绪，界面还在搭建",
+                C_TX2,
+                1,
+            );
+        }
     }
+}
+
+/// "总览"页渲染——迁移自 `page-overview.slint`：存储管理（文件历史记录开关 / 备份位置 /
+/// 系统恢复 / 恢复）+ 同步与索引（工作文件夹 / 搜索索引）。按钮矩形与 `lib.rs` 里
+/// `settings_overview_*_rect` 逐个对应，画哪里就点哪里。
+fn paint_settings_overview<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    settings_header(t, d, Icon::Grid, "总览", "系统概览与状态");
+    let cx = d.settings_content_x();
+    let cw = d.settings_content_w();
+    let cy = d.settings_content_origin().1;
+    let ov = &d.settings_overview;
+
+    // 存储管理
+    let s0 = rect(cx, cy + 50, cw, 46 + 4 * 46 + 8);
+    fill_round(t, s0, 8, C_CARD);
+    draw_text_semi(t, s0.origin.x.0 + 16, s0.origin.y.0 + 14, "存储管理", C_TX, 1);
+
+    let row_y = s0.origin.y.0 + 46;
+    draw_text(t, s0.origin.x.0 + 16, row_y + 16, "文件历史记录", C_TX, 1);
+    draw_text(t, s0.origin.x.0 + 16, row_y + 32, "每小时备份文档", C_TX3, 1);
+    toggle_pill(t, d.settings_overview_toggle_rect(), ov.file_history, accent_rgba(d.accent));
+
+    let row2_y = row_y + 46;
+    draw_text(t, s0.origin.x.0 + 16, row2_y + 8, "备份位置", C_TX, 1);
+    let (bh, bm) = ov.last_backup_hm();
+    let mut tb = [0u8; 16];
+    let backup_s = fmt_hm(bh, bm, &mut tb);
+    draw_text(t, s0.origin.x.0 + 16, row2_y + 24, backup_s, C_TX3, 1);
+    settings_pill_button(t, d.settings_overview_backup_btn_rect(), "立即备份", d.accent);
+
+    let row3_y = row2_y + 46;
+    draw_text(t, s0.origin.x.0 + 16, row3_y + 16, "系统恢复", C_TX, 1);
+    settings_pill_button(
+        t,
+        rect(s0.origin.x.0 + s0.w.0.saturating_sub(16 + 84), row3_y, 84, 28),
+        "管理恢复",
+        d.accent,
+    );
+
+    let row4_y = row3_y + 46;
+    draw_text(t, s0.origin.x.0 + 16, row4_y + 16, "恢复", C_TX, 1);
+    settings_pill_button(
+        t,
+        rect(s0.origin.x.0 + s0.w.0.saturating_sub(16 + 92), row4_y, 92, 28),
+        "重置系统…",
+        d.accent,
+    );
+
+    // 同步与索引
+    let s1 = rect(cx, s0.origin.y.0 + s0.h.0 + 12, cw, 46 + 2 * 46 + 8);
+    fill_round(t, s1, 8, C_CARD);
+    draw_text_semi(t, s1.origin.x.0 + 16, s1.origin.y.0 + 14, "同步与索引", C_TX, 1);
+    let wy = s1.origin.y.0 + 46;
+    draw_text(t, s1.origin.x.0 + 16, wy + 8, "工作文件夹", C_TX, 1);
+    draw_text(t, s1.origin.x.0 + 16, wy + 24, "公共文件夹同步", C_TX3, 1);
+    settings_pill_button(
+        t,
+        rect(s1.origin.x.0 + s1.w.0.saturating_sub(16 + 76), wy, 76, 28),
+        "设置",
+        d.accent,
+    );
+    let iy = wy + 46;
+    draw_text(t, s1.origin.x.0 + 16, iy + 8, "搜索索引", C_TX, 1);
+    let mut ib = [0u8; 32];
+    let idx_s = fmt_indexed(ov.indexed_items, &mut ib);
+    draw_text(t, s1.origin.x.0 + 16, iy + 24, idx_s, C_TX3, 1);
+    settings_pill_button(t, d.settings_overview_reindex_btn_rect(), "重建", d.accent);
+}
+
+/// 设置页里一个小号文字按钮（迁移自 host-ui `LinkButton` 的近似等价物）。
+fn settings_pill_button<T: PixelTarget>(t: &mut T, r: Rect, label: &str, accent: u8) {
+    fill_round(t, r, 6, C_BTN);
+    stroke_round(t, r, 6, 1, C_LINE, false);
+    draw_text_center(t, r.origin.x.0 + r.w.0 / 2, r.origin.y.0 + 8, label, accent_rgb(accent), 1);
+}
+
+fn fmt_hm(h: u8, m: u8, out: &mut [u8; 16]) -> &str {
+    let mut l = 0usize;
+    push_bytes(out, &mut l, "外接硬盘 · 上次 ");
+    let mut t1 = [0u8; 12];
+    let hs = fmt_u32(h as u32, &mut t1);
+    if h < 10 {
+        push_bytes(out, &mut l, "0");
+    }
+    push_bytes(out, &mut l, hs);
+    push_bytes(out, &mut l, ":");
+    let mut t2 = [0u8; 12];
+    let ms = fmt_u32(m as u32, &mut t2);
+    if m < 10 {
+        push_bytes(out, &mut l, "0");
+    }
+    push_bytes(out, &mut l, ms);
+    buf_as_str(out, l)
+}
+
+fn fmt_indexed(n: u32, out: &mut [u8; 32]) -> &str {
+    let mut l = 0usize;
+    push_bytes(out, &mut l, "已索引 ");
+    let mut t1 = [0u8; 12];
+    let s = fmt_u32(n, &mut t1);
+    push_bytes(out, &mut l, s);
+    push_bytes(out, &mut l, " 个项目");
+    buf_as_str(out, l)
 }
 
 // ---------------------------------------------------------------------------

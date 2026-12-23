@@ -8,9 +8,11 @@ use core::cmp::Ordering;
 
 pub mod files;
 pub mod monitor;
+pub mod settings;
 
 pub use files::*;
 pub use monitor::*;
+pub use settings::*;
 
 // ---------------------------------------------------------------------------
 // 桌面图标（对齐 host-ui/src/desktop.rs 的六项与 IconMeta）

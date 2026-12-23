@@ -349,6 +349,61 @@ pub fn toggle(at: Rect, checked: bool, on_rgba: u32, off_rgba: u32, knob_rgba: u
     r
 }
 
+/// Fluent 风格"胶囊开关"的颜色与滑块位置决策（不产出 `DrawCmd`）。
+///
+/// ## 为什么不像 [`toggle`] 一样产出 `Rendered`
+///
+/// `aui_core::DrawCmd` 只有 `FillRect`/`Blit` 两种命令——画不出胶囊形轨道
+/// （圆角 = 高度一半）和圆形滑块。本函数只决策"轨道什么颜色、滑块圆心在哪、
+/// 半径多大"，像素渲染（圆角矩形 / 圆）交给调用方自己的渲染器
+/// （例如 `aui-desktop` 已有的 `round_rect`/`fill_circle`）。
+///
+/// 这样做是为了不去改 `DrawCmd` 这个被 `aui-render`/`aui-compositor`/
+/// `aui-host` 等多个 crate 穷尽匹配（`match`）的公开类型——那是一处
+/// 没有编译环境就不该碰的高风险改动。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TogglePillGeom {
+    /// 轨道颜色（已按 `checked` 选好）。
+    pub track_rgba: u32,
+    /// 滑块圆心 x。
+    pub knob_cx: u16,
+    /// 滑块圆心 y。
+    pub knob_cy: u16,
+    /// 滑块半径。
+    pub knob_r: u16,
+    /// 滑块颜色（已按 `checked` 选好）。
+    pub knob_rgba: u32,
+}
+
+/// 算出 [`TogglePillGeom`]。`inset` 是滑块与轨道短边的留白（`aui-desktop` 现状为 3px）。
+///
+/// **与 `aui-desktop::toggle_pill` 原地逐行对账过**：滑块直径 = `at.h - inset*2`，
+/// 选中时滑块贴右边界留 `inset`，未选中贴左边界留 `inset`——算法不变，只是搬了地方。
+pub fn toggle_pill_geom(
+    at: Rect,
+    checked: bool,
+    on_rgba: u32,
+    off_rgba: u32,
+    on_knob_rgba: u32,
+    off_knob_rgba: u32,
+    inset: u16,
+) -> TogglePillGeom {
+    let kd = at.h.0.saturating_sub(inset * 2);
+    let kr = kd / 2;
+    let kx = if checked {
+        at.origin.x.0 + at.w.0.saturating_sub(kd + inset)
+    } else {
+        at.origin.x.0 + inset
+    };
+    TogglePillGeom {
+        track_rgba: if checked { on_rgba } else { off_rgba },
+        knob_cx: kx + kr,
+        knob_cy: at.origin.y.0 + at.h.0 / 2,
+        knob_r: kr,
+        knob_rgba: if checked { on_knob_rgba } else { off_knob_rgba },
+    }
+}
+
 /// `segmented`：两段切换。
 ///
 /// `left_selected` 决定哪一半高亮（**X2**）。
@@ -1197,6 +1252,38 @@ mod tests {
         let a = on.rects()[1].origin.x;
         let b = off.rects()[1].origin.x;
         assert!(a.0 > b.0, "开时滑块在右");
+    }
+
+    // ---- toggle_pill_geom：与 toggle 同形状判据，但不产出 DrawCmd
+
+    #[test]
+    fn toggle_pill_geom_track_color_differs() {
+        let on = toggle_pill_geom(rect(40, 20), true, 0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD, 3);
+        let off = toggle_pill_geom(rect(40, 20), false, 0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD, 3);
+        assert_ne!(on.track_rgba, off.track_rgba, "开/关底色必须不同");
+        assert_ne!(on.knob_rgba, off.knob_rgba, "开/关滑块色必须不同");
+    }
+
+    #[test]
+    fn toggle_pill_geom_knob_moves() {
+        let on = toggle_pill_geom(rect(40, 20), true, 1, 2, 3, 4, 3);
+        let off = toggle_pill_geom(rect(40, 20), false, 1, 2, 3, 4, 3);
+        assert!(on.knob_cx > off.knob_cx, "开时滑块圆心在右");
+    }
+
+    #[test]
+    fn toggle_pill_geom_matches_aui_desktop_formula() {
+        // 逐行对账 aui-desktop::toggle_pill 的原始算术（inset=3）：
+        // kd = h-6, kr = kd/2, kx(on) = x + w - (kd+3), kx(off) = x + 3, cx = kx + kr。
+        let r = rect(40, 20);
+        let g_on = toggle_pill_geom(r, true, 0, 0, 0, 0, 3);
+        let g_off = toggle_pill_geom(r, false, 0, 0, 0, 0, 3);
+        let kd = 20u16 - 6;
+        let kr = kd / 2;
+        assert_eq!(g_on.knob_r, kr);
+        assert_eq!(g_on.knob_cx, (r.origin.x.0 + r.w.0 - (kd + 3)) + kr, "开时圆心 x 必须和原公式一致");
+        assert_eq!(g_off.knob_cx, (r.origin.x.0 + 3) + kr, "关时圆心 x 必须和原公式一致");
+        assert_eq!(g_on.knob_cy, r.origin.y.0 + r.h.0 / 2);
     }
 
     // ---- X2：segmented 左/右高亮区域不同

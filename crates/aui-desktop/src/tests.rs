@@ -661,7 +661,21 @@ fn settings_geometry_tabs_and_controls() {
             34
         )
     );
-    // 外观页：4 列壁纸网格（6 壁纸 + 第 7 格添加图片）。
+    // 总览页：文件历史记录开关 + 重建索引——迁移自 page-overview.slint，
+    // 且"重建"是真实行为（不是 host-ui 那边的 stub），点了数字必须变。
+    let before_ov = d.settings_overview.file_history;
+    let (x, y) = center(d.settings_overview_toggle_rect());
+    d.on_click(x, y);
+    assert_eq!(d.settings_overview.file_history, !before_ov);
+    let before_idx = d.settings_overview.indexed_items;
+    let (x, y) = center(d.settings_overview_reindex_btn_rect());
+    d.on_click(x, y);
+    assert!(d.settings_overview.indexed_items > before_idx, "重建索引必须真的变化");
+    // 切到"显示与外观"（SETTINGS_NAV 里固定在下标 1）。
+    let (x, y) = center(d.settings_tab_rect(1));
+    d.on_click(x, y);
+    assert_eq!(d.settings_tab, 1);
+    // 显示与外观页：4 列壁纸网格（6 壁纸 + 第 7 格添加图片）。
     let sw0 = d.settings_swatch_rect(0);
     let sw1 = d.settings_swatch_rect(1);
     assert_eq!(sw0.h.0, 56);
@@ -676,25 +690,12 @@ fn settings_geometry_tabs_and_controls() {
     let (x, y) = center(ac2);
     d.on_click(x, y);
     assert_eq!(d.accent, 2);
-    // 切到“桌面”页签。
-    let (x, y) = center(d.settings_tab_rect(1));
+    // 原“桌面”页签（图标大小/排序方式）已退场——这两个状态改走桌面右键菜单，
+    // 见 right_click_view_and_sort_actions_cycle 那条测试，这里不用再测一遍。
+    // 切到“系统与诊断”（SETTINGS_NAV 最后一项，下标 11）。
+    let (x, y) = center(d.settings_tab_rect(11));
     d.on_click(x, y);
-    assert_eq!(d.settings_tab, 1);
-    // 图标大小分段：点“大”（第 3 段）。
-    let seg = d.settings_seg_rect();
-    let third = seg.w.0 / 3;
-    d.on_click(seg.origin.x.0 + third * 2 + third / 2, seg.origin.y.0 + 15);
-    assert_eq!(d.icon_size, IconSize::Large);
-    // 排序方式：点第 2 项“大小”（index 1）。
-    let so = d.settings_sort_rect(1);
-    let (x, y) = center(so);
-    d.on_click(x, y);
-    assert_eq!(d.sort_key, SortKey::Size);
-    assert_eq!(d.order, sort_order(SortKey::Size, DEFAULT_ORDER));
-    // 切到“系统”页签。
-    let (x, y) = center(d.settings_tab_rect(2));
-    d.on_click(x, y);
-    assert_eq!(d.settings_tab, 2);
+    assert_eq!(d.settings_tab, 11);
     // 小屏渲染设置页不 panic。
     let mut small = Desktop::new(800, 600);
     click_dock(&mut small, 7);

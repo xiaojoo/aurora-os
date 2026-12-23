@@ -49,8 +49,8 @@ crate.aurora-shell-core = "aurora-shell-core"
 # ADR-381：SSH 协议子集（RFC 4251-4254）。选它是因为只有它能让 OpenSSH 当第二台仪器。
 crate.host-ssh = "host-ssh"
 
-# ADR-277 的 host-ui 随“WIP 功能后移植”推迟：文件在树里，但暂不进工作区成员，
-# 等移植 slice 重新登记（Slint 依赖树会让 SBOM 的门禁假设失效）。
+# ADR-277 的 host-ui 已于 2026-12-23 移出仓库（仅本地保留），项目 GUI 统一为自研 AUI
+# （aui-desktop 等）；Slint 依赖树不再参与 SBOM/门禁假设。
 # S6（ADR-280）：AuroraFS 磁盘格式层，内核与宿主机共用 CRC32C/双 superblock 选择实现。
 crate.host-aurorafs = "host-aurorafs"
 

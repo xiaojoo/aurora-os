@@ -132,7 +132,8 @@ def main(argv: list[str] | None = None) -> int:
     except SbomError as error:
         print(f"sbom-convert: {error}", file=sys.stderr)
         return 1
-    args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+                           newline="\n")
     return 0
 
 

@@ -11897,94 +11897,6 @@ def check_doc_numbers() -> list[str]:
         return [blob or "baseline 门禁非零退出"]
     return []
 
-def check_host_ui_inventory() -> list[str]:
-    """ADR-644: AUI 9.1 的模块数与行数必须与实测一致。"""
-    """
-    实测（ADR-643）：那张表写着 12 个纯逻辑模块、5382 行，
-    而实际是 14 个模块、6792 行。文档会过期，而过期的数字比没有数字更坏。
-    """
-    import re
-    bad: list[str] = []
-    src = ROOT / "crates" / "host-ui" / "src"
-    if not src.is_dir():
-        return ["缺 crates/host-ui/src"]
-    files = sorted(src.glob("*.rs"))
-    total = pure = stdm = slint = 0
-    for f in files:
-        txt = f.read_text(encoding="utf-8", errors="replace")
-        n = txt.count(chr(10)) + 1
-        total += n
-        if "slint::" in txt:
-            slint += n
-        elif "std::" in txt:
-            stdm += n
-        else:
-            pure += n
-    doc = ROOT / "docs" / "design" / "AUI方案-图形栈与界面框架详细文档-整理稿.md"
-    if not doc.is_file():
-        return ["缺 AUI 整理稿"]
-    d = doc.read_text(encoding="utf-8", errors="replace")
-    m = re.search(r"(\d+) 个模块，([\d ]+) 行", d)
-    if not m:
-        bad.append("9.1 找不到 N 个模块 M 行 这一句")
-    else:
-        dn = int(m.group(1))
-        dl = int(m.group(2).replace(" ", ""))
-        if dn != len(files):
-            bad.append(f"9.1 写 {dn} 个模块，实测 {len(files)} 个")
-        if dl != total:
-            bad.append(f"9.1 写 {dl} 行，实测 {total} 行")
-    # **ADR-646：§1.5 的 native-ui 源码数与行数**
-    nu = ROOT / "native-ui"
-    if nu.is_dir():
-        nsrc = 0
-        nlines = 0
-        for f in sorted(nu.glob("*")):
-            if not f.is_file():
-                continue
-            low = f.name.lower()
-            if f.suffix.lower() not in (".cpp", ".h", ".xaml", ".vcxproj", ".idl", ".sln"):
-                continue
-            if low.endswith("_h.h") or low.endswith(".g.h"):
-                continue
-            nsrc += 1
-            nlines += f.read_text(encoding="utf-8", errors="replace").count(chr(10)) + 1
-        s15 = d.find("§1.5") if "§1.5" in d else d.find("### 1.5")
-        seg15 = d[s15:s15 + 4000] if s15 >= 0 else ""
-        m15 = re.search(r"\*\*(\d+) 个 / ([\d ]+) 行\*\*", seg15)
-        if not m15:
-            bad.append("§1.5 找不到「**N 个 / M 行**」")
-        else:
-            a15 = int(m15.group(1))
-            b15 = int(m15.group(2).replace(" ", ""))
-            if a15 != nsrc:
-                bad.append(f"§1.5 写 {a15} 个源码文件，实测 {nsrc} 个")
-            if b15 != nlines:
-                bad.append(f"§1.5 写 {b15} 行，实测 {nlines} 行")
-
-    # **ADR-645：§1.4 的 Rust 模块数与行数也要对**
-    m14 = re.search(r"Rust 模块[^|]*\| \*\*(\d+) 个 / ([\d ]+) 行", d)
-    if not m14:
-        bad.append("§1.4 找不到「Rust 模块（实测…）| **N 个 / M 行」")
-    else:
-        n14 = int(m14.group(1))
-        l14 = int(m14.group(2).replace(" ", ""))
-        if n14 != len(files):
-            bad.append(f"§1.4 写 {n14} 个模块，实测 {len(files)} 个")
-        if l14 != total:
-            bad.append(f"§1.4 写 {l14} 行，实测 {total} 行")
-    # **ADR-645：三类分解也要对**
-    m3 = re.search(r"\*\*(\d[٠-٩ \d]*) / (\d[ \d]*) / (\d[ \d]*) 行\*\*", d)
-    if m3:
-        a3 = [int(x.replace(" ", "")) for x in m3.groups()]
-        if a3 != [pure, stdm, slint]:
-            bad.append(f"§1.4 写 {a3}，实测 [{pure}, {stdm}, {slint}]")
-
-    if pure + stdm + slint != total:
-        bad.append(f"三类之和 {pure}+{stdm}+{slint} != 总数 {total}")
-    return bad
-
-
 def check_subprocess_encoding() -> list[str]:
     """ADR-702: every text-mode subprocess must pin encoding=utf-8.
 
@@ -12058,8 +11970,6 @@ def check_doc_counts() -> list[str]:
     checks.append((r"ADR-467\uff0c(\d+) \u4e2a\u6d4b\u8bd5", count_tests("crates/aui-app/src/lib.rs"), "aui-app #[test]"))
     # **ADR-703：文档里的 slint 与 gpu.rs 行数也纳入。**
     checks.append((r"gpu\.rs\((\d+)行", lines_of("kernel/src/display/gpu.rs"), "gpu.rs lines"))
-    checks.append((r"theme\.slint \| (\d+) 行", lines_of("crates/host-ui/ui/theme/theme.slint"), "theme.slint lines"))
-    checks.append((r"main\.slint[^\n]*?(?:\*\*)?(\d[\d ]*?)(?:\*\*)? 行", lines_of("crates/host-ui/ui/main.slint"), "main.slint lines"))
 
     w = ROOT / "crates" / "aui-widgets" / "src" / "lib.rs"
     if w.is_file():
@@ -12356,8 +12266,6 @@ def do_check(elf: Path | None) -> int:
         "check-kernel-build": lambda: check_kernel_build(),
         "check-baseline-packages": lambda: check_baseline_packages(),
         "check-doc-numbers": lambda: check_doc_numbers(),
-        # **ADR-644**: host-ui 模块数与行数必须与 9.1 一致。
-        "check-host-ui-inventory": lambda: check_host_ui_inventory(),
         "check-fs-open-atomic": lambda: check_fs_open_atomic(),
         "check-aurorafs-format": lambda: check_aurorafs_format(),
         "check-perf-compare": lambda: check_perf_compare(),
