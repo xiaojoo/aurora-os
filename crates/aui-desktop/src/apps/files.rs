@@ -89,7 +89,12 @@ pub const FS_MENU_NORMAL_LABELS: [&str; 10] = [
 pub const FS_MENU_TRASH_LABELS: [&str; 4] = ["刷新", "还原", "永久删除", "清空回收站"];
 
 /// “更多”视图选项（对齐 host-ui FilesApp 的四个开关）。
-pub const FS_MORE_LABELS: [&str; 4] = ["显示复选框", "显示文件扩展名", "显示隐藏项目", "显示行分隔线"];
+pub const FS_MORE_LABELS: [&str; 4] = [
+    "显示复选框",
+    "显示文件扩展名",
+    "显示隐藏项目",
+    "显示行分隔线",
+];
 
 /// 打开文件后建议切换到的内置应用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,7 +278,10 @@ impl FileEntry {
 
     /// 返回修改日期的显示文案。
     pub fn date_label(&self) -> &'static str {
-        DATE_LABELS.get(self.date as usize).copied().unwrap_or("未知")
+        DATE_LABELS
+            .get(self.date as usize)
+            .copied()
+            .unwrap_or("未知")
     }
 
     /// 返回文件夹对应的子目录槽号（非文件夹为 0）。
@@ -584,7 +592,14 @@ impl FilesState {
         };
         // 回收站初始 5 项（与 host-ui 原型同口径，含一项文件夹快照）。
         let items = [
-            ("旧文档.txt", FK_TEXT, 8, 6, u8::MAX, FileDir::Documents.index()),
+            (
+                "旧文档.txt",
+                FK_TEXT,
+                8,
+                6,
+                u8::MAX,
+                FileDir::Documents.index(),
+            ),
             (
                 "截图 2026-11-27.png",
                 FK_IMAGE,
@@ -950,7 +965,8 @@ impl FilesState {
             let mut i = 0usize;
             while i < self.trash_len as usize && n < DIR_ENTRY_CAP {
                 let e = &self.trash[i].entry;
-                if (self.show_hidden || !e.name().starts_with('.')) && self.matches_search(e.name()) {
+                if (self.show_hidden || !e.name().starts_with('.')) && self.matches_search(e.name())
+                {
                     out[n] = i as u8;
                     n += 1;
                 }
@@ -1016,7 +1032,11 @@ impl FilesState {
 
     /// 可见行是否处于剪切待移动状态。
     pub fn row_is_cut(&self, row: usize) -> bool {
-        if !self.clip.active || !self.clip.cut || self.is_trash() || self.clip.source != self.cur_slot() {
+        if !self.clip.active
+            || !self.clip.cut
+            || self.is_trash()
+            || self.clip.source != self.cur_slot()
+        {
             return false;
         }
         let Some(e) = self.row_entry(row) else {
@@ -1560,11 +1580,7 @@ impl FilesState {
             i += 1;
         }
         self.sel = found;
-        self.selected = if found >= 0 {
-            1u8 << found as u8
-        } else {
-            0
-        };
+        self.selected = if found >= 0 { 1u8 << found as u8 } else { 0 };
         self.scroll = 0;
         self.set_notice("已新建文本文档");
         true

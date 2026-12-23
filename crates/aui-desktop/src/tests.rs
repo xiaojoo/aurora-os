@@ -8,8 +8,8 @@ use crate::apps::{
 };
 use crate::{
     fmt_clock, fmt_uptime, mix, rect, rgb, App, Desktop, FilesState, MonitorState, Update, ACCENTS,
-    ACCENT_NAMES, APP_COUNT, BAR_H, CALC_KEYS, CAPTION_H, CAPTION_W, CONTROL_H, CONTROL_W,
-    CTX_H, CTX_W, DOCK_SLOTS, DOCK_TRASH_SLOT, DOCK_W, FS_SORT_DATE, LAUNCHER_H, LAUNCHER_TILES,
+    ACCENT_NAMES, APP_COUNT, BAR_H, CALC_KEYS, CAPTION_H, CAPTION_W, CONTROL_H, CONTROL_W, CTX_H,
+    CTX_W, DOCK_SLOTS, DOCK_TRASH_SLOT, DOCK_W, FS_SORT_DATE, LAUNCHER_H, LAUNCHER_TILES,
     LAUNCHER_W, MON_SORT_CPU, MON_SORT_NAME, WALLPAPER_COUNT, WALLPAPER_NAMES, WIDGET_W,
     WINDOW_TITLEBAR_H,
 };
@@ -654,7 +654,12 @@ fn settings_geometry_tabs_and_controls() {
     let sr = d.settings_search_rect();
     assert_eq!(
         (sr.origin.x.0, sr.origin.y.0, sr.w.0, sr.h.0),
-        (w.origin.x.0 + 12, w.origin.y.0 + WINDOW_TITLEBAR_H + 10, 244, 34)
+        (
+            w.origin.x.0 + 12,
+            w.origin.y.0 + WINDOW_TITLEBAR_H + 10,
+            244,
+            34
+        )
     );
     // 外观页：4 列壁纸网格（6 壁纸 + 第 7 格添加图片）。
     let sw0 = d.settings_swatch_rect(0);
@@ -1227,7 +1232,10 @@ fn files_mutating_model_ops_and_sort() {
     f2.open(FileDir::Trash);
     let mut tr = None;
     for r in 0..f2.visible_len() {
-        if f2.row_entry(r).is_some_and(|e| e.name().as_bytes() == target.as_slice()) {
+        if f2
+            .row_entry(r)
+            .is_some_and(|e| e.name().as_bytes() == target.as_slice())
+        {
             tr = Some(r);
         }
     }
@@ -1260,8 +1268,9 @@ fn files_mutating_model_ops_and_sort() {
     assert!(fc.paste());
     assert_eq!(fc.notice_str(), "已移动到此处");
     assert_eq!(fc.visible_len(), before_n + 1);
-    assert!((0..fc.visible_len())
-        .any(|r| fc.row_entry(r).is_some_and(|e| e.name().as_bytes() == moved.as_slice())));
+    assert!((0..fc.visible_len()).any(|r| fc
+        .row_entry(r)
+        .is_some_and(|e| e.name().as_bytes() == moved.as_slice())));
 
     // 排序：修改时间默认最新在前（日期档升序），目录始终在前。
     let mut fs = FilesState::new();
@@ -1343,7 +1352,10 @@ fn files_ui_menus_rename_search_zoom_and_trash() {
     let u = d.on_right_click(x, y);
     assert!(!u.is_empty());
     assert!(d.files.menu_open);
-    assert_eq!((d.files_menu_rect().w.0, d.files_menu_rect().h.0), (188, 319));
+    assert_eq!(
+        (d.files_menu_rect().w.0, d.files_menu_rect().h.0),
+        (188, 319)
+    );
     let rename = d.files_menu_item_rect(5);
     let (rx, ry) = center(rename);
     d.on_pointer_move(rx, ry, false);
@@ -1411,7 +1423,10 @@ fn files_ui_menus_rename_search_zoom_and_trash() {
     let (x, y) = center(d.files_row_rect(0));
     d.on_right_click(x, y);
     assert!(d.files.menu_open);
-    assert_eq!((d.files_menu_rect().w.0, d.files_menu_rect().h.0), (188, 133));
+    assert_eq!(
+        (d.files_menu_rect().w.0, d.files_menu_rect().h.0),
+        (188, 133)
+    );
     let restore = d.files_menu_item_rect(1);
     let (rx, ry) = center(restore);
     d.on_click(rx, ry);
@@ -1611,8 +1626,14 @@ fn scaled_text_bilinear_has_no_edge_ghost_and_keeps_gradient() {
         }
         yy += 1;
     }
-    assert!(peak > 200, "scaled glyph should still cover fully, peak={peak}");
-    assert!(mid > 10, "bilinear scaled glyph should have gray AA pixels, got {mid}");
+    assert!(
+        peak > 200,
+        "scaled glyph should still cover fully, peak={peak}"
+    );
+    assert!(
+        mid > 10,
+        "bilinear scaled glyph should have gray AA pixels, got {mid}"
+    );
 }
 
 #[test]
@@ -1624,11 +1645,8 @@ fn glass_backdrop_blur_smooths_sharp_boundary_and_respects_rounding() {
     while y < h {
         let mut x = 0u16;
         while x < w {
-            buf[y as usize * w as usize + x as usize] = if x < w / 2 {
-                0xFFFF_0000
-            } else {
-                0xFF00_00FF
-            };
+            buf[y as usize * w as usize + x as usize] =
+                if x < w / 2 { 0xFFFF_0000 } else { 0xFF00_00FF };
             x += 1;
         }
         y += 1;
@@ -1647,7 +1665,11 @@ fn glass_backdrop_blur_smooths_sharp_boundary_and_respects_rounding() {
         "backdrop blur should mix across red/blue boundary, got {mid:#x}"
     );
     // 面板外与圆角外像素不能被模糊污染。
-    assert_eq!(px(&buf, 2, 2, w), 0xFFFF_0000, "outside panel must stay untouched");
+    assert_eq!(
+        px(&buf, 2, 2, w),
+        0xFFFF_0000,
+        "outside panel must stay untouched"
+    );
     assert_eq!(
         px(&buf, 8, 8, w),
         0xFFFF_0000,
@@ -1656,6 +1678,12 @@ fn glass_backdrop_blur_smooths_sharp_boundary_and_respects_rounding() {
     // 远离边界的内部区域仍保持原本色调（滚动和没有把颜色整体拉黑/拉白）。
     let left = px(&buf, 12, h / 2, w);
     let right = px(&buf, w - 13, h / 2, w);
-    assert!(((left >> 16) & 0xFF) > 200, "left interior should remain red: {left:#x}");
-    assert!((right & 0xFF) > 200, "right interior should remain blue: {right:#x}");
+    assert!(
+        ((left >> 16) & 0xFF) > 200,
+        "left interior should remain red: {left:#x}"
+    );
+    assert!(
+        (right & 0xFF) > 200,
+        "right interior should remain blue: {right:#x}"
+    );
 }

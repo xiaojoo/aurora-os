@@ -27,8 +27,8 @@ pub use apps::{
     FK_AUDIO, FK_BIN, FK_CODE, FK_DIR, FK_DOC, FK_IMAGE, FK_TEXT, FS_MENU_NORMAL_H,
     FS_MENU_NORMAL_LABELS, FS_MENU_TRASH_H, FS_MENU_TRASH_LABELS, FS_MENU_W, FS_MORE_H,
     FS_MORE_LABELS, FS_MORE_W, FS_SORT_DATE, FS_SORT_NAME, FS_SORT_SIZE, ICONS, ICON_COUNT,
-    MON_HIST, MON_SORT_CPU, MON_SORT_MEM, MON_SORT_NAME, MON_SORT_PID, PATH_CAP, PROC_MAX, PROC_RUNNING, PROC_SLEEPING, TERM_INPUT_MAX,
-    TERM_LINES, TERM_LINE_BYTES, TODO_INIT,
+    MON_HIST, MON_SORT_CPU, MON_SORT_MEM, MON_SORT_NAME, MON_SORT_PID, PATH_CAP, PROC_MAX,
+    PROC_RUNNING, PROC_SLEEPING, TERM_INPUT_MAX, TERM_LINES, TERM_LINE_BYTES, TODO_INIT,
 };
 
 // ---------------------------------------------------------------------------
@@ -1522,17 +1522,32 @@ impl Desktop {
 
     pub(crate) fn files_rename_bar_rect(&self) -> Rect {
         let c = self.files_card_rect();
-        rect(c.origin.x.0 + 8, c.origin.y.0 + 56, c.w.0.saturating_sub(16), 34)
+        rect(
+            c.origin.x.0 + 8,
+            c.origin.y.0 + 56,
+            c.w.0.saturating_sub(16),
+            34,
+        )
     }
 
     pub(crate) fn files_rename_confirm_rect(&self) -> Rect {
         let rb = self.files_rename_bar_rect();
-        rect(rb.origin.x.0 + rb.w.0.saturating_sub(66), rb.origin.y.0 + 7, 28, 20)
+        rect(
+            rb.origin.x.0 + rb.w.0.saturating_sub(66),
+            rb.origin.y.0 + 7,
+            28,
+            20,
+        )
     }
 
     pub(crate) fn files_rename_cancel_rect(&self) -> Rect {
         let rb = self.files_rename_bar_rect();
-        rect(rb.origin.x.0 + rb.w.0.saturating_sub(34), rb.origin.y.0 + 7, 28, 20)
+        rect(
+            rb.origin.x.0 + rb.w.0.saturating_sub(34),
+            rb.origin.y.0 + 7,
+            28,
+            20,
+        )
     }
 
     pub(crate) fn files_footer_rect(&self) -> Rect {
@@ -1587,7 +1602,12 @@ impl Desktop {
 
     pub(crate) fn files_search_clear_rect(&self) -> Rect {
         let sr = self.files_search_rect();
-        rect(sr.origin.x.0 + sr.w.0.saturating_sub(22), sr.origin.y.0 + 3, 18, 20)
+        rect(
+            sr.origin.x.0 + sr.w.0.saturating_sub(22),
+            sr.origin.y.0 + 3,
+            18,
+            20,
+        )
     }
 
     /// 侧栏底部缩放滑块命中区。
@@ -1599,7 +1619,12 @@ impl Desktop {
             FILES_SIDEBAR_W - 24,
             50,
         );
-        rect(sb.origin.x.0 + sb.w.0.saturating_sub(100), sb.origin.y.0 + 8, 90, 24)
+        rect(
+            sb.origin.x.0 + sb.w.0.saturating_sub(100),
+            sb.origin.y.0 + 8,
+            90,
+            24,
+        )
     }
 
     /// 缩放滑块轨道（76px 有效宽度，左右各 7px 圆点半径）。
@@ -1623,11 +1648,20 @@ impl Desktop {
 
     pub(crate) fn files_more_item_rect(&self, i: usize) -> Rect {
         let m = self.files_more_rect();
-        rect(m.origin.x.0 + 6, m.origin.y.0 + 6 + i as u16 * 32, m.w.0 - 12, 32)
+        rect(
+            m.origin.x.0 + 6,
+            m.origin.y.0 + 6 + i as u16 * 32,
+            m.w.0 - 12,
+            32,
+        )
     }
 
     pub(crate) fn files_menu_rect(&self) -> Rect {
-        let h = if self.files.is_trash() { 133u16 } else { 319u16 };
+        let h = if self.files.is_trash() {
+            133u16
+        } else {
+            319u16
+        };
         rect(self.files.menu_x, self.files.menu_y, 188, h)
     }
 
@@ -1654,8 +1688,18 @@ impl Desktop {
         let h = self.files_colhdr_rect();
         let right = h.origin.x.0 + h.w.0 - 14;
         let date = rect(right.saturating_sub(92), h.origin.y.0, 92, h.h.0);
-        let size = rect(date.origin.x.0.saturating_sub(14 + 80), h.origin.y.0, 80, h.h.0);
-        let perm = rect(size.origin.x.0.saturating_sub(14 + 92), h.origin.y.0, 92, h.h.0);
+        let size = rect(
+            date.origin.x.0.saturating_sub(14 + 80),
+            h.origin.y.0,
+            80,
+            h.h.0,
+        );
+        let perm = rect(
+            size.origin.x.0.saturating_sub(14 + 92),
+            h.origin.y.0,
+            92,
+            h.h.0,
+        );
         match which {
             0 => rect(
                 h.origin.x.0 + 42,
@@ -1680,7 +1724,11 @@ impl Desktop {
     pub(crate) fn monitor_tab_rect(&self, i: usize) -> Rect {
         let r = self.monitor_tabs_rect();
         let w = r.w.0 / 2;
-        let x = if i == 0 { r.origin.x.0 } else { r.origin.x.0 + w };
+        let x = if i == 0 {
+            r.origin.x.0
+        } else {
+            r.origin.x.0 + w
+        };
         rect(x, r.origin.y.0, if i == 1 { r.w.0 - w } else { w }, r.h.0)
     }
 
@@ -1705,9 +1753,24 @@ impl Desktop {
         let inner = rect(b.origin.x.0 + 12, b.origin.y.0 + 10, b.w.0 - 24, 20);
         let right = inner.origin.x.0 + inner.w.0 - 8;
         let pid = rect(right.saturating_sub(44), inner.origin.y.0, 44, inner.h.0);
-        let status = rect(pid.origin.x.0.saturating_sub(4 + 52), inner.origin.y.0, 52, inner.h.0);
-        let mem = rect(status.origin.x.0.saturating_sub(4 + 64), inner.origin.y.0, 64, inner.h.0);
-        let cpu = rect(mem.origin.x.0.saturating_sub(4 + 58), inner.origin.y.0, 58, inner.h.0);
+        let status = rect(
+            pid.origin.x.0.saturating_sub(4 + 52),
+            inner.origin.y.0,
+            52,
+            inner.h.0,
+        );
+        let mem = rect(
+            status.origin.x.0.saturating_sub(4 + 64),
+            inner.origin.y.0,
+            64,
+            inner.h.0,
+        );
+        let cpu = rect(
+            mem.origin.x.0.saturating_sub(4 + 58),
+            inner.origin.y.0,
+            58,
+            inner.h.0,
+        );
         match which {
             0 => rect(
                 inner.origin.x.0 + 8,
@@ -1740,7 +1803,12 @@ impl Desktop {
 
     pub(crate) fn monitor_end_btn_rect(&self) -> Rect {
         let b = self.monitor_body_rect();
-        rect(b.origin.x.0 + b.w.0 - 12 - 84, b.origin.y.0 + b.h.0 - 10 - 24, 84, 24)
+        rect(
+            b.origin.x.0 + b.w.0 - 12 - 84,
+            b.origin.y.0 + b.h.0 - 10 - 24,
+            84,
+            24,
+        )
     }
 
     pub(crate) fn monitor_perf_card_rect(&self, i: usize) -> Rect {
@@ -2205,7 +2273,9 @@ impl Desktop {
                     if rect_contains(self.files_path_rect(), x, y) {
                         return Some(self.files_path_rect());
                     }
-                    if self.files.search_len > 0 && rect_contains(self.files_search_clear_rect(), x, y) {
+                    if self.files.search_len > 0
+                        && rect_contains(self.files_search_clear_rect(), x, y)
+                    {
                         return Some(self.files_search_clear_rect());
                     }
                     if self.files.renaming {

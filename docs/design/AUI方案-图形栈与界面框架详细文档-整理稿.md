@@ -1127,3 +1127,14 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **读数**：`aui-text` **67 passed**、`aui-desktop` **41 passed**、`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,716,056 B / ISO 47,679,488 B，QEMU/KVM 9 张 `desk803-01..09.png` 复验。
 - **边界**：无运行时 FreeType/ClearType，仍是 4-bit 位图；生成依赖本机 Noto 字体与 Pillow；内核控制台与 `aui-render` 保持旧等宽表；未复跑默认档 ktests/全量矩阵/Miri/真机/签名。
 - **关联记录**：ADR-470、ADR-561、ADR-599、ADR-801、ADR-802、ADR-803、ADR-804（本轮）。
+
+## 附：ADR-805 圆角/圆形解析抗锯齿与图标头像精修（2026-12-23）
+
+> 本条为最新实现快照；权威读数见 ADR-805 与 `BACKLOG.md`。
+
+- **解析 SDF AA**：`paint.rs` 新增 `norm_rad`、`RoundSdf`、`paint_cov_px`、`paint_round_row`、`paint_ring_range`；`fill_round`/`blend_round` 统一逐行整段 + 边界覆盖率混合，`stroke_round` 用内外双 SDF 环覆盖率，`fill_circle` 用圆 SDF，`glass_panel_ex` 顶部提亮改走 `paint_round_row`。
+- **窗口圆角裁剪**：`RoundClip` 新增 `paint_pixel`/`paint_span` 解析 AA 裁剪，部分覆盖像素混到窗口底色 `C_BG2`；删除会被真实模糊/软阴影覆盖且留缺口的 `capture_corners`/`aa_round_corners`/`CornerBg`/`corner_origins`/`mix_cov` 及调用点。
+- **图标与头像**：`Pen::stroke_r4` 提高最小描边半径（`vt=1`→`radius>=3`、`vt>=2`→`radius>=4`），`line_g` 投影整数除法四舍五入；新增 `draw_avatar`（AA 圆底 + `Pen` 矢量“X”），任务栏 `r=9`、启动器底部 `r=14` 替换旧硬边圆 + 点阵文字。
+- **读数**：`aui-desktop` **43 passed**（新增/重写 3 条带硬边负样本的 AA 测试），`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,424,568 B / ISO 47,388,672 B，QEMU/OVMF/KVM 9 张 `desk803-01..09.png` 与 6× 裁剪 `crop_*2.png` 复验。
+- **边界**：仍为 1280×800 @1× CPU 整数光栅、无 GPU/合成器；文字仍 4bit 比例位图；仅 QEMU/OVMF/KVM 稳定态与宿主测试，默认档 ktests/全量矩阵/Miri/真机/签名未复跑；SeaBIOS 传统 BIOS 路径仍在内核 `bootstrap_va_res` OOM，UEFI/OVMF 已实测可进桌面；AOCI 索引未更新（MCP 不可用）。
+- **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805（本轮）。

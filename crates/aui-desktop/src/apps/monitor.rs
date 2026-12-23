@@ -123,7 +123,15 @@ impl MonitorState {
             notice_len: 0,
         };
         let initial = [
-            (1u16, "aurora-kernel", 91u16, 104u16, 91u16, true, PROC_RUNNING),
+            (
+                1u16,
+                "aurora-kernel",
+                91u16,
+                104u16,
+                91u16,
+                true,
+                PROC_RUNNING,
+            ),
             (14, "AuroraFS 服务", 34, 48, 34, false, PROC_SLEEPING),
             (31, "网络服务", 21, 28, 21, false, PROC_SLEEPING),
             (52, "aurora-desktop", 68, 188, 68, true, PROC_RUNNING),
@@ -168,10 +176,7 @@ impl MonitorState {
     }
 
     fn next_rand(&mut self) -> u32 {
-        self.seed = self
-            .seed
-            .wrapping_mul(1664525)
-            .wrapping_add(1013904223);
+        self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         self.seed
     }
 
@@ -263,7 +268,11 @@ impl MonitorState {
     /// 返回当前上行速率（0.1 MB/s 单位）。
     pub const fn net_up_tenths_mbps(&self) -> u16 {
         let v = self.net_now() as u16 / 8;
-        if v == 0 { 1 } else { v }
+        if v == 0 {
+            1
+        } else {
+            v
+        }
     }
 
     /// 系统盘已用/总量（GB，演示值，与 host-ui 同口径）。

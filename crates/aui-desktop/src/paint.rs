@@ -117,24 +117,131 @@ fn blend_rect<T: PixelTarget>(t: &mut T, r: Rect, argb: u32) {
     }
 }
 
-fn paint_rect<T: PixelTarget>(t: &mut T, r: Rect, color: u32, blend: bool) {
-    if blend {
-        blend_rect(t, r, color);
+fn norm_rad(r: Rect, rad: u16) -> u16 {
+    rad.min(r.w.0 / 2).min(r.h.0 / 2)
+}
+
+/// 圆角矩形解析 SDF 参数（坐标为 1/4 像素单位，距离为 1/8 像素单位）。
+struct RoundSdf {
+    x0q: i32,
+    y0q: i32,
+    x1q: i32,
+    y1q: i32,
+    radq: i32,
+}
+
+impl RoundSdf {
+    fn new(r: Rect, rad: u16) -> Self {
+        RoundSdf {
+            x0q: 4 * r.origin.x.0 as i32,
+            y0q: 4 * r.origin.y.0 as i32,
+            x1q: 4 * (r.origin.x.0 as i32 + r.w.0 as i32),
+            y1q: 4 * (r.origin.y.0 as i32 + r.h.0 as i32),
+            radq: 4 * rad as i32,
+        }
+    }
+
+    fn cov(&self, x: u16, y: u16) -> u8 {
+        let px8 = 8 * x as i32 + 4;
+        let py8 = 8 * y as i32 + 4;
+        cov8(rrect_sd8(
+            px8, py8, self.x0q, self.y0q, self.x1q, self.y1q, self.radq,
+        ))
+    }
+}
+
+fn paint_cov_px<T: PixelTarget>(t: &mut T, x: u16, y: u16, cov: u8, color: u32, blend: bool) {
+    if cov == 0 {
+        return;
+    }
+    if cov == 255 {
+        if blend {
+            t.blend_span(y, x, x + 1, color);
+        } else {
+            t.fill_span(y, x, x + 1, color);
+        }
     } else {
-        fill_rect(t, r, 0xFF00_0000 | (color & 0x00FF_FFFF));
+        let c = if blend {
+            color
+        } else {
+            0xFF00_0000 | (color & 0x00FF_FFFF)
+        };
+        blend_cov(t, x, y, cov, c);
+    }
+}
+
+/// 画圆角矩形的一行：中间直段整段写出，圆角行用解析覆盖率处理左右边界像素。
+fn paint_round_row<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, y: u16, color: u32, blend: bool) {
+    let y0 = r.origin.y.0;
+    let y1 = y0.saturating_add(r.h.0);
+    if r.w.0 == 0 || y < y0 || y >= y1 {
+        return;
+    }
+    let (sw, sh) = t.size();
+    if y >= sh.0 {
+        return;
+    }
+    let x0 = r.origin.x.0;
+    let x1 = x0.saturating_add(r.w.0).min(sw.0);
+    if x1 <= x0 {
+        return;
+    }
+    let rad = norm_rad(r, rad);
+    let k = (y - y0).min(y1 - 1 - y);
+    if rad == 0 || k >= rad {
+        if blend {
+            t.blend_span(y, x0, x1, color);
+        } else {
+            t.fill_span(y, x0, x1, color);
+        }
+        return;
+    }
+    let geom = RoundSdf::new(r, rad);
+    let cand_lo = x0.saturating_sub(1);
+    let cand_hi = x1.saturating_add(1).min(sw.0);
+    let mut l = cand_lo;
+    while l < cand_hi && geom.cov(l, y) < 255 {
+        l += 1;
+    }
+    let fs = l;
+    let mut rp = cand_hi;
+    while rp > fs && geom.cov(rp - 1, y) < 255 {
+        rp -= 1;
+    }
+    let fe = rp;
+    let mut x = cand_lo;
+    while x < fs {
+        let cov = geom.cov(x, y);
+        if cov > 0 {
+            paint_cov_px(t, x, y, cov, color, blend);
+        }
+        x += 1;
+    }
+    if fe > fs {
+        if blend {
+            t.blend_span(y, fs, fe, color);
+        } else {
+            t.fill_span(y, fs, fe, color);
+        }
+    }
+    let mut x = fe;
+    while x < cand_hi {
+        let cov = geom.cov(x, y);
+        if cov > 0 {
+            paint_cov_px(t, x, y, cov, color, blend);
+        }
+        x += 1;
     }
 }
 
 fn fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
     let y0 = r.origin.y.0;
     let y1 = y0.saturating_add(r.h.0);
+    let (_, sh) = t.size();
+    let y_end = y1.min(sh.0);
     let mut y = y0;
-    while y < y1 {
-        if let Some((a, b)) = row_span(r, rad, y) {
-            if b > a {
-                t.fill_span(y, a, b, color);
-            }
-        }
+    while y < y_end {
+        paint_round_row(t, r, rad, y, color, false);
         y += 1;
     }
 }
@@ -142,13 +249,11 @@ fn fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
 fn blend_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, argb_c: u32) {
     let y0 = r.origin.y.0;
     let y1 = y0.saturating_add(r.h.0);
+    let (_, sh) = t.size();
+    let y_end = y1.min(sh.0);
     let mut y = y0;
-    while y < y1 {
-        if let Some((a, b)) = row_span(r, rad, y) {
-            if b > a {
-                t.blend_span(y, a, b, argb_c);
-            }
-        }
+    while y < y_end {
+        paint_round_row(t, r, rad, y, argb_c, true);
         y += 1;
     }
 }
@@ -161,11 +266,37 @@ fn round_rect<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32, blend: b
     }
 }
 
-/// 圆角描边环（1px 或任意粗）：只画环带，不覆盖内部。
+#[allow(clippy::too_many_arguments)]
+fn paint_ring_range<T: PixelTarget>(
+    t: &mut T,
+    y: u16,
+    lo: u16,
+    hi: u16,
+    outer: &RoundSdf,
+    inner: Option<&RoundSdf>,
+    color: u32,
+    blend: bool,
+) {
+    let mut x = lo;
+    while x < hi {
+        let oc = outer.cov(x, y);
+        if oc > 0 {
+            let ic = inner.map_or(0, |g| g.cov(x, y));
+            let cov = ((oc as u32 * (255 - ic as u32) + 127) / 255) as u8;
+            if cov > 0 {
+                paint_cov_px(t, x, y, cov, color, blend);
+            }
+        }
+        x += 1;
+    }
+}
+
+/// 圆角描边环（1px 或任意粗）：只画环带，不覆盖内部；内外缘都按 SDF 覆盖率抗锯齿。
 fn stroke_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, thick: u16, color: u32, blend: bool) {
     if r.w.0 == 0 || r.h.0 == 0 || thick == 0 {
         return;
     }
+    let rad = norm_rad(r, rad);
     let inner = Rect {
         origin: aui_core::Point {
             x: aui_core::Px(r.origin.x.0.saturating_add(thick)),
@@ -175,45 +306,117 @@ fn stroke_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, thick: u16, color:
         h: aui_core::Px(r.h.0.saturating_sub(thick * 2)),
     };
     let irad = rad.saturating_sub(thick);
-    let y1 = r.origin.y.0.saturating_add(r.h.0);
-    let mut y = r.origin.y.0;
+    let color = if blend {
+        color
+    } else {
+        0xFF00_0000 | (color & 0x00FF_FFFF)
+    };
+    let outer = RoundSdf::new(r, rad);
+    let inner_valid = inner.w.0 > 0 && inner.h.0 > 0;
+    let inner_sdf = if inner_valid {
+        Some(RoundSdf::new(inner, irad))
+    } else {
+        None
+    };
+    let (sw, sh) = t.size();
+    let y0 = r.origin.y.0;
+    let y1 = y0.saturating_add(r.h.0).min(sh.0);
+    let mut y = y0;
     while y < y1 {
         let Some((oa, ob)) = row_span(r, rad, y) else {
             y += 1;
             continue;
         };
-        let isp = if inner.w.0 > 0 && inner.h.0 > 0 {
+        let isp = if inner_valid {
             row_span(inner, irad, y)
         } else {
             None
         };
         match isp {
             Some((ia, ib)) if ib > ia => {
-                if ia > oa {
-                    paint_rect(t, rect(oa, y, ia - oa, 1), color, blend);
-                }
-                if ob > ib {
-                    paint_rect(t, rect(ib, y, ob - ib, 1), color, blend);
+                let left_end = ia.saturating_add(1).min(sw.0);
+                let right_start = ib.saturating_sub(1);
+                if left_end > right_start {
+                    paint_ring_range(
+                        t,
+                        y,
+                        oa.saturating_sub(1),
+                        ob.saturating_add(1).min(sw.0),
+                        &outer,
+                        inner_sdf.as_ref(),
+                        color,
+                        blend,
+                    );
+                } else {
+                    paint_ring_range(
+                        t,
+                        y,
+                        oa.saturating_sub(1),
+                        left_end,
+                        &outer,
+                        inner_sdf.as_ref(),
+                        color,
+                        blend,
+                    );
+                    paint_ring_range(
+                        t,
+                        y,
+                        right_start,
+                        ob.saturating_add(1).min(sw.0),
+                        &outer,
+                        inner_sdf.as_ref(),
+                        color,
+                        blend,
+                    );
                 }
             }
-            _ => paint_rect(t, rect(oa, y, ob.saturating_sub(oa), 1), color, blend),
+            _ => paint_ring_range(
+                t,
+                y,
+                oa.saturating_sub(1),
+                ob.saturating_add(1).min(sw.0),
+                &outer,
+                inner_sdf.as_ref(),
+                color,
+                blend,
+            ),
         }
         y += 1;
     }
 }
 
 fn fill_circle<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, color: u32) {
-    let rr = r as i32;
-    let mut dy = -rr;
-    while dy <= rr {
-        let half = isqrt((r as u32 * r as u32).saturating_sub((dy * dy) as u32)) as i32;
-        let yy = cy as i32 + dy;
-        let x0 = (cx as i32 - half).max(0) as u16;
-        let x1 = (cx as i32 + half + 1).max(0) as u16;
-        if yy >= 0 && x1 > x0 {
-            t.fill_span(yy as u16, x0, x1, 0xFF00_0000 | (color & 0x00FF_FFFF));
+    let col = 0xFF00_0000 | (color & 0x00FF_FFFF);
+    if r == 0 {
+        t.fill_span(cy, cx, cx.saturating_add(1), col);
+        return;
+    }
+    let (sw, sh) = t.size();
+    let cx8 = 8 * cx as i32 + 4;
+    let cy8 = 8 * cy as i32 + 4;
+    let r8 = 8 * r as i32;
+    let x_min = cx as i32 - r as i32 - 1;
+    let x_max = cx as i32 + r as i32 + 1;
+    let y_min = cy as i32 - r as i32 - 1;
+    let y_max = cy as i32 + r as i32 + 1;
+    let mut py = y_min;
+    while py <= y_max {
+        if py >= 0 && py < sh.0 as i32 {
+            let dy8 = 8 * py + 4 - cy8;
+            let mut px = x_min;
+            while px <= x_max {
+                if px >= 0 && px < sw.0 as i32 {
+                    let dx8 = 8 * px + 4 - cx8;
+                    let dist8 = isqrt((dx8 * dx8 + dy8 * dy8) as u32) as i32;
+                    let cov = cov8(dist8 - r8);
+                    if cov > 0 {
+                        paint_cov_px(t, px as u16, py as u16, cov, col, false);
+                    }
+                }
+                px += 1;
+            }
         }
-        dy += 1;
+        py += 1;
     }
 }
 
@@ -242,14 +445,102 @@ impl<'a, T: PixelTarget> RoundClip<'a, T> {
         RoundClip { inner, r, rad }
     }
 
-    fn clamp(&self, y: u16, x0: u16, x1: u16) -> Option<(u16, u16)> {
-        let (a, b) = row_span(self.r, self.rad, y)?;
-        let lo = x0.max(a);
-        let hi = x1.min(b);
-        if hi > lo {
-            Some((lo, hi))
+    fn paint_pixel(&mut self, y: u16, x: u16, cov: u8, color: u32, blend: bool) {
+        if cov == 0 {
+            return;
+        }
+        if cov == 255 {
+            if blend {
+                self.inner.blend_span(y, x, x + 1, color);
+            } else {
+                self.inner.fill_span(y, x, x + 1, color);
+            }
+            return;
+        }
+        let base_a = color >> 24;
+        let a = if blend {
+            if base_a == 0 {
+                return;
+            }
+            (base_a * cov as u32 + 127) / 255
+        } else if base_a == 0 {
+            0
         } else {
-            None
+            (base_a * cov as u32 + 127) / 255
+        };
+        if a == 0 {
+            return;
+        }
+        let px = (a << 24) | (color & 0x00FF_FFFF);
+        if a >= 255 {
+            self.inner.fill_span(y, x, x + 1, px);
+        } else {
+            self.inner.blend_span(y, x, x + 1, px);
+        }
+    }
+
+    fn paint_span(&mut self, y: u16, x0: u16, x1: u16, color: u32, blend: bool) {
+        if x1 <= x0 || self.r.w.0 == 0 || self.r.h.0 == 0 {
+            return;
+        }
+        let y0 = self.r.origin.y.0;
+        let y1 = y0.saturating_add(self.r.h.0);
+        if y < y0 || y >= y1 {
+            return;
+        }
+        let rad = norm_rad(self.r, self.rad);
+        let Some((a, b)) = row_span(self.r, rad, y) else {
+            return;
+        };
+        let (sw, _) = self.inner.size();
+        let k = (y - y0).min(y1 - 1 - y);
+        if rad == 0 || k >= rad {
+            let lo = x0.max(a);
+            let hi = x1.min(b).min(sw.0);
+            if hi > lo {
+                if blend {
+                    self.inner.blend_span(y, lo, hi, color);
+                } else {
+                    self.inner.fill_span(y, lo, hi, color);
+                }
+            }
+            return;
+        }
+        let geom = RoundSdf::new(self.r, rad);
+        let cand_lo = a.saturating_sub(1);
+        let cand_hi = b.saturating_add(1).min(sw.0);
+        let mut l = cand_lo;
+        while l < cand_hi && geom.cov(l, y) < 255 {
+            l += 1;
+        }
+        let fs = l;
+        let mut rp = cand_hi;
+        while rp > fs && geom.cov(rp - 1, y) < 255 {
+            rp -= 1;
+        }
+        let fe = rp;
+        let mut x = x0.max(cand_lo);
+        let hi = x1.min(fs);
+        while x < hi {
+            let cov = geom.cov(x, y);
+            self.paint_pixel(y, x, cov, color, blend);
+            x += 1;
+        }
+        let lo = x0.max(fs);
+        let hi = x1.min(fe);
+        if hi > lo {
+            if blend {
+                self.inner.blend_span(y, lo, hi, color);
+            } else {
+                self.inner.fill_span(y, lo, hi, color);
+            }
+        }
+        let mut x = x0.max(fe);
+        let hi = x1.min(cand_hi);
+        while x < hi {
+            let cov = geom.cov(x, y);
+            self.paint_pixel(y, x, cov, color, blend);
+            x += 1;
         }
     }
 }
@@ -269,15 +560,11 @@ impl<T: PixelTarget> PixelTarget for RoundClip<'_, T> {
     }
 
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
-        if let Some((a, b)) = self.clamp(y, x0, x1) {
-            self.inner.fill_span(y, a, b, rgba);
-        }
+        self.paint_span(y, x0, x1, rgba, false);
     }
 
     fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb_c: u32) {
-        if let Some((a, b)) = self.clamp(y, x0, x1) {
-            self.inner.blend_span(y, a, b, argb_c);
-        }
+        self.paint_span(y, x0, x1, argb_c, true);
     }
 }
 
@@ -330,7 +617,14 @@ fn text_w(s: &str, scale: u16) -> u16 {
     text_w_weight(s, scale, FontWeight::Regular)
 }
 
-pub(crate) fn draw_text<T: PixelTarget>(t: &mut T, x: u16, y: u16, s: &str, color: u32, scale: u16) {
+pub(crate) fn draw_text<T: PixelTarget>(
+    t: &mut T,
+    x: u16,
+    y: u16,
+    s: &str,
+    color: u32,
+    scale: u16,
+) {
     draw_text_weight(t, x, y, s, color, scale, FontWeight::Regular)
 }
 
@@ -540,7 +834,6 @@ fn draw_text_semi<T: PixelTarget>(t: &mut T, x: u16, y: u16, s: &str, color: u32
     draw_text_weight(t, x, y, s, color, scale, FontWeight::SemiBold);
 }
 
-
 fn fmt_u32(mut v: u32, out: &mut [u8; 12]) -> &str {
     let mut i = 12usize;
     loop {
@@ -741,13 +1034,7 @@ fn in_round_pixel(r: Rect, rad: u16, x: u16, y: u16) -> bool {
     }
 }
 
-fn box_blur_h<T: PixelTarget>(
-    t: &mut T,
-    r: Rect,
-    rad: i32,
-    mask: Rect,
-    corner: u16,
-) {
+fn box_blur_h<T: PixelTarget>(t: &mut T, r: Rect, rad: i32, mask: Rect, corner: u16) {
     if r.w.0 == 0 || r.h.0 == 0 || rad <= 0 || rad >= BLUR_RING as i32 {
         return;
     }
@@ -821,13 +1108,7 @@ fn box_blur_h<T: PixelTarget>(
     }
 }
 
-fn box_blur_v<T: PixelTarget>(
-    t: &mut T,
-    r: Rect,
-    rad: i32,
-    mask: Rect,
-    corner: u16,
-) {
+fn box_blur_v<T: PixelTarget>(t: &mut T, r: Rect, rad: i32, mask: Rect, corner: u16) {
     if r.w.0 == 0 || r.h.0 == 0 || rad <= 0 || rad >= BLUR_RING as i32 {
         return;
     }
@@ -924,8 +1205,8 @@ fn acrylic_noise<T: PixelTarget>(t: &mut T, r: Rect, corner: u16) {
         if let Some((a, b)) = row_span(r, corner, y) {
             let mut x = a;
             while x < b {
-                let mut h = (x as u32).wrapping_mul(0x9E37_79B1)
-                    ^ (y as u32).wrapping_mul(0x85EB_CA77);
+                let mut h =
+                    (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
                 h ^= h >> 13;
                 h = h.wrapping_mul(0xC2B2_AE35);
                 h ^= h >> 16;
@@ -966,13 +1247,9 @@ fn glass_panel_ex<T: PixelTarget>(
     let hh = r.h.0.max(1) as u32;
     let mut y = y0;
     while y < y1 {
-        if let Some((a, b)) = row_span(r, corner, y) {
-            if b > a {
-                let dy = (y - y0) as u32;
-                let alpha = 0x14 - (0x14 - 0x06) * dy / hh;
-                t.blend_span(y, a, b, (alpha << 24) | 0x00FF_FFFF);
-            }
-        }
+        let dy = (y - y0) as u32;
+        let alpha = 0x14 - (0x14 - 0x06) * dy / hh;
+        paint_round_row(t, r, corner, y, (alpha << 24) | 0x00FF_FFFF, true);
         y += 1;
     }
     acrylic_noise(t, r, corner);
@@ -1232,112 +1509,6 @@ fn rrect_sd8(px8: i32, py8: i32, x0: i32, y0: i32, x1: i32, y1: i32, rad4: i32) 
     outside + qx.max(qy).min(0) - r2
 }
 
-/// 圆角外缘亚像素抗锯齿：只处理半径 ≤ 8 的四个角块。
-/// `rrect_sd8` 给出解析覆盖率；绘制后把角块内已画前景与事先抓取的背景按覆盖率混合。
-const AA_MAX: u16 = 8;
-
-struct CornerBg {
-    px: [[u32; 64]; 4],
-    mask: [u64; 4],
-}
-
-impl CornerBg {
-    fn empty() -> Self {
-        CornerBg {
-            px: [[0; 64]; 4],
-            mask: [0; 4],
-        }
-    }
-}
-
-fn corner_origins(r: Rect, rad: u16) -> [(u16, u16); 4] {
-    [
-        (r.origin.x.0, r.origin.y.0),
-        (r.origin.x.0 + r.w.0.saturating_sub(rad), r.origin.y.0),
-        (r.origin.x.0, r.origin.y.0 + r.h.0.saturating_sub(rad)),
-        (
-            r.origin.x.0 + r.w.0.saturating_sub(rad),
-            r.origin.y.0 + r.h.0.saturating_sub(rad),
-        ),
-    ]
-}
-
-fn capture_corners<T: PixelTarget>(t: &T, r: Rect, rad: u16) -> CornerBg {
-    let mut bg = CornerBg::empty();
-    if rad == 0 || rad > AA_MAX || r.w.0 < rad * 2 || r.h.0 < rad * 2 {
-        return bg;
-    }
-    let origins = corner_origins(r, rad);
-    let mut c = 0usize;
-    while c < 4 {
-        let (ox, oy) = origins[c];
-        let mut yy = 0u16;
-        while yy < rad {
-            let mut xx = 0u16;
-            while xx < rad {
-                let bit = (yy * AA_MAX + xx) as usize;
-                if let Some(p) = t.read_pixel(ox + xx, oy + yy) {
-                    bg.px[c][bit] = p;
-                    bg.mask[c] |= 1u64 << bit;
-                }
-                xx += 1;
-            }
-            yy += 1;
-        }
-        c += 1;
-    }
-    bg
-}
-
-fn mix_cov(b: u32, f: u32, cov: u32) -> u32 {
-    let inv = 255 - cov;
-    let ch = |sh: u32| -> u32 {
-        (((b >> sh) & 0xFF) * inv + ((f >> sh) & 0xFF) * cov + 127) / 255
-    };
-    (ch(16) << 16) | (ch(8) << 8) | ch(0)
-}
-
-/// 用解析覆盖率把角块像素直接混合为「背景 × (1-cov) + 外缘色 × cov」。
-/// 同时覆盖硬蒙版外侧的半覆盖像素，因此圆角弧线两侧都是连续过渡，而不是只软化内侧。
-fn aa_round_corners<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, bg: &CornerBg, edge: u32) {
-    if rad == 0 || rad > AA_MAX || r.w.0 < rad * 2 || r.h.0 < rad * 2 {
-        return;
-    }
-    let edge = 0xFF00_0000 | (edge & 0x00FF_FFFF);
-    let x0q = 4 * r.origin.x.0 as i32;
-    let y0q = 4 * r.origin.y.0 as i32;
-    let x1q = 4 * (r.origin.x.0 as i32 + r.w.0 as i32);
-    let y1q = 4 * (r.origin.y.0 as i32 + r.h.0 as i32);
-    let radq = 4 * rad as i32;
-    let origins = corner_origins(r, rad);
-    let mut c = 0usize;
-    while c < 4 {
-        let (ox, oy) = origins[c];
-        let mut yy = 0u16;
-        while yy < rad {
-            let mut xx = 0u16;
-            while xx < rad {
-                let gx = ox + xx;
-                let gy = oy + yy;
-                let px8 = 8 * gx as i32 + 4;
-                let py8 = 8 * gy as i32 + 4;
-                let cov = cov8(rrect_sd8(px8, py8, x0q, y0q, x1q, y1q, radq)) as u32;
-                let bit = (yy * AA_MAX + xx) as usize;
-                if cov < 255 && ((bg.mask[c] >> bit) & 1) != 0 {
-                    let b = bg.px[c][bit];
-                    let mixed = mix_cov(b, edge, cov);
-                    if mixed != (b & 0x00FF_FFFF) {
-                        t.fill_span(gy, gx, gx + 1, 0xFF00_0000 | mixed);
-                    }
-                }
-                xx += 1;
-            }
-            yy += 1;
-        }
-        c += 1;
-    }
-}
-
 impl Pen {
     fn new(r: Rect, color: u32) -> Self {
         let s = r.w.0.min(r.h.0);
@@ -1358,9 +1529,15 @@ impl Pen {
         4 * self.y as i32 + (v as i32 * self.s as i32 + 3) / 6
     }
 
-    /// 描边半径（1/4 像素），对应 viewBox 线宽 `vt`；最小 1px 直径。
+    /// 描边半径（1/4 像素），对应 viewBox 线宽 `vt`；小尺寸保证至少 1.5px，
+    /// vt≥2 保证至少 2px，避免 16/18/24px 线性图标退化成发虚的 1px 细线。
     fn stroke_r4(&self, vt: u16) -> i32 {
-        ((vt as i32 * self.s as i32 + 6) / 12).max(2)
+        let base = (vt as i32 * self.s as i32 + 6) / 12;
+        if vt >= 2 {
+            base.max(4)
+        } else {
+            base.max(3)
+        }
     }
 
     /// 圆点半径（1/4 像素）。
@@ -1420,16 +1597,8 @@ impl Pen {
 
     fn line_g<T: PixelTarget>(&self, t: &mut T, x0: i32, y0: i32, x1: i32, y1: i32, r4: i32) {
         let (sw, sh) = t.size();
-        let (xmin, xmax) = px_bounds(
-            x0.min(x1) - r4 - 4,
-            x0.max(x1) + r4 + 4,
-            sw.0,
-        );
-        let (ymin, ymax) = px_bounds(
-            y0.min(y1) - r4 - 4,
-            y0.max(y1) + r4 + 4,
-            sh.0,
-        );
+        let (xmin, xmax) = px_bounds(x0.min(x1) - r4 - 4, x0.max(x1) + r4 + 4, sw.0);
+        let (ymin, ymax) = px_bounds(y0.min(y1) - r4 - 4, y0.max(y1) + r4 + 4, sh.0);
         if xmin >= xmax || ymin >= ymax {
             return;
         }
@@ -1455,7 +1624,10 @@ impl Pen {
                 } else if dot >= len2 {
                     (ax1, ay1)
                 } else {
-                    (ax0 + dot * vx / len2, ay0 + dot * vy / len2)
+                    (
+                        ax0 + (dot * vx + len2 / 2) / len2,
+                        ay0 + (dot * vy + len2 / 2) / len2,
+                    )
                 };
                 let dx = px8 - cx;
                 let dy = py8 - cy;
@@ -1713,6 +1885,20 @@ impl Pen {
             py += 1;
         }
     }
+}
+
+/// 账户头像：解析抗锯齿圆底 + 矢量「X」首字母（不再用点阵文字画在圆内）。
+fn draw_avatar<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, accent: u8) {
+    fill_circle(t, cx, cy, r, accent_rgb(accent));
+    let h = (r / 2).max(3);
+    let size = h * 2 + 1;
+    let p = Pen::new(
+        rect(cx.saturating_sub(h), cy.saturating_sub(h), size, size),
+        on_accent(accent),
+    );
+    let vt = if r >= 12 { 2 } else { 1 };
+    p.ln(t, 5, 5, 19, 19, vt);
+    p.ln(t, 19, 5, 5, 19, vt);
 }
 
 fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, _blend: bool) {
@@ -2279,10 +2465,7 @@ fn expand_glass_clip(d: &Desktop, clip: Rect) -> Rect {
         let mut k = 0usize;
         while k < n {
             let p = panels[k];
-            if p.w.0 > 0
-                && p.h.0 > 0
-                && rect_intersect(out, p).is_some()
-            {
+            if p.w.0 > 0 && p.h.0 > 0 && rect_intersect(out, p).is_some() {
                 let merged = rect_union(out, p);
                 if merged.origin.x.0 != out.origin.x.0
                     || merged.origin.y.0 != out.origin.y.0
@@ -2362,7 +2545,12 @@ fn paint_desktop_icons<T: PixelTarget>(d: &Desktop, t: &mut T) {
         // 1px 下方软投影，让彩色图标在亮/暗壁纸上都有 Win11 的悬浮感。
         draw_icon(
             t,
-            rect(gr.origin.x.0.saturating_add(1), gr.origin.y.0.saturating_add(2), gs, gs),
+            rect(
+                gr.origin.x.0.saturating_add(1),
+                gr.origin.y.0.saturating_add(2),
+                gs,
+                gs,
+            ),
             icon_for_desktop(i),
             argb(0x66, 0x000000),
             false,
@@ -2381,14 +2569,7 @@ fn paint_desktop_icons<T: PixelTarget>(d: &Desktop, t: &mut T) {
             argb(0xB8, 0x000000),
             1,
         );
-        draw_text(
-            t,
-            lx,
-            ly.saturating_add(1),
-            name,
-            argb(0x66, 0x000000),
-            1,
-        );
+        draw_text(t, lx, ly.saturating_add(1), name, argb(0x66, 0x000000), 1);
         draw_text(t, lx, ly, name, C_WHITE, 1);
         i += 1;
     }
@@ -2709,12 +2890,7 @@ fn paint_windows<T: PixelTarget>(d: &Desktop, t: &mut T) {
         if let Some(app) = App::from_index(idx) {
             let w = &d.wins[idx];
             if w.open && !w.minimized {
-                let wr = d.win_rect(app);
-                let rad = if w.maximized { 0 } else { WINDOW_RADIUS };
-                let bg = capture_corners(t, wr, rad);
                 paint_window(d, t, app);
-                let focused = d.focus == app.index() as i8;
-                aa_round_corners(t, wr, rad, &bg, window_border_color(focused));
             }
         }
         k += 1;
@@ -2833,7 +3009,13 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         ),
         C_BG2,
     );
-    paint_titlebar_mica(d, t, wr, FILES_TOPBAR_H, d.focus == App::Files.index() as i8);
+    paint_titlebar_mica(
+        d,
+        t,
+        wr,
+        FILES_TOPBAR_H,
+        d.focus == App::Files.index() as i8,
+    );
 
     // 侧栏分组卡片：Win11 分层表面（#262626），8px 圆角。
     let layer = rgb(0x26_26_26);
@@ -2850,7 +3032,14 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     draw_text_semi(t, wr.origin.x.0 + 18, wr.origin.y.0 + 356, "网络", C_TX3, 1);
 
     let labels = [
-        "桌面", "文档", "下载", "图片", "音乐", "系统盘", "U 盘", "网络",
+        "桌面",
+        "文档",
+        "下载",
+        "图片",
+        "音乐",
+        "系统盘",
+        "U 盘",
+        "网络",
     ];
     let icons = [
         Icon::Desktop,
@@ -2880,7 +3069,11 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
             blend_round(t, rr, 4, C_FLUENT_HOVER);
         }
         let fg = C_TX;
-        let ic = if selected { accent_rgb(d.accent) } else { C_TX2 };
+        let ic = if selected {
+            accent_rgb(d.accent)
+        } else {
+            C_TX2
+        };
         draw_icon(
             t,
             rect(rr.origin.x.0 + 15, rr.origin.y.0 + 8, 18, 18),
@@ -2929,14 +3122,23 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut nb = [0u8; 32];
     let mut nl = 0usize;
     let mut ntmp = [0u8; 12];
-    push_bytes(&mut nb, &mut nl, fmt_u32(d.files.visible_len() as u32, &mut ntmp));
+    push_bytes(
+        &mut nb,
+        &mut nl,
+        fmt_u32(d.files.visible_len() as u32, &mut ntmp),
+    );
     push_bytes(&mut nb, &mut nl, " 个项目");
     draw_text(t, sbx + 24, sby + 9, buf_as_str(&nb, nl), C_TX2, 1);
     let zr = d.files_zoom_rect();
     let track_x = zr.origin.x.0 + 7;
     let track_y = zr.origin.y.0 + 10;
     let zoom = d.files.zoom as u32;
-    blend_round(t, rect(track_x, track_y, 76, 4), 2, argb(0x40, T_BTN & 0xFFFFFF));
+    blend_round(
+        t,
+        rect(track_x, track_y, 76, 4),
+        2,
+        argb(0x40, T_BTN & 0xFFFFFF),
+    );
     fill_round(
         t,
         rect(track_x, track_y, ((76 * zoom) / 100).max(4) as u16, 4),
@@ -2993,7 +3195,12 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if s_focus {
         fill_round(
             t,
-            rect(sr.origin.x.0 + 8, sr.origin.y.0 + sr.h.0.saturating_sub(2), sr.w.0.saturating_sub(16), 2),
+            rect(
+                sr.origin.x.0 + 8,
+                sr.origin.y.0 + sr.h.0.saturating_sub(2),
+                sr.w.0.saturating_sub(16),
+                2,
+            ),
             1,
             accent_rgba(d.accent),
         );
@@ -3075,7 +3282,11 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
             t,
             rect(cr.origin.x.0 + 6, cr.origin.y.0 + 3, 14, 14),
             Icon::Check,
-            if ch { on_accent(d.accent) } else { accent_rgb(d.accent) },
+            if ch {
+                on_accent(d.accent)
+            } else {
+                accent_rgb(d.accent)
+            },
             false,
         );
         let xh = d.hover_is(xr);
@@ -3127,9 +3338,17 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     );
     let trash = d.files.is_trash();
     let actions: [(&str, Icon); 3] = if trash {
-        [("还原", Icon::Undo), ("清空", Icon::Trash), ("更多", Icon::More)]
+        [
+            ("还原", Icon::Undo),
+            ("清空", Icon::Trash),
+            ("更多", Icon::More),
+        ]
     } else {
-        [("新建", Icon::Folder), ("删除", Icon::Trash), ("更多", Icon::More)]
+        [
+            ("新建", Icon::Folder),
+            ("删除", Icon::Trash),
+            ("更多", Icon::More),
+        ]
     };
     let mut ai = 0usize;
     while ai < 3 {
@@ -3182,7 +3401,11 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         t,
         rect(pr.origin.x.0 + 14, pr.origin.y.0 + 9, 16, 16),
         Icon::Folder,
-        if p_active { accent_rgb(d.accent) } else { C_TX2 },
+        if p_active {
+            accent_rgb(d.accent)
+        } else {
+            C_TX2
+        },
         false,
     );
     if p_active {
@@ -3196,8 +3419,8 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
             1,
             Some(pr.origin.x.0 + pr.w.0.saturating_sub(10)),
         );
-        let cx = (pr.origin.x.0 + 38 + text_w(ps, 1) + 1)
-            .min(pr.origin.x.0 + pr.w.0.saturating_sub(10));
+        let cx =
+            (pr.origin.x.0 + 38 + text_w(ps, 1) + 1).min(pr.origin.x.0 + pr.w.0.saturating_sub(10));
         blend_rect(t, rect(cx, pr.origin.y.0 + 8, 2, 16), accent_rgba(d.accent));
     } else {
         let mut pb = [0u8; PATH_CAP];
@@ -3237,11 +3460,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let pc = d.files_col_header_rect(1);
     let sc = d.files_col_header_rect(2);
     let dc = d.files_col_header_rect(3);
-    let name_hx = hdr.origin.x.0
-        + if d.files.show_checkboxes { 44 } else { 14 }
-        + 28
-        + 10
-        - 2;
+    let name_hx = hdr.origin.x.0 + if d.files.show_checkboxes { 44 } else { 14 } + 28 + 10 - 2;
     let hcols: [(&str, u16); 4] = [
         ("名称", name_hx),
         ("权限", pc.origin.x.0),
@@ -3250,14 +3469,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     ];
     let mut ci = 0usize;
     while ci < 4 {
-        draw_text(
-            t,
-            hcols[ci].1,
-            hdr.origin.y.0 + 12,
-            hcols[ci].0,
-            C_TX2,
-            1,
-        );
+        draw_text(t, hcols[ci].1, hdr.origin.y.0 + 12, hcols[ci].0, C_TX2, 1);
         let active = (ci == 0 && d.files.sort_key == FS_SORT_NAME)
             || (ci == 2 && d.files.sort_key == FS_SORT_SIZE)
             || (ci == 3 && d.files.sort_key == FS_SORT_DATE);
@@ -3301,7 +3513,12 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let selected = d.files.row_is_selected(row);
         let cut = d.files.row_is_cut(row);
         let hov = d.hover_is(rr);
-        let hl = rect(rr.origin.x.0, rr.origin.y.0 + 3, rr.w.0, row_h.saturating_sub(6));
+        let hl = rect(
+            rr.origin.x.0,
+            rr.origin.y.0 + 3,
+            rr.w.0,
+            row_h.saturating_sub(6),
+        );
         if selected {
             blend_round(t, hl, 4, argb(0x22, accent_rgb(d.accent)));
             stroke_round(t, hl, 4, 1, argb(0x33, accent_rgb(d.accent)), true);
@@ -3309,7 +3526,12 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
             blend_round(t, hl, 4, C_FLUENT_HOVER);
         }
         if d.files.show_checkboxes {
-            let cb = rect(rr.origin.x.0 + 14, rr.origin.y.0 + row_h.saturating_sub(18) / 2, 18, 18);
+            let cb = rect(
+                rr.origin.x.0 + 14,
+                rr.origin.y.0 + row_h.saturating_sub(18) / 2,
+                18,
+                18,
+            );
             if selected {
                 fill_round(t, cb, 3, accent_rgba(d.accent));
                 draw_icon(
@@ -3414,16 +3636,27 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let thumb_h = ((track_h as u32 * max_rows as u32) / visible as u32).max(18) as u16;
         let max_scroll = visible.saturating_sub(max_rows) as u32;
         let thumb_y = list_top
-            + (((track_h.saturating_sub(thumb_h)) as u32 * scroll as u32) / max_scroll.max(1)) as u16;
+            + (((track_h.saturating_sub(thumb_h)) as u32 * scroll as u32) / max_scroll.max(1))
+                as u16;
         fill_round(
             t,
-            rect(card.origin.x.0 + card.w.0.saturating_sub(7), list_top, 3, track_h),
+            rect(
+                card.origin.x.0 + card.w.0.saturating_sub(7),
+                list_top,
+                3,
+                track_h,
+            ),
             2,
             C_BTN,
         );
         fill_round(
             t,
-            rect(card.origin.x.0 + card.w.0.saturating_sub(7), thumb_y, 3, thumb_h),
+            rect(
+                card.origin.x.0 + card.w.0.saturating_sub(7),
+                thumb_y,
+                3,
+                thumb_h,
+            ),
             2,
             accent_rgba(d.accent),
         );
@@ -3438,7 +3671,11 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         push_bytes(&mut cb, &mut cl, d.files.clipboard_label());
         push_bytes(&mut cb, &mut cl, " ");
         let mut ctmp = [0u8; 12];
-        push_bytes(&mut cb, &mut cl, fmt_u32(d.files.clipboard_count() as u32, &mut ctmp));
+        push_bytes(
+            &mut cb,
+            &mut cl,
+            fmt_u32(d.files.clipboard_count() as u32, &mut ctmp),
+        );
         push_bytes(&mut cb, &mut cl, " 项");
         Some((cb, cl))
     } else {
@@ -3466,7 +3703,11 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
             fr.origin.x.0 + 6,
             fr.origin.y.0 + 3,
             d.files.notice_str(),
-            if d.files.path_error { C_WARN } else { accent_rgb(d.accent) },
+            if d.files.path_error {
+                C_WARN
+            } else {
+                accent_rgb(d.accent)
+            },
             1,
             Some(text_max),
         );
@@ -3479,11 +3720,19 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
             push_bytes(&mut fb, &mut fl, "已选择 ");
             push_bytes(&mut fb, &mut fl, fmt_u32(sel_count as u32, &mut ftmp));
             push_bytes(&mut fb, &mut fl, " 项 · ");
-            push_bytes(&mut fb, &mut fl, fmt_size_kb(d.files.selected_kb(), &mut stmp));
+            push_bytes(
+                &mut fb,
+                &mut fl,
+                fmt_size_kb(d.files.selected_kb(), &mut stmp),
+            );
         } else {
             push_bytes(&mut fb, &mut fl, fmt_u32(visible as u32, &mut ftmp));
             push_bytes(&mut fb, &mut fl, " 个项目 · ");
-            push_bytes(&mut fb, &mut fl, fmt_size_kb(d.files.visible_kb(), &mut stmp));
+            push_bytes(
+                &mut fb,
+                &mut fl,
+                fmt_size_kb(d.files.visible_kb(), &mut stmp),
+            );
         }
         draw_text_clipped(
             t,
@@ -3526,8 +3775,20 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
             if hov {
                 blend_round(t, r, 4, C_FLUENT_HOVER);
             }
-            draw_text(t, r.origin.x.0 + 10, r.origin.y.0 + 7, FS_MORE_LABELS[i], C_TX, 1);
-            let cb = rect(r.origin.x.0 + r.w.0.saturating_sub(26), r.origin.y.0 + 8, 16, 16);
+            draw_text(
+                t,
+                r.origin.x.0 + 10,
+                r.origin.y.0 + 7,
+                FS_MORE_LABELS[i],
+                C_TX,
+                1,
+            );
+            let cb = rect(
+                r.origin.x.0 + r.w.0.saturating_sub(26),
+                r.origin.y.0 + 8,
+                16,
+                16,
+            );
             if states[i] {
                 fill_round(t, cb, 3, accent_rgba(d.accent));
                 draw_icon(
@@ -3613,12 +3874,7 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 if sep_y + 1 < m.origin.y.0 + m.h.0 {
                     fill_rect(
                         t,
-                        rect(
-                            m.origin.x.0 + 10,
-                            sep_y,
-                            m.w.0.saturating_sub(20),
-                            1,
-                        ),
+                        rect(m.origin.x.0 + 10, sep_y, m.w.0.saturating_sub(20), 1),
                         C_DIVIDER,
                     );
                 }
@@ -3880,7 +4136,11 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             blend_round(t, r, 4, C_FLUENT_HOVER);
         }
         let fg = C_TX;
-        let ic = if selected { accent_rgb(d.accent) } else { C_TX2 };
+        let ic = if selected {
+            accent_rgb(d.accent)
+        } else {
+            C_TX2
+        };
         draw_icon(
             t,
             rect(r.origin.x.0 + 14, r.origin.y.0 + 8, 18, 18),
@@ -3903,7 +4163,14 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             // 桌面壁纸 Section
             let s0 = d.settings_wallpaper_section();
             fill_round(t, s0, 8, C_CARD);
-            draw_text_semi(t, s0.origin.x.0 + 16, s0.origin.y.0 + 14, "桌面壁纸", C_TX, 1);
+            draw_text_semi(
+                t,
+                s0.origin.x.0 + 16,
+                s0.origin.y.0 + 14,
+                "桌面壁纸",
+                C_TX,
+                1,
+            );
             let mut k = 0usize;
             while k < 6 {
                 let sw = d.settings_swatch_rect(k);
@@ -4043,7 +4310,14 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             // 桌面图标
             let s0 = rect(cx, cy + 50, cw, 90);
             fill_round(t, s0, 8, C_CARD);
-            draw_text_semi(t, s0.origin.x.0 + 16, s0.origin.y.0 + 14, "桌面图标", C_TX, 1);
+            draw_text_semi(
+                t,
+                s0.origin.x.0 + 16,
+                s0.origin.y.0 + 14,
+                "桌面图标",
+                C_TX,
+                1,
+            );
             draw_text(
                 t,
                 s0.origin.x.0 + 16,
@@ -4062,7 +4336,14 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             // 排序方式
             let s1 = rect(cx, cy + 152, cw, 232);
             fill_round(t, s1, 8, C_CARD);
-            draw_text_semi(t, s1.origin.x.0 + 16, s1.origin.y.0 + 14, "排序方式", C_TX, 1);
+            draw_text_semi(
+                t,
+                s1.origin.x.0 + 16,
+                s1.origin.y.0 + 14,
+                "排序方式",
+                C_TX,
+                1,
+            );
             let mut i = 0usize;
             while i < 4 {
                 let r = d.settings_sort_rect(i);
@@ -4132,7 +4413,14 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             ];
             let s0 = rect(cx, cy + 50, cw, 46 + 4 * 38 + 10);
             fill_round(t, s0, 8, C_CARD);
-            draw_text_semi(t, s0.origin.x.0 + 16, s0.origin.y.0 + 14, "设备信息", C_TX, 1);
+            draw_text_semi(
+                t,
+                s0.origin.x.0 + 16,
+                s0.origin.y.0 + 14,
+                "设备信息",
+                C_TX,
+                1,
+            );
             let mut i = 0usize;
             while i < rows1.len() {
                 let y = s0.origin.y.0 + 46 + i as u16 * 38;
@@ -4149,7 +4437,14 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
             }
             let s1 = rect(cx, s0.origin.y.0 + s0.h.0 + 12, cw, 46 + 3 * 38 + 10);
             fill_round(t, s1, 8, C_CARD);
-            draw_text_semi(t, s1.origin.x.0 + 16, s1.origin.y.0 + 14, "运行状态", C_TX, 1);
+            draw_text_semi(
+                t,
+                s1.origin.x.0 + 16,
+                s1.origin.y.0 + 14,
+                "运行状态",
+                C_TX,
+                1,
+            );
             let mut ub = [0u8; 32];
             let un = fmt_uptime(d.uptime_secs, &mut ub);
             let up_s = core::str::from_utf8(&ub[..un]).unwrap_or("运行 --:--:--");
@@ -4429,19 +4724,16 @@ fn paint_perf_card<T: PixelTarget>(
             fill_round(t, br, 3, C_BTN);
             let pct = cs[i].min(100) as u32;
             let fw = ((bw as u32 * pct) / 100).max(2) as u16;
-            fill_round(t, rect(br.origin.x.0, br.origin.y.0, fw.min(bw), 6), 3, color);
+            fill_round(
+                t,
+                rect(br.origin.x.0, br.origin.y.0, fw.min(bw), 6),
+                3,
+                color,
+            );
             i += 1;
         }
     } else {
-        draw_text_clipped(
-            t,
-            x,
-            r.origin.y.0 + 44,
-            sub,
-            C_TX3,
-            1,
-            Some(right),
-        );
+        draw_text_clipped(t, x, r.origin.y.0 + 44, sub, C_TX3, 1, Some(right));
     }
     let chart_top = r.origin.y.0 + 68;
     let chart_bottom = r.origin.y.0 + r.h.0.saturating_sub(12);
@@ -4472,11 +4764,7 @@ fn paint_perf_card<T: PixelTarget>(
         if bx + bw <= area.origin.x.0 + area.w.0 {
             let by = area.origin.y.0 + area.h.0.saturating_sub(bh);
             let alpha = (0x66 + (i as u32 * 0x6E) / (MON_HIST as u32 - 1)) as u8;
-            blend_rect(
-                t,
-                rect(bx, by, bw, bh),
-                argb(alpha, color & 0x00FF_FFFF),
-            );
+            blend_rect(t, rect(bx, by, bw, bh), argb(alpha, color & 0x00FF_FFFF));
         }
         i += 1;
     }
@@ -4497,7 +4785,13 @@ fn paint_perf_card<T: PixelTarget>(
 fn paint_monitor_procs<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let body = d.monitor_body_rect();
     let heads = ["名称", "CPU", "内存", "状态", "PID"];
-    let keys = [MON_SORT_NAME, MON_SORT_CPU, MON_SORT_MEM, 0xFF, MON_SORT_PID];
+    let keys = [
+        MON_SORT_NAME,
+        MON_SORT_CPU,
+        MON_SORT_MEM,
+        0xFF,
+        MON_SORT_PID,
+    ];
     let mut h = 0usize;
     while h < 5 {
         let hr = d.monitor_head_rect(h);
@@ -4547,7 +4841,12 @@ fn paint_monitor_procs<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let rr = d.monitor_row_rect(shown);
         let selected = d.monitor.sel_pid != 0 && d.monitor.sel_pid == p.pid;
         let hov = d.hover_is(rr);
-        let hl = rect(rr.origin.x.0, rr.origin.y.0 + 1, rr.w.0, rr.h.0.saturating_sub(2));
+        let hl = rect(
+            rr.origin.x.0,
+            rr.origin.y.0 + 1,
+            rr.w.0,
+            rr.h.0.saturating_sub(2),
+        );
         if selected {
             blend_round(t, hl, 6, accent_soft(d.accent));
         } else if hov {
@@ -4570,19 +4869,16 @@ fn paint_monitor_procs<T: PixelTarget>(d: &Desktop, t: &mut T) {
         } else {
             cpu_r.origin.x.0.saturating_sub(4)
         };
-        draw_text_clipped(
-            t,
-            rr.origin.x.0 + 22,
-            ty,
-            p.name,
-            C_TX,
-            1,
-            Some(name_limit),
-        );
+        draw_text_clipped(t, rr.origin.x.0 + 22, ty, p.name, C_TX, 1, Some(name_limit));
         if p.protected {
             draw_icon(
                 t,
-                rect(cpu_r.origin.x.0.saturating_sub(15), rr.origin.y.0 + 7, 12, 12),
+                rect(
+                    cpu_r.origin.x.0.saturating_sub(15),
+                    rr.origin.y.0 + 7,
+                    12,
+                    12,
+                ),
                 Icon::Shield,
                 C_WARN,
                 false,
@@ -4621,7 +4917,14 @@ fn paint_monitor_procs<T: PixelTarget>(d: &Desktop, t: &mut T) {
             1,
         );
         let mut pb = [0u8; 12];
-        draw_text(t, pid_r.origin.x.0, ty, fmt_u32(p.pid as u32, &mut pb), C_TX3, 1);
+        draw_text(
+            t,
+            pid_r.origin.x.0,
+            ty,
+            fmt_u32(p.pid as u32, &mut pb),
+            C_TX3,
+            1,
+        );
         shown += 1;
     }
     if n == 0 {
@@ -4642,13 +4945,23 @@ fn paint_monitor_procs<T: PixelTarget>(d: &Desktop, t: &mut T) {
             + (((track_h.saturating_sub(thumb_h)) as u32 * scroll as u32) / max_scroll) as u16;
         fill_round(
             t,
-            rect(list.origin.x.0 + list.w.0.saturating_sub(4), list.origin.y.0, 3, track_h),
+            rect(
+                list.origin.x.0 + list.w.0.saturating_sub(4),
+                list.origin.y.0,
+                3,
+                track_h,
+            ),
             2,
             C_BTN,
         );
         fill_round(
             t,
-            rect(list.origin.x.0 + list.w.0.saturating_sub(4), thumb_y, 3, thumb_h),
+            rect(
+                list.origin.x.0 + list.w.0.saturating_sub(4),
+                thumb_y,
+                3,
+                thumb_h,
+            ),
             2,
             accent_rgba(d.accent),
         );
@@ -4686,7 +4999,11 @@ fn paint_monitor_procs<T: PixelTarget>(d: &Desktop, t: &mut T) {
         rect(eb.origin.x.0 + 10, eb.origin.y.0 + 6, 12, 12),
         Icon::Power,
         if enabled {
-            if bh { C_WHITE } else { C_TX2 }
+            if bh {
+                C_WHITE
+            } else {
+                C_TX2
+            }
         } else {
             C_TX3
         },
@@ -4719,11 +5036,23 @@ fn paint_monitor_procs<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let mut sl = 0usize;
         let mut t1 = [0u8; 12];
         push_bytes(&mut sb, &mut sl, "共 ");
-        push_bytes(&mut sb, &mut sl, fmt_u32(d.monitor.proc_count() as u32, &mut t1));
+        push_bytes(
+            &mut sb,
+            &mut sl,
+            fmt_u32(d.monitor.proc_count() as u32, &mut t1),
+        );
         push_bytes(&mut sb, &mut sl, " 个进程 · 运行 ");
-        push_bytes(&mut sb, &mut sl, fmt_u32(d.monitor.running_count() as u32, &mut t1));
+        push_bytes(
+            &mut sb,
+            &mut sl,
+            fmt_u32(d.monitor.running_count() as u32, &mut t1),
+        );
         push_bytes(&mut sb, &mut sl, " · 内存 ");
-        push_bytes(&mut sb, &mut sl, fmt_u32(d.monitor.total_mem_mb() as u32, &mut t1));
+        push_bytes(
+            &mut sb,
+            &mut sl,
+            fmt_u32(d.monitor.total_mem_mb() as u32, &mut t1),
+        );
         push_bytes(&mut sb, &mut sl, " MB");
         draw_text_clipped(
             t,
@@ -4789,7 +5118,11 @@ fn paint_monitor_perf<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let mut s3l = 0usize;
     let mut nt = [0u8; 20];
     push_bytes(&mut sub3, &mut s3l, "↑ ");
-    push_bytes(&mut sub3, &mut s3l, fmt_rate(m.net_up_tenths_mbps(), &mut nt));
+    push_bytes(
+        &mut sub3,
+        &mut s3l,
+        fmt_rate(m.net_up_tenths_mbps(), &mut nt),
+    );
     paint_perf_card(
         t,
         c3,
@@ -4821,7 +5154,11 @@ fn paint_monitor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     push_bytes(&mut hb, &mut hl, " · 磁盘 ");
     push_bytes(&mut hb, &mut hl, fmt_u8_pct(d.monitor.disk_now(), &mut b2));
     push_bytes(&mut hb, &mut hl, " · 网络 ");
-    push_bytes(&mut hb, &mut hl, fmt_rate(d.monitor.net_tenths_mbps(), &mut b3));
+    push_bytes(
+        &mut hb,
+        &mut hl,
+        fmt_rate(d.monitor.net_tenths_mbps(), &mut b3),
+    );
     draw_text_right(
         t,
         c.origin.x.0 + c.w.0.saturating_sub(14),
@@ -5015,7 +5352,16 @@ fn paint_photos<T: PixelTarget>(d: &Desktop, t: &mut T) {
 fn tray_button<T: PixelTarget>(d: &Desktop, t: &mut T, r: Rect, icon: Icon, active: bool) {
     let hov = d.hover_is(r);
     if hov || active {
-        blend_round(t, r, 4, if active { C_FLUENT_HOVER2 } else { C_FLUENT_HOVER });
+        blend_round(
+            t,
+            r,
+            4,
+            if active {
+                C_FLUENT_HOVER2
+            } else {
+                C_FLUENT_HOVER
+            },
+        );
     }
     let col = if active { C_TX } else { C_TX2 };
     draw_icon(
@@ -5046,8 +5392,7 @@ fn paint_taskbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
     }
     let av_cx = ur.origin.x.0 + 9 + 9;
     let av_cy = ur.origin.y.0 + 15;
-    fill_circle(t, av_cx, av_cy, 9, accent_rgb(d.accent));
-    draw_text(t, av_cx - 4, av_cy - 8, "X", on_accent(d.accent), 1);
+    draw_avatar(t, av_cx, av_cy, 9, d.accent);
     draw_text_semi(t, ur.origin.x.0 + 34, ur.origin.y.0 + 7, "xiao", C_TX, 1);
     draw_text(t, ur.origin.x.0 + 74, ur.origin.y.0 + 7, "管理员", C_TX3, 1);
 
@@ -5195,7 +5540,6 @@ fn paint_dock_hover<T: PixelTarget>(d: &Desktop, t: &mut T, slot: usize, btn: Re
 
 fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let panel = d.dock_rect();
-    let bg = capture_corners(t, panel, 8);
     // Win11 任务栏式停靠栏：中性 Acrylic + 8px 圆角。
     glass_panel_ex(
         t,
@@ -5264,7 +5608,6 @@ fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
             s += 1;
         }
     }
-    aa_round_corners(t, panel, 8, &bg, rgb(mix(0x1C_1C1C, 0xFFFFFF, 0x26)));
 }
 
 // ---------------------------------------------------------------------------
@@ -5274,261 +5617,244 @@ fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
 fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let dy = 1000u16.saturating_sub(d.overlay_progress(d.launcher_anim)) * 8 / 1000;
     let p = d.launcher_panel_rect();
-    let bg = if dy == 0 {
-        capture_corners(t, p, 8)
-    } else {
-        CornerBg::empty()
-    };
     {
-    let mut tt = TranslateTarget::new(t, dy);
-    let t = &mut tt;
-    // Win11 开始菜单：中性 Acrylic、8px 圆角、搜索框底部强调线。
-    glass_panel_ex(
-        t,
-        p,
-        argb(0xDC, 0x1E_1E_1E),
-        8,
-        PANEL_SHADOW_SPREAD,
-        PANEL_SHADOW_OFFSET_Y,
-        0x66,
-    );
-    let sr = d.launcher_search_rect();
-    blend_round(t, sr, 4, argb(0x0F, 0xFFFFFF));
-    stroke_round(t, sr, 4, 1, C_FLUENT_STROKE, true);
-    fill_round(
-        t,
-        rect(
-            sr.origin.x.0 + 8,
-            sr.origin.y.0 + sr.h.0.saturating_sub(2),
-            sr.w.0.saturating_sub(16),
-            2,
-        ),
-        1,
-        accent_rgb(d.accent),
-    );
-    draw_icon(
-        t,
-        rect(sr.origin.x.0 + 11, sr.origin.y.0 + 9, 16, 16),
-        Icon::Search,
-        C_TX2,
-        false,
-    );
-    draw_text(
-        t,
-        sr.origin.x.0 + 34,
-        sr.origin.y.0 + 9,
-        "搜索应用、文件和设置…",
-        C_TX2,
-        1,
-    );
-    draw_text_semi(
-        t,
-        p.origin.x.0 + 18,
-        p.origin.y.0 + 60,
-        "所有应用",
-        argb(0xDD, T_GLASS_INK),
-        1,
-    );
-    let mut i = 0usize;
-    while i < LAUNCHER_TILES {
-        let tr = d.launcher_tile_rect(i);
-        let hov = d.hover_is(tr);
-        if hov {
-            blend_round(
-                t,
-                rect(
-                    tr.origin.x.0 + 8,
-                    tr.origin.y.0 + 4,
-                    tr.w.0.saturating_sub(16),
-                    61,
-                ),
-                4,
-                C_FLUENT_HOVER,
-            );
-        }
-        let tw = tr.w.0;
-        // Win11 开始菜单磁贴：彩色图标直接放置在 Acrylic 面板上，无方形底块/描边。
-        let gs = 36u16;
-        let gr = rect(
-            tr.origin.x.0 + tw.saturating_sub(gs) / 2,
-            tr.origin.y.0 + 8,
-            gs,
-            gs,
+        let mut tt = TranslateTarget::new(t, dy);
+        let t = &mut tt;
+        // Win11 开始菜单：中性 Acrylic、8px 圆角、搜索框底部强调线。
+        glass_panel_ex(
+            t,
+            p,
+            argb(0xDC, 0x1E_1E_1E),
+            8,
+            PANEL_SHADOW_SPREAD,
+            PANEL_SHADOW_OFFSET_Y,
+            0x66,
         );
-        draw_icon(
+        let sr = d.launcher_search_rect();
+        blend_round(t, sr, 4, argb(0x0F, 0xFFFFFF));
+        stroke_round(t, sr, 4, 1, C_FLUENT_STROKE, true);
+        fill_round(
             t,
             rect(
-                gr.origin.x.0.saturating_add(1),
-                gr.origin.y.0.saturating_add(1),
-                gs,
-                gs,
+                sr.origin.x.0 + 8,
+                sr.origin.y.0 + sr.h.0.saturating_sub(2),
+                sr.w.0.saturating_sub(16),
+                2,
             ),
-            icon_for_launcher(i),
-            argb(0x55, 0x000000),
-            false,
+            1,
+            accent_rgb(d.accent),
         );
         draw_icon(
             t,
-            gr,
-            icon_for_launcher(i),
-            launcher_icon_color(i, d),
+            rect(sr.origin.x.0 + 11, sr.origin.y.0 + 9, 16, 16),
+            Icon::Search,
+            C_TX2,
             false,
         );
-        draw_text_center(
+        draw_text(
             t,
-            tr.origin.x.0 + tw / 2,
-            tr.origin.y.0 + 51,
-            LAUNCHER_APPS[i],
-            C_GLASS_INK,
+            sr.origin.x.0 + 34,
+            sr.origin.y.0 + 9,
+            "搜索应用、文件和设置…",
+            C_TX2,
             1,
         );
-        i += 1;
-    }
-    // 底部分隔线 + 账户 + 电源
-    let pr = d.launcher_power_rect();
-    let sep_y = pr.origin.y.0.saturating_sub(9);
-    blend_rect(
-        t,
-        rect(p.origin.x.0 + 16, sep_y, p.w.0.saturating_sub(32), 1),
-        argb(0x22, 0xFFFFFF),
-    );
-    // 账户
-    let av_cx = p.origin.x.0 + 16 + 14;
-    let av_cy = pr.origin.y.0 + 16;
-    fill_circle(t, av_cx, av_cy, 14, accent_rgb(d.accent));
-    draw_text(t, av_cx - 4, av_cy - 8, "X", on_accent(d.accent), 1);
-    draw_text_semi(t, av_cx + 22, av_cy - 8, "xiao", C_GLASS_INK, 1);
-    // 电源按钮 32×32：静止透明、悬停白 7%（Win11 方式）。
-    let hov = d.hover_is(pr);
-    if hov {
-        blend_round(t, pr, 4, C_FLUENT_HOVER);
-    }
-    draw_icon(
-        t,
-        rect(pr.origin.x.0 + 7, pr.origin.y.0 + 7, 18, 18),
-        Icon::Power,
-        C_GLASS_INK,
-        false,
-    );
-    }
-    if dy == 0 {
-        aa_round_corners(t, p, 8, &bg, rgb(mix(0x1E_1E1E, 0xFFFFFF, 0x26)));
+        draw_text_semi(
+            t,
+            p.origin.x.0 + 18,
+            p.origin.y.0 + 60,
+            "所有应用",
+            argb(0xDD, T_GLASS_INK),
+            1,
+        );
+        let mut i = 0usize;
+        while i < LAUNCHER_TILES {
+            let tr = d.launcher_tile_rect(i);
+            let hov = d.hover_is(tr);
+            if hov {
+                blend_round(
+                    t,
+                    rect(
+                        tr.origin.x.0 + 8,
+                        tr.origin.y.0 + 4,
+                        tr.w.0.saturating_sub(16),
+                        61,
+                    ),
+                    4,
+                    C_FLUENT_HOVER,
+                );
+            }
+            let tw = tr.w.0;
+            // Win11 开始菜单磁贴：彩色图标直接放置在 Acrylic 面板上，无方形底块/描边。
+            let gs = 36u16;
+            let gr = rect(
+                tr.origin.x.0 + tw.saturating_sub(gs) / 2,
+                tr.origin.y.0 + 8,
+                gs,
+                gs,
+            );
+            draw_icon(
+                t,
+                rect(
+                    gr.origin.x.0.saturating_add(1),
+                    gr.origin.y.0.saturating_add(1),
+                    gs,
+                    gs,
+                ),
+                icon_for_launcher(i),
+                argb(0x55, 0x000000),
+                false,
+            );
+            draw_icon(
+                t,
+                gr,
+                icon_for_launcher(i),
+                launcher_icon_color(i, d),
+                false,
+            );
+            draw_text_center(
+                t,
+                tr.origin.x.0 + tw / 2,
+                tr.origin.y.0 + 51,
+                LAUNCHER_APPS[i],
+                C_GLASS_INK,
+                1,
+            );
+            i += 1;
+        }
+        // 底部分隔线 + 账户 + 电源
+        let pr = d.launcher_power_rect();
+        let sep_y = pr.origin.y.0.saturating_sub(9);
+        blend_rect(
+            t,
+            rect(p.origin.x.0 + 16, sep_y, p.w.0.saturating_sub(32), 1),
+            argb(0x22, 0xFFFFFF),
+        );
+        // 账户
+        let av_cx = p.origin.x.0 + 16 + 14;
+        let av_cy = pr.origin.y.0 + 16;
+        draw_avatar(t, av_cx, av_cy, 14, d.accent);
+        draw_text_semi(t, av_cx + 22, av_cy - 8, "xiao", C_GLASS_INK, 1);
+        // 电源按钮 32×32：静止透明、悬停白 7%（Win11 方式）。
+        let hov = d.hover_is(pr);
+        if hov {
+            blend_round(t, pr, 4, C_FLUENT_HOVER);
+        }
+        draw_icon(
+            t,
+            rect(pr.origin.x.0 + 7, pr.origin.y.0 + 7, 18, 18),
+            Icon::Power,
+            C_GLASS_INK,
+            false,
+        );
     }
 }
 
 fn paint_control_center<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let dy = 1000u16.saturating_sub(d.overlay_progress(d.control_anim)) * 8 / 1000;
     let p = d.control_panel_rect();
-    let bg = if dy == 0 {
-        capture_corners(t, p, 8)
-    } else {
-        CornerBg::empty()
-    };
     {
-    let mut tt = TranslateTarget::new(t, dy);
-    let t = &mut tt;
-    // Win11 快捷设置：中性 Acrylic 面板 + 4px 圆角磁贴；开启态为实心强调色 + 近黑文字。
-    glass_panel_ex(
-        t,
-        p,
-        argb(0xDC, 0x1E_1E_1E),
-        8,
-        PANEL_SHADOW_SPREAD,
-        PANEL_SHADOW_OFFSET_Y,
-        0x66,
-    );
-    let accent_fill = accent_rgb(d.accent);
-    let accent_dark = rgb(ACCENT_DARKS[(d.accent as usize) % 4]);
-    let icons = [Icon::Wifi, Icon::Bluetooth, Icon::Airplane, Icon::Moon];
-    let names = ["Wi-Fi", "蓝牙", "飞行模式", "勿扰"];
-    let details_on = ["Aurora-5G", "已开启", "已开启", "已开启"];
-    let details_off = ["已关闭", "已关闭", "关闭", "已关闭"];
-    let mut i = 0usize;
-    while i < 4 {
-        let r = d.control_tile_rect(i);
-        let on = d.control_flags[i];
-        let hov = d.hover_is(r);
-        if on {
-            fill_round(t, r, 4, if hov { accent_dark } else { accent_fill });
-        } else if hov {
-            blend_round(t, r, 4, C_FLUENT_HOVER2);
-            stroke_round(t, r, 4, 1, C_FLUENT_STROKE, true);
-        } else {
-            blend_round(t, r, 4, C_FLUENT_HOVER);
-            stroke_round(t, r, 4, 1, C_FLUENT_STROKE, true);
+        let mut tt = TranslateTarget::new(t, dy);
+        let t = &mut tt;
+        // Win11 快捷设置：中性 Acrylic 面板 + 4px 圆角磁贴；开启态为实心强调色 + 近黑文字。
+        glass_panel_ex(
+            t,
+            p,
+            argb(0xDC, 0x1E_1E_1E),
+            8,
+            PANEL_SHADOW_SPREAD,
+            PANEL_SHADOW_OFFSET_Y,
+            0x66,
+        );
+        let accent_fill = accent_rgb(d.accent);
+        let accent_dark = rgb(ACCENT_DARKS[(d.accent as usize) % 4]);
+        let icons = [Icon::Wifi, Icon::Bluetooth, Icon::Airplane, Icon::Moon];
+        let names = ["Wi-Fi", "蓝牙", "飞行模式", "勿扰"];
+        let details_on = ["Aurora-5G", "已开启", "已开启", "已开启"];
+        let details_off = ["已关闭", "已关闭", "关闭", "已关闭"];
+        let mut i = 0usize;
+        while i < 4 {
+            let r = d.control_tile_rect(i);
+            let on = d.control_flags[i];
+            let hov = d.hover_is(r);
+            if on {
+                fill_round(t, r, 4, if hov { accent_dark } else { accent_fill });
+            } else if hov {
+                blend_round(t, r, 4, C_FLUENT_HOVER2);
+                stroke_round(t, r, 4, 1, C_FLUENT_STROKE, true);
+            } else {
+                blend_round(t, r, 4, C_FLUENT_HOVER);
+                stroke_round(t, r, 4, 1, C_FLUENT_STROKE, true);
+            }
+            let fg = if on { on_accent(d.accent) } else { C_GLASS_INK };
+            let sub = if on {
+                argb(0x99, 0x0A0A0A)
+            } else {
+                argb(0xC7, T_GLASS_INK)
+            };
+            draw_icon(
+                t,
+                rect(r.origin.x.0 + 12, r.origin.y.0 + 13, 18, 18),
+                icons[i],
+                fg,
+                false,
+            );
+            draw_text(t, r.origin.x.0 + 40, r.origin.y.0 + 9, names[i], fg, 1);
+            draw_text(
+                t,
+                r.origin.x.0 + 40,
+                r.origin.y.0 + 29,
+                if on { details_on[i] } else { details_off[i] },
+                sub,
+                1,
+            );
+            i += 1;
         }
-        let fg = if on { on_accent(d.accent) } else { C_GLASS_INK };
-        let sub = if on {
-            argb(0x99, 0x0A0A0A)
-        } else {
-            argb(0xC7, T_GLASS_INK)
-        };
+        // 两个滑块：亮度 / 音量
+        let mut s = 0usize;
+        while s < 2 {
+            let sr = d.control_slider_rect(s);
+            let y = sr.origin.y.0;
+            let icon = if s == 0 { Icon::Sun } else { Icon::Volume };
+            draw_icon(
+                t,
+                rect(sr.origin.x.0.saturating_sub(32), y + 2, 18, 18),
+                icon,
+                C_GLASS_INK,
+                false,
+            );
+            let pct = if s == 0 { d.brightness } else { d.volume };
+            let ty = y + 9;
+            blend_round(
+                t,
+                rect(sr.origin.x.0, ty, sr.w.0, 4),
+                2,
+                argb(0x38, T_BTN & 0xFFFFFF),
+            );
+            let fw = ((sr.w.0 as u32 * pct as u32) / 100).max(3) as u16;
+            round_rect(t, rect(sr.origin.x.0, ty, fw, 4), 2, accent_fill, false);
+            let knob_x = sr.origin.x.0 + ((sr.w.0.saturating_sub(14)) * pct as u16 / 100);
+            fill_circle(t, knob_x + 7, y + 11, 7, accent_fill);
+            fill_circle(t, knob_x + 7, y + 11, 4, rgb(0xF4_FA_FF));
+            s += 1;
+        }
+        // 电池行
+        let br_y = p.origin.y.0 + 12 + 58 + 10 + 58 + 10 + 22 + 10 + 22 + 10;
         draw_icon(
             t,
-            rect(r.origin.x.0 + 12, r.origin.y.0 + 13, 18, 18),
-            icons[i],
-            fg,
-            false,
-        );
-        draw_text(t, r.origin.x.0 + 40, r.origin.y.0 + 9, names[i], fg, 1);
-        draw_text(
-            t,
-            r.origin.x.0 + 40,
-            r.origin.y.0 + 29,
-            if on { details_on[i] } else { details_off[i] },
-            sub,
-            1,
-        );
-        i += 1;
-    }
-    // 两个滑块：亮度 / 音量
-    let mut s = 0usize;
-    while s < 2 {
-        let sr = d.control_slider_rect(s);
-        let y = sr.origin.y.0;
-        let icon = if s == 0 { Icon::Sun } else { Icon::Volume };
-        draw_icon(
-            t,
-            rect(sr.origin.x.0.saturating_sub(32), y + 2, 18, 18),
-            icon,
+            rect(p.origin.x.0 + 12, br_y, 18, 18),
+            Icon::Battery,
             C_GLASS_INK,
             false,
         );
-        let pct = if s == 0 { d.brightness } else { d.volume };
-        let ty = y + 9;
-        blend_round(
+        draw_text(
             t,
-            rect(sr.origin.x.0, ty, sr.w.0, 4),
-            2,
-            argb(0x38, T_BTN & 0xFFFFFF),
+            p.origin.x.0 + 38,
+            br_y + 1,
+            "已接通电源 · 3 小时充满",
+            argb(0xC7, T_GLASS_INK),
+            1,
         );
-        let fw = ((sr.w.0 as u32 * pct as u32) / 100).max(3) as u16;
-        round_rect(t, rect(sr.origin.x.0, ty, fw, 4), 2, accent_fill, false);
-        let knob_x = sr.origin.x.0 + ((sr.w.0.saturating_sub(14)) * pct as u16 / 100);
-        fill_circle(t, knob_x + 7, y + 11, 7, accent_fill);
-        fill_circle(t, knob_x + 7, y + 11, 4, rgb(0xF4_FA_FF));
-        s += 1;
-    }
-    // 电池行
-    let br_y = p.origin.y.0 + 12 + 58 + 10 + 58 + 10 + 22 + 10 + 22 + 10;
-    draw_icon(
-        t,
-        rect(p.origin.x.0 + 12, br_y, 18, 18),
-        Icon::Battery,
-        C_GLASS_INK,
-        false,
-    );
-    draw_text(
-        t,
-        p.origin.x.0 + 38,
-        br_y + 1,
-        "已接通电源 · 3 小时充满",
-        argb(0xC7, T_GLASS_INK),
-        1,
-    );
-    }
-    if dy == 0 {
-        aa_round_corners(t, p, 8, &bg, rgb(mix(0x1E_1E1E, 0xFFFFFF, 0x26)));
     }
 }
 
@@ -5538,66 +5864,58 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if r.w.0 == 0 {
         return;
     }
-    let bg = if dy == 0 {
-        capture_corners(t, r, 8)
-    } else {
-        CornerBg::empty()
-    };
     {
-    let mut tt = TranslateTarget::new(t, dy);
-    let t = &mut tt;
-    // Win11 右键 Acrylic 菜单：8px 圆角、hairline、悬停白 7%（不再用整行蓝色胶囊）。
-    glass_panel_ex(
-        t,
-        r,
-        argb(0xE8, 0x20_2020),
-        8,
-        MENU_SHADOW_SPREAD,
-        MENU_SHADOW_OFFSET_Y,
-        0x66,
-    );
-    let items = d.ctx_items();
-    let is_icon = d.ctx.target == CTX_TARGET_ICON;
-    let mut i = 0usize;
-    while i < items.len() {
-        let ir = d.ctx_item_rect(i);
-        let hov = d.hover_is(ir);
-        if hov {
-            blend_round(t, ir, 4, C_FLUENT_HOVER);
+        let mut tt = TranslateTarget::new(t, dy);
+        let t = &mut tt;
+        // Win11 右键 Acrylic 菜单：8px 圆角、hairline、悬停白 7%（不再用整行蓝色胶囊）。
+        glass_panel_ex(
+            t,
+            r,
+            argb(0xE8, 0x20_2020),
+            8,
+            MENU_SHADOW_SPREAD,
+            MENU_SHADOW_OFFSET_Y,
+            0x66,
+        );
+        let items = d.ctx_items();
+        let is_icon = d.ctx.target == CTX_TARGET_ICON;
+        let mut i = 0usize;
+        while i < items.len() {
+            let ir = d.ctx_item_rect(i);
+            let hov = d.hover_is(ir);
+            if hov {
+                blend_round(t, ir, 4, C_FLUENT_HOVER);
+            }
+            let danger = is_icon && i == 3;
+            let col = if danger { C_WARN } else { C_GLASS_INK };
+            draw_text(t, ir.origin.x.0 + 10, ir.origin.y.0 + 6, items[i], col, 1);
+            if d.ctx.target == CTX_TARGET_DESKTOP && (i == 0 || i == 1) {
+                draw_icon(
+                    t,
+                    rect(ir.origin.x.0 + ir.w.0 - 18, ir.origin.y.0 + 8, 12, 12),
+                    Icon::ChevronRight,
+                    C_TX2,
+                    false,
+                );
+            }
+            i += 1;
         }
-        let danger = is_icon && i == 3;
-        let col = if danger { C_WARN } else { C_GLASS_INK };
-        draw_text(t, ir.origin.x.0 + 10, ir.origin.y.0 + 6, items[i], col, 1);
-        if d.ctx.target == CTX_TARGET_DESKTOP && (i == 0 || i == 1) {
-            draw_icon(
+        // 分隔条
+        let seps: &[u16] = if is_icon {
+            &[84]
+        } else if d.ctx.target >= 0 {
+            &[]
+        } else {
+            &[56, 121, 186, 251]
+        };
+        for &sy in seps {
+            let y = r.origin.y.0 + sy + 4;
+            blend_rect(
                 t,
-                rect(ir.origin.x.0 + ir.w.0 - 18, ir.origin.y.0 + 8, 12, 12),
-                Icon::ChevronRight,
-                C_TX2,
-                false,
+                rect(r.origin.x.0 + 10, y, r.w.0.saturating_sub(20), 1),
+                argb(0x24, 0xFFFFFF),
             );
         }
-        i += 1;
-    }
-    // 分隔条
-    let seps: &[u16] = if is_icon {
-        &[84]
-    } else if d.ctx.target >= 0 {
-        &[]
-    } else {
-        &[56, 121, 186, 251]
-    };
-    for &sy in seps {
-        let y = r.origin.y.0 + sy + 4;
-        blend_rect(
-            t,
-            rect(r.origin.x.0 + 10, y, r.w.0.saturating_sub(20), 1),
-            argb(0x24, 0xFFFFFF),
-        );
-    }
-    }
-    if dy == 0 {
-        aa_round_corners(t, r, 8, &bg, rgb(mix(0x20_2020, 0xFFFFFF, 0x26)));
     }
 }
 
@@ -5644,7 +5962,7 @@ mod tests {
     use aui_render::MemoryTarget;
 
     #[test]
-    fn round_corner_aa_blends_partial_coverage_and_skips_full_ones() {
+    fn fill_round_has_analytic_corner_aa_with_hard_negative() {
         let w = 32u16;
         let h = 32u16;
         let r = rect(4, 4, 24, 24);
@@ -5652,13 +5970,12 @@ mod tests {
         let mut buf = vec![0xFF00_0000u32; w as usize * h as usize];
         {
             let mut mt = MemoryTarget::new(&mut buf, w, h, w as usize);
-            let bg = capture_corners(&mt, r, 8);
             fill_round(&mut mt, r, 8, border);
-            aa_round_corners(&mut mt, r, 8, &bg, border);
         }
         let at = |x: u16, y: u16| buf[(y * w + x) as usize];
         // 圆角外接矩形角点完全在圆弧外：保持背景色。
         assert_eq!(at(4, 4), 0xFF00_0000);
+        assert_eq!(at(16, 16), border);
         // 圆弧边界像素获得 0<cov<255 的解析覆盖率：既不是纯背景也不是纯边框色。
         let mut partial = 0usize;
         let mut y = 4u16;
@@ -5666,19 +5983,28 @@ mod tests {
             let mut x = 4u16;
             while x < 12 {
                 let p = at(x, y);
-                if p != 0xFF00_0000 && p != (0xFF00_0000 | (border & 0x00FF_FFFF)) {
+                if p != 0xFF00_0000 && p != border {
                     partial += 1;
                 }
                 x += 1;
             }
             y += 1;
         }
-        assert!(partial >= 6, "corner arc should have AA blend pixels, got {partial}");
-        // 负样本：不调用 AA 时同一个 8×8 角块只有硬边两色（变异证红）。
+        assert!(
+            partial >= 6,
+            "corner arc should have AA blend pixels, got {partial}"
+        );
+        // 负样本：旧版硬 row_span 填充只有两种颜色（变异证红）。
         let mut hard = vec![0xFF00_0000u32; w as usize * h as usize];
         {
             let mut mt = MemoryTarget::new(&mut hard, w, h, w as usize);
-            fill_round(&mut mt, r, 8, border);
+            let mut y = r.origin.y.0;
+            while y < r.origin.y.0 + r.h.0 {
+                if let Some((a, b)) = row_span(r, 8, y) {
+                    mt.fill_span(y, a, b, border);
+                }
+                y += 1;
+            }
         }
         let mut hard_partial = 0usize;
         let mut y = 4u16;
@@ -5686,13 +6012,97 @@ mod tests {
             let mut x = 4u16;
             while x < 12 {
                 let p = hard[(y * w + x) as usize];
-                if p != 0xFF00_0000 && p != (0xFF00_0000 | (border & 0x00FF_FFFF)) {
+                if p != 0xFF00_0000 && p != border {
                     hard_partial += 1;
                 }
                 x += 1;
             }
             y += 1;
         }
-        assert_eq!(hard_partial, 0, "hard corner must have no intermediate pixels");
+        assert_eq!(
+            hard_partial, 0,
+            "hard corner must have no intermediate pixels"
+        );
+    }
+
+    #[test]
+    fn fill_circle_and_avatar_have_antialiased_edge() {
+        let w = 48u16;
+        let h = 48u16;
+        let bg = 0xFF10_1010u32;
+        let accent = accent_rgb(1);
+        let mut buf = vec![bg; w as usize * h as usize];
+        {
+            let mut mt = MemoryTarget::new(&mut buf, w, h, w as usize);
+            draw_avatar(&mut mt, 24, 24, 12, 1);
+        }
+        let at = |x: u16, y: u16| buf[(y * w + x) as usize];
+        // 圆心是实心强调色；正右边界像素是半覆盖混合色，不是硬边满色。
+        let edge = at(36, 24);
+        assert_ne!(edge, bg);
+        assert_ne!(edge, accent, "avatar rim should be blended, got {edge:#x}");
+        assert_eq!(at(0, 0), bg);
+        let mut partial = 0usize;
+        let mut x = 0u16;
+        while x < w {
+            let p = at(x, 24);
+            if p != bg && p != accent {
+                partial += 1;
+            }
+            x += 1;
+        }
+        assert!(
+            partial >= 2,
+            "circle should have AA edge pixels, got {partial}"
+        );
+        // 负样本：旧版 fill_span 硬圆在正右边界写满像素。
+        let mut hard = vec![bg; w as usize * h as usize];
+        {
+            let mut mt = MemoryTarget::new(&mut hard, w, h, w as usize);
+            let rr = 12i32;
+            let mut dy = -rr;
+            while dy <= rr {
+                let half = isqrt((rr * rr - dy * dy) as u32) as i32;
+                let yy = (24i32 + dy) as u16;
+                mt.fill_span(yy, (24i32 - half) as u16, (24i32 + half + 1) as u16, accent);
+                dy += 1;
+            }
+        }
+        assert_eq!(hard[24 * w as usize + 36], accent);
+    }
+
+    #[test]
+    fn stroke_round_ring_is_antialiased_and_keeps_interior() {
+        let w = 32u16;
+        let h = 32u16;
+        let bg = 0xFF00_0000u32;
+        let ink = rgb(0xFF_FFFF);
+        let r = rect(4, 4, 24, 24);
+        let mut buf = vec![bg; w as usize * h as usize];
+        {
+            let mut mt = MemoryTarget::new(&mut buf, w, h, w as usize);
+            stroke_round(&mut mt, r, 8, 1, ink, false);
+        }
+        let at = |x: u16, y: u16| buf[(y * w + x) as usize];
+        assert_eq!(at(16, 4), ink);
+        assert_eq!(at(16, 16), bg, "ring stroke must not cover interior");
+        assert_eq!(at(4, 4), bg);
+        let mut partial = 0usize;
+        let mut y = 4u16;
+        while y < 12 {
+            let mut x = 4u16;
+            while x < 12 {
+                let p = at(x, y);
+                if p != bg && p != ink {
+                    partial += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        assert!(
+            partial >= 3,
+            "ring corners should have AA pixels, got {partial}"
+        );
     }
 }
