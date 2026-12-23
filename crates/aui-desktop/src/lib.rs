@@ -2035,11 +2035,13 @@ impl Desktop {
         )
     }
 
+    /// 对称箭头光标覆盖的屏幕矩形：x±10、y..y+22（与 `paint::draw_cursor` 同口径）。
     pub(crate) fn cursor_rect(&self, x: u16, y: u16) -> Rect {
-        let w = 14u16.min(self.screen_w.saturating_sub(x.min(self.screen_w)));
-        let top = y.saturating_sub(1);
-        let h = 21u16.min(self.screen_h.saturating_sub(top));
-        rect(x, top, w, h)
+        let x0 = x.saturating_sub(10).min(self.screen_w);
+        let x1 = (x as u32 + 10).min(self.screen_w as u32) as u16;
+        let y0 = y.min(self.screen_h);
+        let y1 = (y as u32 + 22).min(self.screen_h as u32) as u16;
+        rect(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
     }
 
     // ---- 顶层窗口与堆叠 ----

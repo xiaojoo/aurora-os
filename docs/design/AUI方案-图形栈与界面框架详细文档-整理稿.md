@@ -1138,3 +1138,14 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **读数**：`aui-desktop` **43 passed**（新增/重写 3 条带硬边负样本的 AA 测试），`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,424,568 B / ISO 47,388,672 B，QEMU/OVMF/KVM 9 张 `desk803-01..09.png` 与 6× 裁剪 `crop_*2.png` 复验。
 - **边界**：仍为 1280×800 @1× CPU 整数光栅、无 GPU/合成器；文字仍 4bit 比例位图；仅 QEMU/OVMF/KVM 稳定态与宿主测试，默认档 ktests/全量矩阵/Miri/真机/签名未复跑；SeaBIOS 传统 BIOS 路径仍在内核 `bootstrap_va_res` OOM，UEFI/OVMF 已实测可进桌面；AOCI 索引未更新（MCP 不可用）。
 - **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805（本轮）。
+
+## 附：ADR-806 任务栏矢量图标与对称箭头光标（2026-12-23）
+
+> 本条为最新实现快照；权威读数见 ADR-806 与 `BACKLOG.md`。
+
+- **解析图元**：`Pen::arc_sector` 以半径带 SDF × 角度楔形覆盖率解析绘制上/下/右弧段，替换 `arc_upper`/`arc_lower`/`arc_right` 旧折线；`Pen::convex` 4×4 子采样填充凸多边形；删除 `fp_x4`/`fp_y4`。
+- **托盘图标**：Wi-Fi=圆点+三段弧（r5/9/13，span80）；音量=实心凸多边形扬声器+r5/9 双声波；电池=圆角外壳+终端帽+约 82% 电量条；滑杆=旋钮半径 3；新增 `draw_ime_glyph`（圆角口字框+居中竖画）替代 14px 点阵“中”。
+- **对称光标**：`cursor_inside` 1/16px 定点描述等腰三角形箭头+圆角竖柄，`draw_cursor` 8×8 子采样黑描边+白芯，关于热点 x 严格镜像并带 AA；`Desktop::cursor_rect` 同步为 x±10、y..y+22。
+- **读数**：`aui-desktop` **45 passed**（新增镜像光标与 Wi-Fi 弧段对称两条测试），clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,466,184 B / ISO 47,429,632 B；QEMU/OVMF/KVM `READY 3.203s`、9 张 `desk803-01..09.png` 与 `tray_qemu805b.png`/`cursor_qemu805b.png` 裁剪复验。
+- **边界**：1280×800 @1× CPU 光栅、无 GPU/合成器；自研矢量图标/光标非 Fluent 字体或 Windows 光标主题；默认档 ktests/全量矩阵/Miri/真机/签名未复跑；AOCI 索引未更新（MCP 不可用）。
+- **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805、ADR-806（本轮）。

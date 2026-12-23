@@ -1545,14 +1545,6 @@ impl Pen {
         ((vr as i32 * self.s as i32 + 3) / 6).max(2)
     }
 
-    fn fp_x4(&self, v64: i32) -> i32 {
-        4 * self.x as i32 + (v64 * self.s as i32 + 192).div_euclid(384)
-    }
-
-    fn fp_y4(&self, v64: i32) -> i32 {
-        4 * self.y as i32 + (v64 * self.s as i32 + 192).div_euclid(384)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn rrect_g<T: PixelTarget>(
         &self,
@@ -1686,6 +1678,77 @@ impl Pen {
         );
     }
 
+    /// 用 4×4 子采样填充凸多边形（viewBox 坐标，顶点按顺/逆时针排列），整数运算输出 AA。
+    fn convex<T: PixelTarget>(&self, t: &mut T, pts: &[(u16, u16)]) {
+        let n = pts.len();
+        if !(3..=8).contains(&n) {
+            return;
+        }
+        let mut verts = [(0i32, 0i32); 8];
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        let mut i = 0;
+        while i < n {
+            let vx = self.p4x(pts[i].0) * 4;
+            let vy = self.p4y(pts[i].1) * 4;
+            verts[i] = (vx, vy);
+            min_x = min_x.min(vx);
+            max_x = max_x.max(vx);
+            min_y = min_y.min(vy);
+            max_y = max_y.max(vy);
+            i += 1;
+        }
+        let size = t.size();
+        let sw = size.0 .0;
+        let sh = size.1 .0;
+        let xmin = min_x.div_euclid(16).max(0).min(sw as i32) as u16;
+        let xmax = (max_x.div_euclid(16) + 2).max(0).min(sw as i32) as u16;
+        let ymin = min_y.div_euclid(16).max(0).min(sh as i32) as u16;
+        let ymax = (max_y.div_euclid(16) + 2).max(0).min(sh as i32) as u16;
+        let mut py = ymin;
+        while py < ymax {
+            let mut px = xmin;
+            while px < xmax {
+                let mut inside = 0u32;
+                let mut sy = 0u32;
+                while sy < 4 {
+                    let qy = py as i32 * 16 + sy as i32 * 4 + 2;
+                    let mut sx = 0u32;
+                    while sx < 4 {
+                        let qx = px as i32 * 16 + sx as i32 * 4 + 2;
+                        let mut pos = false;
+                        let mut neg = false;
+                        let mut k = 0usize;
+                        while k < n {
+                            let (ax, ay) = verts[k];
+                            let (bx, by) = verts[(k + 1) % n];
+                            let cr = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
+                            if cr > 0 {
+                                pos = true;
+                            } else if cr < 0 {
+                                neg = true;
+                            }
+                            k += 1;
+                        }
+                        if !(pos && neg) {
+                            inside += 1;
+                        }
+                        sx += 1;
+                    }
+                    sy += 1;
+                }
+                if inside > 0 {
+                    let cov = (inside * 255 + 8) / 16;
+                    blend_cov(t, px, py, cov as u8, self.color);
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
     fn dot<T: PixelTarget>(&self, t: &mut T, vx: u16, vy: u16, vr: u16) {
         let cx4 = self.p4x(vx);
         let cy4 = self.p4y(vy);
@@ -1791,61 +1854,91 @@ impl Pen {
         self.ring_ex(t, vx, vy, vr, vt, Some((gap_w, gap_depth)));
     }
 
-    fn arc_upper<T: PixelTarget>(&self, t: &mut T, cx: u16, cy: u16, r: u16, span: u16, vt: u16) {
-        let r4 = self.stroke_r4(vt);
-        let cx64 = cx as i32 * 64;
-        let cy64 = cy as i32 * 64;
-        let r64 = r as i32 * 64;
-        let dxm = r64 * span as i32 / 100;
-        let mut prev: Option<(i32, i32)> = None;
-        for k in 0..=24 {
-            let dx = -dxm + 2 * dxm * k / 24;
-            let q = (r64 * r64 - dx * dx).max(0);
-            let dy = -(isqrt(q as u32) as i32);
-            let (px, py) = (self.fp_x4(cx64 + dx), self.fp_y4(cy64 + dy));
-            if let Some((qx, qy)) = prev {
-                self.line_g(t, qx, qy, px, py, r4);
+    #[allow(clippy::too_many_arguments)]
+    fn arc_sector<T: PixelTarget>(
+        &self,
+        t: &mut T,
+        cx: u16,
+        cy: u16,
+        r: u16,
+        span: u16,
+        vt: u16,
+        dir: u8,
+    ) {
+        let cx8 = self.p4x(cx) * 2;
+        let cy8 = self.p4y(cy) * 2;
+        // viewBox 24 单位 → 1/8 像素：8 × s / 24 = s / 3。
+        let r8 = (r as i32 * self.s as i32 * 8 + 12) / 24;
+        let half8 = self.stroke_r4(vt) * 2;
+        let sp = span.min(100) as i32;
+        let s256 = sp * 256 / 100;
+        let c256 = isqrt((256 * 256 - s256 * s256).max(0) as u32) as i32;
+        let ext = r8 + half8 + 8;
+        let size = t.size();
+        let sw = size.0 .0;
+        let sh = size.1 .0;
+        let xmin = (cx8 - ext).div_euclid(8).max(0).min(sw as i32) as u16;
+        let xmax = ((cx8 + ext).div_euclid(8) + 2).max(0).min(sw as i32) as u16;
+        let ymin = (cy8 - ext).div_euclid(8).max(0).min(sh as i32) as u16;
+        let ymax = ((cy8 + ext).div_euclid(8) + 2).max(0).min(sh as i32) as u16;
+        let mut py = ymin;
+        while py < ymax {
+            let py8 = 8 * py as i32 + 4;
+            let mut px = xmin;
+            while px < xmax {
+                let px8 = 8 * px as i32 + 4;
+                let dx = px8 - cx8;
+                let dy = py8 - cy8;
+                let dist8 = isqrt((dx * dx + dy * dy) as u32) as i32;
+                let rad_cov = cov8((dist8 - r8).abs() - half8) as u32;
+                if rad_cov == 0 {
+                    px += 1;
+                    continue;
+                }
+                let ang8 = match dir {
+                    0 => {
+                        if dy > 0 {
+                            px += 1;
+                            continue;
+                        }
+                        (dx.abs() * c256 - (-dy) * s256).div_euclid(256)
+                    }
+                    1 => {
+                        if dx < 0 {
+                            px += 1;
+                            continue;
+                        }
+                        (dy.abs() * c256 - dx * s256).div_euclid(256)
+                    }
+                    _ => {
+                        if dy < 0 {
+                            px += 1;
+                            continue;
+                        }
+                        (dx.abs() * c256 - dy * s256).div_euclid(256)
+                    }
+                };
+                let ang_cov = cov8(ang8) as u32;
+                if ang_cov > 0 {
+                    let cov = ((rad_cov * ang_cov + 127) / 255) as u8;
+                    blend_cov(t, px, py, cov, self.color);
+                }
+                px += 1;
             }
-            prev = Some((px, py));
+            py += 1;
         }
+    }
+
+    fn arc_upper<T: PixelTarget>(&self, t: &mut T, cx: u16, cy: u16, r: u16, span: u16, vt: u16) {
+        self.arc_sector(t, cx, cy, r, span, vt, 0);
     }
 
     fn arc_lower<T: PixelTarget>(&self, t: &mut T, cx: u16, cy: u16, r: u16, span: u16, vt: u16) {
-        let r4 = self.stroke_r4(vt);
-        let cx64 = cx as i32 * 64;
-        let cy64 = cy as i32 * 64;
-        let r64 = r as i32 * 64;
-        let dxm = r64 * span as i32 / 100;
-        let mut prev: Option<(i32, i32)> = None;
-        for k in 0..=24 {
-            let dx = -dxm + 2 * dxm * k / 24;
-            let q = (r64 * r64 - dx * dx).max(0);
-            let dy = isqrt(q as u32) as i32;
-            let (px, py) = (self.fp_x4(cx64 + dx), self.fp_y4(cy64 + dy));
-            if let Some((qx, qy)) = prev {
-                self.line_g(t, qx, qy, px, py, r4);
-            }
-            prev = Some((px, py));
-        }
+        self.arc_sector(t, cx, cy, r, span, vt, 2);
     }
 
     fn arc_right<T: PixelTarget>(&self, t: &mut T, cx: u16, cy: u16, r: u16, span: u16, vt: u16) {
-        let r4 = self.stroke_r4(vt);
-        let cx64 = cx as i32 * 64;
-        let cy64 = cy as i32 * 64;
-        let r64 = r as i32 * 64;
-        let dym = r64 * span as i32 / 100;
-        let mut prev: Option<(i32, i32)> = None;
-        for k in 0..=24 {
-            let dy = -dym + 2 * dym * k / 24;
-            let q = (r64 * r64 - dy * dy).max(0);
-            let dx = isqrt(q as u32) as i32;
-            let (px, py) = (self.fp_x4(cx64 + dx), self.fp_y4(cy64 + dy));
-            if let Some((qx, qy)) = prev {
-                self.line_g(t, qx, qy, px, py, r4);
-            }
-            prev = Some((px, py));
-        }
+        self.arc_sector(t, cx, cy, r, span, vt, 1);
     }
 
     fn moon<T: PixelTarget>(&self, t: &mut T, vx: u16, vy: u16, vr: u16) {
@@ -1899,6 +1992,22 @@ fn draw_avatar<T: PixelTarget>(t: &mut T, cx: u16, cy: u16, r: u16, accent: u8) 
     let vt = if r >= 12 { 2 } else { 1 };
     p.ln(t, 5, 5, 19, 19, vt);
     p.ln(t, 19, 5, 5, 19, vt);
+}
+
+/// 矢量输入法指示“中”：圆角口字框 + 居中竖画，替代小字号 4-bit 点阵文字。
+fn draw_ime_glyph<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
+    let s = r.w.0.min(r.h.0).min(17);
+    let p = Pen::new(
+        rect(
+            r.origin.x.0 + (r.w.0.saturating_sub(s)) / 2,
+            r.origin.y.0 + (r.h.0.saturating_sub(s)) / 2,
+            s,
+            s,
+        ),
+        color,
+    );
+    p.rr(t, 5, 7, 14, 10, 2, true);
+    p.ln(t, 12, 3, 12, 21, 1);
 }
 
 fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, _blend: bool) {
@@ -1997,29 +2106,26 @@ fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, _blend:
         }
         Icon::Wifi => {
             p.dot(t, 12, 19, 2);
-            p.arc_upper(t, 12, 19, 6, 80, 1);
-            p.arc_upper(t, 12, 19, 11, 80, 1);
+            p.arc_upper(t, 12, 19, 5, 80, 1);
+            p.arc_upper(t, 12, 19, 9, 80, 1);
+            p.arc_upper(t, 12, 19, 13, 80, 1);
         }
         Icon::Volume => {
-            p.ln(t, 4, 10, 8, 10, 1);
-            p.ln(t, 8, 10, 12, 6, 1);
-            p.ln(t, 12, 6, 12, 18, 1);
-            p.ln(t, 12, 18, 8, 14, 1);
-            p.ln(t, 8, 14, 4, 14, 1);
-            p.ln(t, 4, 14, 4, 10, 1);
-            p.arc_right(t, 12, 12, 6, 55, 1);
-            p.arc_right(t, 12, 12, 10, 55, 1);
+            // 实心扬声器 + 两圈解析声波：小尺寸下比空心折线更饱满、易读。
+            p.convex(t, &[(2, 9), (6, 9), (12, 4), (12, 20), (6, 15), (2, 15)]);
+            p.arc_right(t, 12, 12, 5, 68, 1);
+            p.arc_right(t, 12, 12, 9, 68, 1);
         }
         Icon::Battery => {
             p.rr(t, 2, 7, 17, 10, 2, true);
-            p.fr(t, 20, 10, 2, 4);
-            p.fr(t, 5, 10, 9, 4);
+            p.rr(t, 19, 10, 2, 4, 1, false);
+            p.rr(t, 4, 9, 12, 6, 1, false);
         }
         Icon::Sliders => {
             p.ln(t, 3, 8, 21, 8, 1);
             p.ln(t, 3, 16, 21, 16, 1);
-            p.dot(t, 8, 8, 2);
-            p.dot(t, 16, 16, 2);
+            p.dot(t, 8, 8, 3);
+            p.dot(t, 16, 16, 3);
         }
         Icon::Bell => {
             p.arc_upper(t, 12, 13, 7, 100, 1);
@@ -5415,7 +5521,7 @@ fn paint_taskbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
     tray_button(d, t, d.taskbar_volume_rect(), Icon::Volume, d.control_open);
     tray_button(d, t, d.taskbar_wifi_rect(), Icon::Wifi, false);
     let ime = d.taskbar_ime_rect();
-    draw_text_center(t, ime.origin.x.0 + 14, by + 10, "中", C_TX2, 1);
+    draw_ime_glyph(t, ime, C_TX2);
 
     // 时间双行：HH:MM + 状态副行。
     let mut cbuf = [0u8; 8];
@@ -5923,36 +6029,78 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
 // 指针
 // ---------------------------------------------------------------------------
 
-fn cursor_run(r: u16) -> (u16, u16) {
-    if r <= 10 {
-        (0, r + 1)
+/// 对称箭头光标形状测试：坐标单位为 1/16 像素，原点在光标热点（尖端中心）。
+/// `outer=true` 为含黑色描边的外轮廓，false 为内部白色填充。
+fn cursor_inside(rx: i32, ry: i32, outer: bool) -> bool {
+    let ax = rx.abs();
+    if outer {
+        // 外轮廓：等腰三角形箭头 + 圆角竖柄。
+        let tri = (0..=224).contains(&ry) && ax * 224 <= ry * 144;
+        let stem = if !(176..=336).contains(&ry) || ax > 56 {
+            false
+        } else if ry <= 316 {
+            true
+        } else {
+            let dx = (ax - 36).max(0);
+            dx * dx + (ry - 316) * (ry - 316) <= 20 * 20
+        };
+        tri || stem
     } else {
-        let k = r - 11;
-        let s = 5 + k / 3;
-        (s, s + 3)
+        // 内轮廓：整体内缩约 1.5px，留出黑色描边。
+        let tri = (32..=204).contains(&ry) && ax * 172 <= (ry - 32) * 104;
+        let stem = if !(176..=316).contains(&ry) || ax > 32 {
+            false
+        } else if ry <= 300 {
+            true
+        } else {
+            let dx = (ax - 16).max(0);
+            dx * dx + (ry - 300) * (ry - 300) <= 16 * 16
+        };
+        tri || stem
     }
 }
 
 fn draw_cursor<T: PixelTarget>(t: &mut T, x: u16, y: u16) {
-    let black = C_BG0;
-    fill_rect(t, rect(x, y.saturating_sub(1), 3, 1), black);
-    let mut r = 0u16;
-    while r < 19 {
-        let (a, b) = cursor_run(r);
-        let oa = x.saturating_add(a.saturating_sub(1));
-        let ob = x.saturating_add(b).saturating_add(1);
-        fill_rect(t, rect(oa, y.saturating_add(r), ob - oa, 1), black);
-        r += 1;
-    }
-    let mut r = 0u16;
-    while r < 19 {
-        let (a, b) = cursor_run(r);
-        fill_rect(
-            t,
-            rect(x.saturating_add(a), y.saturating_add(r), b - a, 1),
-            C_WHITE,
-        );
-        r += 1;
+    let size = t.size();
+    let sw = size.0 .0;
+    let sh = size.1 .0;
+    let xmin = x.saturating_sub(10).min(sw);
+    let xmax = (x as u32 + 10).min(sw as u32) as u16;
+    let ymin = y.min(sh);
+    let ymax = (y as u32 + 22).min(sh as u32) as u16;
+    let mut py = ymin;
+    while py < ymax {
+        let mut px = xmin;
+        while px < xmax {
+            let mut outer_n = 0u32;
+            let mut white_n = 0u32;
+            let mut sy = 0u32;
+            while sy < 8 {
+                let ry = (py as i32 - y as i32) * 16 + sy as i32 * 2 + 1;
+                let mut sx = 0u32;
+                while sx < 8 {
+                    let rx = (px as i32 - x as i32) * 16 + sx as i32 * 2 + 1;
+                    if cursor_inside(rx, ry, false) {
+                        outer_n += 1;
+                        white_n += 1;
+                    } else if cursor_inside(rx, ry, true) {
+                        outer_n += 1;
+                    }
+                    sx += 1;
+                }
+                sy += 1;
+            }
+            if outer_n > 0 {
+                let cov_outer = ((outer_n * 255 + 32) / 64) as u8;
+                blend_cov(t, px, py, cov_outer, C_BG0);
+                if white_n > 0 {
+                    let cov_white = ((white_n * 255 + outer_n / 2) / outer_n) as u8;
+                    blend_cov(t, px, py, cov_white, C_WHITE);
+                }
+            }
+            px += 1;
+        }
+        py += 1;
     }
 }
 
@@ -6104,5 +6252,113 @@ mod tests {
             partial >= 3,
             "ring corners should have AA pixels, got {partial}"
         );
+    }
+
+    #[test]
+    fn cursor_is_symmetric_antialiased_and_has_white_core() {
+        let w = 48u16;
+        let h = 48u16;
+        let bg = 0xFF20_2020u32;
+        let mut buf = vec![bg; w as usize * h as usize];
+        let cx = 24u16;
+        let cy = 8u16;
+        {
+            let mut mt = MemoryTarget::new(&mut buf, w, h, w as usize);
+            draw_cursor(&mut mt, cx, cy);
+        }
+        let at = |x: u16, y: u16| buf[(y * w + x) as usize];
+        // 以热点 x 为轴左右逐像素镜像：旧版右倾箭头在这里会立刻失败。
+        let mut y = cy;
+        while y < cy + 22 {
+            let mut k = 1u16;
+            while k <= 10 {
+                assert_eq!(
+                    at(cx - k, y),
+                    at(cx + k - 1, y),
+                    "cursor must mirror at y={y}, k={k}"
+                );
+                k += 1;
+            }
+            y += 1;
+        }
+        let mut white = 0usize;
+        let mut partial = 0usize;
+        let mut y = cy;
+        while y < cy + 22 {
+            let mut x = cx - 10;
+            while x < cx + 10 {
+                let p = at(x, y);
+                if p == C_WHITE {
+                    white += 1;
+                } else if p != bg && p != C_BG0 {
+                    partial += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        assert!(
+            white >= 40,
+            "cursor should have solid white core, got {white}"
+        );
+        assert!(
+            partial >= 12,
+            "cursor edges should be antialiased, got {partial}"
+        );
+        // 负样本：单侧右倾的旧箭头不具备镜像对称性。
+        let mut asym = vec![bg; w as usize * h as usize];
+        let mut r = 0u16;
+        while r < 19 {
+            let half = 1 + r / 3;
+            let mut x = 0u16;
+            while x < half * 2 {
+                asym[(cy + r) as usize * w as usize + (cx + x) as usize] = C_WHITE;
+                x += 1;
+            }
+            r += 1;
+        }
+        assert_ne!(
+            asym[cy as usize * w as usize + (cx - 1) as usize],
+            asym[cy as usize * w as usize + cx as usize]
+        );
+    }
+
+    #[test]
+    fn wifi_icon_arc_sectors_are_symmetric_with_aa() {
+        let w = 24u16;
+        let h = 24u16;
+        let bg = 0xFF00_0000u32;
+        let ink = rgb(0xFF_FFFF);
+        let mut buf = vec![bg; w as usize * h as usize];
+        {
+            let mut mt = MemoryTarget::new(&mut buf, w, h, w as usize);
+            draw_icon(&mut mt, rect(0, 0, 24, 24), Icon::Wifi, ink, false);
+        }
+        let at = |x: u16, y: u16| buf[(y * w + x) as usize];
+        let mut partial = 0usize;
+        let mut y = 0u16;
+        while y < h {
+            let mut x = 0u16;
+            while x < w {
+                let p = at(x, y);
+                assert_eq!(
+                    p,
+                    at(w - 1 - x, y),
+                    "wifi icon should be symmetric at ({x},{y})"
+                );
+                if p != bg && p != ink {
+                    partial += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        assert!(
+            partial >= 20,
+            "analytic wifi arcs should have AA edge pixels, got {partial}"
+        );
+        // 三段声波之间必须留有空隙（旧两段过粗挤成一块）。
+        assert_eq!(at(12, 15), bg, "gap between wifi dot and arcs");
+        assert_eq!(at(12, 16), bg, "gap between wifi dot and arcs");
     }
 }
