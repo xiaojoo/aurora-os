@@ -5,7 +5,7 @@
 //! 裁到圆角内区，面板/菜单/卡片用扫描线圆角（整数 isqrt，无浮点、无堆分配）。
 
 use aui_core::{PixelTarget, Rect};
-use aui_text::glyph_rows;
+use aui_text::{ui_glyph, FontWeight};
 
 use crate::*;
 
@@ -301,21 +301,49 @@ fn glyph_char(c: char) -> char {
     }
 }
 
-fn char_w(c: char) -> u16 {
-    let c = glyph_char(c);
-    glyph_rows(c).map_or(8, |g| g.width() as u16)
+fn resolve_glyph(c: char, weight: FontWeight) -> Option<aui_text::GlyphRows> {
+    if let Some(g) = ui_glyph(c, weight) {
+        return Some(g);
+    }
+    let alt = glyph_char(c);
+    if alt != c {
+        return ui_glyph(alt, weight);
+    }
+    None
 }
 
-fn text_w(s: &str, scale: u16) -> u16 {
+fn char_advance(c: char, weight: FontWeight) -> u16 {
+    resolve_glyph(c, weight)
+        .map(|g| g.advance() as u16)
+        .unwrap_or_else(|| if c as u32 >= 0x1100 { 14 } else { 8 })
+}
+
+fn text_w_weight(s: &str, scale: u16, weight: FontWeight) -> u16 {
     let mut w = 0u32;
     for c in s.chars() {
-        w += char_w(c) as u32 * scale as u32;
+        w += char_advance(c, weight) as u32 * scale as u32;
     }
     w.min(u16::MAX as u32) as u16
 }
 
+fn text_w(s: &str, scale: u16) -> u16 {
+    text_w_weight(s, scale, FontWeight::Regular)
+}
+
 pub(crate) fn draw_text<T: PixelTarget>(t: &mut T, x: u16, y: u16, s: &str, color: u32, scale: u16) {
-    draw_text_clipped(t, x, y, s, color, scale, None)
+    draw_text_weight(t, x, y, s, color, scale, FontWeight::Regular)
+}
+
+fn draw_text_weight<T: PixelTarget>(
+    t: &mut T,
+    x: u16,
+    y: u16,
+    s: &str,
+    color: u32,
+    scale: u16,
+    weight: FontWeight,
+) {
+    draw_text_clipped_weight(t, x, y, s, color, scale, None, weight)
 }
 
 fn draw_text_clipped<T: PixelTarget>(
@@ -327,6 +355,20 @@ fn draw_text_clipped<T: PixelTarget>(
     scale: u16,
     max_x: Option<u16>,
 ) {
+    draw_text_clipped_weight(t, x, y, s, color, scale, max_x, FontWeight::Regular)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_clipped_weight<T: PixelTarget>(
+    t: &mut T,
+    x: u16,
+    y: u16,
+    s: &str,
+    color: u32,
+    scale: u16,
+    max_x: Option<u16>,
+    weight: FontWeight,
+) {
     let base_a = {
         let a = (color >> 24) & 0xFF;
         if a == 0 {
@@ -337,48 +379,47 @@ fn draw_text_clipped<T: PixelTarget>(
     };
     let rgb_c = color & 0x00FF_FFFF;
     let mut cx = x as u32;
-    let limit = max_x.map(|m| m as u32).unwrap_or(u32::MAX);
+    let limit = max_x.map(|m| m as u32).unwrap_or(u16::MAX as u32);
     if scale == 0 {
         return;
     }
     if scale == 1 {
         for ch in s.chars() {
-            let ch = glyph_char(ch);
-            let Some(rows) = glyph_rows(ch) else {
-                cx += 8;
+            let Some(rows) = resolve_glyph(ch, weight) else {
+                cx = cx.saturating_add(char_advance(ch, weight) as u32);
                 continue;
             };
-            let w = rows.width() as u16;
+            let gw = rows.width() as i32;
+            let left = rows.left() as i32;
+            let adv = rows.advance() as u32;
             let mut row = 0u16;
             while row < 16 {
                 let py = ((y as u32) + row as u32).min(u16::MAX as u32) as u16;
-                let mut col = 0u16;
-                while col < w {
+                let mut col = 0i32;
+                while col < gw {
                     let a4 = rows.alpha(row as usize, col as u8);
                     let mut col2 = col + 1;
-                    while col2 < w && rows.alpha(row as usize, col2 as u8) == a4 {
+                    while col2 < gw && rows.alpha(row as usize, col2 as u8) == a4 {
                         col2 += 1;
                     }
                     if a4 > 0 {
-                        let sx0 = cx + col as u32;
-                        let mut sx1 = cx + col2 as u32;
-                        if sx0 < limit {
-                            if sx1 > limit {
-                                sx1 = limit;
-                            }
-                            if sx1 > sx0 {
-                                let ga = (a4 as u32 * 17 + 8).min(255);
-                                let a = (ga * base_a + 127) / 255;
-                                let argb_c = (a << 24) | rgb_c;
-                                t.blend_span(py, sx0 as u16, sx1 as u16, argb_c);
-                            }
+                        // SVG/cursor 坐标允许左偏（SemiBold 的 -1px overhang）为负。
+                        let gx0 = cx as i64 + left as i64 + col as i64;
+                        let gx1 = cx as i64 + left as i64 + col2 as i64;
+                        let sx0 = gx0.max(0);
+                        let sx1 = gx1.min(limit as i64).max(0);
+                        if sx0 < sx1 && sx1 <= u16::MAX as i64 {
+                            let ga = (a4 as u32 * 17 + 8).min(255);
+                            let a = (ga * base_a + 127) / 255;
+                            let argb_c = (a << 24) | rgb_c;
+                            t.blend_span(py, sx0 as u16, sx1 as u16, argb_c);
                         }
                     }
                     col = col2;
                 }
                 row += 1;
             }
-            cx += w as u32;
+            cx = cx.saturating_add(adv);
             if cx >= limit {
                 break;
             }
@@ -387,7 +428,14 @@ fn draw_text_clipped<T: PixelTarget>(
     }
     // ADR-801 后续：scale > 1（时钟/大标题等整数放大文字）改用双线性覆盖率采样，
     // 替换原先的最近邻整块复制，消除放大后字形边缘的阶梯感；scale == 1 路径保持不变、零回归。
-    draw_text_scaled_aa(t, cx, y, s, rgb_c, base_a, scale, limit);
+    draw_text_scaled_aa(t, cx, y, s, rgb_c, base_a, scale, limit, weight);
+}
+
+fn scaled_sample(rows: aui_text::GlyphRows, sy: i32, sx: i32) -> i32 {
+    if !(0..16).contains(&sy) || !(0..rows.width() as i32).contains(&sx) {
+        return 0;
+    }
+    rows.alpha(sy as usize, sx as u8) as i32 * 17
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,27 +448,25 @@ fn draw_text_scaled_aa<T: PixelTarget>(
     base_a: u32,
     scale: u16,
     limit: u32,
+    weight: FontWeight,
 ) {
     let scale_i = scale as i32;
     let dn = 2 * scale_i;
     for ch in s.chars() {
-        let ch = glyph_char(ch);
-        let Some(rows) = glyph_rows(ch) else {
-            cx += 8 * scale as u32;
+        let Some(rows) = resolve_glyph(ch, weight) else {
+            cx = cx.saturating_add(char_advance(ch, weight) as u32 * scale as u32);
             continue;
         };
-        let w = rows.width() as i32;
-        let out_w = w * scale_i;
+        let left = rows.left() as i32;
+        let adv = rows.advance() as i32;
+        let out_w = adv * scale_i;
         let out_h = 16 * scale_i;
         let mut dy = 0i32;
         while dy < out_h {
             let nm_y = 2 * dy + 1 - scale_i;
             let sy0_raw = nm_y.div_euclid(dn);
+            let sy1_raw = sy0_raw + 1;
             let wy = nm_y.rem_euclid(dn);
-            // 左右/上下边缘分别钳制两个采样点：负坐标时两个点都落在边缘像素上，
-            // 不会出现“索引钳到 0 但小数权重仍把大部分权重给到下一列”的鬼影。
-            let sy0 = sy0_raw.clamp(0, 15);
-            let sy1 = (sy0_raw + 1).clamp(0, 15);
             let yy = y as u32 + dy as u32;
             if yy > u16::MAX as u32 {
                 dy += 1;
@@ -432,14 +478,14 @@ fn draw_text_scaled_aa<T: PixelTarget>(
             while dx <= out_w {
                 let val = if dx < out_w {
                     let nm_x = 2 * dx + 1 - scale_i;
-                    let sx0_raw = nm_x.div_euclid(dn);
-                    let wx = nm_x.rem_euclid(dn);
-                    let sx0 = sx0_raw.clamp(0, w - 1);
-                    let sx1 = (sx0_raw + 1).clamp(0, w - 1);
-                    let g00 = rows.alpha(sy0 as usize, sx0 as u8) as i32 * 17;
-                    let g01 = rows.alpha(sy0 as usize, sx1 as u8) as i32 * 17;
-                    let g10 = rows.alpha(sy1 as usize, sx0 as u8) as i32 * 17;
-                    let g11 = rows.alpha(sy1 as usize, sx1 as u8) as i32 * 17;
+                    let local_x = nm_x - left * dn;
+                    let sx0_raw = local_x.div_euclid(dn);
+                    let sx1_raw = sx0_raw + 1;
+                    let wx = local_x.rem_euclid(dn);
+                    let g00 = scaled_sample(rows, sy0_raw, sx0_raw);
+                    let g01 = scaled_sample(rows, sy0_raw, sx1_raw);
+                    let g10 = scaled_sample(rows, sy1_raw, sx0_raw);
+                    let g11 = scaled_sample(rows, sy1_raw, sx1_raw);
                     let top = g00 * (dn - wx) + g01 * wx;
                     let bot = g10 * (dn - wx) + g11 * wx;
                     let sum = top * (dn - wy) + bot * wy;
@@ -472,7 +518,7 @@ fn draw_text_scaled_aa<T: PixelTarget>(
             }
             dy += 1;
         }
-        cx += out_w as u32;
+        cx = cx.saturating_add((out_w as u32).min(u16::MAX as u32));
         if cx >= limit {
             return;
         }
@@ -489,13 +535,9 @@ fn draw_text_center<T: PixelTarget>(t: &mut T, cx: u16, y: u16, s: &str, color: 
     draw_text(t, cx.saturating_sub(w / 2), y, s, color, scale);
 }
 
-/// Fluent Semibold 近似：16px 位图字体无法换字重，通过 `x+1` 二次半透明描画提高笔画密度。
+/// Fluent Semibold：ADR-804 起直接使用真实 600 字重字形表，不再用 x+1 二次描画伪造。
 fn draw_text_semi<T: PixelTarget>(t: &mut T, x: u16, y: u16, s: &str, color: u32, scale: u16) {
-    draw_text(t, x, y, s, color, scale);
-    let a = (color >> 24) & 0xFF;
-    let base = if a == 0 { 255 } else { a };
-    let second = ((base * 140 / 255) << 24) | (color & 0x00FF_FFFF);
-    draw_text(t, x.saturating_add(1), y, s, second, scale);
+    draw_text_weight(t, x, y, s, color, scale, FontWeight::SemiBold);
 }
 
 

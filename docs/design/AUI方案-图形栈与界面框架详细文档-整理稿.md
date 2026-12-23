@@ -1117,3 +1117,13 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **读数**：`aui-desktop` 宿主测试 **41 passed**（新增 `round_corner_aa_blends_partial_coverage_and_skips_full_ones` 含硬边负样本），`aui-core` **105 passed**、`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,165,624 B、ISO 47,128,576 B，QEMU/OVMF/KVM 9 张截图（`desk803-01..09.png`）复验。
 - **边界**：无 GPU/合成器，不宣称与 Win11 逐像素等价；文字仍 4bit 位图；Mica/Acrylic 为整数近似；AA 只覆盖半径 ≤8 四角；Dock+底部状态栏混合布局未重构；默认档 ktests/全量矩阵/Miri/真机/签名未复跑。
 - **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803（本轮）。
+
+## 附：ADR-804 AUI 比例 UI 字体与真实 SemiBold（2026-12-23）
+
+> 本条为最新实现快照；权威读数见 ADR-804 与 `BACKLOG.md`。
+
+- **字体资产**：`tools/gen_aui_ui_font.py` 从 Noto Sans SC VF（OFL-1.1）生成 14px、基线 12、4-bit 灰度、Regular 450 / SemiBold 600 的 `crates/aui-text/assets/aui_ui_font.bin`（1,037,036 B），覆盖 3900 字形（ASCII 95 + 非 ASCII 3805，补入 28 个中文标点/排版符号）；每字形记录含 16 行位图 + left/width/advance，两档字重共用 advance。生成物 `aui_font.rs` 只 include_bytes! + 小常量；旧控制台 `font_ui.rs` 不动。
+- **文本 API 与绘制**：`aui-text` 新增 `FontWeight`、`GlyphRows::Ui`、`ui_glyph`；`aui-desktop/src/paint.rs` 全量切到比例字体，宽度测量、搜索框/光标、居中/右对齐按 advance；scale=1 支持负左偏；scale>1 双线性采样按 advance×scale 与 left 平移、位图外按 0；`draw_text_semi` 用真实 SemiBold 代替 x+1 假描边；`— … “ ”` 优先真实字形。
+- **读数**：`aui-text` **67 passed**、`aui-desktop` **41 passed**、`aui-render` **61 passed**，`aui-desktop` clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,716,056 B / ISO 47,679,488 B，QEMU/KVM 9 张 `desk803-01..09.png` 复验。
+- **边界**：无运行时 FreeType/ClearType，仍是 4-bit 位图；生成依赖本机 Noto 字体与 Pillow；内核控制台与 `aui-render` 保持旧等宽表；未复跑默认档 ktests/全量矩阵/Miri/真机/签名。
+- **关联记录**：ADR-470、ADR-561、ADR-599、ADR-801、ADR-802、ADR-803、ADR-804（本轮）。

@@ -14,7 +14,26 @@
 
 use aui_core::Px;
 
+mod aui_font;
 mod font_ui;
+
+/// **ADR-804**：AUI 桌面字重档位（比例 UI 字体）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontWeight {
+    /// 正文（Noto Sans SC 450）。
+    Regular,
+    /// 标题 / 强调（Noto Sans SC 600）。
+    SemiBold,
+}
+
+impl FontWeight {
+    const fn index(self) -> usize {
+        match self {
+            FontWeight::Regular => 0,
+            FontWeight::SemiBold => 1,
+        }
+    }
+}
 
 /// 一个字形。
 ///
@@ -84,24 +103,44 @@ pub const ASCII_LAST: u8 = 0x7E;
 /// **位在高位**：窄 `(row >> (28 - 4*c)) & 0xF`，宽 `(row >> (60 - 4*c)) & 0xF`。
 #[derive(Clone, Copy, Debug)]
 pub enum GlyphRows {
-    /// 8 像素宽（16 行）。
+    /// 8 像素宽（16 行，内核控制台窄字表）。
     Narrow(&'static [u32; 16]),
-    /// 16 像素宽（16 行）。
+    /// 16 像素宽（16 行，内核控制台宽字表）。
     Wide(&'static [u64; 16]),
+    /// **ADR-804**：AUI 桌面比例字形记录（131 字节，见 `aui_font.rs`）。
+    Ui(&'static [u8]),
 }
 
 impl GlyphRows {
-    /// 字形宽度（像素）。
-    pub const fn width(&self) -> u8 {
+    /// 字形位图宽度（像素）。
+    pub fn width(&self) -> u8 {
         match self {
             GlyphRows::Narrow(_) => 8,
             GlyphRows::Wide(_) => 16,
+            GlyphRows::Ui(data) => data.get(129).copied().unwrap_or(0),
         }
     }
 
-    /// 行数（**两种都是 16**）。
+    /// 行数（三套都是 16）。
     pub const fn height(&self) -> u8 {
         16
+    }
+
+    /// 字形相对光标原点的横向左偏（像素，可为负）。
+    pub fn left(&self) -> i8 {
+        match self {
+            GlyphRows::Narrow(_) | GlyphRows::Wide(_) => 0,
+            GlyphRows::Ui(data) => data.get(128).copied().unwrap_or(0) as i8,
+        }
+    }
+
+    /// 光标推进宽度（像素）。旧控制台表按格宽，AUI 比例表按字体度量。
+    pub fn advance(&self) -> u8 {
+        match self {
+            GlyphRows::Narrow(_) => 8,
+            GlyphRows::Wide(_) => 16,
+            GlyphRows::Ui(data) => data.get(130).copied().unwrap_or(8),
+        }
     }
 
     /// 取一行里第 `c` 个像素的 **4 位 alpha**（0..=15）。
@@ -112,6 +151,15 @@ impl GlyphRows {
         match self {
             GlyphRows::Narrow(rows) => ((rows[row] >> (28 - 4 * c)) & 0xF) as u8,
             GlyphRows::Wide(rows) => ((rows[row] >> (60 - 4 * c)) & 0xF) as u8,
+            GlyphRows::Ui(data) => {
+                let base = row * 8;
+                let b = match data.get(base..base + 8) {
+                    Some(b) => b,
+                    None => return 0,
+                };
+                let word = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                ((word >> (60 - 4 * c)) & 0xF) as u8
+            }
         }
     }
 }
@@ -136,6 +184,51 @@ pub fn glyph_rows(c: char) -> Option<GlyphRows> {
     }
     let idx = font_ui::WIDE_UI_CP.binary_search(&k).ok()?;
     font_ui::FONT_UI_WIDE.get(idx).map(GlyphRows::Wide)
+}
+
+/// **ADR-804**：取 AUI 桌面比例字形（14px、4-bit、固定基线、真实字重）。
+///
+/// 与 `glyph_rows` 的内核控制台等宽表并存：控制台/FB 仍用旧表，
+/// `aui-desktop` 的文字绘制切到本表。未知码点返回 `None`。
+pub fn ui_glyph(c: char, weight: FontWeight) -> Option<GlyphRows> {
+    let k = c as u32;
+    let idx = if k < 0x80 {
+        if !(ASCII_FIRST as u32..=ASCII_LAST as u32).contains(&k) {
+            return None;
+        }
+        (k - ASCII_FIRST as u32) as usize
+    } else {
+        let table = aui_font::FONT_BYTES.get(
+            aui_font::CP_OFFSET..aui_font::CP_OFFSET + aui_font::CP_COUNT * 4,
+        )?;
+        let mut lo = 0usize;
+        let mut hi = aui_font::CP_COUNT;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let b = table.get(mid * 4..mid * 4 + 4)?;
+            let cp = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if cp == k {
+                lo = mid;
+                break;
+            } else if cp < k {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo >= aui_font::CP_COUNT {
+            return None;
+        }
+        let b = table.get(lo * 4..lo * 4 + 4)?;
+        if u32::from_le_bytes([b[0], b[1], b[2], b[3]]) != k {
+            return None;
+        }
+        aui_font::ASCII_COUNT + lo
+    };
+    let off = aui_font::WEIGHT_OFFSETS[weight.index()]
+        .saturating_add(idx.saturating_mul(aui_font::RECORD_SIZE));
+    let data = aui_font::FONT_BYTES.get(off..off.saturating_add(aui_font::RECORD_SIZE))?;
+    Some(GlyphRows::Ui(data))
 }
 
 /// 按字符取它占几个半角字宽（AUI §7.6「CJK 全角」）。
@@ -1327,6 +1420,75 @@ mod tests {
             let n = for_each_line(text, m, Px(1000), |_, _, _| {});
             assert_eq!(n, r.lines, "\"{}\" 上硬换行应一致", text);
         }
+    }
+
+    // ---- **ADR-804：AUI 桌面比例字体与真实字重** ----
+
+    #[test]
+    fn aui_ui_font_is_proportional_and_covers_ascii_cjk() {
+        for b in 0x20u8..=0x7E {
+            assert!(ui_glyph(b as char, FontWeight::Regular).is_some(), "{b:#x} 必须有字形");
+        }
+        let i = ui_glyph('i', FontWeight::Regular).unwrap();
+        let m = ui_glyph('m', FontWeight::Regular).unwrap();
+        let w = ui_glyph('W', FontWeight::Regular).unwrap();
+        let cjk = ui_glyph('中', FontWeight::Regular).unwrap();
+        assert!(i.advance() < m.advance(), "i 必须比 m 窄：{} vs {}", i.advance(), m.advance());
+        assert!(i.advance() < w.advance(), "i 必须比 W 窄：{} vs {}", i.advance(), w.advance());
+        assert_eq!(cjk.advance(), 14, "14px CJK 推进宽应为 14");
+        assert!(cjk.width() <= 16);
+        assert_eq!(cjk.height(), 16);
+        assert!(ui_glyph('，', FontWeight::Regular).is_some(), "中文逗号必须补进 AUI 字库");
+        assert!(ui_glyph('“', FontWeight::Regular).is_some(), "弯引号必须补进 AUI 字库");
+        assert!(ui_glyph('\u{1}', FontWeight::Regular).is_none());
+    }
+
+    #[test]
+    fn aui_ui_font_has_real_semibold_and_same_advances() {
+        let mut diff = 0usize;
+        let mut ink = 0usize;
+        for ch in ['A', 'g', '中', '文'] {
+            let r = ui_glyph(ch, FontWeight::Regular).unwrap();
+            let s = ui_glyph(ch, FontWeight::SemiBold).unwrap();
+            assert_eq!(r.advance(), s.advance(), "{ch:?} 两档推进宽必须一致");
+            let mut has_ink = false;
+            for y in 0..16usize {
+                for x in 0..r.width().max(s.width()) {
+                    let a = r.alpha(y, x);
+                    let b = s.alpha(y, x);
+                    if a > 0 || b > 0 {
+                        has_ink = true;
+                    }
+                    if a != b {
+                        diff += 1;
+                    }
+                }
+            }
+            assert!(has_ink, "{ch:?} 必须有墨迹");
+            ink += 1;
+        }
+        assert_eq!(ink, 4);
+        assert!(diff > 0, "SemiBold 必须与 Regular 有真实像素差（不是假描边）");
+    }
+
+    #[test]
+    fn aui_ui_font_has_antialias_and_no_vertical_overflow() {
+        let mut mid = 0usize;
+        for ch in ['A', 'g', '中', '文', '，', '0'] {
+            let g = ui_glyph(ch, FontWeight::Regular).unwrap();
+            let _ = g.left();
+            assert!(g.left() >= -8 && g.left() <= 15);
+            assert!(g.width() <= 16);
+            for y in 0..16usize {
+                for x in 0..g.width() {
+                    let a = g.alpha(y, x);
+                    if a > 0 && a < 15 {
+                        mid += 1;
+                    }
+                }
+            }
+        }
+        assert!(mid > 0, "4-bit 灰度字形必须存在中间覆盖率");
     }
 
 }
