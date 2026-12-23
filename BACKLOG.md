@@ -43178,3 +43178,13 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 构建与镜像：`cargo build --target x86_64-unknown-none -p aurora-kernel --features live-iso,desktop-ui` 成功，ELF **43,466,184 B** sha256 `5c7999033f995264d95df8056b13eb409de791baa0d2f68d32c8c5420d5c79e7`；ISO `build/release/Aurora-OS-beta-20261223-desktop-ui.iso` **47,429,632 B** sha256 `1935d7d02b473bb8c71dd03a3154ee9390d7fa3b037f5b3ab19ab1a76731e595`。
 - QEMU/OVMF/KVM QMP（`.scratch/qmp803_desk.py` + `run803_interact.py`）：`READY 3.203s`，9 张 `.scratch/desk803-01..09.png` 覆盖更新，四条串口锚点齐全无 panic；`.scratch/tray_qemu805b.png`（6×）确认矢量“中”、三段 Wi-Fi、实心扬声器+声波、圆角电池/82% 电量条、双滑杆旋钮；`.scratch/cursor_qemu805b.png`（10×）确认对称箭头白芯/黑描边/AA。
 - 未做/边界：仍为 1280×800 @1× CPU 整数光栅，无 GPU/合成器；图标为自研矢量非 Fluent 字体逐像素复刻；仅重绘圈选图标与光标；默认档 ktests/全量矩阵/Miri/CI/VMware/真机/ISO 签名未复跑；AOCI 索引未更新（本会话 AOCI MCP 工具不可用）。
+## 2026-12-23 ADR-807：AUI 斜向对称箭头光标（Windows 同向）
+
+- 触发：用户明确“要的是和 windows 一样，只是尾巴和箭头对称”；ADR-806 做的竖直向上左右对称箭头不符合预期，需要保留 Windows 指针的左上指向，同时让箭头与尾巴关于 45° 对角线对称。
+- 改（`crates/aui-desktop/src/paint.rs`）：`cursor_inside` 改用对角线坐标 `t=rx+ry`、`p=|rx-ry|`（1/16px 定点，原点为左上热点）；外轮廓为等腰三角形箭头（`t<=336 && p*336<=t*144`，底边端点 `(15px,6px)/(6px,15px)`）+ 居中斜柄（`|p|<=72`，`184<=t<=544`，平切端面）；内芯箭头 `t<=304 && p*336+8042<=t*144` + 白色斜柄（`|p|<=40`，`200<=t<=512`），留约 1.4px 黑描边；`draw_cursor` 扫描范围改 `x..x+21`、`y..y+21`，8×8 子采样 AA 顺序不变。
+- 改（`crates/aui-desktop/src/lib.rs`）：`Desktop::cursor_rect` 同步为 `x..x+21`、`y..y+21`（热点仍在左上尖端，点击命中不偏移）。
+- 测试（`paint::tests`）：`cursor_is_symmetric_antialiased_and_has_white_core` 重写为 `cursor_is_diagonal_symmetric_antialiased_and_has_white_core`：21×21 区域关于 `y=x` 逐像素精确镜像、白芯/AA 中间色计数、沿对角线白芯与黑色平切尾端断言；负样本为左缘竖直右缘斜切的经典非对称 Windows 箭头，证明判据能咬住非对称形状。
+- 读数：`cargo test -p aui-desktop` **45 passed / 0 failed**（替换 1 条，总数不变）；`aui-desktop` clippy 零告警；`cargo fmt -p aui-desktop` 已跑；`aurora.py check` **57/57 ok**（`.scratch/check807.log`）；host_tests 总数维持 1321（替换 1 条），因测试改名重生成 docs/baseline-snapshot.json（tests=1321 fuzz=6 checks=57）。
+- 构建与镜像：`cargo build --target x86_64-unknown-none -p aurora-kernel --features live-iso,desktop-ui` 成功，ELF **43,466,032 B** sha256 `e0e6336cc154e8c611bd18ba1dd38650d73bd592fd2a949b0de44d169f0aa55e`；ISO `build/release/Aurora-OS-beta-20261223-desktop-ui.iso` **47,429,632 B** sha256 `b286f2567450b2e5db6add6b8a1400e65fed019370acc149a2d14ba92ca048ab`（覆盖 ADR-806 旧版）。
+- QEMU/OVMF/KVM QMP（`.scratch/qmp803_desk.py` + `run803_interact.py`）：`READY 4.004s`，9 张 `.scratch/desk803-01..09.png` 覆盖更新，四条串口锚点齐全无 panic；`.scratch/cursor_qemu807.png`（10×）确认左上斜向、箭头与居中斜柄关于 45° 对角线对称、白芯/黑描边/AA/平切尾端。
+- 未做/边界：仍为 1280×800 @1× CPU 整数光栅、无 GPU/合成器；光标为自研解析 SDF 对称箭头，不是 Windows 光标主题；QMP `screendump` 不含宿主光标，QEMU/VNC 窗口需抓取鼠标或关闭本地光标才能看到 guest 光标；默认档 ktests/全量矩阵/Miri/CI/VMware/真机/ISO 签名未复跑；AOCI 索引未更新（本会话 AOCI MCP 工具不可用）。

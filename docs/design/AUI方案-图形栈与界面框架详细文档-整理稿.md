@@ -1149,3 +1149,13 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **读数**：`aui-desktop` **45 passed**（新增镜像光标与 Wi-Fi 弧段对称两条测试），clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,466,184 B / ISO 47,429,632 B；QEMU/OVMF/KVM `READY 3.203s`、9 张 `desk803-01..09.png` 与 `tray_qemu805b.png`/`cursor_qemu805b.png` 裁剪复验。
 - **边界**：1280×800 @1× CPU 光栅、无 GPU/合成器；自研矢量图标/光标非 Fluent 字体或 Windows 光标主题；默认档 ktests/全量矩阵/Miri/真机/签名未复跑；AOCI 索引未更新（MCP 不可用）。
 - **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805、ADR-806（本轮）。
+
+## 附：ADR-807 斜向对称箭头光标（Windows 同向）（2026-12-23）
+
+> 本条为最新实现快照；权威读数见 ADR-807 与 `BACKLOG.md`。
+
+- **轮廓**：`cursor_inside` 改用 `t=rx+ry`、`p=|rx-ry|`（1/16px 定点，原点在左上热点）；外轮廓 = 等腰三角形箭头（`t<=336 && p*336<=t*144`，底边端点 (15px,6px)/(6px,15px)）+ 居中斜柄（`|p|<=72`，`184<=t<=544`，平切端面）；内芯 = 内缩三角形（`t<=304 && p*336+8042<=t*144`）+ 白色斜柄（`|p|<=40`，`200<=t<=512`）。
+- **绘制与脏区**：`draw_cursor` 只扫 `x..x+21`、`y..y+21`，8×8 子采样先黑后白保持 AA；`Desktop::cursor_rect` 同步 21×21，热点仍在左上尖端。
+- **测试与读数**：`cursor_is_diagonal_symmetric_antialiased_and_has_white_core` 断言 21×21 关于 `y=x` 逐像素精确镜像、白芯/AA 计数、尾端黑色平切，并以经典非对称 Windows 箭头作负样本；`aui-desktop` **45 passed**，clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,466,032 B、ISO 47,429,632 B，QEMU/OVMF/KVM `READY 4.004s`、9 张 `desk803-01..09.png` 与 `cursor_qemu807.png`（10×）复验。
+- **边界**：1280×800 @1× CPU 光栅、无 GPU/合成器；自研解析 SDF 对称箭头非 Windows 光标主题；QMP 截图不含宿主光标；默认档 ktests/全量矩阵/Miri/真机/签名未复跑；AOCI 索引未更新（MCP 不可用）。
+- **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805、ADR-806、ADR-807（本轮）。

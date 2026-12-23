@@ -6029,34 +6029,30 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
 // 指针
 // ---------------------------------------------------------------------------
 
-/// 对称箭头光标形状测试：坐标单位为 1/16 像素，原点在光标热点（尖端中心）。
-/// `outer=true` 为含黑色描边的外轮廓，false 为内部白色填充。
+/// 斜向对称箭头光标：整体指向左上（与 Windows 指针同向），但箭头与斜柄都
+/// 沿 45° 对角线轴对称。`outer=true` 为含黑色描边外轮廓，false 为白色内芯。
+/// 坐标单位为 1/16 像素，原点在热点（左上尖端）。
 fn cursor_inside(rx: i32, ry: i32, outer: bool) -> bool {
-    let ax = rx.abs();
+    if rx < 0 || ry < 0 {
+        return false;
+    }
+    // t 沿 (1,1) 对角线前进，p 是到对角线的有符号距离两倍；只用 |p| 保证对称。
+    let t = rx + ry;
+    let p = (rx - ry).abs();
+    const T: i32 = 336;
+    const D: i32 = 144;
     if outer {
-        // 外轮廓：等腰三角形箭头 + 圆角竖柄。
-        let tri = (0..=224).contains(&ry) && ax * 224 <= ry * 144;
-        let stem = if !(176..=336).contains(&ry) || ax > 56 {
-            false
-        } else if ry <= 316 {
-            true
-        } else {
-            let dx = (ax - 36).max(0);
-            dx * dx + (ry - 316) * (ry - 316) <= 20 * 20
-        };
-        tri || stem
+        // 箭头：等腰三角形，底边端点 (15px,6px)/(6px,15px)，关于 y=x 对称。
+        let head = t <= T && p * T <= t * D;
+        // 斜柄：宽约 6.36px，从箭头内部伸到 (17px,17px) 并平切端面。
+        let stem = (184..=544).contains(&t) && p <= 72;
+        head || stem
     } else {
-        // 内轮廓：整体内缩约 1.5px，留出黑色描边。
-        let tri = (32..=204).contains(&ry) && ax * 172 <= (ry - 32) * 104;
-        let stem = if !(176..=316).contains(&ry) || ax > 32 {
-            false
-        } else if ry <= 300 {
-            true
-        } else {
-            let dx = (ax - 16).max(0);
-            dx * dx + (ry - 300) * (ry - 300) <= 16 * 16
-        };
-        tri || stem
+        // 内芯：三边整体内缩约 1.4px；8042 是 22*sqrt(T²+D²) 的整数近似，
+        // 等价于把外三角形三边平行内缩，留下黑色描边。
+        let head = t <= 304 && p * T + 8042 <= t * D;
+        let stem = (200..=512).contains(&t) && p <= 40;
+        head || stem
     }
 }
 
@@ -6064,10 +6060,11 @@ fn draw_cursor<T: PixelTarget>(t: &mut T, x: u16, y: u16) {
     let size = t.size();
     let sw = size.0 .0;
     let sh = size.1 .0;
-    let xmin = x.saturating_sub(10).min(sw);
-    let xmax = (x as u32 + 10).min(sw as u32) as u16;
+    // 斜向对称箭头只从热点向右下延伸（约 20×20px，留 1px 抗锯齿余量）。
+    let xmin = x.min(sw);
+    let xmax = (x as u32 + 21).min(sw as u32) as u16;
     let ymin = y.min(sh);
-    let ymax = (y as u32 + 22).min(sh as u32) as u16;
+    let ymax = (y as u32 + 21).min(sh as u32) as u16;
     let mut py = ymin;
     while py < ymax {
         let mut px = xmin;
@@ -6255,71 +6252,76 @@ mod tests {
     }
 
     #[test]
-    fn cursor_is_symmetric_antialiased_and_has_white_core() {
+    fn cursor_is_diagonal_symmetric_antialiased_and_has_white_core() {
         let w = 48u16;
         let h = 48u16;
         let bg = 0xFF20_2020u32;
         let mut buf = vec![bg; w as usize * h as usize];
-        let cx = 24u16;
+        let cx = 8u16;
         let cy = 8u16;
         {
             let mut mt = MemoryTarget::new(&mut buf, w, h, w as usize);
             draw_cursor(&mut mt, cx, cy);
         }
         let at = |x: u16, y: u16| buf[(y * w + x) as usize];
-        // 以热点 x 为轴左右逐像素镜像：旧版右倾箭头在这里会立刻失败。
-        let mut y = cy;
-        while y < cy + 22 {
-            let mut k = 1u16;
-            while k <= 10 {
+        // 指向左上的斜向箭头（与 Windows 同向），关于 y=x 对角线逐像素镜像：
+        // 经典 Windows 左缘竖直、右缘斜切的非对称箭头在这里会失败。
+        let mut dy = 0u16;
+        while dy < 21 {
+            let mut dx = 0u16;
+            while dx < 21 {
                 assert_eq!(
-                    at(cx - k, y),
-                    at(cx + k - 1, y),
-                    "cursor must mirror at y={y}, k={k}"
+                    at(cx + dx, cy + dy),
+                    at(cx + dy, cy + dx),
+                    "cursor must mirror across y=x at ({dx},{dy})"
                 );
-                k += 1;
+                dx += 1;
             }
-            y += 1;
+            dy += 1;
         }
         let mut white = 0usize;
         let mut partial = 0usize;
-        let mut y = cy;
-        while y < cy + 22 {
-            let mut x = cx - 10;
-            while x < cx + 10 {
-                let p = at(x, y);
+        let mut dy = 0u16;
+        while dy < 21 {
+            let mut dx = 0u16;
+            while dx < 21 {
+                let p = at(cx + dx, cy + dy);
                 if p == C_WHITE {
                     white += 1;
                 } else if p != bg && p != C_BG0 {
                     partial += 1;
                 }
-                x += 1;
+                dx += 1;
             }
-            y += 1;
+            dy += 1;
         }
         assert!(
-            white >= 40,
+            white >= 30,
             "cursor should have solid white core, got {white}"
         );
         assert!(
-            partial >= 12,
+            partial >= 16,
             "cursor edges should be antialiased, got {partial}"
         );
-        // 负样本：单侧右倾的旧箭头不具备镜像对称性。
+        // 白芯沿对角线从箭头铺到斜柄尾端，尾端平切外侧是黑色描边。
+        assert_eq!(at(cx + 3, cy + 3), C_WHITE);
+        assert_eq!(at(cx + 8, cy + 8), C_WHITE);
+        assert_eq!(at(cx + 15, cy + 15), C_WHITE);
+        assert_eq!(at(cx + 16, cy + 16), C_BG0);
+        // 负样本：左缘竖直、右缘斜切的经典非对称 Windows 箭头不具备 y=x 镜像。
         let mut asym = vec![bg; w as usize * h as usize];
         let mut r = 0u16;
-        while r < 19 {
-            let half = 1 + r / 3;
-            let mut x = 0u16;
-            while x < half * 2 {
-                asym[(cy + r) as usize * w as usize + (cx + x) as usize] = C_WHITE;
-                x += 1;
+        while r < 16 {
+            let mut c = 0u16;
+            while c <= r {
+                asym[(cy + r) as usize * w as usize + (cx + c) as usize] = C_WHITE;
+                c += 1;
             }
             r += 1;
         }
         assert_ne!(
-            asym[cy as usize * w as usize + (cx - 1) as usize],
-            asym[cy as usize * w as usize + cx as usize]
+            asym[(cy + 1) as usize * w as usize + cx as usize],
+            asym[cy as usize * w as usize + (cx + 1) as usize]
         );
     }
 
