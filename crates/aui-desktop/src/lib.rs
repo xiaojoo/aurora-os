@@ -2035,11 +2035,11 @@ impl Desktop {
         )
     }
 
-    /// 斜向对称箭头光标覆盖的屏幕矩形：x..x+21、y..y+21（热点在左上尖端，
+    /// Windows 风格指针覆盖的屏幕矩形：x..x+15、y..y+21（热点在左上尖端，
     /// 与 `paint::draw_cursor` 同口径）。
     pub(crate) fn cursor_rect(&self, x: u16, y: u16) -> Rect {
         let x0 = x.min(self.screen_w);
-        let x1 = (x as u32 + 21).min(self.screen_w as u32) as u16;
+        let x1 = (x as u32 + 15).min(self.screen_w as u32) as u16;
         let y0 = y.min(self.screen_h);
         let y1 = (y as u32 + 21).min(self.screen_h as u32) as u16;
         rect(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))

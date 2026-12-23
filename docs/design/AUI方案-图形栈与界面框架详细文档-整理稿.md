@@ -1159,3 +1159,15 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **测试与读数**：`cursor_is_diagonal_symmetric_antialiased_and_has_white_core` 断言 21×21 关于 `y=x` 逐像素精确镜像、白芯/AA 计数、尾端黑色平切，并以经典非对称 Windows 箭头作负样本；`aui-desktop` **45 passed**，clippy 零告警，`aurora.py check` **57/57 ok**；内核 43,466,032 B、ISO 47,429,632 B，QEMU/OVMF/KVM `READY 4.004s`、9 张 `desk803-01..09.png` 与 `cursor_qemu807.png`（10×）复验。
 - **边界**：1280×800 @1× CPU 光栅、无 GPU/合成器；自研解析 SDF 对称箭头非 Windows 光标主题；QMP 截图不含宿主光标；默认档 ktests/全量矩阵/Miri/真机/签名未复跑；AOCI 索引未更新（MCP 不可用）。
 - **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805、ADR-806、ADR-807（本轮）。
+
+
+## 附：ADR-808 Windows 风格指针光标（2026-12-23）
+
+> 本条为最新实现快照；权威读数见 ADR-808 与 `BACKLOG.md`。
+
+- **轮廓**：`CURSOR_OUTER` 为 1/16px 定点 7 顶点凹多边形 `(0,0)→(0,264)→(64,200)→(108,304)→(170,288)→(112,208)→(192,208)`；左缘竖直、右缘斜切、右翼底边水平、右下斜尾，整数 winding number 做点内判定，正确排除两个凹口。
+- **描边与内芯**：`cursor_inside` 先判外轮廓，内芯要求到每条边距离 ≥1px（16 定点单位）；线到点距离以 `i64` 精确比较 `num < 256*len2`（`t=clamp(v·d,0,len2)`），无浮点/开方/堆分配；`draw_cursor` 仍用 8×8 子采样先混 `C_BG0` 再混 `C_WHITE`。
+- **绘制与脏区**：`draw_cursor` 扫 `x..x+15`、`y..y+21`（12×19px 轮廓 + AA 余量）；`Desktop::cursor_rect` 同步 15×21，热点仍在左上尖端。
+- **测试与读数**：`cursor_is_windows_arrow_antialiased_with_white_core_and_negative_sample` 断言非对角线对称、左缘深描边/白芯、右斜边外侧背景、尾柄白芯连通到 `(7px,16px)`、尾端下方背景、白芯/AA 计数与足迹外背景，并以实心方块作负样本；`aui-desktop` **45 passed / 0 failed**，clippy 零告警，`aurora.py check` **57/57 ok**（`.scratch/check808.log`）；内核 **43,469,952 B** sha256 `d892a7914fe2405eee9d6dedca7108a1c239f40df857a26744a2d539dc1b94a9`、ISO **47,433,728 B** sha256 `26d8b04e4d6578e5a9e0b3c1717ec4cd02b297c1a53afaae6cb5d2632ccf53b2`；QEMU/OVMF/KVM `READY 3.003 s`、9 张 `desk803-01..09.png` 与 `.scratch/cursor_qemu808.png`（10×）复验。
+- **边界**：1280×800 @1× CPU 光栅、无 GPU/合成器；自研解析多边形光标非 Windows 光标主题；QMP 截图不含宿主光标；默认档 ktests/全量矩阵/Miri/真机/签名未复跑；AOCI 索引未更新（MCP 不可用）。
+- **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805、ADR-806、ADR-807、ADR-808（本轮）。
