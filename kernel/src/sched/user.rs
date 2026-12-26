@@ -1255,6 +1255,19 @@ fn sys_event_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
 }
 
+/// ADR-875：把 `event_wait` 的毫秒超时换算成 TSC 周期绝对截止点。
+///
+/// `wait_while_until` 的 timer wheel 用 `deadline <= tsc::now()` 比较，所以这里必须给
+/// TSC cycles，不能把微秒值直接喂进去（旧实现因此让有限 `timeout_ms` 几乎立即到期）。
+/// 复用同文件既有的 `wait_cycles`（它已持有唯一的 `crate::clock::hz()` 站点，保持
+/// ADR-044 的 `sched->time` 环内边不增）做整数定点换算；未标定回 `None`（调用方按既有
+/// 降级立即超时），饱和到 `u64::MAX` 时随 `saturating_add` 保持无限等待。
+#[cfg(feature = "handles")]
+fn event_wait_deadline(timeout_ms: u64) -> Option<u64> {
+    let cycles = wait_cycles(timeout_ms)?;
+    Some(crate::tsc::now().saturating_add(cycles))
+}
+
 /// 93：`event_wait(h, timeout_ms)` —— 计数 > 0 就**取走全部并清零**、立刻返回；
 /// 计数 == 0 就睡到超时或被写叫醒。返回取走的计数（超时回 0）。
 ///
@@ -1285,12 +1298,11 @@ fn sys_event_wait(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
     // 慢路径：进等待队列。谓词是"计数 > 0"；唤醒由 76 号的 Event 臂负责。
     let Some(q) = crate::sync::wait_queue(EVENT_QID) else { return E_EXHAUSTED };
-    // 截止时刻用**微秒**（`timer::now_us()` 的刻度），把毫秒参数换算过来。
-    // 不用 `now_ms()`：那个函数不存在（我第一版写错了，编译时抓到）。
-    let now_us = crate::time::timer::now_us().unwrap_or(0);
-    let deadline = match timeout_ms.checked_mul(1000).and_then(|d| now_us.checked_add(d)) {
-        Some(v) => v,
-        None => u64::MAX,
+    // ADR-875：截止时刻按 TSC cycles 给 wheel（旧实现误传微秒导致有限超时立即到期）。
+    let deadline = match event_wait_deadline(timeout_ms) {
+        Some(d) => d,
+        // 未标定：不猜频率，按既有降级立即按超时返回 0。
+        None => return 0,
     };
     match q.wait_while_until(EVENT_QID, || event::ready(id), deadline) {
         Ok(WaitOutcome::Condition) => match event::take(id) {
@@ -2918,11 +2930,19 @@ pub const WAIT_TERMINATED: u64 = 1;
 /// 无限等待会让"目标永远不收工"变成一次永久挂死，而不是一个可判的超时。
 pub const WAIT_MAX_MS: u64 = 60_000;
 
-/// 毫秒 → TSC 周期。时钟没标定就换算不了 ⇒ `-1`（请求解释不了），不猜一个数。
+/// 毫秒 → TSC 周期（ADR-875：向上取整，`u128` 防溢出，超过 `u64::MAX` 饱和）。
+/// 时钟没标定就换算不了 ⇒ `-1`（请求解释不了），不猜一个数。
 #[cfg(feature = "handles")]
 fn wait_cycles(ms: u64) -> Option<u64> {
     let hz = crate::clock::hz()?;
-    Some(ms.saturating_mul(hz) / 1000)
+    let cycles = (ms as u128)
+        .saturating_mul(hz as u128)
+        .saturating_add(999)
+        / 1000;
+    if cycles >= u64::MAX as u128 {
+        return Some(u64::MAX);
+    }
+    Some(cycles as u64)
 }
 
 /// 17/19 共用的实体：等一个进程收工，返回 `(observed << 32) | 退出码`，超时返回 0。

@@ -118,3 +118,7 @@ C1–C3 已把信号默认动作、18/29 `kill` 走 `SIGKILL`、以及普通信�
 ## 补记（2026-12-27，ADR-874——阶段 C 第五片 C5）
 
 本 ADR 未决第 3 条中的「handler-active 时 `SIGKILL` 仍按 ADR-870 的 3 秒兜底」已由 ADR-874 解决：`signal::take_kill_pending` 原子消费 9 号 pending 位，`user::deliver` 在 `active_of` 早退与普通 `take_pending` 之前先处理它，命中即 `park_fields(137)` 立即终止并计 `default_terminated`；普通信号不嵌套、`SIGCHLD` 收工通知与 17/19 既有等待语义均不变。判据与变异详见 ADR-874。
+
+## 补记（2026-12-27，ADR-875——阶段 C 第六片 C6）
+
+本 ADR 未决第 3 条中的「`sys_event_wait` 有限超时用微秒 deadline 而 timer wheel 按 TSC cycles 比较」已由 ADR-875 修复：私有 `event_wait_deadline(timeout_ms)` 复用既有 `wait_cycles`（标定 `clock::hz()` 唯一站点）向上取整换算成 TSC cycles 绝对截止点；未标定仍立即返回 `0`，极大超时溢出按 `u64::MAX` 保持无限等待；`t_signal_roundtrip` K 段新增 K3 有限超时回归并证红旧微秒口径。`SIGCHLD` 收工通知、siginfo/子 pid/退出码缺失、多线程父进程目标线程近似选择、真实作业控制、信号嵌套/`sigaltstack`、Core 文件与 18/29 超时兜底仍按本 ADR/ADR-874 未决。详见 ADR-875。

@@ -96,3 +96,7 @@ C1–C4 已把默认动作表、18/29 `kill` 走 `SIGKILL`、普通信号唤醒�
 3. **非嵌套边界未扩展**：本片只对 SIGKILL 开例外，普通信号在 handler-active 时仍保留 pending 且不投递；因此「handler 中收到普通信号」要等 handler 返回（`SIGRETURN` 清 active）后的返回点才可能投递，未实现 Linux 级别的可嵌套 handler 栈。
 4. **未验证**：整链 `test` 126 行矩阵、其它特性档（含 `fault-kill-single-batch`）、Miri/fuzz、>64 线程多批快照、多核并发 handler-active SIGKILL 压力、真机 M7；handler-active SIGKILL 仅由内核 ktest M 段合成/用户任务验证，未跑用户态 ELF 冒烟。
 5. **工程状态**：本片在隔离 worktree `H:\aurora-os-c1` 完成（基线 C4 提交 `dd2e7961`），主工作树 `H:\aurora-os` 的并行未提交改动未带入；AOCI MCP 在本会话不可用，仓库认知索引未更新。
+
+## 补记（2026-12-27，ADR-875——阶段 C 第六片 C6）
+
+本 ADR 未决第 1 条中的「`sys_event_wait` 有限超时用微秒 deadline 而 timer wheel 按 TSC cycles 比较的既有缺陷」已由 ADR-875 修复：`sched/user.rs` 复用既有 `wait_cycles`（唯一 `clock::hz()` 站点）向上取整换算成 TSC cycles，新增私有 `event_wait_deadline(timeout_ms)` 加 `tsc::now()` 得绝对截止点；未标定仍立即返回 `0`，溢出按 `u64::MAX` 保持无限等待；`t_signal_roundtrip` K 段新增 K3 有限超时回归并证红旧口径。C5 的 handler-active SIGKILL 立即终止、普通信号不嵌套与 18/29 既有 ABI 不变；阶段 C 余项（真实作业控制、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程父进程目标线程选择、18/29 超时兜底）仍未做。判据与变异详见 ADR-875。

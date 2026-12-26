@@ -1027,6 +1027,40 @@ fn t_signal_roundtrip() -> bool {
         }
         let _ = crate::capability::handle::close(crate::capability::handle::Handle(eh), owner);
     }
+    // K3（ADR-875）：有限 timeout_ms 必须按 TSC 周期换算后真的睡到约 20ms，
+    // 不能把微秒值直接喂给按 cycles 比较的 timer wheel 而立即返回 0。
+    let mut k_finite_ok = false;
+    let mut k_finite_us = 0u64;
+    if let Some(owner) = crate::sched::current_identity() {
+        f.rax = SYS_EVENT_CREATE; f.rdi = 0; f.rsi = 0; f.rdx = 0;
+        syscall_dispatch(&mut f);
+        let eh3 = f.rax;
+        f.rax = SYS_EVENT_WAIT; f.rdi = eh3; f.rsi = 0; f.rdx = 0;
+        syscall_dispatch(&mut f);
+        let created3 = f.rax == 0;
+        if created3 {
+            let cpu = crate::arch::x86_64::cpu::self_slot();
+            let (_, _, pend0) = sched::timer_stats(cpu);
+            let hz = crate::time::clock::hz().unwrap_or(0);
+            let expect = if hz == 0 {
+                0
+            } else {
+                ((20u128 * hz as u128 + 999) / 1000) as u64
+            };
+            let t0 = tsc::now();
+            let mut wait_ret = u64::MAX;
+            apic::with_interrupts(|| {
+                f.rax = SYS_EVENT_WAIT; f.rdi = eh3; f.rsi = 20; f.rdx = 0;
+                syscall_dispatch(&mut f);
+                wait_ret = f.rax;
+            });
+            let elapsed = tsc::now().wrapping_sub(t0);
+            let (_, _, pend1) = sched::timer_stats(cpu);
+            k_finite_us = crate::time::clock::micros(elapsed).unwrap_or(0);
+            k_finite_ok = hz != 0 && wait_ret == 0 && elapsed >= expect && pend1 == pend0;
+        }
+        let _ = crate::capability::handle::close(crate::capability::handle::Handle(eh3), owner);
+    }
     // K2（ADR-872）：17/19 的 wait_on_proc 两条等待支路（wait_for_proc / sleep_until）
     // 在已有可投递信号时都必须立刻回 E_INTR，而不是睡到 20 ms 超时回 0。
     let mut k_wait_ok = false;
@@ -1059,7 +1093,7 @@ fn t_signal_roundtrip() -> bool {
             }
         }
     }
-    let k_ok = k_raise_masked && k_mask_held && k_unmasked && k_event_ok && k_wait_ok;
+    let k_ok = k_raise_masked && k_mask_held && k_unmasked && k_event_ok && k_wait_ok && k_finite_ok;
     signal::clear_task(task);
 
     // ---- L：SIGCHLD 子进程收工通知（ADR-873）
@@ -1460,7 +1494,7 @@ fn t_signal_roundtrip() -> bool {
          G(KILL拒={} STOP拒={} 待处理={} 阻塞拒={}) \
          H(96号={} 2047号={} 越界拒={}) \
          I(CHLD忽略={} STOP丢弃={} TERM待处理={}) \
-         K(屏蔽遮挡={} event中断={} 码-19={} wait中断={}) \
+         K(屏蔽遮挡={} event中断={} 码-19={} wait中断={} 有限超时={}({}us)) \
          L(handler投递={} 多线程一次={} 空进程={} 世代拒={}) \
          J(槽清={} 回收清={} 默认终止={}) \
          M(9号位={} handler活={} 终止={} 不投递={}) ⇒ {}",
@@ -1469,7 +1503,8 @@ fn t_signal_roundtrip() -> bool {
         mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
         kill_rejected, stop_rejected, raised9 && took9, block_refused,
         h96_ok, htop_ok, oob_ok, ignored_ok, stop_drop_ok, term_pending,
-        k_mask_held && k_unmasked, k_event_ok, user::E_INTR == u64::MAX - 18, k_wait_ok,
+        k_mask_held && k_unmasked, k_event_ok, user::E_INTR == u64::MAX - 18, k_wait_ok, k_finite_ok,
+        k_finite_us,
         l_handler_ok, l_multi_ok, l_empty_ok, l_gen_ok,
         spawn_cleared, cleared_on_reap, default_ok,
         m_bit_ok, m_ok, m_freed && signal::default_terminated() == m_term0 + 1,

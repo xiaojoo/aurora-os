@@ -125,3 +125,7 @@ ADR-873 在 C3 的 `interrupt_pending` 唤醒机制之上补 `SIGCHLD`(17) 子�
 ## 补记（2026-12-27，ADR-874——阶段 C 第五片 C5）
 
 本 ADR 未决第 2 条中的「handler-active 时 SIGKILL 仍按 ADR-870 的 3 秒超时兜底、退出码可能为 1」已由 ADR-874 解决：`signal::take_kill_pending(task)` 原子消费 9 号 pending 位，`user::deliver` 在 `active_of` 早退与普通 `take_pending` 之前先处理它，命中即 `park_fields(137)` 立即终止并计 `default_terminated`；因此 C3 的 `interrupt_pending`/`WaitError::Interrupted`/`E_INTR` 路径对 9 号仍按不可屏蔽可投递信号唤醒，返回 ring3 后由 C5 立即终止。未修改 C3 的 `EINTR` 返回码与等待优先级；`sys_event_wait` 有限超时单位缺陷仍未修。判据与变异详见 ADR-874。
+
+## 补记（2026-12-27，ADR-875——阶段 C 第六片 C6）
+
+本 ADR 未决第 1 条「`sys_event_wait` 超时单位疑似既有缺陷」已由 ADR-875 修复：`sched/user.rs` 复用既有 `wait_cycles`（唯一 `clock::hz()` 站点）向上取整换算成 TSC cycles，新增私有 `event_wait_deadline(timeout_ms)` 加 `tsc::now()` 得绝对截止点再交给 `wait_while_until`；未标定回 `None` 仍立即返回 `0`，极大超时溢出按 `u64::MAX` 保持无限等待（C3 K1 的 `u64::MAX` 路径继续通过）。`t_signal_roundtrip` K 段新增 K3 有限超时（20ms）回归并抓回旧微秒口径变异；未修改 C3 的 `EINTR` 返回码、等待优先级或 `WaitError` 语义。判据与变异详见 ADR-875。

@@ -500,7 +500,7 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
   **`SIGCHLD` 子进程收工通知自 ADR-873 C4 起生效**：子进程最后一条线程退出（含 18 号 kill/正常收工）或空进程经 18 号终止时，
   父进程若仍处于创建子进程时的槽世代则收到 17（无 handler 按默认 Ignore 计数、有 handler 进入 pending 走既有投递），
   17/19 既有进程等待语义不变；`SIGCHLD` 不携带 siginfo/子 pid/退出码，多线程父进程目标线程选择为近似实现；
-  `sys_event_wait` 有限超时的微秒/周期单位疑似既有缺陷未修；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
+  `sys_event_wait` 有限超时自 ADR-875 C6 起复用既有 `wait_cycles`（标定 `clock::hz()` 唯一站点）向上取整换算成 TSC cycles 绝对截止点再交 timer wheel（未标定仍立即返回 0，极大超时溢出按 `u64::MAX` 无限等待，`timeout_ms=0` 与 `E_INTR` 语义不变）；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
   留在 pending、解除屏蔽后再投，`SIGKILL`/`SIGSTOP` 两位不受屏蔽字影响；`how` 仍只收 0
   （`SIG_BLOCK`/`SIG_UNBLOCK` 未做）；
 - `create` 只建**空文件**（size 0、首簇 0），不分配簇；只收 8.3 短名；只写可写卷根目录；

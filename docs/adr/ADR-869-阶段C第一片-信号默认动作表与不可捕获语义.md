@@ -153,3 +153,7 @@ ADR-873 在 C1 默认动作表之上补齐 `SIGCHLD`(17) 收工通知：子进�
 ## 补记（2026-12-27，ADR-874——阶段 C 第五片 C5）
 
 本 ADR 的 `SIGKILL` 不可捕获语义在 handler-active 场景补齐：`user::deliver` 最前面先调 `signal::take_kill_pending(task)`（`fetch_and` 原子消费 9 号位），命中即按本 ADR 的 `exit_code(9)=137` 默认动作 `park_fields` 终止并计 `default_terminated`，排在 `active_of` 不嵌套早退和普通 `take_pending` 之前；普通信号仍不嵌套。判据是 `t_signal_roundtrip` M 段（handles 173/173、pipe 177/177 PASS(33)，两条最终源码变异 FAIL(35)，`check` 56/56），详见 ADR-874。**仍不做**：真实作业控制、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码。
+
+## 补记（2026-12-27，ADR-875——阶段 C 第六片 C6）
+
+`sys_event_wait` 有限超时微秒/周期单位不一致由 ADR-875 修复：私有 `event_wait_deadline(timeout_ms)` 复用既有 `wait_cycles`（标定 `clock::hz()` 唯一站点）向上取整换算成 TSC cycles 绝对截止点后交 timer wheel；未标定仍立即返回 `0`，溢出按 `u64::MAX` 保持无限等待，`E_INTR`/`NoCapacity` 与等待优先级不变；K3 有限超时回归抓回旧微秒口径。本 ADR 未决的余项（真实作业控制、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、18/29 超时兜底）仍未做；详见 ADR-875。

@@ -301,3 +301,7 @@ Terminate/Core 置 pending），`deliver` 在 ring3 返回点按 `128+signo` 终
 ### 补记（2026-12-27，ADR-874，阶段 C 第五片）
 
 handler-active 时 `SIGKILL` 立即终止由 ADR-874 C5 落地：`signal::take_kill_pending(task)` 用 `fetch_and` 原子消费 9 号 pending 位且只摘 9 号位；`user::deliver` 在 `active_of` 早退与普通 `take_pending` 之前先消费它，命中即 `note_default_terminated()` + `park_fields(..., exit_code(9)=137)` 并返回 true，不再走 18/29 的 3 秒超时兜底，也不因低号普通信号 pending 而先嵌套投递；普通信号不嵌套语义不变。**仍不做**：真实作业控制（Stop/Continue 仍 `DROPPED`）、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码；`sys_event_wait` 有限超时单位不一致未修。判据是 `t_signal_roundtrip` M 段四格与两条最终源码变异，详见 ADR-874。
+
+### 补记（2026-12-27，ADR-875，阶段 C 第六片）
+
+`sys_event_wait`（93 号）有限超时微秒/周期单位不一致已由 ADR-875 C6 修复：`sched/user.rs` 私有 `event_wait_deadline(timeout_ms)` 复用既有 `wait_cycles`（唯一 `clock::hz()` 站点）向上取整换算成 TSC cycles 绝对截止点后交 `wait_while_until`；未标定仍立即返回 `0`，极大超时溢出按 `u64::MAX` 保持无限等待，`E_INTR`/`NoCapacity` 与等待优先级不变；`t_signal_roundtrip` K 段新增 K3 有限超时回归并证红旧微秒口径。阶段 C 余项（真实作业控制、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程父进程目标线程选择、18/29 超时兜底）仍未做。详见 ADR-875。
