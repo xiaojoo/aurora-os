@@ -44,6 +44,8 @@ mod tests_store;
 mod tests_calendar;
 #[cfg(all(test, feature = "qalc"))]
 mod tests_qalc;
+#[cfg(all(test, feature = "music"))]
+mod tests_music;
 
 pub use apps::{
     cmp_icons, sort_order, write_hms, EditorCli, EditorCliTabs, editor_cli_tab_title, EditorFileInfo, EditorPageRequest, EditorState, FileDir, FileEntry,
@@ -308,7 +310,7 @@ pub const FILES_SIDEBAR_W: u16 = 240;
 /// 设置页侧栏宽。
 pub const SETTINGS_SIDEBAR_W: u16 = 268;
 /// 应用总数。
-pub const APP_COUNT: usize = 11;
+pub const APP_COUNT: usize = 12;
 
 /// 构造一个矩形。
 pub const fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
@@ -625,6 +627,8 @@ pub enum App {
     Store = 9,
     /// 日历（独立可选应用包 `aui-calendar`，ADR-863）。
     Calendar = 10,
+    /// 音乐（独立可选应用包 `aui-music`，ADR-870）。
+    Music = 11,
 }
 
 impl App {
@@ -641,6 +645,7 @@ impl App {
         App::Photos,
         App::Store,
         App::Calendar,
+        App::Music,
     ];
 
     /// 0..10 下标。
@@ -662,6 +667,7 @@ impl App {
             8 => Some(App::Photos),
             9 => Some(App::Store),
             10 => Some(App::Calendar),
+            11 => Some(App::Music),
             _ => None,
         }
     }
@@ -680,6 +686,7 @@ impl App {
             App::Photos => "图片",
             App::Store => "软件中心",
             App::Calendar => "日历",
+            App::Music => "音乐",
         }
     }
 }
@@ -1210,6 +1217,8 @@ pub const fn launcher_app(i: usize) -> Option<App> {
         13 => Some(App::Store),
         #[cfg(feature = "calendar")]
         8 => Some(App::Calendar),
+        #[cfg(feature = "music")]
+        9 => Some(App::Music),
         16 => Some(App::Settings),
         17 => Some(App::About),
         _ => None,
@@ -1517,6 +1526,12 @@ pub struct Desktop {
     /// 日历状态（ADR-863；feature = "calendar" 时可关闭/移除）。
     #[cfg(feature = "calendar")]
     pub(crate) calendar: aui_calendar::Calendar,
+    /// 音乐播放器状态（ADR-870；feature = "music" 时可关闭/移除）。
+    #[cfg(feature = "music")]
+    pub(crate) music: aui_music::Music,
+    /// 音乐播放器上一拍进度推进的毫秒时间戳。
+    #[cfg(feature = "music")]
+    music_tick_ms: u64,
     /// 监视器向内核发出的待处理动作（ADR-829；由主循环 `take_monitor_action` 消费）。
     monitor_action: Option<MonitorAction>,
     /// 是否正在拖动文件视图缩放滑块。
@@ -1896,6 +1911,7 @@ impl Desktop {
             rect(230, 56, 640, 440),  // Photos
             rect(250, 110, 780, 480), // Store（host-ui 780×480）
             rect(120, 70, 1040, 680), // Calendar（DayFlow 布局，ADR-863）
+            rect(40, 40, 1200, 660),  // Music（RustMusic 风格，ADR-870）
         ];
         let mut i = 0usize;
         while i < APP_COUNT {
@@ -1969,6 +1985,10 @@ impl Desktop {
             store_tick_ms: 0,
             #[cfg(feature = "calendar")]
             calendar: aui_calendar::Calendar::new(),
+            #[cfg(feature = "music")]
+            music: aui_music::Music::new(),
+            #[cfg(feature = "music")]
+            music_tick_ms: 0,
             monitor_action: None,
             files_zoom_drag: false,
             editor: EditorState::EMPTY,
@@ -2471,6 +2491,7 @@ impl Desktop {
             App::Photos => (480, 320),
             App::Store => (640, 360),
             App::Calendar => (860, 600),
+            App::Music => (760, 560),
         };
         (w.min(area.w.0), h.min(area.h.0))
     }
@@ -8420,6 +8441,16 @@ App::Monitor => {
                     let _ = (x, y);
                     return None;
                 }
+                #[cfg(feature = "music")]
+                App::Music => {
+                    let c = self.content_rect(App::Music);
+                    return self.music.hover_rect(c, x, y);
+                }
+                #[cfg(not(feature = "music"))]
+                App::Music => {
+                    let _ = (x, y);
+                    return None;
+                }
                 App::Photos => {
                     let mut i = 0usize;
                     while i < 8 {
@@ -9923,6 +9954,12 @@ App::Monitor => {
                     return Update::one(self.content_rect(App::Calendar));
                 }
             }
+            #[cfg(feature = "music")]
+            App::Music => {
+                if self.music.wheel(self.content_rect(App::Music), -delta) {
+                    return Update::one(self.content_rect(App::Music));
+                }
+            }
             _ => {}
         }
         Update::none()
@@ -9959,6 +9996,10 @@ App::Monitor => {
             #[cfg(feature = "qalc")]
             if self.focus == App::Calculator.index() as i8 && self.calc.key(0x1B) {
                 return Update::one(self.content_rect(App::Calculator));
+            }
+            #[cfg(feature = "music")]
+            if self.focus == App::Music.index() as i8 && self.music.key(0x1B) {
+                return Update::one(self.content_rect(App::Music));
             }
             if self.settings_ui.dd.open {
                 self.settings_ui.dd.open = false;
@@ -10202,6 +10243,16 @@ App::Monitor => {
                 let _ = key;
                 Update::none()
             }
+            App::Music => {
+                #[cfg(feature = "music")]
+                {
+                    if self.music.key(key) {
+                        return Update::one(self.content_rect(app));
+                    }
+                }
+                let _ = key;
+                Update::none()
+            }
             App::Photos => match key {
                 b'+' | b'=' => self.photos_action(PhotoAction::ZoomIn),
                 b'-' => self.photos_action(PhotoAction::ZoomOut),
@@ -10235,6 +10286,21 @@ App::Monitor => {
                 return Update::one(self.content_rect(App::Calculator));
             }
             return Update::none();
+        }
+        #[cfg(feature = "music")]
+        if app == App::Music {
+            let c = self.content_rect(App::Music);
+            let code = k & !(aui_editor::UI_SHIFT | aui_editor::UI_CTRL);
+            let changed = match code {
+                aui_editor::UI_LEFT => self.music.seek_by(-5_000),
+                aui_editor::UI_RIGHT => self.music.seek_by(5_000),
+                aui_editor::UI_UP => self.music.volume_step(5),
+                aui_editor::UI_DOWN => self.music.volume_step(-5),
+                aui_editor::UI_PAGE_UP => self.music.scroll_by_pixels(c, -240),
+                aui_editor::UI_PAGE_DOWN => self.music.scroll_by_pixels(c, 240),
+                _ => false,
+            };
+            return if changed { Update::one(c) } else { Update::none() };
         }
         if app == App::Photos {
             let code = k & !(aui_editor::UI_SHIFT | aui_editor::UI_CTRL);
@@ -10399,6 +10465,30 @@ App::Monitor => {
                     }
                     None => self.store_tick_ms = 0,
                 }
+            }
+        }
+        // ADR-870：音乐播放器在窗口可见时按真实经过毫秒推进会话内播放进度（未接声卡，不发声）。
+        #[cfg(feature = "music")]
+        {
+            let idx = App::Music.index();
+            let visible = self.wins[idx].open && !self.wins[idx].minimized;
+            if visible {
+                match now_ms {
+                    Some(now) => {
+                        if self.music_tick_ms == 0 {
+                            self.music_tick_ms = now;
+                        } else {
+                            let dt = now.saturating_sub(self.music_tick_ms).min(250) as u32;
+                            self.music_tick_ms = now;
+                            if dt > 0 && self.music.tick(dt) {
+                                u.push(self.content_rect(App::Music));
+                            }
+                        }
+                    }
+                    None => self.music_tick_ms = 0,
+                }
+            } else {
+                self.music_tick_ms = 0;
             }
         }
         // 图片查看器尺寸缓动（180ms ease-out）：运行中每拍重绘内容区，结束再补一帧收尾。
@@ -11615,6 +11705,7 @@ App::Monitor => {
             App::Monitor => self.monitor_app_click(x, y),
             App::Settings => self.settings_click(x, y),
             App::Calculator => self.calc_app_click(x, y),
+            App::Music => self.music_app_click(x, y),
             App::Photos => self.photos_app_click(x, y),
             App::Terminal => self.term_app_click(x, y),
             _ => Update::none(),
@@ -13020,6 +13111,22 @@ App::Monitor => {
 
     #[cfg(not(feature = "qalc"))]
     fn calc_app_click(&mut self, x: u16, y: u16) -> Update {
+        let _ = (x, y);
+        Update::none()
+    }
+
+    /// 音乐播放器正文点击（ADR-870）：命中交给独立 crate `aui-music` 的 `Music::click`。
+    #[cfg(feature = "music")]
+    fn music_app_click(&mut self, x: u16, y: u16) -> Update {
+        let c = self.content_rect(App::Music);
+        if self.music.click(c, x, y) {
+            return Update::one(c);
+        }
+        Update::none()
+    }
+
+    #[cfg(not(feature = "music"))]
+    fn music_app_click(&mut self, x: u16, y: u16) -> Update {
         let _ = (x, y);
         Update::none()
     }

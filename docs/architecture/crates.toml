@@ -128,6 +128,11 @@ crate.aui-calendar = "aui-calendar"
 # 表达式解析/实时预览/科学函数/进制与分数/RAD-DEG/STO/历史 + 45 键 Qalculate 风格绘制；
 # aui-desktop 用默认开启的 `qalc` feature 可插拔接入（关掉后启动器 tile 7 不打开，正文退化纯底色）。
 crate.aui-qalc = "aui-qalc"
+# **ADR-871**：参考 larevuegeek/rustmusic-desktop 的音乐播放器（独立文件夹 crates/aui-music，no_std、零堆、零 unsafe，只依赖 aui-core）。
+# 曲库/队列/播放状态/歌词/歌单/音频设置 + RustMusic 风格界面（顶栏、侧栏、首页、专辑/艺人/歌单/搜索/设置、播放栏、歌词浮层）；
+# aui-desktop 用默认开启的 `music` feature 可插拔接入（关掉后启动器 tile 9 不打开，正文退化纯底色）。
+# 播放为会话内模拟状态：不接内核声卡、不落盘、封面程序化绘制。
+crate.aui-music = "aui-music"
 crate.aurora-user-auicalc = "aurora-user-auicalc"
 # **ADR-529**：用户态堆的端到端探针。登记 `global_allocator`、
 # 真的 `mmap`、真的 `MiniVec::push`。与其它 `aurora-user-*` 同形，不进宿主 `cargo test`。

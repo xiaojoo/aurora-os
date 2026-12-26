@@ -7,7 +7,7 @@
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "urn:aurora:spdx:7df530e864fcedb4425f3973ed2d511ea412404394306fb4c4b1db67ae6a8484",
+  "documentNamespace": "urn:aurora:spdx:0840af9c055c594e51de410c76ee3fd8e56f892749fbebe56b6871b907da6e83",
   "name": "Aurora OS SBOM",
   "packages": [
     {
@@ -118,6 +118,16 @@
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
       "name": "aui-input",
+      "versionInfo": "0.0.0"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-aui-music",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "workspace",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "name": "aui-music",
       "versionInfo": "0.0.0"
     },
     {

@@ -706,11 +706,16 @@ pub(crate) const MON_CTRL_RADIUS: u16 = 4;
 
 /// 字符串实际墨迹在 16 行 AUI 字形位图中的纵向范围（含抗锯齿边缘）。
 fn text_ink_bounds(s: &str) -> Option<(u16, u16)> {
+    text_ink_bounds_weight(s, FontWeight::Regular)
+}
+
+/// 指定字重的 16 行字形位图墨迹纵向范围（供缩放文字按真实墨迹居中）。
+fn text_ink_bounds_weight(s: &str, weight: FontWeight) -> Option<(u16, u16)> {
     let mut top = 16u16;
     let mut bottom = 0u16;
     let mut any = false;
     for ch in s.chars() {
-        let Some(g) = resolve_glyph(ch, FontWeight::Regular) else {
+        let Some(g) = resolve_glyph(ch, weight) else {
             continue;
         };
         let w = g.width();
@@ -3406,6 +3411,7 @@ fn paint_window<T: PixelTarget>(d: &Desktop, t: &mut T, app: App) {
         App::Photos => paint_photos(d, &mut wct),
         App::Store => paint_store(d, &mut wct),
         App::Calendar => paint_calendar(d, &mut wct),
+        App::Music => paint_music(d, &mut wct),
     }
     // 后置绘制 caption 按钮：对所有应用（含自绘顶部栏的 Files）始终可见且可点击。
     paint_caption_buttons(d, &mut wct, app, focused);
@@ -6261,6 +6267,666 @@ fn paint_calculator<T: PixelTarget>(d: &Desktop, t: &mut T) {
 #[cfg(not(feature = "qalc"))]
 fn paint_calculator<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let c = d.content_rect(App::Calculator);
+    fill_rect(t, c, C_BG2);
+}
+
+// ---------------------------------------------------------------------------
+// 音乐播放器（ADR-870）：独立 crate `aui-music`（RustMusic 风格）的绘制适配器
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "music")]
+use aui_music::{MusicDraw as _, MusicIcon as MusicIc, TextAlign as MusicAlign};
+
+#[cfg(feature = "music")]
+fn music_fill<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_rect(t, r, color);
+    } else {
+        blend_rect(t, r, color);
+    }
+}
+
+#[cfg(feature = "music")]
+fn music_fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_round(t, r, rad, color);
+    } else {
+        blend_round(t, r, rad, color);
+    }
+}
+
+#[cfg(feature = "music")]
+fn music_text<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    s: &str,
+    color: u32,
+    scale: u16,
+    bold: bool,
+    align: aui_music::TextAlign,
+) {
+    if s.is_empty() || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    let weight = if bold {
+        FontWeight::SemiBold
+    } else {
+        FontWeight::Regular
+    };
+    let tw = text_w_weight(s, scale, weight);
+    let x = match align {
+        aui_music::TextAlign::Left => r.origin.x.0,
+        aui_music::TextAlign::Center => r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0.saturating_sub(tw) / 2),
+        aui_music::TextAlign::Right => r.origin.x.0.saturating_add(r.w.0.saturating_sub(tw)),
+    };
+    // scale>1 时墨迹高度按 scale 放大；必须用放大后的墨迹包围盒居中，
+    // 否则放大标题会相对行盒下沉并压到下一行文字（专辑/搜索/设置页副标题）。
+    let y = if let Some((it, ib)) = text_ink_bounds_weight(s, weight) {
+        let ink_h = ib.saturating_sub(it).saturating_add(1).saturating_mul(scale);
+        let pad = r.h.0.saturating_sub(ink_h) / 2;
+        r.origin
+            .y
+            .0
+            .saturating_add(pad)
+            .saturating_sub(it.saturating_mul(scale))
+    } else {
+        let gh = 16u16.saturating_mul(scale);
+        r.origin.y.0.saturating_add(r.h.0.saturating_sub(gh) / 2)
+    };
+    let max_x = r.origin.x.0.saturating_add(r.w.0);
+    draw_text_clipped_weight(t, x, y, s, color, scale, Some(max_x), weight);
+}
+
+#[cfg(feature = "music")]
+fn music_intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.origin.x.0.max(b.origin.x.0);
+    let y0 = a.origin.y.0.max(b.origin.y.0);
+    let x1 = a
+        .origin
+        .x
+        .0
+        .saturating_add(a.w.0)
+        .min(b.origin.x.0.saturating_add(b.w.0));
+    let y1 = a
+        .origin
+        .y
+        .0
+        .saturating_add(a.h.0)
+        .min(b.origin.y.0.saturating_add(b.h.0));
+    if x1 > x0 && y1 > y0 {
+        Some(rect(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+/// 圆/环/三角形/线段在裁剪区内的扫描线填充。
+#[cfg(feature = "music")]
+fn music_span<T: PixelTarget>(
+    t: &mut T,
+    clip: Option<(Rect, u16)>,
+    y: i32,
+    x0: i32,
+    x1: i32,
+    color: u32,
+) {
+    if y < 0 || x1 <= x0 {
+        return;
+    }
+    let (sw, sh) = t.size();
+    let sw = sw.0 as i32;
+    if y >= sh.0 as i32 {
+        return;
+    }
+    let mut a = x0.max(0);
+    let mut b = x1.min(sw);
+    if let Some((c, rad)) = clip {
+        let cy0 = c.origin.y.0 as i32;
+        if y < cy0 || y >= cy0 + c.h.0 as i32 {
+            return;
+        }
+        match row_span(c, norm_rad(c, rad), y as u16) {
+            Some((ca, cb)) => {
+                a = a.max(ca as i32);
+                b = b.min(cb as i32);
+            }
+            None => return,
+        }
+    }
+    if a >= b {
+        return;
+    }
+    let alpha = color >> 24;
+    if alpha == 0 {
+        return;
+    }
+    if alpha == 255 {
+        t.fill_span(y as u16, a as u16, b as u16, color);
+    } else {
+        t.blend_span(y as u16, a as u16, b as u16, color);
+    }
+}
+
+#[cfg(feature = "music")]
+fn music_circle_alpha<T: PixelTarget>(
+    t: &mut T,
+    clip: Option<(Rect, u16)>,
+    cx: i32,
+    cy: i32,
+    r: i32,
+    color: u32,
+) {
+    if r < 0 {
+        return;
+    }
+    let mut dy = -r;
+    while dy <= r {
+        let rr = r * r - dy * dy;
+        let dx = isqrt(rr.max(0) as u32) as i32;
+        music_span(t, clip, cy + dy, cx - dx, cx + dx + 1, color);
+        dy += 1;
+    }
+}
+
+#[cfg(feature = "music")]
+fn music_triangle<T: PixelTarget>(
+    t: &mut T,
+    clip: Option<(Rect, u16)>,
+    ax: i32,
+    ay: i32,
+    bx: i32,
+    by: i32,
+    cx: i32,
+    cy: i32,
+    color: u32,
+) {
+    let ymin = ay.min(by).min(cy);
+    let ymax = ay.max(by).max(cy);
+    let edges = [(ax, ay, bx, by), (bx, by, cx, cy), (cx, cy, ax, ay)];
+    let mut y = ymin;
+    while y <= ymax {
+        let yy = 2 * y + 1;
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
+        for &(x0, y0, x1, y1) in &edges {
+            let y0d = 2 * y0;
+            let y1d = 2 * y1;
+            if (y0d <= yy && yy < y1d) || (y1d <= yy && yy < y0d) {
+                let num = (x1 - x0) as i64 * (yy - y0d) as i64;
+                let den = (y1d - y0d) as i64;
+                let x = x0 as i64 + num / den;
+                let xi = x as i32;
+                lo = lo.min(xi);
+                hi = hi.max(xi + 1);
+            }
+        }
+        if lo < hi {
+            music_span(t, clip, y, lo, hi, color);
+        }
+        y += 1;
+    }
+}
+
+#[cfg(feature = "music")]
+fn music_line<T: PixelTarget>(
+    t: &mut T,
+    clip: Option<(Rect, u16)>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thick: i32,
+    color: u32,
+) {
+    let th = thick.max(1);
+    let pad = th / 2 + 1;
+    let bx0 = x0.min(x1) - pad;
+    let bx1 = x0.max(x1) + pad;
+    let by0 = y0.min(y1) - pad;
+    let by1 = y0.max(y1) + pad;
+    let vx = (x1 - x0) as i64;
+    let vy = (y1 - y0) as i64;
+    let len2 = (vx * vx + vy * vy).max(1);
+    let mut y = by0;
+    while y <= by1 {
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
+        let mut x = bx0;
+        while x <= bx1 {
+            let px = 2 * x + 1 - 2 * x0;
+            let py = 2 * y + 1 - 2 * y0;
+            let dot = px as i64 * vx + py as i64 * vy;
+            let tq = (dot * 4).clamp(0, len2 * 4);
+            let lx = tq * vx / (len2 * 4);
+            let ly = tq * vy / (len2 * 4);
+            let dx = px as i64 - lx;
+            let dy = py as i64 - ly;
+            if dx * dx + dy * dy <= (th as i64) * (th as i64) {
+                lo = lo.min(x);
+                hi = hi.max(x + 1);
+            }
+            x += 1;
+        }
+        if lo < hi {
+            music_span(t, clip, y, lo, hi, color);
+        }
+        y += 1;
+    }
+}
+
+#[cfg(feature = "music")]
+struct MusicCanvas<'a, 't, T: PixelTarget> {
+    d: &'a Desktop,
+    t: &'t mut T,
+    clip: Option<(Rect, u16)>,
+}
+
+#[cfg(feature = "music")]
+impl<T: PixelTarget> MusicCanvas<'_, '_, T> {
+    fn icon_custom(&mut self, r: Rect, icon: MusicIc, color: u32) {
+        let x0 = r.origin.x.0 as i32;
+        let y0 = r.origin.y.0 as i32;
+        let w = r.w.0 as i32;
+        let h = r.h.0 as i32;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let s = w.min(h);
+        let cx = x0 + w / 2;
+        let cy = y0 + h / 2;
+        let px = |v: i32| x0 + (v * s + 12) / 24;
+        let py = |v: i32| y0 + (v * s + 12) / 24;
+        let th = (s / 12).max(1);
+        let rad = |v: i32| (v * s + 12) / 24;
+        match icon {
+            MusicIc::Home => {
+                self.triangle(px(12), py(2), px(2), py(11), px(22), py(11), color);
+                self.fill(
+                    rect(px(4) as u16, py(10) as u16, (px(20) - px(4)) as u16, (py(21) - py(10)) as u16),
+                    color,
+                );
+            }
+            MusicIc::Tracks => {
+                self.circle(px(7), py(18), rad(3), color);
+                self.circle(px(17), py(16), rad(3), color);
+                self.line(px(10), py(18), px(10), py(5), th, color);
+                self.line(px(20), py(16), px(20), py(3), th, color);
+                self.line(px(10), py(5), px(20), py(3), th, color);
+            }
+            MusicIc::Albums => {
+                self.ring(cx, cy, rad(9), th.max(2), color);
+                self.circle(cx, cy, rad(3), color);
+            }
+            MusicIc::Artists => {
+                self.circle(px(12), py(7), rad(4), color);
+                self.fill_round(
+                    rect(px(4) as u16, py(14) as u16, (px(20) - px(4)) as u16, (py(22) - py(14)) as u16),
+                    rad(6) as u16,
+                    color,
+                );
+            }
+            MusicIc::Genres => {
+                self.stroke_round(
+                    rect(px(3) as u16, py(6) as u16, (px(21) - px(3)) as u16, (py(18) - py(6)) as u16),
+                    rad(4) as u16,
+                    th as u16,
+                    color,
+                );
+                self.circle(px(8), py(12), rad(2), color);
+                self.line(px(12), py(12), px(18), py(12), th, color);
+            }
+            MusicIc::Library => {
+                self.fill_round(
+                    rect(px(5) as u16, py(6) as u16, (px(8) - px(5)).max(2) as u16, (py(20) - py(6)) as u16),
+                    rad(1) as u16,
+                    color,
+                );
+                self.fill_round(
+                    rect(px(10) as u16, py(4) as u16, (px(13) - px(10)).max(2) as u16, (py(20) - py(4)) as u16),
+                    rad(1) as u16,
+                    color,
+                );
+                self.line(px(16), py(6), px(20), py(19), th.max(2), color);
+            }
+            MusicIc::Heart | MusicIc::HeartFilled => {
+                let rr = rad(5);
+                self.circle(cx - rad(4), cy - rad(2), rr, color);
+                self.circle(cx + rad(4), cy - rad(2), rr, color);
+                self.triangle(cx - rad(9), cy, cx + rad(9), cy, cx, cy + rad(10), color);
+            }
+            MusicIc::Play => {
+                self.triangle(
+                    cx - rad(5),
+                    cy - rad(8),
+                    cx - rad(5),
+                    cy + rad(8),
+                    cx + rad(8),
+                    cy,
+                    color,
+                );
+            }
+            MusicIc::Pause => {
+                let bw = rad(3).max(2) as u16;
+                self.fill_round(
+                    rect((cx - rad(6)) as u16, (cy - rad(8)) as u16, bw, (rad(8) * 2) as u16),
+                    rad(1) as u16,
+                    color,
+                );
+                self.fill_round(
+                    rect((cx + rad(3)) as u16, (cy - rad(8)) as u16, bw, (rad(8) * 2) as u16),
+                    rad(1) as u16,
+                    color,
+                );
+            }
+            MusicIc::Prev => {
+                self.fill(
+                    rect(
+                        (cx - rad(10)) as u16,
+                        (cy - rad(8)) as u16,
+                        rad(2).max(1) as u16,
+                        (rad(8) * 2) as u16,
+                    ),
+                    color,
+                );
+                self.triangle(
+                    cx + rad(8),
+                    cy - rad(8),
+                    cx + rad(8),
+                    cy + rad(8),
+                    cx - rad(6),
+                    cy,
+                    color,
+                );
+            }
+            MusicIc::Next => {
+                self.triangle(
+                    cx - rad(8),
+                    cy - rad(8),
+                    cx - rad(8),
+                    cy + rad(8),
+                    cx + rad(6),
+                    cy,
+                    color,
+                );
+                self.fill(
+                    rect(
+                        (cx + rad(8)) as u16,
+                        (cy - rad(8)) as u16,
+                        rad(2).max(1) as u16,
+                        (rad(8) * 2) as u16,
+                    ),
+                    color,
+                );
+            }
+            MusicIc::Shuffle => {
+                self.line(px(3), py(7), px(21), py(17), th, color);
+                self.line(px(3), py(17), px(21), py(7), th, color);
+                self.triangle(px(21), py(17), px(15), py(17), px(19), py(12), color);
+                self.triangle(px(21), py(7), px(15), py(7), px(19), py(12), color);
+            }
+            MusicIc::Repeat | MusicIc::RepeatOne => {
+                self.ring(cx, cy, rad(8), th, color);
+                self.triangle(px(17), py(2), px(22), py(5), px(17), py(9), color);
+                if matches!(icon, MusicIc::RepeatOne) {
+                    self.text(
+                        rect(
+                            (cx - rad(5)) as u16,
+                            (cy - rad(7)) as u16,
+                            (rad(10) * 2) as u16,
+                            rad(14) as u16,
+                        ),
+                        "1",
+                        color,
+                        1,
+                        true,
+                        MusicAlign::Center,
+                    );
+                }
+            }
+            MusicIc::Lyrics => {
+                self.stroke_round(
+                    rect(px(3) as u16, py(4) as u16, (px(21) - px(3)) as u16, (py(17) - py(4)) as u16),
+                    rad(4) as u16,
+                    th as u16,
+                    color,
+                );
+                self.fill(
+                    rect(px(7) as u16, py(8) as u16, (px(17) - px(7)) as u16, th.max(1) as u16),
+                    color,
+                );
+                self.fill(
+                    rect(px(7) as u16, py(12) as u16, (px(14) - px(7)) as u16, th.max(1) as u16),
+                    color,
+                );
+                self.triangle(px(8), py(16), px(14), py(16), px(8), py(21), color);
+            }
+            MusicIc::Queue => {
+                self.fill(
+                    rect(px(3) as u16, py(6) as u16, (px(15) - px(3)) as u16, th.max(1) as u16),
+                    color,
+                );
+                self.fill(
+                    rect(px(3) as u16, py(11) as u16, (px(15) - px(3)) as u16, th.max(1) as u16),
+                    color,
+                );
+                self.fill(
+                    rect(px(3) as u16, py(16) as u16, (px(15) - px(3)) as u16, th.max(1) as u16),
+                    color,
+                );
+                self.triangle(px(17), py(6), px(17), py(15), px(22), py(10), color);
+            }
+            MusicIc::Sparkle => {
+                let rr = rad(9);
+                self.triangle(cx, cy - rr, cx - rad(3), cy, cx + rad(3), cy, color);
+                self.triangle(cx, cy + rr, cx - rad(3), cy, cx + rad(3), cy, color);
+                self.triangle(cx - rr, cy, cx, cy - rad(3), cx, cy + rad(3), color);
+                self.triangle(cx + rr, cy, cx, cy - rad(3), cx, cy + rad(3), color);
+            }
+            MusicIc::Clock => {
+                self.ring(cx, cy, rad(9), th.max(2), color);
+                self.line(cx, cy, cx, cy - rad(5), th, color);
+                self.line(cx, cy, cx + rad(4), cy, th, color);
+            }
+            MusicIc::Device => {
+                self.stroke_round(
+                    rect(px(3) as u16, py(6) as u16, (px(21) - px(3)) as u16, (py(18) - py(6)) as u16),
+                    rad(4) as u16,
+                    th as u16,
+                    color,
+                );
+                self.circle(px(9), py(12), rad(2), color);
+                self.circle(px(15), py(12), rad(2), color);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "music")]
+impl<T: PixelTarget> aui_music::MusicDraw for MusicCanvas<'_, '_, T> {
+    fn fill(&mut self, r: Rect, color: u32) {
+        match self.clip {
+            Some((clip, rad)) => {
+                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+                music_fill(&mut t, r, color);
+            }
+            None => music_fill(&mut *self.t, r, color),
+        }
+    }
+
+    fn fill_round(&mut self, r: Rect, radius: u16, color: u32) {
+        match self.clip {
+            Some((clip, rad)) => {
+                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+                music_fill_round(&mut t, r, radius, color);
+            }
+            None => music_fill_round(&mut *self.t, r, radius, color),
+        }
+    }
+
+    fn stroke_round(&mut self, r: Rect, radius: u16, thickness: u16, color: u32) {
+        let blend = (color >> 24) != 0xFF;
+        match self.clip {
+            Some((clip, rad)) => {
+                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+                stroke_round(&mut t, r, radius, thickness, color, blend);
+            }
+            None => stroke_round(&mut *self.t, r, radius, thickness, color, blend),
+        }
+    }
+
+    fn circle(&mut self, cx: i32, cy: i32, r: i32, color: u32) {
+        if cx < 0 || cy < 0 || r < 0 || (color >> 24) != 0xFF {
+            music_circle_alpha(&mut *self.t, self.clip, cx, cy, r, color);
+            return;
+        }
+        match self.clip {
+            Some((clip, rad)) => {
+                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+                fill_circle(&mut t, cx as u16, cy as u16, r as u16, color);
+            }
+            None => fill_circle(&mut *self.t, cx as u16, cy as u16, r as u16, color),
+        }
+    }
+
+    fn ring(&mut self, cx: i32, cy: i32, r: i32, thickness: i32, color: u32) {
+        if cx < 0 || cy < 0 || r <= 0 || thickness <= 0 || (color >> 24) != 0xFF {
+            music_circle_alpha(&mut *self.t, self.clip, cx, cy, r, color);
+            return;
+        }
+        match self.clip {
+            Some((clip, rad)) => {
+                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+                stroke_circle(
+                    &mut t,
+                    cx as u16,
+                    cy as u16,
+                    r as u16,
+                    thickness as u16,
+                    color,
+                );
+            }
+            None => stroke_circle(
+                &mut *self.t,
+                cx as u16,
+                cy as u16,
+                r as u16,
+                thickness as u16,
+                color,
+            ),
+        }
+    }
+
+    fn triangle(&mut self, ax: i32, ay: i32, bx: i32, by: i32, cx: i32, cy: i32, color: u32) {
+        music_triangle(&mut *self.t, self.clip, ax, ay, bx, by, cx, cy, color);
+    }
+
+    fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, color: u32) {
+        music_line(&mut *self.t, self.clip, x0, y0, x1, y1, thickness, color);
+    }
+
+    fn text(
+        &mut self,
+        r: Rect,
+        s: &str,
+        color: u32,
+        scale: u16,
+        bold: bool,
+        align: aui_music::TextAlign,
+    ) {
+        match self.clip {
+            Some((clip, rad)) => {
+                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+                music_text(&mut t, r, s, color, scale, bold, align);
+            }
+            None => music_text(&mut *self.t, r, s, color, scale, bold, align),
+        }
+    }
+
+    fn text_width(&self, s: &str, scale: u16, bold: bool) -> u16 {
+        let weight = if bold {
+            FontWeight::SemiBold
+        } else {
+            FontWeight::Regular
+        };
+        text_w_weight(s, scale, weight)
+    }
+
+    fn icon(&mut self, r: Rect, icon: aui_music::MusicIcon, color: u32) {
+        let mapped = match icon {
+            MusicIc::Search => Some(Icon::Search),
+            MusicIc::Back => Some(Icon::Back),
+            MusicIc::Gear => Some(Icon::Gear),
+            MusicIc::Music => Some(Icon::Music),
+            MusicIc::Folder => Some(Icon::Folder),
+            MusicIc::Volume => Some(Icon::Volume),
+            MusicIc::Plus => Some(Icon::Plus),
+            MusicIc::Check => Some(Icon::Check),
+            MusicIc::Close => Some(Icon::CloseGlyph),
+            _ => None,
+        };
+        if let Some(ic) = mapped {
+            match self.clip {
+                Some((clip, rad)) => {
+                    let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+                    draw_icon(&mut t, r, ic, color, false);
+                }
+                None => draw_icon(&mut *self.t, r, ic, color, false),
+            }
+            return;
+        }
+        self.icon_custom(r, icon, color);
+    }
+
+    fn set_clip(&mut self, clip: Rect) {
+        self.clip = Some((clip, 0));
+    }
+
+    fn set_clip_round(&mut self, clip: Rect, radius: u16) {
+        self.clip = Some((clip, radius));
+    }
+
+    fn clear_clip(&mut self) {
+        self.clip = None;
+    }
+
+    fn clickable(&mut self, r: Rect) {
+        let vis = match self.clip {
+            Some((c, _)) => music_intersect(r, c),
+            None => Some(r),
+        };
+        if let Some(r) = vis {
+            self.d.note_window_clickable(App::Music, r);
+        }
+    }
+}
+
+#[cfg(feature = "music")]
+fn paint_music<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Music);
+    let mut canvas = MusicCanvas {
+        d,
+        t,
+        clip: None,
+    };
+    aui_music::paint(&mut canvas, &d.music, c, Some(d.ptr));
+}
+
+#[cfg(not(feature = "music"))]
+fn paint_music<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Music);
     fill_rect(t, c, C_BG2);
 }
 

@@ -48,6 +48,8 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             "aui-calendar",
             # ADR-868：Qalculate! GTK 风格计算器包 `aui-qalc`（30 条引擎/UI 用例）。
             "aui-qalc",
+            # ADR-871：RustMusic 风格音乐播放器包 `aui-music`（27 条模型/UI 用例）。
+            "aui-music",
 
             "aurora-user-runtime")
 

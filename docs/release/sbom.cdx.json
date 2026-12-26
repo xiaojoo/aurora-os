@@ -211,6 +211,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-music@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aui-music",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-qalc@0.0.0",
       "externalReferences": [
         {
@@ -1948,7 +1967,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:7df530e8-64fc-5db4-825f-3973ed2d511e",
+  "serialNumber": "urn:uuid:0840af9c-055c-594e-91de-410c76ee3fd8",
   "specVersion": "1.6",
   "version": 1
 }

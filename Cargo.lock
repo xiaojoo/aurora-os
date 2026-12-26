@@ -56,6 +56,7 @@ dependencies = [
  "aui-calendar",
  "aui-core",
  "aui-editor",
+ "aui-music",
  "aui-qalc",
  "aui-render",
  "aui-shell",
@@ -89,6 +90,13 @@ dependencies = [
 
 [[package]]
 name = "aui-input"
+version = "0.0.0"
+dependencies = [
+ "aui-core",
+]
+
+[[package]]
+name = "aui-music"
 version = "0.0.0"
 dependencies = [
  "aui-core",

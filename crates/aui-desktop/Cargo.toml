@@ -9,10 +9,11 @@ publish = false
 path = "src/lib.rs"
 
 [features]
-default = ["store", "calendar", "qalc"]
+default = ["store", "calendar", "qalc", "music"]
 store = ["dep:aui-store"]
 calendar = ["dep:aui-calendar"]
 qalc = ["dep:aui-qalc"]
+music = ["dep:aui-music"]
 
 [dependencies]
 aui-core = { path = "../aui-core" }
@@ -24,6 +25,7 @@ aui-editor = { path = "../aui-editor" }
 aui-store = { path = "../aui-store", optional = true }
 aui-calendar = { path = "../aui-calendar", optional = true }
 aui-qalc = { path = "../aui-qalc", optional = true }
+aui-music = { path = "../aui-music", optional = true }
 
 [lints]
 workspace = true
