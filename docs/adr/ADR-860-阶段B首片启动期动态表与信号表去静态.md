@@ -159,3 +159,8 @@
    未对齐/越界切片返回空、清零可见性；本轮因共享工作区 BASELINE host_tests 已 +1 未提交而主动避开。
 3. **容量硬上限仍为 2048**（`MAX_TASKS × MAX_CPUS`）；超出时接口仍静默返回 `None`/`false`/`0`，
    没有告警计数；若未来要突破 2048，需连同调度槽位设计一起改。
+
+## 补记（2026-12-26，阶段 B 第二片 ADR-861）
+
+- `memory/dyntable.rs` 已提升为 crate 根环外叶模块 `kernel/src/dyntable.rs`（`time/timer` 第二个使用者；避免新增 `time->memory` 环内边），框架新增 `BootSlice<T>` 锁保护普通结构体槽视图（+1 处 U2：`dyntable` U2 3→4，总计 674→675、U2 162→163）；本文正文中的路径/数字为 B1 当时的实测，现状以 ADR-861 与 `unsafe-whitelist.toml` 为准。
+- 定时器表去静态已在 ADR-861 实施；阶段 B 余项（等待队列表、per-CPU 页帧缓存、大对象分配、宿主单测）仍未做。

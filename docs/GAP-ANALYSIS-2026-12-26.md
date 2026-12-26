@@ -35,7 +35,7 @@
    命中且两处都是监控显示用的线程名 `kworker-*`/`kthread-<cpu>`，`workqueue` / `\brcu\b` / `hrtimer` 在 `kernel/src`（不含 ktests）0 命中）。
 3. **容量与表结构**：大量静态表按「接缝」定尺——`MAX_VMOS=16`、`MAX_VMO_PAGES=16`
    （`kernel/src/memory/vmo.rs:36-37`）、`PAGE_CACHE_MAX=24`（`kernel/src/filesystem/vfs_ro.rs:2551`）、
-   `MAX_TIMERS=128`（`kernel/src/time/timer.rs:40`）、`MAX_WAIT_QUEUES=16` × `MAX_WAITERS=16`
+   ~~`MAX_TIMERS=128`~~（ADR-861 已删除，定时器表改为启动期动态表，容量 = `MAX_TASKS_TOTAL`=2048）、`MAX_WAIT_QUEUES=16` × `MAX_WAITERS=16`
    （`kernel/src/sync/mod.rs:208-209`）、`MAX_SOCKETS=256`（`kernel/src/network/socket.rs:31`）、
    `MAX_PIPES=16`（`kernel/src/capability/pipe.rs:6`）、`MAX_EVENTS=64`（`kernel/src/capability/event.rs:30`）。
    这些不是「再改大一点」就完事（AGENTS「栈数组不许跟容量走」的两次实测），而是要换成**动态表 + 内核堆/页分配**。
@@ -55,6 +55,7 @@
 **同日补记（ADR-860，阶段 B 首片）**：此接缝已修——信号表改为启动期动态表 `BootTable`，
 容量 = `sched::MAX_TASKS_TOTAL`（2048，548,864 B = 134 页），`MAX_SIG_TASKS` 常量与
 `capacity-baseline.toml` 对应条目已删除；`t_signal_roundtrip` 的 H 格覆盖 96/2047/越界 2048。
+**同日补记（ADR-861，阶段 B 第二片）**：`dyntable` 提升为 crate 根环外叶模块（`time/timer` 第二个使用者不新增 `time->memory` 环内边），新增锁保护普通结构体槽视图 `BootSlice<T>`；定时器表删除 `MAX_TIMERS=128`，改为启动期动态表（2048 槽 × 24 B = 49,152 B = 12 页），`on_tick` 改固定 16 条分批不按容量开栈数组；`capacity-baseline.toml` 对应条目删除。
 
 ---
 
@@ -64,11 +65,11 @@
 |---|---|---|---|---|
 | P0 | P0-1 | Linux ABI personality L0–L4 | 方向已裁决，代码全未实现 | ADR-763 |
 | P0 | P0-2 | 内存分配基座 | 逐帧线性 first-fit；堆 ≤ 2 KiB 8 档；16 页 VMO | 待立 |
-| P0 | P0-3 | 内核线程与延迟工作 | 无 kthread/workqueue/hrtimer；定时器 128 静态槽 | 待立 |
+| P0 | P0-3 | 内核线程与延迟工作 | 无 kthread/workqueue/hrtimer；定时器表已动态化（ADR-861），仍无 hrtimer | 待立（定时器表见 ADR-861） |
 | P0 | P0-4 | VFS 名字操作与 inode 元数据 | 内核缺 rename/truncate/mkdir；inode 无 mode/uid/gid | 待立 |
 | P0 | P0-5 | 事件与阻塞原语 | 无 futex/ioctl/epoll/poll/select；无 EINTR | 待立 |
 | P0 | P0-6 | 信号补全 | mask 已接入投递（ADR-858 首片）；缺默认动作/EINTR/kill 走信号/SIGCHLD | ADR-858 |
-| P1 | P1-1 | 调度与 SMP | 轮转 + 无迁移（信号表 2048 槽已动态化，ADR-860） | 待立（信号表见 ADR-860） |
+| P1 | P1-1 | 调度与 SMP | 轮转 + 无迁移（信号表 2048 槽已动态化 ADR-860；定时器表 2048 槽已动态化 ADR-861） | 待立（信号表 ADR-860、定时器表 ADR-861） |
 | P1 | P1-2 | 网络补全 | 无 socket options / 路由 / loopback / AF_UNIX；cc 多段判据缺 | 待立 |
 | P1 | P1-3 | 权限与安全 | 无文件 DAC / seccomp / LSM / 审计 | 待立 |
 | P1 | P1-4 | 设备模型 | 无 USB 类驱动 / GPU / IOMMU / 电源管理 | 待立 |
@@ -111,7 +112,7 @@
 | 信号屏蔽字 | ADR-858 首片：`take_pending` 只在 `pending & !mask & !UNBLOCKABLE` 里取最低位；屏蔽位留在 pending，解除后再投（`sched/signal.rs`）；SIGKILL/SIGSTOP 位不看屏蔽字 | `rt_sigprocmask` 语义 | **已生效（本轮）** |
 | 信号默认动作 | `raise()` 对无 handler 的信号直接丢弃并计数（`sched/signal.rs raise`） | 默认动作表（终止/忽略/停/继续/核心转储） | 缺；**没有 SIGCHLD 通知** |
 | 信号 kill 路径 | `SIGKILL`/`SIGSTOP` 不可捕获；`PROCESS_KILL=18`/`PROC_KILL_BY_PID=29` 直接杀，不经过信号 | kill/tgkill → 信号 | 已知语义偏离（ADR-177 记录，改动需新 ADR） |
-| 信号表接缝 | **已修（ADR-860，2026-12-26）**：`MAX_SIG_TASKS=96` 与容量基线条目删除；信号表改为启动期动态表（`BootTable`），容量 = `MAX_TASKS_TOTAL`=2048，548,864 B = 134 页；`t_signal_roundtrip` H 格覆盖 96/2047/越界 2048 | 按 task_struct 内嵌、随进程数动态 | 已收口（阶段 B 首片）；容量上限仍 2048 |
+| 信号表接缝 | **已修（ADR-860，2026-12-26）**：`MAX_SIG_TASKS=96` 与容量基线条目删除；信号表改为启动期动态表（`BootTable`），容量 = `MAX_TASKS_TOTAL`=2048，548,864 B = 134 页；`t_signal_roundtrip` H 格覆盖 96/2047/越界 2048；ADR-861 将框架提升为 crate 根叶模块 `dyntable` | 按 task_struct 内嵌、随进程数动态 | 已收口（阶段 B 首片/B2 框架）；容量上限仍 2048 |
 
 ### 2.3 内存管理
 
@@ -188,7 +189,7 @@
 |---|---|---|---|
 | 内核线程/工作队列 | `workqueue` 0 命中；`kthread` 只在 `taskmon.rs` 2 处；无内核线程产品抽象 | kthread/workqueue/tasklet/softirq | 缺（后台工作今天靠任务上下文或探针） |
 | RCU | 0 命中 | RCU | 缺 |
-| 定时器 | `MAX_TIMERS=128`、`MAX_BOTTOM=32`（`time/timer.rs:40,262`） | timer wheel + hrtimer | 静态 128 槽；无 hrtimer（`hrtimer` 0 命中） |
+| 定时器 | `MAX_BOTTOM=32`（`MAX_TIMERS=128` 已删，ADR-861） | timer wheel + hrtimer | 动态 2048 槽（容量 = `MAX_TASKS_TOTAL`，`timer: 动态表 槽=2048 字节=49152 页=12`）；无 hrtimer（`hrtimer` 0 命中） |
 | 时钟 | TSC/pvclock（`kvm-pvclock-probe` 已交付，ADR-304）、RTC 世纪/epoch 探测（ADR-307） | clocksource/clocksource watchdog/RTC | 基本时钟源有；无 timerfd/clock_gettime 族（自有 32 `CLOCK_UPTIME`） |
 | 异步块 I/O | ADR-259 租约状态机 + 三驱动异步 + ring3 完成通知 broker（AGENTS 已交付） | blk-mq/io_uring | 代码侧闭环，真机未验证 |
 | 模块加载 | `ebpf` 0 命中；无内核模块加载（`MAX_MODULES=64` 是 `resource/mod.rs` 的资源记账模块，不是可加载模块） | modules/kprobes/eBPF | 缺 |
@@ -226,9 +227,11 @@
 2. **阶段 B（P0-2 + P1-1 表动态化）内存基座**：per-CPU 页帧缓存 + 大对象分配/内核堆扩展 + 动态表框架；
    先把信号表（96 → 随 `MAX_TASKS_TOTAL`）、定时器表、等待队列表换成动态/扩容；
    退出判据：分配器独立宿主单测 + 新负样本 + `capacity-baseline.toml` 双向对账绿 + ktests 过。
-   **进展（ADR-860，阶段 B 首片）**：动态表框架 `memory/dyntable.rs`（`BootTable`）+ 信号表去静态已完成
-   （2048 槽、134 页，`MAX_SIG_TASKS` 与容量基线条目删除）；余项（per-CPU 页帧缓存/空闲链表、大对象分配、
-   定时器表与等待队列表去静态、新分配器宿主单测）未做，阶段 B 退出判据尚未达成。
+   **进展（ADR-860，阶段 B 首片）**：动态表框架（首版 `memory/dyntable.rs`，ADR-861 提升为 crate 根叶模块 `kernel/src/dyntable.rs`）+ 信号表去静态已完成
+   （2048 槽、134 页，`MAX_SIG_TASKS` 与容量基线条目删除）。
+   **进展（ADR-861，阶段 B 第二片 B2）**：`BootSlice<T>` 锁保护普通结构体槽视图 + 定时器表去静态已完成
+   （2048 槽、49,152 B = 12 页，`MAX_TIMERS` 与容量基线条目删除，`t_timer` 容量格与变异证红）。
+   余项（per-CPU 页帧缓存/空闲链表、大对象分配、等待队列表去静态、新分配器宿主单测、`BootTable`/`BootSlice` 宿主单测）未做，阶段 B 退出判据尚未达成。
 3. **阶段 C（P0-6 余项）信号与阻塞语义**：默认动作表、kill 走信号（`SIGKILL`/`SIGSTOP` 不可屏蔽/捕获）、
    `EINTR`、`SIGCHLD`/wait 语义。**改动 ADR-177 已定语义，先写 ADR 裁决。**
 4. **阶段 D（P0-1，ADR-763）Linux ABI L0–L3**：personality 分派 + Linux 号表/翻译层 + 初始栈 auxv；
@@ -255,3 +258,7 @@
   `--features handles` 单档（PASS(33)，ELF `169bc497737e…`，ktests 173/173，H 格全真，`build/run-275422.log`/`run-275424.log`）；
   变异 `slots()→min(96)` FAIL(35)、H 格 `96号=false 2047号=false 越界拒=true`、ktests 172/173（`build/run-275423.log`）；
   整链 `test`、其它特性档、Miri、fuzz、`BootTable` 独立宿主单测与多核信号并发压力仍未验证；阶段 B 余项未做。
+- **2026-12-26 补记（阶段 B 第二片 ADR-861）**：默认档构建通过；`check` **56/56、退出 0**（`build/check-861-c.log`；中间 `check-861-b.log` 的 4 项红全部来自并行会话当时未落定的 `aui-store`/`BASELINE`，并行补齐后转绿）；
+  handles 档 `PASS(33)`、ELF `f9a00de939b4…`、ktests 173/173、`timer: 动态表 槽=2048 字节=49152 页=12`、`容量=true`（`build/run-275425.log`）；
+  变异（`add` 槽截到 128）`FAIL(35)`、`表满=false 容量=true`、t_timer 红（`build/run-275426.log`），还原复绿同 ELF（`build/run-275428.log`）；
+  整链 `test`、其它特性档、Miri/fuzz、等待队列表去静态、per-CPU 页帧缓存、新分配器与 `BootTable`/`BootSlice` 宿主单测仍未验证/未做。

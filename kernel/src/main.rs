@@ -43,6 +43,8 @@ mod diag;
 mod capture;
 mod display;
 mod driver;
+/// ADR-861：启动期动态表框架提升为 crate 根环外叶模块（once/percpu/scratch 同律）。
+mod dyntable;
 mod filesystem;
 mod input;
 mod instructions;
@@ -648,6 +650,22 @@ fn stage_memory() {
     if !signal_ready {
         crate::log_fatal!("signal::init 引导失败（信号表连续页分不出）");
         exit::boot_invalid("signal table init failed");
+    }
+    // ADR-861：定时器表从 `.bss` 静态 `[Slot; 128]` 改为启动期动态表（容量 = 任务槽上界，
+    // 与信号表同一来源）。等待路径每个阻塞任务至多挂一条定时器，故容量下界就是任务槽上界。
+    // 分配在 integration 侧、清零发布在 timer::init；失败 boot-invalid，绝不空表继续跑。
+    let timer_cap = crate::sched::MAX_TASKS_TOTAL;
+    let timer_bytes = crate::time::timer::table_bytes(timer_cap).unwrap_or(0);
+    let timer_pages = timer_bytes.div_ceil(crate::mm::PAGE);
+    let timer_min = crate::mm::image_phys_end().unwrap_or_else(|| crate::mm::max_phys() / 2);
+    let timer_ready = timer_pages > 0
+        && match crate::mm::alloc_boot_contig(timer_pages, timer_min) {
+            Ok(va) => crate::time::timer::init(timer_cap, va),
+            Err(_) => false,
+        };
+    if !timer_ready {
+        crate::log_fatal!("timer::init 引导失败（定时器表连续页分不出）");
+        exit::boot_invalid("timer table init failed");
     }
     // P1b：FrameInfo 已接管分配/释放（位图退化为引导期临时量）。引导期那次的逐帧对账
     // 已在 P1a 证红；接管后的正确性由 ktest 等价判据与 fault-double-free 链盯，不再拿

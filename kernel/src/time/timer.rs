@@ -27,17 +27,20 @@
 //!
 //! 回调要在**中断上下文**里跑，而中断上下文里能做的事极其有限（不分配、不阻塞、不取
 //! 可能被别人持有的锁）。把「到点」和「做什么」分开，让调用方在**安全上下文**里处理。
+//!
+//! ## 表是启动期动态表（ADR-861，阶段 B 第二片）
+//!
+//! 原先是 `.bss` 里写死 `MAX_TIMERS = 128` 的静态 `[Slot; 128]`。现在槽数由
+//! `main.rs::stage_memory` 在引导期传入 `sched::MAX_TASKS_TOTAL`（2048）：
+//! `table_bytes(cap)` 算布局，`init(cap, va)` 用 `crate::dyntable::BootTable` 清零并发布
+//! 连续页，锁内持有 `BootSlice<Slot>` 视图。等待路径（`wait_while_until`）每个阻塞任务
+//! 最多挂一条定时器，因此容量下界就是任务槽上界；满了 `add` 仍回 `None` 并记 `refused`。
+//! `dyntable` 是 crate 根环外叶模块（ADR-861），本模块不引用 `memory`。
 #![forbid(unsafe_code)]
 
-/// 定时器槽数（ADR-201）。
-///
-/// ## 为什么是 128
-///
-/// 每条 `Timer` 约 24 字节 ⇒ 128 条 = **3 KiB**，进 `.bss` 可忽略。
-///
-/// 需求侧：TCP 重传队列（每连接至多 1 条）+ USB 传输超时（每端点 1 条）+ 块层超时。
-/// 128 覆盖「几十条连接同时重传」这个量级；不够时 `add` 回 `None`（不静默丢弃）。
-pub const MAX_TIMERS: usize = 128;
+/// 定时器槽数不再写死常量（ADR-861）：容量由 `init(cap, va)` 在启动期传入。
+/// 旧注释「128 x ~24 B = 3 KiB，进 .bss 可忽略」留作历史对照；今天 2048 槽约 64 KiB，
+/// 走 `MOD_BOOT` 连续页，不推高 `.bss` / 镜像布局。
 
 /// 定时器在做什么（ADR-201）。
 ///
@@ -105,23 +108,82 @@ const SLOT_EMPTY: Slot = Slot {
     expired: false,
 };
 
+/// 锁保护的表本体：槽视图指向启动期动态表的连续页（ADR-861）。
+///
+/// 全零位型对本结构合法：`used=false`、`expired=false`、`Kind` 的 0 号变体是合法枚举值
+/// （未使用的槽不会被解引用读 `kind`），`token`/`deadline_us` 为 0。
 struct Table {
-    slots: [Slot; MAX_TIMERS],
+    slots: crate::dyntable::BootSlice<Slot>,
     /// 累计统计（判据用）。
     added: u32,
     fired: u32,
     refused: u32,
 }
 
-/// 定时器表与它的锁**同体**（ADR-760）：不拿 `RANK_TIMER(6)` 就碰不到这 128 条 `Slot`。
+/// 动态槽区的引导期发布器（ADR-861）：与 `signal.rs` 同用 `dyntable::BootTable`。
+static STORAGE: crate::dyntable::BootTable = crate::dyntable::BootTable::empty();
+
+/// 定时器表与它的锁**同体**（ADR-760）：不拿 `RANK_TIMER(6)` 就碰不到这些 `Slot`。
 ///
 /// **必须 `new_isr_taken`**（ADR-081 决策 2）：`RANK_TIMER(6)` 按约定在中断上下文里取。
 /// 标成「从不在中断里取」会让等它时开窗 —— 而等它的可能正是中断，那就自死锁。
 /// 这是 `check-fat32-ports` 抓出来的，不是我看出来的。
 static TABLE: crate::sync::IrqSpinLock<Table> = crate::sync::IrqSpinLock::new_isr_taken(
     crate::sync::RANK_TIMER,
-    Table { slots: [SLOT_EMPTY; MAX_TIMERS], added: 0, fired: 0, refused: 0 },
+    Table { slots: crate::dyntable::BootSlice::empty(), added: 0, fired: 0, refused: 0 },
 );
+
+/// 给定容量的槽区字节数；`cap == 0` 或溢出返回 `None`（ADR-861，供 `main.rs` 算页数）。
+pub fn table_bytes(cap: usize) -> Option<usize> {
+    if cap == 0 {
+        return None;
+    }
+    cap.checked_mul(core::mem::size_of::<Slot>())
+}
+
+/// 引导期初始化定时器表（ADR-861）：清零并发布 `va` 起的连续页为 `cap` 个槽。
+///
+/// 只在 `main.rs::stage_memory`（尚无任务/中断读者）调用一次；`cap == 0`、`cap` 超出
+/// `u16` 槽号（> 65536）、`va == 0` 或重复初始化都返回 `false` 且不改表状态。
+pub fn init(cap: usize, va: u64) -> bool {
+    // 槽号用 u16 返回：下标必须落在 0..=u16::MAX。
+    if cap == 0 || cap > u16::MAX as usize + 1 {
+        return false;
+    }
+    let Some(bytes) = table_bytes(cap) else {
+        return false;
+    };
+    if !STORAGE.adopt(va, bytes) {
+        return false;
+    }
+    let view = STORAGE.plain::<Slot>(0, cap);
+    if view.len() != cap {
+        return false;
+    }
+    {
+        let mut g = TABLE.lock();
+        let t = g.get();
+        if !t.slots.is_empty() {
+            return false;
+        }
+        t.slots = view;
+    }
+    // 页大小固定 4 KiB；这里不引用 memory::PAGE（time 不新增到 memory 的环内边）。
+    crate::log_info!(
+        "timer: 动态表 槽={} 字节={} 页={} base={:#x}",
+        cap,
+        bytes,
+        bytes.div_ceil(4096),
+        va
+    );
+    true
+}
+
+/// 当前定时器表槽数（判据用）；未初始化时 0。
+pub fn capacity() -> usize {
+    let mut g = TABLE.lock();
+    g.get().slots.len()
+}
 
 /// **登记一个定时器**（ADR-201）。
 ///
@@ -131,10 +193,11 @@ static TABLE: crate::sync::IrqSpinLock<Table> = crate::sync::IrqSpinLock::new_is
 pub fn add(kind: Kind, token: u64, deadline_us: u64) -> Option<u16> {
     let mut g = TABLE.lock();
     let t = g.get();
-    let idx = t.slots.iter().position(|s| !s.used);
+    let slots = t.slots.as_mut_slice();
+    let idx = slots.iter().position(|s| !s.used);
     match idx {
         Some(i) => {
-            t.slots[i] = Slot { used: true, kind, token, deadline_us, expired: false };
+            slots[i] = Slot { used: true, kind, token, deadline_us, expired: false };
             t.added += 1;
             Some(i as u16)
         }
@@ -156,7 +219,7 @@ pub fn add(kind: Kind, token: u64, deadline_us: u64) -> Option<u16> {
 pub fn cancel(slot: u16) -> bool {
     let mut g = TABLE.lock();
     let t = g.get();
-    match t.slots.get_mut(slot as usize) {
+    match t.slots.as_mut_slice().get_mut(slot as usize) {
         Some(s) if s.used => {
             *s = SLOT_EMPTY;
             true
@@ -175,7 +238,7 @@ pub fn advance(now_us: u64) -> usize {
     let mut g = TABLE.lock();
     let t = g.get();
     let mut n = 0usize;
-    for s in t.slots.iter_mut() {
+    for s in t.slots.as_mut_slice().iter_mut() {
         if s.used && !s.expired && now_us >= s.deadline_us {
             s.expired = true;
             n += 1;
@@ -193,7 +256,7 @@ pub fn expire(out: &mut [Token]) -> usize {
     let mut g = TABLE.lock();
     let t = g.get();
     let mut n = 0usize;
-    for s in t.slots.iter_mut() {
+    for s in t.slots.as_mut_slice().iter_mut() {
         if n >= out.len() {
             break;
         }
@@ -215,7 +278,7 @@ pub fn expire(out: &mut [Token]) -> usize {
 pub fn pending() -> usize {
     let mut g = TABLE.lock();
     let t = g.get();
-    t.slots.iter().filter(|s| s.used).count()
+    t.slots.as_mut_slice().iter().filter(|s| s.used).count()
 }
 
 /// `(登记, 到期, 拒收)` 累计计数（判据用）。
@@ -229,7 +292,7 @@ pub fn stats() -> (u32, u32, u32) {
 pub fn clear() {
     let mut g = TABLE.lock();
     let t = g.get();
-    for s in t.slots.iter_mut() {
+    for s in t.slots.as_mut_slice().iter_mut() {
         *s = SLOT_EMPTY;
     }
     t.added = 0;
@@ -370,15 +433,25 @@ pub fn on_tick() -> usize {
     if n == 0 {
         return 0;
     }
-    // 取走并投递（一次最多 `MAX_TIMERS` 条）
-    let mut out = [Token { kind: Kind::Generic, token: 0, deadline_us: 0, late_us: 0 }; MAX_TIMERS];
-    let got = expire(&mut out[..n]);
+    // 取走并投递：容量不再是编译期常量（ADR-861，2048 槽），不能按容量开栈数组
+    // （AGENTS「栈数组不许跟容量走」）。按固定小批循环 `expire`，直到取空为止；
+    // 下半部队列只有 `MAX_BOTTOM - 1` 个可用位，满了 `post` 已经记 `dropped`。
+    let mut out = [Token { kind: Kind::Generic, token: 0, deadline_us: 0, late_us: 0 }; 16];
     let mut posted = 0usize;
-    for i in 0..got {
-        if post(out[i].kind, out[i].token) {
-            posted += 1;
+    loop {
+        let got = expire(&mut out);
+        if got == 0 {
+            break;
         }
-        // 满了：`post` 已经记了 `dropped`，这里不重复计
+        for i in 0..got {
+            if post(out[i].kind, out[i].token) {
+                posted += 1;
+            }
+            // 满了：`post` 已经记了 `dropped`，这里不重复计
+        }
+        if got < out.len() {
+            break;
+        }
     }
     posted
 }

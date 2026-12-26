@@ -1,10 +1,10 @@
-//! 内存层。`mm` / `heap` / `vmo` / `sysinfo` / `dyntable` 在这一层。
+//! 内存层。`mm` / `heap` / `vmo` / `sysinfo` 在这一层。
 //!
-//! 五者的共同点：它们都只回答"这块内存归谁"，不回答"哪个设备在用"。
+//! 四者的共同点：它们都只回答"这块内存归谁"，不回答"哪个设备在用"。
 //! `sysinfo` 放这里而不是 `diagnostics`：它读的是 `mm` 的页账，属于本层的出口。
-//! `dyntable` 是 ADR-860 的启动期动态表框架：容量由调用方在引导期传入，不再写死 `MAX_*`。
+//! 启动期动态表框架 `dyntable` 已提升为 crate 根叶模块（ADR-861）：`time/timer`
+//! 也要用它，留在 `memory` 下会造出 `time -> memory` 环内新边（ADR-044 棘轮）。
 
-pub(crate) mod dyntable;
 pub(crate) mod heap;
 pub(crate) mod mm;
 pub(crate) mod sysinfo;

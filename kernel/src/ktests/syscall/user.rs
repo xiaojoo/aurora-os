@@ -3723,6 +3723,7 @@ ktest!(KT_TCP_SYSCALL, t_tcp_syscall);
 /// 6. **`Kind` 与 `token` 原样带回**（分类不串）；
 /// 7. 表满时 `add` 回 `None` 且 `refused` 计数增加（**不静默丢弃**）；
 /// 8. `expire` 的 `out` 比到期数小时**只取走那么多**，剩下的还在。
+/// 9. （ADR-861）容量等于 `sched::MAX_TASKS_TOTAL`（2048），能按容量装表到满；旧静态上限 128 会红。
 ///
 /// **负样本**：去掉 `advance` 里的 `!s.expired` 判据 ⇒ 第 4 格红。
 #[cfg(feature = "handles")]
@@ -3819,20 +3820,23 @@ fn t_timer() -> bool {
         ok = false;
     }
 
-    // ⑧ 表满回 None
+    // ⑧ 表满回 None（ADR-861：容量随任务槽上界动态为 2048，不再写死 128）
     timer::clear();
+    let cap = timer::capacity();
+    let cap_ok = cap == crate::sched::MAX_TASKS_TOTAL;
     let mut filled = 0usize;
-    for i in 0..timer::MAX_TIMERS {
+    for i in 0..cap {
         if timer::add(Kind::Generic, i as u64, 1_000_000).is_some() {
             filled += 1;
         }
     }
     let overflow = timer::add(Kind::Generic, 999, 1_000_000);
     let (added, _fired, refused) = timer::stats();
-    let full_ok = filled == timer::MAX_TIMERS
+    let full_ok = cap_ok
+        && filled == cap
         && overflow.is_none()
         && refused >= 1
-        && added == timer::MAX_TIMERS as u32;
+        && added == cap as u32;
     if !full_ok {
         crate::log_fatal!("timer: 表满行为不对 filled={} overflow={} refused={}",
             filled, overflow.is_some(), refused);
@@ -3855,8 +3859,8 @@ fn t_timer() -> bool {
 
     timer::clear();
     crate::log_info!(
-        "timer: 登记={} 未到点={} 到点={} 不重复={} expire={} cancel={} 分类={} 表满={} 部分={} ⇒ {}",
-        reg_ok, not_yet_ok, fire_ok, no_double_ok, expire_ok, cancel_ok, kinds_ok, full_ok, partial_ok, ok
+        "timer: 登记={} 未到点={} 到点={} 不重复={} expire={} cancel={} 分类={} 表满={} 部分={} 容量={} ⇒ {}",
+        reg_ok, not_yet_ok, fire_ok, no_double_ok, expire_ok, cancel_ok, kinds_ok, full_ok, partial_ok, cap_ok, ok
     );
     ok
 }

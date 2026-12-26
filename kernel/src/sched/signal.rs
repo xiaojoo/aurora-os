@@ -20,8 +20,9 @@
 //! 原先是 `.bss` 里的 4 个静态原子数组，槽数写死 `MAX_SIG_TASKS = 96`（注释自称与
 //! `MAX_TASKS_TOTAL` 同数、由不存在的 `t_signal_arity` 对账），而任务槽上界是
 //! `MAX_TASKS_TOTAL = 2048`：第 97 个任务起 `sigaction`/`raise` 静默失效。
-//! 现在是 `init(cap)` 从 PMM 申请的连续清零页（`memory::dyntable::BootTable`），
-//! `cap` 由 `main.rs::stage_memory` 传入 `sched::MAX_TASKS_TOTAL`——数字只有一个来源。
+//! 现在是 `init(cap, va)` 从 PMM 申请的连续清零页（`crate::dyntable::BootTable`，
+//! ADR-861 起该框架提升为 crate 根环外叶模块），`cap` 由 `main.rs::stage_memory`
+//! 传入 `sched::MAX_TASKS_TOTAL`——数字只有一个来源。
 //! 布局是 SoA：`pending`/`active`/`mask` 各 `cap × AtomicU32`，`handlers` 是
 //! `cap × NSIG × AtomicU64`；信号路径在 IRQ 上下文里跑，**引导后不再分配**。
 //!
@@ -38,9 +39,9 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-// 别名导入：`check-module-interfaces` 按短名 `dyntable::` 计 sched->memory 环内站点，
-// 直接写会把 ADR-044 的棘轮从 265 顶到 266；本轮不改棘轮，用别名保持站点数不增。
-use crate::memory::dyntable as dt;
+// ADR-861：dyntable 已提升为 crate 根环外叶模块，不再计入 sched->memory 环内站点
+// （原别名注释与棘轮 265 见 ADR-860 §决策 2；实测 `use` 行不计站点，sched->memory 仍 265）。
+use crate::dyntable as dt;
 
 /// 信号号上限（含）。Linux 是 64，这里取 32：一个 `u32` 位图装得下，
 /// 而今天**没有任何**调用方需要第 33 号以后的信号。
