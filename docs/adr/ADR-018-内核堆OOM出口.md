@@ -63,3 +63,14 @@ M2-b 要把内核堆接成 `#[global_allocator]`。接上之后，`alloc` crate 
   已写 BACKLOG。
 - 本决策不覆盖 VMM 的用户地址空间 OOM、也不覆盖物理帧耗尽时的降级策略（§6.7 诊断项），
   那些各自需要独立 ADR。
+
+## 补记（2026-12-27，ADR-867 阶段 B 第六片）
+
+- 决策 2 的「超过大小类上限」阈值由 **ADR-867** 修订：`LARGE_MAX = 2048` 仍是小对象 8 档的
+  上界，但 `> LARGE_MAX` 不再一律失败——内核堆在同一 4 MiB 窗口内用页粒度大槽支持
+  `align <= 4096`、`size <= LARGE_ALLOC_MAX = 4,190,208` 字节的请求（大槽页在窗口中已由
+  `Mapping::forget` 长期占用，不需要每对象 `mm::Mapping` 所有权，也不新增锁）。
+- 仍然明确失败并计入 `OOM_COUNT` 的边界改为：`size > LARGE_ALLOC_MAX`、大对象 `align > PAGE`、
+  小对象 `align > 16`、堆未就绪或 ISR 上下文分配。`fault-heap-oom` 故障注入相应改为请求
+  `LARGE_ALLOC_MAX + 1`，L4（退出 39）契约不变。原文决策 2 保留为历史记录，以本补记与
+  ADR-867 为准。

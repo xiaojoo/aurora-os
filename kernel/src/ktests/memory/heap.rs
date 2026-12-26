@@ -53,18 +53,81 @@ fn t_heap_reuses_freed_slot() -> bool {
 }
 ktest!(KT_HEAP_REUSE, t_heap_reuses_freed_slot);
 
-/// 超过大小类上限的请求必须**显式失败**并计入 OOM 计数（ADR-018），
-/// 而不是悄悄走进一条没做完的大对象路径。
+/// `LARGE_MAX + 1` 走页粒度大槽（ADR-867）：首尾页已映射、内容可回读、释放后同页数
+/// 槽位复用且 `window_used` 不增、存活字节/计数回基线；真正越界（`LARGE_ALLOC_MAX + 1`）
+/// 与 `align > PAGE` 的请求必须显式失败并计入 OOM 计数（ADR-018）。
 fn t_heap_rejects_oversize() -> bool {
-    let l = match core::alloc::Layout::from_size_align(heap::LARGE_MAX + 1, 8) {
-        Ok(l) => l,
-        Err(_) => return false,
+    let before = heap::stats();
+    let Ok(l) = core::alloc::Layout::from_size_align(heap::LARGE_MAX + 1, 8) else {
+        return false;
     };
-    let before = heap::stats().oom_count;
-    let got = heap::try_alloc(l);
-    let after = heap::stats().oom_count;
-    crate::log_info!("heap oversize: got={:?} oom {} -> {}", got.is_none(), before, after);
-    got.is_none() && after == before + 1
+    let Some(p) = heap::try_alloc(l) else {
+        crate::log_fatal!("heap large: try_alloc({}) failed", heap::LARGE_MAX + 1);
+        return false;
+    };
+    let tail = (p as usize) + heap::LARGE_MAX;
+    let head_page = (p as u64) & !(mm::PAGE as u64 - 1);
+    let tail_page = (tail as u64) & !(mm::PAGE as u64 - 1);
+    let mapped_ok = mm::is_mapped(head_page) && mm::is_mapped(tail_page);
+    if !mapped_ok {
+        crate::log_fatal!("heap large: {:#x}..{:#x} lands on unmapped page", p as usize, tail);
+        return false;
+    }
+    // SAFETY: p 是刚交出的 LARGE_MAX+1 字节槽位，首尾页已确认映射
+    unsafe {
+        core::ptr::write_volatile(p, 0x5a);
+        core::ptr::write_volatile(p.add(heap::LARGE_MAX), 0xa5);
+    }
+    // SAFETY: 同上，且读回紧接在写之后、中间没有释放
+    let read_ok = unsafe {
+        core::ptr::read_volatile(p) == 0x5a && core::ptr::read_volatile(p.add(heap::LARGE_MAX)) == 0xa5
+    };
+    let mid = heap::stats();
+    // SAFETY: p 来自上面 try_alloc，layout 逐字相同
+    unsafe { heap::AuroraGlobal.dealloc(p, l) };
+    let freed = heap::stats();
+    let second = heap::try_alloc(l);
+    let reused = second == Some(p);
+    let mid2 = heap::stats();
+    if let Some(p2) = second {
+        // SAFETY: p2 来自上面 try_alloc，layout 逐字相同
+        unsafe { heap::AuroraGlobal.dealloc(p2, l) };
+    }
+    let after = heap::stats();
+
+    let oom_before = after.oom_count;
+    let Ok(big) = core::alloc::Layout::from_size_align(heap::LARGE_ALLOC_MAX + 1, 8) else {
+        return false;
+    };
+    let got_big = heap::try_alloc(big);
+    let oom_big = heap::stats().oom_count;
+    let Ok(bad_align) = core::alloc::Layout::from_size_align(heap::LARGE_MAX + 1, mm::PAGE * 2) else {
+        return false;
+    };
+    let got_align = heap::try_alloc(bad_align);
+    let oom_align = heap::stats().oom_count;
+
+    crate::log_info!(
+        "heap large(ADR-867): mapped={} readback={} reused={} window_used {} -> {} live_bytes {} -> {} -> {} live_count {} -> {} -> {}",
+        mapped_ok, read_ok, reused, before.window_used, mid.window_used, before.live_bytes, mid.live_bytes, after.live_bytes, before.live_count, mid.live_count, after.live_count
+    );
+    crate::log_info!(
+        "heap oversize: got={} oom {} -> {}; large_align_got={} oom {} -> {}",
+        got_big.is_none(), oom_before, oom_big, got_align.is_none(), oom_big, oom_align
+    );
+    read_ok
+        && reused
+        && mid.window_used >= before.window_used + mm::PAGE
+        && mid2.window_used == mid.window_used
+        && freed.live_bytes == before.live_bytes
+        && freed.live_count == before.live_count
+        && mid2.live_bytes == mid.live_bytes
+        && after.live_bytes == before.live_bytes
+        && after.live_count == before.live_count
+        && got_big.is_none()
+        && oom_big == oom_before + 1
+        && got_align.is_none()
+        && oom_align == oom_big + 1
 }
 ktest!(KT_HEAP_OVERSIZE, t_heap_rejects_oversize);
 
@@ -77,7 +140,7 @@ ktest!(KT_HEAP_OVERSIZE, t_heap_rejects_oversize);
 fn t_heap_slots_are_mapped() -> bool {
     let oom_before = heap::stats().oom_count;
     let mut held: Vec<(*mut u8, usize)> = Vec::new();
-    for cls in [heap::LARGE_MAX, 1024usize, 16usize] {
+    for cls in [heap::LARGE_MAX, heap::LARGE_MAX + 1, 1024usize, 16usize] {
         let l = match core::alloc::Layout::from_size_align(cls, 8) {
             Ok(l) => l,
             Err(_) => return false,

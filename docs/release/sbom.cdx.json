@@ -1123,6 +1123,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/host-large@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "host-large",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:generic/host-once@0.1.0",
       "externalReferences": [
         {
@@ -1891,7 +1910,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:905445ad-9320-5206-9683-99e00bcddc77",
+  "serialNumber": "urn:uuid:6a310b33-0c53-53fc-b3c9-f2fddba3b74c",
   "specVersion": "1.6",
   "version": 1
 }

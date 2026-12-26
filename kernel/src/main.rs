@@ -1129,18 +1129,19 @@ fn stage_kvm_pvclock() {
 
 /// 构建级故障注入（heap OOM / 资源泄漏）；正常构建为空。
 fn stage_fault_injections() {
-    // ---- 故障注入（ADR-018）：向全局分配器要一个超过大小类上限的分配。
-    // `GlobalAlloc::alloc` 返回 null 之后，稳定版唯一的去向是 handle_alloc_error
-    // → panic → panic=abort → 我们的 handler → 39。这条只能靠注入证明，
-    // 正常构建里永远不会有人真的把堆要空，所以它不能只在文档里写"应该会停机"。
+    // ---- 故障注入（ADR-018，阈值随 ADR-867 调整）：向全局分配器要一个超过大对象
+    // 页槽上界的分配。`GlobalAlloc::alloc` 返回 null 之后，稳定版唯一的去向是
+    // handle_alloc_error → panic → panic=abort → 我们的 handler → 39。
+    // 这条只能靠注入证明，正常构建里永远不会有人真的把堆要空，所以它不能只在文档里写"应该会停机"。
     #[cfg(feature = "fault-heap-oom")]
     {
         crate::log_warn!(
-            "fault-heap-oom: 按设计向全局分配器要 {} 字节（LARGE_MAX={}）",
-            heap::LARGE_MAX + 1,
+            "fault-heap-oom: 按设计向全局分配器要 {} 字节（LARGE_ALLOC_MAX={}，LARGE_MAX={}）",
+            heap::LARGE_ALLOC_MAX + 1,
+            heap::LARGE_ALLOC_MAX,
             heap::LARGE_MAX
         );
-        let mut big: Vec<u8> = Vec::with_capacity(heap::LARGE_MAX + 1);
+        let mut big: Vec<u8> = Vec::with_capacity(heap::LARGE_ALLOC_MAX + 1);
         big.push(1);
         // 走到这里说明失败没有升级成 L4：那 ADR-018 的出口就是假的，报 FAIL 而不是继续跑绿。
         crate::log_fatal!("fault-heap-oom: 分配失败却没有停机，ADR-018 的 L4 出口不成立");

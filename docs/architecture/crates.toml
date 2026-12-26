@@ -39,6 +39,8 @@ crate.host-scratch = "host-scratch"
 crate.host-pcp = "host-pcp"
 # ADR-866（阶段 B 第五片）：启动期动态表 `BootTable`/`BootSlice` 的宿主测试台。
 crate.host-dyntable = "host-dyntable"
+# ADR-867（阶段 B 第六片）：大对象页槽策略 `kernel/src/memory/large.rs` 的宿主测试台（8 条用例）。
+crate.host-large = "host-large"
 
 # ADR-347：服务单元文件的解析层（Unit/parse_unit/next_delay/ParseErr/Restart 与容量常量）。
 # 从 host-svc 拆出**不是分层审美**：加 needs/mem_mib/cpu_pct 之后 parse_unit 的 .rodata 把

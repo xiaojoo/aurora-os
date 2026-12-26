@@ -411,7 +411,9 @@ U2 = 11
 # 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get 只读共享视图）；total 675→676、U2 163→164。
 # 2026-12-26 ADR-864：memory/mm +U2 2（fi_set_cached 的 flags 读改写、fi_cached 的 flags 只读）；
 # total 676→678、U2 164→166。
-total = 678
+# 2026-12-27 ADR-867：memory/heap +U2 2（大对象同页数自由表读/写）；ktests/memory/heap +U6 4
+# （大对象 ktest 写入、回读与两次释放）；total 678→684、U2 166→168、U6 51→55。
+total = 684
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -470,7 +472,7 @@ U1 = 148
 # 2026-12-26 ADR-861：dyntable +U2 1（BootSlice::as_mut_slice）；U2 162→163。
 # 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get）；U2 163→164。
 # 2026-12-26 ADR-864：memory/mm +U2 2（per-CPU 缓存位的置位/读取）；U2 164→166。
-U2 = 166
+U2 = 168
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -480,7 +482,7 @@ U3 = 2
 # 2026-12-24 ADR-829：sched/mod 新增 1 处 U4（task_cpu_cycles 的只读快照）。
 U4 = 77
 U5 = 234
-U6 = 51
+U6 = 55
 
 [modules."arch/x86_64/apic"]
 # ADR-760 第二十一片：9 → 2。4 处 asm（sti/cli）换成 `instructions::` 调用，
@@ -617,7 +619,9 @@ U6 = 3
 U6 = 1
 
 [modules."ktests/memory/heap"]
-U6 = 6
+# ADR-867 阶段 B 第六片：U6 6 → 10（新增/更新的大对象 ktest 里 4 个 unsafe 块：
+# 首尾写入、回读、两次 dealloc；都紧贴刚分配的同一 Layout，先确认映射再写）。
+U6 = 10
 
 [modules."ktests/memory/mm"]
 U2 = 3
@@ -671,8 +675,9 @@ U2 = 2
 
 [modules."memory/heap"]
 # ADR-760 第二十五片：7 → 5（`dealloc_small` 的声明与唯一调用块并进 `dealloc`）。
-# 剩下 5 处：`unsafe impl GlobalAlloc` + 两个 `unsafe fn`（trait 签名要求）+ 自由链表的读与写。
-U2 = 5
+# ADR-867 阶段 B 第六片：5 → 7（大对象同页数自由表的读、写各 1 处；槽位在 heap 窗口内、
+# 页对齐且至少一页，所有访问都在 HEAP(10) 锁内；小对象读/写沿用原址）。
+U2 = 7
 
 # ADR-760 第三十四片：U1 6 → 8（`relocate_to_guarded_stack` 里读 CR3 与 `call mm_relocate`
 # 的两次内联汇编）。这两处都是「只搬 rsp 不碰数据」的换栈动作，指针来源是控制寄存器与

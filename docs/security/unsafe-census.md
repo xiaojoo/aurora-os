@@ -34,7 +34,11 @@
 > 两处均在 PMM 锁（rank 30）内访问 `frame_info` 的 HHDM 元数组；先检查 `frame_info` 已接管且 `f < frame_info_frames`，指针来源与生命周期沿用既有 `fi_*` 族。
 > 对账：676+2=678、U2 164+2=166。`memory/pcp`（纯 `FrameCache`）0 处 unsafe。
 
-总计 678 处。U1 148 · U2 166 · U3 2 · U4 77 · U5 234 · U6 51
+> **2026-12-27（ADR-867 阶段 B 第六片：大对象页粒度分配与复用）**：`memory/heap` U2 5→7（`try_alloc_large` 读同页数自由表 next、`dealloc_large` 写同页数自由表 next），`ktests/memory/heap` U6 6→10（大对象 ktest 的首尾写入、回读与两次 dealloc），总计 678→684（U2 166→168、U6 51→55）。
+> 新增指针来源均为 heap 窗口内页对齐大槽（≥ 1 页 = 4096 字节），读/写在 `HEAP(10)` 锁内，释放时以 `slot_plan` 同页数校验长度；`memory/large`（纯策略）与 `crates/host-large` 0 处 unsafe。
+> 对账：678+2+4=684、U2 166+2=168、U6 51+4=55。
+
+总计 684 处。U1 148 · U2 168 · U3 2 · U4 77 · U5 234 · U6 55
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -846,12 +850,16 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U6 | 43 | `unsafe { core::ptr::write_bytes(p, 0x5a, 100) }; // SAFETY: 同一槽位归还 unsafe {` |
-| U6 | 45 | `unsafe { if !heap::dealloc_small(p, 100) { return false;` |
-| U6 | 102 | `unsafe { core::ptr::write_volatile(p, 0x4c); core::ptr::write_volatile(p.add(cls - 1), 0x7a);` |
-| U6 | 107 | `let head_ok = unsafe { core::ptr::read_volatile(p) } == 0x4c; let tail_ok = unsafe { core::ptr::read_volatile(` |
-| U6 | 108 | `let tail_ok = unsafe { core::ptr::read_volatile(p.add(cls - 1)) } == 0x7a; if !(head_ok && tail_ok) { crate::l` |
-| U6 | 122 | `unsafe { if !heap::dealloc_small(p, cls) { return false;` |
+| U6 | 45 | `unsafe { core::ptr::write_bytes(p, 0x5a, 100) }; // SAFETY: 同一槽位归还 unsafe {` |
+| U6 | 47 | `unsafe { heap::AuroraGlobal.dealloc(p, l) }; let b = heap::try_alloc(l);` |
+| U6 | 77 | `unsafe { core::ptr::write_volatile(p, 0x5a); core::ptr::write_volatile(p.add(heap::LARGE_MAX), 0xa5);` |
+| U6 | 82 | `let read_ok = unsafe { core::ptr::read_volatile(p) == 0x5a && core::ptr::read_volatile(p.add(heap::LARGE_MAX)) == 0xa5 };` |
+| U6 | 87 | `unsafe { heap::AuroraGlobal.dealloc(p, l) }; let freed = heap::stats();` |
+| U6 | 94 | `unsafe { heap::AuroraGlobal.dealloc(p2, l) }; } let after = heap::stats();` |
+| U6 | 163 | `unsafe { core::ptr::write_volatile(p, 0x4c); core::ptr::write_volatile(p.add(cls - 1), 0x7a);` |
+| U6 | 168 | `let head_ok = unsafe { core::ptr::read_volatile(p) } == 0x4c;` |
+| U6 | 169 | `let tail_ok = unsafe { core::ptr::read_volatile(p.add(cls - 1)) } == 0x7a;` |
+| U6 | 186 | `unsafe { heap::AuroraGlobal.dealloc(p, l) }; } frontier && ...` |
 
 ### ktests/memory/mm
 
@@ -1012,13 +1020,30 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 | U2 | 679 | `unsafe { core::slice::from_raw_parts(va as *const u8, size) }` （s2-initrd 模块响应，同上）|
 ### memory/heap
 
-5 处。**ADR-760 第二十五片**：原来的 7 处里有 2 处是纯粹的搬家成本——
+7 处。**ADR-760 第二十五片**：原来的 7 处里有 2 处是纯粹的搬家成本——
 `pub unsafe fn dealloc_small` 的声明，以及它唯一调用点的 `unsafe` 块。把那个函数并进
 `GlobalAlloc::dealloc` 之后两处一起消失：`dealloc` 本来就要承担同一条契约
 （`ptr` 来自同一次 `alloc`、已无人持有），链表写不需要再多一层证明。
 
 剩下 5 处：`unsafe impl GlobalAlloc` + `alloc`/`dealloc` 两个 `unsafe fn`（trait 签名要求，
 消不掉），自由链表的读（`alloc_small` 命中）与写（`dealloc` 归还）各一（本性需要）。
+
+**ADR-867 阶段 B 第六片**：大对象（`> LARGE_MAX`）页粒度槽位新增同页数自由表
+`free_large[pages]`，因此 +2 处 U2：`try_alloc_large` 命中时读槽位首字的 next 指针、
+`dealloc_large` 归还时写槽位首字的 next 指针。槽位在 heap 窗口内且页对齐、至少一页
+（≥ 8 字节），所有访问都在 `HEAP(10)` 锁内；释放前 `slot_plan` 按同页数复核长度并拒绝
+ISR/越界/未页对齐指针。`core::ptr::write_bytes` 清零复用槽位与原有小对象复用路径一致
+（不新增 unsafe 块）。小对象自由链表读/写两处原址未动。
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U2 | 332 | `st.free_large[pages] = unsafe { *(p as *const usize) };`（大对象自由表读） |
+| U2 | 386 | `st.free[ci] = unsafe { *(p as *const usize) };`（小对象自由表读） |
+| U2 | 487 | `unsafe { *(ptr as *mut usize) = st.free_large[pages] };`（大对象自由表写） |
+| U2 | 497 | `unsafe impl GlobalAlloc for AuroraGlobal` |
+| U2 | 498 | `unsafe fn alloc(&self, layout: Layout) -> *mut u8` |
+| U2 | 515 | `unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout)` |
+| U2 | 540 | `unsafe { *(ptr as *mut usize) = st.free[ci] };`（小对象自由表写） |
 
 **合并唯一的结构变化是失败路径**：从"返回 `false` 交给调用方 fatal"变成"就地 fatal"。
 原来每个 `return false` 都顺手 drop 了 guard，现在必须自己保证报错时不持锁——

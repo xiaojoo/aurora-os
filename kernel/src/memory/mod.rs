@@ -6,6 +6,7 @@
 //! 也要用它，留在 `memory` 下会造出 `time -> memory` 环内新边（ADR-044 棘轮）。
 
 pub(crate) mod heap;
+pub(crate) mod large;
 pub(crate) mod mm;
 pub(crate) mod pcp;
 pub(crate) mod sysinfo;

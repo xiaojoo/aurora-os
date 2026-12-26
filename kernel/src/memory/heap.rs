@@ -1,12 +1,14 @@
 //! M2-b：内核堆（小对象大小类）+ GlobalAlloc。M3a：加上 `IrqSpinLock`。
 //!
-//! 本文件的边界是刻意收窄的：
-//! * **只做 ≤ 2048 字节的 8 档大小类**。大对象需要长期持有 `mm::Mapping`（它拥有物理页），
-//!   而 `GlobalAlloc` 的接口里没有任何地方能安放这个所有权；硬做就只能另建一张全局表，
-//!   那张表本身又需要分配器——先不做，`> LARGE_MAX` 一律返回 None，按 ADR-018 变成
-//!   可观察的停机，而不是留一条静默坏掉的路。
-//! * 不做碎片合并：free 链表只回收同类槽位。后果是 peak/live 比值会暴露碎片，
-//!   这是记账不是掩饰（已记 BACKLOG）。
+//! 本文件的边界：
+//! * **≤ 2048 字节走 8 档大小类**，**> 2048 字节走页粒度大槽**（ADR-867，阶段 B 第六片）。
+//!   大对象直接切在同一个 4 MiB 堆窗口里：窗口页在 `grow_core` 里以 `Mapping::forget`
+//!   长期占用，不存在每对象 `mm::Mapping` 所有权无处安放的问题；大槽只保证页对齐
+//!   （`align <= PAGE`）、按同页数自由表复用，不合并、不跨大小类拆分。单次请求超过
+//!   `LARGE_ALLOC_MAX`（窗口减 guard 页）或 `align > PAGE` 仍返回 `None` 并计 OOM，
+//!   由 `GlobalAlloc` 变成可观察的 L4（ADR-018）。
+//! * 不做碎片合并：小对象 free 链表只回收同类槽位，大对象只回收同页数槽位。后果是
+//!   peak/live 比值与 `window_used` 会暴露碎片，这是记账不是掩饰（已记 BACKLOG）。
 //! * 堆窗口起始处留一整页**永不映射**当 guard；窗口用尽只能返回 None，
 //!   不会越过 guard 写出去。
 //! * `GlobalAlloc::alloc` 在稳定版上不能返回错误：失败只能走 handle_alloc_error
@@ -27,6 +29,10 @@ const CLASSES: [usize; 8] = [16, 32, 64, 128, 256, 512, 1024, 2048];
 pub const LARGE_MAX: usize = 2048;
 const CHUNK: usize = 4096;
 const WINDOW: usize = 4 * 1024 * 1024;
+/// 大对象可用页数：整个窗口 `WINDOW/PAGE` 页减去起始 guard 页（永不映射）。
+const LARGE_PAGES_MAX: usize = WINDOW / mm::PAGE - 1;
+/// 单个大对象请求上限（页粒度槽位；超过即 None + OOM，ADR-867）。
+pub const LARGE_ALLOC_MAX: usize = LARGE_PAGES_MAX * mm::PAGE;
 const PREMAP_CHUNKS: usize = 16;
 
 pub const MOD_HEAP_CORE: ModuleId = ModuleId(10);
@@ -43,13 +49,15 @@ struct Heap {
     end: usize,
     free: [usize; CLASSES.len()],
     live_slots: [usize; CLASSES.len()],
+    /// 大对象同页数自由表：下标 = 页数（1..=LARGE_PAGES_MAX），存槽位页对齐首址。
+    free_large: [usize; LARGE_PAGES_MAX + 1],
 }
 
 /// 堆状态整体由这把锁保护。RANK_HEAP=10 是最外层，因为它内部要往下叫
 /// VMM/PMM/台账——顺序依据见 `docs/architecture/lock-order.md`。
 static HEAP: IrqSpinLock<Heap> = IrqSpinLock::new(
     sync::RANK_HEAP,
-    Heap { base: 0, bump: 0, map_next: 0, end: 0, free: [0usize; CLASSES.len()], live_slots: [0usize; CLASSES.len()] },
+    Heap { base: 0, bump: 0, map_next: 0, end: 0, free: [0usize; CLASSES.len()], live_slots: [0usize; CLASSES.len()], free_large: [0usize; LARGE_PAGES_MAX + 1] },
 );
 
 static READY: AtomicBool = AtomicBool::new(false);
@@ -254,8 +262,98 @@ pub fn stats() -> Stats {
         isr_refused: ISR_REFUSED.load(Ordering::Relaxed),
         window_used: st.bump - st.base,
         window_mapped: st.map_next - st.base,
-        free_slots: st.free.iter().map(|&f| usize::from(f != 0)).sum(),
+        free_slots: st.free.iter().map(|&f| usize::from(f != 0)).sum::<usize>()
+            + st.free_large.iter().map(|&f| usize::from(f != 0)).sum::<usize>(),
     }
+}
+
+/// 大对象路径的补映射分配：与 `grow_and_alloc` 同锁序（GROW(4) → HEAP(10)），
+/// 只是槽位按 4 KiB 页对齐、长度 = `pages * PAGE`，不经过小对象 `live_slots`。
+fn grow_and_alloc_large(len: usize) -> Option<*mut u8> {
+    let _grow = GROW.lock();
+    let mut g = HEAP.lock();
+    let (mut next, end) = (g.get().map_next, g.get().end);
+    let Some(mut aligned) = crate::memory::large::align_up(g.get().bump, mm::PAGE) else {
+        drop(g);
+        OOM_COUNT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if aligned > end || len > end - aligned {
+        drop(g);
+        OOM_COUNT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if next < aligned + len {
+        // 放掉 HEAP 再映射：等 VMM 时只持 GROW(4)，满足 ADR-081 决策 1 的条件 2。
+        drop(g);
+        let (n, r) = grow_core(next, end, aligned + len);
+        next = n;
+        g = HEAP.lock();
+        g.get().map_next = next;
+        if let Grow::Out = r {
+            drop(g);
+            OOM_COUNT.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let Some(realigned) = crate::memory::large::align_up(g.get().bump, mm::PAGE) else {
+            drop(g);
+            OOM_COUNT.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        aligned = realigned;
+        if aligned > g.get().map_next || len > g.get().map_next - aligned {
+            drop(g);
+            OOM_COUNT.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    }
+    let st = g.get();
+    st.bump = aligned + len;
+    drop(g);
+    bump_counters(len);
+    Some(aligned as *mut u8)
+}
+
+/// 大对象分配（`size > LARGE_MAX`，ADR-867）：校验页槽策略 → 查同页数自由表 →
+/// 未命中则按页对齐从 `bump` 切槽并在必要时走 `grow_and_alloc_large`。
+fn try_alloc_large(layout: Layout) -> Option<*mut u8> {
+    let Some((pages, len)) = crate::memory::large::slot_plan(layout.size(), layout.align(), mm::PAGE, LARGE_PAGES_MAX) else {
+        OOM_COUNT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+    let mut g = HEAP.lock();
+    let st = g.get();
+
+    // 1) 同页数大槽自由表命中（LIFO）
+    if st.free_large[pages] != 0 {
+        let p = st.free_large[pages];
+        // SAFETY: 大槽至少一页（≥ 8 字节），释放时把同页数自由表 next 存在首字里。
+        st.free_large[pages] = unsafe { *(p as *const usize) };
+        drop(g);
+        bump_counters(len);
+        return Some(p as *mut u8);
+    }
+
+    // 2) 从 bump 区切一个页对齐大槽；先验证末端不越窗口，再决定是否补映射。
+    let Some(aligned) = crate::memory::large::align_up(st.bump, mm::PAGE) else {
+        drop(g);
+        OOM_COUNT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if aligned > st.end || len > st.end - aligned {
+        drop(g);
+        OOM_COUNT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if st.map_next < aligned + len {
+        drop(g);
+        return grow_and_alloc_large(len);
+    }
+    st.bump = aligned + len;
+    drop(g);
+    bump_counters(len);
+    Some(aligned as *mut u8)
 }
 
 /// 显式可失败分配：需要把失败当 L3 资源错误往上传的调用方走这里（ADR-018）
@@ -263,7 +361,14 @@ pub fn try_alloc(layout: Layout) -> Option<*mut u8> {
     if refuse_if_isr("分配") {
         return None;
     }
-    if !is_ready() || layout.size() == 0 || layout.size() > LARGE_MAX || layout.align() > 16 {
+    if !is_ready() || layout.size() == 0 {
+        OOM_COUNT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if layout.size() > LARGE_MAX {
+        return try_alloc_large(layout);
+    }
+    if layout.align() > 16 {
         OOM_COUNT.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -358,6 +463,35 @@ fn fatal_dealloc(reason: &str, ptr: *mut u8, size: usize) -> ! {
     crate::exit::finish(crate::exit::Code::ExceptionFatal);
 }
 
+/// 大对象归还（ADR-867）：只接受与分配时同页数计划的页对齐槽位，挂回同页数自由表。
+/// 与 `dealloc` 的小对象路径同口径：ISR 拒绝、指针/对齐校验失败走 `fatal_dealloc`，
+/// 失败时不得持锁；成功只减 `LIVE_BYTES`（按槽位字节数，与分配时 `bump_counters(len)`
+/// 对称）与 `LIVE_COUNT`，`window_used` 不回退（与大小类一样保留 bump 峰值记账）。
+fn dealloc_large(ptr: *mut u8, layout: Layout) {
+    let size = layout.size();
+    let Some((pages, len)) = crate::memory::large::slot_plan(size, layout.align(), mm::PAGE, LARGE_PAGES_MAX) else {
+        fatal_dealloc("参数无法归入任何大对象槽位", ptr, size);
+    };
+    if refuse_if_isr("释放") {
+        fatal_dealloc("在中断上下文里被调用", ptr, size);
+    }
+    let mut g = HEAP.lock();
+    let st = g.get();
+    let p = ptr as usize;
+    let (base, bump) = (st.base, st.bump);
+    if p < base || p >= bump || p % mm::PAGE != 0 || len > bump - p {
+        drop(g);
+        fatal_dealloc("大对象指针不在堆窗口内或未页对齐", ptr, size);
+    }
+    // SAFETY: p 是刚释放的大槽（至少一页 ≥ 8 字节），前 8 字节用于同页数自由表 next。
+    unsafe { *(ptr as *mut usize) = st.free_large[pages] };
+    st.free_large[pages] = p;
+    drop(g);
+    LIVE_BYTES.fetch_sub(len, Ordering::Relaxed);
+    LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+    DEALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
 pub struct AuroraGlobal;
 
 unsafe impl GlobalAlloc for AuroraGlobal {
@@ -367,7 +501,8 @@ unsafe impl GlobalAlloc for AuroraGlobal {
         try_alloc(layout).unwrap_or(core::ptr::null_mut())
     }
 
-    /// 归还小对象槽位（不合并，进同类自由链表）。
+    /// 归还槽位：≤ `LARGE_MAX` 进同类小对象自由链表，`> LARGE_MAX` 按同页数大槽自由表归还
+    /// （都不合并）。
     ///
     /// ADR-760 第二十五片：这段逻辑原来是独立的 `pub unsafe fn dealloc_small`，
     /// 唯一调用点就是这里。那一对"`unsafe fn` 声明 + 调用处的 `unsafe` 块"是纯粹的
@@ -382,6 +517,10 @@ unsafe impl GlobalAlloc for AuroraGlobal {
             return;
         }
         let size = layout.size();
+        if size > LARGE_MAX {
+            dealloc_large(ptr, layout);
+            return;
+        }
         let Some(ci) = class_of(size) else {
             fatal_dealloc("参数无法归入任何大小类", ptr, size);
         };

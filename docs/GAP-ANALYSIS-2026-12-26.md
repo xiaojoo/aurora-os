@@ -28,7 +28,7 @@
    `rename` / `truncate` / `mkdir`（`docs/KNOWN-LIMITATIONS.md` §4.1；`host-aurorafs` 的
    `execute_rename` / `execute_truncate` 事务已在宿主层落地，是内核没接，不是 host 层没做）。
 2. **内核机制层**：物理页分配是逐帧线性 first-fit 扫引用计数（`kernel/src/memory/mm.rs:4571 phys_alloc_locked`）；
-   堆只有 8 档 ≤ 2048 字节，超过即 `None`（`kernel/src/memory/heap.rs:26-27,266`，`LARGE_MAX=2048`）；
+   堆只有 8 档 ≤ 2048 字节，超过即 `None`（`kernel/src/memory/heap.rs:26-27,266`，`LARGE_MAX=2048`）〔2026-12-27 补记：已修，见 ADR-867——`<=2048` 仍 8 档，`>2048` 走同一 4 MiB 窗口的页粒度大槽，上限 `LARGE_ALLOC_MAX=4,190,208` B，`align>PAGE`/超上限仍拒〕；
    调度是 per-CPU 轮转 + 唤醒位图优先，无优先级/份额，且**没有任务迁移**
    （`kernel/src/sched/mod.rs:3674 pick_next`；注释自述「把『迁移还没做』变成一条可检查的不变量」）；
    产品路径上**没有**内核线程 / 工作队列 / RCU / hrtimer 抽象（`kthread` 只在 `kernel/src/taskmon.rs:11,263`
@@ -60,6 +60,7 @@
 **同日补记（ADR-863，阶段 B 第三片）**：等待队列表删除 `MAX_WAIT_QUEUES=16` × `MAX_WAITERS=16`，改为启动期动态表（256 队列槽覆盖 `u8` 编号域 + 2048 个每任务等待格，51,200 B = 13 页）；`dyntable` 新增只读共享视图 `BootSlice::get`（U2 4→5，总 676/U2 164）；`capacity-baseline.toml` 两块的 `MAX_WAIT_*` 条目删除。
 **同日补记（ADR-864，阶段 B 第四片）**：新增 `memory/pcp.rs` 纯 `FrameCache<const N: usize>` 与每 CPU order-0 页帧缓存（`PCP_CAP=32`，与 `PMM_LOCK` rank 30 同临界区，无新锁/无新 rank）；`FrameInfo.flags` 新增 `FI_CACHED`，order-0 释放进当前 CPU LIFO、分配优先弹出，全局扫描（above/contig/locked）把缓存位当占用，首次失败清缓存后重试一次防假 OOM；`unsafe` +2 U2（`memory/mm` 63→65、总 676→678、U2 164→166）；新增 `crates/host-pcp` 8 条宿主测试，`t_alloc_free_returns_frames` 追加 `pcp_policy_check`（不新增 ktest 行，总数 173）。`memory->arch` 棘轮保持 61（`MEM_CPU_SLOTS` 复用既有静态数组引用抵消）。
 **同日补记（ADR-866，阶段 B 第五片）**：新增 `crates/host-dyntable` 独立宿主测试台（`#[path]` 直引 `kernel/src/dyntable.rs`，0 unsafe，8 条用例覆盖 `BootTable` 清零/发布/重复拒绝与 `BootSlice` 对齐/越界/溢出/ZST/并发可见性）；两条变异分别令 `adopt` 少清零 1 字节与放行 ZST 而红，还原复绿；未改内核源码/unsafe 计数/ktest 总数。
+**2026-12-27 补记（ADR-867，阶段 B 第六片 B6）**：`> LARGE_MAX=2048` 请求改走同一堆窗口的页粒度大槽（页对齐、同页数自由表 `free_large` 复用、上限 `LARGE_ALLOC_MAX=4,190,208` B，`align>PAGE`/超上限仍 `None`+OOM）；新增纯策略模块 `kernel/src/memory/large.rs` 与宿主测试台 `crates/host-large` 8 条用例；两条宿主变异（页数不再向上取整、放行 `align>PAGE`）与两条内核变异（旁路自由表复用、补映射 `<` 改 `==`）均证红并还原复绿；unsafe 总计 678→684（U2 166→168、U6 51→55）；ktest 总数仍 173，handles 档 PASS(33)；阶段 B 六片全部完成。
 
 ---
 
@@ -68,7 +69,7 @@
 | 级 | 编号 | 主题 | 现状（一句话） | 对应 ADR |
 |---|---|---|---|---|
 | P0 | P0-1 | Linux ABI personality L0–L4 | 方向已裁决，代码全未实现 | ADR-763 |
-| P0 | P0-2 | 内存分配基座 | 全局扫描 first-fit；order-0 已有每 CPU LIFO 缓存（ADR-864）；堆 ≤ 2 KiB 8 档；16 页 VMO | 待立（页帧缓存见 ADR-864） |
+| P0 | P0-2 | 内存分配基座 | 全局扫描 first-fit；order-0 已有每 CPU LIFO 缓存（ADR-864）；堆 ≤2 KiB 8 档 + >2 KiB 页粒度大槽（ADR-867）；16 页 VMO | 已收口（阶段 B：ADR-860/861/863/864/866/867） |
 | P0 | P0-3 | 内核线程与延迟工作 | 无 kthread/workqueue/hrtimer；定时器表已动态化（ADR-861），仍无 hrtimer | 待立（定时器表见 ADR-861） |
 | P0 | P0-4 | VFS 名字操作与 inode 元数据 | 内核缺 rename/truncate/mkdir；inode 无 mode/uid/gid | 待立 |
 | P0 | P0-5 | 事件与阻塞原语 | 无 futex/ioctl/epoll/poll/select；无 EINTR | 待立 |
@@ -124,7 +125,7 @@
 |---|---|---|---|
 | 物理页分配 | `phys_alloc_locked`（`memory/mm.rs`）全局扫描从低地址 `f=1<<order` 起逐帧看 `fi_refcnt(f+k) >= 1 || fi_cached(f+k)`，first-fit；order-0 优先命中每 CPU LIFO 缓存（`PCP_CAP=32`，ADR-864） | buddy + per-CPU pageset | 已有每 CPU order-0 缓存；order>0 与缓存未命中仍 O(物理页数) 线性扫，无 buddy/空闲链表/高水位批量回收 |
 | 帧记账 | 逐帧 `FrameInfo` 引用计数 + 按 `ModuleId` 台账（`phys_alloc_locked` 内） | buddy + memcg 等 | 记账已有（比旧版强）；分配算法仍是线性扫 |
-| 内核堆 | 8 档 `CLASSES=[16..2048]`、`LARGE_MAX=2048`（`memory/heap.rs:26-27`）；`size > LARGE_MAX` 或 `align > 16` 直接 `None`（`:266`） | slab/slub + vmalloc + 页分配器大块 | 大于 2 KiB 的内核对象无堆可用（ADR-018/026 的已知边界） |
+| 内核堆 | **已修（ADR-867，2026-12-27）**：`<= LARGE_MAX=2048` 仍 8 档 `CLASSES=[16..2048]`、`align<=16`；`> LARGE_MAX` 走同一 4 MiB 窗口的页粒度大槽，页对齐（`align<=PAGE`）、同页数自由表 `free_large[pages]` LIFO 复用、上限 `LARGE_ALLOC_MAX=4,190,208` B；超上限或 `align>PAGE` 仍 `None`+OOM | slab/slub + vmalloc + 页分配器大块 | 已收口阶段 B 边界；仍无跨页数合并/拆分、`align>PAGE`、超过 4 MiB 的单次分配、页缓存/vmalloc 语义 |
 | VMO | `MAX_VMOS=16`、`MAX_VMO_PAGES=16`（`memory/vmo.rs:36-37`） | 匿名/文件映射按页动态 | 单 VMO 上限 64 KiB，全系统 16 个 |
 | 地址空间 | `MAX_ADDR_SPACES=32768`、`MAX_AS_MAP_PAGES=16`（`memory/mm.rs:2527,2822`）；惰性区 `MAX_LAZY_REGIONS=4096`、`MAX_LAZY_PAGES=64`（`:3300-3301`） | VMA 树动态 | 每地址空间映射页表项静态 16 格 |
 | 页缓存 | `PAGE_CACHE_MAX=24` 静态槽 + `used_at` LRU 淘汰（`filesystem/vfs_ro.rs:2551` 及邻近注释） | page cache 动态 + 回写 + 预读 | 有 LRU、有界 24 页；无脏页回写/预读（写路径走 AuroraFS 写缓冲，KNOWN-LIMITATIONS §4.1） |
@@ -238,7 +239,8 @@
    **进展（ADR-863，阶段 B 第三片 B3）**：等待队列表去静态已完成（256 队列槽 + 2048 每任务等待格，51,200 B = 13 页，`MAX_WAIT_*` 与容量基线条目删除；`BootSlice::get` 只读共享视图；`t_waitqueue` 容量格 qid=200/24 等待者与两种变异证红）。
    **进展（ADR-864，阶段 B 第四片 B4）**：per-CPU order-0 页帧缓存已完成（`memory/pcp.rs` 纯 `FrameCache<32>` + `mm.rs` 的 `FI_CACHED`/缓存栈/扫描重试；`host-pcp` 8 条宿主测试；`t_alloc_free_returns_frames` 追加 `pcp_policy_check`；两种变异证红；无新锁/新 rank，`memory->arch` 棘轮保持 61）。
    **进展（ADR-866，阶段 B 第五片 B5）**：`BootTable`/`BootSlice` 独立宿主单测已完成（`crates/host-dyntable` 8 条，两条宿主测试变异证红并还原复绿；默认构建与 handles 档 173/173 复绿）。
-   余项（大对象分配/内核堆扩展）未做，阶段 B 退出判据尚未达成。
+   **进展（ADR-867，阶段 B 第六片 B6）**：大对象分配/内核堆扩展已完成（`memory/heap.rs` 同窗口页粒度大槽 + `free_large[pages]` 同页数复用 + `memory/large.rs` 纯策略 `slot_plan`/`align_up`；`crates/host-large` 8 条宿主测试与两条宿主变异；`t_heap_rejects_oversize` 边界改到 `LARGE_ALLOC_MAX+1`/`align>PAGE` 并验证 2049 B 成功/映射/复用/回基线，`t_heap_slots_are_mapped` 加 2049 B 类走大对象补映射；两条内核变异证红并还原复绿；handles 档 173/173 PASS(33)；unsafe 678→684）。
+   阶段 B 六片（B1–B6）全部完成，退出判据已达成；整链 `test`、其它特性档、Miri/fuzz、多核并发大对象压力与真机仍未验证。
 3. **阶段 C（P0-6 余项）信号与阻塞语义**：默认动作表、kill 走信号（`SIGKILL`/`SIGSTOP` 不可屏蔽/捕获）、
    `EINTR`、`SIGCHLD`/wait 语义。**改动 ADR-177 已定语义，先写 ADR 裁决。**
 4. **阶段 D（P0-1，ADR-763）Linux ABI L0–L3**：personality 分派 + Linux 号表/翻译层 + 初始栈 auxv；
@@ -278,3 +280,4 @@
   变异一（旁路缓存命中）`FAIL(35)`、`LIFO同帧=false`、`alloc/free: pcp=false`、`t_alloc_free_returns_frames` 红（`build/run-275439.log`）；变异二（连续帧扫描忽略缓存位）先让 `pcp(ADR-864)` 报 `扫描跳过缓存=false` 与 `t_alloc_free_returns_frames` 红，随后触发 `L4 integrity: DoubleFree base=0x216000 owner=16`，判定 `EXCEPTION(39)`（`build/run-275440.log`、`build/crash-271d9019a7be.log`）；
   整链 `test`、其它特性档、Miri/fuzz、多核并发分配压力、大对象分配/内核堆扩展与 `BootTable`/`BootSlice` 宿主单测仍未验证/未做。
 - **2026-12-27 补记（阶段 B 第五片 ADR-866）**：新增 `crates/host-dyntable` 8 条宿主测试全过（`build/test-host-dyntable-b5.log`）；`adopt` 少清零 1 字节与 `plain` 放行 ZST 两条变异各 7 passed / 1 failed，还原复绿；默认构建通过（`build/build-866-b.log`）；handles 档 PASS(33)、ELF `9f03802cdfbd…`、ktests 173/173（`build/run-866-b.log` / `build/run-275442.log`）；整链 `test`、其它特性档、Miri/fuzz、大对象分配/内核堆扩展与多核并发压力仍未验证/未做。
+- **2026-12-27 补记（阶段 B 第六片 ADR-867）**：新增 `crates/host-large` 8 条宿主测试全过（`build/test-host-large-b6.log`）；宿主变异（页数不再向上取整、放行 `align>PAGE`）分别 3 passed/5 failed 与 7 passed/1 failed，还原复绿；默认构建零警告、内核 25,671,048 B（`build/build-867-b.log`）；handles 档 PASS(33)、ELF `fffe4100590e…`、ktests 173/173，`heap large(ADR-867): mapped=true readback=true reused=true window_used 2048 -> 8192 live_bytes 128 -> 4224 -> 128 live_count 1 -> 2 -> 1`、`heap oversize: got=true oom 0 -> 1; large_align_got=true oom 1 -> 2`、`heap slots: 160 held`（`build/run-867-b.log` / `build/run-275445.log`，还原复跑 `build/run-867-after-b.log` / `build/run-275448.log` 同 ELF）；内核变异一（旁路自由表复用）FAIL(35)、`reused=false`、ktests 172/173（`build/run-867-mut1-b.log` / `build/run-275446.log`）；内核变异二（补映射 `<` 改 `==`）FAIL(35)、`heap slot … lands on unmapped page`、ktests 172/173（`build/run-867-mut2-b.log` / `build/run-275447.log`）；独立 worktree `check` 56/56（`build/check-867-b6-worktree.log`）。整链 `test`、其它特性档、Miri/fuzz、多核并发大对象压力与真机仍未验证/未做；阶段 B 六片全部完成。

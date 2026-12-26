@@ -1,0 +1,16 @@
+[package]
+name = "host-large"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+# ADR-867（阶段 B 第六片）：大对象页槽策略 `kernel/src/memory/large.rs` 的宿主测试台。
+#
+# `src/lib.rs` 用 `#[path]` 直接引入内核源码，不做第二份实现；策略模块只依赖
+# `core`（实际未用任何外部类型），因此宿主和内核跑的是同一份 `slot_plan`/`align_up`。
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true
