@@ -28,7 +28,7 @@ jobs:
           -p host-svc-unit -p aui-core -p aui-render -p aui-host -p aui-widgets -p aui-shell
           -p aui-app -p aui-text -p aui-compositor -p aui-input -p aui-calc -p aui-ime -p aui-store -p aui-calendar -p aui-desktop -p aui-editor
           -p aurora-shell-core -p host-ssh -p aurora-user-runtime -p host-once
-          -p host-percpu -p host-scratch -p host-pcp
+          -p host-percpu -p host-scratch -p host-pcp -p host-dyntable
       - run: python tools/gen_baseline_snapshot.py --check
 
   mutation:
@@ -63,7 +63,7 @@ jobs:
       - run: >-
           MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test
           -p host-initramfs -p host-tcp -p host-fw -p host-svc -p host-aurorafs -p host-pvclock
-          -p host-once -p host-percpu -p host-scratch -p host-pcp -p aui-store -p aui-calendar -p aui-editor -p aui-desktop
+          -p host-once -p host-percpu -p host-scratch -p host-pcp -p host-dyntable -p aui-store -p aui-calendar -p aui-editor -p aui-desktop
 
   fuzz:
     runs-on: ubuntu-latest

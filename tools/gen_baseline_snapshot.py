@@ -38,6 +38,8 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             "host-scratch",
             # ADR-864（阶段 B 第四片）：`kernel/src/memory/pcp.rs` 的宿主影子（8 条用例）。
             "host-pcp",
+            # ADR-866（阶段 B 第五片）：`kernel/src/dyntable.rs` 的宿主影子（8 条用例）。
+            "host-dyntable",
             # ADR-865：独立日历应用包 `aui-calendar`（28 条模型/UI/农历用例）。
             "aui-calendar",
 

@@ -7,7 +7,7 @@
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "urn:aurora:spdx:a41f2a6e6c2c8e1b8aea69d2a87825c1649565e88de3d80737e0485cf12aac48",
+  "documentNamespace": "urn:aurora:spdx:905445ad9320f206168399e00bcddc77051662551ff59eb465b0ced0422db901",
   "name": "Aurora OS SBOM",
   "packages": [
     {
@@ -568,6 +568,16 @@
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
       "name": "host-aurorafs",
+      "versionInfo": "0.1.0"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-host-dyntable",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "workspace",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "name": "host-dyntable",
       "versionInfo": "0.1.0"
     },
     {

@@ -1,0 +1,17 @@
+[package]
+name = "host-dyntable"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+# ADR-866（阶段 B 第五片）：`dyntable::BootTable` / `BootSlice<T>` 的宿主测试台。
+#
+# 与 `host-scratch` / `host-once` 同一个形状：`src/lib.rs` 用 `#[path]` 直接引入
+# `kernel/src/dyntable.rs`，不做第二份实现；miri 检查的就是内核里正在跑的那段代码。
+# 该模块只依赖 `core`，因此可以在宿主上提供一段真实可写内存给 `adopt` 清零/发布。
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

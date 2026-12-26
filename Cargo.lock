@@ -458,6 +458,10 @@ name = "host-aurorafs"
 version = "0.1.0"
 
 [[package]]
+name = "host-dyntable"
+version = "0.1.0"
+
+[[package]]
 name = "host-fw"
 version = "0.1.0"
 
