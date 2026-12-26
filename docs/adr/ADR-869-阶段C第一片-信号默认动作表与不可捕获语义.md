@@ -137,3 +137,7 @@ return E_PIPE;
 2. **阶段 C 余项（未做）**：18/29 `kill` 走信号（阻塞任务被信号唤醒）、`EINTR`、`SIGCHLD`/wait 语义、真实作业控制（Stop/Continue 仅分类后丢弃）、信号嵌套/`sigaltstack`、`SIGCHLD` 自动通知；`Core` 不写 core 文件。
 3. **设计边界**：`SIGKILL`/`SIGSTOP` 不可捕获已落地，但 `kill` syscall 仍直接杀；`SIGSTOP` 在 C1 仍是 unsupported-drop，不是真停止；槽清理只清信号表，不动其他状态。
 4. **并行会话**：提交继续按隔离 worktree 方式，不带入主工作树并行的 `aui-qalc`/ADR-814/ADR-868 改动。
+
+## 补记（2026-12-27，ADR-870——阶段 C 第二片 C2）
+
+ADR-869 未决第 2/3 条里「18/29 `kill` 走信号、阻塞任务被信号唤醒」已由 ADR-870 落地：`kill_process_threads` 对 `is_user` 任务改走 `signal::raise(9)` 并调用 `sched::wake_blocked_task`，`block_current` 对带 9 号 pending 的任务返回 `false`，等待循环回到 ring3 后由本片 `deliver` 默认动作 `park_fields(137)` 终止；18/29 等待到目标 `Free`/槽换住户再返回，保持「真收掉线程数」ABI；内部内核线程仍同步 `terminate_task_if`（带快照 id 防 ABA）。本片余项继续保留：`EINTR`、`SIGCHLD`/wait、真实作业控制、信号嵌套/`sigaltstack`、Core 文件，以及 handler-active 时 SIGKILL 的 3 秒超时兜底（退出码 1，不增 `default_terminated`）未实现。详见 ADR-870。

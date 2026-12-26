@@ -38,8 +38,12 @@
 //!   默认终止/核心转储进入 pending、由 `user::deliver` 在 ring3 返回点按 128+signo 终止任务；
 //!   `Stop`/`Continue` 只保留分类，本片没有作业控制，仍丢弃并计 `DROPPED`。
 //! - **`SIGKILL`/`SIGSTOP` 不可捕获**：`sigaction` 对 9/19 返回 `None`（syscall 回 `-15`），
-//!   `handler_of` 对 9/19 恒为 0；但 18/29 号 `kill` 仍走直接杀路径，**不经过信号**（下一片）。
-//! - **`EINTR`**：阻塞调用被信号打断的语义没有，因为今天的阻塞等待（17/19 号）不看信号。
+//!   `handler_of` 对 9/19 恒为 0；ADR-870 起 18/29 号 `kill` 对有用户返回点（`user` 标志）
+//!   的线程统一走 `raise(task, 9)`，并唤醒阻塞目标（`wake_blocked_task`）；无 ring3 返回点的内部
+//!   内核线程保留带 id 校验的同步收槽。
+//! - **`EINTR`**：阻塞调用被信号打断的语义没有，因为今天的阻塞等待（17/19 号）不看信号；
+//!   ADR-870 只做 SIGKILL 的最小阻塞门：`block_current` 见 9 号 pending 即返回 false，
+//!   让任务退出内核阻塞、由返回路径的默认动作收掉；普通信号的 EINTR 仍未实施。
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -243,12 +247,29 @@ pub fn raise(task: usize, signo: u32) -> bool {
     let Some(pending) = pending_at(task) else { return false };
     let bit = 1u32 << (signo - 1);
     let prev = pending.fetch_or(bit, Ordering::AcqRel);
+    // ADR-870：SIGKILL 挂到阻塞任务上必须立刻唤醒它。目标状态是 Blocked 时转
+    // Runnable 并立牌/IPI；非 Blocked（Running/Runnable）是无效操作。
+    if signo == 9 {
+        let _ = crate::sched::wake_blocked_task(task);
+    }
     prev & bit == 0
 }
 
+/// ADR-870：该任务是否挂着待处理 SIGKILL。
+/// 不看屏蔽字（9 号按 `UNBLOCKABLE` 不可屏蔽），也不消费位；消费由正常
+/// `take_pending` 在返回路径完成，`block_current` 只据此拒绝再次入睡。
+pub fn kill_pending(task: usize) -> bool {
+    let Some(pending) = pending_at(task) else {
+        return false;
+    };
+    pending.load(Ordering::Acquire) & UNBLOCKABLE_SIGKILL != 0
+}
+
+const UNBLOCKABLE_SIGKILL: u32 = 1 << (9 - 1);
+
 /// `SIGKILL`(9) 与 `SIGSTOP`(19) 的位：Linux 的 `sigprocmask` 对这两位静默忽略，
-/// 屏蔽字里置了也不生效。本仓今天 kill 仍走 18/29 的直接杀路径、不经过信号，
-/// 但投递侧按同一口径收：这两位永远算「未被屏蔽」。
+/// 屏蔽字里置了也不生效。ADR-870 起 18/29 的用户线程 kill 走 `raise(9)`，
+/// 投递侧这两位永远算「未被屏蔽」。
 const UNBLOCKABLE: u32 = (1 << (9 - 1)) | (1 << (19 - 1));
 
 /// 取走一个**未被屏蔽**的待处理信号（最低位优先）。返回 0 = 没有可投递的。

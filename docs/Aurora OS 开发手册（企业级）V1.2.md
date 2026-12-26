@@ -1790,7 +1790,7 @@ syscall_entry:
 > | 67–69 | `SYS_SIGACTION` / `SYS_SIGRETURN` / `SYS_SIGMASK` | 信号族。信号帧 = 整份 `TrapFrame` + 魔数，压用户栈；
 > `sigreturn` 校验魔数后整份恢复。**不嵌套**；`SIGKILL`(9)/`SIGSTOP`(19) 不可捕获（`sigaction` 拒绝，ADR-869 C1）；
 > 默认动作表自 ADR-869 C1 起生效（Ignore 立即忽略；Terminate/Core 在 ring3 返回点按 `128+signo` 终止；
-> Stop/Continue 无作业控制仍丢弃；断管写统一 `raise(13)` 后返回 `E_PIPE`）；`kill` 仍走 18/29 的直接杀（不经过信号）；
+> Stop/Continue 无作业控制仍丢弃；断管写统一 `raise(13)` 后返回 `E_PIPE`）；18/29 `kill` 对用户任务走 `SIGKILL` 并唤醒阻塞目标（ADR-870 C2），退出码 137、返回仍是真收掉线程数；内部内核线程仍同步收槽，handler-active 边界未实现；
 > `sigmask` 屏蔽字自 ADR-858 起在投递路径生效（被屏蔽信号留在 pending、解除后再投；`SIGKILL`/`SIGSTOP` 位不看屏蔽字；`how` 仍只收 0） |
 > | 70–71 | `SYS_FS_CREATE` / `SYS_FS_UNLINK` | 文件族。`create` 返回 0 **不返回句柄**（调用方下一步必然是 `open`，
 > 给句柄等于多占一格全局 16 格表）；只建空文件、只收 8.3 短名、只写可写卷根目录 |

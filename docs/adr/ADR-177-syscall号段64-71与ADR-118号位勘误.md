@@ -285,3 +285,7 @@ Terminate/Core 置 pending），`deliver` 在 ring3 返回点按 `128+signo` 终
 （SIGSTOP/SIGCONT 仅分类后丢弃）、Core 文件。判据是 `t_signal_roundtrip` 的 G/I/J 三格（handles 档
 173/173 PASS(33)，`build/run-869-after2.log` / 串口 `build/run-013.log`，`J(槽清=true 回收清=true 默认终止=true)`；
 四条内核变异 `build/run-008.log`/`run-010.log`/`run-011.log`/`run-012.log` 均 FAIL(35)），详见 ADR-869。
+
+### 补记（2026-12-27，ADR-870，阶段 C 第二片）
+
+18/29 `kill` 不再走直接杀路径：对 `is_user` 任务统一 `signal::raise(9)` 并唤醒阻塞目标（`sched::wake_blocked_task`；`signal::kill_pending` + `block_current` 拒二次入睡），目标在 ring3 返回点由 ADR-869 默认动作按 `128+9=137` 终止；`kill_process_threads` 等待到 `Free`/槽换住户保持 18 号「真收掉线程数」ABI，无 ring3 返回点的内部内核线程仍同步 `terminate_task_if(gi,id)`（带快照 id 防 ABA）。**仍不做**：`EINTR`、`SIGCHLD`/wait、真实作业控制（SIGSTOP/SIGCONT 仅分类后丢弃）、信号嵌套/`sigaltstack`、Core 文件；handler-active 时 SIGKILL 走 3 秒超时兜底（退出码 1）未实现。判据是 `t_proc_kill` ⑥ 与 `t_signal_roundtrip` G 段 `阻塞拒=true`（handles 档 173/173 PASS(33)、ELF `0ec40d24…`，`build/run-870-final3.log` / 串口 `build/run-026.log`；三条最终源码变异均 FAIL(35)），详见 ADR-870。

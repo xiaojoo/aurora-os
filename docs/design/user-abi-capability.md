@@ -489,8 +489,9 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
   `handler_of` 恒 0，ADR-869 C1）；**默认动作表**自 ADR-869 C1 起生效：无 handler 的 Ignore 信号（17/23/28）
   立即消费并计 `IGNORED`，Terminate/Core 信号入 pending 并在 ring3 返回点按 `128+signo` 终止当前任务，
   Stop/Continue（含 SIGSTOP/SIGCONT）本片无作业控制仍按 `DROPPED` 丢弃；断管写统一 `raise(13)` 后返回
-  `E_PIPE`（无 handler 时默认终止 141）；`kill` 仍走 18/29 号的直接杀路径，**不经过信号**，属阶段 C
-  下一片；没有 `EINTR`；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
+  `E_PIPE`（无 handler 时默认终止 141）；18/29 `kill` 对用户任务自 ADR-870 C2 起统一 `raise(9)` 并唤醒阻塞
+  目标、等待到回收，退出码 137（无 ring3 返回点的内部内核线程仍同步收槽，返回仍是真收掉线程数；handler-active
+  时 SIGKILL 走 3 秒超时兜底、退出码 1，该边界未实现）；没有 `EINTR`；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
   留在 pending、解除屏蔽后再投，`SIGKILL`/`SIGSTOP` 两位不受屏蔽字影响；`how` 仍只收 0
   （`SIG_BLOCK`/`SIG_UNBLOCK` 未做）；
 - `create` 只建**空文件**（size 0、首簇 0），不分配簇；只收 8.3 短名；只写可写卷根目录；

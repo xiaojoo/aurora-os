@@ -852,12 +852,20 @@ fn t_signal_roundtrip() -> bool {
     syscall_dispatch(&mut f);
     let mask9_set = signal::mask_of(task) == (1 << (9 - 1));
     let raised9 = signal::raise(task, 9);
+    // ADR-870：SIGKILL 挂起时 block_current 必须拒绝入睡，阻塞循环才能退回用户返回路径。
+    let wake_tok = crate::sync::WaitToken { queue: 15, seq: 0x8690 };
+    let block_taken = crate::sched::block_current(wake_tok);
+    let block_refused = !block_taken
+        && matches!(crate::sched::state_of(task), crate::sched::TaskState::Running);
+    if block_taken {
+        let _ = crate::sched::wake_task(task, wake_tok);
+    }
     let took9 = signal::take_pending(task) == 9;
     // 取走待处理位而不投递（否则默认终止会杀掉测试任务）；再把屏蔽字归零
     f.rax = SYS_SIGMASK; f.rdi = 0; f.rsi = 0; f.rdx = 0;
     syscall_dispatch(&mut f);
     let unblockable_ok = kill_rejected && stop_rejected && mask9_set && raised9 && took9
-        && signal::mask_of(task) == 0;
+        && block_refused && signal::mask_of(task) == 0;
 
     let mask_enforced = mask11_set && raised_masked && held && unmasked
         && jumped_later && restored_later;
@@ -987,14 +995,14 @@ fn t_signal_roundtrip() -> bool {
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
          D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
          F(设={} 拉起={} 挡住={} 解除={} 投递={} 恢复={}) \
-         G(KILL拒={} STOP拒={} 待处理={}) \
+         G(KILL拒={} STOP拒={} 待处理={} 阻塞拒={}) \
          H(96号={} 2047号={} 越界拒={}) \
          I(CHLD忽略={} STOP丢弃={} TERM待处理={}) \
          J(槽清={} 回收清={} 默认终止={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
         bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
         mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
-        kill_rejected, stop_rejected, raised9 && took9,
+        kill_rejected, stop_rejected, raised9 && took9, block_refused,
         h96_ok, htop_ok, oob_ok, ignored_ok, stop_drop_ok, term_pending,
         spawn_cleared, cleared_on_reap, default_ok, ok
     );

@@ -15,6 +15,7 @@
 use crate::arch::x86_64::trap::TrapFrame;
 use crate::handle::{self, Handle};
 use crate::ktest;
+use crate::ktests::common::HELLO_ELF;
 use crate::user::{self, syscall_dispatch};
 use crate::{proc, sched};
 
@@ -204,6 +205,75 @@ fn t_proc_kill() -> bool {
         let _ = handle::close(hj2, owner);
     }
 
+    // ---- ⑥ ADR-870：用户任务 18 号走 SIGKILL（阻塞目标先被信号唤醒），
+    //     不直接 terminate_task；返回值仍为真收掉的线程数，退出码必须是 128+9=137。
+    let mut user_signal_ok = false;
+    let mut user_blocked = false;
+    let mut user_exit_137 = false;
+    let mut user_default_terminated = false;
+    let mut user_terminated = false;
+    let mut user_cleaned = false;
+    if let Some((hj3, hp3, pid3, js3)) = make_job_proc(owner) {
+        let attached3 = proc::proc_attach_thread(pid3).is_ok();
+        if attached3 {
+            match crate::user::load(HELLO_ELF) {
+                Ok(l) => {
+                    let term0 = crate::sched::signal::default_terminated();
+                    let kills0 = crate::user::kills();
+                    match sched::spawn_user(l.entry, l.stack_top, 0, l.owned) {
+                        Ok(g) => {
+                            let id = sched::id_of(g);
+                            let tok = crate::sync::WaitToken {
+                                queue: 15,
+                                seq: 0x8700_0000 | u64::from(id),
+                            };
+                            let bound = sched::set_proc_id(g, pid3);
+                            let blocked_set = bound && sched::block_task(g, tok);
+                            user_blocked = blocked_set
+                                && matches!(sched::state_of(g), sched::TaskState::Blocked(t) if t == tok);
+                            let mut fk = frame0();
+                            fk.rax = user::SYS_PROCESS_KILL;
+                            fk.rdi = hp3.0;
+                            syscall_dispatch(&mut fk);
+                            user_signal_ok = fk.rax == 1;
+                            user_exit_137 = proc::proc_exit_code(pid3) == 137;
+                            user_terminated = proc::proc_is_terminated(pid3);
+                            user_default_terminated =
+                                crate::sched::signal::default_terminated() == term0 + 1
+                                    && crate::user::kills() == kills0 + 1;
+                            if !user_terminated {
+                                let _ = sched::terminate_task_if(g, id);
+                            }
+                            let _ = crate::ktests::common::drain_reap();
+                            let reaped3 = proc::proc_reap(pid3).is_ok();
+                            let hp3c = handle::close(hp3, owner).is_ok();
+                            let job3 = proc::job_destroy(js3).is_ok();
+                            let hj3c = handle::close(hj3, owner).is_ok();
+                            user_cleaned = reaped3 && hp3c && job3 && hj3c;
+                        }
+                        Err(_) => {
+                            let _ = proc::proc_discard(pid3);
+                            let _ = proc::job_destroy(js3);
+                            let _ = handle::close(hj3, owner);
+                            let _ = handle::close(hp3, owner);
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = proc::proc_discard(pid3);
+                    let _ = proc::job_destroy(js3);
+                    let _ = handle::close(hj3, owner);
+                    let _ = handle::close(hp3, owner);
+                }
+            }
+        } else {
+            let _ = proc::proc_discard(pid3);
+            let _ = proc::job_destroy(js3);
+            let _ = handle::close(hj3, owner);
+            let _ = handle::close(hp3, owner);
+        }
+    }
+
     // ---- 清理：Job 销掉、两个句柄关掉。收尾不变量会点名"还有进程记录没交出去"
     //     与"还有句柄没关"，所以清理失败也要红。
     let mut cleaned = true;
@@ -213,11 +283,15 @@ fn t_proc_kill() -> bool {
     }
 
     let ok = writable_ok && narrow_denied && type_ok && threads_ok && killed_ok && terminated_ok
-        && stale_ok && by_pid_ok && empty_terminated && empty_reaped && no_cap_ok && cleaned;
+        && stale_ok && by_pid_ok && empty_terminated && empty_reaped && no_cap_ok && cleaned
+        && user_signal_ok && user_blocked && user_exit_137 && user_default_terminated
+        && user_terminated && user_cleaned;
     crate::log_info!(
-        "prockill: 判据={} 句柄带WRITE={} 收窄拒={} 类型拒={} 有线程={} 杀掉={} 已终止={} 句柄失效={} 按pid杀={} 空进程终止={} 空进程回收={} 无句柄拒={} 清理={}",
+        "prockill: 判据={} 句柄带WRITE={} 收窄拒={} 类型拒={} 有线程={} 杀掉={} 已终止={} 句柄失效={} 按pid杀={} 空进程终止={} 空进程回收={} 无句柄拒={} 清理={} 用户信号={} 阻塞唤醒={} 退出137={} 默认终止={} 用户终止={} 用户清理={}",
         ok, writable_ok, narrow_denied, type_ok, threads_ok, killed_ok, terminated_ok, stale_ok,
-        by_pid_ok, empty_terminated, empty_reaped, no_cap_ok, cleaned
+        by_pid_ok, empty_terminated, empty_reaped, no_cap_ok, cleaned,
+        user_signal_ok, user_blocked, user_exit_137, user_default_terminated,
+        user_terminated, user_cleaned
     );
     ok
 }
