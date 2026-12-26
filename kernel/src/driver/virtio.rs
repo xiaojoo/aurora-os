@@ -1649,7 +1649,7 @@ pub fn send_raw(frame: &[u8]) -> Result<Frame, VirtioError> {
             hash_after: hash,
         });
     }
-    bn(|d| {
+    let f = bn(|d| {
         let c = &d.ctx;
         let (mmio, dma, qsize) = (d.mmio, d.dma, d.qsize as usize);
         // 头：全零。`flags/gso_type/hdr_len/gso_size/csum_start/csum_offset` 全取"没有卸载"
@@ -1682,7 +1682,10 @@ pub fn send_raw(frame: &[u8]) -> Result<Frame, VirtioError> {
             used_len,
             hash_after: crate::ahci::fnv1a64(&back[..frame.len()]),
         })
-    })
+    })?;
+    // ADR-839：TX 帧只在这里计一次（e1000 路径已在 e1000::send_raw_net 内计）。
+    note_net_tx(frame.len());
+    Ok(f)
 }
 
 // ADR-166 决策 1：协议实现已搬到 `network/proto.rs`，帧布局常量也一起下沉。
@@ -1721,6 +1724,11 @@ static NET_RX_IRQ_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::At
 static NET_RX_IRQ_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static NET_RX_IRQ_POST_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static NET_RX_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+// ADR-839：L2 帧级收发累计（KiB/s 吞吐由 AUI 对两拍差值换算）。
+static NET_RX_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NET_TX_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NET_RX_PACKETS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NET_TX_PACKETS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static NET_RX_TAP_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static NET_RX_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static RX_TAP_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -1747,6 +1755,37 @@ pub struct NetRxStats {
     pub frames: u64,
     pub tap_drops: u64,
     pub post_drops: u64,
+}
+
+/// 网卡收发累计（ADR-839，L2 帧字节/包数；无网卡时全 0）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetTraffic {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+}
+
+/// 读网卡收发累计（Relaxed 原子读，无锁、零分配）。
+pub fn net_traffic() -> NetTraffic {
+    NetTraffic {
+        rx_bytes: NET_RX_BYTES.load(core::sync::atomic::Ordering::Relaxed),
+        tx_bytes: NET_TX_BYTES.load(core::sync::atomic::Ordering::Relaxed),
+        rx_packets: NET_RX_PACKETS.load(core::sync::atomic::Ordering::Relaxed),
+        tx_packets: NET_TX_PACKETS.load(core::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// 记一次成功发送（供 virtio 与 e1000 路径内部调用；每帧只调一次）。
+pub(crate) fn note_net_tx(bytes: usize) {
+    NET_TX_BYTES.fetch_add(bytes as u64, core::sync::atomic::Ordering::Relaxed);
+    NET_TX_PACKETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// 记一次成功接收（供 virtio 与 e1000 路径内部调用；每帧只调一次）。
+pub(crate) fn note_net_rx(bytes: usize) {
+    NET_RX_BYTES.fetch_add(bytes as u64, core::sync::atomic::Ordering::Relaxed);
+    NET_RX_PACKETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
 const RX_TAP_CAP: usize = 8;
@@ -1917,6 +1956,8 @@ fn rx_poll_with(d: &Net) -> Result<Option<NetRxFrame>, VirtioError> {
     c.dma_copy_out(d.rx_dma, O_RDATA, &mut frame.data[..n]).map_err(VirtioError::Ctx)?;
     rx_post(c, d.rx_dma, d.rx_bus, d.rx_qsize, d.mmio, d.rx_notify)?;
     NET_RX_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // ADR-839：RX 帧只在这里计一次（e1000 路径在 e1000::poll_rx_locked 内计）。
+    note_net_rx(n);
     NET_RX_PENDING.store(false, core::sync::atomic::Ordering::Release);
     Ok(Some(frame))
 }

@@ -109,6 +109,53 @@ pub enum OpenTarget {
     Terminal,
 }
 
+/// 文件管理器交给编辑器的真实文件请求（固定容量，零堆）。
+///
+/// 内核桌面循环拿它去只读 FAT32 根卷/文档目录读取内容；`docs=true` 表示
+/// 文件位于根卷的文档目录（文件管理器里的 `Documents` 槽）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenFileRequest {
+    /// 文件名 UTF-8 字节。
+    pub name: [u8; FILE_NAME_CAP],
+    /// 有效长度。
+    pub len: u8,
+    /// 是否位于文档目录。
+    pub docs: bool,
+}
+
+impl OpenFileRequest {
+    /// 空请求。
+    pub const EMPTY: Self = OpenFileRequest {
+        name: [0u8; FILE_NAME_CAP],
+        len: 0,
+        docs: false,
+    };
+
+    /// 文件名（非法 UTF-8 返回空串）。
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.len as usize]).unwrap_or("")
+    }
+}
+
+/// 大文件只读分页浏览的下一页读取请求（桌面 → 内核）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditorPageRequest {
+    /// 来源文件。
+    pub file: OpenFileRequest,
+    /// 文件内起始字节偏移。
+    pub offset: u32,
+    /// 窗口首行绝对行号（0 基；`lines_known=false` 时无效）。
+    pub line_base: u32,
+    /// 行号是否可信。
+    pub lines_known: bool,
+    /// 回退到上一页（加载后滚到页尾）。
+    pub back: bool,
+    /// 从 `offset` 起寻找下一个换行再开始窗口（跳到 EOF 用）。
+    pub align_start: bool,
+    /// 加载后滚到窗口底部。
+    pub scroll_to_end: bool,
+}
+
 /// 文件目录标识（基础目录为枚举，复制出的动态目录带槽号）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileDir {
@@ -197,14 +244,14 @@ impl FileDir {
             FileDir::Projects => "项目资料",
             FileDir::KernelDocs => "内核文档",
             FileDir::Design => "设计稿",
-            FileDir::Usb => "U 盘",
+            FileDir::Usb => "可写卷 /w",
             FileDir::Trash => "回收站",
             FileDir::Dynamic(_) => "文件夹",
         }
     }
 }
 
-/// 单个文件/目录条目（固定 40 字节：name 32 + 4 元数据 + size 4）。
+/// 单个文件/目录条目（固定 44 字节：name 32 + 4 元数据 + size 4 + 精确字节 4）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileEntry {
     name: [u8; FILE_NAME_CAP],
@@ -213,10 +260,22 @@ pub struct FileEntry {
     date: u8,
     child: u8,
     size_kb: u32,
+    /// 真实文件系统回填的精确字节数；0 表示沿用 `size_kb` 的设计稿口径。
+    bytes: u32,
 }
 
 impl FileEntry {
-    /// 构造一条文件/文件夹项。
+    const EMPTY: Self = Self {
+        name: [0u8; FILE_NAME_CAP],
+        name_len: 0,
+        kind: 0,
+        date: 0,
+        child: 0,
+        size_kb: 0,
+        bytes: 0,
+    };
+
+    /// 构造一条文件/文件夹项（设计稿演示数据，按 KB 计）。
     pub fn new(name: &str, kind: u8, size_kb: u32, date: u8, child: u8) -> Self {
         let mut e = Self {
             name: [0u8; FILE_NAME_CAP],
@@ -225,6 +284,24 @@ impl FileEntry {
             date,
             child,
             size_kb,
+            bytes: 0,
+        };
+        e.set_name(name);
+        e
+    }
+
+    /// 由真实文件系统目录项构造（ADR-812）：按扩展名推断图标类型，保留精确字节数。
+    pub fn from_fs(name: &str, is_dir: bool, bytes: u32, child: u8) -> Self {
+        let kind = if is_dir { FK_DIR } else { kind_from_name(name) };
+        let size_kb = if bytes == 0 { 0 } else { (bytes + 1023) / 1024 };
+        let mut e = Self {
+            name: [0u8; FILE_NAME_CAP],
+            name_len: 0,
+            kind,
+            date: 0,
+            child,
+            size_kb,
+            bytes,
         };
         e.set_name(name);
         e
@@ -271,6 +348,15 @@ impl FileEntry {
         self.size_kb
     }
 
+    /// 返回精确字节数（真实文件系统条目）；设计稿条目由 KB 口径折算。
+    pub const fn size_bytes(&self) -> u32 {
+        if self.bytes != 0 {
+            self.bytes
+        } else {
+            self.size_kb.saturating_mul(1024)
+        }
+    }
+
     /// 返回修改日期档位（越小越新）。
     pub const fn date(&self) -> u8 {
         self.date
@@ -304,6 +390,183 @@ impl FileEntry {
     }
 }
 
+fn kind_from_name(name: &str) -> u8 {
+    let b = name.as_bytes();
+    let mut dot = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'.' {
+            dot = Some(i);
+        }
+        i += 1;
+    }
+    let Some(d) = dot else { return FK_BIN };
+    let ext = &b[d + 1..];
+    let eq = |want: &[u8]| {
+        ext.len() == want.len()
+            && ext
+                .iter()
+                .zip(want.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    };
+    if eq(b"doc") || eq(b"docx") || eq(b"pdf") || eq(b"odt") {
+        FK_DOC
+    } else if eq(b"png") || eq(b"jpg") || eq(b"jpeg") || eq(b"gif") || eq(b"bmp") {
+        FK_IMAGE
+    } else if eq(b"rs")
+        || eq(b"c")
+        || eq(b"h")
+        || eq(b"cpp")
+        || eq(b"hpp")
+        || eq(b"py")
+        || eq(b"js")
+        || eq(b"jsx")
+        || eq(b"ts")
+        || eq(b"tsx")
+        || eq(b"vue")
+        || eq(b"java")
+        || eq(b"kt")
+        || eq(b"go")
+        || eq(b"sh")
+        || eq(b"sql")
+        || eq(b"toml")
+        || eq(b"json")
+        || eq(b"xml")
+        || eq(b"gradle")
+        || eq(b"html")
+        || eq(b"css")
+        || eq(b"scss")
+        || eq(b"yaml")
+        || eq(b"yml")
+    {
+        FK_CODE
+    } else if eq(b"txt") || eq(b"md") || eq(b"log") || eq(b"cfg") || eq(b"ini") {
+        FK_TEXT
+    } else if eq(b"mp3") || eq(b"wav") || eq(b"flac") || eq(b"ogg") {
+        FK_AUDIO
+    } else {
+        FK_BIN
+    }
+}
+
+/// 真实文件系统目录快照槽位数（根目录、文档目录、`/w` 可写卷及预留）。
+pub const FS_SNAPSHOT_DIRS: usize = 4;
+
+/// 可写卷动作文件名缓冲（FAT 8.3 上限 `XXXXXXXX.XXX` = 12 字节）。
+pub const FS_ACTION_NAME_CAP: usize = 12;
+
+/// 文件管理器发往内核的可写卷动作（ADR-838；零堆定长）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesAction {
+    /// 在 `/w` 根目录新建空文件；`name` 必须是合法 8.3 名（ASCII）。
+    CreateFile {
+        /// 8.3 文件名原始字节（不足部分补 0）。
+        name: [u8; FS_ACTION_NAME_CAP],
+        /// 文件名有效长度。
+        name_len: u8,
+    },
+    /// 删除 `/w` 根目录中的文件。
+    Delete {
+        /// 8.3 文件名原始字节（不足部分补 0）。
+        name: [u8; FS_ACTION_NAME_CAP],
+        /// 文件名有效长度。
+        name_len: u8,
+    },
+}
+
+impl FilesAction {
+    /// 动作目标的 8.3 文件名切片。
+    pub fn name_bytes(&self) -> &[u8] {
+        match self {
+            FilesAction::CreateFile { name, name_len } | FilesAction::Delete { name, name_len } => {
+                &name[..(*name_len as usize).min(FS_ACTION_NAME_CAP)]
+            }
+        }
+    }
+}
+
+/// 一个目录的真实条目快照（固定容量，零堆）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsSnapshotDir {
+    /// 目录槽号。
+    pub slot: u8,
+    /// 父目录槽号。
+    pub parent: u8,
+    /// 该目录是否允许写操作（ADR-838：`/w` 可写卷槽为 true，根/DOCS 为 false）。
+    pub writable: bool,
+    /// 有效条目数。
+    pub len: u8,
+    /// 固定容量条目数组。
+    pub entries: [FileEntry; DIR_ENTRY_CAP],
+}
+
+impl FsSnapshotDir {
+    const EMPTY: Self = Self {
+        slot: 0,
+        parent: 0,
+        writable: false,
+        len: 0,
+        entries: [FileEntry::EMPTY; DIR_ENTRY_CAP],
+    };
+
+    /// 新建一个空目录快照。
+    pub const fn empty(slot: u8, parent: u8) -> Self {
+        let mut d = Self::EMPTY;
+        d.slot = slot;
+        d.parent = parent;
+        d
+    }
+
+    /// 追加条目；超出固定容量时返回 false。
+    pub fn push(&mut self, e: FileEntry) -> bool {
+        if self.len as usize >= DIR_ENTRY_CAP {
+            return false;
+        }
+        self.entries[self.len as usize] = e;
+        self.len += 1;
+        true
+    }
+
+    /// 当前条目数。
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+}
+
+/// 内核回填的文件系统真实目录快照（ADR-812）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsSnapshot {
+    /// 根卷是否成功挂载；未挂载时文件管理器显示空列表并提示。
+    pub mounted: bool,
+    /// 根卷是否只读；只读时写操作会给出提示而不改内存树。
+    pub read_only: bool,
+    /// 有效目录快照数。
+    pub len: u8,
+    /// 固定容量目录快照数组。
+    pub dirs: [FsSnapshotDir; FS_SNAPSHOT_DIRS],
+}
+
+impl FsSnapshot {
+    /// 新建未挂载的空快照。
+    pub const fn empty() -> Self {
+        Self {
+            mounted: false,
+            read_only: true,
+            len: 0,
+            dirs: [FsSnapshotDir::EMPTY; FS_SNAPSHOT_DIRS],
+        }
+    }
+
+    /// 追加目录快照；超出固定槽位时忽略。
+    pub fn push_dir(&mut self, d: FsSnapshotDir) {
+        if self.len as usize >= FS_SNAPSHOT_DIRS {
+            return;
+        }
+        self.dirs[self.len as usize] = d;
+        self.len += 1;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DirData {
     entries: [FileEntry; DIR_ENTRY_CAP],
@@ -313,14 +576,7 @@ struct DirData {
 
 impl DirData {
     const EMPTY: Self = Self {
-        entries: [FileEntry {
-            name: [0u8; FILE_NAME_CAP],
-            name_len: 0,
-            kind: 0,
-            date: 0,
-            child: 0,
-            size_kb: 0,
-        }; DIR_ENTRY_CAP],
+        entries: [FileEntry::EMPTY; DIR_ENTRY_CAP],
         len: 0,
         parent: 0,
     };
@@ -334,14 +590,7 @@ struct TrashData {
 
 impl TrashData {
     const EMPTY: Self = Self {
-        entry: FileEntry {
-            name: [0u8; FILE_NAME_CAP],
-            name_len: 0,
-            kind: 0,
-            date: 0,
-            child: 0,
-            size_kb: 0,
-        },
+        entry: FileEntry::EMPTY,
         origin: 0,
     };
 }
@@ -421,60 +670,91 @@ pub struct FilesState {
     pub notice: [u8; NOTICE_CAP],
     /// 通知文本长度。
     pub notice_len: u8,
+    /// 当前文件树读自真实快照（ADR-812/838）；此时写操作按目录槽位的 `writable` 位放行。
+    pub read_only: bool,
+    /// ADR-838：可写目录位图（bit slot；仅快照模式有效）。
+    writable_mask: u16,
+    /// 当前是否已回填真实快照（演示模式仍走内存写模型）。
+    snapshot_mode: bool,
+    /// 快照是否挂载（根卷读取成功）。
+    mounted: bool,
+    /// 等待内核执行的可写卷动作（长度 1；AUI 不直接写盘）。
+    pending_action: Option<FilesAction>,
+    opened_name: [u8; FILE_NAME_CAP],
+    opened_len: u8,
+    opened_docs: bool,
 }
 
 impl FilesState {
+    /// 零初始化基线（编译期常量）：`Desktop` 初始化时直接内联到字段，
+    /// 避免 debug 构建在启动栈上再复制一份 6 KiB 的 `FilesState` 临时值。
+    pub const EMPTY: Self = Self {
+        dirs: [DirData::EMPTY; DIR_POOL],
+        dir_len: BASE_DIRS as u8,
+        trash: [TrashData::EMPTY; TRASH_CAP],
+        trash_len: 0,
+        clip: Clipboard {
+            entries: [FileEntry::EMPTY; CLIP_CAP],
+            len: 0,
+            source: 0,
+            cut: false,
+            active: false,
+        },
+        dir: FileDir::Documents,
+        history: [0u8; HIST_CAP],
+        hist_len: 0,
+        hist_pos: 0,
+        sel: -1,
+        selected: 0,
+        sort_key: FS_SORT_NAME,
+        sort_asc: true,
+        search: [0u8; SEARCH_CAP],
+        search_len: 0,
+        search_focus: false,
+        path_buf: [0u8; PATH_CAP],
+        path_len: 0,
+        path_edit: false,
+        path_error: false,
+        rename: [0u8; FILE_NAME_CAP],
+        rename_len: 0,
+        renaming: false,
+        rename_idx: -1,
+        show_checkboxes: true,
+        show_extensions: true,
+        show_hidden: false,
+        show_borders: true,
+        more_open: false,
+        menu_open: false,
+        menu_x: 0,
+        menu_y: 0,
+        menu_row: -1,
+        zoom: 38,
+        scroll: 0,
+        notice: [0u8; NOTICE_CAP],
+        notice_len: 0,
+        read_only: false,
+        writable_mask: 0xFFFF,
+        snapshot_mode: false,
+        mounted: true,
+        pending_action: None,
+        opened_name: [0u8; FILE_NAME_CAP],
+        opened_len: 0,
+        opened_docs: false,
+    };
+
+    /// 原地恢复默认文件树并打开文档目录（不产生大结构体返回值）。
+    pub fn reset_defaults(&mut self) {
+        *self = Self::EMPTY;
+        self.build_initial_tree();
+        self.history[0] = FileDir::Documents.index();
+        self.hist_len = 1;
+        self.hist_pos = 0;
+    }
+
     /// 构造默认文件树并打开文档目录。
     pub fn new() -> Self {
-        let mut s = Self {
-            dirs: [DirData::EMPTY; DIR_POOL],
-            dir_len: BASE_DIRS as u8,
-            trash: [TrashData::EMPTY; TRASH_CAP],
-            trash_len: 0,
-            clip: Clipboard {
-                entries: [FileEntry::new("", FK_TEXT, 0, 0, u8::MAX); CLIP_CAP],
-                len: 0,
-                source: 0,
-                cut: false,
-                active: false,
-            },
-            dir: FileDir::Documents,
-            history: [0u8; HIST_CAP],
-            hist_len: 0,
-            hist_pos: 0,
-            sel: -1,
-            selected: 0,
-            sort_key: FS_SORT_NAME,
-            sort_asc: true,
-            search: [0u8; SEARCH_CAP],
-            search_len: 0,
-            search_focus: false,
-            path_buf: [0u8; PATH_CAP],
-            path_len: 0,
-            path_edit: false,
-            path_error: false,
-            rename: [0u8; FILE_NAME_CAP],
-            rename_len: 0,
-            renaming: false,
-            rename_idx: -1,
-            show_checkboxes: true,
-            show_extensions: true,
-            show_hidden: false,
-            show_borders: true,
-            more_open: false,
-            menu_open: false,
-            menu_x: 0,
-            menu_y: 0,
-            menu_row: -1,
-            zoom: 38,
-            scroll: 0,
-            notice: [0u8; NOTICE_CAP],
-            notice_len: 0,
-        };
-        s.build_initial_tree();
-        s.history[0] = FileDir::Documents.index();
-        s.hist_len = 1;
-        s.hist_pos = 0;
+        let mut s = Self::EMPTY;
+        s.reset_defaults();
         s
     }
 
@@ -642,6 +922,119 @@ impl FilesState {
         self.trash_len = 5;
     }
 
+    fn dir_writable(&self, slot: u8) -> bool {
+        self.mounted && (slot as usize) < 16 && (self.writable_mask & (1u16 << slot)) != 0
+    }
+
+    pub(crate) fn current_writable(&self) -> bool {
+        self.dir_writable(self.dir.index())
+    }
+
+    /// 真实快照的可写卷走 8.3 写路径：工具栏「新建」应新建文本文档。
+    pub(crate) fn writable_text_only(&self) -> bool {
+        self.snapshot_mode && self.current_writable()
+    }
+
+    fn sync_read_only(&mut self) {
+        self.read_only = !self.current_writable();
+    }
+
+    fn deny_if_readonly(&mut self) -> bool {
+        if self.current_writable() {
+            return false;
+        }
+        if !self.mounted {
+            self.set_notice("根文件系统未挂载");
+        } else if self.dir == FileDir::Usb {
+            self.set_notice("可写卷 /w 未挂载");
+        } else {
+            self.set_notice("只读根卷：写操作未接入内核");
+        }
+        true
+    }
+
+    /// 可写卷在真实快照模式下只开放基础动作；其余写操作给明确通知。
+    fn writable_limited(&mut self) -> bool {
+        if self.snapshot_mode && self.current_writable() {
+            self.set_notice("可写卷仅支持新建文本文档/删除（8.3）");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 取走待内核执行的可写卷动作（ADR-838）。
+    pub(crate) fn take_action(&mut self) -> Option<FilesAction> {
+        self.pending_action.take()
+    }
+
+    /// 内核执行结果回执：写通知。
+    pub(crate) fn note_action(&mut self, ok: bool, msg: &str) {
+        if ok {
+            self.set_notice(msg);
+        } else if msg.is_empty() {
+            self.set_notice("写操作失败");
+        } else {
+            self.set_notice(msg);
+        }
+    }
+
+    /// 用内核回填的真实目录快照替换演示文件树（ADR-812）。
+    pub fn apply_snapshot(&mut self, snap: &FsSnapshot) {
+        for d in self.dirs.iter_mut() {
+            *d = DirData::EMPTY;
+        }
+        self.dir_len = BASE_DIRS as u8;
+        let n = (snap.len as usize).min(FS_SNAPSHOT_DIRS);
+        let mut k = 0usize;
+        let mut mask = 0u16;
+        while k < n {
+            let src = &snap.dirs[k];
+            let slot = src.slot as usize;
+            if slot < DIR_POOL {
+                let mut d = DirData::EMPTY;
+                let len = (src.len as usize).min(DIR_ENTRY_CAP);
+                d.entries = src.entries;
+                d.len = len as u8;
+                d.parent = src.parent.min((DIR_POOL - 1) as u8);
+                self.dirs[slot] = d;
+                if src.writable && slot < 16 {
+                    mask |= 1u16 << slot;
+                }
+                if slot + 1 > self.dir_len as usize {
+                    self.dir_len = (slot + 1) as u8;
+                }
+            }
+            k += 1;
+        }
+        self.trash = [TrashData::EMPTY; TRASH_CAP];
+        self.trash_len = 0;
+        self.clip.len = 0;
+        self.clip.active = false;
+        self.clip.cut = false;
+        self.sort_key = FS_SORT_NAME;
+        self.sort_asc = true;
+        self.writable_mask = mask;
+        self.snapshot_mode = true;
+        self.mounted = snap.mounted;
+        self.pending_action = None;
+        if !snap.mounted {
+            self.dir = FileDir::Root;
+        } else if self.dir.index() as usize >= self.dir_len as usize
+            || (self.dir == FileDir::Usb && (mask & (1u16 << FileDir::Usb.index())) == 0)
+        {
+            self.dir = FileDir::Root;
+        }
+        self.sync_read_only();
+        self.reset_view_state();
+        if !snap.mounted {
+            self.set_notice("根文件系统未挂载");
+        }
+        self.history[0] = self.dir.index();
+        self.hist_len = 1;
+        self.hist_pos = 0;
+    }
+
     fn set_base(&mut self, slot: u8, parent: u8, entries: &[FileEntry]) {
         let mut d = DirData {
             entries: [FileEntry::new("", FK_TEXT, 0, 0, u8::MAX); DIR_ENTRY_CAP],
@@ -704,6 +1097,7 @@ impl FilesState {
             self.hist_len = (pos + 1) as u8;
         }
         self.dir = next;
+        self.sync_read_only();
         self.reset_view_state();
         self.clear_search();
     }
@@ -1013,6 +1407,55 @@ impl FilesState {
         }
     }
 
+    /// 文件管理器树视图用：取指定目录槽的原始条目切片（不经过搜索/排序过滤）。
+    pub fn tree_entries(&self, slot: u8) -> &[FileEntry] {
+        let s = slot as usize;
+        if s >= self.dir_len as usize || s >= DIR_POOL {
+            return &[];
+        }
+        let d = &self.dirs[s];
+        let n = (d.len as usize).min(DIR_ENTRY_CAP);
+        &d.entries[..n]
+    }
+
+    /// 目录槽的父槽号（槽无效时返回 None；用于校验树边确实存在）。
+    pub fn tree_parent(&self, slot: u8) -> Option<u8> {
+        let s = slot as usize;
+        if s >= self.dir_len as usize || s >= DIR_POOL {
+            return None;
+        }
+        Some(self.dirs[s].parent)
+    }
+
+    /// 把树视图里的文件交给编辑器：记录打开请求（`docs` 由目录槽决定）。
+    pub fn activate_tree_file(&mut self, slot: u8, idx: usize) -> Option<OpenTarget> {
+        let s = slot as usize;
+        if s >= self.dir_len as usize || s >= DIR_POOL {
+            return None;
+        }
+        let e = *self.dirs[s].entries.get(idx)?;
+        if e.is_dir() {
+            return None;
+        }
+        self.clear_notice();
+        self.opened_name = e.name;
+        self.opened_len = e.name_len;
+        self.opened_docs = slot == FileDir::Documents.index();
+        Some(match e.kind() {
+            FK_IMAGE => OpenTarget::Photos,
+            FK_DOC => OpenTarget::Browser,
+            FK_CODE | FK_TEXT => OpenTarget::Editor,
+            _ => OpenTarget::Terminal,
+        })
+    }
+
+    /// 在文件管理器中切到根目录/文档目录（供编辑器标签菜单“在文件管理器中显示”）。
+    pub fn show_tree_dir(&mut self, slot: u8) {
+        if slot == FileDir::Root.index() || slot == FileDir::Documents.index() {
+            self.open(FileDir::from_slot(slot));
+        }
+    }
+
     /// 回收站条目对应的原始目录槽号。
     pub fn row_origin(&self, row: usize) -> Option<u8> {
         if !self.is_trash() {
@@ -1099,6 +1542,47 @@ impl FilesState {
                 }
             }
             r += 1;
+        }
+        sum
+    }
+
+    /// 当前目录可见文件的总大小（精确字节，真实目录条目用）。
+    pub fn visible_bytes(&self) -> u32 {
+        let mut sum = 0u32;
+        let mut idx = [0u8; DIR_ENTRY_CAP];
+        let n = self.visible_indices(&mut idx);
+        let mut r = 0usize;
+        while r < n {
+            if let Some(e) = self.row_entry(r) {
+                if !e.is_dir() {
+                    sum = sum.saturating_add(e.size_bytes());
+                }
+            }
+            r += 1;
+        }
+        sum
+    }
+
+    /// 选中文件的总大小（精确字节）。
+    pub fn selected_bytes(&self) -> u32 {
+        let mut sum = 0u32;
+        if self.is_trash() {
+            let mut i = 0usize;
+            while i < self.trash_len as usize {
+                if self.is_selected_stored(i) {
+                    sum = sum.saturating_add(self.trash[i].entry.size_bytes());
+                }
+                i += 1;
+            }
+            return sum;
+        }
+        let d = &self.dirs[self.cur_slot() as usize];
+        let mut i = 0usize;
+        while i < d.len as usize {
+            if self.is_selected_stored(i) && !d.entries[i].is_dir() {
+                sum = sum.saturating_add(d.entries[i].size_bytes());
+            }
+            i += 1;
         }
         sum
     }
@@ -1232,12 +1716,30 @@ impl FilesState {
             return None;
         }
         self.clear_notice();
+        // 记录本次激活的真实文件，供桌面在切到编辑器后向内核取内容。
+        self.opened_name = e.name;
+        self.opened_len = e.name_len;
+        self.opened_docs = self.dir == FileDir::Documents;
         Some(match e.kind() {
             FK_IMAGE => OpenTarget::Photos,
             FK_DOC => OpenTarget::Browser,
             FK_CODE | FK_TEXT => OpenTarget::Editor,
             _ => OpenTarget::Terminal,
         })
+    }
+
+    /// 取出最近一次激活的文件请求（取走即清空，避免重复打开）。
+    pub fn take_opened_request(&mut self) -> Option<OpenFileRequest> {
+        if self.opened_len == 0 {
+            return None;
+        }
+        let req = OpenFileRequest {
+            name: self.opened_name,
+            len: self.opened_len,
+            docs: self.opened_docs,
+        };
+        self.opened_len = 0;
+        Some(req)
     }
 
     /// 打开指定可见行的文件夹或返回打开目标。
@@ -1504,8 +2006,14 @@ impl FilesState {
 
     /// 在当前目录新建文件夹并自动命名。
     pub fn new_folder(&mut self) -> bool {
+        if self.deny_if_readonly() {
+            return false;
+        }
         if self.is_trash() {
             self.set_notice("回收站不能新建文件夹");
+            return false;
+        }
+        if self.writable_limited() {
             return false;
         }
         let slot = self.cur_slot();
@@ -1552,11 +2060,93 @@ impl FilesState {
         None
     }
 
+    /// 生成可写卷可用的下一个 8.3 文件名：`NEW.TXT`、`NEW1.TXT`…（ADR-838）。
+    fn next_new_83_name(&self) -> Option<([u8; FS_ACTION_NAME_CAP], usize)> {
+        let slot = self.cur_slot() as usize;
+        let mut idx = 0u32;
+        while idx < 1000 {
+            let mut buf = [0u8; FS_ACTION_NAME_CAP];
+            let mut n = 0usize;
+            buf[n] = b'N';
+            n += 1;
+            buf[n] = b'E';
+            n += 1;
+            buf[n] = b'W';
+            n += 1;
+            if idx > 0 {
+                let mut tmp = [0u8; 4];
+                let mut k = 4usize;
+                let mut v = idx;
+                loop {
+                    k -= 1;
+                    tmp[k] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                let dlen = 4 - k;
+                if n + dlen + 4 > FS_ACTION_NAME_CAP {
+                    return None;
+                }
+                buf[n..n + dlen].copy_from_slice(&tmp[k..]);
+                n += dlen;
+            }
+            buf[n] = b'.';
+            n += 1;
+            buf[n] = b'T';
+            n += 1;
+            buf[n] = b'X';
+            n += 1;
+            buf[n] = b'T';
+            n += 1;
+            let Ok(s) = core::str::from_utf8(&buf[..n]) else { return None };
+            let mut exists = false;
+            let mut i = 0usize;
+            while i < self.dirs[slot].len as usize {
+                if self.dirs[slot].entries[i].name() == s {
+                    exists = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !exists {
+                return Some((buf, n));
+            }
+            idx += 1;
+        }
+        None
+    }
+
     /// 在当前目录新建文本文档并自动命名。
     pub fn new_text(&mut self) -> bool {
+        if self.deny_if_readonly() {
+            return false;
+        }
         if self.is_trash() {
             self.set_notice("回收站不能新建文件");
             return false;
+        }
+        // ADR-838：真实快照的可写卷只通过内核动作队列新建 8.3 空文件，不在内存里伪造。
+        if self.snapshot_mode {
+            if self.dir != FileDir::Usb {
+                self.set_notice("可写卷仅支持 /w 根目录");
+                return false;
+            }
+            if self.pending_action.is_some() {
+                self.set_notice("上一写操作尚未完成");
+                return false;
+            }
+            let Some((name, len)) = self.next_new_83_name() else {
+                self.set_notice("可写卷新文件名已用尽");
+                return false;
+            };
+            self.pending_action = Some(FilesAction::CreateFile {
+                name,
+                name_len: len as u8,
+            });
+            self.set_notice("正在新建文本文档…");
+            return true;
         }
         let slot = self.cur_slot();
         if self.dirs[slot as usize].len as usize >= DIR_ENTRY_CAP {
@@ -1588,6 +2178,12 @@ impl FilesState {
 
     /// 对唯一选中项开始重命名。
     pub fn rename_begin(&mut self) -> bool {
+        if self.deny_if_readonly() {
+            return false;
+        }
+        if self.writable_limited() {
+            return false;
+        }
         if self.is_trash() || self.selected_count() != 1 || self.sel < 0 {
             self.set_notice("请选择一个文件或文件夹");
             return false;
@@ -1776,6 +2372,12 @@ impl FilesState {
 
     /// 把剪贴板条目复制或移动到当前目录。
     pub fn paste(&mut self) -> bool {
+        if self.deny_if_readonly() {
+            return false;
+        }
+        if self.writable_limited() {
+            return false;
+        }
         if !self.clip.active {
             self.set_notice("剪贴板为空");
             return false;
@@ -1949,6 +2551,45 @@ impl FilesState {
 
     /// 把选中项移入回收站。
     pub fn delete_selected(&mut self) -> bool {
+        if self.deny_if_readonly() {
+            return false;
+        }
+        if self.snapshot_mode && self.current_writable() {
+            if self.dir != FileDir::Usb {
+                self.set_notice("可写卷仅支持 /w 根目录");
+                return false;
+            }
+            if self.pending_action.is_some() {
+                self.set_notice("上一写操作尚未完成");
+                return false;
+            }
+            if self.selected_count() != 1 || self.sel < 0 {
+                self.set_notice("可写卷仅支持删除单个文件");
+                return false;
+            }
+            let slot = self.cur_slot() as usize;
+            let idx = self.sel as usize;
+            let Some(e) = self.dirs[slot].entries.get(idx) else {
+                return false;
+            };
+            if e.is_dir() {
+                self.set_notice("可写卷暂不支持删除目录（8.3 写路径）");
+                return false;
+            }
+            let name_s = e.name();
+            if name_s.is_empty() || name_s.len() > FS_ACTION_NAME_CAP {
+                self.set_notice("文件名超过 FAT 8.3 限制");
+                return false;
+            }
+            let mut name = [0u8; FS_ACTION_NAME_CAP];
+            name[..name_s.len()].copy_from_slice(name_s.as_bytes());
+            self.pending_action = Some(FilesAction::Delete {
+                name,
+                name_len: name_s.len() as u8,
+            });
+            self.set_notice("正在删除…");
+            return true;
+        }
         if self.is_trash() {
             return self.trash_purge_selected();
         }
@@ -2001,6 +2642,9 @@ impl FilesState {
 
     /// 把回收站选中项还原到原目录。
     pub fn trash_restore_selected(&mut self) -> bool {
+        if self.deny_if_readonly() {
+            return false;
+        }
         if !self.is_trash() {
             return false;
         }
@@ -2062,6 +2706,9 @@ impl FilesState {
 
     /// 永久删除回收站选中项。
     pub fn trash_purge_selected(&mut self) -> bool {
+        if self.deny_if_readonly() {
+            return false;
+        }
         if !self.is_trash() || self.selected == 0 {
             return false;
         }

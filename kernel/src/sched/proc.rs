@@ -100,6 +100,8 @@ struct ProcEntry {
     gen: u32,
     /// 只在 `used` 为真期间有效；由 `proc_create` 在 VMM 内写，`proc_reap`/`proc_discard` 在 VMM 内读。
     job: u16,
+    /// 父进程号（ADR-837：任务监视器进程树用）。创建时写入，销毁随槽复位；无父为 `NO_PROC`。
+    parent_pid: u16,
     threads: AtomicU16,
     signal: AtomicU32,
     /// 这个进程名下那张 AS 的 `(槽号, 世代)`（P5c-3a，ADR-075 决策 8）。
@@ -149,6 +151,7 @@ const PROC_EMPTY: ProcEntry = ProcEntry {
     aspace: NO_ASPACE,
     as_gen: 0,
     job: 0,
+    parent_pid: NO_PROC,
     threads: AtomicU16::new(0),
     signal: AtomicU32::new(SIG_RUNNING),
     fd_table: AtomicU64::new(0),
@@ -224,6 +227,13 @@ pub fn job_create(parent: Option<u16>, max_procs: u32, max_pages: u64) -> Result
 
 /// 创建一个进程，占住 Job 的一个进程额度。返回进程表槽号。
 pub fn proc_create(job: u16) -> Result<u16, ProcError> {
+    proc_create_with_parent(job, NO_PROC)
+}
+
+/// 建一个带父进程号的进程（ADR-837：任务监视器进程树）。
+///
+/// 与 `proc_create` 的差别只有 `parent_pid` 一格；不改变额度、地址空间或调度语义。
+pub fn proc_create_with_parent(job: u16, parent_pid: u16) -> Result<u16, ProcError> {
     // ADR-180：fd 表**懒分配**——`proc_create` 不预分配，首次用到时才分。
     //
     // 为什么不是创建时就分：每个进程 1 页，而 `t_proc_job_wait` 这类用例
@@ -248,6 +258,7 @@ pub fn proc_create(job: u16) -> Result<u16, ProcError> {
             .ok_or(ProcError::TableFull)?;
         s.procs[slot].gen = s.procs[slot].gen.wrapping_add(1);
         s.procs[slot].job = job;
+        s.procs[slot].parent_pid = parent_pid;
         s.procs[slot].threads.store(0, Ordering::Relaxed);
         s.procs[slot].signal.store(SIG_RUNNING, Ordering::Relaxed);
         s.procs[slot].used.store(true, Ordering::Release);
@@ -331,6 +342,8 @@ pub struct ProcInfo {
     pub exit_code: u32,
     /// 名下那张 AS 的槽号（**内部用**，调用方查完页数就丢）。
     pub aspace: u16,
+    /// 父进程号（ADR-837）；无父为 `NO_PROC`。
+    pub parent_pid: u16,
 }
 
 /// 进程表容量（27 号枚举的游标上界）。
@@ -352,9 +365,9 @@ pub fn proc_info(idx: usize) -> Option<ProcInfo> {
             return None;
         }
         let sig = e.signal.load(Ordering::Acquire);
-        Some((e.gen, e.job, e.aspace, e.threads.load(Ordering::Acquire), sig))
+        Some((e.gen, e.job, e.aspace, e.parent_pid, e.threads.load(Ordering::Acquire), sig))
     });
-    let (gen, job, aspace, threads, sig) = live?;
+    let (gen, job, aspace, parent_pid, threads, sig) = live?;
     Some(ProcInfo {
         pid: idx as u16,
         gen,
@@ -363,6 +376,7 @@ pub fn proc_info(idx: usize) -> Option<ProcInfo> {
         terminated: sig & SIG_TERMINATED != 0,
         exit_code: sig & !SIG_TERMINATED,
         aspace,
+        parent_pid,
     })
 }
 

@@ -99,6 +99,20 @@ impl Rendered {
         self.cmd_len += 1;
     }
 
+    /// 和 `push_rect_with_fill` 同一个记账纪律，只是命令换成 `DrawCmd::RoundRect`
+    /// （圆角矩形——借鉴 GPUI 的 Quad 设计，纯 CPU 整数扫描线实现）。
+    pub fn push_rect_with_round_fill(&mut self, r: Rect, radius: Px, rgba: u32) {
+        if self.rect_len >= MAX_CMDS || self.cmd_len >= MAX_CMDS {
+            return;
+        }
+        let ci = self.cmd_len;
+        self.rects[self.rect_len] = r;
+        self.rect_cmd[self.rect_len] = ci;
+        self.rect_len += 1;
+        self.cmds[ci] = DrawCmd::RoundRect { rect: r, radius, rgba };
+        self.cmd_len += 1;
+    }
+
     /// **ADR-587：第 `i` 个矩形对应的颜色**（没有命令时为 `None`）。
     ///
     /// **它代替了 ADR-586 的 `cmd_rgba(r, i)`** —— 那个假设下标相同，
@@ -110,6 +124,10 @@ impl Rendered {
         }
         match self.cmds.get(ci)? {
             DrawCmd::FillRect { rgba, .. } => Some(*rgba),
+            // RoundRect 一样有颜色，按下标查颜色不该因为"这个矩形带圆角"
+            // 就突然查不到——否则 push_rect_with_round_fill 和 push_rect_with_fill
+            // 看着遵守同一套对账纪律，实际上 fill_rgba_of 这边悄悄漏了一半。
+            DrawCmd::RoundRect { rgba, .. } => Some(*rgba),
             _ => None,
         }
     }
@@ -163,6 +181,10 @@ pub fn render_to<T: PixelTarget>(cmds: &[DrawCmd], target: &mut T) -> usize {
             }
             // Blit 本片不实现（需要源图所有权）
             DrawCmd::Blit { .. } => {}
+            DrawCmd::RoundRect { rect, radius, rgba } => {
+                n += 1;
+                let _written = aui_core::fill_round_rect(target, rect, radius, rgba);
+            }
         }
     }
     n
@@ -349,18 +371,28 @@ pub fn toggle(at: Rect, checked: bool, on_rgba: u32, off_rgba: u32, knob_rgba: u
     r
 }
 
+/// 一张圆角面板——`aui-widgets` 第一个真正产出 `DrawCmd::RoundRect` 的控件
+/// （借鉴 GPUI 的 Quad 设计，但是纯 CPU 整数扫描线实现，不碰 GPU）。
+///
+/// 这填的是 `aui-desktop::paint.rs` 之前只能靠自己手写圆角渲染器的那个缺口——
+/// 以前 `DrawCmd` 画不出圆角，现在控件库自己就能产出带圆角的矩形了。
+pub fn rounded_panel(at: Rect, radius: Px, rgba: u32) -> Rendered {
+    let mut r = Rendered::empty();
+    r.push_rect_with_round_fill(at, radius, rgba);
+    r
+}
+
 /// Fluent 风格"胶囊开关"的颜色与滑块位置决策（不产出 `DrawCmd`）。
 ///
 /// ## 为什么不像 [`toggle`] 一样产出 `Rendered`
 ///
-/// `aui_core::DrawCmd` 只有 `FillRect`/`Blit` 两种命令——画不出胶囊形轨道
-/// （圆角 = 高度一半）和圆形滑块。本函数只决策"轨道什么颜色、滑块圆心在哪、
-/// 半径多大"，像素渲染（圆角矩形 / 圆）交给调用方自己的渲染器
-/// （例如 `aui-desktop` 已有的 `round_rect`/`fill_circle`）。
-///
-/// 这样做是为了不去改 `DrawCmd` 这个被 `aui-render`/`aui-compositor`/
-/// `aui-host` 等多个 crate 穷尽匹配（`match`）的公开类型——那是一处
-/// 没有编译环境就不该碰的高风险改动。
+/// `aui_core::DrawCmd` 现在有了 `RoundRect`，半径取 `高度一半` 就是胶囊轨道、
+/// 取 `宽高相等且半径=半边` 就是圆——理论上能表达了。但本函数仍然只决策
+/// "轨道什么颜色、滑块圆心在哪、半径多大"，不产出 `Rendered`——因为把
+/// `aui-desktop::paint.rs` 里已经验证过、带抗锯齿的 `toggle_pill` 换成这里
+/// 硬边 `RoundRect` 会是一次视觉倒退，不应该顺手做掉。像素渲染（圆角矩形 / 圆）
+/// 继续交给调用方自己的渲染器（例如 `aui-desktop` 已有的
+/// `round_rect`/`fill_circle`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TogglePillGeom {
     /// 轨道颜色（已按 `checked` 选好）。
@@ -1018,6 +1050,32 @@ mod tests {
 
     fn rect(w: u16, h: u16) -> Rect {
         Rect { origin: aui_core::Point { x: Px::ZERO, y: Px::ZERO }, w: Px(w), h: Px(h) }
+    }
+
+    // ---- rounded_panel / push_rect_with_round_fill ----
+
+    #[test]
+    fn rounded_panel_produces_one_round_rect_cmd() {
+        let r = rounded_panel(rect(40, 20), Px(8), 0xABCD);
+        assert_eq!(r.cmds().len(), 1, "一张面板只该有一条命令");
+        match r.cmds()[0] {
+            DrawCmd::RoundRect { rect: rr, radius, rgba } => {
+                assert_eq!(rr, rect(40, 20));
+                assert_eq!(radius, Px(8));
+                assert_eq!(rgba, 0xABCD);
+            }
+            _ => panic!("rounded_panel 必须产出 RoundRect，不是别的命令"),
+        }
+        assert_eq!(r.rects()[0], rect(40, 20), "布局矩形也要记上，供点击区域复用");
+    }
+
+    #[test]
+    fn rounded_panel_fill_rgba_of_matches_push_rect_with_fill_contract() {
+        // push_rect_with_round_fill 和 push_rect_with_fill 必须遵守同一套
+        // rect/cmd 下标对账纪律（ADR-587），否则 fill_rgba_of 这类按下标
+        // 查颜色的函数会悄悄错位。
+        let r = rounded_panel(rect(40, 20), Px(8), 0xABCD);
+        assert_eq!(r.fill_rgba_of(0), Some(0xABCD), "按下标查颜色必须拿到和构造时一样的值");
     }
 
     // ---- W1/W2：每个控件布局 + 绘制命令

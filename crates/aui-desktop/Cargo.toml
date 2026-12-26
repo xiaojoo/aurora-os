@@ -15,6 +15,7 @@ aui-text = { path = "../aui-text" }
 aui-widgets = { path = "../aui-widgets" }
 aui-shell = { path = "../aui-shell" }
 aui-calc = { path = "../aui-calc" }
+aui-editor = { path = "../aui-editor" }
 
 [lints]
 workspace = true

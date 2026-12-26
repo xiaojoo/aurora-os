@@ -16,6 +16,8 @@ pub mod initramfs;
 #[cfg(any(feature = "gpt-probe", feature = "fs-ro"))]
 pub mod gpt;
 pub mod vfs;
+#[cfg(feature = "fs-ro")]
+pub mod usage;
 #[cfg(feature = "fs-open")]
 pub mod part;
 #[cfg(feature = "fs-ro")]

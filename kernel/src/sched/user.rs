@@ -2031,7 +2031,8 @@ fn sys_process_create(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if !crate::proc::job_live(job, jgen) {
         return E_BAD_HANDLE;
     }
-    let pid = match crate::proc::proc_create(job) {
+    let parent_pid = crate::sched::proc_id_of(owner.0);
+    let pid = match crate::proc::proc_create_with_parent(job, parent_pid) {
         Ok(p) => p,
         Err(_) => { crate::log_info!("11: proc_create Exhausted"); return E_EXHAUSTED; }
     };

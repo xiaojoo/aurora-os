@@ -53,6 +53,78 @@ impl Px {
     }
 }
 
+// --------------------------------------------------------------------------- 圆角矩形渲染
+
+/// 整数开方（向下取整），`distribute`/布局那组函数旁边本来就没有，这里单独补一个。
+///
+/// 和 `aui-desktop::paint.rs` 里已经跑过的同名函数同一个算法，只是搬到这里让
+/// `aui-widgets`/`aui-render` 都能用同一份，不用各自复制一遍（两边都已经依赖
+/// `aui-core`，加一个 `pub fn` 不反向、不新增依赖）。
+const fn isqrt(n: u32) -> u32 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n / 2 + 1;
+    loop {
+        let y = (x + n / x) / 2;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
+
+/// 圆角矩形第 `row` 行（0 基，从矩形顶边数）相对左右边各要收缩多少像素。
+///
+/// `radius` 会先被 `min(w/2, h/2)` 夹住——半径超过矩形一半时按半矩形算，不会画出
+/// 负收缩或整行消失。中间的直边行收缩为 0；顶部/底部圆弧行按勾股定理算收缩量。
+pub fn corner_inset(rect: Rect, radius: Px, row: Px) -> Px {
+    let r = radius.0.min(rect.w.0 / 2).min(rect.h.0 / 2);
+    if r == 0 || rect.h.0 == 0 || row.0 >= rect.h.0 {
+        return Px::ZERO;
+    }
+    // 离最近那条边（上或下）有多远；圆弧只在离边 < r 的行里起效。
+    let from_edge = row.0.min(rect.h.0 - 1 - row.0);
+    if from_edge as u32 >= r as u32 {
+        return Px::ZERO;
+    }
+    let r32 = r as u32;
+    let d = r32 - from_edge as u32 - 1; // 行中心到圆心的竖直距离（像素格近似）
+    if d >= r32 {
+        return Px(r);
+    }
+    let inset = r32 - isqrt(r32 * r32 - d * d);
+    Px(inset.min(r as u32) as u16)
+}
+
+/// 把一个圆角矩形真正画到 `target` 上——`DrawCmd::RoundRect` 的唯一实现方，
+/// `aui-widgets::render_to` 与 `aui-render::execute*` 都调用这一份，不各写一遍。
+///
+/// **v1 诚实边界**：硬边，不做覆盖率抗锯齿（见 `DrawCmd::RoundRect` 的文档）。
+///
+/// 返回**真正写入的像素数**（每行收缩后的交集宽度之和），让调用方（`aui-render` 的
+/// `ExecStats::pixels`）能精确统计，不用自己重新推导一遍"收缩了多少"。
+pub fn fill_round_rect<T: PixelTarget>(target: &mut T, rect: Rect, radius: Px, rgba: u32) -> u64 {
+    if rect.w.0 == 0 || rect.h.0 == 0 {
+        return 0;
+    }
+    let mut written = 0u64;
+    let mut row = 0u16;
+    while row < rect.h.0 {
+        let inset = corner_inset(rect, radius, Px(row)).0;
+        let half_w = rect.w.0 / 2;
+        let inset = inset.min(half_w); // 矩形很窄时收缩不能把左右边挤反
+        let x0 = rect.origin.x.0.saturating_add(inset);
+        let x1 = rect.origin.x.0.saturating_add(rect.w.0).saturating_sub(inset);
+        if x1 > x0 {
+            target.fill_span(rect.origin.y.0.saturating_add(row), x0, x1, rgba);
+            written = written.saturating_add((x1 - x0) as u64);
+        }
+        row += 1;
+    }
+    written
+}
+
 /// 点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Point {
@@ -1706,6 +1778,31 @@ pub enum DrawCmd {
         /// 源图索引。
         image: u32,
     },
+    /// 圆角矩形填充——借鉴 GPUI 的 Quad（带圆角半径的矩形）设计，但不是抄它的代码：
+    /// 这里是纯 CPU 整数扫描线算法（见 [`fill_round_rect`]），不碰 GPU/纹理/着色器，
+    /// 不依赖 std 或堆，可在内核/用户态 `no_std` 目标上直接执行。
+    ///
+    /// ## 为什么要加这个变体
+    ///
+    /// `DrawCmd` 原来只有 `FillRect`/`Blit`，画不出圆角——这正是 `aui-desktop` 的
+    /// `paint.rs` 一直绕开 `aui-widgets` 自己写渲染器的根因。加这个变体后，
+    /// `aui-widgets` 的控件函数才能真正产出"胶囊形轨道""圆角卡片"这类视觉，
+    /// 不用再靠调用方自己二次实现。
+    ///
+    /// ## v1 诚实边界：硬边，不做抗锯齿
+    ///
+    /// 圆角用整数开方算出每一行的收缩量（和 `aui-desktop::paint.rs` 里已经验证过的
+    /// `corner_inset` 算法同构），但本版本**不做覆盖率抗锯齿**——边缘是硬边阶梯，
+    /// 不是平滑弧线。抗锯齿需要按子像素覆盖率加权混合，是比这更大的一块工作，
+    /// 留给下一片，不在这里顺手做掉、也不假装做了。
+    RoundRect {
+        /// 目标矩形。
+        rect: Rect,
+        /// 圆角半径（会被 `min(w/2, h/2)` 夹住，超界不会画歪)。
+        radius: Px,
+        /// 预乘后的颜色（RGBA8888）。
+        rgba: u32,
+    },
 }
 
 /// 绘制目标。实现留给 `aui-render`；这里只声明契约。
@@ -1814,6 +1911,85 @@ mod tests {
 
     fn rect(w: u16, h: u16) -> Rect {
         Rect { origin: Point::default(), w: Px(w), h: Px(h) }
+    }
+
+    // ---- 圆角矩形渲染 ----
+
+    /// `isqrt`：完全平方数精确，非完全平方数向下取整。
+    #[test]
+    fn isqrt_exact_and_floor() {
+        assert_eq!(isqrt(0), 0);
+        assert_eq!(isqrt(1), 1);
+        assert_eq!(isqrt(4), 2);
+        assert_eq!(isqrt(9), 3);
+        assert_eq!(isqrt(100), 10);
+        assert_eq!(isqrt(99), 9, "99 不是完全平方数，应向下取整到 9");
+        assert_eq!(isqrt(2), 1);
+    }
+
+    /// 半径为 0：任何行都不收缩——退化成普通矩形。
+    #[test]
+    fn corner_inset_zero_radius_never_insets() {
+        let r = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(20), h: Px(20) };
+        for row in [0u16, 1, 10, 19] {
+            assert_eq!(corner_inset(r, Px::ZERO, Px(row)), Px::ZERO);
+        }
+    }
+
+    /// 中间的直边行（离上下边都 >= 半径）收缩为 0；顶部第 0 行收缩量 == 半径
+    /// （正好在圆心同一水平线上方一格，最窄）。
+    #[test]
+    fn corner_inset_middle_rows_are_straight() {
+        let r = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(40), h: Px(40) };
+        let radius = Px(8);
+        // 中间行（第 20 行，离上下边都是 20 >= 8）不收缩。
+        assert_eq!(corner_inset(r, radius, Px(20)), Px::ZERO, "直边行不该收缩");
+        // 顶部第 0 行应该收缩（圆角起效区），且收缩量 <= 半径。
+        let top = corner_inset(r, radius, Px(0));
+        assert!(top.0 > 0 && top.0 <= radius.0, "顶部行应在 (0, radius] 之间，实际 {}", top.0);
+    }
+
+    /// 半径超过矩形一半：按 `min(w/2, h/2)` 夹住，不画出负收缩或整行消失。
+    #[test]
+    fn corner_inset_clamps_oversized_radius() {
+        let r = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(10), h: Px(10) };
+        // 声明半径 100，远超过 w/2=5、h/2=5，应被夹到 5。
+        let inset = corner_inset(r, Px(100), Px(0));
+        assert!(inset.0 <= 5, "半径应被 min(w/2,h/2) 夹住，实际收缩 {}", inset.0);
+    }
+
+    /// 半径为 0 时，`fill_round_rect` 写入的像素数应该正好等于 `w * h`
+    /// （和普通 `FillRect` 一样，没有任何收缩）。
+    #[test]
+    fn fill_round_rect_zero_radius_fills_full_area() {
+        let mut inner = NullTarget;
+        let mut ct = CountingTarget::new(&mut inner);
+        let r = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(6), h: Px(4) };
+        let written = fill_round_rect(&mut ct, r, Px::ZERO, 0xFFFF_FFFF);
+        assert_eq!(written, 24, "6x4 无圆角应该写满 24 个像素");
+        assert_eq!(ct.pixels() as u64, written, "返回值必须和 CountingTarget 实测的一致");
+    }
+
+    /// 有圆角时，写入的像素数应该严格小于整个矩形面积——角上确实被削掉了。
+    #[test]
+    fn fill_round_rect_with_radius_writes_fewer_pixels_than_bbox() {
+        let mut inner = NullTarget;
+        let mut ct = CountingTarget::new(&mut inner);
+        let r = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px(20), h: Px(20) };
+        let written = fill_round_rect(&mut ct, r, Px(8), 0xFFFF_FFFF);
+        let full_area = 20u64 * 20u64;
+        assert!(written > 0 && written < full_area, "圆角应该削掉一些像素，但不能削成空：{}", written);
+        assert_eq!(ct.pixels() as u64, written, "返回值必须和实测一致");
+    }
+
+    /// 零宽/零高直接返回 0，不触碰 target（没有行可画）。
+    #[test]
+    fn fill_round_rect_empty_rect_writes_nothing() {
+        let mut inner = NullTarget;
+        let mut ct = CountingTarget::new(&mut inner);
+        let r = Rect { origin: Point { x: Px(0), y: Px(0) }, w: Px::ZERO, h: Px(10) };
+        assert_eq!(fill_round_rect(&mut ct, r, Px(4), 0xFFFF_FFFF), 0);
+        assert_eq!(ct.pixels(), 0);
     }
 
     // ---- Column：与 Row 逐条镜像 ----

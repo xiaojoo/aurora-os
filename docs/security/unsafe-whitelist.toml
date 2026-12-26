@@ -403,7 +403,8 @@ U2 = 11
 # 不撞 ADR-044 棘轮（首版直调 time::tsc 实测撞红）。对账：666+1=667、U1 146+1=147。
 # 2026-12-20 ADR-766：capability/handle U2 10→11；total 667→668、U2 158→159。
 # 2026-12-22 ADR-795：user/shell U1 5→6、U5 10→11；total 668→670、U1 147→148、U5 233→234。
-total = 670
+# 2026-12-24 ADR-829：sched/mod U4 18→19（task_cpu_cycles 只读快照，同 state_of 形状）；total 670→671、U4 76→77。
+total = 671
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -466,7 +467,8 @@ U3 = 2
 # 第十九片：driver/ahci 4 → 0（见上）。
 # 第二十片：smp 的 AP_ARGS（3 处）与 AP_ROLE（3 处）清零，percpu 的 `Sync` impl +1。
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
-U4 = 76
+# 2026-12-24 ADR-829：sched/mod 新增 1 处 U4（task_cpu_cycles 的只读快照）。
+U4 = 77
 U5 = 234
 U6 = 51
 
@@ -701,7 +703,9 @@ U1 = 7
 # 它猜"有没有基线"的方式是读内存内容，两个方向都可能错；字段不会。
 # 对账：11-1=10、total 709-1=708。
 U2 = 10
-U4 = 18
+# 2026-12-24 ADR-829：U4 18 → 19。`task_cpu_cycles` 的只读快照（逐字段读 busy_tsc/switch_tsc/state，
+# 与 `state_of`/`runs_of` 同形：只读、不取 RUNQ、不整体复制 Task）。
+U4 = 19
 
 [modules."sched/proc"]
 U4 = 3

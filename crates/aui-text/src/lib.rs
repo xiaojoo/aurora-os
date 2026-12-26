@@ -1472,6 +1472,27 @@ mod tests {
     }
 
     #[test]
+    fn aui_ui_font_has_photo_viewer_symbols() {
+        // 图片查看器工具栏/信息栏新增符号（host-ui photos-app.slint）两档字重都必须有字形。
+        for ch in ['°', '‹', '›', '↻', 'ⓘ', '▤'] {
+            for weight in [FontWeight::Regular, FontWeight::SemiBold] {
+                let g = ui_glyph(ch, weight)
+                    .unwrap_or_else(|| panic!("{ch:?} ({weight:?}) 必须补进 AUI 字库"));
+                assert!(g.advance() > 0, "{ch:?} 推进宽必须为正");
+                let mut ink = 0u32;
+                for y in 0..16usize {
+                    for x in 0..g.width() {
+                        if g.alpha(y, x) > 0 {
+                            ink += 1;
+                        }
+                    }
+                }
+                assert!(ink > 0, "{ch:?} ({weight:?}) 必须有墨迹");
+            }
+        }
+    }
+
+    #[test]
     fn aui_ui_font_has_antialias_and_no_vertical_overflow() {
         let mut mid = 0usize;
         for ch in ['A', 'g', '中', '文', '，', '0'] {

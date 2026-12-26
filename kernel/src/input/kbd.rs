@@ -47,6 +47,13 @@ static TAIL: AtomicUsize = AtomicUsize::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 /// 上一条是不是 `0xE0` 前缀。只在 ISR 里读写，且 ISR 不嵌套同一 IRQ ⇒ 单所有者。
 static EXT: AtomicBool = AtomicBool::new(false);
+/// `E0 F0 xx` 的 `F0` 之后的尾字节标记（ADR-814）：方向键的扩展 break 是
+/// `E0 F0 48`，若不标记，`48` 会被 `step` 再解一次 `Ui(0x80)` ⇒ 松键触发一次方向键。
+/// **只在 ISR 里读写**（同 `EXT`）。
+static EXT_RELEASE: AtomicBool = AtomicBool::new(false);
+/// Shift 是否按着（ADR-814）：左 Shift = `0x2A`/`0xAA`，右 Shift = `0x36`/`0xB6`。
+/// **只在 ISR 里读写**（同 `EXT`）。
+static SHIFT: AtomicBool = AtomicBool::new(false);
 /// Ctrl 是否按着（S6q）。左 Ctrl 的 make/break 是 `0x1D`/`0x9D`，
 /// 右 Ctrl 是 `E0 1D`/`E0 9D`——两种都在 `sc` 那一层看得到，所以只看这两个字节。
 /// **只在 ISR 里读写**（同 `EXT`，ISR 不嵌套同一个 IRQ ⇒ 单所有者）。
@@ -112,7 +119,12 @@ const CHAR_MAP: [u8; 128] = [
 /// 一个扫描码字节的归类。ISR 的账目**只由它决定**——如果 ISR 自己再看一遍 bit7，
     /// 那"解码器把 break 当 make"这类错就永远不会在环那一侧露出来（本机实测：变异 N1
     /// 注入后 `入环` 仍是 19，因为 ISR 的重复过滤把错误遮住了）。所以这里做成单一证人。
-/// #58：给 UI 的方向键（0x80 = 上、0x81 = 下）。单一槽，`take_ui_key` 取走即清。
+/// #58 / ADR-814：给 UI 的键槽（单一槽，`take_ui_key` 取走即清）。
+///
+/// 编码：`0x80 | code | 修饰位` —— code 低 4 位：
+/// 0 上、1 下、2 左、3 右、4 Home、5 End、6 PageUp、7 PageDown、8 Delete；
+/// 修饰位：`0x10` Shift、`0x20` Ctrl（与 `aui_editor::{UI_UP..,UI_SHIFT,UI_CTRL}` 一致）。
+/// 单独按方向键时就是旧的 `0x80`（上）/`0x81`（下），终端 `inject_arrow` 口径不变。
 static UI_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// 面板开着（模态）：Esc / Enter 在这时**归 UI**，不进控制台环。
@@ -214,14 +226,23 @@ pub fn step(prev_ext: bool, sc: u8) -> (bool, Code) {
         return (true, Code::ExtPrefix);
     }
     if prev_ext {
-        // #58：方向键（`E0 48` / `E0 50`）留给 UI；其余扩展码仍按"吃掉"处理。
-        if sc == 0x48 {
-            return (false, Code::Ui(0x80));
+        // ADR-814：把 set-1 扩展码映射到 UI 键槽低 4 位 code。
+        let ui = match sc {
+            0x48 => 0, // ↑
+            0x50 => 1, // ↓
+            0x4B => 2, // ←
+            0x4D => 3, // →
+            0x47 => 4, // Home
+            0x4F => 5, // End
+            0x49 => 6, // PageUp
+            0x51 => 7, // PageDown
+            0x53 => 8, // Delete
+            _ => 0xFF,
+        };
+        if ui != 0xFF {
+            return (false, Code::Ui(0x80 | ui));
         }
-        if sc == 0x50 {
-            return (false, Code::Ui(0x81));
-        }
-        // 扩展序列（方向键、Home 等）：本片不解码，但要数得出来。
+        // 其余扩展序列（右 Ctrl、右 Alt 等）：本片不解码，但要数得出来。
         // `0xF0` 是扩展 break 的前缀，后面还有一拍真码，所以这一拍**保持扩展态**；
         // 其余字节吃掉并复位。少了这个区分，`E0 F0 12` 的最后一拍会被当普通 make 解出字符。
         return (sc == 0xF0, Code::ExtTail);
@@ -245,6 +266,43 @@ pub fn apply_ctrl(ctrl: bool, c: u8) -> u8 {
         c & 0x1F
     } else {
         c
+    }
+}
+
+/// Shift + 键 ⇒ US 布局的可见字符（ADR-814）。
+///
+/// **只在 Shift 状态为真时调用**：字母转大写；数字/符号按 US 104 键盘的上档位转换；
+/// 其余字节原样返回。未映射的码（0x00）不经过这里。
+pub fn apply_shift(shifted: bool, c: u8) -> u8 {
+    if !shifted {
+        return c;
+    }
+    if c.is_ascii_lowercase() {
+        return c - 32;
+    }
+    match c {
+        b'`' => b'~',
+        b'1' => b'!',
+        b'2' => b'@',
+        b'3' => b'#',
+        b'4' => b'$',
+        b'5' => b'%',
+        b'6' => b'^',
+        b'7' => b'&',
+        b'8' => b'*',
+        b'9' => b'(',
+        b'0' => b')',
+        b'-' => b'_',
+        b'=' => b'+',
+        b'[' => b'{',
+        b']' => b'}',
+        b'\\' => b'|',
+        b';' => b':',
+        b'\'' => b'"',
+        b',' => b'<',
+        b'.' => b'>',
+        b'/' => b'?',
+        _ => c,
     }
 }
 
@@ -298,14 +356,29 @@ pub fn kbd_isr() -> bool {
 /// **用例与 ISR 调同一个函数。**
 pub fn feed_scancode(sc: u8) {
 let prev = EXT.load(Ordering::Relaxed);
+// ADR-814：`E0 F0 xx` 的尾字节只吞不判——上一拍已置释放标记。否则松开方向键
+// （`E0 F0 48`）会把 `48` 再解成 `Ui(0x80)`，一次按键触发两次。
+if prev && EXT_RELEASE.load(Ordering::Relaxed) {
+    EXT_RELEASE.store(false, Ordering::Relaxed);
+    EXT.store(false, Ordering::Relaxed);
+    SWALLOWED.fetch_add(1, Ordering::Relaxed);
+    return;
+}
 let (now_ext, code) = step(prev, sc);
+if prev && sc == 0xF0 {
+    EXT_RELEASE.store(true, Ordering::Relaxed);
+}
 EXT.store(now_ext, Ordering::Relaxed);
 // ADR-786：Ctrl 修饰键状态。左 Ctrl = 0x1D 按下 / 0x9D 松开；右 Ctrl = E0 1D / E0 9D，
 // 低 7 位同为 0x1D。必须在这里按**原始 sc** 看：扩展前缀那拍已被 `step` 消费，
 // 归类（Unmapped / ExtTail / Break）保持不变，所以分账等式不受影响。
-// 此前 `CTRL` 只被读、从未被写 ⇒ 真实键盘的 Ctrl+C 永远是 'c'(0x63)，到不了 0x03。
 if sc & 0x7F == 0x1D {
     CTRL.store(sc & 0x80 == 0, Ordering::Relaxed);
+}
+// ADR-814：Shift 修饰键状态（左 0x2A/0xAA，右 0x36/0xB6）。归类仍是 Unmapped/Break，
+// 分账等式不受影响；真正的上档转换在 Code::Char 分支里做。
+if sc & 0x7F == 0x2A || sc & 0x7F == 0x36 {
+    SHIFT.store(sc & 0x80 == 0, Ordering::Relaxed);
 }
 // **分账**：一个字节只落进一格，于是 `字节 = 入环 + 丢弃 + break + 扩展 + 吞掉 + 不映射`
 // 是一条宿主机能独立复算的闭合判据；缺任何一格，等式就先在那一格上咬人。
@@ -326,15 +399,22 @@ match code {
     }
     Code::Ui(k) => {
         // 单一槽：UI 每拍取一次；没取走就被下一次覆盖（丢一次方向键无害）。
-        UI_KEY.store(k, Ordering::Release);
+        // ADR-814：带上 Shift / Ctrl 修饰位（0x10 / 0x20）。
+        let shift = if SHIFT.load(Ordering::Relaxed) { 0x10 } else { 0 };
+        let ctrl = if CTRL.load(Ordering::Relaxed) { 0x20 } else { 0 };
+        UI_KEY.store(k | shift | ctrl, Ordering::Release);
         // 账目：这一字节**没变成字符**，仍记在"吞掉"格 —— 与它从前当 ExtTail 时同格，
         // 于是分账等式（见 `kbd_isr` 的分账注释）不用改口径。
         SWALLOWED.fetch_add(1, Ordering::Relaxed);
     }
     Code::Char(c) => {
-        // S6q：Ctrl 按着就把字母压成控制码（Ctrl+C = 0x03）。账目不变：
-        // 这个字节仍然只落进"入环"这一格，只是入环的**值**是控制码。
-        let c = apply_ctrl(CTRL.load(Ordering::Relaxed), c);
+        // ADR-814：Ctrl 优先（Ctrl+C 等仍压成控制码，Shift 不改变控制码）；
+        // 未按 Ctrl 时按 Shift 做上档转换（小写→大写、数字/符号→上档符号）。
+        let c = if CTRL.load(Ordering::Relaxed) {
+            apply_ctrl(true, c)
+        } else {
+            apply_shift(SHIFT.load(Ordering::Relaxed), c)
+        };
         // ADR-786：Ctrl+C/V/X 归终端 UI（复制/粘贴/剪切）；不归 UI 时照旧走控制台环。
         if shortcut_claims(SHORTCUT_EN.load(Ordering::Relaxed), c) {
             SHORTCUT.store(c, Ordering::Release);
@@ -464,17 +544,18 @@ pub fn inject_char(ch: u8) -> bool {
 }
 
 
-/// ADR-789：把 UI 方向键槽（0x80 上 / 0x81 下）翻成终端转义序列
-/// `ESC [ A` / `ESC [ B` 注入控制台字符环，供 shell 的 `EscParser` 消费。
+/// ADR-789 / ADR-814：把 UI 方向键槽（低 4 位 0 = 上、1 = 下，可带 Shift/Ctrl 修饰位）
+/// 翻成终端转义序列 `ESC [ A` / `ESC [ B` 注入控制台字符环，供 shell 的 `EscParser` 消费。
 ///
 /// 走 `inject_char` 的同一条环写路径，**不进 `PUSHED` 分账**：这三个字节是
 /// 一次按键的展开，不是三个扫描码字节，否则 `字节 = 入环 + 丢弃 + break + 扩展 + 吞掉 + 不映射` 恒等式会被打破。
 /// 先看空位 >= 3，宁可整段不送也不送半截（半个 `ESC [` 会被 shell 当字面字符）。
-/// 非方向键返回 `true`（已丢弃，不算失败）。
+/// 非上下方向键返回 `true`（已丢弃，不算失败）。
 pub fn inject_arrow(k: u8) -> bool {
-    let last = if k == 0x80 {
+    let code = k & 0x0F;
+    let last = if code == 0 {
         b'A'
-    } else if k == 0x81 {
+    } else if code == 1 {
         b'B'
     } else {
         return true;

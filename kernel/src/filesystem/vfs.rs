@@ -301,7 +301,7 @@ impl Block for AhciDisk {
             return Err(BlockError::Refused);
         }
         #[cfg(feature = "live-iso")]
-        if self.port == 5 {
+        if self.port == 5 && !ahci_port_online(5) {
             let start = (lba as usize).checked_mul(SECTOR_BYTES).ok_or(BlockError::Refused)?;
             let end = start.checked_add(dst.len()).ok_or(BlockError::Refused)?;
             if end > LIVE_ROOT_IMG.len() {

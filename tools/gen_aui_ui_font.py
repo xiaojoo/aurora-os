@@ -9,7 +9,8 @@
   + left(i8) + width(u8) + advance(u8)。
 - crates/aui-text/src/aui_font.rs：include_bytes! 与小常量。
 
-字体来源：Noto Sans SC Variable（OFL-1.1），权重轴 Regular=450 / SemiBold=600。
+字体来源：Noto Sans SC Variable（OFL-1.1），权重轴 Regular=450 / SemiBold=600；
+个别缺失符号（U+21BB ↻）退回 DejaVu Sans（自由许可）栅格化。
 不使用系统商用字体；仓库不提交整份 TTF，只提交派生位图。
 
 用法：
@@ -29,6 +30,43 @@ FONT_CANDIDATES = [
     r"C:\Windows\Fonts\NotoSansSC-Regular.otf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 ]
+
+
+def symbol_font_candidates():
+    """Noto Sans SC 缺失符号（如 U+21BB ↻）的回退字体：DejaVu Sans（自由许可）。
+
+    必须优先比例字体 DejaVuSans.ttf：等宽 DejaVuSansMono 的 ↻ 只有 8px 宽
+    （14px em 下缩成一个小「U」形，箭头与圆环挤在一起），比例体为 12px 圆环，
+    才与 host-ui 桌面的符号回退观感一致。Mono 仅兜底。
+    """
+    cands = [
+        r"C:\Windows\Fonts\DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    ]
+    try:
+        import sysconfig
+        for key in ("purelib", "platlib"):
+            base = sysconfig.get_paths().get(key)
+            if base:
+                cands.append(
+                    str(
+                        pathlib.Path(base)
+                        / "matplotlib"
+                        / "mpl-data"
+                        / "fonts"
+                        / "ttf"
+                        / "DejaVuSans.ttf"
+                    )
+                )
+    except Exception:
+        pass
+    cands.append(r"C:\Windows\Fonts\DejaVuSansMono_0.ttf")
+    return cands
+
+
+# 主字体没有的码点：用回退字体栅格化（两档字重共用同一份图标字形）。
+SYMBOL_OVERRIDE = {0x21BB}
 
 PIXEL_SIZE = 14
 BASELINE = 12
@@ -51,6 +89,12 @@ EXTRA_SYMBOLS = [
     0xFF01, 0xFF08, 0xFF09, 0xFF0C, 0xFF0E,  # ！ （ ） ， ．
     0xFF1A, 0xFF1B, 0xFF1F, 0xFF5E,  # ：；？～
     0x00A5,  # ¥
+    # 图片查看器工具栏/信息栏符号（host-ui photos-app.slint：▤ ‹ › ↻ ⓘ 与 旋转 N°）。
+    0x00B0,  # °
+    0x2039, 0x203A,  # ‹ ›
+    0x21BB,  # ↻
+    0x24D8,  # ⓘ
+    0x25A4,  # ▤
 ]
 
 
@@ -80,6 +124,17 @@ def pick_font():
             except Exception:
                 continue
     raise SystemExit("找不到可用字体（需要 Noto Sans SC）")
+
+
+def pick_symbol_font():
+    from PIL import ImageFont
+    for p in symbol_font_candidates():
+        if pathlib.Path(p).exists():
+            try:
+                return ImageFont.truetype(p, PIXEL_SIZE), p
+            except Exception:
+                continue
+    raise SystemExit("找不到符号回退字体（需要 DejaVu Sans，用于 U+21BB ↻）")
 
 
 def set_weight(font, weight):
@@ -148,6 +203,10 @@ def build():
     font, path = pick_font()
     extra_cps = sorted(set(load_wide_cps()) | set(EXTRA_SYMBOLS))
     glyphs = list(range(0x20, 0x7F)) + extra_cps
+    sym_font = None
+    sym_path = ""
+    if any(cp in SYMBOL_OVERRIDE for cp in glyphs):
+        sym_font, sym_path = pick_symbol_font()
 
     # 字距两档一致（weight 450 为度量源），布局宽度不会因字重抖动。
     adv_font = pick_font()[0]
@@ -158,7 +217,11 @@ def build():
         set_weight(font, weight)
         blob = bytearray()
         for cp in glyphs:
-            blob += render_record(font, chr(cp), adv_font)
+            if cp in SYMBOL_OVERRIDE:
+                # 回退字体无字重轴：两档用同一份栅格化结果。
+                blob += render_record(sym_font, chr(cp), sym_font)
+            else:
+                blob += render_record(font, chr(cp), adv_font)
         weight_blobs.append(bytes(blob))
 
     header = struct.pack(
@@ -166,7 +229,7 @@ def build():
     )
     cp_bytes = b"".join(struct.pack("<I", cp) for cp in extra_cps)
     data = header + cp_bytes + b"".join(weight_blobs)
-    return data, path, len(glyphs), len(extra_cps)
+    return data, path, sym_path, len(glyphs), len(extra_cps)
 
 
 def write_module(glyph_count, cp_count):
@@ -174,7 +237,7 @@ def write_module(glyph_count, cp_count):
     semi_off = reg_off + glyph_count * RECORD_SIZE
     src = f"""//! **ADR-804**：AUI 桌面比例字体资源（生成物，勿手改）。
 //!
-//! 生成器：`tools/gen_aui_ui_font.py --write`（Noto Sans SC OFL-1.1）。
+//! 生成器：`tools/gen_aui_ui_font.py --write`（Noto Sans SC OFL-1.1；↻ 回退 DejaVu Sans）。
 //! 二进制布局：16 字节头 + 非 ASCII 码点表 `CP_COUNT × u32`
 //! + Regular / SemiBold 各 `GLYPH_COUNT × 131` 字节记录。
 
@@ -195,8 +258,10 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--write", action="store_true")
     a = ap.parse_args()
-    data, path, glyph_count, cp_count = build()
+    data, path, sym_path, glyph_count, cp_count = build()
     print(f"字体: {path}")
+    if sym_path:
+        print(f"符号回退: {sym_path}（U+21BB）")
     print(f"字形: {glyph_count}（ASCII 95 + 非 ASCII {cp_count}），{len(data)} 字节")
     if a.check:
         old = ASSET.read_bytes() if ASSET.exists() else b""

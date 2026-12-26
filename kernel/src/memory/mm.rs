@@ -1998,9 +1998,11 @@ static BOOT_STACK_HI: AtomicU64 = AtomicU64::new(0);
 /// 失败时**不换栈**，继续用 `.bss` 那条并打一行 warn：
 /// 启动路径上宁可少一层保护，也不能因为一条加固措施起不来。
 pub fn relocate_to_guarded_stack(cont: extern "C" fn(usize) -> !) -> ! {
-    // 16 页 = 64 KiB，与 `.bss` 那条同量：ktest 实测最深 42 KB，留 22 KB 余量。
-    // 第一页是 guard（不映射），所以整段 VA 要 17 页。
-    const PAGES: usize = 16;
+    // 32 页 = 128 KiB：`desktop-ui` 在 debug 下把 `Desktop` 整值放栈上，
+    // 实测 `desktop_ui_loop` 栈帧 0x10588（≈66,952 B，含 ADR-829 放大的任务监视器状态），
+    // 再叠一层绘制调用链就会击穿 16 页（64 KiB）踩进 guard 页（`#DF`，ADR-814 实拍）。
+    // 第一页是 guard（不映射），所以整段 VA 要 33 页。
+    const PAGES: usize = 32;
     if let Some((lo, hi)) = build_guarded_boot_stack(PAGES) {
         // `guard_mapped` 是本片唯一的自证：guard 页没进页表 ⇒ 踩到它必然 `#PF`，
         // 这是分页硬件的保证，不需要真去踩一次。`body_mapped` 是反证 ——
@@ -2012,7 +2014,7 @@ pub fn relocate_to_guarded_stack(cont: extern "C" fn(usize) -> !) -> ! {
         // 只换 rsp、写回同一个 CR3、尾跳 —— 复用既有的 `mm_relocate`，不新开 asm。
         // SAFETY: 新栈已映射且由本函数独占；`aspace_cr3_read` 只读控制寄存器
         let cr3 = unsafe { aspace_cr3_read() };
-        // SAFETY: 目标栈 16 页全部可写、`cont` 声明为 `-> !`；换栈之后不可能 ret 回来
+        // SAFETY: 目标栈 32 页全部可写、`cont` 声明为 `-> !`；换栈之后不可能 ret 回来
         unsafe {
             core::arch::asm!(
                 "call mm_relocate",

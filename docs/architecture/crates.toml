@@ -101,6 +101,10 @@ crate.aui-calc = "aui-calc"
 # **ADR-796**：AuroraUI 系统桌面（no_std、零 unsafe、零堆；内核 `desktop-ui` 档与宿主测试共用）。
 # 主题/桌面图标/排序与大小档位对齐 host-ui；六个内置应用的状态机与绘制同 crate。
 crate.aui-desktop = "aui-desktop"
+# **ADR-814**：从 openidea 编辑器抽取的基本功能（独立文件夹 crates/aui-editor，no_std、零堆、零依赖）：
+# 文档模型/按字符词行页光标/选区/智能回车与缩进/行操作/撤销重做/剪贴板/查找替换/IDEA 风格键位。
+# 不含 Git/VCS、LSP、插件。被 aui-desktop 的文本编辑器直接使用。
+crate.aui-editor = "aui-editor"
 crate.aurora-user-auicalc = "aurora-user-auicalc"
 # **ADR-529**：用户态堆的端到端探针。登记 `global_allocator`、
 # 真的 `mmap`、真的 `MiniVec::push`。与其它 `aurora-user-*` 同形，不进宿主 `cargo test`。

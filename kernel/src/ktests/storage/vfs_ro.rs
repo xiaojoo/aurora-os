@@ -789,6 +789,37 @@ fn t_vfs_ro_fat32() -> bool {
     true
 }
 
+/// ADR-811：真实文件系统用量接口在合成 FAT32 卷上的判据（设置页存储卡片的数据源）。
+fn t_fs_usage_matches_volume() -> bool {
+    use crate::filesystem::usage;
+    let mut img = [0u8; F32_VOL_BYTES];
+    make_image32(&mut img);
+    let disk = MemDisk { img: &img };
+    let u = match usage::measure(&disk) {
+        Ok(u) => u,
+        Err(e) => {
+            crate::log_fatal!("fs-usage: 合成卷统计失败 成因={}", e.tag());
+            return false;
+        }
+    };
+    let want_bytes = (FILE_LFN_LEN + FILE_INNER_LEN) as u64;
+    let ok = u.total_bytes == F32_VOL_BYTES as u64
+        && u.files == 2
+        && u.dirs == 1
+        && u.data_bytes == want_bytes
+        && u.clusters == 12
+        && u.cluster_bytes == SECTOR as u32;
+    // 负样本：全零盘不是合法卷，必须 Err，不允许返回一份"空卷"统计。
+    let empty = [0u8; F32_VOL_BYTES];
+    let rejects_bad = usage::measure(&MemDisk { img: &empty }).is_err();
+    crate::log_info!(
+        "fs-usage: 合成卷 total={} files={} dirs={} data={} clusters={} 坏卷拒={} ⇒ {}",
+        u.total_bytes, u.files, u.dirs, u.data_bytes, u.clusters, rejects_bad, ok && rejects_bad
+    );
+    ok && rejects_bad
+}
+ktest!(KT_FS_USAGE, t_fs_usage_matches_volume);
+
 fn t_vfs_ro_lfn() -> bool {
     let mut img = [0u8; VOL_BYTES];
     make_image_lfn(&mut img);

@@ -416,6 +416,12 @@ pub struct Task {
     pub runs: u64,
     /// 最后一次被换下 CPU 的时刻，用来算"它被晾了多久"
     pub left_tsc: u64,
+    /// ADR-829：换入时刻（`preempt_point` 换入分支与 `runs += 1` 同处写 `t0`）。
+    /// 0 = 尚未被换入过（开机第一段/从未运行）。纯记账，不参与调度决定。
+    pub switch_tsc: u64,
+    /// ADR-829：累计在 CPU 上的 TSC 周期（换出分支按 `t0 - switch_tsc` 累加）。
+    /// 与 `switch_tsc` 一起供 `task_cpu_cycles` 读快照；不改任何调度语义。
+    pub busy_tsc: u64,
     /// **这个任务名下的映射**（它的内核栈，以及从容器装进来的用户页与用户栈）。
     ///
     /// 为什么要让任务自己拿着，而不是"分配了就当内核的"：§6.3 R13 说解映射与归还
@@ -1424,6 +1430,8 @@ const EMPTY_TASK: Task = Task {
     on_cpu: 0,
     runs: 0,
     left_tsc: 0,
+    switch_tsc: 0,
+    busy_tsc: 0,
     owned: OwnedSet::new(),
 };
 
@@ -2182,6 +2190,8 @@ pub fn init_boot_task() {
             on_cpu: cpu as u8,
             runs: 1,
             left_tsc: 0,
+            switch_tsc: 0,
+            busy_tsc: 0,
             // 启动上下文跑在 `.bss` 的静态数组上，没有 `Mapping` 要它持有
             owned: OwnedSet::new(),
         });
@@ -2226,6 +2236,8 @@ pub fn init_idle_task(stack_lo: u64, stack_hi: u64, guarded: bool) {
         on_cpu: cpu as u8,
         runs: 1,
         left_tsc: 0,
+        switch_tsc: 0,
+        busy_tsc: 0,
         // AP 空闲上下文的栈由 `smp` 为**这个 CPU** 建，终身持有：不能挂到任务上，
         // 否则任务被换下时会被 `reap` 解映射，把一个还在用的 CPU 栈抽掉。
         owned: OwnedSet::new(),
@@ -2495,6 +2507,8 @@ pub fn init_idle() -> bool {
         on_cpu: cpu as u8,
         runs: 0,
         left_tsc: 0,
+        switch_tsc: 0,
+        busy_tsc: 0,
         owned: OwnedSet::new(),
     };
     IDLE_GIDX[cpu].store(gi, Ordering::Release);
@@ -2643,6 +2657,8 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
         on_cpu: cpu as u8,
         runs: 0,
         left_tsc: 0,
+        switch_tsc: 0,
+        busy_tsc: 0,
         owned,
     };
     Ok(gidx(cpu, slot))
@@ -2775,6 +2791,8 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
         on_cpu: cpu as u8,
         runs: 0,
         left_tsc: 0,
+        switch_tsc: 0,
+        busy_tsc: 0,
         owned: res,
     };
     Ok(gidx)
@@ -3626,6 +3644,29 @@ pub fn runs_of(i: usize) -> u64 {
     unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].runs }
 }
 
+/// ADR-829：第 i 个任务累计占用 CPU 的 TSC 周期（任务监视器的 CPU 时间记账接口）。
+///
+/// - `busy_tsc` 在每次换出时累加 `t0 - switch_tsc`；当前正在运行的任务把「上次换入至今」
+///   也加上（`now_tsc` 由调用方给出，本函数不引用 `time` 模块，避免在 ADR-044 的
+///   `sched->time` 环内边上多出一个引用站点）。
+/// - `switch_tsc == 0`（从未被换入）或越界 ⇒ 0 / 只返回已累计部分。
+/// - 只读快照（与 `state_of` 同形，不取 RUNQ）；不改变任何调度语义。
+pub fn task_cpu_cycles(i: usize, now_tsc: u64) -> u64 {
+    if i >= MAX_TASKS_TOTAL {
+        return 0;
+    }
+    // SAFETY: 只读快照，理由同 `current_of`（逐字段读，不整体复制 Task）
+    let (busy, sw, state) = unsafe {
+        let t = &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)];
+        (t.busy_tsc, t.switch_tsc, t.state)
+    };
+    let mut c = busy;
+    if state == TaskState::Running && sw != 0 {
+        c = c.saturating_add(now_tsc.saturating_sub(sw));
+    }
+    c
+}
+
 /// 在本 CPU 的队列里选下一个。参数与返回值都是**全局任务下标**。
 /// 队列已经是 per-CPU 的，所以这里只可能在自己那 `MAX_TASKS` 格里转；
 /// `on_cpu` 那道过滤因此是**双重保险**而不是唯一防线——它同时把"迁移还没做"
@@ -3779,10 +3820,18 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
         // §481：从这里起它有了**真实的中断帧**，下次被换入时 `iretq` 会把 IF 装回来，
         // 不再需要「首次运行强制开窗」那个补丁。
         s.tasks[mslot].never_ran = false;
+        // ADR-829：换出记账——本任务这一段在 CPU 上的周期数 = t0 - 上次换入时刻。
+        // switch_tsc == 0 表示开机以来尚未被换入过（boot 上下文首段），不计入，如实记为边界。
+        let prev_sw = s.tasks[mslot].switch_tsc;
+        if prev_sw != 0 {
+            s.tasks[mslot].busy_tsc = s.tasks[mslot].busy_tsc.saturating_add(t0.saturating_sub(prev_sw));
+        }
         s.tasks[mslot].left_tsc = t0;
         s.current = next;
         s.tasks[nslot].state = TaskState::Running;
         s.tasks[nslot].runs += 1;
+        // ADR-829：换入记账（同一 t0，纯记账，不改调度判据）。
+        s.tasks[nslot].switch_tsc = t0;
         // 换入用户任务要同时装 TSS.rsp0：ring3→ring0 硬件靠它找内核栈，
         // 装错或没装的下场是 #DF（rsp 从 0 开始压帧）。
         // 这条写在 P1 的被测区间之内——§7.2 说"CR3 写与 TSS RSP0 更新在 Rust 侧"，

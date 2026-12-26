@@ -281,6 +281,8 @@ fn send_raw_net(net: &E1000Net, frame: &[u8]) -> Result<(), VirtioError> {
         return Err(VirtioError::UsedTimeout);
     }
     net.tx_tail.store(next as u32, Ordering::Release);
+    // ADR-839：TX 成功等到 DD 后按 L2 帧长计一次（virtio 路径不计 e1000 分支）。
+    crate::driver::virtio::note_net_tx(frame.len());
     Ok(())
 }
 
@@ -319,6 +321,8 @@ fn poll_rx_locked(net: &E1000Net) -> Result<Option<([u8; RX_MAX_BYTES], usize)>,
         return Ok(None);
     }
     RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+    // ADR-839：有效 RX 帧按收到的帧长计一次。
+    crate::driver::virtio::note_net_rx(n);
     Ok(Some((data, n)))
 }
 

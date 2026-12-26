@@ -94,6 +94,42 @@ static RCLICKS: AtomicUsize = AtomicUsize::new(0);
 /// ADR-781：滚轮增量累计（正=向上滚）。ISR 只 `fetch_add`，任务上下文 `take_wheel` 取走清零。
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 
+// ADR-810：设置页「输入与设备」的内核消费面。
+// - pointer speed：550（设置页默认值）= 1.0×，0 = 0.5×，1000 = 1.5×
+//   （默认值保持与旧行为逐字节一致，避免默认识别/脚本漂移）；
+// - primary button：false 时把 PS/2 物理左/右键在 ISR 里互换后再进入点击队列；
+// - 余数只在 IRQ12 单所有者里读写，用小原子量保存跨包小数，避免低速时丢移动。
+static SPEED_PERMILLE: AtomicU32 = AtomicU32::new(550);
+static SWAP_BUTTONS: AtomicBool = AtomicBool::new(false);
+static REM_X: AtomicI32 = AtomicI32::new(0);
+static REM_Y: AtomicI32 = AtomicI32::new(0);
+
+/// 设置指针速度（千分比 0..=1000，550 = 1.0×）。越界夹到 1000 不报错：
+/// 这是内核热路径的驱动配置，UI 侧已由设置页滑块限幅。
+pub fn set_pointer_speed_permille(permille: u16) {
+    let next = u32::from(permille.min(1000));
+    if SPEED_PERMILLE.swap(next, Ordering::Relaxed) != next {
+        // 速度切换时丢掉旧速度留下的亚像素余数，避免「调慢一下指针自己跳一格」。
+        REM_X.store(0, Ordering::Relaxed);
+        REM_Y.store(0, Ordering::Relaxed);
+    }
+}
+
+/// 当前指针速度（千分比）。
+pub fn pointer_speed_permille() -> u16 {
+    SPEED_PERMILLE.load(Ordering::Relaxed).min(1000) as u16
+}
+
+/// 设置主按键：`true` = 物理左键为主按键（默认），`false` = 物理右键为主按键。
+pub fn set_primary_button_left(left: bool) {
+    SWAP_BUTTONS.store(!left, Ordering::Relaxed);
+}
+
+/// 当前主按键配置。
+pub fn primary_button_left() -> bool {
+    !SWAP_BUTTONS.load(Ordering::Relaxed)
+}
+
 /// 给**aux 设备**发一条命令：`0xD4`（下一字节写给鼠标）→ 设备命令 → 等设备的 ACK。
 ///
 /// 控制器对 `0xD4` 自己回不回 `0xFA` 是实现相关的（本机 QEMU 实测**不回**，写成"等 ACK"
@@ -270,6 +306,17 @@ pub fn isr() -> bool {
     if w == 0 || h == 0 {
         return true;
     }
+    // ADR-810：应用设置页同步来的指针速度与主按键交换；默认 500/左键时
+    // `scale_pointer_axis` 恒等、`map_primary_buttons` 恒等，既有指针行为不变。
+    let speed = SPEED_PERMILLE.load(Ordering::Relaxed).min(1000) as u16;
+    let mut rx = REM_X.load(Ordering::Relaxed);
+    let mut ry = REM_Y.load(Ordering::Relaxed);
+    let dx = crate::sysctl::scale_pointer_axis(dx, speed, &mut rx);
+    let dy = crate::sysctl::scale_pointer_axis(dy, speed, &mut ry);
+    REM_X.store(rx, Ordering::Relaxed);
+    REM_Y.store(ry, Ordering::Relaxed);
+    let primary_left = !SWAP_BUTTONS.load(Ordering::Relaxed);
+    let btns = crate::sysctl::map_primary_buttons(btns, primary_left);
     // 保证整个指针在屏内：最大坐标 = w-PTR_W / h-PTR_H。
     let nx = clamp(X.load(Ordering::Relaxed) + dx, w.saturating_sub(PTR_W - 1));
     let ny = clamp(Y.load(Ordering::Relaxed) + dy, h.saturating_sub(PTR_H - 1));

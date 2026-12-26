@@ -1331,8 +1331,31 @@ pub fn seek_disk(disk: &dyn Block, cur: &mut ReadCursor, newpos: u32) -> Result<
     }
     let mut cluster = cur.stat.first_cluster;
     data_lba(&v, cluster)?;
+    // 大文件分页每次都要按偏移重走簇链：相邻簇的 FAT 项共享同一个 512 B 扇区，
+    // 逐项 `fat_next_disk` 会把一次 seek 放大成“簇数”次块 I/O（100 MiB/4 KiB 簇
+    // 是 2.5 万次）。这里在本次走链内缓存当前 FAT 扇区，语义与逐项读取一致。
+    let mut fat_sec = [0u8; SECTOR_BYTES];
+    let mut fat_lba = u64::MAX;
     for _ in 0..target {
-        let next = fat_next_disk(disk, &v, cluster).map_err(VfsError::Fs)?;
+        if cluster < MIN_CLUSTER {
+            return Err(VfsError::Fs(FsError::BadCluster(cluster)));
+        }
+        let byte_off = cluster as usize * v.fat_entry_bytes;
+        let lba = v.reserved_sectors as u64 + (byte_off / SECTOR_BYTES) as u64;
+        if lba != fat_lba {
+            block_io::read_checked(disk, lba, &mut fat_sec, &block_io::Budget::UNBOUNDED)
+                .map_err(|e| VfsError::Fs(FsError::Io(e)))?;
+            fat_lba = lba;
+        }
+        let in_sec = byte_off % SECTOR_BYTES;
+        if in_sec + v.fat_entry_bytes > SECTOR_BYTES {
+            return Err(VfsError::Fs(FsError::BadCluster(cluster)));
+        }
+        let next = if v.fat_entry_bytes == fat32::FAT16_ENTRY_BYTES {
+            u32::from(u16_at(&fat_sec, in_sec)) & v.cluster_mask
+        } else {
+            u32_at(&fat_sec, in_sec) & v.cluster_mask
+        };
         if next >= v.eoc_marker {
             return Err(VfsError::Fs(FsError::ChainEndsEarly {
                 bytes: newpos as usize,

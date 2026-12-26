@@ -233,6 +233,114 @@ struct SocketTable {
 
 static TABLE: IrqSpinLock<SocketTable> = IrqSpinLock::new(RANK_NET, SocketTable { slots: [SOCK_EMPTY; MAX_SOCKETS] });
 
+/// ADR-837：连接页快照单行（定长，Copy）。socket 表不记属主，所以没有 pid/进程名。
+pub const CONN_STATE_NONE: u8 = 0xFF;
+/// 连接页快照行上限（AUI 每拍最多消费 16 条）。
+pub const CONN_ROW_CAP: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnRow {
+    pub slot: u16,
+    /// 0 = UDP，1 = TCP。
+    pub proto: u8,
+    /// 是否 IPv6。
+    pub v6: bool,
+    /// 本地地址（IPv4 取前 4 字节，网络字节序；未绑定全 0）。
+    pub local: [u8; 16],
+    pub lport: u16,
+    /// 对端地址（未连接全 0）。
+    pub remote: [u8; 16],
+    pub rport: u16,
+    /// TCP 状态码（见 `conn_state_code`）；UDP = `CONN_STATE_NONE`。
+    pub state: u8,
+}
+
+impl ConnRow {
+    pub const EMPTY: Self = Self {
+        slot: 0,
+        proto: 0,
+        v6: false,
+        local: [0u8; 16],
+        lport: 0,
+        remote: [0u8; 16],
+        rport: 0,
+        state: CONN_STATE_NONE,
+    };
+}
+
+fn conn_state_code(st: crate::network::tcp_conn::State) -> u8 {
+    use crate::network::tcp_conn::State as S;
+    match st {
+        S::Listen => 0,
+        S::SynSent => 1,
+        S::SynReceived => 2,
+        S::Established => 3,
+        S::FinWait1 => 4,
+        S::FinWait2 => 5,
+        S::CloseWait => 6,
+        S::Closing => 7,
+        S::LastAck => 8,
+        S::TimeWait => 9,
+    }
+}
+
+fn fill_addr(row: &mut ConnRow, local: bool, a: SockAddr) {
+    match a {
+        SockAddr::V4 { ip, port } => {
+            if local {
+                row.local[..4].copy_from_slice(&ip);
+                row.lport = port;
+            } else {
+                row.remote[..4].copy_from_slice(&ip);
+                row.rport = port;
+            }
+        }
+        SockAddr::V6 { ip, port } => {
+            if local {
+                row.local = ip;
+                row.lport = port;
+            } else {
+                row.remote = ip;
+                row.rport = port;
+            }
+        }
+    }
+}
+
+/// ADR-837：在既有 socket 表锁内扫描全部槽，输出最多 `out.len()` 条存活连接。
+///
+/// 返回 `(写入行数, 存活 socket 总数)`；只读，不改任何 socket 状态，不分配内存。
+pub fn snapshot_conns(out: &mut [ConnRow]) -> (usize, usize) {
+    let mut g = TABLE.lock();
+    let t = g.get();
+    let mut n = 0usize;
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < MAX_SOCKETS {
+        let s = &t.slots[i];
+        if s.used.load(Ordering::Acquire) != 0 {
+            total += 1;
+            if n < out.len() {
+                let mut row = ConnRow::EMPTY;
+                row.slot = i as u16;
+                row.proto = if s.ty == SOCK_STREAM { 1 } else { 0 };
+                row.v6 = s.domain == AF_INET6;
+                fill_addr(&mut row, true, s.local);
+                fill_addr(&mut row, false, s.peer);
+                if row.proto == 1 {
+                    if let Some(st) = s.tcp.get() {
+                        row.state = conn_state_code(st.state);
+                    }
+                }
+                out[n] = row;
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    (n, total)
+}
+
 /// 建一个 socket，返回 `(槽号, 世代)`。
 ///
 /// `domain` 收 `AF_INET` 与 `AF_INET6`（ADR-182 决策 5 落地：IPv6 已能建 socket）。

@@ -61,6 +61,8 @@ mod scratch;
 mod sched;
 mod security;
 mod sync;
+mod sysctl;
+mod taskmon;
 mod testing;
 mod time;
 #[cfg(any(feature = "aurorafs", feature = "tuf-chain-gate"))]
@@ -1550,6 +1552,2597 @@ impl aui_core::PixelTarget for FrameTarget<'_> {
 /// 指针移动 / 按下沿点击 / 右键 / 滚轮 / 键盘 / 每秒 uptime 全走 `Desktop` 的事件入口，
 /// 每拍把返回的脏矩形裁剪重画后一次 `present()` 上屏。
 #[cfg(feature = "desktop-ui")]
+fn kernel_system_info() -> aui_desktop::SystemInfo {
+    let total_mib = (mm::total_frames().saturating_mul(mm::PAGE) / (1024 * 1024)) as u32;
+    let free_mib = (mm::free_frames().saturating_mul(mm::PAGE) / (1024 * 1024)) as u32;
+    aui_desktop::SystemInfo {
+        cpu_cores: cpu::online_count().min(usize::from(u16::MAX)) as u16,
+        mem_total_mib: total_mib,
+        mem_free_mib: free_mib.min(total_mib),
+    }
+}
+
+/** ADR-811：把内核根文件系统真实用量桥接给设置页。 */
+#[cfg(feature = "desktop-ui")]
+fn kernel_storage_info() -> Result<aui_desktop::StorageInfo, crate::filesystem::vfs_ro::VfsError> {
+    let u = crate::filesystem::usage::root_usage()?;
+    Ok(aui_desktop::StorageInfo {
+        mounted: true,
+        read_only: true,
+        total_bytes: u.total_bytes,
+        data_bytes: u.data_bytes,
+        files: u.files,
+        dirs: u.dirs,
+    })
+}
+
+/** ADR-829：把内核任务快照桥接给 AUI 任务监视器（零堆固定容量，逐行拷成 AUI 行）。 */
+#[cfg(feature = "desktop-ui")]
+fn kernel_task_snapshot() -> aui_desktop::TaskSnapshot {
+    let mut rows = [crate::taskmon::TASKMON_ROW_EMPTY; crate::taskmon::TASKMON_ROWS];
+    let mut sys = crate::taskmon::SysSnapshot {
+        tsc: 0,
+        uptime_ms: 0,
+        cores: 0,
+        mem_total_pages: 0,
+        mem_free_pages: 0,
+        tasks_total: 0,
+        tasks_running: 0,
+        tasks_runnable: 0,
+        tasks_blocked: 0,
+    };
+    let n = crate::taskmon::snapshot(&mut rows, &mut sys);
+    let mut snap = aui_desktop::TaskSnapshot {
+        tsc: sys.tsc,
+        uptime_ms: sys.uptime_ms,
+        cores_online: sys.cores,
+        mem_total_pages: sys.mem_total_pages,
+        mem_free_pages: sys.mem_free_pages,
+        tasks_total: sys.tasks_total,
+        tasks_running: sys.tasks_running,
+        tasks_runnable: sys.tasks_runnable,
+        tasks_blocked: sys.tasks_blocked,
+        row_len: n.min(aui_desktop::MON_TASKS) as u8,
+        rows: [aui_desktop::MonTask::EMPTY; aui_desktop::MON_TASKS],
+    };
+    let count = snap.row_len as usize;
+    let mut i = 0usize;
+    while i < count {
+        let r = rows[i];
+        let mut name = [0u8; aui_desktop::MON_NAME_CAP];
+        let mut k = 0usize;
+        let nl = (r.name_len as usize).min(aui_desktop::MON_NAME_CAP);
+        while k < nl {
+            name[k] = r.name[k];
+            k += 1;
+        }
+        snap.rows[i] = aui_desktop::MonTask {
+            gidx: r.gidx,
+            tid: r.tid,
+            pid: r.pid,
+            ppid: r.ppid,
+            cpu: r.cpu,
+            state: r.state,
+            kind: r.kind,
+            flags: r.flags,
+            name_len: k as u8,
+            name,
+            threads: r.threads,
+            mem_kb: r.mem_pages.saturating_mul(4),
+            cpu_permille: 0,
+            cycles: r.cpu_cycles,
+            runs: r.runs,
+        };
+        i += 1;
+    }
+    snap
+}
+
+/// ADR-837：把内核 socket 表快照桥接给 AUI 连接页（零堆固定容量，不新增 syscall）。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn apply_kernel_conn_snapshot(desktop: &mut aui_desktop::Desktop) -> aui_desktop::Update {
+    let mut krows = [crate::network::socket::ConnRow::EMPTY; crate::network::socket::CONN_ROW_CAP];
+    let (n, total) = crate::network::socket::snapshot_conns(&mut krows);
+    let cap = n.min(aui_desktop::MON_CONN_CAP);
+    let mut rows = [aui_desktop::ConnRow::EMPTY; aui_desktop::MON_CONN_CAP];
+    let mut i = 0usize;
+    while i < cap {
+        let r = krows[i];
+        rows[i] = aui_desktop::ConnRow {
+            proto: r.proto,
+            v6: r.v6,
+            local: r.local,
+            lport: r.lport,
+            remote: r.remote,
+            rport: r.rport,
+            state: r.state,
+        };
+        i += 1;
+    }
+    let snap = aui_desktop::ConnSnapshot {
+        len: cap as u8,
+        total: total.min(u16::MAX as usize) as u16,
+        rows,
+    };
+    desktop.apply_conn_snapshot(&snap)
+}
+
+/** ADR-812：把内核只读 FAT 根卷的真实目录项桥接给文件管理器（零堆快照）。 */
+#[cfg(feature = "desktop-ui")]
+fn fill_fs_dir(
+    fs: &crate::filesystem::vfs_ro::ReadOnlyFs<'_>,
+    dir: &crate::filesystem::vfs_ro::Entry,
+    out: &mut aui_desktop::FsSnapshotDir,
+) -> Result<(), crate::filesystem::vfs_ro::VfsError> {
+    let mut cur = fs.dir_cursor(dir)?;
+    while let Some(e) = fs.next_entry(&mut cur)? {
+        if e.is_volume() {
+            continue;
+        }
+        let name = e.display_name();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        if let Ok(s) = core::str::from_utf8(name) {
+            let _ = out.push(aui_desktop::FileEntry::from_fs(s, e.is_dir(), e.size, u8::MAX));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "desktop-ui")]
+fn kernel_fs_snapshot(
+) -> Result<(aui_desktop::FsSnapshot, usize, usize, usize, bool), crate::filesystem::vfs_ro::VfsError> {
+    use crate::filesystem::vfs::AhciDisk;
+    let disk = AhciDisk { port: crate::filesystem::fs_open::PORT };
+    let fs = crate::filesystem::vfs_ro::ReadOnlyFs::mount(&disk)?;
+    let mut snap = aui_desktop::FsSnapshot::empty();
+    snap.mounted = true;
+    snap.read_only = true;
+    let root = fs.root();
+    let mut root_dir =
+        aui_desktop::FsSnapshotDir::empty(aui_desktop::FileDir::Root.index(), aui_desktop::FileDir::Root.index());
+    let mut docs_dir = aui_desktop::FsSnapshotDir::empty(
+        aui_desktop::FileDir::Documents.index(),
+        aui_desktop::FileDir::Root.index(),
+    );
+    let mut docs_found = false;
+    let mut cur = fs.dir_cursor(&root)?;
+    while let Some(e) = fs.next_entry(&mut cur)? {
+        if e.is_volume() {
+            continue;
+        }
+        let name = e.display_name();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let Ok(s) = core::str::from_utf8(name) else { continue };
+        if e.is_dir() && (name.eq_ignore_ascii_case(b"DOCS") || name.eq_ignore_ascii_case(b"Documents")) {
+            let _ = root_dir.push(aui_desktop::FileEntry::from_fs(
+                s,
+                true,
+                0,
+                aui_desktop::FileDir::Documents.index(),
+            ));
+            fill_fs_dir(&fs, &e, &mut docs_dir)?;
+            docs_found = true;
+        } else {
+            let _ = root_dir.push(aui_desktop::FileEntry::from_fs(s, e.is_dir(), e.size, u8::MAX));
+        }
+    }
+    let root_n = root_dir.len();
+    let docs_n = docs_dir.len();
+    snap.push_dir(root_dir);
+    if docs_found {
+        snap.push_dir(docs_dir);
+    }
+    // ADR-838：口 4 的 `/w` 可写卷（FAT32 8.3 单层根目录）；无数据盘时槽位缺省。
+    let mut w_n = 0usize;
+    let mut w_mounted = false;
+    if let Ok(wfs) = crate::filesystem::fs_rw::mount() {
+        let mut w_dir = aui_desktop::FsSnapshotDir::empty(
+            aui_desktop::FileDir::Usb.index(),
+            aui_desktop::FileDir::Root.index(),
+        );
+        w_dir.writable = true;
+        let wroot = wfs.root();
+        if fill_fs_dir(&wfs, &wroot, &mut w_dir).is_ok() {
+            w_n = w_dir.len();
+            snap.push_dir(w_dir);
+            w_mounted = true;
+            snap.read_only = false;
+        }
+    }
+    Ok((snap, root_n, docs_n, w_n, w_mounted))
+}
+
+#[cfg(feature = "desktop-ui")]
+fn apply_kernel_input_settings() {
+    let input = crate::sysctl::input();
+    crate::mouse::set_pointer_speed_permille(input.pointer_speed_permille);
+    crate::mouse::set_primary_button_left(input.primary_button_left);
+}
+
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn apply_kernel_fs_snapshot(desktop: &mut aui_desktop::Desktop) -> aui_desktop::Update {
+    match kernel_fs_snapshot() {
+        Ok((snap, root_n, docs_n, w_n, w_mounted)) => {
+            let upd = desktop.apply_fs_snapshot(&snap);
+            crate::log_info!(
+                "desktop-ui: 文件管理器已接入内核 FAT32 根卷 根目录={}项 文档目录={}项 只读=true",
+                root_n,
+                docs_n
+            );
+            if w_mounted {
+                crate::log_info!("desktop-ui: 文件管理器已接入 /w 可写卷 文件={}项 可写=true", w_n);
+            }
+            upd
+        }
+        Err(e) => {
+            let snap = aui_desktop::FsSnapshot::empty();
+            let upd = desktop.apply_fs_snapshot(&snap);
+            crate::log_warn!("desktop-ui: 文件管理器读取真实根卷失败 {:?}（显示未挂载）", e);
+            upd
+        }
+    }
+}
+
+/// ADR-838：文件管理器发来的 `/w` 可写卷动作 → 内核 FAT32 8.3 写原语，成功后回填快照。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn apply_kernel_files_action(
+    desktop: &mut aui_desktop::Desktop,
+    action: aui_desktop::FilesAction,
+) -> aui_desktop::Update {
+    let name = action.name_bytes();
+    let ok_name = core::str::from_utf8(name).unwrap_or("?");
+    let mut res: Result<(), &'static str> = Ok(());
+    if name.is_empty() || core::str::from_utf8(name).is_err() {
+        res = Err("文件名超过 FAT 8.3 限制");
+    } else if let Some(_guard) = crate::filesystem::fsw_lock::lock() {
+        match crate::filesystem::fs_rw::mount() {
+            Ok(fs) => {
+                let bpb = fs.bpb();
+                let root = fs.root();
+                let disk = crate::filesystem::fs_rw::disk();
+                match action {
+                    aui_desktop::FilesAction::CreateFile { .. } => {
+                        match crate::filesystem::vfs_ro::create_in_dir(
+                            disk,
+                            &bpb,
+                            root.first_cluster,
+                            name,
+                        ) {
+                            Ok(_) => {}
+                            Err(crate::filesystem::vfs_ro::VfsError::AlreadyExists) => {
+                                res = Err("同名文件已存在")
+                            }
+                            Err(_) => res = Err("创建文件失败"),
+                        }
+                    }
+                    aui_desktop::FilesAction::Delete { .. } => {
+                        let mut pbuf = [0u8; 16];
+                        pbuf[0] = b'/';
+                        pbuf[1..1 + name.len()].copy_from_slice(name);
+                        let sub = core::str::from_utf8(&pbuf[..1 + name.len()]).unwrap_or("");
+                        match fs.lookup(sub) {
+                            Ok(e) if e.is_dir() => res = Err("可写卷暂不支持删除目录"),
+                            Ok(_) => {
+                                if crate::filesystem::vfs_ro::unlink_in_dir(
+                                    disk,
+                                    &bpb,
+                                    root.first_cluster,
+                                    name,
+                                )
+                                .is_err()
+                                {
+                                    res = Err("删除文件失败");
+                                }
+                            }
+                            Err(_) => res = Err("文件不存在"),
+                        }
+                    }
+                }
+            }
+            Err(_) => res = Err("可写卷 /w 未挂载"),
+        }
+    } else {
+        res = Err("可写卷忙，请稍后重试");
+    }
+    let mut upd = apply_kernel_fs_snapshot(desktop);
+    match res {
+        Ok(()) => {
+            crate::log_info!("desktop-ui: 文件管理器 /w 动作 name={} result=ok", ok_name);
+            upd.merge(desktop.note_files_action(true, if matches!(action, aui_desktop::FilesAction::CreateFile { .. }) {
+                "已新建文本文档"
+            } else {
+                "已删除文件"
+            }));
+        }
+        Err(msg) => {
+            crate::log_info!("desktop-ui: 文件管理器 /w 动作 name={} result=err({})", ok_name, msg);
+            upd.merge(desktop.note_files_action(false, msg));
+        }
+    }
+    upd
+}
+
+/// ADR-839：性能快照桥接（taskmon 每核累计 + root_usage + virtio 网卡收发）。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn kernel_perf_snapshot() -> aui_desktop::PerfSnapshot {
+    let mut kp = crate::taskmon::PERFMON_SNAPSHOT_EMPTY;
+    crate::taskmon::snapshot_perf(&mut kp);
+    let mut snap = aui_desktop::PerfSnapshot::EMPTY;
+    snap.tsc = kp.tsc;
+    snap.uptime_ms = kp.uptime_ms;
+    snap.cores_online = kp.cores;
+    let ncpu = (kp.cores as usize)
+        .min(aui_desktop::MON_CORES)
+        .min(crate::taskmon::PERFMON_CORES);
+    let mut i = 0usize;
+    while i < ncpu {
+        snap.core_busy[i] = kp.core_busy[i];
+        i += 1;
+    }
+    snap.mem_total_pages = kp.mem_total_pages;
+    snap.mem_free_pages = kp.mem_free_pages;
+    match crate::filesystem::usage::root_usage() {
+        Ok(u) => {
+            snap.root_mounted = true;
+            snap.root_read_only = true;
+            snap.root_total_bytes = u.total_bytes;
+            snap.root_used_bytes = u.data_bytes;
+            snap.root_files = u.files;
+            snap.root_dirs = u.dirs;
+        }
+        Err(_) => {}
+    }
+    if let Some(info) = crate::virtio::net_info() {
+        snap.net_present = true;
+        snap.net_mac = info.mac;
+        let (ip, _gw, _mask, _dns) = crate::virtio::net_routes();
+        snap.net_ip = ip;
+    }
+    let tr = crate::virtio::net_traffic();
+    snap.net_rx_bytes = tr.rx_bytes;
+    snap.net_tx_bytes = tr.tx_bytes;
+    snap.net_rx_packets = tr.rx_packets;
+    snap.net_tx_packets = tr.tx_packets;
+    snap
+}
+
+/// ADR-840：内核服务注册表位图（AuroraFS/AuroraNet/AuroraDisplay/AuroraClock）。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn kernel_service_snapshot() -> aui_desktop::ServiceSnapshot {
+    let mut mask = 0u8;
+    if crate::filesystem::usage::root_usage().is_ok() {
+        mask |= 1 << 0;
+    }
+    if crate::virtio::net_info().is_some() {
+        mask |= 1 << 1;
+    }
+    mask |= 1 << 2;
+    if crate::tsc::now() != 0 {
+        mask |= 1 << 3;
+    }
+    aui_desktop::ServiceSnapshot {
+        running_mask: mask,
+        total: aui_desktop::LIVE_SVC_COUNT as u8,
+    }
+}
+
+/// ADR-840：内核启动阶段位图（根卷 / 网络 / 桌面外壳 / 时钟 / 可写卷）。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn kernel_startup_snapshot() -> aui_desktop::StartupSnapshot {
+    let mut mask = 0u8;
+    if crate::filesystem::usage::root_usage().is_ok() {
+        mask |= 1 << 0;
+    }
+    if crate::virtio::net_info().is_some() {
+        mask |= 1 << 1;
+    }
+    mask |= 1 << 2;
+    if crate::tsc::now() != 0 {
+        mask |= 1 << 3;
+    }
+    if crate::filesystem::fs_rw::mount().is_ok() {
+        mask |= 1 << 4;
+    }
+    aui_desktop::StartupSnapshot {
+        active_mask: mask,
+        len: aui_desktop::LIVE_STARTUP_COUNT as u8,
+    }
+}
+
+/// ADR-840：从 `/w/HISTORY.DAT` 读回 30 天历史（368 字节；缺失/损坏返回 None）。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn history_load() -> Option<crate::taskmon::HistoryTable> {
+    let _guard = crate::filesystem::fsw_lock::lock()?;
+    let fs = crate::filesystem::fs_rw::mount().ok()?;
+    let e = fs.lookup("/HISTORY.DAT").ok()?;
+    if e.size < crate::taskmon::HISTORY_FILE_BYTES as u32 {
+        return None;
+    }
+    let mut cur = fs.open(&e).ok()?;
+    let mut buf = [0u8; crate::taskmon::HISTORY_FILE_BYTES];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match fs.read(&mut cur, &mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return None,
+        }
+    }
+    if n < buf.len() {
+        return None;
+    }
+    crate::taskmon::HistoryTable::decode(&buf)
+}
+
+/// ADR-840：把 30 天历史落盘到 `/w/HISTORY.DAT`（unlink + create + append，全在 FSW 锁内）。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn history_save(t: &crate::taskmon::HistoryTable) -> bool {
+    use crate::filesystem::vfs_ro::{
+        append_in_dir, create_in_dir, seek_disk, unlink_in_dir, write_at, VfsError,
+    };
+    let Some(_guard) = crate::filesystem::fsw_lock::lock() else {
+        return false;
+    };
+    let Ok(fs) = crate::filesystem::fs_rw::mount() else {
+        return false;
+    };
+    let bpb = fs.bpb();
+    let root = fs.root();
+    let disk = crate::filesystem::fs_rw::disk();
+    let name = b"HISTORY.DAT";
+    let mut bytes = [0u8; crate::taskmon::HISTORY_FILE_BYTES];
+    let n = t.encode(&mut bytes);
+    if n != crate::taskmon::HISTORY_FILE_BYTES {
+        return false;
+    }
+    // 已有 368B 文件时原位覆写：先写记录区、最后写文件头，避免 unlink 后中途掉电丢整份历史。
+    if let Ok(e) = fs.lookup("/HISTORY.DAT") {
+        if e.size == crate::taskmon::HISTORY_FILE_BYTES as u32 {
+            let Ok(mut cur) = fs.open(&e) else {
+                return false;
+            };
+            let rec_off = crate::taskmon::HISTORY_HEADER_BYTES;
+            if seek_disk(disk, &mut cur, rec_off as u32).is_err() {
+                return false;
+            }
+            if write_at(disk, &mut cur, &bytes[rec_off..n]).is_err() {
+                return false;
+            }
+            if seek_disk(disk, &mut cur, 0).is_err() {
+                return false;
+            }
+            return write_at(disk, &mut cur, &bytes[..rec_off]).is_ok();
+        }
+    }
+    // 首次落盘或旧文件长度不符：unlink + create + append。
+    match unlink_in_dir(disk, &bpb, root.first_cluster, name) {
+        Ok(()) => {}
+        Err(VfsError::NotFound) => {}
+        Err(_) => return false,
+    }
+    if create_in_dir(disk, &bpb, root.first_cluster, name).is_err() {
+        return false;
+    }
+    append_in_dir(disk, &bpb, root.first_cluster, name, &bytes[..n]).is_ok()
+}
+
+/// ADR-840：把内核历史表转成 AUI 紧凑视图。
+#[cfg(feature = "desktop-ui")]
+fn kernel_history_snapshot(
+    t: &crate::taskmon::HistoryTable,
+    writable: bool,
+    persisted: bool,
+) -> aui_desktop::HistorySnapshot {
+    let mut snap = aui_desktop::HistorySnapshot::EMPTY;
+    let n = (t.len as usize).min(aui_desktop::MON_DAYS);
+    snap.len = n as u8;
+    let mut i = 0usize;
+    while i < n {
+        let r = t.rows[i];
+        snap.rows[i] = aui_desktop::HistoryRow {
+            day: r.day,
+            cpu_pct: r.cpu_pct,
+            mem_pct: r.mem_pct,
+            disk_pct: r.disk_pct,
+            tasks: r.tasks.min(u8::MAX as u16) as u8,
+        };
+        i += 1;
+    }
+    snap.writable = writable;
+    snap.persisted = persisted;
+    snap
+}
+
+/// ADR-840：用两拍 PerfSnapshot 差分估算 CPU 平均占用%，并取内存/根卷/任务数写一条历史样本。
+#[cfg(feature = "desktop-ui")]
+fn history_record_sample(
+    t: &mut crate::taskmon::HistoryTable,
+    perf: &aui_desktop::PerfSnapshot,
+    prev_tsc: u64,
+    prev_busy: &[u64; aui_desktop::MON_CORES],
+    tasks: u16,
+) {
+    let mut cpu = 0u8;
+    if prev_tsc != 0 && perf.tsc > prev_tsc {
+        let dt = perf.tsc - prev_tsc;
+        let online = (perf.cores_online as usize)
+            .min(aui_desktop::MON_CORES)
+            .max(1) as u128;
+        let mut delta = 0u64;
+        let mut c = 0usize;
+        while c < aui_desktop::MON_CORES {
+            delta = delta.saturating_add(perf.core_busy[c].saturating_sub(prev_busy[c]));
+            c += 1;
+        }
+        cpu = ((delta as u128 * 100) / (dt as u128 * online)).min(100) as u8;
+    }
+    let mem = if perf.mem_total_pages > 0 {
+        let used = perf.mem_total_pages.saturating_sub(perf.mem_free_pages);
+        ((used as u128 * 100) / perf.mem_total_pages as u128).min(100) as u8
+    } else {
+        0
+    };
+    let disk = if perf.root_mounted && perf.root_total_bytes > 0 {
+        ((perf.root_used_bytes as u128 * 100) / perf.root_total_bytes as u128).min(100) as u8
+    } else {
+        0
+    };
+    t.record(cpu, mem, disk, tasks);
+}
+
+/// ADR-814 后续：文件管理器点开的真实文件从只读 FAT32 根卷/文档目录读出并交给编辑器。
+///
+/// 只读：根卷没有可写路径，因此打开后编辑器处于只读状态（保存会被提示拦截）；
+/// 缓冲放在 `#[inline(never)]` helper 的栈帧里，不撑大 `desktop_ui_loop` 主帧。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn desktop_editor_handle(
+    desktop: &mut aui_desktop::Desktop,
+    req: aui_desktop::OpenFileRequest,
+) -> aui_desktop::Update {
+    use crate::filesystem::vfs::AhciDisk;
+    use crate::filesystem::vfs_ro::{Entry, ReadOnlyFs};
+    let name = req.name();
+    let fail = |desktop: &mut aui_desktop::Desktop, msg: &'static str| {
+        crate::log_warn!("desktop-ui: 编辑器打开失败 {}：{}", name, msg);
+        desktop.fail_editor_file(req, msg)
+    };
+    let disk = AhciDisk { port: crate::filesystem::fs_open::PORT };
+    let fs = match ReadOnlyFs::mount(&disk) {
+        Ok(fs) => fs,
+        Err(_) => return fail(desktop, "只读卷：无法挂载根卷"),
+    };
+    let root = fs.root();
+    let want = name.as_bytes();
+    let mut found: Option<Entry> = None;
+    if req.docs {
+        let mut cur = match fs.dir_cursor(&root) {
+            Ok(c) => c,
+            Err(_) => return fail(desktop, "只读卷：目录读取失败"),
+        };
+        let mut docs_dir: Option<Entry> = None;
+        loop {
+            match fs.next_entry(&mut cur) {
+                Ok(Some(e)) => {
+                    let n = e.display_name();
+                    if e.is_dir()
+                        && (n.eq_ignore_ascii_case(b"DOCS") || n.eq_ignore_ascii_case(b"Documents"))
+                    {
+                        docs_dir = Some(e);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return fail(desktop, "只读卷：目录读取失败"),
+            }
+        }
+        let Some(dir) = docs_dir else {
+            return fail(desktop, "只读卷：没有文档目录");
+        };
+        let mut dc = match fs.dir_cursor(&dir) {
+            Ok(c) => c,
+            Err(_) => return fail(desktop, "只读卷：目录读取失败"),
+        };
+        loop {
+            match fs.next_entry(&mut dc) {
+                Ok(Some(e)) => {
+                    if !e.is_dir() && e.display_name() == want {
+                        found = Some(e);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return fail(desktop, "只读卷：目录读取失败"),
+            }
+        }
+    } else {
+        let mut cur = match fs.dir_cursor(&root) {
+            Ok(c) => c,
+            Err(_) => return fail(desktop, "只读卷：目录读取失败"),
+        };
+        loop {
+            match fs.next_entry(&mut cur) {
+                Ok(Some(e)) => {
+                    if !e.is_dir() && e.display_name() == want {
+                        found = Some(e);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return fail(desktop, "只读卷：目录读取失败"),
+            }
+        }
+    }
+    let Some(entry) = found else {
+        return fail(desktop, "只读卷：找不到该文件");
+    };
+    let size = entry.size;
+    if size > aui_desktop::ED_MAX_OPEN_BYTES {
+        return fail(desktop, "文件超过 512 MiB 打开上限");
+    }
+    if size as usize > aui_desktop::ED_BUF {
+        let mut cur = match fs.open(&entry) {
+            Ok(c) => c,
+            Err(_) => return fail(desktop, "只读卷：打开文件失败"),
+        };
+        let mut buf = [0u8; aui_desktop::ED_BUF];
+        let mut n = 0usize;
+        while n < aui_desktop::ED_BUF {
+            match fs.read(&mut cur, &mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(_) => return fail(desktop, "只读卷：读取失败"),
+            }
+        }
+        let mut len = n;
+        if size as usize > n {
+            if let Some(pos) = buf[..n].iter().rposition(|&b| b == b'\n') {
+                len = pos + 1;
+            } else {
+                len = desktop_editor_trim_utf8(&buf[..n], n);
+            }
+        }
+        let at_eof = len as u32 >= size;
+        match core::str::from_utf8(&buf[..len]) {
+            Ok(s) => {
+                let up = desktop.apply_editor_paged_first(req, s, 0, 0, true, size, at_eof);
+                crate::log_info!(
+                    "desktop-ui: 大文件只读分页打开 {}（{} 字节，首页 {} 字节）",
+                    name,
+                    size,
+                    len
+                );
+                up
+            }
+            Err(_) => fail(desktop, "文件不是 UTF-8 文本"),
+        }
+    } else {
+        let mut cur = match fs.open(&entry) {
+            Ok(c) => c,
+            Err(_) => return fail(desktop, "只读卷：打开文件失败"),
+        };
+        let mut buf = [0u8; aui_desktop::ED_BUF];
+        let mut n = 0usize;
+        while n < size as usize {
+            match fs.read(&mut cur, &mut buf[n..size as usize]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(_) => return fail(desktop, "只读卷：读取失败"),
+            }
+        }
+        match core::str::from_utf8(&buf[..n]) {
+            Ok(s) => {
+                let up = desktop.apply_editor_file(req, s);
+                crate::log_info!("desktop-ui: 编辑器已打开 {}（{} 字节，只读=true）", name, n);
+                up
+            }
+            Err(_) => fail(desktop, "文件不是 UTF-8 文本"),
+        }
+    }
+}
+
+/// 把页尾被缓冲上限切断的 UTF-8 尾字节退到完整字符边界；全页非法时返回 0。
+#[cfg(feature = "desktop-ui")]
+fn desktop_editor_trim_utf8(buf: &[u8], mut len: usize) -> usize {
+    while len > 0 && core::str::from_utf8(&buf[..len]).is_err() {
+        len -= 1;
+    }
+    len
+}
+
+/// 大文件只读分页：按 `EditorPageRequest` 从只读 FAT32 根卷/文档目录读下一窗口。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn desktop_editor_page_handle(
+    desktop: &mut aui_desktop::Desktop,
+    req: aui_desktop::EditorPageRequest,
+) -> aui_desktop::Update {
+    use crate::filesystem::vfs::AhciDisk;
+    use crate::filesystem::vfs_ro::{Entry, ReadOnlyFs};
+    let file = req.file;
+    let name = file.name();
+    let fail = |desktop: &mut aui_desktop::Desktop, msg: &'static str| {
+        crate::log_warn!("desktop-ui: 大文件分页失败 {}：{}", name, msg);
+        desktop.note_editor_page_failure(msg)
+    };
+    let disk = AhciDisk { port: crate::filesystem::fs_open::PORT };
+    let fs = match ReadOnlyFs::mount(&disk) {
+        Ok(fs) => fs,
+        Err(_) => return fail(desktop, "分页失败：无法挂载根卷"),
+    };
+    let root = fs.root();
+    let want = name.as_bytes();
+    let mut found: Option<Entry> = None;
+    if file.docs {
+        let mut cur = match fs.dir_cursor(&root) {
+            Ok(c) => c,
+            Err(_) => return fail(desktop, "分页失败：目录读取失败"),
+        };
+        let mut docs_dir: Option<Entry> = None;
+        loop {
+            match fs.next_entry(&mut cur) {
+                Ok(Some(e)) => {
+                    let n = e.display_name();
+                    if e.is_dir()
+                        && (n.eq_ignore_ascii_case(b"DOCS") || n.eq_ignore_ascii_case(b"Documents"))
+                    {
+                        docs_dir = Some(e);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return fail(desktop, "分页失败：目录读取失败"),
+            }
+        }
+        let Some(dir) = docs_dir else {
+            return fail(desktop, "分页失败：没有文档目录");
+        };
+        let mut dc = match fs.dir_cursor(&dir) {
+            Ok(c) => c,
+            Err(_) => return fail(desktop, "分页失败：目录读取失败"),
+        };
+        loop {
+            match fs.next_entry(&mut dc) {
+                Ok(Some(e)) => {
+                    if !e.is_dir() && e.display_name() == want {
+                        found = Some(e);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return fail(desktop, "分页失败：目录读取失败"),
+            }
+        }
+    } else {
+        let mut cur = match fs.dir_cursor(&root) {
+            Ok(c) => c,
+            Err(_) => return fail(desktop, "分页失败：目录读取失败"),
+        };
+        loop {
+            match fs.next_entry(&mut cur) {
+                Ok(Some(e)) => {
+                    if !e.is_dir() && e.display_name() == want {
+                        found = Some(e);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return fail(desktop, "分页失败：目录读取失败"),
+            }
+        }
+    }
+    let Some(entry) = found else {
+        return fail(desktop, "分页失败：找不到该文件");
+    };
+    let size = entry.size;
+    let mut cur = match fs.open(&entry) {
+        Ok(c) => c,
+        Err(_) => return fail(desktop, "分页失败：打开文件失败"),
+    };
+    let want_off = req.offset.min(size);
+    // `align_start`：多读 offset 前一个字节，只有它确实是换行时才说明 offset 本身
+    // 已在行首——否则跳过一个整行（Ctrl+End 恰好落在行首时会丢首行）。
+    let read_off = if req.align_start && want_off > 0 {
+        want_off - 1
+    } else {
+        want_off
+    };
+    if fs.seek(&mut cur, read_off).is_err() {
+        return fail(desktop, "分页失败：定位失败");
+    }
+    // align_start 需要多看 offset 前一个字节，所以多读 1 字节，保证对齐后仍能取满 ED_BUF。
+    let cap = if req.align_start && want_off > 0 {
+        aui_desktop::ED_BUF + 1
+    } else {
+        aui_desktop::ED_BUF
+    };
+    let mut buf = [0u8; aui_desktop::ED_BUF + 1];
+    let mut n = 0usize;
+    while n < cap {
+        match fs.read(&mut cur, &mut buf[n..cap]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return fail(desktop, "分页失败：读取失败"),
+        }
+    }
+    let mut skip = 0usize;
+    if req.align_start && want_off > 0 && n > 0 {
+        if buf[0] == b'\n' {
+            skip = 1;
+        } else if let Some(pos) = buf[1..n].iter().position(|&b| b == b'\n') {
+            skip = pos + 2;
+        } else {
+            skip = 1;
+        }
+    }
+    let base = read_off.saturating_add(skip as u32);
+    let avail = n.saturating_sub(skip);
+    let more = base.saturating_add(avail as u32) < size;
+    let mut len = avail;
+    if more {
+        if let Some(pos) = buf[skip..n].iter().rposition(|&b| b == b'\n') {
+            len = pos + 1;
+        } else {
+            len = desktop_editor_trim_utf8(&buf[skip..n], avail);
+        }
+    }
+    let at_eof = base.saturating_add(len as u32) >= size;
+    match core::str::from_utf8(&buf[skip..skip + len]) {
+        Ok(s) => {
+            let up = desktop.apply_editor_paged_page(
+                req.back,
+                req.scroll_to_end,
+                s,
+                base,
+                req.line_base,
+                req.lines_known,
+                size,
+                at_eof,
+            );
+            crate::log_info!(
+                "desktop-ui: 大文件分页 {} base={} len={} eof={}",
+                name,
+                base,
+                len,
+                at_eof
+            );
+            up
+        }
+        Err(_) => fail(desktop, "分页失败：内容不是 UTF-8 文本"),
+    }
+}
+
+/// ADR-820：AUI 终端的内核侧 CLI（对齐无 UI 文件产品档 `user/shell` 的命令面）。
+///
+/// 终端窗口只负责回显/历史/输入行；回车后的命令在这里执行，数据全来自内核真实接口
+/// （只读 FAT32 根卷、PCI 枚举、网络配置/ARP 表、串口日志环、进程表、帧账本、时钟），
+/// 输出经 `Desktop::term_output` 流式喂回滚动区。文案与 `user/shell` 的 Linux 风格
+/// 输出同形。挂在 `desktop-ui` 档的**内联模块**里，不新增顶层 `mod`（无需 module-interfaces 登记）。
+#[cfg(feature = "desktop-ui")]
+mod term_cli {
+    use aui_desktop::{Desktop, TermRequest, Update};
+
+    use crate::filesystem::vfs::AhciDisk;
+    use crate::filesystem::vfs_ro::{self, ReadOnlyFs, VfsError};
+    use crate::filesystem::{fs_rw, fsw_lock};
+
+    /// 入口：执行一条命令并把输出喂回终端，返回终端内容区脏矩形。
+    #[derive(Clone, Copy)]
+    pub(super) enum CliTarget {
+        Terminal,
+        Editor,
+    }
+
+    #[inline(never)]
+    pub(super) fn handle(d: &mut Desktop, req: TermRequest, target: CliTarget) -> Update {
+        let line = req.command();
+        let cwd = req.cwd();
+        let mut upd = run(d, line, cwd, target);
+        upd.merge(match target {
+            CliTarget::Terminal => d.term_finish(),
+            CliTarget::Editor => d.editor_cli_finish(),
+        });
+        upd
+    }
+
+    /// 输出写入器：把 `Desktop` 的终端流接口包成 `put_*` 风格的小工具。
+    struct Em<'a> {
+        d: &'a mut Desktop,
+        upd: Update,
+        target: CliTarget,
+    }
+
+    impl<'a> Em<'a> {
+        fn out(&mut self, b: &[u8]) {
+            match self.target {
+                CliTarget::Terminal => self.d.term_output(b),
+                CliTarget::Editor => self.d.editor_cli_output(b),
+            }
+        }
+        fn s(&mut self, s: &str) {
+            self.out(s.as_bytes());
+        }
+        fn b(&mut self, b: &[u8]) {
+            self.out(b);
+        }
+        fn ch(&mut self, c: u8) {
+            self.out(&[c]);
+        }
+        fn nl(&mut self) {
+            self.out(b"\n");
+        }
+        fn clear(&mut self) {
+            let u = match self.target {
+                CliTarget::Terminal => self.d.term_clear(),
+                CliTarget::Editor => self.d.editor_cli_clear(),
+            };
+            self.merge(u);
+        }
+        fn set_cwd(&mut self, path: &str) {
+            let u = match self.target {
+                CliTarget::Terminal => self.d.term_set_cwd(path),
+                CliTarget::Editor => self.d.editor_cli_set_cwd(path),
+            };
+            self.merge(u);
+        }
+        fn exit(&mut self) {
+            let u = match self.target {
+                CliTarget::Terminal => self.d.term_close_window(),
+                CliTarget::Editor => self.d.editor_cli_exit(),
+            };
+            self.merge(u);
+        }
+        fn u(&mut self, mut v: u64) {
+            let mut tmp = [0u8; 20];
+            let mut n = 0usize;
+            if v == 0 {
+                self.ch(b'0');
+                return;
+            }
+            while v > 0 && n < 20 {
+                tmp[n] = b'0' + (v % 10) as u8;
+                v /= 10;
+                n += 1;
+            }
+            while n > 0 {
+                n -= 1;
+                self.ch(tmp[n]);
+            }
+        }
+        /// 右对齐到 `width` 列（左侧补空格）。
+        fn uw(&mut self, v: u64, width: usize) {
+            let mut tmp = [0u8; 20];
+            let mut n = 0usize;
+            let mut x = v;
+            if x == 0 {
+                tmp[0] = b'0';
+                n = 1;
+            } else {
+                while x > 0 && n < 20 {
+                    tmp[n] = b'0' + (x % 10) as u8;
+                    x /= 10;
+                    n += 1;
+                }
+            }
+            let mut pad = width.saturating_sub(n);
+            while pad > 0 {
+                self.ch(b' ');
+                pad -= 1;
+            }
+            while n > 0 {
+                n -= 1;
+                self.ch(tmp[n]);
+            }
+        }
+        /// 左侧零填充到 `width` 列（`uptime` 微秒 / 时间字段）。
+        fn u0(&mut self, mut v: u64, width: usize) {
+            let mut tmp = [0u8; 20];
+            let mut n = 0usize;
+            loop {
+                tmp[n] = b'0' + (v % 10) as u8;
+                v /= 10;
+                n += 1;
+                if v == 0 || n == 20 {
+                    break;
+                }
+            }
+            let mut pad = width.saturating_sub(n);
+            while pad > 0 {
+                self.ch(b'0');
+                pad -= 1;
+            }
+            while n > 0 {
+                n -= 1;
+                self.ch(tmp[n]);
+            }
+        }
+        fn hex1(&mut self, v: u8) {
+            const H: &[u8; 16] = b"0123456789abcdef";
+            self.ch(H[(v & 0xF) as usize]);
+        }
+        fn hex2(&mut self, v: u8) {
+            const H: &[u8; 16] = b"0123456789abcdef";
+            self.ch(H[((v >> 4) & 0xF) as usize]);
+            self.ch(H[(v & 0xF) as usize]);
+        }
+        fn hex4(&mut self, v: u16) {
+            self.hex2((v >> 8) as u8);
+            self.hex2(v as u8);
+        }
+        fn ip(&mut self, ip: &[u8; 4]) {
+            self.u(u64::from(ip[0]));
+            self.ch(b'.');
+            self.u(u64::from(ip[1]));
+            self.ch(b'.');
+            self.u(u64::from(ip[2]));
+            self.ch(b'.');
+            self.u(u64::from(ip[3]));
+        }
+        fn mac(&mut self, m: &[u8]) {
+            let mut i = 0usize;
+            while i < 6 {
+                if i > 0 {
+                    self.ch(b':');
+                }
+                self.hex2(m.get(i).copied().unwrap_or(0));
+                i += 1;
+            }
+        }
+        /// 把内核侧终端操作产生的脏区合并进本命令的 Update。
+        fn merge(&mut self, u: Update) {
+            self.upd.merge(u);
+        }
+    }
+
+    fn split_cmd(line: &str) -> (&str, &str) {
+        let s = line.trim();
+        if s.is_empty() {
+            return ("", "");
+        }
+        match s.find(' ') {
+            Some(i) => (&s[..i], &s[i + 1..]),
+            None => (s, ""),
+        }
+    }
+
+    fn arg(rest: &str, idx: usize) -> Option<&str> {
+        rest.split(' ').filter(|w| !w.is_empty()).nth(idx)
+    }
+
+    fn argc(rest: &str) -> usize {
+        rest.split(' ').filter(|w| !w.is_empty()).count()
+    }
+
+    fn parse_u32(b: &str) -> Option<u32> {
+        if b.is_empty() {
+            return None;
+        }
+        let mut v: u32 = 0;
+        for &c in b.as_bytes() {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
+        }
+        Some(v)
+    }
+
+    /// 把 `cwd` + `arg` 规范化成绝对路径（`/DOCS/NOTES.TXT`）。`.` 跳过、`..` 退一级、
+    /// 连续 `/` 折叠、根上的 `..` 仍是根。越界（或非法字节）返回 `None`，不截断。
+    fn norm_path(cwd: &str, arg: &str, out: &mut [u8; 160]) -> Option<usize> {
+        let mut n = 1usize;
+        out[0] = b'/';
+        let base = if arg.starts_with('/') { "" } else { cwd };
+        for part in base.split('/').chain(arg.split('/')) {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                if n > 1 {
+                    let mut k = n - 1;
+                    while k > 0 && out[k] != b'/' {
+                        k -= 1;
+                    }
+                    n = if k == 0 { 1 } else { k };
+                }
+                continue;
+            }
+            let pl = part.len();
+            if n > 1 {
+                if n + 1 + pl > out.len() - 1 {
+                    return None;
+                }
+                out[n] = b'/';
+                n += 1;
+            } else if 1 + pl > out.len() - 1 {
+                return None;
+            }
+            out[n..n + pl].copy_from_slice(part.as_bytes());
+            n += pl;
+        }
+        Some(n)
+    }
+
+    /// 解析 `<cwd> + <raw>` 成绝对路径；失败时打印 `<cmd>: <raw>: File name too long`。
+    fn abs_path<'a>(w: &mut Em, cwd: &str, cmd: &str, raw: &str, buf: &'a mut [u8; 160]) -> Option<&'a str> {
+        let n = match norm_path(cwd, raw, buf) {
+            Some(n) => n,
+            None => {
+                w.s(cmd);
+                w.s(": ");
+                w.s(raw);
+                w.s(": File name too long\n");
+                return None;
+            }
+        };
+        match core::str::from_utf8(&buf[..n]) {
+            Ok(p) => Some(p),
+            Err(_) => {
+                w.s(cmd);
+                w.s(": ");
+                w.s(raw);
+                w.s(": Invalid argument\n");
+                None
+            }
+        }
+    }
+
+    fn err_suffix(e: VfsError) -> &'static str {
+        match e {
+            VfsError::NotFound => ": No such file or directory\n",
+            VfsError::NotDir => ": Not a directory\n",
+            VfsError::IsDir => ": Is a directory\n",
+            VfsError::BadName => ": Invalid argument\n",
+            VfsError::AlreadyExists => ": File exists\n",
+            VfsError::DirFull => ": No space left on device\n",
+            VfsError::Busy => ": Device or resource busy\n",
+            _ => ": Input/output error\n",
+        }
+    }
+
+    fn fail(w: &mut Em, cmd: &str, path: &str, e: VfsError) {
+        w.s(cmd);
+        w.s(": ");
+        w.s(path);
+        w.s(err_suffix(e));
+    }
+
+    static ROOT_DISK: AhciDisk = AhciDisk { port: crate::filesystem::fs_open::PORT };
+
+    /// `/w`（口 4，可写）与 `/`（口 5，只读）双卷路由：返回挂载视图与卷内绝对子路径。
+    fn mount_for<'a>(path: &'a str) -> Result<(ReadOnlyFs<'static>, &'a str), VfsError> {
+        if path == "/w" {
+            Ok((fs_rw::mount()?, "/"))
+        } else if path.starts_with("/w/") {
+            Ok((fs_rw::mount()?, &path[2..]))
+        } else {
+            Ok((ReadOnlyFs::mount(&ROOT_DISK)?, path))
+        }
+    }
+
+    fn run(d: &mut Desktop, line: &str, cwd: &str, target: CliTarget) -> Update {
+        let mut w = Em { d, upd: Update::none(), target };
+        let (cmd, rest) = split_cmd(line);
+        if cmd.is_empty() {
+            return w.upd;
+        }
+        match cmd {
+            "help" => w.s(HELP_TEXT),
+            "echo" => {
+                w.s(rest);
+                w.nl();
+            }
+            "pwd" => {
+                w.s(cwd);
+                w.nl();
+            }
+            "cd" => cmd_cd(&mut w, cwd, rest),
+            "ls" => cmd_ls(&mut w, cwd, rest, false),
+            "ll" => cmd_ls(&mut w, cwd, rest, true),
+            "cat" => cmd_cat(&mut w, cwd, rest),
+            "stat" => cmd_stat(&mut w, cwd, rest),
+            "file" => cmd_file(&mut w, cwd, rest),
+            "head" => cmd_head_tail(&mut w, cwd, rest, true),
+            "tail" => cmd_head_tail(&mut w, cwd, rest, false),
+            "uname" => cmd_uname(&mut w, rest),
+            "arch" => cmd_arch(&mut w, rest),
+            "meminfo" => cmd_meminfo(&mut w, rest),
+            "free" => cmd_free(&mut w, rest),
+            "uptime" => cmd_uptime(&mut w, rest),
+            "whoami" => cmd_whoami(&mut w, rest, "whoami"),
+            "id" => cmd_whoami(&mut w, rest, "id"),
+            "mounts" => cmd_mounts(&mut w, rest),
+            "ip" => cmd_ip(&mut w, rest),
+            "ifconfig" | "ipconfig" => cmd_ifconfig(&mut w, rest),
+            "lsdev" => cmd_lsdev(&mut w, rest),
+            "devctl" => cmd_devctl(&mut w, rest),
+            "lspci" => cmd_lspci(&mut w, rest),
+            "part" => cmd_part(&mut w, rest),
+            "dmesg" => cmd_dmesg(&mut w, rest),
+            "ps" => cmd_ps(&mut w, rest),
+            "write" => cmd_write(&mut w, cwd, rest),
+        "rm" => cmd_rm(&mut w, cwd, rest),
+            "clear" => {
+                if !rest.trim().is_empty() {
+                    w.s("clear: usage\n");
+                    return w.upd;
+                }
+                w.clear();
+                w.s("clear: done\n");
+            }
+            "exit" => {
+                if !rest.trim().is_empty() {
+                    w.s("usage: exit\n");
+                    return w.upd;
+                }
+                w.s("bye\n");
+                w.exit();
+            }
+            _ => {
+                w.s("unknown command: ");
+                w.s(cmd);
+                w.s(" (try help)\n");
+            }
+        }
+        w.upd
+    }
+
+    const HELP_TEXT: &str = "Usage: <command> [args]\nCommands:\n  arch      cat       cd        clear     devctl    dmesg     echo\n  exit      file      free      head      help      id        ifconfig\n  ip        ipconfig  ll        ls        lspci     lsdev     meminfo\n  mounts    part      ps        pwd       stat      tail      uname\n  rm        uptime    whoami    write\n";
+
+    // ------------------------------------------------------------------ 文件系统命令
+
+    fn cmd_cd(w: &mut Em, cwd: &str, rest: &str) {
+        let raw = match arg(rest, 0) {
+            Some(a) => a,
+            None => {
+                w.set_cwd("/");
+                return;
+            }
+        };
+        if argc(rest) > 1 {
+            w.s("usage: cd <path>\n");
+            return;
+        }
+        let mut abuf = [0u8; 160];
+        let Some(path) = abs_path(w, cwd, "cd", raw, &mut abuf) else { return };
+        let (fs, sub) = match mount_for(path) {
+            Ok(v) => v,
+            Err(e) => {
+                fail(w, "cd", path, e);
+                return;
+            }
+        };
+        match fs.lookup(sub) {
+            Ok(e) => {
+                if e.is_dir() {
+                    w.set_cwd(path);
+                } else {
+                    w.s("cd: ");
+                    w.s(path);
+                    w.s(": Not a directory\n");
+                }
+            }
+            Err(e) => fail(w, "cd", path, e),
+        }
+    }
+
+    /// `ls [-l] [path]` / `ll [path]`：只读根卷真实目录项。
+    fn cmd_ls(w: &mut Em, cwd: &str, rest: &str, mut long: bool) {
+        let mut target: Option<&str> = None;
+        for word in rest.split(' ').filter(|s| !s.is_empty()) {
+            if word == "-l" && target.is_none() {
+                long = true;
+            } else if word.starts_with('-') && target.is_none() {
+                w.s("ls: unknown option: ");
+                w.s(word);
+                w.nl();
+                return;
+            } else if target.is_none() {
+                target = Some(word);
+            } else {
+                w.s("usage: ls [-l] [path]\n");
+                return;
+            }
+        }
+        let raw = target.unwrap_or(cwd);
+        let mut abuf = [0u8; 160];
+        let Some(path) = abs_path(w, cwd, "ls", raw, &mut abuf) else { return };
+        let (fs, sub) = match mount_for(path) {
+            Ok(v) => v,
+            Err(e) => {
+                fail(w, "ls", path, e);
+                return;
+            }
+        };
+        let dir = match fs.lookup(sub) {
+            Ok(e) => e,
+            Err(e) => {
+                fail(w, "ls", path, e);
+                return;
+            }
+        };
+        if !dir.is_dir() {
+            fail(w, "ls", path, VfsError::NotDir);
+            return;
+        }
+        let mut cur = match fs.dir_cursor(&dir) {
+            Ok(c) => c,
+            Err(e) => {
+                fail(w, "ls", path, e);
+                return;
+            }
+        };
+        loop {
+            match fs.next_entry(&mut cur) {
+                Ok(Some(e)) => {
+                    if e.is_volume() {
+                        continue;
+                    }
+                    let name = e.display_name();
+                    if name == b"." || name == b".." {
+                        continue;
+                    }
+                    if long {
+                        let m = ls_mode(e.is_dir(), e.is_readonly());
+                        w.b(m);
+                        w.s("  ");
+                        w.uw(u64::from(e.size), 8);
+                        w.s("  ");
+                        fat_datetime(w, e.write_date, e.write_time);
+                        w.s("  ");
+                    }
+                    w.b(name);
+                    w.nl();
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    fail(w, "ls", path, e);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn ls_mode(is_dir: bool, readonly: bool) -> &'static [u8; 10] {
+        match (is_dir, readonly) {
+            (true, true) => b"dr-xr-xr-x",
+            (true, false) => b"drwxr-xr-x",
+            (false, true) => b"-r--r--r--",
+            (false, false) => b"-rw-r--r--",
+        }
+    }
+
+    /// FAT 目录项写回时间 → `YYYY-MM-DD HH:MM`；缺失（全 0）显示 `-`。
+    fn fat_datetime(w: &mut Em, date: u16, time: u16) {
+        if date == 0 && time == 0 {
+            w.ch(b'-');
+            return;
+        }
+        let year = 1980u64 + u64::from((date >> 9) & 0x7F);
+        let mon = u64::from((date >> 5) & 0x0F);
+        let day = u64::from(date & 0x1F);
+        let hh = u64::from((time >> 11) & 0x1F);
+        let mm = u64::from((time >> 5) & 0x3F);
+        w.u0(year, 4);
+        w.ch(b'-');
+        w.u0(mon, 2);
+        w.ch(b'-');
+        w.u0(day, 2);
+        w.ch(b' ');
+        w.u0(hh, 2);
+        w.ch(b':');
+        w.u0(mm, 2);
+    }
+
+    fn cmd_cat(w: &mut Em, cwd: &str, rest: &str) {
+        let raw = match arg(rest, 0) {
+            Some(a) => a,
+            None => {
+                w.s("usage: cat <path>\n");
+                return;
+            }
+        };
+        if argc(rest) > 1 {
+            w.s("usage: cat <path>\n");
+            return;
+        }
+        let mut abuf = [0u8; 160];
+        let Some(path) = abs_path(w, cwd, "cat", raw, &mut abuf) else { return };
+        let (fs, sub) = match mount_for(path) {
+            Ok(v) => v,
+            Err(e) => {
+                fail(w, "cat", path, e);
+                return;
+            }
+        };
+        let e = match fs.lookup(sub) {
+            Ok(e) => e,
+            Err(e) => {
+                fail(w, "cat", path, e);
+                return;
+            }
+        };
+        if e.is_dir() {
+            fail(w, "cat", path, VfsError::IsDir);
+            return;
+        }
+        let mut cur = match fs.open(&e) {
+            Ok(c) => c,
+            Err(e) => {
+                fail(w, "cat", path, e);
+                return;
+            }
+        };
+        let mut buf = [0u8; 256];
+        loop {
+            match fs.read(&mut cur, &mut buf) {
+                Ok(0) => break,
+                Ok(k) => w.b(&buf[..k]),
+                Err(e) => {
+                    fail(w, "cat", path, e);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn cmd_stat(w: &mut Em, cwd: &str, rest: &str) {
+        let raw = match arg(rest, 0) {
+            Some(a) => a,
+            None => {
+                w.s("stat: usage <path>\n");
+                return;
+            }
+        };
+        if argc(rest) > 1 {
+            w.s("stat: usage <path>\n");
+            return;
+        }
+        let mut abuf = [0u8; 160];
+        let Some(path) = abs_path(w, cwd, "stat", raw, &mut abuf) else { return };
+        let (fs, sub) = match mount_for(path) {
+            Ok(v) => v,
+            Err(e) => {
+                fail(w, "stat", path, e);
+                return;
+            }
+        };
+        let e = match fs.lookup(sub) {
+            Ok(e) => e,
+            Err(e) => {
+                fail(w, "stat", path, e);
+                return;
+            }
+        };
+        w.s("  File: ");
+        w.s(path);
+        w.nl();
+        w.s("  Size: ");
+        w.u(u64::from(e.size));
+        w.nl();
+        w.s("  Type: ");
+        let kind = if e.is_dir() {
+            if e.is_root_dir() {
+                "root directory"
+            } else {
+                "directory"
+            }
+        } else if e.is_volume() {
+            "unknown"
+        } else {
+            "regular file"
+        };
+        w.s(kind);
+        w.nl();
+        if !e.is_dir() && !e.is_volume() {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut ok = true;
+            match fs.open(&e) {
+                Ok(mut cur) => {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match fs.read(&mut cur, &mut buf) {
+                            Ok(0) => break,
+                            Ok(k) => {
+                                for &b in &buf[..k] {
+                                    hash ^= u64::from(b);
+                                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                                }
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(_) => ok = false,
+            }
+            w.s("  FNV-1a64: ");
+            if ok {
+                w.u(hash);
+            } else {
+                w.ch(b'-');
+            }
+            w.nl();
+        }
+    }
+
+    fn cmd_file(w: &mut Em, cwd: &str, rest: &str) {
+        let raw = match arg(rest, 0) {
+            Some(a) => a,
+            None => {
+                w.s("file: usage <path>\n");
+                return;
+            }
+        };
+        if argc(rest) > 1 {
+            w.s("file: usage <path>\n");
+            return;
+        }
+        let mut abuf = [0u8; 160];
+        let Some(path) = abs_path(w, cwd, "file", raw, &mut abuf) else { return };
+        let (fs, sub) = match mount_for(path) {
+            Ok(v) => v,
+            Err(e) => {
+                fail(w, "file", path, e);
+                return;
+            }
+        };
+        let e = match fs.lookup(sub) {
+            Ok(e) => e,
+            Err(e) => {
+                fail(w, "file", path, e);
+                return;
+            }
+        };
+        if e.is_dir() {
+            w.s(path);
+            w.s(": directory\n");
+            return;
+        }
+        let mut cur = match fs.open(&e) {
+            Ok(c) => c,
+            Err(e) => {
+                fail(w, "file", path, e);
+                return;
+            }
+        };
+        let mut buf = [0u8; 256];
+        let mut total = 0u64;
+        let mut head = [0u8; 4];
+        let mut printable = true;
+        let mut ok = true;
+        loop {
+            match fs.read(&mut cur, &mut buf) {
+                Ok(0) => break,
+                Ok(k) => {
+                    for &b in &buf[..k] {
+                        if total < 4 {
+                            head[total as usize] = b;
+                        }
+                        total += 1;
+                        let text = b == b'\t' || b == b'\n' || b == b'\r' || (0x20..=0x7E).contains(&b);
+                        if !text {
+                            printable = false;
+                        }
+                    }
+                }
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        w.s(path);
+        if !ok {
+            w.s(": Input/output error\n");
+        } else if total == 0 {
+            w.s(": empty\n");
+        } else if head == *b"\x7fELF" {
+            w.s(": ELF\n");
+        } else if printable {
+            w.s(": ASCII text\n");
+        } else {
+            w.s(": data\n");
+        }
+    }
+
+    fn cmd_head_tail(w: &mut Em, cwd: &str, rest: &str, is_head: bool) {
+        let cmd = if is_head { "head" } else { "tail" };
+        let usage = if is_head { "head: usage [-n N] <path>\n" } else { "tail: usage [-n N] <path>\n" };
+        let mut words = [""; 3];
+        let mut nw = 0usize;
+        for word in rest.split(' ').filter(|s| !s.is_empty()) {
+            if nw >= 3 {
+                w.s(usage);
+                return;
+            }
+            words[nw] = word;
+            nw += 1;
+        }
+        let mut want: u32 = 10;
+        let raw = if nw == 0 {
+            w.s(usage);
+            return;
+        } else if words[0] == "-n" {
+            if nw != 3 {
+                w.s(usage);
+                return;
+            }
+            match parse_u32(words[1]) {
+                Some(v) => {
+                    want = v.min(10_000);
+                    words[2]
+                }
+                None => {
+                    w.s(usage);
+                    return;
+                }
+            }
+        } else if nw == 1 {
+            words[0]
+        } else {
+            w.s(usage);
+            return;
+        };
+        let mut abuf = [0u8; 160];
+        let Some(path) = abs_path(w, cwd, cmd, raw, &mut abuf) else { return };
+        let (fs, sub) = match mount_for(path) {
+            Ok(v) => v,
+            Err(e) => {
+                fail(w, cmd, path, e);
+                return;
+            }
+        };
+        let e = match fs.lookup(sub) {
+            Ok(e) => e,
+            Err(e) => {
+                fail(w, cmd, path, e);
+                return;
+            }
+        };
+        if e.is_dir() {
+            fail(w, cmd, path, VfsError::IsDir);
+            return;
+        }
+        if want == 0 {
+            return;
+        }
+        if is_head {
+            let mut cur = match fs.open(&e) {
+                Ok(c) => c,
+                Err(e) => {
+                    fail(w, cmd, path, e);
+                    return;
+                }
+            };
+            let mut buf = [0u8; 256];
+            let mut lines = 0u32;
+            let mut stopped = false;
+            loop {
+                if stopped {
+                    break;
+                }
+                let k = match fs.read(&mut cur, &mut buf) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        fail(w, cmd, path, e);
+                        return;
+                    }
+                };
+                if k == 0 {
+                    break;
+                }
+                let mut cut = k;
+                let mut i = 0usize;
+                while i < k && lines < want {
+                    if buf[i] == b'\n' {
+                        lines += 1;
+                        if lines >= want {
+                            cut = i + 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if lines >= want {
+                    stopped = true;
+                }
+                let cut = cut.min(k);
+                if cut > 0 {
+                    w.b(&buf[..cut]);
+                }
+            }
+        } else {
+            // tail：第一遍数换行，第二遍跳过前面的行再输出。
+            let mut total = 0u32;
+            {
+                let mut cur = match fs.open(&e) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        fail(w, cmd, path, e);
+                        return;
+                    }
+                };
+                let mut buf = [0u8; 256];
+                loop {
+                    match fs.read(&mut cur, &mut buf) {
+                        Ok(0) => break,
+                        Ok(k) => {
+                            total += buf[..k].iter().filter(|b| **b == b'\n').count() as u32;
+                        }
+                        Err(e) => {
+                            fail(w, cmd, path, e);
+                            return;
+                        }
+                    }
+                }
+            }
+            let skip = total.saturating_sub(want);
+            let mut cur = match fs.open(&e) {
+                Ok(c) => c,
+                Err(e) => {
+                    fail(w, cmd, path, e);
+                    return;
+                }
+            };
+            let mut buf = [0u8; 256];
+            let mut skipped = 0u32;
+            loop {
+                let k = match fs.read(&mut cur, &mut buf) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        fail(w, cmd, path, e);
+                        return;
+                    }
+                };
+                if k == 0 {
+                    break;
+                }
+                let mut from = 0usize;
+                while skipped < skip {
+                    match buf[from..k].iter().position(|&b| b == b'\n') {
+                        Some(rel) => {
+                            from += rel + 1;
+                            skipped += 1;
+                        }
+                        None => {
+                            from = k;
+                            break;
+                        }
+                    }
+                }
+                if from < k {
+                    w.b(&buf[from..k]);
+                }
+            }
+        }
+    }
+
+    fn cmd_write(w: &mut Em, cwd: &str, rest: &str) {
+        let trimmed = rest.trim_start();
+        let raw = match arg(rest, 0) {
+            Some(a) => a,
+            None => {
+                w.s("write: usage <path> <text>\n");
+                return;
+            }
+        };
+        let after = trimmed.get(raw.len()..).unwrap_or("").trim_start();
+        if after.is_empty() {
+            w.s("write: usage <path> <text>\n");
+            return;
+        }
+        let mut abuf = [0u8; 160];
+        let Some(path) = abs_path(w, cwd, "write", raw, &mut abuf) else { return };
+        if path != "/w" && !path.starts_with("/w/") {
+            // 根卷只读（ADR-838：写路径只给口 4 的 /w 可写卷）。
+            w.s("write: ");
+            w.s(path);
+            w.s(": Read-only file system\n");
+            return;
+        }
+        if path == "/w" {
+            w.s("write: ");
+            w.s(path);
+            w.s(": Is a directory\n");
+            return;
+        }
+        let name = &path[3..];
+        if name.is_empty() {
+            w.s("write: ");
+            w.s(path);
+            w.s(": Is a directory\n");
+            return;
+        }
+        if name.contains('/') {
+            w.s("write: ");
+            w.s(path);
+            w.s(": No such file or directory\n");
+            return;
+        }
+        let Some(_guard) = fsw_lock::lock() else {
+            w.s("write: ");
+            w.s(path);
+            w.s(": Resource temporarily unavailable\n");
+            return;
+        };
+        let fs = match fs_rw::mount() {
+            Ok(fs) => fs,
+            Err(e) => {
+                fail(w, "write", path, e);
+                return;
+            }
+        };
+        let bpb = fs.bpb();
+        let root = fs.root();
+        let disk = fs_rw::disk();
+        let sub = &path[2..];
+        match fs.lookup(sub) {
+            Ok(e) => {
+                if e.is_dir() {
+                    fail(w, "write", path, VfsError::IsDir);
+                    return;
+                }
+                if let Err(e) = vfs_ro::unlink_in_dir(disk, &bpb, root.first_cluster, name.as_bytes()) {
+                    fail(w, "write", path, e);
+                    return;
+                }
+            }
+            Err(VfsError::NotFound) => {}
+            Err(e) => {
+                fail(w, "write", path, e);
+                return;
+            }
+        }
+        if let Err(e) = vfs_ro::create_in_dir(disk, &bpb, root.first_cluster, name.as_bytes()) {
+            fail(w, "write", path, e);
+            return;
+        }
+        match vfs_ro::append_in_dir(disk, &bpb, root.first_cluster, name.as_bytes(), after.as_bytes()) {
+            Ok(n) => {
+                w.s("已写入 ");
+                w.s(path);
+                w.s("（");
+                w.uw(n as u64, 0);
+                w.s(" 字节）\n");
+            }
+            Err(e) => fail(w, "write", path, e),
+        }
+    }
+
+    fn cmd_rm(w: &mut Em, cwd: &str, rest: &str) {
+        let raw = match arg(rest, 0) {
+            Some(a) => a,
+            None => {
+                w.s("rm: usage <path>\n");
+                return;
+            }
+        };
+        if argc(rest) > 1 {
+            w.s("rm: usage <path>\n");
+            return;
+        }
+        let mut abuf = [0u8; 160];
+        let Some(path) = abs_path(w, cwd, "rm", raw, &mut abuf) else { return };
+        if path != "/w" && !path.starts_with("/w/") {
+            w.s("rm: ");
+            w.s(path);
+            w.s(": Read-only file system\n");
+            return;
+        }
+        if path == "/w" {
+            w.s("rm: ");
+            w.s(path);
+            w.s(": Is a directory\n");
+            return;
+        }
+        let name = &path[3..];
+        if name.is_empty() {
+            w.s("rm: ");
+            w.s(path);
+            w.s(": Is a directory\n");
+            return;
+        }
+        if name.contains('/') {
+            w.s("rm: ");
+            w.s(path);
+            w.s(": Operation not supported\n");
+            return;
+        }
+        let Some(_guard) = fsw_lock::lock() else {
+            w.s("rm: ");
+            w.s(path);
+            w.s(": Resource temporarily unavailable\n");
+            return;
+        };
+        let fs = match fs_rw::mount() {
+            Ok(fs) => fs,
+            Err(e) => {
+                fail(w, "rm", path, e);
+                return;
+            }
+        };
+        let bpb = fs.bpb();
+        let root = fs.root();
+        let disk = fs_rw::disk();
+        match fs.lookup(&path[2..]) {
+            Ok(e) => {
+                if e.is_dir() {
+                    w.s("rm: ");
+                    w.s(path);
+                    w.s(": Is a directory\n");
+                    return;
+                }
+            }
+            Err(e) => {
+                fail(w, "rm", path, e);
+                return;
+            }
+        }
+        match vfs_ro::unlink_in_dir(disk, &bpb, root.first_cluster, name.as_bytes()) {
+            Ok(()) => {
+                w.s("已删除 ");
+                w.s(name);
+                w.nl();
+            }
+            Err(e) => fail(w, "rm", path, e),
+        }
+    }
+
+    // ------------------------------------------------------------------ 系统信息命令
+
+    fn cmd_uname(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("usage: uname\n");
+            return;
+        }
+        w.s("AuroraOS ");
+        w.b(crate::sysinfo::VERSION);
+        w.nl();
+    }
+
+    fn cmd_arch(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("usage: arch\n");
+            return;
+        }
+        w.s("x86_64\n");
+    }
+
+    fn mem_kb(pages: u64) -> u64 {
+        pages.saturating_mul(crate::mm::PAGE as u64) / 1024
+    }
+
+    fn cmd_meminfo(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("usage: meminfo\n");
+            return;
+        }
+        let total = crate::mm::total_frames() as u64;
+        let free = crate::mm::free_frames() as u64;
+        let used = total.saturating_sub(free);
+        w.s("MemTotal:");
+        w.uw(mem_kb(total), 12);
+        w.s(" kB\n");
+        w.s("MemFree:");
+        w.uw(mem_kb(free), 12);
+        w.s(" kB\n");
+        w.s("MemUsed:");
+        w.uw(mem_kb(used), 12);
+        w.s(" kB\n");
+        w.s("PageSize:");
+        w.uw(crate::mm::PAGE as u64, 12);
+        w.s(" B\n");
+    }
+
+    fn cmd_free(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("usage: free\n");
+            return;
+        }
+        let total = crate::mm::total_frames() as u64;
+        let free = crate::mm::free_frames() as u64;
+        let used = total.saturating_sub(free);
+        w.s("              total        used        free\n");
+        w.s("Mem:");
+        w.uw(mem_kb(total), 15);
+        w.uw(mem_kb(used), 12);
+        w.uw(mem_kb(free), 12);
+        w.nl();
+    }
+
+    fn cmd_uptime(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("uptime: usage\n");
+            return;
+        }
+        match crate::clock::uptime_micros() {
+            Some(us) => {
+                w.s("up ");
+                w.u(us / 1_000_000);
+                w.ch(b'.');
+                w.u0(us % 1_000_000, 6);
+                w.s(" sec\n");
+            }
+            None => w.s("-1\n"),
+        }
+    }
+
+    /// 内核上下文没有凭据对象：与 shell 在无凭据时同一句 `no cred`，不编 `root`。
+    fn cmd_whoami(w: &mut Em, rest: &str, cmd: &str) {
+        if !rest.trim().is_empty() {
+            w.s("usage: ");
+            w.s(cmd);
+            w.nl();
+            return;
+        }
+        w.s("no cred\n");
+    }
+
+    fn cmd_mounts(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("mounts: usage\n");
+            return;
+        }
+        w.s("none on / type fat (ro)\n");
+        match crate::filesystem::fs_rw::mount() {
+            Ok(_) => w.s("none on /w type fat (rw)\n"),
+            Err(_) => w.s("mounts: /w: not mounted\n"),
+        }
+    }
+
+    // ------------------------------------------------------------------ 网络命令
+
+    fn net_block() -> Option<[u8; 44]> {
+        if crate::virtio::bind_net().is_err() {
+            return None;
+        }
+        let v = crate::virtio::net_info()?;
+        let (ip, gateway, mask, dns) = crate::virtio::net_routes();
+        let mut blk = [0u8; 44];
+        blk[0..6].copy_from_slice(&v.mac);
+        blk[6..10].copy_from_slice(&ip);
+        blk[10..14].copy_from_slice(&gateway);
+        blk[14..18].copy_from_slice(&dns);
+        blk[18..20].copy_from_slice(&v.mtu.to_le_bytes());
+        blk[20..22].copy_from_slice(&v.link.to_le_bytes());
+        blk[24..28].copy_from_slice(&mask);
+        blk[28..32].copy_from_slice(&v.lease_secs.to_le_bytes());
+        blk[32..36].copy_from_slice(&v.lease_age_secs.to_le_bytes());
+        blk[36..40].copy_from_slice(&v.dhcp_server);
+        Some(blk)
+    }
+
+    fn rd_u16(b: &[u8; 44], off: usize) -> u16 {
+        u16::from_le_bytes([b[off], b[off + 1]])
+    }
+
+    fn rd_u32(b: &[u8; 44], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
+
+    fn rd_ip(b: &[u8; 44], off: usize) -> [u8; 4] {
+        [b[off], b[off + 1], b[off + 2], b[off + 3]]
+    }
+
+    fn mask_prefix(mask: [u8; 4]) -> u32 {
+        let mut n = 0u32;
+        for b in mask {
+            n += u32::from(b.count_ones());
+        }
+        n
+    }
+
+    fn bcast_addr(ip: [u8; 4], mask: [u8; 4]) -> [u8; 4] {
+        [ip[0] | !mask[0], ip[1] | !mask[1], ip[2] | !mask[2], ip[3] | !mask[3]]
+    }
+
+    fn ip_show_link(w: &mut Em, b: &[u8; 44]) {
+        let up = rd_u16(b, 20) != 0;
+        w.s("1: eth0: <");
+        w.s(if up { "UP" } else { "DOWN" });
+        w.s("> mtu ");
+        w.u(u64::from(rd_u16(b, 18)));
+        w.s(" state ");
+        w.s(if up { "UP" } else { "DOWN" });
+        w.nl();
+        w.s("    link/ether ");
+        w.mac(&b[0..6]);
+        w.nl();
+    }
+
+    fn ip_show_addr(w: &mut Em, b: &[u8; 44]) {
+        ip_show_link(w, b);
+        let ip = rd_ip(b, 6);
+        let gw = rd_ip(b, 10);
+        let dns = rd_ip(b, 14);
+        let mask = rd_ip(b, 24);
+        w.s("    inet ");
+        w.ip(&ip);
+        w.ch(b'/');
+        w.u(u64::from(mask_prefix(mask)));
+        w.s(" brd ");
+        w.ip(&bcast_addr(ip, mask));
+        w.s(" scope global eth0\n");
+        w.s("    gateway ");
+        w.ip(&gw);
+        w.nl();
+        w.s("    dns ");
+        w.ip(&dns);
+        w.nl();
+    }
+
+    fn cmd_ip(w: &mut Em, rest: &str) {
+        let nargs = argc(rest);
+        let sub = arg(rest, 0).unwrap_or("addr");
+        match sub {
+            "link" => {
+                if nargs > 1 {
+                    w.s("ip: usage\n");
+                    return;
+                }
+                let Some(b) = net_block() else {
+                    w.s("-7\n");
+                    return;
+                };
+                ip_show_link(w, &b);
+            }
+            "addr" => {
+                if nargs > 1 {
+                    w.s("ip: usage\n");
+                    return;
+                }
+                let Some(b) = net_block() else {
+                    w.s("-7\n");
+                    return;
+                };
+                ip_show_addr(w, &b);
+            }
+            "route" => {
+                if nargs > 1 {
+                    w.s("ip: usage\n");
+                    return;
+                }
+                let Some(b) = net_block() else {
+                    w.s("-7\n");
+                    return;
+                };
+                let ip = rd_ip(&b, 6);
+                let gw = rd_ip(&b, 10);
+                let mask = rd_ip(&b, 24);
+                let net = [ip[0] & mask[0], ip[1] & mask[1], ip[2] & mask[2], ip[3] & mask[3]];
+                w.s("default via ");
+                w.ip(&gw);
+                w.s(" dev eth0\n");
+                w.ip(&net);
+                w.ch(b'/');
+                w.u(u64::from(mask_prefix(mask)));
+                w.s(" dev eth0 proto kernel scope link src ");
+                w.ip(&ip);
+                w.nl();
+            }
+            "neigh" => {
+                if nargs > 1 {
+                    w.s("ip: usage\n");
+                    return;
+                }
+                ip_neigh(w);
+            }
+            "lease" => {
+                if nargs > 1 {
+                    w.s("ip: usage\n");
+                    return;
+                }
+                ip_lease(w);
+            }
+            _ => w.s("ip: usage\n"),
+        }
+    }
+
+    #[inline(never)]
+    fn ip_neigh(w: &mut Em) {
+        if crate::virtio::bind_net().is_err() {
+            w.s("-7\n");
+            return;
+        }
+        let total = crate::virtio::arp_len();
+        let mut buf = [0u8; 80];
+        let mut cursor = 0u32;
+        loop {
+            let n = crate::virtio::arp_read_from(cursor, &mut buf);
+            if n == 0 {
+                break;
+            }
+            let mut k = 0usize;
+            while k < n {
+                let at = k * 10;
+                if at + 10 > buf.len() {
+                    break;
+                }
+                let ip = [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]];
+                w.ip(&ip);
+                w.s(" dev eth0 lladdr ");
+                w.mac(&buf[at + 4..at + 10]);
+                w.nl();
+                k += 1;
+            }
+            cursor = cursor.saturating_add(n as u32);
+            if cursor >= total {
+                break;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn ip_lease(w: &mut Em) {
+        let Some(b) = net_block() else {
+            w.s("-7\n");
+            return;
+        };
+        let ip = rd_ip(&b, 6);
+        let gateway = rd_ip(&b, 10);
+        let dns = rd_ip(&b, 14);
+        let server = rd_ip(&b, 36);
+        let lease_secs = rd_u32(&b, 28);
+        let age_secs = rd_u32(&b, 32);
+        let kind = if ip == [0, 0, 0, 0] {
+            "none"
+        } else if server == [0, 0, 0, 0] && lease_secs == 0 {
+            "static"
+        } else {
+            "dhcp"
+        };
+        w.s("type: ");
+        w.s(kind);
+        w.nl();
+        w.s("ip: ");
+        w.ip(&ip);
+        w.nl();
+        w.s("gateway: ");
+        w.ip(&gateway);
+        w.nl();
+        w.s("dns: ");
+        w.ip(&dns);
+        w.nl();
+        if kind == "dhcp" {
+            w.s("server: ");
+            w.ip(&server);
+            w.nl();
+            if lease_secs == 0 {
+                w.s("lease: unknown age: ");
+                w.u(u64::from(age_secs));
+                w.s("s\n");
+            } else {
+                w.s("lease: ");
+                w.u(u64::from(lease_secs));
+                w.s("s age: ");
+                w.u(u64::from(age_secs));
+                w.s("s left: ");
+                w.u(u64::from(lease_secs.saturating_sub(age_secs)));
+                w.s("s\n");
+            }
+        }
+    }
+
+    fn cmd_ifconfig(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("usage: ifconfig | ipconfig\n");
+            return;
+        }
+        let Some(b) = net_block() else {
+            w.s("-7\n");
+            return;
+        };
+        let up = rd_u16(&b, 20) != 0;
+        w.s(if up { "eth0: flags=<UP>  mtu " } else { "eth0: flags=<DOWN>  mtu " });
+        w.u(u64::from(rd_u16(&b, 18)));
+        w.nl();
+        let ip = rd_ip(&b, 6);
+        let gw = rd_ip(&b, 10);
+        let dns = rd_ip(&b, 14);
+        let mask = rd_ip(&b, 24);
+        w.s("        inet ");
+        w.ip(&ip);
+        w.s("  netmask ");
+        w.ip(&mask);
+        w.s("  broadcast ");
+        w.ip(&bcast_addr(ip, mask));
+        w.nl();
+        w.s("        ether ");
+        w.mac(&b[0..6]);
+        w.nl();
+        w.s("        gateway ");
+        w.ip(&gw);
+        w.s("  dns ");
+        w.ip(&dns);
+        w.nl();
+    }
+
+    // ------------------------------------------------------------------ 设备与分区
+
+    fn class_name(code: u8) -> (&'static str, usize) {
+        match code {
+            0x01 => ("blk", 3),
+            0x02 => ("net", 3),
+            0x03 => ("display", 7),
+            0x06 => ("bridge", 6),
+            _ => ("other", 5),
+        }
+    }
+
+    #[inline(never)]
+    fn cmd_lsdev(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("lsdev usage\n");
+            return;
+        }
+        let mut classes = [0u8; 16];
+        let mut counts = [0u32; 16];
+        let mut kinds = 0usize;
+        if let Some(info) = crate::pci::info() {
+            let mut i = 0usize;
+            while i < info.n {
+                i += 1;
+                let Some(d) = crate::pci::dev(i - 1) else { continue };
+                let ch = ((d.cfg08 >> 24) & 0xFF) as u8;
+                let mut slot = kinds;
+                let mut k = 0usize;
+                while k < kinds {
+                    if classes[k] == ch {
+                        slot = k;
+                        break;
+                    }
+                    k += 1;
+                }
+                if slot == kinds && kinds < 16 {
+                    classes[kinds] = ch;
+                    kinds += 1;
+                }
+                if slot < 16 {
+                    counts[slot] += 1;
+                }
+            }
+        }
+        w.s("CLASS  TYPE      COUNT\n");
+        let mut k = 0usize;
+        while k < kinds {
+            let code = classes[k];
+            let (nm, nm_len) = class_name(code);
+            w.s("0x");
+            w.hex2(code);
+            w.s("  ");
+            w.s(nm);
+            let mut pad = 10usize.saturating_sub(nm_len);
+            while pad > 0 {
+                w.ch(b' ');
+                pad -= 1;
+            }
+            w.u(u64::from(counts[k]));
+            w.nl();
+            k += 1;
+        }
+    }
+
+    #[inline(never)]
+    fn cmd_devctl(w: &mut Em, rest: &str) {
+        let sub = arg(rest, 0);
+        if sub != Some("status") || argc(rest) != 1 {
+            w.s("devctl usage\n");
+            return;
+        }
+        let mut counts = [0u32; 16];
+        let mut total = 0u32;
+        if let Some(info) = crate::pci::info() {
+            let mut i = 0usize;
+            while i < info.n {
+                i += 1;
+                let Some(d) = crate::pci::dev(i - 1) else { continue };
+                let ch = ((d.cfg08 >> 24) & 0xFF) as u8;
+                let k = (ch & 0x0F) as usize;
+                counts[k] += 1;
+                total += 1;
+            }
+        }
+        w.s("CLASS  COUNT\n");
+        let mut k = 0usize;
+        while k < 16 {
+            if counts[k] != 0 {
+                w.s("0x");
+                w.hex2(k as u8);
+                w.s("  ");
+                w.u(u64::from(counts[k]));
+                w.nl();
+            }
+            k += 1;
+        }
+        w.s("Total: ");
+        w.u(u64::from(total));
+        w.nl();
+    }
+
+    #[inline(never)]
+    fn cmd_lspci(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("lspci: usage\n");
+            return;
+        }
+        let Some(info) = crate::pci::info() else {
+            w.s("lspci: usage\n");
+            return;
+        };
+        let mut i = 0usize;
+        while i < info.n {
+            i += 1;
+            let Some(d) = crate::pci::dev(i - 1) else { continue };
+            let (bus, dev, func) = d.bdf_str();
+            let class = (d.cfg08 >> 8) & 0x00FF_FFFF;
+            w.hex2((bus & 0xFF) as u8);
+            w.ch(b':');
+            w.hex2((dev & 0x1F) as u8);
+            w.ch(b'.');
+            w.hex1((func & 0x7) as u8);
+            w.s(": ");
+            w.hex2(((class >> 16) & 0xFF) as u8);
+            w.hex2(((class >> 8) & 0xFF) as u8);
+            w.s(": ");
+            w.hex4(d.vendor);
+            w.ch(b':');
+            w.hex4(d.device);
+            w.nl();
+        }
+    }
+
+    #[inline(never)]
+    fn cmd_part(w: &mut Em, rest: &str) {
+        if argc(rest) > 1 {
+            w.s("part: no disk\n");
+            return;
+        }
+        let mut port = crate::filesystem::fs_open::port();
+        if let Some(a) = arg(rest, 0) {
+            match parse_u32(a) {
+                Some(v) if v <= 31 => port = v as u8,
+                _ => {
+                    w.s("part: no disk\n");
+                    return;
+                }
+            }
+        }
+        let mut buf = [0u8; crate::filesystem::part::PART_RECORD_LEN * 4];
+        let mut cursor = 0u32;
+        let mut head_done = false;
+        loop {
+            match crate::filesystem::part::part_read_from(port, cursor, &mut buf) {
+                Ok((info, n)) => {
+                    if !head_done {
+                        head_done = true;
+                        w.s("Disk: entries=");
+                        w.u(u64::from(info.entries));
+                        w.s(" used=");
+                        w.u(u64::from(info.used));
+                        w.s(" usable=");
+                        w.u(info.first_usable);
+                        w.ch(b'-');
+                        w.u(info.last_usable);
+                        w.nl();
+                        w.s("  Start        End  Type\n");
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    let rec = crate::filesystem::part::PART_RECORD_LEN;
+                    let mut k = 0usize;
+                    while k < n {
+                        let at = k * rec;
+                        if at + rec > buf.len() {
+                            break;
+                        }
+                        let first = u64::from_le_bytes([
+                            buf[at + 4],
+                            buf[at + 5],
+                            buf[at + 6],
+                            buf[at + 7],
+                            buf[at + 8],
+                            buf[at + 9],
+                            buf[at + 10],
+                            buf[at + 11],
+                        ]);
+                        let last = u64::from_le_bytes([
+                            buf[at + 12],
+                            buf[at + 13],
+                            buf[at + 14],
+                            buf[at + 15],
+                            buf[at + 16],
+                            buf[at + 17],
+                            buf[at + 18],
+                            buf[at + 19],
+                        ]);
+                        w.s("  ");
+                        w.uw(first, 8);
+                        w.uw(last, 11);
+                        w.s("  ");
+                        w.s("0x");
+                        w.hex2(buf[at + 28]);
+                        w.nl();
+                        k += 1;
+                    }
+                    if n < 4 {
+                        break;
+                    }
+                    cursor = cursor.saturating_add(n as u32);
+                }
+                Err(_) => {
+                    if !head_done {
+                        w.s("part: no disk\n");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 日志与进程
+
+    #[inline(never)]
+    fn cmd_dmesg(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("dmesg: usage\n");
+            return;
+        }
+        let mut buf = [0u8; 1024];
+        let t = crate::serial::recent_tail(&mut buf);
+        let n = (t.bytes as usize).min(buf.len());
+        if n > 0 {
+            w.b(&buf[..n]);
+        }
+    }
+
+    #[inline(never)]
+    fn cmd_ps(w: &mut Em, rest: &str) {
+        if !rest.trim().is_empty() {
+            w.s("ps: usage\n");
+            return;
+        }
+        w.s("  PID  GEN  THR  STAT  PAGES\n");
+        let slots = crate::proc::proc_slots();
+        let mut idx = 0usize;
+        while idx < slots {
+            if let Some(info) = crate::proc::proc_info(idx) {
+                let pages = crate::mm::aspace_mapped_pages(info.aspace).unwrap_or(0);
+                w.uw(u64::from(info.pid), 5);
+                w.s("  ");
+                w.uw(u64::from(info.gen), 3);
+                w.s("  ");
+                w.uw(u64::from(info.threads), 3);
+                w.s("  ");
+                w.ch(b' ');
+                w.ch(b' ');
+                w.ch(b' ');
+                w.ch(if info.terminated { b'Z' } else { b'R' });
+                w.s("  ");
+                w.uw(u64::from(pages), 5);
+                w.nl();
+            }
+            idx += 1;
+        }
+    }
+}
+
+#[cfg(feature = "desktop-ui")]
 fn desktop_ui_loop() -> bool {
     let mut frame = match crate::frame::Frame::init() {
         Ok(f) => f,
@@ -1567,6 +4160,113 @@ fn desktop_ui_loop() -> bool {
         return false;
     }
     let mut desktop = aui_desktop::Desktop::new(w, h);
+    let info0 = kernel_system_info();
+    let _ = desktop.apply_system_info(info0);
+    // ADR-829：任务监视器首拍回填（之后每秒随 uptime 秒变化再采）。
+    let snap0 = kernel_task_snapshot();
+    let _ = desktop.apply_task_snapshot(&snap0);
+    crate::log_info!(
+        "desktop-ui: 任务监视 首拍 tasks={} running={} cores={} rows={}{}",
+        snap0.tasks_total,
+        snap0.tasks_running,
+        snap0.cores_online,
+        snap0.row_len,
+        if snap0.tasks_total > snap0.row_len as u16 {
+            "（行数截断到上限）"
+        } else {
+            ""
+        }
+    );
+    match kernel_storage_info() {
+        Ok(s) => {
+            let _ = desktop.apply_storage_info(s);
+            crate::log_info!(
+                "desktop-ui: 文件系统回填 FAT32 根卷 总容量={}B 已用={}B 文件={} 目录={} 只读=true",
+                s.total_bytes,
+                s.data_bytes,
+                s.files,
+                s.dirs
+            );
+        }
+        Err(e) => {
+            let _ = desktop.apply_storage_info(aui_desktop::StorageInfo {
+                mounted: false,
+                read_only: true,
+                total_bytes: 0,
+                data_bytes: 0,
+                files: 0,
+                dirs: 0,
+            });
+            crate::log_warn!("desktop-ui: 文件系统用量读取失败 {:?}（存储页显示未挂载）", e);
+        }
+    }
+    let _ = apply_kernel_fs_snapshot(&mut desktop);
+    // ADR-839/840：性能 / 服务 / 启动 / 30 天历史首拍回填（随后每秒刷新）。
+    let _ = crate::virtio::bind_net();
+    let perf0 = kernel_perf_snapshot();
+    let _ = desktop.apply_perf_snapshot(&perf0);
+    let svc0 = kernel_service_snapshot();
+    let _ = desktop.apply_service_snapshot(&svc0);
+    let st0 = kernel_startup_snapshot();
+    let _ = desktop.apply_startup_snapshot(&st0);
+    let hist_writable = if let Some(_g) = crate::filesystem::fsw_lock::lock() {
+        crate::filesystem::fs_rw::mount().is_ok()
+    } else {
+        false
+    };
+    let mut hist = history_load().unwrap_or(crate::taskmon::HISTORY_TABLE_EMPTY);
+    let hist_loaded = hist.len;
+    let hist_day = hist.begin_session();
+    let mut hist_persisted = false;
+    let mut hist_prev_tsc = 0u64;
+    let mut hist_prev_busy = [0u64; aui_desktop::MON_CORES];
+    let mut hist_last_save_sec = 0u32;
+    history_record_sample(&mut hist, &perf0, 0, &hist_prev_busy, snap0.tasks_total);
+    if hist_writable {
+        hist_persisted = history_save(&hist);
+    }
+    let _ = desktop.apply_history_snapshot(&kernel_history_snapshot(
+        &hist,
+        hist_writable,
+        hist_persisted,
+    ));
+    crate::log_info!(
+        "desktop-ui: 监视器性能/服务/启动/历史已接入 cores={} svc_mask={} startup_mask={} hist_loaded={} hist_len={} writable={} persisted={} day={}",
+        perf0.cores_online,
+        svc0.running_mask,
+        st0.active_mask,
+        hist_loaded,
+        hist.len,
+        hist_writable,
+        hist_persisted,
+        hist_day
+    );
+    // ADR-820：AUI 终端的内核侧 CLI —— 启动横幅与无 UI 文件档同一行，首帧即可见。
+    desktop.term_output(b"Aurora OS ");
+    desktop.term_output(crate::sysinfo::VERSION);
+    desktop.term_output(b" (tty1)\n");
+    let _ = desktop.term_finish();
+    crate::log_info!(
+        "desktop-ui: 系统诊断回填 CPU={} 核 内存={} MiB 可用={} MiB",
+        info0.cpu_cores,
+        info0.mem_total_mib,
+        info0.mem_free_mib
+    );
+    match crate::sysctl::apply_ui_snapshot(desktop.settings_ui(), desktop.settings_overview()) {
+        Ok(()) => {
+            apply_kernel_input_settings();
+            crate::log_info!(
+                "desktop-ui: 设置已接入内核 sysctl（18 组配置；指针速度={}‰ 主按键={} 自然滚动={}）",
+                crate::mouse::pointer_speed_permille(),
+                if crate::mouse::primary_button_left() { "左" } else { "右" },
+                crate::sysctl::input().natural_scroll
+            );
+        }
+        Err(e) => crate::log_warn!("desktop-ui: 初始设置快照越界 {:?}（保留内核默认值）", e),
+    }
+    let mut last_settings_rev = desktop.settings_revision();
+    let mut natural_scroll = crate::sysctl::input().natural_scroll;
+    let mut last_info_sec = clock::uptime_micros().map(|us| (us / 1_000_000) as u32);
     crate::log_info!(
         "desktop-ui: AUI 桌面启动 分辨率={}x{} 双缓冲={}",
         w,
@@ -1621,17 +4321,124 @@ fn desktop_ui_loop() -> bool {
             let y = cy.clamp(0, i32::from(h) - 1) as u16;
             dirty.merge(desktop.on_right_click(x, y));
         }
+        // ADR-810：设置页状态变化后整组同步进内核 sysctl，并把输入/设备组
+        // 立刻落到 PS/2 鼠标驱动（速度/主按键）与滚轮方向消费面。
+        if desktop.settings_revision() != last_settings_rev {
+            last_settings_rev = desktop.settings_revision();
+            let prev_input = crate::sysctl::input();
+            match crate::sysctl::apply_ui_snapshot(
+                desktop.settings_ui(),
+                desktop.settings_overview(),
+            ) {
+                Ok(()) => {
+                    apply_kernel_input_settings();
+                    let next_input = crate::sysctl::input();
+                    natural_scroll = next_input.natural_scroll;
+                    if next_input.pointer_speed_permille != prev_input.pointer_speed_permille
+                        || next_input.primary_button_left != prev_input.primary_button_left
+                        || next_input.natural_scroll != prev_input.natural_scroll
+                    {
+                        crate::log_info!(
+                            "desktop-ui: 输入设置已同步 指针速度={}‰ 主按键={} 自然滚动={}",
+                            crate::mouse::pointer_speed_permille(),
+                            if crate::mouse::primary_button_left() { "左" } else { "右" },
+                            next_input.natural_scroll
+                        );
+                    }
+                }
+                Err(e) => crate::log_warn!("desktop-ui: 设置快照越界 {:?}（本次未提交）", e),
+            }
+        }
         let wheel = crate::mouse::take_wheel();
         if wheel != 0 {
+            let wheel = crate::sysctl::apply_wheel_delta(wheel, natural_scroll);
             dirty.merge(desktop.on_wheel(wheel));
         }
         // 键盘字符环全归桌面（本档不起 shell 用户任务，不存在竞争者）。
         while let Some(c) = crate::kbd::read_char() {
             dirty.merge(desktop.on_key(c));
         }
-        // 方向键是 UI 单槽的扩展码；桌面当前无方向键动作，取走丢弃，避免留旧值。
-        let _ = crate::kbd::take_ui_key();
+        // ADR-814：方向键 / Home / End / PageUp / PageDown / Delete（带 Shift/Ctrl 修饰位）
+        // 走 UI 单槽，送进 AUI 桌面（仅编辑器聚焦时生效）。
+        while let Some(k) = crate::kbd::take_ui_key() {
+            dirty.merge(desktop.on_ui_key(k));
+        }
+        // ADR-814 后续：文件管理器点开文件后从这里取请求，读只读根卷并灌进编辑器。
+        while let Some(req) = desktop.take_editor_open_request() {
+            dirty.merge(desktop_editor_handle(&mut desktop, req));
+        }
+        while let Some(page) = desktop.take_editor_page_request() {
+            dirty.merge(desktop_editor_page_handle(&mut desktop, page));
+        }
+        // ADR-820：终端回车后的命令请求交给内核侧 CLI 执行（输出流式回喂终端）。
+        while let Some(req) = desktop.take_editor_cli_request() {
+            dirty.merge(term_cli::handle(&mut desktop, req, term_cli::CliTarget::Editor));
+        }
+        while let Some(req) = desktop.take_term_request() {
+            dirty.merge(term_cli::handle(&mut desktop, req, term_cli::CliTarget::Terminal));
+        }
+        // ADR-838：文件管理器对 `/w` 可写卷的新建/删除动作交给内核 FAT32 写原语。
+        while let Some(action) = desktop.take_files_action() {
+            dirty.merge(apply_kernel_files_action(&mut desktop, action));
+        }
         dirty.merge(desktop.tick(clock::uptime_micros()));
+        // 每秒把真实 CPU 在线数 / 物理帧账本回填到系统诊断页，替换设计稿占位值。
+        let info_sec = clock::uptime_micros().map(|us| (us / 1_000_000) as u32);
+        if info_sec != last_info_sec {
+            last_info_sec = info_sec;
+            dirty.merge(desktop.apply_system_info(kernel_system_info()));
+            // ADR-829：每秒一次任务监视快照（真实任务/CPU/内存/磁盘）。
+            let snap = kernel_task_snapshot();
+            dirty.merge(desktop.apply_task_snapshot(&snap));
+            // ADR-839：每秒一次性能快照（每核占用/内存/根卷/网络）。
+            let perf = kernel_perf_snapshot();
+            dirty.merge(desktop.apply_perf_snapshot(&perf));
+            // ADR-840：服务 / 启动注册表位图（真实探测，只读）。
+            dirty.merge(desktop.apply_service_snapshot(&kernel_service_snapshot()));
+            dirty.merge(desktop.apply_startup_snapshot(&kernel_startup_snapshot()));
+            dirty.merge(apply_kernel_conn_snapshot(&mut desktop));
+            // ADR-840：30 天历史，每秒并入一个加权样本，每 5 秒落盘 /w/HISTORY.DAT。
+            history_record_sample(&mut hist, &perf, hist_prev_tsc, &hist_prev_busy, snap.tasks_total);
+            hist_prev_tsc = perf.tsc;
+            hist_prev_busy = perf.core_busy;
+            let sec_now = info_sec.unwrap_or(0);
+            if hist_writable
+                && sec_now != 0
+                && sec_now % 5 == 0
+                && sec_now != hist_last_save_sec
+            {
+                hist_last_save_sec = sec_now;
+                let ok = history_save(&hist);
+                if ok != hist_persisted {
+                    hist_persisted = ok;
+                    if ok {
+                        crate::log_info!("desktop-ui: 30 天历史已落盘 /w/HISTORY.DAT len={}", hist.len);
+                    } else {
+                        crate::log_warn!("desktop-ui: 30 天历史落盘失败 len={}", hist.len);
+                    }
+                }
+            }
+            dirty.merge(desktop.apply_history_snapshot(&kernel_history_snapshot(
+                &hist,
+                hist_writable,
+                hist_persisted,
+            )));
+        }
+        // ADR-829：监视器「结束任务」请求 → 内核 taskmon::kill_task，再回执到底栏通知。
+        while let Some(action) = desktop.take_monitor_action() {
+            match action {
+                aui_desktop::MonitorAction::KillTask { gidx } => match crate::taskmon::kill_task(gidx) {
+                    Ok(()) => {
+                        dirty.merge(desktop.note_monitor_kill(true));
+                        crate::log_info!("desktop-ui: 任务监视 kill gidx={} result=ok", gidx);
+                    }
+                    Err(e) => {
+                        dirty.merge(desktop.note_monitor_kill(false));
+                        crate::log_info!("desktop-ui: 任务监视 kill gidx={} result=err({:?})", gidx, e);
+                    }
+                },
+            }
+        }
         if !dirty.is_empty() {
             let mut i = 0usize;
             while i < dirty.len() {

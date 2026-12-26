@@ -2297,10 +2297,86 @@ fn t_input_grab_scancode_chain() -> bool {
     let j_plain = kbd::read_char() == Some(b'l');
     kbd::set_shortcut_capture(false);
     let j = j_ctrl && j_plain;
-    let sc_ok = f && g && h && i && j;
-    crate::log_info!("grab2-sc: Ctrl跟踪={} 快捷键旁路={} 纯判定={} 方向键注入={} CtrlL={} ⇒ {}", f, g, h, i, j, sc_ok);
+
+    // ---- 判据 K（ADR-814）：Shift 跟踪 + 完整扩展键槽 + 修饰位 + E0 F0 释放尾字节不重放。
+    kbd::set_ui_capture(false);
+    kbd::set_shortcut_capture(false);
+    while kbd::read_char().is_some() {}
+    let _ = kbd::take_ui_key();
+    kbd::feed_scancode(0x2A);   // 左 Shift make
+    kbd::feed_scancode(0x1E);   // Shift+a ⇒ 'A'
+    let k1 = kbd::read_char() == Some(b'A');
+    kbd::feed_scancode(0x02);   // Shift+1 ⇒ '!'
+    let k2 = kbd::read_char() == Some(b'!');
+    kbd::feed_scancode(0xAA);   // 左 Shift break
+    kbd::feed_scancode(0x1E);   // 普通 'a'
+    kbd::feed_scancode(0x02);   // 普通 '1'
+    let k3 = kbd::read_char() == Some(b'a') && kbd::read_char() == Some(b'1');
+    kbd::feed_scancode(0x36);   // 右 Shift make
+    kbd::feed_scancode(0x1E);
+    let k4 = kbd::read_char() == Some(b'A');
+    kbd::feed_scancode(0xB6);   // 右 Shift break
+    kbd::feed_scancode(0x1E);
+    let k5 = kbd::read_char() == Some(b'a');
+    // Shift+←（0x80|0x02|0x10 = 0x92），松开 Shift 后 ← 回到 0x82。
+    kbd::feed_scancode(0x2A);
+    kbd::feed_scancode(0xE0);
+    kbd::feed_scancode(0x4B);
+    let k6 = kbd::take_ui_key() == Some(0x92);
+    kbd::feed_scancode(0xAA);
+    kbd::feed_scancode(0xE0);
+    kbd::feed_scancode(0x4B);
+    let k7 = kbd::take_ui_key() == Some(0x82);
+    // Ctrl+→ = 0x80|0x03|0x20 = 0xA3；松开 Ctrl 后 → = 0x83。
+    kbd::feed_scancode(0x1D);
+    kbd::feed_scancode(0xE0);
+    kbd::feed_scancode(0x4D);
+    let k8 = kbd::take_ui_key() == Some(0xA3);
+    kbd::feed_scancode(0x9D);
+    kbd::feed_scancode(0xE0);
+    kbd::feed_scancode(0x4D);
+    let k9 = kbd::take_ui_key() == Some(0x83);
+    // Home/End/PgUp/PgDn/Delete 各自落槽。
+    let mut k10 = true;
+    for (sc, want) in [
+        (0x47u8, 0x84u8),
+        (0x4F, 0x85),
+        (0x49, 0x86),
+        (0x51, 0x87),
+        (0x53, 0x88),
+    ] {
+        kbd::feed_scancode(0xE0);
+        kbd::feed_scancode(sc);
+        k10 &= kbd::take_ui_key() == Some(want);
+    }
+    // 负样本：↑ 的扩展 break `E0 F0 48` 绝不能把 48 再解成 Ui(0x80)。
+    kbd::feed_scancode(0xE0);
+    kbd::feed_scancode(0xF0);
+    kbd::feed_scancode(0x48);
+    let k11 = kbd::take_ui_key().is_none() && kbd::read_char().is_none();
+    let k = k1 && k2 && k3 && k4 && k5 && k6 && k7 && k8 && k9 && k10 && k11;
+
+    let sc_ok = f && g && h && i && j && k;
+    crate::log_info!(
+        "grab2-sc: Ctrl跟踪={} 快捷键旁路={} 纯判定={} 方向键注入={} CtrlL={} Shift扩展={} ⇒ {}",
+        f,
+        g,
+        h,
+        i,
+        j,
+        k,
+        sc_ok
+    );
     if !sc_ok {
-        crate::log_fatal!("grab2-sc: 判据不成立 Ctrl跟踪={} 快捷键旁路={} 纯判定={}", f, g, h);
+        crate::log_fatal!(
+            "grab2-sc: 判据不成立 Ctrl跟踪={} 快捷键旁路={} 纯判定={} 方向键注入={} CtrlL={} Shift扩展={}",
+            f,
+            g,
+            h,
+            i,
+            j,
+            k
+        );
     }
     sc_ok
 }

@@ -189,7 +189,7 @@ public_api = [
   "x86_64::smp",
 ]
 allowed_callers = [
-  "diagnostics", "driver", "input", "integration", "irq", "memory", "sched", "storage", "sync", "time", "security"
+  "diagnostics", "driver", "input", "integration", "irq", "memory", "sched", "storage", "sync", "taskmon", "time", "security"
 ]
 dependencies = ["boot", "diagnostics", "instructions", "irq", "memory", "once", "pci", "percpu", "sync", "time"]  # 第二十一片：apic 的 STATE_COPY 用 Once；二十八：instructions 挪到 crate 根
 forbidden_dependencies = ["sched"]
@@ -357,7 +357,7 @@ public_api = [
 ]
 allowed_callers = [
   "arch", "capability", "diagnostics", "display", "driver", "input", "integration", "irq",
-  "pci", "resource", "sched"
+  "pci", "resource", "sched", "taskmon"
 ]
 dependencies = ["arch", "boot", "diagnostics", "resource", "sync", "time"]
 forbidden_dependencies = ["storage"]
@@ -530,8 +530,14 @@ public_api = [
   "sched::current_cred",
   "sched::set_cred",
   "user::mac_for_retx",
+  # ADR-829：任务监视接口 taskmon 的只读快照引用（current_of/stack_bounds 原本已 pub
+  # 但只有 sched 内部用；task_cpu_cycles 为 ADR-829 新增；cpu_of/slot_of/gidx 是
+  # pub const fn，不在本门禁的 pub fn 口径内，taskmon 按 MAX_TASKS 自行拆下标）。
+  "sched::current_of",
+  "sched::stack_bounds",
+  "sched::task_cpu_cycles",
 ]
-allowed_callers = ["integration", "storage"]
+allowed_callers = ["integration", "storage", "taskmon"]
 dependencies = [
   "arch", "boot", "capability", "diagnostics", "display", "driver", "input", "memory", "pci",
   "security", "storage", "sync", "time", "network",
@@ -549,6 +555,80 @@ resource_ownership = "任务槽位、每 CPU 运行队列、当前任务与 CPU 
 error_policy = "创建失败 → MmError；非法槽位 → false/None；退出与延迟回收不返回业务错误，账目不平 → FAIL/L4。"
 unsafe_scope = ["sched/mod:U1,U2,U4", "sched/proc:U4", "sched/user:U1,U2,U5"]
 test_targets = ["t_preempt_round_robin", "t_task_stack_guard", "t_task_exit", "t_user_roundtrip", "t_elf_container", "t_elf_load_run", "t_user_pointer_checks", "t_copy_user", "t_syscall_fastpath", "t_proc_job_wait", "t_q2_workload_slots", "t_wake_preempt"]
+status = "部分落地"
+
+[modules."sysctl"]
+module_id = "sysctl"
+owner = "sysctl"
+layer = "service"
+source_modules = ["sysctl"]
+public_api = [
+  "sysctl::SettingError",
+  "sysctl::apply_wheel_delta",
+  "sysctl::map_primary_buttons",
+  "sysctl::scale_pointer_axis",
+  "sysctl::apply_ui_snapshot",
+]
+allowed_callers = ["input", "integration"]
+dependencies = []
+forbidden_dependencies = ["driver", "storage", "sched"]
+known_violations = []
+context = ["KERNEL", "IRQ_OFF"]
+error_classes = ["C"]
+resource_ownership = "设置项的内核侧强类型快照与零锁原子配置面（18 组）；不持有堆、页帧或设备句柄。"
+error_policy = "设置越界返回 SettingError 且整组不落盘；桌面桥接层记录告警并保留上一份有效内核配置。"
+unsafe_scope = []
+test_targets = ["t_sysctl_settings"]
+status = "部分落地"
+
+[modules."taskmon"]
+module_id = "taskmon"
+owner = "taskmon"
+layer = "service"
+source_modules = ["taskmon"]
+public_api = [
+  "taskmon::TASKMON_ROWS",
+  "taskmon::TASKMON_NAME",
+  "taskmon::TS_FREE",
+  "taskmon::TS_RUNNABLE",
+  "taskmon::TS_RUNNING",
+  "taskmon::TS_BLOCKED",
+  "taskmon::TS_DONE",
+  "taskmon::TK_KERNEL",
+  "taskmon::TK_USER",
+  "taskmon::TF_RESIDENT",
+  "taskmon::TF_PROTECTED",
+  "taskmon::TF_CURRENT",
+  "taskmon::TF_IDLE",
+  "taskmon::TaskRow",
+  "taskmon::TASKMON_ROW_EMPTY",
+  "taskmon::SysSnapshot",
+  "taskmon::TaskmonError",
+  "taskmon::snapshot",
+  "taskmon::kill_task",
+  "taskmon::PERFMON_CORES",
+  "taskmon::PerfSnapshot",
+  "taskmon::PERFMON_SNAPSHOT_EMPTY",
+  "taskmon::snapshot_perf",
+  "taskmon::HISTORY_DAYS",
+  "taskmon::HISTORY_RECORD_BYTES",
+  "taskmon::HISTORY_HEADER_BYTES",
+  "taskmon::HISTORY_FILE_BYTES",
+  "taskmon::HistoryRow",
+  "taskmon::HISTORY_ROW_EMPTY",
+  "taskmon::HistoryTable",
+  "taskmon::HISTORY_TABLE_EMPTY",
+]
+allowed_callers = ["integration"]
+dependencies = ["arch", "memory", "sched", "time"]
+forbidden_dependencies = ["driver", "storage", "capability", "display"]
+known_violations = []
+context = ["KERNEL", "IRQ_OFF"]
+error_classes = ["C"]
+resource_ownership = "调用方提供的定长任务行缓冲（TaskRow[TASKMON_ROWS]）与一次采样指标（SysSnapshot）；只读聚合 sched/memory/time/arch 的既有快照，不持有堆、页帧、锁或设备句柄，不保存跨拍状态。"
+error_policy = "snapshot 只读、截断由调用方按 SysSnapshot 计数判断；kill_task 越界 → BadIndex、空槽 → NotRunning、boot/idle/resident → Protected、当前任务 → Busy，成功只走既有 sched::terminate_task。"
+unsafe_scope = []
+test_targets = ["t_taskmon_interface", "t_taskmon_perf_snapshot", "t_taskmon_history_codec"]
 status = "部分落地"
 
 [modules."sync"]
@@ -1007,7 +1087,7 @@ public_api = [
   "virtio::async_alloc_lease", "virtio::async_copy_in", "virtio::async_copy_out",
   "virtio::async_submit", "virtio::async_reap", "virtio::async_cancel", "virtio::async_release", "virtio::async_stats",
   "virtio::async_quarantine_for_test", "virtio::async_recover_for_test",
-  "virtio::net_info", "virtio::NetRxFrame", "virtio::NetRxStats",
+  "virtio::net_info", "virtio::NetRxFrame", "virtio::NetRxStats", "virtio::NetTraffic", "virtio::net_traffic",
   "virtio::rx_poll_raw", "virtio::rx_push_tap", "virtio::rx_drain_tap", "virtio::rx_wait",
   "virtio::net_rx_stats", "virtio::net_rx_irq_counts", "ahci::State", "ahci::info", "ahci::state", "nvme::NvmeError",
   "nvme::read_lba", "nvme::write_lba", "nvme::read_modify_write", "nvme::NvmeCancel", "nvme::NvmeIoCompletion",
@@ -1312,6 +1392,10 @@ public_api = [
   "mouse::take_wheel",
   "mouse::inject_wheel",
   "mouse::buttons",
+  "mouse::set_pointer_speed_permille",
+  "mouse::pointer_speed_permille",
+  "mouse::set_primary_button_left",
+  "mouse::primary_button_left",
   "kbd::stats",
   "kbd::take_ui_key",
   "kbd::set_ui_capture",
@@ -1322,7 +1406,7 @@ public_api = [
   "input_event::KIND_CLICK",
 ]
 allowed_callers = ["integration", "sched"]
-dependencies = ["arch", "diagnostics", "irq", "memory", "pci"]
+dependencies = ["arch", "diagnostics", "irq", "memory", "pci", "sysctl"]
 forbidden_dependencies = ["storage", "capability"]
 known_violations = []
 context = ["BOOT", "KERNEL", "ISR_TOP"]
@@ -1443,7 +1527,7 @@ public_api = [
   "timer::on_tick", "timer::post", "timer::drain", "timer::bottom_pending",
   "timer::bottom_dropped", "timer::bottom_clear", "timer::BottomItem", "timer::MAX_BOTTOM",
 ]
-allowed_callers = ["arch", "diagnostics", "driver", "integration", "memory", "sched", "sync", "network", "security"]
+allowed_callers = ["arch", "diagnostics", "driver", "integration", "memory", "sched", "sync", "taskmon", "network", "security"]
 
 dependencies = ["arch", "diagnostics", "sync"]
 forbidden_dependencies = []
@@ -1641,7 +1725,7 @@ public_api = [
   "update_gate::verify_tuf_chain",
 ]
 allowed_callers = []
-dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "instructions", "irq", "memory", "once", "pci", "scratch", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network"]
+dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "instructions", "irq", "memory", "once", "pci", "scratch", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network", "sysctl", "taskmon"]
 forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL"]

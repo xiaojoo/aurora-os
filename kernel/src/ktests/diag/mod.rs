@@ -24,3 +24,7 @@ mod uptime;
 mod pvclock;
 mod time;
 mod state;
+/// ADR-810：内核设置配置服务（sysctl）与输入消费面。
+mod sysctl;
+/// ADR-829：任务监视接口（taskmon）—— 快照/保护/记账判据。
+mod taskmon;

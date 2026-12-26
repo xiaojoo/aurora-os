@@ -48,11 +48,16 @@ version = "0.0.0"
 dependencies = [
  "aui-calc",
  "aui-core",
+ "aui-editor",
  "aui-render",
  "aui-shell",
  "aui-text",
  "aui-widgets",
 ]
+
+[[package]]
+name = "aui-editor"
+version = "0.0.0"
 
 [[package]]
 name = "aui-host"

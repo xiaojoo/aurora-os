@@ -53,8 +53,10 @@ Boot / Platform     (boot)
 | resource | memory, sync |
 | testing | diagnostics |
 | display | boot, diagnostics, memory, pci |
-| input | arch, diagnostics, irq, memory, pci |
-| integration | arch, boot, capability, diagnostics, driver, irq, memory, pci, security, sched, storage, sync, testing, time, display, input |
+| input | arch, diagnostics, irq, memory, pci, sysctl |
+| sysctl | —（ADR-810：零锁原子配置面，无内核模块出边） |
+| taskmon | arch, memory, sched, time（ADR-829：只读任务快照 + 受保护结束任务） |
+| integration | arch, boot, capability, diagnostics, driver, irq, memory, pci, security, sched, storage, sync, testing, time, display, input, network, sysctl, taskmon |
 
 ## 3. 循环依赖基线（实测）
 

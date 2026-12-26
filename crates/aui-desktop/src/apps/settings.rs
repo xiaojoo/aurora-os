@@ -7,6 +7,10 @@
 //!
 //! 迁移纪律：每一项文字、分组、顺序都和 `settings-nav.slint` / `page-overview.slint`
 //! 逐行对账过，不是重新设计——这是迁移，不是重做。
+#![allow(missing_docs)]
+
+use crate::settings_input::SettingsInputs;
+use crate::settings_search::contains_ci;
 
 /// 设置页面标识（对应 `settings-nav.slint` 里 `root.page` 的字符串值）。
 ///
@@ -130,6 +134,67 @@ impl OverviewState {
 impl Default for OverviewState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 内核提供的系统诊断快照（`desktop-ui` 档由 `kernel/src/main.rs` 从真实
+/// CPU 在线数、物理帧账本与运行时间填充；宿主测试用设计稿默认值）。
+///
+/// 单位统一为 MiB / 核，避免把调度/内存子系统的内部帧号泄露到渲染层。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemInfo {
+    pub cpu_cores: u16,
+    pub mem_total_mib: u32,
+    pub mem_free_mib: u32,
+}
+
+impl SystemInfo {
+    /// 设计稿占位值——只在脱离内核的宿主机测试或未完成初始化的首帧使用。
+    pub const fn design_default() -> Self {
+        Self { cpu_cores: 8, mem_total_mib: 16_384, mem_free_mib: 8_192 }
+    }
+}
+
+impl Default for SystemInfo {
+    fn default() -> Self {
+        Self::design_default()
+    }
+}
+
+/// 内核根文件系统用量（ADR-811：设置页「存储与备份」与系统诊断的真实数据源）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageInfo {
+    /// 根卷是否成功挂载并枚举。
+    pub mounted: bool,
+    /// 根卷是否只读。
+    pub read_only: bool,
+    /// 卷总容量（字节）。
+    pub total_bytes: u64,
+    /// 目录项数据字节之和。
+    pub data_bytes: u64,
+    /// 文件数。
+    pub files: u32,
+    /// 目录数。
+    pub dirs: u32,
+}
+
+impl StorageInfo {
+    /// 设计稿占位值——只在脱离内核的宿主机测试或未完成初始化的首帧使用。
+    pub const fn design_default() -> Self {
+        Self {
+            mounted: true,
+            read_only: true,
+            total_bytes: 512 * 1024 * 1024 * 1024,
+            data_bytes: 412 * 1024 * 1024 * 1024,
+            files: 48_210,
+            dirs: 128,
+        }
+    }
+}
+
+impl Default for StorageInfo {
+    fn default() -> Self {
+        Self::design_default()
     }
 }
 
@@ -463,6 +528,421 @@ impl Default for AccessState {
 /// （更新历史、崩溃诊断、OOBE/恢复流程）**未迁移**，留空结构占位，避免遗漏。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct SystemState;
+
+/// 二级设置页（settings-app.slint 里从父页 `goto` 进去的 9 个页面）。
+///
+/// 0 表示没有打开二级页，直接显示 `settings_tab` 对应的主页面。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSub {
+    /// 无二级页。
+    None,
+    /// 网络与防火墙 / Wi-Fi。
+    Wifi,
+    /// 网络与防火墙 / VPN。
+    Vpn,
+    /// 网络与防火墙 / 防火墙规则。
+    Firewall,
+    /// 账户与安全 / 用户与凭据。
+    Users,
+    /// 存储与备份 / 存储池与快照。
+    Pool,
+    /// 应用与默认项 / 已安装应用。
+    Applist,
+    /// 系统与诊断 / 更新历史。
+    Updates,
+    /// 系统与诊断 / 疑难解答。
+    Trouble,
+    /// 账户与安全 / 环境变量。
+    Env,
+}
+
+impl SettingsSub {
+    /// 从存储的 u8 还原（越界回落到 None）。
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => SettingsSub::Wifi,
+            2 => SettingsSub::Vpn,
+            3 => SettingsSub::Firewall,
+            4 => SettingsSub::Users,
+            5 => SettingsSub::Pool,
+            6 => SettingsSub::Applist,
+            7 => SettingsSub::Updates,
+            8 => SettingsSub::Trouble,
+            9 => SettingsSub::Env,
+            _ => SettingsSub::None,
+        }
+    }
+}
+
+/// Wi-Fi 子页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WifiState {
+    pub on: bool,
+    pub auto_join: bool,
+    pub random_mac: bool,
+    pub sort_by_name: bool,
+    /// 当前连接的网络下标，255 = 未连接。
+    pub connected: u8,
+    /// 正在连接的网络下标，255 = 无。
+    pub connecting: u8,
+}
+impl WifiState {
+    pub const fn new() -> Self {
+        Self { on: true, auto_join: true, random_mac: false, sort_by_name: false, connected: 0, connecting: 255 }
+    }
+}
+impl Default for WifiState {
+    fn default() -> Self { Self::new() }
+}
+
+/// VPN 子页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VpnState {
+    pub all_traffic: bool,
+    pub kind: u8,
+    /// 已连接的配置下标，255 = 未连接。
+    pub connected: u8,
+    /// 是否展开“添加 VPN 连接”表单。
+    pub form_open: bool,
+}
+impl VpnState {
+    pub const fn new() -> Self {
+        Self { all_traffic: false, kind: 0, connected: 255, form_open: false }
+    }
+}
+impl Default for VpnState {
+    fn default() -> Self { Self::new() }
+}
+
+/// 防火墙规则子页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirewallState {
+    pub on: bool,
+    /// 0 全部 / 1 入站 / 2 出站。
+    pub filter: u8,
+    /// 入站默认策略：0 阻止 / 1 允许。
+    pub default_in: u8,
+    /// 出站默认策略：0 阻止 / 1 允许。
+    pub default_out: u8,
+    /// 6 条内置规则的启用位。
+    pub rules_on: [bool; 6],
+    pub add_open: bool,
+    /// 新建规则方向：0 出站 / 1 入站。
+    pub new_dir: u8,
+    /// 新建规则动作：0 允许 / 1 阻止。
+    pub new_action: u8,
+}
+impl FirewallState {
+    pub const fn new() -> Self {
+        Self {
+            on: true,
+            filter: 0,
+            default_in: 0,
+            default_out: 1,
+            rules_on: [true, true, true, true, true, true],
+            add_open: false,
+            new_dir: 0,
+            new_action: 0,
+        }
+    }
+}
+impl Default for FirewallState {
+    fn default() -> Self { Self::new() }
+}
+
+/// 用户与凭据子页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsersState {
+    /// 当前选中的账户：0 xiao / 1 guest。
+    pub selected: u8,
+    /// 角色预设：0 管理员 / 1 标准账户 / 2 受限。
+    pub role: u8,
+    /// user.manage / sys.write / env.read / device.manage / app.install / audit.read。
+    pub caps: [bool; 6],
+    pub editing: bool,
+}
+impl UsersState {
+    pub const fn new() -> Self {
+        Self { selected: 0, role: 0, caps: [true, true, true, true, true, false], editing: false }
+    }
+}
+impl Default for UsersState {
+    fn default() -> Self { Self::new() }
+}
+
+/// 存储池与快照子页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolState {
+    pub auto_snapshot: bool,
+    /// 已加入镜像池的磁盘：2 或 3。
+    pub disks: u8,
+    /// 存活快照数量。
+    pub snapshots: u8,
+    /// 添加磁盘下拉框的选择：0 `SATA 2 · 1 TB` / 1 `USB 备份盘`。
+    pub disk_choice: u8,
+}
+impl PoolState {
+    pub const fn new() -> Self {
+        Self { auto_snapshot: true, disks: 2, snapshots: 4, disk_choice: 0 }
+    }
+}
+impl Default for PoolState {
+    fn default() -> Self { Self::new() }
+}
+
+/// 已安装应用子页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApplistState {
+    pub sort: u8,
+    pub selected: u8,
+    /// 读写文档 / 访问网络 / 读取环境变量。
+    pub perm: [bool; 3],
+    /// 已卸载的应用位图。
+    pub removed: u8,
+    /// 已点过一次“卸载”，等待“确认卸载?”。
+    pub confirm_uninstall: u8,
+}
+impl ApplistState {
+    pub const fn new() -> Self {
+        Self { sort: 0, selected: 0, perm: [true, true, true], removed: 0, confirm_uninstall: 255 }
+    }
+}
+impl Default for ApplistState {
+    fn default() -> Self { Self::new() }
+}
+
+/// 更新历史子页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdatesState {
+    pub channel: u8,
+    pub auto_rollback: bool,
+    pub keep_new: bool,
+    pub snapshot_policy: u8,
+    /// 0 空闲 / 1 正在检查 / 2 已是最新。
+    pub status: u8,
+}
+impl UpdatesState {
+    pub const fn new() -> Self {
+        Self { channel: 0, auto_rollback: true, keep_new: false, snapshot_policy: 1, status: 0 }
+    }
+}
+impl Default for UpdatesState {
+    fn default() -> Self { Self::new() }
+}
+
+/// 疑难解答子页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TroubleState {
+    pub ran: bool,
+    /// 展开的崩溃报告下标，255 = 无。
+    pub expanded: u8,
+}
+impl TroubleState {
+    pub const fn new() -> Self {
+        Self { ran: false, expanded: 255 }
+    }
+}
+impl Default for TroubleState {
+    fn default() -> Self { Self::new() }
+}
+
+/// 环境变量子页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvState {
+    /// 0 用户变量 / 1 系统变量 / 2 全部。
+    pub scope: u8,
+    pub deleted: [bool; 5],
+    pub form_open: bool,
+    pub edit_idx: u8,
+}
+impl EnvState {
+    pub const fn new() -> Self {
+        Self { scope: 2, deleted: [false; 5], form_open: false, edit_idx: 255 }
+    }
+}
+impl Default for EnvState {
+    fn default() -> Self { Self::new() }
+}
+
+/// 已安装应用子页的固定应用表（名称、版本/大小、能力说明）。
+pub const APPLIST_APPS: [(&str, &str, &str); 4] = [
+    ("文件", "1.2.0 · 54 MB", "能力: 读写 文档、下载"),
+    ("终端", "0.9.3 · 31 MB", "能力: 运行进程、读写 主目录"),
+    ("浏览器", "3.4.1 · 186 MB", "能力: 网络、读取 下载"),
+    ("文本编辑", "0.8.0 · 22 MB", "能力: 读写 文档"),
+];
+
+/// 与 `APPLIST_APPS` 第二列对应的占用大小（MB），用于过滤后动态汇总列表标题。
+pub const APPLIST_SIZE_MB: [u32; 4] = [54, 31, 186, 22];
+
+/// 环境变量子页的固定变量表（名称、值、作用域 0 用户 / 1 系统、敏感位）。
+pub const ENV_VARS: [(&str, &str, u8, bool); 5] = [
+    ("EDITOR", "nano", 0, false),
+    ("JAVA_HOME", "/opt/jdk-21", 0, false),
+    ("AURORA_TOKEN", "••••••••", 0, true),
+    ("PATH", "/usr/local/bin:/usr/bin:/bin", 1, false),
+    ("LANG", "zh_CN.UTF-8", 1, false),
+];
+
+/// 防火墙规则子页的固定规则表（名称、详情、方向 0 出站 / 1 入站、动作 0 允许 / 1 阻止）。
+pub const FIREWALL_RULES: [(&str, &str, u8, u8); 6] = [
+    ("允许 Aurora 浏览器", "出站 · TCP 80,443 · 全部位置", 0, 0),
+    ("允许 SSH", "入站 · TCP 22 · 仅局域网", 1, 0),
+    ("允许 DNS", "出站 · UDP 53 · 全部位置", 0, 0),
+    ("阻止 Telnet", "入站 · TCP 23 · 全部位置", 1, 1),
+    ("允许文件共享", "入站 · TCP 445 · 仅家庭网络", 1, 0),
+    ("阻止未知应用联网", "出站 · 所有 · 未授权应用", 0, 1),
+];
+
+/// 已安装应用搜索的 ASCII 别名（无中文输入法时也能按拼音/英文过滤）。
+const APPLIST_ALIASES: [&str; 4] = [
+    "wenjian file manager files",
+    "zhongduan terminal shell",
+    "liulanqi browser web",
+    "bianjiqi editor text",
+];
+
+/// 防火墙规则搜索的 ASCII 别名（拼音/英文）。
+const FIREWALL_ALIASES: [&str; 6] = [
+    "yunxu liulanqi browser http https",
+    "yunxu ssh 22",
+    "yunxu dns 53",
+    "zuzhi telnet 23",
+    "yunxu wenjian gongxiang smb 445",
+    "zuzhi weizhi yingyong unknown app",
+];
+
+/// 应用是否在当前搜索词下可见（名称、版本大小、能力说明任一包含即可）。
+pub fn app_visible(inputs: &SettingsInputs, a: &ApplistState, i: usize) -> bool {
+    if i >= APPLIST_APPS.len() || a.removed & (1 << i) != 0 {
+        return false;
+    }
+    let q = inputs.applist_query.as_str().trim().as_bytes();
+    if q.is_empty() {
+        return true;
+    }
+    let app = APPLIST_APPS[i];
+    contains_ci(app.0.as_bytes(), q)
+        || contains_ci(app.1.as_bytes(), q)
+        || contains_ci(app.2.as_bytes(), q)
+        || contains_ci(APPLIST_ALIASES[i].as_bytes(), q)
+}
+
+/// 环境变量是否在当前作用域 + 搜索词下可见。
+pub fn env_row_visible(inputs: &SettingsInputs, e: &EnvState, i: usize) -> bool {
+    if i >= ENV_VARS.len() || e.deleted[i] {
+        return false;
+    }
+    let var = ENV_VARS[i];
+    if e.scope == 0 && var.2 != 0 {
+        return false;
+    }
+    if e.scope == 1 && var.2 != 1 {
+        return false;
+    }
+    let q = inputs.env_query.as_str().trim().as_bytes();
+    if q.is_empty() {
+        return true;
+    }
+    contains_ci(var.0.as_bytes(), q) || contains_ci(var.1.as_bytes(), q)
+}
+
+/// 防火墙规则是否在当前方向筛选 + 搜索词下可见。
+pub fn firewall_rule_visible(inputs: &SettingsInputs, f: &FirewallState, i: usize) -> bool {
+    if i >= FIREWALL_RULES.len() {
+        return false;
+    }
+    let rule = FIREWALL_RULES[i];
+    if f.filter == 1 && rule.2 != 1 {
+        return false;
+    }
+    if f.filter == 2 && rule.2 != 0 {
+        return false;
+    }
+    let q = inputs.firewall_query.as_str().trim().as_bytes();
+    if q.is_empty() {
+        return true;
+    }
+    contains_ci(rule.0.as_bytes(), q)
+        || contains_ci(rule.1.as_bytes(), q)
+        || contains_ci(FIREWALL_ALIASES[i].as_bytes(), q)
+}
+
+/// 设置应用的全部页面状态（`settings_overview` 单独保留在 `Desktop` 上兼容旧测试）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsUi {
+    pub sub: u8,
+    pub display: DisplayState,
+    pub sound: SoundState,
+    pub input: InputState,
+    pub network: NetworkState,
+    pub power: PowerState,
+    pub storage: StorageState,
+    pub apps: AppsState,
+    pub account: AccountState,
+    pub time: TimeState,
+    pub access: AccessState,
+    pub wifi: WifiState,
+    pub vpn: VpnState,
+    pub firewall: FirewallState,
+    pub users: UsersState,
+    pub pool: PoolState,
+    pub applist: ApplistState,
+    pub updates: UpdatesState,
+    pub trouble: TroubleState,
+    pub env: EnvState,
+    /// 设置页全部真实输入框与配套选择态（全页同一时刻最多一个输入框聚焦）。
+    pub inputs: SettingsInputs,
+    /// 当前展开的下拉框（跨页面唯一，切换页面/滚动/点外/Esc 都会收起）。
+    pub(crate) dd: crate::settings_dropdown::DropdownState,
+}
+impl SettingsUi {
+    pub const fn new() -> Self {
+        Self {
+            sub: 0,
+            dd: crate::settings_dropdown::DropdownState::closed(),
+            display: DisplayState::new(),
+            sound: SoundState::new(),
+            input: InputState::new(),
+            network: NetworkState::new(),
+            power: PowerState::new(),
+            storage: StorageState::new(),
+            apps: AppsState::new(),
+            account: AccountState::new(),
+            time: TimeState::new(),
+            access: AccessState::new(),
+            wifi: WifiState::new(),
+            vpn: VpnState::new(),
+            firewall: FirewallState::new(),
+            users: UsersState::new(),
+            pool: PoolState::new(),
+            applist: ApplistState::new(),
+            updates: UpdatesState::new(),
+            trouble: TroubleState::new(),
+            env: EnvState::new(),
+            inputs: SettingsInputs::new(),
+        }
+    }
+}
+impl Default for SettingsUi {
+    fn default() -> Self { Self::new() }
+}
+
+/// 二级页的（父页面下标、父页标题、当前页标题）。
+pub const fn settings_sub_parent(sub: SettingsSub) -> (u8, &'static str, &'static str) {
+    match sub {
+        SettingsSub::None => (0, "", ""),
+        SettingsSub::Wifi => (4, "网络与防火墙", "Wi-Fi"),
+        SettingsSub::Vpn => (4, "网络与防火墙", "VPN"),
+        SettingsSub::Firewall => (4, "网络与防火墙", "防火墙规则"),
+        SettingsSub::Users => (8, "账户与安全", "用户与凭据"),
+        SettingsSub::Pool => (6, "存储与备份", "存储池与快照"),
+        SettingsSub::Applist => (7, "应用与默认项", "已安装应用"),
+        SettingsSub::Updates => (11, "系统与诊断", "更新历史"),
+        SettingsSub::Trouble => (11, "系统与诊断", "疑难解答"),
+        SettingsSub::Env => (8, "账户与安全", "环境变量"),
+    }
+}
 
 /// 把 0..=1000 的千分数换成 0..=100 的百分比整数（显示用，四舍五入到整数）。
 pub const fn permille_to_percent(p: u16) -> u16 {

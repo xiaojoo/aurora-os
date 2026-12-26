@@ -626,6 +626,11 @@ pub fn execute<T: PixelTarget>(target: &mut T, cmds: &[DrawCmd]) -> ExecStats {
                 stats.pixels = stats.pixels.saturating_add(rows.saturating_mul((x1.0 - x0.0) as u64));
                 stats.rects = stats.rects.saturating_add(1);
             }
+            DrawCmd::RoundRect { rect, radius, rgba } => {
+                let written = aui_core::fill_round_rect(target, rect, radius, rgba);
+                stats.pixels = stats.pixels.saturating_add(written);
+                stats.rects = stats.rects.saturating_add(1);
+            }
             DrawCmd::Blit { .. } => {
                 // 本片不实现：Blit 需要"源图从哪来"（句柄/像素所有权），留给下一片。
                 stats.blits_skipped = stats.blits_skipped.saturating_add(1);
@@ -708,6 +713,36 @@ pub fn execute_clipped<T: PixelTarget>(
                     stats.pixels = stats
                         .pixels
                         .saturating_add((x1 - x0) as u64 * (y1 - y0) as u64);
+                }
+                stats.rects = stats.rects.saturating_add(1);
+            }
+            DrawCmd::RoundRect { rect, radius, rgba } => {
+                // 和 FillRect 分支一样先求交集，但交集只管上下边界——左右边的收缩量
+                // 要按"相对未裁剪矩形顶边的行号"算，裁剪不能改变圆角的几何形状，
+                // 只能改变哪些像素最终可见。
+                let rx0 = rect.origin.x.0;
+                let rx1 = rect.origin.x.add(rect.w).0;
+                let ry0 = rect.origin.y.0;
+                let ry1 = rect.origin.y.add(rect.h).0;
+                let y0 = if ry0 > cy0 { ry0 } else { cy0 };
+                let y1 = if ry1 < cy1 { ry1 } else { cy1 };
+                if y0 < y1 {
+                    let mut y = y0;
+                    while y < y1 {
+                        let row = y - ry0;
+                        let inset = aui_core::corner_inset(rect, radius, Px(row)).0;
+                        let half_w = rect.w.0 / 2;
+                        let inset = inset.min(half_w);
+                        let ix0 = rx0.saturating_add(inset);
+                        let ix1 = rx1.saturating_sub(inset);
+                        let x0 = if ix0 > cx0 { ix0 } else { cx0 };
+                        let x1 = if ix1 < cx1 { ix1 } else { cx1 };
+                        if x0 < x1 {
+                            target.fill_span(y, x0, x1, rgba);
+                            stats.pixels = stats.pixels.saturating_add((x1 - x0) as u64);
+                        }
+                        y += 1;
+                    }
                 }
                 stats.rects = stats.rects.saturating_add(1);
             }
@@ -1038,6 +1073,10 @@ pub fn execute_with_images<T: PixelTarget>(
                     target.fill_span(y, x0.0, x1.0, rgba);
                     y += 1;
                 }
+            }
+            DrawCmd::RoundRect { rect, radius, rgba } => {
+                stats.rects += 1;
+                let _written = aui_core::fill_round_rect(target, rect, radius, rgba);
             }
             DrawCmd::Blit { dst, image } => {
                 let src = match images.get(image) {

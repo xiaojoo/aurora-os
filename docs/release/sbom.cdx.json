@@ -116,6 +116,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-editor@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aui-editor",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-host@0.1.0",
       "externalReferences": [
         {
@@ -1796,7 +1815,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:14beb837-946e-5ba8-93ed-601bfd76ff4a",
+  "serialNumber": "urn:uuid:69dea04d-7d27-57ec-8cd3-57f73297e859",
   "specVersion": "1.6",
   "version": 1
 }

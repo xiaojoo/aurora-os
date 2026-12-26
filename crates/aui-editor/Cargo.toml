@@ -1,0 +1,14 @@
+[package]
+name = "aui-editor"
+version = "0.0.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
