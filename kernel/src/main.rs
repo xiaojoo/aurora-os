@@ -631,6 +631,24 @@ fn stage_memory() {
         crate::log_fatal!("handle::init 引导失败 {:?}（句柄槽数组分不出）", e);
         exit::boot_invalid("handle init failed");
     }
+    // ADR-860：信号表从 `.bss` 静态数组改为启动期动态表（容量 = 任务槽上界）。
+    // 连续页由这里（integration）向 mm 申请、signal 自己算布局并清零发布——
+    // 不把 mm 引用塞进 sched/signal（ADR-044 环内边站点棘轮 sched->memory 只许减）。
+    // 与 handle::init 同一条纪律：物理分配器已就绪、还没有任何任务跑起来；
+    // 失败走 boot-invalid —— 绝不允许空表继续跑（空表下信号静默丢失且没有读数）。
+    let signal_cap = crate::sched::MAX_TASKS_TOTAL;
+    let signal_pages = crate::sched::signal::table_bytes(signal_cap)
+        .map_or(0, |n| n.div_ceil(crate::mm::PAGE));
+    let signal_min = crate::mm::image_phys_end().unwrap_or_else(|| crate::mm::max_phys() / 2);
+    let signal_ready = signal_pages > 0
+        && match crate::mm::alloc_boot_contig(signal_pages, signal_min) {
+            Ok(va) => crate::sched::signal::init(signal_cap, va),
+            Err(_) => false,
+        };
+    if !signal_ready {
+        crate::log_fatal!("signal::init 引导失败（信号表连续页分不出）");
+        exit::boot_invalid("signal table init failed");
+    }
     // P1b：FrameInfo 已接管分配/释放（位图退化为引导期临时量）。引导期那次的逐帧对账
     // 已在 P1a 证红；接管后的正确性由 ktest 等价判据与 fault-double-free 链盯，不再拿
     // 已经停更的位图做影子对账（那会在第一次 alloc 后必然不符）。

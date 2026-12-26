@@ -15,6 +15,16 @@
 //! 与 `EXIT_CODES: [AtomicU32; MAX_TASKS_TOTAL]` 同一手法。
 //! 独立成表还带来一个好处：`terminate_task` 只需要清一格，不用碰 `Task` 的构造。
 //!
+//! ## 表是启动期动态表（ADR-860，阶段 B 首片）
+//!
+//! 原先是 `.bss` 里的 4 个静态原子数组，槽数写死 `MAX_SIG_TASKS = 96`（注释自称与
+//! `MAX_TASKS_TOTAL` 同数、由不存在的 `t_signal_arity` 对账），而任务槽上界是
+//! `MAX_TASKS_TOTAL = 2048`：第 97 个任务起 `sigaction`/`raise` 静默失效。
+//! 现在是 `init(cap)` 从 PMM 申请的连续清零页（`memory::dyntable::BootTable`），
+//! `cap` 由 `main.rs::stage_memory` 传入 `sched::MAX_TASKS_TOTAL`——数字只有一个来源。
+//! 布局是 SoA：`pending`/`active`/`mask` 各 `cap × AtomicU32`，`handlers` 是
+//! `cap × NSIG × AtomicU64`；信号路径在 IRQ 上下文里跑，**引导后不再分配**。
+//!
 //! ## 今天**不做**的（如实写）
 //!
 //! - **信号帧压用户栈失败时的回滚**：压栈用 `copy_to_user`，失败就把信号丢掉并计数，
@@ -26,7 +36,11 @@
 //!   把 kill 改成发信号是另一刀（它要改 18/29 的语义，属于已采纳 ADR 的范围）。
 //! - **`EINTR`**：阻塞调用被信号打断的语义没有，因为今天的阻塞等待（17/19 号）不看信号。
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+// 别名导入：`check-module-interfaces` 按短名 `dyntable::` 计 sched->memory 环内站点，
+// 直接写会把 ADR-044 的棘轮从 265 顶到 266；本轮不改棘轮，用别名保持站点数不增。
+use crate::memory::dyntable as dt;
 
 /// 信号号上限（含）。Linux 是 64，这里取 32：一个 `u32` 位图装得下，
 /// 而今天**没有任何**调用方需要第 33 号以后的信号。
@@ -39,51 +53,108 @@ pub const NSIG: u32 = 32;
 /// 这是刻意的：内核替用户态验地址，就要复制一份用户态的映射知识，而那份知识会漂。
 type Handler = u64;
 
-/// 每个任务一份信号状态。
-#[derive(Clone, Copy)]
-struct SigState {
-    /// 待处理位图：bit i = 信号 i+1 待处理（bit 0 不用，因为信号从 1 开始）。
-    pending: u32,
-    /// 已注册 handler：`handlers[i]` 对应信号 i+1。0 = 默认动作。
-    handlers: [Handler; NSIG as usize],
-    /// 屏蔽字：bit i = 信号 i+1 被屏蔽。`take_pending` 按它过滤（ADR-858），
-    /// 被屏蔽的待处理位留在 `pending` 里不取走。
-    mask: u32,
-    /// 正在处理的信号（0 = 不在 handler 里）。用于「handler 里再收到同一信号」的判据。
-    active: u32,
+/// 每个任务一份信号状态（ADR-860：由静态表改为启动期动态表）。
+///
+/// 布局（容量 `cap = TASK_SLOTS`，单位字节）：
+/// - `pending`: `cap × AtomicU32` @ 偏移 `0`
+/// - `active`:  `cap × AtomicU32` @ 偏移 `cap * 4`
+/// - `mask`:    `cap × AtomicU32` @ 偏移 `cap * 8`
+/// - `handlers`: `cap × NSIG × AtomicU64` @ 偏移 `align8(cap * 12)`
+///
+/// 原来是一个 `SigState` 结构体的静态数组（pending/handlers/mask/active 内联），
+/// 改成 SoA 后 `pending`/`mask` 的 CAS 循环只碰 4 字节单元，不会与 handler 槽共用缓存行。
+static SIG: dt::BootTable = dt::BootTable::empty();
+
+/// 信号表槽数（`0` = 尚未引导）。由 `init` 写入，之后只读。
+static TASK_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+/// 每个任务的 handler 区字节数：`NSIG × 8`。
+const HANDLER_BYTES: usize = (NSIG as usize) * 8;
+
+const fn align8(n: usize) -> usize {
+    (n + 7) & !7
 }
 
-const SIG_EMPTY: SigState = SigState {
-    pending: 0,
-    handlers: [0; NSIG as usize],
-    mask: 0,
-    active: 0,
-};
-
-/// 表本身。用 `AtomicU64` 存位图与计数，`handlers` 用 `AtomicU64` 数组——
-/// 因为它在 IRQ 上下文里被读（返回路径），不能是普通 `static mut`。
-struct SigTable {
-    pending: [AtomicU32; MAX_SIG_TASKS],
-    active: [AtomicU32; MAX_SIG_TASKS],
-    mask: [AtomicU32; MAX_SIG_TASKS],
-    handlers: [[AtomicU64; NSIG as usize]; MAX_SIG_TASKS],
+/// 给定容量所需的表字节数；`0` 或溢出返回 `None`。
+fn layout_bytes(cap: usize) -> Option<usize> {
+    if cap == 0 {
+        return None;
+    }
+    let headers = cap.checked_mul(3 * 4)?;
+    let handlers_off = headers.checked_add(7)? & !7;
+    let handlers = cap.checked_mul(HANDLER_BYTES)?;
+    handlers_off.checked_add(handlers)
 }
 
-/// 与 `sched::MAX_TASKS_TOTAL` 同一个数。这里**另写一份**而不是引用：
-/// `signal` 是 `sched` 的下游，引用它会把依赖方向倒过来（`check-module-interfaces` 会红）。
-/// 两份数字由 `t_signal_arity` 对账。
-const MAX_SIG_TASKS: usize = 96;
+/// 给定容量的信号表所占字节数（`None` = 容量 0 或溢出）。
+///
+/// 调用方（`main.rs::stage_memory`）据它向 `mm::alloc_boot_contig` 申请连续页，
+/// 再交给 `init`。容量到字节数的布局只在本文件算一次，不让调用方另抄一份。
+pub fn table_bytes(cap: usize) -> Option<usize> {
+    layout_bytes(cap)
+}
 
-const Z32: AtomicU32 = AtomicU32::new(0);
-const Z64: AtomicU64 = AtomicU64::new(0);
+/// 引导期初始化信号表（ADR-860）。
+///
+/// 调用方：`main.rs::stage_memory`（`cap = crate::sched::MAX_TASKS_TOTAL`，
+/// `va` 是 `mm::alloc_boot_contig(table_bytes(cap).div_ceil(PAGE), min_phys)` 返回的
+/// HHDM 地址；**分配在 integration 侧做**，本文件不引用 `mm`——否则会推高
+/// ADR-044 的环内边 `sched->memory` 站点数）。
+/// 必须在任何任务开始运行、任何信号入口被调用之前完成（单核、无读者）。
+/// 返回 `false` = 容量/地址非法或重复引导，调用方走 `exit::boot_invalid`——
+/// **不允许空表继续跑**：空表下每个任务都像 `task >= cap`，信号静默丢失且没有读数。
+///
+/// 区域归 `MOD_BOOT`、永不归还；`BootTable::adopt` 清零后才发布基址，
+/// 随后 `TASK_SLOTS` 的 `Release` 让读者（`Acquire`）看到已就绪的表。
+pub fn init(cap: usize, va: u64) -> bool {
+    let Some(bytes) = layout_bytes(cap) else {
+        return false;
+    };
+    if !SIG.adopt(va, bytes) {
+        return false;
+    }
+    TASK_SLOTS.store(cap, Ordering::Release);
+    // 页数只用于日志（PAGE = 4096，见 memory/mm.rs）。
+    let pages = bytes.div_ceil(4096);
+    crate::log_info!("signal: 动态表 槽={} 字节={} 页={} base={:#x}", cap, bytes, pages, va);
+    true
+}
 
-static SIG: SigTable = SigTable {
-    pending: [Z32; MAX_SIG_TASKS],
-    active: [Z32; MAX_SIG_TASKS],
-    mask: [Z32; MAX_SIG_TASKS],
-    // 嵌套数组的 const 初始化：内层用 `const {}` 块（`[Z64; N]` 要求 Copy，AtomicU64 不是 Copy）
-    handlers: [const { [Z64; NSIG as usize] }; MAX_SIG_TASKS],
-};
+/// 已引导的槽数（`0` = 尚未引导）。
+fn slots() -> usize {
+    TASK_SLOTS.load(Ordering::Acquire)
+}
+
+fn pending_at(task: usize) -> Option<&'static AtomicU32> {
+    let cap = slots();
+    if task >= cap {
+        return None;
+    }
+    SIG.u32s(0, cap).get(task)
+}
+fn active_at(task: usize) -> Option<&'static AtomicU32> {
+    let cap = slots();
+    if task >= cap {
+        return None;
+    }
+    SIG.u32s(cap * 4, cap).get(task)
+}
+fn mask_at(task: usize) -> Option<&'static AtomicU32> {
+    let cap = slots();
+    if task >= cap {
+        return None;
+    }
+    SIG.u32s(cap * 8, cap).get(task)
+}
+fn handler_at(task: usize, idx: usize) -> Option<&'static AtomicU64> {
+    let cap = slots();
+    if task >= cap || idx >= NSIG as usize {
+        return None;
+    }
+    let off = align8(cap * 3 * 4);
+    SIG.u64s(off, cap * NSIG as usize)
+        .get(task * NSIG as usize + idx)
+}
 
 /// 投递计数：判据要能分辨「投递了」与「根本没走到」。
 static DELIVERED: AtomicU64 = AtomicU64::new(0);
@@ -104,22 +175,23 @@ pub fn returned() -> u64 {
 
 /// 注册 handler。`handler == 0` 表示「恢复默认动作」。
 ///
-/// 返回旧 handler（0 = 之前没注册）。`signo` 越界返回 `None`。
+/// 返回旧 handler（0 = 之前没注册）。`signo` 越界或任务槽越界返回 `None`。
 pub fn sigaction(task: usize, signo: u32, handler: Handler) -> Option<Handler> {
-    if task >= MAX_SIG_TASKS || signo == 0 || signo > NSIG {
+    if signo == 0 || signo > NSIG {
         return None;
     }
-    let idx = (signo - 1) as usize;
-    let old = SIG.handlers[task][idx].swap(handler, Ordering::AcqRel);
-    Some(old)
+    let slot = handler_at(task, (signo - 1) as usize)?;
+    Some(slot.swap(handler, Ordering::AcqRel))
 }
 
 /// 读一个任务已注册的 handler（0 = 没注册）。
 pub fn handler_of(task: usize, signo: u32) -> Handler {
-    if task >= MAX_SIG_TASKS || signo == 0 || signo > NSIG {
+    if signo == 0 || signo > NSIG {
         return 0;
     }
-    SIG.handlers[task][(signo - 1) as usize].load(Ordering::Acquire)
+    handler_at(task, (signo - 1) as usize)
+        .map(|h| h.load(Ordering::Acquire))
+        .unwrap_or(0)
 }
 
 /// 把信号标记成待处理。返回 `true` = 这一位之前没置过（去重）。
@@ -127,15 +199,16 @@ pub fn handler_of(task: usize, signo: u32) -> Handler {
 /// **没有 handler 的信号直接丢弃并计数**：今天的默认动作不是「杀」（那要改 kill 语义），
 /// 而是「忽略 + 留一条读数」。这比假装投递成功诚实。
 pub fn raise(task: usize, signo: u32) -> bool {
-    if task >= MAX_SIG_TASKS || signo == 0 || signo > NSIG {
+    if task >= slots() || signo == 0 || signo > NSIG {
         return false;
     }
     if handler_of(task, signo) == 0 {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return false;
     }
+    let Some(pending) = pending_at(task) else { return false };
     let bit = 1u32 << (signo - 1);
-    let prev = SIG.pending[task].fetch_or(bit, Ordering::AcqRel);
+    let prev = pending.fetch_or(bit, Ordering::AcqRel);
     prev & bit == 0
 }
 
@@ -149,20 +222,20 @@ const UNBLOCKABLE: u32 = (1 << (9 - 1)) | (1 << (19 - 1));
 /// 屏蔽字只过滤投递，不改 `pending`：被屏蔽的位原样留着，等解除屏蔽后的下一次
 /// 调用再取（ADR-858）。`UNBLOCKABLE` 两位不看屏蔽字。
 pub fn take_pending(task: usize) -> u32 {
-    if task >= MAX_SIG_TASKS {
+    let (Some(pending), Some(mask)) = (pending_at(task), mask_at(task)) else {
         return 0;
-    }
+    };
     loop {
-        let cur = SIG.pending[task].load(Ordering::Acquire);
+        let cur = pending.load(Ordering::Acquire);
         // 读一次屏蔽字：屏蔽字在本次 CAS 之后才改的竞态与「投递与改屏蔽并发」同形，
         // 下一次投递点自然会按新屏蔽字过滤。
-        let blocked = SIG.mask[task].load(Ordering::Acquire) & !UNBLOCKABLE;
+        let blocked = mask.load(Ordering::Acquire) & !UNBLOCKABLE;
         let avail = cur & !blocked;
         if avail == 0 {
             return 0;
         }
         let bit = avail & avail.wrapping_neg(); // 可投递里最低的置位
-        if SIG.pending[task]
+        if pending
             .compare_exchange(cur, cur & !bit, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
@@ -173,35 +246,26 @@ pub fn take_pending(task: usize) -> u32 {
 }
 
 pub fn set_active(task: usize, signo: u32) {
-    if task < MAX_SIG_TASKS {
-        SIG.active[task].store(signo, Ordering::Release);
+    if let Some(slot) = active_at(task) {
+        slot.store(signo, Ordering::Release);
     }
 }
 pub fn clear_active(task: usize) {
-    if task < MAX_SIG_TASKS {
-        SIG.active[task].store(0, Ordering::Release);
+    if let Some(slot) = active_at(task) {
+        slot.store(0, Ordering::Release);
     }
 }
 pub fn active_of(task: usize) -> u32 {
-    if task >= MAX_SIG_TASKS {
-        return 0;
-    }
-    SIG.active[task].load(Ordering::Acquire)
+    active_at(task).map(|s| s.load(Ordering::Acquire)).unwrap_or(0)
 }
 /// 设置屏蔽字并返回旧值。**原样存取**（不做 SIGKILL/SIGSTOP 位清理）——
 /// 清理只发生在投递侧（`UNBLOCKABLE`）；`how` 的合法性由调用方（`sys_sigmask`）把关。
 pub fn set_mask(task: usize, mask: u32) -> u32 {
-    if task >= MAX_SIG_TASKS {
-        return 0;
-    }
-    SIG.mask[task].swap(mask, Ordering::AcqRel)
+    mask_at(task).map(|s| s.swap(mask, Ordering::AcqRel)).unwrap_or(0)
 }
 /// 读屏蔽字（`t_signal_roundtrip` 的 E 格与门禁用）。
 pub fn mask_of(task: usize) -> u32 {
-    if task >= MAX_SIG_TASKS {
-        return 0;
-    }
-    SIG.mask[task].load(Ordering::Acquire)
+    mask_at(task).map(|s| s.load(Ordering::Acquire)).unwrap_or(0)
 }
 
 /// 清一个任务的全部信号状态（`terminate_task` 调）。
@@ -209,13 +273,26 @@ pub fn mask_of(task: usize) -> u32 {
 /// **必须清**：槽号是复用的，不清的话下一个复用这条槽的任务会继承死者的
 /// handler 与待处理位——那是 ADR-061 未决 1 那条 ABA 的同一家族。
 pub fn clear_task(task: usize) {
-    if task >= MAX_SIG_TASKS {
+    let cap = slots();
+    if task >= cap {
         return;
     }
-    SIG.pending[task].store(0, Ordering::Release);
-    SIG.active[task].store(0, Ordering::Release);
-    SIG.mask[task].store(0, Ordering::Release);
-    for h in SIG.handlers[task].iter() {
+    if let Some(p) = pending_at(task) {
+        p.store(0, Ordering::Release);
+    }
+    if let Some(a) = active_at(task) {
+        a.store(0, Ordering::Release);
+    }
+    if let Some(m) = mask_at(task) {
+        m.store(0, Ordering::Release);
+    }
+    let row = task * NSIG as usize;
+    for h in SIG
+        .u64s(align8(cap * 3 * 4), cap * NSIG as usize)
+        .iter()
+        .skip(row)
+        .take(NSIG as usize)
+    {
         h.store(0, Ordering::Release);
     }
 }

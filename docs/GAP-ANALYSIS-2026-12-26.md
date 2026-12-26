@@ -52,6 +52,9 @@
 同处注释写「两份数字由 `t_signal_arity` 对账」，但全仓搜不到这个用例（`t_signal_arity` 只在这条注释里出现 1 次）。
 该值在 `docs/architecture/capacity-baseline.toml` 已登记为 `is_tradeoff`（`value = 96`）；
 本轮不扩表（扩表要动容量基线），列为后续切片（P1-1）。
+**同日补记（ADR-860，阶段 B 首片）**：此接缝已修——信号表改为启动期动态表 `BootTable`，
+容量 = `sched::MAX_TASKS_TOTAL`（2048，548,864 B = 134 页），`MAX_SIG_TASKS` 常量与
+`capacity-baseline.toml` 对应条目已删除；`t_signal_roundtrip` 的 H 格覆盖 96/2047/越界 2048。
 
 ---
 
@@ -65,7 +68,7 @@
 | P0 | P0-4 | VFS 名字操作与 inode 元数据 | 内核缺 rename/truncate/mkdir；inode 无 mode/uid/gid | 待立 |
 | P0 | P0-5 | 事件与阻塞原语 | 无 futex/ioctl/epoll/poll/select；无 EINTR | 待立 |
 | P0 | P0-6 | 信号补全 | mask 已接入投递（ADR-858 首片）；缺默认动作/EINTR/kill 走信号/SIGCHLD | ADR-858 |
-| P1 | P1-1 | 调度与 SMP | 轮转 + 无迁移；信号表 96 槽 < 2048 任务槽 | 待立 |
+| P1 | P1-1 | 调度与 SMP | 轮转 + 无迁移（信号表 2048 槽已动态化，ADR-860） | 待立（信号表见 ADR-860） |
 | P1 | P1-2 | 网络补全 | 无 socket options / 路由 / loopback / AF_UNIX；cc 多段判据缺 | 待立 |
 | P1 | P1-3 | 权限与安全 | 无文件 DAC / seccomp / LSM / 审计 | 待立 |
 | P1 | P1-4 | 设备模型 | 无 USB 类驱动 / GPU / IOMMU / 电源管理 | 待立 |
@@ -108,7 +111,7 @@
 | 信号屏蔽字 | ADR-858 首片：`take_pending` 只在 `pending & !mask & !UNBLOCKABLE` 里取最低位；屏蔽位留在 pending，解除后再投（`sched/signal.rs`）；SIGKILL/SIGSTOP 位不看屏蔽字 | `rt_sigprocmask` 语义 | **已生效（本轮）** |
 | 信号默认动作 | `raise()` 对无 handler 的信号直接丢弃并计数（`sched/signal.rs raise`） | 默认动作表（终止/忽略/停/继续/核心转储） | 缺；**没有 SIGCHLD 通知** |
 | 信号 kill 路径 | `SIGKILL`/`SIGSTOP` 不可捕获；`PROCESS_KILL=18`/`PROC_KILL_BY_PID=29` 直接杀，不经过信号 | kill/tgkill → 信号 | 已知语义偏离（ADR-177 记录，改动需新 ADR） |
-| 信号表接缝 | `MAX_SIG_TASKS=96`（`sched/signal.rs:75`）< 任务槽 2048；注释引用的 `t_signal_arity` 不存在 | 按 task_struct 内嵌、随进程数动态 | **新发现缺口**，P1-1 |
+| 信号表接缝 | **已修（ADR-860，2026-12-26）**：`MAX_SIG_TASKS=96` 与容量基线条目删除；信号表改为启动期动态表（`BootTable`），容量 = `MAX_TASKS_TOTAL`=2048，548,864 B = 134 页；`t_signal_roundtrip` H 格覆盖 96/2047/越界 2048 | 按 task_struct 内嵌、随进程数动态 | 已收口（阶段 B 首片）；容量上限仍 2048 |
 
 ### 2.3 内存管理
 
@@ -223,6 +226,9 @@
 2. **阶段 B（P0-2 + P1-1 表动态化）内存基座**：per-CPU 页帧缓存 + 大对象分配/内核堆扩展 + 动态表框架；
    先把信号表（96 → 随 `MAX_TASKS_TOTAL`）、定时器表、等待队列表换成动态/扩容；
    退出判据：分配器独立宿主单测 + 新负样本 + `capacity-baseline.toml` 双向对账绿 + ktests 过。
+   **进展（ADR-860，阶段 B 首片）**：动态表框架 `memory/dyntable.rs`（`BootTable`）+ 信号表去静态已完成
+   （2048 槽、134 页，`MAX_SIG_TASKS` 与容量基线条目删除）；余项（per-CPU 页帧缓存/空闲链表、大对象分配、
+   定时器表与等待队列表去静态、新分配器宿主单测）未做，阶段 B 退出判据尚未达成。
 3. **阶段 C（P0-6 余项）信号与阻塞语义**：默认动作表、kill 走信号（`SIGKILL`/`SIGSTOP` 不可屏蔽/捕获）、
    `EINTR`、`SIGCHLD`/wait 语义。**改动 ADR-177 已定语义，先写 ADR 裁决。**
 4. **阶段 D（P0-1，ADR-763）Linux ABI L0–L3**：personality 分派 + Linux 号表/翻译层 + 初始栈 auxv；
@@ -245,3 +251,7 @@
 - `futex`/`ioctl`/`seccomp` 等「Linux 有而 Aurora 无」项以**关键字检索 + syscall 常量表**为证据，
   未逐项读 Linux 源码核对语义细节；属「差距识别」级证据，不是设计级证据。
 - 2.2 节「无优先级/份额」依据是 `pick_next` 源码（纯轮转 + 唤醒位图）；未做调度时延/公平性的实测基线（推断：优先级缺失）。
+- **2026-12-26 补记（阶段 B 首片 ADR-860）**：仅跑 `check`（56/56，`build/check-860-c.log`）与
+  `--features handles` 单档（PASS(33)，ELF `169bc497737e…`，ktests 173/173，H 格全真，`build/run-275422.log`/`run-275424.log`）；
+  变异 `slots()→min(96)` FAIL(35)、H 格 `96号=false 2047号=false 越界拒=true`、ktests 172/173（`build/run-275423.log`）；
+  整链 `test`、其它特性档、Miri、fuzz、`BootTable` 独立宿主单测与多核信号并发压力仍未验证；阶段 B 余项未做。

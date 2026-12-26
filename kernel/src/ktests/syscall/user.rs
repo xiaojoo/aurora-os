@@ -712,7 +712,12 @@ ktest!(KT_SYSCALL_ABI_ARMS, t_syscall_abi_arms);
 //
 //   F：mask 含信号 11 → raise(11) → deliver 必须拒绝（frame 不动、计数不涨）→
 //      清 mask 后**不重新 raise**，下一次 deliver 应把仍在 pending 的那一位投递；
-//   G：SIGKILL(9) 的位即使置进屏蔽字，也不挡投递（Linux 的 `sigprocmask` 对这两位静默忽略）。
+//   G：SIGKILL(9) 的位即使置进屏蔽字，也不挡投递（Linux 的 `sigprocmask` 对这两位静默忽略）；
+//   H（ADR-860：信号表去静态）：表容量 = `sched::MAX_TASKS_TOTAL`（2048），
+//      - 旧表第一个够不到的槽（下标 96 = 旧 `MAX_SIG_TASKS`）与最高槽（2047）
+//        都能 sigaction/raise/take_pending/set_mask/set_active/clear_task；
+//      - 越界槽（2048）全部拒绝：sigaction None、raise false 且不涨 dropped、
+//        take_pending 0、mask/active/handler 读回 0。
 // 变异证红：让 `take_pending` 不看 mask（取最低置位）⇒ F 的「挡住」格立刻红。
 #[cfg(feature = "handles")]
 fn t_signal_roundtrip() -> bool {
@@ -853,20 +858,58 @@ fn t_signal_roundtrip() -> bool {
     let mask_enforced = mask11_set && raised_masked && held && unmasked
         && jumped_later && restored_later;
 
+    // ---- H：动态信号表覆盖全部任务槽（ADR-860）
+    // 旧静态表 MAX_SIG_TASKS=96：下标 96（第 97 个任务）起 sigaction 得 None、raise 得 false。
+    // 现在容量 = sched::MAX_TASKS_TOTAL：旧表第一个够不到的槽与最高槽都能用，越界仍拒绝。
+    let hi_old = 96usize;
+    let hi_top = crate::sched::MAX_TASKS_TOTAL - 1;
+    let h96_reg = signal::sigaction(hi_old, 10, handler) == Some(0);
+    let h96_raise = signal::raise(hi_old, 10);
+    let h96_took = signal::take_pending(hi_old) == 10;
+    let h96_mask = signal::set_mask(hi_old, 0xA5) == 0 && signal::mask_of(hi_old) == 0xA5;
+    signal::set_active(hi_old, 10);
+    let h96_active = signal::active_of(hi_old) == 10;
+    signal::clear_task(hi_old);
+    let h96_cleared = signal::handler_of(hi_old, 10) == 0 && signal::mask_of(hi_old) == 0
+        && signal::active_of(hi_old) == 0 && signal::take_pending(hi_old) == 0;
+    let h96_ok = h96_reg && h96_raise && h96_took && h96_mask && h96_active && h96_cleared;
+
+    let htop_reg = signal::sigaction(hi_top, 11, handler) == Some(0);
+    let htop_raise = signal::raise(hi_top, 11);
+    let htop_took = signal::take_pending(hi_top) == 11;
+    signal::clear_task(hi_top);
+    let htop_ok = htop_reg && htop_raise && htop_took
+        && signal::handler_of(hi_top, 11) == 0 && signal::take_pending(hi_top) == 0;
+
+    let oob = crate::sched::MAX_TASKS_TOTAL;
+    let dropped0 = signal::dropped();
+    let oob_sigaction = signal::sigaction(oob, 11, handler).is_none();
+    let oob_raise = !signal::raise(oob, 11) && signal::dropped() == dropped0;
+    signal::set_mask(oob, 0xFF);
+    signal::set_active(oob, 1);
+    let oob_ok = oob_sigaction && oob_raise
+        && signal::take_pending(oob) == 0 && signal::handler_of(oob, 11) == 0
+        && signal::mask_of(oob) == 0 && signal::active_of(oob) == 0;
+    signal::clear_active(oob);
+    signal::clear_task(oob);
+    let table_range = h96_ok && htop_ok && oob_ok;
+
     let ok = registered && old_returned && raised && took == 11
         && jumped && counted && restored
         && bogus_rejected && rip_untouched
         && signo0_rejected && flags_rejected && mask_set
-        && mask_enforced && unblockable_ok;
+        && mask_enforced && unblockable_ok
+        && table_range;
     crate::log_info!(
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
          D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
          F(设={} 拉起={} 挡住={} 解除={} 投递={} 恢复={}) \
-         G(KILL位={} 投递={} 恢复={}) ⇒ {}",
+         G(KILL位={} 投递={} 恢复={}) \
+         H(96号={} 2047号={} 越界拒={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
         bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
         mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
-        raised9, jumped9, restored9, ok
+        raised9, jumped9, restored9, h96_ok, htop_ok, oob_ok, ok
     );
     if !ok {
         crate::log_fatal!("signal: 判据不成立（见上面每一格）rip={:#x} rsp={:#x}", f.rip, f.rsp);

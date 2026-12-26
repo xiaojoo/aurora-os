@@ -4388,6 +4388,18 @@ pub fn phys_alloc_contig(pages: usize, owner: ModuleId, min_phys: u64) -> Result
 ///
 /// 与 `alloc_fd_table_pages` 同一理由（那个只有 1 页，取整无害，但保持同一条纪律）。
 pub fn alloc_handle_slots(pages: usize, min_phys: u64) -> Result<u64, MmError> {
+    alloc_boot_contig(pages, min_phys)
+}
+
+/// 启动期**通用**连续页分配（ADR-860，阶段 B 首片）：按实际页数找连续块、
+/// 归 `MOD_BOOT`、`forget` 所有权（生命周期 = 整个内核），返回 HHDM 虚地址。
+///
+/// 与 `alloc_handle_slots` 同一实现（后者保留为句柄表的旧名入口，ADR-179/766 的
+/// 调用点与登记不动）。使用者：信号表（`sched::signal::init`）等启动期动态表——
+/// 容量由调用方按自己的上界传入，不再把表塞进 `.bss` 或写死 `MAX_*`。
+///
+/// **不清零**：返回的帧是脏的，调用方必须自己清零（`BootTable::adopt` 在发布前清零）。
+pub fn alloc_boot_contig(pages: usize, min_phys: u64) -> Result<u64, MmError> {
     if pages == 0 {
         return Err(MmError::InvalidAddress);
     }

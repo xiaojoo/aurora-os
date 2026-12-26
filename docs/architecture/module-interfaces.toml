@@ -206,8 +206,9 @@ status = "部分落地"
 module_id = "memory"
 owner = "memory"
 layer = "core"
-source_modules = ["memory/mm", "memory/heap", "memory/vmo", "memory/sysinfo"]
+source_modules = ["memory/mm", "memory/heap", "memory/vmo", "memory/sysinfo", "memory/dyntable"]
 public_api = [
+  "dyntable::BootTable",
   "heap::AuroraGlobal",
   "heap::LARGE_MAX",
   "heap::init",
@@ -325,6 +326,8 @@ public_api = [
   "mm::bootstrap_va_res",
   # ADR-179/180：分配动作放 mm 侧，避免 capability -> memory 成环。
   "mm::alloc_handle_slots",
+  # ADR-860：启动期通用连续页分配（信号表等动态表用）。
+  "mm::alloc_boot_contig",
   # ADR-766：私有句柄表连续页块按精确字节数归还（非 2 次幂取整）
   "mm::release_handle_pages",
   "mm::install_as_of_task",
@@ -366,7 +369,7 @@ context = ["KERNEL", "IRQ_OFF", "PANIC"]
 error_classes = ["A", "B", "C", "D"]
 resource_ownership = "物理帧分配状态、VA 保留表、页表（含每个非内核 AS 自己建的表页）、Mapping 所有权对象、内核堆、TLB shootdown 请求与回执；VMO 对象表与它的引用计数、往指定 AS 铺的共享映射（AspaceMapping 只持 frame_get 参考，不拥有帧）。"
 error_policy = "非法参数/未映射 → Err；耗尽 → OutOfMemory/ResourceExhausted；DoubleFree/所有权破坏/shootdown 超时 → L4。"
-unsafe_scope = ["memory/mm:U1,U2,U4", "memory/heap:U2", "memory/vmo:U2,U4"]
+unsafe_scope = ["memory/mm:U1,U2,U4", "memory/heap:U2", "memory/vmo:U2,U4", "memory/dyntable:U2"]
 test_targets = ["t_alloc_free_returns_frames", "t_map_write_unmap", "t_guard_page_blocks_access", "t_wx_construction_rejected", "t_map_refused_inside_huge_page", "t_double_free_must_escalate", "t_global_allocator_backs_vec", "t_heap_reuses_freed_slot", "t_heap_rejects_oversize", "t_heap_slots_are_mapped", "t_split_huge", "t_map_hole", "t_demand_zero", "t_vmo_object", "t_aspace_map_vmo", "t_aspace_switch_isolation"]
 status = "部分落地"
 
@@ -380,6 +383,9 @@ public_api = [
   "user::exec_verify_counters",
   "user::deliver",
   "signal::NSIG",
+  # ADR-860：信号表启动期动态初始化（main::stage_memory 调用）。
+  "signal::init",
+  "signal::table_bytes",
   "signal::active_of",
   "signal::clear_active",
   "signal::clear_task",

@@ -472,14 +472,6 @@ is_tradeoff = true
 cost = "Region x 96"
 
 [[const]]
-kernel_const = "MAX_SIG_TASKS"
-value = 96
-section = "sched"
-linux_source = "Linux 信号队列按进程 task_struct 内嵌，随进程数动态"
-reason = "信号表的任务槽数。**必须与 MAX_TASKS_TOTAL 同量级**，96 是当前接缝"
-is_tradeoff = true
-cost = "SigTask x 96"
-[[const]]
 kernel_const = "EARLY_POOL_PAGES"
 value = 128
 section = "memory"

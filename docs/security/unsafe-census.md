@@ -20,7 +20,11 @@
 > 新增：`task_cpu_cycles` 的只读快照块（逐字段读 `busy_tsc`/`switch_tsc`/`state`，与 `state_of`/`runs_of` 同形，不取 RUNQ）。
 > 对账：670+1=671、U4 76+1=77。
 
-总计 671 处。U1 148 · U2 159 · U3 2 · U4 77 · U5 234 · U6 51
+> **2026-12-26（ADR-860 阶段 B 首片：启动期动态表与信号表去静态）**：`memory/dyntable` U2 0→3，总计 671→674（U2 159→162）。
+> 新增 `BootTable::adopt` 的 `write_bytes` 清零与 `u32s`/`u64s` 两处 `from_raw_parts` 视图；指针来源是 `alloc_boot_contig` 返回的 MOD_BOOT 连续页（启动期单核独占、发布前清零、永不归还），读者 Acquire 取基址后切片、区间 checked 核界。`sched/signal` 改为动态表后 **0 处 unsafe**（不再新增段）。
+> 对账：671+3=674、U2 159+3=162。
+
+总计 674 处。U1 148 · U2 162 · U3 2 · U4 77 · U5 234 · U6 51
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -1110,6 +1114,15 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 | U2 | 273 | `unsafe { core::ptr::copy(src.as_ptr().add(done), (pa + hhdm) as *mut u8, k) }; done += k; }` |
 | U2 | 306 | `unsafe { core::ptr::copy((pa + hhdm) as *const u8, dst.as_mut_ptr().add(done), k) }; done += k; }` |
 | U2 | 340 | `let atom = unsafe { &*(pa as *const core::sync::atomic::AtomicU64) };` |
+
+
+### memory/dyntable
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U2 | 79 | `unsafe { core::ptr::write_bytes(va as *mut u8, 0, bytes); }`（`BootTable::adopt`：清零启动期连续页后发布；va 来自 `alloc_boot_contig` 的 MOD_BOOT 页，页对齐、发布前独占、永不归还） |
+| U2 | 103 | `unsafe { core::slice::from_raw_parts((base + byte_off as u64) as *const AtomicU32, len) }`（`BootTable::u32s`：区间 checked 核界且 4 字节对齐） |
+| U2 | 121 | `unsafe { core::slice::from_raw_parts((base + byte_off as u64) as *const AtomicU64, len) }`（`BootTable::u64s`：区间 checked 核界且 8 字节对齐） |
 
 
 **update_gate（已清零，保留为终点记录——它不再是 `[modules]` 条目，所以不占 `###`）**
