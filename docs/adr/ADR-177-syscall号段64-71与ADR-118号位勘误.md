@@ -273,3 +273,15 @@ ADR-118 提议的 `-16 EBUSY` / `-17 EEXIST` **本文不启用**：今天没有�
 `how` 仍只收 0；`EINTR`、默认动作、嵌套、kill 走信号仍未做（另立 ADR，见 ADR-858 未决 4）。
 判据是 `t_signal_roundtrip` 的 F/G 两格（`build/run-275421.log`，handles 档 173/173 PASS(33)；
 变异 `build/run-275420.log` 让 F 格「挡住」变红）。
+
+### 补记（2026-12-27，ADR-869，阶段 C 第一片）
+
+ADR-869 修订本 ADR 中「无 handler 直接丢弃」「`SIGKILL`/`SIGSTOP` 不可捕获只在文档」「默认动作未做」三条：
+`sched/sigdefault.rs` 提供 Linux x86-64 1..=32 默认动作表；`sigaction`/`handler_of` 对 9/19 拒绝或恒 0；
+`raise` 对无 handler 信号按表分流（Ignore 立即消费计 `IGNORED`、Stop/Continue 丢弃计 `DROPPED`、
+Terminate/Core 置 pending），`deliver` 在 ring3 返回点按 `128+signo` 终止任务并计 `DEFAULT_TERMINATED`；
+断管写统一 `raise(13)` 后返回 `E_PIPE`；任务槽在 spawn 复用、`terminate_task` 置 Free 前与 `reap` 回收置 Free 前清信号状态。
+**仍不做**：18/29 `kill` 走信号、`EINTR`、`SIGCHLD`/wait、信号嵌套、`sigaltstack`、真实作业控制
+（SIGSTOP/SIGCONT 仅分类后丢弃）、Core 文件。判据是 `t_signal_roundtrip` 的 G/I/J 三格（handles 档
+173/173 PASS(33)，`build/run-869-after2.log` / 串口 `build/run-013.log`，`J(槽清=true 回收清=true 默认终止=true)`；
+四条内核变异 `build/run-008.log`/`run-010.log`/`run-011.log`/`run-012.log` 均 FAIL(35)），详见 ADR-869。

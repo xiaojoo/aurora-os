@@ -795,6 +795,9 @@ pub fn terminate_task(task: usize) -> bool {
             TERM_NEVER_RAN.fetch_add(1, Ordering::Relaxed);
             TERM_NEVER_RAN_LAST_ID.store(s.tasks[slot].id, Ordering::Relaxed);
         }
+        // ADR-869：在槽对外可见 Free **之前**清信号状态。清在锁外会留下 ABA 窗口：
+        // 另一 CPU 可能已把槽复用给新任务并 raise 了信号，这里再清就会抹掉新住客的状态。
+        signal::clear_task(task);
         s.tasks[slot].state = TaskState::Free;
         s.tasks[slot].frame = 0;
         wake_clear(&mut s, slot);
@@ -1391,6 +1394,9 @@ pub fn reap(cpu: usize) -> usize {
             crate::display::submit::force_release_for(gi, _id);
             release_owned(cpu, slot);
             let mut s = rq(cpu);
+            // ADR-869：自退出/被杀（Done）经 reap 归化成 Free 时同样清信号状态；
+            // 在锁内置 Free 之前清，避免槽被复用后再清到新住客（与 terminate_task 同一条 ABA 纪律）。
+            signal::clear_task(gi);
             s.tasks[slot].state = TaskState::Free;
             s.tasks[slot].frame = 0;
             s.tasks[slot].runs = 0;
@@ -2661,6 +2667,8 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
         busy_tsc: 0,
         owned,
     };
+    // ADR-869：与 spawn_user_inner 同一条复用纪律。
+    signal::clear_task(gidx(cpu, slot));
     Ok(gidx(cpu, slot))
 }
 
@@ -2795,6 +2803,8 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
         busy_tsc: 0,
         owned: res,
     };
+    // ADR-869：槽号复用，新任务必须从零信号状态开始（防继承死者的 handler/mask/pending）。
+    signal::clear_task(gidx);
     Ok(gidx)
 }
 
@@ -4039,6 +4049,7 @@ fn preempt_hook(frame: u64, cpu: usize) {
 pub(crate) mod elf;
 pub(crate) mod proc;
 pub(crate) mod signal;
+pub(crate) mod sigdefault;
 pub(crate) mod user;
 
 // ---------------------------------------------------------------- ADR-204：下半部的真实消费者

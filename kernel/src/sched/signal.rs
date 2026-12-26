@@ -33,8 +33,12 @@
 //! - **信号屏蔽字**：ADR-858 起在投递路径生效——`take_pending` 只在未被屏蔽的待处理位里取
 //!   （`SIGKILL`/`SIGSTOP` 两位按 Linux 口径不受屏蔽字影响）；被屏蔽的信号**留在 pending**，
 //!   解除屏蔽后的下一次投递再取，不是丢弃。`how` 仍只收 0（`SIG_SETMASK` 语义）。
-//! - **`SIGKILL`/`SIGSTOP` 不可捕获**：今天 kill 走的是 18/29 号的直接杀路径，**不经过信号**。
-//!   把 kill 改成发信号是另一刀（它要改 18/29 的语义，属于已采纳 ADR 的范围）。
+//! - **默认动作表（ADR-869）**：`sched/sigdefault.rs` 是 Linux x86-64 1..=32 的纯策略表；
+//!   `raise` 不再把所有无 handler 的信号直接丢掉——默认忽略立即消费并计 `IGNORED`，
+//!   默认终止/核心转储进入 pending、由 `user::deliver` 在 ring3 返回点按 128+signo 终止任务；
+//!   `Stop`/`Continue` 只保留分类，本片没有作业控制，仍丢弃并计 `DROPPED`。
+//! - **`SIGKILL`/`SIGSTOP` 不可捕获**：`sigaction` 对 9/19 返回 `None`（syscall 回 `-15`），
+//!   `handler_of` 对 9/19 恒为 0；但 18/29 号 `kill` 仍走直接杀路径，**不经过信号**（下一片）。
 //! - **`EINTR`**：阻塞调用被信号打断的语义没有，因为今天的阻塞等待（17/19 号）不看信号。
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -159,9 +163,13 @@ fn handler_at(task: usize, idx: usize) -> Option<&'static AtomicU64> {
 
 /// 投递计数：判据要能分辨「投递了」与「根本没走到」。
 static DELIVERED: AtomicU64 = AtomicU64::new(0);
-/// 投递失败（压栈失败）的次数。**与投递成功分开数**：
+/// 投递失败/不支持的默认动作被丢弃的次数。**与投递成功分开数**：
 /// 合成一个数会让「信号丢了」这件事没有证据。
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// 默认忽略（CHLD/URG/WINCH 的无 handler 生成）被消费的次数（ADR-869）。
+static IGNORED: AtomicU64 = AtomicU64::new(0);
+/// 默认终止/核心转储动作真正执行并终止当前任务的次数（ADR-869）。
+static DEFAULT_TERMINATED: AtomicU64 = AtomicU64::new(0);
 static RETURNED: AtomicU64 = AtomicU64::new(0);
 
 pub fn delivered() -> u64 {
@@ -170,24 +178,31 @@ pub fn delivered() -> u64 {
 pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
+pub fn default_ignored() -> u64 {
+    IGNORED.load(Ordering::Relaxed)
+}
+pub fn default_terminated() -> u64 {
+    DEFAULT_TERMINATED.load(Ordering::Relaxed)
+}
 pub fn returned() -> u64 {
     RETURNED.load(Ordering::Relaxed)
 }
 
 /// 注册 handler。`handler == 0` 表示「恢复默认动作」。
 ///
-/// 返回旧 handler（0 = 之前没注册）。`signo` 越界或任务槽越界返回 `None`。
+/// 返回旧 handler（0 = 之前没注册）。`signo` 越界、任务槽越界或
+/// `SIGKILL`/`SIGSTOP`（不可捕获）返回 `None`。
 pub fn sigaction(task: usize, signo: u32, handler: Handler) -> Option<Handler> {
-    if signo == 0 || signo > NSIG {
+    if signo == 0 || signo > NSIG || crate::sched::sigdefault::is_uncatchable(signo) {
         return None;
     }
     let slot = handler_at(task, (signo - 1) as usize)?;
     Some(slot.swap(handler, Ordering::AcqRel))
 }
 
-/// 读一个任务已注册的 handler（0 = 没注册）。
+/// 读一个任务已注册的 handler（0 = 没注册或该信号不可捕获）。
 pub fn handler_of(task: usize, signo: u32) -> Handler {
-    if signo == 0 || signo > NSIG {
+    if signo == 0 || signo > NSIG || crate::sched::sigdefault::is_uncatchable(signo) {
         return 0;
     }
     handler_at(task, (signo - 1) as usize)
@@ -197,15 +212,33 @@ pub fn handler_of(task: usize, signo: u32) -> Handler {
 
 /// 把信号标记成待处理。返回 `true` = 这一位之前没置过（去重）。
 ///
-/// **没有 handler 的信号直接丢弃并计数**：今天的默认动作不是「杀」（那要改 kill 语义），
-/// 而是「忽略 + 留一条读数」。这比假装投递成功诚实。
+/// ADR-869 起按 `sigdefault` 表分流无 handler 的信号：
+/// - `Ignore`：默认忽略，立即消费并计 `IGNORED`，不置 pending；
+/// - `Terminate`/`Core`：置 pending，等 ring3 返回点由 `deliver` 执行默认终止；
+/// - `Stop`/`Continue`：本片无作业控制，丢弃并计 `DROPPED`（不谎称已停止/继续）。
+///
+/// 有 handler（且非不可捕获）的信号照旧置 pending。
 pub fn raise(task: usize, signo: u32) -> bool {
     if task >= slots() || signo == 0 || signo > NSIG {
         return false;
     }
-    if handler_of(task, signo) == 0 {
-        DROPPED.fetch_add(1, Ordering::Relaxed);
+    let Some(action) = crate::sched::sigdefault::default_action(signo) else {
         return false;
+    };
+    if handler_of(task, signo) == 0 {
+        match action {
+            crate::sched::sigdefault::Action::Ignore => {
+                IGNORED.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            crate::sched::sigdefault::Action::Stop
+            | crate::sched::sigdefault::Action::Continue => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            crate::sched::sigdefault::Action::Terminate
+            | crate::sched::sigdefault::Action::Core => {}
+        }
     }
     let Some(pending) = pending_at(task) else { return false };
     let bit = 1u32 << (signo - 1);
@@ -304,13 +337,21 @@ pub fn note_delivered() {
 pub fn note_dropped() {
     DROPPED.fetch_add(1, Ordering::Relaxed);
 }
+pub fn note_default_ignored() {
+    IGNORED.fetch_add(1, Ordering::Relaxed);
+}
+pub fn note_default_terminated() {
+    DEFAULT_TERMINATED.fetch_add(1, Ordering::Relaxed);
+}
 pub fn note_returned() {
     RETURNED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// 判据用：把三格计数归零（与 `user::clear_counters` 同一手法）。
+/// 判据用：把各计数归零（与 `user::clear_counters` 同一手法）。
 pub fn reset_counters() {
     DELIVERED.store(0, Ordering::Relaxed);
     DROPPED.store(0, Ordering::Relaxed);
+    IGNORED.store(0, Ordering::Relaxed);
+    DEFAULT_TERMINATED.store(0, Ordering::Relaxed);
     RETURNED.store(0, Ordering::Relaxed);
 }

@@ -42,6 +42,8 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             "host-dyntable",
             # ADR-867（阶段 B 第六片）：`kernel/src/memory/large.rs` 的宿主影子（8 条用例）。
             "host-large",
+            # ADR-869（阶段 C 第一片）：`kernel/src/sched/sigdefault.rs` 的宿主影子（8 条用例）。
+            "host-sigdefault",
             # ADR-865：独立日历应用包 `aui-calendar`（28 条模型/UI/农历用例）。
             "aui-calendar",
             # ADR-868：Qalculate! GTK 风格计算器包 `aui-qalc`（30 条引擎/UI 用例）。

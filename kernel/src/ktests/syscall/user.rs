@@ -841,19 +841,23 @@ fn t_signal_roundtrip() -> bool {
     let restored_later = f.rip == before_rip && f.rsp == before_rsp
         && signal::active_of(task) == 0;
 
-    // ---- G：SIGKILL(9) 的位不受屏蔽字影响（Linux 口径；今天 kill 仍走 18/29 直接杀路径）
+    // ---- G：SIGKILL(9)/SIGSTOP(19) 不可捕获；KILL 待处理不受屏蔽字影响（ADR-869）
     f.rax = SYS_SIGACTION; f.rdi = 9; f.rsi = handler; f.rdx = 0;
     syscall_dispatch(&mut f);
+    let kill_rejected = f.rax == user::E_INVALID && signal::handler_of(task, 9) == 0;
+    f.rax = SYS_SIGACTION; f.rdi = 19; f.rsi = handler; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let stop_rejected = f.rax == user::E_INVALID && signal::handler_of(task, 19) == 0;
     f.rax = SYS_SIGMASK; f.rdi = 0; f.rsi = 1 << (9 - 1); f.rdx = 0;
     syscall_dispatch(&mut f);
+    let mask9_set = signal::mask_of(task) == (1 << (9 - 1));
     let raised9 = signal::raise(task, 9);
-    let delivered9 = user::deliver(&mut f);
-    let jumped9 = delivered9 && f.rip == handler && f.rdi == 9;
-    f.rax = SYS_SIGRETURN;
+    let took9 = signal::take_pending(task) == 9;
+    // 取走待处理位而不投递（否则默认终止会杀掉测试任务）；再把屏蔽字归零
+    f.rax = SYS_SIGMASK; f.rdi = 0; f.rsi = 0; f.rdx = 0;
     syscall_dispatch(&mut f);
-    let restored9 = f.rip == before_rip && f.rsp == before_rsp
-        && signal::active_of(task) == 0;
-    let unblockable_ok = raised9 && jumped9 && restored9;
+    let unblockable_ok = kill_rejected && stop_rejected && mask9_set && raised9 && took9
+        && signal::mask_of(task) == 0;
 
     let mask_enforced = mask11_set && raised_masked && held && unmasked
         && jumped_later && restored_later;
@@ -894,22 +898,105 @@ fn t_signal_roundtrip() -> bool {
     signal::clear_task(oob);
     let table_range = h96_ok && htop_ok && oob_ok;
 
+    // ---- I：无 handler 的默认动作分流（ADR-869）
+    // 默认忽略（SIGCHLD=17）立即消费、不置 pending；默认终止（SIGTERM=15）必须进 pending；
+    // 默认 Stop（SIGSTOP=19）本片未实施作业控制，按不支持丢弃并计数。
+    let ignored0 = signal::default_ignored();
+    let dropped_s0 = signal::dropped();
+    let chld_raised = signal::raise(task, 17);
+    let ignored_ok = !chld_raised && signal::take_pending(task) == 0
+        && signal::default_ignored() == ignored0 + 1;
+    let stop_raised = signal::raise(task, 19);
+    let stop_drop_ok = !stop_raised && signal::take_pending(task) == 0
+        && signal::dropped() == dropped_s0 + 1;
+    let term_raised = signal::raise(task, 15);
+    let term_pending = term_raised && signal::take_pending(task) == 15;
+
+    // ---- J：槽复用清信号 + 默认终止动作真跑一次（ADR-869）
+    // 先把所有槽的 SIGUSR1 脏上 handler：新任务槽必须由 spawn 清掉，否则会继承死者 handler。
+    let stale = 0x1000_8000u64;
+    for i in 0..crate::sched::MAX_TASKS_TOTAL {
+        let _ = signal::sigaction(i, 10, stale);
+    }
+    let l = match user::load(HELLO_ELF) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_fatal!("signal: J 段装载失败 {}", user::describe_load(e));
+            for i in 0..crate::sched::MAX_TASKS_TOTAL { signal::clear_task(i); }
+            return false;
+        }
+    };
+    let (base, stack_top, entry, owned) = (l.data_va, l.stack_top, l.entry, l.owned);
+    let _ = user::write_at(base + user::ABI_SLOT_FLAG, 0);
+    let released0 = sched::reap_released();
+    let kills0 = user::kills();
+    let terminated0 = signal::default_terminated();
+    let delivered0 = signal::delivered();
+    let t = match sched::spawn_user(entry, stack_top, 0, owned) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_fatal!("signal: J 段 spawn_user 失败 {:?}", e);
+            for i in 0..crate::sched::MAX_TASKS_TOTAL { signal::clear_task(i); }
+            return false;
+        }
+    };
+    let spawn_cleared = signal::handler_of(t, 10) == 0 && signal::take_pending(t) == 0;
+    // 再把这条槽弄脏：SIGUSR1 装 handler + 屏蔽 + 置 pending；随后用未屏蔽的
+    // SIGTERM 默认终止，验证 terminate_task 置 Free 前会把 handler/mask/pending 一起清掉。
+    let _ = signal::sigaction(t, 10, stale);
+    let dirty_mask = signal::set_mask(t, 1 << (10 - 1)) == 0;
+    let dirty_pending = signal::raise(t, 10);
+    let raised_term = signal::raise(t, 15);
+    let served0 = user::served();
+    let child_freed = apic::with_interrupts(|| {
+        let t0 = tsc::now();
+        let budget = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10);
+        while sched::state_of(t) != sched::TaskState::Free
+            && tsc::now().wrapping_sub(t0) < budget
+        {
+            tsc::spin(20_000);
+        }
+        let freed = sched::state_of(t) == sched::TaskState::Free;
+        let _ = sched::wait_for_boot_task(300_000_000);
+        freed
+    });
+    let drained = drain_reap() || sched::reap_released() > released0;
+    let cleared_on_reap = dirty_mask && dirty_pending
+        && signal::handler_of(t, 10) == 0
+        && signal::mask_of(t) == 0
+        && signal::take_pending(t) == 0;
+    let default_ok = spawn_cleared && raised_term && child_freed && drained
+        && cleared_on_reap
+        && user::served() > served0
+        && signal::default_terminated() == terminated0 + 1
+        && signal::delivered() == delivered0
+        && user::kills() == kills0 + 1;
+    if sched::state_of(t) != sched::TaskState::Free {
+        let _ = sched::terminate_task(t);
+        let _ = drain_reap();
+    }
+    for i in 0..crate::sched::MAX_TASKS_TOTAL { signal::clear_task(i); }
+
     let ok = registered && old_returned && raised && took == 11
         && jumped && counted && restored
         && bogus_rejected && rip_untouched
         && signo0_rejected && flags_rejected && mask_set
         && mask_enforced && unblockable_ok
-        && table_range;
+        && table_range && ignored_ok && stop_drop_ok && term_pending && default_ok;
     crate::log_info!(
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
          D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
          F(设={} 拉起={} 挡住={} 解除={} 投递={} 恢复={}) \
-         G(KILL位={} 投递={} 恢复={}) \
-         H(96号={} 2047号={} 越界拒={}) ⇒ {}",
+         G(KILL拒={} STOP拒={} 待处理={}) \
+         H(96号={} 2047号={} 越界拒={}) \
+         I(CHLD忽略={} STOP丢弃={} TERM待处理={}) \
+         J(槽清={} 回收清={} 默认终止={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
         bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
         mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
-        raised9, jumped9, restored9, h96_ok, htop_ok, oob_ok, ok
+        kill_rejected, stop_rejected, raised9 && took9,
+        h96_ok, htop_ok, oob_ok, ignored_ok, stop_drop_ok, term_pending,
+        spawn_cleared, cleared_on_reap, default_ok, ok
     );
     if !ok {
         crate::log_fatal!("signal: 判据不成立（见上面每一格）rip={:#x} rsp={:#x}", f.rip, f.rsp);

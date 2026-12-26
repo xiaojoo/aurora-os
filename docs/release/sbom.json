@@ -2,7 +2,7 @@
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
   "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 49,
+  "workspace_packages": 50,
   "external_packages": 48,
   "packages": [
     {
@@ -462,6 +462,13 @@
     },
     {
       "name": "host-scratch",
+      "version": "0.1.0",
+      "license": "MIT",
+      "source": "workspace",
+      "description": ""
+    },
+    {
+      "name": "host-sigdefault",
       "version": "0.1.0",
       "license": "MIT",
       "source": "workspace",

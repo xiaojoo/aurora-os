@@ -73,7 +73,7 @@
 | P0 | P0-3 | 内核线程与延迟工作 | 无 kthread/workqueue/hrtimer；定时器表已动态化（ADR-861），仍无 hrtimer | 待立（定时器表见 ADR-861） |
 | P0 | P0-4 | VFS 名字操作与 inode 元数据 | 内核缺 rename/truncate/mkdir；inode 无 mode/uid/gid | 待立 |
 | P0 | P0-5 | 事件与阻塞原语 | 无 futex/ioctl/epoll/poll/select；无 EINTR | 待立 |
-| P0 | P0-6 | 信号补全 | mask 已接入投递（ADR-858 首片）；缺默认动作/EINTR/kill 走信号/SIGCHLD | ADR-858 |
+| P0 | P0-6 | 信号补全 | mask 已接入投递（ADR-858 首片）；默认动作表/不可捕获/SIGPIPE 走信号/槽清状态已落地（ADR-869 C1）；缺 EINTR/kill 走信号/SIGCHLD/作业控制 | ADR-858 / ADR-869 |
 | P1 | P1-1 | 调度与 SMP | 轮转 + 无迁移（信号表 2048 槽已动态化 ADR-860；定时器表 2048 槽已动态化 ADR-861） | 待立（信号表 ADR-860、定时器表 ADR-861） |
 | P1 | P1-2 | 网络补全 | 无 socket options / 路由 / loopback / AF_UNIX；cc 多段判据缺 | 待立 |
 | P1 | P1-3 | 权限与安全 | 无文件 DAC / seccomp / LSM / 审计 | 待立 |
@@ -100,7 +100,7 @@
 | 进程/线程 | 11 `PROCESS_CREATE`、15 `THREAD_CREATE`、16 `PROCESS_START`、17 `PROCESS_WAIT`、18 `PROCESS_KILL`、29 `PROC_KILL_BY_PID`、27/28 `PROC_ENUM`/`PROC_STAT`、83 `PROC_REAP` | fork/clone/wait4/kill/exit | 有自有等价物；无 `clone` + futex 的线程同步语义 |
 | 内存 | 12/13 `VMO_CREATE`/`VMO_WRITE`、14 `ASPACE_MAP`、64/65/66 `MMAP`/`MUNMAP`/`MPROTECT` | mmap/brk/mremap | 匿名 `mmap` 已有（只支持匿名、整段 `munmap`/`mprotect`，`docs/design/user-abi-capability.md` §4.4h）；无 `brk`、无文件映射 |
 | 文件 | 10/22/23/24/25/26/70/71/80/98（read/open/write/seek/stat/dir_read/create/unlink/append/fsync） | openat/rename/mkdir/truncate/fstat/… | **缺内核入口**：rename/truncate/mkdir（KNOWN-LIMITATIONS §4.1；host 层事务已有 ADR-387/389/402） |
-| 信号 | 67/68/69 `SIGACTION`/`SIGRETURN`/`SIGMASK`（`handles` 档） | rt_sigaction/rt_sigreturn/rt_sigprocmask | 屏蔽字自 ADR-858 起在投递路径生效；仍缺 EINTR / 默认动作 / 嵌套 / SIGCHLD |
+| 信号 | 67/68/69 `SIGACTION`/`SIGRETURN`/`SIGMASK`（`handles` 档） | rt_sigaction/rt_sigreturn/rt_sigprocmask | 屏蔽字自 ADR-858 起生效，默认动作/不可捕获自 ADR-869 C1 起生效；仍缺 EINTR / kill 走信号 / 嵌套 / SIGCHLD / 作业控制 |
 | 网络 | 33–37 原始收发/ARP、47 DNS、48–55 socket 族 | socket/bind/listen/connect/accept/send/recv/setsockopt/… | 缺 socket options（`setsockopt`/`getsockopt` 产品路径 0 命中）、缺 poll/select/epoll |
 | 同步/事件 | 19 `OBJECT_WAIT`、85/86/87 pipe2/dup2/fcntl、92/93 `EVENT_CREATE`/`EVENT_WAIT`、90/91 `HANDLE_SEND`/`HANDLE_RECV`、81/82 `FW_LOAD`/`FW_CTL` | futex/ioctl/epoll/eventfd/timerfd/signalfd/mq_* | 缺 futex、ioctl、epoll（`event.rs:24` 注释明写「不做 epoll 级多路等待」） |
 | 显示/表面 | 88/89/94–97 `SURFACE_*`/`DISPLAY_*`、44/45 `FB_*` | （无直接对应） | 自有 ABI 范围，不计缺口 |
@@ -115,8 +115,9 @@
 | 槽位 | `MAX_TASKS=256`（`sched/mod.rs:38`）；`MAX_TASKS_TOTAL = 256×MAX_CPUS(8) = 2048`（`sched/mod.rs:45`、`arch/x86_64/cpu.rs:17`） | 动态分配、无固定 2048 上限 | 静态接缝 |
 | 信号投递 | handler 表 / pending 位图 / 用户栈压整份 `TrapFrame` + 魔数 / `sigreturn` 整份恢复（ADR-177）；`active != 0` 不嵌套（`sched/user.rs:957`） | 信号队列、嵌套、sigaltstack | 基础往返已交付；无嵌套/备用栈 |
 | 信号屏蔽字 | ADR-858 首片：`take_pending` 只在 `pending & !mask & !UNBLOCKABLE` 里取最低位；屏蔽位留在 pending，解除后再投（`sched/signal.rs`）；SIGKILL/SIGSTOP 位不看屏蔽字 | `rt_sigprocmask` 语义 | **已生效（本轮）** |
-| 信号默认动作 | `raise()` 对无 handler 的信号直接丢弃并计数（`sched/signal.rs raise`） | 默认动作表（终止/忽略/停/继续/核心转储） | 缺；**没有 SIGCHLD 通知** |
-| 信号 kill 路径 | `SIGKILL`/`SIGSTOP` 不可捕获；`PROCESS_KILL=18`/`PROC_KILL_BY_PID=29` 直接杀，不经过信号 | kill/tgkill → 信号 | 已知语义偏离（ADR-177 记录，改动需新 ADR） |
+| 信号默认动作 | ADR-869 C1：`sched/sigdefault.rs` 五类 Linux 表；`raise` 对无 handler 信号分流（Ignore 计 `IGNORED`、Stop/Continue 计 `DROPPED`、Terminate/Core 入 pending），`deliver` 按 `128+signo` 终止当前任务并计 `DEFAULT_TERMINATED`；断管写统一 `raise(13)` | 默认动作表（终止/忽略/停/继续/核心转储） | 已落地（C1）；无 core 文件、无作业控制、无 SIGCHLD 通知 |
+| 信号 kill 路径 | ADR-869 C1：`sigaction`/`handler_of` 对 `SIGKILL`(9)/`SIGSTOP`(19) 拒绝或恒 0；`PROCESS_KILL=18`/`PROC_KILL_BY_PID=29` 仍直接杀，不经过信号 | kill/tgkill → 信号 | 不可捕获已落地；kill syscall 信号化仍缺（C2） |
+| 信号槽状态 | ADR-869 C1：`spawn_inner`/`spawn_user_inner` 复用槽后 `clear_task`；`terminate_task` 与 `reap`（Done→Free）在 RUNQ 临界区置 Free 前 `clear_task` | 槽复用不继承死者 handler/pending/mask | 已收口（J 格覆盖 spawn 槽清、回收清与默认终止；`terminate_task` 直接收槽清无独立专项负样本） |
 | 信号表接缝 | **已修（ADR-860，2026-12-26）**：`MAX_SIG_TASKS=96` 与容量基线条目删除；信号表改为启动期动态表（`BootTable`），容量 = `MAX_TASKS_TOTAL`=2048，548,864 B = 134 页；`t_signal_roundtrip` H 格覆盖 96/2047/越界 2048；ADR-861 将框架提升为 crate 根叶模块 `dyntable` | 按 task_struct 内嵌、随进程数动态 | 已收口（阶段 B 首片/B2 框架）；容量上限仍 2048 |
 
 ### 2.3 内存管理
@@ -243,6 +244,9 @@
    阶段 B 六片（B1–B6）全部完成，退出判据已达成；整链 `test`、其它特性档、Miri/fuzz、多核并发大对象压力与真机仍未验证。
 3. **阶段 C（P0-6 余项）信号与阻塞语义**：默认动作表、kill 走信号（`SIGKILL`/`SIGSTOP` 不可屏蔽/捕获）、
    `EINTR`、`SIGCHLD`/wait 语义。**改动 ADR-177 已定语义，先写 ADR 裁决。**
+   **进展（ADR-869，阶段 C 第一片 C1）**：默认动作表（Linux 1..=32 五类）、9/19 不可捕获、SIGPIPE 统一走 `raise(13)`、
+   任务槽复用/回收清信号状态已完成（`sched/sigdefault.rs` + `host-sigdefault` 8 条 + ktest G/I/J 扩展；两条宿主变异与四条内核变异证红并还原复绿；handles 档 173/173 PASS(33)；`check` 56/56）。
+   **阶段 C 余项未做**：18/29 `kill` 走信号、`EINTR`、`SIGCHLD`/wait、真实作业控制（Stop/Continue 仍按 `DROPPED` 丢弃）、信号嵌套/`sigaltstack`、Core 文件。
 4. **阶段 D（P0-1，ADR-763）Linux ABI L0–L3**：personality 分派 + Linux 号表/翻译层 + 初始栈 auxv；
    `rename`/`truncate`/`mkdir` 等内核入口按 AGENTS「新增 syscall 号须先裁决」并入 Linux 号表（ADR 补记）。
 5. **阶段 E（P0-3 + P0-5）内核线程、工作队列、事件**：kthread/workqueue/hrtimer + futex/epoll/ioctl。
@@ -281,3 +285,4 @@
   整链 `test`、其它特性档、Miri/fuzz、多核并发分配压力、大对象分配/内核堆扩展与 `BootTable`/`BootSlice` 宿主单测仍未验证/未做。
 - **2026-12-27 补记（阶段 B 第五片 ADR-866）**：新增 `crates/host-dyntable` 8 条宿主测试全过（`build/test-host-dyntable-b5.log`）；`adopt` 少清零 1 字节与 `plain` 放行 ZST 两条变异各 7 passed / 1 failed，还原复绿；默认构建通过（`build/build-866-b.log`）；handles 档 PASS(33)、ELF `9f03802cdfbd…`、ktests 173/173（`build/run-866-b.log` / `build/run-275442.log`）；整链 `test`、其它特性档、Miri/fuzz、大对象分配/内核堆扩展与多核并发压力仍未验证/未做。
 - **2026-12-27 补记（阶段 B 第六片 ADR-867）**：新增 `crates/host-large` 8 条宿主测试全过（`build/test-host-large-b6.log`）；宿主变异（页数不再向上取整、放行 `align>PAGE`）分别 3 passed/5 failed 与 7 passed/1 failed，还原复绿；默认构建零警告、内核 25,671,048 B（`build/build-867-b.log`）；handles 档 PASS(33)、ELF `fffe4100590e…`、ktests 173/173，`heap large(ADR-867): mapped=true readback=true reused=true window_used 2048 -> 8192 live_bytes 128 -> 4224 -> 128 live_count 1 -> 2 -> 1`、`heap oversize: got=true oom 0 -> 1; large_align_got=true oom 1 -> 2`、`heap slots: 160 held`（`build/run-867-b.log` / `build/run-275445.log`，还原复跑 `build/run-867-after-b.log` / `build/run-275448.log` 同 ELF）；内核变异一（旁路自由表复用）FAIL(35)、`reused=false`、ktests 172/173（`build/run-867-mut1-b.log` / `build/run-275446.log`）；内核变异二（补映射 `<` 改 `==`）FAIL(35)、`heap slot … lands on unmapped page`、ktests 172/173（`build/run-867-mut2-b.log` / `build/run-275447.log`）；独立 worktree `check` 56/56（`build/check-867-b6-worktree.log`）。整链 `test`、其它特性档、Miri/fuzz、多核并发大对象压力与真机仍未验证/未做；阶段 B 六片全部完成。
+- **2026-12-27 补记（阶段 C 第一片 ADR-869）**：新增 `crates/host-sigdefault` 8 条宿主测试全过（`build/test-host-sigdefault-c1-final.log`）；宿主变异（CHLD 移出 Ignore 表、`is_uncatchable` 漏 SIGSTOP）分别 3 passed/5 failed 与 7 passed/1 failed，还原复绿（`build/test-host-sigdefault-mut1.log`/`mut2.log`/`after.log`）；默认构建零警告、内核 25,686,688 B（`build/build-869-final.log`）；handles 档 PASS(33)、ELF `fc71ae07f4cf…`、ktests 173/173，`signal: ... G(KILL拒=true STOP拒=true 待处理=true) ... I(CHLD忽略=true STOP丢弃=true TERM待处理=true) J(槽清=true 回收清=true 默认终止=true) ⇒ true`（`build/run-869-after2.log` / 串口 `build/run-013.log`）；四条内核变异（`is_uncatchable` 改 false、默认终止不调 `park_fields`、reap 不清、spawn_user 不清）均 FAIL(35) 且 ktests 172/173，分别 J 格 `回收清=false` 或 `槽清=false` 或 `默认终止=false`（`build/run-869-mut1c.log`/`mut2c.log`/`mut3.log`/`mut4.log`，串口 `build/run-008.log`/`run-012.log`/`run-010.log`/`run-011.log`）；`check` **56/56、退出 0**（`build/check-869-c1.log`）；整链 `test`、其它特性档、Miri/fuzz、多核压力与真机仍未验证；阶段 C 余项（kill 走信号、EINTR、SIGCHLD/wait、作业控制、嵌套、Core）未做。

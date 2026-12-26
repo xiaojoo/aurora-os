@@ -938,6 +938,11 @@ const SIG_MAGIC: u64 = 0x5149_4746_5241_4D45; // "QIGFRAME"
 /// 待处理位里取最低一位。被屏蔽的信号留在 pending 里不取走、不计数；解除屏蔽后的
 /// 下一次返回路径再投递。没有可投递的信号时返回 false，frame 原样不动。
 ///
+/// **默认动作表（ADR-869）**：没有 handler（或取走后 handler 被清 0）时按
+/// `sigdefault::default_action` 执行：`Ignore` 消费并计 `IGNORED`；`Terminate`/`Core`
+/// 按 `exit_code(signo)` 终止当前任务（`park_fields`，不回到用户态）；`Stop`/`Continue`
+/// 本片无作业控制，计 `DROPPED` 丢弃。
+///
 /// ## 调用前提（由 `trap.rs` 保证）
 ///
 /// 1. 来自 ring3（内核任务没有信号）；
@@ -949,6 +954,7 @@ const SIG_MAGIC: u64 = 0x5149_4746_5241_4D45; // "QIGFRAME"
 /// 压栈失败（用户栈不可写）⇒ **丢弃这个信号 + 计数 + 返回 false**，任务继续跑。
 /// 不杀任务：投递失败是内核这边的条件不满足，不是这个任务做错了什么。
 pub fn deliver(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> bool {
+    use crate::sched::sigdefault::{Action, default_action, exit_code};
     let task = crate::sched::current_id();
     if task >= crate::sched::MAX_TASKS_TOTAL {
         return false;
@@ -963,9 +969,21 @@ pub fn deliver(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> bool {
     }
     let handler = crate::sched::signal::handler_of(task, signo);
     if handler == 0 {
-        // 取走之后 handler 没了（并发 sigaction(0)）⇒ 丢掉，不投递
-        crate::sched::signal::note_dropped();
-        return false;
+        match default_action(signo) {
+            Some(Action::Ignore) => {
+                crate::sched::signal::note_default_ignored();
+                return false;
+            }
+            Some(Action::Terminate) | Some(Action::Core) => {
+                crate::sched::signal::note_default_terminated();
+                park_fields(&mut frame.rip, &mut frame.rflags, exit_code(signo));
+                return true;
+            }
+            Some(Action::Stop) | Some(Action::Continue) | None => {
+                crate::sched::signal::note_dropped();
+                return false;
+            }
+        }
     }
     // 用户栈顶：从 frame.rsp 往下压。先按 16 字节对齐（SysV ABI 的调用约定），
     // 再留出 frame + 魔数的空间。
@@ -3757,12 +3775,11 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
                     match pipe::write(id, end, &buf[..want]) {
                         Ok(pipe::WriteOutcome::Written(n)) => return n as u64,
                         Ok(pipe::WriteOutcome::Broken) => {
+                            // ADR-869：SIGPIPE 统一走信号生成；有无 handler 由默认动作表分流
+                            // （有 handler 投递；无 handler 在本次 syscall 返回 ring3 时按
+                            // 默认终止动作退出 128+13=141），不再在这里直接 kill。
                             let task = crate::sched::current_id();
-                            if crate::sched::signal::handler_of(task, 13) != 0 {
-                                crate::sched::signal::raise(task, 13);
-                            } else {
-                                crate::sched::kill_current_code(141);
-                            }
+                            let _ = crate::sched::signal::raise(task, 13);
                             return E_PIPE;
                         }
                         Ok(pipe::WriteOutcome::Full) => {
@@ -6427,8 +6444,17 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
 /// 新的未验证状态；跳进一条内核拥有的 `jmp .` 什么都做不了，只等下一次抢占换下去。
 /// `rsp/cs/ss` 保持故障帧原样：那是这个任务自己的用户栈与选择子。论证与现场见 ADR-028。
 pub fn park_current(frame: &mut crate::arch::x86_64::trap::TrapFrame) {
+    park_fields(&mut frame.rip, &mut frame.rflags, 1);
+}
+
+/// 按指定退出码终止当前用户任务并把出口 rip 指到内核落脚页（ADR-869）。
+///
+/// 与 `park_current` 同一条收尾链，差别只在 `kill_current_code(code)`：
+/// 默认终止动作传 `128+signo`，故障杀任务仍传 1，二者都增 `KILLS` 并立重调度牌。
+/// 只拿 `rip/rflags` 两个字段是为了不新增 `arch` 类型路径站点（门禁棘轮）。
+fn park_fields(rip: &mut u64, rflags: &mut u64, code: u32) {
     KILLS.fetch_add(1, Ordering::Relaxed);
-    crate::sched::kill_current();
+    crate::sched::kill_current_code(code);
     crate::sched::mark_need(crate::arch::x86_64::cpu::self_slot());
     let tramp = match TRAMP.load(Ordering::Acquire) {
         0 => {
@@ -6436,19 +6462,19 @@ pub fn park_current(frame: &mut crate::arch::x86_64::trap::TrapFrame) {
             // 都先建它，所以这一刻只能是内核自己的不变量破了。按原样返回会把整机拖进
             // 故障风暴（那就是 §9.2 说的"一个用户的错变成整台机器的错"），
             // 所以宁可在这里停机并说清楚缺的是哪一格。
-            crate::log_fatal!("user: kill 没有落脚页（trampoline 没建起来）rip={:#x}", frame.rip);
+            crate::log_fatal!("user: kill 没有落脚页（trampoline 没建起来）rip={:#x}", *rip);
             crate::exit::finish(crate::exit::Code::ExceptionFatal);
             #[allow(unreachable_code)]
             return;
         }
         t => t,
     };
-    frame.rip = tramp;
+    *rip = tramp;
     // **IF 由 CPU 的窗口决定，不是由这张帧自己决定**（ADR-021），而这条出口走的是
     // 异常桩的 `iretq`，**不经过 `if_patch`**——所以这里必须自己按 `CPU_IF` 写对。
     // 写错的下场是实测过的：留给用户态 IF=0，那个被标结束的任务就在 `jmp .` 里关着中断
     // 死转，本 CPU 再也没有 tick，启动上下文永远回不来（整机判成"挂死"，一条读数都拿不到）。
-    frame.rflags = if crate::arch::x86_64::apic::interrupts_enabled(crate::arch::x86_64::cpu::self_slot()) {
+    *rflags = if crate::arch::x86_64::apic::interrupts_enabled(crate::arch::x86_64::cpu::self_slot()) {
         0x2 | RFLAGS_IF
     } else {
         0x2

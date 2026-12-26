@@ -380,12 +380,22 @@ status = "部分落地"
 module_id = "sched"
 owner = "sched"
 layer = "service"
-source_modules = ["sched", "sched/proc", "sched/user", "sched/elf", "sched/signal"]
+source_modules = ["sched", "sched/proc", "sched/user", "sched/elf", "sched/signal", "sched/sigdefault"]
 public_api = [
   "sched::record_exit_code",
   "user::exec_verify_counters",
   "user::deliver",
   "signal::NSIG",
+  # ADR-869：Linux 1..=32 默认动作表与无 handler 分流计数。
+  "sigdefault::Action",
+  "sigdefault::NSIG",
+  "sigdefault::default_action",
+  "sigdefault::is_uncatchable",
+  "sigdefault::exit_code",
+  "signal::default_ignored",
+  "signal::default_terminated",
+  "signal::note_default_ignored",
+  "signal::note_default_terminated",
   # ADR-860：信号表启动期动态初始化（main::stage_memory 调用）。
   "signal::init",
   "signal::table_bytes",

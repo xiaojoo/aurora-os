@@ -465,7 +465,7 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
 | 64 | `SYS_MMAP` | `rdi`=长度、`rsi`=flags（bit0 可写）、`rdx`=建议 VA（今天只收 0） | 页对齐 VA | -1/-4/-6/-15 |
 | 65 | `SYS_MUNMAP` | `rdi`=VA（**不收长度**） | `0` | -1/-8 |
 | 66 | `SYS_MPROTECT` | `rdi`=VA、`rsi`=长度、`rdx`=flags | 改到的页数 | -1/-8/-15 |
-| 67 | `SYS_SIGACTION` | `rdi`=signo（1..32）、`rsi`=handler、`rdx`=flags（今天只收 0） | 旧 handler | -1/-15 |
+| 67 | `SYS_SIGACTION` | `rdi`=signo（1..32）、`rsi`=handler、`rdx`=flags（今天只收 0） | 旧 handler（9/19 不可捕获，拒） | -1/-15 |
 | 68 | `SYS_SIGRETURN` | 无 | `0` | -2/-1 |
 | 69 | `SYS_SIGMASK` | `rdi`=how（今天只收 0）、`rsi`=mask | 旧 mask（屏蔽字自 ADR-858 起在投递路径生效） | -15 |
 | 70 | `SYS_FS_CREATE` | `rdi`=路径、`rsi`=路径长 | `0`（**不返回句柄**） | -1/-3/-6/-15 |
@@ -485,8 +485,12 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
 **今天不做、而且不假装做了的：**
 
 - `mmap` 只支持匿名（文件/VMO 映射走 14 号）；只接受整段 `munmap`/`mprotect`；
-- 信号**不嵌套**（`active != 0` 时不投递）；`SIGKILL` 不可捕获——kill 仍走 18/29 号的直接杀路径，
-  **不经过信号**；没有 `EINTR`；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
+- 信号**不嵌套**（`active != 0` 时不投递）；`SIGKILL`(9)/`SIGSTOP`(19) 不可捕获（`sigaction` 拒绝、
+  `handler_of` 恒 0，ADR-869 C1）；**默认动作表**自 ADR-869 C1 起生效：无 handler 的 Ignore 信号（17/23/28）
+  立即消费并计 `IGNORED`，Terminate/Core 信号入 pending 并在 ring3 返回点按 `128+signo` 终止当前任务，
+  Stop/Continue（含 SIGSTOP/SIGCONT）本片无作业控制仍按 `DROPPED` 丢弃；断管写统一 `raise(13)` 后返回
+  `E_PIPE`（无 handler 时默认终止 141）；`kill` 仍走 18/29 号的直接杀路径，**不经过信号**，属阶段 C
+  下一片；没有 `EINTR`；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
   留在 pending、解除屏蔽后再投，`SIGKILL`/`SIGSTOP` 两位不受屏蔽字影响；`how` 仍只收 0
   （`SIG_BLOCK`/`SIG_UNBLOCK` 未做）；
 - `create` 只建**空文件**（size 0、首簇 0），不分配簇；只收 8.3 短名；只写可写卷根目录；
