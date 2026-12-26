@@ -103,3 +103,7 @@ C1–C4 已把默认动作表、18/29 `kill` 走 `SIGKILL`、普通信号唤醒�
 ## 补记（2026-12-27，ADR-876——阶段 C 第七片 C7）
 
 本 ADR 未决第 1 条中的真实作业控制已由 ADR-876 落地最小信号层状态机：默认 Stop 停进 `Blocked(STOP_TOKEN)`、SIGCONT 清 Stop 位并唤醒停止态目标；停止态任务遇到默认致命动作（含 SIGKILL）仍由 `wake_blocked_task` 放回 `Runnable`，用户任务在 ring3 返回点由本 ADR 的 `deliver` 9 号前置消费立即终止不变；普通信号在 handler-active 时仍不嵌套。18/29 约 3 秒超时兜底、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码与多线程目标选择仍未做。详见 ADR-876。
+
+## 补记（2026-12-27，ADR-877——阶段 C 第八片 C8）
+
+本 ADR 中「普通信号在 handler-active 时不嵌套」自 ADR-877 C8 起被取代：`user::deliver` 移除 `active_of != 0` 早退，允许普通信号嵌套投递（224 B v2 帧内嵌保存每层 active/mask，`sigreturn` 恢复）；`SIGKILL` 9 号位仍排在最前，由 `take_kill_pending` 原子消费并立即按 `exit_code(9)=137` 终止，不因嵌套或低号普通信号 pending 而改变，18/29 约 3 秒超时兜底仍只留给无法返回 ring3 的异常路径。仍不做 Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程目标精确选择与完整 `siginfo_t`/`ucontext_t`/`SA_RESTORER`；详见 ADR-877。

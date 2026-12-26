@@ -23,8 +23,12 @@
 //! 现在是 `init(cap, va)` 从 PMM 申请的连续清零页（`crate::dyntable::BootTable`，
 //! ADR-861 起该框架提升为 crate 根环外叶模块），`cap` 由 `main.rs::stage_memory`
 //! 传入 `sched::MAX_TASKS_TOTAL`——数字只有一个来源。
-//! 布局是 SoA：`pending`/`active`/`mask` 各 `cap × AtomicU32`，`handlers` 是
-//! `cap × NSIG × AtomicU64`；信号路径在 IRQ 上下文里跑，**引导后不再分配**。
+//! 布局是 SoA：`pending`/`active`/`mask`/`alt_flags` 四个 `cap × AtomicU32` 头，
+//! 随后 `sig_flags`（`cap × NSIG × AtomicU32`，per-signal `sigaction` flags）、
+//! `alt_sp`/`alt_size`（各 `cap × AtomicU64`）与 `handlers`（`cap × NSIG × AtomicU64`）；
+//! 信号路径在 IRQ 上下文里跑，**引导后不再分配**。ADR-877 起支持信号嵌套与
+//! `sigaltstack`：`active` 仍存当前最内层信号号，嵌套链由用户栈信号帧内嵌
+//! `saved_active`/`saved_mask` 恢复；备用栈按任务保存并在 `clear_task` 清空。
 //!
 //! ## 今天**不做**的（如实写）
 //!
@@ -60,6 +64,17 @@ pub const NSIG: u32 = 32;
 /// 子进程收工通知（ADR-873）：Linux x86-64 的 SIGCHLD=17，默认动作 Ignore。
 pub const SIGCHLD: u32 = 17;
 
+/// `sigaction` flags（ADR-877，取 Linux x86-64 数值）：只有这两个位被实现，
+/// 其余位在 `sys_sigaction` 明确回 `-15`。
+pub const SA_ONSTACK: u32 = 0x0800_0000;
+pub const SA_NODEFER: u32 = 0x4000_0000;
+
+/// `sigaltstack` 的 `stack_t.ss_flags`（ADR-877，Linux x86-64 数值）。
+pub const SS_ONSTACK: u32 = 1;
+pub const SS_DISABLE: u32 = 2;
+/// 备用信号栈最小字节数（Linux x86-64 内核固定值；ADR-877 不做动态 sysconf）。
+pub const MINSIGSTKSZ: u64 = 2048;
+
 /// 一次 `sigaction` 注册的 handler。`0` = 未注册（默认动作）。
 ///
 /// 存成 `u64` 而不是函数指针：用户态地址，内核**不校验也不解引用**它——
@@ -69,11 +84,11 @@ type Handler = u64;
 
 /// 每个任务一份信号状态（ADR-860：由静态表改为启动期动态表）。
 ///
-/// 布局（容量 `cap = TASK_SLOTS`，单位字节）：
-/// - `pending`: `cap × AtomicU32` @ 偏移 `0`
-/// - `active`:  `cap × AtomicU32` @ 偏移 `cap * 4`
-/// - `mask`:    `cap × AtomicU32` @ 偏移 `cap * 8`
-/// - `handlers`: `cap × NSIG × AtomicU64` @ 偏移 `align8(cap * 12)`
+/// 布局（容量 `cap = TASK_SLOTS`，单位字节；ADR-877 扩表）：
+/// - `pending`/`active`/`mask`/`alt_flags`: 4 个 `cap × AtomicU32` 头；
+/// - `sig_flags`: `cap × NSIG × AtomicU32`；
+/// - `alt_sp`/`alt_size`: 各 `cap × AtomicU64`；
+/// - `handlers`: `cap × NSIG × AtomicU64`。
 ///
 /// 原来是一个 `SigState` 结构体的静态数组（pending/handlers/mask/active 内联），
 /// 改成 SoA 后 `pending`/`mask` 的 CAS 循环只碰 4 字节单元，不会与 handler 槽共用缓存行。
@@ -84,20 +99,35 @@ static TASK_SLOTS: AtomicUsize = AtomicUsize::new(0);
 
 /// 每个任务的 handler 区字节数：`NSIG × 8`。
 const HANDLER_BYTES: usize = (NSIG as usize) * 8;
+/// 每个任务的 per-signal flags 区字节数：`NSIG × 4`。
+const SIGFLAG_BYTES: usize = (NSIG as usize) * 4;
 
-const fn align8(n: usize) -> usize {
-    (n + 7) & !7
+/// 表布局：`(sig_flags 偏移, alt_sp 偏移, alt_size 偏移, handlers 偏移, 总字节数)`。
+///
+/// 布局（`cap = TASK_SLOTS`，单位字节）：
+/// - `pending`@0、`active`@`cap*4`、`mask`@`cap*8`、`alt_flags`@`cap*12`（4 个 u32 头）
+/// - `sig_flags`: `cap × NSIG × AtomicU32` @ `cap*16`
+/// - `alt_sp` / `alt_size`: 各 `cap × AtomicU64` @ `align8(cap*16 + cap*NSIG*4)`
+/// - `handlers`: `cap × NSIG × AtomicU64` @ `alt_size` 之后
+fn layout_offsets(cap: usize) -> Option<(usize, usize, usize, usize, usize)> {
+    if cap == 0 {
+        return None;
+    }
+    let headers = cap.checked_mul(4 * 4)?;
+    let sig_flags = cap.checked_mul(SIGFLAG_BYTES)?;
+    let after_flags = headers.checked_add(sig_flags)?;
+    let alt_sp_off = after_flags.checked_add(7)? & !7;
+    let alt_len = cap.checked_mul(8)?;
+    let alt_size_off = alt_sp_off.checked_add(alt_len)?;
+    let handlers_off = alt_size_off.checked_add(alt_len)?;
+    let handlers = cap.checked_mul(HANDLER_BYTES)?;
+    let total = handlers_off.checked_add(handlers)?;
+    Some((headers, alt_sp_off, alt_size_off, handlers_off, total))
 }
 
 /// 给定容量所需的表字节数；`0` 或溢出返回 `None`。
 fn layout_bytes(cap: usize) -> Option<usize> {
-    if cap == 0 {
-        return None;
-    }
-    let headers = cap.checked_mul(3 * 4)?;
-    let handlers_off = headers.checked_add(7)? & !7;
-    let handlers = cap.checked_mul(HANDLER_BYTES)?;
-    handlers_off.checked_add(handlers)
+    layout_offsets(cap).map(|x| x.4)
 }
 
 /// 给定容量的信号表所占字节数（`None` = 容量 0 或溢出）。
@@ -160,12 +190,44 @@ fn mask_at(task: usize) -> Option<&'static AtomicU32> {
     }
     SIG.u32s(cap * 8, cap).get(task)
 }
+fn alt_flags_at(task: usize) -> Option<&'static AtomicU32> {
+    let cap = slots();
+    if task >= cap {
+        return None;
+    }
+    SIG.u32s(cap * 12, cap).get(task)
+}
+fn sig_flags_at(task: usize, idx: usize) -> Option<&'static AtomicU32> {
+    let cap = slots();
+    if task >= cap || idx >= NSIG as usize {
+        return None;
+    }
+    let (off, _, _, _, _) = layout_offsets(cap)?;
+    SIG.u32s(off, cap * NSIG as usize)
+        .get(task * NSIG as usize + idx)
+}
+fn alt_sp_at(task: usize) -> Option<&'static AtomicU64> {
+    let cap = slots();
+    if task >= cap {
+        return None;
+    }
+    let (_, off, _, _, _) = layout_offsets(cap)?;
+    SIG.u64s(off, cap).get(task)
+}
+fn alt_size_at(task: usize) -> Option<&'static AtomicU64> {
+    let cap = slots();
+    if task >= cap {
+        return None;
+    }
+    let (_, _, off, _, _) = layout_offsets(cap)?;
+    SIG.u64s(off, cap).get(task)
+}
 fn handler_at(task: usize, idx: usize) -> Option<&'static AtomicU64> {
     let cap = slots();
     if task >= cap || idx >= NSIG as usize {
         return None;
     }
-    let off = align8(cap * 3 * 4);
+    let (_, _, _, off, _) = layout_offsets(cap)?;
     SIG.u64s(off, cap * NSIG as usize)
         .get(task * NSIG as usize + idx)
 }
@@ -207,16 +269,32 @@ pub fn returned() -> u64 {
     RETURNED.load(Ordering::Relaxed)
 }
 
-/// 注册 handler。`handler == 0` 表示「恢复默认动作」。
+/// 注册 handler（兼容入口，`flags = 0`）。`handler == 0` 表示「恢复默认动作」。
 ///
 /// 返回旧 handler（0 = 之前没注册）。`signo` 越界、任务槽越界或
 /// `SIGKILL`/`SIGSTOP`（不可捕获）返回 `None`。
 pub fn sigaction(task: usize, signo: u32, handler: Handler) -> Option<Handler> {
+    sigaction_ex(task, signo, handler, 0).map(|(old, _)| old)
+}
+
+/// ADR-877：注册 handler 并保存 per-signal flags；返回旧 `(handler, flags)`。
+/// `handler == 0` 时 flags 一并清 0；flags 合法性（只允许 `SA_ONSTACK|SA_NODEFER`）
+/// 由调用方（`sys_sigaction`）把关，这里按原值存但不解释高位。
+pub fn sigaction_ex(
+    task: usize,
+    signo: u32,
+    handler: Handler,
+    flags: u32,
+) -> Option<(Handler, u32)> {
     if signo == 0 || signo > NSIG || crate::sched::sigdefault::is_uncatchable(signo) {
         return None;
     }
-    let slot = handler_at(task, (signo - 1) as usize)?;
-    Some(slot.swap(handler, Ordering::AcqRel))
+    let idx = (signo - 1) as usize;
+    let slot = handler_at(task, idx)?;
+    let fslot = sig_flags_at(task, idx)?;
+    let old_handler = slot.swap(handler, Ordering::AcqRel);
+    let old_flags = fslot.swap(if handler == 0 { 0 } else { flags }, Ordering::AcqRel);
+    Some((old_handler, old_flags))
 }
 
 /// 读一个任务已注册的 handler（0 = 没注册或该信号不可捕获）。
@@ -227,6 +305,56 @@ pub fn handler_of(task: usize, signo: u32) -> Handler {
     handler_at(task, (signo - 1) as usize)
         .map(|h| h.load(Ordering::Acquire))
         .unwrap_or(0)
+}
+
+/// ADR-877：读一个任务某号信号注册时保存的 flags（无 handler/越界/不可捕获为 0）。
+pub fn flags_of(task: usize, signo: u32) -> u32 {
+    if signo == 0 || signo > NSIG || crate::sched::sigdefault::is_uncatchable(signo) {
+        return 0;
+    }
+    sig_flags_at(task, (signo - 1) as usize)
+        .map(|f| f.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// ADR-877：读一个任务的备用信号栈配置 `(ss_sp, ss_size, flags)`。
+/// 未设置/已禁用时返回 `(0, 0, SS_DISABLE)`；启用时 flags 为 0（`SS_ONSTACK`
+/// 由调用方结合当前用户 rsp 计算）。
+pub fn altstack_of(task: usize) -> (u64, u64, u32) {
+    let Some(f) = alt_flags_at(task) else {
+        return (0, 0, SS_DISABLE);
+    };
+    let flags = f.load(Ordering::Acquire);
+    if flags & SS_DISABLE != 0 {
+        return (0, 0, SS_DISABLE);
+    }
+    let sp = alt_sp_at(task).map(|s| s.load(Ordering::Acquire)).unwrap_or(0);
+    let size = alt_size_at(task).map(|s| s.load(Ordering::Acquire)).unwrap_or(0);
+    if sp == 0 || size == 0 {
+        return (0, 0, SS_DISABLE);
+    }
+    (sp, size, 0)
+}
+
+/// ADR-877：设置/禁用任务的备用信号栈。`flags` 只看 `SS_DISABLE` 位：
+/// 非禁用位（0）要求 `sp != 0 && size != 0`，否则按禁用写（清零 sp/size 与偏移）。
+/// 形状/最小尺寸/溢出校验由调用方（`sys_sigaltstack`）在调用前完成。
+pub fn set_altstack(task: usize, sp: u64, size: u64, flags: u32) -> bool {
+    let (Some(f), Some(sp_slot), Some(size_slot)) =
+        (alt_flags_at(task), alt_sp_at(task), alt_size_at(task))
+    else {
+        return false;
+    };
+    if flags & SS_DISABLE != 0 || sp == 0 || size == 0 {
+        sp_slot.store(0, Ordering::Release);
+        size_slot.store(0, Ordering::Release);
+        f.store(SS_DISABLE, Ordering::Release);
+    } else {
+        sp_slot.store(sp, Ordering::Release);
+        size_slot.store(size, Ordering::Release);
+        f.store(0, Ordering::Release);
+    }
+    true
 }
 
 /// 会触发默认 Stop 的四路信号位（ADR-876）：`SIGSTOP`(19)、`SIGTSTP`(20)、
@@ -417,14 +545,36 @@ pub fn clear_task(task: usize) {
     if let Some(m) = mask_at(task) {
         m.store(0, Ordering::Release);
     }
-    let row = task * NSIG as usize;
-    for h in SIG
-        .u64s(align8(cap * 3 * 4), cap * NSIG as usize)
-        .iter()
-        .skip(row)
-        .take(NSIG as usize)
-    {
-        h.store(0, Ordering::Release);
+    if let Some(a) = alt_flags_at(task) {
+        a.store(SS_DISABLE, Ordering::Release);
+    }
+    if let Some(s) = alt_sp_at(task) {
+        s.store(0, Ordering::Release);
+    }
+    if let Some(s) = alt_size_at(task) {
+        s.store(0, Ordering::Release);
+    }
+    if let Some((flags_off, _, _, _, _)) = layout_offsets(cap) {
+        let row = task * NSIG as usize;
+        for f in SIG
+            .u32s(flags_off, cap * NSIG as usize)
+            .iter()
+            .skip(row)
+            .take(NSIG as usize)
+        {
+            f.store(0, Ordering::Release);
+        }
+    }
+    if let Some((_, _, _, handlers_off, _)) = layout_offsets(cap) {
+        let row = task * NSIG as usize;
+        for h in SIG
+            .u64s(handlers_off, cap * NSIG as usize)
+            .iter()
+            .skip(row)
+            .take(NSIG as usize)
+        {
+            h.store(0, Ordering::Release);
+        }
     }
 }
 

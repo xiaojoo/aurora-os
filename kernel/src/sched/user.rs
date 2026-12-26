@@ -288,19 +288,22 @@ pub const SYS_FD_WRITE: u64 = 77;
 /// 67：`sigaction` —— 注册信号处理函数。`rdi`=signo、`rsi`=handler、`rdx`=flags → 旧 handler。
 ///
 /// `handler == 0` 表示恢复默认动作。`signo` 范围 1..=32（`signal::NSIG`）。
-/// **flags 今天只接受 0**：`SA_RESTART`/`SA_NODEFER` 等语义都没有实现，
-/// 接受非 0 却不做事等于撒谎。
+/// **flags 自 ADR-877 起只接受 `SA_ONSTACK | SA_NODEFER`**，其它位明确回 `-15`；
+/// 不接受未实现的 `SA_RESTART` 等语义。
 pub const SYS_SIGACTION: u64 = 67;
 /// 68：`sigreturn` —— 从信号处理函数返回，恢复被中断的上下文。无参数 → 0。
 ///
-/// 它读的是**用户栈顶那份 `TrapFrame`**（投递时压的），读回来整份覆盖当前 frame，
-/// 于是 `iretq` 自然回到被中断的那条指令。
+/// 它读的是**用户栈顶那份信号帧**（投递时压的），校验双魔数后整份覆盖当前 frame，
+/// 并恢复进入 handler 前保存的 active/mask（ADR-877），于是 `iretq` 自然回到被中断的指令。
 pub const SYS_SIGRETURN: u64 = 68;
 /// 69：`sigmask` —— 设置信号屏蔽字。`rdi`=how、`rsi`=mask → 旧 mask。
 ///
-/// **今天只存不用**（见 `signal` 模块头）：屏蔽字被记下来，但投递时不查它。
-/// 这一点写在 ABI 文档里，不假装它生效。
+/// `how` 仍只收 0（`SIG_SETMASK` 语义）；屏蔽字自 ADR-858 起在投递路径生效。
 pub const SYS_SIGMASK: u64 = 69;
+/// 100：`sigaltstack` —— 设置/查询备用信号栈（ADR-877）。
+/// `rdi`=`const stack_t *ss`（可空）、`rsi`=`stack_t *old_ss`（可空）→ 0。
+/// `stack_t` 按 Linux x86-64 布局 24 字节：`ss_sp`@0、`ss_flags`@8、`ss_size`@16。
+pub const SYS_SIGALTSTACK: u64 = 100;
 
 /// 62–63：**保留，不分配**。留给下一个未预见的族。
 ///
@@ -943,6 +946,15 @@ fn sys_file_append(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 /// 而不是「读回来什么都信」。没有它，一个野 rsp 会让内核按垃圾值 `iretq`——
 /// 那是把用户态的错误变成内核的任意跳转。
 const SIG_MAGIC: u64 = 0x5149_4746_5241_4D45; // "QIGFRAME"
+/// ADR-877 v2 信号帧第二魔数（防止把无元数据的旧帧/野数据当新帧恢复）。
+const SIG_META_MAGIC: u64 = 0x5149_4746_4D45_5441; // "QIGFMETA"
+/// 信号帧 v2 总字节数：`TrapFrame`(184)+`SIG_MAGIC`(8)+`SIG_META_MAGIC`(8)
+/// +`saved_active`(8)+`saved_mask`(8)+`frame_flags`(8) = 224（16 字节对齐）。
+const SIG_FRAME_TOTAL: u64 = 224;
+/// v2 帧 `frame_flags` 的 bit0：本帧压在备用信号栈上。
+const SIGFRAME_ON_ALT: u64 = 1;
+/// 旧代码/测试与 `TrapFrame` 真实尺寸对账用；变化必须显式拒而不是静默读错。
+const SIG_TRAPFRAME_BYTES: u64 = 184;
 
 /// 在 ring3 返回路径上投递一个待处理信号。**返回 true = 已经改好 frame，直接 iretq**。
 ///
@@ -956,48 +968,57 @@ const SIG_MAGIC: u64 = 0x5149_4746_5241_4D45; // "QIGFRAME"
 /// 停进 `Blocked(STOP_TOKEN)` 并计 `STOPPED`、返回 true（由紧随其后的 `preempt_point` 换出）；
 /// `Continue` 消费并计 `CONTINUED`（SIGCONT 的继续语义已在 `raise` 完成）。
 ///
+/// ## 信号嵌套与备用栈（ADR-877）
+///
+/// 普通信号不再因为 `active_of != 0` 早退：handler 内可再投递未屏蔽信号。每层信号帧
+/// 是 224 字节 v2 帧（见上方常量），内嵌进入 handler 前的 `saved_active` 与
+/// `saved_mask`；`sigreturn` 用它们恢复嵌套链。没有 `SA_NODEFER` 时投递自动把当前
+/// 信号位并入 mask；有 `SA_ONSTACK` 且备用栈已启用、当前 rsp 不在备用栈内时，把帧压到
+/// 备用栈顶部（已在备用栈上则沿当前 rsp 向下，不覆盖外层帧）。
+///
 /// ## 调用前提（由 `trap.rs` 保证）
 ///
-/// 1. 来自 ring3（内核任务没有信号）；
-/// 2. 当前不在信号 handler 里（`active == 0`）——**不嵌套**。唯一例外是
-///    `SIGKILL`(9)：ADR-874 起 handler-active 时也先取走 9 号位并按默认动作终止，
-///    不依赖 18/29 的超时兜底。
+/// 来自 ring3（内核任务没有信号）。`SIGKILL`(9) 仍在最前面单独消费：ADR-874 起
+/// handler-active 时也立即按默认动作终止，不依赖 18/29 的超时兜底。
 ///
 /// ## 失败处置
 ///
-/// 压栈失败（用户栈不可写）⇒ **丢弃这个信号 + 计数 + 返回 false**，任务继续跑。
-/// 不杀任务：投递失败是内核这边的条件不满足，不是这个任务做错了什么。
+/// 栈空间不足或压栈失败（普通栈/备用栈不可写）⇒ **丢弃这个信号 + 计数 + 返回 false**，
+/// frame 与 mask/active 原样不动，任务继续跑。不杀任务：投递失败是内核这边的条件
+/// 不满足，不是这个任务做错了什么。
 pub fn deliver(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> bool {
     use crate::sched::sigdefault::{Action, default_action, exit_code};
+    use crate::sched::signal::{
+        SA_NODEFER, SA_ONSTACK, SS_DISABLE, active_of, altstack_of, flags_of, handler_of,
+        mask_of, note_default_ignored, note_default_terminated, note_delivered, note_dropped,
+        note_stopped, note_continued, set_active, set_mask, take_kill_pending,
+        take_pending,
+    };
     let task = crate::sched::current_id();
     if task >= crate::sched::MAX_TASKS_TOTAL {
         return false;
     }
-    // ADR-874：SIGKILL 不可捕获、不可屏蔽，且不受信号嵌套禁令限制。
-    // 必须排在 `active_of` 早退与普通 `take_pending` 之前：handler 里挂着 9 号时
-    // 立即按默认动作终止（128+9），不能等 18/29 的约 3 秒超时兜底，也不能先取低号普通信号。
-    if crate::sched::signal::take_kill_pending(task) {
-        crate::sched::signal::note_default_terminated();
+    // ADR-874：SIGKILL 不可捕获、不可屏蔽，且不受信号嵌套限制。
+    // 必须排在普通 `take_pending` 之前：handler 里挂着 9 号时立即按默认动作终止
+    // （128+9），不能等 18/29 的约 3 秒超时兜底，也不能先取低号普通信号。
+    if take_kill_pending(task) {
+        note_default_terminated();
         park_fields(&mut frame.rip, &mut frame.rflags, exit_code(9));
         return true;
     }
-    // 已经在 handler 里就不嵌套（SIGKILL 已在上面单独放行）
-    if crate::sched::signal::active_of(task) != 0 {
-        return false;
-    }
-    let signo = crate::sched::signal::take_pending(task);
+    let signo = take_pending(task);
     if signo == 0 {
         return false;
     }
-    let handler = crate::sched::signal::handler_of(task, signo);
+    let handler = handler_of(task, signo);
     if handler == 0 {
         match default_action(signo) {
             Some(Action::Ignore) => {
-                crate::sched::signal::note_default_ignored();
+                note_default_ignored();
                 return false;
             }
             Some(Action::Terminate) | Some(Action::Core) => {
-                crate::sched::signal::note_default_terminated();
+                note_default_terminated();
                 park_fields(&mut frame.rip, &mut frame.rflags, exit_code(signo));
                 return true;
             }
@@ -1006,57 +1027,97 @@ pub fn deliver(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> bool {
                 // `trap.rs` 紧接着调用 `preempt_point`，当次异常出口就会换出，
                 // 被 SIGCONT 唤醒后从保存的同一帧继续返回用户态。
                 if crate::sched::stop_current() {
-                    crate::sched::signal::note_stopped();
+                    note_stopped();
                     return true;
                 }
-                crate::sched::signal::note_dropped();
+                note_dropped();
                 return false;
             }
             Some(Action::Continue) => {
-                crate::sched::signal::note_continued();
+                note_continued();
                 return false;
             }
             None => {
-                crate::sched::signal::note_dropped();
+                note_dropped();
                 return false;
             }
         }
     }
-    // 用户栈顶：从 frame.rsp 往下压。先按 16 字节对齐（SysV ABI 的调用约定），
-    // 再留出 frame + 魔数的空间。
     let frame_bytes = core::mem::size_of::<crate::arch::x86_64::trap::TrapFrame>() as u64;
-    let need = frame_bytes + 8;
-    let mut sp = frame.rsp & !0xF;
-    if sp < need + 64 {
-        // 栈顶太低（几乎没空间）：丢掉，不去赌它够
-        crate::sched::signal::note_dropped();
+    if frame_bytes != SIG_TRAPFRAME_BYTES {
+        note_dropped();
         return false;
     }
-    sp -= need;
-    // 压：整份 frame 在最前面，魔数在最后
+    let flags = flags_of(task, signo);
+    let (alt_sp, alt_size, alt_cfg_flags) = altstack_of(task);
+    let alt_enabled = alt_cfg_flags & SS_DISABLE == 0 && alt_size != 0 && alt_sp != 0;
+    let alt_end = if alt_enabled { alt_sp.checked_add(alt_size) } else { None };
+    let on_alt_now = matches!(alt_end, Some(end) if frame.rsp >= alt_sp && frame.rsp < end);
+    let use_alt = flags & SA_ONSTACK != 0 && alt_enabled && !on_alt_now;
+    let (sp, on_alt) = if use_alt {
+        let Some(top_raw) = alt_end else {
+            note_dropped();
+            return false;
+        };
+        let top = top_raw & !0xF;
+        let Some(sp) = top.checked_sub(SIG_FRAME_TOTAL) else {
+            note_dropped();
+            return false;
+        };
+        if sp < alt_sp {
+            note_dropped();
+            return false;
+        }
+        (sp, true)
+    } else {
+        let sp0 = frame.rsp & !0xF;
+        if sp0 < SIG_FRAME_TOTAL + 64 {
+            note_dropped();
+            return false;
+        }
+        (sp0 - SIG_FRAME_TOTAL, false)
+    };
+    let old_active = active_of(task) as u64;
+    let old_mask = mask_of(task) as u64;
+    let frame_flags = if on_alt { SIGFRAME_ON_ALT } else { 0 };
+    // 先写整份 v2 帧（184 B TrapFrame + 5 个 u64）；任一步失败都按丢信号处理，
+    // 不改 mask/active/frame。
     // SAFETY: `frame` 是栈上真实的 TrapFrame；`copy_to_user` 做指针校验与映射检查，
     // 失败会返回 Err 而不是越界写。这里按字节切片读它——它全是 u64，没有填充。
     let raw = unsafe {
         core::slice::from_raw_parts(frame as *const _ as *const u8, frame_bytes as usize)
     };
     if copy_to_user(raw, sp).is_err() {
-        crate::sched::signal::note_dropped();
+        note_dropped();
         return false;
     }
-    if copy_to_user(&SIG_MAGIC.to_le_bytes(), sp + frame_bytes).is_err() {
-        crate::sched::signal::note_dropped();
-        return false;
+    let meta = [
+        (frame_bytes, SIG_MAGIC),
+        (frame_bytes + 8, SIG_META_MAGIC),
+        (frame_bytes + 16, old_active),
+        (frame_bytes + 24, old_mask),
+        (frame_bytes + 32, frame_flags),
+    ];
+    for (off, val) in meta {
+        if copy_to_user(&val.to_le_bytes(), sp + off).is_err() {
+            note_dropped();
+            return false;
+        }
+    }
+    // 自动屏蔽当前信号（SA_NODEFER 除外）；saved_mask 已在帧里留存，sigreturn 恢复。
+    if flags & SA_NODEFER == 0 {
+        set_mask(task, (old_mask as u32) | (1u32 << (signo - 1)));
     }
     // 改 frame：rip 跳 handler、rsp 指到信号帧、rdi 传信号号（handler(signo) 的形状）
     frame.rip = handler;
     frame.rsp = sp;
     frame.rdi = signo as u64;
-    crate::sched::signal::set_active(task, signo);
-    crate::sched::signal::note_delivered();
+    set_active(task, signo);
+    note_delivered();
     true
 }
 
-/// 67：注册信号处理函数。
+/// 67：注册信号处理函数（ADR-877 起接受 `SA_ONSTACK|SA_NODEFER`）。
 #[cfg(feature = "handles")]
 fn sys_sigaction(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(_owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
@@ -1064,13 +1125,14 @@ fn sys_sigaction(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if signo == 0 || signo > crate::sched::signal::NSIG {
         return E_INVALID;
     }
-    // flags 只接受 0：SA_RESTART / SA_NODEFER 都没实现，接受非 0 却不做事等于撒谎
-    if frame.rdx != 0 {
+    let allowed = (crate::sched::signal::SA_ONSTACK | crate::sched::signal::SA_NODEFER) as u64;
+    // 其它位（含旧的 flags=1 负样本）明确拒，不假装支持 SA_RESTART 等语义。
+    if frame.rdx & !allowed != 0 {
         return E_NOT_SUPPORTED;
     }
     let task = crate::sched::current_id();
-    match crate::sched::signal::sigaction(task, signo, frame.rsi) {
-        Some(old) => {
+    match crate::sched::signal::sigaction_ex(task, signo, frame.rsi, frame.rdx as u32) {
+        Some((old, _old_flags)) => {
             SIGACTION_CALLS.fetch_add(1, Ordering::Relaxed);
             old
         }
@@ -1078,36 +1140,46 @@ fn sys_sigaction(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
 }
 
-/// 68：从信号处理函数返回。**整份恢复**被中断的上下文。
+/// 68：从信号处理函数返回。**整份恢复** v2 信号帧保存的上下文与嵌套状态（ADR-877）。
 ///
-/// 它读的是**当前用户 rsp 指向的那份 `TrapFrame`**（投递时压的），
-/// 校验魔数之后整份覆盖 `frame`。于是 `iretq` 自然回到被中断的那条指令，
-/// 寄存器、rflags、栈指针全部与进 handler 之前一致。
+/// 它读的是**当前用户 rsp 指向的那份 v2 信号帧**（投递时压的）：双魔数校验通过后
+/// 恢复整份 `TrapFrame`，并把 `saved_active` / `saved_mask` 写回当前任务，
+/// 使嵌套内层返回外层 handler、最外层返回被中断的指令流。
 #[cfg(feature = "handles")]
 fn sys_sigreturn(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(_owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let task = crate::sched::current_id();
     let frame_bytes = core::mem::size_of::<crate::arch::x86_64::trap::TrapFrame>() as u64;
     let sp = frame.rsp;
-    // 先验魔数：它把「这看起来像一份信号帧」变成一个可判的事
-    let mut magic = [0u8; 8];
-    match copy_from_user(sp + frame_bytes, &mut magic) {
-        Ok(8) => {}
-        _ => return E_FAULT,
-    }
-    if u64::from_le_bytes(magic) != SIG_MAGIC {
-        // 不是信号帧：**不恢复**。一个野 rsp 不能变成内核按垃圾 iretq。
-        return E_INVALID;
-    }
-    // 读回整份 frame
-    let mut buf = [0u8; 184]; // TrapFrame = 23 × u64
-    let want = frame_bytes as usize;
-    if want != buf.len() {
+    if frame_bytes != SIG_TRAPFRAME_BYTES {
         return E_NOT_SUPPORTED; // 结构变了而这里没跟上：明确拒，不按旧尺寸读
     }
-    match copy_from_user(sp, &mut buf[..want]) {
-        Ok(n) if n == want => {}
+    let mut buf = [0u8; SIG_FRAME_TOTAL as usize];
+    match copy_from_user(sp, &mut buf) {
+        Ok(n) if n == buf.len() => {}
         _ => return E_FAULT,
+    }
+    // 先验两个魔数：把「这看起来像一份 v2 信号帧」变成可判的事；旧 192 B 帧/野 rsp 拒绝。
+    let mut w = [0u8; 8];
+    w.copy_from_slice(&buf[SIG_TRAPFRAME_BYTES as usize..SIG_TRAPFRAME_BYTES as usize + 8]);
+    if u64::from_le_bytes(w) != SIG_MAGIC {
+        return E_INVALID;
+    }
+    w.copy_from_slice(&buf[SIG_TRAPFRAME_BYTES as usize + 8..SIG_TRAPFRAME_BYTES as usize + 16]);
+    if u64::from_le_bytes(w) != SIG_META_MAGIC {
+        return E_INVALID;
+    }
+    w.copy_from_slice(&buf[SIG_TRAPFRAME_BYTES as usize + 16..SIG_TRAPFRAME_BYTES as usize + 24]);
+    let saved_active = u64::from_le_bytes(w);
+    w.copy_from_slice(&buf[SIG_TRAPFRAME_BYTES as usize + 24..SIG_TRAPFRAME_BYTES as usize + 32]);
+    let saved_mask = u64::from_le_bytes(w);
+    w.copy_from_slice(&buf[SIG_TRAPFRAME_BYTES as usize + 32..SIG_TRAPFRAME_BYTES as usize + 40]);
+    let saved_flags = u64::from_le_bytes(w);
+    if saved_active > crate::sched::signal::NSIG as u64
+        || saved_mask > u32::MAX as u64
+        || saved_flags & !SIGFRAME_ON_ALT != 0
+    {
+        return E_INVALID;
     }
     // 整份覆盖。**注意不覆盖 vector/error_code**：那是「这次陷进内核的原因」，
     // 由硬件决定；用户给的副本里这两个字段可能是上次的值。
@@ -1133,9 +1205,88 @@ fn sys_sigreturn(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> u64 {
     frame.rflags = saved.rflags;
     frame.rsp = saved.rsp;
     frame.ss = saved.ss;
-    crate::sched::signal::clear_active(task);
+    crate::sched::signal::set_active(task, saved_active as u32);
+    crate::sched::signal::set_mask(task, saved_mask as u32);
     crate::sched::signal::note_returned();
     SIGRETURN_CALLS.fetch_add(1, Ordering::Relaxed);
+    0
+}
+
+/// 100：`sigaltstack` —— 设置/查询备用信号栈（ADR-877）。`rdi`=ss、`rsi`=old_ss → 0。
+///
+/// `stack_t` 24 字节：`ss_sp`@0、`ss_flags`@8、`ss_size`@16。先读请求并校验、
+/// 再写 `old_ss`、最后才应用修改：坏 `old_ss` 回 `-2` 且不修改当前配置。当前
+/// 用户 rsp 落在已启用备用栈区间内时，任何修改请求回 `-1`（数值同 -EPERM）。
+#[cfg(feature = "handles")]
+fn sys_sigaltstack(rdi: u64, rsi: u64, rsp: u64) -> u64 {
+    const STACK_T_BYTES: usize = 24;
+    let Some(_owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let task = crate::sched::current_id();
+    let (cur_sp, cur_size, cur_flags) = crate::sched::signal::altstack_of(task);
+    let cur_enabled = cur_flags & crate::sched::signal::SS_DISABLE == 0 && cur_size != 0;
+    let on_alt = cur_enabled
+        && match cur_sp.checked_add(cur_size) {
+            Some(end) => rsp >= cur_sp && rsp < end,
+            None => false,
+        };
+    let mut req_sp = 0u64;
+    let mut req_size = 0u64;
+    let mut req_flags = 0u32;
+    if rdi != 0 {
+        let mut inbuf = [0u8; STACK_T_BYTES];
+        match copy_from_user(rdi, &mut inbuf) {
+            Ok(n) if n == STACK_T_BYTES => {}
+            _ => return E_FAULT,
+        }
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&inbuf[0..8]);
+        let sp = u64::from_le_bytes(w);
+        let mut f4 = [0u8; 4];
+        f4.copy_from_slice(&inbuf[8..12]);
+        let fl = u32::from_le_bytes(f4);
+        w.copy_from_slice(&inbuf[16..24]);
+        let size = u64::from_le_bytes(w);
+        if on_alt {
+            return E_INVALID;
+        }
+        if fl == crate::sched::signal::SS_DISABLE {
+            req_flags = crate::sched::signal::SS_DISABLE;
+        } else if fl == 0 {
+            if sp == 0
+                || size < crate::sched::signal::MINSIGSTKSZ
+                || sp.checked_add(size).is_none()
+            {
+                return E_INVALID;
+            }
+            req_sp = sp;
+            req_size = size;
+        } else {
+            return E_INVALID;
+        }
+    }
+    if rsi != 0 {
+        let out_flags = if !cur_enabled {
+            crate::sched::signal::SS_DISABLE
+        } else if on_alt {
+            crate::sched::signal::SS_ONSTACK
+        } else {
+            0
+        };
+        let out_sp = if cur_enabled { cur_sp } else { 0 };
+        let out_size = if cur_enabled { cur_size } else { 0 };
+        let mut outbuf = [0u8; STACK_T_BYTES];
+        outbuf[0..8].copy_from_slice(&out_sp.to_le_bytes());
+        outbuf[8..12].copy_from_slice(&out_flags.to_le_bytes());
+        outbuf[16..24].copy_from_slice(&out_size.to_le_bytes());
+        match copy_to_user(&outbuf, rsi) {
+            Ok(n) if n == STACK_T_BYTES => {}
+            _ => return E_FAULT,
+        }
+    }
+    if rdi != 0 && !crate::sched::signal::set_altstack(task, req_sp, req_size, req_flags) {
+        return E_INVALID;
+    }
+    SIGALTSTACK_CALLS.fetch_add(1, Ordering::Relaxed);
     0
 }
 
@@ -5770,10 +5921,11 @@ static MMAP_PAGES: AtomicU64 = AtomicU64::new(0);
 static FS_CREATE_CALLS: AtomicU64 = AtomicU64::new(0);
 static FS_UNLINK_CALLS: AtomicU64 = AtomicU64::new(0);
 static FS_APPEND_CALLS: AtomicU64 = AtomicU64::new(0);
-/// ADR-177 信号族：三个号各自的调用次数。
+/// ADR-177 信号族：三个号各自的调用次数；ADR-877 新增 100 号 `sigaltstack`。
 static SIGACTION_CALLS: AtomicU64 = AtomicU64::new(0);
 static SIGRETURN_CALLS: AtomicU64 = AtomicU64::new(0);
 static SIGMASK_CALLS: AtomicU64 = AtomicU64::new(0);
+static SIGALTSTACK_CALLS: AtomicU64 = AtomicU64::new(0);
 static KILLS: AtomicU64 = AtomicU64::new(0);
 static EXITS: AtomicU64 = AtomicU64::new(0);
 /// 被指针校验挡下来的次数（判据要能区分"内核拒了"与"内核根本没检查"）
@@ -5823,6 +5975,10 @@ pub fn sigreturn_calls() -> u64 {
 pub fn sigmask_calls() -> u64 {
     SIGMASK_CALLS.load(Ordering::Relaxed)
 }
+/// ADR-877：100 号 `sigaltstack` 的成功调用次数。
+pub fn sigaltstack_calls() -> u64 {
+    SIGALTSTACK_CALLS.load(Ordering::Relaxed)
+}
 
 /// ADR-176：**"号登记了，但这份构建没实现它"的唯一出口**。
 ///
@@ -5866,6 +6022,7 @@ fn reset_counters() {
     SIGACTION_CALLS.store(0, Ordering::Relaxed);
     SIGRETURN_CALLS.store(0, Ordering::Relaxed);
     SIGMASK_CALLS.store(0, Ordering::Relaxed);
+    SIGALTSTACK_CALLS.store(0, Ordering::Relaxed);
     crate::sched::signal::reset_counters();
     KILLS.store(0, Ordering::Relaxed);
     EXITS.store(0, Ordering::Relaxed);
@@ -6446,6 +6603,8 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_SIGRETURN => sys_sigreturn(frame),
         #[cfg(feature = "handles")]
         SYS_SIGMASK => sys_sigmask(frame),
+        #[cfg(feature = "handles")]
+        SYS_SIGALTSTACK => sys_sigaltstack(frame.rdi, frame.rsi, frame.rsp),
         SYS_POKE_BUF => {
             // 内核 → 用户。写成 `Ok(n)` 而不是布尔：`n != want` 就是"中途被接住的故障"，
             // 程序核对字节时看得见的差异与内核报回的数必须一致（两台仪器不能各说各话）。

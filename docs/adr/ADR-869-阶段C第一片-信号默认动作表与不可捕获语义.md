@@ -161,3 +161,7 @@ ADR-873 在 C1 默认动作表之上补齐 `SIGCHLD`(17) 收工通知：子进�
 ## 补记（2026-12-27，ADR-876——阶段 C 第七片 C7）
 
 本 ADR 未决第 2/3 条中的「真实作业控制（Stop/Continue 仅分类后丢弃）」已成为最小实现：默认 Stop（19/20/21/22）由 `signal::raise` 置 pending、`user::deliver` 消费后 `sched::stop_current()` 停进 `Blocked(STOP_TOKEN)`，默认 SIGCONT 在 `raise` 清 pending Stop 位并唤醒停止态目标，SIGCONT 有 handler 时仍先继续再挂 pending 交 handler；停止态仅被默认致命动作（含 SIGKILL）或 SIGCONT 唤醒，普通可捕获信号只挂 pending；默认 Stop/Continue 不再计 `DROPPED`。仍未做信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码与 18/29 超时兜底；本实现按任务粒度，无用户态发送 SIGSTOP/SIGCONT 的 syscall 与进程组语义，详见 ADR-876。
+
+## 补记（2026-12-27，ADR-877——阶段 C 第八片 C8）
+
+本 ADR 未决第 2 条中的「信号嵌套/`sigaltstack`」已由 ADR-877 落地最小语义：`SYS_SIGALTSTACK=100`（Linux x86-64 24 B `stack_t`、`SS_ONSTACK/SS_DISABLE/MINSIGSTKSZ=2048`），`sigaction` 接受 `SA_ONSTACK`/`SA_NODEFER`，信号帧升级为 224 B v2 并在 `deliver` 移除 `active_of` 早退允许嵌套、`sigreturn` 校验双魔数与范围并恢复 saved active/mask；`SA_ONSTACK` 在备用栈上压帧，备用栈禁用/已在备用栈时回退普通栈。C1 的默认动作表、9/19 不可捕获（`sigaction` 拒绝/`handler_of` 恒 0）与 `clear_task` 清理口径不变（`clear_task` 同步清 `sig_flags`/备用栈）。**仍不做**：Core 文件、`SIGCHLD` siginfo/子 pid/退出码、完整 `siginfo_t`/`ucontext_t`/`SA_RESTORER`/`SA_SIGINFO`、`SIG_BLOCK`/`SIG_UNBLOCK` 与用户态 `sigaltstack` 调用入口；详见 ADR-877。

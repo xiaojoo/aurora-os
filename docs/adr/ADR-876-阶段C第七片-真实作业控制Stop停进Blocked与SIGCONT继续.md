@@ -102,3 +102,7 @@ C1（ADR-869）引入了 Linux x86-64 标准信号的默认动作表，`Stop`（
 5. **阶段 C 余项（未做）**：信号嵌套/`sigaltstack`；Core 文件（`Action::Core` 仍按终止处理但不写 core）；`SIGCHLD` 无 `siginfo`/子 pid/退出码，多线程父进程目标线程选择为近似实现；18/29 约 3 秒超时兜底仍保留给无法返回 ring3 的异常路径。
 6. **未验证**：整链 `test` 126 行矩阵、其它特性档（含 `fault-kill-single-batch`）、Miri/fuzz、多核并发 Stop/Continue/SIGKILL 竞争压力、真实用户态 ELF 的 Stop/Continue 冒烟、真机 M7；N 段真停/真续由内核工人与 `user::deliver` 合成帧验证，未经过真实 ring3 异常出口路径。
 7. **工程状态**：本片在隔离 worktree `H:\aurora-os-c1` 完成（基线 C6 提交 `97c639cd`），主工作树 `H:\aurora-os` 的并行未提交改动未带入；AOCI MCP 在本会话不可用，仓库认知索引未更新。
+
+## 补记（2026-12-27，ADR-877——阶段 C 第八片 C8）
+
+本 ADR 未决第 5 条中的「信号嵌套/`sigaltstack`」已由 ADR-877 C8 落地：新增 `SYS_SIGALTSTACK=100`（24 B Linux x86-64 `stack_t`、`SS_ONSTACK/SS_DISABLE/MINSIGSTKSZ=2048`）、`sigaction` 接受 `SA_ONSTACK`/`SA_NODEFER`、224 B v2 信号帧、`deliver` 移除 `active_of` 早退允许嵌套并自动屏蔽当前信号、`sigreturn` 恢复 saved active/mask、`SA_ONSTACK` 备用栈压帧；C7 的 Stop/Continue 任务粒度状态机、`Blocked(STOP_TOKEN)`（队列号 253）、默认 Stop 仅被 SIGCONT/默认致命动作唤醒及 `SIGKILL` 9 号前置语义不变。C8 中 `clear_task` 全清 `sig_flags`/备用栈；仍不做 Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程父进程目标线程精确选择、18/29 约 3 秒超时兜底与用户态 `kill(pid,sig)`/进程组/控制终端语义；详见 ADR-877。

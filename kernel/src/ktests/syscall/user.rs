@@ -808,7 +808,7 @@ fn t_signal_roundtrip() -> bool {
     use core::sync::atomic::Ordering;
     use crate::user::{
         self, syscall_dispatch, SYS_EVENT_CREATE, SYS_EVENT_WAIT, SYS_OBJECT_WAIT,
-        SYS_SIGACTION, SYS_SIGRETURN, SYS_SIGMASK, WAIT_TERMINATED,
+        SYS_SIGACTION, SYS_SIGALTSTACK, SYS_SIGRETURN, SYS_SIGMASK, WAIT_TERMINATED,
     };
     crate::sched::init_boot_task();
     crate::sched::start_workers();
@@ -828,6 +828,19 @@ fn t_signal_roundtrip() -> bool {
         Ok(m) => m,
         Err(_) => {
             crate::log_fatal!("signal: 栈页映射失败");
+            return false;
+        }
+    };
+    // ADR-877：备用信号栈用第二页真实映射，保证 `SA_ONSTACK` 切换不是拿未映射地址假测。
+    let alt_va = stack_va + 2 * mm::PAGE as u64;
+    let Ok(alt_frames) = mm::phys_alloc(0, mm::MOD_TEST) else {
+        crate::log_fatal!("signal: 备用栈页分配失败");
+        return false;
+    };
+    let alt_map = match mm::map(mm::VirtAddr(alt_va), alt_frames, mm::PageFlags::USER_RW) {
+        Ok(m) => m,
+        Err(_) => {
+            crate::log_fatal!("signal: 备用栈页映射失败");
             return false;
         }
     };
@@ -1501,6 +1514,7 @@ fn t_signal_roundtrip() -> bool {
         && signal::default_terminated() == m_term0 + 1
         && signal::delivered() == m_deliv0
         && user::kills() == m_kills0 + 1;
+    let m_not_delivered = signal::delivered() == m_deliv0;
     if sched::state_of(t_m) != sched::TaskState::Free {
         let _ = sched::terminate_task(t_m);
         let _ = drain_reap();
@@ -1593,13 +1607,270 @@ fn t_signal_roundtrip() -> bool {
     signal::clear_task(task);
     let n_ok = stop_pending_only && n_cont_clear && n_real_stop && n_real_cont;
 
+    // ---- O：信号嵌套 / sigaltstack（ADR-877）
+    // O1 `sigaltstack` ABI 与错误格；O2 `sigaction` flags；O3 备用栈切换与 on-stack 语义；
+    // O4 嵌套 active/mask 链（内层在备用栈，sigreturn 回外层 handler）；O5 关闭回退与清理。
+    let page_u64 = mm::PAGE as u64;
+    let alt_end = alt_va + page_u64;
+    let req_va = stack_va + 0x40;
+    let old_va = stack_va + 0x60;
+    let put_st = |va: u64, sp: u64, fl: u32, size: u64| -> bool {
+        let mut b = [0u8; 24];
+        b[0..8].copy_from_slice(&sp.to_le_bytes());
+        b[8..12].copy_from_slice(&fl.to_le_bytes());
+        b[16..24].copy_from_slice(&size.to_le_bytes());
+        matches!(user::copy_to_user(&b, va), Ok(24))
+    };
+    let get_st = |va: u64| -> Option<(u64, u32, u64)> {
+        let mut b = [0u8; 24];
+        match user::copy_from_user(va, &mut b) {
+            Ok(24) => {
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&b[0..8]);
+                let sp = u64::from_le_bytes(w);
+                let mut f4 = [0u8; 4];
+                f4.copy_from_slice(&b[8..12]);
+                let fl = u32::from_le_bytes(f4);
+                w.copy_from_slice(&b[16..24]);
+                let size = u64::from_le_bytes(w);
+                Some((sp, fl, size))
+            }
+            _ => None,
+        }
+    };
+    let flat_basis_rip = 0x1000_0500u64;
+    let basis_rsp = stack_va + page_u64;
+    let alt_disabled = (0u64, 0u64, signal::SS_DISABLE);
+
+    // O1：查询初始禁用态、设置备用栈、错误格（不改配置）。
+    signal::clear_task(task);
+    let sg0 = user::sigaltstack_calls();
+    f.rax = SYS_SIGALTSTACK; f.rdi = 0; f.rsi = old_va; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let q_rc = f.rax;
+    let q_ok = q_rc == 0 && get_st(old_va) == Some((0, signal::SS_DISABLE, 0))
+        && signal::altstack_of(task) == alt_disabled
+        && user::sigaltstack_calls() == sg0 + 1;
+
+    let put_set = put_st(req_va, alt_va, 0, page_u64);
+    f.rax = SYS_SIGALTSTACK; f.rdi = req_va; f.rsi = old_va; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let set_rc = f.rax;
+    let set_alt_ok = put_set && set_rc == 0
+        && get_st(old_va) == Some((0, signal::SS_DISABLE, 0))
+        && signal::altstack_of(task) == (alt_va, page_u64, 0)
+        && user::sigaltstack_calls() == sg0 + 2;
+
+    let _ = put_st(req_va, alt_va, signal::SS_ONSTACK, page_u64);
+    f.rax = SYS_SIGALTSTACK; f.rdi = req_va; f.rsi = 0; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let e_flag_on = f.rax == user::E_INVALID;
+    let _ = put_st(req_va, alt_va, 4, page_u64);
+    f.rax = SYS_SIGALTSTACK; f.rdi = req_va; f.rsi = 0; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let e_flag_unknown = f.rax == user::E_INVALID;
+    let _ = put_st(req_va, alt_va, 0, 2047);
+    f.rax = SYS_SIGALTSTACK; f.rdi = req_va; f.rsi = 0; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let e_size = f.rax == user::E_INVALID;
+    let _ = put_st(req_va, 0, 0, page_u64);
+    f.rax = SYS_SIGALTSTACK; f.rdi = req_va; f.rsi = 0; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let e_sp0 = f.rax == user::E_INVALID;
+    let _ = put_st(req_va, u64::MAX - 8, 0, page_u64);
+    f.rax = SYS_SIGALTSTACK; f.rdi = req_va; f.rsi = 0; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let e_overflow = f.rax == user::E_INVALID;
+    // 坏 old_ss：请求是禁用，但输出指针坏 ⇒ 必须 -2 且配置不变（先校验/写 old，再应用）。
+    let _ = put_st(req_va, 0, signal::SS_DISABLE, 0);
+    f.rax = SYS_SIGALTSTACK; f.rdi = req_va; f.rsi = 0xDEAD_B000; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let e_bad_old = f.rax == user::E_FAULT
+        && signal::altstack_of(task) == (alt_va, page_u64, 0);
+    f.rax = SYS_SIGALTSTACK; f.rdi = 0xDEAD_B000; f.rsi = 0; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let e_bad_req = f.rax == user::E_FAULT
+        && signal::altstack_of(task) == (alt_va, page_u64, 0)
+        && user::sigaltstack_calls() == sg0 + 2;
+    let alt_abi_ok = q_ok && set_alt_ok && e_flag_on && e_flag_unknown && e_size
+        && e_sp0 && e_overflow && e_bad_old && e_bad_req;
+
+    // O2：sigaction flags 只接受 SA_ONSTACK|SA_NODEFER；handler=0 清 flags。
+    let h10 = 0x1000_9100u64;
+    let h11 = 0x1000_9200u64;
+    let h12 = 0x1000_9300u64;
+    let a10 = user::sigaction_calls();
+    f.rax = SYS_SIGACTION; f.rdi = 10; f.rsi = h10; f.rdx = signal::SA_ONSTACK as u64;
+    syscall_dispatch(&mut f);
+    let r10 = f.rax == 0 && signal::handler_of(task, 10) == h10
+        && signal::flags_of(task, 10) == signal::SA_ONSTACK;
+    f.rax = SYS_SIGACTION; f.rdi = 11; f.rsi = h11; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let r11 = f.rax == 0 && signal::handler_of(task, 11) == h11
+        && signal::flags_of(task, 11) == 0;
+    f.rax = SYS_SIGACTION; f.rdi = 12; f.rsi = h12; f.rdx = signal::SA_NODEFER as u64;
+    syscall_dispatch(&mut f);
+    let r12 = f.rax == 0 && signal::handler_of(task, 12) == h12
+        && signal::flags_of(task, 12) == signal::SA_NODEFER;
+    f.rax = SYS_SIGACTION; f.rdi = 12; f.rsi = 0x1000_9400; f.rdx = 1;
+    syscall_dispatch(&mut f);
+    let r_unknown = f.rax == user::E_NOT_SUPPORTED
+        && signal::handler_of(task, 12) == h12
+        && signal::flags_of(task, 12) == signal::SA_NODEFER;
+    f.rax = SYS_SIGACTION; f.rdi = 12; f.rsi = 0; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let r_clear = f.rax == h12 && signal::handler_of(task, 12) == 0
+        && signal::flags_of(task, 12) == 0;
+    let sigflags_ok = r10 && r11 && r12 && r_unknown && r_clear
+        && user::sigaction_calls() == a10 + 4;
+
+    // O3：SA_ONSTACK handler 投递到备用栈；on-stack 查询/拒改；sigreturn 恢复。
+    let bit10 = 1u32 << (10 - 1);
+    let bit11 = 1u32 << (11 - 1);
+    f.rip = flat_basis_rip; f.rsp = basis_rsp; f.rax = 0x7777; f.r15 = 0x1515;
+    let d_alt0 = signal::delivered();
+    let raised10 = signal::raise(task, 10);
+    let delivered10 = user::deliver(&mut f);
+    let on_alt_sp = f.rsp >= alt_va && f.rsp < alt_end;
+    let alt_deliver_ok = raised10 && delivered10 && on_alt_sp
+        && f.rip == h10 && f.rdi == 10 && signal::active_of(task) == 10
+        && signal::mask_of(task) == bit10 && signal::delivered() == d_alt0 + 1;
+    f.rax = SYS_SIGALTSTACK; f.rdi = 0; f.rsi = old_va; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let on_query_ok = f.rax == 0
+        && get_st(old_va) == Some((alt_va, signal::SS_ONSTACK, page_u64));
+    let _ = put_st(req_va, 0, signal::SS_DISABLE, 0);
+    f.rax = SYS_SIGALTSTACK; f.rdi = req_va; f.rsi = old_va; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let on_refuse = f.rax == user::E_INVALID
+        && signal::altstack_of(task) == (alt_va, page_u64, 0);
+    f.rax = SYS_SIGRETURN;
+    syscall_dispatch(&mut f);
+    let alt_ret_ok = f.rip == flat_basis_rip && f.rsp == basis_rsp
+        && f.rax == 0x7777 && f.r15 == 0x1515
+        && signal::active_of(task) == 0 && signal::mask_of(task) == 0;
+    let o3_ok = alt_deliver_ok && on_query_ok && on_refuse && alt_ret_ok;
+
+    // O4：嵌套 active/mask 链。外层 11 在普通栈并自动屏蔽 bit11；内层 10 走备用栈，
+    // 内层 sigreturn 必须回到外层 handler（active=11、mask=bit11），外层再回 basis。
+    f.rip = flat_basis_rip; f.rsp = basis_rsp; f.rax = 0x8888; f.r15 = 0x2525;
+    signal::raise(task, 11);
+    let d_outer = user::deliver(&mut f);
+    let outer_rsp = f.rsp;
+    let outer_ok = d_outer && f.rip == h11 && f.rdi == 11
+        && f.rsp < basis_rsp && f.rsp >= stack_va && !(f.rsp >= alt_va && f.rsp < alt_end)
+        && signal::active_of(task) == 11 && signal::mask_of(task) == bit11;
+    signal::raise(task, 10);
+    let d_inner = user::deliver(&mut f);
+    let inner_ok = d_inner && f.rip == h10 && f.rdi == 10
+        && f.rsp >= alt_va && f.rsp < alt_end
+        && signal::active_of(task) == 10
+        && signal::mask_of(task) == (bit11 | bit10);
+    f.rax = SYS_SIGRETURN;
+    syscall_dispatch(&mut f);
+    let inner_ret_ok = f.rip == h11 && f.rsp == outer_rsp
+        && signal::active_of(task) == 11 && signal::mask_of(task) == bit11;
+    f.rax = SYS_SIGRETURN;
+    syscall_dispatch(&mut f);
+    let outer_ret_ok = f.rip == flat_basis_rip && f.rsp == basis_rsp
+        && signal::active_of(task) == 0 && signal::mask_of(task) == 0;
+    let nested_ok = outer_ok && inner_ok && inner_ret_ok && outer_ret_ok;
+
+    // O4b：SA_NODEFER 投递时不自动屏蔽当前信号。
+    f.rax = SYS_SIGACTION; f.rdi = 12; f.rsi = h12; f.rdx = signal::SA_NODEFER as u64;
+    syscall_dispatch(&mut f);
+    let reg12b = f.rax == 0 && signal::handler_of(task, 12) == h12
+        && signal::flags_of(task, 12) == signal::SA_NODEFER;
+    f.rip = flat_basis_rip; f.rsp = basis_rsp; f.rax = 0x9999;
+    signal::raise(task, 12);
+    let d12 = user::deliver(&mut f);
+    let nodefer_ok = reg12b && d12 && f.rip == h12 && f.rdi == 12
+        && signal::active_of(task) == 12 && signal::mask_of(task) == 0;
+    f.rax = SYS_SIGRETURN;
+    syscall_dispatch(&mut f);
+    let nodefer_ret = f.rip == flat_basis_rip && f.rsp == basis_rsp
+        && signal::active_of(task) == 0 && signal::mask_of(task) == 0;
+
+    // O5：关闭备用栈后 SA_ONSTACK 回归普通栈；clear_task 清空备用栈与 flags。
+    let sg_before_disable = user::sigaltstack_calls();
+    let _ = put_st(req_va, 0, signal::SS_DISABLE, 0);
+    f.rax = SYS_SIGALTSTACK; f.rdi = req_va; f.rsi = old_va; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let dis_rc = f.rax;
+    let dis_old = get_st(old_va);
+    let dis_ok = dis_rc == 0 && dis_old == Some((alt_va, 0, page_u64))
+        && signal::altstack_of(task) == alt_disabled
+        && user::sigaltstack_calls() == sg_before_disable + 1;
+    f.rip = flat_basis_rip; f.rsp = basis_rsp; f.rax = 0xAAAA;
+    signal::raise(task, 10);
+    let d_fb = user::deliver(&mut f);
+    let fb_ok = d_fb && f.rip == h10 && f.rsp < basis_rsp && f.rsp >= stack_va
+        && !(f.rsp >= alt_va && f.rsp < alt_end)
+        && signal::active_of(task) == 10 && signal::mask_of(task) == bit10;
+    f.rax = SYS_SIGRETURN;
+    syscall_dispatch(&mut f);
+    let fb_ret_ok = f.rip == flat_basis_rip && f.rsp == basis_rsp
+        && signal::active_of(task) == 0 && signal::mask_of(task) == 0;
+    signal::clear_task(task);
+    let clear_ok = signal::handler_of(task, 10) == 0
+        && signal::flags_of(task, 10) == 0
+        && signal::altstack_of(task) == alt_disabled
+        && signal::active_of(task) == 0 && signal::mask_of(task) == 0
+        && signal::take_pending(task) == 0;
+    let o5_ok = dis_ok && fb_ok && fb_ret_ok && clear_ok;
+
+    // O6：v2 帧校验——旧 192 B 帧（无第二魔数）、错元数据魔数、越界 saved_active/
+    // saved_mask 与非法 frame_flags 都必须回 E_INVALID 且不恢复 frame/active/mask。
+    let bad_va = stack_va + 0x100;
+    let put_frame = |va: u64, meta_magic: u64, sa: u64, sm: u64, ff: u64| -> bool {
+        let mut raw = [0u8; 224];
+        raw[184..192].copy_from_slice(&0x5149_4746_5241_4D45u64.to_le_bytes());
+        raw[192..200].copy_from_slice(&meta_magic.to_le_bytes());
+        raw[200..208].copy_from_slice(&sa.to_le_bytes());
+        raw[208..216].copy_from_slice(&sm.to_le_bytes());
+        raw[216..224].copy_from_slice(&ff.to_le_bytes());
+        matches!(user::copy_to_user(&raw, va), Ok(224))
+    };
+    let meta_magic = 0x5149_4746_4D45_5441u64;
+    let r_bad0 = user::sigreturn_calls();
+    let mut bad_frame_ok = true;
+    for (mm, sa, sm, ff) in [
+        (0u64, 0u64, 0u64, 0u64),
+        (meta_magic ^ 1, 0, 0, 0),
+        (meta_magic, signal::NSIG as u64 + 1, 0, 0),
+        (meta_magic, 0, 1u64 << 32, 0),
+        (meta_magic, 0, 0, 2),
+    ] {
+        if !put_frame(bad_va, mm, sa, sm, ff) {
+            bad_frame_ok = false;
+            break;
+        }
+        f.rip = flat_basis_rip;
+        f.rsp = bad_va;
+        f.rax = SYS_SIGRETURN;
+        syscall_dispatch(&mut f);
+        if f.rax != user::E_INVALID
+            || f.rip != flat_basis_rip
+            || signal::active_of(task) != 0
+            || signal::mask_of(task) != 0
+        {
+            bad_frame_ok = false;
+            break;
+        }
+    }
+    let frame_reject_ok = bad_frame_ok && user::sigreturn_calls() == r_bad0;
+    f.rip = flat_basis_rip;
+    f.rsp = basis_rsp;
+    let o_ok = alt_abi_ok && sigflags_ok && o3_ok && nested_ok
+        && nodefer_ok && nodefer_ret && o5_ok && frame_reject_ok;
+
     let ok = registered && old_returned && raised && took == 11
         && jumped && counted && restored
         && bogus_rejected && rip_untouched
         && signo0_rejected && flags_rejected && mask_set
         && mask_enforced && unblockable_ok
         && table_range && ignored_ok && stop_pending_ok && term_pending && k_ok && l_ok && default_ok
-        && m_ok && n_ok;
+        && m_ok && n_ok && o_ok;
     crate::log_info!(
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
          D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
@@ -1611,7 +1882,8 @@ fn t_signal_roundtrip() -> bool {
          L(handler投递={} 多线程一次={} 空进程={} 世代拒={}) \
          J(槽清={} 回收清={} 默认终止={}) \
          M(9号位={} handler活={} 终止={} 不投递={}) \
-         N(停止待处理={} 继续清={} 真停={} 真续={}) ⇒ {}",
+         N(停止待处理={} 继续清={} 真停={} 真续={}) \
+         O(ABI={} flags={} 备用栈={} 嵌套={} NODEFER={} 关闭回退={} 帧拒={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
         bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
         mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
@@ -1622,13 +1894,16 @@ fn t_signal_roundtrip() -> bool {
         l_handler_ok, l_multi_ok, l_empty_ok, l_gen_ok,
         spawn_cleared, cleared_on_reap, default_ok,
         m_bit_ok, m_ok, m_freed && signal::default_terminated() == m_term0 + 1,
-        signal::delivered() == m_deliv0,
-        stop_pending_only, n_cont_clear, n_real_stop, n_real_cont, ok
+        m_not_delivered,
+        stop_pending_only, n_cont_clear, n_real_stop, n_real_cont,
+        alt_abi_ok, sigflags_ok, o3_ok, nested_ok, nodefer_ok && nodefer_ret, o5_ok,
+        frame_reject_ok, ok
     );
     if !ok {
         crate::log_fatal!("signal: 判据不成立（见上面每一格）rip={:#x} rsp={:#x}", f.rip, f.rsp);
     }
     signal::clear_task(task);
+    drop(alt_map);
     drop(stack_map);
     ok
 }

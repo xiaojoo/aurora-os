@@ -88,3 +88,7 @@ C3（ADR-872）接入 `EINTR` 时发现 `kernel/src/sched/user.rs::sys_event_wai
 ## 补记（2026-12-27，ADR-876——阶段 C 第七片 C7）
 
 本 ADR 未决第 1 条中的真实作业控制已由 ADR-876 落地最小信号层状态机：默认 Stop（19/20/21/22）置 pending 后在 `user::deliver` 由 `sched::stop_current()` 停进 `Blocked(STOP_TOKEN)`，默认 SIGCONT 在 `raise` 清 Stop 位并唤醒停止态目标，停止态仅被默认致命动作/SIGCONT 唤醒；默认 Stop/Continue 不再计 `DROPPED`。`sys_event_wait` 有限超时换算、`E_INTR`/等待优先级与 18/29 ABI 不变；信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程目标选择与 18/29 超时兜底仍未做。详见 ADR-876。
+
+## 补记（2026-12-27，ADR-877——阶段 C 第八片 C8）
+
+本 ADR 未决中的「信号嵌套/`sigaltstack`」已由 ADR-877 落地：`SYS_SIGALTSTACK=100`、`SA_ONSTACK`/`SA_NODEFER`、224 B v2 信号帧与嵌套投递、`sigreturn` 恢复 saved active/mask；`sys_event_wait` 有限超时自 C6 起的 `wait_cycles` 周期换算、`timeout_ms=0` 快路径、`E_INTR=-19` 与 `Condition > Interrupted > TimedOut` 优先级不变。仍不做 Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程目标精确选择与 18/29 超时兜底；详见 ADR-877。

@@ -1787,13 +1787,13 @@ syscall_entry:
 > | --- | --- | --- |
 > | 64–66 | `SYS_MMAP` / `SYS_MUNMAP` / `SYS_MPROTECT` | 匿名映射族。走 ADR-067 的惰性区间（`MAX_LAZY_PAGES=16` 页）；
 > 超上限回 `-6` 不回 `-1`（调用方看到 -1 会去查自己的长度，而真相是表就这么大）；`munmap` 不收长度（粒度是整段） |
-> | 67–69 | `SYS_SIGACTION` / `SYS_SIGRETURN` / `SYS_SIGMASK` | 信号族。信号帧 = 整份 `TrapFrame` + 魔数，压用户栈；
-> `sigreturn` 校验魔数后整份恢复。**不嵌套**；`SIGKILL`(9)/`SIGSTOP`(19) 不可捕获（`sigaction` 拒绝，ADR-869 C1）；
+> | 67–69 | `SYS_SIGACTION` / `SYS_SIGRETURN` / `SYS_SIGMASK` | 信号族。信号帧自 ADR-877 C8 起为 224 B v2（`TrapFrame` 184 + `SIG_MAGIC` 8 + `SIG_META_MAGIC` 8 + saved_active 8 + saved_mask 8 + frame_flags 8），压用户栈或备用栈；`deliver` 允许普通信号嵌套并在非 `SA_NODEFER` 时自动屏蔽当前信号，`sigreturn` 校验双魔数与范围后恢复 TrapFrame/active/mask（旧 192 B 帧被拒）；`sigaction` flags 接受 `SA_ONSTACK`/`SA_NODEFER`（其余含旧 `flags=1` 仍回 `-15`）；`SIGKILL`(9)/`SIGSTOP`(19) 不可捕获（`sigaction` 拒绝，ADR-869 C1）；
 > 默认动作表自 ADR-869 C1 起生效（Ignore 立即忽略；Terminate/Core 在 ring3 返回点按 `128+signo` 终止；
 > Stop/Continue 自 ADR-876 C7 起为最小真实作业控制：默认 Stop（19/20/21/22）进 pending、`deliver` 消费后 `sched::stop_current()` 停进 `Blocked(STOP_TOKEN)`，`SIGCONT` 在 `raise` 清 pending Stop 位并唤醒停止态目标，默认 Continue 返回 false、计 `continued`，停止态目标只被默认致命动作/SIGCONT 唤醒；仍无用户态 `kill(pid,sig)` 与进程组/控制终端语义、按任务粒度；断管写统一 `raise(13)` 后返回 `E_PIPE`）；18/29 `kill` 对用户任务走 `SIGKILL` 并唤醒阻塞目标（ADR-870 C2），退出码 137、返回仍是真收掉线程数；内部内核线程仍同步收槽；handler-active 时 SIGKILL 自 ADR-874 C5 起也由 `deliver` 最前面消费 9 号位并立即终止（退出码 137，不增 `delivered`，3 秒超时兜底只留给无法返回 ring3 的异常路径）；
 > `sigmask` 屏蔽字自 ADR-858 起在投递路径生效（被屏蔽信号留在 pending、解除后再投；`SIGKILL`/`SIGSTOP` 位不看屏蔽字；`how` 仍只收 0）；`EINTR` 与普通信号唤醒阻塞等待自 ADR-872 C3 起生效（未屏蔽待处理信号唤醒阻塞目标，`EVENT_WAIT`/pipe 阻塞读写/17/19 进程等待回 `-19`，优先级 Condition > Interrupted > TimedOut；被屏蔽信号不打断等待）；`EVENT_WAIT` 有限超时自 ADR-875 C6 起复用既有 `wait_cycles`（标定 `clock::hz()` 唯一站点）向上取整换算成 TSC cycles 绝对截止点后交 timer wheel（未标定仍立即返回 0；`timeout_ms=0` 不阻塞与 `E_INTR` 不变）；`SIGCHLD`(17) 子进程收工通知自 ADR-873 C4 起生效（子进程最后一条线程退出/空进程经 18 号终止时，按 `parent_gen` 校验父槽后向父进程线程投递 17，无 handler 默认 Ignore 计数、有 handler 进 pending 投递；17/19 既有等待语义不变；无 siginfo/子 pid/退出码） |
 > | 70–71 | `SYS_FS_CREATE` / `SYS_FS_UNLINK` | 文件族。`create` 返回 0 **不返回句柄**（调用方下一步必然是 `open`，
 > 给句柄等于多占一格全局 16 格表）；只建空文件、只收 8.3 短名、只写可写卷根目录 |
+> | 100 | `SYS_SIGALTSTACK` | 备用栈族（ADR-877 C8）。`rdi`=const `stack_t*`（0 仅查询）、`rsi`=旧 `stack_t*`（可 0）；Linux x86-64 24 B `stack_t`：`ss_sp@0`/`ss_flags@8`/填充/`ss_size@16`，`SS_ONSTACK=1`/`SS_DISABLE=2`/`MINSIGSTKSZ=2048`；启用需 `sp!=0`、`size>=2048`、`sp+size` 不溢出，当前 rsp 在备用栈内时任何修改回 `-1`，坏指针回 `-2`；78/79 按 ADR-263 保持空闲，99 仍是 `SYS_NOT_A_NUMBER` 哨兵 |
 > 
 > **不启用 `-16 EBUSY` / `-17 EEXIST`**：ADR-118 提议过，但实测没有任何真实分支需要它们
 > （ADR-177 决策 4）。重名与名字不合 8.3 都回 `-1`，目录满与卷满回 `-6`。

@@ -125,3 +125,7 @@ C1–C3 已把信号默认动作、18/29 `kill` 走 `SIGKILL`、以及普通信�
 ## 补记（2026-12-27，ADR-876——阶段 C 第七片 C7）
 
 本 ADR 未决第 3 条中的真实作业控制已由 ADR-876 落地最小信号层状态机：默认 Stop 停进 `Blocked(STOP_TOKEN)`、SIGCONT 清 Stop 位并唤醒停止态目标，停止态只被默认致命动作/SIGCONT 唤醒；`SIGCHLD` 收工通知、siginfo/子 pid/退出码缺失与多线程父进程目标线程近似选择均保持本 ADR 口径不变；信号嵌套/`sigaltstack`、Core 文件、18/29 超时兜底仍未做。详见 ADR-876。
+
+## 补记（2026-12-27，ADR-877——阶段 C 第八片 C8）
+
+本 ADR 未决中的「信号嵌套/`sigaltstack`」已由 ADR-877 落地：新增 `SYS_SIGALTSTACK=100` 与 `SA_ONSTACK`/`SA_NODEFER`、224 B v2 信号帧、`deliver` 允许嵌套并自动屏蔽当前信号、`sigreturn` 恢复 saved active/mask；`SIGCHLD` 通知仍只在无 handler 默认 Ignore 或 pending 路径挂 17 号位，不携带 `siginfo_t`/子 pid/退出码，多线程父进程目标线程仍为近似选择，这些未做项与 18/29 超时兜底不变；详见 ADR-877。

@@ -465,11 +465,17 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
 | 64 | `SYS_MMAP` | `rdi`=长度、`rsi`=flags（bit0 可写）、`rdx`=建议 VA（今天只收 0） | 页对齐 VA | -1/-4/-6/-15 |
 | 65 | `SYS_MUNMAP` | `rdi`=VA（**不收长度**） | `0` | -1/-8 |
 | 66 | `SYS_MPROTECT` | `rdi`=VA、`rsi`=长度、`rdx`=flags | 改到的页数 | -1/-8/-15 |
-| 67 | `SYS_SIGACTION` | `rdi`=signo（1..32）、`rsi`=handler、`rdx`=flags（今天只收 0） | 旧 handler（9/19 不可捕获，拒） | -1/-15 |
-| 68 | `SYS_SIGRETURN` | 无 | `0` | -2/-1 |
+| 67 | `SYS_SIGACTION` | `rdi`=signo（1..32）、`rsi`=handler、`rdx`=flags（ADR-877 起只收 `SA_ONSTACK=0x0800_0000`/`SA_NODEFER=0x4000_0000`，其余含旧 `1` 回 `-15`） | 旧 handler（9/19 不可捕获，拒） | -1/-15 |
+| 68 | `SYS_SIGRETURN` | 无 | `0`（ADR-877 v2 帧 224 B：校验双魔数与元数据范围后恢复 TrapFrame/active/mask；旧 192 B 帧被拒） | -2/-1 |
 | 69 | `SYS_SIGMASK` | `rdi`=how（今天只收 0）、`rsi`=mask | 旧 mask（屏蔽字自 ADR-858 起在投递路径生效） | -15 |
 | 70 | `SYS_FS_CREATE` | `rdi`=路径、`rsi`=路径长 | `0`（**不返回句柄**） | -1/-3/-6/-15 |
 | 71 | `SYS_FS_UNLINK` | `rdi`=路径、`rsi`=路径长 | `0` | -1/-3/-8/-11/-15 |
+
+**ADR-877（2026-12-27，阶段 C 第八片）追加第 100 号**（78/79 按 ADR-263 保持空闲，99 是 `SYS_NOT_A_NUMBER` 哨兵）：
+
+| 号 | 名字 | 参数 | 成功返回 | 失败 |
+| --- | --- | --- | --- | --- |
+| 100 | `SYS_SIGALTSTACK` | `rdi`=const `stack_t*`（0 仅查询）、`rsi`=`stack_t*` 旧值（可 0）；24 B Linux x86-64 `stack_t`：`ss_sp@0 u64`、`ss_flags@8 u32`、填充 12..16、`ss_size@16 u64`；`SS_ONSTACK=1`、`SS_DISABLE=2`、`MINSIGSTKSZ=2048` | `0`（启用要求 `sp!=0`、`size>=2048`、`sp+size` 不溢出；禁用忽略 sp/size；当前 rsp 在备用栈内时任何修改回 `-1`；先校验请求、再写 `old_ss`、最后应用） | -1/-2/-5 |
 
 **四条口径，每条都写清了「为什么不是另一种」：**
 
@@ -485,7 +491,7 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
 **今天不做、而且不假装做了的：**
 
 - `mmap` 只支持匿名（文件/VMO 映射走 14 号）；只接受整段 `munmap`/`mprotect`；
-- 信号**不嵌套**（`active != 0` 时不投递普通信号）；`SIGKILL`(9)/`SIGSTOP`(19) 不可捕获（`sigaction` 拒绝、
+- 信号嵌套与 `sigaltstack` 自 ADR-877 C8 起为最小实现：`SYS_SIGALTSTACK=100` 提供 Linux x86-64 24 B `stack_t`，`sigaction` 接受 `SA_ONSTACK`/`SA_NODEFER`，信号帧为 224 B v2（每层内嵌 saved active/mask），`deliver` 允许普通信号嵌套并在非 `SA_NODEFER` 时自动屏蔽当前信号，`sigreturn` 校验双魔数与范围后恢复，`SA_ONSTACK` 在备用栈压帧、禁用/已在备用栈时回退普通栈（ADR-877）；仍不做完整 `siginfo_t`/`ucontext_t`/`SA_RESTORER`/`SA_SIGINFO`、`SIG_BLOCK`/`SIG_UNBLOCK` 与用户态 `sigaltstack` 调用入口；`SIGKILL`(9)/`SIGSTOP`(19) 不可捕获（`sigaction` 拒绝、
   `handler_of` 恒 0，ADR-869 C1）；**`SIGKILL` 自 ADR-874 C5 起在 handler-active 时也立即终止**：
   `signal::take_kill_pending` 原子消费 9 号 pending 位，`deliver` 在 `active_of` 早退与普通 `take_pending` 前
   命中即 `park_fields(137)` 并计 `default_terminated`/`user::kills`，不增 `delivered`，不再等 18/29 的 3 秒兜底；

@@ -133,3 +133,7 @@ ADR-873 在 C3 的 `interrupt_pending` 唤醒机制之上补 `SIGCHLD`(17) 子�
 ## 补记（2026-12-27，ADR-876——阶段 C 第七片 C7）
 
 本 ADR 未决第 2 条中的真实作业控制已由 ADR-876 落地最小信号层状态机：默认 Stop 进入 pending 并在返回点停进 `Blocked(STOP_TOKEN)`，SIGCONT 清 Stop 位并唤醒停止态；`raise` 的通用 `wake_blocked_task` 对停止态目标只允许默认致命动作（无 handler Terminate/Core，含 SIGKILL）触发，普通可捕获信号与 Stop 只挂 pending，不破坏 C3 的 `interrupt_pending`/`E_INTR` 语义；`block_current` 仍按本 ADR 的 `wait_interrupted` 拒睡不变。仍未做信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程父进程目标线程精确选择与 18/29 超时兜底。详见 ADR-876。
+
+## 补记（2026-12-27，ADR-877——阶段 C 第八片 C8）
+
+本 ADR 未决中的信号嵌套/`sigaltstack` 已由 ADR-877 落地：`SYS_SIGALTSTACK=100` 的 24 B Linux x86-64 `stack_t` ABI 与 `SA_ONSTACK`/`SA_NODEFER` flags、224 B v2 信号帧、`deliver` 允许嵌套并自动屏蔽当前信号、`sigreturn` 恢复 saved active/mask 与备用栈切换。C3 的 `interrupt_pending`、`wait_interrupted`、`E_INTR=-19`、阻塞等待优先级（Condition > Interrupted > TimedOut）与 ABI 不变；嵌套只改变 handler-active 时普通信号可再次投递，不改变待处理信号唤醒阻塞等待与 `E_INTR` 口径。仍不做 Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程目标精确选择、18/29 超时兜底与完整 `siginfo_t`/`ucontext_t`/`SA_RESTORER`；详见 ADR-877。
