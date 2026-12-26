@@ -40,6 +40,26 @@ fn sig_eintr_waker() -> ! {
     loop { crate::tsc::spin(1_000); }
 }
 
+/// ADR-873 L 段的子进程工人：阻塞在 14 号队列上，等父进程侧 18 号收掉。
+#[cfg(feature = "handles")]
+fn sigchld_worker() -> ! {
+    const SIGCHLD_QID: u8 = 14;
+    if let Some(q) = crate::sync::wait_queue(SIGCHLD_QID) {
+        let tick = crate::clock::current().map_or_else(
+            crate::clock::max_tick_period_cycles,
+            |c| c.tick_period_cycles,
+        );
+        let _ = q.wait_while_until(
+            SIGCHLD_QID,
+            || false,
+            crate::tsc::now().wrapping_add(tick * 200),
+        );
+    }
+    crate::sched::finish_current();
+    crate::sched::yield_now();
+    loop { crate::tsc::spin(3_000); }
+}
+
 /// M4-1 的用户态闭环：进得去、回得来、参数与返回穿得过去、越界只杀这个任务。
 /// 它从红到绿拆出的五个缺陷（①–⑤）现场在 BACKLOG 的 M4-1 表里。
 /// **本条用例的判据清单（0 / 0b / 0c / 1…6，以及每条各挡一类什么错法）已搬进手册 §12.3.2**；
@@ -1042,6 +1062,264 @@ fn t_signal_roundtrip() -> bool {
     let k_ok = k_raise_masked && k_mask_held && k_unmasked && k_event_ok && k_wait_ok;
     signal::clear_task(task);
 
+    // ---- L：SIGCHLD 子进程收工通知（ADR-873）
+    // L1 单线程子进程被 18 号收掉 ⇒ 父任务 handler 收到 17，可投递并 sigreturn 复原；
+    // L2 两线程子进程只通知一次（默认忽略计数只 +1）；L3 空进程经 18 号终止也通知一次；
+    // L4 父槽销毁复用后 parent_gen 不符，旧子进程收工不得把 17 投给新住户。
+    let mut l_handler_ok = false;
+    let mut l_multi_ok = false;
+    let mut l_empty_ok = false;
+    let mut l_gen_ok = false;
+    if let Some(owner) = crate::sched::current_identity() {
+        const SIGCHLD_NO: u32 = 17;
+        let old_pid = crate::sched::proc_id_of(task);
+        if let Ok(job) = crate::proc::job_create(None, 8, 128) {
+            if let Ok(ppid) = crate::proc::proc_create(job) {
+                let pgen = crate::proc::proc_gen(ppid).unwrap_or(0);
+                let as_parent = pgen != 0 && crate::sched::set_proc_id(task, ppid);
+
+                if as_parent {
+                    signal::clear_task(task);
+                    let reg17 = signal::sigaction(task, SIGCHLD_NO, handler) == Some(0);
+                    if let Ok(c1) = crate::proc::proc_create_with_parent(job, ppid) {
+                        let c1g = crate::proc::proc_gen(c1).unwrap_or(0);
+                        let attach1 = c1g != 0 && crate::proc::proc_attach_thread(c1).is_ok();
+                        let mut w1 = usize::MAX;
+                        if attach1 {
+                            if let Ok(g) = crate::sched::spawn(sigchld_worker) {
+                                if crate::sched::set_proc_id(g, c1) {
+                                    w1 = g;
+                                } else {
+                                    let _ = crate::sched::terminate_task(g);
+                                }
+                            }
+                        }
+                        if w1 != usize::MAX {
+                            if let Ok(hp) = crate::capability::handle::grant_proc(
+                                owner, c1, c1g,
+                                crate::capability::handle::RIGHT_READ
+                                    | crate::capability::handle::RIGHT_WRITE,
+                            ) {
+                                let ign0 = signal::default_ignored();
+                                f.rax = user::SYS_PROCESS_KILL;
+                                f.rdi = hp.0;
+                                crate::user::syscall_dispatch(&mut f);
+                                let krc = f.rax;
+                                let pending17 = signal::interrupt_pending(task)
+                                    && signal::handler_of(task, SIGCHLD_NO) == handler;
+                                let lrip = f.rip;
+                                let lrsp = f.rsp;
+                                let d0 = signal::delivered();
+                                let delivered17 = user::deliver(&mut f);
+                                let jumped17 = delivered17 && f.rip == handler
+                                    && f.rsp < lrsp && f.rdi == 17
+                                    && signal::delivered() == d0 + 1
+                                    && signal::active_of(task) == SIGCHLD_NO;
+                                f.rax = user::SYS_SIGRETURN;
+                                crate::user::syscall_dispatch(&mut f);
+                                let restored17 = f.rip == lrip && f.rsp == lrsp
+                                    && signal::active_of(task) == 0;
+                                let terminated1 = crate::proc::proc_is_terminated(c1);
+                                let reaped1 = crate::proc::proc_reap(c1).is_ok();
+                                let closed1 = crate::capability::handle::close(hp, owner).is_ok();
+                                let worker_gone1 = matches!(
+                                    crate::sched::state_of(w1),
+                                    crate::sched::TaskState::Done | crate::sched::TaskState::Free
+                                );
+                                let _ = drain_reap();
+                                l_handler_ok = reg17 && krc == 1 && pending17 && jumped17
+                                    && restored17 && signal::default_ignored() == ign0
+                                    && terminated1 && reaped1 && closed1 && worker_gone1;
+                            }
+                        }
+                        if !crate::proc::proc_is_terminated(c1) {
+                            if w1 != usize::MAX {
+                                let _ = crate::sched::terminate_task(w1);
+                            }
+                            let _ = drain_reap();
+                            if attach1 {
+                                let _ = crate::proc::proc_detach_thread(c1);
+                            }
+                            let _ = crate::proc::proc_discard(c1);
+                        } else if crate::proc::proc_gen(c1).is_some() {
+                            let _ = crate::proc::proc_reap(c1);
+                        }
+                    }
+                }
+
+                if as_parent && !crate::proc::proc_is_terminated(ppid) {
+                    signal::clear_task(task);
+                    let ign0 = signal::default_ignored();
+                    if let Ok(c2) = crate::proc::proc_create_with_parent(job, ppid) {
+                        let c2g = crate::proc::proc_gen(c2).unwrap_or(0);
+                        let att_a = c2g != 0 && crate::proc::proc_attach_thread(c2).is_ok();
+                        let att_b = att_a && crate::proc::proc_attach_thread(c2).is_ok();
+                        let mut ws = [usize::MAX; 2];
+                        if att_b {
+                            for i in 0..2 {
+                                if let Ok(g) = crate::sched::spawn(sigchld_worker) {
+                                    if crate::sched::set_proc_id(g, c2) {
+                                        ws[i] = g;
+                                    } else {
+                                        let _ = crate::sched::terminate_task(g);
+                                    }
+                                }
+                            }
+                        }
+                        if att_b && ws[0] != usize::MAX && ws[1] != usize::MAX {
+                            if let Ok(hp) = crate::capability::handle::grant_proc(
+                                owner, c2, c2g,
+                                crate::capability::handle::RIGHT_READ
+                                    | crate::capability::handle::RIGHT_WRITE,
+                            ) {
+                                f.rax = user::SYS_PROCESS_KILL;
+                                f.rdi = hp.0;
+                                crate::user::syscall_dispatch(&mut f);
+                                let krc = f.rax;
+                                let single_notice = signal::default_ignored() == ign0 + 1
+                                    && !signal::interrupt_pending(task)
+                                    && signal::take_pending(task) == 0;
+                                let terminated2 = crate::proc::proc_is_terminated(c2);
+                                let reaped2 = crate::proc::proc_reap(c2).is_ok();
+                                let closed2 =
+                                    crate::capability::handle::close(hp, owner).is_ok();
+                                let _ = drain_reap();
+                                l_multi_ok = krc == 2 && single_notice
+                                    && terminated2 && reaped2 && closed2;
+                            }
+                        }
+                        if !crate::proc::proc_is_terminated(c2) {
+                            for g in ws {
+                                if g != usize::MAX {
+                                    let _ = crate::sched::terminate_task(g);
+                                }
+                            }
+                            let _ = drain_reap();
+                            if att_b {
+                                let _ = crate::proc::proc_detach_thread(c2);
+                                let _ = crate::proc::proc_detach_thread(c2);
+                            } else if att_a {
+                                let _ = crate::proc::proc_detach_thread(c2);
+                            }
+                            let _ = crate::proc::proc_discard(c2);
+                        }
+                    }
+                }
+
+                if as_parent {
+                    signal::clear_task(task);
+                    let ign0 = signal::default_ignored();
+                    if let Ok(c3) = crate::proc::proc_create_with_parent(job, ppid) {
+                        let c3g = crate::proc::proc_gen(c3).unwrap_or(0);
+                        if c3g != 0 {
+                            if let Ok(hp) = crate::capability::handle::grant_proc(
+                                owner, c3, c3g,
+                                crate::capability::handle::RIGHT_READ
+                                    | crate::capability::handle::RIGHT_WRITE,
+                            ) {
+                                f.rax = user::SYS_PROCESS_KILL;
+                                f.rdi = hp.0;
+                                crate::user::syscall_dispatch(&mut f);
+                                let krc = f.rax;
+                                let noticed = signal::default_ignored() == ign0 + 1
+                                    && !signal::interrupt_pending(task);
+                                let terminated3 = crate::proc::proc_is_terminated(c3);
+                                let reaped3 = crate::proc::proc_reap(c3).is_ok();
+                                let closed3 =
+                                    crate::capability::handle::close(hp, owner).is_ok();
+                                l_empty_ok = krc == 0 && noticed
+                                    && terminated3 && reaped3 && closed3;
+                            }
+                        }
+                        if !crate::proc::proc_is_terminated(c3) {
+                            let _ = crate::proc::proc_discard(c3);
+                        }
+                    }
+                }
+
+                signal::clear_task(task);
+                if as_parent {
+                    if let Ok(c4) = crate::proc::proc_create_with_parent(job, ppid) {
+                        let c4g = crate::proc::proc_gen(c4).unwrap_or(0);
+                        let att4 = c4g != 0 && crate::proc::proc_attach_thread(c4).is_ok();
+                        let mut w4 = usize::MAX;
+                        if att4 {
+                            if let Ok(g) = crate::sched::spawn(sigchld_worker) {
+                                if crate::sched::set_proc_id(g, c4) {
+                                    w4 = g;
+                                } else {
+                                    let _ = crate::sched::terminate_task(g);
+                                }
+                            }
+                        }
+                        if w4 != usize::MAX {
+                            let restored = crate::sched::set_proc_id(task, old_pid);
+                            let discarded = restored && crate::proc::proc_discard(ppid).is_ok();
+                            if discarded {
+                                if let Ok(p2) = crate::proc::proc_create(job) {
+                                    let same_slot = p2 == ppid;
+                                    let p2g = crate::proc::proc_gen(p2).unwrap_or(0);
+                                    let reattached = same_slot && p2g != pgen
+                                        && crate::sched::set_proc_id(task, p2);
+                                    if reattached {
+                                        let _ = signal::sigaction(task, SIGCHLD_NO, handler);
+                                        let ign0 = signal::default_ignored();
+                                        if let Ok(hp) = crate::capability::handle::grant_proc(
+                                            owner, c4, c4g,
+                                            crate::capability::handle::RIGHT_READ
+                                                | crate::capability::handle::RIGHT_WRITE,
+                                        ) {
+                                            f.rax = user::SYS_PROCESS_KILL;
+                                            f.rdi = hp.0;
+                                            crate::user::syscall_dispatch(&mut f);
+                                            let krc = f.rax;
+                                            let not_stale = !signal::interrupt_pending(task)
+                                                && signal::take_pending(task) == 0
+                                                && signal::default_ignored() == ign0;
+                                            let terminated4 =
+                                                crate::proc::proc_is_terminated(c4);
+                                            let reaped4 = crate::proc::proc_reap(c4).is_ok();
+                                            let closed4 = crate::capability::handle::close(
+                                                hp, owner,
+                                            ).is_ok();
+                                            let _ = drain_reap();
+                                            l_gen_ok = krc == 1 && not_stale
+                                                && terminated4 && reaped4 && closed4;
+                                        }
+                                    }
+                                    let _ = crate::sched::set_proc_id(task, old_pid);
+                                    let _ = crate::proc::proc_discard(p2);
+                                }
+                            }
+                            if !crate::proc::proc_is_terminated(c4) {
+                                let _ = crate::sched::terminate_task(w4);
+                                let _ = drain_reap();
+                                if att4 {
+                                    let _ = crate::proc::proc_detach_thread(c4);
+                                }
+                                let _ = crate::proc::proc_discard(c4);
+                            } else if crate::proc::proc_gen(c4).is_some() {
+                                let _ = crate::proc::proc_reap(c4);
+                            }
+                        } else if att4 {
+                            let _ = crate::proc::proc_detach_thread(c4);
+                            let _ = crate::proc::proc_discard(c4);
+                        } else {
+                            let _ = crate::proc::proc_discard(c4);
+                        }
+                    }
+                }
+                let _ = crate::sched::set_proc_id(task, old_pid);
+                signal::clear_task(task);
+                if crate::proc::proc_gen(ppid) == Some(pgen) {
+                    let _ = crate::proc::proc_discard(ppid);
+                }
+            }
+            let _ = crate::proc::job_destroy(job);
+        }
+    }
+    let l_ok = l_handler_ok && l_multi_ok && l_empty_ok && l_gen_ok;
+
     // ---- J：槽复用清信号 + 默认终止动作真跑一次（ADR-869）
     // 先把所有槽的 SIGUSR1 脏上 handler：新任务槽必须由 spawn 清掉，否则会继承死者 handler。
     let stale = 0x1000_8000u64;
@@ -1112,7 +1390,7 @@ fn t_signal_roundtrip() -> bool {
         && bogus_rejected && rip_untouched
         && signo0_rejected && flags_rejected && mask_set
         && mask_enforced && unblockable_ok
-        && table_range && ignored_ok && stop_drop_ok && term_pending && k_ok && default_ok;
+        && table_range && ignored_ok && stop_drop_ok && term_pending && k_ok && l_ok && default_ok;
     crate::log_info!(
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
          D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
@@ -1121,6 +1399,7 @@ fn t_signal_roundtrip() -> bool {
          H(96号={} 2047号={} 越界拒={}) \
          I(CHLD忽略={} STOP丢弃={} TERM待处理={}) \
          K(屏蔽遮挡={} event中断={} 码-19={} wait中断={}) \
+         L(handler投递={} 多线程一次={} 空进程={} 世代拒={}) \
          J(槽清={} 回收清={} 默认终止={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
         bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
@@ -1128,6 +1407,7 @@ fn t_signal_roundtrip() -> bool {
         kill_rejected, stop_rejected, raised9 && took9, block_refused,
         h96_ok, htop_ok, oob_ok, ignored_ok, stop_drop_ok, term_pending,
         k_mask_held && k_unmasked, k_event_ok, user::E_INTR == u64::MAX - 18, k_wait_ok,
+        l_handler_ok, l_multi_ok, l_empty_ok, l_gen_ok,
         spawn_cleared, cleared_on_reap, default_ok, ok
     );
     if !ok {

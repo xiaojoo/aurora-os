@@ -56,6 +56,9 @@ use crate::dyntable as dt;
 /// 而今天**没有任何**调用方需要第 33 号以后的信号。
 pub const NSIG: u32 = 32;
 
+/// 子进程收工通知（ADR-873）：Linux x86-64 的 SIGCHLD=17，默认动作 Ignore。
+pub const SIGCHLD: u32 = 17;
+
 /// 一次 `sigaction` 注册的 handler。`0` = 未注册（默认动作）。
 ///
 /// 存成 `u64` 而不是函数指针：用户态地址，内核**不校验也不解引用**它——

@@ -145,3 +145,7 @@ ADR-869 未决第 2/3 条里「18/29 `kill` 走信号、阻塞任务被信号唤
 ## 补记（2026-12-27，ADR-872——阶段 C 第三片 C3）
 
 ADR-869 未决第 2 条中的 `EINTR` 已由 ADR-872 落地：未屏蔽待处理信号唤醒阻塞等待，`EVENT_WAIT`/pipe 阻塞读写/17/19 进程等待回新错误码 -19（`E_INTR = u64::MAX-18`，不复用 `-4`）；`WaitError/WaitOutcome::Interrupted` + `WaitOps::interrupted` 同口径接入 `block_current`；`sys_event_wait` 有限超时单位不一致疑似既有缺陷未修。仍余 `SIGCHLD`/wait、真实作业控制、信号嵌套/`sigaltstack`、Core 文件与 handler-active SIGKILL。判据与变异见 ADR-872（handles 173/173、pipe 177/177、check 56/56）。
+
+## 补记（2026-12-27，ADR-873——阶段 C 第四片 C4）
+
+ADR-873 在 C1 默认动作表之上补齐 `SIGCHLD`(17) 收工通知：子进程最后一条线程退出，或空进程经 18 号终止时，调度层在锁外按创建时记录的 `parent_gen` 校验父槽后向父进程线程 `raise(17)`；无 handler 按本 ADR 的 Ignore 表立即消费并计 `IGNORED`，注册了 handler 则进入 pending 并由既有投递路径跳转。判据是 `t_signal_roundtrip` L 段四格（handles 173/173、pipe 177/177 PASS(33)，四条最终源码变异 FAIL(35)，`check` 56/56），详见 ADR-873。**仍不做**：真实作业控制、信号嵌套/`sigaltstack`、Core 文件、handler-active SIGKILL、`SIGCHLD` siginfo/子 pid/退出码。

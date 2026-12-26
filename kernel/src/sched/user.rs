@@ -3035,7 +3035,10 @@ fn sys_process_kill_core(h: crate::capability::handle::Handle, owner: (usize, u3
     if killed == 0 {
         // 启动失败可能只造出 Proc/AS，线程还没建。18 号仍要把这条半成品置成僵尸，
         // 否则父侧 proc_reap 会被 Denied 挡住，进程槽与 Job 额度永久泄漏。
-        let _ = crate::proc::proc_terminate_empty(pid, pgen, 1);
+        // ADR-873：空进程终止同样给父进程发 SIGCHLD。
+        if let Ok(parent) = crate::proc::proc_terminate_empty(pid, pgen, 1) {
+            crate::sched::notify_child_exit(parent);
+        }
     }
     killed as u64
 }

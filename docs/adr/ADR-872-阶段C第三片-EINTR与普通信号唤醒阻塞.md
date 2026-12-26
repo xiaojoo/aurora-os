@@ -117,3 +117,7 @@ ADR-870（C2）只把 `SIGKILL` 接到了阻塞唤醒上：`block_current` 看�
 2. **阶段 C 余项（未做）**：`SIGCHLD`/wait 语义、真实作业控制（Stop/Continue 仍丢弃并计 `DROPPED`）、信号嵌套/`sigaltstack`、Core 文件；handler-active 时 `SIGKILL` 仍按 ADR-870 的 3 秒超时兜底，退出码可能为 1 而非 137；整个阶段 C 未收口。
 3. **未验证**：整链 `test` 126 行矩阵、其它特性档、Miri/fuzz、多核并发信号/中断压力、真机 M7；未对「被屏蔽信号在解除屏蔽后立即打断下一次等待」做专门时序用例（K0 只验证 pending/take 口径）。
 4. **工程状态**：本片在隔离 worktree `H:\aurora-os-c1` 完成，主工作树 `H:\aurora-os` 的并行未提交改动未带入；合并最新 `main` 时发现并行提交已占用 ADR-871（音乐播放器 `aui-music`），故本草案由 ADR-871 重编号为 ADR-872，实测内容不变；AOCI MCP 在本会话不可用，仓库认知索引未更新。
+
+## 补记（2026-12-27，ADR-873——阶段 C 第四片 C4）
+
+ADR-873 在 C3 的 `interrupt_pending` 唤醒机制之上补 `SIGCHLD`(17) 子进程收工通知：`proc_thread_exited` 只在最后一条线程退出时返回 `(parent_pid,parent_gen)`，`notify_child_exit` 先 `proc_live(pid,pgen)` 校验父槽世代再向父进程线程 `raise(17)`；父进程若阻塞在等待上会经 C3 的 `interrupt_pending` 被唤醒并按既有返回路径投递 handler 或按默认 Ignore 消费。未修改 C3 的 `EINTR` 返回码、`WaitError`/`WaitOutcome::Interrupted` 或等待优先级；`SIGCHLD` 仍不携带 siginfo/子 pid/退出码。判据与四条最终源码变异见 ADR-873。

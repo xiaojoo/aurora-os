@@ -776,7 +776,7 @@ fn terminate_task_checked(task: usize, expect_id: Option<u32>) -> bool {
         return false;
     }
     let cpu = cpu_of(task);
-    let (slot, on_cpu_now, has_bag, was_blocked, dead_id) = {
+    let (slot, on_cpu_now, has_bag, was_blocked, dead_id, child_parent) = {
     let mut s = rq(cpu);
         let slot = slot_of(task);
         if s.tasks[slot].state == TaskState::Free {
@@ -849,19 +849,21 @@ fn terminate_task_checked(task: usize, expect_id: Option<u32>) -> bool {
         // 补 mark/信号。REAP 牌进锁；两个 task_wait_signal 与 proc_thread_exited 只做
         // 原子读写、不取锁（PROC_STATE 是原子表），也必须在同一段里完成，否则等待者
         // 会看到任务已结束却收不到信号。
-        if dead_proc != crate::proc::NO_PROC {
+        let child_parent = if dead_proc != crate::proc::NO_PROC {
             let code = match exit_code_recorded(task) {
                 Some(c) => c,
                 None => 1,
             };
-            crate::proc::proc_thread_exited(dead_proc, code);
-        }
+            crate::proc::proc_thread_exited(dead_proc, code)
+        } else {
+            None
+        };
         REAP_SIGNAL[cpu].mark();
         task_wait_signal(TW_TASK, task as u32, 1);
         if dead_proc != crate::proc::NO_PROC {
             task_wait_signal(TW_PROC, u32::from(dead_proc), 1);
         }
-        (slot, s.current == task, s.tasks[slot].owned.count() > 0, was_blocked, s.tasks[slot].id)
+        (slot, s.current == task, s.tasks[slot].owned.count() > 0, was_blocked, s.tasks[slot].id, child_parent)
     };
     // P6a：旁观者终止也算收工（这条路径把槽直接标 Free），等待者同样要收到发布
     // （已连同 state=Free 在锁内发布，见上面的临界区说明）。
@@ -913,6 +915,7 @@ fn terminate_task_checked(task: usize, expect_id: Option<u32>) -> bool {
             release_owned_checked(cpu, slot, Some(dead_id));
         }
     }
+    notify_child_exit(child_parent);
     true
 }
 
@@ -2054,6 +2057,37 @@ fn wait_interrupted(task: usize) -> bool {
     crate::sched::signal::interrupt_pending(task)
 }
 
+/// ADR-873：子进程进入终止态后给父进程投递 SIGCHLD（只在父进程槽世代仍匹配时）。
+///
+/// 调用前提：**不得持有 RUNQ/VMM/等待队列锁**（`proc_thread_exited` 自己仍保持锁外原子写，
+/// 通知动作由调用方在放掉 RUNQ 之后调这里）。按 `proc_id` 找父进程的线程；
+/// 优先选注册过 SIGCHLD handler 的线程，避免多线程父进程里默认忽略线程吞掉通知。
+fn notify_child_exit(parent: Option<(u16, u32)>) {
+    let Some((pid, pgen)) = parent else { return; };
+    if pid == crate::proc::NO_PROC || pgen == 0 || !crate::proc::proc_live(pid, pgen) {
+        return;
+    }
+    let mut fallback = None;
+    for gi in 0..MAX_TASKS_TOTAL {
+        if proc_id_of(gi) != pid {
+            continue;
+        }
+        if !matches!(state_of(gi), TaskState::Running | TaskState::Runnable | TaskState::Blocked(_)) {
+            continue;
+        }
+        if signal::handler_of(gi, signal::SIGCHLD) != 0 {
+            let _ = signal::raise(gi, signal::SIGCHLD);
+            return;
+        }
+        if fallback.is_none() {
+            fallback = Some(gi);
+        }
+    }
+    if let Some(gi) = fallback {
+        let _ = signal::raise(gi, signal::SIGCHLD);
+    }
+}
+
 /// 当前 TSC 读数（ADR-870）：给 kill 等待预算与 wait_for_task 共用，保持 time 站点数不增。
 fn now_cycles() -> u64 {
     crate::tsc::now()
@@ -2904,14 +2938,17 @@ extern "C" fn trampoline() -> ! {
     // proc_id 是一次性边令牌（取走即置回 NO_PROC），所以自己调过 finish_current、
     // 又从工人函数 return 出来的任务不会被减两次线程计数。
     let pid = my_rq().tasks[slot_of(me)].proc_id;
-    if pid != crate::proc::NO_PROC {
+    let child_parent = if pid != crate::proc::NO_PROC {
         my_rq().tasks[slot_of(me)].proc_id = crate::proc::NO_PROC;
-        crate::proc::proc_thread_exited(pid, 0);
-    }
+        crate::proc::proc_thread_exited(pid, 0)
+    } else {
+        None
+    };
     {
         let mut s = my_rq();
         s.tasks[slot_of(me)].state = TaskState::Done;
     }
+    notify_child_exit(child_parent);
     loop {
         crate::tsc::spin(1000);
     }
@@ -3556,24 +3593,30 @@ pub fn finish_current() {
     // 状态、REAP 牌与等待信号必须在同一个 RUNQ 临界区里发布（grind #6）：
     // 旧写法先解锁置 Done、再锁外 mark/发信号；timer 若在这两句之间抢占，已 Done
     // 的任务会被换下且永不恢复，mark/信号丢失 ⇒ 等待者永久停住、回收也看不见它。
-    let mut s = rq(cpu);
-    let pid = s.tasks[slot].proc_id;
-    if pid != crate::proc::NO_PROC {
-        s.tasks[slot].proc_id = crate::proc::NO_PROC;
-        crate::proc::proc_thread_exited(pid, 0);
-    }
-    // W3 P3：先置结局再摘牌（同 trampoline 那条理由）。
-    s.tasks[slot].state = TaskState::Done;
-    // 正常收工也要登记待收。此刻它还是 current，reap 会重新置脏并跳过这条栈；
-    // 换人后的下一次抢占点再收，既不是立刻收，也不靠覆盖计数记住这件事。
-    REAP_SIGNAL[cpu].mark();
-    // P6a：先置 signal 再发布等待者。这里只原子写，真唤醒在抢占点的 need 闸之后做
-    // （收工出口可能在持锁的故障路径上）。proc_thread_exited 与 task_wait_signal
-    // 都是纯原子写、不取锁，所以与 state=Done 同处临界区不改变锁序。
-    task_wait_signal(TW_TASK, me as u32, 1);
-    if pid != crate::proc::NO_PROC {
-        task_wait_signal(TW_PROC, u32::from(pid), 1);
-    }
+    let child_parent = {
+        let mut s = rq(cpu);
+        let pid = s.tasks[slot].proc_id;
+        let child_parent = if pid != crate::proc::NO_PROC {
+            s.tasks[slot].proc_id = crate::proc::NO_PROC;
+            crate::proc::proc_thread_exited(pid, 0)
+        } else {
+            None
+        };
+        // W3 P3：先置结局再摘牌（同 trampoline 那条理由）。
+        s.tasks[slot].state = TaskState::Done;
+        // 正常收工也要登记待收。此刻它还是 current，reap 会重新置脏并跳过这条栈；
+        // 换人后的下一次抢占点再收，既不是立刻收，也不靠覆盖计数记住这件事。
+        REAP_SIGNAL[cpu].mark();
+        // P6a：先置 signal 再发布等待者。这里只原子写，真唤醒在抢占点的 need 闸之后做
+        // （收工出口可能在持锁的故障路径上）。proc_thread_exited 与 task_wait_signal
+        // 都是纯原子写、不取锁，所以与 state=Done 同处临界区不改变锁序。
+        task_wait_signal(TW_TASK, me as u32, 1);
+        if pid != crate::proc::NO_PROC {
+            task_wait_signal(TW_PROC, u32::from(pid), 1);
+        }
+        child_parent
+    };
+    notify_child_exit(child_parent);
 }
 
 /// **被杀**那条路径的"标结束"：`finish_current` 做的事 + 登记一次待回收。
@@ -3592,18 +3635,24 @@ pub fn kill_current_code(exit_code: u32) {
     let slot = slot_of(me);
     // 与 finish_current 同一发布纪律：Done / REAP 牌 / 等待信号同处一个临界区，
     // 不留“状态已可见、牌还没置”的抢占窗口（grind #6 的 t_reap_premise 同形）。
-    let mut s = rq(cpu);
-    let pid = s.tasks[slot].proc_id;
-    if pid != crate::proc::NO_PROC {
-        s.tasks[slot].proc_id = crate::proc::NO_PROC;
-        crate::proc::proc_thread_exited(pid, exit_code);
-    }
-    s.tasks[slot].state = TaskState::Done;
-    REAP_SIGNAL[cpu].mark();
-    task_wait_signal(TW_TASK, me as u32, 1);
-    if pid != crate::proc::NO_PROC {
-        task_wait_signal(TW_PROC, u32::from(pid), 1);
-    }
+    let child_parent = {
+        let mut s = rq(cpu);
+        let pid = s.tasks[slot].proc_id;
+        let child_parent = if pid != crate::proc::NO_PROC {
+            s.tasks[slot].proc_id = crate::proc::NO_PROC;
+            crate::proc::proc_thread_exited(pid, exit_code)
+        } else {
+            None
+        };
+        s.tasks[slot].state = TaskState::Done;
+        REAP_SIGNAL[cpu].mark();
+        task_wait_signal(TW_TASK, me as u32, 1);
+        if pid != crate::proc::NO_PROC {
+            task_wait_signal(TW_PROC, u32::from(pid), 1);
+        }
+        child_parent
+    };
+    notify_child_exit(child_parent);
 }
 
 /// 第 i 个任务登记归属哪个 CPU。用例用它核对 `gidx/cpu_of/slot_of` 这组算术：

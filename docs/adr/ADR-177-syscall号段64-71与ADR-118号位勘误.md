@@ -293,3 +293,7 @@ Terminate/Core 置 pending），`deliver` 在 ring3 返回点按 `128+signo` 终
 ### 补记（2026-12-27，ADR-872，阶段 C 第三片）
 
 `EINTR` 与普通信号唤醒阻塞等待已由 ADR-872 C3 落地：`signal::interrupt_pending` 按 `mask & !UNBLOCKABLE` 判可投递 pending，`raise` 对任意可投递信号调 `sched::wake_blocked_task`；`sync::WaitError/WaitOutcome::Interrupted` 与 `WaitOps::interrupted` 让 `wait_while`/`wait_while_until` 返回 `Interrupted`（优先级 Condition > Interrupted > TimedOut），`block_current` 用同一判据拒睡；ABI 末尾追加 `AbiError::Interrupted=19`（`E_INTR=u64::MAX-18`，不复用 `Denied` 的 -4），`EVENT_WAIT`/pipe 阻塞读写/17/19 进程等待接入。判据是 `t_signal_roundtrip` K 段与 `t_wait_timeout` 场景 3/4（handles 173/173 PASS(33)、pipe 177/177 PASS(33)，四条最终源码变异均 FAIL(35)，`check` 56/56），详见 ADR-872。**仍不做**：`SIGCHLD`/wait、真实作业控制、信号嵌套/`sigaltstack`、Core 文件、handler-active SIGKILL；`sys_event_wait` 有限超时微秒/周期单位不一致疑似既有缺陷未修。
+
+### 补记（2026-12-27，ADR-873，阶段 C 第四片）
+
+`SIGCHLD`(17) 子进程收工通知由 ADR-873 C4 落地：子进程最后一条线程退出（含正常/被杀收工）或空进程经 18 号终止时，`proc_thread_exited`/`proc_terminate_empty` 返回父身份 `(parent_pid,parent_gen)`，调度层在放掉 RUNQ 后经 `notify_child_exit` 校验父槽世代并向父进程线程 `signal::raise(gi,17)`（优先注册了 17 handler 的线程，否则第一个活跃线程）；无 handler 按 C1 默认 Ignore 消费计 `IGNORED`，有 handler 进入 pending 走既有投递；17/19 既有等待语义不变。**仍不做**：真实作业控制、信号嵌套/`sigaltstack`、Core 文件、handler-active SIGKILL、`SIGCHLD` siginfo/子 pid/退出码；多线程父进程目标线程选择为近似实现。判据是 `t_signal_roundtrip` L 段四格与四条最终源码变异，详见 ADR-873。

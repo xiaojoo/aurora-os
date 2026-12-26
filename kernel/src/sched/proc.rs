@@ -101,7 +101,10 @@ struct ProcEntry {
     /// 只在 `used` 为真期间有效；由 `proc_create` 在 VMM 内写，`proc_reap`/`proc_discard` 在 VMM 内读。
     job: u16,
     /// 父进程号（ADR-837：任务监视器进程树用）。创建时写入，销毁随槽复位；无父为 `NO_PROC`。
-    parent_pid: u16,
+    /// ADR-873：改成原子量，`proc_thread_exited` 在锁外读它决定 SIGCHLD 目标。
+    parent_pid: AtomicU16,
+    /// 父进程创建时的世代（ADR-873）：子进程收工时校验父槽没有被复用。
+    parent_gen: AtomicU32,
     threads: AtomicU16,
     signal: AtomicU32,
     /// 这个进程名下那张 AS 的 `(槽号, 世代)`（P5c-3a，ADR-075 决策 8）。
@@ -151,7 +154,8 @@ const PROC_EMPTY: ProcEntry = ProcEntry {
     aspace: NO_ASPACE,
     as_gen: 0,
     job: 0,
-    parent_pid: NO_PROC,
+    parent_pid: AtomicU16::new(NO_PROC),
+    parent_gen: AtomicU32::new(0),
     threads: AtomicU16::new(0),
     signal: AtomicU32::new(SIG_RUNNING),
     fd_table: AtomicU64::new(0),
@@ -186,7 +190,7 @@ fn st() -> &'static mut ProcState {
 /// 锁外的表引用：**只允许碰原子字段**。
 fn st_atomic() -> &'static ProcState {
     // SAFETY: 见上面 Sync 的论证。调用方（proc_thread_exited / proc_signal / 两个 count）
-    // 只读 used、只读写 threads/signal，不读非原子的 job，也不碰 jobs 表的其余字段。
+    // 只读 used、只读写 threads/signal/parent_pid/parent_gen，不读非原子的 job，也不碰 jobs 表的其余字段。
     unsafe { &*S.0.get() }
 }
 
@@ -256,9 +260,18 @@ pub fn proc_create_with_parent(job: u16, parent_pid: u16) -> Result<u16, ProcErr
             .iter()
             .position(|p| !alive_flag(&p.used))
             .ok_or(ProcError::TableFull)?;
+        let parent_gen = if parent_pid == NO_PROC {
+            0
+        } else {
+            s.procs
+                .get(parent_pid as usize)
+                .filter(|p| alive_flag(&p.used))
+                .map_or(0, |p| p.gen)
+        };
         s.procs[slot].gen = s.procs[slot].gen.wrapping_add(1);
         s.procs[slot].job = job;
-        s.procs[slot].parent_pid = parent_pid;
+        s.procs[slot].parent_pid.store(parent_pid, Ordering::Relaxed);
+        s.procs[slot].parent_gen.store(parent_gen, Ordering::Relaxed);
         s.procs[slot].threads.store(0, Ordering::Relaxed);
         s.procs[slot].signal.store(SIG_RUNNING, Ordering::Relaxed);
         s.procs[slot].used.store(true, Ordering::Release);
@@ -306,20 +319,30 @@ pub fn proc_attach_thread(proc_id: u16) -> Result<(), ProcError> {
 
 /// 收工出口调：**不取锁**。减线程计数；最后一条线程退出时把进程置成终止态（僵尸）。
 /// 额度与槽位留到 `proc_reap` 才还。
-pub fn proc_thread_exited(proc_id: u16, exit_code: u32) {
+///
+/// ADR-873：**只在最后一条线程退出时**返回 `Some((parent_pid, parent_gen))`，
+/// 由调度层在放掉 RUNQ 之后给父进程投递 SIGCHLD；先读父身份再发布终止信号，
+/// 避免与紧跟着的 `proc_reap` 复位槽位竞争。
+pub fn proc_thread_exited(proc_id: u16, exit_code: u32) -> Option<(u16, u32)> {
     if proc_id == NO_PROC {
-        return;
+        return None;
     }
     let s = st_atomic();
-    if let Some(p) = s.procs.get(proc_id as usize) {
-        if !alive_flag(&p.used) {
-            return;
-        }
-        // 每条线程都要减，只有最后一条置 signal；置过之后再减不覆盖结局。
-        if p.threads.fetch_sub(1, Ordering::AcqRel) <= 1 {
-            p.signal.store(SIG_TERMINATED | (exit_code & !SIG_TERMINATED), Ordering::Release);
+    let p = s.procs.get(proc_id as usize)?;
+    if !alive_flag(&p.used) {
+        return None;
+    }
+    // 每条线程都要减，只有最后一条置 signal；置过之后再减不覆盖结局。
+    let prev = p.threads.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        let ppid = p.parent_pid.load(Ordering::Relaxed);
+        let pgen = p.parent_gen.load(Ordering::Relaxed);
+        p.signal.store(SIG_TERMINATED | (exit_code & !SIG_TERMINATED), Ordering::Release);
+        if prev == 1 && ppid != NO_PROC && pgen != 0 {
+            return Some((ppid, pgen));
         }
     }
+    None
 }
 
 /// 一张进程快照（ADR-132：27/28 号共用）。**全整数、不含指针**。
@@ -365,7 +388,7 @@ pub fn proc_info(idx: usize) -> Option<ProcInfo> {
             return None;
         }
         let sig = e.signal.load(Ordering::Acquire);
-        Some((e.gen, e.job, e.aspace, e.parent_pid, e.threads.load(Ordering::Acquire), sig))
+        Some((e.gen, e.job, e.aspace, e.parent_pid.load(Ordering::Acquire), e.threads.load(Ordering::Acquire), sig))
     });
     let (gen, job, aspace, parent_pid, threads, sig) = live?;
     Some(ProcInfo {
@@ -454,7 +477,8 @@ fn proc_reap_inner(proc_id: u16, expected_gen: Option<u32>) -> Result<u32, ProcE
 /// 有线程或已终止的一律拒绝——那种结局只能走 `proc_reap`。
 #[inline(always)]
 pub fn proc_discard(proc_id: u16) -> Result<(), ProcError> {
-    let Some((aspace, fd_base, fd_bytes)) = proc_finish_empty(proc_id, None, 0)? else {
+    let (cleaned, _) = proc_finish_empty(proc_id, None, 0)?;
+    let Some((aspace, fd_base, fd_bytes)) = cleaned else {
         return Ok(());
     };
     if aspace != NO_ASPACE {
@@ -472,8 +496,8 @@ pub fn proc_discard(proc_id: u16) -> Result<(), ProcError> {
 /// 把一条**还没有线程**的运行中进程置成终止态，供 18 号清理启动失败半成品。
 /// 已有线程或已终止都不动；调用方持 Proc 句柄并已核过世代。
 #[cfg(feature = "handles")]
-pub fn proc_terminate_empty(proc_id: u16, expected_gen: u32, exit_code: u32) -> Result<(), ProcError> {
-    proc_finish_empty(proc_id, Some(expected_gen), exit_code).map(|_| ())
+pub fn proc_terminate_empty(proc_id: u16, expected_gen: u32, exit_code: u32) -> Result<Option<(u16, u32)>, ProcError> {
+    proc_finish_empty(proc_id, Some(expected_gen), exit_code).map(|(_, parent)| parent)
 }
 
 /// `discard` 与 `terminate_empty` 共用同一个 VMM 临界区，避免给 sched->memory 棘轮再加站点。
@@ -482,7 +506,7 @@ fn proc_finish_empty(
     proc_id: u16,
     expected_gen: Option<u32>,
     exit_code: u32,
-) -> Result<Option<(u16, u64, usize)>, ProcError> {
+) -> Result<(Option<(u16, u64, usize)>, Option<(u16, u32)>), ProcError> {
     let cleaned = mm::with_vmm_lock(|| {
         let s = st();
         let p = s.procs.get_mut(proc_id as usize).ok_or(ProcError::NoSuchProc)?;
@@ -494,13 +518,20 @@ fn proc_finish_empty(
                 return Err(ProcError::NoSuchProc);
             }
             if p.signal.load(Ordering::Acquire) & SIG_TERMINATED != 0 {
-                return Ok(None);
+                return Ok((None, None));
             }
             if p.threads.load(Ordering::Acquire) != 0 {
                 return Err(ProcError::Denied);
             }
+            let ppid = p.parent_pid.load(Ordering::Relaxed);
+            let pgen = p.parent_gen.load(Ordering::Relaxed);
             p.signal.store(SIG_TERMINATED | (exit_code & !SIG_TERMINATED), Ordering::Release);
-            return Ok(None);
+            let parent = if ppid != NO_PROC && pgen != 0 {
+                Some((ppid, pgen))
+            } else {
+                None
+            };
+            return Ok((None, parent));
         }
         if p.threads.load(Ordering::Acquire) != 0
             || p.signal.load(Ordering::Acquire) != SIG_RUNNING
@@ -523,7 +554,7 @@ fn proc_finish_empty(
         if let Some(j) = s.jobs.get_mut(job as usize) {
             j.used_procs = j.used_procs.saturating_sub(1);
         }
-        Ok(Some((aspace, fd_base, fd_bytes)))
+        Ok((Some((aspace, fd_base, fd_bytes)), None))
     })?;
     Ok(cleaned)
 }

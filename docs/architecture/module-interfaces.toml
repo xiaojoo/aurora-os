@@ -386,6 +386,7 @@ public_api = [
   "user::exec_verify_counters",
   "user::deliver",
   "signal::NSIG",
+  "signal::SIGCHLD",
   # ADR-869：Linux 1..=32 默认动作表与无 handler 分流计数。
   "sigdefault::Action",
   "sigdefault::NSIG",

@@ -112,3 +112,7 @@ ADR-869（C1）让无 handler 的 9 号信号在 ring3 返回点按默认动作�
 ## 补记（2026-12-27，ADR-872——阶段 C 第三片 C3）
 
 ADR-870 未决第 2 条中「普通信号不唤醒阻塞等待、无 EINTR」已不再成立：`raise` 改为对任意 `interrupt_pending` 信号调用 `wake_blocked_task`，`block_current` 拒睡判据从 `kill_pending` 改为更一般的 `wait_interrupted`（SIGKILL 仍不可屏蔽，C2 的退出码 137 语义不变）；`WaitOps::interrupted` 让 `wait_while`/`wait_while_until` 返回 `Interrupted`，event/pipe/17/19 回 `-19`。C2 的 `signal::kill_pending` 保留为只读 9 号判据（public_api 未删），但不再被 `block_current` 调用。ADR-872 的 M1（去掉 raise 唤醒）实测同时打红 `t_proc_kill`，证明 C2 依赖该唤醒调用。仍余 `SIGCHLD`/wait、真实作业控制、信号嵌套/`sigaltstack`、Core 与 handler-active SIGKILL；详见 ADR-872。
+
+## 补记（2026-12-27，ADR-873——阶段 C 第四片 C4）
+
+ADR-873 把 C2 的 `kill` 路径与子进程收工接到 `SIGCHLD`：18/29 收掉用户子进程的最后一条线程时，`proc_thread_exited` 返回父身份并在 `terminate_task_checked` 放掉 RUNQ 后经 `notify_child_exit` 按 `parent_gen` 校验投递 17；18 号空进程分支经 `proc_terminate_empty` 同样返回父身份并通知。父进程无 17 handler 时按默认 Ignore 计数、有 handler 时进入 pending 并走既有投递；17/19 既有进程等待的 ABI 与超时/`EINTR` 行为不变。判据是 `t_signal_roundtrip` L 段四格与四条最终源码变异，详见 ADR-873。

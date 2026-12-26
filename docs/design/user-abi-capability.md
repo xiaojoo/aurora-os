@@ -494,6 +494,9 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
   时 SIGKILL 走 3 秒超时兜底、退出码 1，该边界未实现）；**`EINTR` 自 ADR-872 C3 起生效**：未屏蔽的待处理信号唤醒阻塞等待，
   `EVENT_WAIT`、pipe 阻塞读写、17/19 进程等待返回 ABI 新码 `-19`（`E_INTR = u64::MAX - 18`，不复用已占用的 `-4`），
   `wait_while_until` 优先级 `Condition > Interrupted > TimedOut`，被屏蔽信号仍留在 pending 不打断等待；
+  **`SIGCHLD` 子进程收工通知自 ADR-873 C4 起生效**：子进程最后一条线程退出（含 18 号 kill/正常收工）或空进程经 18 号终止时，
+  父进程若仍处于创建子进程时的槽世代则收到 17（无 handler 按默认 Ignore 计数、有 handler 进入 pending 走既有投递），
+  17/19 既有进程等待语义不变；`SIGCHLD` 不携带 siginfo/子 pid/退出码，多线程父进程目标线程选择为近似实现；
   `sys_event_wait` 有限超时的微秒/周期单位疑似既有缺陷未修；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
   留在 pending、解除屏蔽后再投，`SIGKILL`/`SIGSTOP` 两位不受屏蔽字影响；`how` 仍只收 0
   （`SIG_BLOCK`/`SIG_UNBLOCK` 未做）；
