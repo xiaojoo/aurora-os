@@ -19,7 +19,9 @@
 //!
 //! - **信号帧压用户栈失败时的回滚**：压栈用 `copy_to_user`，失败就把信号丢掉并计数，
 //!   任务继续跑。不杀任务——「投递失败」不等于「这个任务该杀」。
-//! - **信号屏蔽字**：`sigmask` 只存不用（见 `sig_mask` 的注释）。
+//! - **信号屏蔽字**：ADR-858 起在投递路径生效——`take_pending` 只在未被屏蔽的待处理位里取
+//!   （`SIGKILL`/`SIGSTOP` 两位按 Linux 口径不受屏蔽字影响）；被屏蔽的信号**留在 pending**，
+//!   解除屏蔽后的下一次投递再取，不是丢弃。`how` 仍只收 0（`SIG_SETMASK` 语义）。
 //! - **`SIGKILL`/`SIGSTOP` 不可捕获**：今天 kill 走的是 18/29 号的直接杀路径，**不经过信号**。
 //!   把 kill 改成发信号是另一刀（它要改 18/29 的语义，属于已采纳 ADR 的范围）。
 //! - **`EINTR`**：阻塞调用被信号打断的语义没有，因为今天的阻塞等待（17/19 号）不看信号。
@@ -44,7 +46,8 @@ struct SigState {
     pending: u32,
     /// 已注册 handler：`handlers[i]` 对应信号 i+1。0 = 默认动作。
     handlers: [Handler; NSIG as usize],
-    /// 屏蔽字（今天只存不用，见模块头「今天不做的」）。
+    /// 屏蔽字：bit i = 信号 i+1 被屏蔽。`take_pending` 按它过滤（ADR-858），
+    /// 被屏蔽的待处理位留在 `pending` 里不取走。
     mask: u32,
     /// 正在处理的信号（0 = 不在 handler 里）。用于「handler 里再收到同一信号」的判据。
     active: u32,
@@ -136,17 +139,29 @@ pub fn raise(task: usize, signo: u32) -> bool {
     prev & bit == 0
 }
 
-/// 取走一个待处理信号（最低位优先）。返回 0 = 没有。
+/// `SIGKILL`(9) 与 `SIGSTOP`(19) 的位：Linux 的 `sigprocmask` 对这两位静默忽略，
+/// 屏蔽字里置了也不生效。本仓今天 kill 仍走 18/29 的直接杀路径、不经过信号，
+/// 但投递侧按同一口径收：这两位永远算「未被屏蔽」。
+const UNBLOCKABLE: u32 = (1 << (9 - 1)) | (1 << (19 - 1));
+
+/// 取走一个**未被屏蔽**的待处理信号（最低位优先）。返回 0 = 没有可投递的。
+///
+/// 屏蔽字只过滤投递，不改 `pending`：被屏蔽的位原样留着，等解除屏蔽后的下一次
+/// 调用再取（ADR-858）。`UNBLOCKABLE` 两位不看屏蔽字。
 pub fn take_pending(task: usize) -> u32 {
     if task >= MAX_SIG_TASKS {
         return 0;
     }
     loop {
         let cur = SIG.pending[task].load(Ordering::Acquire);
-        if cur == 0 {
+        // 读一次屏蔽字：屏蔽字在本次 CAS 之后才改的竞态与「投递与改屏蔽并发」同形，
+        // 下一次投递点自然会按新屏蔽字过滤。
+        let blocked = SIG.mask[task].load(Ordering::Acquire) & !UNBLOCKABLE;
+        let avail = cur & !blocked;
+        if avail == 0 {
             return 0;
         }
-        let bit = cur & cur.wrapping_neg(); // 最低置位
+        let bit = avail & avail.wrapping_neg(); // 可投递里最低的置位
         if SIG.pending[task]
             .compare_exchange(cur, cur & !bit, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -173,12 +188,15 @@ pub fn active_of(task: usize) -> u32 {
     }
     SIG.active[task].load(Ordering::Acquire)
 }
+/// 设置屏蔽字并返回旧值。**原样存取**（不做 SIGKILL/SIGSTOP 位清理）——
+/// 清理只发生在投递侧（`UNBLOCKABLE`）；`how` 的合法性由调用方（`sys_sigmask`）把关。
 pub fn set_mask(task: usize, mask: u32) -> u32 {
     if task >= MAX_SIG_TASKS {
         return 0;
     }
     SIG.mask[task].swap(mask, Ordering::AcqRel)
 }
+/// 读屏蔽字（`t_signal_roundtrip` 的 E 格与门禁用）。
 pub fn mask_of(task: usize) -> u32 {
     if task >= MAX_SIG_TASKS {
         return 0;

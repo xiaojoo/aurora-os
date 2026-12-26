@@ -1788,7 +1788,7 @@ syscall_entry:
 > | 64–66 | `SYS_MMAP` / `SYS_MUNMAP` / `SYS_MPROTECT` | 匿名映射族。走 ADR-067 的惰性区间（`MAX_LAZY_PAGES=16` 页）；
 > 超上限回 `-6` 不回 `-1`（调用方看到 -1 会去查自己的长度，而真相是表就这么大）；`munmap` 不收长度（粒度是整段） |
 > | 67–69 | `SYS_SIGACTION` / `SYS_SIGRETURN` / `SYS_SIGMASK` | 信号族。信号帧 = 整份 `TrapFrame` + 魔数，压用户栈；
-> `sigreturn` 校验魔数后整份恢复。**不嵌套**；`SIGKILL` 不可捕获（kill 仍走 18/29 的直接杀）；`sigmask` 只存不用 |
+> `sigreturn` 校验魔数后整份恢复。**不嵌套**；`SIGKILL` 不可捕获（kill 仍走 18/29 的直接杀）；`sigmask` 屏蔽字自 ADR-858 起在投递路径生效（被屏蔽信号留在 pending、解除后再投；`SIGKILL`/`SIGSTOP` 位不看屏蔽字；`how` 仍只收 0） |
 > | 70–71 | `SYS_FS_CREATE` / `SYS_FS_UNLINK` | 文件族。`create` 返回 0 **不返回句柄**（调用方下一步必然是 `open`，
 > 给句柄等于多占一格全局 16 格表）；只建空文件、只收 8.3 短名、只写可写卷根目录 |
 > 

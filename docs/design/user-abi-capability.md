@@ -467,7 +467,7 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
 | 66 | `SYS_MPROTECT` | `rdi`=VA、`rsi`=长度、`rdx`=flags | 改到的页数 | -1/-8/-15 |
 | 67 | `SYS_SIGACTION` | `rdi`=signo（1..32）、`rsi`=handler、`rdx`=flags（今天只收 0） | 旧 handler | -1/-15 |
 | 68 | `SYS_SIGRETURN` | 无 | `0` | -2/-1 |
-| 69 | `SYS_SIGMASK` | `rdi`=how（今天只收 0）、`rsi`=mask | 旧 mask | -15 |
+| 69 | `SYS_SIGMASK` | `rdi`=how（今天只收 0）、`rsi`=mask | 旧 mask（屏蔽字自 ADR-858 起在投递路径生效） | -15 |
 | 70 | `SYS_FS_CREATE` | `rdi`=路径、`rsi`=路径长 | `0`（**不返回句柄**） | -1/-3/-6/-15 |
 | 71 | `SYS_FS_UNLINK` | `rdi`=路径、`rsi`=路径长 | `0` | -1/-3/-8/-11/-15 |
 
@@ -486,7 +486,9 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
 
 - `mmap` 只支持匿名（文件/VMO 映射走 14 号）；只接受整段 `munmap`/`mprotect`；
 - 信号**不嵌套**（`active != 0` 时不投递）；`SIGKILL` 不可捕获——kill 仍走 18/29 号的直接杀路径，
-  **不经过信号**；没有 `EINTR`；`sigmask` 的屏蔽字**只存不用**；
+  **不经过信号**；没有 `EINTR`；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
+  留在 pending、解除屏蔽后再投，`SIGKILL`/`SIGSTOP` 两位不受屏蔽字影响；`how` 仍只收 0
+  （`SIG_BLOCK`/`SIG_UNBLOCK` 未做）；
 - `create` 只建**空文件**（size 0、首簇 0），不分配簇；只收 8.3 短名；只写可写卷根目录；
 - `unlink` 只删文件不删目录，且**不校验打开中的句柄**（句柄层在 `capability`，`vfs_ro` 看不到它）。
 

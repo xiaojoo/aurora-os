@@ -934,6 +934,10 @@ const SIG_MAGIC: u64 = 0x5149_4746_5241_4D45; // "QIGFRAME"
 
 /// 在 ring3 返回路径上投递一个待处理信号。**返回 true = 已经改好 frame，直接 iretq**。
 ///
+/// **屏蔽字（ADR-858）**：取信号走 `signal::take_pending`，它只在未被 `sigmask` 屏蔽的
+/// 待处理位里取最低一位。被屏蔽的信号留在 pending 里不取走、不计数；解除屏蔽后的
+/// 下一次返回路径再投递。没有可投递的信号时返回 false，frame 原样不动。
+///
 /// ## 调用前提（由 `trap.rs` 保证）
 ///
 /// 1. 来自 ring3（内核任务没有信号）；
@@ -1082,8 +1086,11 @@ fn sys_sigreturn(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> u64 {
 
 /// 69：设置信号屏蔽字。
 ///
-/// **今天只存不用**：屏蔽字被记下来并原样返回旧值，但投递路径不查它。
-/// 这一点在 ABI 文档里明写，不假装它生效——「检测到」不等于「已生效」是同一条纪律。
+/// **ADR-858 起在投递路径生效**：`deliver` 通过 `signal::take_pending` 只在未被屏蔽的
+/// 待处理位里取信号；被屏蔽的留在 pending，解除屏蔽后再投。`SIGKILL`/`SIGSTOP` 两位
+/// 按 Linux 口径不受屏蔽字影响。`how` 仍只收 0（`SIG_SETMASK`）：`SIG_BLOCK`/`SIG_UNBLOCK`
+/// 没实现就明确拒，不假装支持。
+/// 仍不做：没有 handler 的信号仍由 `raise` 直接丢弃（默认动作不是「杀」而是忽略）。
 #[cfg(feature = "handles")]
 fn sys_sigmask(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(_owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };

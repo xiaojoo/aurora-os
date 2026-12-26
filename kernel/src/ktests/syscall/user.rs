@@ -707,6 +707,13 @@ ktest!(KT_SYSCALL_ABI_ARMS, t_syscall_abi_arms);
 //
 // 投递点与 sigreturn 都只操作 `TrapFrame`，不依赖 ring3 真的在跑。
 // 用合成 frame 能把「投递前 / 投递后 / 恢复后」三份逐字段对比，比跑一个用户程序更容易读出差异。
+//
+// ## F/G 两格（ADR-858：屏蔽字接入投递路径）
+//
+//   F：mask 含信号 11 → raise(11) → deliver 必须拒绝（frame 不动、计数不涨）→
+//      清 mask 后**不重新 raise**，下一次 deliver 应把仍在 pending 的那一位投递；
+//   G：SIGKILL(9) 的位即使置进屏蔽字，也不挡投递（Linux 的 `sigprocmask` 对这两位静默忽略）。
+// 变异证红：让 `take_pending` 不看 mask（取最低置位）⇒ F 的「挡住」格立刻红。
 #[cfg(feature = "handles")]
 fn t_signal_roundtrip() -> bool {
     use crate::arch::x86_64::trap::TrapFrame;
@@ -804,15 +811,62 @@ fn t_signal_roundtrip() -> bool {
     syscall_dispatch(&mut f);
     let mask_set = f.rax == 0 && signal::mask_of(task) == 0xFF;
 
+    // ---- F：屏蔽字在投递路径生效（ADR-858）
+    // E 段留下的屏蔽字是 0xFF：先换成只屏蔽 11 号的一位，再 raise(11)。
+    let s0 = user::sigmask_calls();
+    f.rax = SYS_SIGMASK; f.rdi = 0; f.rsi = 1 << (11 - 1); f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let mask11_set = f.rax == 0xFF && signal::mask_of(task) == (1 << (11 - 1))
+        && user::sigmask_calls() == s0 + 1;
+    let d1 = signal::delivered();
+    let raised_masked = signal::raise(task, 11);
+    let delivered_masked = user::deliver(&mut f);
+    // 被屏蔽：deliver 必须拒绝投递、frame 原样不动、投递计数不涨
+    let held = !delivered_masked && f.rip == before_rip && f.rsp == before_rsp
+        && signal::delivered() == d1;
+    // 解除屏蔽（mask 清 0）：被挡住的那一位应仍在 pending，下一次 deliver 直接投递
+    f.rax = SYS_SIGMASK; f.rdi = 0; f.rsi = 0; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let unmasked = signal::mask_of(task) == 0;
+    let delivered_later = user::deliver(&mut f);
+    let jumped_later = delivered_later && f.rip == handler && f.rdi == 11
+        && signal::delivered() == d1 + 1;
+    f.rax = SYS_SIGRETURN;
+    syscall_dispatch(&mut f);
+    let restored_later = f.rip == before_rip && f.rsp == before_rsp
+        && signal::active_of(task) == 0;
+
+    // ---- G：SIGKILL(9) 的位不受屏蔽字影响（Linux 口径；今天 kill 仍走 18/29 直接杀路径）
+    f.rax = SYS_SIGACTION; f.rdi = 9; f.rsi = handler; f.rdx = 0;
+    syscall_dispatch(&mut f);
+    f.rax = SYS_SIGMASK; f.rdi = 0; f.rsi = 1 << (9 - 1); f.rdx = 0;
+    syscall_dispatch(&mut f);
+    let raised9 = signal::raise(task, 9);
+    let delivered9 = user::deliver(&mut f);
+    let jumped9 = delivered9 && f.rip == handler && f.rdi == 9;
+    f.rax = SYS_SIGRETURN;
+    syscall_dispatch(&mut f);
+    let restored9 = f.rip == before_rip && f.rsp == before_rsp
+        && signal::active_of(task) == 0;
+    let unblockable_ok = raised9 && jumped9 && restored9;
+
+    let mask_enforced = mask11_set && raised_masked && held && unmasked
+        && jumped_later && restored_later;
+
     let ok = registered && old_returned && raised && took == 11
         && jumped && counted && restored
         && bogus_rejected && rip_untouched
-        && signo0_rejected && flags_rejected && mask_set;
+        && signo0_rejected && flags_rejected && mask_set
+        && mask_enforced && unblockable_ok;
     crate::log_info!(
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
-         D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) ⇒ {}",
+         D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
+         F(设={} 拉起={} 挡住={} 解除={} 投递={} 恢复={}) \
+         G(KILL位={} 投递={} 恢复={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
-        bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set, ok
+        bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
+        mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
+        raised9, jumped9, restored9, ok
     );
     if !ok {
         crate::log_fatal!("signal: 判据不成立（见上面每一格）rip={:#x} rsp={:#x}", f.rip, f.rsp);

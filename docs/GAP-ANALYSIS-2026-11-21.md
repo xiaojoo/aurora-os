@@ -381,7 +381,7 @@ AGENTS.md 的「已知脆性」写「单地址空间（per-AS 页表未做）」
 | 旧条目 | 当前事实 | 仍欠什么 |
 |---|---|---|
 | A：14 个 syscall 空壳 | 48–55 socket 族在 `handles` 档已有实现；56–61 输入/音频显式 `nosys()` 回 `E_NOSYS`；ADR-176 的门禁已双向核对声明与分派臂 | 输入 56–59、音频 60–61 的产品实现 |
-| B1：没有信号 | 67–69 信号注册/返回/屏蔽字与矩阵往返已交付（ADR-177） | `sigmask` 当前只保存，不在投递时执行屏蔽；完整 POSIX 信号语义未宣称 |
+| B1：没有信号 | 67–69 信号注册/返回/屏蔽字与矩阵往返已交付（ADR-177）；屏蔽字自 ADR-858 起在投递路径生效（被屏蔽信号留在 pending、解除后再投；`SIGKILL`/`SIGSTOP` 位不看屏蔽字） | `how` 仍只收 0；默认动作、`EINTR`、嵌套、kill 走信号、`SIGCHLD` 未做；完整 POSIX 信号语义未宣称 |
 | B2/B3：没有 mmap、按需分页、COW | 64–66、demand-zero、跨 AS COW 与矩阵对账已交付（ADR-067/177） | swap、页面回收/LRU、`brk/sbrk` |
 | B4：没有 fork/execve | 仍是显式 create/thread/start/装载模型，不是 `fork`；shell 管道与外部命令已通 | 若要 POSIX `fork`，需独立设计与 COW 进程语义 |
 | B7：容量 12/64/16 | 当前唯一来源是 `capacity-baseline.toml`：任务 256、地址空间 32768、默认句柄 131072、`fs-open` 16384、`MAX_OWNED=16` | 容量不是硬件参考；扩前仍要三本账与 bench |

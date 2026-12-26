@@ -1,0 +1,247 @@
+# Aurora OS 对照 Linux 内核差距评估与补强路线（2026-12-26）
+
+> **这份文档只写从源码、门禁与实跑里直接核到的。** 每条给 `路径:行` 或跑号；
+> 不是实测的一律标「推断」或「未验证」。
+>
+> - 评估对象：`H:\aurora-os`，HEAD `c29f4dd`（2026-12-26 复核），对照对象为 Linux 主线 x86-64（`torvalds/linux`）。
+> - 口径：Linux 只作为**需求来源**与语义参照，不要求复刻内部实现；「Linux 有」不等于「必须照做」。
+> - 与既有文档的关系：
+>   - `docs/GAP-ANALYSIS-2026-11-21.md` 是 2026-11-21 的历史快照（其正文自述不再代表现状，不要照抄它的欠账）；
+>   - `docs/KNOWN-LIMITATIONS.md` 记剩余缺口与「为什么暂不补」（三段式：缺什么 / 为什么不补 / 什么条件下重开），
+>     本份不重复它的三段式，只做跨领域对照与排序；
+>   - 配套 ADR：**ADR-858**（路线裁决草案 + 首片「信号屏蔽字接入投递路径」）。
+> - 本轮复核读数（2026-12-26，本机）：
+>   - `python tools/aurora.py check`：**56/56 绿**（`build/rr-check2.txt`）；
+>   - `python tools/aurora.py run --features handles --timeout 300`：**PASS(33)**，ktests **173/173**，
+>     ELF `4deb520d3842…`（`build/run-275421.log`）；改动前同档 `2eecbd104997…` PASS(33)、173/173（`build/run-275418.log`）。
+
+---
+
+## 零、先给结论
+
+今天的 Aurora OS 内核是一个**能启动、能跑自有 ABI 用户态、有真实驱动与门禁**的内核，
+但离「能承接未修改的 Linux 程序与真实工作负载」差的不是零散几个 syscall，而是四层结构件：
+
+1. **对外契约层**：自有 syscall 号表（96 个 `SYS_*` 常量，`kernel/src/sched/user.rs`）与 Linux x86-64 号表不同；
+   ADR-763 已裁决「复刻 Linux syscall 语义、目标为未修改静态二进制」，但其状态行写明 **L0–L4 全部未实现**。
+   缺 `futex` / `ioctl` / `poll|select|epoll`，缺文件名字与元数据操作——内核分派层**没有**
+   `rename` / `truncate` / `mkdir`（`docs/KNOWN-LIMITATIONS.md` §4.1；`host-aurorafs` 的
+   `execute_rename` / `execute_truncate` 事务已在宿主层落地，是内核没接，不是 host 层没做）。
+2. **内核机制层**：物理页分配是逐帧线性 first-fit 扫引用计数（`kernel/src/memory/mm.rs:4571 phys_alloc_locked`）；
+   堆只有 8 档 ≤ 2048 字节，超过即 `None`（`kernel/src/memory/heap.rs:26-27,266`，`LARGE_MAX=2048`）；
+   调度是 per-CPU 轮转 + 唤醒位图优先，无优先级/份额，且**没有任务迁移**
+   （`kernel/src/sched/mod.rs:3674 pick_next`；注释自述「把『迁移还没做』变成一条可检查的不变量」）；
+   产品路径上**没有**内核线程 / 工作队列 / RCU / hrtimer 抽象（`kthread` 只在 `kernel/src/taskmon.rs:11,263`
+   命中且两处都是监控显示用的线程名 `kworker-*`/`kthread-<cpu>`，`workqueue` / `\brcu\b` / `hrtimer` 在 `kernel/src`（不含 ktests）0 命中）。
+3. **容量与表结构**：大量静态表按「接缝」定尺——`MAX_VMOS=16`、`MAX_VMO_PAGES=16`
+   （`kernel/src/memory/vmo.rs:36-37`）、`PAGE_CACHE_MAX=24`（`kernel/src/filesystem/vfs_ro.rs:2551`）、
+   `MAX_TIMERS=128`（`kernel/src/time/timer.rs:40`）、`MAX_WAIT_QUEUES=16` × `MAX_WAITERS=16`
+   （`kernel/src/sync/mod.rs:208-209`）、`MAX_SOCKETS=256`（`kernel/src/network/socket.rs:31`）、
+   `MAX_PIPES=16`（`kernel/src/capability/pipe.rs:6`）、`MAX_EVENTS=64`（`kernel/src/capability/event.rs:30`）。
+   这些不是「再改大一点」就完事（AGENTS「栈数组不许跟容量走」的两次实测），而是要换成**动态表 + 内核堆/页分配**。
+4. **安全、设备与平台**：无文件级 DAC（`InodeRecord` 只有 kind/path/data_lba/size，见
+   `crates/host-aurorafs/src/namespace.rs`，没有 mode/uid/gid/时间戳）、无 seccomp/LSM/审计/namespace/cgroup；
+   驱动只有 8 个文件（`kernel/src/driver/{ahci,e1000,fw_cfg,hda,mod,nvme,virtio,xhci}.rs`），
+   无 USB 类驱动、无 GPU 驱动（`display/gpu.rs` 是图形设备字节层，ADR-239）、IOMMU 未启用；
+   真机 M7 仍 **0/51 已测**；验签仍只检测不拒启（`docs/KNOWN-LIMITATIONS.md` §2.1、§3.1）。
+
+**本轮复核新发现一条接缝**：信号表的任务槽 `MAX_SIG_TASKS = 96`（`kernel/src/sched/signal.rs:75`），
+而全局任务下标上界是 `MAX_TASKS_TOTAL = MAX_TASKS(256) × MAX_CPUS(8) = 2048`
+（`kernel/src/sched/mod.rs:38,45`、`kernel/src/arch/x86_64/cpu.rs:17`）——`task >= 96` 的任务
+调 `sigaction` 得 `None`、`raise` 得 `false`、`deliver` 不投递（各函数头部的 `task >= MAX_SIG_TASKS` 守卫）。
+同处注释写「两份数字由 `t_signal_arity` 对账」，但全仓搜不到这个用例（`t_signal_arity` 只在这条注释里出现 1 次）。
+该值在 `docs/architecture/capacity-baseline.toml` 已登记为 `is_tradeoff`（`value = 96`）；
+本轮不扩表（扩表要动容量基线），列为后续切片（P1-1）。
+
+---
+
+## 一、优先级总表
+
+| 级 | 编号 | 主题 | 现状（一句话） | 对应 ADR |
+|---|---|---|---|---|
+| P0 | P0-1 | Linux ABI personality L0–L4 | 方向已裁决，代码全未实现 | ADR-763 |
+| P0 | P0-2 | 内存分配基座 | 逐帧线性 first-fit；堆 ≤ 2 KiB 8 档；16 页 VMO | 待立 |
+| P0 | P0-3 | 内核线程与延迟工作 | 无 kthread/workqueue/hrtimer；定时器 128 静态槽 | 待立 |
+| P0 | P0-4 | VFS 名字操作与 inode 元数据 | 内核缺 rename/truncate/mkdir；inode 无 mode/uid/gid | 待立 |
+| P0 | P0-5 | 事件与阻塞原语 | 无 futex/ioctl/epoll/poll/select；无 EINTR | 待立 |
+| P0 | P0-6 | 信号补全 | mask 已接入投递（ADR-858 首片）；缺默认动作/EINTR/kill 走信号/SIGCHLD | ADR-858 |
+| P1 | P1-1 | 调度与 SMP | 轮转 + 无迁移；信号表 96 槽 < 2048 任务槽 | 待立 |
+| P1 | P1-2 | 网络补全 | 无 socket options / 路由 / loopback / AF_UNIX；cc 多段判据缺 | 待立 |
+| P1 | P1-3 | 权限与安全 | 无文件 DAC / seccomp / LSM / 审计 | 待立 |
+| P1 | P1-4 | 设备模型 | 无 USB 类驱动 / GPU / IOMMU / 电源管理 | 待立 |
+| P1 | P1-5 | 可观测性 | 无 tracepoint / perf / KASAN-lite | 待立 |
+| P1 | P1-6 | 测试面 | syzkaller executor 未落地（ADR-762 已起草）；packetdrill 外部阻塞 | ADR-762 |
+| P2 | P2-1 | 内存高级特性 | 无 swap / THP / NUMA | 待立 |
+| P2 | P2-2 | 隔离与扩展 | 无 namespaces / cgroups / 内核模块 / eBPF | 待立 |
+| P2 | P2-3 | 文件系统与电源 | 无日志式 FS / hibernate | 待立 |
+| 冻结 | — | 已裁决暂不做 / 外部阻塞 | KASLR、栈保护、生产拒启、真机、packetdrill | ADR-314 / ADR-315 等 |
+
+排期与退出判据以 **ADR-858 §决策** 为准；本表只负责排序。
+
+---
+
+## 二、分域差距清单（实测）
+
+### 2.1 对外契约：syscall 与 Linux ABI
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| 号表 | 自有 1..99，96 个 `SYS_*` 常量（含哨兵 62/63、`SYS_NOT_A_NUMBER=99`），`kernel/src/sched/user.rs` | `syscalls_64.h` | 结构性差距（ADR-763 已裁决方向） |
+| personality 分派 | 无；ADR-763 的 L0–L4 全部未实现（ADR-763 状态行） | 每进程 ABI 标记 | 未实现 |
+| 进程/线程 | 11 `PROCESS_CREATE`、15 `THREAD_CREATE`、16 `PROCESS_START`、17 `PROCESS_WAIT`、18 `PROCESS_KILL`、29 `PROC_KILL_BY_PID`、27/28 `PROC_ENUM`/`PROC_STAT`、83 `PROC_REAP` | fork/clone/wait4/kill/exit | 有自有等价物；无 `clone` + futex 的线程同步语义 |
+| 内存 | 12/13 `VMO_CREATE`/`VMO_WRITE`、14 `ASPACE_MAP`、64/65/66 `MMAP`/`MUNMAP`/`MPROTECT` | mmap/brk/mremap | 匿名 `mmap` 已有（只支持匿名、整段 `munmap`/`mprotect`，`docs/design/user-abi-capability.md` §4.4h）；无 `brk`、无文件映射 |
+| 文件 | 10/22/23/24/25/26/70/71/80/98（read/open/write/seek/stat/dir_read/create/unlink/append/fsync） | openat/rename/mkdir/truncate/fstat/… | **缺内核入口**：rename/truncate/mkdir（KNOWN-LIMITATIONS §4.1；host 层事务已有 ADR-387/389/402） |
+| 信号 | 67/68/69 `SIGACTION`/`SIGRETURN`/`SIGMASK`（`handles` 档） | rt_sigaction/rt_sigreturn/rt_sigprocmask | 屏蔽字自 ADR-858 起在投递路径生效；仍缺 EINTR / 默认动作 / 嵌套 / SIGCHLD |
+| 网络 | 33–37 原始收发/ARP、47 DNS、48–55 socket 族 | socket/bind/listen/connect/accept/send/recv/setsockopt/… | 缺 socket options（`setsockopt`/`getsockopt` 产品路径 0 命中）、缺 poll/select/epoll |
+| 同步/事件 | 19 `OBJECT_WAIT`、85/86/87 pipe2/dup2/fcntl、92/93 `EVENT_CREATE`/`EVENT_WAIT`、90/91 `HANDLE_SEND`/`HANDLE_RECV`、81/82 `FW_LOAD`/`FW_CTL` | futex/ioctl/epoll/eventfd/timerfd/signalfd/mq_* | 缺 futex、ioctl、epoll（`event.rs:24` 注释明写「不做 epoll 级多路等待」） |
+| 显示/表面 | 88/89/94–97 `SURFACE_*`/`DISPLAY_*`、44/45 `FB_*` | （无直接对应） | 自有 ABI 范围，不计缺口 |
+| 音频 | 60/61 常量在，分派 `=> nosys()`（`kernel/src/sched/user.rs:6295-6296`），回 `E_NOSYS` | ALSA/ASoC | 号在功能不在（ADR-176 语义） |
+
+### 2.2 进程、调度与信号
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| 调度策略 | per-CPU 轮转 + 唤醒位图优先（`sched/mod.rs:3674 pick_next`，ADR-764） | EEVDF/CFS、RT/DL | 无优先级、无份额/权重、无截止期 |
+| SMP 负载均衡 | 无迁移：`pick_next` 只在自己 CPU 的 `MAX_TASKS` 格里选，且过滤 `tasks[slot].cpu() == cpu` | 负载均衡/迁移 | 任务粘在创建它的 CPU 上 |
+| 槽位 | `MAX_TASKS=256`（`sched/mod.rs:38`）；`MAX_TASKS_TOTAL = 256×MAX_CPUS(8) = 2048`（`sched/mod.rs:45`、`arch/x86_64/cpu.rs:17`） | 动态分配、无固定 2048 上限 | 静态接缝 |
+| 信号投递 | handler 表 / pending 位图 / 用户栈压整份 `TrapFrame` + 魔数 / `sigreturn` 整份恢复（ADR-177）；`active != 0` 不嵌套（`sched/user.rs:957`） | 信号队列、嵌套、sigaltstack | 基础往返已交付；无嵌套/备用栈 |
+| 信号屏蔽字 | ADR-858 首片：`take_pending` 只在 `pending & !mask & !UNBLOCKABLE` 里取最低位；屏蔽位留在 pending，解除后再投（`sched/signal.rs`）；SIGKILL/SIGSTOP 位不看屏蔽字 | `rt_sigprocmask` 语义 | **已生效（本轮）** |
+| 信号默认动作 | `raise()` 对无 handler 的信号直接丢弃并计数（`sched/signal.rs raise`） | 默认动作表（终止/忽略/停/继续/核心转储） | 缺；**没有 SIGCHLD 通知** |
+| 信号 kill 路径 | `SIGKILL`/`SIGSTOP` 不可捕获；`PROCESS_KILL=18`/`PROC_KILL_BY_PID=29` 直接杀，不经过信号 | kill/tgkill → 信号 | 已知语义偏离（ADR-177 记录，改动需新 ADR） |
+| 信号表接缝 | `MAX_SIG_TASKS=96`（`sched/signal.rs:75`）< 任务槽 2048；注释引用的 `t_signal_arity` 不存在 | 按 task_struct 内嵌、随进程数动态 | **新发现缺口**，P1-1 |
+
+### 2.3 内存管理
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| 物理页分配 | `phys_alloc_locked`（`memory/mm.rs:4571`）从低地址 `f=1<<order` 起逐帧扫 `fi_refcnt(f+k) >= 1`，first-fit | buddy + per-CPU pageset | O(物理页数) 每次分配；无 per-CPU 缓存/空闲链表 |
+| 帧记账 | 逐帧 `FrameInfo` 引用计数 + 按 `ModuleId` 台账（`phys_alloc_locked` 内） | buddy + memcg 等 | 记账已有（比旧版强）；分配算法仍是线性扫 |
+| 内核堆 | 8 档 `CLASSES=[16..2048]`、`LARGE_MAX=2048`（`memory/heap.rs:26-27`）；`size > LARGE_MAX` 或 `align > 16` 直接 `None`（`:266`） | slab/slub + vmalloc + 页分配器大块 | 大于 2 KiB 的内核对象无堆可用（ADR-018/026 的已知边界） |
+| VMO | `MAX_VMOS=16`、`MAX_VMO_PAGES=16`（`memory/vmo.rs:36-37`） | 匿名/文件映射按页动态 | 单 VMO 上限 64 KiB，全系统 16 个 |
+| 地址空间 | `MAX_ADDR_SPACES=32768`、`MAX_AS_MAP_PAGES=16`（`memory/mm.rs:2527,2822`）；惰性区 `MAX_LAZY_REGIONS=4096`、`MAX_LAZY_PAGES=64`（`:3300-3301`） | VMA 树动态 | 每地址空间映射页表项静态 16 格 |
+| 页缓存 | `PAGE_CACHE_MAX=24` 静态槽 + `used_at` LRU 淘汰（`filesystem/vfs_ro.rs:2551` 及邻近注释） | page cache 动态 + 回写 + 预读 | 有 LRU、有界 24 页；无脏页回写/预读（写路径走 AuroraFS 写缓冲，KNOWN-LIMITATIONS §4.1） |
+| 高级特性 | `swap`/`THP`/`NUMA` 产品路径 0 命中 | swap/THP/NUMA | 无 |
+
+### 2.4 VFS 与文件系统
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| FAT32 | 只读解析 + 覆盖写 / create / unlink / 原子 RMW（AGENTS 已交付清单） | vfat | 有 |
+| AuroraFS | `/aurora` 只读挂载已交付；可写事务/写缓冲/fsync(98) 已交付；**提交点在 `close`**、`fs_open` 占位写覆盖、无并发挂载（KNOWN-LIMITATIONS §4.1，ADR-752 增 fsync 但不改默认语义） | 每次 write 即持久（或延迟写回） | 用户可见语义偏离，需新 ADR |
+| 名字操作 | 内核入口只有 create/unlink（70/71）、append(80)；**无 rename/truncate/mkdir**（KNOWN-LIMITATIONS §4.1） | rename/mkdir/rmdir/truncate | 内核分派层缺号（host 层 `execute_rename`/`execute_truncate` 已有） |
+| inode 元数据 | `InodeRecord { kind, path, path_len, data_lba, size_bytes }`（`crates/host-aurorafs/src/namespace.rs`） | mode/uid/gid/nlink/atime/mtime/ctime | 无权限位与属主、无时间戳 |
+| 链接 | `symlink` / 硬链接：产品路径 0 命中 | symlink/link | 无 |
+| 伪文件系统 | `procfs`/`tmpfs`/`devfs` 0 命中 | procfs/sysfs/tmpfs/devtmpfs | 无（信息查询走自有 syscall 27/28/46） |
+
+### 2.5 网络栈
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| L2/L3 | virtio-net、ARP、IPv4/IPv6、DNS(47) | netdevice/邻居/路由 | 基本收发有 |
+| 传输层 | TCP（ADR-199 起；重传队列 ADR-753：`RetxQueue<12>`、192 槽共享载荷池）、UDP | TCP/UDP | 重传队列已交付；多段在途的 cc 分支行为**缺承重判据**（KNOWN-LIMITATIONS §4.2） |
+| 路由 | `\bFIB\b` 0 命中；无路由表 | FIB/策略路由 | 缺 |
+| loopback | `loopback` 0 命中 | lo 设备 | 缺（本机回环无设备） |
+| socket options | `setsockopt`/`getsockopt`/`SO_REUSE` 0 命中 | setsockopt/getsockopt | 缺 |
+| 多路复用 | 无 poll/select/epoll；`capability/event.rs` 注释明写「不做 epoll 级多路等待（首期用轮询 + 有界退避）」 | epoll/io_uring | 缺 |
+| 地址族 | `AF_INET=2`、`AF_INET6=10`；`SOCK_STREAM=1`、`SOCK_DGRAM=2`（`network/socket.rs`）；`AF_UNIX` 0 命中 | AF_UNIX/AF_PACKET/… | 缺 AF_UNIX |
+| 防火墙 | 最小纯函数层 `host-fw`（`fw` 特性）+ 81/82 | netfilter/nftables | 有最小面 |
+| 外部测试床 | packetdrill：REQ-501 `blocked-external`（发布清单） | packetdrill | 外部阻塞 |
+
+### 2.6 同步与 IPC 基础设施
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| 内核锁 | `IrqSpinLock` + `LockRank`（`sync/mod.rs`） | spinlock/mutex/rwsem/RCU | 有锁与锁序门禁；`\brcu\b` 与 `mutex` 产品路径 0 命中（无 RCU、无互斥睡眠锁） |
+| 等待队列 | `MAX_WAIT_QUEUES=16`、`MAX_WAITERS=16`（`sync/mod.rs:208-209`） | wait_queue_head 动态 | 静态 16×16 |
+| 管道 | `MAX_PIPES=16`（`capability/pipe.rs:6`），pipe2/dup2/fcntl 85/86/87（`pipe` 特性） | pipe/pipe2 | 有，静态 16 |
+| 事件/句柄通道 | `MAX_EVENTS=64`、`MAX_HANDLE_CHANNELS=16`、`MAX_HANDLE_QUEUE=8`（`capability/`） | eventfd/pipe/socketpair | 有自有事件对象；无 socketpair、无 futex、无 ioctl |
+| futex / ioctl | 产品路径 0 命中 | futex/ioctl | 缺（线程同步与驱动的通用入口都没有） |
+
+### 2.7 安全模型
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| 凭据/能力 | 自有 credential + capability 句柄（38–41 `CRED_*`、8/9 `HANDLE_CLOSE`/`DUP`、`MAX_HANDLES=65536`（fs-open 16384）、`MAX_HANDLES_PER_PROC=1024`、`kernel/src/capability/`） | uid/gid + capabilities + fd 表 | 有自有能力模型；句柄表仍为全局表（AGENTS「仍开着的四个里程碑缺口」第 1 条） |
+| 文件 DAC | 无 mode/uid/gid 字段、无 chmod/chown/setuid/setgid（产品路径 0 命中） | inode 权限 + LSM hook | 缺 |
+| 沙箱/审计 | `seccomp` / `LSM` / `cgroup` 0 命中；审计无 | seccomp/LSM/audit/cgroup | 缺 |
+| 启动验证 | 验签接启动路径但**只检测不拒启**（`KNOWN-LIMITATIONS.md` §2.1） | IMA/安全启动/签名强制 | 已知缺口，等 W5/ADR-011/W12 |
+| 加固 | 无 KASLR（ADR-315 已采纳「决定不做」）；无栈保护（ADR-314 已采纳「暂不实施」）；W^X 与 SMEP/SMAP 已达成（`KNOWN-LIMITATIONS.md` §1.1–1.3） | KASLR、canary、W^X、SMEP/SMAP | 两项已裁决冻结；两项已达成 |
+
+### 2.8 驱动与设备模型
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| 驱动文件 | 8 个：`ahci.rs`、`e1000.rs`、`fw_cfg.rs`、`hda.rs`、`mod.rs`、`nvme.rs`、`virtio.rs`、`xhci.rs`（`kernel/src/driver/`） | drivers/ 数百子系统 | 覆盖面窄 |
+| 驱动注册 | `MAX_DRIVERS=8`（`driver/mod.rs:687`）；PCI `MAX_DEVICES=64`（`bus/pci.rs:10`）；ACPI `MAX_TABLES=48`、`MAX_CPUS=8`（`bus/acpi.rs:22,89`） | 总线-设备-驱动模型 + 热插拔 | 静态台账，无热插拔 |
+| USB | 只有 xHCI 控制器探针与命令环切片（`xhci` 默认关，`xhci-slot` 默认关）；**无 USB 类驱动**（`usb` 命中 56 处在 `xhci.rs` 内） | USB core + HID/存储/串口类驱动 | 缺 |
+| 音频 | `hda.rs` 控制器切片（`hda` 特性默认关，ADR-163）；60/61 syscall `nosys()` | ALSA/ASoC | 控制器切片有，音频 syscall 面没有 |
+| 图形 | `display/gpu.rs` 是图形设备字节层（ADR-239）；显示/表面/帧缓冲有；无 GPU 驱动 | DRM/KMS | 缺 |
+| IOMMU | `iommu` 仅 2 处命中（`bus/acpi.rs:7`、`driver/ahci.rs:1397`），未启用 | IOMMU/SMMU | 缺 |
+| 电源管理 | ACPI reset/S5/DSDT `_S5` 终态探测已交付（ADR-301/306/309）；无 cpuidle、无运行时电源管理 | cpuidle/PM QoS/ACPI | 缺 |
+
+### 2.9 内核基础设施
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| 内核线程/工作队列 | `workqueue` 0 命中；`kthread` 只在 `taskmon.rs` 2 处；无内核线程产品抽象 | kthread/workqueue/tasklet/softirq | 缺（后台工作今天靠任务上下文或探针） |
+| RCU | 0 命中 | RCU | 缺 |
+| 定时器 | `MAX_TIMERS=128`、`MAX_BOTTOM=32`（`time/timer.rs:40,262`） | timer wheel + hrtimer | 静态 128 槽；无 hrtimer（`hrtimer` 0 命中） |
+| 时钟 | TSC/pvclock（`kvm-pvclock-probe` 已交付，ADR-304）、RTC 世纪/epoch 探测（ADR-307） | clocksource/clocksource watchdog/RTC | 基本时钟源有；无 timerfd/clock_gettime 族（自有 32 `CLOCK_UPTIME`） |
+| 异步块 I/O | ADR-259 租约状态机 + 三驱动异步 + ring3 完成通知 broker（AGENTS 已交付） | blk-mq/io_uring | 代码侧闭环，真机未验证 |
+| 模块加载 | `ebpf` 0 命中；无内核模块加载（`MAX_MODULES=64` 是 `resource/mod.rs` 的资源记账模块，不是可加载模块） | modules/kprobes/eBPF | 缺 |
+| 崩溃捕获 | kdump 捕获内核与 vmcore（ADR-247）、串口 crash 留档 | kdump/kexec | 有（探测档） |
+
+### 2.10 可观测性与测试面
+
+| 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
+|---|---|---|---|
+| 静态门禁 | `python tools/aurora.py check` **56/56 绿**（本轮 `build/rr-check2.txt`） | 自建（无对应） | 强项 |
+| 内核用例 | handles 档 ktests **173/173**（本轮 `build/run-275421.log`） | kselftest/LTP | 有自有判据体系 |
+| 判定链 | 判定表 126 行（AGENTS）/ 整链 `test` 含多档 QEMU | CI 矩阵 | 有；整链本轮未跑（见 §五） |
+| 动态追踪 | 无 tracepoint / ftrace / perf / eBPF（`ebpf` 0 命中） | ftrace/perf/bpf | 缺 |
+| 内存检测 | 无 KASAN/KFENCE（产品路径 0 命中） | KASAN/KFENCE | 缺 |
+| syzkaller | ADR-762 已起草（描述文件/执行器/QEMU 驱动分期），executor 未落地 | syzkaller | 缺（依赖 Linux ABI） |
+
+### 2.11 冻结项与外部阻塞（不投入排序）
+
+| 项 | 状态 | 出处 |
+|---|---|---|
+| KASLR | 使用者裁定「暂不实施」 | ADR-315 §5；KNOWN-LIMITATIONS §1.1 |
+| 栈保护 | 使用者裁定「暂不实施」 | ADR-314 §7；KNOWN-LIMITATIONS §1.2 |
+| 生产拒启 | 等 W5 身份/槽位 + ADR-011 正式方案 + W12 生产钥匙 | KNOWN-LIMITATIONS §2.1；AGENTS 里程碑缺口第 2 条 |
+| 真机 M7 | 51 条全「待测/未验证」（0/51 已测） | `docs/hardware/bringup.md`；KNOWN-LIMITATIONS §3.1 |
+| packetdrill | REQ-501 `blocked-external` | 发布清单；KNOWN-LIMITATIONS §4.2 |
+| AuroraFS「write 返回即持久」 | 需一份会改用户可见保证的新 ADR | KNOWN-LIMITATIONS §4.1 |
+| 多段 MCFG | 只解析第一条（多主桥机器会被 `BadMcfgLength` 拒） | KNOWN-LIMITATIONS §3.2 |
+
+---
+
+## 三、补强路线（摘要；权威版本在 ADR-858）
+
+1. **阶段 A（本轮）文档与首片**：本评估 + ADR-858 草案 + 信号屏蔽字接入投递路径（已验证：check 56/56、
+   handles 档 173/173、变异 `run-275420` 在 F 格红、还原 `run-275421` 绿）。
+2. **阶段 B（P0-2 + P1-1 表动态化）内存基座**：per-CPU 页帧缓存 + 大对象分配/内核堆扩展 + 动态表框架；
+   先把信号表（96 → 随 `MAX_TASKS_TOTAL`）、定时器表、等待队列表换成动态/扩容；
+   退出判据：分配器独立宿主单测 + 新负样本 + `capacity-baseline.toml` 双向对账绿 + ktests 过。
+3. **阶段 C（P0-6 余项）信号与阻塞语义**：默认动作表、kill 走信号（`SIGKILL`/`SIGSTOP` 不可屏蔽/捕获）、
+   `EINTR`、`SIGCHLD`/wait 语义。**改动 ADR-177 已定语义，先写 ADR 裁决。**
+4. **阶段 D（P0-1，ADR-763）Linux ABI L0–L3**：personality 分派 + Linux 号表/翻译层 + 初始栈 auxv；
+   `rename`/`truncate`/`mkdir` 等内核入口按 AGENTS「新增 syscall 号须先裁决」并入 Linux 号表（ADR 补记）。
+5. **阶段 E（P0-3 + P0-5）内核线程、工作队列、事件**：kthread/workqueue/hrtimer + futex/epoll/ioctl。
+6. **阶段 F（P0-4 + P1-3）VFS 元数据与权限**：`InodeRecord` 扩 mode/uid/gid（动 host-aurorafs 盘上格式，需新 ADR）、
+   DAC、tmpfs/devfs/procfs、挂载表。
+7. **阶段 G（P1/P2 展开）**：网络补全、设备模型、可观测性、syzkaller executor、P2 项。
+
+每片纪律不变：小步、独立过门禁、配变异证红负样本、硬件/存储/网络/签名结论配第二台仪器；
+不重写 `mm`/`sched`/`trap`；新增锁/unsafe/syscall 号/日志契约按 AGENTS 先裁决。
+
+---
+
+## 四、本轮复核的「未验证 / 没做」
+
+- 本轮只跑 `check`（56/56）与 `--features handles` 单档 QEMU（PASS(33)，173/173）；**整链 `test`（126 行）未跑**，
+  其余特性档（fs-open、fw、pipe、aurorafs 等）本轮未跑——按「一个会话只做一个任务」不扩跑。
+- 真机、KVM/WHPX 加速档、真实掉电/更新中断均未验证（与既有文档一致）。
+- `futex`/`ioctl`/`seccomp` 等「Linux 有而 Aurora 无」项以**关键字检索 + syscall 常量表**为证据，
+  未逐项读 Linux 源码核对语义细节；属「差距识别」级证据，不是设计级证据。
+- 2.2 节「无优先级/份额」依据是 `pick_next` 源码（纯轮转 + 唤醒位图）；未做调度时延/公平性的实测基线（推断：优先级缺失）。

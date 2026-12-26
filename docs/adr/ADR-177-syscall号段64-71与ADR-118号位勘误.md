@@ -264,3 +264,12 @@ ADR-118 提议的 `-16 EBUSY` / `-17 EEXIST` **本文不启用**：今天没有�
 回不来就是比没有信号更糟——那是一个只能进不能出的陷阱。
 
 `ktests`（handles 档）99/99 PASS(33)；`check` 19/19。
+
+### 补记（2026-12-26，ADR-858）
+
+「信号屏蔽字只存不用」已不再成立：ADR-858 首片把屏蔽字接入投递路径——
+`signal::take_pending` 只在未被 `sigmask` 屏蔽的待处理位里取最低位（`SIGKILL`/`SIGSTOP` 位按 Linux 口径
+不看屏蔽字）；被屏蔽的信号留在 `pending`，解除屏蔽后的下一次投递再取，不是丢弃。
+`how` 仍只收 0；`EINTR`、默认动作、嵌套、kill 走信号仍未做（另立 ADR，见 ADR-858 未决 4）。
+判据是 `t_signal_roundtrip` 的 F/G 两格（`build/run-275421.log`，handles 档 173/173 PASS(33)；
+变异 `build/run-275420.log` 让 F 格「挡住」变红）。
