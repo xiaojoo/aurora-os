@@ -397,6 +397,11 @@ public_api = [
   "signal::default_terminated",
   "signal::note_default_ignored",
   "signal::note_default_terminated",
+  # ADR-876：真实作业控制——默认 Stop 计数与 SIGCONT 继续计数。
+  "signal::stopped",
+  "signal::continued",
+  "signal::note_stopped",
+  "signal::note_continued",
   # ADR-860：信号表启动期动态初始化（main::stage_memory 调用）。
   "signal::init",
   "signal::table_bytes",
@@ -469,6 +474,10 @@ public_api = [
   "sched::init_idle",
   "sched::state_of",
   "sched::block_task",
+  # ADR-876：作业控制停止态（Blocked(STOP_TOKEN)）与 SIGCONT 继续。
+  "sched::stop_current",
+  "sched::is_stopped",
+  "sched::continue_stopped",
   "sched::id_of",
   "sched::proc_id_of",
   "sched::set_proc_id",

@@ -129,3 +129,7 @@ ADR-873 在 C3 的 `interrupt_pending` 唤醒机制之上补 `SIGCHLD`(17) 子�
 ## 补记（2026-12-27，ADR-875——阶段 C 第六片 C6）
 
 本 ADR 未决第 1 条「`sys_event_wait` 超时单位疑似既有缺陷」已由 ADR-875 修复：`sched/user.rs` 复用既有 `wait_cycles`（唯一 `clock::hz()` 站点）向上取整换算成 TSC cycles，新增私有 `event_wait_deadline(timeout_ms)` 加 `tsc::now()` 得绝对截止点再交给 `wait_while_until`；未标定回 `None` 仍立即返回 `0`，极大超时溢出按 `u64::MAX` 保持无限等待（C3 K1 的 `u64::MAX` 路径继续通过）。`t_signal_roundtrip` K 段新增 K3 有限超时（20ms）回归并抓回旧微秒口径变异；未修改 C3 的 `EINTR` 返回码、等待优先级或 `WaitError` 语义。判据与变异详见 ADR-875。
+
+## 补记（2026-12-27，ADR-876——阶段 C 第七片 C7）
+
+本 ADR 未决第 2 条中的真实作业控制已由 ADR-876 落地最小信号层状态机：默认 Stop 进入 pending 并在返回点停进 `Blocked(STOP_TOKEN)`，SIGCONT 清 Stop 位并唤醒停止态；`raise` 的通用 `wake_blocked_task` 对停止态目标只允许默认致命动作（无 handler Terminate/Core，含 SIGKILL）触发，普通可捕获信号与 Stop 只挂 pending，不破坏 C3 的 `interrupt_pending`/`E_INTR` 语义；`block_current` 仍按本 ADR 的 `wait_interrupted` 拒睡不变。仍未做信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程父进程目标线程精确选择与 18/29 超时兜底。详见 ADR-876。

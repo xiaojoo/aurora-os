@@ -950,10 +950,11 @@ const SIG_MAGIC: u64 = 0x5149_4746_5241_4D45; // "QIGFRAME"
 /// 待处理位里取最低一位。被屏蔽的信号留在 pending 里不取走、不计数；解除屏蔽后的
 /// 下一次返回路径再投递。没有可投递的信号时返回 false，frame 原样不动。
 ///
-/// **默认动作表（ADR-869）**：没有 handler（或取走后 handler 被清 0）时按
+/// **默认动作表（ADR-869/876）**：没有 handler（或取走后 handler 被清 0）时按
 /// `sigdefault::default_action` 执行：`Ignore` 消费并计 `IGNORED`；`Terminate`/`Core`
-/// 按 `exit_code(signo)` 终止当前任务（`park_fields`，不回到用户态）；`Stop`/`Continue`
-/// 本片无作业控制，计 `DROPPED` 丢弃。
+/// 按 `exit_code(signo)` 终止当前任务（`park_fields`，不回到用户态）；`Stop` 把当前任务
+/// 停进 `Blocked(STOP_TOKEN)` 并计 `STOPPED`、返回 true（由紧随其后的 `preempt_point` 换出）；
+/// `Continue` 消费并计 `CONTINUED`（SIGCONT 的继续语义已在 `raise` 完成）。
 ///
 /// ## 调用前提（由 `trap.rs` 保证）
 ///
@@ -1000,7 +1001,22 @@ pub fn deliver(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> bool {
                 park_fields(&mut frame.rip, &mut frame.rflags, exit_code(signo));
                 return true;
             }
-            Some(Action::Stop) | Some(Action::Continue) | None => {
+            Some(Action::Stop) => {
+                // ADR-876：真实作业控制停止点。置 Blocked(STOP_TOKEN) 并立重调度牌；
+                // `trap.rs` 紧接着调用 `preempt_point`，当次异常出口就会换出，
+                // 被 SIGCONT 唤醒后从保存的同一帧继续返回用户态。
+                if crate::sched::stop_current() {
+                    crate::sched::signal::note_stopped();
+                    return true;
+                }
+                crate::sched::signal::note_dropped();
+                return false;
+            }
+            Some(Action::Continue) => {
+                crate::sched::signal::note_continued();
+                return false;
+            }
+            None => {
                 crate::sched::signal::note_dropped();
                 return false;
             }

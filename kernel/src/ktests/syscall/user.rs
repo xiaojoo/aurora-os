@@ -60,6 +60,33 @@ fn sigchld_worker() -> ! {
     loop { crate::tsc::spin(3_000); }
 }
 
+#[cfg(feature = "handles")]
+static SIGSTOP_STAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// ADR-876 N 段工人：自己挂默认 SIGSTOP，在 `deliver` 里停进 `Blocked(STOP_TOKEN)` 并让出，
+/// 等父任务 SIGCONT 唤醒后记录 STAGE=3 并收工。若停止点没生效，走不到 yield 的停止分支，
+/// 直接 STAGE=3 收工，父任务据此判红。
+#[cfg(feature = "handles")]
+fn sigstop_worker() -> ! {
+    use core::sync::atomic::Ordering;
+    let task = crate::sched::current_id();
+    crate::sched::signal::clear_task(task);
+    let mut f = trap::TrapFrame {
+        cr2: 0, r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+        rbp: 0, rdi: 0, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0, vector: 0x80, error_code: 0,
+        rip: 0x1000_0400, cs: 0x1b, rflags: 0x202, rsp: 0x1000_8000, ss: 0x23,
+    };
+    let raised = crate::sched::signal::raise(task, 19);
+    if raised && crate::user::deliver(&mut f) {
+        SIGSTOP_STAGE.store(2, Ordering::Release);
+        crate::sched::yield_now();
+    }
+    SIGSTOP_STAGE.store(3, Ordering::Release);
+    crate::sched::finish_current();
+    crate::sched::yield_now();
+    loop { crate::tsc::spin(1_000); }
+}
+
 /// M4-1 的用户态闭环：进得去、回得来、参数与返回穿得过去、越界只杀这个任务。
 /// 它从红到绿拆出的五个缺陷（①–⑤）现场在 BACKLOG 的 M4-1 表里。
 /// **本条用例的判据清单（0 / 0b / 0c / 1…6，以及每条各挡一类什么错法）已搬进手册 §12.3.2**；
@@ -965,17 +992,17 @@ fn t_signal_roundtrip() -> bool {
     signal::clear_task(oob);
     let table_range = h96_ok && htop_ok && oob_ok;
 
-    // ---- I：无 handler 的默认动作分流（ADR-869）
-    // 默认忽略（SIGCHLD=17）立即消费、不置 pending；默认终止（SIGTERM=15）必须进 pending；
-    // 默认 Stop（SIGSTOP=19）本片未实施作业控制，按不支持丢弃并计数。
+    // ---- I：无 handler 的默认动作分流（ADR-869 / ADR-876）
+    // 默认忽略（SIGCHLD=17）立即消费、不置 pending；默认终止（SIGTERM=15）与
+    // 默认 Stop（SIGSTOP=19）都进 pending，等返回路径投递/实施。
     let ignored0 = signal::default_ignored();
     let dropped_s0 = signal::dropped();
     let chld_raised = signal::raise(task, 17);
     let ignored_ok = !chld_raised && signal::take_pending(task) == 0
         && signal::default_ignored() == ignored0 + 1;
     let stop_raised = signal::raise(task, 19);
-    let stop_drop_ok = !stop_raised && signal::take_pending(task) == 0
-        && signal::dropped() == dropped_s0 + 1;
+    let stop_pending_ok = stop_raised && signal::take_pending(task) == 19
+        && signal::dropped() == dropped_s0;
     let term_raised = signal::raise(task, 15);
     let term_pending = term_raised && signal::take_pending(task) == 15;
 
@@ -1480,35 +1507,123 @@ fn t_signal_roundtrip() -> bool {
     }
     for i in 0..crate::sched::MAX_TASKS_TOTAL { signal::clear_task(i); }
 
+    // ---- N：真实作业控制 Stop/Continue（ADR-876）
+    // N1 默认 Stop 进 pending 且不再计 DROPPED；N2 SIGCONT 清掉待处理 Stop 位并计 CONTINUED；
+    // N3 真起一条内核工人，自己 raise(SIGSTOP) 并在 deliver 里停进 Blocked(STOP_TOKEN)，
+    //    父任务看到停止态与计数后 raise(SIGCONT) 唤醒，工人恢复并收工。
+    signal::clear_task(task);
+    let dropped_n0 = signal::dropped();
+    let stop_n = signal::raise(task, 19);
+    let stop_pending_only = stop_n && signal::take_pending(task) == 19
+        && signal::dropped() == dropped_n0;
+    signal::clear_task(task);
+    let cont_c0 = signal::continued();
+    let t20 = signal::raise(task, 20);
+    let t20_take = signal::take_pending(task) == 20;
+    let t20_again = signal::raise(task, 20);
+    let cont_r = signal::raise(task, 18);
+    let n_cont_clear = t20 && t20_take && t20_again && !cont_r
+        && signal::take_pending(task) == 0
+        && signal::continued() == cont_c0 + 1;
+    signal::clear_task(task);
+
+    let stopped0 = signal::stopped();
+    SIGSTOP_STAGE.store(0, Ordering::Release);
+    let mut n_real_stop = false;
+    let mut n_real_cont = false;
+    if let Ok(w) = crate::sched::spawn(sigstop_worker) {
+        let hz = crate::time::clock::hz().unwrap_or(2_000_000_000);
+        let budget = hz.saturating_mul(10);
+        let t0 = tsc::now();
+        let mut saw_stopped = false;
+        apic::with_interrupts(|| {
+            while tsc::now().wrapping_sub(t0) < budget {
+                if crate::sched::is_stopped(w)
+                    && SIGSTOP_STAGE.load(Ordering::Acquire) == 2
+                {
+                    saw_stopped = true;
+                    break;
+                }
+                if matches!(
+                    crate::sched::state_of(w),
+                    crate::sched::TaskState::Done | crate::sched::TaskState::Free
+                ) {
+                    break;
+                }
+                crate::sched::yield_now();
+                tsc::spin(20_000);
+            }
+        });
+        n_real_stop = saw_stopped && signal::stopped() == stopped0 + 1
+            && signal::take_pending(w) == 0;
+        let c_before = signal::continued();
+        let cont_rc = signal::raise(w, 18);
+        let now_runnable = matches!(
+            crate::sched::state_of(w),
+            crate::sched::TaskState::Runnable | crate::sched::TaskState::Running
+        ) && !crate::sched::is_stopped(w);
+        let cont_counted = signal::continued() == c_before + 1;
+        let t1 = tsc::now();
+        let mut finished = false;
+        apic::with_interrupts(|| {
+            while tsc::now().wrapping_sub(t1) < budget {
+                if matches!(
+                    crate::sched::state_of(w),
+                    crate::sched::TaskState::Done | crate::sched::TaskState::Free
+                ) {
+                    finished = true;
+                    break;
+                }
+                crate::sched::yield_now();
+                tsc::spin(20_000);
+            }
+        });
+        let _ = drain_reap();
+        let resumed = SIGSTOP_STAGE.load(Ordering::Acquire) == 3;
+        n_real_cont = saw_stopped && !cont_rc && now_runnable && cont_counted
+            && finished && resumed;
+        if !matches!(
+            crate::sched::state_of(w),
+            crate::sched::TaskState::Done | crate::sched::TaskState::Free
+        ) {
+            let _ = crate::sched::terminate_task(w);
+            let _ = drain_reap();
+        }
+    }
+    signal::clear_task(task);
+    let n_ok = stop_pending_only && n_cont_clear && n_real_stop && n_real_cont;
+
     let ok = registered && old_returned && raised && took == 11
         && jumped && counted && restored
         && bogus_rejected && rip_untouched
         && signo0_rejected && flags_rejected && mask_set
         && mask_enforced && unblockable_ok
-        && table_range && ignored_ok && stop_drop_ok && term_pending && k_ok && l_ok && default_ok
-        && m_ok;
+        && table_range && ignored_ok && stop_pending_ok && term_pending && k_ok && l_ok && default_ok
+        && m_ok && n_ok;
     crate::log_info!(
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
          D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
          F(设={} 拉起={} 挡住={} 解除={} 投递={} 恢复={}) \
          G(KILL拒={} STOP拒={} 待处理={} 阻塞拒={}) \
          H(96号={} 2047号={} 越界拒={}) \
-         I(CHLD忽略={} STOP丢弃={} TERM待处理={}) \
+         I(CHLD忽略={} STOP待处理={} TERM待处理={}) \
          K(屏蔽遮挡={} event中断={} 码-19={} wait中断={} 有限超时={}({}us)) \
          L(handler投递={} 多线程一次={} 空进程={} 世代拒={}) \
          J(槽清={} 回收清={} 默认终止={}) \
-         M(9号位={} handler活={} 终止={} 不投递={}) ⇒ {}",
+         M(9号位={} handler活={} 终止={} 不投递={}) \
+         N(停止待处理={} 继续清={} 真停={} 真续={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
         bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
         mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
         kill_rejected, stop_rejected, raised9 && took9, block_refused,
-        h96_ok, htop_ok, oob_ok, ignored_ok, stop_drop_ok, term_pending,
+        h96_ok, htop_ok, oob_ok, ignored_ok, stop_pending_ok, term_pending,
         k_mask_held && k_unmasked, k_event_ok, user::E_INTR == u64::MAX - 18, k_wait_ok, k_finite_ok,
         k_finite_us,
         l_handler_ok, l_multi_ok, l_empty_ok, l_gen_ok,
         spawn_cleared, cleared_on_reap, default_ok,
         m_bit_ok, m_ok, m_freed && signal::default_terminated() == m_term0 + 1,
-        signal::delivered() == m_deliv0, ok
+        signal::delivered() == m_deliv0,
+        stop_pending_only, n_cont_clear, n_real_stop, n_real_cont, ok
     );
     if !ok {
         crate::log_fatal!("signal: 判据不成立（见上面每一格）rip={:#x} rsp={:#x}", f.rip, f.rsp);

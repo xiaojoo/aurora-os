@@ -2015,6 +2015,50 @@ pub fn block_task(gidx: usize, token: crate::sync::WaitToken) -> bool {
     true
 }
 
+/// 作业控制停止态的保留队列号（ADR-876）：与 `TIMER_QID = u8::MAX`、`TASK_QID` 同一手法，
+/// 只出现在 `Blocked(token)` 的 token 里，不注册任何等待队列项。
+const STOP_QID: u8 = u8::MAX - 2;
+const STOP_TOKEN: WaitTok = WaitTok { queue: STOP_QID, seq: 0 };
+
+/// ADR-876：把**当前任务**置入作业控制停止态（`Blocked(STOP_TOKEN)`）并立重调度牌。
+///
+/// 不走 `block_current`：后者在存在未屏蔽待处理信号时拒绝入睡，而 `deliver` 在消费掉
+/// Stop 信号之后调用这里，仍可能有其它普通信号 pending；停止点必须仍然生效。
+/// 状态机/回收/`wake_blocked_task` 复用既有 `Blocked(token)`，不新增 `TaskState` 分支。
+pub fn stop_current() -> bool {
+    let cpu = this_cpu();
+    let moved = {
+        let mut s = rq(cpu);
+        let me = s.current;
+        let sl = slot_of(me);
+        if !matches!(s.tasks[sl].state, TaskState::Running | TaskState::Runnable) {
+            false
+        } else {
+            s.tasks[sl].state = TaskState::Blocked(STOP_TOKEN);
+            wake_clear(&mut s, sl);
+            true
+        }
+    };
+    if moved {
+        mark_need(cpu);
+    }
+    moved
+}
+
+/// ADR-876：目标是否正停在作业控制停止态（`Blocked(STOP_TOKEN)`）。
+pub fn is_stopped(gidx: usize) -> bool {
+    if gidx >= MAX_TASKS_TOTAL {
+        return false;
+    }
+    matches!(state_of(gidx), TaskState::Blocked(t) if t == STOP_TOKEN)
+}
+
+/// ADR-876：SIGCONT 继续一个停在停止态的任务；只接受 `STOP_TOKEN`，
+/// 不会误解锁普通等待（其它 `Blocked(token)` 原样不动）。
+pub fn continue_stopped(gidx: usize) -> bool {
+    wake_task(gidx, STOP_TOKEN)
+}
+
 /// 唤醒一个阻塞任务（P4a：立目标 CPU 的 need 牌；跨核 IPI 在 P4c）。
 /// **只有**目标槽确实是 `Blocked` 且世代号匹配时才转移，否则返回 false：
 /// 陈旧 wake、唤醒一个已 Free/Done 的槽、或 token 对不上，都必须是无效操作，

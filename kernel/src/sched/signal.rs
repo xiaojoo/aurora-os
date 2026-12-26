@@ -35,8 +35,9 @@
 //!   解除屏蔽后的下一次投递再取，不是丢弃。`how` 仍只收 0（`SIG_SETMASK` 语义）。
 //! - **默认动作表（ADR-869）**：`sched/sigdefault.rs` 是 Linux x86-64 1..=32 的纯策略表；
 //!   `raise` 不再把所有无 handler 的信号直接丢掉——默认忽略立即消费并计 `IGNORED`，
-//!   默认终止/核心转储进入 pending、由 `user::deliver` 在 ring3 返回点按 128+signo 终止任务；
-//!   `Stop`/`Continue` 只保留分类，本片没有作业控制，仍丢弃并计 `DROPPED`。
+//!   默认终止/核心转储与默认 Stop 进入 pending、由 `user::deliver` 在 ring3 返回点执行；
+//!   ADR-876 起默认 Stop（19/20/21/22）真的把当前任务停进 `Blocked(STOP_TOKEN)`，
+//!   默认 Continue（18）清除待处理 Stop 位并唤醒停止态目标，不再计 `DROPPED`。
 //! - **`SIGKILL`/`SIGSTOP` 不可捕获**：`sigaction` 对 9/19 返回 `None`（syscall 回 `-15`），
 //!   `handler_of` 对 9/19 恒为 0；ADR-870 起 18/29 号 `kill` 对有用户返回点（`user` 标志）
 //!   的线程统一走 `raise(task, 9)`，并唤醒阻塞目标（`wake_blocked_task`）；无 ring3 返回点的内部
@@ -178,6 +179,10 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static IGNORED: AtomicU64 = AtomicU64::new(0);
 /// 默认终止/核心转储动作真正执行并终止当前任务的次数（ADR-869）。
 static DEFAULT_TERMINATED: AtomicU64 = AtomicU64::new(0);
+/// 默认 Stop 动作真正把任务停进 `Blocked(STOP_TOKEN)` 的次数（ADR-876）。
+static STOPPED: AtomicU64 = AtomicU64::new(0);
+/// SIGCONT 真正清除待处理 Stop 位或唤醒停止态任务的次数（ADR-876）。
+static CONTINUED: AtomicU64 = AtomicU64::new(0);
 static RETURNED: AtomicU64 = AtomicU64::new(0);
 
 pub fn delivered() -> u64 {
@@ -191,6 +196,12 @@ pub fn default_ignored() -> u64 {
 }
 pub fn default_terminated() -> u64 {
     DEFAULT_TERMINATED.load(Ordering::Relaxed)
+}
+pub fn stopped() -> u64 {
+    STOPPED.load(Ordering::Relaxed)
+}
+pub fn continued() -> u64 {
+    CONTINUED.load(Ordering::Relaxed)
 }
 pub fn returned() -> u64 {
     RETURNED.load(Ordering::Relaxed)
@@ -218,14 +229,30 @@ pub fn handler_of(task: usize, signo: u32) -> Handler {
         .unwrap_or(0)
 }
 
+/// 会触发默认 Stop 的四路信号位（ADR-876）：`SIGSTOP`(19)、`SIGTSTP`(20)、
+/// `SIGTTIN`(21)、`SIGTTOU`(22)。`SIGCONT` 要一次性清掉它们。
+const STOP_MASK: u32 =
+    (1 << (19 - 1)) | (1 << (20 - 1)) | (1 << (21 - 1)) | (1 << (22 - 1));
+
+/// 清掉 `pending` 里所有待处理 Stop 位；返回 true = 至少清掉了一位。
+fn clear_stop_pending(task: usize) -> bool {
+    let Some(pending) = pending_at(task) else { return false };
+    pending.fetch_and(!STOP_MASK, Ordering::AcqRel) & STOP_MASK != 0
+}
+
 /// 把信号标记成待处理。返回 `true` = 这一位之前没置过（去重）。
 ///
 /// ADR-869 起按 `sigdefault` 表分流无 handler 的信号：
 /// - `Ignore`：默认忽略，立即消费并计 `IGNORED`，不置 pending；
 /// - `Terminate`/`Core`：置 pending，等 ring3 返回点由 `deliver` 执行默认终止；
-/// - `Stop`/`Continue`：本片无作业控制，丢弃并计 `DROPPED`（不谎称已停止/继续）。
+/// - `Stop`：置 pending，等 ring3 返回点由 `deliver` 消费并停进 `Blocked(STOP_TOKEN)`（ADR-876）；
+/// - `Continue`：默认继续立即生效——清掉待处理 Stop 位并唤醒停止态目标（ADR-876），不置 pending。
 ///
-/// 有 handler（且非不可捕获）的信号照旧置 pending。
+/// 有 handler（且非不可捕获）的信号照旧置 pending；`SIGCONT` 即使有 handler 也先执行
+/// 继续语义（清 Stop 位 + 唤醒停止态），再把 18 号位挂进 pending 交给 handler。
+///
+/// 停止态目标只会被默认致命信号（无 handler 的 `Terminate`/`Core`，含 SIGKILL）或
+/// SIGCONT 唤醒；普通可捕获信号只挂 pending，不把停止态目标误放回 `Runnable`。
 pub fn raise(task: usize, signo: u32) -> bool {
     if task >= slots() || signo == 0 || signo > NSIG {
         return false;
@@ -233,19 +260,29 @@ pub fn raise(task: usize, signo: u32) -> bool {
     let Some(action) = crate::sched::sigdefault::default_action(signo) else {
         return false;
     };
-    if handler_of(task, signo) == 0 {
+    let has_handler = handler_of(task, signo) != 0;
+    // SIGCONT(18)：继续语义先于 handler 分流；Linux 口径下它清掉未决 Stop 位，
+    // 并让停在 Blocked(STOP_TOKEN) 的目标回到 Runnable。
+    if signo == 18 {
+        let cleared = clear_stop_pending(task);
+        let woke = crate::sched::continue_stopped(task);
+        if cleared || woke {
+            CONTINUED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if !has_handler {
         match action {
             crate::sched::sigdefault::Action::Ignore => {
                 IGNORED.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            crate::sched::sigdefault::Action::Stop
-            | crate::sched::sigdefault::Action::Continue => {
-                DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::sched::sigdefault::Action::Continue => {
+                // 继续语义已在上面执行；默认 Continue 不挂 pending。
                 return false;
             }
             crate::sched::sigdefault::Action::Terminate
-            | crate::sched::sigdefault::Action::Core => {}
+            | crate::sched::sigdefault::Action::Core
+            | crate::sched::sigdefault::Action::Stop => {}
         }
     }
     let Some(pending) = pending_at(task) else { return false };
@@ -254,8 +291,18 @@ pub fn raise(task: usize, signo: u32) -> bool {
     // ADR-872：任意未屏蔽的待处理信号都要立刻唤醒阻塞目标，让等待循环返回
     // WaitError/WaitOutcome::Interrupted；ADR-870 的 SIGKILL 也走这里。
     // 被屏蔽的信号仍留在 pending，但不打断阻塞（block_current 与等待返回值同口径）。
+    // ADR-876：停止态目标只接受默认致命动作的唤醒（SIGKILL/SIGTERM 等），
+    // 普通可捕获信号与 Stop 只挂 pending，不能把停止的任务误放回 Runnable。
     if interrupt_pending(task) {
-        let _ = crate::sched::wake_blocked_task(task);
+        let fatal_default = !has_handler
+            && matches!(
+                action,
+                crate::sched::sigdefault::Action::Terminate
+                    | crate::sched::sigdefault::Action::Core
+            );
+        if fatal_default || !crate::sched::is_stopped(task) {
+            let _ = crate::sched::wake_blocked_task(task);
+        }
     }
     prev & bit == 0
 }
@@ -393,6 +440,12 @@ pub fn note_default_ignored() {
 pub fn note_default_terminated() {
     DEFAULT_TERMINATED.fetch_add(1, Ordering::Relaxed);
 }
+pub fn note_stopped() {
+    STOPPED.fetch_add(1, Ordering::Relaxed);
+}
+pub fn note_continued() {
+    CONTINUED.fetch_add(1, Ordering::Relaxed);
+}
 pub fn note_returned() {
     RETURNED.fetch_add(1, Ordering::Relaxed);
 }
@@ -403,5 +456,7 @@ pub fn reset_counters() {
     DROPPED.store(0, Ordering::Relaxed);
     IGNORED.store(0, Ordering::Relaxed);
     DEFAULT_TERMINATED.store(0, Ordering::Relaxed);
+    STOPPED.store(0, Ordering::Relaxed);
+    CONTINUED.store(0, Ordering::Relaxed);
     RETURNED.store(0, Ordering::Relaxed);
 }

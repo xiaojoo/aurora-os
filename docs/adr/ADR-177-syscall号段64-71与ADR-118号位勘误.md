@@ -305,3 +305,7 @@ handler-active 时 `SIGKILL` 立即终止由 ADR-874 C5 落地：`signal::take_k
 ### 补记（2026-12-27，ADR-875，阶段 C 第六片）
 
 `sys_event_wait`（93 号）有限超时微秒/周期单位不一致已由 ADR-875 C6 修复：`sched/user.rs` 私有 `event_wait_deadline(timeout_ms)` 复用既有 `wait_cycles`（唯一 `clock::hz()` 站点）向上取整换算成 TSC cycles 绝对截止点后交 `wait_while_until`；未标定仍立即返回 `0`，极大超时溢出按 `u64::MAX` 保持无限等待，`E_INTR`/`NoCapacity` 与等待优先级不变；`t_signal_roundtrip` K 段新增 K3 有限超时回归并证红旧微秒口径。阶段 C 余项（真实作业控制、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程父进程目标线程选择、18/29 超时兜底）仍未做。详见 ADR-875。
+
+### 补记（2026-12-27，ADR-876，阶段 C 第七片）
+
+信号族 67/68/69 的默认动作表在 ADR-876 C7 中补齐真实作业控制最小状态机：无 handler 的 Stop（19/20/21/22）在 `signal::raise` 进入 pending，`user::deliver` 在 ring3 返回点调 `sched::stop_current()` 把任务停进 `Blocked(STOP_TOKEN)`（保留队列号 253，不新增 `TaskState`/syscall/错误码）；`SIGCONT`(18) 在 `raise` 清掉 pending Stop 位并 `sched::continue_stopped` 唤醒停止态目标，默认 Continue 返回 false、计 `continued`，有 handler 时继续后仍挂 18 号 pending 交 handler；停止态目标只被默认致命动作（无 handler Terminate/Core，含 SIGKILL）或 SIGCONT 唤醒，普通可捕获信号只挂 pending。`t_signal_roundtrip` I 段改名 `STOP待处理` 并新增 N 段四格；handles 173/173、pipe 177/177、三条最终源码变异 FAIL(35)、`check` 56/56，详见 ADR-876。**仍不做**：信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程父进程目标线程精确选择、用户态 `kill(pid,sig)` 与进程组作业控制、18/29 约 3 秒超时兜底。

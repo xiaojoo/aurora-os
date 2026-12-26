@@ -122,3 +122,6 @@ C1–C3 已把信号默认动作、18/29 `kill` 走 `SIGKILL`、以及普通信�
 ## 补记（2026-12-27，ADR-875——阶段 C 第六片 C6）
 
 本 ADR 未决第 3 条中的「`sys_event_wait` 有限超时用微秒 deadline 而 timer wheel 按 TSC cycles 比较」已由 ADR-875 修复：私有 `event_wait_deadline(timeout_ms)` 复用既有 `wait_cycles`（标定 `clock::hz()` 唯一站点）向上取整换算成 TSC cycles 绝对截止点；未标定仍立即返回 `0`，极大超时溢出按 `u64::MAX` 保持无限等待；`t_signal_roundtrip` K 段新增 K3 有限超时回归并证红旧微秒口径。`SIGCHLD` 收工通知、siginfo/子 pid/退出码缺失、多线程父进程目标线程近似选择、真实作业控制、信号嵌套/`sigaltstack`、Core 文件与 18/29 超时兜底仍按本 ADR/ADR-874 未决。详见 ADR-875。
+## 补记（2026-12-27，ADR-876——阶段 C 第七片 C7）
+
+本 ADR 未决第 3 条中的真实作业控制已由 ADR-876 落地最小信号层状态机：默认 Stop 停进 `Blocked(STOP_TOKEN)`、SIGCONT 清 Stop 位并唤醒停止态目标，停止态只被默认致命动作/SIGCONT 唤醒；`SIGCHLD` 收工通知、siginfo/子 pid/退出码缺失与多线程父进程目标线程近似选择均保持本 ADR 口径不变；信号嵌套/`sigaltstack`、Core 文件、18/29 超时兜底仍未做。详见 ADR-876。

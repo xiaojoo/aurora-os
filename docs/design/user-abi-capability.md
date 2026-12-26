@@ -491,7 +491,7 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
   命中即 `park_fields(137)` 并计 `default_terminated`/`user::kills`，不增 `delivered`，不再等 18/29 的 3 秒兜底；
   **默认动作表**自 ADR-869 C1 起生效：无 handler 的 Ignore 信号（17/23/28）
   立即消费并计 `IGNORED`，Terminate/Core 信号入 pending 并在 ring3 返回点按 `128+signo` 终止当前任务，
-  Stop/Continue（含 SIGSTOP/SIGCONT）本片无作业控制仍按 `DROPPED` 丢弃；断管写统一 `raise(13)` 后返回
+  Stop/Continue（含 SIGSTOP/SIGCONT）自 ADR-876 C7 起为最小真实作业控制：无 handler 的 Stop（19/20/21/22）进 pending，ring3 返回点 `deliver` 调 `sched::stop_current()` 停进 `Blocked(STOP_TOKEN)`（保留队列号 253，不新增 `TaskState`、不复用普通 `block_current`），`SIGCONT` 在 `raise` 清 pending Stop 位并 `continue_stopped` 唤醒停止态目标（默认 Continue 返回 false、计 `continued`，有 handler 时先继续再挂 18 号 pending 交 handler），停止态目标只被默认致命动作（含 SIGKILL）或 SIGCONT 唤醒，普通可捕获信号只挂 pending 不误唤醒；按任务粒度、无用户态 `kill(pid,sig)`/进程组/控制终端作业控制；断管写统一 `raise(13)` 后返回
   `E_PIPE`（无 handler 时默认终止 141）；18/29 `kill` 对用户任务自 ADR-870 C2 起统一 `raise(9)` 并唤醒阻塞
   目标、等待到回收，退出码 137（无 ring3 返回点的内部内核线程仍同步收槽，返回仍是真收掉线程数；handler-active
   时 SIGKILL 已由 ADR-874 C5 改为立即终止，退出码 137，3 秒超时兜底只保留给无法返回 ring3 的异常路径）；**`EINTR` 自 ADR-872 C3 起生效**：未屏蔽的待处理信号唤醒阻塞等待，

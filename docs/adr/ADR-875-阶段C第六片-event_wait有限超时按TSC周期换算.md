@@ -85,3 +85,6 @@ C3（ADR-872）接入 `EINTR` 时发现 `kernel/src/sched/user.rs::sys_event_wai
 3. **等待精度未量化**：K3 只断言 `elapsed >= ceil(20ms·hz)` 与不泄漏 timer 项，不断言上界；QEMU 实测约 23–24ms，受调度 tick 粒度与宿主抖动影响，未做上界/误差分布统计。
 4. **未验证**：整链 `test` 126 行矩阵、其它特性档（含 `fault-kill-single-batch`）、Miri/fuzz、多核并发 `EVENT_WAIT` 有限超时与信号中断竞争压力、真机 M7。另：开发中间态曾出现一次同 ELF `c51bf213…` 下 QEMU FAIL(35)、`t_process_startup` 的 `首参=false`（run-059），同 ELF 重跑 run-061 PASS(33)，按环境形状记「不归因」；最终源码 ELF `8c84f9e3…` 的 handles/pipe 正样本未复现。
 5. **工程状态**：本片在隔离 worktree `H:\aurora-os-c1` 完成（基线 C5 提交 `dbcf8c0c`），主工作树 `H:\aurora-os` 的并行未提交改动未带入；AOCI MCP 在本会话不可用，仓库认知索引未更新。
+## 补记（2026-12-27，ADR-876——阶段 C 第七片 C7）
+
+本 ADR 未决第 1 条中的真实作业控制已由 ADR-876 落地最小信号层状态机：默认 Stop（19/20/21/22）置 pending 后在 `user::deliver` 由 `sched::stop_current()` 停进 `Blocked(STOP_TOKEN)`，默认 SIGCONT 在 `raise` 清 Stop 位并唤醒停止态目标，停止态仅被默认致命动作/SIGCONT 唤醒；默认 Stop/Continue 不再计 `DROPPED`。`sys_event_wait` 有限超时换算、`E_INTR`/等待优先级与 18/29 ABI 不变；信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程目标选择与 18/29 超时兜底仍未做。详见 ADR-876。

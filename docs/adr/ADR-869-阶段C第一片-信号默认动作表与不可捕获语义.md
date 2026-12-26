@@ -157,3 +157,7 @@ ADR-873 在 C1 默认动作表之上补齐 `SIGCHLD`(17) 收工通知：子进�
 ## 补记（2026-12-27，ADR-875——阶段 C 第六片 C6）
 
 `sys_event_wait` 有限超时微秒/周期单位不一致由 ADR-875 修复：私有 `event_wait_deadline(timeout_ms)` 复用既有 `wait_cycles`（标定 `clock::hz()` 唯一站点）向上取整换算成 TSC cycles 绝对截止点后交 timer wheel；未标定仍立即返回 `0`，溢出按 `u64::MAX` 保持无限等待，`E_INTR`/`NoCapacity` 与等待优先级不变；K3 有限超时回归抓回旧微秒口径。本 ADR 未决的余项（真实作业控制、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码、18/29 超时兜底）仍未做；详见 ADR-875。
+
+## 补记（2026-12-27，ADR-876——阶段 C 第七片 C7）
+
+本 ADR 未决第 2/3 条中的「真实作业控制（Stop/Continue 仅分类后丢弃）」已成为最小实现：默认 Stop（19/20/21/22）由 `signal::raise` 置 pending、`user::deliver` 消费后 `sched::stop_current()` 停进 `Blocked(STOP_TOKEN)`，默认 SIGCONT 在 `raise` 清 pending Stop 位并唤醒停止态目标，SIGCONT 有 handler 时仍先继续再挂 pending 交 handler；停止态仅被默认致命动作（含 SIGKILL）或 SIGCONT 唤醒，普通可捕获信号只挂 pending；默认 Stop/Continue 不再计 `DROPPED`。仍未做信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码与 18/29 超时兜底；本实现按任务粒度，无用户态发送 SIGSTOP/SIGCONT 的 syscall 与进程组语义，详见 ADR-876。

@@ -4,7 +4,7 @@
 > 状态列照抄各 ADR 头部第一行「状态：…」；「未标注」= 文件头 20 行内没有该行，不代表没有裁决。
 > 语义以 ADR 正文为准；本表不做解释。
 
-共 842 份。
+共 843 份。
 
 | 编号 | 标题 | 状态 | 文件 |
 |---|---|---|---|
@@ -850,3 +850,4 @@
 | 873 | ADR-873：阶段 C 第四片——SIGCHLD 子进程收工通知 | 提议（草案，2026-12-27；阶段 C 第四片 C4 已实施并实测，阶段 C 余项未做） | [ADR-873-阶段C第四片-SIGCHLD子进程收工通知.md](ADR-873-阶段C第四片-SIGCHLD子进程收工通知.md) |
 | 874 | ADR-874：阶段 C 第五片——handler-active 时 SIGKILL 立即终止 | 提议（草案，2026-12-27；阶段 C 第五片 C5 已实施并实测，阶段 C 余项未做） | [ADR-874-阶段C第五片-handler-active时SIGKILL立即终止.md](ADR-874-阶段C第五片-handler-active时SIGKILL立即终止.md) |
 | 875 | ADR-875：阶段 C 第六片——event_wait 有限超时按 TSC 周期换算 | 提议（草案，2026-12-27；阶段 C 第六片 C6 已实施并实测，阶段 C 其余余项未做） | [ADR-875-阶段C第六片-event_wait有限超时按TSC周期换算.md](ADR-875-阶段C第六片-event_wait有限超时按TSC周期换算.md) |
+| 876 | ADR-876：阶段 C 第七片——真实作业控制：默认 Stop 停进 Blocked(STOP_TOKEN) 与 SIGCONT 继续 | 提议（草案，2026-12-27；阶段 C 第七片 C7 已实施并实测，阶段 C 其余余项未做） | [ADR-876-阶段C第七片-真实作业控制Stop停进Blocked与SIGCONT继续.md](ADR-876-阶段C第七片-真实作业控制Stop停进Blocked与SIGCONT继续.md) |
