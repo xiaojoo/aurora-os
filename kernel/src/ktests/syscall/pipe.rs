@@ -118,8 +118,10 @@ fn pipe_wake_worker() -> ! {
             WAKE_CODE.store(match r {
                 Ok(crate::sync::WaitOutcome::Condition) => 1,
                 Ok(crate::sync::WaitOutcome::TimedOut) => 3,
+                Ok(crate::sync::WaitOutcome::Interrupted) => 6,
                 Err(crate::sync::WaitError::NoCapacity) => 4,
                 Err(crate::sync::WaitError::NotInstalled) => 5,
+                Err(crate::sync::WaitError::Interrupted) => 7,
             }, Ordering::Release);
             r == Ok(crate::sync::WaitOutcome::Condition)
         }

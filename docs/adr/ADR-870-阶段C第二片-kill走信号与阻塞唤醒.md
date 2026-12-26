@@ -108,3 +108,7 @@ ADR-869（C1）让无 handler 的 9 号信号在 ring3 返回点按默认动作�
 2. **阶段 C 余项（未做）**：真实 `EINTR`（普通信号打断阻塞 syscall 并返回错误码）、`SIGCHLD`/wait 语义、真实作业控制（Stop/Continue 仍按 `DROPPED` 丢弃）、信号嵌套/`sigaltstack`、Core 文件；`SIGSTOP` 不因 kill 改变。整个阶段 C 尚未收口。
 3. **未验证**：整链 `test` 126 行矩阵、其它特性档（含 `fault-kill-single-batch` 等故障注入档）、Miri/fuzz、多核并发信号/杀进程压力、真机 M7 均未跑；`KILL_BATCH=64` 一次快照装不下时的多轮路径仅在代码中，未构造 >64 线程的专项用例。
 4. **工程状态**：本片在隔离 worktree `H:\aurora-os-c1` 完成，主工作树 `H:\aurora-os` 的并行未提交改动未带入；AOCI MCP 不可用，仓库认知索引未更新。
+
+## 补记（2026-12-27，ADR-872——阶段 C 第三片 C3）
+
+ADR-870 未决第 2 条中「普通信号不唤醒阻塞等待、无 EINTR」已不再成立：`raise` 改为对任意 `interrupt_pending` 信号调用 `wake_blocked_task`，`block_current` 拒睡判据从 `kill_pending` 改为更一般的 `wait_interrupted`（SIGKILL 仍不可屏蔽，C2 的退出码 137 语义不变）；`WaitOps::interrupted` 让 `wait_while`/`wait_while_until` 返回 `Interrupted`，event/pipe/17/19 回 `-19`。C2 的 `signal::kill_pending` 保留为只读 9 号判据（public_api 未删），但不再被 `block_current` 调用。ADR-872 的 M1（去掉 raise 唤醒）实测同时打红 `t_proc_kill`，证明 C2 依赖该唤醒调用。仍余 `SIGCHLD`/wait、真实作业控制、信号嵌套/`sigaltstack`、Core 与 handler-active SIGKILL；详见 ADR-872。

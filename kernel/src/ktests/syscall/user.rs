@@ -5,6 +5,41 @@ use crate::{acpi, mm, resource, sched, tsc, user};
 use crate::ktests::common::{HELLO_ELF, P7_CALLS, drain_reap};
 use crate::ktest;
 
+#[cfg(feature = "handles")]
+static SIG_EINTR_BOOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(feature = "handles")]
+static SIG_EINTR_RAISED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// ADR-872 K 段的打断者：等启动上下文真的进入 `Blocked` 再 `raise(SIGUSR1)`。
+/// 若 raise 没唤醒（旧实现或变异），对 event 队列做一次兜底 `wake_all`，保证用例收敛；
+/// 正常 raise 已把目标转 `Runnable`，兜底不执行。
+#[cfg(feature = "handles")]
+fn sig_eintr_waker() -> ! {
+    use core::sync::atomic::Ordering;
+    let b = SIG_EINTR_BOOT.load(Ordering::Acquire);
+    if b != u64::MAX {
+        let bg = b as usize;
+        let t0 = crate::tsc::now();
+        while !matches!(crate::sched::state_of(bg), crate::sched::TaskState::Blocked(_))
+            && crate::tsc::now().wrapping_sub(t0) < crate::clock::window_cycles(50)
+        {
+            crate::tsc::spin(2_000);
+        }
+        if matches!(crate::sched::state_of(bg), crate::sched::TaskState::Blocked(_)) {
+            let _ = crate::sched::signal::raise(bg, 11);
+            SIG_EINTR_RAISED.store(true, Ordering::Release);
+        }
+        if matches!(crate::sched::state_of(bg), crate::sched::TaskState::Blocked(_)) {
+            if let Some(q) = crate::sync::wait_queue(10) {
+                let _ = q.wake_all();
+            }
+        }
+    }
+    crate::sched::finish_current();
+    crate::sched::yield_now();
+    loop { crate::tsc::spin(1_000); }
+}
+
 /// M4-1 的用户态闭环：进得去、回得来、参数与返回穿得过去、越界只杀这个任务。
 /// 它从红到绿拆出的五个缺陷（①–⑤）现场在 BACKLOG 的 M4-1 表里。
 /// **本条用例的判据清单（0 / 0b / 0c / 1…6，以及每条各挡一类什么错法）已搬进手册 §12.3.2**；
@@ -723,7 +758,11 @@ ktest!(KT_SYSCALL_ABI_ARMS, t_syscall_abi_arms);
 fn t_signal_roundtrip() -> bool {
     use crate::arch::x86_64::trap::TrapFrame;
     use crate::sched::signal;
-    use crate::user::{self, syscall_dispatch, SYS_SIGACTION, SYS_SIGRETURN, SYS_SIGMASK};
+    use core::sync::atomic::Ordering;
+    use crate::user::{
+        self, syscall_dispatch, SYS_EVENT_CREATE, SYS_EVENT_WAIT, SYS_OBJECT_WAIT,
+        SYS_SIGACTION, SYS_SIGRETURN, SYS_SIGMASK, WAIT_TERMINATED,
+    };
     crate::sched::init_boot_task();
     crate::sched::start_workers();
     crate::arch::x86_64::apic::timer_start().ok();
@@ -920,6 +959,89 @@ fn t_signal_roundtrip() -> bool {
     let term_raised = signal::raise(task, 15);
     let term_pending = term_raised && signal::take_pending(task) == 15;
 
+    // ---- K：等待被信号打断（ADR-872）
+    // K0：被屏蔽的 pending 不算“可投递”，既不打断等待也不可被 take_pending 取走。
+    signal::set_mask(task, 1 << (11 - 1));
+    let k_raise_masked = signal::raise(task, 11);
+    let k_mask_held = !signal::interrupt_pending(task) && signal::take_pending(task) == 0;
+    signal::set_mask(task, 0);
+    let k_unmasked = signal::interrupt_pending(task)
+        && signal::take_pending(task) == 11
+        && !signal::interrupt_pending(task);
+    // K1：真实阻塞在 event_wait 上，SIGUSR1 到达必须唤醒并返回 ABI 新增错误码 -19。
+    let mut k_event_ok = false;
+    if let Some(owner) = crate::sched::current_identity() {
+        f.rax = SYS_EVENT_CREATE; f.rdi = 0; f.rsi = 0; f.rdx = 0;
+        syscall_dispatch(&mut f);
+        let eh = f.rax;
+        f.rax = SYS_EVENT_WAIT; f.rdi = eh; f.rsi = 0; f.rdx = 0;
+        syscall_dispatch(&mut f);
+        let created = f.rax == 0;
+        if created {
+            SIG_EINTR_BOOT.store(task as u64, Ordering::Release);
+            SIG_EINTR_RAISED.store(false, Ordering::Release);
+            let cpu = crate::arch::x86_64::cpu::self_slot();
+            let (_, _, pend0) = sched::timer_stats(cpu);
+            if let Ok(w) = sched::spawn(sig_eintr_waker) {
+                // u64::MAX 毫秒在 checked_mul(1000) 溢出 ⇒ deadline=u64::MAX（无限等待），
+                // 让打断必须由 raise 的唤醒驱动；waker 带兜底，变异时不会挂死。
+                f.rax = SYS_EVENT_WAIT; f.rdi = eh; f.rsi = u64::MAX; f.rdx = 0;
+                syscall_dispatch(&mut f);
+                let intr_ret = f.rax == user::E_INTR && user::E_INTR == u64::MAX - 18;
+                let tw0 = tsc::now();
+                while !matches!(sched::state_of(w), sched::TaskState::Done | sched::TaskState::Free)
+                    && tsc::now().wrapping_sub(tw0) < crate::clock::window_cycles(500)
+                {
+                    apic::with_interrupts(|| { sched::yield_now(); tsc::spin(20_000); });
+                }
+                if !matches!(sched::state_of(w), sched::TaskState::Done | sched::TaskState::Free) {
+                    let _ = sched::terminate_task(w);
+                }
+                let worker_reaped = crate::ktests::common::drain_reap_for(w);
+                let raised_ok = SIG_EINTR_RAISED.load(Ordering::Acquire);
+                let pending11 = signal::take_pending(task) == 11;
+                let (_, _, pend1) = sched::timer_stats(cpu);
+                k_event_ok = intr_ret && raised_ok && worker_reaped && pending11
+                    && !signal::interrupt_pending(task) && pend1 == pend0;
+            }
+        }
+        let _ = crate::capability::handle::close(crate::capability::handle::Handle(eh), owner);
+    }
+    // K2（ADR-872）：17/19 的 wait_on_proc 两条等待支路（wait_for_proc / sleep_until）
+    // 在已有可投递信号时都必须立刻回 E_INTR，而不是睡到 20 ms 超时回 0。
+    let mut k_wait_ok = false;
+    if let Some(owner) = crate::sched::current_identity() {
+        if let Ok(job) = crate::proc::job_create(None, 4, 64) {
+            if let Ok(p) = crate::proc::proc_create(job) {
+                let g = crate::proc::proc_gen(p).unwrap_or(0);
+                if let Ok(hp) = crate::capability::handle::grant_proc(
+                    owner, p, g, crate::capability::handle::RIGHT_READ,
+                ) {
+                    let _ = signal::raise(task, 11);
+                    f.rax = SYS_OBJECT_WAIT; f.rdi = hp.0; f.rsi = WAIT_TERMINATED;
+                    f.rdx = 20; f.r10 = 0;
+                    syscall_dispatch(&mut f);
+                    let wait_intr = f.rax == user::E_INTR && signal::take_pending(task) == 11;
+                    let _ = signal::raise(task, 11);
+                    f.rax = SYS_OBJECT_WAIT; f.rdi = hp.0; f.rsi = 0; f.rdx = 20; f.r10 = 0;
+                    syscall_dispatch(&mut f);
+                    let sleep_intr = f.rax == user::E_INTR && signal::take_pending(task) == 11;
+                    let _ = crate::capability::handle::close(hp, owner);
+                    let d = crate::proc::proc_discard(p).is_ok();
+                    let jd = crate::proc::job_destroy(job).is_ok();
+                    k_wait_ok = wait_intr && sleep_intr && d && jd;
+                } else {
+                    let _ = crate::proc::proc_discard(p);
+                    let _ = crate::proc::job_destroy(job);
+                }
+            } else {
+                let _ = crate::proc::job_destroy(job);
+            }
+        }
+    }
+    let k_ok = k_raise_masked && k_mask_held && k_unmasked && k_event_ok && k_wait_ok;
+    signal::clear_task(task);
+
     // ---- J：槽复用清信号 + 默认终止动作真跑一次（ADR-869）
     // 先把所有槽的 SIGUSR1 脏上 handler：新任务槽必须由 spawn 清掉，否则会继承死者 handler。
     let stale = 0x1000_8000u64;
@@ -990,7 +1112,7 @@ fn t_signal_roundtrip() -> bool {
         && bogus_rejected && rip_untouched
         && signo0_rejected && flags_rejected && mask_set
         && mask_enforced && unblockable_ok
-        && table_range && ignored_ok && stop_drop_ok && term_pending && default_ok;
+        && table_range && ignored_ok && stop_drop_ok && term_pending && k_ok && default_ok;
     crate::log_info!(
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
          D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
@@ -998,12 +1120,14 @@ fn t_signal_roundtrip() -> bool {
          G(KILL拒={} STOP拒={} 待处理={} 阻塞拒={}) \
          H(96号={} 2047号={} 越界拒={}) \
          I(CHLD忽略={} STOP丢弃={} TERM待处理={}) \
+         K(屏蔽遮挡={} event中断={} 码-19={} wait中断={}) \
          J(槽清={} 回收清={} 默认终止={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
         bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
         mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
         kill_rejected, stop_rejected, raised9 && took9, block_refused,
         h96_ok, htop_ok, oob_ok, ignored_ok, stop_drop_ok, term_pending,
+        k_mask_held && k_unmasked, k_event_ok, user::E_INTR == u64::MAX - 18, k_wait_ok,
         spawn_cleared, cleared_on_reap, default_ok, ok
     );
     if !ok {

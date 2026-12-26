@@ -1923,6 +1923,7 @@ pub fn install_wait_ops() {
         yield_now: yield_now,
         timer_add: timer_add_for_wait,
         timer_del: timer_del_for_wait,
+        interrupted: wait_interrupted,
     });
 }
 
@@ -1968,9 +1969,10 @@ pub fn block_current(token: WaitTok) -> bool {
     let cpu = crate::arch::x86_64::cpu::self_slot();
     let mut s = rq(cpu);
     let me = s.current;
-    // ADR-870：SIGKILL 已挂起时不允许再睡下去。阻塞循环被唤醒后会回到这里，
-    // 返回 false 让 wait_while/sleep_until/wait_for_* 退出内核态，出口 deliver 执行默认终止。
-    if crate::sched::signal::kill_pending(me) {
+    // ADR-870/871：任意未屏蔽的待处理信号已挂起时不允许再睡下去。阻塞循环被唤醒后
+    // 会回到这里，返回 false 让 wait_while/sleep_until/wait_for_* 退出内核态，
+    // 出口 deliver 执行投递/默认动作；可中断等待由 WaitOps::interrupted 判成 EINTR。
+    if wait_interrupted(me) {
         return false;
     }
     let sl = slot_of(me);
@@ -2044,6 +2046,12 @@ pub fn wake_task(gidx: usize, token: WaitTok) -> bool {
 /// 当前 CPU 槽号；只在这里封装，避免 sched->arch 环内站点数随新函数重复计数。
 fn this_cpu() -> usize {
     crate::arch::x86_64::cpu::self_slot()
+}
+
+/// ADR-872：给 `sync::WaitOps` 与 `block_current` 共用的可中断判据。
+/// 固定成一个本地函数，既避免同一模块路径站点重复计数，也保证两处判定同口径。
+fn wait_interrupted(task: usize) -> bool {
+    crate::sched::signal::interrupt_pending(task)
 }
 
 /// 当前 TSC 读数（ADR-870）：给 kill 等待预算与 wait_for_task 共用，保持 time 站点数不增。

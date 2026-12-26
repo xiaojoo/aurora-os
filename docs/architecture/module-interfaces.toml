@@ -408,6 +408,8 @@ public_api = [
   "signal::note_returned",
   "signal::raise",
   "signal::kill_pending",
+  # ADR-872：可投递 pending 判据（只读、按屏蔽字过滤），供 WaitOps/block_current 判 EINTR。
+  "signal::interrupt_pending",
   "signal::reset_counters",
   "signal::set_active",
   "signal::set_mask",
@@ -1865,7 +1867,9 @@ known_scc = [
   "sched->memory" = 265
   "sched->network" = 151
   "sched->storage" = 121
-  "sched->sync" = 36
+  # ADR-872：signal::interrupt_pending 接入等待中断；sched/user.rs 顶层引入
+  # `crate::sync::{WaitError, WaitOutcome}`，等待分支改裸名，棘轮 36→34。
+  "sched->sync" = 34
   "sched->time" = 29
   "storage->arch" = 36
   # ADR-790：+1（`filesystem/vfs.rs` 的 AhciDisk 在位闸调用 `ahci::read_port`，

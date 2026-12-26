@@ -225,15 +225,19 @@ pub enum WaitError {
     NoCapacity,
     /// 回调表还没装（启动早期）或当前上下文不是任务：调用方不得阻塞
     NotInstalled,
+    /// ADR-872：被未屏蔽的待处理信号打断，调用方应返回 `EINTR`。
+    Interrupted,
 }
 
-/// 带时限等待的两种结局（P6b/ADR-058 决策 5）。
+/// 带时限等待的三种结局（ADR-058 决策 5 / ADR-872 新增加中断）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
     /// 条件成立（可能是入队前就成立，也可能是被条件唤醒）
     Condition,
     /// 到期被定时器叫醒，而条件仍不成立
     TimedOut,
+    /// ADR-872：被未屏蔽的待处理信号打断（条件仍不成立）。
+    Interrupted,
 }
 
 /// 依赖反转表（ADR-053 决策 1）：`sync` 不引用 `sched`，否则会把 `sched` 拉进环 A。
@@ -252,6 +256,8 @@ pub struct WaitOps {
     pub timer_add: fn(usize, WaitToken, u64) -> bool,
     /// 取消该任务的到期项；返回 true 表示它当时还挂着（即不是定时器叫醒的）。
     pub timer_del: fn(usize, WaitToken) -> bool,
+    /// ADR-872：该任务是否有未屏蔽的待处理信号（只读，不消费 pending）。
+    pub interrupted: fn(usize) -> bool,
 }
 
 fn no_current() -> usize { usize::MAX }
@@ -260,16 +266,17 @@ fn no_wake(_: usize, _: WaitToken) -> bool { false }
 fn no_yield() {}
 fn no_timer_add(_: usize, _: WaitToken, _: u64) -> bool { false }
 fn no_timer_del(_: usize, _: WaitToken) -> bool { false }
+fn no_interrupted(_: usize) -> bool { false }
 
 /// 安装之前读到的就是这一份：每个函数都"什么也不做 / 报失败"。
 /// 与安装后的表**同型**，所以调用点不需要分支 —— 这正是原来 `OpsCell` 初值的语义，
 /// 换 `Once` 之后原样保留，行为一格没动。
 static DEFAULT_WAIT_OPS: WaitOps = WaitOps {
     current: no_current, block: no_block, wake: no_wake, yield_now: no_yield,
-    timer_add: no_timer_add, timer_del: no_timer_del,
+    timer_add: no_timer_add, timer_del: no_timer_del, interrupted: no_interrupted,
 };
 
-/// `WaitOps` 六个字段全是函数指针（`Copy`），所以 `Send + Sync` 直接成立。
+/// `WaitOps` 七个字段全是函数指针（`Copy`），所以 `Send + Sync` 直接成立。
 ///
 /// **ADR-760 第三十七片**：原来是 `OpsCell(UnsafeCell<WaitOps>)` + `unsafe impl Sync`
 /// + 两处 `unsafe { &* / &mut * }`，共 3 处。它和 `bus/pci` 的 ECAM、`bus/acpi` 的摘要
@@ -450,6 +457,8 @@ impl WaitQueue {
     ///
     /// `cond` 必须是**廉价谓词**：它在锁内被调用，不得睡眠、不得取比 WAITQ 更外层的锁。
     /// 返回 `Ok(true)` = 条件成立（可能没阻塞，也可能被唤醒后成立）。
+    /// ADR-872：条件仍不成立且存在未屏蔽的待处理信号时返回 `Err(Interrupted)`；
+    /// 条件成立优先于中断（先判 `cond()`，再判 `interrupted`）。
     pub fn wait_while(&self, qid: u8, cond: impl Fn() -> bool) -> Result<bool, WaitError> {
         let o = wait_ops();
         let me = (o.current)();
@@ -475,7 +484,11 @@ impl WaitQueue {
             inner.seq = inner.seq.wrapping_add(1);
             let tok = WaitToken { queue: qid, seq: inner.seq };
             if !(o.block)(me, tok) {
-                return Err(WaitError::NotInstalled);
+                return Err(if (o.interrupted)(me) {
+                    WaitError::Interrupted
+                } else {
+                    WaitError::NotInstalled
+                });
             }
             write_slot(words, idx, tok, inner.head);
             inner.head = idx as u16;
@@ -488,7 +501,13 @@ impl WaitQueue {
             // 回来就摘链：正常路径下 wake 已经摘过，这里兜住"被直接 wake_task 叫醒"的情形
             let _ = self.remove_task(me);
         }
-        Ok(cond())
+        if cond() {
+            return Ok(true);
+        }
+        if (o.interrupted)(me) {
+            return Err(WaitError::Interrupted);
+        }
+        Ok(false)
     }
 
     /// 带时限的条件等待（P6b，形状由 ADR-058 决策 5/6 定死）。
@@ -497,7 +516,9 @@ impl WaitQueue {
     /// 另加一个到期项：**等待槽与轮项共用同一个 token**，所以条件唤醒与到期唤醒谁先都能被
     /// `wake_task` 认；后到者看到状态已不是 `Blocked`，返回 false，无副作用。
     /// 持 WAITQ(5) 调 `timer_add` 取 TIMER(6)，方向合法。
-    /// 醒来后先摘两处注册，再按 `cond()` 分结局：真 ⇒ Condition，假 ⇒ TimedOut。
+    /// 醒来后先摘两处注册，再按 `cond()` 与 `interrupted()` 分结局：
+    /// 条件真 ⇒ Condition；条件假且被未屏蔽信号打断 ⇒ Interrupted；否则假 ⇒ TimedOut。
+    /// 优先级固定为 Condition > Interrupted > TimedOut。
     pub fn wait_while_until(
         &self,
         qid: u8,
@@ -528,6 +549,9 @@ impl WaitQueue {
             inner.seq = inner.seq.wrapping_add(1);
             let tok = WaitToken { queue: qid, seq: inner.seq };
             if !(o.block)(me, tok) {
+                if (o.interrupted)(me) {
+                    return Ok(WaitOutcome::Interrupted);
+                }
                 return Err(WaitError::NotInstalled);
             }
             if !(o.timer_add)(me, tok, deadline) {
@@ -545,7 +569,13 @@ impl WaitQueue {
         let _ = self.remove_task(me);
         // 条件先叫醒时必须取消轮项，否则它占着槽一直到 deadline（判据会数残留）
         let _ = (o.timer_del)(me, tok);
-        Ok(if cond() { WaitOutcome::Condition } else { WaitOutcome::TimedOut })
+        if cond() {
+            return Ok(WaitOutcome::Condition);
+        }
+        if (o.interrupted)(me) {
+            return Ok(WaitOutcome::Interrupted);
+        }
+        Ok(WaitOutcome::TimedOut)
     }
 
     /// 叫醒队首一个。返回实际转移的状态数（0 或 1）。

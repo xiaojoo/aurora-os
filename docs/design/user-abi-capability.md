@@ -491,13 +491,16 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
   Stop/Continue（含 SIGSTOP/SIGCONT）本片无作业控制仍按 `DROPPED` 丢弃；断管写统一 `raise(13)` 后返回
   `E_PIPE`（无 handler 时默认终止 141）；18/29 `kill` 对用户任务自 ADR-870 C2 起统一 `raise(9)` 并唤醒阻塞
   目标、等待到回收，退出码 137（无 ring3 返回点的内部内核线程仍同步收槽，返回仍是真收掉线程数；handler-active
-  时 SIGKILL 走 3 秒超时兜底、退出码 1，该边界未实现）；没有 `EINTR`；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
+  时 SIGKILL 走 3 秒超时兜底、退出码 1，该边界未实现）；**`EINTR` 自 ADR-872 C3 起生效**：未屏蔽的待处理信号唤醒阻塞等待，
+  `EVENT_WAIT`、pipe 阻塞读写、17/19 进程等待返回 ABI 新码 `-19`（`E_INTR = u64::MAX - 18`，不复用已占用的 `-4`），
+  `wait_while_until` 优先级 `Condition > Interrupted > TimedOut`，被屏蔽信号仍留在 pending 不打断等待；
+  `sys_event_wait` 有限超时的微秒/周期单位疑似既有缺陷未修；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
   留在 pending、解除屏蔽后再投，`SIGKILL`/`SIGSTOP` 两位不受屏蔽字影响；`how` 仍只收 0
   （`SIG_BLOCK`/`SIG_UNBLOCK` 未做）；
 - `create` 只建**空文件**（size 0、首簇 0），不分配簇；只收 8.3 短名；只写可写卷根目录；
 - `unlink` 只删文件不删目录，且**不校验打开中的句柄**（句柄层在 `capability`，`vfs_ro` 看不到它）。
 
-**错误码：这一族没有新增。** ADR-118 提议的 `-16 EBUSY` / `-17 EEXIST` **不启用**——
+**错误码：本族自 ADR-872 C3 起新增 `-19 EINTR`（见 §5.1），其余号仍无新增。** ADR-118 提议的 `-16 EBUSY` / `-17 EEXIST` **不启用**——
 实测没有任何真实分支需要它们（ADR-177 决策 4）。
 
 ## 5 错误码表与用户指针校验（P6 项 4）
@@ -528,6 +531,12 @@ ADR-176（2026-11-21）追加的一个码——**它有真实分支，而且是�
 | 码 | 名字 | 走到它的真实分支 | 证人 |
 | --- | --- | --- | --- |
 | **-18** | `ENOSYS` | **48–61 这 14 个"已声明未实现"的号**各有一条显式臂（`SYS_X => nosys()`） | `KT_SYSCALL_ABI_ARMS` 的 53/54/56/60 四格（回 -18、`nosys_nr` 涨 1、`unknown_nr` 不涨） |
+
+ADR-872（2026-12-27，阶段 C 第三片 C3）追加的一个码——阻塞等待被未屏蔽的待处理信号打断；**不复用已占用的 `-4`**（那是 `Denied`）：
+
+| 码 | 名字 | 走到它的真实分支 | 证人 |
+| --- | --- | --- | --- |
+| **-19** | `EINTR`（`AbiError::Interrupted`） | `SYS_EVENT_WAIT`、pipe 阻塞读写、17/19 进程等待被可投递信号打断 | `t_signal_roundtrip` K 段（`EVENT_WAIT` 真阻塞被 `SIGUSR1` 打断 + `SYS_OBJECT_WAIT` 的 `wait_for_proc`/`sleep_until` 两支路，断言 `rax == E_INTR == u64::MAX-18`）、`t_wait_timeout` 场景 3/4（`wait_while` 回 `Interrupted`、`sleep_until` 提前醒） |
 
 **为什么它必须与 -1 分开**：`-1` 的语义是"参数形状不对"，调用方拿到它会去检查自己的参数——
 而 48–61 的真相是"内核根本没写这个功能"。**归因方向完全相反**：一个正确的程序会被引导去

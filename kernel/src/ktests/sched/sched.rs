@@ -2058,11 +2058,41 @@ fn p6b_waker() -> ! {
     }
 }
 
-/// P6b（ADR-058 决策 5/6）：带时限等待的两种结局都必须对。
+/// ADR-872 场景 3/4 的打断者：等启动上下文阻塞后 `raise(SIGTERM)`（默认 Terminate）。
+/// 若 raise 没唤醒且目标仍在阻塞，对条件等待队列做一次兜底 `wake_all`，
+/// 使 `wait_while` 不会在旧实现/变异下永挂；`sleep_until` 自带有限 deadline 无需兜底。
+fn p6b_signal_waker() -> ! {
+    let b = P6B_BOOT.load(Ordering::Acquire);
+    if b != u64::MAX {
+        let bg = b as usize;
+        let t0 = tsc::now();
+        while !matches!(sched::state_of(bg), sched::TaskState::Blocked(_))
+            && tsc::now().wrapping_sub(t0) < 100_000_000
+        {
+            tsc::spin(2_000);
+        }
+        if matches!(sched::state_of(bg), sched::TaskState::Blocked(_)) {
+            let _ = crate::sched::signal::raise(bg, 15);
+        }
+        if matches!(sched::state_of(bg), sched::TaskState::Blocked(_)) {
+            if let Some(q) = sync::wait_queue(P6B_QID) {
+                let _ = q.wake_all();
+            }
+        }
+    }
+    sched::finish_current();
+    sched::yield_now();
+    loop {
+        tsc::spin(3_000);
+    }
+}
+
+/// P6b（ADR-058 决策 5/6 / ADR-872）：带时限等待的三种结局都必须对。
 ///
 /// 场景1：条件永不成立 ⇒ 必须 `TimedOut`，且 elapsed 落在 `[d, d+2 tick]`（与 sleep 同一口径）。
 /// 场景2：条件先成立 ⇒ 必须 `Condition`，且**轮项被取消**（残留=0）——不取消的话它会占着槽
 /// 一直到 deadline，槽满时后来者就睡不了。另判 `fired` 前进（场景1 真的由定时器叫醒）。
+/// ADR-872 增场景3/4：普通信号打断 `wait_while`（`Err(Interrupted)`）与提前结束 `sleep_until`。
 fn t_wait_timeout() -> bool {
     if !p6_apic_ready() {
         return false;
@@ -2104,18 +2134,54 @@ fn t_wait_timeout() -> bool {
     let t1 = tsc::now();
     let r2 = q.wait_while_until(P6B_QID, || P6B_FLAG.load(Ordering::Acquire) != 0, t1.wrapping_add(d * 4));
     let e2 = tsc::now().wrapping_sub(t1);
-    let (_, f1, pend) = sched::timer_stats(cpu::BSP_SLOT);
+    let (_, f1, _) = sched::timer_stats(cpu::BSP_SLOT);
     let _ = q.remove_task(w);
     let _ = sched::terminate_task(w);
+    // 场景3（ADR-872）：wait_while 被 SIGTERM 打断必须回 WaitError::Interrupted。
+    let me = sched::current_id();
+    crate::sched::signal::clear_task(me);
+    P6B_BOOT.store(me as u64, Ordering::Release);
+    let w3 = match sched::spawn(p6b_signal_waker) {
+        Ok(i) => i,
+        Err(e) => {
+            crate::log_fatal!("wait 时限: 信号唤醒者3 spawn 失败 {:?}", e);
+            return false;
+        }
+    };
+    let r3 = q.wait_while(P6B_QID, || false);
+    let took3 = crate::sched::signal::take_pending(me) == 15;
+    let _ = q.remove_task(w3);
+    let _ = sched::terminate_task(w3);
+    let s3 = matches!(r3, Err(sync::WaitError::Interrupted)) && took3;
+    crate::sched::signal::clear_task(me);
+    // 场景4（ADR-872）：sleep_until 被信号提前唤醒返回 false（不是定时器到期 true）。
+    P6B_BOOT.store(me as u64, Ordering::Release);
+    let w4 = match sched::spawn(p6b_signal_waker) {
+        Ok(i) => i,
+        Err(e) => {
+            crate::log_fatal!("wait 时限: 信号唤醒者4 spawn 失败 {:?}", e);
+            return false;
+        }
+    };
+    let t4 = tsc::now();
+    let slept = sched::sleep_until(t4.wrapping_add(crate::clock::window_cycles(20)));
+    let e4 = tsc::now().wrapping_sub(t4);
+    let took4 = crate::sched::signal::take_pending(me) == 15;
+    let _ = q.remove_task(w4);
+    let _ = sched::terminate_task(w4);
+    let s4 = !slept && took4 && e4 < crate::clock::window_cycles(3);
+    crate::sched::signal::clear_task(me);
+    let (_, _, pend) = sched::timer_stats(cpu::BSP_SLOT);
     if !was_running {
         apic::timer_stop().ok();
     }
-    crate::log_info!(
-        "wait 时限(P6b): d={} 场景1={:?} elapsed={} 场景2={:?} elapsed={} fired {}->{} 残留={}",
-        d, r1, e1, r2, e2, f0, f1, pend);
-    matches!(r1, Ok(sync::WaitOutcome::TimedOut)) && e1 >= d && e1 <= d + 2 * tick
+    let ok = matches!(r1, Ok(sync::WaitOutcome::TimedOut)) && e1 >= d && e1 <= d + 2 * tick
         && matches!(r2, Ok(sync::WaitOutcome::Condition)) && e2 < d * 4
-        && f1 > f0 && pend == 0
+        && f1 > f0 && s3 && s4 && pend == 0;
+    crate::log_info!(
+        "wait 时限(P6b): d={} 场景1={:?} elapsed={} 场景2={:?} elapsed={} fired {}->{} 残留={} 场景3={:?} took={} 场景4={} elapsed={} took={} ⇒ {}",
+        d, r1, e1, r2, e2, f0, f1, pend, r3, took3, slept, e4, took4, ok);
+    ok
 }
 ktest!(KT_WAIT_TIMEOUT, t_wait_timeout);
 

@@ -14,6 +14,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{elf, mm};
 use crate::mm::{ModuleId, PageFlags, VirtAddr};
+#[cfg(feature = "handles")]
+use crate::sync::{WaitError, WaitOutcome};
 
 pub const MOD_USER: ModuleId = ModuleId(16);
 
@@ -497,6 +499,13 @@ pub enum AbiError {
     ///
     /// 证人：`KT_SYSCALL_ABI_ARMS` 的 53/54/56/60 四格（真调一次，看 rax 与 nosys_nr）
     NoSys = 18,
+    /// -19：阻塞等待被未屏蔽的待处理信号打断（ADR-872，对应 Linux `EINTR`）。
+    ///
+    /// 为什么追加在 19 而不是用 Linux 的 -4：Aurora ABI 的 `-4` 早已被 `Denied`
+    /// 占用（见上方）；改旧码号会静默破坏既有 ABI。新码只能追加在末尾。
+    /// 证人：`KT_SIGNAL_ROUNDTRIP` K 段（`event_wait` 真阻塞后被 SIGUSR1 打断，
+    /// `rax == -19`）与 `t_wait_timeout` 场景 3/4（`wait_while`/`sleep_until` 中断）。
+    Interrupted = 19,
 }
 
 /// `ErrorCode` → `rax` 里那个补码。写成 `const fn` 是为了让下面三个公开常量在编译期就算出来，
@@ -520,6 +529,7 @@ impl AbiError {
             AbiError::IsDir => "-EISDIR（是目录）",
             AbiError::NotSupported => "-ENOTSUP（本构建不支持该操作）",
             AbiError::NoSys => "-ENOSYS（号登记了，但这份构建没实现它）",
+            AbiError::Interrupted => "-EINTR（被信号打断；Aurora ABI 为 -19）",
         }
     }
 }
@@ -538,6 +548,8 @@ pub const E_NOT_FOUND: u64 = err_ret(AbiError::NotFound);
 pub const E_NOT_DIR: u64 = err_ret(AbiError::NotDir);
 pub const E_IS_DIR: u64 = err_ret(AbiError::IsDir);
 pub const E_NOT_SUPPORTED: u64 = err_ret(AbiError::NotSupported);
+/// ADR-872：阻塞等待被信号打断。Aurora ABI 新增末尾码 -19（不复用 `Denied` 的 -4）。
+pub const E_INTR: u64 = err_ret(AbiError::Interrupted);
 /// ADR-279：非阻塞 Pipe 暂时不可读/不可写。
 pub const E_AGAIN: u64 = u64::MAX - 16;
 /// ADR-279：Pipe 已无读端。
@@ -1272,15 +1284,24 @@ fn sys_event_wait(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         None => u64::MAX,
     };
     match q.wait_while_until(EVENT_QID, || event::ready(id), deadline) {
-        Ok(crate::sync::WaitOutcome::Condition) => match event::take(id) {
+        Ok(WaitOutcome::Condition) => match event::take(id) {
             Ok(v) => v,
             Err(_) => E_BAD_HANDLE,
         },
         // 超时：回 0（不是错误——"没等到"与"等错了"要分开）。
-        Ok(crate::sync::WaitOutcome::TimedOut) => 0,
-        Err(crate::sync::WaitError::NoCapacity) => E_EXHAUSTED,
+        Ok(WaitOutcome::TimedOut) => 0,
+        // ADR-872：被未屏蔽信号打断，返回 ABI 新增的 -19（Linux 语义对应 EINTR，但不复用 -4）。
+        Ok(WaitOutcome::Interrupted) => E_INTR,
+        Err(WaitError::Interrupted) => E_INTR,
+        Err(WaitError::NoCapacity) => E_EXHAUSTED,
         Err(_) => E_EXHAUSTED,
     }
+}
+
+/// ADR-872：当前任务是否有可投递的 pending 信号（只读，不消费）。
+#[cfg(feature = "handles")]
+fn wait_interrupted_now() -> bool {
+    crate::sched::signal::interrupt_pending(crate::sched::current_id())
 }
 
 /// 事件等待队列编号。0 给调度器、8/9 给 pipe，这里用 **10**（ADR-354 §2.6）。
@@ -2927,10 +2948,11 @@ fn wait_on_proc(h: crate::capability::handle::Handle, owner: (usize, u32), signa
     if signals == 0 {
         let now = crate::tsc::now();
         let _ = crate::sched::sleep_until(now.wrapping_add(cycles));
-        return 0;
+        return if wait_interrupted_now() { E_INTR } else { 0 };
     }
     match crate::sched::wait_for_proc(pid, cycles) {
         Some(code) => (WAIT_TERMINATED << 32) | u64::from(code),
+        None if wait_interrupted_now() => E_INTR,
         None => 0,
     }
 }
@@ -3785,7 +3807,11 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
                         Ok(pipe::WriteOutcome::Full) => {
                             if nonblock { return E_AGAIN; }
                             let Some(q) = crate::sync::wait_queue(9) else { return E_EXHAUSTED };
-                            if q.wait_while(9, || pipe::write_ready(id)).is_err() { return E_EXHAUSTED; }
+                            match q.wait_while(9, || pipe::write_ready(id)) {
+                                Ok(_) => {}
+                                Err(WaitError::Interrupted) => return E_INTR,
+                                Err(_) => return E_EXHAUSTED,
+                            }
                         }
                         Err(e) => return pipe_err(e),
                     }
@@ -3801,7 +3827,11 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
                     Ok(pipe::ReadOutcome::Empty) => {
                         if nonblock { return E_AGAIN; }
                         let Some(q) = crate::sync::wait_queue(8) else { return E_EXHAUSTED };
-                        if q.wait_while(8, || pipe::read_ready(id)).is_err() { return E_EXHAUSTED; }
+                        match q.wait_while(8, || pipe::read_ready(id)) {
+                            Ok(_) => {}
+                            Err(WaitError::Interrupted) => return E_INTR,
+                            Err(_) => return E_EXHAUSTED,
+                        }
                     }
                     Err(e) => return pipe_err(e),
                 }

@@ -41,9 +41,10 @@
 //!   `handler_of` 对 9/19 恒为 0；ADR-870 起 18/29 号 `kill` 对有用户返回点（`user` 标志）
 //!   的线程统一走 `raise(task, 9)`，并唤醒阻塞目标（`wake_blocked_task`）；无 ring3 返回点的内部
 //!   内核线程保留带 id 校验的同步收槽。
-//! - **`EINTR`**：阻塞调用被信号打断的语义没有，因为今天的阻塞等待（17/19 号）不看信号；
-//!   ADR-870 只做 SIGKILL 的最小阻塞门：`block_current` 见 9 号 pending 即返回 false，
-//!   让任务退出内核阻塞、由返回路径的默认动作收掉；普通信号的 EINTR 仍未实施。
+//! - **`EINTR`（ADR-872）**：未屏蔽的待处理信号会唤醒阻塞目标，`WaitQueue` 的
+//!   `wait_while`/`wait_while_until` 返回 `Interrupted`（`sys_event_wait` 与 pipe 读写回 `-19`）；
+//!   `sleep_until`/`wait_for_proc` 醒来后由调用方查 `interrupt_pending` 决定是否回 `-19`。
+//!   已屏蔽信号仍留在 pending，不打断阻塞。
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -247,9 +248,10 @@ pub fn raise(task: usize, signo: u32) -> bool {
     let Some(pending) = pending_at(task) else { return false };
     let bit = 1u32 << (signo - 1);
     let prev = pending.fetch_or(bit, Ordering::AcqRel);
-    // ADR-870：SIGKILL 挂到阻塞任务上必须立刻唤醒它。目标状态是 Blocked 时转
-    // Runnable 并立牌/IPI；非 Blocked（Running/Runnable）是无效操作。
-    if signo == 9 {
+    // ADR-872：任意未屏蔽的待处理信号都要立刻唤醒阻塞目标，让等待循环返回
+    // WaitError/WaitOutcome::Interrupted；ADR-870 的 SIGKILL 也走这里。
+    // 被屏蔽的信号仍留在 pending，但不打断阻塞（block_current 与等待返回值同口径）。
+    if interrupt_pending(task) {
         let _ = crate::sched::wake_blocked_task(task);
     }
     prev & bit == 0
@@ -257,12 +259,24 @@ pub fn raise(task: usize, signo: u32) -> bool {
 
 /// ADR-870：该任务是否挂着待处理 SIGKILL。
 /// 不看屏蔽字（9 号按 `UNBLOCKABLE` 不可屏蔽），也不消费位；消费由正常
-/// `take_pending` 在返回路径完成，`block_current` 只据此拒绝再次入睡。
+/// `take_pending` 在返回路径完成。
 pub fn kill_pending(task: usize) -> bool {
     let Some(pending) = pending_at(task) else {
         return false;
     };
     pending.load(Ordering::Acquire) & UNBLOCKABLE_SIGKILL != 0
+}
+
+/// ADR-872：该任务是否有**可投递**（未屏蔽）的待处理信号。
+/// 与 `take_pending` 同一过滤口径（`UNBLOCKABLE` 两位不看屏蔽字），但只读不消费；
+/// `block_current` 据此拒绝再次入睡，`WaitOps::interrupted` 据此把等待判成 `EINTR`。
+pub fn interrupt_pending(task: usize) -> bool {
+    let (Some(pending), Some(mask)) = (pending_at(task), mask_at(task)) else {
+        return false;
+    };
+    let cur = pending.load(Ordering::Acquire);
+    let blocked = mask.load(Ordering::Acquire) & !UNBLOCKABLE;
+    (cur & !blocked) != 0
 }
 
 const UNBLOCKABLE_SIGKILL: u32 = 1 << (9 - 1);

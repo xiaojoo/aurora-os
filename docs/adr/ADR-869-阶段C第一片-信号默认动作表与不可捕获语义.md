@@ -141,3 +141,7 @@ return E_PIPE;
 ## 补记（2026-12-27，ADR-870——阶段 C 第二片 C2）
 
 ADR-869 未决第 2/3 条里「18/29 `kill` 走信号、阻塞任务被信号唤醒」已由 ADR-870 落地：`kill_process_threads` 对 `is_user` 任务改走 `signal::raise(9)` 并调用 `sched::wake_blocked_task`，`block_current` 对带 9 号 pending 的任务返回 `false`，等待循环回到 ring3 后由本片 `deliver` 默认动作 `park_fields(137)` 终止；18/29 等待到目标 `Free`/槽换住户再返回，保持「真收掉线程数」ABI；内部内核线程仍同步 `terminate_task_if`（带快照 id 防 ABA）。本片余项继续保留：`EINTR`、`SIGCHLD`/wait、真实作业控制、信号嵌套/`sigaltstack`、Core 文件，以及 handler-active 时 SIGKILL 的 3 秒超时兜底（退出码 1，不增 `default_terminated`）未实现。详见 ADR-870。
+
+## 补记（2026-12-27，ADR-872——阶段 C 第三片 C3）
+
+ADR-869 未决第 2 条中的 `EINTR` 已由 ADR-872 落地：未屏蔽待处理信号唤醒阻塞等待，`EVENT_WAIT`/pipe 阻塞读写/17/19 进程等待回新错误码 -19（`E_INTR = u64::MAX-18`，不复用 `-4`）；`WaitError/WaitOutcome::Interrupted` + `WaitOps::interrupted` 同口径接入 `block_current`；`sys_event_wait` 有限超时单位不一致疑似既有缺陷未修。仍余 `SIGCHLD`/wait、真实作业控制、信号嵌套/`sigaltstack`、Core 文件与 handler-active SIGKILL。判据与变异见 ADR-872（handles 173/173、pipe 177/177、check 56/56）。
