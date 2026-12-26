@@ -172,7 +172,7 @@ fn initial_state_matches_host_ui_defaults() {
     assert_eq!(d.brightness, 70);
     assert_eq!(d.volume, 45);
     assert!(!d.launcher_open && !d.control_open && !d.ctx.open);
-    assert_eq!(APP_COUNT, 9);
+    assert_eq!(APP_COUNT, 10);
     assert_eq!(WALLPAPER_COUNT, 6);
 }
 
@@ -232,6 +232,7 @@ fn window_default_geometry_and_stack() {
     assert_eq!(d.win_rect(App::Browser), rect(170, 48, 720, 470));
     assert_eq!(d.win_rect(App::Photos), rect(230, 56, 640, 440));
     assert_eq!(d.win_rect(App::Monitor), rect(110, 60, 1060, 640));
+    assert_eq!(d.win_rect(App::Store), rect(250, 110, 780, 480));
     // 工作区上沿以上，窗口不压任务栏。
     let maxr = d.max_rect();
     assert_eq!(maxr, rect(0, 0, 1280, 764));
@@ -530,6 +531,10 @@ fn launcher_tiles_map_to_apps_and_unbuilt_tiles_noop() {
     assert_eq!(crate::launcher_app(0), Some(App::Files));
     assert_eq!(crate::launcher_app(7), Some(App::Calculator));
     assert_eq!(crate::launcher_app(17), Some(App::About));
+    #[cfg(feature = "store")]
+    assert_eq!(crate::launcher_app(13), Some(App::Store));
+    #[cfg(not(feature = "store"))]
+    assert_eq!(crate::launcher_app(13), None);
     assert_eq!(crate::launcher_app(8), None);
     let mut d = screen();
     click_dock(&mut d, 0);
@@ -8338,7 +8343,16 @@ fn monitor_argus_pages_interactions_and_dirty_match_full() {
     assert_eq!(buf, render_full(&d));
     let (rx, ry) = center(d.monitor_cfg_row_rect(false, 0, 0));
     let u = d.on_click(rx, ry);
-    assert!(d.monitor.cfg_dropdown_open(), "点下拉行应展开选项菜单，不再直接循环改值");
+    assert!(
+        !d.monitor.cfg_dropdown_open(),
+        "ADR-859：点选项行中部不应展开下拉菜单，只有右侧胶囊可展开"
+    );
+    sync_dirty(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d));
+    let sel0 = d.monitor_cfg_select_rect(false, 0, 0).expect("图标样式行应有下拉胶囊");
+    let (rx, ry) = center(sel0);
+    let u = d.on_click(rx, ry);
+    assert!(d.monitor.cfg_dropdown_open(), "点右侧下拉胶囊应展开选项菜单，不再直接循环改值");
     assert_eq!(d.monitor.cfg_dropdown_row(), 0);
     assert_eq!(d.monitor.comp_row_state(0).0, 0, "展开菜单本身不应改值");
     sync_dirty(&d, &mut buf, &u);
@@ -8388,7 +8402,16 @@ fn monitor_argus_pages_interactions_and_dirty_match_full() {
     assert_eq!(d.monitor.set_cat(), 0);
     let (rx, ry) = center(d.monitor_cfg_row_rect(true, 0, 1));
     let u = d.on_click(rx, ry);
-    assert!(d.monitor.cfg_dropdown_open(), "点主题行应展开下拉菜单");
+    assert!(
+        !d.monitor.cfg_dropdown_open(),
+        "ADR-859：点主题行左侧不应展开下拉菜单"
+    );
+    sync_dirty(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d));
+    let sel_theme = d.monitor_cfg_select_rect(true, 0, 1).expect("主题行应有下拉胶囊");
+    let (rx, ry) = center(sel_theme);
+    let u = d.on_click(rx, ry);
+    assert!(d.monitor.cfg_dropdown_open(), "点右侧主题下拉胶囊应展开下拉菜单");
     assert_eq!(d.monitor.cfg_dropdown_row(), 1);
     assert_eq!(d.monitor.set_row_state(1).0, 0, "展开菜单本身不应改值");
     sync_dirty(&d, &mut buf, &u);

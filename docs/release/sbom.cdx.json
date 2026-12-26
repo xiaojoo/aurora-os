@@ -230,6 +230,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-store@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aui-store",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-text@0.0.0",
       "externalReferences": [
         {
@@ -1815,7 +1834,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:69dea04d-7d27-57ec-8cd3-57f73297e859",
+  "serialNumber": "urn:uuid:4b269bdc-41dc-5164-ab7b-022c40d51f29",
   "specVersion": "1.6",
   "version": 1
 }

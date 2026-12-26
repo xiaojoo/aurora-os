@@ -1893,17 +1893,23 @@ fn monitor_cfg_dropdown_opens_picks_hover_and_closes() {
     let _ = d.on_pointer_move(5, 5, false);
     let mut buf = render_full(&d);
 
-    // 1) 点「字体大小」行：展开菜单但不改当前值。
+    // 1) ADR-859：点「字体大小」选项行左侧/文字区域不展开也不改值；只有点右侧胶囊才展开。
     let row4 = d.monitor_cfg_row_rect(true, 0, 4);
-    let (rx, ry) = center(row4);
+    let sel = d.monitor_cfg_select_rect(true, 0, 4).expect("字体大小行应有下拉胶囊");
+    let (lx, ly) = (row4.origin.x.0 + 40, row4.origin.y.0 + row4.h.0 / 2);
+    assert!(!crate::rect_contains(sel, lx, ly), "负样本点击点应落在胶囊外");
+    let u = d.on_click(lx, ly);
+    assert!(!d.monitor.cfg_dropdown_open(), "点选项行左侧文字不应展开下拉菜单");
+    assert_eq!(d.monitor.set_row_state(4).0, 0, "点行左侧不应改值");
+    cfg855_sync(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "点行左侧后的脏区渲染应匹配整屏");
+    let (rx, ry) = center(sel);
     let u = d.on_click(rx, ry);
-    assert!(d.monitor.cfg_dropdown_open(), "点 CFG_CYCLE 行应展开下拉菜单");
+    assert!(d.monitor.cfg_dropdown_open(), "点右侧下拉胶囊应展开下拉菜单");
     assert_eq!(d.monitor.cfg_dropdown_row(), 4, "应记住展开的是字体大小行");
     assert_eq!(d.monitor.set_row_state(4).0, 0, "展开菜单本身不应直接改值");
     cfg855_sync(&d, &mut buf, &u);
     assert_eq!(buf, render_full(&d), "打开下拉菜单后的脏区渲染应匹配整屏");
-
-    let sel = d.monitor_cfg_select_rect(true, 0, 4).expect("字体大小行应有下拉胶囊");
     assert_eq!(sel.origin.y.0, row4.origin.y.0 + 12, "下拉胶囊应位于行内 y+12");
     assert!(
         sel.origin.x.0 >= row4.origin.x.0
@@ -1992,14 +1998,20 @@ fn monitor_cfg_dropdown_opens_picks_hover_and_closes() {
     cfg855_sync(&d, &mut buf, &u);
     assert_eq!(buf, render_full(&d));
 
-    // 7) 组件页共用同一套下拉：点首行选第 2 项「默认图标」。
+    // 7) 组件页共用同一套下拉：点行左侧不展开；点右侧胶囊展开并选第 2 项「默认图标」。
     let (tx, ty) = center(d.monitor_tab_rect(MON_TAB_COMPONENTS as usize));
     let u = d.on_click(tx, ty);
     assert_eq!(d.monitor.tab, MON_TAB_COMPONENTS);
     cfg855_sync(&d, &mut buf, &u);
     assert_eq!(buf, render_full(&d));
     let crow0 = d.monitor_cfg_row_rect(false, 0, 0);
-    let (cx, cy) = center(crow0);
+    let csel0 = d.monitor_cfg_select_rect(false, 0, 0).expect("组件页首行应有下拉胶囊");
+    let (clx, cly) = (crow0.origin.x.0 + 40, crow0.origin.y.0 + crow0.h.0 / 2);
+    let u = d.on_click(clx, cly);
+    assert!(!d.monitor.cfg_dropdown_open(), "组件页点行左侧文字不应展开下拉菜单");
+    cfg855_sync(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d));
+    let (cx, cy) = center(csel0);
     let u = d.on_click(cx, cy);
     assert!(d.monitor.cfg_dropdown_open() && d.monitor.cfg_dropdown_row() == 0);
     cfg855_sync(&d, &mut buf, &u);
@@ -2061,7 +2073,7 @@ fn monitor_cfg_nav_radius_and_text_vcenter() {
     );
 
     // 展开下拉菜单：三项文字在 26px 选项行内垂直居中。
-    let (rx, ry) = center(d.monitor_cfg_row_rect(true, 0, 4));
+    let (rx, ry) = center(d.monitor_cfg_select_rect(true, 0, 4).expect("字体大小下拉胶囊"));
     let _ = d.on_click(rx, ry);
     let _ = d.on_pointer_move(5, 5, false);
     let buf2 = render_full(&d);
@@ -2083,4 +2095,116 @@ fn monitor_cfg_nav_radius_and_text_vcenter() {
         );
         i += 1;
     }
+}
+
+/// ADR-859：① CFG_CYCLE 行只允许点右侧下拉胶囊展开，点左侧标题/说明和行内其它位置不弹菜单；
+/// ② 设置页与组件页所有 46px 普通选项行左侧「标题 + 说明」两行墨迹块在行内垂直居中。
+#[test]
+fn monitor_cfg_row_label_vcenter_and_capsule_only_click() {
+    let mut d = Desktop::new(1280, 800);
+    open_monitor(&mut d);
+    d.monitor.set_tab(MON_TAB_SETTINGS);
+    let _ = d.on_pointer_move(5, 5, false);
+    let card_fill = rgb(crate::T_BG2);
+
+    // 设置页：全部普通行左侧两行文字居中；下拉行仅点右侧胶囊展开。
+    let mut set_rows = 0usize;
+    let mut set_cycles = 0usize;
+    let mut cat = 0usize;
+    while cat < crate::SET_CAT_COUNT {
+        let _ = d.monitor.set_set_cat(cat);
+        let _ = d.on_pointer_move(5, 5, false);
+        let buf = render_full(&d);
+        let rows = crate::SET_CATS[cat].rows;
+        let mut row = 0usize;
+        while row < rows.len() {
+            let rr = d.monitor_cfg_row_rect(true, cat, row);
+            assert_eq!(rr.h.0, 46, "设置页选项行高度应为 46px");
+            cfg855_assert_vcenter(
+                &buf,
+                rr,
+                rr.origin.x.0 + 14,
+                rr.origin.x.0 + 14 + 260,
+                card_fill,
+                &format!("设置页分类 {cat} 第 {row} 行左侧文字"),
+            );
+            set_rows += 1;
+            if let Some(sel) = d.monitor_cfg_select_rect(true, cat, row) {
+                let (lx, ly) = (rr.origin.x.0 + 40, rr.origin.y.0 + rr.h.0 / 2);
+                assert!(!crate::rect_contains(sel, lx, ly), "负样本点击点应落在胶囊外");
+                let mut b2 = render_full(&d);
+                let u = d.on_click(lx, ly);
+                assert!(!d.monitor.cfg_dropdown_open(), "设置页点选项行左侧不应展开下拉");
+                cfg855_sync(&d, &mut b2, &u);
+                assert_eq!(b2, render_full(&d), "点行左侧后的脏区渲染应匹配整屏");
+                let (sx, sy) = center(sel);
+                let mut b2 = render_full(&d);
+                let u = d.on_click(sx, sy);
+                assert!(d.monitor.cfg_dropdown_open(), "设置页点右侧胶囊应展开下拉");
+                assert_eq!(d.monitor.cfg_dropdown_row(), row);
+                cfg855_sync(&d, &mut b2, &u);
+                assert_eq!(b2, render_full(&d), "展开下拉后的脏区渲染应匹配整屏");
+                let _ = d.on_key(0x1B);
+                assert!(!d.monitor.cfg_dropdown_open(), "Esc 应收起下拉");
+                set_cycles += 1;
+            }
+            row += 1;
+        }
+        cat += 1;
+    }
+    assert!(set_rows >= 10, "应扫描覆盖设置页全部普通行");
+    assert!(set_cycles >= 1, "设置页应至少覆盖一个下拉行");
+
+    // 组件页：46px 普通行居中；84px 复选组行保留标题在上；下拉同样仅胶囊可展开。
+    let (tx, ty) = center(d.monitor_tab_rect(MON_TAB_COMPONENTS as usize));
+    let _ = d.on_click(tx, ty);
+    assert_eq!(d.monitor.tab, MON_TAB_COMPONENTS);
+    let _ = d.on_pointer_move(5, 5, false);
+    let mut comp_rows = 0usize;
+    let mut comp_cycles = 0usize;
+    let mut c2 = 0usize;
+    while c2 < crate::COMP_CAT_COUNT {
+        let _ = d.monitor.set_comp_cat(c2);
+        let _ = d.on_pointer_move(5, 5, false);
+        let buf = render_full(&d);
+        let rows = crate::COMP_CATS[c2].rows;
+        let mut row = 0usize;
+        while row < rows.len() {
+            let rr = d.monitor_cfg_row_rect(false, c2, row);
+            if rr.h.0 == 46 {
+                cfg855_assert_vcenter(
+                    &buf,
+                    rr,
+                    rr.origin.x.0 + 14,
+                    rr.origin.x.0 + 14 + 260,
+                    card_fill,
+                    &format!("组件页分类 {c2} 第 {row} 行左侧文字"),
+                );
+                comp_rows += 1;
+            } else {
+                assert_eq!(rr.h.0, 84, "组件页非普通行应为 84px 复选组");
+            }
+            if let Some(sel) = d.monitor_cfg_select_rect(false, c2, row) {
+                let (lx, ly) = (rr.origin.x.0 + 40, rr.origin.y.0 + rr.h.0 / 2);
+                let mut b2 = render_full(&d);
+                let u = d.on_click(lx, ly);
+                assert!(!d.monitor.cfg_dropdown_open(), "组件页点选项行左侧不应展开下拉");
+                cfg855_sync(&d, &mut b2, &u);
+                assert_eq!(b2, render_full(&d), "点行左侧后的脏区渲染应匹配整屏");
+                let (sx, sy) = center(sel);
+                let mut b2 = render_full(&d);
+                let u = d.on_click(sx, sy);
+                assert!(d.monitor.cfg_dropdown_open(), "组件页点右侧胶囊应展开下拉");
+                assert_eq!(d.monitor.cfg_dropdown_row(), row);
+                cfg855_sync(&d, &mut b2, &u);
+                assert_eq!(b2, render_full(&d), "展开下拉后的脏区渲染应匹配整屏");
+                let _ = d.on_key(0x1B);
+                comp_cycles += 1;
+            }
+            row += 1;
+        }
+        c2 += 1;
+    }
+    assert!(comp_rows >= 6, "应扫描覆盖组件页全部普通行");
+    assert!(comp_cycles >= 1, "组件页应至少覆盖一个下拉行");
 }

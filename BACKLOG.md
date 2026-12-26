@@ -43942,6 +43942,18 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 文档同步：`docs/adr/ADR-177-…md` 末尾加补记指向 ADR-858；`docs/design/user-abi-capability.md` §4.4h（69 号行 + 「只存不用」条）；`docs/Aurora OS 开发手册（企业级）V1.2.md` §10.2 注；`docs/GAP-ANALYSIS-2026-11-21.md` B1 行。
 - 边界：新增 syscall 号 / 改 ADR 已定语义（默认动作、kill 走信号、EINTR、SIGCHLD、嵌套、`SIG_BLOCK`/`SIG_UNBLOCK`）/ 路线 B–G 尚未裁决，未做；整链 `test` 126 行与其它特性档本轮未跑；宿主单测未新增（`check-doc-numbers` 通过，BASELINE 数字未漂）；多核并发 raise/deliver/改 mask 压力未验证；真机 M7 仍 0/51；AOCI 索引未更新（AOCI MCP 不可用，本会话 `tool_search aoci_rules` 无匹配）。
 
+## ADR-859：设置 / 组件页下拉只由右侧胶囊展开、选项行左侧两行文字整体垂直居中（2026-12-26）
+
+用户附设置页两张截图：红圈右侧「自动 ∨」胶囊要求「这里的下拉框 只有点击在右边的下拉框上才出现，不要点击选项就弹出」；红框圈出左侧「按用户分组进程 / 把同一用户的进程折叠成一组」两行文字要求「这个左边文字没有在选项垂直居中啊」。
+
+- 根因：`monitor_app_click` 配置页把 `CFG_CYCLE` 整行命中都交给 `click_comp_row` / `click_set_row` 直接 `toggle_cfg_dropdown`，点左侧标题/说明也会弹菜单；`paint_cfg_page` 左侧标题/说明固定 `rr.y+5` / `rr.y+22`，宿主实测墨迹上留白 5px、下留白 10px。
+- 改动：`lib.rs` 组件/设置行命中分支检查 `monitor_cfg_select_rect(is_set, cat, row)`，`CFG_CYCLE` 行点击不在胶囊内直接 `Update::none()`，胶囊内仍走原展开/收起，非 `CFG_CYCLE` 行不变；展开态菜单浮层优先、点外只收起与 Esc 全部沿用 ADR-855。`paint.rs` 新增 `cfg_row_label_y`，复用 `text_ink_bounds` 取标题与说明墨迹高度、保持 3px 墨迹间距，把两行墨迹块在 46px 行高内整体垂直居中（余数 1px 落下方）；84px `CFG_CHECKS` 行保持标题顶部给复选框组留空间。
+- 测试：更新 `tests.rs` ADR-835 九页交互与 `tests_monitor_cards.rs` ADR-855 下拉/居中测试为行左侧点击不展开、点胶囊中心展开；新增 `monitor_cfg_row_label_vcenter_and_capsule_only_click`，遍历设置页与组件页全部分类的 46px 普通行断言左侧两行墨迹上下留白差 ≤1px，并对每个 `CFG_CYCLE` 行断言点左侧不展开且脏区一致、点胶囊展开且脏区一致、Esc 收起。测试总数 194 → 195，`docs/BASELINE.md` host_tests 1519 → 1520。
+- 变异证红（备份 `.scratch/858_lib.orig` / `.scratch/858_paint.orig`，逐字节还原并比对 sha256；日志 `build/test-858-mut1.log`、`test-858-mut2.log`）：M1 删除设置分支胶囊门禁（rc=101，`设置页点选项行左侧不应展开下拉`）；M2 左侧文字退回 `y+5`/`y+22`（rc=101，`设置页分类 0 第 0 行左侧文字 文字未垂直居中：上留白 5px，下留白 10px`）。
+- 读数：还原后 `cargo test -p aui-desktop --offline` **195 passed / 0 failed**（`build/test-858-all.log`）；`gen_baseline_snapshot.py --write/--check` → `tests=1520 fuzz=6 checks=56`（`build/baseline-858-write.log` / `check.log`）；`aurora.py check` **56/56、退出 0**（`build/check-858.log`）；`aurora.py image --features live-iso,desktop-ui` → ELF **51,595,136 B** sha256 `4e9f47f6b8c7b87ea80aeda825eb089a16e4c89c3d6a9ebdad0f3fd4402c9c71`（`build/image-858.log`，共享树既有 `monitor.rs:4186` 未使用赋值与 aui-text/aui-calc warning 未动），并固定到 `build/aurora-858-kernel.bin`；`.scratch/make_iso_pycdlib_r24.py` 用私有暂存 `build/iso858-root` → `build/release/Aurora-OS-beta-20261226-argus-monitor-r24.iso` **55,242,752 B** sha256 `ff58317cbc3257c967b628123b9a06964bf1a30114646aa42b7fedab74d628b6`（`build/iso-858.log`）。
+- QEMU/OVMF 实拍：`.scratch/qmp858_local.py probe1`（1280×800，QMP 4619 / VNC 5999，OVMF vars `ovmf-vars-858.fd`）`READY True`；串口 `hist_loaded=26 hist_len=27 writable=true persisted=true day=27`、`desktop-ui: ready`、无 PANIC/exception（`build/serial-858.log`、`build/qmp858-probe1.log`）；截图 `.scratch/iso858-settings.png`（设置页左侧两行文字垂直居中）、`iso858-set-left-click.png`（点字体大小行左侧未弹菜单）、`iso858-dd-open.png` / `iso858-dd-picked.png`（点胶囊才展开并选中 12 px）、`iso858-comp-left-click.png`（组件首行点左侧未弹菜单）、`iso858-comp-dd.png` / `iso858-comp-picked.png`（点胶囊展开并选中纯色圆点）；宿主渲染 `dump858-config.png` / `dump858-dropdown.png`。
+- 边界：仅收紧未展开时 `CFG_CYCLE` 行命中并居中 46px 普通行左侧两行文字；ADR-855~857 固定宽/8px 间隙/整组居中/4px 圆角/下拉菜单行为保留；`CFG_CYCLE` 仍为演示状态；全量矩阵 / Miri / fuzz / 默认 ktests / 真机 M7 本轮未重跑；编号说明：本轮取证时原拟 ADR-858，但并行会话已提交 `310083b` 占用 ADR-858（内核补强路线），故改号 ADR-859，构建/取样日志保留 `*-858*` 文件名；AOCI 索引未更新（AOCI MCP 不可用）。
+
 ## ADR-860：阶段 B 首片——启动期动态表框架与信号表去静态（2026-12-26）
 
 按 ADR-858 阶段 B「内存基座」继续，首片 B1 做动态表框架 + 信号表去静态（`MAX_SIG_TASKS=96` → 随 `MAX_TASKS_TOTAL`=2048）。
@@ -43964,3 +43976,15 @@ aurora_numbers.txt 目前只被门禁消费。**不得**把「syzkaller 上线�
 - 文档：新建 `docs/adr/ADR-861-阶段B第二片dyntable提升叶模块与定时器表去静态.md`；ADR-858 末尾追加 B2 补记；ADR-860 末尾追加补记（路径/数字现状）；`docs/GAP-ANALYSIS-2026-12-26.md` §零/§一/§2.2/§三/§四同步；INDEX 重生成。
 - 边界：仅做阶段 B 第二片 B2（dyntable 提升 + BootSlice + 定时器表去静态）；等待队列表（`MAX_WAIT_QUEUES=16×MAX_WAITERS=16`）、per-CPU 页帧缓存/空闲链表、大对象分配/内核堆扩展、新分配器宿主单测、`BootTable`/`BootSlice` 独立宿主单测、整链 `test` 126 行、其它特性档、Miri/fuzz、多核并发定时器/信号压力、真机均未做/未验证；定时器容量 2048 与 TCP/USB/块超时共用同表，满时 `add` 回 `None` 并计 `refused`（是否按 `Kind` 预留配额未决）；AOCI 索引未更新（AOCI MCP 不可用）。
 
+
+## ADR-862：软件中心移植为独立可插拔 crate `aui-store`（2026-12-26）
+
+按用户要求把 host-ui 软件管理移植到 AUI 桌面，独立文件夹、可 feature 插拔，支持安装/更新/卸载交互。
+
+- 现状/根因：host-ui `store.rs` / `store-app.slint` 提供 10 条目录、4 分区、5 分类、搜索与 80ms 安装/更新进度状态机，但 AUI 桌面没有独立软件中心；AUI 应用都挤在 `aui-desktop` 里，无法单独增删。
+- 改动：新增独立 crate `crates/aui-store`（no_std、零堆、零 unsafe、只依赖 `aui-core`，21 条测试）实现模型与 host-ui 780×480 几何布局/绘制（`Layout`、`Hit`、`Palette`、`StoreDraw`、`paint`）；`aui-desktop` 用默认开启的 `store` feature + optional 依赖接入：`APP_COUNT=10`、`App::Store=9`、启动器 tile 13、默认窗口 `rect(250,110,780,480)`、最小 `(640,360)`，接入 hover/click/key/Esc/UI 键/滚轮/80ms `tick`/拖脏区/`paint_store` 适配器（主题 token + accent 映射、图标映射、圆角/渐变/视口裁剪）。`hover_rect_at` 修正侧栏悬停脏区为「按钮 ∪ 右侧气泡」——首版只返回按钮矩形，局部重绘与整屏在 `(327,220)` 分叉（气泡漏画），由新测试抓出。
+- 登记与文档：根 `Cargo.toml`/`Cargo.lock`、`docs/architecture/crates.toml`（`crate.aui-store`）、`tools/gen_baseline_snapshot.py` PACKAGES（26→27 包）、`.github/workflows/s1.yml` 宿主/Miri 包列表、`docs/release/sbom.json`（workspace 43→44）与 `sbom.spdx.json`/`sbom.cdx.json`；新增 `tests_store.rs`（5 条桌面集成测试）、ADR-862、`docs/BASELINE.md` host_tests 1520→1546、ADR INDEX 重生成。
+- 测试：`cargo test -p aui-store --offline` **21 passed / 0 failed**（`build/test-store-crate2.log`）；`cargo test -p aui-desktop --offline` **200 passed / 0 failed**（`build/test-store-desktop3.log`）；`cargo check -p aui-desktop --offline` 与 `--no-default-features --offline` 均退出 0（`build/check-861-desktop*.log`）；`gen_baseline_snapshot.py --write/--check` → `tests=1546 fuzz=6 checks=56`；`aurora.py check` **56/56、退出 0**（`build/check-861.log`）。
+- 变异证红（`build/test-store-mut1/2/3.log`）：M1 tile 13 `Some(App::Store)→None` → 启动/几何测试 FAILED（rc=101）；M2 Store 滚轮 `-delta→delta` → 滚轮方向测试 FAILED（rc=101）；M3 侧栏悬停脏区去掉气泡联合 → 局部重绘一致测试 FAILED（rc=101，`侧栏悬停脏区应同时覆盖按钮与右侧气泡`）；均逐字节还原。
+- ISO 实拍：`aurora.py image --features live-iso,desktop-ui` → ELF 52,033,952 B sha256 `62029c7b52caf17de86add5ff535e05113a629b9e6a6d82a8d5b4942d1edd617`（`build/image-861.log`）；r25 ISO `build/release/Aurora-OS-beta-20261226-store-r25.iso` 55,683,072 B sha256 `8077550430adb83024e1f7ea7d72544d2394564d094aba8763ffcae892d508a6`（`build/iso-861.log`）；QEMU/OVMF `.scratch/qmp861_local.py probe2` READY True、无 PANIC/exception（`build/qmp861-probe2.log`、`build/serial-861.log`）；实拍 `.scratch/iso861-*.png` 覆盖启动器 tile 13、推荐/安装中/安装完成、侧栏气泡、已安装/卸载悬停/卸载后、更新/全部更新/更新中/更新完成空态、搜索框聚焦输入「0」无匹配空态。QEMU TCG 客机时钟约为墙钟 1/11，80ms tick ≈ 0.9s 墙钟，脚本以 29s/38s 墙钟等待安装/更新完成（任务栏 00:00→00:02）。
+- 边界：插拔是编译期独立 crate + `store` feature（关掉后 `App::Store` 枚举位仍在、tile 13 不开、正文纯底）；安装/更新/卸载是 host-ui 同款内存目录状态机，不写盘、不持久化、不动态装载 ELF、不联动启动器入口；本轮未跑完整 `test` 矩阵/ktests/Miri/fuzz；完整搜索字符串 ISO 键盘注入未验证（只落进首字符，宿主测试覆盖）；AOCI 索引未更新（AOCI MCP 不可用）。并行会话先后占用 ADR-860（阶段 B 首片）与 ADR-861（阶段 B 第二片），本轮取 ADR-862；取证日志/截图文件名沿用 861。

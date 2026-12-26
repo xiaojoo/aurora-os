@@ -51,6 +51,7 @@ dependencies = [
  "aui-editor",
  "aui-render",
  "aui-shell",
+ "aui-store",
  "aui-text",
  "aui-widgets",
 ]
@@ -99,6 +100,13 @@ version = "0.0.0"
 dependencies = [
  "aui-core",
  "aui-widgets",
+]
+
+[[package]]
+name = "aui-store"
+version = "0.0.0"
+dependencies = [
+ "aui-core",
 ]
 
 [[package]]

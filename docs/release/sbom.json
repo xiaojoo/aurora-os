@@ -2,7 +2,7 @@
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
   "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 43,
+  "workspace_packages": 44,
   "external_packages": 48,
   "packages": [
     {
@@ -84,6 +84,13 @@
     },
     {
       "name": "aui-shell",
+      "version": "0.0.0",
+      "license": "MIT",
+      "source": "workspace",
+      "description": ""
+    },
+    {
+      "name": "aui-store",
       "version": "0.0.0",
       "license": "MIT",
       "source": "workspace",

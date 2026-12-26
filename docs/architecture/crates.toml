@@ -105,6 +105,11 @@ crate.aui-desktop = "aui-desktop"
 # 文档模型/按字符词行页光标/选区/智能回车与缩进/行操作/撤销重做/剪贴板/查找替换/IDEA 风格键位。
 # 不含 Git/VCS、LSP、插件。被 aui-desktop 的文本编辑器直接使用。
 crate.aui-editor = "aui-editor"
+# **ADR-862**：从 host-ui「软件管理」移植的软件中心（独立文件夹 crates/aui-store，no_std、零堆、零 unsafe）。
+# 模型（10 条目录状态机 + 4 分区/5 分类/搜索/安装-更新-卸载）+ host-ui 780×480 布局与绘制；
+# aui-desktop 用默认开启的 `store` feature 可插拔接入（关掉后 App::Store 仍在但正文退化为纯底色，
+# 启动器 tile 13 不再打开）。不含真实磁盘安装/持久化/动态 ELF 装载。
+crate.aui-store = "aui-store"
 crate.aurora-user-auicalc = "aurora-user-auicalc"
 # **ADR-529**：用户态堆的端到端探针。登记 `global_allocator`、
 # 真的 `mmap`、真的 `MiniVec::push`。与其它 `aurora-user-*` 同形，不进宿主 `cargo test`。

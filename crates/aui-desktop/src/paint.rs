@@ -1593,6 +1593,8 @@ enum Icon {
     Mail,
     Map,
     Store,
+    Refresh,
+    Activity,
     Shield,
     Disk,
     Accessibility,
@@ -2411,6 +2413,20 @@ fn draw_icon<T: PixelTarget>(t: &mut T, r: Rect, icon: Icon, color: u32, _blend:
             p.ln(t, 8, 8, 8, 12, 1);
             p.ln(t, 8, 12, 16, 12, 1);
             p.ln(t, 16, 12, 16, 8, 1);
+        }
+        Icon::Refresh => {
+            p.arc_upper(t, 12, 12, 8, 140, 1);
+            p.arc_lower(t, 12, 12, 8, 140, 1);
+            p.ln(t, 16, 3, 20, 7, 1);
+            p.ln(t, 20, 7, 15, 8, 1);
+        }
+        Icon::Activity => {
+            p.ln(t, 2, 12, 6, 12, 1);
+            p.ln(t, 6, 12, 9, 6, 1);
+            p.ln(t, 9, 6, 13, 18, 1);
+            p.ln(t, 13, 18, 16, 10, 1);
+            p.ln(t, 16, 10, 18, 12, 1);
+            p.ln(t, 18, 12, 22, 12, 1);
         }
         Icon::Shield => {
             p.ln(t, 12, 3, 20, 6, 1);
@@ -3413,9 +3429,314 @@ fn paint_window<T: PixelTarget>(d: &Desktop, t: &mut T, app: App) {
         App::Monitor => paint_monitor(d, &mut wct),
         App::Browser => paint_browser(d, &mut wct),
         App::Photos => paint_photos(d, &mut wct),
+        App::Store => paint_store(d, &mut wct),
     }
     // 后置绘制 caption 按钮：对所有应用（含自绘顶部栏的 Files）始终可见且可点击。
     paint_caption_buttons(d, &mut wct, app, focused);
+}
+
+// ---------------------------------------------------------------------------
+// 软件中心（ADR-862）：独立 crate `aui-store` 的绘制适配器
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "store")]
+fn store_palette(d: &Desktop) -> aui_store::Palette {
+    let ac = d.accent;
+    aui_store::Palette {
+        bg1: rgb(T_BG1),
+        bg2: rgb(T_BG2),
+        bg3: rgb(T_BG3),
+        line: rgb(T_LINE),
+        tx: rgb(T_TX),
+        tx2: rgb(T_TX2),
+        tx3: rgb(T_TX3),
+        accent: accent_rgba(ac),
+        accent_dark: rgb(ACCENT_DARKS[(ac as usize) % 4]),
+        accent_soft: accent_soft(ac),
+        accent_ink: rgb(accent_ink(ac)),
+        on_accent: on_accent(ac),
+        warn: rgb(T_WARN),
+        pop: rgb(0x0B_12_20),
+        pop_edge: rgb(T_LINE_FOCUS),
+        glass_ink: rgb(T_GLASS_INK),
+        btn_hover: rgb(T_BTN_HOVER),
+    }
+}
+
+#[cfg(feature = "store")]
+fn store_icon_mapped(ic: aui_store::StoreIcon) -> Icon {
+    match ic {
+        aui_store::StoreIcon::Store => Icon::Store,
+        aui_store::StoreIcon::Grid => Icon::Grid,
+        aui_store::StoreIcon::Refresh => Icon::Refresh,
+        aui_store::StoreIcon::Terminal => Icon::Terminal,
+        aui_store::StoreIcon::Globe => Icon::Globe,
+        aui_store::StoreIcon::Edit => Icon::Edit,
+        aui_store::StoreIcon::Music => Icon::Music,
+        aui_store::StoreIcon::Camera => Icon::Camera,
+        aui_store::StoreIcon::Shield => Icon::Shield,
+        aui_store::StoreIcon::Image => Icon::Image,
+        aui_store::StoreIcon::Drive => Icon::Drive,
+        aui_store::StoreIcon::Activity => Icon::Activity,
+    }
+}
+
+#[cfg(feature = "store")]
+fn store_fill<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_rect(t, r, color);
+    } else {
+        blend_rect(t, r, color);
+    }
+}
+
+#[cfg(feature = "store")]
+fn store_fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_round(t, r, rad, color);
+    } else {
+        blend_round(t, r, rad, color);
+    }
+}
+
+#[cfg(feature = "store")]
+#[allow(clippy::too_many_arguments)]
+fn store_text<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    s: &str,
+    color: u32,
+    scale: u16,
+    bold: bool,
+    align: aui_store::TextAlign,
+) {
+    if s.is_empty() || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    let weight = if bold {
+        FontWeight::SemiBold
+    } else {
+        FontWeight::Regular
+    };
+    let tw = text_w_weight(s, scale, weight);
+    let x = match align {
+        aui_store::TextAlign::Left => r.origin.x.0,
+        aui_store::TextAlign::Center => r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0.saturating_sub(tw) / 2),
+    };
+    let y = text_vcenter_y(r.origin.y.0, r.h.0, s);
+    let max_x = r.origin.x.0.saturating_add(r.w.0);
+    draw_text_clipped_weight(t, x, y, s, color, scale, Some(max_x), weight);
+}
+
+#[cfg(feature = "store")]
+fn store_fill_round_gradient<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    rad: u16,
+    c0: u32,
+    c1: u32,
+    c2: u32,
+) {
+    if r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    let rad = norm_rad(r, rad);
+    let geom = RoundSdf::new(r, rad);
+    let (sw, sh) = t.size();
+    let x0 = r.origin.x.0;
+    let x1 = x0.saturating_add(r.w.0).min(sw.0);
+    let y0 = r.origin.y.0;
+    let y1 = y0.saturating_add(r.h.0).min(sh.0);
+    let c0 = c0 & 0x00FF_FFFF;
+    let c1 = c1 & 0x00FF_FFFF;
+    let c2 = c2 & 0x00FF_FFFF;
+    // 110deg 近似：水平为主 + 纵向 0.342 的投影，前 55% c0→c1，后 45% c1→c2。
+    let denom = (r.w.0 as u32).max(1) + (r.h.0 as u32) * 342 / 1000;
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let cov = geom.cov(x, y);
+            if cov != 0 {
+                let dx = (x - x0) as u32;
+                let dy = (y - y0) as u32;
+                let proj = dx + dy * 342 / 1000;
+                let u = (proj * 1000 / denom.max(1)).min(1000);
+                let col = if u <= 550 {
+                    mix(c0, c1, (u * 100 / 550) as u16)
+                } else {
+                    mix(c1, c2, ((u - 550) * 100 / 450) as u16)
+                };
+                if cov == 255 {
+                    t.fill_span(y, x, x + 1, rgb(col));
+                } else {
+                    t.blend_span(y, x, x + 1, argb(cov, col));
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[cfg(feature = "store")]
+fn store_intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.origin.x.0.max(b.origin.x.0);
+    let y0 = a.origin.y.0.max(b.origin.y.0);
+    let x1 = a
+        .origin
+        .x
+        .0
+        .saturating_add(a.w.0)
+        .min(b.origin.x.0.saturating_add(b.w.0));
+    let y1 = a
+        .origin
+        .y
+        .0
+        .saturating_add(a.h.0)
+        .min(b.origin.y.0.saturating_add(b.h.0));
+    if x1 > x0 && y1 > y0 {
+        Some(rect(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "store")]
+struct StoreCanvas<'a, 't, T: PixelTarget> {
+    d: &'a Desktop,
+    t: &'t mut T,
+    clip: Option<Rect>,
+}
+
+#[cfg(feature = "store")]
+impl<T: PixelTarget> aui_store::StoreDraw for StoreCanvas<'_, '_, T> {
+    fn fill(&mut self, r: Rect, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            store_fill(&mut t, r, color);
+        } else {
+            store_fill(&mut *self.t, r, color);
+        }
+    }
+
+    fn fill_round(&mut self, r: Rect, radius: u16, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            store_fill_round(&mut t, r, radius, color);
+        } else {
+            store_fill_round(&mut *self.t, r, radius, color);
+        }
+    }
+
+    fn stroke_round(&mut self, r: Rect, radius: u16, thickness: u16, color: u32) {
+        let blend = (color >> 24) != 0xFF;
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            stroke_round(&mut t, r, radius, thickness, color, blend);
+        } else {
+            stroke_round(&mut *self.t, r, radius, thickness, color, blend);
+        }
+    }
+
+    fn fill_round_gradient(&mut self, r: Rect, radius: u16, c0: u32, c1: u32, c2: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            store_fill_round_gradient(&mut t, r, radius, c0, c1, c2);
+        } else {
+            store_fill_round_gradient(&mut *self.t, r, radius, c0, c1, c2);
+        }
+    }
+
+    fn text(
+        &mut self,
+        r: Rect,
+        s: &str,
+        color: u32,
+        scale: u16,
+        bold: bool,
+        align: aui_store::TextAlign,
+    ) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            store_text(&mut t, r, s, color, scale, bold, align);
+        } else {
+            store_text(&mut *self.t, r, s, color, scale, bold, align);
+        }
+    }
+
+    fn text_width(&self, s: &str, scale: u16, bold: bool) -> u16 {
+        let weight = if bold {
+            FontWeight::SemiBold
+        } else {
+            FontWeight::Regular
+        };
+        text_w_weight(s, scale, weight)
+    }
+
+    fn icon(&mut self, r: Rect, icon: aui_store::StoreIcon, color: u32) {
+        let ic = store_icon_mapped(icon);
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            draw_icon(&mut t, r, ic, color, false);
+        } else {
+            draw_icon(&mut *self.t, r, ic, color, false);
+        }
+    }
+
+    fn set_clip(&mut self, clip: Rect) {
+        self.clip = Some(clip);
+    }
+
+    fn clear_clip(&mut self) {
+        self.clip = None;
+    }
+
+    fn clickable(&mut self, r: Rect) {
+        let vis = match self.clip {
+            Some(c) => store_intersect(r, c),
+            None => Some(r),
+        };
+        if let Some(r) = vis {
+            self.d.note_window_clickable(App::Store, r);
+        }
+    }
+}
+
+#[cfg(feature = "store")]
+fn paint_store<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Store);
+    let pal = store_palette(d);
+    let mut canvas = StoreCanvas {
+        d,
+        t,
+        clip: None,
+    };
+    aui_store::paint(&mut canvas, &d.store, c, d.ptr, &pal);
+}
+
+#[cfg(not(feature = "store"))]
+fn paint_store<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Store);
+    fill_rect(t, c, C_BG2);
 }
 
 fn paint_windows<T: PixelTarget>(d: &Desktop, t: &mut T) {
@@ -12777,6 +13098,22 @@ fn paint_cfg_control<T: PixelTarget>(
     }
 }
 
+/// ADR-859：配置选项行左侧「标题 + 两行说明」墨迹块在行盒内整体垂直居中。
+/// 返回 `(title_y, desc_y)` 两行 draw_text 起点；两行墨迹之间保持 3px 间距，余数 1px 落下方。
+fn cfg_row_label_y(rr: Rect, title: &str, desc: &str) -> (u16, u16) {
+    const GAP: u16 = 3;
+    let (tt, tb) = text_ink_bounds(title).unwrap_or((0, 13));
+    let (dt, db) = text_ink_bounds(desc).unwrap_or((0, 13));
+    let th = tb.saturating_sub(tt).saturating_add(1);
+    let dh = db.saturating_sub(dt).saturating_add(1);
+    let total = th.saturating_add(GAP).saturating_add(dh);
+    let ink_top = rr.origin.y.0 + rr.h.0.saturating_sub(total) / 2;
+    (
+        ink_top.saturating_sub(tt),
+        ink_top.saturating_add(th).saturating_add(GAP).saturating_sub(dt),
+    )
+}
+
 fn paint_cfg_page<T: PixelTarget>(d: &Desktop, t: &mut T, is_set: bool) {
     let cat = if is_set {
         d.monitor.set_cat() as usize
@@ -12846,10 +13183,17 @@ fn paint_cfg_page<T: PixelTarget>(d: &Desktop, t: &mut T, is_set: bool) {
             if hov { accent_rgba(d.accent) } else { C_LINE },
             false,
         );
+        // ADR-859：普通 46px 选项行把左侧「标题 + 说明」两行墨迹块整体垂直居中；
+        // 84px 的 CFG_CHECKS 行标题仍在顶部，给下方复选框组留空间。
+        let (title_y, desc_y) = if it.kind == CFG_CHECKS {
+            (rr.origin.y.0 + 5, rr.origin.y.0 + 22)
+        } else {
+            cfg_row_label_y(rr, it.title, it.desc)
+        };
         draw_text_clipped(
             t,
             rr.origin.x.0 + 14,
-            rr.origin.y.0 + 5,
+            title_y,
             it.title,
             C_TX,
             1,
@@ -12858,7 +13202,7 @@ fn paint_cfg_page<T: PixelTarget>(d: &Desktop, t: &mut T, is_set: bool) {
         draw_text_clipped(
             t,
             rr.origin.x.0 + 14,
-            rr.origin.y.0 + 22,
+            desc_y,
             it.desc,
             C_TX3,
             1,

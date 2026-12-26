@@ -39,6 +39,8 @@ mod tests_monitor_live;
 mod tests_monitor_perf;
 #[cfg(test)]
 mod tests_apple_ui;
+#[cfg(all(test, feature = "store"))]
+mod tests_store;
 
 pub use apps::{
     cmp_icons, sort_order, write_hms, EditorCli, EditorCliTabs, editor_cli_tab_title, EditorFileInfo, EditorPageRequest, EditorState, FileDir, FileEntry,
@@ -303,7 +305,7 @@ pub const FILES_SIDEBAR_W: u16 = 240;
 /// 设置页侧栏宽。
 pub const SETTINGS_SIDEBAR_W: u16 = 268;
 /// 应用总数。
-pub const APP_COUNT: usize = 9;
+pub const APP_COUNT: usize = 10;
 
 /// 构造一个矩形。
 pub const fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
@@ -616,6 +618,8 @@ pub enum App {
     Browser = 7,
     /// 图片。
     Photos = 8,
+    /// 软件中心（独立可选应用包 `aui-store`，ADR-862）。
+    Store = 9,
 }
 
 impl App {
@@ -630,9 +634,10 @@ impl App {
         App::Monitor,
         App::Browser,
         App::Photos,
+        App::Store,
     ];
 
-    /// 0..9 下标。
+    /// 0..10 下标。
     pub const fn index(self) -> usize {
         self as usize
     }
@@ -649,6 +654,7 @@ impl App {
             6 => Some(App::Monitor),
             7 => Some(App::Browser),
             8 => Some(App::Photos),
+            9 => Some(App::Store),
             _ => None,
         }
     }
@@ -665,6 +671,7 @@ impl App {
             App::Monitor => "任务监视器",
             App::Browser => "浏览器",
             App::Photos => "图片",
+            App::Store => "软件中心",
         }
     }
 }
@@ -1195,6 +1202,8 @@ pub const fn launcher_app(i: usize) -> Option<App> {
         5 => Some(App::Editor),
         6 => Some(App::Photos),
         7 => Some(App::Calculator),
+        #[cfg(feature = "store")]
+        13 => Some(App::Store),
         16 => Some(App::Settings),
         17 => Some(App::About),
         _ => None,
@@ -1494,6 +1503,12 @@ pub struct Desktop {
     pub(crate) files: FilesState,
     /// 任务监视器 / 资源管理器状态。
     pub(crate) monitor: MonitorState,
+    /// 软件中心状态（ADR-862；feature = "store" 时可关闭/移除）。
+    #[cfg(feature = "store")]
+    pub(crate) store: aui_store::Store,
+    /// 软件中心上一次 80ms 进度推进的时间戳。
+    #[cfg(feature = "store")]
+    store_tick_ms: u64,
     /// 监视器向内核发出的待处理动作（ADR-829；由主循环 `take_monitor_action` 消费）。
     monitor_action: Option<MonitorAction>,
     /// 是否正在拖动文件视图缩放滑块。
@@ -1871,6 +1886,7 @@ impl Desktop {
             rect(110, 60, 1060, 640), // Monitor（ADR-835：Argus 全页布局）
             rect(170, 48, 720, 470),  // Browser
             rect(230, 56, 640, 440),  // Photos
+            rect(250, 110, 780, 480), // Store（host-ui 780×480）
         ];
         let mut i = 0usize;
         while i < APP_COUNT {
@@ -1938,6 +1954,10 @@ impl Desktop {
             term: TermTabs::empty(),
             files: FilesState::EMPTY,
             monitor: MonitorState::new(),
+            #[cfg(feature = "store")]
+            store: aui_store::Store::new(),
+            #[cfg(feature = "store")]
+            store_tick_ms: 0,
             monitor_action: None,
             files_zoom_drag: false,
             editor: EditorState::EMPTY,
@@ -2438,6 +2458,7 @@ impl Desktop {
             App::Monitor => (520, 320),
             App::Browser => (520, 320),
             App::Photos => (480, 320),
+            App::Store => (640, 360),
         };
         (w.min(area.w.0), h.min(area.h.0))
     }
@@ -8041,6 +8062,28 @@ impl Desktop {
                 return None;
             }
             match app {
+                #[cfg(feature = "store")]
+                App::Store => {
+                    let c = self.content_rect(App::Store);
+                    let r = self.store.hover_rect(c, x, y)?;
+                    // 侧栏悬停会在按钮右侧弹出气泡（高 28、垂直居中）；气泡不在点击命中表里，
+                    // 但悬停脏区必须一并覆盖，否则局部重绘会残留/漏画气泡。
+                    if x < c.origin.x.0.saturating_add(64) {
+                        let bubble = rect(
+                            c.origin.x.0.saturating_add(72),
+                            r.origin.y.0.saturating_add(8),
+                            c.w.0.saturating_sub(72),
+                            28,
+                        );
+                        return Some(rect_union(r, bubble));
+                    }
+                    return Some(r);
+                }
+                #[cfg(not(feature = "store"))]
+                App::Store => {
+                    let _ = (x, y);
+                    return None;
+                }
                 App::Files => {
                     if self.files.menu_open || self.files.more_open {
                         return self.files_overlay_hover(x, y);
@@ -9868,6 +9911,12 @@ App::Monitor => {
                     }
                 }
             }
+            #[cfg(feature = "store")]
+            App::Store => {
+                if self.store.wheel(self.content_rect(App::Store), -delta) {
+                    return Update::one(self.content_rect(App::Store));
+                }
+            }
             _ => {}
         }
         Update::none()
@@ -9890,6 +9939,13 @@ App::Monitor => {
             return Update::none();
         }
         if key == 0x1B {
+            #[cfg(feature = "store")]
+            if self.focus == App::Store.index() as i8
+                && self.store.search_focus()
+                && self.store.blur_search()
+            {
+                return Update::one(self.content_rect(App::Store));
+            }
             if self.settings_ui.dd.open {
                 self.settings_ui.dd.open = false;
                 return Update::one(self.content_rect(App::Settings));
@@ -9997,6 +10053,16 @@ App::Monitor => {
             return Update::none();
         };
         match app {
+            App::Store => {
+                #[cfg(feature = "store")]
+                {
+                    if self.store.key(key) {
+                        return Update::one(self.content_rect(app));
+                    }
+                }
+                let _ = key;
+                Update::none()
+            }
             App::Files => {
                 if self.files.key(key) {
                     Update::one(self.content_rect(app))
@@ -10145,6 +10211,21 @@ App::Monitor => {
                 _ => Update::none(),
             };
         }
+        #[cfg(feature = "store")]
+        if app == App::Store {
+            let code = k & !(aui_editor::UI_SHIFT | aui_editor::UI_CTRL);
+            let delta: i32 = match code {
+                aui_editor::UI_UP => -60,
+                aui_editor::UI_DOWN => 60,
+                aui_editor::UI_PAGE_UP => -240,
+                aui_editor::UI_PAGE_DOWN => 240,
+                _ => 0,
+            };
+            if delta != 0 && self.store.scroll_by_pixels(self.content_rect(App::Store), delta) {
+                return Update::one(self.content_rect(App::Store));
+            }
+            return Update::none();
+        }
         if app == App::Terminal {
             let code = k & !(aui_editor::UI_SHIFT | aui_editor::UI_CTRL);
             let vis = self.term_visible();
@@ -10261,6 +10342,25 @@ App::Monitor => {
             self.ctx_anim = anim;
         }
         self.now_ms = now_ms;
+        // ADR-862：软件中心安装/更新进度每 80ms 推进一次（与 host-ui Store timer 一致）。
+        #[cfg(feature = "store")]
+        {
+            let idx = App::Store.index();
+            let visible = self.wins[idx].open && !self.wins[idx].minimized;
+            if self.store.busy() || visible {
+                match now_ms {
+                    Some(now) => {
+                        if now.saturating_sub(self.store_tick_ms) >= 80 {
+                            self.store_tick_ms = now;
+                            if self.store.tick() && visible {
+                                u.push(self.content_rect(App::Store));
+                            }
+                        }
+                    }
+                    None => self.store_tick_ms = 0,
+                }
+            }
+        }
         // 图片查看器尺寸缓动（180ms ease-out）：运行中每拍重绘内容区，结束再补一帧收尾。
         if self.photo_anim.is_some() {
             let pi = App::Photos.index();
@@ -11417,6 +11517,12 @@ App::Monitor => {
                 let mut row = 0usize;
                 while row < rows.len() {
                     if rect_contains(self.monitor_cfg_row_rect(false, cat, row), x, y) {
+                        // ADR-859：CFG_CYCLE 行只允许点右侧下拉胶囊展开，点左侧标题/整行不弹菜单。
+                        if let Some(sel) = self.monitor_cfg_select_rect(false, cat, row) {
+                            if !rect_contains(sel, x, y) {
+                                return Update::none();
+                            }
+                        }
                         if self.monitor.click_comp_row(row) {
                             return Update::one(c);
                         }
@@ -11441,6 +11547,12 @@ App::Monitor => {
                 let mut row = 0usize;
                 while row < rows.len() {
                     if rect_contains(self.monitor_cfg_row_rect(true, cat, row), x, y) {
+                        // ADR-859：同组件页，只有右侧下拉胶囊可展开选项菜单。
+                        if let Some(sel) = self.monitor_cfg_select_rect(true, cat, row) {
+                            if !rect_contains(sel, x, y) {
+                                return Update::none();
+                            }
+                        }
                         if self.monitor.click_set_row(row) {
                             return Update::one(c);
                         }
@@ -11456,6 +11568,7 @@ App::Monitor => {
 
     fn app_click(&mut self, app: App, x: u16, y: u16) -> Update {
         match app {
+            App::Store => self.store_app_click(x, y),
             App::Files => self.files_app_click(x, y),
             App::Editor => self.editor_app_click(x, y),
             App::Monitor => self.monitor_app_click(x, y),
@@ -11479,6 +11592,26 @@ App::Monitor => {
             App::Terminal => self.term_app_click(x, y),
             _ => Update::none(),
         }
+    }
+
+    /// 软件中心正文点击（ADR-862）：点击命中交给独立 crate 的 `Store::click`。
+    #[cfg(feature = "store")]
+    fn store_app_click(&mut self, x: u16, y: u16) -> Update {
+        let c = self.content_rect(App::Store);
+        let was_busy = self.store.busy();
+        if self.store.click(c, x, y) {
+            if self.store.busy() && !was_busy {
+                self.store_tick_ms = self.now_ms.unwrap_or(0);
+            }
+            return Update::one(c);
+        }
+        Update::none()
+    }
+
+    #[cfg(not(feature = "store"))]
+    fn store_app_click(&mut self, x: u16, y: u16) -> Update {
+        let _ = (x, y);
+        Update::none()
     }
 
     /// 终端内容区点击（ADR-821）：先命中各 tab 的关闭 `×`（最后一个 tab 关掉即关窗），

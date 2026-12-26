@@ -8,6 +8,10 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = ["store"]
+store = ["dep:aui-store"]
+
 [dependencies]
 aui-core = { path = "../aui-core" }
 aui-render = { path = "../aui-render" }
@@ -16,6 +20,7 @@ aui-widgets = { path = "../aui-widgets" }
 aui-shell = { path = "../aui-shell" }
 aui-calc = { path = "../aui-calc" }
 aui-editor = { path = "../aui-editor" }
+aui-store = { path = "../aui-store", optional = true }
 
 [lints]
 workspace = true
