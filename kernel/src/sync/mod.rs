@@ -201,13 +201,23 @@ pub const RANK_WAITQ: LockRank = LockRank(5);
 /// 0 是"没持锁"哨兵、5/8 已占，1..9 里只剩 6/7/9 可用，取 6 给两侧都留了余地。
 pub const RANK_TIMER: LockRank = LockRank(6);
 
-/// 队列数与每队列 waiter 槽数（ADR-047 决策 3）。**定长、不进堆**：
-/// 理由不是 ISR 禁令（ISR 内分配是 L3 拒绝、可观察），而是 `LARGE_MAX = 2048`
-/// 与"故障路径不分配"。这两个数目前是**上限**，不是由 workload 钉出来的（ADR-053 未决 1）：
-/// 槽满回 `NoCapacity`，调用方必须处理，不许在等待路径上顺手分配。
-pub const MAX_WAIT_QUEUES: usize = 16;
-pub const MAX_WAITERS: usize = 16;
-
+/// 等待队列表（ADR-863）：队列槽覆盖 `u8` 编号域全部 256 个 ID，等待者槽不再按队列定长，
+/// 而是**每任务一格**（任务全局下标 `me`），容量 = 启动期传入的任务槽上界（`sched::MAX_TASKS_TOTAL`）。
+///
+/// ## 为什么是「每任务一格」
+///
+/// 一个任务同一时刻至多阻塞在一个等待队列上（`wait_while` 阻塞前必先入队，被唤醒后先由
+/// `remove_task` 摘链才返回），所以把等待者节点按任务下标索引既不会跨队列复用冲突，也
+/// 不需要全局空闲链表或额外的分配锁：第 `me` 格只属于第 `me` 个任务。两个任务在不同队列上
+/// 同时阻塞时，各自只碰自己的 u64 字，字段用原子量避免形成共享 `&mut` 别名（跨队列锁也
+/// 不会互相踩）。队列锁 `RANK_WAITQ(5)` 仍保护本队列的链表头与计数；任务格的生命周期与队列锁
+/// 同步：入队写格、唤醒/摘链清格都在持有该队列锁时完成。
+///
+/// 队列槽与等待者字都放在启动期 `dyntable::BootTable` 的同一段连续页里：
+/// 前段是 `2 * cap` 个 `AtomicU64`（每任务 2 字：seq 与 meta），后段是 `256` 个
+/// `WaitQueue`（`BootSlice<WaitQueue>` 存进 `Once`，发布后只读共享）。定长常量
+/// `MAX_WAIT_QUEUES` / `MAX_WAITERS` 随之删除（ADR-863）。
+///
 /// 等待的失败分类（B 类资源 / C 类契约）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitError {
@@ -282,16 +292,28 @@ fn wait_ops() -> &'static WaitOps {
 
 const NO_NEXT: u16 = u16::MAX;
 
-#[derive(Clone, Copy)]
-struct Waiter {
-    used: bool,
-    task: usize,
-    token: WaitToken,
-    next: u16,
+/// 队列槽数：`wait_queue(id: u8)` 的编号域就是 0..=255，不再拍一个更小的 `MAX_WAIT_QUEUES`。
+const WAIT_QUEUE_SLOTS: usize = 1 << 8;
+
+/// 每任务等待格占两个 `AtomicU64`：字 0 = `seq`，字 1 = `queue(u8) | next(u16)<<8 | used<<24`。
+const WAITER_WORDS_PER_SLOT: usize = 2;
+const SLOT_QUEUE_MASK: u64 = 0xff;
+const SLOT_NEXT_SHIFT: u32 = 8;
+const SLOT_NEXT_MASK: u64 = 0xffff << SLOT_NEXT_SHIFT;
+const SLOT_USED_BIT: u64 = 1 << 24;
+
+fn slot_meta(queue: u8, next: u16, used: bool) -> u64 {
+    (queue as u64) | ((next as u64) << SLOT_NEXT_SHIFT) | if used { SLOT_USED_BIT } else { 0 }
 }
 
+fn slot_decode(meta: u64) -> (u8, u16, bool) {
+    ((meta & SLOT_QUEUE_MASK) as u8,
+     ((meta & SLOT_NEXT_MASK) >> SLOT_NEXT_SHIFT) as u16,
+     (meta & SLOT_USED_BIT) != 0)
+}
+
+/// 锁保护的本队列状态：链表头（任务槽下标）、世代号与计数。等待者节点本体在全局字区里。
 struct WaitInner {
-    slots: [Waiter; MAX_WAITERS],
     head: u16,
     seq: u64,
     blocks: u64,
@@ -299,20 +321,123 @@ struct WaitInner {
     /// 队列空时还来叫的次数：它是"生产者跑在消费者阻塞之前"的合法情形，
     /// 也是丢唤醒变异要盯的数之一（配合 blocks/wakes 一起看才有意义）。
     empty_wakes: u64,
+    /// 链上仍在等待的任务数（与 `stats` 的第 4 项一致；不再扫描整个槽数组）。
+    waiting: usize,
 }
 
-/// 一把等待队列。锁与数据同体，`RANK_WAITQ`。
+/// 一把等待队列。锁与队列状态同体，`RANK_WAITQ`；等待者节点在启动期动态字区里。
 pub struct WaitQueue(IrqSpinLock<WaitInner>);
+
+/// 队列槽与等待者字共享的启动期区域（`BootTable.adopt` 单次发布）。
+static WAIT_STORAGE: crate::dyntable::BootTable = crate::dyntable::BootTable::empty();
+/// 等待者槽容量（任务槽上界）；0 = 尚未初始化。
+static WAITER_CAP: AtomicUsize = AtomicUsize::new(0);
+
+struct WaitQueues {
+    view: crate::dyntable::BootSlice<WaitQueue>,
+}
+/// 队列槽的只读共享视图：启动期写入 256 个 `WaitQueue::new()` 后发布，此后只读。
+static WAIT_QUEUES: crate::once::Once<WaitQueues> = crate::once::Once::new();
+
+fn waiter_words() -> &'static [AtomicU64] {
+    let cap = WAITER_CAP.load(Ordering::Acquire);
+    if cap == 0 {
+        return &[];
+    }
+    let Some(words) = cap.checked_mul(WAITER_WORDS_PER_SLOT) else { return &[] };
+    WAIT_STORAGE.u64s(0, words)
+}
+
+fn waiter_slot_index(task: usize) -> Option<usize> {
+    let cap = WAITER_CAP.load(Ordering::Acquire);
+    if cap == 0 || task >= cap || task > NO_NEXT as usize {
+        return None;
+    }
+    Some(task)
+}
+
+fn slot_word_index(idx: usize) -> Option<usize> {
+    idx.checked_mul(WAITER_WORDS_PER_SLOT)?.checked_add(1)
+}
+
+fn slot_meta_of(words: &[AtomicU64], idx: usize) -> Option<u64> {
+    let at = slot_word_index(idx)?;
+    words.get(at).map(|w| w.load(Ordering::Relaxed))
+}
+
+fn write_slot(words: &[AtomicU64], idx: usize, tok: WaitToken, next: u16) {
+    let base = idx * WAITER_WORDS_PER_SLOT;
+    if base + 1 >= words.len() {
+        return;
+    }
+    words[base].store(tok.seq, Ordering::Relaxed);
+    words[base + 1].store(slot_meta(tok.queue, next, true), Ordering::Relaxed);
+}
+
+fn clear_slot(words: &[AtomicU64], idx: usize) {
+    let base = idx * WAITER_WORDS_PER_SLOT;
+    if base + 1 < words.len() {
+        words[base + 1].store(0, Ordering::Relaxed);
+    }
+}
+
+/// 给定等待者容量的动态区字节数（队列槽 + 每任务两字）；`cap == 0` 或溢出返回 `None`。
+pub fn wait_table_bytes(waiter_cap: usize) -> Option<usize> {
+    if waiter_cap == 0 || waiter_cap > NO_NEXT as usize {
+        return None;
+    }
+    let words = waiter_cap
+        .checked_mul(WAITER_WORDS_PER_SLOT)?
+        .checked_mul(core::mem::size_of::<AtomicU64>())?;
+    let queues = WAIT_QUEUE_SLOTS
+        .checked_mul(core::mem::size_of::<WaitQueue>())?;
+    words.checked_add(queues)
+}
+
+/// 引导期初始化等待队列表（ADR-863）：清零并发布 `va` 起的连续页。
+///
+/// 只在 `main.rs::stage_memory`（尚无任务/中断读者）调用一次。`va` 区布局：
+/// 前 `waiter_cap * 16` 字节为每任务两字的原子格，随后紧接 `256` 个 `WaitQueue`。
+/// 参数非法、容量超 `u16` 槽号或重复初始化返回 `false` 且不改已有状态。
+pub fn init_wait_tables(waiter_cap: usize, va: u64) -> bool {
+    let Some(bytes) = wait_table_bytes(waiter_cap) else { return false; };
+    if !WAIT_STORAGE.adopt(va, bytes) {
+        return false;
+    }
+    let word_len = waiter_cap * WAITER_WORDS_PER_SLOT;
+    if WAIT_STORAGE.u64s(0, word_len).len() != word_len {
+        return false;
+    }
+    let queue_off = word_len * core::mem::size_of::<AtomicU64>();
+    let mut view = WAIT_STORAGE.plain::<WaitQueue>(queue_off, WAIT_QUEUE_SLOTS);
+    if view.len() != WAIT_QUEUE_SLOTS {
+        return false;
+    }
+    for q in view.as_mut_slice() {
+        *q = WaitQueue::new();
+    }
+    WAITER_CAP.store(waiter_cap, Ordering::Release);
+    if WAIT_QUEUES.init(WaitQueues { view }).is_err() {
+        WAITER_CAP.store(0, Ordering::Release);
+        return false;
+    }
+    // 页大小固定 4 KiB；这里不引用 memory::PAGE（sync 不新增到 memory 的依赖边）。
+    crate::log_info!(
+        "wait: 动态表 队列={} 等待者槽={} 字节={} 页={} base={:#x}",
+        WAIT_QUEUE_SLOTS, waiter_cap, bytes, bytes.div_ceil(4096), va
+    );
+    true
+}
 
 impl WaitQueue {
     pub const fn new() -> Self {
         WaitQueue(IrqSpinLock::new_isr_taken(RANK_WAITQ, WaitInner {
-            slots: [Waiter { used: false, task: 0, token: WaitToken { queue: 0, seq: 0 }, next: NO_NEXT }; MAX_WAITERS],
             head: NO_NEXT,
             seq: 0,
             blocks: 0,
             wakes: 0,
             empty_wakes: 0,
+            waiting: 0,
         }))
     }
 
@@ -337,16 +462,24 @@ impl WaitQueue {
             if cond() {
                 return Ok(true); // 条件已成立：不入队，也不阻塞
             }
-            let Some(slot) = inner.slots.iter().position(|w| !w.used) else {
+            let Some(idx) = waiter_slot_index(me) else {
                 return Err(WaitError::NoCapacity);
             };
+            let words = waiter_words();
+            let Some(meta) = slot_meta_of(words, idx) else {
+                return Err(WaitError::NoCapacity);
+            };
+            if (meta & SLOT_USED_BIT) != 0 {
+                return Err(WaitError::NoCapacity);
+            }
             inner.seq = inner.seq.wrapping_add(1);
             let tok = WaitToken { queue: qid, seq: inner.seq };
             if !(o.block)(me, tok) {
                 return Err(WaitError::NotInstalled);
             }
-            inner.slots[slot] = Waiter { used: true, task: me, token: tok, next: inner.head };
-            inner.head = slot as u16;
+            write_slot(words, idx, tok, inner.head);
+            inner.head = idx as u16;
+            inner.waiting += 1;
             inner.blocks += 1;
             true
         }; // ← 锁在这里放掉，**然后**才切走
@@ -382,9 +515,16 @@ impl WaitQueue {
             if cond() {
                 return Ok(WaitOutcome::Condition);
             }
-            let Some(slot) = inner.slots.iter().position(|w| !w.used) else {
+            let Some(idx) = waiter_slot_index(me) else {
                 return Err(WaitError::NoCapacity);
             };
+            let words = waiter_words();
+            let Some(meta) = slot_meta_of(words, idx) else {
+                return Err(WaitError::NoCapacity);
+            };
+            if (meta & SLOT_USED_BIT) != 0 {
+                return Err(WaitError::NoCapacity);
+            }
             inner.seq = inner.seq.wrapping_add(1);
             let tok = WaitToken { queue: qid, seq: inner.seq };
             if !(o.block)(me, tok) {
@@ -395,8 +535,9 @@ impl WaitQueue {
                 let _ = (o.wake)(me, tok);
                 return Err(WaitError::NoCapacity);
             }
-            inner.slots[slot] = Waiter { used: true, task: me, token: tok, next: inner.head };
-            inner.head = slot as u16;
+            write_slot(words, idx, tok, inner.head);
+            inner.head = idx as u16;
+            inner.waiting += 1;
             inner.blocks += 1;
             tok
         }; // ← 两把锁都放掉，然后才切走
@@ -417,13 +558,20 @@ impl WaitQueue {
             return 0;
         }
         let h = inner.head as usize;
-        let w = inner.slots[h];
-        inner.head = w.next;
-        inner.slots[h].used = false;
-        inner.slots[h].next = NO_NEXT;
+        let words = waiter_words();
+        let Some(meta) = slot_meta_of(words, h) else {
+            inner.head = NO_NEXT;
+            inner.waiting = 0;
+            return 0;
+        };
+        let (queue, next, _used) = slot_decode(meta);
+        let seq = words[h * WAITER_WORDS_PER_SLOT].load(Ordering::Relaxed);
+        inner.head = next;
+        inner.waiting = inner.waiting.saturating_sub(1);
+        clear_slot(words, h);
         inner.wakes += 1;
         // 持 WAITQ 取 RUNQ：方向合法（5 -> 8），见 lock-order.md
-        if (o.wake)(w.task, w.token) { 1 } else { 0 }
+        if (o.wake)(h, WaitToken { queue, seq }) { 1 } else { 0 }
     }
 
     /// 叫醒全部，返回实际转移数。
@@ -434,14 +582,17 @@ impl WaitQueue {
         let inner = g.get();
         let mut cur = inner.head;
         inner.head = NO_NEXT;
+        inner.waiting = 0;
+        let words = waiter_words();
         while cur != NO_NEXT {
             let i = cur as usize;
-            let w = inner.slots[i];
-            cur = w.next;
-            inner.slots[i].used = false;
-            inner.slots[i].next = NO_NEXT;
+            let Some(meta) = slot_meta_of(words, i) else { break; };
+            let (queue, next, _used) = slot_decode(meta);
+            let seq = words[i * WAITER_WORDS_PER_SLOT].load(Ordering::Relaxed);
+            cur = next;
+            clear_slot(words, i);
             inner.wakes += 1;
-            if (o.wake)(w.task, w.token) {
+            if (o.wake)(i, WaitToken { queue, seq }) {
                 n += 1;
             }
         }
@@ -452,19 +603,36 @@ impl WaitQueue {
     pub fn remove_task(&self, task: usize) -> bool {
         let mut g = self.0.lock();
         let inner = g.get();
+        if waiter_slot_index(task).is_none() {
+            return false;
+        }
+        let target = task as u16;
+        let words = waiter_words();
         let mut cur = inner.head;
         let mut prev = NO_NEXT;
         while cur != NO_NEXT {
             let i = cur as usize;
-            if inner.slots[i].task == task {
-                let nxt = inner.slots[i].next;
-                if prev == NO_NEXT { inner.head = nxt; } else { inner.slots[prev as usize].next = nxt; }
-                inner.slots[i].used = false;
-                inner.slots[i].next = NO_NEXT;
+            let Some(meta) = slot_meta_of(words, i) else { break; };
+            let (_, next, _) = slot_decode(meta);
+            if cur == target {
+                if prev == NO_NEXT {
+                    inner.head = next;
+                } else {
+                    let pi = prev as usize;
+                    if let Some(pm) = slot_meta_of(words, pi) {
+                        let (pq, _, pu) = slot_decode(pm);
+                        let base = pi * WAITER_WORDS_PER_SLOT;
+                        if base + 1 < words.len() {
+                            words[base + 1].store(slot_meta(pq, next, pu), Ordering::Relaxed);
+                        }
+                    }
+                }
+                clear_slot(words, i);
+                inner.waiting = inner.waiting.saturating_sub(1);
                 return true;
             }
             prev = cur;
-            cur = inner.slots[i].next;
+            cur = next;
         }
         false
     }
@@ -473,15 +641,14 @@ impl WaitQueue {
     pub fn stats(&self) -> (u64, u64, u64, usize) {
         let mut g = self.0.lock();
         let inner = g.get();
-        (inner.blocks, inner.wakes, inner.empty_wakes, inner.slots.iter().filter(|w| w.used).count())
+        (inner.blocks, inner.wakes, inner.empty_wakes, inner.waiting)
     }
 }
 
-static WAIT_QUEUES: [WaitQueue; MAX_WAIT_QUEUES] = [const { WaitQueue::new() }; MAX_WAIT_QUEUES];
-
-/// 按编号取队列；越界返回 None（调用方必须处理，不许 unwrap）。
+/// 按编号取队列；尚未引导返回 None（调用方必须处理，不许 unwrap）。
 pub fn wait_queue(id: u8) -> Option<&'static WaitQueue> {
-    WAIT_QUEUES.get(id as usize)
+    let qs = WAIT_QUEUES.get()?;
+    qs.view.get(id as usize)
 }
 
 const UNHELD: u64 = u64::MAX;

@@ -35,8 +35,9 @@
    命中且两处都是监控显示用的线程名 `kworker-*`/`kthread-<cpu>`，`workqueue` / `\brcu\b` / `hrtimer` 在 `kernel/src`（不含 ktests）0 命中）。
 3. **容量与表结构**：大量静态表按「接缝」定尺——`MAX_VMOS=16`、`MAX_VMO_PAGES=16`
    （`kernel/src/memory/vmo.rs:36-37`）、`PAGE_CACHE_MAX=24`（`kernel/src/filesystem/vfs_ro.rs:2551`）、
-   ~~`MAX_TIMERS=128`~~（ADR-861 已删除，定时器表改为启动期动态表，容量 = `MAX_TASKS_TOTAL`=2048）、`MAX_WAIT_QUEUES=16` × `MAX_WAITERS=16`
-   （`kernel/src/sync/mod.rs:208-209`）、`MAX_SOCKETS=256`（`kernel/src/network/socket.rs:31`）、
+   ~~`MAX_TIMERS=128`~~（ADR-861 已删除，定时器表改为启动期动态表，容量 = `MAX_TASKS_TOTAL`=2048）、
+   ~~`MAX_WAIT_QUEUES=16` × `MAX_WAITERS=16`~~（ADR-863 已删除，等待队列表改为 256 队列 × 每任务等待槽 2048，51,200 B = 13 页）、
+   `MAX_SOCKETS=256`（`kernel/src/network/socket.rs:31`）、
    `MAX_PIPES=16`（`kernel/src/capability/pipe.rs:6`）、`MAX_EVENTS=64`（`kernel/src/capability/event.rs:30`）。
    这些不是「再改大一点」就完事（AGENTS「栈数组不许跟容量走」的两次实测），而是要换成**动态表 + 内核堆/页分配**。
 4. **安全、设备与平台**：无文件级 DAC（`InodeRecord` 只有 kind/path/data_lba/size，见
@@ -56,6 +57,7 @@
 容量 = `sched::MAX_TASKS_TOTAL`（2048，548,864 B = 134 页），`MAX_SIG_TASKS` 常量与
 `capacity-baseline.toml` 对应条目已删除；`t_signal_roundtrip` 的 H 格覆盖 96/2047/越界 2048。
 **同日补记（ADR-861，阶段 B 第二片）**：`dyntable` 提升为 crate 根环外叶模块（`time/timer` 第二个使用者不新增 `time->memory` 环内边），新增锁保护普通结构体槽视图 `BootSlice<T>`；定时器表删除 `MAX_TIMERS=128`，改为启动期动态表（2048 槽 × 24 B = 49,152 B = 12 页），`on_tick` 改固定 16 条分批不按容量开栈数组；`capacity-baseline.toml` 对应条目删除。
+**同日补记（ADR-863，阶段 B 第三片）**：等待队列表删除 `MAX_WAIT_QUEUES=16` × `MAX_WAITERS=16`，改为启动期动态表（256 队列槽覆盖 `u8` 编号域 + 2048 个每任务等待格，51,200 B = 13 页）；`dyntable` 新增只读共享视图 `BootSlice::get`（U2 4→5，总 676/U2 164）；`capacity-baseline.toml` 两块的 `MAX_WAIT_*` 条目删除。
 
 ---
 
@@ -156,7 +158,7 @@
 | 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
 |---|---|---|---|
 | 内核锁 | `IrqSpinLock` + `LockRank`（`sync/mod.rs`） | spinlock/mutex/rwsem/RCU | 有锁与锁序门禁；`\brcu\b` 与 `mutex` 产品路径 0 命中（无 RCU、无互斥睡眠锁） |
-| 等待队列 | `MAX_WAIT_QUEUES=16`、`MAX_WAITERS=16`（`sync/mod.rs:208-209`） | wait_queue_head 动态 | 静态 16×16 |
+| 等待队列 | **已修（ADR-863，2026-12-26）**：`MAX_WAIT_QUEUES=16`、`MAX_WAITERS=16` 与静态数组删除；启动期动态表 256 队列槽（`u8` 编号域）+ 2048 个每任务等待格（`2×AtomicU64`/任务），51,200 B = 13 页；`t_waitqueue` 容量格 qid=200 / 24 等待者 | wait_queue_head 动态 | 已收口（阶段 B 第三片）；单队列等待者受全局任务槽上界 2048 约束 |
 | 管道 | `MAX_PIPES=16`（`capability/pipe.rs:6`），pipe2/dup2/fcntl 85/86/87（`pipe` 特性） | pipe/pipe2 | 有，静态 16 |
 | 事件/句柄通道 | `MAX_EVENTS=64`、`MAX_HANDLE_CHANNELS=16`、`MAX_HANDLE_QUEUE=8`（`capability/`） | eventfd/pipe/socketpair | 有自有事件对象；无 socketpair、无 futex、无 ioctl |
 | futex / ioctl | 产品路径 0 命中 | futex/ioctl | 缺（线程同步与驱动的通用入口都没有） |
@@ -231,7 +233,8 @@
    （2048 槽、134 页，`MAX_SIG_TASKS` 与容量基线条目删除）。
    **进展（ADR-861，阶段 B 第二片 B2）**：`BootSlice<T>` 锁保护普通结构体槽视图 + 定时器表去静态已完成
    （2048 槽、49,152 B = 12 页，`MAX_TIMERS` 与容量基线条目删除，`t_timer` 容量格与变异证红）。
-   余项（per-CPU 页帧缓存/空闲链表、大对象分配、等待队列表去静态、新分配器宿主单测、`BootTable`/`BootSlice` 宿主单测）未做，阶段 B 退出判据尚未达成。
+   **进展（ADR-863，阶段 B 第三片 B3）**：等待队列表去静态已完成（256 队列槽 + 2048 每任务等待格，51,200 B = 13 页，`MAX_WAIT_*` 与容量基线条目删除；`BootSlice::get` 只读共享视图；`t_waitqueue` 容量格 qid=200/24 等待者与两种变异证红）。
+   余项（per-CPU 页帧缓存/空闲链表、大对象分配、新分配器宿主单测、`BootTable`/`BootSlice` 宿主单测）未做，阶段 B 退出判据尚未达成。
 3. **阶段 C（P0-6 余项）信号与阻塞语义**：默认动作表、kill 走信号（`SIGKILL`/`SIGSTOP` 不可屏蔽/捕获）、
    `EINTR`、`SIGCHLD`/wait 语义。**改动 ADR-177 已定语义，先写 ADR 裁决。**
 4. **阶段 D（P0-1，ADR-763）Linux ABI L0–L3**：personality 分派 + Linux 号表/翻译层 + 初始栈 auxv；
@@ -262,3 +265,7 @@
   handles 档 `PASS(33)`、ELF `f9a00de939b4…`、ktests 173/173、`timer: 动态表 槽=2048 字节=49152 页=12`、`容量=true`（`build/run-275425.log`）；
   变异（`add` 槽截到 128）`FAIL(35)`、`表满=false 容量=true`、t_timer 红（`build/run-275426.log`），还原复绿同 ELF（`build/run-275428.log`）；
   整链 `test`、其它特性档、Miri/fuzz、等待队列表去静态、per-CPU 页帧缓存、新分配器与 `BootTable`/`BootSlice` 宿主单测仍未验证/未做。
+- **2026-12-26 补记（阶段 B 第三片 ADR-863）**：默认档构建通过；`check` **56/56、退出 0**（`build/check-863-c.log`）；
+  handles 档 `PASS(33)`、ELF `32b5e0e3d4fd…`、ktests 173/173、`wait: 动态表 队列=256 等待者槽=2048 字节=51200 页=13`、`waitqueue 容量(ADR-863): qid=200 spawn=24 链上=24 唤醒=24 完成=24 残留=0 通过=true`（`build/run-275429.log`）；
+  变异一（队列槽截回 16）`FAIL(35)`、`spawn=0 … 通过=false`（`build/run-275430.log`），变异二（单队列等待者截回 16）`FAIL(35)`、`spawn=24 链上=16 唤醒=16 … 通过=false`（`build/run-275431.log`），还原复绿同 ELF（`build/run-275432.log`）；
+  整链 `test`、其它特性档、Miri/fuzz、多核并发等待队列压力、per-CPU 页帧缓存、新分配器与 `BootTable`/`BootSlice` 宿主单测仍未验证/未做。

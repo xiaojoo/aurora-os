@@ -32,9 +32,10 @@
 //!
 //! ## unsafe 面
 //!
-//! 4 处 U2，全在本模块：`adopt` 的 `write_bytes`、`u32s`/`u64s` 的 `from_raw_parts`、
-//! `BootSlice::as_mut_slice` 的 `from_raw_parts_mut`。使用者（`sched/signal`、
-//! `time/timer`）保持 0 处 unsafe。
+//! 5 处 U2，全在本模块：`adopt` 的 `write_bytes`、`u32s`/`u64s` 的 `from_raw_parts`、
+//! `BootSlice::as_mut_slice` 的 `from_raw_parts_mut`，以及 `BootSlice::get` 的共享引用
+//! （ADR-863：给 `sync` 的等待队列表用——启动期写一次后存进 `Once`，只读共享）。使用者
+//! （`sched/signal`、`time/timer`、`sync`）保持 0 处 unsafe。
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -208,5 +209,23 @@ impl<T> BootSlice<T> {
         // 永不归还）；T 的对齐/元素数已核，清零位型对该 T 合法；BootSlice 只从 plain 取一次
         // 并放进保护该区域的锁里，`&mut self` 保证同一时刻只有一个可变切片。
         unsafe { core::slice::from_raw_parts_mut(self.base as *mut T, self.len) }
+    }
+
+    /// 取第 `idx` 个元素的共享引用（只读视图，ADR-863）。
+    ///
+    /// 给「启动期写一次、之后只读」的表使用：`BootSlice` 存进 `Once<T>` 后只能拿到
+    /// `&self`，`as_mut_slice` 永远不可达；共享引用只读，不构造整段可变切片。
+    /// 越界、空视图或尚未发布都返回 `None`。
+    pub fn get(&self, idx: usize) -> Option<&T>
+    where
+        T: Sync,
+    {
+        if idx >= self.len {
+            return None;
+        }
+        // SAFETY: base 来自 BootTable::plain 的 checked 切片（T 对齐/长度已核、区域归
+        // MOD_BOOT 且永不归还）；idx < len 只构造单个元素的共享引用；视图发布后只以
+        // &self 读取（Once 不暴露 &mut），且 T: Sync 允许跨线程共享 &T。
+        Some(unsafe { &*((self.base as *const T).add(idx)) })
     }
 }

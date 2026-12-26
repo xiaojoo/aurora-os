@@ -26,8 +26,11 @@
 >
 > **2026-12-26（ADR-861 阶段 B 第二片：dyntable 提升叶模块 + 定时器表去静态）**：`memory/dyntable` 改名为顶层叶模块 `dyntable`，并 +1 处 U2（`BootSlice::as_mut_slice` 的 `from_raw_parts_mut`，锁保护普通结构体槽）；`dyntable` U2 3→4，总计 674→675（U2 162→163）。`time/timer` 改为动态表后仍 **0 处 unsafe**（不再新增段）。
 > 对账：674+1=675、U2 162+1=163。
+>
+> **2026-12-26（ADR-863 阶段 B 第三片：等待队列表去静态）**：`dyntable` +1 处 U2（`BootSlice::get` 的单元素只读共享引用；BootSlice 存进 `Once` 后只以 `&self` 读，`idx < len`、`T: Sync`），`dyntable` U2 4→5，总计 675→676（U2 163→164）。`sync` 改为动态表后仍 **0 处 unsafe**（不再新增段）。
+> 对账：675+1=676、U2 163+1=164。
 
-总计 675 处。U1 148 · U2 163 · U3 2 · U4 77 · U5 234 · U6 51
+总计 676 处。U1 148 · U2 164 · U3 2 · U4 77 · U5 234 · U6 51
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -1121,14 +1124,15 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 
 ### dyntable
 
-（ADR-861：原 `memory/dyntable`，提升为 crate 根环外叶模块；行号按提升后的 `kernel/src/dyntable.rs`。）
+（ADR-861：原 `memory/dyntable`，提升为 crate 根环外叶模块；ADR-863 新增 `BootSlice::get`。行号按当前 `kernel/src/dyntable.rs`。）
 
 | 类别 | 行 | 形状 |
 |---|---|---|
-| U2 | 85 | `unsafe { core::ptr::write_bytes(va as *mut u8, 0, bytes); }`（`BootTable::adopt`：清零启动期连续页后发布；va 来自 `alloc_boot_contig` 的 MOD_BOOT 页，页对齐、发布前独占、永不归还） |
-| U2 | 109 | `unsafe { core::slice::from_raw_parts((base + byte_off as u64) as *const AtomicU32, len) }`（`BootTable::u32s`：区间 checked 核界且 4 字节对齐） |
-| U2 | 127 | `unsafe { core::slice::from_raw_parts((base + byte_off as u64) as *const AtomicU64, len) }`（`BootTable::u64s`：区间 checked 核界且 8 字节对齐） |
-| U2 | 210 | `unsafe { core::slice::from_raw_parts_mut(self.base as *mut T, self.len) }`（`BootSlice::as_mut_slice`：锁保护普通结构体槽；`plain::<T>` 已核 T 对齐/长度与 `T` 全零位型合法，每个区域只取一次视图并放进 `IrqSpinLock<Table>`，`&mut self` 独占） |
+| U2 | 86 | `unsafe { core::ptr::write_bytes(va as *mut u8, 0, bytes); }`（`BootTable::adopt`：清零启动期连续页后发布；va 来自 `alloc_boot_contig` 的 MOD_BOOT 页，页对齐、发布前独占、永不归还） |
+| U2 | 110 | `unsafe { core::slice::from_raw_parts((base + byte_off as u64) as *const AtomicU32, len) }`（`BootTable::u32s`：区间 checked 核界且 4 字节对齐） |
+| U2 | 128 | `unsafe { core::slice::from_raw_parts((base + byte_off as u64) as *const AtomicU64, len) }`（`BootTable::u64s`：区间 checked 核界且 8 字节对齐） |
+| U2 | 211 | `unsafe { core::slice::from_raw_parts_mut(self.base as *mut T, self.len) }`（`BootSlice::as_mut_slice`：锁保护普通结构体槽；`plain::<T>` 已核 T 对齐/长度与 `T` 全零位型合法，每个区域只取一次视图并放进 `IrqSpinLock<Table>`，`&mut self` 独占） |
+| U2 | 229 | `Some(unsafe { &*((self.base as *const T).add(idx)) })`（`BootSlice::get`，ADR-863：启动期写一次后存进 `Once` 只读共享，`idx < len` 且有 `T: Sync`；sync 的 256 个 `WaitQueue` 槽发布后不再取可变切片） |
 
 
 **update_gate（已清零，保留为终点记录——它不再是 `[modules]` 条目，所以不占 `###`）**

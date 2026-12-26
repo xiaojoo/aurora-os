@@ -408,7 +408,8 @@ U2 = 11
 # total 671→674、U2 159→162。
 # 2026-12-26 ADR-861：memory/dyntable 改名为 crate 根叶模块 dyntable，并 +U2 1（BootSlice::as_mut_slice）；
 # total 674→675、U2 162→163。
-total = 675
+# 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get 只读共享视图）；total 675→676、U2 163→164。
+total = 676
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -465,7 +466,8 @@ U1 = 148
 # 第二十片：`percpu` 自带 2 处（try_get 的 assume_init_ref、set 的覆盖写）+ smp 的
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
 # 2026-12-26 ADR-861：dyntable +U2 1（BootSlice::as_mut_slice）；U2 162→163。
-U2 = 163
+# 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get）；U2 163→164。
+U2 = 164
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -691,14 +693,17 @@ U4 = 2
 
 # ADR-860 阶段 B 首片：信号表从 `.bss` 静态数组改为启动期动态表（BootTable）。
 # ADR-861：包从 memory/dyntable 提升为 crate 根叶模块 dyntable（time/timer 第二个使用者）。
-# 4 处 U2：adopt 的 `write_bytes` 清零（va 来自 alloc_boot_contig 的 MOD_BOOT 连续页，
+# ADR-863：等待队列表第三个使用者（sync）；BootSlice::get 只读共享视图 +1 处 U2，共 5 处。
+# 5 处 U2：adopt 的 `write_bytes` 清零（va 来自 alloc_boot_contig 的 MOD_BOOT 连续页，
 # 页对齐、发布前独占、永不归还）；u32s/u64s 的 `from_raw_parts`（同一段已清零区域，
 # 区间经 checked 运算核界且 4/8 字节对齐；清零后 Release 发布、读者 Acquire 取基址后才切片）；
 # BootSlice::as_mut_slice 的 `from_raw_parts_mut`（同一段已清零区域按 T 对齐/长度 checked 核界，
 # 每个区域只从 plain 取一次视图并放进 IrqSpinLock<Table>，&mut self 保证同一时刻只有一个可变切片；
-# T 的全零位型合法——定时器 Slot 的 bool/enum 0 号变体成立；区域永不归还）。
+# T 的全零位型合法——定时器 Slot 的 bool/enum 0 号变体成立；区域永不归还）；
+# BootSlice::get 的单元素共享引用（ADR-863：BootSlice 存进 Once 后只以 &self 读，idx<len，
+# T: Sync；sync 的 256 个 WaitQueue 槽启动期写完即只读，不再取可变切片）。
 [modules."dyntable"]
-U2 = 4
+U2 = 5
 
 [modules."sched/mod"]
 U1 = 7

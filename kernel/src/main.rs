@@ -667,6 +667,19 @@ fn stage_memory() {
         crate::log_fatal!("timer::init 引导失败（定时器表连续页分不出）");
         exit::boot_invalid("timer table init failed");
     }
+    let wait_cap = crate::sched::MAX_TASKS_TOTAL;
+    let wait_bytes = crate::sync::wait_table_bytes(wait_cap).unwrap_or(0);
+    let wait_pages = wait_bytes.div_ceil(crate::mm::PAGE);
+    let wait_min = crate::mm::image_phys_end().unwrap_or_else(|| crate::mm::max_phys() / 2);
+    let wait_ready = wait_pages > 0
+        && match crate::mm::alloc_boot_contig(wait_pages, wait_min) {
+            Ok(va) => crate::sync::init_wait_tables(wait_cap, va),
+            Err(_) => false,
+        };
+    if !wait_ready {
+        crate::log_fatal!("sync::init_wait_tables 引导失败（等待队列表连续页分不出）");
+        exit::boot_invalid("wait tables init failed");
+    }
     // P1b：FrameInfo 已接管分配/释放（位图退化为引导期临时量）。引导期那次的逐帧对账
     // 已在 P1a 证红；接管后的正确性由 ktest 等价判据与 fault-double-free 链盯，不再拿
     // 已经停更的位图做影子对账（那会在第一次 alloc 后必然不符）。

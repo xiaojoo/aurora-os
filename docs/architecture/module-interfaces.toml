@@ -657,6 +657,8 @@ public_api = [
   "sync::WaitToken",
   "sync::WaitOps",
   "sync::wait_queue",
+  "sync::wait_table_bytes",
+  "sync::init_wait_tables",
   "sync::install_wait_ops",
   "sync::stats",
   "sync::IrqGuard",
@@ -668,7 +670,7 @@ allowed_callers = [
   "storage",
   "driver","arch", "capability", "integration", "memory", "resource", "sched", "network", "time", "security", "display",
   "irq"]  # ADR-760 十七：irq::TABLE 进 IrqSpinLock
-dependencies = ["arch", "diagnostics", "instructions", "time", "once"]  # 第二十八片：instructions；三十七：WAIT_OPS 进 Once
+dependencies = ["arch", "diagnostics", "instructions", "time", "once", "dyntable"]  # 第二十八片：instructions；三十七：WAIT_OPS 进 Once；ADR-863：等待队列表动态化
 forbidden_dependencies = []
 known_violations = []
 context = ["KERNEL", "IRQ_OFF", "ISR_TOP"]
@@ -683,20 +685,20 @@ status = "部分落地"
 #
 # 第二个使用者 time/timer 与 memory 同在第一个 SCC；若继续放在 memory 下，time->memory
 # 会是一条新的环内边（ADR-044 棘轮）。本模块只依赖 core、不在任何 SCC，
-# sched->dyntable 与 time->dyntable 都是环外单向边（与 once/percpu/scratch 同律）。
+# sched->dyntable、time->dyntable 与 sync->dyntable 都是环外单向边（与 once/percpu/scratch 同律）。
 [modules."dyntable"]
 module_id = "dyntable"
 owner = "memory"
 layer = "core"
 source_modules = ["dyntable"]
 public_api = ["dyntable::BootTable", "dyntable::BootSlice"]
-allowed_callers = ["sched", "time"]
+allowed_callers = ["sched", "time", "sync"]
 dependencies = []
 forbidden_dependencies = ["storage", "display", "input", "sched", "network", "sync", "memory"]
 known_violations = []
 context = ["BOOT", "KERNEL", "IRQ_OFF", "ISR_TOP"]
 error_classes = ["A"]
-resource_ownership = "无自有资源：只保存调用方在启动期分配的 MOD_BOOT 连续页的 HHDM 基址与字节数（BootTable），以及锁保护普通结构体的槽视图（BootSlice）；adopt 清零后发布、区域永不归还，不分配/不映射/不注册。"
+resource_ownership = "无自有资源：只保存调用方在启动期分配的 MOD_BOOT 连续页的 HHDM 基址与字节数（BootTable），以及锁保护普通结构体的槽视图（BootSlice）；BootSlice::get 只给启动期写一次后的只读共享（sync 的等待队列表，ADR-863）。adopt 清零后发布、区域永不归还，不分配/不映射/不注册。"
 error_policy = "adopt 空区域/重复发布返回 false 且不改状态；u32s/u64s/plain 未引导、未对齐、溢出或越界返回空切片/空视图，不 panic、不越界。"
 unsafe_scope = ["dyntable:U2"]
 test_targets = []

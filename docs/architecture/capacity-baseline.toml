@@ -363,24 +363,6 @@ is_tradeoff = true
 cost = "StartupHandle 描述 x 16（用户态可见，ABI 冻结）"
 
 [[const]]
-kernel_const = "MAX_WAITERS"
-value = 16
-section = "sync"
-linux_source = "Linux wait_queue_head 是链表，无固定等待者上限"
-reason = "定长等待者表；16 是接缝。超过则唤醒失败，调用方必须处理"
-is_tradeoff = true
-cost = "Waiter x 16 / 队列"
-
-[[const]]
-kernel_const = "MAX_WAIT_QUEUES"
-value = 16
-section = "sync"
-linux_source = "Linux 等待队列按需分配"
-reason = "全局等待队列表长；16 是接缝"
-is_tradeoff = true
-cost = "WaitQueue x 16"
-
-[[const]]
 kernel_const = "MAX_AS_MAP_PAGES"
 value = 16
 section = "aspace"

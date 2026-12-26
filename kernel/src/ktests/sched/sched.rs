@@ -1428,6 +1428,25 @@ fn wq_consumer() -> ! {
     }
 }
 
+const WQ_CAP_QID: u8 = 200;
+const WQ_CAP_WAITERS: usize = 24;
+static WQ_CAP_FLAG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WQ_CAP_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// ADR-863 容量格工人：在 qid=200 上等 `WQ_CAP_FLAG`；旧表（16 队列 × 16 等待者）既取不到
+/// 200 号队列，也容不下 24 个等待者。
+fn wq_cap_worker() -> ! {
+    if let Some(q) = sync::wait_queue(WQ_CAP_QID) {
+        let _ = q.wait_while(WQ_CAP_QID, || WQ_CAP_FLAG.load(Ordering::Acquire) != 0);
+    }
+    WQ_CAP_DONE.fetch_add(1, Ordering::Relaxed);
+    sched::finish_current();
+    sched::yield_now();
+    loop {
+        tsc::spin(3_000);
+    }
+}
+
 /// P4b（ADR-053）：条件等待协议的可观测保证。
 ///
 /// 四格：①每一轮都推进到 `WQ_ROUNDS`（没有丢唤醒——丢一次就会卡在某轮，有界让出后判红）；
@@ -1476,11 +1495,67 @@ fn t_waitqueue() -> bool {
     // 收干净（ADR-050 的纪律）：消费者若还阻塞着，先摘链再终止，避免留一个陈旧 waiter
     let _ = q.remove_task(c);
     let _ = sched::terminate_task(c);
+
+    // ADR-863 容量格：qid=200（旧 MAX_WAIT_QUEUES=16 取不到）上同时压 24 个等待者
+    // （旧 MAX_WAITERS=16 会回 NoCapacity），证明队列槽覆盖 u8 编号域、每队列等待者随任务槽走。
+    WQ_CAP_FLAG.store(0, Ordering::Relaxed);
+    WQ_CAP_DONE.store(0, Ordering::Relaxed);
+    let mut cap_ok = false;
+    let mut cap_spawned = 0usize;
+    let mut cap_chain = 0usize;
+    let mut cap_woke = 0usize;
+    let mut cap_done = 0u64;
+    let mut cap_left = 0usize;
+    match sync::wait_queue(WQ_CAP_QID) {
+        Some(cq) => {
+            let mut ids = [usize::MAX; WQ_CAP_WAITERS];
+            for k in 0..WQ_CAP_WAITERS {
+                match sched::spawn(wq_cap_worker) {
+                    Ok(i) => { ids[k] = i; cap_spawned += 1; }
+                    Err(_) => break,
+                }
+            }
+            let mut n = 0usize;
+            while n < 400 {
+                let (_, _, _, w) = cq.stats();
+                if w >= cap_spawned { break; }
+                sched::yield_now();
+                n += 1;
+            }
+            let (_, _, _, on_chain) = cq.stats();
+            cap_chain = on_chain;
+            WQ_CAP_FLAG.store(1, Ordering::Release);
+            cap_woke = cq.wake_all();
+            n = 0;
+            while WQ_CAP_DONE.load(Ordering::Acquire) < cap_spawned as u64 && n < 400 {
+                sched::yield_now();
+                n += 1;
+            }
+            cap_done = WQ_CAP_DONE.load(Ordering::Acquire);
+            let (_, _, _, left) = cq.stats();
+            cap_left = left;
+            cap_ok = cap_spawned == WQ_CAP_WAITERS
+                && cap_chain == WQ_CAP_WAITERS
+                && cap_woke == WQ_CAP_WAITERS
+                && cap_done == WQ_CAP_WAITERS as u64
+                && cap_left == 0;
+            for id in ids {
+                if id != usize::MAX {
+                    let _ = cq.remove_task(id);
+                    let _ = sched::terminate_task(id);
+                }
+            }
+        }
+        None => {}
+    }
     crate::log_info!(
-        "waitqueue(ADR-053): rounds={} done={} blocks={} wakes={} empty_wakes={} 仍在链上={} 卡住={}",
-        WQ_ROUNDS, done, blocks, wakes, empty, used, stalled);
+        "waitqueue 容量(ADR-863): qid={} spawn={} 链上={} 唤醒={} 完成={} 残留={} 通过={}",
+        WQ_CAP_QID, cap_spawned, cap_chain, cap_woke, cap_done, cap_left, cap_ok);
+    crate::log_info!(
+        "waitqueue(ADR-053): rounds={} done={} blocks={} wakes={} empty_wakes={} 仍在链上={} 卡住={} 容量={}",
+        WQ_ROUNDS, done, blocks, wakes, empty, used, stalled, cap_ok);
     // `blocks > 0` 是**防空转**的一格：没有它，"生产者永远跑在前面"也能让其余各格全绿
-    done == WQ_ROUNDS && stalled == 0 && used == 0 && blocks == wakes && blocks > 0
+    done == WQ_ROUNDS && stalled == 0 && used == 0 && blocks == wakes && blocks > 0 && cap_ok
 }
 ktest!(KT_WAITQUEUE, t_waitqueue);
 
