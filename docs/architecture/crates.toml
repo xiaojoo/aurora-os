@@ -35,6 +35,8 @@ crate.host-percpu = "host-percpu"
 # 把 CAS 的 `Acquire` 写成 `Relaxed`，`reader_sees_payload_written_by_another_thread`
 # 在 miri 下当场报 data race（non-atomic write vs retag write of `u64`）。
 crate.host-scratch = "host-scratch"
+# ADR-864（阶段 B 第四片）：每 CPU order-0 页帧缓存核心的宿主测试台。
+crate.host-pcp = "host-pcp"
 
 # ADR-347：服务单元文件的解析层（Unit/parse_unit/next_delay/ParseErr/Restart 与容量常量）。
 # 从 host-svc 拆出**不是分层审美**：加 needs/mem_mib/cpu_pct 之后 parse_unit 的 .rodata 把

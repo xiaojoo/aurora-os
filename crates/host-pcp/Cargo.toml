@@ -1,0 +1,16 @@
+[package]
+name = "host-pcp"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+# ADR-864（阶段 B 第四片）：`FrameCache` 的宿主测试台。
+#
+# 与 host-once / host-percpu / host-scratch 同一个形状：src/lib.rs 用 #[path] 直接
+# 引 kernel/src/memory/pcp.rs，不做第二份实现，测试与 miri 跑的就是内核那一份。
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

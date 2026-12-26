@@ -409,7 +409,9 @@ U2 = 11
 # 2026-12-26 ADR-861：memory/dyntable 改名为 crate 根叶模块 dyntable，并 +U2 1（BootSlice::as_mut_slice）；
 # total 674→675、U2 162→163。
 # 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get 只读共享视图）；total 675→676、U2 163→164。
-total = 676
+# 2026-12-26 ADR-864：memory/mm +U2 2（fi_set_cached 的 flags 读改写、fi_cached 的 flags 只读）；
+# total 676→678、U2 164→166。
+total = 678
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -467,7 +469,8 @@ U1 = 148
 # `usize -> fn()` 转换 1 处 + `release_mp_cpu` 那处本来就在，故 U2 199+4=203。
 # 2026-12-26 ADR-861：dyntable +U2 1（BootSlice::as_mut_slice）；U2 162→163。
 # 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get）；U2 163→164。
-U2 = 164
+# 2026-12-26 ADR-864：memory/mm +U2 2（per-CPU 缓存位的置位/读取）；U2 164→166。
+U2 = 166
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -680,9 +683,12 @@ U1 = 8
 # 符号地址不再需要 unsafe 块（raw borrow 现在是安全操作）⇒ U2 67 → 63。
 # ADR-760 第三十八片：90 → 67。见 `[crate.aurora-kernel]` 的 total 注释。
 # 剩下 67 处的分布：`map_shared` / `aspace_map_huge` / `take_over` / `frame_put` 这些
+# 2026-12-26 ADR-864：per-CPU order-0 页帧缓存新增 2 处 U2（`fi_set_cached` 的 `flags |= FI_CACHED`
+# 与 `fi_cached` 的只读 `flags` 检查），均经 `frame_info` HHDM 指针 + `f < frame_info_frames` 界内判断，
+# 在 PMM 锁（rank 30）内访问；U2 63 → 65。
 # **自己就在搬物理地址**的地方仍是主体；`cow_try_for_root` 7 → 2（换叶子那几条合并成
 # 一次 `leaf.set`），`walk_leaf_in` 6 → 1，`set_leaf_in` 3 → 0，`clear_leaf` 2 → 1。
-U2 = 63
+U2 = 65
 U4 = 9
 
 [modules."memory/vmo"]

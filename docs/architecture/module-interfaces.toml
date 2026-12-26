@@ -206,7 +206,7 @@ status = "部分落地"
 module_id = "memory"
 owner = "memory"
 layer = "core"
-source_modules = ["memory/mm", "memory/heap", "memory/vmo", "memory/sysinfo"]
+source_modules = ["memory/mm", "memory/heap", "memory/vmo", "memory/sysinfo", "memory/pcp"]
 public_api = [
   "heap::AuroraGlobal",
   "heap::LARGE_MAX",
@@ -335,6 +335,9 @@ public_api = [
   "mm::image_phys_of",
   "mm::phys_alloc_contig",
   "mm::phys_free_pages",
+  # ADR-864：per-CPU order-0 页帧缓存的对账/清空入口（ktest 与诊断用）。
+  "mm::pcp_cached",
+  "mm::pcp_flush",
   "mm::alloc_fd_table_pages",
   "mm::release_fd_table",
   "mm::reclaim_bootloader_regions",
@@ -366,7 +369,7 @@ forbidden_dependencies = ["storage"]
 known_violations = []
 context = ["KERNEL", "IRQ_OFF", "PANIC"]
 error_classes = ["A", "B", "C", "D"]
-resource_ownership = "物理帧分配状态、VA 保留表、页表（含每个非内核 AS 自己建的表页）、Mapping 所有权对象、内核堆、TLB shootdown 请求与回执；VMO 对象表与它的引用计数、往指定 AS 铺的共享映射（AspaceMapping 只持 frame_get 参考，不拥有帧）。"
+resource_ownership = "物理帧分配状态与每 CPU order-0 页帧缓存、VA 保留表、页表（含每个非内核 AS 自己建的表页）、Mapping 所有权对象、内核堆、TLB shootdown 请求与回执；VMO 对象表与它的引用计数、往指定 AS 铺的共享映射（AspaceMapping 只持 frame_get 参考，不拥有帧）。"
 error_policy = "非法参数/未映射 → Err；耗尽 → OutOfMemory/ResourceExhausted；DoubleFree/所有权破坏/shootdown 超时 → L4。"
 unsafe_scope = ["memory/mm:U1,U2,U4", "memory/heap:U2", "memory/vmo:U2,U4"]
 test_targets = ["t_alloc_free_returns_frames", "t_map_write_unmap", "t_guard_page_blocks_access", "t_wx_construction_rejected", "t_map_refused_inside_huge_page", "t_double_free_must_escalate", "t_global_allocator_backs_vec", "t_heap_reuses_freed_slot", "t_heap_rejects_oversize", "t_heap_slots_are_mapped", "t_split_huge", "t_map_hole", "t_demand_zero", "t_vmo_object", "t_aspace_map_vmo", "t_aspace_switch_isolation"]

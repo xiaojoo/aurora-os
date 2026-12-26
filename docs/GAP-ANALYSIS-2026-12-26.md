@@ -58,6 +58,7 @@
 `capacity-baseline.toml` 对应条目已删除；`t_signal_roundtrip` 的 H 格覆盖 96/2047/越界 2048。
 **同日补记（ADR-861，阶段 B 第二片）**：`dyntable` 提升为 crate 根环外叶模块（`time/timer` 第二个使用者不新增 `time->memory` 环内边），新增锁保护普通结构体槽视图 `BootSlice<T>`；定时器表删除 `MAX_TIMERS=128`，改为启动期动态表（2048 槽 × 24 B = 49,152 B = 12 页），`on_tick` 改固定 16 条分批不按容量开栈数组；`capacity-baseline.toml` 对应条目删除。
 **同日补记（ADR-863，阶段 B 第三片）**：等待队列表删除 `MAX_WAIT_QUEUES=16` × `MAX_WAITERS=16`，改为启动期动态表（256 队列槽覆盖 `u8` 编号域 + 2048 个每任务等待格，51,200 B = 13 页）；`dyntable` 新增只读共享视图 `BootSlice::get`（U2 4→5，总 676/U2 164）；`capacity-baseline.toml` 两块的 `MAX_WAIT_*` 条目删除。
+**同日补记（ADR-864，阶段 B 第四片）**：新增 `memory/pcp.rs` 纯 `FrameCache<const N: usize>` 与每 CPU order-0 页帧缓存（`PCP_CAP=32`，与 `PMM_LOCK` rank 30 同临界区，无新锁/无新 rank）；`FrameInfo.flags` 新增 `FI_CACHED`，order-0 释放进当前 CPU LIFO、分配优先弹出，全局扫描（above/contig/locked）把缓存位当占用，首次失败清缓存后重试一次防假 OOM；`unsafe` +2 U2（`memory/mm` 63→65、总 676→678、U2 164→166）；新增 `crates/host-pcp` 8 条宿主测试，`t_alloc_free_returns_frames` 追加 `pcp_policy_check`（不新增 ktest 行，总数 173）。`memory->arch` 棘轮保持 61（`MEM_CPU_SLOTS` 复用既有静态数组引用抵消）。
 
 ---
 
@@ -66,7 +67,7 @@
 | 级 | 编号 | 主题 | 现状（一句话） | 对应 ADR |
 |---|---|---|---|---|
 | P0 | P0-1 | Linux ABI personality L0–L4 | 方向已裁决，代码全未实现 | ADR-763 |
-| P0 | P0-2 | 内存分配基座 | 逐帧线性 first-fit；堆 ≤ 2 KiB 8 档；16 页 VMO | 待立 |
+| P0 | P0-2 | 内存分配基座 | 全局扫描 first-fit；order-0 已有每 CPU LIFO 缓存（ADR-864）；堆 ≤ 2 KiB 8 档；16 页 VMO | 待立（页帧缓存见 ADR-864） |
 | P0 | P0-3 | 内核线程与延迟工作 | 无 kthread/workqueue/hrtimer；定时器表已动态化（ADR-861），仍无 hrtimer | 待立（定时器表见 ADR-861） |
 | P0 | P0-4 | VFS 名字操作与 inode 元数据 | 内核缺 rename/truncate/mkdir；inode 无 mode/uid/gid | 待立 |
 | P0 | P0-5 | 事件与阻塞原语 | 无 futex/ioctl/epoll/poll/select；无 EINTR | 待立 |
@@ -120,7 +121,7 @@
 
 | 项 | Aurora 现状（实测） | Linux 对应 | 判定 |
 |---|---|---|---|
-| 物理页分配 | `phys_alloc_locked`（`memory/mm.rs:4571`）从低地址 `f=1<<order` 起逐帧扫 `fi_refcnt(f+k) >= 1`，first-fit | buddy + per-CPU pageset | O(物理页数) 每次分配；无 per-CPU 缓存/空闲链表 |
+| 物理页分配 | `phys_alloc_locked`（`memory/mm.rs`）全局扫描从低地址 `f=1<<order` 起逐帧看 `fi_refcnt(f+k) >= 1 || fi_cached(f+k)`，first-fit；order-0 优先命中每 CPU LIFO 缓存（`PCP_CAP=32`，ADR-864） | buddy + per-CPU pageset | 已有每 CPU order-0 缓存；order>0 与缓存未命中仍 O(物理页数) 线性扫，无 buddy/空闲链表/高水位批量回收 |
 | 帧记账 | 逐帧 `FrameInfo` 引用计数 + 按 `ModuleId` 台账（`phys_alloc_locked` 内） | buddy + memcg 等 | 记账已有（比旧版强）；分配算法仍是线性扫 |
 | 内核堆 | 8 档 `CLASSES=[16..2048]`、`LARGE_MAX=2048`（`memory/heap.rs:26-27`）；`size > LARGE_MAX` 或 `align > 16` 直接 `None`（`:266`） | slab/slub + vmalloc + 页分配器大块 | 大于 2 KiB 的内核对象无堆可用（ADR-018/026 的已知边界） |
 | VMO | `MAX_VMOS=16`、`MAX_VMO_PAGES=16`（`memory/vmo.rs:36-37`） | 匿名/文件映射按页动态 | 单 VMO 上限 64 KiB，全系统 16 个 |
@@ -234,7 +235,8 @@
    **进展（ADR-861，阶段 B 第二片 B2）**：`BootSlice<T>` 锁保护普通结构体槽视图 + 定时器表去静态已完成
    （2048 槽、49,152 B = 12 页，`MAX_TIMERS` 与容量基线条目删除，`t_timer` 容量格与变异证红）。
    **进展（ADR-863，阶段 B 第三片 B3）**：等待队列表去静态已完成（256 队列槽 + 2048 每任务等待格，51,200 B = 13 页，`MAX_WAIT_*` 与容量基线条目删除；`BootSlice::get` 只读共享视图；`t_waitqueue` 容量格 qid=200/24 等待者与两种变异证红）。
-   余项（per-CPU 页帧缓存/空闲链表、大对象分配、新分配器宿主单测、`BootTable`/`BootSlice` 宿主单测）未做，阶段 B 退出判据尚未达成。
+   **进展（ADR-864，阶段 B 第四片 B4）**：per-CPU order-0 页帧缓存已完成（`memory/pcp.rs` 纯 `FrameCache<32>` + `mm.rs` 的 `FI_CACHED`/缓存栈/扫描重试；`host-pcp` 8 条宿主测试；`t_alloc_free_returns_frames` 追加 `pcp_policy_check`；两种变异证红；无新锁/新 rank，`memory->arch` 棘轮保持 61）。
+   余项（大对象分配/内核堆扩展、`BootTable`/`BootSlice` 宿主单测）未做，阶段 B 退出判据尚未达成。
 3. **阶段 C（P0-6 余项）信号与阻塞语义**：默认动作表、kill 走信号（`SIGKILL`/`SIGSTOP` 不可屏蔽/捕获）、
    `EINTR`、`SIGCHLD`/wait 语义。**改动 ADR-177 已定语义，先写 ADR 裁决。**
 4. **阶段 D（P0-1，ADR-763）Linux ABI L0–L3**：personality 分派 + Linux 号表/翻译层 + 初始栈 auxv；
@@ -269,3 +271,7 @@
   handles 档 `PASS(33)`、ELF `32b5e0e3d4fd…`、ktests 173/173、`wait: 动态表 队列=256 等待者槽=2048 字节=51200 页=13`、`waitqueue 容量(ADR-863): qid=200 spawn=24 链上=24 唤醒=24 完成=24 残留=0 通过=true`（`build/run-275429.log`）；
   变异一（队列槽截回 16）`FAIL(35)`、`spawn=0 … 通过=false`（`build/run-275430.log`），变异二（单队列等待者截回 16）`FAIL(35)`、`spawn=24 链上=16 唤醒=16 … 通过=false`（`build/run-275431.log`），还原复绿同 ELF（`build/run-275432.log`）；
   整链 `test`、其它特性档、Miri/fuzz、多核并发等待队列压力、per-CPU 页帧缓存、新分配器与 `BootTable`/`BootSlice` 宿主单测仍未验证/未做。
+- **2026-12-26 补记（阶段 B 第四片 ADR-864）**：默认档构建通过（`build/build-864-b.log`，内核 25,637,784 B）；`cargo test -p host-pcp --offline` **8 passed / 0 failed**（`build/test-host-pcp-b4-final.log`）；`check` **56/56、退出 0**（`build/check-864-b.log`，工作树含并行 `aui-calendar` 未提交改动）；
+  handles 档 `PASS(33)`、ELF `9f03802cdfbd…`、ktests 173/173、`pcp(ADR-864): frame=0x216 释放后缓存=1 LIFO同帧=true 扫描跳过缓存=true 清空前缓存=2 清出=2 回基线=true 台账回基线=true`、`alloc/free: pcp=true`（`build/run-275438.log`，还原复跑 `build/run-275441.log` 同 ELF）；
+  变异一（旁路缓存命中）`FAIL(35)`、`LIFO同帧=false`、`alloc/free: pcp=false`、`t_alloc_free_returns_frames` 红（`build/run-275439.log`）；变异二（连续帧扫描忽略缓存位）先让 `pcp(ADR-864)` 报 `扫描跳过缓存=false` 与 `t_alloc_free_returns_frames` 红，随后触发 `L4 integrity: DoubleFree base=0x216000 owner=16`，判定 `EXCEPTION(39)`（`build/run-275440.log`、`build/crash-271d9019a7be.log`）；
+  整链 `test`、其它特性档、Miri/fuzz、多核并发分配压力、大对象分配/内核堆扩展与 `BootTable`/`BootSlice` 宿主单测仍未验证/未做。

@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 use crate::sync::{self, IrqGuard, IrqSpinLock};
 
 use crate::limine;
+use super::pcp::FrameCache;
 
 extern "C" {
     static __text_start: u8;
@@ -101,6 +102,11 @@ const FI_PINNED: u8 = 2;
 /// S4c（ADR-116）：这一帧已经作为**可执行映像**交给过 16 号，此后任何 VMO 写都不许碰它
 /// （TOCTOU 封存）。`fi_set_used` 在分配/归还时重写 flags，所以帧被回收再发出去时不带封印。
 const FI_SEALED: u8 = 4;
+/// ADR-864：这一帧暂存在某个 per-CPU order-0 缓存栈里（refcnt 仍为 0）。
+/// 全局扫描器必须跳过它；只有缓存弹出或清空时由 `mm` 自己清掉这一位。
+const FI_CACHED: u8 = 8;
+/// 本内核的 CPU 槽数（与 arch 的 MAX_CPUS 同一来源）；memory 内定长每 CPU 数组共用，避免重复散写 arch 路径。
+const MEM_CPU_SLOTS: usize = crate::arch::x86_64::cpu::MAX_CPUS;
 const FRAME_INFO_BYTES: usize = core::mem::size_of::<FrameInfo>();
 /// VA 保留登记表容量。**memory 拥有的固定上限**（ADR-065 supersede ADR-041 的派生公式）：
 /// 定长 256 + 空闲位图，给 W3 每进程 VA 保留留余量。旧派生公式 `MAX_CPUS*MAX_TASKS_SUPPORTED+16`
@@ -397,6 +403,8 @@ struct State {
     /// FrameInfo 影子数组的 HHDM 虚地址（0 = 未引导）；P1a 由 init_allocator 分出并填充。
     frame_info: AtomicU64,
     frame_info_frames: usize,
+    /// 每 CPU order-0 页帧缓存（ADR-864）：与 PMM 锁同一临界区，不另设锁。
+    pcp: [FrameCache<PCP_CAP>; MEM_CPU_SLOTS],
 }
 
 struct StateCell(UnsafeCell<State>);
@@ -422,6 +430,7 @@ static S: StateCell = StateCell(UnsafeCell::new(State {
     ready: AtomicBool::new(false),
     frame_info: AtomicU64::new(0),
     frame_info_frames: 0,
+    pcp: [FrameCache::new(); MEM_CPU_SLOTS],
 }));
 
 /// memmap 副本单独成一个 static。
@@ -1831,8 +1840,8 @@ fn unmap_pages(va: VirtAddr, count: usize) {
 static SD_VA: AtomicU64 = AtomicU64::new(0);
 static SD_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static SD_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
-static SD_ACKS: [AtomicUsize; crate::arch::x86_64::cpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
-static SD_INVLPG: [AtomicUsize; crate::arch::x86_64::cpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; crate::arch::x86_64::cpu::MAX_CPUS];
+static SD_ACKS: [AtomicUsize; MEM_CPU_SLOTS] = [const { AtomicUsize::new(0) }; MEM_CPU_SLOTS];
+static SD_INVLPG: [AtomicUsize; MEM_CPU_SLOTS] = [const { AtomicUsize::new(0) }; MEM_CPU_SLOTS];
 
 /// 等回执的上界（周期）。原值 `20_000_000`（本机 ≈6 ms）在 10 路并发宿主上被 vCPU
 /// 暂停吃穿（试跑#3 s20 run-058/run-079：`还差 2 个回执` 后直接 L4）。改成与修复㉕/㉖
@@ -3994,6 +4003,10 @@ fn owned_frame(frame: u64) -> OwnedFrames {
 static VMM_LOCK: IrqSpinLock<()> = IrqSpinLock::new_isr_taken(sync::RANK_VMM, ());
 #[cfg(not(feature = "fault-vmm-no-open"))]
 static VMM_LOCK: IrqSpinLock<()> = IrqSpinLock::new(sync::RANK_VMM, ());
+/// 每 CPU order-0 缓存深度（ADR-864）：32 页 × 8 CPU 上限 1 MiB。
+/// 这是缓存上限而不是可用内存容量；满时释放帧留在全局空闲池。
+const PCP_CAP: usize = 32;
+/// 帧元信息缓存位与逐 CPU 缓存的集中操作（ADR-864）。
 static PMM_LOCK: IrqSpinLock<()> = IrqSpinLock::new(sync::RANK_PMM, ());
 
 #[inline]
@@ -4004,6 +4017,58 @@ fn vmm() -> IrqGuard<'static, ()> {
 #[inline]
 fn pmm() -> IrqGuard<'static, ()> {
     PMM_LOCK.lock()
+}
+
+/// 当前 CPU 的缓存槽；`self_slot` 在 `0..MAX_CPUS` 内，越界兜底回 BSP 槽防索引越界。
+fn pcp_cpu() -> usize {
+    let cpu = crate::arch::x86_64::cpu::self_slot();
+    if cpu < MEM_CPU_SLOTS { cpu } else { 0 }
+}
+
+/// 从当前 CPU 缓存弹一帧（调用方已持 PMM 锁）。帧仍是 `refcnt=0 + FI_CACHED`，
+/// 调用方负责转成 `FI_USED`、减 free_frames 并记台账（与全局扫描成功路径同口径）。
+fn pcp_take_locked() -> Option<u64> {
+    if !frame_info_active() {
+        return None;
+    }
+    let cpu = pcp_cpu();
+    let frame = s().pcp[cpu].pop();
+    frame
+}
+
+/// 把刚归还（refcnt=0、已毒化、已记 free_frames）的 order-0 帧压入当前 CPU 缓存。
+/// 满或重复时不动缓存，帧留在全局空闲池（不加 `FI_CACHED`）。调用方已持 PMM 锁。
+fn pcp_put_locked(frame: u64) {
+    if !frame_info_active() {
+        return;
+    }
+    let cpu = pcp_cpu();
+    let pushed = {
+        let st = s();
+        st.pcp[cpu].push(frame).is_ok()
+    };
+    if pushed {
+        fi_set_cached(frame, true);
+    }
+}
+
+/// 清空所有 CPU 缓存，只清 `FI_CACHED`（帧仍是 refcnt=0，free_frames 不变），
+/// 把帧还给全局扫描可见的空闲池；返回清出的帧数。调用方已持 PMM 锁。
+fn pcp_flush_all_locked() -> usize {
+    let mut n = 0usize;
+    for cpu in 0..MEM_CPU_SLOTS {
+        loop {
+            let popped = s().pcp[cpu].pop();
+            match popped {
+                Some(f) => {
+                    fi_set_cached(f, false);
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    n
 }
 
 // ------------------------------------------------------------------ 物理分配
@@ -4147,43 +4212,50 @@ pub fn frame_info_size() -> (usize, usize) {
 /// 越过 bootloader 占用的低端区。
 pub fn phys_alloc_above(order: u8, owner: ModuleId, min_phys: u64) -> Result<OwnedFrames, MmError> {
     let _g = pmm();
-    let st = s();
-    if !st.ready.load(Ordering::Relaxed) {
+    if !s().ready.load(Ordering::Relaxed) {
         return Err(MmError::NotInit);
     }
     let n = 1usize << order;
-    let limit = st.max_phys / PAGE as u64;
+    let limit = s().max_phys / PAGE as u64;
     let active = frame_info_active();
     // 起点：max(2^order 对齐下界, min_phys 向上取整到 2^order 个页)
     let floor_pages = (min_phys / PAGE as u64).max(1u64 << order);
-    let mut f = (floor_pages + n as u64 - 1) / n as u64 * n as u64;
-    while f + n as u64 <= limit {
-        let mut ok = true;
-        for k in 0..n as u64 {
-            let used = if active { fi_refcnt(f + k) >= 1 } else { bit_get(f + k) };
-            if used {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
+    let start = (floor_pages + n as u64 - 1) / n as u64 * n as u64;
+    let mut attempt = 0u8;
+    loop {
+        let mut f = start;
+        while f + n as u64 <= limit {
+            let mut ok = true;
             for k in 0..n as u64 {
-                if active {
-                    fi_set_used(f + k, true, owner);
-                } else {
-                    bit_set(f + k, true);
+                if frame_taken_for_scan(f + k, active) {
+                    ok = false;
+                    break;
                 }
             }
-            let st = s();
-            st.free_frames.fetch_sub(n, Ordering::Relaxed);
-            ledger_alloc(owner, n);
-            return Ok(OwnedFrames { base: PhysAddr(f * PAGE as u64), order, owner });
+            if ok {
+                for k in 0..n as u64 {
+                    if active {
+                        fi_set_used(f + k, true, owner);
+                    } else {
+                        bit_set(f + k, true);
+                    }
+                }
+                s().free_frames.fetch_sub(n, Ordering::Relaxed);
+                ledger_alloc(owner, n);
+                return Ok(OwnedFrames { base: PhysAddr(f * PAGE as u64), order, owner });
+            }
+            f += n as u64;
         }
-        f += n as u64;
+        // ADR-864：缓存帧对扫描器不可见；找不到连续块时先清缓存再重试一次，避免假 OOM。
+        if attempt == 0 && active && pcp_flush_all_locked() > 0 {
+            attempt = 1;
+            continue;
+        }
+        break;
     }
     crate::log_fatal!(
         "phys_alloc_above: 找不到 order={} 连续块（min_phys={:#x} limit_pages={} free={}）",
-        order, min_phys, limit, st.free_frames.load(Ordering::Relaxed)
+        order, min_phys, limit, s().free_frames.load(Ordering::Relaxed)
     );
     Err(MmError::OutOfMemory)
 }
@@ -4194,10 +4266,68 @@ pub fn phys_alloc(order: u8, owner: ModuleId) -> Result<OwnedFrames, MmError> {
     phys_alloc_locked(order, owner)
 }
 
+/// 当前 per-CPU order-0 缓存里的总帧数（ADR-864 对账/ktest；取 PMM 锁）。
+pub fn pcp_cached() -> usize {
+    let _g = pmm();
+    let mut n = 0usize;
+    for cpu in 0..MEM_CPU_SLOTS {
+        n += s().pcp[cpu].len();
+    }
+    n
+}
+
+/// 清空全部 per-CPU 缓存并归还全局空闲池（ADR-864 对账/ktest；free_frames 不变）。
+pub fn pcp_flush() -> usize {
+    let _g = pmm();
+    pcp_flush_all_locked()
+}
+
 /// FrameInfo 是否已接管（引导完成后 frame_info 非 0）。P1b：接管后分配/释放走 refcnt，
 /// 位图退化为**仅引导期**的临时分配器（分出元数组那一次）。
 fn frame_info_active() -> bool {
     s().frame_info.load(Ordering::Relaxed) != 0
+}
+
+/// 标记/清除缓存位（ADR-864）。调用方持 PMM 锁；不动 refcnt/owner/flags 其他位。
+/// SAFETY: f 在 frame_info_frames 内才访问；越界直接忽略（与 bit_get 越界保守已用互补）。
+fn fi_set_cached(f: u64, cached: bool) {
+    let st = s();
+    if !frame_info_active() || f >= st.frame_info_frames as u64 {
+        return;
+    }
+    let arr = st.frame_info.load(Ordering::Relaxed) as *mut FrameInfo;
+    // SAFETY: arr 覆盖 frame_info_frames 个条目，f 在界内；PMM 锁保证互斥。
+    unsafe {
+        let e = &mut *arr.add(f as usize);
+        if cached {
+            e.flags |= FI_CACHED;
+        } else {
+            e.flags &= !FI_CACHED;
+        }
+    }
+}
+
+/// 帧是否在某个 per-CPU 缓存里（refcnt==0 但全局扫描不得再分出去）。
+fn fi_cached(f: u64) -> bool {
+    if !frame_info_active() {
+        return false;
+    }
+    let st = s();
+    if f >= st.frame_info_frames as u64 {
+        return false;
+    }
+    let arr = st.frame_info.load(Ordering::Relaxed) as *const FrameInfo;
+    // SAFETY: arr 覆盖 frame_info_frames 个条目，f 在界内；只读 flags（PMM 锁内可变）。
+    unsafe { (*arr.add(f as usize)).flags & FI_CACHED != 0 }
+}
+
+/// 扫描器眼中的“占用”：已分配或暂存在 per-CPU 缓存里都不可再分（ADR-864）。
+fn frame_taken_for_scan(f: u64, active: bool) -> bool {
+    if active {
+        fi_refcnt(f) >= 1 || fi_cached(f)
+    } else {
+        bit_get(f)
+    }
 }
 
 /// 读一个帧的 refcnt（FrameInfo 已接管时才有意义）。SAFETY: 调用方持 PMM 锁、f<frame_info_frames。
@@ -4328,49 +4458,55 @@ pub fn phys_alloc_contig(pages: usize, owner: ModuleId, min_phys: u64) -> Result
         return Err(MmError::InvalidAddress);
     }
     let _g = pmm();
-    let st = s();
-    if !st.ready.load(Ordering::Relaxed) {
+    if !s().ready.load(Ordering::Relaxed) {
         return Err(MmError::NotInit);
     }
     let n = pages as u64;
-    let limit = st.max_phys / PAGE as u64;
+    let limit = s().max_phys / PAGE as u64;
     let active = frame_info_active();
     // 起点：min_phys 向上取整到页
     let floor_pages = (min_phys / PAGE as u64).max(1);
-    let mut f = floor_pages;
-    while f + n <= limit {
-        let mut ok = true;
-        let mut k = 0u64;
-        while k < n {
-            let used = if active { fi_refcnt(f + k) >= 1 } else { bit_get(f + k) };
-            if used {
-                ok = false;
-                break;
-            }
-            k += 1;
-        }
-        if ok {
+    let mut attempt = 0u8;
+    loop {
+        let mut f = floor_pages;
+        while f + n <= limit {
+            let mut ok = true;
             let mut k = 0u64;
             while k < n {
-                if active {
-                    fi_set_used(f + k, true, owner);
-                } else {
-                    bit_set(f + k, true);
+                if frame_taken_for_scan(f + k, active) {
+                    ok = false;
+                    break;
                 }
                 k += 1;
             }
-            let st = s();
-            st.free_frames.fetch_sub(pages, Ordering::Relaxed);
-            ledger_alloc(owner, pages);
-            // `OwnedFrames` 的 `order` 字段是 u8，装不下 14 以上的页数；
-            // 这里填 0 表示「不是 2 的幂块」——调用方用 `forget` 之后不依赖它。
-            return Ok(OwnedFrames { base: PhysAddr(f * PAGE as u64), order: 0, owner });
+            if ok {
+                let mut k = 0u64;
+                while k < n {
+                    if active {
+                        fi_set_used(f + k, true, owner);
+                    } else {
+                        bit_set(f + k, true);
+                    }
+                    k += 1;
+                }
+                s().free_frames.fetch_sub(pages, Ordering::Relaxed);
+                ledger_alloc(owner, pages);
+                // `OwnedFrames` 的 `order` 字段是 u8，装不下 14 以上的页数；
+                // 这里填 0 表示「不是 2 的幂块」——调用方用 `forget` 之后不依赖它。
+                return Ok(OwnedFrames { base: PhysAddr(f * PAGE as u64), order: 0, owner });
+            }
+            f += 1;
         }
-        f += 1;
+        // ADR-864：缓存帧对扫描器不可见；找不到连续块时先清缓存再重试一次，避免假 OOM。
+        if attempt == 0 && active && pcp_flush_all_locked() > 0 {
+            attempt = 1;
+            continue;
+        }
+        break;
     }
     crate::log_fatal!(
         "phys_alloc_contig: 找不到 {} 连续页（min_phys={:#x} limit={} free={}）",
-        pages, min_phys, limit, st.free_frames.load(Ordering::Relaxed)
+        pages, min_phys, limit, s().free_frames.load(Ordering::Relaxed)
     );
     Err(MmError::OutOfMemory)
 }
@@ -4498,6 +4634,7 @@ pub fn frame_put(frame: u64) -> Result<(), MmError> {
     if rc == 1 {
         fi_set_used(frame, false, ModuleId(0));
         fi_final_free(frame, owner)?;
+        pcp_put_locked(frame);
     } else {
         fi_dec_refcnt(frame);
     }
@@ -4581,42 +4718,58 @@ impl KBuf {
 /// 自己那把 pmm() 里分出 FrameInfo 元数组，不能再取一次 PMM（重入会升 L4），故拆出此函数。
 /// 引导期（frame_info 未就绪）走位图；接管后走 FrameInfo 的 refcnt（P1b）。
 fn phys_alloc_locked(order: u8, owner: ModuleId) -> Result<OwnedFrames, MmError> {
-    let st = s();
-    if !st.ready.load(Ordering::Relaxed) {
+    if !s().ready.load(Ordering::Relaxed) {
         return Err(MmError::NotInit);
     }
     let n = 1usize << order;
-    let limit = st.max_phys / PAGE as u64;
+    let limit = s().max_phys / PAGE as u64;
     let active = frame_info_active();
-    let mut f = 1u64 << order;
-    while f + n as u64 <= limit {
-        let mut ok = true;
-        for k in 0..n as u64 {
-            let used = if active { fi_refcnt(f + k) >= 1 } else { bit_get(f + k) };
-            if used {
-                ok = false;
-                break;
-            }
+    // ADR-864：order-0 先走当前 CPU 的 per-CPU 缓存（LIFO）。缓存帧已毒化且 free_frames
+    // 仍计着它，这里转成 FI_USED 时补减 1 并记单帧台账，与全局扫描成功路径完全同口径。
+    if order == 0 && active {
+        if let Some(f) = pcp_take_locked() {
+            fi_set_used(f, true, owner);
+            s().free_frames.fetch_sub(1, Ordering::Relaxed);
+            ledger_alloc(owner, 1);
+            return Ok(OwnedFrames { base: PhysAddr(f * PAGE as u64), order: 0, owner });
         }
-        if ok {
+    }
+    let mut attempt = 0u8;
+    loop {
+        let mut f = 1u64 << order;
+        while f + n as u64 <= limit {
+            let mut ok = true;
             for k in 0..n as u64 {
-                if active {
-                    fi_set_used(f + k, true, owner);
-                } else {
-                    bit_set(f + k, true);
+                if frame_taken_for_scan(f + k, active) {
+                    ok = false;
+                    break;
                 }
             }
-            let st = s();
-            st.free_frames.fetch_sub(n, Ordering::Relaxed);
-            // 台账按模块聚合"活着多少"。页表页（owner=MOD_BOOT）永不归还，账上一直挂着——对，不是泄漏。
-            // 早期池不记（来自 .bss，没经过分配器）。P1c：记账改**逐帧**，因为共享帧按单帧归还
-            // （frame_put 到 0 才记 free），段级记账会在部分归还时把账写坏。Σlive==Σalloc−Σfree 不变；
-            // call counts 随帧数变（修订 P1b 的"按段保 call counts"）。记账集中在 ledger_* 两个助手，
-            // 全模块对 resource 的引用只此两处（环内 memory->resource 棘轮，ADR-044）。
-            ledger_alloc(owner, n);
-            return Ok(OwnedFrames { base: PhysAddr(f * PAGE as u64), order, owner });
+            if ok {
+                for k in 0..n as u64 {
+                    if active {
+                        fi_set_used(f + k, true, owner);
+                    } else {
+                        bit_set(f + k, true);
+                    }
+                }
+                s().free_frames.fetch_sub(n, Ordering::Relaxed);
+                // 台账按模块聚合"活着多少"。页表页（owner=MOD_BOOT）永不归还，账上一直挂着——对，不是泄漏。
+                // 早期池不记（来自 .bss，没经过分配器）。P1c：记账改**逐帧**，因为共享帧按单帧归还
+                // （frame_put 到 0 才记 free），段级记账会在部分归还时把账写坏。Σlive==Σalloc−Σfree 不变；
+                // call counts 随帧数变（修订 P1b 的"按段保 call counts"）。记账集中在 ledger_* 两个助手，
+                // 全模块对 resource 的引用只此两处（环内 memory->resource 棘轮，ADR-044）。
+                ledger_alloc(owner, n);
+                return Ok(OwnedFrames { base: PhysAddr(f * PAGE as u64), order, owner });
+            }
+            f += n as u64;
         }
-        f += n as u64;
+        // ADR-864：自己缓存空了但别的 CPU 缓存可能还攥着帧；扫描不到时先清全部缓存再试一次。
+        if attempt == 0 && active && pcp_flush_all_locked() > 0 {
+            attempt = 1;
+            continue;
+        }
+        break;
     }
     Err(MmError::OutOfMemory)
 }
@@ -4684,6 +4837,7 @@ fn phys_free(base: PhysAddr, order: u8, owner: ModuleId) -> Result<(), MmError> 
             if rc == 1 {
                 fi_set_used(f, false, ModuleId(0));
                 fi_final_free(f, owner)?;
+                pcp_put_locked(f);
             } else {
                 fi_dec_refcnt(f);
             }

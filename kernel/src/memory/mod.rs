@@ -7,5 +7,6 @@
 
 pub(crate) mod heap;
 pub(crate) mod mm;
+pub(crate) mod pcp;
 pub(crate) mod sysinfo;
 pub(crate) mod vmo;

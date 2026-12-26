@@ -4,6 +4,45 @@ use crate::arch::x86_64::{trap};
 use crate::{mm};
 use crate::ktest;
 
+/// ADR-864：per-CPU order-0 页帧缓存自检。
+/// ① 释放一帧必须进当前 CPU 缓存（`pcp_cached()>=1`）；
+/// ② 下一次 order-0 分配 LIFO 拿回同一帧（缓存命中路径）；
+/// ③ 该帧仍在缓存时，`phys_alloc_contig` 的全局扫描必须跳过它（否则重复分帧）；
+/// ④ 清空缓存后 `free_frames` 不变、台账回基线。
+fn pcp_policy_check() -> bool {
+    let _ = mm::pcp_flush();
+    let base = mm::free_frames();
+    let live0 = crate::resource::live_of(mm::MOD_TEST);
+    let a = match mm::phys_alloc(0, mm::MOD_TEST) {
+        Ok(f) => f,
+        Err(e) => { crate::log_fatal!("pcp: 分配 a 失败 {:?}", e); return false; }
+    };
+    let a_addr = a.base().0;
+    drop(a);
+    let cached1 = mm::pcp_cached();
+    let b = match mm::phys_alloc(0, mm::MOD_TEST) {
+        Ok(f) => f,
+        Err(e) => { crate::log_fatal!("pcp: 分配 b 失败 {:?}", e); return false; }
+    };
+    let reuse = b.base().0 == a_addr;
+    drop(b);
+    // a 帧又回到缓存顶；从 a 的页号起找 1 页连续块，扫描器必须跳过 a 而给别的帧。
+    let contig = match mm::phys_alloc_contig(1, mm::MOD_TEST, a_addr) {
+        Ok(f) => f,
+        Err(e) => { crate::log_fatal!("pcp: contig 分配失败 {:?}", e); return false; }
+    };
+    let skip_ok = contig.base().0 != a_addr;
+    drop(contig);
+    let cached2 = mm::pcp_cached();
+    let flushed = mm::pcp_flush();
+    let after = mm::free_frames();
+    let live_back = crate::resource::live_of(mm::MOD_TEST) == live0;
+    crate::log_info!(
+        "pcp(ADR-864): frame={:#x} 释放后缓存={} LIFO同帧={} 扫描跳过缓存={} 清空前缓存={} 清出={} 回基线={} 台账回基线={}",
+        a_addr / mm::PAGE as u64, cached1, reuse, skip_ok, cached2, flushed, after == base, live_back);
+    cached1 >= 1 && reuse && skip_ok && cached2 >= 1 && flushed >= 1 && after == base && live_back
+}
+
 /// 分配-释放是否真的回到基线（不比对基线就等于没测）
 fn t_alloc_free_returns_frames() -> bool {
     let base = mm::free_frames();
@@ -26,7 +65,9 @@ fn t_alloc_free_returns_frames() -> bool {
         let v = unsafe { core::ptr::read_volatile(p as *const u8) };
         v == 0xa5
     };
-    base > after_alloc && after_free == base && poisoned
+    let pcp_ok = pcp_policy_check();
+    crate::log_info!("alloc/free: pcp={}", pcp_ok);
+    base > after_alloc && after_free == base && poisoned && pcp_ok
 }
 ktest!(KT_ALLOC_FREE, t_alloc_free_returns_frames);
 
