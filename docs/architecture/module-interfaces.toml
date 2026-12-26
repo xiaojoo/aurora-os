@@ -409,6 +409,8 @@ public_api = [
   "signal::note_returned",
   "signal::raise",
   "signal::kill_pending",
+  # ADR-874：原子消费 SIGKILL 位，供 handler-active 返回路径先走默认终止。
+  "signal::take_kill_pending",
   # ADR-872：可投递 pending 判据（只读、按屏蔽字过滤），供 WaitOps/block_current 判 EINTR。
   "signal::interrupt_pending",
   "signal::reset_counters",

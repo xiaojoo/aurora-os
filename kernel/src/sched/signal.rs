@@ -270,6 +270,18 @@ pub fn kill_pending(task: usize) -> bool {
     pending.load(Ordering::Acquire) & UNBLOCKABLE_SIGKILL != 0
 }
 
+/// ADR-874：消费待处理 SIGKILL 位；返回 `true` = 这次真的取走了一位。
+///
+/// 与 `take_pending` 分开：handler-active 时 `deliver` 不能先走普通待处理队列
+/// （那会把低号普通信号拿去嵌套投递），必须先单独把 9 号位原子摘掉再执行默认终止。
+/// 不看屏蔽字（9 号不可屏蔽），也不碰其它待处理位。
+pub fn take_kill_pending(task: usize) -> bool {
+    let Some(pending) = pending_at(task) else {
+        return false;
+    };
+    pending.fetch_and(!UNBLOCKABLE_SIGKILL, Ordering::AcqRel) & UNBLOCKABLE_SIGKILL != 0
+}
+
 /// ADR-872：该任务是否有**可投递**（未屏蔽）的待处理信号。
 /// 与 `take_pending` 同一过滤口径（`UNBLOCKABLE` 两位不看屏蔽字），但只读不消费；
 /// `block_current` 据此拒绝再次入睡，`WaitOps::interrupted` 据此把等待判成 `EINTR`。

@@ -958,8 +958,9 @@ const SIG_MAGIC: u64 = 0x5149_4746_5241_4D45; // "QIGFRAME"
 /// ## 调用前提（由 `trap.rs` 保证）
 ///
 /// 1. 来自 ring3（内核任务没有信号）；
-/// 2. 当前不在信号 handler 里（`active == 0`）——**不嵌套**。
-///    嵌套要在栈上叠多份帧，而今天没有任何调用方需要它；做了就是给一条没走过的路。
+/// 2. 当前不在信号 handler 里（`active == 0`）——**不嵌套**。唯一例外是
+///    `SIGKILL`(9)：ADR-874 起 handler-active 时也先取走 9 号位并按默认动作终止，
+///    不依赖 18/29 的超时兜底。
 ///
 /// ## 失败处置
 ///
@@ -971,7 +972,15 @@ pub fn deliver(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> bool {
     if task >= crate::sched::MAX_TASKS_TOTAL {
         return false;
     }
-    // 已经在 handler 里就不嵌套
+    // ADR-874：SIGKILL 不可捕获、不可屏蔽，且不受信号嵌套禁令限制。
+    // 必须排在 `active_of` 早退与普通 `take_pending` 之前：handler 里挂着 9 号时
+    // 立即按默认动作终止（128+9），不能等 18/29 的约 3 秒超时兜底，也不能先取低号普通信号。
+    if crate::sched::signal::take_kill_pending(task) {
+        crate::sched::signal::note_default_terminated();
+        park_fields(&mut frame.rip, &mut frame.rflags, exit_code(9));
+        return true;
+    }
+    // 已经在 handler 里就不嵌套（SIGKILL 已在上面单独放行）
     if crate::sched::signal::active_of(task) != 0 {
         return false;
     }

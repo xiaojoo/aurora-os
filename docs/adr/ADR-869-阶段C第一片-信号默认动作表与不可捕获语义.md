@@ -149,3 +149,7 @@ ADR-869 未决第 2 条中的 `EINTR` 已由 ADR-872 落地：未屏蔽待处理
 ## 补记（2026-12-27，ADR-873——阶段 C 第四片 C4）
 
 ADR-873 在 C1 默认动作表之上补齐 `SIGCHLD`(17) 收工通知：子进程最后一条线程退出，或空进程经 18 号终止时，调度层在锁外按创建时记录的 `parent_gen` 校验父槽后向父进程线程 `raise(17)`；无 handler 按本 ADR 的 Ignore 表立即消费并计 `IGNORED`，注册了 handler 则进入 pending 并由既有投递路径跳转。判据是 `t_signal_roundtrip` L 段四格（handles 173/173、pipe 177/177 PASS(33)，四条最终源码变异 FAIL(35)，`check` 56/56），详见 ADR-873。**仍不做**：真实作业控制、信号嵌套/`sigaltstack`、Core 文件、handler-active SIGKILL、`SIGCHLD` siginfo/子 pid/退出码。
+
+## 补记（2026-12-27，ADR-874——阶段 C 第五片 C5）
+
+本 ADR 的 `SIGKILL` 不可捕获语义在 handler-active 场景补齐：`user::deliver` 最前面先调 `signal::take_kill_pending(task)`（`fetch_and` 原子消费 9 号位），命中即按本 ADR 的 `exit_code(9)=137` 默认动作 `park_fields` 终止并计 `default_terminated`，排在 `active_of` 不嵌套早退和普通 `take_pending` 之前；普通信号仍不嵌套。判据是 `t_signal_roundtrip` M 段（handles 173/173、pipe 177/177 PASS(33)，两条最终源码变异 FAIL(35)，`check` 56/56），详见 ADR-874。**仍不做**：真实作业控制、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码。

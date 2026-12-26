@@ -1385,12 +1385,74 @@ fn t_signal_roundtrip() -> bool {
     }
     for i in 0..crate::sched::MAX_TASKS_TOTAL { signal::clear_task(i); }
 
+    // ---- M：handler-active 时 SIGKILL 仍立即终止（ADR-874）
+    // 先验证 9 号位消费原子且只摘 9 号位；再真起一条用户任务，把它置于
+    // active=11、挂着 10 号 handler 与 9 号 pending，返回路径必须先走 9 号默认终止，
+    // 而不是被 active 早退挡住等 18/29 的超时兜底，也不能先投递低号普通信号。
+    let m_raise = signal::raise(task, 9);
+    let m_take1 = signal::take_kill_pending(task);
+    let m_take2 = signal::take_kill_pending(task);
+    let m_bit_ok = m_raise && m_take1 && !m_take2 && !signal::kill_pending(task);
+    let m_kills0 = user::kills();
+    let m_term0 = signal::default_terminated();
+    let m_deliv0 = signal::delivered();
+    let l_m = match user::load(HELLO_ELF) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_fatal!("signal: M 段装载失败 {}", user::describe_load(e));
+            for i in 0..crate::sched::MAX_TASKS_TOTAL { signal::clear_task(i); }
+            return false;
+        }
+    };
+    let (base_m, stack_top_m, entry_m, owned_m) = (l_m.data_va, l_m.stack_top, l_m.entry, l_m.owned);
+    let _ = user::write_at(base_m + user::ABI_SLOT_FLAG, 0);
+    let t_m = match sched::spawn_user(entry_m, stack_top_m, 0, owned_m) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_fatal!("signal: M 段 spawn_user 失败 {:?}", e);
+            for i in 0..crate::sched::MAX_TASKS_TOTAL { signal::clear_task(i); }
+            return false;
+        }
+    };
+    let m_h10 = signal::sigaction(t_m, 10, 0x1000_9200).is_some();
+    let m_raised10 = signal::raise(t_m, 10);
+    signal::set_active(t_m, 11);
+    let m_raised9 = signal::raise(t_m, 9);
+    let m_released0 = sched::reap_released();
+    let m_freed = apic::with_interrupts(|| {
+        let t0 = tsc::now();
+        let budget = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10);
+        while sched::state_of(t_m) != sched::TaskState::Free
+            && tsc::now().wrapping_sub(t0) < budget
+        {
+            tsc::spin(20_000);
+        }
+        let freed = sched::state_of(t_m) == sched::TaskState::Free;
+        let _ = sched::wait_for_boot_task(300_000_000);
+        freed
+    });
+    let m_drained = drain_reap() || sched::reap_released() > m_released0;
+    let m_cleared = signal::active_of(t_m) == 0
+        && signal::handler_of(t_m, 10) == 0
+        && signal::take_pending(t_m) == 0;
+    let m_ok = m_bit_ok && m_h10 && m_raised10 && m_raised9 && m_freed && m_drained
+        && m_cleared
+        && signal::default_terminated() == m_term0 + 1
+        && signal::delivered() == m_deliv0
+        && user::kills() == m_kills0 + 1;
+    if sched::state_of(t_m) != sched::TaskState::Free {
+        let _ = sched::terminate_task(t_m);
+        let _ = drain_reap();
+    }
+    for i in 0..crate::sched::MAX_TASKS_TOTAL { signal::clear_task(i); }
+
     let ok = registered && old_returned && raised && took == 11
         && jumped && counted && restored
         && bogus_rejected && rip_untouched
         && signo0_rejected && flags_rejected && mask_set
         && mask_enforced && unblockable_ok
-        && table_range && ignored_ok && stop_drop_ok && term_pending && k_ok && l_ok && default_ok;
+        && table_range && ignored_ok && stop_drop_ok && term_pending && k_ok && l_ok && default_ok
+        && m_ok;
     crate::log_info!(
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
          D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
@@ -1400,7 +1462,8 @@ fn t_signal_roundtrip() -> bool {
          I(CHLD忽略={} STOP丢弃={} TERM待处理={}) \
          K(屏蔽遮挡={} event中断={} 码-19={} wait中断={}) \
          L(handler投递={} 多线程一次={} 空进程={} 世代拒={}) \
-         J(槽清={} 回收清={} 默认终止={}) ⇒ {}",
+         J(槽清={} 回收清={} 默认终止={}) \
+         M(9号位={} handler活={} 终止={} 不投递={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
         bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
         mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
@@ -1408,7 +1471,9 @@ fn t_signal_roundtrip() -> bool {
         h96_ok, htop_ok, oob_ok, ignored_ok, stop_drop_ok, term_pending,
         k_mask_held && k_unmasked, k_event_ok, user::E_INTR == u64::MAX - 18, k_wait_ok,
         l_handler_ok, l_multi_ok, l_empty_ok, l_gen_ok,
-        spawn_cleared, cleared_on_reap, default_ok, ok
+        spawn_cleared, cleared_on_reap, default_ok,
+        m_bit_ok, m_ok, m_freed && signal::default_terminated() == m_term0 + 1,
+        signal::delivered() == m_deliv0, ok
     );
     if !ok {
         crate::log_fatal!("signal: 判据不成立（见上面每一格）rip={:#x} rsp={:#x}", f.rip, f.rsp);

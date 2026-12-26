@@ -121,3 +121,7 @@ ADR-870（C2）只把 `SIGKILL` 接到了阻塞唤醒上：`block_current` 看�
 ## 补记（2026-12-27，ADR-873——阶段 C 第四片 C4）
 
 ADR-873 在 C3 的 `interrupt_pending` 唤醒机制之上补 `SIGCHLD`(17) 子进程收工通知：`proc_thread_exited` 只在最后一条线程退出时返回 `(parent_pid,parent_gen)`，`notify_child_exit` 先 `proc_live(pid,pgen)` 校验父槽世代再向父进程线程 `raise(17)`；父进程若阻塞在等待上会经 C3 的 `interrupt_pending` 被唤醒并按既有返回路径投递 handler 或按默认 Ignore 消费。未修改 C3 的 `EINTR` 返回码、`WaitError`/`WaitOutcome::Interrupted` 或等待优先级；`SIGCHLD` 仍不携带 siginfo/子 pid/退出码。判据与四条最终源码变异见 ADR-873。
+
+## 补记（2026-12-27，ADR-874——阶段 C 第五片 C5）
+
+本 ADR 未决第 2 条中的「handler-active 时 SIGKILL 仍按 ADR-870 的 3 秒超时兜底、退出码可能为 1」已由 ADR-874 解决：`signal::take_kill_pending(task)` 原子消费 9 号 pending 位，`user::deliver` 在 `active_of` 早退与普通 `take_pending` 之前先处理它，命中即 `park_fields(137)` 立即终止并计 `default_terminated`；因此 C3 的 `interrupt_pending`/`WaitError::Interrupted`/`E_INTR` 路径对 9 号仍按不可屏蔽可投递信号唤醒，返回 ring3 后由 C5 立即终止。未修改 C3 的 `EINTR` 返回码与等待优先级；`sys_event_wait` 有限超时单位缺陷仍未修。判据与变异详见 ADR-874。

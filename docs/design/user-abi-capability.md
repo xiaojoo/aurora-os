@@ -485,13 +485,16 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
 **今天不做、而且不假装做了的：**
 
 - `mmap` 只支持匿名（文件/VMO 映射走 14 号）；只接受整段 `munmap`/`mprotect`；
-- 信号**不嵌套**（`active != 0` 时不投递）；`SIGKILL`(9)/`SIGSTOP`(19) 不可捕获（`sigaction` 拒绝、
-  `handler_of` 恒 0，ADR-869 C1）；**默认动作表**自 ADR-869 C1 起生效：无 handler 的 Ignore 信号（17/23/28）
+- 信号**不嵌套**（`active != 0` 时不投递普通信号）；`SIGKILL`(9)/`SIGSTOP`(19) 不可捕获（`sigaction` 拒绝、
+  `handler_of` 恒 0，ADR-869 C1）；**`SIGKILL` 自 ADR-874 C5 起在 handler-active 时也立即终止**：
+  `signal::take_kill_pending` 原子消费 9 号 pending 位，`deliver` 在 `active_of` 早退与普通 `take_pending` 前
+  命中即 `park_fields(137)` 并计 `default_terminated`/`user::kills`，不增 `delivered`，不再等 18/29 的 3 秒兜底；
+  **默认动作表**自 ADR-869 C1 起生效：无 handler 的 Ignore 信号（17/23/28）
   立即消费并计 `IGNORED`，Terminate/Core 信号入 pending 并在 ring3 返回点按 `128+signo` 终止当前任务，
   Stop/Continue（含 SIGSTOP/SIGCONT）本片无作业控制仍按 `DROPPED` 丢弃；断管写统一 `raise(13)` 后返回
   `E_PIPE`（无 handler 时默认终止 141）；18/29 `kill` 对用户任务自 ADR-870 C2 起统一 `raise(9)` 并唤醒阻塞
   目标、等待到回收，退出码 137（无 ring3 返回点的内部内核线程仍同步收槽，返回仍是真收掉线程数；handler-active
-  时 SIGKILL 走 3 秒超时兜底、退出码 1，该边界未实现）；**`EINTR` 自 ADR-872 C3 起生效**：未屏蔽的待处理信号唤醒阻塞等待，
+  时 SIGKILL 已由 ADR-874 C5 改为立即终止，退出码 137，3 秒超时兜底只保留给无法返回 ring3 的异常路径）；**`EINTR` 自 ADR-872 C3 起生效**：未屏蔽的待处理信号唤醒阻塞等待，
   `EVENT_WAIT`、pipe 阻塞读写、17/19 进程等待返回 ABI 新码 `-19`（`E_INTR = u64::MAX - 18`，不复用已占用的 `-4`），
   `wait_while_until` 优先级 `Condition > Interrupted > TimedOut`，被屏蔽信号仍留在 pending 不打断等待；
   **`SIGCHLD` 子进程收工通知自 ADR-873 C4 起生效**：子进程最后一条线程退出（含 18 号 kill/正常收工）或空进程经 18 号终止时，

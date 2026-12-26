@@ -116,3 +116,7 @@ ADR-870 未决第 2 条中「普通信号不唤醒阻塞等待、无 EINTR」已
 ## 补记（2026-12-27，ADR-873——阶段 C 第四片 C4）
 
 ADR-873 把 C2 的 `kill` 路径与子进程收工接到 `SIGCHLD`：18/29 收掉用户子进程的最后一条线程时，`proc_thread_exited` 返回父身份并在 `terminate_task_checked` 放掉 RUNQ 后经 `notify_child_exit` 按 `parent_gen` 校验投递 17；18 号空进程分支经 `proc_terminate_empty` 同样返回父身份并通知。父进程无 17 handler 时按默认 Ignore 计数、有 handler 时进入 pending 并走既有投递；17/19 既有进程等待的 ABI 与超时/`EINTR` 行为不变。判据是 `t_signal_roundtrip` L 段四格与四条最终源码变异，详见 ADR-873。
+
+## 补记（2026-12-27，ADR-874——阶段 C 第五片 C5）
+
+ADR-870 未决第 1 条「handler-active 边界」已由 ADR-874 落地：`signal::take_kill_pending(task)` 用 `fetch_and` 原子消费 9 号 pending 位；`user::deliver` 在 `active_of` 早退和普通 `take_pending` 之前先消费它，命中即按 C1 默认动作 `park_fields(137)` 终止并计 `default_terminated` 与 `user::kills`，不再走 18/29 的约 3 秒超时兜底，也不因低号普通信号 pending 而先嵌套投递。普通信号不嵌套、18/29「真收掉线程数」ABI 与既有超时兜底代码保留不变。判据是 `t_signal_roundtrip` M 段四格以及 M1（把 9 号放回 active 早退之后）/M2（`take_kill_pending` 只读不消费）两条最终源码变异，详见 ADR-874。

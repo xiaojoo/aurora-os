@@ -297,3 +297,7 @@ Terminate/Core 置 pending），`deliver` 在 ring3 返回点按 `128+signo` 终
 ### 补记（2026-12-27，ADR-873，阶段 C 第四片）
 
 `SIGCHLD`(17) 子进程收工通知由 ADR-873 C4 落地：子进程最后一条线程退出（含正常/被杀收工）或空进程经 18 号终止时，`proc_thread_exited`/`proc_terminate_empty` 返回父身份 `(parent_pid,parent_gen)`，调度层在放掉 RUNQ 后经 `notify_child_exit` 校验父槽世代并向父进程线程 `signal::raise(gi,17)`（优先注册了 17 handler 的线程，否则第一个活跃线程）；无 handler 按 C1 默认 Ignore 消费计 `IGNORED`，有 handler 进入 pending 走既有投递；17/19 既有等待语义不变。**仍不做**：真实作业控制、信号嵌套/`sigaltstack`、Core 文件、handler-active SIGKILL、`SIGCHLD` siginfo/子 pid/退出码；多线程父进程目标线程选择为近似实现。判据是 `t_signal_roundtrip` L 段四格与四条最终源码变异，详见 ADR-873。
+
+### 补记（2026-12-27，ADR-874，阶段 C 第五片）
+
+handler-active 时 `SIGKILL` 立即终止由 ADR-874 C5 落地：`signal::take_kill_pending(task)` 用 `fetch_and` 原子消费 9 号 pending 位且只摘 9 号位；`user::deliver` 在 `active_of` 早退与普通 `take_pending` 之前先消费它，命中即 `note_default_terminated()` + `park_fields(..., exit_code(9)=137)` 并返回 true，不再走 18/29 的 3 秒超时兜底，也不因低号普通信号 pending 而先嵌套投递；普通信号不嵌套语义不变。**仍不做**：真实作业控制（Stop/Continue 仍 `DROPPED`）、信号嵌套/`sigaltstack`、Core 文件、`SIGCHLD` siginfo/子 pid/退出码；`sys_event_wait` 有限超时单位不一致未修。判据是 `t_signal_roundtrip` M 段四格与两条最终源码变异，详见 ADR-874。

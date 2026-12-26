@@ -114,3 +114,7 @@ C1–C3 已把信号默认动作、18/29 `kill` 走 `SIGKILL`、以及普通信�
 3. **阶段 C 余项（未做）**：真实作业控制（Stop/Continue 仍按 `DROPPED` 丢弃）、信号嵌套/`sigaltstack`、Core 文件、handler-active 时 `SIGKILL`（仍按 ADR-870 的 3 秒兜底、退出码可能为 1）；`sys_event_wait` 有限超时用微秒 deadline 而 timer wheel 按 TSC cycles 比较的既有缺陷未修（见 ADR-872 未决）。
 4. **未验证**：整链 `test` 126 行矩阵、其它特性档、Miri/fuzz、多核并发信号/收工通知压力、真机 M7；`SIGCHLD` 在真实用户态程序中的 handler 投递只由内核 ktest L1 合成帧验证，未跑用户态 ELF 冒烟。
 5. **工程状态**：本片在隔离 worktree `H:\aurora-os-c1` 完成（基线 C3 提交 `3859617e`），主工作树 `H:\aurora-os` 的并行未提交改动未带入；AOCI MCP 在本会话不可用，仓库认知索引未更新。
+
+## 补记（2026-12-27，ADR-874——阶段 C 第五片 C5）
+
+本 ADR 未决第 3 条中的「handler-active 时 `SIGKILL` 仍按 ADR-870 的 3 秒兜底」已由 ADR-874 解决：`signal::take_kill_pending` 原子消费 9 号 pending 位，`user::deliver` 在 `active_of` 早退与普通 `take_pending` 之前先处理它，命中即 `park_fields(137)` 立即终止并计 `default_terminated`；普通信号不嵌套、`SIGCHLD` 收工通知与 17/19 既有等待语义均不变。判据与变异详见 ADR-874。
