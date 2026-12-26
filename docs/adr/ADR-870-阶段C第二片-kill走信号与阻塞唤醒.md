@@ -120,3 +120,7 @@ ADR-873 把 C2 的 `kill` 路径与子进程收工接到 `SIGCHLD`：18/29 收�
 ## 补记（2026-12-27，ADR-874——阶段 C 第五片 C5）
 
 ADR-870 未决第 1 条「handler-active 边界」已由 ADR-874 落地：`signal::take_kill_pending(task)` 用 `fetch_and` 原子消费 9 号 pending 位；`user::deliver` 在 `active_of` 早退和普通 `take_pending` 之前先消费它，命中即按 C1 默认动作 `park_fields(137)` 终止并计 `default_terminated` 与 `user::kills`，不再走 18/29 的约 3 秒超时兜底，也不因低号普通信号 pending 而先嵌套投递。普通信号不嵌套、18/29「真收掉线程数」ABI 与既有超时兜底代码保留不变。判据是 `t_signal_roundtrip` M 段四格以及 M1（把 9 号放回 active 早退之后）/M2（`take_kill_pending` 只读不消费）两条最终源码变异，详见 ADR-874。
+
+## 补记（2026-12-27，ADR-878 C9）
+
+- 本 ADR 中 18/29 的约 3 秒 `hz*3` 超时兜底（按快照等待 token 摘链/取消定时器后对存活用户线程调用 `terminate_task_if`）已由 **ADR-878 C9 删除**：用户线程 `raise(9)` 后无墙钟期限地等待其从 ring3 返回点自行终止，内核线程仍同步收槽；`kill_wait_budget` 删除，`sched->sync` 34→32、`sched->time` 29→28。若内核不变量破坏导致用户线程永不返回 ring3，18/29 会持续等待（ADR-878 显式风险）。

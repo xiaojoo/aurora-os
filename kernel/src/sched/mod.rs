@@ -2101,44 +2101,55 @@ fn wait_interrupted(task: usize) -> bool {
     crate::sched::signal::interrupt_pending(task)
 }
 
-/// ADR-873：子进程进入终止态后给父进程投递 SIGCHLD（只在父进程槽世代仍匹配时）。
+/// ADR-873/878：子进程进入终止态后给父进程投递 SIGCHLD（只在父进程槽世代仍匹配时）。
 ///
 /// 调用前提：**不得持有 RUNQ/VMM/等待队列锁**（`proc_thread_exited` 自己仍保持锁外原子写，
-/// 通知动作由调用方在放掉 RUNQ 之后调这里）。按 `proc_id` 找父进程的线程；
-/// 优先选注册过 SIGCHLD handler 的线程，避免多线程父进程里默认忽略线程吞掉通知。
-fn notify_child_exit(parent: Option<(u16, u32)>) {
-    let Some((pid, pgen)) = parent else { return; };
-    if pid == crate::proc::NO_PROC || pgen == 0 || !crate::proc::proc_live(pid, pgen) {
+/// 通知动作由调用方在放掉 RUNQ 之后调这里）。ADR-878 精确选择目标线程：
+/// 只考虑属于该父 pid、仍活跃且未停在作业控制停止态（`Blocked(STOP_TOKEN)`）的线程；
+/// 评分依次为「有 handler+未屏蔽+阻塞等待」0、「有 handler+未屏蔽」1、「有 handler 但被
+/// 屏蔽」2、「无 handler+未屏蔽」3、「无 handler 且被屏蔽」4；同分取最小全局任务号。
+/// 命中后先把子进程 pid/退出码写入该任务的 `siginfo` 记录，再 `raise(17)` 置位。
+fn notify_child_exit(parent: Option<crate::proc::ChildExit>) {
+    let Some(ev) = parent else { return; };
+    if ev.parent_pid == crate::proc::NO_PROC
+        || ev.parent_gen == 0
+        || !crate::proc::proc_live(ev.parent_pid, ev.parent_gen)
+    {
         return;
     }
-    let mut fallback = None;
+    let bit = 1u32 << (signal::SIGCHLD - 1);
+    let mut best: Option<(u8, usize)> = None;
     for gi in 0..MAX_TASKS_TOTAL {
-        if proc_id_of(gi) != pid {
+        if proc_id_of(gi) != ev.parent_pid {
             continue;
         }
-        if !matches!(state_of(gi), TaskState::Running | TaskState::Runnable | TaskState::Blocked(_)) {
-            continue;
-        }
-        if signal::handler_of(gi, signal::SIGCHLD) != 0 {
-            let _ = signal::raise(gi, signal::SIGCHLD);
-            return;
-        }
-        if fallback.is_none() {
-            fallback = Some(gi);
+        let waiting = match state_of(gi) {
+            TaskState::Running | TaskState::Runnable => false,
+            TaskState::Blocked(t) if t != STOP_TOKEN => true,
+            _ => continue,
+        };
+        let has_handler = signal::handler_of(gi, signal::SIGCHLD) != 0;
+        let unblocked = signal::mask_of(gi) & bit == 0;
+        let score = match (has_handler, unblocked, waiting) {
+            (true, true, true) => 0u8,
+            (true, true, false) => 1,
+            (true, false, _) => 2,
+            (false, true, _) => 3,
+            (false, false, _) => 4,
+        };
+        if best.map_or(true, |(bs, bgi)| score < bs || (score == bs && gi < bgi)) {
+            best = Some((score, gi));
         }
     }
-    if let Some(gi) = fallback {
+    if let Some((_, gi)) = best {
+        let _ = signal::stash_child_exit(gi, ev.child_pid, ev.exit_code);
         let _ = signal::raise(gi, signal::SIGCHLD);
     }
 }
 
-/// 当前 TSC 读数（ADR-870）：给 kill 等待预算与 wait_for_task 共用，保持 time 站点数不增。
+/// 当前 TSC 读数（ADR-870）：给 wait_for_task 等共用，保持 time 站点数不增。
 fn now_cycles() -> u64 {
     crate::tsc::now()
-}
-
-fn kill_wait_budget() -> u64 {
-    crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(3)
 }
 
 /// 唤醒一个即将被 SIGKILL 收掉的阻塞任务（ADR-870）。
@@ -3425,7 +3436,7 @@ pub fn discard_asmaps(parent: usize, as_slot: u16) -> usize {
     moved
 }
 
-/// 收掉一个进程的全部线程（P6b：18 `process_kill`；ADR-870：用户线程走 SIGKILL）。
+/// 收掉一个进程的全部线程（P6b：18 `process_kill`；ADR-870/878：用户线程走 SIGKILL）。
 ///
 /// **ADR-870**：有用户返回点的线程（`user` 标志）不再直接 `terminate_task`，而是
 /// `signal::raise(gi, 9)` 生成待处理 SIGKILL（`raise` 会唤醒 `Blocked` 目标），
@@ -3433,9 +3444,12 @@ pub fn discard_asmaps(parent: usize, as_slot: u16) -> usize {
 /// 再以 `yield_now` 同步等到 `Done`/`Free` 后计数。无 ring3 返回点的内部内核线程
 /// （测试夹具）保留带 id 校验的同步 `terminate_task_if`。
 ///
-/// 等待期间槽可能被回收复用，所有等待项都带快照时的 `Task::id`；槽已换住户则
-/// 只把旧任务记为已结束，绝不触碰新住户。超时仅作内核侧兜底：按快照时保存的
-/// 阻塞 token 摘掉等待链/定时器项，再以带 id 校验的 `terminate_task_if` 收槽。
+/// **ADR-878**：删除约 3 秒（`hz*3` 周期）的超时强制兜底。18/29 对用户线程只做
+/// 「投递 SIGKILL + 调度器驱动等待目标自己从 ring3 返回点收工」；等待期间不摘等待链、
+/// 不对仍存活的用户线程调用 `terminate_task_if`。槽被回收复用则按快照 `Task::id`
+/// 判定旧任务已结束，绝不触碰新住户。没有 ring3 返回点的任务本来就不走这条分支
+/// （内核线程同步收槽）；若某用户线程永远不返回 ring3，那是不变量被破坏，18/29 会
+/// 保持等待而不是凭墙钟猜测它已死。
 ///
 /// 批次边界（`KILL_BATCH=64`）仍是栈数组上限（ADR-179 的 16 KiB 栈教训）。
 pub fn kill_process_threads(proc_id: u16) -> usize {
@@ -3447,9 +3461,6 @@ pub fn kill_process_threads(proc_id: u16) -> usize {
     let mut ids = [0u32; KILL_BATCH];
     let mut pend_g = [0u16; KILL_BATCH];
     let mut pend_id = [0u32; KILL_BATCH];
-    let mut pend_q = [0u8; KILL_BATCH];
-    let mut pend_seq = [0u64; KILL_BATCH];
-    let mut pend_has = [false; KILL_BATCH];
     #[cfg(feature = "fault-kill-single-batch")]
     let passes = 1;
     #[cfg(not(feature = "fault-kill-single-batch"))]
@@ -3492,10 +3503,6 @@ pub fn kill_process_threads(proc_id: u16) -> usize {
                 }
                 continue;
             }
-            let tok = match state_of(gi) {
-                TaskState::Blocked(t) => Some(t),
-                _ => None,
-            };
             // 生成 SIGKILL：raise 内置 wake_blocked_task，阻塞任务立即转 Runnable。
             let _ = signal::raise(gi, 9);
             if task_gone(gi, id) {
@@ -3505,56 +3512,19 @@ pub fn kill_process_threads(proc_id: u16) -> usize {
             if np < pend_g.len() {
                 pend_g[np] = gi as u16;
                 pend_id[np] = id;
-                if let Some(t) = tok {
-                    pend_has[np] = true;
-                    pend_q[np] = t.queue;
-                    pend_seq[np] = t.seq;
-                }
                 np += 1;
-            } else if terminate_task_if(gi, id) || task_gone(gi, id) {
-                // 批次容量内不会走到；保守兜底。
-                killed += 1;
             }
         }
-        if np > 0 {
-            let t0 = now_cycles();
-            let budget = kill_wait_budget();
-            loop {
-                let mut waiting = false;
-                for j in 0..np {
-                    let gi = pend_g[j] as usize;
-                    let id = pend_id[j];
-                    if !task_gone(gi, id) {
-                        waiting = true;
-                        break;
-                    }
-                }
-                if !waiting || now_cycles().wrapping_sub(t0) >= budget {
-                    break;
-                }
+        for j in 0..np {
+            let gi = pend_g[j] as usize;
+            let id = pend_id[j];
+            // ADR-878：没有墙钟超时，也没有对存活用户线程的强制收槽。调度器让目标跑到
+            // 下一次 ring3 返回点，由 deliver 的 SIGKILL 默认动作自己 park/reap。
+            while !task_gone(gi, id) {
                 yield_now();
                 core::hint::spin_loop();
             }
-            for j in 0..np {
-                let gi = pend_g[j] as usize;
-                let id = pend_id[j];
-                if task_gone(gi, id) {
-                    killed += 1;
-                    continue;
-                }
-                // 兜底前先按快照时的阻塞 token 摘链：raise 已把状态改成 Runnable，
-                // terminate_task 看不到原 Blocked(token)，不会再替我们摘。
-                if pend_has[j] {
-                    let tok = crate::sync::WaitToken { queue: pend_q[j], seq: pend_seq[j] };
-                    if let Some(q) = crate::sync::wait_queue(tok.queue) {
-                        let _ = q.remove_task(gi);
-                    }
-                    let _ = timer_del_for_wait(gi, tok);
-                }
-                if terminate_task_if(gi, id) || task_gone(gi, id) {
-                    killed += 1;
-                }
-            }
+            killed += 1;
         }
         #[cfg(feature = "fault-kill-single-batch")]
         break;

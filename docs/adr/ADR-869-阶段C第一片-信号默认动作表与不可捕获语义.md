@@ -165,3 +165,6 @@ ADR-873 在 C1 默认动作表之上补齐 `SIGCHLD`(17) 收工通知：子进�
 ## 补记（2026-12-27，ADR-877——阶段 C 第八片 C8）
 
 本 ADR 未决第 2 条中的「信号嵌套/`sigaltstack`」已由 ADR-877 落地最小语义：`SYS_SIGALTSTACK=100`（Linux x86-64 24 B `stack_t`、`SS_ONSTACK/SS_DISABLE/MINSIGSTKSZ=2048`），`sigaction` 接受 `SA_ONSTACK`/`SA_NODEFER`，信号帧升级为 224 B v2 并在 `deliver` 移除 `active_of` 早退允许嵌套、`sigreturn` 校验双魔数与范围并恢复 saved active/mask；`SA_ONSTACK` 在备用栈上压帧，备用栈禁用/已在备用栈时回退普通栈。C1 的默认动作表、9/19 不可捕获（`sigaction` 拒绝/`handler_of` 恒 0）与 `clear_task` 清理口径不变（`clear_task` 同步清 `sig_flags`/备用栈）。**仍不做**：Core 文件、`SIGCHLD` siginfo/子 pid/退出码、完整 `siginfo_t`/`ucontext_t`/`SA_RESTORER`/`SA_SIGINFO`、`SIG_BLOCK`/`SIG_UNBLOCK` 与用户态 `sigaltstack` 调用入口；详见 ADR-877。
+## 补记（2026-12-27，ADR-878 C9）
+
+- `SIGCHLD` 已由 ADR-878 C9 增补内核打包 `siginfo`（最近一次子进程 pid/退出码/`CLD_EXITED`/`CLD_KILLED`）与父线程五档评分精确选择；`Action::Core` 仍只按 `Terminate` 终止，**Core 文件真正生成尚未实现**（留给 C10）。

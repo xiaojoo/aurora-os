@@ -388,6 +388,19 @@ public_api = [
   "user::sigaltstack_calls",
   "signal::NSIG",
   "signal::SIGCHLD",
+  # ADR-878：SIGCHLD siginfo/子 pid/退出码打包记录与 pending 只读视图；父线程精确选择。
+  "signal::SI_USER",
+  "signal::SI_KERNEL",
+  "signal::CLD_EXITED",
+  "signal::CLD_KILLED",
+  "signal::CLD_DUMPED",
+  "signal::SIGINFO_BYTES",
+  "signal::SigInfo",
+  "signal::stash_siginfo",
+  "signal::stash_child_exit",
+  "signal::stored_siginfo",
+  "signal::take_siginfo",
+  "signal::pending_of",
   # ADR-877：信号嵌套与 sigaltstack——flags/SS 常量、per-signal flags 与备用栈状态。
   "signal::SA_ONSTACK",
   "signal::SA_NODEFER",
@@ -445,6 +458,8 @@ public_api = [
   "elf::parse",
   "proc::ProcInfo",
   "proc::ProcError",
+  # ADR-878：子进程退出记录，把子 pid/退出码从 proc 层带给父进程 SIGCHLD 投递。
+  "proc::ChildExit",
   "proc::proc_info",
   "proc::NO_PROC",
   "proc::job_create",
@@ -1892,8 +1907,10 @@ known_scc = [
   "sched->storage" = 121
   # ADR-872：signal::interrupt_pending 接入等待中断；sched/user.rs 顶层引入
   # `crate::sync::{WaitError, WaitOutcome}`，等待分支改裸名，棘轮 36→34。
-  "sched->sync" = 34
-  "sched->time" = 29
+  # ADR-878：删除 18/29 约 3 秒超时兜底——不再引用等待队列摘链/定时器取消与墙钟预算，
+  # sched->sync 实测 32、sched->time 实测 28，棘轮随之下调。
+  "sched->sync" = 32
+  "sched->time" = 28
   "storage->arch" = 36
   # ADR-790：+1（`filesystem/vfs.rs` 的 AhciDisk 在位闸调用 `ahci::read_port`，
   # 让空数据盘口的 `/w` 打开快速返回 NoDevice 而不是挂死）。

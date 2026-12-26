@@ -1000,7 +1000,7 @@ pub fn deliver(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> bool {
     }
     // ADR-874：SIGKILL 不可捕获、不可屏蔽，且不受信号嵌套限制。
     // 必须排在普通 `take_pending` 之前：handler 里挂着 9 号时立即按默认动作终止
-    // （128+9），不能等 18/29 的约 3 秒超时兜底，也不能先取低号普通信号。
+    // （128+9），既不能先取低号普通信号，也不能等待任何墙钟兜底（ADR-878 已删除）。
     if take_kill_pending(task) {
         note_default_terminated();
         park_fields(&mut frame.rip, &mut frame.rflags, exit_code(9));

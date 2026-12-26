@@ -63,6 +63,62 @@ fn sigchld_worker() -> ! {
 #[cfg(feature = "handles")]
 static SIGSTOP_STAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+#[cfg(feature = "handles")]
+static SIGCHLD_SEL_GO: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// ADR-878 P 段父进程线程：启动后自旋等 `SIGCHLD_SEL_GO`，收尾前先摘掉父 pid 再 finish，
+/// 避免未被 `proc_attach_thread` 计入的测试线程把父进程 threads 计数减穿。
+#[cfg(feature = "handles")]
+fn sigchld_sel_finish() -> ! {
+    let me = crate::sched::current_id();
+    let _ = crate::sched::set_proc_id(me, crate::proc::NO_PROC);
+    crate::sched::finish_current();
+    crate::sched::yield_now();
+    loop { crate::tsc::spin(1_000); }
+}
+
+#[cfg(feature = "handles")]
+fn sigchld_sel_spin_worker() -> ! {
+    use core::sync::atomic::Ordering;
+    while SIGCHLD_SEL_GO.load(Ordering::Acquire) == 0 {
+        crate::sched::yield_now();
+        crate::tsc::spin(500);
+    }
+    sigchld_sel_finish();
+}
+
+/// 阻塞等待型父线程：进 14 号等待队列，收到 SIGCHLD 的 wake_blocked_task 后醒来，
+/// 继续等 GO 再收尾。用于验证「有 handler + 未屏蔽 + 阻塞等待」得分最高。
+#[cfg(feature = "handles")]
+fn sigchld_sel_wait_worker() -> ! {
+    use core::sync::atomic::Ordering;
+    const SEL_Q: u8 = 14;
+    if let Some(q) = crate::sync::wait_queue(SEL_Q) {
+        let tick = crate::clock::current().map_or_else(
+            crate::clock::max_tick_period_cycles,
+            |c| c.tick_period_cycles,
+        );
+        let _ = q.wait_while_until(
+            SEL_Q,
+            || false,
+            crate::tsc::now().wrapping_add(tick * 200),
+        );
+    }
+    while SIGCHLD_SEL_GO.load(Ordering::Acquire) == 0 {
+        crate::sched::yield_now();
+        crate::tsc::spin(500);
+    }
+    sigchld_sel_finish();
+}
+
+/// 自然退出码 42 的子进程工人：走真实 `proc_thread_exited(42)` → `notify_child_exit`。
+#[cfg(feature = "handles")]
+fn sigchld_sel_child_worker() -> ! {
+    crate::sched::kill_current_code(42);
+    crate::sched::yield_now();
+    loop { crate::tsc::spin(1_000); }
+}
+
 /// ADR-876 N 段工人：自己挂默认 SIGSTOP，在 `deliver` 里停进 `Blocked(STOP_TOKEN)` 并让出，
 /// 等父任务 SIGCONT 唤醒后记录 STAGE=3 并收工。若停止点没生效，走不到 yield 的停止分支，
 /// 直接 STAGE=3 收工，父任务据此判红。
@@ -1864,13 +1920,187 @@ fn t_signal_roundtrip() -> bool {
     let o_ok = alt_abi_ok && sigflags_ok && o3_ok && nested_ok
         && nodefer_ok && nodefer_ret && o5_ok && frame_reject_ok;
 
+    // ---- P：ADR-878 SIGCHLD siginfo/子 pid/退出码与多线程父进程精确选择
+    // P1：纯值检查 CLD_KILLED 映射与 Linux x86-64 字节偏移（signo@0/code@8/pid@16/status@24）。
+    let killed_info = signal::SigInfo::for_child(7, 137);
+    let kb = killed_info.to_bytes();
+    let p_layout_ok = killed_info.signo() == 17
+        && killed_info.code() == signal::CLD_KILLED
+        && killed_info.child_pid() == 7 && killed_info.child_status() == 9
+        && u32::from_le_bytes([kb[0], kb[1], kb[2], kb[3]]) == 17
+        && u32::from_le_bytes([kb[8], kb[9], kb[10], kb[11]]) as i32 == signal::CLD_KILLED
+        && u32::from_le_bytes([kb[16], kb[17], kb[18], kb[19]]) == 7
+        && u32::from_le_bytes([kb[24], kb[25], kb[26], kb[27]]) == 9;
+
+    // P2：父进程 ppid 下有三条同 proc 的线程：w_masked 有 handler 但屏蔽 17，
+    // w_wait 有 handler 未屏蔽且阻塞在 14 号队列，w_run 有 handler 未屏蔽自旋；
+    // 子进程以真实退出码 42 自然收工。ADR-878 评分应选中 w_wait（0 分）而不是
+    // 旧逻辑最先遇到的 w_masked。命中者保存完整 siginfo，未命中者 pending 必须为 0。
+    let mut p_stored_ok = false;
+    let mut p_cleanup_ok = false;
+    if let Ok(job) = crate::proc::job_create(None, 8, 128) {
+        if let Ok(ppid) = crate::proc::proc_create(job) {
+            const SIGCHLD_NO: u32 = 17;
+            const BIT17: u32 = 1 << 16;
+            let pgen = crate::proc::proc_gen(ppid).unwrap_or(0);
+            let old_pid = crate::sched::proc_id_of(task);
+            let as_parent = pgen != 0 && crate::sched::set_proc_id(task, ppid);
+            if as_parent {
+                use crate::sched::TaskState;
+                signal::clear_task(task);
+                SIGCHLD_SEL_GO.store(0, Ordering::Release);
+                let sel_handler = 0x1000_8A00u64;
+                let mut w_masked = usize::MAX;
+                let mut w_wait = usize::MAX;
+                let mut w_run = usize::MAX;
+                if let Ok(g) = crate::sched::spawn(sigchld_sel_spin_worker) {
+                    w_masked = g;
+                }
+                if let Ok(g) = crate::sched::spawn(sigchld_sel_wait_worker) {
+                    w_wait = g;
+                }
+                if let Ok(g) = crate::sched::spawn(sigchld_sel_spin_worker) {
+                    w_run = g;
+                }
+                let workers_ready = w_masked != usize::MAX && w_wait != usize::MAX
+                    && w_run != usize::MAX && w_masked < w_wait && w_wait < w_run;
+                let mut configured = false;
+                if workers_ready {
+                    let pa = crate::sched::set_proc_id(w_masked, ppid);
+                    let pb = crate::sched::set_proc_id(w_wait, ppid);
+                    let pc = crate::sched::set_proc_id(w_run, ppid);
+                    signal::clear_task(w_masked);
+                    signal::clear_task(w_wait);
+                    signal::clear_task(w_run);
+                    let ra = signal::sigaction(w_masked, SIGCHLD_NO, sel_handler)
+                        == Some(0) && signal::set_mask(w_masked, BIT17) == 0;
+                    let rb = signal::sigaction(w_wait, SIGCHLD_NO, sel_handler)
+                        == Some(0) && signal::set_mask(w_wait, 0) == 0;
+                    let rc = signal::sigaction(w_run, SIGCHLD_NO, sel_handler)
+                        == Some(0) && signal::set_mask(w_run, 0) == 0;
+                    configured = pa && pb && pc && ra && rb && rc;
+                }
+                let mut wait_blocked = false;
+                if configured {
+                    let t0 = crate::tsc::now();
+                    while crate::tsc::now().wrapping_sub(t0) < crate::clock::window_cycles(200) {
+                        if matches!(
+                            crate::sched::state_of(w_wait),
+                            TaskState::Blocked(tok) if tok.queue == 14
+                        ) {
+                            wait_blocked = true;
+                            break;
+                        }
+                        crate::sched::yield_now();
+                    }
+                }
+                if configured && wait_blocked {
+                    if let Ok(child) = crate::proc::proc_create_with_parent(job, ppid) {
+                        let cgen = crate::proc::proc_gen(child).unwrap_or(0);
+                        let attached = cgen != 0
+                            && crate::proc::proc_attach_thread(child).is_ok();
+                        let mut cgi = usize::MAX;
+                        if attached {
+                            if let Ok(g) = crate::sched::spawn(sigchld_sel_child_worker) {
+                                if crate::sched::set_proc_id(g, child) {
+                                    cgi = g;
+                                } else {
+                                    let _ = crate::sched::terminate_task(g);
+                                }
+                            }
+                        }
+                        if cgi != usize::MAX {
+                            let t0 = crate::tsc::now();
+                            while !crate::proc::proc_is_terminated(child)
+                                && crate::tsc::now().wrapping_sub(t0)
+                                    < crate::clock::window_cycles(500)
+                            {
+                                crate::sched::yield_now();
+                            }
+                            let info = signal::stored_siginfo(w_wait);
+                            let ib = info.to_bytes();
+                            let selected = signal::pending_of(w_wait) & BIT17 != 0
+                                && signal::pending_of(w_masked) & BIT17 == 0
+                                && signal::pending_of(w_run) & BIT17 == 0
+                                && info.signo() == SIGCHLD_NO
+                                && info.code() == signal::CLD_EXITED
+                                && info.child_pid() == child as u32
+                                && info.child_status() == 42
+                                && u32::from_le_bytes([ib[16], ib[17], ib[18], ib[19]])
+                                    == child as u32
+                                && u32::from_le_bytes([ib[24], ib[25], ib[26], ib[27]]) == 42;
+                            p_stored_ok = crate::proc::proc_is_terminated(child) && selected;
+                            let _ = crate::proc::proc_reap(child);
+                            let _ = drain_reap();
+                        } else if attached {
+                            let _ = crate::proc::proc_detach_thread(child);
+                        }
+                        if !crate::proc::proc_is_terminated(child) {
+                            if cgi != usize::MAX {
+                                let _ = crate::sched::set_proc_id(cgi, crate::proc::NO_PROC);
+                                let _ = crate::sched::terminate_task(cgi);
+                                let _ = drain_reap();
+                            }
+                            if attached {
+                                let _ = crate::proc::proc_detach_thread(child);
+                            }
+                            let _ = crate::proc::proc_discard(child);
+                        }
+                    }
+                }
+                // 清理父侧工人：先放 GO 并唤醒 14 号队列（若未被 SIGCHLD 唤醒则超时也会醒），
+                // 等它们各自摘 pid + finish；未收敛的再带 pid 摘除后终止。
+                SIGCHLD_SEL_GO.store(1, Ordering::Release);
+                if let Some(q) = crate::sync::wait_queue(14) {
+                    let _ = q.wake_all();
+                }
+                let t0 = crate::tsc::now();
+                while crate::tsc::now().wrapping_sub(t0) < crate::clock::window_cycles(200) {
+                    let all_done = [w_masked, w_wait, w_run].iter().all(|&w| {
+                        w == usize::MAX
+                            || matches!(
+                                crate::sched::state_of(w),
+                                TaskState::Done | TaskState::Free
+                            )
+                    });
+                    if all_done {
+                        break;
+                    }
+                    crate::sched::yield_now();
+                }
+                for w in [w_masked, w_wait, w_run] {
+                    if w == usize::MAX {
+                        continue;
+                    }
+                    if !matches!(
+                        crate::sched::state_of(w),
+                        TaskState::Done | TaskState::Free
+                    ) {
+                        let _ = crate::sched::set_proc_id(w, crate::proc::NO_PROC);
+                        let _ = crate::sched::terminate_task(w);
+                    }
+                }
+                let _ = drain_reap();
+                signal::clear_task(task);
+                let restored = crate::sched::set_proc_id(task, old_pid);
+                let discarded = restored && crate::proc::proc_gen(ppid) == Some(pgen)
+                    && crate::proc::proc_discard(ppid).is_ok();
+                p_cleanup_ok = restored && discarded;
+            } else if crate::proc::proc_gen(ppid) == Some(pgen) {
+                let _ = crate::proc::proc_discard(ppid);
+            }
+        }
+        let _ = crate::proc::job_destroy(job);
+    }
+    let p_ok = p_layout_ok && p_stored_ok && p_cleanup_ok;
+
     let ok = registered && old_returned && raised && took == 11
         && jumped && counted && restored
         && bogus_rejected && rip_untouched
         && signo0_rejected && flags_rejected && mask_set
         && mask_enforced && unblockable_ok
         && table_range && ignored_ok && stop_pending_ok && term_pending && k_ok && l_ok && default_ok
-        && m_ok && n_ok && o_ok;
+        && m_ok && n_ok && o_ok && p_ok;
     crate::log_info!(
         "signal: A注册={} 旧值={} B投递={} 跳转={} 计数={} C恢复={} \
          D野rsp拒={} rip未动={} E(0号={} flags={} mask={}) \
@@ -1883,7 +2113,8 @@ fn t_signal_roundtrip() -> bool {
          J(槽清={} 回收清={} 默认终止={}) \
          M(9号位={} handler活={} 终止={} 不投递={}) \
          N(停止待处理={} 继续清={} 真停={} 真续={}) \
-         O(ABI={} flags={} 备用栈={} 嵌套={} NODEFER={} 关闭回退={} 帧拒={}) ⇒ {}",
+         O(ABI={} flags={} 备用栈={} 嵌套={} NODEFER={} 关闭回退={} 帧拒={}) \
+         P(布局={} SIGCHLD记录/精确选中={} 清理={}) ⇒ {}",
         registered, old_returned, delivered, jumped, counted, restored,
         bogus_rejected, rip_untouched, signo0_rejected, flags_rejected, mask_set,
         mask11_set, raised_masked, held, unmasked, jumped_later, restored_later,
@@ -1897,7 +2128,7 @@ fn t_signal_roundtrip() -> bool {
         m_not_delivered,
         stop_pending_only, n_cont_clear, n_real_stop, n_real_cont,
         alt_abi_ok, sigflags_ok, o3_ok, nested_ok, nodefer_ok && nodefer_ret, o5_ok,
-        frame_reject_ok, ok
+        frame_reject_ok, p_layout_ok, p_stored_ok, p_cleanup_ok, ok
     );
     if !ok {
         crate::log_fatal!("signal: 判据不成立（见上面每一格）rip={:#x} rsp={:#x}", f.rip, f.rsp);

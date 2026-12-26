@@ -107,3 +107,6 @@ C1–C4 已把默认动作表、18/29 `kill` 走 `SIGKILL`、普通信号唤醒�
 ## 补记（2026-12-27，ADR-877——阶段 C 第八片 C8）
 
 本 ADR 中「普通信号在 handler-active 时不嵌套」自 ADR-877 C8 起被取代：`user::deliver` 移除 `active_of != 0` 早退，允许普通信号嵌套投递（224 B v2 帧内嵌保存每层 active/mask，`sigreturn` 恢复）；`SIGKILL` 9 号位仍排在最前，由 `take_kill_pending` 原子消费并立即按 `exit_code(9)=137` 终止，不因嵌套或低号普通信号 pending 而改变，18/29 约 3 秒超时兜底仍只留给无法返回 ring3 的异常路径。仍不做 Core 文件、`SIGCHLD` siginfo/子 pid/退出码、多线程目标精确选择与完整 `siginfo_t`/`ucontext_t`/`SA_RESTORER`；详见 ADR-877。
+## 补记（2026-12-27，ADR-878 C9）
+
+- 本 ADR 提到的 18/29 约 3 秒超时兜底已由 **ADR-878 C9 整体删除**；handler-active SIGKILL 立即终止语义不变，仍由 `deliver` 最先调用 `take_kill_pending` 执行 `park_fields(137)`。

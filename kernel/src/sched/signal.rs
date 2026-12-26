@@ -75,6 +75,77 @@ pub const SS_DISABLE: u32 = 2;
 /// 备用信号栈最小字节数（Linux x86-64 内核固定值；ADR-877 不做动态 sysconf）。
 pub const MINSIGSTKSZ: u64 = 2048;
 
+/// `siginfo_t` 的 Linux x86-64 常量（ADR-878 C9）：只收本内核真实产生的来源。
+pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 0x80;
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
+pub const SIGINFO_BYTES: usize = 128;
+
+/// Linux x86-64 `siginfo_t` 的 128 字节值表示（ADR-878 C9）。
+///
+/// `raw` 按 4 字节小端字保存完整 128 字节布局：`si_signo@0`、`si_errno@4`、
+/// `si_code@8`、SIGCHLD 的 `si_pid@16` / `si_uid@20` / `si_status@24`。
+/// 本片只把 SIGCHLD 的真实子进程记录持久化到信号表，其余信号在投递时按
+/// `SI_KERNEL` 生成；完整投递与 `ucontext_t`/`SA_SIGINFO` 留给 C11（ADR-879）。
+#[derive(Clone, Copy)]
+pub struct SigInfo {
+    raw: [u32; SIGINFO_BYTES / 4],
+}
+
+impl SigInfo {
+    pub const fn zero() -> Self {
+        Self { raw: [0; SIGINFO_BYTES / 4] }
+    }
+    /// 非子进程信号的通用记录：`si_signo=signo`、`si_code=code`。
+    pub const fn for_signal(signo: u32, code: i32) -> Self {
+        let mut raw = [0u32; SIGINFO_BYTES / 4];
+        raw[0] = signo;
+        raw[2] = code as u32;
+        Self { raw }
+    }
+    /// SIGCHLD 记录：退出码 `<=127` 记 `CLD_EXITED`，`128+signo` 记 `CLD_KILLED`。
+    pub const fn for_child(child_pid: u16, exit_code: u32) -> Self {
+        let mut raw = [0u32; SIGINFO_BYTES / 4];
+        raw[0] = SIGCHLD;
+        let (code, status) = if exit_code >= 128 && exit_code <= 128 + NSIG {
+            (CLD_KILLED, exit_code - 128)
+        } else {
+            (CLD_EXITED, exit_code & 0xFF)
+        };
+        raw[2] = code as u32;
+        raw[4] = child_pid as u32;
+        raw[6] = status as u32;
+        Self { raw }
+    }
+    pub fn signo(&self) -> u32 {
+        self.raw[0]
+    }
+    pub fn code(&self) -> i32 {
+        self.raw[2] as i32
+    }
+    pub fn child_pid(&self) -> u32 {
+        self.raw[4]
+    }
+    pub fn child_status(&self) -> i32 {
+        self.raw[6] as i32
+    }
+    pub fn words(&self) -> &[u32; SIGINFO_BYTES / 4] {
+        &self.raw
+    }
+    /// 按 Linux x86-64 小端字节序列输出，供 C11 写入用户栈。
+    pub fn to_bytes(&self) -> [u8; SIGINFO_BYTES] {
+        let mut out = [0u8; SIGINFO_BYTES];
+        let mut i = 0usize;
+        while i < self.raw.len() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&self.raw[i].to_le_bytes());
+            i += 1;
+        }
+        out
+    }
+}
+
 /// 一次 `sigaction` 注册的 handler。`0` = 未注册（默认动作）。
 ///
 /// 存成 `u64` 而不是函数指针：用户态地址，内核**不校验也不解引用**它——
@@ -102,14 +173,16 @@ const HANDLER_BYTES: usize = (NSIG as usize) * 8;
 /// 每个任务的 per-signal flags 区字节数：`NSIG × 4`。
 const SIGFLAG_BYTES: usize = (NSIG as usize) * 4;
 
-/// 表布局：`(sig_flags 偏移, alt_sp 偏移, alt_size 偏移, handlers 偏移, 总字节数)`。
+/// 表布局：`(sig_flags 偏移, alt_sp 偏移, alt_size 偏移, handlers 偏移, siginfo 偏移, 总字节数)`。
 ///
-/// 布局（`cap = TASK_SLOTS`，单位字节）：
+/// 布局（`cap = TASK_SLOTS`，单位字节；ADR-878 追加每任务一个 `AtomicU64` 的
+/// 打包 `siginfo` 记录，只存最近一次 SIGCHLD 的 `signo/code/pid/status`）：
 /// - `pending`@0、`active`@`cap*4`、`mask`@`cap*8`、`alt_flags`@`cap*12`（4 个 u32 头）
 /// - `sig_flags`: `cap × NSIG × AtomicU32` @ `cap*16`
 /// - `alt_sp` / `alt_size`: 各 `cap × AtomicU64` @ `align8(cap*16 + cap*NSIG*4)`
 /// - `handlers`: `cap × NSIG × AtomicU64` @ `alt_size` 之后
-fn layout_offsets(cap: usize) -> Option<(usize, usize, usize, usize, usize)> {
+/// - `siginfo`: `cap × AtomicU64` @ `handlers` 之后（`0` = 无记录）
+fn layout_offsets(cap: usize) -> Option<(usize, usize, usize, usize, usize, usize)> {
     if cap == 0 {
         return None;
     }
@@ -121,13 +194,15 @@ fn layout_offsets(cap: usize) -> Option<(usize, usize, usize, usize, usize)> {
     let alt_size_off = alt_sp_off.checked_add(alt_len)?;
     let handlers_off = alt_size_off.checked_add(alt_len)?;
     let handlers = cap.checked_mul(HANDLER_BYTES)?;
-    let total = handlers_off.checked_add(handlers)?;
-    Some((headers, alt_sp_off, alt_size_off, handlers_off, total))
+    let info_off = handlers_off.checked_add(handlers)?;
+    let info = cap.checked_mul(8)?;
+    let total = info_off.checked_add(info)?;
+    Some((headers, alt_sp_off, alt_size_off, handlers_off, info_off, total))
 }
 
 /// 给定容量所需的表字节数；`0` 或溢出返回 `None`。
 fn layout_bytes(cap: usize) -> Option<usize> {
-    layout_offsets(cap).map(|x| x.4)
+    layout_offsets(cap).map(|x| x.5)
 }
 
 /// 给定容量的信号表所占字节数（`None` = 容量 0 或溢出）。
@@ -202,7 +277,7 @@ fn sig_flags_at(task: usize, idx: usize) -> Option<&'static AtomicU32> {
     if task >= cap || idx >= NSIG as usize {
         return None;
     }
-    let (off, _, _, _, _) = layout_offsets(cap)?;
+    let (off, _, _, _, _, _) = layout_offsets(cap)?;
     SIG.u32s(off, cap * NSIG as usize)
         .get(task * NSIG as usize + idx)
 }
@@ -211,7 +286,7 @@ fn alt_sp_at(task: usize) -> Option<&'static AtomicU64> {
     if task >= cap {
         return None;
     }
-    let (_, off, _, _, _) = layout_offsets(cap)?;
+    let (_, off, _, _, _, _) = layout_offsets(cap)?;
     SIG.u64s(off, cap).get(task)
 }
 fn alt_size_at(task: usize) -> Option<&'static AtomicU64> {
@@ -219,7 +294,7 @@ fn alt_size_at(task: usize) -> Option<&'static AtomicU64> {
     if task >= cap {
         return None;
     }
-    let (_, _, off, _, _) = layout_offsets(cap)?;
+    let (_, _, off, _, _, _) = layout_offsets(cap)?;
     SIG.u64s(off, cap).get(task)
 }
 fn handler_at(task: usize, idx: usize) -> Option<&'static AtomicU64> {
@@ -227,9 +302,72 @@ fn handler_at(task: usize, idx: usize) -> Option<&'static AtomicU64> {
     if task >= cap || idx >= NSIG as usize {
         return None;
     }
-    let (_, _, _, off, _) = layout_offsets(cap)?;
+    let (_, _, _, off, _, _) = layout_offsets(cap)?;
     SIG.u64s(off, cap * NSIG as usize)
         .get(task * NSIG as usize + idx)
+}
+fn info_at(task: usize) -> Option<&'static AtomicU64> {
+    let cap = slots();
+    if task >= cap {
+        return None;
+    }
+    let (_, _, _, _, off, _) = layout_offsets(cap)?;
+    SIG.u64s(off, cap).get(task)
+}
+
+// 打包布局（ADR-878）：signo[0..8] | code[8..24] | pid[24..40] | status[40..56]；
+// 0 保留为「无记录」（真实信号 signo>=1）。fits 8+16+16+16=56 bit。
+fn pack_info(info: &SigInfo) -> u64 {
+    let signo = info.signo() as u64 & 0xFF;
+    let code = (info.code() as u32) as u64 & 0xFFFF;
+    let pid = info.child_pid() as u64 & 0xFFFF;
+    let status = (info.child_status() as u32) as u64 & 0xFFFF;
+    (signo << 0) | (code << 8) | (pid << 24) | (status << 40)
+}
+fn unpack_info(bits: u64) -> SigInfo {
+    if bits == 0 {
+        return SigInfo::zero();
+    }
+    let signo = (bits & 0xFF) as u32;
+    let code = ((bits >> 8) & 0xFFFF) as u16 as i16 as i32;
+    let pid = ((bits >> 24) & 0xFFFF) as u32;
+    let status = ((bits >> 40) & 0xFFFF) as u16 as i16 as i32;
+    let mut raw = [0u32; SIGINFO_BYTES / 4];
+    raw[0] = signo;
+    raw[2] = code as u32;
+    raw[4] = pid;
+    raw[6] = status as u32;
+    SigInfo { raw }
+}
+
+/// 保存一条 `siginfo_t`（单写者覆盖；标准信号本来就合并）。返回是否写成功。
+pub fn stash_siginfo(task: usize, info: &SigInfo) -> bool {
+    let Some(slot) = info_at(task) else { return false };
+    slot.store(pack_info(info), Ordering::Release);
+    true
+}
+
+/// ADR-878：保存 SIGCHLD 的子进程身份与退出码，随后 `raise(17)` 置 pending。
+pub fn stash_child_exit(task: usize, child_pid: u16, exit_code: u32) -> bool {
+    stash_siginfo(task, &SigInfo::for_child(child_pid, exit_code))
+}
+
+/// 读回该任务最近一次保存的 `siginfo_t`；无记录返回零值。
+pub fn stored_siginfo(task: usize) -> SigInfo {
+    info_at(task)
+        .map(|s| unpack_info(s.load(Ordering::Acquire)))
+        .unwrap_or_else(SigInfo::zero)
+}
+
+/// 取走投递前的 `siginfo_t`：记录里的 signo 匹配就用它，否则生成通用
+/// `SI_KERNEL` 记录（ADR-878：完整投递在 C11 接入信号帧）。
+pub fn take_siginfo(task: usize, signo: u32) -> SigInfo {
+    let stored = stored_siginfo(task);
+    if stored.signo() == signo {
+        stored
+    } else {
+        SigInfo::for_signal(signo, SI_KERNEL)
+    }
 }
 
 /// 投递计数：判据要能分辨「投递了」与「根本没走到」。
@@ -522,6 +660,11 @@ pub fn active_of(task: usize) -> u32 {
 pub fn set_mask(task: usize, mask: u32) -> u32 {
     mask_at(task).map(|s| s.swap(mask, Ordering::AcqRel)).unwrap_or(0)
 }
+/// 读一个任务的原始待处理位图（判据用；不受屏蔽字过滤）。
+pub fn pending_of(task: usize) -> u32 {
+    pending_at(task).map(|s| s.load(Ordering::Acquire)).unwrap_or(0)
+}
+
 /// 读屏蔽字（`t_signal_roundtrip` 的 E 格与门禁用）。
 pub fn mask_of(task: usize) -> u32 {
     mask_at(task).map(|s| s.load(Ordering::Acquire)).unwrap_or(0)
@@ -554,7 +697,10 @@ pub fn clear_task(task: usize) {
     if let Some(s) = alt_size_at(task) {
         s.store(0, Ordering::Release);
     }
-    if let Some((flags_off, _, _, _, _)) = layout_offsets(cap) {
+    if let Some(s) = info_at(task) {
+        s.store(0, Ordering::Release);
+    }
+    if let Some((flags_off, _, _, _, _, _)) = layout_offsets(cap) {
         let row = task * NSIG as usize;
         for f in SIG
             .u32s(flags_off, cap * NSIG as usize)
@@ -565,7 +711,7 @@ pub fn clear_task(task: usize) {
             f.store(0, Ordering::Release);
         }
     }
-    if let Some((_, _, _, handlers_off, _)) = layout_offsets(cap) {
+    if let Some((_, _, _, handlers_off, _, _)) = layout_offsets(cap) {
         let row = task * NSIG as usize;
         for h in SIG
             .u64s(handlers_off, cap * NSIG as usize)

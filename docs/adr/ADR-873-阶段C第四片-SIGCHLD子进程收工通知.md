@@ -129,3 +129,6 @@ C1–C3 已把信号默认动作、18/29 `kill` 走 `SIGKILL`、以及普通信�
 ## 补记（2026-12-27，ADR-877——阶段 C 第八片 C8）
 
 本 ADR 未决中的「信号嵌套/`sigaltstack`」已由 ADR-877 落地：新增 `SYS_SIGALTSTACK=100` 与 `SA_ONSTACK`/`SA_NODEFER`、224 B v2 信号帧、`deliver` 允许嵌套并自动屏蔽当前信号、`sigreturn` 恢复 saved active/mask；`SIGCHLD` 通知仍只在无 handler 默认 Ignore 或 pending 路径挂 17 号位，不携带 `siginfo_t`/子 pid/退出码，多线程父进程目标线程仍为近似选择，这些未做项与 18/29 超时兜底不变；详见 ADR-877。
+## 补记（2026-12-27，ADR-878 C9）
+
+- 本 ADR 的 `notify_child_exit(Option<(parent_pid,parent_gen)>)` 已由 **ADR-878 C9** 升级：`proc_thread_exited`/`proc_terminate_empty`/`proc_finish_empty` 返回 `ChildExit{parent_pid,parent_gen,child_pid,exit_code}`；通知前先写入每任务 56 bit 打包 `siginfo`（`CLD_EXITED`/`CLD_KILLED`、子 pid、退出码/状态）；父线程不再「第一条有 handler 即投」，改按五档评分（有 handler+未屏蔽+阻塞等待最优，排除 `Blocked(STOP_TOKEN)`，同分最小 gi）选择。标准信号合并语义下只保留最近一次子进程退出记录；128 B `siginfo` 尚未写用户栈（C11）。

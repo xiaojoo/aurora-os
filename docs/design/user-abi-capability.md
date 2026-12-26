@@ -500,12 +500,18 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
   Stop/Continue（含 SIGSTOP/SIGCONT）自 ADR-876 C7 起为最小真实作业控制：无 handler 的 Stop（19/20/21/22）进 pending，ring3 返回点 `deliver` 调 `sched::stop_current()` 停进 `Blocked(STOP_TOKEN)`（保留队列号 253，不新增 `TaskState`、不复用普通 `block_current`），`SIGCONT` 在 `raise` 清 pending Stop 位并 `continue_stopped` 唤醒停止态目标（默认 Continue 返回 false、计 `continued`，有 handler 时先继续再挂 18 号 pending 交 handler），停止态目标只被默认致命动作（含 SIGKILL）或 SIGCONT 唤醒，普通可捕获信号只挂 pending 不误唤醒；按任务粒度、无用户态 `kill(pid,sig)`/进程组/控制终端作业控制；断管写统一 `raise(13)` 后返回
   `E_PIPE`（无 handler 时默认终止 141）；18/29 `kill` 对用户任务自 ADR-870 C2 起统一 `raise(9)` 并唤醒阻塞
   目标、等待到回收，退出码 137（无 ring3 返回点的内部内核线程仍同步收槽，返回仍是真收掉线程数；handler-active
-  时 SIGKILL 已由 ADR-874 C5 改为立即终止，退出码 137，3 秒超时兜底只保留给无法返回 ring3 的异常路径）；**`EINTR` 自 ADR-872 C3 起生效**：未屏蔽的待处理信号唤醒阻塞等待，
+  时 SIGKILL 已由 ADR-874 C5 改为立即终止，退出码 137；**18/29 的约 3 秒墙钟超时兜底自 ADR-878 C9 起已删除**：
+  用户线程只做 `raise(9)` 后由调度器让出等待目标从 ring3 返回点自行终止，不再按等待 token 摘链或用 `terminate_task_if`
+  强收仍存活的用户线程，若内核不变量破坏导致目标永不返回 ring3 则保持等待）；**`EINTR` 自 ADR-872 C3 起生效**：未屏蔽的待处理信号唤醒阻塞等待，
   `EVENT_WAIT`、pipe 阻塞读写、17/19 进程等待返回 ABI 新码 `-19`（`E_INTR = u64::MAX - 18`，不复用已占用的 `-4`），
   `wait_while_until` 优先级 `Condition > Interrupted > TimedOut`，被屏蔽信号仍留在 pending 不打断等待；
   **`SIGCHLD` 子进程收工通知自 ADR-873 C4 起生效**：子进程最后一条线程退出（含 18 号 kill/正常收工）或空进程经 18 号终止时，
   父进程若仍处于创建子进程时的槽世代则收到 17（无 handler 按默认 Ignore 计数、有 handler 进入 pending 走既有投递），
-  17/19 既有进程等待语义不变；`SIGCHLD` 不携带 siginfo/子 pid/退出码，多线程父进程目标线程选择为近似实现；
+  17/19 既有进程等待语义不变；**ADR-878 C9 起**每任务信号表追加一个 56 bit 打包 `siginfo` 槽（标准信号合并，只保留最近一次子进程退出：
+  `signo=17`、退出码 `<=127` 记 `CLD_EXITED+status`、`128+signo` 记 `CLD_KILLED+signo`，`si_pid`=子 pid，按 Linux x86-64 偏移可展开 128 B
+  `to_bytes()`），父线程按「有 handler+未屏蔽+阻塞等待 0、有 handler+未屏蔽 1、有 handler 但被屏蔽 2、无 handler+未屏蔽 3、无 handler 且被屏蔽 4」
+  评分选最小任务号，并排除 `Blocked(STOP_TOKEN)` 停止态；`pending_of/stored_siginfo` 是内核侧只读视图，128 B `siginfo` 尚未写入用户栈
+  （留给 C11 完整信号 ABI）；
   `sys_event_wait` 有限超时自 ADR-875 C6 起复用既有 `wait_cycles`（标定 `clock::hz()` 唯一站点）向上取整换算成 TSC cycles 绝对截止点再交 timer wheel（未标定仍立即返回 0，极大超时溢出按 `u64::MAX` 无限等待，`timeout_ms=0` 与 `E_INTR` 语义不变）；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
   留在 pending、解除屏蔽后再投，`SIGKILL`/`SIGSTOP` 两位不受屏蔽字影响；`how` 仍只收 0
   （`SIG_BLOCK`/`SIG_UNBLOCK` 未做）；

@@ -317,13 +317,23 @@ pub fn proc_attach_thread(proc_id: u16) -> Result<(), ProcError> {
     })
 }
 
+/// 子进程收工记录（ADR-873/878）：给父进程投递 SIGCHLD 时带上子 pid 与退出码，
+/// 供 `siginfo_t` 的 `si_pid`/`si_code`/`si_status` 使用。
+#[derive(Clone, Copy)]
+pub struct ChildExit {
+    pub parent_pid: u16,
+    pub parent_gen: u32,
+    pub child_pid: u16,
+    pub exit_code: u32,
+}
+
 /// 收工出口调：**不取锁**。减线程计数；最后一条线程退出时把进程置成终止态（僵尸）。
 /// 额度与槽位留到 `proc_reap` 才还。
 ///
-/// ADR-873：**只在最后一条线程退出时**返回 `Some((parent_pid, parent_gen))`，
-/// 由调度层在放掉 RUNQ 之后给父进程投递 SIGCHLD；先读父身份再发布终止信号，
-/// 避免与紧跟着的 `proc_reap` 复位槽位竞争。
-pub fn proc_thread_exited(proc_id: u16, exit_code: u32) -> Option<(u16, u32)> {
+/// ADR-873/878：**只在最后一条线程退出时**返回 `Some(ChildExit)`，
+/// 由调度层在放掉 RUNQ 之后给父进程投递携带子 pid/退出码的 SIGCHLD；先读父身份再
+/// 发布终止信号，避免与紧跟着的 `proc_reap` 复位槽位竞争。
+pub fn proc_thread_exited(proc_id: u16, exit_code: u32) -> Option<ChildExit> {
     if proc_id == NO_PROC {
         return None;
     }
@@ -339,7 +349,12 @@ pub fn proc_thread_exited(proc_id: u16, exit_code: u32) -> Option<(u16, u32)> {
         let pgen = p.parent_gen.load(Ordering::Relaxed);
         p.signal.store(SIG_TERMINATED | (exit_code & !SIG_TERMINATED), Ordering::Release);
         if prev == 1 && ppid != NO_PROC && pgen != 0 {
-            return Some((ppid, pgen));
+            return Some(ChildExit {
+                parent_pid: ppid,
+                parent_gen: pgen,
+                child_pid: proc_id,
+                exit_code,
+            });
         }
     }
     None
@@ -496,7 +511,7 @@ pub fn proc_discard(proc_id: u16) -> Result<(), ProcError> {
 /// 把一条**还没有线程**的运行中进程置成终止态，供 18 号清理启动失败半成品。
 /// 已有线程或已终止都不动；调用方持 Proc 句柄并已核过世代。
 #[cfg(feature = "handles")]
-pub fn proc_terminate_empty(proc_id: u16, expected_gen: u32, exit_code: u32) -> Result<Option<(u16, u32)>, ProcError> {
+pub fn proc_terminate_empty(proc_id: u16, expected_gen: u32, exit_code: u32) -> Result<Option<ChildExit>, ProcError> {
     proc_finish_empty(proc_id, Some(expected_gen), exit_code).map(|(_, parent)| parent)
 }
 
@@ -506,7 +521,7 @@ fn proc_finish_empty(
     proc_id: u16,
     expected_gen: Option<u32>,
     exit_code: u32,
-) -> Result<(Option<(u16, u64, usize)>, Option<(u16, u32)>), ProcError> {
+) -> Result<(Option<(u16, u64, usize)>, Option<ChildExit>), ProcError> {
     let cleaned = mm::with_vmm_lock(|| {
         let s = st();
         let p = s.procs.get_mut(proc_id as usize).ok_or(ProcError::NoSuchProc)?;
@@ -527,7 +542,12 @@ fn proc_finish_empty(
             let pgen = p.parent_gen.load(Ordering::Relaxed);
             p.signal.store(SIG_TERMINATED | (exit_code & !SIG_TERMINATED), Ordering::Release);
             let parent = if ppid != NO_PROC && pgen != 0 {
-                Some((ppid, pgen))
+                Some(ChildExit {
+                    parent_pid: ppid,
+                    parent_gen: pgen,
+                    child_pid: proc_id,
+                    exit_code,
+                })
             } else {
                 None
             };

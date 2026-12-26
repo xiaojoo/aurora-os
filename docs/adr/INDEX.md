@@ -4,7 +4,7 @@
 > 状态列照抄各 ADR 头部第一行「状态：…」；「未标注」= 文件头 20 行内没有该行，不代表没有裁决。
 > 语义以 ADR 正文为准；本表不做解释。
 
-共 844 份。
+共 845 份。
 
 | 编号 | 标题 | 状态 | 文件 |
 |---|---|---|---|
@@ -852,3 +852,4 @@
 | 875 | ADR-875：阶段 C 第六片——event_wait 有限超时按 TSC 周期换算 | 提议（草案，2026-12-27；阶段 C 第六片 C6 已实施并实测，阶段 C 其余余项未做） | [ADR-875-阶段C第六片-event_wait有限超时按TSC周期换算.md](ADR-875-阶段C第六片-event_wait有限超时按TSC周期换算.md) |
 | 876 | ADR-876：阶段 C 第七片——真实作业控制：默认 Stop 停进 Blocked(STOP_TOKEN) 与 SIGCONT 继续 | 提议（草案，2026-12-27；阶段 C 第七片 C7 已实施并实测，阶段 C 其余余项未做） | [ADR-876-阶段C第七片-真实作业控制Stop停进Blocked与SIGCONT继续.md](ADR-876-阶段C第七片-真实作业控制Stop停进Blocked与SIGCONT继续.md) |
 | 877 | ADR-877：阶段 C 第八片——信号嵌套与 sigaltstack 的 ABI 与栈切换设计 | 提议（草案，2026-12-27；阶段 C 第八片 C8 已实施并实测，阶段 C 其余余项未做） | [ADR-877-阶段C第八片-信号嵌套与sigaltstack的ABI与栈切换设计.md](ADR-877-阶段C第八片-信号嵌套与sigaltstack的ABI与栈切换设计.md) |
+| 878 | ADR-878：阶段 C 第九片——SIGCHLD 的 siginfo/子 pid/退出码、父线程精确选择与去 kill 超时兜底 | 提议（草案，2026-12-27；阶段 C 第九片 C9 已实施并实测；阶段 C 余项 Core 文件与完整信号 ABI/用户态入口未做） | [ADR-878-阶段C第九片-SIGCHLD的siginfo与父线程精确选择及去kill超时兜底.md](ADR-878-阶段C第九片-SIGCHLD的siginfo与父线程精确选择及去kill超时兜底.md) |

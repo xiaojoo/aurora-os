@@ -1,6 +1,6 @@
 # GENERATED FILE — DO NOT EDIT.
 # source: kernel/src/sched/user.rs
-# sha256: 7e994529217a11fceea5e35110dcf9e33b650edca04e149653540fbbdac39481
+# sha256: 919f6cd428a8fcd41932765e9bcaf372dbe69533050929cb1c2215d046e6c106
 # entries: 97
 SYS_PING 1
 SYS_EXIT 3
