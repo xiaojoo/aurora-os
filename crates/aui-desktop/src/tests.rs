@@ -172,7 +172,7 @@ fn initial_state_matches_host_ui_defaults() {
     assert_eq!(d.brightness, 70);
     assert_eq!(d.volume, 45);
     assert!(!d.launcher_open && !d.control_open && !d.ctx.open);
-    assert_eq!(APP_COUNT, 10);
+    assert_eq!(APP_COUNT, 11);
     assert_eq!(WALLPAPER_COUNT, 6);
 }
 
@@ -233,6 +233,7 @@ fn window_default_geometry_and_stack() {
     assert_eq!(d.win_rect(App::Photos), rect(230, 56, 640, 440));
     assert_eq!(d.win_rect(App::Monitor), rect(110, 60, 1060, 640));
     assert_eq!(d.win_rect(App::Store), rect(250, 110, 780, 480));
+    assert_eq!(d.win_rect(App::Calendar), rect(120, 70, 1040, 680));
     // 工作区上沿以上，窗口不压任务栏。
     let maxr = d.max_rect();
     assert_eq!(maxr, rect(0, 0, 1280, 764));
@@ -535,10 +536,14 @@ fn launcher_tiles_map_to_apps_and_unbuilt_tiles_noop() {
     assert_eq!(crate::launcher_app(13), Some(App::Store));
     #[cfg(not(feature = "store"))]
     assert_eq!(crate::launcher_app(13), None);
+    #[cfg(feature = "calendar")]
+    assert_eq!(crate::launcher_app(8), Some(App::Calendar));
+    #[cfg(not(feature = "calendar"))]
     assert_eq!(crate::launcher_app(8), None);
+    assert_eq!(crate::launcher_app(9), None);
     let mut d = screen();
     click_dock(&mut d, 0);
-    let (x, y) = center(d.launcher_tile_rect(8)); // 日历（未内置）
+    let (x, y) = center(d.launcher_tile_rect(9)); // 音乐（未内置）
     d.on_click(x, y);
     assert!(!d.launcher_open);
     assert_eq!(d.focused_app(), Some(App::Files));

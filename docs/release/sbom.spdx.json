@@ -7,7 +7,7 @@
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "urn:aurora:spdx:4b269bdc41dcb1642b7b022c40d51f29f02cea561720e2c050923711288c2c74",
+  "documentNamespace": "urn:aurora:spdx:2d7e49d6e7f0956b4ab9b72764b864ffb92113e2850772057418b381ffd744a8",
   "name": "Aurora OS SBOM",
   "packages": [
     {
@@ -38,6 +38,16 @@
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
       "name": "aui-calc",
+      "versionInfo": "0.0.0"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-aui-calendar",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "workspace",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "name": "aui-calendar",
       "versionInfo": "0.0.0"
     },
     {

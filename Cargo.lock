@@ -31,6 +31,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aui-calendar"
+version = "0.0.0"
+dependencies = [
+ "aui-core",
+]
+
+[[package]]
 name = "aui-compositor"
 version = "0.0.0"
 dependencies = [
@@ -47,6 +54,7 @@ name = "aui-desktop"
 version = "0.0.0"
 dependencies = [
  "aui-calc",
+ "aui-calendar",
  "aui-core",
  "aui-editor",
  "aui-render",

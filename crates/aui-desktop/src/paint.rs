@@ -3430,6 +3430,7 @@ fn paint_window<T: PixelTarget>(d: &Desktop, t: &mut T, app: App) {
         App::Browser => paint_browser(d, &mut wct),
         App::Photos => paint_photos(d, &mut wct),
         App::Store => paint_store(d, &mut wct),
+        App::Calendar => paint_calendar(d, &mut wct),
     }
     // 后置绘制 caption 按钮：对所有应用（含自绘顶部栏的 Files）始终可见且可点击。
     paint_caption_buttons(d, &mut wct, app, focused);
@@ -3736,6 +3737,244 @@ fn paint_store<T: PixelTarget>(d: &Desktop, t: &mut T) {
 #[cfg(not(feature = "store"))]
 fn paint_store<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let c = d.content_rect(App::Store);
+    fill_rect(t, c, C_BG2);
+}
+
+
+// ---------------------------------------------------------------------------
+// 日历（ADR-863）：独立 crate `aui-calendar` 的绘制适配器
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "calendar")]
+fn calendar_palette(d: &Desktop) -> aui_calendar::Palette {
+    let ac = d.accent;
+    aui_calendar::Palette {
+        bg1: rgb(T_BG1),
+        bg2: rgb(T_BG2),
+        bg3: rgb(T_BG3),
+        line: rgb(T_LINE),
+        tx: rgb(T_TX),
+        tx2: rgb(T_TX2),
+        tx3: rgb(T_TX3),
+        accent: accent_rgba(ac),
+        accent_soft: accent_soft(ac),
+        accent_ink: rgb(accent_ink(ac)),
+        on_accent: on_accent(ac),
+        pop: rgb(0x0B_12_20),
+        pop_edge: rgb(T_LINE_FOCUS),
+        btn_hover: rgb(T_BTN_HOVER),
+        warn: rgb(T_WARN),
+    }
+}
+
+#[cfg(feature = "calendar")]
+fn calendar_icon_mapped(ic: aui_calendar::CalendarIcon) -> Icon {
+    match ic {
+        aui_calendar::CalendarIcon::Plus => Icon::Plus,
+        aui_calendar::CalendarIcon::Search => Icon::Search,
+        aui_calendar::CalendarIcon::Check => Icon::Check,
+        aui_calendar::CalendarIcon::ChevronLeft => Icon::ChevronLeft,
+        aui_calendar::CalendarIcon::ChevronRight => Icon::ChevronRight,
+        aui_calendar::CalendarIcon::Close => Icon::CloseGlyph,
+        aui_calendar::CalendarIcon::Trash => Icon::Trash,
+    }
+}
+
+#[cfg(feature = "calendar")]
+fn cal_fill<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_rect(t, r, color);
+    } else {
+        blend_rect(t, r, color);
+    }
+}
+
+#[cfg(feature = "calendar")]
+fn cal_fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_round(t, r, rad, color);
+    } else {
+        blend_round(t, r, rad, color);
+    }
+}
+
+#[cfg(feature = "calendar")]
+#[allow(clippy::too_many_arguments)]
+fn calendar_text<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    s: &str,
+    color: u32,
+    scale: u16,
+    bold: bool,
+    align: aui_calendar::TextAlign,
+) {
+    if s.is_empty() || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    let weight = if bold {
+        FontWeight::SemiBold
+    } else {
+        FontWeight::Regular
+    };
+    let tw = text_w_weight(s, scale, weight);
+    let x = match align {
+        aui_calendar::TextAlign::Left => r.origin.x.0,
+        aui_calendar::TextAlign::Center => r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0.saturating_sub(tw) / 2),
+        aui_calendar::TextAlign::Right => r.origin.x.0.saturating_add(r.w.0.saturating_sub(tw)),
+    };
+    let y = text_vcenter_y(r.origin.y.0, r.h.0, s);
+    let max_x = r.origin.x.0.saturating_add(r.w.0);
+    draw_text_clipped_weight(t, x, y, s, color, scale, Some(max_x), weight);
+}
+
+#[cfg(feature = "calendar")]
+fn cal_intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.origin.x.0.max(b.origin.x.0);
+    let y0 = a.origin.y.0.max(b.origin.y.0);
+    let x1 = a
+        .origin
+        .x
+        .0
+        .saturating_add(a.w.0)
+        .min(b.origin.x.0.saturating_add(b.w.0));
+    let y1 = a
+        .origin
+        .y
+        .0
+        .saturating_add(a.h.0)
+        .min(b.origin.y.0.saturating_add(b.h.0));
+    if x1 > x0 && y1 > y0 {
+        Some(rect(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "calendar")]
+struct CalendarCanvas<'a, 't, T: PixelTarget> {
+    d: &'a Desktop,
+    t: &'t mut T,
+    clip: Option<Rect>,
+}
+
+#[cfg(feature = "calendar")]
+impl<T: PixelTarget> aui_calendar::CalendarDraw for CalendarCanvas<'_, '_, T> {
+    fn fill(&mut self, r: Rect, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            cal_fill(&mut t, r, color);
+        } else {
+            cal_fill(&mut *self.t, r, color);
+        }
+    }
+
+    fn fill_round(&mut self, r: Rect, radius: u16, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            cal_fill_round(&mut t, r, radius, color);
+        } else {
+            cal_fill_round(&mut *self.t, r, radius, color);
+        }
+    }
+
+    fn stroke_round(&mut self, r: Rect, radius: u16, thickness: u16, color: u32) {
+        let blend = (color >> 24) != 0xFF;
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            stroke_round(&mut t, r, radius, thickness, color, blend);
+        } else {
+            stroke_round(&mut *self.t, r, radius, thickness, color, blend);
+        }
+    }
+
+    fn text(
+        &mut self,
+        r: Rect,
+        s: &str,
+        color: u32,
+        scale: u16,
+        bold: bool,
+        align: aui_calendar::TextAlign,
+    ) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            calendar_text(&mut t, r, s, color, scale, bold, align);
+        } else {
+            calendar_text(&mut *self.t, r, s, color, scale, bold, align);
+        }
+    }
+
+    fn text_width(&self, s: &str, scale: u16, bold: bool) -> u16 {
+        let weight = if bold {
+            FontWeight::SemiBold
+        } else {
+            FontWeight::Regular
+        };
+        text_w_weight(s, scale, weight)
+    }
+
+    fn icon(&mut self, r: Rect, icon: aui_calendar::CalendarIcon, color: u32) {
+        let ic = calendar_icon_mapped(icon);
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            draw_icon(&mut t, r, ic, color, false);
+        } else {
+            draw_icon(&mut *self.t, r, ic, color, false);
+        }
+    }
+
+    fn set_clip(&mut self, clip: Rect) {
+        self.clip = Some(clip);
+    }
+
+    fn clear_clip(&mut self) {
+        self.clip = None;
+    }
+
+    fn clickable(&mut self, r: Rect) {
+        let vis = match self.clip {
+            Some(c) => cal_intersect(r, c),
+            None => Some(r),
+        };
+        if let Some(r) = vis {
+            self.d.note_window_clickable(App::Calendar, r);
+        }
+    }
+}
+
+#[cfg(feature = "calendar")]
+fn paint_calendar<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Calendar);
+    let pal = calendar_palette(d);
+    let mut canvas = CalendarCanvas {
+        d,
+        t,
+        clip: None,
+    };
+    aui_calendar::paint(&mut canvas, &d.calendar, c, d.ptr, &pal);
+}
+
+#[cfg(not(feature = "calendar"))]
+fn paint_calendar<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Calendar);
     fill_rect(t, c, C_BG2);
 }
 

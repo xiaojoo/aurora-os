@@ -41,6 +41,8 @@ mod tests_monitor_perf;
 mod tests_apple_ui;
 #[cfg(all(test, feature = "store"))]
 mod tests_store;
+#[cfg(all(test, feature = "calendar"))]
+mod tests_calendar;
 
 pub use apps::{
     cmp_icons, sort_order, write_hms, EditorCli, EditorCliTabs, editor_cli_tab_title, EditorFileInfo, EditorPageRequest, EditorState, FileDir, FileEntry,
@@ -305,7 +307,7 @@ pub const FILES_SIDEBAR_W: u16 = 240;
 /// 设置页侧栏宽。
 pub const SETTINGS_SIDEBAR_W: u16 = 268;
 /// 应用总数。
-pub const APP_COUNT: usize = 10;
+pub const APP_COUNT: usize = 11;
 
 /// 构造一个矩形。
 pub const fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
@@ -620,6 +622,8 @@ pub enum App {
     Photos = 8,
     /// 软件中心（独立可选应用包 `aui-store`，ADR-862）。
     Store = 9,
+    /// 日历（独立可选应用包 `aui-calendar`，ADR-863）。
+    Calendar = 10,
 }
 
 impl App {
@@ -635,6 +639,7 @@ impl App {
         App::Browser,
         App::Photos,
         App::Store,
+        App::Calendar,
     ];
 
     /// 0..10 下标。
@@ -655,6 +660,7 @@ impl App {
             7 => Some(App::Browser),
             8 => Some(App::Photos),
             9 => Some(App::Store),
+            10 => Some(App::Calendar),
             _ => None,
         }
     }
@@ -672,6 +678,7 @@ impl App {
             App::Browser => "浏览器",
             App::Photos => "图片",
             App::Store => "软件中心",
+            App::Calendar => "日历",
         }
     }
 }
@@ -1204,6 +1211,8 @@ pub const fn launcher_app(i: usize) -> Option<App> {
         7 => Some(App::Calculator),
         #[cfg(feature = "store")]
         13 => Some(App::Store),
+        #[cfg(feature = "calendar")]
+        8 => Some(App::Calendar),
         16 => Some(App::Settings),
         17 => Some(App::About),
         _ => None,
@@ -1509,6 +1518,9 @@ pub struct Desktop {
     /// 软件中心上一次 80ms 进度推进的时间戳。
     #[cfg(feature = "store")]
     store_tick_ms: u64,
+    /// 日历状态（ADR-863；feature = "calendar" 时可关闭/移除）。
+    #[cfg(feature = "calendar")]
+    pub(crate) calendar: aui_calendar::Calendar,
     /// 监视器向内核发出的待处理动作（ADR-829；由主循环 `take_monitor_action` 消费）。
     monitor_action: Option<MonitorAction>,
     /// 是否正在拖动文件视图缩放滑块。
@@ -1887,6 +1899,7 @@ impl Desktop {
             rect(170, 48, 720, 470),  // Browser
             rect(230, 56, 640, 440),  // Photos
             rect(250, 110, 780, 480), // Store（host-ui 780×480）
+            rect(120, 70, 1040, 680), // Calendar（DayFlow 布局，ADR-863）
         ];
         let mut i = 0usize;
         while i < APP_COUNT {
@@ -1958,6 +1971,8 @@ impl Desktop {
             store: aui_store::Store::new(),
             #[cfg(feature = "store")]
             store_tick_ms: 0,
+            #[cfg(feature = "calendar")]
+            calendar: aui_calendar::Calendar::new(),
             monitor_action: None,
             files_zoom_drag: false,
             editor: EditorState::EMPTY,
@@ -2459,6 +2474,7 @@ impl Desktop {
             App::Browser => (520, 320),
             App::Photos => (480, 320),
             App::Store => (640, 360),
+            App::Calendar => (860, 600),
         };
         (w.min(area.w.0), h.min(area.h.0))
     }
@@ -8084,6 +8100,17 @@ impl Desktop {
                     let _ = (x, y);
                     return None;
                 }
+                #[cfg(feature = "calendar")]
+                App::Calendar => {
+                    let c = self.content_rect(App::Calendar);
+                    let r = self.calendar.hover_rect(c, x, y)?;
+                    return Some(r);
+                }
+                #[cfg(not(feature = "calendar"))]
+                App::Calendar => {
+                    let _ = (x, y);
+                    return None;
+                }
                 App::Files => {
                     if self.files.menu_open || self.files.more_open {
                         return self.files_overlay_hover(x, y);
@@ -9917,6 +9944,13 @@ App::Monitor => {
                     return Update::one(self.content_rect(App::Store));
                 }
             }
+            #[cfg(feature = "calendar")]
+            App::Calendar => {
+                let dir: i8 = if delta > 0 { -1 } else { 1 };
+                if self.calendar.wheel(dir) {
+                    return Update::one(self.content_rect(App::Calendar));
+                }
+            }
             _ => {}
         }
         Update::none()
@@ -9945,6 +9979,10 @@ App::Monitor => {
                 && self.store.blur_search()
             {
                 return Update::one(self.content_rect(App::Store));
+            }
+            #[cfg(feature = "calendar")]
+            if self.focus == App::Calendar.index() as i8 && self.calendar.key(0x1B) {
+                return Update::one(self.content_rect(App::Calendar));
             }
             if self.settings_ui.dd.open {
                 self.settings_ui.dd.open = false;
@@ -10057,6 +10095,16 @@ App::Monitor => {
                 #[cfg(feature = "store")]
                 {
                     if self.store.key(key) {
+                        return Update::one(self.content_rect(app));
+                    }
+                }
+                let _ = key;
+                Update::none()
+            }
+            App::Calendar => {
+                #[cfg(feature = "calendar")]
+                {
+                    if self.calendar.key(key) {
                         return Update::one(self.content_rect(app));
                     }
                 }
@@ -10223,6 +10271,13 @@ App::Monitor => {
             };
             if delta != 0 && self.store.scroll_by_pixels(self.content_rect(App::Store), delta) {
                 return Update::one(self.content_rect(App::Store));
+            }
+            return Update::none();
+        }
+        #[cfg(feature = "calendar")]
+        if app == App::Calendar {
+            if self.calendar.handle_ui_key(k) {
+                return Update::one(self.content_rect(App::Calendar));
             }
             return Update::none();
         }
@@ -11569,6 +11624,7 @@ App::Monitor => {
     fn app_click(&mut self, app: App, x: u16, y: u16) -> Update {
         match app {
             App::Store => self.store_app_click(x, y),
+            App::Calendar => self.calendar_app_click(x, y),
             App::Files => self.files_app_click(x, y),
             App::Editor => self.editor_app_click(x, y),
             App::Monitor => self.monitor_app_click(x, y),
@@ -11610,6 +11666,22 @@ App::Monitor => {
 
     #[cfg(not(feature = "store"))]
     fn store_app_click(&mut self, x: u16, y: u16) -> Update {
+        let _ = (x, y);
+        Update::none()
+    }
+
+    /// 日历正文点击（ADR-863）：命中交给独立 crate 的 `Calendar::click`。
+    #[cfg(feature = "calendar")]
+    fn calendar_app_click(&mut self, x: u16, y: u16) -> Update {
+        let c = self.content_rect(App::Calendar);
+        if self.calendar.click(c, x, y) {
+            return Update::one(c);
+        }
+        Update::none()
+    }
+
+    #[cfg(not(feature = "calendar"))]
+    fn calendar_app_click(&mut self, x: u16, y: u16) -> Update {
         let _ = (x, y);
         Update::none()
     }

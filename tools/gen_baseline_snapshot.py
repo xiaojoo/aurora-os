@@ -37,6 +37,9 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             # ADR-760 第二十六片：`kernel/src/scratch.rs` 的宿主影子（8 条用例）。
             "host-scratch",
 
+            # ADR-865：独立日历应用包 `aui-calendar`（28 条模型/UI/农历用例）。
+            "aui-calendar",
+
             "aurora-user-runtime")
 
 
