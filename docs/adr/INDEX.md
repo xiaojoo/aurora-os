@@ -4,7 +4,7 @@
 > 状态列照抄各 ADR 头部第一行「状态：…」；「未标注」= 文件头 20 行内没有该行，不代表没有裁决。
 > 语义以 ADR 正文为准；本表不做解释。
 
-共 834 份。
+共 835 份。
 
 | 编号 | 标题 | 状态 | 文件 |
 |---|---|---|---|
@@ -842,3 +842,4 @@
 | 865 | ADR-865：参考 DayFlow 实现独立可插拔日历 `aui-calendar` | 已采纳（2026-12-26，用户要求「参考这个项目，把日历功能进行实现 https://github.com/dayflow-js/calendar.git」） | [ADR-865-DayFlow风格日历独立crate与可插拔桌面接入.md](ADR-865-DayFlow风格日历独立crate与可插拔桌面接入.md) |
 | 866 | ADR-866：阶段 B 第五片——`BootTable`/`BootSlice` 独立宿主单测 | 提议（草案，2026-12-27；阶段 B 第五片 B5 已实施并实测，阶段 B 余项仅剩大对象分配/内核堆扩展） | [ADR-866-阶段B第五片-BootTable与BootSlice独立宿主单测.md](ADR-866-阶段B第五片-BootTable与BootSlice独立宿主单测.md) |
 | 867 | ADR-867：阶段 B 第六片——大对象页粒度页槽分配与内核堆扩展 | 提议（草案，2026-12-27；阶段 B 第六片 B6 已实施并实测，阶段 B 六片全部完成） | [ADR-867-阶段B第六片-大对象页粒度页槽分配与内核堆扩展.md](ADR-867-阶段B第六片-大对象页粒度页槽分配与内核堆扩展.md) |
+| 868 | ADR-868：参考 Qalculate! GTK 重做独立可插拔计算器 `aui-qalc` | 已采纳（2026-12-27，用户要求「参考这个项目，把计算器也重新实现 https://github.com/Qalculate/qalculate-gtk.git」） | [ADR-868-参考Qalculate-GTK实现独立可插拔计算器.md](ADR-868-参考Qalculate-GTK实现独立可插拔计算器.md) |

@@ -122,6 +122,10 @@ crate.aui-store = "aui-store"
 # （关掉后 App::Calendar 仍在但正文退化为纯底色，启动器 tile 8 不再打开）。
 # 日程为内存状态机，不含持久化/真实 RTC/拖拽改期。
 crate.aui-calendar = "aui-calendar"
+# **ADR-868**：参考 Qalculate! GTK 重做的计算器（独立文件夹 crates/aui-qalc，no_std、零堆、零 unsafe，只依赖 aui-core）。
+# 表达式解析/实时预览/科学函数/进制与分数/RAD-DEG/STO/历史 + 45 键 Qalculate 风格绘制；
+# aui-desktop 用默认开启的 `qalc` feature 可插拔接入（关掉后启动器 tile 7 不打开，正文退化纯底色）。
+crate.aui-qalc = "aui-qalc"
 crate.aurora-user-auicalc = "aurora-user-auicalc"
 # **ADR-529**：用户态堆的端到端探针。登记 `global_allocator`、
 # 真的 `mmap`、真的 `MiniVec::push`。与其它 `aurora-user-*` 同形，不进宿主 `cargo test`。

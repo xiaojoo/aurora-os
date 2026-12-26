@@ -44,6 +44,8 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             "host-large",
             # ADR-865：独立日历应用包 `aui-calendar`（28 条模型/UI/农历用例）。
             "aui-calendar",
+            # ADR-868：Qalculate! GTK 风格计算器包 `aui-qalc`（30 条引擎/UI 用例）。
+            "aui-qalc",
 
             "aurora-user-runtime")
 

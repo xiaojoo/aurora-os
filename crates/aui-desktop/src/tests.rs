@@ -8,7 +8,7 @@ use crate::apps::{
 };
 use crate::{
     fmt_clock, fmt_uptime, mix, rect, rgb, App, Desktop, FilesState, MonitorState, PhotosState,
-    Update, ACCENTS, ACCENT_NAMES, APP_COUNT, BAR_H, CALC_KEYS, CAPTION_H, CAPTION_W, CONTROL_H,
+    Update, ACCENTS, ACCENT_NAMES, APP_COUNT, BAR_H, CAPTION_H, CAPTION_W, CONTROL_H,
     CONTROL_W, CTX_H, CTX_W, DOCK_SLOTS, DOCK_TRASH_SLOT, DOCK_W, FS_SORT_DATE, LAUNCHER_H,
     LAUNCHER_TILES, LAUNCHER_W, MON_SORT_CPU, MON_SORT_NAME, PHOTO_COUNT, PHOTOS, PHOTO_ZOOM_MAX, PHOTO_ZOOM_MIN,
     PHOTO_ZOOM_ONE, TERM_DOT, TERM_DOT_PITCH, TERM_TAB_DOT_LEFT, TERM_TAB_H, WALLPAPER_COUNT, WALLPAPER_NAMES,
@@ -227,7 +227,7 @@ fn window_default_geometry_and_stack() {
     assert_eq!(d.win_rect(App::Terminal), rect(400, 210, 520, 290));
     let s = d.win_rect(App::Settings);
     assert_eq!((s.origin.x.0, s.w.0, s.h.0), (140, 1018, 685));
-    assert_eq!(d.win_rect(App::Calculator), rect(420, 70, 300, 430));
+    assert_eq!(d.win_rect(App::Calculator), rect(290, 40, 700, 640));
     assert_eq!(d.win_rect(App::Editor), rect(70, 8, 1140, 668));
     assert_eq!(d.win_rect(App::Browser), rect(170, 48, 720, 470));
     assert_eq!(d.win_rect(App::Photos), rect(230, 56, 640, 440));
@@ -530,7 +530,10 @@ fn launcher_layout_tiles_and_power() {
 #[test]
 fn launcher_tiles_map_to_apps_and_unbuilt_tiles_noop() {
     assert_eq!(crate::launcher_app(0), Some(App::Files));
+    #[cfg(feature = "qalc")]
     assert_eq!(crate::launcher_app(7), Some(App::Calculator));
+    #[cfg(not(feature = "qalc"))]
+    assert_eq!(crate::launcher_app(7), None);
     assert_eq!(crate::launcher_app(17), Some(App::About));
     #[cfg(feature = "store")]
     assert_eq!(crate::launcher_app(13), Some(App::Store));
@@ -1501,38 +1504,6 @@ fn terminal_selection_drag_copy_paste_and_context_menu() {
     assert!(cr.origin.y.0 + cr.h.0 <= cont.origin.y.0 + cont.h.0);
     d.on_key(0x1B);
     assert!(!d.ctx.open);
-}
-
-#[test]
-fn calculator_click_keys_keys_and_error() {
-    assert_eq!(CALC_KEYS.len(), 16);
-    let mut d = screen();
-    open_via_launcher(&mut d, 7);
-    assert_eq!(d.focused_app(), Some(App::Calculator));
-    let click_key = |d: &mut Desktop, idx: usize| {
-        let (x, y) = center(d.calc_key_rect(idx));
-        d.on_click(x, y);
-    };
-    // 7 + 8 = → 15
-    click_key(&mut d, 0);
-    click_key(&mut d, 15);
-    click_key(&mut d, 1);
-    click_key(&mut d, 14);
-    assert_eq!(d.calc.display(), 15);
-    // C 清零
-    click_key(&mut d, 12);
-    assert_eq!(d.calc.display(), 0);
-    // 1 ÷ 0 = → 错误态；再按 C 恢复
-    click_key(&mut d, 8);
-    click_key(&mut d, 3);
-    click_key(&mut d, 13);
-    click_key(&mut d, 14);
-    assert!(d.calc_err);
-    click_key(&mut d, 12);
-    assert!(!d.calc_err);
-    // 键盘输入：9 * 9 = 81
-    type_str(&mut d, "9*9=");
-    assert_eq!(d.calc.display(), 81);
 }
 
 #[test]

@@ -9,9 +9,10 @@ publish = false
 path = "src/lib.rs"
 
 [features]
-default = ["store", "calendar"]
+default = ["store", "calendar", "qalc"]
 store = ["dep:aui-store"]
 calendar = ["dep:aui-calendar"]
+qalc = ["dep:aui-qalc"]
 
 [dependencies]
 aui-core = { path = "../aui-core" }
@@ -19,10 +20,10 @@ aui-render = { path = "../aui-render" }
 aui-text = { path = "../aui-text" }
 aui-widgets = { path = "../aui-widgets" }
 aui-shell = { path = "../aui-shell" }
-aui-calc = { path = "../aui-calc" }
 aui-editor = { path = "../aui-editor" }
 aui-store = { path = "../aui-store", optional = true }
 aui-calendar = { path = "../aui-calendar", optional = true }
+aui-qalc = { path = "../aui-qalc", optional = true }
 
 [lints]
 workspace = true

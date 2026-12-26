@@ -15,7 +15,6 @@
 
 use core::cell::Cell;
 
-use aui_calc::{Calc, CalcMsg, Op};
 use aui_core::{Anim, Easing, PixelTarget, Point, Px, Rect};
 use crate::paint::text_w;
 
@@ -43,6 +42,8 @@ mod tests_apple_ui;
 mod tests_store;
 #[cfg(all(test, feature = "calendar"))]
 mod tests_calendar;
+#[cfg(all(test, feature = "qalc"))]
+mod tests_qalc;
 
 pub use apps::{
     cmp_icons, sort_order, write_hms, EditorCli, EditorCliTabs, editor_cli_tab_title, EditorFileInfo, EditorPageRequest, EditorState, FileDir, FileEntry,
@@ -1171,11 +1172,6 @@ pub struct CtxMenu {
     pub sub: u8,
 }
 
-/// 计算器 16 键（4×4）的键面文字。
-pub const CALC_KEYS: [&str; 16] = [
-    "7", "8", "9", "÷", "4", "5", "6", "×", "1", "2", "3", "−", "C", "0", "=", "+",
-];
-
 /// 启动器 18 个入口名称（与 host-ui `launcher.slint` 同序）。
 pub const LAUNCHER_APPS: [&str; LAUNCHER_TILES] = [
     "文件",
@@ -1208,6 +1204,7 @@ pub const fn launcher_app(i: usize) -> Option<App> {
         4 => Some(App::Browser),
         5 => Some(App::Editor),
         6 => Some(App::Photos),
+        #[cfg(feature = "qalc")]
         7 => Some(App::Calculator),
         #[cfg(feature = "store")]
         13 => Some(App::Store),
@@ -1502,10 +1499,9 @@ pub struct Desktop {
     /// 本帧绘制时指针是否落在可点击控件（按钮/开关/下拉/分段/侧栏项等）上。
     /// 增量渲染每帧先清空，由控件绘制函数命中指针时置真。
     hover_clickable: Cell<bool>,
-    /// 计算器状态。
-    pub(crate) calc: Calc,
-    /// 计算器错误态。
-    pub(crate) calc_err: bool,
+    /// 计算器状态（Qalculate 风格独立 crate `aui-qalc`，ADR-868；feature = "qalc" 时可关闭/移除）。
+    #[cfg(feature = "qalc")]
+    pub(crate) calc: aui_qalc::Qalc,
     /// 终端会话状态（多 tab，ADR-821）。
     pub(crate) term: TermTabs,
     /// 文件管理器状态。
@@ -1892,7 +1888,7 @@ impl Desktop {
             rect(150, 70, 1000, 560), // Files（host-ui 默认打开）
             rect(400, 210, 520, 290), // Terminal（host-ui 默认打开）
             rect(140, 8, 1018, Self::settings_window_h()), // Settings（高度包住左侧菜单）
-            rect(420, 70, 300, 430),  // Calculator
+            rect(290, 40, 700, 640),  // Calculator（Qalculate 风格，ADR-868）
             rect(70, 8, 1140, 668),   // Editor（IntelliJ 新 UI 多窗格）
             rect(430, 214, 420, 300), // About
             rect(110, 60, 1060, 640), // Monitor（ADR-835：Argus 全页布局）
@@ -1962,8 +1958,8 @@ impl Desktop {
             ctx_anim: None,
             ptr: (w / 2, h / 2),
             hover_clickable: Cell::new(false),
-            calc: Calc::new(),
-            calc_err: false,
+            #[cfg(feature = "qalc")]
+            calc: aui_qalc::Qalc::new(),
             term: TermTabs::empty(),
             files: FilesState::EMPTY,
             monitor: MonitorState::new(),
@@ -2467,7 +2463,7 @@ impl Desktop {
             App::Files => (480, 300),
             App::Terminal => (300, 180),
             App::Settings => (860, Self::settings_window_h()),
-            App::Calculator => (232, 320),
+            App::Calculator => (560, 560),
             App::Editor => (520, 300),
             App::About => (320, 220),
             App::Monitor => (520, 320),
@@ -4643,30 +4639,7 @@ impl Desktop {
         settings_layout::button_rect(s.rows[1], "重建")
     }
 
-    // ---- 计算器几何 ----
-
-    pub(crate) fn calc_display_rect(&self) -> Rect {
-        let c = self.content_rect(App::Calculator);
-        rect(
-            c.origin.x.0 + 14,
-            c.origin.y.0 + 14,
-            c.w.0.saturating_sub(28),
-            86,
-        )
-    }
-
-    pub(crate) fn calc_key_rect(&self, idx: usize) -> Rect {
-        let c = self.content_rect(App::Calculator);
-        let x0 = c.origin.x.0 + 14;
-        let y0 = c.origin.y.0 + 14 + 86 + 10;
-        let aw = c.w.0.saturating_sub(28);
-        let ah = c.h.0.saturating_sub(14 + 86 + 10 + 14);
-        let kw = aw.saturating_sub(24) / 4;
-        let kh = ah.saturating_sub(24) / 4;
-        let col = (idx % 4) as u16;
-        let row = (idx / 4) as u16;
-        rect(x0 + col * (kw + 8), y0 + row * (kh + 8), kw, kh)
-    }
+    // ---- 计算器几何（Qalculate 风格布局由 aui-qalc 内部自算，ADR-868） ----
 
     // ---- 终端 / 编辑器 / 监视器 / 浏览器 / 图片几何 ----
 
@@ -8437,15 +8410,14 @@ App::Monitor => {
                     }
                     return None;
                 }
+                #[cfg(feature = "qalc")]
                 App::Calculator => {
-                    let mut i = 0usize;
-                    while i < 16 {
-                        let r = self.calc_key_rect(i);
-                        if rect_contains(r, x, y) {
-                            return Some(r);
-                        }
-                        i += 1;
-                    }
+                    let c = self.content_rect(App::Calculator);
+                    return self.calc.hover_rect(c, x, y);
+                }
+                #[cfg(not(feature = "qalc"))]
+                App::Calculator => {
+                    let _ = (x, y);
                     return None;
                 }
                 App::Photos => {
@@ -9984,6 +9956,10 @@ App::Monitor => {
             if self.focus == App::Calendar.index() as i8 && self.calendar.key(0x1B) {
                 return Update::one(self.content_rect(App::Calendar));
             }
+            #[cfg(feature = "qalc")]
+            if self.focus == App::Calculator.index() as i8 && self.calc.key(0x1B) {
+                return Update::one(self.content_rect(App::Calculator));
+            }
             if self.settings_ui.dd.open {
                 self.settings_ui.dd.open = false;
                 return Update::one(self.content_rect(App::Settings));
@@ -10217,11 +10193,13 @@ App::Monitor => {
                 }
             }
             App::Calculator => {
-                if let Some(msg) = calc_key_msg(key) {
-                    if self.calc_apply(msg) {
+                #[cfg(feature = "qalc")]
+                {
+                    if self.calc.key(key) {
                         return Update::one(self.content_rect(app));
                     }
                 }
+                let _ = key;
                 Update::none()
             }
             App::Photos => match key {
@@ -10251,6 +10229,13 @@ App::Monitor => {
         let Some(app) = self.focused_app() else {
             return Update::none();
         };
+        #[cfg(feature = "qalc")]
+        if app == App::Calculator {
+            if self.calc.handle_ui_key(k) {
+                return Update::one(self.content_rect(App::Calculator));
+            }
+            return Update::none();
+        }
         if app == App::Photos {
             let code = k & !(aui_editor::UI_SHIFT | aui_editor::UI_CTRL);
             return match code {
@@ -11629,21 +11614,7 @@ App::Monitor => {
             App::Editor => self.editor_app_click(x, y),
             App::Monitor => self.monitor_app_click(x, y),
             App::Settings => self.settings_click(x, y),
-            App::Calculator => {
-                let mut i = 0usize;
-                while i < 16 {
-                    if rect_contains(self.calc_key_rect(i), x, y) {
-                        if let Some(msg) = calc_key_msg_index(i) {
-                            if self.calc_apply(msg) {
-                                return Update::one(self.content_rect(app));
-                            }
-                        }
-                        return Update::none();
-                    }
-                    i += 1;
-                }
-                Update::none()
-            }
+            App::Calculator => self.calc_app_click(x, y),
             App::Photos => self.photos_app_click(x, y),
             App::Terminal => self.term_app_click(x, y),
             _ => Update::none(),
@@ -13037,66 +13008,20 @@ App::Monitor => {
         }
     }
 
-    fn calc_apply(&mut self, msg: CalcMsg) -> bool {
-        if self.calc_err {
-            match msg {
-                CalcMsg::Digit(d) => {
-                    self.calc = Calc::new();
-                    let _ = aui_calc::handle(&mut self.calc, CalcMsg::Digit(d));
-                    self.calc_err = false;
-                    return true;
-                }
-                CalcMsg::Clear => {
-                    self.calc = Calc::new();
-                    self.calc_err = false;
-                    return true;
-                }
-                _ => return false,
-            }
+    /// 计算器正文点击（ADR-868）：命中交给独立 crate `aui-qalc` 的 `Qalc::click`。
+    #[cfg(feature = "qalc")]
+    fn calc_app_click(&mut self, x: u16, y: u16) -> Update {
+        let c = self.content_rect(App::Calculator);
+        if self.calc.click(c, x, y) {
+            return Update::one(c);
         }
-        let ok = aui_calc::handle(&mut self.calc, msg);
-        if !ok {
-            self.calc_err = true;
-            return true;
-        }
-        true
+        Update::none()
     }
-}
 
-/// 计算器按键（键盘）→ 协议消息。
-pub(crate) fn calc_key_msg(key: u8) -> Option<CalcMsg> {
-    match key {
-        b'0'..=b'9' => Some(CalcMsg::Digit(key - b'0')),
-        b'+' => Some(CalcMsg::Op(Op::Add)),
-        b'-' => Some(CalcMsg::Op(Op::Sub)),
-        b'*' => Some(CalcMsg::Op(Op::Mul)),
-        b'/' => Some(CalcMsg::Op(Op::Div)),
-        b'c' | b'C' => Some(CalcMsg::Clear),
-        b'=' | 0x0D | 0x0A => Some(CalcMsg::Equals),
-        _ => None,
-    }
-}
-
-/// 计算器按键（界面 4×4 键盘下标）→ 协议消息。
-pub(crate) fn calc_key_msg_index(i: usize) -> Option<CalcMsg> {
-    match i {
-        0 => Some(CalcMsg::Digit(7)),
-        1 => Some(CalcMsg::Digit(8)),
-        2 => Some(CalcMsg::Digit(9)),
-        3 => Some(CalcMsg::Op(Op::Div)),
-        4 => Some(CalcMsg::Digit(4)),
-        5 => Some(CalcMsg::Digit(5)),
-        6 => Some(CalcMsg::Digit(6)),
-        7 => Some(CalcMsg::Op(Op::Mul)),
-        8 => Some(CalcMsg::Digit(1)),
-        9 => Some(CalcMsg::Digit(2)),
-        10 => Some(CalcMsg::Digit(3)),
-        11 => Some(CalcMsg::Op(Op::Sub)),
-        12 => Some(CalcMsg::Clear),
-        13 => Some(CalcMsg::Digit(0)),
-        14 => Some(CalcMsg::Equals),
-        15 => Some(CalcMsg::Op(Op::Add)),
-        _ => None,
+    #[cfg(not(feature = "qalc"))]
+    fn calc_app_click(&mut self, x: u16, y: u16) -> Update {
+        let _ = (x, y);
+        Update::none()
     }
 }
 

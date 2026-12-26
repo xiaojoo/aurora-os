@@ -1022,31 +1022,6 @@ fn push_mib<const N: usize>(buf: &mut [u8; N], n: &mut usize, bytes: u32) {
     push_bytes(buf, n, " MiB");
 }
 
-fn fmt_i64(mut v: i64, out: &mut [u8; 24]) -> &str {
-    let neg = v < 0;
-    let mut mag = if neg {
-        (-(v as i128)) as u128
-    } else {
-        v as u128
-    };
-    let mut i = 24usize;
-    loop {
-        i -= 1;
-        out[i] = b'0' + (mag % 10) as u8;
-        mag /= 10;
-        if mag == 0 || i == 0 {
-            break;
-        }
-    }
-    if neg && i > 0 {
-        i -= 1;
-        out[i] = b'-';
-    }
-    v = 0;
-    let _ = v;
-    core::str::from_utf8(&out[i..]).unwrap_or("")
-}
-
 // ---------------------------------------------------------------------------
 // 玻璃面板 / 阴影
 // ---------------------------------------------------------------------------
@@ -6077,79 +6052,216 @@ fn fmt_indexed(n: u32, out: &mut [u8; 32]) -> &str {
 }
 
 // ---------------------------------------------------------------------------
-// 计算器
+// 计算器（ADR-868）：独立 crate `aui-qalc`（Qalculate! GTK 风格）的绘制适配器
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "qalc")]
+fn qalc_palette(d: &Desktop) -> aui_qalc::Palette {
+    let ac = d.accent;
+    aui_qalc::Palette {
+        bg1: rgb(T_BG1),
+        bg2: rgb(T_BG2),
+        bg3: rgb(T_BG3),
+        line: rgb(T_LINE),
+        tx: rgb(T_TX),
+        tx2: rgb(T_TX2),
+        tx3: rgb(T_TX3),
+        accent: accent_rgba(ac),
+        accent_soft: accent_soft(ac),
+        accent_ink: rgb(accent_ink(ac)),
+        on_accent: on_accent(ac),
+        pop: rgb(0x0B_12_20),
+        pop_edge: rgb(T_LINE_FOCUS),
+        btn_hover: rgb(T_BTN_HOVER),
+        warn: rgb(T_WARN),
+    }
+}
+
+#[cfg(feature = "qalc")]
+fn qalc_fill<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_rect(t, r, color);
+    } else {
+        blend_rect(t, r, color);
+    }
+}
+
+#[cfg(feature = "qalc")]
+fn qalc_fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_round(t, r, rad, color);
+    } else {
+        blend_round(t, r, rad, color);
+    }
+}
+
+#[cfg(feature = "qalc")]
+#[allow(clippy::too_many_arguments)]
+fn qalc_text<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    s: &str,
+    color: u32,
+    scale: u16,
+    bold: bool,
+    align: aui_qalc::TextAlign,
+) {
+    if s.is_empty() || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    let weight = if bold {
+        FontWeight::SemiBold
+    } else {
+        FontWeight::Regular
+    };
+    let tw = text_w_weight(s, scale, weight);
+    let x = match align {
+        aui_qalc::TextAlign::Left => r.origin.x.0,
+        aui_qalc::TextAlign::Center => r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0.saturating_sub(tw) / 2),
+        aui_qalc::TextAlign::Right => r.origin.x.0.saturating_add(r.w.0.saturating_sub(tw)),
+    };
+    let y = text_vcenter_y(r.origin.y.0, r.h.0, s);
+    let max_x = r.origin.x.0.saturating_add(r.w.0);
+    draw_text_clipped_weight(t, x, y, s, color, scale, Some(max_x), weight);
+}
+
+#[cfg(feature = "qalc")]
+fn qalc_intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.origin.x.0.max(b.origin.x.0);
+    let y0 = a.origin.y.0.max(b.origin.y.0);
+    let x1 = a
+        .origin
+        .x
+        .0
+        .saturating_add(a.w.0)
+        .min(b.origin.x.0.saturating_add(b.w.0));
+    let y1 = a
+        .origin
+        .y
+        .0
+        .saturating_add(a.h.0)
+        .min(b.origin.y.0.saturating_add(b.h.0));
+    if x1 > x0 && y1 > y0 {
+        Some(rect(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "qalc")]
+struct QalcCanvas<'a, 't, T: PixelTarget> {
+    d: &'a Desktop,
+    t: &'t mut T,
+    clip: Option<Rect>,
+}
+
+#[cfg(feature = "qalc")]
+impl<T: PixelTarget> aui_qalc::CalcDraw for QalcCanvas<'_, '_, T> {
+    fn fill(&mut self, r: Rect, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            qalc_fill(&mut t, r, color);
+        } else {
+            qalc_fill(&mut *self.t, r, color);
+        }
+    }
+
+    fn fill_round(&mut self, r: Rect, radius: u16, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            qalc_fill_round(&mut t, r, radius, color);
+        } else {
+            qalc_fill_round(&mut *self.t, r, radius, color);
+        }
+    }
+
+    fn stroke_round(&mut self, r: Rect, radius: u16, thickness: u16, color: u32) {
+        let blend = (color >> 24) != 0xFF;
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            stroke_round(&mut t, r, radius, thickness, color, blend);
+        } else {
+            stroke_round(&mut *self.t, r, radius, thickness, color, blend);
+        }
+    }
+
+    fn text(
+        &mut self,
+        r: Rect,
+        s: &str,
+        color: u32,
+        scale: u16,
+        bold: bool,
+        align: aui_qalc::TextAlign,
+    ) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            qalc_text(&mut t, r, s, color, scale, bold, align);
+        } else {
+            qalc_text(&mut *self.t, r, s, color, scale, bold, align);
+        }
+    }
+
+    fn text_width(&self, s: &str, scale: u16, bold: bool) -> u16 {
+        let weight = if bold {
+            FontWeight::SemiBold
+        } else {
+            FontWeight::Regular
+        };
+        text_w_weight(s, scale, weight)
+    }
+
+    fn set_clip(&mut self, clip: Rect) {
+        self.clip = Some(clip);
+    }
+
+    fn clear_clip(&mut self) {
+        self.clip = None;
+    }
+
+    fn clickable(&mut self, r: Rect) {
+        let vis = match self.clip {
+            Some(c) => qalc_intersect(r, c),
+            None => Some(r),
+        };
+        if let Some(r) = vis {
+            self.d.note_window_clickable(App::Calculator, r);
+        }
+    }
+}
+
+#[cfg(feature = "qalc")]
+fn paint_calculator<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Calculator);
+    let pal = qalc_palette(d);
+    let mut canvas = QalcCanvas {
+        d,
+        t,
+        clip: None,
+    };
+    aui_qalc::paint(&mut canvas, &d.calc, c, d.ptr, &pal);
+}
+
+#[cfg(not(feature = "qalc"))]
 fn paint_calculator<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let c = d.content_rect(App::Calculator);
     fill_rect(t, c, C_BG2);
-    let disp = d.calc_display_rect();
-    let mut vb = [0u8; 24];
-    let val_s = if d.calc_err {
-        "错误"
-    } else {
-        fmt_i64(d.calc.display(), &mut vb)
-    };
-    let right = disp.origin.x.0 + disp.w.0 - 2;
-    draw_text_right(
-        t,
-        right,
-        disp.origin.y.0 + 60,
-        val_s,
-        if d.calc_err { C_WARN } else { C_TX },
-        2,
-    );
-    draw_text_right(t, right, disp.origin.y.0 + 22, "", C_TX3, 1);
-    let mut i = 0usize;
-    while i < 16 {
-        let r = d.calc_key_rect(i);
-        let label = CALC_KEYS[i];
-        let is_op = matches!(i, 3 | 7 | 11 | 15);
-        let is_eq = i == 14;
-        let is_clear = i == 12;
-        let hov = d.hover_is(r);
-        let pending = match label {
-            "÷" => d.calc.pending_op() == Some(aui_calc::Op::Div),
-            "×" => d.calc.pending_op() == Some(aui_calc::Op::Mul),
-            "−" => d.calc.pending_op() == Some(aui_calc::Op::Sub),
-            "+" => d.calc.pending_op() == Some(aui_calc::Op::Add),
-            _ => false,
-        };
-        let (bg, fg) = if is_eq {
-            (
-                if hov {
-                    rgb(ACCENT_DARKS[d.accent as usize % 4])
-                } else {
-                    accent_rgba(d.accent)
-                },
-                on_accent(d.accent),
-            )
-        } else if is_op {
-            if pending {
-                (accent_rgba(d.accent), on_accent(d.accent))
-            } else {
-                // 在 bg2 上先把 soft 混成不透明底，保持按键不透明。
-                let base = mix(T_BG2, accent_rgb(d.accent), 16);
-                (rgb(base), accent_ink(d.accent))
-            }
-        } else if is_clear {
-            (if hov { C_BTN_HOVER } else { C_BTN }, C_WARN)
-        } else {
-            (if hov { C_BG2 } else { C_BG3 }, C_TX)
-        };
-        fill_round(t, r, 12, bg);
-        let scale = 1u16;
-        let tw = text_w(label, scale);
-        draw_text(
-            t,
-            r.origin.x.0 + r.w.0.saturating_sub(tw) / 2,
-            r.origin.y.0 + r.h.0.saturating_sub(16) / 2,
-            label,
-            fg,
-            scale,
-        );
-        i += 1;
-    }
 }
 
 // ---------------------------------------------------------------------------
