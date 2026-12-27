@@ -28,6 +28,9 @@ crate.host-once = "host-once"
 # 与 `host-once` 同一个形状：`#[path]` 引内核那一份，9 条用例在 miri 下跑。
 crate.host-percpu = "host-percpu"
 
+# ADR-882：kernel/src/driver/ahci_geom.rs（AHCI 端口几何与 FIS 槽容量纯计算）的宿主影子。
+crate.host-ahci = "host-ahci"
+
 # ADR-760 第二十六片：`kernel/src/scratch.rs`（`Scratch<T>`）的宿主影子。
 # 三个影子 crate 里它最依赖 miri：`Once` 的错法是"发布了看不到"，`PerCpu` 的错法是
 # "布局没隔开"，而 `Scratch` 的错法是"两个线程各拿一份 `&mut T`"——在单线程与

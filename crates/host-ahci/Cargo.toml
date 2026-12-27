@@ -1,0 +1,16 @@
+[package]
+name = "host-ahci"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+# ADR-882：AHCI 端口几何与接收 FIS 槽位容量纯计算的宿主测试台。
+# 与 host-percpu 同形：src/lib.rs 用 #[path] 原样引入 kernel/src/driver/ahci_geom.rs，
+# 不做第二份实现，miri 与普通测试检查的都是内核正在编译的那段代码。
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

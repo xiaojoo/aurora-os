@@ -7,7 +7,7 @@
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "urn:aurora:spdx:99d2403e3874ee8e43fe16e9312c41d85ce04ee3ed4f150e1a0a18d518783be5",
+  "documentNamespace": "urn:aurora:spdx:7437d70ac7703018775189c2297fd2ea34352203add29f61774259ea90e36dc0",
   "name": "Aurora OS SBOM",
   "packages": [
     {
@@ -599,6 +599,16 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "getrandom",
       "versionInfo": "0.4.3"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-host-ahci",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "workspace",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "name": "host-ahci",
+      "versionInfo": "0.1.0"
     },
     {
       "SPDXID": "SPDXRef-Package-host-aurorafs",

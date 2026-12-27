@@ -546,7 +546,7 @@ fn t_ahci_claim() -> bool {
     let ports_agree =
         i.ports == i.cap_ports && u8::try_from(pi_now.count_ones()) == Ok(i.ports) && pi_now == i.pi;
     let version_ok = (i.vs >> 16) >= 1;
-    let space_ok = ahci::PORTS_BASE as u64 + ahci::PORT_STRIDE as u64 * u64::from(i.ports) <= i.size;
+    let space_ok = ahci::PORTS_BASE as u64 + ahci::PORT_STRIDE as u64 * u64::from(crate::driver::ahci_geom::port_span_of(i.pi)) <= i.size;
     let started_all = if boot_guard::optional_devices_allowed() {
         e.n == usize::from(i.ports)
     } else {
@@ -640,6 +640,109 @@ fn t_ahci_claim() -> bool {
     ok
 }
 ktest!(KT_AHCI, t_ahci_claim);
+
+/// ADR-882：端口几何与接收 FIS 槽位容量模型（合成矩阵 + 真机 PI 槽区间无重叠核对）。
+///
+/// 用例自足：合成部分不依赖任何前序用例认领硬件；真实硬件部分在 AHCI 存在时核对
+/// `Info.pi` 与纯函数重算一致，并逐口检查槽区间对齐、不重叠且严格位于 `[OFF_RXFIS, OFF_DATA)`。
+fn t_ahci_port_geometry() -> bool {
+    use crate::driver::ahci_geom as g;
+    const VS: u32 = 0x0001_0300;
+    let slots = ((ahci::OFF_DATA - ahci::OFF_RXFIS) / ahci::RX_BYTES) as u32;
+    let mut ok = true;
+
+    // ① QEMU 连续 6 口与 VMware 30 口在架构上限 32 下都应通过
+    match g::validate(0x3F, 6, VS, 0x2000, ahci::OFF_RXFIS, slots, g::MAX_AHCI_PORTS as u32) {
+        Ok(geo) => {
+            if geo.port_span != 6 || geo.pi_ones != 6 {
+                ok = false;
+            }
+        }
+        Err(_) => ok = false,
+    }
+    let vm_pi = (1u32 << 30) - 1;
+    match g::validate(vm_pi, 30, VS, 0x2000, ahci::OFF_RXFIS, slots, g::MAX_AHCI_PORTS as u32) {
+        Ok(geo) => {
+            if geo.port_span != 30 || geo.rx_end_off > ahci::OFF_DATA {
+                ok = false;
+            }
+        }
+        Err(_) => ok = false,
+    }
+
+    // ② 稀疏位图：popcount=2 但最高端口号 29（span=30），MMIO need 必须按 span 算
+    let sparse = (1u32 << 0) | (1u32 << 29);
+    match g::validate(sparse, 2, VS, 0x1100, ahci::OFF_RXFIS, slots, 32) {
+        Ok(geo) => {
+            let want_need = ahci::PORTS_BASE as u64 + ahci::PORT_STRIDE as u64 * 30;
+            if geo.abar_need != want_need || geo.port_span != 30 || geo.pi_ones != 2 {
+                ok = false;
+            }
+        }
+        Err(_) => ok = false,
+    }
+
+    // ③ 合成负样本格：超限端口数、FIS 槽跨度越界、BAR 差一字节都必须被对应判据拒
+    if g::validate(vm_pi, 30, VS, 0x2000, ahci::OFF_RXFIS, slots, 16)
+        != Err(g::PortGeomError::TooManyPorts { count: 30, limit: 16 })
+    {
+        ok = false;
+    }
+    if g::validate(1u32 << 15, 1, VS, 0x2000, ahci::OFF_RXFIS, 8, 32)
+        != Err(g::PortGeomError::FisSlotsExceeded { span: 16, slots: 8 })
+    {
+        ok = false;
+    }
+    let exact_need = ahci::PORTS_BASE as u64 + ahci::PORT_STRIDE as u64 * 6;
+    if g::validate(0x3F, 6, VS, exact_need - 1, ahci::OFF_RXFIS, slots, 32).is_ok() {
+        ok = false;
+    }
+    if g::validate(0x3F, 5, VS, 0x2000, ahci::OFF_RXFIS, slots, 32)
+        != Err(g::PortGeomError::PortsDisagree { pi: 0x3F, cap_ports: 5 })
+    {
+        ok = false;
+    }
+
+    // ④ 真实硬件（存在 AHCI 时）：重算几何 + 槽区间两两不重叠、全在 FIS 区内且 256 对齐
+    let mut hw_checked = 0u32;
+    let mut slots_seen = 0u32;
+    if let Ok(i) = ahci::init() {
+        hw_checked = 1;
+        match g::validate(i.pi, u32::from(i.cap_ports), i.vs, i.size, ahci::OFF_RXFIS, slots, g::MAX_AHCI_PORTS as u32) {
+            Ok(geo) => {
+                if geo.pi_ones != u32::from(i.ports) || geo.rx_end_off > ahci::OFF_DATA {
+                    ok = false;
+                }
+                let mut prev_end = ahci::OFF_RXFIS;
+                let mut n = 0u32;
+                for num in 0..32u8 {
+                    if i.pi & (1u32 << num) == 0 {
+                        continue;
+                    }
+                    let start = ahci::OFF_RXFIS + g::slot_rel_offset(u32::from(num), ahci::RX_BYTES);
+                    let end = start + ahci::RX_BYTES;
+                    if start < prev_end || start < ahci::OFF_RXFIS || end > ahci::OFF_DATA || start % 256 != 0 {
+                        ok = false;
+                    }
+                    prev_end = end;
+                    n += 1;
+                }
+                slots_seen = n;
+                if n != geo.pi_ones {
+                    ok = false;
+                }
+            }
+            Err(_) => ok = false,
+        }
+    }
+
+    crate::log_info!(
+        "ahci-geom: slots={} pi_ones=30(span30)/span32 hw_checked={} slots_seen={} ok={}",
+        slots, hw_checked, slots_seen, ok
+    );
+    ok
+}
+ktest!(KT_AHCI_PORT_GEOM, t_ahci_port_geometry);
 
 /// M5-b③：第一条真 DMA 读。判据的落点是**内容**，不是寄存器。
 ///

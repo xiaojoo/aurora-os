@@ -593,6 +593,8 @@ pub fn mmio_gen_at(slot: u16) -> Option<u32> {
 // `ahci` 与 `virtio` 放进 driver 域。注意这**不改变依赖边**：登记表里
 // ahci / virtio 本来就与 driver 同属一个逻辑模块，所以环 A 与棘轮基线一格不动。
 pub(crate) mod ahci;
+/// ADR-882：AHCI 端口几何与接收 FIS 槽位容量纯计算（零 unsafe、不碰寄存器）。
+pub(crate) mod ahci_geom;
 /// ADR-364：QEMU fw_cfg 最小驱动（只做 ramfb 需要的那三件事）。
 pub(crate) mod fw_cfg;
 pub(crate) mod virtio;

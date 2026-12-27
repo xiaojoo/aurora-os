@@ -798,3 +798,13 @@ not_usize_because = "频率是 u64：现代 CPU 的 TSC 频率已到 GHz 量级�
 reason = "TSC 频率的**合法值上界**（防呆，不是分配依据）。8 GHz 是当前商用 CPU 的两倍余量。真正的频率来自运行时探测；超过这个上界说明探测结果荒谬（比如 CPUID 坏），要拒绝而不是拿去算时间。"
 is_tradeoff = true
 cost = "无（只是一个比较常量）"
+
+
+[[const]]
+kernel_const = "MAX_AHCI_PORTS"
+value = 32
+section = "driver"
+linux_source = "Linux drivers/ata/ahci.h: #define AHCI_MAX_PORTS 32；AHCI 1.3.1 §3.1.5 PI（Ports Implemented）为 32 位寄存器"
+reason = "AHCI 规范 PI 寄存器宽度固定 32 位，端口数上限由硬件接口位宽决定，不是开发机拍值；FIS 槽容量另由 OFF_DATA-OFF_RXFIS 推导，两者分开校验"
+is_tradeoff = false
+cost = "常量本体零静态内存；枚举 ports 数组 [Port; 32] 每槽 72 B 共约 2.3 KiB 栈帧（既有，不随容量新增栈分配）"

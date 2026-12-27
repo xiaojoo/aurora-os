@@ -1123,6 +1123,25 @@
       "version": "0.4.3"
     },
     {
+      "bom-ref": "pkg:generic/host-ahci@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "host-ahci",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:generic/host-aurorafs@0.1.0",
       "externalReferences": [
         {
@@ -2024,7 +2043,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:99d2403e-3874-5e8e-83fe-16e9312c41d8",
+  "serialNumber": "urn:uuid:7437d70a-c770-5018-b751-89c2297fd2ea",
   "specVersion": "1.6",
   "version": 1
 }

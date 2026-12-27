@@ -827,7 +827,10 @@ fn block_err(e: AhciError) -> BlockError {
         AhciError::Quarantined => BlockError::Quarantined,
         AhciError::TooBig(_) | AhciError::Denied(_) => BlockError::Refused,
         AhciError::PhysAbove4G(_) | AhciError::VersionTooOld(_) => BlockError::NoDevice,
-        AhciError::PortsDisagree { .. } | AhciError::RegionTooSmall { .. } | AhciError::TooManyPorts(_) => {
+        AhciError::PortsDisagree { .. }
+        | AhciError::RegionTooSmall { .. }
+        | AhciError::TooManyPorts(_)
+        | AhciError::FisSlotsExceeded { .. } => {
             BlockError::NoDevice
         }
     }

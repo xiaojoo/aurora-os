@@ -52,6 +52,8 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             "aui-music",
             # ADR-881：ClamAV 风格安全中心包 `aui-security`（22 条模型/UI 用例）。
             "aui-security",
+            # ADR-882：AHCI 端口几何与 FIS 槽位容量纯计算宿主影子。
+            "host-ahci",
 
             # ADR-879：C10 Core ELF64 构图与 C11 信号 ABI 纯值层宿主测试。
             "host-sigcore", "aurora-user-runtime")

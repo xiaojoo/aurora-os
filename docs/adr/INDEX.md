@@ -4,7 +4,7 @@
 > 状态列照抄各 ADR 头部第一行「状态：…」；「未标注」= 文件头 20 行内没有该行，不代表没有裁决。
 > 语义以 ADR 正文为准；本表不做解释。
 
-共 848 份。
+共 849 份。
 
 | 编号 | 标题 | 状态 | 文件 |
 |---|---|---|---|
@@ -845,7 +845,7 @@
 | 868 | ADR-868：参考 Qalculate! GTK 重做独立可插拔计算器 `aui-qalc` | 已采纳（2026-12-27，用户要求「参考这个项目，把计算器也重新实现 https://github.com/Qalculate/qalculate-gtk.git」） | [ADR-868-参考Qalculate-GTK实现独立可插拔计算器.md](ADR-868-参考Qalculate-GTK实现独立可插拔计算器.md) |
 | 869 | ADR-869：阶段 C 第一片——Linux 信号默认动作表、不可捕获语义与信号状态清理 | 提议（草案，2026-12-27；阶段 C 第一片 C1 已实施并实测，阶段 C 余项未做） | [ADR-869-阶段C第一片-信号默认动作表与不可捕获语义.md](ADR-869-阶段C第一片-信号默认动作表与不可捕获语义.md) |
 | 870 | ADR-870：阶段 C 第二片——18/29 `kill` 走 SIGKILL 与阻塞任务唤醒 | 提议（草案，2026-12-27；阶段 C 第二片 C2 已实施并实测，阶段 C 余项未做） | [ADR-870-阶段C第二片-kill走信号与阻塞唤醒.md](ADR-870-阶段C第二片-kill走信号与阻塞唤醒.md) |
-| 871 | ADR-871：参考 RustMusic Desktop 实现独立可插拔音乐播放器 `aui-music` | 已采纳（2026-12-27，用户要求「参考这个项目实现一个音乐播放器；https://github.com/larevuegeek/rustmusic-desktop.git 按这个优先级进行」） | [ADR-871-参考RustMusic实现独立可插拔音乐播放器.md](ADR-871-参考RustMusic实现独立可插拔音乐播放器.md) |
+| 871 | ADR-871：参考 RustMusic Desktop 在 Aurora OS 上重做独立可插拔音乐播放器 `aui-music` | 已采纳（2026-12-27，用户要求「参考 https://github.com/larevuegeek/rustmusic-desktop.git 实现一个音乐播放器；做成一个单独的文件夹，像 Windows 软件安装/卸载一样可以完全清除」，并纠正「是在 aurora-os 系统上更改原来的音乐」） | [ADR-871-参考RustMusic-Desktop实现独立可插拔音乐播放器aui-music.md](ADR-871-参考RustMusic-Desktop实现独立可插拔音乐播放器aui-music.md) |
 | 872 | ADR-872：阶段 C 第三片——EINTR 与普通信号唤醒阻塞等待 | 提议（草案，2026-12-27；阶段 C 第三片 C3 已实施并实测，阶段 C 余项未做） | [ADR-872-阶段C第三片-EINTR与普通信号唤醒阻塞.md](ADR-872-阶段C第三片-EINTR与普通信号唤醒阻塞.md) |
 | 873 | ADR-873：阶段 C 第四片——SIGCHLD 子进程收工通知 | 提议（草案，2026-12-27；阶段 C 第四片 C4 已实施并实测，阶段 C 余项未做） | [ADR-873-阶段C第四片-SIGCHLD子进程收工通知.md](ADR-873-阶段C第四片-SIGCHLD子进程收工通知.md) |
 | 874 | ADR-874：阶段 C 第五片——handler-active 时 SIGKILL 立即终止 | 提议（草案，2026-12-27；阶段 C 第五片 C5 已实施并实测，阶段 C 余项未做） | [ADR-874-阶段C第五片-handler-active时SIGKILL立即终止.md](ADR-874-阶段C第五片-handler-active时SIGKILL立即终止.md) |
@@ -856,3 +856,4 @@
 | 879 | ADR-879：阶段 C 第十片（C10）Core 文件的 ELF64 生成、写卷与 CLD_DUMPED | 已采纳（2026-12-27，C10 Core 计划 / ADR-879） | [ADR-879-阶段C第十片-Core文件的ELF64生成与CLD_DUMPED.md](ADR-879-阶段C第十片-Core文件的ELF64生成与CLD_DUMPED.md) |
 | 880 | ADR-880: Linux 同形 rt 信号 ABI（rt_sigaction=101/rt_sigprocmask=102/rt_sigreturn=103）与 rt_sigframe | 已采纳（2026-12-27，阶段 C 路线 C11 / 使用者计划拍板 101/102/103） | [ADR-880-阶段C第十一片-Linux同形信号ABI与rt_sigreturn.md](ADR-880-阶段C第十一片-Linux同形信号ABI与rt_sigreturn.md) |
 | 881 | ADR-881：参考 ClamAV 重做独立可插拔安全中心 `aui-security`，并在软件中心实现运行期卸载/重装 | 已采纳（2026-12-27，用户要求「参考一下这个杀毒软件，改下当前 安全中心 https://github.com/Cisco-Talos/clamav.git；也新建一个文件夹，可以完全卸载、安装」） | [ADR-881-参考ClamAV重做独立可插拔安全中心aui-security与软件中心运行期卸载重装.md](ADR-881-参考ClamAV重做独立可插拔安全中心aui-security与软件中心运行期卸载重装.md) |
+| 882 | ADR-882：AHCI 端口几何校验与接收 FIS 槽位容量模型修正 | 已采纳（2026-12-28，使用者批准「按主流做法、不使用最省事方式」并授权起草后直接编码；实测验收读数见文末「实测验收结果」） | [ADR-882-AHCI端口几何校验与FIS槽位容量模型修正.md](ADR-882-AHCI端口几何校验与FIS槽位容量模型修正.md) |

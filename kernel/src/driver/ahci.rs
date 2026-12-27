@@ -25,6 +25,7 @@ use crate::acpi::Madt;
 use crate::arch::x86_64::apic;
 use crate::driver::{DmaHandle, DriverCtx, DriverError, IrqHandle, MmioHandle};
 use crate::irq::Msg;
+use crate::driver::ahci_geom;
 use crate::once::Once;
 use crate::mm::{self, ModuleId};
 use crate::pci;
@@ -124,7 +125,15 @@ const OFF_CLIST: u64 = 0x0000; // 命令列表：32 条表头 × 32 字节 = 102
 const OFF_CTBL: u64 = 0x01000; // 命令表（CFIS 在 +0x00，PRDT 在 +0x80）
 pub const RX_BYTES: u64 = 0x100; // 规范要求每端口**各自**一条 256 字节的接收 FIS 区
 pub const OFF_RXFIS: u64 = 0x02000; // 到 0x05FFF ⇒ 16 KiB = 64 个端口的槽位
-const OFF_DATA: u64 = 0x06000; // 数据缓冲：256 KiB − 24 KiB = 232 KiB
+pub const OFF_DATA: u64 = 0x06000; // 数据缓冲：256 KiB − 24 KiB = 232 KiB
+/// 接收 FIS 区的真实槽容量：16 KiB ÷ 256 B = 64 槽（不是一页 4 KiB 的 16 槽，ADR-882）。
+const FIS_SLOTS: u32 = ((OFF_DATA - OFF_RXFIS) / RX_BYTES) as u32;
+
+// 纯几何模块的规范常量与本地布局常量编译期锁一致，防止两处漂移（ADR-882）。
+const _: () = assert!(PORTS_BASE as u64 == ahci_geom::SPEC_PORTS_BASE);
+const _: () = assert!(PORT_STRIDE as u64 == ahci_geom::SPEC_PORT_STRIDE);
+const _: () = assert!(RX_BYTES == ahci_geom::SPEC_RX_BYTES);
+const _: () = assert!(FIS_SLOTS >= ahci_geom::MAX_AHCI_PORTS as u32);
 const CTBL_CFIS: u64 = 0x00; // 命令表里 CFIS 的起点（§4.2.3 图 13）
 const CTBL_PRDT: u64 = 0x80;
 const HDW0: u64 = 0x00; // bits[4:0] CFL、bit6 W、bits[15:12] PMP、bits[31:16] PRDTL
@@ -167,9 +176,11 @@ pub enum AhciError {
     PortsDisagree { pi: u32, cap_ports: u8 },
     /// ABAR 尺寸装不下 `PI` 说的那些端口
     RegionTooSmall { need: u64, have: u64 },
-    /// 实现的端口数超过接收 FIS 区的容量（每端口 256 字节 × 16 格 = 一页）。
+    /// `PI` 置位端口数超过架构端口上限（`MAX_AHCI_PORTS = 32`）。
     /// 这是一条**容量**判据，不是"多出来的端口悄悄看不见"
     TooManyPorts(u8),
+    /// 最高置位端口号对应的 FIS 槽索引超出当前 DMA 环接收 FIS 区槽容量（ADR-882）。
+    FisSlotsExceeded { span: u8, slots: u8 },
     /// 环形结构的物理地址到了 4 GiB 之外，而两张基址表只写了低 32 位
     PhysAbove4G(u64),
     /// 停端口时 `CR`/`FR` 不落
@@ -852,6 +863,23 @@ fn port_off(num: u8, reg: usize) -> usize {
     PORTS_BASE + PORT_STRIDE * usize::from(num) + reg
 }
 
+fn port_geom_to_ahci(e: ahci_geom::PortGeomError) -> AhciError {
+    use ahci_geom::PortGeomError as G;
+    match e {
+        G::PortsDisagree { pi, cap_ports } => AhciError::PortsDisagree {
+            pi,
+            cap_ports: cap_ports.min(u32::from(u8::MAX)) as u8,
+        },
+        G::VersionTooOld(vs) => AhciError::VersionTooOld(vs),
+        G::TooManyPorts { count, .. } => AhciError::TooManyPorts(count.min(u32::from(u8::MAX)) as u8),
+        G::FisSlotsExceeded { span, slots } => AhciError::FisSlotsExceeded {
+            span: span.min(u32::from(u8::MAX)) as u8,
+            slots: slots.min(u32::from(u8::MAX)) as u8,
+        },
+        G::BarTooSmall { need, have } => AhciError::RegionTooSmall { need, have },
+    }
+}
+
 /// 有界自旋等一个条件成立。`ms` 按实测 TSC 频率换算周期；取不到频率就按 4 GHz 估一个
 /// **上界**（宁可多等也要有界）。返回"有没有等到"，绝不无限循环。
 fn wait_ms(f: impl Fn() -> bool, ms: u64) -> bool {
@@ -1369,23 +1397,21 @@ pub fn init() -> Result<Info, AhciError> {
 
     let cap = read(REG_CAP);
     let (pi, vs) = (read(REG_PI), read(REG_VS));
-    let pi_ones = pi.count_ones();
     let cap_ports = (cap & CAP_NP) + 1;
-    // 两条独立来源必须数到同一个端口数：`PI` 是位图、`CAP.NP` 是 0 基计数
-    if pi_ones == 0 || pi_ones != cap_ports {
-        return Err(AhciError::PortsDisagree { pi, cap_ports: cap_ports as u8 });
-    }
-    // 端口块基址 0x100 只适用于 1.0 及以后（0.9x 是 0x400）：主版本号由 `REG_VS` 供
-    if (vs >> 16) < 1 {
-        return Err(AhciError::VersionTooOld(vs));
-    }
-    let need = PORTS_BASE as u64 + PORT_STRIDE as u64 * u64::from(pi_ones);
-    if need > size {
-        return Err(AhciError::RegionTooSmall { need, have: size });
-    }
-    if pi_ones > (mm::PAGE as u32 / RX_BYTES as u32) {
-        return Err(AhciError::TooManyPorts(pi_ones as u8));
-    }
+    // ADR-882：端口几何统一走纯函数校验（PI 置位数=CAP.NP+1、VS 主版本、架构端口上限 32、
+    // 位图跨度对 MMIO 边界与 FIS 槽界）；FIS 槽容量取真实 FIS 区跨度 OFF_DATA-OFF_RXFIS（64 槽），
+    // 不再拿一页 mm::PAGE（16 槽）误判 30 端口的控制器。
+    let geom = ahci_geom::validate(
+        pi,
+        cap_ports,
+        vs,
+        size,
+        OFF_RXFIS,
+        FIS_SLOTS,
+        ahci_geom::MAX_AHCI_PORTS as u32,
+    )
+    .map_err(port_geom_to_ahci)?;
+    let pi_ones = geom.pi_ones;
 
     // 环形结构先建好：复用的哨兵值要写进 `PxCLB`，那需要一个真实的总线地址。
     // 一页页框 + UC 别名由 `alloc_dma` 做（连续物理内存按 2 的幂，所以 `len` 就是
@@ -1479,7 +1505,7 @@ pub fn init() -> Result<Info, AhciError> {
 /// 第 `num` 号端口的接收 FIS 区偏移。**每端口一格**：所有端口共用一格的话，
 /// 后起的那个会把前一个的 D2H 盖掉，"这条端口有没有设备"就变成"最后起的那个口有没有"。
 fn rx_off(num: u8) -> u64 {
-    OFF_RXFIS + RX_BYTES * u64::from(num)
+    OFF_RXFIS + ahci_geom::slot_rel_offset(u32::from(num), RX_BYTES)
 }
 
 /// 引导盘挂在哪个口：**LBA 1 写着 `EFI PART` 的那块盘**，不是记死的端口号。
