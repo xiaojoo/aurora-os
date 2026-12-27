@@ -44216,3 +44216,30 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
   - Miri（`MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test --locked -p aui-security`）：**22 passed / 0 failed**（`rc=0`）；CI `s1.yml` 的 `cargo test` 与 Miri 包清单、`crates.toml` 均已同步加 `aui-security`。
   - 官方 `aurora.do_check`（含 `check-assembly-fresh`、`check-crates`、`check-unsafe`、`check-sbom`、`check-baseline-packages`、`check-nofloat` 等 56 道）：**56/56 通过（`rc=0`）**，`nofloat` 逐函数 1067 个命中不变（4 命中、1 豁免）。`docs/BASELINE.md` `host_tests` 由 1683 更新为 **1711**（`--list` 机器精确计数，包数 34→**35**），`baseline-snapshot.json` 用官方 `--write` 重生成且 `--check` 通过；SBOM 三件套官方生成/转换且 `check_sbom`/`check_sbom_formats` 均返回 `[]`。
   - 未做/未验证：本轮未跑完整 130 行 `aurora.py test` 判定表（移植只触及桌面/商店/AUI 宿主 crate 与引导栈页数，已实测默认 ktests、桌面启动与 56 道门禁）；真机桌面点击验收未跑。安全中心仍是 ClamAV 概念原型（不接 libclamav、不扫真实磁盘字节、不联网更新特征库），已在 ADR 与界面声明，不夸大能力。
+
+## GUI/桌面交互改进整理合入 main（桌面右键二级菜单/图标交互、终端与编辑器主题、tab 与三点规格统一，2026-12-28）
+
+本轮把 `wip/main-7d247e37-dirty` 共享工作区中属于 **GUI/桌面交互改进组** 的未提交改动，按函数/代码块级精确摘取到基于 `main`（`44b1a2f3`）的独立干净 worktree（`feat/gui-interaction`）合入。`lib.rs`/`paint.rs` 逐 hunk 剔除了混入的音乐平行稿 A（`MusicOverlayDrag`、`music_mini_*`、桌面歌词覆盖层、`ScissorTarget` 等——`main` 已有正式合入的 ADR-871 音乐播放器）与另一份安全中心草稿（保留 `main` 已合入的 ADR-881 安全中心代码逐字不动）；旧 staged 内核信号稿 C（与 `main` 已验证的 ADR-870~880 信号链冲突的回退稿）整组排除，未碰 `kernel/src/memory/mm.rs`（保持 64 页 guard 栈）。
+
+### 纳入内容
+
+- **桌面右键「查看 / 排序方式」二级 flyout 与刷新重排**（`ADR-845` 2026-12-27 补记）：`CTX_H` 301→292，主菜单 9 项顺序改为 查看/排序方式/刷新/新建文件夹/新建文本文档/在此处打开终端/整理图标/显示设置/个性化，`DESKTOP_CTX_SEPS=[2,4,5]` 动态分隔；`DESK_SUB_VIEW=7`/`DESK_SUB_SORT=8` 与监视器 `MON_SUB_*` 隔离，通用化 `ctx_flyout_rect`/`ctx_sub_item_*`（越界左翻、父项顶边对齐）。原子功能把「查看」flyout 扩为 6 项（含自动排列/网格对齐/显示图标三开关）。
+- **桌面图标自由拖动与后续打磨**（`ADR-845` 补记 + 2026-12-28 汇总补记）：`icon_pos` 运行态自由落点、4px `ICON_DRAG_SLOP`、工作区边界夹紧、网格对齐吸附与重叠「用底部程序打开」（`icon_open_with_label`）/间隙插入线顺延重排、半透明拖动幽灵与插入提示（`paint_icon_drag_*`）、排序/大小/整理清自由位置而刷新保留、倒序命中与局部脏区精确重绘、悬停去白框并最终取消悬停背景色；内核 `kernel/src/main.rs` 点击 drain 后补 `click_handled && !left` 的非按下 `on_pointer_move` 兜底抬起沿。
+- **编辑器浅色/深色主题与白色终端、独立终端主题设置**（`ADR-814` §37–§38）：`EdPalette`/`ED_LIGHT`/`ED_DARK`（VS Code Dark+ 近黑色阶）与 `edpal(d)` 全编辑器换色，修复深色 TODO 面板左列表硬编码白底；查看菜单新增 `EdSubmenu::Theme`（`浅色 / 深色`）；`T_TERM_BG` 改白底，`TermPalette`/`TERM_LIGHT`/`TERM_DARK`/`termpal(d)` 支持 `term_theme` 切换，终端右键菜单扩为 7 项新增「设置」弹窗（`term_settings_open` 内容区模态）。
+- **窗口三点、终端 tab 内边距/hover/`+` 按钮规格统一**（`ADR-814` 补记、`ADR-834` 三段补记）：`WINDOW_DOT_AREA=72`，`TERM_TAB_DOT_LEFT=WINDOW_DOT_LEFT-1`、`TERM_TAB_LEFT=71`、`ED_MENU_DOT_AREA=crate::TERM_TAB_LEFT`，终端/编辑器圆点统一 12px 直径/20px 步长；`term_tab_slot_w` 向上取整分摊余数；tab 图标左留白 8px、图标-标题间隙 4px、X 视觉右留白 8px 与 `draw_text_ellipsis` 省略号；关闭 X hover 框放大到 18×18（`TERM_TAB_CLOSE_HOVER`/`TERM_TAB_CLOSE_RADIUS`）；新建 tab `+` 按钮压为 26×24 不超 tab 顶缘。
+
+### 实测读数（本轮独立干净树，WSL2 Linux 工具链 / KVM）
+
+- `cargo test --locked --offline -p aui-desktop`：**235 passed / 0 failed**（含 `main` 原有 `tests_music` / `tests_security` 全绿）；`cargo test --locked --offline -p aui-desktop --no-default-features`：**210 passed / 0 failed**。
+- 特性组合：`cargo check --locked --offline -p aui-desktop --all-targets --no-default-features --features <X>` 对 `store`/`music`/`security`/`calendar`/`qalc` 五个单开组合全部通过。
+- 基线与门禁：`docs/BASELINE.md` `host_tests` **1711→1727**（`aui-desktop` 219→235），包数 35 与 SBOM 包集合不变；`gen_baseline_snapshot.py --write` + `--check` → `baseline ok: tests=1727 fuzz=6 checks=56`；`gen_adr_index.py` 仍为 848 份 ADR、`INDEX.md` 零改动（不新建 ADR 编号）。`aurora.do_build([])` + `aurora.do_check(elf)` → **56/56 ok，退出码 0**。默认构建 `aui-desktop` 有 2 条 dead_code 警告（`icon_box_rect`、`mon_sub_item_at` 非测试代码已无调用点、测试仍引用，未改语义保持原样）。
+- QEMU 桌面冒烟（`desktop-ui,ps2-kbd`，KVM）：`aurora.do_run` 45s 到时返回 `('HANG', -1)`（常驻交互桌面不自行退出，属该调用方式预期）；串口 `boot-ok` 1 条、`desktop-ui: ready` 1 条、`boot stack: 换到带 guard 的栈 pages=64`，`panic`/`#DF`/`EXCEPTION`/`unexpected vector` 均为 0。
+- 取证环境注记：新建 linked worktree 在本机解析到系统 `core.autocrlf=true`，直接 checkout 的工作区文件会带 CRLF 导致 WSL 下 `check-sbom-formats` 按字节比较误红；验证树改用 `git -c core.autocrlf=false -c core.eol=lf archive` 原样导出 blob 后覆盖 LF 改动文件复测通过（未改任何仓库配置）。
+
+### 未做与未验证边界
+
+- 主题（编辑器/终端）与桌面图标自由位置/排序键均仅本次运行态生效、不落盘；终端与编辑器主题独立切换（终端默认白、编辑器默认浅色）。
+- 4-tab 默认宽度下标题省略为 `aurora...` 属 ADR-834 有意行为；更窄窗口/更多 tab 未逐一验证；3-tab 关闭 hover 未单独实拍。
+- 本轮在合并后的干净树上未重跑交互实拍截图（像素行为由 `tests.rs` 235 条宿主用例断言覆盖，QEMU 做了启动冒烟）；未跑完整 `aurora.py test` 判定矩阵、Miri、600s fuzz 与真机 M7。
+- AOCI：本会话 AOCI MCP 工具未挂载；`mm.rs`（index 受管业务文件）未改动，observe 范围指纹未重写（如实记录「索引未更新」）。原 `H:/aurora-os` 工作区里未选中的音乐平行稿、旧信号稿及安全草稿保持原样未动。
+

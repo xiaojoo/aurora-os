@@ -12,8 +12,8 @@ use crate::{rect, rect_contains, Desktop};
 
 /// 编辑器顶部菜单栏高度（openidea `.menuTitle` 28px + 上下 1px，VS Code 同高）。
 pub(crate) const ED_MENUBAR_H: u16 = 30;
-/// 窗口三点并入菜单栏左端后占用的区域宽度（圆点 6..42，菜单从 46 起）。
-pub(crate) const ED_MENU_DOT_AREA: u16 = 46;
+/// 窗口三点并入菜单栏左端后占用的区域宽度（内容坐标 11..71：圆点 11..63 + 8px 间隙，菜单从 71 起）。
+pub(crate) const ED_MENU_DOT_AREA: u16 = crate::TERM_TAB_LEFT;
 /// 菜单栏按钮高度（openidea `.menuTitle` 28px，留 3px 上下留白时为 24px 紧凑视觉）。
 pub(crate) const ED_MENU_BTN_H: u16 = 24;
 const ED_MENU_BTN_PAD: u16 = 8;
@@ -47,6 +47,8 @@ pub(crate) const ED_MENU_LABELS: [&str; ED_MENU_COUNT] = [
 pub(crate) enum EdSubmenu {
     /// 查看 › 语言模式（9 种语法高亮）。
     Language,
+    /// 查看 › 主题（浅色 / 深色）。
+    Theme,
 }
 
 /// 菜单动作（也用于测试和禁用/勾选判断）。
@@ -150,6 +152,7 @@ const VIEW_MENU: &[EdMenuEntry] = &[
     Check(A::ToggleIndentGuides, "显示缩进参考线", ""),
     Sep,
     Sub(EdSubmenu::Language, "语言模式"),
+    Sub(EdSubmenu::Theme, "主题"),
     Sep,
     Check(A::ToggleProjectPanel, "显示项目面板", ""),
     Check(A::ToggleMavenPanel, "显示 Maven 面板", ""),
@@ -197,6 +200,9 @@ pub(crate) const ED_MENUS: [&[EdMenuEntry]; ED_MENU_COUNT] = [
 ];
 
 /// 语言模式子菜单的 9 个选项（与 `aui_editor::Lang` 一一对应）。
+/// 主题子菜单的两个选项（与 `Desktop::ed_dark` 一一对应）。
+pub(crate) const ED_THEME_LABELS: [&str; 2] = ["浅色", "深色"];
+
 pub(crate) const ED_LANGS: [aui_editor::Lang; 9] = [
     aui_editor::Lang::Plain,
     aui_editor::Lang::Rust,
@@ -392,38 +398,65 @@ impl Desktop {
         None
     }
 
-    /// `菜单 › 子菜单` 行在菜单项表中的下标。
-    pub(crate) fn editor_menu_sub_index(menu: usize) -> Option<usize> {
+    /// `菜单 › 子菜单(kind)` 行在菜单项表中的下标。
+    pub(crate) fn editor_menu_sub_index(menu: usize, kind: EdSubmenu) -> Option<usize> {
         ED_MENUS[menu.min(ED_MENU_COUNT - 1)]
             .iter()
-            .position(|e| matches!(e, Sub(..)))
+            .position(|e| matches!(e, Sub(k, _) if *k == kind))
     }
 
-    fn editor_submenu_width() -> u16 {
+    /// 当前展开的子菜单种类：`ed_sub_theme=false` 为语言模式，`true` 为主题。
+    pub(crate) fn editor_submenu_kind(&self) -> EdSubmenu {
+        if self.ed_sub_theme {
+            EdSubmenu::Theme
+        } else {
+            EdSubmenu::Language
+        }
+    }
+
+    /// 当前子菜单的选项数。
+    pub(crate) fn editor_submenu_len(&self) -> usize {
+        if self.ed_sub_theme {
+            ED_THEME_LABELS.len()
+        } else {
+            ED_LANGS.len()
+        }
+    }
+
+    fn editor_submenu_width(&self) -> u16 {
         let mut label_max = 0u16;
-        let mut i = 0usize;
-        while i < ED_LANGS.len() {
-            label_max = label_max.max(text_w(ED_LANGS[i].label(), 1));
-            i += 1;
+        if self.ed_sub_theme {
+            let mut i = 0usize;
+            while i < ED_THEME_LABELS.len() {
+                label_max = label_max.max(text_w(ED_THEME_LABELS[i], 1));
+                i += 1;
+            }
+        } else {
+            let mut i = 0usize;
+            while i < ED_LANGS.len() {
+                label_max = label_max.max(text_w(ED_LANGS[i].label(), 1));
+                i += 1;
+            }
         }
         // 与主菜单同构：左 12 + 勾选列 20 + 标签 + 右 14。
         46u16.saturating_add(label_max).max(170)
     }
 
-    /// 二级「语言模式」子菜单矩形（优先向父菜单右侧展开，不够则翻到左侧）。
+    /// 二级子菜单矩形（语言模式 / 主题；优先向父菜单右侧展开，不够则翻到左侧）。
     pub(crate) fn editor_submenu_rect(&self) -> Rect {
         if self.ed_menu_open < 0 {
             return rect(0, 0, 0, 0);
         }
         let m = (self.ed_menu_open as usize).min(ED_MENU_COUNT - 1);
-        let Some(si) = Self::editor_menu_sub_index(m) else {
+        let kind = self.editor_submenu_kind();
+        let Some(si) = Self::editor_menu_sub_index(m, kind) else {
             return rect(0, 0, 0, 0);
         };
         let row = self.editor_menu_entry_rect(m, si);
         let p = self.editor_menu_popup_rect(m);
         let c = self.content_rect(crate::App::Editor);
-        let w = Self::editor_submenu_width();
-        let h = ED_MENU_PAD_Y * 2 + ED_MENU_ROW_H * ED_LANGS.len() as u16;
+        let w = self.editor_submenu_width();
+        let h = ED_MENU_PAD_Y * 2 + ED_MENU_ROW_H * self.editor_submenu_len() as u16;
         let right_limit = c
             .origin
             .x
@@ -455,7 +488,7 @@ impl Desktop {
         rect(x, y, w.min(c.w.0.saturating_sub(8)), h)
     }
 
-    /// 子菜单第 `i` 个语言项矩形。
+    /// 子菜单第 `i` 个选项矩形。
     pub(crate) fn editor_submenu_item_rect(&self, i: usize) -> Rect {
         let sm = self.editor_submenu_rect();
         rect(
@@ -470,7 +503,7 @@ impl Desktop {
         )
     }
 
-    /// 子菜单命中：子菜单展开且点击落在某语言行上。
+    /// 子菜单命中：子菜单展开且点击落在某个选项行上。
     pub(crate) fn editor_submenu_item_at(&self, x: u16, y: u16) -> Option<usize> {
         if !self.ed_sub_open || self.ed_menu_open < 0 {
             return None;
@@ -480,7 +513,7 @@ impl Desktop {
             return None;
         }
         let mut i = 0usize;
-        while i < ED_LANGS.len() {
+        while i < self.editor_submenu_len() {
             if rect_contains(self.editor_submenu_item_rect(i), x, y) {
                 return Some(i);
             }
@@ -569,6 +602,7 @@ impl Desktop {
             if bi != cur {
                 self.ed_menu_open = bi as i8;
                 self.ed_sub_open = false;
+                self.ed_sub_theme = false;
                 return true;
             }
             return false;
@@ -579,9 +613,16 @@ impl Desktop {
         let pop = self.editor_menu_popup_rect(cur);
         if rect_contains(pop, x, y) {
             if let Some((_, idx)) = self.editor_menu_entry_at(x, y) {
-                let want_sub = matches!(ED_MENUS[cur][idx], Sub(..));
-                if want_sub != self.ed_sub_open {
-                    self.ed_sub_open = want_sub;
+                let want = match ED_MENUS[cur][idx] {
+                    Sub(kind, _) => Some(kind),
+                    _ => None,
+                };
+                let want_open = want.is_some();
+                let want_theme = want == Some(EdSubmenu::Theme);
+                if want_open != self.ed_sub_open || (want_open && want_theme != self.ed_sub_theme)
+                {
+                    self.ed_sub_open = want_open;
+                    self.ed_sub_theme = want_theme;
                     return true;
                 }
             }

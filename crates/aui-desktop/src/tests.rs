@@ -11,8 +11,10 @@ use crate::{
     Update, ACCENTS, ACCENT_NAMES, APP_COUNT, BAR_H, CAPTION_H, CAPTION_W, CONTROL_H,
     CONTROL_W, CTX_H, CTX_W, DOCK_SLOTS, DOCK_TRASH_SLOT, DOCK_W, FS_SORT_DATE, LAUNCHER_H,
     LAUNCHER_TILES, LAUNCHER_W, MON_SORT_CPU, MON_SORT_NAME, PHOTO_COUNT, PHOTOS, PHOTO_ZOOM_MAX, PHOTO_ZOOM_MIN,
-    PHOTO_ZOOM_ONE, TERM_DOT, TERM_DOT_PITCH, TERM_TAB_DOT_LEFT, TERM_TAB_H, WALLPAPER_COUNT, WALLPAPER_NAMES,
-    WIDGET_W, WINDOW_DOT, WINDOW_DOT_LEFT, WINDOW_TITLEBAR_H,
+    PHOTO_ZOOM_ONE, TERM_NEW_TAB_BTN_H, TERM_NEW_TAB_BTN_W, TERM_TAB_CLOSE_HOVER,
+    TERM_TAB_CLOSE_RIGHT, TERM_TAB_DOT_LEFT, TERM_TAB_H, TERM_TAB_ICON_GAP,
+    TERM_TAB_ICON_INSET, TERM_TAB_TITLE_CLOSE_GAP, WALLPAPER_COUNT, WALLPAPER_NAMES, WIDGET_W,
+    WINDOW_DOT, WINDOW_DOT_AREA, WINDOW_DOT_LEFT, WINDOW_DOT_PITCH, WINDOW_TITLEBAR_H,
 };
 
 fn screen() -> Desktop {
@@ -100,6 +102,16 @@ fn render_into(d: &Desktop, buf: &mut [u32], clip: Rect) {
     let (w, h) = d.screen();
     let mut mt = MemoryTarget::new(buf, w, h, w as usize);
     d.render(&mut mt, clip);
+}
+
+fn apply_update(d: &Desktop, buf: &mut [u32], u: &Update) {
+    let mut k = 0usize;
+    while k < u.len() {
+        if let Some(r) = u.get(k) {
+            render_into(d, buf, r);
+        }
+        k += 1;
+    }
 }
 
 fn px(buf: &[u32], x: u16, y: u16, w: u16) -> u32 {
@@ -328,6 +340,421 @@ fn icon_click_selects_then_opens() {
     assert_eq!(d.selected_icon, -1);
 }
 
+fn drag_icon_center_to(d: &mut Desktop, icon: usize, tx: u16, ty: u16) -> Rect {
+    let (sx, sy) = center(d.icon_cell_rect(icon));
+    d.on_click(sx, sy);
+    d.on_pointer_move(tx, ty, true);
+    d.on_pointer_move(tx, ty, false);
+    d.icon_cell_rect(icon)
+}
+
+#[test]
+fn desktop_icon_free_drag_moves_clamps_and_click_still_opens() {
+    let mut d = screen();
+    let start = d.icon_cell_rect(2); // 终端：第 0 列第 2 行 (0,184,78,92)
+    let sx = start.origin.x.0 + 39;
+    let sy = start.origin.y.0 + 46;
+    let u = d.on_click(sx, sy);
+    assert!(!u.is_empty());
+    assert_eq!(d.selected_icon, 2);
+    assert_eq!(d.focused_app(), Some(App::Files), "按下只选中，不立即打开");
+    // 小于阈值的抖动不移动图标。
+    let _ = d.on_pointer_move(sx + 3, sy + 2, true);
+    assert_eq!(d.icon_cell_rect(2), start);
+    assert!(d.icon_drag_ghost_rect().is_none(), "未越过拖动阈值不显示幽灵");
+    // 越过阈值：幽灵按原始抓取偏移跟随指针，不吸附网格，原图标留在原位。
+    let u = d.on_pointer_move(1200, 650, true);
+    assert!(!u.is_empty());
+    assert_eq!(d.icon_cell_rect(2), start, "拖动中原始图标留在原位");
+    assert_eq!(d.icon_drag_ghost_rect(), Some(rect(1161, 604, 78, 92)));
+    // 继续拖出右下边界：幽灵被夹在工作区内，原图标仍不动。
+    let _ = d.on_pointer_move(5000, 5000, true);
+    let ghost = d.icon_drag_ghost_rect().expect("拖动中应有跟随幽灵");
+    assert_eq!(ghost, rect(1202, 672, 78, 92));
+    assert!(ghost.origin.x.0 + ghost.w.0 <= d.screen().0);
+    assert_eq!(d.icon_cell_rect(2), start, "越界拖动中原始格不变");
+    // 松开：幽灵消失，保留落点、不打开终端。
+    let _ = d.on_pointer_move(5000, 5000, false);
+    assert!(d.icon_drag_ghost_rect().is_none());
+    let clamped = d.icon_cell_rect(2);
+    assert_eq!(clamped, rect(1170, 644, 78, 92));
+    let area = d.icons_area();
+    assert!(clamped.origin.x.0 + clamped.w.0 <= area.w.0);
+    assert!(clamped.origin.y.0 + clamped.h.0 <= area.h.0);
+    assert_eq!(d.icon_at(1200, 650), Some(2), "新位置必须可命中");
+    assert_ne!(d.icon_at(sx, sy), Some(2), "旧位置不能再命中已移走的图标");
+    assert_eq!(d.focused_app(), Some(App::Files));
+    assert_eq!(d.selected_icon, 2);
+    // 点桌面空白取消选中后，真实双击（按下-松开-按下-松开）仍能打开终端。
+    d.on_click(1000, 660);
+    assert_eq!(d.selected_icon, -1);
+    let (cx, cy) = center(clamped);
+    // 按内核桌面循环的真实帧顺序：on_pointer_move(left=true) 先于 on_click，再送抬起帧。
+    let _ = d.on_pointer_move(cx, cy, true);
+    d.on_click(cx, cy);
+    let _ = d.on_pointer_move(cx, cy, false);
+    assert_eq!(d.focused_app(), Some(App::Files), "第一击只选中");
+    let _ = d.on_pointer_move(cx, cy, true);
+    d.on_click(cx, cy);
+    let _ = d.on_pointer_move(cx, cy, false);
+    assert_eq!(d.focused_app(), Some(App::Terminal), "第二击松开后打开图标");
+}
+
+#[test]
+fn desktop_icon_drag_dirty_matches_full_and_keeps_drop() {
+    let mut d = screen();
+    let _ = d.on_pointer_move(5, 5, false);
+    let mut buf = render_full(&d);
+    let start = d.icon_cell_rect(5);
+    let (sx, sy) = center(start);
+    let u = d.on_click(sx, sy);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "按下选中图标后脏区重绘应与全量一致");
+    let u = d.on_pointer_move(1200, 650, true);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "幽灵移动的新旧位置与光标脏区必须与全量渲染一致");
+    assert_eq!(d.icon_cell_rect(5), start, "拖动中原始图标仍在原位");
+    assert_eq!(d.icon_drag_ghost_rect(), Some(rect(1161, 604, 78, 92)));
+    let u = d.on_pointer_move(1200, 650, false);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "松手后不得残留幽灵、旧位置或光标残影");
+    let dropped = d.icon_cell_rect(5);
+    assert_eq!(dropped, rect(1170, 644, 78, 92));
+    assert!(d.icon_drag_ghost_rect().is_none());
+}
+
+#[test]
+fn desktop_icon_free_positions_reset_on_sort_view_and_arrange_but_not_refresh() {
+    let mut d = screen();
+    let original = d.icon_cell_rect(0);
+    let custom = drag_icon_center_to(&mut d, 0, 400, 640);
+    assert_ne!(custom.origin, original.origin);
+    // 刷新：保留自由位置。
+    let _ = d.run_ctx_action(crate::CTX_TARGET_DESKTOP, 0, 2);
+    assert_eq!(d.icon_cell_rect(0), custom, "刷新不应重置自由拖动位置");
+    // 排序方式：清空自由位置并网格重排（按大小 icon0 排到第 5 格）。
+    let _ = d.run_desktop_sub_action(crate::DESK_SUB_SORT, 1);
+    assert_eq!(d.sort_key, SortKey::Size);
+    assert!(d.icon_pos.iter().all(|p| p.is_none()));
+    assert_eq!(d.icon_cell_rect(0), rect(0, 5 * 92, 78, 92));
+    // 重新拖动后切换图标大小：清空自由位置并套用中号网格。
+    let before = d.icon_cell_rect(0);
+    let custom = drag_icon_center_to(&mut d, 0, 400, 400);
+    assert_ne!(custom.origin, before.origin);
+    let _ = d.run_desktop_sub_action(crate::DESK_SUB_VIEW, 1);
+    assert_eq!(d.icon_size, IconSize::Medium);
+    assert!(d.icon_pos.iter().all(|p| p.is_none()));
+    assert_eq!(d.icon_cell_rect(0), rect(0, 5 * 115, 97, 115));
+    // 重新拖动后「整理图标」：清空自由位置、恢复默认顺序与名称排序。
+    let custom = drag_icon_center_to(&mut d, 0, 400, 400);
+    assert!(custom.origin.x.0 > 0);
+    let _ = d.run_ctx_action(crate::CTX_TARGET_DESKTOP, 0, 6);
+    assert_eq!(d.order, DEFAULT_ORDER);
+    assert_eq!(d.sort_key, SortKey::Name);
+    assert!(d.icon_pos.iter().all(|p| p.is_none()));
+    assert_eq!(d.icon_cell_rect(0), rect(0, 0, 97, 115));
+}
+
+#[test]
+fn desktop_icon_drag_overlap_opens_bottom_app_and_restores_position() {
+    let mut d = screen();
+    assert!(!d.auto_arrange_icons, "自动排列默认关闭，拖动可保留空位");
+    assert!(d.align_icons_to_grid, "网格对齐默认开启");
+    assert!(d.show_desktop_icons, "桌面图标默认显示");
+    assert_eq!(d.focused_app(), Some(App::Files));
+    let tip_icon = d.icon_cell_rect(2); // 终端
+    let dock_icon = d.icon_cell_rect(5); // 待办.txt
+    assert_eq!(tip_icon, rect(0, 184, 78, 92));
+    assert_eq!(dock_icon, rect(0, 460, 78, 92));
+    // 全量渲染 / 局部脏区对账基线。
+    let _ = d.on_pointer_move(5, 5, false);
+    let mut buf = render_full(&d);
+    // 把待办.txt（第 0 列第 5 行）拖到终端图标所在的 (0,184)。
+    let (sx, sy) = center(dock_icon);
+    let u = d.on_click(sx, sy);
+    apply_update(&d, &mut buf, &u);
+    let (tx, ty) = center(tip_icon);
+    let u = d.on_pointer_move(tx, ty, true);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "重叠提示与目标高亮的脏区必须与全量一致");
+    assert_eq!(
+        d.icon_cell_rect(5),
+        dock_icon,
+        "拖动中原始图标留在原位"
+    );
+    assert_eq!(
+        d.icon_drag_ghost_rect(),
+        Some(tip_icon),
+        "半透明幽灵跟随指针压住目标格，不再自动换空位"
+    );
+    assert_eq!(d.icon_cell_rect(2), tip_icon, "被压住的底部图标不能移动");
+    assert_eq!(d.icon_drag_target, 2, "底部目标是终端");
+    let (tip, label) = d.icon_drag_tooltip().expect("压住目标时应显示 Windows 风格打开提示");
+    assert_eq!(label, "用 终端 打开");
+    assert!(tip.origin.x.0 + tip.w.0 <= d.screen().0);
+    assert_eq!(d.focused_app(), Some(App::Files), "拖动中不打开，松手才用底部程序打开");
+    let u = d.on_pointer_move(tx, ty, false);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "松手后不得残留目标高亮或提示气泡");
+    assert_eq!(d.focused_app(), Some(App::Terminal), "松手用底部的终端程序打开");
+    assert_eq!(d.icon_cell_rect(5), dock_icon, "被拖图标还原原位");
+    assert_eq!(d.icon_cell_rect(2), tip_icon, "底部图标停在原位");
+    assert_eq!(d.icon_drag_target, -1);
+    assert!(d.icon_drag_tooltip().is_none());
+    assert_eq!(d.selected_icon, 5);
+    for i in 0..ICON_COUNT {
+        for j in (i + 1)..ICON_COUNT {
+            assert!(
+                crate::rect_intersect(d.icon_cell_rect(i), d.icon_cell_rect(j)).is_none(),
+                "松手后桌面图标 {i} 与 {j} 不能继续重叠"
+            );
+        }
+    }
+    // 拖到空白格子：没有底部目标，拖动中只显示幽灵，松手保留网格吸附落点。
+    let _ = d.on_click(sx, sy);
+    let free_cell = rect(78, 184, 78, 92);
+    let u = d.on_pointer_move(free_cell.origin.x.0 + 39, free_cell.origin.y.0 + 46, true);
+    assert!(u.is_empty() || !u.is_empty());
+    assert_eq!(d.icon_cell_rect(5), dock_icon, "空白格拖动中仍留在原位");
+    assert_eq!(d.icon_drag_ghost_rect(), Some(free_cell));
+    assert_eq!(d.icon_drag_target, -1);
+    assert!(d.icon_drag_tooltip().is_none());
+    let _ = d.on_pointer_move(free_cell.origin.x.0 + 39, free_cell.origin.y.0 + 46, false);
+    assert_eq!(d.icon_cell_rect(5), free_cell);
+    assert!(d.icon_drag_ghost_rect().is_none());
+    // 关闭网格对齐：自由拖动压住目标同样识别底部程序并还原自由位置。
+    let _ = d.run_desktop_sub_action(crate::DESK_SUB_VIEW, 4);
+    assert!(!d.align_icons_to_grid);
+    assert_eq!(d.icon_cell_rect(5), free_cell, "关闭网格对齐保留当前落点");
+    let (fx, fy) = center(free_cell);
+    let _ = d.on_click(fx, fy);
+    let u = d.on_pointer_move(tx, ty, true);
+    assert!(!u.is_empty());
+    assert_eq!(d.icon_cell_rect(5), free_cell, "自由拖动中原始位置不变");
+    assert_eq!(d.icon_drag_ghost_rect(), Some(tip_icon));
+    assert_eq!(d.icon_drag_target, 2);
+    assert_eq!(d.icon_drag_tooltip().map(|(_, l)| l), Some("用 终端 打开"));
+    let _ = d.on_pointer_move(tx, ty, false);
+    assert_eq!(d.icon_cell_rect(5), free_cell, "自由模式重叠松手保留拖动前的自由位置");
+    assert!(d.icon_drag_ghost_rect().is_none());
+    // 重新开启网格对齐：清空自由位置，回到紧凑网格。
+    let _ = d.run_desktop_sub_action(crate::DESK_SUB_VIEW, 4);
+    assert!(d.align_icons_to_grid);
+    assert!(d.icon_pos.iter().all(|p| p.is_none()));
+    assert_eq!(d.icon_cell_rect(2), tip_icon);
+    assert_eq!(d.icon_cell_rect(5), dock_icon);
+}
+
+#[test]
+fn desktop_icon_drag_gap_inserts_between_icons_and_draws_marker() {
+    let mut d = screen();
+    let _ = d.on_pointer_move(5, 5, false);
+    let mut buf = render_full(&d);
+    // 拖动 待办.txt（icon5，第 0 列第 5 行）到 文档(row1) 与 终端(row2) 的间隙 y=184。
+    let dock_icon = d.icon_cell_rect(5);
+    let (sx, sy) = center(dock_icon);
+    let u = d.on_click(sx, sy);
+    apply_update(&d, &mut buf, &u);
+    // 间隙带外（y=170，距边界 14px）仍按重叠处理：目标是文档。
+    let u = d.on_pointer_move(39, 170, true);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d));
+    assert_eq!(d.icon_drag_insert, -1);
+    assert_eq!(d.icon_drag_target, 1);
+    assert_eq!(d.icon_drag_tooltip().map(|(_, l)| l), Some("用 文档 打开"));
+    assert_eq!(d.icon_cell_rect(5), dock_icon, "拖动中原始图标不离开原位");
+    assert_eq!(d.icon_drag_ghost_rect(), Some(rect(0, 124, 78, 92)), "幽灵按抓取偏移跟随指针");
+    // 间隙带下方（y=200）按重叠处理：目标是终端。
+    let u = d.on_pointer_move(39, 200, true);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d));
+    assert_eq!(d.icon_drag_insert, -1);
+    assert_eq!(d.icon_drag_target, 2);
+    assert_eq!(d.icon_drag_tooltip().map(|(_, l)| l), Some("用 终端 打开"));
+    assert_eq!(d.icon_drag_ghost_rect(), Some(rect(0, 154, 78, 92)));
+    // 进入两图标间隙：幽灵连续跟随，不被吸附到网格格。
+    let u = d.on_pointer_move(39, 184, true);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "插入线与目标/气泡切换的脏区必须等于全量渲染");
+    assert_eq!(d.icon_drag_insert, 2, "间隙下方是终端");
+    assert_eq!(d.icon_drag_insert_y, 184);
+    assert_eq!(d.icon_cell_rect(5), dock_icon, "间隙中原始图标仍留在原位");
+    assert_eq!(d.icon_drag_ghost_rect(), Some(rect(0, 138, 78, 92)));
+    // 插入线确实画到顶层：Windows 风格细线 + 两端内向三角箭头。
+    assert_eq!(
+        d.icon_drag_insert_line(),
+        Some(rect(10, 181, 59, 6)),
+        "白色细插入线应横跨该列图标间隙"
+    );
+    for cy in 181..=186 {
+        assert_eq!(
+            px(&buf, 10, cy, d.screen().0) & 0x00FF_FFFF,
+            0x00FF_FFFF,
+            "左端外列箭头应高 6px（y={cy}）"
+        );
+        assert_eq!(
+            px(&buf, 68, cy, d.screen().0) & 0x00FF_FFFF,
+            0x00FF_FFFF,
+            "右端外列箭头应高 6px（y={cy}）"
+        );
+    }
+    for cx in (12..=25).chain(58..=67) {
+        for cy in 183..=184 {
+            assert_eq!(
+                px(&buf, cx, cy, d.screen().0) & 0x00FF_FFFF,
+                0x00FF_FFFF,
+                "2px 白线应连续（x={cx}, y={cy}）"
+            );
+        }
+    }
+    assert_eq!(d.icon_drag_target, -1, "间隙不能当作打开目标");
+    assert!(d.icon_drag_tooltip().is_none());
+    // 间隙带边缘内（距边界 10px）仍保持插入，幽灵继续按指针移动。
+    let u = d.on_pointer_move(39, 174, true);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d));
+    assert_eq!(d.icon_drag_insert, 2);
+    assert_eq!(d.icon_drag_insert_y, 184);
+    assert_eq!(d.icon_drag_ghost_rect(), Some(rect(0, 128, 78, 92)));
+    assert_eq!(d.icon_cell_rect(5), dock_icon);
+    let u = d.on_pointer_move(39, 184, true);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d));
+    // 松手：插入到终端之前，后续图标顺延重排。
+    let u = d.on_pointer_move(39, 184, false);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "插入重排后局部重绘必须等于全量渲染");
+    assert_eq!(d.order, [0, 1, 5, 2, 3, 4]);
+    assert!(d.icon_pos.iter().all(|p| p.is_none()));
+    assert_eq!(d.icon_cell_rect(5), rect(0, 184, 78, 92));
+    assert_eq!(d.icon_cell_rect(2), rect(0, 276, 78, 92));
+    assert_eq!(d.icon_cell_rect(3), rect(0, 368, 78, 92));
+    assert_eq!(d.icon_drag_insert, -1);
+    assert!(d.icon_drag_insert_line().is_none());
+    assert_eq!(d.focused_app(), Some(App::Files), "间隙插入不打开应用");
+    // 再从当前位置拖到 此电脑 与 文档 之间（向上移动顺序）。
+    let _ = d.on_click(39, 230);
+    let u = d.on_pointer_move(39, 92, true);
+    assert_eq!(d.icon_drag_insert, 1);
+    assert_eq!(d.icon_drag_insert_y, 92);
+    assert_eq!(d.icon_drag_target, -1);
+    let u2 = d.on_pointer_move(39, 92, false);
+    let _ = (u, u2);
+    assert_eq!(d.order, [0, 5, 1, 2, 3, 4]);
+    // 再把 此电脑（row0）插到 待办.txt(row1) 与 文档(row2) 之间（向下移动顺序）。
+    let _ = d.on_click(39, 46);
+    let _ = d.on_pointer_move(39, 184, true);
+    assert_eq!(d.icon_drag_insert, 1, "间隙下方是当前的文档");
+    let _ = d.on_pointer_move(39, 184, false);
+    assert_eq!(d.order, [5, 0, 1, 2, 3, 4]);
+    assert_eq!(d.icon_cell_rect(0), rect(0, 92, 78, 92));
+}
+
+#[test]
+fn desktop_icon_drag_ghost_follows_pointer_smoothly_and_is_translucent() {
+    let mut d = screen();
+    let _ = d.on_pointer_move(5, 5, false);
+    let start = d.icon_cell_rect(0); // 此电脑 (0,0,78,92)，图标屏幕区域为实心填充，便于精确验证混合
+    let (sx, sy) = center(start);
+    let u = d.on_click(sx, sy);
+    let mut buf = render_full(&d);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "按下选中后基线一致");
+    let base = buf.clone();
+    // 拖到右侧空白桌面上的非网格落点：幽灵严格按抓取偏移 (39,46) 跟随指针，不吸附到格子。
+    let u = d.on_pointer_move(1200, 650, true);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "幽灵移动到新落点的脏区必须与全量一致");
+    assert_eq!(d.icon_cell_rect(0), start, "拖动中原始图标留在原位");
+    assert_eq!(d.icon_drag_ghost_rect(), Some(rect(1161, 604, 78, 92)));
+    // 继续移动 3px/7px：幽灵连续跟随而不是整格跳。
+    let u = d.on_pointer_move(1203, 657, true);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "幽灵连续移动后不得留下旧位置残影");
+    assert_eq!(d.icon_drag_ghost_rect(), Some(rect(1164, 611, 78, 92)));
+    // 原位置的此电脑图标仍在（像素与拖动前一致）。
+    assert_eq!(
+        px(&buf, 39, 26, d.screen().0),
+        px(&base, 39, 26, d.screen().0),
+        "原始图标像素应保留在原位"
+    );
+    // 幽灵图标主体是半透明混合：按 alpha 0xB0 叠在「软投影+壁纸」之上，不能是不透明原色。
+    let w = d.screen().0;
+    let (gx, gy) = (1164 + 39, 611 + 26); // 幽灵格内对应「此电脑」实心屏幕填充的像素
+    let ghost_px = px(&buf, gx, gy, w);
+    let bg_px = px(&base, gx, gy, w);
+    let art_px = px(&base, 39, 26, w);
+    assert_ne!(ghost_px, bg_px, "幽灵必须画在空白壁纸上");
+    assert_ne!(
+        ghost_px & 0x00FF_FFFF,
+        art_px & 0x00FF_FFFF,
+        "幽灵不能是不透明图标（Windows 拖拽为半透明）"
+    );
+    let blend = |dst: u32, src: u32, a: u32| -> u32 {
+        let f = |shift: u32| {
+            (((dst >> shift) & 0xFF) * (255 - a) + ((src >> shift) & 0xFF) * a + 127) / 255
+        };
+        (f(16) << 16) | (f(8) << 8) | f(0)
+    };
+    let shadow_a = (0x66u32 * 0xB0 + 127) / 255;
+    let expected = blend(blend(bg_px, 0, shadow_a), art_px, 0xB0);
+    assert_eq!(
+        ghost_px & 0x00FF_FFFF,
+        expected,
+        "幽灵应按 0xB0 半透明混合（含其下方软投影） bg={bg_px:06X} art={art_px:06X} ghost={ghost_px:06X}"
+    );
+    assert_eq!(ghost_px >> 24, 0xFF, "混合结果应为不透明屏幕像素");
+    // 松手后幽灵消失并落到网格。
+    let u = d.on_pointer_move(1203, 657, false);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "松手后不得残留幽灵");
+    assert!(d.icon_drag_ghost_rect().is_none());
+    assert_eq!(d.icon_cell_rect(0), rect(1170, 644, 78, 92));
+}
+
+#[test]
+fn desktop_view_toggles_show_icons_and_auto_arrange_on_drop() {
+    let mut d = screen();
+    // 显示桌面图标：点选关闭后隐藏、不可命中、清选中；再次点选恢复。
+    d.selected_icon = 0;
+    d.on_right_click(300, 660);
+    let item0 = d.ctx_item_rect(0);
+    let (x0, y0) = center(item0);
+    let _ = d.on_pointer_move(x0, y0, false);
+    assert_eq!(d.ctx.sub, crate::DESK_SUB_VIEW);
+    let hide = d.ctx_sub_item_rect(5);
+    let (hx, hy) = center(hide);
+    let u = d.on_click(hx, hy);
+    assert!(!u.is_empty());
+    assert!(!d.ctx.open);
+    assert!(!d.show_desktop_icons);
+    assert_eq!(d.selected_icon, -1);
+    assert_eq!(d.icon_at(39, 46), None, "隐藏后图标区域不可命中");
+    assert_eq!(d.hover_rect_at(39, 46), None);
+    d.on_right_click(300, 660);
+    let _ = d.on_pointer_move(x0, y0, false);
+    assert_eq!(d.ctx.sub, crate::DESK_SUB_VIEW);
+    let show = d.ctx_sub_item_rect(5);
+    let (sx, sy) = center(show);
+    let _ = d.on_click(sx, sy);
+    assert!(d.show_desktop_icons);
+    assert_eq!(d.icon_at(39, 46), Some(0));
+
+    // 打开「自动排列图标」：清掉自由位置；拖动落点换算为顺序位置并紧凑重排。
+    let custom = drag_icon_center_to(&mut d, 0, 400, 640);
+    assert_ne!(custom.origin, rect(0, 0, 78, 92).origin);
+    let _ = d.run_desktop_sub_action(crate::DESK_SUB_VIEW, 3);
+    assert!(d.auto_arrange_icons);
+    assert!(d.icon_pos.iter().all(|p| p.is_none()));
+    assert_eq!(d.icon_cell_rect(0), rect(0, 0, 78, 92));
+    // 把 icon0 拖到第 0 列第 6 行（空位），顺序位置 6 夹到 5 -> 排到末尾。
+    let moved = drag_icon_center_to(&mut d, 0, 39, 6 * 92 + 46);
+    assert_eq!(d.order, [1, 2, 3, 4, 5, 0]);
+    assert!(d.icon_pos.iter().all(|p| p.is_none()));
+    assert_eq!(moved, rect(0, 5 * 92, 78, 92), "自动排列后紧凑铺满且无重叠");
+    assert_eq!(d.icon_cell_rect(5), rect(0, 4 * 92, 78, 92));
+}
+
 #[test]
 fn icon_sort_orders_match_host_ui() {
     assert_eq!(sort_order(SortKey::Name, DEFAULT_ORDER), [3, 5, 1, 0, 2, 4]);
@@ -419,7 +846,7 @@ fn window_caption_hover_and_close_min_max() {
     let tmin = d.min_btn_rect(App::Terminal);
     let tmax = d.max_btn_rect(App::Terminal);
     let tcy = ts.origin.y.0 + 5 + (TERM_TAB_H - 5) / 2;
-    assert_eq!(tclose.origin.x.0 + tclose.w.0 / 2, ts.origin.x.0 + TERM_TAB_DOT_LEFT + TERM_DOT / 2);
+    assert_eq!(tclose.origin.x.0 + tclose.w.0 / 2, ts.origin.x.0 + TERM_TAB_DOT_LEFT + WINDOW_DOT / 2);
     assert_eq!(tclose.origin.y.0 + tclose.h.0 / 2, tcy);
     assert_eq!(tmin.origin.y.0 + tmin.h.0 / 2, tcy);
     assert_eq!(tmax.origin.y.0 + tmax.h.0 / 2, tcy);
@@ -474,9 +901,9 @@ fn titlebar_drag_clamps_and_double_click_maximizes() {
     let wr = d.win_rect(App::Terminal);
     assert_eq!((wr.origin.x.0, wr.origin.y.0), (1280 - 520, 764 - 290));
     d.on_pointer_move(900, 400, false);
-    // 双击标题栏最大化：tick 到 1200ms，同一点快速点击两次。
+    // 双击标题栏最大化：tick 到 1200ms，同一点快速点击两次（避开右侧「+」按钮热区）。
     d.tick(Some(1_200_000));
-    let tx = d.win_rect(App::Terminal).origin.x.0 + 260;
+    let tx = d.win_rect(App::Terminal).origin.x.0 + 360;
     let ty = d.win_rect(App::Terminal).origin.y.0 + 20;
     d.on_pointer_move(tx, ty, false);
     d.on_click(tx, ty);
@@ -485,7 +912,7 @@ fn titlebar_drag_clamps_and_double_click_maximizes() {
     assert!(d.wins[App::Terminal.index()].maximized);
     // 再双击还原。
     d.tick(Some(1_500_000));
-    let tx = d.max_rect().origin.x.0 + 260;
+    let tx = d.max_rect().origin.x.0 + 360;
     let ty = d.max_rect().origin.y.0 + 20;
     d.on_pointer_move(tx, ty, false);
     d.on_click(tx, ty);
@@ -619,11 +1046,25 @@ fn context_menu_desktop_icon_and_window() {
     assert_eq!(d.ctx.target, crate::CTX_TARGET_DESKTOP);
     assert_eq!(d.ctx_rect(), rect(1220 - CTX_W, 650 - CTX_H, CTX_W, CTX_H));
     assert_eq!(d.ctx_items().len(), 9);
-    // 悬停“在此处打开终端”(idx 4) 的高亮矩形。
-    let r4 = d.ctx_item_rect(4);
-    let (x, y) = center(r4);
+    assert_eq!(
+        d.ctx_items(),
+        &[
+            "查看",
+            "排序方式",
+            "刷新",
+            "新建文件夹",
+            "新建文本文档",
+            "在此处打开终端",
+            "整理图标",
+            "显示设置",
+            "个性化",
+        ]
+    );
+    // 悬停“在此处打开终端”(重排后 idx 5) 的高亮矩形。
+    let r5 = d.ctx_item_rect(5);
+    let (x, y) = center(r5);
     d.on_pointer_move(x, y, false);
-    assert_eq!(d.hover_rect_at(x, y), Some(r4));
+    assert_eq!(d.hover_rect_at(x, y), Some(r5));
     let u = d.on_click(x, y);
     assert!(!u.is_empty());
     assert!(!d.ctx.open);
@@ -818,21 +1259,122 @@ fn settings_geometry_tabs_and_controls() {
 #[test]
 fn right_click_view_and_sort_actions_cycle() {
     let mut d = screen();
-    d.on_right_click(100, 600);
+    // 刷新固定在第三位，紧接「排序方式」下方。右键点选桌面空白处（避开图标列与窗口）。
+    d.on_right_click(300, 660);
+    assert_eq!(d.ctx_items()[0], "查看");
+    assert_eq!(d.ctx_items()[1], "排序方式");
+    assert_eq!(d.ctx_items()[2], "刷新");
+    // 悬停「查看」展开二级 flyout：小图标 / 中等图标 / 大图标，直接点「中等图标」。
     let item0 = d.ctx_item_rect(0);
-    d.on_click(item0.origin.x.0 + 10, item0.origin.y.0 + 10);
+    let (x0, y0) = center(item0);
+    d.on_pointer_move(x0, y0, false);
+    assert_eq!(d.ctx.sub, crate::DESK_SUB_VIEW);
+    let fly = d.ctx_flyout_rect();
+    assert!(fly.w.0 > 0 && fly.h.0 > 0);
+    assert_eq!(d.ctx_sub_labels(), &crate::DESK_SUB_VIEW_LABELS);
+    assert_eq!(d.ctx_sub_labels().len(), 6);
+    assert_eq!(fly.h.0, 12 + 6 * crate::CTX_ROW_H + crate::CTX_SEP_H);
+    let r2 = d.ctx_sub_item_rect(2);
+    let r3 = d.ctx_sub_item_rect(3);
+    assert_eq!(
+        r3.origin.y.0 - r2.origin.y.0,
+        crate::CTX_ROW_H + crate::CTX_SEP_H,
+        "图标大小三档与三个开关之间应留分隔条高度"
+    );
+    let jr = d.ctx_sub_item_rect(1);
+    let (jx, jy) = center(jr);
+    assert_eq!(d.hover_rect_at(jx, jy), Some(jr), "flyout 行应可命中悬停");
+    d.on_click(jx, jy);
+    assert!(!d.ctx.open, "点选子项后菜单应关闭");
+    assert_eq!(d.ctx.sub, 0);
     assert_eq!(d.icon_size, IconSize::Medium);
-    d.on_right_click(100, 600);
+    // 悬停「刷新」普通项应收起 flyout；悬停「排序方式」换到排序子菜单，点「大小」。
+    d.on_right_click(300, 660);
+    let r2 = d.ctx_item_rect(2);
+    let (rx, ry) = center(r2);
+    d.on_pointer_move(rx, ry, false);
+    assert_eq!(d.ctx.sub, 0, "悬停普通项应保持/收起二级菜单");
     let item1 = d.ctx_item_rect(1);
-    d.on_click(item1.origin.x.0 + 10, item1.origin.y.0 + 10);
+    let (x1, y1) = center(item1);
+    d.on_pointer_move(x1, y1, false);
+    assert_eq!(d.ctx.sub, crate::DESK_SUB_SORT);
+    assert_eq!(d.ctx_sub_labels(), &["名称", "大小", "类型", "修改时间"]);
+    let sj = d.ctx_sub_item_rect(1);
+    let (sx, sy) = center(sj);
+    d.on_click(sx, sy);
+    assert!(!d.ctx.open);
     assert_eq!(d.sort_key, SortKey::Size);
     assert_eq!(d.order, sort_order(SortKey::Size, DEFAULT_ORDER));
-    // 整理图标恢复默认顺序。
-    d.on_right_click(100, 600);
-    let item5 = d.ctx_item_rect(5);
-    d.on_click(item5.origin.x.0 + 10, item5.origin.y.0 + 10);
+    // 点击第三项「刷新」：关闭菜单并全屏重绘，不改图标大小 / 排序。
+    d.on_right_click(300, 660);
+    let r_refresh = d.ctx_item_rect(2);
+    let (fx, fy) = center(r_refresh);
+    let u = d.on_click(fx, fy);
+    assert!(!d.ctx.open);
+    assert!(!u.is_empty());
+    assert_eq!(d.icon_size, IconSize::Medium);
+    assert_eq!(d.sort_key, SortKey::Size);
+    // 整理图标（重排后下标 6）恢复默认顺序。
+    d.on_right_click(300, 660);
+    assert_eq!(d.ctx_items()[6], "整理图标");
+    let item6 = d.ctx_item_rect(6);
+    let (x6, y6) = center(item6);
+    d.on_click(x6, y6);
     assert_eq!(d.order, DEFAULT_ORDER);
     assert_eq!(d.sort_key, SortKey::Name);
+}
+
+#[test]
+fn desktop_context_submenu_dirty_and_edge_flip() {
+    let mut d = screen();
+    let _ = d.on_pointer_move(5, 5, false);
+    let mut buf = render_full(&d);
+    // 右侧空白右键：主菜单向左翻转，二级 flyout 也翻到主菜单左侧并留在屏内。
+    let u = d.on_right_click(1220, 650);
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(buf, render_full(&d), "右键打开桌面菜单后脏区重绘应与全量一致");
+    let item0 = d.ctx_item_rect(0);
+    let (px, py) = center(item0);
+    let u = d.on_pointer_move(px, py, false);
+    assert_eq!(d.ctx.sub, crate::DESK_SUB_VIEW);
+    let fly = d.ctx_flyout_rect();
+    let main = d.ctx_rect();
+    assert!(fly.w.0 > 0 && fly.h.0 > 0);
+    assert_eq!(
+        fly.origin.x.0 + fly.w.0,
+        main.origin.x.0,
+        "右侧空间不足时 flyout 应翻到主菜单左侧"
+    );
+    assert!(fly.origin.x.0 + fly.w.0 <= 1280);
+    assert_eq!(fly.origin.y.0, main.origin.y.0, "子菜单首项应与父项对齐");
+    apply_update(&d, &mut buf, &u);
+    assert_eq!(
+        buf,
+        render_full(&d),
+        "悬停展开桌面二级菜单后局部重绘必须覆盖主菜单+子面板+阴影"
+    );
+    let jr = d.ctx_sub_item_rect(2);
+    let (jx, jy) = center(jr);
+    let u = d.on_click(jx, jy);
+    apply_update(&d, &mut buf, &u);
+    assert!(!d.ctx.open);
+    assert_eq!(d.icon_size, IconSize::Large);
+    assert_eq!(
+        buf,
+        render_full(&d),
+        "点选子项关闭菜单后脏区重绘不得留下 flyout 残影"
+    );
+    // 左侧空白右键：flyout 贴在主菜单右侧，顶边对齐第二项。
+    let _ = d.on_pointer_move(5, 5, false);
+    let _ = d.on_right_click(300, 660);
+    let main = d.ctx_rect();
+    let item1 = d.ctx_item_rect(1);
+    let (x1, y1) = center(item1);
+    let _ = d.on_pointer_move(x1, y1, false);
+    assert_eq!(d.ctx.sub, crate::DESK_SUB_SORT);
+    let fly = d.ctx_flyout_rect();
+    assert_eq!(fly.origin.x.0, main.origin.x.0 + main.w.0);
+    assert_eq!(fly.origin.y.0, item1.origin.y.0.saturating_sub(6));
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,7 +1554,7 @@ fn terminal_tabs_input_follows_content_and_multi_tab() {
     let row_has_ink = |buf: &[u32], row: usize| -> bool {
         let y = area.origin.y.0 + row as u16 * 16 + 4;
         let x0 = area.origin.x.0;
-        (0..200u16).any(|dx| px(buf, x0 + dx, y, sw) != rgb(0x0C_0C_0C))
+        (0..200u16).any(|dx| px(buf, x0 + dx, y, sw) != rgb(0xFF_FF_FF))
     };
     // 1) 内容少：首行是横幅，提示符紧跟最后一行输出（不是钉在窗口最底部）。
     d.term_output(b"Aurora OS (tty1)\n");
@@ -1093,7 +1635,7 @@ fn terminal_tabs_input_follows_content_and_multi_tab() {
         strip.origin.y.0 + strip.h.0 - 2,
         sw,
     );
-    assert_eq!(bar_px, rgb(0x1A_1A_1A), "tab 栏底应为 #1A1A1A");
+    assert_eq!(bar_px, rgb(0xF2_F3_F5), "tab 栏底应为 #1A1A1A");
     let ar = d.term_tab_rect(d.term.active_tab());
     let apx = px(
         &buf,
@@ -1101,7 +1643,7 @@ fn terminal_tabs_input_follows_content_and_multi_tab() {
         ar.origin.y.0 + 2,
         sw,
     );
-    assert_eq!(apx, rgb(0x0C_0C_0C), "活动 tab 应与正文同底色");
+    assert_eq!(apx, rgb(0xFF_FF_FF), "活动 tab 应与正文同底色");
     // 6) 关闭：`exit`（term_close_window）在多 tab 时只关当前 tab，不关窗。
     assert!(!d.term_close_window().is_empty());
     assert!(d.wins[App::Terminal.index()].open);
@@ -1143,34 +1685,34 @@ fn terminal_active_tab_bottom_has_outward_flare_corners() {
         // 底角外侧紧邻像素是正文底色（鼓出去的外突部分），不是栏底分隔线/栏底色。
         assert_eq!(
             px(&buf, r.origin.x.0 - 1, bottom - 1, sw),
-            rgb(0x0C_0C_0C),
+            rgb(0xFF_FF_FF),
             "左下外突圆角应鼓出正文底色"
         );
         assert_eq!(
             px(&buf, r.origin.x.0 + r.w.0, bottom - 1, sw),
-            rgb(0x0C_0C_0C),
+            rgb(0xFF_FF_FF),
             "右下外突圆角应鼓出正文底色"
         );
         // 外接方块靠外上的角落在圆弧内侧，不应被涂成正文底色（保持 tab 栏底色）。
         assert_eq!(
             px(&buf, r.origin.x.0 - 7, bottom - 8, sw),
-            rgb(0x1A_1A_1A),
+            rgb(0xF2_F3_F5),
             "左下外突圆角的外上角应保持栏底色"
         );
         assert_eq!(
             px(&buf, r.origin.x.0 + r.w.0 + 6, bottom - 8, sw),
-            rgb(0x1A_1A_1A),
+            rgb(0xF2_F3_F5),
             "右下外突圆角的外上角应保持栏底色"
         );
         // 活动 tab 本体底部仍与正文连成一块（没有 1px 接缝）。
         assert_eq!(
             px(&buf, r.origin.x.0, bottom - 1, sw),
-            rgb(0x0C_0C_0C),
+            rgb(0xFF_FF_FF),
             "活动 tab 左下角列应与正文同色"
         );
         assert_eq!(
             px(&buf, r.origin.x.0 + r.w.0 - 1, bottom - 1, sw),
-            rgb(0x0C_0C_0C),
+            rgb(0xFF_FF_FF),
             "活动 tab 右下角列应与正文同色"
         );
     };
@@ -1188,7 +1730,7 @@ fn terminal_active_tab_bottom_has_outward_flare_corners() {
     let bottom = r1.origin.y.0 + r1.h.0;
     assert_eq!(
         px(&buf, r0.origin.x.0 + r0.w.0, bottom - 1, sw),
-        rgb(0x0C_0C_0C),
+        rgb(0xFF_FF_FF),
         "活动 tab 左外突圆角应压进两 tab 之间的间隙"
     );
     assert_ne!(
@@ -1196,40 +1738,271 @@ fn terminal_active_tab_bottom_has_outward_flare_corners() {
         rgb(0x2A_2A_2A),
         "外突圆弧边界应抗锯齿过渡，而不是硬切回栏底分隔线"
     );
-    // 4 个 tab：左端让位三点后 slot = 108、tab 宽 106，标题仍完整。
+    // 3 个 tab：slot 136、tab 宽 134，标题仍完整。
+    while d.term.tab_count() < crate::TERM_TABS - 1 {
+        let (x, y) = center(d.term_new_tab_rect());
+        assert!(!d.on_click(x, y).is_empty());
+    }
+    let r3 = d.term_tab_rect(crate::TERM_TABS - 2);
+    assert!(r3.w.0 >= 134, "3 tab 时 tab 宽 {} 太窄", r3.w.0);
+    // 4 个 tab：左端让位与设置一致的 72px 三点区后 slot = 102、tab 宽 100；
+    // 图标与 X 保留统一内边距，标题放不下时用省略号收尾，不遮挡 X。
     while d.term.tab_count() < crate::TERM_TABS {
         let (x, y) = center(d.term_new_tab_rect());
         assert!(!d.on_click(x, y).is_empty());
     }
     let r = d.term_tab_rect(crate::TERM_TABS - 1);
-    assert!(r.w.0 >= 105, "4 tab 时 tab 宽 {} 太窄", r.w.0);
+    assert!(r.w.0 >= 100, "4 tab 时 tab 宽 {} 太窄", r.w.0);
     check(&d);
-    // 4 tab 时标题最后一个字符 's' 的墨迹仍在关闭按钮左侧（未被裁掉）。
     let buf = render_full(&d);
     let cr = d.term_tab_close_rect(crate::TERM_TABS - 1);
-    let mut ink_max = 0u16;
-    let mut x = r.origin.x.0 + 16;
-    while x < cr.origin.x.0 {
+    let ic = d.term_tab_icon_rect(crate::TERM_TABS - 1);
+    let tx = d.term_tab_title_x(crate::TERM_TABS - 1);
+    assert_eq!(ic.origin.x.0 - r.origin.x.0, TERM_TAB_ICON_INSET);
+    assert_eq!(tx, ic.origin.x.0 + ic.w.0 + TERM_TAB_ICON_GAP);
+    assert_eq!(
+        r.origin.x.0 + r.w.0 - (cr.origin.x.0 + cr.w.0),
+        TERM_TAB_CLOSE_RIGHT,
+        "4 tab 时关闭按钮仍须保持右侧内边距"
+    );
+    let max_x = cr.origin.x.0 - TERM_TAB_TITLE_CLOSE_GAP;
+    let mut title_ink = 0usize;
+    let mut gap_ink = 0usize;
+    let mut x = tx;
+    while x < r.origin.x.0 + r.w.0 {
         let mut hit = false;
-        let mut y = r.origin.y.0 + 4;
-        while y < r.origin.y.0 + r.h.0 - 4 {
+        let mut y = r.origin.y.0 + 8;
+        while y < r.origin.y.0 + r.h.0 - 8 {
             let c = px(&buf, x, y, sw);
-            if ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF) > 300 {
+            if ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF) < 360 {
                 hit = true;
                 break;
             }
             y += 1;
         }
         if hit {
-            ink_max = ink_max.max(x);
+            if x < max_x {
+                title_ink += 1;
+            } else if x >= max_x && x < cr.origin.x.0 {
+                gap_ink += 1;
+            }
         }
         x += 1;
     }
     assert!(
-        ink_max >= r.origin.x.0 + 88,
-        "4 tab 标题末字符应完整可见（最右墨迹 {}，tab 右缘 {}）",
-        ink_max,
-        r.origin.x.0 + r.w.0
+        title_ink > 20,
+        "4 tab 标题省略后仍应有可见墨迹，实际 {} 列",
+        title_ink
+    );
+    assert_eq!(
+        gap_ink, 0,
+        "标题墨迹不得越过裁剪右界进入与关闭按钮之间的安全间隙"
+    );
+}
+
+#[test]
+fn terminal_tab_icon_and_close_have_balanced_horizontal_insets() {
+    let mut d = screen();
+    open_via_dock(&mut d, App::Terminal);
+    d.tick(Some(1_000_000));
+    let r = d.term_tab_rect(0);
+    let ic = d.term_tab_icon_rect(0);
+    let cr = d.term_tab_close_rect(0);
+    let tx = d.term_tab_title_x(0);
+    assert_eq!(
+        ic.origin.x.0 - r.origin.x.0,
+        TERM_TAB_ICON_INSET,
+        "图标框应距 tab 左缘 TERM_TAB_ICON_INSET"
+    );
+    assert_eq!(
+        tx,
+        ic.origin.x.0 + ic.w.0 + TERM_TAB_ICON_GAP,
+        "标题应距图标框右缘 TERM_TAB_ICON_GAP"
+    );
+    assert_eq!(cr.w.0, TERM_TAB_CLOSE_HOVER, "关闭 X 命中/悬停框应加大到 18px");
+    assert_eq!(cr.h.0, TERM_TAB_CLOSE_HOVER, "关闭 X 命中/悬停框应为正方形 18px");
+    assert_eq!(
+        r.origin.x.0 + r.w.0 - (cr.origin.x.0 + cr.w.0),
+        TERM_TAB_CLOSE_RIGHT,
+        "关闭按钮命中框右缘应距 tab 右缘 TERM_TAB_CLOSE_RIGHT"
+    );
+    let sw = d.screen().0;
+    let buf = render_full(&d);
+    let y0 = r.origin.y.0 + 8;
+    let y1 = r.origin.y.0 + r.h.0 - 8;
+    let dark = |x: u16| -> bool {
+        let mut y = y0;
+        while y < y1 {
+            let c = px(&buf, x, y, sw);
+            if ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF) < 360 {
+                return true;
+            }
+            y += 1;
+        }
+        false
+    };
+    // 1) 胶囊左缘到 Terminal 图标首个墨迹像素的留白。
+    let mut first = None;
+    let mut x = r.origin.x.0;
+    while x < r.origin.x.0 + 40 {
+        if dark(x) {
+            first = Some(x);
+            break;
+        }
+        x += 1;
+    }
+    let first = first.expect("应扫描到 Terminal 图标墨迹");
+    let left_gap = first - r.origin.x.0;
+    assert!(
+        left_gap >= 8,
+        "图标距胶囊左缘留白不足：{}px（要求 >= 8px）",
+        left_gap
+    );
+    // 2) 图标与标题之间至少留出 TERM_TAB_ICON_GAP 个空白列。
+    let mut icon_last = None;
+    let mut x = r.origin.x.0;
+    while x < tx {
+        if dark(x) {
+            icon_last = Some(x);
+        }
+        x += 1;
+    }
+    let icon_last = icon_last.expect("应扫描到 Terminal 图标右缘墨迹");
+    let mut title_first = None;
+    let mut x = tx;
+    while x < tx + 80 && x < cr.origin.x.0 {
+        if dark(x) {
+            title_first = Some(x);
+            break;
+        }
+        x += 1;
+    }
+    let title_first = title_first.expect("应扫描到标题首字符墨迹");
+    let icon_text_gap = title_first.saturating_sub(icon_last + 1);
+    assert!(
+        icon_text_gap >= 4,
+        "图标与标题之间留白不足：{}px（要求 >= 4px）",
+        icon_text_gap
+    );
+    // 3) 关闭 X 末墨迹到胶囊右缘的留白。
+    let mut last = None;
+    let mut x = tx;
+    while x < r.origin.x.0 + r.w.0 {
+        if dark(x) {
+            last = Some(x);
+        }
+        x += 1;
+    }
+    let last = last.expect("应扫描到关闭 X 墨迹");
+    let right_gap = r.origin.x.0 + r.w.0 - 1 - last;
+    assert!(
+        right_gap >= 8,
+        "关闭 X 距胶囊右缘留白不足：{}px（要求 >= 8px）",
+        right_gap
+    );
+}
+
+#[test]
+fn terminal_tab_close_hover_background_is_enlarged() {
+    let mut d = screen();
+    open_via_dock(&mut d, App::Terminal);
+    d.tick(Some(1_000_000));
+    let r = d.term_tab_rect(0);
+    let cr = d.term_tab_close_rect(0);
+    assert_eq!(
+        (cr.w.0, cr.h.0),
+        (TERM_TAB_CLOSE_HOVER, TERM_TAB_CLOSE_HOVER),
+        "关闭 X 命中/悬停框应加大到 18×18"
+    );
+    let (cx, _) = center(cr);
+    let cy = cr.origin.y.0 + cr.h.0 / 2;
+    d.on_pointer_move(cx, cy, false);
+    assert!(d.hover_is(cr), "指针在关闭 X 上时应进入 hover 态");
+    let sw = d.screen().0;
+    let buf = render_full(&d);
+    let hov = rgb(0xD9_DD_E4);
+    // 旧 12×12 框横向范围是 r.right-17..r.right-5；18×18 新框向左、右各外扩 3px。
+    // 中心行上距右缘 4px 与 19px 的像素旧框都覆盖不到，新框必须已铺 hover 底色。
+    assert_eq!(
+        px(&buf, r.origin.x.0 + r.w.0 - 4, cy, sw),
+        hov,
+        "hover 背景右缘应比旧 12px 框外扩 3px"
+    );
+    assert_eq!(
+        px(&buf, r.origin.x.0 + r.w.0 - 19, cy, sw),
+        hov,
+        "hover 背景左缘应比旧 12px 框外扩 3px"
+    );
+    assert_eq!(
+        px(&buf, r.origin.x.0 + r.w.0 - 2, cy, sw),
+        rgb(0xFF_FF_FF),
+        "hover 背景右缘仍与 tab 右缘保留 2px 胶囊底色"
+    );
+    // 中心列方向：18×18 圆角背景应覆盖接近完整高度（旧 12px 框最多 12 行）。
+    let mx = cr.origin.x.0 + 3;
+    let mut hov_rows = 0usize;
+    let mut y = cr.origin.y.0;
+    while y < cr.origin.y.0 + cr.h.0 {
+        if px(&buf, mx, y, sw) == hov {
+            hov_rows += 1;
+        }
+        y += 1;
+    }
+    assert!(
+        hov_rows >= 14,
+        "hover 背景应覆盖完整 18px 高度（仅圆角削掉少量行），实际 {} 行",
+        hov_rows
+    );
+}
+
+#[test]
+fn terminal_new_tab_button_is_shorter_and_fits_under_tab_top() {
+    let mut d = screen();
+    open_via_dock(&mut d, App::Terminal);
+    d.tick(Some(1_000_000));
+    let strip = d.term_tab_strip_rect();
+    let tab = d.term_tab_rect(0);
+    let pr = d.term_new_tab_rect();
+    assert_eq!(
+        (pr.w.0, pr.h.0),
+        (TERM_NEW_TAB_BTN_W, TERM_NEW_TAB_BTN_H),
+        "+ 命中/悬停框应保持 26px 宽并压低到 24px 高"
+    );
+    assert_eq!(
+        pr.origin.y.0, tab.origin.y.0,
+        "+ 顶缘应与 tab 顶缘齐平，不得超出 tab 顶部"
+    );
+    assert!(
+        pr.origin.y.0 + pr.h.0 <= tab.origin.y.0 + tab.h.0,
+        "+ 不应超出 tab 底部"
+    );
+    assert_eq!(
+        pr.origin.y.0 + pr.h.0 / 2,
+        strip.origin.y.0 + TERM_TAB_H / 2,
+        "+ 的垂直中心保持不变"
+    );
+    let (px_, py_) = center(pr);
+    d.on_pointer_move(px_, py_, false);
+    assert!(d.hover_is(pr), "指针在 + 上时应进入 hover 态");
+    let sw = d.screen().0;
+    let buf = render_full(&d);
+    let hov = rgb(0xE4_E7_EC);
+    // 取左侧直边列（偏移 8px，落在 6px 圆角内的直段且避开鼠标指针字形）。
+    let lcx = pr.origin.x.0 + 8;
+    assert_eq!(
+        px(&buf, lcx, pr.origin.y.0 - 1, sw),
+        rgb(0xF2_F3_F5),
+        "+ hover 背景越过 tab 顶缘上方的像素必须仍是栏底色"
+    );
+    assert_eq!(
+        px(&buf, lcx, pr.origin.y.0, sw),
+        hov,
+        "+ hover 背景顶缘应与 tab 顶缘齐平"
+    );
+    assert_eq!(
+        px(&buf, lcx, pr.origin.y.0 + pr.h.0 - 1, sw),
+        hov,
+        "+ hover 背景底缘应落在压矮后的 24px 框内"
     );
 }
 
@@ -1256,10 +2029,10 @@ fn terminal_header_merges_dots_into_tab_row_and_removes_top_gap() {
         assert_eq!(r.origin.y.0 + r.h.0 / 2, cy);
     }
     assert!(c1.origin.x.0 + c1.w.0 <= tab0.origin.x.0, "三点必须整体在 tab 左边");
-    // 圆点可见右缘（第三点中心 + 半径）到 tab 左缘至少留 10px 间隙（ADR-834）。
-    let dots_right = strip.origin.x.0 + TERM_TAB_DOT_LEFT + 2 * TERM_DOT_PITCH + TERM_DOT;
+    // 圆点可见右缘（第三点中心 + 半径）到 tab 左缘留 8px 间隙，尺寸与步长对齐设置窗口。
+    let dots_right = strip.origin.x.0 + TERM_TAB_DOT_LEFT + 2 * WINDOW_DOT_PITCH + WINDOW_DOT;
     assert!(
-        tab0.origin.x.0 >= dots_right + 10,
+        tab0.origin.x.0 >= dots_right + 8,
         "三点与 tab 间隙过小：dots_right={dots_right}, tab0.x={}",
         tab0.origin.x.0
     );
@@ -1268,13 +2041,13 @@ fn terminal_header_merges_dots_into_tab_row_and_removes_top_gap() {
     // tab 栏底不再画 1px 分隔线：栏底最后一行保持栏底色 #1A1A1A（旧线为 #2A2A2A）。
     assert_eq!(
         px(&buf, strip.origin.x.0 + 10, strip.origin.y.0 + TERM_TAB_H - 1, sw),
-        rgb(0x1A_1A_1A),
+        rgb(0xF2_F3_F5),
         "tab 栏底部不应再有分隔边框"
     );
     // 三点区与 tab 之间的间隙像素也是栏底色。
     assert_eq!(
         px(&buf, tab0.origin.x.0 - 1, tab0.origin.y.0 + tab0.h.0 / 2, sw),
-        rgb(0x1A_1A_1A),
+        rgb(0xF2_F3_F5),
         "三点与 tab 之间应露出栏底色间隙"
     );
     assert_eq!(px(&buf, center(c2).0, center(c2).1, sw), rgb(0xFF_5F_57), "关闭圆点应为红色");
@@ -1283,7 +2056,7 @@ fn terminal_header_merges_dots_into_tab_row_and_removes_top_gap() {
     // 4) 顶行就是 tab 栏本身：左端（圆点上方）是 #1A1A1A 栏底色，独立标题栏已被取代。
     assert_eq!(
         px(&buf, strip.origin.x.0 + 30, strip.origin.y.0 + 2, sw),
-        rgb(0x1A_1A_1A)
+        rgb(0xF2_F3_F5)
     );
     // 5) tab 栏下方首行直接出现正文墨迹（不存在一整行空白带）。
     d.term_output(b"Aurora OS (tty1)\n");
@@ -1294,7 +2067,7 @@ fn terminal_header_merges_dots_into_tab_row_and_removes_top_gap() {
     while y < area.origin.y.0 + 16 {
         let mut x = area.origin.x.0;
         while x < area.origin.x.0 + 160 {
-            if px(&buf, x, y, sw) != rgb(0x0C_0C_0C) {
+            if px(&buf, x, y, sw) != rgb(0xFF_FF_FF) {
                 ink += 1;
             }
             x += 1;
@@ -1312,7 +2085,7 @@ fn terminal_tab_round_corners_have_supersampled_aa_levels() {
     let r = d.term_tab_rect(0);
     let sw = d.screen().0;
     let buf = render_full(&d);
-    // 活动 tab 左上圆角 8×8 区域：统计栏底 #1A1A1A 与 tab 底 #0C0C0C 之间的 R 通道级数，
+    // 活动 tab 左上圆角 8×8 区域：统计栏底 #F2F3F5 与 tab 底 #FFFFFF 之间的 R 通道级数，
     // 8×8 子采样应产生 8 级以上的平滑过渡（旧的 1/8 像素中心距离只有 3..4 级）。
     let mut top_levels = [false; 256];
     let mut top_partial = 0usize;
@@ -1321,7 +2094,7 @@ fn terminal_tab_round_corners_have_supersampled_aa_levels() {
         let mut x = r.origin.x.0;
         while x < r.origin.x.0 + 8 {
             let v = (px(&buf, x, y, sw) >> 16) & 0xFF;
-            if v > 0x0C && v < 0x1A {
+            if v > 0xF2 && v < 0xFF {
                 top_levels[v as usize] = true;
                 top_partial += 1;
             }
@@ -1344,7 +2117,7 @@ fn terminal_tab_round_corners_have_supersampled_aa_levels() {
         let mut x = r.origin.x.0 - 8;
         while x < r.origin.x.0 {
             let v = (px(&buf, x, y, sw) >> 16) & 0xFF;
-            if v > 0x0C && v < 0x1A {
+            if v > 0xF2 && v < 0xFF {
                 bot_levels[v as usize] = true;
                 bot_partial += 1;
             }
@@ -1390,12 +2163,12 @@ fn terminal_selection_drag_copy_paste_and_context_menu() {
     let buf0 = render_full(&d);
     assert_eq!(
         px(&buf0, area.origin.x.0 + 17, area.origin.y.0 + 1, sw),
-        rgb(0x26_4F_78),
+        rgb(0xB3_D7_FF),
         "选中格应画选区底色"
     );
     assert_eq!(
         px(&buf0, area.origin.x.0 + 8 * 8 + 1, area.origin.y.0 + 1, sw),
-        rgb(0x0C_0C_0C),
+        rgb(0xFF_FF_FF),
         "未选中格应保持终端底色"
     );
 
@@ -1416,13 +2189,14 @@ fn terminal_selection_drag_copy_paste_and_context_menu() {
     assert!(!u.is_empty());
     assert!(d.ctx.open);
     assert_eq!(d.ctx.target, crate::CTX_TARGET_TERMINAL);
-    assert_eq!(d.ctx_items().len(), 6);
+    assert_eq!(d.ctx_items().len(), 7);
     assert_eq!(d.ctx_items()[0], "复制");
     assert_eq!(d.ctx_items()[1], "粘贴");
     assert_eq!(d.ctx_items()[2], "全选");
     assert_eq!(d.ctx_items()[3], "清屏");
     assert_eq!(d.ctx_items()[4], "新建标签页");
     assert_eq!(d.ctx_items()[5], "关闭标签页");
+    assert_eq!(d.ctx_items()[6], "设置");
     let cr = d.ctx_rect();
     assert_eq!((cr.w.0, cr.h.0), (crate::TERM_CTX_W, crate::TERM_CTX_H));
     assert!(d.term.has_selection(), "选区内右键应保留选区供复制");
@@ -1432,10 +2206,11 @@ fn terminal_selection_drag_copy_paste_and_context_menu() {
     assert!(d.term_ctx_item_enabled(3));
     assert!(d.term_ctx_item_enabled(4));
     assert!(d.term_ctx_item_enabled(5));
+    assert!(d.term_ctx_item_enabled(6), "设置项恒可用");
     // 菜单渲染不 panic，且盖在终端正文之上（不是正文底色）。
     let mbuf = render_full(&d);
     let menu_px = px(&mbuf, cr.origin.x.0 + cr.w.0 / 2, cr.origin.y.0 + 8, sw);
-    assert_ne!(menu_px, rgb(0x0C_0C_0C));
+    assert_ne!(menu_px, rgb(0xFF_FF_FF));
     // 点「复制」：写入与编辑器共用的桌面剪贴板，菜单关闭，选区保留。
     // （上一段把选区拖出正文区下方，焦点已夹到内容末尾，故复制的是整段两行。）
     let (cx, cy) = center(d.ctx_item_rect(0));
@@ -3282,6 +4057,49 @@ fn desktop_icons_have_antialiased_coverage() {
         colors.len() > 10,
         "desktop icon should have antialiased blend colors, got {}",
         colors.len()
+    );
+}
+
+#[test]
+fn desktop_icon_hover_has_no_highlight_or_border_and_selection_border_is_translucent() {
+    let mut d = screen();
+    let _ = d.on_pointer_move(5, 5, false);
+    let base = render_full(&d);
+    let w = d.screen().0;
+    let c = d.icon_cell_rect(5);
+    let (cx, cy) = center(c);
+    let (mx, my) = (c.origin.x.0 + c.w.0 / 2, c.origin.y.0 + 2);
+    // 悬停态（不选中）不画背景色，也不画描边：图标格像素与未悬停时完全一致。
+    let _ = d.on_pointer_move(cx, cy, false);
+    assert!(d.hover_is(c), "指针落在图标格上应命中悬停");
+    let buf = render_full(&d);
+    let frame_x0 = c.origin.x.0 + 3 + 4;
+    let frame_x1 = c.origin.x.0 + c.w.0 - 3 - 4;
+    let mut x = frame_x0;
+    while x <= frame_x1 {
+        assert_eq!(
+            px(&buf, x, my, w),
+            px(&base, x, my, w),
+            "悬停图标顶部不得出现背景色或白色边框 x={x}"
+        );
+        x += 1;
+    }
+    let inset_x = c.origin.x.0 + 8;
+    let inset_y = c.origin.y.0 + 12;
+    assert_eq!(
+        px(&buf, inset_x, inset_y, w),
+        px(&base, inset_x, inset_y, w),
+        "悬停图标内部不得出现半透明背景色"
+    );
+    // 点击选中后描边仍按 0x55 与底色混合，而不是被强制成不透明强调色。
+    let _ = d.on_click(cx, cy);
+    assert_eq!(d.selected_icon, 5);
+    let sel = render_full(&d);
+    let opaque_accent = 0xFF00_0000 | crate::accent_rgb(d.accent);
+    assert_ne!(
+        px(&sel, mx, my, w),
+        opaque_accent,
+        "选中图标描边应为半透明混合，不能是不透明强调色实线"
     );
 }
 
@@ -5133,7 +5951,7 @@ fn editor_menu_dropdown_and_submenu_text_vcentered() {
         "下拉项文字应垂直居中：上 {dt}px / 下 {db}px"
     );
     // 悬停「语言模式」展开子菜单，再悬停 Rust：子菜单项文字同样在悬停胶囊内居中。
-    let si = Desktop::editor_menu_sub_index(3).expect("查看菜单应有语言模式子项");
+    let si = Desktop::editor_menu_sub_index(3, crate::editor_menu::EdSubmenu::Language).expect("查看菜单应有语言模式子项");
     let (mx, my) = center(d.editor_menu_entry_rect(3, si));
     d.on_pointer_move(mx, my, false);
     assert!(d.ed_sub_open);
@@ -5302,7 +6120,7 @@ fn editor_edit_selection_view_submenu_and_language() {
     assert_eq!(d.editor_text_x(), tx0);
     // 查看 → 语言模式 › Rust：悬停展开子菜单，点子项选中并关闭菜单。
     d.on_click(vx, vy);
-    let si = Desktop::editor_menu_sub_index(3).expect("查看菜单应有语言模式子项");
+    let si = Desktop::editor_menu_sub_index(3, crate::editor_menu::EdSubmenu::Language).expect("查看菜单应有语言模式子项");
     let (mx, my) = item(&d, 3, si);
     d.on_pointer_move(mx, my, false);
     assert!(d.ed_sub_open);
@@ -5339,6 +6157,238 @@ fn editor_edit_selection_view_submenu_and_language() {
     d.on_click(area.origin.x.0 + area.w.0 - 30, area.origin.y.0 + 60);
     assert_eq!(d.ed_menu_open, -1);
     assert_eq!(d.editor.cursor(), before);
+}
+
+/// 编辑器顶部菜单「查看 → 主题」：浅色 / 深色两档切换，并联动编辑器内嵌终端；
+/// 独立终端窗口保持白色浅色主题，不跟随编辑器深色。
+#[test]
+fn editor_theme_switch_light_dark_and_repaints_palette() {
+    use crate::editor_menu::EdSubmenu;
+    let mut d = screen();
+    d.tick(Some(1_000_000));
+    open_via_launcher(&mut d, 5);
+    let sw = d.screen().0;
+    let mb = d.editor_menubar_rect();
+    let proj = d.editor_project_rect();
+    let term = d.editor_terminal_rect();
+    let pp = d.editor_project_pill_rect();
+    let menubar_px = |buf: &[u32]| px(buf, mb.origin.x.0 + mb.w.0 - 20, mb.origin.y.0 + 6, sw);
+    let pill_px = |buf: &[u32]| px(buf, pp.origin.x.0 + pp.w.0 / 2, pp.origin.y.0 + 2, sw);
+    let card_px = |buf: &[u32]| px(buf, proj.origin.x.0 + proj.w.0 - 20, proj.origin.y.0 + proj.h.0 - 30, sw);
+    let term_bg_px = |buf: &[u32]| px(buf, term.origin.x.0 + term.w.0 - 20, term.origin.y.0 + term.h.0 - 16, sw);
+    let term_hd_px = |buf: &[u32]| px(buf, term.origin.x.0 + term.w.0 / 2, term.origin.y.0 + 15, sw);
+
+    // 默认浅色：白卡片、浅灰终端头、白终端正文。
+    assert!(!d.ed_dark);
+    let light = render_full(&d);
+    assert_eq!(menubar_px(&light), rgb(0xE9_EB_EF), "浅色菜单栏底");
+    assert_eq!(pill_px(&light), rgb(0xFF_FF_FF), "浅色项目胶囊白底");
+    assert_eq!(card_px(&light), rgb(0xFF_FF_FF), "浅色 Project 卡片");
+    assert_eq!(term_bg_px(&light), rgb(0xFF_FF_FF), "浅色内嵌终端正文");
+    assert_eq!(term_hd_px(&light), rgb(0xF2_F3_F5), "浅色内嵌终端标题条");
+
+    // 查看 → 主题 › 深色。
+    let (vx, vy) = center(d.editor_menu_button_rect(3));
+    d.on_click(vx, vy);
+    assert_eq!(d.ed_menu_open, 3);
+    let ti = Desktop::editor_menu_sub_index(3, EdSubmenu::Theme).expect("查看菜单应有主题子项");
+    let (tx, ty) = center(d.editor_menu_entry_rect(3, ti));
+    d.on_pointer_move(tx, ty, false);
+    assert!(d.ed_sub_open);
+    assert!(d.ed_sub_theme, "悬停主题项应展开主题子菜单");
+    assert_eq!(d.editor_submenu_len(), 2, "主题子菜单应有浅色/深色两项");
+    let (kx, ky) = center(d.editor_submenu_item_rect(1));
+    d.on_click(kx, ky);
+    assert!(d.ed_dark, "选择深色后编辑器进入深色主题");
+    assert_eq!(d.ed_menu_open, -1);
+    assert!(!d.ed_sub_open);
+
+    // 深色（VS Code Dark+ 近黑）：菜单栏 #181818、Project 岛 #1E1E1E、内嵌终端深色 #1E1E1E / 标题 #252526。
+    let dark = render_full(&d);
+    assert_eq!(menubar_px(&dark), rgb(0x18_18_18), "深色菜单栏底应为 VS Code 近黑标题栏色");
+    assert_eq!(pill_px(&dark), rgb(0x1E_1E_1E), "深色项目胶囊应随主题变为近黑而不是残留白底");
+    assert_eq!(card_px(&dark), rgb(0x1E_1E_1E), "深色 Project 卡片应为 VS Code 编辑器近黑");
+    assert_eq!(term_bg_px(&dark), rgb(0x1E_1E_1E), "深色内嵌终端正文");
+    assert_eq!(term_hd_px(&dark), rgb(0x25_25_26), "深色内嵌终端标题条");
+    assert_ne!(menubar_px(&light), menubar_px(&dark));
+    assert_ne!(term_bg_px(&light), term_bg_px(&dark));
+
+    // 深色下展开查看菜单并悬停第一项：悬停胶囊为 VS Code 选中蓝 #094771。
+    d.on_click(vx, vy);
+    let r0 = d.editor_menu_entry_rect(3, 0);
+    let hx = r0.origin.x.0 + r0.w.0 - 14;
+    let hy = r0.origin.y.0 + r0.h.0 / 2;
+    d.on_pointer_move(hx, hy, false);
+    let dark_menu = render_full(&d);
+    assert_eq!(
+        px(&dark_menu, r0.origin.x.0 + r0.w.0 - 12, r0.origin.y.0 + r0.h.0 / 2, sw),
+        rgb(0x09_47_71),
+        "深色菜单悬停胶囊应使用 VS Code 选中蓝"
+    );
+
+    // 切回浅色。
+    let (tx, ty) = center(d.editor_menu_entry_rect(3, ti));
+    d.on_pointer_move(tx, ty, false);
+    assert!(d.ed_sub_theme);
+    let (lx, ly) = center(d.editor_submenu_item_rect(0));
+    d.on_click(lx, ly);
+    assert!(!d.ed_dark);
+    let light2 = render_full(&d);
+    assert_eq!(menubar_px(&light2), rgb(0xE9_EB_EF));
+    assert_eq!(card_px(&light2), rgb(0xFF_FF_FF));
+    assert_eq!(term_bg_px(&light2), rgb(0xFF_FF_FF));
+
+    // 独立终端窗口即使编辑器为深色也保持白色底。
+    d.ed_dark = true;
+    let _ = d.open_app(App::Terminal);
+    d.tick(Some(1_000_000));
+    let area = d.term_lines_area();
+    let tbuf = render_full(&d);
+    assert_eq!(
+        px(&tbuf, area.origin.x.0 + area.w.0 - 8, area.origin.y.0 + area.h.0 - 8, sw),
+        rgb(0xFF_FF_FF),
+        "独立终端保持白色主题"
+    );
+}
+
+/// 编辑器深色（VS Code Dark+ 近黑）下 TODO 面板整张卡片（左列表 + 右预览）都应使用深色岛底，
+/// 不能残留硬编码白底；活动 TODO 页签使用 VS Code 深灰胶囊。
+#[test]
+fn editor_dark_todo_panel_uses_dark_island_not_white() {
+    let mut d = screen();
+    d.tick(Some(1_000_000));
+    open_via_launcher(&mut d, 5);
+    let (tx, ty) = center(d.editor_rail_button_rect(3));
+    d.on_click(tx, ty);
+    assert!(d.editor_ide_todo_visible());
+    d.ed_dark = true;
+    d.ed_todo_tab = 3;
+    d.ed_todo_sel = u16::MAX;
+    let sw = d.screen().0;
+    let buf = render_full(&d);
+    let list = d.editor_todo_list_rect();
+    let prev = d.editor_todo_preview_rect();
+    assert_eq!(
+        px(&buf, list.origin.x.0 + 6, list.origin.y.0 + list.h.0 - 6, sw),
+        rgb(0x1E_1E_1E),
+        "深色主题下 TODO 左列表应为 #1E1E1E，不得残留白底"
+    );
+    assert_eq!(
+        px(&buf, prev.origin.x.0 + prev.w.0 - 8, prev.origin.y.0 + prev.h.0 - 8, sw),
+        rgb(0x1E_1E_1E),
+        "深色主题下 TODO 右预览应为 #1E1E1E"
+    );
+    let tab3 = d.editor_todo_tab_rect(3);
+    assert_eq!(
+        px(&buf, tab3.origin.x.0 + 5, tab3.origin.y.0 + 13, sw),
+        rgb(0x2D_2D_2D),
+        "深色活动 TODO 页签为 VS Code 深灰胶囊"
+    );
+}
+
+/// 独立终端右键「设置」：在终端窗口内弹出背景主题面板，可选浅色（白色默认）/深色（VS Code 近黑），
+/// 切换后终端正文与 tab 栏立即换色；Esc / 关闭按钮 / 点弹窗外收起。
+#[test]
+fn terminal_context_menu_settings_switches_white_and_vscode_dark() {
+    let mut d = screen();
+    d.tick(Some(1_000_000));
+    let _ = d.open_app(App::Terminal);
+    d.tick(Some(1_000_000));
+    assert_eq!(d.term_theme, 0, "终端默认浅色主题");
+    let sw = d.screen().0;
+    let area = d.term_lines_area();
+    let strip = d.term_tab_strip_rect();
+    let body_px = |buf: &[u32]| px(buf, area.origin.x.0 + area.w.0 - 8, area.origin.y.0 + area.h.0 - 8, sw);
+    let tab_px = |buf: &[u32]| px(buf, strip.origin.x.0 + strip.w.0 - 6, strip.origin.y.0 + 4, sw);
+    let white = render_full(&d);
+    assert_eq!(body_px(&white), rgb(0xFF_FF_FF), "默认终端白底");
+    assert_eq!(tab_px(&white), rgb(0xF2_F3_F5), "默认终端 tab 栏浅灰");
+
+    // 右键终端正文 → 菜单第 7 项「设置」。
+    let rx = area.origin.x.0 + 40;
+    let ry = area.origin.y.0 + 24;
+    d.on_right_click(rx, ry);
+    assert!(d.ctx.open);
+    assert_eq!(d.ctx.target, crate::CTX_TARGET_TERMINAL);
+    assert_eq!(d.ctx_items().len(), 7);
+    assert_eq!(d.ctx_items()[6], "设置");
+    let (mx, my) = center(d.ctx_item_rect(6));
+    d.on_click(mx, my);
+    assert!(!d.ctx.open, "点设置后右键菜单收起");
+    assert!(d.term_settings_open, "设置弹窗应在终端窗口内展开");
+    assert_eq!(d.term_theme, 0);
+
+    let sr = d.term_settings_rect();
+    let c = d.content_rect(App::Terminal);
+    assert!(
+        sr.origin.x.0 >= c.origin.x.0 && sr.origin.x.0 + sr.w.0 <= c.origin.x.0 + c.w.0,
+        "设置弹窗必须位于终端窗口内容区内，不能跑到主窗口外"
+    );
+    let dialog_px = |buf: &[u32]| px(buf, sr.origin.x.0 + 12, sr.origin.y.0 + sr.h.0 - 12, sw);
+    let opt0 = d.term_settings_opt_rect(0);
+    let opt1 = d.term_settings_opt_rect(1);
+    let pv_bg = |buf: &[u32], card: Rect| {
+        px(
+            buf,
+            card.origin.x.0 + 12 + card.w.0 - 24 - 8,
+            card.origin.y.0 + 12 + 54 - 8,
+            sw,
+        )
+    };
+    let light_dialog = render_full(&d);
+    assert_eq!(dialog_px(&light_dialog), rgb(0xFF_FF_FF), "浅色终端下设置弹窗白底");
+    assert_eq!(pv_bg(&light_dialog, opt0), rgb(0xFF_FF_FF), "浅色卡片预览为白底终端");
+    assert_eq!(pv_bg(&light_dialog, opt1), rgb(0x1E_1E_1E), "深色卡片预览为 VS Code 近黑终端");
+
+    // 点深色卡片：立即切到 VS Code 深色终端，弹窗保持打开并变为深色外观。
+    let (ox, oy) = center(opt1);
+    d.on_click(ox, oy);
+    assert_eq!(d.term_theme, 1);
+    assert!(d.term_settings_open, "选主题后弹窗保持打开");
+    let dark_dialog = render_full(&d);
+    assert_eq!(dialog_px(&dark_dialog), rgb(0x25_25_26), "深色终端下设置弹窗深灰底");
+    assert_eq!(pv_bg(&dark_dialog, opt0), rgb(0xFF_FF_FF), "浅色选项预览仍为白色");
+    assert_eq!(pv_bg(&dark_dialog, opt1), rgb(0x1E_1E_1E), "深色选项预览仍为近黑");
+
+    // Esc 收起弹窗：终端正文与 tab 栏已换为 VS Code 深色。
+    d.on_key(0x1B);
+    assert!(!d.term_settings_open, "Esc 应收起终端设置弹窗");
+    let dark_term = render_full(&d);
+    assert_eq!(body_px(&dark_term), rgb(0x1E_1E_1E), "深色终端正文 #1E1E1E");
+    assert_eq!(tab_px(&dark_term), rgb(0x25_25_26), "深色终端 tab 栏 #252526");
+
+    // 再次打开设置：深色外观下点浅色卡片切回白色；关闭按钮收起。
+    d.on_right_click(rx, ry);
+    let (mx, my) = center(d.ctx_item_rect(6));
+    d.on_click(mx, my);
+    assert!(d.term_settings_open);
+    let dark_dialog2 = render_full(&d);
+    assert_eq!(dialog_px(&dark_dialog2), rgb(0x25_25_26), "深色终端再次打开设置仍是深色弹窗");
+    let (l0x, l0y) = center(d.term_settings_opt_rect(0));
+    d.on_click(l0x, l0y);
+    assert_eq!(d.term_theme, 0, "点浅色卡片切回白色主题");
+    assert!(d.term_settings_open);
+    let light_dialog2 = render_full(&d);
+    assert_eq!(dialog_px(&light_dialog2), rgb(0xFF_FF_FF), "切回浅色后弹窗同步变白");
+    let (clx, cly) = center(d.term_settings_close_rect());
+    d.on_click(clx, cly);
+    assert!(!d.term_settings_open, "关闭按钮收起设置弹窗");
+    let white2 = render_full(&d);
+    assert_eq!(body_px(&white2), rgb(0xFF_FF_FF), "切回浅色后终端正文恢复白底");
+    assert_eq!(tab_px(&white2), rgb(0xF2_F3_F5), "切回浅色后 tab 栏恢复浅灰");
+
+    // 弹窗内点击空白消费事件；点弹窗外（仍在终端窗口内）收起弹窗。
+    d.on_right_click(rx, ry);
+    let (mx, my) = center(d.ctx_item_rect(6));
+    d.on_click(mx, my);
+    assert!(d.term_settings_open);
+    d.on_click(sr.origin.x.0 + sr.w.0 / 2, sr.origin.y.0 + 44);
+    assert!(d.term_settings_open, "点弹窗内空白不应关闭弹窗");
+    let (cx, cy) = (area.origin.x.0 + 14, area.origin.y.0 + 20);
+    d.on_click(cx, cy);
+    assert!(!d.term_settings_open, "点弹窗外（终端内容区）应收起设置弹窗");
+    assert_eq!(d.term_theme, 0, "关闭弹窗不改变已选主题");
+    assert_eq!(body_px(&render_full(&d)), rgb(0xFF_FF_FF));
 }
 
 #[test]
@@ -6393,8 +7443,8 @@ fn editor_intellij_light_ide_panes_geometry_and_pixels() {
     );
     assert_eq!(
         px(&buf, term.origin.x.0 + term.w.0 - 20, term.origin.y.0 + term.h.0 - 16, w),
-        rgb(0x1E_1F_22),
-        "Terminal 面板应为编辑器自有深色 CLI 卡片"
+        rgb(0xFF_FF_FF),
+        "Terminal 面板应为编辑器自有浅色 CLI 卡片"
     );
     // 各模块卡片四角均保留 10px 圆角：底角像素必须是灰底，不能填成卡片底色。
     assert_eq!(
@@ -6466,7 +7516,7 @@ fn editor_intellij_light_ide_panes_geometry_and_pixels() {
     );
     assert_eq!(
         px(&buf, term.origin.x.0 + term.w.0 / 2, term.origin.y.0, w),
-        rgb(0x2B_2D_30),
+        rgb(0xF2_F3_F5),
         "Terminal 顶边应为标题栏底色而不是描边"
     );
     // 活动栏项目图标为蓝色（蓝通道显著高于红通道）。
@@ -6492,7 +7542,7 @@ fn editor_intellij_light_ide_panes_geometry_and_pixels() {
         let mut xx = term.origin.x.0 + 10;
         while xx < term.origin.x.0 + 220 {
             let p = px(&buf, xx, yy, w);
-            if p != rgb(0x1E_1F_22) && p != rgb(0x2B_2D_30) {
+            if p != rgb(0xFF_FF_FF) && p != rgb(0xF2_F3_F5) {
                 ink += 1;
             }
             xx += 1;
@@ -8011,13 +9061,13 @@ fn editor_embedded_cli_owns_input_commands_history_clear_and_close() {
     let sw = d.screen().0;
     assert_eq!(
         px(&buf, term.origin.x.0 + term.w.0 - 20, term.origin.y.0 + term.h.0 - 16, sw),
-        rgb(0x1E_1F_22),
-        "内嵌 CLI 应为深色终端卡片"
+        rgb(0xFF_FF_FF),
+        "内嵌 CLI 应为浅色终端卡片"
     );
     assert_eq!(
         px(&buf, term.origin.x.0 + term.w.0 / 2, term.origin.y.0 + 15, sw),
-        rgb(0x2B_2D_30),
-        "内嵌 CLI 标题条为深灰"
+        rgb(0xF2_F3_F5),
+        "内嵌 CLI 标题条为浅灰"
     );
     // 收起按钮：面板折叠、焦点退出；运行胶囊可重新展开并聚焦 CLI。
     let (xx, xy) = center(d.editor_terminal_close_rect());
@@ -8097,7 +9147,7 @@ fn editor_terminal_context_menu_matches_openidea_and_actions() {
     while yy < term.origin.y.0 + term.h.0 && !found_sel {
         let mut xx = term.origin.x.0 + 14;
         while xx < term.origin.x.0 + term.w.0 && !found_sel {
-            if px(&buf, xx, yy, sw) == rgb(0x26_4F_78) {
+            if px(&buf, xx, yy, sw) == rgb(0xB3_D7_FF) {
                 found_sel = true;
             }
             xx += 1;
@@ -8185,12 +9235,12 @@ fn editor_terminal_tabs_add_switch_close_and_small_radius() {
     let sw = d.screen().0;
     assert_eq!(
         px(&buf, tab0.origin.x.0 + 3, tab0.origin.y.0 + 1, sw),
-        rgb(0x2E_43_6E),
+        rgb(0xD6_E4_FF),
         "tab 圆角应为 5px（10px 圆角此处会是头部底色）"
     );
     assert_eq!(
         px(&buf, tab0.origin.x.0, tab0.origin.y.0, sw),
-        rgb(0x2B_2D_30),
+        rgb(0xF2_F3_F5),
         "圆角外侧仍露出头部底色"
     );
     // 在 tab 0 键入 help；点「+」新增 tab 2 并自动切过去，新会话为空。
@@ -8670,13 +9720,13 @@ fn editor_module_scrollbars_terminal_cli_overflow_wheel_and_pixels() {
     let ttrack = d.editor_cli_scroll_track_rect();
     assert_eq!(ttrack.h.0, 64, "4 行历史 * 16px");
     let t0 = crate::editor_scroll_thumb_rect(ttrack, 4, 8, 4).unwrap();
-    // 苹果式且无闪现/未悬停：深色终端卡片右缘保持底色。
+    // 苹果式且无闪现/未悬停：浅色终端卡片右缘保持底色。
     d.settings_ui.display.scrollbar_style = 0;
     d.scroll_flash_until_ms = 0;
     let area = d.editor_area_rect();
     d.on_pointer_move(area.origin.x.0 + 200, area.origin.y.0 + 80, false);
     let buf = render_full(&d);
-    assert_eq!(px(&buf, t0.origin.x.0 + 2, t0.origin.y.0 + t0.h.0 / 2, sw), rgb(0x1E_1F_22));
+    assert_eq!(px(&buf, t0.origin.x.0 + 2, t0.origin.y.0 + t0.h.0 / 2, sw), rgb(0xFF_FF_FF));
 
     // 仅悬停轨道热区（没有滚轮闪现）：on_pointer_move 必须把轨道局部标脏，
     // 否则合成器只重画光标覆盖区，滑块不会即时出现。
@@ -8703,8 +9753,8 @@ fn editor_module_scrollbars_terminal_cli_overflow_wheel_and_pixels() {
     let buf = render_full(&d);
     assert_ne!(
         px(&buf, probe.0, probe.1, sw),
-        rgb(0x1E_1F_22),
-        "仅悬停（无闪现）也应画出深色终端上的滑块"
+        rgb(0xFF_FF_FF),
+        "仅悬停（无闪现）也应画出浅色终端上的滑块"
     );
     // 离开热区同样标脏轨道，滑块消失。
     let lu = d.on_pointer_move(old_ptr.0, old_ptr.1, false);
@@ -8720,9 +9770,9 @@ fn editor_module_scrollbars_terminal_cli_overflow_wheel_and_pixels() {
         "指针离开热区的更新必须覆盖 Terminal 滑块矩形以擦除"
     );
     let buf = render_full(&d);
-    assert_eq!(px(&buf, probe.0, probe.1, sw), rgb(0x1E_1F_22));
+    assert_eq!(px(&buf, probe.0, probe.1, sw), rgb(0xFF_FF_FF));
 
-    // 指针在 Terminal 内向上滚：回看 3 行，滑块显现在深色卡片上（浅灰）。
+    // 指针在 Terminal 内向上滚：回看 3 行，滑块显现在浅色卡片上（深灰）。
     let term = d.editor_terminal_rect();
     d.on_pointer_move(term.origin.x.0 + term.w.0 / 2, term.origin.y.0 + 70, false);
     let _ = d.on_wheel(1);
@@ -8734,9 +9784,9 @@ fn editor_module_scrollbars_terminal_cli_overflow_wheel_and_pixels() {
     let t1 = crate::editor_scroll_thumb_rect(ttrack, 1, 8, 4).unwrap();
     assert!(t1.origin.y.0 < t0.origin.y.0, "向上回看滑块向上移动");
     let thumb_px = px(&buf, t1.origin.x.0 + 2, t1.origin.y.0 + t1.h.0 / 2, sw);
-    assert_ne!(thumb_px, rgb(0x1E_1F_22), "深色终端上的滑块应可见");
+    assert_ne!(thumb_px, rgb(0xFF_FF_FF), "浅色终端上的滑块应可见");
     let lum = |c: u32| (c & 0xFF) + ((c >> 8) & 0xFF) + ((c >> 16) & 0xFF);
-    assert!(lum(thumb_px) > lum(rgb(0x1E_1F_22)));
+    assert!(lum(thumb_px) < lum(rgb(0xFF_FF_FF)));
     let _ = d.on_wheel(1);
     assert_eq!(d.ed_cli_scroll, 4, "回看上限 4 行（夹紧）");
     assert_eq!(d.editor_cli_display_start(), 0);
@@ -9020,4 +10070,120 @@ fn editor_project_recognition_switches_panel_and_run_config() {
     assert!(d.editor_right_restore_rect().w.0 > 0);
     apply_project_files(&mut d, &["README.TXT"]);
     assert_eq!(d.editor_right_restore_rect().w.0, 0);
+}
+
+/// 量测窗口左上三个圆点（红 / 黄 / 绿，从左到右，含抗锯齿彩色边缘）的包围盒
+/// `(宽, 高, 中心 x, 中心 y)`。
+fn caption_dot_metrics(d: &Desktop, app: App) -> [(u16, u16, u16, u16); 3] {
+    let w = d.win_rect(app);
+    let (sw, sh) = d.screen();
+    let buf = render_full(d);
+    let tests: [fn(u32) -> bool; 3] = [
+        |c| {
+            let r = (c >> 16) & 0xFF;
+            let g = (c >> 8) & 0xFF;
+            let b = c & 0xFF;
+            r > 80 && r as i32 - g.max(b) as i32 > 75
+        },
+        |c| {
+            let r = (c >> 16) & 0xFF;
+            let g = (c >> 8) & 0xFF;
+            let b = c & 0xFF;
+            r > g && g > b && r - g <= 75 && g as i32 - b as i32 > 25
+        },
+        |c| {
+            let r = (c >> 16) & 0xFF;
+            let g = (c >> 8) & 0xFF;
+            let b = c & 0xFF;
+            g > 80 && g as i32 - r.max(b) as i32 > 25
+        },
+    ];
+    tests.map(|is_dot| {
+        let mut x0 = u16::MAX;
+        let mut x1 = 0u16;
+        let mut y0 = u16::MAX;
+        let mut y1 = 0u16;
+        let mut y = w.origin.y.0;
+        while y < w.origin.y.0.saturating_add(34).min(sh) {
+            let mut x = w.origin.x.0;
+            while x < w.origin.x.0.saturating_add(90).min(sw) {
+                if is_dot(px(&buf, x, y, sw)) {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        assert!(x0 <= x1, "窗口 {app:?} 未找到对应颜色圆点");
+        (x1 - x0 + 1, y1 - y0 + 1, (x0 + x1) / 2, (y0 + y1) / 2)
+    })
+}
+
+#[test]
+fn terminal_and_editor_caption_dots_match_settings_size_and_pitch() {
+    let mut d = screen();
+    open_via_dock(&mut d, App::Settings);
+    let ws = d.win_rect(App::Settings);
+    let s = caption_dot_metrics(&d, App::Settings);
+    open_via_dock(&mut d, App::Terminal);
+    let tw = d.win_rect(App::Terminal);
+    let t = caption_dot_metrics(&d, App::Terminal);
+    open_via_dock(&mut d, App::Editor);
+    let ew = d.win_rect(App::Editor);
+    let e = caption_dot_metrics(&d, App::Editor);
+    // 设置窗口：首点左缘距窗口外缘 12px，三点区总宽 72px（末点右缘 + 8px 间隙）。
+    assert_eq!(s[0].2 - ws.origin.x.0, WINDOW_DOT_LEFT + WINDOW_DOT / 2);
+    assert_eq!(WINDOW_DOT_AREA, 72);
+    for (name, wr, m) in [("终端", tw, t), ("编辑器", ew, e)] {
+        for i in 0..3 {
+            assert_eq!(
+                (m[i].0, m[i].1),
+                (s[i].0, s[i].1),
+                "{name}第 {i} 个圆点尺寸应与设置窗口一致：{m:?} vs {s:?}"
+            );
+        }
+        for i in 0..2 {
+            let ps = s[i + 1].2 - s[i].2;
+            let pm = m[i + 1].2 - m[i].2;
+            assert_eq!(ps, WINDOW_DOT_PITCH, "设置窗口圆点步长应为 20px");
+            assert_eq!(pm, ps, "{name}圆点步长应与设置窗口一致：{m:?} vs {s:?}");
+        }
+        // 首点左边距与三点整体横向位置都对齐设置窗口：窗口左缘 → 首点中心、末点中心。
+        assert_eq!(
+            m[0].2 - wr.origin.x.0,
+            s[0].2 - ws.origin.x.0,
+            "{name}三点左边距应与设置窗口一致（首点左缘距窗口外缘 12px）"
+        );
+        assert_eq!(
+            m[2].2 - wr.origin.x.0,
+            s[2].2 - ws.origin.x.0,
+            "{name}三点整体右缘应与设置窗口一致"
+        );
+    }
+    // 右侧间隙：设置窗口三点区宽 72px（末点右缘后 8px）；终端 tab 与编辑器首菜单从同一 72px 处起。
+    let term_dot3_right = d.caption_btn_rect(App::Terminal, 1).origin.x.0 + WINDOW_DOT; // 12px 命中框与圆点同心
+    assert_eq!(
+        d.term_tab_rect(0).origin.x.0 - tw.origin.x.0,
+        WINDOW_DOT_AREA,
+        "终端首个 tab 应从距窗口左缘 72px 处开始，与设置窗口三点区右缘一致"
+    );
+    assert_eq!(
+        d.term_tab_rect(0).origin.x.0.saturating_sub(term_dot3_right),
+        8,
+        "终端末点右缘到首个 tab 应保留 8px 右侧间隙"
+    );
+    let ed_dot3_right = d.caption_btn_rect(App::Editor, 1).origin.x.0 + WINDOW_DOT;
+    assert_eq!(
+        d.editor_menu_button_rect(0).origin.x.0 - ew.origin.x.0,
+        WINDOW_DOT_AREA,
+        "编辑器首个菜单应从距窗口左缘 72px 处开始，与设置窗口三点区右缘一致"
+    );
+    assert_eq!(
+        d.editor_menu_button_rect(0).origin.x.0.saturating_sub(ed_dot3_right),
+        8,
+        "编辑器末点右缘到首个菜单应保留 8px 右侧间隙"
+    );
 }

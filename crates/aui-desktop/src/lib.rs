@@ -130,7 +130,7 @@ pub(crate) const T_TX2: u32 = 0xAE_B9_CC;
 pub(crate) const T_TX3: u32 = 0x96_A1_B3;
 pub(crate) const T_WARN: u32 = 0xF5_A5_24;
 pub(crate) const T_GLASS_INK: u32 = 0xFF_FF_FF;
-pub(crate) const T_TERM_BG: u32 = 0x0C_0C_0C;
+pub(crate) const T_TERM_BG: u32 = 0xFF_FF_FF;
 
 /// 强调色 24 位值（Windows 11 深色默认蓝及同系 Fluent 强调色）。
 pub const ACCENTS: [u32; 4] = [0x3D_5A_FE, 0x60_A5_FA, 0xF5_A5_24, 0xA7_8B_FA];
@@ -235,22 +235,37 @@ pub(crate) const WINDOW_DOT_HIT_W: u16 = 20;
 pub(crate) const WINDOW_DOT_HIT_H: u16 = 24;
 /// 左上第一个圆点离窗口左边缘的距离。
 pub const WINDOW_DOT_LEFT: u16 = 12;
+/// 左上三点区总宽：首点左距 12 + 三点（12×3）+ 点间隙（8×2）+ 末点右侧间距 8 = 72。
+/// 标准窗口以此作为三点悬停区宽度；终端 tab 栏与编辑器菜单栏也用这个宽度，保证左右间隙一致。
+pub const WINDOW_DOT_AREA: u16 = WINDOW_DOT_LEFT + 2 * WINDOW_DOT_PITCH + WINDOW_DOT + 8;
 /// 终端 tab 栏高度（px）：位于窗口内区顶部，与窗口控制圆点同一行（ADR-821 / ADR-827）。
 pub const TERM_TAB_H: u16 = 34;
-/// 终端并入 tab 栏左端的窗口控制圆点直径（px）。
-pub const TERM_DOT: u16 = 10;
-/// 终端三点之间的步长（10px 点 + 3px 间隙）。
-pub const TERM_DOT_PITCH: u16 = 13;
-/// 终端第一个圆点离 tab 栏左缘的距离（圆点左端；编辑器菜单栏仍需 6px 起点）。
-pub const TERM_TAB_DOT_LEFT: u16 = 2;
-/// 终端第一个圆点离 tab 栏左缘的距离（历史常量，编辑器菜单栏三点复用）。
-pub const TERM_DOT_FIRST_X: u16 = 6;
-/// 终端 tab 槽起点离 tab 栏左缘的距离（三点区 2..38 + 10px 间隙）。
-pub const TERM_TAB_LEFT: u16 = 48;
+/// 终端/编辑器第一个圆点离内容区左缘的距离（圆点左端）。
+/// 内容区相对窗口外框内缩 1px，因此视觉上首点左缘离窗口外缘 1+11=12px，与设置等标题栏窗口的 `WINDOW_DOT_LEFT` 一致。
+/// 圆点直径与步长直接复用标题栏 `WINDOW_DOT` / `WINDOW_DOT_PITCH`，与设置等窗口一致。
+pub const TERM_TAB_DOT_LEFT: u16 = WINDOW_DOT_LEFT - 1;
+/// 终端 tab 槽起点离 tab 栏左缘的距离：内容区左缘内缩 1px，三点区总宽与设置窗口同为 `WINDOW_DOT_AREA`（72px）。
+pub const TERM_TAB_LEFT: u16 = WINDOW_DOT_AREA - 1;
 /// 终端单个 tab 槽宽上限（px）；tab 少时不把整条栏铺满。
 const TERM_TAB_MAX_SLOT: u16 = 160;
 /// 终端 `+` 新建按钮的宽度（px）。
 const TERM_TAB_PLUS_W: u16 = 28;
+/// 终端 `+` 新建按钮命中/悬停框宽度（px）；保留原 26px 横向命中宽度与中心位置。
+pub(crate) const TERM_NEW_TAB_BTN_W: u16 = 26;
+/// 终端 `+` 新建按钮命中/悬停框高度（px）；24px 居中后顶缘与 tab 顶缘（strip.y+5）齐平，不再超出 tab 顶部。
+pub(crate) const TERM_NEW_TAB_BTN_H: u16 = 24;
+/// 终端 tab 左侧 Terminal 图标框距 tab 左缘的缩进（px）；12px 框内 24 网格外框再内缩 1px，视觉留白约 8px。
+pub(crate) const TERM_TAB_ICON_INSET: u16 = 8;
+/// 终端 tab 图标框右缘到标题起点的间隙（px）。
+pub(crate) const TERM_TAB_ICON_GAP: u16 = 4;
+/// 终端 tab 关闭 `×` 命中/悬停框边长（px）；18×18 给悬停背景留出足够面积，9px 字形居中绘制不变。
+pub(crate) const TERM_TAB_CLOSE_HOVER: u16 = 18;
+/// 终端 tab 关闭 `×` 悬停背景圆角（px）。
+pub(crate) const TERM_TAB_CLOSE_RADIUS: u16 = 6;
+/// 终端 tab 关闭 `×` 命中/悬停框右缘距 tab 右缘的间隙（px）；18×18 框内 9px 字形居中，视觉留白仍约 8px。
+pub(crate) const TERM_TAB_CLOSE_RIGHT: u16 = 2;
+/// 终端 tab 标题裁剪右界到关闭 `×` 命中框左缘的间隙（px），避免省略号贴到 `×`。
+pub(crate) const TERM_TAB_TITLE_CLOSE_GAP: u16 = 2;
 /// 文件资源管理器自定义顶部栏高度（保留面包屑/搜索框布局）。
 pub(crate) const FILES_TOPBAR_H: u16 = 38;
 /// 聚焦窗口软阴影外扩半径（对齐 host-ui blur 60 的可见扩散）。
@@ -295,8 +310,8 @@ pub const CONTROL_W: u16 = 300;
 pub const CONTROL_H: u16 = 240;
 /// 桌面右键菜单宽。
 pub const CTX_W: u16 = 188;
-/// 桌面右键菜单高。
-pub const CTX_H: u16 = 301;
+/// 桌面右键菜单高（9 行 + 3 条分隔 + 上下 6px 内边距）。
+pub const CTX_H: u16 = 292;
 /// 右键菜单行高。
 pub const CTX_ROW_H: u16 = 28;
 /// 右键菜单上下内边距。
@@ -307,6 +322,23 @@ pub const CTX_SEP_H: u16 = 9;
 pub const ICON_CTX_W: u16 = 150;
 /// 图标右键菜单高。
 pub const ICON_CTX_H: u16 = 134;
+/// 桌面图标拖动重叠时，Windows 风格「用 <目标程序> 打开」提示文案。
+pub(crate) fn icon_open_with_label(target: usize) -> &'static str {
+    match target {
+        0 => "用 此电脑 打开",
+        1 => "用 文档 打开",
+        2 => "用 终端 打开",
+        3 => "用 回收站 打开",
+        4 => "用 项目资料 打开",
+        5 => "用 待办.txt 打开",
+        _ => "",
+    }
+}
+
+/// 桌面图标拖动阈值（像素；按住移动超过该值才进入自由拖动，避免点击抖动误移动）。
+pub const ICON_DRAG_SLOP: u16 = 4;
+/// 拖动图标落在两个上下相邻图标之间时，纵向吸附到间隙插入位的半高（像素）。
+pub(crate) const ICON_INSERT_GAP_HALF: u16 = 10;
 /// 文件管理器侧栏宽。
 pub const FILES_SIDEBAR_W: u16 = 240;
 /// 设置页侧栏宽。
@@ -754,6 +786,26 @@ pub const CTX_TARGET_ICON: i8 = -2;
 /// 右键对象是文本编辑器正文（openidea 风格编辑上下文菜单）。
 pub const CTX_TARGET_EDITOR: i8 = -3;
 
+/// 桌面菜单「查看」二级子菜单编号（7/8 与监视器 `MON_SUB_*` 1..=6 不冲突）。
+pub(crate) const DESK_SUB_VIEW: u8 = 7;
+/// 桌面菜单「排序方式」二级子菜单编号。
+pub(crate) const DESK_SUB_SORT: u8 = 8;
+/// 桌面菜单「查看」子项：图标大小（小 / 中 / 大）+ 自动排列 / 网格对齐 / 显示桌面图标。
+pub(crate) const DESK_SUB_VIEW_LABELS: [&str; 6] = [
+    "小图标",
+    "中等图标",
+    "大图标",
+    "自动排列图标",
+    "将图标与网格对齐",
+    "显示桌面图标",
+];
+/// 桌面菜单「查看」子菜单分隔条：图标大小三档与三个开关之间。
+pub(crate) const DESK_SUB_VIEW_SEPS: [usize; 1] = [2];
+/// 桌面菜单「排序方式」子项：排序键（与 `SortKey::ALL` 同序）。
+pub(crate) const DESK_SUB_SORT_LABELS: [&str; 4] = ["名称", "大小", "类型", "修改时间"];
+/// 桌面菜单分隔条挂靠的主项下标：刷新之后、新建文本文档之后、终端之后。
+pub(crate) const DESKTOP_CTX_SEPS: [usize; 3] = [2, 4, 5];
+
 /// 编辑器右键菜单宽度。
 pub(crate) const ED_CTX_W: u16 = 236;
 /// 编辑器右键菜单高度（12 行 + 4 条分隔 + 上下 6px 内边距）。
@@ -836,21 +888,34 @@ pub(crate) const ED_TAB_CTX_SEPS: [usize; 4] = [5, 7, 9, 11];
 pub const CTX_TARGET_TERMINAL: i8 = -4;
 /// 终端右键菜单宽度（左侧标签、右侧快捷键提示）。
 pub(crate) const TERM_CTX_W: u16 = 236;
-/// 终端右键菜单高度（6 行 + 2 条分隔 + 上下 6px 内边距）。
-pub(crate) const TERM_CTX_H: u16 = 198;
+/// 终端右键菜单高度（7 行 + 3 条分隔 + 上下 6px 内边距）。
+pub(crate) const TERM_CTX_H: u16 = 235;
 /// 终端右键菜单标签。
-pub(crate) const TERM_CTX_LABELS: [&str; 6] = [
+pub(crate) const TERM_CTX_LABELS: [&str; 7] = [
     "复制",
     "粘贴",
     "全选",
     "清屏",
     "新建标签页",
     "关闭标签页",
+    "设置",
 ];
-/// 终端右键菜单右侧快捷键提示（「新建/关闭标签页」暂无键盘快捷键）。
-pub(crate) const TERM_CTX_SHORTCUTS: [&str; 6] = ["Ctrl+C", "Ctrl+V", "Ctrl+A", "Ctrl+L", "", ""];
-/// 终端菜单在这些行后画分隔线：全选 | 清屏 | 标签页。
-const TERM_CTX_SEPS: [usize; 2] = [2, 3];
+/// 终端右键菜单右侧快捷键提示（「新建/关闭标签页/设置」暂无键盘快捷键）。
+pub(crate) const TERM_CTX_SHORTCUTS: [&str; 7] = ["Ctrl+C", "Ctrl+V", "Ctrl+A", "Ctrl+L", "", "", ""];
+/// 终端菜单在这些行后画分隔线：全选 | 清屏 | 标签页 | 设置。
+const TERM_CTX_SEPS: [usize; 3] = [2, 3, 5];
+
+/// 终端「设置」弹窗尺寸（在终端窗口内容区居中）与内部布局常量。
+pub(crate) const TERM_SET_W: u16 = 420;
+pub(crate) const TERM_SET_H: u16 = 236;
+const TERM_SET_PAD: u16 = 20;
+const TERM_SET_GAP: u16 = 12;
+const TERM_SET_CARD_TOP: u16 = 86;
+const TERM_SET_CARD_H: u16 = 112;
+/// 终端背景主题标签（顺序与 `Desktop.term_theme` 值一致：0 浅色默认，1 深色）。
+pub(crate) const TERM_THEME_LABELS: [&str; 2] = ["浅色", "深色（VS Code）"];
+/// 终端背景主题说明。
+pub(crate) const TERM_THEME_DESCS: [&str; 2] = ["白色背景", "近黑 #1E1E1E"];
 
 /// 右键对象是编辑器底部内嵌终端（对齐 openidea 终端右键菜单，浅色白底+图标+快捷键）。
 pub const CTX_TARGET_EDITOR_TERM: i8 = -6;
@@ -1185,7 +1250,7 @@ pub struct CtxMenu {
     pub target: i8,
     /// 图标菜单里的图标下标；无则 0。
     pub icon: u8,
-    /// 二级子菜单编号（ADR-845 进程菜单：0=无，1..=6 见 `MON_SUB_*`）。
+    /// 二级子菜单编号（0=无；任务监视器 1..=6 见 `MON_SUB_*`；桌面 7/8 见 `DESK_SUB_*`）。
     pub sub: u8,
 }
 
@@ -1475,6 +1540,33 @@ pub struct Desktop {
     pub(crate) sort_key: SortKey,
     /// 桌面图标排列顺序。
     pub(crate) order: [u8; ICON_COUNT],
+    /// 桌面「查看 › 自动排列图标」：开启后图标按顺序紧凑铺满网格，拖动改为调整顺序。
+    pub(crate) auto_arrange_icons: bool,
+    /// 桌面「查看 › 将图标与网格对齐」：拖动吸附到最近格子；与其它图标重叠时松手用底部程序打开。
+    pub(crate) align_icons_to_grid: bool,
+    /// 桌面「查看 › 显示桌面图标」：关闭后隐藏图标，不绘制也不可命中。
+    pub(crate) show_desktop_icons: bool,
+    /// 桌面图标自由拖动后的格子左上角坐标（None = 跟随网格顺序自动排布）。
+    pub(crate) icon_pos: [Option<(u16, u16)>; ICON_COUNT],
+    /// 正在按住/拖动的桌面图标（-1 = 无）。
+    pub(crate) icon_drag: i8,
+    /// 本次按住是否已越过拖动阈值。
+    pub(crate) icon_drag_moved: bool,
+    /// 按下时图标原本已被选中：若未拖动，松开后打开（双击语义）。
+    pub(crate) icon_drag_open: bool,
+    /// 拖动中跟随指针的半透明图标幽灵左上角（原始指针偏移，不吸附网格；None = 未拖动）。
+    pub(crate) icon_drag_ghost: Option<(u16, u16)>,
+    /// 当前被拖动图标压住的底部桌面图标（-1 = 无）；松手时用该图标对应的程序打开。
+    pub(crate) icon_drag_target: i8,
+    /// 当前拖动落在上下两个图标间隙时的插入位置（下方图标下标，-1 = 不在间隙）。
+    pub(crate) icon_drag_insert: i8,
+    /// 插入指示线所在的纵向边界（像素）。
+    pub(crate) icon_drag_insert_y: u16,
+    /// 拖动时指针相对图标格子左上角的偏移与按下坐标。
+    icon_drag_dx: i16,
+    icon_drag_dy: i16,
+    icon_drag_press_x: u16,
+    icon_drag_press_y: u16,
     /// 选中桌面图标（-1 = 无）。
     pub(crate) selected_icon: i8,
     /// 启动器是否展开。
@@ -1525,6 +1617,10 @@ pub struct Desktop {
     pub(crate) calc: aui_qalc::Qalc,
     /// 终端会话状态（多 tab，ADR-821）。
     pub(crate) term: TermTabs,
+    /// 终端背景主题（0=浅色白色默认，1=深色 VS Code 近黑）。
+    pub(crate) term_theme: u8,
+    /// 终端「设置」弹窗是否展开。
+    pub(crate) term_settings_open: bool,
     /// 文件管理器状态。
     pub(crate) files: FilesState,
     /// 任务监视器 / 资源管理器状态。
@@ -1569,8 +1665,11 @@ pub struct Desktop {
     pub(crate) ed_show_indent: bool,
     /// 顶部菜单当前展开的下拉菜单下标（-1 = 未展开）。
     pub(crate) ed_menu_open: i8,
-    /// 查看 › 语言模式子菜单是否展开。
+    /// 查看 › 子菜单是否展开，以及展开的是哪个子菜单（false=语言模式，true=主题）。
     pub(crate) ed_sub_open: bool,
+    pub(crate) ed_sub_theme: bool,
+    /// 编辑器主题（false=浅色，true=深色）。
+    pub(crate) ed_dark: bool,
     /// 帮助 › 快捷键参考浮层是否展开。
     pub(crate) ed_help_open: bool,
     /// IDE 工具窗当前尺寸（Project 宽 / Maven 宽 / Terminal 高，可拖分隔条调整）。
@@ -1916,6 +2015,52 @@ pub(crate) fn mon_sub_seps(sub: u8) -> &'static [usize] {
     }
 }
 
+/// 桌面菜单主项下标 → 二级子菜单编号（查看 / 排序方式为父项）。
+pub(crate) fn desktop_sub_parent(idx: usize) -> Option<u8> {
+    match idx {
+        0 => Some(DESK_SUB_VIEW),
+        1 => Some(DESK_SUB_SORT),
+        _ => None,
+    }
+}
+
+/// 桌面二级子菜单挂靠的主菜单项下标。
+pub(crate) fn desktop_sub_parent_index(sub: u8) -> usize {
+    match sub {
+        DESK_SUB_SORT => 1,
+        _ => 0,
+    }
+}
+
+/// 桌面二级子菜单标签。
+pub(crate) fn desktop_sub_labels(sub: u8) -> &'static [&'static str] {
+    match sub {
+        DESK_SUB_VIEW => &DESK_SUB_VIEW_LABELS,
+        DESK_SUB_SORT => &DESK_SUB_SORT_LABELS,
+        _ => &[],
+    }
+}
+
+/// 桌面二级子菜单分隔条位置（桌面「查看」在图标大小三档之后）。
+pub(crate) fn desktop_sub_seps(sub: u8) -> &'static [usize] {
+    match sub {
+        DESK_SUB_VIEW => &DESK_SUB_VIEW_SEPS,
+        _ => &[],
+    }
+}
+
+/// 桌面二级子菜单（宽, 高）：6px 内边距 + 子项行 + 分隔条。
+pub(crate) fn desktop_sub_size(sub: u8) -> (u16, u16) {
+    match sub {
+        DESK_SUB_VIEW => (
+            208,
+            12 + 6 * CTX_ROW_H + DESK_SUB_VIEW_SEPS.len() as u16 * CTX_SEP_H,
+        ),
+        DESK_SUB_SORT => (152, 12 + 4 * CTX_ROW_H),
+        _ => (0, 0),
+    }
+}
+
 impl Desktop {
     /// 新建桌面（默认 1280×800 基线，窗口按工作区夹紧）。
     pub fn new(w: u16, h: u16) -> Self {
@@ -1963,6 +2108,21 @@ impl Desktop {
             icon_size: IconSize::Small,
             sort_key: SortKey::Name,
             order: DEFAULT_ORDER,
+            auto_arrange_icons: false,
+            align_icons_to_grid: true,
+            show_desktop_icons: true,
+            icon_pos: [None; ICON_COUNT],
+            icon_drag: -1,
+            icon_drag_moved: false,
+            icon_drag_open: false,
+            icon_drag_ghost: None,
+            icon_drag_target: -1,
+            icon_drag_insert: -1,
+            icon_drag_insert_y: 0,
+            icon_drag_dx: 0,
+            icon_drag_dy: 0,
+            icon_drag_press_x: 0,
+            icon_drag_press_y: 0,
             selected_icon: -1,
             launcher_open: false,
             control_open: false,
@@ -1999,6 +2159,8 @@ impl Desktop {
             #[cfg(feature = "qalc")]
             calc: aui_qalc::Qalc::new(),
             term: TermTabs::empty(),
+            term_theme: 0,
+            term_settings_open: false,
             files: FilesState::EMPTY,
             monitor: MonitorState::new(),
             #[cfg(feature = "store")]
@@ -2026,6 +2188,8 @@ impl Desktop {
             ed_show_indent: true,
             ed_menu_open: -1,
             ed_sub_open: false,
+            ed_sub_theme: false,
+            ed_dark: false,
             ed_help_open: false,
             ed_project_w: ED_IDE_PROJECT_W,
             ed_right_w: ED_IDE_RIGHT_W,
@@ -2340,6 +2504,11 @@ impl Desktop {
     }
 
     pub(crate) fn icon_cell_rect(&self, icon: usize) -> Rect {
+        if icon < ICON_COUNT {
+            if let Some((x, y)) = self.icon_pos[icon] {
+                return rect(x, y, self.icon_size.cell_w(), self.icon_size.cell_h());
+            }
+        }
         let (_, rows) = self.icon_cols_rows();
         let a = self.icons_area();
         let k = self.order_pos(icon);
@@ -2368,17 +2537,305 @@ impl Desktop {
     }
 
     pub(crate) fn icon_at(&self, x: u16, y: u16) -> Option<usize> {
-        if !rect_contains(self.icons_area(), x, y) {
+        if !self.show_desktop_icons || !rect_contains(self.icons_area(), x, y) {
             return None;
         }
-        let mut i = 0usize;
-        while i < ICON_COUNT {
+        // 反向命中：与 `paint_desktop_icons` 的绘制顺序一致，重叠时命中上层图标。
+        let mut i = ICON_COUNT;
+        while i > 0 {
+            i -= 1;
             if rect_contains(self.icon_cell_rect(i), x, y) {
                 return Some(i);
             }
-            i += 1;
         }
         None
+    }
+
+    fn cancel_icon_drag(&mut self) {
+        self.icon_drag = -1;
+        self.icon_drag_moved = false;
+        self.icon_drag_open = false;
+        self.icon_drag_ghost = None;
+        self.icon_drag_target = -1;
+        self.icon_drag_insert = -1;
+        self.icon_drag_insert_y = 0;
+    }
+
+    /// 拖动中跟随指针的半透明图标矩形（原始指针偏移，不吸附网格）。
+    pub(crate) fn icon_drag_ghost_rect(&self) -> Option<Rect> {
+        if self.icon_drag < 0 || !self.icon_drag_moved {
+            return None;
+        }
+        let (x, y) = self.icon_drag_ghost?;
+        Some(rect(
+            x,
+            y,
+            self.icon_size.cell_w(),
+            self.icon_size.cell_h(),
+        ))
+    }
+
+    fn clear_icon_positions(&mut self) {
+        self.icon_pos = [None; ICON_COUNT];
+        self.cancel_icon_drag();
+    }
+
+    fn grid_cell_rect_at(&self, col: usize, row: usize) -> Rect {
+        let a = self.icons_area();
+        let cw = self.icon_size.cell_w();
+        let ch = self.icon_size.cell_h();
+        rect(
+            a.origin.x.0.saturating_add((col as u16).saturating_mul(cw)),
+            a.origin.y.0.saturating_add((row as u16).saturating_mul(ch)),
+            cw,
+            ch,
+        )
+    }
+
+    /// 落点按网格吸附到最近格子（允许压住其它图标）。
+    fn snapped_grid_rect_at(&self, nx: u16, ny: u16) -> Rect {
+        let a = self.icons_area();
+        let cw = self.icon_size.cell_w();
+        let ch = self.icon_size.cell_h();
+        let (cols, rows) = self.icon_cols_rows();
+        let want_col = (((nx.saturating_sub(a.origin.x.0)) as usize + cw as usize / 2) / cw as usize)
+            .min(cols.saturating_sub(1));
+        let want_row = (((ny.saturating_sub(a.origin.y.0)) as usize + ch as usize / 2) / ch as usize)
+            .min(rows.saturating_sub(1));
+        self.grid_cell_rect_at(want_col, want_row)
+    }
+
+    /// 拖动落点：网格对齐时吸附到最近格子（允许压住其它图标）；不对齐时保留自由落点。
+    fn resolve_icon_drag_rect(&self, nx: u16, ny: u16) -> Rect {
+        if self.align_icons_to_grid {
+            return self.snapped_grid_rect_at(nx, ny);
+        }
+        rect(
+            nx,
+            ny,
+            self.icon_size.cell_w(),
+            self.icon_size.cell_h(),
+        )
+    }
+
+    /// 被拖图标 `icon` 当前压住的底部桌面图标（排除自己）；没有足够重叠时返回 -1。
+    /// 指针所在目标优先，其次按交叠面积最大的图标，和 Windows 拖到快捷方式上一致。
+    fn icon_drag_overlap_target(&self, icon: usize, dragged: Rect) -> i8 {
+        if !self.show_desktop_icons {
+            return -1;
+        }
+        let cw = self.icon_size.cell_w();
+        let ch = self.icon_size.cell_h();
+        let min_area = (cw as u32 * ch as u32) / 4;
+        let mut j = ICON_COUNT;
+        while j > 0 {
+            j -= 1;
+            if j == icon {
+                continue;
+            }
+            let r = self.icon_cell_rect(j);
+            if !rect_contains(r, self.ptr.0, self.ptr.1) {
+                continue;
+            }
+            if let Some(inter) = rect_intersect(r, dragged) {
+                if inter.w.0 as u32 * inter.h.0 as u32 >= min_area {
+                    return j as i8;
+                }
+            }
+        }
+        let mut best = -1i8;
+        let mut best_area = 0u32;
+        let mut j = 0usize;
+        while j < ICON_COUNT {
+            if j != icon {
+                if let Some(inter) = rect_intersect(self.icon_cell_rect(j), dragged) {
+                    let area = inter.w.0 as u32 * inter.h.0 as u32;
+                    if area > best_area {
+                        best_area = area;
+                        best = j as i8;
+                    }
+                }
+            }
+            j += 1;
+        }
+        if best_area >= min_area {
+            best
+        } else {
+            -1
+        }
+    }
+
+    /// 拖动指针落在上下两个相邻图标的间隙时，返回 `(下方图标下标, 间隙边界 y)`。
+    /// 只在两个图标同列且上下紧邻时成立；被拖图标自身不参与配对。
+    fn icon_drag_insertion_at(&self, icon: usize, x: u16, y: u16) -> Option<(usize, u16)> {
+        if !self.show_desktop_icons || self.icon_drag < 0 || !self.icon_drag_moved {
+            return None;
+        }
+        let mut best: Option<(usize, u16, u16)> = None;
+        let mut lower = 0usize;
+        while lower < ICON_COUNT {
+            if lower != icon {
+                let lc = self.icon_cell_rect(lower);
+                let mut has_upper = false;
+                let mut upper = 0usize;
+                while upper < ICON_COUNT {
+                    if upper != icon && upper != lower {
+                        let uc = self.icon_cell_rect(upper);
+                        if uc.origin.x.0 == lc.origin.x.0
+                            && uc.w.0 == lc.w.0
+                            && uc.origin.y.0.saturating_add(uc.h.0) == lc.origin.y.0
+                        {
+                            has_upper = true;
+                            break;
+                        }
+                    }
+                    upper += 1;
+                }
+                if has_upper {
+                    let boundary = lc.origin.y.0;
+                    let x0 = lc.origin.x.0.saturating_sub(8);
+                    let x1 = lc
+                        .origin
+                        .x
+                        .0
+                        .saturating_add(lc.w.0)
+                        .saturating_add(8);
+                    let dist = y.abs_diff(boundary);
+                    if x >= x0 && x <= x1 && dist <= ICON_INSERT_GAP_HALF {
+                        if best.map(|(_, _, bd)| dist < bd).unwrap_or(true) {
+                            best = Some((lower, boundary, dist));
+                        }
+                    }
+                }
+            }
+            lower += 1;
+        }
+        best.map(|(lower, boundary, _)| (lower, boundary))
+    }
+
+    /// 拖动落在图标间隙时插入指示线的绘制/脏区外接矩形。
+    pub(crate) fn icon_drag_insert_line(&self) -> Option<Rect> {
+        if self.icon_drag < 0 || !self.icon_drag_moved {
+            return None;
+        }
+        let lower = self.icon_drag_insert;
+        if lower < 0 || lower as usize >= ICON_COUNT {
+            return None;
+        }
+        let c = self.icon_cell_rect(lower as usize);
+        let x0 = c.origin.x.0.saturating_add(10);
+        let x1 = c
+            .origin
+            .x
+            .0
+            .saturating_add(c.w.0)
+            .saturating_sub(10)
+            .max(x0);
+        let y = self.icon_drag_insert_y;
+        Some(rect(
+            x0,
+            y.saturating_sub(3),
+            x1.saturating_sub(x0).saturating_add(1),
+            6,
+        ))
+    }
+
+    /// 拖动中显示的「用 X 打开」提示矩形与文案；未压住其它图标时为 None。
+    pub(crate) fn icon_drag_tooltip(&self) -> Option<(Rect, &'static str)> {
+        if self.icon_drag < 0 || !self.icon_drag_moved {
+            return None;
+        }
+        let target = self.icon_drag_target;
+        if target < 0 || target as usize >= ICON_COUNT {
+            return None;
+        }
+        let label = icon_open_with_label(target as usize);
+        let tw = 10 + 9 + 6 + crate::paint::text_w(label, 1) + 10;
+        let th = 30u16;
+        let cell = self.icon_cell_rect(target as usize);
+        let a = self.icons_area();
+        let mut x = cell.origin.x.0.saturating_add(cell.w.0).saturating_add(8);
+        if x.saturating_add(tw) > self.screen_w {
+            x = cell.origin.x.0.saturating_sub(tw.saturating_add(8));
+        }
+        if x.saturating_add(tw) > self.screen_w {
+            x = self.screen_w.saturating_sub(tw);
+        }
+        let min_y = a.origin.y.0.saturating_add(4);
+        let max_y = a
+            .origin
+            .y
+            .0
+            .saturating_add(a.h.0)
+            .saturating_sub(th)
+            .saturating_sub(4)
+            .max(min_y);
+        let y = cell
+            .origin
+            .y
+            .0
+            .saturating_add(cell.h.0 / 2)
+            .saturating_sub(th / 2)
+            .clamp(min_y, max_y);
+        Some((rect(x, y, tw, th), label))
+    }
+
+    /// 把 `icon` 在排列顺序中移动到最终下标 `target`（先移除再插入）。
+    fn move_icon_in_order(&mut self, icon: usize, target: usize) {
+        if icon >= ICON_COUNT {
+            return;
+        }
+        let target = target.min(ICON_COUNT - 1);
+        let cur = self.order_pos(icon);
+        if target == cur {
+            return;
+        }
+        let mut arr = self.order;
+        if cur < target {
+            let mut k = cur;
+            while k < target {
+                arr[k] = arr[k + 1];
+                k += 1;
+            }
+        } else {
+            let mut k = cur;
+            while k > target {
+                arr[k] = arr[k - 1];
+                k -= 1;
+            }
+        }
+        arr[target] = icon as u8;
+        self.order = arr;
+    }
+
+    /// 拖到两个图标间隙松手：把被拖图标插到 `before_icon` 之前，随后紧凑网格排列。
+    fn insert_icon_before(&mut self, icon: usize, before_icon: usize) {
+        if icon >= ICON_COUNT || before_icon >= ICON_COUNT || icon == before_icon {
+            return;
+        }
+        let cur = self.order_pos(icon);
+        let before = self.order_pos(before_icon);
+        let target = if cur < before { before - 1 } else { before };
+        self.move_icon_in_order(icon, target);
+        self.clear_icon_positions();
+    }
+
+    /// 「自动排列图标」开启时，拖动落点换算成顺序位置并重排，图标始终紧凑铺在网格上。
+    fn auto_arrange_icon_drop(&mut self, icon: usize, dropped: Rect) {
+        if icon >= ICON_COUNT {
+            return;
+        }
+        let (cols, rows) = self.icon_cols_rows();
+        let a = self.icons_area();
+        let cw = self.icon_size.cell_w().max(1) as usize;
+        let ch = self.icon_size.cell_h().max(1) as usize;
+        let col = ((dropped.origin.x.0.saturating_sub(a.origin.x.0) as usize) / cw)
+            .min(cols.saturating_sub(1));
+        let row = ((dropped.origin.y.0.saturating_sub(a.origin.y.0) as usize) / ch)
+            .min(rows.saturating_sub(1));
+        let target = (col.saturating_mul(rows).saturating_add(row)).min(ICON_COUNT - 1);
+        self.move_icon_in_order(icon, target);
+        self.clear_icon_positions();
     }
 
     /// 最大化区域 = 工作区（任务栏上沿以上）。
@@ -2441,7 +2898,7 @@ impl Desktop {
     pub(crate) fn ctx_dirty_rect(&self) -> Rect {
         let r = self.panel_dirty_rect(self.ctx_rect());
         if self.ctx.sub != 0 {
-            rect_union(r, self.panel_dirty_rect(self.mon_ctx_flyout_rect()))
+            rect_union(r, self.panel_dirty_rect(self.ctx_flyout_rect()))
         } else {
             r
         }
@@ -2618,7 +3075,10 @@ impl Desktop {
         if app == App::Terminal {
             // 终端无独立标题行：红黄绿三点并入 tab 栏左端，垂直对齐 tab 标签中心（ADR-827）。
             let s = self.term_tab_strip_rect();
-            let cx = s.origin.x.0 + TERM_TAB_DOT_LEFT + TERM_DOT / 2 + idx.saturating_mul(TERM_DOT_PITCH);
+            let cx = s.origin.x.0
+                + TERM_TAB_DOT_LEFT
+                + WINDOW_DOT / 2
+                + idx.saturating_mul(WINDOW_DOT_PITCH);
             let cy = s.origin.y.0 + 5 + TERM_TAB_H.saturating_sub(5) / 2;
             let hit = 12u16;
             return rect(
@@ -2629,9 +3089,13 @@ impl Desktop {
             );
         }
         if app == App::Editor {
-            // 编辑器无独立标题行：三点并入菜单栏左端、位于「文件 编辑」左侧。
+            // 编辑器无独立标题行：三点并入菜单栏左端、位于「文件 编辑」左侧，
+            // 与终端共用同一圆点尺寸/步长与左边距。
             let mb = self.editor_menubar_rect();
-            let cx = mb.origin.x.0 + TERM_DOT_FIRST_X + TERM_DOT / 2 + idx.saturating_mul(TERM_DOT_PITCH);
+            let cx = mb.origin.x.0
+                + TERM_TAB_DOT_LEFT
+                + WINDOW_DOT / 2
+                + idx.saturating_mul(WINDOW_DOT_PITCH);
             let cy = mb.origin.y.0 + crate::editor_menu::ED_MENUBAR_H / 2;
             let hit = 12u16;
             return rect(
@@ -2689,7 +3153,7 @@ impl Desktop {
                 && self.top_app_at(x, y) == Some(app);
         }
         x >= w.origin.x.0
-            && x < w.origin.x.0.saturating_add(72)
+            && x < w.origin.x.0.saturating_add(WINDOW_DOT_AREA)
             && y >= w.origin.y.0
             && y < w.origin.y.0.saturating_add(WINDOW_TITLEBAR_H)
             && self.top_app_at(x, y) == Some(app)
@@ -2979,13 +3443,13 @@ impl Desktop {
             &[
                 "查看",
                 "排序方式",
+                "刷新",
                 "新建文件夹",
                 "新建文本文档",
                 "在此处打开终端",
                 "整理图标",
                 "显示设置",
                 "个性化",
-                "刷新",
             ]
         }
     }
@@ -3045,8 +3509,13 @@ impl Desktop {
             return 6 + i as u16 * CTX_ROW_H + seps * CTX_SEP_H;
         }
         // 桌面菜单行偏移（相对菜单顶，含 6px 内边距与 9px 分隔条）。
-        const OFF: [u16; 9] = [6, 34, 71, 99, 136, 164, 201, 229, 266];
-        OFF.get(i).copied().unwrap_or(6)
+        let mut sep_count = 0u16;
+        for &s in &DESKTOP_CTX_SEPS {
+            if s < i {
+                sep_count += 1;
+            }
+        }
+        6 + i as u16 * CTX_ROW_H + sep_count * CTX_SEP_H
     }
 
     pub(crate) fn ctx_item_rect(&self, i: usize) -> Rect {
@@ -3135,6 +3604,92 @@ impl Desktop {
         let mut i = 0usize;
         while i < n {
             if rect_contains(self.mon_sub_item_rect(i), x, y) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// 当前右键菜单（监视器进程 / 桌面）二级子菜单标签。
+    pub(crate) fn ctx_sub_labels(&self) -> &'static [&'static str] {
+        match self.ctx.target {
+            CTX_TARGET_MON_PROC => mon_sub_labels(self.ctx.sub),
+            CTX_TARGET_DESKTOP => desktop_sub_labels(self.ctx.sub),
+            _ => &[],
+        }
+    }
+
+    /// 当前右键菜单二级 flyout 面板矩形（监视器夹在窗口内容区，桌面夹在工作区）。
+    pub(crate) fn ctx_flyout_rect(&self) -> Rect {
+        if !self.ctx.open || self.ctx.sub == 0 {
+            return rect(0, 0, 0, 0);
+        }
+        if self.ctx.target == CTX_TARGET_MON_PROC {
+            return self.mon_ctx_flyout_rect();
+        }
+        if self.ctx.target != CTX_TARGET_DESKTOP {
+            return rect(0, 0, 0, 0);
+        }
+        let (w, h) = desktop_sub_size(self.ctx.sub);
+        if w == 0 || h == 0 {
+            return rect(0, 0, 0, 0);
+        }
+        let main = self.ctx_rect();
+        let parent = self.ctx_item_rect(desktop_sub_parent_index(self.ctx.sub));
+        let max_x = self.screen_w.saturating_sub(w);
+        let mut x = main.origin.x.0 + main.w.0;
+        if x > max_x {
+            x = main.origin.x.0.saturating_sub(w);
+        }
+        if x > max_x {
+            x = max_x;
+        }
+        let work_h = self.screen_h.saturating_sub(self.bar_h());
+        let max_y = work_h.saturating_sub(h);
+        let y = parent
+            .origin
+            .y
+            .0
+            .saturating_sub(6)
+            .min(max_y);
+        rect(x, y, w, h)
+    }
+
+    /// 当前二级子菜单某行的顶部偏移。
+    pub(crate) fn ctx_sub_item_offset(&self, i: usize) -> u16 {
+        if self.ctx.target == CTX_TARGET_MON_PROC {
+            return self.mon_sub_item_offset(i);
+        }
+        let mut seps = 0u16;
+        for &s in desktop_sub_seps(self.ctx.sub) {
+            if s < i {
+                seps += 1;
+            }
+        }
+        6 + i as u16 * CTX_ROW_H + seps * CTX_SEP_H
+    }
+
+    /// 当前二级子菜单某行矩形。
+    pub(crate) fn ctx_sub_item_rect(&self, i: usize) -> Rect {
+        let r = self.ctx_flyout_rect();
+        rect(
+            r.origin.x.0 + 4,
+            r.origin.y.0 + self.ctx_sub_item_offset(i),
+            r.w.0.saturating_sub(8),
+            CTX_ROW_H,
+        )
+    }
+
+    /// 当前二级子菜单命中行。
+    pub(crate) fn ctx_sub_item_at(&self, x: u16, y: u16) -> Option<usize> {
+        if self.ctx.sub == 0 {
+            return None;
+        }
+        let n = self.ctx_sub_labels().len();
+        let mut i = 0usize;
+        while i < n {
+            if rect_contains(self.ctx_sub_item_rect(i), x, y) {
                 return Some(i);
             }
             i += 1;
@@ -4712,12 +5267,14 @@ impl Desktop {
             .w
             .0
             .saturating_sub(TERM_TAB_LEFT + 8 + TERM_TAB_PLUS_W + 4);
-        let slot = avail / n;
+        // 向上取整分摊余数：默认窗宽下 4 tab 槽宽 102（tab 宽 100），3 tab 槽宽 136，
+        // 不因整数除法丢掉 1px 导致标题末字被裁。
+        let slot = (avail + n - 1) / n;
         slot.min(TERM_TAB_MAX_SLOT).max(36)
     }
 
     /// 第 `i` 个 tab 的矩形（标签本体，含关闭按钮区域）。
-    /// tab 之间留 2px 间隙；4 tab（默认窗口宽 520）时槽宽 108、tab 宽 106，标题仍完整。
+    /// tab 之间留 2px 间隙；4 tab（默认窗口宽 520）时槽宽 102、tab 宽 100，窄时标题省略。
     pub(crate) fn term_tab_rect(&self, i: usize) -> Rect {
         let s = self.term_tab_strip_rect();
         let slot = self.term_tab_slot_w();
@@ -4730,12 +5287,29 @@ impl Desktop {
         )
     }
 
-    /// 第 `i` 个 tab 的关闭 `×` 命中矩形（tab 右端 12×12，右边距 2px）。
+    /// 第 `i` 个 tab 的 Terminal 图标框（12×12，左侧留出 `TERM_TAB_ICON_INSET`）。
+    pub(crate) fn term_tab_icon_rect(&self, i: usize) -> Rect {
+        let r = self.term_tab_rect(i);
+        rect(
+            r.origin.x.0 + TERM_TAB_ICON_INSET,
+            r.origin.y.0 + r.h.0.saturating_sub(12) / 2,
+            12,
+            12,
+        )
+    }
+
+    /// 第 `i` 个 tab 标题的起点：图标框右缘再留 `TERM_TAB_ICON_GAP`。
+    pub(crate) fn term_tab_title_x(&self, i: usize) -> u16 {
+        let ic = self.term_tab_icon_rect(i);
+        ic.origin.x.0 + ic.w.0 + TERM_TAB_ICON_GAP
+    }
+
+    /// 第 `i` 个 tab 的关闭 `×` 命中/悬停矩形（18×18，右缘距 tab 右缘 `TERM_TAB_CLOSE_RIGHT`；9px 字形在框内居中）。
     pub(crate) fn term_tab_close_rect(&self, i: usize) -> Rect {
         let r = self.term_tab_rect(i);
-        let sz = 12u16.min(r.w.0).min(r.h.0);
+        let sz = TERM_TAB_CLOSE_HOVER.min(r.w.0).min(r.h.0);
         rect(
-            r.origin.x.0 + r.w.0.saturating_sub(sz + 2),
+            r.origin.x.0 + r.w.0.saturating_sub(sz + TERM_TAB_CLOSE_RIGHT),
             r.origin.y.0 + r.h.0.saturating_sub(sz) / 2,
             sz,
             sz,
@@ -4746,14 +5320,52 @@ impl Desktop {
     pub(crate) fn term_new_tab_rect(&self) -> Rect {
         let s = self.term_tab_strip_rect();
         let n = self.term.tab_count().max(1) as u16;
-        let sz = 26u16;
+        let w = TERM_NEW_TAB_BTN_W;
+        let h = TERM_NEW_TAB_BTN_H;
         let x = s.origin.x.0 + TERM_TAB_LEFT + n * self.term_tab_slot_w() + 4;
         rect(
-            x.min(s.origin.x.0 + s.w.0.saturating_sub(sz + 8)),
-            s.origin.y.0 + TERM_TAB_H.saturating_sub(sz) / 2,
-            sz,
-            sz,
+            x.min(s.origin.x.0 + s.w.0.saturating_sub(w + 8)),
+            s.origin.y.0 + TERM_TAB_H.saturating_sub(h) / 2,
+            w,
+            h,
         )
+    }
+
+    /// 终端「设置」弹窗矩形：在终端窗口内容区居中，窄窗口时向内收缩。
+    pub(crate) fn term_settings_rect(&self) -> Rect {
+        let c = self.content_rect(App::Terminal);
+        let w = TERM_SET_W.min(c.w.0.saturating_sub(16));
+        let h = TERM_SET_H.min(c.h.0.saturating_sub(16));
+        rect(
+            c.origin.x.0 + c.w.0.saturating_sub(w) / 2,
+            c.origin.y.0 + c.h.0.saturating_sub(h) / 2,
+            w,
+            h,
+        )
+    }
+
+    /// 终端设置弹窗右上角关闭按钮热区。
+    pub(crate) fn term_settings_close_rect(&self) -> Rect {
+        let r = self.term_settings_rect();
+        if r.w.0 < 56 || r.h.0 < 56 {
+            return rect(0, 0, 0, 0);
+        }
+        rect(
+            r.origin.x.0 + r.w.0.saturating_sub(38),
+            r.origin.y.0 + 10,
+            26,
+            26,
+        )
+    }
+
+    /// 终端设置弹窗第 `i` 张背景主题卡片（0 浅色 / 1 深色）。
+    pub(crate) fn term_settings_opt_rect(&self, i: usize) -> Rect {
+        let r = self.term_settings_rect();
+        let n = TERM_THEME_LABELS.len() as u16;
+        let inner = r.w.0.saturating_sub(TERM_SET_PAD * 2);
+        let w = inner.saturating_sub(TERM_SET_GAP * (n - 1)) / n;
+        let x = r.origin.x.0 + TERM_SET_PAD + (i as u16) * (w + TERM_SET_GAP);
+        rect(x, r.origin.y.0 + TERM_SET_CARD_TOP, w, TERM_SET_CARD_H)
     }
 
     /// tab 栏上的可交互区（关闭 × / tab 本体 / `+`）：命中时交给 `term_app_click`，
@@ -4830,7 +5442,7 @@ impl Desktop {
     }
 
     /// 终端右键菜单项是否可用：复制需有选区、粘贴需剪贴板非空、全选需有输出、
-    /// 新建标签页未到上限；清屏与关闭标签页恒可用。
+    /// 新建标签页未到上限；清屏、关闭标签页与设置恒可用。
     pub(crate) fn term_ctx_item_enabled(&self, i: usize) -> bool {
         match i {
             0 => self.term.has_selection(),
@@ -4839,6 +5451,7 @@ impl Desktop {
             3 => true,
             4 => self.term.tab_count() < TERM_TABS,
             5 => true,
+            6 => true,
             _ => false,
         }
     }
@@ -7941,8 +8554,8 @@ impl Desktop {
         if self.ctx.open {
             // ADR-845：二级 flyout 优先命中，其次才是主菜单。
             if self.ctx.sub != 0 {
-                if let Some(j) = self.mon_sub_item_at(x, y) {
-                    return Some(self.mon_sub_item_rect(j));
+                if let Some(j) = self.ctx_sub_item_at(x, y) {
+                    return Some(self.ctx_sub_item_rect(j));
                 }
             }
             let cr = self.ctx_rect();
@@ -8524,6 +9137,22 @@ App::Monitor => {
                     return None;
                 }
                 App::Terminal => {
+                    // 终端设置弹窗打开时，悬停命中只落在弹窗控件上（弹窗为内容区模态）。
+                    if self.term_settings_open {
+                        let cr = self.term_settings_close_rect();
+                        if cr.w.0 > 0 && rect_contains(cr, x, y) {
+                            return Some(cr);
+                        }
+                        let mut i = 0usize;
+                        while i < TERM_THEME_LABELS.len() {
+                            let r = self.term_settings_opt_rect(i);
+                            if r.w.0 > 0 && rect_contains(r, x, y) {
+                                return Some(r);
+                            }
+                            i += 1;
+                        }
+                        return None;
+                    }
                     let n = self.term.tab_count();
                     let mut i = 0usize;
                     while i < n {
@@ -8867,24 +9496,39 @@ App::Monitor => {
         // 1) 右键菜单优先：点内执行，点外只关闭。
         if self.ctx.open {
             let dirty = self.ctx_dirty_rect();
-            // ADR-845：二级 flyout 内的点击先于主菜单。
+            // 二级 flyout 内的点击先于主菜单。
             if self.ctx.sub != 0 {
-                if let Some(j) = self.mon_sub_item_at(x, y) {
+                if let Some(j) = self.ctx_sub_item_at(x, y) {
                     let sub = self.ctx.sub;
+                    let target = self.ctx.target;
                     self.ctx.open = false;
                     self.ctx.sub = 0;
                     self.ctx_anim = None;
                     let mut u = Update::one(dirty);
-                    u.merge(self.run_mon_sub_action(sub, j));
+                    if target == CTX_TARGET_DESKTOP {
+                        u.merge(self.run_desktop_sub_action(sub, j));
+                    } else {
+                        u.merge(self.run_mon_sub_action(sub, j));
+                    }
                     return u;
                 }
             }
             let cr = self.ctx_rect();
             if rect_contains(cr, x, y) {
                 if let Some(idx) = self.ctx_item_at(x, y) {
-                    // ADR-845：进程菜单的 6 个父项点击不关闭菜单，只展开/切换对应 flyout。
+                    // 进程菜单的 6 个父项点击不关闭菜单，只展开/切换对应 flyout。
                     if self.ctx.target == CTX_TARGET_MON_PROC {
                         if let Some(sub) = mon_proc_parent_sub(idx) {
+                            let old = dirty;
+                            self.ctx.sub = sub;
+                            let mut u = Update::one(old);
+                            u.push(self.ctx_dirty_rect());
+                            return u;
+                        }
+                    }
+                    // 桌面「查看 / 排序方式」父项点击同样只展开对应的二级 flyout。
+                    if self.ctx.target == CTX_TARGET_DESKTOP {
+                        if let Some(sub) = desktop_sub_parent(idx) {
                             let old = dirty;
                             self.ctx.sub = sub;
                             let mut u = Update::one(old);
@@ -8908,6 +9552,19 @@ App::Monitor => {
             self.ctx.sub = 0;
             self.ctx_anim = None;
             return Update::one(dirty);
+        }
+        // 1.5) 终端「设置」弹窗模态：点弹窗外（含标题栏空白/别的窗口/桌面）只收起弹窗并消费本次点击，
+        // 但不拦截窗口最小化/最大化/关闭按钮；弹窗内的点击继续交给 `term_app_click`。
+        if self.term_settings_open {
+            let on_term = self.top_app_at(x, y) == Some(App::Terminal);
+            let on_ctrl = on_term
+                && (rect_contains(self.close_rect(App::Terminal), x, y)
+                    || rect_contains(self.min_btn_rect(App::Terminal), x, y)
+                    || rect_contains(self.max_btn_rect(App::Terminal), x, y));
+            if !on_term || (!rect_contains(self.term_settings_rect(), x, y) && !on_ctrl) {
+                self.term_settings_open = false;
+                return Update::one(self.win_dirty_rect(App::Terminal));
+            }
         }
         // 2) 启动器：点外关闭；点内按磁贴打开应用。
         if self.launcher_open {
@@ -9061,21 +9718,38 @@ App::Monitor => {
         if let Some(app) = self.top_app_at(x, y) {
             return self.window_click(app, x, y);
         }
-        // 桌面图标。
+        // 桌面图标：按下选中并进入拖动候选；已选图标松开（未拖动）才打开，双击不再抢在拖动前触发。
         if let Some(i) = self.icon_at(x, y) {
-            let old = self.selected_icon;
-            if old == i as i8 {
+            let was_selected = self.selected_icon == i as i8;
+            // 宿主单测/合成输入可能在同一按下沿连续调用 on_click（没有松开帧）：保留立即打开语义。
+            if was_selected && self.icon_drag == i as i8 && !self.icon_drag_moved {
+                self.cancel_icon_drag();
                 let mut u = Update::one(self.icon_cell_rect(i));
                 let act = self.open_icon(i);
                 u.merge(act);
                 return u;
             }
             let mut u = Update::none();
-            if old >= 0 && (old as usize) < ICON_COUNT {
-                u.push(self.icon_cell_rect(old as usize));
+            if self.selected_icon >= 0 && self.selected_icon != i as i8 {
+                let old = self.selected_icon as usize;
+                if old < ICON_COUNT {
+                    u.push(self.icon_cell_rect(old));
+                }
             }
             self.selected_icon = i as i8;
-            u.push(self.icon_cell_rect(i));
+            let cell = self.icon_cell_rect(i);
+            self.icon_drag = i as i8;
+            self.icon_drag_moved = false;
+            self.icon_drag_open = was_selected;
+            self.icon_drag_ghost = None;
+            self.icon_drag_target = -1;
+            self.icon_drag_insert = -1;
+            self.icon_drag_insert_y = 0;
+            self.icon_drag_dx = x as i16 - cell.origin.x.0 as i16;
+            self.icon_drag_dy = y as i16 - cell.origin.y.0 as i16;
+            self.icon_drag_press_x = x;
+            self.icon_drag_press_y = y;
+            u.push(cell);
             return u;
         }
         // 桌面空白：清掉图标选择。
@@ -9097,22 +9771,29 @@ App::Monitor => {
         let old_chart = self.monitor_perf_chart_hover_rect(old.0, old.1);
         self.ptr = (x, y);
         let mut u = Update::none();
-        // ADR-845：进程菜单悬停父项展开对应 flyout，悬停普通项或离开时收起。
-        if self.ctx.open && !left_down && self.ctx.target == CTX_TARGET_MON_PROC {
+        // 进程 / 桌面菜单悬停父项展开对应 flyout，悬停普通项或离开时收起。
+        if self.ctx.open
+            && !left_down
+            && (self.ctx.target == CTX_TARGET_MON_PROC || self.ctx.target == CTX_TARGET_DESKTOP)
+        {
             let old_dirty = self.ctx_dirty_rect();
             let ns;
             if let Some(i) = self.ctx_item_at(x, y) {
-                ns = match i {
-                    1 => MON_SUB_PRIO,
-                    2 => MON_SUB_IO,
-                    3 => MON_SUB_MEM,
-                    6 => MON_SUB_RULE,
-                    7 => MON_SUB_WATCH,
-                    10 => MON_SUB_COPY,
-                    _ => 0,
+                ns = if self.ctx.target == CTX_TARGET_MON_PROC {
+                    match i {
+                        1 => MON_SUB_PRIO,
+                        2 => MON_SUB_IO,
+                        3 => MON_SUB_MEM,
+                        6 => MON_SUB_RULE,
+                        7 => MON_SUB_WATCH,
+                        10 => MON_SUB_COPY,
+                        _ => 0,
+                    }
+                } else {
+                    desktop_sub_parent(i).unwrap_or(0)
                 };
             } else if self.ctx.sub != 0
-                && rect_contains(self.mon_ctx_flyout_rect(), x, y)
+                && rect_contains(self.ctx_flyout_rect(), x, y)
             {
                 ns = self.ctx.sub;
             } else {
@@ -9125,6 +9806,76 @@ App::Monitor => {
             }
         }
         if !left_down {
+            // 松开图标：压住其它图标则还原原位并用底部程序打开；否则保留落点。
+            if self.icon_drag >= 0 {
+                let idx = self.icon_drag as usize;
+                let moved = self.icon_drag_moved;
+                let open = idx < ICON_COUNT && self.icon_drag_open && !moved;
+                let target = self.icon_drag_target;
+                let insert_before = self.icon_drag_insert;
+                let ghost = self.icon_drag_ghost_rect();
+                let old_tooltip = self.icon_drag_tooltip().map(|(r, _)| r);
+                let old_marker = self.icon_drag_insert_line();
+                self.cancel_icon_drag();
+                if open {
+                    u.push(self.icon_cell_rect(idx));
+                    let act = self.open_icon(idx);
+                    u.merge(act);
+                } else if moved
+                    && idx < ICON_COUNT
+                    && insert_before >= 0
+                    && (insert_before as usize) < ICON_COUNT
+                    && insert_before as usize != idx
+                {
+                    // 拖到两个图标间隙：插入到下方图标之前并紧凑重排。
+                    if let Some(marker) = old_marker {
+                        u.push(marker);
+                    }
+                    if let Some(g) = ghost {
+                        u.push(g);
+                    }
+                    self.insert_icon_before(idx, insert_before as usize);
+                    u.merge(Update::full(self.screen_w, self.screen_h));
+                } else if moved
+                    && idx < ICON_COUNT
+                    && target >= 0
+                    && (target as usize) < ICON_COUNT
+                    && target as usize != idx
+                {
+                    // Windows 语义：拖到另一个图标上松手，被拖图标从未离开原位，用底部图标对应的程序打开。
+                    if let Some(g) = ghost {
+                        u.push(g);
+                    }
+                    if let Some(tip) = old_tooltip {
+                        u.push(tip);
+                    }
+                    u.push(self.icon_cell_rect(target as usize));
+                    let act = self.open_icon(target as usize);
+                    u.merge(act);
+                } else if moved && self.auto_arrange_icons {
+                    if idx < ICON_COUNT {
+                        if let Some(g) = ghost {
+                            let drop_rect = self.resolve_icon_drag_rect(g.origin.x.0, g.origin.y.0);
+                            self.auto_arrange_icon_drop(idx, drop_rect);
+                            u.merge(Update::full(self.screen_w, self.screen_h));
+                        }
+                    }
+                } else if moved && idx < ICON_COUNT {
+                    if let Some(tip) = old_tooltip {
+                        u.push(tip);
+                    }
+                    if let Some(g) = ghost {
+                        let orig = self.icon_cell_rect(idx);
+                        let drop_rect = self.resolve_icon_drag_rect(g.origin.x.0, g.origin.y.0);
+                        if drop_rect.origin.x != orig.origin.x || drop_rect.origin.y != orig.origin.y {
+                            self.icon_pos[idx] = Some((drop_rect.origin.x.0, drop_rect.origin.y.0));
+                        }
+                        u.push(g);
+                        u.push(orig);
+                        u.push(self.icon_cell_rect(idx));
+                    }
+                }
+            }
             self.drag = -1;
             self.resize = -1;
             self.ed_split = ED_SPLIT_NONE;
@@ -9252,6 +10003,81 @@ App::Monitor => {
                     u.push(new_dirty);
                 }
             }
+        } else if left_down && self.icon_drag >= 0 {
+            // 桌面图标拖动：网格对齐时吸附到最近格子；允许压住其它图标（Windows 拖放语义）。
+            let idx = self.icon_drag as usize;
+            if idx < ICON_COUNT {
+                if !self.icon_drag_moved {
+                    let dx = x.abs_diff(self.icon_drag_press_x);
+                    let dy = y.abs_diff(self.icon_drag_press_y);
+                    if dx.max(dy) >= ICON_DRAG_SLOP {
+                        self.icon_drag_moved = true;
+                    }
+                }
+                if self.icon_drag_moved {
+                    let old_ghost = self.icon_drag_ghost_rect();
+                    let old_target = self.icon_drag_target;
+                    let old_tooltip = self.icon_drag_tooltip().map(|(r, _)| r);
+                    let old_marker = self.icon_drag_insert_line();
+                    let old_insert = self.icon_drag_insert;
+                    let old_insert_y = self.icon_drag_insert_y;
+                    let area = self.icons_area();
+                    let cw = self.icon_size.cell_w();
+                    let ch = self.icon_size.cell_h();
+                    let max_x = area.w.0.saturating_sub(cw) as i32;
+                    let max_y = area.h.0.saturating_sub(ch) as i32;
+                    let raw_x = (x as i32 - self.icon_drag_dx as i32).clamp(0, max_x) as u16;
+                    let raw_y = (y as i32 - self.icon_drag_dy as i32).clamp(0, max_y) as u16;
+                    let ghost_rect = rect(raw_x, raw_y, cw, ch);
+                    self.icon_drag_ghost = Some((raw_x, raw_y));
+                    let insertion = self.icon_drag_insertion_at(idx, x, y);
+                    let new_target = if insertion.is_some() {
+                        -1
+                    } else {
+                        // 幽灵跟随真实指针路径，压住哪个图标就按幽灵与谁交叠来判定。
+                        self.icon_drag_overlap_target(idx, ghost_rect)
+                    };
+                    let target_changed = new_target != self.icon_drag_target;
+                    if target_changed {
+                        self.icon_drag_target = new_target;
+                    }
+                    let (new_insert, new_insert_y) = match insertion {
+                        Some((lower, boundary)) => (lower as i8, boundary),
+                        None => (-1, 0),
+                    };
+                    let insert_changed =
+                        new_insert != old_insert || new_insert_y != old_insert_y;
+                    if insert_changed {
+                        self.icon_drag_insert = new_insert;
+                        self.icon_drag_insert_y = new_insert_y;
+                    }
+                    let ghost_changed = old_ghost != Some(ghost_rect);
+                    if ghost_changed || target_changed || insert_changed {
+                        if let Some(g) = old_ghost {
+                            u.push(g);
+                        }
+                        u.push(ghost_rect);
+                        if old_target >= 0 && (old_target as usize) < ICON_COUNT {
+                            u.push(self.icon_cell_rect(old_target as usize));
+                        }
+                        if new_target >= 0 && (new_target as usize) < ICON_COUNT {
+                            u.push(self.icon_cell_rect(new_target as usize));
+                        }
+                        if let Some(tip) = old_tooltip {
+                            u.push(tip);
+                        }
+                        if let Some((tip, _)) = self.icon_drag_tooltip() {
+                            u.push(tip);
+                        }
+                        if let Some(marker) = old_marker {
+                            u.push(marker);
+                        }
+                        if let Some(marker) = self.icon_drag_insert_line() {
+                            u.push(marker);
+                        }
+                    }
+                }
+            }
         } else if left_down && self.settings_slider_drag != 0 && self.focused_app() == Some(App::Settings) {
             if settings_actions::settings_slider_drag_move(self, x) {
                 let r = self.settings_slider_row;
@@ -9355,6 +10181,7 @@ App::Monitor => {
         let old = self.ptr;
         let old_hover = self.hover_rect_at(old.0, old.1);
         self.ptr = (x, y);
+        self.cancel_icon_drag();
         let mut u = self.on_right_click_inner(x, y);
         let new_hover = self.hover_rect_at(x, y);
         self.merge_cursor_move(&mut u, old, (x, y), old_hover, new_hover);
@@ -9365,6 +10192,11 @@ App::Monitor => {
     }
 
     fn on_right_click_inner(&mut self, x: u16, y: u16) -> Update {
+        // 终端设置弹窗展开时，任意右键只收起弹窗，不叠加右键菜单。
+        if self.term_settings_open {
+            self.term_settings_open = false;
+            return Update::one(self.win_dirty_rect(App::Terminal));
+        }
         if self.ed_menu_open >= 0 || self.ed_help_open {
             self.close_editor_menu();
             self.ed_help_open = false;
@@ -10032,6 +10864,10 @@ App::Monitor => {
             return Update::none();
         }
         if key == 0x1B {
+            if self.term_settings_open {
+                self.term_settings_open = false;
+                return Update::one(self.win_dirty_rect(App::Terminal));
+            }
             #[cfg(feature = "store")]
             if self.focus == App::Store.index() as i8
                 && self.store.search_focus()
@@ -10765,6 +11601,9 @@ App::Monitor => {
         self.wins[idx].open = false;
         self.wins[idx].minimized = false;
         self.wins[idx].maximized = false;
+        if app == App::Terminal {
+            self.term_settings_open = false;
+        }
         self.stack_remove(idx);
         let mut u = Update::none();
         u.push(old_rect);
@@ -11908,8 +12747,34 @@ App::Monitor => {
 
     /// 终端内容区点击（ADR-821）：先命中各 tab 的关闭 `×`（最后一个 tab 关掉即关窗），
     /// 再命中 tab 标签切换，最后 `+` 新建 tab。
+    /// 终端设置弹窗点击：关闭按钮收起弹窗；点主题卡片切换终端背景并立即重绘；
+    /// 点弹窗内空白消费事件；点弹窗外（仍在本窗口内容区）关闭弹窗。
+    fn term_settings_click(&mut self, x: u16, y: u16) -> Update {
+        let dirty = self.win_dirty_rect(App::Terminal);
+        if rect_contains(self.term_settings_close_rect(), x, y) {
+            self.term_settings_open = false;
+            return Update::one(dirty);
+        }
+        let mut i = 0usize;
+        while i < TERM_THEME_LABELS.len() {
+            if rect_contains(self.term_settings_opt_rect(i), x, y) {
+                self.term_theme = i as u8;
+                return Update::one(dirty);
+            }
+            i += 1;
+        }
+        if rect_contains(self.term_settings_rect(), x, y) {
+            return Update::none();
+        }
+        self.term_settings_open = false;
+        Update::one(dirty)
+    }
+
     fn term_app_click(&mut self, x: u16, y: u16) -> Update {
         let dirty = self.content_rect(App::Terminal);
+        if self.term_settings_open {
+            return self.term_settings_click(x, y);
+        }
         let n = self.term.tab_count();
         let mut i = 0usize;
         while i < n {
@@ -11958,6 +12823,7 @@ App::Monitor => {
     fn close_editor_menu(&mut self) {
         self.ed_menu_open = -1;
         self.ed_sub_open = false;
+        self.ed_sub_theme = false;
     }
 
     /// 编辑器顶部菜单展开后的点击：菜单栏切换 / 子菜单选择 / 下拉项执行 / 点外关闭。
@@ -11976,7 +12842,9 @@ App::Monitor => {
             let sm = self.editor_submenu_rect();
             if rect_contains(sm, x, y) {
                 if let Some(li) = self.editor_submenu_item_at(x, y) {
-                    if let Some(lang) = crate::editor_menu::ED_LANGS.get(li) {
+                    if self.ed_sub_theme {
+                        self.ed_dark = li == 1;
+                    } else if let Some(lang) = crate::editor_menu::ED_LANGS.get(li) {
                         self.ed_lang = *lang;
                     }
                     self.close_editor_menu();
@@ -11993,8 +12861,9 @@ App::Monitor => {
             if let Some((mi, idx)) = self.editor_menu_entry_at(x, y) {
                 match crate::editor_menu::ED_MENUS[mi][idx] {
                     crate::editor_menu::EdMenuEntry::Sep => {}
-                    crate::editor_menu::EdMenuEntry::Sub(..) => {
+                    crate::editor_menu::EdMenuEntry::Sub(kind, _) => {
                         self.ed_sub_open = true;
+                        self.ed_sub_theme = kind == crate::editor_menu::EdSubmenu::Theme;
                     }
                     crate::editor_menu::EdMenuEntry::Item(action, _, _)
                     | crate::editor_menu::EdMenuEntry::Check(action, _, _) => {
@@ -12269,6 +13138,7 @@ App::Monitor => {
         if let Some(bi) = self.editor_menu_button_at(x, y) {
             self.ed_menu_open = bi as i8;
             self.ed_sub_open = false;
+            self.ed_sub_theme = false;
             return Update::one(c);
         }
         // 左侧活动图标栏与 Project/Structure 工具窗（真实文件目录树 + 当前文件结构）。
@@ -12744,48 +13614,86 @@ App::Monitor => {
                 _ => Update::none(),
             };
         }
-        // 桌面菜单 9 项：查看 / 排序方式 / 新建文件夹 / 新建文本文档 / 终端 / 整理图标 / 显示设置 / 个性化 / 刷新
+        // 桌面菜单 9 项：查看 / 排序方式 / 刷新 / 新建文件夹 / 新建文本文档 / 终端 / 整理图标 / 显示设置 / 个性化
         match idx {
-            0 => {
-                // “查看”：切到下一档图标大小（小→中→大→小）。
-                let next = IconSize::from_index((self.icon_size.index() + 1) % 3);
-                self.icon_size = next;
-                Update::full(self.screen_w, self.screen_h)
-            }
-            1 => {
-                // “排序方式”：按 host-ui 顺序切到下一种排序键。
-                let key = SortKey::from_index((self.sort_key.index() + 1) % 4);
-                self.sort_key = key;
-                self.order = sort_order(key, self.order);
-                Update::full(self.screen_w, self.screen_h)
-            }
-            2 => {
+            0 | 1 => Update::none(),
+            2 => Update::full(self.screen_w, self.screen_h),
+            3 => {
                 self.files.open(FileDir::Documents);
                 self.files.new_folder();
                 self.open_app(App::Files)
             }
-            3 => {
+            4 => {
                 self.files.open(FileDir::Documents);
                 self.files.new_text();
                 self.open_app(App::Files)
             }
-            4 => self.open_app(App::Terminal),
-            5 => {
+            5 => self.open_app(App::Terminal),
+            6 => {
                 self.order = DEFAULT_ORDER;
                 self.sort_key = SortKey::Name;
+                self.clear_icon_positions();
                 Update::full(self.screen_w, self.screen_h)
             }
-            6 => {
+            7 => {
                 // "显示设置"：跳到显示与外观页（SETTINGS_NAV 里 SettingsPage::Display 固定在下标 1）。
                 self.settings_tab = 1;
                 self.open_app(App::Settings)
             }
-            7 => {
+            8 => {
                 // "个性化"：同样落在显示与外观页（壁纸/强调色/主题）。
                 self.settings_tab = 1;
                 self.open_app(App::Settings)
             }
-            8 => Update::full(self.screen_w, self.screen_h),
+            _ => Update::none(),
+        }
+    }
+
+    /// 桌面右键二级子菜单动作：查看（图标大小 / 自动排列 / 网格对齐 / 显示桌面图标）/ 排序方式（排序键）。
+    fn run_desktop_sub_action(&mut self, sub: u8, j: usize) -> Update {
+        match sub {
+            DESK_SUB_VIEW => {
+                if j <= 2 {
+                    let Some(&sz) = IconSize::ALL.get(j) else {
+                        return Update::none();
+                    };
+                    self.icon_size = sz;
+                    self.clear_icon_positions();
+                    return Update::full(self.screen_w, self.screen_h);
+                }
+                match j {
+                    3 => {
+                        self.auto_arrange_icons = !self.auto_arrange_icons;
+                        if self.auto_arrange_icons {
+                            self.clear_icon_positions();
+                        }
+                    }
+                    4 => {
+                        self.align_icons_to_grid = !self.align_icons_to_grid;
+                        if self.align_icons_to_grid {
+                            self.clear_icon_positions();
+                        }
+                    }
+                    5 => {
+                        self.show_desktop_icons = !self.show_desktop_icons;
+                        if !self.show_desktop_icons {
+                            self.selected_icon = -1;
+                            self.cancel_icon_drag();
+                        }
+                    }
+                    _ => return Update::none(),
+                }
+                Update::full(self.screen_w, self.screen_h)
+            }
+            DESK_SUB_SORT => {
+                let Some(&key) = SortKey::ALL.get(j) else {
+                    return Update::none();
+                };
+                self.sort_key = key;
+                self.order = sort_order(key, self.order);
+                self.clear_icon_positions();
+                Update::full(self.screen_w, self.screen_h)
+            }
             _ => Update::none(),
         }
     }
@@ -13253,6 +14161,11 @@ App::Monitor => {
                 }
             }
             5 => self.term_close_window(),
+            // 设置：在终端窗口内弹出背景主题面板，不跳到桌面设置页。
+            6 => {
+                self.term_settings_open = true;
+                Update::one(dirty)
+            }
             _ => Update::none(),
         }
     }

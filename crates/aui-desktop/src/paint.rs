@@ -32,16 +32,93 @@ const C_TX2: u32 = rgb(T_TX2);
 const C_TX3: u32 = rgb(T_TX3);
 const C_WARN: u32 = rgb(T_WARN);
 const C_GLASS_INK: u32 = rgb(T_GLASS_INK);
+// 终端默认浅色主题（白色正文 + 浅灰 tab 栏，ADR-814 §37）。
 const C_TERM_BG: u32 = rgb(T_TERM_BG);
-const C_TERM_TX: u32 = rgb(0xCC_CC_CC);
-// 终端 tab 栏（Windows Terminal 深色观感，ADR-821）。
-const C_TERM_TABBAR: u32 = rgb(0x1A_1A_1A);
-const C_TERM_TAB_HOVER: u32 = rgb(0x2C_2C_2C);
-const C_TERM_TAB_TX: u32 = rgb(0xF2_F2_F2);
-const C_TERM_TAB_TX2: u32 = rgb(0x99_99_99);
-// 终端文本选区（Windows Terminal 选区蓝底 + 白字，ADR-824）。
-const C_TERM_SEL_BG: u32 = rgb(0x26_4F_78);
-const C_TERM_SEL_TX: u32 = rgb(0xFF_FF_FF);
+const C_TERM_TX: u32 = rgb(0x1F_23_28);
+const C_TERM_TABBAR: u32 = rgb(0xF2_F3_F5);
+const C_TERM_TAB_HOVER: u32 = rgb(0xE4_E7_EC);
+const C_TERM_TAB_TX: u32 = rgb(0x1F_23_28);
+const C_TERM_TAB_TX2: u32 = rgb(0x5F_67_73);
+// 终端文本选区（浅色主题：浅蓝底 + 深字）。
+const C_TERM_SEL_BG: u32 = rgb(0xB3_D7_FF);
+const C_TERM_SEL_TX: u32 = rgb(0x1F_23_28);
+
+/// 独立终端窗口调色板：浅色白色默认 + 深色 VS Code 终端（#1E1E1E 底、#CCCCCC 字）。
+#[derive(Copy, Clone)]
+struct TermPalette {
+    bg: u32,
+    tx: u32,
+    tabbar: u32,
+    tab_hover: u32,
+    tab_tx: u32,
+    tab_tx2: u32,
+    close_hover: u32,
+    plus_disabled: u32,
+    sel_bg: u32,
+    sel_tx: u32,
+    // 「终端设置」弹窗（随终端背景主题明暗切换）。
+    dialog_bg: u32,
+    dialog_border: u32,
+    dialog_fg: u32,
+    dialog_muted: u32,
+    card_bg: u32,
+    card_hover: u32,
+    card_sel_bg: u32,
+    card_border: u32,
+    accent: u32,
+    close_hover_bg: u32,
+}
+
+const TERM_LIGHT: TermPalette = TermPalette {
+    bg: C_TERM_BG,
+    tx: C_TERM_TX,
+    tabbar: C_TERM_TABBAR,
+    tab_hover: C_TERM_TAB_HOVER,
+    tab_tx: C_TERM_TAB_TX,
+    tab_tx2: C_TERM_TAB_TX2,
+    close_hover: rgb(0xD9_DD_E4),
+    plus_disabled: rgb(0xB0_B6_C0),
+    sel_bg: C_TERM_SEL_BG,
+    sel_tx: C_TERM_SEL_TX,
+    dialog_bg: rgb(0xFF_FF_FF),
+    dialog_border: rgb(0xD0_D7_DE),
+    dialog_fg: rgb(0x1F_23_28),
+    dialog_muted: rgb(0x5F_67_73),
+    card_bg: rgb(0xF6_F8_FA),
+    card_hover: rgb(0xEE_F1_F4),
+    card_sel_bg: rgb(0xEA_F4_FD),
+    card_border: rgb(0xD0_D7_DE),
+    accent: rgb(0x00_78_D4),
+    close_hover_bg: rgb(0xEC_EF_F3),
+};
+
+/// VS Code Dark+ 终端：背景 #1E1E1E、前景 #CCCCCC、绿 #23D18B、选区 #264F78。
+const TERM_DARK: TermPalette = TermPalette {
+    bg: rgb(0x1E_1E_1E),
+    tx: rgb(0xCC_CC_CC),
+    tabbar: rgb(0x25_25_26),
+    tab_hover: rgb(0x2D_2D_2D),
+    tab_tx: rgb(0xFF_FF_FF),
+    tab_tx2: rgb(0x9D_9D_9D),
+    close_hover: rgb(0x37_37_3D),
+    plus_disabled: rgb(0x5A_5A_5A),
+    sel_bg: rgb(0x26_4F_78),
+    sel_tx: rgb(0xFF_FF_FF),
+    dialog_bg: rgb(0x25_25_26),
+    dialog_border: rgb(0x45_45_45),
+    dialog_fg: rgb(0xF0_F0_F0),
+    dialog_muted: rgb(0x9D_9D_9D),
+    card_bg: rgb(0x2D_2D_2D),
+    card_hover: rgb(0x33_33_33),
+    card_sel_bg: rgb(0x1F_3A_52),
+    card_border: rgb(0x45_45_45),
+    accent: rgb(0x00_7A_CC),
+    close_hover_bg: rgb(0x3A_3A_3A),
+};
+
+fn termpal(d: &Desktop) -> TermPalette {
+    if d.term_theme == 1 { TERM_DARK } else { TERM_LIGHT }
+}
 const C_WHITE: u32 = 0xFFFF_FFFF;
 const C_RED_LINE: u32 = rgb(0xF1_70_7B);
 const C_GREEN: u32 = rgb(0x6C_CC_5A);
@@ -794,6 +871,45 @@ fn draw_text_clipped<T: PixelTarget>(
     max_x: Option<u16>,
 ) {
     draw_text_clipped_weight(t, x, y, s, color, scale, max_x, FontWeight::Regular)
+}
+
+/// 单行标题按可用宽度裁剪：放得下就原样画，放不下就用 `...` 省略，保证右侧关闭 `×` 不被遮挡。
+fn draw_text_ellipsis<T: PixelTarget>(
+    t: &mut T,
+    x: u16,
+    y: u16,
+    s: &str,
+    color: u32,
+    scale: u16,
+    max_x: u16,
+) {
+    if x >= max_x || scale == 0 {
+        return;
+    }
+    let avail = (max_x - x) as u32;
+    if text_w_weight(s, scale, FontWeight::Regular) as u32 <= avail {
+        draw_text_clipped(t, x, y, s, color, scale, Some(max_x));
+        return;
+    }
+    let ell = "...";
+    let ell_w = text_w_weight(ell, scale, FontWeight::Regular) as u32;
+    if avail <= ell_w {
+        draw_text_clipped(t, x, y, ell, color, scale, Some(max_x));
+        return;
+    }
+    let budget = avail - ell_w;
+    let mut used = 0u32;
+    let mut cut = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let cw = char_advance(ch, FontWeight::Regular) as u32 * scale as u32;
+        if used + cw > budget {
+            break;
+        }
+        used += cw;
+        cut = idx + ch.len_utf8();
+    }
+    draw_text_clipped(t, x, y, &s[..cut], color, scale, Some(max_x));
+    draw_text_clipped(t, x.saturating_add(used as u16), y, ell, color, scale, Some(max_x));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2906,6 +3022,9 @@ pub(crate) fn render<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
         paint_launcher(d, &mut t);
     }
     paint_dock(d, &mut t);
+    paint_icon_drag_ghost(d, &mut t);
+    paint_icon_drag_insert_marker(d, &mut t);
+    paint_icon_drag_tooltip(d, &mut t);
     draw_cursor_shape(&mut t, d.ptr.0, d.ptr.1, d.cursor_shape());
 }
 
@@ -2913,67 +3032,174 @@ pub(crate) fn render<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
 // 桌面图标 / Widgets
 // ---------------------------------------------------------------------------
 
+fn paint_desktop_icon_art<T: PixelTarget>(
+    d: &Desktop,
+    t: &mut T,
+    i: usize,
+    cell: Rect,
+    alpha: u8,
+) {
+    let b_px = d.icon_size.box_px();
+    let b = rect(
+        cell.origin.x.0 + cell.w.0.saturating_sub(b_px) / 2,
+        cell.origin.y.0 + d.icon_size.box_offset_y(),
+        b_px,
+        b_px,
+    );
+    let gs = b.w.0.saturating_sub(6);
+    let gr = rect(
+        cell.origin.x.0 + cell.w.0.saturating_sub(gs) / 2,
+        b.origin.y.0 + b.h.0.saturating_sub(gs) / 2,
+        gs,
+        gs,
+    );
+    let scale = |a: u8| -> u8 {
+        if alpha >= 255 {
+            a
+        } else {
+            ((a as u16 * alpha as u16 + 127) / 255) as u8
+        }
+    };
+    let base = desktop_icon_color(i, d) & 0x00FF_FFFF;
+    let icol = argb(alpha, base);
+    // 1px 下方软投影，让彩色图标在亮/暗壁纸上都有 Win11 的悬浮感。
+    draw_icon(
+        t,
+        rect(
+            gr.origin.x.0.saturating_add(1),
+            gr.origin.y.0.saturating_add(2),
+            gs,
+            gs,
+        ),
+        icon_for_desktop(i),
+        argb(scale(0x66), 0x000000),
+        false,
+    );
+    draw_icon(t, gr, icon_for_desktop(i), icol, false);
+    // Win11 桌面标签：白字 + 下方 1px 半透明黑描影，保证壁纸上可读。
+    let ly = cell.origin.y.0 + d.icon_size.label_y();
+    let name = ICONS[i].name;
+    let tw = text_w(name, 1);
+    let lx = (cell.origin.x.0 + cell.w.0 / 2).saturating_sub(tw / 2);
+    draw_text(
+        t,
+        lx.saturating_add(1),
+        ly.saturating_add(1),
+        name,
+        argb(scale(0xB8), 0x000000),
+        1,
+    );
+    draw_text(
+        t,
+        lx,
+        ly.saturating_add(1),
+        name,
+        argb(scale(0x66), 0x000000),
+        1,
+    );
+    draw_text(t, lx, ly, name, argb(alpha, 0xFFFFFF), 1);
+}
+
+fn paint_desktop_icon<T: PixelTarget>(d: &Desktop, t: &mut T, i: usize, drop_target: bool) {
+    let cell = d.icon_cell_rect(i);
+    let selected = d.selected_icon == i as i8;
+    // 桌面图标：悬停不画任何底块或描边，保持壁纸上的干净图标；仅选中/拖动目标有高亮。
+    let box_h = d.icon_size.label_y() + 24;
+    let frame = rect(
+        cell.origin.x.0 + 3,
+        cell.origin.y.0 + 2,
+        cell.w.0.saturating_sub(6),
+        box_h.saturating_sub(4),
+    );
+    if drop_target {
+        // 拖动压住的底部目标：强调描边 + 半透明强调底，提示松手将用该程序打开。
+        blend_round(t, frame, 4, argb(0x38, accent_rgb(d.accent)));
+        stroke_round(t, frame, 4, 2, accent_rgb(d.accent), false);
+    } else if selected {
+        blend_round(t, frame, 4, argb(0x30, accent_rgb(d.accent)));
+        stroke_round(t, frame, 4, 1, argb(0x55, accent_rgb(d.accent)), true);
+    }
+    paint_desktop_icon_art(d, t, i, cell, 0xFF);
+}
+
 fn paint_desktop_icons<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    if !d.show_desktop_icons {
+        return;
+    }
+    let target = if d.icon_drag >= 0 && d.icon_drag_moved && d.icon_drag_target >= 0 {
+        (d.icon_drag_target as usize).min(ICON_COUNT - 1)
+    } else {
+        usize::MAX
+    };
+    // 被拖图标原位置保持正常绘制；跟随指针的只是顶层半透明幽灵，和 Windows 一样。
     let mut i = 0usize;
     while i < ICON_COUNT {
-        let cell = d.icon_cell_rect(i);
-        let hovered = d.hover_is(cell);
-        let selected = d.selected_icon == i as i8;
-        // Win11 桌面图标：无底块，悬停/选中用 4px 圆角半透明高亮包住图标与文字。
-        let box_h = d.icon_size.label_y() + 24;
-        let frame = rect(
-            cell.origin.x.0 + 3,
-            cell.origin.y.0 + 2,
-            cell.w.0.saturating_sub(6),
-            box_h.saturating_sub(4),
-        );
-        if selected {
-            blend_round(t, frame, 4, argb(0x30, accent_rgb(d.accent)));
-            stroke_round(t, frame, 4, 1, argb(0x55, accent_rgb(d.accent)), false);
-        } else if hovered {
-            blend_round(t, frame, 4, argb(0x18, 0xFFFFFF));
-            stroke_round(t, frame, 4, 1, argb(0x20, 0xFFFFFF), false);
-        }
-        let b = d.icon_box_rect(i);
-        let gs = b.w.0.saturating_sub(6);
-        let gr = rect(
-            cell.origin.x.0 + cell.w.0.saturating_sub(gs) / 2,
-            b.origin.y.0 + b.h.0.saturating_sub(gs) / 2,
-            gs,
-            gs,
-        );
-        let icol = desktop_icon_color(i, d);
-        // 1px 下方软投影，让彩色图标在亮/暗壁纸上都有 Win11 的悬浮感。
-        draw_icon(
-            t,
-            rect(
-                gr.origin.x.0.saturating_add(1),
-                gr.origin.y.0.saturating_add(2),
-                gs,
-                gs,
-            ),
-            icon_for_desktop(i),
-            argb(0x66, 0x000000),
-            false,
-        );
-        draw_icon(t, gr, icon_for_desktop(i), icol, false);
-        // Win11 桌面标签：白字 + 下方 1px 半透明黑描影，保证壁纸上可读。
-        let ly = cell.origin.y.0 + d.icon_size.label_y();
-        let name = ICONS[i].name;
-        let tw = text_w(name, 1);
-        let lx = (cell.origin.x.0 + cell.w.0 / 2).saturating_sub(tw / 2);
-        draw_text(
-            t,
-            lx.saturating_add(1),
-            ly.saturating_add(1),
-            name,
-            argb(0xB8, 0x000000),
-            1,
-        );
-        draw_text(t, lx, ly.saturating_add(1), name, argb(0x66, 0x000000), 1);
-        draw_text(t, lx, ly, name, C_WHITE, 1);
+        paint_desktop_icon(d, t, i, i == target);
         i += 1;
     }
+}
+
+/// 拖动中跟随指针的半透明图标幽灵（含图标与标签，不吸附网格）。
+fn paint_icon_drag_ghost<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let Some(cell) = d.icon_drag_ghost_rect() else {
+        return;
+    };
+    let idx = d.icon_drag as usize;
+    if idx >= ICON_COUNT {
+        return;
+    }
+    paint_desktop_icon_art(d, t, idx, cell, 0xB0);
+}
+
+/// 拖动落在两个上下相邻图标的间隙时，顶部浮层画 Windows 风格细白插入线：
+/// 2px 白线 + 两端 6px 高的内向小三角箭头（不是圆点）。
+fn paint_icon_drag_insert_marker<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    if d.icon_drag_insert_line().is_none() {
+        return;
+    }
+    let lower = d.icon_drag_insert;
+    if lower < 0 || lower as usize >= ICON_COUNT {
+        return;
+    }
+    let c = d.icon_cell_rect(lower as usize);
+    let y = d.icon_drag_insert_y;
+    let x0 = c.origin.x.0.saturating_add(10);
+    let x1 = c
+        .origin
+        .x
+        .0
+        .saturating_add(c.w.0)
+        .saturating_sub(10)
+        .max(x0);
+    let ly = y.saturating_sub(1);
+    let lw = x1.saturating_sub(x0).saturating_add(1);
+    blend_rect(t, rect(x0, ly, lw, 2), C_WHITE);
+    if x1 < x0.saturating_add(2) {
+        return;
+    }
+    // 两端箭头：外列高 6px，内列高 4px，朝线中心收尖（与 Windows 桌面插入线一致）。
+    let cap_y = ly.saturating_sub(2);
+    blend_rect(t, rect(x0, cap_y, 1, 6), C_WHITE);
+    blend_rect(t, rect(x0.saturating_add(1), ly.saturating_sub(1), 1, 4), C_WHITE);
+    blend_rect(t, rect(x1, cap_y, 1, 6), C_WHITE);
+    blend_rect(t, rect(x1.saturating_sub(1), ly.saturating_sub(1), 1, 4), C_WHITE);
+}
+
+/// 拖动桌面图标压住另一图标时，顶部浮层显示「用 X 打开」（Windows 拖放提示）。
+fn paint_icon_drag_tooltip<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let Some((tip, label)) = d.icon_drag_tooltip() else {
+        return;
+    };
+    fill_round(t, tip, 6, rgb(0x20_28_38));
+    stroke_round(t, tip, 6, 1, C_LINE, false);
+    let cx = tip.origin.x.0.saturating_add(10);
+    let cy = tip.origin.y.0.saturating_add(tip.h.0 / 2);
+    let plus = accent_rgba(d.accent);
+    blend_rect(t, rect(cx, cy.saturating_sub(1), 9, 2), plus);
+    blend_rect(t, rect(cx.saturating_add(3), cy.saturating_sub(4), 2, 9), plus);
+    let tx = cx.saturating_add(9).saturating_add(6);
+    let ty = text_vcenter_y(tip.origin.y.0, tip.h.0, label);
+    draw_text(t, tx, ty, label, C_TX, 1);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3143,13 +3369,13 @@ fn paint_editor_topbar_controls<T: PixelTarget>(d: &Desktop, t: &mut T, focused:
     }
     let hov_p = d.hover_is(pp);
     d.note_window_clickable(App::Editor, pp);
-    fill_round(t, pp, 6, if hov_p { ED_MENU_HOVER_BG } else { C_WHITE });
-    stroke_round(t, pp, 6, 1, ED_BORDER, false);
+    fill_round(t, pp, 6, if hov_p { edpal(d).menu_hover_bg } else { edpal(d).island });
+    stroke_round(t, pp, 6, 1, edpal(d).border, false);
     draw_icon(
         t,
         rect(pp.origin.x.0 + 8, pp.origin.y.0 + 5, 14, 14),
         Icon::Folder,
-        ED_ACCENT,
+        edpal(d).accent,
         false,
     );
     draw_text_clipped(
@@ -3157,7 +3383,7 @@ fn paint_editor_topbar_controls<T: PixelTarget>(d: &Desktop, t: &mut T, focused:
         pp.origin.x.0 + 26,
         pp.origin.y.0 + 4,
         "aurora-os",
-        ED_TOP_FG,
+        edpal(d).top_fg,
         1,
         Some(pp.origin.x.0 + pp.w.0.saturating_sub(18)),
     );
@@ -3170,7 +3396,7 @@ fn paint_editor_topbar_controls<T: PixelTarget>(d: &Desktop, t: &mut T, focused:
             10,
         ),
         Icon::ChevronDown,
-        ED_TOP_MUTED,
+        edpal(d).top_muted,
         false,
     );
     // 右侧工具控件先算出来，中间文件名只画到它们左边，避免重叠。
@@ -3189,31 +3415,31 @@ fn paint_editor_topbar_controls<T: PixelTarget>(d: &Desktop, t: &mut T, focused:
             t,
             rect(label_x, pp.origin.y.0 + 5, 14, 14),
             Icon::FileText,
-            if focused { ED_TOP_FG } else { ED_TOP_MUTED },
+            if focused { edpal(d).top_fg } else { edpal(d).top_muted },
             false,
         );
         let tx = label_x + 20;
         let ty = pp.origin.y.0 + 4;
         let name = d.ed_file.name();
-        draw_text_clipped(t, tx, ty, name, ED_TOP_FG, 1, Some(label_right));
+        draw_text_clipped(t, tx, ty, name, edpal(d).top_fg, 1, Some(label_right));
         let nw = text_w(name, 1);
         if d.ed_file.read_only && tx + nw + 28 < label_right {
-            draw_text(t, tx + nw + 8, ty, "只读", ED_TOP_MUTED, 1);
+            draw_text(t, tx + nw + 8, ty, "只读", edpal(d).top_muted, 1);
         }
     }
     let hov_r = d.hover_is(rp);
     if rp.w.0 > 0 {
         d.note_window_clickable(App::Editor, rp);
-        fill_round(t, rp, 6, if hov_r { ED_MENU_HOVER_BG } else { C_WHITE });
-        stroke_round(t, rp, 6, 1, ED_BORDER, false);
-        draw_play_triangle(t, rp.origin.x.0 + 12, rp.origin.y.0 + 7, ED_RUN_GREEN);
+        fill_round(t, rp, 6, if hov_r { edpal(d).menu_hover_bg } else { edpal(d).island });
+        stroke_round(t, rp, 6, 1, edpal(d).border, false);
+        draw_play_triangle(t, rp.origin.x.0 + 12, rp.origin.y.0 + 7, edpal(d).run_green);
         if let Some(label) = d.editor_run_pill_label() {
             draw_text_clipped(
                 t,
                 rp.origin.x.0 + 27,
                 rp.origin.y.0 + 4,
                 label,
-                ED_TOP_FG,
+                edpal(d).top_fg,
                 1,
                 Some(rp.origin.x.0 + rp.w.0.saturating_sub(16)),
             );
@@ -3227,34 +3453,34 @@ fn paint_editor_topbar_controls<T: PixelTarget>(d: &Desktop, t: &mut T, focused:
                 10,
             ),
             Icon::ChevronDown,
-            ED_TOP_MUTED,
+            edpal(d).top_muted,
             false,
         );
     }
     let hov_s = d.hover_is(sr);
     d.note_window_clickable(App::Editor, sr);
     if d.ed_search_open {
-        fill_round(t, sr, 6, ED_TOOL_ACTIVE);
+        fill_round(t, sr, 6, edpal(d).tool_active);
     } else if hov_s {
-        fill_round(t, sr, 6, ED_MENU_HOVER_BG);
+        fill_round(t, sr, 6, edpal(d).menu_hover_bg);
     }
     draw_icon(
         t,
         rect(sr.origin.x.0 + 6, sr.origin.y.0 + 5, 14, 14),
         Icon::Search,
-        if hov_s || d.ed_search_open { ED_TOP_FG } else { ED_TOP_MUTED },
+        if hov_s || d.ed_search_open { edpal(d).top_fg } else { edpal(d).top_muted },
         false,
     );
     let hov_g = d.hover_is(gr);
     d.note_window_clickable(App::Editor, gr);
     if hov_g {
-        fill_round(t, gr, 6, ED_MENU_HOVER_BG);
+        fill_round(t, gr, 6, edpal(d).menu_hover_bg);
     }
     draw_icon(
         t,
         rect(gr.origin.x.0 + 6, gr.origin.y.0 + 5, 14, 14),
         Icon::Gear,
-        if hov_g { ED_TOP_FG } else { ED_TOP_MUTED },
+        if hov_g { edpal(d).top_fg } else { edpal(d).top_muted },
         false,
     );
 }
@@ -3337,12 +3563,8 @@ fn paint_caption_buttons<T: PixelTarget>(d: &Desktop, t: &mut T, app: App, focus
         };
         let cx = r.origin.x.0.saturating_add(r.w.0 / 2);
         let cy = r.origin.y.0.saturating_add(r.h.0 / 2);
-        // 终端/编辑器三点是 10px（并入 tab 栏 / 菜单栏），其余窗口沿用 12px 标题栏圆点。
-        let dot_r = if app == App::Terminal || app == App::Editor {
-            crate::TERM_DOT / 2
-        } else {
-            WINDOW_DOT / 2
-        };
+        // 所有窗口统一 12px 圆点（终端 tab 栏 / 编辑器菜单栏与设置等标题栏窗口一致）。
+        let dot_r = WINDOW_DOT / 2;
         fill_circle(t, cx, cy, dot_r, color);
         if group_hover || dot_hover {
             let glyph = match slot {
@@ -3356,12 +3578,11 @@ fn paint_caption_buttons<T: PixelTarget>(d: &Desktop, t: &mut T, app: App, focus
                 1 => rgb(0x00_65_00),
                 _ => rgb(0x4D_00_00),
             };
-            let isz = if app == App::Terminal || app == App::Editor { 7u16 } else { 8u16 };
             let gr = rect(
-                cx.saturating_sub(isz / 2),
-                cy.saturating_sub(isz / 2),
-                isz,
-                isz,
+                cx.saturating_sub(4),
+                cy.saturating_sub(4),
+                8,
+                8,
             );
             draw_icon(t, gr, glyph, ink, false);
         }
@@ -5090,8 +5311,9 @@ fn fill_flare_corner<T: PixelTarget>(
 }
 
 fn paint_term_tabs<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let pal = termpal(d);
     let strip = d.term_tab_strip_rect();
-    fill_rect(t, strip, C_TERM_TABBAR);
+    fill_rect(t, strip, pal.tabbar);
     let n = d.term.tab_count();
     let active = d.term.active_tab();
     // tab 栏与正文之间不画分隔边框，栏底直接由栏底色过渡到正文底色（ADR-834）。
@@ -5101,14 +5323,14 @@ fn paint_term_tabs<T: PixelTarget>(d: &Desktop, t: &mut T) {
         if i != active {
             let r = d.term_tab_rect(i);
             if d.hover_is(r) {
-                fill_round(t, r, 8, C_TERM_TAB_HOVER);
+                fill_round(t, r, 8, pal.tab_hover);
             }
         }
         i += 1;
     }
     let ar = d.term_tab_rect(active);
     if n > 0 {
-        fill_round(t, ar, 8, C_TERM_BG);
+        fill_round(t, ar, 8, pal.bg);
         // 抹平底部圆角（整宽覆盖到底，含两侧列），让活动 tab 和正文连成一块。
         let cut = (ar.h.0 / 2).min(10);
         fill_rect(
@@ -5119,44 +5341,41 @@ fn paint_term_tabs<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 ar.w.0,
                 cut,
             ),
-            C_TERM_BG,
+            pal.bg,
         );
         // 底边两端的外突圆角：以底边为切线向外鼓出 8px 圆弧，和正文同色连成一片。
         let bottom = ar.origin.y.0.saturating_add(ar.h.0);
-        fill_flare_corner(t, ar.origin.x.0, bottom, 8, true, C_TERM_BG);
-        fill_flare_corner(t, ar.origin.x.0 + ar.w.0, bottom, 8, false, C_TERM_BG);
+        fill_flare_corner(t, ar.origin.x.0, bottom, 8, true, pal.bg);
+        fill_flare_corner(t, ar.origin.x.0 + ar.w.0, bottom, 8, false, pal.bg);
     }
     let mut i = 0usize;
     while i < n {
         let r = d.term_tab_rect(i);
         let is_active = i == active;
-        let ink = if is_active { C_TERM_TAB_TX } else { C_TERM_TAB_TX2 };
-        let ic = rect(
-            r.origin.x.0 + 2,
-            r.origin.y.0 + r.h.0.saturating_sub(12) / 2,
-            12,
-            12,
-        );
+        let ink = if is_active { pal.tab_tx } else { pal.tab_tx2 };
+        let ic = d.term_tab_icon_rect(i);
         draw_icon(t, ic, Icon::Terminal, ink, false);
         let cr = d.term_tab_close_rect(i);
         let close_hover = d.hover_is(cr);
-        let tx = ic.origin.x.0 + ic.w.0 + 1;
-        let max_x = cr.origin.x.0.saturating_sub(1);
+        let tx = d.term_tab_title_x(i);
+        // 左图标/标题按统一内边距排版；标题与关闭按钮之间留安全间隙，窄 tab 用省略号收尾，X 始终完整。
+        let max_x = cr.origin.x.0.saturating_sub(crate::TERM_TAB_TITLE_CLOSE_GAP);
         if tx < max_x {
-            draw_text_clipped(
+            draw_text_ellipsis(
                 t,
                 tx,
                 r.origin.y.0 + r.h.0.saturating_sub(16) / 2,
                 "aurora@os",
                 ink,
                 1,
-                Some(max_x),
+                max_x,
             );
         }
         if close_hover {
-            fill_round(t, cr, 4, rgb(0x3A_3A_3A));
+            let rad = crate::TERM_TAB_CLOSE_RADIUS.min(cr.w.0 / 2);
+            fill_round(t, cr, rad, pal.close_hover);
         }
-        let xink = if close_hover { C_WHITE } else { ink };
+        let xink = if close_hover { pal.tab_tx } else { ink };
         let g = rect(
             cr.origin.x.0 + cr.w.0.saturating_sub(9) / 2,
             cr.origin.y.0 + cr.h.0.saturating_sub(9) / 2,
@@ -5171,14 +5390,14 @@ fn paint_term_tabs<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let full = n >= crate::TERM_TABS;
     let plus_hover = !full && d.hover_is(pr);
     if plus_hover {
-        fill_round(t, pr, 6, C_TERM_TAB_HOVER);
+        fill_round(t, pr, 6, pal.tab_hover);
     }
     let pink = if full {
-        rgb(0x55_55_55)
+        pal.plus_disabled
     } else if plus_hover {
-        C_WHITE
+        pal.tab_tx
     } else {
-        C_TERM_TAB_TX2
+        pal.tab_tx2
     };
     let cx = pr.origin.x.0 + pr.w.0 / 2;
     let cy = pr.origin.y.0 + pr.h.0 / 2;
@@ -5186,13 +5405,21 @@ fn paint_term_tabs<T: PixelTarget>(d: &Desktop, t: &mut T) {
     fill_rect(t, rect(cx, cy.saturating_sub(5), 1, 11), pink);
 }
 
-/// 终端（无 UI CLI 观感，ADR-820；tab 栏 + 输入行跟随内容，ADR-821）：
-/// #0C0C0C 底 + #CCCCCC 8×16 等宽字，逐视觉行自动折行；提示符和输入行紧跟在
-/// 最后一行输出下方（内容不足一屏时从顶部起排），内容满屏后才贴到最后一行；
-/// 聚焦且贴底时画下划线光标。
+/// 终端（tab 栏 + 输入行跟随内容，ADR-821）：浅色白底默认或 VS Code 近黑底，
+/// 8×16 等宽字逐视觉行自动折行；提示符和输入行紧跟在最后一行输出下方
+/// （内容不足一屏时从顶部起排），内容满屏后才贴到最后一行；
+/// 聚焦且贴底时画下划线光标。设置弹窗打开时盖在正文之上（内容区模态）。
 fn paint_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let pal = termpal(d);
+    paint_terminal_body(d, t, pal);
+    if d.term_settings_open {
+        paint_term_settings(d, t, pal);
+    }
+}
+
+fn paint_terminal_body<T: PixelTarget>(d: &Desktop, t: &mut T, pal: TermPalette) {
     let c = d.content_rect(App::Terminal);
-    fill_rect(t, c, C_TERM_BG);
+    fill_rect(t, c, pal.bg);
     paint_term_tabs(d, t);
     let area = d.term_lines_area();
     let cols = d.term_cols();
@@ -5240,10 +5467,10 @@ fn paint_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     if selected {
                         let cw = ((w as u16) * 8).min(max_x.saturating_sub(x));
                         if cw > 0 {
-                            fill_rect(t, rect(x, y, cw, 16), C_TERM_SEL_BG);
+                            fill_rect(t, rect(x, y, cw, 16), pal.sel_bg);
                         }
                     }
-                    let ink = if selected { C_TERM_SEL_TX } else { C_TERM_TX };
+                    let ink = if selected { pal.sel_tx } else { pal.tx };
                     let adv = draw_mono(t, x, y, ch, ink, max_x);
                     x = x.saturating_add(adv);
                 }
@@ -5283,7 +5510,7 @@ fn paint_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let w = if ch.is_ascii() { 1 } else { 2 };
         if cell >= off && cell - off + w <= cols {
             let px = area.origin.x.0 + ((cell - off) as u16) * 8;
-            let _ = draw_mono(t, px, iy, ch, C_TERM_TX, max_x);
+            let _ = draw_mono(t, px, iy, ch, pal.tx, max_x);
         }
         cell += w;
     }
@@ -5293,10 +5520,177 @@ fn paint_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let cx = area.origin.x.0 + (cur as u16) * 8;
             let w = (max_x.saturating_sub(cx)).min(8);
             if w > 0 {
-                blend_rect(t, rect(cx, iy + 14, w, 2), C_TERM_TX);
+                blend_rect(t, rect(cx, iy + 14, w, 2), pal.tx);
             }
         }
     }
+}
+
+/// 终端「设置」弹窗：盖在终端内容区的半透明遮罩上，标题 + 两张背景主题卡片
+/// （浅色白色 / 深色 VS Code），点击卡片立即切换终端配色并保持弹窗打开。
+fn paint_term_settings<T: PixelTarget>(d: &Desktop, t: &mut T, pal: TermPalette) {
+    let c = d.content_rect(App::Terminal);
+    blend_rect(t, c, argb(0x66, 0x00_00_00));
+    let r = d.term_settings_rect();
+    if r.w.0 < 80 || r.h.0 < 80 {
+        return;
+    }
+    soft_shadow(t, r, 14, 22, 8, 0x55);
+    fill_round(t, r, 14, pal.dialog_bg);
+    stroke_round(t, r, 14, 1, pal.dialog_border, false);
+
+    draw_text_weight(
+        t,
+        r.origin.x.0 + 20,
+        r.origin.y.0 + 18,
+        "终端设置",
+        pal.dialog_fg,
+        1,
+        FontWeight::SemiBold,
+    );
+    let cr = d.term_settings_close_rect();
+    let close_hov = cr.w.0 > 0 && d.hover_is(cr);
+    if close_hov {
+        fill_round(t, cr, 6, pal.close_hover_bg);
+    }
+    if cr.w.0 > 0 {
+        draw_icon(
+            t,
+            rect(cr.origin.x.0 + 7, cr.origin.y.0 + 7, 12, 12),
+            Icon::CloseGlyph,
+            if close_hov { pal.dialog_fg } else { pal.dialog_muted },
+            false,
+        );
+        d.note_window_clickable(App::Terminal, cr);
+    }
+    draw_text(
+        t,
+        r.origin.x.0 + 20,
+        r.origin.y.0 + 58,
+        "背景主题",
+        pal.dialog_muted,
+        1,
+    );
+
+    let mut i = 0usize;
+    while i < TERM_THEME_LABELS.len() {
+        let card = d.term_settings_opt_rect(i);
+        if card.w.0 < 60 || card.h.0 < 60 {
+            i += 1;
+            continue;
+        }
+        let selected = d.term_theme as usize == i;
+        let hov = d.hover_is(card);
+        let fill = if selected {
+            pal.card_sel_bg
+        } else if hov {
+            pal.card_hover
+        } else {
+            pal.card_bg
+        };
+        fill_round(t, card, 10, fill);
+        if selected {
+            stroke_round(t, card, 10, 2, pal.accent, false);
+        } else {
+            stroke_round(t, card, 10, 1, pal.card_border, false);
+        }
+        d.note_window_clickable(App::Terminal, card);
+
+        // 迷你终端预览：tab 条 + 两行等宽示例文本，直观展示浅色白底 / VS Code 近黑底。
+        let pv = rect(
+            card.origin.x.0 + 12,
+            card.origin.y.0 + 12,
+            card.w.0.saturating_sub(24),
+            54,
+        );
+        let (pbg, pstrip, pborder, ptx, pprompt) = if i == 0 {
+            (
+                rgb(0xFF_FF_FF),
+                rgb(0xF2_F3_F5),
+                rgb(0xD0_D7_DE),
+                rgb(0x1F_23_28),
+                rgb(0x0A_7F_3F),
+            )
+        } else {
+            (
+                rgb(0x1E_1E_1E),
+                rgb(0x25_25_26),
+                rgb(0x3C_3C_3C),
+                rgb(0xCC_CC_CC),
+                rgb(0x23_D1_8B),
+            )
+        };
+        fill_round(t, pv, 6, pbg);
+        let hdr = rect(pv.origin.x.0 + 1, pv.origin.y.0 + 1, pv.w.0.saturating_sub(2), 14);
+        fill_round(t, hdr, 5, pstrip);
+        fill_rect(
+            t,
+            rect(pv.origin.x.0 + 1, pv.origin.y.0 + 9, pv.w.0.saturating_sub(2), 6),
+            pstrip,
+        );
+        fill_round(
+            t,
+            rect(pv.origin.x.0 + 6, pv.origin.y.0 + 4, 36, 8),
+            3,
+            pbg,
+        );
+        stroke_round(t, pv, 6, 1, pborder, false);
+        let max_x = pv.origin.x.0 + pv.w.0.saturating_sub(8);
+        let mut x = pv.origin.x.0 + 8;
+        let ty = pv.origin.y.0 + 19;
+        for ch in "aurora@os:~$".chars() {
+            x = x.saturating_add(draw_mono(t, x, ty, ch, pprompt, max_x));
+        }
+        for ch in " ls".chars() {
+            x = x.saturating_add(draw_mono(t, x, ty, ch, ptx, max_x));
+        }
+        let mut x2 = pv.origin.x.0 + 8;
+        for ch in "README.md".chars() {
+            x2 = x2.saturating_add(draw_mono(t, x2, ty + 16, ch, ptx, max_x));
+        }
+
+        draw_text_weight(
+            t,
+            card.origin.x.0 + 12,
+            card.origin.y.0 + 72,
+            TERM_THEME_LABELS[i],
+            pal.dialog_fg,
+            1,
+            if selected {
+                FontWeight::SemiBold
+            } else {
+                FontWeight::Regular
+            },
+        );
+        draw_text(
+            t,
+            card.origin.x.0 + 12,
+            card.origin.y.0 + 92,
+            TERM_THEME_DESCS[i],
+            pal.dialog_muted,
+            1,
+        );
+        // 右侧单选圆点：选中为强调蓝环 + 实心圆点，未选中为细灰环。
+        let rx = card.origin.x.0 + card.w.0.saturating_sub(19);
+        let ry = card.origin.y.0 + 80;
+        if selected {
+            fill_circle(t, rx, ry, 8, pal.accent);
+            fill_circle(t, rx, ry, 5, pal.card_sel_bg);
+            fill_circle(t, rx, ry, 3, pal.accent);
+        } else {
+            fill_circle(t, rx, ry, 8, pal.card_border);
+            fill_circle(t, rx, ry, 6, if hov { pal.card_hover } else { pal.card_bg });
+        }
+        i += 1;
+    }
+    draw_text(
+        t,
+        r.origin.x.0 + 20,
+        r.origin.y.0 + 210,
+        "选择后立即生效 · 默认使用浅色白色终端",
+        pal.dialog_muted,
+        1,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -6984,25 +7378,204 @@ const ED_TREE_SEL: u32 = rgb(0xE8_F0_FE);
 const ED_TOP_FG: u32 = rgb(0x1F_23_28);
 const ED_TOP_MUTED: u32 = rgb(0x5F_67_73);
 /// 深色内嵌 CLI 卡片复用的胶囊色。
-const ED_TITLE_PILL: u32 = rgb(0x2B_2D_30);
-const ED_TITLE_PILL_HOVER: u32 = rgb(0x39_3B_40);
-const ED_TITLE_MUTED: u32 = rgb(0x9D_A0_A8);
-/// 编辑器内嵌 CLI：深色终端卡片，不再复用系统终端窗口的浅色卡片外观。
-const ED_CLI_BG: u32 = rgb(0x1E_1F_22);
-const ED_CLI_HEADER: u32 = rgb(0x2B_2D_30);
-const ED_CLI_FG: u32 = rgb(0xDF_E1_E5);
-const ED_CLI_MUTED: u32 = rgb(0x88_8C_94);
-const ED_CLI_ACTIVE: u32 = rgb(0x2E_43_6E);
-const ED_CLI_PROMPT: u32 = rgb(0x6A_AB_73);
+const ED_TITLE_PILL: u32 = rgb(0xEE_F0_F4);
+const ED_TITLE_PILL_HOVER: u32 = rgb(0xE2_E8_F2);
+const ED_TITLE_MUTED: u32 = rgb(0x5F_67_73);
+/// 编辑器内嵌 CLI：浅色终端卡片，与独立终端窗口保持同一浅色语义。
+const ED_CLI_BG: u32 = rgb(0xFF_FF_FF);
+const ED_CLI_HEADER: u32 = rgb(0xF2_F3_F5);
+const ED_CLI_FG: u32 = rgb(0x1F_23_28);
+const ED_CLI_MUTED: u32 = rgb(0x5F_67_73);
+const ED_CLI_ACTIVE: u32 = rgb(0xD6_E4_FF);
+const ED_CLI_PROMPT: u32 = rgb(0x2E_7D_4F);
 /// 内嵌终端标签页：较小圆角（从旧 Local 胶囊的 10 收到 5）与活动页文字色。
 const ED_CLI_TAB_RADIUS: u16 = 5;
-const ED_CLI_TAB_FG: u32 = rgb(0xA8_C7_FA);
+const ED_CLI_TAB_FG: u32 = rgb(0x29_5F_CE);
 
-fn ed_syn_color(kind: u8) -> u32 {
+/// 编辑器主题调色板：浅色沿用既有 IntelliJ Light 常量，深色取 IntelliJ New UI Dark 色阶。
+#[derive(Clone, Copy)]
+struct EdPalette {
+    dark: bool,
+    frame: u32,
+    island: u32,
+    elev: u32,
+    popup: u32,
+    border: u32,
+    border_strong: u32,
+    fg_strong: u32,
+    fg: u32,
+    fg2: u32,
+    fg_muted: u32,
+    fg_subtle: u32,
+    gutter: u32,
+    text: u32,
+    caret: u32,
+    active_line: u32,
+    guide_line: u32,
+    sel: u32,
+    match_bg: u32,
+    match_cur: u32,
+    tab_sel: u32,
+    tab_border: u32,
+    tool_active: u32,
+    accent: u32,
+    danger: u32,
+    menubar_bg: u32,
+    menu_hover_bg: u32,
+    tool_icon: u32,
+    todo_seg_hover: u32,
+    todo_tab_bg: u32,
+    todo_hl_line: u32,
+    todo_file_icon: u32,
+    run_green: u32,
+    tree_sel: u32,
+    top_fg: u32,
+    top_muted: u32,
+    title_pill: u32,
+    title_pill_hover: u32,
+    title_muted: u32,
+    cli_bg: u32,
+    cli_header: u32,
+    cli_fg: u32,
+    cli_muted: u32,
+    cli_active: u32,
+    cli_prompt: u32,
+    cli_tab_fg: u32,
+    cli_sel_bg: u32,
+    cli_sel_tx: u32,
+    search_hit: u32,
+}
+
+const ED_LIGHT: EdPalette = EdPalette {
+    dark: false,
+    frame: ED_FRAME,
+    island: ED_ISLAND,
+    elev: ED_ELEV,
+    popup: ED_POPUP,
+    border: ED_BORDER,
+    border_strong: ED_BORDER_STRONG,
+    fg_strong: ED_FG_STRONG,
+    fg: ED_FG,
+    fg2: ED_FG2,
+    fg_muted: ED_FG_MUTED,
+    fg_subtle: ED_FG_SUBTLE,
+    gutter: ED_GUTTER,
+    text: ED_TEXT,
+    caret: ED_CARET,
+    active_line: ED_ACTIVE_LINE,
+    guide_line: ED_GUIDE_LINE,
+    sel: ED_SEL,
+    match_bg: ED_MATCH,
+    match_cur: ED_MATCH_CUR,
+    tab_sel: ED_TAB_SEL,
+    tab_border: ED_TAB_BORDER,
+    tool_active: ED_TOOL_ACTIVE,
+    accent: ED_ACCENT,
+    danger: ED_DANGER,
+    menubar_bg: ED_MENUBAR_BG,
+    menu_hover_bg: ED_MENU_HOVER_BG,
+    tool_icon: ED_TOOL_ICON,
+    todo_seg_hover: ED_TODO_SEG_HOVER,
+    todo_tab_bg: ED_TODO_TAB_BG,
+    todo_hl_line: ED_TODO_HL_LINE,
+    todo_file_icon: ED_TODO_FILE_ICON,
+    run_green: ED_RUN_GREEN,
+    tree_sel: ED_TREE_SEL,
+    top_fg: ED_TOP_FG,
+    top_muted: ED_TOP_MUTED,
+    title_pill: ED_TITLE_PILL,
+    title_pill_hover: ED_TITLE_PILL_HOVER,
+    title_muted: ED_TITLE_MUTED,
+    cli_bg: ED_CLI_BG,
+    cli_header: ED_CLI_HEADER,
+    cli_fg: ED_CLI_FG,
+    cli_muted: ED_CLI_MUTED,
+    cli_active: ED_CLI_ACTIVE,
+    cli_prompt: ED_CLI_PROMPT,
+    cli_tab_fg: ED_CLI_TAB_FG,
+    cli_sel_bg: C_TERM_SEL_BG,
+    cli_sel_tx: C_TERM_SEL_TX,
+    search_hit: rgb(0xFF_E4_9A),
+};
+
+/// VS Code Dark+ 观感：近黑编辑面 #1E1E1E、深色外框 #141414、弹层 #252526，
+/// 选中蓝 #094771、焦点蓝 #007FD4（对应 Dark+ 的 editor/sideBar/titleBar/selection/focusBorder）。
+const ED_DARK: EdPalette = EdPalette {
+    dark: true,
+    frame: rgb(0x14_14_14),
+    island: rgb(0x1E_1E_1E),
+    elev: rgb(0x2A_2D_2E),
+    popup: rgb(0x25_25_26),
+    border: rgb(0x33_33_33),
+    border_strong: rgb(0x4B_4B_4B),
+    fg_strong: rgb(0xF3_F3_F3),
+    fg: rgb(0xD4_D4_D4),
+    fg2: rgb(0xC5_C5_C5),
+    fg_muted: rgb(0x9D_9D_9D),
+    fg_subtle: rgb(0x85_85_85),
+    gutter: rgb(0x85_85_85),
+    text: rgb(0xD4_D4_D4),
+    caret: rgb(0xAE_AF_AD),
+    active_line: rgb(0x28_28_28),
+    guide_line: rgb(0x40_40_40),
+    sel: 0x99_26_4F_78,
+    match_bg: 0x99_51_5C_6A,
+    match_cur: 0xCC_A9_5B_18,
+    tab_sel: rgb(0x2D_2D_2D),
+    tab_border: rgb(0x00_7A_CC),
+    tool_active: rgb(0x09_47_71),
+    accent: rgb(0x00_7F_D4),
+    danger: rgb(0xF4_47_47),
+    menubar_bg: rgb(0x18_18_18),
+    menu_hover_bg: rgb(0x09_47_71),
+    tool_icon: rgb(0xC5_C5_C5),
+    todo_seg_hover: rgb(0x2A_2D_2E),
+    todo_tab_bg: rgb(0x2D_2D_2D),
+    todo_hl_line: rgb(0x2A_2D_2E),
+    todo_file_icon: rgb(0xD9_8A_45),
+    run_green: rgb(0x89_D1_85),
+    tree_sel: rgb(0x09_47_71),
+    top_fg: rgb(0xCC_CC_CC),
+    top_muted: rgb(0x9D_9D_9D),
+    title_pill: rgb(0x25_25_26),
+    title_pill_hover: rgb(0x2A_2D_2E),
+    title_muted: rgb(0x9D_9D_9D),
+    cli_bg: rgb(0x1E_1E_1E),
+    cli_header: rgb(0x25_25_26),
+    cli_fg: rgb(0xCC_CC_CC),
+    cli_muted: rgb(0x8A_8A_8A),
+    cli_active: rgb(0x09_47_71),
+    cli_prompt: rgb(0x23_D1_8B),
+    cli_tab_fg: rgb(0x4F_C1_FF),
+    cli_sel_bg: rgb(0x26_4F_78),
+    cli_sel_tx: rgb(0xFF_FF_FF),
+    search_hit: rgb(0x6E_4E_16),
+};
+
+fn edpal(d: &Desktop) -> EdPalette {
+    if d.ed_dark { ED_DARK } else { ED_LIGHT }
+}
+
+fn ed_syn_color(kind: u8, pal: EdPalette) -> u32 {
     use aui_editor::highlight::{
         TOK_ANNOTATION, TOK_COMMENT, TOK_DOC, TOK_FUNCTION, TOK_KEYWORD, TOK_NUMBER,
         TOK_PROPERTY, TOK_STRING,
     };
+    if pal.dark {
+        // VS Code Dark+ 语法色：关键字蓝 #569CD6、字符串橙 #CE9178、注释绿 #6A9955、
+        // 数字浅绿 #B5CEA8、函数黄 #DCDCAA、变量/属性浅蓝 #9CDCFE、类型绿 #4EC9B0。
+        return match kind {
+            TOK_KEYWORD => rgb(0x56_9C_D6),
+            TOK_STRING => rgb(0xCE_91_78),
+            TOK_COMMENT => rgb(0x6A_99_55),
+            TOK_DOC => rgb(0x6A_99_55),
+            TOK_NUMBER => rgb(0xB5_CE_A8),
+            TOK_FUNCTION => rgb(0xDC_DC_AA),
+            TOK_ANNOTATION => rgb(0x4E_C9_B0),
+            TOK_PROPERTY => rgb(0x9C_DC_FE),
+            _ => pal.text,
+        };
+    }
     match kind {
         TOK_KEYWORD => rgb(0x00_33_B3),
         TOK_STRING => rgb(0x06_7D_17),
@@ -7013,12 +7586,25 @@ fn ed_syn_color(kind: u8) -> u32 {
         TOK_FUNCTION => rgb(0x00_62_7A),
         TOK_ANNOTATION => rgb(0x7A_68_00),
         TOK_PROPERTY => rgb(0x87_10_94),
-        _ => ED_TEXT,
+        _ => pal.text,
     }
 }
 
-fn ed_lang_color(lang: aui_editor::Lang) -> u32 {
+fn ed_lang_color(lang: aui_editor::Lang, dark: bool) -> u32 {
     use aui_editor::Lang;
+    if dark {
+        return match lang {
+            Lang::Rust => rgb(0x56_9C_D6),
+            Lang::Python => rgb(0x4E_C9_B0),
+            Lang::JavaScript => rgb(0xDC_DC_AA),
+            Lang::C => rgb(0x56_9C_D6),
+            Lang::Json => rgb(0xB5_CE_A8),
+            Lang::Shell => rgb(0x4E_C9_B0),
+            Lang::Toml => rgb(0x9C_DC_FE),
+            Lang::Markdown => rgb(0x6A_99_55),
+            Lang::Plain => rgb(0x9D_9D_9D),
+        };
+    }
     match lang {
         Lang::Rust => rgb(0x00_33_B3),
         Lang::Python => rgb(0x06_7D_17),
@@ -7124,6 +7710,7 @@ fn draw_code_line<T: PixelTarget>(
     lang: aui_editor::Lang,
     state: &mut aui_editor::HighlightState,
     toks: &mut [aui_editor::Token; 64],
+    pal: EdPalette,
 ) {
     let mut n = 0usize;
     if lang != aui_editor::Lang::Plain {
@@ -7138,14 +7725,14 @@ fn draw_code_line<T: PixelTarget>(
         let s = (tk.start as usize).min(line.len());
         let e = (tk.end as usize).min(line.len());
         if s > pos {
-            let (nx, nc) = draw_code_span(t, &line[pos..s], cx, y, ED_TEXT, clip_right, col);
+            let (nx, nc) = draw_code_span(t, &line[pos..s], cx, y, pal.text, clip_right, col);
             cx = nx;
             col = nc;
         }
         let start = s.max(pos);
         if e > start {
             let (nx, nc) =
-                draw_code_span(t, &line[start..e], cx, y, ed_syn_color(tk.kind), clip_right, col);
+                draw_code_span(t, &line[start..e], cx, y, ed_syn_color(tk.kind, pal), clip_right, col);
             cx = nx;
             col = nc;
             pos = e;
@@ -7153,38 +7740,39 @@ fn draw_code_line<T: PixelTarget>(
         k += 1;
     }
     if pos < line.len() {
-        let _ = draw_code_span(t, &line[pos..], cx, y, ED_TEXT, clip_right, col);
+        let _ = draw_code_span(t, &line[pos..], cx, y, pal.text, clip_right, col);
     }
 }
 
 fn paint_ed_field<T: PixelTarget>(
     t: &mut T,
+    pal: EdPalette,
     r: Rect,
     text: &str,
     placeholder: &str,
     focused: bool,
     show_caret: bool,
 ) {
-    fill_round(t, r, 4, ED_ISLAND);
+    fill_round(t, r, 4, pal.island);
     stroke_round(
         t,
         r,
         4,
         1,
-        if focused { ED_ACCENT } else { ED_BORDER_STRONG },
+        if focused { pal.accent } else { pal.border_strong },
         false,
     );
     let tx = r.origin.x.0 + 8;
     let ty = r.origin.y.0 + (r.h.0.saturating_sub(16) / 2);
     let clip = r.origin.x.0 + r.w.0.saturating_sub(8);
     if text.is_empty() {
-        draw_text_clipped(t, tx, ty, placeholder, ED_FG_SUBTLE, 1, Some(clip));
+        draw_text_clipped(t, tx, ty, placeholder, pal.fg_subtle, 1, Some(clip));
     } else {
-        draw_text_clipped(t, tx, ty, text, ED_FG, 1, Some(clip));
+        draw_text_clipped(t, tx, ty, text, pal.fg, 1, Some(clip));
         if focused && show_caret {
             let cx = tx.saturating_add(text_w(text, 1)).saturating_add(1);
             if cx < clip {
-                fill_rect(t, rect(cx, r.origin.y.0 + 5, 2, 18), ED_CARET);
+                fill_rect(t, rect(cx, r.origin.y.0 + 5, 2, 18), pal.caret);
             }
         }
     }
@@ -7193,7 +7781,7 @@ fn paint_ed_field<T: PixelTarget>(
 fn paint_ed_toggle<T: PixelTarget>(t: &mut T, d: &Desktop, r: Rect, label: &str, on: bool) {
     let hov = d.hover_is(r);
     if on {
-        fill_round(t, r, 4, ED_TOOL_ACTIVE);
+        fill_round(t, r, 4, edpal(d).tool_active);
     } else if hov {
         blend_round(t, r, 4, 0x14_00_00_00);
     }
@@ -7203,7 +7791,7 @@ fn paint_ed_toggle<T: PixelTarget>(t: &mut T, d: &Desktop, r: Rect, label: &str,
         r.origin.x.0 + r.w.0.saturating_sub(tw) / 2,
         r.origin.y.0 + (r.h.0.saturating_sub(16) / 2),
         label,
-        if on { ED_ACCENT } else { ED_FG_MUTED },
+        if on { edpal(d).accent } else { edpal(d).fg_muted },
         1,
     );
 }
@@ -7217,22 +7805,22 @@ fn paint_ed_icon_btn<T: PixelTarget>(t: &mut T, d: &Desktop, r: Rect, icon: Icon
         t,
         rect(r.origin.x.0 + 6, r.origin.y.0 + 6, 12, 12),
         icon,
-        if hov { ED_FG_STRONG } else { ED_FG2 },
+        if hov { edpal(d).fg_strong } else { edpal(d).fg2 },
         false,
     );
 }
 
 fn paint_ed_text_btn<T: PixelTarget>(t: &mut T, d: &Desktop, r: Rect, label: &str) {
     let hov = d.hover_is(r);
-    fill_round(t, r, 4, if hov { ED_POPUP } else { ED_ISLAND });
-    stroke_round(t, r, 4, 1, ED_BORDER_STRONG, false);
+    fill_round(t, r, 4, if hov { edpal(d).popup } else { edpal(d).island });
+    stroke_round(t, r, 4, 1, edpal(d).border_strong, false);
     let tw = text_w(label, 1);
     draw_text(
         t,
         r.origin.x.0 + r.w.0.saturating_sub(tw) / 2,
         r.origin.y.0 + (r.h.0.saturating_sub(16) / 2),
         label,
-        if hov { ED_FG_STRONG } else { ED_FG },
+        if hov { edpal(d).fg_strong } else { edpal(d).fg },
         1,
     );
 }
@@ -7248,8 +7836,8 @@ fn draw_play_triangle<T: PixelTarget>(t: &mut T, x: u16, y: u16, color: u32) {
 }
 
 /// 浅色圆角工具窗卡片（纯白底，无描边；窗口灰底负责区分模块）。
-fn paint_ide_card<T: PixelTarget>(t: &mut T, r: Rect) {
-    fill_round(t, r, 10, ED_ISLAND);
+fn paint_ide_card<T: PixelTarget>(t: &mut T, pal: EdPalette, r: Rect) {
+    fill_round(t, r, 10, pal.island);
 }
 
 /// IDE 模块（Project / Maven / Terminal）竖向滚动条：沿用系统滚动条风格设置。
@@ -7369,9 +7957,9 @@ fn paint_editor_ide_rail<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 t,
                 rect(rail.origin.x.0, r.origin.y.0 + 4, 3, 20),
                 2,
-                ED_ACCENT,
+                edpal(d).accent,
             );
-            fill_round(t, r, 6, ED_TREE_SEL);
+            fill_round(t, r, 6, edpal(d).tree_sel);
         } else if hov {
             blend_round(t, r, 6, 0x14_00_00_00);
         }
@@ -7379,7 +7967,7 @@ fn paint_editor_ide_rail<T: PixelTarget>(d: &Desktop, t: &mut T) {
             t,
             rect(r.origin.x.0 + 6, r.origin.y.0 + 6, 16, 16),
             icons[i],
-            if active { ED_ACCENT } else { ED_TOOL_ICON },
+            if active { edpal(d).accent } else { edpal(d).tool_icon },
             false,
         );
         if i == 3 && todo_n > 0 {
@@ -7391,7 +7979,7 @@ fn paint_editor_ide_rail<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 bw,
                 14,
             );
-            fill_round(t, badge, 7, ED_ACCENT);
+            fill_round(t, badge, 7, edpal(d).accent);
             ed_draw_u16_center(t, badge.origin.x.0 + bw / 2, badge.origin.y.0 + 1, n, 0xFFFF_FFFF);
         }
         i += 1;
@@ -7404,20 +7992,20 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if p.w.0 == 0 || p.h.0 < 40 {
         return;
     }
-    paint_ide_card(t, p);
+    paint_ide_card(t, edpal(d), p);
     draw_text(
         t,
         p.origin.x.0 + 12,
         p.origin.y.0 + 9,
         "项目",
-        ED_FG_STRONG,
+        edpal(d).fg_strong,
         1,
     );
     let close = d.editor_project_close_rect();
     let hov_close = d.hover_is(close);
     d.note_window_clickable(App::Editor, close);
     if hov_close {
-        fill_round(t, close, 5, ED_ELEV);
+        fill_round(t, close, 5, edpal(d).elev);
     }
     draw_icon(
         t,
@@ -7428,7 +8016,7 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
             12,
         ),
         Icon::CloseGlyph,
-        if hov_close { ED_FG_STRONG } else { ED_FG_MUTED },
+        if hov_close { edpal(d).fg_strong } else { edpal(d).fg_muted },
         false,
     );
     // 工程根行：展开/折叠箭头 + 文件夹 + `aurora-os`，点击整行切换整棵树。
@@ -7436,7 +8024,7 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let root_open = !d.ed_tree_root_closed;
     let root_y = p.origin.y.0 + 42;
     if root_row.w.0 > 0 && d.hover_is(root_row) {
-        fill_round(t, root_row, 5, ED_ELEV);
+        fill_round(t, root_row, 5, edpal(d).elev);
     }
     draw_icon(
         t,
@@ -7446,14 +8034,14 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
         } else {
             Icon::ChevronRight
         },
-        ED_FG_MUTED,
+        edpal(d).fg_muted,
         false,
     );
     draw_icon(
         t,
         rect(p.origin.x.0 + 24, root_y + 2, 14, 14),
         Icon::Folder,
-        ED_ACCENT,
+        edpal(d).accent,
         false,
     );
     draw_text_clipped(
@@ -7461,7 +8049,7 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
         p.origin.x.0 + 44,
         root_y + 1,
         "aurora-os",
-        ED_FG_STRONG,
+        edpal(d).fg_strong,
         1,
         Some(p.origin.x.0 + p.w.0.saturating_sub(8)),
     );
@@ -7489,9 +8077,9 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
             && e.name() == d.ed_file.name()
             && (info.slot == FileDir::Documents.index()) == d.ed_file.docs;
         if is_open {
-            fill_round(t, rr, 5, ED_TREE_SEL);
+            fill_round(t, rr, 5, edpal(d).tree_sel);
         } else if d.hover_is(rr) {
-            fill_round(t, rr, 5, ED_ELEV);
+            fill_round(t, rr, 5, edpal(d).elev);
         }
         let indent = (info.depth.saturating_sub(1) as u16) * 14;
         let chev_x = rr.origin.x.0 + 4 + indent;
@@ -7507,7 +8095,7 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     } else {
                         Icon::ChevronDown
                     },
-                    ED_FG_MUTED,
+                    edpal(d).fg_muted,
                     false,
                 );
             }
@@ -7515,7 +8103,7 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 t,
                 rect(icon_x, rr.origin.y.0 + 5, 14, 14),
                 Icon::Folder,
-                ED_ACCENT,
+                edpal(d).accent,
                 false,
             );
         } else {
@@ -7523,7 +8111,7 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 t,
                 rect(icon_x, rr.origin.y.0 + 5, 14, 14),
                 Icon::FileText,
-                ed_lang_color(aui_editor::Lang::from_filename(e.name())),
+                ed_lang_color(aui_editor::Lang::from_filename(e.name()), edpal(d).dark),
                 false,
             );
         }
@@ -7532,7 +8120,7 @@ fn paint_editor_ide_project<T: PixelTarget>(d: &Desktop, t: &mut T) {
             text_x,
             rr.origin.y.0 + 4,
             e.name(),
-            if is_open { ED_FG_STRONG } else { ED_FG2 },
+            if is_open { edpal(d).fg_strong } else { edpal(d).fg2 },
             1,
             Some(rr.origin.x.0 + rr.w.0.saturating_sub(14)),
         );
@@ -7555,8 +8143,8 @@ fn paint_editor_ide_structure<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if p.w.0 == 0 || p.h.0 < 40 {
         return;
     }
-    paint_ide_card(t, p);
-    draw_text(t, p.origin.x.0 + 12, p.origin.y.0 + 9, "结构", ED_FG_STRONG, 1);
+    paint_ide_card(t, edpal(d), p);
+    draw_text(t, p.origin.x.0 + 12, p.origin.y.0 + 9, "结构", edpal(d).fg_strong, 1);
     let list_top = p.origin.y.0 + 38;
     let mut lines = [0u16; ED_OUTLINE_MAX];
     let count = d.editor_outline_scan(&mut lines);
@@ -7572,7 +8160,7 @@ fn paint_editor_ide_structure<T: PixelTarget>(d: &Desktop, t: &mut T) {
             (p.origin.x.0 + p.w.0 / 2).saturating_sub(mw / 2),
             mid_y,
             msg,
-            ED_FG_SUBTLE,
+            edpal(d).fg_subtle,
             1,
         );
         return;
@@ -7599,11 +8187,11 @@ fn paint_editor_ide_structure<T: PixelTarget>(d: &Desktop, t: &mut T) {
         };
         let sel = active == Some(idx);
         if sel {
-            fill_round(t, rr, 5, ED_TREE_SEL);
+            fill_round(t, rr, 5, edpal(d).tree_sel);
         } else if d.hover_is(rr) {
-            fill_round(t, rr, 5, ED_ELEV);
+            fill_round(t, rr, 5, edpal(d).elev);
         }
-        let kind_col = if sel { ED_ACCENT } else { ED_FG_MUTED };
+        let kind_col = if sel { edpal(d).accent } else { edpal(d).fg_muted };
         draw_text(t, rr.origin.x.0 + 8, rr.origin.y.0 + 5, kind, kind_col, 1);
         let sym_x = rr
             .origin
@@ -7615,7 +8203,7 @@ fn paint_editor_ide_structure<T: PixelTarget>(d: &Desktop, t: &mut T) {
             sym_x,
             rr.origin.y.0 + 5,
             sym,
-            if sel { ED_ACCENT } else { ED_FG_STRONG },
+            if sel { edpal(d).accent } else { edpal(d).fg_strong },
             1,
             Some(rr.origin.x.0 + rr.w.0.saturating_sub(8)),
         );
@@ -7643,13 +8231,13 @@ fn paint_editor_ide_right<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 t,
                 restore,
                 6,
-                if hov { ED_MENU_HOVER_BG } else { ED_ISLAND },
+                if hov { edpal(d).menu_hover_bg } else { edpal(d).island },
             );
             draw_icon(
                 t,
                 rect(restore.origin.x.0 + 5, restore.origin.y.0 + 5, 12, 12),
                 Icon::ChevronLeft,
-                ED_ACCENT,
+                edpal(d).accent,
                 false,
             );
         }
@@ -7659,20 +8247,20 @@ fn paint_editor_ide_right<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if kind == crate::ED_PROJECT_NONE {
         return;
     }
-    paint_ide_card(t, p);
+    paint_ide_card(t, edpal(d), p);
     let title = d.editor_project_panel_title();
-    draw_text(t, p.origin.x.0 + 12, p.origin.y.0 + 9, title, ED_FG_STRONG, 1);
+    draw_text(t, p.origin.x.0 + 12, p.origin.y.0 + 9, title, edpal(d).fg_strong, 1);
     let close = d.editor_right_close_rect();
     let hov_close = d.hover_is(close);
     d.note_window_clickable(App::Editor, close);
     if hov_close {
-        fill_round(t, close, 5, ED_ELEV);
+        fill_round(t, close, 5, edpal(d).elev);
     }
     draw_icon(
         t,
         rect(close.origin.x.0 + 5, close.origin.y.0 + 5, 12, 12),
         Icon::CloseGlyph,
-        if hov_close { ED_FG_STRONG } else { ED_FG_MUTED },
+        if hov_close { edpal(d).fg_strong } else { edpal(d).fg_muted },
         false,
     );
     // 小工具按钮行：刷新 / 新增 / 折叠 / 展开 / 更多。
@@ -7687,7 +8275,7 @@ fn paint_editor_ide_right<T: PixelTarget>(d: &Desktop, t: &mut T) {
             t,
             rect(tx, p.origin.y.0 + 42, 14, 14),
             tools[ti],
-            ED_TOOL_ICON,
+            edpal(d).tool_icon,
             false,
         );
         ti += 1;
@@ -7710,14 +8298,14 @@ fn paint_editor_ide_right<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 } else {
                     Icon::ChevronRight
                 },
-                ED_FG_MUTED,
+                edpal(d).fg_muted,
                 false,
             );
-            draw_text(t, p.origin.x.0 + 26, y + 3, label, ED_FG, 1);
+            draw_text(t, p.origin.x.0 + 26, y + 3, label, edpal(d).fg, 1);
         } else {
             // 子项左侧一条浅灰树形引导线。
-            fill_rect(t, rect(p.origin.x.0 + 15, y, 1, 20), ED_GUIDE_LINE);
-            draw_text(t, p.origin.x.0 + 30, y + 3, label, ED_FG2, 1);
+            fill_rect(t, rect(p.origin.x.0 + 15, y, 1, 20), edpal(d).guide_line);
+            draw_text(t, p.origin.x.0 + 30, y + 3, label, edpal(d).fg2, 1);
         }
         shown += 1;
     }
@@ -7740,15 +8328,15 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
         return;
     }
     let focused = d.editor_cli_focused();
-    fill_round(t, p, 10, ED_CLI_BG);
+    fill_round(t, p, 10, edpal(d).cli_bg);
     let head_h = 30u16.min(p.h.0);
     let head = rect(p.origin.x.0, p.origin.y.0, p.w.0, head_h);
-    fill_round(t, head, 10, ED_CLI_HEADER);
+    fill_round(t, head, 10, edpal(d).cli_header);
     if head_h > 12 {
         fill_rect(
             t,
             rect(p.origin.x.0, p.origin.y.0 + 10, p.w.0, head_h.saturating_sub(10)),
-            ED_CLI_HEADER,
+            edpal(d).cli_header,
         );
     }
 
@@ -7756,7 +8344,7 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
         t,
         rect(p.origin.x.0 + 12, p.origin.y.0 + 8, 14, 14),
         Icon::Terminal,
-        if focused { ED_CLI_FG } else { ED_CLI_MUTED },
+        if focused { edpal(d).cli_fg } else { edpal(d).cli_muted },
         false,
     );
     draw_text(
@@ -7764,7 +8352,7 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
         p.origin.x.0 + 32,
         p.origin.y.0 + 7,
         "Terminal",
-        if focused { ED_CLI_FG } else { ED_CLI_MUTED },
+        if focused { edpal(d).cli_fg } else { edpal(d).cli_muted },
         1,
     );
     // 多标签终端：每个 tab 是 20px 高的小圆角（5px）胶囊，含标题与关闭 ×；
@@ -7783,11 +8371,11 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let hov_tab = d.hover_is(tab) || hov_x;
         let is_active = ti == active_tab;
         let bg = if is_active {
-            ED_CLI_ACTIVE
+            edpal(d).cli_active
         } else if hov_tab {
-            ED_TITLE_PILL_HOVER
+            edpal(d).title_pill_hover
         } else {
-            ED_TITLE_PILL
+            edpal(d).title_pill
         };
         fill_round(t, tab, ED_CLI_TAB_RADIUS, bg);
         let mut tb = [0u8; 12];
@@ -7803,11 +8391,11 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
             tab.origin.y.0 + 2,
             title,
             if is_active {
-                ED_CLI_TAB_FG
+                edpal(d).cli_tab_fg
             } else if hov_tab {
-                ED_CLI_FG
+                edpal(d).cli_fg
             } else {
-                ED_TITLE_MUTED
+                edpal(d).title_muted
             },
             1,
             clip_r,
@@ -7819,11 +8407,11 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 rect(xr.origin.x.0 + 3, xr.origin.y.0 + 3, 10, 10),
                 Icon::CloseGlyph,
                 if hov_x {
-                    ED_CLI_FG
+                    edpal(d).cli_fg
                 } else if is_active {
-                    ED_CLI_TAB_FG
+                    edpal(d).cli_tab_fg
                 } else {
-                    ED_TITLE_MUTED
+                    edpal(d).title_muted
                 },
                 false,
             );
@@ -7835,7 +8423,7 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
         d.note_window_clickable(App::Editor, plus);
         let hov_plus = d.hover_is(plus);
         if hov_plus {
-            fill_round(t, plus, ED_CLI_TAB_RADIUS, ED_TITLE_PILL_HOVER);
+            fill_round(t, plus, ED_CLI_TAB_RADIUS, edpal(d).title_pill_hover);
         }
         let at_max = tab_n >= crate::ED_CLI_TABS;
         draw_icon(
@@ -7843,11 +8431,11 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
             rect(plus.origin.x.0 + 4, plus.origin.y.0 + 4, 12, 12),
             Icon::Plus,
             if at_max {
-                ED_CLI_MUTED
+                edpal(d).cli_muted
             } else if hov_plus {
-                ED_CLI_FG
+                edpal(d).cli_fg
             } else {
-                ED_TITLE_MUTED
+                edpal(d).title_muted
             },
             false,
         );
@@ -7856,7 +8444,7 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let hov_clear = d.hover_is(clear);
     d.note_window_clickable(App::Editor, clear);
     if hov_clear {
-        fill_round(t, clear, 5, ED_TITLE_PILL_HOVER);
+        fill_round(t, clear, 5, edpal(d).title_pill_hover);
     }
     let cw = text_w("清屏", 1);
     draw_text(
@@ -7864,20 +8452,20 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
         clear.origin.x.0 + clear.w.0.saturating_sub(cw) / 2,
         clear.origin.y.0 + 2,
         "清屏",
-        if hov_clear { ED_CLI_FG } else { ED_TITLE_MUTED },
+        if hov_clear { edpal(d).cli_fg } else { edpal(d).title_muted },
         1,
     );
     let close = d.editor_terminal_close_rect();
     let hov_close = d.hover_is(close);
     d.note_window_clickable(App::Editor, close);
     if hov_close {
-        fill_round(t, close, 5, ED_TITLE_PILL_HOVER);
+        fill_round(t, close, 5, edpal(d).title_pill_hover);
     }
     draw_icon(
         t,
         rect(close.origin.x.0 + 4, close.origin.y.0 + 4, 12, 12),
         Icon::CloseGlyph,
-        if hov_close { ED_CLI_FG } else { ED_TITLE_MUTED },
+        if hov_close { edpal(d).cli_fg } else { edpal(d).title_muted },
         false,
     );
 
@@ -7898,7 +8486,7 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
             p.origin.x.0 + 14,
             y,
             "输入 help 查看命令，Enter 执行",
-            ED_CLI_MUTED,
+            edpal(d).cli_muted,
             1,
             Some(clip_right),
         );
@@ -7913,7 +8501,7 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let avail = clip_right.saturating_sub(txt_x);
             let w = text_w(line, 1).min(avail);
             if w > 0 {
-                fill_rect(t, rect(txt_x, y, w, 15), C_TERM_SEL_BG);
+                fill_rect(t, rect(txt_x, y, w, 15), edpal(d).cli_sel_bg);
             }
         }
         draw_text_clipped(
@@ -7922,9 +8510,9 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
             y,
             line,
             if d.ed_cli_sel_all {
-                C_TERM_SEL_TX
+                edpal(d).cli_sel_tx
             } else {
-                ED_CLI_FG
+                edpal(d).cli_fg
             },
             1,
             Some(clip_right),
@@ -7943,7 +8531,7 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let avail = clip_right.saturating_sub(txt_x);
             let w = (text_w(prompt, 1) + text_w(input, 1)).min(avail);
             if w > 0 {
-                fill_rect(t, rect(txt_x, y, w, 15), C_TERM_SEL_BG);
+                fill_rect(t, rect(txt_x, y, w, 15), edpal(d).cli_sel_bg);
             }
         }
         draw_text_clipped(
@@ -7952,9 +8540,9 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
             y,
             prompt,
             if d.ed_cli_sel_all {
-                C_TERM_SEL_TX
+                edpal(d).cli_sel_tx
             } else {
-                ED_CLI_PROMPT
+                edpal(d).cli_prompt
             },
             1,
             Some(clip_right),
@@ -7967,16 +8555,16 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 y,
                 input,
                 if d.ed_cli_sel_all {
-                    C_TERM_SEL_TX
+                    edpal(d).cli_sel_tx
                 } else {
-                    ED_CLI_FG
+                    edpal(d).cli_fg
                 },
                 1,
                 Some(clip_right),
             );
             let cx = px + text_w(input, 1);
             if focused && !d.ed_cli_sel_all && cx < clip_right {
-                fill_rect(t, rect(cx, y, 1, 15), ED_CLI_FG);
+                fill_rect(t, rect(cx, y, 1, 15), edpal(d).cli_fg);
             }
         }
     }
@@ -7987,7 +8575,7 @@ fn paint_editor_ide_terminal<T: PixelTarget>(d: &Desktop, t: &mut T) {
         start,
         count,
         hist_rows,
-        true,
+        edpal(d).dark,
     );
 }
 
@@ -8005,7 +8593,7 @@ fn paint_editor_ide_splitters<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 t,
                 rect(x, r.origin.y.0 + 2, 3, r.h.0.saturating_sub(4)),
                 1,
-                ED_ACCENT,
+                edpal(d).accent,
             );
         } else {
             let y = r.origin.y.0 + (r.h.0 / 2).saturating_sub(1);
@@ -8013,7 +8601,7 @@ fn paint_editor_ide_splitters<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 t,
                 rect(r.origin.x.0 + 2, y, r.w.0.saturating_sub(4), 3),
                 1,
-                ED_ACCENT,
+                edpal(d).accent,
             );
         }
     };
@@ -8049,7 +8637,7 @@ fn paint_editor_ide_splitters<T: PixelTarget>(d: &Desktop, t: &mut T) {
 
 fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let c = d.content_rect(App::Editor);
-    fill_rect(t, c, ED_FRAME);
+    fill_rect(t, c, edpal(d).frame);
     // IntelliJ 新 UI 多窗格：左侧活动栏 + Project 白卡片 / 右侧 Maven 白卡片 / 底部 Terminal 面板。
     paint_editor_ide_rail(d, t);
     paint_editor_ide_project(d, t);
@@ -8061,14 +8649,14 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
 
     // ---- 顶部菜单栏（30px：文件 / 编辑 / 选择 / 查看 / 转到 / 运行 / 终端 / 帮助）----
     let mb = d.editor_menubar_rect();
-    fill_rect(t, mb, ED_MENUBAR_BG);
+    fill_rect(t, mb, edpal(d).menubar_bg);
     let mut mi = 0usize;
     while mi < ED_MENU_COUNT {
         let br = d.editor_menu_button_rect(mi);
         let open = d.ed_menu_open == mi as i8;
         let hovered = rect_contains(br, d.ptr.0, d.ptr.1);
         if open || (d.ed_menu_open < 0 && hovered) {
-            fill_round(t, br, 5, ED_MENU_HOVER_BG);
+            fill_round(t, br, 5, edpal(d).menu_hover_bg);
         }
         draw_text(
             t,
@@ -8076,9 +8664,9 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
             text_vcenter_y(br.origin.y.0, br.h.0, ED_MENU_LABELS[mi]),
             ED_MENU_LABELS[mi],
             if open || hovered {
-                ED_FG_STRONG
+                edpal(d).fg_strong
             } else {
-                ED_FG
+                edpal(d).fg
             },
             1,
         );
@@ -8090,12 +8678,12 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
 
     // ---- 主编辑岛（白色 10px 圆角卡片，细描边）与活动标签 pill ----
     let isl = d.editor_island_rect();
-    paint_ide_card(t, isl);
+    paint_ide_card(t, edpal(d), isl);
     let tabs = d.editor_tabs_rect();
     if tabs.w.0 > 12 && tabs.h.0 > 4 {
         let tab = d.editor_tab_rect();
-        fill_round(t, tab, 6, ED_TAB_SEL);
-        stroke_round(t, tab, 6, 1, ED_TAB_BORDER, false);
+        fill_round(t, tab, 6, edpal(d).tab_sel);
+        stroke_round(t, tab, 6, 1, edpal(d).tab_border, false);
         if tab.w.0 > 30 {
             let mut tx = tab.origin.x.0 + 26;
             if d.ed_tab_pinned {
@@ -8103,7 +8691,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     t,
                     rect(tab.origin.x.0 + 8, tab.origin.y.0 + 8, 12, 12),
                     Icon::Pin,
-                    ED_ACCENT,
+                    edpal(d).accent,
                     false,
                 );
                 tx = tab.origin.x.0 + 26;
@@ -8112,7 +8700,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     t,
                     rect(tab.origin.x.0 + 8, tab.origin.y.0 + 7, 14, 14),
                     Icon::FileText,
-                    ed_lang_color(d.ed_lang),
+                    ed_lang_color(d.ed_lang, edpal(d).dark),
                     false,
                 );
             }
@@ -8127,7 +8715,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 tx,
                 tab.origin.y.0 + (ED_TAB_H.saturating_sub(16) / 2),
                 d.ed_file.name(),
-                ED_FG_STRONG,
+                edpal(d).fg_strong,
                 1,
                 Some(tab.origin.x.0 + tab.w.0.saturating_sub(reserve)),
             );
@@ -8137,18 +8725,18 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     tab.origin.x.0 + tab.w.0.saturating_sub(14),
                     tab.origin.y.0 + ED_TAB_H / 2,
                     3,
-                    ED_ACCENT,
+                    edpal(d).accent,
                 );
             } else if !d.ed_tab_pinned {
                 let hov_close = close.w.0 > 0 && d.hover_is(close);
                 if hov_close {
-                    fill_round(t, close, 4, ED_ELEV);
+                    fill_round(t, close, 4, edpal(d).elev);
                 }
                 draw_icon(
                     t,
                     rect(close.origin.x.0 + 4, close.origin.y.0 + 4, 12, 12),
                     Icon::CloseGlyph,
-                    if hov_close { ED_FG_STRONG } else { ED_FG_SUBTLE },
+                    if hov_close { edpal(d).fg_strong } else { edpal(d).fg_subtle },
                     false,
                 );
             }
@@ -8158,7 +8746,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     // ---- 内联查找 / 替换栏（标签栏下方，占据正文空间）----
     if d.editor.find.open {
         let fr = d.editor_find_rect();
-        fill_rect(t, fr, ED_ELEV);
+        fill_rect(t, fr, edpal(d).elev);
         fill_rect(
             t,
             rect(
@@ -8167,12 +8755,13 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 fr.w.0,
                 1,
             ),
-            ED_BORDER,
+            edpal(d).border,
         );
         let focus_win = d.focused_app() == Some(App::Editor);
         let qr = d.editor_find_query_rect();
         paint_ed_field(
             t,
+            edpal(d),
             qr,
             d.editor.find.query(),
             "查找",
@@ -8217,9 +8806,9 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     qr.origin.y.0 + 8,
                     cs,
                     if d.editor.find.total == 0 {
-                        ED_DANGER
+                        edpal(d).danger
                     } else {
-                        ED_FG_MUTED
+                        edpal(d).fg_muted
                     },
                     1,
                 );
@@ -8230,6 +8819,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let rr = d.editor_find_replace_rect();
             paint_ed_field(
                 t,
+                edpal(d),
                 rr,
                 d.editor.find.replacement(),
                 "替换",
@@ -8244,7 +8834,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     // ---- 大文件只读提示 banner（openidea Banner：标签栏下方 28px）----
     if d.editor.is_paged() {
         let br = d.editor_banner_rect();
-        fill_rect(t, br, ED_ELEV);
+        fill_rect(t, br, edpal(d).elev);
         fill_rect(
             t,
             rect(
@@ -8253,21 +8843,21 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 br.w.0,
                 1,
             ),
-            ED_BORDER,
+            edpal(d).border,
         );
         fill_circle(
             t,
             br.origin.x.0 + 16,
             br.origin.y.0 + br.h.0 / 2,
             4,
-            ED_ACCENT,
+            edpal(d).accent,
         );
         draw_text_clipped(
             t,
             br.origin.x.0 + 28,
             br.origin.y.0 + (br.h.0.saturating_sub(16) / 2),
             "文件超过 8 KiB：已切换为只读分页，编辑与查找已禁用",
-            ED_FG2,
+            edpal(d).fg2,
             1,
             Some(br.origin.x.0 + br.w.0.saturating_sub(10)),
         );
@@ -8276,14 +8866,14 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     // ---- 正文区（行号、当前行 tint、选区、查找命中、语法高亮、光标、滚动条）----
     let area = d.editor_area_rect();
     if area.w.0 > 8 && area.h.0 > 4 {
-        fill_rect(t, area, ED_ISLAND);
+        fill_rect(t, area, edpal(d).island);
         let show_lines = d.ed_show_lines;
         let hair_x = area.origin.x.0 + if show_lines { ED_GUTTER_W } else { 0 };
         if show_lines {
             fill_rect(
                 t,
                 rect(hair_x, area.origin.y.0, 1, area.h.0),
-                ED_BORDER,
+                edpal(d).border,
             );
         }
         let text_x = d.editor_text_x();
@@ -8341,13 +8931,13 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         area.w.0,
                         ED_ROW_H.saturating_sub(1),
                     ),
-                    ED_ACTIVE_LINE,
+                    edpal(d).active_line,
                 );
                 if show_lines {
                     fill_rect(
                         t,
                         rect(hair_x, y.saturating_sub(2), 1, ED_ROW_H.saturating_sub(1)),
-                        ED_BORDER,
+                        edpal(d).border,
                     );
                 }
             }
@@ -8359,7 +8949,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 while g <= lead {
                     let gx = text_x.saturating_add((g as u16).saturating_mul(space_w));
                     if gx < text_right {
-                        fill_rect(t, rect(gx, y.saturating_sub(2), 1, 18), ED_GUIDE_LINE);
+                        fill_rect(t, rect(gx, y.saturating_sub(2), 1, 18), edpal(d).guide_line);
                     }
                     g += 4;
                 }
@@ -8385,7 +8975,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     gx,
                     y,
                     ns,
-                    if idx == cur_line { ED_FG } else { ED_GUTTER },
+                    if idx == cur_line { edpal(d).fg } else { edpal(d).gutter },
                     1,
                 );
             }
@@ -8407,7 +8997,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         blend_rect(
                             t,
                             rect(x0, y.saturating_sub(2), w, 19),
-                            if is_cur { ED_MATCH_CUR } else { ED_MATCH },
+                            if is_cur { edpal(d).match_cur } else { edpal(d).match_bg },
                         );
                     }
                     k += 1;
@@ -8423,13 +9013,13 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     let x1 = text_x.saturating_add(ed_visual_x(line, b - ls));
                     if x0 < text_right {
                         let w = x1.saturating_sub(x0).max(4).min(text_right - x0);
-                        blend_rect(t, rect(x0, y.saturating_sub(2), w, 19), ED_SEL);
+                        blend_rect(t, rect(x0, y.saturating_sub(2), w, 19), edpal(d).sel);
                     }
                 }
                 if s1 > le {
                     let xe = text_x.saturating_add(ed_visual_w(line));
                     if xe < clip_right {
-                        blend_rect(t, rect(xe, y.saturating_sub(2), 6, 19), ED_SEL);
+                        blend_rect(t, rect(xe, y.saturating_sub(2), 6, 19), edpal(d).sel);
                     }
                 }
             }
@@ -8443,6 +9033,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 d.ed_lang,
                 &mut hl_state,
                 &mut toks,
+                edpal(d),
             );
 
             // 光标（openidea 浅灰 2px，不抢占强调色）。
@@ -8450,7 +9041,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 let off = cur_byte.saturating_sub(ls).min(le.saturating_sub(ls));
                 let cx = text_x.saturating_add(ed_visual_x(line, off));
                 if cx < text_right {
-                    fill_rect(t, rect(cx, y.saturating_sub(1), 2, 18), ED_CARET);
+                    fill_rect(t, rect(cx, y.saturating_sub(1), 2, 18), edpal(d).caret);
                 }
             }
             row += 1;
@@ -8509,18 +9100,18 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
 
     // ---- 底部状态栏（26px 浅色细状态栏，无顶部分隔线）----
     // 正文 fill_rect 覆盖到编辑岛底角，按卡片 10px 圆角把溢出重新蒙回窗口灰底。
-    mask_bottom_round_corners(t, isl, 10, ED_FRAME);
+    mask_bottom_round_corners(t, isl, 10, edpal(d).frame);
     let status = d.editor_status_rect();
-    fill_rect(t, status, ED_FRAME);
+    fill_rect(t, status, edpal(d).frame);
     let ty = status.origin.y.0 + (status.h.0.saturating_sub(16) / 2);
     let (state, state_color) = if d.editor.is_paged() {
-        ("只读大文件", ED_ACCENT)
+        ("只读大文件", edpal(d).accent)
     } else if d.ed_file.read_only {
-        ("只读", ED_FG_MUTED)
+        ("只读", edpal(d).fg_muted)
     } else if d.editor.is_dirty() {
-        ("已修改", ED_ACCENT)
+        ("已修改", edpal(d).accent)
     } else {
-        ("已保存", ED_FG_MUTED)
+        ("已保存", edpal(d).fg_muted)
     };
 
     // 右侧信息项（从右往左排：语言 → 缩进 → 编码 → 换行 → 行列）。
@@ -8564,7 +9155,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 rx,
                 ty,
                 s,
-                if k == 0 { ED_FG2 } else { ED_FG_MUTED },
+                if k == 0 { edpal(d).fg2 } else { edpal(d).fg_muted },
                 1,
             );
             rx = rx.saturating_sub(10);
@@ -8584,15 +9175,15 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
         push_bytes(&mut sb, &mut sn, fmt_u32(sel_len as u32, &mut num_buf));
         push_bytes(&mut sb, &mut sn, " 字符已选");
         let s = buf_as_str(&sb, sn);
-        draw_text_clipped(t, lx, ty, s, ED_FG_MUTED, 1, Some(left_limit));
+        draw_text_clipped(t, lx, ty, s, edpal(d).fg_muted, 1, Some(left_limit));
         lx = lx.saturating_add(text_w(s, 1)).saturating_add(10);
     }
     if let Some(notice) = d.editor.notice {
         if notice != state && lx < left_limit {
             let sep_x = lx;
-            draw_text_clipped(t, sep_x, ty, "·", ED_GUTTER, 1, Some(left_limit));
+            draw_text_clipped(t, sep_x, ty, "·", edpal(d).gutter, 1, Some(left_limit));
             let nx = sep_x.saturating_add(text_w("· ", 1));
-            draw_text_clipped(t, nx, ty, notice, ED_FG_MUTED, 1, Some(left_limit));
+            draw_text_clipped(t, nx, ty, notice, edpal(d).fg_muted, 1, Some(left_limit));
         }
     }
 
@@ -8616,8 +9207,8 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if p.w.0 == 0 || p.h.0 == 0 {
         return;
     }
-    fill_round(t, p, 10, ED_POPUP);
-    stroke_round(t, p, 10, 1, ED_BORDER_STRONG, false);
+    fill_round(t, p, 10, edpal(d).popup);
+    stroke_round(t, p, 10, 1, edpal(d).border_strong, false);
 
     // 标签行：选中浅蓝胶囊 + 蓝字；悬停浅灰底。
     let mut k = 0usize;
@@ -8627,9 +9218,9 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let active = d.ed_search_tab as usize == k;
             let hov = d.hover_is(r);
             if active {
-                fill_round(t, r, 5, ED_TAB_SEL);
+                fill_round(t, r, 5, edpal(d).tab_sel);
             } else if hov {
-                fill_round(t, r, 5, ED_ELEV);
+                fill_round(t, r, 5, edpal(d).elev);
             }
             let label = crate::ED_SEARCH_TABS[k];
             let tw = text_w(label, 1);
@@ -8638,7 +9229,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 r.origin.x.0 + r.w.0.saturating_sub(tw) / 2,
                 r.origin.y.0 + 6,
                 label,
-                if active { ED_ACCENT } else { ED_FG_MUTED },
+                if active { edpal(d).accent } else { edpal(d).fg_muted },
                 1,
                 if active {
                     FontWeight::SemiBold
@@ -8657,7 +9248,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
             p.w.0,
             1,
         ),
-        ED_BORDER,
+        edpal(d).border,
     );
 
     // 搜索输入行：放大镜 + 查询串/占位 + 蓝色光标 + 清空 ×。
@@ -8666,7 +9257,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
         t,
         rect(p.origin.x.0 + 12, iy + 13, 14, 14),
         Icon::Search,
-        ED_FG_MUTED,
+        edpal(d).fg_muted,
         false,
     );
     let q = d.editor_search_query();
@@ -8684,29 +9275,29 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
             tx,
             ty,
             "搜索文件、符号与内容",
-            ED_FG_SUBTLE,
+            edpal(d).fg_subtle,
             1,
             Some(text_right),
         );
     } else {
-        draw_text_clipped(t, tx, ty, q, ED_TEXT, 1, Some(text_right));
+        draw_text_clipped(t, tx, ty, q, edpal(d).text, 1, Some(text_right));
         let cx = tx
             .saturating_add(text_w(q, 1))
             .saturating_add(2)
             .min(text_right);
-        fill_rect(t, rect(cx, iy + 12, 1, 16), ED_ACCENT);
+        fill_rect(t, rect(cx, iy + 12, 1, 16), edpal(d).accent);
     }
     if d.ed_search_qlen > 0 {
         let cr = d.editor_search_clear_rect();
         let hov = d.hover_is(cr);
         if hov {
-            fill_round(t, cr, 5, ED_ELEV);
+            fill_round(t, cr, 5, edpal(d).elev);
         }
         draw_icon(
             t,
             rect(cr.origin.x.0 + 4, cr.origin.y.0 + 4, 12, 12),
             Icon::CloseGlyph,
-            if hov { ED_FG_STRONG } else { ED_FG_MUTED },
+            if hov { edpal(d).fg_strong } else { edpal(d).fg_muted },
             false,
         );
     }
@@ -8718,7 +9309,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
             p.w.0,
             1,
         ),
-        ED_BORDER,
+        edpal(d).border,
     );
 
     // 结果列表。
@@ -8736,7 +9327,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let mx = res.origin.x.0 + res.w.0.saturating_sub(w) / 2;
         let my = res.origin.y.0 + res.h.0 / 2;
         if q.is_empty() {
-            draw_text(t, mx, my.saturating_sub(8), msg, ED_FG_SUBTLE, 1);
+            draw_text(t, mx, my.saturating_sub(8), msg, edpal(d).fg_subtle, 1);
             let sub = "支持文件名、符号与文本内容匹配";
             let sw = text_w(sub, 1);
             draw_text(
@@ -8744,11 +9335,11 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 res.origin.x.0 + res.w.0.saturating_sub(sw) / 2,
                 my.saturating_add(8),
                 sub,
-                ED_FG_SUBTLE,
+                edpal(d).fg_subtle,
                 1,
             );
         } else {
-            draw_text(t, mx, my, msg, ED_FG_SUBTLE, 1);
+            draw_text(t, mx, my, msg, edpal(d).fg_subtle, 1);
         }
     } else {
         let mut rel = 0usize;
@@ -8764,9 +9355,9 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let sel = d.ed_search_sel as usize == idx;
             let hov = d.hover_is(r);
             if sel {
-                fill_round(t, r, 5, ED_TREE_SEL);
+                fill_round(t, r, 5, edpal(d).tree_sel);
             } else if hov {
-                fill_round(t, r, 5, ED_ELEV);
+                fill_round(t, r, 5, edpal(d).elev);
             }
             let hit = hits[idx];
             let right = r.origin.x.0 + r.w.0.saturating_sub(8);
@@ -8783,7 +9374,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         t,
                         rect(r.origin.x.0 + 8, r.origin.y.0 + 7, 12, 12),
                         Icon::FileText,
-                        ED_ACCENT,
+                        edpal(d).accent,
                         false,
                     );
                     draw_text_clipped_weight(
@@ -8791,7 +9382,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         r.origin.x.0 + 28,
                         ty2,
                         name,
-                        ED_FG_STRONG,
+                        edpal(d).fg_strong,
                         1,
                         Some(right),
                         FontWeight::SemiBold,
@@ -8799,7 +9390,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     let nw = text_w_weight(name, 1, FontWeight::SemiBold);
                     let lx = r.origin.x.0 + 28 + nw + 8;
                     if lx + 24 < right {
-                        draw_text_clipped(t, lx, ty2, "文件", ED_FG_SUBTLE, 1, Some(right));
+                        draw_text_clipped(t, lx, ty2, "文件", edpal(d).fg_subtle, 1, Some(right));
                     }
                 }
                 crate::ED_SEARCH_KIND_SYMBOL => {
@@ -8814,22 +9405,22 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         t,
                         rect(r.origin.x.0 + 8, r.origin.y.0 + 7, 12, 12),
                         Icon::Structure,
-                        ED_ACCENT,
+                        edpal(d).accent,
                         false,
                     );
                     let mut nb = [0u8; 12];
                     let ns = fmt_u32(hit.line as u32 + 1, &mut nb);
                     let ln_w = text_w(":", 1) + text_w(ns, 1);
                     let ln_x = right.saturating_sub(ln_w);
-                    draw_text(t, ln_x, ty2, ":", ED_FG_SUBTLE, 1);
-                    draw_text(t, ln_x + text_w(":", 1), ty2, ns, ED_FG_SUBTLE, 1);
+                    draw_text(t, ln_x, ty2, ":", edpal(d).fg_subtle, 1);
+                    draw_text(t, ln_x + text_w(":", 1), ty2, ns, edpal(d).fg_subtle, 1);
                     let kind_max = ln_x.saturating_sub(8);
                     draw_text_clipped_weight(
                         t,
                         r.origin.x.0 + 28,
                         ty2,
                         name,
-                        ED_FG_STRONG,
+                        edpal(d).fg_strong,
                         1,
                         Some(kind_max),
                         FontWeight::SemiBold,
@@ -8837,7 +9428,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     let nw = text_w_weight(name, 1, FontWeight::SemiBold);
                     let kx = r.origin.x.0 + 28 + nw + 8;
                     if kx + 16 < kind_max {
-                        draw_text_clipped(t, kx, ty2, kind, ED_FG_SUBTLE, 1, Some(kind_max));
+                        draw_text_clipped(t, kx, ty2, kind, edpal(d).fg_subtle, 1, Some(kind_max));
                     }
                 }
                 _ => {
@@ -8847,7 +9438,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         t,
                         rect(r.origin.x.0 + 8, r.origin.y.0 + 7, 12, 12),
                         Icon::Search,
-                        ED_ACCENT,
+                        edpal(d).accent,
                         false,
                     );
                     let name_max = r.origin.x.0 + 28 + r.w.0 / 2;
@@ -8856,7 +9447,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         r.origin.x.0 + 28,
                         ty2,
                         file,
-                        ED_FG_STRONG,
+                        edpal(d).fg_strong,
                         1,
                         Some(name_max),
                         FontWeight::SemiBold,
@@ -8866,8 +9457,8 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     let ns = fmt_u32(hit.line as u32 + 1, &mut nb);
                     let lx = r.origin.x.0 + 28 + fw_draw + 4;
                     let ns_x = lx.saturating_add(text_w(":", 1));
-                    draw_text(t, lx, ty2, ":", ED_FG_MUTED, 1);
-                    draw_text(t, ns_x, ty2, ns, ED_FG_MUTED, 1);
+                    draw_text(t, lx, ty2, ":", edpal(d).fg_muted, 1);
+                    draw_text(t, ns_x, ty2, ns, edpal(d).fg_muted, 1);
                     let sx = ns_x.saturating_add(text_w(ns, 1)).saturating_add(10);
                     if sx + 16 < right {
                         let line = d.editor.line(hit.line as usize);
@@ -8895,7 +9486,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         }
                         let mut x = sx;
                         if start > 0 {
-                            draw_text(t, x, ty2, "…", ED_FG_MUTED, 1);
+                            draw_text(t, x, ty2, "…", edpal(d).fg_muted, 1);
                             x = x.saturating_add(text_w("…", 1));
                         }
                         let hl_x = x.saturating_add(text_w(&line[start..col], 1));
@@ -8905,9 +9496,9 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         fill_rect(
                             t,
                             rect(hl_x, r.origin.y.0 + 5, hl_w, 15),
-                            rgb(0xFF_E4_9A),
+                            edpal(d).search_hit,
                         );
-                        draw_text_clipped(t, x, ty2, &line[start..], ED_TEXT, 1, Some(right));
+                        draw_text_clipped(t, x, ty2, &line[start..], edpal(d).text, 1, Some(right));
                     }
                 }
             }
@@ -8920,7 +9511,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 3,
                 res.h.0,
             );
-            fill_round(t, track, 1, ED_BORDER);
+            fill_round(t, track, 1, edpal(d).border);
             let th = ((res.h.0 as usize * vis) / n)
                 .max(18)
                 .min(res.h.0 as usize) as u16;
@@ -8928,7 +9519,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let ty2 = res.origin.y.0
                 + ((res.h.0.saturating_sub(th) as usize * d.ed_search_scroll as usize) / maxs)
                     as u16;
-            fill_round(t, rect(track.origin.x.0, ty2, 3, th), 1, ED_FG_SUBTLE);
+            fill_round(t, rect(track.origin.x.0, ty2, 3, th), 1, edpal(d).fg_subtle);
         }
     }
 
@@ -8939,7 +9530,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
         .0
         .saturating_add(p.h.0)
         .saturating_sub(crate::ED_SEARCH_FOOTER_H);
-    fill_rect(t, rect(p.origin.x.0, fy, p.w.0, 1), ED_BORDER);
+    fill_rect(t, rect(p.origin.x.0, fy, p.w.0, 1), edpal(d).border);
     let fty = fy + 8;
     if q.is_empty() {
         draw_text_clipped(
@@ -8947,22 +9538,22 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
             p.origin.x.0 + 12,
             fty,
             "输入关键字搜索当前文件内容",
-            ED_FG_MUTED,
+            edpal(d).fg_muted,
             1,
             Some(p.origin.x.0 + p.w.0.saturating_sub(12)),
         );
     } else if n == 0 {
-        draw_text(t, p.origin.x.0 + 12, fty, "0 个结果", ED_FG_SUBTLE, 1);
+        draw_text(t, p.origin.x.0 + 12, fty, "0 个结果", edpal(d).fg_subtle, 1);
     } else {
         let mut nb = [0u8; 12];
         let ns = fmt_u32(n as u32, &mut nb);
-        draw_text(t, p.origin.x.0 + 12, fty, ns, ED_FG_MUTED, 1);
+        draw_text(t, p.origin.x.0 + 12, fty, ns, edpal(d).fg_muted, 1);
         draw_text(
             t,
             p.origin.x.0 + 12 + text_w(ns, 1) + 4,
             fty,
             "个结果",
-            ED_FG_MUTED,
+            edpal(d).fg_muted,
             1,
         );
     }
@@ -8974,7 +9565,7 @@ fn paint_editor_search<T: PixelTarget>(d: &Desktop, t: &mut T) {
         .0
         .saturating_add(p.w.0)
         .saturating_sub(hw + 12);
-    draw_text(t, hx, fty, hint, ED_FG_SUBTLE, 1);
+    draw_text(t, hx, fty, hint, edpal(d).fg_subtle, 1);
 }
 
 /// 底部 TODO 代码预览：按选中 TODO 行显示上下文源码、行号与语法高亮，
@@ -9021,7 +9612,7 @@ fn paint_todo_code_preview<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect, sel_
                     p.w.0,
                     crate::ED_TODO_PREV_ROW_H,
                 ),
-                ED_TODO_HL_LINE,
+                edpal(d).todo_hl_line,
             );
         }
         let mut nb = [0u8; 12];
@@ -9032,9 +9623,9 @@ fn paint_todo_code_preview<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect, sel_
             y,
             ns,
             if idx == sel_line {
-                ED_FG_MUTED
+                edpal(d).fg_muted
             } else {
-                ED_GUTTER
+                edpal(d).gutter
             },
             1,
         );
@@ -9051,7 +9642,7 @@ fn paint_todo_code_preview<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect, sel_
                     let sel_clip = clip_right.max(text_x);
                     if x0 < sel_clip {
                         let w = x1.saturating_sub(x0).max(4).min(sel_clip - x0);
-                        blend_rect(t, rect(x0, y.saturating_sub(2), w, 19), ED_SEL);
+                        blend_rect(t, rect(x0, y.saturating_sub(2), w, 19), edpal(d).sel);
                     }
                 }
                 if sb > le {
@@ -9060,7 +9651,7 @@ fn paint_todo_code_preview<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect, sel_
                         blend_rect(
                             t,
                             rect(xe, y.saturating_sub(2), 6.min(clip_right - xe), 19),
-                            ED_SEL,
+                            edpal(d).sel,
                         );
                     }
                 }
@@ -9075,7 +9666,7 @@ fn paint_todo_code_preview<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect, sel_
                     &mut toks,
                 );
             }
-            let _ = draw_code_span(t, line, text_x, y, ED_ACCENT, clip_right, 0);
+            let _ = draw_code_span(t, line, text_x, y, edpal(d).accent, clip_right, 0);
         } else {
             draw_code_line(
                 t,
@@ -9086,6 +9677,7 @@ fn paint_todo_code_preview<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect, sel_
                 d.ed_lang,
                 &mut hl_state,
                 &mut toks,
+                edpal(d),
             );
         }
         idx += 1;
@@ -9099,20 +9691,20 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if p.w.0 == 0 || p.h.0 == 0 {
         return;
     }
-    fill_round(t, p, 10, 0xFFFF_FFFF);
+    fill_round(t, p, 10, edpal(d).island);
     // 页签栏下边框：横向 1px 发丝线贯通整张面板，与左侧工具栏的发丝竖线在 body 顶边相接。
     let header_rule_y = p.origin.y.0 + crate::ED_TODO_HEADER_H.saturating_sub(1);
-    fill_rect(t, rect(p.origin.x.0, header_rule_y, p.w.0, 1), ED_BORDER);
+    fill_rect(t, rect(p.origin.x.0, header_rule_y, p.w.0, 1), edpal(d).border);
     let close = d.editor_todo_close_rect();
     let hov_close = d.hover_is(close);
     if hov_close {
-        fill_round(t, close, 5, ED_ELEV);
+        fill_round(t, close, 5, edpal(d).elev);
     }
     draw_icon(
         t,
         rect(close.origin.x.0 + 6, close.origin.y.0 + 6, 12, 12),
         Icon::CloseGlyph,
-        if hov_close { ED_FG_STRONG } else { ED_FG_MUTED },
+        if hov_close { edpal(d).fg_strong } else { edpal(d).fg_muted },
         false,
     );
 
@@ -9123,7 +9715,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
         p.origin.x.0 + 12,
         p.origin.y.0 + 12,
         title,
-        ED_FG2,
+        edpal(d).fg2,
         1,
         FontWeight::SemiBold,
     );
@@ -9132,7 +9724,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
         t,
         rect(p.origin.x.0 + 12 + title_w + 6, p.origin.y.0 + 14, 12, 12),
         Icon::ChevronDown,
-        ED_FG_MUTED,
+        edpal(d).fg_muted,
         false,
     );
 
@@ -9147,10 +9739,10 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let active = d.ed_todo_tab as usize == k;
         let hov = d.hover_is(r);
         if active {
-            fill_round(t, r, 7, ED_TODO_TAB_BG);
-            stroke_round(t, r, 7, 1, ED_TAB_BORDER, false);
+            fill_round(t, r, 7, edpal(d).todo_tab_bg);
+            stroke_round(t, r, 7, 1, edpal(d).tab_border, false);
         } else if hov {
-            fill_round(t, r, 7, ED_TODO_SEG_HOVER);
+            fill_round(t, r, 7, edpal(d).todo_seg_hover);
         }
         let label = crate::ED_TODO_TABS[k];
         let bold = if active {
@@ -9165,7 +9757,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
             r.origin.x.0 + 10,
             ty,
             label,
-            if active { ED_FG_STRONG } else { ED_FG2 },
+            if active { edpal(d).fg_strong } else { edpal(d).fg2 },
             1,
             bold,
         );
@@ -9178,7 +9770,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 cx,
                 ty,
                 cs,
-                if active { ED_FG_STRONG } else { ED_FG_MUTED },
+                if active { edpal(d).fg_strong } else { edpal(d).fg_muted },
                 1,
             );
             if active {
@@ -9186,7 +9778,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     t,
                     d.editor_todo_tab_close_rect(0),
                     Icon::CloseGlyph,
-                    ED_FG_MUTED,
+                    edpal(d).fg_muted,
                     false,
                 );
             }
@@ -9195,7 +9787,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 t,
                 d.editor_todo_tab_close_rect(k),
                 Icon::CloseGlyph,
-                ED_FG_MUTED,
+                edpal(d).fg_muted,
                 false,
             );
         }
@@ -9213,7 +9805,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 1,
                 p.h.0.saturating_sub(crate::ED_TODO_HEADER_H),
             ),
-            ED_BORDER,
+            edpal(d).border,
         );
     }
     let tool_icons = [
@@ -9235,13 +9827,13 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
         }
         let hov = d.hover_is(r);
         if hov {
-            fill_round(t, r, 5, ED_ELEV);
+            fill_round(t, r, 5, edpal(d).elev);
         }
         draw_icon(
             t,
             rect(r.origin.x.0 + 6, r.origin.y.0 + 6, 12, 12),
             tool_icons[b],
-            if hov { ED_FG_STRONG } else { ED_TOOL_ICON },
+            if hov { edpal(d).fg_strong } else { edpal(d).tool_icon },
             false,
         );
         b += 1;
@@ -9254,7 +9846,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
             14,
             1,
         ),
-        ED_BORDER,
+        edpal(d).border,
     );
     fill_rect(
         t,
@@ -9264,7 +9856,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
             14,
             1,
         ),
-        ED_BORDER,
+        edpal(d).border,
     );
 
     // 列表与预览共用白色内容面，中间只留 1px 发丝线；悬停/拖动由分隔条层叠 3px 强调条。
@@ -9275,10 +9867,10 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
         fill_rect(
             t,
             rect(sep_x, list.origin.y.0, 1, list.h.0),
-            ED_BORDER,
+            edpal(d).border,
         );
     }
-    fill_rect(t, preview, ED_ISLAND);
+    fill_rect(t, preview, edpal(d).island);
     let mut todo_lines = [0u16; crate::ED_TODO_MAX];
     let n = d.editor_todo_scan(&mut todo_lines);
     let panel_n = if d.ed_todo_tab == 3 { 0 } else { n };
@@ -9295,7 +9887,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
             t,
             rect(cx.saturating_sub(9), cy.saturating_sub(36), 18, 18),
             Icon::TodoList,
-            ED_FG_SUBTLE,
+            edpal(d).fg_subtle,
             false,
         );
         let mw = text_w(msg, 1);
@@ -9304,7 +9896,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
             cx.saturating_sub(mw / 2),
             cy.saturating_sub(10),
             msg,
-            ED_FG_MUTED,
+            edpal(d).fg_muted,
             1,
         );
         let hw = text_w(hint, 1);
@@ -9313,7 +9905,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
             cx.saturating_sub(hw / 2),
             cy + 10,
             hint,
-            ED_FG_MUTED,
+            edpal(d).fg_muted,
             1,
         );
     }
@@ -9323,7 +9915,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
     if list.w.0 > 0 && group.w.0 > 0 {
         let hov_g = d.hover_is(group);
         if hov_g || d.ed_todo_focus {
-            fill_round(t, group, 6, ED_ELEV);
+            fill_round(t, group, 6, edpal(d).elev);
         }
         draw_icon(
             t,
@@ -9333,14 +9925,14 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
             } else {
                 Icon::ChevronDown
             },
-            ED_FG_MUTED,
+            edpal(d).fg_muted,
             false,
         );
         draw_icon(
             t,
             rect(group.origin.x.0 + 20, group.origin.y.0 + 7, 14, 14),
             Icon::Cup,
-            ED_TODO_FILE_ICON,
+            edpal(d).todo_file_icon,
             false,
         );
         let right = group.origin.x.0 + group.w.0.saturating_sub(8);
@@ -9349,13 +9941,13 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let suffix = if panel_n == 1 { " item" } else { " items" };
         let count_w = text_w(ns, 1) + text_w(suffix, 1);
         let cx = right.saturating_sub(count_w);
-        draw_text(t, cx, group.origin.y.0 + 6, ns, ED_FG_MUTED, 1);
+        draw_text(t, cx, group.origin.y.0 + 6, ns, edpal(d).fg_muted, 1);
         draw_text(
             t,
             cx + text_w(ns, 1),
             group.origin.y.0 + 6,
             suffix,
-            ED_FG_MUTED,
+            edpal(d).fg_muted,
             1,
         );
         let name = d.ed_file.name();
@@ -9367,7 +9959,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
             name_x,
             group.origin.y.0 + 6,
             name,
-            ED_FG_STRONG,
+            edpal(d).fg_strong,
             1,
             Some(path_max),
             FontWeight::SemiBold,
@@ -9384,7 +9976,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 path_x,
                 group.origin.y.0 + 6,
                 path,
-                ED_FG_MUTED,
+                edpal(d).fg_muted,
                 1,
                 Some(path_max),
             );
@@ -9403,7 +9995,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 (list.origin.x.0 + list.w.0 / 2).saturating_sub(mw / 2),
                 y,
                 msg,
-                ED_FG_MUTED,
+                edpal(d).fg_muted,
                 1,
             );
         } else if !d.ed_todo_collapsed {
@@ -9422,21 +10014,21 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 let text = d.editor.line(line_idx);
                 let selected = d.ed_todo_sel == idx as u16;
                 if selected {
-                    fill_round(t, rr, 5, ED_TREE_SEL);
+                    fill_round(t, rr, 5, edpal(d).tree_sel);
                 } else if d.hover_is(rr) {
-                    fill_round(t, rr, 5, ED_ELEV);
+                    fill_round(t, rr, 5, edpal(d).elev);
                 }
                 ed_draw_u16_right(
                     t,
                     rr.origin.x.0 + 46,
                     rr.origin.y.0 + 4,
                     (line_idx + 1).min(u16::MAX as usize) as u16,
-                    if selected { ED_ACCENT } else { ED_FG_MUTED },
+                    if selected { edpal(d).accent } else { edpal(d).fg_muted },
                 );
                 let mut tx = rr.origin.x.0 + 56;
                 if let Some((mp, tl, _)) = crate::todo_marker_span(text) {
                     let tag = &text[mp..mp.saturating_add(tl).min(text.len())];
-                    draw_text(t, tx, rr.origin.y.0 + 4, tag, ED_ACCENT, 1);
+                    draw_text(t, tx, rr.origin.y.0 + 4, tag, edpal(d).accent, 1);
                     tx = tx.saturating_add(text_w(tag, 1) + 6);
                     let rest = text[mp.saturating_add(tl)..].trim_start();
                     draw_text_clipped(
@@ -9444,7 +10036,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         tx,
                         rr.origin.y.0 + 4,
                         rest,
-                        if selected { ED_FG_STRONG } else { ED_FG },
+                        if selected { edpal(d).fg_strong } else { edpal(d).fg },
                         1,
                         Some(rr.origin.x.0 + rr.w.0.saturating_sub(8)),
                     );
@@ -9454,7 +10046,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         tx,
                         rr.origin.y.0 + 4,
                         text,
-                        if selected { ED_FG_STRONG } else { ED_FG },
+                        if selected { edpal(d).fg_strong } else { edpal(d).fg },
                         1,
                         Some(rr.origin.x.0 + rr.w.0.saturating_sub(8)),
                     );
@@ -9470,7 +10062,7 @@ fn paint_editor_ide_todo<T: PixelTarget>(d: &Desktop, t: &mut T) {
             paint_ed_module_scrollbar(d, t, track, scroll, panel_n, vis, false);
         }
     }
-    mask_bottom_round_corners(t, p, 10, ED_FRAME);
+    mask_bottom_round_corners(t, p, 10, edpal(d).frame);
 }
 
 /// 编辑器顶部菜单下拉面板与语言模式子菜单（Islands Dark 弹出菜单）。
@@ -9482,8 +10074,8 @@ fn paint_editor_menus<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let entries = ED_MENUS[m];
     let p = d.editor_menu_popup_rect(m);
     // 面板 + 1px 描边（与右键菜单同族的圆角浮层，不依赖 backdrop 读回；用户要求不要黑色阴影）。
-    fill_round(t, p, 8, ED_POPUP);
-    stroke_round(t, p, 8, 1, ED_BORDER_STRONG, false);
+    fill_round(t, p, 8, edpal(d).popup);
+    stroke_round(t, p, 8, 1, edpal(d).border_strong, false);
     let has_check = entries.iter().any(|e| matches!(e, EdMenuEntry::Check(..)));
     let label_dx = ED_MENU_PAD_X
         .saturating_add(6)
@@ -9501,14 +10093,14 @@ fn paint_editor_menus<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         er.w.0.saturating_sub(12),
                         1,
                     ),
-                    ED_BORDER,
+                    edpal(d).border,
                 );
             }
             EdMenuEntry::Item(action, label, sc) | EdMenuEntry::Check(action, label, sc) => {
                 let enabled = d.editor_menu_item_enabled(action);
                 let hovered = enabled && rect_contains(er, d.ptr.0, d.ptr.1);
                 if hovered {
-                    fill_round(t, er, 5, ED_MENU_HOVER_BG);
+                    fill_round(t, er, 5, edpal(d).menu_hover_bg);
                 }
                 if matches!(entries[idx], EdMenuEntry::Check(..))
                     && d.editor_menu_item_checked(action)
@@ -9523,16 +10115,16 @@ fn paint_editor_menus<T: PixelTarget>(d: &Desktop, t: &mut T) {
                             12,
                         ),
                         Icon::Check,
-                        if hovered { ED_FG_STRONG } else { ED_FG2 },
+                        if hovered { edpal(d).fg_strong } else { edpal(d).fg2 },
                         false,
                     );
                 }
                 let fg = if !enabled {
-                    ED_FG_SUBTLE
+                    edpal(d).fg_subtle
                 } else if hovered {
-                    ED_FG_STRONG
+                    edpal(d).fg_strong
                 } else {
-                    ED_FG
+                    edpal(d).fg
                 };
                 draw_text(
                     t,
@@ -9550,22 +10142,23 @@ fn paint_editor_menus<T: PixelTarget>(d: &Desktop, t: &mut T) {
                             .saturating_add(er.w.0.saturating_sub(8 + sw)),
                         text_vcenter_y(er.origin.y.0, er.h.0, sc),
                         sc,
-                        if enabled { ED_FG_MUTED } else { ED_FG_SUBTLE },
+                        if enabled { edpal(d).fg_muted } else { edpal(d).fg_subtle },
                         1,
                     );
                 }
             }
-            EdMenuEntry::Sub(_, label) => {
-                let hovered = d.ed_sub_open || rect_contains(er, d.ptr.0, d.ptr.1);
+            EdMenuEntry::Sub(kind, label) => {
+                let hovered = (d.ed_sub_open && d.editor_submenu_kind() == kind)
+                    || rect_contains(er, d.ptr.0, d.ptr.1);
                 if hovered {
-                    fill_round(t, er, 5, ED_MENU_HOVER_BG);
+                    fill_round(t, er, 5, edpal(d).menu_hover_bg);
                 }
                 draw_text(
                     t,
                     er.origin.x.0.saturating_add(label_dx),
                     text_vcenter_y(er.origin.y.0, er.h.0, label),
                     label,
-                    if hovered { ED_FG_STRONG } else { ED_FG },
+                    if hovered { edpal(d).fg_strong } else { edpal(d).fg },
                     1,
                 );
                 draw_icon(
@@ -9578,7 +10171,7 @@ fn paint_editor_menus<T: PixelTarget>(d: &Desktop, t: &mut T) {
                         12,
                     ),
                     Icon::ChevronRight,
-                    if hovered { ED_FG_STRONG } else { ED_FG_MUTED },
+                    if hovered { edpal(d).fg_strong } else { edpal(d).fg_muted },
                     false,
                 );
             }
@@ -9590,22 +10183,29 @@ fn paint_editor_menus<T: PixelTarget>(d: &Desktop, t: &mut T) {
     }
 }
 
-/// 查看 › 语言模式子菜单（9 项，当前语言打 ✓）。
+/// 查看 › 二级子菜单：语言模式（9 项，当前语言打 ✓）或主题（浅色 / 深色）。
 fn paint_editor_submenu<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let sm = d.editor_submenu_rect();
     if sm.w.0 == 0 || sm.h.0 == 0 {
         return;
     }
-    // 子菜单与主下拉一致：纯白面板 + 1px 描边，不加黑色投影。
-    fill_round(t, sm, 8, ED_POPUP);
-    stroke_round(t, sm, 8, 1, ED_BORDER_STRONG, false);
+    // 子菜单与主下拉一致：调色板面板 + 1px 描边，不加黑色投影。
+    fill_round(t, sm, 8, edpal(d).popup);
+    stroke_round(t, sm, 8, 1, edpal(d).border_strong, false);
+    let theme_sub = d.ed_sub_theme;
+    let len = d.editor_submenu_len();
     let mut i = 0usize;
-    while i < ED_LANGS.len() {
+    while i < len {
         let r = d.editor_submenu_item_rect(i);
-        let checked = d.ed_lang == ED_LANGS[i];
+        let (label, checked) = if theme_sub {
+            (ED_THEME_LABELS[i], d.ed_dark == (i == 1))
+        } else {
+            let lang = ED_LANGS[i];
+            (lang.label(), d.ed_lang == lang)
+        };
         let hovered = rect_contains(r, d.ptr.0, d.ptr.1);
         if hovered {
-            fill_round(t, r, 5, ED_MENU_HOVER_BG);
+            fill_round(t, r, 5, edpal(d).menu_hover_bg);
         }
         if checked {
             draw_icon(
@@ -9618,16 +10218,16 @@ fn paint_editor_submenu<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     12,
                 ),
                 Icon::Check,
-                ED_FG2,
+                edpal(d).fg2,
                 false,
             );
         }
         draw_text(
             t,
             r.origin.x.0.saturating_add(26),
-            text_vcenter_y(r.origin.y.0, r.h.0, ED_LANGS[i].label()),
-            ED_LANGS[i].label(),
-            if hovered || checked { ED_FG_STRONG } else { ED_FG },
+            text_vcenter_y(r.origin.y.0, r.h.0, label),
+            label,
+            if hovered || checked { edpal(d).fg_strong } else { edpal(d).fg },
             1,
         );
         i += 1;
@@ -9660,14 +10260,14 @@ fn paint_editor_help<T: PixelTarget>(d: &Desktop, t: &mut T) {
         10,
         argb(0x28, 0x00_00_00),
     );
-    fill_round(t, r, 10, ED_ELEV);
-    stroke_round(t, r, 10, 1, ED_BORDER_STRONG, false);
+    fill_round(t, r, 10, edpal(d).elev);
+    stroke_round(t, r, 10, 1, edpal(d).border_strong, false);
     draw_text(
         t,
         r.origin.x.0.saturating_add(18),
         r.origin.y.0.saturating_add(10),
         "快捷键参考",
-        ED_FG_STRONG,
+        edpal(d).fg_strong,
         2,
     );
     fill_rect(
@@ -9678,7 +10278,7 @@ fn paint_editor_help<T: PixelTarget>(d: &Desktop, t: &mut T) {
             r.w.0.saturating_sub(36),
             1,
         ),
-        ED_BORDER,
+        edpal(d).border,
     );
     let rows: [(&str, &str); 12] = [
         ("Ctrl+N", "新建文本文件"),
@@ -9707,7 +10307,7 @@ fn paint_editor_help<T: PixelTarget>(d: &Desktop, t: &mut T) {
             r.origin.x.0.saturating_add(20),
             y,
             rows[i].0,
-            ED_FG2,
+            edpal(d).fg2,
             1,
         );
         draw_text(
@@ -9715,7 +10315,7 @@ fn paint_editor_help<T: PixelTarget>(d: &Desktop, t: &mut T) {
             r.origin.x.0.saturating_add(190),
             y,
             rows[i].1,
-            ED_FG_MUTED,
+            edpal(d).fg_muted,
             1,
         );
         i += 1;
@@ -9725,7 +10325,7 @@ fn paint_editor_help<T: PixelTarget>(d: &Desktop, t: &mut T) {
         r.origin.x.0.saturating_add(18),
         r.origin.y.0.saturating_add(r.h.0.saturating_sub(26)),
         "按 Esc 或点击任意位置关闭",
-        ED_FG_SUBTLE,
+        edpal(d).fg_subtle,
         1,
     );
 }
@@ -16037,7 +16637,7 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
             t,
             r,
             if is_editor {
-                argb(0xFF, 0xFF_FF_FF)
+                edpal(d).popup
             } else {
                 argb(0xE8, 0x20_2020)
             },
@@ -16047,7 +16647,7 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
             0x66,
         );
         if is_editor {
-            stroke_round(t, r, 8, 1, ED_BORDER_STRONG, false);
+            stroke_round(t, r, 8, 1, edpal(d).border_strong, false);
         }
         let items = d.ctx_items();
         let is_icon = d.ctx.target == CTX_TARGET_ICON;
@@ -16067,10 +16667,13 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
             } else {
                 true
             };
-            let hov = d.hover_is(ir) && enabled;
+            let active_parent = d.ctx.target == CTX_TARGET_DESKTOP
+                && d.ctx.sub != 0
+                && crate::desktop_sub_parent(i) == Some(d.ctx.sub);
+            let hov = enabled && (d.hover_is(ir) || active_parent);
             if hov {
                 if is_editor {
-                    fill_round(t, ir, 4, argb(0xFF, 0xE2_E8_F2));
+                    fill_round(t, ir, 4, edpal(d).menu_hover_bg);
                 } else {
                     blend_round(t, ir, 4, C_FLUENT_HOVER);
                 }
@@ -16078,9 +16681,9 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
             let danger = is_icon && i == 3;
             let col = if is_editor {
                 if enabled {
-                    ED_FG_STRONG
+                    edpal(d).fg_strong
                 } else {
-                    ED_FG_SUBTLE
+                    edpal(d).fg_subtle
                 }
             } else if is_term {
                 if enabled {
@@ -16178,7 +16781,7 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
                 };
                 if !sc.is_empty() {
                     let sc_col = if is_editor {
-                        if enabled { ED_FG_MUTED } else { ED_FG_SUBTLE }
+                        if enabled { edpal(d).fg_muted } else { edpal(d).fg_subtle }
                     } else if enabled {
                         argb(0x99, T_GLASS_INK)
                     } else {
@@ -16225,6 +16828,8 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
         } else if is_icon {
             &[84]
         } else if d.ctx.target >= 0 {
+            &[]
+        } else if d.ctx.target == CTX_TARGET_DESKTOP {
             &[]
         } else {
             &[56, 121, 186, 251]
@@ -16288,6 +16893,88 @@ fn paint_context_menu<T: PixelTarget>(d: &Desktop, t: &mut T) {
                     argb(0xFF, 0xE4_E7_EC),
                 );
                 k += 1;
+            }
+        }
+        if d.ctx.target == CTX_TARGET_DESKTOP {
+            // 桌面菜单 3 条分隔：刷新后 / 新建文本文档后 / 终端后。
+            let mut k = 0usize;
+            while k < crate::DESKTOP_CTX_SEPS.len() {
+                let sy = 6
+                    + (crate::DESKTOP_CTX_SEPS[k] as u16 + 1) * crate::CTX_ROW_H
+                    + k as u16 * crate::CTX_SEP_H;
+                let y = r.origin.y.0 + sy + 4;
+                blend_rect(
+                    t,
+                    rect(r.origin.x.0 + 10, y, r.w.0.saturating_sub(20), 1),
+                    argb(0x24, 0xFFFFFF),
+                );
+                k += 1;
+            }
+        }
+        // 桌面右键二级 flyout：查看（图标大小）/ 排序方式（排序键），当前项打勾。
+        let sub = d.ctx.sub;
+        if d.ctx.target == CTX_TARGET_DESKTOP && sub != 0 {
+            let fr = d.ctx_flyout_rect();
+            if fr.w.0 != 0 && fr.h.0 != 0 {
+                glass_panel_ex(
+                    t,
+                    fr,
+                    argb(0xE8, 0x20_2020),
+                    8,
+                    MENU_SHADOW_SPREAD,
+                    MENU_SHADOW_OFFSET_Y,
+                    0x66,
+                );
+                let labels = crate::desktop_sub_labels(sub);
+                let mut j = 0usize;
+                while j < labels.len() {
+                    let ir = d.ctx_sub_item_rect(j);
+                    if d.hover_is(ir) {
+                        blend_round(t, ir, 4, C_FLUENT_HOVER);
+                    }
+                    let checked = match sub {
+                        crate::DESK_SUB_VIEW => match j {
+                            0..=2 => d.icon_size.index() as usize == j,
+                            3 => d.auto_arrange_icons,
+                            4 => d.align_icons_to_grid,
+                            5 => d.show_desktop_icons,
+                            _ => false,
+                        },
+                        crate::DESK_SUB_SORT => d.sort_key.index() as usize == j,
+                        _ => false,
+                    };
+                    if checked {
+                        draw_icon(
+                            t,
+                            rect(ir.origin.x.0 + 10, ir.origin.y.0 + 8, 12, 12),
+                            Icon::Check,
+                            accent_rgb(d.accent),
+                            false,
+                        );
+                    }
+                    draw_text(
+                        t,
+                        ir.origin.x.0 + 28,
+                        text_vcenter_y(ir.origin.y.0, ir.h.0, labels[j]),
+                        labels[j],
+                        C_GLASS_INK,
+                        1,
+                    );
+                    j += 1;
+                }
+                let seps = crate::desktop_sub_seps(sub);
+                let mut k = 0usize;
+                while k < seps.len() {
+                    let sy = 6
+                        + (seps[k] as u16 + 1) * crate::CTX_ROW_H
+                        + k as u16 * crate::CTX_SEP_H;
+                    blend_rect(
+                        t,
+                        rect(fr.origin.x.0 + 10, fr.origin.y.0 + sy + 4, fr.w.0.saturating_sub(20), 1),
+                        argb(0x24, 0xFF_FFFF),
+                    );
+                    k += 1;
+                }
             }
         }
     }
@@ -17192,17 +17879,17 @@ mod tests {
         };
         for tok in [TOK_COMMENT, TOK_DOC, TOK_ANNOTATION] {
             for (sname, bg) in [("ED_ISLAND", ED_ISLAND), ("ED_ACTIVE_LINE", ED_ACTIVE_LINE), ("ED_ELEV", ED_ELEV)] {
-                let ratio = contrast(ed_syn_color(tok), bg);
+                let ratio = contrast(ed_syn_color(tok, ED_LIGHT), bg);
                 assert!(ratio >= 4.5, "语法色 tok={tok} on {sname} 仅 {ratio:.2}:1");
             }
         }
         for tok in [TOK_KEYWORD, TOK_STRING, TOK_NUMBER] {
-            let ratio = contrast(ed_syn_color(tok), ED_ISLAND);
+            let ratio = contrast(ed_syn_color(tok, ED_LIGHT), ED_ISLAND);
             assert!(ratio >= 4.5, "语法色 tok={tok} 仅 {ratio:.2}:1");
         }
         // 语言徽标色（JS / Plain 原值偏低）在白底 ≥ 4.5。
         for lang in [aui_editor::Lang::JavaScript, aui_editor::Lang::Plain] {
-            let ratio = contrast(ed_lang_color(lang), ED_ISLAND);
+            let ratio = contrast(ed_lang_color(lang, false), ED_ISLAND);
             assert!(ratio >= 4.5, "语言徽标 {lang:?} 仅 {ratio:.2}:1");
         }
     }

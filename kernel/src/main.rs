@@ -4361,10 +4361,17 @@ fn desktop_ui_loop() -> bool {
             last_ptr = (mx, my);
             last_left = left;
         }
+        // 鼠标点击松开当拍补一次非按下指针移动：同帧内完成按下+松开时，
+        // 避免图标拖动候选/窗口拖动因错过抬起沿而悬空，并刷新点击后的指针形态。
+        let mut click_handled = false;
         while let Some((cx, cy)) = crate::mouse::take_click() {
             let x = cx.clamp(0, i32::from(w) - 1) as u16;
             let y = cy.clamp(0, i32::from(h) - 1) as u16;
             dirty.merge(desktop.on_click(x, y));
+            click_handled = true;
+        }
+        if click_handled && !left {
+            dirty.merge(desktop.on_pointer_move(px, py, false));
         }
         while let Some((cx, cy)) = crate::mouse::take_right_click() {
             let x = cx.clamp(0, i32::from(w) - 1) as u16;
