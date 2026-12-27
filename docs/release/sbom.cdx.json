@@ -268,6 +268,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/aui-security@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aui-security",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aui-shell@0.0.0",
       "externalReferences": [
         {
@@ -2005,7 +2024,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:34fb2b27-cab6-54f0-ac4f-2f16a618d588",
+  "serialNumber": "urn:uuid:99d2403e-3874-5e8e-83fe-16e9312c41d8",
   "specVersion": "1.6",
   "version": 1
 }

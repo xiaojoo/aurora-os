@@ -2007,11 +2007,11 @@ static BOOT_STACK_HI: AtomicU64 = AtomicU64::new(0);
 /// 失败时**不换栈**，继续用 `.bss` 那条并打一行 warn：
 /// 启动路径上宁可少一层保护，也不能因为一条加固措施起不来。
 pub fn relocate_to_guarded_stack(cont: extern "C" fn(usize) -> !) -> ! {
-    // 32 页 = 128 KiB：`desktop-ui` 在 debug 下把 `Desktop` 整值放栈上，
-    // 实测 `desktop_ui_loop` 栈帧 0x10588（≈66,952 B，含 ADR-829 放大的任务监视器状态），
-    // 再叠一层绘制调用链就会击穿 16 页（64 KiB）踩进 guard 页（`#DF`，ADR-814 实拍）。
-    // 第一页是 guard（不映射），所以整段 VA 要 33 页。
-    const PAGES: usize = 32;
+    // 64 页 = 256 KiB：`desktop-ui` 在 debug 下把 `Desktop` 整值放栈上。
+    // 历史 32 页（128 KiB）只够音乐并入前的构造峰值；并入安全中心后实测在 `pages=32` 启动栈上
+    // 出现 #DF（`cr2` 落在下方未映射 guard 页内，`rsp` 同步下穿 guard），故扩到 64 页保留余量。
+    // 第一页是 guard（不映射），所以整段 VA 要 65 页。
+    const PAGES: usize = 64;
     if let Some((lo, hi)) = build_guarded_boot_stack(PAGES) {
         // `guard_mapped` 是本片唯一的自证：guard 页没进页表 ⇒ 踩到它必然 `#PF`，
         // 这是分页硬件的保证，不需要真去踩一次。`body_mapped` 是反证 ——

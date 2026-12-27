@@ -137,6 +137,12 @@ crate.aui-qalc = "aui-qalc"
 # aui-desktop 用默认开启的 `music` feature 可插拔接入（关掉后启动器 tile 9 不打开，正文退化纯底色）。
 # 播放为会话内模拟状态：不接内核声卡、不落盘、封面程序化绘制。
 crate.aui-music = "aui-music"
+# **ADR-881**：参考 Cisco-Talos/ClamAV 概念重做的安全中心（独立文件夹 crates/aui-security，no_std、零堆、零 unsafe，只依赖 aui-core）。
+# 总览/病毒扫描/隔离区/特征库更新/防护日志/安全设置六页状态机 + ClamAV 红深色侧栏界面；
+# aui-desktop 用默认开启的 `security` feature 可插拔接入（关掉后启动器 tile 14 不打开），
+# 并与软件中心 `aui-store` 运行期联动卸载/重装（卸载关窗清空状态，重装以全新初始状态打开）。
+# 本地签名引擎原型：不集成 libclamav、不联网更新、不扫真实磁盘字节，仅演示内置无害测试样本。
+crate.aui-security = "aui-security"
 crate.aurora-user-auicalc = "aurora-user-auicalc"
 # **ADR-529**：用户态堆的端到端探针。登记 `global_allocator`、
 # 真的 `mmap`、真的 `MiniVec::push`。与其它 `aurora-user-*` 同形，不进宿主 `cargo test`。

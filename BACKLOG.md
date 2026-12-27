@@ -44204,3 +44204,15 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
   2. Miri 的 `host-aurorafs` 与 `aui-desktop` 全量跑完未验证（600s 截断）；`host-dyntable` 的 strict-provenance 口径未通过（仅非 strict 补充通过）；CI 无逐包超时口径的完整 Miri 本轮未整体通过。
   3. 真机（M7）、生产钥匙与生产拒启、真实掉电/更新中断、三云 72h 等历史 `blocked-external` 项不在本轮范围内，保持原状态。
   4. **并行 ADR 编号冲突风险**：`H:/aurora-os-c2` 有他人未提交草稿 `ADR-879-阶段C第十片-Core文件的ELF64构图与写卷.md`，与本分支 `ADR-879-阶段C第十片-Core文件的ELF64生成与CLD_DUMPED.md` 同占 `ADR-879`。合流时后合入方需把其中一个改为下一个空闲 ADR 号，同步交叉引用并运行 `tools/gen_adr_index.py` 与 `aurora.py check`。
+
+
+## 安全中心 aui-security 与软件中心卸载重装整理入库（ADR-881，2026-12-28）
+
+- 来源与取舍：原并行脏工作区 `H:/aurora-os`（旧基线 `7d247e37`）混有平行音乐稿、安全中心稿、桌面右键二级菜单稿、编辑器主题稿和旧暂存信号稿五组未提交工作。经使用者拍板，只把**安全中心组**（`crates/aui-security` 新 crate、`tests_security.rs`、`aui-store` 卸载联动、`aui-desktop` 中安全相关方法与 `match` 臂）在基于最新 `main`（`bf5fcc4b`）的干净 worktree `H:/aurora-os-sec` 按锚点移植，其余平行稿、旧信号稿、`.tools` 下的 `iso838-root`/`pylib` 垃圾和乱码 `.ppm` 截图一律不带入（`.tools` 临时垃圾已按使用者批准清理）。本地 `H:/aurora-os` 未选中源文件保留备查。
+- 编号避让：原草稿自占 `ADR-872`，与上游已合入的信号片 ADR-872 撞号，统一改号为 **ADR-881**（`docs/adr/ADR-881-参考ClamAV重做独立可插拔安全中心aui-security与软件中心运行期卸载重装.md`），代码/测试/`crates.toml` 内引用同步改号并跑 `gen_adr_index.py`。
+- 实测发现并修复的栈容量问题：保留 `main` 原 32 页（128 KiB）引导 guard 栈时，`desktop-ui` 在 KVM 下启动即 `unexpected #DF`（`cr2=0xffff80002041c5e8` 落在下方 guard 页内，栈数据区 `[0xffff80002041d000..0x…3d000)` 下穿）；原因是 `Desktop::new` 并入音乐与安全中心后构造栈峰值超过 128 KiB。将 `mm.rs::relocate_to_guarded_stack` 的 `PAGES` 改为 **64**（256 KiB，1 页 guard 不变，VA 65 页）后复测：`pages=64` 启动成功，串口打出 `desktop-ui: ready 事件循环进入（PS/2 键鼠 + 脏矩形重绘）`，`#DF`/panic **零条**（60s 到点 HANG 为桌面交互循环常驻的正常形态）；默认档 ktests **115/115 PASS(33)**（内核 ELF sha `147512591794…`）。
+- 验证读数（WSL2 Linux，`rust-toolchain` 1.99.1 + KVM）：
+  - `cargo test --locked --no-fail-fast -p aui-security -p aui-store -p aui-desktop`：`rc=0`，`aui-desktop` **219 passed / 0 failed**（含 `tests_security` 安全中心 4 条桌面验收）、`aui-security` **22 passed / 0 failed**、`aui-store` **22 passed / 0 failed**；`cargo check -p aui-desktop --no-default-features` 与 `--no-default-features --features security`（不带 store）均 `rc=0` 且消除常量死代码告警。
+  - Miri（`MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test --locked -p aui-security`）：**22 passed / 0 failed**（`rc=0`）；CI `s1.yml` 的 `cargo test` 与 Miri 包清单、`crates.toml` 均已同步加 `aui-security`。
+  - 官方 `aurora.do_check`（含 `check-assembly-fresh`、`check-crates`、`check-unsafe`、`check-sbom`、`check-baseline-packages`、`check-nofloat` 等 56 道）：**56/56 通过（`rc=0`）**，`nofloat` 逐函数 1067 个命中不变（4 命中、1 豁免）。`docs/BASELINE.md` `host_tests` 由 1683 更新为 **1711**（`--list` 机器精确计数，包数 34→**35**），`baseline-snapshot.json` 用官方 `--write` 重生成且 `--check` 通过；SBOM 三件套官方生成/转换且 `check_sbom`/`check_sbom_formats` 均返回 `[]`。
+  - 未做/未验证：本轮未跑完整 130 行 `aurora.py test` 判定表（移植只触及桌面/商店/AUI 宿主 crate 与引导栈页数，已实测默认 ktests、桌面启动与 56 道门禁）；真机桌面点击验收未跑。安全中心仍是 ClamAV 概念原型（不接 libclamav、不扫真实磁盘字节、不联网更新特征库），已在 ADR 与界面声明，不夸大能力。

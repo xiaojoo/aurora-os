@@ -50,6 +50,8 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             "aui-qalc",
             # ADR-871：RustMusic 风格音乐播放器包 `aui-music`（27 条模型/UI 用例）。
             "aui-music",
+            # ADR-881：ClamAV 风格安全中心包 `aui-security`（22 条模型/UI 用例）。
+            "aui-security",
 
             # ADR-879：C10 Core ELF64 构图与 C11 信号 ABI 纯值层宿主测试。
             "host-sigcore", "aurora-user-runtime")

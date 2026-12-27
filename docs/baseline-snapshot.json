@@ -19,7 +19,7 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-27T10:06:05.065784+00:00",
+  "generated_at": "2026-12-27T15:57:40.558962+00:00",
   "host_tests": {
     "by_crate": {
       "aui-app": 11,
@@ -27,7 +27,7 @@
       "aui-calendar": 28,
       "aui-compositor": 53,
       "aui-core": 112,
-      "aui-desktop": 214,
+      "aui-desktop": 219,
       "aui-editor": 36,
       "aui-host": 26,
       "aui-ime": 13,
@@ -35,8 +35,9 @@
       "aui-music": 27,
       "aui-qalc": 30,
       "aui-render": 61,
+      "aui-security": 22,
       "aui-shell": 32,
-      "aui-store": 21,
+      "aui-store": 22,
       "aui-text": 68,
       "aui-widgets": 94,
       "aurora-shell-core": 30,
@@ -58,10 +59,10 @@
       "host-svc-unit": 49,
       "host-tcp": 133
     },
-    "count": 1683,
+    "count": 1711,
     "ignored": 0,
     "minimum": 300,
-    "names_sha256": "d8a6291197fa489145a672e358b2d524ce1b6d8aa91787365e5e35cde94ee4db"
+    "names_sha256": "56f0cfa811e099c75277bc695434e91f738e2879b184ca9d9df473ccac562179"
   },
   "miri": {
     "nightly": "nightly",
@@ -99,17 +100,18 @@
       "aui-calendar",
       "aui-qalc",
       "aui-music",
+      "aui-security",
       "host-sigcore",
       "aurora-user-runtime"
     ]
   },
   "schema_version": 1,
-  "source_commit": "f8d8d00d8aafa2349c947cd79d942dcd104eec29",
+  "source_commit": "73713bd92233d71548361e310cccae0d93fe0503",
   "toolchain": {
     "cargo": "1.99.1"
   },
   "workspace": {
     "external_packages": 48,
-    "workspace_members": 53
+    "workspace_members": 54
   }
 }

@@ -44,6 +44,8 @@ mod tests_store;
 mod tests_calendar;
 #[cfg(all(test, feature = "qalc"))]
 mod tests_qalc;
+#[cfg(all(test, feature = "security", feature = "store"))]
+mod tests_security;
 #[cfg(all(test, feature = "music"))]
 mod tests_music;
 
@@ -310,7 +312,7 @@ pub const FILES_SIDEBAR_W: u16 = 240;
 /// 设置页侧栏宽。
 pub const SETTINGS_SIDEBAR_W: u16 = 268;
 /// 应用总数。
-pub const APP_COUNT: usize = 12;
+pub const APP_COUNT: usize = 13;
 
 /// 构造一个矩形。
 pub const fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
@@ -601,6 +603,9 @@ impl<T: PixelTarget> PixelTarget for ClipTarget<'_, T> {
 // 应用与窗口
 // ---------------------------------------------------------------------------
 
+#[cfg(all(feature = "security", feature = "store"))]
+const SECURITY_APP_NAME: &str = "安全中心";
+
 /// 桌面内置应用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -629,6 +634,8 @@ pub enum App {
     Calendar = 10,
     /// 音乐（独立可选应用包 `aui-music`，ADR-870）。
     Music = 11,
+    /// 安全中心（独立可选应用包 `aui-security`，ADR-881；可由软件中心运行期卸载/重装）。
+    Security = 12,
 }
 
 impl App {
@@ -646,6 +653,7 @@ impl App {
         App::Store,
         App::Calendar,
         App::Music,
+        App::Security,
     ];
 
     /// 0..10 下标。
@@ -668,6 +676,7 @@ impl App {
             9 => Some(App::Store),
             10 => Some(App::Calendar),
             11 => Some(App::Music),
+            12 => Some(App::Security),
             _ => None,
         }
     }
@@ -687,6 +696,7 @@ impl App {
             App::Store => "软件中心",
             App::Calendar => "日历",
             App::Music => "音乐",
+            App::Security => "安全中心",
         }
     }
 }
@@ -1215,6 +1225,8 @@ pub const fn launcher_app(i: usize) -> Option<App> {
         7 => Some(App::Calculator),
         #[cfg(feature = "store")]
         13 => Some(App::Store),
+        #[cfg(feature = "security")]
+        14 => Some(App::Security),
         #[cfg(feature = "calendar")]
         8 => Some(App::Calendar),
         #[cfg(feature = "music")]
@@ -1532,6 +1544,15 @@ pub struct Desktop {
     /// 音乐播放器上一拍进度推进的毫秒时间戳。
     #[cfg(feature = "music")]
     music_tick_ms: u64,
+    /// 安全中心状态（独立可选应用包 `aui-security`，ADR-881）。
+    #[cfg(feature = "security")]
+    pub(crate) security: aui_security::Security,
+    /// 安全中心上一次进度推进的毫秒时间戳。
+    #[cfg(feature = "security")]
+    security_tick_ms: u64,
+    /// 上一次同步到的「安全中心已安装」状态，用于检测软件中心卸载/重装切换。
+    #[cfg(feature = "security")]
+    security_present: bool,
     /// 监视器向内核发出的待处理动作（ADR-829；由主循环 `take_monitor_action` 消费）。
     monitor_action: Option<MonitorAction>,
     /// 是否正在拖动文件视图缩放滑块。
@@ -1912,6 +1933,7 @@ impl Desktop {
             rect(250, 110, 780, 480), // Store（host-ui 780×480）
             rect(120, 70, 1040, 680), // Calendar（DayFlow 布局，ADR-863）
             rect(40, 40, 1200, 660),  // Music（RustMusic 风格，ADR-870）
+            rect(90, 54, 1100, 660),  // Security（ClamAV 风格安全中心，ADR-881）
         ];
         let mut i = 0usize;
         while i < APP_COUNT {
@@ -1989,6 +2011,12 @@ impl Desktop {
             music: aui_music::Music::new(),
             #[cfg(feature = "music")]
             music_tick_ms: 0,
+            #[cfg(feature = "security")]
+            security: aui_security::Security::new(),
+            #[cfg(feature = "security")]
+            security_tick_ms: 0,
+            #[cfg(feature = "security")]
+            security_present: false,
             monitor_action: None,
             files_zoom_drag: false,
             editor: EditorState::EMPTY,
@@ -2063,6 +2091,10 @@ impl Desktop {
         desktop.files.open(FileDir::Documents);
         desktop.editor.load_text(TODO_INIT);
         desktop.editor.page_rows = desktop.editor_visible();
+        #[cfg(feature = "security")]
+        {
+            desktop.security_present = desktop.security_installed();
+        }
         desktop
     }
 
@@ -2492,6 +2524,7 @@ impl Desktop {
             App::Store => (640, 360),
             App::Calendar => (860, 600),
             App::Music => (760, 560),
+            App::Security => (860, 600),
         };
         (w.min(area.w.0), h.min(area.h.0))
     }
@@ -8451,6 +8484,16 @@ App::Monitor => {
                     let _ = (x, y);
                     return None;
                 }
+                #[cfg(feature = "security")]
+                App::Security => {
+                    let c = self.content_rect(App::Security);
+                    return self.security.hover_rect(c, x, y);
+                }
+                #[cfg(not(feature = "security"))]
+                App::Security => {
+                    let _ = (x, y);
+                    return None;
+                }
                 App::Photos => {
                     let mut i = 0usize;
                     while i < 8 {
@@ -9960,6 +10003,13 @@ App::Monitor => {
                     return Update::one(self.content_rect(App::Music));
                 }
             }
+            #[cfg(feature = "security")]
+            App::Security => {
+                let c = self.content_rect(App::Security);
+                if self.security.wheel(c, -delta) {
+                    return Update::one(c);
+                }
+            }
             _ => {}
         }
         Update::none()
@@ -10000,6 +10050,10 @@ App::Monitor => {
             #[cfg(feature = "music")]
             if self.focus == App::Music.index() as i8 && self.music.key(0x1B) {
                 return Update::one(self.content_rect(App::Music));
+            }
+            #[cfg(feature = "security")]
+            if self.focus == App::Security.index() as i8 && self.security.key(0x1B) {
+                return Update::one(self.content_rect(App::Security));
             }
             if self.settings_ui.dd.open {
                 self.settings_ui.dd.open = false;
@@ -10302,6 +10356,20 @@ App::Monitor => {
             };
             return if changed { Update::one(c) } else { Update::none() };
         }
+        #[cfg(feature = "security")]
+        if app == App::Security {
+            let c = self.content_rect(App::Security);
+            let code = k & !(aui_editor::UI_SHIFT | aui_editor::UI_CTRL);
+            let delta: i32 = match code {
+                aui_editor::UI_UP | aui_editor::UI_PAGE_UP => -1,
+                aui_editor::UI_DOWN | aui_editor::UI_PAGE_DOWN => 1,
+                _ => 0,
+            };
+            if delta != 0 && self.security.wheel(c, delta) {
+                return Update::one(c);
+            }
+            return Update::none();
+        }
         if app == App::Photos {
             let code = k & !(aui_editor::UI_SHIFT | aui_editor::UI_CTRL);
             return match code {
@@ -10491,6 +10559,38 @@ App::Monitor => {
                 self.music_tick_ms = 0;
             }
         }
+        // 软件中心可能在本拍完成安全中心的卸载/安装：同步关闭窗口或恢复可打开状态。
+        #[cfg(feature = "security")]
+        {
+            let su = self.sync_security_install();
+            if !su.is_empty() {
+                u.merge(su);
+            }
+        }
+        // ADR-881：安全中心在窗口可见时按真实经过毫秒推进扫描/更新进度。
+        #[cfg(feature = "security")]
+        {
+            let idx = App::Security.index();
+            let visible = self.wins[idx].open && !self.wins[idx].minimized;
+            if visible {
+                match now_ms {
+                    Some(now) => {
+                        if self.security_tick_ms == 0 {
+                            self.security_tick_ms = now;
+                        } else {
+                            let dt = now.saturating_sub(self.security_tick_ms).min(250) as u32;
+                            self.security_tick_ms = now;
+                            if dt > 0 && self.security.tick(dt) {
+                                u.push(self.content_rect(App::Security));
+                            }
+                        }
+                    }
+                    None => self.security_tick_ms = 0,
+                }
+            } else {
+                self.security_tick_ms = 0;
+            }
+        }
         // 图片查看器尺寸缓动（180ms ease-out）：运行中每拍重绘内容区，结束再补一帧收尾。
         if self.photo_anim.is_some() {
             let pi = App::Photos.index();
@@ -10560,6 +10660,11 @@ App::Monitor => {
     }
 
     fn open_app(&mut self, app: App) -> Update {
+        // 运行期卸载后的安全中心不再可打开：启动器入口或外部调用改开软件中心去安装。
+        #[cfg(feature = "security")]
+        if app == App::Security && !self.security_installed() {
+            return self.open_app(App::Store);
+        }
         let mut u = Update::none();
         let old_focus = self.focus;
         if old_focus >= 0 && old_focus != app.index() as i8 {
@@ -11706,6 +11811,7 @@ App::Monitor => {
             App::Settings => self.settings_click(x, y),
             App::Calculator => self.calc_app_click(x, y),
             App::Music => self.music_app_click(x, y),
+            App::Security => self.security_app_click(x, y),
             App::Photos => self.photos_app_click(x, y),
             App::Terminal => self.term_app_click(x, y),
             _ => Update::none(),
@@ -11713,6 +11819,54 @@ App::Monitor => {
     }
 
     /// 软件中心正文点击（ADR-862）：点击命中交给独立 crate 的 `Store::click`。
+/// 安全中心当前是否已安装：接入 `aui-store` 时读软件中心运行期状态，
+    /// 未接入软件中心时视为恒可用。
+    #[cfg(feature = "security")]
+    fn security_installed(&self) -> bool {
+        #[cfg(feature = "store")]
+        {
+            self.store.is_installed(SECURITY_APP_NAME)
+        }
+        #[cfg(not(feature = "store"))]
+        {
+            true
+        }
+    }
+
+/// 同步软件中心对安全中心的卸载/重装：由已安装变为未安装时关闭安全中心窗口
+    /// 并清空其全部会话状态（下次重装后打开是全新初始状态）；安装完成只恢复可打开。
+    #[cfg(feature = "security")]
+    fn sync_security_install(&mut self) -> Update {
+        let installed = self.security_installed();
+        if installed == self.security_present {
+            return Update::none();
+        }
+        self.security_present = installed;
+        if installed {
+            return Update::none();
+        }
+        let u = self.close_app(App::Security);
+        self.security = aui_security::Security::new();
+        self.security_tick_ms = self.now_ms.unwrap_or(0);
+        u
+    }
+
+/// 安全中心正文点击（ADR-881）：命中交给独立 crate `aui-security` 的 `Security::click`。
+    #[cfg(feature = "security")]
+    fn security_app_click(&mut self, x: u16, y: u16) -> Update {
+        let c = self.content_rect(App::Security);
+        if self.security.click(c, x, y) {
+            return Update::one(c);
+        }
+        Update::none()
+    }
+
+#[cfg(not(feature = "security"))]
+    fn security_app_click(&mut self, x: u16, y: u16) -> Update {
+        let _ = (x, y);
+        Update::none()
+    }
+
     #[cfg(feature = "store")]
     fn store_app_click(&mut self, x: u16, y: u16) -> Update {
         let c = self.content_rect(App::Store);
@@ -11721,7 +11875,11 @@ App::Monitor => {
             if self.store.busy() && !was_busy {
                 self.store_tick_ms = self.now_ms.unwrap_or(0);
             }
-            return Update::one(c);
+            let mut u = Update::one(c);
+            // 点击「卸载」可能让安全中心立即变为未安装：同一次点击内关闭窗口并清空状态。
+            #[cfg(feature = "security")]
+            u.merge(self.sync_security_install());
+            return u;
         }
         Update::none()
     }

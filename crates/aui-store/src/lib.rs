@@ -196,11 +196,11 @@ impl Store {
                 ),
                 app(
                     "安全中心",
-                    "系统内置 · 0.9.3",
+                    "社区软件 · 1.0.0",
                     StoreIcon::Shield,
-                    1,
-                    AppState::UpdateAvailable,
-                    true,
+                    2,
+                    AppState::Installed,
+                    false,
                 ),
                 app(
                     "图片",
@@ -448,6 +448,19 @@ impl Store {
         self.apps.iter().any(|a| a.state.busy())
     }
 
+    /// 按名称查询软件当前是否处于已安装状态（含待更新/更新中；不含安装中/未安装）。
+    ///
+    /// 桌面用它在软件中心卸载/重装独立应用（如安全中心）后同步窗口与状态。
+    pub fn is_installed(&self, name: &str) -> bool {
+        self.apps.iter().any(|a| {
+            a.name == name
+                && matches!(
+                    a.state,
+                    AppState::Installed | AppState::UpdateAvailable | AppState::Updating
+                )
+        })
+    }
+
     /// 点击软件卡片按钮：安装 / 更新 / 卸载。
     ///
     /// 规则与主流软件管理一致：
@@ -652,12 +665,23 @@ mod tests {
         assert_eq!(s.category(), 0);
         assert_eq!(s.apps().len(), STORE_APP_COUNT);
         assert_eq!(names(&s), std::vec!["音乐", "图片", "代码编辑器", "调试器"]);
-        assert_eq!(s.update_count(), 2);
+        assert_eq!(s.update_count(), 1);
         assert!(!s.busy());
         assert_eq!(s.apps()[0].name, "终端");
         assert_eq!(s.apps()[0].detail, "系统内置 · 1.0.3");
         assert_eq!(s.apps()[0].icon, StoreIcon::Terminal);
         assert!(s.apps()[0].system);
+        // 安全中心：社区软件、可卸载、初始已安装。
+        assert_eq!(s.apps()[5].name, "安全中心");
+        assert_eq!(s.apps()[5].detail, "社区软件 · 1.0.0");
+        assert_eq!(s.apps()[5].icon, StoreIcon::Shield);
+        assert_eq!(s.apps()[5].category, 2);
+        assert_eq!(s.apps()[5].state, AppState::Installed);
+        assert!(!s.apps()[5].system);
+        assert!(s.is_installed("安全中心"));
+        assert!(s.is_installed("终端"));
+        assert!(!s.is_installed("音乐"));
+        assert!(!s.is_installed("不存在"));
         assert_eq!(s.apps()[9].icon, StoreIcon::Activity);
     }
 
@@ -676,7 +700,7 @@ mod tests {
             std::vec!["终端", "浏览器", "文本编辑", "相机", "安全中心", "磁盘工具"]
         );
         s.set_section(Section::Updates);
-        assert_eq!(names(&s), std::vec!["浏览器", "安全中心"]);
+        assert_eq!(names(&s), std::vec!["浏览器"]);
         s.set_section(Section::All);
         assert_eq!(s.visible_count(), 10);
     }
@@ -690,7 +714,7 @@ mod tests {
         s.set_category(4);
         assert_eq!(names(&s), std::vec!["代码编辑器", "调试器"]);
         s.set_category(2);
-        assert_eq!(names(&s), std::vec!["磁盘工具"]);
+        assert_eq!(names(&s), std::vec!["安全中心", "磁盘工具"]);
         s.set_category(99);
         assert_eq!(s.category(), 4);
     }
@@ -702,7 +726,7 @@ mod tests {
         s.set_query(" 编辑 ");
         assert_eq!(names(&s), std::vec!["文本编辑", "代码编辑器"]);
         s.set_query("0.9.3");
-        assert_eq!(s.visible_count(), 5);
+        assert_eq!(s.visible_count(), 4);
         s.set_query("code");
         assert_eq!(s.visible_count(), 0);
         s.clear_query();
@@ -780,11 +804,13 @@ mod tests {
 
     #[test]
     fn each_community_app_can_be_removed_independently() {
-        let community = [3usize, 6, 8, 9];
+        let community = [3usize, 5, 6, 8, 9];
         let mut s = Store::new();
         s.set_section(Section::All);
         for &idx in &community {
-            assert!(s.act(idx), "{} 应可安装", s.apps()[idx].name);
+            if s.apps()[idx].state == AppState::NotInstalled {
+                assert!(s.act(idx), "{} 应可安装", s.apps()[idx].name);
+            }
             while s.apps()[idx].state != AppState::Installed {
                 s.tick();
             }
@@ -794,26 +820,65 @@ mod tests {
                 s.apps().iter().map(|a| a.state).collect();
             assert!(s.act(idx), "{} 应可卸载", s.apps()[idx].name);
             assert_eq!(s.apps()[idx].state, AppState::NotInstalled);
+            assert!(!s.is_installed(s.apps()[idx].name));
             for (other, state) in before.iter().enumerate() {
                 if other != idx {
                     assert_eq!(s.apps()[other].state, *state);
                 }
             }
         }
+        // 逐一重装后 is_installed 恢复。
+        for &idx in &community {
+            assert!(s.act(idx), "{} 应可重装", s.apps()[idx].name);
+            assert!(!s.is_installed(s.apps()[idx].name), "安装中不算已安装");
+            while s.apps()[idx].state != AppState::Installed {
+                s.tick();
+            }
+            assert!(s.is_installed(s.apps()[idx].name));
+        }
+    }
+
+    #[test]
+    fn security_center_uninstall_and_reinstall_roundtrip() {
+        let mut s = Store::new();
+        s.set_section(Section::All);
+        let idx = 5usize;
+        assert_eq!(s.apps()[idx].name, "安全中心");
+        assert!(s.apps()[idx].state == AppState::Installed && !s.apps()[idx].system);
+        assert!(s.is_installed("安全中心"));
+        // 已安装且非系统内置：点一次直接卸载。
+        assert!(s.act(idx));
+        assert_eq!(s.apps()[idx].state, AppState::NotInstalled);
+        assert_eq!(s.apps()[idx].progress, 0);
+        assert!(!s.is_installed("安全中心"));
+        // 再点进入安装中，安装中不可重复点击。
+        assert!(s.act(idx));
+        assert_eq!(s.apps()[idx].state, AppState::Installing);
+        assert!(!s.is_installed("安全中心"));
+        assert!(!s.act(idx));
+        let mut guard = 0;
+        while s.apps()[idx].state == AppState::Installing && guard < 100 {
+            s.tick();
+            guard += 1;
+        }
+        assert_eq!(s.apps()[idx].state, AppState::Installed);
+        assert!(s.is_installed("安全中心"));
+        // 其它条目不受影响。
+        assert!(s.apps()[0].system && s.apps()[0].state == AppState::Installed);
     }
 
     #[test]
     fn update_and_update_all_advance_independently() {
         let mut s = Store::new();
         s.set_section(Section::Updates);
-        assert_eq!(s.update_count(), 2);
+        assert_eq!(s.update_count(), 1);
         assert!(s.update_all());
         assert_eq!(s.apps()[1].state, AppState::Updating);
-        assert_eq!(s.apps()[5].state, AppState::Updating);
+        assert_eq!(s.apps()[5].state, AppState::Installed);
         s.tick();
-        // 1 的步长 32，5 的步长 40：各自推进
+        // 1 的步长 32，安全中心不再属于待更新条目
         assert_eq!(s.apps()[1].progress, 32);
-        assert_eq!(s.apps()[5].progress, 40);
+        assert_eq!(s.apps()[5].progress, 0);
         for _ in 0..60 {
             s.tick();
         }

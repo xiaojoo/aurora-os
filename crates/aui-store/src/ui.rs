@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(l.hit_test(&s, x, y), Some(Hit::UpdateAll));
         assert!(s.click(c, x, y));
         assert_eq!(s.apps()[1].state, AppState::Updating);
-        assert_eq!(s.apps()[5].state, AppState::Updating);
+        assert_eq!(s.apps()[5].state, AppState::Installed);
         let l2 = Layout::new(&s, c);
         assert!(l2.update_all.is_some(), "更新中仍保留全部更新按钮");
         s.set_section(Section::Installed);
@@ -1122,8 +1122,8 @@ mod tests {
         );
         // 搜索框、四个侧栏按钮、5 个分类和 4 个卡片按钮都可点
         assert_eq!(rec.clickables.len(), 1 + 4 + 5 + 4);
-        // 角标文字「2」为警示色底上的深色字
-        assert_eq!(rec.text_color("2"), Some(RAIL_BADGE_INK));
+        // 角标文字「1」为警示色底上的深色字
+        assert_eq!(rec.text_color("1"), Some(RAIL_BADGE_INK));
         // 推荐页无动态列表文字应落在视口外
         assert_eq!(rec.gradients, 1);
     }
@@ -1143,16 +1143,23 @@ mod tests {
             4,
             "终端/文本编辑/相机/磁盘工具显示系统内置"
         );
-        assert_eq!(rec.texts.iter().filter(|(_, t, _)| t == "更新").count(), 2);
+        assert_eq!(rec.texts.iter().filter(|(_, t, _)| t == "更新").count(), 1);
+        assert!(rec.has_text("安全中心"));
+        assert!(rec.has_text("社区软件 · 1.0.0"));
+        assert_eq!(
+            rec.texts.iter().filter(|(_, t, _)| t == "卸载").count(),
+            1,
+            "安全中心作为社区软件在已安装区显示卸载"
+        );
 
         s.set_section(Section::Updates);
         let mut rec = Rec::new();
         paint(&mut rec, &s, c, (0, 0), &pal);
         assert!(rec.has_text("全部更新"));
         assert!(rec.has_text("浏览器"));
-        assert!(rec.has_text("安全中心"));
+        assert!(!rec.has_text("安全中心"), "安全中心不再有可更新版本");
 
-        // 安装音乐后「已安装」出现卸载按钮
+        // 安装音乐后「已安装」出现第二个卸载按钮
         s.set_section(Section::All);
         assert!(s.act(3));
         while s.apps()[3].state != AppState::Installed {
@@ -1161,7 +1168,7 @@ mod tests {
         s.set_section(Section::Installed);
         let mut rec = Rec::new();
         paint(&mut rec, &s, c, (0, 0), &pal);
-        assert_eq!(rec.texts.iter().filter(|(_, t, _)| t == "卸载").count(), 1);
+        assert_eq!(rec.texts.iter().filter(|(_, t, _)| t == "卸载").count(), 2);
         assert!(rec.has_text("社区软件 · 2.1.0"));
     }
 
@@ -1209,7 +1216,7 @@ mod tests {
         let (x, y) = center(l.rail_btns[3]);
         let mut rec = Rec::new();
         paint(&mut rec, &s, c, (x, y), &pal);
-        assert!(rec.has_text("更新 (2)"));
+        assert!(rec.has_text("更新 (1)"));
         s.clear_query();
         // 搜索框聚焦且为空时显示占位 + 光标
         s.focus_search();
@@ -1225,12 +1232,11 @@ mod tests {
         let pal = palette();
         s.set_section(Section::Updates);
         assert!(s.act(1));
-        assert!(s.act(5));
         let mut rec = Rec::new();
         paint(&mut rec, &s, c, (0, 0), &pal);
         // 选中项分类「全部」文字用 accent_ink；更新中条目按钮显示「更新中」
         assert_eq!(rec.text_color("全部"), Some(pal.accent_ink));
-        assert_eq!(rec.texts.iter().filter(|(_, t, _)| t == "更新中").count(), 2);
+        assert_eq!(rec.texts.iter().filter(|(_, t, _)| t == "更新中").count(), 1);
         assert_eq!(STORE_CATEGORIES, 5);
     }
 }

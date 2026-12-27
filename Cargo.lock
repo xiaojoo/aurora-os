@@ -59,6 +59,7 @@ dependencies = [
  "aui-music",
  "aui-qalc",
  "aui-render",
+ "aui-security",
  "aui-shell",
  "aui-store",
  "aui-text",
@@ -115,6 +116,13 @@ version = "0.1.0"
 dependencies = [
  "aui-core",
  "aui-text",
+]
+
+[[package]]
+name = "aui-security"
+version = "0.0.0"
+dependencies = [
+ "aui-core",
 ]
 
 [[package]]

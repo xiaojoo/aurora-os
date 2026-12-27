@@ -3412,6 +3412,7 @@ fn paint_window<T: PixelTarget>(d: &Desktop, t: &mut T, app: App) {
         App::Store => paint_store(d, &mut wct),
         App::Calendar => paint_calendar(d, &mut wct),
         App::Music => paint_music(d, &mut wct),
+        App::Security => paint_security(d, &mut wct),
     }
     // 后置绘制 caption 按钮：对所有应用（含自绘顶部栏的 Files）始终可见且可点击。
     paint_caption_buttons(d, &mut wct, app, focused);
@@ -17205,4 +17206,242 @@ mod tests {
             assert!(ratio >= 4.5, "语言徽标 {lang:?} 仅 {ratio:.2}:1");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 安全中心（ADR-881）：独立 crate `aui-security` 的绘制适配器
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "security")]
+fn security_icon_mapped(ic: aui_security::SecurityIcon) -> Icon {
+    match ic {
+        aui_security::SecurityIcon::Shield => Icon::Shield,
+        aui_security::SecurityIcon::Search => Icon::Search,
+        aui_security::SecurityIcon::Activity => Icon::Activity,
+        aui_security::SecurityIcon::Refresh => Icon::Refresh,
+        aui_security::SecurityIcon::FileText => Icon::FileText,
+        aui_security::SecurityIcon::Gear => Icon::Gear,
+        aui_security::SecurityIcon::Folder => Icon::Folder,
+        aui_security::SecurityIcon::Trash => Icon::Trash,
+        aui_security::SecurityIcon::Check => Icon::Check,
+        aui_security::SecurityIcon::Info => Icon::Info,
+    }
+}
+
+#[cfg(feature = "security")]
+fn security_intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.origin.x.0.max(b.origin.x.0);
+    let y0 = a.origin.y.0.max(b.origin.y.0);
+    let x1 = a
+        .origin
+        .x
+        .0
+        .saturating_add(a.w.0)
+        .min(b.origin.x.0.saturating_add(b.w.0));
+    let y1 = a
+        .origin
+        .y
+        .0
+        .saturating_add(a.h.0)
+        .min(b.origin.y.0.saturating_add(b.h.0));
+    if x1 > x0 && y1 > y0 {
+        Some(rect(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "security")]
+fn security_fill<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_rect(t, r, color);
+    } else {
+        blend_rect(t, r, color);
+    }
+}
+
+#[cfg(feature = "security")]
+fn security_fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_round(t, r, rad, color);
+    } else {
+        blend_round(t, r, rad, color);
+    }
+}
+
+#[cfg(feature = "security")]
+#[allow(clippy::too_many_arguments)]
+fn security_text<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    s: &str,
+    color: u32,
+    scale: u16,
+    bold: bool,
+    align: aui_security::TextAlign,
+) {
+    if s.is_empty() || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    let weight = if bold {
+        FontWeight::SemiBold
+    } else {
+        FontWeight::Regular
+    };
+    let tw = text_w_weight(s, scale, weight);
+    let x = match align {
+        aui_security::TextAlign::Left => r.origin.x.0,
+        aui_security::TextAlign::Center => r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0.saturating_sub(tw) / 2),
+        aui_security::TextAlign::Right => r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0.saturating_sub(tw)),
+    };
+    // 按 scale 放大后的墨迹包围盒垂直居中；`text_vcenter_y` 只按 1× 字形量墨迹，
+    // scale=2 的大标题会被放到偏下约 9px，压住下方 16px 副标题（r36 实拍）。
+    let y = if scale > 1 {
+        if let Some((it, ib)) = text_ink_bounds(s) {
+            let sc = scale as u32;
+            let ink_top = it as u32 * sc;
+            let ink_h = ((ib as u32) - (it as u32) + 1) * sc;
+            let centered = r.origin.y.0 as u32 + (r.h.0 as u32).saturating_sub(ink_h) / 2;
+            centered.saturating_sub(ink_top).min(u16::MAX as u32) as u16
+        } else {
+            r.origin
+                .y
+                .0
+                .saturating_add(r.h.0.saturating_sub(16u16.saturating_mul(scale)) / 2)
+        }
+    } else {
+        text_vcenter_y(r.origin.y.0, r.h.0, s)
+    };
+    let max_x = r.origin.x.0.saturating_add(r.w.0);
+    draw_text_clipped_weight(t, x, y, s, color, scale, Some(max_x), weight);
+}
+
+#[cfg(feature = "security")]
+struct SecurityCanvas<'a, 't, T: PixelTarget> {
+    d: &'a Desktop,
+    t: &'t mut T,
+    clip: Option<Rect>,
+}
+
+#[cfg(feature = "security")]
+impl<T: PixelTarget> aui_security::SecurityDraw for SecurityCanvas<'_, '_, T> {
+    fn fill(&mut self, r: Rect, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            security_fill(&mut t, r, color);
+        } else {
+            security_fill(&mut *self.t, r, color);
+        }
+    }
+
+    fn fill_round(&mut self, r: Rect, radius: u16, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            security_fill_round(&mut t, r, radius, color);
+        } else {
+            security_fill_round(&mut *self.t, r, radius, color);
+        }
+    }
+
+    fn stroke_round(&mut self, r: Rect, radius: u16, thickness: u16, color: u32) {
+        let blend = (color >> 24) != 0xFF;
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            stroke_round(&mut t, r, radius, thickness, color, blend);
+        } else {
+            stroke_round(&mut *self.t, r, radius, thickness, color, blend);
+        }
+    }
+
+    fn text(
+        &mut self,
+        r: Rect,
+        s: &str,
+        color: u32,
+        scale: u16,
+        bold: bool,
+        align: aui_security::TextAlign,
+    ) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            security_text(&mut t, r, s, color, scale, bold, align);
+        } else {
+            security_text(&mut *self.t, r, s, color, scale, bold, align);
+        }
+    }
+
+    fn text_width(&self, s: &str, scale: u16, bold: bool) -> u16 {
+        let weight = if bold {
+            FontWeight::SemiBold
+        } else {
+            FontWeight::Regular
+        };
+        text_w_weight(s, scale, weight)
+    }
+
+    fn icon(&mut self, r: Rect, icon: aui_security::SecurityIcon, color: u32) {
+        let ic = security_icon_mapped(icon);
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            draw_icon(&mut t, r, ic, color, false);
+        } else {
+            draw_icon(&mut *self.t, r, ic, color, false);
+        }
+    }
+
+    fn set_clip(&mut self, clip: Rect) {
+        self.clip = Some(clip);
+    }
+
+    fn clear_clip(&mut self) {
+        self.clip = None;
+    }
+
+    fn clickable(&mut self, r: Rect) {
+        let vis = match self.clip {
+            Some(c) => security_intersect(r, c),
+            None => Some(r),
+        };
+        if let Some(r) = vis {
+            self.d.note_window_clickable(App::Security, r);
+        }
+    }
+}
+
+#[cfg(feature = "security")]
+fn paint_security<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Security);
+    let mut canvas = SecurityCanvas {
+        d,
+        t,
+        clip: None,
+    };
+    aui_security::paint(&d.security, &mut canvas, c, Some(d.ptr));
+}
+
+#[cfg(not(feature = "security"))]
+fn paint_security<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Security);
+    fill_rect(t, c, C_BG2);
 }

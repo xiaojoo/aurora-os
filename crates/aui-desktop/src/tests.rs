@@ -172,7 +172,7 @@ fn initial_state_matches_host_ui_defaults() {
     assert_eq!(d.brightness, 70);
     assert_eq!(d.volume, 45);
     assert!(!d.launcher_open && !d.control_open && !d.ctx.open);
-    assert_eq!(APP_COUNT, 12);
+    assert_eq!(APP_COUNT, 13);
     assert_eq!(WALLPAPER_COUNT, 6);
 }
 
