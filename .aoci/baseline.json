@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-21T10:24:18Z",
-  "updated_at": "2026-12-27T15:36:26Z",
+  "updated_at": "2026-12-27T16:02:57Z",
   "files": {
     ".cargo/config.toml": {
       "role": "observe",
@@ -118,9 +118,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "012a8391b98c241b2cb554958288b206fd436266b7e214ac747fc389ad6a222b",
-      "size": 1916,
-      "normalized_sha256": "96e89b634ea6883c40043a83dd04ff1dad1bfd0be913bc3e12c94d4e2079caf5"
+      "sha256": "4574a209e68a4de731c691a26bbe3ab718dc9330d140e4d9185576bf59ddc7c5",
+      "size": 1942,
+      "normalized_sha256": "580b3a29e064b5941ccd97b806dc7d5b1c7af2956feada9c758c2a927703d86e"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -2521,9 +2521,9 @@
     },
     "kernel/src/memory/mm.rs": {
       "role": "index",
-      "sha256": "8cc1981f20169f9bd5394459398ba5291fb8ed018b173b990d3d83e392e0d3c1",
-      "size": 229961,
-      "normalized_sha256": "cc25fd14bd2b1ecc21314e1351d15582060a98556eafe06a73a047d0d7727772"
+      "sha256": "1a6b7d7f2b0de2563af7f6e4ccd99f5b0971204d67c87c62117042f1c264acdd",
+      "size": 229988,
+      "normalized_sha256": "47d47be2735c9de4a90803409a3d6a1acda71ea3f032426d49d9247e190be326"
     },
     "kernel/src/memory/mod.rs": {
       "role": "observe",
