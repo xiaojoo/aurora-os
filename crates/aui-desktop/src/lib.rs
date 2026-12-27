@@ -1526,6 +1526,15 @@ pub(crate) fn editor_scroll_thumb_rect(
     Some(rect(rail.origin.x.0 + 4, rail.origin.y.0 + off as u16, 4, th))
 }
 
+/// 音乐桌面覆盖层拖动状态（最小化迷你播放器 / 桌面歌词；偏移量为按下点相对左上角）。
+#[cfg(feature = "music")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MusicOverlayDrag {
+    None,
+    Mini(u16, u16),
+    Lyrics(u16, u16),
+}
+
 /// AuroraUI 桌面状态机。
 pub struct Desktop {
     screen_w: u16,
@@ -1634,13 +1643,22 @@ pub struct Desktop {
     /// 日历状态（ADR-863；feature = "calendar" 时可关闭/移除）。
     #[cfg(feature = "calendar")]
     pub(crate) calendar: aui_calendar::Calendar,
-    /// 音乐播放器状态（ADR-870；feature = "music" 时可关闭/移除）。
+    /// 音乐播放器状态（ADR-871；feature = "music" 时可关闭/移除）。
     #[cfg(feature = "music")]
     pub(crate) music: aui_music::Music,
     /// 音乐播放器上一拍进度推进的毫秒时间戳。
     #[cfg(feature = "music")]
     music_tick_ms: u64,
-    /// 安全中心状态（独立可选应用包 `aui-security`，ADR-881）。
+    /// 最小化迷你播放器卡片左上角位置（None = 默认右下角、Dock 上方）。
+    #[cfg(feature = "music")]
+    music_mini_pos: Option<(u16, u16)>,
+    /// 桌面歌词悬浮条左上角位置（None = 默认顶部居中）。
+    #[cfg(feature = "music")]
+    music_lyrics_pos: Option<(u16, u16)>,
+    /// 正在拖动的音乐桌面覆盖层。
+    #[cfg(feature = "music")]
+    music_overlay_drag: MusicOverlayDrag,
+    /// 安全中心状态（独立可选应用包 `aui-security`，ADR-872）。
     #[cfg(feature = "security")]
     pub(crate) security: aui_security::Security,
     /// 安全中心上一次进度推进的毫秒时间戳。
@@ -2173,6 +2191,12 @@ impl Desktop {
             music: aui_music::Music::new(),
             #[cfg(feature = "music")]
             music_tick_ms: 0,
+            #[cfg(feature = "music")]
+            music_mini_pos: None,
+            #[cfg(feature = "music")]
+            music_lyrics_pos: None,
+            #[cfg(feature = "music")]
+            music_overlay_drag: MusicOverlayDrag::None,
             #[cfg(feature = "security")]
             security: aui_security::Security::new(),
             #[cfg(feature = "security")]
@@ -8408,6 +8432,23 @@ impl Desktop {
         }
     }
 
+    /// 音乐桌面覆盖层控件登记：覆盖层绘制在窗口之上、任务栏/Dock 之下，
+    /// 指针命中任务栏或可见 Dock 时不登记手形。
+    #[cfg(feature = "music")]
+    pub(crate) fn note_overlay_clickable(&self, r: Rect) {
+        if self.launcher_open || self.ctx.open || self.control_open {
+            return;
+        }
+        let (x, y) = self.ptr;
+        if rect_contains(self.taskbar_rect(), x, y) {
+            return;
+        }
+        if self.dock_enabled() && self.dock_visible_at(x, y) && rect_contains(self.dock_rect(), x, y) {
+            return;
+        }
+        self.note_clickable(r);
+    }
+
     /// 设置页滚动内容区控件登记：控件矩形在 `ScrollTarget` 虚拟坐标里（y 未减滚动量），
     /// 这里换算回屏幕坐标并确认指针位于主内容区（不含左侧栏）。
     pub(crate) fn note_settings_clickable(&self, r: Rect) {
@@ -8428,6 +8469,23 @@ impl Desktop {
     /// 当前帧的鼠标指针形状：拖边调整大小优先于手形，手形来自本帧绘制登记的命中。
     pub(crate) fn cursor_shape(&self) -> CursorShape {
         let (x, y) = self.ptr;
+        #[cfg(feature = "music")]
+        if self.music_overlay_at(x, y) {
+            let clickable = if self.music_desktop_lyrics_visible()
+                && aui_music::desktop_lyrics_hit_close(self.music_desktop_lyrics_rect(), x, y)
+            {
+                true
+            } else if self.music_mini_visible() {
+                aui_music::mini_hit_at(self.music_mini_rect(), x, y).is_some()
+            } else {
+                false
+            };
+            return if clickable {
+                CursorShape::Hand
+            } else {
+                CursorShape::Arrow
+            };
+        }
         if self.ed_split != ED_SPLIT_NONE {
             return if self.ed_split == ED_SPLIT_TERM {
                 CursorShape::ResizeV
@@ -8664,6 +8722,10 @@ impl Desktop {
                 slot += 1;
             }
             return None;
+        }
+        #[cfg(feature = "music")]
+        if self.music_overlay_at(x, y) {
+            return self.music_overlay_hover_rect(x, y);
         }
         if let Some(app) = self.top_app_at(x, y) {
             let wr = self.win_rect(app);
@@ -9374,6 +9436,10 @@ App::Monitor => {
         self.term_drag = false;
         self.settings_slider_drag = 0;
         self.resize = -1;
+        #[cfg(feature = "music")]
+        {
+            self.music_overlay_drag = MusicOverlayDrag::None;
+        }
         // 设置页的下拉浮层：点到设置内容区之外（标题栏/别的窗口/桌面）时先收起。
         let mut closed_dd = None;
         if self.settings_ui.dd.open {
@@ -9714,6 +9780,62 @@ App::Monitor => {
             }
             return Update::none();
         }
+        // 音乐桌面覆盖层：桌面歌词在迷你播放器之上、普通窗口之前（任务栏/Dock 已优先处理）。
+        #[cfg(feature = "music")]
+        {
+            if self.music_desktop_lyrics_visible() {
+                let lr = self.music_desktop_lyrics_rect();
+                if rect_contains(lr, x, y) {
+                    if aui_music::desktop_lyrics_hit_close(lr, x, y) {
+                        let mut u = Update::one(self.music_desktop_lyrics_dirty());
+                        if self.music.set_desktop_lyrics(false) {
+                            let idx = App::Music.index();
+                            if self.wins[idx].open && !self.wins[idx].minimized {
+                                u.push(self.content_rect(App::Music));
+                            }
+                            if self.music_mini_visible() {
+                                u.push(self.music_mini_dirty());
+                            }
+                        }
+                        return u;
+                    }
+                    self.music_overlay_drag =
+                        MusicOverlayDrag::Lyrics(x - lr.origin.x.0, y - lr.origin.y.0);
+                    return Update::one(self.music_desktop_lyrics_dirty());
+                }
+            }
+            if self.music_mini_visible() {
+                let mr = self.music_mini_rect();
+                if rect_contains(mr, x, y) {
+                    if let Some(hit) = aui_music::mini_hit_at(mr, x, y) {
+                        match hit {
+                            aui_music::MiniHit::Restore => {
+                                return self.open_app(App::Music);
+                            }
+                            aui_music::MiniHit::Queue => {
+                                let mut u = self.open_app(App::Music);
+                                if self.music.goto(aui_music::Page::Queue) {
+                                    u.push(self.content_rect(App::Music));
+                                }
+                                return u;
+                            }
+                            _ => {
+                                let before = self.music.desktop_lyrics();
+                                let changed = aui_music::mini_click(&mut self.music, mr, x, y);
+                                let mut u = Update::one(self.music_mini_dirty());
+                                if changed && self.music.desktop_lyrics() != before {
+                                    u.push(self.music_desktop_lyrics_dirty());
+                                }
+                                return u;
+                            }
+                        }
+                    }
+                    self.music_overlay_drag =
+                        MusicOverlayDrag::Mini(x - mr.origin.x.0, y - mr.origin.y.0);
+                    return Update::one(self.music_mini_dirty());
+                }
+            }
+        }
         // 窗口。
         if let Some(app) = self.top_app_at(x, y) {
             return self.window_click(app, x, y);
@@ -9771,6 +9893,39 @@ App::Monitor => {
         let old_chart = self.monitor_perf_chart_hover_rect(old.0, old.1);
         self.ptr = (x, y);
         let mut u = Update::none();
+        #[cfg(feature = "music")]
+        {
+            match self.music_overlay_drag {
+                MusicOverlayDrag::Mini(dx, dy) => {
+                    if left_down {
+                        let old = self.music_mini_dirty();
+                        if self.music_set_mini_pointer(x, y, dx, dy) {
+                            let new = self.music_mini_dirty();
+                            if old != new {
+                                u.push(old);
+                                u.push(new);
+                            }
+                        }
+                    }
+                }
+                MusicOverlayDrag::Lyrics(dx, dy) => {
+                    if left_down {
+                        let old = self.music_desktop_lyrics_dirty();
+                        if self.music_set_lyrics_pointer(x, y, dx, dy) {
+                            let new = self.music_desktop_lyrics_dirty();
+                            if old != new {
+                                u.push(old);
+                                u.push(new);
+                            }
+                        }
+                    }
+                }
+                MusicOverlayDrag::None => {}
+            }
+            if !left_down {
+                self.music_overlay_drag = MusicOverlayDrag::None;
+            }
+        }
         // 进程 / 桌面菜单悬停父项展开对应 flyout，悬停普通项或离开时收起。
         if self.ctx.open
             && !left_down
@@ -10831,8 +10986,9 @@ App::Monitor => {
             }
             #[cfg(feature = "music")]
             App::Music => {
-                if self.music.wheel(self.content_rect(App::Music), -delta) {
-                    return Update::one(self.content_rect(App::Music));
+                let c = self.content_rect(App::Music);
+                if self.music.wheel(c, -delta) {
+                    return Update::one(c);
                 }
             }
             #[cfg(feature = "security")]
@@ -11371,12 +11527,14 @@ App::Monitor => {
                 }
             }
         }
-        // ADR-870：音乐播放器在窗口可见时按真实经过毫秒推进会话内播放进度（未接声卡，不发声）。
+        // ADR-871：音乐播放器在任一可见表面（窗口 / 最小化迷你卡片 / 桌面歌词）存在时按真实经过毫秒推进播放进度。
         #[cfg(feature = "music")]
         {
             let idx = App::Music.index();
-            let visible = self.wins[idx].open && !self.wins[idx].minimized;
-            if visible {
+            let win_visible = self.wins[idx].open && !self.wins[idx].minimized;
+            let mini_visible = self.music_mini_visible();
+            let lyrics_visible = self.music_desktop_lyrics_visible();
+            if win_visible || mini_visible || lyrics_visible {
                 match now_ms {
                     Some(now) => {
                         if self.music_tick_ms == 0 {
@@ -11385,7 +11543,15 @@ App::Monitor => {
                             let dt = now.saturating_sub(self.music_tick_ms).min(250) as u32;
                             self.music_tick_ms = now;
                             if dt > 0 && self.music.tick(dt) {
-                                u.push(self.content_rect(App::Music));
+                                if win_visible {
+                                    u.push(self.content_rect(App::Music));
+                                }
+                                if mini_visible {
+                                    u.push(self.music_mini_dirty());
+                                }
+                                if lyrics_visible {
+                                    u.push(self.music_desktop_lyrics_dirty());
+                                }
                             }
                         }
                     }
@@ -11501,6 +11667,12 @@ App::Monitor => {
         if app == App::Security && !self.security_installed() {
             return self.open_app(App::Store);
         }
+        #[cfg(feature = "music")]
+        let old_music_mini = if app == App::Music && self.music_mini_visible() {
+            Some(self.music_mini_dirty())
+        } else {
+            None
+        };
         let mut u = Update::none();
         let old_focus = self.focus;
         if old_focus >= 0 && old_focus != app.index() as i8 {
@@ -11527,6 +11699,10 @@ App::Monitor => {
             u.push(self.win_dirty_rect(app));
             u.push(self.taskbar_rect());
             u.push(self.dock_rect());
+        }
+        #[cfg(feature = "music")]
+        if let Some(r) = old_music_mini {
+            u.push(r);
         }
         u
     }
@@ -11557,8 +11733,19 @@ App::Monitor => {
             return self.minimize_app(app);
         }
         if self.wins[idx].open && self.wins[idx].minimized {
+            #[cfg(feature = "music")]
+            let old_mini = if app == App::Music {
+                Some(self.music_mini_dirty())
+            } else {
+                None
+            };
             self.wins[idx].minimized = false;
-            return self.focus_app(app);
+            let mut u = self.focus_app(app);
+            #[cfg(feature = "music")]
+            if let Some(r) = old_mini {
+                u.push(r);
+            }
+            return u;
         }
         if !self.wins[idx].open {
             return self.open_app(app);
@@ -11598,15 +11785,41 @@ App::Monitor => {
             return Update::none();
         }
         let old_rect = self.win_dirty_rect(app);
+        #[cfg(feature = "music")]
+        let old_music_lyrics = if app == App::Music && self.music.desktop_lyrics() {
+            Some(self.music_desktop_lyrics_dirty())
+        } else {
+            None
+        };
+        #[cfg(feature = "music")]
+        let old_music_mini = if app == App::Music && self.music_mini_visible() {
+            Some(self.music_mini_dirty())
+        } else {
+            None
+        };
         self.wins[idx].open = false;
         self.wins[idx].minimized = false;
         self.wins[idx].maximized = false;
         if app == App::Terminal {
             self.term_settings_open = false;
         }
+        #[cfg(feature = "music")]
+        if app == App::Music {
+            self.music.set_desktop_lyrics(false);
+            self.music_overlay_drag = MusicOverlayDrag::None;
+        }
         self.stack_remove(idx);
         let mut u = Update::none();
         u.push(old_rect);
+        #[cfg(feature = "music")]
+        if app == App::Music {
+            if let Some(r) = old_music_lyrics {
+                u.push(r);
+            }
+            if let Some(r) = old_music_mini {
+                u.push(r);
+            }
+        }
         if self.focus == idx as i8 {
             self.focus = self.top_visible_index().map_or(-1, |i| i as i8);
             if self.focus >= 0 {
@@ -11623,6 +11836,11 @@ App::Monitor => {
         }
         if self.last_title_click.map(|c| c.0 as usize) == Some(idx) {
             self.last_title_click = None;
+        }
+        #[cfg(feature = "music")]
+        if app == App::Music && self.music_mini_visible() {
+            // 最小化音乐窗口后立刻显示右下角迷你播放器卡片。
+            u.push(self.music_mini_dirty());
         }
         u.push(self.taskbar_rect());
         u.push(self.dock_rect());
@@ -14186,12 +14404,153 @@ App::Monitor => {
         Update::none()
     }
 
-    /// 音乐播放器正文点击（ADR-870）：命中交给独立 crate `aui-music` 的 `Music::click`。
+    /// 音乐播放器正文点击（ADR-871）：命中交给独立 crate `aui-music` 的 `Music::click`。
+    /// 覆盖层脏区：卡片/歌词条不透明，矩形即精确覆盖层范围。
+    #[cfg(feature = "music")]
+    fn music_overlay_dirty(r: Rect) -> Rect {
+        r
+    }
+
+    /// 音乐窗口最小化时显示迷你播放器卡片（无需额外 mini_mode 开关）。
+    #[cfg(feature = "music")]
+    fn music_mini_visible(&self) -> bool {
+        let w = &self.wins[App::Music.index()];
+        w.open && w.minimized
+    }
+
+    /// 桌面歌词悬浮条是否可见（开启开关且音乐窗口未关闭）。
+    #[cfg(feature = "music")]
+    fn music_desktop_lyrics_visible(&self) -> bool {
+        let w = &self.wins[App::Music.index()];
+        w.open && self.music.desktop_lyrics()
+    }
+
+    /// 默认迷你播放器位置：右下角、Dock/任务栏上方。
+    #[cfg(feature = "music")]
+    fn music_default_mini_pos(&self) -> (u16, u16) {
+        let w = aui_music::MINI_PLAYER_W;
+        let h = aui_music::MINI_PLAYER_H;
+        let mut x = self.screen_w.saturating_sub(w.saturating_add(16));
+        let base_y = if self.dock_enabled() {
+            let dr = self.dock_rect();
+            if self.dock_vertical() {
+                if dr.origin.x.0 > self.screen_w / 2 {
+                    x = dr.origin.x.0.saturating_sub(w.saturating_add(12));
+                }
+                self.max_rect().h.0
+            } else {
+                dr.origin.y.0
+            }
+        } else {
+            self.taskbar_rect().origin.y.0
+        };
+        let y = base_y.saturating_sub(h.saturating_add(12)).max(12);
+        (x, y)
+    }
+
+    /// 桌面歌词悬浮条矩形：默认顶部居中，可用位置覆盖并夹在工作区内。
+    #[cfg(feature = "music")]
+    fn music_desktop_lyrics_rect(&self) -> Rect {
+        let w = aui_music::DESKTOP_LYRICS_W;
+        let h = aui_music::DESKTOP_LYRICS_H;
+        let area = self.max_rect();
+        let (x, y) = self
+            .music_lyrics_pos
+            .unwrap_or_else(|| (self.screen_w.saturating_sub(w) / 2, 72u16.min(area.h.0.saturating_sub(h))));
+        let cx = x.min(area.w.0.saturating_sub(w));
+        let cy = y.min(area.h.0.saturating_sub(h));
+        rect(cx, cy, w, h)
+    }
+
+    /// 最小化迷你播放器卡片矩形：默认右下角，可用位置覆盖并夹在工作区内。
+    #[cfg(feature = "music")]
+    fn music_mini_rect(&self) -> Rect {
+        let w = aui_music::MINI_PLAYER_W;
+        let h = aui_music::MINI_PLAYER_H;
+        let area = self.max_rect();
+        let (x, y) = self.music_mini_pos.unwrap_or_else(|| self.music_default_mini_pos());
+        let cx = x.min(area.w.0.saturating_sub(w));
+        let cy = y.min(area.h.0.saturating_sub(h));
+        rect(cx, cy, w, h)
+    }
+
+    #[cfg(feature = "music")]
+    fn music_mini_dirty(&self) -> Rect {
+        Self::music_overlay_dirty(self.music_mini_rect())
+    }
+
+    #[cfg(feature = "music")]
+    fn music_desktop_lyrics_dirty(&self) -> Rect {
+        Self::music_overlay_dirty(self.music_desktop_lyrics_rect())
+    }
+
+    /// 覆盖层悬停矩形：歌词条与迷你卡片优先于底层窗口，卡片空白区返回整卡（阻止穿透悬停）。
+    #[cfg(feature = "music")]
+    fn music_overlay_hover_rect(&self, x: u16, y: u16) -> Option<Rect> {
+        if self.music_desktop_lyrics_visible() {
+            let lr = self.music_desktop_lyrics_rect();
+            if rect_contains(lr, x, y) {
+                let close = aui_music::desktop_lyrics_close_rect(lr);
+                return Some(if rect_contains(close, x, y) { close } else { lr });
+            }
+        }
+        if self.music_mini_visible() {
+            let mr = self.music_mini_rect();
+            if rect_contains(mr, x, y) {
+                if let Some(hit) = aui_music::mini_hit_at(mr, x, y) {
+                    return Some(aui_music::mini_hit_rect(mr, hit));
+                }
+                return Some(mr);
+            }
+        }
+        None
+    }
+
+    #[cfg(feature = "music")]
+    fn music_overlay_at(&self, x: u16, y: u16) -> bool {
+        (self.music_desktop_lyrics_visible() && rect_contains(self.music_desktop_lyrics_rect(), x, y))
+            || (self.music_mini_visible() && rect_contains(self.music_mini_rect(), x, y))
+    }
+
+    #[cfg(feature = "music")]
+    fn music_set_mini_pointer(&mut self, x: u16, y: u16, dx: u16, dy: u16) -> bool {
+        let area = self.max_rect();
+        let w = aui_music::MINI_PLAYER_W;
+        let h = aui_music::MINI_PLAYER_H;
+        let nx = x.saturating_sub(dx).min(area.w.0.saturating_sub(w));
+        let ny = y.saturating_sub(dy).min(area.h.0.saturating_sub(h));
+        if self.music_mini_pos == Some((nx, ny)) {
+            return false;
+        }
+        self.music_mini_pos = Some((nx, ny));
+        true
+    }
+
+    #[cfg(feature = "music")]
+    fn music_set_lyrics_pointer(&mut self, x: u16, y: u16, dx: u16, dy: u16) -> bool {
+        let area = self.max_rect();
+        let w = aui_music::DESKTOP_LYRICS_W;
+        let h = aui_music::DESKTOP_LYRICS_H;
+        let nx = x.saturating_sub(dx).min(area.w.0.saturating_sub(w));
+        let ny = y.saturating_sub(dy).min(area.h.0.saturating_sub(h));
+        if self.music_lyrics_pos == Some((nx, ny)) {
+            return false;
+        }
+        self.music_lyrics_pos = Some((nx, ny));
+        true
+    }
+
     #[cfg(feature = "music")]
     fn music_app_click(&mut self, x: u16, y: u16) -> Update {
         let c = self.content_rect(App::Music);
+        let before_lyrics = self.music.desktop_lyrics();
         if self.music.click(c, x, y) {
-            return Update::one(c);
+            let mut u = Update::one(c);
+            if self.music.desktop_lyrics() != before_lyrics {
+                // 播放栏桌面歌词开关：悬浮条出现/消失，补覆盖层脏区。
+                u.push(self.music_desktop_lyrics_dirty());
+            }
+            return u;
         }
         Update::none()
     }

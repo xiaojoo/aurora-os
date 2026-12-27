@@ -3011,6 +3011,7 @@ pub(crate) fn render<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
     paint_desktop_icons(d, &mut t);
     paint_widgets(d, &mut t);
     paint_windows(d, &mut t);
+    paint_music_overlays(d, &mut t);
     paint_taskbar(d, &mut t);
     if d.control_open {
         paint_control_center(d, &mut t);
@@ -6903,7 +6904,10 @@ fn music_line<T: PixelTarget>(
             let px = 2 * x + 1 - 2 * x0;
             let py = 2 * y + 1 - 2 * y0;
             let dot = px as i64 * vx + py as i64 * vy;
-            let tq = (dot * 4).clamp(0, len2 * 4);
+            // `px/py` 是把像素中心平移到以线段起点为原点的 2 倍像素坐标，
+            // 所以参数区间是 [0, 2*len2]：上限若仍按 len2 截断，所有
+            // `MusicDraw::line` 都会只画到线段中点（折叠箭头等图标因此变形）。
+            let tq = (dot * 4).clamp(0, len2 * 8);
             let lx = tq * vx / (len2 * 4);
             let ly = tq * vy / (len2 * 4);
             let dx = px as i64 - lx;
@@ -6921,11 +6925,191 @@ fn music_line<T: PixelTarget>(
     }
 }
 
+/// 音乐绘制适配器的外层滚动裁剪目标：只放行落在裁剪矩形内的扫描线区段，
+/// 与 `RoundClip` / 圆形/文字等内部裁剪叠加而不互相覆盖。
+#[cfg(feature = "music")]
+struct ScissorTarget<'a, T: PixelTarget> {
+    inner: &'a mut T,
+    sc: Option<Rect>,
+}
+
+#[cfg(feature = "music")]
+fn music_clip_span(sc: Option<Rect>, y: u16, x0: u16, x1: u16) -> (u16, u16) {
+    if let Some(r) = sc {
+        let y0 = r.origin.y.0;
+        let y1 = y0.saturating_add(r.h.0);
+        if y < y0 || y >= y1 {
+            return (0, 0);
+        }
+        let rx0 = r.origin.x.0;
+        let rx1 = rx0.saturating_add(r.w.0);
+        let lo = x0.max(rx0);
+        let hi = x1.min(rx1);
+        if hi <= lo {
+            return (0, 0);
+        }
+        return (lo, hi);
+    }
+    (x0, x1)
+}
+
+#[cfg(feature = "music")]
+impl<T: PixelTarget> PixelTarget for ScissorTarget<'_, T> {
+    fn size(&self) -> (aui_core::Px, aui_core::Px) {
+        self.inner.size()
+    }
+
+    fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
+        if let Some(r) = self.sc {
+            let rx0 = r.origin.x.0;
+            let ry0 = r.origin.y.0;
+            if x < rx0
+                || y < ry0
+                || x >= rx0.saturating_add(r.w.0)
+                || y >= ry0.saturating_add(r.h.0)
+            {
+                return None;
+            }
+        }
+        self.inner.read_pixel(x, y)
+    }
+
+    fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
+        let (a, b) = music_clip_span(self.sc, y, x0, x1);
+        if b > a {
+            self.inner.fill_span(y, a, b, rgba);
+        }
+    }
+
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
+        let (a, b) = music_clip_span(self.sc, y, x0, x1);
+        if b > a {
+            self.inner.blend_span(y, a, b, argb);
+        }
+    }
+}
+
+#[cfg(feature = "music")]
+/// 播放栏/传输控制图标的抗锯齿版本（24×24 视框，复用桌面 `Pen` 的 1/8 像素覆盖率描边）。
+/// 返回 `true` 表示该图标已画完；其余 `MusicIc` 仍回落到旧的 `icon_custom`。
+fn draw_music_icon_aa<T: PixelTarget>(t: &mut T, r: Rect, icon: MusicIc, color: u32) -> bool {
+    let p = Pen::new(r, color);
+    let line_w = 1u16;
+    match icon {
+        MusicIc::Play => {
+            // 视觉重心略向右移，避免三角形在圆形按钮里显偏左。
+            p.convex(t, &[(7, 4), (20, 12), (7, 20)]);
+        }
+        MusicIc::Pause => {
+            p.rr(t, 6, 4, 4, 16, 1, false);
+            p.rr(t, 14, 4, 4, 16, 1, false);
+        }
+        MusicIc::Prev => {
+            p.rr(t, 5, 4, 3, 16, 1, false);
+            p.convex(t, &[(20, 4), (20, 20), (9, 12)]);
+        }
+        MusicIc::Next | MusicIc::Forward => {
+            p.convex(t, &[(4, 4), (4, 20), (15, 12)]);
+            p.rr(t, 16, 4, 3, 16, 1, false);
+        }
+        MusicIc::Shuffle => {
+            p.ln(t, 3, 7, 8, 7, line_w);
+            p.ln(t, 8, 7, 16, 17, line_w);
+            p.ln(t, 16, 17, 17, 17, line_w);
+            p.convex(t, &[(16, 14), (21, 17), (16, 20)]);
+            p.ln(t, 3, 17, 8, 17, line_w);
+            p.ln(t, 8, 17, 16, 7, line_w);
+            p.ln(t, 16, 7, 17, 7, line_w);
+            p.convex(t, &[(16, 4), (21, 7), (16, 10)]);
+        }
+        MusicIc::Repeat | MusicIc::RepeatOne => {
+            // 上方右向箭头 + 下方左向箭头构成循环；四角用小斜线收成圆角观感。
+            p.ln(t, 5, 12, 5, 8, line_w);
+            p.ln(t, 5, 8, 8, 5, line_w);
+            p.ln(t, 8, 5, 15, 5, line_w);
+            p.convex(t, &[(15, 2), (22, 5), (15, 8)]);
+            p.ln(t, 19, 12, 19, 16, line_w);
+            p.ln(t, 19, 16, 16, 19, line_w);
+            p.ln(t, 16, 19, 9, 19, line_w);
+            p.convex(t, &[(9, 16), (2, 19), (9, 22)]);
+            if matches!(icon, MusicIc::RepeatOne) {
+                p.ln(t, 12, 9, 12, 15, 2);
+                p.ln(t, 10, 11, 12, 9, line_w);
+                p.ln(t, 10, 15, 14, 15, line_w);
+            }
+        }
+        MusicIc::HeartFilled => {
+            // 双圆 + 中段填充 + 下方三角合成心形：先补中段，避免两圆相切处在
+            // 16px 栅格上漏出一个小方孔。
+            p.rr(t, 6, 8, 12, 4, 0, false);
+            p.dot(t, 7, 8, 5);
+            p.dot(t, 17, 8, 5);
+            p.convex(t, &[(3, 11), (21, 11), (12, 21)]);
+        }
+        MusicIc::Heart => {
+            const OUTLINE: [(u16, u16); 18] = [
+                (12, 7),
+                (14, 4),
+                (18, 3),
+                (20, 5),
+                (21, 8),
+                (20, 11),
+                (18, 14),
+                (15, 17),
+                (12, 21),
+                (9, 17),
+                (6, 14),
+                (4, 11),
+                (3, 8),
+                (4, 5),
+                (6, 3),
+                (9, 3),
+                (11, 5),
+                (12, 7),
+            ];
+            let mut i = 0usize;
+            while i + 1 < OUTLINE.len() {
+                p.ln(t, OUTLINE[i].0, OUTLINE[i].1, OUTLINE[i + 1].0, OUTLINE[i + 1].1, 2);
+                i += 1;
+            }
+        }
+        MusicIc::Lyrics => {
+            p.rr(t, 3, 4, 18, 12, 4, true);
+            p.ln(t, 7, 8, 17, 8, line_w);
+            p.ln(t, 7, 12, 14, 12, line_w);
+            p.convex(t, &[(7, 15), (12, 15), (7, 20)]);
+        }
+        MusicIc::Queue => {
+            p.ln(t, 3, 6, 15, 6, line_w);
+            p.ln(t, 3, 12, 15, 12, line_w);
+            p.ln(t, 3, 18, 11, 18, line_w);
+            p.convex(t, &[(15, 7), (22, 12), (15, 17)]);
+        }
+        MusicIc::DesktopLyrics => {
+            p.rr(t, 3, 4, 18, 12, 3, true);
+            p.ln(t, 7, 8, 17, 8, line_w);
+            p.ln(t, 9, 11, 15, 11, line_w);
+            p.ln(t, 12, 16, 12, 20, 2);
+            p.ln(t, 8, 20, 16, 20, 2);
+        }
+        MusicIc::Volume => {
+            p.convex(t, &[(3, 9), (7, 9), (12, 5), (12, 19), (7, 15), (3, 15)]);
+            p.arc_right(t, 12, 12, 4, 72, line_w);
+            p.arc_right(t, 12, 12, 8, 72, line_w);
+        }
+        _ => return false,
+    }
+    true
+}
+
 #[cfg(feature = "music")]
 struct MusicCanvas<'a, 't, T: PixelTarget> {
     d: &'a Desktop,
     t: &'t mut T,
     clip: Option<(Rect, u16)>,
+    scissor: Option<Rect>,
+    /// 桌面覆盖层（迷你播放器 / 桌面歌词）登记手形时走 overlay 优先级。
+    overlay: bool,
 }
 
 #[cfg(feature = "music")]
@@ -7144,6 +7328,100 @@ impl<T: PixelTarget> MusicCanvas<'_, '_, T> {
                 self.circle(px(9), py(12), rad(2), color);
                 self.circle(px(15), py(12), rad(2), color);
             }
+            MusicIc::Grid => {
+                let s = rad(7).max(3) as u16;
+                self.fill_round(
+                    rect(px(4) as u16, py(4) as u16, s, s),
+                    rad(1) as u16,
+                    color,
+                );
+                self.fill_round(
+                    rect(px(14) as u16, py(4) as u16, s, s),
+                    rad(1) as u16,
+                    color,
+                );
+                self.fill_round(
+                    rect(px(4) as u16, py(14) as u16, s, s),
+                    rad(1) as u16,
+                    color,
+                );
+                self.fill_round(
+                    rect(px(14) as u16, py(14) as u16, s, s),
+                    rad(1) as u16,
+                    color,
+                );
+            }
+            MusicIc::List => {
+                let mut k = 0i32;
+                while k < 3 {
+                    let yy = py(6 + k * 6);
+                    self.circle(px(4), yy + th / 2, th.max(1), color);
+                    self.line(px(8), yy, px(21), yy, th, color);
+                    k += 1;
+                }
+            }
+            MusicIc::Funnel => {
+                let ft = th.max(2) as u16;
+                self.line(px(4), py(5), px(20), py(5), th.max(2), color);
+                self.line(px(8), py(10), px(16), py(10), th.max(2), color);
+                self.line(px(11), py(15), px(13), py(15), th.max(2), color);
+                self.fill(
+                    rect(px(12) as u16, py(15) as u16, ft, (py(21) - py(15)) as u16),
+                    color,
+                );
+            }
+            MusicIc::Forward => {
+                self.triangle(
+                    cx - rad(8),
+                    cy - rad(8),
+                    cx - rad(8),
+                    cy + rad(8),
+                    cx + rad(6),
+                    cy,
+                    color,
+                );
+                self.fill(
+                    rect(
+                        (cx + rad(8)) as u16,
+                        (cy - rad(8)) as u16,
+                        rad(2).max(1) as u16,
+                        (rad(8) * 2) as u16,
+                    ),
+                    color,
+                );
+            }
+            MusicIc::DesktopLyrics => {
+                // 桌面歌词开关：小屏幕轮廓 + 两行歌词线 + 底座。
+                self.stroke_round(
+                    rect(px(2) as u16, py(3) as u16, (px(22) - px(2)) as u16, (py(17) - py(3)) as u16),
+                    rad(4) as u16,
+                    th as u16,
+                    color,
+                );
+                self.fill(
+                    rect(px(7) as u16, py(8) as u16, (px(17) - px(7)) as u16, th.max(1) as u16),
+                    color,
+                );
+                self.fill(
+                    rect(px(9) as u16, py(12) as u16, (px(15) - px(9)) as u16, th.max(1) as u16),
+                    color,
+                );
+                self.line(px(12), py(17), px(12), py(21), th, color);
+                self.line(px(8), py(21), px(16), py(21), th, color);
+            }
+            MusicIc::MiniPlayer => {
+                // 恢复/画中画：外框 + 右下角实心小窗。
+                self.stroke_round(
+                    rect(px(3) as u16, py(5) as u16, (px(21) - px(3)) as u16, (py(19) - py(5)) as u16),
+                    rad(4) as u16,
+                    th as u16,
+                    color,
+                );
+                self.fill(
+                    rect(px(12) as u16, py(11) as u16, (px(19) - px(12)) as u16, (py(17) - py(11)) as u16),
+                    color,
+                );
+            }
             _ => {}
         }
     }
@@ -7152,58 +7430,73 @@ impl<T: PixelTarget> MusicCanvas<'_, '_, T> {
 #[cfg(feature = "music")]
 impl<T: PixelTarget> aui_music::MusicDraw for MusicCanvas<'_, '_, T> {
     fn fill(&mut self, r: Rect, color: u32) {
-        match self.clip {
-            Some((clip, rad)) => {
-                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+        let clip = self.clip;
+        let sc = self.scissor;
+        let mut s = ScissorTarget { inner: &mut *self.t, sc };
+        match clip {
+            Some((c, rad)) => {
+                let mut t = RoundClip::new(&mut s, c, norm_rad(c, rad));
                 music_fill(&mut t, r, color);
             }
-            None => music_fill(&mut *self.t, r, color),
+            None => music_fill(&mut s, r, color),
         }
     }
 
     fn fill_round(&mut self, r: Rect, radius: u16, color: u32) {
-        match self.clip {
-            Some((clip, rad)) => {
-                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+        let clip = self.clip;
+        let sc = self.scissor;
+        let mut s = ScissorTarget { inner: &mut *self.t, sc };
+        match clip {
+            Some((c, rad)) => {
+                let mut t = RoundClip::new(&mut s, c, norm_rad(c, rad));
                 music_fill_round(&mut t, r, radius, color);
             }
-            None => music_fill_round(&mut *self.t, r, radius, color),
+            None => music_fill_round(&mut s, r, radius, color),
         }
     }
 
     fn stroke_round(&mut self, r: Rect, radius: u16, thickness: u16, color: u32) {
         let blend = (color >> 24) != 0xFF;
-        match self.clip {
-            Some((clip, rad)) => {
-                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+        let clip = self.clip;
+        let sc = self.scissor;
+        let mut s = ScissorTarget { inner: &mut *self.t, sc };
+        match clip {
+            Some((c, rad)) => {
+                let mut t = RoundClip::new(&mut s, c, norm_rad(c, rad));
                 stroke_round(&mut t, r, radius, thickness, color, blend);
             }
-            None => stroke_round(&mut *self.t, r, radius, thickness, color, blend),
+            None => stroke_round(&mut s, r, radius, thickness, color, blend),
         }
     }
 
     fn circle(&mut self, cx: i32, cy: i32, r: i32, color: u32) {
+        let clip = self.clip;
+        let sc = self.scissor;
+        let mut s = ScissorTarget { inner: &mut *self.t, sc };
         if cx < 0 || cy < 0 || r < 0 || (color >> 24) != 0xFF {
-            music_circle_alpha(&mut *self.t, self.clip, cx, cy, r, color);
+            music_circle_alpha(&mut s, clip, cx, cy, r, color);
             return;
         }
-        match self.clip {
-            Some((clip, rad)) => {
-                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+        match clip {
+            Some((c, rad)) => {
+                let mut t = RoundClip::new(&mut s, c, norm_rad(c, rad));
                 fill_circle(&mut t, cx as u16, cy as u16, r as u16, color);
             }
-            None => fill_circle(&mut *self.t, cx as u16, cy as u16, r as u16, color),
+            None => fill_circle(&mut s, cx as u16, cy as u16, r as u16, color),
         }
     }
 
     fn ring(&mut self, cx: i32, cy: i32, r: i32, thickness: i32, color: u32) {
+        let clip = self.clip;
+        let sc = self.scissor;
+        let mut s = ScissorTarget { inner: &mut *self.t, sc };
         if cx < 0 || cy < 0 || r <= 0 || thickness <= 0 || (color >> 24) != 0xFF {
-            music_circle_alpha(&mut *self.t, self.clip, cx, cy, r, color);
+            music_circle_alpha(&mut s, clip, cx, cy, r, color);
             return;
         }
-        match self.clip {
-            Some((clip, rad)) => {
-                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+        match clip {
+            Some((c, rad)) => {
+                let mut t = RoundClip::new(&mut s, c, norm_rad(c, rad));
                 stroke_circle(
                     &mut t,
                     cx as u16,
@@ -7214,7 +7507,7 @@ impl<T: PixelTarget> aui_music::MusicDraw for MusicCanvas<'_, '_, T> {
                 );
             }
             None => stroke_circle(
-                &mut *self.t,
+                &mut s,
                 cx as u16,
                 cy as u16,
                 r as u16,
@@ -7225,11 +7518,17 @@ impl<T: PixelTarget> aui_music::MusicDraw for MusicCanvas<'_, '_, T> {
     }
 
     fn triangle(&mut self, ax: i32, ay: i32, bx: i32, by: i32, cx: i32, cy: i32, color: u32) {
-        music_triangle(&mut *self.t, self.clip, ax, ay, bx, by, cx, cy, color);
+        let clip = self.clip;
+        let sc = self.scissor;
+        let mut s = ScissorTarget { inner: &mut *self.t, sc };
+        music_triangle(&mut s, clip, ax, ay, bx, by, cx, cy, color);
     }
 
     fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, color: u32) {
-        music_line(&mut *self.t, self.clip, x0, y0, x1, y1, thickness, color);
+        let clip = self.clip;
+        let sc = self.scissor;
+        let mut s = ScissorTarget { inner: &mut *self.t, sc };
+        music_line(&mut s, clip, x0, y0, x1, y1, thickness, color);
     }
 
     fn text(
@@ -7241,12 +7540,15 @@ impl<T: PixelTarget> aui_music::MusicDraw for MusicCanvas<'_, '_, T> {
         bold: bool,
         align: aui_music::TextAlign,
     ) {
-        match self.clip {
-            Some((clip, rad)) => {
-                let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+        let clip = self.clip;
+        let sc = self.scissor;
+        let mut sk = ScissorTarget { inner: &mut *self.t, sc };
+        match clip {
+            Some((c, rad)) => {
+                let mut t = RoundClip::new(&mut sk, c, norm_rad(c, rad));
                 music_text(&mut t, r, s, color, scale, bold, align);
             }
-            None => music_text(&mut *self.t, r, s, color, scale, bold, align),
+            None => music_text(&mut sk, r, s, color, scale, bold, align),
         }
     }
 
@@ -7266,21 +7568,41 @@ impl<T: PixelTarget> aui_music::MusicDraw for MusicCanvas<'_, '_, T> {
             MusicIc::Gear => Some(Icon::Gear),
             MusicIc::Music => Some(Icon::Music),
             MusicIc::Folder => Some(Icon::Folder),
-            MusicIc::Volume => Some(Icon::Volume),
             MusicIc::Plus => Some(Icon::Plus),
             MusicIc::Check => Some(Icon::Check),
             MusicIc::Close => Some(Icon::CloseGlyph),
             _ => None,
         };
         if let Some(ic) = mapped {
-            match self.clip {
-                Some((clip, rad)) => {
-                    let mut t = RoundClip::new(&mut *self.t, clip, norm_rad(clip, rad));
+            let clip = self.clip;
+            let sc = self.scissor;
+            let mut sk = ScissorTarget { inner: &mut *self.t, sc };
+            match clip {
+                Some((c, rad)) => {
+                    let mut t = RoundClip::new(&mut sk, c, norm_rad(c, rad));
                     draw_icon(&mut t, r, ic, color, false);
                 }
-                None => draw_icon(&mut *self.t, r, ic, color, false),
+                None => draw_icon(&mut sk, r, ic, color, false),
             }
             return;
+        }
+        {
+            let clip = self.clip;
+            let sc = self.scissor;
+            let mut sk = ScissorTarget { inner: &mut *self.t, sc };
+            match clip {
+                Some((c, rad)) => {
+                    let mut t = RoundClip::new(&mut sk, c, norm_rad(c, rad));
+                    if draw_music_icon_aa(&mut t, r, icon, color) {
+                        return;
+                    }
+                }
+                None => {
+                    if draw_music_icon_aa(&mut sk, r, icon, color) {
+                        return;
+                    }
+                }
+            }
         }
         self.icon_custom(r, icon, color);
     }
@@ -7298,13 +7620,32 @@ impl<T: PixelTarget> aui_music::MusicDraw for MusicCanvas<'_, '_, T> {
     }
 
     fn clickable(&mut self, r: Rect) {
-        let vis = match self.clip {
-            Some((c, _)) => music_intersect(r, c),
-            None => Some(r),
-        };
-        if let Some(r) = vis {
-            self.d.note_window_clickable(App::Music, r);
+        let mut vis = r;
+        if let Some((c, _)) = self.clip {
+            match music_intersect(vis, c) {
+                Some(v) => vis = v,
+                None => return,
+            }
         }
+        if let Some(sc) = self.scissor {
+            match music_intersect(vis, sc) {
+                Some(v) => vis = v,
+                None => return,
+            }
+        }
+        if self.overlay {
+            self.d.note_overlay_clickable(vis);
+        } else {
+            self.d.note_window_clickable(App::Music, vis);
+        }
+    }
+
+    fn set_scissor(&mut self, scissor: Rect) {
+        self.scissor = Some(scissor);
+    }
+
+    fn clear_scissor(&mut self) {
+        self.scissor = None;
     }
 }
 
@@ -7315,13 +7656,289 @@ fn paint_music<T: PixelTarget>(d: &Desktop, t: &mut T) {
         d,
         t,
         clip: None,
+        scissor: None,
+        overlay: false,
     };
-    aui_music::paint(&mut canvas, &d.music, c, Some(d.ptr));
+    // 指针落在音乐桌面覆盖层上时，底层音乐窗口不再响应悬停（覆盖层持有命中）。
+    let ptr = if d.music_overlay_at(d.ptr.0, d.ptr.1) {
+        None
+    } else {
+        Some(d.ptr)
+    };
+    aui_music::paint(&mut canvas, &d.music, c, ptr);
 }
+
+/// 桌面覆盖层：最小化迷你播放器卡片 + 桌面歌词悬浮条（绘制在所有窗口之上、任务栏/Dock 之下）。
+#[cfg(feature = "music")]
+fn paint_music_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    if d.music_mini_visible() {
+        let area = d.music_mini_rect();
+        let mut canvas = MusicCanvas {
+            d,
+            t: &mut *t,
+            clip: None,
+            scissor: None,
+            overlay: true,
+        };
+        aui_music::paint_mini_player(&mut canvas, &d.music, area, Some(d.ptr));
+    }
+    if d.music_desktop_lyrics_visible() {
+        let area = d.music_desktop_lyrics_rect();
+        let mut canvas = MusicCanvas {
+            d,
+            t: &mut *t,
+            clip: None,
+            scissor: None,
+            overlay: true,
+        };
+        aui_music::paint_desktop_lyrics(&mut canvas, &d.music, area, Some(d.ptr));
+    }
+}
+
+#[cfg(not(feature = "music"))]
+fn paint_music_overlays<T: PixelTarget>(_d: &Desktop, _t: &mut T) {}
 
 #[cfg(not(feature = "music"))]
 fn paint_music<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let c = d.content_rect(App::Music);
+    fill_rect(t, c, C_BG2);
+}
+
+// ---------------------------------------------------------------------------
+// 安全中心（ADR-872）：独立 crate `aui-security` 的绘制适配器
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "security")]
+fn security_icon_mapped(ic: aui_security::SecurityIcon) -> Icon {
+    match ic {
+        aui_security::SecurityIcon::Shield => Icon::Shield,
+        aui_security::SecurityIcon::Search => Icon::Search,
+        aui_security::SecurityIcon::Activity => Icon::Activity,
+        aui_security::SecurityIcon::Refresh => Icon::Refresh,
+        aui_security::SecurityIcon::FileText => Icon::FileText,
+        aui_security::SecurityIcon::Gear => Icon::Gear,
+        aui_security::SecurityIcon::Folder => Icon::Folder,
+        aui_security::SecurityIcon::Trash => Icon::Trash,
+        aui_security::SecurityIcon::Check => Icon::Check,
+        aui_security::SecurityIcon::Info => Icon::Info,
+    }
+}
+
+#[cfg(feature = "security")]
+fn security_intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.origin.x.0.max(b.origin.x.0);
+    let y0 = a.origin.y.0.max(b.origin.y.0);
+    let x1 = a
+        .origin
+        .x
+        .0
+        .saturating_add(a.w.0)
+        .min(b.origin.x.0.saturating_add(b.w.0));
+    let y1 = a
+        .origin
+        .y
+        .0
+        .saturating_add(a.h.0)
+        .min(b.origin.y.0.saturating_add(b.h.0));
+    if x1 > x0 && y1 > y0 {
+        Some(rect(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "security")]
+fn security_fill<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_rect(t, r, color);
+    } else {
+        blend_rect(t, r, color);
+    }
+}
+
+#[cfg(feature = "security")]
+fn security_fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
+    let a = color >> 24;
+    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    if a == 255 {
+        fill_round(t, r, rad, color);
+    } else {
+        blend_round(t, r, rad, color);
+    }
+}
+
+#[cfg(feature = "security")]
+#[allow(clippy::too_many_arguments)]
+fn security_text<T: PixelTarget>(
+    t: &mut T,
+    r: Rect,
+    s: &str,
+    color: u32,
+    scale: u16,
+    bold: bool,
+    align: aui_security::TextAlign,
+) {
+    if s.is_empty() || r.w.0 == 0 || r.h.0 == 0 {
+        return;
+    }
+    let weight = if bold {
+        FontWeight::SemiBold
+    } else {
+        FontWeight::Regular
+    };
+    let tw = text_w_weight(s, scale, weight);
+    let x = match align {
+        aui_security::TextAlign::Left => r.origin.x.0,
+        aui_security::TextAlign::Center => r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0.saturating_sub(tw) / 2),
+        aui_security::TextAlign::Right => r
+            .origin
+            .x
+            .0
+            .saturating_add(r.w.0.saturating_sub(tw)),
+    };
+    // 按 scale 放大后的墨迹包围盒垂直居中；`text_vcenter_y` 只按 1× 字形量墨迹，
+    // scale=2 的大标题会被放到偏下约 9px，压住下方 16px 副标题（r36 实拍）。
+    let y = if scale > 1 {
+        if let Some((it, ib)) = text_ink_bounds(s) {
+            let sc = scale as u32;
+            let ink_top = it as u32 * sc;
+            let ink_h = ((ib as u32) - (it as u32) + 1) * sc;
+            let centered = r.origin.y.0 as u32 + (r.h.0 as u32).saturating_sub(ink_h) / 2;
+            centered.saturating_sub(ink_top).min(u16::MAX as u32) as u16
+        } else {
+            r.origin
+                .y
+                .0
+                .saturating_add(r.h.0.saturating_sub(16u16.saturating_mul(scale)) / 2)
+        }
+    } else {
+        text_vcenter_y(r.origin.y.0, r.h.0, s)
+    };
+    let max_x = r.origin.x.0.saturating_add(r.w.0);
+    draw_text_clipped_weight(t, x, y, s, color, scale, Some(max_x), weight);
+}
+
+#[cfg(feature = "security")]
+struct SecurityCanvas<'a, 't, T: PixelTarget> {
+    d: &'a Desktop,
+    t: &'t mut T,
+    clip: Option<Rect>,
+}
+
+#[cfg(feature = "security")]
+impl<T: PixelTarget> aui_security::SecurityDraw for SecurityCanvas<'_, '_, T> {
+    fn fill(&mut self, r: Rect, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            security_fill(&mut t, r, color);
+        } else {
+            security_fill(&mut *self.t, r, color);
+        }
+    }
+
+    fn fill_round(&mut self, r: Rect, radius: u16, color: u32) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            security_fill_round(&mut t, r, radius, color);
+        } else {
+            security_fill_round(&mut *self.t, r, radius, color);
+        }
+    }
+
+    fn stroke_round(&mut self, r: Rect, radius: u16, thickness: u16, color: u32) {
+        let blend = (color >> 24) != 0xFF;
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            stroke_round(&mut t, r, radius, thickness, color, blend);
+        } else {
+            stroke_round(&mut *self.t, r, radius, thickness, color, blend);
+        }
+    }
+
+    fn text(
+        &mut self,
+        r: Rect,
+        s: &str,
+        color: u32,
+        scale: u16,
+        bold: bool,
+        align: aui_security::TextAlign,
+    ) {
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            security_text(&mut t, r, s, color, scale, bold, align);
+        } else {
+            security_text(&mut *self.t, r, s, color, scale, bold, align);
+        }
+    }
+
+    fn text_width(&self, s: &str, scale: u16, bold: bool) -> u16 {
+        let weight = if bold {
+            FontWeight::SemiBold
+        } else {
+            FontWeight::Regular
+        };
+        text_w_weight(s, scale, weight)
+    }
+
+    fn icon(&mut self, r: Rect, icon: aui_security::SecurityIcon, color: u32) {
+        let ic = security_icon_mapped(icon);
+        let c = self.clip;
+        if let Some(clip) = c {
+            let mut t = RoundClip::new(&mut *self.t, clip, 0);
+            draw_icon(&mut t, r, ic, color, false);
+        } else {
+            draw_icon(&mut *self.t, r, ic, color, false);
+        }
+    }
+
+    fn set_clip(&mut self, clip: Rect) {
+        self.clip = Some(clip);
+    }
+
+    fn clear_clip(&mut self) {
+        self.clip = None;
+    }
+
+    fn clickable(&mut self, r: Rect) {
+        let vis = match self.clip {
+            Some(c) => security_intersect(r, c),
+            None => Some(r),
+        };
+        if let Some(r) = vis {
+            self.d.note_window_clickable(App::Security, r);
+        }
+    }
+}
+
+#[cfg(feature = "security")]
+fn paint_security<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Security);
+    let mut canvas = SecurityCanvas {
+        d,
+        t,
+        clip: None,
+    };
+    aui_security::paint(&d.security, &mut canvas, c, Some(d.ptr));
+}
+
+#[cfg(not(feature = "security"))]
+fn paint_security<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let c = d.content_rect(App::Security);
     fill_rect(t, c, C_BG2);
 }
 
@@ -17893,242 +18510,4 @@ mod tests {
             assert!(ratio >= 4.5, "语言徽标 {lang:?} 仅 {ratio:.2}:1");
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// 安全中心（ADR-881）：独立 crate `aui-security` 的绘制适配器
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "security")]
-fn security_icon_mapped(ic: aui_security::SecurityIcon) -> Icon {
-    match ic {
-        aui_security::SecurityIcon::Shield => Icon::Shield,
-        aui_security::SecurityIcon::Search => Icon::Search,
-        aui_security::SecurityIcon::Activity => Icon::Activity,
-        aui_security::SecurityIcon::Refresh => Icon::Refresh,
-        aui_security::SecurityIcon::FileText => Icon::FileText,
-        aui_security::SecurityIcon::Gear => Icon::Gear,
-        aui_security::SecurityIcon::Folder => Icon::Folder,
-        aui_security::SecurityIcon::Trash => Icon::Trash,
-        aui_security::SecurityIcon::Check => Icon::Check,
-        aui_security::SecurityIcon::Info => Icon::Info,
-    }
-}
-
-#[cfg(feature = "security")]
-fn security_intersect(a: Rect, b: Rect) -> Option<Rect> {
-    let x0 = a.origin.x.0.max(b.origin.x.0);
-    let y0 = a.origin.y.0.max(b.origin.y.0);
-    let x1 = a
-        .origin
-        .x
-        .0
-        .saturating_add(a.w.0)
-        .min(b.origin.x.0.saturating_add(b.w.0));
-    let y1 = a
-        .origin
-        .y
-        .0
-        .saturating_add(a.h.0)
-        .min(b.origin.y.0.saturating_add(b.h.0));
-    if x1 > x0 && y1 > y0 {
-        Some(rect(x0, y0, x1 - x0, y1 - y0))
-    } else {
-        None
-    }
-}
-
-#[cfg(feature = "security")]
-fn security_fill<T: PixelTarget>(t: &mut T, r: Rect, color: u32) {
-    let a = color >> 24;
-    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
-        return;
-    }
-    if a == 255 {
-        fill_rect(t, r, color);
-    } else {
-        blend_rect(t, r, color);
-    }
-}
-
-#[cfg(feature = "security")]
-fn security_fill_round<T: PixelTarget>(t: &mut T, r: Rect, rad: u16, color: u32) {
-    let a = color >> 24;
-    if a == 0 || r.w.0 == 0 || r.h.0 == 0 {
-        return;
-    }
-    if a == 255 {
-        fill_round(t, r, rad, color);
-    } else {
-        blend_round(t, r, rad, color);
-    }
-}
-
-#[cfg(feature = "security")]
-#[allow(clippy::too_many_arguments)]
-fn security_text<T: PixelTarget>(
-    t: &mut T,
-    r: Rect,
-    s: &str,
-    color: u32,
-    scale: u16,
-    bold: bool,
-    align: aui_security::TextAlign,
-) {
-    if s.is_empty() || r.w.0 == 0 || r.h.0 == 0 {
-        return;
-    }
-    let weight = if bold {
-        FontWeight::SemiBold
-    } else {
-        FontWeight::Regular
-    };
-    let tw = text_w_weight(s, scale, weight);
-    let x = match align {
-        aui_security::TextAlign::Left => r.origin.x.0,
-        aui_security::TextAlign::Center => r
-            .origin
-            .x
-            .0
-            .saturating_add(r.w.0.saturating_sub(tw) / 2),
-        aui_security::TextAlign::Right => r
-            .origin
-            .x
-            .0
-            .saturating_add(r.w.0.saturating_sub(tw)),
-    };
-    // 按 scale 放大后的墨迹包围盒垂直居中；`text_vcenter_y` 只按 1× 字形量墨迹，
-    // scale=2 的大标题会被放到偏下约 9px，压住下方 16px 副标题（r36 实拍）。
-    let y = if scale > 1 {
-        if let Some((it, ib)) = text_ink_bounds(s) {
-            let sc = scale as u32;
-            let ink_top = it as u32 * sc;
-            let ink_h = ((ib as u32) - (it as u32) + 1) * sc;
-            let centered = r.origin.y.0 as u32 + (r.h.0 as u32).saturating_sub(ink_h) / 2;
-            centered.saturating_sub(ink_top).min(u16::MAX as u32) as u16
-        } else {
-            r.origin
-                .y
-                .0
-                .saturating_add(r.h.0.saturating_sub(16u16.saturating_mul(scale)) / 2)
-        }
-    } else {
-        text_vcenter_y(r.origin.y.0, r.h.0, s)
-    };
-    let max_x = r.origin.x.0.saturating_add(r.w.0);
-    draw_text_clipped_weight(t, x, y, s, color, scale, Some(max_x), weight);
-}
-
-#[cfg(feature = "security")]
-struct SecurityCanvas<'a, 't, T: PixelTarget> {
-    d: &'a Desktop,
-    t: &'t mut T,
-    clip: Option<Rect>,
-}
-
-#[cfg(feature = "security")]
-impl<T: PixelTarget> aui_security::SecurityDraw for SecurityCanvas<'_, '_, T> {
-    fn fill(&mut self, r: Rect, color: u32) {
-        let c = self.clip;
-        if let Some(clip) = c {
-            let mut t = RoundClip::new(&mut *self.t, clip, 0);
-            security_fill(&mut t, r, color);
-        } else {
-            security_fill(&mut *self.t, r, color);
-        }
-    }
-
-    fn fill_round(&mut self, r: Rect, radius: u16, color: u32) {
-        let c = self.clip;
-        if let Some(clip) = c {
-            let mut t = RoundClip::new(&mut *self.t, clip, 0);
-            security_fill_round(&mut t, r, radius, color);
-        } else {
-            security_fill_round(&mut *self.t, r, radius, color);
-        }
-    }
-
-    fn stroke_round(&mut self, r: Rect, radius: u16, thickness: u16, color: u32) {
-        let blend = (color >> 24) != 0xFF;
-        let c = self.clip;
-        if let Some(clip) = c {
-            let mut t = RoundClip::new(&mut *self.t, clip, 0);
-            stroke_round(&mut t, r, radius, thickness, color, blend);
-        } else {
-            stroke_round(&mut *self.t, r, radius, thickness, color, blend);
-        }
-    }
-
-    fn text(
-        &mut self,
-        r: Rect,
-        s: &str,
-        color: u32,
-        scale: u16,
-        bold: bool,
-        align: aui_security::TextAlign,
-    ) {
-        let c = self.clip;
-        if let Some(clip) = c {
-            let mut t = RoundClip::new(&mut *self.t, clip, 0);
-            security_text(&mut t, r, s, color, scale, bold, align);
-        } else {
-            security_text(&mut *self.t, r, s, color, scale, bold, align);
-        }
-    }
-
-    fn text_width(&self, s: &str, scale: u16, bold: bool) -> u16 {
-        let weight = if bold {
-            FontWeight::SemiBold
-        } else {
-            FontWeight::Regular
-        };
-        text_w_weight(s, scale, weight)
-    }
-
-    fn icon(&mut self, r: Rect, icon: aui_security::SecurityIcon, color: u32) {
-        let ic = security_icon_mapped(icon);
-        let c = self.clip;
-        if let Some(clip) = c {
-            let mut t = RoundClip::new(&mut *self.t, clip, 0);
-            draw_icon(&mut t, r, ic, color, false);
-        } else {
-            draw_icon(&mut *self.t, r, ic, color, false);
-        }
-    }
-
-    fn set_clip(&mut self, clip: Rect) {
-        self.clip = Some(clip);
-    }
-
-    fn clear_clip(&mut self) {
-        self.clip = None;
-    }
-
-    fn clickable(&mut self, r: Rect) {
-        let vis = match self.clip {
-            Some(c) => security_intersect(r, c),
-            None => Some(r),
-        };
-        if let Some(r) = vis {
-            self.d.note_window_clickable(App::Security, r);
-        }
-    }
-}
-
-#[cfg(feature = "security")]
-fn paint_security<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let c = d.content_rect(App::Security);
-    let mut canvas = SecurityCanvas {
-        d,
-        t,
-        clip: None,
-    };
-    aui_security::paint(&d.security, &mut canvas, c, Some(d.ptr));
-}
-
-#[cfg(not(feature = "security"))]
-fn paint_security<T: PixelTarget>(d: &Desktop, t: &mut T) {
-    let c = d.content_rect(App::Security);
-    fill_rect(t, c, C_BG2);
 }

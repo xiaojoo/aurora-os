@@ -1,7 +1,7 @@
 //! RustMusic 风格界面布局、绘制与交互命中（`aui-music`）。
 //!
-//! 布局分四块：顶栏（品牌/返回/搜索/头像/设置）、左侧栏（快捷磁贴/资料库/歌单/固定专辑/资料卡）、
-//! 主区域（首页/专辑/艺人/流派/文件夹/歌单/收藏/最近/队列/搜索/音频设置）与底部播放栏。
+//! 布局分三块：顶部 ORIGIN 全局导航条（返回/搜索/9 个功能标签/品牌/头像/设置）、
+//! 主区域（首页/专辑/艺人/流派/文件夹/歌单/收藏/最近/队列/搜索/音频设置）与底部播放栏（无侧栏）。
 //! 所有坐标都从内容矩形 `content` 推导，适配 800×600 起的窗口尺寸。
 
 use aui_core::{Point, Px, Rect};
@@ -9,38 +9,67 @@ use aui_core::{Point, Px, Rect};
 use crate::{
     fmt_time, fmt_u16, mix_rgb, Album, Cover, IdList, LyricLine, Music, Nav, Page, Playlist, Track,
     ALBUM_COUNT, ARTIST_COUNT, DAC_NAMES, DAC_SPECS, DAC_SUBS, FOLDER_COUNT, FOLDER_NAMES, FOLDER_PATHS,
-    GENRE_COUNT, MIX_COUNT, MIX_NAMES, MIX_SUBS, PLAYLIST_COUNT, QUALITY_NAMES, TRACK_COUNT,
+    GENRE_COUNT, MIX_COUNT, PLAYLIST_COUNT, QUALITY_NAMES, TRACK_COUNT, TRACKS,
 };
 
 // ---------------------------------------------------------------------------
 // 配色、图标与绘制后端抽象
 // ---------------------------------------------------------------------------
 
-/// 深色 RustMusic 风格配色。
+/// ORIGIN 深色配色（#1F1F1F 底 + #8482F8 紫强调；2026-12-27 首页改版）。
 pub struct Palette;
 
 impl Palette {
-    pub const TOP: u32 = 0xFF_0A_0F_0C;
-    pub const SIDEBAR: u32 = 0xFF_09_0E_0B;
-    pub const MAIN: u32 = 0xFF_0D_13_10;
-    pub const PLAYER: u32 = 0xFF_0B_11_0E;
-    pub const PLAYER_STRIP: u32 = 0xFF_08_0D_0A;
-    pub const CARD: u32 = 0xFF_14_1E_19;
-    pub const CARD2: u32 = 0xFF_1A_27_21;
-    pub const HOVER: u32 = 0xFF_1B_2A_22;
-    pub const ROW_CURRENT: u32 = 0xFF_12_25_1B;
-    pub const CHIP: u32 = 0xFF_18_24_1E;
-    pub const CHIP_ACTIVE: u32 = 0xFF_20_46_32;
-    pub const BORDER: u32 = 0xFF_22_31_29;
-    pub const TEXT: u32 = 0xFF_EE_F5_F0;
-    pub const TEXT2: u32 = 0xFF_A8_B7_AE;
-    pub const TEXT3: u32 = 0xFF_70_83_78;
-    pub const ACCENT: u32 = 0xFF_2B_D8_7A;
-    pub const ACCENT_SOFT: u32 = 0xFF_18_3A_28;
-    pub const ACCENT_DIM: u32 = 0xFF_2A_5A_3F;
-    pub const DARK: u32 = 0xFF_06_12_0B;
-    pub const OVERLAY: u32 = 0xD8_05_0A_07;
+    pub const TOP: u32 = 0xFF_1F_1F_1F;
+    pub const SIDEBAR: u32 = 0xFF_1A_1A_1B;
+    pub const MAIN: u32 = 0xFF_1F_1F_1F;
+    pub const PLAYER: u32 = 0xFF_1A_1A_1B;
+    pub const CARD: u32 = 0xFF_2A_2A_2C;
+    pub const CARD2: u32 = 0xFF_32_32_35;
+    pub const HOVER: u32 = 0xFF_2E_2E_31;
+    pub const ROW_CURRENT: u32 = 0xFF_2B_2A_4E;
+    pub const CHIP: u32 = 0xFF_2A_2A_2D;
+    pub const CHIP_ACTIVE: u32 = 0xFF_35_33_66;
+    pub const BORDER: u32 = 0xFF_3A_3A_3D;
+    pub const TEXT: u32 = 0xFF_F5_F5_F7;
+    pub const TEXT2: u32 = 0xFF_C7_C7_CC;
+    pub const TEXT3: u32 = 0xFF_8E_8E_93;
+    pub const ACCENT: u32 = 0xFF_84_82_F8;
+    pub const ACCENT_SOFT: u32 = 0xFF_2C_2B_57;
+    pub const ACCENT_DIM: u32 = 0xFF_4A_48_7F;
+    pub const DARK: u32 = 0xFF_14_14_16;
+    pub const OVERLAY: u32 = 0xD8_10_10_12;
+    /// ORIGIN 首页顶部胶囊标签组底色与工具条分隔线。
+    pub const TAB_BG: u32 = 0xFF_38_38_3A;
+    pub const DIVIDER: u32 = 0xFF_3F_3F_42;
+    /// 最小化迷你播放器卡片与桌面歌词悬浮条（不透明深色底，保证局部脏区重绘幂等）。
+    pub const MINI_BG: u32 = 0xFF_1B_1B_1F;
+    pub const MINI_BORDER: u32 = 0xFF_36_36_3B;
+    pub const DESKTOP_LYRICS_BG: u32 = 0xFF_15_15_18;
+    pub const DESKTOP_LYRICS_BORDER: u32 = 0xFF_45_43_8A;
+    /// 整页歌词（Now Playing）：深青黑底 + 青色光晕封面 + 灰白歌词。
+    pub const NOW_BG_TOP: u32 = 0xFF_0D_19_1B;
+    pub const NOW_BG_BOTTOM: u32 = 0xFF_10_14_17;
+    pub const NOW_TITLE: u32 = 0xFF_A9_E8_E4;
+    pub const NOW_GLOW: u32 = 0xFF_2F_9E_9A;
+    pub const NOW_PILL_BG: u32 = 0xFF_16_37_3B;
+    pub const NOW_PILL_TEXT: u32 = 0xFF_7F_E3_DC;
+    pub const NOW_WAVE: u32 = 0xFF_63_E2_DA;
+    pub const NOW_WAVE_HOT: u32 = 0xFF_8C_F3_EC;
+    pub const NOW_WAVE_DIM: u32 = 0xFF_2B_6A_6B;
+    pub const NOW_LYRIC: u32 = 0xFF_8B_97_99;
+    pub const NOW_LYRIC_ACTIVE: u32 = 0xFF_F5_F7_F7;
+    /// 整页歌词右上角折叠（收起歌词页）按钮。
+    pub const NOW_BTN_BG: u32 = 0xFF_16_33_36;
+    pub const NOW_BTN_HOVER: u32 = 0xFF_22_4B_4E;
 }
+
+/// 最小化迷你播放器卡片尺寸（参考 360×180 深色圆角卡片）。
+pub const MINI_PLAYER_W: u16 = 360;
+pub const MINI_PLAYER_H: u16 = 180;
+/// 桌面歌词悬浮条尺寸。
+pub const DESKTOP_LYRICS_W: u16 = 680;
+pub const DESKTOP_LYRICS_H: u16 = 86;
 
 /// 文本对齐。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +111,14 @@ pub enum MusicIcon {
     Sparkle,
     Clock,
     Device,
+    /// ORIGIN 首页工具条：四宫格视图、列表视图、筛选漏斗、前进箭头。
+    Grid,
+    List,
+    Funnel,
+    Forward,
+    /// 播放栏/迷你卡片：桌面歌词开关、恢复/画中画。
+    DesktopLyrics,
+    MiniPlayer,
 }
 
 /// 音乐播放器绘制后端抽象（桌面像素后端与测试记录器都实现它）。
@@ -100,6 +137,9 @@ pub trait MusicDraw {
     fn set_clip_round(&mut self, clip: Rect, radius: u16);
     fn clear_clip(&mut self);
     fn clickable(&mut self, r: Rect);
+    /// 外层滚动裁剪区：与当前圆角裁剪叠加，不覆盖自身裁剪。
+    fn set_scissor(&mut self, _scissor: Rect) {}
+    fn clear_scissor(&mut self) {}
 }
 
 /// 播放栏命中。
@@ -113,9 +153,13 @@ pub enum PlayerHit {
     Like,
     Lyrics,
     Queue,
+    /// 桌面歌词悬浮条开关。
+    DesktopLyrics,
     Seek,
     Volume,
     Output,
+    /// 播放栏左侧歌曲封面图标：点击进入歌词界面。
+    Cover,
 }
 
 /// 界面命中项。
@@ -151,6 +195,16 @@ pub enum Hit {
     DsdDop,
     Quality(u8),
     DacTest,
+    /// ORIGIN 首页：顶部 7 个胶囊标签、品牌标识、Favorites、视图切换与专辑卡。
+    HomeTab(u8),
+    HomeLogo,
+    HomeFav,
+    HomeGrid,
+    HomeList,
+    /// 整页歌词左侧波形条：点击按位置跳转进度。
+    LyricsWave,
+    /// 整页歌词右上角折叠按钮：点击关闭歌词页回到原页面。
+    LyricsCollapse,
 }
 
 // ---------------------------------------------------------------------------
@@ -184,9 +238,7 @@ impl Txt {
     }
 }
 
-pub(crate) const TOP_H: u16 = 42;
-pub(crate) const SIDEBAR_W: u16 = 196;
-pub(crate) const PLAYER_H: u16 = 92;
+pub(crate) const PLAYER_H: u16 = 72;
 pub(crate) const MAIN_PAD: u16 = 16;
 pub(crate) const ROW_H: u16 = 30;
 
@@ -286,30 +338,33 @@ fn t_right(d: &mut dyn MusicDraw, x: u16, y: u16, w: u16, h: u16, s: &str, color
 #[derive(Clone, Copy)]
 pub(crate) struct Frame {
     pub c: Rect,
-    pub top: Rect,
-    pub sidebar: Rect,
     pub main: Rect,
     pub body: Rect,
     pub player: Rect,
 }
 
-pub(crate) fn frame(c: Rect) -> Frame {
-    let top = rect(c.origin.x.0, c.origin.y.0, c.w.0, TOP_H.min(c.h.0));
-    let player_h = PLAYER_H.min(c.h.0.saturating_sub(TOP_H));
+/// ORIGIN 顶部导航占用的高度（全宽单行 / 紧凑双行）。
+pub(crate) fn origin_header_h(c: Rect) -> u16 {
+    if c.w.0 >= 1180 { 60 } else { 82 }
+}
+
+/// 全宽框架（无侧栏）：顶部 ORIGIN 导航条 + 主区 + 底部播放栏。
+pub(crate) fn frame_home(c: Rect) -> Frame {
+    let player_h = PLAYER_H.min(c.h.0);
     let player_y = c.origin.y.0.saturating_add(c.h.0).saturating_sub(player_h);
     let player = rect(c.origin.x.0, player_y, c.w.0, player_h);
-    let mid_y = top.origin.y.0.saturating_add(top.h.0);
-    let mid_h = player_y.saturating_sub(mid_y);
-    let side_w = SIDEBAR_W.min(c.w.0 / 3);
-    let sidebar = rect(c.origin.x.0, mid_y, side_w, mid_h);
-    let main_x = c.origin.x.0.saturating_add(side_w);
-    let main_w = c.w.0.saturating_sub(side_w);
-    let main = rect(main_x, mid_y, main_w, mid_h);
-    let body = rect(main_x, mid_y.saturating_add(8), main_w, mid_h.saturating_sub(14));
+    let hdr = origin_header_h(c).min(player_y.saturating_sub(c.origin.y.0));
+    let main_y = c.origin.y.0.saturating_add(hdr);
+    let main_h = player_y.saturating_sub(main_y);
+    let main = rect(c.origin.x.0, main_y, c.w.0, main_h);
+    let body = rect(
+        main.origin.x.0,
+        main.origin.y.0.saturating_add(8),
+        main.w.0,
+        main.h.0.saturating_sub(14),
+    );
     Frame {
         c,
-        top,
-        sidebar,
         main,
         body,
         player,
@@ -356,31 +411,8 @@ pub(crate) fn view_rect(f: &Frame, page: Page) -> Rect {
         | Page::Artists
         | Page::Genres
         | Page::Folders
-        | Page::Playlists => rect(mx, my + 68, mw, mh.saturating_sub(74)),
+        | Page::Playlists => rect(mx, my + 84, mw, mh.saturating_sub(90)),
     }
-}
-
-// ---- 顶栏几何 ----
-
-pub(crate) fn top_search_rect(f: &Frame) -> Rect {
-    let sx = f.sidebar.origin.x.0 + 42;
-    let limit = f.c.origin.x.0.saturating_add(f.c.w.0).saturating_sub(170);
-    let sw = limit.saturating_sub(sx);
-    rect(sx, f.top.origin.y.0 + 7, sw, 28)
-}
-
-pub(crate) fn top_back_rect(f: &Frame) -> Rect {
-    rect(f.sidebar.origin.x.0 + 8, f.top.origin.y.0 + 8, 26, 26)
-}
-
-pub(crate) fn top_profile_rect(f: &Frame) -> Rect {
-    let right = f.c.origin.x.0.saturating_add(f.c.w.0);
-    rect(right.saturating_sub(146), f.top.origin.y.0 + 7, 96, 28)
-}
-
-pub(crate) fn top_gear_rect(f: &Frame) -> Rect {
-    let right = f.c.origin.x.0.saturating_add(f.c.w.0);
-    rect(right.saturating_sub(42), f.top.origin.y.0 + 7, 30, 30)
 }
 
 // ---- 播放栏几何 ----
@@ -401,13 +433,9 @@ pub(crate) struct PlayerL {
     pub like: Rect,
     pub lyrics: Rect,
     pub queue: Rect,
+    pub dlyrics: Rect,
     pub vol_icon: Rect,
     pub vol_bar: Rect,
-    pub strip: Rect,
-    pub fmt_chip: Rect,
-    pub quality: Rect,
-    pub path: Rect,
-    pub output_chip: Rect,
 }
 
 pub(crate) fn player_layout(f: &Frame) -> PlayerL {
@@ -415,14 +443,15 @@ pub(crate) fn player_layout(f: &Frame) -> PlayerL {
     let px = p.origin.x.0;
     let py = p.origin.y.0;
     let pw = p.w.0;
-    let ph = p.h.0;
-    let cover = rect(px + 12, py + 9, 44, 44);
+    // 左侧封面 + 曲名/艺人作为一组在 72px 播放栏内垂直居中（原先贴顶对齐，
+    // 去掉底条后下方留白明显多于上方）；右侧控件与中间进度条保持原几何。
+    let cover = rect(px + 12, py + (PLAYER_H - 44) / 2, 44, 44);
     let left_w = ((u32::from(pw) * 23 / 100) as u16).clamp(150, 240);
     let lx = px + 64;
     let lw = left_w.saturating_sub(72);
-    let title = rect(lx, py + 9, lw, 18);
-    let artist = rect(lx, py + 28, lw, 14);
-    let right_w: u16 = if pw >= 1000 { 232 } else { 212 };
+    let title = rect(lx, py + 19, lw, 18);
+    let artist = rect(lx, py + 38, lw, 14);
+    let right_w: u16 = if pw >= 1000 { 260 } else { 240 };
     let right_x = rright(p).saturating_sub(right_w + 10);
     let avail = pw.saturating_sub(left_w + right_w + 24);
     let cw = avail.min(420);
@@ -441,15 +470,9 @@ pub(crate) fn player_layout(f: &Frame) -> PlayerL {
     let like = rect(right_x, py + 8, 24, 24);
     let lyrics = rect(right_x + 28, py + 8, 24, 24);
     let queue = rect(right_x + 56, py + 8, 24, 24);
-    let vol_icon = rect(right_x + 88, py + 9, 22, 22);
-    let vol_bar = rect(right_x + 114, py + 13, right_w.saturating_sub(114), 16);
-    let strip = rect(px, py + 62, pw, ph.saturating_sub(62));
-    let fmt_chip = rect(px + 12, strip.origin.y.0 + 7, 44, 18);
-    let quality = rect(px + 62, strip.origin.y.0 + 7, 238, 18);
-    let output_chip = rect(rright(p).saturating_sub(142), strip.origin.y.0 + 6, 132, 20);
-    let path_x = px + 306;
-    let path_w = output_chip.origin.x.0.saturating_sub(8).saturating_sub(path_x);
-    let path = rect(path_x, strip.origin.y.0 + 7, path_w, 16);
+    let dlyrics = rect(right_x + 84, py + 8, 24, 24);
+    let vol_icon = rect(right_x + 116, py + 9, 22, 22);
+    let vol_bar = rect(right_x + 142, py + 13, right_w.saturating_sub(142), 16);
     PlayerL {
         cover,
         title,
@@ -465,13 +488,9 @@ pub(crate) fn player_layout(f: &Frame) -> PlayerL {
         like,
         lyrics,
         queue,
+        dlyrics,
         vol_icon,
         vol_bar,
-        strip,
-        fmt_chip,
-        quality,
-        path,
-        output_chip,
     }
 }
 
@@ -491,198 +510,231 @@ pub(crate) fn volume_at(l: &PlayerL, x: u16) -> u8 {
     ((u32::from(dx) * 100) / u32::from(l.vol_bar.w.0)) as u8
 }
 
-// ---- 侧栏几何 ----
+// ---- ORIGIN 顶部导航与首页几何（全宽：搜索 / 胶囊标签 / 品牌 / 工具条 / 5 列专辑网格） ----
 
-pub(crate) const QUICK_LABELS: [&str; 6] = ["首页", "曲目", "专辑", "艺人", "流派", "文件夹"];
-
-pub(crate) fn quick_rects(f: &Frame) -> [[Rect; 3]; 2] {
-    let sx = f.sidebar.origin.x.0 + 8;
-    let sy = f.sidebar.origin.y.0 + 8;
-    let sw = f.sidebar.w.0.saturating_sub(16);
-    let gap = 5u16;
-    let tw = sw.saturating_sub(gap * 2) / 3;
-    let mut out = [[rect(0, 0, 0, 0); 3]; 2];
-    let mut row = 0usize;
-    while row < 2 {
-        let mut col = 0usize;
-        while col < 3 {
-            let x = sx + (col as u16) * (tw + gap);
-            let y = sy + (row as u16) * 42;
-            out[row][col] = rect(x, y, tw, 38);
-            col += 1;
-        }
-        row += 1;
-    }
-    out
-}
-
-pub(crate) fn sidebar_library_rect(f: &Frame) -> Rect {
-    let q = quick_rects(f);
-    rect(
-        f.sidebar.origin.x.0 + 8,
-        rbottom(q[1][0]).saturating_add(8),
-        f.sidebar.w.0.saturating_sub(16),
-        34,
-    )
-}
-
-pub(crate) const SIDEBAR_ROWS: usize = 5;
-
-#[derive(Clone, Copy)]
-pub(crate) enum SideRow {
-    Liked,
-    Recent,
-    Playlist(u8),
-}
-
-pub(crate) const SIDEBAR_ROW_SPECS: [SideRow; SIDEBAR_ROWS] = [
-    SideRow::Liked,
-    SideRow::Recent,
-    SideRow::Playlist(0),
-    SideRow::Playlist(1),
-    SideRow::Playlist(3),
+/// 顶部全局导航标签（与各页实际功能一一对应；侧栏所有入口都在这里）。
+pub(crate) const NAV_TABS: [&str; 9] = [
+    "首页",
+    "曲目",
+    "专辑",
+    "艺人",
+    "流派",
+    "文件夹",
+    "歌单",
+    "收藏",
+    "最近",
 ];
+pub(crate) const NAV_TAB_COUNT: usize = NAV_TABS.len();
+const NAV_TAB_W_FULL: [u16; 9] = [54, 54, 54, 54, 54, 68, 54, 54, 54];
+const NAV_TAB_W_COMPACT: [u16; 9] = [50, 50, 50, 50, 50, 64, 50, 50, 50];
+pub(crate) const HOME_COLS: usize = 5;
+const HOME_PAD: u16 = 20;
+const HOME_HEADER_H: u16 = 60;
+const HOME_HEADER_H_COMPACT: u16 = 82;
 
-pub(crate) fn sidebar_playlist_header_y(f: &Frame) -> u16 {
-    rbottom(sidebar_library_rect(f)).saturating_add(10)
-}
-
-pub(crate) fn sidebar_row_rects(f: &Frame) -> [Rect; SIDEBAR_ROWS] {
-    let start = sidebar_playlist_header_y(f).saturating_add(18);
-    let mut out = [rect(0, 0, 0, 0); SIDEBAR_ROWS];
-    let mut i = 0usize;
-    while i < SIDEBAR_ROWS {
-        out[i] = rect(
-            f.sidebar.origin.x.0 + 8,
-            start + (i as u16) * 22,
-            f.sidebar.w.0.saturating_sub(16),
-            22,
-        );
-        i += 1;
+/// 当前页面高亮的顶部标签下标；非导航页（设置/搜索）不高亮。
+pub(crate) fn nav_active_tab(page: Page) -> Option<usize> {
+    match page {
+        Page::Home => Some(0),
+        Page::Tracks | Page::Queue => Some(1),
+        Page::Albums | Page::AlbumDetail(_) => Some(2),
+        Page::Artists | Page::ArtistDetail(_) => Some(3),
+        Page::Genres | Page::GenreDetail(_) => Some(4),
+        Page::Folders | Page::FolderDetail(_) => Some(5),
+        Page::Playlists | Page::PlaylistDetail(_) => Some(6),
+        Page::Liked => Some(7),
+        Page::Recent => Some(8),
+        _ => None,
     }
-    out
 }
-
-pub(crate) const PINNED_ALBUMS: [u8; 2] = [0, 2];
-
-pub(crate) fn sidebar_pinned_header_y(f: &Frame) -> u16 {
-    let rows = sidebar_row_rects(f);
-    rbottom(rows[SIDEBAR_ROWS - 1]).saturating_add(8)
-}
-
-pub(crate) fn sidebar_pinned_rects(f: &Frame) -> [Rect; 2] {
-    let start = sidebar_pinned_header_y(f).saturating_add(20);
-    [
-        rect(f.sidebar.origin.x.0 + 8, start, f.sidebar.w.0.saturating_sub(16), 20),
-        rect(f.sidebar.origin.x.0 + 8, start + 22, f.sidebar.w.0.saturating_sub(16), 20),
-    ]
-}
-
-pub(crate) fn sidebar_profile_rect(f: &Frame) -> Rect {
-    rect(
-        f.sidebar.origin.x.0 + 8,
-        rbottom(f.sidebar).saturating_sub(42),
-        f.sidebar.w.0.saturating_sub(16),
-        34,
-    )
-}
-
-// ---- 首页几何 ----
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub(crate) struct HomeL {
     pub inner_x: u16,
     pub inner_w: u16,
-    pub hero: Rect,
-    pub cover: Rect,
-    pub cover_sz: u16,
-    pub panel: Rect,
-    pub info_x: u16,
-    pub info_w: u16,
-    pub hero_seek: Rect,
-    pub hero_play: Rect,
-    pub hero_shuffle: Rect,
-    pub hero_like: Rect,
-    pub upnext_rows: [Rect; 2],
-    pub recent_rows: [Rect; 2],
-    pub mix_sec_y: u16,
-    pub mix_cards: [Rect; 4],
-    pub mix_art_h: u16,
+    pub compact: bool,
+    pub search: Rect,
+    pub search_line: Rect,
+    pub tab_group: Rect,
+    pub tabs: [Rect; NAV_TAB_COUNT],
+    pub logo: Rect,
+    pub logo_mark: Rect,
+    pub brand: Rect,
+    pub profile: Rect,
+    pub gear: Rect,
+    pub toolbar_y: u16,
+    pub back: Rect,
+    pub fwd: Rect,
+    pub fav: Rect,
+    pub grid_btn: Rect,
+    pub list_btn: Rect,
+    pub artist_filter: Rect,
+    pub add_filter: Rect,
+    pub stats: Rect,
+    pub view: Rect,
+    pub gx0: u16,
+    pub gy0: u16,
+    pub cols: u16,
+    pub cell_w: u16,
+    pub art_h: u16,
+    pub cell_h: u16,
+    pub gap_x: u16,
+    pub gap_y: u16,
+    pub step_x: u16,
+    pub step_y: u16,
 }
 
 pub(crate) fn home_layout(f: &Frame) -> HomeL {
-    let inner_x = f.main.origin.x.0 + MAIN_PAD;
-    let inner_w = f.main.w.0.saturating_sub(MAIN_PAD * 2);
-    let top = f.body.origin.y.0;
-    let hero = rect(inner_x, top + 40, inner_w, 184);
-    let compact = inner_w < 730;
-    let cover_sz: u16 = if compact { 108 } else { 132 };
-    let cover = rect(
-        hero.origin.x.0 + 16,
-        hero.origin.y.0 + (184 - cover_sz) / 2,
-        cover_sz,
-        cover_sz,
-    );
-    let panel_w: u16 = if compact { 172 } else { 204 };
-    let panel = rect(
-        rright(hero).saturating_sub(12 + panel_w),
-        hero.origin.y.0 + 10,
-        panel_w,
-        164,
-    );
-    let info_x = rright(cover).saturating_add(18);
-    let info_w = panel.origin.x.0.saturating_sub(18).saturating_sub(info_x);
-    let hero_seek = rect(info_x, hero.origin.y.0 + 86, info_w, 16);
-    let hero_play = rect(info_x, hero.origin.y.0 + 120, 94, 32);
-    let hero_shuffle = rect(info_x + 102, hero.origin.y.0 + 120, 32, 32);
-    let hero_like = rect(info_x + 142, hero.origin.y.0 + 120, 32, 32);
-    let up_y = panel.origin.y.0 + 26;
-    let upnext_rows = [
-        rect(panel.origin.x.0 + 8, up_y, panel.w.0.saturating_sub(16), 20),
-        rect(panel.origin.x.0 + 8, up_y + 22, panel.w.0.saturating_sub(16), 20),
-    ];
-    let rec_y = panel.origin.y.0 + 88;
-    let recent_rows = [
-        rect(panel.origin.x.0 + 8, rec_y, panel.w.0.saturating_sub(16), 18),
-        rect(panel.origin.x.0 + 8, rec_y + 20, panel.w.0.saturating_sub(16), 18),
-    ];
-    let mix_sec_y = rbottom(hero).saturating_add(14);
-    let (mix_cards, mix_art_h) = mix_cards_rects(f, mix_sec_y + 62);
+    let c = f.c;
+    let x = c.origin.x.0;
+    let y = c.origin.y.0;
+    let w = c.w.0;
+    let full = w >= 1180;
+    let pad = if full { 20 } else { 12 };
+    let inner_x = x.saturating_add(pad);
+    let inner_w = w.saturating_sub(pad * 2);
+
+    // 第一行右侧：齿轮 / 用户头像 / ORIGIN 品牌。
+    let gear = rect(x + w - pad - 26, y + 14, 26, 26);
+    let profile = rect(gear.origin.x.0.saturating_sub(34), y + 14, 26, 26);
+    let mark_sz: u16 = 22;
+    let brand_w: u16 = if full { 58 } else { 0 };
+    let logo_w = mark_sz + if full { 6 + brand_w } else { 0 };
+    let logo_x = profile.origin.x.0.saturating_sub(12 + logo_w);
+    let logo = rect(logo_x, y + 8, logo_w, 38);
+    let logo_mark = rect(logo_x, y + 16, mark_sz, mark_sz);
+    let brand = rect(logo_x + mark_sz + 6, y + 12, brand_w, 32);
+
+    // 第一行左侧：搜索（图标 + 输入 + 底线；整框可悬停/聚焦）；紧凑模式标签另起一行。
+    let search_w: u16 = if full { 232 } else { 104 };
+    let search = rect(inner_x, y + 8, search_w, 40);
+    let search_line = rect(inner_x + 10, y + 42, search_w.saturating_sub(20), 2);
+
+    let widths: &[u16; NAV_TAB_COUNT] = if full { &NAV_TAB_W_FULL } else { &NAV_TAB_W_COMPACT };
+    let mut total = 0u16;
+    let mut i = 0usize;
+    while i < NAV_TAB_COUNT {
+        total = total.saturating_add(widths[i]);
+        i += 1;
+    }
+    let (gx, tab_y, group_h) = if full {
+        let left = rright(search) + 8;
+        let right = profile.origin.x.0.saturating_sub(8);
+        let avail = right.saturating_sub(left);
+        (left + avail.saturating_sub(total) / 2, y + 10, 38u16)
+    } else {
+        (inner_x + inner_w.saturating_sub(total) / 2, y + 44, 34u16)
+    };
+    let tab_group = rect(gx, tab_y, total, group_h);
+    let mut tabs = [rect(0, 0, 0, 0); NAV_TAB_COUNT];
+    let mut tx = gx;
+    i = 0;
+    while i < NAV_TAB_COUNT {
+        tabs[i] = rect(tx + 2, tab_y + 2, widths[i].saturating_sub(4), group_h - 4);
+        tx = tx.saturating_add(widths[i]);
+        i += 1;
+    }
+
+    // 第二行工具条：前进/后退 | Favorites | 网格/列表 | Album Artist | Add filter | 右对齐统计。
+    let ty = y + if full { HOME_HEADER_H } else { HOME_HEADER_H_COMPACT };
+    let by = ty + 8;
+    let back = rect(inner_x + 2, by, 24, 28);
+    let fwd = rect(back.origin.x.0 + 28, by, 24, 28);
+    let sep1 = rright(fwd) + 12;
+    let fav = rect(sep1 + 14, by, 118, 28);
+    let sep2 = rright(fav) + 12;
+    let grid_btn = rect(sep2 + 10, by, 28, 28);
+    let list_btn = rect(rright(grid_btn) + 4, by, 28, 28);
+    let sep3 = rright(list_btn) + 12;
+    let artist_filter;
+    let add_filter;
+    let stats;
+    if full {
+        artist_filter = rect(sep3 + 10, ty + 4, 112, 36);
+        let sep4 = rright(artist_filter) + 8;
+        add_filter = rect(sep4 + 10, by, 122, 28);
+        stats = rect(inner_x + inner_w.saturating_sub(280), ty, 280, 44);
+    } else {
+        artist_filter = rect(0, 0, 0, 0);
+        add_filter = rect(0, 0, 0, 0);
+        let sw = 220u16.min(inner_w.saturating_sub(280));
+        stats = rect(inner_x + inner_w.saturating_sub(sw), ty, sw, 44);
+    }
+
+    // 内容区：5 列等宽方形封面网格，列距/行距按窗口宽度收缩。
+    let area_y = ty + 44;
+    let bottom = f.player.origin.y.0.saturating_sub(4);
+    let view = rect(x, area_y, w, bottom.saturating_sub(area_y));
+    let gap_x: u16 = if full { 28 } else { 12 };
+    let cols = HOME_COLS as u16;
+    let grid_w = view.w.0.saturating_sub(HOME_PAD * 2);
+    let cell_w = grid_w.saturating_sub(gap_x * (cols - 1)) / cols;
+    let step_x = cell_w + gap_x;
+    let art_h = cell_w;
+    let cell_h = art_h + 58;
+    let gap_y: u16 = 18;
+    let step_y = cell_h + gap_y;
     HomeL {
         inner_x,
         inner_w,
-        hero,
-        cover,
-        cover_sz,
-        panel,
-        info_x,
-        info_w,
-        hero_seek,
-        hero_play,
-        hero_shuffle,
-        hero_like,
-        upnext_rows,
-        recent_rows,
-        mix_sec_y,
-        mix_cards,
-        mix_art_h,
+        compact: !full,
+        search,
+        search_line,
+        tab_group,
+        tabs,
+        logo,
+        logo_mark,
+        brand,
+        profile,
+        gear,
+        toolbar_y: ty,
+        back,
+        fwd,
+        fav,
+        grid_btn,
+        list_btn,
+        artist_filter,
+        add_filter,
+        stats,
+        view,
+        gx0: view.origin.x.0 + HOME_PAD,
+        gy0: view.origin.y.0 + 6,
+        cols,
+        cell_w,
+        art_h,
+        cell_h,
+        gap_x,
+        gap_y,
+        step_x,
+        step_y,
     }
 }
 
-pub(crate) fn mix_cards_rects(f: &Frame, art_y: u16) -> ([Rect; 4], u16) {
-    let inner_x = f.main.origin.x.0 + MAIN_PAD;
-    let inner_w = f.main.w.0.saturating_sub(MAIN_PAD * 2);
-    let gap = 10u16;
-    let cw = inner_w.saturating_sub(gap * 3) / 4;
-    let art_h = 86u16;
-    let mut out = [rect(0, 0, 0, 0); 4];
-    let mut i = 0usize;
-    while i < 4 {
-        let x = inner_x + (i as u16) * (cw + gap);
-        out[i] = rect(x, art_y, cw, art_h);
-        i += 1;
+/// 第 `i` 张专辑卡在首页网格中的位置（含滚动偏移）。
+pub(crate) fn home_card_pos(l: &HomeL, i: usize, scroll: u16) -> (u16, i32) {
+    let col = (i % HOME_COLS) as u16;
+    let row = (i / HOME_COLS) as u16;
+    let x = l.gx0 + col * l.step_x;
+    let y = i32::from(l.gy0) + i32::from(row) * i32::from(l.step_y) - i32::from(scroll);
+    (x, y)
+}
+
+#[allow(dead_code)]
+pub(crate) fn home_card_rect(l: &HomeL, i: usize, scroll: u16) -> Rect {
+    let (x, y) = home_card_pos(l, i, scroll);
+    rect(x, y.max(0) as u16, l.cell_w, l.cell_h)
+}
+
+pub(crate) fn home_grid_total(l: &HomeL, n: usize) -> u16 {
+    if n == 0 {
+        return 0;
     }
-    (out, art_h)
+    let rows = (n + HOME_COLS - 1) / HOME_COLS;
+    (rows as u16)
+        .saturating_mul(l.step_y)
+        .saturating_sub(l.gap_y)
+        .saturating_add(l.gy0.saturating_sub(l.view.origin.y.0))
 }
 
 // ---- 列表列几何 ----
@@ -1068,23 +1120,88 @@ pub(crate) fn mix_cover(k: usize) -> Cover {
 
 /// 程序化封面图案。`outer` 是绘制完成后恢复的裁剪区。
 pub(crate) fn draw_cover(d: &mut dyn MusicDraw, r: Rect, cover: Cover, radius: u16, outer: Option<(Rect, u16)>) {
-    if r.w.0 < 4 || r.h.0 < 4 {
+    draw_cover_at(
+        d,
+        i32::from(r.origin.x.0),
+        i32::from(r.origin.y.0),
+        i32::from(r.w.0),
+        i32::from(r.h.0),
+        cover,
+        radius,
+        outer,
+    );
+}
+
+/// 程序化封面图案（顶部 `y` 允许为负：滚动时只露出下半截的专辑卡图案保持原位，不被上移）。
+pub(crate) fn draw_cover_at(
+    d: &mut dyn MusicDraw,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    cover: Cover,
+    radius: u16,
+    outer: Option<(Rect, u16)>,
+) {
+    draw_cover_inner(d, x, y, w, h, cover, radius, outer, false);
+}
+
+/// 程序化封面图案（居中缩略版）：播放栏/迷你卡片的小封面把主视觉居中，
+/// 避免直接从大封面按原偏置比例裁切后图案偏到右侧、边缘被切掉。
+fn draw_cover_centered(d: &mut dyn MusicDraw, r: Rect, cover: Cover, radius: u16, outer: Option<(Rect, u16)>) {
+    draw_cover_inner(
+        d,
+        i32::from(r.origin.x.0),
+        i32::from(r.origin.y.0),
+        i32::from(r.w.0),
+        i32::from(r.h.0),
+        cover,
+        radius,
+        outer,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cover_inner(
+    d: &mut dyn MusicDraw,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    cover: Cover,
+    radius: u16,
+    outer: Option<(Rect, u16)>,
+    centered: bool,
+) {
+    if w < 4 || h < 4 || x < 0 || x + w > 50_000 {
         return;
     }
-    d.set_clip_round(r, radius);
-    let x = i32::from(r.origin.x.0);
-    let y = i32::from(r.origin.y.0);
-    let w = i32::from(r.w.0);
-    let h = i32::from(r.h.0);
-    d.fill(r, 0xFF00_0000 | cover.bg);
+    let top = y.max(0);
+    let bottom = (y + h).min(50_000);
+    if bottom <= top {
+        return;
+    }
+    let vis = rect(x as u16, top as u16, w as u16, (bottom - top) as u16);
+    if y >= 0 && bottom == y + h {
+        d.set_clip_round(vis, radius);
+    } else {
+        d.set_clip(vis);
+    }
+    d.fill(vis, 0xFF00_0000 | cover.bg);
     match cover.pattern {
         crate::PAT_RINGS => {
-            let cx = x + w * 72 / 100;
-            let cy = y + h * 46 / 100;
-            d.circle(cx, cy, (w * 58 / 100).max(4), 0xFF00_0000 | cover.bg2);
-            d.ring(cx, cy, (w * 46 / 100).max(3), (w / 38).max(2), 0xFF00_0000 | cover.fg1);
-            d.ring(cx, cy, (w * 33 / 100).max(2), (w / 46).max(2), 0xFF00_0000 | cover.fg2);
-            d.ring(cx, cy, (w * 21 / 100).max(2), (w / 30).max(2), 0xFF00_0000 | cover.fg1);
+            let cx = if centered { x + w / 2 } else { x + w * 72 / 100 };
+            let cy = if centered { y + h / 2 } else { y + h * 46 / 100 };
+            let (bg_pct, r1_pct, r2_pct, r3_pct) = if centered {
+                (45, 41, 29, 18)
+            } else {
+                (58, 46, 33, 21)
+            };
+            d.circle(cx, cy, (w * bg_pct / 100).max(4), 0xFF00_0000 | cover.bg2);
+            d.ring(cx, cy, (w * r1_pct / 100).max(3), (w / 38).max(2), 0xFF00_0000 | cover.fg1);
+            d.ring(cx, cy, (w * r2_pct / 100).max(2), (w / 46).max(2), 0xFF00_0000 | cover.fg2);
+            d.ring(cx, cy, (w * r3_pct / 100).max(2), (w / 30).max(2), 0xFF00_0000 | cover.fg1);
             d.circle(cx, cy, (w * 10 / 100).max(1), 0xFF00_0000 | cover.fg2);
         }
         crate::PAT_STRIPES => {
@@ -1092,14 +1209,19 @@ pub(crate) fn draw_cover(d: &mut dyn MusicDraw, r: Rect, cover: Cover, radius: u
             let mut by = y + band / 2;
             let mut k = 0usize;
             while by < y + h && k < 8 {
-                let yy = by.max(0) as u16;
-                let bh = band.min(y + h - by).max(1) as u16;
-                d.fill(rect(r.origin.x.0, yy, r.w.0, bh), 0xFF00_0000 | cover.bg2);
+                let y0 = by.max(0);
+                let y1 = (by + band).min(y + h).min(50_000);
+                if y1 > y0 {
+                    d.fill(
+                        rect(x as u16, y0 as u16, w as u16, (y1 - y0) as u16),
+                        0xFF00_0000 | cover.bg2,
+                    );
+                }
                 by += band * 2;
                 k += 1;
             }
-            let cx = x + w * 70 / 100;
-            let cy = y + h * 55 / 100;
+            let cx = if centered { x + w / 2 } else { x + w * 70 / 100 };
+            let cy = if centered { y + h / 2 } else { y + h * 55 / 100 };
             d.circle(cx, cy, (w * 34 / 100).max(3), 0xFF00_0000 | cover.fg1);
             d.circle(cx, cy, (w * 17 / 100).max(2), 0xFF00_0000 | cover.bg);
             d.circle(cx, cy, (w * 8 / 100).max(1), 0xFF00_0000 | cover.fg2);
@@ -1140,8 +1262,8 @@ pub(crate) fn draw_cover(d: &mut dyn MusicDraw, r: Rect, cover: Cover, radius: u
                 gy += step;
                 row += 1;
             }
-            let cx = x + w * 66 / 100;
-            let cy = y + h * 44 / 100;
+            let cx = if centered { x + w / 2 } else { x + w * 66 / 100 };
+            let cy = if centered { y + h / 2 } else { y + h * 44 / 100 };
             d.ring(cx, cy, (w * 28 / 100).max(3), (w / 24).max(2), 0xFF00_0000 | cover.fg2);
         }
         _ => {
@@ -1164,7 +1286,9 @@ pub(crate) fn draw_cover(d: &mut dyn MusicDraw, r: Rect, cover: Cover, radius: u
                 }
                 k += 1;
             }
-            d.circle(x + w * 76 / 100, y + h * 24 / 100, (w * 11 / 100).max(2), 0xFF00_0000 | cover.fg2);
+            let cx = if centered { x + w / 2 } else { x + w * 76 / 100 };
+            let cy = if centered { y + h / 2 } else { y + h * 24 / 100 };
+            d.circle(cx, cy, (w * 11 / 100).max(2), 0xFF00_0000 | cover.fg2);
         }
     }
     match outer {
@@ -1175,257 +1299,11 @@ pub(crate) fn draw_cover(d: &mut dyn MusicDraw, r: Rect, cover: Cover, radius: u
 
 fn mini_cover(d: &mut dyn MusicDraw, r: Rect, album: u8, radius: u16, outer: Option<(Rect, u16)>) {
     let a: &Album = Music::album(album);
-    draw_cover(d, r, a.cover, radius, outer);
+    draw_cover_centered(d, r, a.cover, radius, outer);
 }
 
 // ---------------------------------------------------------------------------
 // 顶栏
-// ---------------------------------------------------------------------------
-
-fn paint_top(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>) {
-    let top = f.top;
-    d.fill(top, Palette::TOP);
-    let ty = top.origin.y.0;
-    let bx = f.c.origin.x.0 + 14;
-    let logo = rect(bx, top.origin.y.0 + (TOP_H - 18) / 2, 18, 18);
-    d.fill_round(logo, 5, Palette::ACCENT);
-    d.icon(rect(logo.origin.x.0 + 2, logo.origin.y.0 + 2, 14, 14), MusicIcon::Music, Palette::DARK);
-    let brand_x = bx + 26;
-    let brand_w = d.text_width("Aurora Music", 1, true);
-    t_left(d, brand_x, ty, 120, TOP_H, "Aurora Music", Palette::TEXT, 1, true);
-    let beta = rect(brand_x + brand_w + 6, top.origin.y.0 + 15, 34, 13);
-    d.fill_round(beta, 6, Palette::CHIP_ACTIVE);
-    t_center(d, beta.origin.x.0, beta.origin.y.0, beta.w.0, beta.h.0, "BETA", Palette::ACCENT, 1, true);
-
-    let back = top_back_rect(f);
-    let back_enabled = m.back_enabled() || m.page() != Page::Home;
-    if hover == Some(Hit::Back) && back_enabled {
-        d.fill_round(back, 7, Palette::HOVER);
-    }
-    let back_col = if back_enabled { Palette::TEXT } else { Palette::TEXT3 };
-    d.icon(rect(back.origin.x.0 + 5, back.origin.y.0 + 5, 16, 16), MusicIcon::Back, back_col);
-    if back_enabled {
-        d.clickable(back);
-    }
-
-    let sr = top_search_rect(f);
-    let focus = m.search_focused();
-    d.fill_round(sr, 8, Palette::CHIP);
-    d.stroke_round(sr, 8, 1, if focus { Palette::ACCENT } else { Palette::BORDER });
-    d.icon(rect(sr.origin.x.0 + 8, sr.origin.y.0 + 6, 15, 15), MusicIcon::Search, Palette::TEXT3);
-    let q = m.search_text();
-    let tx = sr.origin.x.0 + 28;
-    let tw = sr.w.0.saturating_sub(36);
-    if q.is_empty() {
-        let ph = if focus { "输入曲目、专辑或艺人" } else { "搜索曲目、专辑、艺人" };
-        t_left(d, tx, sr.origin.y.0, tw, sr.h.0, ph, Palette::TEXT3, 1, false);
-    } else if focus {
-        let s = Txt::new().push(q).push("|");
-        t_left(d, tx, sr.origin.y.0, tw, sr.h.0, s.as_str(), Palette::TEXT, 1, false);
-    } else {
-        t_left(d, tx, sr.origin.y.0, tw, sr.h.0, q, Palette::TEXT, 1, false);
-    }
-    d.clickable(sr);
-
-    let pf = top_profile_rect(f);
-    if hover == Some(Hit::Profile) {
-        d.fill_round(pf, 8, Palette::HOVER);
-    }
-    let av_cx = i32::from(pf.origin.x.0) + 15;
-    let av_cy = i32::from(pf.origin.y.0) + 14;
-    d.circle(av_cx, av_cy, 10, Palette::ACCENT);
-    t_center(d, pf.origin.x.0 + 5, pf.origin.y.0 + 5, 20, 18, "A", Palette::DARK, 1, true);
-    t_left(d, pf.origin.x.0 + 31, pf.origin.y.0, 54, pf.h.0, "Alex", Palette::TEXT, 1, true);
-    d.clickable(pf);
-
-    let gear = top_gear_rect(f);
-    if hover == Some(Hit::SettingsGear) {
-        d.fill_round(gear, 8, Palette::HOVER);
-    }
-    let gcol = if m.page() == Page::Settings { Palette::ACCENT } else { Palette::TEXT2 };
-    d.icon(rect(gear.origin.x.0 + 7, gear.origin.y.0 + 7, 16, 16), MusicIcon::Gear, gcol);
-    d.clickable(gear);
-}
-
-// ---------------------------------------------------------------------------
-// 侧栏
-// ---------------------------------------------------------------------------
-
-fn quick_selected(idx: usize, page: Page) -> bool {
-    match idx {
-        0 => page == Page::Home,
-        1 => matches!(page, Page::Tracks | Page::Liked | Page::Recent | Page::Queue | Page::Search),
-        2 => matches!(page, Page::Albums | Page::AlbumDetail(_)),
-        3 => matches!(page, Page::Artists | Page::ArtistDetail(_)),
-        4 => matches!(page, Page::Genres | Page::GenreDetail(_)),
-        _ => matches!(page, Page::Folders | Page::FolderDetail(_)),
-    }
-}
-
-fn quick_icon(idx: usize) -> MusicIcon {
-    match idx {
-        0 => MusicIcon::Home,
-        1 => MusicIcon::Tracks,
-        2 => MusicIcon::Albums,
-        3 => MusicIcon::Artists,
-        4 => MusicIcon::Genres,
-        _ => MusicIcon::Folder,
-    }
-}
-
-fn side_row_spec(i: usize) -> (SideRow, &'static str, Hit, MusicIcon) {
-    match SIDEBAR_ROW_SPECS[i] {
-        SideRow::Liked => (SideRow::Liked, "我的收藏", Hit::Nav(Nav::Liked), MusicIcon::Heart),
-        SideRow::Recent => (SideRow::Recent, "最近播放", Hit::Nav(Nav::Recent), MusicIcon::Clock),
-        SideRow::Playlist(p) => {
-            let pl: &Playlist = Music::playlist(p);
-            let ic = if pl.smart != 0 { MusicIcon::Sparkle } else { MusicIcon::Music };
-            (SideRow::Playlist(p), pl.name, Hit::Nav(Nav::Playlist(p)), ic)
-        }
-    }
-}
-
-fn side_row_selected(m: &Music, spec: SideRow) -> bool {
-    match spec {
-        SideRow::Liked => m.page() == Page::Liked,
-        SideRow::Recent => m.page() == Page::Recent,
-        SideRow::Playlist(p) => matches!(m.page(), Page::PlaylistDetail(x) if x == p),
-    }
-}
-
-fn paint_sidebar(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>) {
-    let side = f.sidebar;
-    d.fill(side, Palette::SIDEBAR);
-    let quick = quick_rects(f);
-    let mut idx = 0usize;
-    while idx < 6 {
-        let r = quick[idx / 3][idx % 3];
-        let sel = quick_selected(idx, m.page());
-        let hot = hover == Some(Hit::Quick(idx as u8));
-        let bg = if sel {
-            Palette::ACCENT_SOFT
-        } else if hot {
-            Palette::CARD2
-        } else {
-            Palette::CARD
-        };
-        d.fill_round(r, 8, bg);
-        if sel {
-            d.stroke_round(r, 8, 1, Palette::ACCENT_DIM);
-        }
-        let fg = if sel { Palette::ACCENT } else if hot { Palette::TEXT } else { Palette::TEXT2 };
-        d.icon(
-            rect(r.origin.x.0 + r.w.0.saturating_sub(16) / 2, r.origin.y.0 + 5, 16, 16),
-            quick_icon(idx),
-            fg,
-        );
-        t_center(d, r.origin.x.0, r.origin.y.0 + 22, r.w.0, 12, QUICK_LABELS[idx], fg, 1, sel);
-        d.clickable(r);
-        idx += 1;
-    }
-
-    let lib = sidebar_library_rect(f);
-    let lib_on = hover == Some(Hit::Nav(Nav::Library)) || m.page() == Page::Tracks;
-    d.fill_round(lib, 8, if lib_on { Palette::CARD2 } else { Palette::CARD });
-    if lib_on {
-        d.stroke_round(lib, 8, 1, Palette::ACCENT_DIM);
-    }
-    d.icon(
-        rect(lib.origin.x.0 + 8, lib.origin.y.0 + 9, 16, 16),
-        MusicIcon::Library,
-        if lib_on { Palette::ACCENT } else { Palette::TEXT2 },
-    );
-    t_left(d, lib.origin.x.0 + 30, lib.origin.y.0 + 2, lib.w.0.saturating_sub(36), 16, "音乐资料库", Palette::TEXT, 1, true);
-    t_left(d, lib.origin.x.0 + 30, lib.origin.y.0 + 16, lib.w.0.saturating_sub(36), 14, "本地 · 20 首", Palette::TEXT3, 1, false);
-    d.clickable(lib);
-
-    let phy = sidebar_playlist_header_y(f);
-    t_left(d, side.origin.x.0 + 14, phy, 90, 14, "歌单", Palette::TEXT3, 1, true);
-    let mut cb = [0u8; 8];
-    let cs = fmt_u16((PLAYLIST_COUNT - 1) as u16, &mut cb);
-    t_right(d, side.origin.x.0 + side.w.0 - 50, phy, 36, 14, cs, Palette::TEXT3, 1, false);
-
-    let rows = sidebar_row_rects(f);
-    let mut i = 0usize;
-    while i < SIDEBAR_ROWS {
-        let r = rows[i];
-        let (spec, label, hit, icon) = side_row_spec(i);
-        let selected = side_row_selected(m, spec);
-        let hot = hover == Some(hit);
-        if selected {
-            d.fill_round(r, 6, Palette::ACCENT_SOFT);
-        } else if hot {
-            d.fill_round(r, 6, Palette::HOVER);
-        }
-        let fg = if selected { Palette::ACCENT } else if hot { Palette::TEXT } else { Palette::TEXT2 };
-        d.icon(rect(r.origin.x.0 + 6, r.origin.y.0 + 4, 14, 14), icon, fg);
-        let cnt_w: u16 = 26;
-        let name_w = r.w.0.saturating_sub(24 + cnt_w + 4);
-        t_left(d, r.origin.x.0 + 24, r.origin.y.0, name_w, r.h.0, label, fg, 1, selected);
-        let count: Option<u16> = match spec {
-            SideRow::Liked => {
-                let mut c = 0u16;
-                let mut k = 0u8;
-                while usize::from(k) < TRACK_COUNT {
-                    if m.is_liked(k) {
-                        c += 1;
-                    }
-                    k += 1;
-                }
-                Some(c)
-            }
-            SideRow::Recent => Some(m.recent().len() as u16),
-            SideRow::Playlist(_) => None,
-        };
-        if let Some(n) = count {
-            let mut nb = [0u8; 8];
-            let ns = fmt_u16(n, &mut nb);
-            t_right(d, r.origin.x.0 + r.w.0 - 30, r.origin.y.0, cnt_w, r.h.0, ns, Palette::TEXT3, 1, false);
-        }
-        d.clickable(r);
-        i += 1;
-    }
-
-    let piny = sidebar_pinned_header_y(f);
-    t_left(d, side.origin.x.0 + 14, piny, 120, 14, "固定专辑", Palette::TEXT3, 1, true);
-    let pins = sidebar_pinned_rects(f);
-    let mut k = 0usize;
-    while k < PINNED_ALBUMS.len() {
-        let r = pins[k];
-        let a_id = PINNED_ALBUMS[k];
-        let a: &Album = Music::album(a_id);
-        let sel = m.page() == Page::AlbumDetail(a_id);
-        let hit = Hit::Nav(Nav::PinnedAlbum(a_id));
-        let hot = hover == Some(hit);
-        if sel {
-            d.fill_round(r, 6, Palette::ACCENT_SOFT);
-        } else if hot {
-            d.fill_round(r, 6, Palette::HOVER);
-        }
-        let mc = rect(r.origin.x.0 + 6, r.origin.y.0 + 3, 14, 14);
-        d.fill_round(mc, 3, 0xFF00_0000 | a.cover.bg2);
-        d.circle(i32::from(mc.origin.x.0) + 9, i32::from(mc.origin.y.0) + 7, 3, 0xFF00_0000 | a.cover.fg1);
-        let fg = if sel { Palette::ACCENT } else if hot { Palette::TEXT } else { Palette::TEXT2 };
-        t_left(d, r.origin.x.0 + 26, r.origin.y.0, r.w.0.saturating_sub(30), r.h.0, a.title, fg, 1, sel);
-        d.clickable(r);
-        k += 1;
-    }
-
-    let prof = sidebar_profile_rect(f);
-    let ph = hover == Some(Hit::Nav(Nav::Profile)) || m.page() == Page::Settings;
-    d.fill_round(prof, 8, if ph { Palette::CARD2 } else { Palette::CARD });
-    d.stroke_round(prof, 8, 1, if ph { Palette::ACCENT_DIM } else { Palette::BORDER });
-    let cx = i32::from(prof.origin.x.0) + 17;
-    let cy = i32::from(prof.origin.y.0) + 17;
-    d.circle(cx, cy, 11, Palette::ACCENT);
-    t_center(d, prof.origin.x.0 + 7, prof.origin.y.0 + 8, 20, 18, "A", Palette::DARK, 1, true);
-    t_left(d, prof.origin.x.0 + 34, prof.origin.y.0 + 3, prof.w.0.saturating_sub(38), 16, "Alex", Palette::TEXT, 1, true);
-    t_left(d, prof.origin.x.0 + 34, prof.origin.y.0 + 17, prof.w.0.saturating_sub(38), 14, "本地资料库", Palette::TEXT3, 1, false);
-    d.clickable(prof);
-}
-
-// ---------------------------------------------------------------------------
-// 播放栏
 // ---------------------------------------------------------------------------
 
 fn quality_text(t: &Track) -> Txt {
@@ -1458,10 +1336,20 @@ fn paint_player(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>)
     let outer = (p, 0u16);
     d.fill(p, Palette::PLAYER);
 
+    let cover_hot = hover == Some(Hit::Top(PlayerHit::Cover)) && m.current().is_some();
     if let Some(id) = m.current() {
         let t: &Track = Music::track(id);
         mini_cover(d, l.cover, t.album, 8, Some(outer));
-        t_left(d, l.title.origin.x.0, l.title.origin.y.0, l.title.w.0, l.title.h.0, t.title, Palette::TEXT, 1, true);
+        if cover_hot || m.lyrics_open() {
+            d.stroke_round(
+                rect(l.cover.origin.x.0.saturating_sub(1), l.cover.origin.y.0.saturating_sub(1), l.cover.w.0 + 2, l.cover.h.0 + 2),
+                9,
+                1,
+                if cover_hot { Palette::ACCENT } else { Palette::ACCENT_DIM },
+            );
+        }
+        d.clickable(l.cover);
+        t_left(d, l.title.origin.x.0, l.title.origin.y.0, l.title.w.0, l.title.h.0, t.title, if cover_hot { Palette::ACCENT } else { Palette::TEXT }, 1, true);
         let s = Txt::new()
             .push(Music::artist_name(t.artist))
             .push(" · ")
@@ -1588,6 +1476,21 @@ fn paint_player(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>)
     );
     d.clickable(l.queue);
 
+    let dl_hot = hover == Some(Hit::Top(PlayerHit::DesktopLyrics));
+    if dl_hot || m.desktop_lyrics() {
+        d.fill_round(
+            l.dlyrics,
+            6,
+            if m.desktop_lyrics() { Palette::ACCENT_SOFT } else { Palette::HOVER },
+        );
+    }
+    d.icon(
+        rect(l.dlyrics.origin.x.0 + 4, l.dlyrics.origin.y.0 + 4, 16, 16),
+        MusicIcon::DesktopLyrics,
+        if m.desktop_lyrics() { Palette::ACCENT } else if dl_hot { Palette::TEXT } else { Palette::TEXT2 },
+    );
+    d.clickable(l.dlyrics);
+
     d.icon(rect(l.vol_icon.origin.x.0 + 3, l.vol_icon.origin.y.0 + 3, 16, 16), MusicIcon::Volume, Palette::TEXT2);
     let vb = rect(l.vol_bar.origin.x.0, l.vol_bar.origin.y.0 + 6, l.vol_bar.w.0, 4);
     d.fill_round(vb, 2, Palette::CHIP);
@@ -1596,34 +1499,44 @@ fn paint_player(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>)
         d.fill_round(rect(vb.origin.x.0, vb.origin.y.0, vw.max(2).min(vb.w.0), 4), 2, Palette::ACCENT);
     }
     d.clickable(l.vol_bar);
-
-    d.fill(l.strip, Palette::PLAYER_STRIP);
-    let sy = l.strip.origin.y.0;
-    if let Some(id) = cur_id {
-        let t: &Track = Music::track(id);
-        d.fill_round(l.fmt_chip, 5, Palette::CHIP_ACTIVE);
-        t_center(d, l.fmt_chip.origin.x.0, l.fmt_chip.origin.y.0, l.fmt_chip.w.0, l.fmt_chip.h.0, t.format, Palette::ACCENT, 1, true);
-        let qs = quality_text(t);
-        t_left(d, l.quality.origin.x.0, sy + 7, l.quality.w.0, 18, qs.as_str(), Palette::TEXT2, 1, false);
-        t_left(d, l.path.origin.x.0, sy + 7, l.path.w.0, 16, t.path, Palette::TEXT3, 1, false);
-    } else {
-        d.fill_round(l.fmt_chip, 5, Palette::CHIP);
-        t_center(d, l.fmt_chip.origin.x.0, l.fmt_chip.origin.y.0, l.fmt_chip.w.0, l.fmt_chip.h.0, "--", Palette::TEXT3, 1, true);
-        t_left(d, l.quality.origin.x.0, sy + 7, l.quality.w.0, 18, "无输出信号", Palette::TEXT3, 1, false);
-    }
-    let oc = l.output_chip;
-    let out_hot = hover == Some(Hit::Top(PlayerHit::Output));
-    d.fill_round(oc, 9, if out_hot { Palette::CARD2 } else { Palette::CHIP });
-    d.stroke_round(oc, 9, 1, if m.exclusive() { Palette::ACCENT_DIM } else { Palette::BORDER });
-    let dev = DAC_NAMES[usize::from(m.dac_device()).min(DAC_NAMES.len() - 1)];
-    let os = Txt::new().push(dev).push(if m.exclusive() { " · 位完美" } else { " · 共享" });
-    t_center(d, oc.origin.x.0 + 4, oc.origin.y.0, oc.w.0.saturating_sub(8), oc.h.0, os.as_str(), Palette::TEXT, 1, false);
-    d.clickable(oc);
 }
 
 // ---------------------------------------------------------------------------
 // 主区域
 // ---------------------------------------------------------------------------
+
+/// 滚动条几何：(轨道, 滑块)。无滚动或视口过小时返回 None。
+pub(crate) fn scrollbar_rects(view: Rect, scroll: u16, max_scroll: u16) -> Option<(Rect, Rect)> {
+    if max_scroll == 0 || view.h.0 < 24 {
+        return None;
+    }
+    let x = rright(view).saturating_sub(10);
+    let track = rect(x, view.origin.y.0 + 4, 4, view.h.0.saturating_sub(8));
+    if track.h.0 < 12 {
+        return None;
+    }
+    let content_h = u32::from(view.h.0) + u32::from(max_scroll);
+    let th = ((u32::from(track.h.0) * u32::from(view.h.0) / content_h) as u16)
+        .clamp(28, track.h.0)
+        .min(track.h.0);
+    let max_off = track.h.0 - th;
+    let off = ((u32::from(max_off) * u32::from(scroll.min(max_scroll))) / u32::from(max_scroll)) as u16;
+    Some((track, rect(x, track.origin.y.0 + off, 4, th)))
+}
+
+fn paint_scrollbar(d: &mut dyn MusicDraw, m: &Music, f: &Frame) {
+    let page = m.page();
+    let view = if page == Page::Home {
+        home_layout(f).view
+    } else {
+        view_rect(f, page)
+    };
+    let ms = input::max_scroll(m, f.c);
+    if let Some((track, thumb)) = scrollbar_rects(view, m.scroll(), ms) {
+        d.fill_round(track, 2, Palette::CHIP);
+        d.fill_round(thumb, 2, Palette::ACCENT);
+    }
+}
 
 fn paint_main(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>) {
     let clip = rect(f.main.origin.x.0, f.main.origin.y.0, f.main.w.0, f.main.h.0);
@@ -1645,6 +1558,8 @@ fn paint_main(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>) {
         Page::Search => paint_search(d, m, f, hover),
         Page::Settings => paint_settings(d, m, f, hover),
     }
+    d.clear_scissor();
+    paint_scrollbar(d, m, f);
     d.clear_clip();
 }
 
@@ -1845,178 +1760,427 @@ fn paint_standard_list(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Optio
 
 // ---- 首页 ----
 
-fn paint_home(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>) {
+fn library_stats_text() -> Txt {
+    let mut total_ms = 0u32;
+    let mut i = 0usize;
+    while i < TRACK_COUNT {
+        total_ms = total_ms.saturating_add(TRACKS[i].dur_ms);
+        i += 1;
+    }
+    let mins = total_ms / 60_000;
+    let mut ab = [0u8; 8];
+    let mut tb = [0u8; 8];
+    let mut hb = [0u8; 8];
+    let mut mb = [0u8; 8];
+    let mut t = Txt::new()
+        .push(fmt_u16(ALBUM_COUNT as u16, &mut ab))
+        .push(" albums  |  ")
+        .push(fmt_u16(TRACK_COUNT as u16, &mut tb))
+        .push(" tracks  |  ");
+    if mins >= 60 {
+        t = t
+            .push(fmt_u16((mins / 60) as u16, &mut hb))
+            .push("h ")
+            .push(fmt_u16((mins % 60) as u16, &mut mb))
+            .push("m");
+    } else {
+        t = t.push(fmt_u16(mins as u16, &mut mb)).push("m");
+    }
+    t
+}
+
+/// 全页面共用的 ORIGIN 顶部导航条（搜索 / 9 个中文功能标签 / ORIGIN 标识 / 头像 / 齿轮；无返回按钮）。
+fn paint_nav_header(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>) {
     let l = home_layout(f);
-    let body_clip = rect(f.body.origin.x.0, f.body.origin.y.0, f.body.w.0, f.body.h.0);
-    let outer = (body_clip, 0u16);
-    d.set_clip(body_clip);
-    let top = f.body.origin.y.0;
-    t_left(d, l.inner_x, top, l.inner_w.saturating_sub(220), 28, "下午好，Alex", Palette::TEXT, 2, true);
-    t_right(d, rright(f.body).saturating_sub(260), top + 10, 236, 16, "20 首曲目 · 11 张专辑 · 本地资料库", Palette::TEXT3, 1, false);
 
-    let hero = l.hero;
-    d.fill_round(hero, 16, 0xFF_14_24_1D);
-    d.stroke_round(hero, 16, 1, 0xFF_2B_3F_35);
-    if let Some(id) = m.current() {
-        let t: &Track = Music::track(id);
-        let album: &Album = Music::album(t.album);
-        draw_cover(d, l.cover, album.cover, 12, Some(outer));
-        let hy = hero.origin.y.0;
-        t_left(d, l.info_x, hy + 14, l.info_w, 14, "正在播放", Palette::ACCENT, 1, true);
-        t_left(d, l.info_x, hy + 31, l.info_w, 28, t.title, Palette::TEXT, 2, true);
-        let mut yb = [0u8; 8];
-        let ys = fmt_u16(t.year, &mut yb);
-        let meta = Txt::new()
-            .push(Music::artist_name(t.artist))
-            .push(" · ")
-            .push(album.title)
-            .push(" · ")
-            .push(ys);
-        t_left(d, l.info_x, hy + 66, l.info_w, 14, meta.as_str(), Palette::TEXT2, 1, false);
-
-        let dur = m.duration_ms();
-        let pos = m.pos_ms().min(dur);
-        let sb = l.hero_seek;
-        let bar_y = sb.origin.y.0 + 6;
-        d.fill_round(rect(sb.origin.x.0, bar_y, sb.w.0, 4), 2, Palette::CHIP);
-        let frac = if dur > 0 {
-            (u64::from(pos) * u64::from(sb.w.0) / u64::from(dur)) as u16
+    // 搜索（整框悬停/聚焦高亮 + 图标 + 输入/占位 + 底线；底线完整落在交互矩形内）。
+    let sr = l.search;
+    let s_hot = hover == Some(Hit::Search);
+    let s_focus = m.search_focused();
+    let s_act = s_hot || s_focus;
+    if s_hot || s_focus {
+        d.fill_round(sr, 9, if s_focus { Palette::CARD2 } else { Palette::HOVER });
+        d.stroke_round(sr, 9, 1, if s_focus { Palette::ACCENT_DIM } else { Palette::BORDER });
+    }
+    let s_col = if s_act {
+        mix_rgb(Palette::ACCENT, 0xFF_FF_FF_FF, if s_focus { 36 } else { 20 })
+    } else {
+        Palette::ACCENT
+    };
+    d.icon(
+        rect(sr.origin.x.0 + 8, sr.origin.y.0 + 11, 18, 18),
+        MusicIcon::Search,
+        s_col,
+    );
+    let q = m.search_text();
+    if !q.is_empty() {
+        let s = if s_focus {
+            Txt::new().push(q).push("|")
         } else {
-            0
+            Txt::new().push(q)
         };
-        if frac > 0 && dur > 0 {
-            d.fill_round(rect(sb.origin.x.0, bar_y, frac.max(2).min(sb.w.0), 4), 2, Palette::ACCENT);
-        }
-        if dur > 0 && sb.w.0 > 0 {
-            d.circle(
-                i32::from(sb.origin.x.0) + i32::from(frac),
-                i32::from(bar_y) + 2,
-                if hover == Some(Hit::HeroSeek) { 5 } else { 4 },
-                Palette::ACCENT,
+        t_left(
+            d,
+            sr.origin.x.0 + 32,
+            sr.origin.y.0 + 3,
+            sr.w.0.saturating_sub(40),
+            34,
+            s.as_str(),
+            Palette::TEXT,
+            1,
+            false,
+        );
+    } else {
+        let hint = if l.compact { "搜索" } else { "搜索歌曲、专辑、艺人" };
+        t_left(
+            d,
+            sr.origin.x.0 + 32,
+            sr.origin.y.0 + 3,
+            sr.w.0.saturating_sub(40),
+            34,
+            hint,
+            if s_act { Palette::TEXT2 } else { Palette::TEXT3 },
+            1,
+            false,
+        );
+    }
+    let line = if s_act {
+        l.search_line
+    } else {
+        rect(
+            l.search_line.origin.x.0,
+            l.search_line.origin.y.0 + 1,
+            l.search_line.w.0,
+            1,
+        )
+    };
+    d.fill(
+        line,
+        if s_focus {
+            Palette::ACCENT
+        } else if s_hot {
+            Palette::TEXT2
+        } else {
+            Palette::DIVIDER
+        },
+    );
+    d.clickable(sr);
+
+    // 9 个胶囊标签：当前页高亮，标签文字与实际页面一一对应。
+    d.fill_round(l.tab_group, 19, Palette::TAB_BG);
+    let active = nav_active_tab(m.page());
+    let mut i = 0usize;
+    while i < NAV_TAB_COUNT {
+        let tab = l.tabs[i];
+        let hit = Hit::HomeTab(i as u8);
+        if active == Some(i) {
+            let bg = if hover == Some(hit) {
+                mix_rgb(Palette::ACCENT, 0xFF_FF_FF_FF, 24)
+            } else {
+                Palette::ACCENT
+            };
+            d.fill_round(tab, 17, bg);
+            t_center(
+                d,
+                tab.origin.x.0 + 3,
+                tab.origin.y.0,
+                tab.w.0.saturating_sub(6),
+                tab.h.0,
+                NAV_TABS[i],
+                Palette::TEXT,
+                1,
+                true,
+            );
+        } else {
+            if hover == Some(hit) {
+                d.fill_round(tab, 17, Palette::HOVER);
+            }
+            t_center(
+                d,
+                tab.origin.x.0 + 3,
+                tab.origin.y.0,
+                tab.w.0.saturating_sub(6),
+                tab.h.0,
+                NAV_TABS[i],
+                Palette::TEXT2,
+                1,
+                false,
             );
         }
-        let mut tb = [0u8; 8];
-        let es = fmt_time(pos, &mut tb);
-        t_left(d, l.info_x, hy + 102, 40, 14, es, Palette::TEXT3, 1, false);
-        let mut tb2 = [0u8; 8];
-        let ds = fmt_time(dur, &mut tb2);
-        t_right(d, rright(sb).saturating_sub(40), hy + 102, 40, 14, ds, Palette::TEXT3, 1, false);
-        d.clickable(sb);
-
-        let playing = m.is_playing();
-        paint_pill_button(
-            d,
-            l.hero_play,
-            if playing { "暂停" } else { "播放" },
-            Some(if playing { MusicIcon::Pause } else { MusicIcon::Play }),
-            hover == Some(Hit::HeroPlay),
-            true,
-        );
-        d.clickable(l.hero_play);
-        let sh = l.hero_shuffle;
-        let sh_hot = hover == Some(Hit::HeroShuffle);
-        d.fill_round(sh, 9, if m.shuffle() { Palette::ACCENT_SOFT } else if sh_hot { Palette::CARD2 } else { Palette::CHIP });
-        d.stroke_round(sh, 9, 1, if m.shuffle() || sh_hot { Palette::ACCENT_DIM } else { Palette::BORDER });
-        d.icon(rect(sh.origin.x.0 + 8, sh.origin.y.0 + 8, 16, 16), MusicIcon::Shuffle, if m.shuffle() { Palette::ACCENT } else { Palette::TEXT2 });
-        d.clickable(sh);
-        let lk = l.hero_like;
-        let lk_hot = hover == Some(Hit::HeroLike);
-        let liked = m.is_liked(id);
-        d.fill_round(lk, 9, if liked { Palette::ACCENT_SOFT } else if lk_hot { Palette::CARD2 } else { Palette::CHIP });
-        d.stroke_round(lk, 9, 1, if liked || lk_hot { Palette::ACCENT_DIM } else { Palette::BORDER });
-        d.icon(
-            rect(lk.origin.x.0 + 8, lk.origin.y.0 + 8, 16, 16),
-            if liked { MusicIcon::HeartFilled } else { MusicIcon::Heart },
-            if liked { Palette::ACCENT } else { Palette::TEXT2 },
-        );
-        d.clickable(lk);
-    } else {
-        d.fill_round(l.cover, 12, Palette::CHIP);
-        d.icon(rect(l.cover.origin.x.0 + l.cover_sz / 2 - 12, l.cover.origin.y.0 + l.cover_sz / 2 - 12, 24, 24), MusicIcon::Music, Palette::TEXT3);
-        t_left(d, l.info_x, hero.origin.y.0 + 30, l.info_w, 28, "选择一首曲目开始", Palette::TEXT, 2, true);
+        d.clickable(tab);
+        i += 1;
     }
 
-    let panel = l.panel;
-    d.fill_round(panel, 12, 0xFF_0E_19_14);
-    d.stroke_round(panel, 12, 1, Palette::BORDER);
-    let px = panel.origin.x.0 + 10;
-    let pw = panel.w.0.saturating_sub(20);
-    let py = panel.origin.y.0;
-    t_left(d, px, py + 8, pw, 14, "接下来播放", Palette::TEXT3, 1, true);
-    let up = m.up_next(2);
+    // ORIGIN 圆盘标志。
+    let lm = l.logo_mark;
+    let lcx = i32::from(lm.origin.x.0) + 11;
+    let lcy = i32::from(lm.origin.y.0) + 11;
+    d.circle(lcx, lcy, 11, Palette::ACCENT);
+    d.circle(lcx, lcy, 6, 0xFF_2A_2A_56);
+    d.circle(lcx, lcy, 2, Palette::ACCENT);
+    if hover == Some(Hit::HomeLogo) {
+        d.ring(lcx, lcy, 12, 1, Palette::ACCENT_DIM);
+    }
+    if !l.compact {
+        t_left(
+            d,
+            l.brand.origin.x.0,
+            l.brand.origin.y.0,
+            l.brand.w.0,
+            l.brand.h.0,
+            "ORIGIN",
+            Palette::TEXT2,
+            1,
+            false,
+        );
+    }
+    d.clickable(l.logo);
+
+    // 用户头像（替代旧侧栏底部的 Alex 用户条）。
+    let pf = l.profile;
+    let p_hot = hover == Some(Hit::Profile);
+    let pcx = i32::from(pf.origin.x.0) + 13;
+    let pcy = i32::from(pf.origin.y.0) + 13;
+    d.circle(pcx, pcy, 12, if p_hot { Palette::ACCENT_SOFT } else { Palette::CARD2 });
+    if p_hot {
+        d.ring(pcx, pcy, 12, 1, Palette::ACCENT);
+    }
+    t_center(
+        d,
+        pf.origin.x.0,
+        pf.origin.y.0,
+        pf.w.0,
+        pf.h.0,
+        "A",
+        Palette::TEXT,
+        1,
+        true,
+    );
+    d.clickable(pf);
+
+    // 设置齿轮。
+    let gear = l.gear;
+    if hover == Some(Hit::SettingsGear) {
+        d.fill_round(gear, 7, Palette::HOVER);
+    }
+    d.icon(
+        rect(gear.origin.x.0 + 4, gear.origin.y.0 + 4, 18, 18),
+        MusicIcon::Gear,
+        Palette::TEXT2,
+    );
+    d.clickable(gear);
+}
+
+fn paint_home(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>) {
+    let l = home_layout(f);
+    let ty = l.toolbar_y;
+
+    // ---- 第二行工具条：前进/后退 | Favorites | 网格/列表 | Album Artist | Add filter | 统计 ----
+    let back_on = m.back_enabled() || m.page() != Page::Home;
+    if hover == Some(Hit::Back) && back_on {
+        d.fill_round(l.back, 7, Palette::HOVER);
+    }
+    d.icon(
+        rect(l.back.origin.x.0 + 4, l.back.origin.y.0 + 6, 16, 16),
+        MusicIcon::Back,
+        if back_on { Palette::TEXT2 } else { Palette::TEXT3 },
+    );
+    if back_on {
+        d.clickable(l.back);
+    }
+    d.icon(
+        rect(l.fwd.origin.x.0 + 4, l.fwd.origin.y.0 + 6, 16, 16),
+        MusicIcon::Forward,
+        Palette::TEXT3,
+    );
+    let mut sep_x = rright(l.fwd) + 12;
+    d.fill(rect(sep_x, ty + 11, 1, 22), Palette::DIVIDER);
+
+    let fav = l.fav;
+    let fav_hot = hover == Some(Hit::HomeFav);
+    if fav_hot {
+        d.fill_round(fav, 14, Palette::HOVER);
+    }
+    d.stroke_round(
+        fav,
+        14,
+        1,
+        if fav_hot { Palette::TEXT3 } else { Palette::BORDER },
+    );
+    d.icon(
+        rect(fav.origin.x.0 + 14, fav.origin.y.0 + 7, 14, 14),
+        MusicIcon::Heart,
+        if fav_hot { Palette::TEXT } else { Palette::TEXT2 },
+    );
+    t_left(
+        d,
+        fav.origin.x.0 + 32,
+        fav.origin.y.0,
+        fav.w.0.saturating_sub(38),
+        fav.h.0,
+        "Favorites",
+        if fav_hot { Palette::TEXT } else { Palette::TEXT2 },
+        1,
+        false,
+    );
+    d.clickable(fav);
+    sep_x = rright(fav) + 12;
+    d.fill(rect(sep_x, ty + 11, 1, 22), Palette::DIVIDER);
+
+    let gb = l.grid_btn;
+    if hover == Some(Hit::HomeGrid) {
+        d.fill_round(gb, 7, Palette::HOVER);
+    }
+    d.icon(
+        rect(gb.origin.x.0 + 5, gb.origin.y.0 + 5, 18, 18),
+        MusicIcon::Grid,
+        Palette::ACCENT,
+    );
+    d.clickable(gb);
+    let lb = l.list_btn;
+    if hover == Some(Hit::HomeList) {
+        d.fill_round(lb, 7, Palette::HOVER);
+    }
+    d.icon(
+        rect(lb.origin.x.0 + 5, lb.origin.y.0 + 5, 18, 18),
+        MusicIcon::List,
+        Palette::TEXT2,
+    );
+    d.clickable(lb);
+    sep_x = rright(lb) + 12;
+    d.fill(rect(sep_x, ty + 11, 1, 22), Palette::DIVIDER);
+
+    if !l.compact {
+        let af = l.artist_filter;
+        d.icon(
+            rect(af.origin.x.0 + 2, af.origin.y.0 + 11, 14, 14),
+            MusicIcon::Funnel,
+            Palette::TEXT3,
+        );
+        t_left(
+            d,
+            af.origin.x.0 + 22,
+            af.origin.y.0,
+            af.w.0.saturating_sub(22),
+            af.h.0,
+            "Album Artist",
+            Palette::TEXT2,
+            1,
+            false,
+        );
+        sep_x = rright(af) + 8;
+        d.fill(rect(sep_x, ty + 11, 1, 22), Palette::DIVIDER);
+        let ad = l.add_filter;
+        d.stroke_round(ad, 14, 1, Palette::BORDER);
+        let pcx = i32::from(ad.origin.x.0) + 16;
+        let pcy = i32::from(ad.origin.y.0) + 14;
+        d.ring(pcx, pcy, 7, 1, Palette::TEXT2);
+        d.icon(
+            rect((pcx - 4) as u16, (pcy - 4) as u16, 8, 8),
+            MusicIcon::Plus,
+            Palette::TEXT2,
+        );
+        t_left(
+            d,
+            ad.origin.x.0 + 30,
+            ad.origin.y.0,
+            ad.w.0.saturating_sub(34),
+            ad.h.0,
+            "Add filter",
+            Palette::TEXT2,
+            1,
+            false,
+        );
+    }
+
+    let stats = library_stats_text();
+    t_right(
+        d,
+        l.stats.origin.x.0,
+        l.stats.origin.y.0,
+        l.stats.w.0,
+        l.stats.h.0,
+        stats.as_str(),
+        Palette::TEXT3,
+        1,
+        false,
+    );
+
+    // ---- 专辑网格：5 列方形封面 + 标题 + 艺人，支持滚轮滚动 ----
+    // 与可视区相交就画（顶部/底部被裁的卡不再整张跳过），外层 scissor 保证文字/封面不溢出。
+    let view = l.view;
+    let ids = all_albums();
+    let scroll = m.scroll();
+    let vtop = i32::from(view.origin.y.0);
+    let vbot = i32::from(rbottom(view));
+    d.set_scissor(view);
+    d.set_clip(view);
     let mut k = 0usize;
-    while k < 2 {
-        let r = l.upnext_rows[k];
-        if k < up.len() {
-            let id = up.as_slice()[k];
-            let t: &Track = Music::track(id);
-            let hit = Hit::UpNext(id);
+    while k < ids.len() {
+        let id = ids.as_slice()[k];
+        let (x, y) = home_card_pos(&l, k, scroll);
+        let card_bottom = y + i32::from(l.cell_h);
+        if card_bottom > vtop && y < vbot {
+            let a: &Album = Music::album(id);
+            let hit = Hit::AlbumCard(id);
             let hot = hover == Some(hit);
+            draw_cover_at(
+                d,
+                i32::from(x),
+                y,
+                i32::from(l.cell_w),
+                i32::from(l.art_h),
+                a.cover,
+                6,
+                Some((view, 0)),
+            );
             if hot {
-                d.fill_round(r, 6, Palette::HOVER);
+                let cy0 = y.max(0) as u16;
+                let cy1 = (y + i32::from(l.art_h)).max(0) as u16;
+                if cy1 > cy0 {
+                    d.stroke_round(
+                        rect(x, cy0, l.cell_w, cy1 - cy0),
+                        if y >= 0 { 6 } else { 0 },
+                        2,
+                        Palette::ACCENT,
+                    );
+                }
             }
-            let a: &Album = Music::album(t.album);
-            let mc = rect(r.origin.x.0 + 2, r.origin.y.0 + 3, 14, 14);
-            d.fill_round(mc, 3, 0xFF00_0000 | a.cover.bg2);
-            d.circle(i32::from(mc.origin.x.0) + 8, i32::from(mc.origin.y.0) + 7, 3, 0xFF00_0000 | a.cover.fg1);
-            t_left(d, r.origin.x.0 + 20, r.origin.y.0, r.w.0.saturating_sub(22), r.h.0, t.title, if hot { Palette::TEXT } else { Palette::TEXT2 }, 1, false);
-            d.clickable(r);
-        } else {
-            t_left(d, r.origin.x.0 + 2, r.origin.y.0, r.w.0, r.h.0, "队列已到末尾", Palette::TEXT3, 1, false);
+            let text_y = y + i32::from(l.art_h);
+            if text_y >= 0 {
+                t_left(
+                    d,
+                    x,
+                    text_y as u16 + 10,
+                    l.cell_w,
+                    18,
+                    a.title,
+                    if hot { Palette::ACCENT } else { Palette::TEXT },
+                    1,
+                    true,
+                );
+                t_left(
+                    d,
+                    x,
+                    text_y as u16 + 29,
+                    l.cell_w,
+                    16,
+                    Music::artist_name(a.artist),
+                    if hot { Palette::TEXT2 } else { Palette::TEXT3 },
+                    1,
+                    false,
+                );
+            }
+            let ctop = y.max(vtop).max(0) as u16;
+            let cbot = card_bottom.min(vbot).max(0) as u16;
+            if cbot > ctop {
+                d.clickable(rect(x, ctop, l.cell_w, cbot - ctop));
+            }
         }
         k += 1;
     }
-    t_left(d, px, py + 74, pw, 14, "最近播放", Palette::TEXT3, 1, true);
-    let recent = m.recent();
-    let mut j = 0usize;
-    while j < 2 {
-        let r = l.recent_rows[j];
-        if j < recent.len() {
-            let id = recent[j];
-            let t: &Track = Music::track(id);
-            let hit = Hit::RecentTrack(id);
-            let hot = hover == Some(hit);
-            if hot {
-                d.fill_round(r, 5, Palette::HOVER);
-            }
-            let mut nb = [0u8; 8];
-            let ns = fmt_u16((j + 1) as u16, &mut nb);
-            t_left(d, r.origin.x.0 + 2, r.origin.y.0, 14, r.h.0, ns, Palette::TEXT3, 1, false);
-            t_left(d, r.origin.x.0 + 18, r.origin.y.0, r.w.0.saturating_sub(20), r.h.0, t.title, if hot { Palette::TEXT } else { Palette::TEXT2 }, 1, false);
-            d.clickable(r);
-        } else {
-            t_left(d, r.origin.x.0 + 2, r.origin.y.0, r.w.0, r.h.0, "暂无记录", Palette::TEXT3, 1, false);
-        }
-        j += 1;
-    }
-
-    t_left(d, l.inner_x, l.mix_sec_y, 200, 20, "为你推荐", Palette::TEXT, 1, true);
-    t_right(d, l.inner_x + l.inner_w.saturating_sub(160), l.mix_sec_y + 2, 160, 16, "点击卡片立即播放", Palette::TEXT3, 1, false);
-    let mut i = 0usize;
-    while i < MIX_COUNT {
-        let art = l.mix_cards[i];
-        let hit = Hit::MixCard(i as u8);
-        let hot = hover == Some(hit);
-        draw_cover(d, art, mix_cover(i), 10, Some(outer));
-        if hot {
-            d.stroke_round(art, 10, 2, Palette::ACCENT);
-        }
-        let pcx = i32::from(rright(art).saturating_sub(16));
-        let pcy = i32::from(art.origin.y.0) + 16;
-        d.circle(pcx, pcy, 11, 0xE0_0A_12_0E);
-        d.icon(
-            rect((pcx - 6).max(0) as u16, (pcy - 6).max(0) as u16, 12, 12),
-            MusicIcon::Play,
-            Palette::ACCENT,
-        );
-        let yy = art.origin.y.0 + l.mix_art_h;
-        t_left(d, art.origin.x.0, yy + 6, art.w.0, 16, MIX_NAMES[i], if hot { Palette::ACCENT } else { Palette::TEXT }, 1, true);
-        t_left(d, art.origin.x.0, yy + 22, art.w.0, 14, MIX_SUBS[i], Palette::TEXT3, 1, false);
-        d.clickable(art);
-        i += 1;
-    }
-    d.set_clip(body_clip);
     d.clear_clip();
+    d.clear_scissor();
 }
 
 // ---- 专辑 ----
@@ -2117,10 +2281,10 @@ fn paint_album_detail(d: &mut dyn MusicDraw, m: &Music, f: &Frame, album: u8, ho
         .push(ns)
         .push(" 首 · ")
         .push(ts);
-    let meta_w = if hi { info_w.saturating_sub(84) } else { info_w };
+    let meta_w = if hi { info_w.saturating_sub(106) } else { info_w };
     t_left(d, info_x, iy + 54, meta_w, 14, meta.as_str(), Palette::TEXT3, 1, false);
     if hi {
-        let chip = rect(rright(header_rect(f)).saturating_sub(74), iy + 53, 74, 16);
+        let chip = rect(rright(header_rect(f)).saturating_sub(96), iy + 53, 96, 16);
         d.fill_round(chip, 5, Palette::CHIP_ACTIVE);
         t_center(d, chip.origin.x.0, chip.origin.y.0, chip.w.0, chip.h.0, "24-bit Hi-Res", Palette::ACCENT, 1, true);
     }
@@ -2783,76 +2947,857 @@ fn paint_settings(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit
 }
 
 // ---------------------------------------------------------------------------
-// 歌词浮层
+// 整页歌词（Now Playing，非弹窗：与 tab 页一样整片切换）
 // ---------------------------------------------------------------------------
 
-pub(crate) fn lyrics_layout(content: Rect) -> (Rect, Rect) {
-    let w = content.w.0.saturating_sub(80).min(540);
-    let h = content.h.0.saturating_sub(140).min(350);
-    let x = content.origin.x.0 + content.w.0.saturating_sub(w) / 2;
-    let y = content.origin.y.0 + content.h.0.saturating_sub(h) / 2;
-    (
-        rect(x, y, w, h),
-        rect(x + 20, y + 48, w.saturating_sub(40), h.saturating_sub(68)),
-    )
+/// 整页歌词布局：左侧大封面 + 标题 + 艺人胶囊 + 波形条，右侧多行歌词。
+#[derive(Clone, Copy)]
+pub(crate) struct LyricsPageL {
+    pub page: Rect,
+    pub title: Rect,
+    pub cover: Rect,
+    pub artist: Rect,
+    pub wave: Rect,
+    pub lyrics: Rect,
+    /// 右上角折叠按钮（关闭歌词页）。
+    pub collapse: Rect,
+    /// 右栏底部的曲目信息区（原播放栏底条：格式/码率/路径/输出设备）。
+    pub info: Rect,
+    pub info_fmt: Rect,
+    pub info_quality: Rect,
+    pub info_path: Rect,
+    pub info_output: Rect,
 }
 
-pub(crate) fn lyrics_close_rect(content: Rect) -> Rect {
-    let (card, _) = lyrics_layout(content);
-    rect(rright(card).saturating_sub(38), card.origin.y.0 + 10, 28, 28)
+pub(crate) fn lyrics_page_layout(content: Rect) -> LyricsPageL {
+    let f = frame_home(content);
+    let py = f.c.origin.y.0;
+    let ph = f.player.origin.y.0.saturating_sub(py);
+    let page = rect(f.c.origin.x.0, py, f.c.w.0, ph);
+    let split = (u32::from(page.w.0) * 50 / 100) as u16;
+    let left_cx = page.origin.x.0 + split / 2;
+    let cover_s = ((u32::from(page.w.0) * 28 / 100) as u16)
+        .min((u32::from(page.h.0) * 58 / 100) as u16)
+        .min(360)
+        .max(160);
+    let title_y = page.origin.y.0 + (u32::from(page.h.0) * 4 / 100) as u16;
+    let cover_y = page.origin.y.0 + (u32::from(page.h.0) * 15 / 100) as u16;
+    let cover = rect(
+        left_cx.saturating_sub(cover_s / 2),
+        cover_y,
+        cover_s,
+        cover_s,
+    );
+    let title = rect(
+        page.origin.x.0 + 12,
+        title_y,
+        split.saturating_sub(24),
+        26,
+    );
+    let gap = (u32::from(page.h.0) * 7 / 100) as u16;
+    let pill_w = ((u32::from(page.w.0) * 19 / 100) as u16).clamp(140, 220);
+    let pill_y = cover_y.saturating_add(cover_s).saturating_add(gap);
+    let artist = rect(left_cx.saturating_sub(pill_w / 2), pill_y, pill_w, 22);
+    let wave_h = 46u16.min(page.h.0 / 8);
+    let wave_y = page
+        .origin.y.0
+        .saturating_add(page.h.0)
+        .saturating_sub(wave_h)
+        .saturating_sub(24);
+    let wave = rect(
+        page.origin.x.0 + 16,
+        wave_y,
+        split.saturating_sub(30),
+        wave_h,
+    );
+    let lyrics_x = page.origin.x.0 + (u32::from(page.w.0) * 51 / 100) as u16;
+    let lyrics_y = page.origin.y.0 + (u32::from(page.h.0) * 3 / 100) as u16;
+    let lyrics_w = page.w.0.saturating_sub(lyrics_x.saturating_sub(page.origin.x.0) + 16);
+    // 右栏底部信息区（对应参考图右下区域）：两行排布，上行为输出设备/格式/码率，下行为文件路径。
+    let info_h = 44u16.min(page.h.0).max(36);
+    let info_y = wave.origin.y.0.saturating_sub(10 + info_h);
+    let info = rect(lyrics_x, info_y, lyrics_w, info_h);
+    let oc_w = 132u16.min(info.w.0);
+    // 输出设备胶囊放在最前（左），其后依次是格式胶囊和码率/采样率文本。
+    let info_output = rect(info.origin.x.0, info.origin.y.0.saturating_add(2), oc_w, 20);
+    let fmt_x = info_output.origin.x.0.saturating_add(oc_w).saturating_add(10);
+    let info_fmt = rect(fmt_x, info.origin.y.0.saturating_add(3), 44, 18);
+    let info_quality = rect(
+        fmt_x.saturating_add(52),
+        info.origin.y.0.saturating_add(3),
+        rright(info).saturating_sub(fmt_x.saturating_add(52)),
+        18,
+    );
+    let info_path = rect(
+        info.origin.x.0,
+        info.origin.y.0.saturating_add(25),
+        info.w.0,
+        16,
+    );
+    let lyrics_h = info
+        .origin
+        .y
+        .0
+        .saturating_sub(lyrics_y)
+        .saturating_sub(8)
+        .max(60)
+        .min(page.h.0.saturating_sub(32));
+    let lyrics = rect(lyrics_x, lyrics_y, lyrics_w, lyrics_h);
+    let collapse_size = 36u16.min(page.w.0 / 8).max(28);
+    let collapse = rect(
+        page.origin.x.0
+            .saturating_add(page.w.0)
+            .saturating_sub(16 + collapse_size),
+        page.origin.y.0.saturating_add(14),
+        collapse_size,
+        collapse_size,
+    );
+    LyricsPageL {
+        page,
+        title,
+        cover,
+        artist,
+        wave,
+        lyrics,
+        collapse,
+        info,
+        info_fmt,
+        info_quality,
+        info_path,
+        info_output,
+    }
 }
 
-fn paint_lyrics(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>) {
+pub(crate) fn lyrics_wave_permille(area: Rect, x: u16) -> u16 {
+    if area.w.0 == 0 {
+        return 0;
+    }
+    let dx = x.saturating_sub(area.origin.x.0).min(area.w.0);
+    ((u64::from(dx) * 1000) / u64::from(area.w.0)).min(1000) as u16
+}
+
+fn paint_lyrics_bg(d: &mut dyn MusicDraw, area: Rect) {
+    const BANDS: u16 = 24;
+    let mut i = 0u16;
+    while i < BANDS {
+        let t = (u32::from(i) * 255 / u32::from(BANDS - 1)) as u8;
+        let col = mix_rgb(Palette::NOW_BG_TOP, Palette::NOW_BG_BOTTOM, t);
+        let y = area.origin.y.0 + area.h.0 * i / BANDS;
+        let y2 = area.origin.y.0 + area.h.0 * (i + 1) / BANDS;
+        d.fill(rect(area.origin.x.0, y, area.w.0, y2.saturating_sub(y)), col);
+        i += 1;
+    }
+    // 左上青色柔光渐变（设计图封面后的深青亮区）。
+    let gx = area.origin.x.0 + area.w.0 * 15 / 100;
+    let gy = area.origin.y.0 + area.h.0 * 12 / 100;
+    let r = (u32::from(area.w.0) * 30 / 100) as i32;
+    d.circle(gx as i32, gy as i32, r, 0x10_2F_9E_9A);
+    d.circle(gx as i32, gy as i32, r * 3 / 4, 0x14_2F_9E_9A);
+}
+
+fn paint_lyrics_wave(d: &mut dyn MusicDraw, m: &Music, area: Rect, hot: bool) {
+    if area.w.0 < 8 || area.h.0 < 8 {
+        return;
+    }
+    let n = (usize::from(area.w.0) / 7).clamp(24, 84);
+    let step = area.w.0 / n as u16;
+    if step == 0 {
+        return;
+    }
+    let bw = step.saturating_sub(3).clamp(2, 4);
+    let dur = m.duration_ms();
+    let permille: u32 = if dur == 0 {
+        0
+    } else {
+        ((u64::from(m.pos_ms()) * 1000) / u64::from(dur)).min(1000) as u32
+    };
+    let phase = (m.pos_ms() / 140) as u32;
+    let inner_h = area.h.0.saturating_sub(2).max(1);
+    let cy = area.origin.y.0 + area.h.0 / 2;
+    let dim = if hot {
+        mix_rgb(Palette::NOW_WAVE_DIM, Palette::NOW_WAVE, 33)
+    } else {
+        Palette::NOW_WAVE_DIM
+    };
+    let lit = if hot { Palette::NOW_WAVE_HOT } else { Palette::NOW_WAVE };
+    let mut i = 0usize;
+    while i < n {
+        let tri = {
+            let v = (i as u32 * 37 + phase * 11) % 22;
+            if v < 11 { v } else { 22 - v }
+        };
+        let env = if i * 10 < n * 3 {
+            100u32
+        } else {
+            let k = (((i * 10 - n * 3) * 100) / (n * 7).max(1)) as u32;
+            100u32.saturating_sub(k * 84 / 100)
+        };
+        let h = 3 + (u32::from(inner_h) * env / 100) * (38 + tri * 55 / 11) / 100;
+        let h = h.min(u32::from(inner_h)).max(3) as u16;
+        let x = area.origin.x.0 + (i as u16).saturating_mul(step) + step.saturating_sub(bw) / 2;
+        let played = (i as u32) * 1000 <= permille * n as u32;
+        d.fill_round(
+            rect(x, cy.saturating_sub(h / 2), bw, h),
+            (bw / 2).max(1),
+            if played { lit } else { dim },
+        );
+        i += 1;
+    }
+    d.clickable(area);
+}
+
+fn paint_lyrics_info(d: &mut dyn MusicDraw, m: &Music, lp: &LyricsPageL, hover: Option<Hit>) {
+    d.set_clip(lp.info);
+    let out_hot = hover == Some(Hit::Top(PlayerHit::Output));
+    if let Some(id) = m.current() {
+        let t: &Track = Music::track(id);
+        d.fill_round(lp.info_fmt, 5, Palette::CHIP_ACTIVE);
+        t_center(
+            d,
+            lp.info_fmt.origin.x.0,
+            lp.info_fmt.origin.y.0,
+            lp.info_fmt.w.0,
+            lp.info_fmt.h.0,
+            t.format,
+            Palette::ACCENT,
+            1,
+            true,
+        );
+        let qs = quality_text(t);
+        t_left(
+            d,
+            lp.info_quality.origin.x.0,
+            lp.info_quality.origin.y.0,
+            lp.info_quality.w.0,
+            lp.info_quality.h.0,
+            qs.as_str(),
+            Palette::TEXT2,
+            1,
+            false,
+        );
+        t_left(
+            d,
+            lp.info_path.origin.x.0,
+            lp.info_path.origin.y.0,
+            lp.info_path.w.0,
+            lp.info_path.h.0,
+            t.path,
+            Palette::TEXT3,
+            1,
+            false,
+        );
+    } else {
+        d.fill_round(lp.info_fmt, 5, Palette::CHIP);
+        t_center(
+            d,
+            lp.info_fmt.origin.x.0,
+            lp.info_fmt.origin.y.0,
+            lp.info_fmt.w.0,
+            lp.info_fmt.h.0,
+            "--",
+            Palette::TEXT3,
+            1,
+            true,
+        );
+        t_left(
+            d,
+            lp.info_quality.origin.x.0,
+            lp.info_quality.origin.y.0,
+            lp.info_quality.w.0,
+            lp.info_quality.h.0,
+            "无输出信号",
+            Palette::TEXT3,
+            1,
+            false,
+        );
+    }
+    let oc = lp.info_output;
+    d.fill_round(oc, 4, if out_hot { Palette::CARD2 } else { Palette::CHIP });
+    d.stroke_round(oc, 4, 1, if m.exclusive() { Palette::ACCENT_DIM } else { Palette::BORDER });
+    let dev = DAC_NAMES[usize::from(m.dac_device()).min(DAC_NAMES.len() - 1)];
+    let os = Txt::new()
+        .push(dev)
+        .push(if m.exclusive() { " · 位完美" } else { " · 共享" });
+    t_center(
+        d,
+        oc.origin.x.0 + 4,
+        oc.origin.y.0,
+        oc.w.0.saturating_sub(8),
+        oc.h.0,
+        os.as_str(),
+        Palette::TEXT,
+        1,
+        false,
+    );
+    d.clickable(oc);
     d.clear_clip();
-    d.fill(f.c, Palette::OVERLAY);
-    let (card, lines_area) = lyrics_layout(f.c);
-    d.fill_round(card, 18, Palette::CARD2);
-    d.stroke_round(card, 18, 1, Palette::ACCENT_DIM);
-    let title = match m.current() {
+}
+
+fn paint_lyrics_page(d: &mut dyn MusicDraw, m: &Music, content: Rect, hover: Option<Hit>) {
+    let lp = lyrics_page_layout(content);
+    d.clear_clip();
+    paint_lyrics_bg(d, lp.page);
+
+    let cur = m.current();
+    let title = match cur {
         Some(id) => Music::track(id).title,
         None => "未在播放",
     };
-    t_left(d, card.origin.x.0 + 22, card.origin.y.0 + 14, card.w.0.saturating_sub(100), 16, "歌词", Palette::TEXT3, 1, true);
-    t_left(d, card.origin.x.0 + 22, card.origin.y.0 + 30, card.w.0.saturating_sub(100), 18, title, Palette::TEXT, 1, true);
-    let close = lyrics_close_rect(f.c);
-    let chot = hover == Some(Hit::Top(PlayerHit::Lyrics));
-    if chot {
-        d.fill_round(close, 7, Palette::HOVER);
-    }
-    d.icon(rect(close.origin.x.0 + 6, close.origin.y.0 + 6, 16, 16), MusicIcon::Close, if chot { Palette::TEXT } else { Palette::TEXT3 });
+    t_center(
+        d,
+        lp.title.origin.x.0,
+        lp.title.origin.y.0,
+        lp.title.w.0,
+        lp.title.h.0,
+        title,
+        Palette::NOW_TITLE,
+        2,
+        true,
+    );
 
+    // 左侧大封面：青色发光外圈 + 圆角封面。
+    if let Some(id) = cur {
+        let t = Music::track(id);
+        let cw = lp.cover.w.0;
+        // 多层低透明度圆角外扩叠出柔和青色光晕（不出现生硬的双层描边）。
+        let layers: [(u16, u16, u32); 6] = [
+            (34, 30, 0x0C),
+            (28, 26, 0x10),
+            (22, 21, 0x15),
+            (16, 16, 0x1B),
+            (10, 13, 0x22),
+            (5, 11, 0x2A),
+        ];
+        let mut li = 0usize;
+        while li < layers.len() {
+            let (pad, rad, a) = layers[li];
+            let lx = lp.cover.origin.x.0.saturating_sub(pad);
+            let ly = lp.cover.origin.y.0.saturating_sub(pad);
+            d.fill_round(
+                rect(lx, ly, cw.saturating_add(pad * 2), cw.saturating_add(pad * 2)),
+                rad,
+                (a << 24) | 0x00_2F_9E_9A,
+            );
+            li += 1;
+        }
+        draw_cover(d, lp.cover, Music::album(t.album).cover, 10, None);
+        d.stroke_round(
+            rect(
+                lp.cover.origin.x.0.saturating_sub(1),
+                lp.cover.origin.y.0.saturating_sub(1),
+                lp.cover.w.0.saturating_add(2),
+                lp.cover.h.0.saturating_add(2),
+            ),
+            11,
+            1,
+            Palette::NOW_GLOW,
+        );
+        // 艺人胶囊。
+        let label = Txt::new()
+            .push("Artist: ")
+            .push(Music::artist_name(t.artist));
+        let tw = d.text_width(label.as_str(), 1, false);
+        let pw = tw.saturating_add(24).min(lp.artist.w.0.max(1));
+        let pill = rect(
+            lp.artist
+                .origin
+                .x
+                .0
+                .saturating_add(lp.artist.w.0.saturating_sub(pw) / 2),
+            lp.artist.origin.y.0,
+            pw,
+            lp.artist.h.0,
+        );
+        d.fill_round(pill, 4, Palette::NOW_PILL_BG);
+        d.stroke_round(pill, 4, 1, 0x55_3F_8F_92);
+        t_center(
+            d,
+            pill.origin.x.0,
+            pill.origin.y.0,
+            pill.w.0,
+            pill.h.0,
+            label.as_str(),
+            Palette::NOW_PILL_TEXT,
+            1,
+            false,
+        );
+    } else {
+        d.fill_round(lp.cover, 10, Palette::CARD);
+        d.icon(
+            rect(lp.cover.origin.x.0 + lp.cover.w.0 / 2 - 16, lp.cover.origin.y.0 + lp.cover.h.0 / 2 - 16, 32, 32),
+            MusicIcon::Music,
+            Palette::NOW_LYRIC,
+        );
+    }
+
+    // 左侧底部波形进度条（可点击跳转）。
+    paint_lyrics_wave(d, m, lp.wave, hover == Some(Hit::LyricsWave));
+
+    // 右上角折叠按钮：向下角标，点击关闭整页歌词回到原页面；悬停提亮。
+    let chot = hover == Some(Hit::LyricsCollapse);
+    d.fill_round(lp.collapse, 10, if chot { Palette::NOW_BTN_HOVER } else { Palette::NOW_BTN_BG });
+    d.stroke_round(lp.collapse, 10, 1, if chot { Palette::NOW_GLOW } else { 0x66_2F_6E_70 });
+    let ccx = i32::from(lp.collapse.origin.x.0) + i32::from(lp.collapse.w.0) / 2;
+    let ccy = i32::from(lp.collapse.origin.y.0) + i32::from(lp.collapse.h.0) / 2;
+    let ccol = if chot { Palette::NOW_LYRIC_ACTIVE } else { Palette::NOW_PILL_TEXT };
+    d.line(ccx - 7, ccy - 3, ccx, ccy + 4, 2, ccol);
+    d.line(ccx, ccy + 4, ccx + 7, ccy - 3, 2, ccol);
+    d.clickable(lp.collapse);
+
+    // 右栏底部曲目信息（从播放栏底条移到歌词页右下区域）。
+    paint_lyrics_info(d, m, &lp, hover);
+
+    // 右侧歌词列表：当前行白色加粗，其余行灰色。
     let Some(lines) = m.current_lyrics() else {
-        let cy = lines_area.origin.y.0 + lines_area.h.0 / 2;
-        d.icon(rect(lines_area.origin.x.0 + lines_area.w.0 / 2 - 16, cy.saturating_sub(48), 32, 32), MusicIcon::Lyrics, Palette::TEXT3);
-        t_center(d, lines_area.origin.x.0, cy.saturating_sub(8), lines_area.w.0, 18, "这首曲目没有同步歌词", Palette::TEXT, 1, true);
-        t_center(d, lines_area.origin.x.0, cy.saturating_add(12), lines_area.w.0, 16, "LRC / LRCLIB 抓取未在会话内实现", Palette::TEXT3, 1, false);
+        let cy = lp.lyrics.origin.y.0 + lp.lyrics.h.0 / 2;
+        let cx = lp.lyrics.origin.x.0 + lp.lyrics.w.0 / 2;
+        d.icon(
+            rect(cx.saturating_sub(16), cy.saturating_sub(48), 32, 32),
+            MusicIcon::Lyrics,
+            Palette::NOW_LYRIC,
+        );
+        t_center(
+            d,
+            lp.lyrics.origin.x.0,
+            cy.saturating_sub(8),
+            lp.lyrics.w.0,
+            18,
+            "这首曲目没有同步歌词",
+            Palette::NOW_LYRIC_ACTIVE,
+            1,
+            true,
+        );
+        t_center(
+            d,
+            lp.lyrics.origin.x.0,
+            cy.saturating_add(12),
+            lp.lyrics.w.0,
+            16,
+            "LRC / LRCLIB 抓取未在会话内实现",
+            Palette::NOW_LYRIC,
+            1,
+            false,
+        );
         return;
     };
     let active = m.lyrics_index();
-    let row_h = 34u16;
-    let center_y = i32::from(lines_area.origin.y.0) + i32::from(lines_area.h.0) / 2;
-    let first_visible = active.saturating_sub(3);
-    let mut i = first_visible;
-    while i < lines.len() && i <= active + 5 {
-        let l: &LyricLine = &lines[i];
-        let rel = (i as i32) - (active as i32);
-        let y = center_y - i32::from(row_h / 2) + rel * i32::from(row_h);
-        if y < i32::from(lines_area.origin.y.0) - i32::from(row_h) || y > i32::from(rbottom(lines_area)) {
-            i += 1;
-            continue;
+    let row_h = ((u32::from(lp.lyrics.h.0) * 6) / 100).clamp(28, 34) as u16;
+    let mut y = lp.lyrics.origin.y.0;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if y >= rbottom(lp.lyrics) {
+            break;
         }
-        if y >= 0 {
-            let r = rect(lines_area.origin.x.0, y as u16, lines_area.w.0, row_h - 4);
-            if i == active {
-                d.fill_round(r, 10, Palette::ACCENT_SOFT);
-                t_center(d, r.origin.x.0, r.origin.y.0, r.w.0, r.h.0, l.text, Palette::ACCENT, 1, true);
-            } else {
-                let a = if i < active { Palette::TEXT3 } else { Palette::TEXT2 };
-                t_center(d, r.origin.x.0, r.origin.y.0, r.w.0, r.h.0, l.text, a, 1, false);
-            }
+        let l: &LyricLine = &lines[i];
+        if i == active {
+            t_left(
+                d,
+                lp.lyrics.origin.x.0,
+                y,
+                lp.lyrics.w.0,
+                row_h,
+                l.text,
+                Palette::NOW_LYRIC_ACTIVE,
+                1,
+                true,
+            );
+        } else {
+            t_left(
+                d,
+                lp.lyrics.origin.x.0,
+                y,
+                lp.lyrics.w.0,
+                row_h,
+                l.text,
+                Palette::NOW_LYRIC,
+                1,
+                false,
+            );
+        }
+        y = y.saturating_add(row_h);
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 最小化迷你播放器与桌面歌词悬浮条
+// ---------------------------------------------------------------------------
+
+/// 迷你播放器卡片内的命中项（Restore/Queue 由桌面层处理窗口恢复）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MiniHit {
+    Restore,
+    Queue,
+    Like,
+    Prev,
+    PlayPause,
+    Next,
+    DesktopLyrics,
+    Seek,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MiniL {
+    pub card: Rect,
+    pub cover: Rect,
+    pub title: Rect,
+    pub artist: Rect,
+    pub restore: Rect,
+    pub queue: Rect,
+    pub seek: Rect,
+    pub elapsed: Rect,
+    pub duration: Rect,
+    pub like: Rect,
+    pub prev: Rect,
+    pub play: Rect,
+    pub next: Rect,
+    pub dlyrics: Rect,
+}
+
+pub(crate) fn mini_layout(area: Rect) -> MiniL {
+    let x = area.origin.x.0;
+    let y = area.origin.y.0;
+    let w = area.w.0;
+    let h = area.h.0;
+    let cover = rect(x + 14, y + 14, 52, 52);
+    let title = rect(x + 78, y + 12, w.saturating_sub(78 + 50), 26);
+    let artist = rect(x + 78, y + 39, w.saturating_sub(78 + 50), 16);
+    let restore = rect(x + w.saturating_sub(38), y + 14, 24, 24);
+    let queue = rect(x + w.saturating_sub(38), y + 44, 24, 24);
+    let seek = rect(x + 14, y + 78, w.saturating_sub(28), 20);
+    let elapsed = rect(x + 14, y + 97, 42, 14);
+    let duration = rect(x + w.saturating_sub(14 + 42), y + 97, 42, 14);
+    let play = rect(x + w / 2 - 22, y + 116, 44, 44);
+    let prev = rect(play.origin.x.0.saturating_sub(48), y + 122, 32, 32);
+    let next = rect(play.origin.x.0 + 44 + 4, y + 122, 32, 32);
+    let like = rect(x + 40, y + 124, 28, 28);
+    let dlyrics = rect(x + w.saturating_sub(40 + 28), y + 124, 28, 28);
+    let _ = h;
+    MiniL {
+        card: area,
+        cover,
+        title,
+        artist,
+        restore,
+        queue,
+        seek,
+        elapsed,
+        duration,
+        like,
+        prev,
+        play,
+        next,
+        dlyrics,
+    }
+}
+
+/// 迷你播放器命中项对应的卡片内矩形（供桌面悬停脏区与测试复用）。
+pub fn mini_hit_rect(area: Rect, hit: MiniHit) -> Rect {
+    let l = mini_layout(area);
+    match hit {
+        MiniHit::Restore => l.restore,
+        MiniHit::Queue => l.queue,
+        MiniHit::Like => l.like,
+        MiniHit::Prev => l.prev,
+        MiniHit::PlayPause => l.play,
+        MiniHit::Next => l.next,
+        MiniHit::DesktopLyrics => l.dlyrics,
+        MiniHit::Seek => l.seek,
+    }
+}
+
+/// 迷你播放器点击命中；卡片空白区域返回 None（桌面层用于拖动卡片）。
+pub fn mini_hit_at(area: Rect, x: u16, y: u16) -> Option<MiniHit> {
+    let l = mini_layout(area);
+    if !contains(l.card, x, y) {
+        return None;
+    }
+    let checks: [(Rect, MiniHit); 8] = [
+        (l.restore, MiniHit::Restore),
+        (l.queue, MiniHit::Queue),
+        (l.like, MiniHit::Like),
+        (l.prev, MiniHit::Prev),
+        (l.play, MiniHit::PlayPause),
+        (l.next, MiniHit::Next),
+        (l.dlyrics, MiniHit::DesktopLyrics),
+        (l.seek, MiniHit::Seek),
+    ];
+    let mut i = 0usize;
+    while i < checks.len() {
+        if contains(checks[i].0, x, y) {
+            return Some(checks[i].1);
         }
         i += 1;
     }
+    None
+}
+
+/// 处理迷你播放器内除 Restore/Queue 外的控件动作；返回是否有状态变化。
+pub fn mini_click(m: &mut Music, area: Rect, x: u16, y: u16) -> bool {
+    let Some(hit) = mini_hit_at(area, x, y) else {
+        return false;
+    };
+    match hit {
+        MiniHit::Restore | MiniHit::Queue => false,
+        MiniHit::Like => m.toggle_like_current(),
+        MiniHit::Prev => m.prev(),
+        MiniHit::PlayPause => m.toggle_play(),
+        MiniHit::Next => m.next(),
+        MiniHit::DesktopLyrics => m.toggle_desktop_lyrics(),
+        MiniHit::Seek => {
+            if m.current().is_none() {
+                return false;
+            }
+            let l = mini_layout(area);
+            let sx = l.seek.origin.x.0;
+            let sw = l.seek.w.0;
+            let rel = x.saturating_sub(sx).min(sw);
+            let denom = sw.saturating_sub(1).max(1);
+            let permille = ((u32::from(rel.min(denom)) * 1000) / u32::from(denom)).min(1000) as u16;
+            m.seek_permille(permille)
+        }
+    }
+}
+
+/// 绘制最小化时的 360×180 深色圆角迷你播放器卡片。
+pub fn paint_mini_player(d: &mut dyn MusicDraw, m: &Music, area: Rect, pointer: Option<(u16, u16)>) {
+    d.clear_clip();
+    d.clear_scissor();
+    let l = mini_layout(area);
+    let card = l.card;
+    let hover = pointer.and_then(|(x, y)| mini_hit_at(area, x, y));
+
+    let x = card.origin.x.0;
+    let y = card.origin.y.0;
+    let w = card.w.0;
+    let h = card.h.0;
+    // 不透明深色圆角卡片底：局部脏区重绘时先铺满卡片底再画内容，结果与整屏一致。
+    d.fill_round(card, 16, Palette::MINI_BG);
+    d.stroke_round(card, 16, 1, Palette::MINI_BORDER);
+    d.set_clip_round(rect(x + 1, y + 1, w.saturating_sub(2), h.saturating_sub(2)), 15);
+
+    let cur = m.current().map(Music::track);
+    if let Some(t) = cur {
+        mini_cover(d, l.cover, t.album, 9, Some((card, 16)));
+        d.stroke_round(
+            rect(l.cover.origin.x.0.saturating_sub(1), l.cover.origin.y.0.saturating_sub(1), l.cover.w.0 + 2, l.cover.h.0 + 2),
+            10,
+            1,
+            0x33_FF_FF_FF,
+        );
+        t_left(d, l.title.origin.x.0, l.title.origin.y.0, l.title.w.0, l.title.h.0, t.title, Palette::TEXT, 2, true);
+        t_left(d, l.artist.origin.x.0, l.artist.origin.y.0, l.artist.w.0, l.artist.h.0, Music::artist_name(t.artist), Palette::TEXT3, 1, false);
+    } else {
+        d.fill_round(l.cover, 9, Palette::CARD);
+        d.icon(rect(l.cover.origin.x.0 + 18, l.cover.origin.y.0 + 18, 16, 16), MusicIcon::Music, Palette::TEXT3);
+        t_left(d, l.title.origin.x.0, l.title.origin.y.0, l.title.w.0, l.title.h.0, "未在播放", Palette::TEXT, 2, true);
+        t_left(d, l.artist.origin.x.0, l.artist.origin.y.0, l.artist.w.0, l.artist.h.0, "选择一首歌曲开始播放", Palette::TEXT3, 1, false);
+    }
+
+    // 右上角：恢复窗口（画中画）与播放队列。
+    let restore_hot = hover == Some(MiniHit::Restore);
+    if restore_hot {
+        d.fill_round(l.restore, 7, Palette::HOVER);
+    }
+    d.icon(
+        rect(l.restore.origin.x.0 + 4, l.restore.origin.y.0 + 4, 16, 16),
+        MusicIcon::MiniPlayer,
+        if restore_hot { Palette::TEXT } else { Palette::TEXT2 },
+    );
+    d.clickable(l.restore);
+
+    let queue_hot = hover == Some(MiniHit::Queue);
+    if queue_hot {
+        d.fill_round(l.queue, 7, Palette::HOVER);
+    }
+    d.icon(
+        rect(l.queue.origin.x.0 + 4, l.queue.origin.y.0 + 4, 16, 16),
+        MusicIcon::Queue,
+        if queue_hot { Palette::TEXT } else { Palette::TEXT2 },
+    );
+    d.clickable(l.queue);
+
+    // 进度条 + 圆点滑块 + 左右时间。
+    let dur = m.duration_ms();
+    let pos = m.pos_ms().min(dur);
+    let ratio = if dur == 0 { 0u16 } else { ((u64::from(pos) * 1000) / u64::from(dur)).min(1000) as u16 };
+    let bar = rect(l.seek.origin.x.0 + 4, l.seek.origin.y.0 + 8, l.seek.w.0.saturating_sub(8), 4);
+    d.fill_round(bar, 2, Palette::BORDER);
+    let pw = ((u32::from(bar.w.0) * u32::from(ratio)) / 1000) as u16;
+    if pw > 0 && cur.is_some() {
+        d.fill_round(rect(bar.origin.x.0, bar.origin.y.0, pw.max(2).min(bar.w.0), 4), 2, Palette::TEXT);
+    }
+    let kx = (i32::from(bar.origin.x.0) + i32::from(pw)).clamp(i32::from(bar.origin.x.0), i32::from(rright(bar)));
+    let kr = if hover == Some(MiniHit::Seek) { 5 } else { 4 };
+    if cur.is_some() {
+        d.circle(kx, i32::from(bar.origin.y.0) + 2, kr, Palette::TEXT);
+    }
+    d.clickable(l.seek);
+
+    let mut tb = [0u8; 8];
+    let es = fmt_time(pos, &mut tb);
+    t_left(d, l.elapsed.origin.x.0, l.elapsed.origin.y.0, l.elapsed.w.0, l.elapsed.h.0, es, Palette::TEXT3, 1, false);
+    let mut tb2 = [0u8; 8];
+    let ds = fmt_time(dur, &mut tb2);
+    t_right(d, l.duration.origin.x.0, l.duration.origin.y.0, l.duration.w.0, l.duration.h.0, ds, Palette::TEXT3, 1, false);
+
+    // 底部控件：喜欢 / 上一首 / 大圆播放 / 下一首 / 桌面歌词。
+    let cur_id = m.current();
+    let liked = cur_id.map(|id| m.is_liked(id)).unwrap_or(false);
+    let like_hot = hover == Some(MiniHit::Like);
+    if like_hot {
+        d.fill_round(l.like, 8, Palette::HOVER);
+    }
+    d.icon(
+        rect(l.like.origin.x.0 + 6, l.like.origin.y.0 + 6, 16, 16),
+        if liked { MusicIcon::HeartFilled } else { MusicIcon::Heart },
+        if liked { Palette::ACCENT } else if like_hot { Palette::TEXT } else { Palette::TEXT2 },
+    );
+    d.clickable(l.like);
+
+    let prev_hot = hover == Some(MiniHit::Prev);
+    if prev_hot {
+        d.fill_round(l.prev, 9, Palette::HOVER);
+    }
+    d.icon(
+        rect(l.prev.origin.x.0 + 8, l.prev.origin.y.0 + 8, 16, 16),
+        MusicIcon::Prev,
+        if prev_hot { Palette::TEXT } else { Palette::TEXT2 },
+    );
+    d.clickable(l.prev);
+
+    let play_hot = hover == Some(MiniHit::PlayPause);
+    let pcx = i32::from(l.play.origin.x.0) + 22;
+    let pcy = i32::from(l.play.origin.y.0) + 22;
+    d.circle(pcx, pcy, 18, if play_hot { 0xFFFF_FFFF } else { Palette::TEXT });
+    d.icon(
+        rect((pcx - 9) as u16, (pcy - 9) as u16, 18, 18),
+        if m.is_playing() { MusicIcon::Pause } else { MusicIcon::Play },
+        Palette::DARK,
+    );
+    d.clickable(l.play);
+
+    let next_hot = hover == Some(MiniHit::Next);
+    if next_hot {
+        d.fill_round(l.next, 9, Palette::HOVER);
+    }
+    d.icon(
+        rect(l.next.origin.x.0 + 8, l.next.origin.y.0 + 8, 16, 16),
+        MusicIcon::Next,
+        if next_hot { Palette::TEXT } else { Palette::TEXT2 },
+    );
+    d.clickable(l.next);
+
+    let dl_on = m.desktop_lyrics();
+    let dl_hot = hover == Some(MiniHit::DesktopLyrics);
+    if dl_on || dl_hot {
+        d.fill_round(l.dlyrics, 8, if dl_on { Palette::ACCENT_SOFT } else { Palette::HOVER });
+    }
+    d.icon(
+        rect(l.dlyrics.origin.x.0 + 6, l.dlyrics.origin.y.0 + 6, 16, 16),
+        MusicIcon::DesktopLyrics,
+        if dl_on { Palette::ACCENT } else if dl_hot { Palette::TEXT } else { Palette::TEXT2 },
+    );
+    d.clickable(l.dlyrics);
+
+    d.clear_clip();
+}
+
+/// 桌面歌词悬浮条右上角关闭按钮矩形。
+pub fn desktop_lyrics_close_rect(area: Rect) -> Rect {
+    rect(
+        area.origin.x.0 + area.w.0.saturating_sub(12 + 24),
+        area.origin.y.0 + 10,
+        24,
+        24,
+    )
+}
+
+/// 桌面歌词悬浮条关闭按钮命中。
+pub fn desktop_lyrics_hit_close(area: Rect, x: u16, y: u16) -> bool {
+    contains(desktop_lyrics_close_rect(area), x, y)
+}
+
+/// 绘制悬浮在桌面上的歌词条：当前行高亮 + 下一行弱化 + 底部进度线。
+pub fn paint_desktop_lyrics(d: &mut dyn MusicDraw, m: &Music, area: Rect, pointer: Option<(u16, u16)>) {
+    d.clear_clip();
+    d.clear_scissor();
+    let card = area;
+    let x = card.origin.x.0;
+    let y = card.origin.y.0;
+    let w = card.w.0;
+    let h = card.h.0;
+    // 不透明深色圆角底（桌面可见歌词条）：局部重绘先铺底，避免半透明叠加重绘。
+    d.fill_round(card, 16, Palette::DESKTOP_LYRICS_BG);
+    d.stroke_round(card, 16, 1, Palette::DESKTOP_LYRICS_BORDER);
+    d.set_clip_round(rect(x + 1, y + 1, w.saturating_sub(2), h.saturating_sub(2)), 15);
+
+    let cur = m.current().map(Music::track);
+    // 顶行：歌词图标 + 曲名 · 艺人。
+    d.icon(rect(x + 14, y + 12, 14, 14), MusicIcon::Lyrics, Palette::ACCENT);
+    let header = match cur {
+        Some(t) => Txt::new()
+            .push(t.title)
+            .push(" · ")
+            .push(Music::artist_name(t.artist)),
+        None => Txt::new().push("未在播放"),
+    };
+    t_left(d, x + 34, y + 10, w.saturating_sub(34 + 46), 18, header.as_str(), Palette::TEXT2, 1, false);
+
+    let close = desktop_lyrics_close_rect(card);
+    let chot = pointer.map_or(false, |(px, py)| contains(close, px, py));
+    if chot {
+        d.fill_round(close, 6, Palette::HOVER);
+    }
+    d.icon(
+        rect(close.origin.x.0 + 5, close.origin.y.0 + 5, 14, 14),
+        MusicIcon::Close,
+        if chot { Palette::TEXT } else { Palette::TEXT3 },
+    );
+    d.clickable(close);
+
+    let body_x = x + 16;
+    let body_w = w.saturating_sub(32);
+    let inset = rect(x + 1, y + 1, w.saturating_sub(2), h.saturating_sub(2));
+    match (cur, m.current_lyrics()) {
+        (Some(_), Some(lines)) if !lines.is_empty() => {
+            let idx = m.lyrics_index().min(lines.len() - 1);
+            let line = lines[idx].text;
+            d.set_clip(rect(body_x, y + 27, body_w, 30));
+            t_center(d, body_x, y + 27, body_w, 30, line, Palette::TEXT, 2, true);
+            d.set_clip(rect(body_x, y + 58, body_w, 18));
+            if let Some(next) = lines.get(idx + 1) {
+                t_center(d, body_x, y + 58, body_w, 18, next.text, Palette::TEXT3, 1, false);
+            }
+            d.set_clip_round(inset, 15);
+        }
+        (Some(_), _) => {
+            d.set_clip(rect(body_x, y + 27, body_w, 30));
+            t_center(d, body_x, y + 27, body_w, 30, "这首歌暂无歌词", Palette::TEXT2, 1, true);
+            d.set_clip_round(inset, 15);
+        }
+        (None, _) => {
+            d.set_clip(rect(body_x, y + 27, body_w, 30));
+            t_center(d, body_x, y + 27, body_w, 30, "未在播放", Palette::TEXT2, 1, true);
+            d.set_clip_round(inset, 15);
+        }
+    }
+
+    // 底部细进度线。
+    let dur = m.duration_ms();
+    let pos = m.pos_ms().min(dur);
+    let bx = x + 16;
+    let bw = w.saturating_sub(32);
+    let by = y + h.saturating_sub(8);
+    d.fill_round(rect(bx, by, bw, 2), 1, 0x33_FF_FF_FF);
+    if cur.is_some() && dur > 0 {
+        let ratio = ((u64::from(pos) * 1000) / u64::from(dur)).min(1000) as u16;
+        let pw = ((u32::from(bw) * u32::from(ratio)) / 1000) as u16;
+        if pw > 0 {
+            d.fill_round(rect(bx, by, pw.max(2).min(bw), 2), 1, 0xCC_84_82_F8);
+        }
+    }
+    d.clear_clip();
 }
 
 // ---------------------------------------------------------------------------
@@ -2862,30 +3807,25 @@ fn paint_lyrics(d: &mut dyn MusicDraw, m: &Music, f: &Frame, hover: Option<Hit>)
 /// 绘制整个音乐播放器界面。
 pub fn paint(d: &mut dyn MusicDraw, m: &Music, content: Rect, pointer: Option<(u16, u16)>) {
     d.clear_clip();
+    d.clear_scissor();
     d.fill(content, Palette::MAIN);
-    let f = frame(content);
+    let f = frame_home(content);
     let hover = pointer.and_then(|(x, y)| crate::ui::hit_at(m, content, x, y));
-    paint_main(d, m, &f, hover);
-    paint_sidebar(d, m, &f, hover);
-    paint_top(d, m, &f, hover);
+    if m.lyrics_open() {
+        // 整页歌词：整片替换主区与顶栏（与 tab 页一致），仅保留底部播放栏。
+        paint_lyrics_page(d, m, content, hover);
+    } else {
+        paint_main(d, m, &f, hover);
+        paint_nav_header(d, m, &f, hover);
+    }
     paint_player(d, m, &f, hover);
     d.clear_clip();
-    d.fill(
-        rect(f.c.origin.x.0, f.top.origin.y.0 + TOP_H.saturating_sub(1), f.c.w.0, 1),
-        Palette::BORDER,
-    );
     d.fill(
         rect(f.c.origin.x.0, f.player.origin.y.0, f.c.w.0, 1),
         Palette::BORDER,
     );
-    d.fill(
-        rect(f.sidebar.origin.x.0 + SIDEBAR_W.saturating_sub(1), f.sidebar.origin.y.0, 1, f.sidebar.h.0),
-        Palette::BORDER,
-    );
-    if m.lyrics_open() {
-        paint_lyrics(d, m, &f, hover);
-    }
     d.clear_clip();
+    d.clear_scissor();
 }
 
 mod input;

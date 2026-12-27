@@ -1,9 +1,9 @@
-//! **ADR-871**：参考 RustMusic Desktop 实现的 AUI 音乐播放器 —— 独立可插拔 crate `aui-music`。
+//! **ADR-870**：参考 RustMusic Desktop 实现的 AUI 音乐播放器 —— 独立可插拔 crate `aui-music`。
 //!
 //! - `no_std`、零堆、零 `unsafe`，只依赖 `aui-core`；整个目录可删除。
 //! - 模型：会话内曲库（曲目/专辑/艺人/流派/文件夹/歌单）、播放队列、随机与循环、
 //!   进度推进、喜欢/最近播放/播放次数、智能歌单、同步歌词、搜索与音频输出设置。
-//! - 界面（`ui` 模块）：顶部栏与搜索、左侧导航/歌单、Home 主视觉与 For you 卡片、
+//! - 界面（`ui` 模块）：顶部 ORIGIN 全局导航（返回/搜索/功能标签/头像/设置，无侧栏）、
 //!   专辑/艺人/流派/文件夹/歌单/曲目页、播放栏、歌词浮层、队列页与音频设置页。
 //! - 边界：没有内核声卡驱动与文件系统接入，播放进度与会话状态在内存中推进，不发声、
 //!   不落盘；封面为程序化绘制，不读取真实图片文件。
@@ -18,7 +18,11 @@ pub mod ui;
 #[cfg(test)]
 mod tests;
 
-pub use ui::{paint, Hit, MusicDraw, MusicIcon, Palette, PlayerHit, TextAlign};
+pub use ui::{
+    desktop_lyrics_close_rect, desktop_lyrics_hit_close, mini_click, mini_hit_at, mini_hit_rect, paint,
+    paint_desktop_lyrics, paint_mini_player, Hit, MiniHit, MusicDraw, MusicIcon, Palette, PlayerHit, TextAlign,
+    DESKTOP_LYRICS_H, DESKTOP_LYRICS_W, MINI_PLAYER_H, MINI_PLAYER_W,
+};
 
 /// 曲目数。
 pub const TRACK_COUNT: usize = 20;
@@ -1042,6 +1046,7 @@ pub struct Music {
     recent: [u8; RECENT_CAP],
     recent_len: u8,
     lyrics_open: bool,
+    desktop_lyrics: bool,
     hires_only: bool,
     dac_device: u8,
     exclusive: bool,
@@ -1100,6 +1105,7 @@ impl Music {
             recent,
             recent_len: 5,
             lyrics_open: false,
+            desktop_lyrics: false,
             hires_only: false,
             dac_device: 1,
             exclusive: true,
@@ -1173,6 +1179,11 @@ impl Music {
 
     pub fn lyrics_open(&self) -> bool {
         self.lyrics_open
+    }
+
+    /// 桌面歌词悬浮条是否开启（最小化/窗口打开时都可显示）。
+    pub fn desktop_lyrics(&self) -> bool {
+        self.desktop_lyrics
     }
 
     pub fn hires_only(&self) -> bool {
@@ -1932,6 +1943,22 @@ impl Music {
 
     pub fn toggle_lyrics(&mut self) -> bool {
         self.lyrics_open = !self.lyrics_open;
+        self.scroll = 0;
+        true
+    }
+
+    /// 开启/关闭桌面歌词悬浮条；返回是否有变化。
+    pub fn toggle_desktop_lyrics(&mut self) -> bool {
+        self.desktop_lyrics = !self.desktop_lyrics;
+        true
+    }
+
+    /// 直接设置桌面歌词开关；返回是否有变化。
+    pub fn set_desktop_lyrics(&mut self, on: bool) -> bool {
+        if self.desktop_lyrics == on {
+            return false;
+        }
+        self.desktop_lyrics = on;
         true
     }
 
@@ -2004,6 +2031,7 @@ impl Music {
             self.page = Page::Search;
             self.scroll = 0;
         }
+        self.lyrics_open = false;
         self.search_focus = true;
         true
     }
@@ -2104,15 +2132,20 @@ impl Music {
         }
     }
 
-    /// 进入子页面（入返回栈）。
+    /// 进入子页面（入返回栈）。整页歌词是页面级视图，切到任何其他页面都会退出。
     pub fn goto(&mut self, page: Page) -> bool {
         if page == self.page {
+            if self.lyrics_open {
+                self.lyrics_open = false;
+                return true;
+            }
             return false;
         }
         self.push_history(self.page);
         self.page = page;
         self.scroll = 0;
         self.search_focus = false;
+        self.lyrics_open = false;
         if page != Page::Search {
             self.clear_search();
         }
@@ -2150,6 +2183,10 @@ impl Music {
 
     /// 返回上一页；没有历史时返回 false。
     pub fn back(&mut self) -> bool {
+        if self.lyrics_open {
+            self.lyrics_open = false;
+            return true;
+        }
         if self.hist_len == 0 {
             return false;
         }
@@ -2219,7 +2256,8 @@ impl Music {
 
     /// 滚轮：`delta` 正数向上，内容滚动位置减小。
     pub fn wheel(&mut self, content: Rect, delta: i32) -> bool {
-        let step = delta.saturating_mul(3).clamp(-600, 600);
+        // 每格滚轮 72px（原 3px 几乎不动、手感发涩）；上限 ±600px 防止大增量一次跳过整页。
+        let step = delta.saturating_mul(72).clamp(-600, 600);
         self.scroll_by_pixels(content, -step)
     }
 

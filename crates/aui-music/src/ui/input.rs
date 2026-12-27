@@ -5,21 +5,32 @@ use crate::Music;
 
 /// 指针位置的命中项（用于绘制悬停态与点击分发）。
 pub fn hit_at(m: &Music, content: Rect, x: u16, y: u16) -> Option<Hit> {
-    let f = frame(content);
+    let f = frame_home(content);
     if m.lyrics_open() {
-        if contains(lyrics_close_rect(content), x, y) {
-            return Some(Hit::Top(PlayerHit::Lyrics));
+        // 整页歌词覆盖顶栏与主区，但底部播放栏仍然可用；左侧波形条可点击跳转。
+        if contains(f.player, x, y) {
+            return player_hit(m, &f, x, y);
+        }
+        let lp = lyrics_page_layout(content);
+        if contains(lp.collapse, x, y) {
+            return Some(Hit::LyricsCollapse);
+        }
+        if contains(lp.wave, x, y) {
+            return Some(Hit::LyricsWave);
+        }
+        if contains(lp.info_output, x, y) {
+            return Some(Hit::Top(PlayerHit::Output));
         }
         return None;
-    }
-    if contains(f.top, x, y) {
-        return top_hit(m, &f, x, y);
     }
     if contains(f.player, x, y) {
         return player_hit(m, &f, x, y);
     }
-    if contains(f.sidebar, x, y) {
-        return sidebar_hit(m, &f, x, y);
+    if let Some(h) = nav_hit(m, &f, x, y) {
+        return Some(h);
+    }
+    if m.page() == Page::Home {
+        return home_body_hit(m, &f, x, y);
     }
     if contains(f.main, x, y) {
         return main_hit(m, &f, x, y);
@@ -27,18 +38,27 @@ pub fn hit_at(m: &Music, content: Rect, x: u16, y: u16) -> Option<Hit> {
     None
 }
 
-fn top_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
-    let back = top_back_rect(f);
-    if contains(back, x, y) && (m.back_enabled() || m.page() != Page::Home) {
-        return Some(Hit::Back);
-    }
-    if contains(top_search_rect(f), x, y) {
+/// 全页面共用的顶部导航条命中（搜索 / 9 个中文功能标签 / ORIGIN / 头像 / 齿轮）。
+fn nav_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
+    let l = home_layout(f);
+    let _ = m;
+    if contains(l.search, x, y) || contains(l.search_line, x, y) {
         return Some(Hit::Search);
     }
-    if contains(top_profile_rect(f), x, y) {
+    let mut i = 0usize;
+    while i < NAV_TAB_COUNT {
+        if contains(l.tabs[i], x, y) {
+            return Some(Hit::HomeTab(i as u8));
+        }
+        i += 1;
+    }
+    if contains(l.logo, x, y) {
+        return Some(Hit::HomeLogo);
+    }
+    if contains(l.profile, x, y) {
         return Some(Hit::Profile);
     }
-    if contains(top_gear_rect(f), x, y) {
+    if contains(l.gear, x, y) {
         return Some(Hit::SettingsGear);
     }
     None
@@ -46,10 +66,12 @@ fn top_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
 
 fn player_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
     let l = player_layout(f);
-    let checks: [(Rect, PlayerHit); 10] = [
+    let checks: [(Rect, PlayerHit); 12] = [
+        (l.cover, PlayerHit::Cover),
         (l.like, PlayerHit::Like),
         (l.lyrics, PlayerHit::Lyrics),
         (l.queue, PlayerHit::Queue),
+        (l.dlyrics, PlayerHit::DesktopLyrics),
         (l.shuffle, PlayerHit::Shuffle),
         (l.prev, PlayerHit::Prev),
         (l.play, PlayerHit::PlayPause),
@@ -65,46 +87,46 @@ fn player_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
         }
         i += 1;
     }
-    if contains(l.output_chip, x, y) {
-        return Some(Hit::Top(PlayerHit::Output));
-    }
     let _ = m;
     None
 }
 
-fn sidebar_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
-    let quick = quick_rects(f);
-    let mut i = 0usize;
-    while i < 6 {
-        if contains(quick[i / 3][i % 3], x, y) {
-            return Some(Hit::Quick(i as u8));
+/// 首页第二行工具条（后退 / Favorites / 网格 / 列表）与专辑网格命中。
+fn home_body_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
+    let l = home_layout(f);
+    if (m.back_enabled() || m.page() != Page::Home) && contains(l.back, x, y) {
+        return Some(Hit::Back);
+    }
+    if contains(l.fav, x, y) {
+        return Some(Hit::HomeFav);
+    }
+    if contains(l.grid_btn, x, y) {
+        return Some(Hit::HomeGrid);
+    }
+    if contains(l.list_btn, x, y) {
+        return Some(Hit::HomeList);
+    }
+    if contains(l.view, x, y) {
+        let scroll = m.scroll();
+        let vtop = i32::from(l.view.origin.y.0);
+        let vbot = i32::from(rbottom(l.view));
+        let x32 = i32::from(x);
+        let y32 = i32::from(y);
+        let mut k = 0usize;
+        while k < ALBUM_COUNT {
+            let (cx, cy) = home_card_pos(&l, k, scroll);
+            if cy < vbot && cy + i32::from(l.cell_h) > vtop {
+                if x32 >= i32::from(cx)
+                    && x32 < i32::from(cx) + i32::from(l.cell_w)
+                    && y32 >= cy
+                    && y32 < cy + i32::from(l.cell_h)
+                {
+                    return Some(Hit::AlbumCard(k as u8));
+                }
+            }
+            k += 1;
         }
-        i += 1;
     }
-    if contains(sidebar_library_rect(f), x, y) {
-        return Some(Hit::Nav(Nav::Library));
-    }
-    let rows = sidebar_row_rects(f);
-    let mut k = 0usize;
-    while k < SIDEBAR_ROWS {
-        if contains(rows[k], x, y) {
-            let (_, _, hit, _) = side_row_spec(k);
-            return Some(hit);
-        }
-        k += 1;
-    }
-    let pins = sidebar_pinned_rects(f);
-    let mut j = 0usize;
-    while j < pins.len() {
-        if contains(pins[j], x, y) {
-            return Some(Hit::Nav(Nav::PinnedAlbum(PINNED_ALBUMS[j])));
-        }
-        j += 1;
-    }
-    if contains(sidebar_profile_rect(f), x, y) {
-        return Some(Hit::Nav(Nav::Profile));
-    }
-    let _ = m;
     None
 }
 
@@ -154,7 +176,7 @@ fn hit_rows(
 
 fn main_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
     match m.page() {
-        Page::Home => home_hit(m, f, x, y),
+        Page::Home => home_body_hit(m, f, x, y),
         Page::Settings => settings_hit(m, f, x, y),
         Page::Albums => albums_hit(m, f, x, y),
         Page::AlbumDetail(a) => album_detail_hit(m, f, a, x, y),
@@ -167,50 +189,6 @@ fn main_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
         Page::Search => search_hit(m, f, x, y),
         _ => standard_list_hit(m, f, x, y),
     }
-}
-
-// ---- 首页 ----
-
-fn home_hit(m: &Music, f: &Frame, x: u16, y: u16) -> Option<Hit> {
-    let l = home_layout(f);
-    if contains(l.hero_play, x, y) {
-        return Some(Hit::HeroPlay);
-    }
-    if contains(l.hero_shuffle, x, y) {
-        return Some(Hit::HeroShuffle);
-    }
-    if contains(l.hero_like, x, y) {
-        return Some(Hit::HeroLike);
-    }
-    if m.current().is_some() && contains(l.hero_seek, x, y) {
-        return Some(Hit::HeroSeek);
-    }
-    let up = m.up_next(2);
-    let mut k = 0usize;
-    while k < 2 && k < up.len() {
-        if contains(l.upnext_rows[k], x, y) {
-            return Some(Hit::UpNext(up.as_slice()[k]));
-        }
-        k += 1;
-    }
-    let recent = m.recent();
-    let mut j = 0usize;
-    while j < 2 && j < recent.len() {
-        if contains(l.recent_rows[j], x, y) {
-            return Some(Hit::RecentTrack(recent[j]));
-        }
-        j += 1;
-    }
-    let mut i = 0usize;
-    while i < MIX_COUNT {
-        let art = l.mix_cards[i];
-        let full = rect(art.origin.x.0, art.origin.y.0, art.w.0, l.mix_art_h + 34);
-        if contains(full, x, y) {
-            return Some(Hit::MixCard(i as u8));
-        }
-        i += 1;
-    }
-    None
 }
 
 // ---- 设置页 ----
@@ -519,11 +497,14 @@ fn grid_total(g: &GridL, n: usize) -> u16 {
 
 /// 当前页面最大纵向滚动量（像素）。
 pub fn max_scroll(m: &Music, content: Rect) -> u16 {
-    let f = frame(content);
+    let f = frame_home(content);
     let page = m.page();
     let view = view_rect(&f, page);
     match page {
-        Page::Home => 0,
+        Page::Home => {
+            let hl = home_layout(&f);
+            home_grid_total(&hl, ALBUM_COUNT).saturating_sub(hl.view.h.0)
+        }
         Page::Settings => SET_TOTAL_H.saturating_sub(f.body.h.0),
         Page::Albums => {
             let n = if m.hires_only() {
@@ -572,7 +553,8 @@ pub fn max_scroll(m: &Music, content: Rect) -> u16 {
 
 /// 命中项对应的屏幕矩形（供桌面端做悬停重绘/光标反馈）。
 pub fn control_rect(m: &Music, content: Rect, hit: Hit) -> Option<Rect> {
-    let f = frame(content);
+    let f = frame_home(content);
+    let hl = home_layout(&f);
     let l = player_layout(&f);
     match hit {
         Hit::Top(ph) => match ph {
@@ -584,97 +566,57 @@ pub fn control_rect(m: &Music, content: Rect, hit: Hit) -> Option<Rect> {
             PlayerHit::Like => Some(l.like),
             PlayerHit::Lyrics => Some(l.lyrics),
             PlayerHit::Queue => Some(l.queue),
+            PlayerHit::DesktopLyrics => Some(l.dlyrics),
             PlayerHit::Seek => Some(l.seek),
             PlayerHit::Volume => Some(l.vol_bar),
-            PlayerHit::Output => Some(l.output_chip),
+            PlayerHit::Output => {
+                if m.lyrics_open() {
+                    Some(lyrics_page_layout(content).info_output)
+                } else {
+                    None
+                }
+            }
+            PlayerHit::Cover => Some(l.cover),
         },
-        Hit::Back => Some(top_back_rect(&f)),
-        Hit::Search => Some(top_search_rect(&f)),
-        Hit::SettingsGear => Some(top_gear_rect(&f)),
-        Hit::Profile => Some(top_profile_rect(&f)),
-        Hit::Quick(i) => {
-            let q = quick_rects(&f);
+        Hit::Back => {
+            if m.page() == Page::Home {
+                Some(hl.back)
+            } else {
+                None
+            }
+        }
+        Hit::Search => Some(hl.search),
+        Hit::SettingsGear => Some(hl.gear),
+        Hit::Profile => Some(hl.profile),
+        Hit::HomeTab(i) => {
             let idx = usize::from(i);
-            if idx < 6 {
-                Some(q[idx / 3][idx % 3])
+            if idx < NAV_TAB_COUNT {
+                Some(hl.tabs[idx])
             } else {
                 None
             }
         }
-        Hit::Nav(Nav::Library) => Some(sidebar_library_rect(&f)),
-        Hit::Nav(Nav::Profile) => Some(sidebar_profile_rect(&f)),
-        Hit::Nav(Nav::Liked) | Hit::Nav(Nav::Recent) | Hit::Nav(Nav::Playlist(_)) => {
-            let rows = sidebar_row_rects(&f);
-            let mut i = 0usize;
-            while i < SIDEBAR_ROWS {
-                let (_, _, row_hit, _) = side_row_spec(i);
-                if row_hit == hit {
-                    return Some(rows[i]);
-                }
-                i += 1;
-            }
-            None
-        }
-        Hit::Nav(Nav::PinnedAlbum(a)) => {
-            let pins = sidebar_pinned_rects(&f);
-            let mut i = 0usize;
-            while i < PINNED_ALBUMS.len() {
-                if PINNED_ALBUMS[i] == a {
-                    return Some(pins[i]);
-                }
-                i += 1;
-            }
-            None
-        }
-        Hit::Nav(Nav::Home)
-        | Hit::Nav(Nav::Tracks)
-        | Hit::Nav(Nav::Albums)
-        | Hit::Nav(Nav::Artists)
-        | Hit::Nav(Nav::Genres)
-        | Hit::Nav(Nav::Folders)
-        | Hit::Nav(Nav::Settings) => None,
-        Hit::HeroPlay | Hit::HeroShuffle | Hit::HeroLike | Hit::HeroSeek => {
-            let hl = home_layout(&f);
-            Some(match hit {
-                Hit::HeroPlay => hl.hero_play,
-                Hit::HeroShuffle => hl.hero_shuffle,
-                Hit::HeroLike => hl.hero_like,
-                _ => hl.hero_seek,
-            })
-        }
-        Hit::UpNext(id) => {
-            let hl = home_layout(&f);
-            let up = m.up_next(2);
-            let mut i = 0usize;
-            while i < up.len() && i < 2 {
-                if up.as_slice()[i] == id {
-                    return Some(hl.upnext_rows[i]);
-                }
-                i += 1;
-            }
-            None
-        }
-        Hit::RecentTrack(id) => {
-            let hl = home_layout(&f);
-            let recent = m.recent();
-            let mut i = 0usize;
-            while i < recent.len() && i < 2 {
-                if recent[i] == id {
-                    return Some(hl.recent_rows[i]);
-                }
-                i += 1;
-            }
-            None
-        }
-        Hit::MixCard(k) => {
-            let hl = home_layout(&f);
-            let idx = usize::from(k);
-            if idx < MIX_COUNT {
-                Some(hl.mix_cards[idx])
-            } else {
-                None
-            }
-        }
+        Hit::HomeLogo => Some(hl.logo),
+        Hit::HomeFav => Some(hl.fav),
+        Hit::HomeGrid => Some(hl.grid_btn),
+        Hit::HomeList => Some(hl.list_btn),
+        Hit::LyricsWave => Some(lyrics_page_layout(content).wave),
+        Hit::LyricsCollapse => Some(lyrics_page_layout(content).collapse),
+        Hit::Quick(_) => None,
+        Hit::Nav(Nav::Home) => Some(hl.tabs[0]),
+        Hit::Nav(Nav::Tracks) | Hit::Nav(Nav::Library) => Some(hl.tabs[1]),
+        Hit::Nav(Nav::Albums) => Some(hl.tabs[2]),
+        Hit::Nav(Nav::Artists) => Some(hl.tabs[3]),
+        Hit::Nav(Nav::Genres) => Some(hl.tabs[4]),
+        Hit::Nav(Nav::Folders) => Some(hl.tabs[5]),
+        Hit::Nav(Nav::Playlist(_)) => Some(hl.tabs[6]),
+        Hit::Nav(Nav::Liked) => Some(hl.tabs[7]),
+        Hit::Nav(Nav::Recent) => Some(hl.tabs[8]),
+        Hit::Nav(Nav::Profile) => Some(hl.profile),
+        Hit::Nav(Nav::Settings) => Some(hl.gear),
+        Hit::Nav(Nav::PinnedAlbum(_)) => Some(hl.tabs[2]),
+        Hit::HeroPlay | Hit::HeroShuffle | Hit::HeroLike | Hit::HeroSeek => None,
+        Hit::UpNext(_) | Hit::RecentTrack(_) | Hit::MixCard(_) => None,
         Hit::HiresFilter => {
             let h = header_rect(&f);
             Some(rect(rright(h).saturating_sub(96), h.origin.y.0 + 6, 96, 28))
@@ -711,6 +653,20 @@ pub fn control_rect(m: &Music, content: Rect, hit: Hit) -> Option<Rect> {
             Some(row)
         }
         Hit::AlbumCard(a) => match m.page() {
+            Page::Home => {
+                let idx = usize::from(a);
+                if idx < ALBUM_COUNT {
+                    let (gx, gy) = home_card_pos(&hl, idx, m.scroll());
+                    let vtop = i32::from(hl.view.origin.y.0);
+                    let vbot = i32::from(rbottom(hl.view));
+                    let cy0 = gy.max(vtop).max(0);
+                    let cy1 = (gy + i32::from(hl.cell_h)).min(vbot).max(0);
+                    if gy < vbot && cy1 > cy0 {
+                        return Some(rect(gx, cy0 as u16, hl.cell_w, (cy1 - cy0) as u16));
+                    }
+                }
+                None
+            }
             Page::Albums => {
                 let ids = if m.hires_only() {
                     Music::hires_album_ids()
@@ -873,18 +829,19 @@ fn search_track_rect(m: &Music, f: &Frame, id: u8, hit: Hit) -> Option<Rect> {
 
 /// 处理鼠标左键点击；返回界面状态是否发生变化（是否需要重绘）。
 pub fn click(m: &mut Music, content: Rect, x: u16, y: u16) -> bool {
-    let f = frame(content);
-    if m.lyrics_open() {
-        let (card, _) = lyrics_layout(content);
-        if contains(lyrics_close_rect(content), x, y) || !contains(card, x, y) {
-            return m.toggle_lyrics();
-        }
-    }
+    let f = frame_home(content);
     let Some(hit) = hit_at(m, content, x, y) else {
         return false;
     };
     let l = player_layout(&f);
     match hit {
+        Hit::Top(PlayerHit::Cover) => {
+            if m.current().is_some() {
+                m.toggle_lyrics()
+            } else {
+                false
+            }
+        }
         Hit::Top(PlayerHit::PlayPause) | Hit::HeroPlay => m.toggle_play(),
         Hit::Top(PlayerHit::Next) => m.next(),
         Hit::Top(PlayerHit::Prev) => m.prev(),
@@ -892,7 +849,9 @@ pub fn click(m: &mut Music, content: Rect, x: u16, y: u16) -> bool {
         Hit::Top(PlayerHit::Repeat) => m.cycle_repeat(),
         Hit::Top(PlayerHit::Like) | Hit::HeroLike => m.toggle_like_current(),
         Hit::Top(PlayerHit::Lyrics) => m.toggle_lyrics(),
+        Hit::LyricsCollapse => m.toggle_lyrics(),
         Hit::Top(PlayerHit::Queue) => m.goto(Page::Queue),
+        Hit::Top(PlayerHit::DesktopLyrics) => m.toggle_desktop_lyrics(),
         Hit::Top(PlayerHit::Seek) => {
             let p = seek_permille(&l, x);
             m.seek_permille(p)
@@ -902,16 +861,12 @@ pub fn click(m: &mut Music, content: Rect, x: u16, y: u16) -> bool {
             m.set_volume(v)
         }
         Hit::Top(PlayerHit::Output) => m.goto(Page::Settings),
-        Hit::HeroSeek => {
-            let hl = home_layout(&f);
-            if hl.hero_seek.w.0 > 0 {
-                let dx = x.saturating_sub(hl.hero_seek.origin.x.0);
-                let p = ((u64::from(dx) * 1000) / u64::from(hl.hero_seek.w.0)).min(1000) as u16;
-                m.seek_permille(p)
-            } else {
-                false
-            }
+        Hit::LyricsWave => {
+            let lp = lyrics_page_layout(content);
+            let p = lyrics_wave_permille(lp.wave, x);
+            m.seek_permille(p)
         }
+        Hit::HeroSeek => false,
         Hit::Back => {
             if m.lyrics_open() {
                 m.toggle_lyrics()
@@ -926,6 +881,21 @@ pub fn click(m: &mut Music, content: Rect, x: u16, y: u16) -> bool {
         Hit::Search => m.begin_search(),
         Hit::SettingsGear => m.goto(Page::Settings),
         Hit::Profile => m.nav(Nav::Profile),
+        Hit::HomeTab(i) => match i {
+            0 => m.nav(Nav::Home),
+            1 => m.nav(Nav::Tracks),
+            2 => m.nav(Nav::Albums),
+            3 => m.nav(Nav::Artists),
+            4 => m.nav(Nav::Genres),
+            5 => m.nav(Nav::Folders),
+            6 => m.goto(Page::Playlists),
+            7 => m.nav(Nav::Liked),
+            _ => m.nav(Nav::Recent),
+        },
+        Hit::HomeLogo => m.nav(Nav::Home),
+        Hit::HomeFav => m.nav(Nav::Liked),
+        Hit::HomeGrid => false,
+        Hit::HomeList => m.nav(Nav::Tracks),
         Hit::Nav(n) => m.nav(n),
         Hit::Quick(i) => {
             let n = match i {
