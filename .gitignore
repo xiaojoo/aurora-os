@@ -22,6 +22,8 @@ serial.log
 /.tools/limine-src/
 /.tools/limine-protocol/
 /.tools/limine-1141/
+# 本地 Python 依赖（Pillow / pycdlib，供 ISO 打包与 QEMU 截图转换；不入版本库）
+/.tools/pylib/
 
 # 临时量具与探针
 /.scratch/
