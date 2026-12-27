@@ -38,7 +38,8 @@
 > 新增指针来源均为 heap 窗口内页对齐大槽（≥ 1 页 = 4096 字节），读/写在 `HEAP(10)` 锁内，释放时以 `slot_plan` 同页数校验长度；`memory/large`（纯策略）与 `crates/host-large` 0 处 unsafe。
 > 对账：678+2+4=684、U2 166+2=168、U6 51+4=55。
 
-总计 684 处。U1 148 · U2 168 · U3 2 · U4 77 · U5 234 · U6 55
+> **2026-12-27（ADR-879 阶段 C C10：Core ELF64 生成与 HHDM 页读）**：`arch/x86_64/fpu` +1 U1（`save_fx` 的 `fxsave` asm）、+1 U2（`restore_fx`/`save_fx` 的暂存区指针读写）；`memory/mm` +2 U1（两处 `aspace_cr3_read` 读真 CR3）、+3 U2（`user_pages_walk` 与 `read_user_page` 页表项只读解引用及 HHDM 整页拷贝）；总计 684 → 691（U1 148 → 151、U2 168 → 172）。
+总计 713 处。U1 160 · U2 172 · U3 2 · U4 77 · U5 247 · U6 55
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -1693,3 +1694,32 @@ U1 1：启动期安装的 `extern "C"` 函数指针经 `transmute` 取出；U2 2
 两处 unsafe（写一次、借一次）一起消失。ADR-337 原本在这里写着"没有锁、没有并发窗口"——
 那是一句**论证**，`Once` 把它变成了一个**类型**。重复挂载现在保留第一次而不是覆盖，
 这条语义变化写进了源代码的注释（实际路径上 `stage_initrd` 只调一次）。 |
+
+### user/runtime/sigrt
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 203 | `unsafe { core::arch::asm!("lea {}, [rip + aurora_rt_sig_rest` |
+| U5 | 222 | `unsafe { syscall_abi(SYS_RT_SIGACTION, signo, p, q, sigsetsi` |
+| U5 | 251 | `unsafe { syscall_abi(SYS_RT_SIGPROCMASK, how, p, q, sigsetsi` |
+| U5 | 269 | `unsafe { syscall_abi(SYS_SIGALTSTACK, p, q, 0, 0) } } ` |
+| U5 | 276 | `unsafe { syscall_abi(SYS_RT_SIGPROCMASK, how, set_ptr, old_p` |
+
+### user/sigprobe
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 173 | `unsafe { core::arch::asm!("lea {}, [rip + child_helper_entry` |
+| U1 | 186 | `unsafe { core::arch::asm!("lea {}, [rip + {sym}]", out(reg) ` |
+| U5 | 236 | `let (signo, saved_r12, gregs_ptr) = unsafe { ((*si).signo(),` |
+| U5 | 243 | `unsafe { (*gregs_ptr)[gregs::G_R12] = 0x5E5E_5E5E_5E5E_5E5E;` |
+| U1 | 253 | `unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp_now, o` |
+| U5 | 265 | `let interrupted_sp = unsafe { (*uc).uc_mcontext.gregs[15] };` |
+| U1 | 294 | `unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp_now, o` |
+| U5 | 316 | `let (pid, code, status, signo) = unsafe { ((*si).pid(), (*si` |
+| U1 | 405 | `unsafe { core::arch::asm!("lea {}, [rip + {sym}]", out(reg) ` |
+| U1 | 427 | `unsafe { sig11_target_fn() }; if FAULT_CNT.load(Ordering::Se` |
+| U5 | 558 | `unsafe { let _ = core::ptr::read_volatile(0x1000_0000usize a` |
+
+> ADR-880 C12 补记：`user/sigprobe` 现计 U1=9、U5=8（较 C11 初版增加 `st_cnt` RIP 相对取址与压力 handler `rsp` 读取各若干处；安全论证同本节：固定符号基址、固定字段偏移、计数全部走 `AtomicU64`）。
+

@@ -11,3 +11,9 @@ pub(crate) mod elf;
 
 #[cfg(feature = "handles")]
 mod sync;
+
+#[cfg(feature = "sig-rt-probe")]
+mod sig_rt;
+
+#[cfg(feature = "sig-stress-probe")]
+mod sig_stress;

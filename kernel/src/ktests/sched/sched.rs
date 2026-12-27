@@ -273,7 +273,9 @@ ktest!(KT_DF_STACK_OVERFLOW, t_df_stack_overflow_verdict);
 #[cfg(feature = "fault-stack-overflow")]
 fn t_stack_overflow_must_escalate() -> bool {
     crate::log_warn!("fault-stack-overflow: 这条用例按设计把启动栈踩穿（预期停机 39）");
-    let sink = eat_stack(24);
+    // 栈 128 KiB：33 层 × 4 KiB = 132 KiB（含 eat_stack(0) 层），必越过栈底 guard 页，
+    // 不依赖调用方 ktest 循环当时用了多少栈（.ktests 布局变化曾让 25 层差几 KiB 没踩穿）。
+    let sink = eat_stack(32);
     crate::log_fatal!("fault-stack-overflow: 竟然没踩穿（sink={}）—— 注入失效", sink);
     false
 }

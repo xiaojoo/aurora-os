@@ -16,6 +16,7 @@ pub(crate) static HELLO_ELF: &[u8] = include_bytes!("../../fixtures/hello.elf");
 /// 与 hello 一样由 `tools/aurora.py build` 现构建、只在字节变了时覆写；**不进签名链**。
 #[cfg(feature = "handles")]
 pub(crate) static PROBE_ELF: &[u8] = include_bytes!("../../fixtures/probe.elf");
+pub(crate) static SIGPROBE_ELF: &[u8] = include_bytes!("../../fixtures/sigprobe.elf");
 /// **ADR-393**：用户态 SSE 上下文的探针（WP-6 §9.2 的前提）。
 /// 与 probe 同一条构建纪律，只在 `handles` 档嵌入（要 `spawn_user`）。
 #[cfg(feature = "handles")]

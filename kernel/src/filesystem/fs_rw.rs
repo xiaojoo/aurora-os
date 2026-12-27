@@ -20,6 +20,35 @@ pub fn mount() -> Result<ReadOnlyFs<'static>, VfsError> {
     ReadOnlyFs::mount(&DISK)
 }
 
+/// ADR-879：持 FSW 锁在口 4 读写卷根目录把 `name` 覆盖写为 `bytes`。
+/// 调用方不得持有 VMM / RUNQ / 信号表锁。FSW 锁有 `MAX_YIELDS` 上界，拿不到立即失败。
+/// 覆盖序列：unlink（NotFound 允许）→ create → append（必须写满 `bytes.len()` 字节）。
+pub fn write_root_file(name: &[u8], bytes: &[u8]) -> bool {
+    if name.is_empty() || bytes.is_empty() {
+        return false;
+    }
+    let Some(_fsw) = crate::filesystem::fsw_lock::lock() else {
+        return false;
+    };
+    let Ok(fs) = mount() else {
+        return false;
+    };
+    let v = fs.bpb();
+    let root = v.root_cluster;
+    let d = disk();
+    match crate::filesystem::vfs_ro::unlink_in_dir(d, &v, root, name) {
+        Ok(()) | Err(VfsError::NotFound) => {}
+        Err(_) => return false,
+    }
+    if crate::filesystem::vfs_ro::create_in_dir(d, &v, root, name).is_err() {
+        return false;
+    }
+    matches!(
+        crate::filesystem::vfs_ro::append_in_dir(d, &v, root, name, bytes),
+        Ok(n) if n == bytes.len()
+    )
+}
+
 /// 口 4 那块盘本身（写方向要拿它当 `&dyn Block`：`create`/`unlink` 直接改扇区，
 /// 不走 `ReadOnlyFs` 的只读视图）。
 ///

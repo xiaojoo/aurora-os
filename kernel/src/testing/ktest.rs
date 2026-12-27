@@ -81,8 +81,93 @@ pub fn run_all(checkpoint: fn(&'static str) -> bool) -> Summary {
     // 段内每个条目都由 ktest! 宏生成的合法 KTest。
     let tests = unsafe { core::slice::from_raw_parts(start as *const KTest, bytes / size) };
 
+    // ADR-879：core-probe 只跑本片的 `t_core_*` 用例后独立退出（QEMU 33/35），
+    // 不卷入其它模块随 `.ktests` 链接顺序变化的既有用例。
+    #[cfg(feature = "core-probe")]
+    {
+        let mut p_ok = 0usize;
+        let mut p_bad = 0usize;
+        let mut p_total = 0usize;
+        for t in tests {
+            if !t.name.starts_with("t_core_") {
+                continue;
+            }
+            p_total += 1;
+            serial::line("ktest", format_args!("next {}", t.name));
+            let ok = (t.run)();
+            if ok {
+                p_ok += 1;
+            } else {
+                p_bad += 1;
+            }
+            serial::line(if ok { "test" } else { "FAIL" }, format_args!("{} -> {}", t.name, if ok { "ok" } else { "failed" }));
+            if !checkpoint(t.name) {
+                p_bad += 1;
+            }
+        }
+        crate::serial::line("ktest", format_args!("core-probe total={} passed={} failed={}", p_total, p_ok, p_bad));
+        crate::exit::finish(if p_total == 2 && p_bad == 0 { crate::exit::Code::Success } else { crate::exit::Code::Failed })
+    }
+
+    // ADR-880：sig-rt-probe 只跑本片的 `t_sig_rt_*` 用例后独立退出（QEMU 33/35）。
+    #[cfg(feature = "sig-rt-probe")]
+    {
+        let mut p_ok = 0usize;
+        let mut p_bad = 0usize;
+        let mut p_total = 0usize;
+        for t in tests {
+            if !t.name.starts_with("t_sig_rt_") {
+                continue;
+            }
+            p_total += 1;
+            serial::line("ktest", format_args!("next {}", t.name));
+            let ok = (t.run)();
+            if ok {
+                p_ok += 1;
+            } else {
+                p_bad += 1;
+            }
+            serial::line(if ok { "test" } else { "FAIL" }, format_args!("{} -> {}", t.name, if ok { "ok" } else { "failed" }));
+            if !checkpoint(t.name) {
+                p_bad += 1;
+            }
+        }
+        crate::serial::line("ktest", format_args!("sig-rt-probe total={} passed={} failed={}", p_total, p_ok, p_bad));
+        crate::exit::finish(if p_total == 3 && p_bad == 0 { crate::exit::Code::Success } else { crate::exit::Code::Failed })
+    }
+
+    // C12：sig-stress-probe 只跑本档并发压力用例后独立退出（QEMU 33/35）。
+    #[cfg(feature = "sig-stress-probe")]
+    {
+        let mut p_ok = 0usize;
+        let mut p_bad = 0usize;
+        let mut p_total = 0usize;
+        for t in tests {
+            if !t.name.starts_with("t_sig_stress_") {
+                continue;
+            }
+            p_total += 1;
+            serial::line("ktest", format_args!("next {}", t.name));
+            let ok = (t.run)();
+            if ok {
+                p_ok += 1;
+            } else {
+                p_bad += 1;
+            }
+            serial::line(if ok { "test" } else { "FAIL" }, format_args!("{} -> {}", t.name, if ok { "ok" } else { "failed" }));
+            if !checkpoint(t.name) {
+                p_bad += 1;
+            }
+        }
+        crate::serial::line("ktest", format_args!("sig-stress-probe total={} passed={} failed={}", p_total, p_ok, p_bad));
+        crate::exit::finish(if p_total == 1 && p_bad == 0 { crate::exit::Code::Success } else { crate::exit::Code::Failed })
+    }
+
+    #[cfg(not(any(feature = "core-probe", feature = "sig-rt-probe", feature = "sig-stress-probe")))]
     let mut passed = 0usize;
+    #[cfg(not(any(feature = "core-probe", feature = "sig-rt-probe", feature = "sig-stress-probe")))]
     let mut failed = 0usize;
+    #[cfg(not(any(feature = "core-probe", feature = "sig-rt-probe", feature = "sig-stress-probe")))]
     for t in tests {
         // **ADR-735**：无条件打 —— 与 `[test]` 配对，区分「跑批器停住」与「用例内部停住」。
         serial::line("ktest", format_args!("next {}", t.name));
@@ -99,5 +184,6 @@ pub fn run_all(checkpoint: fn(&'static str) -> bool) -> Summary {
             failed += 1;
         }
     }
+    #[cfg(not(any(feature = "core-probe", feature = "sig-rt-probe", feature = "sig-stress-probe")))]
     Summary { total: tests.len(), passed, failed, table_invalid: false }
 }

@@ -1,0 +1,16 @@
+[package]
+name = "aurora-user-sigprobe"
+version = "0.0.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "sigprobe"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aurora-user-runtime = { path = "../runtime" }

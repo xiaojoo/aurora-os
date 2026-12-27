@@ -8,12 +8,30 @@
 //! | S4 | 名称规则：槽 0 = `boot`，idle = `idle-<cpu>` | 名称写成常量 ⇒ 红 |
 //! | S5 | ADR-837：内核任务行 `ppid == NO_PROC`，boot 行 `ppid == NO_PROC`，用户行 `ppid` 不超过 `u16::MAX` 哨兵外 | 把 ppid 填成 0 ⇒ 红 |
 
+use crate::arch::x86_64::{apic, smp};
 use crate::ktest;
 use crate::taskmon::{
     self, SysSnapshot, TaskmonError, TASKMON_ROWS, TASKMON_ROW_EMPTY, TF_CURRENT, TF_PROTECTED,
 };
 
+fn taskmon_yield_partner() -> ! {
+    // 配对线程：让出一次把当前上下文接回来，然后标 Done 再等回收器收栈。
+    crate::sched::yield_now();
+    crate::sched::finish_current();
+    crate::sched::yield_now();
+    loop {
+        crate::tsc::spin(3_000);
+    }
+}
+
 fn t_taskmon_interface() -> bool {
+    // 自足：`.ktests` 顺序由链接器决定，不能假设 t_ap_released 已做过 SMP bringup；
+    // S3 换出记账要求 yield_now 真正换人（IF=1 窗口内触发 RESCHED），结束恢复原定时器状态。
+    let _ = smp::bringup();
+    let timer_was = apic::timer_running();
+    if !timer_was {
+        let _ = apic::timer_start();
+    }
     let mut rows = [TASKMON_ROW_EMPTY; TASKMON_ROWS];
     let mut sys = SysSnapshot {
         tsc: 0,
@@ -111,10 +129,27 @@ fn t_taskmon_interface() -> bool {
     let s2_count = n2 == n && sys2.tasks_total == sys.tasks_total;
 
     // ---- S3：换入（yield_now 回来之后 switch_tsc 非 0）再忙等，`task_cpu_cycles` 严格增长
-    crate::sched::yield_now();
-    let c0 = crate::sched::task_cpu_cycles(me, crate::tsc::now());
-    crate::tsc::spin(200_000);
-    let c1 = crate::sched::task_cpu_cycles(me, crate::tsc::now());
+    // 自足：自己派生一个本核配对线程做一次真实换出/换入，不依赖别的 ktest 恰好留下可运行线程。
+    let partner = crate::sched::spawn(taskmon_yield_partner).ok();
+    let (c0, c1) = apic::with_interrupts(|| {
+        crate::sched::yield_now();
+        let c0 = crate::sched::task_cpu_cycles(me, crate::tsc::now());
+        crate::tsc::spin(200_000);
+        let c1 = crate::sched::task_cpu_cycles(me, crate::tsc::now());
+        (c0, c1)
+    });
+    if partner.is_some() {
+        let before_rel = crate::sched::reap_released();
+        apic::with_interrupts(|| {
+            let t0 = crate::tsc::now();
+            while crate::tsc::now().wrapping_sub(t0) < 1_000_000_000 {
+                if crate::sched::reap_released() > before_rel {
+                    break;
+                }
+                crate::tsc::spin(20_000);
+            }
+        });
+    }
     let s3 = c1 > c0;
 
     // ---- S4：名称规则已并入 S1（boot / idle-<cpu>）；这里再确认用户/内核行没有空名
@@ -135,6 +170,9 @@ fn t_taskmon_interface() -> bool {
         cur_err,
         bad_err
     );
+    if !timer_was {
+        let _ = apic::timer_stop();
+    }
     s1 && s2 && s2_count && s3 && s4 && s5
 }
 
@@ -142,6 +180,17 @@ ktest!(KT_TASKMON_INTERFACE, t_taskmon_interface);
 
 /// ADR-839 P1：`snapshot_perf` 的纯只读契约（TSC/核数/页账本/单调性）。
 fn t_taskmon_perf_snapshot() -> bool {
+    // 自足：cores 来自在线核数，sbusy 来自换出累计 busy_tsc；不依赖前面别的 ktest 先 bringup/切换。
+    let _ = smp::bringup();
+    let timer_was = apic::timer_running();
+    if !timer_was {
+        let _ = apic::timer_start();
+    }
+    apic::with_interrupts(|| {
+        crate::sched::yield_now();
+        crate::tsc::spin(100_000);
+    });
+    let ok = (|| -> bool {
     let mut p1 = taskmon::PERFMON_SNAPSHOT_EMPTY;
     taskmon::snapshot_perf(&mut p1);
     let mut sbusy = 0u64;
@@ -155,8 +204,10 @@ fn t_taskmon_perf_snapshot() -> bool {
         && p1.mem_total_pages > 0
         && p1.mem_free_pages <= p1.mem_total_pages
         && sbusy > 0;
-    crate::sched::yield_now();
-    crate::tsc::spin(100_000);
+    apic::with_interrupts(|| {
+        crate::sched::yield_now();
+        crate::tsc::spin(100_000);
+    });
     let mut p2 = taskmon::PERFMON_SNAPSHOT_EMPTY;
     taskmon::snapshot_perf(&mut p2);
     let mut sbusy2 = 0u64;
@@ -182,6 +233,11 @@ fn t_taskmon_perf_snapshot() -> bool {
         mono
     );
     basic && mono
+    })();
+    if !timer_was {
+        let _ = apic::timer_stop();
+    }
+    ok
 }
 
 /// ADR-840 H1：30 天历史编码/解码/加权平均/轮转 + 8 类损坏负样本全部拒绝。

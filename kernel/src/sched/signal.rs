@@ -107,9 +107,17 @@ impl SigInfo {
     }
     /// SIGCHLD 记录：退出码 `<=127` 记 `CLD_EXITED`，`128+signo` 记 `CLD_KILLED`。
     pub const fn for_child(child_pid: u16, exit_code: u32) -> Self {
+        Self::for_child_exit(child_pid, exit_code, false)
+    }
+
+    /// ADR-879：`dumped=true` 且退出码属于 `128+signo` 时产生 `CLD_DUMPED`、`si_status=signo`。
+    pub const fn for_child_exit(child_pid: u16, exit_code: u32, dumped: bool) -> Self {
         let mut raw = [0u32; SIGINFO_BYTES / 4];
         raw[0] = SIGCHLD;
-        let (code, status) = if exit_code >= 128 && exit_code <= 128 + NSIG {
+        let is_sig = exit_code >= 128 && exit_code <= 128 + NSIG;
+        let (code, status) = if dumped && is_sig {
+            (CLD_DUMPED, exit_code - 128)
+        } else if is_sig {
             (CLD_KILLED, exit_code - 128)
         } else {
             (CLD_EXITED, exit_code & 0xFF)
@@ -181,7 +189,20 @@ const SIGFLAG_BYTES: usize = (NSIG as usize) * 4;
 /// - `sig_flags`: `cap × NSIG × AtomicU32` @ `cap*16`
 /// - `alt_sp` / `alt_size`: 各 `cap × AtomicU64` @ `align8(cap*16 + cap*NSIG*4)`
 /// - `handlers`: `cap × NSIG × AtomicU64` @ `alt_size` 之后
-/// - `siginfo`: `cap × AtomicU64` @ `handlers` 之后（`0` = 无记录）
+/// - `siginfo`: `cap × 17 × AtomicU64`（seqlock 序号 + 16 个 u64 全 128 B）@ `handlers` 之后；
+///   随后依次是 `rt_flags`/`sa_mask`（各 `cap × NSIG × u32`）、`rt_rest`（`cap × NSIG × u64`）与 `rt_abi`（`cap × u32` 位图）。
+fn ext_from_info(cap: usize, info_off: usize) -> Option<(usize, usize, usize, usize, usize)> {
+    let info_bytes = cap.checked_mul(17 * 8)?;
+    let rt_flags_off = info_off.checked_add(info_bytes)?;
+    let row_u32_bytes = cap.checked_mul(SIGFLAG_BYTES)?;
+    let sa_mask_off = rt_flags_off.checked_add(row_u32_bytes)?;
+    let after_sm = sa_mask_off.checked_add(row_u32_bytes)?;
+    let rt_rest_off = after_sm.checked_add(7)? & !7;
+    let rt_abi_off = rt_rest_off.checked_add(cap.checked_mul(HANDLER_BYTES)?)?;
+    let total = rt_abi_off.checked_add(cap.checked_mul(4)?)?;
+    Some((rt_flags_off, sa_mask_off, rt_rest_off, rt_abi_off, total))
+}
+
 fn layout_offsets(cap: usize) -> Option<(usize, usize, usize, usize, usize, usize)> {
     if cap == 0 {
         return None;
@@ -195,9 +216,14 @@ fn layout_offsets(cap: usize) -> Option<(usize, usize, usize, usize, usize, usiz
     let handlers_off = alt_size_off.checked_add(alt_len)?;
     let handlers = cap.checked_mul(HANDLER_BYTES)?;
     let info_off = handlers_off.checked_add(handlers)?;
-    let info = cap.checked_mul(8)?;
-    let total = info_off.checked_add(info)?;
+    let (_, _, _, _, total) = ext_from_info(cap, info_off)?;
     Some((headers, alt_sp_off, alt_size_off, handlers_off, info_off, total))
+}
+
+fn ext_offsets(cap: usize) -> Option<(usize, usize, usize, usize)> {
+    let (_, _, _, _, info_off, _) = layout_offsets(cap)?;
+    let (a, b, c, d, _) = ext_from_info(cap, info_off)?;
+    Some((a, b, c, d))
 }
 
 /// 给定容量所需的表字节数；`0` 或溢出返回 `None`。
@@ -306,61 +332,156 @@ fn handler_at(task: usize, idx: usize) -> Option<&'static AtomicU64> {
     SIG.u64s(off, cap * NSIG as usize)
         .get(task * NSIG as usize + idx)
 }
-fn info_at(task: usize) -> Option<&'static AtomicU64> {
+fn info_row(task: usize) -> Option<&'static [AtomicU64]> {
     let cap = slots();
     if task >= cap {
         return None;
     }
     let (_, _, _, _, off, _) = layout_offsets(cap)?;
-    SIG.u64s(off, cap).get(task)
+    let start = task.checked_mul(17)?;
+    SIG.u64s(off, cap.checked_mul(17)?).get(start..start + 17)
 }
 
-// 打包布局（ADR-878）：signo[0..8] | code[8..24] | pid[24..40] | status[40..56]；
-// 0 保留为「无记录」（真实信号 signo>=1）。fits 8+16+16+16=56 bit。
-fn pack_info(info: &SigInfo) -> u64 {
-    let signo = info.signo() as u64 & 0xFF;
-    let code = (info.code() as u32) as u64 & 0xFFFF;
-    let pid = info.child_pid() as u64 & 0xFFFF;
-    let status = (info.child_status() as u32) as u64 & 0xFFFF;
-    (signo << 0) | (code << 8) | (pid << 24) | (status << 40)
-}
-fn unpack_info(bits: u64) -> SigInfo {
-    if bits == 0 {
-        return SigInfo::zero();
+fn rt_flags_at(task: usize, idx: usize) -> Option<&'static AtomicU32> {
+    let cap = slots();
+    if task >= cap || idx >= NSIG as usize {
+        return None;
     }
-    let signo = (bits & 0xFF) as u32;
-    let code = ((bits >> 8) & 0xFFFF) as u16 as i16 as i32;
-    let pid = ((bits >> 24) & 0xFFFF) as u32;
-    let status = ((bits >> 40) & 0xFFFF) as u16 as i16 as i32;
+    let (off, _, _, _) = ext_offsets(cap)?;
+    SIG.u32s(off, cap * NSIG as usize).get(task * NSIG as usize + idx)
+}
+
+fn sa_mask_at(task: usize, idx: usize) -> Option<&'static AtomicU32> {
+    let cap = slots();
+    if task >= cap || idx >= NSIG as usize {
+        return None;
+    }
+    let (_, off, _, _) = ext_offsets(cap)?;
+    SIG.u32s(off, cap * NSIG as usize).get(task * NSIG as usize + idx)
+}
+
+fn rt_rest_at(task: usize, idx: usize) -> Option<&'static AtomicU64> {
+    let cap = slots();
+    if task >= cap || idx >= NSIG as usize {
+        return None;
+    }
+    let (_, _, off, _) = ext_offsets(cap)?;
+    SIG.u64s(off, cap * NSIG as usize).get(task * NSIG as usize + idx)
+}
+
+fn rt_abi_at(task: usize) -> Option<&'static AtomicU32> {
+    let cap = slots();
+    if task >= cap {
+        return None;
+    }
+    let (_, _, _, off) = ext_offsets(cap)?;
+    SIG.u32s(off, cap).get(task)
+}
+
+fn set_rt_bit(task: usize, idx: usize, on: bool) {
+    if let Some(b) = rt_abi_at(task) {
+        let bit = 1u32 << (idx as u32 & 31);
+        let mut cur = b.load(Ordering::Acquire);
+        loop {
+            let next = if on { cur | bit } else { cur & !bit };
+            match b.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(v) => cur = v,
+            }
+        }
+    }
+}
+
+fn pack_row(info: &SigInfo) -> [u64; 16] {
+    let mut out = [0u64; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        out[i] = info.raw[i * 2] as u64 | ((info.raw[i * 2 + 1] as u64) << 32);
+        i += 1;
+    }
+    out
+}
+
+fn unpack_row(words: &[u64; 16]) -> SigInfo {
     let mut raw = [0u32; SIGINFO_BYTES / 4];
-    raw[0] = signo;
-    raw[2] = code as u32;
-    raw[4] = pid;
-    raw[6] = status as u32;
+    let mut i = 0usize;
+    while i < 16 {
+        raw[i * 2] = words[i] as u32;
+        raw[i * 2 + 1] = (words[i] >> 32) as u32;
+        i += 1;
+    }
     SigInfo { raw }
 }
 
-/// 保存一条 `siginfo_t`（单写者覆盖；标准信号本来就合并）。返回是否写成功。
+/// 保存一条完整 128 B `siginfo_t`（seqlock 保护整份读写；标准信号覆盖合并）。
+/// CAS 冲突或连续 32 次遇到写入中返回 false，不在自旋里无限等待。
 pub fn stash_siginfo(task: usize, info: &SigInfo) -> bool {
-    let Some(slot) = info_at(task) else { return false };
-    slot.store(pack_info(info), Ordering::Release);
+    let Some(row) = info_row(task) else { return false };
+    let words = pack_row(info);
+    let mut spin = 0u32;
+    let seq = loop {
+        if spin >= 32 {
+            return false;
+        }
+        spin += 1;
+        let s = row[0].load(Ordering::Acquire);
+        if s & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        if row[0].compare_exchange_weak(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            break s;
+        }
+        core::hint::spin_loop();
+    };
+    let mut k = 0usize;
+    while k < 16 {
+        row[k + 1].store(words[k], Ordering::Relaxed);
+        k += 1;
+    }
+    row[0].store(seq.wrapping_add(2), Ordering::Release);
     true
 }
 
 /// ADR-878：保存 SIGCHLD 的子进程身份与退出码，随后 `raise(17)` 置 pending。
 pub fn stash_child_exit(task: usize, child_pid: u16, exit_code: u32) -> bool {
-    stash_siginfo(task, &SigInfo::for_child(child_pid, exit_code))
+    stash_child_exit_ex(task, child_pid, exit_code, false)
 }
 
-/// 读回该任务最近一次保存的 `siginfo_t`；无记录返回零值。
+/// ADR-879：子进程退出记录携带 `dumped` 标记，区分 `CLD_DUMPED` 与 `CLD_KILLED`。
+pub fn stash_child_exit_ex(task: usize, child_pid: u16, exit_code: u32, dumped: bool) -> bool {
+    stash_siginfo(task, &SigInfo::for_child_exit(child_pid, exit_code, dumped))
+}
+
+/// 读回该任务最近一次保存的完整 128 B `siginfo_t`；无记录或 32 次未遇稳定点返回零值。
 pub fn stored_siginfo(task: usize) -> SigInfo {
-    info_at(task)
-        .map(|s| unpack_info(s.load(Ordering::Acquire)))
-        .unwrap_or_else(SigInfo::zero)
+    let Some(row) = info_row(task) else { return SigInfo::zero() };
+    let mut attempt = 0u32;
+    while attempt < 32 {
+        attempt += 1;
+        let s1 = row[0].load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let mut words = [0u64; 16];
+        let mut k = 0usize;
+        while k < 16 {
+            words[k] = row[k + 1].load(Ordering::Relaxed);
+            k += 1;
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        let s2 = row[0].load(Ordering::Relaxed);
+        if s1 == s2 {
+            return unpack_row(&words);
+        }
+        core::hint::spin_loop();
+    }
+    SigInfo::zero()
 }
 
-/// 取走投递前的 `siginfo_t`：记录里的 signo 匹配就用它，否则生成通用
-/// `SI_KERNEL` 记录（ADR-878：完整投递在 C11 接入信号帧）。
+/// 取走投递前的完整 128 B `siginfo_t`：记录里的 signo 匹配就用它，否则生成通用
+/// `SI_KERNEL` 记录（ADR-880：完整记录经 rt 帧 `info` 投递给用户 handler）。
 pub fn take_siginfo(task: usize, signo: u32) -> SigInfo {
     let stored = stored_siginfo(task);
     if stored.signo() == signo {
@@ -432,7 +553,104 @@ pub fn sigaction_ex(
     let fslot = sig_flags_at(task, idx)?;
     let old_handler = slot.swap(handler, Ordering::AcqRel);
     let old_flags = fslot.swap(if handler == 0 { 0 } else { flags }, Ordering::AcqRel);
+    set_rt_bit(task, idx, false);
+    if let Some(rf) = rt_flags_at(task, idx) {
+        rf.store(0, Ordering::Release);
+    }
     Some((old_handler, old_flags))
+}
+
+/// ADR-880：101 路径使用的完整 per-signal 状态快照（供 `oldact` 序列化）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtActionState {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+pub fn is_rt_abi(task: usize, signo: u32) -> bool {
+    if signo == 0 || signo > NSIG {
+        return false;
+    }
+    let Some(slot) = rt_abi_at(task) else { return false };
+    (slot.load(Ordering::Acquire) & (1u32 << (signo - 1))) != 0 && handler_of(task, signo) != 0
+}
+
+pub fn rt_flags_of(task: usize, signo: u32) -> u32 {
+    if signo == 0 || signo > NSIG {
+        return 0;
+    }
+    rt_flags_at(task, (signo - 1) as usize).map(|s| s.load(Ordering::Acquire)).unwrap_or(0)
+}
+
+pub fn sa_mask_of(task: usize, signo: u32) -> u32 {
+    if signo == 0 || signo > NSIG {
+        return 0;
+    }
+    sa_mask_at(task, (signo - 1) as usize).map(|s| s.load(Ordering::Acquire) & !UNBLOCKABLE).unwrap_or(0)
+}
+
+pub fn restorer_of(task: usize, signo: u32) -> u64 {
+    if signo == 0 || signo > NSIG {
+        return 0;
+    }
+    rt_rest_at(task, (signo - 1) as usize).map(|s| s.load(Ordering::Acquire)).unwrap_or(0)
+}
+
+pub fn rt_state_of(task: usize, signo: u32) -> RtActionState {
+    if signo == 0 || signo > NSIG {
+        return RtActionState::default();
+    }
+    let idx = (signo - 1) as usize;
+    let h = handler_at(task, idx).map(|s| s.load(Ordering::Acquire)).unwrap_or(0);
+    if is_rt_abi(task, signo) {
+        RtActionState {
+            handler: h,
+            flags: rt_flags_of(task, signo) as u64,
+            restorer: restorer_of(task, signo),
+            mask: sa_mask_of(task, signo) as u64,
+        }
+    } else {
+        RtActionState {
+            handler: h,
+            flags: if h == 0 { 0 } else { flags_of(task, signo) as u64 },
+            restorer: 0,
+            mask: 0,
+        }
+    }
+}
+
+/// ADR-880：101 注册写入 rt 状态并置 `rt_abi` 位；返回旧完整状态供 `oldact`。
+pub fn rt_sigaction_ex(
+    task: usize,
+    signo: u32,
+    handler: Handler,
+    flags: u32,
+    restorer: u64,
+    mask: u32,
+) -> Option<RtActionState> {
+    if signo == 0 || signo > NSIG || crate::sched::sigdefault::is_uncatchable(signo) {
+        return None;
+    }
+    let idx = (signo - 1) as usize;
+    let hslot = handler_at(task, idx)?;
+    let rfslot = rt_flags_at(task, idx)?;
+    let mslot = sa_mask_at(task, idx)?;
+    let rslot = rt_rest_at(task, idx)?;
+    let old = rt_state_of(task, signo);
+    hslot.store(handler, Ordering::Release);
+    rfslot.store(if handler == 0 { 0 } else { flags }, Ordering::Release);
+    mslot.store(if handler == 0 { 0 } else { mask & !UNBLOCKABLE }, Ordering::Release);
+    rslot.store(if handler == 0 { 0 } else { restorer }, Ordering::Release);
+    if handler == 0 {
+        // 恢复 DFL 时把 67 flags 区也清掉，避免留下孤儿 flags
+        if let Some(fs) = sig_flags_at(task, idx) {
+            fs.store(0, Ordering::Release);
+        }
+    }
+    set_rt_bit(task, idx, handler != 0);
+    Some(old)
 }
 
 /// 读一个任务已注册的 handler（0 = 没注册或该信号不可捕获）。
@@ -697,8 +915,10 @@ pub fn clear_task(task: usize) {
     if let Some(s) = alt_size_at(task) {
         s.store(0, Ordering::Release);
     }
-    if let Some(s) = info_at(task) {
-        s.store(0, Ordering::Release);
+    if let Some(row) = info_row(task) {
+        for w in row {
+            w.store(0, Ordering::Release);
+        }
     }
     if let Some((flags_off, _, _, _, _, _)) = layout_offsets(cap) {
         let row = task * NSIG as usize;
@@ -720,6 +940,21 @@ pub fn clear_task(task: usize) {
             .take(NSIG as usize)
         {
             h.store(0, Ordering::Release);
+        }
+    }
+    if let Some(b) = rt_abi_at(task) {
+        b.store(0, Ordering::Release);
+    }
+    if let Some((rtf, sm, rr, _)) = ext_offsets(cap) {
+        let row = task * NSIG as usize;
+        for u in SIG.u32s(rtf, cap * NSIG as usize).iter().skip(row).take(NSIG as usize) {
+            u.store(0, Ordering::Release);
+        }
+        for u in SIG.u32s(sm, cap * NSIG as usize).iter().skip(row).take(NSIG as usize) {
+            u.store(0, Ordering::Release);
+        }
+        for u in SIG.u64s(rr, cap * NSIG as usize).iter().skip(row).take(NSIG as usize) {
+            u.store(0, Ordering::Release);
         }
     }
 }

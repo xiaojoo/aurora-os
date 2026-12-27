@@ -325,6 +325,8 @@ pub struct ChildExit {
     pub parent_gen: u32,
     pub child_pid: u16,
     pub exit_code: u32,
+    /// ADR-879：末线程退出是否走 `Action::Core` 默认路径（决定 SIGCHLD 是 CLD_DUMPED 还是 CLD_KILLED）。
+    pub dumped: bool,
 }
 
 /// 收工出口调：**不取锁**。减线程计数；最后一条线程退出时把进程置成终止态（僵尸）。
@@ -334,6 +336,11 @@ pub struct ChildExit {
 /// 由调度层在放掉 RUNQ 之后给父进程投递携带子 pid/退出码的 SIGCHLD；先读父身份再
 /// 发布终止信号，避免与紧跟着的 `proc_reap` 复位槽位竞争。
 pub fn proc_thread_exited(proc_id: u16, exit_code: u32) -> Option<ChildExit> {
+    proc_thread_exited_ex(proc_id, exit_code, false)
+}
+
+/// ADR-879：带 `dumped` 标记的线程退出记账（`dumped` 不改 `exit_code` 数值本身）。
+pub fn proc_thread_exited_ex(proc_id: u16, exit_code: u32, dumped: bool) -> Option<ChildExit> {
     if proc_id == NO_PROC {
         return None;
     }
@@ -354,6 +361,7 @@ pub fn proc_thread_exited(proc_id: u16, exit_code: u32) -> Option<ChildExit> {
                 parent_gen: pgen,
                 child_pid: proc_id,
                 exit_code,
+                dumped,
             });
         }
     }
@@ -547,6 +555,7 @@ fn proc_finish_empty(
                     parent_gen: pgen,
                     child_pid: proc_id,
                     exit_code,
+                    dumped: false,
                 })
             } else {
                 None
@@ -789,6 +798,18 @@ pub fn proc_is_terminated(proc_id: u16) -> bool {
 /// 退出码（低 31 位）。
 pub fn proc_exit_code(proc_id: u16) -> u32 {
     proc_signal(proc_id) & !SIG_TERMINATED
+}
+
+/// ADR-879：读进程父 pid（Core `NT_PRPSINFO.pr_ppid` / `prstatus.pr_ppid`）；槽不存在或无父返回 `NO_PROC`。
+pub fn parent_pid_of(proc_id: u16) -> u16 {
+    if proc_id == NO_PROC {
+        return NO_PROC;
+    }
+    let s = st_atomic();
+    match s.procs.get(usize::from(proc_id)) {
+        Some(p) if alive_flag(&p.used) => p.parent_pid.load(Ordering::Relaxed),
+        _ => NO_PROC,
+    }
 }
 
 /// 收尾扫描与额度读数用：占着的进程槽数 + 首个槽号（`u16::MAX` = 一个都没有）。

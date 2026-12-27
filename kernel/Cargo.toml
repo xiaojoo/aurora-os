@@ -399,6 +399,12 @@ fs-ro = []
 fs-open = ["handles", "fs-ro"]
 # ADR-111：写方向。挂的是**可写**卷（口 6），两块只读真卷与多级卷永不挂它。
 fs-rw = ["handles", "fs-open"]
+# ADR-879 C10：Core ELF64 转储的 ktest 与真盘 e2e（隔离特性，不改 handles/pipe 用例数）。
+core-probe = ["fs-rw"]
+# ADR-880：C11 Linux 同形 rt 信号 ABI 与 ring3 sigprobe 隔离验证档。
+sig-rt-probe = ["handles"]
+# C12：SMP 并发 raise/mask/altstack/SIGCHLD 压力档。
+sig-stress-probe = ["handles"]
 # ADR-279：内核 Pipe/dup2/fcntl，默认关。
 pipe = ["handles"]
 # S5 长压力取证档：只把 shell 启动命令换成 STRESS.ELF，不改变正常 S5 产品命令。

@@ -461,6 +461,10 @@ S5_PIPE_PKG = "aurora-user-pipeprobe"
 S5_PIPE_ELF = ROOT / "target" / TARGET / "debug" / "pipeprobe"
 S5_PIPE_FIXTURE = ROOT / "kernel" / "fixtures" / "pipeprobe.elf"
 S5_PIPE_RUSTFLAGS = "-C link-arg=-Tuser/pipeprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
+S5_SIG_PKG = "aurora-user-sigprobe"
+S5_SIG_ELF = ROOT / "target" / TARGET / "debug" / "sigprobe"
+S5_SIG_FIXTURE = ROOT / "kernel" / "fixtures" / "sigprobe.elf"
+S5_SIG_RUSTFLAGS = "-C link-arg=-Tuser/sigprobe/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0 -C strip=symbols"
 
 
 def do_build_fileprobe() -> Path:
@@ -510,6 +514,7 @@ def do_build_s5() -> None:
         (S5_INIT_PKG, "init", S5_INIT_ELF, S5_INIT_FIXTURE, S5_INIT_RUSTFLAGS, "init"),
         (S5_SVC_PKG, "svcprobe", S5_SVC_ELF, S5_SVC_FIXTURE, S5_SVC_RUSTFLAGS, "服务探针"),
         (S5_PIPE_PKG, "pipeprobe", S5_PIPE_ELF, S5_PIPE_FIXTURE, S5_PIPE_RUSTFLAGS, "Pipe 探针"),
+        (S5_SIG_PKG, "sigprobe", S5_SIG_ELF, S5_SIG_FIXTURE, S5_SIG_RUSTFLAGS, "信号/Core 探针"),
     ]
     for pkg, binary, elf, fixture, flags, label in artifacts:
         r = subprocess.run(
@@ -1644,6 +1649,124 @@ def fat32_host_volume(img: bytes, read_names: tuple[str, ...] = ()) -> dict:
         backup_same=img[backup * FAT_SEC:backup * FAT_SEC + FAT_SEC] == bs,
         entries_seen=seen, lfn=lfn, volume_label=labels, subdirs=dirs, files=files, dirlist=dirlist,
     )
+
+
+def check_core_image(log: str) -> list[str]:
+    """ADR-879 宿主机第二台仪器：从跑完的可写 FAT32 卷独立解析 `/CORE.DMP`，再按 ELF64 规范逐格对账。
+
+    不信内核 `parsed_ok` 布尔值：镜像由 `fat32_host_volume` 走簇链读出字节，`PT_NOTE` 五类
+    note 与 `PT_LOAD` 的 VA/flags/栈页哨兵由本函数自己解出来核对串口 `e2e-summary` 期望。
+    """
+    m = re.search(
+        r"core: e2e-summary signo=(\d+) expect_pid=(\d+) expect_ppid=(\d+) sentinel_va=(\d+) ok=(\w+)",
+        log,
+    )
+    bad: list[str] = []
+    if not m or m.group(5) != "true":
+        bad.append("串口缺 `core: e2e-summary ... ok=true` 行 ⇒ Core e2e 子段没完整跑通")
+        return bad
+    signo, exp_pid, exp_ppid, sent_va = (int(m.group(i)) for i in range(1, 5))
+    for anchor in ("t_core_fmt_and_notes -> ok", "core e2e[ignore17]", "core e2e[terminate15]", "core e2e[core-busy6]"):
+        if anchor not in log:
+            bad.append(f"串口缺锚点 `{anchor}`")
+    if signo != 11 or exp_ppid != int(m.group(3)):
+        bad.append("e2e-summary 信号号或父 pid 与计划不符")
+    img = FAT_IMG.get("fat32-rw", BUILD / "fat32-rw.img")
+    if not img.exists():
+        return [f"{img.name} 不在位 ⇒ 宿主机无卷可读"] + bad
+    h = fat32_host_volume(img.read_bytes(), ("CORE.DMP",))
+    f = h["files"].get("CORE.DMP")
+    if f is None or not f.get("walked_it"):
+        return [f"宿主机在可写卷根目录找不到可读链的 CORE.DMP（files 键={sorted(h['files'])}）"] + bad
+    b = f["blob"]
+    if len(b) != f["size"] or f["size"] < 4096:
+        return [f"CORE.DMP 读出的链字节数与目录大小不符：blob={len(b)} size={f['size']}"] + bad
+
+    def u16(o: int) -> int:
+        return int.from_bytes(b[o:o + 2], "little")
+
+    def u32(o: int) -> int:
+        return int.from_bytes(b[o:o + 4], "little")
+
+    def u64(o: int) -> int:
+        return int.from_bytes(b[o:o + 8], "little")
+
+    if b[:4] != b"\x7fELF" or b[4] != 2 or b[5] != 1 or b[6] != 1:
+        bad.append("CORE.DMP ELF magic/class/data 错")
+        return bad
+    if u16(16) != 4 or u16(18) != 62 or u32(20) != 1 or u64(24) != 0 or u64(32) != 64 or u64(40) != 0:
+        bad.append("CORE.DMP Ehdr 类型/机器/phoff 字段不符")
+    if u16(52) != 64 or u16(54) != 56 or u16(58) != 0 or u16(60) != 0:
+        bad.append("CORE.DMP 段表项尺寸或 section 字段不符")
+    phnum = u16(56)
+    if phnum < 1 or 64 + 56 * phnum > 4096:
+        return [f"CORE.DMP phnum 越界：{phnum}"] + bad
+    if u32(64) != 4 or (u32(68) & 4) == 0:
+        bad.append("CORE.DMP phdr[0] 不是可读的 PT_NOTE")
+    note_off = u64(72)
+    note_sz = u64(96)
+    if note_off != 64 + 56 * phnum or note_off + note_sz > 4096:
+        bad.append(f"PT_NOTE 偏移/长度越界：off={note_off} sz={note_sz}")
+        return bad
+    want_types = [1, 3, 6, 2, 0x46494C65]
+    got_types: list[int] = []
+    pos = note_off
+    descs: list[tuple[int, int, int]] = []
+    while pos < note_off + note_sz:
+        if pos + 20 > note_off + note_sz:
+            bad.append("note 头跨过 PT_NOTE 末尾")
+            break
+        namesz, descsz, ntype = u32(pos), u32(pos + 4), u32(pos + 8)
+        if namesz != 5 or b[pos + 12:pos + 17] != b"CORE\0":
+            bad.append(f"note namesz/名字错：namesz={namesz}")
+            break
+        ds = pos + 20
+        descs.append((ntype, descsz, ds))
+        got_types.append(ntype)
+        pos = ds + ((descsz + 3) & ~3)
+    if got_types != want_types or pos != note_off + note_sz:
+        bad.append(f"note 类型序列或总长不符：got={got_types} end={pos} expect_end={note_off + note_sz}")
+    if len(descs) == 5:
+        _, _, ps = descs[0]
+        _, _, pi = descs[1]
+        _, _, ax = descs[2]
+        _, _, nf = descs[4]
+        if descs[0][1] != 336 or u32(ps) != signo or u32(ps + 4) != 0x80 or u32(ps + 8) != 0 or u16(ps + 12) != signo:
+            bad.append("NT_PRSTATUS signo/si_code/errno/cursig 字段不符")
+        if u32(ps + 32) != exp_pid or u32(ps + 36) != exp_ppid:
+            bad.append(f"NT_PRSTATUS pid/ppid 不符：{u32(ps + 32)}/{u32(ps + 36)} 期望 {exp_pid}/{exp_ppid}")
+        if descs[1][1] != 136 or u32(pi + 24) != exp_pid or u32(pi + 28) != exp_ppid or b[pi + 40:pi + 46] != b"aurora":
+            bad.append("NT_PRPSINFO pid/ppid/fname 不符")
+        if descs[2][1] != 32 or u64(ax) != 6 or u64(ax + 8) != 4096 or u64(ax + 16) != 0 or u64(ax + 24) != 0:
+            bad.append("NT_AUXV AT_PAGESZ/AT_NULL 不符")
+        if descs[3][1] != 512:
+            bad.append("NT_FPREGSET descsz 不是 512")
+        if descs[4][1] != 16 or u64(nf) != 0 or u64(nf + 8) != 4096:
+            bad.append("NT_FILE 空表头字段不符")
+    loads = phnum - 1
+    if len(b) != 4096 + loads * 4096:
+        bad.append(f"CORE.DMP 文件总长与 loads 不符：len={len(b)} loads={loads}")
+    sentinel = 0xC0E6_D117_9A5B_3C21
+    sentinel_hits = 0
+    for i in range(1, phnum):
+        p = 64 + 56 * i
+        ptype, pflags = u32(p), u32(p + 4)
+        off, va, filesz, memsz, align = u64(p + 8), u64(p + 16), u64(p + 32), u64(p + 40), u64(p + 48)
+        if ptype != 1 or filesz != 4096 or memsz != 4096 or align != 4096 or off % 4096 != 0 or va % 4096 != 0 or not (pflags & 4):
+            bad.append(f"PT_LOAD[{i}] 头字段不合规：type={ptype} fl={pflags} off={off} va={va:#x}")
+            continue
+        if off + filesz > len(b):
+            bad.append(f"PT_LOAD[{i}] 数据区越界")
+            continue
+        if va <= sent_va and sent_va + 8 <= va + 4096:
+            at = off + (sent_va - va)
+            if u64(at) == sentinel:
+                sentinel_hits += 1
+            else:
+                bad.append(f"栈页 PT_LOAD 里 VA={sent_va:#x} 处哨兵字节不符：{b[at:at+8].hex()}")
+    if sentinel_hits != 1:
+        bad.append(f"栈页哨兵在 PT_LOAD 中命中次数不是 1：{sentinel_hits}")
+    return bad
 
 
 # 内核 `t_fat32` 打的三类行：几何一行、每个文件一行、引导盘被拒一行。锚点写全，少任何一条
@@ -12067,6 +12190,7 @@ def check_assembly_fresh() -> list[str]:
         ("init.elf", S5_INIT_ELF, S5_INIT_FIXTURE),
         ("svcprobe.elf", S5_SVC_ELF, S5_SVC_FIXTURE),
         ("pipeprobe.elf", S5_PIPE_ELF, S5_PIPE_FIXTURE),
+        ("sigprobe.elf", S5_SIG_ELF, S5_SIG_FIXTURE),
     ]
     for name, tg, fx in pairs:
         if not fx.is_file():
@@ -15367,6 +15491,51 @@ def do_test(timeout: int) -> int:
     frw_verdict = frwv if frwv != "PASS" else ("PASS" if not frw_bad else "CONTENT-MISMATCH")
     for x in frw_bad:
         print("    对账:", x)
+
+    print("=== ADR-879 C10：Core 默认动作真 ring3 落盘 + 宿主机 FAT32/ELF 双解析 ===")
+    IMAGE.unlink(missing_ok=True)
+    core_v, core_rc, core_log = do_run(["core-probe"], timeout)
+    core_bad = (
+        ktest_row(core_log, "t_core_fmt_and_notes")
+        + ktest_row(core_log, "t_core_real_ring3_actions")
+        + check_core_image(core_log)
+    )
+    if "core-probe total=2 passed=2 failed=0" not in core_log:
+        core_bad.append("串口缺 `core-probe total=2 passed=2 failed=0` 汇总行")
+    core_ok = not core_bad
+    core_verdict = "PASS" if core_ok else "FAIL"
+    for x in core_bad:
+        print("    C10 Core:", x)
+
+    print("=== ADR-880 C11：rt_sigaction/rt_sigprocmask/rt_sigreturn + 真 ring3 sigprobe 四阶段对账 ===")
+    IMAGE.unlink(missing_ok=True)
+    sigrt_v, sigrt_rc, sigrt_log = do_run(["sig-rt-probe"], timeout)
+    sigrt_bad = (
+        ktest_row(sigrt_log, "t_sig_rt_abi_mask_and_oldact")
+        + ktest_row(sigrt_log, "t_sig_rt_frame_and_fpu")
+        + ktest_row(sigrt_log, "t_sig_rt_sigprobe_ring3")
+    )
+    for anchor in ("sig-rt-probe total=3 passed=3 failed=0", "sigprobe: ring3 OK", "sig-rt-abi: mask/oldact/restart/9-19/sigaltstack ok=true", "sig-rt-103: pos_ok=true bad14_zero_partial=true"):
+        if anchor not in sigrt_log:
+            sigrt_bad.append(f"串口缺锚点 `{anchor}`")
+    sigrt_verdict = "PASS" if not sigrt_bad else "FAIL"
+    for x in sigrt_bad:
+        print("    C11 sig-rt:", x)
+
+    print("=== C12：SMP 多核并发信号压力（raise/mask/altstack/SIGCHLD/103 对账） ===")
+    IMAGE.unlink(missing_ok=True)
+    sigstress_v, sigstress_rc, sigstress_log = do_run(["sig-stress-probe"], timeout)
+    sigstress_bad = ktest_row(sigstress_log, "t_sig_stress_smp_concurrent")
+    for anchor in ("sig-stress-probe total=1 passed=1 failed=0",):
+        if anchor not in sigstress_log:
+            sigstress_bad.append(f"串口缺锚点 `{anchor}`")
+    if not re.search(r"sig-stress: smp=4 .*done_mask=0xff .*err=0 .*rt103=[1-9][0-9]* v268=0 ok=true", sigstress_log):
+        sigstress_bad.append("压力汇总行未满足 done_mask=0xff/err=0/v268=0/ok=true")
+    if re.search(r"\[fatal\]|kernel panic|panicked", sigstress_log):
+        sigstress_bad.append("串口出现 panic/fatal")
+    sigstress_verdict = "PASS" if not sigstress_bad else "FAIL"
+    for x in sigstress_bad:
+        print("    C12 sig-stress:", x)
     # ---- §485：ADR-177 的文件族用例。同样点名，不靠整档。
     fsc_bad = []
     fsc_v, fsc_rc, fsc_log = do_run(["fs-rw"], timeout)
@@ -16040,6 +16209,9 @@ def do_test(timeout: int) -> int:
         ("多级LFN校验和被改只塌长名", dlfn_verdict, dlfrc, "FAIL", 35),
         # ADR-111 决策 3：写方向。内核绿而宿主机从**跑完的卷**上解出的字节对不上 ⇒ CONTENT-MISMATCH
         ("FS写方向与可写卷对账", frw_verdict, frwrc, "PASS", 33),
+        ("C10 Core文件与CLD_DUMPED", core_verdict, core_rc, "PASS", 33),
+        ("C11 rt信号ABI与ring3 sigprobe对账", sigrt_verdict, sigrt_rc, "PASS", 33),
+        ("C12 SMP并发信号压力对账", sigstress_verdict, sigstress_rc, "PASS", 33),
         # §485：ADR-177 的四个内核用例各成一行。它们原来只在构建时跑 ktests，
         # 整链里没有一行点名——红的时候只能靠间接推断是哪一个坏了。
         ("COW 两AS共享写不串味", cow_verdict, cow_rc, "PASS", 33),
@@ -16179,6 +16351,9 @@ def do_test(timeout: int) -> int:
         "FS-03ring3探针与多级真卷对账": frlog,
         "多级LFN校验和被改只塌长名": dlfnlog,
         "FS写方向与可写卷对账": frwlog,
+        "C10 Core文件与CLD_DUMPED": core_log,
+        "C11 rt信号ABI与ring3 sigprobe对账": sigrt_log,
+        "C12 SMP并发信号压力对账": sigstress_log,
         "COW 两AS共享写不串味": cow_log,
         "mmap/munmap/mprotect 三号闭环": mm_log,
         "信号 sigaction/sigreturn 往返": sig_log,

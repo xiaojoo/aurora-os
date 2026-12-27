@@ -648,6 +648,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aurora-user-sigprobe@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aurora-user-sigprobe",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-user-sseprobe@0.0.0",
       "externalReferences": [
         {
@@ -1271,6 +1290,25 @@
         }
       ],
       "name": "host-scratch",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "bom-ref": "pkg:generic/host-sigcore@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "host-sigcore",
       "type": "library",
       "version": "0.1.0"
     },
@@ -1967,7 +2005,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:0840af9c-055c-594e-91de-410c76ee3fd8",
+  "serialNumber": "urn:uuid:34fb2b27-cab6-54f0-ac4f-2f16a618d588",
   "specVersion": "1.6",
   "version": 1
 }

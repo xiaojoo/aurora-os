@@ -11,6 +11,8 @@ mod fat16;
 mod fs_open;
 #[cfg(feature = "fs-rw")]
 mod fs_rw;
+#[cfg(feature = "core-probe")]
+mod core_dump;
 #[cfg(all(feature = "handles", feature = "fs-open", feature = "fs-rw"))]
 mod fs_append;
 /// NVMe 上挂真卷（ADR-172）。与 `driver/nvme` 的三格是**不同层**的证据：

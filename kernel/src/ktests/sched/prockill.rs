@@ -213,6 +213,8 @@ fn t_proc_kill() -> bool {
     let mut user_default_terminated = false;
     let mut user_terminated = false;
     let mut user_cleaned = false;
+    // 自足：跳板须在 make_job_proc 建立第一个非内核 AS 之前建，不依赖更早的 ktest 跑过 load。
+    let tramp3 = crate::user::ensure_trampoline().is_some();
     if let Some((hj3, hp3, pid3, js3)) = make_job_proc(owner) {
         let attached3 = proc::proc_attach_thread(pid3).is_ok();
         if attached3 {
@@ -285,7 +287,7 @@ fn t_proc_kill() -> bool {
     let ok = writable_ok && narrow_denied && type_ok && threads_ok && killed_ok && terminated_ok
         && stale_ok && by_pid_ok && empty_terminated && empty_reaped && no_cap_ok && cleaned
         && user_signal_ok && user_blocked && user_exit_137 && user_default_terminated
-        && user_terminated && user_cleaned;
+        && user_terminated && user_cleaned && tramp3;
     crate::log_info!(
         "prockill: 判据={} 句柄带WRITE={} 收窄拒={} 类型拒={} 有线程={} 杀掉={} 已终止={} 句柄失效={} 按pid杀={} 空进程终止={} 空进程回收={} 无句柄拒={} 清理={} 用户信号={} 阻塞唤醒={} 退出137={} 默认终止={} 用户终止={} 用户清理={}",
         ok, writable_ok, narrow_denied, type_ok, threads_ok, killed_ok, terminated_ok, stale_ok,

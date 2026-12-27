@@ -43,6 +43,10 @@ crate.host-dyntable = "host-dyntable"
 crate.host-large = "host-large"
 # ADR-869（阶段 C 第一片）：信号默认动作表 `kernel/src/sched/sigdefault.rs` 的宿主测试台（8 条用例）。
 crate.host-sigdefault = "host-sigdefault"
+# ADR-879/880（阶段 C 第十/十一片）：Core ELF64 构图器与完整信号 ABI 纯值层的宿主测试台。
+crate.host-sigcore = "host-sigcore"
+# ADR-879/880：真实 ring3 信号与 Core 探针产物包。
+crate.aurora-user-sigprobe = "aurora-user-sigprobe"
 
 # ADR-347：服务单元文件的解析层（Unit/parse_unit/next_delay/ParseErr/Restart 与容量常量）。
 # 从 host-svc 拆出**不是分层审美**：加 needs/mem_mib/cpu_pct 之后 parse_unit 的 .rodata 把

@@ -305,6 +305,11 @@ pub const SYS_SIGMASK: u64 = 69;
 /// `stack_t` 按 Linux x86-64 布局 24 字节：`ss_sp`@0、`ss_flags`@8、`ss_size`@16。
 pub const SYS_SIGALTSTACK: u64 = 100;
 
+/// 101/102/103：Linux x86-64 同形 rt 信号族（ADR-880）。旧 67/68/69/100 语义保留不动。
+pub const SYS_RT_SIGACTION: u64 = 101;
+pub const SYS_RT_SIGPROCMASK: u64 = 102;
+pub const SYS_RT_SIGRETURN: u64 = 103;
+
 /// 62–63：**保留，不分配**。留给下一个未预见的族。
 ///
 /// 不在这里定义具体常量——定义了就等于暗示「已经想好给谁」。
@@ -1017,9 +1022,16 @@ pub fn deliver(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> bool {
                 note_default_ignored();
                 return false;
             }
-            Some(Action::Terminate) | Some(Action::Core) => {
+            Some(Action::Terminate) => {
                 note_default_terminated();
                 park_fields(&mut frame.rip, &mut frame.rflags, exit_code(signo));
+                return true;
+            }
+            Some(Action::Core) => {
+                // ADR-879：Core 默认动作 ≠ Terminate —— 先抓现场写 `/CORE.DMP`，再标 Done 交既有 reap。
+                note_default_terminated();
+                crate::sched::coredump::dump_current(frame, signo);
+                park_fields_ex(&mut frame.rip, &mut frame.rflags, exit_code(signo), true);
                 return true;
             }
             Some(Action::Stop) => {
@@ -1042,6 +1054,10 @@ pub fn deliver(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> bool {
                 return false;
             }
         }
+    }
+    #[cfg(feature = "handles")]
+    if crate::sched::signal::is_rt_abi(task, signo) {
+        return deliver_rt(task, frame, signo);
     }
     let frame_bytes = core::mem::size_of::<crate::arch::x86_64::trap::TrapFrame>() as u64;
     if frame_bytes != SIG_TRAPFRAME_BYTES {
@@ -1308,6 +1324,307 @@ fn sys_sigmask(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let old = crate::sched::signal::set_mask(task, frame.rsi as u32);
     SIGMASK_CALLS.fetch_add(1, Ordering::Relaxed);
     old as u64
+}
+
+#[cfg(feature = "handles")]
+use crate::{arch as ax_rt_root};
+#[cfg(feature = "handles")]
+use ax_rt_root::{x86_64 as ax_rt_sub};
+#[cfg(feature = "handles")]
+use ax_rt_sub::{trap as rt_trap_leaf};
+#[cfg(feature = "handles")]
+use ax_rt_sub::fpu as fpu_rt_leaf;
+#[cfg(feature = "handles")]
+use crate::sched::sigabi as sigabi_rt;
+
+static RT_SIGACTION_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RT_SIGPROCMASK_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RT_SIGRETURN_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn rt_sigaction_calls() -> u64 {
+    RT_SIGACTION_CALLS.load(Ordering::Relaxed)
+}
+pub fn rt_sigprocmask_calls() -> u64 {
+    RT_SIGPROCMASK_CALLS.load(Ordering::Relaxed)
+}
+pub fn rt_sigreturn_calls() -> u64 {
+    RT_SIGRETURN_CALLS.load(Ordering::Relaxed)
+}
+
+/// ADR-880：投递 rt_sigframe（1040 B），handler `ret` 弹 pretcode 进 restorer 后由 103 恢复。
+/// `copy_to_user` 失败时 mask/active/frame 原样不动、丢弃信号并计数。
+#[cfg(feature = "handles")]
+#[inline(never)]
+fn deliver_rt(task: usize, frame: &mut rt_trap_leaf::TrapFrame, signo: u32) -> bool {
+    use crate::sched::signal::{
+        SS_DISABLE, SS_ONSTACK, active_of, altstack_of, handler_of, mask_of, note_delivered,
+        note_dropped, restorer_of, rt_flags_of, sa_mask_of, set_active, set_mask, take_siginfo,
+    };
+    let handler = handler_of(task, signo);
+    let restorer = restorer_of(task, signo);
+    let rt_flags = rt_flags_of(task, signo) as u64;
+    if handler == 0 || restorer == 0 || restorer >= sigabi_rt::USER_ADDR_LIMIT {
+        note_dropped();
+        return false;
+    }
+    let (alt_sp, alt_size, alt_cfg_flags) = altstack_of(task);
+    let alt_enabled = alt_cfg_flags & SS_DISABLE == 0 && alt_size != 0 && alt_sp != 0;
+    let alt_end = if alt_enabled { alt_sp.checked_add(alt_size) } else { None };
+    let on_alt_now = matches!(alt_end, Some(end) if frame.rsp >= alt_sp && frame.rsp < end);
+    let use_alt = rt_flags & sigabi_rt::SA_ONSTACK != 0 && alt_enabled && !on_alt_now;
+    let sp = if use_alt {
+        let Some(top) = alt_end else { note_dropped(); return false };
+        if top < sigabi_rt::RT_FRAME_SIZE as u64 + 16 {
+            note_dropped();
+            return false;
+        }
+        let sp = (top - sigabi_rt::RT_FRAME_SIZE as u64) & !0xF;
+        if sp < alt_sp {
+            note_dropped();
+            return false;
+        }
+        sp
+    } else {
+        let top = frame.rsp & !0xF;
+        if top < sigabi_rt::RT_FRAME_SIZE as u64 + 64 {
+            note_dropped();
+            return false;
+        }
+        top - sigabi_rt::RT_FRAME_SIZE as u64
+    };
+    let on_alt = use_alt || on_alt_now;
+
+    let mut gregs = [0u64; 23];
+    gregs[sigabi_rt::G_R8] = frame.r8;
+    gregs[sigabi_rt::G_R9] = frame.r9;
+    gregs[sigabi_rt::G_R10] = frame.r10;
+    gregs[sigabi_rt::G_R11] = frame.r11;
+    gregs[sigabi_rt::G_R12] = frame.r12;
+    gregs[sigabi_rt::G_R13] = frame.r13;
+    gregs[sigabi_rt::G_R14] = frame.r14;
+    gregs[sigabi_rt::G_R15] = frame.r15;
+    gregs[sigabi_rt::G_RDI] = frame.rdi;
+    gregs[sigabi_rt::G_RSI] = frame.rsi;
+    gregs[sigabi_rt::G_RBP] = frame.rbp;
+    gregs[sigabi_rt::G_RBX] = frame.rbx;
+    gregs[sigabi_rt::G_RDX] = frame.rdx;
+    gregs[sigabi_rt::G_RAX] = frame.rax;
+    gregs[sigabi_rt::G_RCX] = frame.rcx;
+    gregs[sigabi_rt::G_RSP] = frame.rsp;
+    gregs[sigabi_rt::G_RIP] = frame.rip;
+    gregs[sigabi_rt::G_EFL] = frame.rflags;
+    gregs[sigabi_rt::G_CSGSFS] = sigabi_rt::pack_csgsfs(frame.cs as u64, frame.ss as u64);
+    gregs[sigabi_rt::G_ERR] = frame.error_code as u64;
+    gregs[sigabi_rt::G_TRAPNO] = frame.vector as u64;
+    let old_mask = mask_of(task);
+    gregs[sigabi_rt::G_OLDMASK] = old_mask as u64;
+    gregs[sigabi_rt::G_CR2] = frame.cr2 as u64;
+
+    let info_bytes = take_siginfo(task, signo).to_bytes();
+    let mut fx = [0u8; 512];
+    if !fpu_rt_leaf::save_fx(&mut fx) {
+        note_dropped();
+        return false;
+    }
+    let spec = sigabi_rt::RtFrameSpec {
+        restorer,
+        gregs,
+        info: &info_bytes,
+        fx: &fx,
+        ss_sp: alt_sp,
+        ss_flags: if on_alt { SS_ONSTACK } else { 0 },
+        ss_size: alt_size,
+        saved_mask: (old_mask & !sigabi_rt::UNBLOCKABLE_BITS) as u64,
+        saved_active: active_of(task),
+        frame_flags: if on_alt { sigabi_rt::RT_FRAME_FLAG_ONALT } else { 0 },
+    };
+    let mut buf = [0u8; sigabi_rt::RT_FRAME_SIZE];
+    if sigabi_rt::write_rt_frame(&mut buf, sp, &spec).is_err() {
+        note_dropped();
+        return false;
+    }
+    if !matches!(copy_to_user(&buf, sp), Ok(n) if n == buf.len()) {
+        note_dropped();
+        return false;
+    }
+
+    let mut new_mask = old_mask & !sigabi_rt::UNBLOCKABLE_BITS;
+    new_mask |= sa_mask_of(task, signo);
+    if rt_flags & sigabi_rt::SA_NODEFER == 0 {
+        new_mask |= 1u32 << (signo - 1);
+    }
+    new_mask &= !sigabi_rt::UNBLOCKABLE_BITS;
+    set_mask(task, new_mask);
+
+    frame.rip = handler;
+    frame.rsp = sp;
+    frame.rdi = signo as u64;
+    frame.rsi = sp + sigabi_rt::INFO_OFFSET as u64;
+    frame.rdx = sp + sigabi_rt::UC_OFFSET as u64;
+    set_active(task, signo);
+    note_delivered();
+    true
+}
+
+/// 101：`rt_sigaction(signo, act, oldact, sigsetsize)`（Linux 返回 0，非旧 handler 值）。
+#[cfg(feature = "handles")]
+#[inline(never)]
+fn sys_rt_sigaction(frame: &rt_trap_leaf::TrapFrame) -> u64 {
+    let Some(_owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    if frame.r10 != sigabi_rt::SIGSET_BYTES {
+        return E_INVALID;
+    }
+    let signo = frame.rdi as u32;
+    if signo == 0 || signo > crate::sched::signal::NSIG || crate::sched::sigdefault::is_uncatchable(signo) {
+        return E_INVALID;
+    }
+    let task = crate::sched::current_id();
+    let mut have_new = false;
+    let (mut nh, mut nf, mut nr, mut nm) = (0u64, 0u64, 0u64, 0u64);
+    if frame.rsi != 0 {
+        let mut inbuf = [0u8; 32];
+        if !matches!(copy_from_user(frame.rsi, &mut inbuf), Ok(n) if n == 32) {
+            return E_FAULT;
+        }
+        nh = sigabi_rt::rd_u64(&inbuf, 0);
+        nf = sigabi_rt::rd_u64(&inbuf, 8);
+        nr = sigabi_rt::rd_u64(&inbuf, 16);
+        nm = sigabi_rt::rd_u64(&inbuf, 24);
+        if nf & !sigabi_rt::ALLOWED_RT_FLAGS != 0 {
+            return E_NOT_SUPPORTED;
+        }
+        if nh == 1 || nm >> 32 != 0 {
+            return E_INVALID;
+        }
+        if nh != 0 {
+            if nh >= sigabi_rt::USER_ADDR_LIMIT
+                || nr == 0
+                || nr >= sigabi_rt::USER_ADDR_LIMIT
+                || nf & sigabi_rt::SA_RESTORER == 0
+            {
+                return E_INVALID;
+            }
+        }
+        have_new = true;
+    }
+    if frame.rdx != 0 {
+        let old = crate::sched::signal::rt_state_of(task, signo);
+        let mut outbuf = [0u8; 32];
+        sigabi_rt::wr_u64(&mut outbuf, 0, old.handler);
+        sigabi_rt::wr_u64(&mut outbuf, 8, old.flags);
+        sigabi_rt::wr_u64(&mut outbuf, 16, old.restorer);
+        sigabi_rt::wr_u64(&mut outbuf, 24, old.mask);
+        if !matches!(copy_to_user(&outbuf, frame.rdx), Ok(n) if n == 32) {
+            return E_FAULT;
+        }
+    }
+    if have_new {
+        if crate::sched::signal::rt_sigaction_ex(
+            task,
+            signo,
+            nh,
+            nf as u32,
+            nr,
+            (nm as u32) & !sigabi_rt::UNBLOCKABLE_BITS,
+        )
+        .is_none()
+        {
+            return E_INVALID;
+        }
+    }
+    RT_SIGACTION_CALLS.fetch_add(1, Ordering::Relaxed);
+    0
+}
+
+/// 102：`rt_sigprocmask(how, set, oldset, sigsetsize)` —— BLOCK 或 / UNBLOCK 非 / SETMASK 替换，9/19 永不屏蔽。
+#[cfg(feature = "handles")]
+fn sys_rt_sigprocmask(frame: &rt_trap_leaf::TrapFrame) -> u64 {
+    let Some(_owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    if frame.r10 != sigabi_rt::SIGSET_BYTES {
+        return E_INVALID;
+    }
+    let task = crate::sched::current_id();
+    let cur = crate::sched::signal::mask_of(task);
+    let old_eff = cur & !sigabi_rt::UNBLOCKABLE_BITS;
+    let mut next = cur;
+    if frame.rsi != 0 {
+        let mut b = [0u8; 8];
+        if !matches!(copy_from_user(frame.rsi, &mut b), Ok(n) if n == 8) {
+            return E_FAULT;
+        }
+        let bits = sigabi_rt::rd_u64(&b, 0);
+        if bits >> 32 != 0 {
+            return E_INVALID;
+        }
+        let Some(calc) = sigabi_rt::apply_mask_op(cur, frame.rdi, bits) else {
+            return E_INVALID;
+        };
+        next = calc;
+    }
+    if frame.rdx != 0 {
+        let outb = (old_eff as u64).to_le_bytes();
+        if !matches!(copy_to_user(&outb, frame.rdx), Ok(n) if n == 8) {
+            return E_FAULT;
+        }
+    }
+    if frame.rsi != 0 {
+        crate::sched::signal::set_mask(task, next);
+    }
+    RT_SIGPROCMASK_CALLS.fetch_add(1, Ordering::Relaxed);
+    0
+}
+
+/// 103：`rt_sigreturn` —— `rsp-8` 整帧 1040 B 校验通过后再恢复 FPU/GPR/active/mask，坏帧零部分恢复。
+#[cfg(feature = "handles")]
+#[inline(never)]
+fn sys_rt_sigreturn(frame: &mut rt_trap_leaf::TrapFrame) -> u64 {
+    let Some(_owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let task = crate::sched::current_id();
+    let Some(frame_va) = frame.rsp.checked_sub(8) else {
+        return E_FAULT;
+    };
+    let mut buf = [0u8; sigabi_rt::RT_FRAME_SIZE];
+    if !matches!(copy_from_user(frame_va, &mut buf), Ok(n) if n == buf.len()) {
+        return E_FAULT;
+    }
+    let Ok(v) = sigabi_rt::validate_rt_frame(&buf, frame_va, frame.cs as u64, frame.ss as u64) else {
+        return E_INVALID;
+    };
+    let mut gregs = [0u64; 23];
+    for (i, g) in gregs.iter_mut().enumerate() {
+        *g = sigabi_rt::rd_u64(&buf, sigabi_rt::UC_OFFSET + 40 + i * 8);
+    }
+    let mut fx = [0u8; 512];
+    for (i, b) in fx.iter_mut().enumerate() {
+        *b = buf[sigabi_rt::FPREGS_OFFSET + i];
+    }
+    if !fpu_rt_leaf::restore_fx(&fx) {
+        return E_NOT_SUPPORTED;
+    }
+    frame.r8 = gregs[sigabi_rt::G_R8];
+    frame.r9 = gregs[sigabi_rt::G_R9];
+    frame.r10 = gregs[sigabi_rt::G_R10];
+    frame.r11 = gregs[sigabi_rt::G_R11];
+    frame.r12 = gregs[sigabi_rt::G_R12];
+    frame.r13 = gregs[sigabi_rt::G_R13];
+    frame.r14 = gregs[sigabi_rt::G_R14];
+    frame.r15 = gregs[sigabi_rt::G_R15];
+    frame.rdi = gregs[sigabi_rt::G_RDI];
+    frame.rsi = gregs[sigabi_rt::G_RSI];
+    frame.rbp = gregs[sigabi_rt::G_RBP];
+    frame.rbx = gregs[sigabi_rt::G_RBX];
+    frame.rdx = gregs[sigabi_rt::G_RDX];
+    frame.rax = gregs[sigabi_rt::G_RAX];
+    frame.rcx = gregs[sigabi_rt::G_RCX];
+    frame.rip = v.rip;
+    frame.rflags = v.rflags;
+    frame.rsp = v.rsp;
+    // cs/ss 已验证与当前帧选择子相等，保持当前 frame 的选择子不引入新值。
+    crate::sched::signal::set_active(task, v.saved_active);
+    crate::sched::signal::set_mask(task, v.saved_mask & !sigabi_rt::UNBLOCKABLE_BITS);
+    crate::sched::signal::note_returned();
+    RT_SIGRETURN_CALLS.fetch_add(1, Ordering::Relaxed);
+    0
 }
 #[cfg(feature = "handles")]
 #[inline(never)]
@@ -6605,6 +6922,18 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_SIGMASK => sys_sigmask(frame),
         #[cfg(feature = "handles")]
         SYS_SIGALTSTACK => sys_sigaltstack(frame.rdi, frame.rsi, frame.rsp),
+        #[cfg(feature = "handles")]
+        SYS_RT_SIGACTION => sys_rt_sigaction(frame),
+        #[cfg(not(feature = "handles"))]
+        SYS_RT_SIGACTION => nosys(),
+        #[cfg(feature = "handles")]
+        SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(frame),
+        #[cfg(not(feature = "handles"))]
+        SYS_RT_SIGPROCMASK => nosys(),
+        #[cfg(feature = "handles")]
+        SYS_RT_SIGRETURN => sys_rt_sigreturn(frame),
+        #[cfg(not(feature = "handles"))]
+        SYS_RT_SIGRETURN => nosys(),
         SYS_POKE_BUF => {
             // 内核 → 用户。写成 `Ok(n)` 而不是布尔：`n != want` 就是"中途被接住的故障"，
             // 程序核对字节时看得见的差异与内核报回的数必须一致（两台仪器不能各说各话）。
@@ -6670,7 +6999,7 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
             E_INVALID
         }
     };
-    if nr != SYS_SIGRETURN || ret != 0 { frame.rax = ret; }
+    if (nr != SYS_SIGRETURN && nr != SYS_RT_SIGRETURN) || ret != 0 { frame.rax = ret; }
     exit
 }
 
@@ -6690,8 +7019,16 @@ pub fn park_current(frame: &mut crate::arch::x86_64::trap::TrapFrame) {
 /// 默认终止动作传 `128+signo`，故障杀任务仍传 1，二者都增 `KILLS` 并立重调度牌。
 /// 只拿 `rip/rflags` 两个字段是为了不新增 `arch` 类型路径站点（门禁棘轮）。
 fn park_fields(rip: &mut u64, rflags: &mut u64, code: u32) {
+    park_fields_ex(rip, rflags, code, false);
+}
+
+fn park_fields_ex(rip: &mut u64, rflags: &mut u64, code: u32, dumped: bool) {
     KILLS.fetch_add(1, Ordering::Relaxed);
-    crate::sched::kill_current_code(code);
+    if dumped {
+        crate::sched::kill_current_dumped_code(code);
+    } else {
+        crate::sched::kill_current_code(code);
+    }
     crate::sched::mark_need(crate::arch::x86_64::cpu::self_slot());
     let tramp = match TRAMP.load(Ordering::Acquire) {
         0 => {

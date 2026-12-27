@@ -64,13 +64,18 @@ expires = "A2 接线片（shell 迁入 runtime）之后 unsafe 面若无变化�
 # 登记它是因为 check-unsafe 的包级文本扫描把 forbid 那一行也计入"含 unsafe 的行"。
 
 
+[crate.aurora-user-sigprobe]
+reason = "ADR-880：C11 真实 ring3 信号探针。所有 unsafe 限于：①lea 取函数/符号地址（不访存，RIP 相对，生命周期等于 ELF 映射）；②handler 内读内核投递的 128B siginfo 与 304B ucontext 并写本帧 gregs（内核 deliver_rt 写入的帧内有效用户内存，handler 返回前由 rt_sigreturn 消费）；③调用 sig11_target_fn（ring3 同步执行 int 0x80 循环，handler 写 SIG11_GATE=1 后返回）。 指针来源：内核投递帧内指针与 ELF 内静态符号；地址范围：本进程映射的用户数据/栈/帧内；对齐：u64 对齐由内核帧布局保证；生命周期：调用/handler 存活期；并发规则：单线程 handler 内访问；上下文约束：ring3 用户态；由谁保证不变量：内核 rt_sigreturn 校验与 Aurora ELF 装载器。"
+scope = "user/sigprobe/src/main.rs: fptr! lea、ALT_BUF/sym 地址 lea、on_sig11_rt/on_outer10 读取 rsp 与 ucontext、sig11_target_fn 调用"
+expires = "永久：探针程序本身需要 ring3 信号 handler 与内联汇编"
+
 [modules."arch/x86_64/fpu"]
 # ADR-346 WP-1a：XSAVE/XRSTOR/CR0/CR4/XSETBV/XGETBV/CLTS。
 # U1 六处：CR0 读写各一、CR4 读写各一、XSETBV、XGETBV、CLTS（含在 U1 里）。
 # U2 两处：XSAVE 写区、XRSTOR 读区 —— 都是"刚分配的连续物理页经 HHDM"，
 #   页对齐由 alloc_area 保证，大小 == size_bytes()（CPUID 报的）。
-U1 = 6
-U2 = 2
+U1 = 7
+U2 = 3
 
 [modules."user/mlprobe"]
 # ADR-406：U1 三处 = int 0x80 一次 + 自跳转一次 + panic 自跳转一次；U5 一处 = 无（实为内联汇编的安全块）。
@@ -224,6 +229,22 @@ U2 = 11
 # ADR-179：句柄槽数组从 .bss 改为运行时分配（phys_alloc_above + 清零循环 +
 # as_slice/as_mut_slice 的 from_raw_parts{,_mut}）。指针来源是 MOD_BOOT 的连续帧、
 # 长度 MAX_HANDLES、生命周期整个内核、访问都在 RANK_HANDLE(35) 锁内。
+
+[modules."user/runtime/sigrt"]
+U1 = 1
+U5 = 4
+
+[modules."user/sigprobe"]
+# ADR-879/880/阶段C：用户信号/Core/SMP 压力探针（外部探针，仅作构建期夹具）。
+# 指针来源：内核投递到用户栈的 rt_sigframe/siginfo 指针与本程序静态 ST/ALT_BUF 基址。
+# 地址范围：用户态低半区（.text/.data/.bss/栈与 altstack），不含内核地址；SigInfo/u64 自然对齐。
+# 生命周期：handler 帧在 handler 执行期有效，ST 为 static 全存活期；并发规则：ST 字段全为 AtomicU64 SeqCst。
+# 上下文约束：ring3 用户态 handler/普通函数；由内核 rt_sigreturn 校验与 Aurora ELF 装载器保证不变量。
+# U1 8 处：`int 0x80`、RIP 相对 `lea` 取符号地址与 handler `rsp` 读取；
+# U5 9 处：`SigInfo`/ucontext 指针字段读取与 `st_cnt` 固定偏移（8/16/24/32/48）取静态原子引用。
+# expires：永久（探针程序本身需要 ring3 信号 handler 与内联汇编）。
+U1 = 8
+U5 = 9
 
 [unsafe-census]
 # 2026-12-20 ADR-766：capability/handle U2 10→11，total 667→668；见 unsafe-census.md。
@@ -413,7 +434,7 @@ U2 = 11
 # total 676→678、U2 164→166。
 # 2026-12-27 ADR-867：memory/heap +U2 2（大对象同页数自由表读/写）；ktests/memory/heap +U6 4
 # （大对象 ktest 写入、回读与两次释放）；total 678→684、U2 166→168、U6 51→55。
-total = 684
+total = 713
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -461,7 +482,7 @@ total = 684
 # 对账：833+4=837、U1 148+3=151、U5 188+1=189。
 # 2026-12-18 修复㉕㉖（ADR-079 补记六）：+instructions U1（rdtsc）。对账：146+1=147。
 # 2026-12-22 ADR-795：user/shell U1 5→6；U1 147→148。
-U1 = 148
+U1 = 160
 # 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
 # 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
 # 对账：832+1=833、U2 198+1=199。
@@ -472,7 +493,7 @@ U1 = 148
 # 2026-12-26 ADR-861：dyntable +U2 1（BootSlice::as_mut_slice）；U2 162→163。
 # 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get）；U2 163→164。
 # 2026-12-26 ADR-864：memory/mm +U2 2（per-CPU 缓存位的置位/读取）；U2 164→166。
-U2 = 168
+U2 = 172
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -481,7 +502,7 @@ U3 = 2
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
 # 2026-12-24 ADR-829：sched/mod 新增 1 处 U4（task_cpu_cycles 的只读快照）。
 U4 = 77
-U5 = 234
+U5 = 247
 U6 = 55
 
 [modules."arch/x86_64/apic"]
@@ -683,7 +704,7 @@ U2 = 7
 # 的两次内联汇编）。这两处都是「只搬 rsp 不碰数据」的换栈动作，指针来源是控制寄存器与
 # 本函数刚建好的映射，不来自外部输入。
 [modules."memory/mm"]
-U1 = 8
+U1 = 10
 # 2026-12-16：`&raw const __text_start/__rodata_end/__data_start/__bss_end` 四处取链接器
 # 符号地址不再需要 unsafe 块（raw borrow 现在是安全操作）⇒ U2 67 → 63。
 # ADR-760 第三十八片：90 → 67。见 `[crate.aurora-kernel]` 的 total 注释。
@@ -693,7 +714,7 @@ U1 = 8
 # 在 PMM 锁（rank 30）内访问；U2 63 → 65。
 # **自己就在搬物理地址**的地方仍是主体；`cow_try_for_root` 7 → 2（换叶子那几条合并成
 # 一次 `leaf.set`），`walk_leaf_in` 6 → 1，`set_leaf_in` 3 → 0，`clear_leaf` 2 → 1。
-U2 = 65
+U2 = 68
 U4 = 9
 
 [modules."memory/vmo"]

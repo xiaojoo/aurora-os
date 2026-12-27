@@ -2292,6 +2292,150 @@ pub fn phys_of_in(root: u64, va: u64) -> Option<u64> {
     }
 }
 
+fn user_pages_walk(
+    table_pa: u64,
+    level: u8,
+    base_va: u64,
+    hhdm: u64,
+    permit: u64,
+    nx_any: u64,
+    out: &mut [(u64, u8)],
+    n: &mut usize,
+    truncated: &mut bool,
+) {
+    if *n >= out.len() {
+        *truncated = true;
+        return;
+    }
+    // SAFETY: `table_pa` 是已分配页表的物理地址（调用方在 VMM(20) 锁内传入根表，
+    // 下级只取 PRESENT 项且掩 `ADDR_MASK`），HHDM 直接映射保证读安全；只读 u64 项。
+    unsafe {
+        let table = (table_pa + hhdm) as *const Page;
+        let i_max = if level == 3 { 256 } else { 512 };
+        for i in 0..i_max {
+            if *n >= out.len() {
+                *truncated = true;
+                return;
+            }
+            let entry = (*table).0[i];
+            if entry & P_PRESENT == 0 {
+                continue;
+            }
+            let shift = 12 + 9 * level as u32;
+            let entry_va = base_va + ((i as u64) << shift);
+            let p_permit = permit & entry;
+            let p_nx = nx_any | (entry & P_NX);
+            let is_leaf = level == 0 || (level <= 2 && entry & P_HUGE != 0);
+            if is_leaf {
+                if p_permit & P_USER == 0 {
+                    continue;
+                }
+                let span_pages = 1usize << (9 * level as usize);
+                let mut fl = 0u8;
+                if p_permit & P_WRITE != 0 {
+                    fl |= 1;
+                }
+                if p_nx == 0 {
+                    fl |= 2;
+                }
+                for k in 0..span_pages {
+                    if *n >= out.len() {
+                        *truncated = true;
+                        return;
+                    }
+                    out[*n] = (entry_va + (k as u64) * 4096, fl);
+                    *n += 1;
+                }
+            } else if level > 0 && p_permit & P_USER != 0 {
+                user_pages_walk(
+                    entry & ADDR_MASK,
+                    level - 1,
+                    entry_va,
+                    hhdm,
+                    p_permit,
+                    p_nx,
+                    out,
+                    n,
+                    truncated,
+                );
+            }
+        }
+    }
+}
+
+/// ADR-879：在 VMM(20) 锁内枚举低半（PML4 0..255）有效 U/S=1 可读用户映射页。
+///
+/// `aslot = None` 表示当前 CR3（`aspace_cr3_read` 真 CR3，不是启动基树）；`Some(slot)` 查该槽根。
+/// `out` 按 VA 升序写入 `(页内首地址 VA, flags)`（`flags` bit0=可写、bit1=可执行）。
+/// 返回 `Some((写入条数, truncated))`；`truncated` 表示候选数达到 `out.len()` 而提前停止。
+/// 表槽不存在返回 `None`。函数返回时 VMM 锁已释放，调用方不得持锁调用本函数。
+pub fn user_pages(aslot: Option<u16>, out: &mut [(u64, u8)]) -> Option<(usize, bool)> {
+    if !is_ready() || out.is_empty() {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut truncated = false;
+    let ok = with_vmm_lock(|| {
+        // `s().pml4_phys` 是启动期基树，`aspace_switch` 只改 CR3；当前用户映射必须读真 CR3。
+        let cur_root = (unsafe { aspace_cr3_read() }) & !(PAGE as u64 - 1);
+        let root = match aslot {
+            Some(slot) => aspace_root_locked(slot),
+            None => Some(cur_root),
+        };
+        let Some(root_pa) = root else {
+            return false;
+        };
+        let hhdm = s().hhdm;
+        user_pages_walk(root_pa, 3, 0, hhdm, !0u64, 0, out, &mut count, &mut truncated);
+        true
+    });
+    if ok {
+        Some((count, truncated))
+    } else {
+        None
+    }
+}
+
+/// ADR-879：在 VMM(20) 锁内按目标根表经 HHDM 物理映射读出一整页可读用户内存。
+///
+/// 不走用户虚拟地址直读，不受当前 CR3、SMAP/AC 位或 trap 页表切换影响；读与页表遍历同持锁。
+pub fn read_user_page(aslot: Option<u16>, va: u64, dst: &mut [u8]) -> bool {
+    if va & (PAGE as u64 - 1) != 0 || dst.len() != PAGE || !is_ready() {
+        return false;
+    }
+    with_vmm_lock(|| {
+        let hhdm = s().hhdm;
+        let root = match aslot {
+            Some(slot) => aspace_root_locked(slot),
+            None => Some((unsafe { aspace_cr3_read() }) & !(PAGE as u64 - 1)),
+        };
+        let Some(root_pa) = root else {
+            return false;
+        };
+        let mut table_pa = root_pa;
+        let mut level = 3u8;
+        loop {
+            let index = idx(va, level);
+            let entry = unsafe { (*((table_pa + hhdm) as *const [u64; 512]))[index] };
+            if entry & P_PRESENT == 0 || entry & P_USER == 0 {
+                return false;
+            }
+            if level == 0 || (level <= 2 && entry & P_HUGE != 0) {
+                let span = (PAGE as u64).wrapping_mul(1u64 << (9 * level as u64));
+                let mask = !span.wrapping_sub(1) & ADDR_MASK;
+                let pa = (entry & mask) + (va & !mask);
+                let src = (pa + hhdm) as *const u8;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), PAGE);
+                }
+                return true;
+            }
+            table_pa = entry & ADDR_MASK;
+            level -= 1;
+        }
+    })
+}
+
 /// 只读回叶子表项原始值（ADR-066 见证行用：宿主机按 PAT 规则独立重算属性位对账）。
 /// 大页 VA 返回大页项本身。前提与 `is_mapped` 同。
 pub fn leaf_value(va: u64) -> Option<u64> {

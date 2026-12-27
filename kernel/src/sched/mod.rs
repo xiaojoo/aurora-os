@@ -2142,7 +2142,7 @@ fn notify_child_exit(parent: Option<crate::proc::ChildExit>) {
         }
     }
     if let Some((_, gi)) = best {
-        let _ = signal::stash_child_exit(gi, ev.child_pid, ev.exit_code);
+        let _ = signal::stash_child_exit_ex(gi, ev.child_pid, ev.exit_code, ev.dumped);
         let _ = signal::raise(gi, signal::SIGCHLD);
     }
 }
@@ -3644,6 +3644,15 @@ pub fn kill_current() {
 
 /// 带退出码终止当前任务；SIGPIPE 默认动作使用 128+13。
 pub fn kill_current_code(exit_code: u32) {
+    kill_current_code_with(exit_code, false);
+}
+
+/// ADR-879：默认 `Action::Core` 终止入口 —— 退出码不变，子退出事件携带 `dumped=true`。
+pub fn kill_current_dumped_code(exit_code: u32) {
+    kill_current_code_with(exit_code, true);
+}
+
+fn kill_current_code_with(exit_code: u32, dumped: bool) {
     let me = current_id();
     let cpu = cpu_of(me);
     let slot = slot_of(me);
@@ -3654,7 +3663,7 @@ pub fn kill_current_code(exit_code: u32) {
         let pid = s.tasks[slot].proc_id;
         let child_parent = if pid != crate::proc::NO_PROC {
             s.tasks[slot].proc_id = crate::proc::NO_PROC;
-            crate::proc::proc_thread_exited(pid, exit_code)
+            crate::proc::proc_thread_exited_ex(pid, exit_code, dumped)
         } else {
             None
         };
@@ -4282,6 +4291,9 @@ fn preempt_hook(frame: u64, cpu: usize) {
 pub(crate) mod elf;
 pub(crate) mod proc;
 pub(crate) mod signal;
+pub(crate) mod coredump;
+pub(crate) mod sigabi;
+pub(crate) mod corefmt;
 pub(crate) mod sigdefault;
 pub(crate) mod user;
 

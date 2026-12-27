@@ -22,6 +22,9 @@
 pub mod elf;
 /// A3 外部 ELF 的装载与启动编排层（22/25 → 12/13/14 → 11/15/16/17）。
 pub mod exec;
+
+/// ADR-880：Linux x86-64 同形 rt 信号 ABI（101/102/103）与 sigaltstack（100）封装。
+pub mod sigrt;
 /// ADR-263 选 C：纯用户态同步原语（无新增 syscall）。
 pub mod sync;
 /// S5c：有界服务监督循环，复用 host-svc 的纯函数状态机。

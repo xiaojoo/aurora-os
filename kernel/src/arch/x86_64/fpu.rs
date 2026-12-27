@@ -102,6 +102,52 @@ pub fn init_done() -> bool {
     INIT_DONE.load(Ordering::Acquire)
 }
 
+/// ADR-879/880：64B 对齐的 FXSAVE 暂存区（FXSAVE/FXRSTOR 要求 16B 对齐，512B 固定大小）。
+#[repr(align(64))]
+struct FxArea([u8; 512]);
+
+/// 把当前硬件 x87/SSE/MXCSR 状态以 FXSAVE 512B 格式抓进 `dst`。
+/// 调用方保证当前硬件 FPU 属于目标任务（上下文切换点或当前任务 trap 出口）。
+pub fn save_fx(dst: &mut [u8; 512]) -> bool {
+    if !init_done() {
+        return false;
+    }
+    let mut tmp = FxArea([0u8; 512]);
+    // SAFETY: `tmp` 为 64B 对齐的 512B 栈缓冲；FPU 已由 `init` 打开（CR0.EM/TS 清、CR4.OSFXSR 置）。
+    // `fxsave` 只写这 512B；逐 u64 `read_volatile` 避免编译器生成 xmm 拷贝触发 nofloat 闸。
+    unsafe {
+        core::arch::asm!("fxsave [{}]", in(reg) tmp.0.as_mut_ptr(), options(nostack));
+        for i in 0..64 {
+            let v = core::ptr::read_volatile((tmp.0.as_ptr() as *const u64).add(i));
+            dst[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    true
+}
+
+/// 从 512B FXSAVE 字节恢复 x87/SSE/MXCSR；调用前调用方必须已用 `mxcsr_mask` 校验保留位。
+pub fn restore_fx(src: &[u8; 512]) -> bool {
+    if !init_done() {
+        return false;
+    }
+    let mut tmp = FxArea([0u8; 512]);
+    // SAFETY: `tmp` 64B 对齐、512B；源字节已由调用方校验 MXCSR 无保留位；
+    // 写入也走 volatile u64，防编译器 xmm 合并后仍保持标量语义。`fxrstor` 只读这 512B。
+    unsafe {
+        for i in 0..64 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&src[i * 8..i * 8 + 8]);
+            core::ptr::write_volatile((tmp.0.as_mut_ptr() as *mut u64).add(i), u64::from_le_bytes(b));
+        }
+        let fcw = core::ptr::read_volatile(tmp.0.as_ptr() as *const u16);
+        core::ptr::write_volatile(tmp.0.as_mut_ptr() as *mut u16, fcw & 0x0F3F);
+        let mxcsr = core::ptr::read_volatile(tmp.0.as_ptr().add(24) as *const u32);
+        core::ptr::write_volatile(tmp.0.as_mut_ptr().add(24) as *mut u32, mxcsr & 0xFFFF);
+        core::arch::asm!("fxrstor [{}]", in(reg) tmp.0.as_ptr(), options(nostack));
+    }
+    true
+}
+
 /// 按 CPUID 的结果初始化：设 `CR4.OSXSAVE`、写 `XCR0`、记下区大小。
 ///
 /// **只做一次**（`INIT_DONE` 挡住重入）。失败时 `available()` 为假，调用方必须

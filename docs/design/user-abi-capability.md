@@ -467,7 +467,7 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
 | 66 | `SYS_MPROTECT` | `rdi`=VA、`rsi`=长度、`rdx`=flags | 改到的页数 | -1/-8/-15 |
 | 67 | `SYS_SIGACTION` | `rdi`=signo（1..32）、`rsi`=handler、`rdx`=flags（ADR-877 起只收 `SA_ONSTACK=0x0800_0000`/`SA_NODEFER=0x4000_0000`，其余含旧 `1` 回 `-15`） | 旧 handler（9/19 不可捕获，拒） | -1/-15 |
 | 68 | `SYS_SIGRETURN` | 无 | `0`（ADR-877 v2 帧 224 B：校验双魔数与元数据范围后恢复 TrapFrame/active/mask；旧 192 B 帧被拒） | -2/-1 |
-| 69 | `SYS_SIGMASK` | `rdi`=how（今天只收 0）、`rsi`=mask | 旧 mask（屏蔽字自 ADR-858 起在投递路径生效） | -15 |
+| 69 | `SYS_SIGMASK` | `rdi`=how（旧 69 号保持只收 0；`SIG_BLOCK/UNBLOCK/SETMASK` 走 102 号）、`rsi`=mask | 旧 mask（屏蔽字自 ADR-858 起在投递路径生效） | -15 |
 | 70 | `SYS_FS_CREATE` | `rdi`=路径、`rsi`=路径长 | `0`（**不返回句柄**） | -1/-3/-6/-15 |
 | 71 | `SYS_FS_UNLINK` | `rdi`=路径、`rsi`=路径长 | `0` | -1/-3/-8/-11/-15 |
 
@@ -476,6 +476,14 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
 | 号 | 名字 | 参数 | 成功返回 | 失败 |
 | --- | --- | --- | --- | --- |
 | 100 | `SYS_SIGALTSTACK` | `rdi`=const `stack_t*`（0 仅查询）、`rsi`=`stack_t*` 旧值（可 0）；24 B Linux x86-64 `stack_t`：`ss_sp@0 u64`、`ss_flags@8 u32`、填充 12..16、`ss_size@16 u64`；`SS_ONSTACK=1`、`SS_DISABLE=2`、`MINSIGSTKSZ=2048` | `0`（启用要求 `sp!=0`、`size>=2048`、`sp+size` 不溢出；禁用忽略 sp/size；当前 rsp 在备用栈内时任何修改回 `-1`；先校验请求、再写 `old_ss`、最后应用） | -1/-2/-5 |
+
+**ADR-880（2026-12-27，阶段 C 第十一片 C11）按 Linux x86-64 同号追加 101/102/103**（保留 67/68/69/100 原 ABI 不偷换）：
+
+| 号 | 名字 | 参数 | 成功返回 | 失败 |
+| --- | --- | --- | --- | --- |
+| 101 | `SYS_RT_SIGACTION` | `rdi`=signum（1..32 且非 9/19）、`rsi`=const `sigaction*`（32 B：`handler@0`/`flags@8`/`restorer@16`/`mask@24`；handler 0 表示 SIG_DFL 清 rt 态，不接受 `SIG_IGN=1`）、`rdx`=`sigaction*` oldact（可 0）、`r10`=`sigsetsize`（**必须等于 8**） | `0`（非 DFL handler 强制 `SA_RESTORER=0x0400_0000` 且 `restorer!=0`；flags 允许 `SA_SIGINFO=0x4`/`SA_RESTORER`/`SA_ONSTACK=0x0800_0000`/`SA_NODEFER=0x4000_0000`；`SA_RESTART=0x1000_0000` 与其它未支持位明确回 `-15`） | -1/-2/-15 |
+| 102 | `SYS_RT_SIGPROCMASK` | `rdi`=`how`（`SIG_BLOCK=0`/`SIG_UNBLOCK=1`/`SIG_SETMASK=2`）、`rsi`=const `sigset_t*`（set 可 0 表示仅查询）、`rdx`=`sigset_t*` oldset（可 0）、`r10`=`sigsetsize`（**必须等于 8**） | `0`（BLOCK=按位或、UNBLOCK=按位与非、SETMASK=替换；返回/写回旧集合；9/19 永不在有效 mask；坏 oldset 指针回 `-2` 原子失败不改 mask） | -1/-2 |
+| 103 | `SYS_RT_SIGRETURN` | 无参数（由 restorer trampoline 调用；内核从 `rsp-8` 定位 1040 B `rt_sigframe`） | 不返回此处——整份恢复 `ucontext` 的 gregs/rip/rflags/rsp/FPU-SSE 与 `uc_sigmask` 后按恢复现场执行（返回值为恢复帧里的 `gregs[G_RAX]`） | -2/-1（坏帧不部分恢复，回内核原 rax 不改现场；`pretcode`/restorer/双魔数/各 size/offset/`fpregs` 地址/对齐/mxcsr/cs/ss/rflags/rip 校验失败回 `-1`） |
 
 **四条口径，每条都写清了「为什么不是另一种」：**
 
@@ -510,11 +518,9 @@ M39（去掉搬迁）⇒ `代码页仍在false 还在跑false kills0->1`。
   17/19 既有进程等待语义不变；**ADR-878 C9 起**每任务信号表追加一个 56 bit 打包 `siginfo` 槽（标准信号合并，只保留最近一次子进程退出：
   `signo=17`、退出码 `<=127` 记 `CLD_EXITED+status`、`128+signo` 记 `CLD_KILLED+signo`，`si_pid`=子 pid，按 Linux x86-64 偏移可展开 128 B
   `to_bytes()`），父线程按「有 handler+未屏蔽+阻塞等待 0、有 handler+未屏蔽 1、有 handler 但被屏蔽 2、无 handler+未屏蔽 3、无 handler 且被屏蔽 4」
-  评分选最小任务号，并排除 `Blocked(STOP_TOKEN)` 停止态；`pending_of/stored_siginfo` 是内核侧只读视图，128 B `siginfo` 尚未写入用户栈
-  （留给 C11 完整信号 ABI）；
+  评分选最小任务号，并排除 `Blocked(STOP_TOKEN)` 停止态；`pending_of/stored_siginfo` 是内核侧只读视图，128 B `siginfo` 自 ADR-880 C11 起在 rt 投递路径写入用户 `rt_sigframe` 并带 `siginfo*`/`ucontext*` 传给三参数 handler（旧 67 路径仍为 224 B v2 帧）；
   `sys_event_wait` 有限超时自 ADR-875 C6 起复用既有 `wait_cycles`（标定 `clock::hz()` 唯一站点）向上取整换算成 TSC cycles 绝对截止点再交 timer wheel（未标定仍立即返回 0，极大超时溢出按 `u64::MAX` 无限等待，`timeout_ms=0` 与 `E_INTR` 语义不变）；`sigmask` 的屏蔽字**自 ADR-858 起在投递路径生效**：被屏蔽的待处理信号
-  留在 pending、解除屏蔽后再投，`SIGKILL`/`SIGSTOP` 两位不受屏蔽字影响；`how` 仍只收 0
-  （`SIG_BLOCK`/`SIG_UNBLOCK` 未做）；
+  留在 pending、解除屏蔽后再投，`SIGKILL`/`SIGSTOP` 两位不受屏蔽字影响；69 号 `sigmask` 的 `how` 仍只收 0（保留旧断言），`SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK` 由 102 `SYS_RT_SIGPROCMASK` 提供；
 - `create` 只建**空文件**（size 0、首簇 0），不分配簇；只收 8.3 短名；只写可写卷根目录；
 - `unlink` 只删文件不删目录，且**不校验打开中的句柄**（句柄层在 `capability`，`vfs_ro` 看不到它）。
 
