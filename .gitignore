@@ -66,3 +66,6 @@ __pycache__/
 /.claude/
 /.qoder/
 /COORD.md
+
+# Agent 中间文件（任务期 backlog/协调笔记/一次性脚本，与 /.scratch/ 同类，不入版本库）
+/.temp/
