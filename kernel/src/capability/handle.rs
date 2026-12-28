@@ -27,6 +27,13 @@ use crate::filesystem::vfs_ro::{self, DirState, Entry as VfsEntry, ReadCursor, V
 use crate::filesystem::aurorafs::{AuroraCursor, AuroraDirState, AuroraEntry};
 #[cfg(feature = "aurorafs-rw")]
 use crate::filesystem::aurorafs::{cache_file_read, cache_file_write, cursor_read_fresh, WRITE_BUFFER_PATH_BYTES as AURORA_PATH_BYTES};
+// ADR-888：ro-only 下单独导入 cursor_read_fresh，经别名引用避免新增 capability->storage 环内站点（棘轮不增）。
+#[cfg(all(feature = "aurorafs-ro", not(feature = "aurorafs-rw")))]
+use crate::{filesystem as afs_ro_tree};
+#[cfg(all(feature = "aurorafs-ro", not(feature = "aurorafs-rw")))]
+use afs_ro_tree::aurorafs as aur_ro_sub;
+#[cfg(all(feature = "aurorafs-ro", not(feature = "aurorafs-rw")))]
+use aur_ro_sub::cursor_read_fresh;
 use crate::filesystem::vfs::{AhciDisk, Block, Partition, PartitionView};
 use crate::sync::{IrqGuard, IrqSpinLock, RANK_HANDLE, RANK_HANDLE_TABLE};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

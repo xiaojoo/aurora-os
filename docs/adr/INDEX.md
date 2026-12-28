@@ -862,3 +862,4 @@
 | 885 | ADR-885：AuroraFS 共享写缓存、`fsync` 提交、命名空间 `*at` 与可写根 | 已采纳（2026-12-28 用户三项决策门已裁决；代码实现与实测读数见文末补记，未验证项如实列出） | [ADR-885-AuroraFS共享写缓存fsync与at命名空间及可写根.md](ADR-885-AuroraFS共享写缓存fsync与at命名空间及可写根.md) |
 | 886 | ADR-886：AuroraFS 根静态 ELF 执行与签名覆盖执行校验 | 已采纳（2026-12-28 P2 首片；实测读数与变异结果见文末补记） | [ADR-886-AuroraFS根静态ELF执行与签名覆盖校验.md](ADR-886-AuroraFS根静态ELF执行与签名覆盖校验.md) |
 | 887 | ADR-887：AuroraFS 分配器位图扩容与 mkfs 容量提升 | 已采纳（2026-12-28 已实现并实测通过；实测读数与既有欠账见文末补记） | [ADR-887-AuroraFS分配器位图扩容与mkfs容量提升.md](ADR-887-AuroraFS分配器位图扩容与mkfs容量提升.md) |
+| 888 | ADR-888：AuroraFS 写入 `entry_count` 继承与 `aurorafs-ro` 门控修复 | 已采纳（2026-12-28 已实现并实测通过；实测读数与断言更新补记见文末） | [ADR-888-AuroraFS写入entry_count继承与aurorafs-ro门控修复.md](ADR-888-AuroraFS写入entry_count继承与aurorafs-ro门控修复.md) |
