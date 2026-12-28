@@ -355,7 +355,7 @@ public_api = [
 ]
 allowed_callers = [
   "arch", "capability", "diagnostics", "display", "driver", "input", "integration", "irq",
-  "pci", "resource", "sched", "taskmon"
+  "pci", "resource", "sched", "taskmon", "proc_dev"
 ]
 dependencies = ["arch", "boot", "diagnostics", "resource", "sync", "time"]
 forbidden_dependencies = ["storage"]
@@ -614,6 +614,8 @@ dependencies = [
   # 两者 `dependencies` 都是空的，所以这两条边不进 SCC、不触发环内棘轮。
   # ADR-861：dyntable 提升为 crate 根环外叶模块，sched->dyntable 是环外单向边。
   "once", "scratch", "dyntable",
+  # ADR-890：22 号 grant 解析合成节点（proc_dev 不反指 sched，环外单向边）。
+  "proc_dev",
 ]
 forbidden_dependencies = []
 known_violations = []
@@ -697,6 +699,34 @@ resource_ownership = "调用方提供的定长任务行缓冲（TaskRow[TASKMON_
 error_policy = "snapshot 只读、截断由调用方按 SysSnapshot 计数判断；kill_task 越界 → BadIndex、空槽 → NotRunning、boot/idle/resident → Protected、当前任务 → Busy，成功只走既有 sched::terminate_task。"
 unsafe_scope = []
 test_targets = ["t_taskmon_interface", "t_taskmon_perf_snapshot", "t_taskmon_history_codec"]
+status = "部分落地"
+
+[modules."proc_dev"]
+module_id = "proc_dev"
+owner = "proc_dev"
+layer = "service"
+source_modules = ["proc_dev"]
+public_api = [
+  "proc_dev::lookup",
+  "proc_dev::is_dir",
+  "proc_dev::name",
+  "proc_dev::writable",
+  "proc_dev::dir_next",
+  "proc_dev::read",
+  "proc_dev::write",
+  "proc_dev::synth_stat_record",
+  "proc_dev::synth_dirent_record",
+]
+allowed_callers = ["capability", "sched"]
+dependencies = ["memory", "time", "diagnostics"]
+forbidden_dependencies = ["driver", "storage", "sched", "capability", "display"]
+known_violations = []
+context = ["KERNEL", "USER_ENTRY"]
+error_classes = ["C"]
+resource_ownership = "调用方提供的读缓冲与固定栈文本缓冲（≤128B）；只读聚合 memory/time/diagnostics 的既有快照与串口输出，不持有堆、页帧、锁或设备句柄，不保存跨读状态。storage 不引用本模块（ADR-890 §二：避免并入环 A）。"
+error_policy = "lookup 未命中 → None（22 号回 E_NOT_FOUND）；只读节点写 → ReadOnly（handle 层映 Denied）；uptime 未标定输出 -1 不编数；读路径无失败分支。"
+unsafe_scope = []
+test_targets = ["t_proc_dev_ns"]
 status = "部分落地"
 
 [modules."sync"]
@@ -1399,7 +1429,7 @@ public_api = [
   "state_store::disable_host",
   "state_store::binding",
   "state_store::restore_binding",]
-allowed_callers = ["arch", "boot", "display", "input", "integration", "memory", "sched", "sync", "testing", "time"]
+allowed_callers = ["arch", "boot", "display", "input", "integration", "memory", "sched", "sync", "testing", "time", "proc_dev"]
 dependencies = ["arch", "driver", "instructions", "irq", "memory", "pci", "port", "time"]  # 二十九：端口 I/O；2026-12-18 修复㉖：行锁等待的周期读数走环外叶模块（ADR-079 补记六）
 forbidden_dependencies = []
 known_violations = []
@@ -1573,7 +1603,7 @@ public_api = [
   "timer::bottom_dropped", "timer::bottom_clear", "timer::BottomItem", "timer::MAX_BOTTOM",
   "timer::table_bytes", "timer::init", "timer::capacity",
 ]
-allowed_callers = ["arch", "diagnostics", "driver", "integration", "memory", "sched", "sync", "taskmon", "network", "security"]
+allowed_callers = ["arch", "diagnostics", "driver", "integration", "memory", "sched", "sync", "taskmon", "network", "security", "proc_dev"]
 
 dependencies = ["arch", "diagnostics", "sync", "dyntable"]
 forbidden_dependencies = []
@@ -1635,6 +1665,7 @@ public_api = [
   "handle::grant_vfs_dir",
   "handle::grant_aurora_file",
   "handle::grant_aurora_dir",
+  "handle::grant_synth",
   "handle::seek",
   "handle::stat",
   "handle::begin_dir_read",
@@ -1697,7 +1728,7 @@ public_api = [
   "handle::install_proc_of",
 ]
 allowed_callers = ["integration", "sched"]
-dependencies = ["memory", "storage", "sync", "network", "display"]
+dependencies = ["memory", "storage", "sync", "network", "display", "proc_dev"]
 forbidden_dependencies = []
 known_violations = []
 context = ["KERNEL", "USER_ENTRY"]
@@ -1843,7 +1874,10 @@ known_scc = [
   # ADR-730: current_of(self_slot()) in sys_mmap => measured 546.
   "sched->arch" = 553
   "sched->boot" = 1
-  "sched->capability" = 233
+  # ADR-890（2026-12-28）：合成命名空间 22 号 grant 解析 + kind_of/fd_io 的 SynthFile/SynthDir
+  # 结构臂（与 Aurora 臂同形），sched->capability 233→236 登记增长（ADR-766 先例）。
+  # capability->storage 保持 44：本片记录编码放 proc_dev、VfsError 用文件内已导入短名，零增长。
+  "sched->capability" = 236
   "sched->diagnostics" = 11
   # ADR-767 完整版 live-iso：e1000 的 PCI 认领/时间等待/DHCP 构造改经 virtio 同模块辅助，
   # sched->driver 从 38 收紧到实测 35。

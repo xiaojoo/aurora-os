@@ -2724,6 +2724,10 @@ fn kind_of(o: &crate::capability::handle::ObjRef) -> u32 {
         crate::capability::handle::ObjRef::AuroraFile { .. } => KIND_FILE,
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         crate::capability::handle::ObjRef::AuroraDir { .. } => KIND_DIR,
+        #[cfg(feature = "proc-dev")]
+        crate::capability::handle::ObjRef::SynthFile { .. } => KIND_FILE,
+        #[cfg(feature = "proc-dev")]
+        crate::capability::handle::ObjRef::SynthDir { .. } => KIND_DIR,
         crate::capability::handle::ObjRef::Vmo { .. } => KIND_VMO,
         crate::capability::handle::ObjRef::Job { .. } => KIND_JOB,
         crate::capability::handle::ObjRef::Proc { .. } => KIND_PROC,
@@ -3279,8 +3283,14 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         Ok(Opened::AuroraFile { port, cursor, stat }) =>
             return exec_gate_aurora(name, port, cursor, stat.size as usize, as_slot),
+        // ADR-890 修复既有缺陷：ADR-886 拆合臂时漏了本臂的 cfg，纯 fs-open 档
+        // （无 aurorafs）编译 E0599。与上一条同门控。
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         Ok(Opened::AuroraDir { .. }) =>
             return Some(exec_deny(name, "不是文件")),
+        #[cfg(feature = "proc-dev")]
+        Ok(Opened::Synth { .. }) =>
+            return Some(exec_deny(name, "合成节点不可执行")),
         Err(e) => {
             crate::log_warn!("exec-verify: 打开失败 tag={}", e.tag());
             return Some(exec_deny(name, "打不开"));
@@ -4539,6 +4549,18 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
             }
             file_read_h(h, frame.rsi, want)
         }
+        // ADR-890：合成文件 fd IO。读走 file_read_h；写走 file_write_h
+        // （proc-dev 档已把 begin_write/write_chunk 的闸扩到本特性）。
+        #[cfg(feature = "proc-dev")]
+        ObjRef::SynthFile { .. } => {
+            let want = frame.rdx as usize;
+            if want == 0 { return E_INVALID; }
+            if want > COPY_MAX { return E_TOO_LONG; }
+            if write {
+                return file_write_h(h, frame.rsi, want);
+            }
+            file_read_h(h, frame.rsi, want)
+        }
         ObjRef::Event { id } => {
             // ADR-354 §2.2：写走 76 号累加计数；读走取走并清零。
             // **不新开 SYS_EVENT_SET**：事件经 72 号装进 fd 表后天然是一个 fd，
@@ -5782,7 +5804,7 @@ pub(crate) fn console_io_sid(sid: u8, uptr: u64, want: usize, write: bool) -> u6
 ///
 /// 与 `sys_file_read` 对称：分块、每块成功才推进；中途用户内存不可读就**不提交游标**
 /// （先前那几块已经落盘，这是"覆盖写"语义下唯一诚实的做法——已写的字节不会因为后面的失败回滚）。
-#[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
+#[cfg(any(feature = "fs-rw", feature = "aurorafs-rw", feature = "proc-dev"))]
 fn sys_file_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let want = frame.rdx as usize;
     if want == 0 {
@@ -5801,7 +5823,7 @@ fn sys_file_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 ///
 /// **`fs-rw` 门控**：`begin_write`/`write_chunk` 只在开了写方向的档里存在。
 /// 没开的档里 `sys_file_write` 也不该被调到（分派表同样门控）。
-#[cfg(all(feature = "handles", any(feature = "fs-rw", feature = "aurorafs-rw")))]
+#[cfg(all(feature = "handles", any(feature = "fs-rw", feature = "aurorafs-rw", feature = "proc-dev")))]
 fn file_write_h(h: crate::capability::handle::Handle, uptr: u64, want: usize) -> u64 {
     let Some(owner) = crate::sched::current_identity() else {
         return E_BAD_HANDLE;
@@ -6155,6 +6177,14 @@ fn open_vfs_path_bytes(raw: &[u8], flags: u64) -> u64 {
             None,
             crate::capability::handle::grant_aurora_dir(owner, port, stat, state, rights),
         ),
+        // ADR-890：合成节点在这里解析（storage 不引用内容层）；lookup 失败回 E_NOT_FOUND，
+        // 写政策（目录写/只读节点写）由 grant_synth 判。
+        #[cfg(feature = "proc-dev")]
+        OpenedNode::Synth { ns, sub, len } => {
+            let Ok(s) = core::str::from_utf8(&sub[..len as usize]) else { return E_INVALID };
+            let Some(node) = crate::proc_dev::lookup(ns, s) else { return E_NOT_FOUND };
+            (None, crate::capability::handle::grant_synth(owner, node, rights))
+        }
     };
     match granted {
         Ok(h) => h.0,
@@ -6964,7 +6994,7 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         },
         #[cfg(feature = "handles")]
         SYS_FILE_READ => sys_file_read(frame),
-        #[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
+        #[cfg(any(feature = "fs-rw", feature = "aurorafs-rw", feature = "proc-dev"))]
         SYS_FILE_WRITE => sys_file_write(frame),
         #[cfg(feature = "handles")]
         SYS_VMO_CREATE => sys_vmo_create(frame),
