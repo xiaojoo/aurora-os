@@ -328,8 +328,8 @@ const _: () = assert!(host_aurorafs::alloc::RECORD_BYTES <= SECTOR_BYTES);
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub const PORT: u8 = 2;
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-/// 分配器管理的块数。与 ktests 里用的 128 一致（ADR-289）。
-const ALLOC_BLOCKS: usize = 128;
+/// 分配器管理的块数。ADR-887：`AURORAAL` v2 32×u64 位图覆盖 LBA 0..2047（与 mkfs 镜像 2048 扇区一致）。
+const ALLOC_BLOCKS: usize = host_aurorafs::alloc::BITMAP_BLOCKS;
 const SLOT_A: u64 = 0;
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 const SLOT_B: u64 = 1;

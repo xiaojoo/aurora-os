@@ -12,6 +12,8 @@ def verify(path: Path) -> dict[str, object]:
     data = path.read_bytes()
     if not data or len(data) % v.SLOT_BYTES:
         raise ValueError("image length is not sector aligned")
+    if len(data) // v.SLOT_BYTES != v.BITMAP_BLOCKS:
+        raise ValueError("image sector count differs from 2048-block allocator bitmap")
 
     def sector(lba: int) -> bytes:
         return data[lba * v.SLOT_BYTES:(lba + 1) * v.SLOT_BYTES]
