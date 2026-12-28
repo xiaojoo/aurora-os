@@ -14,3 +14,6 @@ mod proc_reap;
 // ADR-271：stdio 预置状态（挂在 ProcEntry 上）的五格判据。
 #[cfg(feature = "handles")]
 mod stdio_state;
+// ADR-893（S2.5a）：动态链接 ELF 解析判据。
+#[cfg(feature = "dynlink")]
+mod dynlink;

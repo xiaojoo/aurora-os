@@ -44356,4 +44356,15 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
 - **实测读数（WSL KVM，基线 0dcef6f7）**：`do_check` **56/56**；mount,fs-rw **PASS(33) 221/221**，清洁重建两次同 sha256 `3aafdb4fa946c94ecd98de0fc0493e5a4e3c9e4a5c0b38295453b72d58aac8af`；十格全真，witness 行真实到串口，宿主 bad=[]；M1 跳 busy 闸/M2 计数不增/M3 保护闸放开各 **FAIL(35)** 精确证红，还原复绿；零回归默认 118/118、fs-open 211/211、aurorafs-rw 222/222、proc-dev 212/212 全 PASS(33)；mount,aurorafs-rw 编译通过。17 个改动文件两树字节一致。
 - **实施中发现**：dup 的 VfsFile 共享游标早返分支绕过尾部计数钩子（锁外补 inc_vol）；批量编辑曾静默漏写 close/revoke/open 钩子（o1 计数诊断定位后逐个补齐）；open_node_product synth 分支漏改新签名（仅 proc-dev 档暴露）；switch_root 后同卷再挂正确拒 -21（判据序列调整）；增量构建跨会话哈希漂移（清洁重建确定性证实）。
 - **既有欠账（发现未改）**：fs-rw+aurorafs-rw 组合同时激活两个 MOUNTS cfg 变体（E0428，HEAD 已存在）；满表 -6 负样本测试拓扑凑不满（记 KNOWN-LIMITATIONS §4.4）。
-- **未验证与边界**：委托收窄（S2.2b）、MNT_FORCE、fstab、113–119 预留号未实现；完整 128 行判定链留合并态重验（890/891/892 三片叠加待合并）；Miri/fuzz、真机、VMware 未跑。AOCI：mm.rs 未变动第 10 条未触发，MCP 工具不在本会话工具表。
+- **未验证与边界**：委托收窄（S2.2b）、MNT_FORCE、fstab、113–119 预留号未实现；完整 128 行判定链留合并态重验（890/891/892 三片叠加待合并）；Miri/fuzz、真机、VMware 未跑。AOCI：mm.rs 未变动第 10 条未触发，MCP 工具不在本会话工具表。## TODO：ADR-893 D5-B 多对象签名清单（2026-12-28 使用者裁决登记，后补）
+
+- 使用者裁决 D5=A 并明确「B 方案先做个 todo，以后补齐」：动态链接首片 dev 档未签名动态对象按对象计数放行、签名档 fail-closed；**多对象签名清单**（签名包覆盖 interp＋DT_NEEDED 全部加载对象的 manifest 格式扩展）立此 TODO，另立子 ADR 裁决格式（ADR-886 单载荷余量仅 96B，须格式级变更），不在 S2.5a/b/c 范围。重开条件：动态链接端到端（S2.5c）验证通过后。## ADR-893 S2.5a：动态链接装载链（PT_INTERP/ET_DYN + Linux 初始栈/auxv）（2026-12-28）
+
+- **裁决**：使用者逐项裁决 D1–D10 均 A（Linux 同形分工、扩展 tools/s5 管线、最小 auxv、SYS_ARCH_PRCTL=120、签名 dev 放行/签名档 fail-closed、钉版供应链、三片分法、PIE 延后、绑定交给 ld.so、第二台仪器验证）；D5-B 多对象签名清单记 TODO（见上节）。
+- **交付（S2.5a）**：内核 elf.rs PT_INTERP 提取＋ET_DYN+interp 放行＋裸 ET_DYN 仍拒＋has_interp；exec_gate 签名档动态对象 fail-closed；process_start SI 页偏移 512 填 AT_RANDOM（rand::fill，熵不足拒）；rt elf.rs ET_DYN 解析＋parse_interp（解释器裸 ET_DYN 豁免）＋map_segs_base；rt exec.rs load_dyn/spawn_dyn/start_dyn（主+解释器基址映射、Linux 初始栈 argc/argv/envp/auxv 十字、rsp 16 对齐、跳解释器入口）；特性 dynlink（内核/rt）与 dynprobe-bin 默认关；合成夹具生成器（NDK clang -z separate-code ET_DYN stub 校验 auxv 四值）＋dynprobe 探针＋verify_dynlink.py＋aurora.py ensure_dynlink_image（mkfs --add 三件预置）。
+- **实测（WSL KVM，基线 a55f3d39）**：check **56/56**；dynlink **PASS(33) 212/212**（t_dynlink_elf 十格全真），ELF sha256 509d5de8c6e7…；端到端 **DYNLINK-E2E-OK**＋PID1 退出 0 ok=true；M1 AT_BASE 错→E2E 红、M2 裸 ET_DYN 闸放开→FAIL35、M3 NUL 闸放开→FAIL35，还原复绿；五档零回归（默认 118/fs-open 211/aurorafs-rw 222/proc-dev 212/mount,fs-rw 221）全 PASS33。unsafe 登记 dynprobe U5×2（total 718/U5 251）；棘轮 sched→memory 266、sched→security 22；号表 109 条。17 文件两树字节一致。
+- **S2.5b 显式任务**：rt 段 va 页圆整（真实 musl 段相对非对齐，S2.5a 夹具靠 -z separate-code 绕过）；tools/s5 动态管线（shared libc.so/ld-musl）；120 号 SYS_ARCH_PRCTL＋PT_TLS variant II＋wrfsbase U1 登记；ld.so 所需 syscall tag 全覆盖。S2.5c：真实 musl 动态 hello 端到端＋变异＋零回归。
+- **未验证**：完整判定链留合并态重验（890/891/892/893 四片叠加待合并）；Miri/fuzz、真机、VMware 未跑。AOCI mm.rs 未变动未触发。
+## ADR-893 S2.5b：rt 页圆整 + 120 号 arch_prctl/TLS + musl 动态管线（2026-12-28）
+
+- 交付与验证见 ADR-893 §七。check 56/56、dynlink 213/213、非对齐端到端 DYNLINK-NA-OK、M1-M3 证红复绿、五档零回归、musl shared libc.so/ld-musl 构建。S2.5c（真实 musl 端到端＋__aurora_start glue）待做。四片（890/891/892/893）待合并重验。

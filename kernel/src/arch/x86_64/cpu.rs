@@ -101,6 +101,9 @@ pub fn init_pat() -> bool {
     wrmsr(MSR_IA32_PAT, PAT_TABLE_WC) == PAT_TABLE_WC
 }
 
+/// ADR-893 S2.5b：用户 TLS 的 FS 基址 MSR（内核 per-CPU 走 GS，FS 留给用户）。
+pub const MSR_FS_BASE: u32 = 0xC000_0100;
+
 /// 读一个 64 位 MSR。只在 ring0、装机阶段用（`rdmsr` 是特权指令）。
 /// SAFETY: `msr` 必须是已知存在的编号；不存在的编号就是 #GP。
 pub fn rdmsr(msr: u32) -> u64 {

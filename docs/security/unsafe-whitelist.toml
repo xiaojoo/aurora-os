@@ -434,7 +434,7 @@ U5 = 9
 # total 676→678、U2 164→166。
 # 2026-12-27 ADR-867：memory/heap +U2 2（大对象同页数自由表读/写）；ktests/memory/heap +U6 4
 # （大对象 ktest 写入、回读与两次释放）；total 678→684、U2 166→168、U6 51→55。
-total = 716
+total = 718
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -502,7 +502,7 @@ U3 = 2
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
 # 2026-12-24 ADR-829：sched/mod 新增 1 处 U4（task_cpu_cycles 的只读快照）。
 U4 = 77
-U5 = 249
+U5 = 251
 U6 = 55
 
 [modules."arch/x86_64/apic"]
@@ -886,6 +886,10 @@ U5 = 7
 # ADR-889：AuroraFS 根自启 PID1。U1 = 本地 98 号 fsync 的 int 0x80（句柄走 rdi、无用户指针）；
 # U5 = 读内核映射的只读 SI 页按角色取句柄（带界安全切片读）。详见 unsafe-census.md 同名段。
 U1 = 1
+U5 = 2
+[modules."user/init/bin/dynprobe"]
+# ADR-893（S2.5a）：动态链接端到端探针。U5 = 读内核映射的只读 SI 页按角色取句柄
+# （带界安全切片读，同 p2init 形状）。详见 unsafe-census.md 同名段。
 U5 = 2
 
 [crate.aurora-user-auicalc]

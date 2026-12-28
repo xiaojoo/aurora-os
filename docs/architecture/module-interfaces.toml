@@ -1880,7 +1880,7 @@ known_scc = [
   "capability->sync" = 7
   # ADR-730: current_of(self_slot()) in sys_mmap => measured 546.
   # ADR-892：sys_mount/umount2/switch_root 的 TrapFrame 引用等，sched->arch 553→562。
-  "sched->arch" = 562
+  "sched->arch" = 577  # ADR-893 S2.5b：preempt_point FS 保存恢复 + sys_arch_prctl 的 wrmsr/rdmsr/MSR_FS_BASE，562→577
   "sched->boot" = 1
   # ADR-890（2026-12-28）：合成命名空间 22 号 grant 解析 + kind_of/fd_io 的 SynthFile/SynthDir
   # 结构臂（与 Aurora 臂同形），sched->capability 233→236 登记增长（ADR-766 先例）。
@@ -1902,7 +1902,7 @@ known_scc = [
   # ADR-754: +1 (`spawn_user_held` 的签名里 `mm::MmError` 那一行；保持位本身不碰 memory)。
   # ADR-861：dyntable 从 memory 提升为 crate 根叶模块；实测 sched->memory 仍为 265
   # （`use` 行不计站点，别名只挡住信号正文里的 `dyntable::` 短名），棘轮不变。
-  "sched->memory" = 265
+  "sched->memory" = 266  # ADR-893：process_start 填 AT_RANDOM 的 vmo_write，265→266
   "sched->network" = 151
   "sched->storage" = 128  # ADR-892：三号实现 + mount_err + open 计数钩子，116→128（ADR-883 曾收紧）
   # ADR-872：signal::interrupt_pending 接入等待中断；sched/user.rs 顶层引入
@@ -1918,7 +1918,7 @@ known_scc = [
   "storage->sched" = 4
   "storage->sync" = 16  # ADR-892：DYN 的 IrqSpinLock::new + RANK_MOUNT_TABLE，14→16
   "network->security" = 2
-  "sched->security" = 21
+  "sched->security" = 22  # ADR-893：AT_RANDOM 的 security::rand::fill，21→22
   "security->arch" = 6
   "security->sync" = 2
   "security->time" = 3

@@ -13,5 +13,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# ADR-893（S2.5）：动态链接装载（PT_INTERP/ET_DYN + Linux 初始栈/auxv）。
+dynlink = []
+
 [dependencies]
 host-svc = { path = "../../crates/host-svc" }

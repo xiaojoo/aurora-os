@@ -183,6 +183,20 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
   本片测试档用 `mount,fs-rw` 与 `mount,aurorafs-rw` 分开避开。
 
 
+### 4.5 动态链接：S2.5a 边界（ADR-893，2026-12-28）
+
+- **缺什么**：S2.5a 已交付装载链机制（`dynlink` 特性档，默认关）：内核解析 PT_INTERP/ET_DYN、
+  rt 装载主+解释器、Linux 初始栈/auxv 最小集、AT_RANDOM（SI 页 512）、签名档动态对象 fail-closed。
+  **没有**：真实 musl 动态链接端到端（S2.5b/c：tools/s5 动态管线、120 号 SYS_ARCH_PRCTL＋TLS、
+  rt 段 va 页圆整——真实 musl 段相对非对齐，S2.5a 合成夹具靠 `-z separate-code` 对齐绕过）；
+  PIE 主程序（裸 ET_DYN 仍拒）；多对象签名清单（D5-B TODO）；dlopen；AT_HWCAP/vDSO。
+- **为什么不补**：页圆整＋TLS＋musl 动态管线是 S2.5b 的独立裁决面（120 号已裁决，实施待做）；
+  多对象签名是格式级变更（ADR-886 单载荷余量 96B）。
+- **什么条件下重开**：S2.5b/c 按 ADR-893 分片推进；完整判定链重验后裁决 dynlink 默认开。
+- **证据**：t_dynlink_elf 十格＋verify_dynlink 端到端（DYNLINK-E2E-OK）＋M1–M3 变异＋五档零回归
+  （ADR-893 补记）。
+
+
 ## 5. 已交付但曾被记为缺口的（防止重复记账）
 
 ### 5.1 virtio-blk 多扇区长请求 —— **已交付**
