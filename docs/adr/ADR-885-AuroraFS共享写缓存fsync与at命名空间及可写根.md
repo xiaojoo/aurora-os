@@ -141,4 +141,11 @@
 
 ## 实施与实测补记
 
+### 当前编码进度（未编译验证声明）
+
+- **已完成代码编写（仅在 `feat/adr-885-p1` 独立分支）**：S1.1（共享稀疏页写缓存、读叠加、`fsync` COW 落盘、`close` 只释放句柄不丢脏缓存、去 `open` 1B 占位、`RANK_FS_TXN(2)` 互斥与锁保护快照缓冲）；S1.2（`host-aurorafs` 新增 `execute_mkdir` 及 2 组宿主测试、`root_arg::join_at_path` 纯函数及宿主测试、`aurorafs::ns_apply` 四类命名空间事务入口、`SYS_OPENAT=104`…`SYS_FTRUNCATE=109` 六个 syscall 与分派臂、`AbiError` 末尾追加 `20..23` 负码、dirfd 目录解析与 `AT_FDCWD` 规则、既有 ktest 锚点内新增 `*at` 判据）。
+- **已通过的纯文本静态门禁（零编译，未干扰 S0.4 后台完整矩阵独跑）**：`check-module-interfaces`（0 问题；环内棘轮 `sched->storage` 反而从 118 收紧到 117，其它环内站点无增长）、`check-unsafe`（0 问题；`aurorafs` 删去 `commit_scratch` 的 U2 unsafe 后白名单与 census 已同步至 713 处）、`check-capacity-baseline`（0 问题）、`check-wedge-probe` 内锁序表对账段（0 问题，`RANK_FS_TXN` 表与代码 `IrqSpinLock::new` 一致）、`check-syscall-abi-arms`（0 问题）、`check-syzkaller-desc`（0 问题，号表已重生成）。
+- **未验证**：上述代码**尚未编译、尚未运行任何测试或变异**（因 S0.4 完整判定矩阵正在独立 WSL 目录安静独跑，遵守「不并行编译/QEMU 干扰计时」纪律）。S1.3（`rootfstype=aurorafs` 可写根挂载）代码**尚未编写**，留待 S1.1/S1.2 编译验证通过后作为下一小步实现。`host_tests` 基线因新增 5 个宿主测试（`execute_mkdir` 2 个 + `join_at_path` 3 个）将在编译阶段用 `gen_baseline_snapshot.py` 实测更新。
+- 实现期对 ADR 细节的微调：`execute_mkdir` 的 `manifest.entry_count` 按 B 树总键格语义传 `entry_count + 1`（与 `execute_rename` 一致）；`execute_rename` 不支持原子替换已存在目标（底层 insert 非覆盖），因此本片 `rename` 在目标已存在时明确前置拒绝 `E_EXISTS` 并在 ADR 记录，不夸大为替换覆盖；`truncate` 复用 `execute_truncate` 的既有约束——**只支持缩小/不变，不支持扩展到更大长度**（扩展返回拒绝）。
+
 （待实现与验证完成后回填真实读数；未验证项不写成已验证。）

@@ -793,6 +793,119 @@ where
     Ok(Renamed { steps_done: steps, inode_lba: src_inode })
 }
 
+/// **ADR-885**：`mkdir` 事务的结果。
+#[derive(Debug)]
+pub struct CreatedDir {
+    /// 走了几步（4：打开并校验 → 分配写 inode 与插树 → 分配 manifest → 发布）。
+    pub steps_done: usize,
+    /// 新建目录 inode 扇区的 LBA。
+    pub inode_lba: u64,
+}
+
+/// **ADR-885**：执行一次 `mkdir` COW 事务（分配目录 inode 元数据扇区，插入 B+ 树新键，发布新根）。
+///
+/// - 路径必须过 `validate_path`（由 `path_hash` 统一校验），且不能是 `/`；
+/// - 父路径必须存在且为 `EntryKind::Dir`；
+/// - 目标已存在（含墓碑之外的真实条目）返回 `AlreadyExists`，不静默覆盖；
+/// - 目录 inode 满足格式不变量：`data_lba = 0`、`size_bytes = 0`（`namespace.rs:194`）；
+/// - 插入的是非墓碑新键，B 树键格数 +1，因此 `manifest.entry_count = entry_count + 1`。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_mkdir<S, A>(
+    store: &S,
+    allocator: &mut A,
+    root: &mut u64,
+    txn: &mut crate::TransactionSelection,
+    path: &[u8],
+    generation: u64,
+    alloc_record: crate::alloc::AllocatorRecord,
+    entry_count: u64,
+    lookup: impl Fn(&[u8]) -> Option<InodeRecord>,
+) -> Result<CreatedDir, ExecError<S::Error>>
+where
+    S: crate::DataStore,
+    A: NodeAllocator,
+{
+    let key = path_hash(path).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+    if path == b"/" {
+        return Err(ExecError::Check(WriteError::AlreadyExists));
+    }
+    let slash = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    let parent: &[u8] = if slash == 0 { &path[..1] } else { &path[..slash] };
+    match lookup(parent) {
+        None => return Err(ExecError::Check(WriteError::NoParent)),
+        Some(pi) if pi.kind != EntryKind::Dir => {
+            return Err(ExecError::Check(WriteError::BadPath(
+                crate::namespace::PathError::Invalid,
+            )));
+        }
+        Some(_) => {}
+    }
+    if lookup(path).is_some() {
+        return Err(ExecError::Check(WriteError::AlreadyExists));
+    }
+    if *root == 0 {
+        return Err(ExecError::Check(WriteError::NoParent));
+    }
+
+    let mut steps = 0usize;
+    let mut bt = BTree::open(store, allocator, *root).map_err(|_| ExecError::BTreeOpen)?;
+    steps += 1;
+
+    let inode_lba = allocator.allocate().map_err(|_| ExecError::AllocInode)?;
+    let mut inode_path = [0u8; PATH_FIELD_BYTES];
+    inode_path[..path.len()].copy_from_slice(path);
+    let inode = InodeRecord {
+        kind: EntryKind::Dir,
+        path: inode_path,
+        path_len: path.len() as u16,
+        data_lba: 0,
+        size_bytes: 0,
+    };
+    let inode_slot = encode_inode(&inode).map_err(|_| ExecError::AllocInode)?;
+    store.write_data(inode_lba, &inode_slot).map_err(ExecError::Store)?;
+
+    bt.insert(key, inode_lba)
+        .map_err(|e| ExecError::BTreeInsert(match e {
+            crate::btree::BTreeError::Format(_) => "格式",
+            crate::btree::BTreeError::Store(_) => "存储",
+            crate::btree::BTreeError::Allocate(_) => "分配",
+        }))?;
+    *root = bt.root();
+    steps += 1;
+
+    let manifest_lba = allocator.allocate().map_err(|_| ExecError::AllocManifest)?;
+    let manifest = crate::namespace::RootManifest {
+        btree_root_lba: *root,
+        entry_count: entry_count + 1,
+    };
+    let manifest_payload = crate::namespace::encode_manifest(&manifest)
+        .map_err(|_| ExecError::ManifestWrite)?;
+    let record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let _ = generation;
+    let next = crate::Superblock {
+        feature_flags: txn.root.superblock.feature_flags,
+        generation: txn.root.superblock.generation + 1,
+        root_lba: manifest_lba,
+        root_generation: record.generation,
+        snapshot_id: txn.root.superblock.snapshot_id,
+        snapshot_parent: txn.root.superblock.snapshot_parent,
+    };
+    let next_txn = crate::publish_data_object_transaction(
+        store,
+        txn,
+        manifest_lba,
+        SLOT_BYTES as u32,
+        &manifest_payload,
+        &next,
+        &record,
+    )
+    .map_err(|_| ExecError::Publish)?;
+    *txn = next_txn;
+    steps += 1;
+
+    Ok(CreatedDir { steps_done: steps, inode_lba })
+}
+
 /// **ADR-402**：`execute_truncate` 的结果。
 #[derive(Debug)]
 pub struct Truncated {
@@ -1073,6 +1186,73 @@ mod exec_tests {
 
     fn root_dir() -> InodeRecord {
         InodeRecord { kind: EntryKind::Dir, path: [0u8; PATH_FIELD_BYTES], path_len: 1, data_lba: 0, size_bytes: 0 }
+    }
+
+    #[test]
+    fn mkdir_writes_dir_inode_inserts_key_and_publishes() {
+        let disk = MemDisk::new();
+        let mut alloc_m = SeqAlloc { next: 2, limit: 32 };
+        let mut root_m = 0u64;
+        let mut txn_m = initial_txn();
+        let slash_root = InodeRecord { kind: EntryKind::Dir, path: {
+            let mut p = [0u8; PATH_FIELD_BYTES]; p[0] = b'/'; p
+        }, path_len: 1, data_lba: 0, size_bytes: 0 };
+        let wreq_s = WriteRequest { path: b"/seed", data: b"s", expect_inode: 0 };
+        let rec_seed = rec_for(&txn_m);
+        execute(&disk, &mut alloc_m, &mut root_m, &mut txn_m, &wreq_s, |p| {
+            if p == b"/" { Some(slash_root) } else { None }
+        }, 1, rec_seed).expect("seed /seed");
+        let count_before = 1u64;
+        let rec_mk = rec_for(&txn_m);
+
+        let out = execute_mkdir(
+            &disk, &mut alloc_m, &mut root_m, &mut txn_m, b"/sub", 1,
+            rec_mk, count_before,
+            |p| if p == b"/" { Some(slash_root) } else { None },
+        ).expect("mkdir /sub succeeds");
+        assert!(out.steps_done >= 3);
+        let mut buf = [0u8; SLOT_BYTES];
+        disk.read_data(out.inode_lba, &mut buf).unwrap();
+        let decoded = crate::namespace::decode_inode(&buf).unwrap();
+        assert_eq!(decoded.kind, EntryKind::Dir);
+        assert_eq!(decoded.data_lba, 0);
+        assert_eq!(decoded.size_bytes, 0);
+        assert_eq!(decoded.path[..decoded.path_len as usize], *b"/sub");
+    }
+
+    #[test]
+    fn mkdir_rejects_existing_missing_parent_and_nondir_parent() {
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 32 };
+        let mut root_m = 0u64;
+        let mut txn_m = initial_txn();
+        let slash_root = InodeRecord { kind: EntryKind::Dir, path: {
+            let mut p = [0u8; PATH_FIELD_BYTES]; p[0] = b'/'; p
+        }, path_len: 1, data_lba: 0, size_bytes: 0 };
+        let wreq_s = WriteRequest { path: b"/seed", data: b"s", expect_inode: 0 };
+        let rec_seed = rec_for(&txn_m);
+        execute(&disk, &mut alloc, &mut root_m, &mut txn_m, &wreq_s, |p| {
+            if p == b"/" { Some(slash_root) } else { None }
+        }, 1, rec_seed).expect("seed /seed");
+        let rec = rec_for(&txn_m);
+        let file_inode = InodeRecord { kind: EntryKind::File, path: [0u8; PATH_FIELD_BYTES], path_len: 5, data_lba: 20, size_bytes: 4 };
+
+        let e1 = execute_mkdir(&disk, &mut alloc, &mut root_m, &mut txn_m, b"/seed", 1, rec, 1, |p| {
+            if p == b"/" { Some(slash_root) } else if p == b"/seed" { Some(file_inode) } else { None }
+        });
+        assert!(matches!(e1, Err(ExecError::Check(WriteError::AlreadyExists))));
+        let e2 = execute_mkdir(&disk, &mut alloc, &mut root_m, &mut txn_m, b"/no/such", 1, rec, 1, |p| {
+            if p == b"/" { Some(slash_root) } else { None }
+        });
+        assert!(matches!(e2, Err(ExecError::Check(WriteError::NoParent))));
+        let e3 = execute_mkdir(&disk, &mut alloc, &mut root_m, &mut txn_m, b"/seed/sub", 1, rec, 1, |p| {
+            if p == b"/" { Some(slash_root) } else if p == b"/seed" { Some(file_inode) } else { None }
+        });
+        assert!(matches!(e3, Err(ExecError::Check(WriteError::BadPath(_)))));
+        let e4 = execute_mkdir(&disk, &mut alloc, &mut root_m, &mut txn_m, b"relative", 1, rec, 1, |p| {
+            if p == b"/" { Some(slash_root) } else { None }
+        });
+        assert!(matches!(e4, Err(ExecError::Check(WriteError::BadPath(_)))));
     }
 
     #[test]

@@ -478,6 +478,20 @@ pub fn complete_fsync(port: u8, path: &[u8], snap_seq: u64, snap_size: usize, ne
     }
 }
 
+/// 丢弃指定 `(port, path)` 的全部缓存项与页槽（用于 `unlink`/`rename`/`truncate` 成功落盘后清除旧脏缓存，防复活）。
+pub fn drop_entry(port: u8, path: &[u8]) {
+    let mut g = TABLE.lock();
+    let tab = g.get();
+    if let Some(ei) = entry_index(tab, port, path) {
+        for s in tab.pages.iter_mut() {
+            if s.used && s.entry as usize == ei {
+                *s = PageSlot::EMPTY;
+            }
+        }
+        tab.entries[ei] = CacheEntry::EMPTY;
+    }
+}
+
 /// 当前已占用页槽数（测试与诊断）。
 pub fn used_slots() -> usize {
     let mut g = TABLE.lock();

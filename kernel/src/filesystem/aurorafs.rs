@@ -1144,3 +1144,137 @@ pub fn cursor_read_fresh(disk: &dyn Block, path: &str, c: &mut AuroraCursor, dst
         }
     }
 }
+
+// ===================== ADR-885（S1.2）：AuroraFS 命名空间 COW 事务入口 =====================
+
+#[cfg(feature = "aurorafs-rw")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NsError {
+    BadPath,
+    TooLong,
+    NotFound,
+    Exists,
+    IsDir,
+    TooLarge,
+    NoSpace,
+    Unsupported,
+    CrossDevice,
+    Io,
+}
+
+#[cfg(feature = "aurorafs-rw")]
+pub enum NsOp<'a> {
+    Mkdir(&'a str),
+    Rename(&'a str, &'a str),
+    Unlink(&'a str),
+    Truncate(&'a str, u64),
+}
+
+#[cfg(feature = "aurorafs-rw")]
+fn map_exec_err<E>(e: host_aurorafs::write::ExecError<E>) -> NsError {
+    use host_aurorafs::write::{ExecError, WriteError};
+    match e {
+        ExecError::Check(WriteError::AlreadyExists) => NsError::Exists,
+        ExecError::Check(WriteError::NotFound) | ExecError::Check(WriteError::NoParent) => NsError::NotFound,
+        ExecError::Check(WriteError::BadPath(_)) | ExecError::Check(WriteError::InodeMismatch) => NsError::BadPath,
+        ExecError::Check(WriteError::TooLarge) => NsError::TooLarge,
+        ExecError::Check(WriteError::NoSpace)
+        | ExecError::AllocData
+        | ExecError::AllocInode
+        | ExecError::AllocManifest => NsError::NoSpace,
+        _ => NsError::Io,
+    }
+}
+
+/// 在已恢复的当前事务根上执行一个命名空间 COW 事务（内部含 `publish_data_object_transaction` 与 flush）。
+/// 调用方负责在外层用 `with_txn_lock` 串行化并发事务。
+#[cfg(feature = "aurorafs-rw")]
+pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
+    let store = aurora_store(disk).map_err(|_| NsError::Io)?;
+    let mut txn = host_aurorafs::read_transaction(&store).map_err(|_| NsError::Io)?;
+    let manifest_lba = txn.root.superblock.root_lba + 1;
+    let manifest = {
+        let mut bytes = [0u8; host_aurorafs::SLOT_BYTES];
+        store.read_data(manifest_lba, &mut bytes).map_err(|_| NsError::Io)?;
+        host_aurorafs::namespace::decode_manifest(&bytes).map_err(|_| NsError::Io)?
+    };
+    let mut root = manifest.btree_root_lba;
+    let mut allocator = CowNodeAllocator::<ALLOC_BLOCKS>::new();
+    allocator.restore_record(txn.allocator).map_err(|_| NsError::Io)?;
+    let lookup_root = txn.root.superblock.root_lba;
+    let lookup_gen = txn.root.superblock.root_generation;
+    let ns = host_aurorafs::namespace::Namespace::mount(&store, lookup_root, lookup_gen).map_err(|_| NsError::Io)?;
+    let record_after = host_aurorafs::btree::NodeAllocator::record(&allocator).unwrap_or(txn.allocator);
+    let entry_count = manifest.entry_count;
+
+    match op {
+        NsOp::Mkdir(path) => {
+            if path.len() > host_aurorafs::namespace::PATH_CAPACITY {
+                return Err(NsError::TooLong);
+            }
+            host_aurorafs::write::execute_mkdir(
+                &store, &mut allocator, &mut root, &mut txn, path.as_bytes(),
+                txn.root.superblock.generation, record_after, entry_count,
+                |q| ns.lookup(q).ok().flatten(),
+            )
+            .map(|r| {
+                crate::log_info!("aurora-ns: mkdir ok path={} inode_lba={}", path, r.inode_lba);
+                0u64
+            })
+            .map_err(map_exec_err)
+        }
+        NsOp::Unlink(path) => {
+            if path.len() > host_aurorafs::namespace::PATH_CAPACITY {
+                return Err(NsError::TooLong);
+            }
+            let exists = ns.lookup(path.as_bytes()).ok().flatten().is_some();
+            if !exists {
+                return Err(NsError::NotFound);
+            }
+            host_aurorafs::write::execute_unlink(
+                &store, &mut allocator, &mut root, &mut txn, path.as_bytes(),
+                txn.root.superblock.generation, record_after, entry_count,
+            )
+            .map(|_| 0u64)
+            .map_err(map_exec_err)
+        }
+        NsOp::Rename(old, new) => {
+            if old.len() > host_aurorafs::namespace::PATH_CAPACITY || new.len() > host_aurorafs::namespace::PATH_CAPACITY {
+                return Err(NsError::TooLong);
+            }
+            // 防目录成环：禁止把目录改名为自身或其后代子路径
+            if old != "/" && new.starts_with(old) && new.as_bytes().get(old.len()) == Some(&b'/') {
+                return Err(NsError::BadPath);
+            }
+            let Some((src_inode_lba, _)) = ns.lookup_at(old.as_bytes()).ok().flatten() else {
+                return Err(NsError::NotFound);
+            };
+            if ns.lookup(new.as_bytes()).ok().flatten().is_some() {
+                return Err(NsError::Exists);
+            }
+            host_aurorafs::write::execute_rename(
+                &store, &mut allocator, &mut root, &mut txn, old.as_bytes(), new.as_bytes(),
+                src_inode_lba, txn.root.superblock.generation, record_after, entry_count,
+            )
+            .map(|_| 0u64)
+            .map_err(map_exec_err)
+        }
+        NsOp::Truncate(path, len) => {
+            if path.len() > host_aurorafs::namespace::PATH_CAPACITY {
+                return Err(NsError::TooLong);
+            }
+            let Some(inode) = ns.lookup(path.as_bytes()).ok().flatten() else {
+                return Err(NsError::NotFound);
+            };
+            if inode.kind != host_aurorafs::namespace::EntryKind::File {
+                return Err(NsError::IsDir);
+            }
+            host_aurorafs::write::execute_truncate(
+                &store, &mut allocator, &mut root, &mut txn, path.as_bytes(),
+                len, inode.size_bytes, txn.root.superblock.generation, record_after, entry_count,
+            )
+            .map(|r| r.new_len)
+            .map_err(map_exec_err)
+        }
+    }
+}

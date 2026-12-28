@@ -4457,3 +4457,44 @@ mod tests {
     crate::ktest!(KT_HANDLE_REAP, t_handle_reap);
 
 }
+
+#[cfg(feature = "aurorafs-rw")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "aurorafs-rw")]
+pub enum AtDirFdBase {
+    Base([u8; 128], usize),
+    NotDir,
+    OtherFsDir,
+    BadHandle,
+}
+
+/// 解析 `*at` 的 `dirfd` 为 VFS 目录路径基串（Aurora 目录拼成 `"/aurora" + 卷内路径`）。
+#[cfg(feature = "aurorafs-rw")]
+pub fn aurora_dir_vfs_base_for_fd(h: Handle, owner: (usize, u32)) -> AtDirFdBase {
+    match resolve(h, owner, RIGHT_READ) {
+        Ok((ObjRef::AuroraDir { stat, .. }, _)) => {
+            let plen = stat.path_len as usize;
+            let pref = b"/aurora";
+            if plen == 0 || pref.len() + plen > 128 {
+                return AtDirFdBase::OtherFsDir;
+            }
+            let mut out = [0u8; 128];
+            out[..pref.len()].copy_from_slice(pref);
+            let total = if stat.path[0] == b'/' && plen > 1 {
+                // "/aurora" + "/sub" => "/aurora/sub"
+                out[pref.len()..pref.len() + plen].copy_from_slice(&stat.path[..plen]);
+                pref.len() + plen
+            } else if plen == 1 && stat.path[0] == b'/' {
+                pref.len()
+            } else {
+                out[pref.len()] = b'/';
+                out[pref.len() + 1..pref.len() + 1 + plen].copy_from_slice(&stat.path[..plen]);
+                pref.len() + 1 + plen
+            };
+            AtDirFdBase::Base(out, total)
+        }
+        Ok((ObjRef::VfsDir { .. }, _)) => AtDirFdBase::OtherFsDir,
+        Ok(_) => AtDirFdBase::NotDir,
+        Err(_) => AtDirFdBase::BadHandle,
+    }
+}

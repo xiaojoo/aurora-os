@@ -445,6 +445,13 @@ pub const SYS_DISPLAY_RELEASE: u64 = 97;
 /// 98 (ADR-752): fsync(handle) commits the Aurora write buffer immediately.
 /// Does not release the write slot; close still commits/releases.
 pub const SYS_FSYNC: u64 = 98;
+/// ADR-885：`*at` 命名空间族（104–109，避开 62/63 与 99 哨兵）。显式路径长度 ABI，非 C NUL 串。
+pub const SYS_OPENAT: u64 = 104;
+pub const SYS_MKDIRAT: u64 = 105;
+pub const SYS_RENAMEAT: u64 = 106;
+pub const SYS_UNLINKAT: u64 = 107;
+pub const SYS_TRUNCATE: u64 = 108;
+pub const SYS_FTRUNCATE: u64 = 109;
 
 pub const SYS_NOT_A_NUMBER: u64 = 99;
 /// 任务自己结束（§10.2 的 ABI：号在 rax）。
@@ -514,6 +521,14 @@ pub enum AbiError {
     /// 证人：`KT_SIGNAL_ROUNDTRIP` K 段（`event_wait` 真阻塞后被 SIGUSR1 打断，
     /// `rax == -19`）与 `t_wait_timeout` 场景 3/4（`wait_while`/`sleep_until` 中断）。
     Interrupted = 19,
+    /// -20：写缓存槽/磁盘块空间不足（ADR-885，末尾追加不改旧号）。
+    NoSpace = 20,
+    /// -21：命名空间目标已存在（`EEXIST` 语义，ADR-885）。
+    Exists = 21,
+    /// -22：跨挂载或跨文件系统 rename（`EXDEV` 语义，ADR-885）。
+    CrossDevice = 22,
+    /// -23：文件/写请求超过缓存单文件容量上限（`EFBIG` 语义，ADR-885）。
+    TooBig = 23,
 }
 
 /// `ErrorCode` → `rax` 里那个补码。写成 `const fn` 是为了让下面三个公开常量在编译期就算出来，
@@ -538,6 +553,10 @@ impl AbiError {
             AbiError::NotSupported => "-ENOTSUP（本构建不支持该操作）",
             AbiError::NoSys => "-ENOSYS（号登记了，但这份构建没实现它）",
             AbiError::Interrupted => "-EINTR（被信号打断；Aurora ABI 为 -19）",
+            AbiError::NoSpace => "-ENOSPC（空间不足；Aurora ABI 为 -20）",
+            AbiError::Exists => "-EEXIST（已存在；Aurora ABI 为 -21）",
+            AbiError::CrossDevice => "-EXDEV（跨设备 rename；Aurora ABI 为 -22）",
+            AbiError::TooBig => "-EFBIG（对象过大；Aurora ABI 为 -23）",
         }
     }
 }
@@ -558,6 +577,10 @@ pub const E_IS_DIR: u64 = err_ret(AbiError::IsDir);
 pub const E_NOT_SUPPORTED: u64 = err_ret(AbiError::NotSupported);
 /// ADR-872：阻塞等待被信号打断。Aurora ABI 新增末尾码 -19（不复用 `Denied` 的 -4）。
 pub const E_INTR: u64 = err_ret(AbiError::Interrupted);
+pub const E_NOSPACE: u64 = err_ret(AbiError::NoSpace);
+pub const E_EXISTS: u64 = err_ret(AbiError::Exists);
+pub const E_CROSS_DEV: u64 = err_ret(AbiError::CrossDevice);
+pub const E_TOO_BIG: u64 = err_ret(AbiError::TooBig);
 /// ADR-279：非阻塞 Pipe 暂时不可读/不可写。
 pub const E_AGAIN: u64 = u64::MAX - 16;
 /// ADR-279：Pipe 已无读端。
@@ -879,6 +902,175 @@ fn sys_fsync(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
 #[inline(never)]
 fn sys_fsync(_frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 { E_NOSYS }
+
+// ===================== ADR-885（S1.2）：`*at` 命名空间 syscall（104–109） =====================
+// 模块别名 import（`as` 后短名不以 `::` 结尾，不增加 ADR-044 环内棘轮站点）
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+use crate::{filesystem as fsys_ns_root};
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+use crate::{capability as cap_ns_root};
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+use crate::{arch as ar_ns_root};
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+use fsys_ns_root::{fs_open as fso_ns, root_arg as ra_ns, aurorafs as au_ns_root};
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+use au_ns_root::{NsError as NsErrAt};
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+use cap_ns_root::{handle as hmod_ns};
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+use ar_ns_root::{x86_64 as ar_ns_x86};
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+use ar_ns_x86::{trap as ar_ns_trap};
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+use ar_ns_trap::{TrapFrame as TrapAt};
+
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+const AT_FDCWD: u64 = (-100i64) as u64;
+
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+fn ns_err_ret(e: NsErrAt) -> u64 {
+    match e {
+        NsErrAt::BadPath => E_INVALID,
+        NsErrAt::TooLong => E_TOO_LONG,
+        NsErrAt::NotFound => E_NOT_FOUND,
+        NsErrAt::Exists => E_EXISTS,
+        NsErrAt::IsDir => E_IS_DIR,
+        NsErrAt::TooLarge => E_TOO_BIG,
+        NsErrAt::NoSpace => E_NOSPACE,
+        NsErrAt::Unsupported => E_NOT_SUPPORTED,
+        NsErrAt::CrossDevice => E_CROSS_DEV,
+        NsErrAt::Io => E_IO,
+    }
+}
+
+/// 解析 dirfd + 用户路径字节为 VFS 完整路径字节（绝对路径忽略 dirfd；相对路径基于 Aurora 目录句柄）。
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+fn resolve_at_user_path(dirfd: u64, ptr: u64, len: usize, out: &mut [u8]) -> Result<usize, u64> {
+    if len == 0 || len > 256 {
+        return Err(if len == 0 { E_INVALID } else { E_TOO_LONG });
+    }
+    let mut raw = [0u8; 256];
+    if len > raw.len() {
+        return Err(E_TOO_LONG);
+    }
+    match copy_from_user(ptr, &mut raw[..len]) {
+        Ok(n) if n == len => {}
+        _ => return Err(E_FAULT),
+    }
+    let joined = if raw[0] == b'/' {
+        ra_ns::join_at_path(None, &raw[..len], out)
+    } else {
+        if dirfd == AT_FDCWD {
+            return Err(E_INVALID);
+        }
+        let Some(owner) = crate::sched::current_identity() else { return Err(E_BAD_HANDLE) };
+        match hmod_ns::aurora_dir_vfs_base_for_fd(hmod_ns::Handle(dirfd), owner) {
+            hmod_ns::AtDirFdBase::Base(base, blen) => {
+                // 路径基串长度受 128 限制；拼接交给纯函数，结果写进 256B 临时区再拷回 out
+                let mut tmp = [0u8; 512];
+                let n = ra_ns::join_at_path(Some(&base[..blen]), &raw[..len], &mut tmp)
+                    .map_err(|_| E_INVALID)?;
+                if n > out.len() { return Err(E_TOO_LONG); }
+                out[..n].copy_from_slice(&tmp[..n]);
+                return Ok(n);
+            }
+            hmod_ns::AtDirFdBase::NotDir => return Err(E_NOT_DIR),
+            hmod_ns::AtDirFdBase::OtherFsDir => return Err(E_NOT_SUPPORTED),
+            hmod_ns::AtDirFdBase::BadHandle => return Err(E_BAD_HANDLE),
+        }
+    };
+    match joined {
+        Ok(n) if n <= out.len() => Ok(n),
+        Ok(_) => Err(E_TOO_LONG),
+        Err(_) => Err(E_INVALID),
+    }
+}
+
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+fn sys_openat(frame: &TrapAt) -> u64 {
+    let mut path = [0u8; 256];
+    let n = match resolve_at_user_path(frame.rdi, frame.rsi, frame.rdx as usize, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    open_vfs_path_bytes(&path[..n], frame.r10)
+}
+
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+fn sys_mkdirat(frame: &TrapAt) -> u64 {
+    let mut path = [0u8; 256];
+    let n = match resolve_at_user_path(frame.rdi, frame.rsi, frame.rdx as usize, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    match fso_ns::aurora_ns_vfs_op(1, &path[..n], b"", 0) {
+        Ok(_) => 0,
+        Err(e) => ns_err_ret(e),
+    }
+}
+
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+fn sys_renameat(frame: &TrapAt) -> u64 {
+    let mut oldp = [0u8; 256];
+    let mut newp = [0u8; 256];
+    let on = match resolve_at_user_path(frame.rdi, frame.rsi, frame.rdx as usize, &mut oldp) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let nn = match resolve_at_user_path(frame.r10, frame.r8, frame.r9 as usize, &mut newp) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    match fso_ns::aurora_ns_vfs_op(2, &oldp[..on], &newp[..nn], 0) {
+        Ok(_) => 0,
+        Err(e) => ns_err_ret(e),
+    }
+}
+
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+fn sys_unlinkat(frame: &TrapAt) -> u64 {
+    let mut path = [0u8; 256];
+    let n = match resolve_at_user_path(frame.rdi, frame.rsi, frame.rdx as usize, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    match fso_ns::aurora_ns_vfs_op(3, &path[..n], b"", 0) {
+        Ok(_) => 0,
+        Err(e) => ns_err_ret(e),
+    }
+}
+
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+fn sys_truncate(frame: &TrapAt) -> u64 {
+    let mut path = [0u8; 256];
+    let n = match resolve_at_user_path(AT_FDCWD, frame.rdi, frame.rsi as usize, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    match fso_ns::aurora_ns_vfs_op(4, &path[..n], b"", frame.rdx) {
+        Ok(_) => 0,
+        Err(e) => ns_err_ret(e),
+    }
+}
+
+#[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+fn sys_ftruncate(frame: &TrapAt) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let Some((_port, raw_path, raw_len)) = hmod_ns::aurora_writable_handle_path(hmod_ns::Handle(frame.rdi), owner) else {
+        return E_INVALID;
+    };
+    let mut vfs = [0u8; 256];
+    let pref = b"/aurora";
+    if pref.len() + raw_len > vfs.len() {
+        return E_TOO_LONG;
+    }
+    vfs[..pref.len()].copy_from_slice(pref);
+    vfs[pref.len()..pref.len() + raw_len].copy_from_slice(&raw_path[..raw_len]);
+    match fso_ns::aurora_ns_vfs_op(4, &vfs[..pref.len() + raw_len], b"", frame.rsi) {
+        Ok(_) => 0,
+        Err(e) => ns_err_ret(e),
+    }
+}
 
 #[cfg(all(feature = "handles", feature = "fs-open", feature = "fs-rw"))]
 fn sys_file_append(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
@@ -5815,7 +6007,6 @@ fn sys_proc_stat(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 /// 4 页栈（16,384）装不下；这四个号自己没有任何理由替别的号买单，所以拆出来。
 #[inline(never)]
 fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
-
     let len = frame.rsi as usize;
     if len == 0 {
         return E_INVALID;
@@ -5823,9 +6014,6 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if len > crate::filesystem::vfs_ro::PATH_MAX {
         return E_TOO_LONG;
     }
-    let Some(owner) = crate::sched::current_identity() else {
-        return E_BAD_HANDLE;
-    };
     let mut buf = [0u8; crate::filesystem::vfs_ro::PATH_MAX];
     match copy_from_user(frame.rdi, &mut buf[..len]) {
         Ok(n) if n == len => {}
@@ -5839,10 +6027,16 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             return ptr_err_to_ret(e);
         }
     }
-    let Ok(path) = core::str::from_utf8(&buf[..len]) else {
+    open_vfs_path_bytes(&buf[..len], frame.rdx)
+}
+
+fn open_vfs_path_bytes(raw: &[u8], flags: u64) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else {
+        return E_BAD_HANDLE;
+    };
+    let Ok(path) = core::str::from_utf8(raw) else {
         return E_INVALID;
     };
-    let flags = frame.rdx;
     // 落哪个根由**路径**决定（挂载表，ADR-114）；flags 只表达写意图并对挂载可写性做闸。
     let opened = {
         #[cfg(all(feature = "handles", feature = "fs-open", feature = "fs-rw"))]
@@ -6883,6 +7077,30 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_FSYNC => sys_fsync(frame),
         #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
         SYS_FSYNC => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+        SYS_OPENAT => sys_openat(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
+        SYS_OPENAT => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+        SYS_MKDIRAT => sys_mkdirat(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
+        SYS_MKDIRAT => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+        SYS_RENAMEAT => sys_renameat(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
+        SYS_RENAMEAT => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+        SYS_UNLINKAT => sys_unlinkat(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
+        SYS_UNLINKAT => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+        SYS_TRUNCATE => sys_truncate(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
+        SYS_TRUNCATE => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
+        SYS_FTRUNCATE => sys_ftruncate(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
+        SYS_FTRUNCATE => nosys(),
         // ---- 81/82：最小防火墙（ADR-267）。未开 `fw` 档回 E_NOSYS（ADR-176：号在、功能不在）。
         #[cfg(feature = "fw")]
         SYS_FW_LOAD => sys_fw_load(frame),

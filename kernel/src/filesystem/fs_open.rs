@@ -202,7 +202,94 @@ pub fn mount() -> Result<ReadOnlyFs<'static>, VfsError> {
 }
 
 /// 在当前运行期 `/` 根块视图（整盘或分区）上执行闭包（供 usage、桌面快照等与 `fs_open` 同一根）。
-/// ADR-885：供 98 号 fsync 调用的共享缓存落盘入口（`aurorafs-rw` 档实装，其余档恒 false 由 user.rs 门控）。
+/// 纯路径映射：把 VFS 路径映射到 AuroraFS 挂载点的 `(port, 卷内 sub 路径)`。
+/// 非 Aurora 挂载点路径返回 `NsError::Unsupported`；长度超 255 返回 `TooLong`。
+#[cfg(feature = "aurorafs-rw")]
+pub fn aurora_sub_of_vfs_path(path: &[u8]) -> Result<(u8, [u8; 256], usize), crate::filesystem::aurorafs::NsError> {
+    use crate::filesystem::aurorafs::NsError;
+    if path.is_empty() || path[0] != b'/' {
+        return Err(NsError::BadPath);
+    }
+    let mut best: Option<(&'static MountEntry, usize)> = None;
+    for m in MOUNTS.iter() {
+        if m.backend != MountBackend::Aurora {
+            continue;
+        }
+        let pref = m.prefix.as_bytes();
+        if path == pref {
+            if best.map_or(true, |(_, l)| pref.len() > l) {
+                best = Some((m, pref.len()));
+            }
+        } else if path.len() > pref.len() && &path[..pref.len()] == pref && path[pref.len()] == b'/' {
+            if best.map_or(true, |(_, l)| pref.len() > l) {
+                best = Some((m, pref.len()));
+            }
+        }
+    }
+    let Some((m, plen)) = best else { return Err(NsError::Unsupported) };
+    let sub: &[u8] = if path.len() == plen { b"/" } else { &path[plen..] };
+    if sub.len() > host_aurorafs::namespace::PATH_CAPACITY {
+        return Err(NsError::TooLong);
+    }
+    let mut out = [0u8; 256];
+    out[..sub.len()].copy_from_slice(sub);
+    Ok((m.port, out, sub.len()))
+}
+
+/// 命名空间 `*at` 后端统一执行入口（`op_code`：1=mkdir, 2=rename, 3=unlink, 4=truncate）。
+/// 两个路径参数均先验证落在**同一个 Aurora 挂载**上；跨后端或跨挂载 rename 返回 `CrossDevice`。
+#[cfg(feature = "aurorafs-rw")]
+pub fn aurora_ns_vfs_op(
+    op_code: u8,
+    path1: &[u8],
+    path2: &[u8],
+    num: u64,
+) -> Result<u64, crate::filesystem::aurorafs::NsError> {
+    use crate::filesystem::aurorafs::{self, NsError};
+    let Ok(s1) = core::str::from_utf8(path1) else { return Err(NsError::BadPath) };
+    let (port1, sub1, l1) = aurora_sub_of_vfs_path(path1)?;
+    let sub1_str = core::str::from_utf8(&sub1[..l1]).map_err(|_| NsError::BadPath)?;
+    let disk = crate::filesystem::vfs::AhciDisk { port: port1 };
+
+    let op = match op_code {
+        1 => aurorafs::NsOp::Mkdir(sub1_str),
+        2 => {
+            let (port2, sub2, l2) = aurora_sub_of_vfs_path(path2).map_err(|e| {
+                if e == NsError::Unsupported { NsError::CrossDevice } else { e }
+            })?;
+            if port2 != port1 {
+                return Err(NsError::CrossDevice);
+            }
+            let sub2_str = core::str::from_utf8(&sub2[..l2]).map_err(|_| NsError::BadPath)?;
+            aurorafs::NsOp::Rename(sub1_str, sub2_str)
+        }
+        3 => aurorafs::NsOp::Unlink(sub1_str),
+        4 => aurorafs::NsOp::Truncate(sub1_str, num),
+        _ => return Err(NsError::BadPath),
+    };
+    let _ = s1;
+
+    let res = super::aurorafs_writebuf::with_txn_lock(|_| aurorafs::ns_apply(&disk, op));
+    match res {
+        Ok(v) => {
+            // 命名空间变更成功落盘后清除该路径旧脏缓存（防已删/改名/截断的文件被旧脏缓存复活）
+            match op_code {
+                1 | 3 | 4 => super::aurorafs_writebuf::drop_entry(port1, sub1_str.as_bytes()),
+                2 => {
+                    super::aurorafs_writebuf::drop_entry(port1, &sub1[..l1]);
+                    if let Ok((_p2, sp2, l2)) = aurora_sub_of_vfs_path(path2) {
+                        super::aurorafs_writebuf::drop_entry(port1, &sp2[..l2]);
+                    }
+                }
+                _ => {}
+            }
+            Ok(v)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// ADR-885：供 98 号 fsync 调用的共享缓存落盘入口（`aurorafs-rw` 档实装）。
 #[cfg(feature = "aurorafs-rw")]
 pub fn fsync_aurora_path(port: u8, path: &[u8]) -> bool {
     crate::filesystem::aurorafs::fsync_cached_file(port, path)

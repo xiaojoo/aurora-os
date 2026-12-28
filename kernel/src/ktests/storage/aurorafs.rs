@@ -1454,7 +1454,94 @@ fn t_aurorafs_user_write() -> bool {
     // 不是 -5。check() 的权限位不满足走的是 Denied。
     let ro_ok = ro_write == crate::user::E_DENIED;
 
-    let ok = one && two_ok && no_partial && big_ok && fault_ok && ro_ok;
+    // ==================== ADR-885（S1.2）：`*at` 命名空间 syscall 判据（真实分派表） ====================
+    let ns_at_ok = (|| -> bool {
+        let call4 = |fr: &mut crate::arch::x86_64::trap::TrapFrame, nr: u64, a1: u64, a2: u64, a3: u64, a4: u64| -> u64 {
+            fr.r10 = a4;
+            let r = crate::ktests::common::call(fr, nr, a1, a2, a3);
+            fr.r10 = 0;
+            r
+        };
+        let p_dir = b"/aurora/ATDIRX";
+        let p_f1 = b"/aurora/ATDIRX/ATF1.TXT";
+        let p_ren = b"/aurora/ATDIRX/ATREN.TXT";
+        let fdcwd = (-100i64) as u64;
+        // 1) mkdirat 正向与重复 E_EXISTS
+        let _ = crate::ktests::common::put_user(va.0, 0, p_dir);
+        let m_ok = crate::ktests::common::call(&mut fr, crate::user::SYS_MKDIRAT, fdcwd, va.0, p_dir.len() as u64);
+        let m_dup = crate::ktests::common::call(&mut fr, crate::user::SYS_MKDIRAT, fdcwd, va.0, p_dir.len() as u64);
+        let mkdir_ok = m_ok == 0 && m_dup == crate::user::E_EXISTS;
+
+        // 2) openat 写打开新文件（不 close 即可 fsync 落盘）+ 目录句柄 dirfd 相对路径 openat 读
+        let _ = crate::ktests::common::put_user(va.0, 0, p_f1);
+        let hf = call4(&mut fr, crate::user::SYS_OPENAT, fdcwd, va.0, p_f1.len() as u64, 1);
+        let content = b"hello-at";
+        let _ = crate::ktests::common::put_user(va.0, BUF_OFF, content);
+        let wf = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, hf, va.0 + BUF_OFF as u64, content.len() as u64);
+        let fsf = crate::ktests::common::call(&mut fr, crate::user::SYS_FSYNC, hf, 0, 0);
+        if (hf as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hf, 0, 0); }
+        // 目录句柄打开目录
+        let _ = crate::ktests::common::put_user(va.0, 0, p_dir);
+        let hd = crate::ktests::common::call(&mut fr, crate::user::SYS_OPENAT, fdcwd, va.0, p_dir.len() as u64) ;
+        // 上一行 flags 在 r10（已被 call4 复位为 0，此处直接 call 默认 r10=0）
+        let relname = b"ATF1.TXT";
+        let _ = crate::ktests::common::put_user(va.0, 0, relname);
+        let hr_rel = if (hd as i64) > 0 {
+            call4(&mut fr, crate::user::SYS_OPENAT, hd, va.0, relname.len() as u64, 0)
+        } else { u64::MAX };
+        let mut rbuf = [0u8; 16];
+        let nr = if (hr_rel as i64) > 0 {
+            crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hr_rel, va.0 + BUF_OFF as u64, 16)
+        } else { 0 };
+        let gr = crate::ktests::common::get_user(va.0, BUF_OFF, &mut rbuf);
+        if (hr_rel as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hr_rel, 0, 0); }
+        if (hd as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hd, 0, 0); }
+        let openat_dirfd_ok = (hf as i64) > 0 && wf == 8 && fsf == 0 && nr == 8 && gr && &rbuf[..8] == content;
+
+        // 3) renameat 正向与跨后端 EXDEV 拒绝
+        let _ = crate::ktests::common::put_user(va.0, 0, p_f1);
+        let _ = crate::ktests::common::put_user(va.0, 256, p_ren);
+        fr.r10 = fdcwd;
+        fr.r8 = va.0 + 256;
+        fr.r9 = p_ren.len() as u64;
+        let rn = crate::ktests::common::call(&mut fr, crate::user::SYS_RENAMEAT, fdcwd, va.0, p_f1.len() as u64);
+        fr.r10 = 0; fr.r8 = 0; fr.r9 = 0;
+        let _ = crate::ktests::common::put_user(va.0, 0, p_ren);
+        let hr2 = call4(&mut fr, crate::user::SYS_OPENAT, fdcwd, va.0, p_ren.len() as u64, 0);
+        let n2 = if (hr2 as i64) > 0 { crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hr2, va.0 + BUF_OFF as u64, 16) } else { 0 };
+        if (hr2 as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hr2, 0, 0); }
+        let rename_ok = rn == 0 && n2 == 8;
+        let _ = crate::ktests::common::put_user(va.0, 0, p_ren);
+        let _ = crate::ktests::common::put_user(va.0, 256, b"/w/SHOULD_NOT.TXT");
+        fr.r10 = fdcwd; fr.r8 = va.0 + 256; fr.r9 = 18;
+        let rx = crate::ktests::common::call(&mut fr, crate::user::SYS_RENAMEAT, fdcwd, va.0, p_ren.len() as u64);
+        fr.r10 = 0; fr.r8 = 0; fr.r9 = 0;
+        let cross_ok = rx == crate::user::E_CROSS_DEV;
+
+        // 4) truncate 缩短到 3 字节后读前 10 只回 3 字节 "hel"
+        let _ = crate::ktests::common::put_user(va.0, 0, p_ren);
+        let tr = crate::ktests::common::call(&mut fr, crate::user::SYS_TRUNCATE, va.0, p_ren.len() as u64, 3);
+        let hr3 = call4(&mut fr, crate::user::SYS_OPENAT, fdcwd, va.0, p_ren.len() as u64, 0);
+        let n3t = if (hr3 as i64) > 0 { crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hr3, va.0 + BUF_OFF as u64, 10) } else { 0 };
+        let mut r3b = [0u8; 16];
+        let _ = crate::ktests::common::get_user(va.0, BUF_OFF, &mut r3b);
+        if (hr3 as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hr3, 0, 0); }
+        let trunc_ok = tr == 0 && n3t == 3 && &r3b[..3] == b"hel";
+
+        // 清理测试条目（墓碑标记），保持后续用例环境干净
+        let _ = crate::ktests::common::put_user(va.0, 0, p_ren);
+        let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_UNLINKAT, fdcwd, va.0, p_ren.len() as u64);
+        let _ = crate::ktests::common::put_user(va.0, 0, p_dir);
+        let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_UNLINKAT, fdcwd, va.0, p_dir.len() as u64);
+
+        crate::log_info!(
+            "aurorafs-*at: mkdir={} openat_dirfd={} rename={} cross_exdev={} truncate={}",
+            mkdir_ok, openat_dirfd_ok, rename_ok, cross_ok, trunc_ok
+        );
+        mkdir_ok && openat_dirfd_ok && rename_ok && cross_ok && trunc_ok
+    })();
+    fr.r10 = 0; fr.r8 = 0; fr.r9 = 0;
+    let ok = one && two_ok && no_partial && big_ok && fault_ok && ro_ok && ns_at_ok;
     crate::log_info!(
         "aurorafs-userwrite: ①写入读回={} ②两段顺序={} ③超限={:#x}且占位={} ④坏指针={:#x}且占位={} ⑤只读拒={:#x} ⇒ {}",
         one, two_ok, too_long, n3, fault, n4, ro_write, ok
