@@ -757,6 +757,13 @@ def main() -> int:
         "src/thread/x86_64/syscall_cp.s": port_syscall_cp_asm,
         "Makefile": port_makefile,
     }
+    # ADR-893 S2.5c：动态模式跳过静态专用补丁——crt_arch/crt1（静态 exe 入口，动态用
+    # rcrt1+ld.so dlstart）、pthread_arch/init_tls（静态单进程去 TLS/arch_prctl；动态
+    # ld.so 须保留上游 FS-based TLS 与 arch_prctl→120）。
+    if os.environ.get("AURORA_MUSL_DYNAMIC") == "1":
+        for k in ("arch/x86_64/crt_arch.h", "crt/crt1.c",
+                  "arch/x86_64/pthread_arch.h", "src/env/__init_tls.c"):
+            transformers.pop(k, None)
 
     entries = []
     for index, (relative, transform) in enumerate(transformers.items(), 1):

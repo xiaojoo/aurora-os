@@ -1473,6 +1473,38 @@ def ensure_aurorafs_pid1_image() -> list[str]:
     return []
 
 
+def ensure_musl_dyn_image() -> list[str]:
+    """ADR-893 S2.5c：真实 musl 动态 hello 端到端卷（muslprobe + hello_dyn + libc.so + ld-musl）。"""
+    dyn = BUILD / "s5-dyn"
+    hello = dyn / "hello_dyn.elf"
+    libc = dyn / "src" / "musl-1.2.5-aurora" / "lib" / "libc.so"
+    ldmusl = dyn / "ld-musl-x86_64.so.1"
+    for p in (hello, libc, ldmusl):
+        if not p.is_file():
+            return [f"musl 动态产物缺 {p}（先跑 tools/s5/build_dyn.sh）"]
+    target_dir = BUILD / "dynprobe-cargo-target"
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", "aurora-user-init", "--bin", "muslprobe", "--features", "dynprobe-bin"],
+        cwd=str(ROOT), env={**env(), "CARGO_TARGET_DIR": str(target_dir), "RUSTFLAGS": SHELL_RUSTFLAGS},
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode != 0:
+        return ["muslprobe 构建失败：" + (r.stdout + r.stderr)[-2000:]]
+    built = target_dir / TARGET / "debug" / "muslprobe"
+    if not built.is_file():
+        return ["muslprobe 产物不存在"]
+    if sh([str(CARGO), "run", "-q", "-p", "host-aurorafs", "--example", "mkfs", "--", str(AURORA_IMG),
+           "--add", str(built), "/sbin/muslprobe.elf",
+           "--add", str(hello), "/hello_dyn.elf",
+           "--add", str(libc), "/lib/libc.so",
+           "--add", str(ldmusl), "/lib/ld-musl-x86_64.so.1"]) != 0:
+        return ["musl 动态 mkfs 退出非零"]
+    if sh([sys.executable, str(AURORA_VERIFY), str(AURORA_IMG), "--allow-extra"]) != 0:
+        return ["AuroraFS musl 动态卷 Python 独立校验失败"]
+    print("AuroraFS musl 动态根卷预置：/sbin/muslprobe.elf /hello_dyn.elf /lib/libc.so /lib/ld-musl-x86_64.so.1")
+    return []
+
+
 def ensure_dynlink_image() -> list[str]:
     """ADR-893（S2.5a）：dynprobe + 合成动态夹具（MAIN.DYN/INTERP.STUB）预置进 AuroraFS 根卷。"""
     target_dir = BUILD / "dynprobe-cargo-target"
@@ -1505,6 +1537,8 @@ def ensure_dynlink_image() -> list[str]:
 def ensure_aurorafs_image() -> list[str]:
     """用 Rust mkfs 生成产品卷，再由 Python 独立解码/校验同一份字节。"""
     extra = os.environ.get("AURORA_EXTRA_CMDLINE", "")
+    if "rootfstype=aurorafs" in extra and "init=/sbin/muslprobe.elf" in extra:
+        return ensure_musl_dyn_image()
     if "rootfstype=aurorafs" in extra and "init=/sbin/dynprobe.elf" in extra:
         return ensure_dynlink_image()
     if "rootfstype=aurorafs" in extra and "init=" in extra:

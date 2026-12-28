@@ -10,6 +10,7 @@ NDK="${AURORA_NDK:-/root/android-ndk-r26b}"
 PRE="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
 CC="$PRE/bin/clang --target=x86_64-linux-musl"
 export SOURCE_DATE_EPOCH=0 LC_ALL=C PYTHONIOENCODING=utf-8 PYTHONUTF8=1
+export AURORA_MUSL_DYNAMIC=1
 mkdir -p "$WORK" "$CACHE"
 cp "$SRC/port_musl.py" "$SRC/ar_chunked.py" "$WORK/"
 printf '%s  %s\n' a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 musl-1.2.5.tar.gz | (cd "$CACHE" && sha256sum -c -)

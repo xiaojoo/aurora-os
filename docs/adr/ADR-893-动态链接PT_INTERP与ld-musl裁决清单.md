@@ -105,3 +105,14 @@ PIE 主程序（D8）；多对象签名清单（D5 子 ADR）；dlopen/dlsym 运
 2. 验证：check 56/56；dynlink PASS(33) 213/213（t_arch_prctl 往返＋负样本）；verify_dynlink PASS（DYNLINK-E2E-OK＋DYNLINK-NA-OK）；M1 AT_BASE 错/M2 丢 lead/M3 地址闸放开各红，还原复绿；五档零回归全 PASS（proc-dev 一格计时偶发重跑绿）。
 3. 棘轮 sched→arch 562→577；SYS 计数 109→110；source-manifest 更新 port_musl/build_dyn（LF 归一哈希）；号表 110 条。
 4. S2.5c 待做：动态 hello 链接需 __aurora_start glue（port_musl:196）＋shlib-undefined 处理；真实 musl 动态 hello 端到端；GETRANDOM/FUTEX 接内核能力。
+
+> AI生成
+
+
+## 八、S2.5c 勘察结论：阻塞于内核 mmap 能力缺口（2026-12-28）
+
+已备：port_musl 动态模式（AURORA_MUSL_DYNAMIC=1 跳过静态专用 crt/pthread/init_tls 补丁，保留上游 FS-based TLS 与 arch_prctl→120）；build_dyn.sh 成功构建 shared libc.so/ld-musl（689KB ET_DYN）并链接 hello_dyn.elf（PIE，PT_INTERP=/lib/ld-musl-x86_64.so.1，DT_NEEDED=libc.so）；muslprobe 探针＋verify_musl_dyn.py＋ensure_musl_dyn_image 卷预置（/hello_dyn.elf /lib/libc.so /lib/ld-musl-x86_64.so.1）。
+
+实测：rt 装载 hello_dyn 成功，ld-musl 开始执行但在用户态重定位/映射时 #PF（err=0x14/0x15 取指不存在/保护错）。根因：**Aurora sys_mmap(64) 不支持 ld.so 必需的三项能力**——① 文件背映射（从 fd 映射 libc.so 段；port_mmap 对 fd!=-1 回 ENOSYS）；② PROT_EXEC（sys_mmap 对 prot bit1 直接 E_DENIED，W^X 拒匿名 X）；③ MAP_FIXED/指定 VA（sys_mmap 只接受 hint=0，非 0 回 E_NOT_SUPPORTED）。静态端口经 rt VMO 映射绕过全部三项；动态 ld.so 须在用户态自映射，缺一不可。
+
+**结论**：S2.5c 端到端阻塞于内核 mmap 扩展，须另立子 ADR 裁决：文件背 mmap ABI（fd/off/flags）、可执行文件映射的 W^X 策略（文件背 X 与匿名 X 区分）、MAP_FIXED/指定 VA、mprotect PROT_EXEC。这是独立的内核能力面，非 glue 可解。muslprobe/verify_musl_dyn/dynamic 端口模式作为 S2.5c 预备基础设施保留（未提交为已完成）。
