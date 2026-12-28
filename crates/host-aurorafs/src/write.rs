@@ -263,6 +263,7 @@ pub struct Executed {
 /// `PublishRoot` 之后失败，新 root 已生效，只是 flush 没做完（下次挂载会看到它）。
 ///
 /// 返回 `Executed.steps_done` 而不是 bool：**「走到第几步」比「成没成」更能定位问题**。
+#[allow(clippy::too_many_arguments)]
 pub fn execute<S, A>(
     store: &S,
     allocator: &mut A,
@@ -277,6 +278,8 @@ pub fn execute<S, A>(
     // 执行者拿不到它；而 `AllocatorRecord` 只是一个快照。让调用方在每次分配后刷新它，
     // 执行者只负责在 `PublishRoot` 那一刻**原子发布**它。
     alloc_record: crate::alloc::AllocatorRecord,
+    // 调用方当前 manifest 的 entry_count（B+ 树键总数，含墓碑键；与 Namespace::scan 口径一致）。
+    entry_count: u64,
 ) -> Result<Executed, ExecError<S::Error>>
 where
     S: crate::DataStore,
@@ -293,11 +296,8 @@ where
     // 整次写入的世代标记：在 `WriteData` 里固定，`PublishRoot` 用它做 `root_generation`。
     let mut pinned_generation = 0u64;
     let mut manifest_payload = [0u8; SLOT_BYTES];
-    // 条目数：新建 +1，覆盖不变。第一版没有这个变量，manifest 的 entry_count 永远是 0。
-    let entry_count = match lookup(req.path) {
-        Some(_) => 0u64, // 覆盖：条目数不变，由调用方从旧 manifest 继承（见下）
-        None => 1u64,    // 新建：+1
-    };
+    // ADR-888：继承调用方 manifest.entry_count；在 WriteNode 按旧树是否已有该键精确加 0/1（墓碑键已存在不加）。
+    let mut next_entry_count = entry_count;
 
     for (idx, step) in WRITE_STEPS.iter().enumerate() {
         match step {
@@ -408,6 +408,15 @@ where
                 } else {
                     BTree::open(store, allocator, root_lba).map_err(|_| ExecError::BTreeOpen)?
                 };
+                // 先查插入前旧树：键已存在（含墓碑值 TOMBSTONE=0）则键格数不变，否则 +1。
+                let key_existed = bt.lookup(key).map_err(|e| ExecError::BTreeInsert(match e {
+                    crate::btree::BTreeError::Format(_) => "格式",
+                    crate::btree::BTreeError::Store(_) => "存储",
+                    crate::btree::BTreeError::Allocate(_) => "分配",
+                }))?.is_some();
+                next_entry_count = entry_count
+                    .checked_add(if key_existed { 0 } else { 1 })
+                    .ok_or(ExecError::ManifestWrite)?;
                 bt.insert(key, inode_lba).map_err(|e| ExecError::BTreeInsert(match e {
                     crate::btree::BTreeError::Format(_) => "格式",
                     crate::btree::BTreeError::Store(_) => "存储",
@@ -437,7 +446,7 @@ where
                 // 用的 generation 与发布时不一致，发布被拒。
                 let manifest = crate::namespace::RootManifest {
                     btree_root_lba: *root,
-                    entry_count: entry_count,
+                    entry_count: next_entry_count,
                 };
                 manifest_payload = crate::namespace::encode_manifest(&manifest)
                     .map_err(|_| ExecError::ManifestWrite)?;
@@ -1219,7 +1228,7 @@ mod exec_tests {
         let rec_seed = rec_for(&txn_m);
         execute(&disk, &mut alloc_m, &mut root_m, &mut txn_m, &wreq_s, |p| {
             if p == b"/" { Some(slash_root) } else { None }
-        }, 1, rec_seed).expect("seed /seed");
+        }, 1, rec_seed, 0).expect("seed /seed");
         let count_before = 1u64;
         let rec_mk = rec_for(&txn_m);
 
@@ -1251,7 +1260,7 @@ mod exec_tests {
         let rec_seed = rec_for(&txn_m);
         execute(&disk, &mut alloc, &mut root_m, &mut txn_m, &wreq_s, |p| {
             if p == b"/" { Some(slash_root) } else { None }
-        }, 1, rec_seed).expect("seed /seed");
+        }, 1, rec_seed, 0).expect("seed /seed");
         let rec = rec_for(&txn_m);
         let file_inode = InodeRecord { kind: EntryKind::File, path: [0u8; PATH_FIELD_BYTES], path_len: 5, data_lba: 20, size_bytes: 4 };
 
@@ -1358,7 +1367,7 @@ mod exec_tests {
             rec.slot = match txn.root.slot { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
             execute(disk, &mut alloc, &mut root, &mut txn, &req, |p| {
                 if p == b"/" { Some(slash_root) } else { None }
-            }, 1, rec).unwrap_or_else(|e| panic!("execute write {} failed: {:?}", idx, e));
+            }, 1, rec, written_cnt as u64).unwrap_or_else(|e| panic!("execute write {} failed: {:?}", idx, e));
             written_cnt += 1;
 
             let sb = txn.root.superblock.clone();
@@ -1404,7 +1413,7 @@ mod exec_tests {
         let mut root = 0u64;
         let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"hello aurora", expect_inode: 0 };
-        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 7, record_with(5))
+        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 7, record_with(5), 0)
             .expect("执行成功");
         assert_eq!(out.steps_done, WRITE_STEPS.len(), "必须走完全部步骤");
         // 两次 flush：发布前 + 发布后
@@ -1442,7 +1451,7 @@ mod exec_tests {
         let mut txn = initial_txn();
         let payload = b"roundtrip payload";
         let req = WriteRequest { path: b"/a/x", data: payload, expect_inode: 0 };
-        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 9, record_with(5))
+        let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 9, record_with(5), 0)
             .expect("执行成功");
         let hdr_slot = disk.slots.borrow()[out.data_lba as usize % 16];
         let hdr = decode_header(&hdr_slot).expect("数据头可解码");
@@ -1468,7 +1477,7 @@ mod exec_tests {
         let mut root = 0u64;
         let mut txn = initial_txn();
         let req = WriteRequest { path: b"/nope/x", data: b"hi", expect_inode: 0 };
-        let err = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |_| None, 1, record_with(5)).unwrap_err();
+        let err = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |_| None, 1, record_with(5), 0).unwrap_err();
         assert_eq!(err, ExecError::Check(WriteError::NoParent));
         assert_eq!(*disk.n_writes.borrow(), 0, "校验失败时不许写盘");
         assert_eq!(*disk.flushes.borrow(), 0, "校验失败时不许 flush");
@@ -1483,7 +1492,7 @@ mod exec_tests {
         let mut root = 0u64;
         let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"hi", expect_inode: 0 };
-        let err = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5))
+        let err = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5), 0)
             .unwrap_err();
         assert!(matches!(err, ExecError::AllocData), "实得 {err:?}");
         // 耗尽发生在第一步分配，盘上一个字节都不该写
@@ -1500,7 +1509,7 @@ mod exec_tests {
         let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"visible?", expect_inode: 0 };
         let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 3, record_with(5))
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 3, record_with(5), 0)
             .expect("执行成功");
 
         assert_ne!(root, 0, "插入后根必须非 0");
@@ -1541,7 +1550,7 @@ mod exec_tests {
                 ..record_with(5)
             };
             let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
-                |p| if p == b"/a" { Some(root_dir()) } else { None }, 4, rec)
+                |p| if p == b"/a" { Some(root_dir()) } else { None }, 4, rec, i as u64)
                 .expect("执行成功");
             inodes[i] = out.inode_lba;
         }
@@ -1560,7 +1569,7 @@ mod exec_tests {
         let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"persist", expect_inode: 0 };
         let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 5, record_with(5))
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 5, record_with(5), 0)
             .expect("执行成功");
 
         // 「重启」：完全从盘上重新选槽，不碰内存里的 txn/root
@@ -1601,7 +1610,7 @@ mod exec_tests {
         let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"d", expect_inode: 0 };
         execute(&disk, &mut alloc, &mut root, &mut txn, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5))
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5), 0)
             .expect("执行成功");
 
         // 「重启」：完全从盘上重新读事务，不碰内存里的 txn
@@ -1629,7 +1638,7 @@ mod exec_tests {
         let req = WriteRequest { path: b"/a/x", data: b"d", expect_inode: 0 };
         let rec = crate::alloc::AllocatorRecord { slot: crate::Slot::B, generation: 7, used: 5, bitmap: record_with(5).bitmap };
         let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, rec);
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, rec, 0);
         assert!(out.is_ok(), "generation=7 的合法记录必须能发布，实得 {out:?}");
         assert_eq!(txn.root.superblock.root_generation, 7, "root_generation 必须等于记录的 generation");
         assert_eq!(txn.allocator.generation, 7);
@@ -1645,7 +1654,7 @@ mod exec_tests {
         let before = txn.root.slot;
         let req = WriteRequest { path: b"/a/x", data: b"d", expect_inode: 0 };
         execute(&disk, &mut alloc, &mut root, &mut txn, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5))
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5), 0)
             .expect("执行成功");
         assert_ne!(txn.root.slot, before, "发布必须切到**另一个**槽");
         // 旧槽内容仍在（初始全零，但仍可解码失败而不 panic）
@@ -1713,7 +1722,7 @@ mod exec_tests {
         let mut txn = initial_txn();
         let req = WriteRequest { path: b"/a/x", data: b"d", expect_inode: 0 };
         let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req,
-            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5));
+            |p| if p == b"/a" { Some(root_dir()) } else { None }, 1, record_with(5), 0);
         assert!(out.is_ok(), "发布必须用 record_for_publish 才对得上槽位，实得 {out:?}");
         assert_eq!(txn.root.slot, crate::Slot::B, "发布后根槽必须换到 B");
     }
@@ -1753,7 +1762,7 @@ mod exec_tests {
         let rec0 = rec_for(&txn);
         let out = execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| {
             if p == b"/a" { Some(root_dir()) } else { None }
-        }, 7, rec0)
+        }, 7, rec0, 0)
         .expect("write ok");
         assert!(out.inode_lba != 0);
         // 写完之后能查到
@@ -1799,7 +1808,7 @@ mod exec_tests {
         let req = WriteRequest { path: b"/a/x", data: b"hi", expect_inode: 0 };
         execute(&disk, &mut alloc, &mut root, &mut txn, &req, |p| {
             if p == b"/a" { Some(root_dir()) } else { None }
-        }, 7, record_with(5))
+        }, 7, record_with(5), 0)
         .expect("write");
         let rec3 = rec_for(&txn);
         execute_unlink(&disk, &mut alloc, &mut root, &mut txn, b"/a/x", 7, rec3, 1)
@@ -1822,7 +1831,7 @@ mod exec_tests {
         let rec0 = rec_for(&txn);
         let out = execute(disk, &mut alloc, &mut root, &mut txn, &req, |p| {
             if p == b"/a" { Some(root_dir()) } else { None }
-        }, 7, rec0)
+        }, 7, rec0, 0)
         .expect("write ok");
         (root, out.inode_lba, txn)
     }
@@ -1934,6 +1943,134 @@ mod exec_tests {
         let rec = rec_for(&txn);
         let got = execute_truncate(&disk, &mut alloc, &mut root, &mut txn, b"/a/zz", 1, 7, 7, rec, 1);
         assert_eq!(got.unwrap_err(), ExecError::Check(WriteError::NotFound));
+    }
+
+
+    /// **ADR-888**：`execute` 继承 `manifest.entry_count`，并与 `Namespace::scan` 计数严格一致。
+    /// 覆盖：新建 `/x` → 新建 `/y` → 覆盖 `/x` → unlink `/y`（墓碑仍占键格）→ 同名重建墓碑 `/y`（键数不变）。
+    #[test]
+    fn write_execute_inherits_manifest_entry_count_and_scans() {
+        // 独立 1024 扇区线性数据区 + 分离的 A/B superblock / record 槽（不用 MemDisk 的 lba % 16 回绕）。
+        struct LinearStore {
+            data: RefCell<[[u8; SLOT_BYTES]; 256]>,
+            slots: RefCell<[[u8; SLOT_BYTES]; 2]>,
+            records: RefCell<[[u8; SLOT_BYTES]; 2]>,
+        }
+        impl crate::BlockData for LinearStore {
+            type Error = Never;
+            fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Never> {
+                let s = &self.data.borrow()[lba as usize];
+                let n = bytes.len().min(SLOT_BYTES);
+                bytes[..n].copy_from_slice(&s[..n]);
+                Ok(())
+            }
+            fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Never> {
+                let n = bytes.len().min(SLOT_BYTES);
+                self.data.borrow_mut()[lba as usize][..n].copy_from_slice(&bytes[..n]);
+                Ok(())
+            }
+        }
+        impl Store for LinearStore {
+            fn read_slot(&self, slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+                Ok(self.slots.borrow()[match slot { crate::Slot::A => 0, crate::Slot::B => 1 }])
+            }
+            fn write_slot(&self, slot: crate::Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+                self.slots.borrow_mut()[match slot { crate::Slot::A => 0, crate::Slot::B => 1 }].copy_from_slice(bytes);
+                Ok(())
+            }
+            fn flush(&self) -> Result<(), Never> { Ok(()) }
+        }
+        impl crate::RecordStore for LinearStore {
+            fn read_record_slot(&self, slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+                Ok(self.records.borrow()[match slot { crate::Slot::A => 0, crate::Slot::B => 1 }])
+            }
+            fn write_record_slot(&self, slot: crate::Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+                self.records.borrow_mut()[match slot { crate::Slot::A => 0, crate::Slot::B => 1 }].copy_from_slice(bytes);
+                Ok(())
+            }
+        }
+        impl crate::DataStore for LinearStore {}
+
+        fn read_ns(disk: &LinearStore, expect_x_size: Option<u64>) -> (u64, usize) {
+            let r = crate::read_latest(disk).expect("read latest");
+            let ns = crate::namespace::Namespace::mount(disk, r.superblock.root_lba, r.superblock.root_generation)
+                .expect("mount namespace");
+            let mut live = 0usize;
+            ns.scan(|_| { live += 1; true }).expect("scan 必须返回 Ok（count == entry_count）");
+            if let Some(sz) = expect_x_size {
+                assert_eq!(ns.lookup(b"/x").unwrap().unwrap().size_bytes, sz);
+            }
+            (ns.entry_count(), live)
+        }
+        fn cur_ec(disk: &LinearStore) -> u64 {
+            let Ok(r) = crate::read_latest(disk) else { return 0 };
+            let ns = crate::namespace::Namespace::mount(disk, r.superblock.root_lba, r.superblock.root_generation)
+                .expect("mount for ec");
+            ns.entry_count()
+        }
+        let disk = LinearStore {
+            data: RefCell::new([[0u8; SLOT_BYTES]; 256]),
+            slots: RefCell::new([[0u8; SLOT_BYTES]; 2]),
+            records: RefCell::new([[0u8; SLOT_BYTES]; 2]),
+        };
+        let lookup_now = |p: &[u8]| -> Option<InodeRecord> {
+            if p == b"/" {
+                return Some(root_dir());
+            }
+            let r = crate::read_latest(&disk).ok()?;
+            let ns = crate::namespace::Namespace::mount(&disk, r.superblock.root_lba, r.superblock.root_generation).ok()?;
+            ns.lookup(p).ok().flatten()
+        };
+
+        let mut alloc = SeqAlloc { next: 32, limit: 240 };
+        let mut root = 0u64;
+        let mut txn = initial_txn();
+
+        // 1. 新建 /x：键数 0 -> 1
+        let rec1 = rec_for(&txn);
+        execute(&disk, &mut alloc, &mut root, &mut txn,
+            &WriteRequest { path: b"/x", data: b"one", expect_inode: 0 },
+            lookup_now, 1, rec1, cur_ec(&disk)).expect("write /x");
+        {
+            let (ec, live) = read_ns(&disk, None);
+            assert_eq!((ec, live), (1, 1), "写 /x 后 manifest.entry_count 必须为 1");
+        }
+
+        // 2. 新建 /y：必须继承 1 -> 2（旧 bug 在这里把 manifest 写成 1，scan 立即报 EntryCount）
+        let rec2 = rec_for(&txn);
+        execute(&disk, &mut alloc, &mut root, &mut txn,
+            &WriteRequest { path: b"/y", data: b"two", expect_inode: 0 },
+            lookup_now, 1, rec2, cur_ec(&disk)).expect("write /y");
+        {
+            let (ec, live) = read_ns(&disk, None);
+            assert_eq!((ec, live), (2, 2), "写 /y 后 manifest.entry_count 必须为 2（继承旧 1 + 新 1）");
+        }
+
+        // 3. 覆盖 /x：键数保持 2
+        let x_lba = lookup_now(b"/x").expect("/x exists").data_lba;
+        let rec3 = rec_for(&txn);
+        execute(&disk, &mut alloc, &mut root, &mut txn,
+            &WriteRequest { path: b"/x", data: b"updated-payload", expect_inode: x_lba },
+            lookup_now, 1, rec3, cur_ec(&disk)).expect("overwrite /x");
+        {
+            let (ec, live) = read_ns(&disk, Some(b"updated-payload".len() as u64));
+            assert_eq!((ec, live), (2, 2), "覆盖已有条目不得增加 manifest.entry_count");
+        }
+
+        // 4. unlink /y：墓碑仍是键，键数保持 2
+        let rec4 = rec_for(&txn);
+        execute_unlink(&disk, &mut alloc, &mut root, &mut txn, b"/y", 1, rec4, cur_ec(&disk)).expect("unlink /y");
+        assert_eq!(read_ns(&disk, None), (2, 1), "unlink 后墓碑仍计入 entry_count");
+
+        // 5. 对墓碑路径同名重建：B+ 树已有该键（值是墓碑），键格数不变，entry_count 仍为 2
+        let rec5 = rec_for(&txn);
+        execute(&disk, &mut alloc, &mut root, &mut txn,
+            &WriteRequest { path: b"/y", data: b"reborn", expect_inode: 0 },
+            lookup_now, 1, rec5, cur_ec(&disk)).expect("recreate /y over tombstone");
+        {
+            let (ec, live) = read_ns(&disk, None);
+            assert_eq!((ec, live), (2, 2), "墓碑同名重建后树键数仍为 2、活条目为 2，且 scan 对账通过");
+        }
     }
 
 }
@@ -2207,5 +2344,6 @@ mod tests {
         });
         assert_eq!(got, Ok(()), "4097 字节必须能通过（旧的 4096 界已抬到 1 MiB）");
     }
+
 
 }

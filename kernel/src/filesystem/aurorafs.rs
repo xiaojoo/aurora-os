@@ -327,7 +327,7 @@ const _: () = assert!(host_aurorafs::alloc::RECORD_BYTES <= SECTOR_BYTES);
 
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub const PORT: u8 = 2;
-#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+#[cfg(feature = "aurorafs-rw")]
 /// 分配器管理的块数。ADR-887：`AURORAAL` v2 32×u64 位图覆盖 LBA 0..2047（与 mkfs 镜像 2048 扇区一致）。
 const ALLOC_BLOCKS: usize = host_aurorafs::alloc::BITMAP_BLOCKS;
 const SLOT_A: u64 = 0;
@@ -414,8 +414,8 @@ fn aurora_store(disk: &dyn Block) -> Result<BlockStore<'_>, super::vfs_ro::VfsEr
         .map_err(|_| super::vfs_ro::VfsError::Aurora)
 }
 
-/// 写事务（持 `RANK_FS_TXN(2)`）专用直读 store：绕过页缓存与异步块队列，避免在 rank 2 下触达 rank 1 门闩。
-#[cfg(feature = "aurorafs-rw")]
+/// 直读 store（绕过页缓存）：写事务（持 `RANK_FS_TXN(2)`）避免触达 rank 1 门闩；`open` 读路径（含 ro）同样用它保证读到盘上最新字节（如「损坏原子」判据）。
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 fn aurora_store_rw(disk: &dyn Block) -> Result<BlockStore<'_>, super::vfs_ro::VfsError> {
     aurora_store(disk).map(|s| s.direct())
 }
@@ -839,6 +839,7 @@ pub fn write_file_ex(
         lookup,
         txn_generation,
         record_after,
+        manifest.entry_count,
     );
     if let Err(ref e) = result {
         crate::log_info!("aurorafs-write: execute 失败 {:?}", e);
@@ -1105,6 +1106,7 @@ pub fn t_aurorafs_product_write() -> bool {
 
 // ===================== ADR-885：共享写缓存与 fsync 落盘（RANK_FS_TXN = 2） =====================
 
+#[cfg(feature = "aurorafs-rw")]
 pub const WRITE_BUFFER_PATH_BYTES: usize = super::aurorafs_writebuf::PATH_BYTES;
 
 /// 读共享写缓存叠加：返回 `Ok(None)` 表示该路径尚无缓存项，调用方应回退盘读。
@@ -1130,7 +1132,6 @@ pub fn cache_file_write(port: u8, path: &[u8], pos: usize, src: &[u8], disk: &dy
 
 /// `fsync` 显式落盘：COW 事务发布共享缓存脏数据；成功才清脏缓存，失败保留全部未落盘字节。
 /// 外层 `with_txn_lock` 持 RANK_FS_TXN(2)；快照时短暂取 writebuf(18)（2→18 合法），块 I/O 发布前已放掉 18。
-#[cfg(feature = "aurorafs-rw")]
 /// ADR-885 S1.3：探测给定块视图是否为可挂载的 AuroraFS 卷（直读 superblock + 根清单校验，不碰缓存）。
 #[cfg(feature = "aurorafs-rw")]
 pub fn probe_aurorafs_volume(disk: &dyn Block) -> bool {
@@ -1141,6 +1142,7 @@ pub fn probe_aurorafs_volume(disk: &dyn Block) -> bool {
     host_aurorafs::namespace::Namespace::mount(&store, root_lba, generation).is_ok()
 }
 
+#[cfg(feature = "aurorafs-rw")]
 pub fn fsync_cached_file(port: u8, path: &[u8]) -> bool {
     let disk = super::vfs::AhciDisk { port };
     fsync_cached_file_on(&disk, port, path)
@@ -1249,6 +1251,7 @@ fn err_tag<E>(e: &host_aurorafs::write::ExecError<E>) -> &'static str {
     }
 }
 
+#[cfg(feature = "aurorafs-rw")]
 fn log_map_err<E>(e: host_aurorafs::write::ExecError<E>) -> NsError {
     let nse = map_exec_err_val(&e);
     fn map_exec_err_val<E2>(e: &host_aurorafs::write::ExecError<E2>) -> NsError { match e { host_aurorafs::write::ExecError::Check(we) => map_we(we), host_aurorafs::write::ExecError::AllocData | host_aurorafs::write::ExecError::AllocInode | host_aurorafs::write::ExecError::AllocManifest => NsError::NoSpace, _ => NsError::Io } }
@@ -1259,6 +1262,7 @@ fn log_map_err<E>(e: host_aurorafs::write::ExecError<E>) -> NsError {
     nse
 }
 
+#[cfg(feature = "aurorafs-rw")]
 pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
     let store = aurora_store_rw(disk).map_err(|_| NsError::Io)?;
     let mut txn = host_aurorafs::read_transaction(&store).map_err(|_| NsError::Io)?;

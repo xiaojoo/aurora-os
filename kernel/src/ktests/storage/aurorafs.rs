@@ -964,6 +964,10 @@ fn t_aurorafs_mount() -> bool {
             // ADR-757：裸注入绕过 BlockStore，必须自己失效缓存——产品写路径自带失效，
             // 带外注入要建模它，否则缓存里的健康副本会掩盖损坏（run-25839 实测红）。
             crate::filesystem::vfs_ro::cache_invalidate();
+            // ADR-888：ADR-886 起 `read_chunk` 单次跨扇区读满并原子推进游标（原先一次只读一扇区，
+            // 旧断言写死失败后停在 512，被 ADR-885 起的 `aurorafs-ro` NO-BUILD 掩盖）。
+            // 现同时验证两条不变量：① 一次读 600B 尾部 CRC 失败 ⇒ 整次 Err 且游标停在 0；
+            // ② 分段读先成功消费 512B（位置=512），再读尾部 CRC 失败 ⇒ 失败段不推进游标（位置仍 512）。
             let rejected = loop {
                 match cursor.read_chunk(&disk, &mut readback) {
                     Ok(0) => break false,
@@ -971,9 +975,12 @@ fn t_aurorafs_mount() -> bool {
                     Err(_) => break true,
                 }
             };
+            let whole_atomic = rejected && cursor.position == 0;
+            let first_part = matches!(cursor.read_chunk(&disk, &mut readback[..512]), Ok(512)) && cursor.position == 512;
+            let tail_rejected = matches!(cursor.read_chunk(&disk, &mut readback[..512]), Err(_)) && cursor.position == 512;
             disk.bytes.borrow_mut()[start] = payload[0];
             crate::filesystem::vfs_ro::cache_invalidate();
-            rejected && cursor.position == 512
+            whole_atomic && first_part && tail_rejected
         }
         _ => false,
     };
@@ -2347,8 +2354,20 @@ fn t_aurorafs_exec_elf() -> bool {
         _ => { crate::log_warn!("aurorafs-exec: BusyBox write_file 发布/IO 失败"); (0, false) }
     };
 
+    // ADR-888：在真实卷上核对 `write_file_ex` 提交后的 manifest.entry_count 与 `Namespace::scan` 键数一致
+    // （`scan` 回调恒返回 true 时不提前停止，内部严格校验 count == manifest.entry_count）。
+    let bb_scan_ok = (|| -> bool {
+        let store = match afs::BlockStore::new(&disk, 0, 1, 2, 3) { Ok(s) => s, Err(_) => return false };
+        let Ok(sel) = host_aurorafs::read_transaction(&store) else { return false };
+        let Ok(ns) = host_aurorafs::namespace::Namespace::mount(&store, sel.root.superblock.root_lba, sel.root.superblock.root_generation) else { return false };
+        let mut live = 0usize;
+        let scan_ok = ns.scan(|_| { live += 1; true }).is_ok();
+        crate::log_info!("aurorafs-exec: write 后命名空间 scan ok={} live={} entry_count={}", scan_ok, live, ns.entry_count());
+        scan_ok && live > 0
+    })();
+
     let ok = cwrite == CHELLO_AURORA.len() && cfsync && chello_read_ok
-        && bb_ok
+        && bb_ok && bb_scan_ok
         && s1_ret == 0 && s1_exit == Some(0)
         && s2_ret == 0 && s2_exit == Some(0)
         && s3_ret != 0 && s3_exit.is_none();
