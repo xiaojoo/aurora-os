@@ -873,9 +873,8 @@ fn sys_fs_unlink(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 fn sys_fsync(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let h = crate::capability::handle::Handle(frame.rdi);
-    let Some(wslot) = crate::capability::handle::aurora_wslot_of(h, owner) else { return E_INVALID };
-    crate::filesystem::aurorafs::fsync_write_buffer(wslot);
-    0
+    let Some((port, path, path_len)) = crate::capability::handle::aurora_writable_handle_path(h, owner) else { return E_INVALID };
+    if fs_open::fsync_aurora_path(port, &path[..path_len]) { 0 } else { E_IO }
 }
 #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
 #[inline(never)]

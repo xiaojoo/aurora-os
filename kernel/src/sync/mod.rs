@@ -44,7 +44,7 @@ impl LockRank {
     pub const fn name(self) -> &'static str {
         match self.0 {
             1 => "BLK_DRV",
-            2 => "STACK",
+            2 => "FS_TXN",
             3 => "TEST_MOD",
             4 => "GROW",
             5 => "WAITQ",
@@ -79,6 +79,10 @@ impl LockRank {
 /// 新增一把锁必须先改 `docs/architecture/lock-order.md`（§7.1 的原文要求）。
 /// 等级 1：块异步驱动门闩；必须先于驱动锁与块队列锁（ADR-259）。
 pub const RANK_BLOCK_DRIVER: LockRank = LockRank(1);
+/// 等级 2：AuroraFS COW 写事务互斥锁（`filesystem/aurorafs.rs` 的 `TXN_LOCK`，ADR-885）。
+/// 高于块驱动门闩 `RANK_BLOCK_DRIVER(1)`、严格低于 AHCI 外层限制 `rank < 4`（ADR-248），
+/// 且 `< 6` 允许持锁开中断等待块完成。串行化 `read_transaction → execute → publish` 与提交快照缓冲。
+pub const RANK_FS_TXN: LockRank = LockRank(2);
 /// 等级 4：堆增长锁（ADR-081 决策 4）。**必须低于 TIMER(6)**，这不是排版而是死锁条件：
 /// 增长要调 `mm::map`(VMM20)，而等 VMM 时若持着 rank>=6 的锁就不能开窗（开窗会让 tick 取
 /// TIMER(6) 撞锁序），于是取不到 shootdown IPI ⇒ 请求方超时升 L4（BACKLOG §204 的根因）。

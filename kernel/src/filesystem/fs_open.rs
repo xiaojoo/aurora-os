@@ -202,6 +202,12 @@ pub fn mount() -> Result<ReadOnlyFs<'static>, VfsError> {
 }
 
 /// 在当前运行期 `/` 根块视图（整盘或分区）上执行闭包（供 usage、桌面快照等与 `fs_open` 同一根）。
+/// ADR-885：供 98 号 fsync 调用的共享缓存落盘入口（`aurorafs-rw` 档实装，其余档恒 false 由 user.rs 门控）。
+#[cfg(feature = "aurorafs-rw")]
+pub fn fsync_aurora_path(port: u8, path: &[u8]) -> bool {
+    crate::filesystem::aurorafs::fsync_cached_file(port, path)
+}
+
 pub fn with_root_block<R>(f: impl FnOnce(&dyn Block) -> Result<R, VfsError>) -> Result<R, VfsError> {
     with_block(port(), root_part(), f)
 }
@@ -282,68 +288,51 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port: m.port };
-        // **ADR-336：写意图先建条目，再走只读打开。**
-        //
-        // 数据由后续 `write`（23 号）追加进 `aurorafs_writebuf` 的缓冲，`close` 时整份提交。
-        // 但**条目必须在打开时就存在** —— `open` 会去 B 树里查这条路径，
-        // 文件还不存在就返回 `NotFound`。所以这里先写一份**空条目**（1 字节占位），
-        // 让 `open` 能查到；真正的数据在 `close` 时覆盖它。
-        //
-        // **这仍不是完整的用户态写**：`write` 只进缓冲，`close` 才落盘。
-        // 但行为是自洽的（打开能成功、close 会提交），不是半成品。
-        #[cfg(feature = "aurorafs-rw")]
-        if flags == OPEN_WRITE {
-            // **只在"查不到"时才建占位**（2026-12-04 修）。
-            //
-            // `write_file` 的语义是"新建"：路径已存在就回 `ExecError::Check(AlreadyExists)`。
-            // 旧实现无条件建占位，于是**第二次写打开同一个文件必然失败** ——
-            // 实测 `run-21624`：`aurorafs-write: 校验失败 AlreadyExists` →
-            // `fs-open: aurora 建占位条目失败` → 23 号拿不到句柄。
-            // 那是"写一次就再也写不开"的形状，比没有写还坏。
-            //
-            // 改法：先 `lookup`，没有才建；有就跳过（覆盖语义本来就由 `close` 的提交负责）。
-            // 占位仍然是 1 字节：`encode_header` 拒绝空载荷（`DataError::Empty`）。
-            // **ADR-388：一次调用，不探测。**
-            //
-            // 旧实现是「先 `open` 探测，再 `write_file` 建占位」—— 两步之间不原子，且有三个问题：
-            //
-            // ① SMP 下探测与提交之间可能被抢占，另一核同时建同名文件 ⇒ 两边都判「不存在」；
-            // ② **`matches!(open(..), Ok(_))` 把 `Err(Io)` 也判成「不存在」**，
-            //    于是真正的 IO 错误被掩盖成一个创建尝试（这条最坏）；
-            // ③ 失败只压成 `VfsError::Aurora`，上层看不出是「已存在」还是「盘坏了」。
-            //
-            // `write_file` 本来就支持 `expect_inode`：`AlreadyExists` 表示「已经有了」，
-            // 那是**正常情况**（覆盖语义由 close 的提交负责），不是失败。
-            // 其它错误才是真失败，且原因直接来自 `WriteError`。
-            match crate::filesystem::aurorafs::write_file(&disk, sub, b"\0") {
-                crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => {}
-                // **已存在 = 正常的覆盖意图**，不重建、不报错。
-                crate::filesystem::aurorafs::WriteOutcome::Check(
-                    host_aurorafs::write::WriteError::AlreadyExists,
-                ) => {}
-                other => {
-                    // **ADR-388 判据 A4**：归因必须能区分「校验/发布/IO/无空间」，
-                    // 不许压成一个泛化的 `Aurora` —— 那会让排查退化成猜。
-                    crate::log_info!(
-                        "fs-open: aurora 建占位条目失败 path={} 原因={}",
-                        sub,
-                        match other {
-                            crate::filesystem::aurorafs::WriteOutcome::Check(_) => "校验",
-                            crate::filesystem::aurorafs::WriteOutcome::Publish => "发布",
-                            crate::filesystem::aurorafs::WriteOutcome::Io(_) => "IO",
-                            crate::filesystem::aurorafs::WriteOutcome::NoSpace => "无空间",
-                            crate::filesystem::aurorafs::WriteOutcome::Ok { .. } => "?",
-                        }
-                    );
-                    return Err(NodeError::Vfs(VfsError::Aurora));
-                }
-            }
-        }
+        // **ADR-885：写打开不再写 1 字节占位**。盘上不存在时返回待创建句柄（`inode_lba=0`/`data_lba=0`），
+        // 首次 `write` 才把数据写入 `(port, sub)` 共享写缓存；`fsync` 才真正落盘建 inode。
         return match crate::filesystem::aurorafs::open(&disk, m.port, sub) {
             Ok(crate::filesystem::aurorafs::AuroraOpened::File { cursor, stat }) =>
                 Ok(OpenedNode::AuroraFile { port: m.port, cursor, stat }),
             Ok(crate::filesystem::aurorafs::AuroraOpened::Dir { state, stat }) =>
                 Ok(OpenedNode::AuroraDir { port: m.port, state, stat }),
+            Err(crate::filesystem::vfs_ro::VfsError::NotFound) => {
+                #[cfg(feature = "aurorafs-rw")]
+                if flags == OPEN_WRITE {
+                    let plen = sub.len();
+                    if plen == 0 || plen > crate::filesystem::aurorafs::WRITE_BUFFER_PATH_BYTES {
+                        return Err(NodeError::Vfs(crate::filesystem::vfs_ro::VfsError::BadName));
+                    }
+                    let mut st_path = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
+                    st_path[..plen].copy_from_slice(sub.as_bytes());
+                    let stat = crate::filesystem::aurorafs::AuroraEntry {
+                        path: st_path,
+                        path_len: plen as u16,
+                        size: 0,
+                        is_dir: false,
+                        inode_lba: 0,
+                    };
+                    let cursor = crate::filesystem::aurorafs::AuroraCursor {
+                        port: m.port,
+                        root_lba: 0,
+                        generation: 0,
+                        data_lba: 0,
+                        size: 0,
+                        position: 0,
+                        verifier: host_aurorafs::data::PayloadVerifier::new(host_aurorafs::data::DataHeader {
+                            version: 0,
+                            generation: 0,
+                            payload_bytes: 0,
+                            payload_sectors: 0,
+                            payload_crc32c: 0,
+                            replica_lba: 0,
+                        }),
+                        revision: 0,
+                    };
+                    return Ok(OpenedNode::AuroraFile { port: m.port, cursor, stat });
+                }
+                crate::log_info!("fs-open: aurora 打开失败 sub={} 不存在", sub);
+                Err(NodeError::Vfs(crate::filesystem::vfs_ro::VfsError::NotFound))
+            }
             Err(error) => {
                 crate::log_info!("fs-open: aurora 打开失败 sub={} err={:?}", sub, error);
                 Err(NodeError::Vfs(error))

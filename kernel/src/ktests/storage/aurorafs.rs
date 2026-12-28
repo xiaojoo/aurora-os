@@ -1527,36 +1527,42 @@ ktest!(KT_AURORAFS_FSYNC, t_aurorafs_fsync);
 #[cfg(feature = "aurorafs-rw")]
 fn t_aurorafs_writebuf_exclusive() -> bool {
     use crate::filesystem::aurorafs_writebuf as wb;
-    let mut ok = true;
-    // 先清场：确保从空表开始（前面的用例可能留槽）
-    let base = wb::used_slots();
-    // **C1/C4**：同路径第二次 open ⇒ Busy，且槽数不增
-    let a = wb::open(b"/excl-a.txt");
-    let a_ok = a.is_ok();
-    let before_b = wb::used_slots();
-    let b = wb::open(b"/excl-a.txt");
-    let after_b = wb::used_slots();
-    let c1 = matches!(b, Err(wb::BufError::Busy));
-    let c4 = after_b == before_b;
-    // **C2**：不同路径互不影响
-    let c = wb::open(b"/excl-b.txt");
-    let c2 = c.is_ok();
-    // **C3**：释放后能再次 open
-    let c3 = if let Ok(slot_a) = a {
-        let _ = wb::release(slot_a);
-        wb::open(b"/excl-a.txt").is_ok()
-    } else { false };
-    // 收场：释放本用例占的槽
-    if let Ok(s) = c { let _ = wb::release(s); }
-    let _ = base;
-    let ok_all = a_ok && c1 && c2 && c3 && c4;
-    crate::log_info!("aurorafs-wbuf-excl: C1={} C2={} C3={} C4={} base={} before={} after={} ⇒ {}",
-        c1, c2, c3, c4, base, before_b, after_b, ok_all);
-    if !ok_all {
-        crate::log_fatal!("aurorafs-wbuf-excl: 同路径未独占 C1={} C2={} C3={} C4={}", c1, c2, c3, c4);
-        ok = false;
+    // ADR-885 替代 ADR-429「同路径 Busy 排他」：共享写缓存消除私有槽互覆后，
+    // 判据改为验证共享视图不丢写、不同路径不串扰、原子容量预检失败不污染旧数据。
+    struct MemBlock;
+    impl crate::filesystem::vfs::Block for MemBlock {
+        fn read_sectors(&self, _lba: u64, dst: &mut [u8]) -> Result<(), crate::filesystem::vfs::BlockError> {
+            dst.fill(0x5A);
+            Ok(())
+        }
     }
-    ok
+    let disk = MemBlock;
+    let p1 = b"/wb-shared-a.txt";
+    let p2 = b"/wb-shared-b.txt";
+    // C1：两个独立写位置写同路径，合并视图两段都在（不互覆）
+    let w1 = wb::cached_write(7, p1, 0, b"AAAA", 0, 0, &disk).is_ok();
+    let w2 = wb::cached_write(7, p1, 4, b"BBBB", 0, 0, &disk).is_ok();
+    let mut back = [0u8; 8];
+    let r = wb::cached_read(7, p1, 0, &mut back, &disk);
+    let c1 = w1 && w2 && matches!(r, Some(Ok(8))) && &back == b"AAAABBBB";
+    // C2：另一路径不被串改
+    let w3 = wb::cached_write(7, p2, 0, b"zzzz", 0, 0, &disk).is_ok();
+    let mut back2 = [0u8; 4];
+    let c2 = w3 && matches!(wb::cached_read(7, p2, 0, &mut back2, &disk), Some(Ok(4))) && &back2 == b"zzzz";
+    // C3：原子预检超限（> MAX_CACHED_FILE_BYTES）拒绝，旧缓存字节一个不变
+    let over = wb::cached_write(7, p1, wb::MAX_CACHED_FILE_BYTES - 2, &[0xEEu8; 4], 0, 0, &disk);
+    let mut after_over = [0u8; 8];
+    let c3 = matches!(over, Err(crate::filesystem::vfs_ro::VfsError::BadOffset))
+        && matches!(wb::cached_read(7, p1, 0, &mut after_over, &disk), Some(Ok(8)))
+        && &after_over == b"AAAABBBB";
+    // C4：部分页局部覆盖写不抹掉同页未写邻居（写偏移 1..3 只改中间字节）
+    let w4 = wb::cached_write(7, p2, 1, b"XY", 0, 0, &disk).is_ok();
+    let mut back3 = [0u8; 4];
+    let c4 = w4 && matches!(wb::cached_read(7, p2, 0, &mut back3, &disk), Some(Ok(4))) && &back3 == b"zXYz";
+    let ok_all = c1 && c2 && c3 && c4;
+    crate::log_info!("aurorafs-wbuf-shared: C1共享合并={} C2异路隔离={} C3超限原子拒={} C4局部写保邻={} used_pages={} ⇒ {}",
+        c1, c2, c3, c4, wb::used_slots(), ok_all);
+    ok_all
 }
 #[cfg(feature = "aurorafs-rw")]
 ktest!(KT_AURORAFS_WBUF_EXCL, t_aurorafs_writebuf_exclusive);
