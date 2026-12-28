@@ -865,5 +865,6 @@
 | 888 | ADR-888：AuroraFS 写入 `entry_count` 继承与 `aurorafs-ro` 门控修复 | 已采纳（2026-12-28 已实现并实测通过；实测读数与断言更新补记见文末） | [ADR-888-AuroraFS写入entry_count继承与aurorafs-ro门控修复.md](ADR-888-AuroraFS写入entry_count继承与aurorafs-ro门控修复.md) |
 | 889 | ADR-889：AuroraFS 根 `/sbin/init` 自启 PID1 与根文件系统运行（P2 出口判据） | 已采纳并验证（2026-12-28；WSL KVM 七阶段全过、M1–M3 证红复绿、`check 56/56`；补记见 ADR 文末） | [ADR-889-AuroraFS根sbin-init自启PID1与根文件系统运行.md](ADR-889-AuroraFS根sbin-init自启PID1与根文件系统运行.md) |
 | 890 | ADR-890：/proc 与 /dev 合成命名空间首片（S2.1） | 已采纳并验证（2026-12-28 使用者裁决开工；WSL KVM `check 56/56`、proc-dev PASS(33) 212/212、M1–M3 证红复绿、默认/fs-open/aurorafs-rw 三档零回归；顺带修复 ADR-886 遗留 exec_gate AuroraDir 臂漏 cfg；补记见 ADR 文末） | [ADR-890-proc-dev合成命名空间首片.md](ADR-890-proc-dev合成命名空间首片.md) |
+| 891 | ADR-891：/proc/processes 与 Once provider 注入（S2.1b） | 已采纳并验证（2026-12-28；WSL KVM `check 56/56`、proc-dev PASS(33) 212/212、M1–M2 证红复绿、默认/fs-open 零回归；Once 注入解开 sched 环约束；补记见 ADR 文末） | [ADR-891-proc-processes与Once-provider注入.md](ADR-891-proc-processes与Once-provider注入.md) |
 
 > AI生成

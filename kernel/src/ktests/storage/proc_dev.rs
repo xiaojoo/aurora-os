@@ -9,7 +9,9 @@
 //!   ⑤ 三设备读写语义（zero 填零、null EOF/消费、console 串口见证行）；
 //!   ⑥ 负样本：/proc 写打开 -15、未知路径 -ENOENT、/dev 目录写 -15、
 //!      读目录 -EISDIR、文件 readdir -ENOTDIR、只读句柄写 -Denied、mkdirat 本档 -ENOSYS；
-//!   ⑦ seek-0 重读逐字节一致。
+//!   ⑦ seek-0 重读逐字节一致；
+//!   ⑧ ADR-891：/proc/processes 读回与 ktest 直扫 proc_info 独立格式化的期望文本
+//!      逐字节一致（两条独立代码路径互为第二仪器），写打开 -15，行数非空。
 //!
 //! 证据行 `proc-dev-ns:` 带读回字节的 FNV-1a 64 与采样计数，宿主机
 //! `check_proc_dev_ns` 独立重算 version/meminfo 文本对账（第二台仪器）。
@@ -57,6 +59,28 @@ fn mem_line(text: &[u8], label: &[u8], suffix: &[u8]) -> Option<(u64, bool)> {
         return Some((val, shape));
     }
     None
+}
+
+/// ktest 自己的十进制追加（与内容层 put_dec 独立实现，第二台仪器）。
+fn kdec(b: &mut [u8], o: usize, v: u64) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    let mut x = v;
+    loop {
+        tmp[n] = b'0' + (x % 10) as u8;
+        x /= 10;
+        n += 1;
+        if x == 0 {
+            break;
+        }
+    }
+    let mut o = o;
+    while n > 0 {
+        n -= 1;
+        b[o] = tmp[n];
+        o += 1;
+    }
+    o
 }
 
 fn t_proc_dev_ns() -> bool {
@@ -210,20 +234,21 @@ fn t_proc_dev_ns() -> bool {
 
     // ---- ④ 两目录 readdir 名单与 EOF ----
     let dirs_ok = (|| -> bool {
-        let mut check_dir = |path: &[u8], names: [&[u8]; 3]| -> bool {
+        let mut check_dir = |path: &[u8], names: &[&[u8]]| -> bool {
             let hd = open(&mut fr, path, 0);
             if (hd as i64) <= 0 {
                 return false;
             }
-            let n = crate::ktests::common::call(&mut fr, crate::user::SYS_DIR_READ, hd, va.0 + BUF as u64, 1536);
-            let mut db = [0u8; 1536];
+            let req = (names.len() * 512) as u64;
+            let n = crate::ktests::common::call(&mut fr, crate::user::SYS_DIR_READ, hd, va.0 + BUF as u64, req);
+            let mut db = [0u8; 2048];
             let gd = crate::ktests::common::get_user(va.0, BUF, &mut db);
             let n2 = crate::ktests::common::call(&mut fr, crate::user::SYS_DIR_READ, hd, va.0 + BUF as u64, 512);
             close(&mut fr, hd);
-            if n != 3 || !gd || n2 != 0 {
+            if n != names.len() as u64 || !gd || n2 != 0 {
                 return false;
             }
-            for i in 0..3 {
+            for i in 0..names.len() {
                 let r = &db[i * 512..(i + 1) * 512];
                 let magic = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
                 let nl = r[8] as usize;
@@ -236,8 +261,8 @@ fn t_proc_dev_ns() -> bool {
             }
             true
         };
-        check_dir(b"/proc", [b"version", b"uptime", b"meminfo"])
-            && check_dir(b"/dev", [b"null", b"zero", b"console"])
+        check_dir(b"/proc", &[b"version", b"uptime", b"meminfo", b"processes"])
+            && check_dir(b"/dev", &[b"null", b"zero", b"console"])
     })();
 
     // ---- ⑤ 三设备读写语义 ----
@@ -342,11 +367,80 @@ fn t_proc_dev_ns() -> bool {
     close(&mut fr, hs);
     let seek_ok = (hs as i64) > 0 && sk == 0 && ns2 == o as u64 && g2 && got2[..o] == want_ver[..o];
 
-    let ok = ver_ok && up_ok && mem_ok && dirs_ok && dev_ok && ro_ok && seek_ok;
+    // ---- ⑧ ADR-891：/proc/processes 与直扫 proc_info 对账 ----
+    // ktest 阶段进程表为空（boot 任务不进 proc表）：临时建 job + 父 + 子
+    // 给 /proc/processes 真实观测对象（子进程覆盖 parent_pid 格），测后归还。
+    let Ok(pjob) = crate::proc::job_create(None, 4, 64) else {
+        crate::log_fatal!("proc-dev-ns: job_create 失败");
+        return false;
+    };
+    let Ok(ppid) = crate::proc::proc_create(pjob) else {
+        let _ = crate::proc::job_destroy(pjob);
+        return false;
+    };
+    let Ok(cpid) = crate::proc::proc_create_with_parent(pjob, ppid) else {
+        let _ = crate::proc::proc_discard(ppid);
+        let _ = crate::proc::job_destroy(pjob);
+        return false;
+    };
+    let hp = open(&mut fr, b"/proc/processes", 0);
+    let np = if (hp as i64) > 0 {
+        crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hp, va.0 + BUF as u64, 2048)
+    } else {
+        0
+    };
+    let mut pbuf = [0u8; 2048];
+    let gp = crate::ktests::common::get_user(va.0, BUF, &mut pbuf);
+    close(&mut fr, hp);
+    let ptext = &pbuf[..np as usize];
+    // 期望文本：ktest 直扫进程表 + 自己的格式化器（与内容层两条独立路径）。
+    // 进程表在本用例上下文稳定（无并发 spawn/exit，AP 空闲任务不进表）。
+    let mut exp = [0u8; 2048];
+    let mut eo = 0usize;
+    let mut fit = true;
+    for &c in b"PID GEN THREADS JOB STATE EXIT PARENT\n" {
+        exp[eo] = c;
+        eo += 1;
+    }
+    for idx in 0..crate::proc::proc_slots() {
+        let Some(i) = crate::proc::proc_info(idx) else { continue };
+        if eo + 64 > exp.len() {
+            fit = false;
+            break;
+        }
+        eo = kdec(&mut exp, eo, u64::from(i.pid));
+        exp[eo] = b' '; eo += 1;
+        eo = kdec(&mut exp, eo, u64::from(i.gen));
+        exp[eo] = b' '; eo += 1;
+        eo = kdec(&mut exp, eo, u64::from(i.threads));
+        exp[eo] = b' '; eo += 1;
+        eo = kdec(&mut exp, eo, u64::from(i.job));
+        exp[eo] = b' '; eo += 1;
+        let state: &[u8] = if i.terminated { b"zombie" } else { b"live" };
+        for &c in state {
+            exp[eo] = c;
+            eo += 1;
+        }
+        exp[eo] = b' '; eo += 1;
+        eo = kdec(&mut exp, eo, u64::from(i.exit_code));
+        exp[eo] = b' '; eo += 1;
+        eo = kdec(&mut exp, eo, u64::from(i.parent_pid));
+        exp[eo] = b'\n'; eo += 1;
+    }
+    let prows = ptext.iter().filter(|&&c| c == b'\n').count().saturating_sub(1);
+    let phash = fnv1a64(ptext);
+    let hpw = open(&mut fr, b"/proc/processes", 1);
+    let cleaned = crate::proc::proc_discard(cpid).is_ok()
+        && crate::proc::proc_discard(ppid).is_ok()
+        && crate::proc::job_destroy(pjob).is_ok();
+    let procs_ok = (hp as i64) > 0 && gp && fit && np == eo as u64 && ptext == &exp[..eo]
+        && prows >= 1 && hpw == crate::user::E_NOT_SUPPORTED && cleaned;
+
+    let ok = ver_ok && up_ok && mem_ok && dirs_ok && dev_ok && ro_ok && seek_ok && procs_ok;
     crate::log_info!(
-        "proc-dev-ns: ver={} up={} mem={} dirs={} dev={} ro={} seek={} total={} free={} page={} us={} vhash={:016x} mhash={:016x} ⇒ {}",
+        "proc-dev-ns: ver={} up={} mem={} dirs={} dev={} ro={} seek={} total={} free={} page={} us={} vhash={:016x} mhash={:016x} procs={} prows={} phash={:016x} ⇒ {}",
         ver_ok, up_ok, mem_ok, dirs_ok, dev_ok, ro_ok, seek_ok,
-        total, free, page, us_evidence, vhash, mhash, ok
+        total, free, page, us_evidence, vhash, mhash, procs_ok, prows, phash, ok
     );
     ok
 }

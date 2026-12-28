@@ -2784,7 +2784,8 @@ def ktest_row(log: str, name: str, want: str = "ok") -> list[str]:
 PDNS_RE = re.compile(
     r"proc-dev-ns: ver=(true|false) up=(true|false) mem=(true|false) dirs=(true|false) "
     r"dev=(true|false) ro=(true|false) seek=(true|false) total=(\d+) free=(\d+) page=(\d+) "
-    r"us=(-?\d+) vhash=([0-9a-f]{16}) mhash=([0-9a-f]{16}) ⇒ (true|false)"
+    r"us=(-?\d+) vhash=([0-9a-f]{16}) mhash=([0-9a-f]{16}) "
+    r"procs=(true|false) prows=(\d+) phash=([0-9a-f]{16}) ⇒ (true|false)"
 )
 
 
@@ -2832,8 +2833,14 @@ def check_proc_dev_ns(log: str) -> list[str]:
     for i, nm in enumerate(names, start=1):
         if m.group(i) != "true":
             bad.append(f"proc-dev-ns 证人 {nm} 格不成立")
-    if m.group(14) != "true":
+    if m.group(17) != "true":
         bad.append("proc-dev-ns 总结论不为 true")
+    # ADR-891：processes 内容的第二台仪器是 ktest 内直扫 proc_info 的逐字节对账
+    # （宿主无 guest 进程表，不假装能独立重算）；这里核见证形状。
+    if m.group(14) != "true":
+        bad.append("proc-dev-ns processes 格不成立（与直扫对账不符或写打开未被拒）")
+    if int(m.group(15)) < 1:
+        bad.append(f"proc-dev-ns prows={m.group(15)} < 1（进程表为空或 provider 未安装）")
     total, free, page = int(m.group(8)), int(m.group(9)), int(m.group(10))
     if total < free:
         bad.append(f"计数自不自洽：total={total} < free={free}")

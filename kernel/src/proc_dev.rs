@@ -51,6 +51,8 @@ pub const NODE_DEV_NULL: u8 = 5;
 pub const NODE_DEV_ZERO: u8 = 6;
 /// `/dev/console`。
 pub const NODE_DEV_CONSOLE: u8 = 7;
+/// `/proc/processes`（ADR-891）。
+pub const NODE_PROC_PROCESSES: u8 = 8;
 
 /// 写拒绝成因。读路径没有失败分支（生成恒有值）；写只有「节点只读」一种拒绝。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +127,7 @@ pub fn lookup(ns: u8, sub: &str) -> Option<u8> {
         (NS_PROC, "/version") => Some(NODE_PROC_VERSION),
         (NS_PROC, "/uptime") => Some(NODE_PROC_UPTIME),
         (NS_PROC, "/meminfo") => Some(NODE_PROC_MEMINFO),
+        (NS_PROC, "/processes") => Some(NODE_PROC_PROCESSES),
         (NS_DEV, "/") => Some(NODE_DEV_DIR),
         (NS_DEV, "/null") => Some(NODE_DEV_NULL),
         (NS_DEV, "/zero") => Some(NODE_DEV_ZERO),
@@ -147,6 +150,7 @@ pub fn name(node: u8) -> &'static str {
         NODE_PROC_VERSION => "version",
         NODE_PROC_UPTIME => "uptime",
         NODE_PROC_MEMINFO => "meminfo",
+        NODE_PROC_PROCESSES => "processes",
         NODE_DEV_DIR => "dev",
         NODE_DEV_NULL => "null",
         NODE_DEV_ZERO => "zero",
@@ -165,7 +169,7 @@ pub fn writable(node: u8) -> bool {
 /// 顺序固定是判据的一部分（readdir 名单逐格对账）。
 #[must_use]
 pub fn dir_next(node: u8, skipped: u16) -> Option<u8> {
-    const PROC_KIDS: [u8; 3] = [NODE_PROC_VERSION, NODE_PROC_UPTIME, NODE_PROC_MEMINFO];
+    const PROC_KIDS: [u8; 4] = [NODE_PROC_VERSION, NODE_PROC_UPTIME, NODE_PROC_MEMINFO, NODE_PROC_PROCESSES];
     const DEV_KIDS: [u8; 3] = [NODE_DEV_NULL, NODE_DEV_ZERO, NODE_DEV_CONSOLE];
     let kids: &[u8] = match node {
         NODE_PROC_DIR => &PROC_KIDS,
@@ -198,6 +202,7 @@ pub fn read(node: u8, pos: u64, dst: &mut [u8]) -> usize {
             let (b, n) = meminfo_text();
             window(&b[..n], pos, dst)
         }
+        NODE_PROC_PROCESSES => processes_read(pos, dst),
         _ => 0,
     }
 }
@@ -208,6 +213,109 @@ pub fn write(node: u8, src: &[u8]) -> Result<usize, SynthError> {
         NODE_DEV_NULL | NODE_DEV_ZERO => Ok(src.len()),
         NODE_DEV_CONSOLE => Ok(crate::serial::write_bytes_sid(0, src)),
         _ => Err(SynthError::ReadOnly),
+    }
+}
+
+// ---------------------------------------------------------------- ADR-891：/proc/processes
+//
+// **为什么是注入而不是直接依赖 sched**：登记表实测 `sched -> capability` 是既有
+// 环内边，若 `proc_dev -> sched` 则成 `sched -> capability -> proc_dev -> sched`
+// 三元环（ADR-044 基线只许环变瘦）。Once 槽把编译期边降为 `proc_dev -> once`
+// （环外叶，ADR-760 先例）；provider 由 integration 在启动早期写一次。
+
+/// 进程观测行（内容层定义，sched 适配器填充）。字段语义同 `sched::proc::ProcInfo`
+/// 的整数观测子集；名字不在内（taskmon 的名字是合成的，不搬）。
+#[derive(Debug, Clone, Copy)]
+pub struct ProcRow {
+    /// 进程槽号。
+    pub pid: u16,
+    /// 世代（ABA 防护）。
+    pub gen: u32,
+    /// 线程数。
+    pub threads: u16,
+    /// 所属 Job 槽。
+    pub job: u16,
+    /// 已终止待收（zombie）。
+    pub terminated: bool,
+    /// 退出码（terminated 时有意义）。
+    pub exit_code: u32,
+    /// 父进程槽（NO_PROC = 0xFFFF）。
+    pub parent: u16,
+}
+
+/// 逐槽查进程：`fn(slot) -> Option<ProcRow>`，None = 空槽。
+pub type ProcProvider = fn(usize) -> Option<ProcRow>;
+
+/// 启动期写一次、之后只读（写发生在任何读者出现之前：`stage_root_arg_mount`，
+/// 单核启动期、AP 未释放）——符合 Once 不变量（ADR-760）。
+static PROC_SOURCE: crate::once::Once<(usize, ProcProvider)> = crate::once::Once::new();
+
+/// 安装 provider（槽数 + 逐槽查函数）。重复安装回 false（Once `init` 语义，不静默覆盖）。
+pub fn install_proc_provider(slots: usize, f: ProcProvider) -> bool {
+    PROC_SOURCE.init((slots, f)).is_ok()
+}
+
+/// 表头（Aurora 自有观测文件，Linux 无此路径，不承诺兼容）。
+const PROC_HEADER: &[u8] = b"PID GEN THREADS JOB STATE EXIT PARENT\n";
+
+/// `/proc/processes`：表头 + 每个活进程一行。每次读整表重生成（Linux seq_file
+/// 同形，成本与 27 号枚举同量级）；provider 未安装 → EOF（proc-dev 档 boot 必安装，
+/// ktest 以非空为判据）。
+fn processes_read(pos: u64, dst: &mut [u8]) -> usize {
+    let Some(&(slots, provider)) = PROC_SOURCE.get() else { return 0 };
+    let mut cursor: u64 = 0;
+    let mut produced = 0usize;
+    stream_emit(PROC_HEADER, &mut cursor, pos, dst, &mut produced);
+    let mut idx = 0usize;
+    while idx < slots && produced < dst.len() {
+        if let Some(r) = provider(idx) {
+            let (line, n) = proc_line(&r);
+            stream_emit(&line[..n], &mut cursor, pos, dst, &mut produced);
+        }
+        idx += 1;
+    }
+    produced
+}
+
+/// 单行：`<pid> <gen> <threads> <job> live|zombie <exit> <parent>\n`。
+/// 上界 5+1+10+1+5+1+5+1+6+1+10+1+5+1 = 54 ≤ 96。
+fn proc_line(r: &ProcRow) -> ([u8; 96], usize) {
+    let mut b = [0u8; 96];
+    let mut o = put_dec(&mut b, 0, u64::from(r.pid), 0);
+    o = put_str(&mut b, o, b" ");
+    o = put_dec(&mut b, o, u64::from(r.gen), 0);
+    o = put_str(&mut b, o, b" ");
+    o = put_dec(&mut b, o, u64::from(r.threads), 0);
+    o = put_str(&mut b, o, b" ");
+    o = put_dec(&mut b, o, u64::from(r.job), 0);
+    o = put_str(&mut b, o, b" ");
+    let state: &[u8] = if r.terminated { b"zombie" } else { b"live" };
+    o = put_str(&mut b, o, state);
+    o = put_str(&mut b, o, b" ");
+    o = put_dec(&mut b, o, u64::from(r.exit_code), 0);
+    o = put_str(&mut b, o, b" ");
+    o = put_dec(&mut b, o, u64::from(r.parent), 0);
+    o = put_str(&mut b, o, b"\n");
+    (b, o)
+}
+
+/// 流式窗口：text 占全局字节 `[cursor, cursor+len)`，与读窗 `[pos, pos+dst.len())`
+/// 取交集写进 dst；cursor 推进到 text 末尾。
+fn stream_emit(text: &[u8], cursor: &mut u64, pos: u64, dst: &mut [u8], produced: &mut usize) {
+    let start = *cursor;
+    let end = start + text.len() as u64;
+    *cursor = end;
+    let want_lo = pos + *produced as u64;
+    let want_hi = pos + dst.len() as u64;
+    let lo = start.max(want_lo);
+    let hi = end.min(want_hi);
+    if hi > lo {
+        let n = (hi - lo) as usize;
+        let src_off = (lo - start) as usize;
+        // dst 下标是绝对的：lo - pos（= produced + 窗内偏移）。写 want_lo 会把后续行叠在表头上。
+        let dst_off = (lo - pos) as usize;
+        dst[dst_off..dst_off + n].copy_from_slice(&text[src_off..src_off + n]);
+        *produced += n;
     }
 }
 
