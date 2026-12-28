@@ -211,7 +211,25 @@ section = "memory"
 linux_source = "Linux VMA 用 maple tree，帧号不进 VMA；页表就是「哪页填了」的唯一真相"
 reason = "单条惰性区间最多 64 页 = 256 KiB。**这里踩过一次**：第一版改成 4096，理由是「单区间 4096 页」，但 LazyRegion.frames 是 [u64; MAX_LAZY_PAGES] 逐区间预分配 => 4096x8x4096 = 128 MB .bss。定长表做不到 Linux 那种「帧号不进 VMA」，所以单区间页数必须小。"
 is_tradeoff = true
-cost = "LazyRegion 512 B x 4096 区间 = 2 MB"
+cost = "LazyRegion ≈536 B x 4096 区间 ≈ 2.1 MB（ADR-894 增 prot/group 两个 u16 字段）"
+
+[[const]]
+kernel_const = "MAX_FILE_GROUP_PAGES"
+value = 2048
+section = "memory"
+linux_source = "Linux mmap 无单映射页数上限（VMA 动态）"
+reason = "ADR-894：单个文件背/固定 VA 映射组总页数上限 2048 页 = 8 MiB；libc.so 689KB≈173 页在此之内。组按 ≤64 页子区间切分登记，不扩单区间（MAX_LAZY_PAGES 的 .bss 教训）；再大须另裁。"
+is_tradeoff = true
+cost = "组回滚栈数组 [u16; MAX_FILE_GROUP_CHUNKS]；不新增逐区间成本"
+
+[[const]]
+kernel_const = "MAX_FILE_GROUP_CHUNKS"
+value = 32
+section = "memory"
+linux_source = "Linux 无等价常量（VMA 动态）"
+reason = "ADR-894：= MAX_FILE_GROUP_PAGES / MAX_LAZY_PAGES。回滚用栈数组按此小常量开，不跟 MAX_LAZY_REGIONS 走（AGENTS 栈纪律：栈数组不许跟容量走）。"
+is_tradeoff = true
+cost = "回滚栈数组 64 B"
 
 [[const]]
 kernel_const = "AS_PT_SLOTS"

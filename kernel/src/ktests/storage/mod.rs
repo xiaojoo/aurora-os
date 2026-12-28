@@ -35,3 +35,5 @@ mod aurorafs;
 mod proc_dev;
 #[cfg(feature = "mount")]
 mod mount;
+#[cfg(all(feature = "handles", feature = "mmap-file"))]
+mod mmap_file;

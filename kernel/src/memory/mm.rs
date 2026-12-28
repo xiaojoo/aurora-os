@@ -3453,6 +3453,15 @@ fn kernel_half_frozen() -> bool {
 pub const MAX_LAZY_REGIONS: usize = 4096;
 pub const MAX_LAZY_PAGES: usize = 64;
 
+/// ADR-894：`group` 字段的"无组"哨兵（64 号匿名区间与历史区间）。
+pub const NO_GROUP: u16 = u16::MAX;
+/// ADR-894：单个文件背/固定 VA 映射组的总页数上限（2048 页 = 8 MiB）。
+/// libc.so 689KB≈173 页在此之内；再大须另裁（容量基线登记）。
+pub const MAX_FILE_GROUP_PAGES: usize = 2048;
+/// ADR-894：组内子区间数上限（= MAX_FILE_GROUP_PAGES / MAX_LAZY_PAGES）。
+/// 回滚用栈数组按此小常量开，不跟 MAX_LAZY_REGIONS 走（AGENTS 栈纪律）。
+pub const MAX_FILE_GROUP_CHUNKS: usize = 32;
+
 /// 表项。存**数值**而不是 `Option<Mapping>` 数组：后者非 Copy 不能 const 初始化，
 /// 且 Mapping::drop 会在已持 VMM 的编排里重入 VMM（重入即 L4）。归还走
 /// `unmap + phys_free` 的依次取锁编排，与 Mapping::drop 同律（解映射在归还之前，
@@ -3477,12 +3486,17 @@ struct LazyRegion {
     /// **ADR-730**：这条区间属于哪个任务（全局序号；0 = 无归属）。
     /// mmap 建的区间在任务退出时由 `lazy_release_task` 收回。
     task: u32,
+    /// ADR-894：映射权限位（bit0=W、bit1=X；0=只读/历史匿名 RW 语义）。
+    prot: u16,
+    /// ADR-894：组长槽号（成员指向组长，组长指向自己）；NO_GROUP=无组。
+    /// munmap 按组整收；退出回收仍按 task 逐条（lazy_release_task 不变）。
+    group: u16,
     /// 已填充页的物理基（帧 0 永不可分配 ⇒ 0 可作"无帧"哨兵）。
     frames: [u64; MAX_LAZY_PAGES],
 }
 
 const LAZY_EMPTY: LazyRegion =
-    LazyRegion { used: false, base: 0, pages: 0, filled: 0, owner: ModuleId(0), as_slot: u16::MAX /* = NO_ASPACE，断言在 sched 侧 */, task: 0, frames: [0; MAX_LAZY_PAGES] };
+    LazyRegion { used: false, base: 0, pages: 0, filled: 0, owner: ModuleId(0), as_slot: u16::MAX /* = NO_ASPACE，断言在 sched 侧 */, task: 0, prot: 0, group: NO_GROUP, frames: [0; MAX_LAZY_PAGES] };
 
 #[derive(Clone, Copy)]
 struct LazyTable {
@@ -3596,7 +3610,7 @@ pub(crate) fn lazy_new_tagged(pages: usize, owner: ModuleId, task: u32) -> Optio
             // 正确做法：取**调用方任务登记的 AS**（`set_aspace` 那一格），
             // 它才是这段 VA 将来真正会被访问时所在的地址空间。
             let as_slot = current_as_slot().unwrap_or(u16::MAX);
-            *r = LazyRegion { used: true, base: va.0, pages: pages as u16, filled: 0, owner, as_slot, task, frames: [0; MAX_LAZY_PAGES] };
+            *r = LazyRegion { used: true, base: va.0, pages: pages as u16, filled: 0, owner, as_slot, task, prot: 0, group: NO_GROUP, frames: [0; MAX_LAZY_PAGES] };
             // **ADR-729 打点**：>=16 页的区间只可能是用户程序 mmap 建的 —— 建出来就记一笔，
             // 好和后面"残留区间"的基址对上号（零环内边）。
             if pages >= 16 {
@@ -3609,6 +3623,176 @@ pub(crate) fn lazy_new_tagged(pages: usize, owner: ModuleId, task: u32) -> Optio
     release_va_locked(va.0);
     None
 }
+
+/// ADR-894：文件背/固定 VA 映射组的错误面（121 号据此映射 ABI 错误码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LazyFileErr {
+    /// 形状错（零长/超上限/prot 非法/W+X/未对齐）。
+    Invalid,
+    /// 固定 VA 冲突或不在用户窗口（要么原样拿到、要么明确拒绝，同 14 号）。
+    VaConflict,
+    /// 表满/帧分配失败/VA 耗尽。
+    Exhausted,
+    /// 内容填充失败（调用方读盘错）。
+    Fill,
+    /// 页表安装失败。
+    Map,
+}
+
+/// ADR-894（S2.5c 前置）：登记一段**预填**映射组，返回组基 VA。
+///
+/// 与 `lazy_new_tagged` 的区别：页不是缺页时 demand-zero 填，而是在 **syscall 上下文**
+/// 逐页分配＋填充＋安装（故障路径不读盘——页缓存锁等级与忙等形态进不了 #PF，
+/// ADR-894 §一.5）。`fill` 是调用方（sched）注入的内容提供者：mm 不认识文件系统
+/// （依赖倒置，不新增模块边）；`None` = 匿名清零。文件区间全预填，filled 建满即全置，
+/// demand-zero 不应再命中（取指故障若发生即 bug，ADR-067 决策 3 的 Kill 不变）。
+///
+/// 分组：单区间仍 ≤ MAX_LAZY_PAGES（.bss 成本钉死，ADR-178）；大段切连续子区间，
+/// 组长槽号记进每格 `group`，munmap 按组整收。VA 按 chunk 保留（首 chunk 随
+/// va_hint/内核发号，后续 chunk 在 base+delta 保留保证连续），回滚按 chunk 放手，
+/// 不留无主保留。X 帧经 frame_seal 封存（ADR-116；FI 标志随释放/再分配复位）。
+///
+/// 锁纪律（demand_zero_try 同律）：查表/登记取 VMM，phys_alloc 取 PMM，fill 在
+/// **mm 锁外**跑（调用方可能读盘），map 内取 VMM；依次获取不算嵌套。
+pub fn lazy_new_file_group(
+    total_pages: usize,
+    owner: ModuleId,
+    task: u32,
+    prot_bits: u16,
+    va_hint: u64,
+    mut fill: Option<&mut dyn FnMut(&mut [u8]) -> bool>,
+) -> Result<u64, LazyFileErr> {
+    if total_pages == 0 || total_pages > MAX_FILE_GROUP_PAGES || !is_ready() {
+        return Err(LazyFileErr::Invalid);
+    }
+    if prot_bits & !3 != 0 {
+        return Err(LazyFileErr::Invalid);
+    }
+    let w = prot_bits & 1 != 0;
+    let x = prot_bits & 2 != 0;
+    let flags = PageFlags::new(w, x, true).map_err(|_| LazyFileErr::Invalid)?;
+    if va_hint != 0 && (va_hint & (PAGE as u64 - 1)) != 0 {
+        return Err(LazyFileErr::Invalid);
+    }
+    let as_slot = current_as_slot().unwrap_or(u16::MAX);
+    let nchunks = (total_pages + MAX_LAZY_PAGES - 1) / MAX_LAZY_PAGES;
+    let mut slots: [u16; MAX_FILE_GROUP_CHUNKS] = [NO_GROUP; MAX_FILE_GROUP_CHUNKS];
+    let mut base_out: u64 = 0;
+    let mut done: usize = 0;
+    for c in 0..nchunks {
+        let chunk_pages = core::cmp::min(MAX_LAZY_PAGES, total_pages - done);
+        let va = if c == 0 {
+            if va_hint != 0 {
+                if !reserve_va_at(va_hint, chunk_pages) {
+                    lazy_file_rollback(&slots, c);
+                    return Err(LazyFileErr::VaConflict);
+                }
+                va_hint
+            } else {
+                match alloc_user_va_range(chunk_pages) {
+                    Some(v) => v.0,
+                    None => {
+                        lazy_file_rollback(&slots, c);
+                        return Err(LazyFileErr::Exhausted);
+                    }
+                }
+            }
+        } else {
+            let at = base_out + done as u64 * PAGE as u64;
+            if !reserve_va_at(at, chunk_pages) {
+                lazy_file_rollback(&slots, c);
+                return Err(LazyFileErr::VaConflict);
+            }
+            at
+        };
+        if c == 0 {
+            base_out = va;
+        }
+        // 先占槽（filled=0），填充的锁间隙里槽位不被抢；VA 未发布给用户，
+        // 同 AS 不会有故障命中这段（demand-zero 竞争窗在文件组里不存在）。
+        // 查找与登记同在一段 VMM 内；release_va 必须在锁外（它自取 VMM，重入即 L4）。
+        let slot_opt = {
+            let _g = vmm();
+            let mut found = None;
+            for i in 0..MAX_LAZY_REGIONS {
+                if !lazy_items().items[i].used {
+                    found = Some(i as u16);
+                    break;
+                }
+            }
+            if let Some(i) = found {
+                let leader = if c == 0 { i } else { slots[0] };
+                lazy_items().items[i as usize] = LazyRegion {
+                    used: true, base: va, pages: chunk_pages as u16, filled: 0,
+                    owner, as_slot, task, prot: prot_bits, group: leader,
+                    frames: [0; MAX_LAZY_PAGES],
+                };
+            }
+            found
+        };
+        let slot = match slot_opt {
+            Some(i) => i,
+            None => {
+                release_va(va);
+                lazy_file_rollback(&slots, c);
+                return Err(LazyFileErr::Exhausted);
+            }
+        };
+        slots[c] = slot;
+        for i in 0..chunk_pages {
+            let Ok(frames) = phys_alloc(0, owner) else {
+                lazy_file_rollback(&slots, c + 1);
+                return Err(LazyFileErr::Exhausted);
+            };
+            let p = frames.base().0;
+            // SAFETY: p 来自 phys_alloc，HHDM 覆盖全部 max_phys；页对齐；帧此刻归本路径独占。
+            let buf = unsafe { core::slice::from_raw_parts_mut((p + s().hhdm) as *mut u8, PAGE) };
+            let ok = match fill.as_mut() {
+                Some(f) => f(buf),
+                None => {
+                    // SAFETY: 同上，清零整页（自由帧毒化 0xA5，不填就是交陈旧内存，ADR-064 同律）。
+                    unsafe { core::ptr::write_bytes(buf.as_mut_ptr(), 0, PAGE) };
+                    true
+                }
+            };
+            if !ok {
+                if let Err(e) = phys_free(PhysAddr(p), 0, owner) {
+                    free_violation(e, PhysAddr(p), owner);
+                }
+                lazy_file_rollback(&slots, c + 1);
+                return Err(LazyFileErr::Fill);
+            }
+            let m = match map(VirtAddr(va + i as u64 * PAGE as u64), frames, flags) {
+                Ok(m) => m,
+                // map 的 Err 路径已随 Drop 还帧（demand_zero 决策 5 同律）。
+                Err(_) => {
+                    lazy_file_rollback(&slots, c + 1);
+                    return Err(LazyFileErr::Map);
+                }
+            };
+            core::mem::forget(m); // 归还唯一入口是 lazy_release（表里记帧号）
+            if x {
+                frame_seal(p);
+            }
+            let _g = vmm();
+            let r = &mut lazy_items().items[slot as usize];
+            r.frames[i] = p;
+            r.filled |= 1 << i;
+        }
+        done += chunk_pages;
+    }
+    Ok(base_out)
+}
+
+/// ADR-894：组建立失败时按已占槽逆序回收（lazy_release 同一清理实体，不复制逻辑）。
+fn lazy_file_rollback(slots: &[u16; MAX_FILE_GROUP_CHUNKS], n: usize) {
+    for k in (0..n).rev() {
+        if slots[k] != NO_GROUP {
+            lazy_release(slots[k]);
+        }
+    }
+}
+
 /// 改一段惰性区间里**已填充页**的写权限。返回改了几页。
 ///
 /// `writable=true` 走「加 P_WRITE、清 P_COW」；`false` 走「清 P_WRITE、置 P_COW」。
@@ -3794,7 +3978,30 @@ pub fn lazy_free_at(va: u64) -> bool {
     let Some((slot, _, _)) = lazy_find(va) else {
         return false;
     };
-    lazy_release(slot);
+    // ADR-894：命中文件组（group != NO_GROUP）时按组整收——组长与成员同组号，
+    // 逐条快照判定、锁外释放（lazy_release_task 同形）。匿名区间走原单条路径，
+    // 65 号返回集合不变（ADR-106 §3）。
+    let leader = {
+        let _g = vmm();
+        let r = &lazy_items().items[slot as usize];
+        if r.group == NO_GROUP { None } else { Some(r.group) }
+    };
+    match leader {
+        None => lazy_release(slot),
+        Some(l) => {
+            let cur_as = current_as_slot().unwrap_or(u16::MAX);
+            for i in 0..MAX_LAZY_REGIONS {
+                let hit = {
+                    let _g = vmm();
+                    let r = &lazy_items().items[i];
+                    r.used && r.group == l && r.as_slot == cur_as
+                };
+                if hit {
+                    lazy_release(i as u16);
+                }
+            }
+        }
+    }
     true
 }
 

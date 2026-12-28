@@ -3082,6 +3082,27 @@ impl ReadTicket {
             ReadTicketKind::SynthWrite { .. } => Err(HErr::Denied),
         }
     }
+
+    /// ADR-894：重定位**票内私有游标**（不回写句柄/共享格）。
+    ///
+    /// 121 号文件背映射用它定位 off；映射完成后 `abort` 弃票，fd 位置不变
+    /// （Linux mmap 不移动文件偏移）。只支持 Vfs/Aurora 读票（fs-open 产品面），
+    /// 其余种类拒。seek 的盘 I/O 在调用方上下文跑（syscall 上下文，非故障路径）。
+    #[cfg(feature = "fs-open")]
+    pub fn reposition(&mut self, disk: &dyn Block, pos: u32) -> Result<(), HErr> {
+        match self.kind {
+            ReadTicketKind::Vfs(ref mut c, _) => {
+                c.seek(disk, pos).map_err(vfs_to_herr)?;
+                Ok(())
+            }
+            #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+            ReadTicketKind::Aurora(ref mut c, _, _, _) => {
+                c.seek(disk, pos).map_err(vfs_to_herr)?;
+                Ok(())
+            }
+            _ => Err(HErr::Denied),
+        }
+    }
 }
 
 pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
