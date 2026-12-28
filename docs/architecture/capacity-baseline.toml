@@ -211,7 +211,25 @@ section = "memory"
 linux_source = "Linux VMA 用 maple tree，帧号不进 VMA；页表就是「哪页填了」的唯一真相"
 reason = "单条惰性区间最多 64 页 = 256 KiB。**这里踩过一次**：第一版改成 4096，理由是「单区间 4096 页」，但 LazyRegion.frames 是 [u64; MAX_LAZY_PAGES] 逐区间预分配 => 4096x8x4096 = 128 MB .bss。定长表做不到 Linux 那种「帧号不进 VMA」，所以单区间页数必须小。"
 is_tradeoff = true
-cost = "LazyRegion 512 B x 4096 区间 = 2 MB"
+cost = "LazyRegion ≈536 B x 4096 区间 ≈ 2.1 MB（ADR-894 增 prot/group 两个 u16 字段）"
+
+[[const]]
+kernel_const = "MAX_FILE_GROUP_PAGES"
+value = 2048
+section = "memory"
+linux_source = "Linux mmap 无单映射页数上限（VMA 动态）"
+reason = "ADR-894：单个文件背/固定 VA 映射组总页数上限 2048 页 = 8 MiB；libc.so 689KB≈173 页在此之内。组按 ≤64 页子区间切分登记，不扩单区间（MAX_LAZY_PAGES 的 .bss 教训）；再大须另裁。"
+is_tradeoff = true
+cost = "组回滚栈数组 [u16; MAX_FILE_GROUP_CHUNKS]；不新增逐区间成本"
+
+[[const]]
+kernel_const = "MAX_FILE_GROUP_CHUNKS"
+value = 32
+section = "memory"
+linux_source = "Linux 无等价常量（VMA 动态）"
+reason = "ADR-894：= MAX_FILE_GROUP_PAGES / MAX_LAZY_PAGES。回滚用栈数组按此小常量开，不跟 MAX_LAZY_REGIONS 走（AGENTS 栈纪律：栈数组不许跟容量走）。"
+is_tradeoff = true
+cost = "回滚栈数组 64 B"
 
 [[const]]
 kernel_const = "AS_PT_SLOTS"
@@ -328,12 +346,12 @@ cost = "PciDevice x 64"
 
 [[const]]
 kernel_const = "MAX_VMOS"
-value = 16
+value = 64
 section = "memory"
 linux_source = "Linux 用 shmem/tmpfs inode 承载共享内存，无 VMO 概念"
-reason = "本项目 VMO 是显式对象；16 是当前接缝，扩到产品级需与 MAX_HANDLES 一起重估"
+reason = "本项目 VMO 是显式对象；ADR-894 片 b 16→64：真实 musl libc.so 146 页按 ≤16 页分批需 11 个段 VMO，加 hello/栈/SI 与 boot 常驻 shell，16 格实测 -6（muslprobe spawn_dyn）。再扩到产品级需与 MAX_HANDLES 一起重估"
 is_tradeoff = true
-cost = "VmoEntry x 16"
+cost = "VmoEntry 152 B x 64 ≈ 9.5 KiB .bss"
 
 [[const]]
 kernel_const = "MAX_VMO_PAGES"
@@ -349,7 +367,7 @@ kernel_const = "MAX_OWNED"
 value = 24
 section = "sched"
 linux_source = "Linux 用引用计数（mm/users）动态管理，无 OwnedSet"
-reason = "任务持有的资源集合表长；S5 真实 BusyBox 需同时容纳 shell 既有映射、StartupInfo、栈与拆分后的镜像映射"
+reason = "任务持有的资源集合表长；S5 真实 BusyBox 需同时容纳 shell 既有映射、StartupInfo、栈与拆分后的镜像映射。ADR-894 片 b 实测：真实 musl libc.so 动态装载 spawn_dyn 峰值约 38 项 > 24（-6）；直接抬到 48 会撑爆 mod.rs:3421 按 MAX_OWNED 开的栈数组（#DF，AGENTS 栈纪律）——须先重构资源袋（堆化/转移子进程袋）再抬，另立子 ADR"
 is_tradeoff = true
 cost = "OwnedEntry x 24 / 任务"
 

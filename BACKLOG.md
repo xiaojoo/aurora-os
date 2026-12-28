@@ -44368,3 +44368,12 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
 ## ADR-893 S2.5b：rt 页圆整 + 120 号 arch_prctl/TLS + musl 动态管线（2026-12-28）
 
 - 交付与验证见 ADR-893 §七。check 56/56、dynlink 213/213、非对齐端到端 DYNLINK-NA-OK、M1-M3 证红复绿、五档零回归、musl shared libc.so/ld-musl 构建。S2.5c（真实 musl 端到端＋__aurora_start glue）待做。四片（890/891/892/893）待合并重验。
+
+## ADR-894 片 a/b：文件背 mmap 与可执行映射（121 号，S2.5c 前置）（2026-12-29）
+
+- **裁决**：使用者逐项裁决 D1–D8 均 A（新号 121、文件背 RX＋封存、复用 14 号固定 VA 链、内核透明分组、整段 W→R＋port 承担 RELRO、RIGHT_READ＋沿用 ADR-893 D5 签名、mmap-file 档两片、复用并取代 ADR-409 syscall 层）。
+- **片 a 交付与验证**：121 号 SYS_MMAP_FILE（mmap-file 档默认关）——文件背 read+copy 预填（票内私有游标重定位、abort 弃票 fd 位置不变）、固定 VA 复用 14 号保留链、文件背 RX＋frame_seal、匿名模式、内核透明分组（LazyRegion 增 prot/group，munmap 按组整收）；ktest 十格＋宿主 check_mmap_file＋判定表第 129 行。check **56/56**、t_mmap_file **十格全绿**、M1 偏移错/M2 去 X 位/M3 固定闸放开/M4 去封存**精确证红复绿**、默认档＋dynlink,aurorafs-rw 档**零回归 PASS**。unsafe total 718→725；棘轮 sched→memory 281；容量 +MAX_FILE_GROUP_PAGES=2048/MAX_FILE_GROUP_CHUNKS=32、MAX_VMOS 16→64；号表 111 条。
+- **片 b 基础设施**：惰性子系统 AS-aware（lazy_new_file_group 带 AS 走 aspace_map_slot、lazy_release AS 分支、lazy_protect/leaf 走区间所属根）；66 号 mprotect_range 兜底（非惰性映射 RELRO）；port_musl 动态页粒度 mmap/munmap/mprotect＋__set_thread_area.s 158→120＋__syscall_cp tag 翻译（__aurora_nr_c）；卷单份 libc.so（PT_INTERP 直指）。
+- **既有欠账暴露（归因闭合，未改）**：① mmap-file 单档 t_proc_kill HANG（44297 同点，链接序触发）；② 组合档 t_timer_ticks_recur 布局性抖动（三步隔离实验排除本片语义）。
+- **S2.5c 端到端阻塞（如实登记）**：真实 musl hello_dyn spawn_dyn 峰值约 38 项资源 > MAX_OWNED=24（-6）；直接抬 48 撑爆 mod.rs:3421 discard_asmaps 按 MAX_OWNED 开的栈数组（#DF，AGENTS 栈纪律），adopt_asmaps 同形。须先把全容量临时栈袋改分批锁外 Drop（或堆化/转移子进程袋）再抬容量——sched 语义变更，**另立子 ADR**。已验证里程碑：121 readback_ok=true、子进程无 #GP/#PF 跑到 ld.so 晚期、RELRO 兜底生效。
+- **未验证**：完整 129 行判定链留合并态重验；Miri/fuzz、真机、VMware 未跑。AOCI：mm.rs 已变动但 MCP 工具不在本会话工具表，索引未更新。

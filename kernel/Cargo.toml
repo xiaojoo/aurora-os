@@ -117,6 +117,8 @@ proc-dev = ["fs-open"]
 mount = ["fs-open"]
 # ADR-893（S2.5）：动态链接（PT_INTERP/ET_DYN 解析、auxv、AT_RANDOM）。默认关。
 dynlink = ["fs-open"]
+# ADR-894（S2.5c 前置）：文件背 mmap 与可执行映射（121 号）。默认关（ADR-298 先例）。
+mmap-file = ["fs-open"]
 # S6：flush 负样本，命令未完成却必须被判定为不可发布。
 fault-ahci-flush-timeout = []
 # S6：root 发布跳过 flush 的负样本。

@@ -70,6 +70,8 @@ def port_syscall_arch(text: str) -> str:
         "GETRANDOM": 0x2015,
         "FUTEX": 0x2016,
         "IOCTL": 0x2017,
+        # ADR-894（S2.5c 前置）：文件背/固定 VA 映射。
+        "MMAP_FILE": 0x2018,
     }
     lines = [
         "/* Aurora build-local port: Linux-facing musl syscall tags are translated",
@@ -95,6 +97,7 @@ def port_syscall_arch(text: str) -> str:
         "\tcase AURORA_TAG_MMAP: return 64;",
         "\tcase AURORA_TAG_MUNMAP: return 65;",
         "\tcase AURORA_TAG_MPROTECT: return 66;",
+        "\tcase AURORA_TAG_MMAP_FILE: return 121;",
         "\tcase AURORA_TAG_EXIT:",
         "\tcase AURORA_TAG_EXIT_GROUP: return 3;",
         "\tcase AURORA_TAG_CLOCK_GETTIME: return 32;",
@@ -137,6 +140,12 @@ def port_syscall_arch(text: str) -> str:
     lines += [
         "/* No Linux VDSO is present in the Aurora static image. */",
         "#define IPC_64 0",
+        "",
+        "/* ADR-894 片 b：__syscall_cp 汇编路径绕过 __syscallN 内联翻译，",
+        " * 直接拿原始 tag 进 int 0x80 ⇒ 未知号 -1（write/read 全败，ld.so 错误",
+        " * 消息写不出、RELRO 之外的失败被吞）。这里给汇编一个全局翻译入口，",
+        " * 复用同一份 __aurora_syscall_number，不另维一张表。weak：头文件多 TU 包含。 */",
+        "__attribute__((__weak__)) long __aurora_nr_c(long n) { return __aurora_syscall_number(n); }",
         "",
     ]
     return "\n".join(lines)
@@ -447,6 +456,61 @@ weak_alias(__fstat, fstat);
 
 
 def port_mmap(text: str) -> str:
+    if os.environ.get("AURORA_MUSL_DYNAMIC") == "1":
+        return '''#include <unistd.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <stdint.h>
+#include <limits.h>
+#include "syscall.h"
+#include "libc.h"
+
+static void dummy(void) { }
+weak_alias(dummy, __vm_wait);
+
+/* ADR-894 片 b：页粒度映射（动态模式）。内核 121/65/66 只接受整段操作，
+ * port 把 musl 的范围请求拆成逐页调用，RELRO 的 partial mprotect 因此天然
+ * 成为逐页整段。MAP_FIXED 替换语义：先卸目标页再映（内核冲突明确拒）。
+ * 匿名 X 仍拒（W^X，ADR-070）；文件背 X 走 121＋内核封存。 */
+void *__mmap(void *start, size_t len, int prot, int flags, int fd, off_t off)
+{
+    if (!len) return (void *)__syscall_ret(-EINVAL);
+    if (len >= PTRDIFF_MAX || len > 8 * 1024 * 1024)
+        return (void *)__syscall_ret(-ENOMEM);
+    if (!(flags & MAP_PRIVATE) || (flags & ~(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS)))
+        return (void *)__syscall_ret(-ENOSYS);
+    if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))
+        return (void *)__syscall_ret(-ENOSYS);
+    if (((uintptr_t)start | (uintptr_t)off) & (PAGE_SIZE - 1))
+        return (void *)__syscall_ret(-EINVAL);
+    long h = -1;
+    if (flags & MAP_ANONYMOUS) {
+        if (prot & PROT_EXEC) return (void *)__syscall_ret(-EACCES);
+    } else {
+        if (fd < 0) return (void *)__syscall_ret(-EINVAL);
+        h = __syscall1(AURORA_TAG_FD_LOOKUP, fd);
+        if (h < 0) return (void *)__syscall_ret(h);
+    }
+    long abits = !!(prot & PROT_WRITE) | (!!(prot & PROT_EXEC) << 1);
+    size_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+    uintptr_t base = (uintptr_t)start, got = 0;
+    for (size_t i = 0; i < pages; i++) {
+        uintptr_t va = base ? base + i * PAGE_SIZE : 0;
+        if (va && (flags & MAP_FIXED)) __syscall1(AURORA_TAG_MUNMAP, (long)va);
+        long r = __syscall6(AURORA_TAG_MMAP_FILE, h, (long)(off + (off_t)(i * PAGE_SIZE)),
+                            PAGE_SIZE, abits, (long)va, 0);
+        if (r < 0) {
+            for (size_t j = 0; j < i; j++)
+                __syscall1(AURORA_TAG_MUNMAP, (long)(got + j * PAGE_SIZE));
+            return (void *)__syscall_ret(r);
+        }
+        if (!got) { got = (uintptr_t)r; base = got; }
+    }
+    return (void *)got;
+}
+
+weak_alias(__mmap, mmap);
+'''
     return '''#include <unistd.h>
 #include <sys/mman.h>
 #include <errno.h>
@@ -476,6 +540,32 @@ weak_alias(__mmap, mmap);
 
 
 def port_munmap(text: str) -> str:
+    if os.environ.get("AURORA_MUSL_DYNAMIC") == "1":
+        return '''#include <sys/mman.h>
+#include <errno.h>
+#include <stdint.h>
+#include "syscall.h"
+#include "libc.h"
+
+static void dummy(void) { }
+weak_alias(dummy, __vm_wait);
+
+/* ADR-894 片 b：逐页整段释放；-8（未映射）容忍（Linux munmap 语义）。 */
+int __munmap(void *start, size_t len)
+{
+    if (!start || !len) return __syscall_ret(-EINVAL);
+    __vm_wait();
+    uintptr_t a = (uintptr_t)start & -PAGE_SIZE;
+    uintptr_t end = ((uintptr_t)start + len + PAGE_SIZE - 1) & -PAGE_SIZE;
+    for (; a < end; a += PAGE_SIZE) {
+        long r = __syscall1(AURORA_TAG_MUNMAP, (long)a);
+        if (r < 0 && r != -8) return __syscall_ret(r);
+    }
+    return 0;
+}
+
+weak_alias(__munmap, munmap);
+'''
     return '''#include <sys/mman.h>
 #include <errno.h>
 #include "syscall.h"
@@ -496,6 +586,32 @@ weak_alias(__munmap, munmap);
 
 
 def port_mprotect(text: str) -> str:
+    if os.environ.get("AURORA_MUSL_DYNAMIC") == "1":
+        return '''#include <sys/mman.h>
+#include <errno.h>
+#include <stdint.h>
+#include "libc.h"
+#include "syscall.h"
+
+/* ADR-894 片 b：逐页整段 W→R（RELRO）；v1 无 W→X。 */
+int __mprotect(void *addr, size_t len, int prot)
+{
+    if (!addr || !len) return __syscall_ret(-EINVAL);
+    if ((prot & PROT_EXEC) || !(prot & PROT_READ) ||
+        (prot & ~(PROT_READ | PROT_WRITE)))
+        return __syscall_ret(-ENOSYS);
+    uintptr_t a = (uintptr_t)addr & -PAGE_SIZE;
+    uintptr_t end = ((uintptr_t)addr + len + PAGE_SIZE - 1) & -PAGE_SIZE;
+    long w = !!(prot & PROT_WRITE);
+    for (; a < end; a += PAGE_SIZE) {
+        long r = __syscall3(AURORA_TAG_MPROTECT, (long)a, PAGE_SIZE, w);
+        if (r < 0) return __syscall_ret(r);
+    }
+    return 0;
+}
+
+weak_alias(__mprotect, mprotect);
+'''
     return '''#include <sys/mman.h>
 #include <errno.h>
 #include <stdint.h>
@@ -664,7 +780,14 @@ __clone:
 
 
 def port_syscall_cp_asm(text: str) -> str:
-    return replace_once(text, '\tsyscall', '\tint $0x80', 'cp assembly entry')
+    text = replace_once(text, '\tsyscall', '\tint $0x80', 'cp assembly entry')
+    # ADR-894 片 b：n 在 rsi→rax 后、参数搬移前，保参调用 __aurora_nr_c 翻译 tag。
+    # 此刻 r11=cancel 指针、rdx/rcx/r8/r9=a1..a4、栈上 a5/a6；5 push 后 rsp 16 对齐。
+    anchor = '\tmov %rsi,%rax\n'
+    block = ('\tpush %rdx\n\tpush %rcx\n\tpush %r8\n\tpush %r9\n\tpush %r11\n'
+             '\tmov %rax,%rdi\n\tcall __aurora_nr_c\n'
+             '\tpop %r11\n\tpop %r9\n\tpop %r8\n\tpop %rcx\n\tpop %rdx\n')
+    return replace_once(text, anchor, anchor + block, 'cp tag translation')
 
 
 def port_makefile(text: str) -> str:
@@ -713,6 +836,13 @@ def port_mallocng_brk(text: str) -> str:
                         "#define brk(p) ((uintptr_t)0)", "mallocng uses Aurora mmap")
 
 
+def port_set_thread_area(text: str) -> str:
+    # ADR-894 片 b：musl 的 __set_thread_area 是汇编，硬编码 Linux 158 号直接 syscall，
+    # 绕过端口 tag 翻译；Aurora arch_prctl=120（ADR-893）。不改则 __init_tp 得 -1，
+    # musl __dls2b 走 a_crash（hlt）——实测 #GP(0) 于用户态。
+    return replace_once(text, "movl $158,%eax", "movl $120,%eax", "Aurora arch_prctl number")
+
+
 def main() -> int:
     actual = sha256_file(ARCHIVE)
     if actual != ARCHIVE_SHA256:
@@ -755,8 +885,16 @@ def main() -> int:
         "src/signal/x86_64/restore.s": port_restore,
         "src/thread/x86_64/clone.s": port_clone,
         "src/thread/x86_64/syscall_cp.s": port_syscall_cp_asm,
+        "src/thread/x86_64/__set_thread_area.s": port_set_thread_area,
         "Makefile": port_makefile,
     }
+    # ADR-893 S2.5c：动态模式跳过静态专用补丁——crt_arch/crt1（静态 exe 入口，动态用
+    # rcrt1+ld.so dlstart）、pthread_arch/init_tls（静态单进程去 TLS/arch_prctl；动态
+    # ld.so 须保留上游 FS-based TLS 与 arch_prctl→120）。
+    if os.environ.get("AURORA_MUSL_DYNAMIC") == "1":
+        for k in ("arch/x86_64/crt_arch.h", "crt/crt1.c",
+                  "arch/x86_64/pthread_arch.h", "src/env/__init_tls.c"):
+            transformers.pop(k, None)
 
     entries = []
     for index, (relative, transform) in enumerate(transformers.items(), 1):

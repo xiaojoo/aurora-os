@@ -3453,6 +3453,15 @@ fn kernel_half_frozen() -> bool {
 pub const MAX_LAZY_REGIONS: usize = 4096;
 pub const MAX_LAZY_PAGES: usize = 64;
 
+/// ADR-894：`group` 字段的"无组"哨兵（64 号匿名区间与历史区间）。
+pub const NO_GROUP: u16 = u16::MAX;
+/// ADR-894：单个文件背/固定 VA 映射组的总页数上限（2048 页 = 8 MiB）。
+/// libc.so 689KB≈173 页在此之内；再大须另裁（容量基线登记）。
+pub const MAX_FILE_GROUP_PAGES: usize = 2048;
+/// ADR-894：组内子区间数上限（= MAX_FILE_GROUP_PAGES / MAX_LAZY_PAGES）。
+/// 回滚用栈数组按此小常量开，不跟 MAX_LAZY_REGIONS 走（AGENTS 栈纪律）。
+pub const MAX_FILE_GROUP_CHUNKS: usize = 32;
+
 /// 表项。存**数值**而不是 `Option<Mapping>` 数组：后者非 Copy 不能 const 初始化，
 /// 且 Mapping::drop 会在已持 VMM 的编排里重入 VMM（重入即 L4）。归还走
 /// `unmap + phys_free` 的依次取锁编排，与 Mapping::drop 同律（解映射在归还之前，
@@ -3477,12 +3486,17 @@ struct LazyRegion {
     /// **ADR-730**：这条区间属于哪个任务（全局序号；0 = 无归属）。
     /// mmap 建的区间在任务退出时由 `lazy_release_task` 收回。
     task: u32,
+    /// ADR-894：映射权限位（bit0=W、bit1=X；0=只读/历史匿名 RW 语义）。
+    prot: u16,
+    /// ADR-894：组长槽号（成员指向组长，组长指向自己）；NO_GROUP=无组。
+    /// munmap 按组整收；退出回收仍按 task 逐条（lazy_release_task 不变）。
+    group: u16,
     /// 已填充页的物理基（帧 0 永不可分配 ⇒ 0 可作"无帧"哨兵）。
     frames: [u64; MAX_LAZY_PAGES],
 }
 
 const LAZY_EMPTY: LazyRegion =
-    LazyRegion { used: false, base: 0, pages: 0, filled: 0, owner: ModuleId(0), as_slot: u16::MAX /* = NO_ASPACE，断言在 sched 侧 */, task: 0, frames: [0; MAX_LAZY_PAGES] };
+    LazyRegion { used: false, base: 0, pages: 0, filled: 0, owner: ModuleId(0), as_slot: u16::MAX /* = NO_ASPACE，断言在 sched 侧 */, task: 0, prot: 0, group: NO_GROUP, frames: [0; MAX_LAZY_PAGES] };
 
 #[derive(Clone, Copy)]
 struct LazyTable {
@@ -3596,7 +3610,7 @@ pub(crate) fn lazy_new_tagged(pages: usize, owner: ModuleId, task: u32) -> Optio
             // 正确做法：取**调用方任务登记的 AS**（`set_aspace` 那一格），
             // 它才是这段 VA 将来真正会被访问时所在的地址空间。
             let as_slot = current_as_slot().unwrap_or(u16::MAX);
-            *r = LazyRegion { used: true, base: va.0, pages: pages as u16, filled: 0, owner, as_slot, task, frames: [0; MAX_LAZY_PAGES] };
+            *r = LazyRegion { used: true, base: va.0, pages: pages as u16, filled: 0, owner, as_slot, task, prot: 0, group: NO_GROUP, frames: [0; MAX_LAZY_PAGES] };
             // **ADR-729 打点**：>=16 页的区间只可能是用户程序 mmap 建的 —— 建出来就记一笔，
             // 好和后面"残留区间"的基址对上号（零环内边）。
             if pages >= 16 {
@@ -3609,6 +3623,187 @@ pub(crate) fn lazy_new_tagged(pages: usize, owner: ModuleId, task: u32) -> Optio
     release_va_locked(va.0);
     None
 }
+
+/// ADR-894：文件背/固定 VA 映射组的错误面（121 号据此映射 ABI 错误码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LazyFileErr {
+    /// 形状错（零长/超上限/prot 非法/W+X/未对齐）。
+    Invalid,
+    /// 固定 VA 冲突或不在用户窗口（要么原样拿到、要么明确拒绝，同 14 号）。
+    VaConflict,
+    /// 表满/帧分配失败/VA 耗尽。
+    Exhausted,
+    /// 内容填充失败（调用方读盘错）。
+    Fill,
+    /// 页表安装失败。
+    Map,
+}
+
+/// ADR-894（S2.5c 前置）：登记一段**预填**映射组，返回组基 VA。
+///
+/// 与 `lazy_new_tagged` 的区别：页不是缺页时 demand-zero 填，而是在 **syscall 上下文**
+/// 逐页分配＋填充＋安装（故障路径不读盘——页缓存锁等级与忙等形态进不了 #PF，
+/// ADR-894 §一.5）。`fill` 是调用方（sched）注入的内容提供者：mm 不认识文件系统
+/// （依赖倒置，不新增模块边）；`None` = 匿名清零。文件区间全预填，filled 建满即全置，
+/// demand-zero 不应再命中（取指故障若发生即 bug，ADR-067 决策 3 的 Kill 不变）。
+///
+/// 分组：单区间仍 ≤ MAX_LAZY_PAGES（.bss 成本钉死，ADR-178）；大段切连续子区间，
+/// 组长槽号记进每格 `group`，munmap 按组整收。VA 按 chunk 保留（首 chunk 随
+/// va_hint/内核发号，后续 chunk 在 base+delta 保留保证连续），回滚按 chunk 放手，
+/// 不留无主保留。X 帧经 frame_seal 封存（ADR-116；FI 标志随释放/再分配复位）。
+///
+/// 锁纪律（demand_zero_try 同律）：查表/登记取 VMM，phys_alloc 取 PMM，fill 在
+/// **mm 锁外**跑（调用方可能读盘），map 内取 VMM；依次获取不算嵌套。
+pub fn lazy_new_file_group(
+    total_pages: usize,
+    owner: ModuleId,
+    task: u32,
+    prot_bits: u16,
+    va_hint: u64,
+    mut fill: Option<&mut dyn FnMut(&mut [u8]) -> bool>,
+) -> Result<u64, LazyFileErr> {
+    if total_pages == 0 || total_pages > MAX_FILE_GROUP_PAGES || !is_ready() {
+        return Err(LazyFileErr::Invalid);
+    }
+    if prot_bits & !3 != 0 {
+        return Err(LazyFileErr::Invalid);
+    }
+    let w = prot_bits & 1 != 0;
+    let x = prot_bits & 2 != 0;
+    let flags = PageFlags::new(w, x, true).map_err(|_| LazyFileErr::Invalid)?;
+    if va_hint != 0 && (va_hint & (PAGE as u64 - 1)) != 0 {
+        return Err(LazyFileErr::Invalid);
+    }
+    let as_slot = current_as_slot().unwrap_or(u16::MAX);
+    let nchunks = (total_pages + MAX_LAZY_PAGES - 1) / MAX_LAZY_PAGES;
+    let mut slots: [u16; MAX_FILE_GROUP_CHUNKS] = [NO_GROUP; MAX_FILE_GROUP_CHUNKS];
+    let mut base_out: u64 = 0;
+    let mut done: usize = 0;
+    for c in 0..nchunks {
+        let chunk_pages = core::cmp::min(MAX_LAZY_PAGES, total_pages - done);
+        let va = if c == 0 {
+            if va_hint != 0 {
+                if !reserve_va_at(va_hint, chunk_pages) {
+                    lazy_file_rollback(&slots, c);
+                    return Err(LazyFileErr::VaConflict);
+                }
+                va_hint
+            } else {
+                match alloc_user_va_range(chunk_pages) {
+                    Some(v) => v.0,
+                    None => {
+                        lazy_file_rollback(&slots, c);
+                        return Err(LazyFileErr::Exhausted);
+                    }
+                }
+            }
+        } else {
+            let at = base_out + done as u64 * PAGE as u64;
+            if !reserve_va_at(at, chunk_pages) {
+                lazy_file_rollback(&slots, c);
+                return Err(LazyFileErr::VaConflict);
+            }
+            at
+        };
+        if c == 0 {
+            base_out = va;
+        }
+        // 先占槽（filled=0），填充的锁间隙里槽位不被抢；VA 未发布给用户，
+        // 同 AS 不会有故障命中这段（demand-zero 竞争窗在文件组里不存在）。
+        // 查找与登记同在一段 VMM 内；release_va 必须在锁外（它自取 VMM，重入即 L4）。
+        let slot_opt = {
+            let _g = vmm();
+            let mut found = None;
+            for i in 0..MAX_LAZY_REGIONS {
+                if !lazy_items().items[i].used {
+                    found = Some(i as u16);
+                    break;
+                }
+            }
+            if let Some(i) = found {
+                let leader = if c == 0 { i } else { slots[0] };
+                lazy_items().items[i as usize] = LazyRegion {
+                    used: true, base: va, pages: chunk_pages as u16, filled: 0,
+                    owner, as_slot, task, prot: prot_bits, group: leader,
+                    frames: [0; MAX_LAZY_PAGES],
+                };
+            }
+            found
+        };
+        let slot = match slot_opt {
+            Some(i) => i,
+            None => {
+                release_va(va);
+                lazy_file_rollback(&slots, c);
+                return Err(LazyFileErr::Exhausted);
+            }
+        };
+        slots[c] = slot;
+        for i in 0..chunk_pages {
+            let Ok(frames) = phys_alloc(0, owner) else {
+                lazy_file_rollback(&slots, c + 1);
+                return Err(LazyFileErr::Exhausted);
+            };
+            let p = frames.base().0;
+            // SAFETY: p 来自 phys_alloc，HHDM 覆盖全部 max_phys；页对齐；帧此刻归本路径独占。
+            let buf = unsafe { core::slice::from_raw_parts_mut((p + s().hhdm) as *mut u8, PAGE) };
+            let ok = match fill.as_mut() {
+                Some(f) => f(buf),
+                None => {
+                    // SAFETY: 同上，清零整页（自由帧毒化 0xA5，不填就是交陈旧内存，ADR-064 同律）。
+                    unsafe { core::ptr::write_bytes(buf.as_mut_ptr(), 0, PAGE) };
+                    true
+                }
+            };
+            if !ok {
+                if let Err(e) = phys_free(PhysAddr(p), 0, owner) {
+                    free_violation(e, PhysAddr(p), owner);
+                }
+                lazy_file_rollback(&slots, c + 1);
+                return Err(LazyFileErr::Fill);
+            }
+            // ADR-894 片 b：有 AS 的调用方映进它自己的 PML4（aspace_map_slot 走
+            // frame_get，与 14 号同律）；boot/内核上下文（as_slot=MAX）走原 map()。
+            // 懒子系统原本只为内核 PML4 工作（demand-zero/64 从未在带 AS 的任务上
+            // 被产品路径消费过）——文件背映射是第一个真实消费者，必须 AS-aware。
+            let mapres = if as_slot == u16::MAX {
+                map(VirtAddr(va + i as u64 * PAGE as u64), frames, flags)
+                    .map(|m| core::mem::forget(m))
+            } else {
+                let r = aspace_map_slot(as_slot, &[p / PAGE as u64],
+                    VirtAddr(va + i as u64 * PAGE as u64), flags, owner)
+                    .map(|m| core::mem::forget(m));
+                // phys_free 是 refcnt 感知：frame_get 后 2→1 只减不还，
+                // 最后一个 frame_put（lazy_release 的 AS 分支）收。
+                drop(frames);
+                r
+            };
+            if mapres.is_err() {
+                lazy_file_rollback(&slots, c + 1);
+                return Err(LazyFileErr::Map);
+            }
+            if x {
+                frame_seal(p / PAGE as u64);
+            }
+            let _g = vmm();
+            let r = &mut lazy_items().items[slot as usize];
+            r.frames[i] = p;
+            r.filled |= 1 << i;
+        }
+        done += chunk_pages;
+    }
+    Ok(base_out)
+}
+
+/// ADR-894：组建立失败时按已占槽逆序回收（lazy_release 同一清理实体，不复制逻辑）。
+fn lazy_file_rollback(slots: &[u16; MAX_FILE_GROUP_CHUNKS], n: usize) {
+    for k in (0..n).rev() {
+        if slots[k] != NO_GROUP {
+            lazy_release(slots[k]);
+        }
+    }
+}
+
 /// 改一段惰性区间里**已填充页**的写权限。返回改了几页。
 ///
 /// `writable=true` 走「加 P_WRITE、清 P_COW」；`false` 走「清 P_WRITE、置 P_COW」。
@@ -3621,19 +3816,27 @@ pub fn lazy_protect(base: u64, writable: bool) -> usize {
         return 0;
     }
     let _g = vmm();
-    let root = our_cr3();
-    if root == 0 {
-        return 0;
-    }
     // 先找区间（表项是 Copy，取出来就不必一直借表）
-    let mut hit: Option<(u16, u16)> = None;
+    let mut hit: Option<(u16, u16, u16)> = None;
     for r in lazy_items().items.iter() {
         if r.used && r.base == base {
-            hit = Some((r.pages, r.filled));
+            hit = Some((r.pages, r.filled, r.as_slot));
             break;
         }
     }
-    let Some((pages, filled)) = hit else { return 0 };
+    let Some((pages, filled, as_slot)) = hit else { return 0 };
+    // ADR-894 片 b：走区间所属的树（MAX=内核根；否则该 AS 的根）。
+    let root = if as_slot == u16::MAX {
+        our_cr3()
+    } else {
+        match aspace_root_locked(as_slot) {
+            Some(r) => r,
+            None => return 0,
+        }
+    };
+    if root == 0 {
+        return 0;
+    }
     let mut n = 0usize;
     for i in 0..pages as usize {
         if filled & (1 << i) == 0 {
@@ -3658,6 +3861,70 @@ pub fn lazy_protect(base: u64, writable: bool) -> usize {
     }
     n
 }
+/// ADR-894 片 b：VA 所属惰性区间的页表根（MAX=内核根；否则该 AS 的根）。
+/// 懒子系统原只为内核 PML4 工作；文件背映射是第一个带 AS 的真实消费者，
+/// protect/读回必须走正确的树。调用方须已持 VMM。
+fn lazy_root_of(va: u64) -> Option<u64> {
+    let cur_as = current_as_slot().unwrap_or(u16::MAX);
+    for r in lazy_items().items.iter() {
+        if r.used && r.as_slot == cur_as && va >= r.base && va < r.base + r.pages as u64 * PAGE as u64 {
+            return if r.as_slot == u16::MAX { Some(our_cr3()) } else { aspace_root_locked(r.as_slot) };
+        }
+    }
+    None
+}
+
+/// ADR-894 片 b：对**任意用户映射**（非惰性表登记，如 rt 14 号的 VMO 段映射）
+/// 做 W↔R 的直接 PTE 修改，走调用方当前 AS 的树。ld.so 的 RELRO mprotect 落在
+/// 内核装载器铺的段上，不在惰性表里——66 号的这条兜底让它能成功。
+/// 返回改了的页数；首页就不存在/非用户 ⇒ 0（调用方报 -8）。
+/// 只改 present+user 的叶子；遇到缺页即停（已改的计数返回）。
+pub fn mprotect_range(va: u64, len: u64, writable: bool) -> usize {
+    if !is_ready() || va == 0 || len == 0 {
+        return 0;
+    }
+    let _g = vmm();
+    let cur_as = current_as_slot().unwrap_or(u16::MAX);
+    let root = if cur_as == u16::MAX {
+        our_cr3()
+    } else {
+        match aspace_root_locked(cur_as) {
+            Some(r) => r,
+            None => return 0,
+        }
+    };
+    if root == 0 {
+        return 0;
+    }
+    let mask = if cur_as == u16::MAX { None } else { Some(AS_ON[usize::from(cur_as)].load(Ordering::Acquire)) };
+    let start = va & !(PAGE as u64 - 1);
+    let end = match (va + len).checked_add(PAGE as u64 - 1) {
+        Some(e) => e & !(PAGE as u64 - 1),
+        None => return 0,
+    };
+    let mut n = 0usize;
+    let mut a = start;
+    while a < end {
+        // SAFETY: root 是当前 AS 的 PML4；a 页对齐；持 VMM；不建表。
+        let Some(mut leaf) = (unsafe { walk_leaf_in(root, None, a, false, false, true) }) else {
+            break;
+        };
+        let v = leaf.get();
+        if v & P_PRESENT == 0 || v & P_USER == 0 {
+            break;
+        }
+        leaf.set(if writable { (v | P_WRITE) & !P_COW } else { (v & !P_WRITE) | P_COW });
+        tlb_invalidate(a);
+        match mask {
+            Some(m) => shootdown_masked(a, m),
+            None => shootdown_others(a),
+        }
+        n += 1;
+        a += PAGE as u64;
+    }
+    n
+}
+
 /// 读一个惰性区间某页的**当前可写位**（判据要证 mprotect 真的改了 PTE）。
 /// 返回 `None` = 这段不是惰性区间，或那一页还没填充（不存在 ⇒ 没有权限可言）。
 pub fn lazy_leaf_writable(va: u64) -> Option<bool> {
@@ -3665,17 +3932,62 @@ pub fn lazy_leaf_writable(va: u64) -> Option<bool> {
         return None;
     }
     let _g = vmm();
-    let root = our_cr3();
+    let root = lazy_root_of(va)?;
     if root == 0 {
         return None;
     }
-    // SAFETY: root 是当前 PML4；va 页对齐；持 VMM；不建表
+    // SAFETY: root 是区间所属 PML4；va 页对齐；持 VMM；不建表
     let leaf = unsafe { walk_leaf_in(root, None, va & !(PAGE as u64 - 1), false, false, true) }?;
     let v = leaf.get();
     if v & P_PRESENT == 0 {
         return None;
     }
     Some(v & P_WRITE != 0)
+}
+
+/// ADR-894：读一个惰性区间某页的**当前可执行位**（判据要证 RX 映射的 X 位真的置上；
+/// 写位 false 只证"不可写"，不证"可执行"——M2 变异去 X 位要能红）。同 lazy_leaf_writable 形状。
+pub fn lazy_leaf_executable(va: u64) -> Option<bool> {
+    if !is_ready() {
+        return None;
+    }
+    let _g = vmm();
+    let root = lazy_root_of(va)?;
+    if root == 0 {
+        return None;
+    }
+    // SAFETY: root 是区间所属 PML4；va 页对齐；持 VMM；不建表（lazy_leaf_writable 同律）。
+    let leaf = unsafe { walk_leaf_in(root, None, va & !(PAGE as u64 - 1), false, false, true) }?;
+    let v = leaf.get();
+    if v & P_PRESENT == 0 {
+        return None;
+    }
+    Some(v & P_NX == 0)
+}
+
+/// ADR-894：读一个惰性区间某页的帧**是否已封存**（判据要证 X 帧真的过了 frame_seal，
+/// M4 变异去封存要能红）。帧号按 VA 查表（VMM 内快照），放锁后再问 frame_sealed
+/// （它自取 PMM(30)，不在 VMM(20) 内嵌套）。返回 None = 不是惰性区间/未填充。
+pub fn lazy_frame_sealed(va: u64) -> Option<bool> {
+    if !is_ready() {
+        return None;
+    }
+    let frame = {
+        let _g = vmm();
+        let cur_as = current_as_slot().unwrap_or(u16::MAX);
+        let mut found = None;
+        for r in lazy_items().items.iter() {
+            if r.used && r.as_slot == cur_as && va >= r.base && va < r.base + r.pages as u64 * PAGE as u64 {
+                let idx = ((va - r.base) / PAGE as u64) as usize;
+                if r.filled & (1 << idx) != 0 {
+                    found = Some(r.frames[idx]);
+                }
+                break;
+            }
+        }
+        found
+    }?;
+    Some(frame_sealed(frame / PAGE as u64))
 }
 
 /// #PF 修复入口（ADR-067 决策 3/4）。命中已登记区间才动手：
@@ -3794,7 +4106,30 @@ pub fn lazy_free_at(va: u64) -> bool {
     let Some((slot, _, _)) = lazy_find(va) else {
         return false;
     };
-    lazy_release(slot);
+    // ADR-894：命中文件组（group != NO_GROUP）时按组整收——组长与成员同组号，
+    // 逐条快照判定、锁外释放（lazy_release_task 同形）。匿名区间走原单条路径，
+    // 65 号返回集合不变（ADR-106 §3）。
+    let leader = {
+        let _g = vmm();
+        let r = &lazy_items().items[slot as usize];
+        if r.group == NO_GROUP { None } else { Some(r.group) }
+    };
+    match leader {
+        None => lazy_release(slot),
+        Some(l) => {
+            let cur_as = current_as_slot().unwrap_or(u16::MAX);
+            for i in 0..MAX_LAZY_REGIONS {
+                let hit = {
+                    let _g = vmm();
+                    let r = &lazy_items().items[i];
+                    r.used && r.group == l && r.as_slot == cur_as
+                };
+                if hit {
+                    lazy_release(i as u16);
+                }
+            }
+        }
+    }
     true
 }
 
@@ -3829,6 +4164,49 @@ fn lazy_release(slot: u16) {
         *r = LAZY_EMPTY;
         s
     };
+    // ADR-894 片 b：带 AS 的区间走 AS-aware 清理（AspaceMapping::Drop 同律：
+    // 读叶子实际帧→清叶子→shootdown_masked→锁外 frame_put）；
+    // MAX（boot/内核）区间走原 unmap+phys_free 路径，一字不改。
+    if snap.as_slot != u16::MAX {
+        let mut actual = [0u64; MAX_LAZY_PAGES];
+        let mut n = 0usize;
+        {
+            let _g = vmm();
+            let live = aspace_root_locked(snap.as_slot);
+            if let Some(root) = live {
+                let mask = AS_ON[usize::from(snap.as_slot)].load(Ordering::Acquire);
+                for i in 0..snap.pages as usize {
+                    if snap.filled & (1 << i) == 0 {
+                        continue;
+                    }
+                    let a = snap.base + i as u64 * PAGE as u64;
+                    // SAFETY: root 刚核对过，叶子是本区间铺的，持 VMM。
+                    if let Some(mut leaf) = unsafe { walk_leaf_in(root, None, a, false, false, false) } {
+                        let v = leaf.get();
+                        if v & P_PRESENT != 0 {
+                            actual[n] = (v & ADDR_MASK) / PAGE as u64;
+                            n += 1;
+                        }
+                        leaf.set(0);
+                        tlb_invalidate(a);
+                        shootdown_masked(a, mask);
+                    }
+                }
+                release_va_locked(snap.base);
+                if let Some(e) = aspaces().items.get_mut(usize::from(snap.as_slot)) {
+                    if e.used {
+                        e.mapped = e.mapped.saturating_sub(n as u32);
+                    }
+                }
+            }
+        }
+        for f in actual.iter().take(n) {
+            if let Err(err) = frame_put(*f) {
+                free_violation(err, PhysAddr(*f * PAGE as u64), snap.owner);
+            }
+        }
+        return;
+    }
     for i in 0..snap.pages as usize {
         if snap.filled & (1 << i) == 0 {
             continue;

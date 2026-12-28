@@ -219,6 +219,10 @@ public_api = [
   "mm::lazy_protect",
   "mm::MAX_LAZY_PAGES",
   "mm::lazy_new",
+  "mm::lazy_new_file_group",
+  "mm::mprotect_range",
+  "mm::LazyFileErr",
+  "mm::MAX_FILE_GROUP_PAGES",
   "mm::demand_zero_count",
   "mm::demand_zero_lost",
   "mm::lazy_region_count",
@@ -1880,13 +1884,13 @@ known_scc = [
   "capability->sync" = 7
   # ADR-730: current_of(self_slot()) in sys_mmap => measured 546.
   # ADR-892：sys_mount/umount2/switch_root 的 TrapFrame 引用等，sched->arch 553→562。
-  "sched->arch" = 577  # ADR-893 S2.5b：preempt_point FS 保存恢复 + sys_arch_prctl 的 wrmsr/rdmsr/MSR_FS_BASE，562→577
+  "sched->arch" = 583  # ADR-894：sys_mmap_file 的 self_slot/TrapFrame 引用与 ktest 装填，577→583（ADR-893 先例）
   "sched->boot" = 1
   # ADR-890（2026-12-28）：合成命名空间 22 号 grant 解析 + kind_of/fd_io 的 SynthFile/SynthDir
   # 结构臂（与 Aurora 臂同形），sched->capability 233→236 登记增长（ADR-766 先例）。
   # capability->storage 保持 44：本片记录编码放 proc_dev、VfsError 用文件内已导入短名，零增长。
   # ADR-892：check_mount_authority 与 open 计数失败关句柄，sched->capability 236→240。
-  "sched->capability" = 240
+  "sched->capability" = 245  # ADR-894：sys_mmap_file 的 begin_read/abort/Handle 引用，240→245
   "sched->diagnostics" = 11
   # ADR-767 完整版 live-iso：e1000 的 PCI 认领/时间等待/DHCP 构造改经 virtio 同模块辅助，
   # sched->driver 从 38 收紧到实测 35。
@@ -1902,9 +1906,9 @@ known_scc = [
   # ADR-754: +1 (`spawn_user_held` 的签名里 `mm::MmError` 那一行；保持位本身不碰 memory)。
   # ADR-861：dyntable 从 memory 提升为 crate 根叶模块；实测 sched->memory 仍为 265
   # （`use` 行不计站点，别名只挡住信号正文里的 `dyntable::` 短名），棘轮不变。
-  "sched->memory" = 266  # ADR-893：process_start 填 AT_RANDOM 的 vmo_write，265→266
+  "sched->memory" = 281  # ADR-894：lazy_new_file_group/LazyFileErr/MAX_FILE_GROUP_PAGES/mprotect_range 与 ktest 十格的 mm 引用，266→281
   "sched->network" = 151
-  "sched->storage" = 128  # ADR-892：三号实现 + mount_err + open 计数钩子，116→128（ADR-883 曾收紧）
+  "sched->storage" = 134  # ADR-894：sys_mmap_file 的 AhciDisk/PartitionView 引用，128→134
   # ADR-872：signal::interrupt_pending 接入等待中断；sched/user.rs 顶层引入
   # `crate::sync::{WaitError, WaitOutcome}`，等待分支改裸名，棘轮 36→34。
   # ADR-878：删除 18/29 约 3 秒超时兜底——不再引用等待队列摘链/定时器取消与墙钟预算，

@@ -33,7 +33,10 @@ pub const MOD_VMO: ModuleId = ModuleId(20);
 // 装载器给的段 VMO。两代 3 段 ELF 就要 6 格，再算 si/栈/临时，8 格必满
 // （2026-11-17 实测：execprobe 建第 3 个段 VMO 时 -6）。VmoEntry 每条 152 字节，
 // 表从 1.2 KiB 涨到 2.4 KiB——对"堆上限 2048"的约束无影响（静态表不在堆上）。
-pub const MAX_VMOS: usize = 16;
+// ADR-894 片 b：16→64。真实 musl libc.so 689KB 四 LOAD 段 146 页，rt 按 ≤16 页
+// 分批建 11 个段 VMO，加 hello 段/栈/SI 与 boot 常驻 shell 的 VMO，16 格实测 -6
+// （muslprobe spawn_dyn err=-6）。64×152B≈9.5KiB .bss，容量基线同步登记。
+pub const MAX_VMOS: usize = 64;
 pub const MAX_VMO_PAGES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

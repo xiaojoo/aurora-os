@@ -461,6 +461,9 @@ pub const SYS_UMOUNT2: u64 = 111;
 pub const SYS_SWITCH_ROOT: u64 = 112;
 /// ADR-893 S2.5b：arch_prctl（TLS FS 基址）。
 pub const SYS_ARCH_PRCTL: u64 = 120;
+/// ADR-894（S2.5c 前置）：文件背/固定 VA 映射。rdi=文件句柄（RIGHT_READ，u64::MAX=匿名）、
+/// rsi=页对齐偏移、rdx=长度、r10=prot（bit0=W、bit1=X）、r8=addr（0=内核发）。
+pub const SYS_MMAP_FILE: u64 = 121;
 
 pub const SYS_NOT_A_NUMBER: u64 = 99;
 /// 任务自己结束（§10.2 的 ABI：号在 rax）。
@@ -703,6 +706,123 @@ fn sys_mmap(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     base
 }
 
+/// 121：`mmap_file` —— 文件背/固定 VA 映射（ADR-894，S2.5c 前置）。
+///
+/// rdi=文件句柄（RIGHT_READ；`u64::MAX`=匿名清零）、rsi=页对齐文件偏移、
+/// rdx=长度（字节，向上圆整到页）、r10=prot（bit0=W、bit1=X）、r8=addr（0=内核发，
+/// 非 0=固定 VA，复用 14 号保留链，冲突明确拒）。
+///
+/// 与 64 号的分工：64 号只做匿名惰性（返回集合钉死，ADR-106 §3/ADR-177）；
+/// 121 号做文件背＋固定 VA＋可执行（文件背 RX，匿名 X 仍拒，W^X 由 PageFlags
+/// 构造期兜底）。内容在 **syscall 上下文预填**（故障路径不读盘，ADR-894 §一.5），
+/// 登记进惰性表（prot/group），munmap 按组整收、退出按 task 回收。
+///
+/// fd 位置不变：票内私有游标重定位（ReadTicket::reposition），映射完 abort 弃票。
+#[cfg(all(feature = "handles", feature = "mmap-file"))]
+fn sys_mmap_file(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let len = frame.rdx;
+    if len == 0 {
+        return E_INVALID;
+    }
+    let Some(pages_u64) = len.checked_add(mm::PAGE as u64 - 1).map(|v| v / mm::PAGE as u64) else {
+        return E_INVALID;
+    };
+    let Ok(pages) = usize::try_from(pages_u64) else { return E_INVALID };
+    if pages == 0 || pages > mm::MAX_FILE_GROUP_PAGES {
+        return E_EXHAUSTED;
+    }
+    let prot = frame.r10;
+    if prot & !3 != 0 {
+        return E_INVALID;
+    }
+    let anon = frame.rdi == u64::MAX;
+    // 匿名 X 仍拒（ADR-070 W^X）；文件背 X 由内核 read+copy＋封存保住安全理由。
+    if anon && prot & 2 != 0 {
+        return E_DENIED;
+    }
+    if prot & 3 == 3 {
+        return E_DENIED; // W+X（PageFlags::new 同拒，这里先拒给明确错误码）
+    }
+    let addr = frame.r8;
+    if addr != 0 && addr % mm::PAGE as u64 != 0 {
+        return E_INVALID;
+    }
+    let task_gi = crate::sched::current_of(crate::arch::x86_64::cpu::self_slot()) as u32;
+    let err_map = |e: mm::LazyFileErr| -> u64 {
+        match e {
+            mm::LazyFileErr::Invalid => E_INVALID,
+            mm::LazyFileErr::VaConflict => E_NOT_SUPPORTED,
+            mm::LazyFileErr::Exhausted => E_EXHAUSTED,
+            mm::LazyFileErr::Fill | mm::LazyFileErr::Map => E_IO,
+        }
+    };
+    if anon {
+        return match mm::lazy_new_file_group(pages, crate::vmo::MOD_VMO, task_gi, prot as u16, addr, None) {
+            Ok(base) => {
+                MMAP_FILE_CALLS.fetch_add(1, Ordering::Relaxed);
+                MMAP_FILE_PAGES.fetch_add(pages as u64, Ordering::Relaxed);
+                base
+            }
+            Err(e) => err_map(e),
+        };
+    }
+    let off = frame.rsi;
+    if off % mm::PAGE as u64 != 0 {
+        return E_INVALID;
+    }
+    let h = crate::capability::handle::Handle(frame.rdi);
+    let mut ticket = match crate::capability::handle::begin_read(h, owner) {
+        Ok(t) => t,
+        Err(e) => return handle_err(e),
+    };
+    let size = ticket.size() as u64;
+    let size_rounded = (size + mm::PAGE as u64 - 1) & !(mm::PAGE as u64 - 1);
+    // 偏移越 EOF / 长度超圆整后文件尾 → 拒（ADR-409 BeyondEof 语义；末页不足零填）。
+    if size == 0 || off >= size_rounded || off + len > size_rounded {
+        crate::capability::handle::abort(ticket);
+        return E_INVALID;
+    }
+    let disk = crate::filesystem::vfs::AhciDisk { port: ticket.port() };
+    let part = ticket.partition();
+    let repos = match part {
+        None => ticket.reposition(&disk, off as u32),
+        Some(p) => ticket.reposition(&crate::filesystem::vfs::PartitionView { inner: &disk, part: p }, off as u32),
+    };
+    if repos.is_err() {
+        crate::capability::handle::abort(ticket);
+        return E_IO;
+    }
+    // 内容提供者：顺序读票内游标（已重定位到 off），末页不足零填。
+    // mm 不认识文件系统（依赖倒置）；读盘在 mm 锁外（syscall 上下文）。
+    let mut fill = |buf: &mut [u8]| -> bool {
+        let r = match part {
+            None => ticket.read_chunk(&disk, buf),
+            Some(p) => ticket.read_chunk(&crate::filesystem::vfs::PartitionView { inner: &disk, part: p }, buf),
+        };
+        match r {
+            Ok(n) => {
+                for b in &mut buf[n..] {
+                    *b = 0;
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    let res = mm::lazy_new_file_group(pages, crate::vmo::MOD_VMO, task_gi, prot as u16, addr, Some(&mut fill));
+    // 弃票不回写游标：fd 位置不变（Linux mmap 语义）。
+    crate::capability::handle::abort(ticket);
+    match res {
+        Ok(base) => {
+            MMAP_FILE_CALLS.fetch_add(1, Ordering::Relaxed);
+            MMAP_FILE_PAGES.fetch_add(pages as u64, Ordering::Relaxed);
+            base
+        }
+        Err(e) => err_map(e),
+    }
+}
+
 /// 65：`munmap` —— 释放 64 号返回的那段。`rdi`=VA。
 ///
 /// **不校验长度**：惰性区间的粒度是整段（ADR-067 决策 1），部分释放会把
@@ -741,8 +861,20 @@ fn sys_mprotect(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if va == 0 || len == 0 {
         return E_INVALID;
     }
+    // 可执行位今天拒（同 mmap）
+    if frame.rdx & 2 != 0 {
+        return E_DENIED;
+    }
+    let writable = frame.rdx & 1 != 0;
     let Some((_slot, base, pages)) = mm::lazy_find(va) else {
-        return E_NOT_FOUND;
+        // ADR-894 片 b：非惰性映射（rt 14 号铺的 VMO 段，ld.so RELRO 的目标）
+        // 走 AS-aware 直接 PTE 修改兜底。
+        let n = mm::mprotect_range(va, len, writable);
+        if n == 0 {
+            return E_NOT_FOUND;
+        }
+        MPROTECT_CALLS.fetch_add(1, Ordering::Relaxed);
+        return n as u64;
     };
     // 区间必须整段覆盖：部分 mprotect 要拆区间，而表里没有拆分记录（同 munmap 的理由）
     let want_end = match va.checked_add(len) {
@@ -753,11 +885,6 @@ fn sys_mprotect(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if va != base || want_end != have_end {
         return E_NOT_SUPPORTED;
     }
-    // 可执行位今天拒（同 mmap）
-    if frame.rdx & 2 != 0 {
-        return E_DENIED;
-    }
-    let writable = frame.rdx & 1 != 0;
     let n = mm::lazy_protect(base, writable);
     if n == 0 && pages != 0 {
         // 一页都没改：区间里全是未填充页，或者页表改失败。
@@ -6740,6 +6867,11 @@ static MMUNMAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static MPROTECT_CALLS: AtomicU64 = AtomicU64::new(0);
 /// mmap 累计发出去的页数（判据要能与 munmap 的归还对账）。
 static MMAP_PAGES: AtomicU64 = AtomicU64::new(0);
+/// ADR-894：121 号调用/页数计数（判据与宿主机对账用，64 号同律）。
+#[cfg(all(feature = "handles", feature = "mmap-file"))]
+static MMAP_FILE_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "handles", feature = "mmap-file"))]
+static MMAP_FILE_PAGES: AtomicU64 = AtomicU64::new(0);
 /// ADR-177 文件族：`create`/`unlink` 的成功次数。**分开数**：合成一个数看不出
 /// 「建了 10 个删了 9 个」与「建了 1 个删了 0 个」的区别。
 static FS_CREATE_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -7428,6 +7560,10 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_ARCH_PRCTL => sys_arch_prctl(frame),
         #[cfg(not(all(feature = "handles", feature = "dynlink")))]
         SYS_ARCH_PRCTL => nosys(),
+        #[cfg(all(feature = "handles", feature = "mmap-file"))]
+        SYS_MMAP_FILE => sys_mmap_file(frame),
+        #[cfg(not(all(feature = "handles", feature = "mmap-file")))]
+        SYS_MMAP_FILE => nosys(),
         #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
         SYS_FTRUNCATE => sys_ftruncate(frame),
         #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
