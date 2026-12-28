@@ -44262,3 +44262,9 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
 - VMware 实机前后对比（同机 `vmrun` UEFI 开机）：改前 `存储没认领上 TooManyPorts(30)`、根 `总容量=17408B 文件=5 目录=1`、无 `/w`；改后 `boot: 存储已认领 abar=0xff828000 端口=30`（30 个端口全部起口）、根 `总容量=34336768B 已用=332B 文件=18 目录=14`、`/w 可写卷 文件=3项 可写=true`，`desktop-ui: ready` 到达，`TooManyPorts/panic/#DF/fatal` 全为 0。
 - 未验证与边界：① 测试盘无 M6 状态区故 `boot_guard` 判 `模式=Safe`（既有保护语义，非本次缺陷）；② 未在 VMware GUI 内自动化点击写文件并断电重启验证 `.vmdk` 写持久（QEMU 写盘 ktest 已覆盖驱动写路径）；③ `/` 与 `/w` 固定口 5/口 4、BIOS `bootstrap_va_res` OOM 未在本片处理（归后续 P0.2/P0.3 ADR）；④ 未跑完整 130 行判定矩阵、Miri、600s fuzz 与物理真机 M7；⑤ 早先在旧提交 `1974b11f` 上跑的后台矩阵于 00:56 外部中断未完成（50 个 run 日志、`matrix_test.exit` 未生成），不作矩阵结论；⑥ AOCI MCP 工具本会话未挂载，索引未更新（未改受管 `mm.rs`）。
 
+## ADR-883：统一块源视图与按卷标识根挂载 ADR 起草（仅方向裁决、代码未实现，2026-12-28）
+
+- 背景：ADR-882 已解锁 VMware 30 端口 AHCI 认领，但 `/` 根与 `/w` 仍绑 AHCI 端口号（`fs_open::PORT=5`、`fs_rw::PORT=4`），GPT 盘因保护性 MBR 不能直接整盘挂 FAT32。使用者批准按长期演进 P0.2/P0.3 起草 ADR-883。
+- 裁决要点（经三处搜索与源码核实后定稿）：复用已存在的 `PartitionView`（`vfs.rs`）与 `gpt` 流式解析（`Entry.unique_guid` 作 `PARTUUID`），不新造 `PartitionDisk`；新增 Limine 11 `ExecutableCmdline`（`cmdline:` 键）有界读取并启动早期拷贝进内核静态缓冲，纯解析 `root=PARTUUID`/`root=UUID`（`BPB_VolID` BPB 偏移 67 原扇区读）；`Block` 加默认 0 的 `volume_cache_salt()` 区分同物理盘不同分区的卷缓存键（不动 ADR-113 `disk_key` 物理分桶，盐为 0 时旧指纹逐位不变）；打通 `fs_open`/`Opened`/`OpenedNode`/句柄/exec 四条读路径避免句柄仍按口号重建 `AhciDisk`；默认不传 `root=` 时行为逐位不变并保留 `PORT=5`（过 `check-fat32-ports`），显式 `root=` 解析失败时失败关闭绝不静默退回口 5。
+- 本轮边界与实测：本轮**只入库 ADR 文档与 INDEX（848→850 中的第 850 份）**，代码未实现、无运行时新读数、未改任何源码/锁序/syscall。在 WSL2 纯 LF 隔离树上实测 `do_build([])` + `do_check(elf)` **56/56 全绿（rc=0）**。验收判据（含 QEMU 非口 5 GPT 分区正样本与不存在的 GUID 负样本、5 组变异、真 VMware 口 1 分区根测试）全部在 ADR-883 中标明待实施片执行。AOCI MCP 工具本会话未挂载，索引未更新（未改 `mm.rs`）。
+
