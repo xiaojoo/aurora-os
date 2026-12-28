@@ -2862,6 +2862,33 @@ def check_proc_dev_ns(log: str) -> list[str]:
     return bad
 
 
+# ADR-892：mount 动态挂载表证据行（与内核 t_mount_ns 的 log_info! 逐字同形）。
+MNTNS_RE = re.compile(
+    r"mount-ns: auth=(true|false) mnt=(true|false) read=(true|false) busy=(true|false) "
+    r"dup=(true|false) ro=(true|false) switch=(true|false) back=(true|false) guard=(true|false) "
+    r"dupmnt=(true|false) ⇒ (true|false)"
+)
+
+
+def check_mount_ns(log: str) -> list[str]:
+    """ADR-892 第二台仪器：ktest 点名 + 九格全真 + 挂/卸/根重绑 witness 行必须在串口。"""
+    bad = ktest_row(log, "t_mount_ns")
+    m = MNTNS_RE.search(log)
+    if not m:
+        bad.append("串口没有 `mount-ns:` 证据行（挂载用例没跑到结论）")
+        return bad
+    names = ("auth", "mnt", "read", "busy", "dup", "ro", "switch", "back", "guard", "dupmnt")
+    for i, nm in enumerate(names, start=1):
+        if m.group(i) != "true":
+            bad.append(f"mount-ns 证人 {nm} 格不成立")
+    if m.group(11) != "true":
+        bad.append("mount-ns 总结论不为 true")
+    for witness in ("mount: ok target=/PROJECT", "umount: ok target=/PROJECT", "switch_root: ok new_root=/PROJECT"):
+        if witness not in log:
+            bad.append(f"串口缺 witness 行：{witness}")
+    return bad
+
+
 def check_fs_open_ring3(log: str) -> list[str]:
     """FS-03 判定行：ring3 任务自己读回来的数，由宿主机按当时那块多级卷独立重算。
 
@@ -16142,6 +16169,15 @@ def do_test(timeout: int) -> int:
         print("    对账:", x)
     IMAGE.unlink(missing_ok=True)
 
+    print("=== ADR-892 S2.2：mount/umount2/switch_root 动态挂载表（真实分派 110/111/112 + witness 对账）===")
+    IMAGE.unlink(missing_ok=True)
+    mnv, mnrc, mnlog = do_run(["mount", "fs-rw"], max(timeout, 180))
+    mn_bad = check_mount_ns(mnlog)
+    mn_verdict = "CONTENT-MISMATCH" if (mnv == "PASS" and mn_bad) else mnv
+    for x in mn_bad:
+        print("    对账:", x)
+    IMAGE.unlink(missing_ok=True)
+
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
         ("负样本", nv, nrc, "FAIL", 35),
@@ -16386,6 +16422,8 @@ def do_test(timeout: int) -> int:
         ("DSDT _S5 包与 acpi-s5 常量对账", ds_verdict, dsrc, "PASS", 0),
         # ADR-890：合成命名空间。内核绿而宿主独立重算的 version/meminfo 文本对不上 ⇒ CONTENT-MISMATCH
         ("ADR-890 proc/dev合成命名空间", pdn_verdict, pdnrc, "PASS", 33),
+        # ADR-892：动态挂载表。内核绿而 witness/九格对不上 ⇒ CONTENT-MISMATCH
+        ("ADR-892 mount动态挂载表", mn_verdict, mnrc, "PASS", 33),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -16512,6 +16550,7 @@ def do_test(timeout: int) -> int:
         "DSDT _S5 包与 acpi-s5 常量对账": dslog,
         "S5 1000重启/10000spawn长压力": s5slog,
         "ADR-890 proc/dev合成命名空间": pdnlog,
+        "ADR-892 mount动态挂载表": mnlog,
 
     }
     all_ok = True

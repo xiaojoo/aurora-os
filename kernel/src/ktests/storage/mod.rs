@@ -33,3 +33,5 @@ mod initramfs;
 mod aurorafs;
 #[cfg(feature = "proc-dev")]
 mod proc_dev;
+#[cfg(feature = "mount")]
+mod mount;

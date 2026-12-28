@@ -1,6 +1,6 @@
 # ADR-892：mount/umount2 与动态挂载表（S2.2）——裁决问题清单
 
-状态：提议·待裁决（2026-12-28，使用者指令「起草 S2.2 mount syscall 的裁决问题清单，准备开工」；裁决后转正式契约并实施）
+状态：已采纳并验证（2026-12-28 使用者逐项裁决 D1–D9；WSL KVM 实测补记见文末）
 关联：ADR-114（静态挂载表与路径前缀命名空间，使用者已拍板）、ADR-886（S2.2 mount 授权设计输入）、ADR-883（统一块源视图与卷标识选根）、ADR-890/891（合成命名空间与 proc_dev 模块形状）、ADR-044（SCC/棘轮）、ADR-248/259（块层外层秩硬约束）、ADR-007/074（HANDLE 锁纪律）
 
 ## 一、背景与已裁决输入（不再重开）
@@ -82,8 +82,47 @@
 
 switch_root/pivot_root；fstab 持久化；mount 委托与路径白名单收窄（S2.2b）；NOEXEC/NOSUID 等 flags；MNT_FORCE；/bin /etc /lib 目录树打包（S2.3/S2.4）；动态链接（S2.5）；真机/VMware。
 
-## 六、裁决记录与实测补记
+## 六、裁决记录（2026-12-28，使用者逐项裁决）
 
-（使用者逐项裁决后填写；实施后补实测读数。）
+- **D1＝A＋switch_root**：mount + umount2 + 动态挂载表，**且 switch_root 纳入本片**（根重绑 + put_old 旧根安置；不自动 exec，调用方经 16 号自行重 exec）。fstab 持久化、目录树打包仍另片。
+- **D2＝B**：预留 **110–119 挂载族**。本片用 **mount=110、umount2=111、switch_root=112**；113–119 登记为预留（dispatch 回 nosys，未来 pivot_root 等续号）。
+- **D3＝A**：挂载能力句柄 `ObjRef::Mount { scope }`，新权限位 `RIGHT_MOUNT`；boot 授 init；普通进程无权拒 -4；委托收窄留 S2.2b。
+- **D4＝A**：source 为卷标识字符串（PARTUUID=/UUID=，复用 ADR-883 解析器）。
+- **D5＝A**：target 须现有目录；禁遮蔽 `/`、`/proc`、`/dev`、`/w`、`/aurora`（switch_root 的根重绑是显式特权例外，不走普通 mount）；重复挂载 -21。
+- **D6＝A**：fstype 显式 + 魔数双重校验；flags 仅 RDONLY=1；aurorafs-rw 档动态 AuroraFS 可写。
+- **D7＝A**：新 `IrqSpinLock` **RANK_MOUNT_TABLE=33**，全叶子临界区；探盘/魔数校验/target stat 全在锁外；busy 用每挂载开计数。**计数协议**（实施细化）：open 成功后 `mount_open_inc(port,part,mgen)` 在挂载锁内校验动态项 gen+Active 才增（失败则关句柄回 -16）；close/dup/revoke/release_proc_table 在 HANDLE 锁**外**增减（33 与 35 从不嵌套，顺序取锁）；umount 持挂载锁读 opens==0 才删（inc 与 umount 同锁串行化，无竞态窗口）。
+- **D8＝A**：仅运行期；不自动卸；busy 回 -16（E_AGAIN）；MNT_FORCE 留后续。
+- **D9＝A**：16 槽定长静态表；满表 -6；零堆；动态卷 ELF 仍走 exec_gate 验签。
+
+### 6.1 switch_root(112) 契约（D1 扩展）
+
+- 参数：rdi=new_root ptr, rsi=len, rdx=put_old ptr, r10=len, **r8=挂载能力句柄**。
+- **实施细化（mount/umount2 同）**：fstype 不用字符串而用 **tag**（1=fat32, 2=aurorafs），
+  与 flags 打包进 r9（`flags | tag<<8`）——六寄存器装得下 source/target 双 ptr+len + 句柄。
+  mount：rdi=source ptr, rsi=source len, rdx=target ptr, r10=target len, r8=句柄, r9=打包；
+  umount2：rdi=target ptr, rsi=len, rdx=flags(=0), r8=句柄。
+- new_root 须为一个**动态挂载点**的根路径；put_old 须为 new_root 卷上**现有目录**。
+- 语义（持挂载锁一次完成）：在 put_old 建动态项指向**旧根**卷（port/part）；置根覆盖项（prefix="/"、root_override）指向 new_root 卷。既有句柄持 port/part 不受影响（Linux 同形）；此后路径解析的 "/" 走新根。
+- 不自动 exec；调用方（init）自行经 16 号从新根重 exec。失败 fail-closed，不改表。
+- 错误：-4 无权/-2 路径非挂载点或 put_old 非目录/-15 参数非法/-6 满表。
+
+### 6.2 实施细化：resolve 重构与 mgen
+
+- `resolve()` 改回 owned Copy 快照 `ResolvedMount { prefix_len, port, part, writable, backend, mgen }`（静态项 mgen=0；动态项 mgen=entry.gen）；动态最长前缀优先，root_override 胜静态 "/"。
+- `OpenedNode::{File,Dir,AuroraFile,AuroraDir}` 增 `mgen: u32`（旧 `Opened` 不变——exec 路径不授句柄、不计数）。
+- 计数钩子五处：user.rs open 成功（inc 带 mgen 校验）、handle::close（dec）、handle::dup（inc plain）、revoke_task 与 release_proc_table（锁内收集 (port,part)、锁外 dec）。transfer 不改计数。
+- 环内棘轮：capability→storage 与 sched→storage 新增引用站点按 ADR-766 先例登记增长（实施后实测数填登记）。
+
+## 七、实测补记（2026-12-28，WSL2 KVM `/root/adr890-verify`，基线 `0dcef6f7`＝ADR-891 分支）
+
+1. **编译与静态门禁**：`do_check` **56/56（rc=0）**。零新增 unsafe（Once/IrqSpinLock 用既有原语）；新锁 `RANK_MOUNT_TABLE=33` 按硬约束 4 四件齐全（lock-order.md 登记、代码 rank、`mount_lock_reentry_guard` 判据、变异档重入升 L4 留证）。SCC 两环原样（新边 storage→sync/driver 既有、capability/sched→storage 既有）。棘轮登记增长（ADR-766 先例）：capability→storage 44→56、sched→arch 553→562、sched→capability 236→240、sched→storage 116→128、storage→driver 63→65、storage→sync 14→16。`mount,aurorafs-rw` 档编译通过（Aurora 动态挂载臂）。
+2. **QEMU 正向（KVM，mount,fs-rw）**：**PASS(33)**，ktests **221/221**，清洁重建内核 ELF sha256 `3aafdb4fa946c94ecd98de0fc0493e5a4e3c9e4a5c0b38295453b72d58aac8af`（短 `3aafdb4fa946`）。`t_mount_ns` 十格全真（auth/mnt/read/busy/dup/ro/switch/back/guard/dupmnt）；witness 行 `mount: ok target=/PROJECT`、`umount: ok`、`switch_root: ok new_root=/PROJECT put_old=/PROJECT/PROJECT` 真实到达串口；宿主 `check_mount_ns` **bad=[]**。
+3. **变异证红**（均从 Windows 原始字节还原）：M1 umount 跳过 busy 闸 → busy/dup 红 **FAIL(35)**；M2 open 计数不增 → busy/dup 红 **FAIL(35)**；M3 保护前缀闸放开 → auth 红 **FAIL(35)**。还原后复跑 **PASS(33)** 十格全真。
+4. **零回归**：默认 **PASS(33) 118/118**；fs-open **PASS(33) 211/211**；aurorafs-rw **PASS(33) 222/222**；proc-dev **PASS(33) 212/212**。
+5. **实施中发现与修复**：① dup 的 VfsFile 共享游标**早返分支**不经过尾部计数钩子——在早返处锁外补 inc_vol（33 与 35 从不嵌套）；② close/revoke 的 dec 钩子与 open 的 inc 钩子在批量编辑中曾被静默漏写，逐个补齐并以 o1 计数诊断定位；③ `open_node_product` 的 synth 分支漏改 `synth_parts` 新签名（仅 proc-dev 档编译，mount,fs-rw 不暴露）；④ switch_root 后根覆盖项占同卷，同卷再挂正确拒 -21——重复挂载判据须在根重绑前跑；⑤ 测试拓扑只有一块可挂卷，满表 -6 负样本未被 ktest 覆盖（记入 KNOWN-LIMITATIONS §4.4）。
+6. **既有欠账（本片发现，未顺手改）**：`fs-rw + aurorafs-rw` 组合同时激活两个 MOUNTS cfg 变体（E0428），HEAD 上已存在；测试档分开避开。
+7. **构建确定性注**：增量构建跨会话偶发产物哈希漂移（pos 2c3fc12aeb72 / restore eb22ec9efe5b）；清洁重建（cargo clean -p aurora-kernel）两次产物 sha256 均为 `3aafdb4fa946c94ecd98de0fc0493e5a4e3c9e4a5c0b38295453b72d58aac8af`，确定性证实，以此为 canonical。
+8. **字节对账**：17 个改动文件 Windows/WSL sha256 完全一致。
+9. **未做 / 未验证**：委托收窄（S2.2b）、MNT_FORCE、fstab、113–119 预留号、NOEXEC 等 flags；完整 128 行判定链留合并态重验（890/891/892 三片叠加）；Miri/fuzz、真机、VMware 未跑。AOCI：mm.rs 未变动第 10 条未触发，MCP 工具不在本会话工具表。
 
 > AI生成

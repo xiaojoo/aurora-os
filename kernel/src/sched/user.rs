@@ -375,6 +375,9 @@ pub const KIND_PIPE: u32 = 10;
 pub const KIND_SURFACE: u32 = 11;
 /// ADR-354：事件对象。
 pub const KIND_EVENT: u32 = 12;
+/// ADR-892：挂载能力句柄（mount 特性档）。
+#[cfg(feature = "mount")]
+pub const KIND_MOUNT: u32 = 13;
 
 /// `(major << 32) | (minor << 16) | features`。位一律**读回真实状态**，不读"我打算开"。
 pub fn abi_word() -> u64 {
@@ -452,6 +455,10 @@ pub const SYS_RENAMEAT: u64 = 106;
 pub const SYS_UNLINKAT: u64 = 107;
 pub const SYS_TRUNCATE: u64 = 108;
 pub const SYS_FTRUNCATE: u64 = 109;
+/// ADR-892（D2）：挂载族 110–119 预留；本片用 110/111/112，113–119 未实现回 NOSYS。
+pub const SYS_MOUNT: u64 = 110;
+pub const SYS_UMOUNT2: u64 = 111;
+pub const SYS_SWITCH_ROOT: u64 = 112;
 
 pub const SYS_NOT_A_NUMBER: u64 = 99;
 /// 任务自己结束（§10.2 的 ABI：号在 rax）。
@@ -2728,6 +2735,8 @@ fn kind_of(o: &crate::capability::handle::ObjRef) -> u32 {
         crate::capability::handle::ObjRef::SynthFile { .. } => KIND_FILE,
         #[cfg(feature = "proc-dev")]
         crate::capability::handle::ObjRef::SynthDir { .. } => KIND_DIR,
+        #[cfg(feature = "mount")]
+        crate::capability::handle::ObjRef::Mount { .. } => KIND_MOUNT,
         crate::capability::handle::ObjRef::Vmo { .. } => KIND_VMO,
         crate::capability::handle::ObjRef::Job { .. } => KIND_JOB,
         crate::capability::handle::ObjRef::Proc { .. } => KIND_PROC,
@@ -6100,6 +6109,130 @@ fn sys_proc_stat(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 }
 
 
+/// ADR-892：挂载操作错误 → ABI 码。
+#[cfg(feature = "mount")]
+fn mount_err(e: crate::filesystem::fs_open::MountError) -> u64 {
+    use crate::filesystem::fs_open::MountError;
+    match e {
+        MountError::BadArgument => E_NOT_SUPPORTED,
+        MountError::NotFound => E_NOT_FOUND,
+        MountError::Exists => E_EXISTS,
+        MountError::Exhausted => E_EXHAUSTED,
+        MountError::Busy => E_AGAIN,
+        MountError::Io => E_IO,
+        MountError::NotDir => E_NOT_DIR,
+    }
+}
+
+/// ADR-892：验挂载权（r8 句柄须带 RIGHT_MOUNT 的 Mount 对象）。
+#[cfg(feature = "mount")]
+fn check_mount_authority(h: u64, owner: (usize, u32)) -> u64 {
+    match crate::capability::handle::resolve(crate::capability::handle::Handle(h), owner, crate::capability::handle::RIGHT_MOUNT) {
+        Ok((crate::capability::handle::ObjRef::Mount { .. }, _)) => 0,
+        Ok(_) => E_DENIED,
+        Err(e) => handle_err(e),
+    }
+}
+
+/// 110 mount：rdi=source ptr, rsi=source len, rdx=target ptr, r10=target len,
+/// r8=挂载能力句柄, r9=flags(bit0 RDONLY) | fstype tag<<8（1=fat32, 2=aurorafs）。
+#[cfg(feature = "mount")]
+#[inline(never)]
+fn sys_mount(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let auth = check_mount_authority(frame.r8, owner);
+    if auth != 0 {
+        return auth;
+    }
+    let slen = frame.rsi as usize;
+    let tlen = frame.r10 as usize;
+    if slen == 0 || slen > 91 || tlen < 2 || tlen > 32 {
+        return E_INVALID;
+    }
+    let mut src = [0u8; 91];
+    let mut tgt = [0u8; 32];
+    match copy_from_user(frame.rdi, &mut src[..slen]) {
+        Ok(n) if n == slen => {}
+        _ => { BAD_PTRS.fetch_add(1, Ordering::Relaxed); return E_FAULT; }
+    }
+    match copy_from_user(frame.rdx, &mut tgt[..tlen]) {
+        Ok(n) if n == tlen => {}
+        _ => { BAD_PTRS.fetch_add(1, Ordering::Relaxed); return E_FAULT; }
+    }
+    let Ok(target) = core::str::from_utf8(&tgt[..tlen]) else { return E_INVALID };
+    let fstype = match frame.r9 >> 8 {
+        1 => "fat32",
+        2 => "aurorafs",
+        _ => return E_NOT_SUPPORTED,
+    };
+    let flags = frame.r9 & 0xff;
+    match crate::filesystem::fs_open::mount_volume(&src[..slen], target, fstype, flags) {
+        Ok(()) => 0,
+        Err(e) => mount_err(e),
+    }
+}
+
+/// 111 umount2：rdi=target ptr, rsi=len, rdx=flags(=0), r8=挂载能力句柄。
+#[cfg(feature = "mount")]
+#[inline(never)]
+fn sys_umount2(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let auth = check_mount_authority(frame.r8, owner);
+    if auth != 0 {
+        return auth;
+    }
+    if frame.rdx != 0 {
+        return E_NOT_SUPPORTED;
+    }
+    let tlen = frame.rsi as usize;
+    if tlen < 2 || tlen > 32 {
+        return E_INVALID;
+    }
+    let mut tgt = [0u8; 32];
+    match copy_from_user(frame.rdi, &mut tgt[..tlen]) {
+        Ok(n) if n == tlen => {}
+        _ => { BAD_PTRS.fetch_add(1, Ordering::Relaxed); return E_FAULT; }
+    }
+    let Ok(target) = core::str::from_utf8(&tgt[..tlen]) else { return E_INVALID };
+    match crate::filesystem::fs_open::umount_volume(target) {
+        Ok(()) => 0,
+        Err(e) => mount_err(e),
+    }
+}
+
+/// 112 switch_root：rdi=new_root ptr, rsi=len, rdx=put_old ptr, r10=len, r8=挂载能力句柄。
+/// 不自动 exec；调用方自行经 16 号从新根重 exec。
+#[cfg(feature = "mount")]
+#[inline(never)]
+fn sys_switch_root(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let auth = check_mount_authority(frame.r8, owner);
+    if auth != 0 {
+        return auth;
+    }
+    let nlen = frame.rsi as usize;
+    let olen = frame.r10 as usize;
+    if nlen < 2 || nlen > 32 || olen < 2 || olen > 32 {
+        return E_INVALID;
+    }
+    let mut nr = [0u8; 32];
+    let mut po = [0u8; 32];
+    match copy_from_user(frame.rdi, &mut nr[..nlen]) {
+        Ok(n) if n == nlen => {}
+        _ => { BAD_PTRS.fetch_add(1, Ordering::Relaxed); return E_FAULT; }
+    }
+    match copy_from_user(frame.rdx, &mut po[..olen]) {
+        Ok(n) if n == olen => {}
+        _ => { BAD_PTRS.fetch_add(1, Ordering::Relaxed); return E_FAULT; }
+    }
+    let Ok(new_root) = core::str::from_utf8(&nr[..nlen]) else { return E_INVALID };
+    let Ok(put_old) = core::str::from_utf8(&po[..olen]) else { return E_INVALID };
+    match crate::filesystem::fs_open::switch_root_volume(new_root, put_old) {
+        Ok(()) => 0,
+        Err(e) => mount_err(e),
+    }
+}
+
 #[cfg(feature = "fs-open")]
 /// 分派器把每个分支都内联进自己一帧，序言峰值实测 10,584 字节（rustc 的 >1 页栈探测是
 /// `sub 0x1000` 再 `sub 余量` 两段，上一轮只读了一段，所以记成了 4,096）。ring3 打 22 号
@@ -6159,21 +6292,21 @@ fn open_vfs_path_bytes(raw: &[u8], flags: u64) -> u64 {
         crate::capability::handle::RIGHT_READ
     };
     let (node, granted) = match opened {
-        OpenedNode::File { port, part, cursor, stat, node } => (
+        OpenedNode::File { port, part, cursor, stat, node, .. } => (
             Some(node),
             crate::capability::handle::grant_vfs_file_node(owner, port, part, cursor, stat, rights, node),
         ),
-        OpenedNode::Dir { port, part, state, stat, node } => (
+        OpenedNode::Dir { port, part, state, stat, node, .. } => (
             Some(node),
             crate::capability::handle::grant_vfs_dir_node(owner, port, part, stat, state, rights, node),
         ),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        OpenedNode::AuroraFile { port, cursor, stat } => (
+        OpenedNode::AuroraFile { port, cursor, stat, .. } => (
             None,
             crate::capability::handle::grant_aurora_file(owner, port, cursor, stat, rights),
         ),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        OpenedNode::AuroraDir { port, state, stat } => (
+        OpenedNode::AuroraDir { port, state, stat, .. } => (
             None,
             crate::capability::handle::grant_aurora_dir(owner, port, stat, state, rights),
         ),
@@ -6187,7 +6320,29 @@ fn open_vfs_path_bytes(raw: &[u8], flags: u64) -> u64 {
         }
     };
     match granted {
-        Ok(h) => h.0,
+        Ok(h) => {
+            // ADR-892：开计数校验（动态项须仍 Active 且 gen 相符；失败关句柄回 -16）。
+            #[cfg(feature = "mount")]
+            {
+                let vol = match opened {
+                    OpenedNode::File { port, part, mgen, .. } => Some((port, part, mgen)),
+                    OpenedNode::Dir { port, part, mgen, .. } => Some((port, part, mgen)),
+                    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+                    OpenedNode::AuroraFile { port, mgen, .. } => Some((port, None, mgen)),
+                    #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+                    OpenedNode::AuroraDir { port, mgen, .. } => Some((port, None, mgen)),
+                    #[cfg(feature = "proc-dev")]
+                    OpenedNode::Synth { .. } => None,
+                };
+                if let Some((p, pt, mg)) = vol {
+                    if crate::filesystem::fs_open::mount_open_inc(p, pt, mg).is_err() {
+                        let _ = crate::capability::handle::close(h, owner);
+                        return E_AGAIN;
+                    }
+                }
+            }
+            h.0
+        }
         Err(e) => {
             if let Some(node) = node {
                 if !crate::filesystem::vfs_ro::close_node(&node) {
@@ -7207,6 +7362,19 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_TRUNCATE => sys_truncate(frame),
         #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
         SYS_TRUNCATE => nosys(),
+        // ---- ADR-892：挂载族 110/111/112（mount 特性档；113–119 预留未实现走兑底 NOSYS）。
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "mount"))]
+        SYS_MOUNT => sys_mount(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "mount")))]
+        SYS_MOUNT => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "mount"))]
+        SYS_UMOUNT2 => sys_umount2(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "mount")))]
+        SYS_UMOUNT2 => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open", feature = "mount"))]
+        SYS_SWITCH_ROOT => sys_switch_root(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "mount")))]
+        SYS_SWITCH_ROOT => nosys(),
         #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
         SYS_FTRUNCATE => sys_ftruncate(frame),
         #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]

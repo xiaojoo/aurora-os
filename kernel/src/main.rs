@@ -5477,7 +5477,7 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         P2_PID1_REQ.store(true, Ordering::Relaxed);
         P2_PID1_OK.store(false, Ordering::Relaxed);
     }
-    let mut led = [0u64; 8];
+    let mut led = [0u64; 9]; // ADR-892：+1 格给 mount 能力句柄
     let mut led_n = 0usize;
     let mut f = TrapFrame {
         cr2: 0, r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
@@ -5502,6 +5502,17 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     let hj = match handle::grant_job(owner, job, jgen, RIGHT_READ | RIGHT_DUP | RIGHT_CREATE | RIGHT_TRANSFER) {
         Ok(h) => h, Err(_) => { crate::log_warn!("init-user: grant_job(create) 失败"); bail!(1203, led, led_n, owner); }
     };
+    // ADR-892：挂载能力句柄 boot 授一次（scope=0 全局；委托收窄留 S2.2b）。
+    #[cfg(feature = "mount")]
+    {
+        match handle::grant_mount(owner, 0, RIGHT_READ | crate::capability::handle::RIGHT_MOUNT | RIGHT_DUP | RIGHT_TRANSFER) {
+            Ok(hm) => {
+                crate::log_info!("init-user: mount handle granted h={}", hm.0);
+                led[led_n] = hm.0; led_n += 1;
+            }
+            Err(_) => { crate::log_warn!("init-user: grant_mount 失败"); bail!(1205, led, led_n, owner); }
+        }
+    }
     // **判据①：无 CREATE 权限的 Job 句柄必须拒 E_DENIED**（权限只从句柄来）。
     f.rax = SYS_PROCESS_CREATE; f.rdi = hj_plain.0; f.rsi = 0; f.rdx = 0; f.r10 = 0;
     syscall_dispatch(&mut f);
