@@ -19,6 +19,11 @@ name = "dynprobe"
 path = "src/bin/dynprobe.rs"
 required-features = ["dynprobe-bin"]
 
+[[bin]]
+name = "muslprobe"
+path = "src/bin/muslprobe.rs"
+required-features = ["dynprobe-bin"]
+
 [features]
 p2init-bin = []
 # ADR-893（S2.5a）：动态链接端到端探针（启用 rt 的 dynlink 装载）。
