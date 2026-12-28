@@ -1,19 +1,20 @@
 //! ADR-894（S2.5c 前置）：121 号文件背/固定 VA 映射的真实分派判据。
 //!
 //! 全部经 `syscall_dispatch` 打 121/65/66（与用户态同一条路），寄存器手工装填。
-//! 文件源用根卷 `/PROJECT/SMALL.BIN`（make_fat32_deep 造，与 mount 档同卷）；
+//! 文件源用根卷 `/SMALL.BIN`（make_fat32_deep 造，根目录 100 字节）；
 //! 内容对账走两条独立路径：SYS_FILE_READ 读回 vs 映射页直读。判据组：
 //!   ① 文件背 R 映射内容与 FILE_READ 逐字节一致；
-//!   ② RX 映射 X 生效（写位 false）且内容仍对；
+//!   ② RX 映射 X 生效（写位 false＋NX 清）且内容仍对；
 //!   ③ W+X 拒 -4、匿名 X 拒 -4；
 //!   ④ 固定 VA 原样拿到 / 冲突拒 -15 / 未对齐拒 -1；
 //!   ⑤ 匿名模式清零 RW；
 //!   ⑥ 130 页组 → 3 区间，munmap 按组整收回基线；
 //!   ⑦ RELRO：RW 映射经 66 号 W→R 后写位 false；
 //!   ⑧ 退出回收：tag 999 的组由 lazy_release_task 整收；
-//!   ⑨ 偏移未对齐拒 / 越 EOF 拒。
+//!   ⑨ 偏移未对齐拒 / 越 EOF 拒；
+//!   ⑩ RX 映射的帧已封存（ADR-116，M4 变异靶）。
 //!
-//! 证据行 `mmap-file:` 九格；宿主第二仪器核 witness 行与格值。
+//! 证据行 `mmap-file:` 十格；宿主第二仪器核 witness 行与格值。
 
 fn t_mmap_file() -> bool {
     if crate::sched::current_identity().is_none() {
@@ -28,7 +29,7 @@ fn t_mmap_file() -> bool {
     const PATH: usize = 0;
     const BUF: usize = 128;
 
-    let path = b"/PROJECT/SMALL.BIN";
+    let path = b"/SMALL.BIN";
     let _ = crate::ktests::common::put_user(va.0, PATH, path);
     let h = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0 + PATH as u64, path.len() as u64, 0);
     if (h as i64) <= 0 {
@@ -58,9 +59,10 @@ fn t_mmap_file() -> bool {
     // ---- ① 文件背 R 映射内容对账 ----
     let b1 = m121(&mut fr, h, 0, 64, 0, 0);
     let c1 = if (b1 as i64) > 0 {
-        // SAFETY: b1 是 121 返回的已映射用户页，boot 上下文直读（get_user 同律）。
-        let mapped = unsafe { core::slice::from_raw_parts(b1 as *const u8, 64) };
-        read_ok && mapped == &ref64[..]
+        // 映射页是用户页：SMAP 下内核裸读会保护错，走 copy_from_user（get_user 同律）。
+        let mut mapped = [0u8; 64];
+        let got = crate::ktests::common::get_user(b1, 0, &mut mapped);
+        read_ok && got && mapped == ref64
     } else {
         false
     };
@@ -68,12 +70,16 @@ fn t_mmap_file() -> bool {
         mun(&mut fr, b1);
     }
 
-    // ---- ② RX：X 生效（写位 false）＋内容仍对 ----
+    // ---- ② RX：X 生效（写位 false＋NX 清）＋内容仍对；⑩ X 帧已封存 ----
     let b2 = m121(&mut fr, h, 0, 64, 2, 0);
+    let mut c10 = false;
     let c2 = if (b2 as i64) > 0 {
-        // SAFETY: 同①，读 RX 页合法。
-        let mapped = unsafe { core::slice::from_raw_parts(b2 as *const u8, 64) };
-        crate::mm::lazy_leaf_writable(b2) == Some(false) && mapped == &ref64[..]
+        let mut mapped = [0u8; 64];
+        let got = crate::ktests::common::get_user(b2, 0, &mut mapped);
+        c10 = crate::mm::lazy_frame_sealed(b2) == Some(true);
+        crate::mm::lazy_leaf_writable(b2) == Some(false)
+            && crate::mm::lazy_leaf_executable(b2) == Some(true)
+            && got && mapped == ref64
     } else {
         false
     };
@@ -99,9 +105,16 @@ fn t_mmap_file() -> bool {
     // ---- ⑤ 匿名清零 RW ----
     let b5 = m121(&mut fr, u64::MAX, 0, 8192, 1, 0);
     let c5 = if (b5 as i64) > 0 {
-        // SAFETY: 同①，匿名 RW 页直读。
-        let z = unsafe { core::slice::from_raw_parts(b5 as *const u8, 8192) };
-        crate::mm::lazy_leaf_writable(b5) == Some(true) && z.iter().all(|&x| x == 0)
+        // 逐 512B 块验零（栈数组不跟容量走）；用户页读走 get_user。
+        let mut z = [0u8; 512];
+        let mut all_zero = true;
+        for off in (0..8192usize).step_by(512) {
+            if !crate::ktests::common::get_user(b5, off, &mut z) || z.iter().any(|&x| x != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        crate::mm::lazy_leaf_writable(b5) == Some(true) && all_zero
     } else {
         false
     };
@@ -118,10 +131,10 @@ fn t_mmap_file() -> bool {
     }
     let c6 = c6a && cnt() == base_cnt;
 
-    // ---- ⑦ RELRO：RW → 66 号 W→R ----
+    // ---- ⑦ RELRO：RW → 66 号 W→R（66 号返回改动页数，1 页区即 1）----
     let b7 = m121(&mut fr, u64::MAX, 0, 4096, 1, 0);
     let p7 = crate::ktests::common::call(&mut fr, crate::user::SYS_MPROTECT, b7, 4096, 0);
-    let c7 = (b7 as i64) > 0 && p7 == 0 && crate::mm::lazy_leaf_writable(b7) == Some(false);
+    let c7 = (b7 as i64) > 0 && p7 == 1 && crate::mm::lazy_leaf_writable(b7) == Some(false);
     if (b7 as i64) > 0 {
         mun(&mut fr, b7);
     }
@@ -137,10 +150,10 @@ fn t_mmap_file() -> bool {
         && m121(&mut fr, h, 0x1000_0000, 64, 0, 0) == crate::user::E_INVALID;
 
     let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h, 0, 0);
-    let ok = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9;
+    let ok = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9 && c10;
     crate::log_info!(
-        "mmap-file: ①{} ②{} ③{} ④{} ⑤{} ⑥{} ⑦{} ⑧{} ⑨{} ⇒ {}",
-        c1, c2, c3, c4, c5, c6, c7, c8, c9, ok
+        "mmap-file: ①{} ②{} ③{} ④{} ⑤{} ⑥{} ⑦{} ⑧{} ⑨{} ⑩{} ⇒ {}",
+        c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, ok
     );
     ok
 }

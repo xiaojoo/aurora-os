@@ -1496,12 +1496,11 @@ def ensure_musl_dyn_image() -> list[str]:
     if sh([str(CARGO), "run", "-q", "-p", "host-aurorafs", "--example", "mkfs", "--", str(AURORA_IMG),
            "--add", str(built), "/sbin/muslprobe.elf",
            "--add", str(hello), "/hello_dyn.elf",
-           "--add", str(libc), "/lib/libc.so",
-           "--add", str(ldmusl), "/lib/ld-musl-x86_64.so.1"]) != 0:
+           "--add", str(libc), "/lib/libc.so"]) != 0:
         return ["musl 动态 mkfs 退出非零"]
     if sh([sys.executable, str(AURORA_VERIFY), str(AURORA_IMG), "--allow-extra"]) != 0:
         return ["AuroraFS musl 动态卷 Python 独立校验失败"]
-    print("AuroraFS musl 动态根卷预置：/sbin/muslprobe.elf /hello_dyn.elf /lib/libc.so /lib/ld-musl-x86_64.so.1")
+    print("AuroraFS musl 动态根卷预置：/sbin/muslprobe.elf /hello_dyn.elf /lib/libc.so（ld.so 即 libc.so，单份）")
     return []
 
 
@@ -2951,6 +2950,30 @@ def check_mount_ns(log: str) -> list[str]:
     for witness in ("mount: ok target=/PROJECT", "umount: ok target=/PROJECT", "switch_root: ok new_root=/PROJECT"):
         if witness not in log:
             bad.append(f"串口缺 witness 行：{witness}")
+    return bad
+
+
+# ADR-894：文件背映射证据行（与内核 t_mmap_file 的 log_info! 逐字同形）。
+MMAPFILE_RE = re.compile(
+    r"mmap-file: ①(true|false) ②(true|false) ③(true|false) ④(true|false) ⑤(true|false) "
+    r"⑥(true|false) ⑦(true|false) ⑧(true|false) ⑨(true|false) ⑩(true|false) ⇒ (true|false)"
+)
+
+
+def check_mmap_file(log: str) -> list[str]:
+    """ADR-894 第二台仪器：ktest 点名 + 十格全真 + 总结论真。
+    内容对账的第二条独立路径在 ktest 内（FILE_READ 读回 vs 映射页直读，
+    两者都经 copy_from_user）；宿主核见证形状与点名结果。"""
+    bad = ktest_row(log, "t_mmap_file")
+    m = MMAPFILE_RE.search(log)
+    if not m:
+        bad.append("串口没有 `mmap-file:` 证据行（映射用例没跑到结论）")
+        return bad
+    for i in range(1, 11):
+        if m.group(i) != "true":
+            bad.append(f"mmap-file 证人第 {i} 格不成立")
+    if m.group(11) != "true":
+        bad.append("mmap-file 总结论不为 true")
     return bad
 
 
@@ -16243,6 +16266,15 @@ def do_test(timeout: int) -> int:
         print("    对账:", x)
     IMAGE.unlink(missing_ok=True)
 
+    print("=== ADR-894 S2.5c 前置：文件背/固定 VA 映射（真实分派 121/65/66 + witness 对账）===")
+    IMAGE.unlink(missing_ok=True)
+    mfv, mfrc, mflog = do_run(["mmap-file"], max(timeout, 180))
+    mf_bad = check_mmap_file(mflog)
+    mf_verdict = "CONTENT-MISMATCH" if (mfv == "PASS" and mf_bad) else mfv
+    for x in mf_bad:
+        print("    对账:", x)
+    IMAGE.unlink(missing_ok=True)
+
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
         ("负样本", nv, nrc, "FAIL", 35),
@@ -16489,6 +16521,7 @@ def do_test(timeout: int) -> int:
         ("ADR-890 proc/dev合成命名空间", pdn_verdict, pdnrc, "PASS", 33),
         # ADR-892：动态挂载表。内核绿而 witness/九格对不上 ⇒ CONTENT-MISMATCH
         ("ADR-892 mount动态挂载表", mn_verdict, mnrc, "PASS", 33),
+        ("ADR-894 文件背映射", mf_verdict, mfrc, "PASS", 33),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -16616,6 +16649,7 @@ def do_test(timeout: int) -> int:
         "S5 1000重启/10000spawn长压力": s5slog,
         "ADR-890 proc/dev合成命名空间": pdnlog,
         "ADR-892 mount动态挂载表": mnlog,
+        "ADR-894 文件背映射": mflog,
 
     }
     all_ok = True

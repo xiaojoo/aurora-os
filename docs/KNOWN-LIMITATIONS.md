@@ -183,12 +183,14 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
   本片测试档用 `mount,fs-rw` 与 `mount,aurorafs-rw` 分开避开。
 
 
-### 4.5 动态链接：S2.5 边界（ADR-893，2026-12-28）
+### 4.5 动态链接：S2.5 边界（ADR-893/894，2026-12-29）
 
 - **缺什么**：S2.5a/b 装载链机制见 ADR-893（`dynlink` 特性档，默认关）：内核解析 PT_INTERP/ET_DYN、
   rt 装载主+解释器＋段 va 页圆整、Linux 初始栈/auxv 最小集、AT_RANDOM（SI 页 512）、120 号 arch_prctl＋每任务 FS、
   签名档动态对象 fail-closed；tools/s5 动态管线构建 shared libc.so/ld-musl。
-  **没有**：真实 musl 动态链接端到端（S2.5c：阻塞于内核 mmap 文件背/PROT_EXEC/MAP_FIXED 三项缺口，见 ADR-893 §八）；
+  **没有**：真实 musl 动态链接端到端（S2.5c：内核 mmap 三缺口已按 ADR-894 补齐——121 号
+  SYS_MMAP_FILE 提供文件背/PROT_EXEC/固定 VA，`mmap-file` 档默认关；余 port 动态
+  mmap/mprotect 接线与端到端，ADR-894 片 b）；
   PIE 主程序（裸 ET_DYN 仍拒）；多对象签名清单（D5-B TODO）；dlopen；AT_HWCAP/vDSO。
 - **为什么不补**：页圆整＋TLS＋musl 动态管线是 S2.5b 的独立裁决面（120 号已裁决，实施待做）；
   多对象签名是格式级变更（ADR-886 单载荷余量 96B）。

@@ -869,6 +869,6 @@
 | 892 | ADR-892：mount/umount2/switch_root 与动态挂载表（S2.2） | 已采纳并验证（2026-12-28 使用者逐项裁决 D1–D9；WSL KVM `check 56/56`、mount,fs-rw PASS(33) 221/221、M1–M3 证红复绿、四档零回归、清洁重建两次同 sha；补记见 ADR 文末） | [ADR-892-mount与动态挂载表裁决清单.md](ADR-892-mount与动态挂载表裁决清单.md) |
 | 893 | ADR-893：动态链接（PT_INTERP / ld-musl，S2.5） | 已采纳·S2.5a/b 已验证（2026-12-28 裁决 D1–D10 均 A；check 56/56、dynlink PASS(33) 213/213、DYNLINK-E2E-OK＋DYNLINK-NA-OK 非对齐端到端、120 号 arch_prctl＋每任务 FS、M1–M3 证红复绿、五档零回归、musl shared libc.so/ld-musl 构建；S2.5c 真实 musl 端到端待做） | [ADR-893-动态链接PT_INTERP与ld-musl裁决清单.md](ADR-893-动态链接PT_INTERP与ld-musl裁决清单.md) |
 
-| 894 | ADR-894：文件背 mmap 与可执行映射（S2.5c 前置，121 号） | 提议·待裁决（2026-12-29 起草；限定 ADR-893 §一事实 7 适用范围，复用 ADR-409 纯函数层；裁决问题 D1–D8） | [ADR-894-文件背mmap与可执行映射裁决清单.md](ADR-894-文件背mmap与可执行映射裁决清单.md) |
+| 894 | ADR-894：文件背 mmap 与可执行映射（S2.5c 前置，121 号） | 已采纳·片 a 验证·片 b 基础设施（2026-12-29 裁决 D1–D8 均 A；check 56/56、t_mmap_file 十格全绿、M1–M4 精确证红复绿、默认＋dynlink,aurorafs-rw 零回归；AS-aware 惰性映射/mprotect 兜底/port cp 翻译已交付；S2.5c 真实 musl 端到端阻塞于 MAX_OWNED 资源袋接缝，须另立子 ADR，见 §七） | [ADR-894-文件背mmap与可执行映射裁决清单.md](ADR-894-文件背mmap与可执行映射裁决清单.md) |
 
 > AI生成

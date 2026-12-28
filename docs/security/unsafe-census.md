@@ -39,7 +39,9 @@
 > 对账：678+2+4=684、U2 166+2=168、U6 51+4=55。
 
 > **2026-12-27（ADR-879 阶段 C C10：Core ELF64 生成与 HHDM 页读）**：`arch/x86_64/fpu` +1 U1（`save_fx` 的 `fxsave` asm）、+1 U2（`restore_fx`/`save_fx` 的暂存区指针读写）；`memory/mm` +2 U1（两处 `aspace_cr3_read` 读真 CR3）、+3 U2（`user_pages_walk` 与 `read_user_page` 页表项只读解引用及 HHDM 整页拷贝）；总计 684 → 691（U1 148 → 151、U2 168 → 172）。
-总计 718 处。U1 161 · U2 172 · U3 2 · U4 77 · U5 251 · U6 55
+> **2026-12-29（ADR-894 S2.5c 前置：文件背 mmap 与可执行映射）**：`memory/mm` +5 U2（`lazy_new_file_group` 的 HHDM 填页视图 `from_raw_parts_mut` 与匿名清零 `write_bytes`，demand_zero_try 同律：p 来自 phys_alloc、HHDM 覆盖全部 max_phys、页对齐、帧此刻归填充路径独占，填充在 mm 锁外的 syscall 上下文跑；`lazy_leaf_executable` 的只读页表遍历，lazy_leaf_writable 同律；片 b AS-aware：`mprotect_range` 与 `lazy_release` AS 分支的页表遍历，AspaceMapping::Drop 同律）；`user/init` muslprobe +2 U5（`handle_of_role` ROLE_JOB/ROLE_LOG 两次角色读取，内核映射的只读 StartupInfo 页）。总计 718→725（U2 172→177、U5 251→253）。
+> 对账：718+5+2=725、U2 172+5=177、U5 251+2=253。
+总计 725 处。U1 161 · U2 177 · U3 2 · U4 77 · U5 253 · U6 55
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -1146,6 +1148,11 @@ ISR/越界/未页对齐指针。`core::ptr::write_bytes` 清零复用槽位与�
 | U2 | 273 | `unsafe { core::ptr::copy(src.as_ptr().add(done), (pa + hhdm) as *mut u8, k) }; done += k; }` |
 | U2 | 306 | `unsafe { core::ptr::copy((pa + hhdm) as *const u8, dst.as_mut_ptr().add(done), k) }; done += k; }` |
 | U2 | 340 | `let atom = unsafe { &*(pa as *const core::sync::atomic::AtomicU64) };` |
+| U2 | 3749 | `let buf = unsafe { core::slice::from_raw_parts_mut((p + s().hhdm) as *mut u8, PAGE) };`（ADR-894 `lazy_new_file_group`：p 来自 phys_alloc、HHDM 覆盖全部 max_phys、页对齐、帧此刻归填充路径独占，填充在 mm 锁外 syscall 上下文，demand_zero_try 同律） |
+| U2 | 3754 | `unsafe { core::ptr::write_bytes(buf.as_mut_ptr(), 0, PAGE) };`（ADR-894 匿名模式清零整页：同上独占与锁外纪律；自由帧毒化 0xA5，不填就是交陈旧内存，ADR-064 同律） |
+| U2 | 3877 | `let leaf = unsafe { walk_leaf_in(root, None, va & !(PAGE as u64 - 1), false, false, true) }?;`（ADR-894 `lazy_leaf_executable`：只读页表遍历取 NX 位，root 是当前 PML4、va 页对齐、持 VMM、不建表，lazy_leaf_writable 同律） |
+| U2 | 3909 | `let Some(mut leaf) = (unsafe { walk_leaf_in(root, None, a, false, false, true) }) else { break; };`（ADR-894 片 b `mprotect_range`：非惰性映射的 AS-aware W↔R 直接 PTE 修改，root 是调用方当前 AS 的 PML4、a 页对齐、持 VMM、不建表） |
+| U2 | 4184 | `if let Some(mut leaf) = unsafe { walk_leaf_in(root, None, a, false, false, false) } {`（ADR-894 片 b `lazy_release` AS 分支：读叶子实际帧→清叶子→shootdown_masked→锁外 frame_put，AspaceMapping::Drop 同律，root 刚核对过、持 VMM） |
 
 
 ### dyntable
@@ -1668,6 +1675,13 @@ U1 1：启动期安装的 `extern "C"` 函数指针经 `transmute` 取出；U2 2
 |---|---|---|
 | U5 | 25 | 从内核映射的只读 StartupInfo 读 ROLE_JOB 句柄（带界切片读，ADR-893） |
 | U5 | 26 | 从内核映射的只读 StartupInfo 读 ROLE_LOG 句柄（带界切片读，ADR-893） |
+
+### user/init/bin/muslprobe
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U5 | 23 | 从内核映射的只读 StartupInfo 读 ROLE_JOB 句柄（带界切片读，ADR-894） |
+| U5 | 24 | 从内核映射的只读 StartupInfo 读 ROLE_LOG 句柄（带界切片读，ADR-894） |
 
 ### user/svcprobe
 

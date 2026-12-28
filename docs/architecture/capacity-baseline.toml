@@ -346,12 +346,12 @@ cost = "PciDevice x 64"
 
 [[const]]
 kernel_const = "MAX_VMOS"
-value = 16
+value = 64
 section = "memory"
 linux_source = "Linux 用 shmem/tmpfs inode 承载共享内存，无 VMO 概念"
-reason = "本项目 VMO 是显式对象；16 是当前接缝，扩到产品级需与 MAX_HANDLES 一起重估"
+reason = "本项目 VMO 是显式对象；ADR-894 片 b 16→64：真实 musl libc.so 146 页按 ≤16 页分批需 11 个段 VMO，加 hello/栈/SI 与 boot 常驻 shell，16 格实测 -6（muslprobe spawn_dyn）。再扩到产品级需与 MAX_HANDLES 一起重估"
 is_tradeoff = true
-cost = "VmoEntry x 16"
+cost = "VmoEntry 152 B x 64 ≈ 9.5 KiB .bss"
 
 [[const]]
 kernel_const = "MAX_VMO_PAGES"
@@ -367,7 +367,7 @@ kernel_const = "MAX_OWNED"
 value = 24
 section = "sched"
 linux_source = "Linux 用引用计数（mm/users）动态管理，无 OwnedSet"
-reason = "任务持有的资源集合表长；S5 真实 BusyBox 需同时容纳 shell 既有映射、StartupInfo、栈与拆分后的镜像映射"
+reason = "任务持有的资源集合表长；S5 真实 BusyBox 需同时容纳 shell 既有映射、StartupInfo、栈与拆分后的镜像映射。ADR-894 片 b 实测：真实 musl libc.so 动态装载 spawn_dyn 峰值约 38 项 > 24（-6）；直接抬到 48 会撑爆 mod.rs:3421 按 MAX_OWNED 开的栈数组（#DF，AGENTS 栈纪律）——须先重构资源袋（堆化/转移子进程袋）再抬，另立子 ADR"
 is_tradeoff = true
 cost = "OwnedEntry x 24 / 任务"
 

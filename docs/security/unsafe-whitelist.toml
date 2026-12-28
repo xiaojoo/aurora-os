@@ -26,7 +26,7 @@ scope = "arch/x86_64/trap.rs(asm+描述符+CR2) · serial.rs(端口) · limine.r
 # M4-2 之后这条 scope 已经**不再完整**（sched/sync/apic/mm/cpu/smp/user/tsc 也都有 unsafe），
 # 而门禁是按包计数的，所以这行写漏不会让检查失败——那正是它该被写全的理由。
 # 逐包拆分之前，先把"这个包里 unsafe 集中在哪几类"说明白，而不是留一份 M1 时代的清单。
-scope_actual = "asm 全局符号与异常桩(trap/sched/cpu) · 描述符表与 CR4/CR3(trap/cpu/mm) · 端口与 MMIO(serial/apic) · 页表遍历(mm) · per-CPU 静态区的裸指针读写(sched/sync/resource/smp/user/cpu) · 内联 asm 的取指/STAC-CLAC(user) · ktest 里的现场读回(main 与 ktests/*) · arch↔sched 回调表(hooks) · 句柄表与驱动注册表两座 `UnsafeCell`(driver：`TABLE`/`REGISTRY`，DMA 的 volatile 访问已在 ADR-760 第十三片收进 `MmioWindow`) · 驱动静态区取句柄(ahci，只剩 4 处，全是 `ARM` 的 `UnsafeCell<Option<IrqHandle>>`——`disarm` 要置回 None，`Once` 不适用) · **ADR-179 新增 4 处 U2**：`capability/handle` 的句柄槽数组从 .bss 改为运行时分配（`SlotArray::allocate` 的 `phys_alloc_above` + 清零循环 + `as_slice`/`as_mut_slice` 的 `from_raw_parts{,_mut}`），指针来源是 MOD_BOOT 的连续帧、长度 MAX_HANDLES、生命周期整个内核、访问都在 RANK_HANDLE(35) 锁内 · 崩溃现场的有界栈走(crash：两处 read_volatile，每处都先过「8 字节对齐 + 内核半区 + 已映射」三关，读回来的值只进记录、不解引用、不参与控制流) · **ADR-860 新增 3 处 U2**：memory/dyntable 的启动期动态表框架（BootTable::adopt 的 write_bytes 清零 + u32s/u64s 的 from_raw_parts），指针来源是 alloc_boot_contig 返回的 MOD_BOOT 连续页、页对齐、清零后 Release 发布且永不归还，读者 Acquire 取基址后才切片、区间 checked 核界 · **ADR-861 将包改名为顶层叶模块 dyntable 并新增 1 处 U2**（BootSlice::as_mut_slice 的 from_raw_parts_mut：锁保护普通结构体槽，同一区域只取一次视图、&mut self 独占、T 全零位型合法、区域永不归还）"
+scope_actual = "asm 全局符号与异常桩(trap/sched/cpu) · 描述符表与 CR4/CR3(trap/cpu/mm) · 端口与 MMIO(serial/apic) · 页表遍历(mm) · per-CPU 静态区的裸指针读写(sched/sync/resource/smp/user/cpu) · 内联 asm 的取指/STAC-CLAC(user) · ktest 里的现场读回(main 与 ktests/*) · arch↔sched 回调表(hooks) · 句柄表与驱动注册表两座 `UnsafeCell`(driver：`TABLE`/`REGISTRY`，DMA 的 volatile 访问已在 ADR-760 第十三片收进 `MmioWindow`) · 驱动静态区取句柄(ahci，只剩 4 处，全是 `ARM` 的 `UnsafeCell<Option<IrqHandle>>`——`disarm` 要置回 None，`Once` 不适用) · **ADR-179 新增 4 处 U2**：`capability/handle` 的句柄槽数组从 .bss 改为运行时分配（`SlotArray::allocate` 的 `phys_alloc_above` + 清零循环 + `as_slice`/`as_mut_slice` 的 `from_raw_parts{,_mut}`），指针来源是 MOD_BOOT 的连续帧、长度 MAX_HANDLES、生命周期整个内核、访问都在 RANK_HANDLE(35) 锁内 · 崩溃现场的有界栈走(crash：两处 read_volatile，每处都先过「8 字节对齐 + 内核半区 + 已映射」三关，读回来的值只进记录、不解引用、不参与控制流) · **ADR-860 新增 3 处 U2**：memory/dyntable 的启动期动态表框架（BootTable::adopt 的 write_bytes 清零 + u32s/u64s 的 from_raw_parts），指针来源是 alloc_boot_contig 返回的 MOD_BOOT 连续页、页对齐、清零后 Release 发布且永不归还，读者 Acquire 取基址后才切片、区间 checked 核界 · **ADR-861 将包改名为顶层叶模块 dyntable 并新增 1 处 U2**（BootSlice::as_mut_slice 的 from_raw_parts_mut：锁保护普通结构体槽，同一区域只取一次视图、&mut self 独占、T 全零位型合法、区域永不归还） · **ADR-894 新增 2 处 U2**：memory/mm 的 lazy_new_file_group 填页 HHDM 视图（from_raw_parts_mut）与匿名清零（write_bytes），指针来源是 phys_alloc 返回的单页、HHDM 覆盖全部 max_phys、页对齐、帧此刻归填充路径独占，填充在 mm 锁外的 syscall 上下文跑（demand_zero_try 同律）"
 expires = "M2：按 §2.5 拆出 aurora-arch / aurora-hw / aurora-mm-core 后，本条改为逐 crate 登记"
 
 # ADR-247：独立 capture 内核。所有指针都来自固定 ABI、HHDM 或自家 static；只允许 leader 在 AP 停车后访问。
@@ -158,7 +158,7 @@ expires = "A2 收尾后若 unsafe 面扩大，回这条账重登记"
 
 [crate.aurora-user-init]
 reason = "S5 init：需要 RIP 相对读取自家静态 blob/单元缓冲，以及从内核校验过的 StartupInfo 按角色取句柄"
-scope_actual = "src/main.rs：msgs_base/unit_buf 的 lea 与定长切片；msg/UNIT_BUF 的 from_raw_parts{,_mut}；ROLE_LOG/ROLE_SELF_PROC/ROLE_JOB 三次角色读取"
+scope_actual = "src/main.rs：msgs_base/unit_buf 的 lea 与定长切片；msg/UNIT_BUF 的 from_raw_parts{,_mut}；ROLE_LOG/ROLE_SELF_PROC/ROLE_JOB 三次角色读取；src/bin/muslprobe.rs（ADR-894）：handle_of_role ROLE_JOB/ROLE_LOG 两次角色读取（内核映射的只读 StartupInfo 页）"
 expires = "若改为多线程、分配器或读取 StartupInfo 之外的内存，必须重新裁决并登记"
 
 [crate.aurora-user-svcprobe]
@@ -434,7 +434,9 @@ U5 = 9
 # total 676→678、U2 164→166。
 # 2026-12-27 ADR-867：memory/heap +U2 2（大对象同页数自由表读/写）；ktests/memory/heap +U6 4
 # （大对象 ktest 写入、回读与两次释放）；total 678→684、U2 166→168、U6 51→55。
-total = 718
+# 2026-12-29 ADR-894：memory/mm +U2 5（lazy_new_file_group 填页视图/清零、lazy_leaf_executable、
+# 片 b mprotect_range 与 lazy_release AS 分支的页表遍历）；user/init/bin/muslprobe +U5 2；total 718→725、U2 172→177、U5 251→253。
+total = 725
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -493,7 +495,8 @@ U1 = 161
 # 2026-12-26 ADR-861：dyntable +U2 1（BootSlice::as_mut_slice）；U2 162→163。
 # 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get）；U2 163→164。
 # 2026-12-26 ADR-864：memory/mm +U2 2（per-CPU 缓存位的置位/读取）；U2 164→166。
-U2 = 172
+# 2026-12-29 ADR-894：memory/mm +U2 5（填页视图/清零/executable/mprotect_range/lazy_release AS）；U2 172→177。
+U2 = 177
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -502,7 +505,8 @@ U3 = 2
 # 第二十一片：apic 的 STATE_COPY（3 处）进 `Once<State>`。
 # 2026-12-24 ADR-829：sched/mod 新增 1 处 U4（task_cpu_cycles 的只读快照）。
 U4 = 77
-U5 = 251
+# 2026-12-29 ADR-894：user/init/bin/muslprobe +U5 2（handle_of_role 两次角色读取）；U5 251→253。
+U5 = 253
 U6 = 55
 
 [modules."arch/x86_64/apic"]
@@ -687,7 +691,11 @@ U1 = 10
 # 在 PMM 锁（rank 30）内访问；U2 63 → 65。
 # **自己就在搬物理地址**的地方仍是主体；`cow_try_for_root` 7 → 2（换叶子那几条合并成
 # 一次 `leaf.set`），`walk_leaf_in` 6 → 1，`set_leaf_in` 3 → 0，`clear_leaf` 2 → 1。
-U2 = 68
+# 2026-12-29 ADR-894：lazy_new_file_group 新增 2 处 U2（HHDM 填页视图 from_raw_parts_mut
+# 与匿名清零 write_bytes，phys_alloc 单页、页对齐、帧独占、填充在 mm 锁外 syscall 上下文，
+# demand_zero_try 同律）；lazy_leaf_executable +1 处 U2（只读页表遍历，lazy_leaf_writable 同律）；
+# 片 b AS-aware +2 处 U2（mprotect_range 与 lazy_release AS 分支的页表遍历，AspaceMapping::Drop 同律）；U2 68→73。
+U2 = 73
 U4 = 9
 
 [modules."memory/vmo"]
@@ -890,6 +898,10 @@ U5 = 2
 [modules."user/init/bin/dynprobe"]
 # ADR-893（S2.5a）：动态链接端到端探针。U5 = 读内核映射的只读 SI 页按角色取句柄
 # （带界安全切片读，同 p2init 形状）。详见 unsafe-census.md 同名段。
+U5 = 2
+[modules."user/init/bin/muslprobe"]
+# ADR-894（S2.5c 预备）：真实 musl 动态 hello 探针。U5 = 读内核映射的只读 SI 页
+# 按角色取句柄（handle_of_role ROLE_JOB/ROLE_LOG，同 dynprobe 形状）。详见 unsafe-census.md 同名段。
 U5 = 2
 
 [crate.aurora-user-auicalc]

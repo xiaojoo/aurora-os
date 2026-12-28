@@ -39,6 +39,8 @@ R1_KNOWN_FAT_ROOT_FAILS = frozenset({
     "t_fs_open_node_lifecycle",
     "t_fs_open_node_grant_failure",
     "t_vfs_ro_esp",
+    # ADR-894：t_mmap_file 的内容对账源是 FAT 深卷根 /SMALL.BIN，AuroraFS 根上预期红。
+    "t_mmap_file",
 })
 
 

@@ -29,8 +29,10 @@ EOF
 BUILTINS=$(ls "$PRE"/lib/clang/*/lib/linux/libclang_rt.builtins-x86_64-android.a | head -1)
 # 动态 hello 链接需 __aurora_start glue（port_musl 注入）与 shlib-undefined 处理——归 S2.5c。
 # S2.5b 判据：shared libc.so / ld-musl 构建成功并通过 ELF 审计。
+# ADR-894 片 b：PT_INTERP 直指 /lib/libc.so——musl 的 ld.so 就是 libc.so 本身，
+# 卷上只存一份（两份 689KB 超 ADR-887 的 1MiB 卷容量，AllocData 实测拒）。
 "$PRE/bin/clang" --target=x86_64-linux-musl -O2 -o "$WORK/hello_dyn.elf" "$WORK/hello_dyn.c" \
-  -nostdlib -Wl,-dynamic-linker,/lib/ld-musl-x86_64.so.1 \
+  -nostdlib -Wl,-dynamic-linker,/lib/libc.so \
   -Wl,--allow-shlib-undefined -Wl,--unresolved-symbols=ignore-in-shared-libs \
   "$M/lib/rcrt1.o" "$M/lib/crti.o" "$M/lib/crtn.o" \
   -L"$M/lib" -lc "$BUILTINS" -Wl,--allow-multiple-definition \

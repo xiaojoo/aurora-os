@@ -16,11 +16,12 @@ from verify_aurora_root import R1_KNOWN_FAT_ROOT_FAILS, parse_failed_tests  # no
 def main() -> int:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     subprocess.run(["bash", str(ROOT / "tools" / "s5" / "build_dyn.sh")],
-                   cwd=str(ROOT), env=env, capture_output=True, text=True)
+                   cwd=str(ROOT), env=env, capture_output=True, text=True,
+                   encoding="utf-8", errors="replace")
     env["AURORA_EXTRA_CMDLINE"] = "rootfstype=aurorafs init=/sbin/muslprobe.elf"
     subprocess.run(
         [sys.executable, str(ROOT / "tools" / "aurora.py"), "run",
-         "--features", "dynlink,aurorafs-rw", "--accel", "kvm", "--timeout", "240"],
+         "--features", "dynlink,mmap-file,aurorafs-rw", "--accel", "kvm", "--timeout", "240"],
         cwd=str(ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     log = (ROOT / "build" / "serial.log").read_text(encoding="utf-8", errors="replace")

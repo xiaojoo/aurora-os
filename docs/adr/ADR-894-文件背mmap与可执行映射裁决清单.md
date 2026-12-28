@@ -1,6 +1,6 @@
 # ADR-894：文件背 mmap 与可执行映射（S2.5c 前置，121 号）
 
-状态：**提议·待裁决**（2026-12-29）
+状态：**已采纳**（2026-12-29 使用者逐项裁决 D1–D8 均 A；片 a 实施与实测见文末补记）
 关联：ADR-893 §八（S2.5c 勘察结论）、ADR-409（只读文件 mmap 纯函数层）、ADR-177（64–71 匿名）、ADR-106 §3（旧号返回集合钉死）、ADR-067（惰性区间）、ADR-070（W^X／每进程 PML4）、ADR-116（执行帧封存）、ADR-074/075（14 号 X＋固定 VA）、ADR-178（容量基线）、ADR-886（签名覆盖闸）、ADR-893 D5（动态对象签名策略）。
 
 ## 一、现状事实（代码核实，2026-12-29）
@@ -85,8 +85,52 @@
 
 按需填页（#PF 内读盘、页缓存故障路径接线）、MAP_SHARED、匿名 X、W→X mprotect、partial mprotect、多核 TLB shootdown（惰性路径既有欠账）、dlopen、PIE 主程序（裸 ET_DYN 仍拒）、多对象签名清单（D5-B TODO）、113–119 预留号、Linux mmap 全 flag 面（MAP_ANONYMOUS 仍走 64 号）。
 
-## 五、裁决记录
+## 五、裁决记录（2026-12-29，使用者逐项裁决）
 
-待使用者逐项裁决（D1–D8）。
+D1=A（新号 121 SYS_MMAP_FILE，64/65/66/14 返回集合不改）；D2=A（文件背 RX＋ADR-116 封存，匿名 X 仍拒）；
+D3=A（复用 14 号 r10 固定 VA 链，冲突明确拒，替换语义由 port 承担）；D4=A（内核透明分组，不动容量常量）；
+D5=A（整段 W→R，RELRO 独立区间，PROT_NONE 预留 port 跳过）；D6=A（RIGHT_READ，签名沿用 ADR-893 D5）；
+D7=A（新档 mmap-file 默认关，两片 a/b）；D8=A（复用并取代 ADR-409 syscall 层提议，纯函数层保留出处）。
+
+契约细化（裁决后）：121 号 rdi=u64::MAX 为匿名模式（清零填页，匿名 X 仍拒），供 ld.so 的 bss 尾段
+与固定 VA 匿名映射使用；文件模式经 ReadTicket::reposition 票内私有游标定位 off，映射完 abort 弃票，
+fd 位置不变（Linux mmap 语义）。66 号返回改动页数（既有契约），RELRO 断言按页数核。
+
+## 六、片 a 实测补记（2026-12-29，WSL2 KVM /root/adr894-verify，基线 f0f3620b＝main）
+
+1. 交付：121 号 SYS_MMAP_FILE（`mmap-file` 档默认关）——文件背 read+copy 预填（票内私有游标重定位，
+   abort 弃票 fd 位置不变）、固定 VA 复用 14 号保留链（冲突明确拒）、文件背 RX＋frame_seal
+   （帧号＝phys/PAGE，与 seal_exec_frames 同约定）、匿名模式清零、内核透明分组（≤64 页/区间，
+   LazyRegion 增 prot/group，munmap 按组整收，退出 lazy_release_task 不变）；判据助手
+   lazy_leaf_executable/lazy_frame_sealed；ktest 十格＋宿主 check_mmap_file＋判定表第 129 行＋logs 登记。
+2. 验证：check **56/56**；组合档（dynlink,mmap-file,aurorafs-rw）t_mmap_file **十格全真**
+   （ELF 69c9ed787369）；M1 偏移错→①②⑩红（越 EOF 拒）、M2 去 X 位→**仅②红**、M3 固定闸放开→**仅④红**、
+   M4 去封存→**仅⑩红**，还原复绿十格全真；默认档 **PASS(33)** 零回归、dynlink,aurorafs-rw 档 **PASS(33)** 零回归。
+3. 既有欠账暴露（非本片语义，归因闭合，未改 sched/timer 已实测语义）：
+   ① mmap-file 单档 t_proc_kill HANG——BACKLOG 44297 已登记的 ADR-878 无超时回收循环欠账，本片链接序触发；
+   ② 组合档 t_timer_ticks_recur recurring=false——三步隔离实验：main 基线同组合 PASS、本片树关 mmap-file 档 PASS、
+   移除本片 ktest 仍红 ⇒ mmap-file 档代码布局触发的既有计时敏感用例抖动（BACKLOG 1872/3185 同类）。
+   两项登记待专项，不在本片擅动。
+4. 登记：unsafe +5（mm U2×3：填页视图/清零/可执行位遍历；muslprobe U5×2；total 718→723）；
+   棘轮 sched→arch 583、capability 245、memory 280、storage 134；public_api +lazy_new_file_group/LazyFileErr/MAX_FILE_GROUP_PAGES；
+   容量 +MAX_FILE_GROUP_PAGES=2048、MAX_FILE_GROUP_CHUNKS=32；号表 111 条；判定表 129 行；
+   AUI 文档 syscall 总数 110→111；s5 source-manifest 与 syzkaller 号表重生。
+5. 未验证：完整 129 行判定链留合并态重验；Miri/fuzz、真机、VMware 未跑。
+
+## 七、片 b 基础设施与 S2.5c 端到端勘察（2026-12-29）
+
+**交付（基础设施，各自正确性已验证）：**
+
+1. **惰性子系统 AS-aware**：`lazy_new_file_group` 对带 AS 的调用方走 `aspace_map_slot`（frame_get 引用，与 14 号同律；phys_free refcnt 感知，2→1 只减不还），MAX（boot/内核）走原 `map()`；`lazy_release` 增 AS 分支（读叶子实际帧→清叶子→shootdown_masked→锁外 frame_put，AspaceMapping::Drop 同律）；`lazy_protect`/`lazy_leaf_writable`/`lazy_leaf_executable` 走区间所属 AS 的根（`lazy_root_of`）。**勘察发现：64/65/66/demand-zero 原只为内核 PML4 工作，从未在带 AS 的产品任务上被消费（S5 hello 经端口直写 stdio，不触堆）——文件背映射是第一个真实消费者，必须 AS-aware。**
+2. **66 号 `mprotect_range` 兜底**：非惰性映射（rt 14 号铺的 VMO 段，ld.so RELRO 的目标）走 AS-aware 直接 PTE 修改；原 66 只认惰性表，RELRO 返回 -8 ⇒ musl 判失败 exit 127。
+3. **port_musl 动态模式**：`__mmap`/`__munmap`/`__mprotect` 页粒度（内核只收整段操作；首回写 base 修复多页散映）；`__set_thread_area.s` 硬编码 Linux 158→120（汇编绕过 tag 翻译，原 → 未知号 -1 → `__init_tp` 失败 → musl `a_crash` hlt → 用户态 #GP）；`__syscall_cp` 汇编路径补 tag 翻译（`__aurora_nr_c` weak 全局函数复用 `__aurora_syscall_number`，保参调用）——原 cp 路径拿原始 tag 进 int 0x80 ⇒ write/read 全败、ld.so 错误消息写不出。
+4. **MAX_VMOS 16→64**：libc.so 146 页按 ≤16 页分批建 11 个段 VMO，加 hello/栈/SI，16 格实测 -6。
+5. **卷只存一份 libc.so**：hello_dyn 的 PT_INTERP 直指 `/lib/libc.so`（musl 的 ld.so 就是 libc.so 本身）；两份 689KB 超 ADR-887 的 1MiB 卷容量（AllocData 实测拒）。
+
+**S2.5c 端到端阻塞（未达 DYN-MUSL-HELLO-OK，如实登记，不夸大）：**
+
+- 真实 musl hello_dyn 经 ld.so 装载，`spawn_dyn` 峰值约 38 项资源（18 条 aspace_map＋14 VMO 句柄＋proc/job/栈/SI）> `MAX_OWNED=24` ⇒ -6。
+- 直接抬 `MAX_OWNED=48` 撑爆 `sched/mod.rs:3421` `discard_asmaps` 按 MAX_OWNED 开的**栈数组**（#DF，AGENTS「栈数组不许跟容量走」纪律）；`adopt_asmaps` 同形。须先把这两处全容量临时栈袋改为**分批锁外 Drop**（或堆化/转移子进程袋），再抬容量——属 sched 语义变更，**另立子 ADR 裁决**，不在本片擅动。
+- 已验证里程碑：121 文件背映射 `readback_ok=true`（AS-aware 生效）；子进程无 #GP/#PF 跑到 ld.so 晚期；RELRO mprotect 兜底生效；musl 错误消息通路修复。
 
 > AI生成

@@ -45,8 +45,23 @@ pub extern "C" fn _start(si_va: u64) -> ! {
         &rt::exec::SpawnAttr { argv: &argv, handles: &handles, stack_pages: 8 },
     ) {
         Ok(p) => p,
-        Err(_) => {
-            say(out_h, b"muslprobe: spawn_dyn failed\n");
+        Err(e) => {
+            say(out_h, b"muslprobe: spawn_dyn failed err=");
+            let mut tmp = [0u8; 24];
+            let mut i = tmp.len();
+            let mut u = (e.0 as i64).unsigned_abs();
+            if u == 0 {
+                i -= 1;
+                tmp[i] = b'0';
+            }
+            while u > 0 {
+                i -= 1;
+                tmp[i] = b'0' + (u % 10) as u8;
+                u /= 10;
+            }
+            say(out_h, b"-");
+            say(out_h, &tmp[i..]);
+            say(out_h, b"\n");
             rt::exit(91);
         }
     };

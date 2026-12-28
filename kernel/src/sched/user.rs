@@ -861,8 +861,20 @@ fn sys_mprotect(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if va == 0 || len == 0 {
         return E_INVALID;
     }
+    // 可执行位今天拒（同 mmap）
+    if frame.rdx & 2 != 0 {
+        return E_DENIED;
+    }
+    let writable = frame.rdx & 1 != 0;
     let Some((_slot, base, pages)) = mm::lazy_find(va) else {
-        return E_NOT_FOUND;
+        // ADR-894 片 b：非惰性映射（rt 14 号铺的 VMO 段，ld.so RELRO 的目标）
+        // 走 AS-aware 直接 PTE 修改兜底。
+        let n = mm::mprotect_range(va, len, writable);
+        if n == 0 {
+            return E_NOT_FOUND;
+        }
+        MPROTECT_CALLS.fetch_add(1, Ordering::Relaxed);
+        return n as u64;
     };
     // 区间必须整段覆盖：部分 mprotect 要拆区间，而表里没有拆分记录（同 munmap 的理由）
     let want_end = match va.checked_add(len) {
@@ -873,11 +885,6 @@ fn sys_mprotect(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if va != base || want_end != have_end {
         return E_NOT_SUPPORTED;
     }
-    // 可执行位今天拒（同 mmap）
-    if frame.rdx & 2 != 0 {
-        return E_DENIED;
-    }
-    let writable = frame.rdx & 1 != 0;
     let n = mm::lazy_protect(base, writable);
     if n == 0 && pages != 0 {
         // 一页都没改：区间里全是未填充页，或者页表改失败。
