@@ -866,5 +866,6 @@
 | 889 | ADR-889：AuroraFS 根 `/sbin/init` 自启 PID1 与根文件系统运行（P2 出口判据） | 已采纳并验证（2026-12-28；WSL KVM 七阶段全过、M1–M3 证红复绿、`check 56/56`；补记见 ADR 文末） | [ADR-889-AuroraFS根sbin-init自启PID1与根文件系统运行.md](ADR-889-AuroraFS根sbin-init自启PID1与根文件系统运行.md) |
 | 890 | ADR-890：/proc 与 /dev 合成命名空间首片（S2.1） | 已采纳并验证（2026-12-28 使用者裁决开工；WSL KVM `check 56/56`、proc-dev PASS(33) 212/212、M1–M3 证红复绿、默认/fs-open/aurorafs-rw 三档零回归；顺带修复 ADR-886 遗留 exec_gate AuroraDir 臂漏 cfg；补记见 ADR 文末） | [ADR-890-proc-dev合成命名空间首片.md](ADR-890-proc-dev合成命名空间首片.md) |
 | 891 | ADR-891：/proc/processes 与 Once provider 注入（S2.1b） | 已采纳并验证（2026-12-28；WSL KVM `check 56/56`、proc-dev PASS(33) 212/212、M1–M2 证红复绿、默认/fs-open 零回归；Once 注入解开 sched 环约束；补记见 ADR 文末） | [ADR-891-proc-processes与Once-provider注入.md](ADR-891-proc-processes与Once-provider注入.md) |
+| 892 | ADR-892：mount/umount2 与动态挂载表（S2.2）——裁决问题清单 | 提议·待裁决（2026-12-28 起草 D1–D9 裁决问题与推荐项；裁决后转正式契约并实施） | [ADR-892-mount与动态挂载表裁决清单.md](ADR-892-mount与动态挂载表裁决清单.md) |
 
 > AI生成
