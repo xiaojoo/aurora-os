@@ -2073,3 +2073,245 @@ fn t_aurorafs_root_fstype() -> bool {
 }
 #[cfg(feature = "aurorafs-rw")]
 ktest!(KT_AURORAFS_ROOT_FSTYPE, t_aurorafs_root_fstype);
+
+// ADR-886：AuroraFS 文件静态 ELF 执行（经真实 22/25/10 号读盘与 16 号签名闸）。
+#[cfg(feature = "aurorafs-rw")]
+const CHELLO_AURORA: &[u8] = include_bytes!("../../../fixtures/chello.elf");
+
+#[cfg(feature = "aurorafs-rw")]
+fn afs_exec_run_child(
+    owner: (usize, u32),
+    path: &str,
+    image: &[u8],
+    cover_mode: u8,
+    cover_digest_override: Option<[u8; 32]>,
+) -> (u64, Option<u32>) {
+    use crate::capability::handle as hmod;
+    use crate::sched as sched;
+    use crate::user::{self, ABI_MAJOR, ABI_MINOR, KIND_PROC, SI_DESC_BYTES, SI_DESC_HANDLE, SI_DESC_KIND, SI_DESC_ROLE, SI_MAGIC, SI_OFF_HANDLES, SYS_PROC_REAP, SYS_PROCESS_CREATE, SYS_PROCESS_START, SYS_THREAD_CREATE};
+    use crate::{mm, proc, vmo};
+
+    let Some(job) = proc::job_create(None, 4, 64).ok() else { return (0xdead_0001, None) };
+    let Some(jgen) = proc::job_gen(job) else { return (0xdead_0002, None) };
+    let Ok(hj) = hmod::grant_job(owner, job, jgen, hmod::RIGHT_CREATE | hmod::RIGHT_TRANSFER) else { return (0xdead_0003, None) };
+    let mut fr = crate::ktests::common::frame0();
+    let hp_v = crate::ktests::common::call(&mut fr, SYS_PROCESS_CREATE, hj.0, 0, 0);
+    if (hp_v as i64) <= 0 {
+        let _ = hmod::close(hj, owner);
+        let _ = proc::job_destroy(job);
+        return (0xdead_0004, None);
+    }
+    let hp = hmod::Handle(hp_v);
+    let Ok((hmod::ObjRef::Proc { slot: pid, gen: pgen }, _)) = hmod::resolve(hp, owner, 0) else {
+        let _ = hmod::close(hp, owner); let _ = hmod::close(hj, owner); let _ = proc::job_destroy(job);
+        return (0xdead_0005, None);
+    };
+    let Some((aslot, _)) = proc::proc_aspace(pid, pgen) else {
+        let _ = hmod::close(hp, owner); let _ = hmod::close(hj, owner); let _ = proc::job_destroy(job);
+        return (0xdead_0006, None);
+    };
+
+    let Ok(loaded) = user::load_into(aslot, image) else {
+        let _ = hmod::close(hp, owner); let _ = hmod::close(hj, owner); let _ = proc::proc_discard(pid); let _ = proc::job_destroy(job);
+        return (0xdead_0007, None);
+    };
+    if loaded.owned.into_current().is_err() {
+        let _ = hmod::close(hp, owner); let _ = hmod::close(hj, owner); let _ = proc::proc_discard(pid); let _ = proc::job_destroy(job);
+        return (0xdead_0008, None);
+    }
+
+    fr.r10 = 0;
+    let ht_v = crate::ktests::common::call(&mut fr, SYS_THREAD_CREATE, hp.0, loaded.entry, loaded.stack_top);
+    if (ht_v as i64) <= 0 {
+        let _ = hmod::close(hp, owner); let _ = hmod::close(hj, owner); let _ = proc::proc_discard(pid); let _ = proc::job_destroy(job);
+        return (0xdead_0009, None);
+    }
+    let ht = hmod::Handle(ht_v);
+    let gidx = match hmod::resolve(ht, owner, 0) {
+        Ok((hmod::ObjRef::Thread { gidx, .. }, _)) => gidx,
+        _ => 0,
+    };
+
+    let mut start_ret = 0u64;
+    let Ok(work_proc) = hmod::dup(hp, owner, hmod::RIGHT_READ | hmod::RIGHT_WRITE | hmod::RIGHT_TRANSFER) else {
+        let _ = hmod::close(ht, owner); let _ = hmod::close(hp, owner); let _ = hmod::close(hj, owner); let _ = proc::proc_discard(pid); let _ = proc::job_destroy(job);
+        return (0xdead_000a, None);
+    };
+    let Ok(si) = vmo::vmo_create(1) else {
+        let _ = hmod::close(work_proc, owner); let _ = hmod::close(ht, owner); let _ = hmod::close(hp, owner); let _ = hmod::close(hj, owner); let _ = proc::proc_discard(pid); let _ = proc::job_destroy(job);
+        return (0xdead_000b, None);
+    };
+    const SI_VA: u64 = 0x2_7000_0000;
+    let mut si_ready = false;
+    if let Ok(si_map) = vmo::vmo_map_slot(si, aslot, mm::VirtAddr(SI_VA), mm::PageFlags::USER_R) {
+        si_ready = sched::own_current(sched::OwnedItem::AsMap(si_map)).is_ok();
+    }
+    if !si_ready {
+        let _ = vmo::vmo_unref(si); let _ = hmod::close(work_proc, owner); let _ = hmod::close(ht, owner); let _ = hmod::close(hp, owner); let _ = hmod::close(hj, owner); let _ = proc::proc_discard(pid); let _ = proc::job_destroy(job);
+        return (0xdead_000c, None);
+    }
+    let mut hdr = [0u8; SI_OFF_HANDLES];
+    hdr[0..4].copy_from_slice(&SI_MAGIC.to_le_bytes());
+    hdr[4..6].copy_from_slice(&(ABI_MAJOR as u16).to_le_bytes());
+    hdr[6..8].copy_from_slice(&(ABI_MINOR as u16).to_le_bytes());
+    hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let path_nul_len = path.len() + 1;
+    let args_off: u32 = 280;
+    hdr[12..16].copy_from_slice(&args_off.to_le_bytes());
+    hdr[16..20].copy_from_slice(&(path_nul_len as u32).to_le_bytes());
+    let mut desc = [0u8; SI_DESC_BYTES];
+    desc[SI_DESC_ROLE..SI_DESC_ROLE + 4].copy_from_slice(&0x535341u32.to_le_bytes());
+    desc[SI_DESC_KIND..SI_DESC_KIND + 4].copy_from_slice(&KIND_PROC.to_le_bytes());
+    desc[SI_DESC_HANDLE..SI_DESC_HANDLE + 8].copy_from_slice(&work_proc.0.to_le_bytes());
+    let mut pb = [0u8; 64];
+    let pl = path.as_bytes().len().min(63);
+    pb[..pl].copy_from_slice(&path.as_bytes()[..pl]);
+    let w_ok = vmo::vmo_write(si, 0, &hdr) == Ok(hdr.len())
+        && vmo::vmo_write(si, SI_OFF_HANDLES, &desc) == Ok(desc.len())
+        && vmo::vmo_write(si, args_off as usize, &pb[..path_nul_len]) == Ok(path_nul_len);
+    let hsi_opt = if w_ok { hmod::grant_vmo(owner, si, hmod::RIGHT_READ | hmod::RIGHT_WRITE).ok() } else { None };
+    let _ = vmo::vmo_unref(si);
+    if let Some(hsi) = hsi_opt {
+        // 配置签名覆盖状态
+        let mut pf = [0u8; crate::sign::PATH_BYTES];
+        let pb = path.as_bytes();
+        let n = pb.len().min(pf.len() - 1);
+        pf[..n].copy_from_slice(&pb[..n]);
+        let dig = cover_digest_override.unwrap_or_else(|| crate::sign::digest(image));
+        match cover_mode {
+            crate::sign::COVER_VERIFIED => crate::sign::publish_cover(crate::sign::COVER_VERIFIED, &pf, image.len(), &dig),
+            _ => crate::sign::publish_cover(crate::sign::COVER_ABSENT, &[0u8; crate::sign::PATH_BYTES], 0, &[0u8; 32]),
+        }
+        fr.r10 = SI_VA;
+        start_ret = crate::ktests::common::call(&mut fr, SYS_PROCESS_START, hp.0, ht.0, hsi.0);
+        let _ = hmod::close(hsi, owner);
+    } else {
+        start_ret = 0xdead_000d;
+    }
+    let _ = hmod::close(work_proc, owner);
+    let _ = hmod::close(ht, owner);
+
+    let exit_code = if start_ret == 0 {
+        crate::arch::x86_64::apic::with_interrupts(|| sched::wait_for_proc(pid as u16, crate::clock::window_cycles(30_000)))
+    } else {
+        // 已建线程但未启动成功：经 18 号杀进程后再走 reap，避免留下活线程与孤儿进程记录。
+        let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_PROCESS_KILL, hp.0, 0, 0);
+        let _ = crate::arch::x86_64::apic::with_interrupts(|| sched::wait_for_proc(pid as u16, crate::clock::window_cycles(5_000)));
+        None
+    };
+    let _ = crate::ktests::common::drain_reap_for(gidx);
+    let _ = crate::ktests::common::call(&mut fr, SYS_PROC_REAP, hp.0, 0, 0);
+    let _ = hmod::close(hp, owner);
+    let _ = proc::job_destroy(job);
+    let _ = hmod::close(hj, owner);
+    (start_ret, exit_code)
+}
+
+#[cfg(feature = "aurorafs-rw")]
+fn t_aurorafs_exec_elf() -> bool {
+    use crate::filesystem::aurorafs as afs;
+    use crate::filesystem::fs_open as fo;
+    use crate::ktests::common::{call, frame0, get_user, put_user};
+    use crate::user::{SYS_FILE_OPEN, SYS_FILE_READ, SYS_FILE_STAT};
+
+    crate::sched::init_boot_task();
+    crate::sched::start_workers();
+    if crate::sched::current_identity().is_none() { return false; }
+    let Some(owner) = crate::sched::current_identity() else { return false; };
+
+    let port_afs = afs::PORT;
+    let disk = crate::filesystem::vfs::AhciDisk { port: port_afs };
+    // 确保父目录存在（幂等，忽略已存在）
+    let _ = afs::ns_apply(&disk, afs::NsOp::Mkdir("/sbin"));
+    // 写 chello 经共享写缓存 + fsync 落盘（验证缓存提交后的文件可直接执行）
+    let cwrite = match afs::cache_file_write(port_afs, b"/sbin/chello.elf", 0, CHELLO_AURORA, &disk) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    let cfsync = afs::fsync_cached_file(port_afs, b"/sbin/chello.elf");
+
+
+    let root_aurora = fo::root_is_aurora();
+    let chello_vfs = if root_aurora { "/sbin/chello.elf" } else { "/aurora/sbin/chello.elf" };
+
+
+    // 用户页缓冲：2 页连续 VA，分块读 4096B 再取回比对
+    let Some(va) = crate::mm::alloc_user_va_range(2) else { return false; };
+    let mut maps = [None, None];
+    for (i, m) in maps.iter_mut().enumerate() {
+        let Ok(f) = crate::mm::phys_alloc(0, crate::mm::MOD_TEST) else { return false; };
+        let Ok(fl) = crate::mm::PageFlags::new(true, false, true) else { return false; };
+        match crate::mm::map(crate::mm::VirtAddr(va.0 + (i as u64) * 4096), f, fl) {
+            Ok(mp) => *m = Some(mp),
+            Err(_) => return false,
+        }
+    }
+
+    let mut fr = frame0();
+    let mut read_file_ok = |vfs_path: &str, expect: &[u8]| -> bool {
+        let _ = put_user(va.0, 0, vfs_path.as_bytes());
+        let h = call(&mut fr, SYS_FILE_OPEN, va.0, vfs_path.len() as u64, 0);
+        if (h as i64) <= 0 {
+            crate::log_warn!("aurorafs-exec: 22 open 失败 path={} ret={:#x}", vfs_path, h);
+            return false;
+        }
+        let st_rc = call(&mut fr, SYS_FILE_STAT, h, va.0 + 1024, 48);
+        let mut rec = [0u8; 48];
+        let g_st = get_user(va.0, 1024, &mut rec);
+        let fsize = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+        let mut total = 0usize;
+        let mut same = true;
+        while total < expect.len() {
+            let ask = (expect.len() - total).min(4096);
+            let n = call(&mut fr, SYS_FILE_READ, h, va.0 + 512, ask as u64) as i64;
+            if n <= 0 {
+                same = false;
+                break;
+            }
+            for off in (0..n as usize).step_by(512) {
+                let end = (off + 512).min(n as usize);
+                let mut part = [0u8; 512];
+                if !get_user(va.0, 512 + off, &mut part[..end - off]) {
+                    same = false;
+                    break;
+                }
+                if part[..end - off] != expect[total + off..total + end] {
+                    same = false;
+                }
+            }
+            total += n as usize;
+        }
+        let _ = call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h, 0, 0);
+        st_rc == 0 && g_st && fsize == expect.len() && total == expect.len() && same
+    };
+    let chello_read_ok = read_file_ok(chello_vfs, CHELLO_AURORA);
+    crate::log_info!(
+        "aurorafs-exec: prep cwrite={} cfsync={} root_aurora={} read_chello={}",
+        cwrite, cfsync, root_aurora, chello_read_ok
+    );
+
+    let saved_cover = crate::sign::cover();
+    // 场景 1：签名包 ABSENT（未覆盖路径）执行 → musl write(1) 默认写串口成功，main 返回 0
+    let (s1_ret, s1_exit) = afs_exec_run_child(owner, chello_vfs, CHELLO_AURORA, crate::sign::COVER_ABSENT, None);
+    // 场景 2：签名覆盖 VERIFIED（真实摘要）执行 → exec_gate_aurora 通过并封存帧
+    let (s2_ret, s2_exit) = afs_exec_run_child(owner, chello_vfs, CHELLO_AURORA, crate::sign::COVER_VERIFIED, None);
+    // 场景 3：签名覆盖篡改负样本 → 16 号摘要不符拒启
+    let mut bad_dig = crate::sign::digest(CHELLO_AURORA);
+    bad_dig[0] ^= 0x40;
+    let (s3_ret, s3_exit) = afs_exec_run_child(owner, chello_vfs, CHELLO_AURORA, crate::sign::COVER_VERIFIED, Some(bad_dig));
+
+    // 恢复测试前系统原 cover 状态
+    crate::sign::publish_cover(saved_cover.state, &saved_cover.path_field, saved_cover.pay_len, &saved_cover.pay_digest);
+
+    let ok = cwrite == CHELLO_AURORA.len() && cfsync && chello_read_ok
+        && s1_ret == 0 && s1_exit == Some(0)
+        && s2_ret == 0 && s2_exit == Some(0)
+        && s3_ret != 0 && s3_exit.is_none();
+    crate::log_info!(
+        "aurorafs-exec: 未覆盖启动ret={} 退出码={:?} | 签名覆盖启动ret={} 退出码={:?} | 篡改拒启ret={} ⇒ {}",
+        s1_ret, s1_exit, s2_ret, s2_exit, s3_ret, ok
+    );
+    ok
+}
+#[cfg(feature = "aurorafs-rw")]
+ktest!(KT_AURORAFS_EXEC_ELF, t_aurorafs_exec_elf);
