@@ -808,3 +808,13 @@ linux_source = "Linux drivers/ata/ahci.h: #define AHCI_MAX_PORTS 32；AHCI 1.3.1
 reason = "AHCI 规范 PI 寄存器宽度固定 32 位，端口数上限由硬件接口位宽决定，不是开发机拍值；FIS 槽容量另由 OFF_DATA-OFF_RXFIS 推导，两者分开校验"
 is_tradeoff = false
 cost = "常量本体零静态内存；枚举 ports 数组 [Port; 32] 每槽 72 B 共约 2.3 KiB 栈帧（既有，不随容量新增栈分配）"
+
+
+[[const]]
+kernel_const = "MAX_ROOT_CMDLINE_BYTES"
+value = 1024
+section = "filesystem"
+linux_source = "Linux arch/x86/include/asm/setup.h: #define COMMAND_LINE_SIZE 2048；Aurora 取半数上限 1024 的显式取舍"
+reason = "Limine cmdline 是无长度字段的 C 字符串，读取必须有界；1024 足以容纳 root= 与常规引导参数，同时限制不可信启动内存扫描范围"
+is_tradeoff = true
+cost = "静态读取上限常量本体零内存；boot 解析返回借用切片不在栈上复制 1 KiB 缓冲"

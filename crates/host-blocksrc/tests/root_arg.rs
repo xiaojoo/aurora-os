@@ -1,0 +1,131 @@
+//! ADR-883：`root_arg` 解析纯函数测试（正样本、格式边界与失败覆盖语义）。
+
+use host_blocksrc::root_arg::{format_partuuid, parse, RootArgError, RootSelector, MAX_ROOT_CMDLINE_BYTES};
+
+fn must_ok(b: &[u8]) -> RootSelector {
+    match parse(b) {
+        Ok(s) => s,
+        Err(e) => panic!("expected Ok, got Err {e:?}"),
+    }
+}
+
+fn must_err(b: &[u8]) -> RootArgError {
+    match parse(b) {
+        Ok(s) => panic!("expected Err, got Ok {s:?}"),
+        Err(e) => e,
+    }
+}
+
+const ESP_HEX: &[u8] = b"C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+const ESP_RAW: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+#[test]
+fn default_when_no_root_or_empty_cmdline() {
+    assert_eq!(must_ok(b""), RootSelector::Default);
+    assert_eq!(must_ok(b"   \t\n "), RootSelector::Default);
+    assert_eq!(must_ok(b"quiet loglevel=3 rootpath=/foo"), RootSelector::Default);
+}
+
+#[test]
+fn partuuid_matches_gpt_mixed_endian_layout_anchor() {
+    let mut line = b"root=PARTUUID=".to_vec();
+    line.extend_from_slice(ESP_HEX);
+    assert_eq!(must_ok(&line), RootSelector::PartUuid(ESP_RAW));
+}
+
+#[test]
+fn lowercase_hex_accepted_for_partuuid() {
+    let line = b"root=PARTUUID=c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    assert_eq!(must_ok(line), RootSelector::PartUuid(ESP_RAW));
+}
+
+#[test]
+fn format_partuuid_roundtrip_and_exact_inverse() {
+    let raw = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE,
+    ];
+    let s = format_partuuid(&raw);
+    assert_eq!(&s[0..8], b"67452301");
+    assert_eq!(&s[9..13], b"AB89");
+    assert_eq!(&s[14..18], b"EFCD");
+    assert_eq!(&s[19..23], b"1032");
+    assert_eq!(&s[24..36], b"547698BADCFE");
+    let mut line = b"root=PARTUUID=".to_vec();
+    line.extend_from_slice(&s);
+    assert_eq!(must_ok(&line), RootSelector::PartUuid(raw));
+}
+
+#[test]
+fn bad_partuuid_formats_rejected() {
+    for bad in [
+        &b"root=PARTUUID="[..],
+        b"root=PARTUUID=C12A7328F81F11D2BA4B00A0C93EC93B",
+        b"root=PARTUUID=C12A7328-F81F-11D2-BA4B-00A0C93EC93",
+        b"root=PARTUUID=C12A7328-F81F-11D2-BA4B-00A0C93EC93BB",
+        b"root=PARTUUID=C12A732X-F81F-11D2-BA4B-00A0C93EC93B",
+        b"root=PARTUUID={C12A7328-F81F-11D2-BA4B-00A0C93EC93B}",
+    ] {
+        assert_eq!(must_err(bad), RootArgError::BadPartUuidFormat, "input={:?}", std::str::from_utf8(bad));
+    }
+}
+
+#[test]
+fn fat_volid_exact_8_hex_accepted() {
+    assert_eq!(must_ok(b"root=UUID=1a2b3c4d"), RootSelector::FatVolId(0x1A2B_3C4D));
+    assert_eq!(must_ok(b"root=UUID=ABCDEF01"), RootSelector::FatVolId(0xABCD_EF01));
+    assert_eq!(must_ok(b"root=UUID=00000000"), RootSelector::FatVolId(0));
+}
+
+#[test]
+fn bad_fat_volid_rejected() {
+    for bad in [&b"root=UUID="[..], b"root=UUID=1234567", b"root=UUID=123456789", b"root=UUID=1234567g", b"root=UUID=0x123456"] {
+        assert_eq!(must_err(bad), RootArgError::BadFatUuidFormat);
+    }
+}
+
+#[test]
+fn unknown_root_scheme_rejected() {
+    for bad in [&b"root="[..], b"root=/dev/sda1", b"root=partuuid=C12A7328-F81F-11D2-BA4B-00A0C93EC93B"] {
+        assert_eq!(must_err(bad), RootArgError::UnknownRootScheme);
+    }
+}
+
+#[test]
+fn repeated_root_last_wins_and_last_error_wins() {
+    let mut l1 = b"root=UUID=00000001 root=PARTUUID=".to_vec();
+    l1.extend_from_slice(ESP_HEX);
+    assert_eq!(must_ok(&l1), RootSelector::PartUuid(ESP_RAW));
+
+    let l2 = b"root=PARTUUID=C12A7328-F81F-11D2-BA4B-00A0C93EC93B root=UUID=00000002";
+    assert_eq!(must_ok(l2), RootSelector::FatVolId(2));
+
+    assert_eq!(must_ok(b"root=bogus root=UUID=0000000a"), RootSelector::FatVolId(0x0A));
+    assert_eq!(must_err(b"root=UUID=0000000a root=bogus"), RootArgError::UnknownRootScheme);
+}
+
+#[test]
+fn ascii_whitespace_variants_separate_tokens() {
+    assert_eq!(
+        must_ok(b"quiet\troot=UUID=DEADBEEF\nloglevel=7\r"),
+        RootSelector::FatVolId(0xDEAD_BEEF)
+    );
+}
+
+#[test]
+fn non_utf8_in_unrelated_tokens_ignored_safely_and_bad_root_hex_clean() {
+    assert_eq!(must_ok(b"\xff\xfe root=UUID=00000010 \x80"), RootSelector::FatVolId(0x10));
+    assert_eq!(must_err(b"root=UUID=000000\xff"), RootArgError::BadFatUuidFormat);
+}
+
+#[test]
+fn cmdline_max_constant_matches_architecture_choice() {
+    assert_eq!(MAX_ROOT_CMDLINE_BYTES, 1024);
+}
+
+#[test]
+fn spaces_around_equals_break_the_root_token_like_linux_parse_args() {
+    // 与内核参数解析一致：空白先切分 token，「root」不是「root=...」，「=UUID=...」也不是。
+    assert_eq!(must_ok(b"root =UUID=00000001"), RootSelector::Default);
+}

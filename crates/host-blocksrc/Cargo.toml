@@ -1,0 +1,14 @@
+[package]
+name = "host-blocksrc"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+# ADR-883：kernel/src/filesystem/root_arg.rs 的宿主测试台（#[path] 原样引入，不复制实现）。
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

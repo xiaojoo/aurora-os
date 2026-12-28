@@ -39,7 +39,7 @@
 > 对账：678+2+4=684、U2 166+2=168、U6 51+4=55。
 
 > **2026-12-27（ADR-879 阶段 C C10：Core ELF64 生成与 HHDM 页读）**：`arch/x86_64/fpu` +1 U1（`save_fx` 的 `fxsave` asm）、+1 U2（`restore_fx`/`save_fx` 的暂存区指针读写）；`memory/mm` +2 U1（两处 `aspace_cr3_read` 读真 CR3）、+3 U2（`user_pages_walk` 与 `read_user_page` 页表项只读解引用及 HHDM 整页拷贝）；总计 684 → 691（U1 148 → 151、U2 168 → 172）。
-总计 713 处。U1 160 · U2 172 · U3 2 · U4 77 · U5 247 · U6 55
+总计 714 处。U1 160 · U2 173 · U3 2 · U4 77 · U5 247 · U6 55
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。

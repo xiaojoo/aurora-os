@@ -54,6 +54,8 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             "aui-security",
             # ADR-882：AHCI 端口几何与 FIS 槽位容量纯计算宿主影子。
             "host-ahci",
+            # ADR-883：`root=` 命令行纯解析宿主影子。
+            "host-blocksrc",
 
             # ADR-879：C10 Core ELF64 构图与 C11 信号 ABI 纯值层宿主测试。
             "host-sigcore", "aurora-user-runtime")

@@ -31,6 +31,9 @@ crate.host-percpu = "host-percpu"
 # ADR-882：kernel/src/driver/ahci_geom.rs（AHCI 端口几何与 FIS 槽容量纯计算）的宿主影子。
 crate.host-ahci = "host-ahci"
 
+# ADR-883：kernel/src/filesystem/root_arg.rs（root= 命令行纯解析）的宿主影子。
+crate.host-blocksrc = "host-blocksrc"
+
 # ADR-760 第二十六片：`kernel/src/scratch.rs`（`Scratch<T>`）的宿主影子。
 # 三个影子 crate 里它最依赖 miri：`Once` 的错法是"发布了看不到"，`PerCpu` 的错法是
 # "布局没隔开"，而 `Scratch` 的错法是"两个线程各拿一份 `&mut T`"——在单线程与

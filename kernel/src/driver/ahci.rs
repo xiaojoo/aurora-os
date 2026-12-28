@@ -823,6 +823,28 @@ pub fn set_op_override(op: u8) {
     OP_OVERRIDE.store(u32::from(op), Ordering::Relaxed);
 }
 
+/// 按 `part.rs` 验证过的安全三条件收集在线 Running AHCI 端口（ADR-883）。
+///
+/// 在本模块内裸调用 `info`/`state`，避免存储模块新增跨模块 driver 引用站点（守 ADR-044 棘轮）。
+pub fn online_running_ports() -> ([u8; 32], usize) {
+    let mut out = [0u8; 32];
+    let mut n = 0usize;
+    let Some(i) = info() else { return (out, 0) };
+    for port in 0..32u8 {
+        if port >= i.ports || (i.pi & (1u32 << port)) == 0 {
+            continue;
+        }
+        if !matches!(state(port), State::Running) {
+            continue;
+        }
+        if n < out.len() {
+            out[n] = port;
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
 pub fn info() -> Option<Info> {
     RING.get().map(|r| r.info)
 }

@@ -66,6 +66,13 @@ pub struct RsdpResponse {
     pub address: AtomicPtr<u8>,
 }
 
+/// `LIMINE_EXECUTABLE_CMDLINE_REQUEST` 响应（Limine 11 `limine.h`）。
+#[repr(C)]
+pub struct ExecutableCmdlineResponse {
+    pub revision: u64,
+    pub cmdline: AtomicPtr<u8>,
+}
+
 #[repr(C)]
 pub struct BootloaderInfoResponse {
     pub revision: u64,
@@ -384,6 +391,50 @@ fn read_printable_bytes(p: *const u8, max: usize) -> Option<&'static [u8]> {
     }
 }
 
+/// 本模块侧 `cmdline` 扫描上限（与 `root_arg::MAX_ROOT_CMDLINE_BYTES` 同值，由内核用例交叉核对）。
+pub const CMDLINE_MAX: usize = 1024;
+
+/// Limine `cmdline` 读取结果（区分「本来就没有」与「格式/长度不可信」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootCmdline {
+    /// 请求未提供，或 cmdline 为空串。
+    Absent,
+    /// 在 `CMDLINE_MAX` 内正常 NUL 终止的可打印 ASCII 命令行（允许制表符）。
+    Present(&'static [u8]),
+    /// 指针非空但无 NUL 终止于上限内，或含不可打印控制字符：调用方必须失败关闭，不可当空命令行。
+    Invalid,
+}
+
+/// 读取 Limine `cmdline`（ADR-883）。返回切片借用 bootloader 协议内存，生命周期规则与 `read_printable_bytes` 一致。
+pub fn boot_cmdline() -> BootCmdline {
+    let Some(resp) = EXECUTABLE_CMDLINE.get() else { return BootCmdline::Absent };
+    let p = resp.cmdline.load(Ordering::Relaxed).cast_const();
+    if p.is_null() {
+        return BootCmdline::Absent;
+    }
+    // SAFETY：p 非空，来自 Limine 写入的 ExecutableCmdline 响应结构（协议规定为 NUL 结尾 char*）；
+    // 逐字节读仅在 n < CMDLINE_MAX（1024）范围内，见到 NUL 立即停止，不越过串尾；
+    // 仅当第 n 字节确认为 NUL（即前 n 字节均已读取且可打印）后才构造长度 n 的只读切片；
+    // 该内存为 bootloader 协议响应，生命周期同 read_printable_bytes 的既有约定。
+    unsafe {
+        let mut n = 0usize;
+        while n < CMDLINE_MAX {
+            let b = p.add(n).read_volatile();
+            if b == 0 {
+                if n == 0 {
+                    return BootCmdline::Absent;
+                }
+                return BootCmdline::Present(core::slice::from_raw_parts(p, n));
+            }
+            if b != 0x09 && !(0x20..0x7f).contains(&b) {
+                return BootCmdline::Invalid;
+            }
+            n += 1;
+        }
+        BootCmdline::Invalid
+    }
+}
+
 macro_rules! declare_request {
     ($name:ident, $ty:ty, $id0:expr, $id1:expr) => {
         #[repr(C)]
@@ -422,6 +473,8 @@ declare_request!(BootloaderInfoRequest, BootloaderInfoResponse, 0xf55038d8e2a120
 declare_request!(HhdmRequest, HhdmResponse, 0x48dcf1cb8ad2b852, 0x63984e959a98244b);
 declare_request!(MemmapRequest, MemmapResponse, 0x67cf3d9d378a806f, 0xe304acdfc50c3c62);
 declare_request!(RsdpRequest, RsdpResponse, 0xc5e77b6b397e7b43, 0x27637845accdcf3c);
+// ADR-883：可执行文件命令行（limine.h LIMINE_EXECUTABLE_CMDLINE_REQUEST_ID 后两段）
+declare_request!(ExecutableCmdlineRequest, ExecutableCmdlineResponse, 0x4b161536e598651e, 0xb390ad4a2f1f303a);
 
 #[used]
 #[link_section = ".requests"]
@@ -435,6 +488,9 @@ static MEMMAP: MemmapRequest = MemmapRequest::new();
 #[used]
 #[link_section = ".requests"]
 static RSDP: RsdpRequest = RsdpRequest::new();
+#[used]
+#[link_section = ".requests"]
+static EXECUTABLE_CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 // S6a：在此之前只登记了 4+1 个请求，`LIMINE_FRAMEBUFFER_REQUEST_ID` **从来没被声明过**
 // ——BACKLOG §229 二里那句"Limine 已给 framebuffer"是未兑现的预期，到本片才成为代码。
 #[cfg(feature = "framebuffer")]

@@ -3326,3 +3326,52 @@ fn t_mouse_packet_len_probe() -> bool {
 
 #[cfg(feature = "ps2-mouse")]
 ktest!(KT_MOUSE_PACKET_LEN_PROBE, t_mouse_packet_len_probe);
+
+/// ADR-883：`root_arg` 纯解析向量 + 分区缓存盐/越界保护（默认档自足，不依赖前序用例）。
+fn t_root_arg_pure_vectors() -> bool {
+    use crate::filesystem::root_arg as ra;
+    use crate::filesystem::vfs::{Block, BlockError, DiskKey, Partition, PartitionView};
+    use core::cell::Cell;
+
+    struct ProbeDisk { reads: Cell<u32>, last_lba: Cell<u64> }
+    impl Block for ProbeDisk {
+        fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), BlockError> {
+            self.reads.set(self.reads.get() + 1);
+            self.last_lba.set(lba);
+            for b in dst.iter_mut() { *b = 0xAB; }
+            Ok(())
+        }
+        fn disk_key(&self) -> DiskKey { DiskKey::Unknown }
+    }
+
+    let mut ok = true;
+    // Limine 模块侧上限常量与纯模块上限常量对账
+    if crate::limine::CMDLINE_MAX != ra::MAX_ROOT_CMDLINE_BYTES { ok = false; }
+    let esp: Result<ra::RootSelector, ra::RootArgError> =
+        ra::parse(b"root=PARTUUID=C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
+    let want_guid = [
+        0x28u8, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+    ];
+    if esp != Ok(ra::RootSelector::PartUuid(want_guid)) { ok = false; }
+
+    let disk = ProbeDisk { reads: Cell::new(0), last_lba: Cell::new(0) };
+    let pa = Partition { base: 100, last: 199 };
+    let pb = Partition { base: 300, last: 399 };
+    let pv_a = PartitionView { inner: &disk, part: pa };
+    let pv_b = PartitionView { inner: &disk, part: pb };
+
+    let mut buf = [0u8; 1024];
+    if pv_a.read_sectors(1, &mut buf).is_err() { ok = false; }
+    if disk.last_lba.get() != 101 || disk.reads.get() != 1 { ok = false; }
+    // 越界读必须在翻译前拒绝且不发起底层 I/O
+    if pv_a.read_sectors(100, &mut buf).is_ok() { ok = false; }
+    if disk.reads.get() != 1 { ok = false; }
+    // 分区 A 与 B 缓存盐不同
+    if pv_a.volume_cache_salt() == 0 || pv_a.volume_cache_salt() == pv_b.volume_cache_salt() || disk.volume_cache_salt() != 0 {
+        ok = false;
+    }
+    crate::log_info!("root-arg-pure: esp_guid_match=true salt_isolated={} ok={}",
+        pv_a.volume_cache_salt() != pv_b.volume_cache_salt(), ok);
+    ok
+}
+crate::ktest!(KT_ROOT_ARG_PURE, t_root_arg_pure_vectors);

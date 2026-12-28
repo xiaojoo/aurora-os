@@ -1127,7 +1127,7 @@ fn t_fs_open_node_lifecycle() -> bool {
     };
     let product_ops1 = vfs_ro::vfs_ops_stats();
     let product_iop = product_ops1.0 - product_ops0.0 == 1;
-    let fs_open::OpenedNode::File { port, cursor, stat, node } = opened else {
+    let fs_open::OpenedNode::File { port, part: _, cursor, stat, node } = opened else {
         fs_open::set_port(old_port);
         return false;
     };
@@ -1347,3 +1347,61 @@ fn t_fs_open_node_syscall() -> bool {
 ktest!(KT_FS_OPEN_NODE_SYSCALL, t_fs_open_node_syscall);
 
 ktest!(KT_FS_OPEN_RING3, t_fs_open_ring3);
+
+/// ADR-883：`fs_open` 根绑定分区视图与显式 `root=` 失败关闭（必须失败且不偷跑回口 5 整盘）。
+fn t_fs_open_part_root() -> bool {
+    let (old_port, old_part) = (fs_open::port(), fs_open::root_part());
+    let mut ok = true;
+    // 先确认当前档口 5 默认根上 /SMALL.BIN 确实能打开（与既有用例同一真卷）。
+    if fs_open::open("/SMALL.BIN", fs_open::OPEN_READ_ONLY).is_err() {
+        ok = false;
+    }
+    // 绑定空区间分区视图：同一文件必须打不开（证明读路径真走了分区视图而非整盘）。
+    fs_open::set_root_part(Some(crate::filesystem::vfs::Partition { base: 1, last: 0 }));
+    if fs_open::open("/SMALL.BIN", fs_open::OPEN_READ_ONLY).is_ok() {
+        ok = false;
+    }
+    if fs_open::open_node_product("/SMALL.BIN", fs_open::OPEN_READ_ONLY).is_ok() {
+        ok = false;
+    }
+    // 显式不存在 PARTUUID 选根 → 必须 NotFound 且失败关闭（口 5 上的 /SMALL.BIN 绝不能成为根被打开）。
+    let missing = [0xAAu8; 16];
+    let res = fs_open::apply_root_selector(crate::filesystem::root_arg::RootSelector::PartUuid(missing), &[5]);
+    if res != fs_open::RootApply::Failed(fs_open::RootFailReason::NotFound) {
+        ok = false;
+    }
+    if fs_open::open("/SMALL.BIN", fs_open::OPEN_READ_ONLY).is_ok() {
+        ok = false;
+    }
+    // 两个同 BPB 的分区视图（区间不同）必须得到不同卷缓存指纹；整盘（无盐）指纹保持原公式。
+    let rd_disk = crate::filesystem::vfs::AhciDisk { port: old_port };
+    if let Ok(rfs) = crate::filesystem::vfs_ro::ReadOnlyFs::mount(&rd_disk) {
+        let bpb = rfs.bpb();
+        let pv1 = crate::filesystem::vfs::PartitionView {
+            inner: &rd_disk,
+            part: crate::filesystem::vfs::Partition { base: 10, last: 10 + bpb.total_sectors },
+        };
+        let pv2 = crate::filesystem::vfs::PartitionView {
+            inner: &rd_disk,
+            part: crate::filesystem::vfs::Partition { base: 10_000, last: 10_000 + bpb.total_sectors },
+        };
+        let v1 = crate::filesystem::vfs_ro::volume_fingerprint_pub(&pv1, &bpb);
+        let v2 = crate::filesystem::vfs_ro::volume_fingerprint_pub(&pv2, &bpb);
+        if v1 == v2 || v1 == crate::filesystem::vfs_ro::volume_fingerprint_pub(&rd_disk, &bpb) {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    // 恢复后重新可开
+    fs_open::set_port(old_port);
+    fs_open::set_root_part(old_part);
+    if fs_open::open("/SMALL.BIN", fs_open::OPEN_READ_ONLY).is_err() {
+        ok = false;
+    }
+    fs_open::set_port(old_port);
+    fs_open::set_root_part(old_part);
+    crate::log_info!("fs-open-part-root: fail-closed/restore check ok={}", ok);
+    ok
+}
+crate::ktest!(KT_FS_OPEN_PART_ROOT, t_fs_open_part_root);

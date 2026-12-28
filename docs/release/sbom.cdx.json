@@ -1161,6 +1161,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/host-blocksrc@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "host-blocksrc",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:generic/host-dyntable@0.1.0",
       "externalReferences": [
         {
@@ -2043,7 +2062,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:7437d70a-c770-5018-b751-89c2297fd2ea",
+  "serialNumber": "urn:uuid:cd56e72d-2eaf-5573-b8fd-bf8f3fdaa0d0",
   "specVersion": "1.6",
   "version": 1
 }

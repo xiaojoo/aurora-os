@@ -492,6 +492,10 @@ name = "host-aurorafs"
 version = "0.1.0"
 
 [[package]]
+name = "host-blocksrc"
+version = "0.1.0"
+
+[[package]]
 name = "host-dyntable"
 version = "0.1.0"
 

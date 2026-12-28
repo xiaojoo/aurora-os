@@ -2990,8 +2990,6 @@ fn argv0_of(args: &[u8]) -> Option<&str> {
 #[inline(never)]
 fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
     use crate::filesystem::fs_open::{self, Opened};
-    use crate::filesystem::vfs::AhciDisk;
-    use crate::filesystem::vfs_ro::ReadOnlyFs;
 
     let cov = crate::sign::cover();
     // 裁决（2026-11-18）：读不到包 ⇒ 无法证明覆盖 ⇒ 对任何绝对名字 fail-closed。
@@ -3008,8 +3006,8 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
     if cov.state != crate::sign::COVER_VERIFIED {
         return Some(exec_deny(name, "包无效"));
     }
-    let (port, mut cursor, size) = match fs_open::open(name, fs_open::OPEN_READ_ONLY) {
-        Ok(Opened::File { port, cursor, stat }) => (port, cursor, stat.size as usize),
+    let (port, part, cursor, size) = match fs_open::open(name, fs_open::OPEN_READ_ONLY) {
+        Ok(Opened::File { port, part, cursor, stat }) => (port, part, cursor, stat.size as usize),
         Ok(Opened::Dir { .. }) => return Some(exec_deny(name, "不是文件")),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         Ok(Opened::AuroraFile { .. }) | Ok(Opened::AuroraDir { .. }) =>
@@ -3022,64 +3020,66 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
     if size != cov.pay_len {
         return Some(exec_deny(name, "大小不符"));
     }
-    let disk = AhciDisk { port };
-    let fs = match ReadOnlyFs::mount(&disk) {
-        Ok(f) => f,
-        Err(_) => return Some(exec_deny(name, "挂载失败")),
-    };
-    // S4（ADR-116）：一个 512 字节缓冲走两遍用途——头/程序头表在这一块里解析，
-    // 之后原地复用为流式块（16 号的栈只剩 4 页，缓冲按 512 起步，不再开第二块）。
-    let mut buf = [0u8; 512];
-    let mut plen = 0usize;
-    while plen < buf.len() {
-        match fs.read(&mut cursor, &mut buf[plen..]) {
-            Ok(0) => break,
-            Ok(n) => plen += n,
-            Err(_) => return Some(exec_deny(name, "读盘失败")),
-        }
-    }
-    let mut h = crate::sign::Hasher::new();
-    h.update(&buf[..plen]);
-    let Some((segs, nseg)) = exec_segments(&buf[..plen], size) else {
-        return Some(exec_deny(name, "镜像头不符"));
-    };
-    if !exec_binding_chunk(as_slot, &segs[..nseg], 0, &buf[..plen]) {
-        return Some(exec_deny(name, "映射不符"));
-    }
-    let mut got = plen;
-    if got > cov.pay_len {
-        return Some(exec_deny(name, "超长"));
-    }
-    if fs.seek(&mut cursor, plen as u32).is_err() {
-        return Some(exec_deny(name, "读盘失败"));
-    }
-    loop {
-        match fs.read(&mut cursor, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                h.update(&buf[..n]);
-                if !exec_binding_chunk(as_slot, &segs[..nseg], got as u64, &buf[..n]) {
-                    return Some(exec_deny(name, "映射不符"));
-                }
-                got += n;
-                if got > cov.pay_len {
-                    return Some(exec_deny(name, "超长"));
-                }
+    // ADR-883：exec 验签读块必须与打开时一致——经 fs_open::with_mounted_fs 在同一分区视图上读写，
+    // 不能退回去重建整盘 AhciDisk 去读 LBA 0 保护性 MBR；闭包类型由助手签名推导。
+    match fs_open::with_mounted_fs(port, part, cursor, |fs, mut cursor| {
+        // S4（ADR-116）：一个 512 字节缓冲走两遍用途——头/程序头表在这一块里解析，
+        // 之后原地复用为流式块（16 号的栈只剩 4 页，缓冲按 512 起步，不再开第二块）。
+        let mut buf = [0u8; 512];
+        let mut plen = 0usize;
+        while plen < buf.len() {
+            match fs.read(&mut cursor, &mut buf[plen..]) {
+                Ok(0) => break,
+                Ok(n) => plen += n,
+                Err(_) => return Some(exec_deny(name, "读盘失败")),
             }
-            Err(_) => return Some(exec_deny(name, "读盘失败")),
         }
+        let mut h = crate::sign::Hasher::new();
+        h.update(&buf[..plen]);
+        let Some((segs, nseg)) = exec_segments(&buf[..plen], size) else {
+            return Some(exec_deny(name, "镜像头不符"));
+        };
+        if !exec_binding_chunk(as_slot, &segs[..nseg], 0, &buf[..plen]) {
+            return Some(exec_deny(name, "映射不符"));
+        }
+        let mut got = plen;
+        if got > cov.pay_len {
+            return Some(exec_deny(name, "超长"));
+        }
+        if fs.seek(&mut cursor, plen as u32).is_err() {
+            return Some(exec_deny(name, "读盘失败"));
+        }
+        loop {
+            match fs.read(&mut cursor, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    h.update(&buf[..n]);
+                    if !exec_binding_chunk(as_slot, &segs[..nseg], got as u64, &buf[..n]) {
+                        return Some(exec_deny(name, "映射不符"));
+                    }
+                    got += n;
+                    if got > cov.pay_len {
+                        return Some(exec_deny(name, "超长"));
+                    }
+                }
+                Err(_) => return Some(exec_deny(name, "读盘失败")),
+            }
+        }
+        let d = h.finish();
+        if got != cov.pay_len || d != cov.pay_digest {
+            return Some(exec_deny(name, "摘要不符"));
+        }
+        // S4c：比过之后把可执行帧封上——之后谁再想写这几页（包括父进程手里的段 VMO）都拒。
+        if !seal_exec_frames(as_slot, &segs[..nseg]) {
+            return Some(exec_deny(name, "封存失败"));
+        }
+        EXEC_VERIFIED.fetch_add(1, Ordering::Relaxed);
+        crate::log_info!("exec-verify: 判=通过 名={} 字节={}", name, got);
+        None
+    }) {
+        Ok(r) => r,
+        Err(_) => Some(exec_deny(name, "挂载失败")),
     }
-    let d = h.finish();
-    if got != cov.pay_len || d != cov.pay_digest {
-        return Some(exec_deny(name, "摘要不符"));
-    }
-    // S4c：比过之后把可执行帧封上——之后谁再想写这几页（包括父进程手里的段 VMO）都拒。
-    if !seal_exec_frames(as_slot, &segs[..nseg]) {
-        return Some(exec_deny(name, "封存失败"));
-    }
-    EXEC_VERIFIED.fetch_add(1, Ordering::Relaxed);
-    crate::log_info!("exec-verify: 判=通过 名={} 字节={}", name, got);
-    None
 }
 
 /// 16：校验 → 转移 → 回填 → 放线程跑（ADR-075 决策 3 的四步，顺序不可换）。
@@ -5864,13 +5864,13 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         crate::capability::handle::RIGHT_READ
     };
     let (node, granted) = match opened {
-        OpenedNode::File { port, cursor, stat, node } => (
+        OpenedNode::File { port, part, cursor, stat, node } => (
             Some(node),
-            crate::capability::handle::grant_vfs_file_node(owner, port, None, cursor, stat, rights, node),
+            crate::capability::handle::grant_vfs_file_node(owner, port, part, cursor, stat, rights, node),
         ),
-        OpenedNode::Dir { port, state, stat, node } => (
+        OpenedNode::Dir { port, part, state, stat, node } => (
             Some(node),
-            crate::capability::handle::grant_vfs_dir_node(owner, port, None, stat, state, rights, node),
+            crate::capability::handle::grant_vfs_dir_node(owner, port, part, stat, state, rights, node),
         ),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         OpenedNode::AuroraFile { port, cursor, stat } => (

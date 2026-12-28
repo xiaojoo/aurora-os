@@ -722,13 +722,22 @@ fn volume_fingerprint(disk: &dyn Block, bpb: &Bpb) -> u64 {
     h = h.wrapping_mul(0x0100_0000_01b3).wrapping_add(u64::from(bpb.root_cluster));
     h = h.wrapping_mul(0x0100_0000_01b3).wrapping_add(u64::from(bpb.sectors_per_fat));
     h = h.wrapping_mul(0x0100_0000_01b3).wrapping_add(u64::from(bpb.reserved_sectors));
+    let salt = disk.volume_cache_salt();
+    if salt != 0 {
+        h = h.wrapping_mul(0x0100_0000_01b3).wrapping_add(salt);
+    }
     h
 }
 
 fn dentry_vol_id(disk: &dyn Block, bpb: &Bpb) -> u64 {
     let k = disk_tag(disk);
     // 混进簇几何：不同卷的 BPB 几乎一定不同
-    k ^ ((bpb.cluster_bytes as u64) << 8) ^ u64::from(bpb.clusters)
+    let mut id = k ^ ((bpb.cluster_bytes as u64) << 8) ^ u64::from(bpb.clusters);
+    let salt = disk.volume_cache_salt();
+    if salt != 0 {
+        id = id.wrapping_mul(0x0100_0000_01b3).wrapping_add(salt);
+    }
+    id
 }
 
 /// **ADR-757**：`disk_key` 的设备 tag（不含卷几何）。

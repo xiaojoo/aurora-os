@@ -8,9 +8,10 @@
 //! 多级 `lookup`、跨两簇的目录、子目录里的 LFN、以及**首簇高半非零的三级文件**在卷A 上
 //! 一个形状都没有，挂在那里等于"用例里写着三级路径、盘上根本没有"。
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-use crate::filesystem::vfs::AhciDisk;
+use crate::filesystem::root_arg::RootSelector;
+use crate::filesystem::vfs::{AhciDisk, Block, Partition, PartitionView};
 use crate::filesystem::vfs_ro::{self, DirState, Entry, NodeError, ReadOnlyFs, VfsError, VfsNode};
 
 /// 挂载口。口号与 `tools/aurora.py` 的 `FS_OPEN_PORTS` 各写一份，由 `check-fat32-ports` 对账。
@@ -42,6 +43,36 @@ pub fn set_port(p: u8) {
     // 同上——唯一写者、单字节、跑在任何用户任务之前。
     ROOT_PORT.store(p, Ordering::Relaxed);
 }
+
+// ADR-883：运行期根的分区区间（仅当根是某 GPT 分区而非整盘 FAT32 时非 None）。
+// 与 ROOT_PORT 同一单写者契约：在任何 VFS 句柄创建之前写；测试用例结束负责恢复。
+static ROOT_PART_BASE: AtomicU64 = AtomicU64::new(0);
+static ROOT_PART_LAST: AtomicU64 = AtomicU64::new(0);
+static ROOT_HAS_PART: AtomicU8 = AtomicU8::new(0);
+
+/// 当前 `/` 是否绑定在某个 GPT 分区视图上；`None` 表示整盘模式（既有行为）。
+#[must_use]
+pub fn root_part() -> Option<Partition> {
+    if ROOT_HAS_PART.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    Some(Partition {
+        base: ROOT_PART_BASE.load(Ordering::Relaxed),
+        last: ROOT_PART_LAST.load(Ordering::Relaxed),
+    })
+}
+
+/// 设置或清除 `/` 的分区视图区间（boot 期单写者；ktest 结束后用保存的旧值恢复）。
+pub fn set_root_part(p: Option<Partition>) {
+    match p {
+        None => ROOT_HAS_PART.store(0, Ordering::Release),
+        Some(pt) => {
+            ROOT_PART_BASE.store(pt.base, Ordering::Relaxed);
+            ROOT_PART_LAST.store(pt.last, Ordering::Relaxed);
+            ROOT_HAS_PART.store(1, Ordering::Release);
+        }
+    }
+}
 pub const OPEN_READ_ONLY: u64 = 0;
 /// ADR-111 决策 1（2026-11-17 裁决）：写意图。**只在 `fs-rw` 档有意义**——调用方把这类 open
 /// 路由到可写卷；本模块的 `open()`（只读根）拿到它当场拒。
@@ -69,8 +100,8 @@ static DISK: AhciDisk = AhciDisk { port: PORT };
 /// 调用方按它授句柄，不要再自己从 flags 推一个口——那会让"路径落在哪个根"有两份答案。
 #[derive(Debug, Clone, Copy)]
 pub enum Opened {
-    File { port: u8, cursor: vfs_ro::ReadCursor, stat: Entry },
-    Dir { port: u8, state: DirState, stat: Entry },
+    File { port: u8, part: Option<Partition>, cursor: vfs_ro::ReadCursor, stat: Entry },
+    Dir { port: u8, part: Option<Partition>, state: DirState, stat: Entry },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
@@ -80,8 +111,8 @@ pub enum Opened {
 /// 产品句柄路径的三层打开结果；旧 `Opened` 保留给 exec 与既有测试。
 #[derive(Debug, Clone, Copy)]
 pub enum OpenedNode {
-    File { port: u8, cursor: vfs_ro::ReadCursor, stat: Entry, node: VfsNode },
-    Dir { port: u8, state: DirState, stat: Entry, node: VfsNode },
+    File { port: u8, part: Option<Partition>, cursor: vfs_ro::ReadCursor, stat: Entry, node: VfsNode },
+    Dir { port: u8, part: Option<Partition>, state: DirState, stat: Entry, node: VfsNode },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
@@ -170,21 +201,38 @@ pub fn mount() -> Result<ReadOnlyFs<'static>, VfsError> {
     ReadOnlyFs::mount(disk())
 }
 
-fn open_on(port: u8, path: &str, flags: u64) -> Result<Opened, VfsError> {
+/// 在当前运行期 `/` 根块视图（整盘或分区）上执行闭包（供 usage、桌面快照等与 `fs_open` 同一根）。
+pub fn with_root_block<R>(f: impl FnOnce(&dyn Block) -> Result<R, VfsError>) -> Result<R, VfsError> {
+    with_block(port(), root_part(), f)
+}
+
+fn with_block<T, E>(port: u8, part: Option<Partition>, f: impl FnOnce(&dyn Block) -> Result<T, E>) -> Result<T, E> {
     let disk = AhciDisk { port };
-    let fs = ReadOnlyFs::mount_cached(&disk)?;
-    let stat = fs.lookup(path)?;
-    if stat.is_dir() {
-        // 写意图打在目录上没有意义（创建/截断是另一刀）。
-        if flags == OPEN_WRITE {
-            return Err(VfsError::BadFlags);
+    match part {
+        None => f(&disk),
+        Some(pt) => {
+            let pv = PartitionView { inner: &disk, part: pt };
+            f(&pv)
         }
-        let state = DirState::new(&fs.bpb(), &stat)?;
-        Ok(Opened::Dir { port, state, stat })
-    } else {
-        let cursor = fs.open(&stat)?;
-        Ok(Opened::File { port, cursor, stat })
     }
+}
+
+fn open_on(port: u8, part: Option<Partition>, path: &str, flags: u64) -> Result<Opened, VfsError> {
+    with_block(port, part, |b| {
+        let fs = ReadOnlyFs::mount_cached(b)?;
+        let stat = fs.lookup(path)?;
+        if stat.is_dir() {
+            // 写意图打在目录上没有意义（创建/截断是另一刀）。
+            if flags == OPEN_WRITE {
+                return Err(VfsError::BadFlags);
+            }
+            let state = DirState::new(&fs.bpb(), &stat)?;
+            Ok(Opened::Dir { port, part, state, stat })
+        } else {
+            let cursor = fs.open(&stat)?;
+            Ok(Opened::File { port, part, cursor, stat })
+        }
+    })
 }
 
 /// 按挂载表打开。`flags`：0 = 读意图；1 = 写意图（只允许落在可写挂载上）；
@@ -199,6 +247,7 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
     }
     // `/` 是运行期根（`set_port` 换的就是它）；其余表项用自己登记的口号。
     let port = if m.prefix == "/" { self::port() } else { m.port };
+    let part = if m.prefix == "/" { self::root_part() } else { None };
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port: m.port };
@@ -210,7 +259,7 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
             Err(error) => Err(error),
         };
     }
-    open_on(port, sub, flags)
+    open_on(port, part, sub, flags)
 }
 
 fn close_node_checked(node: &VfsNode) {
@@ -229,6 +278,7 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
         return Err(NodeError::Vfs(VfsError::BadFlags));
     }
     let port = if m.prefix == "/" { self::port() } else { m.port };
+    let part = if m.prefix == "/" { self::root_part() } else { None };
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port: m.port };
@@ -300,30 +350,31 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
             }
         };
     }
-    let disk = AhciDisk { port };
-    let fs = ReadOnlyFs::mount_cached(&disk).map_err(NodeError::Vfs)?;
-    let (node, stat) = vfs_ro::open_node_entry(&disk, &fs.bpb(), sub, !m.writable)?;
-    if stat.is_dir() {
-        if flags == OPEN_WRITE {
-            close_node_checked(&node);
-            return Err(NodeError::Vfs(VfsError::BadFlags));
-        }
-        match DirState::new(&fs.bpb(), &stat) {
-            Ok(state) => Ok(OpenedNode::Dir { port, state, stat, node }),
-            Err(e) => {
+    with_block(port, part, |b| {
+        let fs = ReadOnlyFs::mount_cached(b).map_err(NodeError::Vfs)?;
+        let (node, stat) = vfs_ro::open_node_entry(b, &fs.bpb(), sub, !m.writable)?;
+        if stat.is_dir() {
+            if flags == OPEN_WRITE {
                 close_node_checked(&node);
-                Err(NodeError::Vfs(e))
+                return Err(NodeError::Vfs(VfsError::BadFlags));
+            }
+            match DirState::new(&fs.bpb(), &stat) {
+                Ok(state) => Ok(OpenedNode::Dir { port, part, state, stat, node }),
+                Err(e) => {
+                    close_node_checked(&node);
+                    Err(NodeError::Vfs(e))
+                }
+            }
+        } else {
+            match fs.open(&stat) {
+                Ok(cursor) => Ok(OpenedNode::File { port, part, cursor, stat, node }),
+                Err(e) => {
+                    close_node_checked(&node);
+                    Err(NodeError::Vfs(e))
+                }
             }
         }
-    } else {
-        match fs.open(&stat) {
-            Ok(cursor) => Ok(OpenedNode::File { port, cursor, stat, node }),
-            Err(e) => {
-                close_node_checked(&node);
-                Err(NodeError::Vfs(e))
-            }
-        }
-    }
+    })
 }
 
 pub fn stat_record(e: &Entry) -> [u8; 48] {
@@ -428,4 +479,193 @@ fn put_u16(b: &mut [u8], off: usize, v: u16) {
 
 fn put_u32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// `root=` 解析或绑定失败的原因（点名输出，不合并成笼统“挂载失败”）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootFailReason {
+    BadArgument,
+    NotFound,
+    Ambiguous,
+    BadPartition,
+    NotFat32,
+}
+
+/// 启动 `root=` 选根结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootApply {
+    /// 命令行未给 `root=`，保持既有根行为不变。
+    Default,
+    /// 成功绑定指定卷根。
+    Applied { port: u8, part: Option<Partition>, vol_bytes: u64 },
+    /// 显式 `root=` 失败并已失败关闭（根指向不可读空区间，绝不回退默认口卷）。
+    Failed(RootFailReason),
+}
+
+/// 显式 `root=` 失败关闭：把 `/` 的 `root_part` 设为 `last < base` 空区间。
+/// `Partition::sectors()` 对该区间返回 0，`PartitionView` 在发起任何底层块 I/O 之前
+/// 就返回 `BeyondPartition`，从结构上保证不会回退读到口 5 的整盘卷。
+pub fn fail_closed_root(reason: RootFailReason) -> RootApply {
+    set_root_part(Some(Partition { base: 1, last: 0 }));
+    crate::log_warn!("root-resolve: FAILED reason={:?} fail-closed（拒绝回退默认口号卷）", reason);
+    RootApply::Failed(reason)
+}
+
+/// 在给定块视图（整盘或分区）上挂载并执行闭包，供 exec 校验等外部调用方复用。
+/// 与 `open_on` 同一 `part` 分支语义，避免调用方各自重复拼装 `PartitionView`（守 ADR-044 棘轮）。
+pub fn with_mounted_fs<R>(
+    port: u8,
+    part: Option<Partition>,
+    cursor: vfs_ro::ReadCursor,
+    f: impl FnOnce(&vfs_ro::ReadOnlyFs<'_>, vfs_ro::ReadCursor) -> R,
+) -> Result<R, VfsError> {
+    with_block(port, part, |b| {
+        let fs = ReadOnlyFs::mount(b)?;
+        Ok(f(&fs, cursor))
+    })
+}
+
+/// 判断给定块视图是不是 FAT 卷且 BPB 偏移 67 的 `BPB_VolID` 等于 `want`（含 BootSig 检查）。
+/// 返回该卷总字节数。不改 `Bpb` 结构体布局。
+fn fat_volid_match(d: &dyn Block, want: u32) -> Option<u64> {
+    let Ok(fs) = ReadOnlyFs::mount(d) else { return None };
+    let total_bytes = fs.bpb().total_sectors.saturating_mul(512);
+    let mut sec = [0u8; 512];
+    if d.read_sectors(0, &mut sec).is_err() {
+        return None;
+    }
+    if sec[66] != 0x28 && sec[66] != 0x29 {
+        return None;
+    }
+    let got = u32::from_le_bytes([sec[67], sec[68], sec[69], sec[70]]);
+    if got == want { Some(total_bytes) } else { None }
+}
+
+/// 按已解析的 `RootSelector` 绑定 `/` 根（必须在任何 VFS 句柄创建之前调用）。
+pub fn apply_root_selector(sel: RootSelector, online_ports: &[u8]) -> RootApply {
+    match sel {
+        RootSelector::Default => RootApply::Default,
+        RootSelector::PartUuid(target) => {
+            let mut total_hits = 0usize;
+            let mut hit: Option<(u8, u64, u64, u64, u64)> = None;
+            for &port in online_ports {
+                if port >= 32 {
+                    continue;
+                }
+                let disk = AhciDisk { port };
+                let mut local_n = 0usize;
+                let mut local_first = (0u64, 0u64);
+                let scanned = crate::filesystem::gpt::scan(&disk, &mut |e| {
+                    if !e.is_empty() && e.unique_guid == target {
+                        local_n += 1;
+                        if local_n == 1 {
+                            local_first = (e.first_lba, e.last_lba);
+                        }
+                    }
+                });
+                if let Ok(tbl) = scanned {
+                    if local_n > 0 {
+                        total_hits += local_n;
+                        if hit.is_none() {
+                            hit = Some((port, local_first.0, local_first.1, tbl.header.first_usable, tbl.header.last_usable));
+                        }
+                    }
+                }
+            }
+            crate::log_info!("root-resolve: PARTUUID scan ports={} hits={}", online_ports.len(), total_hits);
+            if total_hits == 0 {
+                return fail_closed_root(RootFailReason::NotFound);
+            }
+            if total_hits > 1 {
+                return fail_closed_root(RootFailReason::Ambiguous);
+            }
+            let Some((hp, first_lba, last_lba, first_usable, last_usable)) = hit else {
+                return fail_closed_root(RootFailReason::NotFound);
+            };
+            let part = Partition { base: first_lba, last: last_lba };
+            if first_lba < first_usable || last_lba > last_usable || last_lba < first_lba {
+                return fail_closed_root(RootFailReason::BadPartition);
+            }
+            let disk = AhciDisk { port: hp };
+            let pv = PartitionView { inner: &disk, part };
+            match ReadOnlyFs::mount(&pv) {
+                Ok(fs) => {
+                    let vol_bytes = fs.bpb().total_sectors.saturating_mul(512);
+                    let hexs = crate::filesystem::root_arg::format_partuuid(&target);
+                    let hex_str = core::str::from_utf8(&hexs).unwrap_or("?");
+                    set_port(hp);
+                    set_root_part(Some(part));
+                    crate::log_info!("root-resolve: ok kind=PARTUUID port={} base={} last={} partuuid={} vol_bytes={}",
+                        hp, part.base, part.last, hex_str, vol_bytes);
+                    RootApply::Applied { port: hp, part: Some(part), vol_bytes }
+                }
+                Err(_) => fail_closed_root(RootFailReason::NotFat32),
+            }
+        }
+        RootSelector::FatVolId(want) => {
+            // 每块盘最多展开前 8 个非空 GPT 分区项做 FAT 探测（栈上 8×16=128 字节，常量名不以 MAX_ 开头）。
+            const PART_SCAN_CAP: usize = 8;
+            let mut hits = 0usize;
+            let mut first_hit: Option<(u8, Option<Partition>, u64)> = None;
+            for &port in online_ports {
+                if port >= 32 {
+                    continue;
+                }
+                let disk = AhciDisk { port };
+                if let Some(vb) = fat_volid_match(&disk, want) {
+                    hits += 1;
+                    if first_hit.is_none() {
+                        first_hit = Some((port, None, vb));
+                    }
+                }
+                let mut ranges = [(0u64, 0u64); PART_SCAN_CAP];
+                let mut rn = 0usize;
+                let scanned = crate::filesystem::gpt::scan(&disk, &mut |e| {
+                    if !e.is_empty() && e.last_lba >= e.first_lba && rn < PART_SCAN_CAP {
+                        ranges[rn] = (e.first_lba, e.last_lba);
+                        rn += 1;
+                    }
+                });
+                if scanned.is_err() {
+                    continue;
+                }
+                for &(b_lba, l_lba) in ranges.iter().take(rn) {
+                    let part = Partition { base: b_lba, last: l_lba };
+                    let pv = PartitionView { inner: &disk, part };
+                    if let Some(vb) = fat_volid_match(&pv, want) {
+                        hits += 1;
+                        if first_hit.is_none() {
+                            first_hit = Some((port, Some(part), vb));
+                        }
+                    }
+                }
+            }
+            if hits == 0 {
+                return fail_closed_root(RootFailReason::NotFound);
+            }
+            if hits > 1 {
+                return fail_closed_root(RootFailReason::Ambiguous);
+            }
+            let Some((hp, part_opt, vb)) = first_hit else {
+                return fail_closed_root(RootFailReason::NotFound);
+            };
+            set_port(hp);
+            set_root_part(part_opt);
+            crate::log_info!("root-resolve: ok kind=FATUUID port={} has_part={} base={} vol_bytes={}",
+                hp, part_opt.is_some(), part_opt.map_or(0, |p| p.base), vb);
+            RootApply::Applied { port: hp, part: part_opt, vol_bytes: vb }
+        }
+    }
+}
+
+/// 命令行入口（由 `main.rs` 在 boot 早期句柄创建前调用一次）。
+pub fn boot_root_cmdline(cmdline: Option<&[u8]>, online_ports: &[u8]) -> RootApply {
+    let bytes = cmdline.unwrap_or(&[]);
+    match crate::filesystem::root_arg::parse(bytes) {
+        Ok(sel) => apply_root_selector(sel, online_ports),
+        Err(err) => {
+            crate::log_warn!("root-resolve: 参数解析失败 err={:?}", err);
+            fail_closed_root(RootFailReason::BadArgument)
+        }
+    }
 }

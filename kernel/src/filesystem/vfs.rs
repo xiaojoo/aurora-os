@@ -122,6 +122,17 @@ impl Block for PartitionView<'_> {
         let abs = self.part.base.checked_add(lba).ok_or(BlockError::BeyondPartition)?;
         self.inner.read_modify_write(abs, offset, src)
     }
+
+    /// 分区视图把区间折进缓存身份，避免同一物理盘上同 BPB 几何的两个分区串缓存（ADR-883）。
+    fn volume_cache_salt(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for value in [self.part.base, self.part.last] {
+            for b in value.to_le_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h | 1
+    }
 }
 
 impl BlockError {
@@ -195,6 +206,14 @@ pub trait Block {
     /// 新增一个夹具/测试盘不必为了编译去编一个假身份，而真驱动一律覆写它。
     fn disk_key(&self) -> DiskKey {
         DiskKey::Unknown
+    }
+
+    /// 卷与目录项缓存身份使用的视图盐（与物理 I/O 分桶 `disk_key` 正交，ADR-883）。
+    ///
+    /// 默认 0：整盘实现不覆写，`volume_fingerprint` 与 `dentry_vol_id` 输出逐位不变。
+    /// 只参与内存缓存键计算，禁止在这里发起块 I/O（ADR-221 锁序纪律）。
+    fn volume_cache_salt(&self) -> u64 {
+        0
     }
 
     /// **一次传输最多几个扇区**（ADR-194 补记）。

@@ -5,7 +5,7 @@
 //! [`DEPTH_LIMIT`] 限制，避免坏卷环形目录把内核栈打穿；超过深度的分支不再
 //! 下钻（调用方看到的计数就是可安全枚举到的真实下界）。
 
-use crate::filesystem::vfs::{AhciDisk, Block};
+use crate::filesystem::vfs::Block;
 use crate::filesystem::vfs_ro::{Entry, ReadOnlyFs, VfsError};
 
 const DEPTH_LIMIT: u8 = 12;
@@ -71,9 +71,8 @@ fn walk(fs: &ReadOnlyFs<'_>, dir: &Entry, depth: u8, usage: &mut VolumeUsage) ->
     Ok(())
 }
 
-/// 当前产品根卷（`fs_open::PORT`，`live-iso` 下是内嵌只读 FAT32 根）的用量。
+/// 当前产品根卷（跟随 `fs_open` 运行期根：`root_part` 分区视图或 `fs_open::port()`）的用量。
 #[cfg(feature = "fs-open")]
 pub fn root_usage() -> Result<VolumeUsage, VfsError> {
-    let disk = AhciDisk { port: crate::filesystem::fs_open::PORT };
-    measure(&disk)
+    crate::filesystem::fs_open::with_root_block(|b| measure(b))
 }

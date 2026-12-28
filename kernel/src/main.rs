@@ -1154,6 +1154,26 @@ fn stage_fault_injections() {
 }
 
 /// 存储认领、启动循环保护与上一次崩溃的读回。
+/// ADR-883：在启动早期（任何 VFS 句柄创建之前）按 Limine `cmdline` 解析 `root=` 选根。
+#[cfg(feature = "fs-open")]
+fn stage_root_arg_mount() {
+    let (ports, n) = crate::driver::ahci::online_running_ports();
+    let slice = &ports[..n];
+    match crate::limine::boot_cmdline() {
+        crate::limine::BootCmdline::Absent => {
+            let _ = crate::filesystem::fs_open::boot_root_cmdline(None, slice);
+        }
+        crate::limine::BootCmdline::Present(bytes) => {
+            let _ = crate::filesystem::fs_open::boot_root_cmdline(Some(bytes), slice);
+        }
+        crate::limine::BootCmdline::Invalid => {
+            let _ = crate::filesystem::fs_open::fail_closed_root(
+                crate::filesystem::fs_open::RootFailReason::BadArgument,
+            );
+        }
+    }
+}
+
 fn stage_storage_guard_crash() {
     // **先注册驱动，再让 probe 链去认领设备**（ADR-196）。
     //
@@ -1180,6 +1200,8 @@ fn stage_storage_guard_crash() {
         }
     }
     boot_guard::decide();
+    #[cfg(feature = "fs-open")]
+    stage_root_arg_mount();
     // §9.7 的另一半：上一条崩溃在存储就绪之后才读得回来，所以它一定在串口现场之后。
     crash::report_previous();
 }
@@ -1742,11 +1764,10 @@ fn fill_fs_dir(
 }
 
 #[cfg(feature = "desktop-ui")]
-fn kernel_fs_snapshot(
-) -> Result<(aui_desktop::FsSnapshot, usize, usize, usize, bool), crate::filesystem::vfs_ro::VfsError> {
-    use crate::filesystem::vfs::AhciDisk;
-    let disk = AhciDisk { port: crate::filesystem::fs_open::PORT };
-    let fs = crate::filesystem::vfs_ro::ReadOnlyFs::mount(&disk)?;
+#[cfg(feature = "desktop-ui")]
+fn build_root_fs_part(
+    fs: &crate::filesystem::vfs_ro::ReadOnlyFs<'_>,
+) -> Result<(aui_desktop::FsSnapshot, usize, usize), crate::filesystem::vfs_ro::VfsError> {
     let mut snap = aui_desktop::FsSnapshot::empty();
     snap.mounted = true;
     snap.read_only = true;
@@ -1775,7 +1796,7 @@ fn kernel_fs_snapshot(
                 0,
                 aui_desktop::FileDir::Documents.index(),
             ));
-            fill_fs_dir(&fs, &e, &mut docs_dir)?;
+            fill_fs_dir(fs, &e, &mut docs_dir)?;
             docs_found = true;
         } else {
             let _ = root_dir.push(aui_desktop::FileEntry::from_fs(s, e.is_dir(), e.size, u8::MAX));
@@ -1787,6 +1808,17 @@ fn kernel_fs_snapshot(
     if docs_found {
         snap.push_dir(docs_dir);
     }
+    Ok((snap, root_n, docs_n))
+}
+
+#[cfg(feature = "desktop-ui")]
+fn kernel_fs_snapshot(
+) -> Result<(aui_desktop::FsSnapshot, usize, usize, usize, bool), crate::filesystem::vfs_ro::VfsError> {
+    // ADR-883：文件管理器根与 `fs_open` 根一致（原先写死常量 `fs_open::PORT`，现跟随运行期根与分区视图）。
+    let (mut snap, root_n, docs_n) = crate::filesystem::fs_open::with_root_block(|b| {
+        let fs = crate::filesystem::vfs_ro::ReadOnlyFs::mount(b)?;
+        build_root_fs_part(&fs)
+    })?;
     // ADR-838：口 4 的 `/w` 可写卷（FAT32 8.3 单层根目录）；无数据盘时槽位缺省。
     let mut w_n = 0usize;
     let mut w_mounted = false;
