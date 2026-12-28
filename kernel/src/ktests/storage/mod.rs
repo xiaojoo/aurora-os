@@ -31,3 +31,5 @@ mod block_notify;
 mod initramfs;
 #[cfg(feature = "aurorafs")]
 mod aurorafs;
+#[cfg(feature = "proc-dev")]
+mod proc_dev;

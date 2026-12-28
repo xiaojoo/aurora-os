@@ -65,6 +65,9 @@ mod security;
 mod sync;
 mod sysctl;
 mod taskmon;
+/// ADR-890：/proc /dev 合成命名空间内容层（顶层环外叶模块，taskmon 先例；默认关）。
+#[cfg(feature = "proc-dev")]
+mod proc_dev;
 mod testing;
 mod time;
 #[cfg(any(feature = "aurorafs", feature = "tuf-chain-gate"))]

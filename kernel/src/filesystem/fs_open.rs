@@ -179,6 +179,11 @@ pub enum Opened {
     AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry },
+    /// ADR-890：合成节点只携带路径（ns + 去前缀子路径），节点解析在 capability/sched 层。
+    /// storage 不引用内容层 proc_dev（环基线约束，见 ADR-890 §二）；ns 用字面量 0/1，
+    /// 与 proc_dev::NS_PROC/NS_DEV 两份声明，ktest 经真实 syscall 对账。
+    #[cfg(feature = "proc-dev")]
+    Synth { ns: u8, sub: [u8; 32], len: u8 },
 }
 
 /// 产品句柄路径的三层打开结果；旧 `Opened` 保留给 exec 与既有测试。
@@ -190,6 +195,9 @@ pub enum OpenedNode {
     AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry },
+    /// ADR-890：同 `Opened::Synth`（产品路径）。
+    #[cfg(feature = "proc-dev")]
+    Synth { ns: u8, sub: [u8; 32], len: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +205,9 @@ pub enum MountBackend {
     Fat,
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     Aurora,
+    /// ADR-890：内核合成后端（不发块 IO，port 恒 0）。
+    #[cfg(feature = "proc-dev")]
+    Synthetic,
 }
 
 /// 一个挂载点：`prefix` 是命名空间里的前缀，`writable` 决定写意图能不能在这儿过。
@@ -215,16 +226,28 @@ pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/w", port: 4, writable: true, backend: MountBackend::Fat },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: false, backend: MountBackend::Aurora },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/proc", port: 0, writable: false, backend: MountBackend::Synthetic },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/dev", port: 0, writable: true, backend: MountBackend::Synthetic },
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
 #[cfg(all(feature = "aurorafs-ro", not(feature = "fs-rw")))]
 pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: false, backend: MountBackend::Aurora },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/proc", port: 0, writable: false, backend: MountBackend::Synthetic },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/dev", port: 0, writable: true, backend: MountBackend::Synthetic },
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
 #[cfg(all(feature = "fs-rw", not(feature = "aurorafs-ro")))]
 pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/w", port: 4, writable: true, backend: MountBackend::Fat },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/proc", port: 0, writable: false, backend: MountBackend::Synthetic },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/dev", port: 0, writable: true, backend: MountBackend::Synthetic },
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
 /// ADR-329：`aurorafs-rw` 档 —— `/aurora` **可写**。
@@ -234,10 +257,20 @@ pub const MOUNTS: &[MountEntry] = &[
 #[cfg(feature = "aurorafs-rw")]
 pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: true, backend: MountBackend::Aurora },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/proc", port: 0, writable: false, backend: MountBackend::Synthetic },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/dev", port: 0, writable: true, backend: MountBackend::Synthetic },
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
 #[cfg(not(any(feature = "aurorafs-ro", feature = "aurorafs-rw", feature = "fs-rw")))]
-pub const MOUNTS: &[MountEntry] = &[MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat }];
+pub const MOUNTS: &[MountEntry] = &[
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/proc", port: 0, writable: false, backend: MountBackend::Synthetic },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/dev", port: 0, writable: true, backend: MountBackend::Synthetic },
+    MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
+];
 
 /// 把绝对路径解析成（挂载点，去掉前缀后的路径）。不跨根拼接：一个路径只落一个根。
 fn resolve(path: &str) -> Result<(&'static MountEntry, &str), VfsError> {
@@ -433,7 +466,26 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
             Err(error) => Err(error),
         };
     }
+    #[cfg(feature = "proc-dev")]
+    if m.backend == MountBackend::Synthetic {
+        let (ns, sb, len) = synth_parts(m.prefix, sub)?;
+        return Ok(Opened::Synth { ns, sub: sb, len });
+    }
     open_on(port, part, sub, flags)
+}
+
+/// ADR-890：合成挂载的打开结果——只携带路径，节点解析在 capability/sched 层。
+/// 有效节点名全 ≤10 字节；子路径超 32 必不存在，直接 NotFound（不静默截断）。
+#[cfg(feature = "proc-dev")]
+fn synth_parts(prefix: &str, sub: &str) -> Result<(u8, [u8; 32], u8), VfsError> {
+    // ns 两份声明：字面量 0/1 对应 proc_dev::NS_PROC/NS_DEV（storage 不引用内容层）。
+    let ns = if prefix == "/proc" { 0u8 } else { 1u8 };
+    if sub.len() > 32 {
+        return Err(VfsError::NotFound);
+    }
+    let mut sb = [0u8; 32];
+    sb[..sub.len()].copy_from_slice(sub.as_bytes());
+    Ok((ns, sb, sub.len() as u8))
 }
 
 fn close_node_checked(node: &VfsNode) {
@@ -511,6 +563,11 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
                 Err(NodeError::Vfs(error))
             }
         };
+    }
+    #[cfg(feature = "proc-dev")]
+    if m.backend == MountBackend::Synthetic {
+        let (ns, sb, len) = synth_parts(m.prefix, sub).map_err(NodeError::Vfs)?;
+        return Ok(OpenedNode::Synth { ns, sub: sb, len });
     }
     with_block(port, part, |b| {
         let fs = ReadOnlyFs::mount_cached(b).map_err(NodeError::Vfs)?;

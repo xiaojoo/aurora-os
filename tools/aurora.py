@@ -2780,6 +2780,81 @@ def ktest_row(log: str, name: str, want: str = "ok") -> list[str]:
         return [f"`{name}` 的结论是 {got}，期望 {want}"]
     return []
 
+# ADR-890：合成命名空间证据行（与内核 t_proc_dev_ns 的 log_info! 逐字同形）。
+PDNS_RE = re.compile(
+    r"proc-dev-ns: ver=(true|false) up=(true|false) mem=(true|false) dirs=(true|false) "
+    r"dev=(true|false) ro=(true|false) seek=(true|false) total=(\d+) free=(\d+) page=(\d+) "
+    r"us=(-?\d+) vhash=([0-9a-f]{16}) mhash=([0-9a-f]{16}) ⇒ (true|false)"
+)
+
+
+def _pdns_fnv1a64(data: bytes) -> int:
+    """FNV-1a 64（与内核 ktest 同一份参数，两份独立实现）。"""
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _pdns_meminfo_text(total: int, free: int, page: int) -> bytes:
+    """宿主机独立重算 meminfo 文本（Python 版，不抄内核实现）。
+
+    格式契约：label + 宽 12 右对齐空格填充十进制 + 后缀；kB = pages*PAGE//1024。
+    """
+    used = total - free if total >= free else 0
+    kb = lambda p: p * page // 1024
+    out = []
+    for label, val, suffix in (
+        ("MemTotal:", kb(total), " kB"),
+        ("MemFree:", kb(free), " kB"),
+        ("MemUsed:", kb(used), " kB"),
+        ("PageSize:", page, " B"),
+    ):
+        out.append(f"{label}{val:>12}{suffix}\n")
+    return "".join(out).encode("ascii")
+
+
+def check_proc_dev_ns(log: str) -> list[str]:
+    """ADR-890 第二台仪器：ktest 点名 + 独立重算 version/meminfo 文本的 FNV 对账。
+
+    version 的期望文本从 `kernel/src/memory/sysinfo.rs` 的 VERSION 常量独立读出
+    （不抄内核生成代码）；meminfo 从证据行携带的计数独立重算。两者与内核读回
+    字节的 FNV-1a 64 对账——内核生成格式错一个空格都会红。console 写见证行
+    必须在串口（证 /dev/console 真走了串口出口，不是返回值自说自话）。
+    """
+    bad = ktest_row(log, "t_proc_dev_ns")
+    m = PDNS_RE.search(log)
+    if not m:
+        bad.append("串口没有 `proc-dev-ns:` 证据行（合成命名空间用例没跑到结论）")
+        return bad
+    names = ("ver", "up", "mem", "dirs", "dev", "ro", "seek")
+    for i, nm in enumerate(names, start=1):
+        if m.group(i) != "true":
+            bad.append(f"proc-dev-ns 证人 {nm} 格不成立")
+    if m.group(14) != "true":
+        bad.append("proc-dev-ns 总结论不为 true")
+    total, free, page = int(m.group(8)), int(m.group(9)), int(m.group(10))
+    if total < free:
+        bad.append(f"计数自不自洽：total={total} < free={free}")
+    if page != 4096:
+        bad.append(f"PageSize={page} != 4096")
+    src = (ROOT / "kernel" / "src" / "memory" / "sysinfo.rs").read_text(encoding="utf-8", errors="replace")
+    vm = re.search(r'pub const VERSION: &\[u8\] = b"([^"]+)"', src)
+    if not vm:
+        bad.append("宿主机读不到 sysinfo::VERSION（源码形状变了？本门禁的量具要修）")
+    else:
+        want_ver = b"AuroraOS " + vm.group(1).encode("ascii") + b" x86_64\n"
+        if _pdns_fnv1a64(want_ver) != int(m.group(12), 16):
+            bad.append("version 文本 FNV 不符（宿主独立重算 vs 内核读回）")
+    want_mem = _pdns_meminfo_text(total, free, page)
+    if _pdns_fnv1a64(want_mem) != int(m.group(13), 16):
+        bad.append("meminfo 文本 FNV 不符（宿主独立重算 vs 内核读回）")
+    if "PDNS-CONSOLE-WITNESS" not in log:
+        bad.append("串口没有 /dev/console 写见证行 PDNS-CONSOLE-WITNESS")
+    return bad
+
+
 def check_fs_open_ring3(log: str) -> list[str]:
     """FS-03 判定行：ring3 任务自己读回来的数，由宿主机按当时那块多级卷独立重算。
 
@@ -16051,6 +16126,15 @@ def do_test(timeout: int) -> int:
     if not re_ok:
         print("    对账: RTC epoch 的合成六格 / Python timegm 等值 / 宿主 UTC ±120s / 世纪寄存器 trace 重解码 有一格不成立")
 
+    print("=== ADR-890 S2.1：/proc /dev 合成命名空间（真实分派 22/10/24/25/26/23 + 宿主独立重算对账）===")
+    IMAGE.unlink(missing_ok=True)
+    pdnv, pdnrc, pdnlog = do_run(["proc-dev"], max(timeout, 120))
+    pdn_bad = check_proc_dev_ns(pdnlog)
+    pdn_verdict = "CONTENT-MISMATCH" if (pdnv == "PASS" and pdn_bad) else pdnv
+    for x in pdn_bad:
+        print("    对账:", x)
+    IMAGE.unlink(missing_ok=True)
+
     rows = [
         ("正向", v if v != "PASS" or not p4_bad else "CONTENT-MISMATCH", rc, "PASS", 33),
         ("负样本", nv, nrc, "FAIL", 35),
@@ -16293,6 +16377,8 @@ def do_test(timeout: int) -> int:
         ("ACPI S5 软关机", a5_verdict, a5rc, "PASS", 0),
         ("RTC 世纪归属与epoch", re_verdict, rerc, "PASS", 0),
         ("DSDT _S5 包与 acpi-s5 常量对账", ds_verdict, dsrc, "PASS", 0),
+        # ADR-890：合成命名空间。内核绿而宿主独立重算的 version/meminfo 文本对不上 ⇒ CONTENT-MISMATCH
+        ("ADR-890 proc/dev合成命名空间", pdn_verdict, pdnrc, "PASS", 33),
 
     ]
     # 每一行对应那一跑的串口：不符时把红的那几格打出来。
@@ -16418,6 +16504,7 @@ def do_test(timeout: int) -> int:
         "RTC 世纪归属与epoch": relog,
         "DSDT _S5 包与 acpi-s5 常量对账": dslog,
         "S5 1000重启/10000spawn长压力": s5slog,
+        "ADR-890 proc/dev合成命名空间": pdnlog,
 
     }
     all_ok = True

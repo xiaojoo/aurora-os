@@ -278,6 +278,13 @@ pub enum ObjRef {
         state: AuroraDirState,
         share: Option<u8>,
     },
+    /// ADR-890：/proc /dev 合成文件。纯值游标（node+pos），无外部本体、无共享格；
+    /// close/release/flatten 走默认臂，dup 走值拷贝（独立游标，偏差记在 ADR-890 §一.5）。
+    #[cfg(feature = "proc-dev")]
+    SynthFile { node: u8, pos: u64 },
+    /// ADR-890：/proc /dev 合成目录（固定孩子表，skipped 计数推进）。
+    #[cfg(feature = "proc-dev")]
+    SynthDir { node: u8, skipped: u16 },
     Vmo { slot: u8 },
     // ---- P5c-1（ADR-075 决策 4）：四种新 kind。本体各自住在 proc.rs / mm 的 AS 表 / sched 的任务表，
     // 表里只存**带世代号的引用**：`gen`（Thread 用 `id`）对不上就当"这个对象不是当初那个"。
@@ -376,6 +383,9 @@ enum SeekCursor {
     Vfs(ReadCursor),
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     Aurora(AuroraCursor),
+    /// ADR-890：合成文件 seek 无盘 IO，只改 pos。
+    #[cfg(feature = "proc-dev")]
+    Synth { node: u8, pos: u64 },
 }
 
 #[cfg(feature = "fs-open")]
@@ -1604,6 +1614,27 @@ pub fn grant_aurora_dir(
     insert(g.get(), owner, rights, ObjRef::AuroraDir { port, stat, state, share: None })
 }
 
+/// ADR-890：合成节点授句柄。节点已由 22 号解析（lookup 失败在 user 层回 E_NOT_FOUND）；
+/// 这里只判写政策：目录写 → BadFlags（与 FAT 目录写同形），非可写节点写 → Denied。
+#[cfg(feature = "proc-dev")]
+pub fn grant_synth(owner: (usize, u32), node: u8, rights: u32) -> Result<Handle, HErr> {
+    if rights & RIGHT_WRITE != 0 {
+        if crate::proc_dev::is_dir(node) {
+            return Err(HErr::Vfs(VfsError::BadFlags));
+        }
+        if !crate::proc_dev::writable(node) {
+            return Err(HErr::Denied);
+        }
+    }
+    let mut g = lock_for_grant(owner)?;
+    let obj = if crate::proc_dev::is_dir(node) {
+        ObjRef::SynthDir { node, skipped: 0 }
+    } else {
+        ObjRef::SynthFile { node, pos: 0 }
+    };
+    insert(g.get(), owner, rights, obj)
+}
+
 #[cfg(feature = "fs-open")]
 pub(crate) fn vfs_node_of(h: Handle, owner: (usize, u32)) -> Option<VfsNode> {
     let Ok(mut g) = lock_existing(owner) else { return None; };
@@ -1675,6 +1706,9 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
                 };
                 (slot, e_gen, port, None, SeekCursor::Aurora(cur), cell)
             }
+            #[cfg(feature = "proc-dev")]
+            Some(ObjRef::SynthFile { node, pos, .. }) =>
+                (slot, e_gen, 0, None, SeekCursor::Synth { node, pos }, None),
             Some(_) => {
                 t.c.denied += 1;
                 return Err(HErr::Denied);
@@ -1688,6 +1722,8 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
     let disk = AhciDisk { port };
     let n = read_on_disk(&disk, part, |b| {
         match cursor {
+            #[cfg(feature = "proc-dev")]
+            SeekCursor::Synth { .. } => Ok(newpos),
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
             SeekCursor::Aurora(ref mut cursor) => cursor.seek(b, newpos).map_err(vfs_to_herr),
             #[cfg(all(not(feature = "aurorafs-ro"), not(feature = "aurorafs-rw")))]
@@ -1742,6 +1778,8 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
     }
     match (e.obj.as_mut(), cursor) {
         (Some(ObjRef::VfsFile { cursor: old, .. }), SeekCursor::Vfs(k)) => { *old = k; Ok(n) }
+        #[cfg(feature = "proc-dev")]
+        (Some(ObjRef::SynthFile { pos: old, .. }), SeekCursor::Synth { pos: k, .. }) => { *old = k; Ok(n) }
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         (Some(ObjRef::AuroraFile { cursor: old, .. }), SeekCursor::Aurora(k)) => {
             if old.revision != k.revision {
@@ -1764,6 +1802,9 @@ pub enum HandleStat {
     Fat(VfsEntry),
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     Aurora(AuroraEntry),
+    /// ADR-890：合成节点（node id）。
+    #[cfg(feature = "proc-dev")]
+    Synth(u8),
 }
 
 #[cfg(feature = "fs-open")]
@@ -1773,6 +1814,8 @@ impl HandleStat {
             HandleStat::Fat(entry) => !entry.is_dir(),
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
             HandleStat::Aurora(entry) => !entry.is_dir,
+            #[cfg(feature = "proc-dev")]
+            HandleStat::Synth(node) => !crate::proc_dev::is_dir(*node),
         }
     }
 
@@ -1781,6 +1824,8 @@ impl HandleStat {
             HandleStat::Fat(entry) => crate::filesystem::fs_open::stat_record(entry),
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
             HandleStat::Aurora(entry) => crate::filesystem::fs_open::aurora_stat_record(entry),
+            #[cfg(feature = "proc-dev")]
+            HandleStat::Synth(node) => crate::proc_dev::synth_stat_record(*node),
         }
     }
 }
@@ -1794,6 +1839,8 @@ pub fn stat(h: Handle, owner: (usize, u32)) -> Result<HandleStat, HErr> {
         Some(ObjRef::VfsFile { stat, .. }) | Some(ObjRef::VfsDir { stat, .. }) => Ok(HandleStat::Fat(stat)),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         Some(ObjRef::AuroraFile { stat, .. }) | Some(ObjRef::AuroraDir { stat, .. }) => Ok(HandleStat::Aurora(stat)),
+        #[cfg(feature = "proc-dev")]
+        Some(ObjRef::SynthFile { node, .. }) | Some(ObjRef::SynthDir { node, .. }) => Ok(HandleStat::Synth(node)),
         Some(_) => {
             t.c.denied += 1;
             Err(HErr::Denied)
@@ -1810,6 +1857,9 @@ enum HandleDirState {
     Fat(DirState),
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     Aurora(AuroraDirState),
+    /// ADR-890：合成目录（固定孩子表 + skipped 计数，无世代——目录内容静态）。
+    #[cfg(feature = "proc-dev")]
+    Synth { node: u8, skipped: u16 },
 }
 
 #[cfg(feature = "fs-open")]
@@ -1817,6 +1867,9 @@ pub enum HandleDirent {
     Fat(VfsEntry),
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     Aurora(AuroraEntry),
+    /// ADR-890：合成目录孩子（node id）。
+    #[cfg(feature = "proc-dev")]
+    Synth(u8),
 }
 
 #[cfg(feature = "fs-open")]
@@ -1826,6 +1879,8 @@ impl HandleDirent {
             HandleDirent::Fat(entry) => crate::filesystem::fs_open::dirent_record(entry),
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
             HandleDirent::Aurora(entry) => crate::filesystem::fs_open::aurora_dirent_record(entry),
+            #[cfg(feature = "proc-dev")]
+            HandleDirent::Synth(node) => crate::proc_dev::synth_dirent_record(*node),
         }
     }
 }
@@ -1866,11 +1921,17 @@ pub fn begin_dir_read(h: Handle, owner: (usize, u32)) -> Result<DirTicket, HErr>
         Some(ObjRef::AuroraDir { port, state, .. }) => {
             Ok(DirTicket { slot: slot as u16, gen: e.gen, proc, port, part: None, state: HandleDirState::Aurora(state) })
         }
+        #[cfg(feature = "proc-dev")]
+        Some(ObjRef::SynthDir { node, skipped }) => {
+            Ok(DirTicket { slot: slot as u16, gen: e.gen, proc, port: 0, part: None, state: HandleDirState::Synth { node, skipped } })
+        }
         // 目录读专门把文件对象与别的对象类型分开：readdir 落在文件上不是"越权"，
         // 是类型形状错（用户会拿它重试），必须回 ENOTDIR。
         Some(ObjRef::File { .. }) | Some(ObjRef::VfsFile { .. }) => Err(HErr::Vfs(VfsError::NotDir)),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         Some(ObjRef::AuroraFile { .. }) => Err(HErr::Vfs(VfsError::NotDir)),
+        #[cfg(feature = "proc-dev")]
+        Some(ObjRef::SynthFile { .. }) => Err(HErr::Vfs(VfsError::NotDir)),
         Some(_) => {
             t.c.denied += 1;
             Err(HErr::Denied)
@@ -1889,6 +1950,14 @@ pub fn next_dir_entry(ticket: &mut DirTicket) -> Result<Option<HandleDirent>, HE
         HandleDirState::Fat(state) => state.advance(b).map(|entry| entry.map(HandleDirent::Fat)).map_err(vfs_to_herr),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         HandleDirState::Aurora(state) => state.advance(b).map(|entry| entry.map(HandleDirent::Aurora)).map_err(vfs_to_herr),
+        #[cfg(feature = "proc-dev")]
+        HandleDirState::Synth { node, skipped } => {
+            let next = crate::proc_dev::dir_next(*node, *skipped);
+            if next.is_some() {
+                *skipped += 1;
+            }
+            Ok(next.map(HandleDirent::Synth))
+        }
     })
 }
 
@@ -1914,6 +1983,11 @@ pub fn commit_dir_read(ticket: DirTicket) -> Result<(), HErr> {
             }
             *state = next;
             state.revision = next.revision.wrapping_add(1);
+            Ok(())
+        }
+        #[cfg(feature = "proc-dev")]
+        (Some(ObjRef::SynthDir { skipped, .. }), HandleDirState::Synth { skipped: next, .. }) => {
+            *skipped = next;
             Ok(())
         }
         _ => {
@@ -2861,6 +2935,12 @@ enum ReadTicketKind {
     /// **ADR-885：Aurora 写票。** 携带目标路径与当前写位置，写进 `(port, path)` 共享写缓存。
     #[cfg(feature = "aurorafs-rw")]
     AuroraWrite { port: u8, path: [u8; AURORA_PATH_BYTES], path_len: usize, pos: u32 },
+    /// ADR-890：合成文件读票（node+pos，无盘 IO）。
+    #[cfg(feature = "proc-dev")]
+    Synth { node: u8, pos: u64 },
+    /// ADR-890：合成设备写票（null/zero/console，无游标）。
+    #[cfg(feature = "proc-dev")]
+    SynthWrite { node: u8 },
 }
 
 pub struct ReadTicket {
@@ -2893,6 +2973,10 @@ impl ReadTicket {
             ReadTicketKind::Aurora(c, _, _, _) => c.position,
             #[cfg(feature = "aurorafs-rw")]
             ReadTicketKind::AuroraWrite { pos, .. } => pos,
+            #[cfg(feature = "proc-dev")]
+            ReadTicketKind::Synth { pos, .. } => pos.min(u32::MAX as u64) as u32,
+            #[cfg(feature = "proc-dev")]
+            ReadTicketKind::SynthWrite { .. } => 0,
         }
     }
 
@@ -2905,6 +2989,8 @@ impl ReadTicket {
             ReadTicketKind::Aurora(c, _, _, _) => c.size,
             #[cfg(feature = "aurorafs-rw")]
             ReadTicketKind::AuroraWrite { .. } => 0,
+            #[cfg(feature = "proc-dev")]
+            ReadTicketKind::Synth { .. } | ReadTicketKind::SynthWrite { .. } => 0,
         }
     }
 
@@ -2938,6 +3024,14 @@ impl ReadTicket {
             }
             #[cfg(feature = "aurorafs-rw")]
             ReadTicketKind::AuroraWrite { .. } => Err(HErr::Denied),
+            #[cfg(feature = "proc-dev")]
+            ReadTicketKind::Synth { node, ref mut pos } => {
+                let n = crate::proc_dev::read(node, *pos, dst);
+                *pos = pos.saturating_add(n as u64);
+                Ok(n)
+            }
+            #[cfg(feature = "proc-dev")]
+            ReadTicketKind::SynthWrite { .. } => Err(HErr::Denied),
         }
     }
 }
@@ -3025,6 +3119,20 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
         Some(ObjRef::VfsDir { .. }) => Err(HErr::Vfs(crate::filesystem::vfs_ro::VfsError::IsDir)),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
         Some(ObjRef::AuroraDir { .. }) => Err(HErr::Vfs(crate::filesystem::vfs_ro::VfsError::IsDir)),
+        #[cfg(feature = "proc-dev")]
+        Some(ObjRef::SynthFile { node, pos }) => {
+            Ok(ReadTicket {
+                slot: slot as u16,
+                gen: e_gen,
+                proc,
+                port: 0,
+                part: None,
+                cell: None,
+                kind: ReadTicketKind::Synth { node, pos },
+            })
+        }
+        #[cfg(feature = "proc-dev")]
+        Some(ObjRef::SynthDir { .. }) => Err(HErr::Vfs(VfsError::IsDir)),
         // 不是文件对象就没有"文件读"这回事（VMO 与 P5c-1 的四种 kind 同理）：
         // 这是类型/权限不符，不是"槽不存在"，两个计数器分开
         Some(_) => {
@@ -3108,6 +3216,14 @@ pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
                 }
                 true
             }
+            // ADR-890：合成读票写回 pos；合成写票无游标（设备语义无位置）。
+            #[cfg(feature = "proc-dev")]
+            (Some(ObjRef::SynthFile { pos: old, .. }), ReadTicketKind::Synth { pos: new, .. }) => {
+                *old = new;
+                true
+            }
+            #[cfg(feature = "proc-dev")]
+            (Some(ObjRef::SynthFile { .. }), ReadTicketKind::SynthWrite { .. }) => true,
             _ => false,
         }
     };
@@ -3136,7 +3252,7 @@ pub fn abort(_ticket: ReadTicket) {}
 ///
 /// 票里装的是游标的**副本**：`write_at` 在副本上推进 `position`，成功之后由 `finish` 原样写回表
 /// （`finish` 只做 `*old = c`，不会再加一遍 `bytes`——那正是这里能直接复用它提交的原因）。
-#[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
+#[cfg(any(feature = "fs-rw", feature = "aurorafs-rw", feature = "proc-dev"))]
 pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
     let proc = proc_of(owner.0);
     // 锁内只读表项组装票；不写盘、不占外部槽（共享写缓存在锁外 `write_chunk` 里写入）。
@@ -3187,14 +3303,29 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
                 kind: ReadTicketKind::AuroraWrite { port, path: pbuf, path_len: n, pos: cursor.position },
             })
         }
+        #[cfg(feature = "proc-dev")]
+        Some(ObjRef::SynthFile { node, .. }) => {
+            Ok(ReadTicket {
+                slot: slot as u16,
+                gen: e_gen,
+                proc,
+                port: 0,
+                part: None,
+                cell: None,
+                kind: ReadTicketKind::SynthWrite { node },
+            })
+        }
         _ => Err(HErr::Denied),
     }
 }
 
 /// 把一段字节写进票里的游标（覆盖已有区间，越 EOF 由 `write_at` 整次拒）。
-#[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
+#[cfg(any(feature = "fs-rw", feature = "aurorafs-rw", feature = "proc-dev"))]
 pub fn write_chunk(ticket: &mut ReadTicket, disk: &dyn Block, src: &[u8]) -> Result<usize, HErr> {
     match ticket.kind {
+        // ADR-890：合成设备写（null/zero 全消费，console 走串口），无盘 IO。
+        #[cfg(feature = "proc-dev")]
+        ReadTicketKind::SynthWrite { node } => crate::proc_dev::write(node, src).map_err(|_| HErr::Denied),
         // **ADR-885**：按游标位置写入 `(port, path)` 共享写缓存，成功推进游标。
         #[cfg(feature = "aurorafs-rw")]
         ReadTicketKind::AuroraWrite { port, ref path, path_len, ref mut pos } => {

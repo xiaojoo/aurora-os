@@ -146,6 +146,26 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
   （哪些丢包形状、哪些读数算触发、负样本怎么证红）。
 
 
+### 4.3 /proc 与 /dev 合成命名空间：首片边界（ADR-890，2026-12-28）
+
+- **缺什么**：S2.1 首片只交付 `/proc/{version,uptime,meminfo}` 三个只读合成文件与
+  `/dev/{null,zero,console}` 三个字符设备（`proc-dev` 特性档，默认关）。**没有**
+  `/proc/processes` 与 per-pid 目录、`/dev` 块设备节点、通用 mount syscall 与挂载表；
+  `/dev/console` 读回 EOF（不偷 21 号的控制台输入）；合成句柄 dup 是值拷贝（独立游标，
+  不共享偏移）；stat size 恒 0（Linux procfs/devfs 约定）。
+- **为什么不补**：`/proc/processes` 需要 `sched::proc` 依赖，而登记表实测
+  `sched -> capability` 是既有环内边，`proc_dev -> sched` 会成
+  `sched -> capability -> proc_dev -> sched` 新 SCC（ADR-044 基线只许环变瘦），
+  须另立 hook 设计并裁决（S2.1b）。mount 要新 syscall 号，按 AGENTS.md 须先裁决
+  （S2.2；capability 挂载授权模型已记在 ADR-886）。console 读语义涉及会话输入仲裁。
+  `proc-dev` 毕业进默认档须重跑完整判定链（本片只单跑三档零回归）。
+- **什么条件下重开**：S2.1b hook ADR（进程快照注入）；S2.2 mount ADR；
+  完整判定链重验后裁决 proc-dev 默认开。
+- **证据**：`t_proc_dev_ns` 七格判据 + 宿主 `check_proc_dev_ns` 独立重算 version/meminfo
+  文本 FNV 对账（第二台仪器）；proc-dev 档 PASS(33) 212/212、M1–M3 变异证红复绿、
+  默认/fs-open/aurorafs-rw 三档零回归（ADR-890 补记）。
+
+
 ## 5. 已交付但曾被记为缺口的（防止重复记账）
 
 ### 5.1 virtio-blk 多扇区长请求 —— **已交付**
@@ -208,3 +228,5 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
 - 本文件**不**列外部条件阻塞项（那些在 `docs/release/RELEASE-CHECKLIST.md` 的 `blocked-external`）。
 - 本文件**不**列未验证项（那些在 `bringup.md` 与发布清单）。
 - 新增条目必须写「缺什么 / 为什么不补 / 什么条件下重开」三段，缺一段就不算记录。
+
+> AI生成

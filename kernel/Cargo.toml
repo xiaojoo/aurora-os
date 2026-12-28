@@ -110,6 +110,9 @@ tuf-chain-gate = ["dep:host-aurorafs"]
 aurorafs-ro = ["fs-open", "aurorafs"]
 # ADR-326：AuroraFS 可写产品路径。独立特性避免改无关档的 -C metadata（ADR-298 的教训）。
 aurorafs-rw = ["fs-open", "aurorafs"]
+# ADR-890（S2.1 首片）：/proc /dev 合成命名空间。独立特性隔离链接布局（ADR-298 先例），
+# 默认关 ⇒ 既有判定档的构建产物与串口契约逐字节不变；毕业进默认档另裁决。
+proc-dev = ["fs-open"]
 # S6：flush 负样本，命令未完成却必须被判定为不可发布。
 fault-ahci-flush-timeout = []
 # S6：root 发布跳过 flush 的负样本。
