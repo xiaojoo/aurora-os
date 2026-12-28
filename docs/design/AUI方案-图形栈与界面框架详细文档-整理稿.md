@@ -75,7 +75,7 @@
 | **G0.5–G0.7 硬前置（全部已实现）** | 88 SURFACE_CREATE、89 DESTROY、90 HANDLE_SEND、91 RECV、92 EVENT_CREATE、93 EVENT_WAIT、94–97 DISPLAY_* | user.rs:1112/1149/分派臂（【ADR-555 更正】旧注释写的「未实现」已过期）|
 | **输入四号（已全部实现）** | 56 SYS_INPUT_READ、57 POLL、58 GRAB、59 RELEASE | user.rs:6201-6204（【ADR-533 更正】旧表写的「全部 → nosys()」已过期）|
 | 用户态内存/线程/时间 | 64/65 MMAP/MUNMAP、66 MPROTECT、15/84 线程、32 CLOCK_UPTIME、85 PIPE2、14 ASPACE_MAP | user.rs |
-| syscall 总数 | **106 个 pub const SYS_***（ADR-885 新增 *at 与 ftruncate 共 6 号；ADR-752 新增 fsync@98；ADR-877 新增 sigaltstack@100；实测 2026-12-27）| user.rs |
+| syscall 总数 | **109 个 pub const SYS_***（ADR-892 新增 mount@110/umount2@111/switch_root@112；ADR-885 新增 *at 与 ftruncate 共 6 号；ADR-752 新增 fsync@98；ADR-877 新增 sigaltstack@100；实测 2026-12-28）| user.rs |
 
 > **更正（两次）**：早期草案把 56–59 列为「用户态可用」；随后又改成「实测四条全是 nosys()」。**【ADR-533】第二次也过期了**——实测：四条全部已实现（user.rs:6201-6204）。这是本仓库第四次「文档说未做、实测已做」。**引用任何「未做」之前必须 grep 一遍**。
 >
@@ -1183,3 +1183,5 @@ wheel/IntelliMouse、gpu.rs 0 处 `read_volatile`/`write_volatile`、`native-ui/
 - **测试与读数**：`cursor_is_windows_arrow_with_symmetric_tail_outward_stroke_and_negative_sample` 断言箭头非 `y=x` 对称、左缘黑描边/白芯、右斜边外侧背景、左翼白芯到第 12 行、尾柄两列白芯、左右黑边相等、第 15..19 行/第 5..10 列关于 `x=8px` 逐像素镜像；负样本为“单侧多一列黑边的歪尾柄”（镜像判据拒绝）与“实心方块”（缺口/描边判据拒绝）。`aui-desktop` **45 passed / 0 failed**，clippy 零告警，`aurora.py check` **57/57 ok**（`.scratch/check809.log`）；内核 **43,471,664 B** sha256 `6f210164048bd52b3ccbdd1b4e0b595e8700073ca1b43dc893f0a7a26dbc4576`、ISO **47,435,776 B** sha256 `5c10ac85d04151e3d17b122184336fe594d8102bb25306495a7881164eae9d62`；QEMU/OVMF/KVM `READY 3.603 s`、9 张 `desk803-01..09.png` 与 `.scratch/cursor_qemu809.png`（10×）复验。
 - **边界**：1280×800 @1× CPU 光栅、无 GPU/合成器；自研解析多边形光标非 Windows 光标主题；QMP 截图不含宿主光标；默认档 ktests/全量矩阵/Miri/真机/签名未复跑；AOCI 索引未更新（MCP 不可用）。
 - **关联记录**：ADR-796、ADR-797、ADR-799、ADR-800、ADR-801、ADR-802、ADR-803、ADR-804、ADR-805、ADR-806、ADR-807、ADR-808、ADR-809（本轮）。
+
+> AI生成

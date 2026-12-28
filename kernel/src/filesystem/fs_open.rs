@@ -8,7 +8,7 @@
 //! 多级 `lookup`、跨两簇的目录、子目录里的 LFN、以及**首簇高半非零的三级文件**在卷A 上
 //! 一个形状都没有，挂在那里等于"用例里写着三级路径、盘上根本没有"。
 
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::filesystem::root_arg::{RootFsType, RootSelector};
 use crate::filesystem::vfs::{AhciDisk, Block, Partition, PartitionView};
@@ -187,14 +187,15 @@ pub enum Opened {
 }
 
 /// 产品句柄路径的三层打开结果；旧 `Opened` 保留给 exec 与既有测试。
+/// ADR-892：`mgen` = 动态挂载项世代（0 = 静态挂载）；open 成功后计数校验用。
 #[derive(Debug, Clone, Copy)]
 pub enum OpenedNode {
-    File { port: u8, part: Option<Partition>, cursor: vfs_ro::ReadCursor, stat: Entry, node: VfsNode },
-    Dir { port: u8, part: Option<Partition>, state: DirState, stat: Entry, node: VfsNode },
+    File { port: u8, part: Option<Partition>, cursor: vfs_ro::ReadCursor, stat: Entry, node: VfsNode, mgen: u32 },
+    Dir { port: u8, part: Option<Partition>, state: DirState, stat: Entry, node: VfsNode, mgen: u32 },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-    AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
+    AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry, mgen: u32 },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-    AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry },
+    AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry, mgen: u32 },
     /// ADR-890：同 `Opened::Synth`（产品路径）。
     #[cfg(feature = "proc-dev")]
     Synth { ns: u8, sub: [u8; 32], len: u8 },
@@ -272,12 +273,364 @@ pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
 
-/// 把绝对路径解析成（挂载点，去掉前缀后的路径）。不跨根拼接：一个路径只落一个根。
-fn resolve(path: &str) -> Result<(&'static MountEntry, &str), VfsError> {
+// ===================== ADR-892：动态挂载表（S2.2，mount 特性档） =====================
+
+/// 动态挂载槽数（D9：16 槽定长静态表，零堆）。
+#[cfg(feature = "mount")]
+pub const MOUNT_DYN_SLOTS: usize = 16;
+
+/// 挂载操作错误（user 层映 ABI 码）。
+#[cfg(feature = "mount")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountError {
+    /// 参数非法（fstype/flags/路径形状/遮蔽保护）→ -15
+    BadArgument,
+    /// 源卷或目标路径不存在 → -2
+    NotFound,
+    /// 重复挂载或同卷双挂 → -21
+    Exists,
+    /// 满表 → -6
+    Exhausted,
+    /// 有开句柄 / 计数校验失败 → -16
+    Busy,
+    /// 探盘失败 → -7
+    Io,
+    /// 目标不是目录 → -11
+    NotDir,
+}
+
+#[cfg(feature = "mount")]
+#[derive(Debug, Clone, Copy)]
+struct DynMount {
+    used: bool,
+    prefix: [u8; 32],
+    plen: u8,
+    port: u8,
+    part: Option<Partition>,
+    writable: bool,
+    backend: MountBackend,
+    gen: u32,
+    opens: u32,
+    root_override: bool,
+}
+
+#[cfg(feature = "mount")]
+impl DynMount {
+    const EMPTY: Self = Self {
+        used: false, prefix: [0; 32], plen: 0, port: 0, part: None,
+        writable: false, backend: MountBackend::Fat, gen: 0, opens: 0, root_override: false,
+    };
+}
+
+/// 动态挂载表。**叶子锁**（RANK_MOUNT_TABLE=33）：临界区只读/写表项与开计数，
+/// 不探盘、不取别的锁、不让出；与 HANDLE(35) 从不嵌套（open 计数在 HANDLE 锁外顺序取）。
+#[cfg(feature = "mount")]
+static DYN: crate::sync::IrqSpinLock<[DynMount; MOUNT_DYN_SLOTS]> =
+    crate::sync::IrqSpinLock::new(crate::sync::RANK_MOUNT_TABLE, [DynMount::EMPTY; MOUNT_DYN_SLOTS]);
+
+/// 单调世代（跨槽不复用，open 计数校验用）。
+#[cfg(feature = "mount")]
+static DYN_GEN: AtomicU32 = AtomicU32::new(1);
+
+#[cfg(feature = "mount")]
+fn same_part(a: Option<Partition>, b: Option<Partition>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.base == y.base && x.last == y.last,
+        _ => false,
+    }
+}
+
+/// 挂载点形状：绝对、2..=32 字节、可打印 ASCII、无尾斜杠、无空组件。
+#[cfg(feature = "mount")]
+fn valid_mount_point(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.len() < 2 || b.len() > 32 || b[0] != b'/' || b[b.len() - 1] == b'/' {
+        return false;
+    }
+    let mut prev_slash = false;
+    for &c in b {
+        if !(0x20..0x7f).contains(&c) {
+            return false;
+        }
+        if c == b'/' {
+            if prev_slash {
+                return false;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+    }
+    true
+}
+
+/// D5：禁止遮蔽的静态/内核前缀。
+#[cfg(feature = "mount")]
+fn protected_prefix(p: &str) -> bool {
+    p == "/" || p == "/proc" || p == "/dev" || p == "/w" || p == "/aurora"
+        || p.starts_with("/proc/") || p.starts_with("/dev/")
+}
+
+/// mount(110)：source 卷标识 → 探盘魔数双重校验 → target 现有目录 → 插表。
+/// 探盘与 target 校验全在 DYN 锁外（AHCI 外层秩<4 硬约束，ADR-248）。
+#[cfg(feature = "mount")]
+pub fn mount_volume(source: &[u8], target: &str, fstype: &str, flags: u64) -> Result<(), MountError> {
+    if flags & !1 != 0 {
+        return Err(MountError::BadArgument);
+    }
+    let rdonly = flags & 1 != 0;
+    let backend = match fstype {
+        "fat32" => MountBackend::Fat,
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        "aurorafs" => MountBackend::Aurora,
+        _ => return Err(MountError::BadArgument),
+    };
+    if !valid_mount_point(target) || protected_prefix(target) {
+        return Err(MountError::BadArgument);
+    }
+    let mut cmdbuf = [0u8; 96];
+    if source.is_empty() || source.len() + 5 > cmdbuf.len() {
+        return Err(MountError::BadArgument);
+    }
+    cmdbuf[..5].copy_from_slice(b"root=");
+    cmdbuf[5..5 + source.len()].copy_from_slice(source);
+    let sel = crate::filesystem::root_arg::parse(&cmdbuf[..5 + source.len()])
+        .map_err(|_| MountError::BadArgument)?;
+    let (ports, n) = crate::driver::ahci::online_running_ports();
+    let (port, part, _vb) = scan_volume(&sel, &ports[..n]).map_err(|_| MountError::NotFound)?;
+    let probe: Result<bool, ()> = with_block(port, part, |b| match backend {
+        MountBackend::Fat => Ok(ReadOnlyFs::mount(b).is_ok()),
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        MountBackend::Aurora => Ok(crate::filesystem::aurorafs::probe_aurorafs_volume(b)),
+        #[cfg(feature = "proc-dev")]
+        MountBackend::Synthetic => Ok(false),
+    });
+    if !matches!(probe, Ok(true)) {
+        return Err(MountError::BadArgument);
+    }
+    match open_node_product(target, OPEN_READ_ONLY) {
+        Ok(OpenedNode::Dir { node, .. }) => close_node_checked(&node),
+        Ok(OpenedNode::File { node, .. }) => {
+            close_node_checked(&node);
+            return Err(MountError::NotDir);
+        }
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        Ok(OpenedNode::AuroraDir { .. }) => {}
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        Ok(OpenedNode::AuroraFile { .. }) => return Err(MountError::NotDir),
+        #[cfg(feature = "proc-dev")]
+        Ok(OpenedNode::Synth { .. }) => return Err(MountError::NotDir),
+        Err(_) => return Err(MountError::NotFound),
+    }
+    let writable = !rdonly && match backend {
+        MountBackend::Fat => cfg!(feature = "fs-rw"),
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        MountBackend::Aurora => cfg!(feature = "aurorafs-rw"),
+        #[cfg(feature = "proc-dev")]
+        MountBackend::Synthetic => false,
+    };
+    let mut g = DYN.lock();
+    let t = g.get();
+    for d in t.iter() {
+        if !d.used {
+            continue;
+        }
+        if d.plen as usize == target.len() && &d.prefix[..target.len()] == target.as_bytes() {
+            return Err(MountError::Exists);
+        }
+        if d.port == port && same_part(d.part, part) {
+            return Err(MountError::Exists);
+        }
+    }
+    let Some(slot) = t.iter_mut().find(|d| !d.used) else {
+        return Err(MountError::Exhausted);
+    };
+    let gen = DYN_GEN.fetch_add(1, Ordering::Relaxed);
+    let mut prefix = [0u8; 32];
+    prefix[..target.len()].copy_from_slice(target.as_bytes());
+    *slot = DynMount {
+        used: true, prefix, plen: target.len() as u8, port, part,
+        writable, backend, gen, opens: 0, root_override: false,
+    };
+    crate::log_info!("mount: ok target={} port={} has_part={} writable={} gen={}",
+        target, port, part.is_some(), writable, gen);
+    Ok(())
+}
+
+/// umount2(111)：有开句柄拒卸（-16）；根覆盖项不可卸（须先 switch_root 回去）。
+#[cfg(feature = "mount")]
+pub fn umount_volume(target: &str) -> Result<(), MountError> {
+    if !valid_mount_point(target) {
+        return Err(MountError::BadArgument);
+    }
+    let mut g = DYN.lock();
+    let t = g.get();
+    let Some(slot) = t.iter_mut().find(|d| {
+        d.used && d.plen as usize == target.len() && &d.prefix[..target.len()] == target.as_bytes()
+    }) else {
+        return Err(MountError::NotFound);
+    };
+    if slot.root_override {
+        return Err(MountError::BadArgument);
+    }
+    if slot.opens > 0 {
+        return Err(MountError::Busy);
+    }
+    slot.used = false;
+    crate::log_info!("umount: ok target={}", target);
+    Ok(())
+}
+
+/// switch_root(112)：new_root 须为动态挂载点；put_old 须为其下现有目录。
+/// 一次持锁完成：put_old 建项指向旧根；new_root 项变为根覆盖（prefix "/"）。
+/// 不自动 exec；既有句柄持 port/part 不受影响。
+#[cfg(feature = "mount")]
+pub fn switch_root_volume(new_root: &str, put_old: &str) -> Result<(), MountError> {
+    if !valid_mount_point(new_root) || !valid_mount_point(put_old) {
+        return Err(MountError::BadArgument);
+    }
+    let Some(rel) = put_old.strip_prefix(new_root).and_then(|r| r.strip_prefix('/')) else {
+        return Err(MountError::BadArgument);
+    };
+    if rel.is_empty() {
+        return Err(MountError::BadArgument);
+    }
+    match open_node_product(put_old, OPEN_READ_ONLY) {
+        Ok(OpenedNode::Dir { node, .. }) => close_node_checked(&node),
+        Ok(OpenedNode::File { node, .. }) => {
+            close_node_checked(&node);
+            return Err(MountError::NotDir);
+        }
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        Ok(OpenedNode::AuroraDir { .. }) => {}
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        Ok(OpenedNode::AuroraFile { .. }) => return Err(MountError::NotDir),
+        #[cfg(feature = "proc-dev")]
+        Ok(OpenedNode::Synth { .. }) => return Err(MountError::NotDir),
+        Err(_) => return Err(MountError::NotFound),
+    }
+    let mut g = DYN.lock();
+    let t = g.get();
+    let (old_port, old_part, old_backend, old_writable) = match t.iter().find(|d| d.used && d.root_override) {
+        Some(d) => (d.port, d.part, d.backend, d.writable),
+        None => {
+            #[allow(unused_mut)]
+            let mut backend = MountBackend::Fat;
+            #[allow(unused_mut)]
+            let mut writable = false;
+            #[cfg(feature = "aurorafs-rw")]
+            if root_is_aurora() {
+                backend = MountBackend::Aurora;
+                writable = true;
+            }
+            (self::port(), self::root_part(), backend, writable)
+        }
+    };
+    let is_nr = |d: &DynMount| {
+        d.used && !d.root_override && d.plen as usize == new_root.len()
+            && &d.prefix[..new_root.len()] == new_root.as_bytes()
+    };
+    let Some(nr) = t.iter_mut().find(|d| is_nr(d)) else {
+        return Err(MountError::NotFound);
+    };
+    let nport = nr.port;
+    let Some(free) = t.iter_mut().find(|d| !d.used) else {
+        return Err(MountError::Exhausted);
+    };
+    let gen = DYN_GEN.fetch_add(1, Ordering::Relaxed);
+    let mut prefix = [0u8; 32];
+    prefix[..put_old.len()].copy_from_slice(put_old.as_bytes());
+    *free = DynMount {
+        used: true, prefix, plen: put_old.len() as u8, port: old_port, part: old_part,
+        writable: old_writable, backend: old_backend, gen, opens: 0, root_override: false,
+    };
+    let Some(nr2) = t.iter_mut().find(|d| is_nr(d)) else {
+        return Err(MountError::NotFound);
+    };
+    nr2.prefix = [0u8; 32];
+    nr2.prefix[0] = b'/';
+    nr2.plen = 1;
+    nr2.root_override = true;
+    crate::log_info!("switch_root: ok new_root={} put_old={} port={}", new_root, put_old, nport);
+    Ok(())
+}
+
+/// open 成功后的计数校验（mgen≠0 时）：动态项仍 Active 且 gen 相符才增；
+/// 否则 open 必须失败（umount 已删项）。与 umount 同锁串行化，无竞态窗口。
+#[cfg(feature = "mount")]
+pub fn mount_open_inc(port: u8, part: Option<Partition>, mgen: u32) -> Result<(), MountError> {
+    if mgen == 0 {
+        return Ok(());
+    }
+    let mut g = DYN.lock();
+    let t = g.get();
+    let Some(d) = t.iter_mut().find(|d| d.used && d.gen == mgen && d.port == port && same_part(d.part, part)) else {
+        return Err(MountError::Busy);
+    };
+    d.opens = d.opens.saturating_add(1);
+    Ok(())
+}
+
+/// dup 计数（按卷；原句柄已计数≥1，umount 必 Busy，无竞态）。
+#[cfg(feature = "mount")]
+pub fn mount_open_inc_vol(port: u8, part: Option<Partition>) {
+    let mut g = DYN.lock();
+    for d in g.get().iter_mut() {
+        if d.used && d.port == port && same_part(d.part, part) {
+            d.opens = d.opens.saturating_add(1);
+        }
+    }
+}
+
+/// close/revoke/release_proc_table 计数减（HANDLE 锁外顺序取 33）。
+#[cfg(feature = "mount")]
+pub fn mount_open_dec(port: u8, part: Option<Partition>) {
+    let mut g = DYN.lock();
+    for d in g.get().iter_mut() {
+        if d.used && d.port == port && same_part(d.part, part) {
+            d.opens = d.opens.saturating_sub(1);
+        }
+    }
+}
+
+/// 判据用：持 DYN 再取 DYN 必须被锁序闸拒（lock_checked 回 None）。
+/// 重入负样本的无 L4 形态；真重入（lock()）升 L4 由变异档证。
+#[cfg(feature = "mount")]
+pub fn mount_lock_reentry_guard() -> bool {
+    let g = DYN.lock();
+    let rejected = DYN.lock_checked().is_none();
+    drop(g);
+    rejected
+}
+
+/// 判据用：某卷当前开计数（无动态项回 0）。
+#[cfg(feature = "mount")]
+pub fn mount_opens_for(port: u8, part: Option<Partition>) -> u32 {
+    let mut g = DYN.lock();
+    g.get().iter().find(|d| d.used && d.port == port && same_part(d.part, part)).map_or(0, |d| d.opens)
+}
+
+/// ADR-892：resolve 结果快照（Copy）。静态项 mgen=0；动态项携带表项 gen。
+/// port/part 已折入运行期根（`/` 与 `/w`）与 aurorafs 根覆盖——调用方直接用，不再二次推导。
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedMount {
+    pub prefix: [u8; 32],
+    pub prefix_len: usize,
+    pub port: u8,
+    pub part: Option<Partition>,
+    pub writable: bool,
+    pub backend: MountBackend,
+    pub mgen: u32,
+}
+
+/// 把绝对路径解析成（挂载快照，去掉前缀后的路径）。不跨根拼接：一个路径只落一个根。
+/// ADR-892：静态表 + 动态表合并最长前缀；同长时 root_override 胜静态 `/`。
+fn resolve(path: &str) -> Result<(ResolvedMount, &str), VfsError> {
     if !path.starts_with('/') {
         return Err(VfsError::BadPath);
     }
-    let mut best: Option<(&'static MountEntry, &str)> = None;
+    let mut best: Option<(ResolvedMount, &str)> = None;
     for m in MOUNTS {
         let sub = if m.prefix == "/" {
             Some(path)
@@ -287,8 +640,66 @@ fn resolve(path: &str) -> Result<(&'static MountEntry, &str), VfsError> {
             path.strip_prefix(m.prefix).filter(|rest| rest.starts_with('/'))
         };
         if let Some(sub) = sub {
-            if best.map_or(true, |(b, _)| m.prefix.len() > b.prefix.len()) {
-                best = Some((m, sub));
+            let mut rm = ResolvedMount {
+                prefix: [0u8; 32],
+                prefix_len: m.prefix.len(),
+                port: m.port,
+                part: None,
+                writable: m.writable,
+                backend: m.backend,
+                mgen: 0,
+            };
+            rm.prefix[..m.prefix.len()].copy_from_slice(m.prefix.as_bytes());
+            // 运行期根间接（ADR-114/883/884 语义原样保留）
+            if m.prefix == "/" {
+                rm.port = self::port();
+                rm.part = self::root_part();
+                #[cfg(feature = "aurorafs-rw")]
+                if root_is_aurora() {
+                    rm.writable = true;
+                    rm.backend = MountBackend::Aurora;
+                }
+            } else if m.prefix == "/w" {
+                rm.port = self::w_port();
+                rm.part = self::w_part();
+            }
+            if best.as_ref().map_or(true, |(b, _)| rm.prefix_len > b.prefix_len) {
+                best = Some((rm, sub));
+            }
+        }
+    }
+    #[cfg(feature = "mount")]
+    {
+        let mut g = DYN.lock();
+        for d in g.get().iter() {
+            if !d.used {
+                continue;
+            }
+            let plen = d.plen as usize;
+            let Ok(pref) = core::str::from_utf8(&d.prefix[..plen]) else { continue };
+            let sub = if pref == "/" {
+                Some(path)
+            } else if path == pref {
+                Some("/")
+            } else {
+                path.strip_prefix(pref).filter(|rest| rest.starts_with('/'))
+            };
+            if let Some(sub) = sub {
+                let rm = ResolvedMount {
+                    prefix: d.prefix,
+                    prefix_len: plen,
+                    port: d.port,
+                    part: d.part,
+                    writable: d.writable,
+                    backend: d.backend,
+                    mgen: d.gen,
+                };
+                let wins = best.as_ref().map_or(true, |(b, _)| {
+                    plen > b.prefix_len || (plen == b.prefix_len && d.root_override)
+                });
+                if wins {
+                    best = Some((rm, sub));
+                }
             }
         }
     }
@@ -316,30 +727,57 @@ pub fn aurora_sub_of_vfs_path(path: &[u8]) -> Result<(u8, [u8; 256], usize), cra
     if path.is_empty() || path[0] != b'/' {
         return Err(NsError::BadPath);
     }
-    let mut best: Option<(&'static MountEntry, usize)> = None;
+    let mut best: Option<(u8, usize)> = None;
     for m in MOUNTS.iter() {
         if m.backend != MountBackend::Aurora {
             continue;
         }
         let pref = m.prefix.as_bytes();
-        if path == pref {
-            if best.map_or(true, |(_, l)| pref.len() > l) {
-                best = Some((m, pref.len()));
-            }
+        let hit = if path == pref {
+            Some(pref.len())
         } else if path.len() > pref.len() && &path[..pref.len()] == pref && path[pref.len()] == b'/' {
-            if best.map_or(true, |(_, l)| pref.len() > l) {
-                best = Some((m, pref.len()));
+            Some(pref.len())
+        } else {
+            None
+        };
+        if let Some(plen) = hit {
+            if best.map_or(true, |(_, l)| plen > l) {
+                best = Some((m.port, plen));
             }
         }
     }
-    let Some((m, plen)) = best else { return Err(NsError::Unsupported) };
+    // ADR-892：动态 Aurora 挂载同样参与 *at 路径映射（最长前缀）。
+    #[cfg(feature = "mount")]
+    {
+        let mut g = DYN.lock();
+        for d in g.get().iter() {
+            if !d.used || d.backend != MountBackend::Aurora {
+                continue;
+            }
+            let plen = d.plen as usize;
+            let pref = &d.prefix[..plen];
+            let hit = if path == pref {
+                Some(plen)
+            } else if path.len() > plen && &path[..plen] == pref && path[plen] == b'/' {
+                Some(plen)
+            } else {
+                None
+            };
+            if let Some(plen) = hit {
+                if best.map_or(true, |(_, l)| plen > l) {
+                    best = Some((d.port, plen));
+                }
+            }
+        }
+    }
+    let Some((port, plen)) = best else { return Err(NsError::Unsupported) };
     let sub: &[u8] = if path.len() == plen { b"/" } else { &path[plen..] };
     if sub.len() > host_aurorafs::namespace::PATH_CAPACITY {
         return Err(NsError::TooLong);
     }
     let mut out = [0u8; 256];
     out[..sub.len()].copy_from_slice(sub);
-    Ok((m.port, out, sub.len()))
+    Ok((port, out, sub.len()))
 }
 
 /// 命名空间 `*at` 后端统一执行入口（`op_code`：1=mkdir, 2=rename, 3=unlink, 4=truncate）。
@@ -443,18 +881,12 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
     if flags != OPEN_READ_ONLY && flags != OPEN_WRITE {
         return Err(VfsError::BadFlags);
     }
-    let (m_ref, sub) = resolve(path)?;
-    let mut m = *m_ref;
-    #[cfg(feature = "aurorafs-rw")]
-    if root_is_aurora() && m.prefix == "/" {
-        m = MountEntry { prefix: "/", port: self::port(), writable: true, backend: MountBackend::Aurora };
-    }
+    let (m, sub) = resolve(path)?;
     if flags == OPEN_WRITE && !m.writable {
         return Err(VfsError::BadFlags);
     }
-    // `/` 是运行期根（`set_port` 换的就是它）；其余表项用自己登记的口号。
-    let port = if m.prefix == "/" { self::port() } else if m.prefix == "/w" { self::w_port() } else { m.port };
-    let part = if m.prefix == "/" { self::root_part() } else if m.prefix == "/w" { self::w_part() } else { None };
+    let port = m.port;
+    let part = m.part;
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port };
@@ -468,7 +900,7 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
     }
     #[cfg(feature = "proc-dev")]
     if m.backend == MountBackend::Synthetic {
-        let (ns, sb, len) = synth_parts(m.prefix, sub)?;
+        let (ns, sb, len) = synth_parts(&m.prefix[..m.prefix_len], sub)?;
         return Ok(Opened::Synth { ns, sub: sb, len });
     }
     open_on(port, part, sub, flags)
@@ -477,9 +909,9 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
 /// ADR-890：合成挂载的打开结果——只携带路径，节点解析在 capability/sched 层。
 /// 有效节点名全 ≤10 字节；子路径超 32 必不存在，直接 NotFound（不静默截断）。
 #[cfg(feature = "proc-dev")]
-fn synth_parts(prefix: &str, sub: &str) -> Result<(u8, [u8; 32], u8), VfsError> {
+fn synth_parts(prefix: &[u8], sub: &str) -> Result<(u8, [u8; 32], u8), VfsError> {
     // ns 两份声明：字面量 0/1 对应 proc_dev::NS_PROC/NS_DEV（storage 不引用内容层）。
-    let ns = if prefix == "/proc" { 0u8 } else { 1u8 };
+    let ns = if prefix == b"/proc" { 0u8 } else { 1u8 };
     if sub.len() > 32 {
         return Err(VfsError::NotFound);
     }
@@ -499,17 +931,12 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
     if flags != OPEN_READ_ONLY && flags != OPEN_WRITE {
         return Err(NodeError::Vfs(VfsError::BadFlags));
     }
-    let (m_ref, sub) = resolve(path).map_err(NodeError::Vfs)?;
-    let mut m = *m_ref;
-    #[cfg(feature = "aurorafs-rw")]
-    if root_is_aurora() && m.prefix == "/" {
-        m = MountEntry { prefix: "/", port: self::port(), writable: true, backend: MountBackend::Aurora };
-    }
+    let (m, sub) = resolve(path).map_err(NodeError::Vfs)?;
     if flags == OPEN_WRITE && !m.writable {
         return Err(NodeError::Vfs(VfsError::BadFlags));
     }
-    let port = if m.prefix == "/" { self::port() } else if m.prefix == "/w" { self::w_port() } else { m.port };
-    let part = if m.prefix == "/" { self::root_part() } else if m.prefix == "/w" { self::w_part() } else { None };
+    let port = m.port;
+    let part = m.part;
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port };
@@ -517,9 +944,9 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
         // 首次 `write` 才把数据写入 `(port, sub)` 共享写缓存；`fsync` 才真正落盘建 inode。
         return match crate::filesystem::aurorafs::open(&disk, port, sub) {
             Ok(crate::filesystem::aurorafs::AuroraOpened::File { cursor, stat }) =>
-                Ok(OpenedNode::AuroraFile { port, cursor, stat }),
+                Ok(OpenedNode::AuroraFile { port, cursor, stat, mgen: m.mgen }),
             Ok(crate::filesystem::aurorafs::AuroraOpened::Dir { state, stat }) =>
-                Ok(OpenedNode::AuroraDir { port, state, stat }),
+                Ok(OpenedNode::AuroraDir { port, state, stat, mgen: m.mgen }),
             Err(crate::filesystem::vfs_ro::VfsError::NotFound) => {
                 #[cfg(feature = "aurorafs-rw")]
                 if flags == OPEN_WRITE || super::aurorafs_writebuf::has_entry(port, sub.as_bytes()) {
@@ -553,7 +980,7 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
                         }),
                         revision: 0,
                     };
-                    return Ok(OpenedNode::AuroraFile { port, cursor, stat });
+                    return Ok(OpenedNode::AuroraFile { port, cursor, stat, mgen: m.mgen });
                 }
                 crate::log_info!("fs-open: aurora 打开失败 sub={} 不存在", sub);
                 Err(NodeError::Vfs(crate::filesystem::vfs_ro::VfsError::NotFound))
@@ -566,7 +993,7 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
     }
     #[cfg(feature = "proc-dev")]
     if m.backend == MountBackend::Synthetic {
-        let (ns, sb, len) = synth_parts(m.prefix, sub).map_err(NodeError::Vfs)?;
+        let (ns, sb, len) = synth_parts(&m.prefix[..m.prefix_len], sub).map_err(NodeError::Vfs)?;
         return Ok(OpenedNode::Synth { ns, sub: sb, len });
     }
     with_block(port, part, |b| {
@@ -578,7 +1005,7 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
                 return Err(NodeError::Vfs(VfsError::BadFlags));
             }
             match DirState::new(&fs.bpb(), &stat) {
-                Ok(state) => Ok(OpenedNode::Dir { port, part, state, stat, node }),
+                Ok(state) => Ok(OpenedNode::Dir { port, part, state, stat, node, mgen: m.mgen }),
                 Err(e) => {
                     close_node_checked(&node);
                     Err(NodeError::Vfs(e))
@@ -586,7 +1013,7 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
             }
         } else {
             match fs.open(&stat) {
-                Ok(cursor) => Ok(OpenedNode::File { port, part, cursor, stat, node }),
+                Ok(cursor) => Ok(OpenedNode::File { port, part, cursor, stat, node, mgen: m.mgen }),
                 Err(e) => {
                     close_node_checked(&node);
                     Err(NodeError::Vfs(e))
@@ -761,10 +1188,11 @@ fn fat_volid_match(d: &dyn Block, want: u32) -> Option<u64> {
     if got == want { Some(total_bytes) } else { None }
 }
 
-/// 按已解析的 `RootSelector` 绑定 `/` 根（必须在任何 VFS 句柄创建之前调用）。
-pub fn apply_root_selector(sel: RootSelector, online_ports: &[u8]) -> RootApply {
+/// ADR-892：纯卷扫描（**无副作用**）：`RootSelector` → (port, part, vol_bytes)。
+/// mount(110) 与 `apply_root_selector` 共用这一份扫描——前者绝不动全局根。
+fn scan_volume(sel: &RootSelector, online_ports: &[u8]) -> Result<(u8, Option<Partition>, u64), RootFailReason> {
     match sel {
-        RootSelector::Default => RootApply::Default,
+        RootSelector::Default => Err(RootFailReason::NotFound),
         RootSelector::PartUuid(target) => {
             let mut total_hits = 0usize;
             let mut hit: Option<(u8, u64, u64, u64, u64)> = None;
@@ -776,7 +1204,7 @@ pub fn apply_root_selector(sel: RootSelector, online_ports: &[u8]) -> RootApply 
                 let mut local_n = 0usize;
                 let mut local_first = (0u64, 0u64);
                 let scanned = crate::filesystem::gpt::scan(&disk, &mut |e| {
-                    if !e.is_empty() && e.unique_guid == target {
+                    if !e.is_empty() && e.unique_guid == *target {
                         local_n += 1;
                         if local_n == 1 {
                             local_first = (e.first_lba, e.last_lba);
@@ -794,32 +1222,30 @@ pub fn apply_root_selector(sel: RootSelector, online_ports: &[u8]) -> RootApply 
             }
             crate::log_info!("root-resolve: PARTUUID scan ports={} hits={}", online_ports.len(), total_hits);
             if total_hits == 0 {
-                return fail_closed_root(RootFailReason::NotFound);
+                return Err(RootFailReason::NotFound);
             }
             if total_hits > 1 {
-                return fail_closed_root(RootFailReason::Ambiguous);
+                return Err(RootFailReason::Ambiguous);
             }
             let Some((hp, first_lba, last_lba, first_usable, last_usable)) = hit else {
-                return fail_closed_root(RootFailReason::NotFound);
+                return Err(RootFailReason::NotFound);
             };
             let part = Partition { base: first_lba, last: last_lba };
             if first_lba < first_usable || last_lba > last_usable || last_lba < first_lba {
-                return fail_closed_root(RootFailReason::BadPartition);
+                return Err(RootFailReason::BadPartition);
             }
             let disk = AhciDisk { port: hp };
             let pv = PartitionView { inner: &disk, part };
             match ReadOnlyFs::mount(&pv) {
                 Ok(fs) => {
                     let vol_bytes = fs.bpb().total_sectors.saturating_mul(512);
-                    let hexs = crate::filesystem::root_arg::format_partuuid(&target);
+                    let hexs = crate::filesystem::root_arg::format_partuuid(target);
                     let hex_str = core::str::from_utf8(&hexs).unwrap_or("?");
-                    set_port(hp);
-                    set_root_part(Some(part));
                     crate::log_info!("root-resolve: ok kind=PARTUUID port={} base={} last={} partuuid={} vol_bytes={}",
                         hp, part.base, part.last, hex_str, vol_bytes);
-                    RootApply::Applied { port: hp, part: Some(part), vol_bytes }
+                    Ok((hp, Some(part), vol_bytes))
                 }
-                Err(_) => fail_closed_root(RootFailReason::NotFat32),
+                Err(_) => Err(RootFailReason::NotFat32),
             }
         }
         RootSelector::FatVolId(want) => {
@@ -832,7 +1258,7 @@ pub fn apply_root_selector(sel: RootSelector, online_ports: &[u8]) -> RootApply 
                     continue;
                 }
                 let disk = AhciDisk { port };
-                if let Some(vb) = fat_volid_match(&disk, want) {
+                if let Some(vb) = fat_volid_match(&disk, *want) {
                     hits += 1;
                     if first_hit.is_none() {
                         first_hit = Some((port, None, vb));
@@ -852,7 +1278,7 @@ pub fn apply_root_selector(sel: RootSelector, online_ports: &[u8]) -> RootApply 
                 for &(b_lba, l_lba) in ranges.iter().take(rn) {
                     let part = Partition { base: b_lba, last: l_lba };
                     let pv = PartitionView { inner: &disk, part };
-                    if let Some(vb) = fat_volid_match(&pv, want) {
+                    if let Some(vb) = fat_volid_match(&pv, *want) {
                         hits += 1;
                         if first_hit.is_none() {
                             first_hit = Some((port, Some(part), vb));
@@ -861,20 +1287,33 @@ pub fn apply_root_selector(sel: RootSelector, online_ports: &[u8]) -> RootApply 
                 }
             }
             if hits == 0 {
-                return fail_closed_root(RootFailReason::NotFound);
+                return Err(RootFailReason::NotFound);
             }
             if hits > 1 {
-                return fail_closed_root(RootFailReason::Ambiguous);
+                return Err(RootFailReason::Ambiguous);
             }
             let Some((hp, part_opt, vb)) = first_hit else {
-                return fail_closed_root(RootFailReason::NotFound);
+                return Err(RootFailReason::NotFound);
             };
-            set_port(hp);
-            set_root_part(part_opt);
             crate::log_info!("root-resolve: ok kind=FATUUID port={} has_part={} base={} vol_bytes={}",
                 hp, part_opt.is_some(), part_opt.map_or(0, |p| p.base), vb);
+            Ok((hp, part_opt, vb))
+        }
+    }
+}
+
+/// 按已解析的 `RootSelector` 绑定 `/` 根（必须在任何 VFS 句柄创建之前调用）。
+pub fn apply_root_selector(sel: RootSelector, online_ports: &[u8]) -> RootApply {
+    if matches!(sel, RootSelector::Default) {
+        return RootApply::Default;
+    }
+    match scan_volume(&sel, online_ports) {
+        Ok((hp, part_opt, vb)) => {
+            set_port(hp);
+            set_root_part(part_opt);
             RootApply::Applied { port: hp, part: part_opt, vol_bytes: vb }
         }
+        Err(reason) => fail_closed_root(reason),
     }
 }
 

@@ -1127,7 +1127,7 @@ fn t_fs_open_node_lifecycle() -> bool {
     };
     let product_ops1 = vfs_ro::vfs_ops_stats();
     let product_iop = product_ops1.0 - product_ops0.0 == 1;
-    let fs_open::OpenedNode::File { port, part: _, cursor, stat, node } = opened else {
+    let fs_open::OpenedNode::File { port, part: _, cursor, stat, node, .. } = opened else {
         fs_open::set_port(old_port);
         return false;
     };

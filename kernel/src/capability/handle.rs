@@ -133,6 +133,9 @@ pub const RIGHT_TRANSFER: u32 = 16;
 /// 它今天还没有产品调用方（11 号在 P5c-3），先把常量与校验接缝落地并各配一格负样本，
 /// 免得 c-3 同时动"新号 + 新权限位 + 新序列"三件事。
 pub const RIGHT_CREATE: u32 = 32;
+/// ADR-892：挂载权（mount/umount2/switch_root 须持带此权的 Mount 句柄）。
+#[cfg(feature = "mount")]
+pub const RIGHT_MOUNT: u32 = 64;
 
 /// 用户拿到的那个整数。构造永远成功（它是用户可伪造的值）；校验在查表时做。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -285,6 +288,10 @@ pub enum ObjRef {
     /// ADR-890：/proc /dev 合成目录（固定孩子表，skipped 计数推进）。
     #[cfg(feature = "proc-dev")]
     SynthDir { node: u8, skipped: u16 },
+    /// ADR-892：挂载能力句柄。scope=0 全局（slice 1）；路径白名单收窄留 S2.2b。
+    /// 纯值对象：dup 值拷贝、transfer 可转移、close 无外部本体。
+    #[cfg(feature = "mount")]
+    Mount { scope: u8 },
     Vmo { slot: u8 },
     // ---- P5c-1（ADR-075 决策 4）：四种新 kind。本体各自住在 proc.rs / mm 的 AS 表 / sched 的任务表，
     // 表里只存**带世代号的引用**：`gen`（Thread 用 `id`）对不上就当"这个对象不是当初那个"。
@@ -1635,6 +1642,24 @@ pub fn grant_synth(owner: (usize, u32), node: u8, rights: u32) -> Result<Handle,
     insert(g.get(), owner, rights, obj)
 }
 
+/// ADR-892：授挂载能力句柄（boot 期 integration 调一次，授 init）。
+#[cfg(feature = "mount")]
+pub fn grant_mount(owner: (usize, u32), scope: u8, rights: u32) -> Result<Handle, HErr> {
+    let mut g = lock_for_grant(owner)?;
+    insert(g.get(), owner, rights, ObjRef::Mount { scope })
+}
+
+/// ADR-892：从对象取卷标识 (port, part)——开计数钩子用。非文件/目录对象回 None。
+#[cfg(feature = "mount")]
+fn mount_vol_of(obj: &ObjRef) -> Option<(u8, Option<crate::filesystem::vfs::Partition>)> {
+    match *obj {
+        ObjRef::VfsFile { port, part, .. } | ObjRef::VfsDir { port, part, .. } => Some((port, part)),
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        ObjRef::AuroraFile { port, .. } | ObjRef::AuroraDir { port, .. } => Some((port, None)),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "fs-open")]
 pub(crate) fn vfs_node_of(h: Handle, owner: (usize, u32)) -> Option<VfsNode> {
     let Ok(mut g) = lock_existing(owner) else { return None; };
@@ -2707,6 +2732,13 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
     if let Some(ObjRef::Event { id }) = obj {
         let _ = crate::capability::event::release(id);
     }
+    // ADR-892：开计数减（HANDLE 锁外顺序取 RANK_MOUNT_TABLE(33)，从不嵌套）。
+    #[cfg(feature = "mount")]
+    if let Some(o) = obj {
+        if let Some((p, pt)) = mount_vol_of(&o) {
+            crate::filesystem::fs_open::mount_open_dec(p, pt);
+        }
+    }
     #[cfg(feature = "fs-open")]
     if let Some(node) = node {
         if !crate::filesystem::vfs_ro::close_node(&node) {
@@ -2845,7 +2877,16 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
                 Some(value) => value,
                 None => reserve_slot(t, owner)?,
             };
-            return Ok(commit_slot(t, slot, owner, proc, new_rights, obj));
+            let h = commit_slot(t, slot, owner, proc, new_rights, obj);
+            // ADR-892：dup 计数在 HANDLE 锁外做（33 与 35 从不嵌套）。
+            #[cfg(feature = "mount")]
+            let vol = mount_vol_of(&obj);
+            drop(g);
+            #[cfg(feature = "mount")]
+            if let Some((p, pt)) = vol {
+                crate::filesystem::fs_open::mount_open_inc_vol(p, pt);
+            }
+            return Ok(h);
         }
     }
     let obj = {
@@ -2902,6 +2943,13 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
         // ADR-354：事件对象在 revoke 上减引用。
         if let ObjRef::Event { id } = obj {
             let _ = crate::capability::event::release(id);
+        }
+    }
+    // ADR-892：dup 新句柄 = 新开引用，按卷增计数（原句柄已计数≥1，umount 必 Busy）。
+    #[cfg(feature = "mount")]
+    if r.is_ok() {
+        if let Some((p, pt)) = mount_vol_of(&obj) {
+            crate::filesystem::fs_open::mount_open_inc_vol(p, pt);
         }
     }
     r
@@ -3433,6 +3481,10 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
     let mut nodes = [EMPTY_NODE_REF; crate::filesystem::vfs_ro::INODE_MAX];
     #[cfg(feature = "fs-open")]
     let mut nn = 0usize;
+    #[cfg(feature = "mount")]
+    let mut vols = [(0u8, None); 64];
+    #[cfg(feature = "mount")]
+    let mut nvol = 0usize;
     #[cfg(feature = "pipe")]
     let mut pipe_count = 0u32;
     #[cfg(feature = "pipe")]
@@ -3481,6 +3533,12 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
                 && (cfg!(feature = "fault-handle-revoke-owner") || t.slots[i].owner_id == id)
             {
                 let obj = t.slots[i].obj.take();
+                #[cfg(feature = "mount")]
+                if let Some(o) = obj {
+                    if let Some(v) = mount_vol_of(&o) {
+                        if nvol < vols.len() { vols[nvol] = v; nvol += 1; }
+                    }
+                }
                 if let Some(ObjRef::Vmo { slot }) = obj {
                     if nv < vmos.len() { vmos[nv] = slot; nv += 1; }
                 }
@@ -3515,6 +3573,10 @@ pub fn revoke_task(gidx: usize, id: u32) -> usize {
     };
     #[cfg(feature = "fs-open")]
     release_nodes(&nodes, nn);
+    #[cfg(feature = "mount")]
+    for &(p, pt) in vols.iter().take(nvol) {
+        crate::filesystem::fs_open::mount_open_dec(p, pt);
+    }
     for slot in vmos.iter().take(nv) {
         crate::vmo::vmo_unref(crate::vmo::VmoId::from_slot(*slot));
     }
@@ -3552,6 +3614,10 @@ pub fn release_proc_table(pid: u16) {
         let mut pipes = [None; 64];
         #[cfg(feature = "pipe")]
         let mut np = 0usize;
+        #[cfg(feature = "mount")]
+        let mut vols = [(0u8, None); 64];
+        #[cfg(feature = "mount")]
+        let mut nvol = 0usize;
         let mut progress = false;
         {
             let mut g = tbl.lock();
@@ -3568,6 +3634,10 @@ pub fn release_proc_table(pid: u16) {
                 progress = true;
                 processed += 1;
                 if let Some(obj) = obj {
+                    #[cfg(feature = "mount")]
+                    if let Some(v) = mount_vol_of(&obj) {
+                        if nvol < vols.len() { vols[nvol] = v; nvol += 1; }
+                    }
                     if let ObjRef::Vmo { slot } = obj {
                         if nv < vmos.len() { vmos[nv] = slot; nv += 1; }
                     }
@@ -3615,6 +3685,10 @@ pub fn release_proc_table(pid: u16) {
         }
         #[cfg(feature = "fs-open")]
         release_nodes(&nodes, nn);
+        #[cfg(feature = "mount")]
+        for &(p, pt) in vols.iter().take(nvol) {
+            crate::filesystem::fs_open::mount_open_dec(p, pt);
+        }
         if !progress { break; }
     }
     // 清共享游标格（清出可能残留的 VfsNode，锁外归还）后归还整块连续页。

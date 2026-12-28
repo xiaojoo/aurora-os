@@ -151,20 +151,36 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
 - **缺什么**：S2.1 已交付 `/proc/{version,uptime,meminfo,processes}` 与
   `/dev/{null,zero,console}`（`proc-dev` 特性档，默认关；processes 经 ADR-891
   Once provider 注入，boot 期安装、读无锁）。**没有** per-pid 目录（`/proc/<pid>/…`）、
-  `/dev` 块设备节点、通用 mount syscall 与挂载表；`/dev/console` 读回 EOF
-  （不偷 21 号的控制台输入）；合成句柄 dup 是值拷贝（独立游标，不共享偏移）；
-  stat size 恒 0（Linux procfs/devfs 约定）。`/proc/processes` 是 Aurora 自有观测文件
+  `/dev` 块设备节点（mount syscall 与动态挂载表已由 ADR-892 交付，见 §4.4）；
+  `/dev/console` 读回 EOF（不偷 21 号的控制台输入）；合成句柄 dup 是值拷贝（独立游标，
+  不共享偏移）；stat size 恒 0（Linux procfs/devfs 约定）。`/proc/processes` 是 Aurora 自有观测文件
   （表头 + 每活进程一行整数观测），不承诺 Linux 兼容。
-- **为什么不补**：per-pid 目录需动态目录枚举与更多命名裁决。mount 要新 syscall 号，
-  按 AGENTS.md 须先裁决（S2.2；capability 挂载授权模型已记在 ADR-886）。console 读语义
+- **为什么不补**：per-pid 目录需动态目录枚举与更多命名裁决。console 读语义
   涉及会话输入仲裁。`proc-dev` 毕业进默认档须重跑完整判定链（本片只单跑零回归）。
   （processes 曾经的环约束——`proc_dev -> sched` 会成 `sched -> capability -> proc_dev -> sched`
   新 SCC——已由 ADR-891 的 Once 注入解开：编译期边降为 `proc_dev -> once` 环外叶。）
-- **什么条件下重开**：per-pid 目录 ADR；S2.2 mount ADR；完整判定链重验后裁决 proc-dev 默认开。
+- **什么条件下重开**：per-pid 目录 ADR；完整判定链重验后裁决 proc-dev 默认开。
 - **证据**：`t_proc_dev_ns` 八格判据（processes 与 ktest 直扫 `proc_info` 逐字节对账，
   两条独立路径互为第二仪器）+ 宿主 `check_proc_dev_ns` 独立重算 version/meminfo 文本 FNV 对账；
   proc-dev 档 PASS(33) 212/212、ADR-890 M1–M3 与 ADR-891 M1–M2 变异证红复绿、
   默认/fs-open/aurorafs-rw 零回归（ADR-890/891 补记）。
+
+
+### 4.4 mount/umount2/switch_root：S2.2 边界（ADR-892，2026-12-28）
+
+- **缺什么**：110/111/112 三号与 16 槽动态挂载表已交付（`mount` 特性档，默认关；
+  挂载能力句柄 boot 授 init，普通进程拒 -4；busy 拒卸 -16；switch_root 根重绑 +
+  put_old 旧根安置，不自动 exec）。**没有**：挂载委托与路径白名单收窄（S2.2b）、
+  MNT_FORCE 强卸、fstab 式持久化（用户态 init 职责）、113–119 预留号未实现（回 NOSYS）、
+  NOEXEC/NOSUID 等 flags（仅 RDONLY）。满表（-6）负样本未被 ktest 覆盖——测试拓扑只有
+  一块可挂卷，同卷双挂被正确拒 -21，凑不满 16 槽；AuroraFS 动态挂载臂需
+  `mount,aurorafs-rw` 档编译验证（见 ADR-892 补记）。
+- **为什么不补**：委托收窄涉及句柄转移时的权限交集与白名单继承，须单独裁决；
+  MNT_FORCE 要处理强卸后既有句柄的 IO 语义（Linux 亦谨慎）；fstab 是用户态策略。
+- **什么条件下重开**：S2.2b 委托 ADR；强卸语义 ADR；完整判定链重验后裁决 mount 默认开。
+- **已知既有欠账（本片发现，未顺手改）**：`fs-rw + aurorafs-rw` 特性组合会同时激活
+  两个 `MOUNTS` cfg 变体（编译 E0428）——HEAD 上已存在，既有判定档从未用该组合；
+  本片测试档用 `mount,fs-rw` 与 `mount,aurorafs-rw` 分开避开。
 
 
 ## 5. 已交付但曾被记为缺口的（防止重复记账）

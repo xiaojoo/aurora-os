@@ -20,6 +20,7 @@
 | `RANK_EVENT` | 19 | 事件对象表（`capability/event.rs`，ADR-354） | （叶子：create/release 只在锁内改表；count/refs 是原子量，读写不等锁） | **ADR-354（2026-12-06）**：与 `RANK_PIPE(19)` **同 rank、从不互相嵌套** —— 两者都由 `RANK_HANDLE(35)` 之下的句柄操作调用，内部不取任何别的锁。`wait_while_until` 用的 WAITQ(10) 只在 **放锁之后**才取。 | 否 |
 | `RANK_VMM` | 20 | 页表结构与 VA 保留登记表 | PMM(30)、台账(40) | `map`/`alloc_va_range` 内部要新页表页，走 `phys_alloc` | 否 |
 | `RANK_PMM` | 30 | 物理帧位图、`free_frames` 计数与每 CPU order-0 页帧缓存（`FrameCache<32>` + `FI_CACHED`，ADR-864） | 台账(40) | `phys_alloc`/`phys_free` 结束时记账；**ADR-864**：per-CPU 缓存与既有 `PMM_LOCK` 同临界区，不新增锁/等级，`fi_cached`/`fi_set_cached` 与扫描重试均在 rank 30 内完成 | 否 |
+| `RANK_MOUNT_TABLE` | 33 | 动态挂载表与每挂载开计数（`filesystem/fs_open.rs` 的 `DYN`，ADR-892） | （叶子：临界区只读/写 16 格表项与 opens 计数，不探盘、不取别的锁、不让出） | **ADR-892（2026-12-28）**：与 HANDLE(35) **从不嵌套**——open 计数在 HANDLE 锁外顺序取 33；umount 持 33 读 opens==0 才删（inc 与 umount 同锁串行化）。探盘/魔数校验/target stat 全在锁外（AHCI 外层秩<4，ADR-248）。rank 33 空闲（34=HANDLE_TABLE）。 | 否 |
 | `RANK_HANDLE_TABLE` | 34 | 句柄表指针数组 `PROC_TABLES` 与私有表生命周期（`capability/handle.rs`，ADR-766） | HANDLE(35)（再内层由 HANDLE 的允许集决定） | **ADR-766（2026-12-20）**：只保护 pid→`*IrqSpinLock<Table>` 指针数组、全局聚合读数、`release_proc_table` 摘指针与跨表 `transfer` 占位；普通同进程句柄操作只取自己的 `RANK_HANDLE(35)`。页框分配/归还在 34 之外完成；34 < 35，禁止 35→34。 | 否 |
 | `RANK_HANDLE` | 35 | 用户句柄表（`kernel/src/handle.rs`，`handles` 特性） | 台账(40) | ADR-007 裁决 E（2026-11-07 批准，同日落地）：第一版对象是只读文件、**不持有页框** ⇒ 表锁内只许调台账、不许调 mm；盘 I/O 在锁外（取票/提交两段）。**P5c-1 起再加一条**：对象**活性判定**也在锁外（`resolve` 取完引用放锁，再判 `mm::aspace_live` ⇒ 那一步要取 VMM(20)）。负样本 M19：把判定留在 35 之内 ⇒ `L4 sync: 锁序违规，外层 rank=35 本次 rank=20` ⇒ EXCEPTION(39) | 否 |
 | `RANK_NET` | 36 | socket 表（`network/socket.rs` 的 `TABLE`，ADR-181） | （叶子：队列操作全在本锁内完成） | **ADR-181（2026-11-22）**：socket 表只被 `handle` 层的 socket 句柄操作调用，那些路径已持 `RANK_HANDLE(35)` ⇒ 本锁必须比 35 深。它内部不取任何锁，所以 36 是安全下界。**收包路径今天只从用户态 syscall 侧调**，不从中断里调；若将来接到真收包中断，这一格要改成「是」并重跑 ADR-081 决策 2 的判据 | 否 |
@@ -263,3 +264,5 @@ A 等 B 的回执，B 等 A 放锁 ⇒ 互等到 SHOOTDOWN_DEADLINE_CYCLES（现
    存在的行锁有界，不存在的"环锁"别再加进嫌疑人名单。
 2. 这些界全是 **TSC 周期**而不是墙钟。带 `-d int`/`-trace` 的行把 guest 拖慢几个数量级时，
    "周期上有界"**不等于**"在 120 s 墙钟预算内"。要判这一条得量 TSC/墙钟比，**尚未量**（假设）。
+
+> AI生成
