@@ -23,13 +23,15 @@ static void sys_exit(u64 code) {
     __asm__ volatile("int $0x80" : : "a"(3), "D"(code));
     for (;;) {}
 }
+/* 全 RIP-relative（PIC）：合成 stub 无重定位处理，须能在任意基址运行。
+ * auxv 校验内联在 _start，避免函数拆分引入绝对调用。 */
 void _start(void) {
     u64 *rsp;
     __asm__ volatile("mov %%rsp, %0" : "=r"(rsp));
     u64 argc = rsp[0];
-    u64 *p = rsp + 1 + argc + 1;   /* argv ptrs + NULL */
-    while (*p) p++;                /* envp */
-    p++;                           /* envp NULL -> auxv */
+    u64 *p = rsp + 1 + argc + 1;
+    while (*p) p++;
+    p++;
     u64 base = 0, entry = 0, phdr = 0, pagesz = 0;
     int seen = 0;
     for (; p[0]; p += 2) {
@@ -64,9 +66,9 @@ def find_clang() -> str:
     sys.exit("找不到 NDK clang（设 AURORA_NDK）")
 
 
-def make_main_dyn() -> bytes:
+def make_main_dyn(interp: bytes = b"/INTERP.STUB\0") -> bytes:
     """ET_DYN + PT_INTERP + PT_LOAD；entry=0x100（相对），代码 exit(0)。"""
-    path = b"/INTERP.STUB\0"
+    path = interp
     phoff = 64
     phnum = 2
     path_off = phoff + phnum * 56
@@ -111,21 +113,33 @@ def main() -> int:
     clang = find_clang()
     src = out / "interp_stub.c"
     src.write_text(STUB_C, encoding="utf-8")
+    # ADR-893 S2.5b：自然布局（不加 -z separate-code），段 va 非页对齐——证明 rt 页圆整 lead>0。
+    # stub 全 PIC，任意基址可运行（合成 stub 无重定位处理）。
     stub = out / "INTERP.STUB"
     r = subprocess.run(
         [clang, "--target=x86_64-linux-musl", "-shared", "-nostdlib", "-fPIC", "-O2",
-         "-fno-stack-protector", "-Wl,-e,_start", "-Wl,-z,separate-code", "-o", str(stub), str(src)],
+         "-fno-stack-protector", "-Wl,-e,_start", "-o", str(stub), str(src)],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if r.returncode != 0:
         sys.exit("stub 编译失败：" + r.stderr[-2000:])
+    stub2 = out / "INTERP2.STUB"
+    r2 = subprocess.run(
+        [clang, "--target=x86_64-linux-musl", "-shared", "-nostdlib", "-fPIC", "-O2",
+         "-fno-stack-protector", "-Wl,-e,_start", "-o", str(stub2), str(src)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r2.returncode != 0:
+        sys.exit("stub2 编译失败：" + r2.stderr[-2000:])
     data = stub.read_bytes()
     etype = struct.unpack_from("<H", data, 16)[0]
     if etype != 3:
         sys.exit(f"stub 不是 ET_DYN（type={etype}）")
     main_elf = out / "MAIN.DYN"
     main_elf.write_bytes(make_main_dyn())
-    print(f"fixtures: INTERP.STUB={len(data)}B MAIN.DYN={main_elf.stat().st_size}B")
+    main2 = out / "MAIN2.DYN"
+    main2.write_bytes(make_main_dyn(interp=b"/INTERP2.STUB\0"))
+    print(f"fixtures: INTERP.STUB={len(data)}B INTERP2.STUB={stub2.stat().st_size}B MAIN.DYN={main_elf.stat().st_size}B MAIN2.DYN={main2.stat().st_size}B")
     return 0
 
 

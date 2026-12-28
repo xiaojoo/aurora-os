@@ -90,7 +90,35 @@ pub extern "C" fn _start(si_va: u64) -> ! {
     match rt::exec::wait_and_reap(proc, 20_000) {
         Ok(Some(0)) => {
             say(out_h, b"dynprobe: DYNLINK-E2E-OK\n");
-            rt::exit(0);
+            // 第二案例：非对齐段（证明 rt 页圆整 lead>0 路径）。
+            let dl2 = match rt::exec::load_dyn(b"/MAIN2.DYN") {
+                Ok(d) => d,
+                Err(_) => {
+                    say(out_h, b"dynprobe: MAIN2 load failed\n");
+                    rt::exit(96);
+                }
+            };
+            let proc2 = match rt::exec::spawn_dyn(
+                &dl2,
+                job_h,
+                &rt::exec::SpawnAttr { argv: &argv, handles: &handles, stack_pages: 4 },
+            ) {
+                Ok(p) => p,
+                Err(_) => {
+                    say(out_h, b"dynprobe: MAIN2 spawn failed\n");
+                    rt::exit(97);
+                }
+            };
+            match rt::exec::wait_and_reap(proc2, 20_000) {
+                Ok(Some(0)) => {
+                    say(out_h, b"dynprobe: DYNLINK-NA-OK\n");
+                    rt::exit(0);
+                }
+                _ => {
+                    say(out_h, b"dynprobe: MAIN2 child failed\n");
+                    rt::exit(98);
+                }
+            }
         }
         Ok(Some(code)) => {
             say(out_h, b"dynprobe: interp exit nonzero\n");

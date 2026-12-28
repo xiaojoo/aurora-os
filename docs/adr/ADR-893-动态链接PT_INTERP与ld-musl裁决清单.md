@@ -97,3 +97,11 @@ PIE 主程序（D8）；多对象签名清单（D5 子 ADR）；dlopen/dlsym 运
 8. **未做 / 未验证**：S2.5b（tools/s5 动态管线 + 120 号 SYS_ARCH_PRCTL + TLS + 页圆整 + ld.so tag 全覆盖）、S2.5c（真实 musl 动态 hello 端到端）；多对象签名清单（D5-B TODO）；PIE；完整判定链留合并态重验（890/891/892/893 四片叠加）；Miri/fuzz、真机、VMware 未跑。AOCI：mm.rs 未变动第 10 条未触发，MCP 工具不在本会话工具表。
 
 > AI生成
+
+
+## 七、S2.5b 实测补记（2026-12-28）
+
+1. 交付：rt 页圆整（Seg.lead，非对齐段 map 到 floor(va)、内容偏移 lead）；SYS_ARCH_PRCTL=120（SET_FS/GET_FS）＋每任务 FS 基址 preempt_point 保存恢复、槽释放清零；合成夹具改全 PIC 内联 stub＋自然非对齐布局（INTERP2 证 lead>0）；tools/s5 port_musl 扩 ld.so tag（ARCH_PRCTL→120、SET_TID_ADDRESS/SET_ROBUST_LIST/PRLIMIT64/MADVISE stub、GETRANDOM/FUTEX/IOCTL→ENOSYS 留 S2.5c）＋build_dyn.sh 构建 shared libc.so/ld-musl（689KB，ET_DYN 审计过）。
+2. 验证：check 56/56；dynlink PASS(33) 213/213（t_arch_prctl 往返＋负样本）；verify_dynlink PASS（DYNLINK-E2E-OK＋DYNLINK-NA-OK）；M1 AT_BASE 错/M2 丢 lead/M3 地址闸放开各红，还原复绿；五档零回归全 PASS（proc-dev 一格计时偶发重跑绿）。
+3. 棘轮 sched→arch 562→577；SYS 计数 109→110；source-manifest 更新 port_musl/build_dyn（LF 归一哈希）；号表 110 条。
+4. S2.5c 待做：动态 hello 链接需 __aurora_start glue（port_musl:196）＋shlib-undefined 处理；真实 musl 动态 hello 端到端；GETRANDOM/FUTEX 接内核能力。

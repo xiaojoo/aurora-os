@@ -58,6 +58,8 @@ pub struct Seg {
     pub w: u64,
     /// 可执行（0/1）。
     pub x: u64,
+    /// ADR-893 S2.5b：首页内容偏移（va%PAGE）——非对齐段页圆整后，文件内容从 VMO 的 lead 处起。
+    pub lead: u64,
 }
 
 /// 解析结果：入口、段表、栈顶（最大段末尾对齐后加一页）。
@@ -147,6 +149,7 @@ fn parse_inner(b: &[u8], file_len: u64, allow_bare_dyn: bool) -> Result<Image, R
         memsz: 0,
         w: 0,
         x: 0,
+        lead: 0,
     };
     let mut img = Image {
         entry,
@@ -191,25 +194,29 @@ fn parse_inner(b: &[u8], file_len: u64, allow_bare_dyn: bool) -> Result<Image, R
         let va = u64at(b, o + 16).ok_or(RTError::INVALID)?;
         let filesz = u64at(b, o + 32).ok_or(RTError::INVALID)?;
         let memsz = u64at(b, o + 40).ok_or(RTError::INVALID)?;
-        // 形状：页对齐、文件界内、memsz>=filesz、页数上限。
-        if va % PAGE != 0 || off % PAGE != va % PAGE || memsz < filesz {
+        // 形状：同余（页圆整后允许非对齐 va）、文件界内、memsz>=filesz、页数上限。
+        if off % PAGE != va % PAGE || memsz < filesz {
             return Err(RTError::INVALID);
         }
         if off.checked_add(filesz).map_or(true, |e| e > file_len) {
             return Err(RTError::INVALID);
         }
-        let pages = memsz.checked_add(PAGE - 1).ok_or(RTError::TOOLONG)?.checked_div(PAGE).ok_or(RTError::INVALID)? as usize;
+        let lead0 = va % PAGE;
+        let map_va = va - lead0;
+        let pages = (lead0 + memsz).checked_add(PAGE - 1).ok_or(RTError::TOOLONG)?.checked_div(PAGE).ok_or(RTError::INVALID)? as usize;
         if pages == 0 || pages > MAX_SEG_PAGES {
             return Err(RTError::TOOLONG);
         }
         let mut done = 0usize;
         while done < pages {
             let take = (pages - done).min(MAP_PAGES);
-            let file_done = done as u64 * PAGE;
-            let chunk_filesz = if file_done >= filesz { 0 } else { (filesz - file_done).min(take as u64 * PAGE) };
-            let chunk_memsz = (memsz - file_done).min(take as u64 * PAGE);
-            let chunk_off = off.checked_add(file_done).ok_or(RTError::INVALID)?;
-            let chunk_va = va.checked_add(file_done).ok_or(RTError::INVALID)?;
+            let chunk_lead = if done == 0 { lead0 } else { 0 };
+            let cap = take as u64 * PAGE - chunk_lead;
+            let m_lo = if done == 0 { 0 } else { done as u64 * PAGE - lead0 };
+            let chunk_filesz = if m_lo >= filesz { 0 } else { (filesz - m_lo).min(cap) };
+            let chunk_memsz = (memsz - m_lo).min(cap);
+            let chunk_off = off.checked_add(m_lo).ok_or(RTError::INVALID)?;
+            let chunk_va = map_va.checked_add(done as u64 * PAGE).ok_or(RTError::INVALID)?;
             if img.nseg >= MAX_SEGS {
                 return Err(RTError::TOOLONG);
             }
@@ -220,6 +227,7 @@ fn parse_inner(b: &[u8], file_len: u64, allow_bare_dyn: bool) -> Result<Image, R
                 memsz: chunk_memsz,
                 w: (flags & 2 != 0) as u64,
                 x: (flags & 1 != 0) as u64,
+                lead: chunk_lead,
             };
             img.nseg += 1;
             done += take;
@@ -283,7 +291,7 @@ pub fn write_chunk(img: &Image, sv: &[Handle; MAX_SEGS], b: &[u8], base: u64) ->
         }
         let src = b.get((a - lo) as usize..(z - lo) as usize).ok_or(RTError::INVALID)?;
         let vh = *sv.get(i).ok_or(RTError::INVALID)?;
-        vmo_write(vh, a - s_lo, src)?;
+            vmo_write(vh, (a - s_lo) + s.lead, src)?;
     }
     Ok(())
 }

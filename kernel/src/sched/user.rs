@@ -459,6 +459,8 @@ pub const SYS_FTRUNCATE: u64 = 109;
 pub const SYS_MOUNT: u64 = 110;
 pub const SYS_UMOUNT2: u64 = 111;
 pub const SYS_SWITCH_ROOT: u64 = 112;
+/// ADR-893 S2.5b：arch_prctl（TLS FS 基址）。
+pub const SYS_ARCH_PRCTL: u64 = 120;
 
 pub const SYS_NOT_A_NUMBER: u64 = 99;
 /// 任务自己结束（§10.2 的 ABI：号在 rax）。
@@ -6250,6 +6252,36 @@ fn sys_switch_root(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
 }
 
+/// 120 arch_prctl（ADR-893 S2.5b）：SET_FS=0x1002 / GET_FS=0x1003（Linux 同值）。
+/// SET_FS 校验用户低半区；FS 每任务保存恢复见 sched::preempt_point。
+#[cfg(feature = "dynlink")]
+#[inline(never)]
+fn sys_arch_prctl(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    const ARCH_SET_FS: u64 = 0x1002;
+    const ARCH_GET_FS: u64 = 0x1003;
+    match frame.rdi {
+        ARCH_SET_FS => {
+            let addr = frame.rsi;
+            if addr >= crate::sched::elf::USER_VA_TOP {
+                return E_INVALID;
+            }
+            crate::arch::x86_64::cpu::wrmsr(crate::arch::x86_64::cpu::MSR_FS_BASE, addr);
+            0
+        }
+        ARCH_GET_FS => {
+            let v = crate::arch::x86_64::cpu::rdmsr(crate::arch::x86_64::cpu::MSR_FS_BASE);
+            match copy_to_user(&v.to_le_bytes(), frame.rsi) {
+                Ok(k) if k == 8 => 0,
+                _ => {
+                    BAD_PTRS.fetch_add(1, Ordering::Relaxed);
+                    E_FAULT
+                }
+            }
+        }
+        _ => E_NOT_SUPPORTED,
+    }
+}
+
 #[cfg(feature = "fs-open")]
 /// 分派器把每个分支都内联进自己一帧，序言峰值实测 10,584 字节（rustc 的 >1 页栈探测是
 /// `sub 0x1000` 再 `sub 余量` 两段，上一轮只读了一段，所以记成了 4,096）。ring3 打 22 号
@@ -7392,6 +7424,10 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_SWITCH_ROOT => sys_switch_root(frame),
         #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "mount")))]
         SYS_SWITCH_ROOT => nosys(),
+        #[cfg(all(feature = "handles", feature = "dynlink"))]
+        SYS_ARCH_PRCTL => sys_arch_prctl(frame),
+        #[cfg(not(all(feature = "handles", feature = "dynlink")))]
+        SYS_ARCH_PRCTL => nosys(),
         #[cfg(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw"))]
         SYS_FTRUNCATE => sys_ftruncate(frame),
         #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]

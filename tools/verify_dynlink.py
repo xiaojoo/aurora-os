@@ -29,7 +29,7 @@ def main() -> int:
     )
     log = (ROOT / "build" / "serial.log").read_text(encoding="utf-8", errors="replace")
     ok = True
-    for w in ("dynprobe: DYNLINK-E2E-OK", "退出码=Some(0) ok=true"):
+    for w in ("dynprobe: DYNLINK-E2E-OK", "dynprobe: DYNLINK-NA-OK", "退出码=Some(0) ok=true"):
         if w not in log:
             print("缺见证:", w)
             ok = False

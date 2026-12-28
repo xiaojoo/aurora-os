@@ -819,6 +819,7 @@ fn terminate_task_checked(task: usize, expect_id: Option<u32>) -> bool {
         // 另一 CPU 可能已把槽复用给新任务并 raise 了信号，这里再清就会抹掉新住客的状态。
         signal::clear_task(task);
         s.tasks[slot].state = TaskState::Free;
+        FS_BASE[slot].store(0, Ordering::Relaxed);
         s.tasks[slot].frame = 0;
         wake_clear(&mut s, slot);
         // 常驻身份跟着槽位走，所以释放时必须清掉：否则下一个复用这条槽的任务
@@ -1421,6 +1422,7 @@ pub fn reap(cpu: usize) -> usize {
             // 在锁内置 Free 之前清，避免槽被复用后再清到新住客（与 terminate_task 同一条 ABA 纪律）。
             signal::clear_task(gi);
             s.tasks[slot].state = TaskState::Free;
+        FS_BASE[slot].store(0, Ordering::Relaxed);
             s.tasks[slot].frame = 0;
             s.tasks[slot].runs = 0;
             wake_clear(&mut s, slot);
@@ -2223,6 +2225,10 @@ pub fn ticks_of(slot: usize) -> usize {
 /// 两条都必须非 0 才算这条规则真的在跑——只有 open 没有 closed，说明窗口从来没关过，
 /// 也就等于没测到"关掉之后换入的人不能带 IF"。
 static IF_LOADS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// ADR-893 S2.5b：每任务 FS 基址（TLS）。换出时从 live MSR 存入，换入时写回；
+/// 槽释放清零（防复用泄漏）。内核任务恒 0（内核不用 FS，per-CPU 走 GS）。
+static FS_BASE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 
 pub fn if_loads() -> (usize, usize) {
     (IF_LOADS[0].load(Ordering::Relaxed), IF_LOADS[1].load(Ordering::Relaxed))
@@ -4046,7 +4052,7 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
     // context_load，在 if_patch 处写 0xa0 触发内核 #PF。锁内复核后要么提交，
     // 要么放弃这次换人；提交后 s.current==next，terminate 走 on_cpu_now 延迟回收，
     // 栈与 XSAVE 区保持有效直到下一次抢占点。
-    let (next_as, next_slot, resume, force_if_open, prev_xsave, next_xsave) = {
+    let (next_as, next_slot, resume, force_if_open, prev_xsave, next_xsave, next_fs) = {
         let mut s = rq(cpu);
         if s.tasks[nslot].state != TaskState::Runnable
             || s.tasks[nslot].frame == 0
@@ -4099,7 +4105,10 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
         // 位置在锁内：与 `kstack_lo/hi` 的其余写入同源，出了锁就分不清
         // "这一份属于换入前还是换入后的任务"。
         trap::set_kstack_range(cpu, s.tasks[nslot].kstack_lo, s.tasks[nslot].kstack_hi);
-        (next_as, next_slot, resume, force_if_open, prev_xsave, next_xsave)
+        // ADR-893 S2.5b：换出存当前 FS（live MSR），换入读下一任务 FS。rdmsr 特权读、不取锁不分配。
+        FS_BASE[mslot].store(crate::arch::x86_64::cpu::rdmsr(crate::arch::x86_64::cpu::MSR_FS_BASE), Ordering::Relaxed);
+        let next_fs = FS_BASE[nslot].load(Ordering::Relaxed);
+        (next_as, next_slot, resume, force_if_open, prev_xsave, next_xsave, next_fs)
     };
     // W3 P5b（ADR-075 决策 2）：换入谁的表就与**实际 CR3** 比，相同不写（A2 的"不同才写"）。
     // **不拿 prev 任务的记录来比**：登记（`set_aspace`）只改记录、不改 CR3，所以"当前任务的记录"
@@ -4149,6 +4158,8 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
     // 槽号与根表来自同一格的同一次读，所以位图写的是"这个表所属的 AS"
     let next_as_slot = if next_slot == NO_ASPACE { None } else { Some(next_slot) };
     unsafe { mm::aspace_switch(target, cpu, next_as_slot) };
+    // ADR-893 S2.5b：装换入任务的 FS 基址（内核任务 0，清掉换出用户的 TLS）。
+    crate::arch::x86_64::cpu::wrmsr(crate::arch::x86_64::cpu::MSR_FS_BASE, next_fs);
     // 换出去的那次中断不会经过异常桩出口，所以在这里替它记账（见 trap::p3_record_irq）
     trap::p3_record_irq(cpu, crate::tsc::now().wrapping_sub(trap::entry_tsc_of(cpu)));
     FLAGS[cpu].switches.fetch_add(1, Ordering::Relaxed);

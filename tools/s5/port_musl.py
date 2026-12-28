@@ -61,6 +61,15 @@ def port_syscall_arch(text: str) -> str:
         "FD_LOOKUP": 0x200D,
         "FD_INSTALL": 0x200E,
         "HANDLE_CLOSE": 0x200F,
+        # ADR-893 S2.5b：ld.so / 动态 libc 所需。-100/-101 是包装层 stub（见 __syscallN）。
+        "ARCH_PRCTL": 0x2010,
+        "SET_TID_ADDRESS": 0x2011,
+        "SET_ROBUST_LIST": 0x2012,
+        "PRLIMIT64": 0x2013,
+        "MADVISE": 0x2014,
+        "GETRANDOM": 0x2015,
+        "FUTEX": 0x2016,
+        "IOCTL": 0x2017,
     }
     lines = [
         "/* Aurora build-local port: Linux-facing musl syscall tags are translated",
@@ -92,6 +101,14 @@ def port_syscall_arch(text: str) -> str:
         "\tcase AURORA_TAG_FD_LOOKUP: return 73;",
         "\tcase AURORA_TAG_FD_INSTALL: return 72;",
         "\tcase AURORA_TAG_HANDLE_CLOSE: return 8;",
+        "\tcase AURORA_TAG_ARCH_PRCTL: return 120;",
+        "\tcase AURORA_TAG_SET_TID_ADDRESS: return -101; /* stub: 返回 tid=1（S2.5c 接真 tid） */",
+        "\tcase AURORA_TAG_SET_ROBUST_LIST: return -100; /* stub: 无 robust list，返回 0 */",
+        "\tcase AURORA_TAG_PRLIMIT64: return -100; /* stub: 返回 0，rlim 留零（S2.5c 核 TLS 栈尺寸） */",
+        "\tcase AURORA_TAG_MADVISE: return -100; /* stub: 无 madvise，返回 0 */",
+        "\tcase AURORA_TAG_GETRANDOM: return -38; /* S2.5c：接熵源或 AT_RANDOM 回退 */",
+        "\tcase AURORA_TAG_FUTEX: return -38; /* S2.5c：多线程前接等待队列 */",
+        "\tcase AURORA_TAG_IOCTL: return -38;",
         "\tdefault: return -38;",
         "\t}",
         "}",
@@ -101,6 +118,8 @@ def port_syscall_arch(text: str) -> str:
         lines.append(f"static __inline long __syscall{arity}(long n{''.join(f', long a{i}' for i in range(1, arity + 1))})")
         lines.append("{")
         lines.append("\tlong nr = __aurora_syscall_number(n);")
+        lines.append("\tif (nr == -100) return 0; /* Aurora stub: 无对应内核能力，返回成功 */")
+        lines.append("\tif (nr == -101) return 1; /* Aurora stub: tid */")
         lines.append("\tunsigned long ret;")
         lines.append("\tif (nr < 0) return nr;")
         inputs = ['"a"(nr)']

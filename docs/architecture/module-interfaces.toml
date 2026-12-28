@@ -1880,7 +1880,7 @@ known_scc = [
   "capability->sync" = 7
   # ADR-730: current_of(self_slot()) in sys_mmap => measured 546.
   # ADR-892：sys_mount/umount2/switch_root 的 TrapFrame 引用等，sched->arch 553→562。
-  "sched->arch" = 562
+  "sched->arch" = 577  # ADR-893 S2.5b：preempt_point FS 保存恢复 + sys_arch_prctl 的 wrmsr/rdmsr/MSR_FS_BASE，562→577
   "sched->boot" = 1
   # ADR-890（2026-12-28）：合成命名空间 22 号 grant 解析 + kind_of/fd_io 的 SynthFile/SynthDir
   # 结构臂（与 Aurora 臂同形），sched->capability 233→236 登记增长（ADR-766 先例）。

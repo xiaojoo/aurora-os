@@ -5,6 +5,7 @@
     "aurora-musl-clang": "8e6b1def884cde7b37cc76d1dcf54c35633c4888c5c2379e7f6d03441c160033",
     "aurora.ld": "9478d568c80653e35834371f842306a0439f0412ae393500be60c4e4b8c72004",
     "build.sh": "784d5f8419aa56acf9c83284b6c18c18506eb7f458467e7221080513b751d7d8",
+    "build_dyn.sh": "f34b3a8a30ac0ca934b99cb5893e65a8ca24525dada5fdf5f19482a82e0e4fed",
     "busybox-s5.config": "7b48fbade9633b4394c074c770d45a29f11d8a7a33350feffb24cb203a4266e7",
     "busybox_alloc.c": "7a3610d808bfa5f740a3edd68b96ddfc7135c7ea102ef9f6d28197ba8e6027a8",
     "busybox_stubs.c": "7c2bea8db968c67fe15165bb3eb8301237d129c6c48f101015ec8ecc9523b636",
@@ -17,7 +18,7 @@
     "licenses/musl-1.2.5-COPYRIGHT": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af",
     "login.c": "c6c01e6a583d39ae2b247bb998f92702f6d8f9a8c92589a12c02d2c02cbded65",
     "pipe_io.c": "aa45129a2e72f8a040fb48db45aec2ba48b4961ce18b2d8bdb9e530e62cc2906",
-    "port_musl.py": "b79df69e0caf9f42b8024f8a8f1efa360f2657a025a305d4301f1351436af9ba",
+    "port_musl.py": "eabee8b1fdf17e121fc8cf689d5f0b8665cb32baabf575a89374f1c6c0282bbf",
     "prepare_busybox.py": "d3254c4913c7dd3018abb35c629c4022c67d592b358f9c32b887d463fd10ff3c",
     "verify_elf.py": "dda2c82aa2d5da677cae8e852fb40e35f9cabedf05af24369f4dd75fe9c978ac"
   },

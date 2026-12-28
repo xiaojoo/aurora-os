@@ -44365,3 +44365,6 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
 - **实测（WSL KVM，基线 a55f3d39）**：check **56/56**；dynlink **PASS(33) 212/212**（t_dynlink_elf 十格全真），ELF sha256 509d5de8c6e7…；端到端 **DYNLINK-E2E-OK**＋PID1 退出 0 ok=true；M1 AT_BASE 错→E2E 红、M2 裸 ET_DYN 闸放开→FAIL35、M3 NUL 闸放开→FAIL35，还原复绿；五档零回归（默认 118/fs-open 211/aurorafs-rw 222/proc-dev 212/mount,fs-rw 221）全 PASS33。unsafe 登记 dynprobe U5×2（total 718/U5 251）；棘轮 sched→memory 266、sched→security 22；号表 109 条。17 文件两树字节一致。
 - **S2.5b 显式任务**：rt 段 va 页圆整（真实 musl 段相对非对齐，S2.5a 夹具靠 -z separate-code 绕过）；tools/s5 动态管线（shared libc.so/ld-musl）；120 号 SYS_ARCH_PRCTL＋PT_TLS variant II＋wrfsbase U1 登记；ld.so 所需 syscall tag 全覆盖。S2.5c：真实 musl 动态 hello 端到端＋变异＋零回归。
 - **未验证**：完整判定链留合并态重验（890/891/892/893 四片叠加待合并）；Miri/fuzz、真机、VMware 未跑。AOCI mm.rs 未变动未触发。
+## ADR-893 S2.5b：rt 页圆整 + 120 号 arch_prctl/TLS + musl 动态管线（2026-12-28）
+
+- 交付与验证见 ADR-893 §七。check 56/56、dynlink 213/213、非对齐端到端 DYNLINK-NA-OK、M1-M3 证红复绿、五档零回归、musl shared libc.so/ld-musl 构建。S2.5c（真实 musl 端到端＋__aurora_start glue）待做。四片（890/891/892/893）待合并重验。

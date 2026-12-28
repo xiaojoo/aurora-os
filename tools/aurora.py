@@ -1492,7 +1492,9 @@ def ensure_dynlink_image() -> list[str]:
     if sh([str(CARGO), "run", "-q", "-p", "host-aurorafs", "--example", "mkfs", "--", str(AURORA_IMG),
            "--add", str(built), "/sbin/dynprobe.elf",
            "--add", str(fx / "MAIN.DYN"), "/MAIN.DYN",
-           "--add", str(fx / "INTERP.STUB"), "/INTERP.STUB"]) != 0:
+           "--add", str(fx / "INTERP.STUB"), "/INTERP.STUB",
+           "--add", str(fx / "MAIN2.DYN"), "/MAIN2.DYN",
+           "--add", str(fx / "INTERP2.STUB"), "/INTERP2.STUB"]) != 0:
         return ["dynlink mkfs 退出非零"]
     if sh([sys.executable, str(AURORA_VERIFY), str(AURORA_IMG), "--allow-extra"]) != 0:
         return ["AuroraFS dynlink 预置卷 Python 独立校验失败"]

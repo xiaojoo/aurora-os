@@ -104,3 +104,31 @@ fn t_dynlink_elf() -> bool {
 }
 
 crate::ktest!(KT_DYNLINK_ELF, t_dynlink_elf);
+
+/// ADR-893 S2.5b：120 号 arch_prctl SET_FS/GET_FS 往返 + 负样本。
+fn t_arch_prctl() -> bool {
+    if crate::sched::current_identity().is_none() {
+        crate::sched::init_boot_task();
+    }
+    let Some(va) = crate::mm::alloc_user_va_range(1) else { return false };
+    let Ok(frames) = crate::mm::phys_alloc(0, crate::mm::MOD_TEST) else { return false };
+    let Ok(flags) = crate::mm::PageFlags::new(true, false, true) else { return false };
+    let Ok(_map) = crate::mm::map(va, frames, flags) else { return false };
+    let mut fr = crate::ktests::common::frame0();
+    let set = crate::ktests::common::call(&mut fr, 120, 0x1002, va.0, 0);
+    let get = crate::ktests::common::call(&mut fr, 120, 0x1003, va.0 + 256, 0);
+    let mut got = [0u8; 8];
+    let g = crate::ktests::common::get_user(va.0, 256, &mut got);
+    let roundtrip = set == 0 && get == 0 && g && u64::from_le_bytes(got) == va.0;
+    let bad_addr = crate::ktests::common::call(&mut fr, 120, 0x1002, 0xFFFF_8000_0000_0000, 0);
+    let bad_sub = crate::ktests::common::call(&mut fr, 120, 0x9999, 0, 0);
+    let _ = crate::ktests::common::call(&mut fr, 120, 0x1002, 0, 0);
+    let ok = roundtrip && bad_addr == crate::user::E_INVALID && bad_sub == crate::user::E_NOT_SUPPORTED;
+    crate::log_info!(
+        "arch-prctl: set={} get={} roundtrip={} badaddr={} badsub={} ⇒ {}",
+        set, get, roundtrip, bad_addr == crate::user::E_INVALID, bad_sub == crate::user::E_NOT_SUPPORTED, ok
+    );
+    ok
+}
+
+crate::ktest!(KT_ARCH_PRCTL, t_arch_prctl);
