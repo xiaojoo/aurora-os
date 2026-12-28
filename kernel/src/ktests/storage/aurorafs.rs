@@ -1046,7 +1046,7 @@ fn t_aurorafs_product() -> bool {
         Ok(value) => value,
         Err(_) => return false,
     };
-    let crate::filesystem::fs_open::OpenedNode::AuroraFile { port, cursor, stat } = opened else {
+    let crate::filesystem::fs_open::OpenedNode::AuroraFile { port, cursor, stat, .. } = opened else {
         return false;
     };
     let disk = crate::filesystem::vfs::AhciDisk { port };
@@ -1123,7 +1123,7 @@ fn t_aurorafs_product() -> bool {
         && handle::close(dup_handle, owner).is_ok();
 
     let dir_opened = match crate::filesystem::fs_open::open_node_product("/aurora", 0) {
-        Ok(crate::filesystem::fs_open::OpenedNode::AuroraDir { port, state, stat }) => {
+        Ok(crate::filesystem::fs_open::OpenedNode::AuroraDir { port, state, stat, .. }) => {
             match handle::grant_aurora_dir(owner, port, stat, state, handle::RIGHT_READ) {
                 Ok(dir) => {
                     match (handle::begin_dir_read(dir, owner), handle::begin_dir_read(dir, owner)) {
