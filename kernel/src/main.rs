@@ -1163,10 +1163,12 @@ fn stage_root_arg_mount() {
         crate::limine::BootCmdline::Absent => {
             let _ = crate::filesystem::fs_open::boot_root_cmdline(None, slice);
             let _ = crate::filesystem::fs_open::boot_w_cmdline(None, slice);
+            let _ = crate::filesystem::fs_open::boot_root_fstype_cmdline(None);
         }
         crate::limine::BootCmdline::Present(bytes) => {
             let _ = crate::filesystem::fs_open::boot_root_cmdline(Some(bytes), slice);
             let _ = crate::filesystem::fs_open::boot_w_cmdline(Some(bytes), slice);
+            let _ = crate::filesystem::fs_open::boot_root_fstype_cmdline(Some(bytes));
         }
         crate::limine::BootCmdline::Invalid => {
             let _ = crate::filesystem::fs_open::fail_closed_root(

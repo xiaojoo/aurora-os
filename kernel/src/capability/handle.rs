@@ -26,10 +26,7 @@ use crate::filesystem::vfs_ro::{self, DirState, Entry as VfsEntry, ReadCursor, V
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 use crate::filesystem::aurorafs::{AuroraCursor, AuroraDirState, AuroraEntry};
 #[cfg(feature = "aurorafs-rw")]
-use crate::filesystem::aurorafs::{
-    append_write_buffer, commit_write_buffer, open_write_buffer, release_write_buffer,
-    WRITE_BUFFER_PATH_BYTES as AURORA_PATH_BYTES,
-};
+use crate::filesystem::aurorafs::{cache_file_read, cache_file_write, cursor_read_fresh, WRITE_BUFFER_PATH_BYTES as AURORA_PATH_BYTES};
 use crate::filesystem::vfs::{AhciDisk, Block, Partition, PartitionView};
 use crate::sync::{IrqGuard, IrqSpinLock, RANK_HANDLE, RANK_HANDLE_TABLE};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1686,7 +1683,7 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
         match cursor {
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
             SeekCursor::Aurora(ref mut cursor) => cursor.seek(b, newpos).map_err(vfs_to_herr),
-            #[cfg(not(feature = "aurorafs-ro"))]
+            #[cfg(all(not(feature = "aurorafs-ro"), not(feature = "aurorafs-rw")))]
             SeekCursor::Vfs(ref mut cursor) => {
                 #[cfg(not(feature = "fault-vfs-ops-bypass"))]
                 { cursor.seek(b, newpos).map_err(vfs_to_herr) }
@@ -2635,16 +2632,8 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
             crate::log_fatal!("handle: close_node 失败 vol={:#x} cluster={}", node.vol, node.cluster);
         }
     }
-    // **ADR-336：Aurora 写的提交点。**
-    //
-    // 放在**放锁之后**是硬要求：提交要写盘（11 步事务），绝不能在 HANDLE(35) 锁内做。
-    // 这与 `vmo_unref`/`close_node` 的位置是同一条纪律。
-    #[cfg(feature = "aurorafs-rw")]
-    if let Some(wslot) = take_aurora_wslot(&obj) {
-        // 提交实现放在 `filesystem/aurorafs.rs`：它要调 `write_file`，
-        // 放这里会新增 17 个 `capability->storage` 引用站点（ADR-044 棘轮）。
-        commit_write_buffer(wslot);
-    }
+    // **ADR-885**：`close` 只释放句柄资源，**不再承担唯一提交职责，也不丢弃共享写缓存中的脏数据**。
+    // 未 `fsync` 的数据保留在共享写缓存里供后续其它句柄读回，掉电才回退上一成功提交代。
     Ok(())
 }
 
@@ -2654,14 +2643,18 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
 /// ADR-752：把 Aurora 可写文件句柄的写槽号交给 fsync（只读，不释放）。
 /// 与 `take_aurora_wslot` 同一匹配面，但 fsync 之后槽仍归句柄、close 还要再用它提交/释放。
 #[cfg(feature = "aurorafs-rw")]
-pub fn aurora_wslot_of(h: Handle, owner: (usize, u32)) -> Option<u8> {
+pub fn aurora_writable_handle_path(h: Handle, owner: (usize, u32)) -> Option<(u8, [u8; AURORA_PATH_BYTES], usize)> {
     let (obj, _) = resolve(h, owner, RIGHT_WRITE).ok()?;
-    take_aurora_wslot(&Some(obj))
-}
-#[cfg(feature = "aurorafs-rw")]
-fn take_aurora_wslot(obj: &Option<ObjRef>) -> Option<u8> {
     match obj {
-        Some(ObjRef::AuroraFile { write_slot: Some(s), .. }) => Some(*s),
+        ObjRef::AuroraFile { port, stat, .. } => {
+            let n = (stat.path_len as usize).min(AURORA_PATH_BYTES);
+            if n == 0 {
+                return None;
+            }
+            let mut buf = [0u8; AURORA_PATH_BYTES];
+            buf[..n].copy_from_slice(&stat.path[..n]);
+            Some((port, buf, n))
+        }
         _ => None,
     }
 }
@@ -2857,11 +2850,10 @@ enum ReadTicketKind {
     #[cfg(feature = "fs-open")]
     Vfs(ReadCursor, u64),
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-    Aurora(AuroraCursor, u64),
-    /// **ADR-336：Aurora 写票。** 只带写缓冲槽号 —— 数据在
-    /// `filesystem::aurorafs_writebuf` 的表里，不在票里（票要能 Copy）。
+    Aurora(AuroraCursor, u64, [u8; 128], usize),
+    /// **ADR-885：Aurora 写票。** 携带目标路径与当前写位置，写进 `(port, path)` 共享写缓存。
     #[cfg(feature = "aurorafs-rw")]
-    AuroraWrite(u8),
+    AuroraWrite { port: u8, path: [u8; AURORA_PATH_BYTES], path_len: usize, pos: u32 },
 }
 
 pub struct ReadTicket {
@@ -2891,9 +2883,9 @@ impl ReadTicket {
             #[cfg(feature = "fs-open")]
             ReadTicketKind::Vfs(c, _) => c.position(),
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-            ReadTicketKind::Aurora(c, _) => c.position,
+            ReadTicketKind::Aurora(c, _, _, _) => c.position,
             #[cfg(feature = "aurorafs-rw")]
-            ReadTicketKind::AuroraWrite(_) => 0,
+            ReadTicketKind::AuroraWrite { pos, .. } => pos,
         }
     }
 
@@ -2903,10 +2895,9 @@ impl ReadTicket {
             #[cfg(feature = "fs-open")]
             ReadTicketKind::Vfs(c, _) => c.size(),
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-            ReadTicketKind::Aurora(c, _) => c.size,
-            // 写票没有读语义：大小未知（缓冲里的字节数由 `aurorafs_writebuf` 管）。
+            ReadTicketKind::Aurora(c, _, _, _) => c.size,
             #[cfg(feature = "aurorafs-rw")]
-            ReadTicketKind::AuroraWrite(_) => 0,
+            ReadTicketKind::AuroraWrite { .. } => 0,
         }
     }
 
@@ -2923,10 +2914,23 @@ impl ReadTicket {
                 Ok(n)
             }
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-            ReadTicketKind::Aurora(ref mut c, _) => c.read_chunk(disk, dst).map_err(vfs_to_herr),
-            // 写票不能读：它只有缓冲槽号，没有可读的游标。
+            ReadTicketKind::Aurora(ref mut c, _, ref pbuf, plen) => {
+                #[cfg(feature = "aurorafs-rw")]
+                {
+                    if let Some(n) = cache_file_read(c.port, &pbuf[..plen], c.position as usize, dst, disk).map_err(vfs_to_herr)? {
+                        c.position = c.position.saturating_add(n as u32);
+                        return Ok(n);
+                    }
+                    if c.data_lba == 0 {
+                        return Ok(0);
+                    }
+                }
+                let _ = pbuf;
+                let path_str = core::str::from_utf8(&pbuf[..plen]).unwrap_or("");
+                cursor_read_fresh(disk, path_str, c, dst).map_err(vfs_to_herr)
+            }
             #[cfg(feature = "aurorafs-rw")]
-            ReadTicketKind::AuroraWrite(_) => Err(HErr::Denied),
+            ReadTicketKind::AuroraWrite { .. } => Err(HErr::Denied),
         }
     }
 }
@@ -2986,7 +2990,7 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
             })
         }
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        Some(ObjRef::AuroraFile { port, cursor, share, .. }) => {
+        Some(ObjRef::AuroraFile { port, cursor, stat, share, .. }) => {
             let (cur, cell) = match share {
                 None => (cursor, None),
                 Some(i) => match t.cells[i as usize] {
@@ -2995,6 +2999,9 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
                     _ => Err(HErr::NoSuch)?,
                 },
             };
+            let mut pbuf = [0u8; 128];
+            let plen = (stat.path_len as usize).min(128);
+            pbuf[..plen].copy_from_slice(&stat.path[..plen]);
             Ok(ReadTicket {
                 slot: slot as u16,
                 gen: e_gen,
@@ -3002,7 +3009,7 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
                 port,
                 part: None,
                 cell,
-                kind: ReadTicketKind::Aurora(cur, cur.revision),
+                kind: ReadTicketKind::Aurora(cur, cur.revision, pbuf, plen),
             })
         }
         // 目录句柄有对象、有 READ 权，但"读一个目录的字节"这件事在 VFS 层就不成立：
@@ -3048,7 +3055,7 @@ pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
                 true
             }
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-            (Some(CellCur::Aurora(x)), ReadTicketKind::Aurora(k, rev)) => {
+            (Some(CellCur::Aurora(x)), ReadTicketKind::Aurora(k, rev, ..)) => {
                 if x.revision != rev {
                     t.c.stale += 1;
                     return Err(HErr::Stale);
@@ -3076,7 +3083,7 @@ pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
                 true
             }
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-            (Some(ObjRef::AuroraFile { cursor: old, .. }), ReadTicketKind::Aurora(c, rev)) => {
+            (Some(ObjRef::AuroraFile { cursor: old, .. }), ReadTicketKind::Aurora(c, rev, ..)) => {
                 if old.revision != rev {
                     t.c.stale += 1;
                     return Err(HErr::Stale);
@@ -3085,12 +3092,15 @@ pub fn finish(ticket: ReadTicket, bytes: usize) -> Result<(), HErr> {
                 old.revision = rev.wrapping_add(1);
                 true
             }
-            // **ADR-336：Aurora 写票的提交**。票里只有缓冲槽号，游标不走表项
-            // （数据在 aurorafs_writebuf 里，close 时整份落盘）=> 只有校验、没有回写。
-            // 没有这一臂，23 号的写会一路成功到最后一步再回 NoSuch，
-            // 那种失败看起来像「句柄丢了」，实际是提交路由缺了一格。
+            // **ADR-885**：写票已写进共享缓存，finish 只把推进后的游标位置与新逻辑大小写回句柄。
             #[cfg(feature = "aurorafs-rw")]
-            (Some(ObjRef::AuroraFile { .. }), ReadTicketKind::AuroraWrite(_)) => true,
+            (Some(ObjRef::AuroraFile { cursor: old, stat, .. }), ReadTicketKind::AuroraWrite { pos, .. }) => {
+                old.position = pos;
+                if pos > stat.size {
+                    stat.size = pos;
+                }
+                true
+            }
             _ => false,
         }
     };
@@ -3121,159 +3131,69 @@ pub fn abort(_ticket: ReadTicket) {}
 /// （`finish` 只做 `*old = c`，不会再加一遍 `bytes`——那正是这里能直接复用它提交的原因）。
 #[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
 pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
-    // **两段式取票（2026-12-04 修锁序）**：`AuroraFile` 那支要占一个写缓冲槽，
-    // 而 `aurorafs_writebuf` 的锁是 `RANK_WRITEBUF(18)`；本函数已经在 `RANK_HANDLE(35)` 里。
-    //
-    // 原实现把 `writebuf::open` 写在锁内，注释还写着"18 < 35，方向正确"——**方向反了**。
-    // 锁序要求后取的比先取的**深**，这里却是先 35 再 18 ⇒
-    // `L4 sync: 锁序违规，外层 rank=35 本次 rank=18` ⇒ EXCEPTION(39)。
-    // 实测：`run-21623`（新增的用户态写用例第一跑）就是这么死的。
-    //
-    // 改法与 `RANK_NET(36)` / `RANK_PIPE(19)` 的老纪律一致：**HANDLE 锁内只读表项，
-    // 把要用的信息拷出来，放锁之后再取内层锁**。路径上限 128 字节，拷到栈上即可
-    // （不是 `LARGE_MAX` 那种按容量开的缓冲）。
     let proc = proc_of(owner.0);
-    #[cfg(feature = "aurorafs-rw")]
-    let mut name = [0u8; AURORA_PATH_BYTES];
-    #[cfg(feature = "aurorafs-rw")]
-    let mut name_len = 0usize;
-    #[cfg(feature = "aurorafs-rw")]
-    let mut aurora: Option<(u8, AuroraEntry, AuroraCursor)> = None;
-    #[cfg(feature = "aurorafs-rw")]
-    let mut aurora_existing: Option<u8> = None;
-    #[cfg(feature = "aurorafs-rw")]
-    let mut aurora_slot = 0usize;
-    #[cfg(feature = "aurorafs-rw")]
-    let mut aurora_gen = 0u64;
-
-    {
-        let mut g = lock_existing(owner)?;
-        let t = g.get();
-        let slot = check(t, h, owner, RIGHT_WRITE)?;
-        let e_gen = t.slots[slot].gen;
-        match t.slots[slot].obj {
-            Some(ObjRef::VfsFile { port, part, cursor, share, vol, .. }) => {
-                let (cur, cell) = match share {
-                    None => (cursor, None),
-                    Some(i) => match t.cells[i as usize] {
-                        Cell {
-                            used: true,
-                            gen,
-                            cur: Some(CellCur::Vfs(c)),
-                            ..
-                        } => (c, Some((i, gen))),
-                        _ => return Err(HErr::Denied),
-                    },
-                };
-                // VFS 写票不需要内层锁，锁内直接组装并返回（`g` 随 return drop）。
-                return Ok(ReadTicket {
-                    slot: slot as u16,
-                    gen: e_gen,
-                    proc,
-                    port,
-                    part,
-                    cell,
-                    kind: ReadTicketKind::Vfs(cur, vol),
-                });
-            }
-            // **ADR-336：AuroraFile 的写票。**
-            //
-            // 数据先进 `aurorafs_writebuf` 的表（`close` 时整份提交），所以票里只带槽号。
-            // 槽在 `begin_write` 时占、`close` 时释放 —— 中途 `write` 只 append。
-            //
-            // **锁内只把路径拷出来**，占槽放到放锁之后（见函数头）。
-            #[cfg(feature = "aurorafs-rw")]
-            Some(ObjRef::AuroraFile { port, stat, cursor, write_slot, .. }) => {
-                let n = stat.path_len as usize;
-                if n == 0 || n > AURORA_PATH_BYTES {
-                    return Err(HErr::Denied);
-                }
-                name[..n].copy_from_slice(&stat.path[..n]);
-                name_len = n;
-                // **复用已有槽号**（2026-12-04 修）：一次 `close` 之前可能有多次 `write`，
-                // 每次都会调 `begin_write`。`writebuf::open` 会**新占一个槽并把 len 清零**，
-                // 于是第二段写把第一段覆盖掉 —— 实测 `run-21629`：两段各 100 字节，
-                // 提交日志只有一条 `字节=100`（应为 200）。
-                //
-                // 正确语义：第一次 `write` 占槽，后续 `write` 复用同一个槽继续 append，
-                // 直到 `close` 提交并释放。
-                aurora_existing = write_slot;
-                aurora = Some((port, stat, cursor));
-                aurora_slot = slot;
-                aurora_gen = e_gen;
-            }
-            // 目录句柄、以及任何非文件对象：写不成立。与读的 `-11 EISDIR` 相对，这里回类型不符。
-            _ => return Err(HErr::Denied),
+    // 锁内只读表项组装票；不写盘、不占外部槽（共享写缓存在锁外 `write_chunk` 里写入）。
+    let mut g = lock_existing(owner)?;
+    let t = g.get();
+    let slot = check(t, h, owner, RIGHT_WRITE)?;
+    let e_gen = t.slots[slot].gen;
+    match t.slots[slot].obj {
+        #[cfg(feature = "fs-open")]
+        Some(ObjRef::VfsFile { port, part, cursor, share, vol, .. }) => {
+            let (cur, cell) = match share {
+                None => (cursor, None),
+                Some(i) => match t.cells[i as usize] {
+                    Cell {
+                        used: true,
+                        gen,
+                        cur: Some(CellCur::Vfs(c)),
+                        ..
+                    } => (c, Some((i, gen))),
+                    _ => return Err(HErr::Denied),
+                },
+            };
+            Ok(ReadTicket {
+                slot: slot as u16,
+                gen: e_gen,
+                proc,
+                port,
+                part,
+                cell,
+                kind: ReadTicketKind::Vfs(cur, vol),
+            })
         }
-    }
-
-    // **放锁之后**才允许取 `RANK_WRITEBUF(18)`。
-    #[cfg(feature = "aurorafs-rw")]
-    if let Some((port, stat, cursor)) = aurora {
-        // **有槽就复用，没有才占**（2026-12-04 修）：一次 `close` 之前可能多次 `write`，
-        // 每次都会走 `begin_write`。每次都 `open` 新槽会把先前那段清掉。
-        let wslot = match aurora_existing {
-            Some(slot) => slot,
-            None => {
-                // **ADR-429：并发写隔离。** 同路径已被另一个写者占用时，
-                // `writebuf::open` 回 `Busy`。那不是「调用方做错了」，
-                // 而是「碰上了一个正在进行的写」。
-                //
-                // **为什么不能一律 `Denied`**：那会让调用方以为自己没权限，
-                // 而实际只需重试。`Again`→`E_AGAIN`是「稍后再试」的正确语义。
-                match open_write_buffer(&name[..name_len]) {
-                    Some(fresh) => fresh,
-                    None => return Err(HErr::Busy),
-                }
+        #[cfg(feature = "aurorafs-rw")]
+        Some(ObjRef::AuroraFile { port, stat, cursor, .. }) => {
+            let n = (stat.path_len as usize).min(AURORA_PATH_BYTES);
+            if n == 0 || n != stat.path_len as usize {
+                return Err(HErr::Denied);
             }
-        };
-        // **把槽号写回表项**（ADR-336 的提交点靠 `close` 拿它）。
-        //
-        // 不写回的话 `take_aurora_wslot` 永远拿到 `None`：缓冲既不提交也不释放，
-        // 用户以为写成功了、盘上什么都没有，而且槽永久泄漏。
-        // 这是 ADR-334 那句「半成品比没有更坏」的另一种形状。
-        //
-        // 回写要**重取一次锁**并复核世代：占槽与回写之间句柄可能已被 close，
-        // 世代不符就释放刚占的槽（否则又漏一个）。
-        let mut g = lock_existing(owner)?;
-        let t = g.get();
-        // `SlotArray` 只有 `Index`/`IndexMut`，没有 `get()`：先比长度再索引。
-        let same = aurora_slot < MAX_HANDLES
-            && t.slots[aurora_slot].used
-            && t.slots[aurora_slot].gen == aurora_gen;
-        if !same {
-            drop(g);
-            release_write_buffer(wslot);
-            return Err(HErr::Stale);
+            let mut pbuf = [0u8; AURORA_PATH_BYTES];
+            pbuf[..n].copy_from_slice(&stat.path[..n]);
+            Ok(ReadTicket {
+                slot: slot as u16,
+                gen: e_gen,
+                proc,
+                port,
+                part: None,
+                cell: None,
+                kind: ReadTicketKind::AuroraWrite { port, path: pbuf, path_len: n, pos: cursor.position },
+            })
         }
-        t.slots[aurora_slot].obj =
-            Some(ObjRef::AuroraFile { port, stat, cursor, share: None, write_slot: Some(wslot) });
-        return Ok(ReadTicket {
-            slot: aurora_slot as u16,
-            gen: aurora_gen,
-            proc,
-            port,
-            part: None,
-            cell: None,
-            kind: ReadTicketKind::AuroraWrite(wslot),
-        });
+        _ => Err(HErr::Denied),
     }
-
-    // 只有 `aurorafs-rw` 档才会走到这里（Vfs 早 return 了，Aurora 也在上面 return）。
-    #[cfg(feature = "aurorafs-rw")]
-    Err(HErr::Denied)
 }
 
 /// 把一段字节写进票里的游标（覆盖已有区间，越 EOF 由 `write_at` 整次拒）。
 #[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
 pub fn write_chunk(ticket: &mut ReadTicket, disk: &dyn Block, src: &[u8]) -> Result<usize, HErr> {
     match ticket.kind {
-        // **ADR-336：Aurora 写只进内存缓冲，不碰盘。**
-        // 提交在 `close`（`commit_aurora_write`）。所以 `disk` 在这里没用上。
+        // **ADR-885**：按游标位置写入 `(port, path)` 共享写缓存，成功推进游标。
         #[cfg(feature = "aurorafs-rw")]
-        ReadTicketKind::AuroraWrite(slot) => {
-            let _ = disk;
-            append_write_buffer(slot, src).ok_or(HErr::Denied)
+        ReadTicketKind::AuroraWrite { port, ref path, path_len, ref mut pos } => {
+            let n = cache_file_write(port, &path[..path_len], *pos as usize, src, disk).map_err(vfs_to_herr)?;
+            *pos = pos.saturating_add(n as u32);
+            Ok(n)
         }
         // **FAT 可写卷的写臂**只在 `fs-rw` 档存在：`ReadCursor::write` 本身就是那个档的产物。
         // `aurorafs-rw` 档不经过这里（它的票是 `AuroraWrite`）。
@@ -4536,4 +4456,45 @@ mod tests {
     #[cfg(feature = "fat32-exec")]
     crate::ktest!(KT_HANDLE_REAP, t_handle_reap);
 
+}
+
+#[cfg(feature = "aurorafs-rw")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "aurorafs-rw")]
+pub enum AtDirFdBase {
+    Base([u8; 128], usize),
+    NotDir,
+    OtherFsDir,
+    BadHandle,
+}
+
+/// 解析 `*at` 的 `dirfd` 为 VFS 目录路径基串（Aurora 目录拼成 `"/aurora" + 卷内路径`）。
+#[cfg(feature = "aurorafs-rw")]
+pub fn aurora_dir_vfs_base_for_fd(h: Handle, owner: (usize, u32)) -> AtDirFdBase {
+    match resolve(h, owner, RIGHT_READ) {
+        Ok((ObjRef::AuroraDir { stat, .. }, _)) => {
+            let plen = stat.path_len as usize;
+            let pref = b"/aurora";
+            if plen == 0 || pref.len() + plen > 128 {
+                return AtDirFdBase::OtherFsDir;
+            }
+            let mut out = [0u8; 128];
+            out[..pref.len()].copy_from_slice(pref);
+            let total = if stat.path[0] == b'/' && plen > 1 {
+                // "/aurora" + "/sub" => "/aurora/sub"
+                out[pref.len()..pref.len() + plen].copy_from_slice(&stat.path[..plen]);
+                pref.len() + plen
+            } else if plen == 1 && stat.path[0] == b'/' {
+                pref.len()
+            } else {
+                out[pref.len()] = b'/';
+                out[pref.len() + 1..pref.len() + 1 + plen].copy_from_slice(&stat.path[..plen]);
+                pref.len() + 1 + plen
+            };
+            AtDirFdBase::Base(out, total)
+        }
+        Ok((ObjRef::VfsDir { .. }, _)) => AtDirFdBase::OtherFsDir,
+        Ok(_) => AtDirFdBase::NotDir,
+        Err(_) => AtDirFdBase::BadHandle,
+    }
 }

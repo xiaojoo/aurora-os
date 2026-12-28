@@ -1,6 +1,7 @@
 //! ADR-883：`root_arg` 解析纯函数测试（正样本、格式边界与失败覆盖语义）。
 
-use host_blocksrc::root_arg::{format_partuuid, parse, parse_w, ranges_overlap, RootArgError, RootSelector, MAX_ROOT_CMDLINE_BYTES};
+use host_blocksrc::root_arg::{parse_root_fstype, RootFsType};
+use host_blocksrc::root_arg::{format_partuuid, join_at_path, parse, parse_w, ranges_overlap, AtJoinError, RootArgError, RootSelector, MAX_ROOT_CMDLINE_BYTES};
 
 fn must_ok(b: &[u8]) -> RootSelector {
     match parse(b) {
@@ -161,4 +162,55 @@ fn ranges_overlap_boundaries() {
     assert!(ranges_overlap(0, u64::MAX, 100, 200));
     assert!(!ranges_overlap(20, 10, 15, 18));
     assert!(!ranges_overlap(1, 1, 2, 2));
+}
+
+#[test]
+fn join_at_path_absolute_and_at_fdcwd() {
+    let mut out = [0u8; 256];
+    assert_eq!(join_at_path(Some(b"/base/dir"), b"/abs/./p", &mut out).unwrap(), 6);
+    assert_eq!(&out[..6], b"/abs/p");
+    assert_eq!(join_at_path(None, b"/a/b", &mut out).unwrap(), 4);
+    assert_eq!(&out[..4], b"/a/b");
+    assert_eq!(join_at_path(None, b"rel", &mut out).unwrap_err(), AtJoinError::BadPath);
+}
+
+#[test]
+fn join_at_path_relative_normalizes_dot_and_dotdot() {
+    let mut out = [0u8; 256];
+    let n = join_at_path(Some(b"/aurora/dir"), b"sub/.././file.txt", &mut out).unwrap();
+    assert_eq!(&out[..n], b"/aurora/dir/file.txt");
+    // .. at root cannot escape above root
+    let n2 = join_at_path(Some(b"/"), b"../../x", &mut out).unwrap();
+    assert_eq!(&out[..n2], b"/x");
+    let n3 = join_at_path(Some(b"/aurora"), b".", &mut out).unwrap();
+    assert_eq!(&out[..n3], b"/aurora");
+}
+
+#[test]
+fn join_at_path_rejects_empty_and_overlong() {
+    let mut small = [0u8; 8];
+    assert_eq!(join_at_path(Some(b"/a"), b"", &mut small).unwrap_err(), AtJoinError::BadPath);
+    assert_eq!(join_at_path(Some(b"/abcdef"), b"ghijkl", &mut small).unwrap_err(), AtJoinError::TooLong);
+}
+
+
+#[test]
+fn rootfstype_absent_and_explicit_values() {
+    assert_eq!(parse_root_fstype(b""), Ok(None));
+    assert_eq!(parse_root_fstype(b"quiet rootfstype=aurorafs debug"), Ok(Some(RootFsType::Aurora)));
+    assert_eq!(parse_root_fstype(b"rootfstype=fat"), Ok(Some(RootFsType::Fat)));
+    assert_eq!(parse_root_fstype(b"rootfstype=aurorafs rootfstype=fat"), Ok(Some(RootFsType::Fat)));
+}
+
+#[test]
+fn rootfstype_rejects_unknown_and_empty_fail_closed() {
+    assert_eq!(parse_root_fstype(b"rootfstype=ext4"), Err(RootArgError::BadRootFsType));
+    assert_eq!(parse_root_fstype(b"rootfstype="), Err(RootArgError::BadRootFsType));
+    assert_eq!(parse_root_fstype(b"rootfstype=fat rootfstype=ext4"), Err(RootArgError::BadRootFsType));
+}
+
+#[test]
+fn rootfstype_last_valid_overrides_bad_and_does_not_touch_root() {
+    assert_eq!(parse_root_fstype(b"rootfstype=bogus rootfstype=aurorafs"), Ok(Some(RootFsType::Aurora)));
+    assert_eq!(parse(b"rootfstype=aurorafs"), Ok(RootSelector::Default));
 }

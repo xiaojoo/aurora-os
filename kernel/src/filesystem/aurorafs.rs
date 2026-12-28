@@ -414,6 +414,12 @@ fn aurora_store(disk: &dyn Block) -> Result<BlockStore<'_>, super::vfs_ro::VfsEr
         .map_err(|_| super::vfs_ro::VfsError::Aurora)
 }
 
+/// 写事务（持 `RANK_FS_TXN(2)`）专用直读 store：绕过页缓存与异步块队列，避免在 rank 2 下触达 rank 1 门闩。
+#[cfg(feature = "aurorafs-rw")]
+fn aurora_store_rw(disk: &dyn Block) -> Result<BlockStore<'_>, super::vfs_ro::VfsError> {
+    aurora_store(disk).map(|s| s.direct())
+}
+
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 fn map_namespace<E: core::fmt::Debug>(error: host_aurorafs::namespace::NamespaceError<E>) -> super::vfs_ro::VfsError {
     match &error {
@@ -436,7 +442,7 @@ fn map_store<E: core::fmt::Debug>(error: StoreError<E>) -> super::vfs_ro::VfsErr
 
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, super::vfs_ro::VfsError> {
-    let store = match aurora_store(disk) {
+    let store = match aurora_store_rw(disk) {
         Ok(s) => s,
         Err(e) => {
             crate::log_info!("aurorafs-open: BlockStore 构造失败 path={} err={:?}", path, e);
@@ -463,6 +469,14 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
             return Err(map_namespace(e));
         }
     };
+    if path == "/" {
+        let mut rp = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
+        rp[0] = b'/';
+        return Ok(AuroraOpened::Dir {
+            state: AuroraDirState { port, root_lba, generation, inode_lba: u64::MAX, skipped: 0, exhausted: false, revision: 0 },
+            stat: AuroraEntry { path: rp, path_len: 1, size: 0, is_dir: true, inode_lba: u64::MAX },
+        });
+    }
     let Some((inode_lba, inode)) = namespace
         .lookup_at(path.as_bytes())
         .map_err(|e| { crate::log_info!("aurorafs-open: lookup 失败 path={} err={:?}", path, e); map_namespace(e) })? else {
@@ -492,7 +506,7 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
             return Err(super::vfs_ro::VfsError::Aurora);
         }
     };
-    if header.generation != generation || header.payload_bytes != stat.size {
+    if header.generation > generation || header.payload_bytes < stat.size {
         crate::log_info!(
             "aurorafs-open: 世代/大小不符 path={} hdr_gen={} root_gen={} hdr_bytes={} stat_size={}",
             path, header.generation, generation, header.payload_bytes, stat.size
@@ -556,11 +570,13 @@ impl AuroraCursor {
             .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
         let n = want.min(SECTOR_BYTES - in_sector);
         let next = self.position + n as u32;
-        let consume_end = if next as usize == self.size as usize { SECTOR_BYTES } else { in_sector + n };
+        // 读到数据头完整载荷末尾才喂零填充并做全量 finish；truncate 缩短后的逻辑 EOF（小于头载荷）只读逻辑字节。
+        let full_tail = next as usize == self.verifier.header().payload_bytes as usize;
+        let consume_end = if full_tail { SECTOR_BYTES } else { in_sector + n };
         let mut verifier = self.verifier;
         verifier.update(&sector[in_sector..consume_end])
             .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
-        if next as usize == self.size as usize {
+        if full_tail {
             verifier.finish().map_err(|_| super::vfs_ro::VfsError::Aurora)?;
         }
         dst[..n].copy_from_slice(&sector[in_sector..in_sector + n]);
@@ -612,16 +628,22 @@ impl AuroraDirState {
         let mut directory = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
         let mut directory_len = 0usize;
         let mut directory_found = false;
-        namespace.scan_with_lba(|lba, inode| {
-            if lba != self.inode_lba {
-                return true;
-            }
-            directory.copy_from_slice(&inode.path);
-            directory_len = inode.path_len as usize;
-            directory_found = inode.kind == host_aurorafs::namespace::EntryKind::Dir
-                && host_aurorafs::namespace::validate_path(&directory[..directory_len]).is_ok();
-            !directory_found
-        }).map_err(map_namespace)?;
+        if self.inode_lba == u64::MAX {
+            directory[0] = b'/';
+            directory_len = 1;
+            directory_found = true;
+        } else {
+            namespace.scan_with_lba(|lba, inode| {
+                if lba != self.inode_lba {
+                    return true;
+                }
+                directory.copy_from_slice(&inode.path);
+                directory_len = inode.path_len as usize;
+                directory_found = inode.kind == host_aurorafs::namespace::EntryKind::Dir
+                    && host_aurorafs::namespace::validate_path(&directory[..directory_len]).is_ok();
+                !directory_found
+            }).map_err(map_namespace)?;
+        }
         if !directory_found {
             return Err(super::vfs_ro::VfsError::Aurora);
         }
@@ -700,7 +722,7 @@ pub fn write_file_ex(
     data: &[u8],
     expect_inode: u64,
 ) -> WriteOutcome {
-    let store = match aurora_store(disk) {
+    let store = match aurora_store_rw(disk) {
         Ok(s) => s,
         Err(_) => {
             crate::log_info!("aurorafs-write: BlockStore 构造失败");
@@ -734,7 +756,7 @@ pub fn write_file_ex(
     // 第一版直接读 `root_lba` 当 manifest，报 `Magic` —— 差了一个扇区。
     let manifest_lba = txn.root.superblock.root_lba + 1;
     let manifest = {
-        let store = match aurora_store(disk) {
+        let store = match aurora_store_rw(disk) {
             Ok(s) => s,
             Err(_) => return WriteOutcome::Io(BlockError::Refused),
         };
@@ -1033,145 +1055,305 @@ pub fn t_aurorafs_write_product() -> bool {
 /// 第一版就是靠「另一个用例碰巧先跑过」才显得能过，实际先跑时报 `产品写=false`。
 #[cfg(feature = "aurorafs-rw")]
 pub fn t_aurorafs_product_write() -> bool {
-    // ① 挂载点必须可写（ADR-329 改了 MOUNTS）
     let writable = crate::filesystem::fs_open::MOUNTS
         .iter()
         .any(|m| m.prefix == "/aurora" && m.writable);
-    // ② 产品路径的写必须成功（用一个**本用例独有**的路径，避免与别的用例抢名）
+    // ADR-885 ①：open(OPEN_WRITE) 不再写 1B 占位 —— 仅 open 不写时盘上不得出现新 inode。
     let opened = crate::filesystem::fs_open::open_node_product(
         "/aurora/PRODWR.TXT",
         crate::filesystem::fs_open::OPEN_WRITE,
-    )
-    .is_ok();
-    // ③ 写完之后按只读打开必须查得到（否则「写成功」是假的）
-    let readable = crate::filesystem::fs_open::open_node_product(
-        "/aurora/PRODWR.TXT",
-        crate::filesystem::fs_open::OPEN_READ_ONLY,
-    )
-    .is_ok();
-    let ok = writable && opened && readable;
+    );
+    let disk = crate::filesystem::vfs::AhciDisk { port: PORT };
+    let on_disk_before_write = open(&disk, PORT, "/PRODWR.TXT").is_ok();
+    let Some(node) = opened.ok() else { return false };
+    let (cur, stat) = match node {
+        crate::filesystem::fs_open::OpenedNode::AuroraFile { cursor, stat, .. } => (cursor, stat),
+        _ => return false,
+    };
+    let ok_open = writable && !on_disk_before_write && stat.inode_lba == 0;
+    // ADR-885 ②：写进共享缓存后**不 close 也不 fsync**，另一句柄读立刻可见；盘上仍未提交。
+    let payload = b"aurora-p1-visible";
+    let w = cache_file_write(PORT, &stat.path[..stat.path_len as usize], cur.position as usize, payload, &disk).is_ok();
+    let mut back = [0u8; 32];
+    let read_unflushed = cache_file_read(PORT, &stat.path[..stat.path_len as usize], 0, &mut back, &disk);
+    let visible_now = matches!(read_unflushed, Ok(Some(n)) if n == payload.len()) && back[..payload.len()] == *payload;
+    let still_not_on_disk = open(&disk, PORT, "/PRODWR.TXT").is_err();
+    // ADR-885 ③：显式 fsync 后真正落盘，盘上直接按最新根查得到。
+    let fsync_ok = fsync_cached_file(PORT, &stat.path[..stat.path_len as usize]);
+    let readable_after_fsync = match open(&disk, PORT, "/PRODWR.TXT") {
+        Ok(AuroraOpened::File { mut cursor, .. }) => {
+            let mut rb = [0u8; 32];
+            matches!(cursor.read_chunk(&disk, &mut rb), Ok(n) if n == payload.len()) && rb[..payload.len()] == *payload
+        }
+        _ => false,
+    };
+    let ok = ok_open && w && visible_now && still_not_on_disk && fsync_ok && readable_after_fsync;
     crate::log_info!(
-        "aurorafs-prodwrite: 挂载可写={} 产品写={} 写后可读={} ⇒ {}",
-        writable, opened, readable, ok
+        "aurorafs-prodwrite: 挂载可写={} 无占位open={} 写后可读未fsync={} 落盘前盘无项={} fsync={} fsync后盘读={} ⇒ {}",
+        writable, ok_open, visible_now, still_not_on_disk, fsync_ok, readable_after_fsync, ok
     );
     ok
 }
 
-/// **ADR-403**：提交用的静态操作区（64 KiB）。
-///
-/// 为什么不在栈上：AGENTS 硬约束「栈数组不许跟容量走」。
-/// 为什么不是 1 MiB：那会是常驻 1 MiB，而槽链的上限就是 64 KiB。
-#[cfg(feature = "aurorafs-rw")]
-fn commit_scratch() -> &'static mut [u8] {
-        static mut BUF: [u8; super::aurorafs_writebuf::MAX_CHAIN_SLOTS * super::aurorafs_writebuf::BUF_BYTES] =
-        [0u8; super::aurorafs_writebuf::MAX_CHAIN_SLOTS * super::aurorafs_writebuf::BUF_BYTES];
-    // SAFETY: 单核提交路径；调用方（`commit_write_buffer`）在 `close` 里且不并发。
-    unsafe { &mut *core::ptr::addr_of_mut!(BUF) }
-}
+// ===================== ADR-885：共享写缓存与 fsync 落盘（RANK_FS_TXN = 2） =====================
 
-/// ADR-336：把写缓冲里的数据整份提交进 AuroraFS。
-///
-/// **为什么放在这里而不是 `capability/handle.rs`**：提交要调 `write_file`（storage 侧），
-/// 放在 `handle.rs` 会新增 17 个 `capability->storage` 引用站点（ADR-044 棘轮）。
-/// 移到这里之后 `handle.rs` 只调这一个函数 —— 一条边。
-///
-/// **失败不重试、不静默**：数据已经取出来了，失败就释放槽并记日志 ——
-/// 调用方（`close`）拿不到返回值，静默重试只会让问题更难查。
-#[cfg(feature = "aurorafs-rw")]
-pub fn commit_write_buffer_ex(wslot: u8, release: bool) {
-    use super::aurorafs_writebuf;
-    // **ADR-403**：提交缓冲必须能装下**整条链**。
-    //
-    // 第一版这里是 `[0u8; BUF_BYTES]`（4096），而槽链可以积到 65536。
-    // 实测后果：`append` 接受了 5000 字节（判据看着绿），
-    // 但提交时 `peek` 越界报 `TooLarge`，**盘上还是上一次的 200 字节** ——
-    // 那是「写成功了但没落盘」，比原来更坏。
-    let mut path = [0u8; aurorafs_writebuf::PATH_BYTES];
-    let buf = commit_scratch();
-    let (len, path_len) = match aurorafs_writebuf::peek(wslot, &mut buf[..], &mut path) {
-        Ok(v) => v,
-        Err(aurorafs_writebuf::BufError::Empty) => {
-            // 打开后一个字节都没写：合法；close 时释放，fsync 时保留槽。
-            if release { let _ = aurorafs_writebuf::release(wslot); }
-            return;
-        }
-        Err(e) => {
-            crate::log_warn!("aurora-write: peek 失败 {:?} slot={}", e, wslot);
-            if release { let _ = aurorafs_writebuf::release(wslot); }
-            return;
-        }
-    };
-    let disk = crate::filesystem::vfs::AhciDisk { port: PORT };
-    let path_str = core::str::from_utf8(&path[..path_len]).unwrap_or("");
-    // **覆盖语义（2026-12-04 修）**：`close` 提交的是覆盖，不是新建。
-    //
-    // `fs_open` 的写分支在 open 时已经建了占位条目，所以提交必然撞 `AlreadyExists`。
-    // 这里先查一次目标当前的 `data_lba` 当 `expect_inode`（`InodeRecord` 没有独立 id，
-    // 身份就是它指向的数据块），查不到（例如条目被删了）才退回新建。
-    //
-    // 为什么不用 `AuroraCursor::data_lba`：`commit_write_buffer` 只拿得到槽号，
-    // 句柄早就不在手上了（票是临时的）。重查一次是这里唯一自足的做法。
-    let expect_inode = match crate::filesystem::aurorafs::open(&disk, PORT, path_str) {
-        Ok(crate::filesystem::aurorafs::AuroraOpened::File { cursor, .. }) => cursor.data_lba,
-        _ => 0,
-    };
-    let outcome = write_file_ex(&disk, path_str, &buf[..len], expect_inode);
-    match outcome {
-        WriteOutcome::Ok { data_lba, inode_lba } => crate::log_info!(
-            "aurora-write: 提交成功 slot={} 字节={} data_lba={} inode_lba={}",
-            wslot, len, data_lba, inode_lba
-        ),
-        other => crate::log_warn!(
-            "aurora-write: 提交失败 slot={} 字节={} 原因={}",
-            wslot, len,
-            match other {
-                WriteOutcome::Check(_) => "校验",
-                WriteOutcome::Publish => "发布",
-                WriteOutcome::Io(_) => "IO",
-                WriteOutcome::NoSpace => "无空间",
-                WriteOutcome::Ok { .. } => "?",
-            }
-        ),
-    }
-    if release { let _ = aurorafs_writebuf::release(wslot); }
-}
-
-/// ADR-752: fsync commits but keeps the write slot alive for later appends.
-#[cfg(feature = "aurorafs-rw")]
-pub fn fsync_write_buffer(wslot: u8) { commit_write_buffer_ex(wslot, false); }
-
-/// ADR-336: close commits and releases the slot (legacy behavior).
-#[cfg(feature = "aurorafs-rw")]
-pub fn commit_write_buffer(wslot: u8) { commit_write_buffer_ex(wslot, true); }
-
-/// ADR-336：为写句柄占一个缓冲槽（`handle::begin_write` 调）。
-///
-/// **为什么要这一层**：`handle` 若直接引用 `aurorafs_writebuf`，
-/// 会同时产生 `capability->storage` 与 `storage->capability` 两条环内边（双向环）。
-/// 收敛成这一个函数后，`handle` 只依赖 `aurorafs`，而 `writebuf` 是 `aurorafs` 的同模块邻居。
-#[cfg(feature = "aurorafs-rw")]
-pub fn open_write_buffer(path: &[u8]) -> Option<u8> {
-    super::aurorafs_writebuf::open(path).ok()
-}
-
-/// ADR-336：把用户数据追加进写缓冲（`handle::write_chunk` 调）。
-#[cfg(feature = "aurorafs-rw")]
-pub fn append_write_buffer(slot: u8, src: &[u8]) -> Option<usize> {
-    super::aurorafs_writebuf::append(slot, src).ok()
-}
-
-/// 写缓冲能容纳的路径上限（字节）。
-///
-/// **为什么要这个包装而不是让 `handle` 直接读 `writebuf::PATH_BYTES`**：
-/// 那是 `capability -> storage` 的一条环内边，ADR-044 的棘轮只许减不许增。
-/// 收敛成常量再导出，站点数就不变。
-#[cfg(feature = "aurorafs-rw")]
 pub const WRITE_BUFFER_PATH_BYTES: usize = super::aurorafs_writebuf::PATH_BYTES;
 
-/// 释放一个写缓冲槽（`handle::begin_write` 在世代复核失败时调）。
-///
-/// 与 `open_write_buffer` 对称：同样是为了不新增 `capability -> storage` 环内边。
+/// 读共享写缓存叠加：返回 `Ok(None)` 表示该路径尚无缓存项，调用方应回退盘读。
 #[cfg(feature = "aurorafs-rw")]
-pub fn release_write_buffer(slot: u8) {
-    let _ = super::aurorafs_writebuf::release(slot);
+pub fn cache_file_read(port: u8, path: &[u8], pos: usize, dst: &mut [u8], disk: &dyn Block) -> Result<Option<usize>, super::vfs_ro::VfsError> {
+    super::aurorafs_writebuf::cached_read(port, path, pos, dst, disk).transpose()
+}
+
+/// 写共享写缓存（按游标位置覆盖写，首次写某路径时惰性查询一次盘上基线 inode 数据位置）。
+#[cfg(feature = "aurorafs-rw")]
+pub fn cache_file_write(port: u8, path: &[u8], pos: usize, src: &[u8], disk: &dyn Block) -> Result<usize, super::vfs_ro::VfsError> {
+    let (mut data_lba, mut size) = (0u64, 0usize);
+    if !super::aurorafs_writebuf::has_entry(port, path) {
+        if let Ok(path_str) = core::str::from_utf8(path) {
+            if let Ok(AuroraOpened::File { cursor, stat }) = open(disk, port, path_str) {
+                data_lba = cursor.data_lba;
+                size = stat.size as usize;
+            }
+        }
+    }
+    super::aurorafs_writebuf::cached_write(port, path, pos, src, data_lba, size, disk)
+}
+
+/// `fsync` 显式落盘：COW 事务发布共享缓存脏数据；成功才清脏缓存，失败保留全部未落盘字节。
+/// 外层 `with_txn_lock` 持 RANK_FS_TXN(2)；快照时短暂取 writebuf(18)（2→18 合法），块 I/O 发布前已放掉 18。
+#[cfg(feature = "aurorafs-rw")]
+/// ADR-885 S1.3：探测给定块视图是否为可挂载的 AuroraFS 卷（直读 superblock + 根清单校验，不碰缓存）。
+#[cfg(feature = "aurorafs-rw")]
+pub fn probe_aurorafs_volume(disk: &dyn Block) -> bool {
+    let Ok(store) = aurora_store_rw(disk) else { return false };
+    let Ok(selected) = host_aurorafs::read_transaction(&store) else { return false };
+    let root_lba = selected.root.superblock.root_lba;
+    let generation = selected.root.superblock.root_generation;
+    host_aurorafs::namespace::Namespace::mount(&store, root_lba, generation).is_ok()
+}
+
+pub fn fsync_cached_file(port: u8, path: &[u8]) -> bool {
+    let disk = super::vfs::AhciDisk { port };
+    fsync_cached_file_on(&disk, port, path)
+}
+
+/// ADR-885 S1.3：在指定块视图（整盘或 PartitionView）上执行 fsync 提交，供根后端复用。
+#[cfg(feature = "aurorafs-rw")]
+pub fn fsync_cached_file_on(disk: &dyn Block, port: u8, path: &[u8]) -> bool {
+    let Ok(path_str) = core::str::from_utf8(path) else { return false };
+    super::aurorafs_writebuf::with_txn_lock(|scratch| {
+        let Some(info) = super::aurorafs_writebuf::snapshot_entry(port, path, scratch) else {
+            return true;
+        };
+        if super::aurorafs_writebuf::fill_uncached_pages(&info, scratch, disk).is_err() {
+            crate::log_warn!("aurora-fsync: 快照回退读失败 path={}，保留脏缓存", path_str);
+            return false;
+        }
+        match write_file_ex(disk, path_str, &scratch[..info.snap_size], info.disk_data_lba) {
+            WriteOutcome::Ok { data_lba, .. } => {
+                super::aurorafs_writebuf::complete_fsync(port, path, info.snap_seq, info.snap_size, data_lba);
+                crate::log_info!("aurora-fsync: 提交成功 path={} 字节={} data_lba={}", path_str, info.snap_size, data_lba);
+                true
+            }
+            _ => {
+                crate::log_warn!("aurora-fsync: COW 提交失败 path={}（保留脏缓存）", path_str);
+                false
+            }
+        }
+    })
+}
+
+/// 缓存无项时的游标盘读：若游标因外部 COW 提交世代过期，按路径重开最新代并把流校验器重算到当前偏移再读。
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+pub fn cursor_read_fresh(disk: &dyn Block, path: &str, c: &mut AuroraCursor, dst: &mut [u8]) -> Result<usize, super::vfs_ro::VfsError> {
+    match c.read_chunk(disk, dst) {
+        Ok(n) => Ok(n),
+        Err(_) => {
+            let AuroraOpened::File { cursor: mut fresh, .. } = open(disk, c.port, path)? else {
+                return Err(super::vfs_ro::VfsError::Aurora);
+            };
+            let target = c.position.min(fresh.size);
+            fresh.seek(disk, target)?;
+            let n = fresh.read_chunk(disk, dst)?;
+            fresh.revision = c.revision;
+            *c = fresh;
+            Ok(n)
+        }
+    }
+}
+
+// ===================== ADR-885（S1.2）：AuroraFS 命名空间 COW 事务入口 =====================
+
+#[cfg(feature = "aurorafs-rw")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NsError {
+    BadPath,
+    TooLong,
+    NotFound,
+    Exists,
+    IsDir,
+    TooLarge,
+    NoSpace,
+    Unsupported,
+    CrossDevice,
+    Io,
+}
+
+#[cfg(feature = "aurorafs-rw")]
+pub enum NsOp<'a> {
+    Mkdir(&'a str),
+    Rename(&'a str, &'a str),
+    Unlink(&'a str),
+    Truncate(&'a str, u64),
+}
+
+#[cfg(feature = "aurorafs-rw")]
+fn map_exec_err<E>(e: host_aurorafs::write::ExecError<E>) -> NsError {
+    use host_aurorafs::write::{ExecError, WriteError};
+    match e {
+        ExecError::Check(WriteError::AlreadyExists) => NsError::Exists,
+        ExecError::Check(WriteError::NotFound) | ExecError::Check(WriteError::NoParent) => NsError::NotFound,
+        ExecError::Check(WriteError::BadPath(_)) | ExecError::Check(WriteError::InodeMismatch) => NsError::BadPath,
+        ExecError::Check(WriteError::TooLarge) => NsError::TooLarge,
+        ExecError::Check(WriteError::NoSpace)
+        | ExecError::AllocData
+        | ExecError::AllocInode
+        | ExecError::AllocManifest => NsError::NoSpace,
+        _ => NsError::Io,
+    }
+}
+
+/// 在已恢复的当前事务根上执行一个命名空间 COW 事务（内部含 `publish_data_object_transaction` 与 flush）。
+/// 调用方负责在外层用 `with_txn_lock` 串行化并发事务。
+#[cfg(feature = "aurorafs-rw")]
+fn err_tag<E>(e: &host_aurorafs::write::ExecError<E>) -> &'static str {
+    use host_aurorafs::write::ExecError;
+    match e {
+        ExecError::BTreeOpen => "BTreeOpen",
+        ExecError::BTreeInsert(_) => "BTreeInsert",
+        ExecError::Store(_) => "Store",
+        ExecError::ManifestWrite => "ManifestWrite",
+        ExecError::Publish => "Publish",
+        ExecError::AllocData | ExecError::AllocInode | ExecError::AllocManifest => "Alloc",
+        ExecError::Check(_) => "Check",
+        _ => "Other",
+    }
+}
+
+fn log_map_err<E>(e: host_aurorafs::write::ExecError<E>) -> NsError {
+    let nse = map_exec_err_val(&e);
+    fn map_exec_err_val<E2>(e: &host_aurorafs::write::ExecError<E2>) -> NsError { match e { host_aurorafs::write::ExecError::Check(we) => map_we(we), host_aurorafs::write::ExecError::AllocData | host_aurorafs::write::ExecError::AllocInode | host_aurorafs::write::ExecError::AllocManifest => NsError::NoSpace, _ => NsError::Io } }
+    fn map_we(we: &host_aurorafs::write::WriteError) -> NsError { match we { host_aurorafs::write::WriteError::AlreadyExists => NsError::Exists, host_aurorafs::write::WriteError::NotFound | host_aurorafs::write::WriteError::NoParent => NsError::NotFound, host_aurorafs::write::WriteError::BadPath(_) | host_aurorafs::write::WriteError::InodeMismatch => NsError::BadPath, host_aurorafs::write::WriteError::TooLarge => NsError::TooLarge, host_aurorafs::write::WriteError::NoSpace => NsError::NoSpace } }
+    if nse != NsError::NotFound {
+        crate::log_warn!("aurora-ns: 事务错误 tag={} => {:?}", err_tag(&e), nse);
+    }
+    nse
+}
+
+pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
+    let store = aurora_store_rw(disk).map_err(|_| NsError::Io)?;
+    let mut txn = host_aurorafs::read_transaction(&store).map_err(|_| NsError::Io)?;
+    let manifest_lba = txn.root.superblock.root_lba + 1;
+    let manifest = {
+        let mut bytes = [0u8; host_aurorafs::SLOT_BYTES];
+        store.read_data(manifest_lba, &mut bytes).map_err(|_| NsError::Io)?;
+        host_aurorafs::namespace::decode_manifest(&bytes).map_err(|_| NsError::Io)?
+    };
+    let mut root = manifest.btree_root_lba;
+    let mut allocator = CowNodeAllocator::<ALLOC_BLOCKS>::new();
+    allocator.restore_record(txn.allocator).map_err(|_| NsError::Io)?;
+    let lookup_root = txn.root.superblock.root_lba;
+    let lookup_gen = txn.root.superblock.root_generation;
+    let ns = host_aurorafs::namespace::Namespace::mount(&store, lookup_root, lookup_gen).map_err(|_| NsError::Io)?;
+    let record_after = host_aurorafs::btree::NodeAllocator::record(&allocator).unwrap_or(txn.allocator);
+    let entry_count = manifest.entry_count;
+    let tx_gen = txn.root.superblock.generation;
+
+    match op {
+        NsOp::Mkdir(path) => {
+            if path.len() > host_aurorafs::namespace::PATH_CAPACITY {
+                return Err(NsError::TooLong);
+            }
+            host_aurorafs::write::execute_mkdir(
+                &store, &mut allocator, &mut root, &mut txn, path.as_bytes(),
+                tx_gen, record_after, entry_count,
+                |q| {
+                    if q == b"/" {
+                        Some(host_aurorafs::namespace::InodeRecord {
+                            kind: host_aurorafs::namespace::EntryKind::Dir,
+                            path: {
+                                let mut p = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
+                                p[0] = b'/';
+                                p
+                            },
+                            path_len: 1,
+                            data_lba: 0,
+                            size_bytes: 0,
+                        })
+                    } else {
+                        ns.lookup(q).ok().flatten()
+                    }
+                },
+            )
+            .map(|r| {
+                crate::log_info!("aurora-ns: mkdir ok path={} inode_lba={}", path, r.inode_lba);
+                0u64
+            })
+            .map_err(log_map_err)
+        }
+        NsOp::Unlink(path) => {
+            if path.len() > host_aurorafs::namespace::PATH_CAPACITY {
+                return Err(NsError::TooLong);
+            }
+            let exists = ns.lookup(path.as_bytes()).ok().flatten().is_some();
+            if !exists {
+                return Err(NsError::NotFound);
+            }
+            host_aurorafs::write::execute_unlink(
+                &store, &mut allocator, &mut root, &mut txn, path.as_bytes(),
+                tx_gen, record_after, entry_count,
+            )
+            .map(|_| 0u64)
+            .map_err(log_map_err)
+        }
+        NsOp::Rename(old, new) => {
+            if old.len() > host_aurorafs::namespace::PATH_CAPACITY || new.len() > host_aurorafs::namespace::PATH_CAPACITY {
+                return Err(NsError::TooLong);
+            }
+            // 防目录成环：禁止把目录改名为自身或其后代子路径
+            if old != "/" && new.starts_with(old) && new.as_bytes().get(old.len()) == Some(&b'/') {
+                return Err(NsError::BadPath);
+            }
+            let Some((src_inode_lba, _)) = ns.lookup_at(old.as_bytes()).ok().flatten() else {
+                return Err(NsError::NotFound);
+            };
+            if ns.lookup(new.as_bytes()).ok().flatten().is_some() {
+                return Err(NsError::Exists);
+            }
+            host_aurorafs::write::execute_rename(
+                &store, &mut allocator, &mut root, &mut txn, old.as_bytes(), new.as_bytes(),
+                src_inode_lba, tx_gen, record_after, entry_count,
+            )
+            .map(|_| 0u64)
+            .map_err(log_map_err)
+        }
+        NsOp::Truncate(path, len) => {
+            if path.len() > host_aurorafs::namespace::PATH_CAPACITY {
+                return Err(NsError::TooLong);
+            }
+            let Some(inode) = ns.lookup(path.as_bytes()).ok().flatten() else {
+                return Err(NsError::NotFound);
+            };
+            if inode.kind != host_aurorafs::namespace::EntryKind::File {
+                return Err(NsError::IsDir);
+            }
+            host_aurorafs::write::execute_truncate(
+                &store, &mut allocator, &mut root, &mut txn, path.as_bytes(),
+                len, inode.size_bytes, tx_gen, record_after, entry_count,
+            )
+            .map(|r| r.new_len)
+            .map_err(log_map_err)
+        }
+    }
 }

@@ -417,9 +417,15 @@ where
             }
             Step::AllocManifest => {
                 // **manifest 也要 COW**：新清单写到新块，旧清单原样留着。
+                // **必须 `allocate_run(2)`**：stage_data_object 把 manifest 当数据对象写，
+                // 占 `manifest_lba`（AURORAD 头）与 `manifest_lba + 1`（AURORAN 清单）两个扇区。
+                // 只 allocate() 一块不会让新 root 立即坏（新 root 已换指向新 manifest），
+                // 但 `manifest_lba + 1` 仍是空闲位，会被下一轮数据头/payload 覆盖 ——
+                // 凡持有旧代 root 的读者（快照 / 已打开旧根句柄）再挂载旧 manifest 就报 Magic。
+                // （宿主快照回读测试 + `allocate()` 变异证红。）
                 // 这样 superblock 一换，读者看到的是「旧 manifest + 旧树」或
                 // 「新 manifest + 新树」，不会看到「新 manifest + 旧树」这种半成品。
-                manifest_lba = allocator.allocate().map_err(|_| ExecError::AllocManifest)?;
+                manifest_lba = allocator.allocate_run(2).map_err(|_| ExecError::AllocManifest)?;
             }
             Step::WriteManifest => {
                 // **这一步只编码，不落盘。** 落盘交给 `PublishRoot` 的
@@ -471,6 +477,8 @@ where
                 // 而 `record()` 给的是 `self.active`（上一次分配写完的槽）。
                 // QEMU 里因此报「记录槽未换边」。
                 let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+                let target_slot = match txn.root.slot { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+                record.slot = target_slot;
                 // **根世代必须等于数据头的世代**，否则 `open` 的 `header.generation != root_generation` 会拒。
                 // 数据头在 `WriteData` 里固定成 `pinned_generation`，这里跟上它。
                 if pinned_generation != 0 {
@@ -599,7 +607,7 @@ where
     steps += 1;
 
     // ---- ③ AllocManifest
-    let manifest_lba = allocator.allocate().map_err(|_| ExecError::AllocManifest)?;
+    let manifest_lba = allocator.allocate_run(2).map_err(|_| ExecError::AllocManifest)?;
     steps += 1;
 
     // ---- ④ Publish：复用既有发布（与 `execute` 的 `PublishRoot` 同一套）
@@ -618,7 +626,9 @@ where
     // 第一版把调用方的 `generation` 覆写进 `record.generation`，于是发布被拒（`Publish`）——
     // 因为 `publish_data_object_transaction` 要求「数据头世代 == record 世代 == root_generation」，
     // 而数据头是由 `stage_data_object` 用 record 的世代写的。两边都取 record，才自洽。
-    let record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let target_slot = match txn.root.slot { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    record.slot = target_slot;
     let _ = generation;
     let next = crate::Superblock {
         feature_flags: txn.root.superblock.feature_flags,
@@ -758,7 +768,7 @@ where
     steps += 1;
 
     // ---- ④ AllocManifest + Publish（与 `execute_unlink` 同形）
-    let manifest_lba = allocator.allocate().map_err(|_| ExecError::AllocManifest)?;
+    let manifest_lba = allocator.allocate_run(2).map_err(|_| ExecError::AllocManifest)?;
     // **不在这里 `steps += 1`**：ADR-402 把 `AllocManifest` 与 `Publish` 记成同一步（④），
     // 因为它们同属「换一代」这一件事。分开数会让 R2 读到 5 而不是 4。
     let manifest = crate::namespace::RootManifest {
@@ -767,7 +777,9 @@ where
     };
     let manifest_payload = crate::namespace::encode_manifest(&manifest)
         .map_err(|_| ExecError::ManifestWrite)?;
-    let record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let target_slot = match txn.root.slot { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    record.slot = target_slot;
     let _ = generation;
     let next = crate::Superblock {
         feature_flags: txn.root.superblock.feature_flags,
@@ -791,6 +803,122 @@ where
     steps += 1;
 
     Ok(Renamed { steps_done: steps, inode_lba: src_inode })
+}
+
+/// **ADR-885**：`mkdir` 事务的结果。
+#[derive(Debug)]
+pub struct CreatedDir {
+    /// 走了几步（4：打开并校验 → 分配写 inode 与插树 → 分配 manifest → 发布）。
+    pub steps_done: usize,
+    /// 新建目录 inode 扇区的 LBA。
+    pub inode_lba: u64,
+}
+
+/// **ADR-885**：执行一次 `mkdir` COW 事务（分配目录 inode 元数据扇区，插入 B+ 树新键，发布新根）。
+///
+/// - 路径必须过 `validate_path`（由 `path_hash` 统一校验），且不能是 `/`；
+/// - 父路径必须存在且为 `EntryKind::Dir`；
+/// - 目标已存在（含墓碑之外的真实条目）返回 `AlreadyExists`，不静默覆盖；
+/// - 目录 inode 满足格式不变量：`data_lba = 0`、`size_bytes = 0`（`namespace.rs:194`）；
+/// - 插入的是非墓碑新键，B 树键格数 +1，因此 `manifest.entry_count = entry_count + 1`。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_mkdir<S, A>(
+    store: &S,
+    allocator: &mut A,
+    root: &mut u64,
+    txn: &mut crate::TransactionSelection,
+    path: &[u8],
+    _generation: u64,
+    alloc_record: crate::alloc::AllocatorRecord,
+    entry_count: u64,
+    lookup: impl Fn(&[u8]) -> Option<InodeRecord>,
+) -> Result<CreatedDir, ExecError<S::Error>>
+where
+    S: crate::DataStore,
+    A: NodeAllocator,
+{
+    let key = path_hash(path).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+    if path == b"/" {
+        return Err(ExecError::Check(WriteError::AlreadyExists));
+    }
+    let slash = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    let parent: &[u8] = if slash == 0 { &path[..1] } else { &path[..slash] };
+    match lookup(parent) {
+        None => return Err(ExecError::Check(WriteError::NoParent)),
+        Some(pi) if pi.kind != EntryKind::Dir => {
+            return Err(ExecError::Check(WriteError::BadPath(
+                crate::namespace::PathError::Invalid,
+            )));
+        }
+        Some(_) => {}
+    }
+    if lookup(path).is_some() {
+        return Err(ExecError::Check(WriteError::AlreadyExists));
+    }
+    if *root == 0 {
+        return Err(ExecError::Check(WriteError::NoParent));
+    }
+
+    // 注意：BTree::open 会持有 allocator 的可变借用，因此 inode 扇区必须在开 B 树之前分配。
+    let inode_lba = allocator.allocate().map_err(|_| ExecError::AllocInode)?;
+    let mut steps = 0usize;
+    let mut inode_path = [0u8; PATH_FIELD_BYTES];
+    inode_path[..path.len()].copy_from_slice(path);
+    let inode = InodeRecord {
+        kind: EntryKind::Dir,
+        path: inode_path,
+        path_len: path.len() as u16,
+        data_lba: 0,
+        size_bytes: 0,
+    };
+    let inode_slot = encode_inode(&inode).map_err(|_| ExecError::AllocInode)?;
+    store.write_data(inode_lba, &inode_slot).map_err(ExecError::Store)?;
+    let mut bt = BTree::open(store, allocator, *root).map_err(|_| ExecError::BTreeOpen)?;
+    steps += 1;
+    bt.insert(key, inode_lba)
+        .map_err(|e| ExecError::BTreeInsert(match e {
+            crate::btree::BTreeError::Format(_) => "格式",
+            crate::btree::BTreeError::Store(_) => "存储",
+            crate::btree::BTreeError::Allocate(_) => "分配",
+        }))?;
+    *root = bt.root();
+    steps += 1;
+
+    let manifest_lba = allocator.allocate_run(2).map_err(|_| ExecError::AllocManifest)?;
+    let manifest = crate::namespace::RootManifest {
+        btree_root_lba: *root,
+        entry_count: entry_count + 1,
+    };
+    let manifest_payload = crate::namespace::encode_manifest(&manifest)
+        .map_err(|_| ExecError::ManifestWrite)?;
+    // 发布记录的目标槽必须由当前 superblock 槽的对面显式决定，不能依赖 record_for_publish() 的「active 对面」：
+    // 目录无文件数据分配（比 execute 少一次 AllocData），换边次数奇偶会翻转，使 record_for_publish() 误给出原槽。
+    // 位图与 generation 取分配器最新快照，slot 显式钉到发布目标槽（每次事务开头都会 restore_record，不依赖内存 active 连续）。
+    let target_slot = match txn.root.slot { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    record.slot = target_slot;
+    let next = crate::Superblock {
+        feature_flags: txn.root.superblock.feature_flags,
+        generation: txn.root.superblock.generation + 1,
+        root_lba: manifest_lba,
+        root_generation: record.generation,
+        snapshot_id: txn.root.superblock.snapshot_id,
+        snapshot_parent: txn.root.superblock.snapshot_parent,
+    };
+    let next_txn = crate::publish_data_object_transaction(
+        store,
+        txn,
+        manifest_lba,
+        manifest_payload.len() as u32,
+        &manifest_payload,
+        &next,
+        &record,
+    )
+    .map_err(|_| ExecError::Publish)?;
+    *txn = next_txn;
+    steps += 1;
+
+    Ok(CreatedDir { steps_done: steps, inode_lba })
 }
 
 /// **ADR-402**：`execute_truncate` 的结果。
@@ -862,7 +990,7 @@ where
     steps += 1;
 
     // ---- ③ AllocManifest（树没变，但 superblock 必须换一代：inode 改了）
-    let manifest_lba = allocator.allocate().map_err(|_| ExecError::AllocManifest)?;
+    let manifest_lba = allocator.allocate_run(2).map_err(|_| ExecError::AllocManifest)?;
     steps += 1;
 
     // ---- ④ Publish
@@ -872,7 +1000,9 @@ where
     };
     let manifest_payload = crate::namespace::encode_manifest(&manifest)
         .map_err(|_| ExecError::ManifestWrite)?;
-    let record = allocator.record_for_publish().unwrap_or(alloc_record);
+    let target_slot = match txn.root.slot { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    record.slot = target_slot;
     let _ = generation;
     let next = crate::Superblock {
         feature_flags: txn.root.superblock.feature_flags,
@@ -1073,6 +1203,198 @@ mod exec_tests {
 
     fn root_dir() -> InodeRecord {
         InodeRecord { kind: EntryKind::Dir, path: [0u8; PATH_FIELD_BYTES], path_len: 1, data_lba: 0, size_bytes: 0 }
+    }
+
+    #[test]
+    fn mkdir_writes_dir_inode_inserts_key_and_publishes() {
+        use crate::BlockData;
+        let disk = MemDisk::new();
+        let mut alloc_m = SeqAlloc { next: 2, limit: 32 };
+        let mut root_m = 0u64;
+        let mut txn_m = initial_txn();
+        let slash_root = InodeRecord { kind: EntryKind::Dir, path: {
+            let mut p = [0u8; PATH_FIELD_BYTES]; p[0] = b'/'; p
+        }, path_len: 1, data_lba: 0, size_bytes: 0 };
+        let wreq_s = WriteRequest { path: b"/seed", data: b"s", expect_inode: 0 };
+        let rec_seed = rec_for(&txn_m);
+        execute(&disk, &mut alloc_m, &mut root_m, &mut txn_m, &wreq_s, |p| {
+            if p == b"/" { Some(slash_root) } else { None }
+        }, 1, rec_seed).expect("seed /seed");
+        let count_before = 1u64;
+        let rec_mk = rec_for(&txn_m);
+
+        let out = execute_mkdir(
+            &disk, &mut alloc_m, &mut root_m, &mut txn_m, b"/sub", 1,
+            rec_mk, count_before,
+            |p| if p == b"/" { Some(slash_root) } else { None },
+        ).expect("mkdir /sub succeeds");
+        assert!(out.steps_done >= 3);
+        let mut buf = [0u8; SLOT_BYTES];
+        disk.read_data(out.inode_lba, &mut buf).unwrap();
+        let decoded = crate::namespace::decode_inode(&buf).unwrap();
+        assert_eq!(decoded.kind, EntryKind::Dir);
+        assert_eq!(decoded.data_lba, 0);
+        assert_eq!(decoded.size_bytes, 0);
+        assert_eq!(decoded.path[..decoded.path_len as usize], *b"/sub");
+    }
+
+    #[test]
+    fn mkdir_rejects_existing_missing_parent_and_nondir_parent() {
+        let disk = MemDisk::new();
+        let mut alloc = SeqAlloc { next: 2, limit: 32 };
+        let mut root_m = 0u64;
+        let mut txn_m = initial_txn();
+        let slash_root = InodeRecord { kind: EntryKind::Dir, path: {
+            let mut p = [0u8; PATH_FIELD_BYTES]; p[0] = b'/'; p
+        }, path_len: 1, data_lba: 0, size_bytes: 0 };
+        let wreq_s = WriteRequest { path: b"/seed", data: b"s", expect_inode: 0 };
+        let rec_seed = rec_for(&txn_m);
+        execute(&disk, &mut alloc, &mut root_m, &mut txn_m, &wreq_s, |p| {
+            if p == b"/" { Some(slash_root) } else { None }
+        }, 1, rec_seed).expect("seed /seed");
+        let rec = rec_for(&txn_m);
+        let file_inode = InodeRecord { kind: EntryKind::File, path: [0u8; PATH_FIELD_BYTES], path_len: 5, data_lba: 20, size_bytes: 4 };
+
+        let e1 = execute_mkdir(&disk, &mut alloc, &mut root_m, &mut txn_m, b"/seed", 1, rec, 1, |p| {
+            if p == b"/" { Some(slash_root) } else if p == b"/seed" { Some(file_inode) } else { None }
+        });
+        assert!(matches!(e1, Err(ExecError::Check(WriteError::AlreadyExists))));
+        let e2 = execute_mkdir(&disk, &mut alloc, &mut root_m, &mut txn_m, b"/no/such", 1, rec, 1, |p| {
+            if p == b"/" { Some(slash_root) } else { None }
+        });
+        assert!(matches!(e2, Err(ExecError::Check(WriteError::NoParent))));
+        let e3 = execute_mkdir(&disk, &mut alloc, &mut root_m, &mut txn_m, b"/seed/sub", 1, rec, 1, |p| {
+            if p == b"/" { Some(slash_root) } else if p == b"/seed" { Some(file_inode) } else { None }
+        });
+        assert!(matches!(e3, Err(ExecError::Check(WriteError::BadPath(_)))));
+        let e4 = execute_mkdir(&disk, &mut alloc, &mut root_m, &mut txn_m, b"relative", 1, rec, 1, |p| {
+            if p == b"/" { Some(slash_root) } else { None }
+        });
+        assert!(matches!(e4, Err(ExecError::Check(WriteError::BadPath(_)))));
+    }
+
+    #[test]
+    fn manifest_payload_sector_never_reallocated_across_writes() {
+        use crate::BlockData;
+        // 真实线性数据区 + 独立 A/B 超块槽与 A/B 记录槽（不用 MemDisk 的 lba % 16 回绕，避免大 LBA 覆盖清单）。
+        struct LinearDisk {
+            data: RefCell<[[u8; SLOT_BYTES]; 512]>,
+            slots: RefCell<[[u8; SLOT_BYTES]; 2]>,
+            records: RefCell<[[u8; SLOT_BYTES]; 2]>,
+        }
+        fn slot_i(s: crate::Slot) -> usize { match s { crate::Slot::A => 0, crate::Slot::B => 1 } }
+        impl BlockData for LinearDisk {
+            type Error = Never;
+            fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), Never> {
+                let src = self.data.borrow()[lba as usize];
+                let n = bytes.len().min(SLOT_BYTES);
+                bytes[..n].copy_from_slice(&src[..n]);
+                Ok(())
+            }
+            fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), Never> {
+                let n = bytes.len().min(SLOT_BYTES);
+                self.data.borrow_mut()[lba as usize][..n].copy_from_slice(&bytes[..n]);
+                Ok(())
+            }
+        }
+        impl Store for LinearDisk {
+            fn read_slot(&self, slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+                Ok(self.slots.borrow()[slot_i(slot)])
+            }
+            fn write_slot(&self, slot: crate::Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+                self.slots.borrow_mut()[slot_i(slot)].copy_from_slice(bytes);
+                Ok(())
+            }
+            fn flush(&self) -> Result<(), Never> { Ok(()) }
+        }
+        impl crate::RecordStore for LinearDisk {
+            fn read_record_slot(&self, slot: crate::Slot) -> Result<[u8; SLOT_BYTES], Never> {
+                Ok(self.records.borrow()[slot_i(slot)])
+            }
+            fn write_record_slot(&self, slot: crate::Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), Never> {
+                self.records.borrow_mut()[slot_i(slot)].copy_from_slice(bytes);
+                Ok(())
+            }
+        }
+        impl crate::DataStore for LinearDisk {}
+
+        let disk = LinearDisk {
+            data: RefCell::new([[0u8; SLOT_BYTES]; 512]),
+            slots: RefCell::new([[0u8; SLOT_BYTES]; 2]),
+            records: RefCell::new([[0u8; SLOT_BYTES]; 2]),
+        };
+        let disk: &LinearDisk = &disk;
+        // Start at LBA 32 so allocator records/slots never overlap test data.
+        struct CowNode(crate::alloc::CowAllocator<256>);
+        impl crate::btree::NodeAllocator for CowNode {
+            type Error = crate::alloc::AllocError;
+            fn allocate(&mut self) -> Result<u64, Self::Error> {
+                self.0.allocate(1).map(|a| u64::from(a.start))
+            }
+            fn allocate_run(&mut self, count: u64) -> Result<u64, Self::Error> {
+                self.0.allocate(count as u32).map(|a| u64::from(a.start))
+            }
+            fn record(&self) -> Option<crate::alloc::AllocatorRecord> { Some(self.0.record()) }
+            fn record_for_publish(&self) -> Option<crate::alloc::AllocatorRecord> { Some(self.0.record_for_publish()) }
+        }
+        let mut alloc = CowNode(crate::alloc::CowAllocator::new());
+        let mut root = 0u64;
+        let mut txn = initial_txn();
+        let slash_root = InodeRecord { kind: EntryKind::Dir, path: {
+            let mut p = [0u8; PATH_FIELD_BYTES]; p[0] = b'/'; p
+        }, path_len: 1, data_lba: 0, size_bytes: 0 };
+
+        let paths: [&[u8]; 6] = [b"/m1", b"/m2", b"/m3", b"/m4", b"/m5", b"/m6"];
+        let mut written_cnt = 0usize;
+        let mut first_root: Option<(u64, u64)> = None;
+        for idx in 0..paths.len() {
+            let path = paths[idx];
+            let mut data = [0u8; 120];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = (i as u8) ^ (0x31 + idx as u8);
+            }
+            let req = WriteRequest { path, data: &data, expect_inode: 0 };
+            let mut rec = alloc.0.record_for_publish();
+            rec.slot = match txn.root.slot { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
+            execute(disk, &mut alloc, &mut root, &mut txn, &req, |p| {
+                if p == b"/" { Some(slash_root) } else { None }
+            }, 1, rec).unwrap_or_else(|e| panic!("execute write {} failed: {:?}", idx, e));
+            written_cnt += 1;
+
+            let sb = txn.root.superblock.clone();
+            if first_root.is_none() { first_root = Some((sb.root_lba, sb.root_generation)); }
+            let ns = crate::namespace::Namespace::mount(disk, sb.root_lba, sb.root_generation)
+                .expect("Namespace::mount ok after every generation (manifest sector intact)");
+            for k in 0..written_cnt {
+                let wp = paths[k];
+                match ns.lookup_at(wp) {
+                    Ok(Some((_ilba, ino))) => {
+                        assert_eq!(ino.size_bytes as usize, 120, "size for entry {}", k);
+                        let mut sec = [0u8; SLOT_BYTES];
+                        disk.read_data(ino.data_lba + 1, &mut sec).unwrap();
+                        for (i, b) in sec[..120].iter().enumerate() {
+                            assert_eq!(*b, (i as u8) ^ (0x31 + k as u8), "payload for entry {} byte {}", k, i);
+                        }
+                    }
+                    Ok(None) => panic!("missing entry {} path {:?}", k, core::str::from_utf8(wp)),
+                    Err(e) => panic!("lookup_at err for entry {} path {:?}: {:?}", k, core::str::from_utf8(wp), e),
+                }
+            }
+        }
+        let (old_lba, old_gen) = first_root.expect("captured gen-1 root");
+        let snap_ns = crate::namespace::Namespace::mount(disk, old_lba, old_gen)
+            .expect("old generation-1 manifest must stay intact (snapshot root)");
+        match snap_ns.lookup_at(b"/m1") {
+            Ok(Some((_ilba, ino))) => {
+                assert_eq!(ino.size_bytes as usize, 120, "snapshot /m1 size");
+                let mut sec = [0u8; SLOT_BYTES];
+                disk.read_data(ino.data_lba + 1, &mut sec).unwrap();
+                for (i, b) in sec[..120].iter().enumerate() {
+                    assert_eq!(*b, (i as u8) ^ 0x31, "snapshot /m1 payload byte {}", i);
+                }
+            }
+            other => panic!("snapshot /m1 missing or err: {:?}", other.is_ok()),
+        }
     }
 
     #[test]

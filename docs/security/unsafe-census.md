@@ -39,7 +39,7 @@
 > 对账：678+2+4=684、U2 166+2=168、U6 51+4=55。
 
 > **2026-12-27（ADR-879 阶段 C C10：Core ELF64 生成与 HHDM 页读）**：`arch/x86_64/fpu` +1 U1（`save_fx` 的 `fxsave` asm）、+1 U2（`restore_fx`/`save_fx` 的暂存区指针读写）；`memory/mm` +2 U1（两处 `aspace_cr3_read` 读真 CR3）、+3 U2（`user_pages_walk` 与 `read_user_page` 页表项只读解引用及 HHDM 整页拷贝）；总计 684 → 691（U1 148 → 151、U2 168 → 172）。
-总计 714 处。U1 160 · U2 173 · U3 2 · U4 77 · U5 247 · U6 55
+总计 713 处。U1 160 · U2 172 · U3 2 · U4 77 · U5 247 · U6 55
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -287,13 +287,6 @@ ADR-766：`RawArray` 两处（444/453）的裸指针来自句柄表页块的槽/
 （662/706）只在第一次分配时由单线程（启动或持 34 安装前）调用，清零整块并原地写入 `IrqSpinLock<Table>`，
 指针来源为 `alloc_handle_slots` 返回的 HHDM 连续页；`table_at`（732）只接受 34 锁内读到的非零指针，
 其生命周期由 `release_proc_table` 在 34 锁内 `swap(0)` 后、等待持有 35 的读者退出再归还页块来保证。
-
-### filesystem/aurorafs
-
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U2 | 969 | `unsafe { &mut *core::ptr::addr_of_mut!(BUF) }` （ADR-403 提交静态区）|
-
 
 ### user/auicalc
 

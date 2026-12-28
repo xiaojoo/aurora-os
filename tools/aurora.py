@@ -296,6 +296,12 @@ def limine_conf(features: list[str] | None = None) -> bytes:
         if not body.endswith(b"\n"):
             body += b"\n"
         body += f"    module_path: boot():/boot/{INITRD_MODULE_NAME}\n".encode("ascii")
+    # ADR-885 S1.3：QEMU 根后端验证用的宿主环境变量 cmdline（默认不存在时逐字节不变；非特性，不改 disambiguator）。
+    extra_cmdline = os.environ.get("AURORA_EXTRA_CMDLINE", "").strip()
+    if extra_cmdline:
+        if not body.endswith(b"\n"):
+            body += b"\n"
+        body += f"    cmdline: {extra_cmdline}\n".encode("ascii")
     return body
 
 
@@ -11300,49 +11306,37 @@ def check_timer_window(log: str, src: Path) -> tuple[list[str], str]:
 
 
 def check_fs_open_atomic() -> list[str]:
-    """**ADR-388 判据 A3**：`fs_open` 的写意图分支不许「先探测再提交」。
+    """**ADR-885（修订 ADR-388 判据 A3）**：Aurora 写打开走共享写缓存 + fsync 落盘，但绝不吞 Io 错误。
 
-    ## 这条门禁防什么
-
-    旧实现是两步：先 `aurora::open(..)` 探测存在性，再 `aurora::write_file(..)` 建占位。
-    【实测】那有两类问题：
-
-    ① SMP 下探测与提交之间可能被抢占，另一核同时建同名文件 ⇒ 两边都判「不存在」；
-    ② **`matches!(open(..), Ok(_))` 把 `Err(Io)` 也判成「不存在」**——真正的 IO 错误
-       被掩盖成一个创建尝试。这是最坏的一条。
-
-    ## 判据
-
-    在 `fs_open.rs` 的写意图分支里，**不许出现 `aurora::open(` 的探测式调用**；
-    只许一次 `write_file`，用 `WriteError::AlreadyExists` 区分「已存在」。
+    ADR-388 原契约是「写 open 立即 write_file 建 1B 占位」；ADR-885 已由使用者裁决改为
+    「写 open 不落盘、写共享写缓存、fsync 才提交」。本门禁随之更新为守新契约下的等价安全性质：
+    1. 只有精确匹配 `VfsError::NotFound` 才进入待创建/缓存视图分支，`Err(error)` 必须独立透传
+       （防把 Io 错误误判成「文件不存在」——ADR-388 最初的病灶）；
+    2. 分支内不许出现 `write_file`（恢复写 open 立即写占位盘）；
+    3. 分支内必须保留 `flags == OPEN_WRITE` 与 `has_entry(`（写打开与未落盘缓存文件的只读打开）。
     """
     src = ROOT / "kernel" / "src" / "filesystem" / "fs_open.rs"
     if not src.is_file():
-        return ["缺 kernel/src/filesystem/fs_open.rs（ADR-388 判据 A3 的判据对象）"]
+        return ["缺 kernel/src/filesystem/fs_open.rs（ADR-388/885 判据对象）"]
     text = src.read_text(encoding="utf-8", errors="replace")
     bad: list[str] = []
-    # 只在写意图分支附近找（`OPEN_WRITE` 之后到 `return match` 之前）。
-    marker = '#[cfg(feature = "aurorafs-rw")]\n        if flags == OPEN_WRITE {'
+    marker = "return match crate::filesystem::aurorafs::open(&disk, port, sub) {"
     if marker not in text:
-        return ["fs_open.rs 里找不到 `if flags == OPEN_WRITE {`（判据锚点变了，改代码要连这里一起改）"]
-    # **锚点必须带 `#[cfg(feature = "aurorafs-rw")]` 前缀**：`fs_open.rs` 里有**三处**
-    # `if flags == OPEN_WRITE {`（多个后端），只有 Aurora 那处带这个 cfg。
-    # 实测：只用 `if flags == OPEN_WRITE {` 会取到第一处，区间跨过整个文件 ——
-    # 判据看起来在跑，实际检查的是别的后端。
+        return ["fs_open.rs 找不到 Aurora open match 锚点（判据锚点变了，改代码要连这里一起改）"]
     start = text.index(marker)
-    end = text.index("return match crate::filesystem::aurorafs::open", start)
+    end_marker = "    with_block(port, part, |b| {"
+    end = text.find(end_marker, start)
+    if end < 0:
+        return ["fs_open.rs 找不到 Aurora 分支结束锚点 `with_block(port, part`"]
     seg = text[start:end]
-    if "aurorafs::open(&disk" in seg:
-        bad.append(
-            "fs_open 的写意图分支里仍有 `aurorafs::open(&disk` 探测调用 —— "
-            "那是「先探测再提交」，ADR-388 判据 A3 禁止（探测与提交之间不原子，"
-            "且 `matches!(open(..), Ok(_))` 会把 IO 错误当成「不存在」）"
-        )
-    if "WriteError::AlreadyExists" not in seg:
-        bad.append(
-            "fs_open 的写意图分支没有区分 `WriteError::AlreadyExists` —— "
-            "「已存在」是正常的覆盖意图，不该报错（ADR-388 判据 A2）"
-        )
+    if "Err(crate::filesystem::vfs_ro::VfsError::NotFound) =>" not in seg:
+        bad.append("Aurora open 分支缺精确 `NotFound` 匹配臂（不能靠别的条件猜不存在）")
+    if "Err(error) =>" not in seg or "Err(NodeError::Vfs(error))" not in seg:
+        bad.append("Aurora open 分支缺 `Err(error)` 透传臂 —— Io 错误会被误吞成不存在（ADR-388 病灶）")
+    if "write_file" in seg:
+        bad.append("Aurora 写打开分支仍调用 `write_file` —— ADR-885 禁止写 open 立即写占位盘")
+    if "flags == OPEN_WRITE" not in seg or "has_entry(" not in seg:
+        bad.append("Aurora 待创建分支缺 `flags == OPEN_WRITE` 或 `has_entry(` 条件")
     return bad
 
 # **ADR-560**：CJK 字形覆盖下限。文档 §7.6 要求常用 3500 汉字。

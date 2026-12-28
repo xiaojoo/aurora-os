@@ -26,6 +26,8 @@ pub enum RootArgError {
     BadPartUuidFormat,
     /// `UUID` 的 8 位十六进制卷序列号格式不符。
     BadFatUuidFormat,
+    /// `rootfstype=` 的值不是受支持的 `aurorafs` 或 `fat`（含空值）。
+    BadRootFsType,
 }
 
 #[inline]
@@ -121,6 +123,138 @@ pub fn parse(cmdline: &[u8]) -> Result<RootSelector, RootArgError> {
 /// 解析 `w=` 可写卷选择器（ADR-884）：语法与规则同 `root=`（`PARTUUID=`/`UUID=`、后写覆盖前写、末次非法报 `Err`）。
 pub fn parse_w(cmdline: &[u8]) -> Result<RootSelector, RootArgError> {
     parse_prefixed(cmdline, b"w=")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootFsType {
+    Fat,
+    Aurora,
+}
+
+fn parse_root_fs_value(v: &[u8]) -> Result<RootFsType, RootArgError> {
+    match v {
+        b"fat" => Ok(RootFsType::Fat),
+        b"aurorafs" => Ok(RootFsType::Aurora),
+        _ => Err(RootArgError::BadRootFsType),
+    }
+}
+
+/// 解析 `rootfstype=`（ADR-885 S1.3）。规则同 `root=`：未出现 `Ok(None)`、后写覆盖前写、末次非法 `Err`。
+pub fn parse_root_fstype(cmdline: &[u8]) -> Result<Option<RootFsType>, RootArgError> {
+    let mut last: Option<Result<RootFsType, RootArgError>> = None;
+    let mut i = 0usize;
+    while i < cmdline.len() {
+        while i < cmdline.len() && cmdline[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < cmdline.len() && !cmdline[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let tok = &cmdline[start..i];
+        if let Some(rest) = tok.strip_prefix(b"rootfstype=") {
+            last = Some(parse_root_fs_value(rest));
+        }
+    }
+    match last {
+        None => Ok(None),
+        Some(r) => r.map(Some),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtJoinError {
+    BadPath,
+    TooLong,
+    TooManyComponents,
+}
+
+/// `*at` 路径拼接与归一化纯函数（不引入进程 cwd）：
+/// - `raw` 以 `/` 开头：忽略 `dir_base`（同 Linux）；
+/// - `raw` 相对且 `dir_base` 为 `Some`：拼 `dir_base + raw`（按斜杠衔接）；
+/// - `dir_base` 为 `None`（`AT_FDCWD`）时仅接受绝对 `raw`（无进程 cwd 概念，显式拒绝相对路径）。
+/// 归一化消除 `.`、重复 `/`，`..` 回退一级但绝不越过根 `/`；组件数上限 16。
+pub fn join_at_path(dir_base: Option<&[u8]>, raw: &[u8], out: &mut [u8]) -> Result<usize, AtJoinError> {
+    if raw.is_empty() {
+        return Err(AtJoinError::BadPath);
+    }
+    let mut full = [0u8; 512];
+    let flen = if raw[0] == b'/' {
+        if raw.len() > full.len() { return Err(AtJoinError::TooLong); }
+        full[..raw.len()].copy_from_slice(raw);
+        raw.len()
+    } else {
+        let base = dir_base.ok_or(AtJoinError::BadPath)?;
+        if base.is_empty() || base[0] != b'/' {
+            return Err(AtJoinError::BadPath);
+        }
+        let need_sep = base[base.len() - 1] != b'/';
+        let total = base.len() + if need_sep { 1 } else { 0 } + raw.len();
+        if total > full.len() {
+            return Err(AtJoinError::TooLong);
+        }
+        full[..base.len()].copy_from_slice(base);
+        let mut p = base.len();
+        if need_sep {
+            full[p] = b'/';
+            p += 1;
+        }
+        full[p..p + raw.len()].copy_from_slice(raw);
+        p + raw.len()
+    };
+    if !full[..flen].iter().all(|b| (0x21..=0x7e).contains(b)) {
+        return Err(AtJoinError::BadPath);
+    }
+
+    let mut stack_lens = [0usize; 16];
+    let mut stack_n = 0usize;
+    let mut wpos = 1usize;
+    if out.is_empty() {
+        return Err(AtJoinError::TooLong);
+    }
+    out[0] = b'/';
+    let mut i = 1usize;
+    while i < flen {
+        while i < flen && full[i] == b'/' {
+            i += 1;
+        }
+        if i >= flen {
+            break;
+        }
+        let start = i;
+        while i < flen && full[i] != b'/' {
+            i += 1;
+        }
+        let seg = &full[start..i];
+        if seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            if stack_n > 0 {
+                stack_n -= 1;
+                wpos = stack_lens[stack_n];
+            }
+            continue;
+        }
+        if stack_n >= 16 {
+            return Err(AtJoinError::TooManyComponents);
+        }
+        stack_lens[stack_n] = wpos;
+        stack_n += 1;
+        if stack_n > 1 {
+            if wpos >= out.len() {
+                return Err(AtJoinError::TooLong);
+            }
+            out[wpos] = b'/';
+            wpos += 1;
+        }
+        if wpos + seg.len() > out.len() {
+            return Err(AtJoinError::TooLong);
+        }
+        out[wpos..wpos + seg.len()].copy_from_slice(seg);
+        wpos += seg.len();
+    }
+    Ok(wpos)
 }
 
 /// 闭区间相交判定（ADR-884）。空区间（`last < first`）与任何区间都不相交。

@@ -434,7 +434,7 @@ U5 = 9
 # total 676→678、U2 164→166。
 # 2026-12-27 ADR-867：memory/heap +U2 2（大对象同页数自由表读/写）；ktests/memory/heap +U6 4
 # （大对象 ktest 写入、回读与两次释放）；total 678→684、U2 166→168、U6 51→55。
-total = 714
+total = 713
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -493,7 +493,7 @@ U1 = 160
 # 2026-12-26 ADR-861：dyntable +U2 1（BootSlice::as_mut_slice）；U2 162→163。
 # 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get）；U2 163→164。
 # 2026-12-26 ADR-864：memory/mm +U2 2（per-CPU 缓存位的置位/读取）；U2 164→166。
-U2 = 173
+U2 = 172
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -602,33 +602,6 @@ U2 = 3
 
 [modules."diag/crash"]
 U6 = 2
-
-[modules."filesystem/aurorafs"]
-# **ADR-403**：提交用的静态操作区 `commit_scratch()`。
-#
-# 指针来源：`core::ptr::addr_of_mut!` 取的是本文件 `static mut BUF` 的地址，不来自外部。
-# 地址范围：`MAX_CHAIN_SLOTS * BUF_BYTES` = 65536 字节，编译期常量，不越界。
-# 对齐：`[u8; N]` 只需 1 字节对齐，无对齐要求。
-# 生命周期：`'static`；只在 `commit_write_buffer` 里使用，用完即弃（不缓存指针）。
-# 并发规则：写提交在 `close` 路径上，单核串行；没有第二个写者同时进这个函数。
-# 上下文约束：进程上下文（`close` syscall），不在中断里。
-# 由谁保证不变量：调用方 `commit_write_buffer` 是唯一入口；`release` 之后不持有指针。
-U2 = 1
-
-# `filesystem/block_io` 于 2026-12-14 清零（ADR-760 第四片）：两个批量池合并进
-# `IrqSpinLock<BlockQueues>`（仍是那一把 `RANK_BLOCK` 锁，粒度与语义不变），U4 14 → 0。
-
-# `filesystem/block_notify` 于 2026-12-14 清零（账本 `State` 放进 `IrqSpinLock<State>`，
-# U4 2 → 0），登记随之删除。它是方案 1（数据放进锁里）的第一个样板。
-
-# ADR-760 第二十三片：`filesystem/initramfs` 已清零（`static mut ROOT` → `Once<Initramfs>`），
-# 整段登记删除。ADR-337 那条"单写者启动期状态"的论证搬进了源代码的 `Once` 文档里，
-# 不再需要在这里重复一遍。
-
-
-# `filesystem/vfs_ro` 于 2026-12-14 清零（ADR-760 第二片）：dentry / inode / superblock / 页缓存
-# 四张表分别放进 `IrqSpinLock<{DentryTable,InodeTable,SbTable,PageCache}>`，U4 30 → 0。
-# 四把锁原本就在（DENTRY_LOCK / INODE_LOCK / SB_LOCK / CACHE_LOCK），等级与关中断一字未动。
 
 [modules."ktests/storage/vfs_ro"]
 U6 = 5

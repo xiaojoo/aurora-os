@@ -520,9 +520,18 @@ kernel_const = "MAX_WRITEBUF"
 value = 16
 section = "storage"
 linux_source = "Linux 无固定全局写缓冲数；每个打开的写文件用 inode 页缓存，容量由内存与 dirty 水位约束"
-reason = "ADR-335：每个槽含 4 KiB 缓冲；16 个同时打开的 Aurora 写句柄是产品接缝容量，与 MAX_PIPES 同量级"
+reason = "ADR-885 改为共享稀疏页写缓存：16 个 4 KiB 页槽构成共享缓存池，与 MAX_PIPES 同量级；不足时原子拒绝写而非无限增长"
 is_tradeoff = true
-cost = "16 × 4 KiB 缓冲 + 路径 128 字节"
+cost = "16 × 4 KiB 缓冲槽 + 16 个缓存项元数据（路径各 128 字节）"
+
+[[const]]
+kernel_const = "MAX_CACHED_FILE_BYTES"
+value = 65536
+section = "storage"
+linux_source = "Linux page cache 按 4 KiB 页组织、由内存与 dirty 水位约束，无单文件固定槽池上限；Aurora 无后台 writeback 固定槽池"
+reason = "ADR-885：共享写缓存 16 页 × 4 KiB = 64 KiB，可缓存提交单文件上限钉死 64 KiB，使 fsync 快照组装缓冲无需超 64 KiB 静态区，越限显式拒绝不截断"
+is_tradeoff = true
+cost = "TXN_LOCK 内 64 KiB 提交快照 scratch（受 RANK_FS_TXN 保护，栈上零大数组）"
 
 # ---------------------------------------------------------------- 用户态与共享 crate
 # ADR-350：这几条以前**完全不受门禁管**（门禁只扫 kernel/src）。
