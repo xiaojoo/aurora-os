@@ -91,7 +91,9 @@ fn seed_transaction(disk: &TestDisk) -> bool {
         snapshot_id: 0x8877,
         snapshot_parent: 0,
     };
-    let record = AllocatorRecord { slot: Slot::A, generation: 7, used: 1, bitmap: [1, 0, 0, 0] };
+    let mut bitmap = [0u64; alloc::BITMAP_WORDS];
+    bitmap[0] = 1;
+    let record = AllocatorRecord { slot: Slot::A, generation: 7, used: 1, bitmap };
     let mut root_bytes = [0u8; SECTOR_BYTES];
     let mut record_bytes = [0u8; SECTOR_BYTES];
     encode_slot(&root, &mut root_bytes).is_ok()
@@ -838,7 +840,9 @@ fn t_aurorafs_mount() -> bool {
         return false;
     }
     let next = Superblock { generation: 8, root_lba: 4, root_generation: 8, ..current.root.superblock };
-    let record = AllocatorRecord { slot: Slot::B, generation: 8, used: 5, bitmap: [0x1f, 0, 0, 0] };
+    let mut bitmap = [0u64; alloc::BITMAP_WORDS];
+    bitmap[0] = 0x1f;
+    let record = AllocatorRecord { slot: Slot::B, generation: 8, used: 5, bitmap };
     if aurorafs::publish_transaction(&store, &current, &next, &record).is_err() {
         return false;
     }
@@ -2303,7 +2307,48 @@ fn t_aurorafs_exec_elf() -> bool {
     // 恢复测试前系统原 cover 状态
     crate::sign::publish_cover(saved_cover.state, &saved_cover.path_field, saved_cover.pay_len, &saved_cover.pay_digest);
 
+    // ADR-887：验证扩容后的分配器（2048 块）能落盘并跨「重启」逐字节读回 309 KiB BusyBox。
+    // 走 write_file_ex 同步事务路径（不受共享写缓存 64 KiB 单文件上限约束）；
+    // 605 个 payload 扇区加数据头扇区，LBA 分配必然跨过旧 256 块上限。
+    const BUSYBOX_AURORA: &[u8] = include_bytes!("../../../fixtures/busybox.elf");
+    let bb_path = "/BBTEST.BIN";
+    let bb_expect = match afs::open(&disk, port_afs, bb_path) {
+        Ok(afs::AuroraOpened::File { cursor, .. }) => cursor.data_lba,
+        _ => 0,
+    };
+    let bb_sectors = (BUSYBOX_AURORA.len() as u64 + 511) / 512;
+    let (bb_lba, bb_ok) = match afs::write_file_ex(&disk, bb_path, BUSYBOX_AURORA, bb_expect) {
+        afs::WriteOutcome::Ok { data_lba, .. } => {
+            let mut cursor = match afs::open(&disk, port_afs, bb_path) {
+                Ok(afs::AuroraOpened::File { cursor, .. }) => cursor,
+                _ => return false,
+            };
+            let mut total = 0usize;
+            let mut same = cursor.size as usize == BUSYBOX_AURORA.len();
+            let mut buf = [0u8; 4096];
+            while total < BUSYBOX_AURORA.len() && same {
+                match cursor.read_chunk(&disk, &mut buf) {
+                    Ok(n) if n > 0 && total + n <= BUSYBOX_AURORA.len() => {
+                        if buf[..n] != BUSYBOX_AURORA[total..total + n] { same = false; }
+                        total += n;
+                    }
+                    _ => { same = false; }
+                }
+            }
+            let ok = same && total == BUSYBOX_AURORA.len() && data_lba + bb_sectors > 256;
+            crate::log_info!(
+                "aurorafs-exec: BusyBox 落盘 data_lba={} 末LBA={} 读回={}/{} 跨256块且逐字节一致={}",
+                data_lba, data_lba + bb_sectors - 1, total, BUSYBOX_AURORA.len(), ok
+            );
+            (data_lba, ok)
+        }
+        afs::WriteOutcome::NoSpace => { crate::log_warn!("aurorafs-exec: BusyBox write_file NoSpace"); (0, false) }
+        afs::WriteOutcome::Check(_) => { crate::log_warn!("aurorafs-exec: BusyBox write_file Check 失败"); (0, false) }
+        _ => { crate::log_warn!("aurorafs-exec: BusyBox write_file 发布/IO 失败"); (0, false) }
+    };
+
     let ok = cwrite == CHELLO_AURORA.len() && cfsync && chello_read_ok
+        && bb_ok
         && s1_ret == 0 && s1_exit == Some(0)
         && s2_ret == 0 && s2_exit == Some(0)
         && s3_ret != 0 && s3_exit.is_none();

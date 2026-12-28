@@ -13,8 +13,11 @@ VERSION = 1
 SLOT_BYTES = 512
 CHECKSUM_OFFSET = 508
 RECORD_MAGIC = b"AURORAAL"
-RECORD_BYTES = 128
-RECORD_CHECKSUM_OFFSET = 124
+RECORD_VERSION = 2
+RECORD_BYTES = 512
+RECORD_CHECKSUM_OFFSET = 508
+BITMAP_WORDS = 32
+BITMAP_BLOCKS = BITMAP_WORDS * 64
 DATA_MAGIC = b"AURORAD\0"
 BTREE_MAGIC = b"AURORAB\0"
 BTREE_ORDER = 15
@@ -110,25 +113,25 @@ def select_latest(a: bytes, b: bytes) -> dict[str, object]:
 def encode_record(values: dict[str, object]) -> bytes:
     data = bytearray(SLOT_BYTES)
     data[0:8] = RECORD_MAGIC
-    struct.pack_into("<HH", data, 8, VERSION, RECORD_BYTES)
+    struct.pack_into("<HH", data, 8, RECORD_VERSION, RECORD_BYTES)
     slot = values.get("slot", "A")
     if slot not in ("A", "B"):
         raise FormatError("slot")
     used = int(values.get("used", 0))
-    if not 0 <= used <= 256:
+    if not 0 <= used <= BITMAP_BLOCKS:
         raise FormatError("used")
     bitmap = values.get("bitmap")
     if bitmap is None:
-        bitmap = [0, 0, 0, 0]
+        bitmap = [0] * BITMAP_WORDS
         for block in range(used):
             bitmap[block // 64] |= 1 << (block % 64)
     words = list(bitmap)
-    if len(words) != 4 or any(not isinstance(word, int) or not 0 <= word <= 0xFFFFFFFFFFFFFFFF for word in words):
+    if len(words) != BITMAP_WORDS or any(not isinstance(word, int) or not 0 <= word <= 0xFFFFFFFFFFFFFFFF for word in words):
         raise FormatError("bitmap")
     struct.pack_into("<B", data, 12, 0 if slot == "A" else 1)
     struct.pack_into("<Q", data, 16, int(values.get("generation", 0)))
     struct.pack_into("<I", data, 24, used)
-    struct.pack_into("<QQQQ", data, 32, *words)
+    struct.pack_into(f"<{BITMAP_WORDS}Q", data, 32, *words)
     struct.pack_into("<I", data, RECORD_CHECKSUM_OFFSET, crc32c(data[:RECORD_CHECKSUM_OFFSET]))
     return bytes(data)
 
@@ -136,16 +139,14 @@ def encode_record(values: dict[str, object]) -> bytes:
 def decode_record(data: bytes) -> dict[str, object]:
     if len(data) != SLOT_BYTES:
         raise FormatError("length")
-    if any(data[RECORD_BYTES:]):
-        raise FormatError("padding")
     if data[:8] != RECORD_MAGIC:
         raise FormatError("magic")
     version, record_bytes = struct.unpack_from("<HH", data, 8)
-    if version != VERSION:
+    if version != RECORD_VERSION:
         raise FormatError("version")
     if record_bytes != RECORD_BYTES:
         raise FormatError("length")
-    if any(data[13:16]) or any(data[28:32]) or any(data[64:RECORD_CHECKSUM_OFFSET]):
+    if any(data[13:16]) or any(data[28:32]) or any(data[32 + BITMAP_WORDS * 8:RECORD_CHECKSUM_OFFSET]):
         raise FormatError("reserved")
     expected = struct.unpack_from("<I", data, RECORD_CHECKSUM_OFFSET)[0]
     if crc32c(data[:RECORD_CHECKSUM_OFFSET]) != expected:
@@ -154,10 +155,10 @@ def decode_record(data: bytes) -> dict[str, object]:
     if slot not in (0, 1):
         raise FormatError("slot")
     generation, used = struct.unpack_from("<QI", data, 16)
-    if used > 256:
+    if used > BITMAP_BLOCKS:
         raise FormatError("used")
     return {"slot": "A" if slot == 0 else "B", "generation": generation, "used": used,
-            "bitmap": list(struct.unpack_from("<QQQQ", data, 32))}
+            "bitmap": list(struct.unpack_from(f"<{BITMAP_WORDS}Q", data, 32))}
 
 
 def encode_update_record(values: dict[str, object]) -> bytes:
@@ -510,10 +511,49 @@ def self_test() -> None:
         assert str(error) == "generation_conflict"
     else:
         raise AssertionError("equal-generation conflict accepted")
-    record_values = {"slot": "A", "generation": 7, "used": 3, "bitmap": [7, 0, 0, 0]}
+    record_values = {"slot": "A", "generation": 7, "used": 3, "bitmap": [7] + [0] * 31}
     record = encode_record(record_values)
     assert decode_record(record) == record_values
-    assert decode_record(encode_record({"slot": "A", "generation": 1, "used": 128}))["bitmap"] == [0xFFFFFFFFFFFFFFFF] * 2 + [0, 0]
+    assert decode_record(encode_record({"slot": "A", "generation": 1, "used": 128}))["bitmap"] == [0xFFFFFFFFFFFFFFFF] * 2 + [0] * 30
+    # ADR-887：跨旧 256 块边界的高位字（word 10 覆盖 LBA 640..703）与 2048 满位图往返。
+    high_words = decode_record(encode_record({"slot": "B", "generation": 9, "used": 700}))["bitmap"]
+    assert len(high_words) == BITMAP_WORDS and sum(w.bit_count() for w in high_words) == 700
+    assert high_words[10] != 0 and high_words[3] != 0 and high_words[4] != 0
+    assert decode_record(encode_record({"slot": "A", "generation": 1, "used": BITMAP_BLOCKS}))["bitmap"] == [0xFFFFFFFFFFFFFFFF] * BITMAP_WORDS
+    # 负样本：v1 版本/长度头即使重算 CRC 也必须拒绝。
+    v1 = bytearray(record)
+    struct.pack_into("<HH", v1, 8, 1, 128)
+    struct.pack_into("<I", v1, RECORD_CHECKSUM_OFFSET, crc32c(bytes(v1[:RECORD_CHECKSUM_OFFSET])))
+    try:
+        decode_record(bytes(v1))
+    except FormatError:
+        pass
+    else:
+        raise AssertionError("v1 allocator record accepted")
+    # 负样本：used 超 2048（encode 与重算 CRC 后的 decode 双向拒绝）。
+    for action in ("encode", "decode"):
+        try:
+            if action == "encode":
+                encode_record({"slot": "A", "generation": 1, "used": BITMAP_BLOCKS + 1})
+            else:
+                over = bytearray(record)
+                struct.pack_into("<I", over, 24, BITMAP_BLOCKS + 1)
+                struct.pack_into("<I", over, RECORD_CHECKSUM_OFFSET, crc32c(bytes(over[:RECORD_CHECKSUM_OFFSET])))
+                decode_record(bytes(over))
+        except FormatError:
+            pass
+        else:
+            raise AssertionError(f"used > {BITMAP_BLOCKS} accepted on {action}")
+    # 负样本：位图尾部保留区（偏移 288..508）非零，重算 CRC 也拒绝。
+    rsv = bytearray(record)
+    rsv[300] = 1
+    struct.pack_into("<I", rsv, RECORD_CHECKSUM_OFFSET, crc32c(bytes(rsv[:RECORD_CHECKSUM_OFFSET])))
+    try:
+        decode_record(bytes(rsv))
+    except FormatError as error:
+        assert str(error) == "reserved"
+    else:
+        raise AssertionError("nonzero bitmap tail reserved accepted")
     for index in range(SLOT_BYTES):
         for bit in range(8):
             changed = bytearray(record)
@@ -554,7 +594,7 @@ def self_test() -> None:
     else:
         raise AssertionError("mismatched update hash accepted")
     root_b = encode_slot({**values, "generation": 8, "root_generation": 8})
-    record_b = encode_record({"slot": "B", "generation": 8, "used": 5, "bitmap": [31, 0, 0, 0]})
+    record_b = encode_record({"slot": "B", "generation": 8, "used": 5, "bitmap": [31] + [0] * 31})
     assert select_transaction(older, root_b, record, record_b)["slot"] == "B"
     torn_record = bytearray(record_b)
     torn_record[200] = 1
@@ -565,7 +605,7 @@ def self_test() -> None:
         assert str(error) == "allocator_mismatch"
     else:
         raise AssertionError("unpaired metadata accepted")
-    bad_record = encode_record({"slot": "A", "generation": 7, "used": 4, "bitmap": [7, 0, 0, 0]})
+    bad_record = encode_record({"slot": "A", "generation": 7, "used": 4, "bitmap": [7] + [0] * 31})
     try:
         select_transaction(older, bytes(SLOT_BYTES), bad_record, bytes(SLOT_BYTES))
     except FormatError as error:

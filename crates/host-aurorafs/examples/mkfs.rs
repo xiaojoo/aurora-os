@@ -97,10 +97,10 @@ fn inode(path: &[u8], kind: EntryKind, data_lba: u64, size: u64) -> io::Result<I
 }
 
 fn allocator_record(slot: Slot, generation: u64, ranges: &[(u64, u64)]) -> AllocatorRecord {
-    let mut bitmap = [0u64; 4];
+    let mut bitmap = [0u64; alloc::BITMAP_WORDS];
     let mut used = 0u32;
     for &(start, end) in ranges {
-        assert!(start <= end && end < 256);
+        assert!(start <= end && end < alloc::BITMAP_BLOCKS as u64);
         for block in start..=end {
             bitmap[block as usize / 64] |= 1u64 << (block % 64);
             used += 1;
@@ -111,7 +111,8 @@ fn allocator_record(slot: Slot, generation: u64, ranges: &[(u64, u64)]) -> Alloc
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = env::args_os().nth(1).ok_or("usage: mkfs <image>")?;
-    let store = ImageStore::new(4096);
+    // ADR-887：2048 扇区（1 MiB），与 32×u64 位图可寻址 LBA 0..2047 完全重合。
+    let store = ImageStore::new(alloc::BITMAP_BLOCKS);
     let old_root = Superblock {
         feature_flags: 1,
         generation: 7,

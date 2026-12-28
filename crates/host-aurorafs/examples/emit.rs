@@ -67,8 +67,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snapshot_parent: 0x1122_3344,
         };
         let newer = Superblock { generation: 8, root_lba: 0x9999, root_generation: 8, ..older };
-        let record_a = AllocatorRecord { slot: Slot::A, generation: 7, used: 3, bitmap: [7, 0, 0, 0] };
-        let record_b = AllocatorRecord { slot: Slot::B, generation: 8, used: 5, bitmap: [31, 0, 0, 0] };
+        let mut bitmap_a = [0u64; alloc::BITMAP_WORDS];
+        bitmap_a[0] = 7;
+        let mut bitmap_b = [0u64; alloc::BITMAP_WORDS];
+        bitmap_b[0] = 31;
+        let record_a = AllocatorRecord { slot: Slot::A, generation: 7, used: 3, bitmap: bitmap_a };
+        let record_b = AllocatorRecord { slot: Slot::B, generation: 8, used: 5, bitmap: bitmap_b };
         let mut sectors = [[0u8; SLOT_BYTES]; 4];
         encode_slot(&older, &mut sectors[0])
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;

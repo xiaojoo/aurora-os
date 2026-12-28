@@ -1173,14 +1173,14 @@ mod exec_tests {
                 slot: crate::Slot::A,
                 generation: 0,
                 used: 0,
-                bitmap: [0; 4],
+                bitmap: [0; crate::alloc::BITMAP_WORDS],
             },
         }
     }
 
     /// 第 `used` 块已用的分配器记录（模拟「分配了几块之后」的状态）。
     fn record_with(used: u32) -> crate::alloc::AllocatorRecord {
-        let mut bitmap = [0u64; 4];
+        let mut bitmap = [0u64; crate::alloc::BITMAP_WORDS];
         for i in 0..used as usize {
             bitmap[i / 64] |= 1u64 << (i % 64);
         }
@@ -1677,14 +1677,14 @@ mod exec_tests {
             }
             fn record(&self) -> Option<crate::alloc::AllocatorRecord> {
                 // 「刚写完的槽」—— 发布**不该**用它
-                let mut bitmap = [0u64; 4];
+                let mut bitmap = [0u64; crate::alloc::BITMAP_WORDS];
                 for i in 0..self.used as usize { bitmap[i / 64] |= 1u64 << (i % 64); }
                 Some(crate::alloc::AllocatorRecord { slot: self.active, generation: self.used as u64, used: self.used, bitmap })
             }
             fn record_for_publish(&self) -> Option<crate::alloc::AllocatorRecord> {
                 // 「下一次要写的槽」—— 发布**该**用它
                 let target = match self.active { crate::Slot::A => crate::Slot::B, crate::Slot::B => crate::Slot::A };
-                let mut bitmap = [0u64; 4];
+                let mut bitmap = [0u64; crate::alloc::BITMAP_WORDS];
                 for i in 0..self.used as usize { bitmap[i / 64] |= 1u64 << (i % 64); }
                 Some(crate::alloc::AllocatorRecord { slot: target, generation: self.used as u64, used: self.used, bitmap })
             }

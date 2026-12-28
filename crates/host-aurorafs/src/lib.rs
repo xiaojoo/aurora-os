@@ -656,7 +656,7 @@ mod tests {
     }
 
     fn allocator_record(slot: Slot, generation: u64, used: u32) -> AllocatorRecord {
-        let mut bitmap = [0u64; 4];
+        let mut bitmap = [0u64; alloc::BITMAP_WORDS];
         for block in 0..used {
             bitmap[block as usize / 64] |= 1u64 << (block % 64);
         }

@@ -27,16 +27,20 @@ pub struct Snapshot {
 }
 
 pub const RECORD_MAGIC: &[u8; 8] = b"AURORAAL";
-pub const RECORD_VERSION: u16 = 1;
-pub const RECORD_BYTES: usize = 128;
-pub const RECORD_CHECKSUM_OFFSET: usize = 124;
+/// ADR-887：`AURORAAL` v2，位图扩为 32×u64（2048 块），记录占满一个 512B 扇区。
+pub const RECORD_VERSION: u16 = 2;
+pub const RECORD_BYTES: usize = 512;
+pub const RECORD_CHECKSUM_OFFSET: usize = 508;
+pub const BITMAP_WORDS: usize = 32;
+pub const BITMAP_BLOCKS: usize = BITMAP_WORDS * 64;
+const BITMAP_END_OFFSET: usize = 32 + BITMAP_WORDS * 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocatorRecord {
     pub slot: Slot,
     pub generation: u64,
     pub used: u32,
-    pub bitmap: [u64; 4],
+    pub bitmap: [u64; BITMAP_WORDS],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +52,6 @@ pub enum RecordError {
     Reserved,
     Checksum,
     Used,
-    Padding,
 }
 
 fn record_slot(slot: Slot) -> u8 {
@@ -86,7 +89,7 @@ fn record_read_u64(bytes: &[u8; RECORD_BYTES], offset: usize) -> u64 {
 }
 
 pub fn encode_record(record: &AllocatorRecord, out: &mut [u8; RECORD_BYTES]) -> Result<(), RecordError> {
-    if record.used > 256 {
+    if record.used > BITMAP_BLOCKS as u32 {
         return Err(RecordError::Used);
     }
     out.fill(0);
@@ -117,7 +120,7 @@ pub fn decode_record(bytes: &[u8; RECORD_BYTES]) -> Result<AllocatorRecord, Reco
     }
     if bytes[13..16].iter().any(|&byte| byte != 0)
         || bytes[28..32].iter().any(|&byte| byte != 0)
-        || bytes[64..RECORD_CHECKSUM_OFFSET].iter().any(|&byte| byte != 0)
+        || bytes[BITMAP_END_OFFSET..RECORD_CHECKSUM_OFFSET].iter().any(|&byte| byte != 0)
     {
         return Err(RecordError::Reserved);
     }
@@ -130,10 +133,10 @@ pub fn decode_record(bytes: &[u8; RECORD_BYTES]) -> Result<AllocatorRecord, Reco
     }
     let slot = record_read_slot(bytes[12])?;
     let used = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
-    if used > 256 {
+    if used > BITMAP_BLOCKS as u32 {
         return Err(RecordError::Used);
     }
-    let mut bitmap = [0u64; 4];
+    let mut bitmap = [0u64; BITMAP_WORDS];
     for (index, word) in bitmap.iter_mut().enumerate() {
         let start = 32 + index * 8;
         *word = u64::from_le_bytes([
@@ -148,32 +151,23 @@ pub fn encode_record_sector(
     record: &AllocatorRecord,
     out: &mut [u8; crate::SLOT_BYTES],
 ) -> Result<(), RecordError> {
-    let mut encoded = [0u8; RECORD_BYTES];
-    encode_record(record, &mut encoded)?;
-    out.fill(0);
-    out[..RECORD_BYTES].copy_from_slice(&encoded);
-    Ok(())
+    encode_record(record, out)
 }
 
 pub fn decode_record_sector(bytes: &[u8; crate::SLOT_BYTES]) -> Result<AllocatorRecord, RecordError> {
-    if bytes[RECORD_BYTES..].iter().any(|&byte| byte != 0) {
-        return Err(RecordError::Padding);
-    }
-    let mut encoded = [0u8; RECORD_BYTES];
-    encoded.copy_from_slice(&bytes[..RECORD_BYTES]);
-    decode_record(&encoded)
+    decode_record(bytes)
 }
 
 #[derive(Clone, Copy, Debug)]
 struct State {
-    bitmap: [u64; 4],
+    bitmap: [u64; BITMAP_WORDS],
     used: u32,
     generation: u64,
 }
 
 impl State {
     const fn new() -> Self {
-        Self { bitmap: [0u64; 4], used: 0, generation: 0 }
+        Self { bitmap: [0u64; BITMAP_WORDS], used: 0, generation: 0 }
     }
 
     fn is_set(&self, block: u32) -> bool {
@@ -201,7 +195,7 @@ pub struct CowAllocator<const BLOCKS: usize> {
 
 impl<const BLOCKS: usize> CowAllocator<BLOCKS> {
     pub const fn new() -> Self {
-        assert!(BLOCKS > 0 && BLOCKS <= 256);
+        assert!(BLOCKS > 0 && BLOCKS <= BITMAP_BLOCKS);
         Self { slots: [State::new(), State::new()], active: Slot::A }
     }
 
@@ -486,11 +480,13 @@ mod tests {
     #[test]
     fn restore_rejects_bits_beyond_capacity() {
         let allocator = CowAllocator::<128>::new();
-        let mut bitmap = [0u64; 4];
-        bitmap[3] = 1;
-        let record = AllocatorRecord { used: 1, bitmap, ..allocator.record() };
-        let mut restored = CowAllocator::<128>::new();
-        assert_eq!(restored.restore_record(record), Err(AllocError::InvalidRecord));
+        for word_index in [2usize, 3, 15, 31] {
+            let mut bitmap = [0u64; BITMAP_WORDS];
+            bitmap[word_index] = 1;
+            let record = AllocatorRecord { used: 1, bitmap, ..allocator.record() };
+            let mut restored = CowAllocator::<128>::new();
+            assert_eq!(restored.restore_record(record), Err(AllocError::InvalidRecord));
+        }
     }
 
     #[test]
@@ -540,11 +536,72 @@ mod tests {
     }
 
     #[test]
-    fn allocator_sector_rejects_nonzero_padding() {
+    fn allocator_record_rejects_nonzero_reserved_tail() {
+        let allocator = CowAllocator::<2048>::new();
+        let mut bytes = [0u8; crate::SLOT_BYTES];
+        must(encode_record_sector(&allocator.record(), &mut bytes));
+        bytes[300] = 1;
+        assert_eq!(decode_record_sector(&bytes), Err(RecordError::Reserved));
+    }
+
+    #[test]
+    fn v1_record_is_rejected_fail_closed() {
         let allocator = CowAllocator::<128>::new();
         let mut bytes = [0u8; crate::SLOT_BYTES];
         must(encode_record_sector(&allocator.record(), &mut bytes));
-        bytes[RECORD_BYTES] = 1;
-        assert_eq!(decode_record_sector(&bytes), Err(RecordError::Padding));
+        record_put_u16(&mut bytes, 8, 1);
+        record_put_u16(&mut bytes, 10, 128);
+        let checksum = crate::crc32c(&bytes[..RECORD_CHECKSUM_OFFSET]);
+        bytes[RECORD_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(decode_record_sector(&bytes), Err(RecordError::Version));
+    }
+
+    #[test]
+    fn used_above_bitmap_blocks_is_rejected() {
+        let allocator = CowAllocator::<2048>::new();
+        let mut record = allocator.record();
+        record.used = (BITMAP_BLOCKS + 1) as u32;
+        let mut bytes = [0u8; RECORD_BYTES];
+        assert_eq!(encode_record(&record, &mut bytes), Err(RecordError::Used));
+    }
+
+    #[test]
+    fn large_allocation_crosses_legacy_256_block_boundary_and_survives_restore() {
+        let mut allocator = CowAllocator::<2048>::new();
+        must(allocator.restore_record(AllocatorRecord {
+            slot: Slot::A,
+            generation: 1,
+            used: 19,
+            bitmap: {
+                let mut b = [0u64; BITMAP_WORDS];
+                for block in 0..19usize {
+                    b[block / 64] |= 1u64 << (block % 64);
+                }
+                b
+            },
+        }));
+        // BusyBox 309 KiB 需要约 605 个连续扇区，跨越旧 256 块上限。
+        let big = must(allocator.allocate(605));
+        assert!(big.start >= 19 && big.start + 605 > 256);
+        assert_eq!(allocator.used(), 19 + 605);
+        // 跨记录编码/解码 + restore_record「重启」恢复后位图与已分配段完全一致。
+        let mut sector = [0u8; crate::SLOT_BYTES];
+        must(encode_record_sector(&allocator.record(), &mut sector));
+        let decoded = must(decode_record_sector(&sector));
+        let mut restored = CowAllocator::<2048>::new();
+        must(restored.restore_record(decoded));
+        assert_eq!(restored.used(), 19 + 605);
+        assert_eq!(restored.record(), decoded);
+        // 已占用段内的自由块不能被重复分配；新分配不能落入 big 区间。
+        let next = must(restored.allocate(300));
+        assert!(next.start >= big.start + big.count || next.start + next.count <= big.start);
+        assert_eq!(restored.used(), 19 + 605 + 300);
+        assert_eq!(restored.free_blocks(), 2048 - (19 + 605 + 300));
+        // 2048 满容量分配在 2048 块分配器上可用，再要 1 块则 OutOfBlocks。
+        let mut full = CowAllocator::<2048>::new();
+        let all = must(full.allocate(2048));
+        assert_eq!(full.allocate(1), Err(AllocError::OutOfBlocks));
+        must(full.free(&[all]));
+        assert_eq!(full.free_blocks(), 2048);
     }
 }
