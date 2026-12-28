@@ -1512,8 +1512,9 @@ fn t_aurorafs_user_write() -> bool {
         if (hr2 as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hr2, 0, 0); }
         let rename_ok = rn == 0 && n2 == 8;
         let _ = crate::ktests::common::put_user(va.0, 0, p_ren);
-        let _ = crate::ktests::common::put_user(va.0, 256, b"/w/SHOULD_NOT.TXT");
-        fr.r10 = fdcwd; fr.r8 = va.0 + 256; fr.r9 = 18;
+        let xp = b"/w/SHOULD_NOT.TXT";
+        let _ = crate::ktests::common::put_user(va.0, 256, xp);
+        fr.r10 = fdcwd; fr.r8 = va.0 + 256; fr.r9 = xp.len() as u64;
         let rx = crate::ktests::common::call(&mut fr, crate::user::SYS_RENAMEAT, fdcwd, va.0, p_ren.len() as u64);
         fr.r10 = 0; fr.r8 = 0; fr.r9 = 0;
         let cross_ok = rx == crate::user::E_CROSS_DEV;
