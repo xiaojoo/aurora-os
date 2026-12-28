@@ -148,10 +148,10 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
 
 ### 4.3 /proc 与 /dev 合成命名空间：S2.1 边界（ADR-890/891，2026-12-28）
 
-- **缺什么**：S2.1 已交付 `/proc/{version,uptime,meminfo,processes}` 与
+- **缺什么**：S2.1 范围（ADR-890/891，机制见各 ADR 补记）：`/proc/{version,uptime,meminfo,processes}` 与
   `/dev/{null,zero,console}`（`proc-dev` 特性档，默认关；processes 经 ADR-891
   Once provider 注入，boot 期安装、读无锁）。**没有** per-pid 目录（`/proc/<pid>/…`）、
-  `/dev` 块设备节点（mount syscall 与动态挂载表已由 ADR-892 交付，见 §4.4）；
+  `/dev` 块设备节点（mount syscall 与动态挂载表见 ADR-892，§4.4）；
   `/dev/console` 读回 EOF（不偷 21 号的控制台输入）；合成句柄 dup 是值拷贝（独立游标，
   不共享偏移）；stat size 恒 0（Linux procfs/devfs 约定）。`/proc/processes` 是 Aurora 自有观测文件
   （表头 + 每活进程一行整数观测），不承诺 Linux 兼容。
@@ -168,7 +168,7 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
 
 ### 4.4 mount/umount2/switch_root：S2.2 边界（ADR-892，2026-12-28）
 
-- **缺什么**：110/111/112 三号与 16 槽动态挂载表已交付（`mount` 特性档，默认关；
+- **缺什么**：110/111/112 三号与 16 槽动态挂载表见 ADR-892（`mount` 特性档，默认关；
   挂载能力句柄 boot 授 init，普通进程拒 -4；busy 拒卸 -16；switch_root 根重绑 +
   put_old 旧根安置，不自动 exec）。**没有**：挂载委托与路径白名单收窄（S2.2b）、
   MNT_FORCE 强卸、fstab 式持久化（用户态 init 职责）、113–119 预留号未实现（回 NOSYS）、
@@ -183,12 +183,12 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
   本片测试档用 `mount,fs-rw` 与 `mount,aurorafs-rw` 分开避开。
 
 
-### 4.5 动态链接：S2.5a 边界（ADR-893，2026-12-28）
+### 4.5 动态链接：S2.5 边界（ADR-893，2026-12-28）
 
-- **缺什么**：S2.5a 已交付装载链机制（`dynlink` 特性档，默认关）：内核解析 PT_INTERP/ET_DYN、
-  rt 装载主+解释器、Linux 初始栈/auxv 最小集、AT_RANDOM（SI 页 512）、签名档动态对象 fail-closed。
-  **没有**：真实 musl 动态链接端到端（S2.5b/c：tools/s5 动态管线、120 号 SYS_ARCH_PRCTL＋TLS、
-  rt 段 va 页圆整——真实 musl 段相对非对齐，S2.5a 合成夹具靠 `-z separate-code` 对齐绕过）；
+- **缺什么**：S2.5a/b 装载链机制见 ADR-893（`dynlink` 特性档，默认关）：内核解析 PT_INTERP/ET_DYN、
+  rt 装载主+解释器＋段 va 页圆整、Linux 初始栈/auxv 最小集、AT_RANDOM（SI 页 512）、120 号 arch_prctl＋每任务 FS、
+  签名档动态对象 fail-closed；tools/s5 动态管线构建 shared libc.so/ld-musl。
+  **没有**：真实 musl 动态链接端到端（S2.5c：阻塞于内核 mmap 文件背/PROT_EXEC/MAP_FIXED 三项缺口，见 ADR-893 §八）；
   PIE 主程序（裸 ET_DYN 仍拒）；多对象签名清单（D5-B TODO）；dlopen；AT_HWCAP/vDSO。
 - **为什么不补**：页圆整＋TLS＋musl 动态管线是 S2.5b 的独立裁决面（120 号已裁决，实施待做）；
   多对象签名是格式级变更（ADR-886 单载荷余量 96B）。
