@@ -146,24 +146,25 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
   （哪些丢包形状、哪些读数算触发、负样本怎么证红）。
 
 
-### 4.3 /proc 与 /dev 合成命名空间：首片边界（ADR-890，2026-12-28）
+### 4.3 /proc 与 /dev 合成命名空间：S2.1 边界（ADR-890/891，2026-12-28）
 
-- **缺什么**：S2.1 首片只交付 `/proc/{version,uptime,meminfo}` 三个只读合成文件与
-  `/dev/{null,zero,console}` 三个字符设备（`proc-dev` 特性档，默认关）。**没有**
-  `/proc/processes` 与 per-pid 目录、`/dev` 块设备节点、通用 mount syscall 与挂载表；
-  `/dev/console` 读回 EOF（不偷 21 号的控制台输入）；合成句柄 dup 是值拷贝（独立游标，
-  不共享偏移）；stat size 恒 0（Linux procfs/devfs 约定）。
-- **为什么不补**：`/proc/processes` 需要 `sched::proc` 依赖，而登记表实测
-  `sched -> capability` 是既有环内边，`proc_dev -> sched` 会成
-  `sched -> capability -> proc_dev -> sched` 新 SCC（ADR-044 基线只许环变瘦），
-  须另立 hook 设计并裁决（S2.1b）。mount 要新 syscall 号，按 AGENTS.md 须先裁决
-  （S2.2；capability 挂载授权模型已记在 ADR-886）。console 读语义涉及会话输入仲裁。
-  `proc-dev` 毕业进默认档须重跑完整判定链（本片只单跑三档零回归）。
-- **什么条件下重开**：S2.1b hook ADR（进程快照注入）；S2.2 mount ADR；
-  完整判定链重验后裁决 proc-dev 默认开。
-- **证据**：`t_proc_dev_ns` 七格判据 + 宿主 `check_proc_dev_ns` 独立重算 version/meminfo
-  文本 FNV 对账（第二台仪器）；proc-dev 档 PASS(33) 212/212、M1–M3 变异证红复绿、
-  默认/fs-open/aurorafs-rw 三档零回归（ADR-890 补记）。
+- **缺什么**：S2.1 已交付 `/proc/{version,uptime,meminfo,processes}` 与
+  `/dev/{null,zero,console}`（`proc-dev` 特性档，默认关；processes 经 ADR-891
+  Once provider 注入，boot 期安装、读无锁）。**没有** per-pid 目录（`/proc/<pid>/…`）、
+  `/dev` 块设备节点、通用 mount syscall 与挂载表；`/dev/console` 读回 EOF
+  （不偷 21 号的控制台输入）；合成句柄 dup 是值拷贝（独立游标，不共享偏移）；
+  stat size 恒 0（Linux procfs/devfs 约定）。`/proc/processes` 是 Aurora 自有观测文件
+  （表头 + 每活进程一行整数观测），不承诺 Linux 兼容。
+- **为什么不补**：per-pid 目录需动态目录枚举与更多命名裁决。mount 要新 syscall 号，
+  按 AGENTS.md 须先裁决（S2.2；capability 挂载授权模型已记在 ADR-886）。console 读语义
+  涉及会话输入仲裁。`proc-dev` 毕业进默认档须重跑完整判定链（本片只单跑零回归）。
+  （processes 曾经的环约束——`proc_dev -> sched` 会成 `sched -> capability -> proc_dev -> sched`
+  新 SCC——已由 ADR-891 的 Once 注入解开：编译期边降为 `proc_dev -> once` 环外叶。）
+- **什么条件下重开**：per-pid 目录 ADR；S2.2 mount ADR；完整判定链重验后裁决 proc-dev 默认开。
+- **证据**：`t_proc_dev_ns` 八格判据（processes 与 ktest 直扫 `proc_info` 逐字节对账，
+  两条独立路径互为第二仪器）+ 宿主 `check_proc_dev_ns` 独立重算 version/meminfo 文本 FNV 对账；
+  proc-dev 档 PASS(33) 212/212、ADR-890 M1–M3 与 ADR-891 M1–M2 变异证红复绿、
+  默认/fs-open/aurorafs-rw 零回归（ADR-890/891 补记）。
 
 
 ## 5. 已交付但曾被记为缺口的（防止重复记账）

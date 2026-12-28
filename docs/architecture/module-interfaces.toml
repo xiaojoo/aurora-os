@@ -385,6 +385,7 @@ source_modules = [
 ]
 public_api = [
   "sched::record_exit_code",
+  "proc::proc_row_for_dev",
   "user::exec_verify_counters",
   "user::deliver",
   "user::sigaltstack_calls",
@@ -716,9 +717,11 @@ public_api = [
   "proc_dev::write",
   "proc_dev::synth_stat_record",
   "proc_dev::synth_dirent_record",
+  "proc_dev::install_proc_provider",
+  "proc_dev::ProcRow",
 ]
-allowed_callers = ["capability", "sched"]
-dependencies = ["memory", "time", "diagnostics"]
+allowed_callers = ["capability", "sched", "integration"]
+dependencies = ["memory", "time", "diagnostics", "once"]
 forbidden_dependencies = ["driver", "storage", "sched", "capability", "display"]
 known_violations = []
 context = ["KERNEL", "USER_ENTRY"]
@@ -809,7 +812,7 @@ owner = "sync"
 layer = "core"
 source_modules = ["once"]
 public_api = ["once::Once"]
-allowed_callers = ["pci", "network", "driver", "arch", "storage", "integration", "sync", "sched"]  # ADR-760 十三：ahci 的 RING 进 Once；二十五：main 的 MP_SNAP；三十七：sync 的 WAIT_OPS；四十一：sched/user 的 PROG
+allowed_callers = ["pci", "network", "driver", "arch", "storage", "integration", "sync", "sched", "proc_dev"]  # ADR-760 十三：ahci 的 RING 进 Once；二十五：main 的 MP_SNAP；三十七：sync 的 WAIT_OPS；四十一：sched/user 的 PROG；ADR-891：proc_dev 的 PROC_SOURCE
 dependencies = []
 forbidden_dependencies = ["storage", "display", "input", "sched", "network"]
 known_violations = []
@@ -1802,7 +1805,7 @@ public_api = [
   "update_gate::verify_tuf_chain",
 ]
 allowed_callers = []
-dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "instructions", "irq", "memory", "once", "pci", "scratch", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network", "sysctl", "taskmon"]
+dependencies = ["arch", "boot", "capability", "diagnostics", "driver", "instructions", "irq", "memory", "once", "pci", "scratch", "security", "sched", "storage", "sync", "testing", "time", "display", "input", "network", "sysctl", "taskmon", "proc_dev"]
 forbidden_dependencies = []
 known_violations = []
 context = ["BOOT", "KERNEL"]

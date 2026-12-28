@@ -1182,6 +1182,16 @@ fn stage_root_arg_mount() {
             );
         }
     }
+    // ADR-891：/proc/processes provider 启动期写一次（任何读者出现之前、单核阶段）。
+    // 注入而非直接依赖：proc_dev 编译期不指 sched，避免 sched->capability->proc_dev->sched 新环。
+    #[cfg(feature = "proc-dev")]
+    {
+        let ok = crate::proc_dev::install_proc_provider(
+            crate::proc::proc_slots(),
+            crate::proc::proc_row_for_dev,
+        );
+        crate::log_info!("proc-dev: provider installed={}", ok);
+    }
 }
 
 fn stage_storage_guard_crash() {

@@ -437,6 +437,23 @@ pub fn proc_reap_gen(proc_id: u16, expected_gen: u32) -> Result<u32, ProcError> 
     proc_reap_inner(proc_id, Some(expected_gen))
 }
 
+/// ADR-891：/proc/processes 的 provider 适配器——把 `ProcInfo` 的整数观测子集填进
+/// 内容层 `ProcRow`。只在 proc-dev 档编译；boot 期由 integration 一次性安装进
+/// `proc_dev` 的 Once 槽（proc_dev 编译期不依赖 sched，避免新 SCC）。
+#[cfg(feature = "proc-dev")]
+pub fn proc_row_for_dev(idx: usize) -> Option<crate::proc_dev::ProcRow> {
+    let i = proc_info(idx)?;
+    Some(crate::proc_dev::ProcRow {
+        pid: i.pid,
+        gen: i.gen,
+        threads: i.threads,
+        job: i.job,
+        terminated: i.terminated,
+        exit_code: i.exit_code,
+        parent: i.parent_pid,
+    })
+}
+
 fn proc_reap_inner(proc_id: u16, expected_gen: Option<u32>) -> Result<u32, ProcError> {
     let reaped = mm::with_vmm_lock(|| {
         let s = st();
