@@ -3177,6 +3177,82 @@ fn argv0_of(args: &[u8]) -> Option<&str> {
 /// 签名本身在 BOOT 阶段对同一块盘上的包验过（`sign::publish_cover`）；这里比的是它承诺的
 /// 名字与载荷摘要。**不重读 24 KiB 公钥/签名**：那需要每个 CPU 一份静态区，而"验的与跑的是
 /// 同一块盘"的性质由启动阶段那一次验签已经给出（ADR-115 补记三记这笔取舍）。
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+use crate::{filesystem as fsys_exec_ns};
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+use fsys_exec_ns::aurorafs as afs_exec_mod;
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+use fsys_exec_ns::vfs as vfs_exec_mod;
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+use crate::{sign as sign_exec_mod};
+
+/// ADR-886：AuroraFS 文件的签名覆盖执行校验。与 FAT 分支同一判据：流式读盘算 SHA-256、
+/// 解析可执行段并比对子 AS 内实际映射字节、封存可执行帧；任何不符 fail-closed 拒启。
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+fn exec_gate_aurora(
+    name: &str,
+    port: u8,
+    mut cursor: afs_exec_mod::AuroraCursor,
+    size: usize,
+    as_slot: u16,
+) -> Option<u64> {
+    let cov = sign_exec_mod::cover();
+    if size != cov.pay_len {
+        return Some(exec_deny(name, "大小不符"));
+    }
+    let disk = vfs_exec_mod::AhciDisk { port };
+    let mut buf = [0u8; 512];
+    let mut plen = 0usize;
+    while plen < buf.len() {
+        match cursor.read_chunk(&disk, &mut buf[plen..]) {
+            Ok(0) => break,
+            Ok(n) => plen += n,
+            Err(_) => return Some(exec_deny(name, "读盘失败")),
+        }
+    }
+    let mut h = sign_exec_mod::Hasher::new();
+    h.update(&buf[..plen]);
+    let Some((segs, nseg)) = exec_segments(&buf[..plen], size) else {
+        return Some(exec_deny(name, "镜像头不符"));
+    };
+    if !exec_binding_chunk(as_slot, &segs[..nseg], 0, &buf[..plen]) {
+        return Some(exec_deny(name, "映射不符"));
+    }
+    let mut got = plen;
+    if got > cov.pay_len {
+        return Some(exec_deny(name, "超长"));
+    }
+    if cursor.seek(&disk, plen as u32).is_err() {
+        return Some(exec_deny(name, "读盘失败"));
+    }
+    loop {
+        match cursor.read_chunk(&disk, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                h.update(&buf[..n]);
+                if !exec_binding_chunk(as_slot, &segs[..nseg], got as u64, &buf[..n]) {
+                    return Some(exec_deny(name, "映射不符"));
+                }
+                got += n;
+                if got > cov.pay_len {
+                    return Some(exec_deny(name, "超长"));
+                }
+            }
+            Err(_) => return Some(exec_deny(name, "读盘失败")),
+        }
+    }
+    let d = h.finish();
+    if got != cov.pay_len || d != cov.pay_digest {
+        return Some(exec_deny(name, "摘要不符"));
+    }
+    if !seal_exec_frames(as_slot, &segs[..nseg]) {
+        return Some(exec_deny(name, "封存失败"));
+    }
+    EXEC_VERIFIED.fetch_add(1, Ordering::Relaxed);
+    crate::log_info!("exec-verify: 判=通过 名={} 字节={}", name, got);
+    None
+}
+
 #[cfg(feature = "fs-open")]
 #[inline(never)]
 fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
@@ -3201,8 +3277,10 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
         Ok(Opened::File { port, part, cursor, stat }) => (port, part, cursor, stat.size as usize),
         Ok(Opened::Dir { .. }) => return Some(exec_deny(name, "不是文件")),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        Ok(Opened::AuroraFile { .. }) | Ok(Opened::AuroraDir { .. }) =>
-            return Some(exec_deny(name, "Aurora执行未支持")),
+        Ok(Opened::AuroraFile { port, cursor, stat }) =>
+            return exec_gate_aurora(name, port, cursor, stat.size as usize, as_slot),
+        Ok(Opened::AuroraDir { .. }) =>
+            return Some(exec_deny(name, "不是文件")),
         Err(e) => {
             crate::log_warn!("exec-verify: 打开失败 tag={}", e.tag());
             return Some(exec_deny(name, "打不开"));

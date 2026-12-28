@@ -560,29 +560,37 @@ impl AuroraCursor {
         let store = self.check_root(disk)?;
         self.check_header(&store)?;
         let want = dst.len().min(self.size as usize - self.position as usize);
-        let sector_index = self.position as u64 / SECTOR_BYTES as u64;
-        let in_sector = self.position as usize % SECTOR_BYTES;
-        let payload_lba = self.data_lba.checked_add(1)
-            .and_then(|lba| lba.checked_add(sector_index))
-            .ok_or(super::vfs_ro::VfsError::Aurora)?;
-        let mut sector = [0u8; SECTOR_BYTES];
-        store.read_data(payload_lba, &mut sector)
-            .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
-        let n = want.min(SECTOR_BYTES - in_sector);
-        let next = self.position + n as u32;
-        // 读到数据头完整载荷末尾才喂零填充并做全量 finish；truncate 缩短后的逻辑 EOF（小于头载荷）只读逻辑字节。
-        let full_tail = next as usize == self.verifier.header().payload_bytes as usize;
-        let consume_end = if full_tail { SECTOR_BYTES } else { in_sector + n };
+        let header_payload = self.verifier.header().payload_bytes as usize;
+        // ADR-886：单次调用跨扇区读满 `want`（原先一次只读一个扇区最多 512B，导致 ring3 读 ELF
+        // 每 512B 就重做一次 superblock/root/header 校验）。verifier 与 position 用局部变量
+        // 推进，全部成功后才写回，保证中途失败时不推进游标。
         let mut verifier = self.verifier;
-        verifier.update(&sector[in_sector..consume_end])
-            .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
-        if full_tail {
-            verifier.finish().map_err(|_| super::vfs_ro::VfsError::Aurora)?;
+        let mut sector = [0u8; SECTOR_BYTES];
+        let mut done = 0usize;
+        while done < want {
+            let pos = self.position as usize + done;
+            let sector_index = pos / SECTOR_BYTES;
+            let in_sector = pos % SECTOR_BYTES;
+            let payload_lba = self.data_lba.checked_add(1)
+                .and_then(|lba| lba.checked_add(sector_index as u64))
+                .ok_or(super::vfs_ro::VfsError::Aurora)?;
+            store.read_data(payload_lba, &mut sector)
+                .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
+            let n = (want - done).min(SECTOR_BYTES - in_sector);
+            let next = pos + n;
+            let full_tail = next == header_payload;
+            let consume_end = if full_tail { SECTOR_BYTES } else { in_sector + n };
+            verifier.update(&sector[in_sector..consume_end])
+                .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
+            if full_tail {
+                verifier.finish().map_err(|_| super::vfs_ro::VfsError::Aurora)?;
+            }
+            dst[done..done + n].copy_from_slice(&sector[in_sector..in_sector + n]);
+            done += n;
         }
-        dst[..n].copy_from_slice(&sector[in_sector..in_sector + n]);
         self.verifier = verifier;
-        self.position = next;
-        Ok(n)
+        self.position += done as u32;
+        Ok(done)
     }
 
     pub fn seek(&mut self, disk: &dyn Block, newpos: u32) -> Result<u32, super::vfs_ro::VfsError> {

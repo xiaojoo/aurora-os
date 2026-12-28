@@ -114,7 +114,7 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 - **仍未做（适用范围与后端边界，不与上面混账）**：
   · `*at`（104–109 号：`openat`/`mkdirat`/`renameat`/`unlinkat`/`truncate`/`ftruncate`）只在 `aurorafs-rw` 档接 AuroraFS 后端，其它档回 `E_NOSYS`；FAT32 卷不接这组新号。`rename` 目标已存在返回 `E_EXISTS`（不支持原子替换覆盖）；`truncate`/`ftruncate` 只支持缩小或不变（不支持扩展到更大长度）。
   · `rootfstype=aurorafs` 仅支持**整盘** AuroraFS 根（默认绑定 `aurorafs::PORT` 整盘）；`root=PARTUUID` 的 GPT 分区 AuroraFS 根未支持（`root_part()` 非空时明确 fail-closed `NotAuroraFs`，不静默退回 FAT）。
-  · 不支持从 AuroraFS 根 `exec` 执行 ELF（`exec_deny` 边界保留）；不支持写时映射 mmap 文件页（文件接口走 read/write）；写缓存单文件上限 64 KiB、总缓存项 16。
+  · 从 AuroraFS 执行 ELF 现支持静态 `ET_EXEC`（ADR-886，经 ring3 装载模型与签名覆盖闸），不支持 `PT_INTERP` 动态链接/`ET_DYN` PIE，也尚未在 boot 产品启动链默认从 `/sbin/init` 自启 PID1（当前自启 PID1 仍用内嵌夹具）；不支持写时映射 mmap 文件页；写缓存单文件上限 64 KiB、总缓存项 16。另 `CowAllocator` 的 `ALLOC_BLOCKS=128`（格式位图上限 256 块）使卷可分配数据块有限，容不下 309 KiB 级 BusyBox（需扩位图格式 ADR）。
   · 并发多挂载者、真实断电/掉电注入、真机磁盘写入均未验证。
 
 ### 4.2 TCP：多段在途的拥塞控制联动（重传队列已按 ADR-753 落地，见 §5.4）
