@@ -1435,8 +1435,49 @@ def ensure_fat_s5() -> list[str]:
     return []
 
 
+def ensure_aurorafs_pid1_image() -> list[str]:
+    """ADR-889：构建不内嵌的 p2init example，连同 busybox 与 MOTD 预置进 AuroraFS 根卷。"""
+    import struct as _struct
+    target_dir = BUILD / "p2init-cargo-target"
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", "aurora-user-init", "--bin", "p2init", "--features", "p2init-bin"],
+        cwd=str(ROOT), env={**env(), "CARGO_TARGET_DIR": str(target_dir), "RUSTFLAGS": SHELL_RUSTFLAGS},
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode != 0:
+        return ["p2init example 构建失败：" + (r.stdout + r.stderr)[-2000:]]
+    built = target_dir / TARGET / "debug" / "p2init"
+    if not built.is_file():
+        return ["p2init example 产物不存在"]
+    init_bytes = built.read_bytes()
+    if len(init_bytes) < 64 or init_bytes[:4] != b"\x7fELF":
+        return ["p2init 产物不是 ELF64"]
+    etype = _struct.unpack_from("<H", init_bytes, 16)[0]
+    phoff = _struct.unpack_from("<Q", init_bytes, 32)[0]
+    phentsize, phnum = _struct.unpack_from("<HH", init_bytes, 54)
+    has_interp = any(_struct.unpack_from("<I", init_bytes, phoff + i * phentsize)[0] == 3 for i in range(phnum))
+    if etype != 2 or has_interp:
+        return [f"p2init 不是静态 ET_EXEC（type={etype} interp={has_interp}）"]
+    init_elf = BUILD / "p2-sbin-init.elf"
+    init_elf.write_bytes(init_bytes)
+    motd = BUILD / "p2-motd.txt"
+    motd.write_bytes(b"AuroraFS rootfs MOTD: P2 disk init\n")
+    if sh([str(CARGO), "run", "-q", "-p", "host-aurorafs", "--example", "mkfs", "--", str(AURORA_IMG),
+           "--add", str(init_elf), "/sbin/init",
+           "--add", str(ROOT / "kernel" / "fixtures" / "busybox.elf"), "/bin/busybox",
+           "--add", str(motd), "/etc/MOTD.TXT"]) != 0:
+        return ["带预置 rootfs 的 mkfs 退出非零"]
+    if sh([sys.executable, str(AURORA_VERIFY), str(AURORA_IMG), "--allow-extra"]) != 0:
+        return ["AuroraFS 预置根卷 Python 独立校验失败"]
+    print(f"AuroraFS P2 根卷预置：/sbin/init={len(init_bytes)} 字节 /bin/busybox={len((ROOT / 'kernel' / 'fixtures' / 'busybox.elf').read_bytes())} 字节 /etc/MOTD.TXT")
+    return []
+
+
 def ensure_aurorafs_image() -> list[str]:
     """用 Rust mkfs 生成产品卷，再由 Python 独立解码/校验同一份字节。"""
+    extra = os.environ.get("AURORA_EXTRA_CMDLINE", "")
+    if "rootfstype=aurorafs" in extra and "init=" in extra:
+        return ensure_aurorafs_pid1_image()
     if sh([str(CARGO), "run", "-q", "-p", "host-aurorafs", "--example", "mkfs", "--", str(AURORA_IMG)]) != 0:
         return ["AuroraFS mkfs 退出非零"]
     if not AURORA_IMG.exists():

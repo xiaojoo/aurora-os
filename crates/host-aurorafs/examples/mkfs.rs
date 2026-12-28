@@ -1,7 +1,8 @@
 use host_aurorafs::alloc::{self, AllocatorRecord};
 use host_aurorafs::btree::{BTree, SequentialNodeAllocator};
 use host_aurorafs::data;
-use host_aurorafs::namespace::{self, EntryKind, InodeRecord, RootManifest};
+use host_aurorafs::namespace::{self, EntryKind, InodeRecord, Namespace, RootManifest};
+use host_aurorafs::write::{execute, execute_mkdir, WriteRequest};
 use host_aurorafs::{
     encode_slot, BlockData, DataStore, RecordStore, Selection, SelectionReason, Slot, Store,
     Superblock, TransactionSelection, SLOT_BYTES,
@@ -109,8 +110,100 @@ fn allocator_record(slot: Slot, generation: u64, ranges: &[(u64, u64)]) -> Alloc
     AllocatorRecord { slot, generation, used, bitmap }
 }
 
+struct CowNode(alloc::CowAllocator<{ alloc::BITMAP_BLOCKS }>);
+
+impl host_aurorafs::btree::NodeAllocator for CowNode {
+    type Error = alloc::AllocError;
+    fn allocate(&mut self) -> Result<u64, Self::Error> {
+        self.0.allocate(1).map(|a| u64::from(a.start))
+    }
+    fn allocate_run(&mut self, count: u64) -> Result<u64, Self::Error> {
+        let n = u32::try_from(count).map_err(|_| alloc::AllocError::InvalidCount)?;
+        self.0.allocate(n).map(|a| u64::from(a.start))
+    }
+    fn record(&self) -> Option<AllocatorRecord> { Some(self.0.record()) }
+    fn record_for_publish(&self) -> Option<AllocatorRecord> { Some(self.0.record_for_publish()) }
+}
+
+fn cur_manifest(store: &ImageStore, root_lba: u64) -> io::Result<RootManifest> {
+    let mut bytes = [0u8; SLOT_BYTES];
+    store.read_data(root_lba + 1, &mut bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    io_err(namespace::decode_manifest(&bytes))
+}
+
+fn preseed_adds(store: &ImageStore, adds: &[(String, String)]) -> Result<(), Box<dyn std::error::Error>> {
+    if adds.is_empty() { return Ok(()); }
+    let mut txn = host_aurorafs::read_transaction(store).map_err(|e| format!("read_transaction: {e:?}"))?;
+    let mut allocator = CowNode(alloc::CowAllocator::new());
+    allocator.0.restore_record(txn.allocator).map_err(|e| format!("restore_record: {e:?}"))?;
+    let mut root = cur_manifest(store, txn.root.superblock.root_lba)?.btree_root_lba;
+
+    for (_, dest) in adds {
+        if !dest.starts_with('/') || dest.ends_with('/') {
+            return Err(format!("invalid dest path {dest}").into());
+        }
+        // 逐级确保父目录存在（经 execute_mkdir 真实 COW 事务）。
+        let parts: Vec<&str> = dest.split('/').filter(|s| !s.is_empty()).collect();
+        let mut prefix = String::new();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            prefix.push('/');
+            prefix.push_str(part);
+            if lookup_on(store, prefix.as_bytes()).is_some() {
+                continue;
+            }
+            let ec = cur_manifest(store, txn.root.superblock.root_lba)?.entry_count;
+            let rec = allocator.0.record_for_publish();
+            let gen = txn.root.superblock.generation;
+            execute_mkdir(store, &mut allocator, &mut root, &mut txn, prefix.as_bytes(), gen, rec, ec, |p: &[u8]| lookup_on(store, p))
+                .map_err(|e| format!("mkdir {prefix} failed: {e:?}"))?;
+        }
+    }
+
+    for (local, dest) in adds {
+        let data = fs::read(local)?;
+        let ec = cur_manifest(store, txn.root.superblock.root_lba)?.entry_count;
+        let rec = allocator.0.record_for_publish();
+        let gen = txn.root.superblock.generation;
+        let req = WriteRequest { path: dest.as_bytes(), data: &data, expect_inode: 0 };
+        execute(store, &mut allocator, &mut root, &mut txn, &req, |p: &[u8]| lookup_on(store, p), gen, rec, ec)
+            .map_err(|e| format!("write {dest} failed: {e:?}"))?;
+        println!("mkfs --add: {local} -> {dest} bytes={}", data.len());
+    }
+
+    // 终检：从盘重挂载，scan 对账 entry_count，目标大小全部匹配。
+    let sel = host_aurorafs::read_transaction(store).map_err(|e| format!("final read_transaction: {e:?}"))?;
+    let ns = Namespace::mount(store, sel.root.superblock.root_lba, sel.root.superblock.root_generation)
+        .map_err(|e| format!("final mount: {e:?}"))?;
+    ns.scan(|_| true).map_err(|e| format!("final scan entry_count mismatch: {e:?}"))?;
+    for (local, dest) in adds {
+        let want = fs::metadata(local)?.len();
+        let got = ns.lookup(dest.as_bytes()).map_err(|e| format!("lookup {dest}: {e:?}"))?
+            .ok_or_else(|| format!("missing {dest} after mkfs"))?;
+        if got.size_bytes != want {
+            return Err(format!("size mismatch on {dest}: {} != {want}", got.size_bytes).into());
+        }
+    }
+    Ok(())
+}
+
+fn lookup_on(store: &ImageStore, path: &[u8]) -> Option<InodeRecord> {
+    let sel = host_aurorafs::read_transaction(store).ok()?;
+    let ns = Namespace::mount(store, sel.root.superblock.root_lba, sel.root.superblock.root_generation).ok()?;
+    ns.lookup(path).ok().flatten()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let output = env::args_os().nth(1).ok_or("usage: mkfs <image>")?;
+    let mut args = env::args().skip(1);
+    let output = args.next().ok_or("usage: mkfs <image> [--add <local> <dest>]...")?;
+    let mut adds = Vec::new();
+    while let Some(flag) = args.next() {
+        if flag != "--add" {
+            return Err(format!("unexpected mkfs argument {flag}").into());
+        }
+        let local = args.next().ok_or("missing local file after --add")?;
+        let dest = args.next().ok_or("missing dest path after --add")?;
+        adds.push((local, dest));
+    }
     // ADR-887：2048 扇区（1 MiB），与 32×u64 位图可寻址 LBA 0..2047 完全重合。
     let store = ImageStore::new(alloc::BITMAP_BLOCKS);
     let old_root = Superblock {
@@ -195,6 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if selected.root.slot != Slot::B || selected.root.superblock.root_lba != 4 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "transaction not selected").into());
     }
+    preseed_adds(&store, &adds)?;
     fs::write(output, store.bytes.borrow().as_slice())?;
     println!("aurorafs image: {} bytes root={} generation={}", store.bytes.borrow().len(), selected.root.superblock.root_lba, selected.root.superblock.root_generation);
     Ok(())

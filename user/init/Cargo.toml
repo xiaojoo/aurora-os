@@ -9,6 +9,14 @@ publish = false
 name = "init"
 path = "src/main.rs"
 
+[[bin]]
+name = "p2init"
+path = "src/bin/p2init.rs"
+required-features = ["p2init-bin"]
+
+[features]
+p2init-bin = []
+
 [lints]
 workspace = true
 
