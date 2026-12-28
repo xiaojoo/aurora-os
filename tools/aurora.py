@@ -1473,9 +1473,38 @@ def ensure_aurorafs_pid1_image() -> list[str]:
     return []
 
 
+def ensure_dynlink_image() -> list[str]:
+    """ADR-893（S2.5a）：dynprobe + 合成动态夹具（MAIN.DYN/INTERP.STUB）预置进 AuroraFS 根卷。"""
+    target_dir = BUILD / "dynprobe-cargo-target"
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", "aurora-user-init", "--bin", "dynprobe", "--features", "dynprobe-bin"],
+        cwd=str(ROOT), env={**env(), "CARGO_TARGET_DIR": str(target_dir), "RUSTFLAGS": SHELL_RUSTFLAGS},
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode != 0:
+        return ["dynprobe 构建失败：" + (r.stdout + r.stderr)[-2000:]]
+    built = target_dir / TARGET / "debug" / "dynprobe"
+    if not built.is_file():
+        return ["dynprobe 产物不存在"]
+    fx = BUILD / "dynlink-fixtures"
+    if sh([sys.executable, str(ROOT / "tools" / "make_dynlink_fixtures.py"), str(fx)]) != 0:
+        return ["动态夹具生成失败"]
+    if sh([str(CARGO), "run", "-q", "-p", "host-aurorafs", "--example", "mkfs", "--", str(AURORA_IMG),
+           "--add", str(built), "/sbin/dynprobe.elf",
+           "--add", str(fx / "MAIN.DYN"), "/MAIN.DYN",
+           "--add", str(fx / "INTERP.STUB"), "/INTERP.STUB"]) != 0:
+        return ["dynlink mkfs 退出非零"]
+    if sh([sys.executable, str(AURORA_VERIFY), str(AURORA_IMG), "--allow-extra"]) != 0:
+        return ["AuroraFS dynlink 预置卷 Python 独立校验失败"]
+    print("AuroraFS dynlink 根卷预置：/sbin/dynprobe.elf /MAIN.DYN /INTERP.STUB")
+    return []
+
+
 def ensure_aurorafs_image() -> list[str]:
     """用 Rust mkfs 生成产品卷，再由 Python 独立解码/校验同一份字节。"""
     extra = os.environ.get("AURORA_EXTRA_CMDLINE", "")
+    if "rootfstype=aurorafs" in extra and "init=/sbin/dynprobe.elf" in extra:
+        return ensure_dynlink_image()
     if "rootfstype=aurorafs" in extra and "init=" in extra:
         return ensure_aurorafs_pid1_image()
     if sh([str(CARGO), "run", "-q", "-p", "host-aurorafs", "--example", "mkfs", "--", str(AURORA_IMG)]) != 0:

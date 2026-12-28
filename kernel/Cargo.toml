@@ -115,6 +115,8 @@ aurorafs-rw = ["fs-open", "aurorafs"]
 proc-dev = ["fs-open"]
 # ADR-892（S2.2）：mount/umount2/switch_root 与动态挂载表。默认关（ADR-298 先例）。
 mount = ["fs-open"]
+# ADR-893（S2.5）：动态链接（PT_INTERP/ET_DYN 解析、auxv、AT_RANDOM）。默认关。
+dynlink = ["fs-open"]
 # S6：flush 负样本，命令未完成却必须被判定为不可发布。
 fault-ahci-flush-timeout = []
 # S6：root 发布跳过 flush 的负样本。

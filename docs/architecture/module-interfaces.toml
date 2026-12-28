@@ -1902,7 +1902,7 @@ known_scc = [
   # ADR-754: +1 (`spawn_user_held` 的签名里 `mm::MmError` 那一行；保持位本身不碰 memory)。
   # ADR-861：dyntable 从 memory 提升为 crate 根叶模块；实测 sched->memory 仍为 265
   # （`use` 行不计站点，别名只挡住信号正文里的 `dyntable::` 短名），棘轮不变。
-  "sched->memory" = 265
+  "sched->memory" = 266  # ADR-893：process_start 填 AT_RANDOM 的 vmo_write，265→266
   "sched->network" = 151
   "sched->storage" = 128  # ADR-892：三号实现 + mount_err + open 计数钩子，116→128（ADR-883 曾收紧）
   # ADR-872：signal::interrupt_pending 接入等待中断；sched/user.rs 顶层引入
@@ -1918,7 +1918,7 @@ known_scc = [
   "storage->sched" = 4
   "storage->sync" = 16  # ADR-892：DYN 的 IrqSpinLock::new + RANK_MOUNT_TABLE，14→16
   "network->security" = 2
-  "sched->security" = 21
+  "sched->security" = 22  # ADR-893：AT_RANDOM 的 security::rand::fill，21→22
   "security->arch" = 6
   "security->sync" = 2
   "security->time" = 3

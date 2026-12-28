@@ -14,8 +14,15 @@ name = "p2init"
 path = "src/bin/p2init.rs"
 required-features = ["p2init-bin"]
 
+[[bin]]
+name = "dynprobe"
+path = "src/bin/dynprobe.rs"
+required-features = ["dynprobe-bin"]
+
 [features]
 p2init-bin = []
+# ADR-893（S2.5a）：动态链接端到端探针（启用 rt 的 dynlink 装载）。
+dynprobe-bin = ["aurora-user-runtime/dynlink"]
 
 [lints]
 workspace = true

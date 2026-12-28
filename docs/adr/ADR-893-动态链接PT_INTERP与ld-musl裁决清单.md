@@ -1,6 +1,6 @@
 # ADR-893：动态链接（PT_INTERP / ld-musl，S2.5）——契约草案与裁决问题清单
 
-状态：已采纳（2026-12-28 使用者逐项裁决 D1–D10 均 A；D5-B 多对象签名清单记 TODO 后补；S2.5a 实施中，补记见文末）
+状态：已采纳·S2.5a 已验证（2026-12-28 使用者逐项裁决 D1–D10 均 A；S2.5a 实施并验证，补记见文末；S2.5b/c 待做）
 关联：ADR-886（exec 签名覆盖闸）、ADR-889（盘根 PID1）、ADR-892（mount 族 110–119 预留）、ADR-130/131（SI 页 argv 与用户态装载器）、ADR-602  BACKLOG（tools/s5 musl 1.2.5 端口管线）、ADR-044（SCC/棘轮）、ADR-298（特性隔离）
 
 ## 一、现状事实（代码核实，2026-12-28）
@@ -78,13 +78,22 @@
 
 PIE 主程序（D8）；多对象签名清单（D5 子 ADR）；dlopen/dlsym 运行期装载；符号版本（GNU versioning）完整语义；AT_HWCAP/vDSO；真机/VMware。
 
+**S2.5b 显式任务（S2.5a 实施中发现）**：rt 装载器目前要求段 va 绝对页对齐（`va % PAGE == 0`），真实 musl ld.so 的 PT_LOAD va 是相对非对齐的（如 0x12d0）——S2.5b 须给 rt parse/map 加标准页圆整（map 到 floor(va)，文件内容在首页内偏移 lead=va%PAGE，Seg 增 lead 字段）。S2.5a 合成夹具用 `-Wl,-z,separate-code` 强制段对齐绕过，已验证装载链机制。
+
 ## 五、裁决记录（2026-12-28，使用者逐项裁决）
 
 - **D1–D4、D6–D10 均＝A**（推荐项）：Linux 同形分工；扩展 tools/s5 端口管线；PT_INTERP 产物 Linux 初始栈＋最小 auxv；**SYS_ARCH_PRCTL=120**（SET_FS=0x1002/GET_FS=0x1003，PT_TLS variant II，wrfsbase 新 unsafe U1 须登记）；复用钉版供应链；三片 S2.5a/b/c＋特性 dynlink 默认关；PIE 延后（裸 ET_DYN 仍拒）；绑定交给 ld.so；验证按第二台仪器＋变异≥3＋五档零回归。
 - **D5＝A，B 记 TODO**：首片 dev 档未签名动态对象按对象计数放行、签名档 fail-closed；**多对象签名清单（interp＋DT_NEEDED 覆盖的 manifest 格式）立 TODO 后补**（BACKLOG 登记），不在 S2.5a/b/c 内。
 
-## 六、实测补记
+## 六、实测补记（S2.5a，2026-12-28，WSL2 KVM `/root/adr890-verify`，基线 `a55f3d39`＝ADR-892 分支）
 
-（分片实施后填写。）
+1. **交付**：① 内核 elf.rs：PT_INTERP 提取（≤64B、NUL/可打印校验，BadInterp 新错误码）、ET_DYN+interp 放行、裸 ET_DYN 仍拒（D8）、`has_interp` 供 exec 闸；② exec_gate 签名档遇动态对象 fail-closed（D5，D5-B TODO 在 BACKLOG）；③ process_start 在 SI 页偏移 512 填 AT_RANDOM 16B（security::rand::fill，熵不足 fail-closed）；④ rt elf.rs：ET_DYN 解析 + interp 提取 + `parse_interp`（解释器是裸 ET_DYN，豁免主程序那条拒绝）+ `map_segs_base`；⑤ rt exec.rs：`load_dyn`/`spawn_dyn`/`start_dyn`——主+解释器按基址映射（MAIN_DYN_BASE=+4GiB、INTERP_BASE=+8GiB）、Linux 初始栈（argc/argv/envp/auxv 十字最小集，rsp 16 对齐）、跳解释器入口；⑥ 特性 `dynlink=["fs-open"]`（内核）与 `dynlink`（rt）/`dynprobe-bin`（user/init）默认关；⑦ 合成夹具 `tools/make_dynlink_fixtures.py`（NDK clang `-z separate-code` 编 ET_DYN stub，校验 auxv 四值后 exit(0)，不符 exit(100+i)；Python 手造 MAIN.DYN）；⑧ `user/init/src/bin/dynprobe.rs` 端到端探针 + `tools/verify_dynlink.py` 宿主验证（复用 ADR-885 R1 白名单）；⑨ aurora.py `ensure_dynlink_image`（init=/sbin/dynprobe.elf 触发 mkfs --add 三件预置 + Python 独立校验）。
+2. **静态门禁**：`do_check` **56/56**。unsafe 登记：dynprobe U5×2（whitelist [modules] + census 同名段，total 716→718、U5 249→251）；棘轮 sched→memory 265→266（vmo_write）、sched→security 21→22（rand::fill）登记增长；syzkaller 号表重生成（109 条）；subprocess encoding 门禁补齐。
+3. **QEMU（KVM）**：dynlink 档 **PASS(33) 212/212**，`t_dynlink_elf` 十格全真（exec_interp/dyn_interp/bare_dyn_rej/exec_plain/bad_fsz/bad_nul/bad_inner/bad_oob/reloc_rej/has_interp）；内核 ELF sha256 `509d5de8c6e751b9c645f987ca97ad3269eda63dbd49db78d39e7aa9265cbfe1`。**端到端**：`verify_dynlink` **PASS**——盘根 dynprobe 装载 MAIN.DYN（ET_DYN+PT_INTERP）→ INTERP.STUB → auxv 四值校验 exit(0) → `dynprobe: DYNLINK-E2E-OK` + PID1 `退出码=Some(0) ok=true`。
+4. **变异证红**：M1 rt AT_BASE+0x1000 → stub exit≠0、E2E 见证消失（verify FAIL）；M2 裸 ET_DYN 闸放开 → bare_dyn_rej=false、**FAIL(35)**；M3 interp NUL 位置闸放开 → bad_inner=false、**FAIL(35)**（首轮 HANG 为计时偶发，重跑干净 FAIL）。三者还原后 dynlink **PASS(33) 212/212** + verify_dynlink PASS。
+5. **零回归**：默认 118/118、fs-open 211/211、aurorafs-rw 222/222、proc-dev 212/212、mount,fs-rw 221/221 全 **PASS(33)**。
+6. **实施中发现**：① 解释器本身是裸 ET_DYN（ld.so 无 PT_INTERP）——parse_interp 豁免，主程序裸 ET_DYN 拒绝不变；② rt parse 要求段 va 绝对页对齐，真实 musl 段 va 相对非对齐——**S2.5b 须加页圆整**（已记 §四），S2.5a 夹具用 `-z separate-code` 对齐；③ RTError 是负 i64，探针打印须取负；④ P2_PID1_OK 是原子布尔不是串口串，见证取 `ok=true` 行。
+7. **字节对账**：17 个改动文件 Windows/WSL sha256 完全一致。
+8. **未做 / 未验证**：S2.5b（tools/s5 动态管线 + 120 号 SYS_ARCH_PRCTL + TLS + 页圆整 + ld.so tag 全覆盖）、S2.5c（真实 musl 动态 hello 端到端）；多对象签名清单（D5-B TODO）；PIE；完整判定链留合并态重验（890/891/892/893 四片叠加）；Miri/fuzz、真机、VMware 未跑。AOCI：mm.rs 未变动第 10 条未触发，MCP 工具不在本会话工具表。
 
 > AI生成

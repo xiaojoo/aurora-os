@@ -32,6 +32,9 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 0x3e;
 const PT_LOAD: u32 = 1;
+/// ADR-893：程序解释器段（动态链接）。
+#[cfg(feature = "dynlink")]
+const PT_INTERP: u32 = 3;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -83,6 +86,9 @@ pub enum ElfError {
     EntryNotLoaded,
     /// `e_entry` 所在的那个段没有执行权限
     EntryNotExecutable,
+    /// ADR-893：PT_INTERP 形状非法（长度越界/无 NUL/内嵌 NUL/不可打印）
+    #[cfg(feature = "dynlink")]
+    BadInterp,
 }
 
 /// 一个已加载段的位置与权限。这里**不**保存指向文件的引用：
@@ -131,6 +137,15 @@ pub struct Program {
     pub n: usize,
     /// 文件里程序头的数量（含非 PT_LOAD 的那些）——用例要能报出"读了几个、收了几个"
     pub phnum: usize,
+    /// ADR-893：解释器路径（PT_INTERP，NUL 剥离，≤64B）。
+    #[cfg(feature = "dynlink")]
+    pub interp: [u8; 64],
+    /// ADR-893：解释器路径长度（0 = 无 PT_INTERP）。
+    #[cfg(feature = "dynlink")]
+    pub interp_len: u8,
+    /// ADR-893：ET_DYN（带 interp）——段 vaddr 是相对基址的偏移。
+    #[cfg(feature = "dynlink")]
+    pub is_dyn: bool,
 }
 
 impl Program {
@@ -190,14 +205,14 @@ pub fn parse(bytes: &[u8]) -> Result<Program, ElfError> {
     if e_machine != EM_X86_64 {
         return Err(ElfError::WrongMachine);
     }
-    // ET_DYN 的地址是"装载基址 + 相对偏移"，需要重定位表才能定下来。
-    // 本版本没有重定位器，所以这里**明确拒绝**——而不是把 base 当 0 硬塞进去，
-    // 那种做法的表现是"程序进去了但一跳转就故障"，比拒绝难查一个数量级。
+    // ET_DYN 的地址是"装载基址 + 相对偏移"。ADR-893（dynlink 档）：带 PT_INTERP 的
+    // ET_DYN 放行（重定位由用户态 ld.so 做，内核零重定位器）；裸 ET_DYN（PIE）仍拒。
+    #[cfg(not(feature = "dynlink"))]
     if e_type == ET_DYN {
         return Err(ElfError::RelocationUnsupported);
     }
-    if e_type != ET_EXEC {
-        // 共享库(ET_DYN)在上面已经单独拒绝过；走到这里的是 .o / core / e_type 乱值
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        // .o / core / e_type 乱值
         return Err(ElfError::NotExecutableImage);
     }
     if (e_phentsize as usize) < PHDR_BYTES {
@@ -226,6 +241,12 @@ pub fn parse(bytes: &[u8]) -> Result<Program, ElfError> {
         }; MAX_LOAD_SEGMENTS],
         n: 0,
         phnum,
+        #[cfg(feature = "dynlink")]
+        interp: [0u8; 64],
+        #[cfg(feature = "dynlink")]
+        interp_len: 0,
+        #[cfg(feature = "dynlink")]
+        is_dyn: e_type == ET_DYN,
     };
 
     for i in 0..phnum {
@@ -233,6 +254,27 @@ pub fn parse(bytes: &[u8]) -> Result<Program, ElfError> {
         // 只读前 PHDR_BYTES 个字节：`e_phentsize` 大于 56 时多出来的是给未来版本留的，
         // 按 ELF 的规则必须忽略（不是"未知就报错"）。
         let ph = bytes.get(at..at + PHDR_BYTES).ok_or(ElfError::PhdrsOutOfBounds)?;
+        // ADR-893：PT_INTERP 提取（路径形状校验；不碰段表）。
+        #[cfg(feature = "dynlink")]
+        if le32(ph, 0).ok_or(ElfError::PhdrsOutOfBounds)? == PT_INTERP {
+            let off = le64(ph, 8).ok_or(ElfError::BadInterp)?;
+            let fsz = le64(ph, 32).ok_or(ElfError::BadInterp)?;
+            if fsz == 0 || fsz > 64 {
+                return Err(ElfError::BadInterp);
+            }
+            let end = off.checked_add(fsz).ok_or(ElfError::BadInterp)?;
+            if end > bytes.len() as u64 {
+                return Err(ElfError::BadInterp);
+            }
+            let path = &bytes[off as usize..end as usize];
+            let nul = path.iter().position(|&c| c == 0).ok_or(ElfError::BadInterp)?;
+            if nul != path.len() - 1 || path[..nul].iter().any(|&c| c < 0x20 || c >= 0x7f) {
+                return Err(ElfError::BadInterp);
+            }
+            out.interp[..nul].copy_from_slice(&path[..nul]);
+            out.interp_len = nul as u8;
+            continue;
+        }
         if le32(ph, 0).ok_or(ElfError::PhdrsOutOfBounds)? != PT_LOAD {
             continue;
         }
@@ -291,6 +333,11 @@ pub fn parse(bytes: &[u8]) -> Result<Program, ElfError> {
         out.n += 1;
     }
 
+    #[cfg(feature = "dynlink")]
+    if e_type == ET_DYN && out.interp_len == 0 {
+        // 裸 ET_DYN（PIE）：D8 裁决延后，fail-closed 不变。
+        return Err(ElfError::RelocationUnsupported);
+    }
     if out.n == 0 {
         return Err(ElfError::NoLoadSegment);
     }
@@ -308,6 +355,28 @@ pub fn parse(bytes: &[u8]) -> Result<Program, ElfError> {
         return Err(ElfError::EntryNotExecutable);
     }
     Ok(out)
+}
+
+/// ADR-893：只扫程序头表找 PT_INTERP（exec 闸用，不做段校验——头块可能不含全部段）。
+#[cfg(feature = "dynlink")]
+pub fn has_interp(head: &[u8]) -> bool {
+    if head.len() < HEADER_BYTES || head[0..4] != [0x7f, b'E', b'L', b'F'] {
+        return false;
+    }
+    let Some(phoff) = le64(head, 32) else { return false };
+    let Some(phentsize) = le16(head, 54) else { return false };
+    let Some(phnum) = le16(head, 56) else { return false };
+    if (phentsize as usize) < PHDR_BYTES {
+        return false;
+    }
+    for i in 0..phnum as usize {
+        let at = (phoff as usize).saturating_add(i * phentsize as usize);
+        let Some(ph) = head.get(at..at + PHDR_BYTES) else { return false };
+        if le32(ph, 0) == Some(PT_INTERP) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 用例与日志用：把错误码翻成一句人话（§9.7 的要求是"拒绝必须可解释"，
@@ -334,5 +403,7 @@ pub fn describe(e: ElfError) -> &'static str {
         ElfError::WxViolation => "段同时可写且可执行：W^X 不允许",
         ElfError::EntryNotLoaded => "e_entry 不在任何 PT_LOAD 里",
         ElfError::EntryNotExecutable => "e_entry 所在段不可执行/不可读",
+        #[cfg(feature = "dynlink")]
+        ElfError::BadInterp => "PT_INTERP 形状非法（ADR-893：越界/无 NUL/内嵌 NUL/不可打印）",
     }
 }

@@ -3327,6 +3327,11 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
         let Some((segs, nseg)) = exec_segments(&buf[..plen], size) else {
             return Some(exec_deny(name, "镜像头不符"));
         };
+        // ADR-893 D5：签名档遇动态对象 fail-closed（多对象签名清单 D5-B 后补）。
+        #[cfg(feature = "dynlink")]
+        if crate::sched::elf::has_interp(&buf[..plen]) {
+            return Some(exec_deny(name, "签名动态对象未支持(ADR-893 D5-B)"));
+        }
         if !exec_binding_chunk(as_slot, &segs[..nseg], 0, &buf[..plen]) {
             return Some(exec_deny(name, "映射不符"));
         }
@@ -3480,6 +3485,18 @@ fn sys_process_start(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
                     crate::log_info!("exec-verify: 判=无覆盖 原因=名字不是内核绝对路径");
                 }
             }
+        }
+    }
+    // ADR-893：AT_RANDOM 16 字节（SI 页偏移 512，dynlink 档）；熵不足 fail-closed。
+    #[cfg(feature = "dynlink")]
+    {
+        let mut rnd = [0u8; 16];
+        if crate::security::rand::fill(&mut rnd).is_err() {
+            crate::log_warn!("dynlink: AT_RANDOM 熵不足，fail-closed");
+            return E_DENIED;
+        }
+        if crate::vmo::vmo_write(vid, 512, &rnd).is_err() {
+            return E_IO;
         }
     }
     let mut area = [0u8; MAX_STARTUP_HANDLES * SI_DESC_BYTES];

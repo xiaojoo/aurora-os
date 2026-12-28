@@ -867,6 +867,6 @@
 | 890 | ADR-890：/proc 与 /dev 合成命名空间首片（S2.1） | 已采纳并验证（2026-12-28 使用者裁决开工；WSL KVM `check 56/56`、proc-dev PASS(33) 212/212、M1–M3 证红复绿、默认/fs-open/aurorafs-rw 三档零回归；顺带修复 ADR-886 遗留 exec_gate AuroraDir 臂漏 cfg；补记见 ADR 文末） | [ADR-890-proc-dev合成命名空间首片.md](ADR-890-proc-dev合成命名空间首片.md) |
 | 891 | ADR-891：/proc/processes 与 Once provider 注入（S2.1b） | 已采纳并验证（2026-12-28；WSL KVM `check 56/56`、proc-dev PASS(33) 212/212、M1–M2 证红复绿、默认/fs-open 零回归；Once 注入解开 sched 环约束；补记见 ADR 文末） | [ADR-891-proc-processes与Once-provider注入.md](ADR-891-proc-processes与Once-provider注入.md) |
 | 892 | ADR-892：mount/umount2/switch_root 与动态挂载表（S2.2） | 已采纳并验证（2026-12-28 使用者逐项裁决 D1–D9；WSL KVM `check 56/56`、mount,fs-rw PASS(33) 221/221、M1–M3 证红复绿、四档零回归、清洁重建两次同 sha；补记见 ADR 文末） | [ADR-892-mount与动态挂载表裁决清单.md](ADR-892-mount与动态挂载表裁决清单.md) |
-| 893 | ADR-893：动态链接（PT_INTERP / ld-musl，S2.5）——契约草案与裁决问题清单 | 提议·待裁决（2026-12-28 起草 D1–D10；现状事实：elf.rs 仅 ET_EXEC、无 auxv/TLS/arch_prctl、tools/s5 musl 端口管线已在；裁决后分 S2.5a/b/c 实施） | [ADR-893-动态链接PT_INTERP与ld-musl裁决清单.md](ADR-893-动态链接PT_INTERP与ld-musl裁决清单.md) |
+| 893 | ADR-893：动态链接（PT_INTERP / ld-musl，S2.5） | 已采纳·S2.5a 已验证（2026-12-28 使用者裁决 D1–D10 均 A；S2.5a：check 56/56、dynlink PASS(33) 212/212、DYNLINK-E2E-OK 端到端、M1–M3 证红复绿、五档零回归；S2.5b/c 待做；补记见 ADR 文末） | [ADR-893-动态链接PT_INTERP与ld-musl裁决清单.md](ADR-893-动态链接PT_INTERP与ld-musl裁决清单.md) |
 
 > AI生成

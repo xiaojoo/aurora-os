@@ -96,8 +96,17 @@ pub struct Loaded {
 /// 无 24 号 seek 的构建也能用：顺序读块 + 按段过滤（[`elf::write_chunk`]）。
 pub fn load(path: &[u8]) -> Result<Loaded, RTError> {
     let fh = file_open(path, 0)?;
-    let r = load_inner(fh);
+    let r = load_inner(fh, false);
     // 无论成败都在这里关文件句柄：内层不再各自 `handle_close(fh)`，避免漏关或双关。
+    let _ = handle_close(fh);
+    r
+}
+
+/// ADR-893：装载解释器（裸 ET_DYN 豁免）。
+#[cfg(feature = "dynlink")]
+pub fn load_interp(path: &[u8]) -> Result<Loaded, RTError> {
+    let fh = file_open(path, 0)?;
+    let r = load_inner(fh, true);
     let _ = handle_close(fh);
     r
 }
@@ -114,7 +123,7 @@ pub fn close_segs(segs: &[Handle; elf::MAX_SEGS], n: usize) {
     }
 }
 
-fn load_inner(fh: Handle) -> Result<Loaded, RTError> {
+fn load_inner(fh: Handle, allow_bare_dyn: bool) -> Result<Loaded, RTError> {
     let st = match file_stat(fh) {
         Ok(s) => s,
         Err(e) => return Err(e),
@@ -132,7 +141,7 @@ fn load_inner(fh: Handle) -> Result<Loaded, RTError> {
                 return Err(RTError::INVALID);
             }
         };
-        match elf::parse(head, st.size() as u64) {
+        match elf::parse_inner_pub(head, st.size() as u64, allow_bare_dyn) {
             Ok(i) => i,
             Err(e) => return Err(e),
         }
@@ -328,6 +337,214 @@ fn start_inner(
     let th = thread_create(proc, l.img.entry, stack_top, 0)?;
     if let Some(slot) = own.get_mut(2 + handles.len()) { *slot = th; }
     process_start(proc, th, si, mapped)?;
+    Ok(proc)
+}
+
+// ===================== ADR-893（S2.5）：动态链接装载 =====================
+
+/// 动态链接装载结果：主镜像 + 解释器（各自段 VMO 由调用方经 spawn_dyn 关闭）。
+#[cfg(feature = "dynlink")]
+pub struct DynLoaded {
+    pub main: Loaded,
+    pub interp: Loaded,
+    pub main_base: u64,
+    pub interp_base: u64,
+}
+
+/// 读主 ELF；带 PT_INTERP 时再读解释器（须为无嵌套 interp 的 ET_DYN）。
+#[cfg(feature = "dynlink")]
+pub fn load_dyn(path: &[u8]) -> Result<DynLoaded, RTError> {
+    let main = load(path)?;
+    if main.img.interp_len == 0 {
+        close_segs(&main.segs, main.img.nseg);
+        return Err(RTError::INVALID);
+    }
+    let ipath = &main.img.interp[..main.img.interp_len as usize];
+    let interp = match load_interp(ipath) {
+        Ok(l) => l,
+        Err(e) => {
+            close_segs(&main.segs, main.img.nseg);
+            return Err(e);
+        }
+    };
+    if interp.img.is_dyn == 0 || interp.img.interp_len != 0 {
+        close_segs(&main.segs, main.img.nseg);
+        close_segs(&interp.segs, interp.img.nseg);
+        return Err(RTError::INVALID);
+    }
+    let main_base = if main.img.is_dyn != 0 { crate::elf::MAIN_DYN_BASE } else { 0 };
+    Ok(DynLoaded { main, interp, main_base, interp_base: crate::elf::INTERP_BASE })
+}
+
+/// 启动动态链接进程：段按基址映射，布 Linux 初始栈（argc/argv/envp/auxv），
+/// 跳**解释器**入口（重定位由 ld.so 自己做，内核/rt 零重定位器，ADR-893 D1）。
+#[cfg(feature = "dynlink")]
+pub fn spawn_dyn(dl: &DynLoaded, job: Handle, attr: &SpawnAttr<'_>) -> Result<Handle, RTError> {
+    if attr.handles.len() > MAX_STARTUP_HANDLES || attr.stack_pages == 0 || attr.stack_pages > 16 {
+        return Err(RTError::TOOLONG);
+    }
+    let proc = process_create(job)?;
+    let r = start_dyn(dl, attr, proc);
+    close_segs(&dl.main.segs, dl.main.img.nseg);
+    close_segs(&dl.interp.segs, dl.interp.img.nseg);
+    if r.is_err() {
+        let _ = process_kill(proc);
+        let _ = wait_exit(proc, 1_000);
+        let _ = proc_reap(proc);
+        let _ = handle_close(proc);
+    }
+    r
+}
+
+#[cfg(feature = "dynlink")]
+fn start_dyn(dl: &DynLoaded, attr: &SpawnAttr<'_>, proc: Handle) -> Result<Handle, RTError> {
+    // auxv 常量（与宿主仪器两份声明，ADR-893 D3 最小集）。
+    const AT_NULL: u64 = 0;
+    const AT_PHDR: u64 = 3;
+    const AT_PHENT: u64 = 4;
+    const AT_PHNUM: u64 = 5;
+    const AT_PAGESZ: u64 = 6;
+    const AT_BASE: u64 = 7;
+    const AT_ENTRY: u64 = 9;
+    const AT_SECURE: u64 = 23;
+    const AT_RANDOM: u64 = 25;
+    const AT_EXECFN: u64 = 31;
+    let argv = attr.argv;
+    if argv.is_empty() || argv.iter().any(|a| a.is_empty()) || argv.len() > 16 {
+        return Err(RTError::INVALID);
+    }
+    crate::elf::map_segs_base(proc, &dl.main.img, &dl.main.segs, dl.main_base)?;
+    crate::elf::map_segs_base(proc, &dl.interp.img, &dl.interp.segs, dl.interp_base)?;
+    let stack_va = (dl.main.img.stack_top + dl.main_base - PAGE) + 4 * PAGE;
+    let stack_top = stack_va + PAGE * attr.stack_pages as u64;
+    let stack_vmo = vmo_create(attr.stack_pages)?;
+    let si = vmo_create(1)?;
+    let cleanup = |e: RTError| -> RTError {
+        let _ = handle_close(stack_vmo);
+        let _ = handle_close(si);
+        e
+    };
+    vmo_map(proc, stack_vmo, stack_va, true, false).map_err(cleanup)?;
+    // SI 页与 start_inner 同形（内核 process_start 在偏移 512 填 AT_RANDOM 16B）。
+    let mut hdr = [0u8; SI_HDR];
+    put_u32(&mut hdr, 0, u32::from_le_bytes(SI_MAGIC));
+    hdr[6] = ((crate::abi_info() >> 16) & 0xFF) as u8;
+    put_u32(&mut hdr, 8, attr.handles.len() as u32);
+    const ARGS_OFF: u64 = 280;
+    let mut args_len = 0usize;
+    for a in argv {
+        match args_len.checked_add(a.len() + 1) {
+            Some(n) if n <= 512 - ARGS_OFF as usize => args_len = n,
+            _ => return Err(cleanup(RTError::TOOLONG)),
+        }
+    }
+    put_u32(&mut hdr, 12, ARGS_OFF as u32);
+    put_u32(&mut hdr, 16, args_len as u32);
+    vmo_write(si, 0, &hdr).map_err(cleanup)?;
+    let mut off = ARGS_OFF;
+    for a in argv {
+        vmo_write(si, off, a).map_err(cleanup)?;
+        off += a.len() as u64;
+        vmo_write(si, off, &[0u8; 1]).map_err(cleanup)?;
+        off += 1;
+    }
+    let mut own = [0u64; MAX_STARTUP_HANDLES];
+    let mut i = 0usize;
+    while i < attr.handles.len() {
+        let h = *attr.handles.get(i).ok_or(RTError::INVALID)?;
+        let dup = handle_dup(h.handle, h.rights).map_err(|e| {
+            let mut k = 0;
+            while k < i {
+                let _ = handle_close(own[k]);
+                k += 1;
+            }
+            cleanup(e)
+        })?;
+        own[i] = dup;
+        let mut desc = [0u8; SI_DESC_BYTES];
+        put_u32(&mut desc, 0, h.role);
+        put_u64(&mut desc, 8, dup);
+        vmo_write(si, (SI_OFF_HANDLES + i * SI_DESC_BYTES) as u64, &desc).map_err(|e| {
+            let mut k = 0;
+            while k <= i {
+                let _ = handle_close(own[k]);
+                k += 1;
+            }
+            cleanup(e)
+        })?;
+        i += 1;
+    }
+    let si_va = stack_top + PAGE;
+    let mapped = vmo_map(proc, si, si_va, false, false).map_err(cleanup)?;
+    // ---- Linux 初始栈：串区自顶向下，argc/argv/envp/auxv 在其下，rsp 16 对齐 ----
+    let mut str_off = stack_top;
+    let mut argv_ptrs = [0u64; 16];
+    let mut ai = 0usize;
+    while ai < argv.len() {
+        let a = argv[ai];
+        str_off -= a.len() as u64 + 1;
+        if str_off < stack_va + 512 {
+            return Err(cleanup(RTError::TOOLONG));
+        }
+        vmo_write(stack_vmo, str_off - stack_va, a).map_err(cleanup)?;
+        vmo_write(stack_vmo, str_off - stack_va + a.len() as u64, &[0u8; 1]).map_err(cleanup)?;
+        argv_ptrs[ai] = str_off;
+        ai += 1;
+    }
+    let execfn = argv[0];
+    str_off -= execfn.len() as u64 + 1;
+    if str_off < stack_va + 512 {
+        return Err(cleanup(RTError::TOOLONG));
+    }
+    vmo_write(stack_vmo, str_off - stack_va, execfn).map_err(cleanup)?;
+    vmo_write(stack_vmo, str_off - stack_va + execfn.len() as u64, &[0u8; 1]).map_err(cleanup)?;
+    let execfn_ptr = str_off;
+    let auxv: [(u64, u64); 10] = [
+        (AT_PHDR, dl.main_base + dl.main.img.phoff),
+        (AT_PHENT, 56),
+        (AT_PHNUM, dl.main.img.phnum),
+        (AT_PAGESZ, PAGE),
+        (AT_BASE, dl.interp_base),
+        (AT_ENTRY, dl.main_base + dl.main.img.entry),
+        (AT_SECURE, 0),
+        (AT_RANDOM, si_va + 512),
+        (AT_EXECFN, execfn_ptr),
+        (AT_NULL, 0),
+    ];
+    let argc = argv.len() as u64;
+    let bottom = 8 + (argc + 1) * 8 + 8 + auxv.len() as u64 * 16;
+    let rsp = (str_off - bottom) & !15u64;
+    if rsp < stack_va {
+        return Err(cleanup(RTError::TOOLONG));
+    }
+    let w = |o: u64, b: &[u8]| -> Result<(), RTError> { vmo_write(stack_vmo, o - stack_va, b).map(|_| ()) };
+    w(rsp, &argc.to_le_bytes()).map_err(cleanup)?;
+    let mut p = rsp + 8;
+    for k in 0..argv.len() {
+        w(p, &argv_ptrs[k].to_le_bytes()).map_err(cleanup)?;
+        p += 8;
+    }
+    w(p, &0u64.to_le_bytes()).map_err(cleanup)?;
+    p += 8; // argv NULL
+    w(p, &0u64.to_le_bytes()).map_err(cleanup)?;
+    p += 8; // envp NULL
+    for (t, v) in auxv {
+        w(p, &t.to_le_bytes()).map_err(cleanup)?;
+        w(p + 8, &v.to_le_bytes()).map_err(cleanup)?;
+        p += 16;
+    }
+    let entry = dl.interp_base + dl.interp.img.entry;
+    let th = thread_create(proc, entry, rsp, 0).map_err(cleanup)?;
+    let ps = process_start(proc, th, si, mapped);
+    let _ = handle_close(th);
+    let mut k = 0;
+    while k < i {
+        let _ = handle_close(own[k]);
+        k += 1;
+    }
+    let _ = handle_close(stack_vmo);
+    let _ = handle_close(si);
+    ps?;
     Ok(proc)
 }
 
