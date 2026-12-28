@@ -2,7 +2,6 @@
 //! 第二格把 23 号经 `syscall_dispatch` 跑一遍。
 
 use crate::filesystem::fs_rw;
-use crate::filesystem::vfs::AhciDisk;
 use crate::filesystem::vfs_ro::{self, ReadOnlyFs};
 use crate::handle::{self, Handle, RIGHT_READ, RIGHT_WRITE};
 use crate::{ahci, ktest, mm, sched, user};
@@ -11,7 +10,7 @@ use crate::ktests::common::{call, frame0, get_user, put_user};
 /// `/LOG.TXT` 64 字节、`/DATA.BIN` 1024 字节（跨两簇）。写 `LOG.TXT` 的 `[8,12)`，
 /// 再证 `DATA.BIN` 的头 16 字节与 `LOG.TXT` 的邻居字节都没变。
 fn t_fs_rw_write() -> bool {
-    let disk = AhciDisk { port: fs_rw::PORT };
+    let disk = fs_rw::disk();
     let fs: ReadOnlyFs<'static> = match fs_rw::mount() {
         Ok(f) => f,
         Err(e) => {
@@ -62,13 +61,13 @@ fn t_fs_rw_write() -> bool {
     };
 
     // 写 [8,12)
-    let seek_ok = vfs_ro::seek_disk(&disk, &mut cur, 8).is_ok();
+    let seek_ok = vfs_ro::seek_disk(disk, &mut cur, 8).is_ok();
     let want_lba = cur.current_lba();
     let (rmw_calls0, rmw_locked0) = ahci::rmw_stats();
     let rmw_last0 = ahci::rmw_last();
     let mut wrote = false;
     if seek_ok {
-        if let Ok(n) = vfs_ro::write_at(&disk, &mut cur, &[0xDE, 0xAD, 0xBE, 0xEF]) {
+        if let Ok(n) = vfs_ro::write_at(disk, &mut cur, &[0xDE, 0xAD, 0xBE, 0xEF]) {
             wrote = n == 4;
         }
     }
@@ -76,14 +75,14 @@ fn t_fs_rw_write() -> bool {
     let rmw_last1 = ahci::rmw_last();
     let rmw_delta = rmw_calls1.saturating_sub(rmw_calls0);
     let rmw_bound = rmw_last1.0 == rmw_last0.0 + 1
-        && rmw_last1.1 == fs_rw::PORT
-        && Some(rmw_last1.2) == want_lba
+        && rmw_last1.1 == crate::filesystem::fs_open::w_port()
+        && want_lba.map(|l| l.saturating_add(crate::filesystem::fs_open::w_part().map_or(0, |p| p.base))) == Some(rmw_last1.2)
         && rmw_last1.3 == 8
         && rmw_last1.4 == ahci::fnv1a64(&[0xDE, 0xAD, 0xBE, 0xEF]);
     let rmw_ok = rmw_delta == 1 && rmw_locked1.saturating_sub(rmw_locked0) == rmw_delta && rmw_bound;
 
     // 读回
-    let back_seek = vfs_ro::seek_disk(&disk, &mut cur, 0).is_ok();
+    let back_seek = vfs_ro::seek_disk(disk, &mut cur, 0).is_ok();
     let mut after = [0u8; 64];
     let read_back = back_seek
         && match fs.read(&mut cur, &mut after) {

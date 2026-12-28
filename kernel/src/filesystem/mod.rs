@@ -14,7 +14,6 @@ pub mod block_notify;
 pub mod fat32;
 pub mod root_arg;
 pub mod initramfs;
-#[cfg(any(feature = "gpt-probe", feature = "fs-ro"))]
 pub mod gpt;
 pub mod vfs;
 #[cfg(feature = "fs-ro")]

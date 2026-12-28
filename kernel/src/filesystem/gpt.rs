@@ -16,7 +16,7 @@
 //!    `find_by_type` 因此照样扫完，只是不再往回调里记第二条。
 
 use crate::filesystem::block_io;
-use crate::filesystem::vfs::{Block, BlockError, SECTOR_BYTES};
+use crate::filesystem::vfs::{AhciDisk, Block, BlockError, SECTOR_BYTES};
 
 /// 保护性 MBR 在整盘 LBA0。
 pub const MBR_LBA: u64 = 0;
@@ -349,3 +349,54 @@ pub fn find_by_type(disk: &dyn Block, type_guid: &[u8; 16]) -> Result<Option<Ent
 pub fn find_esp(disk: &dyn Block) -> Result<Option<Entry>, GptError> {
     find_by_type(disk, &ESP_TYPE_GUID)
 }
+// ===================== ADR-884：裸状态窗口判据与状态宿主定位 =====================
+
+/// 纯函数：裸状态窗口 `[window_start, window_start + window_sectors)` 是否落在 GPT 未分配可用空隙内。
+/// `last_usable` 由 GPT 头保证小于备份 GPT 头 LBA，因此满足本函数即同时在物理容量内且避开备份 GPT。
+pub fn state_window_free(
+    first_usable: u64,
+    last_usable: u64,
+    window_start: u64,
+    window_sectors: u64,
+    overlaps_partition: bool,
+) -> bool {
+    if window_sectors == 0 || overlaps_partition {
+        return false;
+    }
+    let Some(end_excl) = window_start.checked_add(window_sectors) else { return false };
+    window_start >= first_usable && end_excl - 1 <= last_usable
+}
+
+/// 在给定在线口列表中找状态区宿主：必须是含 ESP 类型分区且状态窗口位于未分配空隙的 GPT 盘。
+pub fn find_state_host_port(online_ports: &[u8], window_start: u64, window_sectors: u64) -> Option<u8> {
+    let end_excl = window_start.checked_add(window_sectors)?;
+    if window_sectors == 0 {
+        return None;
+    }
+    for &port in online_ports {
+        if port >= 32 {
+            continue;
+        }
+        let disk = AhciDisk { port };
+        let mut has_esp = false;
+        let mut overlaps = false;
+        let scanned = crate::filesystem::gpt::scan(&disk, &mut |e| {
+            if e.is_empty() {
+                return;
+            }
+            if e.type_guid == crate::filesystem::gpt::ESP_TYPE_GUID {
+                has_esp = true;
+            }
+            if crate::filesystem::root_arg::ranges_overlap(e.first_lba, e.last_lba, window_start, end_excl - 1) {
+                overlaps = true;
+            }
+        });
+        if let Ok(tbl) = scanned {
+            if has_esp && state_window_free(tbl.header.first_usable, tbl.header.last_usable, window_start, window_sectors, overlaps) {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+

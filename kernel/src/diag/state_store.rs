@@ -179,6 +179,44 @@ pub enum StoreError {
     SkippedIst,
 }
 
+// ADR-884：状态区宿主绑定（boot 期单写者写一次，此后整机只读；ktest 保存恢复）。
+// 模式 0 = 未绑定（回退 `ahci::boot_port()`）；1 = 绑定指定 `STATE_PORT_NUM`；2 = 无合法宿主，禁一切裸状态 I/O。
+static STATE_BIND_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static STATE_PORT_NUM: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// 绑定裸状态区宿主口（仅由 boot 早期在 `boot_guard::decide()` 之前调用一次）。
+pub fn bind_host(port: u8) {
+    STATE_PORT_NUM.store(port, core::sync::atomic::Ordering::Relaxed);
+    STATE_BIND_MODE.store(1, core::sync::atomic::Ordering::Release);
+}
+
+/// 标记系统无合法状态区宿主：此后所有状态区读写直接返回 `NoValidSlot`，不向任何盘发 AHCI I/O。
+pub fn disable_host() {
+    STATE_BIND_MODE.store(2, core::sync::atomic::Ordering::Release);
+}
+
+/// 返回当前 `(绑定模式, 绑定口号)`，供诊断与用例核对。
+pub fn binding() -> (u8, u8) {
+    (
+        STATE_BIND_MODE.load(core::sync::atomic::Ordering::Acquire),
+        STATE_PORT_NUM.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// 恢复先前保存的 `(绑定模式, 绑定口号)`（仅给内核用例收尾恢复现场用）。
+pub fn restore_binding(mode: u8, port: u8) {
+    STATE_PORT_NUM.store(port, core::sync::atomic::Ordering::Relaxed);
+    STATE_BIND_MODE.store(mode, core::sync::atomic::Ordering::Release);
+}
+
+fn target_port() -> Result<u8, StoreError> {
+    match STATE_BIND_MODE.load(core::sync::atomic::Ordering::Acquire) {
+        1 => Ok(STATE_PORT_NUM.load(core::sync::atomic::Ordering::Relaxed)),
+        2 => Err(StoreError::NoValidSlot),
+        _ => ahci::boot_port().map_err(StoreError::Io),
+    }
+}
+
 fn g32(buf: &[u8; SLOT_BYTES], off: usize) -> u32 {
     let mut b = [0u8; 4];
     b.copy_from_slice(&buf[off..off + 4]);
@@ -451,7 +489,7 @@ impl Found {
 /// "谁最新"就没有定义（§9.7 的崩溃记录进来之后就是这么撞的）。
 fn scan(want: u32) -> Found {
     let mut found = Found { any: None, cands: [(0u8, 0u64); N_SLOTS as usize], n: 0, unusable: 0 };
-    let port = match ahci::boot_port() {
+    let port = match target_port() {
         Ok(p) => p,
         Err(_) => {
             found.unusable = N_SLOTS;
@@ -486,7 +524,7 @@ fn scan(want: u32) -> Found {
 /// 那是「没被挤掉」最直接的证据（只看 `read_tuf_seed()` 的话，^
 /// 万一它被同种类的别的记录替换了也看不出来）。
 pub(crate) fn read_body(slot: u8) -> Result<[u8; SLOT_BYTES], StoreError> {
-    let port = ahci::boot_port().map_err(StoreError::Io)?;
+    let port = target_port()?;
     let mut buf = [0u8; SLOT_BYTES];
     ahci::read_bytes(port, slot_lba(slot), &mut buf).map_err(StoreError::Io)?;
     Ok(buf)
@@ -576,7 +614,7 @@ pub fn write(kind: u32, state: &BootState) -> Result<(u8, u64), StoreError> {
 /// `write()` 与 `write_tuf_seed()` 都走这里，`diagnostics->driver` 环内边站点数
 /// 因此不随「多了一个写者」而增长（棘轮只许减不许增）。
 fn write_slot(kind: u32, state: &BootState, slot: u8, seq: u64) -> Result<(u8, u64), StoreError> {
-    let port = ahci::boot_port().map_err(StoreError::Io)?;
+    let port = target_port()?;
     let buf = encode(kind, seq, state);
     ahci::write_bytes(port, slot_lba(slot), &buf).map_err(StoreError::Io)?;
     Ok((slot, seq))
@@ -584,7 +622,7 @@ fn write_slot(kind: u32, state: &BootState, slot: u8, seq: u64) -> Result<(u8, u
 
 /// 写一条 V2 崩溃记录，槽位与 `seq` 走同一个游标（两种记录共用一块区 ⇒ 共用一个计数）
 pub fn write_crash(rec: &CrashRecord) -> Result<(u8, u64), StoreError> {
-    let port = ahci::boot_port().map_err(StoreError::Io)?;
+    let port = target_port()?;
     let (slot, seq) = next_cursor();
     let buf = encode_crash(seq, rec);
     ahci::write_bytes(port, slot_lba(slot), &buf).map_err(StoreError::Io)?;
@@ -638,7 +676,7 @@ pub fn write_tuf_seed(recs: &[TufSeedRecord]) -> Result<(u8, u64), StoreError> {
 /// 崩溃记录先写、日志尾后写，所以日志尾的 `seq` 比它配的那条大 1 —— 配对靠 `crash_seq` 那个数，
 /// 不靠这个巧合。
 pub fn write_log(crash_seq: u64, lines: u32, text: &[u8]) -> Result<(u8, u64), StoreError> {
-    let port = ahci::boot_port().map_err(StoreError::Io)?;
+    let port = target_port()?;
     let (slot, seq) = next_cursor();
     let buf = encode_log(seq, crash_seq, lines, text);
     ahci::write_bytes(port, slot_lba(slot), &buf).map_err(StoreError::Io)?;
@@ -746,7 +784,7 @@ pub fn decode_tuf_seed(slot: u8, buf: &[u8; SLOT_BYTES]) -> Result<(u64, [TufSee
 }
 
 pub fn wipe() -> Result<(), StoreError> {
-    let port = ahci::boot_port().map_err(StoreError::Io)?;
+    let port = target_port()?;
     for slot in 0..N_SLOTS {
         ahci::write_bytes(port, slot_lba(slot), &[0u8; SLOT_BYTES]).map_err(StoreError::Io)?;
     }

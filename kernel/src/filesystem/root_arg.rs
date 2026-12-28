@@ -94,7 +94,7 @@ fn parse_root_value(v: &[u8]) -> Result<RootSelector, RootArgError> {
 /// - 未出现 `root=` 返回 `Ok(RootSelector::Default)`；
 /// - 多次出现 `root=` 按「后写覆盖前写」取最后一个：前一次非法会被后一次有效值覆盖，
 ///   但最后一次非法整体返回 `Err`（绝不静默退回默认盘）。
-pub fn parse(cmdline: &[u8]) -> Result<RootSelector, RootArgError> {
+fn parse_prefixed(cmdline: &[u8], key: &[u8]) -> Result<RootSelector, RootArgError> {
     let mut last: Option<Result<RootSelector, RootArgError>> = None;
     let mut i = 0usize;
     while i < cmdline.len() {
@@ -106,11 +106,26 @@ pub fn parse(cmdline: &[u8]) -> Result<RootSelector, RootArgError> {
             i += 1;
         }
         let tok = &cmdline[start..i];
-        if let Some(rest) = tok.strip_prefix(b"root=") {
+        if let Some(rest) = tok.strip_prefix(key) {
             last = Some(parse_root_value(rest));
         }
     }
     last.unwrap_or(Ok(RootSelector::Default))
+}
+
+/// 解析 `root=`（规则见 `parse_prefixed`）。
+pub fn parse(cmdline: &[u8]) -> Result<RootSelector, RootArgError> {
+    parse_prefixed(cmdline, b"root=")
+}
+
+/// 解析 `w=` 可写卷选择器（ADR-884）：语法与规则同 `root=`（`PARTUUID=`/`UUID=`、后写覆盖前写、末次非法报 `Err`）。
+pub fn parse_w(cmdline: &[u8]) -> Result<RootSelector, RootArgError> {
+    parse_prefixed(cmdline, b"w=")
+}
+
+/// 闭区间相交判定（ADR-884）。空区间（`last < first`）与任何区间都不相交。
+pub fn ranges_overlap(a_first: u64, a_last: u64, b_first: u64, b_last: u64) -> bool {
+    a_first <= a_last && b_first <= b_last && a_first <= b_last && b_first <= a_last
 }
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";

@@ -1,6 +1,6 @@
 //! ADR-883：`root_arg` 解析纯函数测试（正样本、格式边界与失败覆盖语义）。
 
-use host_blocksrc::root_arg::{format_partuuid, parse, RootArgError, RootSelector, MAX_ROOT_CMDLINE_BYTES};
+use host_blocksrc::root_arg::{format_partuuid, parse, parse_w, ranges_overlap, RootArgError, RootSelector, MAX_ROOT_CMDLINE_BYTES};
 
 fn must_ok(b: &[u8]) -> RootSelector {
     match parse(b) {
@@ -128,4 +128,37 @@ fn cmdline_max_constant_matches_architecture_choice() {
 fn spaces_around_equals_break_the_root_token_like_linux_parse_args() {
     // 与内核参数解析一致：空白先切分 token，「root」不是「root=...」，「=UUID=...」也不是。
     assert_eq!(must_ok(b"root =UUID=00000001"), RootSelector::Default);
+}
+
+#[test]
+fn w_default_when_absent_or_other_keys() {
+    assert_eq!(parse_w(b"").unwrap(), RootSelector::Default);
+    assert_eq!(parse_w(b"root=UUID=12345678 quiet wpath=/w").unwrap(), RootSelector::Default);
+}
+
+#[test]
+fn w_partuuid_and_uuid_parse_and_override() {
+    let mut line = b"root=UUID=DEADBEEF w=PARTUUID=".to_vec();
+    line.extend_from_slice(ESP_HEX);
+    assert_eq!(parse_w(&line).unwrap(), RootSelector::PartUuid(ESP_RAW));
+    assert_eq!(parse_w(b"w=PARTUUID=bad w=UUID=1A2b3C4d").unwrap(), RootSelector::FatVolId(0x1A2B3C4D));
+    assert_eq!(parse_w(b"w=UUID=00000001\tw=UUID=FFFFFFFF").unwrap(), RootSelector::FatVolId(0xFFFF_FFFF));
+}
+
+#[test]
+fn w_last_bad_value_is_error_not_default() {
+    assert_eq!(parse_w(b"w=UUID=12345678 w=bogus").unwrap_err(), RootArgError::UnknownRootScheme);
+    assert_eq!(parse_w(b"w=").unwrap_err(), RootArgError::UnknownRootScheme);
+    assert_eq!(parse_w(b"w=PARTUUID=1234 w=UUID=zzzzzzzz").unwrap_err(), RootArgError::BadFatUuidFormat);
+    assert_eq!(parse_w(b"w=UUID=123").unwrap_err(), RootArgError::BadFatUuidFormat);
+}
+
+#[test]
+fn ranges_overlap_boundaries() {
+    assert!(!ranges_overlap(10, 20, 21, 30));
+    assert!(ranges_overlap(10, 20, 20, 30));
+    assert!(ranges_overlap(10, 30, 15, 20));
+    assert!(ranges_overlap(0, u64::MAX, 100, 200));
+    assert!(!ranges_overlap(20, 10, 15, 18));
+    assert!(!ranges_overlap(1, 1, 2, 2));
 }

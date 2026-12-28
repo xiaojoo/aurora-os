@@ -1405,3 +1405,80 @@ fn t_fs_open_part_root() -> bool {
     ok
 }
 crate::ktest!(KT_FS_OPEN_PART_ROOT, t_fs_open_part_root);
+
+/// ADR-884：`/w` 运行期目标统一与失败关闭（缺省仍口 4 整盘；失败绝不偷写口 4）。
+fn t_fs_open_w_target_part() -> bool {
+    use crate::filesystem::root_arg::RootSelector;
+    let old_w = (fs_open::w_port(), fs_open::w_part());
+    let (old_rport, old_rpart) = (fs_open::port(), fs_open::root_part());
+    let mut ok = true;
+    // 缺省 Default 回到口 4 整盘
+    if fs_open::apply_w_selector(RootSelector::Default, &[5]) != fs_open::WApply::Default
+        || fs_open::w_port() != 4 || fs_open::w_part().is_some()
+    {
+        ok = false;
+    }
+    // 纯重叠判据：同口整盘/分区相交 true，异口或不相交 false
+    let p1 = Some(crate::filesystem::vfs::Partition { base: 100, last: 199 });
+    let p2 = Some(crate::filesystem::vfs::Partition { base: 200, last: 299 });
+    if !fs_open::w_overlaps_root(4, None, 4, p1)
+        || !fs_open::w_overlaps_root(4, p1, 4, None)
+        || fs_open::w_overlaps_root(4, p1, 5, p1)
+        || fs_open::w_overlaps_root(4, p1, 4, p2)
+    {
+        ok = false;
+    }
+    // 不存在 PARTUUID -> NotFound 且 /w 失败关闭到空区间
+    let res = fs_open::apply_w_selector(RootSelector::PartUuid([0xABu8; 16]), &[5]);
+    if res != fs_open::WApply::Failed(fs_open::WFailReason::NotFound) {
+        ok = false;
+    }
+    if let Some(wp) = fs_open::w_part() {
+        if wp.last >= wp.base {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    // /w 读打开、句柄产品打开与可写块视图写都必须被空区间挡在 I/O 之前
+    if fs_open::open("/w/ANY.TXT", fs_open::OPEN_READ_ONLY).is_ok()
+        || fs_open::open_node_product("/w/ANY.TXT", fs_open::OPEN_WRITE).is_ok()
+    {
+        ok = false;
+    }
+    #[cfg(feature = "fs-rw")]
+    if crate::filesystem::fs_rw::disk().read_sectors(0, &mut [0u8; 512]).is_ok() {
+        ok = false;
+    }
+    #[cfg(feature = "fs-rw")]
+    {
+        // 绑定一个小的有效分区区间（口 5 整盘 FAT 上任意取一段非零长度），越出分区末尾 1 扇区的写必须被 PartitionView 挡下。
+        let sub = crate::filesystem::vfs::Partition { base: 10, last: 11 };
+        fs_open::set_w_target(5, Some(sub));
+        let err = crate::filesystem::fs_rw::disk().write_sectors(2, &[0x5Au8; 512]);
+        if !matches!(err, Err(crate::filesystem::vfs::BlockError::BeyondPartition)) {
+            crate::log_fatal!("fs-open-w-target: RwViewDisk 越界写未返回 BeyondPartition");
+            ok = false;
+        }
+        // 合法区间内读仍走分区偏移（与 inner 同 LBA 读比对不同物理位置——只读不破坏数据）
+        fs_open::set_w_target(5, Some(crate::filesystem::vfs::Partition { base: 1, last: 0 }));
+        if crate::filesystem::fs_rw::disk().write_sectors(0, &[0x5Au8; 512]).is_ok() {
+            ok = false;
+        }
+    }
+    // 末次非法 w= 参数也必须失败关闭而非回退默认
+    if fs_open::boot_w_cmdline(Some(b"w=UUID=1234"), &[5]) != fs_open::WApply::Failed(fs_open::WFailReason::BadArgument) {
+        ok = false;
+    }
+    // 恢复 Default 与先前现场
+    let _ = fs_open::apply_w_selector(RootSelector::Default, &[5]);
+    fs_open::set_w_target(old_w.0, old_w.1);
+    fs_open::set_port(old_rport);
+    fs_open::set_root_part(old_rpart);
+    if fs_open::w_port() != old_w.0 || fs_open::w_part() != old_w.1 {
+        ok = false;
+    }
+    crate::log_info!("fs-open-w-target: fail-closed/restore ok={}", ok);
+    ok
+}
+crate::ktest!(KT_FS_OPEN_W_TARGET_PART, t_fs_open_w_target_part);

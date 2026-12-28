@@ -139,7 +139,7 @@ pub struct MountEntry {
 /// `/w` 是可写卷（口 4），只在 `fs-rw` 档存在。
 #[cfg(all(feature = "fs-rw", feature = "aurorafs-ro"))]
 pub const MOUNTS: &[MountEntry] = &[
-    MountEntry { prefix: "/w", port: crate::filesystem::fs_rw::PORT, writable: true, backend: MountBackend::Fat },
+    MountEntry { prefix: "/w", port: 4, writable: true, backend: MountBackend::Fat },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: false, backend: MountBackend::Aurora },
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
@@ -151,7 +151,7 @@ pub const MOUNTS: &[MountEntry] = &[
 ];
 #[cfg(all(feature = "fs-rw", not(feature = "aurorafs-ro")))]
 pub const MOUNTS: &[MountEntry] = &[
-    MountEntry { prefix: "/w", port: crate::filesystem::fs_rw::PORT, writable: true, backend: MountBackend::Fat },
+    MountEntry { prefix: "/w", port: 4, writable: true, backend: MountBackend::Fat },
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
 /// ADR-329：`aurorafs-rw` 档 —— `/aurora` **可写**。
@@ -246,8 +246,8 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
         return Err(VfsError::BadFlags);
     }
     // `/` 是运行期根（`set_port` 换的就是它）；其余表项用自己登记的口号。
-    let port = if m.prefix == "/" { self::port() } else { m.port };
-    let part = if m.prefix == "/" { self::root_part() } else { None };
+    let port = if m.prefix == "/" { self::port() } else if m.prefix == "/w" { self::w_port() } else { m.port };
+    let part = if m.prefix == "/" { self::root_part() } else if m.prefix == "/w" { self::w_part() } else { None };
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port: m.port };
@@ -277,8 +277,8 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
     if flags == OPEN_WRITE && !m.writable {
         return Err(NodeError::Vfs(VfsError::BadFlags));
     }
-    let port = if m.prefix == "/" { self::port() } else { m.port };
-    let part = if m.prefix == "/" { self::root_part() } else { None };
+    let port = if m.prefix == "/" { self::port() } else if m.prefix == "/w" { self::w_port() } else { m.port };
+    let part = if m.prefix == "/" { self::root_part() } else if m.prefix == "/w" { self::w_part() } else { None };
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
         let disk = AhciDisk { port: m.port };
@@ -669,3 +669,246 @@ pub fn boot_root_cmdline(cmdline: Option<&[u8]>, online_ports: &[u8]) -> RootApp
         }
     }
 }
+
+// ===================== ADR-884：可写卷 `w=` 统一目标与绑定 =====================
+
+// ADR-884：可写卷 `/w` 运行期目标（放在 `fs_open` 因 `fs-rw` 蕴含 `fs-open`，避免无 `fs-rw` 档反向依赖 `fs_rw` 模块）。
+static W_PORT: AtomicU8 = AtomicU8::new(0);
+static W_PART_BASE: AtomicU64 = AtomicU64::new(0);
+static W_PART_LAST: AtomicU64 = AtomicU64::new(0);
+static W_HAS_PART: AtomicU8 = AtomicU8::new(0);
+
+/// 当前可写卷目标口号（默认 4，与 `fs_rw::PORT` 同数）。
+pub fn w_port() -> u8 {
+    let p = W_PORT.load(Ordering::Relaxed);
+    if p == 0 { 4 } else { p }
+}
+
+/// 当前可写卷目标分区区间（`None` 表示整盘）。
+pub fn w_part() -> Option<Partition> {
+    if W_HAS_PART.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    Some(Partition {
+        base: W_PART_BASE.load(Ordering::Relaxed),
+        last: W_PART_LAST.load(Ordering::Relaxed),
+    })
+}
+
+/// 设置可写卷运行期目标（boot 期单写者；用例测后恢复）。
+pub fn set_w_target(port: u8, part: Option<Partition>) {
+    W_PORT.store(port, Ordering::Relaxed);
+    match part {
+        None => W_HAS_PART.store(0, Ordering::Release),
+        Some(pt) => {
+            W_PART_BASE.store(pt.base, Ordering::Relaxed);
+            W_PART_LAST.store(pt.last, Ordering::Relaxed);
+            W_HAS_PART.store(1, Ordering::Release);
+        }
+    }
+}
+
+
+/// 纯函数：裸状态窗口 `[window_start, window_start + window_sectors)` 是否落在 GPT 未分配可用空隙内。
+/// `last_usable` 由 GPT 头保证小于备份 GPT 头 LBA，因此满足本函数即同时在物理容量内且避开备份 GPT。
+pub fn state_window_free(
+    first_usable: u64,
+    last_usable: u64,
+    window_start: u64,
+    window_sectors: u64,
+    overlaps_partition: bool,
+) -> bool {
+    if window_sectors == 0 || overlaps_partition {
+        return false;
+    }
+    let Some(end_excl) = window_start.checked_add(window_sectors) else { return false };
+    window_start >= first_usable && end_excl - 1 <= last_usable
+}
+
+/// 在给定在线口列表中找状态区宿主：必须是含 ESP 类型分区且状态窗口位于未分配空隙的 GPT 盘。
+pub fn find_state_host_port(online_ports: &[u8], window_start: u64, window_sectors: u64) -> Option<u8> {
+    let end_excl = window_start.checked_add(window_sectors)?;
+    if window_sectors == 0 {
+        return None;
+    }
+    for &port in online_ports {
+        if port >= 32 {
+            continue;
+        }
+        let disk = AhciDisk { port };
+        let mut has_esp = false;
+        let mut overlaps = false;
+        let scanned = crate::filesystem::gpt::scan(&disk, &mut |e| {
+            if e.is_empty() {
+                return;
+            }
+            if e.type_guid == crate::filesystem::gpt::ESP_TYPE_GUID {
+                has_esp = true;
+            }
+            if crate::filesystem::root_arg::ranges_overlap(e.first_lba, e.last_lba, window_start, end_excl - 1) {
+                overlaps = true;
+            }
+        });
+        if let Ok(tbl) = scanned {
+            if has_esp && state_window_free(tbl.header.first_usable, tbl.header.last_usable, window_start, window_sectors, overlaps) {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+/// 纯函数：`w` 候选视图是否与当前 `/` 根视图在同一块盘上区间重叠（防止 `/w` 绕过只读根边界）。
+pub fn w_overlaps_root(root_port: u8, root_part: Option<Partition>, w_port: u8, w_part: Option<Partition>) -> bool {
+    if root_port != w_port {
+        return false;
+    }
+    let (rb, rl) = root_part.map_or((0u64, u64::MAX), |p| (p.base, p.last));
+    let (wb, wl) = w_part.map_or((0u64, u64::MAX), |p| (p.base, p.last));
+    crate::filesystem::root_arg::ranges_overlap(rb, rl, wb, wl)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WFailReason {
+    BadArgument,
+    NotFound,
+    Ambiguous,
+    OverlapRoot,
+    NotFat32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WApply {
+    Default,
+    Applied { port: u8, part: Option<Partition>, vol_bytes: u64 },
+    Failed(WFailReason),
+}
+
+/// 显式 `w=` 失败关闭：把 `w` 视图设为 `last < base` 空区间，绝不回退写口 4 默认可写卷。
+pub fn fail_closed_w(reason: WFailReason) -> WApply {
+    let p = self::w_port();
+    set_w_target(p, Some(Partition { base: 1, last: 0 }));
+    crate::log_warn!("w-resolve: FAILED reason={:?} fail-closed（/w 拒绝回退默认口卷）", reason);
+    WApply::Failed(reason)
+}
+
+fn finish_w_candidate(hits: usize, hit: Option<(u8, Option<Partition>)>, kind: &str) -> WApply {
+    if hits == 0 {
+        return fail_closed_w(WFailReason::NotFound);
+    }
+    if hits > 1 {
+        return fail_closed_w(WFailReason::Ambiguous);
+    }
+    let Some((hp, part_opt)) = hit else {
+        return fail_closed_w(WFailReason::NotFound);
+    };
+    if w_overlaps_root(self::port(), self::root_part(), hp, part_opt) {
+        crate::log_warn!("w-resolve: 与 / 根区间重叠 port={}，拒绝可写挂载", hp);
+        return fail_closed_w(WFailReason::OverlapRoot);
+    }
+    let mounted = with_block(hp, part_opt, |b| {
+        ReadOnlyFs::mount(b).map(|fs| fs.bpb().total_sectors.saturating_mul(512))
+    });
+    match mounted {
+        Ok(vol_bytes) => {
+            set_w_target(hp, part_opt);
+            crate::log_info!(
+                "w-resolve: ok kind={} port={} has_part={} base={} vol_bytes={}",
+                kind, hp, part_opt.is_some(), part_opt.map_or(0, |p| p.base), vol_bytes
+            );
+            WApply::Applied { port: hp, part: part_opt, vol_bytes }
+        }
+        Err(_) => fail_closed_w(WFailReason::NotFat32),
+    }
+}
+
+/// 按已解析 `w=` 选择器绑定可写卷（在 `root=` 应用之后、句柄创建之前调用）。
+pub fn apply_w_selector(sel: RootSelector, online_ports: &[u8]) -> WApply {
+    match sel {
+        RootSelector::Default => {
+            set_w_target(4, None);
+            WApply::Default
+        }
+        RootSelector::PartUuid(target) => {
+            let mut total_hits = 0usize;
+            let mut hit: Option<(u8, Option<Partition>)> = None;
+            for &port in online_ports {
+                if port >= 32 {
+                    continue;
+                }
+                let disk = AhciDisk { port };
+                let mut local_n = 0usize;
+                let mut local_range = (0u64, 0u64);
+                if crate::filesystem::gpt::scan(&disk, &mut |e| {
+                    if !e.is_empty() && e.unique_guid == target {
+                        local_n += 1;
+                        if local_n == 1 {
+                            local_range = (e.first_lba, e.last_lba);
+                        }
+                    }
+                }).is_err() {
+                    continue;
+                }
+                if local_n > 0 {
+                    total_hits += local_n;
+                    if hit.is_none() {
+                        hit = Some((port, Some(Partition { base: local_range.0, last: local_range.1 })));
+                    }
+                }
+            }
+            finish_w_candidate(total_hits, hit, "PARTUUID")
+        }
+        RootSelector::FatVolId(want) => {
+            const PART_SCAN_CAP: usize = 8;
+            let mut hits = 0usize;
+            let mut first_hit: Option<(u8, Option<Partition>)> = None;
+            for &port in online_ports {
+                if port >= 32 {
+                    continue;
+                }
+                let disk = AhciDisk { port };
+                if fat_volid_match(&disk, want).is_some() {
+                    hits += 1;
+                    if first_hit.is_none() {
+                        first_hit = Some((port, None));
+                    }
+                }
+                let mut ranges = [(0u64, 0u64); PART_SCAN_CAP];
+                let mut rn = 0usize;
+                let scanned = crate::filesystem::gpt::scan(&disk, &mut |e| {
+                    if !e.is_empty() && e.last_lba >= e.first_lba && rn < PART_SCAN_CAP {
+                        ranges[rn] = (e.first_lba, e.last_lba);
+                        rn += 1;
+                    }
+                });
+                if scanned.is_err() {
+                    continue;
+                }
+                for &(b_lba, l_lba) in ranges.iter().take(rn) {
+                    let part = Partition { base: b_lba, last: l_lba };
+                    let pv = PartitionView { inner: &disk, part };
+                    if fat_volid_match(&pv, want).is_some() {
+                        hits += 1;
+                        if first_hit.is_none() {
+                            first_hit = Some((port, Some(part)));
+                        }
+                    }
+                }
+            }
+            finish_w_candidate(hits, first_hit, "FATUUID")
+        }
+    }
+}
+
+/// 命令行入口：解析并应用 `w=`（未给 `w=` 时显式复位默认口 4 整盘）。
+pub fn boot_w_cmdline(cmdline: Option<&[u8]>, online_ports: &[u8]) -> WApply {
+    let bytes = cmdline.unwrap_or(&[]);
+    match crate::filesystem::root_arg::parse_w(bytes) {
+        Ok(sel) => apply_w_selector(sel, online_ports),
+        Err(err) => {
+            crate::log_warn!("w-resolve: 参数解析失败 err={:?}", err);
+            fail_closed_w(WFailReason::BadArgument)
+        }
+    }
+}
+

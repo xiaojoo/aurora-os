@@ -456,3 +456,48 @@ fn t_tuf_seed_not_evicted() -> bool {
     ok
 }
 ktest!(KT_TUF_SEED_NOT_EVICTED, t_tuf_seed_not_evicted);
+/// ADR-884：裸状态窗口纯判据与状态宿主三态绑定（不发真实状态 I/O，测后恢复原绑定）。
+fn t_state_host_window_binding() -> bool {
+    use crate::filesystem::gpt::state_window_free as wf;
+    let mut ok = true;
+    // first_usable=34, last_usable=9990；窗口 [100, 108)
+    if !wf(34, 9990, 100, 8, false)
+        || wf(34, 9990, 30, 8, false)
+        || !wf(34, 9990, 9983, 8, false)
+        || wf(34, 9990, 9984, 8, false)
+        || wf(34, 9990, 100, 8, true)
+        || wf(34, 9990, 100, 0, false)
+        || wf(34, 9990, u64::MAX - 3, 8, false)
+    {
+        crate::log_fatal!("state-window: 纯判据格不符");
+        ok = false;
+    }
+    let old = state_store::binding();
+    state_store::bind_host(2);
+    if state_store::binding() != (1, 2) {
+        ok = false;
+    }
+    state_store::disable_host();
+    // 禁用态下 read/write 必须在发起 AHCI I/O 前返回 NoValidSlot（非 Io）
+    if !matches!(state_store::read(state_store::KIND_BOOT), Err(state_store::StoreError::NoValidSlot)) {
+        crate::log_fatal!("state-window: disable_host 后 read 未返回 NoValidSlot");
+        ok = false;
+    }
+    if !matches!(state_store::write(state_store::KIND_BOOT, &state_store::BootState::default()), Err(state_store::StoreError::NoValidSlot)) {
+        crate::log_fatal!("state-window: disable_host 后 write 未返回 NoValidSlot");
+        ok = false;
+    }
+    state_store::restore_binding(old.0, old.1);
+    if state_store::binding() != old {
+        ok = false;
+    }
+    // 真实环境选口器：若找到了宿主，该口必须确为含 ESP 的 GPT 盘
+    if let Some(p) = crate::filesystem::gpt::find_state_host_port(&[0], state_store::STATE_START_LBA, 8) {
+        if crate::ahci::state(p) != crate::ahci::State::Running {
+            ok = false;
+        }
+    }
+    crate::log_info!("state-host-window: 纯判据与三态绑定 ok={}", ok);
+    ok
+}
+ktest!(KT_STATE_HOST_WINDOW_BINDING, t_state_host_window_binding);

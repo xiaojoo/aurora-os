@@ -1162,13 +1162,18 @@ fn stage_root_arg_mount() {
     match crate::limine::boot_cmdline() {
         crate::limine::BootCmdline::Absent => {
             let _ = crate::filesystem::fs_open::boot_root_cmdline(None, slice);
+            let _ = crate::filesystem::fs_open::boot_w_cmdline(None, slice);
         }
         crate::limine::BootCmdline::Present(bytes) => {
             let _ = crate::filesystem::fs_open::boot_root_cmdline(Some(bytes), slice);
+            let _ = crate::filesystem::fs_open::boot_w_cmdline(Some(bytes), slice);
         }
         crate::limine::BootCmdline::Invalid => {
             let _ = crate::filesystem::fs_open::fail_closed_root(
                 crate::filesystem::fs_open::RootFailReason::BadArgument,
+            );
+            let _ = crate::filesystem::fs_open::fail_closed_w(
+                crate::filesystem::fs_open::WFailReason::BadArgument,
             );
         }
     }
@@ -1197,6 +1202,24 @@ fn stage_storage_guard_crash() {
         }
         Err(e) => {
             crate::log_warn!("boot: 存储没认领上 {:?}，状态区读不到 ⇒ 按最坏情况处理", e)
+        }
+    }
+    {
+        // `ahci::init` 只认领 HBA，端口 `start_port` 在 `enumerate`/`boot_port` 内完成；
+        // 先预热枚举再取 Running 口列表，避免把尚未启动的 ESP 引导口误判为无状态宿主。
+        let _ = crate::driver::ahci::boot_port();
+        let (ports, n) = crate::driver::ahci::online_running_ports();
+        let wstart = crate::state_store::STATE_START_LBA;
+        let wsec = u64::from(crate::state_store::N_SLOTS) * (crate::state_store::SLOT_BYTES as u64) / 512;
+        match crate::filesystem::gpt::find_state_host_port(&ports[..n], wstart, wsec) {
+            Some(p) => {
+                crate::state_store::bind_host(p);
+                crate::log_info!("state: 状态区宿主绑定 ESP 口{}", p);
+            }
+            None => {
+                crate::state_store::disable_host();
+                crate::log_warn!("state: 无 ESP 未占用状态窗口宿主，禁读写裸状态区");
+            }
         }
     }
     boot_guard::decide();
