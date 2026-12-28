@@ -4105,9 +4105,14 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
         // 位置在锁内：与 `kstack_lo/hi` 的其余写入同源，出了锁就分不清
         // "这一份属于换入前还是换入后的任务"。
         trap::set_kstack_range(cpu, s.tasks[nslot].kstack_lo, s.tasks[nslot].kstack_hi);
-        // ADR-893 S2.5b：换出存当前 FS（live MSR），换入读下一任务 FS。rdmsr 特权读、不取锁不分配。
+        // ADR-893 S2.5b：换出存当前 FS（live MSR），换入读下一任务 FS。仅 dynlink 档
+        // （TLS 用 FS）；其余档不碰 FS，避免给每次换人加 rdmsr/wrmsr 开销与干扰。
+        #[cfg(feature = "dynlink")]
         FS_BASE[mslot].store(crate::arch::x86_64::cpu::rdmsr(crate::arch::x86_64::cpu::MSR_FS_BASE), Ordering::Relaxed);
+        #[cfg(feature = "dynlink")]
         let next_fs = FS_BASE[nslot].load(Ordering::Relaxed);
+        #[cfg(not(feature = "dynlink"))]
+        let next_fs = 0u64;
         (next_as, next_slot, resume, force_if_open, prev_xsave, next_xsave, next_fs)
     };
     // W3 P5b（ADR-075 决策 2）：换入谁的表就与**实际 CR3** 比，相同不写（A2 的"不同才写"）。
@@ -4158,8 +4163,11 @@ pub unsafe fn preempt_point(frame: u64, cpu: usize) {
     // 槽号与根表来自同一格的同一次读，所以位图写的是"这个表所属的 AS"
     let next_as_slot = if next_slot == NO_ASPACE { None } else { Some(next_slot) };
     unsafe { mm::aspace_switch(target, cpu, next_as_slot) };
-    // ADR-893 S2.5b：装换入任务的 FS 基址（内核任务 0，清掉换出用户的 TLS）。
+    // ADR-893 S2.5b：装换入任务的 FS 基址（仅 dynlink；内核任务 0，清掉换出用户的 TLS）。
+    #[cfg(feature = "dynlink")]
     crate::arch::x86_64::cpu::wrmsr(crate::arch::x86_64::cpu::MSR_FS_BASE, next_fs);
+    #[cfg(not(feature = "dynlink"))]
+    let _ = next_fs;
     // 换出去的那次中断不会经过异常桩出口，所以在这里替它记账（见 trap::p3_record_irq）
     trap::p3_record_irq(cpu, crate::tsc::now().wrapping_sub(trap::entry_tsc_of(cpu)));
     FLAGS[cpu].switches.fetch_add(1, Ordering::Relaxed);
