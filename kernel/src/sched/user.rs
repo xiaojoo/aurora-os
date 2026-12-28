@@ -897,7 +897,7 @@ fn sys_fsync(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let h = crate::capability::handle::Handle(frame.rdi);
     let Some((port, path, path_len)) = crate::capability::handle::aurora_writable_handle_path(h, owner) else { return E_INVALID };
-    if fs_open::fsync_aurora_path(port, &path[..path_len]) { 0 } else { E_IO }
+    if fso_ns::fsync_aurora_path(port, &path[..path_len]) { 0 } else { E_IO }
 }
 #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
 #[inline(never)]
@@ -6030,6 +6030,8 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     open_vfs_path_bytes(&buf[..len], frame.rdx)
 }
 
+
+#[cfg(feature = "fs-open")]
 fn open_vfs_path_bytes(raw: &[u8], flags: u64) -> u64 {
     let Some(owner) = crate::sched::current_identity() else {
         return E_BAD_HANDLE;

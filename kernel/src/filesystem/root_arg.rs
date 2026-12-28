@@ -26,6 +26,8 @@ pub enum RootArgError {
     BadPartUuidFormat,
     /// `UUID` 的 8 位十六进制卷序列号格式不符。
     BadFatUuidFormat,
+    /// `rootfstype=` 的值不是受支持的 `aurorafs` 或 `fat`（含空值）。
+    BadRootFsType,
 }
 
 #[inline]
@@ -121,6 +123,43 @@ pub fn parse(cmdline: &[u8]) -> Result<RootSelector, RootArgError> {
 /// 解析 `w=` 可写卷选择器（ADR-884）：语法与规则同 `root=`（`PARTUUID=`/`UUID=`、后写覆盖前写、末次非法报 `Err`）。
 pub fn parse_w(cmdline: &[u8]) -> Result<RootSelector, RootArgError> {
     parse_prefixed(cmdline, b"w=")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootFsType {
+    Fat,
+    Aurora,
+}
+
+fn parse_root_fs_value(v: &[u8]) -> Result<RootFsType, RootArgError> {
+    match v {
+        b"fat" => Ok(RootFsType::Fat),
+        b"aurorafs" => Ok(RootFsType::Aurora),
+        _ => Err(RootArgError::BadRootFsType),
+    }
+}
+
+/// 解析 `rootfstype=`（ADR-885 S1.3）。规则同 `root=`：未出现 `Ok(None)`、后写覆盖前写、末次非法 `Err`。
+pub fn parse_root_fstype(cmdline: &[u8]) -> Result<Option<RootFsType>, RootArgError> {
+    let mut last: Option<Result<RootFsType, RootArgError>> = None;
+    let mut i = 0usize;
+    while i < cmdline.len() {
+        while i < cmdline.len() && cmdline[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < cmdline.len() && !cmdline[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let tok = &cmdline[start..i];
+        if let Some(rest) = tok.strip_prefix(b"rootfstype=") {
+            last = Some(parse_root_fs_value(rest));
+        }
+    }
+    match last {
+        None => Ok(None),
+        Some(r) => r.map(Some),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

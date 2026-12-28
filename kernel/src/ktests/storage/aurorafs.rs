@@ -1248,9 +1248,8 @@ fn t_aurorafs_write_product() -> bool {
 
 ktest!(KT_AURORAFS_STORE, t_aurorafs_store);
 
-/// ADR-326：写入路径的产品端到端（写 → 重读 → 查回）。
-///
-/// 这是 `write::execute` 第一次在 QEMU 里跑——之前它只在宿主测试里跑过。
+// ADR-326：写入路径的产品端到端（写 → 重读 → 查回）。
+// 这是 `write::execute` 第一次在 QEMU 里跑——之前它只在宿主测试里跑过。
 #[cfg(feature = "aurorafs-rw")]
 ktest!(KT_AURORAFS_WRITE_PRODUCT, t_aurorafs_write_product);
 
@@ -1407,11 +1406,13 @@ fn t_aurorafs_user_write() -> bool {
     let hbr = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
     let mut back = [0u8; 5000];
     let nb = if (hbr as i64) > 0 {
-        // 读也要分两次（同一个 `COPY_MAX`）。
+        // 两次读都落同一已映射页内（本测试只映射 1 页，跨页目标地址会 E_FAULT），每次读完立即取回各自半区。
         let r1 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hbr, va.0 + BUF_OFF as u64, 2500);
+        let g1 = crate::ktests::common::get_user(va.0, BUF_OFF, &mut back[..2500]);
         let r2 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hbr, va.0 + BUF_OFF as u64, 2500);
-        if r1 == 2500 && r2 == 2500 { 5000 } else {
-            crate::log_fatal!("aurorafs-userwrite: 读回不对 r1={} r2={}", r1, r2);
+        let g2 = crate::ktests::common::get_user(va.0, BUF_OFF, &mut back[2500..]);
+        if r1 == 2500 && r2 == 2500 && g1 && g2 && back == big { 5000 } else {
+            crate::log_fatal!("aurorafs-userwrite: 读回不对或内容不符 r1={} r2={} g1={} g2={}", r1, r2, g1, g2);
             0
         }
     } else {
@@ -1536,12 +1537,11 @@ fn t_aurorafs_user_write() -> bool {
         let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_UNLINKAT, fdcwd, va.0, p_dir.len() as u64);
 
         crate::log_info!(
-            "aurorafs-*at: mkdir={} openat_dirfd={} rename={} cross_exdev={} truncate={}",
-            mkdir_ok, openat_dirfd_ok, rename_ok, cross_ok, trunc_ok
+            "aurorafs-*at: mkdir={} (m_ok={} m_dup={}) openat_dirfd={} (hf={} wf={} hd_ok={} hr_rel={} nr={}) rename={} (rn={} n2={}) cross_exdev={} truncate={}",
+            mkdir_ok, m_ok, m_dup, openat_dirfd_ok, hf, wf, (hd as i64) > 0, hr_rel, nr, rename_ok, rn, n2, cross_ok, trunc_ok
         );
         mkdir_ok && openat_dirfd_ok && rename_ok && cross_ok && trunc_ok
     })();
-    fr.r10 = 0; fr.r8 = 0; fr.r9 = 0;
     let ok = one && two_ok && no_partial && big_ok && fault_ok && ro_ok && ns_at_ok;
     crate::log_info!(
         "aurorafs-userwrite: ①写入读回={} ②两段顺序={} ③超限={:#x}且占位={} ④坏指针={:#x}且占位={} ⑤只读拒={:#x} ⇒ {}",
@@ -1998,3 +1998,78 @@ fn t_aurorafs_direct_discriminates() -> bool {
 }
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 ktest!(KT_AURORAFS_DIRECT_DISC, t_aurorafs_direct_discriminates);
+
+
+/// ADR-885 S1.3：可写根 `rootfstype=aurorafs` 验证（无该 cmdline 时只核对默认 FAT 根未变，保持矩阵自足）。
+#[cfg(feature = "aurorafs-rw")]
+fn t_aurorafs_root_fstype() -> bool {
+    use crate::filesystem::fs_open as fo;
+    let has_arg = match crate::limine::boot_cmdline() {
+        crate::limine::BootCmdline::Present(b) => crate::filesystem::root_arg::parse_root_fstype(b) == Ok(Some(crate::filesystem::root_arg::RootFsType::Aurora)),
+        _ => false,
+    };
+    if !has_arg {
+        // 未要求 Aurora 根时，根不得被误切成 AuroraFS（FAT 根回归不变）。
+        let keep = !fo::root_is_aurora();
+        crate::log_info!("aurorafs-rootfstype: default FAT root unchanged root_aurora={} ok={}", fo::root_is_aurora(), keep);
+        return keep;
+    }
+    if crate::sched::current_identity().is_none() { crate::sched::init_boot_task(); }
+    if crate::sched::current_identity().is_none() { return false; }
+    let root_flag = fo::root_is_aurora();
+    let root_dir_ok = matches!(fo::open_node_product("/", 0), Ok(fo::OpenedNode::AuroraDir { .. }));
+    let Some(va) = crate::mm::alloc_user_va_range(1) else { return false; };
+    let Ok(frames) = crate::mm::phys_alloc(0, crate::mm::MOD_TEST) else { return false; };
+    let Ok(flags) = crate::mm::PageFlags::new(true, false, true) else { return false; };
+    let Ok(_map) = crate::mm::map(va, frames, flags) else { return false; };
+    let mut fr = crate::ktests::common::frame0();
+    const PATH: &[u8] = b"/ROOTS13.TXT";
+    const OFF: usize = 512;
+    let mut a = [0u8; 24];
+    for (i, b) in a.iter_mut().enumerate() { *b = b'A' + (i % 23) as u8; }
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let _ = crate::ktests::common::put_user(va.0, OFF, &a);
+    let h = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
+    let w1 = if (h as i64) > 0 { crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_WRITE, h, va.0 + OFF as u64, 24) } else { 0 };
+    // 未 close 未 fsync 跨句柄立即可读
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let hr0 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let n0 = if (hr0 as i64) > 0 { crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hr0, va.0 + OFF as u64, 24) } else { 0 };
+    let mut got0 = [0u8; 24];
+    let _ = crate::ktests::common::get_user(va.0, OFF, &mut got0);
+    if (hr0 as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hr0, 0, 0); }
+    // close 写者后未 fsync 数据仍保留
+    if (h as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, h, 0, 0); }
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let hr1 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let n1 = if (hr1 as i64) > 0 { crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hr1, va.0 + OFF as u64, 24) } else { 0 };
+    let mut got1 = [0u8; 24];
+    let _ = crate::ktests::common::get_user(va.0, OFF, &mut got1);
+    if (hr1 as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hr1, 0, 0); }
+    // 再开写句柄显式 fsync 落盘（对 /ROOTS13.TXT 缓存快照提交）
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let hw = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 1);
+    let fs_pre = if (hw as i64) > 0 { crate::ktests::common::call(&mut fr, crate::user::SYS_FSYNC, hw, 0, 0) } else { 0 };
+    if (hw as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hw, 0, 0); }
+    // fsync 后重开读盘内容一致
+    let _ = crate::ktests::common::put_user(va.0, 0, PATH);
+    let hr2 = crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_OPEN, va.0, PATH.len() as u64, 0);
+    let n2 = if (hr2 as i64) > 0 { crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hr2, va.0 + OFF as u64, 24) } else { 0 };
+    let mut got2 = [0u8; 24];
+    let _ = crate::ktests::common::get_user(va.0, OFF, &mut got2);
+    if (hr2 as i64) > 0 { let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_HANDLE_CLOSE, hr2, 0, 0); }
+    // FAT 根卷未被破坏：口 PORT(5) 仍能挂 FAT32 根文件系统
+    let fat_disk = crate::filesystem::vfs::AhciDisk { port: fo::PORT };
+    let fat_intact = crate::filesystem::vfs_ro::ReadOnlyFs::mount(&fat_disk).is_ok();
+    // 探测负样本：FAT 盘不能被 probe_aurorafs_volume 误判为 AuroraFS
+    let fat_not_afs = !crate::filesystem::aurorafs::probe_aurorafs_volume(&fat_disk);
+    let ok = root_flag && root_dir_ok && (h as i64) > 0 && w1 == 24 && n0 == 24 && got0 == a && n1 == 24 && got1 == a
+        && fs_pre == 0 && n2 == 24 && got2 == a && fat_intact && fat_not_afs;
+    crate::log_info!(
+        "aurorafs-rootfstype: root_aurora={} dir={} w={} n_unsync={} read_unsync={} fsync={} n_sync={} read_sync={} fat_intact={} fat_not_afs={} ⇒ {}",
+        root_flag, root_dir_ok, w1, n1, got1 == a, fs_pre, n2, got2 == a, fat_intact, fat_not_afs, ok
+    );
+    ok
+}
+#[cfg(feature = "aurorafs-rw")]
+ktest!(KT_AURORAFS_ROOT_FSTYPE, t_aurorafs_root_fstype);

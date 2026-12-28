@@ -1683,7 +1683,7 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
         match cursor {
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
             SeekCursor::Aurora(ref mut cursor) => cursor.seek(b, newpos).map_err(vfs_to_herr),
-            #[cfg(not(feature = "aurorafs-ro"))]
+            #[cfg(all(not(feature = "aurorafs-ro"), not(feature = "aurorafs-rw")))]
             SeekCursor::Vfs(ref mut cursor) => {
                 #[cfg(not(feature = "fault-vfs-ops-bypass"))]
                 { cursor.seek(b, newpos).map_err(vfs_to_herr) }

@@ -414,6 +414,12 @@ fn aurora_store(disk: &dyn Block) -> Result<BlockStore<'_>, super::vfs_ro::VfsEr
         .map_err(|_| super::vfs_ro::VfsError::Aurora)
 }
 
+/// 写事务（持 `RANK_FS_TXN(2)`）专用直读 store：绕过页缓存与异步块队列，避免在 rank 2 下触达 rank 1 门闩。
+#[cfg(feature = "aurorafs-rw")]
+fn aurora_store_rw(disk: &dyn Block) -> Result<BlockStore<'_>, super::vfs_ro::VfsError> {
+    aurora_store(disk).map(|s| s.direct())
+}
+
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 fn map_namespace<E: core::fmt::Debug>(error: host_aurorafs::namespace::NamespaceError<E>) -> super::vfs_ro::VfsError {
     match &error {
@@ -436,7 +442,7 @@ fn map_store<E: core::fmt::Debug>(error: StoreError<E>) -> super::vfs_ro::VfsErr
 
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, super::vfs_ro::VfsError> {
-    let store = match aurora_store(disk) {
+    let store = match aurora_store_rw(disk) {
         Ok(s) => s,
         Err(e) => {
             crate::log_info!("aurorafs-open: BlockStore 构造失败 path={} err={:?}", path, e);
@@ -463,6 +469,14 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
             return Err(map_namespace(e));
         }
     };
+    if path == "/" {
+        let mut rp = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
+        rp[0] = b'/';
+        return Ok(AuroraOpened::Dir {
+            state: AuroraDirState { port, root_lba, generation, inode_lba: u64::MAX, skipped: 0, exhausted: false, revision: 0 },
+            stat: AuroraEntry { path: rp, path_len: 1, size: 0, is_dir: true, inode_lba: u64::MAX },
+        });
+    }
     let Some((inode_lba, inode)) = namespace
         .lookup_at(path.as_bytes())
         .map_err(|e| { crate::log_info!("aurorafs-open: lookup 失败 path={} err={:?}", path, e); map_namespace(e) })? else {
@@ -492,7 +506,7 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
             return Err(super::vfs_ro::VfsError::Aurora);
         }
     };
-    if header.generation != generation || header.payload_bytes != stat.size {
+    if header.generation > generation || header.payload_bytes < stat.size {
         crate::log_info!(
             "aurorafs-open: 世代/大小不符 path={} hdr_gen={} root_gen={} hdr_bytes={} stat_size={}",
             path, header.generation, generation, header.payload_bytes, stat.size
@@ -556,11 +570,13 @@ impl AuroraCursor {
             .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
         let n = want.min(SECTOR_BYTES - in_sector);
         let next = self.position + n as u32;
-        let consume_end = if next as usize == self.size as usize { SECTOR_BYTES } else { in_sector + n };
+        // 读到数据头完整载荷末尾才喂零填充并做全量 finish；truncate 缩短后的逻辑 EOF（小于头载荷）只读逻辑字节。
+        let full_tail = next as usize == self.verifier.header().payload_bytes as usize;
+        let consume_end = if full_tail { SECTOR_BYTES } else { in_sector + n };
         let mut verifier = self.verifier;
         verifier.update(&sector[in_sector..consume_end])
             .map_err(|_| super::vfs_ro::VfsError::Aurora)?;
-        if next as usize == self.size as usize {
+        if full_tail {
             verifier.finish().map_err(|_| super::vfs_ro::VfsError::Aurora)?;
         }
         dst[..n].copy_from_slice(&sector[in_sector..in_sector + n]);
@@ -612,16 +628,22 @@ impl AuroraDirState {
         let mut directory = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
         let mut directory_len = 0usize;
         let mut directory_found = false;
-        namespace.scan_with_lba(|lba, inode| {
-            if lba != self.inode_lba {
-                return true;
-            }
-            directory.copy_from_slice(&inode.path);
-            directory_len = inode.path_len as usize;
-            directory_found = inode.kind == host_aurorafs::namespace::EntryKind::Dir
-                && host_aurorafs::namespace::validate_path(&directory[..directory_len]).is_ok();
-            !directory_found
-        }).map_err(map_namespace)?;
+        if self.inode_lba == u64::MAX {
+            directory[0] = b'/';
+            directory_len = 1;
+            directory_found = true;
+        } else {
+            namespace.scan_with_lba(|lba, inode| {
+                if lba != self.inode_lba {
+                    return true;
+                }
+                directory.copy_from_slice(&inode.path);
+                directory_len = inode.path_len as usize;
+                directory_found = inode.kind == host_aurorafs::namespace::EntryKind::Dir
+                    && host_aurorafs::namespace::validate_path(&directory[..directory_len]).is_ok();
+                !directory_found
+            }).map_err(map_namespace)?;
+        }
         if !directory_found {
             return Err(super::vfs_ro::VfsError::Aurora);
         }
@@ -700,7 +722,7 @@ pub fn write_file_ex(
     data: &[u8],
     expect_inode: u64,
 ) -> WriteOutcome {
-    let store = match aurora_store(disk) {
+    let store = match aurora_store_rw(disk) {
         Ok(s) => s,
         Err(_) => {
             crate::log_info!("aurorafs-write: BlockStore 构造失败");
@@ -734,7 +756,7 @@ pub fn write_file_ex(
     // 第一版直接读 `root_lba` 当 manifest，报 `Magic` —— 差了一个扇区。
     let manifest_lba = txn.root.superblock.root_lba + 1;
     let manifest = {
-        let store = match aurora_store(disk) {
+        let store = match aurora_store_rw(disk) {
             Ok(s) => s,
             Err(_) => return WriteOutcome::Io(BlockError::Refused),
         };
@@ -1080,7 +1102,7 @@ pub const WRITE_BUFFER_PATH_BYTES: usize = super::aurorafs_writebuf::PATH_BYTES;
 /// 读共享写缓存叠加：返回 `Ok(None)` 表示该路径尚无缓存项，调用方应回退盘读。
 #[cfg(feature = "aurorafs-rw")]
 pub fn cache_file_read(port: u8, path: &[u8], pos: usize, dst: &mut [u8], disk: &dyn Block) -> Result<Option<usize>, super::vfs_ro::VfsError> {
-    Ok(super::aurorafs_writebuf::cached_read(port, path, pos, dst, disk).transpose())
+    super::aurorafs_writebuf::cached_read(port, path, pos, dst, disk).transpose()
 }
 
 /// 写共享写缓存（按游标位置覆盖写，首次写某路径时惰性查询一次盘上基线 inode 数据位置）。
@@ -1101,18 +1123,34 @@ pub fn cache_file_write(port: u8, path: &[u8], pos: usize, src: &[u8], disk: &dy
 /// `fsync` 显式落盘：COW 事务发布共享缓存脏数据；成功才清脏缓存，失败保留全部未落盘字节。
 /// 外层 `with_txn_lock` 持 RANK_FS_TXN(2)；快照时短暂取 writebuf(18)（2→18 合法），块 I/O 发布前已放掉 18。
 #[cfg(feature = "aurorafs-rw")]
+/// ADR-885 S1.3：探测给定块视图是否为可挂载的 AuroraFS 卷（直读 superblock + 根清单校验，不碰缓存）。
+#[cfg(feature = "aurorafs-rw")]
+pub fn probe_aurorafs_volume(disk: &dyn Block) -> bool {
+    let Ok(store) = aurora_store_rw(disk) else { return false };
+    let Ok(selected) = host_aurorafs::read_transaction(&store) else { return false };
+    let root_lba = selected.root.superblock.root_lba;
+    let generation = selected.root.superblock.root_generation;
+    host_aurorafs::namespace::Namespace::mount(&store, root_lba, generation).is_ok()
+}
+
 pub fn fsync_cached_file(port: u8, path: &[u8]) -> bool {
-    let Ok(path_str) = core::str::from_utf8(path) else { return false };
     let disk = super::vfs::AhciDisk { port };
+    fsync_cached_file_on(&disk, port, path)
+}
+
+/// ADR-885 S1.3：在指定块视图（整盘或 PartitionView）上执行 fsync 提交，供根后端复用。
+#[cfg(feature = "aurorafs-rw")]
+pub fn fsync_cached_file_on(disk: &dyn Block, port: u8, path: &[u8]) -> bool {
+    let Ok(path_str) = core::str::from_utf8(path) else { return false };
     super::aurorafs_writebuf::with_txn_lock(|scratch| {
         let Some(info) = super::aurorafs_writebuf::snapshot_entry(port, path, scratch) else {
             return true;
         };
-        if super::aurorafs_writebuf::fill_uncached_pages(&info, scratch, &disk).is_err() {
+        if super::aurorafs_writebuf::fill_uncached_pages(&info, scratch, disk).is_err() {
             crate::log_warn!("aurora-fsync: 快照回退读失败 path={}，保留脏缓存", path_str);
             return false;
         }
-        match write_file_ex(&disk, path_str, &scratch[..info.snap_size], info.disk_data_lba) {
+        match write_file_ex(disk, path_str, &scratch[..info.snap_size], info.disk_data_lba) {
             WriteOutcome::Ok { data_lba, .. } => {
                 super::aurorafs_writebuf::complete_fsync(port, path, info.snap_seq, info.snap_size, data_lba);
                 crate::log_info!("aurora-fsync: 提交成功 path={} 字节={} data_lba={}", path_str, info.snap_size, data_lba);
@@ -1189,8 +1227,32 @@ fn map_exec_err<E>(e: host_aurorafs::write::ExecError<E>) -> NsError {
 /// 在已恢复的当前事务根上执行一个命名空间 COW 事务（内部含 `publish_data_object_transaction` 与 flush）。
 /// 调用方负责在外层用 `with_txn_lock` 串行化并发事务。
 #[cfg(feature = "aurorafs-rw")]
+fn err_tag<E>(e: &host_aurorafs::write::ExecError<E>) -> &'static str {
+    use host_aurorafs::write::ExecError;
+    match e {
+        ExecError::BTreeOpen => "BTreeOpen",
+        ExecError::BTreeInsert(_) => "BTreeInsert",
+        ExecError::Store(_) => "Store",
+        ExecError::ManifestWrite => "ManifestWrite",
+        ExecError::Publish => "Publish",
+        ExecError::AllocData | ExecError::AllocInode | ExecError::AllocManifest => "Alloc",
+        ExecError::Check(_) => "Check",
+        _ => "Other",
+    }
+}
+
+fn log_map_err<E>(e: host_aurorafs::write::ExecError<E>) -> NsError {
+    let nse = map_exec_err_val(&e);
+    fn map_exec_err_val<E2>(e: &host_aurorafs::write::ExecError<E2>) -> NsError { match e { host_aurorafs::write::ExecError::Check(we) => map_we(we), host_aurorafs::write::ExecError::AllocData | host_aurorafs::write::ExecError::AllocInode | host_aurorafs::write::ExecError::AllocManifest => NsError::NoSpace, _ => NsError::Io } }
+    fn map_we(we: &host_aurorafs::write::WriteError) -> NsError { match we { host_aurorafs::write::WriteError::AlreadyExists => NsError::Exists, host_aurorafs::write::WriteError::NotFound | host_aurorafs::write::WriteError::NoParent => NsError::NotFound, host_aurorafs::write::WriteError::BadPath(_) | host_aurorafs::write::WriteError::InodeMismatch => NsError::BadPath, host_aurorafs::write::WriteError::TooLarge => NsError::TooLarge, host_aurorafs::write::WriteError::NoSpace => NsError::NoSpace } }
+    if nse != NsError::NotFound {
+        crate::log_warn!("aurora-ns: 事务错误 tag={} => {:?}", err_tag(&e), nse);
+    }
+    nse
+}
+
 pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
-    let store = aurora_store(disk).map_err(|_| NsError::Io)?;
+    let store = aurora_store_rw(disk).map_err(|_| NsError::Io)?;
     let mut txn = host_aurorafs::read_transaction(&store).map_err(|_| NsError::Io)?;
     let manifest_lba = txn.root.superblock.root_lba + 1;
     let manifest = {
@@ -1206,6 +1268,7 @@ pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
     let ns = host_aurorafs::namespace::Namespace::mount(&store, lookup_root, lookup_gen).map_err(|_| NsError::Io)?;
     let record_after = host_aurorafs::btree::NodeAllocator::record(&allocator).unwrap_or(txn.allocator);
     let entry_count = manifest.entry_count;
+    let tx_gen = txn.root.superblock.generation;
 
     match op {
         NsOp::Mkdir(path) => {
@@ -1214,14 +1277,30 @@ pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
             }
             host_aurorafs::write::execute_mkdir(
                 &store, &mut allocator, &mut root, &mut txn, path.as_bytes(),
-                txn.root.superblock.generation, record_after, entry_count,
-                |q| ns.lookup(q).ok().flatten(),
+                tx_gen, record_after, entry_count,
+                |q| {
+                    if q == b"/" {
+                        Some(host_aurorafs::namespace::InodeRecord {
+                            kind: host_aurorafs::namespace::EntryKind::Dir,
+                            path: {
+                                let mut p = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
+                                p[0] = b'/';
+                                p
+                            },
+                            path_len: 1,
+                            data_lba: 0,
+                            size_bytes: 0,
+                        })
+                    } else {
+                        ns.lookup(q).ok().flatten()
+                    }
+                },
             )
             .map(|r| {
                 crate::log_info!("aurora-ns: mkdir ok path={} inode_lba={}", path, r.inode_lba);
                 0u64
             })
-            .map_err(map_exec_err)
+            .map_err(log_map_err)
         }
         NsOp::Unlink(path) => {
             if path.len() > host_aurorafs::namespace::PATH_CAPACITY {
@@ -1233,10 +1312,10 @@ pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
             }
             host_aurorafs::write::execute_unlink(
                 &store, &mut allocator, &mut root, &mut txn, path.as_bytes(),
-                txn.root.superblock.generation, record_after, entry_count,
+                tx_gen, record_after, entry_count,
             )
             .map(|_| 0u64)
-            .map_err(map_exec_err)
+            .map_err(log_map_err)
         }
         NsOp::Rename(old, new) => {
             if old.len() > host_aurorafs::namespace::PATH_CAPACITY || new.len() > host_aurorafs::namespace::PATH_CAPACITY {
@@ -1254,10 +1333,10 @@ pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
             }
             host_aurorafs::write::execute_rename(
                 &store, &mut allocator, &mut root, &mut txn, old.as_bytes(), new.as_bytes(),
-                src_inode_lba, txn.root.superblock.generation, record_after, entry_count,
+                src_inode_lba, tx_gen, record_after, entry_count,
             )
             .map(|_| 0u64)
-            .map_err(map_exec_err)
+            .map_err(log_map_err)
         }
         NsOp::Truncate(path, len) => {
             if path.len() > host_aurorafs::namespace::PATH_CAPACITY {
@@ -1271,10 +1350,10 @@ pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
             }
             host_aurorafs::write::execute_truncate(
                 &store, &mut allocator, &mut root, &mut txn, path.as_bytes(),
-                len, inode.size_bytes, txn.root.superblock.generation, record_after, entry_count,
+                len, inode.size_bytes, tx_gen, record_after, entry_count,
             )
             .map(|r| r.new_len)
-            .map_err(map_exec_err)
+            .map_err(log_map_err)
         }
     }
 }

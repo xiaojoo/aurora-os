@@ -104,34 +104,18 @@ W^X（`linker.ld` 的 PHDRS 三段权限分离）、SMEP/SMAP（`stage_cpu_prote
 
 ## 4. 文件系统与网络
 
-### 4.1 AuroraFS 可写：只剩"提交点在 `close`"这一条真语义缺口
+### 4.1 AuroraFS 可写：未 `fsync` 数据不抗掉电、无后台 writeback，及若干后端边界（ADR-885 更新）
 
-**2026-12-11 按代码复核**：上一版（2026-12-04）把四项偏离并列记成缺口，其中三项后来已被
-ADR-386/388/403/430 解掉 —— 那三项**移到 §5.3**，本节只保留仍然成立的那一条。
-
-- **缺什么**：**提交点在 `close`，不在每次 `write`**。
-  `capability/handle.rs` 的 `close` 里才调 `commit_write_buffer(wslot)`；
-  `write` 返回时数据只在写缓冲里。**POSIX 的"write 返回即持久"在 Aurora 上不成立**
-  —— 进程在 write 之后、close 之前崩溃，这段数据丢。这是 ADR-334 §2 记过、
-  ADR-338 钉成判据（③④两格断言"失败后盘上停在上一次成功提交的内容"）、**至今没有消除**的偏离。
-  **必须写进用户文档**（这是产品语义，不是实现细节）。
-  2026-12-13 补注：显式 `fsync`（syscall **98**，ADR-752）已接——write 后可主动提交且不释放写槽，
-  close 仍提交并释放；但"write 返回即持久"的默认语义仍未成立，本条缺口原样保留。
-- **为什么不补**：改提交点要动 `begin_write`/`write_chunk`/`close` 三处与票的生命周期；
-  而 POSIX 那条保证在当前 COW + 事务模型下等于**每次 write 一个事务**（WAL 式的代价）。
-  属独立切片，需要一份会改用户可见保证的 ADR。
-- **什么条件下重开**：一份新 ADR 明确"每次 write 提交"的代价与判据改法。
-- **仍未做（与上面那条是两批，别混账）**：
-  · **内核入口缺三个**：`user.rs` 里 fs 号有 10/22/23/24/25/26/70/71/80/98（98=fsync，ADR-752），
-    **没有 rename / truncate / mkdir**。`host-aurorafs` 的 `execute_rename` /
-    `execute_truncate` / `execute_unlink` 完整事务已在 host 层落地（ADR-387/389/402），
-    **内核没接**——这是"内核分派层缺号"，不是"host 层没做"。
-  · 并发挂载、多级目录创建（`execute` 里 `EntryKind::File` 写死，放开即可）；
-  · `fs_open` 的占位写会覆盖旧内容（open 即写 1 字节占位；正解是 open 不写盘、首写建条目）；
-  · 真实断电注入、真机。
-  （页缓存接线一项已于 ADR-433 落地、ADR-757 补盘身份，移到 §5.5，不再列在这里。）
-- **口径提醒**：上一版把"待做"与"已经解掉的"混在一节里，读者会把**做完的**当成**还要做的**。
-  **清单过期比没有清单更坏**——这一节就是活例子：它落后了 6 个 ADR。
+- **缺什么**：ADR-885 落地后写模型改为「共享写缓存 + 显式 `fsync`（98）COW 提交」——`write` 写共享写缓存，不 close 不 fsync 跨句柄立即可读；`close` 只释放句柄、不丢未落盘缓存也不触发落盘；`open(OPEN_WRITE)` 新路径不写 1 字节占位。
+  因此 **POSIX 式「write 返回即持久」仍不成立**：未 fsync 的脏页只驻内存写缓存，掉电/断电后丢失（回退到上一次成功 fsync / COW 发布代）；同时没有后台 writeback 线程，长期不 fsync 的文件不会自动落盘。
+  2026-12-28 注：旧版此节写的「close 仍提交并释放」「open 写 1 字节占位」在 ADR-885 下已过期，不再成立；旧版「内核缺 mkdir/rename/truncate 号」也已补上（104–109 号，见下「仍未做」的适用范围限制）。
+- **为什么不补**：每次 write 同步落盘在当前 COW 模型下等价「每次 write 一个完整事务」，代价与写放大高；使用者已在 ADR-885 决策门明确裁决采用「共享写缓存 + fsync」。后台 writeback 线程则需额外审计 `RANK_FS_TXN` 与块驱动锁/中断窗口的嵌套。
+- **什么条件下重开**：一份新 ADR 明确「每次 write 同步提交」或「后台周期 writeback」的时延、崩溃恢复判据，并配真实掉电验证方案。
+- **仍未做（适用范围与后端边界，不与上面混账）**：
+  · `*at`（104–109 号：`openat`/`mkdirat`/`renameat`/`unlinkat`/`truncate`/`ftruncate`）只在 `aurorafs-rw` 档接 AuroraFS 后端，其它档回 `E_NOSYS`；FAT32 卷不接这组新号。`rename` 目标已存在返回 `E_EXISTS`（不支持原子替换覆盖）；`truncate`/`ftruncate` 只支持缩小或不变（不支持扩展到更大长度）。
+  · `rootfstype=aurorafs` 仅支持**整盘** AuroraFS 根（默认绑定 `aurorafs::PORT` 整盘）；`root=PARTUUID` 的 GPT 分区 AuroraFS 根未支持（`root_part()` 非空时明确 fail-closed `NotAuroraFs`，不静默退回 FAT）。
+  · 不支持从 AuroraFS 根 `exec` 执行 ELF（`exec_deny` 边界保留）；不支持写时映射 mmap 文件页（文件接口走 read/write）；写缓存单文件上限 64 KiB、总缓存项 16。
+  · 并发多挂载者、真实断电/掉电注入、真机磁盘写入均未验证。
 
 ### 4.2 TCP：多段在途的拥塞控制联动（重传队列已按 ADR-753 落地，见 §5.4）
 
@@ -193,8 +177,8 @@ ADR-753（2026-12-13 采纳并实施）把 `ConnState.retx` 换成 `RetxQueue<12
 
 | 项 | 结论 | 证据 |
 |---|---|---|
-| 单次写上限 4096 | **已解：槽链 64 KiB** | `filesystem/aurorafs_writebuf.rs`：`BUF_BYTES=4096` × `MAX_CHAIN_SLOTS=16`（ADR-403）；ktest 用 **65537** 打超限，close 后读回上一次提交内容 |
-| "先探测再提交"不原子 | **已解** | `filesystem/fs_open.rs` 明写「ADR-388：一次调用，不探测」，走 `write_file` 的 `expect_inode` 语义 |
+| 单次写上限 4096 | **已解：64 KiB 上限 + 稀疏页缓存** | ADR-885 后 `MAX_CACHED_FILE_BYTES=65536`、`BUF_BYTES=4096`；超限显式拒绝并保留已有缓存内容（ktest `aurorafs-userwrite` ③） |
+| "先探测再提交"不原子 / open 写占位 | **已解（ADR-885 修订 A3）** | `filesystem/fs_open.rs` 精确匹配 `NotFound` 才进待创建/缓存视图、`Err(error)` 透传不吞 Io 错，写 open 不调用 `write_file` 落盘占位；`check-fs-open-atomic` 机器对账 |
 | B 树没有 `remove` | **已解** | `crates/host-aurorafs/src/btree.rs` 的 `delete`/`delete_at`/`delete_leaf`/`delete_internal` + 5 条删除用例（ADR-430） |
 
 **为什么单列一节**：这三项原先在 §4.1 的"仍未做"里躺着，读的人会去重做已经做完的东西。

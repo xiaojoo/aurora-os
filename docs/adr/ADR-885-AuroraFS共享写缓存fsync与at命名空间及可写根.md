@@ -141,11 +141,48 @@
 
 ## 实施与实测补记
 
-### 当前编码进度（未编译验证声明）
+### 实测完成声明（2026-12-28，WSL2 隔离验证目录编译/QEMU 实测）
 
-- **已完成代码编写（仅在 `feat/adr-885-p1` 独立分支）**：S1.1（共享稀疏页写缓存、读叠加、`fsync` COW 落盘、`close` 只释放句柄不丢脏缓存、去 `open` 1B 占位、`RANK_FS_TXN(2)` 互斥与锁保护快照缓冲）；S1.2（`host-aurorafs` 新增 `execute_mkdir` 及 2 组宿主测试、`root_arg::join_at_path` 纯函数及宿主测试、`aurorafs::ns_apply` 四类命名空间事务入口、`SYS_OPENAT=104`…`SYS_FTRUNCATE=109` 六个 syscall 与分派臂、`AbiError` 末尾追加 `20..23` 负码、dirfd 目录解析与 `AT_FDCWD` 规则、既有 ktest 锚点内新增 `*at` 判据）。
-- **已通过的纯文本静态门禁（零编译，未干扰 S0.4 后台完整矩阵独跑）**：`check-module-interfaces`（0 问题；环内棘轮 `sched->storage` 反而从 118 收紧到 117，其它环内站点无增长）、`check-unsafe`（0 问题；`aurorafs` 删去 `commit_scratch` 的 U2 unsafe 后白名单与 census 已同步至 713 处）、`check-capacity-baseline`（0 问题）、`check-wedge-probe` 内锁序表对账段（0 问题，`RANK_FS_TXN` 表与代码 `IrqSpinLock::new` 一致）、`check-syscall-abi-arms`（0 问题）、`check-syzkaller-desc`（0 问题，号表已重生成）。
-- **未验证**：上述代码**尚未编译、尚未运行任何测试或变异**（因 S0.4 完整判定矩阵正在独立 WSL 目录安静独跑，遵守「不并行编译/QEMU 干扰计时」纪律）。S1.3（`rootfstype=aurorafs` 可写根挂载）代码**尚未编写**，留待 S1.1/S1.2 编译验证通过后作为下一小步实现。`host_tests` 基线因新增 5 个宿主测试（`execute_mkdir` 2 个 + `join_at_path` 3 个）将在编译阶段用 `gen_baseline_snapshot.py` 实测更新。
-- 实现期对 ADR 细节的微调：`execute_mkdir` 的 `manifest.entry_count` 按 B 树总键格语义传 `entry_count + 1`（与 `execute_rename` 一致）；`execute_rename` 不支持原子替换已存在目标（底层 insert 非覆盖），因此本片 `rename` 在目标已存在时明确前置拒绝 `E_EXISTS` 并在 ADR 记录，不夸大为替换覆盖；`truncate` 复用 `execute_truncate` 的既有约束——**只支持缩小/不变，不支持扩展到更大长度**（扩展返回拒绝）。
+S1.1（共享写缓存与 fsync）、S1.2（`*at` 104–109 与命名空间事务）与 S1.3（`rootfstype=aurorafs` 整盘可写根）均已完成编码并实测通过。`host_tests` 基线由工具实测更新为 **1780**（`docs/baseline-snapshot.json` 同步），`do_check` **56/56（rc=0）**、`gen_baseline_snapshot.py --check` 绿。
 
-（待实现与验证完成后回填真实读数；未验证项不写成已验证。）
+### 实测读数与证据
+
+1. **宿主测试**：
+   - `host-aurorafs`：**191/191** 通过（含 `execute_mkdir` 宿主测试与新增跨代快照 manifest 回归测试 `manifest_payload_sector_never_reallocated_across_writes`）；
+   - `host-blocksrc` `root_arg`：**23/23** 通过（新增 3 条 `parse_root_fstype` 测试：缺省/显式/覆盖次序、未知值与空值 fail-closed、末次合法覆盖前值且不影响 `root=`）；
+   - 全量 `host_tests`：**1780**（基线 1771 → 1780）。
+2. **静态门禁**：`check` **56/56 全绿**。`check_fs_open_atomic` 已按 ADR-885 修订判据（防吞 `Io` 错：必须精确匹配 `NotFound` 与 `Err(error)` 透传臂；禁止 `write_file` 占位写；保留 `OPEN_WRITE` 与 `has_entry` 条件），两种变异（`Err(_)` 吞错、去掉 `has_entry`）均精确变红并还原复绿；`doc-counts`（`SYS_*` 100→106）经 107 变异证红复绿。`public_api`、`RANK_FS_TXN` 锁序表、`MAX_CACHED_FILE_BYTES` 容量基线、unsafe 白名单/census 全部对账通过。
+3. **QEMU 内核 ktest**：
+   - `aurorafs-rw` 档（TCG，无 `rootfstype` cmdline）：**PASS(33)**（`*at` 行 `mkdir=true openat_dirfd=true rename=true cross_exdev=true truncate=true`；`aurorafs-userwrite` ①–⑤ 全 true；`aurorafs-prodwrite` 无占位 open=true、未 fsync 可读=true、落盘前盘无项=true、fsync 后盘读=true）；`t_aurorafs_root_fstype` 验证默认根未被切走；
+   - 默认档（无 `aurorafs-rw`）：**PASS(33)**，根行为逐字不变。
+4. **S1.3 专项端到端脚本 `tools/verify_aurora_root.py`（四场景全部通过，`SUMMARY failures=[]`，退出码 0）**：
+   - **R1 正样本**（`cmdline: rootfstype=aurorafs`）：`rootfstype: aurora root active port=2` 出现，`t_aurorafs_root_fstype -> ok` 且产品判据 `root_aurora=true dir=true w=24 n_unsync=24 read_unsync=true fsync=0 n_sync=24 read_sync=true fat_intact=true fat_not_afs=true ⇒ true`；宿主机第二仪器核对口 5 FAT 根卷 sha256 跑前跑后逐字节不变、口 2 AuroraFS 卷 sha256 确实变化；白名单之外失败用例为 0。
+   - **R2 对照**：无 `rootfstype` 时官方 `do_run(["aurorafs-rw"])` 整跑 PASS(33)。
+   - **R3 负样本**：口 2 换挂非 AuroraFS 的 FAT32 卷 + `rootfstype=aurorafs` → 串口精确出现 `rootfstype: port=2 非有效 AuroraFS 卷，fail-closed 不回退 FAT` 与 `reason=NotAuroraFs fail-closed`，无 `aurora root active`，口 2 FAT 盘 sha256 跑前跑后逐字节不变。
+   - **R4 负样本**：`rootfstype=ext4` → `参数解析失败 err=BadRootFsType` + `reason=BadArgument fail-closed`，无 `aurora root active`。
+   - 另在 `fs-rw`（含 `fs-open` 但非 `aurorafs-rw`）档注入 `rootfstype=aurorafs`：同样精确打印 `需要 aurorafs-rw 特性档，fail-closed` 与 `BadArgument`。
+   - 脚本内建 4 个判据变异（改根用例为 failed、删根激活日志、注入白名单外失败用例、口 5 sha 变化）全部判红。
+5. **S1.1/S1.2 产品级变异证红（QEMU `aurorafs-rw`）**：
+   - 读叠加跳过写缓存直接查盘：`写后可读未fsync=false`，`t_aurorafs_fsync`/`t_aurorafs_user_write`/`t_aurorafs_product_write` 全部 FAIL，`verdict: FAIL`；
+   - `fsync` 假成功不落盘：`fsync=true fsync后盘读=false`，产品判据与用户写判据 FAIL，`verdict: FAIL`；
+   - 命名空间路径入口拒绝（`*at` 执行器被拒）：`mkdir=false openat_dirfd=false ...`，`verdict: FAIL`；
+   - 跨槽读内容比对补强后注入「第二段写错内容但字节数不变」：原测试只查字节数会漏放，补强 `back == big` 后精确 FAIL（`r1=2500 r2=2500` 但内容不符）；还原后同一 ELF sha256 复绿 PASS。
+   - manifest `allocate_run(2)` → `allocate()` 宿主变异：旧代快照 manifest payload 扇区被后续数据覆盖，回归测试精确报 `old generation-1 manifest must stay intact (snapshot root): Manifest(Magic)` 变红（rc=101），还原全量复绿。
+6. **数据安全修复与测试夹具修复（实现过程中实测定位）**：
+   - `manifest` 经 `stage_data_object` 占 `manifest_lba`（数据头）与 `manifest_lba + 1`（`AURORAN` 清单）两扇区，只 `allocate()` 一块不会立刻弄坏新 root（新 root 指向新 manifest），但 `manifest_lba + 1` 仍为空位会被下一轮数据头/payload 覆盖，持有旧代 root 的读者（快照等）挂载旧 manifest 报 `Manifest(Magic)`。5 处 manifest 分配统一改 `allocate_run(2)`，并由宿主快照回读测试 + 变异证红坐实因果。
+   - `aurorafs::open` 原假设「数据头 generation 必须等于 root_generation 且 payload_bytes == stat.size」，在 rename 复用旧数据块（头代早于新根代）和 truncate 缩小（stat.size 小于头载荷字节）时误拒。改为 `header.generation > generation || header.payload_bytes < stat.size` 拒绝，`read_chunk` 仅在读到数据头完整载荷末尾（`full_tail`）校验补零并 `verifier.finish()`，避免未读满头载荷时误判 CRC。
+   - 原跨槽读测试（`③b`）两次 `SYS_FILE_READ` 目标 VA 都写 `BUF_OFF`（第二次覆盖第一次），且只比字节数不比内容、`back` 是死变量；改为每次读到同一已映射页内地址后立即 `get_user` 入各自半区（`BUF_OFF=512`，两次连续读同一缓冲再拼会避免跨页，同时修掉原先尝试 `BUF_OFF+2500` 越出单页触发 `E_FAULT(-2)` 的问题）并断言 `back == big`。
+
+### 实现期对 ADR 细节的微调（已实测确认）
+
+- `execute_mkdir` 的 `manifest.entry_count` 按 B 树键格语义 +1；`execute_rename` 目标已存在前置拒绝 `E_EXISTS`（非覆盖替换）；`truncate` 只支持缩小/不变。
+- `*at` 参数 ABI 采用显式 `path_len`（非 C NUL 串），`renameat` 为 `rdi/rsi/rdx`（old）+ `r10/r8/r9`（new）；相对路径仅支持 Aurora 目录 `dirfd`（经 `join_at_path` 归一化、不越根），`AT_FDCWD` 下非 `/` 开头路径返回 `E_INVALID`（不引入进程 cwd）。`openat` 在未 `aurorafs-rw` 的档回 `E_NOSYS`（由分派臂承担）。
+- 写缓存为固定静态表（16 个路径项 × 页槽，上限 `MAX_CACHED_FILE_BYTES=65536`），写路径三阶段（原子预检占位 `ready=false` → 锁外盘读页 → 锁内写置 dirty 递增 `write_seq`）保证容量不足时不改旧缓存；fsync 在 `RANK_FS_TXN(2)` 锁内快照提交（scratch 64 KiB 由同一锁保护、非栈数组），提交期间有新写则保留未提交后缀脏位。
+- 根目录 `/` 不在 B 树键中：`AuroraDirState` 用 `inode_lba == u64::MAX` 哨兵表示根目录句柄，`open("/", ...)` 直接构造根目录 `AuroraOpened::Dir`。
+
+### 明确未做 / 未验证（不夸大）
+
+- `rootfstype=aurorafs` 只支持**整盘**根；`root=PARTUUID` 的 GPT 分区 AuroraFS 根**未支持**（`root_part()` 非空时 fail-closed `NotAuroraFs`）。
+- `aurorafs-rw` 档静态 `MOUNTS` 只有 `/aurora` 与 `/`（无 `/w` 表项，未改表项避免触碰端口与挂载契约门禁），因此 R1 的「FAT 并存」证据是口 5 FAT 根卷未被改动且可独立挂载、字节 sha256 逐字节不变；显式 `rootfstype=aurorafs` 跑全量 ktest 时有 8 个假定 `/` 必为 FAT32 根的既有用例与 `t_vfs_ro_esp`（limine.conf 多 `cmdline` 行的已知夹具差异，ADR-884 已记录）预期失败，已在专项脚本中精确列入白名单，未改这 9 个既有用例判据。
+- 从 AuroraFS 根执行 ELF（`exec`）、mmap 映射 AuroraFS 文件页、后台 writeback 线程、每次 write 即持久、并发多挂载者：均未实现（见 `KNOWN-LIMITATIONS.md` §4.1）。
+- 本片**未重跑完整判定矩阵**（S0.4 的 6 项 TCG 可复现欠账与 `proc_kill` HANG 仍按 BACKLOG S0.4 条目挂账）；P1 改动未做 Miri、600s fuzz、真实掉电/更新中断、VMware 真盘和物理真机验证。GitHub 远端推送因早前 TLS 中断，在推送成功前远端分支状态以 `git ls-remote` 实测为准。AOCI MCP 工具在本会话不可用，索引未更新。
