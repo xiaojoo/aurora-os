@@ -39,7 +39,7 @@
 > 对账：678+2+4=684、U2 166+2=168、U6 51+4=55。
 
 > **2026-12-27（ADR-879 阶段 C C10：Core ELF64 生成与 HHDM 页读）**：`arch/x86_64/fpu` +1 U1（`save_fx` 的 `fxsave` asm）、+1 U2（`restore_fx`/`save_fx` 的暂存区指针读写）；`memory/mm` +2 U1（两处 `aspace_cr3_read` 读真 CR3）、+3 U2（`user_pages_walk` 与 `read_user_page` 页表项只读解引用及 HHDM 整页拷贝）；总计 684 → 691（U1 148 → 151、U2 168 → 172）。
-总计 713 处。U1 160 · U2 172 · U3 2 · U4 77 · U5 247 · U6 55
+总计 716 处。U1 161 · U2 172 · U3 2 · U4 77 · U5 249 · U6 55
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -1653,6 +1653,14 @@ U1 1：启动期安装的 `extern "C"` 函数指针经 `transmute` 取出；U2 2
 | U5 | 126 | 从内核校验过的 StartupInfo 读 ROLE_SELF_PROC |
 | U5 | 128 | 从内核校验过的 StartupInfo 读 ROLE_JOB |
 | U5 | 131 | 从内核校验过的 StartupInfo 读 argv 区 |
+
+### user/init/bin/p2init
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U1 | 31 | 本地 98 号 fsync 的 `int 0x80`（句柄走 rdi，无用户指针） |
+| U5 | 158 | 从内核映射的只读 StartupInfo 读 ROLE_JOB 句柄（带界切片读） |
+| U5 | 160 | 从内核映射的只读 StartupInfo 读 ROLE_LOG 句柄（带界切片读） |
 
 ### user/svcprobe
 

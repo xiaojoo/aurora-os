@@ -4842,7 +4842,9 @@ fn verdict_and_exit(s: ktest::Summary) -> ! {
         && s.total > 0
         && s.failed == 0
         && trap::PF_TAKEN.load(Ordering::Relaxed) > 0
-        && ruler_ok;
+        && ruler_ok
+        // ADR-889：请求了盘根 PID1 时，必须拿到退出码 0 才判 PASS（缺盘/坏镜像/子任务失败全 FAIL）。
+        && (!P2_PID1_REQ.load(Ordering::Relaxed) || P2_PID1_OK.load(Ordering::Relaxed));
     if clean {
         crate::log_info!("verdict: PASS");
         #[cfg(not(feature = "a2-exec"))]
@@ -5386,6 +5388,47 @@ fn stage_init_image() -> &'static [u8] {
     }
 }
 
+/// ADR-889：cmdline 请求 AuroraFS 盘根 `/sbin/init` 自启时的结果门控。
+static P2_PID1_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static P2_PID1_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "aurorafs-rw")]
+fn aurora_pid1_cmdline_path() -> Option<&'static str> {
+    if !crate::filesystem::fs_open::root_is_aurora() { return None; }
+    let crate::limine::BootCmdline::Present(bytes) = crate::limine::boot_cmdline() else { return None };
+    for tok in bytes.split(|b| b.is_ascii_whitespace()) {
+        if let Some(val) = tok.strip_prefix(b"init=") {
+            if val.starts_with(b"/") && val.len() < 120 {
+                if let Ok(s) = core::str::from_utf8(val) { return Some(s); }
+            }
+        }
+    }
+    None
+}
+/// ADR-889：从 AuroraFS 卷把指定路径文件读进连续物理页 `mm::KBuf`（非堆分配）。
+/// 放在 crate root（main 模块）组装，复用既有 `aurorafs::open` / `cursor.read_chunk`，
+/// 使 `storage`（filesystem）不新增对 `memory` 的模块依赖边（`check-module-interfaces`）。
+#[cfg(feature = "aurorafs-rw")]
+fn aurora_pid1_read_kbuf(disk: &crate::filesystem::vfs::AhciDisk, path: &str, max_bytes: usize) -> Option<mm::KBuf> {
+    use crate::filesystem::aurorafs as afs;
+    let afs::AuroraOpened::File { mut cursor, stat } = afs::open(disk, afs::PORT, path).ok()? else { return None };
+    let size = stat.size as usize;
+    if size == 0 || size > max_bytes {
+        return None;
+    }
+    let mut kbuf = mm::KBuf::new(size, mm::MOD_BOOT).ok()?;
+    let buf = kbuf.as_mut_slice();
+    let mut done = 0usize;
+    while done < size {
+        match cursor.read_chunk(disk, &mut buf[done..]) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => done += n,
+        }
+    }
+    Some(kbuf)
+}
+
+
 /// 起一个 shell 会话：`sid` 决定它拿到的控制台句柄属于哪个会话（0 号兼作 init）。
 #[cfg(feature = "handles")]
 fn stage_init_user(sid: u8) -> Option<usize> {
@@ -5413,6 +5456,14 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         crate::log_warn!("init-user: 站点 1187 返回 None（无身份，无已授句柄）");
         return None;
     };
+    #[cfg(feature = "aurorafs-rw")]
+    let aurora_pid1_path: Option<&str> = if sid == 0 { aurora_pid1_cmdline_path() } else { None };
+    #[cfg(not(feature = "aurorafs-rw"))]
+    let aurora_pid1_path: Option<&str> = None;
+    if aurora_pid1_path.is_some() {
+        P2_PID1_REQ.store(true, Ordering::Relaxed);
+        P2_PID1_OK.store(false, Ordering::Relaxed);
+    }
     let mut led = [0u64; 8];
     let mut led_n = 0usize;
     let mut f = TrapFrame {
@@ -5425,7 +5476,10 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     let s5_volume = cfg!(feature = "pipe") || cfg!(feature = "live-iso") || crate::filesystem::fs_open::port() == 1;
     #[cfg(not(feature = "fs-open"))]
     let s5_volume = cfg!(feature = "pipe");
-    let job = match proc::job_create(None, if s5_volume { 1024 } else { 2 }, if s5_volume { 4096 } else { 64 }) { Ok(v) => v, Err(e) => {
+    // ADR-889：盘根 PID1 模式（无 pipe 特性时 s5_volume=false）默认只有 64 页额度，
+    // 装不下 BusyBox 96 页段映射（job_charge_pages 超额返回 -6）；请求盘根 PID1 时同样给宽额度。
+    let wide_job = s5_volume || aurora_pid1_path.is_some();
+    let job = match proc::job_create(None, if wide_job { 1024 } else { 2 }, if wide_job { 4096 } else { 64 }) { Ok(v) => v, Err(e) => {
         crate::log_warn!("init-user: job_create 失败 {:?}", e); bail!(1196, led, led_n, owner);
     } };
     let jgen = proc::job_gen(job).unwrap_or(0);
@@ -5461,9 +5515,34 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     // 因为那条路没有控制台句柄可授，shell 进去只会 exit(1)。
     // ADR-098：这一段是"这个会话从全局 VA 表里占的东西"（逐段 + 栈）。
     // end 放在 match **之前**执行 ⇒ 任何一条 `return None` 都不会把作用域留在打开状态。
+    let pid1_kbuf: mm::KBuf;
+    let init_image_bytes: &[u8] = if let Some(p) = aurora_pid1_path {
+        #[cfg(feature = "aurorafs-rw")]
+        {
+            use crate::{filesystem as p2fs_root};
+            use p2fs_root::aurorafs as p2afs_disk;
+            let disk = crate::filesystem::vfs::AhciDisk { port: p2afs_disk::PORT };
+            // 读盘目标路径来自 init= 参数（变异锚点：path 实参）。
+            match aurora_pid1_read_kbuf(&disk, p, 512 * 1024) {
+                Some(kb) => {
+                    crate::log_info!("p2-pid1: 已从 AuroraFS 盘根读到镜像 path={} bytes={}（非内嵌）", p, kb.len());
+                    pid1_kbuf = kb;
+                    pid1_kbuf.as_slice()
+                }
+                None => {
+                    crate::log_warn!("p2-pid1: 盘根读取失败 path={} ⇒ 失败关闭，不回退内嵌夹具", p);
+                    bail!(88901, led, led_n, owner);
+                }
+            }
+        }
+        #[cfg(not(feature = "aurorafs-rw"))]
+        { let _ = p; bail!(88902, led, led_n, owner); }
+    } else {
+        stage_init_image()
+    };
     let loaded = {
         crate::user::begin_session_load(sid);
-        let r = crate::user::load_into(aslot, stage_init_image());
+        let r = crate::user::load_into(aslot, init_image_bytes);
         crate::user::end_session_load();
         match r {
             Ok(l) => l,
@@ -5575,6 +5654,19 @@ fn stage_init_user(sid: u8) -> Option<usize> {
         hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
         hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
         crate::log_info!("init-user: shell-interactive 档 ⇒ 不写 argv，走交互模式");
+    }
+    if let Some(p) = aurora_pid1_path {
+        if p.len() + 1 > 100 {
+            bail!(88903, led, led_n, owner);
+        }
+        hdr[12..16].copy_from_slice(&280u32.to_le_bytes());
+        hdr[16..20].copy_from_slice(&((p.len() + 1) as u32).to_le_bytes());
+        if vmo::vmo_write(si, 280, p.as_bytes()) != Ok(p.len()) {
+            bail!(88904, led, led_n, owner);
+        }
+        if vmo::vmo_write(si, 280 + p.len(), &[0u8]) != Ok(1) {
+            bail!(88905, led, led_n, owner);
+        }
     }
     if vmo::vmo_write(si, 0, &hdr) != Ok(hdr.len()) { crate::log_warn!("init-user: si 头写失败"); bail!(1274, led, led_n, owner); }
     let mut d = [0u8; SI_DESC_BYTES];
@@ -5770,6 +5862,13 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     // `close` 对 Proc/Thread 只清表项（不像 Vmo 会 `vmo_unref`），所以不牵动对象寿命。
     // **si 的 VMO 句柄 `hi` 不关**：`vmo_unref` 在最后一个引用上会把帧还回去，
     // 而 si 页正映在子进程 AS 里——关它会把子进程的角色表页变成别人的帧（未证，故不动）。
+    if started == 0 && aurora_pid1_path.is_some() {
+        let code = apic::with_interrupts(|| sched::wait_for_proc(pid as u16, crate::clock::window_cycles(30_000)));
+        let _ = proc::proc_reap(pid);
+        let ok = matches!(code, Some(0));
+        P2_PID1_OK.store(ok, Ordering::Relaxed);
+        crate::log_info!("p2-pid1: 来源=AuroraFS盘根 pid={} 退出码={:?} ok={}", pid, code, ok);
+    }
     let _ = handle::close(hp, owner);
     let _ = handle::close(ht, owner);
     // S9e：没放行（start_ret!=0）的停住任务不能当活会话存起来，否则僵尸槽 + 反复无效新建。
