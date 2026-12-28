@@ -44356,4 +44356,6 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
 - **实测读数（WSL KVM，基线 0dcef6f7）**：`do_check` **56/56**；mount,fs-rw **PASS(33) 221/221**，清洁重建两次同 sha256 `3aafdb4fa946c94ecd98de0fc0493e5a4e3c9e4a5c0b38295453b72d58aac8af`；十格全真，witness 行真实到串口，宿主 bad=[]；M1 跳 busy 闸/M2 计数不增/M3 保护闸放开各 **FAIL(35)** 精确证红，还原复绿；零回归默认 118/118、fs-open 211/211、aurorafs-rw 222/222、proc-dev 212/212 全 PASS(33)；mount,aurorafs-rw 编译通过。17 个改动文件两树字节一致。
 - **实施中发现**：dup 的 VfsFile 共享游标早返分支绕过尾部计数钩子（锁外补 inc_vol）；批量编辑曾静默漏写 close/revoke/open 钩子（o1 计数诊断定位后逐个补齐）；open_node_product synth 分支漏改新签名（仅 proc-dev 档暴露）；switch_root 后同卷再挂正确拒 -21（判据序列调整）；增量构建跨会话哈希漂移（清洁重建确定性证实）。
 - **既有欠账（发现未改）**：fs-rw+aurorafs-rw 组合同时激活两个 MOUNTS cfg 变体（E0428，HEAD 已存在）；满表 -6 负样本测试拓扑凑不满（记 KNOWN-LIMITATIONS §4.4）。
-- **未验证与边界**：委托收窄（S2.2b）、MNT_FORCE、fstab、113–119 预留号未实现；完整 128 行判定链留合并态重验（890/891/892 三片叠加待合并）；Miri/fuzz、真机、VMware 未跑。AOCI：mm.rs 未变动第 10 条未触发，MCP 工具不在本会话工具表。
+- **未验证与边界**：委托收窄（S2.2b）、MNT_FORCE、fstab、113–119 预留号未实现；完整 128 行判定链留合并态重验（890/891/892 三片叠加待合并）；Miri/fuzz、真机、VMware 未跑。AOCI：mm.rs 未变动第 10 条未触发，MCP 工具不在本会话工具表。## TODO：ADR-893 D5-B 多对象签名清单（2026-12-28 使用者裁决登记，后补）
+
+- 使用者裁决 D5=A 并明确「B 方案先做个 todo，以后补齐」：动态链接首片 dev 档未签名动态对象按对象计数放行、签名档 fail-closed；**多对象签名清单**（签名包覆盖 interp＋DT_NEEDED 全部加载对象的 manifest 格式扩展）立此 TODO，另立子 ADR 裁决格式（ADR-886 单载荷余量仅 96B，须格式级变更），不在 S2.5a/b/c 范围。重开条件：动态链接端到端（S2.5c）验证通过后。

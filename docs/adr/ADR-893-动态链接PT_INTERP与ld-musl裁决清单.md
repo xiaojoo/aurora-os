@@ -1,6 +1,6 @@
 # ADR-893：动态链接（PT_INTERP / ld-musl，S2.5）——契约草案与裁决问题清单
 
-状态：提议·待裁决（2026-12-28，使用者指令「起草 S2.5 动态链接的 ADR 与裁决问题清单」；裁决后分片实施）
+状态：已采纳（2026-12-28 使用者逐项裁决 D1–D10 均 A；D5-B 多对象签名清单记 TODO 后补；S2.5a 实施中，补记见文末）
 关联：ADR-886（exec 签名覆盖闸）、ADR-889（盘根 PID1）、ADR-892（mount 族 110–119 预留）、ADR-130/131（SI 页 argv 与用户态装载器）、ADR-602  BACKLOG（tools/s5 musl 1.2.5 端口管线）、ADR-044（SCC/棘轮）、ADR-298（特性隔离）
 
 ## 一、现状事实（代码核实，2026-12-28）
@@ -78,8 +78,13 @@
 
 PIE 主程序（D8）；多对象签名清单（D5 子 ADR）；dlopen/dlsym 运行期装载；符号版本（GNU versioning）完整语义；AT_HWCAP/vDSO；真机/VMware。
 
-## 五、裁决记录与实测补记
+## 五、裁决记录（2026-12-28，使用者逐项裁决）
 
-（使用者逐项裁决后填写；分片实施后补实测读数。）
+- **D1–D4、D6–D10 均＝A**（推荐项）：Linux 同形分工；扩展 tools/s5 端口管线；PT_INTERP 产物 Linux 初始栈＋最小 auxv；**SYS_ARCH_PRCTL=120**（SET_FS=0x1002/GET_FS=0x1003，PT_TLS variant II，wrfsbase 新 unsafe U1 须登记）；复用钉版供应链；三片 S2.5a/b/c＋特性 dynlink 默认关；PIE 延后（裸 ET_DYN 仍拒）；绑定交给 ld.so；验证按第二台仪器＋变异≥3＋五档零回归。
+- **D5＝A，B 记 TODO**：首片 dev 档未签名动态对象按对象计数放行、签名档 fail-closed；**多对象签名清单（interp＋DT_NEEDED 覆盖的 manifest 格式）立 TODO 后补**（BACKLOG 登记），不在 S2.5a/b/c 内。
+
+## 六、实测补记
+
+（分片实施后填写。）
 
 > AI生成
