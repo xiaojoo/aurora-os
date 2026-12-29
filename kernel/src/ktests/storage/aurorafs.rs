@@ -1532,15 +1532,19 @@ fn t_aurorafs_user_write() -> bool {
         let _ = crate::ktests::common::put_user(va.0, 0, p_ren);
         let xp = b"/w/SHOULD_NOT.TXT";
         let _ = crate::ktests::common::put_user(va.0, 256, xp);
+        // ADR-902：运行期根切为 AuroraFS 后，`/w` 在无 `fs-rw` 档没有独立静态挂载，
+        // 落到 Aurora 命名空间；只有目标不在当前 Aurora 挂载上时才应返回 E_CROSS_DEV。
+        let xp_same_aurora = crate::filesystem::fs_open::aurora_sub_of_vfs_path(xp).is_ok();
         fr.r10 = fdcwd; fr.r8 = va.0 + 256; fr.r9 = xp.len() as u64;
         let rx = crate::ktests::common::call(&mut fr, crate::user::SYS_RENAMEAT, fdcwd, va.0, p_ren.len() as u64);
         fr.r10 = 0; fr.r8 = 0; fr.r9 = 0;
-        let cross_ok = rx == crate::user::E_CROSS_DEV;
+        let cross_ok = if xp_same_aurora { rx == 0 } else { rx == crate::user::E_CROSS_DEV };
+        let trunc_path: &[u8] = if xp_same_aurora { xp } else { p_ren };
 
         // 4) truncate 缩短到 3 字节后读前 10 只回 3 字节 "hel"
-        let _ = crate::ktests::common::put_user(va.0, 0, p_ren);
-        let tr = crate::ktests::common::call(&mut fr, crate::user::SYS_TRUNCATE, va.0, p_ren.len() as u64, 3);
-        let hr3 = call4(&mut fr, crate::user::SYS_OPENAT, fdcwd, va.0, p_ren.len() as u64, 0);
+        let _ = crate::ktests::common::put_user(va.0, 0, trunc_path);
+        let tr = crate::ktests::common::call(&mut fr, crate::user::SYS_TRUNCATE, va.0, trunc_path.len() as u64, 3);
+        let hr3 = call4(&mut fr, crate::user::SYS_OPENAT, fdcwd, va.0, trunc_path.len() as u64, 0);
         let n3t = if (hr3 as i64) > 0 { crate::ktests::common::call(&mut fr, crate::user::SYS_FILE_READ, hr3, va.0 + BUF_OFF as u64, 10) } else { 0 };
         let mut r3b = [0u8; 16];
         let _ = crate::ktests::common::get_user(va.0, BUF_OFF, &mut r3b);
@@ -1550,12 +1554,16 @@ fn t_aurorafs_user_write() -> bool {
         // 清理测试条目（墓碑标记），保持后续用例环境干净
         let _ = crate::ktests::common::put_user(va.0, 0, p_ren);
         let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_UNLINKAT, fdcwd, va.0, p_ren.len() as u64);
+        if xp_same_aurora {
+            let _ = crate::ktests::common::put_user(va.0, 0, xp);
+            let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_UNLINKAT, fdcwd, va.0, xp.len() as u64);
+        }
         let _ = crate::ktests::common::put_user(va.0, 0, p_dir);
         let _ = crate::ktests::common::call(&mut fr, crate::user::SYS_UNLINKAT, fdcwd, va.0, p_dir.len() as u64);
 
         crate::log_info!(
-            "aurorafs-*at: mkdir={} (m_ok={} m_dup={}) openat_dirfd={} (hf={} wf={} hd_ok={} hr_rel={} nr={}) rename={} (rn={} n2={}) cross_exdev={} truncate={}",
-            mkdir_ok, m_ok, m_dup, openat_dirfd_ok, hf, wf, (hd as i64) > 0, hr_rel, nr, rename_ok, rn, n2, cross_ok, trunc_ok
+            "aurorafs-*at: mkdir={} (m_ok={} m_dup={}) openat_dirfd={} (hf={} wf={} hd_ok={} hr_rel={} nr={}) rename={} (rn={} n2={}) cross_ok={} same_root={} truncate={}",
+            mkdir_ok, m_ok, m_dup, openat_dirfd_ok, hf, wf, (hd as i64) > 0, hr_rel, nr, rename_ok, rn, n2, cross_ok, xp_same_aurora, trunc_ok
         );
         mkdir_ok && openat_dirfd_ok && rename_ok && cross_ok && trunc_ok
     })();

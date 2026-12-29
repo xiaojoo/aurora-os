@@ -72,6 +72,12 @@ def port_syscall_arch(text: str) -> str:
         "IOCTL": 0x2017,
         # ADR-894（S2.5c 前置）：文件背/固定 VA 映射。
         "MMAP_FILE": 0x2018,
+        # ADR-902（S2.4）：文件/目录基础工具所需的 Aurora 原生 *at 与目录读取。
+        "AURORA_DIR_READ": 0x2019,
+        "AURORA_MKDIRAT": 0x201A,
+        "AURORA_RENAMEAT": 0x201B,
+        "AURORA_UNLINKAT": 0x201C,
+        "AURORA_FTRUNCATE": 0x201D,
     }
     lines = [
         "/* Aurora build-local port: Linux-facing musl syscall tags are translated",
@@ -98,6 +104,11 @@ def port_syscall_arch(text: str) -> str:
         "\tcase AURORA_TAG_MUNMAP: return 65;",
         "\tcase AURORA_TAG_MPROTECT: return 66;",
         "\tcase AURORA_TAG_MMAP_FILE: return 121;",
+        "\tcase AURORA_TAG_AURORA_DIR_READ: return 26;",
+        "\tcase AURORA_TAG_AURORA_MKDIRAT: return 105;",
+        "\tcase AURORA_TAG_AURORA_RENAMEAT: return 106;",
+        "\tcase AURORA_TAG_AURORA_UNLINKAT: return 107;",
+        "\tcase AURORA_TAG_AURORA_FTRUNCATE: return 109;",
         "\tcase AURORA_TAG_EXIT:",
         "\tcase AURORA_TAG_EXIT_GROUP: return 3;",
         "\tcase AURORA_TAG_CLOCK_GETTIME: return 32;",
@@ -323,24 +334,33 @@ def port_open(text: str) -> str:
     return '''#include <fcntl.h>
 #include <stdarg.h>
 #include <string.h>
+#include <errno.h>
 #include "syscall.h"
 
 hidden int __aurora_open(const char *filename, int flags, mode_t mode)
 {
     (void)mode;
     int access = flags & O_ACCMODE;
-    if (access != O_RDONLY && access != O_WRONLY)
+    if (access != O_RDONLY && access != O_WRONLY && access != O_RDWR)
         return __syscall_ret(-ENOSYS);
-    if (flags & ~(O_ACCMODE | O_LARGEFILE))
+    int allowed = O_RDONLY | O_WRONLY | O_RDWR | O_ACCMODE |
+        O_CREAT | O_TRUNC | O_APPEND | O_DIRECTORY | O_CLOEXEC |
+        O_NONBLOCK | O_NOFOLLOW | O_LARGEFILE;
+    if (flags & ~allowed)
         return __syscall_ret(-ENOSYS);
 
     size_t len = strlen(filename);
-    if (!len || len > 4096)
+    if (!len || len > 256)
         return __syscall_ret(len ? -ENAMETOOLONG : -EINVAL);
 
+    int write = access != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND));
     /* Aurora open(path,len,flags) returns a capability handle, not an fd. */
-    long handle = __syscall3(SYS_open, filename, len, access == O_WRONLY ? 1 : 0);
+    long handle = __syscall3(SYS_open, filename, len, write ? 1 : 0);
     if (handle < 0) return __syscall_ret(handle);
+    if (flags & O_TRUNC) {
+        /* 109 ftruncate(handle,len)：新建 pending 文件可能返回 NotFound，保留空文件。 */
+        (void)__syscall2(AURORA_TAG_AURORA_FTRUNCATE, handle, 0);
+    }
     long fd = __syscall1(AURORA_TAG_FD_INSTALL, handle);
     if (fd < 0) {
         __syscall1(AURORA_TAG_HANDLE_CLOSE, handle);
@@ -378,7 +398,7 @@ int openat(int fd, const char *filename, int flags, ...)
         mode = va_arg(ap, mode_t);
         va_end(ap);
     }
-    if (fd != AT_FDCWD) return __syscall_ret(-ENOSYS);
+    if (fd != AT_FDCWD && filename[0] != '/') return __syscall_ret(-ENOSYS);
     return __aurora_open(filename, flags, mode);
 }
 '''
@@ -454,6 +474,224 @@ int __fstat(int fd, struct stat *st)
 }
 
 weak_alias(__fstat, fstat);
+'''
+
+
+def port_fstatat(text: str) -> str:
+    return '''#define _BSD_SOURCE
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <string.h>
+#include "syscall.h"
+
+hidden int __aurora_open(const char *, int, mode_t);
+hidden int __fstat(int, struct stat *);
+
+int __fstatat(int fd, const char *restrict path, struct stat *restrict st, int flag)
+{
+    (void)flag;
+    if (!path || !st) return __syscall_ret(-EINVAL);
+    if (fd != AT_FDCWD && path[0] != '/') return __syscall_ret(-ENOSYS);
+    int f = __aurora_open(path, O_RDONLY, 0);
+    if (f < 0) return -1; /* __aurora_open 已通过 __syscall_ret 设好 errno，不能再二次翻译 */
+    int r = __fstat(f, st);
+    int e = errno;
+    __syscall1(SYS_close, f);
+    if (r < 0) {
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
+
+weak_alias(__fstatat, fstatat);
+'''
+
+
+def port_mkdir(text: str) -> str:
+    return '''#include <sys/stat.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <string.h>
+#include "syscall.h"
+
+int mkdir(const char *path, mode_t mode)
+{
+    if (!path) return __syscall_ret(-EINVAL);
+    size_t len = strlen(path);
+    if (!len || len > 256)
+        return __syscall_ret(len ? -ENAMETOOLONG : -EINVAL);
+    long r = __syscall4(AURORA_TAG_AURORA_MKDIRAT, AT_FDCWD, path, (long)len, (long)mode);
+    return __syscall_ret(r);
+}
+'''
+
+
+def port_mkdirat(text: str) -> str:
+    return '''#include <sys/stat.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <string.h>
+#include "syscall.h"
+
+int mkdirat(int fd, const char *path, mode_t mode)
+{
+    if (!path) return __syscall_ret(-EINVAL);
+    if (fd != AT_FDCWD && path[0] != '/') return __syscall_ret(-ENOSYS);
+    size_t len = strlen(path);
+    if (!len || len > 256)
+        return __syscall_ret(len ? -ENAMETOOLONG : -EINVAL);
+    long r = __syscall4(AURORA_TAG_AURORA_MKDIRAT, fd, path, (long)len, (long)mode);
+    return __syscall_ret(r);
+}
+'''
+
+
+def port_unlinkat(text: str) -> str:
+    return '''#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <string.h>
+#include "syscall.h"
+
+int unlinkat(int fd, const char *path, int flag)
+{
+    if (!path) return __syscall_ret(-EINVAL);
+    if (fd != AT_FDCWD && path[0] != '/') return __syscall_ret(-ENOSYS);
+    size_t len = strlen(path);
+    if (!len || len > 256)
+        return __syscall_ret(len ? -ENAMETOOLONG : -EINVAL);
+    long r = __syscall4(AURORA_TAG_AURORA_UNLINKAT, fd, path, (long)len, (long)flag);
+    return __syscall_ret(r);
+}
+'''
+
+
+def port_unlink(text: str) -> str:
+    return '''#include <unistd.h>
+#include <fcntl.h>
+
+int unlink(const char *path)
+{
+    return unlinkat(AT_FDCWD, path, 0);
+}
+'''
+
+
+def port_rmdir(text: str) -> str:
+    return '''#include <unistd.h>
+#include <fcntl.h>
+
+int rmdir(const char *path)
+{
+    return unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
+}
+'''
+
+
+def port_rename(text: str) -> str:
+    return '''#include <stdio.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <string.h>
+#include "syscall.h"
+
+int rename(const char *old, const char *new)
+{
+    if (!old || !new) return __syscall_ret(-EINVAL);
+    size_t ol = strlen(old), nl = strlen(new);
+    if (!ol || !nl) return __syscall_ret(-EINVAL);
+    if (ol > 256 || nl > 256) return __syscall_ret(-ENAMETOOLONG);
+    long r = __syscall6(AURORA_TAG_AURORA_RENAMEAT,
+                        AT_FDCWD, old, (long)ol, AT_FDCWD, new, (long)nl);
+    return __syscall_ret(r);
+}
+'''
+
+
+def port_readdir(text: str) -> str:
+    return '''#include <dirent.h>
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "__dirent.h"
+#include "syscall.h"
+
+static uint32_t aurora_rd32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+        (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static int __aurora_fill_dirent(int fd, char *buf, size_t cap)
+{
+    if (fd < 0) return -EBADF;
+    long handle = __syscall1(AURORA_TAG_FD_LOOKUP, fd);
+    if (handle < 0) return (int)handle;
+    unsigned char rec[512];
+    long n = __syscall3(AURORA_TAG_AURORA_DIR_READ, handle, rec, sizeof rec);
+    if (n <= 0) return (int)n;
+    if (aurora_rd32(rec) != 0x44465541u || rec[6] != 1) return -EIO;
+    unsigned nl = rec[8];
+    if (nl == 0 || nl > 255) return -EIO;
+    unsigned ll = (unsigned)rec[10] | ((unsigned)rec[11] << 8);
+    const unsigned char *name = rec + 48;
+    size_t len = nl;
+    if (ll > 0 && ll <= 255) { name = rec + 64; len = ll; }
+    struct dirent *de = (struct dirent *)buf;
+    size_t base = offsetof(struct dirent, d_name);
+    size_t reclen = (base + len + 1 + 7) & ~(size_t)7;
+    if (reclen > cap) return -EINVAL;
+    memset(buf, 0, reclen);
+    de->d_ino = 0;
+    de->d_off = 0;
+    de->d_reclen = (unsigned short)reclen;
+    de->d_type = rec[7] == 2 ? 4 : 8; /* DT_DIR / DT_REG */
+    memcpy(de->d_name, name, len);
+    de->d_name[len] = 0;
+    return (int)reclen;
+}
+
+struct dirent *readdir(DIR *dir)
+{
+    int len;
+    struct dirent *de;
+    if (!dir) { errno = EBADF; return 0; }
+    len = __aurora_fill_dirent(dir->fd, dir->buf, sizeof dir->buf);
+    if (len <= 0) {
+        if (len < 0) errno = -len;
+        return 0;
+    }
+    dir->buf_pos = 0;
+    dir->buf_end = len;
+    de = (void *)(dir->buf + dir->buf_pos);
+    dir->buf_pos += de->d_reclen;
+    dir->tell = 0;
+    return de;
+}
+'''
+
+
+def port_getcwd(text: str) -> str:
+    return '''#include <unistd.h>
+#include <errno.h>
+#include <stdlib.h>
+
+/* S2.4 首片：Aurora 尚无每进程 cwd，未 chdir 时进程根目录固定为 "/"。 */
+char *getcwd(char *buf, size_t size)
+{
+    if (!buf) {
+        if (size < 2) size = 2;
+        buf = malloc(size);
+        if (!buf) return 0;
+    }
+    if (size < 2) { errno = ERANGE; return 0; }
+    buf[0] = '/';
+    buf[1] = 0;
+    return buf;
+}
 '''
 
 
@@ -880,6 +1118,16 @@ def main() -> int:
         "src/fcntl/openat.c": port_openat,
         "src/unistd/lseek.c": port_lseek,
         "src/stat/fstat.c": port_fstat,
+        # ADR-902（S2.4）：BusyBox 文件/目录基础工具所需路径与目录 syscall 端口。
+        "src/stat/fstatat.c": port_fstatat,
+        "src/stat/mkdir.c": port_mkdir,
+        "src/stat/mkdirat.c": port_mkdirat,
+        "src/unistd/unlinkat.c": port_unlinkat,
+        "src/unistd/unlink.c": port_unlink,
+        "src/unistd/rmdir.c": port_rmdir,
+        "src/stdio/rename.c": port_rename,
+        "src/dirent/readdir.c": port_readdir,
+        "src/unistd/getcwd.c": port_getcwd,
         "src/mman/mmap.c": port_mmap,
         "src/malloc/mallocng/glue.h": port_mallocng_brk,
         "src/mman/munmap.c": port_munmap,

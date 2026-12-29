@@ -159,6 +159,35 @@ pub fn has_entry(port: u8, path: &[u8]) -> bool {
     entry_index(g.get(), port, path).is_some()
 }
 
+/// 当前缓存项逻辑大小（含未落盘脏写）；无缓存项返回 None。
+pub fn entry_size(port: u8, path: &[u8]) -> Option<usize> {
+    let mut g = TABLE.lock();
+    let tab = g.get();
+    let idx = entry_index(tab, port, path)?;
+    Some(tab.entries[idx].size)
+}
+
+/// 供目录枚举合并的待提交脏文件快照（ADR-902）。
+#[derive(Clone, Copy)]
+pub struct PendingEntry {
+    pub path: [u8; PATH_BYTES],
+    pub path_len: usize,
+    pub size: usize,
+}
+
+/// 按固定槽序返回第 `index` 个脏缓存项；非脏项（仅 open 未写）不暴露为目录项。
+pub fn pending_entry(port: u8, index: usize) -> Option<PendingEntry> {
+    let mut g = TABLE.lock();
+    let tab = g.get();
+    let e = *tab.entries.get(index)?;
+    if !e.used || e.port != port || !e.dirty {
+        return None;
+    }
+    let mut path = [0u8; PATH_BYTES];
+    path[..e.path_len].copy_from_slice(&e.path[..e.path_len]);
+    Some(PendingEntry { path, path_len: e.path_len, size: e.size })
+}
+
 /// 读叠加：若该 `(port, path)` 存在缓存项则返回 `Some(Ok(n))`（或盘回退错误）；无缓存项返回 `None`。
 /// 按页逐段处理：命中 ready 槽在锁内 memcpy；未命中页放锁直读盘上 payload 扇区。
 pub fn cached_read(

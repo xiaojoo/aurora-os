@@ -99,7 +99,7 @@ fn say_i64(out: u64, v: i64) {
     say(out, &tmp[i..]);
 }
 
-fn run_busybox_echo(job: u64, out: u64) -> bool {
+fn run_busybox(job: u64, out: u64, args: &[&[u8]]) -> bool {
     let loaded = match rt::exec::load(BB_PATH) {
         Ok(l) => l,
         Err(e) => {
@@ -112,7 +112,12 @@ fn run_busybox_echo(job: u64, out: u64) -> bool {
     say(out, b"p2-init: busybox loaded bytes=");
     say_i64(out, loaded.bytes as i64);
     say(out, b"\n");
-    let argv: [&[u8]; 3] = [BB_PATH, b"echo", b"P2_BUSYBOX_FROM_DISK_OK"];
+    let mut argv_storage: [&[u8]; 4] = [BB_PATH, b"", b"", b""];
+    let n = args.len().min(3);
+    for i in 0..n {
+        argv_storage[i + 1] = args[i];
+    }
+    let argv = &argv_storage[..n + 1];
     let handles = [rt::exec::SpawnHandle {
         role: rt::ROLE_LOG,
         handle: out,
@@ -121,7 +126,7 @@ fn run_busybox_echo(job: u64, out: u64) -> bool {
     let spawned = rt::exec::spawn(
         loaded,
         job,
-        &rt::exec::SpawnAttr { argv: &argv, handles: &handles, stack_pages: 4 },
+        &rt::exec::SpawnAttr { argv, handles: &handles, stack_pages: 4 },
     );
     let proc = match spawned {
         Ok(p) => p,
@@ -132,7 +137,7 @@ fn run_busybox_echo(job: u64, out: u64) -> bool {
             return false;
         }
     };
-    match rt::exec::wait_and_reap(proc, 20_000) {
+    match rt::exec::wait_and_reap(proc, 30_000) {
         Ok(Some(code)) => {
             say(out, b"p2-init: busybox exit=");
             say_i64(out, code as i64);
@@ -152,6 +157,55 @@ fn run_busybox_echo(job: u64, out: u64) -> bool {
     }
 }
 
+fn run_busybox_echo(job: u64, out: u64) -> bool {
+    run_busybox(job, out, &[b"echo", b"P2_BUSYBOX_FROM_DISK_OK"])
+}
+
+fn path_exists(path: &[u8]) -> bool {
+    match rt::file_open(path, 0) {
+        Ok(h) => {
+            let _ = rt::handle_close(h);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn run_applet(job: u64, out: u64, label: &[u8], args: &[&[u8]]) -> bool {
+    say(out, b"p2-init: applet ");
+    say(out, label);
+    say(out, b"\n");
+    run_busybox(job, out, args)
+}
+
+/// ADR-902（S2.4 首片）：在 AuroraFS 根上用真实数据跑通文件/目录基础 applet。
+fn applet_suite(job: u64, out: u64) -> bool {
+    let mut ok = true;
+    ok &= run_applet(job, out, b"mkdir", &[b"mkdir", b"/APPTEST"]);
+    ok &= run_applet(job, out, b"cp", &[b"cp", b"/etc/MOTD.TXT", b"/APPTEST/COPY.TXT"]);
+    let cp_data = read_exact_path(b"/APPTEST/COPY.TXT", MOTD_EXPECT);
+    report_step(out, b"applet-cp-data", cp_data);
+    ok &= cp_data;
+    ok &= run_applet(job, out, b"ls", &[b"ls", b"/APPTEST"]);
+    ok &= run_applet(job, out, b"mv", &[b"mv", b"/APPTEST/COPY.TXT", b"/APPTEST/MOVED.TXT"]);
+    let mv_data = read_exact_path(b"/APPTEST/MOVED.TXT", MOTD_EXPECT) && !path_exists(b"/APPTEST/COPY.TXT");
+    report_step(out, b"applet-mv-data", mv_data);
+    ok &= mv_data;
+    ok &= run_applet(job, out, b"head", &[b"head", b"/etc/MOTD.TXT"]);
+    ok &= run_applet(job, out, b"tail", &[b"tail", b"/etc/MOTD.TXT"]);
+    ok &= run_applet(job, out, b"sort", &[b"sort", b"/etc/MOTD.TXT"]);
+    ok &= run_applet(job, out, b"pwd", &[b"pwd"]);
+    ok &= run_applet(job, out, b"rm", &[b"rm", b"/APPTEST/MOVED.TXT"]);
+    let rm_ok = !path_exists(b"/APPTEST/MOVED.TXT");
+    report_step(out, b"applet-rm-data", rm_ok);
+    ok &= rm_ok;
+    ok &= run_applet(job, out, b"rmdir", &[b"rmdir", b"/APPTEST"]);
+    let rmdir_ok = !path_exists(b"/APPTEST");
+    report_step(out, b"applet-rmdir-data", rmdir_ok);
+    ok &= rmdir_ok;
+    ok
+}
+
 #[no_mangle]
 pub extern "C" fn _start(si_va: u64) -> ! {
     // SAFETY: si_va 是内核 16 号映射给本进程且只读的 StartupInfo 页，生命周期覆盖整个调用。
@@ -168,7 +222,9 @@ pub extern "C" fn _start(si_va: u64) -> ! {
     report_step(out_h, b"rootfs-write-fsync-readback", marker_ok);
     let bb_ok = run_busybox_echo(job_h, out_h);
     report_step(out_h, b"busybox-exec-exit0", bb_ok);
-    if motd_ok && marker_ok && bb_ok {
+    let applets_ok = applet_suite(job_h, out_h);
+    report_step(out_h, b"applet-suite", applets_ok);
+    if motd_ok && marker_ok && bb_ok && applets_ok {
         say(out_h, b"p2-init: VERDICT PASS\n");
         rt::exit(0);
     }

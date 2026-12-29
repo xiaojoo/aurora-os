@@ -878,5 +878,6 @@
 | 899 | ADR-899：资源袋子容量抬升与分批锁外释放（`MAX_OWNED=48`） | 已采纳并实现·S2.5c 已验证（2026-12-29；`OWNED_DRAIN_BIT` 认领协议、`release_owned_checked` 分批锁外 Drop、`discard_asmaps` 逐个摘除、idle 栈 32 KiB；真实 musl 动态端到端 `verify_musl_dyn.py` PASS `run-275518`，9 条失败全在既有白名单） | [ADR-899-资源袋子容量与分批锁外释放.md](ADR-899-资源袋子容量与分批锁外释放.md) |
 | 900 | ADR-900：S3.3 Ring3 `aurora-store`、127 号 `store_install` 与 inode mode/VFS 暴露 | 已采纳并实现首片（2026-12-29；127 号 ABI、三后端 DevIo、Ring3 CLI/探针、mode 落盘与 stat offset44；store-probe PASS(33)；aui-store/TUF/真实掉电未做） | [ADR-900-S3.3_store-install与mode暴露.md](ADR-900-S3.3_store-install与mode暴露.md) |
 | 901 | ADR-901：Live ISO 根文件系统的 Linux 目录树与文件管理器嵌套目录快照 | 已采纳并完成本片（2026-12-29；live-root 扩为 8 个 Linux 顶层目录与真实夹具、LFN 小写名；文件管理器 18 槽快照与嵌套导航；239/239 AUI 测试、QEMU `根目录=8项`、check 56/56；仅 live FAT32 演示根，AuroraFS 持久根/S2.4 全工具集仍未做） | [ADR-901-LiveISO-Linux目录树与文件管理器嵌套快照.md](ADR-901-LiveISO-Linux目录树与文件管理器嵌套快照.md) |
+| 902 | ADR-902：S2.4 首片——AuroraFS 磁盘根上的 BusyBox 文件/目录基础工具 | 已采纳并验证本片（2026-12-29；port_musl `*at`/readdir 端口＋BusyBox 新增 10 applet＋p2init applet 套件；AuroraFS 根 P2 `run-275533` 222/214/8 白名单、applet 套件 PASS、`t_aurorafs_user_write` 回归修复、`check 56/56`；默认 FAT 根回归 `run-275536.log` PASS(33)/222/222/`root_aurora=false`；完整 S2.4 工具集边界见文末补记） | [ADR-902-S2.4首片-AuroraFS盘根BusyBox文件目录工具.md](ADR-902-S2.4首片-AuroraFS盘根BusyBox文件目录工具.md) |
 
 > AI生成

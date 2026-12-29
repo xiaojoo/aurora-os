@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Reduce BusyBox allnoconfig to static cat/echo/true/false/wc."""
+"""Reduce BusyBox allnoconfig to the S2.4 disk-root tool set."""
 from pathlib import Path
 import sys
 
 path = Path(sys.argv[1])
-enabled = {"STATIC", "CAT", "ECHO", "TRUE", "FALSE", "WC", "GREP"}
+enabled = {
+    "STATIC",
+    # ADR-108/ADR-889 既有最小集合。
+    "CAT", "ECHO", "TRUE", "FALSE", "WC", "GREP",
+    # ADR-902（S2.4 首片）：文件与目录基础工具，覆盖 ls/mkdir/rmdir/rm/mv/cp/head/tail/sort/pwd。
+    "LS", "MKDIR", "RMDIR", "RM", "MV", "CP", "PWD", "HEAD", "TAIL", "SORT",
+}
 disabled = {"PIE", "LONG_OPTS", "DESKTOP"}
 lines = path.read_text(encoding="utf-8").splitlines()
 out = []

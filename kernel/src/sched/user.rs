@@ -5024,9 +5024,11 @@ fn fd_io(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
             if want == 0 { return E_INVALID; }
             if want > COPY_MAX { return E_TOO_LONG; }
             if write {
-                #[cfg(feature = "fs-rw")]
+                // ADR-902：AuroraFS 可写根（aurorafs-rw）的 fd_write 走同一句柄写路径；
+                // 此前只放行 fs-rw，导致 BusyBox cp 等通过 write(fd) 写盘得到 EOPNOTSUPP。
+                #[cfg(any(feature = "fs-rw", feature = "aurorafs-rw"))]
                 { return file_write_h(h, frame.rsi, want); }
-                #[cfg(not(feature = "fs-rw"))]
+                #[cfg(not(any(feature = "fs-rw", feature = "aurorafs-rw")))]
                 { return E_OPNOTSUPP; }
             }
             file_read_h(h, frame.rsi, want)

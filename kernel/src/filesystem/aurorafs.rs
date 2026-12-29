@@ -401,6 +401,9 @@ pub struct AuroraDirState {
     pub inode_lba: u64,
     pub skipped: u32,
     pub exhausted: bool,
+    /// ADR-902：盘上命名空间条目枚举完后，继续枚举共享写缓存中的脏文件。
+    pub disk_done: bool,
+    pub pending_cursor: u8,
     pub revision: u64,
 }
 
@@ -476,7 +479,7 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
         let mut rp = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
         rp[0] = b'/';
         return Ok(AuroraOpened::Dir {
-            state: AuroraDirState { port, root_lba, generation, inode_lba: u64::MAX, skipped: 0, exhausted: false, revision: 0 },
+            state: AuroraDirState { port, root_lba, generation, inode_lba: u64::MAX, skipped: 0, exhausted: false, disk_done: false, pending_cursor: 0, revision: 0 },
             stat: AuroraEntry { path: rp, path_len: 1, size: 0, is_dir: true, inode_lba: u64::MAX, mode: 0 },
         });
     }
@@ -495,7 +498,7 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
     };
     if stat.is_dir {
         return Ok(AuroraOpened::Dir {
-            state: AuroraDirState { port, root_lba, generation, inode_lba, skipped: 0, exhausted: false, revision: 0 },
+            state: AuroraDirState { port, root_lba, generation, inode_lba, skipped: 0, exhausted: false, disk_done: false, pending_cursor: 0, revision: 0 },
             stat,
         });
     }
@@ -658,35 +661,67 @@ impl AuroraDirState {
         if !directory_found {
             return Err(super::vfs_ro::VfsError::Aurora);
         }
-        let mut seen = 0u32;
-        let mut found = None;
-        namespace.scan_with_lba(|lba, inode| {
-            let path = &inode.path[..inode.path_len as usize];
-            let direct_child = if directory_len == 1 && directory[0] == b'/' {
+        let direct_child = |path: &[u8]| {
+            if directory_len == 1 && directory[0] == b'/' {
                 path.len() > 1 && !path[1..].contains(&b'/')
             } else {
                 path.len() > directory_len + 1
                     && path.starts_with(&directory[..directory_len])
                     && path[directory_len] == b'/'
                     && !path[directory_len + 1..].contains(&b'/')
-            };
-            if !direct_child {
-                return true;
             }
-            if seen < self.skipped {
-                seen += 1;
-                return true;
-            }
-            seen += 1;
-            found = Some((lba, *inode));
-            false
-        }).map_err(map_namespace)?;
-        let Some((lba, inode)) = found else {
-            self.exhausted = true;
-            return Ok(None);
         };
-        self.skipped += 1;
-        AuroraEntry::from_inode(inode, lba).map(Some)
+        if !self.disk_done {
+            let mut seen = 0u32;
+            let mut found = None;
+            namespace.scan_with_lba(|lba, inode| {
+                let path = &inode.path[..inode.path_len as usize];
+                if !direct_child(path) {
+                    return true;
+                }
+                if seen < self.skipped {
+                    seen += 1;
+                    return true;
+                }
+                seen += 1;
+                found = Some((lba, *inode));
+                false
+            }).map_err(map_namespace)?;
+            if let Some((lba, inode)) = found {
+                self.skipped += 1;
+                return AuroraEntry::from_inode(inode, lba).map(Some);
+            }
+            self.disk_done = true;
+            self.pending_cursor = 0;
+        }
+        // ADR-902：脏写缓存尚未落盘的文件也要出现在目录枚举里；与盘上条目重名时以盘上为准。
+        while (self.pending_cursor as usize) < super::aurorafs_writebuf::MAX_WRITEBUF {
+            let idx = self.pending_cursor as usize;
+            self.pending_cursor = self.pending_cursor.saturating_add(1);
+            let Some(p) = super::aurorafs_writebuf::pending_entry(self.port, idx) else { continue };
+            let path = &p.path[..p.path_len];
+            if !direct_child(path) {
+                continue;
+            }
+            if namespace.lookup_at(path).ok().flatten().is_some() {
+                continue;
+            }
+            let mut entry_path = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
+            if p.path_len > entry_path.len() {
+                continue;
+            }
+            entry_path[..p.path_len].copy_from_slice(path);
+            return Ok(Some(AuroraEntry {
+                path: entry_path,
+                path_len: p.path_len as u16,
+                size: p.size as u32,
+                is_dir: false,
+                inode_lba: 0,
+                mode: 0,
+            }));
+        }
+        self.exhausted = true;
+        Ok(None)
     }
 }
 
@@ -1130,7 +1165,12 @@ pub fn cache_file_write(port: u8, path: &[u8], pos: usize, src: &[u8], disk: &dy
             }
         }
     }
-    super::aurorafs_writebuf::cached_write(port, path, pos, src, data_lba, size, disk)
+    let r = super::aurorafs_writebuf::cached_write(port, path, pos, src, data_lba, size, disk);
+    if path.windows(7).any(|w| w == b"APPTEST") {
+        if let Ok(s) = core::str::from_utf8(path) {
+        }
+    }
+    r
 }
 
 /// `fsync` 显式落盘：COW 事务发布共享缓存脏数据；成功才清脏缓存，失败保留全部未落盘字节。

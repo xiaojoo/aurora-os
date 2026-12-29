@@ -762,57 +762,20 @@ pub fn aurora_sub_of_vfs_path(path: &[u8]) -> Result<(u8, Option<Partition>, [u8
     if path.is_empty() || path[0] != b'/' {
         return Err(NsError::BadPath);
     }
-    let mut best: Option<(u8, usize, Option<Partition>)> = None;
-    for m in MOUNTS.iter() {
-        if m.backend != MountBackend::Aurora {
-            continue;
-        }
-        let pref = m.prefix.as_bytes();
-        let hit = if path == pref {
-            Some(pref.len())
-        } else if path.len() > pref.len() && &path[..pref.len()] == pref && path[pref.len()] == b'/' {
-            Some(pref.len())
-        } else {
-            None
-        };
-        if let Some(plen) = hit {
-            if best.map_or(true, |(_, l, _)| plen > l) {
-                best = Some((m.port, plen, None));
-            }
-        }
+    let s = core::str::from_utf8(path).map_err(|_| NsError::BadPath)?;
+    // ADR-902：统一走 resolve()，使运行期根切为 AuroraFS（rootfstype=aurora）时
+    // `/` 下的路径也能映射到 Aurora 命名空间，而不是只认静态 `/aurora` 与动态挂载。
+    let (rm, sub) = resolve(s).map_err(|_| NsError::BadPath)?;
+    if rm.backend != MountBackend::Aurora {
+        return Err(NsError::Unsupported);
     }
-    // ADR-892：动态 Aurora 挂载同样参与 *at 路径映射（最长前缀）。
-    #[cfg(feature = "mount")]
-    {
-        let mut g = DYN.lock();
-        for d in g.get().iter() {
-            if !d.used || d.backend != MountBackend::Aurora {
-                continue;
-            }
-            let plen = d.plen as usize;
-            let pref = &d.prefix[..plen];
-            let hit = if path == pref {
-                Some(plen)
-            } else if path.len() > plen && &path[..plen] == pref && path[plen] == b'/' {
-                Some(plen)
-            } else {
-                None
-            };
-            if let Some(plen) = hit {
-                if best.map_or(true, |(_, l, _)| plen > l) {
-                    best = Some((d.port, plen, d.part));
-                }
-            }
-        }
-    }
-    let Some((port, plen, part)) = best else { return Err(NsError::Unsupported) };
-    let sub: &[u8] = if path.len() == plen { b"/" } else { &path[plen..] };
+    let sub = sub.as_bytes();
     if sub.len() > host_aurorafs::namespace::PATH_CAPACITY {
         return Err(NsError::TooLong);
     }
     let mut out = [0u8; 256];
     out[..sub.len()].copy_from_slice(sub);
-    Ok((port, part, out, sub.len()))
+    Ok((rm.port, rm.part, out, sub.len()))
 }
 
 /// 命名空间 `*at` 后端统一执行入口（`op_code`：1=mkdir, 2=rename, 3=unlink, 4=truncate）。
@@ -850,6 +813,19 @@ pub fn aurora_ns_vfs_op(
     };
     let _ = s1;
 
+    // ADR-902：目录命名空间操作前先把同名脏写缓存提交落盘；否则 cp（不 fsync）之后
+    // 紧跟的 mv/rm/truncate 在盘上命名空间查不到源文件。提交失败保留脏缓存并返回 Io。
+    let wb_has = super::aurorafs_writebuf::has_entry(port1, sub1_str.as_bytes());
+    if matches!(op_code, 2 | 3 | 4)
+        && wb_has
+    {
+        let committed = with_block(port1, part1, |b| {
+            Ok::<bool, crate::filesystem::aurorafs::NsError>(aurorafs::fsync_cached_file_on(b, port1, sub1_str.as_bytes()))
+        });
+        if !matches!(committed, Ok(true)) {
+            return Err(NsError::Io);
+        }
+    }
     // ADR-895 S3.1：分区挂载的 ns 操作在分区内 LBA 发块 I/O（整盘挂载 part=None 不变）。
     let res = with_block(port1, part1, |b| super::aurorafs_writebuf::with_txn_lock(|_| aurorafs::ns_apply(b, op)));
     match res {
@@ -1001,10 +977,12 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
                     }
                     let mut st_path = [0u8; host_aurorafs::namespace::PATH_FIELD_BYTES];
                     st_path[..plen].copy_from_slice(sub.as_bytes());
+                    let pending_size = super::aurorafs_writebuf::entry_size(port, sub.as_bytes())
+                        .unwrap_or(0) as u32;
                     let stat = crate::filesystem::aurorafs::AuroraEntry {
                         path: st_path,
                         path_len: plen as u16,
-                        size: 0,
+                        size: pending_size,
                         is_dir: false,
                         inode_lba: 0,
                         mode: 0,
