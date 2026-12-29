@@ -1072,6 +1072,10 @@ XHCI_FEATURES = {"xhci"}
 # 否则「能不能认出控制器」只能推导。ADR-163 分片 A-1…A-4，本片只做 A-1。
 # 默认不开 ⇒ 既有判定的启动参数逐字不变。
 HDA_FEATURES = {"hda"}
+# **ADR-904**：G0 GPU 测试档。virtio-gpu-pci（1af4:1050 class 0380）**没有 BAR0**，
+# 必须显式挂上；默认档不挂 ⇒ 既有判定的启动参数逐字不变。
+# `-vga none` 取消 QEMU 默认 std VGA，否则 t_gpu_probe 的 probe_first 会先撞上 1234:1111。
+GPU_FEATURES = {"virtio-gpu"}
 # NVMe 单独一块盘：命名空间大小由 `-device nvme` 的 drive= 决定，
 # 与 AHCI/virtio 的口/槽无关。复用会让「NVMe 容量对账」与别的盘混在一起。
 VBLK2_FEATURES = {"virtio-two-probe"}
@@ -6348,6 +6352,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # `p2=`/`p3=` 给两个下游端口：判据要验「端口数读对了」，
         # 而 QEMU 默认 p2=4；显式写 2 让 MaxPorts 有一个可对账的期望值。
         cmd += ["-device", "qemu-xhci,id=xhci0,p2=2,p3=0"]
+    if GPU_FEATURES & set(features):
+        # ADR-904：G0 GPU 测试档只挂 virtio-gpu-pci（无 BAR0）；命令队列/2D 扫描在后续片接入。
+        # `-vga none` 必须同时写：否则 QEMU 默认还挂一台 std VGA，probe_first 先找到它。
+        cmd += ["-vga", "none", "-device", "virtio-gpu-pci,xres=1280,yres=800"]
     # 一次性实验用的附加参数（例如 `-device intel-iommu,intremap=on` 去真正解析 DMAR）。
     # 走环境变量而不是加一堆子命令开关：这类实验今天要做、明天可能就废，不该进判定链的默认路径。
     # ADR-143：网卡设备**无条件挂给 QEMU**（之前只有 virtio-net 档有。实测 a3-shell 档的 ping 找不到设备 ⇒ NoDevice）。设备在但没人 claim 对其它档无害。

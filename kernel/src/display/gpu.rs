@@ -180,7 +180,23 @@ pub fn bochs_mode(xres: u32, yres: u32, bpp: u16) -> ModeInfo {
 }
 
 
-/// 一次真设备探测的读数（ADR-240）。
+/// 一块可映射的内存 BAR 的读数（ADR-904）。
+///
+/// `virtio-gpu-pci`（`1af4:1050` class `0380`）**没有 BAR0**：它的两个内存 BAR 在
+/// BAR1 与 BAR4（QEMU 11.1.0 实测）。旧代码硬读 BAR0 会把整块卡判成 `NoMmio`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemBar {
+    /// BAR 槽号 0..=5（64 位 BAR 占两个槽位，这里记低半槽号）。
+    pub index: u8,
+    /// 物理基址。
+    pub base: u64,
+    /// 长度（字节，2 的幂）。
+    pub len: u64,
+    /// 是不是 64 位 BAR。
+    pub is_64: bool,
+}
+
+/// 一次真设备探测的读数（ADR-240；ADR-904 增 `first_mem_bar`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuReading {
     pub kind: GpuKind,
@@ -189,12 +205,15 @@ pub struct GpuReading {
     pub class: u8,
     pub subclass: u8,
     pub progif: u8,
-    /// BAR0 的物理基址（内存型）。
+    /// BAR0 的物理基址（内存型）；**没有 BAR0 的设备（virtio-gpu-pci）为 0**。
     pub bar0: u64,
-    /// BAR0 长度（字节）。
+    /// BAR0 长度（字节）；没有 BAR0 的设备为 0。
     pub bar0_len: u64,
-    /// BAR0 是不是 64 位。
+    /// BAR0 是不是 64 位；没有 BAR0 的设备为 false。
     pub bar0_64: bool,
+    /// 扫描到的首个有效内存 BAR（ADR-904）。非 virtio 卡通常就是 BAR0；
+    /// virtio-gpu-pci 是 BAR1（或 BAR4，取决于设备在 QEMU 的 BAR 布局）。
+    pub first_mem_bar: Option<MemBar>,
 }
 
 /// 探测失败原因（ADR-240）。
@@ -210,12 +229,21 @@ pub enum GpuProbeError {
     BadBar,
 }
 
-/// **对一个 PCI 设备做真探测**（ADR-240）：读 ID、识别型号、读 BAR0。
+/// **对一个 PCI 设备做真探测**（ADR-240）：读 ID、识别型号、读内存 BAR。
 ///
 /// ## 与 `GpuKind::from_ids` 的分工
 ///
 /// `from_ids` 是纯函数（喂 ID 回型号），本函数**从设备取 ID** 再喂给它。
 /// 这样「识别逻辑」与「取 ID」分开，前者能被纯函数判据完整证伪。
+///
+/// ## BAR0 不是每块卡都有（ADR-904）
+///
+/// `virtio-gpu-pci`（`1af4:1050` class `0380`）把两个内存 BAR 放在 BAR1 / BAR4，
+/// BAR0 根本不存在。旧版硬要求 BAR0 会把这张卡判成 `NoMmio`。现在：
+/// - `VirtioGpu`：从 BAR0 到 BAR5 扫，取首个**存在且尺寸成形状**的内存 BAR
+///   放进 `first_mem_bar`；一个都没有才回 `NoMmio`，有 BAR 但尺寸坏回 `BadBar`；
+///   `bar0*` 字段保留，BAR0 缺失时是 0/false。
+/// - 其余显示型号：仍要求 BAR0 内存型且尺寸成形状，`first_mem_bar` 也填成 BAR0。
 ///
 /// ## 今天不做什么
 ///
@@ -232,12 +260,50 @@ pub fn probe_device(dev: &crate::bus::pci::Dev) -> Result<GpuReading, GpuProbeEr
         // **不算失败**：这是「认得出是显卡但不认识型号」，要能被计数。
         // 但 BAR 还是要读 —— 后面的层可能靠它。
     }
-    // BAR0：显示设备的主显存窗口
-    let (bar0, bar0_64) = dev.mem_bar(0).ok_or(GpuProbeError::NoMmio)?;
-    let sz = dev.size_mem_bar(0);
-    if sz.size == 0 || !sz.size.is_power_of_two() {
-        return Err(GpuProbeError::BadBar);
-    }
+    let (bar0, bar0_len, bar0_64, first_mem_bar) = if kind == GpuKind::VirtioGpu {
+        let mut bar0 = 0u64;
+        let mut bar0_len = 0u64;
+        let mut bar0_64 = false;
+        let mut first: Option<MemBar> = None;
+        let mut slot = 0u32;
+        while slot <= 5 {
+            let raw = dev.bar_raw(slot);
+            // 未实现/不存在（全 0 或全 1）与 IO BAR（bit0=1）不碰，避免 size_mem_bar 对空槽写全 1。
+            if raw == 0 || raw == 0xFFFF_FFFF || raw & 1 != 0 {
+                slot += 1;
+                continue;
+            }
+            let Some((base, is64)) = dev.mem_bar(slot) else {
+                slot += 1;
+                continue;
+            };
+            let sz = dev.size_mem_bar(slot);
+            if sz.size == 0 || !sz.size.is_power_of_two() {
+                return Err(GpuProbeError::BadBar);
+            }
+            if slot == 0 {
+                bar0 = base;
+                bar0_len = sz.size;
+                bar0_64 = is64;
+            }
+            if first.is_none() {
+                first = Some(MemBar { index: slot as u8, base, len: sz.size, is_64: is64 });
+            }
+            // 64 位 BAR 的高半占下一个槽位（pci::mem_bar 按 bits[2:1]==0b10 判定），跳过去。
+            slot += if is64 { 2 } else { 1 };
+        }
+        let first = first.ok_or(GpuProbeError::NoMmio)?;
+        (bar0, bar0_len, bar0_64, first)
+    } else {
+        // 其余显示设备：BAR0 是主显存窗口（保持 ADR-240 语义）
+        let (bar0, bar0_64) = dev.mem_bar(0).ok_or(GpuProbeError::NoMmio)?;
+        let sz = dev.size_mem_bar(0);
+        if sz.size == 0 || !sz.size.is_power_of_two() {
+            return Err(GpuProbeError::BadBar);
+        }
+        let first = MemBar { index: 0, base: bar0, len: sz.size, is_64: bar0_64 };
+        (bar0, sz.size, bar0_64, first)
+    };
     Ok(GpuReading {
         kind,
         vendor,
@@ -246,8 +312,9 @@ pub fn probe_device(dev: &crate::bus::pci::Dev) -> Result<GpuReading, GpuProbeEr
         subclass,
         progif,
         bar0,
-        bar0_len: sz.size,
+        bar0_len,
         bar0_64,
+        first_mem_bar: Some(first_mem_bar),
     })
 }
 

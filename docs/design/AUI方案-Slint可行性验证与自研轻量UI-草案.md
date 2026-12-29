@@ -68,7 +68,7 @@ L0 缺的是**三块地基**(可共享的大块像素内存、跨进程句柄传
 | 双缓冲 | `enable_double_buffer()` + `present()`;**行级脏标记**只搬改过的行 | `frame.rs:115/128` |
 | 像素写入 | `put` / `put_raw` / `put_mix(a15)` / `fill` / `get` | `frame.rs`(342 行 wc -l) |
 | 文本控制台 | `Term`:字符网格 8×19、标题栏、标签页、菜单、设置面板、指针、`WinRect`/`hit_test`/`win_hit` | `display/fbcon.rs`(5086 行 wc -l,55 个 `pub fn`,零 `unsafe`) |
-| 图形设备层 | `ModeInfo`、`GpuKind::from_ids`、Bochs/QEMU 寄存器常量 | `display/gpu.rs`(269 行,ADR-239) |
+| 图形设备层 | `ModeInfo`、`GpuKind::from_ids`、Bochs/QEMU 寄存器常量 | `display/gpu.rs`(336 行,ADR-239/ADR-904) |
 | 键盘 | PS/2 i8042 + IRQ1,**字符环**;`set_ui_capture` / `take_ui_key` | `input/kbd.rs` |
 | 鼠标 | PS/2 第二口 + IRQ12,3 字节包;`pos`/`buttons`/`take_click`/`take_moved`;**无滚轮、无 IntelliMouse 扩展包**(实测全文 0 处) | `input/mouse.rs` |
 | **有实现的显示号** | **44 `SYS_FB_TEXT`、45 `SYS_FB_CLEAR`**(`handles`+`framebuffer` 档) | `user.rs:5487/5489` |
@@ -127,7 +127,7 @@ L0 缺的是**三块地基**(可共享的大块像素内存、跨进程句柄传
   而 ADR-170 早已落地:`tools/aurora.py:3708` 有 `qmp_screendump`,判定表 `:12510` 有
   「帧缓冲图案与显存对账」这一行。**引用任何"未做"之前必须 `grep` 一遍**。
 - **行数口径要写清**:`fbcon.rs` 是 5086 行(wc -l),V1.0 写 5087(那是 `split("\n")` 的口径);
-  `gpu.rs` 是 269(V1.0 写 270)。差 1 行不影响结论,但与"每个数写清来路"的纪律不符。
+  `gpu.rs` 是 336（ADR-904 后 wc -l；V1.0 写 270）。差 1 行不影响结论,但与"每个数写清来路"的纪律不符。
 
 ---
 

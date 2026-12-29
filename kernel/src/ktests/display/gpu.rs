@@ -116,9 +116,10 @@ ktest!(KT_GPU_MODE, t_gpu_mode);
 /// ## 判据七格
 ///
 /// 1. PCI 枚举里**能找到** class 0x03 的设备；
-/// 2. `probe_device` 成功（ID 能读、BAR0 是内存型）；
+/// 2. `probe_device` 成功（ID 能读、至少有一块内存 BAR）；
 /// 3. **识别出的型号与 vendor/device 自洽**（`from_ids` 的返回值与读数一致）；
-/// 4. **BAR0 是 2 的幂且非 0**（尺寸成形状）；
+/// 4. **BAR0 是 2 的幂且非 0**（尺寸成形状）；ADR-904 起 `virtio-gpu-pci`
+///    允许没有 BAR0（bar0_len==0），但必须有 `first_mem_bar` 且其尺寸是 2 的幂；
 /// 5. **`class == 0x03`**（显示类）；
 /// 6. `probe_first` 找到的与 `probe_device` 直接调的**一致**；
 /// 7. **负样本**：拿一个非显示类设备喂 `probe_device` ⇒ `NotDisplay`。
@@ -141,12 +142,23 @@ fn t_gpu_probe() -> bool {
 
     // ②③④⑤ 读数自洽
     let kind_ok = GpuKind::from_ids(rd.vendor, rd.device, rd.class) == Some(rd.kind);
-    let bar_ok = rd.bar0_len != 0 && rd.bar0_len.is_power_of_two();
+    let first_bar_ok = match rd.first_mem_bar {
+        Some(b) => b.len != 0 && b.len.is_power_of_two() && b.index <= 5,
+        None => false,
+    };
+    // 非 virtio-gpu 仍要求 BAR0；virtio-gpu-pci 的 BAR0 缺失是正常形状（ADR-904）。
+    let bar_ok = first_bar_ok
+        && (rd.kind == GpuKind::VirtioGpu
+            || (rd.bar0_len != 0 && rd.bar0_len.is_power_of_two()));
+    let virtio_no_bar0_shape = rd.kind != GpuKind::VirtioGpu
+        || (rd.bar0_len == 0 || rd.bar0_len.is_power_of_two())
+            && rd.vendor == 0x1AF4
+            && rd.device == 0x1050;
     let class_ok = rd.class == 0x03;
-    if !kind_ok || !bar_ok || !class_ok {
+    if !kind_ok || !bar_ok || !virtio_no_bar0_shape || !class_ok {
         crate::log_fatal!(
-            "gpu-probe: 读数不自洽 kind={} bar_len={:#x} class={:#x}",
-            kind_ok, rd.bar0_len, rd.class
+            "gpu-probe: 读数不自洽 kind={} bar0_len={:#x} first_bar={:?} class={:#x}",
+            kind_ok, rd.bar0_len, rd.first_mem_bar, rd.class
         );
         ok = false;
     }
@@ -176,10 +188,15 @@ fn t_gpu_probe() -> bool {
         ok = false;
     }
 
+    let (bar_index, bar_base, bar_len, bar_64) = match rd.first_mem_bar {
+        Some(b) => (b.index, b.base, b.len, b.is_64),
+        None => (0xFF, 0, 0, false),
+    };
     crate::log_info!(
-        "gpu-probe: 找到={} 型号={} vendor={:#06x} device={:#06x} class={:#04x}/{:#04x} bar0={:#x} len={:#x} 64={} 自洽={} 一致={} 非显示拒={} ⇒ {}",
+        "gpu-probe: 找到={} 型号={} vendor={:#06x} device={:#06x} class={:#04x}/{:#04x} bar0={:#x} len={:#x} 64={} 首个内存BAR={}({:#x}/{:#x}/{}) 自洽={} 一致={} 非显示拒={} ⇒ {}",
         found_ok, rd.kind.name(), rd.vendor, rd.device, rd.class, rd.subclass,
-        rd.bar0, rd.bar0_len, rd.bar0_64, kind_ok && bar_ok && class_ok, same_ok, not_display_ok, ok
+        rd.bar0, rd.bar0_len, rd.bar0_64, bar_index, bar_base, bar_len, bar_64,
+        kind_ok && bar_ok && virtio_no_bar0_shape && class_ok, same_ok, not_display_ok, ok
     );
     ok
 }

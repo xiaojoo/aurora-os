@@ -178,6 +178,23 @@ fn check_d(e: &DmaEntry, slot: u16, gen: u32, owner: ModuleId) -> Result<(), Dri
     Ok(())
 }
 
+/// 把 DMA 请求长度换成页框分配的 order（**页数必须是 2 的幂**，ADR-904）。
+///
+/// `ilog2()` 是向下取整：早先只在注释里写「页数必须是 2 的幂」，实测
+/// `alloc_dma(1000 * PAGE)` 会悄悄只分 512 页，却仍按 1000 页登记窗口与长度。
+/// 这里把不变量提成纯函数，`alloc_dma` 在碰页框/VA/句柄表之前就拒绝坏形状。
+pub(crate) fn dma_order_for_len(len: usize) -> Result<u8, DriverError> {
+    if len == 0 || len % PAGE != 0 {
+        return Err(DriverError::Denied("长度必须是整页的非零倍数"));
+    }
+    let pages = len / PAGE;
+    if !pages.is_power_of_two() {
+        return Err(DriverError::Denied("页数必须是 2 的幂"));
+    }
+    let order = pages.trailing_zeros();
+    u8::try_from(order).map_err(|_| DriverError::Denied("跨度过大"))
+}
+
 impl DriverCtx {
     pub fn for_device(owner: ModuleId, dev: Dev) -> Self {
         Self { owner, dev }
@@ -299,21 +316,21 @@ impl DriverCtx {
         apic::in_isr()
     }
 
-/// 申请一段**连续物理内存**并映射成 Uncacheable。`len` 必须是整页的非零倍数：
+    /// 申请一段**连续物理内存**并映射成 Uncacheable。`len` 必须是整页的非零倍数：
     /// 页框分配按 2 的幂走，而把"向上取整"藏在接口里会让调用方以为自己拿到了
     /// 请求的那个长度（对齐、边界、回收三处都会跟着错）。
+    ///
+    /// **ADR-904**：页数非 2 的幂（如 3 页、1000 页）在这里直接 `Denied`，
+    /// 不再经 `ilog2()` 截断后分配。
     pub fn alloc_dma(&self, len: usize) -> Result<DmaHandle, DriverError> {
         if apic::in_isr() {
             return Err(DriverError::WrongContext);
         }
-        if len == 0 || len % PAGE != 0 {
-            return Err(DriverError::Denied("长度必须是整页的非零倍数"));
-        }
-        // **页数必须是 2 的幂**：`ilog2()` 向下取整，传 5 页会静默变成 4 页。
+        // **页数必须是 2 的幂**（ADR-904 把注释变成硬检查）：`ilog2()` 向下取整，
+        // 传 5 页会静默变成 4 页，传 1000 页会悄悄只分 512 页，却仍按原长度记账。
         // 实测教训（ADR-169）：NVMe 驱动第一版传 5 页，第 5 页的偏移当场 #PF，
         // 而错误现场只说「写不存在的页」，看不出是这里截断的。
-        let order = (len / PAGE).ilog2();
-        let order = u8::try_from(order).map_err(|_| DriverError::Denied("跨度过大"))?;
+        let order = dma_order_for_len(len)?;
         let frames = phys_alloc(order, self.owner).map_err(|_| DriverError::ResourceExhausted)?;
         let bus = frames.base().0;
         let n = frames.count();

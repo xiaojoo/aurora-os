@@ -367,6 +367,10 @@ fbcon-mirror = ["framebuffer"]
 # 单独一档：它会改动 `console_read` 的输入源语义（从"只有串口"变成"串口或键盘"），
 # 也新增一次 IRQ 认领 ⇒ 不能悄悄进既有变体。
 ps2-kbd = []
+# ADR-904：G0 GPU 测试档（默认关）。只让 `tools/aurora.py` 在 QEMU 上显式挂
+# `virtio-gpu-pci`（`-vga none`，无 BAR0 的 1af4:1050 class 0380），并配合
+# display/gpu.rs 的 BAR 扫描；真正的 VirtIO-GPU 控制队列/2D 扫描在后续片接入。
+virtio-gpu = []
 # 变体（W6 S6o）：PS/2 鼠标（i8042 第二口 + IRQ12），屏幕指针与点击命中。
 ps2-mouse = ["framebuffer"]
 # 变体（W6 S6p）：多会话——起第二个 shell，控制台按会话分环，标签栏可切换。
