@@ -4359,8 +4359,8 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         "下载",
         "图片",
         "音乐",
-        "系统盘",
-        "可写卷 /w",
+        "系统盘 /",
+        "数据盘 /w",
         "网络",
     ];
     let icons = [

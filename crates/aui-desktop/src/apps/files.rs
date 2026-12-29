@@ -14,8 +14,8 @@ pub const NOTICE_CAP: usize = 56;
 
 /// 每个目录最多存放 8 项（`selected` 位图恰好 8 位）。
 pub const DIR_ENTRY_CAP: usize = 8;
-/// 目录槽总数：13 个基础目录 + 3 个可写副本槽。
-pub const DIR_POOL: usize = 16;
+/// 目录槽总数：13 个基础目录 + 5 个动态目录槽（Linux 根目录树与 /w 快照）。
+pub const DIR_POOL: usize = 18;
 pub const BASE_DIRS: usize = 13;
 pub const TRASH_CAP: usize = 6;
 pub const CLIP_CAP: usize = 4;
@@ -244,7 +244,7 @@ impl FileDir {
             FileDir::Projects => "项目资料",
             FileDir::KernelDocs => "内核文档",
             FileDir::Design => "设计稿",
-            FileDir::Usb => "可写卷 /w",
+            FileDir::Usb => "数据盘 /w",
             FileDir::Trash => "回收站",
             FileDir::Dynamic(_) => "文件夹",
         }
@@ -449,8 +449,8 @@ fn kind_from_name(name: &str) -> u8 {
     }
 }
 
-/// 真实文件系统目录快照槽位数（根目录、文档目录、`/w` 可写卷及预留）。
-pub const FS_SNAPSHOT_DIRS: usize = 4;
+/// 真实文件系统目录快照槽位数（Linux 根目录树 + 文档/用户目录 + `/w` 可写卷）。
+pub const FS_SNAPSHOT_DIRS: usize = 18;
 
 /// 可写卷动作文件名缓冲（FAT 8.3 上限 `XXXXXXXX.XXX` = 12 字节）。
 pub const FS_ACTION_NAME_CAP: usize = 12;
@@ -946,7 +946,7 @@ impl FilesState {
         if !self.mounted {
             self.set_notice("根文件系统未挂载");
         } else if self.dir == FileDir::Usb {
-            self.set_notice("可写卷 /w 未挂载");
+            self.set_notice("数据盘 /w 未挂载");
         } else {
             self.set_notice("只读根卷：写操作未接入内核");
         }
@@ -1214,12 +1214,14 @@ impl FilesState {
     /// 当前目录显示名（动态目录从父目录条目读取）。
     pub fn place_name(&self, out: &mut [u8]) -> usize {
         let slot = self.cur_slot();
-        if slot < BASE_DIRS as u8 {
+        if slot < BASE_DIRS as u8 && !self.snapshot_mode {
             return copy_bytes(out, self.dir.title());
         }
         let p = self.dirs.get(slot as usize).map_or(0, |d| d.parent);
         if let Some(n) = self.child_name(p, slot) {
             copy_bytes(out, n)
+        } else if slot < BASE_DIRS as u8 {
+            copy_bytes(out, self.dir.title())
         } else {
             copy_bytes(out, "文件夹")
         }

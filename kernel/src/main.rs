@@ -1801,7 +1801,42 @@ fn fill_fs_dir(
     Ok(())
 }
 
+/// Live 根卷的 Linux 风格目录树映射：`(slot, parent_slot, path, leaf_name)`。
+/// `leaf_name` 用于父目录条目反查子槽位；根目录为空串。
 #[cfg(feature = "desktop-ui")]
+const FS_LINUX_DIRS: &[(u8, u8, &str, &str)] = &[
+    (0, 0, "/", ""),
+    (1, 0, "/bin", "bin"),
+    (2, 0, "/etc", "etc"),
+    (8, 0, "/home", "home"),
+    (9, 0, "/lib", "lib"),
+    (10, 0, "/sbin", "sbin"),
+    (12, 0, "/tmp", "tmp"),
+    (13, 0, "/usr", "usr"),
+    (14, 0, "/var", "var"),
+    (15, 8, "/home/aurora", "aurora"),
+    (3, 15, "/home/aurora/Desktop", "Desktop"),
+    (4, 15, "/home/aurora/Documents", "Documents"),
+    (5, 15, "/home/aurora/Downloads", "Downloads"),
+    (6, 15, "/home/aurora/Pictures", "Pictures"),
+    (7, 15, "/home/aurora/Music", "Music"),
+    (16, 13, "/usr/bin", "bin"),
+    (17, 14, "/var/log", "log"),
+];
+
+#[cfg(feature = "desktop-ui")]
+fn fs_linux_child_slot(parent_slot: u8, name: &str) -> u8 {
+    let mut i = 0usize;
+    while i < FS_LINUX_DIRS.len() {
+        let (slot, parent, _path, leaf) = FS_LINUX_DIRS[i];
+        if parent == parent_slot && !leaf.is_empty() && name.eq_ignore_ascii_case(leaf) {
+            return slot;
+        }
+        i += 1;
+    }
+    u8::MAX
+}
+
 #[cfg(feature = "desktop-ui")]
 fn build_root_fs_part(
     fs: &crate::filesystem::vfs_ro::ReadOnlyFs<'_>,
@@ -1809,42 +1844,48 @@ fn build_root_fs_part(
     let mut snap = aui_desktop::FsSnapshot::empty();
     snap.mounted = true;
     snap.read_only = true;
-    let root = fs.root();
-    let mut root_dir =
-        aui_desktop::FsSnapshotDir::empty(aui_desktop::FileDir::Root.index(), aui_desktop::FileDir::Root.index());
-    let mut docs_dir = aui_desktop::FsSnapshotDir::empty(
-        aui_desktop::FileDir::Documents.index(),
-        aui_desktop::FileDir::Root.index(),
-    );
-    let mut docs_found = false;
-    let mut cur = fs.dir_cursor(&root)?;
-    while let Some(e) = fs.next_entry(&mut cur)? {
-        if e.is_volume() {
-            continue;
-        }
-        let name = e.display_name();
-        if name == b"." || name == b".." {
-            continue;
-        }
-        let Ok(s) = core::str::from_utf8(name) else { continue };
-        if e.is_dir() && (name.eq_ignore_ascii_case(b"DOCS") || name.eq_ignore_ascii_case(b"Documents")) {
-            let _ = root_dir.push(aui_desktop::FileEntry::from_fs(
-                s,
-                true,
-                0,
-                aui_desktop::FileDir::Documents.index(),
-            ));
-            fill_fs_dir(fs, &e, &mut docs_dir)?;
-            docs_found = true;
+    let mut root_n = 0usize;
+    let mut docs_n = 0usize;
+    let mut i = 0usize;
+    while i < FS_LINUX_DIRS.len() {
+        let (slot, parent, path, _leaf) = FS_LINUX_DIRS[i];
+        i += 1;
+        let entry = if path == "/" {
+            fs.root()
         } else {
-            let _ = root_dir.push(aui_desktop::FileEntry::from_fs(s, e.is_dir(), e.size, u8::MAX));
+            match fs.lookup(path) {
+                Ok(e) => e,
+                Err(_) => continue,
+            }
+        };
+        if !entry.is_dir() {
+            continue;
         }
-    }
-    let root_n = root_dir.len();
-    let docs_n = docs_dir.len();
-    snap.push_dir(root_dir);
-    if docs_found {
-        snap.push_dir(docs_dir);
+        let mut dir = aui_desktop::FsSnapshotDir::empty(slot, parent);
+        let mut cur = fs.dir_cursor(&entry)?;
+        while let Some(e) = fs.next_entry(&mut cur)? {
+            if e.is_volume() {
+                continue;
+            }
+            let name = e.display_name();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            if let Ok(s) = core::str::from_utf8(name) {
+                let child = if e.is_dir() {
+                    fs_linux_child_slot(slot, s)
+                } else {
+                    u8::MAX
+                };
+                let _ = dir.push(aui_desktop::FileEntry::from_fs(s, e.is_dir(), e.size, child));
+            }
+        }
+        if slot == aui_desktop::FileDir::Root.index() {
+            root_n = dir.len();
+        } else if slot == aui_desktop::FileDir::Documents.index() {
+            docs_n = dir.len();
+        }
+        snap.push_dir(dir);
     }
     Ok((snap, root_n, docs_n))
 }

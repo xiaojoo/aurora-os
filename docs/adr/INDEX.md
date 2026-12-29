@@ -877,5 +877,6 @@
 | 898 | ADR-898：S3.2 完整安装器、v3 稀疏整盘备份与自动恢复 | 已采纳并实现（2026-12-29；保留分区/rootfs 骨架/ESP 四组件 FAT32 装配/重启提示、`AURBAK03` 整盘备份、`--restore --auto`、AHCI/virtio-blk/NVMe 三后端；宿主机硬杀 QEMU 真实断电注入验证见 §四，`run-275521/275522`） | [ADR-898-S3.2完整安装器与整盘备份恢复.md](ADR-898-S3.2完整安装器与整盘备份恢复.md) |
 | 899 | ADR-899：资源袋子容量抬升与分批锁外释放（`MAX_OWNED=48`） | 已采纳并实现·S2.5c 已验证（2026-12-29；`OWNED_DRAIN_BIT` 认领协议、`release_owned_checked` 分批锁外 Drop、`discard_asmaps` 逐个摘除、idle 栈 32 KiB；真实 musl 动态端到端 `verify_musl_dyn.py` PASS `run-275518`，9 条失败全在既有白名单） | [ADR-899-资源袋子容量与分批锁外释放.md](ADR-899-资源袋子容量与分批锁外释放.md) |
 | 900 | ADR-900：S3.3 Ring3 `aurora-store`、127 号 `store_install` 与 inode mode/VFS 暴露 | 已采纳并实现首片（2026-12-29；127 号 ABI、三后端 DevIo、Ring3 CLI/探针、mode 落盘与 stat offset44；store-probe PASS(33)；aui-store/TUF/真实掉电未做） | [ADR-900-S3.3_store-install与mode暴露.md](ADR-900-S3.3_store-install与mode暴露.md) |
+| 901 | ADR-901：Live ISO 根文件系统的 Linux 目录树与文件管理器嵌套目录快照 | 已采纳并完成本片（2026-12-29；live-root 扩为 8 个 Linux 顶层目录与真实夹具、LFN 小写名；文件管理器 18 槽快照与嵌套导航；239/239 AUI 测试、QEMU `根目录=8项`、check 56/56；仅 live FAT32 演示根，AuroraFS 持久根/S2.4 全工具集仍未做） | [ADR-901-LiveISO-Linux目录树与文件管理器嵌套快照.md](ADR-901-LiveISO-Linux目录树与文件管理器嵌套快照.md) |
 
 > AI生成
