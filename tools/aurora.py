@@ -454,6 +454,25 @@ SDKDEMO_PKG = "aurora-user-sdkdemo"
 SDKDEMO_ELF = ROOT / "target" / TARGET / "debug" / "sdkdemo"
 SDKDEMO_FIXTURE = ROOT / "kernel" / "fixtures" / "sdkdemo.elf"
 SDKDEMO_RUSTFLAGS = "-C link-arg=-Tuser/sdkdemo/link.ld -C relocation-model=static -C panic=abort -C opt-level=1 -C debuginfo=0"
+# ADR-896（S3.2）：Ring3 安装工具链（mkfs.aurora / parttool / aurora-install）与安装探针。
+# 工具链产物用 PIC（基址 0x100000000 与 Index/panic location 的 .rodata..Lanon 需要 32 位重定位以外的寻址）。
+AURORA_TOOLS_PKG = "aurora-user-aurora-tools"
+AURORA_TOOLS_RUSTFLAGS = "-C link-arg=-Tuser/aurora-tools/link.ld -C relocation-model=pic -C link-arg=-no-pie -C link-arg=-Bsymbolic -C panic=abort -C opt-level=1 -C debuginfo=0"
+AURORA_TOOLS_BINS = [
+    ("mkfs-aurora", "mkfs.aurora.elf", "mkfs.aurora"),
+    ("parttool", "parttool.elf", "parttool"),
+    ("aurora-install", "aurora-install.elf", "aurora-install"),
+]
+AURORA_TOOLS_MKFS_ELF = ROOT / "target" / TARGET / "debug" / "mkfs-aurora"
+AURORA_TOOLS_MKFS_FIXTURE = ROOT / "kernel" / "fixtures" / "mkfs.aurora.elf"
+AURORA_TOOLS_PART_ELF = ROOT / "target" / TARGET / "debug" / "parttool"
+AURORA_TOOLS_PART_FIXTURE = ROOT / "kernel" / "fixtures" / "parttool.elf"
+AURORA_TOOLS_INSTALL_ELF = ROOT / "target" / TARGET / "debug" / "aurora-install"
+AURORA_TOOLS_INSTALL_FIXTURE = ROOT / "kernel" / "fixtures" / "aurora-install.elf"
+INSTALLPROBE_PKG = "aurora-user-installprobe"
+INSTALLPROBE_ELF = ROOT / "target" / TARGET / "debug" / "installprobe"
+INSTALLPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "installprobe.elf"
+INSTALLPROBE_RUSTFLAGS = "-C link-arg=-Tuser/installprobe/link.ld -C relocation-model=pic -C link-arg=-no-pie -C link-arg=-Bsymbolic -C panic=abort -C opt-level=1 -C debuginfo=0"
 # S5（ADR-278）：init 与服务探针只进独立产品卷，不嵌内核。
 S5_INIT_PKG = "aurora-user-init"
 S5_INIT_ELF = ROOT / "target" / TARGET / "debug" / "init"
@@ -511,6 +530,48 @@ def do_build_sdkdemo() -> Path:
     print(f"SDK 样板: {SDKDEMO_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
           f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
     return SDKDEMO_FIXTURE
+
+
+def do_build_aurora_tools() -> None:
+    """ADR-896（S3.2）：构建 Ring3 安装工具链（3 个 bin 同包）并落夹具。"""
+    import hashlib
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", AURORA_TOOLS_PKG],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": AURORA_TOOLS_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("aurora-tools 构建失败：" + (r.stdout + r.stderr)[-3000:])
+    for bin_name, fixture_name, label in AURORA_TOOLS_BINS:
+        src = ROOT / "target" / TARGET / "debug" / bin_name
+        dst = ROOT / "kernel" / "fixtures" / fixture_name
+        data = src.read_bytes()
+        dst.parent.mkdir(exist_ok=True)
+        changed = not dst.exists() or dst.read_bytes() != data
+        if changed:
+            dst.write_bytes(data)
+        print(f"{label}: {dst.relative_to(ROOT)}  {len(data)} 字节  "
+              f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
+
+
+def do_build_installprobe() -> Path:
+    """ADR-896（S3.2）：构建安装工具链 ring3 探针并落夹具。"""
+    import hashlib
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", INSTALLPROBE_PKG],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": INSTALLPROBE_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("installprobe 构建失败：" + (r.stdout + r.stderr)[-3000:])
+    data = INSTALLPROBE_ELF.read_bytes()
+    INSTALLPROBE_FIXTURE.parent.mkdir(exist_ok=True)
+    changed = not INSTALLPROBE_FIXTURE.exists() or INSTALLPROBE_FIXTURE.read_bytes() != data
+    if changed:
+        INSTALLPROBE_FIXTURE.write_bytes(data)
+    print(f"安装探针: {INSTALLPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
+    return INSTALLPROBE_FIXTURE
 
 
 def do_build_s5() -> None:
@@ -817,6 +878,8 @@ def _do_build_rest(features: list[str]) -> Path:
     # 所以 `run` 一直用仓库里那份旧 fixture（1 658 752 字节、20 个槽），
     # 而内核要读 31 个槽 ⇒ `prog=&SLOTS=0x0`、W8–W14 全假 FAIL。
     do_build_auicalc()
+    do_build_aurora_tools()
+    do_build_installprobe()
     elf = kernel_binary(features)
     print(f"内核: {elf}  ({elf.stat().st_size} 字节)")
     return elf
@@ -1076,6 +1139,12 @@ FS_OPEN_PORTS = {5: "fat32-deep"}
 FS_RW_FEATURES = {"fs-rw", "s2-path"}
 FS_RW_NAME = "fat32-rw"
 FS_RW_PORTS = {4: FS_RW_NAME}
+# ADR-896（S3.2）：块设备工具链目标盘（16 MiB 空盘），固定 AHCI 口 3。
+BLOCKDEV_FEATURES = {"blockdev"}
+BLOCKDEV_PORT = 3
+INSTALL_TARGET = BUILD / "install-target.img"
+INSTALL_TARGET_BYTES = 16 * 1024 * 1024
+INSTALL_TARGET_SERIAL = "AU32TGT"
 # ADR-297：AuroraFS /aurora 只读产品卷，固定 AHCI 口 2；不得与 scratch 同跑。
 # ADR-326：`aurorafs-rw` 也需要这张卷（写入路径要读现有的事务）。
 AURORA_FEATURES = {"aurorafs-ro", "aurorafs-rw"}
@@ -1401,6 +1470,18 @@ def ensure_fat_deep() -> list[str]:
                 "（配方改了，核内写死的期望数与判定表那两行必须跟着重算）"]
     return []
 
+
+
+def make_install_target() -> list[str]:
+    """ADR-896（S3.2）：每次现造 16 MiB 空目标盘，避免上一跑写入残留冒充初值。"""
+    try:
+        INSTALL_TARGET.parent.mkdir(parents=True, exist_ok=True)
+        INSTALL_TARGET.write_bytes(b"\x00" * INSTALL_TARGET_BYTES)
+    except OSError as e:
+        return [f"目标盘写出失败：{e}"]
+    if not INSTALL_TARGET.exists() or INSTALL_TARGET.stat().st_size != INSTALL_TARGET_BYTES:
+        return [f"目标盘尺寸不对：{INSTALL_TARGET}"]
+    return []
 
 
 def ensure_fat_rw() -> list[str]:
@@ -6044,6 +6125,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         bad = ensure_fat_deep() + ensure_fat_rw()
         if bad:
             return _prep_verdict("NO-FIXTURE", "FS 可写卷夹具不成立：" + " / ".join(bad))
+    if BLOCKDEV_FEATURES & enabled:
+        bad = make_install_target()
+        if bad:
+            return _prep_verdict("NO-FIXTURE", "块设备工具链目标盘不成立：" + " / ".join(bad))
     if (FS_OPEN_FEATURES | A3_EXEC_FEATURES) & enabled:
         # ADR-109：`fs-open` 的挂载根换成了多级真卷（口 5）。A3 的两档（a3-exec/a3-shell）
         # 都依赖 fs-open（22 号的模块门），所以它们的卷也必须每跑重算——否则会拿到上一次
@@ -6171,6 +6256,13 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         if AURORA_PORT in wanted_volumes or (SCRATCH_FEATURES & set(features)):
             sys.exit(f"AuroraFS 固定使用 AHCI 口 {AURORA_PORT}，不能与 scratch/其它卷同跑")
         cmd += ["-drive", f"if=ide,index={AURORA_PORT},format=raw,file={AURORA_IMG}"]
+    if BLOCKDEV_FEATURES & enabled:
+        if BLOCKDEV_PORT in wanted_volumes or (SCRATCH_FEATURES & set(features)):
+            sys.exit(f"块设备工具链目标盘固定使用 AHCI 口 {BLOCKDEV_PORT}，不能与其它卷/scratch 同跑")
+        cmd += [
+            "-drive", f"if=none,id=blkdev{BLOCKDEV_PORT},format=raw,file={INSTALL_TARGET}",
+            "-device", f"ide-hd,drive=blkdev{BLOCKDEV_PORT},bus=ide.{BLOCKDEV_PORT},serial={INSTALL_TARGET_SERIAL}",
+        ]
     if KDUMP_FEATURES & set(features):
         if 1 in wanted_volumes:
             sys.exit("kdump 捕获盘固定使用 AHCI 口 1，不能被 FAT 卷占用")
@@ -12181,11 +12273,19 @@ def check_baseline_packages() -> list[str]:
         # 所以只看「有没有 bin」会误判 `aurora-shell-core`。
         # 真正要问的是：**这个包的任何编译目标里，有没有带自带 `#[panic_handler]` 的**。
         if "[[bin]]" in t:
+            # ADR-896：bin 目标可能在 src/bin/*.rs（aurora-user-aurora-tools 的三个
+            # no_std 工具），不能只看 src/main.rs。任何 bin 带 no_std/panic_handler
+            # 都会让 `cargo test -p` 撞 duplicate lang item。
+            bin_files = []
             main = src / "main.rs"
             if main.is_file():
-                mt = main.read_text(encoding="utf-8", errors="replace") if main.is_file() else ""
-                # bin 自带 panic_handler 或 no_std ⇒ 不能跑
-                if "no_std" in mt or "panic_handler" in mt:
+                bin_files.append(main)
+            bin_dir = src / "bin"
+            if bin_dir.is_dir():
+                bin_files.extend(sorted(bin_dir.glob("*.rs")))
+            for bin_file in bin_files:
+                bt = bin_file.read_text(encoding="utf-8", errors="replace")
+                if "no_std" in bt or "panic_handler" in bt:
                     return (False, name)
         return (True, name)
 
@@ -12423,6 +12523,10 @@ def check_assembly_fresh() -> list[str]:
         ("svcprobe.elf", S5_SVC_ELF, S5_SVC_FIXTURE),
         ("pipeprobe.elf", S5_PIPE_ELF, S5_PIPE_FIXTURE),
         ("sigprobe.elf", S5_SIG_ELF, S5_SIG_FIXTURE),
+        ("mkfs.aurora.elf", AURORA_TOOLS_MKFS_ELF, AURORA_TOOLS_MKFS_FIXTURE),
+        ("parttool.elf", AURORA_TOOLS_PART_ELF, AURORA_TOOLS_PART_FIXTURE),
+        ("aurora-install.elf", AURORA_TOOLS_INSTALL_ELF, AURORA_TOOLS_INSTALL_FIXTURE),
+        ("installprobe.elf", INSTALLPROBE_ELF, INSTALLPROBE_FIXTURE),
     ]
     for name, tg, fx in pairs:
         if not fx.is_file():

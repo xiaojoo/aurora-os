@@ -41,7 +41,9 @@
 > **2026-12-27（ADR-879 阶段 C C10：Core ELF64 生成与 HHDM 页读）**：`arch/x86_64/fpu` +1 U1（`save_fx` 的 `fxsave` asm）、+1 U2（`restore_fx`/`save_fx` 的暂存区指针读写）；`memory/mm` +2 U1（两处 `aspace_cr3_read` 读真 CR3）、+3 U2（`user_pages_walk` 与 `read_user_page` 页表项只读解引用及 HHDM 整页拷贝）；总计 684 → 691（U1 148 → 151、U2 168 → 172）。
 > **2026-12-29（ADR-894 S2.5c 前置：文件背 mmap 与可执行映射）**：`memory/mm` +5 U2（`lazy_new_file_group` 的 HHDM 填页视图 `from_raw_parts_mut` 与匿名清零 `write_bytes`，demand_zero_try 同律：p 来自 phys_alloc、HHDM 覆盖全部 max_phys、页对齐、帧此刻归填充路径独占，填充在 mm 锁外的 syscall 上下文跑；`lazy_leaf_executable` 的只读页表遍历，lazy_leaf_writable 同律；片 b AS-aware：`mprotect_range` 与 `lazy_release` AS 分支的页表遍历，AspaceMapping::Drop 同律）；`user/init` muslprobe +2 U5（`handle_of_role` ROLE_JOB/ROLE_LOG 两次角色读取，内核映射的只读 StartupInfo 页）。总计 718→725（U2 172→177、U5 251→253）。
 > 对账：718+5+2=725、U2 172+5=177、U5 251+2=253。
-总计 725 处。U1 161 · U2 177 · U3 2 · U4 77 · U5 253 · U6 55
+> **2026-12-29（ADR-896 S3.2：Ring3 块设备与安装工具链）**：`user/runtime` +4 U5（blockdev 122–125 四个 syscall 调用块，用户缓冲由 safe 封装先核长度/对齐）；`user/aurora-tools/bin/{mkfs_aurora,parttool,aurora_install}` 各 +2 U5（入口从内核校验过的只读 SI 页取 console/argv，指针来源与边界由 runtime `si_page`/`args_at` 保证）；`user/installprobe` +2 U5（自家 `.slots` `[u64;48]` 的 `read_volatile`/`write_volatile`，`index<48` 已判界、单线程）。总计 725→737（U5 253→265）。
+> 对账：725+4+6+2=737、U5 253+12=265。
+总计 737 处。U1 161 · U2 177 · U3 2 · U4 77 · U5 265 · U6 55
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -1539,6 +1541,10 @@ ADR-044 的棘轮不许。**修法不是放宽棘轮**，而是把 `Once` 独立
 | U5 | 1832 | `unsafe { syscall_abi(nr, a1, a2, a3, 0) } }` |
 | U5 | 1888 | `let r = unsafe { syscall_abi(SYS_MMAP, len as u64, 0, 0, 0) }; if (r as i64) < 0 { return Err(RTError::FAULT);` |
 | U5 | 1897 | `let r = unsafe { syscall_abi(SYS_MUNMAP, addr as u64, len as u64, 0, 0) }; if (r as i64) < 0 { return Err(RTError::FAU` |
+| U5 | 1521 | `let ret = unsafe { syscall_abi( SYS_BLK_ENUM, u64::from(cursor), buf.len() as u64, buf.as_mut_ptr() as u64, 0 ) };` |
+| U5 | 1543 | `let ret = unsafe { syscall_abi( SYS_BLK_READ, u64::from(port), lba, buf.len() as u64, buf.as_mut_ptr() as u64 ) };` |
+| U5 | 1565 | `let ret = unsafe { syscall_abi( SYS_BLK_WRITE, u64::from(port), lba, buf.len() as u64, buf.as_ptr() as u64 ) };` |
+| U5 | 1584 | `let ret = unsafe { syscall_abi(SYS_BLK_FLUSH, u64::from(port), 0, 0, 0) } as i64;` |
 | U1 | 1951 | `pub unsafe fn alloc(&mut self, size: usize, align: usize) -> *mut u8 { if size == 0 { return core::ptr::null_mut();` |
 
 ### user/runtime/exec
@@ -1744,5 +1750,33 @@ U1 1：启动期安装的 `extern "C"` 函数指针经 `transmute` 取出；U2 2
 | U5 | 558 | `unsafe { let _ = core::ptr::read_volatile(0x1000_0000usize a` |
 
 > ADR-880 C12 补记：`user/sigprobe` 现计 U1=9、U5=8（较 C11 初版增加 `st_cnt` RIP 相对取址与压力 handler `rsp` 读取各若干处；安全论证同本节：固定符号基址、固定字段偏移、计数全部走 `AtomicU64`）。
+
+### user/aurora-tools/bin/mkfs_aurora
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U5 | 11 | `let console = match unsafe { rt::find_console(si_va) } {` |
+| U5 | 16 | `let blob = match unsafe { rt::args_at(si_va) } {` |
+
+### user/aurora-tools/bin/parttool
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U5 | 11 | `let console = match unsafe { rt::find_console(si_va) } {` |
+| U5 | 16 | `let blob = match unsafe { rt::args_at(si_va) } {` |
+
+### user/aurora-tools/bin/aurora_install
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U5 | 11 | `let console = match unsafe { rt::find_console(si_va) } {` |
+| U5 | 16 | `let blob = match unsafe { rt::args_at(si_va) } {` |
+
+### user/installprobe
+
+| 类别 | 行 | 形状 |
+|---|---|---|
+| U5 | 93 | `unsafe { core::ptr::read_volatile(base.add(index)) }` |
+| U5 | 102 | `unsafe { core::ptr::write_volatile(base.add(index), value) }` |
 
 > AI生成

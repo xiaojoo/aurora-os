@@ -871,6 +871,7 @@
 
 | 894 | ADR-894：文件背 mmap 与可执行映射（S2.5c 前置，121 号） | 已采纳·片 a 验证·片 b 基础设施（2026-12-29 裁决 D1–D8 均 A；check 56/56、t_mmap_file 十格全绿、M1–M4 精确证红复绿、默认＋dynlink,aurorafs-rw 零回归；AS-aware 惰性映射/mprotect 兜底/port cp 翻译已交付；S2.5c 真实 musl 端到端阻塞于 MAX_OWNED 资源袋接缝，须另立子 ADR，见 §七） | [ADR-894-文件背mmap与可执行映射裁决清单.md](ADR-894-文件背mmap与可执行映射裁决清单.md) |
 
-| 895 | ADR-895：硬盘安装器、原生软件包与 A/B 可回滚更新（P3，S3.1–S3.3） | 已采纳（2026-12-29 使用者裁决 D1–D9 均 A；首片 S3.1 已实施并验证：GPT 分区 AuroraFS 根解禁＋ESP 硬盘冷启动 P1/N1/N2＋变异红实测，§六） | [ADR-895-硬盘安装器与原生软件包裁决清单.md](ADR-895-硬盘安装器与原生软件包裁决清单.md) |
+| 895 | ADR-895：硬盘安装器、原生软件包与 A/B 可回滚更新（P3，S3.1–S3.3） | 已采纳（2026-12-29 使用者裁决 D1–D9 均 A；首片 S3.1 已实施并验证：GPT 分区 AuroraFS 根解禁＋ESP 硬盘冷启动 P1/N1/N2＋变异红实测，§六；S3.2 见 ADR-896；S3.3 未做） | [ADR-895-硬盘安装器与原生软件包裁决清单.md](ADR-895-硬盘安装器与原生软件包裁决清单.md) |
+| 896 | ADR-896：Ring3 块设备 syscall 与磁盘安装工具链（ADR-895 S3.2） | 已采纳并验证（2026-12-29；共享 mkfs 纯库＋122–125 块设备 syscall＋mkfs.aurora/parttool/aurora-install＋稀疏双文件 LBA 备份＋宿主 Python 第二仪器；`run --features blockdev` PASS(33)、ktests 221/221、check 56/56；未做项见 §五） | [ADR-896-Ring3磁盘工具链与块设备syscall.md](ADR-896-Ring3磁盘工具链与块设备syscall.md) |
 
 > AI生成

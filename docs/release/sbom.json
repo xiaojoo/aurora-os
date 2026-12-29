@@ -2,7 +2,7 @@
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
   "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 56,
+  "workspace_packages": 59,
   "external_packages": 48,
   "packages": [
     {
@@ -167,6 +167,13 @@
       "description": ""
     },
     {
+      "name": "aurora-user-aurora-tools",
+      "version": "0.0.0",
+      "license": "MIT",
+      "source": "workspace",
+      "description": ""
+    },
+    {
       "name": "aurora-user-echoargs",
       "version": "0.0.0",
       "license": "MIT",
@@ -203,6 +210,13 @@
     },
     {
       "name": "aurora-user-init",
+      "version": "0.0.0",
+      "license": "MIT",
+      "source": "workspace",
+      "description": ""
+    },
+    {
+      "name": "aurora-user-installprobe",
       "version": "0.0.0",
       "license": "MIT",
       "source": "workspace",
@@ -274,6 +288,13 @@
     {
       "name": "aurora-user-syncprobe",
       "version": "0.0.0",
+      "license": "MIT",
+      "source": "workspace",
+      "description": ""
+    },
+    {
+      "name": "aurorafs-mkfs",
+      "version": "0.1.0",
       "license": "MIT",
       "source": "workspace",
       "description": ""

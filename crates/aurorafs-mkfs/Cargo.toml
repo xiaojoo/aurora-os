@@ -1,0 +1,14 @@
+[package]
+name = "aurorafs-mkfs"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+host-aurorafs = { path = "../host-aurorafs" }

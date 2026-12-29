@@ -1,0 +1,30 @@
+[package]
+name = "aurora-user-aurora-tools"
+version = "0.0.0"
+license = "MIT"
+edition = "2021"
+
+publish = false
+
+[lib]
+name = "aurora_tools"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mkfs-aurora"
+path = "src/bin/mkfs_aurora.rs"
+
+[[bin]]
+name = "parttool"
+path = "src/bin/parttool.rs"
+
+[[bin]]
+name = "aurora-install"
+path = "src/bin/aurora_install.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aurora-user-runtime = { path = "../runtime" }
+aurorafs-mkfs = { path = "../../crates/aurorafs-mkfs" }

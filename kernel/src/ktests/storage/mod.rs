@@ -37,3 +37,5 @@ mod proc_dev;
 mod mount;
 #[cfg(all(feature = "handles", feature = "mmap-file"))]
 mod mmap_file;
+#[cfg(feature = "blockdev")]
+mod install;

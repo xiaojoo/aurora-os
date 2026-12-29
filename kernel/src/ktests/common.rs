@@ -61,6 +61,9 @@ pub(crate) static SDKDEMO_ELF: &[u8] = include_bytes!("../../fixtures/sdkdemo.el
 /// S2（ADR-263）：用户态同步探针，由 11/15/16/84 号产品路径启动。
 #[cfg(feature = "handles")]
 pub(crate) static SYNCPROBE_ELF: &[u8] = include_bytes!("../../fixtures/syncprobe.elf");
+/// ADR-896（S3.2）：Ring3 安装工具链探针（mkfs.aurora/parttool/aurora-install 与块设备 syscall）。
+#[cfg(feature = "blockdev")]
+pub(crate) static INSTALLPROBE_ELF: &[u8] = include_bytes!("../../fixtures/installprobe.elf");
 
 /// M4-2 第二段：把**真 ELF** 装进用户窗口并跑起来。
 ///

@@ -464,6 +464,18 @@ pub const SYS_ARCH_PRCTL: u64 = 120;
 /// ADR-894（S2.5c 前置）：文件背/固定 VA 映射。rdi=文件句柄（RIGHT_READ，u64::MAX=匿名）、
 /// rsi=页对齐偏移、rdx=长度、r10=prot（bit0=W、bit1=X）、r8=addr（0=内核发）。
 pub const SYS_MMAP_FILE: u64 = 121;
+/// ADR-896（S3.2）：Ring3 块设备族 122–125（`blockdev` 特性档）。
+/// 122 `blk_enum`：rdi=游标、rsi=字节数（64 的倍数，≤512）、rdx=写入地址；
+///   返回 `(next<<32)|n`，每条记录 64 字节（port/u8+保留7、sectors/u64、model24、serial20、保留4）。
+/// 123 `blk_read`：rdi=端口、rsi=LBA、rdx=字节数（512 的倍数，≤65536）、r10=缓冲地址。
+/// 124 `blk_write`：同 123，但要求 CAP_DEV|CAP_WRITE。
+/// 125 `blk_flush`：rdi=端口，要求 CAP_DEV|CAP_WRITE。
+pub const SYS_BLK_ENUM: u64 = 122;
+pub const SYS_BLK_READ: u64 = 123;
+pub const SYS_BLK_WRITE: u64 = 124;
+pub const SYS_BLK_FLUSH: u64 = 125;
+/// 一条块设备记录的定长（用户侧独立声明同一组偏移）。
+pub const BLK_RECORD_LEN: usize = 64;
 
 pub const SYS_NOT_A_NUMBER: u64 = 99;
 /// 任务自己结束（§10.2 的 ABI：号在 rax）。
@@ -4550,6 +4562,139 @@ fn sys_part_info(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     }
 }
 
+/// 块设备族的权限判据（ADR-896）：读/枚举要 `CAP_DEV`，写/刷盘要 `CAP_DEV|CAP_WRITE`。
+#[cfg(feature = "blockdev")]
+fn blk_privileged(write: bool) -> Result<(), u64> {
+    let Some(id) = crate::sched::current_cred() else { return Err(E_BAD_HANDLE) };
+    let need = if write {
+        crate::cred::CAP_DEV | crate::cred::CAP_WRITE
+    } else {
+        crate::cred::CAP_DEV
+    };
+    if crate::cred::cred_allows(id, need) {
+        Ok(())
+    } else {
+        Err(E_DENIED)
+    }
+}
+
+/// 122（ADR-896）：块设备枚举。每条记录 64 字节由 `SYS_BLK_ENUM` 的注释定义。
+#[cfg(feature = "blockdev")]
+#[inline(never)]
+fn sys_blk_enum(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    if let Err(e) = blk_privileged(false) {
+        return e;
+    }
+    let cursor = frame.rdi as usize;
+    let want = frame.rsi as usize;
+    if want == 0 || want > 512 || want % BLK_RECORD_LEN != 0 {
+        return E_INVALID;
+    }
+    let max_records = want / BLK_RECORD_LEN;
+    let (ports, count) = crate::driver::ahci::online_running_ports();
+    let mut buf = [0u8; 512];
+    let mut n = 0usize;
+    let mut pos = cursor;
+    while pos < count && n < max_records {
+        let port = ports[pos];
+        pos += 1;
+        let Ok(dev) = crate::driver::ahci::identify(port) else { continue };
+        let rec = &mut buf[n * BLK_RECORD_LEN..(n + 1) * BLK_RECORD_LEN];
+        rec.fill(0);
+        rec[0] = port;
+        rec[8..16].copy_from_slice(&dev.sectors.to_le_bytes());
+        let mlen = usize::from(dev.model_len).min(24);
+        rec[16..16 + mlen].copy_from_slice(&dev.model[..mlen]);
+        let slen = usize::from(dev.serial_len).min(20);
+        rec[40..40 + slen].copy_from_slice(&dev.serial[..slen]);
+        n += 1;
+    }
+    let got = n * BLK_RECORD_LEN;
+    if got > 0 {
+        match copy_to_user(&buf[..got], frame.rdx) {
+            Ok(w) if w == got => {}
+            _ => return E_FAULT,
+        }
+    }
+    let next = pos as u32;
+    (u64::from(next) << 32) | (n as u64)
+}
+
+/// 123/124（ADR-896）：块设备按扇区读写。参数：rdi=端口、rsi=LBA、rdx=字节数、r10=用户缓冲。
+#[cfg(feature = "blockdev")]
+#[inline(never)]
+fn sys_blk_rw(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
+    if let Err(e) = blk_privileged(write) {
+        return e;
+    }
+    if frame.rdi > 31 {
+        return E_INVALID;
+    }
+    let port = frame.rdi as u8;
+    let lba = frame.rsi;
+    let len = frame.rdx as usize;
+    if len == 0 || len > 65536 || len % 512 != 0 {
+        return E_INVALID;
+    }
+    let sectors = len / 512;
+    if lba.checked_add(sectors as u64).is_none() {
+        return E_INVALID;
+    }
+    let mut sector = [0u8; 512];
+    let mut done = 0usize;
+    while done < sectors {
+        let addr = frame.r10 + (done as u64) * 512;
+        let at = lba + done as u64;
+        if write {
+            match copy_from_user(addr, &mut sector) {
+                Ok(512) => {}
+                Ok(_) | Err(_) => return E_FAULT,
+            }
+            if crate::driver::ahci::write_bytes(port, at, &sector).is_err() {
+                return E_IO;
+            }
+        } else {
+            if crate::driver::ahci::read_bytes(port, at, &mut sector).is_err() {
+                return E_IO;
+            }
+            match copy_to_user(&sector, addr) {
+                Ok(512) => {}
+                Ok(_) | Err(_) => return E_FAULT,
+            }
+        }
+        done += 1;
+    }
+    len as u64
+}
+
+#[cfg(feature = "blockdev")]
+#[inline(never)]
+fn sys_blk_read(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    sys_blk_rw(frame, false)
+}
+
+#[cfg(feature = "blockdev")]
+#[inline(never)]
+fn sys_blk_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    sys_blk_rw(frame, true)
+}
+
+/// 125（ADR-896）：块设备刷盘。
+#[cfg(feature = "blockdev")]
+#[inline(never)]
+fn sys_blk_flush(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    if let Err(e) = blk_privileged(true) {
+        return e;
+    }
+    if frame.rdi > 31 {
+        return E_INVALID;
+    }
+    match crate::driver::ahci::flush(frame.rdi as u8) {
+        Ok(()) => 0,
+        Err(_) => E_IO,
+    }
+}
+
 /// 44（ADR-153，D3）：用户态文本上屏。
 ///
 /// **每帧重新 `Frame::init()`**：帧缓冲的映射在 `frame.rs` 里是幂等的（同一块物理
@@ -7412,6 +7557,14 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_PART_ENUM => sys_part_enum(frame),
         #[cfg(all(feature = "handles", feature = "fs-open"))]
         SYS_PART_INFO => sys_part_info(frame),
+        #[cfg(feature = "blockdev")]
+        SYS_BLK_ENUM => sys_blk_enum(frame),
+        #[cfg(feature = "blockdev")]
+        SYS_BLK_READ => sys_blk_read(frame),
+        #[cfg(feature = "blockdev")]
+        SYS_BLK_WRITE => sys_blk_write(frame),
+        #[cfg(feature = "blockdev")]
+        SYS_BLK_FLUSH => sys_blk_flush(frame),
         #[cfg(all(feature = "handles", feature = "framebuffer"))]
         SYS_FB_TEXT => sys_fb_text(frame),
         #[cfg(all(feature = "handles", feature = "framebuffer"))]

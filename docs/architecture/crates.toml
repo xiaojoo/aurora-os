@@ -72,6 +72,14 @@ crate.host-ssh = "host-ssh"
 # S6（ADR-280）：AuroraFS 磁盘格式层，内核与宿主机共用 CRC32C/双 superblock 选择实现。
 crate.host-aurorafs = "host-aurorafs"
 
+# ADR-895 D7 / ADR-896：AuroraFS 新卷格式化与 GPT 装配的共享纯库（零依赖/零 alloc/零 unsafe）。
+# 真实调用者＝宿主工具 host-format 与 Ring3 mkfs.aurora/parttool/aurora-install。
+crate.aurorafs-mkfs = "aurorafs-mkfs"
+# ADR-896（S3.2）：Ring3 磁盘工具共享库（CLI 逻辑）+ 三个真实产物（mkfs.aurora/parttool/aurora-install）。
+crate.aurora-user-aurora-tools = "aurora-user-aurora-tools"
+# ADR-896（S3.2）：Ring3 安装工具探针（同一份 CLI 逻辑在 ring3 跑 dry-run/错确认/真写与能力边界）。
+crate.aurora-user-installprobe = "aurora-user-installprobe"
+
 # S7（ADR-283）：KVM pvclock 共享页稳定读取与纯时间换算。
 crate.host-pvclock = "host-pvclock"
 

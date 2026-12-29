@@ -1884,7 +1884,7 @@ known_scc = [
   "capability->sync" = 7
   # ADR-730: current_of(self_slot()) in sys_mmap => measured 546.
   # ADR-892：sys_mount/umount2/switch_root 的 TrapFrame 引用等，sched->arch 553→562。
-  "sched->arch" = 583  # ADR-894：sys_mmap_file 的 self_slot/TrapFrame 引用与 ktest 装填，577→583（ADR-893 先例）
+  "sched->arch" = 598  # ADR-894：sys_mmap_file 的 self_slot/TrapFrame 引用与 ktest 装填，577→583（ADR-893 先例）；ADR-896：blockdev 122–125 四个 syscall 入口的 TrapFrame 引用等，583→598（登记增长）
   "sched->boot" = 1
   # ADR-890（2026-12-28）：合成命名空间 22 号 grant 解析 + kind_of/fd_io 的 SynthFile/SynthDir
   # 结构臂（与 Aurora 臂同形），sched->capability 233→236 登记增长（ADR-766 先例）。
@@ -1896,7 +1896,7 @@ known_scc = [
   # sched->driver 从 38 收紧到实测 35。
   # ADR-791：网络切片新增 DNS 的自动 ARP/长帧查询与 44 字节网卡读数调用点，
   # sched->driver 从 35 登记增长到实测 40。
-  "sched->driver" = 40
+  "sched->driver" = 50  # ADR-896：blk_enum/read/write/flush 对 ahci 的枚举/identify/读写/flush 调用点，40→50（登记增长）
   "sched->pci" = 3
   # ADR-721：+2（`mm::reserve_va_at_checked` 与 `mm::VaDenied` 在 sched/user 的产品路径上）。
   # 这是**登记过的一次增长**：不给原因类型就保不住"已登记 vs 已映射"这条诊断，
@@ -1922,7 +1922,7 @@ known_scc = [
   "storage->sched" = 4
   "storage->sync" = 16  # ADR-892：DYN 的 IrqSpinLock::new + RANK_MOUNT_TABLE，14→16
   "network->security" = 2
-  "sched->security" = 22  # ADR-893：AT_RANDOM 的 security::rand::fill，21→22
+  "sched->security" = 25  # ADR-893：AT_RANDOM 的 security::rand::fill，21→22；ADR-896：blk_privileged 的 CAP_DEV/CAP_WRITE 判据引用，22→25（登记增长）
   "security->arch" = 6
   "security->sync" = 2
   "security->time" = 3

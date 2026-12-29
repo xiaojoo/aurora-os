@@ -91,6 +91,8 @@ pub const SIG_SATA_DISK: u32 = 0x0000_0101;
 const ATA_READ_DMA_EXT: u8 = 0x25;
 const ATA_WRITE_DMA_EXT: u8 = 0x35;
 const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
+/// ATA IDENTIFY DEVICE：块设备枚举用它读型号/序列号/容量（ADR-896）。
+const ATA_IDENTIFY: u8 = 0xEC;
 const ATA_STATUS_ERR: u8 = 1 << 0;
 const ATA_STATUS_DRQ: u8 = 1 << 3;
 // ATA 状态位里只有 ERR/BUSY 参与判定；本机 QEMU 空闲时报 0x50 = DRDY|DSC（0x04/0x40），
@@ -2010,6 +2012,87 @@ pub fn flush(num: u8) -> Result<(), AhciError> {
     }
 }
 
+/// ATA IDENTIFY DEVICE 读回的设备身份（ADR-896 块设备枚举用）。
+#[derive(Clone, Copy)]
+pub struct DeviceId {
+    pub sectors: u64,
+    pub model: [u8; 24],
+    pub model_len: u8,
+    pub serial: [u8; 20],
+    pub serial_len: u8,
+}
+
+fn identify_copy(src: &[u8], out: &mut [u8]) -> u8 {
+    let mut len = 0usize;
+    let mut i = 0usize;
+    while i + 1 < src.len() && len < out.len() {
+        // ATA 字符串按 word 大端存放：先高字节再低字节。
+        for byte in [src[i + 1], src[i]] {
+            if byte == 0 {
+                while len > 0 && out[len - 1] == b' ' {
+                    len -= 1;
+                }
+                return len as u8;
+            }
+            out[len] = byte;
+            len += 1;
+            if len == out.len() {
+                break;
+            }
+        }
+        i += 2;
+    }
+    while len > 0 && out[len - 1] == b' ' {
+        len -= 1;
+    }
+    len as u8
+}
+
+/// 对端口发 ATA IDENTIFY DEVICE，解析序列号/型号/总扇区数。
+///
+/// 走与读写命令同一条 `issue_command_phased_op` + `wait_settled` + TFD 取证；
+/// 不复用 `collect_transfer` 的 D2H 回执判据（IDENTIFY 的完成 FIS 与 DMA 读写不同）。
+pub fn identify(num: u8) -> Result<DeviceId, AhciError> {
+    let mut buf = [0u8; 512];
+    with_transfer_state(num, |st| {
+        sync_slot_ready(num, st)?;
+        let issued = issue_command_phased_op(num, 0, 1, false, true, Some(ATA_IDENTIFY))
+            .map_err(AhciError::from)?;
+        if !wait_settled(issued.ci, issued.d2h, issued.tfd_off) {
+            return Err(AhciError::CmdTimeout);
+        }
+        if !wait_ms(
+            || r32(issued.tfd_off).map_or(true, |v| (v as u8) & (ATA_STATUS_BUSY | ATA_STATUS_DRQ) == 0),
+            1000,
+        ) {
+            return Err(AhciError::BadCompletion {
+                status: 0,
+                error: 0,
+                dw1: 0,
+                want: issued.bytes,
+            });
+        }
+        let tfd = r32(issued.tfd_off)?;
+        let status = (tfd & 0xFF) as u8;
+        let error = ((tfd >> 8) & 0xFF) as u8;
+        if status & (ATA_STATUS_ERR | ATA_STATUS_BUSY) != 0 {
+            return Err(AhciError::BadCompletion { status, error, dw1: 0, want: issued.bytes });
+        }
+        copy_out(0, &mut buf)?;
+        let w83 = u16::from_le_bytes([buf[166], buf[167]]);
+        let lba48 = u64::from_le_bytes([
+            buf[200], buf[201], buf[202], buf[203], buf[204], buf[205], buf[206], buf[207],
+        ]);
+        let lba28 = u64::from(u32::from_le_bytes([buf[120], buf[121], buf[122], buf[123]]));
+        let sectors = if (w83 & (1 << 10)) != 0 && lba48 != 0 { lba48 } else { lba28 };
+        let mut model = [0u8; 24];
+        let model_len = identify_copy(&buf[54..94], &mut model);
+        let mut serial = [0u8; 20];
+        let serial_len = identify_copy(&buf[20..40], &mut serial);
+        Ok(DeviceId { sectors, model, model_len, serial, serial_len })
+    })?
+}
+
 #[cfg(feature = "fault-ahci-submit-ctx")]
 static SUBMIT_CTX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -2044,16 +2127,27 @@ fn issue_transfer(num: u8, lba: u64, count: u16, write: bool) -> Result<Issued, 
 }
 
 fn issue_command(num: u8, lba: u64, count: u16, write: bool, data: bool) -> Result<Issued, AhciError> {
-    issue_command_phased(num, lba, count, write, data).map_err(AhciError::from)
+    issue_command_phased_op(num, lba, count, write, data, None).map_err(AhciError::from)
 }
 
 /// 异步提交只走数据命令；同步 flush 复用同一套构造与完成取证。
 fn issue_transfer_phased(num: u8, lba: u64, count: u16, write: bool) -> Result<Issued, IssueFailure> {
-    issue_command_phased(num, lba, count, write, true)
+    issue_command_phased_op(num, lba, count, write, true, None)
+}
+
+fn issue_command_phased(num: u8, lba: u64, count: u16, write: bool, data: bool) -> Result<Issued, IssueFailure> {
+    issue_command_phased_op(num, lba, count, write, data, None)
 }
 
 /// 只构造并发射；不等待、不读完成证据。异步 `submit` 与同步路径共用这一份。
-fn issue_command_phased(num: u8, lba: u64, count: u16, write: bool, data: bool) -> Result<Issued, IssueFailure> {
+fn issue_command_phased_op(
+    num: u8,
+    lba: u64,
+    count: u16,
+    write: bool,
+    data: bool,
+    forced_op: Option<u8>,
+) -> Result<Issued, IssueFailure> {
     if (!data && count != 0) || (data && (count == 0 || count > MAX_SECTORS)) {
         return Err(IssueFailure::BeforeIssue(AhciError::TooBig(count)));
     }
@@ -2078,8 +2172,8 @@ fn issue_command_phased(num: u8, lba: u64, count: u16, write: bool, data: bool) 
     fill(f, 0, 64)?;
     wb(f, FIS_TYPE_H2D)?;
     wb(f + 1, 0x80)?; // C=1、端口 0、保留位 0
-    let op = OP_OVERRIDE.load(Ordering::Relaxed);
-    wb(f + 2, if !data { ATA_FLUSH_CACHE_EXT } else if op != 0 { op as u8 } else if write { ATA_WRITE_DMA_EXT } else { ATA_READ_DMA_EXT })?;
+    let op = forced_op.unwrap_or_else(|| OP_OVERRIDE.load(Ordering::Relaxed) as u8);
+    wb(f + 2, if !data { ATA_FLUSH_CACHE_EXT } else if op != 0 { op } else if write { ATA_WRITE_DMA_EXT } else { ATA_READ_DMA_EXT })?;
     wb(f + 4, (lba & 0xFF) as u8)?;
     wb(f + 5, ((lba >> 8) & 0xFF) as u8)?;
     wb(f + 6, ((lba >> 16) & 0xFF) as u8)?;

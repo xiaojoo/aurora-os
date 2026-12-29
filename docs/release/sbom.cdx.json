@@ -439,6 +439,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aurora-user-aurora-tools@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aurora-user-aurora-tools",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-user-echoargs@0.0.0",
       "externalReferences": [
         {
@@ -549,6 +568,25 @@
         }
       ],
       "name": "aurora-user-init",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
+      "bom-ref": "pkg:generic/aurora-user-installprobe@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aurora-user-installprobe",
       "type": "library",
       "version": "0.0.0"
     },
@@ -741,6 +779,25 @@
       "name": "aurora-user-syncprobe",
       "type": "library",
       "version": "0.0.0"
+    },
+    {
+      "bom-ref": "pkg:generic/aurorafs-mkfs@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aurorafs-mkfs",
+      "type": "library",
+      "version": "0.1.0"
     },
     {
       "bom-ref": "pkg:generic/autocfg@1.5.1",
@@ -2062,7 +2119,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:cd56e72d-2eaf-5573-b8fd-bf8f3fdaa0d0",
+  "serialNumber": "urn:uuid:ac81b047-ae25-55fd-9276-cff711aac71e",
   "specVersion": "1.6",
   "version": 1
 }

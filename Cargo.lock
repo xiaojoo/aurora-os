@@ -193,6 +193,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-user-aurora-tools"
+version = "0.0.0"
+dependencies = [
+ "aurora-user-runtime",
+ "aurorafs-mkfs",
+]
+
+[[package]]
 name = "aurora-user-echoargs"
 version = "0.0.0"
 dependencies = [
@@ -227,6 +235,15 @@ version = "0.0.0"
 dependencies = [
  "aurora-user-runtime",
  "host-svc",
+]
+
+[[package]]
+name = "aurora-user-installprobe"
+version = "0.0.0"
+dependencies = [
+ "aurora-user-aurora-tools",
+ "aurora-user-runtime",
+ "aurorafs-mkfs",
 ]
 
 [[package]]
@@ -289,6 +306,13 @@ name = "aurora-user-syncprobe"
 version = "0.0.0"
 dependencies = [
  "aurora-user-runtime",
+]
+
+[[package]]
+name = "aurorafs-mkfs"
+version = "0.1.0"
+dependencies = [
+ "host-aurorafs",
 ]
 
 [[package]]

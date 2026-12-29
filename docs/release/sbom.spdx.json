@@ -7,7 +7,7 @@
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "urn:aurora:spdx:cd56e72d2eaf857338fdbf8f3fdaa0d0780802c1964c64c1b98b8de222c2f125",
+  "documentNamespace": "urn:aurora:spdx:ac81b047ae2595fd5276cff711aac71ef8afacc2b4ca9ea00b98f9c6625b15bb",
   "name": "Aurora OS SBOM",
   "packages": [
     {
@@ -241,6 +241,16 @@
       "versionInfo": "0.0.0"
     },
     {
+      "SPDXID": "SPDXRef-Package-aurora-user-aurora-tools",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "workspace",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "name": "aurora-user-aurora-tools",
+      "versionInfo": "0.0.0"
+    },
+    {
       "SPDXID": "SPDXRef-Package-aurora-user-echoargs",
       "copyrightText": "NOASSERTION",
       "downloadLocation": "workspace",
@@ -298,6 +308,16 @@
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
       "name": "aurora-user-init",
+      "versionInfo": "0.0.0"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-aurora-user-installprobe",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "workspace",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "name": "aurora-user-installprobe",
       "versionInfo": "0.0.0"
     },
     {
@@ -399,6 +419,16 @@
       "licenseDeclared": "MIT",
       "name": "aurora-user-syncprobe",
       "versionInfo": "0.0.0"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-aurorafs-mkfs",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "workspace",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "name": "aurorafs-mkfs",
+      "versionInfo": "0.1.0"
     },
     {
       "SPDXID": "SPDXRef-Package-autocfg",

@@ -408,6 +408,10 @@ fs-ro = []
 fs-open = ["handles", "fs-ro"]
 # ADR-111：写方向。挂的是**可写**卷（口 6），两块只读真卷与多级卷永不挂它。
 fs-rw = ["handles", "fs-open"]
+# ADR-896（S3.2）：Ring3 块设备枚举/读写/刷盘（122–125 号）。默认关。
+# 带 quiet-ahci：该档要跑安装器整链，逐次 AHCI 取证行会挤爆串口预算；
+# 静音只影响本隔离档，默认/其它档的串口时序契约不变。
+blockdev = ["handles", "fs-open", "fs-rw", "quiet-ahci"]
 # ADR-879 C10：Core ELF64 转储的 ktest 与真盘 e2e（隔离特性，不改 handles/pipe 用例数）。
 core-probe = ["fs-rw"]
 # ADR-880：C11 Linux 同形 rt 信号 ABI 与 ring3 sigprobe 隔离验证档。

@@ -1504,6 +1504,91 @@ pub fn part_info(port: u8) -> Result<[u8; 32], RTError> {
     }
 }
 
+/// 122–125（ADR-896）：块设备族（默认档回 E_NOSYS）。
+pub const SYS_BLK_ENUM: u64 = 122;
+pub const SYS_BLK_READ: u64 = 123;
+pub const SYS_BLK_WRITE: u64 = 124;
+pub const SYS_BLK_FLUSH: u64 = 125;
+/// 一条块设备记录的定长（port+pad7、sectors u64、model 24、serial 20、pad4）。
+pub const BLK_RECORD_LEN: usize = 64;
+
+/// 122：按游标枚举 AHCI 盘。返回 `(next, n)`；`n == 0` 是表尾。
+pub fn blk_enum(cursor: u32, buf: &mut [u8]) -> Result<(u32, u32), RTError> {
+    if buf.is_empty() || buf.len() > 512 || buf.len() % BLK_RECORD_LEN != 0 {
+        return Err(RTError::INVALID);
+    }
+    // SAFETY: 122 号 rdi=cursor、rsi=want、rdx=写入地址；内核只写 want 字节到该缓冲。
+    let ret = unsafe {
+        syscall_abi(
+            SYS_BLK_ENUM,
+            u64::from(cursor),
+            buf.len() as u64,
+            buf.as_mut_ptr() as u64,
+            0,
+        )
+    };
+    if ret < 0 {
+        return Err(RTError(ret));
+    }
+    let v = ret as u64;
+    Ok(((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32))
+}
+
+/// 123：按扇区读块设备。字节数必须是 512 的正倍数（≤65536）。
+pub fn blk_read(port: u8, lba: u64, buf: &mut [u8]) -> Result<usize, RTError> {
+    if buf.is_empty() || buf.len() > 65536 || buf.len() % 512 != 0 {
+        return Err(RTError::INVALID);
+    }
+    // SAFETY: 123 号 rdx=字节数、r10=用户缓冲地址；内核校验长度后按 512 字节逐扇区写回。
+    let ret = unsafe {
+        syscall_abi(
+            SYS_BLK_READ,
+            u64::from(port),
+            lba,
+            buf.len() as u64,
+            buf.as_mut_ptr() as u64,
+        )
+    };
+    if ret < 0 {
+        Err(RTError(ret))
+    } else {
+        Ok(ret as usize)
+    }
+}
+
+/// 124：按扇区写块设备（要求 CAP_DEV|CAP_WRITE）。
+pub fn blk_write(port: u8, lba: u64, buf: &[u8]) -> Result<usize, RTError> {
+    if buf.is_empty() || buf.len() > 65536 || buf.len() % 512 != 0 {
+        return Err(RTError::INVALID);
+    }
+    // SAFETY: 124 号 r10=用户缓冲地址；内核只读该缓冲的字节数并逐扇区写入磁盘。
+    let ret = unsafe {
+        syscall_abi(
+            SYS_BLK_WRITE,
+            u64::from(port),
+            lba,
+            buf.len() as u64,
+            buf.as_ptr() as u64,
+        )
+    };
+    if ret < 0 {
+        Err(RTError(ret))
+    } else {
+        Ok(ret as usize)
+    }
+}
+
+/// 125：刷块设备缓存（要求 CAP_DEV|CAP_WRITE）。
+pub fn blk_flush(port: u8) -> Result<(), RTError> {
+    // SAFETY: 125 号 rdi=端口，无指针参数。
+    let ret = unsafe { syscall_abi(SYS_BLK_FLUSH, u64::from(port), 0, 0, 0) } as i64;
+    if ret < 0 {
+        Err(RTError(ret))
+    } else {
+        Ok(())
+    }
+}
+
 /// 38-41（ADR-150）：凭据与授权。
 pub const SYS_CRED_SELF: u64 = 38;
 pub const SYS_CRED_LIST: u64 = 39;
