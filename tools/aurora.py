@@ -11558,7 +11558,7 @@ def check_fs_open_atomic() -> list[str]:
         return ["缺 kernel/src/filesystem/fs_open.rs（ADR-388/885 判据对象）"]
     text = src.read_text(encoding="utf-8", errors="replace")
     bad: list[str] = []
-    marker = "return match crate::filesystem::aurorafs::open(&disk, port, sub) {"
+    marker = "let opened = with_block(port, part, |b| crate::filesystem::aurorafs::open(b, port, sub));"
     if marker not in text:
         return ["fs_open.rs 找不到 Aurora open match 锚点（判据锚点变了，改代码要连这里一起改）"]
     start = text.index(marker)

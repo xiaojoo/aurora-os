@@ -5421,10 +5421,12 @@ fn aurora_pid1_cmdline_path() -> Option<&'static str> {
 /// ADR-889：从 AuroraFS 卷把指定路径文件读进连续物理页 `mm::KBuf`（非堆分配）。
 /// 放在 crate root（main 模块）组装，复用既有 `aurorafs::open` / `cursor.read_chunk`，
 /// 使 `storage`（filesystem）不新增对 `memory` 的模块依赖边（`check-module-interfaces`）。
+/// ADR-895 S3.1：块视图由调用方给（整盘 `AhciDisk` 或 GPT 分区 `PartitionView`），
+/// `port` 是运行期根口（缓存键），不再硬编码 `/aurora` 口 2。
 #[cfg(feature = "aurorafs-rw")]
-fn aurora_pid1_read_kbuf(disk: &crate::filesystem::vfs::AhciDisk, path: &str, max_bytes: usize) -> Option<mm::KBuf> {
+fn aurora_pid1_read_kbuf(disk: &dyn crate::filesystem::vfs::Block, port: u8, path: &str, max_bytes: usize) -> Option<mm::KBuf> {
     use crate::filesystem::aurorafs as afs;
-    let afs::AuroraOpened::File { mut cursor, stat } = afs::open(disk, afs::PORT, path).ok()? else { return None };
+    let afs::AuroraOpened::File { mut cursor, stat } = afs::open(disk, port, path).ok()? else { return None };
     let size = stat.size as usize;
     if size == 0 || size > max_bytes {
         return None;
@@ -5543,17 +5545,20 @@ fn stage_init_user(sid: u8) -> Option<usize> {
     let init_image_bytes: &[u8] = if let Some(p) = aurora_pid1_path {
         #[cfg(feature = "aurorafs-rw")]
         {
-            use crate::{filesystem as p2fs_root};
-            use p2fs_root::aurorafs as p2afs_disk;
-            let disk = crate::filesystem::vfs::AhciDisk { port: p2afs_disk::PORT };
+            // ADR-895 S3.1：init 从**运行期 Aurora 根**读——整盘根与 GPT 分区根都经
+            // `with_root_block` 取同一块视图（口 + 分区），不再硬编码 /aurora 口 2 整盘。
             // 读盘目标路径来自 init= 参数（变异锚点：path 实参）。
-            match aurora_pid1_read_kbuf(&disk, p, 512 * 1024) {
-                Some(kb) => {
+            let root_port = crate::filesystem::fs_open::port();
+            let read = crate::filesystem::fs_open::with_root_block(|b| {
+                Ok::<_, crate::filesystem::vfs_ro::VfsError>(aurora_pid1_read_kbuf(b, root_port, p, 512 * 1024))
+            });
+            match read {
+                Ok(Some(kb)) => {
                     crate::log_info!("p2-pid1: 已从 AuroraFS 盘根读到镜像 path={} bytes={}（非内嵌）", p, kb.len());
                     pid1_kbuf = kb;
                     pid1_kbuf.as_slice()
                 }
-                None => {
+                _ => {
                     crate::log_warn!("p2-pid1: 盘根读取失败 path={} ⇒ 失败关闭，不回退内嵌夹具", p);
                     bail!(88901, led, led_n, owner);
                 }

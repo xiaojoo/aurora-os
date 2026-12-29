@@ -879,7 +879,7 @@ fn t_aurorafs_mount() -> bool {
         sched::init_boot_task();
     }
     let Some(owner) = sched::current_identity() else { return false };
-    let h1 = match handle::grant_aurora_file(owner, aurorafs::PORT, {
+    let h1 = match handle::grant_aurora_file(owner, aurorafs::PORT, None, {
         let reopened = match aurorafs::open(&disk, aurorafs::PORT, "/AURORA.TXT") {
             Ok(aurorafs::AuroraOpened::File { cursor, .. }) => cursor,
             _ => return false,
@@ -1046,11 +1046,11 @@ fn t_aurorafs_product() -> bool {
         Ok(value) => value,
         Err(_) => return false,
     };
-    let crate::filesystem::fs_open::OpenedNode::AuroraFile { port, cursor, stat, .. } = opened else {
+    let crate::filesystem::fs_open::OpenedNode::AuroraFile { port, part, cursor, stat, .. } = opened else {
         return false;
     };
     let disk = crate::filesystem::vfs::AhciDisk { port };
-    let file = match handle::grant_aurora_file(owner, port, cursor, stat, handle::RIGHT_READ | handle::RIGHT_DUP) {
+    let file = match handle::grant_aurora_file(owner, port, part, cursor, stat, handle::RIGHT_READ | handle::RIGHT_DUP) {
         Ok(value) => value,
         Err(_) => return false,
     };
@@ -1123,8 +1123,8 @@ fn t_aurorafs_product() -> bool {
         && handle::close(dup_handle, owner).is_ok();
 
     let dir_opened = match crate::filesystem::fs_open::open_node_product("/aurora", 0) {
-        Ok(crate::filesystem::fs_open::OpenedNode::AuroraDir { port, state, stat, .. }) => {
-            match handle::grant_aurora_dir(owner, port, stat, state, handle::RIGHT_READ) {
+        Ok(crate::filesystem::fs_open::OpenedNode::AuroraDir { port, part, state, stat, .. }) => {
+            match handle::grant_aurora_dir(owner, port, part, stat, state, handle::RIGHT_READ) {
                 Ok(dir) => {
                     match (handle::begin_dir_read(dir, owner), handle::begin_dir_read(dir, owner)) {
                         (Ok(mut first), Ok(mut second)) => {
@@ -2232,17 +2232,38 @@ fn t_aurorafs_exec_elf() -> bool {
 
     let port_afs = afs::PORT;
     let disk = crate::filesystem::vfs::AhciDisk { port: port_afs };
-    // 确保父目录存在（幂等，忽略已存在）
-    let _ = afs::ns_apply(&disk, afs::NsOp::Mkdir("/sbin"));
-    // 写 chello 经共享写缓存 + fsync 落盘（验证缓存提交后的文件可直接执行）
-    let cwrite = match afs::cache_file_write(port_afs, b"/sbin/chello.elf", 0, CHELLO_AURORA, &disk) {
-        Ok(n) => n,
-        Err(_) => 0,
-    };
-    let cfsync = afs::fsync_cached_file(port_afs, b"/sbin/chello.elf");
-
-
     let root_aurora = fo::root_is_aurora();
+    // ADR-895 S3.1：`root_aurora` 时**根卷是运行期根**——整盘根在口 2，GPT 分区根在
+    // 口 0+区间（本用例原先默认「根卷 == 口 2 整盘」，分区根下写与读/exec 脱节）。
+    // 直连后端的 mkdir/写缓存/fsync 全部改走 `with_root_block` 的同一块视图；
+    // 非 aurora 根（根是 FAT）保持写静态 /aurora 口 2 不变。
+    if root_aurora {
+        // mkdir 幂等（忽略已存在）；ns_apply 的 Result 类型由外层 Ok 归一到 VfsError。
+        let mkdir_res: Result<Result<u64, afs::NsError>, crate::filesystem::vfs_ro::VfsError> =
+            fo::with_root_block(|b| Ok(afs::ns_apply(b, afs::NsOp::Mkdir("/sbin"))));
+        let _ = mkdir_res;
+    } else {
+        let _ = afs::ns_apply(&disk, afs::NsOp::Mkdir("/sbin"));
+    }
+    // 写 chello 经共享写缓存 + fsync 落盘（验证缓存提交后的文件可直接执行）
+    let write_port = if root_aurora { fo::port() } else { port_afs };
+    let cwrite = if root_aurora {
+        match fo::with_root_block(|b| Ok(afs::cache_file_write(write_port, b"/sbin/chello.elf", 0, CHELLO_AURORA, b))) {
+            Ok(Ok(n)) => n,
+            _ => 0,
+        }
+    } else {
+        match afs::cache_file_write(port_afs, b"/sbin/chello.elf", 0, CHELLO_AURORA, &disk) {
+            Ok(n) => n,
+            Err(_) => 0,
+        }
+    };
+    let cfsync = if root_aurora {
+        fo::fsync_aurora_path(write_port, b"/sbin/chello.elf")
+    } else {
+        afs::fsync_cached_file(port_afs, b"/sbin/chello.elf")
+    };
+
     let chello_vfs = if root_aurora { "/sbin/chello.elf" } else { "/aurora/sbin/chello.elf" };
 
 
