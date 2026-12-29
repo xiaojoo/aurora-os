@@ -3334,6 +3334,31 @@ use crate::{sign as sign_exec_mod};
 fn exec_gate_aurora(
     name: &str,
     port: u8,
+    part: Option<crate::filesystem::vfs::Partition>,
+    cursor: afs_exec_mod::AuroraCursor,
+    size: usize,
+    as_slot: u16,
+) -> Option<u64> {
+    // ADR-895 S3.1：exec 验签读块必须与打开时同一分区视图（与 FAT 分支 with_mounted_fs
+    // 同判据）——分区根上游标是分区内相对 LBA，退回整盘会读到保护性 MBR。闭包类型由
+    // 内层函数签名推导。
+    let whole = vfs_exec_mod::AhciDisk { port };
+    match part {
+        None => exec_gate_aurora_view(name, &whole, cursor, size, as_slot),
+        Some(p) => exec_gate_aurora_view(
+            name,
+            &vfs_exec_mod::PartitionView { inner: &whole, part: p },
+            cursor,
+            size,
+            as_slot,
+        ),
+    }
+}
+
+#[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+fn exec_gate_aurora_view(
+    name: &str,
+    disk: &dyn vfs_exec_mod::Block,
     mut cursor: afs_exec_mod::AuroraCursor,
     size: usize,
     as_slot: u16,
@@ -3342,11 +3367,10 @@ fn exec_gate_aurora(
     if size != cov.pay_len {
         return Some(exec_deny(name, "大小不符"));
     }
-    let disk = vfs_exec_mod::AhciDisk { port };
     let mut buf = [0u8; 512];
     let mut plen = 0usize;
     while plen < buf.len() {
-        match cursor.read_chunk(&disk, &mut buf[plen..]) {
+        match cursor.read_chunk(disk, &mut buf[plen..]) {
             Ok(0) => break,
             Ok(n) => plen += n,
             Err(_) => return Some(exec_deny(name, "读盘失败")),
@@ -3364,11 +3388,11 @@ fn exec_gate_aurora(
     if got > cov.pay_len {
         return Some(exec_deny(name, "超长"));
     }
-    if cursor.seek(&disk, plen as u32).is_err() {
+    if cursor.seek(disk, plen as u32).is_err() {
         return Some(exec_deny(name, "读盘失败"));
     }
     loop {
-        match cursor.read_chunk(&disk, &mut buf) {
+        match cursor.read_chunk(disk, &mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 h.update(&buf[..n]);
@@ -3419,8 +3443,8 @@ fn exec_gate(name: &str, as_slot: u16) -> Option<u64> {
         Ok(Opened::File { port, part, cursor, stat }) => (port, part, cursor, stat.size as usize),
         Ok(Opened::Dir { .. }) => return Some(exec_deny(name, "不是文件")),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        Ok(Opened::AuroraFile { port, cursor, stat }) =>
-            return exec_gate_aurora(name, port, cursor, stat.size as usize, as_slot),
+        Ok(Opened::AuroraFile { port, part, cursor, stat }) =>
+            return exec_gate_aurora(name, port, part, cursor, stat.size as usize, as_slot),
         // ADR-890 修复既有缺陷：ADR-886 拆合臂时漏了本臂的 cfg，纯 fs-open 档
         // （无 aurorafs）编译 E0599。与上一条同门控。
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
@@ -6477,14 +6501,14 @@ fn open_vfs_path_bytes(raw: &[u8], flags: u64) -> u64 {
             crate::capability::handle::grant_vfs_dir_node(owner, port, part, stat, state, rights, node),
         ),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        OpenedNode::AuroraFile { port, cursor, stat, .. } => (
+        OpenedNode::AuroraFile { port, part, cursor, stat, .. } => (
             None,
-            crate::capability::handle::grant_aurora_file(owner, port, cursor, stat, rights),
+            crate::capability::handle::grant_aurora_file(owner, port, part, cursor, stat, rights),
         ),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        OpenedNode::AuroraDir { port, state, stat, .. } => (
+        OpenedNode::AuroraDir { port, part, state, stat, .. } => (
             None,
-            crate::capability::handle::grant_aurora_dir(owner, port, stat, state, rights),
+            crate::capability::handle::grant_aurora_dir(owner, port, part, stat, state, rights),
         ),
         // ADR-890：合成节点在这里解析（storage 不引用内容层）；lookup 失败回 E_NOT_FOUND，
         // 写政策（目录写/只读节点写）由 grant_synth 判。
@@ -6504,9 +6528,9 @@ fn open_vfs_path_bytes(raw: &[u8], flags: u64) -> u64 {
                     OpenedNode::File { port, part, mgen, .. } => Some((port, part, mgen)),
                     OpenedNode::Dir { port, part, mgen, .. } => Some((port, part, mgen)),
                     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-                    OpenedNode::AuroraFile { port, mgen, .. } => Some((port, None, mgen)),
+                    OpenedNode::AuroraFile { port, part, mgen, .. } => Some((port, part, mgen)),
                     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-                    OpenedNode::AuroraDir { port, mgen, .. } => Some((port, None, mgen)),
+                    OpenedNode::AuroraDir { port, part, mgen, .. } => Some((port, part, mgen)),
                     #[cfg(feature = "proc-dev")]
                     OpenedNode::Synth { .. } => None,
                 };

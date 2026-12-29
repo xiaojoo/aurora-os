@@ -261,9 +261,12 @@ pub enum ObjRef {
         node: Option<VfsNode>,
     },
     /// AuroraFS `/aurora` 只读文件；不使用 FAT VfsNode/dentry/inode 表。
+    /// ADR-895 S3.1：`part` 是对象身份的一部分（与 VfsFile 同判据）——GPT 分区 AuroraFS
+    /// 根的游标只能按同一区间重建块视图；丢区间会在下一次盘 I/O 读到整盘 LBA 上。
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraFile {
         port: u8,
+        part: Option<Partition>,
         cursor: AuroraCursor,
         stat: AuroraEntry,
         share: Option<u8>,
@@ -277,6 +280,7 @@ pub enum ObjRef {
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     AuroraDir {
         port: u8,
+        part: Option<Partition>,
         stat: AuroraEntry,
         state: AuroraDirState,
         share: Option<u8>,
@@ -1599,6 +1603,7 @@ pub fn grant_vfs_dir_node(
 pub fn grant_aurora_file(
     owner: (usize, u32),
     port: u8,
+    part: Option<Partition>,
     cursor: AuroraCursor,
     stat: AuroraEntry,
     rights: u32,
@@ -1606,19 +1611,20 @@ pub fn grant_aurora_file(
     let mut g = lock_for_grant(owner)?;
     // `write_slot: None` —— 只读打开（`grant_aurora_file` 是读路径的入口）。
     // 写路径的槽号由 `begin_write` 占、由 `close` 释放，见 ADR-336。
-    insert(g.get(), owner, rights, ObjRef::AuroraFile { port, cursor, stat, share: None, write_slot: None })
+    insert(g.get(), owner, rights, ObjRef::AuroraFile { port, part, cursor, stat, share: None, write_slot: None })
 }
 
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
 pub fn grant_aurora_dir(
     owner: (usize, u32),
     port: u8,
+    part: Option<Partition>,
     stat: AuroraEntry,
     state: AuroraDirState,
     rights: u32,
 ) -> Result<Handle, HErr> {
     let mut g = lock_for_grant(owner)?;
-    insert(g.get(), owner, rights, ObjRef::AuroraDir { port, stat, state, share: None })
+    insert(g.get(), owner, rights, ObjRef::AuroraDir { port, part, stat, state, share: None })
 }
 
 /// ADR-890：合成节点授句柄。节点已由 22 号解析（lookup 失败在 user 层回 E_NOT_FOUND）；
@@ -1655,7 +1661,7 @@ fn mount_vol_of(obj: &ObjRef) -> Option<(u8, Option<crate::filesystem::vfs::Part
     match *obj {
         ObjRef::VfsFile { port, part, .. } | ObjRef::VfsDir { port, part, .. } => Some((port, part)),
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        ObjRef::AuroraFile { port, .. } | ObjRef::AuroraDir { port, .. } => Some((port, None)),
+        ObjRef::AuroraFile { port, part, .. } | ObjRef::AuroraDir { port, part, .. } => Some((port, part)),
         _ => None,
     }
 }
@@ -1717,7 +1723,7 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
                 (slot, e_gen, port, part, SeekCursor::Vfs(cur), cell)
             }
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-            Some(ObjRef::AuroraFile { port, cursor, share, .. }) => {
+            Some(ObjRef::AuroraFile { port, part, cursor, share, .. }) => {
                 let (cur, cell) = match share {
                     None => (cursor, None),
                     Some(i) => match t.cells[i as usize] {
@@ -1729,7 +1735,7 @@ pub fn seek(h: Handle, owner: (usize, u32), newpos: u32) -> Result<u32, HErr> {
                         }
                     },
                 };
-                (slot, e_gen, port, None, SeekCursor::Aurora(cur), cell)
+                (slot, e_gen, port, part, SeekCursor::Aurora(cur), cell)
             }
             #[cfg(feature = "proc-dev")]
             Some(ObjRef::SynthFile { node, pos, .. }) =>
@@ -1943,8 +1949,8 @@ pub fn begin_dir_read(h: Handle, owner: (usize, u32)) -> Result<DirTicket, HErr>
             Ok(DirTicket { slot: slot as u16, gen: e.gen, proc, port, part, state: HandleDirState::Fat(state) })
         }
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        Some(ObjRef::AuroraDir { port, state, .. }) => {
-            Ok(DirTicket { slot: slot as u16, gen: e.gen, proc, port, part: None, state: HandleDirState::Aurora(state) })
+        Some(ObjRef::AuroraDir { port, part, state, .. }) => {
+            Ok(DirTicket { slot: slot as u16, gen: e.gen, proc, port, part, state: HandleDirState::Aurora(state) })
         }
         #[cfg(feature = "proc-dev")]
         Some(ObjRef::SynthDir { node, skipped }) => {
@@ -2364,7 +2370,7 @@ fn flatten_obj_for_transfer(t: &mut Table, old: Entry) -> Result<ObjRef, HErr> {
             Ok(ObjRef::VfsDir { port, part, stat, state, share, node })
         }
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        ObjRef::AuroraFile { port, cursor, stat, share, write_slot } => {
+        ObjRef::AuroraFile { port, part, cursor, stat, share, write_slot } => {
             let mut cursor = cursor;
             let mut share = share;
             if let Some(i) = share {
@@ -2386,16 +2392,16 @@ fn flatten_obj_for_transfer(t: &mut Table, old: Entry) -> Result<ObjRef, HErr> {
                 share = None;
                 let _ = cell_release(t, i);
             }
-            Ok(ObjRef::AuroraFile { port, cursor, stat, share, write_slot })
+            Ok(ObjRef::AuroraFile { port, part, cursor, stat, share, write_slot })
         }
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        ObjRef::AuroraDir { port, stat, state, share } => {
+        ObjRef::AuroraDir { port, part, stat, state, share } => {
             let mut share = share;
             if let Some(i) = share {
                 let _ = cell_release(t, i);
                 share = None;
             }
-            Ok(ObjRef::AuroraDir { port, stat, state, share })
+            Ok(ObjRef::AuroraDir { port, part, stat, state, share })
         }
         other => Ok(other),
     }
@@ -2850,7 +2856,7 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
                 }
             }
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-            Some(ObjRef::AuroraFile { port, cursor, stat, share, write_slot }) => {
+            Some(ObjRef::AuroraFile { port, part, cursor, stat, share, write_slot }) => {
                 let i = match share {
                     Some(i) => { cell_retain(t, i); i }
                     None => {
@@ -2859,11 +2865,11 @@ pub fn dup(h: Handle, owner: (usize, u32), new_rights: u32) -> Result<Handle, HE
                         i
                     }
                 };
-                Some(ObjRef::AuroraFile { port, cursor, stat, share: Some(i), write_slot })
+                Some(ObjRef::AuroraFile { port, part, cursor, stat, share: Some(i), write_slot })
             }
             #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-            Some(ObjRef::AuroraDir { port, stat, state, .. }) =>
-                Some(ObjRef::AuroraDir { port, stat, state, share: None }),
+            Some(ObjRef::AuroraDir { port, part, stat, state, .. }) =>
+                Some(ObjRef::AuroraDir { port, part, stat, state, share: None }),
             Some(_) => None,
             None => {
                 t.c.no_such += 1;
@@ -3160,7 +3166,8 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
             })
         }
         #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-        Some(ObjRef::AuroraFile { port, cursor, stat, share, .. }) => {
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        Some(ObjRef::AuroraFile { port, part, cursor, stat, share, .. }) => {
             let (cur, cell) = match share {
                 None => (cursor, None),
                 Some(i) => match t.cells[i as usize] {
@@ -3177,7 +3184,7 @@ pub fn begin_read(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
                 gen: e_gen,
                 proc,
                 port,
-                part: None,
+                part,
                 cell,
                 kind: ReadTicketKind::Aurora(cur, cur.revision, pbuf, plen),
             })
@@ -3355,7 +3362,7 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
             })
         }
         #[cfg(feature = "aurorafs-rw")]
-        Some(ObjRef::AuroraFile { port, stat, cursor, .. }) => {
+        Some(ObjRef::AuroraFile { port, part, stat, cursor, .. }) => {
             let n = (stat.path_len as usize).min(AURORA_PATH_BYTES);
             if n == 0 || n != stat.path_len as usize {
                 return Err(HErr::Denied);
@@ -3367,7 +3374,7 @@ pub fn begin_write(h: Handle, owner: (usize, u32)) -> Result<ReadTicket, HErr> {
                 gen: e_gen,
                 proc,
                 port,
-                part: None,
+                part,
                 cell: None,
                 kind: ReadTicketKind::AuroraWrite { port, path: pbuf, path_len: n, pos: cursor.position },
             })

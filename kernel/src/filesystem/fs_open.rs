@@ -17,7 +17,7 @@ use crate::filesystem::vfs_ro::{self, DirState, Entry, NodeError, ReadOnlyFs, Vf
 /// 挂载口。口号与 `tools/aurora.py` 的 `FS_OPEN_PORTS` 各写一份，由 `check-fat32-ports` 对账。
 pub const PORT: u8 = 5;
 
-/// `/` 这一项的**运行期根**（0 = 用 [`PORT`] 的默认值 5）。A3（ADR-131）在起命令解释器
+/// `/` 这一项的**运行期根**（未设置时用 [`PORT`] 的默认值 5）。A3（ADR-131）在起命令解释器
 /// 之前 `set_port(3)` 把 `/` 换到卷A（根目录有 HELLO.ELF）。与 `/w` 无关：可写挂载的表项
 /// 自带口号，不受它影响。
 ///
@@ -28,20 +28,26 @@ pub const PORT: u8 = 5;
 /// `volatile` 把"别优化掉"说清楚了，却把"这块内存有人写"说成了一件需要 `unsafe` 的事。
 /// 换成 `AtomicU8` 之后两条约束都在类型里：写走 `store`、读走 `load`，
 /// 而且它再也不能被 `&mut` 别名。
+///
+/// ADR-895 S3.1：**0 不再当"未设置"哨兵**——引导盘就在 AHCI 口 0 上，`root=PARTUUID`
+/// 把根绑到口 0 的分区时，`set_port(0)` 若被 0 哨兵吞掉，`port()` 会静默回默认口 5，
+/// 分区根在 `rootfstype` 那一步就绑飞（实测 P1 冷启动红）。"未设置"改由独立的
+/// `ROOT_PORT_SET` 标志位表达（与 `ROOT_HAS_PART` 同一手法）。
 static ROOT_PORT: AtomicU8 = AtomicU8::new(0);
+static ROOT_PORT_SET: AtomicU8 = AtomicU8::new(0);
 
 /// 当前 `/` 的根口号。
 #[must_use]
 pub fn port() -> u8 {
     // 唯一写者 `set_port` 在任何用户任务之前跑完，之后整机只读。
-    let p = ROOT_PORT.load(Ordering::Relaxed);
-    if p == 0 { PORT } else { p }
+    if ROOT_PORT_SET.load(Ordering::Relaxed) == 0 { PORT } else { ROOT_PORT.load(Ordering::Relaxed) }
 }
 
 /// 切 `/` 的根（见 [`port`] 的约定）。
 pub fn set_port(p: u8) {
     // 同上——唯一写者、单字节、跑在任何用户任务之前。
     ROOT_PORT.store(p, Ordering::Relaxed);
+    ROOT_PORT_SET.store(1, Ordering::Release);
 }
 
 // ADR-883：运行期根的分区区间（仅当根是某 GPT 分区而非整盘 FAT32 时非 None）。
@@ -110,26 +116,30 @@ fn apply_root_fstype_aurora() -> RootApply {
 #[cfg(feature = "aurorafs-rw")]
 fn apply_root_fstype_aurora() -> RootApply {
     ROOT_AURORA.store(0, Ordering::Release);
-    if root_part().is_some() {
-        crate::log_warn!("rootfstype: AuroraFS GPT 分区根本片未支持（root_part 非空），fail-closed");
-        return fail_closed_root(RootFailReason::NotAuroraFs);
-    }
+    // ADR-895 S3.1：GPT 分区 AuroraFS 根解禁（原 §4.1 fail-closed）。分区根经
+    // PartitionView 在分区内 LBA 探测超级块（复用 ADR-883 分区视图，不改 AuroraFS
+    // 格式）。运行期根的块视图链（resolve 的 m.part → Opened/票/ObjRef 的 part）
+    // 与本函数同片接通，读/写/seek/exec 全按同一区间走。
+    let part = root_part();
     let mut target_port = self::port();
-    // 未显式给 root=（仍是默认 FAT 根口 PORT）时，把根切到 AuroraFS 默认盘 PORT。
-    if target_port == PORT {
+    // 整盘根且未显式 root=（仍是默认 FAT 根口 PORT）：切到 AuroraFS 默认盘。
+    // 分区根（root=PARTUUID 已解析出口与区间）保持已解析的口，不切换。
+    if part.is_none() && target_port == PORT {
         target_port = crate::filesystem::aurorafs::PORT;
     }
-    let ok: Result<bool, ()> = with_block(target_port, None, |b| Ok(crate::filesystem::aurorafs::probe_aurorafs_volume(b)));
+    let ok: Result<bool, ()> = with_block(target_port, part, |b| Ok(crate::filesystem::aurorafs::probe_aurorafs_volume(b)));
     match ok {
         Ok(true) => {
             set_port(target_port);
-            set_root_part(None);
+            set_root_part(part);
             ROOT_AURORA.store(1, Ordering::Release);
-            crate::log_info!("rootfstype: aurora root active port={} (整盘可写根，FAT 根卷不改动)", target_port);
-            RootApply::Applied { port: target_port, part: None, vol_bytes: 0 }
+            crate::log_info!("rootfstype: aurora root active port={} part={:?} (可写根，FAT 根卷不改动)", target_port, part);
+            RootApply::Applied { port: target_port, part, vol_bytes: 0 }
         }
         _ => {
-            crate::log_warn!("rootfstype: port={} 非有效 AuroraFS 卷，fail-closed 不回退 FAT", target_port);
+            // 判据锚点（verify_aurora_root.py R3）：前缀短语与解禁前逐字一致，
+            // 分区信息追加在句尾，不插在短语中间。
+            crate::log_warn!("rootfstype: port={} 非有效 AuroraFS 卷，fail-closed 不回退 FAT（part={:?}）", target_port, part);
             fail_closed_root(RootFailReason::NotAuroraFs)
         }
     }
@@ -176,9 +186,9 @@ pub enum Opened {
     File { port: u8, part: Option<Partition>, cursor: vfs_ro::ReadCursor, stat: Entry },
     Dir { port: u8, part: Option<Partition>, state: DirState, stat: Entry },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-    AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
+    AuroraFile { port: u8, part: Option<Partition>, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-    AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry },
+    AuroraDir { port: u8, part: Option<Partition>, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry },
     /// ADR-890：合成节点只携带路径（ns + 去前缀子路径），节点解析在 capability/sched 层。
     /// storage 不引用内容层 proc_dev（环基线约束，见 ADR-890 §二）；ns 用字面量 0/1，
     /// 与 proc_dev::NS_PROC/NS_DEV 两份声明，ktest 经真实 syscall 对账。
@@ -193,9 +203,9 @@ pub enum OpenedNode {
     File { port: u8, part: Option<Partition>, cursor: vfs_ro::ReadCursor, stat: Entry, node: VfsNode, mgen: u32 },
     Dir { port: u8, part: Option<Partition>, state: DirState, stat: Entry, node: VfsNode, mgen: u32 },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-    AuroraFile { port: u8, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry, mgen: u32 },
+    AuroraFile { port: u8, part: Option<Partition>, cursor: crate::filesystem::aurorafs::AuroraCursor, stat: crate::filesystem::aurorafs::AuroraEntry, mgen: u32 },
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
-    AuroraDir { port: u8, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry, mgen: u32 },
+    AuroraDir { port: u8, part: Option<Partition>, state: crate::filesystem::aurorafs::AuroraDirState, stat: crate::filesystem::aurorafs::AuroraEntry, mgen: u32 },
     /// ADR-890：同 `Opened::Synth`（产品路径）。
     #[cfg(feature = "proc-dev")]
     Synth { ns: u8, sub: [u8; 32], len: u8 },
@@ -719,15 +729,17 @@ pub fn mount() -> Result<ReadOnlyFs<'static>, VfsError> {
 }
 
 /// 在当前运行期 `/` 根块视图（整盘或分区）上执行闭包（供 usage、桌面快照等与 `fs_open` 同一根）。
-/// 纯路径映射：把 VFS 路径映射到 AuroraFS 挂载点的 `(port, 卷内 sub 路径)`。
+/// 纯路径映射：把 VFS 路径映射到 AuroraFS 挂载点的 `(port, part, 卷内 sub 路径)`。
 /// 非 Aurora 挂载点路径返回 `NsError::Unsupported`；长度超 255 返回 `TooLong`。
+/// ADR-895 S3.1：动态 Aurora 挂载可能落在 GPT 分区上，`part` 随挂载项返回
+/// （静态 `/aurora` 整盘挂载为 `None`），ns 操作按同一区间发块 I/O。
 #[cfg(feature = "aurorafs-rw")]
-pub fn aurora_sub_of_vfs_path(path: &[u8]) -> Result<(u8, [u8; 256], usize), crate::filesystem::aurorafs::NsError> {
+pub fn aurora_sub_of_vfs_path(path: &[u8]) -> Result<(u8, Option<Partition>, [u8; 256], usize), crate::filesystem::aurorafs::NsError> {
     use crate::filesystem::aurorafs::NsError;
     if path.is_empty() || path[0] != b'/' {
         return Err(NsError::BadPath);
     }
-    let mut best: Option<(u8, usize)> = None;
+    let mut best: Option<(u8, usize, Option<Partition>)> = None;
     for m in MOUNTS.iter() {
         if m.backend != MountBackend::Aurora {
             continue;
@@ -741,8 +753,8 @@ pub fn aurora_sub_of_vfs_path(path: &[u8]) -> Result<(u8, [u8; 256], usize), cra
             None
         };
         if let Some(plen) = hit {
-            if best.map_or(true, |(_, l)| plen > l) {
-                best = Some((m.port, plen));
+            if best.map_or(true, |(_, l, _)| plen > l) {
+                best = Some((m.port, plen, None));
             }
         }
     }
@@ -764,20 +776,20 @@ pub fn aurora_sub_of_vfs_path(path: &[u8]) -> Result<(u8, [u8; 256], usize), cra
                 None
             };
             if let Some(plen) = hit {
-                if best.map_or(true, |(_, l)| plen > l) {
-                    best = Some((d.port, plen));
+                if best.map_or(true, |(_, l, _)| plen > l) {
+                    best = Some((d.port, plen, d.part));
                 }
             }
         }
     }
-    let Some((port, plen)) = best else { return Err(NsError::Unsupported) };
+    let Some((port, plen, part)) = best else { return Err(NsError::Unsupported) };
     let sub: &[u8] = if path.len() == plen { b"/" } else { &path[plen..] };
     if sub.len() > host_aurorafs::namespace::PATH_CAPACITY {
         return Err(NsError::TooLong);
     }
     let mut out = [0u8; 256];
     out[..sub.len()].copy_from_slice(sub);
-    Ok((port, out, sub.len()))
+    Ok((port, part, out, sub.len()))
 }
 
 /// 命名空间 `*at` 后端统一执行入口（`op_code`：1=mkdir, 2=rename, 3=unlink, 4=truncate）。
@@ -791,18 +803,18 @@ pub fn aurora_ns_vfs_op(
 ) -> Result<u64, crate::filesystem::aurorafs::NsError> {
     use crate::filesystem::aurorafs::{self, NsError};
     let Ok(s1) = core::str::from_utf8(path1) else { return Err(NsError::BadPath) };
-    let (port1, sub1, l1) = aurora_sub_of_vfs_path(path1)?;
+    let (port1, part1, sub1, l1) = aurora_sub_of_vfs_path(path1)?;
     let sub1_str = core::str::from_utf8(&sub1[..l1]).map_err(|_| NsError::BadPath)?;
-    let disk = crate::filesystem::vfs::AhciDisk { port: port1 };
 
     let mut sub2_hold = [0u8; 256];
     let op = match op_code {
         1 => aurorafs::NsOp::Mkdir(sub1_str),
         2 => {
-            let (port2, sub2, l2) = aurora_sub_of_vfs_path(path2).map_err(|e| {
+            let (port2, part2, sub2, l2) = aurora_sub_of_vfs_path(path2).map_err(|e| {
                 if e == NsError::Unsupported { NsError::CrossDevice } else { e }
             })?;
-            if port2 != port1 {
+            // 同一挂载 ⇔ 同一 (port, part)；区间不同就是另一块卷，rename 跨设备拒。
+            if port2 != port1 || part2 != part1 {
                 return Err(NsError::CrossDevice);
             }
             sub2_hold[..l2].copy_from_slice(&sub2[..l2]);
@@ -815,7 +827,8 @@ pub fn aurora_ns_vfs_op(
     };
     let _ = s1;
 
-    let res = super::aurorafs_writebuf::with_txn_lock(|_| aurorafs::ns_apply(&disk, op));
+    // ADR-895 S3.1：分区挂载的 ns 操作在分区内 LBA 发块 I/O（整盘挂载 part=None 不变）。
+    let res = with_block(port1, part1, |b| super::aurorafs_writebuf::with_txn_lock(|_| aurorafs::ns_apply(b, op)));
     match res {
         Ok(v) => {
             // 命名空间变更成功落盘后清除该路径旧脏缓存（防已删/改名/截断的文件被旧脏缓存复活）
@@ -823,7 +836,7 @@ pub fn aurora_ns_vfs_op(
                 1 | 3 | 4 => super::aurorafs_writebuf::drop_entry(port1, sub1_str.as_bytes()),
                 2 => {
                     super::aurorafs_writebuf::drop_entry(port1, &sub1[..l1]);
-                    if let Ok((_p2, sp2, l2)) = aurora_sub_of_vfs_path(path2) {
+                    if let Ok((_p2, _pt2, sp2, l2)) = aurora_sub_of_vfs_path(path2) {
                         super::aurorafs_writebuf::drop_entry(port1, &sp2[..l2]);
                     }
                 }
@@ -889,14 +902,15 @@ pub fn open(path: &str, flags: u64) -> Result<Opened, VfsError> {
     let part = m.part;
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
-        let disk = AhciDisk { port };
-        return match crate::filesystem::aurorafs::open(&disk, port, sub) {
+        // ADR-895 S3.1：Aurora 根可能是 GPT 分区视图（root=PARTUUID）；块视图与 `part`
+        // 一起进入打开结果，后续读/写/seek/exec 全按同一区间走，绝不回退整盘。
+        return with_block(port, part, |b| match crate::filesystem::aurorafs::open(b, port, sub) {
             Ok(crate::filesystem::aurorafs::AuroraOpened::File { cursor, stat }) =>
-                Ok(Opened::AuroraFile { port, cursor, stat }),
+                Ok(Opened::AuroraFile { port, part, cursor, stat }),
             Ok(crate::filesystem::aurorafs::AuroraOpened::Dir { state, stat }) =>
-                Ok(Opened::AuroraDir { port, state, stat }),
+                Ok(Opened::AuroraDir { port, part, state, stat }),
             Err(error) => Err(error),
-        };
+        });
     }
     #[cfg(feature = "proc-dev")]
     if m.backend == MountBackend::Synthetic {
@@ -939,14 +953,15 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
     let part = m.part;
     #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
     if m.backend == MountBackend::Aurora {
-        let disk = AhciDisk { port };
         // **ADR-885：写打开不再写 1 字节占位**。盘上不存在时返回待创建句柄（`inode_lba=0`/`data_lba=0`），
         // 首次 `write` 才把数据写入 `(port, sub)` 共享写缓存；`fsync` 才真正落盘建 inode。
-        return match crate::filesystem::aurorafs::open(&disk, port, sub) {
+        // ADR-895 S3.1：分区根的块视图与 `part` 一起进结果（读/写/exec 同一区间）。
+        let opened = with_block(port, part, |b| crate::filesystem::aurorafs::open(b, port, sub));
+        return match opened {
             Ok(crate::filesystem::aurorafs::AuroraOpened::File { cursor, stat }) =>
-                Ok(OpenedNode::AuroraFile { port, cursor, stat, mgen: m.mgen }),
+                Ok(OpenedNode::AuroraFile { port, part, cursor, stat, mgen: m.mgen }),
             Ok(crate::filesystem::aurorafs::AuroraOpened::Dir { state, stat }) =>
-                Ok(OpenedNode::AuroraDir { port, state, stat, mgen: m.mgen }),
+                Ok(OpenedNode::AuroraDir { port, part, state, stat, mgen: m.mgen }),
             Err(crate::filesystem::vfs_ro::VfsError::NotFound) => {
                 #[cfg(feature = "aurorafs-rw")]
                 if flags == OPEN_WRITE || super::aurorafs_writebuf::has_entry(port, sub.as_bytes()) {
@@ -980,7 +995,7 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
                         }),
                         revision: 0,
                     };
-                    return Ok(OpenedNode::AuroraFile { port, cursor, stat, mgen: m.mgen });
+                    return Ok(OpenedNode::AuroraFile { port, part, cursor, stat, mgen: m.mgen });
                 }
                 crate::log_info!("fs-open: aurora 打开失败 sub={} 不存在", sub);
                 Err(NodeError::Vfs(crate::filesystem::vfs_ro::VfsError::NotFound))
@@ -1245,7 +1260,23 @@ fn scan_volume(sel: &RootSelector, online_ports: &[u8]) -> Result<(u8, Option<Pa
                         hp, part.base, part.last, hex_str, vol_bytes);
                     Ok((hp, Some(part), vol_bytes))
                 }
-                Err(_) => Err(RootFailReason::NotFat32),
+                Err(_) => {
+                    // ADR-895 S3.1：GPT 分区 AuroraFS 根解禁——FAT 探测不中时按 AuroraFS
+                    // 再探（与 Linux 同语义：`root=` 只负责定位分区，后端由 `rootfstype=`
+                    // 决定；只给 `root=` 不给 `rootfstype=aurorafs` 时 FAT 根挂载会可见地失败，
+                    // 绝不静默回退）。`vol_bytes` 记分区区间字节数（AuroraFS 卷没有 BPB 总扇区）。
+                    // 仅 `aurorafs-rw` 档可写根后端存在；其余档维持 NotFat32 失败关闭。
+                    #[cfg(feature = "aurorafs-rw")]
+                    if crate::filesystem::aurorafs::probe_aurorafs_volume(&pv) {
+                        let vol_bytes = part.sectors().saturating_mul(512);
+                        let hexs = crate::filesystem::root_arg::format_partuuid(target);
+                        let hex_str = core::str::from_utf8(&hexs).unwrap_or("?");
+                        crate::log_info!("root-resolve: ok kind=PARTUUID aurorafs port={} base={} last={} partuuid={} vol_bytes={}",
+                            hp, part.base, part.last, hex_str, vol_bytes);
+                        return Ok((hp, Some(part), vol_bytes));
+                    }
+                    Err(RootFailReason::NotFat32)
+                }
             }
         }
         RootSelector::FatVolId(want) => {

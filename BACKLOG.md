@@ -44377,3 +44377,9 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
 - **既有欠账暴露（归因闭合，未改）**：① mmap-file 单档 t_proc_kill HANG（44297 同点，链接序触发）；② 组合档 t_timer_ticks_recur 布局性抖动（三步隔离实验排除本片语义）。
 - **S2.5c 端到端阻塞（如实登记）**：真实 musl hello_dyn spawn_dyn 峰值约 38 项资源 > MAX_OWNED=24（-6）；直接抬 48 撑爆 mod.rs:3421 discard_asmaps 按 MAX_OWNED 开的栈数组（#DF，AGENTS 栈纪律），adopt_asmaps 同形。须先把全容量临时栈袋改分批锁外 Drop（或堆化/转移子进程袋）再抬容量——sched 语义变更，**另立子 ADR**。已验证里程碑：121 readback_ok=true、子进程无 #GP/#PF 跑到 ld.so 晚期、RELRO 兜底生效。
 - **未验证**：完整 129 行判定链留合并态重验；Miri/fuzz、真机、VMware 未跑。AOCI：mm.rs 已变动但 MCP 工具不在本会话工具表，索引未更新。
+
+## ADR-895 S3.1：GPT 分区 AuroraFS 根解禁＋ESP 硬盘冷启动（2026-12-29）
+
+- **交付与验证**：见 ADR-895 §六。scan_volume PartUuid 分支 AuroraFS 回退探测（rw 档）；`part` 贯穿 Aurora 对象链（Opened/OpenedNode/ObjRef/读写目录 seek 票/exec 门/PID1 装载）；口 0 哨兵修复（ROOT_PORT_SET 独立标志位）；t_aurorafs_exec_elf 根视图适配；ns 路径带区间（rename 同 (口,区间) 判据）。宿主 `tools/aurora_install_esp.py`（写表/读表双仪器）。实测：冷启动 P1/N1/N2＋SELF-MUT 全绿；aurorafs-rw 默认档全套 PASS(33)；整盘 Aurora 根失败集与解禁前 stash 基线逐项一致（A/B 对照）；四档构建净；变异 M1（scan 死假）/M2（exec 无视 part）单独精确证红、M3（口 0 哨兵）首轮实测红留档。
+- **既有欠账暴露（归因闭合，未改）**：① Aurora 根全套接近 1MiB 卷容量边界偶发白名单外红——一次 `t_aurorafs_exec_elf` OutOfBlocks（605 扇区 BusyBox 挤不过整轮根写）、一次 `t_signal_roundtrip`（时序型）；同一场景 stash A/B 失败集一致证与 S3.1 无关，各自重跑均绿；根因是 mkfs 卷 2048 块对「根路径全部写入落在同一卷」的整轮组合余量不足，S3.2 安装器做真 mkfs 时应把根卷容量作为可配项一并裁决。② `w_port()` 同型「0 当未设置哨兵」缺陷：`w=` 指到 AHCI 口 0 会静默回默认口 4——S3.1 修了 `port()` 侧，w 侧留待另片（KNOWN-LIMITATIONS §4.1 已注）。
+- **未验证**：aurorafs-ro 档分区根（回退探测按裁决仅在 rw 档，ro 档维持 NotFat32 失败关闭，未单跑 ro 档冷启动）；完整 129 行判定链留合并态重验；真机/VMware 安装盘未跑。AOCI：MCP 工具不在本会话工具表，索引未更新。
