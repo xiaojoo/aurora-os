@@ -372,6 +372,12 @@ fn t_fb_map_wc() -> bool {
         }
     };
     let (_, _, _, ours) = f.addrs();
+    if ours == 0 {
+        // ADR-908：GPU 独占（virtio-gpu + Limine 无帧缓冲）时 Frame 是逻辑帧缓冲，
+        // 没有 MMIO 窗口，WC 页表映射这一格不适用。
+        crate::log_info!("fbmap: GPU 逻辑帧缓冲无 MMIO 窗口（不适用）⇒ true");
+        return true;
+    }
     let leaf = match crate::mm::leaf_value(ours) {
         Some(v) => v,
         None => {
@@ -1036,6 +1042,8 @@ ktest!(KT_KBD_INJECT, t_kbd_inject);
 
 /// ADR-239：图形设备层字节部分的判据。
 mod gpu;
+#[cfg(feature = "virtio-gpu")]
+mod virtio_gpu;
 
 
 /// **`Term::clear()` 必须覆盖整屏**（2026-12-05，用户截图驱动）。

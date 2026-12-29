@@ -206,6 +206,14 @@ pub fn present_rects(
         }
         i += 1;
     }
+    // **ADR-908**：统一输出后端——GPU 就绪时直接按脏矩形把表面像素送
+    // `TRANSFER_TO_HOST_2D + RESOURCE_FLUSH`，不先落到 Frame BACK 再整行搬。
+    let gpu_moved = try_present_rects_gpu(surface_slot, surface_gen, &info, rects);
+    if let Some(moved) = gpu_moved {
+        PRESENTS.fetch_add(1, Ordering::Relaxed);
+        PRESENT_BYTES.fetch_add(moved, Ordering::Relaxed);
+        return Ok(moved);
+    }
     let f = match Frame::init() {
         Ok(f) => f,
         Err(_) => return Err(PresentError::NoFramebuffer),
@@ -258,6 +266,47 @@ pub fn present_rects(
     Ok(moved)
 }
 
+
+/// ADR-908：尝试经 GPU 直接上屏；未走 GPU 或设备失败返回 `None`，调用方回退 Frame 路径。
+#[cfg(feature = "framebuffer")]
+fn try_present_rects_gpu(
+    slot: u16,
+    gen: u32,
+    info: &crate::display::surface::SurfaceInfo,
+    rects: &[DirtyRect],
+) -> Option<u64> {
+    if !crate::display::output::use_gpu() {
+        return None;
+    }
+    let mut moved = 0u64;
+    let mut k = 0usize;
+    while k < rects.len() {
+        let r = match rects.get(k) {
+            Some(r) => *r,
+            None => break,
+        };
+        let cw = r.w.min(info.width.saturating_sub(r.x));
+        let ch = r.h.min(info.height.saturating_sub(r.y));
+        if cw == 0 || ch == 0 {
+            k += 1;
+            continue;
+        }
+        let ok = crate::display::output::gpu_present_rect(
+            r.x,
+            r.y,
+            cw,
+            ch,
+            |x, y| surface_pixel(slot, gen, x, y).unwrap_or(0xFF00_0000),
+        )
+        .is_ok();
+        if !ok {
+            return None;
+        }
+        moved += u64::from(cw) * u64::from(ch) * 4;
+        k += 1;
+    }
+    Some(moved)
+}
 
 /// **测试用**：把表面的整块填成 `rgb`，再 `present` 全屏一个矩形。
 ///

@@ -180,7 +180,7 @@ fn cfg_dword(dev: &Dev, at: u32) -> u32 {
 /// 走能力链，收齐 virtio 的 vendor capability。
 /// `cap_next` 必须在 0x3C 之内（配置空间头部之后）且不与已访问过的地址重复，
 /// 否则判 `CapLoop`——链表坏掉时安静地少收几条是最糟的结果。
-fn read_caps(dev: &Dev) -> Result<(u8, [Cap; 8]), VirtioError> {
+pub(crate) fn read_caps(dev: &Dev) -> Result<(u8, [Cap; 8]), VirtioError> {
     let mut caps = [Cap { cfg_type: 0, bar: 0, offset: 0, length: 0, notify_mult: 0 }; 8];
     let mut n = 0usize;
     let mut ptr = cfg_byte(dev, PCI_CAP_LIST_PTR);
@@ -221,7 +221,7 @@ fn read_caps(dev: &Dev) -> Result<(u8, [Cap; 8]), VirtioError> {
     Ok((n as u8, caps))
 }
 
-fn find_cap(caps: &[Cap; 8], n: u8, cfg_type: u8) -> Option<Cap> {
+pub(crate) fn find_cap(caps: &[Cap; 8], n: u8, cfg_type: u8) -> Option<Cap> {
     caps[..usize::from(n)].iter().copied().find(|c| c.cfg_type == cfg_type)
 }
 
@@ -832,7 +832,7 @@ pub fn status_at(i: usize) -> Option<(u16, u64, usize, u32, Option<bool>, u16)> 
 }
 
 /// 有界轮询一个 u16 读数直到它满足条件。TSC 计时，不依赖中断（这条路径可能在 IF=0 下跑）。
-pub(super) fn wait_u16<F: Fn(u16) -> bool>(read: impl Fn() -> Result<u16, DriverError>, want: F, ms: u64) -> Option<u16> {
+pub(crate) fn wait_u16<F: Fn(u16) -> bool>(read: impl Fn() -> Result<u16, DriverError>, want: F, ms: u64) -> Option<u16> {
     let t0 = crate::tsc::now();
     let budget = crate::clock::hz().map_or(ms * 4_000_000, |hz| hz * ms / 1000);
     loop {

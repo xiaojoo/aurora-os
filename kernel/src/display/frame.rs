@@ -23,7 +23,7 @@
 
 use alloc::vec::Vec;
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 use crate::hw::{self, MmioWindow};
 use crate::limine::{self, FbInfo};
@@ -71,7 +71,7 @@ pub struct Frame {
     /// **ADR-526 / ADR-760 第十一片**：显存的已映射窗口（不再持有 `MmioRegion`）。
     /// 原来这里是 `base: u64` + `region_len: usize` 两个字段，对齐与越界各抄一遍；
     /// 现在窗口自带检查，本文件不再出现裸指针。
-    win: MmioWindow,
+    win: Option<MmioWindow>,
     info: FbInfo,
     /// memmap 里那段物理区间，映射的就是它
     pa: u64,
@@ -95,9 +95,13 @@ pub struct Frame {
 /// 本文件 put/put_raw/get/present/enable，调用方保证同一时刻只有一个活终端在画。
 static BACK: [AtomicU32; BACK_MAX] = [const { AtomicU32::new(0) }; BACK_MAX];
 const BACK_MAX: usize = 1280 * 800;
-/// S9o：行级脏标记。present 只搬**改过的行**，不再整帧 4MB——QEMU 软件 MMIO 下整帧搬
-/// 是点击卡顿的主因（每 tick 全帧 copy）。指针/输入行只脏十几行，开销降一个量级。
-static ROW_DIRTY: [AtomicBool; 800] = [const { AtomicBool::new(false) }; 800];
+/// S9o / ADR-908：**精确到行内 x 范围**的脏跟踪。
+///
+/// 每行记录 `[x0, x1)`（`x0 == u16::MAX` 表示该行不脏）；`DIRTY_LO/HI` 仍只做行包络，
+/// 用来跳过整段干净行。软件输出按行内范围写 MMIO；GPU 输出按同一范围发
+/// `TRANSFER_TO_HOST_2D + RESOURCE_FLUSH`，不再把整行 1280 像素都搬一遍。
+static ROW_X0: [AtomicU16; 800] = [const { AtomicU16::new(u16::MAX) }; 800];
+static ROW_X1: [AtomicU16; 800] = [const { AtomicU16::new(0) }; 800];
 /// **ADR-525：脏行范围 —— `present()` 只扫这一段。**
 ///
 /// 实测（ADR-524）：旧版 `present()` 遍历全屏 800 行，即使只改 1 行也要 18.7 ms。
@@ -151,7 +155,51 @@ fn ensure_scan() -> Option<crate::display::ramfb::ScanBuffer> {
 impl Frame {
     /// 取启动信息、校验几何、映射窗口。任何一步不成立都**返回错误**，不"先画了再说"。
     pub fn init() -> Result<Self, FrameError> {
-        let info = limine::framebuffer().ok_or(FrameError::NotProvided)?;
+        // ADR-908：`-vga none -device virtio-gpu-pci` 下 Limine 没有帧缓冲；
+        // 此时用 GPU 自报模式构造“逻辑帧缓冲”（无 MMIO 窗口，像素只进 BACK，
+        // 由 `present()` 经 `display::output` 送 GPU）。默认档无此特性，行为不变。
+        let limine_info = limine::framebuffer();
+        let mut virtual_gpu = false;
+        let info = match limine_info {
+            Some(i) => i,
+            None => {
+                #[cfg(feature = "virtio-gpu")]
+                {
+                    let gi = crate::driver::virtio_gpu::init().map_err(|_| FrameError::NotProvided)?;
+                    virtual_gpu = true;
+                    limine::FbInfo {
+                        count: 0,
+                        limine_address: 0,
+                        width: u64::from(gi.screen_w),
+                        height: u64::from(gi.screen_h),
+                        pitch: u64::from(gi.screen_w) * 4,
+                        bpp: 32,
+                        memory_model: MEMORY_MODEL_RGB,
+                        masks: [(8, 16), (8, 8), (8, 0)],
+                    }
+                }
+                #[cfg(not(feature = "virtio-gpu"))]
+                {
+                    return Err(FrameError::NotProvided);
+                }
+            }
+        };
+        if virtual_gpu {
+            if info.width == 0 || info.height == 0 || (info.width * info.height) as usize > BACK_MAX {
+                return Err(FrameError::BadGeometry { need: 0, have: 0, pitch: info.pitch, height: info.height });
+            }
+            return Ok(Self {
+                win: None,
+                info,
+                pa: 0,
+                len: 0,
+                limine_is_hhdm: false,
+                limine_is_ours: false,
+                limine_mapped_in_ours: false,
+                db: false,
+                dirty: core::cell::Cell::new(false),
+            });
+        }
         let (limine_pa, limine_len) = limine::framebuffer_memmap().ok_or(FrameError::NotProvided)?;
         // **ADR-364**：优先用我们自己注册的 `ramfb` 扫描缓冲。
         //
@@ -199,7 +247,7 @@ impl Frame {
         // **不 deref 那个地址去"试试看"**：§236 记过顺着叶子 deref 把内核打挂的现场
         // （run-943，cr2 落在 RAM 之外）。问页表要答案，不要问硬件。
         let limine_mapped_in_ours = crate::mm::is_mapped(info.limine_address);
-        Ok(Self { win, info, pa, len, limine_is_hhdm, limine_is_ours, limine_mapped_in_ours, db: false, dirty: core::cell::Cell::new(false) })
+        Ok(Self { win: Some(win), info, pa, len, limine_is_hhdm, limine_is_ours, limine_mapped_in_ours, db: false, dirty: core::cell::Cell::new(false) })
     }
 
     /// 几何装得下 back buffer 吗（**只读**，不真的开）。
@@ -218,11 +266,90 @@ impl Frame {
         }
         self.db = true;
         self.dirty.set(true);
-        ROW_DIRTY.iter().for_each(|d| d.store(true, Ordering::Relaxed));
+        let w = self.info.width.min(u16::MAX as u64) as u16;
+        ROW_X0.iter().for_each(|d| d.store(0, Ordering::Relaxed));
+        ROW_X1.iter().for_each(|d| d.store(w, Ordering::Relaxed));
         // **ADR-525**：全屏标脏 ⇒ 范围也要是全屏。
         DIRTY_LO.store(0, Ordering::Relaxed);
         DIRTY_HI.store(799, Ordering::Relaxed);
         true
+    }
+
+    /// 当前打包像素 → 24 位 RGB（`0x00RRGGBB`），供 GPU 的 `0xAARRGGBB` 输出转换。
+    fn rgb24_from_packed(&self, packed: u32) -> u32 {
+        let mut rgb = 0u32;
+        let mut i = 0usize;
+        while i < 3 {
+            let (size, shift) = self.info.masks[i];
+            if size > 0 && shift < 32 {
+                let bits = u32::from(size).min(31);
+                let mask = (1u32 << bits) - 1;
+                let c = (packed >> shift) & mask;
+                let c8 = if bits >= 8 { c >> (bits - 8) } else { c << (8 - bits) };
+                rgb |= (c8 & 0xFF) << (16 - i * 8);
+            }
+            i += 1;
+        }
+        rgb
+    }
+
+    /// 软件输出：只把 `[x0, x1)` 这段写进 MMIO 显存（32bpp 走批量写，24/16bpp 逐像素）。
+    fn write_row_range(&self, y: usize, x0: usize, x1: usize) {
+        if x1 <= x0 {
+            return;
+        }
+        let w = self.info.width as usize;
+        let x1 = x1.min(w);
+        if x0 >= x1 {
+            return;
+        }
+        if self.info.bpp == 32 {
+            let off = y * self.info.pitch as usize + x0 * 4;
+            let base = y * w + x0;
+            let len = x1 - x0;
+            if let Some(win) = &self.win {
+            let _ = win.write_each(off, len, |i| BACK[base + i].load(Ordering::Relaxed));
+        }
+        } else {
+            let bytes_pp = u64::from(self.info.bpp / 8);
+            let base = y as u64 * self.info.pitch;
+            let mut x = x0;
+            while x < x1 {
+                let _ = self.write_pixel(
+                    (base + x as u64 * bytes_pp) as usize,
+                    BACK[y * w + x].load(Ordering::Relaxed),
+                );
+                x += 1;
+            }
+        }
+    }
+
+    /// 把 `[x0, x1)` 转成 `0xAARRGGBB` 交 GPU 上屏；失败返回 false（调用方回退软件行写）。
+    fn gpu_row_range(&self, y: usize, x0: usize, x1: usize) -> bool {
+        let w = self.info.width as usize;
+        let x1 = x1.min(w);
+        if x0 >= x1 {
+            return true;
+        }
+        crate::display::output::gpu_present_rect(
+            x0 as u32,
+            y as u32,
+            (x1 - x0) as u32,
+            1,
+            |x, yy| {
+                let yi = yy as usize;
+                let xi = x as usize;
+                let idx = yi * w + xi;
+                let p = BACK.get(idx).map(|a| a.load(Ordering::Relaxed)).unwrap_or(0);
+                0xFF00_0000 | self.rgb24_from_packed(p)
+            },
+        )
+        .is_ok()
+    }
+
+    fn clear_row(y: usize) {
+        ROW_X0[y].store(u16::MAX, Ordering::Relaxed);
+        ROW_X1[y].store(0, Ordering::Relaxed);
     }
 
     /// S9k/S9o：把 back buffer 上屏，**只搬脏行**。idle 不搬；指针/输入行只脏十几行，
@@ -231,7 +358,6 @@ impl Frame {
         if !self.db || !self.dirty.get() {
             return;
         }
-        let w = self.info.width as usize;
         // **ADR-525：只扫脏行范围，而不是全屏 800 行。**
         //
         // 实测（ADR-524）：旧版即使只改 1 行也要 18.7 ms，
@@ -245,26 +371,18 @@ impl Frame {
             self.dirty.set(false);
             return;
         }
+        let gpu = crate::display::output::use_gpu();
+        let h = self.info.height as usize;
         let mut y = lo;
-        while y <= hi && y < self.info.height as usize {
-            if ROW_DIRTY[y].load(Ordering::Relaxed) {
-                let row = &BACK[y * w..(y + 1) * w];
-                if self.info.bpp == 32 {
-                    // 快路径：整行一次搬（32bpp 的像素值就是 `u32`，与 BACK 同宽）。
-                    self.write_row(y * self.info.pitch as usize, row);
-                } else {
-                    // 24/16bpp：逐像素写。**必须分档**——`write_slice` 会把 32 位字
-                    // 写进窄像素的显存，每行错位且不报错（比拒绝更
-                    // 糟）。
-                    // 慢一个量级，但这两档在真机上罕见，正确性优先。
-                    let bytes_pp = u64::from(self.info.bpp / 8);
-                    let base = y as u64 * self.info.pitch;
-                    for (x, px) in row.iter().enumerate() {
-                        let _ = self.write_pixel((base + x as u64 * bytes_pp) as usize,
-                                                 px.load(Ordering::Relaxed));
-                    }
+        while y <= hi && y < h {
+            let x0 = ROW_X0[y].load(Ordering::Relaxed);
+            let x1 = ROW_X1[y].load(Ordering::Relaxed);
+            if x0 != u16::MAX && x1 > x0 {
+                // BR_ADR908：GPU 命令失败不死锁——该行回退软件 MMIO 行写。
+                if !(gpu && self.gpu_row_range(y, x0 as usize, x1 as usize)) {
+                    self.write_row_range(y, x0 as usize, x1 as usize);
                 }
-                ROW_DIRTY[y].store(false, Ordering::Relaxed);
+                Self::clear_row(y);
             }
             y += 1;
         }
@@ -275,25 +393,19 @@ impl Frame {
         DIRTY_HI.store(0, Ordering::Relaxed);
         self.dirty.set(false);
     }
-    /// **ADR-525**：标一行为脏，并扩展脏行范围。
+    /// **ADR-525 / ADR-908**：标一个像素为脏（只扩展该行的 x 范围与行包络）。
     #[inline]
-    fn mark_row(y: usize) {
-        if y >= 800 {
+    fn mark_pixel(y: usize, x: usize) {
+        if y >= 800 || x >= u16::MAX as usize {
             return;
         }
-        // **修一个从 ADR-525 起就存在的真 bug**：这里原本是 `Self::mark_row(y)`——
-        // 调自己，不是 `ROW_DIRTY[y] = true`。它只会在 `db == true` 的路径上被执行
-        // （启动图案与像素对账用例都不开双缓冲），所以之前的判据一直没碰到它；
-        // 活终端一开双缓冲画第一个像素就会无限递归。改成真正的标脏。
-        ROW_DIRTY[y].store(true, Ordering::Relaxed);
+        ROW_X0[y].fetch_min(x as u16, Ordering::Relaxed);
+        ROW_X1[y].fetch_max((x + 1) as u16, Ordering::Relaxed);
         DIRTY_LO.fetch_min(y, Ordering::Relaxed);
         DIRTY_HI.fetch_max(y, Ordering::Relaxed);
     }
-    /// **ADR-526 / ADR-760 第十一片**：把一行写到显存基址的给定偏移。
-    ///
-    /// 第十一片起这里只做一件事：把 `&[AtomicU32]` 现取成值交给
-    /// `MmioWindow::write_each`——对齐、越界、volatile 写全在那边（`bus/hw.rs`）。
-    /// 原来本文件自己抄了六份 accessor 加一份行写，现在一处不剩。
+    /// **ADR-908**：旧的整行写入口已由 `write_row_range` 取代（保留注释说明来路）。
+    #[allow(dead_code)]
     fn write_row(&self, off: usize, src: &[AtomicU32]) {
         // 32bpp 行快路径：整行交给 `MmioWindow::write_each` 做带检查的 volatile 写。
         // 旧版逐像素写慢，是因为显存是 **UC-**（每次写都直达设备）；现在帧缓冲映射为
@@ -301,9 +413,8 @@ impl Frame {
         // 突发写，不再需要先抄到 1 KiB 栈缓冲再 memcpy 的中间层（那层在 4 MB 整屏上
         // 多走两遍内存，VMware 的 SVGA VRAM 上仍会拖到扫描端看到灰底半更新帧）。
         // 异常 pitch（非 4 字节对齐）与越界仍由 `write_each` 的检查拒绝，行为与旧版一致。
-        let _ = self
-            .win
-            .write_each(off, src.len(), |i| src[i].load(Ordering::Relaxed));
+        let Some(win) = &self.win else { return; };
+        let _ = win.write_each(off, src.len(), |i| src[i].load(Ordering::Relaxed));
     }
     #[inline]
     fn back_idx(&self, x: u64, y: u64) -> usize {
@@ -316,7 +427,7 @@ impl Frame {
 
     /// (物理基址, memmap 长度, Limine 给的原样地址, 我们的窗口基址)——日志与对账都要用。
     pub fn addrs(&self) -> (u64, u64, u64, u64) {
-        (self.pa, self.len, self.info.limine_address, self.win.base())
+        (self.pa, self.len, self.info.limine_address, self.win.map_or(0, |w| w.base()))
     }
 
     /// Limine 地址与两种"应该等于"的关系读数。
@@ -369,9 +480,9 @@ impl Frame {
         // 2026-12-06 实测：这个 bug 让 `put`/`get` 用同一个错偏移，于是**两边同时错、自洽**，
         // 内核自测全绿，而宿主机从 QMP 拍到的四个采样点全是黑的（ADR-358）。
         let off = (y * self.info.pitch + x * u64::from(self.info.bpp / 8)) as usize;
-        if self.db {
+        if self.db || self.win.is_none() {
             BACK[self.back_idx(x, y)].store(self.pack(rgb), Ordering::Relaxed);
-            Self::mark_row(y as usize);
+            Self::mark_pixel(y as usize, x as usize);
             self.dirty.set(true);
             return Ok(());
         }
@@ -385,9 +496,9 @@ impl Frame {
         if x >= self.info.width || y >= self.info.height {
             return Err(FrameError::OutOfBounds { x, y, width: self.info.width, height: self.info.height });
         }
-        if self.db {
+        if self.db || self.win.is_none() {
             BACK[self.back_idx(x, y)].store(packed, Ordering::Relaxed);
-            Self::mark_row(y as usize);
+            Self::mark_pixel(y as usize, x as usize);
             self.dirty.set(true);
             return Ok(());
         }
@@ -404,13 +515,14 @@ impl Frame {
     #[inline]
     fn write_pixel(&self, off: usize, packed: u32) -> Result<(), FrameError> {
         match self.info.bpp {
-            32 => self.win.write32(off, packed).map_err(FrameError::Map),
+            32 => self.win.as_ref().ok_or(FrameError::NotProvided)?.write32(off, packed).map_err(FrameError::Map),
             24 => {
-                self.win.write8(off, packed as u8).map_err(FrameError::Map)?;
-                self.win.write8(off + 1, (packed >> 8) as u8).map_err(FrameError::Map)?;
-                self.win.write8(off + 2, (packed >> 16) as u8).map_err(FrameError::Map)
+                let win = self.win.as_ref().ok_or(FrameError::NotProvided)?;
+                win.write8(off, packed as u8).map_err(FrameError::Map)?;
+                win.write8(off + 1, (packed >> 8) as u8).map_err(FrameError::Map)?;
+                win.write8(off + 2, (packed >> 16) as u8).map_err(FrameError::Map)
             }
-            16 => self.win.write16(off, packed as u16).map_err(FrameError::Map),
+            16 => self.win.as_ref().ok_or(FrameError::NotProvided)?.write16(off, packed as u16).map_err(FrameError::Map),
             // 进不来：`init()` 已经用 `SUPPORTED_BPPS` 挡过了。留一条显式的
             // 失败而不是 `unreachable!()`——后者在 no_std 里会变成 panic 路径。
             _ => Err(FrameError::UnsupportedMode {
@@ -482,9 +594,12 @@ impl Frame {
         if self.db {
             return Ok(BACK[self.back_idx(x, y)].load(Ordering::Relaxed));
         }
+        if self.win.is_none() {
+            return Ok(BACK[self.back_idx(x, y)].load(Ordering::Relaxed));
+        }
         // WC 映射下读回前先冲写合并缓冲，否则可能读到尚未落显存的旧像素。
         core::sync::atomic::fence(Ordering::SeqCst);
-        self.win.read32(off).map_err(FrameError::Map)
+        self.win.as_ref().ok_or(FrameError::NotProvided)?.read32(off).map_err(FrameError::Map)
     }
 
     /// 直接读**真实显存**，绕过 back buffer。
@@ -498,16 +613,19 @@ impl Frame {
             return Err(FrameError::OutOfBounds { x, y, width: self.info.width, height: self.info.height });
         }
         let off = (y * self.info.pitch + x * u64::from(self.info.bpp / 8)) as usize;
+        let Some(win) = self.win.as_ref() else {
+            return Ok(BACK[self.back_idx(x, y)].load(Ordering::Relaxed));
+        };
         core::sync::atomic::fence(Ordering::SeqCst);
         match self.info.bpp {
-            32 => self.win.read32(off).map_err(FrameError::Map),
+            32 => win.read32(off).map_err(FrameError::Map),
             24 => {
-                let b0 = self.win.read8(off).map_err(FrameError::Map)?;
-                let b1 = self.win.read8(off + 1).map_err(FrameError::Map)?;
-                let b2 = self.win.read8(off + 2).map_err(FrameError::Map)?;
+                let b0 = win.read8(off).map_err(FrameError::Map)?;
+                let b1 = win.read8(off + 1).map_err(FrameError::Map)?;
+                let b2 = win.read8(off + 2).map_err(FrameError::Map)?;
                 Ok(u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16))
             }
-            16 => self.win.read16(off).map(u32::from).map_err(FrameError::Map),
+            16 => win.read16(off).map(u32::from).map_err(FrameError::Map),
             _ => Err(FrameError::UnsupportedMode { bpp: self.info.bpp, memory_model: self.info.memory_model }),
         }
     }

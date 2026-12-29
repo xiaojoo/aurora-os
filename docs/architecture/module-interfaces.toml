@@ -956,8 +956,17 @@ status = "已落地"
 module_id = "display"
 owner = "display"
 layer = "hal"
-source_modules = ["display/frame", "display/fbcon", "display/surface", "display/submit", "display/ramfb"]
+source_modules = ["display/frame", "display/fbcon", "display/surface", "display/submit", "display/ramfb", "display/output"]
 public_api = [
+  "output::active_kind",
+  "output::use_gpu",
+  "output::geometry",
+  "output::gpu_present_rect",
+  "output::hardware_cursor_active",
+  "output::cursor_update",
+  "output::cursor_hide",
+  "output::sync_mouse_bounds",
+  "output::OutputKind",
   "fbcon::BAND_ROWS",
   "fbcon::drain_and_draw",
   "fbcon::hit_test",
@@ -1068,7 +1077,7 @@ public_api = [
   "fbcon::Chrome",
 ]
 allowed_callers = ["integration", "sched", "capability"]
-dependencies = ["boot", "diagnostics", "memory", "pci", "sync", "driver"]
+dependencies = ["boot", "diagnostics", "memory", "pci", "sync", "driver", "input"]
 forbidden_dependencies = ["storage", "capability"]
 known_violations = []
 context = ["BOOT", "KERNEL"]
@@ -1204,7 +1213,7 @@ unsafe_scope = ["network/arp_table:U4"]  # 2026-12-14（ADR-760 第九片）：s
 module_id = "driver"
 owner = "driver"
 layer = "hal"
-source_modules = ["driver", "driver/ahci", "driver/ahci_geom", "driver/virtio", "driver/nvme", "driver/xhci", "driver/fw_cfg"]
+source_modules = ["driver", "driver/ahci", "driver/ahci_geom", "driver/virtio", "driver/virtio_gpu", "driver/virtio_gpu/cursor", "driver/virtio_gpu/gpu_proto", "driver/virtio_gpu/gpu_res", "driver/virtio_gpu/transport", "driver/nvme", "driver/xhci", "driver/fw_cfg"]
 public_api = [
   "driver::DriverCtx", "driver::DmaHandle", "driver::DriverError", "driver::IrqHandle",
   "driver::MmioHandle", 
@@ -1244,7 +1253,20 @@ public_api = [
   "xhci::TRB_RING_SIZE",
   "xhci::setup_event_ring", "xhci::EventRingReading", "xhci::EventRingError",
   "xhci::build_erst_entry", "xhci::parse_erst_entry", "xhci::ERST_ENTRY_BYTES",
-  "xhci::run_device", "xhci::RunReading", "xhci::RunError", "ahci::online_running_ports",]
+  "xhci::run_device", "xhci::RunReading", "xhci::RunError", "ahci::online_running_ports",
+  # ADR-905～908：virtio-gpu 2D 驱动（复用 virtio capability 只读解析）
+  "virtio::find_cap", "virtio::read_caps", "virtio::wait_u16", "virtio::MOD_VIRTIO",
+  "virtio_gpu::init", "gpu_res::ensure_primary", "gpu_res::present_rect_with", "gpu_res::PrimaryInfo",
+  "transport::Link", "transport::Queue", "transport::control_cmd", "transport::find_gpu", "transport::start",
+  "cursor::CursorStats", "cursor::ensure_cursor", "cursor::move_cursor", "cursor::hide_cursor", "cursor::stats",
+  "gpu_proto::DISPLAY_INFO_BYTES", "gpu_proto::FORMAT_B8G8R8A8_UNORM", "gpu_proto::HDR_BYTES",
+  "gpu_proto::MAX_PMODES", "gpu_proto::REQ_LIMIT", "gpu_proto::RESP_LIMIT", "gpu_proto::RESP_OFF",
+  "gpu_proto::RESP_OK_DISPLAY_INFO", "gpu_proto::RESP_OK_NODATA", "gpu_proto::SMALL_REQ",
+  "gpu_proto::PMode", "gpu_proto::Rect", "gpu_proto::clip_rect", "gpu_proto::get_display_info",
+  "gpu_proto::parse_display_info", "gpu_proto::resource_attach_backing", "gpu_proto::resource_create_2d",
+  "gpu_proto::resource_detach_backing", "gpu_proto::resource_flush", "gpu_proto::resp_type",
+  "gpu_proto::selftest", "gpu_proto::set_scanout", "gpu_proto::transfer_to_host_2d",
+  "gpu_proto::move_cursor", "gpu_proto::update_cursor",]
 allowed_callers = ["diagnostics", "integration", "sched", "storage", "network", "display"]
 dependencies = [
   "sync","arch", "boot", "instructions", "irq", "memory", "network", "pci", "time", "once"]  # 2026-12-18 修复㉕：msix 旗子等待的周期读数走环外叶模块（ADR-079 补记六）
@@ -1484,6 +1506,7 @@ public_api = [
   "mouse::pointer_speed_permille",
   "mouse::set_primary_button_left",
   "mouse::primary_button_left",
+  "mouse::set_bounds",
   "kbd::stats",
   "kbd::take_ui_key",
   "kbd::set_ui_capture",
@@ -1493,7 +1516,7 @@ public_api = [
   "input_event::KIND_MOVE",
   "input_event::KIND_CLICK",
 ]
-allowed_callers = ["integration", "sched"]
+allowed_callers = ["integration", "sched", "display"]
 dependencies = ["arch", "diagnostics", "irq", "memory", "pci", "sysctl"]
 forbidden_dependencies = ["storage", "capability"]
 known_violations = []
@@ -1837,7 +1860,7 @@ known_scc = [
 
 [baseline.ring_edge_sites]
   "time->sync" = 4
-  "driver->sync" = 9
+  "driver->sync" = 12  # ADR-908：virtio_gpu 控制锁 RANK_GROW/OpenSpinLock 三处引用，9→12
 "driver->network" = 2
   "network->sync" = 5
   "network->driver" = 12
@@ -1859,8 +1882,8 @@ known_scc = [
 "driver->arch" = 56
 "driver->boot" = 1
 "driver->irq" = 19
-"driver->memory" = 39  # ADR-882：ahci.rs 几何校验移除 mm::PAGE 引用，棘轮收紧 40→39
-"driver->pci" = 35
+"driver->memory" = 42  # ADR-882：ahci.rs 几何校验移除 mm::PAGE 引用，棘轮收紧 40→39；ADR-908：virtio_gpu/resource/transport 三处 mm::PAGE/ModuleId 引用，39→42
+"driver->pci" = 38  # ADR-908：virtio_gpu/transport 与 driver 入口新增三处 pci 引用，35→38
 "driver->time" = 22
   # ADR-791：+2（e1000 `bind` 记 obtained_us、`info()` 每次读实时 link 并算租约 age）。
 "irq->arch" = 29

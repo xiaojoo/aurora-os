@@ -273,6 +273,83 @@ def synthetic_bus():
     }
 
 
+def read_ppm(path):
+    """读 P6 PPM，返回 `(w, h, rgb_bytes)`；失败返回错误字符串。"""
+    try:
+        raw = pathlib.Path(path).read_bytes()
+    except OSError as e:
+        return f"读不到 {path}: {e!r}"
+    if not raw.startswith(b"P6"):
+        return f"不是 P6 PPM（头 {raw[:8]!r}）"
+    i = 2
+    toks = []
+    while len(toks) < 3 and i < len(raw):
+        c = raw[i:i + 1]
+        if c == b"#":
+            while i < len(raw) and raw[i:i + 1] not in (b"\n", b"\r"):
+                i += 1
+            continue
+        if c.isspace():
+            i += 1
+            continue
+        j = i
+        while j < len(raw) and raw[j:j + 1].isdigit():
+            j += 1
+        if j == i:
+            return f"PPM 头解析失败（偏移 {i}）"
+        toks.append(int(raw[i:j]))
+        i = j
+    if len(toks) < 3:
+        return "PPM 头不完整"
+    w, h, maxv = toks
+    i += 1
+    if maxv != 255:
+        return f"maxval={maxv} 不是 255"
+    need = w * h * 3
+    if len(raw) - i < need:
+        return f"像素数据不够：要 {need}，实际 {len(raw) - i}"
+    return w, h, raw[i:i + need]
+
+
+def check_scanout_pixels(w, h, rgb):
+    """核对 virtio-gpu M4 四象限 + 中心白块锚点（ADR-907）。返回错误列表。"""
+    errs = []
+    if w <= 0 or h <= 0 or len(rgb) < w * h * 3:
+        return [f"像素缓冲形状不对 w={w} h={h} len={len(rgb)}"]
+    def px(x, y):
+        o = (y * w + x) * 3
+        return rgb[o], rgb[o + 1], rgb[o + 2]
+    off = 15 if min(w, h) >= 200 else 2
+    samples = [
+        ("左上(RED)", w // 4, h // 4, (255, 0, 0)),
+        ("右上(GREEN)", (3 * w) // 4, h // 4, (0, 255, 0)),
+        ("左下(BLUE)", w // 4, (3 * h) // 4, (0, 0, 255)),
+        ("右下(YELLOW)", (3 * w) // 4, (3 * h) // 4, (255, 255, 0)),
+        ("中心(WHITE)", w // 2, h // 2, (255, 255, 255)),
+        ("中心内边缘(WHITE)", w // 2 - off, h // 2 - off, (255, 255, 255)),
+    ]
+    for label, x, y, want in samples:
+        got = px(x, y)
+        if got != want:
+            errs.append(f"{label} @({x},{y}) 像素={got} 期望={want}")
+    # 中心外一点必须回到象限色（防止整屏全白也通过）。
+    if min(w, h) >= 200:
+        x, y = w // 2 - 20, h // 2 - 20
+        if px(x, y) != (255, 0, 0):
+            errs.append(f"中心外左上象限 @({x},{y}) 像素={px(x, y)} 期望=(255, 0, 0)")
+    return errs
+
+
+def check_scanout_ppm(path, w=1280, h=800):
+    got = read_ppm(path)
+    if isinstance(got, str):
+        return [got]
+    rw, rh, rgb = got
+    if (rw, rh) != (w, h):
+        return [f"截图尺寸 {rw}x{rh} 期望 {w}x{h}"]
+    return check_scanout_pixels(rw, rh, rgb)
+
+
 def self_test():
     """变异证红：正向三配置全绿；每条改错期望必须被检查器拒绝。"""
     buses = synthetic_bus()
@@ -301,12 +378,41 @@ def self_test():
         ok, errs = check_config("virtio-gpu-pci", one("virtio-gpu-pci", bad), EXPECTED["virtio-gpu-pci"])
         if ok:
             failures.append(f"变异 {label} 竟然通过（量具不咬）")
+    # M4 截图检查器：合成 32×20 四象限 + 中心白块的像素缓冲；正向必须全绿，
+    # 每条像素变异必须被拒。
+    w, h = 32, 20
+    buf = bytearray(w * h * 3)
+    for y in range(h):
+        for x in range(w):
+            if w // 2 - 4 <= x < w // 2 + 4 and h // 2 - 4 <= y < h // 2 + 4:
+                c = (255, 255, 255)
+            elif y < h // 2:
+                c = (255, 0, 0) if x < w // 2 else (0, 255, 0)
+            elif x < w // 2:
+                c = (0, 0, 255)
+            else:
+                c = (255, 255, 0)
+            o = (y * w + x) * 3
+            buf[o:o + 3] = bytes(c)
+    if check_scanout_pixels(w, h, bytes(buf)):
+        failures.append("截图检查器正向合成样本被误拒")
+    for label, fix in [
+        ("左上改蓝", lambda b: b.__setitem__(slice((5 * w + 8) * 3, (5 * w + 8) * 3 + 3), b"\x00\x00\xff")),
+        ("中心改黑", lambda b: b.__setitem__(slice((10 * w + 16) * 3, (10 * w + 16) * 3 + 3), b"\x00\x00\x00")),
+        ("右上改红", lambda b: b.__setitem__(slice((5 * w + 24) * 3, (5 * w + 24) * 3 + 3), b"\xff\x00\x00")),
+    ]:
+        m = bytearray(buf)
+        fix(m)
+        if not check_scanout_pixels(w, h, bytes(m)):
+            failures.append(f"截图变异 {label} 竟然通过（量具不咬）")
+    if not check_scanout_pixels(w, h, bytes(buf[:100])):
+        failures.append("截断像素缓冲竟然通过")
     if failures:
         print("gpu_probe --self-test: FAIL")
         for line in failures:
             print("  -", line)
         return 1
-    print("gpu_probe --self-test: PASS（三配置正向 + 6 条变异全部被拒）")
+    print("gpu_probe --self-test: PASS（三配置正向 + 6 条变异 + 扫描像素正向/3 变异被拒）")
     return 0
 
 
@@ -314,9 +420,21 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="ADR-904 G0 GPU 配置 QMP 对账仪")
     ap.add_argument("--self-test", action="store_true", help="只跑检查器变异自测")
     ap.add_argument("--qemu", help="qemu-system-x86_64 路径（默认 AURORA_QEMU / 仓库 .tools）")
+    ap.add_argument("--check-ppm", help="核对 virtio-gpu 扫描输出截图的锚点像素")
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=800)
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
+    if args.check_ppm:
+        errs = check_scanout_ppm(args.check_ppm, args.width, args.height)
+        if errs:
+            print("gpu_probe --check-ppm: FAIL")
+            for e in errs:
+                print("    -", e)
+            return 1
+        print(f"gpu_probe --check-ppm: PASS（{args.width}x{args.height} 四象限+中心锚点符合）")
+        return 0
     qemu = find_qemu(args.qemu)
     print(f"QEMU: {qemu}")
     all_ok = True

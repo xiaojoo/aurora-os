@@ -1033,7 +1033,7 @@ SCRATCH_FEATURES = {
 }
 # §8.5：这些文件是"驱动"，只能通过 `driver.rs` 的句柄表碰硬件。新增驱动就加进这张表，
 # 于是它从第一天起就受 `check-driver-ctx` 约束（不加进来 = 没人管它，这条网关就会慢慢变假）。
-DRIVER_MODULES = ["driver/ahci.rs", "driver/virtio.rs"]
+DRIVER_MODULES = ["driver/ahci.rs", "driver/virtio.rs", "driver/virtio_gpu/mod.rs", "driver/virtio_gpu/transport.rs", "driver/virtio_gpu/gpu_res.rs", "driver/virtio_gpu/cursor.rs", "driver/virtio_gpu/gpu_proto.rs"]
 # 注意 `driver/mod.rs` **故意不在**上面：它就是 DriverCtx 自己的实现，
 # 按 ADR-030 决定 4 必须含 volatile 访问器。ADR-030 决定 3 的尺子自证
 # 原文就写着「把清单临时指向 driver.rs ⇒ 门禁报出裸访问 ⇒ 它能红」。
@@ -6413,7 +6413,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             # `t_kbd_inject` 窗口内收不到按键 ⇒ 那一档**必红**（实测 `run-21984`）。
             # 这正是"档位判断用原始名字、编译判断用闭包"的分叉：两边看到的是两套特性。
             _closure = set(feature_closure(features))
-            _need_inject = bool({"ps2-kbd", "framebuffer"} & _closure)
+            _need_inject = bool({"ps2-kbd", "framebuffer", "virtio-gpu"} & _closure)
             _inject_thread = None
             _inject_notes: list[str] = []
             if _need_inject:
@@ -6429,6 +6429,15 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                         # 避免按键在 t_ps2_kbd_decode 排空字符环之前就被送进去。
                         _inject_notes.extend(qmp_inject_and_shoot(
                             qmp_port, _shoot, 2.5, SERIAL_LOG, "next t_kbd_inject"))
+                    elif "virtio-gpu" in _closure:
+                        # ADR-907（M4）：virtio-gpu 2D scanout 的宿主机对账图。
+                        # 锚点在 t_virtio_gpu_scanout 打完四象限+中心图案之后，
+                        # 内核侧随后停留 1.2 s 等这张 screendump 拍完。
+                        _shoot_gpu = BUILD / "qmp-shot-gpu.ppm"
+                        _shoot_gpu.unlink(missing_ok=True)
+                        _inject_notes.extend(qmp_inject_and_shoot(
+                            qmp_port, _shoot_gpu, 0.0, SERIAL_LOG,
+                            "virtio-gpu(scanout): 扫描锚点就绪", inject_key=False))
                     elif "framebuffer" in _closure:
                         # **ADR-364**：显示对账等就绪锚点，不用固定延迟。
                         #

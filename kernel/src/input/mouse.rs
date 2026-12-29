@@ -347,6 +347,20 @@ pub fn buttons() -> u8 {
     BTNS.load(Ordering::Relaxed)
 }
 
+/// ADR-908：分辨率变更同步（显示输出切换/GPU 模式自报与 Limine 帧缓冲不同的大小）。
+/// 只改边界并把现有位置夹回新边界；不重启 IRQ，也不丢按键状态。
+pub fn set_bounds(w: u32, h: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    W.store(w, Ordering::Relaxed);
+    H.store(h, Ordering::Relaxed);
+    let x = clamp(X.load(Ordering::Relaxed), w.saturating_sub(PTR_W - 1));
+    let y = clamp(Y.load(Ordering::Relaxed), h.saturating_sub(PTR_H - 1));
+    X.store(x, Ordering::Relaxed);
+    Y.store(y, Ordering::Relaxed);
+}
+
 /// 指针位置与"有没有动过"（画面侧每帧读）。
 pub fn pos() -> (i32, i32) {
     (X.load(Ordering::Relaxed), Y.load(Ordering::Relaxed))

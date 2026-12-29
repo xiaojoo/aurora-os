@@ -864,3 +864,15 @@ linux_source = "Linux arch/x86/include/asm/setup.h: #define COMMAND_LINE_SIZE 20
 reason = "Limine cmdline 是无长度字段的 C 字符串，读取必须有界；1024 足以容纳 root= 与常规引导参数，同时限制不可信启动内存扫描范围"
 is_tradeoff = true
 cost = "静态读取上限常量本体零内存；boot 解析返回借用切片不在栈上复制 1 KiB 缓冲"
+
+# ADR-905：VirtIO-GPU GET_DISPLAY_INFO 的扫描输出模式表。
+
+[[const]]
+kernel_const = "MAX_PMODES"
+value = 16
+section = "driver"
+source_root = "kernel/src/driver"
+linux_source = "VirtIO GPU 设备规范 VIRTIO_GPU_CMD_GET_DISPLAY_INFO：响应固定含 pmodes[VIRTIO_GPU_MAX_SCANOUTS=16]；Linux drivers/gpu/drm/virtio/virtgpu_drv.h 用 VIRTIO_GPU_MAX_SCANOUTS=16"
+reason = "协议响应结构宽度固定 16，不是开发机拍值；从响应里解析出的模式数量超过 16 按坏响应拒绝。"
+is_tradeoff = false
+cost = "16 x 24 B = 384 B 的模式表（Linux virtio_gpu_display_info 同样固定 16 项）"

@@ -518,19 +518,21 @@ fn stage_mouse() {
         crate::log_warn!("mouse: 没有 MADT，IRQ12 无从路由");
         return;
     };
-    let Some(fb) = crate::limine::framebuffer() else {
-        crate::log_warn!("mouse: 没有帧缓冲信息，指针位置无从限定");
+    // ADR-908：鼠标准界来自统一显示输出（GPU 模式优先、否则 Frame/回退），
+    // 不再直接依赖 Limine 帧缓冲；后续分辨率变化用 `mouse::set_bounds` 同步。
+    let Some((w, h, _)) = crate::display::output::geometry() else {
+        crate::log_warn!("mouse: 没有可用显示几何，指针位置无从限定");
         return;
     };
-    match crate::mouse::enable(&m, fb.width as u32, fb.height as u32) {
+    match crate::mouse::enable(&m, w, h) {
         Ok(i) => crate::log_info!(
             "mouse: 已开 IRQ={} 命令字节=0x{:02X}->0x{:02X} 设备ACK=0x{:02X} 屏幕={}x{} 设备ID=0x{:02X}",
             crate::mouse::MOUSE_IRQ,
             i.cmd_before,
             i.cmd_after,
             i.dev_ack,
-            fb.width,
-            fb.height,
+            w,
+            h,
             i.dev_id
         ),
         Err(e) => crate::log_warn!("mouse: 开启失败 —— {:?}", e),
@@ -4314,6 +4316,12 @@ fn desktop_ui_loop() -> bool {
     };
     let db = frame.enable_double_buffer();
     let (fw, fh, _pitch) = frame.geom();
+    // ADR-908：分辨率同步——显示输出几何（GPU/Frame）变化时把鼠标准界跟到同一尺寸。
+    if let Some((mw, mh)) = crate::display::output::sync_mouse_bounds() {
+        if (u64::from(mw), u64::from(mh)) != (fw, fh) {
+            crate::log_info!("desktop-ui: 分辨率先行同步 {}x{}（Frame 仍为 {}x{}）", mw, mh, fw, fh);
+        }
+    }
     let w = fw.min(u64::from(u16::MAX)) as u16;
     let h = fh.min(u64::from(u16::MAX)) as u16;
     if w == 0 || h == 0 {
@@ -4469,6 +4477,8 @@ fn desktop_ui_loop() -> bool {
         let left = buttons & 0x01 != 0;
         if (mx, my) != last_ptr || left != last_left {
             dirty.merge(desktop.on_pointer_move(px, py, left));
+            // ADR-908：GPU 硬件光标接管移动；失败时保持既有行为（无硬件光标即不画软件箭头）。
+            let _ = crate::display::output::cursor_update(px as u32, py as u32);
             last_ptr = (mx, my);
             last_left = left;
         }
@@ -6245,6 +6255,7 @@ impl LiveTerm {
         // S9k：活终端开双缓冲——整帧先画进离屏 buffer，tick 末尾一次 present 上屏，
         // 单缓冲"边画边扫描"的闪烁（加标签/重画整条）由此根治。几何超容量时自动退回直写。
         let db = frame.enable_double_buffer();
+        let _ = crate::display::output::sync_mouse_bounds();
         crate::log_info!("fbcon-live: 双缓冲={}", db);
         let Some(term) = crate::fbcon::Term::new(&frame) else {
             crate::log_warn!("fbcon-live: 几何放不下终端栅格 ⇒ 画面不会有内容");
@@ -9264,6 +9275,13 @@ impl LiveTerm {
         if self.ptr == Some((px, py)) {
             return;
         }
+        // ADR-908：GPU 硬件光标接管时，设备自身画/移动光标；不往 back buffer 写软件箭头，
+        // 也不需要旧位置的像素恢复（设备光标不破坏扫描内容）。
+        if px >= 0 && py >= 0 && crate::display::output::cursor_update(px as u32, py as u32) {
+            self.ptr = Some((px, py));
+            self.paints.1 += 1;
+            return;
+        }
         self.ptr_erase();
         let (fw, fh, _) = self.frame.geom();
         for r in 0..16usize {
@@ -9283,6 +9301,11 @@ impl LiveTerm {
     }
 
     fn ptr_erase(&mut self) {
+        // ADR-908：硬件光标模式下 back buffer 里没有软件箭头的像素，无需擦除。
+        if crate::display::output::hardware_cursor_active() {
+            self.ptr = None;
+            return;
+        }
         let Some((px, py)) = self.ptr.take() else { return };
         let (fw, fh, _) = self.frame.geom();
         for r in 0..16usize {
