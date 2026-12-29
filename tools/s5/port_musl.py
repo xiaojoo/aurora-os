@@ -78,6 +78,9 @@ def port_syscall_arch(text: str) -> str:
         "AURORA_RENAMEAT": 0x201B,
         "AURORA_UNLINKAT": 0x201C,
         "AURORA_FTRUNCATE": 0x201D,
+        # ADR-903（S2.4 续）：每进程 cwd（chdir/getcwd）。
+        "AURORA_CHDIR": 0x201E,
+        "AURORA_GETCWD": 0x201F,
     }
     lines = [
         "/* Aurora build-local port: Linux-facing musl syscall tags are translated",
@@ -109,6 +112,8 @@ def port_syscall_arch(text: str) -> str:
         "\tcase AURORA_TAG_AURORA_RENAMEAT: return 106;",
         "\tcase AURORA_TAG_AURORA_UNLINKAT: return 107;",
         "\tcase AURORA_TAG_AURORA_FTRUNCATE: return 109;",
+        "\tcase AURORA_TAG_AURORA_CHDIR: return 129;",
+        "\tcase AURORA_TAG_AURORA_GETCWD: return 128;",
         "\tcase AURORA_TAG_EXIT:",
         "\tcase AURORA_TAG_EXIT_GROUP: return 3;",
         "\tcase AURORA_TAG_CLOCK_GETTIME: return 32;",
@@ -213,6 +218,10 @@ def port_crt1(text: str) -> str:
     addition = '''/* Aurora passes StartupInfo in RDI. Reconstruct the Linux initial stack from
  * its validated argv area; no environment, ASLR or entropy is invented. */
 static const char __aurora_argv0[] __attribute__((used)) = "aurora";
+/* The StartupInfo page is read-only (it carries the child role table), while
+ * Linux argv strings are writable stack memory; BusyBox tools such as awk
+ * rewrite their option text in place, so copy the bounded argv image. */
+static char __aurora_argv_copy[512] __attribute__((used));
 void _start_c(long *) __attribute__((noinline, used));
 
 void __aurora_start(uintptr_t si)
@@ -231,23 +240,26 @@ void __aurora_start(uintptr_t si)
         have_args = n != 0;
     }
     if (!n) n = 1;
-    uintptr_t *p = __builtin_alloca((n + 6) * sizeof(*p));
+    uintptr_t *p = __builtin_alloca((n + 7) * sizeof(*p));
     p[0] = n;
     if (!have_args) {
         p[1] = (uintptr_t)__aurora_argv0;
     } else {
+        if (len > sizeof(__aurora_argv_copy)) len = sizeof(__aurora_argv_copy);
+        for (size_t i = 0; i < len; i++) __aurora_argv_copy[i] = args[i];
         size_t at = 0;
         for (size_t i = 0; i < n; i++) {
-            p[1 + i] = (uintptr_t)(args + at);
-            while (at < len && args[at]) at++;
+            p[1 + i] = (uintptr_t)(__aurora_argv_copy + at);
+            while (at < len && __aurora_argv_copy[at]) at++;
             at++;
         }
     }
-    p[n + 1] = 0;
-    p[n + 2] = AT_PAGESZ;
-    p[n + 3] = 4096;
-    p[n + 4] = AT_NULL;
-    p[n + 5] = 0;
+    p[n + 1] = 0; /* argv NULL */
+    p[n + 2] = 0; /* envp NULL：Aurora 无环境，但 Linux 初始栈必须有这一项 */
+    p[n + 3] = AT_PAGESZ;
+    p[n + 4] = 4096;
+    p[n + 5] = AT_NULL;
+    p[n + 6] = 0;
     _start_c((long *)p);
 }
 
@@ -344,7 +356,7 @@ hidden int __aurora_open(const char *filename, int flags, mode_t mode)
     if (access != O_RDONLY && access != O_WRONLY && access != O_RDWR)
         return __syscall_ret(-ENOSYS);
     int allowed = O_RDONLY | O_WRONLY | O_RDWR | O_ACCMODE |
-        O_CREAT | O_TRUNC | O_APPEND | O_DIRECTORY | O_CLOEXEC |
+        O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_DIRECTORY | O_CLOEXEC |
         O_NONBLOCK | O_NOFOLLOW | O_LARGEFILE;
     if (flags & ~allowed)
         return __syscall_ret(-ENOSYS);
@@ -352,6 +364,16 @@ hidden int __aurora_open(const char *filename, int flags, mode_t mode)
     size_t len = strlen(filename);
     if (!len || len > 256)
         return __syscall_ret(len ? -ENAMETOOLONG : -EINVAL);
+
+    /* Aurora open has no O_EXCL flag; preserve exclusive-create semantics
+     * for callers such as tar -x by probing for an existing entry first. */
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+        long probe = __syscall3(SYS_open, filename, len, 0);
+        if (probe >= 0) {
+            __syscall1(AURORA_TAG_HANDLE_CLOSE, probe);
+            return __syscall_ret(-EEXIST);
+        }
+    }
 
     int write = access != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND));
     /* Aurora open(path,len,flags) returns a capability handle, not an fd. */
@@ -674,22 +696,47 @@ struct dirent *readdir(DIR *dir)
 '''
 
 
+def port_chdir(text: str) -> str:
+    return '''#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+#include "syscall.h"
+
+int chdir(const char *path)
+{
+    if (!path) return __syscall_ret(-EINVAL);
+    size_t len = strlen(path);
+    if (!len || len > 256)
+        return __syscall_ret(len ? -ENAMETOOLONG : -EINVAL);
+    long r = __syscall2(AURORA_TAG_AURORA_CHDIR, path, (long)len);
+    return __syscall_ret(r);
+}
+'''
+
+
 def port_getcwd(text: str) -> str:
     return '''#include <unistd.h>
 #include <errno.h>
 #include <stdlib.h>
+#include "syscall.h"
 
-/* S2.4 首片：Aurora 尚无每进程 cwd，未 chdir 时进程根目录固定为 "/"。 */
+/* ADR-903：Aurora 每进程 cwd（129 chdir / 128 getcwd）。 */
 char *getcwd(char *buf, size_t size)
 {
+    int allocated = 0;
     if (!buf) {
-        if (size < 2) size = 2;
+        if (size < 2) size = 256;
         buf = malloc(size);
-        if (!buf) return 0;
+        if (!buf) { errno = ENOMEM; return 0; }
+        allocated = 1;
     }
     if (size < 2) { errno = ERANGE; return 0; }
-    buf[0] = '/';
-    buf[1] = 0;
+    long r = __syscall2(AURORA_TAG_AURORA_GETCWD, buf, (long)size);
+    if (r < 0) {
+        errno = (r == -3) ? ERANGE : (int)-r;
+        if (allocated) free(buf);
+        return 0;
+    }
     return buf;
 }
 '''
@@ -979,6 +1026,10 @@ ssize_t writev(int fd, const struct iovec *iov, int count)
 
 
 def port_floatscan(text: str) -> str:
+    if os.environ.get("AURORA_MUSL_DYNAMIC") != "1":
+        # ADR-903：静态档开启 SSE 后恢复真实 strtod/floatscan（awk 数值解析需要）；
+        # 动态档仍保持标量无 SSE 档案，继续用零 stub。
+        return text
     return '''#include <stdio.h>
 #include "libc.h"
 
@@ -1031,12 +1082,7 @@ def port_syscall_cp_asm(text: str) -> str:
 
 
 def port_makefile(text: str) -> str:
-    if os.environ.get("AURORA_MUSL_DYNAMIC") != "1":
-        text = replace_once(text,
-            'LIBC_OBJS = $(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS))',
-            'LIBC_OBJS = $(filter-out obj/src/math/% obj/src/complex/% obj/src/prng/% obj/src/time/difftime.o obj/src/locale/strtod_l.o obj/src/stdlib/strtod.o obj/src/stdlib/strtof.o obj/src/stdlib/strtold.o obj/src/stdlib/wcstod.o,$(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS)))',
-            "scalar S5 profile excludes FPU math objects")
-    else:
+    if os.environ.get("AURORA_MUSL_DYNAMIC") == "1":
         # Dynamic libc.so resolves all exported relocations eagerly. Keep the
         # scalar profile, dropping atof (its only caller of strtod, whose C
         # double return ABI needs SSE), and add the three bit-level C helpers
@@ -1045,6 +1091,8 @@ def port_makefile(text: str) -> str:
             'LIBC_OBJS = $(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS))',
             'LIBC_OBJS = $(filter-out obj/src/math/% obj/src/complex/% obj/src/prng/% obj/src/time/difftime.o obj/src/locale/strtod_l.o obj/src/stdlib/atof.o obj/src/stdlib/strtod.o obj/src/stdlib/strtof.o obj/src/stdlib/strtold.o obj/src/stdlib/wcstod.o,$(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS))) $(filter obj/src/math/__signbitl.o obj/src/math/__fpclassifyl.o obj/src/math/frexpl.o,$(ALL_OBJS))',
             "dynamic scalar profile keeps bit-level long-double helpers")
+    # ADR-903：静态档保留完整 obj/src（含 strtod/floatscan 与 long double 辅助），
+    # 供 BusyBox awk 的数值解析与 printf 浮点格式使用；SSE 已由 ADR-393 验证可用。
     old = '''lib/libc.a: $(AOBJS)
 \trm -f $@
 \t$(AR) rc $@ $(AOBJS)
@@ -1127,6 +1175,7 @@ def main() -> int:
         "src/unistd/rmdir.c": port_rmdir,
         "src/stdio/rename.c": port_rename,
         "src/dirent/readdir.c": port_readdir,
+        "src/unistd/chdir.c": port_chdir,
         "src/unistd/getcwd.c": port_getcwd,
         "src/mman/mmap.c": port_mmap,
         "src/malloc/mallocng/glue.h": port_mallocng_brk,
@@ -1181,6 +1230,10 @@ def main() -> int:
 
     scalar_softfloat = ("-mno-sse -mno-sse2 -mno-mmx -msoft-float "
                         "-fno-vectorize -fno-slp-vectorize ")
+    if os.environ.get("AURORA_MUSL_DYNAMIC") != "1":
+        # ADR-903：静态档使用 SSE2（用户态 SSE 上下文保存已由 ADR-373/393 验证），
+        # 以便 awk 等需要 double 返回值的程序正确链接；动态档保持标量无 SSE 档案。
+        scalar_softfloat = "-msse -msse2 -fno-vectorize -fno-slp-vectorize "
     config = f'''ARCH = x86_64
 CC = {os.environ.get("AURORA_NDK", "D:/Program/AndroidSdk/ndk/26.2.11394342")}/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe --target=x86_64-linux-musl
 AR = {sys.executable} {ROOT / "ar_chunked.py"}

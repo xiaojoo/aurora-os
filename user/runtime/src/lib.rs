@@ -385,6 +385,33 @@ pub fn mkdir(path: &[u8]) -> Result<(), RTError> {
     ret_zero(ret)
 }
 
+/// ADR-903：每进程 cwd。128 getcwd(buf, size) 返回含结尾 NUL 的字节数。
+pub const SYS_GETCWD: u64 = 128;
+/// 129 chdir(ptr, len)：先校验目标是真实目录，再提交当前进程 cwd。
+pub const SYS_CHDIR: u64 = 129;
+pub fn getcwd(buf: &mut [u8]) -> Result<usize, RTError> {
+    if buf.is_empty() || buf.len() > 4096 {
+        return Err(RTError::INVALID);
+    }
+    let ret = unsafe {
+        syscall_abi(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0)
+    };
+    if ret < 0 {
+        Err(RTError::INVALID)
+    } else {
+        Ok(ret as usize)
+    }
+}
+pub fn chdir(path: &[u8]) -> Result<(), RTError> {
+    if path.is_empty() || path.len() > PATH_MAX {
+        return Err(RTError::INVALID);
+    }
+    let ret = unsafe {
+        syscall_abi(SYS_CHDIR, path.as_ptr() as u64, path.len() as u64, 0, 0)
+    };
+    ret_zero(ret)
+}
+
 /// 110 mount：fstype_tag 1=fat32 / 2=aurorafs（ADR-892）。
 pub const SYS_MOUNT: u64 = 110;
 pub const SYS_UMOUNT2: u64 = 111;

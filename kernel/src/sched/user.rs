@@ -479,6 +479,11 @@ pub const SYS_REBOOT: u64 = 126;
 /// ADR-900 S3.3：127 `store_install(device, root_lba, pkg_ptr, pkg_len)` ——
 /// 需 `CAP_DEV|CAP_WRITE`，整包一次 COW 发布（仅 `aurorafs-store` + `blockdev` 档）。
 pub const SYS_STORE_INSTALL: u64 = 127;
+/// ADR-903（S2.4 续）：每进程 cwd。128 `getcwd(buf, size)`：把当前进程 cwd
+/// 以 NUL 结尾写进用户缓冲（size 不足回 `E_TOO_LONG`）；129 `chdir(ptr, len)`：
+/// 校验目录存在后更新当前进程 cwd（相对路径基于旧 cwd 归一化）。
+pub const SYS_GETCWD: u64 = 128;
+pub const SYS_CHDIR: u64 = 129;
 /// 一条块设备记录的定长（用户侧独立声明同一组偏移）。
 pub const BLK_RECORD_LEN: usize = 64;
 
@@ -1114,7 +1119,15 @@ fn resolve_at_user_path(dirfd: u64, ptr: u64, len: usize, out: &mut [u8]) -> Res
         ra_ns::join_at_path(None, &raw[..len], out)
     } else {
         if dirfd == AT_FDCWD {
-            return Err(E_INVALID);
+            // ADR-903：相对路径相对当前进程 cwd；归一化（含 `..`）由同一纯函数完成。
+            let mut cwd = [0u8; 256];
+            let clen = crate::proc::current_cwd(&mut cwd);
+            let mut tmp = [0u8; 512];
+            let n = ra_ns::join_at_path(Some(&cwd[..clen]), &raw[..len], &mut tmp)
+                .map_err(|_| E_INVALID)?;
+            if n > out.len() { return Err(E_TOO_LONG); }
+            out[..n].copy_from_slice(&tmp[..n]);
+            return Ok(n);
         }
         let Some(owner) = crate::sched::current_identity() else { return Err(E_BAD_HANDLE) };
         match hmod_ns::aurora_dir_vfs_base_for_fd(hmod_ns::Handle(dirfd), owner) {
@@ -1136,6 +1149,107 @@ fn resolve_at_user_path(dirfd: u64, ptr: u64, len: usize, out: &mut [u8]) -> Res
         Ok(n) if n <= out.len() => Ok(n),
         Ok(_) => Err(E_TOO_LONG),
         Err(_) => Err(E_INVALID),
+    }
+}
+
+#[cfg(all(feature = "handles", feature = "fs-open"))]
+#[inline(never)]
+/// ADR-903：`getcwd(buf, size)`。路径最大 256 字节，要求 `size >= len+1`。
+fn sys_getcwd(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let size = frame.rsi as usize;
+    if size == 0 {
+        return E_INVALID;
+    }
+    let mut cwd = [0u8; crate::proc::CWD_MAX];
+    let n = crate::proc::current_cwd(&mut cwd);
+    if n == 0 || n > cwd.len() {
+        return E_IO;
+    }
+    let need = n + 1;
+    if size < need {
+        return E_TOO_LONG;
+    }
+    let mut tmp = [0u8; crate::proc::CWD_MAX + 1];
+    tmp[..n].copy_from_slice(&cwd[..n]);
+    tmp[n] = 0;
+    match copy_to_user(&tmp[..need], frame.rdi) {
+        Ok(k) if k == need => need as u64,
+        Ok(_) => {
+            BAD_PTRS.fetch_add(1, Ordering::Relaxed);
+            E_FAULT
+        }
+        Err(e) => {
+            BAD_PTRS.fetch_add(1, Ordering::Relaxed);
+            ptr_err_to_ret(e)
+        }
+    }
+}
+
+#[cfg(all(feature = "handles", feature = "fs-open"))]
+#[inline(never)]
+/// ADR-903：`chdir(ptr, len)`。绝对路径忽略 cwd；相对路径基于当前 cwd 归一化。
+/// 先按真实挂载解析并确认目标是目录，再提交 cwd；失败不改旧 cwd。
+fn sys_chdir(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let len = frame.rsi as usize;
+    if len == 0 {
+        return E_INVALID;
+    }
+    if len > crate::proc::CWD_MAX {
+        return E_TOO_LONG;
+    }
+    let mut raw = [0u8; crate::proc::CWD_MAX];
+    match copy_from_user(frame.rdi, &mut raw[..len]) {
+        Ok(n) if n == len => {}
+        Ok(_) => {
+            BAD_PTRS.fetch_add(1, Ordering::Relaxed);
+            return E_FAULT;
+        }
+        Err(e) => {
+            BAD_PTRS.fetch_add(1, Ordering::Relaxed);
+            return ptr_err_to_ret(e);
+        }
+    }
+    let mut joined = [0u8; crate::proc::CWD_MAX];
+    let n = if raw[0] == b'/' {
+        match crate::filesystem::root_arg::join_at_path(None, &raw[..len], &mut joined) {
+            Ok(n) => n,
+            Err(_) => return E_INVALID,
+        }
+    } else {
+        let mut cwd = [0u8; crate::proc::CWD_MAX];
+        let clen = crate::proc::current_cwd(&mut cwd);
+        match crate::filesystem::root_arg::join_at_path(Some(&cwd[..clen]), &raw[..len], &mut joined) {
+            Ok(n) => n,
+            Err(_) => return E_INVALID,
+        }
+    };
+    let Ok(pathstr) = core::str::from_utf8(&joined[..n]) else { return E_INVALID };
+    let opened = {
+        #[cfg(feature = "fs-rw")]
+        let _fsw = match crate::filesystem::fsw_lock::lock() {
+            Some(g) => g,
+            None => return E_EXHAUSTED,
+        };
+        crate::filesystem::fs_open::open(pathstr, 0)
+    };
+    use crate::filesystem::fs_open::Opened;
+    match opened {
+        Ok(Opened::Dir { .. }) => {}
+        #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
+        Ok(Opened::AuroraDir { .. }) => {}
+        Ok(_) => return E_NOT_DIR,
+        Err(e) => return vfs_err_ret(e),
+    }
+    let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
+    let pid = crate::sched::proc_id_of(owner.0);
+    if pid == crate::proc::NO_PROC {
+        return E_BAD_HANDLE;
+    }
+    match crate::proc::proc_set_cwd(pid, &joined[..n]) {
+        Ok(()) => 0,
+        Err(crate::proc::ProcError::NoMem) => E_EXHAUSTED,
+        Err(crate::proc::ProcError::InvalidArgument) => E_TOO_LONG,
+        Err(_) => E_BAD_HANDLE,
     }
 }
 
@@ -6765,7 +6879,23 @@ fn sys_file_open(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             return ptr_err_to_ret(e);
         }
     }
-    open_vfs_path_bytes(&buf[..len], frame.rdx)
+    let mut resolved = [0u8; crate::filesystem::vfs_ro::PATH_MAX];
+    let path_bytes: &[u8] = if buf[0] == b'/' {
+        &buf[..len]
+    } else {
+        // ADR-903：SYS_FILE_OPEN 的相对路径相对当前进程 cwd；归一化后绝对路径。
+        let mut cwd = [0u8; crate::proc::CWD_MAX];
+        let clen = crate::proc::current_cwd(&mut cwd);
+        let n = match crate::filesystem::root_arg::join_at_path(
+            Some(&cwd[..clen]), &buf[..len], &mut resolved,
+        ) {
+            Ok(n) => n,
+            Err(crate::filesystem::root_arg::AtJoinError::TooLong) => return E_TOO_LONG,
+            Err(_) => return E_INVALID,
+        };
+        &resolved[..n]
+    };
+    open_vfs_path_bytes(path_bytes, frame.rdx)
 }
 
 
@@ -6882,7 +7012,12 @@ fn sys_file_seek(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         Err(e) => return handle_err(e),
     };
     let pos = ticket.position() as i64;
-    let size = ticket.size() as i64;
+    // StatV1 的 size 是文件视图的权威大小；未落盘 Aurora 写缓存句柄的 cursor.size 仍为 0，
+    // 若用 ticket.size() 会把对 pending 归档的 lseek（tar 对齐下一块）误拒成 EINVAL。
+    let stat_record = stat.record();
+    let size = u32::from_le_bytes([
+        stat_record[8], stat_record[9], stat_record[10], stat_record[11],
+    ]) as i64;
     crate::capability::handle::abort(ticket);
     let offset = frame.rsi as i64;
     let base = match frame.rdx {
@@ -7733,6 +7868,14 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_REBOOT => sys_reboot(frame),
         #[cfg(not(feature = "handles"))]
         SYS_REBOOT => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open"))]
+        SYS_GETCWD => sys_getcwd(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open")))]
+        SYS_GETCWD => nosys(),
+        #[cfg(all(feature = "handles", feature = "fs-open"))]
+        SYS_CHDIR => sys_chdir(frame),
+        #[cfg(not(all(feature = "handles", feature = "fs-open")))]
+        SYS_CHDIR => nosys(),
         #[cfg(all(feature = "handles", feature = "framebuffer"))]
         SYS_FB_TEXT => sys_fb_text(frame),
         #[cfg(all(feature = "handles", feature = "framebuffer"))]

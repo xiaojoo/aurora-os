@@ -30,6 +30,16 @@ const _: () = assert!(NO_PROC == u16::MAX);
 pub const MAX_JOBS: usize = 1024;
 /// Task.proc_id 的"无进程"哨兵。
 pub const NO_PROC: u16 = 0xFFFF;
+/// ADR-903（S2.4 续）：每进程 cwd 路径缓冲池的槽数。
+///
+/// 与 fd 表同一条纪律：**不把 256 B 内嵌进 32768 个 ProcEntry**（那是 8 MiB 静态表）。
+/// cwd 用按需槽：只有 chdir 离开 `/` 的进程才占一格，`/` 用 `NO_CWD` 哨兵。
+/// 64 格 x 256 B = 16 KiB 固定池，足够覆盖当前产品/测试并发切目录的进程数；
+/// 满池时 chdir/带非根 cwd 的子进程创建显式失败（不静默退回 `/`）。
+pub const MAX_CWD_SLOTS: usize = 64;
+/// 单个 cwd 路径字节上限（与 `vfs_ro::PATH_MAX` 同值；不含结尾 NUL）。
+pub const CWD_MAX: usize = 256;
+const NO_CWD: u16 = 0xFFFF;
 
 /// fd 表本体占的字节数（ADR-180）。**`mm::release_fd_table` 要它来算页数**。
 ///
@@ -137,7 +147,19 @@ struct ProcEntry {
     /// 三态让落败者能分辨"正在做"并等到 `DONE`。
     #[cfg(feature = "handles")]
     stdio_state: AtomicU8,
+    /// ADR-903：当前工作目录池槽号；`NO_CWD` 表示 `/`。非原子，只在 VMM(20) 内读写
+    /// （sys_getcwd/sys_chdir 走公开接口时也在 VMM 内拷出/改写）。
+    cwd: u16,
 }
+
+/// ADR-903：一格 cwd 路径。按需分配、随进程 reap/discard 归还。
+#[derive(Clone, Copy)]
+struct CwdSlot {
+    used: bool,
+    len: u16,
+    text: [u8; CWD_MAX],
+}
+const CWD_EMPTY: CwdSlot = CwdSlot { used: false, len: 0, text: [0u8; CWD_MAX] };
 
 const JOB_EMPTY: JobEntry = JobEntry {
     used: AtomicBool::new(false),
@@ -162,11 +184,13 @@ const PROC_EMPTY: ProcEntry = ProcEntry {
     fd_cap: AtomicUsize::new(0),
     #[cfg(feature = "handles")]
     stdio_state: AtomicU8::new(STDIO_NONE),
+    cwd: NO_CWD,
 };
 
 struct ProcState {
     procs: [ProcEntry; MAX_PROCESSES],
     jobs: [JobEntry; MAX_JOBS],
+    cwd_slots: [CwdSlot; MAX_CWD_SLOTS],
 }
 
 struct StateCell(core::cell::UnsafeCell<ProcState>);
@@ -179,6 +203,7 @@ static S: StateCell = StateCell(core::cell::UnsafeCell::new(ProcState {
     // 用 `[X; N]` 而不是逐项列出：容量改一次就要改 N 个字面量，那种写法一定会漏。
     procs: [PROC_EMPTY; MAX_PROCESSES],
     jobs: [JOB_EMPTY; MAX_JOBS],
+    cwd_slots: [CWD_EMPTY; MAX_CWD_SLOTS],
 }));
 
 /// 持 VMM 时的表引用。
@@ -248,11 +273,30 @@ pub fn proc_create_with_parent(job: u16, parent_pid: u16) -> Result<u16, ProcErr
     // `copy_files` 只在真正需要时复制/创建。
     mm::with_vmm_lock(|| {
         let s = st();
-        let j = s.jobs.get_mut(job as usize).ok_or(ProcError::NoSuchJob)?;
-        if !alive_flag(&j.used) {
-            return Err(ProcError::NoSuchJob);
+        // ADR-903：子进程继承父进程 cwd（Linux fork 语义）。先把父路径抄到栈上，
+        // 再改表，避免同时借 `procs` 的两个槽；父 cwd 为 `/` 时不占池槽。
+        let mut inherit = [0u8; CWD_MAX];
+        let mut inherit_len = 0usize;
+        if parent_pid != NO_PROC {
+            if let Some(pp) = s.procs.get(parent_pid as usize) {
+                if alive_flag(&pp.used) && pp.cwd != NO_CWD {
+                    if let Some(cs) = s.cwd_slots.get(pp.cwd as usize) {
+                        if cs.used && cs.len > 0 && cs.len as usize <= CWD_MAX {
+                            inherit_len = cs.len as usize;
+                            inherit[..inherit_len].copy_from_slice(&cs.text[..inherit_len]);
+                        }
+                    }
+                }
+            }
         }
-        if j.used_procs >= j.max_procs {
+        let (max_procs, used_procs) = {
+            let j = s.jobs.get(job as usize).ok_or(ProcError::NoSuchJob)?;
+            if !alive_flag(&j.used) {
+                return Err(ProcError::NoSuchJob);
+            }
+            (j.max_procs, j.used_procs)
+        };
+        if used_procs >= max_procs {
             return Err(ProcError::QuotaProcs);
         }
         let slot = s
@@ -268,16 +312,121 @@ pub fn proc_create_with_parent(job: u16, parent_pid: u16) -> Result<u16, ProcErr
                 .filter(|p| alive_flag(&p.used))
                 .map_or(0, |p| p.gen)
         };
+        let cwd_slot = if inherit_len == 0 {
+            NO_CWD
+        } else {
+            cwd_slot_alloc(s, &inherit[..inherit_len]).ok_or(ProcError::NoMem)?
+        };
         s.procs[slot].gen = s.procs[slot].gen.wrapping_add(1);
         s.procs[slot].job = job;
         s.procs[slot].parent_pid.store(parent_pid, Ordering::Relaxed);
         s.procs[slot].parent_gen.store(parent_gen, Ordering::Relaxed);
         s.procs[slot].threads.store(0, Ordering::Relaxed);
         s.procs[slot].signal.store(SIG_RUNNING, Ordering::Relaxed);
+        s.procs[slot].cwd = cwd_slot;
         s.procs[slot].used.store(true, Ordering::Release);
-        j.used_procs += 1;
+        if let Some(j) = s.jobs.get_mut(job as usize) {
+            j.used_procs += 1;
+        }
         Ok(slot as u16)
     })
+}
+
+/// ADR-903：在池里找一格空槽写入 `path`。调用方持 VMM。
+fn cwd_slot_alloc(s: &mut ProcState, path: &[u8]) -> Option<u16> {
+    if path.is_empty() || path.len() > CWD_MAX {
+        return None;
+    }
+    let idx = s.cwd_slots.iter().position(|c| !c.used)?;
+    let c = &mut s.cwd_slots[idx];
+    c.used = true;
+    c.len = path.len() as u16;
+    c.text[..path.len()].copy_from_slice(path);
+    Some(idx as u16)
+}
+
+/// ADR-903：归还一格 cwd 槽。调用方持 VMM。
+fn cwd_slot_free(s: &mut ProcState, slot: u16) {
+    if slot == NO_CWD {
+        return;
+    }
+    if let Some(c) = s.cwd_slots.get_mut(slot as usize) {
+        *c = CWD_EMPTY;
+    }
+}
+
+/// ADR-903：把进程 cwd 写到 `out`，返回字节数（不含 NUL；根目录为 `/`）。
+/// 进程不存在/无 cwd 时也返回 `/`（内核线程等调用方没有别的合理起点）。
+pub fn proc_get_cwd(proc_id: u16, out: &mut [u8]) -> usize {
+    mm::with_vmm_lock(|| {
+        let s = st();
+        if let Some(p) = s.procs.get(proc_id as usize) {
+            if alive_flag(&p.used) && p.cwd != NO_CWD {
+                if let Some(c) = s.cwd_slots.get(p.cwd as usize) {
+                    if c.used {
+                        let n = c.len as usize;
+                        if n > 0 && n <= out.len() {
+                            out[..n].copy_from_slice(&c.text[..n]);
+                            return n;
+                        }
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            out[0] = b'/';
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// ADR-903：设置进程 cwd 为已归一化的绝对路径。`/` 释放槽位；超长/满池显式失败。
+pub fn proc_set_cwd(proc_id: u16, path: &[u8]) -> Result<(), ProcError> {
+    if path.is_empty() || path[0] != b'/' || path.len() > CWD_MAX {
+        return Err(ProcError::InvalidArgument);
+    }
+    mm::with_vmm_lock(|| {
+        let s = st();
+        let old = {
+            let p = s.procs.get(proc_id as usize).ok_or(ProcError::NoSuchProc)?;
+            if !alive_flag(&p.used) {
+                return Err(ProcError::NoSuchProc);
+            }
+            p.cwd
+        };
+        if path == b"/" {
+            let p = s.procs.get_mut(proc_id as usize).ok_or(ProcError::NoSuchProc)?;
+            p.cwd = NO_CWD;
+            cwd_slot_free(s, old);
+            return Ok(());
+        }
+        if old != NO_CWD {
+            if let Some(c) = s.cwd_slots.get_mut(old as usize) {
+                if c.used {
+                    c.len = path.len() as u16;
+                    c.text[..path.len()].copy_from_slice(path);
+                    return Ok(());
+                }
+            }
+        }
+        let slot = cwd_slot_alloc(s, path).ok_or(ProcError::NoMem)?;
+        let p = s.procs.get_mut(proc_id as usize).ok_or(ProcError::NoSuchProc)?;
+        p.cwd = slot;
+        Ok(())
+    })
+}
+
+/// ADR-903：当前任务所属进程的 cwd 路径。调度器/句柄层未起时回 `/`。
+pub fn current_cwd(out: &mut [u8]) -> usize {
+    let pid = crate::sched::proc_id_of(crate::sched::current_id());
+    proc_get_cwd(pid, out)
+}
+
+/// ADR-903：测试/调试读 cwd 槽占用数（不参与控制流）。
+pub fn cwd_slots_used() -> usize {
+    mm::with_vmm_lock(|| st().cwd_slots.iter().filter(|c| c.used).count())
 }
 
 /// 撤掉一次登记（**只给创建失败的回滚路径用**，P5c-3）。
@@ -477,6 +626,8 @@ fn proc_reap_inner(proc_id: u16, expected_gen: Option<u32>) -> Result<u32, ProcE
         // **gen 必须活过销毁**（P5c-3a 修的那条 ABA）：整项写回 EMPTY 会把 gen 复位成 0，
         // 下一次 create 又变 1 ⇒ 旧句柄的 `(slot, gen)` 重新匹配上。
         let gen = p.gen;
+        // ADR-903：cwd 池槽随进程记录一起归还（槽池与进程表同在 VMM 内）。
+        let cwd_slot = p.cwd;
         // ADR-270：fd 表要跟着进程一起还。**这是 ADR-180 引入 fd 表时漏改的既有缺陷**：
         // `proc_discard` 归还了它，`proc_reap` 没有 ⇒ 每个用过 fd 表（fd_install/fd_lookup/fd_io，
         // 即任何走 stdio 的程序）的进程 reap 一次就永久漏一页。
@@ -491,6 +642,7 @@ fn proc_reap_inner(proc_id: u16, expected_gen: Option<u32>) -> Result<u32, ProcE
         };
         *p = PROC_EMPTY;
         p.gen = gen;
+        cwd_slot_free(s, cwd_slot);
         if let Some(j) = s.jobs.get_mut(job as usize) {
             j.used_procs = j.used_procs.saturating_sub(1);
         }
@@ -589,6 +741,8 @@ fn proc_finish_empty(
         // **gen 必须活过销毁**（P5c-3a 修的那条 ABA）：整项写回 EMPTY 会把 gen 复位成 0，
         // 下一次 create 又变 1 ⇒ 旧句柄的 `(slot, gen)` 重新匹配上。
         let gen = p.gen;
+        // ADR-903：cwd 池槽随进程记录一起归还。
+        let cwd_slot = p.cwd;
         // ADR-180：fd 表要跟着进程一起还。
         //
         // **必须在锁外还**（与 `aspace_destroy` 同一纪律）：归还走 `frame_put`（PMM，rank 30），
@@ -597,6 +751,7 @@ fn proc_finish_empty(
         let fd_bytes = p.fd_cap.load(Ordering::Acquire).saturating_mul(core::mem::size_of::<u64>());
         *p = PROC_EMPTY;
         p.gen = gen;
+        cwd_slot_free(s, cwd_slot);
         if let Some(j) = s.jobs.get_mut(job as usize) {
             j.used_procs = j.used_procs.saturating_sub(1);
         }

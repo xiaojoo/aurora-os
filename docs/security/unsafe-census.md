@@ -43,7 +43,9 @@
 > 对账：718+5+2=725、U2 172+5=177、U5 251+2=253。
 > **2026-12-29（ADR-896 S3.2：Ring3 块设备与安装工具链）**：`user/runtime` +4 U5（blockdev 122–125 四个 syscall 调用块，用户缓冲由 safe 封装先核长度/对齐）；`user/aurora-tools/bin/{mkfs_aurora,parttool,aurora_install}` 各 +2 U5（入口从内核校验过的只读 SI 页取 console/argv，指针来源与边界由 runtime `si_page`/`args_at` 保证）；`user/installprobe` +2 U5（自家 `.slots` `[u64;48]` 的 `read_volatile`/`write_volatile`，`index<48` 已判界、单线程）。总计 725→737（U5 253→265）。
 > 对账：725+4+6+2=737、U5 253+12=265。
-总计 749 处。U1 163 · U2 177 · U3 2 · U4 77 · U5 275 · U6 55
+> **2026-12-29（ADR-903 S2.4 续：每进程 cwd 与 BusyBox 文本/归档工具）**：`user/runtime` +2 U5（`getcwd` 128 / `chdir` 129 的 `syscall_abi` 调用块；`buf` 与 `path` 指针来自调用方切片，safe 封装先核非空/长度上限，生命周期到调用返回，ring3 上下文）。总计 749→751（U5 275→277）。
+> 对账：749+2=751、U5 275+2=277。
+总计 751 处。U1 163 · U2 177 · U3 2 · U4 77 · U5 277 · U6 55
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -1467,6 +1469,8 @@ ADR-044 的棘轮不许。**修法不是放宽棘轮**，而是把 `Once` 独立
 
 | 类别 | 行 | 形状 |
 |---|---|---|
+| U5 | 397 | `let ret = unsafe { syscall_abi(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) };` |
+| U5 | 410 | `let ret = unsafe { syscall_abi(SYS_CHDIR, path.as_ptr() as u64, path.len() as u64, 0, 0) };` |
 | U1 | 321 | `unsafe fn syscall_abi(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 { let ret: i64; // SAFETY: 只有内核能处理这条中断；号走 ra` |
 | U1 | 327 | `unsafe { core::arch::asm!( "int 0x80",` |
 | U5 | 350 | `let ret = unsafe { syscall_abi(SYS_PING, 0, 0, 0, 0) }; if ret < 0 { // 1 号今天的分派不会回负数（user.rs:1803）；真出现说明 ABI 漂了，回 0 让` |

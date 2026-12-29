@@ -600,6 +600,12 @@ impl AuroraCursor {
     }
 
     pub fn seek(&mut self, disk: &dyn Block, newpos: u32) -> Result<u32, super::vfs_ro::VfsError> {
+        // ADR-885 待落盘写缓存文件（root_lba/data_lba=0）没有盘上数据头可供重建校验；
+        // 位置移动由调用方按 StatV1 size 校验，这里只更新游标（tar 读完归档后按块对齐 lseek）。
+        if self.root_lba == 0 || self.data_lba == 0 {
+            self.position = newpos;
+            return Ok(newpos);
+        }
         if newpos > self.size {
             return Err(super::vfs_ro::VfsError::BadOffset);
         }

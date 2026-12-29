@@ -112,8 +112,8 @@ fn run_busybox(job: u64, out: u64, args: &[&[u8]]) -> bool {
     say(out, b"p2-init: busybox loaded bytes=");
     say_i64(out, loaded.bytes as i64);
     say(out, b"\n");
-    let mut argv_storage: [&[u8]; 4] = [BB_PATH, b"", b"", b""];
-    let n = args.len().min(3);
+    let mut argv_storage: [&[u8]; 8] = [BB_PATH, b"", b"", b"", b"", b"", b"", b""];
+    let n = args.len().min(7);
     for i in 0..n {
         argv_storage[i + 1] = args[i];
     }
@@ -195,14 +195,97 @@ fn applet_suite(job: u64, out: u64) -> bool {
     ok &= run_applet(job, out, b"tail", &[b"tail", b"/etc/MOTD.TXT"]);
     ok &= run_applet(job, out, b"sort", &[b"sort", b"/etc/MOTD.TXT"]);
     ok &= run_applet(job, out, b"pwd", &[b"pwd"]);
-    ok &= run_applet(job, out, b"rm", &[b"rm", b"/APPTEST/MOVED.TXT"]);
-    let rm_ok = !path_exists(b"/APPTEST/MOVED.TXT");
+    // ADR-903（S2.4 续）：find / sed / awk / tar 真数据落盘与读回。
+    ok &= run_applet(job, out, b"find", &[b"find", b"/APPTEST", b"-type", b"f", b"-name", b"*.TXT"]);
+    ok &= run_applet(job, out, b"awk", &[
+        b"awk",
+        b"BEGIN{print \"AWK_OK\" > \"/APPTEST/AWK.TXT\"}",
+    ]);
+    let awk_data = read_exact_path(b"/APPTEST/AWK.TXT", b"AWK_OK\n");
+    report_step(out, b"applet-awk-data", awk_data);
+    ok &= awk_data;
+    ok &= run_applet(job, out, b"sed", &[
+        b"sed",
+        b"-n",
+        b"s/AuroraFS/AFS/w /APPTEST/SED.TXT",
+        b"/etc/MOTD.TXT",
+    ]);
+    let sed_data = read_exact_path(b"/APPTEST/SED.TXT", b"AFS rootfs MOTD: P2 disk init\n");
+    report_step(out, b"applet-sed-data", sed_data);
+    ok &= sed_data;
+    ok &= run_applet(job, out, b"mkdir-tarx", &[b"mkdir", b"/APPTEST/TARX"]);
+    ok &= run_applet(job, out, b"tar-create", &[
+        b"tar",
+        b"-cf",
+        b"/APPTEST/A.TAR",
+        b"-C",
+        b"/etc",
+        b"MOTD.TXT",
+    ]);
+    ok &= run_applet(job, out, b"tar-extract", &[
+        b"tar",
+        b"-xf",
+        b"/APPTEST/A.TAR",
+        b"-C",
+        b"/APPTEST/TARX",
+    ]);
+    let tar_data = read_exact_path(b"/APPTEST/TARX/MOTD.TXT", MOTD_EXPECT);
+    report_step(out, b"applet-tar-data", tar_data);
+    ok &= tar_data;
+    ok &= run_applet(job, out, b"rm-apptest", &[b"rm", b"-rf", b"/APPTEST"]);
+    let rm_ok = !path_exists(b"/APPTEST");
     report_step(out, b"applet-rm-data", rm_ok);
     ok &= rm_ok;
-    ok &= run_applet(job, out, b"rmdir", &[b"rmdir", b"/APPTEST"]);
-    let rmdir_ok = !path_exists(b"/APPTEST");
-    report_step(out, b"applet-rmdir-data", rmdir_ok);
-    ok &= rmdir_ok;
+    ok
+}
+
+/// ADR-903：每进程 cwd —— chdir/getcwd、相对路径、子进程继承与清理。
+fn cwd_suite(job: u64, out: u64) -> bool {
+    fn cwd_is(want: &[u8]) -> bool {
+        let mut buf = [0u8; 64];
+        match rt::getcwd(&mut buf) {
+            Ok(n) => n == want.len() + 1 && &buf[..want.len()] == want && buf[want.len()] == 0,
+            Err(_) => false,
+        }
+    }
+    let mut ok = cwd_is(b"/");
+    report_step(out, b"cwd-initial-root", ok);
+    let mk = rt::mkdir(b"/CWD").is_ok();
+    report_step(out, b"cwd-mkdir-CWD", mk);
+    ok &= mk;
+    let ch = rt::chdir(b"/CWD").is_ok() && cwd_is(b"/CWD");
+    report_step(out, b"cwd-chdir-abs", ch);
+    ok &= ch;
+    // 负样本：不存在目录/普通文件必须 chdir 失败且不改旧 cwd；过小 getcwd 缓冲必须失败。
+    let mut tiny = [0u8; 2];
+    let fail_closed = rt::chdir(b"/NO_SUCH_CWD").is_err()
+        && rt::chdir(b"/etc/MOTD.TXT").is_err()
+        && cwd_is(b"/CWD")
+        && rt::getcwd(&mut tiny).is_err();
+    report_step(out, b"cwd-fail-closed", fail_closed);
+    ok &= fail_closed;
+    // 子进程继承 /CWD；相对 mkdir REL 落在 /CWD/REL（而不是根 /REL）。
+    let rel_mk = run_applet(job, out, b"mkdir-rel", &[b"mkdir", b"REL"]);
+    let rel_seen = path_exists(b"/CWD/REL");
+    let rel_root_absent = !path_exists(b"/REL");
+    report_step(out, b"cwd-child-inherit-relative-mkdir", rel_mk && rel_seen && rel_root_absent);
+    ok &= rel_mk && rel_seen && rel_root_absent;
+    let ch_rel = rt::chdir(b"REL").is_ok() && cwd_is(b"/CWD/REL");
+    report_step(out, b"cwd-chdir-relative", ch_rel);
+    ok &= ch_rel;
+    let ls_rel = run_applet(job, out, b"ls-dotdot", &[b"ls", b".."]);
+    ok &= ls_rel;
+    let ch_up = rt::chdir(b"..").is_ok() && cwd_is(b"/CWD");
+    report_step(out, b"cwd-chdir-dotdot", ch_up);
+    ok &= ch_up;
+    let ch_root = rt::chdir(b"/").is_ok() && cwd_is(b"/");
+    report_step(out, b"cwd-chdir-root", ch_root);
+    ok &= ch_root;
+    let clean = run_applet(job, out, b"rmdir-rel", &[b"rmdir", b"/CWD/REL"])
+        && run_applet(job, out, b"rmdir-cwd", &[b"rmdir", b"/CWD"])
+        && !path_exists(b"/CWD");
+    report_step(out, b"cwd-cleanup", clean);
+    ok &= clean;
     ok
 }
 
@@ -224,7 +307,9 @@ pub extern "C" fn _start(si_va: u64) -> ! {
     report_step(out_h, b"busybox-exec-exit0", bb_ok);
     let applets_ok = applet_suite(job_h, out_h);
     report_step(out_h, b"applet-suite", applets_ok);
-    if motd_ok && marker_ok && bb_ok && applets_ok {
+    let cwd_ok = cwd_suite(job_h, out_h);
+    report_step(out_h, b"cwd-suite", cwd_ok);
+    if motd_ok && marker_ok && bb_ok && applets_ok && cwd_ok {
         say(out_h, b"p2-init: VERDICT PASS\n");
         rt::exit(0);
     }

@@ -2,14 +2,14 @@
   "files": {
     "ar_chunked.py": "66bf4e6a155efb78c80bbdef0b1ce57e1e1ca69f40a20478dd4803215c433000",
     "argon2_stubs.c": "bd805e97dba947ec313121648c121b35bbc818f44921a9c7e405abe55e459b80",
-    "aurora-musl-clang": "8e6b1def884cde7b37cc76d1dcf54c35633c4888c5c2379e7f6d03441c160033",
+    "aurora-musl-clang": "c2eeffe9fc1ab3f4c5fafae35dc17c6338c8c824dfd69df2d02fb0864f0824a3",
     "aurora.ld": "9478d568c80653e35834371f842306a0439f0412ae393500be60c4e4b8c72004",
     "build.sh": "784d5f8419aa56acf9c83284b6c18c18506eb7f458467e7221080513b751d7d8",
     "build_dyn.sh": "aa163899c3c865da22dcc56dbc4d1aaa5e72e9e3ece6b424d4af641fe0bec193",
     "busybox-s5.config": "7b48fbade9633b4394c074c770d45a29f11d8a7a33350feffb24cb203a4266e7",
     "busybox_alloc.c": "7a3610d808bfa5f740a3edd68b96ddfc7135c7ea102ef9f6d28197ba8e6027a8",
     "busybox_stubs.c": "7c2bea8db968c67fe15165bb3eb8301237d129c6c48f101015ec8ecc9523b636",
-    "configure_busybox.py": "746f1dad9cc087d45836ad102d45c8b2468eb3f0e4c12b25c7176d5501cf71a7",
+    "configure_busybox.py": "a84d7e3d07f1245e255514e8c6a8c8b4e950372931c4fbf898d2f1c5e57b3280",
     "gen_login.c": "32067ac8e0e5101c9e29d545721635a02b4d0544997ef7a69ff415dd3822cdcd",
     "hello_musl_aurora.c": "d7948d534bb0a8d8cf3fdc9848f91c2f9ae827c472b67f59341f86b088759045",
     "licenses/Argon2-20171227-LICENSE": "bc966792a7c90df9a3102f47917792cb481e80f0e6a3e45edf9ad144f2ed2215",
@@ -18,16 +18,16 @@
     "licenses/musl-1.2.5-COPYRIGHT": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af",
     "login.c": "c6c01e6a583d39ae2b247bb998f92702f6d8f9a8c92589a12c02d2c02cbded65",
     "pipe_io.c": "aa45129a2e72f8a040fb48db45aec2ba48b4961ce18b2d8bdb9e530e62cc2906",
-    "port_musl.py": "3194047d314299f6786c4ebff23d2aa0e23f1376ae41cc89c4058dfe8e19d8a8",
-    "prepare_busybox.py": "d3254c4913c7dd3018abb35c629c4022c67d592b358f9c32b887d463fd10ff3c",
+    "port_musl.py": "bb316cfa59bec9854dc289e991d36e5c972f1de881197c8105871b1de1c7375c",
+    "prepare_busybox.py": "6a5d569107e40688293a6df276a0133cc47b3c1c36f0c6be2c084d80347225c8",
     "verify_elf.py": "dda2c82aa2d5da677cae8e852fb40e35f9cabedf05af24369f4dd75fe9c978ac"
   },
   "fixtures": {
-    "busybox.elf": "5d2c2dc35884cd22db934567bab9f815fd109d3a055e74d8cffc851db95bdf16",
-    "chello.elf": "efa5a15304aeb9f05943122af76f520f93f10a4cc4c9d1ae042aba453ebe23a8",
-    "cpipe.elf": "b6b9efdbc1d72d6e02c4e5cfcc424247c1010b6d2d8536f7d7ef9c3b097624a4",
+    "busybox.elf": "86b28d30e70b7ccd01c77c69ed43d33612a057567e0a8d9a523f331aeb1d2167",
+    "chello.elf": "66e42966fc940bf34de734ecf1f543a117445b37143ecc550ac8c4248bcb3786",
+    "cpipe.elf": "12c2c98a79ac2329968d9ab015acacdce76fffde58abea966f89c69e4425c104",
     "login.dat": "a2fab6cafcbbff1eb9b4d659ad9553f31a313aba3b2d714af70e81d75bc6d337",
-    "login.elf": "c31d256743f12e5d9726d0a135e938bb6120546b8b6de943736b6bfdc1fc99f8"
+    "login.elf": "c4fa6e0d4d4e2b32f4112f31c3c257f21d22498ee99f7c93187cb101226dbddb"
   },
   "schema": "aurora-s5-source-manifest-v1",
   "sources": [

@@ -459,7 +459,9 @@ U5 = 9
 # user/installprobe +U5 2（.slots read/write_volatile）；total 725→737、U5 253→265。
 # 2026-12-29 ADR-900（S3.3）：user/runtime +U1 2、U5 +7（store_install 127 号、mmap 零页封装）；
 # aurora_store +U5 2、storeprobe +U5 1；total 737→749、U1 161→163、U5 265→275。
-total = 749
+# 2026-12-29 ADR-903（S2.4 续）：user/runtime +U5 2（getcwd 128/chdir 129 syscall 调用块）；
+# total 749→751、U5 275→277。
+total = 751
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -532,7 +534,8 @@ U4 = 77
 # 2026-12-29 ADR-894：user/init/bin/muslprobe +U5 2（handle_of_role 两次角色读取）；U5 251→253。
 # 2026-12-29 ADR-896（S3.2）：user/runtime +4、user/aurora-tools 三入口各 +2、user/installprobe +2；U5 253→265。
 # 2026-12-29 ADR-900（S3.3）：user/runtime +7、aurora_store +2、storeprobe +1；U5 265→275。
-U5 = 275
+# 2026-12-29 ADR-903（S2.4 续）：user/runtime +2（getcwd/chdir）；U5 275→277。
+U5 = 277
 U6 = 55
 
 [modules."arch/x86_64/apic"]
@@ -879,8 +882,10 @@ U5 = 6
 # 用户缓冲（长度/对齐在 safe 封装先核），生命周期到调用返回，上下文 ring3 单线程。
 # ADR-900（S3.3）：store_install 127 号 syscall 调用块与 mmap_bytes_zeroed 的零页写入
 # （U1 9 → 11，U5 70 → 77）；用户缓冲 64 KiB 由 mmap 分配，写入前做长度校验。
+# ADR-903（S2.4 续）：getcwd 128 / chdir 129 syscall 调用块 +2（U5 77 → 79）；buf 与 path
+# 由 safe 封装先核非空/长度上限，指针来源为调用方切片、生命周期到调用返回，ring3 上下文。
 U1 = 11
-U5 = 77
+U5 = 79
 # ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。
 # ADR-270：proc_reap（83 号）的 syscall 调用块 +1。
 # ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。

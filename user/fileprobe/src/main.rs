@@ -345,9 +345,17 @@ pub extern "C" fn _start(_mailbox: u64) -> ! {
         }
 
 
-        // ---- 失败格：相对路径、不存在、未知 flags（bit0=写意图合法，用 2 打"未知位"） ----
+        // ---- 失败格：不存在、未知 flags（bit0=写意图合法，用 2 打"未知位"） ----
+            // ADR-903：相对路径基于当前 cwd（启动任务为 `/`）解析，`SMALL.BIN` 应成功打开；
+            // 归一化为 0 表示成功，并立即关闭，避免句柄计数影响后续基线。
             set_path(0x4942_2e4c_4c41_4d53, 0x0000_0000_0000_004e); // "SMALL.BIN"
-            put(SLOT_REL, sys3(SYS_FILE_OPEN, slots_base() + BUF_PATH, 9, 0));
+            let rel = sys3(SYS_FILE_OPEN, slots_base() + BUF_PATH, 9, 0);
+            if (rel as i64) >= 0 {
+                let _ = sys3(SYS_HANDLE_CLOSE, rel, 0, 0);
+                put(SLOT_REL, 0);
+            } else {
+                put(SLOT_REL, rel);
+            }
             set_path(0x0000_0000_4550_4f4e_2f, 0); // "/NOPE"
             put(SLOT_MISSING, sys3(SYS_FILE_OPEN, slots_base() + BUF_PATH, 5, 0));
             set_path(0x422e_4c4c_414d_532f, 0x0000_0000_0000_4e49);

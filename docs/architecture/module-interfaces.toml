@@ -1890,7 +1890,7 @@ known_scc = [
   "capability->sync" = 7
   # ADR-730: current_of(self_slot()) in sys_mmap => measured 546.
   # ADR-892：sys_mount/umount2/switch_root 的 TrapFrame 引用等，sched->arch 553→562。
-  "sched->arch" = 604  # ADR-894：577→583；ADR-896：blockdev 入口 583→598；ADR-900：store_install 127 号、资源袋 release 路径与 stat mode，598→604（登记增长）
+  "sched->arch" = 610  # ADR-894：577→583；ADR-896：blockdev 入口 583→598；ADR-900：store_install 127 号、资源袋 release 路径与 stat mode，598→604（登记增长）；ADR-903：sys_getcwd/sys_chdir 的 TrapFrame 签名等 604→610
   # ADR-899：资源袋子重构/存储 ABI 引用的诊断统计，实测 11→13。
   "sched->diagnostics" = 13
   "sched->boot" = 1
@@ -1914,9 +1914,9 @@ known_scc = [
   # ADR-754: +1 (`spawn_user_held` 的签名里 `mm::MmError` 那一行；保持位本身不碰 memory)。
   # ADR-861：dyntable 从 memory 提升为 crate 根叶模块；实测 sched->memory 仍为 265
   # （`use` 行不计站点，别名只挡住信号正文里的 `dyntable::` 短名），棘轮不变。
-  "sched->memory" = 281  # ADR-894：lazy_new_file_group/LazyFileErr/MAX_FILE_GROUP_PAGES/mprotect_range 与 ktest 十格的 mm 引用，266→281
+  "sched->memory" = 284  # ADR-894：lazy_new_file_group/LazyFileErr/MAX_FILE_GROUP_PAGES/mprotect_range 与 ktest 十格的 mm 引用，266→281；ADR-903：cwd 槽池 proc_get/set/current_cwd 的 3 处 mm::with_vmm_lock，281→284
   "sched->network" = 151
-  "sched->storage" = 138  # ADR-895 S3.1：exec_gate_aurora 的视图分发（Partition 签名＋PartitionView 分支），134→136；ADR-899/900：混后端 blk 与 store ABI，136→138（ADR-894 先例：随规则登记增长）
+  "sched->storage" = 154  # ADR-895 S3.1：exec_gate_aurora 的视图分发（Partition 签名＋PartitionView 分支），134→136；ADR-899/900：混后端 blk 与 store ABI，136→138（ADR-894 先例：随规则登记增长）；ADR-903：相对路径/cwd 解析接入 root_arg/fs_open/vfs_ro 与 sys_file_seek StatV1 size，138→154
   # ADR-872：signal::interrupt_pending 接入等待中断；sched/user.rs 顶层引入
   # `crate::sync::{WaitError, WaitOutcome}`，等待分支改裸名，棘轮 36→34。
   # ADR-878：删除 18/29 约 3 秒超时兜底——不再引用等待队列摘链/定时器取消与墙钟预算，

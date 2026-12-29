@@ -126,6 +126,15 @@ is_tradeoff = false
 cost = "AspaceEntry 152 B x 32768 = 4.75 MiB 静态表（见 memory_cost）"
 
 [[const]]
+kernel_const = "MAX_CWD_SLOTS"
+value = 64
+section = "process"
+linux_source = "fs/fs_struct.c: 每进程 struct fs_struct 持有 pwd/dentry（Linux 动态分配）"
+reason = "ADR-903：不把 256 B cwd 内嵌进 32768 个 ProcEntry（会新增 8 MiB 静态表，重踩 ADR-179 的 .bss 坑）；改为 64 格按需槽池，未 chdir 的进程零占用，满池时 chdir 显式失败而非静默退回 /。"
+is_tradeoff = true
+cost = "64 x (2 B len + 256 B text + used 对齐) ≈ 16.1 KiB 静态池，位于 ProcState 内"
+
+[[const]]
 kernel_const = "MAX_ADDR_SPACES"
 value = 32768
 section = "aspace"

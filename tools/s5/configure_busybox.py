@@ -10,6 +10,13 @@ enabled = {
     "CAT", "ECHO", "TRUE", "FALSE", "WC", "GREP",
     # ADR-902（S2.4 首片）：文件与目录基础工具，覆盖 ls/mkdir/rmdir/rm/mv/cp/head/tail/sort/pwd。
     "LS", "MKDIR", "RMDIR", "RM", "MV", "CP", "PWD", "HEAD", "TAIL", "SORT",
+    # ADR-903（S2.4 续）：find/sed/awk/tar 文本与归档工具；find 打开常用筛选谓词。
+    "FIND", "FEATURE_FIND_TYPE", "FEATURE_FIND_MAXDEPTH", "FEATURE_FIND_NOT",
+    "FEATURE_FIND_PRUNE", "FEATURE_FIND_SIZE", "FEATURE_FIND_PATH", "FEATURE_FIND_EMPTY",
+    "SED",
+    "AWK",
+    "TAR", "FEATURE_TAR_CREATE", "FEATURE_TAR_GNU_EXTENSIONS",
+    "FEATURE_TAR_OLDGNU_COMPATIBILITY",
 }
 disabled = {"PIE", "LONG_OPTS", "DESKTOP"}
 lines = path.read_text(encoding="utf-8").splitlines()

@@ -169,10 +169,10 @@ pub enum AtJoinError {
     TooManyComponents,
 }
 
-/// `*at` 路径拼接与归一化纯函数（不引入进程 cwd）：
+/// `*at` 路径拼接与归一化纯函数（进程 cwd 由调用方显式传入，不读全局状态）：
 /// - `raw` 以 `/` 开头：忽略 `dir_base`（同 Linux）；
 /// - `raw` 相对且 `dir_base` 为 `Some`：拼 `dir_base + raw`（按斜杠衔接）；
-/// - `dir_base` 为 `None`（`AT_FDCWD`）时仅接受绝对 `raw`（无进程 cwd 概念，显式拒绝相对路径）。
+/// - `raw` 相对且 `dir_base` 为 `None`：拒绝（调用方若代表 `AT_FDCWD` 须先传当前 cwd）。
 /// 归一化消除 `.`、重复 `/`，`..` 回退一级但绝不越过根 `/`；组件数上限 16。
 pub fn join_at_path(dir_base: Option<&[u8]>, raw: &[u8], out: &mut [u8]) -> Result<usize, AtJoinError> {
     if raw.is_empty() {

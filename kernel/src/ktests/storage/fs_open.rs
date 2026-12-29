@@ -243,9 +243,16 @@ fn syscall_cells(fs: &ReadOnlyFs<'_>, small: &vfs_ro::Entry, direct: &[u8; 100])
     // 路径与权限形状。
     let len0 = call(&mut fr, user::SYS_FILE_OPEN, va.0, 0, 0);
     ok &= fail("open len 0", len0, user::E_INVALID);
+    // ADR-903：相对路径从当前 cwd 解析；启动任务 cwd 为 /，故 `SMALL.BIN` 必须打开与 /SMALL.BIN 同一文件。
     if put_user(va.0, 0, &SMALL[1..]) {
         let rel = call(&mut fr, user::SYS_FILE_OPEN, va.0, (SMALL.len() - 1) as u64, 0);
-        ok &= fail("open 非绝对路径", rel, user::E_INVALID);
+        let rel_ok = (rel as i64) >= 0;
+        if rel_ok {
+            call(&mut fr, user::SYS_HANDLE_CLOSE, rel, 0, 0);
+        } else {
+            crate::log_fatal!("fs-open: 相对路径打开失败 {}", rel);
+        }
+        ok &= rel_ok;
     } else {
         ok = false;
     }
@@ -928,7 +935,7 @@ fn t_fs_open_ring3() -> bool {
     ok &= cell_eq(box_[(fp::DIR_SIZE_SUM / 8) as usize], expect::ROOT_SIZE_SUM, "readdir 大小和");
     ok &= cell_eq(box_[(fp::READ_DIR / 8) as usize], user::E_IS_DIR, "read 目录");
     ok &= cell_eq(box_[(fp::DIR_SEEK / 8) as usize], user::E_NOT_SUPPORTED, "目录 seek");
-    ok &= cell_eq(box_[(fp::REL / 8) as usize], user::E_INVALID, "相对路径");
+    ok &= cell_eq(box_[(fp::REL / 8) as usize], 0, "相对路径成功");
     ok &= cell_eq(box_[(fp::MISSING / 8) as usize], user::E_NOT_FOUND, "不存在");
     ok &= cell_eq(box_[(fp::FLAGS / 8) as usize], user::E_NOT_SUPPORTED, "非零 flags");
     ok &= cell_eq(box_[(fp::CLOSE / 8) as usize], 0, "close 文件");

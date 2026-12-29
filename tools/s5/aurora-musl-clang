@@ -15,7 +15,7 @@ for arg in "$@"; do
         -r|-Wl,-r|-Wl,-r,*) relocatable=1 ;;
     esac
 done
-COMMON="--target=x86_64-linux-musl -nostdinc -isystem $PREFIX/include -isystem $SRC/arch/x86_64 -isystem $SRC/arch/generic -isystem $SRC/src/include -isystem $SRC/src/internal -fno-pie -fno-pic -mcmodel=large -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -msoft-float -fno-vectorize -fno-slp-vectorize -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables"
+COMMON="--target=x86_64-linux-musl -nostdinc -isystem $PREFIX/include -isystem $SRC/arch/x86_64 -isystem $SRC/arch/generic -isystem $SRC/src/include -isystem $SRC/src/internal -fno-pie -fno-pic -mcmodel=large -mno-red-zone -msse -msse2 -fno-vectorize -fno-slp-vectorize -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables"
 if test "$relocatable" = 1; then
     exec "$CC" $COMMON "$@"
 fi
