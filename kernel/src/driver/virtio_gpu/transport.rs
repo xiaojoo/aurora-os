@@ -7,7 +7,7 @@
 
 use super::GpuError;
 use crate::driver::virtio::{
-    self, Cap, CAP_COMMON_CFG, CAP_NOTIFY_CFG, ACKNOWLEDGE, CC_DF, CC_DFSELECT,
+    self, Cap, CAP_COMMON_CFG, CAP_DEVICE_CFG, CAP_NOTIFY_CFG, ACKNOWLEDGE, CC_DF, CC_DFSELECT,
     CC_NUM_QUEUES, CC_QUEUE_DESC_HI, CC_QUEUE_DESC_LO, CC_QUEUE_DEVICE_HI, CC_QUEUE_DEVICE_LO,
     CC_QUEUE_DRIVER_HI, CC_QUEUE_DRIVER_LO, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF,
     CC_QUEUE_SELECT, CC_QUEUE_SIZE, CC_STATUS, CC_GF, CC_GFSELECT, DRIVER, DRIVER_OK, FAILED,
@@ -55,6 +55,8 @@ pub struct Link {
     pub common_off: u32,
     pub notify_off: u32,
     pub notify_mult: u32,
+    pub device_cfg: Option<MmioHandle>,
+    pub device_off: u32,
     pub vendor: u16,
     pub device: u16,
     pub df0: u32,
@@ -65,7 +67,7 @@ pub struct Link {
     pub q1_max: u16,
 }
 
-fn map_bar(ctx: &DriverCtx, dev: &Dev, c: &Cap, have: &mut [Option<(u8, MmioHandle)>; 2]) -> Result<MmioHandle, GpuError> {
+fn map_bar(ctx: &DriverCtx, dev: &Dev, c: &Cap, have: &mut [Option<(u8, MmioHandle)>; 3]) -> Result<MmioHandle, GpuError> {
     for e in have.iter().flatten() {
         if e.0 == c.bar {
             return Ok(e.1);
@@ -90,7 +92,7 @@ fn map_bar(ctx: &DriverCtx, dev: &Dev, c: &Cap, have: &mut [Option<(u8, MmioHand
     Err(GpuError::BadBar(c.bar))
 }
 
-fn release_bars(ctx: &DriverCtx, have: &[Option<(u8, MmioHandle)>; 2]) {
+fn release_bars(ctx: &DriverCtx, have: &[Option<(u8, MmioHandle)>; 3]) {
     for e in have.iter().flatten() {
         let _ = ctx.release_mmio(e.1);
     }
@@ -189,7 +191,23 @@ pub fn control_cmd(
         return Err(GpuError::BadRespLen(len));
     }
     ctx.dma_copy_out(core_cmd, super::gpu_proto::RESP_OFF, &mut resp[..n]).map_err(GpuError::Ctx)?;
+    if let (Some(rf), Some(cf)) = (super::gpu_proto::fence_of(resp), super::gpu_proto::fence_of(req)) {
+        if rf != cf {
+            return Err(GpuError::BadFence { want: cf, got: rf });
+        }
+    } else {
+        return Err(GpuError::BadRespLen(len));
+    }
     let ty = super::gpu_proto::resp_type(resp).ok_or(GpuError::BadRespLen(len))?;
+    let req_ty = super::gpu_proto::get_u32(req, 0).ok_or(GpuError::BadCommand)?;
+    if let Some(want) = super::gpu_proto::expected_ok(req_ty) {
+        if ty != want && !super::gpu_proto::is_error_resp(ty) {
+            return Err(GpuError::BadRespType(ty));
+        }
+        if ty == want && ty == super::gpu_proto::RESP_OK_DISPLAY_INFO && n < super::gpu_proto::DISPLAY_INFO_BYTES {
+            return Err(GpuError::BadRespLen(len));
+        }
+    }
     Ok(ty)
 }
 
@@ -222,6 +240,18 @@ pub fn cursor_cmd(
         return Err(GpuError::BadUsedId(id));
     }
     Ok(())
+}
+
+/// 读设备配置空间的 `events_read`（偏移 0）；无 DEVICE_CFG 能力时返回错误。
+pub fn events_read(ctx: &DriverCtx, link: &Link) -> Result<u32, GpuError> {
+    let h = link.device_cfg.ok_or(GpuError::NoDeviceCap)?;
+    ctx.read32(h, link.device_off as usize).map_err(GpuError::Ctx)
+}
+
+/// 写 `events_clear`（偏移 4）确认事件位；无 DEVICE_CFG 能力时返回错误。
+pub fn events_clear(ctx: &DriverCtx, link: &Link, mask: u32) -> Result<(), GpuError> {
+    let h = link.device_cfg.ok_or(GpuError::NoDeviceCap)?;
+    ctx.write32(h, link.device_off as usize + 4, mask).map_err(GpuError::Ctx)
 }
 
 fn reset_and_features(ctx: &DriverCtx, link: &Link) -> Result<(u32, u32, u16), GpuError> {
@@ -333,11 +363,12 @@ pub fn start(ctx: &DriverCtx, dev: &Dev) -> Result<(Link, Queue, Queue, DmaHandl
     let (n, caps) = virtio::read_caps(dev).map_err(GpuError::Virtio)?;
     let common = virtio::find_cap(&caps, n, CAP_COMMON_CFG).ok_or(GpuError::NoCommonCap)?;
     let notify = virtio::find_cap(&caps, n, CAP_NOTIFY_CFG).ok_or(GpuError::NoNotifyCap)?;
+    let device_cap = virtio::find_cap(&caps, n, CAP_DEVICE_CFG);
     crate::log_info!(
         "virtio-gpu(caps): common bar={} off={:#x} len={:#x} notify bar={} off={:#x} len={:#x} mult={} caps={}",
         common.bar, common.offset, common.length, notify.bar, notify.offset, notify.length, notify.notify_mult, n
     );
-    let mut bars: [Option<(u8, MmioHandle)>; 2] = [None, None];
+    let mut bars: [Option<(u8, MmioHandle)>; 3] = [None, None, None];
     let common_h = match map_bar(ctx, dev, &common, &mut bars) {
         Ok(h) => h,
         Err(e) => {
@@ -352,12 +383,24 @@ pub fn start(ctx: &DriverCtx, dev: &Dev) -> Result<(Link, Queue, Queue, DmaHandl
             return Err(e);
         }
     };
+    let (device_cfg, device_off) = match device_cap {
+        Some(dc) => match map_bar(ctx, dev, &dc, &mut bars) {
+            Ok(h) => (Some(h), dc.offset),
+            Err(e) => {
+                release_bars(ctx, &bars);
+                return Err(e);
+            }
+        },
+        None => (None, 0),
+    };
     let mut link = Link {
         common: common_h,
         notify: notify_h,
         common_off: common.offset,
         notify_off: notify.offset,
         notify_mult: notify.notify_mult,
+        device_cfg,
+        device_off,
         vendor: dev.vendor,
         device: dev.device,
         df0: 0,

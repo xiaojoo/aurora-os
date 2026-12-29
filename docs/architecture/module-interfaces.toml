@@ -1257,10 +1257,12 @@ public_api = [
   # ADR-905～908：virtio-gpu 2D 驱动（复用 virtio capability 只读解析）
   "virtio::find_cap", "virtio::read_caps", "virtio::wait_u16", "virtio::MOD_VIRTIO",
   "virtio_gpu::init", "gpu_res::ensure_primary", "gpu_res::present_rect_with", "gpu_res::PrimaryInfo",
+  "gpu_res::ResourceTable", "transport::events_clear", "transport::events_read",
   "transport::Link", "transport::Queue", "transport::control_cmd", "transport::find_gpu", "transport::start",
   "cursor::CursorStats", "cursor::ensure_cursor", "cursor::move_cursor", "cursor::hide_cursor", "cursor::stats",
   "gpu_proto::DISPLAY_INFO_BYTES", "gpu_proto::FORMAT_B8G8R8A8_UNORM", "gpu_proto::HDR_BYTES",
   "gpu_proto::MAX_PMODES", "gpu_proto::REQ_LIMIT", "gpu_proto::RESP_LIMIT", "gpu_proto::RESP_OFF",
+  "gpu_proto::resource_unref",
   "gpu_proto::RESP_OK_DISPLAY_INFO", "gpu_proto::RESP_OK_NODATA", "gpu_proto::SMALL_REQ",
   "gpu_proto::PMode", "gpu_proto::Rect", "gpu_proto::clip_rect", "gpu_proto::get_display_info",
   "gpu_proto::parse_display_info", "gpu_proto::resource_attach_backing", "gpu_proto::resource_create_2d",

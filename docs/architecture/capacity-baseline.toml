@@ -876,3 +876,15 @@ linux_source = "VirtIO GPU 设备规范 VIRTIO_GPU_CMD_GET_DISPLAY_INFO：响应
 reason = "协议响应结构宽度固定 16，不是开发机拍值；从响应里解析出的模式数量超过 16 按坏响应拒绝。"
 is_tradeoff = false
 cost = "16 x 24 B = 384 B 的模式表（Linux virtio_gpu_display_info 同样固定 16 项）"
+
+# ADR-906：VirtIO-GPU 通用 2D 资源表定长槽数（主资源/光标之外的创建-释放循环与隔离态）。
+
+[[const]]
+kernel_const = "MAX_GPU_RESOURCES"
+value = 8
+section = "driver"
+source_root = "kernel/src/driver"
+linux_source = "Linux drivers/gpu/drm/virtio/virtgpu_drv.h 按需动态分配 host 资源表；本内核无堆资源管理器，固定槽参照 DRM dumb 缓冲典型少量并发的取舍"
+reason = "固定 8 槽覆盖主资源之外的通用资源创建/释放、代次复用与 Quarantined 隔离验证；满了明确返回 ResourceTableFull，不静默覆盖。"
+is_tradeoff = true
+cost = "8 槽 x ResourceSlot（约 64 B）≈ 512 B，放在 Core 状态锁内"

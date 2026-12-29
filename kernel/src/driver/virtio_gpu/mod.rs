@@ -18,6 +18,8 @@ pub mod cursor;
 pub use gpu_proto::{PMode, Rect};
 pub use gpu_res::{
     ensure_primary, flush_rect, present_rect_with, release_primary, set_scanout_full, write_rect_with, PrimaryInfo,
+    create_resource, release_resource, resource_info, resource_flush, resource_count, ResourceHandle, ResourceInfo,
+    ResourceState, ResourceStats, MAX_GPU_RESOURCES, quarantine_resource, release_quarantined,
 };
 pub use cursor::CursorStats;
 use crate::driver::virtio::MOD_VIRTIO;
@@ -66,6 +68,13 @@ pub enum GpuError {
     UsedTimeout,
     BadUsedId(u32),
     BadRespLen(u32),
+    BadFence { want: u64, got: u64 },
+    BadRespType(u32),
+    NoDeviceCap,
+    InvalidResource,
+    StaleGeneration,
+    ResourceStateInvalid,
+    ResourceTableFull,
     BadCommand,
     DeviceResp(u32),
     BadMode { w: u32, h: u32 },
@@ -121,6 +130,7 @@ struct State {
     primary: Option<PrimaryRes>,
     cursor: Option<cursor::CursorRes>,
     cursor_visible: bool,
+    resources: gpu_res::ResourceTable,
 }
 
 struct Core {
@@ -161,6 +171,13 @@ impl GpuError {
             GpuError::UsedTimeout => "UsedTimeout",
             GpuError::BadUsedId(_) => "BadUsedId",
             GpuError::BadRespLen(_) => "BadRespLen",
+            GpuError::BadFence { .. } => "BadFence",
+            GpuError::BadRespType(_) => "BadRespType",
+            GpuError::NoDeviceCap => "NoDeviceCap",
+            GpuError::InvalidResource => "InvalidResource",
+            GpuError::StaleGeneration => "StaleGeneration",
+            GpuError::ResourceStateInvalid => "ResourceStateInvalid",
+            GpuError::ResourceTableFull => "ResourceTableFull",
             GpuError::BadCommand => "BadCommand",
             GpuError::DeviceResp(_) => "DeviceResp",
             GpuError::BadMode { .. } => "BadMode",
@@ -262,7 +279,10 @@ fn probe_and_init() -> Result<GpuInfo, GpuError> {
         link,
         cmd,
         info,
-        state: OpenSpinLock::new(crate::sync::RANK_GROW, State { ctrl_q: q, cursor_q, primary: None, cursor: None, cursor_visible: false }),
+        state: OpenSpinLock::new(crate::sync::RANK_GROW, State {
+            ctrl_q: q, cursor_q, primary: None, cursor: None, cursor_visible: false,
+            resources: gpu_res::ResourceTable::new(),
+        }),
     };
     CORE.init(core).map_err(|_| GpuError::Busy)?;
     Ok(info)
@@ -292,6 +312,18 @@ pub fn send_raw(req: &[u8], resp: &mut [u8]) -> Result<u32, GpuError> {
     let c = CORE.get().ok_or(GpuError::NotReady)?;
     let mut st = c.state.lock();
     transport::control_cmd(&c.ctx, &c.link, c.cmd, &mut st.get().ctrl_q, req, resp)
+}
+
+/// 读设备配置空间事件位（events_read）。
+pub fn events_read() -> Result<u32, GpuError> {
+    let c = CORE.get().ok_or(GpuError::NotReady)?;
+    transport::events_read(&c.ctx, &c.link)
+}
+
+/// 确认并清除设备事件位（events_clear）。
+pub fn events_clear(mask: u32) -> Result<(), GpuError> {
+    let c = CORE.get().ok_or(GpuError::NotReady)?;
+    transport::events_clear(&c.ctx, &c.link, mask)
 }
 
 pub fn module_owner() -> ModuleId {

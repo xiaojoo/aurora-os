@@ -17,17 +17,24 @@ pub const RESP_OFF: usize = 2048;
 // 请求类型
 pub const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 pub const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+pub const CMD_RESOURCE_UNREF: u32 = 0x0102;
 pub const CMD_SET_SCANOUT: u32 = 0x0103;
 pub const CMD_RESOURCE_FLUSH: u32 = 0x0104;
 pub const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 pub const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 pub const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
+pub const CMD_GET_CAPSET_INFO: u32 = 0x0108;
+pub const CMD_GET_CAPSET: u32 = 0x0109;
+pub const CMD_GET_EDID: u32 = 0x010A;
 pub const CMD_UPDATE_CURSOR: u32 = 0x0300;
 pub const CMD_MOVE_CURSOR: u32 = 0x0301;
 
 // 响应类型
 pub const RESP_OK_NODATA: u32 = 0x1100;
 pub const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+pub const RESP_OK_CAPSET_INFO: u32 = 0x1102;
+pub const RESP_OK_CAPSET: u32 = 0x1103;
+pub const RESP_OK_EDID: u32 = 0x1104;
 pub const RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 pub const RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
@@ -110,6 +117,17 @@ fn header(buf: &mut [u8], ty: u32) -> Option<&mut [u8]> {
     Some(dst)
 }
 
+/// 给已编码请求设置 fence id（用户态/驱动可用于完成匹配）。
+pub fn set_fence(buf: &mut [u8], fence: u64) -> bool {
+    put_u64(buf, 8, fence)
+}
+
+/// 读请求或响应头里的 fence id。
+pub fn fence_of(buf: &[u8]) -> Option<u64> {
+    let s = buf.get(8..16)?;
+    Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
 fn put_rect(buf: &mut [u8], off: usize, r: Rect) -> bool {
     put_u32(buf, off, r.x)
         && put_u32(buf, off + 4, r.y)
@@ -148,6 +166,72 @@ pub fn resource_detach_backing(buf: &mut [u8], id: u32) -> Option<usize> {
     let dst = header(buf, CMD_RESOURCE_DETACH_BACKING)?;
     if !put_u32(dst, 24, id) { return None; }
     Some(28)
+}
+
+/// `RESOURCE_UNREF`：头 + resource_id + padding = 32 字节。
+pub fn resource_unref(buf: &mut [u8], id: u32) -> Option<usize> {
+    let dst = header(buf, CMD_RESOURCE_UNREF)?;
+    if !put_u32(dst, 24, id) || !put_u32(dst, 28, 0) { return None; }
+    Some(32)
+}
+
+/// `GET_CAPSET_INFO`：头 + capset_index = 28 字节（0x0108）。
+pub fn get_capset_info(buf: &mut [u8], index: u32) -> Option<usize> {
+    let dst = header(buf, CMD_GET_CAPSET_INFO)?;
+    if !put_u32(dst, 24, index) { return None; }
+    Some(28)
+}
+
+/// `GET_CAPSET`：头 + capset_id + version = 32 字节（0x0109）。
+pub fn get_capset(buf: &mut [u8], capset_id: u32, version: u32) -> Option<usize> {
+    let dst = header(buf, CMD_GET_CAPSET)?;
+    if !put_u32(dst, 24, capset_id) || !put_u32(dst, 28, version) { return None; }
+    Some(32)
+}
+
+/// `GET_EDID`：头 + scanout + padding = 32 字节（0x010A）。
+pub fn get_edid(buf: &mut [u8], scanout: u32) -> Option<usize> {
+    let dst = header(buf, CMD_GET_EDID)?;
+    if !put_u32(dst, 24, scanout) || !put_u32(dst, 28, 0) { return None; }
+    Some(32)
+}
+
+/// 请求类型对应的成功响应类型（未列入的命令不强制）。
+pub fn expected_ok(req_ty: u32) -> Option<u32> {
+    match req_ty {
+        CMD_GET_DISPLAY_INFO => Some(RESP_OK_DISPLAY_INFO),
+        CMD_GET_CAPSET_INFO => Some(RESP_OK_CAPSET_INFO),
+        CMD_GET_CAPSET => Some(RESP_OK_CAPSET),
+        CMD_GET_EDID => Some(RESP_OK_EDID),
+        CMD_RESOURCE_CREATE_2D | CMD_RESOURCE_UNREF | CMD_SET_SCANOUT
+        | CMD_RESOURCE_FLUSH | CMD_TRANSFER_TO_HOST_2D
+        | CMD_RESOURCE_ATTACH_BACKING | CMD_RESOURCE_DETACH_BACKING
+        | CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => Some(RESP_OK_NODATA),
+        _ => None,
+    }
+}
+
+/// 响应校验：长度、类型（成功必须是期望类型，或设备错误 0x1200..）、fence 必须与请求一致。
+pub fn response_valid(req: &[u8], resp: &[u8]) -> bool {
+    if req.len() < HDR_BYTES || resp.len() < HDR_BYTES {
+        return false;
+    }
+    let (Some(req_ty), Some(resp_ty), Some(req_f), Some(resp_f)) =
+        (get_u32(req, 0), get_u32(resp, 0), fence_of(req), fence_of(resp)) else { return false };
+    if req_f != resp_f {
+        return false;
+    }
+    if is_error_resp(resp_ty) {
+        return true;
+    }
+    let Some(want) = expected_ok(req_ty) else { return resp_ty >= 0x1100 };
+    if resp_ty != want {
+        return false;
+    }
+    if resp_ty == RESP_OK_DISPLAY_INFO && resp.len() < DISPLAY_INFO_BYTES {
+        return false;
+    }
+    true
 }
 
 /// `SET_SCANOUT`：头 24 + rect 16 + scanout_id 4 + resource_id 4 = 48。
@@ -319,6 +403,41 @@ pub fn selftest() -> bool {
     if clip_rect(1280, 800, Rect::new(1280, 0, 10, 10)).is_some() {
         return false;
     }
+    if resource_unref(&mut b, 7) != Some(32) || get_u32(&b, 24) != Some(7) {
+        return false;
+    }
+    if get_capset_info(&mut b, 3) != Some(28) || get_u32(&b, 24) != Some(3) {
+        return false;
+    }
+    if get_capset(&mut b, 9, 4) != Some(32) || get_u32(&b, 24) != Some(9) || get_u32(&b, 28) != Some(4) {
+        return false;
+    }
+    if get_edid(&mut b, 0) != Some(32) || get_u32(&b, 24) != Some(0) {
+        return false;
+    }
+    // fence 不匹配必须拒绝；响应类型错、长度不足也必须拒绝。
+    let mut reqf = [0u8; SMALL_REQ];
+    let _ = resource_unref(&mut reqf, 7);
+    let _ = set_fence(&mut reqf, 0x1122_3344_5566_7788);
+    let mut respf = [0u8; HDR_BYTES];
+    let _ = put_u32(&mut respf, 0, RESP_OK_NODATA);
+    let _ = put_u64(&mut respf, 8, 0x1122_3344_5566_7788);
+    if !response_valid(&reqf[..32], &respf) {
+        return false;
+    }
+    let _ = put_u64(&mut respf, 8, 0x1122_3344_5566_7789);
+    if response_valid(&reqf[..28], &respf) {
+        return false;
+    }
+    let _ = put_u64(&mut respf, 8, 0x1122_3344_5566_7788);
+    let _ = put_u32(&mut respf, 0, RESP_OK_DISPLAY_INFO);
+    if response_valid(&reqf[..28], &respf) {
+        return false;
+    }
+    let _ = put_u32(&mut respf, 0, RESP_OK_NODATA);
+    if response_valid(&reqf[..32], &respf[..20]) {
+        return false;
+    }
     is_error_resp(RESP_ERR_INVALID_RESOURCE_ID) && !is_error_resp(RESP_OK_NODATA)
 }
 
@@ -327,6 +446,9 @@ pub fn resp_name(ty: u32) -> &'static str {
     match ty {
         RESP_OK_NODATA => "OK_NODATA",
         RESP_OK_DISPLAY_INFO => "OK_DISPLAY_INFO",
+        RESP_OK_CAPSET_INFO => "OK_CAPSET_INFO",
+        RESP_OK_CAPSET => "OK_CAPSET",
+        RESP_OK_EDID => "OK_EDID",
         RESP_ERR_UNSPEC => "ERR_UNSPEC",
         RESP_ERR_OUT_OF_MEMORY => "ERR_OUT_OF_MEMORY",
         RESP_ERR_INVALID_SCANOUT_ID => "ERR_INVALID_SCANOUT_ID",

@@ -12,9 +12,14 @@ fn t_virtio_gpu_transport() -> bool {
 
     let pure = proto_selftest();
     if !pure {
-        crate::log_fatal!("virtio-gpu(transport): proto_selftest 失败");
+        crate::log_fatal!("virtio-gpu(transport): proto_selftest 失败（fence/响应类型/长度负样本必须拒绝）");
         ok = false;
     }
+    let ev_read0 = crate::driver::virtio_gpu::events_read();
+    let ev_ok = match ev_read0 {
+        Ok(mask) => crate::driver::virtio_gpu::events_clear(mask).is_ok(),
+        Err(_) => false,
+    };
 
     let inf = match init() {
         Ok(i) => i,
@@ -45,19 +50,20 @@ fn t_virtio_gpu_transport() -> bool {
         && inf.enabled_modes >= 1
         && inf.pmodes.iter().any(|m| m.enabled && m.w == inf.screen_w && m.h == inf.screen_h);
 
-    if !live || !id_ok || !ver_ok || !q_ok || !st_ok || !mode_ok || st_now != inf.status {
+    if !live || !id_ok || !ver_ok || !q_ok || !st_ok || !mode_ok || !ev_ok || st_now != inf.status {
         crate::log_fatal!(
             "virtio-gpu(transport): live={} id={} ver={} q={} st={} st_now={:#x} mode={}",
             live, id_ok, ver_ok, q_ok, st_ok, st_now, mode_ok
         );
+        crate::log_fatal!("virtio-gpu(transport): events_read/clear={} ev={:?}", ev_ok, ev_read0);
         ok = false;
     }
     crate::log_info!(
-        "virtio-gpu(transport): vendor={:#06x} device={:#06x} df0={:#x} df1={:#x} queues={} q0_max={} q0_size={} q1_max={} q1_size={} notify_off=({},{}) status={:#04x} screen={}x{} modes={} proto={} ⇒ {}",
+        "virtio-gpu(transport): vendor={:#06x} device={:#06x} df0={:#x} df1={:#x} queues={} q0_max={} q0_size={} q1_max={} q1_size={} notify_off=({},{}) status={:#04x} screen={}x{} modes={} proto={} events={} ⇒ {}",
         inf.vendor, inf.device, inf.df0, inf.df1, inf.num_queues,
         inf.q0_max, inf.q0_size, inf.q1_max, inf.q1_size,
         inf.q0_notify_off, inf.q1_notify_off, inf.status,
-        inf.screen_w, inf.screen_h, inf.enabled_modes, pure, ok
+        inf.screen_w, inf.screen_h, inf.enabled_modes, pure, ev_ok, ok
     );
     ok
 }
@@ -112,16 +118,68 @@ fn t_virtio_gpu_resource() -> bool {
     // 越界写必须先裁剪：右下越界 8 像素的 16×16 → 只剩 8×8。
     let clipped = write_rect_with(Rect::new(p.w - 8, p.h - 8, 16, 16), |_, _| 0);
     let clip_ok = clipped == Ok(Rect::new(p.w - 8, p.h - 8, 8, 8));
-    if !idem || !shape_ok || !off_ok || !err_resp || !zero_flush || !clip_ok {
+    // G3 生命周期：创建 → Ready → InFlight/Ready → Quarantined(保留 DMA) → 清理 → 代次递增旧句柄失效。
+    use crate::driver::virtio_gpu::{
+        create_resource, quarantine_resource, release_quarantined, release_resource, resource_count,
+        resource_flush, resource_info, GpuError, ResourceHandle, ResourceState,
+    };
+    let mut cycle_ok = true;
+    let r1 = match create_resource(64, 64) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::log_fatal!("virtio-gpu(resource): create_resource 失败 {}", e.name());
+            cycle_ok = false;
+            // 占位避免后续使用未初始化；下面据此跳过 cycle 检查。
+            crate::driver::virtio_gpu::ResourceInfo {
+                handle: ResourceHandle { id: 0, generation: 0 }, state: ResourceState::Free,
+                w: 0, h: 0, stride: 0, bytes: 0, bus: 0, pages: 0, dma_kept: false,
+            }
+        }
+    };
+    let created_ok = cycle_ok && r1.state == ResourceState::Ready && r1.w == 64 && r1.h == 64
+        && r1.stride == 256 && r1.bytes == 16384 && r1.pages == 4 && r1.dma_kept && r1.bus != 0;
+    let fl = resource_flush(r1.handle, Rect::new(0, 0, 16, 16));
+    let flush_ok = fl == Ok(Rect::new(0, 0, 16, 16))
+        && resource_info(r1.handle).map(|i| i.state == ResourceState::Ready).unwrap_or(false);
+    let q_ok = match quarantine_resource(r1.handle) {
+        Ok(q) => q.state == ResourceState::Quarantined && q.dma_kept && q.bus == r1.bus,
+        Err(_) => false,
+    };
+    let q_stats = resource_count();
+    let qstat_ok = q_stats.quarantined >= 1 && q_stats.live >= 1;
+    let cleanup_ok = release_quarantined(r1.handle).is_ok();
+    let r2 = match create_resource(64, 64) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::log_fatal!("virtio-gpu(resource): 二次 create_resource 失败 {}", e.name());
+            cycle_ok = false;
+            r1
+        }
+    };
+    let gen_ok = cycle_ok && r2.handle.id == r1.handle.id && r2.handle.generation == r1.handle.generation + 1
+        && r2.state == ResourceState::Ready;
+    let stale_ok = matches!(release_resource(r1.handle), Err(GpuError::StaleGeneration));
+    let illegal_ok = matches!(release_resource(ResourceHandle { id: 0xDEAD, generation: 1 }), Err(GpuError::InvalidResource));
+    let release_ok = release_resource(r2.handle).is_ok();
+    let gone_ok = matches!(resource_info(r2.handle), Err(GpuError::InvalidResource));
+    let stats_end = resource_count();
+    let end_ok = stats_end.live == 0 && stats_end.quarantined == 0 && stats_end.max_generation >= 2;
+    if !idem || !shape_ok || !off_ok || !err_resp || !zero_flush || !clip_ok
+        || !created_ok || !flush_ok || !q_ok || !qstat_ok || !cleanup_ok || !gen_ok
+        || !stale_ok || !illegal_ok || !release_ok || !gone_ok || !end_ok
+    {
         crate::log_fatal!(
-            "virtio-gpu(resource): idem={} shape={} off={} err_resp={} zero_flush={} clip={}",
-            idem, shape_ok, off_ok, err_resp, zero_flush, clip_ok
+            "virtio-gpu(resource): idem={} shape={} off={} err_resp={} zero_flush={} clip={} lifecycle=[created={} flush={} quarantine={} qstat={} cleanup={} gen={} stale={} illegal={} release={} gone={} end={}]",
+            idem, shape_ok, off_ok, err_resp, zero_flush, clip_ok,
+            created_ok, flush_ok, q_ok, qstat_ok, cleanup_ok, gen_ok, stale_ok, illegal_ok, release_ok, gone_ok, end_ok
         );
         ok = false;
     }
     crate::log_info!(
-        "virtio-gpu(resource): res={} {}x{} stride={} bytes={} pages={} bus={:#x} idem={} off={} err_resp={} zero_flush={} clip={} ⇒ {}",
-        p.id, p.w, p.h, p.stride, p.bytes, p.backing_pages, p.bus, idem, off_ok, err_resp, zero_flush, clip_ok, ok
+        "virtio-gpu(resource): res={} {}x{} stride={} bytes={} pages={} bus={:#x} idem={} off={} err_resp={} zero_flush={} clip={} cycle=[id={:#x} gen={}→{} ready={} flush={} quarantine={} dma_kept={} cleanup={} stale={} illegal={} release={} live={} quar={}] ⇒ {}",
+        p.id, p.w, p.h, p.stride, p.bytes, p.backing_pages, p.bus, idem, off_ok, err_resp, zero_flush, clip_ok,
+        r2.handle.id, r1.handle.generation, r2.handle.generation, created_ok, flush_ok, q_ok, q_ok, cleanup_ok,
+        stale_ok, illegal_ok, release_ok, stats_end.live, stats_end.quarantined, ok
     );
     // 本用例不释放主资源：后续 scanout/光标测试与产品路径要复用它。
     let _ = release_primary; // 让清理入口在特性档里有调用点；真正释放留给退出/重初始化。
