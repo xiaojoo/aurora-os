@@ -60,7 +60,9 @@ PACKAGES = ("host-initramfs", "host-tcp", "host-fw", "host-svc", "host-aurorafs"
             # ADR-879：C10 Core ELF64 构图与 C11 信号 ABI 纯值层宿主测试。
             "host-sigcore", "aurora-user-runtime",
             # ADR-896（S3.2）：AuroraFS 新卷格式与 GPT 装配共享纯库（6 条宿主测试）。
-            "aurorafs-mkfs")
+            "aurorafs-mkfs",
+            # ADR-897（S3.3）：`.aurpkg` v1 固定格式解析/验签纯库（10 条宿主测试）。
+            "aurorafs-pkg")
 
 
 

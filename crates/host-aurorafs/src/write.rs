@@ -1037,6 +1037,317 @@ where
     Ok(Truncated { steps_done: steps, new_len })
 }
 
+// ============================================================================
+// ADR-897（S3.3）：多文件/目录 COW 批事务安装
+// ============================================================================
+
+/// 一次 `.aurpkg` 安装最多包含的条目数（与 `aurorafs-pkg::MAX_ENTRIES` 对齐）。
+pub const MAX_INSTALL_ENTRIES: usize = 16;
+
+/// 批事务里的一条安装项。`mode` 只接受 0 或 1（可执行位）并在本层校验；
+/// 当前 AuroraFS v1 inode 没有 mode 字段，**执行位不落盘**（见 ADR-897 未决项）。
+#[derive(Clone, Copy, Debug)]
+pub struct InstallEntry<'a> {
+    pub path: &'a [u8],
+    pub data: &'a [u8],
+    pub kind: EntryKind,
+    pub mode: u32,
+}
+
+/// 批事务的固定步骤序列。**一次发布，禁止每文件单独发布根**（ADR-895 D5）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallStep {
+    Validate,
+    AllocData,
+    WriteData,
+    AllocInodes,
+    WriteInodes,
+    InsertTree,
+    AllocManifest,
+    WriteManifest,
+    FlushBeforePublish,
+    PublishRoot,
+    FlushAfterPublish,
+}
+
+pub const INSTALL_STEPS: [InstallStep; 11] = [
+    InstallStep::Validate,
+    InstallStep::AllocData,
+    InstallStep::WriteData,
+    InstallStep::AllocInodes,
+    InstallStep::WriteInodes,
+    InstallStep::InsertTree,
+    InstallStep::AllocManifest,
+    InstallStep::WriteManifest,
+    InstallStep::FlushBeforePublish,
+    InstallStep::PublishRoot,
+    InstallStep::FlushAfterPublish,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub steps_done: usize,
+    pub entries: usize,
+    pub data_lba: u64,
+    pub data_blocks: u64,
+    pub inode_lba: u64,
+    pub manifest_lba: u64,
+}
+
+fn existing_dir<S: crate::BlockData>(store: &S, tree_root: u64, parent: &[u8]) -> Result<bool, ExecError<S::Error>> {
+    if parent == b"/" {
+        return Ok(true);
+    }
+    if tree_root == 0 {
+        return Ok(false);
+    }
+    let key = path_hash(parent).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+    let reader = crate::btree::BTreeReader::open(store, tree_root);
+    match reader.lookup(key) {
+        Ok(Some(lba)) if lba != crate::namespace::TOMBSTONE => {
+            let mut bytes = [0u8; SLOT_BYTES];
+            store.read_data(lba, &mut bytes).map_err(ExecError::Store)?;
+            let inode = crate::namespace::decode_inode(&bytes).map_err(|_| ExecError::BTreeOpen)?;
+            Ok(inode.kind == EntryKind::Dir)
+        }
+        Ok(_) => Ok(false),
+        Err(crate::btree::BTreeReadError::Store(e)) => Err(ExecError::Store(e)),
+        Err(crate::btree::BTreeReadError::Format(_)) => Err(ExecError::BTreeOpen),
+    }
+}
+
+/// 一次 COW 批事务安装：先做完纯校验，再分配并写全部数据/inode，一次 B 树插入，
+/// 一次 manifest/root 发布。**唯一的可见性切换点是 `PublishRoot`**；它之前任何一步失败，
+/// 旧根（旧 superblock 槽与旧 manifest/B 树）原样保留，重启 `read_latest` 仍选旧代。
+///
+/// 调用方在调用前应从盘上恢复 `allocator`（`restore_record`）、`tree_root`、`txn`
+/// 与 `entry_count`；本函数不替调用方重新挂载。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_install<S, A>(
+    store: &S,
+    allocator: &mut A,
+    tree_root: &mut u64,
+    txn: &mut crate::TransactionSelection,
+    entries: &[InstallEntry<'_>],
+    alloc_record: crate::alloc::AllocatorRecord,
+    entry_count: u64,
+) -> Result<Installed, ExecError<S::Error>>
+where
+    S: crate::DataStore,
+    A: NodeAllocator,
+{
+    let total_steps = INSTALL_STEPS.len();
+    let mut steps_done = 0usize;
+
+    // ---- Validate：纯校验，不写盘（读旧树只做只读 lookup）
+    if entries.is_empty() || entries.len() > MAX_INSTALL_ENTRIES {
+        return Err(ExecError::Check(WriteError::BadPath(PathError::Invalid)));
+    }
+    let mut total_data_blocks = 0u64;
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.path == b"/" {
+            return Err(ExecError::Check(WriteError::BadPath(PathError::Invalid)));
+        }
+        let (parent, _name) = split_parent(entry.path).map_err(ExecError::Check)?;
+        match entry.kind {
+            EntryKind::File => {
+                if entry.data.is_empty() || entry.data.len() > MAX_OBJECT_BYTES || entry.mode & !1 != 0 {
+                    return Err(ExecError::Check(if entry.data.len() > MAX_OBJECT_BYTES {
+                        WriteError::TooLarge
+                    } else {
+                        WriteError::BadPath(PathError::Invalid)
+                    }));
+                }
+                let sectors = ((entry.data.len() + SLOT_BYTES - 1) / SLOT_BYTES) as u64;
+                total_data_blocks = total_data_blocks
+                    .checked_add(1 + sectors)
+                    .ok_or(ExecError::NoSpace)?;
+            }
+            EntryKind::Dir => {
+                if !entry.data.is_empty() || entry.mode != 0 {
+                    return Err(ExecError::Check(WriteError::BadPath(PathError::Invalid)));
+                }
+            }
+        }
+        for prev in &entries[..i] {
+            if prev.path == entry.path {
+                return Err(ExecError::Check(WriteError::AlreadyExists));
+            }
+        }
+        let parent_in_batch = entries[..i].iter().any(|prev| prev.path == parent && prev.kind == EntryKind::Dir);
+        if !parent_in_batch && !existing_dir(store, *tree_root, parent)? {
+            return Err(ExecError::Check(WriteError::NoParent));
+        }
+        // 目标已存在（墓碑不算存在）⇒ 拒绝，避免批安装静默覆盖旧文件。
+        if *tree_root != 0 {
+            let key = path_hash(entry.path).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+            let reader = crate::btree::BTreeReader::open(store, *tree_root);
+            match reader.lookup(key) {
+                Ok(Some(lba)) if lba != crate::namespace::TOMBSTONE => {
+                    return Err(ExecError::Check(WriteError::AlreadyExists));
+                }
+                Ok(_) => {}
+                Err(crate::btree::BTreeReadError::Store(e)) => return Err(ExecError::Store(e)),
+                Err(crate::btree::BTreeReadError::Format(_)) => return Err(ExecError::BTreeOpen),
+            }
+        }
+    }
+    steps_done += 1;
+
+    // ---- AllocData：全部文件的数据对象一次连续分配（COW，不覆盖旧块）
+    let mut data_base = 0u64;
+    if total_data_blocks > 0 {
+        data_base = allocator.allocate_run(total_data_blocks).map_err(|_| ExecError::AllocData)?;
+    }
+    steps_done += 1;
+
+    // 数据头与最终 root_generation 钉在同一代（与 execute 的 ADR-331/333 同源）。
+    let mut pinned_generation = 0u64;
+    if total_data_blocks > 0 {
+        pinned_generation = allocator
+            .record_for_publish()
+            .map(|r| r.generation)
+            .unwrap_or(alloc_record.generation);
+    }
+
+    // ---- WriteData：每个文件一个 AURORAD 头 + 按扇区逐块写载荷（栈上只 512B）
+    let mut data_cursor = data_base;
+    let mut data_lbas = [0u64; MAX_INSTALL_ENTRIES];
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.kind == EntryKind::File {
+            let sectors = ((entry.data.len() + SLOT_BYTES - 1) / SLOT_BYTES) as u32;
+            let data_lba = data_cursor;
+            data_lbas[i] = data_lba;
+            let payload_crc = crate::crc32c(entry.data);
+            let header = encode_header_for_len(pinned_generation, entry.data.len() as u32, payload_crc)
+                .map_err(|_| ExecError::StepMismatch(2))?;
+            store.write_data(data_lba, &header).map_err(ExecError::Store)?;
+            write_payload_chunked(store, data_lba + 1, entry.data)?;
+            data_cursor += 1 + u64::from(sectors);
+        }
+    }
+    steps_done += 1;
+
+    // ---- AllocInodes：全部 inode 扇区一次连续分配
+    let inode_base = allocator.allocate_run(entries.len() as u64).map_err(|_| ExecError::AllocInode)?;
+    steps_done += 1;
+
+    // ---- WriteInodes：目录 data_lba=0/size=0；文件指向自己的数据对象
+    for (i, entry) in entries.iter().enumerate() {
+        let inode_lba = inode_base + i as u64;
+        let mut path = [0u8; PATH_FIELD_BYTES];
+        path[..entry.path.len()].copy_from_slice(entry.path);
+        let inode = match entry.kind {
+            EntryKind::File => InodeRecord {
+                kind: EntryKind::File,
+                path,
+                path_len: entry.path.len() as u16,
+                data_lba: data_lbas[i],
+                size_bytes: entry.data.len() as u64,
+            },
+            EntryKind::Dir => InodeRecord {
+                kind: EntryKind::Dir,
+                path,
+                path_len: entry.path.len() as u16,
+                data_lba: 0,
+                size_bytes: 0,
+            },
+        };
+        let slot = encode_inode(&inode).map_err(|_| ExecError::StepMismatch(4))?;
+        store.write_data(inode_lba, &slot).map_err(ExecError::Store)?;
+    }
+    steps_done += 1;
+
+    // ---- InsertTree：所有条目进同一棵 COW B 树，但此时还没发布新根
+    let mut next_entry_count = entry_count;
+    {
+        let mut bt = if *tree_root == 0 {
+            BTree::new(store, allocator).map_err(|_| ExecError::BTreeOpen)?
+        } else {
+            BTree::open(store, allocator, *tree_root).map_err(|_| ExecError::BTreeOpen)?
+        };
+        for (i, entry) in entries.iter().enumerate() {
+            let key = path_hash(entry.path).map_err(|e| ExecError::Check(WriteError::BadPath(e)))?;
+            let existed = bt.lookup(key).map_err(|e| ExecError::BTreeInsert(match e {
+                crate::btree::BTreeError::Format(_) => "格式",
+                crate::btree::BTreeError::Store(_) => "存储",
+                crate::btree::BTreeError::Allocate(_) => "分配",
+            }))?.is_some();
+            if !existed {
+                next_entry_count = next_entry_count.checked_add(1).ok_or(ExecError::ManifestWrite)?;
+            }
+            bt.insert(key, inode_base + i as u64).map_err(|e| ExecError::BTreeInsert(match e {
+                crate::btree::BTreeError::Format(_) => "格式",
+                crate::btree::BTreeError::Store(_) => "存储",
+                crate::btree::BTreeError::Allocate(_) => "分配",
+            }))?;
+        }
+        *tree_root = bt.root();
+    }
+    steps_done += 1;
+
+    // ---- AllocManifest：两扇区（AURORAD 头 + AURORAN 清单）
+    let manifest_lba = allocator.allocate_run(2).map_err(|_| ExecError::AllocManifest)?;
+    steps_done += 1;
+
+    // ---- WriteManifest：只编码，落盘由 publish_data_object_transaction 以同代头部写入
+    let manifest = crate::namespace::RootManifest {
+        btree_root_lba: *tree_root,
+        entry_count: next_entry_count,
+    };
+    let manifest_payload = crate::namespace::encode_manifest(&manifest).map_err(|_| ExecError::ManifestWrite)?;
+    steps_done += 1;
+
+    // ---- FlushBeforePublish：全部数据/inode/树节点/manifest 先落盘
+    store.flush().map_err(ExecError::Store)?;
+    steps_done += 1;
+
+    // ---- PublishRoot：唯一原子点（A/B 槽切到对面）
+    let target_slot = match txn.root.slot {
+        crate::Slot::A => crate::Slot::B,
+        crate::Slot::B => crate::Slot::A,
+    };
+    let mut record = allocator.record_for_publish().unwrap_or(alloc_record);
+    record.slot = target_slot;
+    if pinned_generation != 0 {
+        record.generation = pinned_generation;
+    }
+    let next = crate::Superblock {
+        feature_flags: txn.root.superblock.feature_flags,
+        generation: txn.root.superblock.generation + 1,
+        root_lba: manifest_lba,
+        root_generation: record.generation,
+        snapshot_id: txn.root.superblock.snapshot_id,
+        snapshot_parent: txn.root.superblock.snapshot_parent,
+    };
+    let next_txn = crate::publish_data_object_transaction(
+        store,
+        txn,
+        manifest_lba,
+        SLOT_BYTES as u32,
+        &manifest_payload,
+        &next,
+        &record,
+    )
+    .map_err(|_| ExecError::Publish)?;
+    *txn = next_txn;
+    steps_done += 1;
+
+    // ---- FlushAfterPublish：发布后第二道 flush
+    store.flush().map_err(ExecError::Store)?;
+    steps_done += 1;
+
+    debug_assert_eq!(steps_done, total_steps);
+    Ok(Installed {
+        steps_done,
+        entries: entries.len(),
+        data_lba: data_base,
+        data_blocks: total_data_blocks,
+        inode_lba: inode_base,
+        manifest_lba,
+    })
+}
+
 #[cfg(test)]
 mod exec_tests {
     use super::*;
@@ -2346,4 +2657,470 @@ mod tests {
     }
 
 
+}
+
+#[cfg(test)]
+mod install_tests {
+    extern crate alloc;
+    use super::*;
+    use crate::BlockData;
+    use crate::alloc::{AllocatorRecord, CowAllocator};
+    use crate::btree::NodeAllocator;
+    use crate::namespace::{decode_manifest, InodeRecord, Namespace, RootManifest, PATH_FIELD_BYTES};
+    use core::cell::RefCell;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TestIo;
+
+    struct InstallDisk {
+        data: RefCell<Vec<[u8; SLOT_BYTES]>>,
+        slots: RefCell<[[u8; SLOT_BYTES]; 2]>,
+        records: RefCell<[[u8; SLOT_BYTES]; 2]>,
+        writes: RefCell<usize>,
+        fail_write_at: RefCell<Option<usize>>,
+        flushes: RefCell<usize>,
+        fail_flush_at: RefCell<Option<usize>>,
+    }
+
+    impl InstallDisk {
+        fn new(blocks: usize) -> Self {
+            Self {
+                data: RefCell::new(vec![[0u8; SLOT_BYTES]; blocks]),
+                slots: RefCell::new([[0u8; SLOT_BYTES]; 2]),
+                records: RefCell::new([[0u8; SLOT_BYTES]; 2]),
+                writes: RefCell::new(0),
+                fail_write_at: RefCell::new(None),
+                flushes: RefCell::new(0),
+                fail_flush_at: RefCell::new(None),
+            }
+        }
+
+        fn next_write(&self) -> Result<(), TestIo> {
+            let mut n = self.writes.borrow_mut();
+            *n += 1;
+            if *self.fail_write_at.borrow() == Some(*n) {
+                Err(TestIo)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn writes(&self) -> usize { *self.writes.borrow() }
+        fn flushes(&self) -> usize { *self.flushes.borrow() }
+    }
+
+    fn slot_index(slot: crate::Slot) -> usize {
+        match slot { crate::Slot::A => 0, crate::Slot::B => 1 }
+    }
+
+    impl crate::BlockData for InstallDisk {
+        type Error = TestIo;
+        fn read_data(&self, lba: u64, bytes: &mut [u8]) -> Result<(), TestIo> {
+            let data = self.data.borrow();
+            let src = data.get(lba as usize).ok_or(TestIo)?;
+            let n = bytes.len().min(SLOT_BYTES);
+            bytes[..n].copy_from_slice(&src[..n]);
+            Ok(())
+        }
+        fn write_data(&self, lba: u64, bytes: &[u8]) -> Result<(), TestIo> {
+            self.next_write()?;
+            let mut data = self.data.borrow_mut();
+            let dst = data.get_mut(lba as usize).ok_or(TestIo)?;
+            dst.fill(0);
+            let n = bytes.len().min(SLOT_BYTES);
+            dst[..n].copy_from_slice(&bytes[..n]);
+            Ok(())
+        }
+    }
+
+    impl crate::Store for InstallDisk {
+        fn read_slot(&self, slot: crate::Slot) -> Result<[u8; SLOT_BYTES], TestIo> {
+            Ok(self.slots.borrow()[slot_index(slot)])
+        }
+        fn write_slot(&self, slot: crate::Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), TestIo> {
+            self.next_write()?;
+            self.slots.borrow_mut()[slot_index(slot)] = *bytes;
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), TestIo> {
+            let mut n = self.flushes.borrow_mut();
+            *n += 1;
+            if *self.fail_flush_at.borrow() == Some(*n) {
+                Err(TestIo)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl crate::RecordStore for InstallDisk {
+        fn read_record_slot(&self, slot: crate::Slot) -> Result<[u8; SLOT_BYTES], TestIo> {
+            Ok(self.records.borrow()[slot_index(slot)])
+        }
+        fn write_record_slot(&self, slot: crate::Slot, bytes: &[u8; SLOT_BYTES]) -> Result<(), TestIo> {
+            self.next_write()?;
+            self.records.borrow_mut()[slot_index(slot)] = *bytes;
+            Ok(())
+        }
+    }
+
+    impl crate::DataStore for InstallDisk {}
+
+    struct CowNode(CowAllocator<512>);
+    impl NodeAllocator for CowNode {
+        type Error = crate::alloc::AllocError;
+        fn allocate(&mut self) -> Result<u64, Self::Error> {
+            self.0.allocate(1).map(|a| u64::from(a.start))
+        }
+        fn allocate_run(&mut self, count: u64) -> Result<u64, Self::Error> {
+            let n = u32::try_from(count).map_err(|_| crate::alloc::AllocError::InvalidCount)?;
+            self.0.allocate(n).map(|a| u64::from(a.start))
+        }
+        fn record(&self) -> Option<AllocatorRecord> { Some(self.0.record()) }
+        fn record_for_publish(&self) -> Option<AllocatorRecord> { Some(self.0.record_for_publish()) }
+    }
+
+    fn empty_txn() -> crate::TransactionSelection {
+        let alloc = CowAllocator::<512>::new().record();
+        crate::TransactionSelection {
+            root: crate::Selection {
+                slot: crate::Slot::A,
+                superblock: crate::Superblock {
+                    feature_flags: 0,
+                    generation: 0,
+                    root_lba: 0,
+                    root_generation: 0,
+                    snapshot_id: 0,
+                    snapshot_parent: 0,
+                },
+                reason: crate::SelectionReason::Latest,
+            },
+            allocator_slot: crate::Slot::A,
+            allocator: alloc,
+        }
+    }
+
+    fn baseline_entries() -> [InstallEntry<'static>; 2] {
+        [
+            InstallEntry { path: b"/base", data: b"", kind: EntryKind::Dir, mode: 0 },
+            InstallEntry { path: b"/base/old.txt", data: b"old-version", kind: EntryKind::File, mode: 0 },
+        ]
+    }
+
+    fn package_entries<'a>(hello: &'a [u8], readme: &'a [u8]) -> [InstallEntry<'a>; 6] {
+        [
+            InstallEntry { path: b"/pkgs", data: b"", kind: EntryKind::Dir, mode: 0 },
+            InstallEntry { path: b"/pkgs/demo", data: b"", kind: EntryKind::Dir, mode: 0 },
+            InstallEntry { path: b"/pkgs/demo/bin", data: b"", kind: EntryKind::Dir, mode: 0 },
+            InstallEntry { path: b"/pkgs/demo/bin/hello.elf", data: hello, kind: EntryKind::File, mode: 1 },
+            InstallEntry { path: b"/pkgs/demo/share", data: b"", kind: EntryKind::Dir, mode: 0 },
+            InstallEntry { path: b"/pkgs/demo/share/readme.txt", data: readme, kind: EntryKind::File, mode: 0 },
+        ]
+    }
+
+    fn manifest_of(disk: &InstallDisk, root_lba: u64) -> RootManifest {
+        let mut bytes = [0u8; SLOT_BYTES];
+        disk.read_data(root_lba + 1, &mut bytes).unwrap();
+        decode_manifest(&bytes).expect("manifest decodes")
+    }
+
+    fn read_payload(disk: &InstallDisk, data_lba: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut copied = 0usize;
+        let mut lba = data_lba + 1;
+        while copied < len {
+            let mut sector = [0u8; SLOT_BYTES];
+            disk.read_data(lba, &mut sector).unwrap();
+            let take = (len - copied).min(SLOT_BYTES);
+            out[copied..copied + take].copy_from_slice(&sector[..take]);
+            copied += take;
+            lba += 1;
+        }
+        out
+    }
+
+    fn install_baseline() -> (InstallDisk, crate::TransactionSelection) {
+        let disk = InstallDisk::new(256);
+        let mut alloc = CowNode(CowAllocator::new());
+        let mut tree = 0u64;
+        let mut txn = empty_txn();
+        let entries = baseline_entries();
+        let rec = alloc.record().unwrap();
+        let out = execute_install(&disk, &mut alloc, &mut tree, &mut txn, &entries, rec, 0)
+            .expect("baseline install");
+        assert_eq!(out.steps_done, INSTALL_STEPS.len());
+        let on_disk = crate::read_transaction(&disk).expect("baseline transaction");
+        assert_eq!(on_disk.root.slot, txn.root.slot);
+        assert_eq!(on_disk.root.superblock, txn.root.superblock);
+        (disk, on_disk)
+    }
+
+    #[test]
+    fn install_steps_put_flush_between_writes_and_single_publish() {
+        let pos = |s: InstallStep| INSTALL_STEPS.iter().position(|x| *x == s).unwrap();
+        for step in [InstallStep::WriteData, InstallStep::WriteInodes, InstallStep::InsertTree, InstallStep::WriteManifest] {
+            assert!(pos(step) < pos(InstallStep::FlushBeforePublish), "{step:?} must precede flush");
+        }
+        assert!(pos(InstallStep::FlushBeforePublish) < pos(InstallStep::PublishRoot));
+        assert!(pos(InstallStep::PublishRoot) < pos(InstallStep::FlushAfterPublish));
+    }
+
+    #[test]
+    fn install_publishes_all_entries_once_and_preserves_old_generation() {
+        let (disk, baseline) = install_baseline();
+        let old_slot = baseline.root.slot;
+        let old_slot_bytes = disk.read_slot(old_slot).unwrap();
+        let old_root_lba = baseline.root.superblock.root_lba;
+        let old_root_gen = baseline.root.superblock.root_generation;
+        let old_manifest = manifest_of(&disk, old_root_lba);
+
+        let hello: Vec<u8> = (0..1300usize).map(|i| (i % 251) as u8).collect();
+        let readme = b"aurora-store demo package\n";
+        let entries = package_entries(&hello, readme);
+
+        let mut alloc = CowNode(CowAllocator::new());
+        alloc.0.restore_record(baseline.allocator).unwrap();
+        let mut tree = old_manifest.btree_root_lba;
+        let mut txn = baseline;
+
+        let rec = alloc.record().unwrap();
+        let out = execute_install(
+            &disk,
+            &mut alloc,
+            &mut tree,
+            &mut txn,
+            &entries,
+            rec,
+            old_manifest.entry_count,
+        )
+        .expect("batch install succeeds");
+        assert_eq!(out.steps_done, INSTALL_STEPS.len());
+        assert_eq!(out.entries, 6);
+        assert_eq!(out.data_blocks, 4 + 2, "hello: 1 header + 3 sectors; readme: 1 + 1");
+
+        // 唯一一次发布：槽切到对面，superblock generation 只 +1。
+        assert_ne!(txn.root.slot, old_slot, "publish must flip A/B root slot");
+        assert_eq!(txn.root.superblock.generation, baseline.root.superblock.generation + 1);
+
+        let after = crate::read_transaction(&disk).expect("new transaction on disk");
+        assert_eq!(after.root.slot, txn.root.slot);
+        assert_eq!(after.root.superblock.generation, baseline.root.superblock.generation + 1);
+        assert_eq!(after.root.superblock.root_generation, after.allocator.generation);
+
+        // 旧代只读保留：旧 superblock 槽字节未动，旧 manifest/B 树仍可挂载并读回旧内容。
+        assert_eq!(disk.read_slot(old_slot).unwrap(), old_slot_bytes, "old superblock slot must stay intact");
+        let old_ns = Namespace::mount(&disk, old_root_lba, old_root_gen).expect("old generation mounts");
+        let (old_lba, old_ino) = old_ns.lookup_at(b"/base/old.txt").unwrap().expect("old file in old snapshot");
+        assert_eq!(old_ino.size_bytes, 11);
+        assert_eq!(read_payload(&disk, old_ino.data_lba, 11), b"old-version");
+        assert_eq!(old_lba, old_ns.lookup_at(b"/base/old.txt").unwrap().unwrap().0);
+        assert!(old_ns.lookup_at(b"/pkgs").unwrap().is_none(), "old snapshot must not see new package");
+
+        // 新代：全部 6 个条目 + 旧条目都可见，且文件内容和数据头世代对账。
+        let ns = Namespace::mount(&disk, after.root.superblock.root_lba, after.root.superblock.root_generation)
+            .expect("new generation mounts");
+        assert_eq!(ns.entry_count(), old_manifest.entry_count + 6);
+        for entry in &entries {
+            let (lba, ino) = ns.lookup_at(entry.path).unwrap().unwrap_or_else(|| panic!("missing {:?}", entry.path));
+            assert_eq!(lba != 0, true);
+            if entry.kind == EntryKind::File {
+                assert_eq!(ino.size_bytes as usize, entry.data.len());
+                assert_eq!(ino.data_lba, entry.data_lba_for_test(&out, entry.path));
+                let mut hdr = [0u8; SLOT_BYTES];
+                disk.read_data(ino.data_lba, &mut hdr).unwrap();
+                let decoded = crate::data::decode_header(&hdr).expect("data header");
+                assert_eq!(decoded.generation, after.root.superblock.root_generation, "data header generation must match root_generation");
+                assert_eq!(decoded.payload_bytes as usize, entry.data.len());
+                assert_eq!(read_payload(&disk, ino.data_lba, entry.data.len()), entry.data);
+            } else {
+                assert_eq!(ino.kind, EntryKind::Dir);
+                assert_eq!(ino.data_lba, 0);
+                assert_eq!(ino.size_bytes, 0);
+            }
+        }
+        let old_after = ns.lookup_at(b"/base/old.txt").unwrap().unwrap();
+        assert_eq!(read_payload(&disk, old_after.1.data_lba, 11), b"old-version");
+    }
+
+    trait EntryTestExt {
+        fn data_lba_for_test(&self, out: &Installed, path: &[u8]) -> u64;
+    }
+    impl<'a> EntryTestExt for InstallEntry<'a> {
+        fn data_lba_for_test(&self, out: &Installed, path: &[u8]) -> u64 {
+            // fixture 中只有两个文件，顺序固定：hello 在 data_base，readme 在 hello 之后 4 块。
+            if path == b"/pkgs/demo/bin/hello.elf" { out.data_lba } else { out.data_lba + 4 }
+        }
+    }
+
+    #[test]
+    fn failed_install_before_publish_keeps_old_root_and_retry_after_reboot_succeeds() {
+        let (disk, baseline) = install_baseline();
+        let old_manifest = manifest_of(&disk, baseline.root.superblock.root_lba);
+        let hello = vec![0xA5u8; 700];
+        let readme = b"readme-after-retry\n";
+        let entries = package_entries(&hello, readme);
+
+        // 在写盘中途注入失败：数据/inode/树节点都写了一半，但还没到发布。
+        *disk.fail_write_at.borrow_mut() = Some(disk.writes() + 3);
+        let mut alloc = CowNode(CowAllocator::new());
+        alloc.0.restore_record(baseline.allocator).unwrap();
+        let mut tree = old_manifest.btree_root_lba;
+        let mut txn = baseline;
+        let rec = alloc.record().unwrap();
+        let err = execute_install(&disk, &mut alloc, &mut tree, &mut txn, &entries, rec, old_manifest.entry_count)
+            .unwrap_err();
+        assert_eq!(err, ExecError::Store(TestIo), "must fail at injected write");
+        assert_eq!(txn.root.slot, baseline.root.slot, "no publish on failure");
+        assert_eq!(txn.root.superblock, baseline.root.superblock);
+
+        // 模拟掉电重启：只从盘上重新选根，旧代必须仍然有效、新包完全不可见。
+        let after_fail = crate::read_transaction(&disk).expect("old transaction survives");
+        assert_eq!(after_fail.root.slot, baseline.root.slot);
+        assert_eq!(after_fail.root.superblock, baseline.root.superblock);
+        assert_eq!(after_fail.allocator, baseline.allocator);
+        let ns = Namespace::mount(&disk, after_fail.root.superblock.root_lba, after_fail.root.superblock.root_generation)
+            .expect("old root mounts after failed install");
+        let old = ns.lookup_at(b"/base/old.txt").unwrap().expect("old entry survives");
+        assert_eq!(read_payload(&disk, old.1.data_lba, 11), b"old-version");
+        assert!(ns.lookup_at(b"/pkgs").unwrap().is_none(), "failed batch must be invisible");
+        assert!(ns.lookup_at(b"/pkgs/demo/bin/hello.elf").unwrap().is_none());
+
+        // 重启后重试：清掉注入，按盘上旧分配器记录重建，再装同一批必须成功。
+        *disk.fail_write_at.borrow_mut() = None;
+        let mut alloc2 = CowNode(CowAllocator::new());
+        alloc2.0.restore_record(after_fail.allocator).unwrap();
+        let old_manifest2 = manifest_of(&disk, after_fail.root.superblock.root_lba);
+        let mut tree2 = old_manifest2.btree_root_lba;
+        let mut txn2 = after_fail;
+        let rec2 = alloc2.record().unwrap();
+        let out = execute_install(&disk, &mut alloc2, &mut tree2, &mut txn2, &entries, rec2, old_manifest2.entry_count)
+            .expect("retry after reboot succeeds");
+        assert_eq!(out.entries, 6);
+        let final_txn = crate::read_transaction(&disk).expect("final transaction");
+        assert_eq!(final_txn.root.superblock.generation, baseline.root.superblock.generation + 1);
+        let ns2 = Namespace::mount(&disk, final_txn.root.superblock.root_lba, final_txn.root.superblock.root_generation).unwrap();
+        assert!(ns2.lookup_at(b"/pkgs/demo/bin/hello.elf").unwrap().is_some());
+        assert!(ns2.lookup_at(b"/base/old.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn failure_at_flush_before_publish_keeps_old_root() {
+        let (disk, baseline) = install_baseline();
+        let old_manifest = manifest_of(&disk, baseline.root.superblock.root_lba);
+        let hello = vec![0x5Au8; 600];
+        let entries = package_entries(&hello, b"flush-fail\n");
+        let mut alloc = CowNode(CowAllocator::new());
+        alloc.0.restore_record(baseline.allocator).unwrap();
+        let mut tree = old_manifest.btree_root_lba;
+        let mut txn = baseline;
+        // execute_install 的第一次 flush 是 FlushBeforePublish。
+        *disk.fail_flush_at.borrow_mut() = Some(disk.flushes() + 1);
+        let rec = alloc.record().unwrap();
+        let err = execute_install(&disk, &mut alloc, &mut tree, &mut txn, &entries, rec, old_manifest.entry_count)
+            .unwrap_err();
+        assert_eq!(err, ExecError::Store(TestIo), "must fail at FlushBeforePublish");
+        assert_eq!(txn.root.superblock, baseline.root.superblock);
+        let after = crate::read_transaction(&disk).expect("old transaction survives");
+        assert_eq!(after.root.superblock, baseline.root.superblock);
+        let ns = Namespace::mount(&disk, after.root.superblock.root_lba, after.root.superblock.root_generation).unwrap();
+        assert!(ns.lookup_at(b"/pkgs").unwrap().is_none());
+        assert!(ns.lookup_at(b"/base/old.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn validation_rejects_bad_batches_without_touching_disk() {
+        let disk = InstallDisk::new(64);
+        let mut alloc = CowNode(CowAllocator::new());
+        let mut tree = 0u64;
+        let mut txn = empty_txn();
+        let rec = alloc.record().unwrap();
+        let before = disk.writes();
+
+        let cases: [&[InstallEntry<'_>]; 6] = [
+            &[
+                InstallEntry { path: b"/dup", data: b"", kind: EntryKind::Dir, mode: 0 },
+                InstallEntry { path: b"/dup", data: b"", kind: EntryKind::Dir, mode: 0 },
+            ],
+            &[InstallEntry { path: b"/../evil", data: b"x", kind: EntryKind::File, mode: 0 }],
+            &[InstallEntry { path: b"/missing/child", data: b"x", kind: EntryKind::File, mode: 0 }],
+            &[
+                InstallEntry { path: b"/file", data: b"x", kind: EntryKind::File, mode: 0 },
+                InstallEntry { path: b"/file/child", data: b"y", kind: EntryKind::File, mode: 0 },
+            ],
+            &[InstallEntry { path: b"/zero", data: b"", kind: EntryKind::File, mode: 0 }],
+            &[InstallEntry { path: b"/badmode", data: b"x", kind: EntryKind::File, mode: 2 }],
+        ];
+        for entries in cases {
+            assert!(matches!(
+                execute_install(&disk, &mut alloc, &mut tree, &mut txn, entries, rec, 0),
+                Err(ExecError::Check(_))
+            ));
+            assert_eq!(disk.writes(), before, "validation failure must not write disk");
+            assert_eq!(disk.flushes(), 0, "validation failure must not flush");
+            assert_eq!(txn.root.superblock.generation, 0);
+        }
+
+        // 已有目标拒绝覆盖，且同样零写盘。
+        let (disk2, baseline) = install_baseline();
+        let mut alloc2 = CowNode(CowAllocator::new());
+        alloc2.0.restore_record(baseline.allocator).unwrap();
+        let mut tree2 = manifest_of(&disk2, baseline.root.superblock.root_lba).btree_root_lba;
+        let mut txn2 = baseline;
+        let writes_before = disk2.writes();
+        let rec2 = alloc2.record().unwrap();
+        let entries = [InstallEntry { path: b"/base/old.txt", data: b"overwrite", kind: EntryKind::File, mode: 0 }];
+        let err = execute_install(&disk2, &mut alloc2, &mut tree2, &mut txn2, &entries, rec2, 2).unwrap_err();
+        assert_eq!(err, ExecError::Check(WriteError::AlreadyExists));
+        assert_eq!(disk2.writes(), writes_before, "existing-target rejection must not write disk");
+    }
+
+    #[test]
+    fn dir_only_batch_uses_current_generation_without_data_area() {
+        let disk = InstallDisk::new(64);
+        let mut alloc = CowNode(CowAllocator::new());
+        let mut tree = 0u64;
+        let mut txn = empty_txn();
+        let rec = alloc.record().unwrap();
+        let entries = [
+            InstallEntry { path: b"/empty", data: b"", kind: EntryKind::Dir, mode: 0 },
+            InstallEntry { path: b"/empty/sub", data: b"", kind: EntryKind::Dir, mode: 0 },
+        ];
+        let out = execute_install(&disk, &mut alloc, &mut tree, &mut txn, &entries, rec, 0)
+            .expect("dir-only install");
+        assert_eq!(out.data_blocks, 0);
+        assert_eq!(out.data_lba, 0);
+        let after = crate::read_transaction(&disk).expect("published dir-only transaction");
+        assert_eq!(after.root.superblock.root_generation, after.allocator.generation);
+        let ns = Namespace::mount(&disk, after.root.superblock.root_lba, after.root.superblock.root_generation).unwrap();
+        assert_eq!(ns.lookup_at(b"/empty/sub").unwrap().unwrap().1.kind, EntryKind::Dir);
+    }
+
+    #[test]
+    fn inode_path_field_is_exact_and_inode_kind_follows_manifest() {
+        // 直接用 execute_install 写一条长路径，确认 inode 的 path/path_len 与清单一致。
+        let disk = InstallDisk::new(64);
+        let mut alloc = CowNode(CowAllocator::new());
+        let mut tree = 0u64;
+        let mut txn = empty_txn();
+        let rec = alloc.record().unwrap();
+        let entries = [
+            InstallEntry { path: b"/d", data: b"", kind: EntryKind::Dir, mode: 0 },
+            InstallEntry { path: b"/d/file.txt", data: b"abc", kind: EntryKind::File, mode: 0 },
+        ];
+        execute_install(&disk, &mut alloc, &mut tree, &mut txn, &entries, rec, 0).unwrap();
+        let after = crate::read_transaction(&disk).unwrap();
+        let ns = Namespace::mount(&disk, after.root.superblock.root_lba, after.root.superblock.root_generation).unwrap();
+        let (_, ino) = ns.lookup_at(b"/d/file.txt").unwrap().unwrap();
+        assert_eq!(ino.kind, EntryKind::File);
+        let mut raw = [0u8; SLOT_BYTES];
+        disk.read_data(ns.lookup_at(b"/d/file.txt").unwrap().unwrap().0, &mut raw).unwrap();
+        let decoded: InodeRecord = crate::namespace::decode_inode(&raw).unwrap();
+        let mut want = [0u8; PATH_FIELD_BYTES];
+        want[..11].copy_from_slice(b"/d/file.txt");
+        assert_eq!(decoded.path, want);
+        assert_eq!(decoded.path_len, 11);
+        assert_eq!(decoded.size_bytes, 3);
+    }
 }

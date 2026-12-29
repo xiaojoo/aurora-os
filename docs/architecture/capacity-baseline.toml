@@ -676,6 +676,16 @@ reason = "一次生成里最多记多少条 seed 使用记录（ADR-341 的 Lamp
 is_tradeoff = true
 cost = "16 x (角色 + 版本 + 计数器)，在生成器的栈/静态缓冲里"
 
+[[const]]
+kernel_const = "MAX_INSTALL_ENTRIES"
+value = 16
+section = "storage"
+source_root = "crates/host-aurorafs/src"
+linux_source = "无直接对应：AuroraFS 的 `.aurpkg` 固定条目清单，Linux dpkg/rpm 包文件数不设 16 条上限"
+reason = "ADR-897（S3.3）首片 `.aurpkg` 安装事务的批次条目上限：与 `aurorafs-pkg` 的 `MAX_ENTRIES=16` 对齐，保证路径、数据与 inode 校验在固定栈/静态数组内完成；超过必须拒绝而非截断。"
+is_tradeoff = true
+cost = "InstallEntry 数组 16 项（仅安装事务校验与测试的栈上临时数组）"
+
 # ---------------------------------------------------------------- GUI 地基（ADR-352）
 # 这三条是 AUI 方案 §2.2 的"表面对象"容量。它们**没有 Linux 直接对应**：
 # Linux 用 DRM/GEM，容量由显卡驱动与显存管理器动态决定，没有编译期常量。

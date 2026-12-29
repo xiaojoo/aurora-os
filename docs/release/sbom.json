@@ -2,7 +2,7 @@
   "format": "aurora-sbom-v1",
   "generator": "tools/aurora.py release",
   "note": "workspace 与外部 crate 数均由 cargo metadata 实测；S5 外部源码见 source_packages；许可证策略见 docs/architecture/crates.toml",
-  "workspace_packages": 59,
+  "workspace_packages": 60,
   "external_packages": 48,
   "packages": [
     {
@@ -294,6 +294,13 @@
     },
     {
       "name": "aurorafs-mkfs",
+      "version": "0.1.0",
+      "license": "MIT",
+      "source": "workspace",
+      "description": ""
+    },
+    {
+      "name": "aurorafs-pkg",
       "version": "0.1.0",
       "license": "MIT",
       "source": "workspace",
@@ -781,14 +788,14 @@
       "license_file": "licenses/Argon2-20171227-LICENSE"
     }
   ],
-  "kernel_elf_sha256": "d3b4f02f260fa3bb5f58eba5fc6a69697a248bf77cb4a068927f162ecc01a4ad",
-  "image_sha256": "e723dda251e555be6a25b53d1255998c38ed08a0bdbe9e30e32ac23b5e2793d4",
+  "kernel_elf_sha256": "89d20ded4fbaf4f7d5e82ebdc067b6a0753741d78b770fc2d67f425601c46a16",
+  "image_sha256": "f93fcd4b6a39df1e89328a07efbd76e60f29d45ffe7a59336c04e8d0a1fa9af0",
   "image_file_digests": {
     "/EFI/": "e3b0c44298fc1c14",
     "/EFI/BOOT/": "e3b0c44298fc1c14",
     "/EFI/BOOT/BOOTX64.EFI": "333f7a69379b1f47",
     "/boot/": "e3b0c44298fc1c14",
-    "/boot/aurora.bin": "d3b4f02f260fa3bb",
+    "/boot/aurora.bin": "89d20ded4fbaf4f7",
     "/limine.conf": "0ce7cb84e25a171b"
   }
 }

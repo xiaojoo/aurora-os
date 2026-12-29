@@ -13,6 +13,9 @@ path = "src/main.rs"
 aurora-capture = { path = "../capture", optional = true, default-features = false }
 host-initramfs = { path = "../crates/host-initramfs" }
 host-aurorafs = { path = "../crates/host-aurorafs", default-features = false, optional = true }
+# ADR-897（S3.3）：.aurpkg 纯格式/验签与 mkfs 共享库，只在 aurorafs-store 档链入。
+aurorafs-pkg = { path = "../crates/aurorafs-pkg", optional = true }
+aurorafs-mkfs = { path = "../crates/aurorafs-mkfs", optional = true }
 # ADR-266：TCP 纯函数层（isn/cc/sack/cookie）。no_std、无分配、无 unsafe；与宿主机 `cargo test -p host-tcp` 共用同一份源码。
 host-tcp = { path = "../crates/host-tcp", default-features = false }
 # ADR-267：最小防火墙纯函数层。optional：不开 `fw` 时连 host-fw 都不编译进内核。
@@ -110,6 +113,8 @@ tuf-chain-gate = ["dep:host-aurorafs"]
 aurorafs-ro = ["fs-open", "aurorafs"]
 # ADR-326：AuroraFS 可写产品路径。独立特性避免改无关档的 -C metadata（ADR-298 的教训）。
 aurorafs-rw = ["fs-open", "aurorafs"]
+# ADR-897（S3.3）：.aurpkg 批事务安装档（真盘 GPT 根分区上验证 COW 安装/回滚）。
+aurorafs-store = ["dep:host-aurorafs", "dep:aurorafs-pkg", "dep:aurorafs-mkfs"]
 # ADR-890（S2.1 首片）：/proc /dev 合成命名空间。独立特性隔离链接布局（ADR-298 先例），
 # 默认关 ⇒ 既有判定档的构建产物与串口契约逐字节不变；毕业进默认档另裁决。
 proc-dev = ["fs-open"]

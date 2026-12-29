@@ -800,6 +800,25 @@
       "version": "0.1.0"
     },
     {
+      "bom-ref": "pkg:generic/aurorafs-pkg@0.1.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aurorafs-pkg",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
       "bom-ref": "pkg:generic/autocfg@1.5.1",
       "externalReferences": [
         {
@@ -2119,7 +2138,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:ac81b047-ae25-55fd-9276-cff711aac71e",
+  "serialNumber": "urn:uuid:bce6e389-99fc-5729-a369-e5d2724a1a64",
   "specVersion": "1.6",
   "version": 1
 }

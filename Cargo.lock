@@ -166,6 +166,8 @@ dependencies = [
  "aui-core",
  "aui-desktop",
  "aurora-capture",
+ "aurorafs-mkfs",
+ "aurorafs-pkg",
  "host-aurorafs",
  "host-fw",
  "host-initramfs",
@@ -312,6 +314,14 @@ dependencies = [
 name = "aurorafs-mkfs"
 version = "0.1.0"
 dependencies = [
+ "host-aurorafs",
+]
+
+[[package]]
+name = "aurorafs-pkg"
+version = "0.1.0"
+dependencies = [
+ "aurorafs-mkfs",
  "host-aurorafs",
 ]
 

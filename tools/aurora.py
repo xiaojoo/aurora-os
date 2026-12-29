@@ -1140,7 +1140,7 @@ FS_RW_FEATURES = {"fs-rw", "s2-path"}
 FS_RW_NAME = "fat32-rw"
 FS_RW_PORTS = {4: FS_RW_NAME}
 # ADR-896（S3.2）：块设备工具链目标盘（16 MiB 空盘），固定 AHCI 口 3。
-BLOCKDEV_FEATURES = {"blockdev"}
+BLOCKDEV_FEATURES = {"blockdev", "aurorafs-store"}
 BLOCKDEV_PORT = 3
 INSTALL_TARGET = BUILD / "install-target.img"
 INSTALL_TARGET_BYTES = 16 * 1024 * 1024

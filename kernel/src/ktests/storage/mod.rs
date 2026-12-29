@@ -39,3 +39,5 @@ mod mount;
 mod mmap_file;
 #[cfg(feature = "blockdev")]
 mod install;
+#[cfg(feature = "aurorafs-store")]
+mod store;

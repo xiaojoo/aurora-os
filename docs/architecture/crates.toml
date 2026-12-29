@@ -75,6 +75,9 @@ crate.host-aurorafs = "host-aurorafs"
 # ADR-895 D7 / ADR-896：AuroraFS 新卷格式化与 GPT 装配的共享纯库（零依赖/零 alloc/零 unsafe）。
 # 真实调用者＝宿主工具 host-format 与 Ring3 mkfs.aurora/parttool/aurora-install。
 crate.aurorafs-mkfs = "aurorafs-mkfs"
+# ADR-897（S3.3）：`.aurpkg` v1 固定头/清单/数据/签名解析与验签库（no_std 安全 Rust）。
+# 真实调用者＝内核 `aurorafs-store` ktest 与宿主测试台 `host-aurorafs` 安装事务测试。
+crate.aurorafs-pkg = "aurorafs-pkg"
 # ADR-896（S3.2）：Ring3 磁盘工具共享库（CLI 逻辑）+ 三个真实产物（mkfs.aurora/parttool/aurora-install）。
 crate.aurora-user-aurora-tools = "aurora-user-aurora-tools"
 # ADR-896（S3.2）：Ring3 安装工具探针（同一份 CLI 逻辑在 ring3 跑 dry-run/错确认/真写与能力边界）。
