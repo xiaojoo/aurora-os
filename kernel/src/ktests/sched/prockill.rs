@@ -91,6 +91,11 @@ fn t_proc_kill() -> bool {
     if sched::current_identity().is_none() {
         sched::init_boot_task();
     }
+    // 用例自足（ADR-900 store-probe 档实测）：顺序不再保证更早的用例开过
+    // BSP 调度闸门与时钟；⑥ 段用户线程被 SIGKILL 唤醒后要能被 yield_now 换上换下，
+    // 缺 mark_sched(0) 会卡在 kill_process_threads 的等待循环里（实测 run-275495 前）。
+    crate::arch::x86_64::cpu::mark_sched(0);
+    crate::arch::x86_64::apic::timer_start().ok();
     let Some(owner) = sched::current_identity() else {
         crate::log_fatal!("prockill: 没有当前任务身份");
         return false;

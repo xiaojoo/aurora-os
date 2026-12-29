@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             path_len: 6,
             data_lba: 20,
             size_bytes: 600,
+            mode: 0,
         };
         record.path[..6].copy_from_slice(b"/A.TXT");
         let bytes = host_aurorafs::namespace::encode_inode(&record)

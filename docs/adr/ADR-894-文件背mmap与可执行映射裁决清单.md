@@ -133,4 +133,9 @@ fd 位置不变（Linux mmap 语义）。66 号返回改动页数（既有契约
 - 直接抬 `MAX_OWNED=48` 撑爆 `sched/mod.rs:3421` `discard_asmaps` 按 MAX_OWNED 开的**栈数组**（#DF，AGENTS「栈数组不许跟容量走」纪律）；`adopt_asmaps` 同形。须先把这两处全容量临时栈袋改为**分批锁外 Drop**（或堆化/转移子进程袋），再抬容量——属 sched 语义变更，**另立子 ADR 裁决**，不在本片擅动。
 - 已验证里程碑：121 文件背映射 `readback_ok=true`（AS-aware 生效）；子进程无 #GP/#PF 跑到 ld.so 晚期；RELRO mprotect 兜底生效；musl 错误消息通路修复。
 
+## 八、补记（2026-12-29）：S2.5c 阻塞已由 ADR-899 解除并通过
+
+- `MAX_OWNED=48`＋`OWNED_DRAIN_BIT` 分批锁外 Drop 已落地（ADR-899），真实 musl 动态端到端 `tools/verify_musl_dyn.py` 输出 `RC=0` / `verify_musl_dyn: PASS`，留档 `build/run-275518.log`：`DYN-MUSL-HELLO-OK`、`muslprobe: MUSL-DYN-OK`、`p2-pid1: 来源=AuroraFS盘根 pid=0 退出码=Some(0) ok=true`；`t_signal_roundtrip` 与 `t_aurorafs_exec_elf` 均通过，9 条失败全在既有白名单。动态 libc 的 scalar profile/`__syscall3` mprotect 归一化/musl 卷 BusyBox 落盘跳过等配套细节见 ADR-899 §三及 BACKLOG 本轮条目。
+- 未验证仍为：完整 129 行判定链、Miri/fuzz、真机、VMware。
+
 > AI生成

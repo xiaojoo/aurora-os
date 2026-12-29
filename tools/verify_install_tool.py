@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""ADR-896 S3.2：Ring3 安装工具链（mkfs.aurora / parttool / aurora-install）宿主机第二仪器。
+"""ADR-898/896 S3.2：Ring3 安装工具链（mkfs.aurora / parttool / aurora-install）宿主机第二仪器。
 
 不调用 Rust 共享库来解释盘面：在本文件内独立重算
-  * 保护性 MBR / 主备 GPT 头 / 条目数组 CRC32 / 分区 GUID（seed=0x32 与 0x51）；
+  * 保护性 MBR / 主备 GPT 头 / 条目数组 CRC32 / 分区 GUID（seed=0x51）；
   * AuroraFS 12 扇区新卷格式（CRC32C、FNV-1a 路径哈希、双代 superblock/记录/根）；
   * 探针 ESP payload；
   * FNV-1a 确认摘要（mkfs / part / install 三个域）；
-  * FAT32 根目录文件读取（校验 /w 下备份头/数据与 ESP.IMG）；
+  * FAT32 根目录文件读取，并独立解析 v3 稀疏整盘备份（AURBAK03）重建 16 MiB 盘面；
+  * 最终盘面：GPT 未改、ESP 已还原为 AURESP32、root 前缀 + mode5 写入的 rootfs 骨架、
+    mode6 FULLBAK 重建结果与目标盘逐字节相等。
 并与 QEMU 结束后的 `install-target.img`、`fat32-rw.img` 及串口日志逐项对账。
 
 用法（Linux/WSL2 仓库根目录）：
@@ -42,6 +44,7 @@ LINUX_DATA_GUID = bytes.fromhex("af3dc60f838472478e793d69d8477de4")
 VOLUME_BLOCKS = 2048
 FORMAT_SECTORS = 12
 BAK_MAGIC = b"AURBAK01"
+BAK3_MAGIC = b"AURBAK03"
 BAK_HEADER_BYTES = 512
 FNV_OFFSET = 0xCBF29CE484222325
 FNV_PRIME = 0x100000001B3
@@ -310,16 +313,13 @@ def verify_target_disk(disk: bytes) -> tuple[bool, list[str]]:
     bad: list[str] = []
     if len(disk) != DISK_SECTORS * 512:
         return False, [f"target 大小不对: {len(disk)}"]
-    # 逐字段检查（报错可读），再整盘字节对账（零区域也不能被写脏）。
-    if len(make_format_sectors()) != FORMAT_SECTORS:
-        bad.append("内部 format 扇区数不对")
-    # MBR
+    base = expected_disk()
+    # 先逐字段检查 GPT/ESP（可读报错），再用基准盘面核对 GPT/ESP/分区外全零区域。
     mbr = disk[0:512]
     if mbr[510:512] != b"\x55\xaa" or mbr[450] != 0xEE:
         bad.append("保护性 MBR 签名/类型不对")
     if struct.unpack_from("<I", mbr, 454)[0] != 1 or struct.unpack_from("<I", mbr, 458)[0] != DISK_SECTORS - 1:
         bad.append("保护性 MBR 起始/总扇区不对")
-    # 主/备 GPT 头
     for lba, alt, entry_lba, label in (
         (1, DISK_SECTORS - 1, 2, "主"),
         (DISK_SECTORS - 1, 1, DISK_SECTORS - 33, "备"),
@@ -353,8 +353,6 @@ def verify_target_disk(disk: bytes) -> tuple[bool, list[str]]:
     h1 = disk[512:1024]
     if struct.unpack_from("<I", h1, 88)[0] != arr_crc:
         bad.append("主数组 CRC 字段不对")
-    if len(arr) != 16384:
-        bad.append("主数组长度不对")
     for idx, (typ, ug, first, last, name) in enumerate((
         (ESP_TYPE_GUID, derive_guid(FINAL_SEED, 1), ESP_FIRST, ESP_FIRST + ESP_SECTORS - 1, "Aurora ESP"),
         (LINUX_DATA_GUID, derive_guid(FINAL_SEED, 2), ROOT_FIRST, ROOT_FIRST + ROOT_SECTORS - 1, "AuroraFS"),
@@ -372,13 +370,42 @@ def verify_target_disk(disk: bytes) -> tuple[bool, list[str]]:
     if any(arr[256:]):
         bad.append("分区条目 2..127 不为零")
     if disk[ESP_FIRST * 512:ESP_FIRST * 512 + ESP_IMAGE_LEN] != expected_esp_payload():
-        bad.append("ESP payload 1024B 不符")
-    exp = expected_disk()
-    if disk != exp:
-        for lba in range(DISK_SECTORS):
-            if disk[lba * 512:(lba + 1) * 512] != exp[lba * 512:(lba + 1) * 512]:
-                bad.append(f"整盘字节首次差异在 LBA {lba}")
+        bad.append("ESP payload 1024B 不符（mode5 显式恢复未还原 AURESP32）")
+    # 根卷之前的 GPT/ESP/零区，以及根卷之后到盘尾（含备份 GPT）必须逐字节等于基准盘面。
+    boundary = ROOT_FIRST * 512
+    if disk[:boundary] != base[:boundary]:
+        for lba in range(ROOT_FIRST):
+            if disk[lba * 512:(lba + 1) * 512] != base[lba * 512:(lba + 1) * 512]:
+                bad.append(f"根卷前盘面差异在 LBA {lba}")
                 break
+    tail = (ROOT_FIRST + ROOT_SECTORS) * 512
+    if disk[tail:] != base[tail:]:
+        for lba in range(ROOT_FIRST + ROOT_SECTORS, DISK_SECTORS):
+            if disk[lba * 512:(lba + 1) * 512] != base[lba * 512:(lba + 1) * 512]:
+                bad.append(f"根卷后盘面差异在 LBA {lba}")
+                break
+    # 根卷：前 12 扇区中的 4..11 是 mkfs 留下的两代根/树；0..3 被 mode5 写骨架时发布的新代更新，
+    # 必须仍是合法 superblock/record 且 CRC32C 正确；骨架文件内容必须真实落在根卷里。
+    root = disk[ROOT_FIRST * 512:(ROOT_FIRST + ROOT_SECTORS) * 512]
+    fmt = make_format_sectors()
+    for i in range(4, FORMAT_SECTORS):
+        if root[i * 512:(i + 1) * 512] != fmt[i]:
+            bad.append(f"根卷 mkfs 残留扇区 {i} 不符")
+    if root[0:8] != b"AURORAFS" or root[512:520] != b"AURORAFS":
+        bad.append("根卷 superblock 魔数不对")
+    if root[2 * 512:2 * 512 + 8] != b"AURORAAL" or root[3 * 512:3 * 512 + 8] != b"AURORAAL":
+        bad.append("根卷分配记录魔数不对")
+    for i in range(4):
+        sec = root[i * 512:(i + 1) * 512]
+        got = struct.unpack_from("<I", sec, 508)[0]
+        if crc32c(sec[:508]) != got:
+            bad.append(f"根卷元数据扇区 {i} CRC32C 不对")
+    if not root[25 * 512:25 * 512 + 14].startswith(b"INIT_SKELETON!"):
+        bad.append("根卷缺 rootfs 骨架 /sbin/init 内容")
+    if not root[33 * 512:33 * 512 + 17].startswith(b"AURORA-S3.2-MOTD\n"):
+        bad.append("根卷缺 rootfs 骨架 /etc/motd 内容")
+    if any(root[38 * 512:]):
+        bad.append("根卷骨架之后出现非零脏区")
     return (not bad, bad)
 
 
@@ -512,49 +539,128 @@ def ordered_range_bytes(sector_map: dict[int, bytes], segs: list[tuple[int, int]
     return bytes(out)
 
 
-def verify_fat(fat_img: bytes) -> tuple[bool, list[str]]:
+def parse_backup_v3(header: bytes, data: bytes) -> tuple[dict, list[str]]:
+    """独立解析 AURBAK03 稀疏整段备份：头 512B + 位图 + 非零扇区流。"""
+    bad: list[str] = []
+    if len(header) != BAK_HEADER_BYTES:
+        return {}, [f"v3 备份头长度 {len(header)} != 512"]
+    if header[:8] != BAK3_MAGIC:
+        return {}, ["v3 备份头魔数不对"]
+    start, count, bm_stored, nonzero, checksum, total_len = struct.unpack_from("<QQIIQQ", header, 8)
+    if count == 0:
+        bad.append("v3 备份总扇区为 0")
+        return {}, bad
+    want_bm = ((count + 7) // 8 + 63) // 64 * 64
+    if bm_stored != want_bm:
+        bad.append(f"v3 位图长度 {bm_stored} != {want_bm}")
+    if len(data) != total_len:
+        bad.append(f"v3 数据长度 {len(data)} != 头里 total_len {total_len}")
+    if total_len != bm_stored + nonzero * 512:
+        bad.append(f"v3 total_len {total_len} != 位图 {bm_stored} + {nonzero}*512")
+    if len(data) < bm_stored:
+        return {}, bad + ["v3 数据文件短于位图"]
+    bitmap = data[:bm_stored]
+    payload = data[bm_stored:]
+    actual_nz = 0
+    for i in range(count):
+        if (bitmap[i // 8] >> (i % 8)) & 1:
+            actual_nz += 1
+    if actual_nz != nonzero:
+        bad.append(f"v3 位图非零位数 {actual_nz} != 头里 nonzero {nonzero}")
+    if len(payload) != nonzero * 512:
+        bad.append(f"v3 非零区长度 {len(payload)} != {nonzero}*512")
+    # 越过 count 的 padding 位必须为 0。
+    for i in range(count, bm_stored * 8):
+        if (bitmap[i // 8] >> (i % 8)) & 1:
+            bad.append(f"v3 位图越过总扇区 bit={i}")
+            break
+    if any(header[48:]):
+        bad.append("v3 备份头保留区非零")
+    if bad:
+        return {}, bad
+    raw = bytearray()
+    pos = 0
+    h = FNV_OFFSET
+    for i in range(count):
+        if (bitmap[i // 8] >> (i % 8)) & 1:
+            sec = payload[pos:pos + 512]
+            pos += 512
+            raw += sec
+            h = fnv1a_update(h, sec)
+        else:
+            raw += b"\x00" * 512
+    if h != checksum:
+        bad.append(f"v3 非零扇区 FNV-1a {h:016x} != 头里 {checksum:016x}")
+    return {
+        "start": start, "count": count, "bm_stored": bm_stored,
+        "nonzero": nonzero, "checksum": checksum, "total_len": total_len,
+        "raw": bytes(raw),
+    }, bad
+
+
+def verify_fat(fat_img: bytes, target_disk: bytes | None = None) -> tuple[bool, list[str]]:
     files, bad = read_fat32_root_files(fat_img)
     if bad:
         return False, bad
-    required = {
-        "GPTBAK.BIN", "GPTBAK.DAT", "ROOTBAK.BIN", "ROOTBAK.DAT",
-        "ESPBAK.BIN", "ESPBAK.DAT", "MKFSBAK.BIN", "MKFSBAK.DAT", "ESP.IMG",
-    }
+    required = {"FULLBAK.BIN", "FULLBAK.DAT"}
     missing = sorted(required - set(files))
     if missing:
         return False, [f"FAT /w 缺文件: {missing}"]
-
-    fmt = make_format_sectors()
-    fmt_raw = b"".join(fmt)
-    zeros12 = b"\x00" * (12 * 512)
-    gpt_backup_map = make_gpt_sectors(DISK_SECTORS, BACKUP_SEED)
-    gpt_segs = [(0, 34), (DISK_SECTORS - 33, 33)]
-    gpt_expected = ordered_range_bytes(gpt_backup_map, gpt_segs)
-
-    checks = [
-        ("GPTBAK", files["GPTBAK.BIN"], files["GPTBAK.DAT"], gpt_segs, gpt_expected),
-        ("ROOTBAK", files["ROOTBAK.BIN"], files["ROOTBAK.DAT"], [(ROOT_FIRST, 12)], fmt_raw),
-        ("ESPBAK", files["ESPBAK.BIN"], files["ESPBAK.DAT"], [(ESP_FIRST, 12)], zeros12),
-        ("MKFSBAK", files["MKFSBAK.BIN"], files["MKFSBAK.DAT"], [(ROOT_FIRST, 12)], zeros12),
-    ]
-    ok = True
-    for label, hdr, dat, segs, exp in checks:
-        good, errs = verify_backup(hdr, dat, segs, exp, label)
-        if not good:
+    if len(files["FULLBAK.BIN"]) != BAK_HEADER_BYTES:
+        bad.append(f"FULLBAK.BIN 长度 {len(files['FULLBAK.BIN'])} != 512")
+    parsed, errs = parse_backup_v3(files["FULLBAK.BIN"], files["FULLBAK.DAT"])
+    bad += [f"FULLBAK: {e}" for e in errs]
+    ok = not errs
+    if parsed:
+        if parsed["start"] != 0 or parsed["count"] != DISK_SECTORS:
             ok = False
-            bad += errs
-    if files["ESP.IMG"] != expected_esp_payload():
+            bad.append(f"FULLBAK 范围 [{parsed['start']}, +{parsed['count']}) 不是整盘")
+        if len(parsed["raw"]) != DISK_SECTORS * 512:
+            ok = False
+            bad.append("FULLBAK 重建长度不对")
+        elif target_disk is not None and parsed["raw"] != target_disk:
+            ok = False
+            for lba in range(DISK_SECTORS):
+                a = parsed["raw"][lba * 512:(lba + 1) * 512]
+                b = target_disk[lba * 512:(lba + 1) * 512]
+                if a != b:
+                    bad.append(f"FULLBAK 重建与目标盘差异在 LBA {lba}")
+                    break
+        elif target_disk is None:
+            exp = expected_disk()
+            # 根卷被 mode5 骨架改写，这里只要求 GPT/ESP 区域等于基准；目标盘版本由 caller 传入做整盘比对。
+            boundary = ROOT_FIRST * 512
+            tail = (ROOT_FIRST + ROOT_SECTORS) * 512
+            if parsed["raw"][:boundary] != exp[:boundary] or parsed["raw"][tail:] != exp[tail:]:
+                ok = False
+                bad.append("FULLBAK 重建的 GPT/ESP/尾部与基准不符")
+    # mode6 备份前只保留全盘备份；旧小备份与 ESP.IMG 已被清掉，不应复活。
+    leftovers = sorted(n for n in files if n in {
+        "ESP.IMG", "GPTBAK.BIN", "GPTBAK.DAT", "ROOTBAK.BIN", "ROOTBAK.DAT",
+        "ESPBAK.BIN", "ESPBAK.DAT", "MKFSBAK.BIN", "MKFSBAK.DAT",
+    })
+    if leftovers:
         ok = False
-        bad.append("FAT /w/ESP.IMG 内容与探针 payload 不符")
+        bad.append(f"mode6 后仍残留旧备份文件: {leftovers}")
     return ok, bad
 
 
 def verify_log(text: str) -> tuple[bool, list[str]]:
     bad: list[str] = []
-    for mode in (1, 2, 3):
+    for mode in (1, 2, 3, 5, 6):
         anchor = f"install-probe: mode={mode} 等完=true 读完=true done=true status=0 回收=true"
         if anchor not in text:
             bad.append(f"缺串口锚点: {anchor}")
+    if "install-probe: preserve 保留安装=true 槽 rc=0 骨架=1 ESP=1 GPT未改=1 恢复 rc=0 还原=1" not in text:
+        bad.append("缺 mode5 保留安装/ESP/骨架/显式恢复全真锚点")
+    mf = re.search(
+        r"install-probe: full 整盘备份=true 备份 rc=0 破坏=1 自动恢复 rc=0 还原=1 数据字节=(\d+) 头OK=1",
+        text,
+    )
+    if not mf:
+        bad.append("缺 mode6 整盘备份/破坏/自动恢复全真锚点")
+    elif int(mf.group(1)) <= 0 or int(mf.group(1)) % 512 != 0:
+        bad.append(f"mode6 整盘备份数据字节非法: {mf.group(1)}")
     if "install-probe: 判据 根流程=true guest拒=true dev只读=true ⇒ true" not in text:
         bad.append("缺 install-probe 判据全真锚点")
     if "t_install_tools -> ok" not in text:
@@ -565,8 +671,8 @@ def verify_log(text: str) -> tuple[bool, list[str]]:
         bad.append("install-probe 根流程判据为 false")
     if "guest(无CAP_DEV)=true 码=-4/-4/-4/-4" not in text:
         bad.append("缺 guest 无 CAP_DEV 全拒锚点")
-    if "dev(仅CAP_DEV)=true 码=0/0/-4/-4 枚举=4" not in text:
-        bad.append("缺 dev-only 只读锚点")
+    if "dev(仅CAP_DEV)=true 码=0/0/-4/-4 枚举=7" not in text:
+        bad.append("缺 dev-only 只读锚点（枚举=7，含 AHCI+virtio-blk+NVMe）")
     m = re.search(r"install-probe: 根流程=.*? 令牌=true\(([0-9a-f]{16}),([0-9a-f]{16}),([0-9a-f]{16})\)", text)
     if not m:
         bad.append("缺三确认令牌锚点")
@@ -595,14 +701,14 @@ def verify_log(text: str) -> tuple[bool, list[str]]:
             bad.append(f"备份尺寸不符: {got}")
     if " dev=3/32768 " not in text:
         bad.append("缺 dev=3/32768 锚点")
-    if "枚举=4" not in text:
-        bad.append("缺枚举=4 锚点")
+    if "枚举=7" not in text:
+        bad.append("缺枚举=7 锚点")
     return (not bad, bad)
 
 
 def self_test_mutants(log_text: str, disk: bytes, fat: bytes) -> tuple[bool, list[str]]:
     bad: list[str] = []
-    # 1) 日志里改坏一个 token 字符
+    # 1) 日志里改坏一个 token 字符 / 改坏 mode6 整盘恢复锚点
     m = re.search(r"令牌=true\(([0-9a-f]{16})", log_text)
     if m:
         h = m.group(1)
@@ -612,32 +718,111 @@ def self_test_mutants(log_text: str, disk: bytes, fat: bytes) -> tuple[bool, lis
             bad.append("日志 token 变异未被判红")
     else:
         bad.append("自测找不到日志 token")
-    # 2) 盘面改坏 GPT 头 CRC 字段 / 根格式字节 / ESP payload
-    for label, off in (("GPT头", 512 + 52), ("根卷", ROOT_FIRST * 512 + 10),
-                       ("ESP", ESP_FIRST * 512 + 16), ("零区", 10000 * 512 + 7)):
+    if "自动恢复 rc=0 还原=1" in log_text:
+        ok, _ = verify_log(log_text.replace("自动恢复 rc=0 还原=1", "自动恢复 rc=1 还原=0", 1))
+        if ok:
+            bad.append("日志 mode6 自动恢复变异未被判红")
+    else:
+        bad.append("自测找不到 mode6 自动恢复锚点")
+    # 2) 盘面改坏 GPT 头 CRC 字段 / 根 superblock / rootfs 骨架 / ESP payload / 零区
+    for label, off in (
+        ("GPT头", 512 + 52),
+        ("根superblock", ROOT_FIRST * 512 + 10),
+        ("根骨架", ROOT_FIRST * 512 + 25 * 512),
+        ("ESP", ESP_FIRST * 512 + 16),
+        ("零区", 10000 * 512 + 7),
+    ):
         mut = bytearray(disk)
         mut[off] ^= 0xFF
         ok, _ = verify_target_disk(bytes(mut))
         if ok:
             bad.append(f"盘面变异 {label} 未被判红")
-    # 3) 备份数据改坏
+    # 3) v3 全盘备份：改坏头校验和 / 数据非零扇区 / 位图非零位，都必须判红。
     files, _ = read_fat32_root_files(fat)
-    hdr = files.get("ROOTBAK.BIN", b"")
-    dat = bytearray(files.get("ROOTBAK.DAT", b""))
-    if len(dat) >= 512:
-        dat[0] ^= 1
-        ok, _ = verify_backup(hdr, bytes(dat), [(ROOT_FIRST, 12)], b"".join(make_format_sectors()), "ROOTBAK")
+    hdr = files.get("FULLBAK.BIN", b"")
+    dat = files.get("FULLBAK.DAT", b"")
+    if len(hdr) == BAK_HEADER_BYTES and len(dat) > 4096:
+        ok, _ = verify_fat(fat, disk)
+        if not ok:
+            bad.append("自测基准 FULLBAK 本身未通过")
+        mut_dat = bytearray(dat)
+        mut_dat[4096] ^= 1
+        mut_fat = _replace_fat_file(fat, "FULLBAK.DAT", bytes(mut_dat))
+        ok, _ = verify_fat(mut_fat, disk)
         if ok:
-            bad.append("备份数据变异未被判红")
+            bad.append("FULLBAK.DAT 变异未被判红")
         mut_hdr = bytearray(hdr)
-        mut_hdr[0] ^= 1
-        ok, _ = verify_backup(bytes(mut_hdr), bytes(files["ROOTBAK.DAT"]),
-                              [(ROOT_FIRST, 12)], b"".join(make_format_sectors()), "ROOTBAK")
+        mut_hdr[32] ^= 1
+        mut_fat = _replace_fat_file(fat, "FULLBAK.BIN", bytes(mut_hdr))
+        ok, _ = verify_fat(mut_fat, disk)
         if ok:
-            bad.append("备份头变异未被判红")
+            bad.append("FULLBAK.BIN 校验和变异未被判红")
+        mut_bm = bytearray(dat)
+        mut_bm[0] ^= 1
+        mut_fat = _replace_fat_file(fat, "FULLBAK.DAT", bytes(mut_bm))
+        ok, _ = verify_fat(mut_fat, disk)
+        if ok:
+            bad.append("FULLBAK 位图变异未被判红")
+        mut_disk = bytearray(disk)
+        mut_disk[ROOT_FIRST * 512 + 25 * 512] ^= 1
+        ok, _ = verify_fat(fat, bytes(mut_disk))
+        if ok:
+            bad.append("FULLBAK 与目标盘整盘比对变异未被判红")
+        hdr_mut = bytearray(hdr)
+        hdr_mut[0] ^= 1
+        got, _ = parse_backup_v3(bytes(hdr_mut), dat)
+        if got:
+            bad.append("v3 头魔数变异未被判红")
     else:
-        bad.append("自测找不到 ROOTBAK")
+        bad.append("自测找不到 FULLBAK 头/数据")
     return (not bad, bad)
+
+
+def _replace_fat_file(fat: bytes, name: str, new_bytes: bytes) -> bytes:
+    """自测用：在内存 FAT 镜像里改写根目录某文件的首簇内容（长度不变时直接覆盖簇链）。"""
+    out = bytearray(fat)
+    spc = fat[13]
+    rsv = struct.unpack_from("<H", fat, 14)[0]
+    nfats = fat[16]
+    spf = struct.unpack_from("<I", fat, 36)[0]
+    root_cl = struct.unpack_from("<I", fat, 44)[0]
+    fat_off = rsv * 512
+    data_off = (rsv + nfats * spf) * 512
+    cl_bytes = spc * 512
+
+    def cl_next(c: int) -> int:
+        return struct.unpack_from("<I", out, fat_off + c * 4)[0] & 0x0FFFFFFF
+
+    root_chain = []
+    c = root_cl
+    while 2 <= c < 0x0FFFFFF8 and len(root_chain) < 10000:
+        root_chain.append(c)
+        c = cl_next(c)
+    for rc in root_chain:
+        off = data_off + (rc - 2) * cl_bytes
+        for i in range(cl_bytes // 32):
+            e = out[off + i * 32:off + (i + 1) * 32]
+            if e[0] == 0:
+                break
+            if e[0] == 0xE5 or (e[11] & 0x0F) == 0x0F:
+                continue
+            raw8 = e[0:8].decode("latin1").rstrip(" ")
+            raw3 = e[8:11].decode("latin1").rstrip(" ")
+            if raw8 + (("." + raw3) if raw3 else "") != name:
+                continue
+            cl = (struct.unpack_from("<H", e, 20)[0] << 16) | struct.unpack_from("<H", e, 26)[0]
+            size = struct.unpack_from("<I", e, 28)[0]
+            assert len(new_bytes) <= size, "自测替换不允许变长"
+            pos = 0
+            while pos < size and 2 <= cl < 0x0FFFFFF8:
+                d = data_off + (cl - 2) * cl_bytes
+                take = min(cl_bytes, size - pos, len(new_bytes) - pos)
+                if take > 0:
+                    out[d:d + take] = new_bytes[pos:pos + take]
+                pos += min(cl_bytes, size - pos)
+                cl = cl_next(cl)
+            return bytes(out)
+    raise AssertionError(f"self-test cannot find FAT file {name}")
 
 
 def main() -> int:
@@ -675,7 +860,7 @@ def main() -> int:
     failures += bad_log
     ok_disk, bad_disk = verify_target_disk(disk)
     failures += bad_disk
-    ok_fat, bad_fat = verify_fat(fat)
+    ok_fat, bad_fat = verify_fat(fat, disk)
     failures += bad_fat
     ok_self, bad_self = self_test_mutants(log_text, disk, fat)
     failures += bad_self

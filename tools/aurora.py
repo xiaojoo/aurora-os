@@ -462,6 +462,7 @@ AURORA_TOOLS_BINS = [
     ("mkfs-aurora", "mkfs.aurora.elf", "mkfs.aurora"),
     ("parttool", "parttool.elf", "parttool"),
     ("aurora-install", "aurora-install.elf", "aurora-install"),
+    ("aurora-store", "aurora-store.elf", "aurora-store"),
 ]
 AURORA_TOOLS_MKFS_ELF = ROOT / "target" / TARGET / "debug" / "mkfs-aurora"
 AURORA_TOOLS_MKFS_FIXTURE = ROOT / "kernel" / "fixtures" / "mkfs.aurora.elf"
@@ -469,10 +470,17 @@ AURORA_TOOLS_PART_ELF = ROOT / "target" / TARGET / "debug" / "parttool"
 AURORA_TOOLS_PART_FIXTURE = ROOT / "kernel" / "fixtures" / "parttool.elf"
 AURORA_TOOLS_INSTALL_ELF = ROOT / "target" / TARGET / "debug" / "aurora-install"
 AURORA_TOOLS_INSTALL_FIXTURE = ROOT / "kernel" / "fixtures" / "aurora-install.elf"
+AURORA_TOOLS_STORE_ELF = ROOT / "target" / TARGET / "debug" / "aurora-store"
+AURORA_TOOLS_STORE_FIXTURE = ROOT / "kernel" / "fixtures" / "aurora-store.elf"
 INSTALLPROBE_PKG = "aurora-user-installprobe"
 INSTALLPROBE_ELF = ROOT / "target" / TARGET / "debug" / "installprobe"
 INSTALLPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "installprobe.elf"
 INSTALLPROBE_RUSTFLAGS = "-C link-arg=-Tuser/installprobe/link.ld -C relocation-model=pic -C link-arg=-no-pie -C link-arg=-Bsymbolic -C panic=abort -C opt-level=1 -C debuginfo=0"
+# ADR-900（S3.3）：Ring3 aurora-store CLI 端到端探针（只在 store-probe 档嵌入内核）。
+STOREPROBE_PKG = "aurora-user-storeprobe"
+STOREPROBE_ELF = ROOT / "target" / TARGET / "debug" / "storeprobe"
+STOREPROBE_FIXTURE = ROOT / "kernel" / "fixtures" / "storeprobe.elf"
+STOREPROBE_RUSTFLAGS = "-C link-arg=-Tuser/storeprobe/link.ld -C relocation-model=pic -C link-arg=-no-pie -C link-arg=-Bsymbolic -C panic=abort -C opt-level=1 -C debuginfo=0"
 # S5（ADR-278）：init 与服务探针只进独立产品卷，不嵌内核。
 S5_INIT_PKG = "aurora-user-init"
 S5_INIT_ELF = ROOT / "target" / TARGET / "debug" / "init"
@@ -572,6 +580,26 @@ def do_build_installprobe() -> Path:
     print(f"安装探针: {INSTALLPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
           f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
     return INSTALLPROBE_FIXTURE
+
+
+def do_build_storeprobe() -> Path:
+    """ADR-900（S3.3）：构建 aurora-store CLI 端到端探针并落夹具。"""
+    import hashlib
+    r = subprocess.run(
+        [str(CARGO), "build", "--target", TARGET, "-p", STOREPROBE_PKG],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
+        env={**env(), "RUSTFLAGS": STOREPROBE_RUSTFLAGS},
+    )
+    if r.returncode != 0:
+        sys.exit("storeprobe 构建失败：" + (r.stdout + r.stderr)[-3000:])
+    data = STOREPROBE_ELF.read_bytes()
+    STOREPROBE_FIXTURE.parent.mkdir(exist_ok=True)
+    changed = not STOREPROBE_FIXTURE.exists() or STOREPROBE_FIXTURE.read_bytes() != data
+    if changed:
+        STOREPROBE_FIXTURE.write_bytes(data)
+    print(f"store 探针: {STOREPROBE_FIXTURE.relative_to(ROOT)}  {len(data)} 字节  "
+          f"sha256={hashlib.sha256(data).hexdigest()[:12]} {'（夹具已更新）' if changed else '（与夹具一致）'}")
+    return STOREPROBE_FIXTURE
 
 
 def do_build_s5() -> None:
@@ -880,6 +908,7 @@ def _do_build_rest(features: list[str]) -> Path:
     do_build_auicalc()
     do_build_aurora_tools()
     do_build_installprobe()
+    do_build_storeprobe()
     elf = kernel_binary(features)
     print(f"内核: {elf}  ({elf.stat().st_size} 字节)")
     return elf
@@ -12526,7 +12555,9 @@ def check_assembly_fresh() -> list[str]:
         ("mkfs.aurora.elf", AURORA_TOOLS_MKFS_ELF, AURORA_TOOLS_MKFS_FIXTURE),
         ("parttool.elf", AURORA_TOOLS_PART_ELF, AURORA_TOOLS_PART_FIXTURE),
         ("aurora-install.elf", AURORA_TOOLS_INSTALL_ELF, AURORA_TOOLS_INSTALL_FIXTURE),
+        ("aurora-store.elf", AURORA_TOOLS_STORE_ELF, AURORA_TOOLS_STORE_FIXTURE),
         ("installprobe.elf", INSTALLPROBE_ELF, INSTALLPROBE_FIXTURE),
+        ("storeprobe.elf", STOREPROBE_ELF, STOREPROBE_FIXTURE),
     ]
     for name, tg, fx in pairs:
         if not fx.is_file():

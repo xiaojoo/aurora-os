@@ -115,6 +115,8 @@ aurorafs-ro = ["fs-open", "aurorafs"]
 aurorafs-rw = ["fs-open", "aurorafs"]
 # ADR-897（S3.3）：.aurpkg 批事务安装档（真盘 GPT 根分区上验证 COW 安装/回滚）。
 aurorafs-store = ["dep:host-aurorafs", "dep:aurorafs-pkg", "dep:aurorafs-mkfs"]
+# ADR-900（S3.3）：127 号 store_install 产品 ABI + Ring3 aurora-store CLI 端到端探针。
+store-probe = ["blockdev", "aurorafs-store"]
 # ADR-890（S2.1 首片）：/proc /dev 合成命名空间。独立特性隔离链接布局（ADR-298 先例），
 # 默认关 ⇒ 既有判定档的构建产物与串口契约逐字节不变；毕业进默认档另裁决。
 proc-dev = ["fs-open"]
@@ -416,7 +418,7 @@ fs-rw = ["handles", "fs-open"]
 # ADR-896（S3.2）：Ring3 块设备枚举/读写/刷盘（122–125 号）。默认关。
 # 带 quiet-ahci：该档要跑安装器整链，逐次 AHCI 取证行会挤爆串口预算；
 # 静音只影响本隔离档，默认/其它档的串口时序契约不变。
-blockdev = ["handles", "fs-open", "fs-rw", "quiet-ahci"]
+blockdev = ["handles", "fs-open", "fs-rw", "mount", "aurorafs-rw", "quiet-ahci"]
 # ADR-879 C10：Core ELF64 转储的 ktest 与真盘 e2e（隔离特性，不改 handles/pipe 用例数）。
 core-probe = ["fs-rw"]
 # ADR-880：C11 Linux 同形 rt 信号 ABI 与 ring3 sigprobe 隔离验证档。

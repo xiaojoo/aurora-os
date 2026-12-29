@@ -413,6 +413,7 @@ const DESC_F_WRITE: u16 = 2;
 /// `virtio_blk` 的请求类型与状态
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
+const T_FLUSH: u32 = 4;
 const S_OK: u8 = 0;
 const SECTOR_BYTES: usize = 512;
 
@@ -967,6 +968,63 @@ pub fn write_block_at(i: usize, sector: u64, src: &[u8]) -> Result<Xfer, VirtioE
 
 pub fn write_block(sector: u64, src: &[u8]) -> Result<Xfer, VirtioError> {
     write_block_at(0, sector, src)
+}
+
+/// 刷写指定 virtio-blk 设备（`VIRTIO_BLK_T_FLUSH`，请求头无数据段，状态字节判成败）。
+///
+/// 与 `read_block_at`/`write_block_at` 共用同一把 I/O 锁与 used 环游标；异步槽在飞时拒绝
+/// 穿插，避免同步请求抢走 used 项。
+pub fn flush_block_at(i: usize) -> Result<(), VirtioError> {
+    if DriverCtx::in_isr() {
+        return Err(VirtioError::Ctx(DriverError::WrongContext));
+    }
+    b_at(i, |d| {
+        #[cfg(not(feature = "fault-virtio-lock-rank-bypass"))]
+        let mut io = d.io_lock.lock_checked().ok_or(VirtioError::AsyncBusy)?;
+        #[cfg(feature = "fault-virtio-lock-rank-bypass")]
+        let mut io = d.io_lock.lock();
+        let st = io.get();
+        if st.poisoned {
+            return Err(VirtioError::AsyncBusy);
+        }
+        #[cfg(not(feature = "fault-virtio-sync-interleave"))]
+        if st.slots.iter().any(|s| s.state != AsyncSlotState::Free) {
+            return Err(VirtioError::AsyncBusy);
+        }
+        let c = &d.ctx;
+        let (mmio, dma, qsize) = (d.mmio, d.dma, d.qsize as usize);
+        c.dma_write32(dma, O_REQ, T_FLUSH).map_err(VirtioError::Ctx)?;
+        c.dma_write32(dma, O_REQ + 4, 0).map_err(VirtioError::Ctx)?;
+        c.dma_write32(dma, O_REQ + 8, 0).map_err(VirtioError::Ctx)?;
+        c.dma_write32(dma, O_REQ + 12, 0).map_err(VirtioError::Ctx)?;
+        c.dma_fill(dma, O_STATUS, 0xEE, 1).map_err(VirtioError::Ctx)?;
+        put_desc(c, dma, O_DESC, 0, d.bus + O_REQ as u64, 16, DESC_F_NEXT, 1)?;
+        put_desc(c, dma, O_DESC, 1, d.bus + O_STATUS as u64, 1, DESC_F_WRITE, 0)?;
+        let avail = c.dma_read16(dma, O_AVAIL + 2).map_err(VirtioError::Ctx)?;
+        let slot = usize::from(avail % qsize as u16) * 2;
+        c.dma_write16(dma, O_AVAIL + 4 + slot, 0).map_err(VirtioError::Ctx)?;
+        c.dma_write16(dma, O_AVAIL + 2, avail.wrapping_add(1)).map_err(VirtioError::Ctx)?;
+        c.write16(mmio, d.notify, 0).map_err(VirtioError::Ctx)?;
+        let seen = st.used_seen as u16;
+        let got = match wait_u16(|| c.dma_read16(dma, O_USED + 2), |v| v != seen, 2000) {
+            Some(v) => v,
+            None => {
+                quarantine_async(st);
+                return Err(VirtioError::UsedTimeout);
+            }
+        };
+        st.used_seen = u32::from(got);
+        let status = c.dma_read8(dma, O_STATUS).map_err(VirtioError::Ctx)?;
+        if status != 0 {
+            return Err(VirtioError::DeviceRefused(u32::from(status)));
+        }
+        Ok(())
+    })
+}
+
+/// 默认第一台 virtio-blk 的刷盘入口。
+pub fn flush_block() -> Result<(), VirtioError> {
+    flush_block_at(0)
 }
 
 #[cfg(all(feature = "fs-rw", feature = "fault-virtio-rmw-lost-update"))]

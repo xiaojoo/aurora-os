@@ -92,6 +92,7 @@ fn inode(path: &[u8], kind: EntryKind, data_lba: u64, size: u64) -> io::Result<I
         path_len: u16::try_from(path.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path"))?,
         data_lba,
         size_bytes: size,
+        mode: 0,
     };
     record.path[..path.len()].copy_from_slice(path);
     Ok(record)

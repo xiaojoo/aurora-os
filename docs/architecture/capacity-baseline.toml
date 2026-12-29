@@ -364,12 +364,12 @@ cost = "无独立开销（单 VMO 页数上界）"
 
 [[const]]
 kernel_const = "MAX_OWNED"
-value = 24
+value = 48
 section = "sched"
 linux_source = "Linux 用引用计数（mm/users）动态管理，无 OwnedSet"
-reason = "任务持有的资源集合表长；S5 真实 BusyBox 需同时容纳 shell 既有映射、StartupInfo、栈与拆分后的镜像映射。ADR-894 片 b 实测：真实 musl libc.so 动态装载 spawn_dyn 峰值约 38 项 > 24（-6）；直接抬到 48 会撑爆 mod.rs:3421 按 MAX_OWNED 开的栈数组（#DF，AGENTS 栈纪律）——须先重构资源袋（堆化/转移子进程袋）再抬，另立子 ADR"
+reason = "任务持有的资源集合表长；ADR-894 片 b 实测真实 musl libc.so 动态装载 spawn_dyn 峰值约 38 项 > 24（-6）。ADR-899 资源袋子子 ADR 把释放路径改为分批锁外 Drop、discard_asmaps 改为逐个摘下，去掉按 MAX_OWNED 开的整袋栈数组后抬到 48，覆盖真实 musl 动态装载峰值并留余量"
 is_tradeoff = true
-cost = "OwnedEntry x 24 / 任务"
+cost = "OwnedEntry x 48 / 任务（约 9 KiB/任务，per-CPU 静态任务数组可接受）"
 
 [[const]]
 kernel_const = "MAX_STARTUP_HANDLES"

@@ -15,13 +15,32 @@ from verify_aurora_root import R1_KNOWN_FAT_ROOT_FAILS, parse_failed_tests  # no
 
 def main() -> int:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
-    subprocess.run(["bash", str(ROOT / "tools" / "s5" / "build_dyn.sh")],
-                   cwd=str(ROOT), env=env, capture_output=True, text=True,
-                   encoding="utf-8", errors="replace")
+    # 本仓工作树可能以 CRLF 落盘；bash 对 CRLF 的 `set -euo pipefail` 会直接报
+    # invalid option。按 LF 复制一份到 build/s5-dyn/ 再执行（$0 相对根仍是 ../..）。
+    script = (ROOT / "tools" / "s5" / "build_dyn.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+    lf_script = ROOT / "build" / "s5-dyn" / "_build_dyn_lf.sh"
+    lf_script.parent.mkdir(parents=True, exist_ok=True)
+    lf_script.write_text(script, encoding="utf-8", newline="\n")
+    built = subprocess.run(["bash", str(lf_script)], cwd=str(ROOT), env=env,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if built.returncode != 0 or "hello_dyn linked" not in built.stdout:
+        print("build_dyn 失败 rc=", built.returncode)
+        print((built.stdout + built.stderr)[-1500:])
+        return 1
     env["AURORA_EXTRA_CMDLINE"] = "rootfstype=aurorafs init=/sbin/muslprobe.elf"
-    subprocess.run(
+    feats = "dynlink,mmap-file,aurorafs-rw,quiet-ahci"
+    img = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "aurora.py"), "image",
+         "--features", feats, "--accel", "kvm"],
+        cwd=str(ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if img.returncode != 0 or "镜像 OK" not in img.stdout:
+        print("aurora.py image 失败 rc=", img.returncode)
+        print((img.stdout + img.stderr)[-1500:])
+        return 1
+    run = subprocess.run(
         [sys.executable, str(ROOT / "tools" / "aurora.py"), "run",
-         "--features", "dynlink,mmap-file,aurorafs-rw", "--accel", "kvm", "--timeout", "240"],
+         "--features", feats, "--accel", "kvm", "--timeout", "240"],
         cwd=str(ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     log = (ROOT / "build" / "serial.log").read_text(encoding="utf-8", errors="replace")

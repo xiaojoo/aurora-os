@@ -341,6 +341,134 @@ unsafe fn syscall_abi(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     ret
 }
 
+/// 六参系统调用（ADR-898）：r8/r9 传第 5/6 参；内核 TrapFrame 按同名寄存器读取。
+#[inline]
+unsafe fn syscall_abi6(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    let ret: i64;
+    // SAFETY: 同 syscall_abi；多出的 r8/r9 是 mount/umount/switch_root 的 ABI 参数位。
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
+            options(preserves_flags)
+        );
+    }
+    ret
+}
+
+/// 98 fsync：把可写 AuroraFS 文件句柄的共享写缓存提交落盘（ADR-752/885）。
+pub const SYS_FSYNC: u64 = 98;
+pub fn fsync(h: Handle) -> Result<(), RTError> {
+    let ret = unsafe { syscall_abi(SYS_FSYNC, h, 0, 0, 0) };
+    ret_zero(ret)
+}
+
+/// 104 openat（AT_FDCWD / Aurora 目录 dirfd；flags 0=读、1=写意图并可在 AuroraFS 建待创建项）。
+pub const SYS_OPENAT: u64 = 104;
+pub const AT_FDCWD: u64 = (-100i64) as u64;
+
+/// 105 mkdirat：只在可写 AuroraFS / 动态挂载的 AuroraFS 路径上建目录。
+pub const SYS_MKDIRAT: u64 = 105;
+pub fn mkdir(path: &[u8]) -> Result<(), RTError> {
+    if path.is_empty() || path.len() > PATH_MAX {
+        return Err(RTError::INVALID);
+    }
+    let ret = unsafe {
+        syscall_abi(SYS_MKDIRAT, AT_FDCWD, path.as_ptr() as u64, path.len() as u64, 0)
+    };
+    ret_zero(ret)
+}
+
+/// 110 mount：fstype_tag 1=fat32 / 2=aurorafs（ADR-892）。
+pub const SYS_MOUNT: u64 = 110;
+pub const SYS_UMOUNT2: u64 = 111;
+pub fn mount(source: &[u8], target: &[u8], fstype_tag: u64, flags: u64, mount_h: Handle) -> Result<(), RTError> {
+    if source.is_empty() || source.len() > 91 || target.len() < 2 || target.len() > 32 {
+        return Err(RTError::INVALID);
+    }
+    let ret = unsafe {
+        syscall_abi6(
+            SYS_MOUNT,
+            source.as_ptr() as u64,
+            source.len() as u64,
+            target.as_ptr() as u64,
+            target.len() as u64,
+            mount_h,
+            (fstype_tag << 8) | (flags & 0xff),
+        )
+    };
+    ret_zero(ret)
+}
+
+pub fn umount(target: &[u8], mount_h: Handle) -> Result<(), RTError> {
+    if target.len() < 2 || target.len() > 32 {
+        return Err(RTError::INVALID);
+    }
+    let ret = unsafe {
+        syscall_abi6(
+            SYS_UMOUNT2,
+            target.as_ptr() as u64,
+            target.len() as u64,
+            0,
+            0,
+            mount_h,
+            0,
+        )
+    };
+    ret_zero(ret)
+}
+
+/// 126 reboot：经 FADT reset register 触发 ACPI 系统复位（ADR-898，要求 CAP_ADMIN）。
+pub const SYS_REBOOT: u64 = 126;
+pub fn reboot() -> Result<(), RTError> {
+    let ret = unsafe { syscall_abi(SYS_REBOOT, 0, 0, 0, 0) };
+    ret_zero(ret)
+}
+
+/// 127 store_install(device, root_lba, pkg_ptr, pkg_len)：ADR-900 的 `.aurpkg`
+/// 批事务安装 ABI。成功返回安装条目数（>0），失败返负错误码。
+pub const SYS_STORE_INSTALL: u64 = 127;
+pub fn store_install(device: u64, root_lba: u64, pkg: &[u8]) -> Result<usize, RTError> {
+    if pkg.is_empty() || pkg.len() > 65536 {
+        return Err(RTError::INVALID);
+    }
+    let ret = unsafe {
+        syscall_abi(
+            SYS_STORE_INSTALL,
+            device,
+            root_lba,
+            pkg.as_ptr() as u64,
+            pkg.len() as u64,
+        )
+    };
+    if ret > 0 {
+        Ok(ret as usize)
+    } else {
+        Err(RTError(ret))
+    }
+}
+
+/// 为 Ring3 工具申请一块不回收的匿名映射并视作 `'static mut [u8]`（ADR-900）。
+/// 内核按需求零页映射且当前任务退出时统一回收；>`mmap` 单次 16 页上限的请求直接拒绝。
+pub fn mmap_bytes_zeroed(len: usize) -> Result<&'static mut [u8], RTError> {
+    if len == 0 || len > 65536 {
+        return Err(RTError::INVALID);
+    }
+    let p = mmap(len)?;
+    // SAFETY: mmap 成功返回本任务可写、按页映射且未与其它对象重叠的用户区间；
+    // 这里显式零初始化（虽然 demand-zero 已保证），长度不超过本次映射长度。
+    unsafe {
+        core::ptr::write_bytes(p, 0, len);
+        Ok(core::slice::from_raw_parts_mut(p, len))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 基础三件套：ping / exit / abi_info
 // ---------------------------------------------------------------------------
@@ -765,6 +893,17 @@ impl StatRecord {
     #[must_use]
     pub const fn kind(&self) -> u8 {
         self.bytes[7]
+    }
+
+    /// ADR-900：记录尾 44..48 字节的 Aurora inode mode（0=普通文件，1=可执行）。
+    /// FAT/非 Aurora 后端该字段恒为 0。
+    #[must_use]
+    pub const fn mode(&self) -> u32 {
+        let b = &self.bytes;
+        (b[44] as u32)
+            | ((b[45] as u32) << 8)
+            | ((b[46] as u32) << 16)
+            | ((b[47] as u32) << 24)
     }
 }
 

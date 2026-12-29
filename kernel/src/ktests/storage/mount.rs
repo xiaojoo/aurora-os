@@ -21,6 +21,7 @@ fn t_mount_ns() -> bool {
         crate::sched::init_boot_task();
     }
     let Some(owner) = crate::sched::current_identity() else { return false };
+    crate::filesystem::fs_open::mount_reset_for_test();
     let Some(va) = crate::mm::alloc_user_va_range(1) else { return false };
     let Ok(frames) = crate::mm::phys_alloc(0, crate::mm::MOD_TEST) else { return false };
     let Ok(flags) = crate::mm::PageFlags::new(true, false, true) else { return false };
@@ -216,6 +217,7 @@ fn t_mount_ns() -> bool {
     close(&mut fr, hm.0);
     close(&mut fr, hp.0);
     let ok = auth_ok && read_ok && busy_ok && dup_ok && ro_ok && switch_ok && back_ok && dup_mnt_ok && guard_ok;
+    crate::filesystem::fs_open::mount_reset_for_test();
     crate::log_info!(
         "mount-ns dbg: n_auth={} n_fs={} n_root={} n_proc={} o1={} u_busy={} u_ok={} u_dup={} u_dup2={} hd={} dd={} m6={} m7={} uunk={} u5={}",
         n_auth as i64, n_fstype as i64, n_root as i64, n_proc as i64,

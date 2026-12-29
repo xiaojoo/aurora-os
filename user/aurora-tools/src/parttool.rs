@@ -64,6 +64,107 @@ pub(crate) fn has_gpt(port: u8) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PartRec {
+    pub index: u32,
+    pub first: u64,
+    pub last: u64,
+    pub type_guid: [u8; 16],
+}
+
+impl PartRec {
+    pub(crate) fn sectors(&self) -> u64 {
+        if self.last >= self.first {
+            self.last - self.first + 1
+        } else {
+            0
+        }
+    }
+}
+
+/// 读出最多 `out.len()` 个已有分区（ADR-898 保留分区安装用）。
+pub fn read_partitions(port: u8, out: &mut [PartRec]) -> Result<usize, i64> {
+    let mut cursor = 0u32;
+    let mut buf = [0u8; 480];
+    let max_records = buf.len() / 48;
+    let mut count = 0usize;
+    loop {
+        let (next, n) = rt::part_enum(port, cursor, &mut buf).map_err(|e| e.0)?;
+        let n = n as usize;
+        if n == 0 {
+            break;
+        }
+        let mut i = 0usize;
+        while i < n {
+            let base = i * 48;
+            if let Some(rec) = buf.get(base..base + 48) {
+                if count < out.len() {
+                    let mut idx = [0u8; 4];
+                    idx.copy_from_slice(&rec[0..4]);
+                    let mut first = [0u8; 8];
+                    first.copy_from_slice(&rec[4..12]);
+                    let mut last = [0u8; 8];
+                    last.copy_from_slice(&rec[12..20]);
+                    let mut guid = [0u8; 16];
+                    guid.copy_from_slice(&rec[28..44]);
+                    out[count] = PartRec {
+                        index: u32::from_le_bytes(idx),
+                        first: u64::from_le_bytes(first),
+                        last: u64::from_le_bytes(last),
+                        type_guid: guid,
+                    };
+                    count += 1;
+                }
+            }
+            i += 1;
+        }
+        if n < max_records || next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(count)
+}
+
+/// 从 GPT 条目数组（LBA 2 起，每项 128B）读该条目的 unique_guid（偏移 16..32）。
+pub fn partition_unique_guid(port: u8, index: u32) -> Result<[u8; 16], i64> {
+    let lba = 2u64 + u64::from(index / 4);
+    let slot = (index % 4) as usize;
+    let mut sec = [0u8; 512];
+    match rt::blk_read(port, lba, &mut sec) {
+        Ok(512) => {}
+        Ok(_) => return Err(rt::RTError::IO.0),
+        Err(e) => return Err(e.0),
+    }
+    let at = slot * 128 + 16;
+    let mut guid = [0u8; 16];
+    guid.copy_from_slice(&sec[at..at + 16]);
+    Ok(guid)
+}
+
+/// 把混合端序 GUID 写成标准 36 字节小写文本（无 NUL）。
+pub fn format_guid(raw: &[u8; 16]) -> [u8; 36] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 36];
+    let order = [3usize, 2, 1, 0, 255, 5, 4, 255, 7, 6, 255, 8, 9, 255, 10, 11, 12, 13, 14, 15];
+    let mut oi = 0usize;
+    let mut i = 0usize;
+    while i < order.len() {
+        let k = order[i];
+        if k == 255 {
+            out[oi] = b'-';
+            oi += 1;
+        } else {
+            let b = raw[k];
+            out[oi] = HEX[(b >> 4) as usize];
+            out[oi + 1] = HEX[(b & 0xf) as usize];
+            oi += 2;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// 只列出已有分区记录（不打印 GPT 头读数）。
 /// `part_enum` 每次内部重扫全表；放满一页才继续翻页，否则 n 小于页容量即已到表尾。
 pub(crate) fn list_partition_records(port: u8, out: &mut dyn out::Out) -> Result<(), i64> {

@@ -743,6 +743,25 @@
       "version": "0.0.0"
     },
     {
+      "bom-ref": "pkg:generic/aurora-user-storeprobe@0.0.0",
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "workspace"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "name": "aurora-user-storeprobe",
+      "type": "library",
+      "version": "0.0.0"
+    },
+    {
       "bom-ref": "pkg:generic/aurora-user-svcprobe@0.0.0",
       "externalReferences": [
         {
@@ -2138,7 +2157,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:bce6e389-99fc-5729-a369-e5d2724a1a64",
+  "serialNumber": "urn:uuid:9a09cefd-3df6-5fd0-9373-fd4e7fcf01c6",
   "specVersion": "1.6",
   "version": 1
 }

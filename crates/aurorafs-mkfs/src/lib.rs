@@ -15,6 +15,10 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
+#[cfg(test)]
+extern crate std;
+
+pub mod fat32;
 pub mod gpt;
 
 pub const SECTOR_BYTES: usize = 512;

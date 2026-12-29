@@ -483,7 +483,7 @@ impl Task {
 /// 所以这里只需要"两份镜像 + 余量"，不需要按子进程数线性增长。
 /// 每条约 `size_of(OwnedItem)`（`AspaceMapping` 的 `frames[16]` 为主），16 条约 3 KiB/任务，
 /// 在 per-CPU 静态任务数组上可接受。
-pub const MAX_OWNED: usize = 24;
+pub const MAX_OWNED: usize = 48;
 
 /// 一组"任务名下的拥有项"（ADR-067 决策 2）。计数的仍是**条**——ADR-027 的计数规则、
 /// `owned_of` 与"回基线"判据全部不变，只是元素从单一 `Mapping` 变成两臂枚举。
@@ -501,6 +501,10 @@ pub struct OwnedSet {
     items: [Option<OwnedItem>; MAX_OWNED],
     n: AtomicUsize,
 }
+
+/// `n` 的最高位专用于"已有回收者认领整袋"标记：`count()` 必须掩掉它。
+/// ADR-899 资源袋子子 ADR：释放路径按小批次锁外 Drop，不再在栈上开整袋副本。
+const OWNED_DRAIN_BIT: usize = 1usize << (usize::BITS - 1);
 
 impl OwnedSet {
     /// `const fn` 是硬要求：它要进 `EMPTY_TASK` 这个静态初值。
@@ -532,7 +536,7 @@ impl OwnedSet {
 
     fn push_item(&mut self, it: OwnedItem) -> Result<(), mm::MmError> {
         let n = self.n.load(Ordering::Relaxed);
-        if n >= MAX_OWNED {
+        if n & OWNED_DRAIN_BIT != 0 || n >= MAX_OWNED {
             // 满了就把刚交来的项就地丢弃：`Map` 走 `Mapping::drop` 解映射并归还页框、
             // `Lazy` 走 `LazyHandle::drop` 归还整段区间、`AsMap` 走 `AspaceMapping::drop`
             // 清叶子并还帧参考——所以这里没有泄漏——调用方拿到 `Err` 会停下这条装载路径。
@@ -547,7 +551,7 @@ impl OwnedSet {
     }
 
     pub fn count(&self) -> usize {
-        self.n.load(Ordering::Relaxed)
+        self.n.load(Ordering::Relaxed) & !OWNED_DRAIN_BIT
     }
 
     /// 把整袋挂到**当前任务**名下，返回挂进去的条数。
@@ -575,7 +579,7 @@ impl OwnedSet {
     /// 显式 drop，竞态按构造消失。**只搬出，不改其余项的释放语义**：swap-remove 把末项
     /// 补进空位，`release_owned` 逐项 drop、不依赖顺序。找不到回 `None`（调用方据此红）。
     pub fn take_map_at(&mut self, va: u64) -> Option<mm::Mapping> {
-        let n = self.n.load(Ordering::Relaxed);
+        let n = self.count();
         let idx = (0..n)
             .find(|&i| matches!(&self.items[i], Some(OwnedItem::Map(m)) if m.virt().0 == va))?;
         let it = self.items[idx].take()?;
@@ -1063,20 +1067,13 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
         }
     }
     let host = release_host_enter();
-    // 一次持锁把"取走计数 + 把映射搬出槽位"做完（原来分两次，每次都要重取队列锁）。
-    // `drop(bag)` 仍旧留在锁外——那才是真正可能阻塞的一步，合并取锁不能把它带进来。
-    let mut bag = OwnedSet::new();
-    let mut released = 0usize;
-    // 栈水位的 (lo, hi, tid) 必须与"取袋"在**同一个临界区**里捕获，而且只有本调用
-    // 真的拿到了袋（released > 0）才有资格扫。否则另一条并发路径（跨核
-    // `terminate_task` 与本核 `reap` 撞同一槽）可以先取走袋并 drop 掉映射，
-    // 本调用随后再读槽里的 kstack_lo/hi 并对已撤映射的栈跑 `stack_used` ⇒ #PF。
-    // cb2ba2e 的 s1 qemu-matrix 在 `virtio-blk 原子RMW与宿主对账` 行撞到过：
-    // rip=release_owned_checked cr2=栈动态 VA err=0（2026-12-20）。
+    // 栈水位的 (lo, hi, tid) 必须与"取袋"在同一个临界区里捕获，而且只有本调用
+    // 真的拿到了袋（released > 0）才有资格扫。
     let mut stack_sample: Option<(u64, u64, u32)> = None;
     let taken_id: u32;
+    let pending: usize;
     {
-        let mut s = rq(cpu);
+        let s = rq(cpu);
         // ADR-244：槽被复用了就什么都不做 —— 这个槽现在住的是别人。
         if let Some(want) = want_id {
             if s.tasks[slot].id != want {
@@ -1087,52 +1084,31 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
             }
         }
         taken_id = s.tasks[slot].id;
-        let n = s.tasks[slot].owned.n.swap(0, Ordering::Relaxed);
-
-        for i in 0..n.min(MAX_OWNED) {
-            if let Some(m) = s.tasks[slot].owned.items[i].take() {
-                bag.items[i] = Some(m);
-                released += 1;
-            }
+        let raw = s.tasks[slot].owned.n.load(Ordering::Relaxed);
+        if raw & OWNED_DRAIN_BIT != 0 {
+            // 已有另一个 release 路径认领了这袋（跨核 terminate 与本核 reap 相撞）：
+            // 它负责 drop 与清栈界；这里不能重复扫栈或取项，否则会读到已撤映射的栈。
+            drop(s);
+            release_host_exit(host);
+            return;
         }
-        // `bag.n` 也要填：它不是"装饰字段"，`OwnedSet::push` 用它当下标，
-        // 而且第一版这里就是靠 `bag.n` 来数释放了几条 —— 而我从没往 bag.n 里加过，
-        // 于是 `reap_released()` 恒为 0（现场：页确实被解映射了，计数却说什么都没发生）。
-        bag.n.store(released, Ordering::Relaxed);
-        if released > 0 {
+        pending = raw;
+        if pending > 0 {
+            // ADR-899：整袋留在槽位数组里，仅置"DRAIN"位锁住槽复用；不复制到栈上。
+            // `count()` 掩掉该位但返回剩余条数，槽分配判据仍会跳过本槽。
+            s.tasks[slot].owned.n.store(raw | OWNED_DRAIN_BIT, Ordering::Relaxed);
             let t = &s.tasks[slot];
             if t.kstack_lo != 0 && t.kstack_hi > t.kstack_lo {
                 stack_sample = Some((t.kstack_lo, t.kstack_hi, t.id));
             }
         }
     }
-    // 只认**当前正在执行回收的宿主任务**：槽位参数是"被收的那个任务的槽"，
-    // 不是宿主自己。看谁在执行，才能保证探针命中的是宿主栈上的这笔释放。
-    let probe_target = current_of(cpu) + 1;
-    if REAP_YIELD_PROBE.compare_exchange(probe_target, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-        REAP_PROBE_HOST.store(current_of(cpu), Ordering::Release);
-        REAP_YIELD_HIT.store(true, Ordering::Release);
-        yield_now();
-        while REAP_YIELD_HOLD.load(Ordering::Acquire) {
-            yield_now();
-        }
-    }
-    // 把映射从槽位里搬出来再 drop：不能在持有队列句柄的时候逐个 drop，
-    // 因为 `Mapping::drop` 要拿 VMM 锁、可能等 shootdown 回执——
-    // 拿着队列去等一把跨 CPU 的锁，等于把两条不变量绑在一起（ADR-048 决策 3）。
-    // 退页额度账也在这里（已放 RUNQ）：drop 之后 AS 可能已被销毁，就找不到 Job 了。
-    // 量测：栈还在（映射句柄在 `bag` 里，还没 drop），先读一次水位（ADR-760 §7 第 −1 条）。
-    // 这一读必须放在下面那个 `drop(bag)` 之前 —— 撤了映射就读到别人的内存了。
-    // 用取袋同一临界区里捕获的栈界：只有本调用真的拿到了袋（released > 0）才会有值，
-    // 此时旧栈映射一定在本调用的 `bag` 里，别的路径既不会替我们 drop、也不能把槽复用
-    // 到覆盖旧栈界（槽复用只会改 `tasks[slot]`，不会动我们手里已搬出的映射）。
+    // 栈还在（映射句柄仍在槽位数组里，还没 drop），先读一次水位。
     if let Some((lo, hi, tid)) = stack_sample {
-        // SAFETY: lo..hi 是这段由本地 `bag` 独占持有的旧栈映射；尚未 drop，
-        //         且取袋后没有第二个调用能拿到同一批映射，所以这段 VA 仍有效。
+        // SAFETY: lo..hi 是这段由槽位数组独占持有、尚未 drop 的旧栈映射。
         let used = stack_used(lo, hi);
         let cap = (hi - lo) as usize;
         fold_watermark(tid, used, cap);
-        // 只在用掉七成以上时打一行：串口吞吐本身是要盯的量（同 `SPAWN_TRACE` 的理由）。
         if used * 4 >= cap * 3 {
             crate::log_info!(
                 "stack: task={} used={}/{} ({}%)",
@@ -1143,17 +1119,58 @@ fn release_owned_checked(cpu: usize, slot: usize, want_id: Option<u32>) {
             );
         }
     }
-    for it in bag.items.iter().take(bag.count()) {
-        if let Some(it) = it {
-            refund_asmap(it);
+    let mut released = 0usize;
+    let mut left_total = pending;
+    while left_total > 0 {
+        let item = {
+            let mut s = rq(cpu);
+            if s.tasks[slot].id != taken_id {
+                // 理论上 DRAIN 位阻止复用；真撞上就停手，绝不碰新住户。
+                break;
+            }
+            let mut got = None;
+            let mut i = 0usize;
+            while i < MAX_OWNED {
+                if let Some(it) = s.tasks[slot].owned.items[i].take() {
+                    got = Some(it);
+                    break;
+                }
+                i += 1;
+            }
+            let left = left_total.saturating_sub(1);
+            s.tasks[slot].owned.n.store(
+                if left > 0 { left | OWNED_DRAIN_BIT } else { 0 },
+                Ordering::Relaxed,
+            );
+            got
+        };
+        if let Some(it) = item {
+            refund_asmap(&it);
+            drop(it);
+            released += 1;
         }
+        left_total = left_total.saturating_sub(1);
     }
-    drop(bag);
     if released > 0 {
         REAP_RELEASED.fetch_add(released as u64, Ordering::Relaxed);
     }
     RELEASE_OWNED_CALLS.fetch_add(1, Ordering::Relaxed);
     RELEASE_OWNED_ITEMS.fetch_add(released as u64, Ordering::Relaxed);
+
+    // 只认**当前正在执行回收的宿主任务**：槽位参数是"被收的那个任务的槽"，
+    // 不是宿主自己。看谁在执行，才能保证探针命中的是宿主栈上的这笔释放。
+    //
+    // 整袋已逐项 drop、槽位在逻辑上已空，此处与旧实现一样允许同槽复用；
+    // 探针回来后仍按 taken_id 守卫清旧任务的栈界字段。
+    let probe_target = current_of(cpu) + 1;
+    if REAP_YIELD_PROBE.compare_exchange(probe_target, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        REAP_PROBE_HOST.store(current_of(cpu), Ordering::Release);
+        REAP_YIELD_HIT.store(true, Ordering::Release);
+        yield_now();
+        while REAP_YIELD_HOLD.load(Ordering::Acquire) {
+            yield_now();
+        }
+    }
 
     let mut s = rq(cpu);
     // 清字段也必须按取袋时的旧 id 守卫：取袋后槽已满足 spawn 的「Free 且袋空」，
@@ -2428,7 +2445,12 @@ pub fn init_idle_task(stack_lo: u64, stack_hi: u64, guarded: bool) {
 /// P3b-2：每 CPU 的兜底 idle 栈。**静态**持有，不挂到任务名下（`owned` 为空）——
 /// 否则它被换下时 `reap` 会把一条还在用的 CPU 栈解映射（`init_idle_task` 的注释已写明这条）。
 /// 放 .bss 而不是走分配器：idle 必须在堆/VA 保留表耗尽时仍然存在，它是最后的兜底。
-const IDLE_STACK_BYTES: usize = 8192;
+///
+/// 2026-12-29：8 KiB 不够。debug 构建下 idle 栈上发生中断/抢占时栈用量跨过 8 KiB 底边，
+/// 写进紧邻的 `EXIT_CODES`，继续向下踩到 `acpi::SUMMARY`（状态字节变成 0x40，此后
+/// `sysctl` 原子量与 ACPI 判据成片失败）。静态数组没有 guard 页，溢出是静默的，
+/// 所以把每 CPU 兜底栈抬到 32 KiB。
+const IDLE_STACK_BYTES: usize = 32768;
 #[repr(C, align(16))]
 struct IdleStack([u8; IDLE_STACK_BYTES]);
 // 必须用 `UnsafeCell` 包起来：裸的 `[const { IdleStack([0; N]) }; N]` 被 LLVM 当成
@@ -3418,27 +3440,35 @@ pub fn discard_asmaps(parent: usize, as_slot: u16) -> usize {
         return 0;
     }
     let cpu = cpu_of(parent);
-    let mut bag: [Option<OwnedItem>; MAX_OWNED] = core::array::from_fn(|_| None);
-    let moved = {
-        let mut s = rq(cpu);
-        let psl = slot_of(parent);
-        let mut n = 0usize;
-        let mut w = 0usize;
-        for i in 0..MAX_OWNED {
-            let take = matches!(&s.tasks[psl].owned.items[i],
-                Some(OwnedItem::AsMap(m)) if m.as_slot() == Some(as_slot));
-            if take {
-                bag[n] = s.tasks[psl].owned.items[i].take();
-                n += 1;
-            } else if s.tasks[psl].owned.items[i].is_some() {
-                s.tasks[psl].owned.items[w] = s.tasks[psl].owned.items[i].take();
-                w += 1;
+    let psl = slot_of(parent);
+    let mut moved = 0usize;
+    // ADR-899：不再按 MAX_OWNED 在栈上开整袋副本；逐个摘下、放锁后 Drop。
+    // 每次只拿一个匹配项并压缩紧排（items[0..n] 全 Some），其它线程看到的 n 始终准确。
+    loop {
+        let item = {
+            let mut s = rq(cpu);
+            let n = s.tasks[psl].owned.count();
+            let Some(idx) = (0..n).find(|&i| {
+                matches!(&s.tasks[psl].owned.items[i],
+                    Some(OwnedItem::AsMap(m)) if m.as_slot() == Some(as_slot))
+            }) else {
+                break;
+            };
+            let it = s.tasks[psl].owned.items[idx].take();
+            let last = n - 1;
+            if idx != last {
+                s.tasks[psl].owned.items[idx] = s.tasks[psl].owned.items[last].take();
             }
+            s.tasks[psl].owned.n.store(last, Ordering::Relaxed);
+            it
+        };
+        if let Some(it) = item {
+            moved += 1;
+            drop(it);
+        } else {
+            break;
         }
-        s.tasks[psl].owned.n.store(w, Ordering::Relaxed);
-        n
-    };
-    drop(bag);
+    }
     moved
 }
 
@@ -4315,6 +4345,8 @@ pub(crate) mod sigabi;
 pub(crate) mod corefmt;
 pub(crate) mod sigdefault;
 pub(crate) mod user;
+#[cfg(all(feature = "aurorafs-store", feature = "blockdev"))]
+pub(crate) mod store_abi;
 
 // ---------------------------------------------------------------- ADR-204：下半部的真实消费者
 

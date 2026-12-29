@@ -83,6 +83,7 @@ pub const OP_IDENTIFY: u8 = 0x06;
 // ---- I/O 队列 opcode（与上面**同值不同义**，所以名字必须带 IO_ 前缀）
 pub const OP_IO_WRITE: u8 = 0x01;
 pub const OP_IO_READ: u8 = 0x02;
+pub const OP_IO_FLUSH: u8 = 0x00;
 
 /// Identify 的 CNS：0 = Identify Namespace，1 = Identify Controller。
 pub const CNS_NAMESPACE: u32 = 0x00;
@@ -201,6 +202,8 @@ pub struct Reading {
     pub lbads: u8,
     /// Identify Controller 读回的型号前 16 字节（ASCII，尾部补空格）
     pub model: [u8; 16],
+    /// Identify Controller 的序列号前 20 字节（偏移 4，ASCII，尾部补空格）
+    pub serial: [u8; 20],
     /// I/O 队列是否建起来了（Create I/O CQ/SQ 两条 admin 命令是否都成功）。
     pub io_queues: bool,
     /// Identify Controller 的 NN：设备有几个命名空间。
@@ -554,6 +557,7 @@ pub fn init() -> Result<Reading, NvmeError> {
                 nsze: 0,
                 lbads: 0,
                 model: [0; 16],
+                serial: [0; 20],
                 namespaces: 0,
                 io_queues: false,
             },
@@ -570,6 +574,10 @@ pub fn init() -> Result<Reading, NvmeError> {
     let mut model = [0u8; 16];
     model.copy_from_slice(&ctrl[24..40]);
     st.reading.model = model;
+    // 序列号在 Identify Controller 的偏移 4，长 20 字节（QEMU `serial=` 落在这里）。
+    let mut serial = [0u8; 20];
+    serial.copy_from_slice(&ctrl[4..24]);
+    st.reading.serial = serial;
 
     // ---- 5) Identify Namespace：读 NSZE 与 LBA 大小
     //
@@ -883,6 +891,35 @@ pub fn write_lba(lba: u64, src: &[u8]) -> Result<(), NvmeError> {
     }
     tmp[..src.len()].copy_from_slice(src);
     io_lba(lba, &mut tmp[..src.len()], true)
+}
+
+/// 刷写命名空间（NVMe NVM Command Set Flush，opcode 0x00）。
+///
+/// Flush 不带数据段、没有 PRP；仍走 I/O 队列，并按与同步读写相同的规则拒绝异步槽在飞或
+/// 已隔离的控制器，避免插到已有请求中间。
+pub fn flush() -> Result<(), NvmeError> {
+    with_io(|st, io| {
+        let csts = rd32(&st.ctx, st.mmio, REG_CSTS)?;
+        if io.poisoned || io.force_fatal || csts & CSTS_CFS != 0 {
+            return Err(if io.force_fatal || csts & CSTS_CFS != 0 {
+                NvmeError::ControllerFatal { csts }
+            } else {
+                NvmeError::AsyncBusy
+            });
+        }
+        if io.slots.iter().any(|slot| slot.state != AsyncSlotState::Free) {
+            return Err(NvmeError::AsyncBusy);
+        }
+        let cid = match submit(st, Q::Io, OP_IO_FLUSH, 1, |_, _| Ok(())) {
+            Ok(cid) => cid,
+            Err(IssueFailure::BeforeDoorbell(error)) => return Err(error),
+            Err(IssueFailure::AfterDoorbell { cid, error }) => {
+                let _ = wait_cqe(st, Q::Io, cid);
+                return Err(sync_wait_failed(io, error));
+            }
+        };
+        wait_cqe(st, Q::Io, cid).map_err(|error| sync_wait_failed(io, error))
+    })?
 }
 
 fn sync_wait_failed(io: &mut AsyncIoState, error: NvmeError) -> NvmeError {

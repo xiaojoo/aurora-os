@@ -64,6 +64,9 @@ pub(crate) static SYNCPROBE_ELF: &[u8] = include_bytes!("../../fixtures/syncprob
 /// ADR-896（S3.2）：Ring3 安装工具链探针（mkfs.aurora/parttool/aurora-install 与块设备 syscall）。
 #[cfg(feature = "blockdev")]
 pub(crate) static INSTALLPROBE_ELF: &[u8] = include_bytes!("../../fixtures/installprobe.elf");
+/// ADR-900（S3.3）：Ring3 `aurora-store` CLI 端到端探针（只在 store-probe 档嵌入）。
+#[cfg(feature = "store-probe")]
+pub(crate) static STOREPROBE_ELF: &[u8] = include_bytes!("../../fixtures/storeprobe.elf");
 
 /// M4-2 第二段：把**真 ELF** 装进用户窗口并跑起来。
 ///

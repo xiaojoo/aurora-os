@@ -41,6 +41,9 @@ pub struct InodeRecord {
     pub path_len: u16,
     pub data_lba: u64,
     pub size_bytes: u64,
+    /// ADR-900：0 = 普通，1 = 可执行。存在 v1 inode 保留区前 4 字节，
+    /// 旧卷（全零）天然解码为 0，旧读方对 mode=0 的记录仍逐字节兼容。
+    pub mode: u32,
 }
 
 impl InodeRecord {
@@ -191,7 +194,10 @@ pub fn encode_inode(inode: &InodeRecord) -> Result<[u8; SLOT_BYTES], InodeError>
     if len > PATH_CAPACITY || validate_path(&inode.path[..len]).is_err() {
         return Err(InodeError::Path);
     }
-    if inode.kind == EntryKind::Dir && (inode.data_lba != 0 || inode.size_bytes != 0) {
+    if inode.kind == EntryKind::Dir && (inode.data_lba != 0 || inode.size_bytes != 0 || inode.mode != 0) {
+        return Err(InodeError::Shape);
+    }
+    if inode.mode & !1 != 0 {
         return Err(InodeError::Shape);
     }
     let mut out = [0u8; SLOT_BYTES];
@@ -202,6 +208,8 @@ pub fn encode_inode(inode: &InodeRecord) -> Result<[u8; SLOT_BYTES], InodeError>
     put_u64(&mut out, 16, inode.data_lba);
     put_u64(&mut out, 24, inode.size_bytes);
     out[INODE_PATH_OFFSET..INODE_PATH_OFFSET + len].copy_from_slice(&inode.path[..len]);
+    // ADR-900：保留区前 4 字节为 mode（0/1），其余保留区仍必须为 0。
+    out[INODE_RESERVED_OFFSET..INODE_RESERVED_OFFSET + 4].copy_from_slice(&inode.mode.to_le_bytes());
     let crc = checksum(&out);
     out[CHECKSUM_OFFSET..].copy_from_slice(&crc.to_le_bytes());
     Ok(out)
@@ -225,7 +233,7 @@ pub fn decode_inode(bytes: &[u8; SLOT_BYTES]) -> Result<InodeRecord, InodeError>
     }
     if bytes[11] != 0 || bytes[14..16].iter().any(|&byte| byte != 0)
         || bytes[INODE_PATH_OFFSET + usize::from(path_len)..INODE_RESERVED_OFFSET].iter().any(|&byte| byte != 0)
-        || bytes[INODE_RESERVED_OFFSET..CHECKSUM_OFFSET].iter().any(|&byte| byte != 0)
+        || bytes[INODE_RESERVED_OFFSET + 4..CHECKSUM_OFFSET].iter().any(|&byte| byte != 0)
     {
         return Err(InodeError::Reserved);
     }
@@ -243,9 +251,16 @@ pub fn decode_inode(bytes: &[u8; SLOT_BYTES]) -> Result<InodeRecord, InodeError>
         path_len,
         data_lba: read_u64(bytes, 16),
         size_bytes: read_u64(bytes, 24),
+        mode: u32::from_le_bytes([
+            bytes[INODE_RESERVED_OFFSET],
+            bytes[INODE_RESERVED_OFFSET + 1],
+            bytes[INODE_RESERVED_OFFSET + 2],
+            bytes[INODE_RESERVED_OFFSET + 3],
+        ]),
     };
     if validate_path(&path[..usize::from(path_len)]).is_err()
-        || (inode.kind == EntryKind::Dir && (inode.data_lba != 0 || inode.size_bytes != 0))
+        || inode.mode & !1 != 0
+        || (inode.kind == EntryKind::Dir && (inode.data_lba != 0 || inode.size_bytes != 0 || inode.mode != 0))
     {
         return Err(InodeError::Shape);
     }
@@ -507,6 +522,7 @@ mod tests {
             path_len: path.len() as u16,
             data_lba,
             size_bytes: size,
+            mode: 0,
         };
         record.path[..path.len()].copy_from_slice(path);
         record

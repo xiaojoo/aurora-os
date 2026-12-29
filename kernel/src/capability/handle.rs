@@ -2763,16 +2763,25 @@ pub fn close(h: Handle, owner: (usize, u32)) -> Result<(), HErr> {
 /// 与 `take_aurora_wslot` 同一匹配面，但 fsync 之后槽仍归句柄、close 还要再用它提交/释放。
 #[cfg(feature = "aurorafs-rw")]
 pub fn aurora_writable_handle_path(h: Handle, owner: (usize, u32)) -> Option<(u8, [u8; AURORA_PATH_BYTES], usize)> {
+    let (port, _part, path, n) = aurora_writable_handle_route(h, owner)?;
+    Some((port, path, n))
+}
+
+/// ADR-895 S3.2：除路径外同时返回分区区间，供 fsync 在**挂载所在分区视图**上提交 COW。
+#[cfg(feature = "aurorafs-rw")]
+pub fn aurora_writable_handle_route(
+    h: Handle, owner: (usize, u32),
+) -> Option<(u8, Option<Partition>, [u8; AURORA_PATH_BYTES], usize)> {
     let (obj, _) = resolve(h, owner, RIGHT_WRITE).ok()?;
     match obj {
-        ObjRef::AuroraFile { port, stat, .. } => {
+        ObjRef::AuroraFile { port, part, stat, .. } => {
             let n = (stat.path_len as usize).min(AURORA_PATH_BYTES);
             if n == 0 {
                 return None;
             }
             let mut buf = [0u8; AURORA_PATH_BYTES];
             buf[..n].copy_from_slice(&stat.path[..n]);
-            Some((port, buf, n))
+            Some((port, part, buf, n))
         }
         _ => None,
     }

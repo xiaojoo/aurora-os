@@ -82,6 +82,8 @@ crate.aurorafs-pkg = "aurorafs-pkg"
 crate.aurora-user-aurora-tools = "aurora-user-aurora-tools"
 # ADR-896（S3.2）：Ring3 安装工具探针（同一份 CLI 逻辑在 ring3 跑 dry-run/错确认/真写与能力边界）。
 crate.aurora-user-installprobe = "aurora-user-installprobe"
+# ADR-900（S3.3）：Ring3 aurora-store CLI 探针（真实 pak 经 127 号 syscall 安装/故障回滚/CLI 退出码）。
+crate.aurora-user-storeprobe = "aurora-user-storeprobe"
 
 # S7（ADR-283）：KVM pvclock 共享页稳定读取与纯时间换算。
 crate.host-pvclock = "host-pvclock"

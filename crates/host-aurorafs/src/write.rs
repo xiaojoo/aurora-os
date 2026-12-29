@@ -384,6 +384,7 @@ where
                     path_len: n as u16,
                     data_lba,
                     size_bytes: req.data.len() as u64,
+                    mode: 0,
                 };
                 let slot = encode_inode(&inode).map_err(|_| ExecError::StepMismatch(idx))?;
                 store.write_data(inode_lba, &slot).map_err(ExecError::Store)?;
@@ -879,6 +880,7 @@ where
         path_len: path.len() as u16,
         data_lba: 0,
         size_bytes: 0,
+        mode: 0,
     };
     let inode_slot = encode_inode(&inode).map_err(|_| ExecError::AllocInode)?;
     store.write_data(inode_lba, &inode_slot).map_err(ExecError::Store)?;
@@ -1244,6 +1246,7 @@ where
                 path_len: entry.path.len() as u16,
                 data_lba: data_lbas[i],
                 size_bytes: entry.data.len() as u64,
+                mode: entry.mode,
             },
             EntryKind::Dir => InodeRecord {
                 kind: EntryKind::Dir,
@@ -1251,6 +1254,7 @@ where
                 path_len: entry.path.len() as u16,
                 data_lba: 0,
                 size_bytes: 0,
+                mode: 0,
             },
         };
         let slot = encode_inode(&inode).map_err(|_| ExecError::StepMismatch(4))?;
@@ -1522,7 +1526,7 @@ mod exec_tests {
     }
 
     fn root_dir() -> InodeRecord {
-        InodeRecord { kind: EntryKind::Dir, path: [0u8; PATH_FIELD_BYTES], path_len: 1, data_lba: 0, size_bytes: 0 }
+        InodeRecord { kind: EntryKind::Dir, path: [0u8; PATH_FIELD_BYTES], path_len: 1, data_lba: 0, size_bytes: 0, mode: 0 }
     }
 
     #[test]
@@ -1534,7 +1538,7 @@ mod exec_tests {
         let mut txn_m = initial_txn();
         let slash_root = InodeRecord { kind: EntryKind::Dir, path: {
             let mut p = [0u8; PATH_FIELD_BYTES]; p[0] = b'/'; p
-        }, path_len: 1, data_lba: 0, size_bytes: 0 };
+        }, path_len: 1, data_lba: 0, size_bytes: 0, mode: 0 };
         let wreq_s = WriteRequest { path: b"/seed", data: b"s", expect_inode: 0 };
         let rec_seed = rec_for(&txn_m);
         execute(&disk, &mut alloc_m, &mut root_m, &mut txn_m, &wreq_s, |p| {
@@ -1566,14 +1570,14 @@ mod exec_tests {
         let mut txn_m = initial_txn();
         let slash_root = InodeRecord { kind: EntryKind::Dir, path: {
             let mut p = [0u8; PATH_FIELD_BYTES]; p[0] = b'/'; p
-        }, path_len: 1, data_lba: 0, size_bytes: 0 };
+        }, path_len: 1, data_lba: 0, size_bytes: 0, mode: 0 };
         let wreq_s = WriteRequest { path: b"/seed", data: b"s", expect_inode: 0 };
         let rec_seed = rec_for(&txn_m);
         execute(&disk, &mut alloc, &mut root_m, &mut txn_m, &wreq_s, |p| {
             if p == b"/" { Some(slash_root) } else { None }
         }, 1, rec_seed, 0).expect("seed /seed");
         let rec = rec_for(&txn_m);
-        let file_inode = InodeRecord { kind: EntryKind::File, path: [0u8; PATH_FIELD_BYTES], path_len: 5, data_lba: 20, size_bytes: 4 };
+        let file_inode = InodeRecord { kind: EntryKind::File, path: [0u8; PATH_FIELD_BYTES], path_len: 5, data_lba: 20, size_bytes: 4, mode: 0 };
 
         let e1 = execute_mkdir(&disk, &mut alloc, &mut root_m, &mut txn_m, b"/seed", 1, rec, 1, |p| {
             if p == b"/" { Some(slash_root) } else if p == b"/seed" { Some(file_inode) } else { None }
@@ -1662,7 +1666,7 @@ mod exec_tests {
         let mut txn = initial_txn();
         let slash_root = InodeRecord { kind: EntryKind::Dir, path: {
             let mut p = [0u8; PATH_FIELD_BYTES]; p[0] = b'/'; p
-        }, path_len: 1, data_lba: 0, size_bytes: 0 };
+        }, path_len: 1, data_lba: 0, size_bytes: 0, mode: 0 };
 
         let paths: [&[u8]; 6] = [b"/m1", b"/m2", b"/m3", b"/m4", b"/m5", b"/m6"];
         let mut written_cnt = 0usize;
@@ -2391,7 +2395,7 @@ mod tests {
     use super::*;
 
     fn inode(data_lba: u64, kind: EntryKind) -> InodeRecord {
-        InodeRecord { kind, path: [0u8; PATH_FIELD_BYTES], path_len: 0, data_lba, size_bytes: 0 }
+        InodeRecord { kind, path: [0u8; PATH_FIELD_BYTES], path_len: 0, data_lba, size_bytes: 0, mode: 0 }
     }
 
     #[test]

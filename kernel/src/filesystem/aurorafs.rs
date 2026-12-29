@@ -346,6 +346,8 @@ pub struct AuroraEntry {
     pub size: u32,
     pub is_dir: bool,
     pub inode_lba: u64,
+    /// ADR-900：包安装写入的 inode mode（0=普通文件，1=可执行；目录恒 0）。
+    pub mode: u32,
 }
 
 #[cfg(any(feature = "aurorafs-ro", feature = "aurorafs-rw"))]
@@ -358,6 +360,7 @@ impl AuroraEntry {
             size,
             is_dir: inode.kind == host_aurorafs::namespace::EntryKind::Dir,
             inode_lba: lba,
+            mode: inode.mode,
         })
     }
 
@@ -474,7 +477,7 @@ pub fn open(disk: &dyn Block, port: u8, path: &str) -> Result<AuroraOpened, supe
         rp[0] = b'/';
         return Ok(AuroraOpened::Dir {
             state: AuroraDirState { port, root_lba, generation, inode_lba: u64::MAX, skipped: 0, exhausted: false, revision: 0 },
-            stat: AuroraEntry { path: rp, path_len: 1, size: 0, is_dir: true, inode_lba: u64::MAX },
+            stat: AuroraEntry { path: rp, path_len: 1, size: 0, is_dir: true, inode_lba: u64::MAX, mode: 0 },
         });
     }
     let Some((inode_lba, inode)) = namespace
@@ -1302,6 +1305,7 @@ pub fn ns_apply(disk: &dyn Block, op: NsOp<'_>) -> Result<u64, NsError> {
                             path_len: 1,
                             data_lba: 0,
                             size_bytes: 0,
+                            mode: 0,
                         })
                     } else {
                         ns.lookup(q).ok().flatten()

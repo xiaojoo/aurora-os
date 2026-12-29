@@ -41,3 +41,5 @@ mod mmap_file;
 mod install;
 #[cfg(feature = "aurorafs-store")]
 mod store;
+#[cfg(feature = "store-probe")]
+mod store_cli;

@@ -1,7 +1,7 @@
 # GENERATED FILE — DO NOT EDIT.
 # source: kernel/src/sched/user.rs
-# sha256: 144fef9d2180f6b7d889ac8ee8ddebddf2d0ca21bdf1f7150c752fdc3e77952f
-# entries: 115
+# sha256: 3fdd30a61d56aee95ca6dbd758758cfdddbf4a724a22af4cdbfe31398f131cea
+# entries: 117
 SYS_PING 1
 SYS_EXIT 3
 SYS_PEEK 4
@@ -117,3 +117,5 @@ SYS_BLK_ENUM 122
 SYS_BLK_READ 123
 SYS_BLK_WRITE 124
 SYS_BLK_FLUSH 125
+SYS_REBOOT 126
+SYS_STORE_INSTALL 127

@@ -474,6 +474,11 @@ pub const SYS_BLK_ENUM: u64 = 122;
 pub const SYS_BLK_READ: u64 = 123;
 pub const SYS_BLK_WRITE: u64 = 124;
 pub const SYS_BLK_FLUSH: u64 = 125;
+/// ADR-898 S3.2：126 `reboot` —— 要求 CAP_ADMIN，读取 FADT reset register 触发 ACPI 复位。
+pub const SYS_REBOOT: u64 = 126;
+/// ADR-900 S3.3：127 `store_install(device, root_lba, pkg_ptr, pkg_len)` ——
+/// 需 `CAP_DEV|CAP_WRITE`，整包一次 COW 发布（仅 `aurorafs-store` + `blockdev` 档）。
+pub const SYS_STORE_INSTALL: u64 = 127;
 /// 一条块设备记录的定长（用户侧独立声明同一组偏移）。
 pub const BLK_RECORD_LEN: usize = 64;
 
@@ -1044,8 +1049,8 @@ fn sys_fs_unlink(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 fn sys_fsync(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
     let h = crate::capability::handle::Handle(frame.rdi);
-    let Some((port, path, path_len)) = crate::capability::handle::aurora_writable_handle_path(h, owner) else { return E_INVALID };
-    if fso_ns::fsync_aurora_path(port, &path[..path_len]) { 0 } else { E_IO }
+    let Some((port, part, path, path_len)) = crate::capability::handle::aurora_writable_handle_route(h, owner) else { return E_INVALID };
+    if fso_ns::fsync_aurora_path_on(port, part, &path[..path_len]) { 0 } else { E_IO }
 }
 #[cfg(not(all(feature = "handles", feature = "fs-open", feature = "aurorafs-rw")))]
 #[inline(never)]
@@ -4564,7 +4569,7 @@ fn sys_part_info(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 
 /// 块设备族的权限判据（ADR-896）：读/枚举要 `CAP_DEV`，写/刷盘要 `CAP_DEV|CAP_WRITE`。
 #[cfg(feature = "blockdev")]
-fn blk_privileged(write: bool) -> Result<(), u64> {
+pub(super) fn blk_privileged(write: bool) -> Result<(), u64> {
     let Some(id) = crate::sched::current_cred() else { return Err(E_BAD_HANDLE) };
     let need = if write {
         crate::cred::CAP_DEV | crate::cred::CAP_WRITE
@@ -4578,7 +4583,46 @@ fn blk_privileged(write: bool) -> Result<(), u64> {
     }
 }
 
+/// 块设备号约定（ADR-896，S3.2 补齐）：`0..=31` 是 AHCI 端口；`0x40..=0x7F` 是
+/// virtio-blk 槽（槽号 = id - 0x40）；`0x80` 是 NVMe 命名空间 0。
+#[cfg(feature = "blockdev")]
+pub const BLK_TAG_VIRTIO: u64 = 0x40;
+#[cfg(feature = "blockdev")]
+pub const BLK_TAG_NVME: u64 = 0x80;
+
+#[cfg(feature = "blockdev")]
+#[derive(Clone, Copy)]
+pub(super) enum BlkBackend {
+    Ahci(u8),
+    Virtio(usize),
+    Nvme,
+}
+
+#[cfg(feature = "blockdev")]
+pub(super) fn blk_backend(id: u64) -> Option<BlkBackend> {
+    if id <= 31 {
+        return Some(BlkBackend::Ahci(id as u8));
+    }
+    if (BLK_TAG_VIRTIO..BLK_TAG_VIRTIO + crate::driver::virtio::MAX_VBLK as u64).contains(&id) {
+        let i = (id - BLK_TAG_VIRTIO) as usize;
+        return (i < crate::driver::virtio::dev_count()).then_some(BlkBackend::Virtio(i));
+    }
+    #[cfg(feature = "nvme")]
+    if id == BLK_TAG_NVME && crate::driver::nvme::reading().is_some() {
+        return Some(BlkBackend::Nvme);
+    }
+    let _ = id;
+    None
+}
+
+#[cfg(feature = "blockdev")]
+fn blk_dev_error(e: &'static str) -> u64 {
+    let _ = e;
+    E_IO
+}
+
 /// 122（ADR-896）：块设备枚举。每条记录 64 字节由 `SYS_BLK_ENUM` 的注释定义。
+/// 顺序：AHCI 在线口 → virtio-blk 槽 → NVMe（若该档启用并已初始化）。
 #[cfg(feature = "blockdev")]
 #[inline(never)]
 fn sys_blk_enum(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
@@ -4591,22 +4635,56 @@ fn sys_blk_enum(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         return E_INVALID;
     }
     let max_records = want / BLK_RECORD_LEN;
-    let (ports, count) = crate::driver::ahci::online_running_ports();
+    let (ports, ahci_count) = crate::driver::ahci::online_running_ports();
+    let vblk_count = crate::driver::virtio::dev_count();
+    #[cfg(feature = "nvme")]
+    let nvme = crate::driver::nvme::reading();
+    #[cfg(not(feature = "nvme"))]
+    let nvme: Option<()> = None;
+    let total = ahci_count + vblk_count + usize::from(nvme.is_some());
     let mut buf = [0u8; 512];
     let mut n = 0usize;
     let mut pos = cursor;
-    while pos < count && n < max_records {
-        let port = ports[pos];
-        pos += 1;
-        let Ok(dev) = crate::driver::ahci::identify(port) else { continue };
+    while pos < total && n < max_records {
         let rec = &mut buf[n * BLK_RECORD_LEN..(n + 1) * BLK_RECORD_LEN];
         rec.fill(0);
-        rec[0] = port;
-        rec[8..16].copy_from_slice(&dev.sectors.to_le_bytes());
-        let mlen = usize::from(dev.model_len).min(24);
-        rec[16..16 + mlen].copy_from_slice(&dev.model[..mlen]);
-        let slen = usize::from(dev.serial_len).min(20);
-        rec[40..40 + slen].copy_from_slice(&dev.serial[..slen]);
+        if pos < ahci_count {
+            let port = ports[pos];
+            pos += 1;
+            let Ok(dev) = crate::driver::ahci::identify(port) else { continue };
+            rec[0] = port;
+            rec[8..16].copy_from_slice(&dev.sectors.to_le_bytes());
+            let mlen = usize::from(dev.model_len).min(24);
+            rec[16..16 + mlen].copy_from_slice(&dev.model[..mlen]);
+            let slen = usize::from(dev.serial_len).min(20);
+            rec[40..40 + slen].copy_from_slice(&dev.serial[..slen]);
+        } else if pos < ahci_count + vblk_count {
+            let i = pos - ahci_count;
+            pos += 1;
+            let Some(sectors) = crate::driver::virtio::dev_capacity(i) else { continue };
+            rec[0] = (BLK_TAG_VIRTIO + i as u64) as u8;
+            rec[8..16].copy_from_slice(&sectors.to_le_bytes());
+            rec[16..26].copy_from_slice(b"virtio-blk");
+            let label = [b'V', b'B', b'L', b'K', b'0' + i as u8];
+            rec[40..45].copy_from_slice(&label);
+        } else {
+            pos += 1;
+            #[cfg(feature = "nvme")]
+            if let Some(r) = nvme {
+                rec[0] = BLK_TAG_NVME as u8;
+                rec[8..16].copy_from_slice(&r.nsze.to_le_bytes());
+                let mut mlen = r.model.len().min(24);
+                while mlen > 0 && (r.model[mlen - 1] == 0 || r.model[mlen - 1] == b' ') {
+                    mlen -= 1;
+                }
+                rec[16..16 + mlen].copy_from_slice(&r.model[..mlen]);
+                let mut slen = r.serial.len().min(20);
+                while slen > 0 && (r.serial[slen - 1] == 0 || r.serial[slen - 1] == b' ') {
+                    slen -= 1;
+                }
+                rec[40..40 + slen].copy_from_slice(&r.serial[..slen]);
+            }
+        }
         n += 1;
     }
     let got = n * BLK_RECORD_LEN;
@@ -4620,17 +4698,16 @@ fn sys_blk_enum(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     (u64::from(next) << 32) | (n as u64)
 }
 
-/// 123/124（ADR-896）：块设备按扇区读写。参数：rdi=端口、rsi=LBA、rdx=字节数、r10=用户缓冲。
+/// 123/124（ADR-896）：块设备按扇区读写。参数：rdi=设备号、rsi=LBA、rdx=字节数、r10=用户缓冲。
 #[cfg(feature = "blockdev")]
 #[inline(never)]
 fn sys_blk_rw(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 {
     if let Err(e) = blk_privileged(write) {
         return e;
     }
-    if frame.rdi > 31 {
+    let Some(dev) = blk_backend(frame.rdi) else {
         return E_INVALID;
-    }
-    let port = frame.rdi as u8;
+    };
     let lba = frame.rsi;
     let len = frame.rdx as usize;
     if len == 0 || len > 65536 || len % 512 != 0 {
@@ -4650,11 +4727,51 @@ fn sys_blk_rw(frame: &crate::arch::x86_64::trap::TrapFrame, write: bool) -> u64 
                 Ok(512) => {}
                 Ok(_) | Err(_) => return E_FAULT,
             }
-            if crate::driver::ahci::write_bytes(port, at, &sector).is_err() {
+            let r = match dev {
+                BlkBackend::Ahci(port) => crate::driver::ahci::write_bytes(port, at, &sector)
+                    .map(|_| ())
+                    .map_err(|_| blk_dev_error("ahci-w")),
+                BlkBackend::Virtio(i) => {
+                    crate::driver::virtio::write_block_at(i, at, &sector)
+                        .map(|_| ())
+                        .map_err(|_| blk_dev_error("virtio-w"))
+                }
+                BlkBackend::Nvme => {
+                    #[cfg(feature = "nvme")]
+                    {
+                        crate::driver::nvme::write_lba(at, &sector).map_err(|_| blk_dev_error("nvme-w"))
+                    }
+                    #[cfg(not(feature = "nvme"))]
+                    {
+                        Err(blk_dev_error("nvme-off"))
+                    }
+                }
+            };
+            if r.is_err() {
                 return E_IO;
             }
         } else {
-            if crate::driver::ahci::read_bytes(port, at, &mut sector).is_err() {
+            let r = match dev {
+                BlkBackend::Ahci(port) => crate::driver::ahci::read_bytes(port, at, &mut sector)
+                    .map(|_| ())
+                    .map_err(|_| blk_dev_error("ahci-r")),
+                BlkBackend::Virtio(i) => {
+                    crate::driver::virtio::read_block_at(i, at, &mut sector)
+                        .map(|_| ())
+                        .map_err(|_| blk_dev_error("virtio-r"))
+                }
+                BlkBackend::Nvme => {
+                    #[cfg(feature = "nvme")]
+                    {
+                        crate::driver::nvme::read_lba(at, &mut sector).map_err(|_| blk_dev_error("nvme-r"))
+                    }
+                    #[cfg(not(feature = "nvme"))]
+                    {
+                        Err(blk_dev_error("nvme-off"))
+                    }
+                }
+            };
+            if r.is_err() {
                 return E_IO;
             }
             match copy_to_user(&sector, addr) {
@@ -4686,12 +4803,53 @@ fn sys_blk_flush(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if let Err(e) = blk_privileged(true) {
         return e;
     }
-    if frame.rdi > 31 {
+    let Some(dev) = blk_backend(frame.rdi) else {
         return E_INVALID;
+    };
+    let ok = match dev {
+        BlkBackend::Ahci(port) => crate::driver::ahci::flush(port).is_ok(),
+        BlkBackend::Virtio(i) => crate::driver::virtio::flush_block_at(i).is_ok(),
+        BlkBackend::Nvme => {
+            #[cfg(feature = "nvme")]
+            {
+                crate::driver::nvme::flush().is_ok()
+            }
+            #[cfg(not(feature = "nvme"))]
+            {
+                false
+            }
+        }
+    };
+    if ok { 0 } else { E_IO }
+}
+
+/// 126（ADR-898）：经 FADT reset register 触发 ACPI 复位。
+/// 只接受 CAP_ADMIN；没有 FADT reset 寄存器时回 E_NOSYS（不猜测端口）。
+/// 若构建未启用 `acpi-reset-probe`（FADT.reset 字段在该档才解析），退回 Q35/PIIX
+/// 的 reset-control 口 0xcf9（写 0x06=硬复位），这是同一寄存器在 ADR-301 实测的端口。
+#[cfg(feature = "handles")]
+fn sys_reboot(_frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
+    let Some(cred) = crate::sched::current_cred() else {
+        return E_DENIED;
+    };
+    if !crate::cred::cred_allows(cred, crate::cred::CAP_ADMIN) {
+        return E_DENIED;
     }
-    match crate::driver::ahci::flush(frame.rdi as u8) {
-        Ok(()) => 0,
-        Err(_) => E_IO,
+    #[cfg(feature = "acpi-reset-probe")]
+    {
+        let Some(summary) = crate::bus::acpi::summary() else {
+            return E_NOSYS;
+        };
+        let Some(reg) = summary.fadt.and_then(|f| f.reset) else {
+            return E_NOSYS;
+        };
+        crate::serial::out8(reg.address, reg.value);
+        return 0;
+    }
+    #[cfg(not(feature = "acpi-reset-probe"))]
+    {
+        crate::serial::out8(0xcf9, 0x06);
+        0
     }
 }
 
@@ -7565,6 +7723,14 @@ pub fn syscall_dispatch(frame: &mut crate::arch::x86_64::trap::TrapFrame) -> boo
         SYS_BLK_WRITE => sys_blk_write(frame),
         #[cfg(feature = "blockdev")]
         SYS_BLK_FLUSH => sys_blk_flush(frame),
+        #[cfg(all(feature = "aurorafs-store", feature = "blockdev"))]
+        SYS_STORE_INSTALL => crate::sched::store_abi::sys_store_install(frame),
+        #[cfg(not(all(feature = "aurorafs-store", feature = "blockdev")))]
+        SYS_STORE_INSTALL => nosys(),
+        #[cfg(feature = "handles")]
+        SYS_REBOOT => sys_reboot(frame),
+        #[cfg(not(feature = "handles"))]
+        SYS_REBOOT => nosys(),
         #[cfg(all(feature = "handles", feature = "framebuffer"))]
         SYS_FB_TEXT => sys_fb_text(frame),
         #[cfg(all(feature = "handles", feature = "framebuffer"))]

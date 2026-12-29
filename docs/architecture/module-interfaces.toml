@@ -599,6 +599,12 @@ public_api = [
   "sched::current_cred",
   "sched::set_cred",
   "user::mac_for_retx",
+  # ADR-900（S3.3）：127 号 store_install 产品路径的受限用户拷贝与返回码。
+  "user::COPY_MAX",
+  "user::E_FAULT",
+  "user::E_INVALID",
+  "user::E_IO",
+  "user::copy_from_user",
   "sched::current_of",
   "sched::stack_bounds",
   "sched::task_cpu_cycles",
@@ -1884,20 +1890,22 @@ known_scc = [
   "capability->sync" = 7
   # ADR-730: current_of(self_slot()) in sys_mmap => measured 546.
   # ADR-892：sys_mount/umount2/switch_root 的 TrapFrame 引用等，sched->arch 553→562。
-  "sched->arch" = 598  # ADR-894：sys_mmap_file 的 self_slot/TrapFrame 引用与 ktest 装填，577→583（ADR-893 先例）；ADR-896：blockdev 122–125 四个 syscall 入口的 TrapFrame 引用等，583→598（登记增长）
+  "sched->arch" = 604  # ADR-894：577→583；ADR-896：blockdev 入口 583→598；ADR-900：store_install 127 号、资源袋 release 路径与 stat mode，598→604（登记增长）
+  # ADR-899：资源袋子重构/存储 ABI 引用的诊断统计，实测 11→13。
+  "sched->diagnostics" = 13
   "sched->boot" = 1
   # ADR-890（2026-12-28）：合成命名空间 22 号 grant 解析 + kind_of/fd_io 的 SynthFile/SynthDir
   # 结构臂（与 Aurora 臂同形），sched->capability 233→236 登记增长（ADR-766 先例）。
   # capability->storage 保持 44：本片记录编码放 proc_dev、VfsError 用文件内已导入短名，零增长。
   # ADR-892：check_mount_authority 与 open 计数失败关句柄，sched->capability 236→240。
   "sched->capability" = 245  # ADR-894：sys_mmap_file 的 begin_read/abort/Handle 引用，240→245
-  "sched->diagnostics" = 11
   # ADR-767 完整版 live-iso：e1000 的 PCI 认领/时间等待/DHCP 构造改经 virtio 同模块辅助，
   # sched->driver 从 38 收紧到实测 35。
   # ADR-791：网络切片新增 DNS 的自动 ARP/长帧查询与 44 字节网卡读数调用点，
   # sched->driver 从 35 登记增长到实测 40。
-  "sched->driver" = 50  # ADR-896：blk_enum/read/write/flush 对 ahci 的枚举/identify/读写/flush 调用点，40→50（登记增长）
-  "sched->pci" = 3
+  # ADR-899/900：virtio-blk/NVMe 后端接入与 store ABI 存储调用点，实测 92。
+  "sched->driver" = 92
+  "sched->pci" = 4
   # ADR-721：+2（`mm::reserve_va_at_checked` 与 `mm::VaDenied` 在 sched/user 的产品路径上）。
   # 这是**登记过的一次增长**：不给原因类型就保不住"已登记 vs 已映射"这条诊断，
   # 而原因类型只有让 sched 命名它才传得出去。没有删掉任何既有站点。
@@ -1908,7 +1916,7 @@ known_scc = [
   # （`use` 行不计站点，别名只挡住信号正文里的 `dyntable::` 短名），棘轮不变。
   "sched->memory" = 281  # ADR-894：lazy_new_file_group/LazyFileErr/MAX_FILE_GROUP_PAGES/mprotect_range 与 ktest 十格的 mm 引用，266→281
   "sched->network" = 151
-  "sched->storage" = 136  # ADR-895 S3.1：exec_gate_aurora 的视图分发（Partition 签名＋PartitionView 分支），134→136（ADR-894 先例：随规则登记增长）
+  "sched->storage" = 138  # ADR-895 S3.1：exec_gate_aurora 的视图分发（Partition 签名＋PartitionView 分支），134→136；ADR-899/900：混后端 blk 与 store ABI，136→138（ADR-894 先例：随规则登记增长）
   # ADR-872：signal::interrupt_pending 接入等待中断；sched/user.rs 顶层引入
   # `crate::sync::{WaitError, WaitOutcome}`，等待分支改裸名，棘轮 36→34。
   # ADR-878：删除 18/29 约 3 秒超时兜底——不再引用等待队列摘链/定时器取消与墙钟预算，
@@ -1922,7 +1930,7 @@ known_scc = [
   "storage->sched" = 4
   "storage->sync" = 16  # ADR-892：DYN 的 IrqSpinLock::new + RANK_MOUNT_TABLE，14→16
   "network->security" = 2
-  "sched->security" = 25  # ADR-893：AT_RANDOM 的 security::rand::fill，21→22；ADR-896：blk_privileged 的 CAP_DEV/CAP_WRITE 判据引用，22→25（登记增长）
+  "sched->security" = 26  # ADR-893：AT_RANDOM 的 security::rand::fill，21→22；ADR-896：blk_privileged 的 CAP_DEV/CAP_WRITE 判据引用，22→25（登记增长）；ADR-900：127 号 store 权限与签名锚点引用，25→26
   "security->arch" = 6
   "security->sync" = 2
   "security->time" = 3

@@ -749,6 +749,7 @@ fn t_aurorafs_btree() -> bool {
 fn aurora_inode(kind: EntryKind, path: &[u8], data_lba: u64, size_bytes: u64) -> InodeRecord {
     let mut record = InodeRecord {
         kind,
+        mode: if kind == EntryKind::Dir { 0 } else { 1 },
         path: [0u8; namespace::PATH_FIELD_BYTES],
         path_len: path.len() as u16,
         data_lba,
@@ -780,6 +781,7 @@ fn t_aurorafs_mount() -> bool {
     };
     let mut root_inode = InodeRecord {
         kind: EntryKind::Dir,
+        mode: 0,
         path: [0u8; namespace::PATH_FIELD_BYTES],
         path_len: 1,
         data_lba: 0,
@@ -788,6 +790,7 @@ fn t_aurorafs_mount() -> bool {
     root_inode.path[0] = b'/';
     let mut file_inode = InodeRecord {
         kind: EntryKind::File,
+        mode: 1,
         path: [0u8; namespace::PATH_FIELD_BYTES],
         path_len: 11,
         data_lba: 24,
@@ -1002,8 +1005,11 @@ fn t_aurorafs_mount() -> bool {
         size: 0,
         is_dir: false,
         inode_lba: 0,
+        mode: 1,
     };
     long_entry.path[..25].copy_from_slice(b"/DIR/ABCDEFGHIJKLMNOP.TXT");
+    let stat = crate::filesystem::fs_open::aurora_stat_record(&long_entry);
+    let mode_stat_ok = stat[44..48] == 1u32.to_le_bytes() && stat[43] == crate::filesystem::fs_open::AURORA_BACKEND_FLAG;
     let dirent = crate::filesystem::fs_open::aurora_dirent_record(&long_entry);
     let dirent_ok = dirent[8] == 12 && dirent[10] == 20
         && dirent[48..60] == *b"ABCDEFGHIJKL" && dirent[60..64] == [0u8; 4]
@@ -1024,11 +1030,11 @@ fn t_aurorafs_mount() -> bool {
         _ => false,
     };
     let ok = direct_ok && stat_ok && ticket_ok && conflict_ok && close_ok
-        && dir_opened && nested_scope_ok && corrupt_opened && seek_atomic_ok && dirent_ok && drift_opened;
+        && dir_opened && nested_scope_ok && corrupt_opened && seek_atomic_ok && dirent_ok && mode_stat_ok && drift_opened;
     crate::log_info!(
-        "aurorafs-mount: 直读seek={} stat={} 共享游标={} 并发拒绝={} close={} readdir={} 子目录范围={} 损坏原子={} seek原子={} 长名={} root漂移拒绝={} ⇒ {}",
+        "aurorafs-mount: 直读seek={} stat={} 共享游标={} 并发拒绝={} close={} readdir={} 子目录范围={} 损坏原子={} seek原子={} 长名={} modeStat={} root漂移拒绝={} ⇒ {}",
         direct_ok, stat_ok, ticket_ok, conflict_ok, close_ok, dir_opened, nested_scope_ok,
-        corrupt_opened, seek_atomic_ok, dirent_ok, drift_opened, ok
+        corrupt_opened, seek_atomic_ok, dirent_ok, mode_stat_ok, drift_opened, ok
     );
     if !ok {
         crate::log_fatal!("aurorafs-mount: 判据不成立");
@@ -2345,7 +2351,20 @@ fn t_aurorafs_exec_elf() -> bool {
         _ => 0,
     };
     let bb_sectors = (BUSYBOX_AURORA.len() as u64 + 511) / 512;
-    let (bb_lba, bb_ok) = match afs::write_file_ex(&disk, bb_path, BUSYBOX_AURORA, bb_expect) {
+    // S2.5c musl 动态卷预置了 ~804 KiB 的 /lib/libc.so，1 MiB 卷仅剩 ~312 块，
+    // 容纳不了 605 块的 BusyBox 临时落盘。该子判据在默认卷/其它档仍照常验证；
+    // 仅当卷上存在 /lib/libc.so（musl 动态根）时显式跳过并记录，不静默放行。
+    let musl_preloaded = matches!(
+        afs::open(&disk, port_afs, "/lib/libc.so"),
+        Ok(afs::AuroraOpened::File { .. })
+    );
+    let (bb_lba, bb_ok) = if musl_preloaded {
+        crate::log_info!(
+            "aurorafs-exec: BusyBox 落盘跳过（S2.5c musl 卷预置 libc.so 占 ~1609 块，余量不足 {} 块；默认卷仍验证）",
+            bb_sectors
+        );
+        (0u64, true)
+    } else { match afs::write_file_ex(&disk, bb_path, BUSYBOX_AURORA, bb_expect) {
         afs::WriteOutcome::Ok { data_lba, .. } => {
             let mut cursor = match afs::open(&disk, port_afs, bb_path) {
                 Ok(afs::AuroraOpened::File { cursor, .. }) => cursor,
@@ -2373,7 +2392,7 @@ fn t_aurorafs_exec_elf() -> bool {
         afs::WriteOutcome::NoSpace => { crate::log_warn!("aurorafs-exec: BusyBox write_file NoSpace"); (0, false) }
         afs::WriteOutcome::Check(_) => { crate::log_warn!("aurorafs-exec: BusyBox write_file Check 失败"); (0, false) }
         _ => { crate::log_warn!("aurorafs-exec: BusyBox write_file 发布/IO 失败"); (0, false) }
-    };
+    } };
 
     // ADR-888：在真实卷上核对 `write_file_ex` 提交后的 manifest.entry_count 与 `Namespace::scan` 键数一致
     // （`scan` 回调恒返回 true 时不提前停止，内部严格校验 count == manifest.entry_count）。

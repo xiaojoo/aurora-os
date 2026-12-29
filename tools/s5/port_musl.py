@@ -134,6 +134,8 @@ def port_syscall_arch(text: str) -> str:
                 lines.append(f'\tregister long r{reg} __asm__("{reg}") = a{i};')
                 inputs.append(f'"r"(r{reg})')
         lines.append(f'\t__asm__ __volatile__("int $0x80" : "=a"(ret) : {", ".join(inputs)} : "memory");')
+        lines.append("\t/* ADR-894：66 号内核返回改动页数；musl 裸 __syscall 期望 0/-errno。 */")
+        lines.append("\tif (nr == 66 && ret > 0) ret = 0;")
         lines.append("\treturn ret;")
         lines.append("}")
         lines.append("")
@@ -791,10 +793,20 @@ def port_syscall_cp_asm(text: str) -> str:
 
 
 def port_makefile(text: str) -> str:
-    text = replace_once(text,
-        'LIBC_OBJS = $(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS))',
-        'LIBC_OBJS = $(filter-out obj/src/math/% obj/src/complex/% obj/src/prng/% obj/src/time/difftime.o obj/src/locale/strtod_l.o obj/src/stdlib/strtod.o obj/src/stdlib/strtof.o obj/src/stdlib/strtold.o obj/src/stdlib/wcstod.o,$(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS)))',
-        "scalar S5 profile excludes FPU math objects")
+    if os.environ.get("AURORA_MUSL_DYNAMIC") != "1":
+        text = replace_once(text,
+            'LIBC_OBJS = $(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS))',
+            'LIBC_OBJS = $(filter-out obj/src/math/% obj/src/complex/% obj/src/prng/% obj/src/time/difftime.o obj/src/locale/strtod_l.o obj/src/stdlib/strtod.o obj/src/stdlib/strtof.o obj/src/stdlib/strtold.o obj/src/stdlib/wcstod.o,$(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS)))',
+            "scalar S5 profile excludes FPU math objects")
+    else:
+        # Dynamic libc.so resolves all exported relocations eagerly. Keep the
+        # scalar profile, dropping atof (its only caller of strtod, whose C
+        # double return ABI needs SSE), and add the three bit-level C helpers
+        # printf/floatscan reference so libc.so has no unresolved symbols.
+        text = replace_once(text,
+            'LIBC_OBJS = $(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS))',
+            'LIBC_OBJS = $(filter-out obj/src/math/% obj/src/complex/% obj/src/prng/% obj/src/time/difftime.o obj/src/locale/strtod_l.o obj/src/stdlib/atof.o obj/src/stdlib/strtod.o obj/src/stdlib/strtof.o obj/src/stdlib/strtold.o obj/src/stdlib/wcstod.o,$(filter obj/src/%,$(ALL_OBJS)) $(filter obj/compat/%,$(ALL_OBJS))) $(filter obj/src/math/__signbitl.o obj/src/math/__fpclassifyl.o obj/src/math/frexpl.o,$(ALL_OBJS))',
+            "dynamic scalar profile keeps bit-level long-double helpers")
     old = '''lib/libc.a: $(AOBJS)
 \trm -f $@
 \t$(AR) rc $@ $(AOBJS)
@@ -919,11 +931,13 @@ def main() -> int:
             "changed": before != after,
         })
 
+    scalar_softfloat = ("-mno-sse -mno-sse2 -mno-mmx -msoft-float "
+                        "-fno-vectorize -fno-slp-vectorize ")
     config = f'''ARCH = x86_64
 CC = {os.environ.get("AURORA_NDK", "D:/Program/AndroidSdk/ndk/26.2.11394342")}/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe --target=x86_64-linux-musl
 AR = {sys.executable} {ROOT / "ar_chunked.py"}
 RANLIB = {os.environ.get("AURORA_NDK", "D:/Program/AndroidSdk/ndk/26.2.11394342")}/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ranlib.exe
-CFLAGS = -mcmodel=large -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -msoft-float -fno-vectorize -fno-slp-vectorize -fno-pic -fno-pie -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections
+CFLAGS = -mcmodel=large -mno-red-zone {scalar_softfloat}-fno-pic -fno-pie -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections
 LDFLAGS = -mcmodel=large -fno-pic -fno-pie -static -nostdlib -Wl,--build-id=none -Wl,-z,max-page-size=0x1000
 '''
     (PORT / "config.mak").write_text(config, encoding="utf-8", newline="\n")

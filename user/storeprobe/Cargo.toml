@@ -1,0 +1,18 @@
+[package]
+name = "aurora-user-storeprobe"
+version = "0.0.0"
+license = "MIT"
+edition = "2021"
+
+publish = false
+
+[[bin]]
+name = "storeprobe"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aurora-user-runtime = { path = "../runtime" }
+aurora-user-aurora-tools = { path = "../aurora-tools" }

@@ -14,7 +14,7 @@
     "hello_musl_aurora.c": "d7948d534bb0a8d8cf3fdc9848f91c2f9ae827c472b67f59341f86b088759045",
     "login.c": "c6c01e6a583d39ae2b247bb998f92702f6d8f9a8c92589a12c02d2c02cbded65",
     "pipe_io.c": "aa45129a2e72f8a040fb48db45aec2ba48b4961ce18b2d8bdb9e530e62cc2906",
-    "port_musl.py": "9f7a42bd6341293cc2e5c3f58cada6167c092a3464f25bd84622dfb9cb6ef8e8",
+    "port_musl.py": "f576a6a3a6ae63f0a542705b432e24a2bb0d807f1419e9042103aa23350dad22",
     "prepare_busybox.py": "d3254c4913c7dd3018abb35c629c4022c67d592b358f9c32b887d463fd10ff3c",
     "verify_elf.py": "dda2c82aa2d5da677cae8e852fb40e35f9cabedf05af24369f4dd75fe9c978ac",
     "licenses/Argon2-20171227-LICENSE": "bc966792a7c90df9a3102f47917792cb481e80f0e6a3e45edf9ad144f2ed2215",

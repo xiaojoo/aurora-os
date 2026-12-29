@@ -252,7 +252,17 @@ pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/dev", port: 0, writable: true, backend: MountBackend::Synthetic },
     MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
 ];
-#[cfg(all(feature = "fs-rw", not(feature = "aurorafs-ro")))]
+#[cfg(all(feature = "fs-rw", feature = "aurorafs-rw"))]
+pub const MOUNTS: &[MountEntry] = &[
+    MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: true, backend: MountBackend::Aurora },
+    MountEntry { prefix: "/w", port: 4, writable: true, backend: MountBackend::Fat },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/proc", port: 0, writable: false, backend: MountBackend::Synthetic },
+    #[cfg(feature = "proc-dev")]
+    MountEntry { prefix: "/dev", port: 0, writable: true, backend: MountBackend::Synthetic },
+    MountEntry { prefix: "/", port: PORT, writable: false, backend: MountBackend::Fat },
+];
+#[cfg(all(feature = "fs-rw", not(feature = "aurorafs-ro"), not(feature = "aurorafs-rw")))]
 pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/w", port: 4, writable: true, backend: MountBackend::Fat },
     #[cfg(feature = "proc-dev")]
@@ -265,7 +275,7 @@ pub const MOUNTS: &[MountEntry] = &[
 ///
 /// 这是产品路径第一次允许写 AuroraFS。它与 `aurorafs-ro` 互斥：
 /// 同一份镜像不能既按只读挂载又按可写挂载（那会让「写拒绝」那条判定失去意义）。
-#[cfg(feature = "aurorafs-rw")]
+#[cfg(all(feature = "aurorafs-rw", not(feature = "fs-rw")))]
 pub const MOUNTS: &[MountEntry] = &[
     MountEntry { prefix: "/aurora", port: crate::filesystem::aurorafs::PORT, writable: true, backend: MountBackend::Aurora },
     #[cfg(feature = "proc-dev")]
@@ -566,6 +576,19 @@ pub fn switch_root_volume(new_root: &str, put_old: &str) -> Result<(), MountErro
     Ok(())
 }
 
+/// 清空动态挂载表（仅测试隔离用）。
+///
+/// `t_mount_ns` 的 switch_root 序列会留下一个 `prefix="/"` 的 root_override 项；
+/// 若不清理，后续依赖静态根选择器（`root_part` / `apply_root_selector` 失败关闭）的
+/// 用例会被动态根覆盖绕过。仅在 ktest 结束/开始时调用。
+#[cfg(feature = "mount")]
+pub fn mount_reset_for_test() {
+    let mut g = DYN.lock();
+    for d in g.get().iter_mut() {
+        *d = DynMount::EMPTY;
+    }
+}
+
 /// open 成功后的计数校验（mgen≠0 时）：动态项仍 Active 且 gen 相符才增；
 /// 否则 open 必须失败（umount 已删项）。与 umount 同锁串行化，无竞态窗口。
 #[cfg(feature = "mount")]
@@ -855,6 +878,13 @@ pub fn fsync_aurora_path(port: u8, path: &[u8]) -> bool {
     match r { Ok(ok) => ok, Err(_) => false }
 }
 
+/// ADR-895 S3.2：按挂载对象携带的分区区间提交（GPT 分区挂载的 `/PROJECT` 等）。
+#[cfg(feature = "aurorafs-rw")]
+pub fn fsync_aurora_path_on(port: u8, part: Option<crate::filesystem::vfs::Partition>, path: &[u8]) -> bool {
+    let r: Result<bool, ()> = with_block(port, part, |b| Ok(crate::filesystem::aurorafs::fsync_cached_file_on(b, port, path)));
+    match r { Ok(ok) => ok, Err(_) => false }
+}
+
 pub fn with_root_block<R>(f: impl FnOnce(&dyn Block) -> Result<R, VfsError>) -> Result<R, VfsError> {
     with_block(port(), root_part(), f)
 }
@@ -977,6 +1007,7 @@ pub fn open_node_product(path: &str, flags: u64) -> Result<OpenedNode, NodeError
                         size: 0,
                         is_dir: false,
                         inode_lba: 0,
+                        mode: 0,
                     };
                     let cursor = crate::filesystem::aurorafs::AuroraCursor {
                         port: m.port,
@@ -1109,6 +1140,8 @@ pub fn aurora_stat_record(entry: &crate::filesystem::aurorafs::AuroraEntry) -> [
     record[12] = AURORA_BACKEND_FLAG | if entry.is_dir { 0x10 } else { 0 };
     record[13] = entry.path_len as u8;
     record[43] = AURORA_BACKEND_FLAG;
+    // ADR-900：StatV1 尾部保留 4 字节（原恒 0）在有 Aurora 后端标志时承载 inode mode。
+    put_u32(&mut record, 44, entry.mode);
     record
 }
 

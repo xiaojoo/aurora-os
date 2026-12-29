@@ -22,6 +22,10 @@ path = "src/bin/parttool.rs"
 name = "aurora-install"
 path = "src/bin/aurora_install.rs"
 
+[[bin]]
+name = "aurora-store"
+path = "src/bin/aurora_store.rs"
+
 [lints]
 workspace = true
 

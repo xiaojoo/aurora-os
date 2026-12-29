@@ -1479,13 +1479,27 @@ fn t_signal_roundtrip() -> bool {
         }
     };
     let spawn_cleared = signal::handler_of(t, 10) == 0 && signal::take_pending(t) == 0;
+    // 先让新任务至少进一次 ring3 并完成一次系统调用，再投 SIGTERM。否则在
+    // 多核下 spawn 返回后立刻 raise 可能抢在子任务首次上 CPU 之前把它按默认
+    // 终止收走，使 served 计数不增长——那是测试时序竞态，不是信号语义。
+    let served0 = user::served();
+    let started = apic::with_interrupts(|| {
+        let t0 = tsc::now();
+        let budget = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10);
+        while user::served() == served0
+            && sched::state_of(t) != sched::TaskState::Free
+            && tsc::now().wrapping_sub(t0) < budget
+        {
+            tsc::spin(20_000);
+        }
+        user::served() > served0
+    });
     // 再把这条槽弄脏：SIGUSR1 装 handler + 屏蔽 + 置 pending；随后用未屏蔽的
     // SIGTERM 默认终止，验证 terminate_task 置 Free 前会把 handler/mask/pending 一起清掉。
     let _ = signal::sigaction(t, 10, stale);
     let dirty_mask = signal::set_mask(t, 1 << (10 - 1)) == 0;
     let dirty_pending = signal::raise(t, 10);
     let raised_term = signal::raise(t, 15);
-    let served0 = user::served();
     let child_freed = apic::with_interrupts(|| {
         let t0 = tsc::now();
         let budget = crate::time::clock::hz().unwrap_or(2_000_000_000).saturating_mul(10);
@@ -1503,12 +1517,20 @@ fn t_signal_roundtrip() -> bool {
         && signal::handler_of(t, 10) == 0
         && signal::mask_of(t) == 0
         && signal::take_pending(t) == 0;
-    let default_ok = spawn_cleared && raised_term && child_freed && drained
+    let default_ok = spawn_cleared && started && raised_term && child_freed && drained
         && cleared_on_reap
         && user::served() > served0
         && signal::default_terminated() == terminated0 + 1
         && signal::delivered() == delivered0
         && user::kills() == kills0 + 1;
+    if !default_ok {
+        crate::log_warn!(
+            "signal-J: spawn_cleared={} started={} raised_term={} child_freed={} drained={} cleared_on_reap={} served={}->{} term={}->{} delivered={}->{} kills={}->{} state={:?}",
+            spawn_cleared, started, raised_term, child_freed, drained, cleared_on_reap,
+            served0, user::served(), terminated0, signal::default_terminated(),
+            delivered0, signal::delivered(), kills0, user::kills(), sched::state_of(t)
+        );
+    }
     if sched::state_of(t) != sched::TaskState::Free {
         let _ = sched::terminate_task(t);
         let _ = drain_reap();

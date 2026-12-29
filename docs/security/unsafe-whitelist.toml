@@ -69,6 +69,12 @@ reason = "ADR-896（S3.2）Ring3 安装工具探针：仅在 read_slot/write_slo
 scope = "user/installprobe/src/main.rs：read_slot 的 read_volatile、write_slot 的 write_volatile 各 1 处"
 expires = "永久：探针用 .slots 向内核报告结果"
 
+# ADR-900（S3.3）：Ring3 存储安装探针。仅一处 .slots 信箱 volatile 写。
+[crate.aurora-user-storeprobe]
+reason = "ADR-900（S3.3）Ring3 store_install 探针：仅在 write_slot 访问自家 .slots 信箱。指针来源：链接脚本固定的 'static SLOTS [u64;16]（.slots 段）；地址范围：i < 16 已判界；对齐：u64 自然对齐由数组类型保证；生命周期：整个进程；并发规则：单线程；上下文约束：ring3 用户态，内核只在探针 exit 后读取；由谁保证不变量：索引界检查 + 静态数组布局 + 单线程执行。"
+scope = "user/storeprobe/src/main.rs：write_slot 的 write_volatile 1 处"
+expires = "永久：探针用 .slots 向内核报告结果"
+
 # ADR-347：从 host-svc 拆出的单元文件解析层。与 host-svc 同一形状——
 # 源码只有 #![forbid(unsafe_code)]，登记是因为 check-unsafe 的包级文本扫描把 forbid 行也计入。
 # AUI 线 B 的 aui-host：只有它有 #![forbid(unsafe_code)]（aui-core/aui-render 没有这一行，
@@ -451,7 +457,9 @@ U5 = 9
 # 2026-12-29 ADR-896（S3.2）：user/runtime +U5 4（blockdev 122–125 syscall 调用块）；
 # user/aurora-tools/bin/{mkfs_aurora,parttool,aurora_install} 各 +U5 2（find_console/args_at）；
 # user/installprobe +U5 2（.slots read/write_volatile）；total 725→737、U5 253→265。
-total = 737
+# 2026-12-29 ADR-900（S3.3）：user/runtime +U1 2、U5 +7（store_install 127 号、mmap 零页封装）；
+# aurora_store +U5 2、storeprobe +U5 1；total 737→749、U1 161→163、U5 265→275。
+total = 749
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -499,7 +507,8 @@ total = 737
 # 对账：833+4=837、U1 148+3=151、U5 188+1=189。
 # 2026-12-18 修复㉕㉖（ADR-079 补记六）：+instructions U1（rdtsc）。对账：146+1=147。
 # 2026-12-22 ADR-795：user/shell U1 5→6；U1 147→148。
-U1 = 161
+# 2026-12-29 ADR-900（S3.3）：user/runtime +2；U1 161→163。
+U1 = 163
 # 2026-12-07 ADR-403：+filesystem/aurorafs U2 1（提交用的 64 KiB 静态操作区，
 # 单核 close 路径串行使用；指针来源是本文件 static，不来自外部）。
 # 对账：832+1=833、U2 198+1=199。
@@ -522,7 +531,8 @@ U3 = 2
 U4 = 77
 # 2026-12-29 ADR-894：user/init/bin/muslprobe +U5 2（handle_of_role 两次角色读取）；U5 251→253。
 # 2026-12-29 ADR-896（S3.2）：user/runtime +4、user/aurora-tools 三入口各 +2、user/installprobe +2；U5 253→265。
-U5 = 265
+# 2026-12-29 ADR-900（S3.3）：user/runtime +7、aurora_store +2、storeprobe +1；U5 265→275。
+U5 = 275
 U6 = 55
 
 [modules."arch/x86_64/apic"]
@@ -867,8 +877,10 @@ U5 = 6
 # ADR-760 第四十七片：SI 页读者收成 si_page 一处解引用（U1 8 → 9），15 个 read_unaligned 归零（U5 76 → 66）。
 # ADR-896（S3.2）：blockdev 122–125 四个 syscall 调用块 +4（U5 66 → 70）；指针来源为调用方传入的
 # 用户缓冲（长度/对齐在 safe 封装先核），生命周期到调用返回，上下文 ring3 单线程。
-U1 = 9
-U5 = 70
+# ADR-900（S3.3）：store_install 127 号 syscall 调用块与 mmap_bytes_zeroed 的零页写入
+# （U1 9 → 11，U5 70 → 77）；用户缓冲 64 KiB 由 mmap 分配，写入前做长度校验。
+U1 = 11
+U5 = 77
 # ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。
 # ADR-270：proc_reap（83 号）的 syscall 调用块 +1。
 # ADR-267：fw_call（81/82 号的唯一 syscall 块；指针/长度在三个 safe 封装里先拒）。
@@ -888,9 +900,17 @@ U5 = 2
 # ADR-896（S3.2）：入口从 kernel 校验过的 SI 页取 console 与 argv。
 U5 = 2
 
+[modules."user/aurora-tools/bin/aurora_store"]
+# ADR-900（S3.3）：入口从 kernel 校验过的 SI 页取 console 与 argv。
+U5 = 2
+
 [modules."user/installprobe"]
 # ADR-896（S3.2）：.slots 静态信箱的 read_volatile/write_volatile，index<48 已判界。
 U5 = 2
+
+[modules."user/storeprobe"]
+# ADR-900（S3.3）：.slots 静态信箱的 write_volatile，index<16 已判界。
+U5 = 1
 
 [modules."user/init"]
 U1 = 6
