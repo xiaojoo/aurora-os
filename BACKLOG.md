@@ -44460,3 +44460,10 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
 - **交付**：`driver/virtio_gpu/mod.rs` 初始化在 display info 后主动发 `GET_CAPSET_INFO(index=0)`→`GET_CAPSET` 与 `GET_EDID(scanout=0)`，不支持只记 absent 不拦启动；`gpu_res.rs::ensure_primary_impl()` 在 ATTACH_BACKING 后补发 `SET_SCANOUT(0, RES_PRIMARY, full)`，失败回滚 DETACH/UNREF 并归还 DMA；`t_virtio_gpu_resource` 追加 1000 次 `create_resource(64,64)`/`release_resource` 循环（校验 Ready/pages=4/dma_kept/bus 非零，结束时 live/quar=0）；`module-interfaces.toml` 登记 `get_capset_info/get_capset/get_edid/get_u32/resp_name/OK_CAPSET_INFO/OK_EDID`。
 - **验证**：`virtio-gpu` 档 `build/run-039.log` ktests **122/122/0** PASS、`判定=PASS qemu_rc=33`，`resource` 行 `loop1000=true loops=1000 live=0 quar=0`；组合档 `virtio-gpu,framebuffer` `build/run-040.log` **194/194/0** PASS；G2 探测实测 capset 为 `ERR_UNSPEC ⇒ absent`、EDID `size=1024 head=0xffffff00 ⇒ true`（`build/run-041.log`）。`virtio-gpu,desktop-ui` 启动真实桌面并经 QMP 截两帧：首次发现产品路径漏 `SET_SCANOUT` 导致全黑，修复后两帧 1280×800/2568 色（主色 `0x1d2917` 等）非黑，`build/gpu-m2m5/qmp-desktop-1.ppm`/`qmp-desktop-2.ppm`，串口 `desktop-ui: 首帧脏矩形提交 n=4`。`python3 tools/aurora.py check` RC=0（`build/g5-check2.log`）。
 - **未做/未验证**：G5 静态桌面已截图，鼠标点击/键盘输入/窗口拖动/动态分辨率变更未做自动化交互对账；G6 仍未实现任意多矩形合并、双缓冲异步提交、背压与 10000 帧无泄漏；G7～G11（VirGL 3D、`aui-gpu` 渲染器、用户态 GPU 服务/合成器、Mesa/OpenGL/Vulkan、原生物理显卡驱动）未开始。完整 129 行矩阵、Miri/fuzz、真机 M7 未跑；AOCI MCP 本会话不可用，索引未更新。
+
+
+## ADR-908 补做：G6 精确合并脏矩形与 10000 帧无泄漏（2026-12-30）
+
+- **交付**：`display/submit.rs` 新增 `coalesce_rects`（同 x/宽 y 相接或同 y/高 x 相接/重叠的脏矩形逐像素精确合并），`present_rects` 在越界校验后、GPU/软件后端前调用；`t_virtio_gpu_scanout` 增加 `merge=true` 自检与 10000 次 1×1 `present_rect_with` 上屏循环，前后 `resource_count()` 的 `live/quarantined` 不变。
+- **验证**：`virtio-gpu` 档 **122/122/0** PASS（10.5s）、`virtio-gpu,framebuffer` 档 **194/194/0** PASS（37.9s），均为 `qemu_rc=33`；`check` RC=0。
+- **未做/未验证**：合区未做变异证红；背压/异步双缓冲提交未实现（同步逐矩形）；G7～G11（VirGL 3D、`aui-gpu`、用户态 GPU 服务/合成器、Mesa/Vulkan、原生显卡驱动）未开始；真机 M7 未验证；AOCI MCP 不可用，索引未更新。

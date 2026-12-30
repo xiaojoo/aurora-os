@@ -261,6 +261,47 @@ fn t_virtio_gpu_scanout() -> bool {
     while crate::tsc::now().wrapping_sub(t0) < budget {
         core::hint::spin_loop();
     }
+    // G6 验收：连续上屏 10000 帧不泄漏资源表/DMA 句柄（每帧只写中心 1×1 并 FLUSH）。
+    // 精确合区：两块水平相接的 1×1 合并为一块 2×1，面积不变（仅 framebuffer 档编入 submit）。
+    let mut merge_ok = true;
+    #[cfg(feature = "framebuffer")]
+    {
+        let mut merged = [crate::display::submit::DirtyRect { x: 0, y: 0, w: 0, h: 0 }; 2];
+        let mn = crate::display::submit::coalesce_rects(
+            &[
+                crate::display::submit::DirtyRect { x: 4, y: 7, w: 1, h: 1 },
+                crate::display::submit::DirtyRect { x: 5, y: 7, w: 1, h: 1 },
+            ], &mut merged);
+        merge_ok = mn == 1 && merged[0].x == 4 && merged[0].y == 7 && merged[0].w == 2 && merged[0].h == 1;
+        if !merge_ok {
+            crate::log_fatal!("virtio-gpu(scanout): coalesce=false n={} {:?}", mn, merged[0]);
+            ok = false;
+        }
+    }
+    let before = crate::driver::virtio_gpu::resource_count();
+    let mut frames_ok = true;
+    let mut f = 0usize;
+    while f < 10000 {
+        if present_rect_with(Rect::new(cx, cy, 1, 1), |_, _| 0xFFFF_FFFF) != Ok(Rect::new(cx, cy, 1, 1)) {
+            frames_ok = false;
+            break;
+        }
+        f += 1;
+    }
+    let after = crate::driver::virtio_gpu::resource_count();
+    let frames10000 = frames_ok && f == 10000
+        && after.live == before.live && after.quarantined == before.quarantined;
+    if !frames10000 {
+        crate::log_fatal!(
+            "virtio-gpu(scanout): frames10000=false frames={} live={}→{} quar={}→{}",
+            f, before.live, after.live, before.quarantined, after.quarantined
+        );
+        ok = false;
+    }
+    crate::log_info!(
+        "virtio-gpu(scanout): merge={} frames10000={} frames={} live={}→{} quar={}→{} ⇒ {}",
+        merge_ok, frames10000, f, before.live, after.live, before.quarantined, after.quarantined, ok
+    );
     ok
 }
 

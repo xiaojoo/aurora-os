@@ -156,6 +156,52 @@ impl DirtyRect {
     }
 }
 
+/// ADR-908（G6）：把相邻且对齐的脏矩形精确合并，不引入任何多余像素。
+///
+/// 只合并「同 x、同宽、y 相接」或「同 y、同高、x 相接」的两块；合并前后覆盖集合逐像素相同。
+/// 返回写入 `out` 的条数（`out` 容量不足时原样拷贝剩余项，调用方保证容量 >= 输入）。
+pub fn coalesce_rects(input: &[DirtyRect], out: &mut [DirtyRect]) -> usize {
+    let mut n = input.len().min(out.len());
+    let mut i = 0usize;
+    while i < n {
+        if let Some(r) = input.get(i) { out[i] = *r; }
+        i += 1;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = 0usize;
+        'outer: while i < n {
+            let mut j = i + 1;
+            while j < n {
+                let (a, b) = (out[i], out[j]);
+                let merged = if a.x == b.x && a.w == b.w {
+                    let (t, u) = (a.y.min(b.y), (a.y + a.h).max(b.y + b.h));
+                    if a.y + a.h >= b.y && b.y + b.h >= a.y {
+                        Some(DirtyRect { x: a.x, y: t, w: a.w, h: u - t })
+                    } else { None }
+                } else if a.y == b.y && a.h == b.h {
+                    let (l, rgt) = (a.x.min(b.x), (a.x + a.w).max(b.x + b.w));
+                    if a.x + a.w >= b.x && b.x + b.w >= a.x {
+                        Some(DirtyRect { x: l, y: a.y, w: rgt - l, h: a.h })
+                    } else { None }
+                } else { None };
+                if let Some(m) = merged {
+                    out[i] = m;
+                    let mut k = j;
+                    while k + 1 < n { out[k] = out[k + 1]; k += 1; }
+                    n -= 1;
+                    changed = true;
+                    continue 'outer;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+    n
+}
+
 /// PRESENT 失败原因。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentError {
@@ -206,6 +252,10 @@ pub fn present_rects(
         }
         i += 1;
     }
+    // ADR-908（G6）：先精确合并相邻/重叠矩形再交给后端，减少命令数且不多画像素。
+    let mut merged_buf = [DirtyRect { x: 0, y: 0, w: 0, h: 0 }; MAX_DIRTY_RECTS];
+    let merged_n = coalesce_rects(rects, &mut merged_buf);
+    let rects = &merged_buf[..merged_n];
     // **ADR-908**：统一输出后端——GPU 就绪时直接按脏矩形把表面像素送
     // `TRANSFER_TO_HOST_2D + RESOURCE_FLUSH`，不先落到 Frame BACK 再整行搬。
     let gpu_moved = try_present_rects_gpu(surface_slot, surface_gen, &info, rects);
