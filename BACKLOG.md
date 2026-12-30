@@ -44467,3 +44467,9 @@ C3（ADR-872）发现 `sys_event_wait` 用 `time::timer::now_us()` 微秒 deadli
 - **交付**：`display/submit.rs` 新增 `coalesce_rects`（同 x/宽 y 相接或同 y/高 x 相接/重叠的脏矩形逐像素精确合并），`present_rects` 在越界校验后、GPU/软件后端前调用；`t_virtio_gpu_scanout` 增加 `merge=true` 自检与 10000 次 1×1 `present_rect_with` 上屏循环，前后 `resource_count()` 的 `live/quarantined` 不变。
 - **验证**：`virtio-gpu` 档 **122/122/0** PASS（10.5s）、`virtio-gpu,framebuffer` 档 **194/194/0** PASS（37.9s），均为 `qemu_rc=33`；`check` RC=0。
 - **未做/未验证**：合区未做变异证红；背压/异步双缓冲提交未实现（同步逐矩形）；G7～G11（VirGL 3D、`aui-gpu`、用户态 GPU 服务/合成器、Mesa/Vulkan、原生显卡驱动）未开始；真机 M7 未验证；AOCI MCP 不可用，索引未更新。
+
+## ADR-909：G7 VirGL 3D 协议首片（2026-12-30）
+
+- **交付**：`gpu_proto.rs` 增加 3D 命令号与成功响应号，新增 `ctx_create`/`submit_3d` 编码器并在 selftest 校验偏移/长度/越界；`transport.rs` 在设备提供 `VIRTIO_GPU_F_VIRGL`（第 0 字 bit0）时协商该位，不提供时保持 2D 路径。
+- **验证**：`virtio-gpu` 档 **122/122/0** PASS、`qemu_rc=33`；`check` RC=0；实测 QEMU 非 GL 设备 `df0=0x30000002` 不含 VIRGL 位。
+- **未完成**：无真实 GPU/GL 宿主，未实现 VirGL capset、3D 资源/命令提交/fence 与三角形像素校验；G8～G11 未开始；G0～G6 已完成可验证切片，G0～G11 尚未全部完成。AOCI MCP 不可用，索引未更新。

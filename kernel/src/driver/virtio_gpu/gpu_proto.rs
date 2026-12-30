@@ -26,6 +26,14 @@ pub const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
 pub const CMD_GET_CAPSET_INFO: u32 = 0x0108;
 pub const CMD_GET_CAPSET: u32 = 0x0109;
 pub const CMD_GET_EDID: u32 = 0x010A;
+pub const CMD_RESOURCE_CREATE_3D: u32 = 0x010B;
+pub const CMD_TRANSFER_TO_HOST_3D: u32 = 0x010C;
+pub const CMD_TRANSFER_FROM_HOST_3D: u32 = 0x010D;
+pub const CMD_CTX_CREATE: u32 = 0x0200;
+pub const CMD_CTX_DESTROY: u32 = 0x0201;
+pub const CMD_RESOURCE_CREATE: u32 = 0x0202;
+pub const CMD_RESOURCE_UNREF_3D: u32 = 0x0203;
+pub const CMD_SUBMIT_3D: u32 = 0x0204;
 pub const CMD_UPDATE_CURSOR: u32 = 0x0300;
 pub const CMD_MOVE_CURSOR: u32 = 0x0301;
 
@@ -35,6 +43,8 @@ pub const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 pub const RESP_OK_CAPSET_INFO: u32 = 0x1102;
 pub const RESP_OK_CAPSET: u32 = 0x1103;
 pub const RESP_OK_EDID: u32 = 0x1104;
+pub const RESP_OK_CTX: u32 = 0x1105;
+pub const RESP_OK_RESOURCE_UUID: u32 = 0x1106;
 pub const RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 pub const RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
@@ -342,7 +352,52 @@ pub fn is_error_resp(ty: u32) -> bool {
 }
 
 /// 编解码纯自检（M2 判据；不碰设备，默认档也可编译，但当前只由特性档引用）。
+/// G7：`CTX_CREATE` 请求体（24 字节头 + 8 字节 ctx_id + 4 字节 nlen + 填充 + 名字）。
+/// 名字按 UTF-8 字节写入 64 字节请求槽；返回总长或 None。
+pub fn ctx_create(buf: &mut [u8], header: &[u8], ctx_id: u32, name: &[u8]) -> Option<usize> {
+    let total = HDR_BYTES + 12 + name.len();
+    if buf.len() < total || name.len() > 64 || header.len() < HDR_BYTES { return None; }
+    buf[..total].fill(0);
+    buf[..HDR_BYTES].copy_from_slice(&header[..HDR_BYTES]);
+    put_u32(buf, 0, CMD_CTX_CREATE);
+    put_u32(buf, 4, 0);
+    put_u32(buf, 12, ctx_id);
+    put_u32(buf, HDR_BYTES, name.len() as u32);
+    put_u32(buf, HDR_BYTES + 4, 0);
+    put_u32(buf, HDR_BYTES + 8, 0);
+    buf[HDR_BYTES + 12..total].copy_from_slice(name);
+    Some(total)
+}
+
+/// G7：SUBMIT_3D = 24 字节头 + size/padding 8 字节 + 命令缓冲，ctx_id 在头偏移 12。
+pub fn submit_3d(buf: &mut [u8], ctx_id: u32, size: u32, cmd: &[u8]) -> Option<usize> {
+    let total = HDR_BYTES + 8 + cmd.len();
+    if buf.len() < total { return None; }
+    buf[..total].fill(0);
+    put_u32(buf, 0, CMD_SUBMIT_3D);
+    put_u32(buf, 4, 0);
+    put_u32(buf, 12, ctx_id);
+    put_u32(buf, HDR_BYTES, size);
+    buf[HDR_BYTES + 8..total].copy_from_slice(cmd);
+    Some(total)
+}
+
+fn selftest_3d() -> bool {
+    let mut b = [0u8; 128];
+    let h = [0u8; HDR_BYTES];
+    let n = match ctx_create(&mut b, &h, 3, b"virgl") { Some(n) => n, None => return false };
+    if !(n == HDR_BYTES + 12 + 5 && get_u32(&b, 0) == Some(CMD_CTX_CREATE)
+        && get_u32(&b, 12) == Some(3) && get_u32(&b, HDR_BYTES) == Some(5)
+        && &b[HDR_BYTES + 12..n] == b"virgl"
+        && ctx_create(&mut b, &h, 3, &[0u8; 65]).is_none()) { return false; }
+    let m = match submit_3d(&mut b, 3, 8, &[1u8; 8]) { Some(m) => m, None => return false };
+    m == HDR_BYTES + 8 + 8 && get_u32(&b, 0) == Some(CMD_SUBMIT_3D)
+        && get_u32(&b, 12) == Some(3) && get_u32(&b, HDR_BYTES) == Some(8)
+        && &b[HDR_BYTES + 8..m] == &[1u8; 8]
+}
+
 pub fn selftest() -> bool {
+    if !selftest_3d() { return false; }
     let mut b = [0u8; SMALL_REQ];
     if get_display_info(&mut b) != Some(24) || get_u32(&b, 0) != Some(CMD_GET_DISPLAY_INFO) || get_u32(&b, 20) != Some(0) {
         return false;

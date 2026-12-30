@@ -270,18 +270,19 @@ fn reset_and_features(ctx: &DriverCtx, link: &Link) -> Result<(u32, u32, u16), G
     let df0 = ctx.read32(link.common, cc(link, CC_DF)).map_err(GpuError::Ctx)?;
     ctx.write32(link.common, cc(link, CC_DFSELECT), 1).map_err(GpuError::Ctx)?;
     let df1 = ctx.read32(link.common, cc(link, CC_DF)).map_err(GpuError::Ctx)?;
-    // 只接 VERSION_1（第 1 字的 bit0 = 32）；设备专有位（EDID/UUID/blob/context）
-    // 全不接，2D 路径不依赖它们。
+    // G7：接 VERSION_1（第 1 字 bit0）与设备提供的 VIRTIO_GPU_F_VIRGL（第 0 字 bit0）；
+    // 其余设备专有位不接。非 GL 设备不提供 VIRGL（want0=0），照常初始化 2D。
     if df1 & 1 == 0 {
         return Err(GpuError::NoVersion1 { df0, df1 });
     }
+    let want0 = df0 & 1;
     ctx.write32(link.common, cc(link, CC_GFSELECT), 0).map_err(GpuError::Ctx)?;
-    ctx.write32(link.common, cc(link, CC_GF), 0).map_err(GpuError::Ctx)?;
+    ctx.write32(link.common, cc(link, CC_GF), want0).map_err(GpuError::Ctx)?;
     let g0 = ctx.read32(link.common, cc(link, CC_GF)).map_err(GpuError::Ctx)?;
     ctx.write32(link.common, cc(link, CC_GFSELECT), 1).map_err(GpuError::Ctx)?;
     ctx.write32(link.common, cc(link, CC_GF), 1).map_err(GpuError::Ctx)?;
     let g1 = ctx.read32(link.common, cc(link, CC_GF)).map_err(GpuError::Ctx)?;
-    if g0 != 0 || g1 != 1 {
+    if g0 != want0 || g1 != 1 {
         return Err(GpuError::DeviceRefused((g1 << 8) | g0));
     }
     let st = ctx.read8(link.common, cc(link, CC_STATUS)).map_err(GpuError::Ctx)?;
