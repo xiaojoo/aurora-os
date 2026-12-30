@@ -90,6 +90,21 @@ impl Core {
             let _ = self.ctx.release_dma(dma);
             return Err(e);
         }
+        // ADR-908：产品路径必须自己把主资源绑到 scanout 0；只做 FLUSH 不 SET_SCANOUT
+        // 时 QEMU 扫描端没有绑定源，桌面截屏会是全黑（G5 端到端抓到）。
+        let full = Rect::new(0, 0, w, h);
+        let n = gpu_proto::set_scanout(&mut req, 0, RES_PRIMARY, full).ok_or(GpuError::BadCommand)?;
+        if let Err(e) = self.nodata(st.get(), &req[..n]) {
+            let _ = gpu_proto::resource_detach_backing(&mut req, RES_PRIMARY)
+                .ok_or(GpuError::BadCommand)
+                .and_then(|n| self.nodata(st.get(), &req[..n]));
+            let _ = gpu_proto::resource_unref(&mut req, RES_PRIMARY)
+                .ok_or(GpuError::BadCommand)
+                .and_then(|n| self.nodata(st.get(), &req[..n]));
+            drop(st);
+            let _ = self.ctx.release_dma(dma);
+            return Err(e);
+        }
         let r = PrimaryRes { dma, bus, w, h, stride };
         let info = self.primary_info_of(&r);
         st.get().primary = Some(r);

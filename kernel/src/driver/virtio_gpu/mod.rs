@@ -251,6 +251,38 @@ fn probe_and_init() -> Result<GpuInfo, GpuError> {
     if u64::from(m.w) * u64::from(m.h) * 4 > BACKING_BYTES as u64 {
         return Err(GpuError::ModeTooLarge { w: m.w, h: m.h });
     }
+    // G2：主动查询 capset 与 EDID。设备不支持时只记录不拦启动。
+    {
+        let mut opt_req = [0u8; gpu_proto::SMALL_REQ];
+        let mut opt_resp = [0u8; gpu_proto::RESP_LIMIT];
+        let n = gpu_proto::get_capset_info(&mut opt_req, 0).ok_or(GpuError::BadCommand)?;
+        match transport::control_cmd(&ctx, &link, cmd, &mut q, &opt_req[..n], &mut opt_resp) {
+            Ok(gpu_proto::RESP_OK_CAPSET_INFO) => {
+                let id = gpu_proto::get_u32(&opt_resp, 24).unwrap_or(0);
+                let max_ver = gpu_proto::get_u32(&opt_resp, 28).unwrap_or(0);
+                let max_size = gpu_proto::get_u32(&opt_resp, 32).unwrap_or(0);
+                let n = gpu_proto::get_capset(&mut opt_req, id, max_ver).ok_or(GpuError::BadCommand)?;
+                let rty = transport::control_cmd(&ctx, &link, cmd, &mut q, &opt_req[..n], &mut opt_resp);
+                crate::log_info!(
+                    "virtio-gpu(capset): index=0 id={} max_ver={} max_size={} get={} ⇒ true",
+                    id, max_ver, max_size,
+                    match rty { Ok(t) => gpu_proto::resp_name(t), Err(e) => e.name() }
+                );
+            }
+            Ok(other) => crate::log_info!("virtio-gpu(capset): index=0 resp={} ⇒ absent", gpu_proto::resp_name(other)),
+            Err(e) => crate::log_info!("virtio-gpu(capset): index=0 err={} ⇒ absent", e.name()),
+        }
+        let n = gpu_proto::get_edid(&mut opt_req, 0).ok_or(GpuError::BadCommand)?;
+        match transport::control_cmd(&ctx, &link, cmd, &mut q, &opt_req[..n], &mut opt_resp) {
+            Ok(gpu_proto::RESP_OK_EDID) => {
+                let size = gpu_proto::get_u32(&opt_resp, 24).unwrap_or(0);
+                let head = gpu_proto::get_u32(&opt_resp, 32).unwrap_or(0);
+                crate::log_info!("virtio-gpu(edid): scanout=0 size={} head={:#x} ⇒ true", size, head);
+            }
+            Ok(other) => crate::log_info!("virtio-gpu(edid): scanout=0 resp={} ⇒ absent", gpu_proto::resp_name(other)),
+            Err(e) => crate::log_info!("virtio-gpu(edid): scanout=0 err={} ⇒ absent", e.name()),
+        }
+    }
     let info = GpuInfo {
         vendor: link.vendor,
         device: link.device,

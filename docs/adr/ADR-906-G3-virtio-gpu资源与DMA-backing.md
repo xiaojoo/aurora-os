@@ -28,3 +28,6 @@
 
 - 主资源与 cursor 资源均假设 `DriverCtx` 分配成功且设备即时响应；设备错误后的恢复策略未做隔离态。
 - QEMU TCG 验证通过不代表真实 GPU/IOMMU 行为。
+## 补记（2026-12-30）：G3 连续 1000 次创建/释放
+
+`t_virtio_gpu_resource` 在既有生命周期循环后追加 1000 次 `create_resource(64,64)` → 校验 Ready/pages=4/dma_kept/bus 非零 → `release_resource`；任一步失败即提前退出并判红。QEMU 10.2.1 TCG 实测 `virtio-gpu` 档 `build/run-039.log`：`loop1000=true loops=1000 live=0 quar=0`，ktests **122/122/0**、`判定=PASS qemu_rc=33`（用时 9.5s）。组合档 `virtio-gpu,framebuffer` 复测 `g5-combo-run.log` **194/194/0** PASS，同一行仍为 `loop1000=true loops=1000`。

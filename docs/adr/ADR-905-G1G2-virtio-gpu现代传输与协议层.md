@@ -28,3 +28,6 @@
 
 - 控制队列单锁 `RANK_GROW(4)` 为叶子锁，长命令若设备无响应只能靠有界轮询失败关闭。
 - 现代 PCI 能力假设 BAR 映射由 `DriverCtx::alloc_mmio` 保证，未覆盖多函数/多队列配置。
+## 补记（2026-12-30）：G2 主动探测 capset/EDID
+
+初始化流程在 `GET_DISPLAY_INFO` 之后主动发送 `GET_CAPSET_INFO(index=0)`；若有返回则继续 `GET_CAPSET(id, max_ver)`，并发送 `GET_EDID(scanout=0)` 读取 1024 字节 EDID。设备不支持时只打印 `virtio-gpu(capset): ... ⇒ absent` / `virtio-gpu(edid): ... ⇒ absent`，不阻断 2D 启动。QEMU 10.2.1 `virtio-gpu-pci` 实测：capset index=0 返回 `ERR_UNSPEC`（该非 GL 设备无 capset），EDID 返回 `size=1024 head=0xffffff00 ⇒ true`。对应公开符号已登记 `docs/architecture/module-interfaces.toml`。

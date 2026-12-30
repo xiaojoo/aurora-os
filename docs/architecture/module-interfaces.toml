@@ -1268,7 +1268,9 @@ public_api = [
   "gpu_proto::parse_display_info", "gpu_proto::resource_attach_backing", "gpu_proto::resource_create_2d",
   "gpu_proto::resource_detach_backing", "gpu_proto::resource_flush", "gpu_proto::resp_type",
   "gpu_proto::selftest", "gpu_proto::set_scanout", "gpu_proto::transfer_to_host_2d",
-  "gpu_proto::move_cursor", "gpu_proto::update_cursor",]
+  "gpu_proto::move_cursor", "gpu_proto::update_cursor",
+  "gpu_proto::get_capset_info", "gpu_proto::get_capset", "gpu_proto::get_edid",
+  "gpu_proto::get_u32", "gpu_proto::resp_name", "gpu_proto::RESP_OK_CAPSET_INFO", "gpu_proto::RESP_OK_EDID",]
 allowed_callers = ["diagnostics", "integration", "sched", "storage", "network", "display"]
 dependencies = [
   "sync","arch", "boot", "instructions", "irq", "memory", "network", "pci", "time", "once"]  # 2026-12-18 修复㉕：msix 旗子等待的周期读数走环外叶模块（ADR-079 补记六）

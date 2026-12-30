@@ -164,22 +164,45 @@ fn t_virtio_gpu_resource() -> bool {
     let gone_ok = matches!(resource_info(r2.handle), Err(GpuError::InvalidResource));
     let stats_end = resource_count();
     let end_ok = stats_end.live == 0 && stats_end.quarantined == 0 && stats_end.max_generation >= 2;
+    // G3 验收：连续创建、释放 1000 次，资源表占用必须回到零。
+    let mut loop_ok = true;
+    let mut i = 0usize;
+    while i < 1000 {
+        match create_resource(64, 64) {
+            Ok(r) => {
+                if r.state != ResourceState::Ready || r.pages != 4 || !r.dma_kept || r.bus == 0
+                    || release_resource(r.handle).is_err()
+                {
+                    loop_ok = false;
+                    break;
+                }
+            }
+            Err(_) => {
+                loop_ok = false;
+                break;
+            }
+        }
+        i += 1;
+    }
+    let loop_stats = resource_count();
+    let loop_done = loop_ok && i == 1000 && loop_stats.live == 0 && loop_stats.quarantined == 0;
     if !idem || !shape_ok || !off_ok || !err_resp || !zero_flush || !clip_ok
         || !created_ok || !flush_ok || !q_ok || !qstat_ok || !cleanup_ok || !gen_ok
-        || !stale_ok || !illegal_ok || !release_ok || !gone_ok || !end_ok
+        || !stale_ok || !illegal_ok || !release_ok || !gone_ok || !end_ok || !loop_done
     {
         crate::log_fatal!(
-            "virtio-gpu(resource): idem={} shape={} off={} err_resp={} zero_flush={} clip={} lifecycle=[created={} flush={} quarantine={} qstat={} cleanup={} gen={} stale={} illegal={} release={} gone={} end={}]",
+            "virtio-gpu(resource): idem={} shape={} off={} err_resp={} zero_flush={} clip={} lifecycle=[created={} flush={} quarantine={} qstat={} cleanup={} gen={} stale={} illegal={} release={} gone={} end={} loop1000={} loops={}]",
             idem, shape_ok, off_ok, err_resp, zero_flush, clip_ok,
-            created_ok, flush_ok, q_ok, qstat_ok, cleanup_ok, gen_ok, stale_ok, illegal_ok, release_ok, gone_ok, end_ok
+            created_ok, flush_ok, q_ok, qstat_ok, cleanup_ok, gen_ok, stale_ok, illegal_ok, release_ok, gone_ok, end_ok,
+            loop_done, i
         );
         ok = false;
     }
     crate::log_info!(
-        "virtio-gpu(resource): res={} {}x{} stride={} bytes={} pages={} bus={:#x} idem={} off={} err_resp={} zero_flush={} clip={} cycle=[id={:#x} gen={}→{} ready={} flush={} quarantine={} dma_kept={} cleanup={} stale={} illegal={} release={} live={} quar={}] ⇒ {}",
+        "virtio-gpu(resource): res={} {}x{} stride={} bytes={} pages={} bus={:#x} idem={} off={} err_resp={} zero_flush={} clip={} cycle=[id={:#x} gen={}→{} ready={} flush={} quarantine={} dma_kept={} cleanup={} stale={} illegal={} release={} live={} quar={} loop1000={} loops={}] ⇒ {}",
         p.id, p.w, p.h, p.stride, p.bytes, p.backing_pages, p.bus, idem, off_ok, err_resp, zero_flush, clip_ok,
         r2.handle.id, r1.handle.generation, r2.handle.generation, created_ok, flush_ok, q_ok, q_ok, cleanup_ok,
-        stale_ok, illegal_ok, release_ok, stats_end.live, stats_end.quarantined, ok
+        stale_ok, illegal_ok, release_ok, stats_end.live, stats_end.quarantined, loop_done, i, ok
     );
     // 本用例不释放主资源：后续 scanout/光标测试与产品路径要复用它。
     let _ = release_primary; // 让清理入口在特性档里有调用点；真正释放留给退出/重初始化。
